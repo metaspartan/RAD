@@ -19,7 +19,10 @@ jobs:
   build-linux-rocm:
     runs-on: ubuntu-latest
     container:
-      image: rocm/dev-ubuntu-24.04:6.4.1-complete
+      image: rocm/dev-ubuntu-24.04:10.2.0-full
+    env:
+      ROCM_PATH: /opt/rocm
+      RAD_ARCH: gfx1201
     steps:
       - uses: actions/checkout@v4
       - name: Resolve version
@@ -31,15 +34,17 @@ jobs:
           fi
           echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
           echo "version=${TAG#v}" >> "$GITHUB_OUTPUT"
-      - name: Install Rust & packaging tools
+      - name: Install Rust and packaging tools
         run: |
-          apt-get update && apt-get install -y curl pkg-config libssl-dev dpkg-dev
+          apt-get update && apt-get install -y --no-install-recommends curl ca-certificates pkg-config libssl-dev dpkg-dev
           curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --default-toolchain stable
           echo "$HOME/.cargo/bin" >> $GITHUB_PATH
-      - name: Build HIP kernels and RAD binary
+      - uses: Swatinem/rust-cache@v2
+      - name: Build RDNA 4 HIP kernels and RAD binary
         run: |
           RAD_ARCH=gfx1201 bash kernels/rocm/build.sh
           cargo build --release --bin rad
+          LD_LIBRARY_PATH="$PWD/kernels/rocm:/opt/rocm/lib" ./target/release/rad --help
       - name: Create release tarball
         run: |
           mkdir -p dist/rad-${{ steps.ver.outputs.version }}-linux-x86_64-rocm/lib
@@ -77,6 +82,8 @@ jobs:
         with:
           context: .
           push: true
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
           tags: |
             ghcr.io/metaspartan/rad:latest
             ghcr.io/metaspartan/rad:${{ github.ref_name }}

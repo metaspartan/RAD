@@ -13,25 +13,33 @@ jobs:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
-      - name: Check workspace crates
+      - name: Check and test portable crates
         run: |
-          cargo check -p rad-gguf -p rad-hip
-          cargo test -p rad-gguf
+          cargo check -p rad-gguf -p rad-http -p rad-chat -p rad-hip
+          cargo test -p rad-gguf -p rad-http -p rad-chat
 
   rocm-build:
     runs-on: ubuntu-latest
     container:
-      image: rocm/dev-ubuntu-24.04:6.4.1-complete
+      image: rocm/dev-ubuntu-24.04:10.2.0-full
+    env:
+      ROCM_PATH: /opt/rocm
+      RAD_ARCH: gfx1201
     steps:
       - uses: actions/checkout@v4
       - name: Install Rust toolchain
         run: |
-          apt-get update && apt-get install -y curl pkg-config libssl-dev
+          apt-get update && apt-get install -y --no-install-recommends curl ca-certificates pkg-config libssl-dev
           curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --default-toolchain stable
           echo "$HOME/.cargo/bin" >> $GITHUB_PATH
-      - name: Build HIP kernels
-        run: RAD_ARCH=gfx1201 bash kernels/rocm/build.sh
+      - uses: Swatinem/rust-cache@v2
+      - name: Build RDNA 4 HIP kernels
+        run: |
+          hipcc --version
+          RAD_ARCH=gfx1201 bash kernels/rocm/build.sh
       - name: Build RAD release binary
         run: cargo build --release --bin rad
-      - name: Smoke test CLI help
-        run: ./target/release/rad --help
+      - name: Smoke test CLI help and linkage
+        run: |
+          LD_LIBRARY_PATH="$PWD/kernels/rocm:/opt/rocm/lib" ldd target/release/rad
+          LD_LIBRARY_PATH="$PWD/kernels/rocm:/opt/rocm/lib" ./target/release/rad --help

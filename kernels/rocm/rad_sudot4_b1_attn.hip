@@ -832,7 +832,7 @@ extern "C" int ink_attn_multi_gated_q8(hipStream_t s, const float* Q, const floa
     return 0;
 }
 
-extern "C" __global__ void moe_gu_q4_0_sudot4_to_q8_k(const uint8_t* __restrict__ W,
+extern "C" __global__ __launch_bounds__(256) void moe_gu_q4_0_sudot4_to_q8_k(const uint8_t* __restrict__ W,
                                                       const float* __restrict__ scales,
                                                       const q8_1_blk* __restrict__ Xq,
                                                       const int* __restrict__ exp_counts,
@@ -850,11 +850,12 @@ extern "C" __global__ void moe_gu_q4_0_sudot4_to_q8_k(const uint8_t* __restrict_
     if (cnt == 0 || z_id * 8 >= cnt) return;
     int off0 = exp_offsets[exp_id];
 
-    int grp = threadIdx.x >> 3;
-    int lane8 = threadIdx.x & 7;
+    int tid = threadIdx.x;
+    int grp = tid >> 3;
+    int lane8 = tid & 7;
     int row = blockIdx.x * 32 + grp;
-    int wid = threadIdx.x >> 5;
-    int lane = threadIdx.x & 31;
+    int wid = tid >> 5;
+    int lane = tid & 31;
 
     int nblk = k >> 5;
     int qblk_per_slot = n_ff >> 5;
@@ -868,36 +869,72 @@ extern "C" __global__ void moe_gu_q4_0_sudot4_to_q8_k(const uint8_t* __restrict_
     const uint4* qu_row = reinterpret_cast<const uint4*>(wu);
     const __half* du_row = reinterpret_cast<const __half*>(wu + (size_t)nblk * 16);
     float sc = scales ? scales[exp_id] : 1.0f;
+    float inv_beta = 1.0f / beta;
+    float inv_lb = (lb > 0.0f) ? (1.0f / lb) : 0.0f;
 
     __shared__ float sm_v[8][32];
-    __shared__ int8_t sm_q[8][32];
-    __shared__ q8_1_blk sm_x0[96];
-    __shared__ q8_1_blk sm_x1[96];
+    __shared__ union {
+        q8_1_blk x2[2][96];
+        q8_1_blk x8[8][16];
+    } sm_x;
+    __shared__ int sm_tids[8];
+    __shared__ int sm_sids[8];
 
     if (cnt == 1) {
         int tid0 = tok_sorted[off0];
         int sid0 = slot_sorted[off0];
         const q8_1_blk* xsrc0 = Xq + (size_t)tid0 * nblk;
         if (nblk <= 96) {
-            if (threadIdx.x < nblk) sm_x0[threadIdx.x] = xsrc0[threadIdx.x];
+            if (tid < nblk) sm_x.x2[0][tid] = xsrc0[tid];
             __syncthreads();
-            xsrc0 = sm_x0;
+            xsrc0 = sm_x.x2[0];
         }
         float ag0 = 0.0f, au0 = 0.0f;
-        if (row < n_ff) {
+        if (row < n_ff && lane8 < nblk) {
+            uint4 qg = qg_row[lane8];
+            uint4 qu = qu_row[lane8];
+            __half dhg = dg_row[lane8];
+            __half dhu = du_row[lane8];
             for (int b = lane8; b < nblk; b += 8) {
-                const q8_1_blk xb = xsrc0[b];
-                ag0 += dot_q4_soa_q8_1_blk(qg_row[b], __half2float(dg_row[b]), xb);
-                au0 += dot_q4_soa_q8_1_blk(qu_row[b], __half2float(du_row[b]), xb);
+                uint4 qg_n, qu_n;
+                __half dhg_n, dhu_n;
+                if (b + 8 < nblk) {
+                    qg_n = qg_row[b + 8];
+                    qu_n = qu_row[b + 8];
+                    dhg_n = dg_row[b + 8];
+                    dhu_n = du_row[b + 8];
+                }
+                const q8_1_blk& xb = xsrc0[b];
+                int32_t sg = 0, su = 0;
+                sg = __builtin_amdgcn_sudot4(false, (int32_t)(qg.x & 0x0F0F0F0Fu), true, xb.q[0], sg, false);
+                su = __builtin_amdgcn_sudot4(false, (int32_t)(qu.x & 0x0F0F0F0Fu), true, xb.q[0], su, false);
+                sg = __builtin_amdgcn_sudot4(false, (int32_t)(qg.y & 0x0F0F0F0Fu), true, xb.q[1], sg, false);
+                su = __builtin_amdgcn_sudot4(false, (int32_t)(qu.y & 0x0F0F0F0Fu), true, xb.q[1], su, false);
+                sg = __builtin_amdgcn_sudot4(false, (int32_t)(qg.z & 0x0F0F0F0Fu), true, xb.q[2], sg, false);
+                su = __builtin_amdgcn_sudot4(false, (int32_t)(qu.z & 0x0F0F0F0Fu), true, xb.q[2], su, false);
+                sg = __builtin_amdgcn_sudot4(false, (int32_t)(qg.w & 0x0F0F0F0Fu), true, xb.q[3], sg, false);
+                su = __builtin_amdgcn_sudot4(false, (int32_t)(qu.w & 0x0F0F0F0Fu), true, xb.q[3], su, false);
+                sg = __builtin_amdgcn_sudot4(false, (int32_t)((qg.x >> 4) & 0x0F0F0F0Fu), true, xb.q[4], sg, false);
+                su = __builtin_amdgcn_sudot4(false, (int32_t)((qu.x >> 4) & 0x0F0F0F0Fu), true, xb.q[4], su, false);
+                sg = __builtin_amdgcn_sudot4(false, (int32_t)((qg.y >> 4) & 0x0F0F0F0Fu), true, xb.q[5], sg, false);
+                su = __builtin_amdgcn_sudot4(false, (int32_t)((qu.y >> 4) & 0x0F0F0F0Fu), true, xb.q[5], su, false);
+                sg = __builtin_amdgcn_sudot4(false, (int32_t)((qg.z >> 4) & 0x0F0F0F0Fu), true, xb.q[6], sg, false);
+                su = __builtin_amdgcn_sudot4(false, (int32_t)((qu.z >> 4) & 0x0F0F0F0Fu), true, xb.q[6], su, false);
+                sg = __builtin_amdgcn_sudot4(false, (int32_t)((qg.w >> 4) & 0x0F0F0F0Fu), true, xb.q[7], sg, false);
+                su = __builtin_amdgcn_sudot4(false, (int32_t)((qu.w >> 4) & 0x0F0F0F0Fu), true, xb.q[7], su, false);
+                float x8 = (float)(8 * xb.s);
+                ag0 = fmaf(__half2float(dhg) * xb.d, (float)sg - x8, ag0);
+                au0 = fmaf(__half2float(dhu) * xb.d, (float)su - x8, au0);
+                qg = qg_n; qu = qu_n; dhg = dhg_n; dhu = dhu_n;
             }
         }
         float g = s_warp_sum8(ag0) * sc;
         float u = s_warp_sum8(au0) * sc;
         if (lane8 == 0) {
             if (row < n_ff) {
-                float sg = 1.0f / (1.0f + expf(-g));
-                float act = beta * tanhf(g / beta) * sg;
-                float up = (lb > 0.0f) ? (lb * tanhf(u / lb)) : u;
+                float sg = 1.0f / (1.0f + exp2f(-g * S_LOG2E));
+                float act = beta * tanhf(g * inv_beta) * sg;
+                float up = (lb > 0.0f) ? (lb * tanhf(u * inv_lb)) : u;
                 sm_v[0][grp] = act * up;
             } else {
                 sm_v[0][grp] = 0.0f;
@@ -906,89 +943,103 @@ extern "C" __global__ void moe_gu_q4_0_sudot4_to_q8_k(const uint8_t* __restrict_
         __syncthreads();
         if (wid == 0) {
             size_t qidx = ((size_t)tid0 * n_used + sid0) * qblk_per_slot + blockIdx.x;
-            store_q8_1_from_warp(sm_v[0][lane], lane, act_q + qidx, sm_q[0]);
+            store_q8_1_from_warp(sm_v[0][lane], lane, act_q + qidx, nullptr);
         }
         return;
     }
+
     if (cnt == 2) {
         int tid0 = tok_sorted[off0], sid0 = slot_sorted[off0];
         int tid1 = tok_sorted[off0 + 1], sid1 = slot_sorted[off0 + 1];
         const q8_1_blk* xsrc0 = Xq + (size_t)tid0 * nblk;
         const q8_1_blk* xsrc1 = Xq + (size_t)tid1 * nblk;
         if (nblk <= 96) {
-            if (threadIdx.x < nblk) sm_x0[threadIdx.x] = xsrc0[threadIdx.x];
-            else if (threadIdx.x >= 128 && (threadIdx.x - 128) < nblk) sm_x1[threadIdx.x - 128] = xsrc1[threadIdx.x - 128];
+            if (tid < nblk) sm_x.x2[0][tid] = xsrc0[tid];
+            else if (tid >= 128 && (tid - 128) < nblk) sm_x.x2[1][tid - 128] = xsrc1[tid - 128];
             __syncthreads();
-            xsrc0 = sm_x0;
-            xsrc1 = sm_x1;
+            xsrc0 = sm_x.x2[0];
+            xsrc1 = sm_x.x2[1];
         }
         float ag0 = 0.0f, au0 = 0.0f, ag1 = 0.0f, au1 = 0.0f;
         if (row < n_ff) {
             for (int b = lane8; b < nblk; b += 8) {
                 uint4 qg = qg_row[b];
-                uint4 qu = qu_row[b];
                 float dg = __half2float(dg_row[b]);
+                int32_t w0 = (int32_t)(qg.x & 0x0F0F0F0Fu), w1 = (int32_t)(qg.y & 0x0F0F0F0Fu);
+                int32_t w2 = (int32_t)(qg.z & 0x0F0F0F0Fu), w3 = (int32_t)(qg.w & 0x0F0F0F0Fu);
+                int32_t w4 = (int32_t)((qg.x >> 4) & 0x0F0F0F0Fu), w5 = (int32_t)((qg.y >> 4) & 0x0F0F0F0Fu);
+                int32_t w6 = (int32_t)((qg.z >> 4) & 0x0F0F0F0Fu), w7 = (int32_t)((qg.w >> 4) & 0x0F0F0F0Fu);
+                {
+                    const q8_1_blk& xb = xsrc0[b];
+                    int32_t s0 = 0, s1 = 0;
+                    s0 = __builtin_amdgcn_sudot4(false, w0, true, xb.q[0], s0, false);
+                    s1 = __builtin_amdgcn_sudot4(false, w1, true, xb.q[1], s1, false);
+                    s0 = __builtin_amdgcn_sudot4(false, w2, true, xb.q[2], s0, false);
+                    s1 = __builtin_amdgcn_sudot4(false, w3, true, xb.q[3], s1, false);
+                    s0 = __builtin_amdgcn_sudot4(false, w4, true, xb.q[4], s0, false);
+                    s1 = __builtin_amdgcn_sudot4(false, w5, true, xb.q[5], s1, false);
+                    s0 = __builtin_amdgcn_sudot4(false, w6, true, xb.q[6], s0, false);
+                    s1 = __builtin_amdgcn_sudot4(false, w7, true, xb.q[7], s1, false);
+                    ag0 = fmaf(dg * xb.d, (float)((s0 + s1) - 8 * xb.s), ag0);
+                }
+                {
+                    const q8_1_blk& xb = xsrc1[b];
+                    int32_t s0 = 0, s1 = 0;
+                    s0 = __builtin_amdgcn_sudot4(false, w0, true, xb.q[0], s0, false);
+                    s1 = __builtin_amdgcn_sudot4(false, w1, true, xb.q[1], s1, false);
+                    s0 = __builtin_amdgcn_sudot4(false, w2, true, xb.q[2], s0, false);
+                    s1 = __builtin_amdgcn_sudot4(false, w3, true, xb.q[3], s1, false);
+                    s0 = __builtin_amdgcn_sudot4(false, w4, true, xb.q[4], s0, false);
+                    s1 = __builtin_amdgcn_sudot4(false, w5, true, xb.q[5], s1, false);
+                    s0 = __builtin_amdgcn_sudot4(false, w6, true, xb.q[6], s0, false);
+                    s1 = __builtin_amdgcn_sudot4(false, w7, true, xb.q[7], s1, false);
+                    ag1 = fmaf(dg * xb.d, (float)((s0 + s1) - 8 * xb.s), ag1);
+                }
+                uint4 qu = qu_row[b];
                 float du = __half2float(du_row[b]);
-                int32_t g0 = (int32_t)(qg.x & 0x0F0F0F0Fu), g1 = (int32_t)(qg.y & 0x0F0F0F0Fu);
-                int32_t g2 = (int32_t)(qg.z & 0x0F0F0F0Fu), g3 = (int32_t)(qg.w & 0x0F0F0F0Fu);
-                int32_t g4 = (int32_t)((qg.x >> 4) & 0x0F0F0F0Fu), g5 = (int32_t)((qg.y >> 4) & 0x0F0F0F0Fu);
-                int32_t g6 = (int32_t)((qg.z >> 4) & 0x0F0F0F0Fu), g7 = (int32_t)((qg.w >> 4) & 0x0F0F0F0Fu);
-                int32_t u0 = (int32_t)(qu.x & 0x0F0F0F0Fu), u1 = (int32_t)(qu.y & 0x0F0F0F0Fu);
-                int32_t u2 = (int32_t)(qu.z & 0x0F0F0F0Fu), u3 = (int32_t)(qu.w & 0x0F0F0F0Fu);
-                int32_t u4 = (int32_t)((qu.x >> 4) & 0x0F0F0F0Fu), u5 = (int32_t)((qu.y >> 4) & 0x0F0F0F0Fu);
-                int32_t u6 = (int32_t)((qu.z >> 4) & 0x0F0F0F0Fu), u7 = (int32_t)((qu.w >> 4) & 0x0F0F0F0Fu);
-                const q8_1_blk xb0 = xsrc0[b];
-                const q8_1_blk xb1 = xsrc1[b];
-                int32_t sg0 = 0, su0 = 0, sg1 = 0, su1 = 0;
-                sg0 = __builtin_amdgcn_sudot4(false, g0, true, xb0.q[0], sg0, false);
-                sg0 = __builtin_amdgcn_sudot4(false, g1, true, xb0.q[1], sg0, false);
-                sg0 = __builtin_amdgcn_sudot4(false, g2, true, xb0.q[2], sg0, false);
-                sg0 = __builtin_amdgcn_sudot4(false, g3, true, xb0.q[3], sg0, false);
-                sg0 = __builtin_amdgcn_sudot4(false, g4, true, xb0.q[4], sg0, false);
-                sg0 = __builtin_amdgcn_sudot4(false, g5, true, xb0.q[5], sg0, false);
-                sg0 = __builtin_amdgcn_sudot4(false, g6, true, xb0.q[6], sg0, false);
-                sg0 = __builtin_amdgcn_sudot4(false, g7, true, xb0.q[7], sg0, false);
-                ag0 = fmaf(dg * xb0.d, (float)(sg0 - 8 * xb0.s), ag0);
-                su0 = __builtin_amdgcn_sudot4(false, u0, true, xb0.q[0], su0, false);
-                su0 = __builtin_amdgcn_sudot4(false, u1, true, xb0.q[1], su0, false);
-                su0 = __builtin_amdgcn_sudot4(false, u2, true, xb0.q[2], su0, false);
-                su0 = __builtin_amdgcn_sudot4(false, u3, true, xb0.q[3], su0, false);
-                su0 = __builtin_amdgcn_sudot4(false, u4, true, xb0.q[4], su0, false);
-                su0 = __builtin_amdgcn_sudot4(false, u5, true, xb0.q[5], su0, false);
-                su0 = __builtin_amdgcn_sudot4(false, u6, true, xb0.q[6], su0, false);
-                su0 = __builtin_amdgcn_sudot4(false, u7, true, xb0.q[7], su0, false);
-                au0 = fmaf(du * xb0.d, (float)(su0 - 8 * xb0.s), au0);
-                sg1 = __builtin_amdgcn_sudot4(false, g0, true, xb1.q[0], sg1, false);
-                sg1 = __builtin_amdgcn_sudot4(false, g1, true, xb1.q[1], sg1, false);
-                sg1 = __builtin_amdgcn_sudot4(false, g2, true, xb1.q[2], sg1, false);
-                sg1 = __builtin_amdgcn_sudot4(false, g3, true, xb1.q[3], sg1, false);
-                sg1 = __builtin_amdgcn_sudot4(false, g4, true, xb1.q[4], sg1, false);
-                sg1 = __builtin_amdgcn_sudot4(false, g5, true, xb1.q[5], sg1, false);
-                sg1 = __builtin_amdgcn_sudot4(false, g6, true, xb1.q[6], sg1, false);
-                sg1 = __builtin_amdgcn_sudot4(false, g7, true, xb1.q[7], sg1, false);
-                ag1 = fmaf(dg * xb1.d, (float)(sg1 - 8 * xb1.s), ag1);
-                su1 = __builtin_amdgcn_sudot4(false, u0, true, xb1.q[0], su1, false);
-                su1 = __builtin_amdgcn_sudot4(false, u1, true, xb1.q[1], su1, false);
-                su1 = __builtin_amdgcn_sudot4(false, u2, true, xb1.q[2], su1, false);
-                su1 = __builtin_amdgcn_sudot4(false, u3, true, xb1.q[3], su1, false);
-                su1 = __builtin_amdgcn_sudot4(false, u4, true, xb1.q[4], su1, false);
-                su1 = __builtin_amdgcn_sudot4(false, u5, true, xb1.q[5], su1, false);
-                su1 = __builtin_amdgcn_sudot4(false, u6, true, xb1.q[6], su1, false);
-                su1 = __builtin_amdgcn_sudot4(false, u7, true, xb1.q[7], su1, false);
-                au1 = fmaf(du * xb1.d, (float)(su1 - 8 * xb1.s), au1);
+                w0 = (int32_t)(qu.x & 0x0F0F0F0Fu); w1 = (int32_t)(qu.y & 0x0F0F0F0Fu);
+                w2 = (int32_t)(qu.z & 0x0F0F0F0Fu); w3 = (int32_t)(qu.w & 0x0F0F0F0Fu);
+                w4 = (int32_t)((qu.x >> 4) & 0x0F0F0F0Fu); w5 = (int32_t)((qu.y >> 4) & 0x0F0F0F0Fu);
+                w6 = (int32_t)((qu.z >> 4) & 0x0F0F0F0Fu); w7 = (int32_t)((qu.w >> 4) & 0x0F0F0F0Fu);
+                {
+                    const q8_1_blk& xb = xsrc0[b];
+                    int32_t s0 = 0, s1 = 0;
+                    s0 = __builtin_amdgcn_sudot4(false, w0, true, xb.q[0], s0, false);
+                    s1 = __builtin_amdgcn_sudot4(false, w1, true, xb.q[1], s1, false);
+                    s0 = __builtin_amdgcn_sudot4(false, w2, true, xb.q[2], s0, false);
+                    s1 = __builtin_amdgcn_sudot4(false, w3, true, xb.q[3], s1, false);
+                    s0 = __builtin_amdgcn_sudot4(false, w4, true, xb.q[4], s0, false);
+                    s1 = __builtin_amdgcn_sudot4(false, w5, true, xb.q[5], s1, false);
+                    s0 = __builtin_amdgcn_sudot4(false, w6, true, xb.q[6], s0, false);
+                    s1 = __builtin_amdgcn_sudot4(false, w7, true, xb.q[7], s1, false);
+                    au0 = fmaf(du * xb.d, (float)((s0 + s1) - 8 * xb.s), au0);
+                }
+                {
+                    const q8_1_blk& xb = xsrc1[b];
+                    int32_t s0 = 0, s1 = 0;
+                    s0 = __builtin_amdgcn_sudot4(false, w0, true, xb.q[0], s0, false);
+                    s1 = __builtin_amdgcn_sudot4(false, w1, true, xb.q[1], s1, false);
+                    s0 = __builtin_amdgcn_sudot4(false, w2, true, xb.q[2], s0, false);
+                    s1 = __builtin_amdgcn_sudot4(false, w3, true, xb.q[3], s1, false);
+                    s0 = __builtin_amdgcn_sudot4(false, w4, true, xb.q[4], s0, false);
+                    s1 = __builtin_amdgcn_sudot4(false, w5, true, xb.q[5], s1, false);
+                    s0 = __builtin_amdgcn_sudot4(false, w6, true, xb.q[6], s0, false);
+                    s1 = __builtin_amdgcn_sudot4(false, w7, true, xb.q[7], s1, false);
+                    au1 = fmaf(du * xb.d, (float)((s0 + s1) - 8 * xb.s), au1);
+                }
             }
         }
         float g0 = s_warp_sum8(ag0) * sc, u0 = s_warp_sum8(au0) * sc;
         float g1 = s_warp_sum8(ag1) * sc, u1 = s_warp_sum8(au1) * sc;
         if (lane8 == 0) {
             if (row < n_ff) {
-                float sg0 = 1.0f / (1.0f + expf(-g0));
-                float a0 = beta * tanhf(g0 / beta) * sg0;
-                float up0 = (lb > 0.0f) ? (lb * tanhf(u0 / lb)) : u0;
+                float sg0 = 1.0f / (1.0f + exp2f(-g0 * S_LOG2E));
+                float a0 = beta * tanhf(g0 * inv_beta) * sg0;
+                float up0 = (lb > 0.0f) ? (lb * tanhf(u0 * inv_lb)) : u0;
                 sm_v[0][grp] = a0 * up0;
-                float sg1 = 1.0f / (1.0f + expf(-g1));
-                float a1 = beta * tanhf(g1 / beta) * sg1;
-                float up1 = (lb > 0.0f) ? (lb * tanhf(u1 / lb)) : u1;
+                float sg1 = 1.0f / (1.0f + exp2f(-g1 * S_LOG2E));
+                float a1 = beta * tanhf(g1 * inv_beta) * sg1;
+                float up1 = (lb > 0.0f) ? (lb * tanhf(u1 * inv_lb)) : u1;
                 sm_v[1][grp] = a1 * up1;
             } else {
                 sm_v[0][grp] = 0.0f;
@@ -998,266 +1049,108 @@ extern "C" __global__ void moe_gu_q4_0_sudot4_to_q8_k(const uint8_t* __restrict_
         __syncthreads();
         if (wid == 0) {
             size_t qidx = ((size_t)tid0 * n_used + sid0) * qblk_per_slot + blockIdx.x;
-            store_q8_1_from_warp(sm_v[0][lane], lane, act_q + qidx, sm_q[0]);
+            store_q8_1_from_warp(sm_v[0][lane], lane, act_q + qidx, nullptr);
         } else if (wid == 1) {
             size_t qidx = ((size_t)tid1 * n_used + sid1) * qblk_per_slot + blockIdx.x;
-            store_q8_1_from_warp(sm_v[1][lane], lane, act_q + qidx, sm_q[1]);
-        }
-        return;
-    }
-    if (cnt == 3) {
-        int t0i = tok_sorted[off0], s0i = slot_sorted[off0];
-        int t1i = tok_sorted[off0 + 1], s1i = slot_sorted[off0 + 1];
-        int t2i = tok_sorted[off0 + 2], s2i = slot_sorted[off0 + 2];
-        float ag0 = 0.0f, au0 = 0.0f, ag1 = 0.0f, au1 = 0.0f, ag2 = 0.0f, au2 = 0.0f;
-        if (row < n_ff) {
-            for (int b = lane8; b < nblk; b += 8) {
-                uint4 qg = qg_row[b];
-                uint4 qu = qu_row[b];
-                float dg = __half2float(dg_row[b]);
-                float du = __half2float(du_row[b]);
-                int32_t g0 = (int32_t)(qg.x & 0x0F0F0F0Fu), g1 = (int32_t)(qg.y & 0x0F0F0F0Fu);
-                int32_t g2 = (int32_t)(qg.z & 0x0F0F0F0Fu), g3 = (int32_t)(qg.w & 0x0F0F0F0Fu);
-                int32_t g4 = (int32_t)((qg.x >> 4) & 0x0F0F0F0Fu), g5 = (int32_t)((qg.y >> 4) & 0x0F0F0F0Fu);
-                int32_t g6 = (int32_t)((qg.z >> 4) & 0x0F0F0F0Fu), g7 = (int32_t)((qg.w >> 4) & 0x0F0F0F0Fu);
-                int32_t u0 = (int32_t)(qu.x & 0x0F0F0F0Fu), u1 = (int32_t)(qu.y & 0x0F0F0F0Fu);
-                int32_t u2 = (int32_t)(qu.z & 0x0F0F0F0Fu), u3 = (int32_t)(qu.w & 0x0F0F0F0Fu);
-                int32_t u4 = (int32_t)((qu.x >> 4) & 0x0F0F0F0Fu), u5 = (int32_t)((qu.y >> 4) & 0x0F0F0F0Fu);
-                int32_t u6 = (int32_t)((qu.z >> 4) & 0x0F0F0F0Fu), u7 = (int32_t)((qu.w >> 4) & 0x0F0F0F0Fu);
-                const q8_1_blk xbs[3] = { Xq[(size_t)t0i * nblk + b], Xq[(size_t)t1i * nblk + b], Xq[(size_t)t2i * nblk + b] };
-                float* agp[3] = { &ag0, &ag1, &ag2 };
-                float* aup[3] = { &au0, &au1, &au2 };
-#pragma unroll
-                for (int m = 0; m < 3; ++m) {
-                    int32_t sg = 0, su = 0;
-                    sg = __builtin_amdgcn_sudot4(false, g0, true, xbs[m].q[0], sg, false);
-                    sg = __builtin_amdgcn_sudot4(false, g1, true, xbs[m].q[1], sg, false);
-                    sg = __builtin_amdgcn_sudot4(false, g2, true, xbs[m].q[2], sg, false);
-                    sg = __builtin_amdgcn_sudot4(false, g3, true, xbs[m].q[3], sg, false);
-                    sg = __builtin_amdgcn_sudot4(false, g4, true, xbs[m].q[4], sg, false);
-                    sg = __builtin_amdgcn_sudot4(false, g5, true, xbs[m].q[5], sg, false);
-                    sg = __builtin_amdgcn_sudot4(false, g6, true, xbs[m].q[6], sg, false);
-                    sg = __builtin_amdgcn_sudot4(false, g7, true, xbs[m].q[7], sg, false);
-                    *agp[m] = fmaf(dg * xbs[m].d, (float)(sg - 8 * xbs[m].s), *agp[m]);
-                    su = __builtin_amdgcn_sudot4(false, u0, true, xbs[m].q[0], su, false);
-                    su = __builtin_amdgcn_sudot4(false, u1, true, xbs[m].q[1], su, false);
-                    su = __builtin_amdgcn_sudot4(false, u2, true, xbs[m].q[2], su, false);
-                    su = __builtin_amdgcn_sudot4(false, u3, true, xbs[m].q[3], su, false);
-                    su = __builtin_amdgcn_sudot4(false, u4, true, xbs[m].q[4], su, false);
-                    su = __builtin_amdgcn_sudot4(false, u5, true, xbs[m].q[5], su, false);
-                    su = __builtin_amdgcn_sudot4(false, u6, true, xbs[m].q[6], su, false);
-                    su = __builtin_amdgcn_sudot4(false, u7, true, xbs[m].q[7], su, false);
-                    *aup[m] = fmaf(du * xbs[m].d, (float)(su - 8 * xbs[m].s), *aup[m]);
-                }
-            }
-        }
-        float g0 = s_warp_sum8(ag0) * sc, u0 = s_warp_sum8(au0) * sc;
-        float g1 = s_warp_sum8(ag1) * sc, u1 = s_warp_sum8(au1) * sc;
-        float g2 = s_warp_sum8(ag2) * sc, u2 = s_warp_sum8(au2) * sc;
-        if (lane8 == 0) {
-            if (row < n_ff) {
-                sm_v[0][grp] = (beta * tanhf(g0 / beta) / (1.0f + expf(-g0))) * ((lb > 0.0f) ? (lb * tanhf(u0 / lb)) : u0);
-                sm_v[1][grp] = (beta * tanhf(g1 / beta) / (1.0f + expf(-g1))) * ((lb > 0.0f) ? (lb * tanhf(u1 / lb)) : u1);
-                sm_v[2][grp] = (beta * tanhf(g2 / beta) / (1.0f + expf(-g2))) * ((lb > 0.0f) ? (lb * tanhf(u2 / lb)) : u2);
-            } else {
-                sm_v[0][grp] = 0.0f; sm_v[1][grp] = 0.0f; sm_v[2][grp] = 0.0f;
-            }
-        }
-        __syncthreads();
-        if (wid < 3) {
-            int ti = (wid == 0) ? t0i : ((wid == 1) ? t1i : t2i);
-            int si = (wid == 0) ? s0i : ((wid == 1) ? s1i : s2i);
-            size_t qidx = ((size_t)ti * n_used + si) * qblk_per_slot + blockIdx.x;
-            store_q8_1_from_warp(sm_v[wid][lane], lane, act_q + qidx, sm_q[wid]);
-        }
-        return;
-    }
-    if (cnt == 4) {
-        int t0i = tok_sorted[off0], s0i = slot_sorted[off0];
-        int t1i = tok_sorted[off0 + 1], s1i = slot_sorted[off0 + 1];
-        int t2i = tok_sorted[off0 + 2], s2i = slot_sorted[off0 + 2];
-        int t3i = tok_sorted[off0 + 3], s3i = slot_sorted[off0 + 3];
-        float ag0 = 0.0f, au0 = 0.0f, ag1 = 0.0f, au1 = 0.0f, ag2 = 0.0f, au2 = 0.0f, ag3 = 0.0f, au3 = 0.0f;
-        if (row < n_ff) {
-            for (int b = lane8; b < nblk; b += 8) {
-                uint4 qg = qg_row[b];
-                uint4 qu = qu_row[b];
-                float dg = __half2float(dg_row[b]);
-                float du = __half2float(du_row[b]);
-                int32_t g0 = (int32_t)(qg.x & 0x0F0F0F0Fu), g1 = (int32_t)(qg.y & 0x0F0F0F0Fu);
-                int32_t g2 = (int32_t)(qg.z & 0x0F0F0F0Fu), g3 = (int32_t)(qg.w & 0x0F0F0F0Fu);
-                int32_t g4 = (int32_t)((qg.x >> 4) & 0x0F0F0F0Fu), g5 = (int32_t)((qg.y >> 4) & 0x0F0F0F0Fu);
-                int32_t g6 = (int32_t)((qg.z >> 4) & 0x0F0F0F0Fu), g7 = (int32_t)((qg.w >> 4) & 0x0F0F0F0Fu);
-                int32_t u0 = (int32_t)(qu.x & 0x0F0F0F0Fu), u1 = (int32_t)(qu.y & 0x0F0F0F0Fu);
-                int32_t u2 = (int32_t)(qu.z & 0x0F0F0F0Fu), u3 = (int32_t)(qu.w & 0x0F0F0F0Fu);
-                int32_t u4 = (int32_t)((qu.x >> 4) & 0x0F0F0F0Fu), u5 = (int32_t)((qu.y >> 4) & 0x0F0F0F0Fu);
-                int32_t u6 = (int32_t)((qu.z >> 4) & 0x0F0F0F0Fu), u7 = (int32_t)((qu.w >> 4) & 0x0F0F0F0Fu);
-                const q8_1_blk xbs[4] = {
-                    Xq[(size_t)t0i * nblk + b], Xq[(size_t)t1i * nblk + b],
-                    Xq[(size_t)t2i * nblk + b], Xq[(size_t)t3i * nblk + b]
-                };
-                float* agp[4] = { &ag0, &ag1, &ag2, &ag3 };
-                float* aup[4] = { &au0, &au1, &au2, &au3 };
-#pragma unroll
-                for (int m = 0; m < 4; ++m) {
-                    int32_t sg = 0, su = 0;
-                    sg = __builtin_amdgcn_sudot4(false, g0, true, xbs[m].q[0], sg, false);
-                    sg = __builtin_amdgcn_sudot4(false, g1, true, xbs[m].q[1], sg, false);
-                    sg = __builtin_amdgcn_sudot4(false, g2, true, xbs[m].q[2], sg, false);
-                    sg = __builtin_amdgcn_sudot4(false, g3, true, xbs[m].q[3], sg, false);
-                    sg = __builtin_amdgcn_sudot4(false, g4, true, xbs[m].q[4], sg, false);
-                    sg = __builtin_amdgcn_sudot4(false, g5, true, xbs[m].q[5], sg, false);
-                    sg = __builtin_amdgcn_sudot4(false, g6, true, xbs[m].q[6], sg, false);
-                    sg = __builtin_amdgcn_sudot4(false, g7, true, xbs[m].q[7], sg, false);
-                    *agp[m] = fmaf(dg * xbs[m].d, (float)(sg - 8 * xbs[m].s), *agp[m]);
-                    su = __builtin_amdgcn_sudot4(false, u0, true, xbs[m].q[0], su, false);
-                    su = __builtin_amdgcn_sudot4(false, u1, true, xbs[m].q[1], su, false);
-                    su = __builtin_amdgcn_sudot4(false, u2, true, xbs[m].q[2], su, false);
-                    su = __builtin_amdgcn_sudot4(false, u3, true, xbs[m].q[3], su, false);
-                    su = __builtin_amdgcn_sudot4(false, u4, true, xbs[m].q[4], su, false);
-                    su = __builtin_amdgcn_sudot4(false, u5, true, xbs[m].q[5], su, false);
-                    su = __builtin_amdgcn_sudot4(false, u6, true, xbs[m].q[6], su, false);
-                    su = __builtin_amdgcn_sudot4(false, u7, true, xbs[m].q[7], su, false);
-                    *aup[m] = fmaf(du * xbs[m].d, (float)(su - 8 * xbs[m].s), *aup[m]);
-                }
-            }
-        }
-        float g0 = s_warp_sum8(ag0) * sc, u0 = s_warp_sum8(au0) * sc;
-        float g1 = s_warp_sum8(ag1) * sc, u1 = s_warp_sum8(au1) * sc;
-        float g2 = s_warp_sum8(ag2) * sc, u2 = s_warp_sum8(au2) * sc;
-        float g3 = s_warp_sum8(ag3) * sc, u3 = s_warp_sum8(au3) * sc;
-        if (lane8 == 0) {
-            if (row < n_ff) {
-                sm_v[0][grp] = (beta * tanhf(g0 / beta) / (1.0f + expf(-g0))) * ((lb > 0.0f) ? (lb * tanhf(u0 / lb)) : u0);
-                sm_v[1][grp] = (beta * tanhf(g1 / beta) / (1.0f + expf(-g1))) * ((lb > 0.0f) ? (lb * tanhf(u1 / lb)) : u1);
-                sm_v[2][grp] = (beta * tanhf(g2 / beta) / (1.0f + expf(-g2))) * ((lb > 0.0f) ? (lb * tanhf(u2 / lb)) : u2);
-                sm_v[3][grp] = (beta * tanhf(g3 / beta) / (1.0f + expf(-g3))) * ((lb > 0.0f) ? (lb * tanhf(u3 / lb)) : u3);
-            } else {
-                sm_v[0][grp] = 0.0f; sm_v[1][grp] = 0.0f; sm_v[2][grp] = 0.0f; sm_v[3][grp] = 0.0f;
-            }
-        }
-        __syncthreads();
-        if (wid < 4) {
-            int ti = (wid == 0) ? t0i : ((wid == 1) ? t1i : ((wid == 2) ? t2i : t3i));
-            int si = (wid == 0) ? s0i : ((wid == 1) ? s1i : ((wid == 2) ? s2i : s3i));
-            size_t qidx = ((size_t)ti * n_used + si) * qblk_per_slot + blockIdx.x;
-            store_q8_1_from_warp(sm_v[wid][lane], lane, act_q + qidx, sm_q[wid]);
+            store_q8_1_from_warp(sm_v[1][lane], lane, act_q + qidx, nullptr);
         }
         return;
     }
 
     for (int t0 = z_id * 8; t0 < cnt; t0 += z_n * 8) {
         int nt = min(8, cnt - t0);
-        int tids[8];
-        int sids[8];
-        for (int m = 0; m < nt; ++m) {
-            tids[m] = tok_sorted[off0 + t0 + m];
-            sids[m] = slot_sorted[off0 + t0 + m];
+        if (tid < nt) {
+            sm_tids[tid] = tok_sorted[off0 + t0 + tid];
+            sm_sids[tid] = slot_sorted[off0 + t0 + tid];
         }
+        __syncthreads();
         float ag[8] = {0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
         float au[8] = {0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
-        if (row < n_ff) {
-            if (nt == 8) {
-                const q8_1_blk* xps[8] = {
-                    Xq + (size_t)tids[0] * nblk, Xq + (size_t)tids[1] * nblk,
-                    Xq + (size_t)tids[2] * nblk, Xq + (size_t)tids[3] * nblk,
-                    Xq + (size_t)tids[4] * nblk, Xq + (size_t)tids[5] * nblk,
-                    Xq + (size_t)tids[6] * nblk, Xq + (size_t)tids[7] * nblk
-                };
-                for (int b = lane8; b < nblk; b += 8) {
-                    uint4 qg = qg_row[b];
-                    uint4 qu = qu_row[b];
-                    float dg = __half2float(dg_row[b]);
-                    float du = __half2float(du_row[b]);
-                    int32_t g0 = (int32_t)(qg.x & 0x0F0F0F0Fu), g1 = (int32_t)(qg.y & 0x0F0F0F0Fu);
-                    int32_t g2 = (int32_t)(qg.z & 0x0F0F0F0Fu), g3 = (int32_t)(qg.w & 0x0F0F0F0Fu);
-                    int32_t g4 = (int32_t)((qg.x >> 4) & 0x0F0F0F0Fu), g5 = (int32_t)((qg.y >> 4) & 0x0F0F0F0Fu);
-                    int32_t g6 = (int32_t)((qg.z >> 4) & 0x0F0F0F0Fu), g7 = (int32_t)((qg.w >> 4) & 0x0F0F0F0Fu);
-                    int32_t u0 = (int32_t)(qu.x & 0x0F0F0F0Fu), u1 = (int32_t)(qu.y & 0x0F0F0F0Fu);
-                    int32_t u2 = (int32_t)(qu.z & 0x0F0F0F0Fu), u3 = (int32_t)(qu.w & 0x0F0F0F0Fu);
-                    int32_t u4 = (int32_t)((qu.x >> 4) & 0x0F0F0F0Fu), u5 = (int32_t)((qu.y >> 4) & 0x0F0F0F0Fu);
-                    int32_t u6 = (int32_t)((qu.z >> 4) & 0x0F0F0F0Fu), u7 = (int32_t)((qu.w >> 4) & 0x0F0F0F0Fu);
-#pragma unroll
-                    for (int m = 0; m < 8; ++m) {
-                        const q8_1_blk xb = xps[m][b];
-                        int32_t sg = 0, su = 0;
-                        sg = __builtin_amdgcn_sudot4(false, g0, true, xb.q[0], sg, false);
-                        sg = __builtin_amdgcn_sudot4(false, g1, true, xb.q[1], sg, false);
-                        sg = __builtin_amdgcn_sudot4(false, g2, true, xb.q[2], sg, false);
-                        sg = __builtin_amdgcn_sudot4(false, g3, true, xb.q[3], sg, false);
-                        sg = __builtin_amdgcn_sudot4(false, g4, true, xb.q[4], sg, false);
-                        sg = __builtin_amdgcn_sudot4(false, g5, true, xb.q[5], sg, false);
-                        sg = __builtin_amdgcn_sudot4(false, g6, true, xb.q[6], sg, false);
-                        sg = __builtin_amdgcn_sudot4(false, g7, true, xb.q[7], sg, false);
-                        ag[m] = fmaf(dg * xb.d, (float)(sg - 8 * xb.s), ag[m]);
-                        su = __builtin_amdgcn_sudot4(false, u0, true, xb.q[0], su, false);
-                        su = __builtin_amdgcn_sudot4(false, u1, true, xb.q[1], su, false);
-                        su = __builtin_amdgcn_sudot4(false, u2, true, xb.q[2], su, false);
-                        su = __builtin_amdgcn_sudot4(false, u3, true, xb.q[3], su, false);
-                        su = __builtin_amdgcn_sudot4(false, u4, true, xb.q[4], su, false);
-                        su = __builtin_amdgcn_sudot4(false, u5, true, xb.q[5], su, false);
-                        su = __builtin_amdgcn_sudot4(false, u6, true, xb.q[6], su, false);
-                        su = __builtin_amdgcn_sudot4(false, u7, true, xb.q[7], su, false);
-                        au[m] = fmaf(du * xb.d, (float)(su - 8 * xb.s), au[m]);
-                    }
+        for (int b0 = 0; b0 < nblk; b0 += 16) {
+            for (int i = tid; i < nt * 16; i += 256) {
+                int m = i >> 4;
+                int tb = i & 15;
+                if (b0 + tb < nblk) {
+                    sm_x.x8[m][tb] = Xq[(size_t)sm_tids[m] * nblk + b0 + tb];
                 }
-            } else {
-                for (int b = lane8; b < nblk; b += 8) {
-                    uint4 qg = qg_row[b];
-                    uint4 qu = qu_row[b];
-                    float dg = __half2float(dg_row[b]);
-                    float du = __half2float(du_row[b]);
-                    int32_t g0 = (int32_t)(qg.x & 0x0F0F0F0Fu), g1 = (int32_t)(qg.y & 0x0F0F0F0Fu);
-                    int32_t g2 = (int32_t)(qg.z & 0x0F0F0F0Fu), g3 = (int32_t)(qg.w & 0x0F0F0F0Fu);
-                    int32_t g4 = (int32_t)((qg.x >> 4) & 0x0F0F0F0Fu), g5 = (int32_t)((qg.y >> 4) & 0x0F0F0F0Fu);
-                    int32_t g6 = (int32_t)((qg.z >> 4) & 0x0F0F0F0Fu), g7 = (int32_t)((qg.w >> 4) & 0x0F0F0F0Fu);
-                    int32_t u0 = (int32_t)(qu.x & 0x0F0F0F0Fu), u1 = (int32_t)(qu.y & 0x0F0F0F0Fu);
-                    int32_t u2 = (int32_t)(qu.z & 0x0F0F0F0Fu), u3 = (int32_t)(qu.w & 0x0F0F0F0Fu);
-                    int32_t u4 = (int32_t)((qu.x >> 4) & 0x0F0F0F0Fu), u5 = (int32_t)((qu.y >> 4) & 0x0F0F0F0Fu);
-                    int32_t u6 = (int32_t)((qu.z >> 4) & 0x0F0F0F0Fu), u7 = (int32_t)((qu.w >> 4) & 0x0F0F0F0Fu);
-                    for (int m = 0; m < nt; ++m) {
-                        const q8_1_blk xb = Xq[(size_t)tids[m] * nblk + b];
-                        int32_t sg = 0, su = 0;
-                        sg = __builtin_amdgcn_sudot4(false, g0, true, xb.q[0], sg, false);
-                        sg = __builtin_amdgcn_sudot4(false, g1, true, xb.q[1], sg, false);
-                        sg = __builtin_amdgcn_sudot4(false, g2, true, xb.q[2], sg, false);
-                        sg = __builtin_amdgcn_sudot4(false, g3, true, xb.q[3], sg, false);
-                        sg = __builtin_amdgcn_sudot4(false, g4, true, xb.q[4], sg, false);
-                        sg = __builtin_amdgcn_sudot4(false, g5, true, xb.q[5], sg, false);
-                        sg = __builtin_amdgcn_sudot4(false, g6, true, xb.q[6], sg, false);
-                        sg = __builtin_amdgcn_sudot4(false, g7, true, xb.q[7], sg, false);
-                        ag[m] = fmaf(dg * xb.d, (float)(sg - 8 * xb.s), ag[m]);
-                        su = __builtin_amdgcn_sudot4(false, u0, true, xb.q[0], su, false);
-                        su = __builtin_amdgcn_sudot4(false, u1, true, xb.q[1], su, false);
-                        su = __builtin_amdgcn_sudot4(false, u2, true, xb.q[2], su, false);
-                        su = __builtin_amdgcn_sudot4(false, u3, true, xb.q[3], su, false);
-                        su = __builtin_amdgcn_sudot4(false, u4, true, xb.q[4], su, false);
-                        su = __builtin_amdgcn_sudot4(false, u5, true, xb.q[5], su, false);
-                        su = __builtin_amdgcn_sudot4(false, u6, true, xb.q[6], su, false);
-                        su = __builtin_amdgcn_sudot4(false, u7, true, xb.q[7], su, false);
-                        au[m] = fmaf(du * xb.d, (float)(su - 8 * xb.s), au[m]);
+            }
+            __syncthreads();
+            if (row < n_ff) {
+#pragma unroll
+                for (int step = 0; step < 2; ++step) {
+                    int tb = step * 8 + lane8;
+                    int b = b0 + tb;
+                    if (b < nblk) {
+                        uint4 qg = qg_row[b];
+                        float dg = __half2float(dg_row[b]);
+                        int32_t w0 = (int32_t)(qg.x & 0x0F0F0F0Fu), w1 = (int32_t)(qg.y & 0x0F0F0F0Fu);
+                        int32_t w2 = (int32_t)(qg.z & 0x0F0F0F0Fu), w3 = (int32_t)(qg.w & 0x0F0F0F0Fu);
+                        int32_t w4 = (int32_t)((qg.x >> 4) & 0x0F0F0F0Fu), w5 = (int32_t)((qg.y >> 4) & 0x0F0F0F0Fu);
+                        int32_t w6 = (int32_t)((qg.z >> 4) & 0x0F0F0F0Fu), w7 = (int32_t)((qg.w >> 4) & 0x0F0F0F0Fu);
+#pragma unroll
+                        for (int m = 0; m < 8; ++m) {
+                            if (m < nt) {
+                                const q8_1_blk& xb = sm_x.x8[m][tb];
+                                int32_t s0 = 0, s1 = 0;
+                                s0 = __builtin_amdgcn_sudot4(false, w0, true, xb.q[0], s0, false);
+                                s1 = __builtin_amdgcn_sudot4(false, w1, true, xb.q[1], s1, false);
+                                s0 = __builtin_amdgcn_sudot4(false, w2, true, xb.q[2], s0, false);
+                                s1 = __builtin_amdgcn_sudot4(false, w3, true, xb.q[3], s1, false);
+                                s0 = __builtin_amdgcn_sudot4(false, w4, true, xb.q[4], s0, false);
+                                s1 = __builtin_amdgcn_sudot4(false, w5, true, xb.q[5], s1, false);
+                                s0 = __builtin_amdgcn_sudot4(false, w6, true, xb.q[6], s0, false);
+                                s1 = __builtin_amdgcn_sudot4(false, w7, true, xb.q[7], s1, false);
+                                ag[m] = fmaf(dg * xb.d, (float)((s0 + s1) - 8 * xb.s), ag[m]);
+                            }
+                        }
+                        uint4 qu = qu_row[b];
+                        float du = __half2float(du_row[b]);
+                        w0 = (int32_t)(qu.x & 0x0F0F0F0Fu); w1 = (int32_t)(qu.y & 0x0F0F0F0Fu);
+                        w2 = (int32_t)(qu.z & 0x0F0F0F0Fu); w3 = (int32_t)(qu.w & 0x0F0F0F0Fu);
+                        w4 = (int32_t)((qu.x >> 4) & 0x0F0F0F0Fu); w5 = (int32_t)((qu.y >> 4) & 0x0F0F0F0Fu);
+                        w6 = (int32_t)((qu.z >> 4) & 0x0F0F0F0Fu); w7 = (int32_t)((qu.w >> 4) & 0x0F0F0F0Fu);
+#pragma unroll
+                        for (int m = 0; m < 8; ++m) {
+                            if (m < nt) {
+                                const q8_1_blk& xb = sm_x.x8[m][tb];
+                                int32_t s0 = 0, s1 = 0;
+                                s0 = __builtin_amdgcn_sudot4(false, w0, true, xb.q[0], s0, false);
+                                s1 = __builtin_amdgcn_sudot4(false, w1, true, xb.q[1], s1, false);
+                                s0 = __builtin_amdgcn_sudot4(false, w2, true, xb.q[2], s0, false);
+                                s1 = __builtin_amdgcn_sudot4(false, w3, true, xb.q[3], s1, false);
+                                s0 = __builtin_amdgcn_sudot4(false, w4, true, xb.q[4], s0, false);
+                                s1 = __builtin_amdgcn_sudot4(false, w5, true, xb.q[5], s1, false);
+                                s0 = __builtin_amdgcn_sudot4(false, w6, true, xb.q[6], s0, false);
+                                s1 = __builtin_amdgcn_sudot4(false, w7, true, xb.q[7], s1, false);
+                                au[m] = fmaf(du * xb.d, (float)((s0 + s1) - 8 * xb.s), au[m]);
+                            }
+                        }
                     }
                 }
             }
+            __syncthreads();
         }
-        for (int m = 0; m < nt; ++m) {
-            float g = s_warp_sum8(ag[m]) * sc;
-            float u = s_warp_sum8(au[m]) * sc;
-            if (lane8 == 0) {
-                if (row < n_ff) {
-                    float sg = 1.0f / (1.0f + expf(-g));
-                    float act = beta * tanhf(g / beta) * sg;
-                    float up = (lb > 0.0f) ? (lb * tanhf(u / lb)) : u;
-                    sm_v[m][grp] = act * up;
-                } else {
-                    sm_v[m][grp] = 0.0f;
+#pragma unroll
+        for (int m = 0; m < 8; ++m) {
+            if (m < nt) {
+                float g = s_warp_sum8(ag[m]) * sc;
+                float u = s_warp_sum8(au[m]) * sc;
+                if (lane8 == 0) {
+                    if (row < n_ff) {
+                        float sg = 1.0f / (1.0f + exp2f(-g * S_LOG2E));
+                        float act = beta * tanhf(g * inv_beta) * sg;
+                        float up = (lb > 0.0f) ? (lb * tanhf(u * inv_lb)) : u;
+                        sm_v[m][grp] = act * up;
+                    } else {
+                        sm_v[m][grp] = 0.0f;
+                    }
                 }
             }
         }
         __syncthreads();
         if (wid < nt) {
-            size_t qidx = ((size_t)tids[wid] * n_used + sids[wid]) * qblk_per_slot + blockIdx.x;
-            store_q8_1_from_warp(sm_v[wid][lane], lane, act_q + qidx, sm_q[wid]);
+            size_t qidx = ((size_t)sm_tids[wid] * n_used + sm_sids[wid]) * qblk_per_slot + blockIdx.x;
+            store_q8_1_from_warp(sm_v[wid][lane], lane, act_q + qidx, nullptr);
         }
         __syncthreads();
     }

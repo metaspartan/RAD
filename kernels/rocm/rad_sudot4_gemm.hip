@@ -137,7 +137,7 @@ extern "C" __global__ void gemm_q8_0_sudot4_k(const uint8_t* __restrict__ W,
 
 
 template <int NT>
-__global__ void gemm_q4_0_sudot4_nt8_k(const uint8_t* __restrict__ W,
+__global__ __launch_bounds__(256) void gemm_q4_0_sudot4_nt8_k(const uint8_t* __restrict__ W,
                                        const q8_1_blk* __restrict__ Xq,
                                        float* __restrict__ Y,
                                        int n, int k) {

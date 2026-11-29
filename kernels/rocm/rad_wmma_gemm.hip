@@ -30,7 +30,7 @@ extern "C" __global__ void gemm_q4_0_wmma64_k(const uint8_t* __restrict__ W,
         float out[32][132];
     } sm;
 
-    int r_loc = tid >> 1;
+    int r_loc = (tid & 127) >> 1;
     int kb_load = tid & 1;
     int r_g0 = min(blk_row0 + r_loc, n - 1);
     int r_g1 = min(blk_row0 + r_loc + 64, n - 1);
@@ -62,6 +62,14 @@ extern "C" __global__ void gemm_q4_0_wmma64_k(const uint8_t* __restrict__ W,
                 sm.kloop.dw[buf][kb_load][r_loc] = __half2float(dr0[b]);
                 sm.kloop.wq[buf][kb_load][r_loc + 64] = qr1[b];
                 sm.kloop.dw[buf][kb_load][r_loc + 64] = __half2float(dr1[b]);
+            } else {
+                sm.kloop.wq[buf][kb_load][r_loc] = make_uint4(0, 0, 0, 0);
+                sm.kloop.dw[buf][kb_load][r_loc] = 0.0f;
+                sm.kloop.wq[buf][kb_load][r_loc + 64] = make_uint4(0, 0, 0, 0);
+                sm.kloop.dw[buf][kb_load][r_loc + 64] = 0.0f;
+            }
+        } else {
+            if (b < nblk) {
                 const w_q8_1_blk xb0 = xr0[b];
                 sm.kloop.xq[buf][kb_load][0][r_loc] = make_int2(xb0.q[0], xb0.q[1]);
                 sm.kloop.xq[buf][kb_load][1][r_loc] = make_int2(xb0.q[2], xb0.q[3]);
@@ -70,10 +78,6 @@ extern "C" __global__ void gemm_q4_0_wmma64_k(const uint8_t* __restrict__ W,
                 sm.kloop.xd[buf][kb_load][r_loc] = xb0.d;
                 sm.kloop.xs[buf][kb_load][r_loc] = 8 * xb0.s;
             } else {
-                sm.kloop.wq[buf][kb_load][r_loc] = make_uint4(0, 0, 0, 0);
-                sm.kloop.dw[buf][kb_load][r_loc] = 0.0f;
-                sm.kloop.wq[buf][kb_load][r_loc + 64] = make_uint4(0, 0, 0, 0);
-                sm.kloop.dw[buf][kb_load][r_loc + 64] = 0.0f;
                 sm.kloop.xd[buf][kb_load][r_loc] = 0.0f;
                 sm.kloop.xs[buf][kb_load][r_loc] = 0;
             }
@@ -109,35 +113,42 @@ extern "C" __global__ void gemm_q4_0_wmma64_k(const uint8_t* __restrict__ W,
                 wmma_i2_v b0_lo = {x0l.x, x0l.y};
                 wmma_i2_v b0_hi = {x0h.x, x0h.y};
 
+                wmma_i8_v c00 = {0, 0, 0, 0, 0, 0, 0, 0};
+                wmma_i8_v c10 = {0, 0, 0, 0, 0, 0, 0, 0};
+                c00 = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32_gfx12(false, a0_lo, true, b0_lo, c00, false);
+                c10 = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32_gfx12(false, a1_lo, true, b0_lo, c10, false);
+                c00 = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32_gfx12(false, a0_hi, true, b0_hi, c00, false);
+                c10 = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32_gfx12(false, a1_hi, true, b0_hi, c10, false);
+
+                float xd0 = sm.kloop.xd[cur][kb][n0 + col];
+                int32_t xs0 = sm.kloop.xs[cur][kb][n0 + col];
+#pragma unroll
+                for (int i = 0; i < 8; ++i) {
+                    float dw0 = sm.kloop.dw[cur][kb][m0 + half * 8 + i];
+                    float dw1 = sm.kloop.dw[cur][kb][m1 + half * 8 + i];
+                    acc00[i] = fmaf(dw0 * xd0, (float)(c00[i] - xs0), acc00[i]);
+                    acc10[i] = fmaf(dw1 * xd0, (float)(c10[i] - xs0), acc10[i]);
+                }
+
                 int2 x1l = sm.kloop.xq[cur][kb][half][n1 + col];
                 int2 x1h = sm.kloop.xq[cur][kb][2 + half][n1 + col];
                 wmma_i2_v b1_lo = {x1l.x, x1l.y};
                 wmma_i2_v b1_hi = {x1h.x, x1h.y};
 
-                wmma_i8_v c00 = {0, 0, 0, 0, 0, 0, 0, 0};
                 wmma_i8_v c01 = {0, 0, 0, 0, 0, 0, 0, 0};
-                wmma_i8_v c10 = {0, 0, 0, 0, 0, 0, 0, 0};
                 wmma_i8_v c11 = {0, 0, 0, 0, 0, 0, 0, 0};
-                c00 = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32_gfx12(false, a0_lo, true, b0_lo, c00, false);
-                c00 = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32_gfx12(false, a0_hi, true, b0_hi, c00, false);
                 c01 = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32_gfx12(false, a0_lo, true, b1_lo, c01, false);
-                c01 = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32_gfx12(false, a0_hi, true, b1_hi, c01, false);
-                c10 = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32_gfx12(false, a1_lo, true, b0_lo, c10, false);
-                c10 = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32_gfx12(false, a1_hi, true, b0_hi, c10, false);
                 c11 = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32_gfx12(false, a1_lo, true, b1_lo, c11, false);
+                c01 = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32_gfx12(false, a0_hi, true, b1_hi, c01, false);
                 c11 = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32_gfx12(false, a1_hi, true, b1_hi, c11, false);
 
-                float xd0 = sm.kloop.xd[cur][kb][n0 + col];
-                int32_t xs0 = sm.kloop.xs[cur][kb][n0 + col];
                 float xd1 = sm.kloop.xd[cur][kb][n1 + col];
                 int32_t xs1 = sm.kloop.xs[cur][kb][n1 + col];
 #pragma unroll
                 for (int i = 0; i < 8; ++i) {
                     float dw0 = sm.kloop.dw[cur][kb][m0 + half * 8 + i];
                     float dw1 = sm.kloop.dw[cur][kb][m1 + half * 8 + i];
-                    acc00[i] = fmaf(dw0 * xd0, (float)(c00[i] - xs0), acc00[i]);
                     acc01[i] = fmaf(dw0 * xd1, (float)(c01[i] - xs1), acc01[i]);
-                    acc10[i] = fmaf(dw1 * xd0, (float)(c10[i] - xs0), acc10[i]);
                     acc11[i] = fmaf(dw1 * xd1, (float)(c11[i] - xs1), acc11[i]);
                 }
             }
@@ -365,7 +376,7 @@ extern "C" __global__ void qkvrg_gemm_q4_wmma64_k(const uint8_t* __restrict__ wq
         float out[32][132];
     } sm;
 
-    int r_loc = tid >> 1;
+    int r_loc = (tid & 127) >> 1;
     int kb_load = tid & 1;
     int r_g0 = min(local_row0 + r_loc, n_out - 1);
     int r_g1 = min(local_row0 + r_loc + 64, n_out - 1);
@@ -390,13 +401,21 @@ extern "C" __global__ void qkvrg_gemm_q4_wmma64_k(const uint8_t* __restrict__ wq
     float acc11[8] = {0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
 
     auto load_tile = [&](int buf, int b0) {
+        int b = b0 + kb_load;
         if (tid < 128) {
-            int b = b0 + kb_load;
             if (b < nblk) {
                 sm.kloop.wq[buf][kb_load][r_loc] = qr0[b];
                 sm.kloop.dw[buf][kb_load][r_loc] = __half2float(dr0[b]);
                 sm.kloop.wq[buf][kb_load][r_loc + 64] = qr1[b];
                 sm.kloop.dw[buf][kb_load][r_loc + 64] = __half2float(dr1[b]);
+            } else {
+                sm.kloop.wq[buf][kb_load][r_loc] = make_uint4(0, 0, 0, 0);
+                sm.kloop.dw[buf][kb_load][r_loc] = 0.0f;
+                sm.kloop.wq[buf][kb_load][r_loc + 64] = make_uint4(0, 0, 0, 0);
+                sm.kloop.dw[buf][kb_load][r_loc + 64] = 0.0f;
+            }
+        } else {
+            if (b < nblk) {
                 const w_q8_1_blk xb0 = xr0[b];
                 sm.kloop.xq[buf][kb_load][0][r_loc] = make_int2(xb0.q[0], xb0.q[1]);
                 sm.kloop.xq[buf][kb_load][1][r_loc] = make_int2(xb0.q[2], xb0.q[3]);
@@ -405,10 +424,6 @@ extern "C" __global__ void qkvrg_gemm_q4_wmma64_k(const uint8_t* __restrict__ wq
                 sm.kloop.xd[buf][kb_load][r_loc] = xb0.d;
                 sm.kloop.xs[buf][kb_load][r_loc] = 8 * xb0.s;
             } else {
-                sm.kloop.wq[buf][kb_load][r_loc] = make_uint4(0, 0, 0, 0);
-                sm.kloop.dw[buf][kb_load][r_loc] = 0.0f;
-                sm.kloop.wq[buf][kb_load][r_loc + 64] = make_uint4(0, 0, 0, 0);
-                sm.kloop.dw[buf][kb_load][r_loc + 64] = 0.0f;
                 sm.kloop.xd[buf][kb_load][r_loc] = 0.0f;
                 sm.kloop.xs[buf][kb_load][r_loc] = 0;
             }
@@ -444,35 +459,42 @@ extern "C" __global__ void qkvrg_gemm_q4_wmma64_k(const uint8_t* __restrict__ wq
                 wmma_i2_v b0_lo = {x0l.x, x0l.y};
                 wmma_i2_v b0_hi = {x0h.x, x0h.y};
 
+                wmma_i8_v c00 = {0, 0, 0, 0, 0, 0, 0, 0};
+                wmma_i8_v c10 = {0, 0, 0, 0, 0, 0, 0, 0};
+                c00 = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32_gfx12(false, a0_lo, true, b0_lo, c00, false);
+                c10 = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32_gfx12(false, a1_lo, true, b0_lo, c10, false);
+                c00 = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32_gfx12(false, a0_hi, true, b0_hi, c00, false);
+                c10 = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32_gfx12(false, a1_hi, true, b0_hi, c10, false);
+
+                float xd0 = sm.kloop.xd[cur][kb][n0 + col];
+                int32_t xs0 = sm.kloop.xs[cur][kb][n0 + col];
+#pragma unroll
+                for (int i = 0; i < 8; ++i) {
+                    float dw0 = sm.kloop.dw[cur][kb][m0 + half * 8 + i];
+                    float dw1 = sm.kloop.dw[cur][kb][m1 + half * 8 + i];
+                    acc00[i] = fmaf(dw0 * xd0, (float)(c00[i] - xs0), acc00[i]);
+                    acc10[i] = fmaf(dw1 * xd0, (float)(c10[i] - xs0), acc10[i]);
+                }
+
                 int2 x1l = sm.kloop.xq[cur][kb][half][n1 + col];
                 int2 x1h = sm.kloop.xq[cur][kb][2 + half][n1 + col];
                 wmma_i2_v b1_lo = {x1l.x, x1l.y};
                 wmma_i2_v b1_hi = {x1h.x, x1h.y};
 
-                wmma_i8_v c00 = {0, 0, 0, 0, 0, 0, 0, 0};
                 wmma_i8_v c01 = {0, 0, 0, 0, 0, 0, 0, 0};
-                wmma_i8_v c10 = {0, 0, 0, 0, 0, 0, 0, 0};
                 wmma_i8_v c11 = {0, 0, 0, 0, 0, 0, 0, 0};
-                c00 = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32_gfx12(false, a0_lo, true, b0_lo, c00, false);
-                c00 = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32_gfx12(false, a0_hi, true, b0_hi, c00, false);
                 c01 = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32_gfx12(false, a0_lo, true, b1_lo, c01, false);
-                c01 = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32_gfx12(false, a0_hi, true, b1_hi, c01, false);
-                c10 = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32_gfx12(false, a1_lo, true, b0_lo, c10, false);
-                c10 = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32_gfx12(false, a1_hi, true, b0_hi, c10, false);
                 c11 = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32_gfx12(false, a1_lo, true, b1_lo, c11, false);
+                c01 = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32_gfx12(false, a0_hi, true, b1_hi, c01, false);
                 c11 = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32_gfx12(false, a1_hi, true, b1_hi, c11, false);
 
-                float xd0 = sm.kloop.xd[cur][kb][n0 + col];
-                int32_t xs0 = sm.kloop.xs[cur][kb][n0 + col];
                 float xd1 = sm.kloop.xd[cur][kb][n1 + col];
                 int32_t xs1 = sm.kloop.xs[cur][kb][n1 + col];
 #pragma unroll
                 for (int i = 0; i < 8; ++i) {
                     float dw0 = sm.kloop.dw[cur][kb][m0 + half * 8 + i];
                     float dw1 = sm.kloop.dw[cur][kb][m1 + half * 8 + i];
-                    acc00[i] = fmaf(dw0 * xd0, (float)(c00[i] - xs0), acc00[i]);
                     acc01[i] = fmaf(dw0 * xd1, (float)(c01[i] - xs1), acc01[i]);
-                    acc10[i] = fmaf(dw1 * xd0, (float)(c10[i] - xs0), acc10[i]);
                     acc11[i] = fmaf(dw1 * xd1, (float)(c11[i] - xs1), acc11[i]);
                 }
             }
@@ -1102,7 +1124,7 @@ extern "C" __global__ void moe_gu_q4_0_wmma_q8_k(const uint8_t* __restrict__ W,
         float act[64][65];
     } sm;
 
-    int r_loc = tid >> 1;
+    int r_loc = (tid & 127) >> 1;
     int kb_load = tid & 1;
     int r_g = min(blk_row0 + r_loc, n_ff - 1);
     const uint8_t* wg_p = W + (size_t)exp_id * exp_bytes + (size_t)r_g * rbytes;
@@ -1132,13 +1154,21 @@ extern "C" __global__ void moe_gu_q4_0_wmma_q8_k(const uint8_t* __restrict__ W,
         float au1[8] = {0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
 
         auto load_tile = [&](int buf, int b0) {
+            int b = b0 + kb_load;
             if (tid < 128) {
-                int b = b0 + kb_load;
                 if (b < nblk) {
                     sm.t.wg[buf][kb_load][r_loc] = qg_r[b];
                     sm.t.dg[buf][kb_load][r_loc] = __half2float(dg_r[b]);
                     sm.t.wu[buf][kb_load][r_loc] = qu_r[b];
                     sm.t.du[buf][kb_load][r_loc] = __half2float(du_r[b]);
+                } else {
+                    sm.t.wg[buf][kb_load][r_loc] = make_uint4(0, 0, 0, 0);
+                    sm.t.dg[buf][kb_load][r_loc] = 0.0f;
+                    sm.t.wu[buf][kb_load][r_loc] = make_uint4(0, 0, 0, 0);
+                    sm.t.du[buf][kb_load][r_loc] = 0.0f;
+                }
+            } else {
+                if (b < nblk) {
                     const w_q8_1_blk xb = xr[b];
                     sm.t.xq[buf][kb_load][0][r_loc] = make_int2(xb.q[0], xb.q[1]);
                     sm.t.xq[buf][kb_load][1][r_loc] = make_int2(xb.q[2], xb.q[3]);
@@ -1147,10 +1177,6 @@ extern "C" __global__ void moe_gu_q4_0_wmma_q8_k(const uint8_t* __restrict__ W,
                     sm.t.xd[buf][kb_load][r_loc] = xb.d;
                     sm.t.xs[buf][kb_load][r_loc] = 8 * xb.s;
                 } else {
-                    sm.t.wg[buf][kb_load][r_loc] = make_uint4(0, 0, 0, 0);
-                    sm.t.dg[buf][kb_load][r_loc] = 0.0f;
-                    sm.t.wu[buf][kb_load][r_loc] = make_uint4(0, 0, 0, 0);
-                    sm.t.du[buf][kb_load][r_loc] = 0.0f;
                     sm.t.xd[buf][kb_load][r_loc] = 0.0f;
                     sm.t.xs[buf][kb_load][r_loc] = 0;
                 }
@@ -1169,53 +1195,72 @@ extern "C" __global__ void moe_gu_q4_0_wmma_q8_k(const uint8_t* __restrict__ W,
 
 #pragma unroll
                 for (int kb = 0; kb < 2; ++kb) {
-                    uint4 qg = sm.t.wg[cur][kb][m0 + col];
-                    uint32_t g0 = half ? qg.z : qg.x;
-                    uint32_t g1 = half ? qg.w : qg.y;
-                    wmma_i2_v ag_lo = {(int32_t)(g0 & 0x0F0F0F0Fu), (int32_t)(g1 & 0x0F0F0F0Fu)};
-                    wmma_i2_v ag_hi = {(int32_t)((g0 >> 4) & 0x0F0F0F0Fu), (int32_t)((g1 >> 4) & 0x0F0F0F0Fu)};
+                    if (n0 < nt) {
+                        uint4 qg = sm.t.wg[cur][kb][m0 + col];
+                        uint32_t g0 = half ? qg.z : qg.x;
+                        uint32_t g1 = half ? qg.w : qg.y;
+                        wmma_i2_v ag_lo = {(int32_t)(g0 & 0x0F0F0F0Fu), (int32_t)(g1 & 0x0F0F0F0Fu)};
+                        wmma_i2_v ag_hi = {(int32_t)((g0 >> 4) & 0x0F0F0F0Fu), (int32_t)((g1 >> 4) & 0x0F0F0F0Fu)};
 
-                    uint4 qu = sm.t.wu[cur][kb][m0 + col];
-                    uint32_t u0 = half ? qu.z : qu.x;
-                    uint32_t u1 = half ? qu.w : qu.y;
-                    wmma_i2_v au_lo = {(int32_t)(u0 & 0x0F0F0F0Fu), (int32_t)(u1 & 0x0F0F0F0Fu)};
-                    wmma_i2_v au_hi = {(int32_t)((u0 >> 4) & 0x0F0F0F0Fu), (int32_t)((u1 >> 4) & 0x0F0F0F0Fu)};
+                        uint4 qu = sm.t.wu[cur][kb][m0 + col];
+                        uint32_t u0 = half ? qu.z : qu.x;
+                        uint32_t u1 = half ? qu.w : qu.y;
+                        wmma_i2_v au_lo = {(int32_t)(u0 & 0x0F0F0F0Fu), (int32_t)(u1 & 0x0F0F0F0Fu)};
+                        wmma_i2_v au_hi = {(int32_t)((u0 >> 4) & 0x0F0F0F0Fu), (int32_t)((u1 >> 4) & 0x0F0F0F0Fu)};
 
-                    int2 x0l = sm.t.xq[cur][kb][half][n0 + col];
-                    int2 x0h = sm.t.xq[cur][kb][2 + half][n0 + col];
-                    wmma_i2_v b0_lo = {x0l.x, x0l.y};
-                    wmma_i2_v b0_hi = {x0h.x, x0h.y};
+                        int2 x0l = sm.t.xq[cur][kb][half][n0 + col];
+                        int2 x0h = sm.t.xq[cur][kb][2 + half][n0 + col];
+                        wmma_i2_v b0_lo = {x0l.x, x0l.y};
+                        wmma_i2_v b0_hi = {x0h.x, x0h.y};
 
-                    int2 x1l = sm.t.xq[cur][kb][half][n1 + col];
-                    int2 x1h = sm.t.xq[cur][kb][2 + half][n1 + col];
-                    wmma_i2_v b1_lo = {x1l.x, x1l.y};
-                    wmma_i2_v b1_hi = {x1h.x, x1h.y};
+                        wmma_i8_v cg0 = {0, 0, 0, 0, 0, 0, 0, 0};
+                        wmma_i8_v cu0 = {0, 0, 0, 0, 0, 0, 0, 0};
+                        if (n1 < nt) {
+                            int2 x1l = sm.t.xq[cur][kb][half][n1 + col];
+                            int2 x1h = sm.t.xq[cur][kb][2 + half][n1 + col];
+                            wmma_i2_v b1_lo = {x1l.x, x1l.y};
+                            wmma_i2_v b1_hi = {x1h.x, x1h.y};
 
-                    wmma_i8_v cg0 = {0, 0, 0, 0, 0, 0, 0, 0};
-                    wmma_i8_v cu0 = {0, 0, 0, 0, 0, 0, 0, 0};
-                    wmma_i8_v cg1 = {0, 0, 0, 0, 0, 0, 0, 0};
-                    wmma_i8_v cu1 = {0, 0, 0, 0, 0, 0, 0, 0};
-                    cg0 = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32_gfx12(false, ag_lo, true, b0_lo, cg0, false);
-                    cg0 = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32_gfx12(false, ag_hi, true, b0_hi, cg0, false);
-                    cu0 = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32_gfx12(false, au_lo, true, b0_lo, cu0, false);
-                    cu0 = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32_gfx12(false, au_hi, true, b0_hi, cu0, false);
-                    cg1 = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32_gfx12(false, ag_lo, true, b1_lo, cg1, false);
-                    cg1 = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32_gfx12(false, ag_hi, true, b1_hi, cg1, false);
-                    cu1 = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32_gfx12(false, au_lo, true, b1_lo, cu1, false);
-                    cu1 = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32_gfx12(false, au_hi, true, b1_hi, cu1, false);
+                            wmma_i8_v cg1 = {0, 0, 0, 0, 0, 0, 0, 0};
+                            wmma_i8_v cu1 = {0, 0, 0, 0, 0, 0, 0, 0};
+                            cg0 = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32_gfx12(false, ag_lo, true, b0_lo, cg0, false);
+                            cg0 = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32_gfx12(false, ag_hi, true, b0_hi, cg0, false);
+                            cu0 = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32_gfx12(false, au_lo, true, b0_lo, cu0, false);
+                            cu0 = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32_gfx12(false, au_hi, true, b0_hi, cu0, false);
+                            cg1 = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32_gfx12(false, ag_lo, true, b1_lo, cg1, false);
+                            cg1 = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32_gfx12(false, ag_hi, true, b1_hi, cg1, false);
+                            cu1 = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32_gfx12(false, au_lo, true, b1_lo, cu1, false);
+                            cu1 = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32_gfx12(false, au_hi, true, b1_hi, cu1, false);
 
-                    float xd0 = sm.t.xd[cur][kb][n0 + col];
-                    int32_t xs0 = sm.t.xs[cur][kb][n0 + col];
-                    float xd1 = sm.t.xd[cur][kb][n1 + col];
-                    int32_t xs1 = sm.t.xs[cur][kb][n1 + col];
+                            float xd0 = sm.t.xd[cur][kb][n0 + col];
+                            int32_t xs0 = sm.t.xs[cur][kb][n0 + col];
+                            float xd1 = sm.t.xd[cur][kb][n1 + col];
+                            int32_t xs1 = sm.t.xs[cur][kb][n1 + col];
 #pragma unroll
-                    for (int i = 0; i < 8; ++i) {
-                        float dgi = sm.t.dg[cur][kb][m0 + half * 8 + i];
-                        float dui = sm.t.du[cur][kb][m0 + half * 8 + i];
-                        ag0[i] = fmaf(dgi * xd0, (float)(cg0[i] - xs0), ag0[i]);
-                        au0[i] = fmaf(dui * xd0, (float)(cu0[i] - xs0), au0[i]);
-                        ag1[i] = fmaf(dgi * xd1, (float)(cg1[i] - xs1), ag1[i]);
-                        au1[i] = fmaf(dui * xd1, (float)(cu1[i] - xs1), au1[i]);
+                            for (int i = 0; i < 8; ++i) {
+                                float dgi = sm.t.dg[cur][kb][m0 + half * 8 + i];
+                                float dui = sm.t.du[cur][kb][m0 + half * 8 + i];
+                                ag0[i] = fmaf(dgi * xd0, (float)(cg0[i] - xs0), ag0[i]);
+                                au0[i] = fmaf(dui * xd0, (float)(cu0[i] - xs0), au0[i]);
+                                ag1[i] = fmaf(dgi * xd1, (float)(cg1[i] - xs1), ag1[i]);
+                                au1[i] = fmaf(dui * xd1, (float)(cu1[i] - xs1), au1[i]);
+                            }
+                        } else {
+                            cg0 = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32_gfx12(false, ag_lo, true, b0_lo, cg0, false);
+                            cg0 = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32_gfx12(false, ag_hi, true, b0_hi, cg0, false);
+                            cu0 = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32_gfx12(false, au_lo, true, b0_lo, cu0, false);
+                            cu0 = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32_gfx12(false, au_hi, true, b0_hi, cu0, false);
+
+                            float xd0 = sm.t.xd[cur][kb][n0 + col];
+                            int32_t xs0 = sm.t.xs[cur][kb][n0 + col];
+#pragma unroll
+                            for (int i = 0; i < 8; ++i) {
+                                float dgi = sm.t.dg[cur][kb][m0 + half * 8 + i];
+                                float dui = sm.t.du[cur][kb][m0 + half * 8 + i];
+                                ag0[i] = fmaf(dgi * xd0, (float)(cg0[i] - xs0), ag0[i]);
+                                au0[i] = fmaf(dui * xd0, (float)(cu0[i] - xs0), au0[i]);
+                            }
+                        }
                     }
                 }
                 if (b0 + 2 < nblk) {

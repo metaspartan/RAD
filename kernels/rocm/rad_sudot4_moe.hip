@@ -506,7 +506,7 @@ extern "C" __global__ void moe_gu_q4_0_sudot4_k(const uint8_t* __restrict__ W,
 
 
 template <bool USE_LDS>
-__global__ void moe_dn_q4_0_sudot4_t(const uint8_t* __restrict__ W,
+__global__ __launch_bounds__(128, 6) void moe_dn_q4_0_sudot4_t(const uint8_t* __restrict__ W,
                                      const q8_1_blk* __restrict__ act_q,
                                      const int* __restrict__ exp_counts,
                                      const int* __restrict__ exp_offsets,
@@ -534,7 +534,7 @@ __global__ void moe_dn_q4_0_sudot4_t(const uint8_t* __restrict__ W,
     const uint8_t* wrow = valid ? (W + (size_t)exp_id * exp_bytes + (size_t)row * row_bytes) : W;
     const uint4* qrow = reinterpret_cast<const uint4*>(wrow);
     const __half* drow = reinterpret_cast<const __half*>(wrow + (size_t)nblk * 16);
-    __shared__ q8_1_blk sm_act[USE_LDS ? 8 : 1][USE_LDS ? 32 : 1];
+    __shared__ q8_1_blk sm_act[USE_LDS ? 8 : 1][USE_LDS ? 40 : 1];
     __shared__ int sm_tids[8];
     __shared__ int sm_sids[8];
 
@@ -547,9 +547,21 @@ __global__ void moe_dn_q4_0_sudot4_t(const uint8_t* __restrict__ W,
         }
         if (!valid) return;
         float acc0 = 0.0f;
-        for (int b = lane4; b < nblk; b += 4) {
-            const q8_1_blk ab = USE_LDS ? sm_act[0][b] : ap0[b];
-            acc0 += dot_q4_soa_q8_1_blk(qrow[b], __half2float(drow[b]), ab);
+        if (lane4 < nblk) {
+            uint4 q4 = qrow[lane4];
+            __half dh = drow[lane4];
+            for (int b = lane4; b < nblk; b += 4) {
+                uint4 q4_n;
+                __half dh_n;
+                if (b + 4 < nblk) {
+                    q4_n = qrow[b + 4];
+                    dh_n = drow[b + 4];
+                }
+                const q8_1_blk ab = USE_LDS ? sm_act[0][b] : ap0[b];
+                acc0 += dot_q4_soa_q8_1_blk(q4, __half2float(dh), ab);
+                q4 = q4_n;
+                dh = dh_n;
+            }
         }
         float v = s_warp_sum4(acc0) * wt_sorted[off0];
         if (lane4 == 0) atomicAdd(&y_out[(size_t)tid0 * n_embd + row], v);
@@ -579,26 +591,33 @@ __global__ void moe_dn_q4_0_sudot4_t(const uint8_t* __restrict__ W,
             __syncthreads();
         }
         float acc[8] = {0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
-        if (valid) {
+        if (valid && lane4 < nblk) {
+            uint4 q4 = qrow[lane4];
+            __half dh = drow[lane4];
             for (int b = lane4; b < nblk; b += 4) {
-                uint4 q4 = qrow[b];
-                float dw = __half2float(drow[b]);
+                uint4 q4_n;
+                __half dh_n;
+                if (b + 4 < nblk) {
+                    q4_n = qrow[b + 4];
+                    dh_n = drow[b + 4];
+                }
+                float dw = __half2float(dh);
                 int32_t w0 = (int32_t)(q4.x & 0x0F0F0F0Fu), w1 = (int32_t)(q4.y & 0x0F0F0F0Fu);
                 int32_t w2 = (int32_t)(q4.z & 0x0F0F0F0Fu), w3 = (int32_t)(q4.w & 0x0F0F0F0Fu);
                 int32_t w4 = (int32_t)((q4.x >> 4) & 0x0F0F0F0Fu), w5 = (int32_t)((q4.y >> 4) & 0x0F0F0F0Fu);
                 int32_t w6 = (int32_t)((q4.z >> 4) & 0x0F0F0F0Fu), w7 = (int32_t)((q4.w >> 4) & 0x0F0F0F0Fu);
                 auto step_dn = [&](int m) {
                     const q8_1_blk ab = USE_LDS ? sm_act[m][b] : act_q[((size_t)sm_tids[m] * n_used + sm_sids[m]) * nblk + b];
-                    int32_t sumi = 0;
-                    sumi = __builtin_amdgcn_sudot4(false, w0, true, ab.q[0], sumi, false);
-                    sumi = __builtin_amdgcn_sudot4(false, w1, true, ab.q[1], sumi, false);
-                    sumi = __builtin_amdgcn_sudot4(false, w2, true, ab.q[2], sumi, false);
-                    sumi = __builtin_amdgcn_sudot4(false, w3, true, ab.q[3], sumi, false);
-                    sumi = __builtin_amdgcn_sudot4(false, w4, true, ab.q[4], sumi, false);
-                    sumi = __builtin_amdgcn_sudot4(false, w5, true, ab.q[5], sumi, false);
-                    sumi = __builtin_amdgcn_sudot4(false, w6, true, ab.q[6], sumi, false);
-                    sumi = __builtin_amdgcn_sudot4(false, w7, true, ab.q[7], sumi, false);
-                    acc[m] = fmaf(dw * ab.d, (float)(sumi - 8 * ab.s), acc[m]);
+                    int32_t s0 = 0, s1 = 0;
+                    s0 = __builtin_amdgcn_sudot4(false, w0, true, ab.q[0], s0, false);
+                    s1 = __builtin_amdgcn_sudot4(false, w1, true, ab.q[1], s1, false);
+                    s0 = __builtin_amdgcn_sudot4(false, w2, true, ab.q[2], s0, false);
+                    s1 = __builtin_amdgcn_sudot4(false, w3, true, ab.q[3], s1, false);
+                    s0 = __builtin_amdgcn_sudot4(false, w4, true, ab.q[4], s0, false);
+                    s1 = __builtin_amdgcn_sudot4(false, w5, true, ab.q[5], s1, false);
+                    s0 = __builtin_amdgcn_sudot4(false, w6, true, ab.q[6], s0, false);
+                    s1 = __builtin_amdgcn_sudot4(false, w7, true, ab.q[7], s1, false);
+                    acc[m] = fmaf(dw * ab.d, (float)((s0 + s1) - 8 * ab.s), acc[m]);
                 };
                 if (nt == 2) {
                     step_dn(0); step_dn(1);
@@ -612,6 +631,8 @@ __global__ void moe_dn_q4_0_sudot4_t(const uint8_t* __restrict__ W,
                 } else {
                     for (int m = 0; m < nt; ++m) step_dn(m);
                 }
+                q4 = q4_n;
+                dh = dh_n;
             }
             for (int m = 0; m < nt; ++m) {
                 float v = s_warp_sum4(acc[m]) * wt_sorted[off0 + t0 + m];
@@ -624,7 +645,7 @@ __global__ void moe_dn_q4_0_sudot4_t(const uint8_t* __restrict__ W,
 
 
 template <int NT>
-__global__ void qkvrg_q4_nt_k(const uint8_t* __restrict__ wq,
+__global__ __launch_bounds__(256, 4) void qkvrg_q4_nt_k(const uint8_t* __restrict__ wq,
                               const uint8_t* __restrict__ wk,
                               const uint8_t* __restrict__ wv,
                               const uint8_t* __restrict__ wr,
@@ -713,17 +734,17 @@ __global__ void qkvrg_q4_nt_k(const uint8_t* __restrict__ wq,
                 int32_t w7 = (int32_t)((q4.w >> 4) & 0x0F0F0F0Fu);
 #pragma unroll
                 for (int m = 0; m < NT; ++m) {
-                    const q8_1_blk xb = sm_x[m][lane8];
-                    int32_t sumi = 0;
-                    sumi = __builtin_amdgcn_sudot4(false, w0, true, xb.q[0], sumi, false);
-                    sumi = __builtin_amdgcn_sudot4(false, w1, true, xb.q[1], sumi, false);
-                    sumi = __builtin_amdgcn_sudot4(false, w2, true, xb.q[2], sumi, false);
-                    sumi = __builtin_amdgcn_sudot4(false, w3, true, xb.q[3], sumi, false);
-                    sumi = __builtin_amdgcn_sudot4(false, w4, true, xb.q[4], sumi, false);
-                    sumi = __builtin_amdgcn_sudot4(false, w5, true, xb.q[5], sumi, false);
-                    sumi = __builtin_amdgcn_sudot4(false, w6, true, xb.q[6], sumi, false);
-                    sumi = __builtin_amdgcn_sudot4(false, w7, true, xb.q[7], sumi, false);
-                    acc[m] = fmaf(dw * xb.d, (float)(sumi - 8 * xb.s), acc[m]);
+                    const q8_1_blk& xb = sm_x[m][lane8];
+                    int32_t s0 = 0, s1 = 0;
+                    s0 = __builtin_amdgcn_sudot4(false, w0, true, xb.q[0], s0, false);
+                    s1 = __builtin_amdgcn_sudot4(false, w1, true, xb.q[1], s1, false);
+                    s0 = __builtin_amdgcn_sudot4(false, w2, true, xb.q[2], s0, false);
+                    s1 = __builtin_amdgcn_sudot4(false, w3, true, xb.q[3], s1, false);
+                    s0 = __builtin_amdgcn_sudot4(false, w4, true, xb.q[4], s0, false);
+                    s1 = __builtin_amdgcn_sudot4(false, w5, true, xb.q[5], s1, false);
+                    s0 = __builtin_amdgcn_sudot4(false, w6, true, xb.q[6], s0, false);
+                    s1 = __builtin_amdgcn_sudot4(false, w7, true, xb.q[7], s1, false);
+                    acc[m] = fmaf(dw * xb.d, (float)((s0 + s1) - 8 * xb.s), acc[m]);
                 }
             }
             __syncthreads();
@@ -830,7 +851,7 @@ __global__ void qkvrg_q4_nt_k(const uint8_t* __restrict__ wq,
 
 
 template <int NT>
-__global__ void wo_conv_res_q4_nt_snap_k(const uint8_t* __restrict__ W,
+__global__ __launch_bounds__(256, 4) void wo_conv_res_q4_nt_snap_k(const uint8_t* __restrict__ W,
                                          const q8_1_blk* __restrict__ Xq,
                                          const float* __restrict__ conv_w,
                                          float* __restrict__ hist,
@@ -1022,7 +1043,7 @@ extern "C" int ink_moe_dn_q4_0_sudot4(hipStream_t s, const uint8_t* W, const voi
     int gy = (B * n_used < 128) ? (B * n_used) : 128;
     int gz = (B >= 40) ? 4 : ((B >= 20) ? 2 : 1);
     zero_buf_f32_k<<<dim3((tot + 255) / 256), dim3(256), 0, s>>>(y_out, tot);
-    if ((n_ff >> 5) <= 32) {
+    if ((n_ff >> 5) <= 40) {
         moe_dn_q4_0_sudot4_t<true><<<dim3((n_embd + 31) / 32, gy, gz), dim3(128), 0, s>>>(W, (const q8_1_blk*)act_q, exp_counts, exp_offsets, tok_sorted, slot_sorted, wt_sorted, y_out, n_embd, n_ff, n_used);
     } else {
         moe_dn_q4_0_sudot4_t<false><<<dim3((n_embd + 31) / 32, gy, gz), dim3(128), 0, s>>>(W, (const q8_1_blk*)act_q, exp_counts, exp_offsets, tok_sorted, slot_sorted, wt_sorted, y_out, n_embd, n_ff, n_used);
@@ -1034,7 +1055,7 @@ extern "C" int ink_moe_dn_q4_0_sudot4(hipStream_t s, const uint8_t* W, const voi
 extern "C" int ink_moe_dn_q4_0_sudot4_nozero(hipStream_t s, const uint8_t* W, const void* act_q, const int* exp_counts, const int* exp_offsets, const int* tok_sorted, const int* slot_sorted, const float* wt_sorted, float* y_out, int n_embd, int n_ff, int n_used, int B) {
     int gy = (B * n_used < 128) ? (B * n_used) : 128;
     int gz = (B >= 40) ? 4 : ((B >= 20) ? 2 : 1);
-    if ((n_ff >> 5) <= 32) {
+    if ((n_ff >> 5) <= 40) {
         moe_dn_q4_0_sudot4_t<true><<<dim3((n_embd + 31) / 32, gy, gz), dim3(128), 0, s>>>(W, (const q8_1_blk*)act_q, exp_counts, exp_offsets, tok_sorted, slot_sorted, wt_sorted, y_out, n_embd, n_ff, n_used);
     } else {
         moe_dn_q4_0_sudot4_t<false><<<dim3((n_embd + 31) / 32, gy, gz), dim3(128), 0, s>>>(W, (const q8_1_blk*)act_q, exp_counts, exp_offsets, tok_sorted, slot_sorted, wt_sorted, y_out, n_embd, n_ff, n_used);

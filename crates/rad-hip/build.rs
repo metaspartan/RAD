@@ -2,8 +2,17 @@ use std::{env, path::{Path, PathBuf}};
 
 fn main() {
     let rocm = env::var("ROCM_PATH").unwrap_or_else(|_| "/opt/rocm".into());
-    println!("cargo:rustc-link-search=native={}/lib", rocm);
-    let hip_rt = if Path::new(&format!("{rocm}/lib/libhipamd.so")).exists() {
+    let lib_dir = if Path::new(&format!("{rocm}/lib/libamdhip64.so")).exists()
+        || Path::new(&format!("{rocm}/lib/libhipamd.so")).exists()
+    {
+        format!("{rocm}/lib")
+    } else if Path::new(&format!("{rocm}/core/lib/libamdhip64.so")).exists() {
+        format!("{rocm}/core/lib")
+    } else {
+        format!("{rocm}/lib")
+    };
+    println!("cargo:rustc-link-search=native={lib_dir}");
+    let hip_rt = if Path::new(&format!("{lib_dir}/libhipamd.so")).exists() {
         "hipamd"
     } else {
         "amdhip64"
@@ -11,6 +20,7 @@ fn main() {
     println!("cargo:rustc-link-lib=dylib={hip_rt}");
     println!("cargo:rustc-link-lib=dylib=hipblas");
     println!("cargo:rustc-link-lib=dylib=rocblas");
+    println!("cargo:rerun-if-env-changed=ROCM_PATH");
 
     let out = PathBuf::from(env::var("OUT_DIR").unwrap());
     std::fs::write(
