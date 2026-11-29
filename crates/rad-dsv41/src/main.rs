@@ -96,7 +96,7 @@ fn run_bench_exl3(model_dir: &PathBuf, comm: &mut Tp2Comm) -> Result<()> {
 
         let d_x = CudaBuf::new(k * 2 * 16).map_err(CudaFail)?;
         let d_xrot = CudaBuf::new(k * 2 * 16).map_err(CudaFail)?;
-        let d_z = CudaBuf::new(n * 4 * 16).map_err(CudaFail)?;
+        let d_z = CudaBuf::new(n * 4 * 256).map_err(CudaFail)?;
         let d_y = CudaBuf::new(n * 2 * 16).map_err(CudaFail)?;
 
         for m in [1i32, 5i32, 16i32] {

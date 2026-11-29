@@ -343,42 +343,103 @@ extern "C" __global__ void moe_gu_q4_0_sudot4_k(const uint8_t* __restrict__ W,
     int cnt = exp_counts[exp_id];
     if (cnt == 0) return;
     int off0 = exp_offsets[exp_id];
-    int grp = threadIdx.x >> 3;
-    int lane8 = threadIdx.x & 7;
-    int row = blockIdx.x * 16 + grp;
-    if (row >= n_ff) return;
+    int tid = threadIdx.x;
+    int grp = tid >> 3;
+    int lane8 = tid & 7;
+    int row = blockIdx.x * 32 + grp;
+    bool valid = (row < n_ff);
 
     int nblk = k >> 5;
     size_t row_bytes = q4_soa_row_bytes(nblk);
     size_t exp_bytes = (size_t)(2 * n_ff) * row_bytes;
-    const uint8_t* wg = W + (size_t)exp_id * exp_bytes + (size_t)row * row_bytes;
-    const uint8_t* wu = W + (size_t)exp_id * exp_bytes + (size_t)(n_ff + row) * row_bytes;
+    const uint8_t* wg = valid ? (W + (size_t)exp_id * exp_bytes + (size_t)row * row_bytes) : W;
+    const uint8_t* wu = valid ? (W + (size_t)exp_id * exp_bytes + (size_t)(n_ff + row) * row_bytes) : W;
     const uint4* qg_row = reinterpret_cast<const uint4*>(wg);
     const __half* dg_row = reinterpret_cast<const __half*>(wg + (size_t)nblk * 16);
     const uint4* qu_row = reinterpret_cast<const uint4*>(wu);
     const __half* du_row = reinterpret_cast<const __half*>(wu + (size_t)nblk * 16);
     float sc = scales ? scales[exp_id] : 1.0f;
+    __shared__ q8_1_blk sm_x[8][8];
+    __shared__ int sm_tids[8];
 
     for (int t0 = 0; t0 < cnt; t0 += 8) {
         int nt = min(8, cnt - t0);
-        int tids[8];
-        for (int m = 0; m < nt; ++m) tids[m] = tok_sorted[off0 + t0 + m];
+        if (tid < nt) sm_tids[tid] = tok_sorted[off0 + t0 + tid];
+        __syncthreads();
+        if (nt == 1) {
+            int t_id0 = sm_tids[0];
+            float ag0 = 0.0f, au0 = 0.0f;
+            for (int b0 = 0; b0 < nblk; b0 += 8) {
+                int b = b0 + lane8;
+                uint4 qg = make_uint4(0u, 0u, 0u, 0u), qu = make_uint4(0u, 0u, 0u, 0u);
+                __half dhg = __float2half(0.0f), dhu = __float2half(0.0f);
+                if (valid && b < nblk) {
+                    qg = qg_row[b];
+                    qu = qu_row[b];
+                    dhg = dg_row[b];
+                    dhu = du_row[b];
+                }
+                if (tid < 8 && b0 + tid < nblk) {
+                    sm_x[0][tid] = Xq[(size_t)t_id0 * nblk + b0 + tid];
+                }
+                __syncthreads();
+                if (valid && b < nblk) {
+                    const q8_1_blk xb = sm_x[0][lane8];
+                    float x8 = (float)(8 * xb.s);
+                    int32_t sg = 0, su = 0;
+                    sg = __builtin_amdgcn_sudot4(false, (int32_t)(qg.x & 0x0F0F0F0Fu), true, xb.q[0], sg, false);
+                    su = __builtin_amdgcn_sudot4(false, (int32_t)(qu.x & 0x0F0F0F0Fu), true, xb.q[0], su, false);
+                    sg = __builtin_amdgcn_sudot4(false, (int32_t)(qg.y & 0x0F0F0F0Fu), true, xb.q[1], sg, false);
+                    su = __builtin_amdgcn_sudot4(false, (int32_t)(qu.y & 0x0F0F0F0Fu), true, xb.q[1], su, false);
+                    sg = __builtin_amdgcn_sudot4(false, (int32_t)(qg.z & 0x0F0F0F0Fu), true, xb.q[2], sg, false);
+                    su = __builtin_amdgcn_sudot4(false, (int32_t)(qu.z & 0x0F0F0F0Fu), true, xb.q[2], su, false);
+                    sg = __builtin_amdgcn_sudot4(false, (int32_t)(qg.w & 0x0F0F0F0Fu), true, xb.q[3], sg, false);
+                    su = __builtin_amdgcn_sudot4(false, (int32_t)(qu.w & 0x0F0F0F0Fu), true, xb.q[3], su, false);
+                    sg = __builtin_amdgcn_sudot4(false, (int32_t)((qg.x >> 4) & 0x0F0F0F0Fu), true, xb.q[4], sg, false);
+                    su = __builtin_amdgcn_sudot4(false, (int32_t)((qu.x >> 4) & 0x0F0F0F0Fu), true, xb.q[4], su, false);
+                    sg = __builtin_amdgcn_sudot4(false, (int32_t)((qg.y >> 4) & 0x0F0F0F0Fu), true, xb.q[5], sg, false);
+                    su = __builtin_amdgcn_sudot4(false, (int32_t)((qu.y >> 4) & 0x0F0F0F0Fu), true, xb.q[5], su, false);
+                    sg = __builtin_amdgcn_sudot4(false, (int32_t)((qg.z >> 4) & 0x0F0F0F0Fu), true, xb.q[6], sg, false);
+                    su = __builtin_amdgcn_sudot4(false, (int32_t)((qu.z >> 4) & 0x0F0F0F0Fu), true, xb.q[6], su, false);
+                    sg = __builtin_amdgcn_sudot4(false, (int32_t)((qg.w >> 4) & 0x0F0F0F0Fu), true, xb.q[7], sg, false);
+                    su = __builtin_amdgcn_sudot4(false, (int32_t)((qu.w >> 4) & 0x0F0F0F0Fu), true, xb.q[7], su, false);
+                    ag0 = fmaf(__half2float(dhg) * xb.d, (float)sg - x8, ag0);
+                    au0 = fmaf(__half2float(dhu) * xb.d, (float)su - x8, au0);
+                }
+                __syncthreads();
+            }
+            if (valid) {
+                float g = s_warp_sum8(ag0) * sc;
+                float u = s_warp_sum8(au0) * sc;
+                if (lane8 == 0) {
+                    float sg = 1.0f / (1.0f + expf(-g));
+                    float act = beta * tanhf(g / beta) * sg;
+                    float up = (lb > 0.0f) ? (lb * tanhf(u / lb)) : u;
+                    int sl = slot_sorted[off0 + t0];
+                    act_out[((size_t)t_id0 * n_used + sl) * n_ff + row] = act * up;
+                }
+            }
+            continue;
+        }
         float ag[8] = {0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
         float au[8] = {0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
-        if (lane8 < nblk) {
-            uint4 qg = qg_row[lane8];
-            uint4 qu = qu_row[lane8];
-            __half dhg = dg_row[lane8];
-            __half dhu = du_row[lane8];
-            for (int b = lane8; b < nblk; b += 8) {
-                uint4 qg_n, qu_n;
-                __half dhg_n, dhu_n;
-                if (b + 8 < nblk) {
-                    qg_n = qg_row[b + 8];
-                    qu_n = qu_row[b + 8];
-                    dhg_n = dg_row[b + 8];
-                    dhu_n = du_row[b + 8];
-                }
+        for (int b0 = 0; b0 < nblk; b0 += 8) {
+            int b = b0 + lane8;
+            uint4 qg = make_uint4(0u, 0u, 0u, 0u), qu = make_uint4(0u, 0u, 0u, 0u);
+            __half dhg = __float2half(0.0f), dhu = __float2half(0.0f);
+            if (valid && b < nblk) {
+                qg = qg_row[b];
+                qu = qu_row[b];
+                dhg = dg_row[b];
+                dhu = du_row[b];
+            }
+            if (tid < nt * 8) {
+                int tm = tid >> 3;
+                int tb = tid & 7;
+                if (b0 + tb < nblk) sm_x[tm][tb] = Xq[(size_t)sm_tids[tm] * nblk + b0 + tb];
+            }
+            __syncthreads();
+            if (valid && b < nblk) {
                 float dg = __half2float(dhg);
                 float du = __half2float(dhu);
                 int32_t wg0 = (int32_t)(qg.x & 0x0F0F0F0Fu), wg1 = (int32_t)(qg.y & 0x0F0F0F0Fu);
@@ -389,8 +450,8 @@ extern "C" __global__ void moe_gu_q4_0_sudot4_k(const uint8_t* __restrict__ W,
                 int32_t wu2 = (int32_t)(qu.z & 0x0F0F0F0Fu), wu3 = (int32_t)(qu.w & 0x0F0F0F0Fu);
                 int32_t wu4 = (int32_t)((qu.x >> 4) & 0x0F0F0F0Fu), wu5 = (int32_t)((qu.y >> 4) & 0x0F0F0F0Fu);
                 int32_t wu6 = (int32_t)((qu.z >> 4) & 0x0F0F0F0Fu), wu7 = (int32_t)((qu.w >> 4) & 0x0F0F0F0Fu);
-                for (int m = 0; m < nt; ++m) {
-                    const q8_1_blk xb = Xq[(size_t)tids[m] * nblk + b];
+                auto step_m = [&](int m) {
+                    const q8_1_blk xb = sm_x[m][lane8];
                     int32_t sg = 0, su = 0;
                     sg = __builtin_amdgcn_sudot4(false, wg0, true, xb.q[0], sg, false);
                     su = __builtin_amdgcn_sudot4(false, wu0, true, xb.q[0], su, false);
@@ -411,22 +472,33 @@ extern "C" __global__ void moe_gu_q4_0_sudot4_k(const uint8_t* __restrict__ W,
                     float x8 = (float)(8 * xb.s);
                     ag[m] = fmaf(dg * xb.d, (float)sg - x8, ag[m]);
                     au[m] = fmaf(du * xb.d, (float)su - x8, au[m]);
+                };
+                if (nt == 2) {
+                    step_m(0); step_m(1);
+                } else if (nt == 3) {
+                    step_m(0); step_m(1); step_m(2);
+                } else if (nt == 4) {
+                    step_m(0); step_m(1); step_m(2); step_m(3);
+                } else if (nt == 8) {
+#pragma unroll
+                    for (int m = 0; m < 8; ++m) step_m(m);
+                } else {
+                    for (int m = 0; m < nt; ++m) step_m(m);
                 }
-                qg = qg_n;
-                qu = qu_n;
-                dhg = dhg_n;
-                dhu = dhu_n;
             }
+            __syncthreads();
         }
-        for (int m = 0; m < nt; ++m) {
-            float g = s_warp_sum8(ag[m]) * sc;
-            float u = s_warp_sum8(au[m]) * sc;
-            if (lane8 == 0) {
-                float sg = 1.0f / (1.0f + expf(-g));
-                float act = beta * tanhf(g / beta) * sg;
-                float up = (lb > 0.0f) ? (lb * tanhf(u / lb)) : u;
-                int sl = slot_sorted[off0 + t0 + m];
-                act_out[((size_t)tids[m] * n_used + sl) * n_ff + row] = act * up;
+        if (valid) {
+            for (int m = 0; m < nt; ++m) {
+                float g = s_warp_sum8(ag[m]) * sc;
+                float u = s_warp_sum8(au[m]) * sc;
+                if (lane8 == 0) {
+                    float sg = 1.0f / (1.0f + expf(-g));
+                    float act = beta * tanhf(g / beta) * sg;
+                    float up = (lb > 0.0f) ? (lb * tanhf(u / lb)) : u;
+                    int sl = slot_sorted[off0 + t0 + m];
+                    act_out[((size_t)sm_tids[m] * n_used + sl) * n_ff + row] = act * up;
+                }
             }
         }
     }
@@ -463,6 +535,8 @@ __global__ void moe_dn_q4_0_sudot4_t(const uint8_t* __restrict__ W,
     const uint4* qrow = reinterpret_cast<const uint4*>(wrow);
     const __half* drow = reinterpret_cast<const __half*>(wrow + (size_t)nblk * 16);
     __shared__ q8_1_blk sm_act[USE_LDS ? 8 : 1][USE_LDS ? 32 : 1];
+    __shared__ int sm_tids[8];
+    __shared__ int sm_sids[8];
 
     if (cnt == 1) {
         int tid0 = tok_sorted[off0], sid0 = slot_sorted[off0];
@@ -481,284 +555,70 @@ __global__ void moe_dn_q4_0_sudot4_t(const uint8_t* __restrict__ W,
         if (lane4 == 0) atomicAdd(&y_out[(size_t)tid0 * n_embd + row], v);
         return;
     }
-    if (cnt == 2) {
-        int tid0 = tok_sorted[off0], sid0 = slot_sorted[off0];
-        int tid1 = tok_sorted[off0 + 1], sid1 = slot_sorted[off0 + 1];
-        const q8_1_blk* ap0 = act_q + ((size_t)tid0 * n_used + sid0) * nblk;
-        const q8_1_blk* ap1 = act_q + ((size_t)tid1 * n_used + sid1) * nblk;
-        if constexpr (USE_LDS) {
-            if (tid < nblk) sm_act[0][tid] = ap0[tid];
-            else if (tid < 2 * nblk) sm_act[1][tid - nblk] = ap1[tid - nblk];
-            __syncthreads();
-        }
-        if (!valid) return;
-        float acc0 = 0.0f, acc1 = 0.0f;
-        for (int b = lane4; b < nblk; b += 4) {
-            uint4 q4 = qrow[b];
-            float dw = __half2float(drow[b]);
-            int32_t w0 = (int32_t)(q4.x & 0x0F0F0F0Fu), w1 = (int32_t)(q4.y & 0x0F0F0F0Fu);
-            int32_t w2 = (int32_t)(q4.z & 0x0F0F0F0Fu), w3 = (int32_t)(q4.w & 0x0F0F0F0Fu);
-            int32_t w4 = (int32_t)((q4.x >> 4) & 0x0F0F0F0Fu), w5 = (int32_t)((q4.y >> 4) & 0x0F0F0F0Fu);
-            int32_t w6 = (int32_t)((q4.z >> 4) & 0x0F0F0F0Fu), w7 = (int32_t)((q4.w >> 4) & 0x0F0F0F0Fu);
-            const q8_1_blk ab0 = USE_LDS ? sm_act[0][b] : ap0[b];
-            int32_t s0 = 0;
-            s0 = __builtin_amdgcn_sudot4(false, w0, true, ab0.q[0], s0, false);
-            s0 = __builtin_amdgcn_sudot4(false, w1, true, ab0.q[1], s0, false);
-            s0 = __builtin_amdgcn_sudot4(false, w2, true, ab0.q[2], s0, false);
-            s0 = __builtin_amdgcn_sudot4(false, w3, true, ab0.q[3], s0, false);
-            s0 = __builtin_amdgcn_sudot4(false, w4, true, ab0.q[4], s0, false);
-            s0 = __builtin_amdgcn_sudot4(false, w5, true, ab0.q[5], s0, false);
-            s0 = __builtin_amdgcn_sudot4(false, w6, true, ab0.q[6], s0, false);
-            s0 = __builtin_amdgcn_sudot4(false, w7, true, ab0.q[7], s0, false);
-            acc0 = fmaf(dw * ab0.d, (float)(s0 - 8 * ab0.s), acc0);
-            const q8_1_blk ab1 = USE_LDS ? sm_act[1][b] : ap1[b];
-            int32_t s1 = 0;
-            s1 = __builtin_amdgcn_sudot4(false, w0, true, ab1.q[0], s1, false);
-            s1 = __builtin_amdgcn_sudot4(false, w1, true, ab1.q[1], s1, false);
-            s1 = __builtin_amdgcn_sudot4(false, w2, true, ab1.q[2], s1, false);
-            s1 = __builtin_amdgcn_sudot4(false, w3, true, ab1.q[3], s1, false);
-            s1 = __builtin_amdgcn_sudot4(false, w4, true, ab1.q[4], s1, false);
-            s1 = __builtin_amdgcn_sudot4(false, w5, true, ab1.q[5], s1, false);
-            s1 = __builtin_amdgcn_sudot4(false, w6, true, ab1.q[6], s1, false);
-            s1 = __builtin_amdgcn_sudot4(false, w7, true, ab1.q[7], s1, false);
-            acc1 = fmaf(dw * ab1.d, (float)(s1 - 8 * ab1.s), acc1);
-        }
-        float v0 = s_warp_sum4(acc0) * wt_sorted[off0];
-        float v1 = s_warp_sum4(acc1) * wt_sorted[off0 + 1];
-        if (lane4 == 0) {
-            atomicAdd(&y_out[(size_t)tid0 * n_embd + row], v0);
-            atomicAdd(&y_out[(size_t)tid1 * n_embd + row], v1);
-        }
-        return;
-    }
-    if (cnt == 3) {
-        int t0i = tok_sorted[off0], s0i = slot_sorted[off0];
-        int t1i = tok_sorted[off0 + 1], s1i = slot_sorted[off0 + 1];
-        int t2i = tok_sorted[off0 + 2], s2i = slot_sorted[off0 + 2];
-        const q8_1_blk* ap0 = act_q + ((size_t)t0i * n_used + s0i) * nblk;
-        const q8_1_blk* ap1 = act_q + ((size_t)t1i * n_used + s1i) * nblk;
-        const q8_1_blk* ap2 = act_q + ((size_t)t2i * n_used + s2i) * nblk;
-        if constexpr (USE_LDS) {
-            if (tid < nblk) sm_act[0][tid] = ap0[tid];
-            else if (tid < 2 * nblk) sm_act[1][tid - nblk] = ap1[tid - nblk];
-            else if (tid < 3 * nblk) sm_act[2][tid - 2 * nblk] = ap2[tid - 2 * nblk];
-            __syncthreads();
-        }
-        if (!valid) return;
-        float a0 = 0.0f, a1 = 0.0f, a2 = 0.0f;
-        for (int b = lane4; b < nblk; b += 4) {
-            uint4 q4 = qrow[b];
-            float dw = __half2float(drow[b]);
-            int32_t w0 = (int32_t)(q4.x & 0x0F0F0F0Fu), w1 = (int32_t)(q4.y & 0x0F0F0F0Fu);
-            int32_t w2 = (int32_t)(q4.z & 0x0F0F0F0Fu), w3 = (int32_t)(q4.w & 0x0F0F0F0Fu);
-            int32_t w4 = (int32_t)((q4.x >> 4) & 0x0F0F0F0Fu), w5 = (int32_t)((q4.y >> 4) & 0x0F0F0F0Fu);
-            int32_t w6 = (int32_t)((q4.z >> 4) & 0x0F0F0F0Fu), w7 = (int32_t)((q4.w >> 4) & 0x0F0F0F0Fu);
-            const q8_1_blk ab0 = USE_LDS ? sm_act[0][b] : ap0[b];
-            int32_t p0 = 0;
-            p0 = __builtin_amdgcn_sudot4(false, w0, true, ab0.q[0], p0, false);
-            p0 = __builtin_amdgcn_sudot4(false, w1, true, ab0.q[1], p0, false);
-            p0 = __builtin_amdgcn_sudot4(false, w2, true, ab0.q[2], p0, false);
-            p0 = __builtin_amdgcn_sudot4(false, w3, true, ab0.q[3], p0, false);
-            p0 = __builtin_amdgcn_sudot4(false, w4, true, ab0.q[4], p0, false);
-            p0 = __builtin_amdgcn_sudot4(false, w5, true, ab0.q[5], p0, false);
-            p0 = __builtin_amdgcn_sudot4(false, w6, true, ab0.q[6], p0, false);
-            p0 = __builtin_amdgcn_sudot4(false, w7, true, ab0.q[7], p0, false);
-            a0 = fmaf(dw * ab0.d, (float)(p0 - 8 * ab0.s), a0);
-            const q8_1_blk ab1 = USE_LDS ? sm_act[1][b] : ap1[b];
-            int32_t p1 = 0;
-            p1 = __builtin_amdgcn_sudot4(false, w0, true, ab1.q[0], p1, false);
-            p1 = __builtin_amdgcn_sudot4(false, w1, true, ab1.q[1], p1, false);
-            p1 = __builtin_amdgcn_sudot4(false, w2, true, ab1.q[2], p1, false);
-            p1 = __builtin_amdgcn_sudot4(false, w3, true, ab1.q[3], p1, false);
-            p1 = __builtin_amdgcn_sudot4(false, w4, true, ab1.q[4], p1, false);
-            p1 = __builtin_amdgcn_sudot4(false, w5, true, ab1.q[5], p1, false);
-            p1 = __builtin_amdgcn_sudot4(false, w6, true, ab1.q[6], p1, false);
-            p1 = __builtin_amdgcn_sudot4(false, w7, true, ab1.q[7], p1, false);
-            a1 = fmaf(dw * ab1.d, (float)(p1 - 8 * ab1.s), a1);
-            const q8_1_blk ab2 = USE_LDS ? sm_act[2][b] : ap2[b];
-            int32_t p2 = 0;
-            p2 = __builtin_amdgcn_sudot4(false, w0, true, ab2.q[0], p2, false);
-            p2 = __builtin_amdgcn_sudot4(false, w1, true, ab2.q[1], p2, false);
-            p2 = __builtin_amdgcn_sudot4(false, w2, true, ab2.q[2], p2, false);
-            p2 = __builtin_amdgcn_sudot4(false, w3, true, ab2.q[3], p2, false);
-            p2 = __builtin_amdgcn_sudot4(false, w4, true, ab2.q[4], p2, false);
-            p2 = __builtin_amdgcn_sudot4(false, w5, true, ab2.q[5], p2, false);
-            p2 = __builtin_amdgcn_sudot4(false, w6, true, ab2.q[6], p2, false);
-            p2 = __builtin_amdgcn_sudot4(false, w7, true, ab2.q[7], p2, false);
-            a2 = fmaf(dw * ab2.d, (float)(p2 - 8 * ab2.s), a2);
-        }
-        float v0 = s_warp_sum4(a0) * wt_sorted[off0];
-        float v1 = s_warp_sum4(a1) * wt_sorted[off0 + 1];
-        float v2 = s_warp_sum4(a2) * wt_sorted[off0 + 2];
-        if (lane4 == 0) {
-            atomicAdd(&y_out[(size_t)t0i * n_embd + row], v0);
-            atomicAdd(&y_out[(size_t)t1i * n_embd + row], v1);
-            atomicAdd(&y_out[(size_t)t2i * n_embd + row], v2);
-        }
-        return;
-    }
-    if (cnt == 4) {
-        int t0i = tok_sorted[off0], s0i = slot_sorted[off0];
-        int t1i = tok_sorted[off0 + 1], s1i = slot_sorted[off0 + 1];
-        int t2i = tok_sorted[off0 + 2], s2i = slot_sorted[off0 + 2];
-        int t3i = tok_sorted[off0 + 3], s3i = slot_sorted[off0 + 3];
-        const q8_1_blk* ap0 = act_q + ((size_t)t0i * n_used + s0i) * nblk;
-        const q8_1_blk* ap1 = act_q + ((size_t)t1i * n_used + s1i) * nblk;
-        const q8_1_blk* ap2 = act_q + ((size_t)t2i * n_used + s2i) * nblk;
-        const q8_1_blk* ap3 = act_q + ((size_t)t3i * n_used + s3i) * nblk;
-        if constexpr (USE_LDS) {
-            if (tid < nblk) sm_act[0][tid] = ap0[tid];
-            else if (tid < 2 * nblk) sm_act[1][tid - nblk] = ap1[tid - nblk];
-            else if (tid < 3 * nblk) sm_act[2][tid - 2 * nblk] = ap2[tid - 2 * nblk];
-            else if (tid < 4 * nblk) sm_act[3][tid - 3 * nblk] = ap3[tid - 3 * nblk];
-            __syncthreads();
-        }
-        if (!valid) return;
-        float a0 = 0.0f, a1 = 0.0f, a2 = 0.0f, a3 = 0.0f;
-        for (int b = lane4; b < nblk; b += 4) {
-            uint4 q4 = qrow[b];
-            float dw = __half2float(drow[b]);
-            int32_t w0 = (int32_t)(q4.x & 0x0F0F0F0Fu), w1 = (int32_t)(q4.y & 0x0F0F0F0Fu);
-            int32_t w2 = (int32_t)(q4.z & 0x0F0F0F0Fu), w3 = (int32_t)(q4.w & 0x0F0F0F0Fu);
-            int32_t w4 = (int32_t)((q4.x >> 4) & 0x0F0F0F0Fu), w5 = (int32_t)((q4.y >> 4) & 0x0F0F0F0Fu);
-            int32_t w6 = (int32_t)((q4.z >> 4) & 0x0F0F0F0Fu), w7 = (int32_t)((q4.w >> 4) & 0x0F0F0F0Fu);
-            const q8_1_blk ab0 = USE_LDS ? sm_act[0][b] : ap0[b];
-            int32_t p0 = 0;
-            p0 = __builtin_amdgcn_sudot4(false, w0, true, ab0.q[0], p0, false);
-            p0 = __builtin_amdgcn_sudot4(false, w1, true, ab0.q[1], p0, false);
-            p0 = __builtin_amdgcn_sudot4(false, w2, true, ab0.q[2], p0, false);
-            p0 = __builtin_amdgcn_sudot4(false, w3, true, ab0.q[3], p0, false);
-            p0 = __builtin_amdgcn_sudot4(false, w4, true, ab0.q[4], p0, false);
-            p0 = __builtin_amdgcn_sudot4(false, w5, true, ab0.q[5], p0, false);
-            p0 = __builtin_amdgcn_sudot4(false, w6, true, ab0.q[6], p0, false);
-            p0 = __builtin_amdgcn_sudot4(false, w7, true, ab0.q[7], p0, false);
-            a0 = fmaf(dw * ab0.d, (float)(p0 - 8 * ab0.s), a0);
-            const q8_1_blk ab1 = USE_LDS ? sm_act[1][b] : ap1[b];
-            int32_t p1 = 0;
-            p1 = __builtin_amdgcn_sudot4(false, w0, true, ab1.q[0], p1, false);
-            p1 = __builtin_amdgcn_sudot4(false, w1, true, ab1.q[1], p1, false);
-            p1 = __builtin_amdgcn_sudot4(false, w2, true, ab1.q[2], p1, false);
-            p1 = __builtin_amdgcn_sudot4(false, w3, true, ab1.q[3], p1, false);
-            p1 = __builtin_amdgcn_sudot4(false, w4, true, ab1.q[4], p1, false);
-            p1 = __builtin_amdgcn_sudot4(false, w5, true, ab1.q[5], p1, false);
-            p1 = __builtin_amdgcn_sudot4(false, w6, true, ab1.q[6], p1, false);
-            p1 = __builtin_amdgcn_sudot4(false, w7, true, ab1.q[7], p1, false);
-            a1 = fmaf(dw * ab1.d, (float)(p1 - 8 * ab1.s), a1);
-            const q8_1_blk ab2 = USE_LDS ? sm_act[2][b] : ap2[b];
-            int32_t p2 = 0;
-            p2 = __builtin_amdgcn_sudot4(false, w0, true, ab2.q[0], p2, false);
-            p2 = __builtin_amdgcn_sudot4(false, w1, true, ab2.q[1], p2, false);
-            p2 = __builtin_amdgcn_sudot4(false, w2, true, ab2.q[2], p2, false);
-            p2 = __builtin_amdgcn_sudot4(false, w3, true, ab2.q[3], p2, false);
-            p2 = __builtin_amdgcn_sudot4(false, w4, true, ab2.q[4], p2, false);
-            p2 = __builtin_amdgcn_sudot4(false, w5, true, ab2.q[5], p2, false);
-            p2 = __builtin_amdgcn_sudot4(false, w6, true, ab2.q[6], p2, false);
-            p2 = __builtin_amdgcn_sudot4(false, w7, true, ab2.q[7], p2, false);
-            a2 = fmaf(dw * ab2.d, (float)(p2 - 8 * ab2.s), a2);
-            const q8_1_blk ab3 = USE_LDS ? sm_act[3][b] : ap3[b];
-            int32_t p3 = 0;
-            p3 = __builtin_amdgcn_sudot4(false, w0, true, ab3.q[0], p3, false);
-            p3 = __builtin_amdgcn_sudot4(false, w1, true, ab3.q[1], p3, false);
-            p3 = __builtin_amdgcn_sudot4(false, w2, true, ab3.q[2], p3, false);
-            p3 = __builtin_amdgcn_sudot4(false, w3, true, ab3.q[3], p3, false);
-            p3 = __builtin_amdgcn_sudot4(false, w4, true, ab3.q[4], p3, false);
-            p3 = __builtin_amdgcn_sudot4(false, w5, true, ab3.q[5], p3, false);
-            p3 = __builtin_amdgcn_sudot4(false, w6, true, ab3.q[6], p3, false);
-            p3 = __builtin_amdgcn_sudot4(false, w7, true, ab3.q[7], p3, false);
-            a3 = fmaf(dw * ab3.d, (float)(p3 - 8 * ab3.s), a3);
-        }
-        float v0 = s_warp_sum4(a0) * wt_sorted[off0];
-        float v1 = s_warp_sum4(a1) * wt_sorted[off0 + 1];
-        float v2 = s_warp_sum4(a2) * wt_sorted[off0 + 2];
-        float v3 = s_warp_sum4(a3) * wt_sorted[off0 + 3];
-        if (lane4 == 0) {
-            atomicAdd(&y_out[(size_t)t0i * n_embd + row], v0);
-            atomicAdd(&y_out[(size_t)t1i * n_embd + row], v1);
-            atomicAdd(&y_out[(size_t)t2i * n_embd + row], v2);
-            atomicAdd(&y_out[(size_t)t3i * n_embd + row], v3);
-        }
-        return;
-    }
     for (int t0 = z_id * 8; t0 < cnt; t0 += z_n * 8) {
         int nt = min(8, cnt - t0);
-        int tids[8];
-        int sids[8];
-        for (int m = 0; m < nt; ++m) {
-            tids[m] = tok_sorted[off0 + t0 + m];
-            sids[m] = slot_sorted[off0 + t0 + m];
+        if (tid < nt) {
+            sm_tids[tid] = tok_sorted[off0 + t0 + tid];
+            sm_sids[tid] = slot_sorted[off0 + t0 + tid];
         }
+        __syncthreads();
         if constexpr (USE_LDS) {
-            for (int i = tid; i < nt * nblk; i += 128) {
-                int m = i / nblk;
-                int b = i - m * nblk;
-                sm_act[m][b] = act_q[((size_t)tids[m] * n_used + sids[m]) * nblk + b];
+            if (nblk == 32) {
+                for (int i = tid; i < nt * 32; i += 128) {
+                    int m = i >> 5;
+                    int b = i & 31;
+                    sm_act[m][b] = act_q[((size_t)sm_tids[m] * n_used + sm_sids[m]) * 32 + b];
+                }
+            } else {
+                for (int i = tid; i < nt * nblk; i += 128) {
+                    int m = i / nblk;
+                    int b = i - m * nblk;
+                    sm_act[m][b] = act_q[((size_t)sm_tids[m] * n_used + sm_sids[m]) * nblk + b];
+                }
             }
             __syncthreads();
         }
         float acc[8] = {0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
         if (valid) {
-            if (nt == 8) {
-                const q8_1_blk* aps[8] = {
-                    USE_LDS ? sm_act[0] : (act_q + ((size_t)tids[0] * n_used + sids[0]) * nblk),
-                    USE_LDS ? sm_act[1] : (act_q + ((size_t)tids[1] * n_used + sids[1]) * nblk),
-                    USE_LDS ? sm_act[2] : (act_q + ((size_t)tids[2] * n_used + sids[2]) * nblk),
-                    USE_LDS ? sm_act[3] : (act_q + ((size_t)tids[3] * n_used + sids[3]) * nblk),
-                    USE_LDS ? sm_act[4] : (act_q + ((size_t)tids[4] * n_used + sids[4]) * nblk),
-                    USE_LDS ? sm_act[5] : (act_q + ((size_t)tids[5] * n_used + sids[5]) * nblk),
-                    USE_LDS ? sm_act[6] : (act_q + ((size_t)tids[6] * n_used + sids[6]) * nblk),
-                    USE_LDS ? sm_act[7] : (act_q + ((size_t)tids[7] * n_used + sids[7]) * nblk),
+            for (int b = lane4; b < nblk; b += 4) {
+                uint4 q4 = qrow[b];
+                float dw = __half2float(drow[b]);
+                int32_t w0 = (int32_t)(q4.x & 0x0F0F0F0Fu), w1 = (int32_t)(q4.y & 0x0F0F0F0Fu);
+                int32_t w2 = (int32_t)(q4.z & 0x0F0F0F0Fu), w3 = (int32_t)(q4.w & 0x0F0F0F0Fu);
+                int32_t w4 = (int32_t)((q4.x >> 4) & 0x0F0F0F0Fu), w5 = (int32_t)((q4.y >> 4) & 0x0F0F0F0Fu);
+                int32_t w6 = (int32_t)((q4.z >> 4) & 0x0F0F0F0Fu), w7 = (int32_t)((q4.w >> 4) & 0x0F0F0F0Fu);
+                auto step_dn = [&](int m) {
+                    const q8_1_blk ab = USE_LDS ? sm_act[m][b] : act_q[((size_t)sm_tids[m] * n_used + sm_sids[m]) * nblk + b];
+                    int32_t sumi = 0;
+                    sumi = __builtin_amdgcn_sudot4(false, w0, true, ab.q[0], sumi, false);
+                    sumi = __builtin_amdgcn_sudot4(false, w1, true, ab.q[1], sumi, false);
+                    sumi = __builtin_amdgcn_sudot4(false, w2, true, ab.q[2], sumi, false);
+                    sumi = __builtin_amdgcn_sudot4(false, w3, true, ab.q[3], sumi, false);
+                    sumi = __builtin_amdgcn_sudot4(false, w4, true, ab.q[4], sumi, false);
+                    sumi = __builtin_amdgcn_sudot4(false, w5, true, ab.q[5], sumi, false);
+                    sumi = __builtin_amdgcn_sudot4(false, w6, true, ab.q[6], sumi, false);
+                    sumi = __builtin_amdgcn_sudot4(false, w7, true, ab.q[7], sumi, false);
+                    acc[m] = fmaf(dw * ab.d, (float)(sumi - 8 * ab.s), acc[m]);
                 };
-                for (int b = lane4; b < nblk; b += 4) {
-                    uint4 q4 = qrow[b];
-                    float dw = __half2float(drow[b]);
-                    int32_t w0 = (int32_t)(q4.x & 0x0F0F0F0Fu), w1 = (int32_t)(q4.y & 0x0F0F0F0Fu);
-                    int32_t w2 = (int32_t)(q4.z & 0x0F0F0F0Fu), w3 = (int32_t)(q4.w & 0x0F0F0F0Fu);
-                    int32_t w4 = (int32_t)((q4.x >> 4) & 0x0F0F0F0Fu), w5 = (int32_t)((q4.y >> 4) & 0x0F0F0F0Fu);
-                    int32_t w6 = (int32_t)((q4.z >> 4) & 0x0F0F0F0Fu), w7 = (int32_t)((q4.w >> 4) & 0x0F0F0F0Fu);
+                if (nt == 2) {
+                    step_dn(0); step_dn(1);
+                } else if (nt == 3) {
+                    step_dn(0); step_dn(1); step_dn(2);
+                } else if (nt == 4) {
+                    step_dn(0); step_dn(1); step_dn(2); step_dn(3);
+                } else if (nt == 8) {
 #pragma unroll
-                    for (int m = 0; m < 8; ++m) {
-                        const q8_1_blk ab = aps[m][b];
-                        int32_t sumi = 0;
-                        sumi = __builtin_amdgcn_sudot4(false, w0, true, ab.q[0], sumi, false);
-                        sumi = __builtin_amdgcn_sudot4(false, w1, true, ab.q[1], sumi, false);
-                        sumi = __builtin_amdgcn_sudot4(false, w2, true, ab.q[2], sumi, false);
-                        sumi = __builtin_amdgcn_sudot4(false, w3, true, ab.q[3], sumi, false);
-                        sumi = __builtin_amdgcn_sudot4(false, w4, true, ab.q[4], sumi, false);
-                        sumi = __builtin_amdgcn_sudot4(false, w5, true, ab.q[5], sumi, false);
-                        sumi = __builtin_amdgcn_sudot4(false, w6, true, ab.q[6], sumi, false);
-                        sumi = __builtin_amdgcn_sudot4(false, w7, true, ab.q[7], sumi, false);
-                        acc[m] = fmaf(dw * ab.d, (float)(sumi - 8 * ab.s), acc[m]);
-                    }
-                }
-            } else {
-                for (int b = lane4; b < nblk; b += 4) {
-                    uint4 q4 = qrow[b];
-                    float dw = __half2float(drow[b]);
-                    int32_t w0 = (int32_t)(q4.x & 0x0F0F0F0Fu), w1 = (int32_t)(q4.y & 0x0F0F0F0Fu);
-                    int32_t w2 = (int32_t)(q4.z & 0x0F0F0F0Fu), w3 = (int32_t)(q4.w & 0x0F0F0F0Fu);
-                    int32_t w4 = (int32_t)((q4.x >> 4) & 0x0F0F0F0Fu), w5 = (int32_t)((q4.y >> 4) & 0x0F0F0F0Fu);
-                    int32_t w6 = (int32_t)((q4.z >> 4) & 0x0F0F0F0Fu), w7 = (int32_t)((q4.w >> 4) & 0x0F0F0F0Fu);
-                    for (int m = 0; m < nt; ++m) {
-                        const q8_1_blk ab = USE_LDS ? sm_act[m][b] : act_q[((size_t)tids[m] * n_used + sids[m]) * nblk + b];
-                        int32_t sumi = 0;
-                        sumi = __builtin_amdgcn_sudot4(false, w0, true, ab.q[0], sumi, false);
-                        sumi = __builtin_amdgcn_sudot4(false, w1, true, ab.q[1], sumi, false);
-                        sumi = __builtin_amdgcn_sudot4(false, w2, true, ab.q[2], sumi, false);
-                        sumi = __builtin_amdgcn_sudot4(false, w3, true, ab.q[3], sumi, false);
-                        sumi = __builtin_amdgcn_sudot4(false, w4, true, ab.q[4], sumi, false);
-                        sumi = __builtin_amdgcn_sudot4(false, w5, true, ab.q[5], sumi, false);
-                        sumi = __builtin_amdgcn_sudot4(false, w6, true, ab.q[6], sumi, false);
-                        sumi = __builtin_amdgcn_sudot4(false, w7, true, ab.q[7], sumi, false);
-                        acc[m] = fmaf(dw * ab.d, (float)(sumi - 8 * ab.s), acc[m]);
-                    }
+                    for (int m = 0; m < 8; ++m) step_dn(m);
+                } else {
+                    for (int m = 0; m < nt; ++m) step_dn(m);
                 }
             }
             for (int m = 0; m < nt; ++m) {
                 float v = s_warp_sum4(acc[m]) * wt_sorted[off0 + t0 + m];
-                if (lane4 == 0) atomicAdd(&y_out[(size_t)tids[m] * n_embd + row], v);
+                if (lane4 == 0) atomicAdd(&y_out[(size_t)sm_tids[m] * n_embd + row], v);
             }
         }
-        if constexpr (USE_LDS) __syncthreads();
+        __syncthreads();
     }
 }
 
@@ -828,16 +688,21 @@ __global__ void qkvrg_q4_nt_k(const uint8_t* __restrict__ wq,
 #pragma unroll
         for (int m = 0; m < NT; ++m) acc[m] = 0.0f;
         for (int b0 = 0; b0 < nblk; b0 += 8) {
+            int b = b0 + lane8;
+            uint4 q4 = make_uint4(0u, 0u, 0u, 0u);
+            __half dh = __float2half(0.0f);
+            if (b < nblk) {
+                q4 = qrow[b];
+                dh = drow[b];
+            }
             if (threadIdx.x < NT * 8) {
                 int tm = threadIdx.x >> 3;
                 int tb = threadIdx.x & 7;
                 if (b0 + tb < nblk) sm_x[tm][tb] = blk_xq[(size_t)tm * nblk + b0 + tb];
             }
             __syncthreads();
-            int b = b0 + lane8;
             if (b < nblk) {
-                uint4 q4 = qrow[b];
-                float dw = __half2float(drow[b]);
+                float dw = __half2float(dh);
                 int32_t w0 = (int32_t)(q4.x & 0x0F0F0F0Fu);
                 int32_t w1 = (int32_t)(q4.y & 0x0F0F0F0Fu);
                 int32_t w2 = (int32_t)(q4.z & 0x0F0F0F0Fu);
@@ -988,16 +853,21 @@ __global__ void wo_conv_res_q4_nt_snap_k(const uint8_t* __restrict__ W,
 #pragma unroll
     for (int m = 0; m < NT; ++m) acc[m] = 0.0f;
     for (int b0 = 0; b0 < nblk; b0 += 8) {
+        int b = b0 + lane8;
+        uint4 q4 = make_uint4(0u, 0u, 0u, 0u);
+        __half dh = __float2half(0.0f);
+        if (valid && b < nblk) {
+            q4 = qrow[b];
+            dh = drow[b];
+        }
         if (threadIdx.x < NT * 8) {
             int tm = threadIdx.x >> 3;
             int tb = threadIdx.x & 7;
             if (b0 + tb < nblk) sm_x[tm][tb] = Xq[(size_t)tm * nblk + b0 + tb];
         }
         __syncthreads();
-        int b = b0 + lane8;
         if (valid && b < nblk) {
-            uint4 q4 = qrow[b];
-            float dw = __half2float(drow[b]);
+            float dw = __half2float(dh);
             int32_t w0 = (int32_t)(q4.x & 0x0F0F0F0Fu);
             int32_t w1 = (int32_t)(q4.y & 0x0F0F0F0Fu);
             int32_t w2 = (int32_t)(q4.z & 0x0F0F0F0Fu);
@@ -1142,7 +1012,7 @@ extern "C" int ink_moe_dn_conv_add_q4_0_b1_sudot4(hipStream_t s, const uint8_t* 
 
 extern "C" int ink_moe_gu_q4_0_sudot4(hipStream_t s, const uint8_t* W, const float* scales, const void* Xq, const int* exp_counts, const int* exp_offsets, const int* tok_sorted, const int* slot_sorted, float* act_out, int n_ff, int k, int n_used, float beta, float lb, int B) {
     int gy = (B * n_used < 128) ? (B * n_used) : 128;
-    moe_gu_q4_0_sudot4_k<<<dim3((n_ff + 15) / 16, gy), dim3(128), 0, s>>>(W, scales, (const q8_1_blk*)Xq, exp_counts, exp_offsets, tok_sorted, slot_sorted, act_out, n_ff, k, n_used, beta, lb);
+    moe_gu_q4_0_sudot4_k<<<dim3((n_ff + 31) / 32, gy), dim3(256), 0, s>>>(W, scales, (const q8_1_blk*)Xq, exp_counts, exp_offsets, tok_sorted, slot_sorted, act_out, n_ff, k, n_used, beta, lb);
     return 0;
 }
 
