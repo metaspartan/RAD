@@ -95,6 +95,12 @@ struct DFlash2Layer {
     v_cache: DevBuf,
 }
 
+struct DFlash2Checkpoint {
+    ctx_len: i32,
+    k_caches: Vec<DevBuf>,
+    v_caches: Vec<DevBuf>,
+}
+
 pub struct DFlash2Drafter {
     pub n_layers: usize,
     pub n_embd: usize,
@@ -166,6 +172,21 @@ pub struct DFlash2Drafter {
     seq_draft_graphs: HashMap<(usize, usize), CapturedGraph>,
     multi_draft_graphs: HashMap<(usize, usize), CapturedGraph>,
     inject_graphs: HashMap<(usize, usize, usize), CapturedGraph>,
+    prompt_ckpts: Vec<Option<DFlash2Checkpoint>>,
+    tree_b: usize,
+    tree_alpha: f32,
+    #[cfg(target_os = "macos")]
+    d_tree_toks: DevBuf,
+    #[cfg(target_os = "macos")]
+    d_tree_parent: DevBuf,
+    #[cfg(target_os = "macos")]
+    d_tree_depth: DevBuf,
+    #[cfg(target_os = "macos")]
+    d_tree_anc: DevBuf,
+    #[cfg(target_os = "macos")]
+    d_tree_path: DevBuf,
+    #[cfg(target_os = "macos")]
+    tree_draft_graphs: HashMap<(usize, usize), CapturedGraph>,
 }
 
 unsafe impl Send for DFlash2Drafter {}
@@ -311,7 +332,10 @@ impl DFlash2Drafter {
             d_draft_toks: DevBuf::new(max_seqs * kmax * 4).map_err(he)?,
             d_best_b: DevBuf::new(16).map_err(he)?,
             h_best_b_pinned: rad_hip::PinnedBuf::new(64).map_err(he)?,
-            evict_alpha: std::env::var("RAD_EVICT_ALPHA").ok().and_then(|s| s.parse().ok()).unwrap_or(0.88f32),
+            evict_alpha: std::env::var("RAD_EVICT_ALPHA")
+                .ok()
+                .and_then(|s| s.parse().ok())
+                .unwrap_or(if cfg!(target_os = "macos") { 0.0f32 } else { 0.88f32 }),
             d_pos: DevBuf::new(max_seqs * 4).map_err(he)?,
             d_inj_pos0: DevBuf::new(4).map_err(he)?,
             d_ctx_len: DevBuf::new(max_seqs * 4).map_err(he)?,
@@ -323,6 +347,27 @@ impl DFlash2Drafter {
             seq_draft_graphs: HashMap::new(),
             multi_draft_graphs: HashMap::new(),
             inject_graphs: HashMap::new(),
+            prompt_ckpts: (0..max_seqs).map(|_| None).collect(),
+            tree_b: std::env::var("RAD_TREE_B")
+                .ok()
+                .and_then(|s| s.parse().ok())
+                .unwrap_or(if cfg!(target_os = "macos") { 8usize } else { 0usize }),
+            tree_alpha: std::env::var("RAD_TREE_ALPHA")
+                .ok()
+                .and_then(|s| s.parse().ok())
+                .unwrap_or(0.0f32),
+            #[cfg(target_os = "macos")]
+            d_tree_toks: DevBuf::new(64).map_err(he)?,
+            #[cfg(target_os = "macos")]
+            d_tree_parent: DevBuf::new(64).map_err(he)?,
+            #[cfg(target_os = "macos")]
+            d_tree_depth: DevBuf::new(64).map_err(he)?,
+            #[cfg(target_os = "macos")]
+            d_tree_anc: DevBuf::new(64).map_err(he)?,
+            #[cfg(target_os = "macos")]
+            d_tree_path: DevBuf::new(64).map_err(he)?,
+            #[cfg(target_os = "macos")]
+            tree_draft_graphs: HashMap::new(),
         })
     }
 
@@ -1034,5 +1079,247 @@ impl DFlash2Drafter {
         }
         let flat: Vec<i32> = out_b.chunks_exact(4).map(|c| i32::from_le_bytes(c.try_into().unwrap())).collect();
         Ok(flat.chunks_exact(k_len).map(|c| c.to_vec()).collect())
+    }
+
+    pub fn save_prompt_checkpoint(&mut self, seq: usize) -> Result<()> {
+        if seq >= self.prompt_ckpts.len() || seq >= 4 {
+            return Ok(());
+        }
+        let ctx_len = if seq == 0 { self.ctx_len } else { self.seq_ctx_len[seq] };
+        if self.prompt_ckpts[seq].is_none() {
+            let dev_id = rad_hip::get_device().unwrap_or(0);
+            let free_vram = rad_hip::mem_info(dev_id).map(|(f, _)| f).unwrap_or(usize::MAX);
+            if free_vram < 2_000_000_000 {
+                return Ok(());
+            }
+            let mut k_caches = Vec::with_capacity(self.layers.len());
+            let mut v_caches = Vec::with_capacity(self.layers.len());
+            for l in &self.layers {
+                let b = self.n_head_kv * l.max_ctx * self.dh * 2;
+                k_caches.push(DevBuf::new(b).map_err(he)?);
+                v_caches.push(DevBuf::new(b).map_err(he)?);
+            }
+            self.prompt_ckpts[seq] = Some(DFlash2Checkpoint { ctx_len, k_caches, v_caches });
+        }
+        let ckpt = self.prompt_ckpts[seq].as_mut().unwrap();
+        for (i, l) in self.layers.iter().enumerate() {
+            let b = self.n_head_kv * l.max_ctx * self.dh * 2;
+            unsafe {
+                rad_hip::hipMemcpyAsync(ckpt.k_caches[i].ptr, (l.k_cache.ptr as *const u8).add(seq * b) as *const core::ffi::c_void, b, rad_hip::HIP_MEMCPY_DEVICE_TO_DEVICE, self.stream);
+                rad_hip::hipMemcpyAsync(ckpt.v_caches[i].ptr, (l.v_cache.ptr as *const u8).add(seq * b) as *const core::ffi::c_void, b, rad_hip::HIP_MEMCPY_DEVICE_TO_DEVICE, self.stream);
+            }
+        }
+        unsafe { rad_hip::hipStreamSynchronize(self.stream) };
+        ckpt.ctx_len = ctx_len;
+        Ok(())
+    }
+
+    pub fn restore_prompt_checkpoint(&mut self, seq: usize, expected_ctx: i32) -> Result<bool> {
+        if seq >= self.prompt_ckpts.len() {
+            return Ok(false);
+        }
+        let Some(ref ckpt) = self.prompt_ckpts[seq] else {
+            return Ok(false);
+        };
+        if ckpt.ctx_len != expected_ctx {
+            return Ok(false);
+        }
+        for (i, l) in self.layers.iter().enumerate() {
+            let b = self.n_head_kv * l.max_ctx * self.dh * 2;
+            unsafe {
+                rad_hip::hipMemcpyAsync((l.k_cache.ptr as *mut u8).add(seq * b) as *mut core::ffi::c_void, ckpt.k_caches[i].ptr, b, rad_hip::HIP_MEMCPY_DEVICE_TO_DEVICE, self.stream);
+                rad_hip::hipMemcpyAsync((l.v_cache.ptr as *mut u8).add(seq * b) as *mut core::ffi::c_void, ckpt.v_caches[i].ptr, b, rad_hip::HIP_MEMCPY_DEVICE_TO_DEVICE, self.stream);
+            }
+        }
+        unsafe { rad_hip::hipStreamSynchronize(self.stream) };
+        self.seq_ctx_len[seq] = expected_ctx;
+        if seq == 0 {
+            self.ctx_len = expected_ctx;
+        }
+        Ok(true)
+    }
+
+    pub fn tree_b(&self) -> usize {
+        if cfg!(target_os = "macos") && self.tree_b >= 2 && self.tree_b <= 16 {
+            self.tree_b
+        } else {
+            0
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    unsafe fn enqueue_draft_tree_seq(&self, s: HipStream, target: &InklingEngine, seq: usize, k_len: usize, tree_b: usize) {
+        let e = self.n_embd as i32;
+        let n_pred = (k_len - 1) as i32;
+        ops::ink_embed_q8_0_norm(
+            s,
+            target.tok_embd_ptr(),
+            target.tok_norm_ptr(),
+            self.d_tree_toks.ptr as *const i32,
+            self.anchors_emb.ptr as *mut f32,
+            e,
+        );
+        ops::ink_dspark_init_multi(
+            s,
+            self.anchors_emb.ptr as *const f32,
+            self.mask_embd.ptr as *const f32,
+            self.x.ptr as *mut f32,
+            e,
+            1,
+            k_len as i32,
+        );
+        self.enqueue_backbone(s, 1, k_len, Some(seq));
+        let hp = (self.hidden.ptr as *mut f32).add(self.n_embd);
+        ops::ink_dflash2_rmsnorm_q8(
+            s,
+            (self.x.ptr as *const f32).add(self.n_embd),
+            self.output_norm.ptr as *const f32,
+            hp,
+            self.xq.ptr,
+            e,
+            n_pred,
+            self.eps,
+        );
+        if target.output_is_q4() {
+            ops::ink_gemm_q4_0_sudot4(s, target.output_ptr(), self.xq.ptr, self.logits.ptr as *mut f32, target.cfg.vocab_padded as i32, e, n_pred);
+        } else {
+            ops::ink_gemm_q8_0_sudot4(s, target.output_ptr(), self.xq.ptr, self.logits.ptr as *mut f32, target.cfg.vocab_padded as i32, e, n_pred);
+        }
+        ops::ink_dflash2_topk16(
+            s,
+            self.logits.ptr as *const f32,
+            self.cand_ids.ptr as *mut i32,
+            self.cand_vals.ptr as *mut f32,
+            target.cfg.vocab_padded as i32,
+            target.cfg.vocab_unpadded as i32,
+            n_pred,
+        );
+        self.gemm_w(s, &self.sel_hidden_proj, hp as *const f32, self.xq.ptr, self.h_proj.ptr as *mut f32, self.selector_rank as i32, e, n_pred);
+        ops::ink_dflash2_select_tree(
+            s,
+            self.cand_ids.ptr as *const i32,
+            self.cand_vals.ptr as *const f32,
+            self.h_proj.ptr as *const f32,
+            self.sel_pred_cb.ptr as *const u16,
+            self.sel_succ_cb.ptr as *const u16,
+            self.d_tree_toks.ptr as *mut i32,
+            self.d_tree_parent.ptr as *mut i32,
+            self.d_tree_depth.ptr as *mut i32,
+            self.d_tree_anc.ptr as *mut u32,
+            self.d_best_b.ptr as *mut i32,
+            k_len as i32,
+            tree_b as i32,
+            self.selector_rank as i32,
+            self.final_softcap,
+            self.tree_alpha,
+        );
+    }
+
+    #[cfg(target_os = "macos")]
+    pub fn draft_tree_enqueue_on(
+        &mut self,
+        seq: usize,
+        anchor_tok: i32,
+        target: &InklingEngine,
+        k_len: usize,
+        stream: HipStream,
+    ) -> Result<(*const core::ffi::c_void, *const i32, *const i32, *const u32, usize)> {
+        let k_len = k_len.min(self.block_size);
+        let tb = self.tree_b.clamp(2, 16);
+        let pos0 = if seq == 0 { self.ctx_len } else { self.seq_ctx_len[seq] };
+        let key = (seq, k_len);
+        if !self.tree_draft_graphs.contains_key(&key) {
+            if self.draft_graph.is_none() {
+                self.init_mask_embd(target);
+            }
+            let g = unsafe { CapturedGraph::capture(|s| self.enqueue_draft_tree_seq(s, target, seq, k_len, tb)) }.map_err(he)?;
+            self.tree_draft_graphs.insert(key, g);
+        }
+        let g = self.tree_draft_graphs.get(&key).unwrap();
+        self.d_tree_toks.copy_from(&anchor_tok.to_le_bytes(), Some(stream)).map_err(he)?;
+        self.d_pos.copy_from(&pos0.to_le_bytes(), Some(stream)).map_err(he)?;
+        g.launch_on(stream).map_err(he)?;
+        let verify_b = if self.tree_alpha > 0.0f32 {
+            let pin = self.h_best_b_pinned.ptr as *mut i32;
+            let rc = unsafe {
+                let r = rad_hip::hipMemcpyAsync(
+                    pin as *mut core::ffi::c_void,
+                    self.d_best_b.ptr,
+                    4,
+                    rad_hip::HIP_MEMCPY_DEVICE_TO_HOST,
+                    stream,
+                );
+                let s = rad_hip::hipStreamSynchronize(stream);
+                if r != rad_hip::HIP_SUCCESS { r } else { s }
+            };
+            if rc != rad_hip::HIP_SUCCESS {
+                return Err(he(rc));
+            }
+            let b = unsafe { *pin } as usize;
+            if b >= 2 && b <= tb { b } else { tb }
+        } else {
+            tb
+        };
+        Ok((
+            self.d_tree_toks.ptr as *const core::ffi::c_void,
+            self.d_tree_parent.ptr as *const i32,
+            self.d_tree_depth.ptr as *const i32,
+            self.d_tree_anc.ptr as *const u32,
+            verify_b,
+        ))
+    }
+
+    #[cfg(target_os = "macos")]
+    pub fn inject_target_feats_tree_seq_async(&mut self, seq: usize, bsc_feats: *const f32, max_batch: usize, path: &[i32], pos0: i32) -> Result<()> {
+        let n_tok = path.len();
+        if n_tok == 0 {
+            return Ok(());
+        }
+        let e = self.n_embd as i32;
+        let kv_dim = (self.n_head_kv * self.dh) as i32;
+        let ci = n_tok as i32;
+        let path_bytes = unsafe { std::slice::from_raw_parts(path.as_ptr() as *const u8, n_tok * 4) };
+        self.d_tree_path.copy_from(path_bytes, Some(self.stream)).map_err(he)?;
+        unsafe {
+            ops::ink_gather_dspark_feats_tree(self.stream, bsc_feats, self.inj_feats.ptr as *mut f32, self.d_tree_path.ptr as *const i32, max_batch as i32, e, ci);
+            if self.fc.ty == WeightType::Q4_0 {
+                ops::ink_quantize_q8_1(self.stream, self.inj_feats.ptr as *const f32, self.inj_xq.ptr, 4 * e, ci);
+            }
+            self.gemm_w(self.stream, &self.fc, self.inj_feats.ptr as *const f32, self.inj_xq.ptr, self.inj_proj.ptr as *mut f32, e, 4 * e, ci);
+            if self.layers[0].wk.ty == WeightType::Q4_0 {
+                ops::ink_dflash2_rmsnorm_q8(self.stream, self.inj_proj.ptr as *const f32, self.hidden_norm.ptr as *const f32, self.inj_normed.ptr as *mut f32, self.inj_xq.ptr, e, ci, self.eps);
+            } else {
+                ops::ink_rmsnorm_batch(self.stream, self.inj_proj.ptr as *const f32, self.hidden_norm.ptr as *const f32, self.inj_normed.ptr as *mut f32, e, ci, self.eps);
+            }
+            for l in &self.layers {
+                let kv_off = seq * self.n_head_kv * l.max_ctx * self.dh;
+                if l.wk.ty == WeightType::Q4_0 && l.wv.ty == WeightType::Q4_0 && n_tok <= 8 {
+                    ops::ink_dflash2_kv_q4(self.stream, l.wk.buf.ptr as *const u8, l.wv.buf.ptr as *const u8, self.inj_xq.ptr, self.inj_k.ptr as *mut f32, self.inj_v.ptr as *mut f32, kv_dim, e, ci);
+                } else {
+                    self.gemm_w(self.stream, &l.wk, self.inj_normed.ptr as *const f32, self.inj_xq.ptr, self.inj_k.ptr as *mut f32, kv_dim, e, ci);
+                    self.gemm_w(self.stream, &l.wv, self.inj_normed.ptr as *const f32, self.inj_xq.ptr, self.inj_v.ptr as *mut f32, kv_dim, e, ci);
+                }
+                ops::ink_dflash2_rope_norm_ctx_batch(
+                    self.stream,
+                    self.inj_k.ptr as *const f32,
+                    self.inj_v.ptr as *const f32,
+                    l.k_norm.ptr as *const f32,
+                    (l.k_cache.ptr as *mut u16).add(kv_off),
+                    (l.v_cache.ptr as *mut u16).add(kv_off),
+                    pos0,
+                    l.max_ctx as i32,
+                    self.n_head_kv as i32,
+                    self.dh as i32,
+                    self.freq_base,
+                    1,
+                    ci,
+                );
+            }
+        }
+        self.seq_ctx_len[seq] = pos0 + ci;
+        if seq == 0 {
+            self.ctx_len = pos0 + ci;
+        }
+        Ok(())
     }
 }

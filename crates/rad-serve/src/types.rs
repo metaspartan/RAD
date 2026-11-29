@@ -157,6 +157,49 @@ impl Drafter {
         }
     }
 
+    pub(crate) fn tree_b(&self) -> usize {
+        match self {
+            Drafter::DFlash2(d) => d.tree_b(),
+            Drafter::Dspark(_) => 0,
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    pub(crate) fn draft_and_verify_tree_seq(
+        &mut self,
+        seq: usize,
+        anchor_tok: i32,
+        engine: &mut InklingEngine,
+        k_len: usize,
+    ) -> anyhow::Result<(Vec<i32>, Vec<i32>, Vec<i32>)> {
+        match self {
+            Drafter::DFlash2(d) => {
+                let k = k_len.min(d.block_size);
+                let s = d.stream();
+                let (d_toks, d_par, d_dep, d_anc, tb) = d.draft_tree_enqueue_on(seq, anchor_tok, engine, k, s)?;
+                engine.verify_tree_seq_from_dev(seq, d_toks, d_par, d_dep, d_anc, tb, s)
+            }
+            Drafter::Dspark(_) => anyhow::bail!("tree speculation requires DFlash2"),
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    pub(crate) fn inject_tree_seq_async(
+        &mut self,
+        seq: usize,
+        engine: &InklingEngine,
+        path: &[i32],
+        pos0: i32,
+    ) -> anyhow::Result<()> {
+        match self {
+            Drafter::DFlash2(d) => {
+                let (fptr, mb) = engine.batch_dspark_feats_ptr();
+                d.inject_target_feats_tree_seq_async(seq, fptr, mb, path, pos0)
+            }
+            Drafter::Dspark(_) => Ok(()),
+        }
+    }
+
     #[allow(dead_code)]
     pub(crate) fn draft(&mut self, anchor_tok: i32, target: &InklingEngine, k_len: usize) -> anyhow::Result<Vec<i32>> {
         match self {

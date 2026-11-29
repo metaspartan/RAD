@@ -21,7 +21,8 @@ for f in files:
     parts.append(open(os.path.join(root, f), "r", encoding="utf-8").read())
 combined = "\n".join(parts)
 data = combined.encode("utf-8") + b"\0"
-nax_data = open(os.path.join(root, "ink_nax.metal"), "r", encoding="utf-8").read().encode("utf-8") + b"\0"
+nax_files = ["ink_nax.metal", "ink_nax_f16.metal"]
+nax_data = "\n".join(open(os.path.join(root, f), "r", encoding="utf-8").read() for f in nax_files).encode("utf-8") + b"\0"
 with open(out_h, "w", encoding="utf-8") as fp:
     fp.write("#pragma once\n")
     fp.write("static const char RAD_METAL_ALL_SHADERS[] = {\n")

@@ -17,6 +17,7 @@ struct Df2GuParams { int n_ff; int k_dim; int B; };
 struct Df2ProjConvAddParams { int n_embd; int k_dim; int group_size; int side; int B; };
 struct Df2TopkParams { int vocab_padded; int vocab_unpadded; int n_rows; };
 struct Df2SelectParams { int n_users; int K_len; int rank; int has_best_b; float softcap; float evict_alpha; };
+struct Df2TreeParams { int K_len; int tree_b; int rank; int has_best_b; float softcap; float evict_alpha; };
 struct DsparkInitMultiParams { int n_embd; int n_users; int K_len; };
 struct DsparkScatterParams { int n_users; int K_len; int slot; };
 struct DsparkMarkovParams { int n_embd; int rank; int mode; int n_users; int K_len; int slot; };
@@ -32,11 +33,20 @@ static inline uint32_t cdiv(int a, int b) { return (uint32_t)((a + b - 1) / b); 
 extern "C" {
 
 int ink_gemm_q4_0_sudot4(hipStream_t s, const uint8_t* w, const void* xq, float* y, int n, int k, int b);
+void rad_mtl_invalidate_xf16(const void* xq);
+void rad_mtl_set_xf16_from_f32(hipStream_t s, const float* x, const void* xq, int k, int b);
 
 int ink_gather_dspark_feats_batch(hipStream_t s, const float* bsc_feats, float* dst, int start_tok, int max_batch, int n_embd, int n_tok) {
     const void* bufs[2] = {bsc_feats, dst};
     GatherFeatsParams p{start_tok, max_batch, n_embd, n_tok};
     rad_mtl_dispatch(s, "mtl_gather_dspark_feats_batch", cdiv(n_embd, 256), (uint32_t)n_tok, 1, 256, 1, 1, bufs, 2, &p, sizeof(p));
+    return 0;
+}
+
+int ink_gather_dspark_feats_tree(hipStream_t s, const float* bsc_feats, float* dst, const int* d_path, int max_batch, int n_embd, int n_tok) {
+    const void* bufs[3] = {bsc_feats, dst, d_path};
+    GatherFeatsParams p{0, max_batch, n_embd, n_tok};
+    rad_mtl_dispatch(s, "mtl_gather_dspark_feats_tree", cdiv(n_embd, 256), (uint32_t)n_tok, 1, 256, 1, 1, bufs, 3, &p, sizeof(p));
     return 0;
 }
 
@@ -94,6 +104,7 @@ int ink_dspark_attn(hipStream_t s, const float* q, const float* k_blk, const flo
 }
 
 int ink_dspark_attn_q8(hipStream_t s, const float* q, const float* k_blk, const float* v_blk, const uint16_t* kc, const uint16_t* vc, const int* d_ctx_len, void* out_q8, int k_len, int n_head, int n_head_kv, int dh, int swa_window, int is_swa, int max_ctx) {
+    rad_mtl_invalidate_xf16(out_q8);
     const void* bufs[8] = {q, k_blk, v_blk, kc, vc, nullptr, d_ctx_len, out_q8};
     DsparkAttnParams p{1, k_len, n_head, n_head_kv, dh, swa_window, is_swa, max_ctx, 1, 0};
     rad_mtl_dispatch(s, "mtl_dspark_attn", (uint32_t)n_head, (uint32_t)k_len, 1, 128, 1, 1, bufs, 8, &p, sizeof(p));
@@ -119,6 +130,7 @@ int ink_dspark_swiglu(hipStream_t s, const float* gate, const float* up, float* 
 }
 
 int ink_dspark_swiglu_q8(hipStream_t s, const float* gate, const float* up, void* out_q8, int k, int b) {
+    rad_mtl_invalidate_xf16(out_q8);
     const void* bufs[3] = {gate, up, out_q8};
     QuantQ8Params p{k, b};
     rad_mtl_dispatch(s, "mtl_dspark_swiglu_q8", cdiv(k >> 5, 4), (uint32_t)b, 1, 128, 1, 1, bufs, 3, &p, sizeof(p));
@@ -140,6 +152,7 @@ int ink_dflash2_conv_add(hipStream_t s, const float* hidden, const float* dynami
 }
 
 int ink_dflash2_conv_q8(hipStream_t s, const float* hidden, const float* dynamic, const float* base_kernel, void* out_q8, int n_embd, int block_size, int group_size, int side, int n_tokens) {
+    rad_mtl_invalidate_xf16(out_q8);
     const void* bufs[4] = {hidden, dynamic, base_kernel, out_q8};
     Df2ConvParams p{n_embd, block_size, group_size, side, n_tokens, 0};
     rad_mtl_dispatch(s, "mtl_dflash2_conv_q8", cdiv(n_embd >> 5, 4), (uint32_t)n_tokens, 1, 128, 1, 1, bufs, 4, &p, sizeof(p));
@@ -150,6 +163,7 @@ int ink_dflash2_rmsnorm_q8(hipStream_t s, const float* x, const float* w, float*
     const void* bufs[4] = {x, w, y_f32, y_q8};
     RmsNormParams p{n_embd, n_tokens, y_f32 != nullptr ? 1 : 0, eps};
     rad_mtl_dispatch(s, "mtl_dflash2_rmsnorm_q8", (uint32_t)n_tokens, 1, 1, 256, 1, 1, bufs, 4, &p, sizeof(p));
+    rad_mtl_set_xf16_from_f32(s, y_f32, y_q8, n_embd, n_tokens);
     return 0;
 }
 
@@ -171,6 +185,7 @@ int ink_dflash2_kv_q4(hipStream_t s, const uint8_t* wk, const uint8_t* wv, const
 }
 
 int ink_dflash2_gu_swiglu_q8(hipStream_t s, const uint8_t* wg, const uint8_t* wu, const void* xq, void* out_q8, int n_ff, int k_dim, int b) {
+    rad_mtl_invalidate_xf16(out_q8);
     const void* bufs[4] = {wg, wu, xq, out_q8};
     Df2GuParams p{n_ff, k_dim, b};
     if (b >= 3 && rad_mtl_has_nax() && (k_dim & 31) == 0 && (n_ff & 31) == 0) {
@@ -192,7 +207,32 @@ int ink_dflash2_proj_conv_add_q4(hipStream_t s, const uint8_t* w, const void* xq
     return 0;
 }
 
+static void* g_topk_shard_ids = nullptr;
+static void* g_topk_shard_vals = nullptr;
+static size_t g_topk_shard_cap = 0;
+
+extern "C" int hipMalloc(void** ptr, size_t size);
+extern "C" int hipFree(void* ptr);
+
 int ink_dflash2_topk16(hipStream_t s, const float* logits, int* cand_ids, float* cand_vals, int vocab_padded, int vocab_unpadded, int n_rows) {
+    constexpr int kShards = 16;
+    if (n_rows > 0 && n_rows <= 64 && vocab_unpadded >= 4096) {
+        size_t need = (size_t)n_rows * (size_t)kShards * 16u * 4u;
+        if (need > g_topk_shard_cap) {
+            if (g_topk_shard_ids) hipFree(g_topk_shard_ids);
+            if (g_topk_shard_vals) hipFree(g_topk_shard_vals);
+            hipMalloc(&g_topk_shard_ids, need);
+            hipMalloc(&g_topk_shard_vals, need);
+            g_topk_shard_cap = need;
+        }
+        struct Df2TopkShardParams { int vocab_padded; int vocab_unpadded; int n_rows; int n_shards; };
+        Df2TopkShardParams sp{vocab_padded, vocab_unpadded, n_rows, kShards};
+        const void* b1[3] = {logits, g_topk_shard_ids, g_topk_shard_vals};
+        rad_mtl_dispatch(s, "mtl_dflash2_topk16_s1", (uint32_t)kShards, (uint32_t)n_rows, 1, 128, 1, 1, b1, 3, &sp, sizeof(sp));
+        const void* b2[4] = {g_topk_shard_ids, g_topk_shard_vals, cand_ids, cand_vals};
+        rad_mtl_dispatch(s, "mtl_dflash2_topk16_s2", (uint32_t)n_rows, 1, 1, 256, 1, 1, b2, 4, &sp, sizeof(sp));
+        return 0;
+    }
     const void* bufs[3] = {logits, cand_ids, cand_vals};
     Df2TopkParams p{vocab_padded, vocab_unpadded, n_rows};
     rad_mtl_dispatch(s, "mtl_dflash2_topk16", (uint32_t)n_rows, 1, 1, 128, 1, 1, bufs, 3, &p, sizeof(p));
@@ -203,6 +243,13 @@ int ink_dflash2_select_path(hipStream_t s, const int* cand_ids, const float* can
     const void* bufs[7] = {cand_ids, cand_vals, h_proj, pred_cb, succ_cb, d_draft_toks, d_best_b};
     Df2SelectParams p{n_users, k_len, rank, d_best_b != nullptr ? 1 : 0, softcap, evict_alpha};
     rad_mtl_dispatch(s, "mtl_dflash2_select_path", (uint32_t)n_users, 1, 1, 256, 1, 1, bufs, 7, &p, sizeof(p));
+    return 0;
+}
+
+int ink_dflash2_select_tree(hipStream_t s, const int* cand_ids, const float* cand_vals, const float* h_proj, const uint16_t* pred_cb, const uint16_t* succ_cb, int* d_tree_toks, int* d_tree_parent, int* d_tree_depth, uint32_t* d_tree_anc, int* d_best_b, int k_len, int tree_b, int rank, float softcap, float evict_alpha) {
+    const void* bufs[10] = {cand_ids, cand_vals, h_proj, pred_cb, succ_cb, d_tree_toks, d_tree_parent, d_tree_depth, d_tree_anc, d_best_b};
+    Df2TreeParams p{k_len, tree_b, rank, d_best_b != nullptr ? 1 : 0, softcap, evict_alpha};
+    rad_mtl_dispatch(s, "mtl_dflash2_select_tree", 1, 1, 1, 256, 1, 1, bufs, 10, &p, sizeof(p));
     return 0;
 }
 

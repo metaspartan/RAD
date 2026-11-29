@@ -14,11 +14,12 @@ pub(crate) fn pick_best_slot(eng: &InklingEngine, free: &[bool], prompt: &[i32])
             continue;
         }
         let cached = &eng.seq_tokens[s];
-        let score = if !cached.is_empty() && prompt.len() > cached.len() && prompt.starts_with(cached) {
+        let live_score = if !cached.is_empty() && prompt.len() > cached.len() && prompt.starts_with(cached) {
             cached.len()
         } else {
             0
         };
+        let score = live_score.max(eng.checkpoint_match_len(s, prompt));
         if best.map(|(_, b)| score > b).unwrap_or(true) {
             best = Some((s, score));
         }
@@ -328,42 +329,101 @@ pub(crate) fn run_scheduler(
                     }
                 }
             } else {
+                let t_ckpt = Instant::now();
+                let mut ckpt_hit_exact: Option<(usize, i32, Option<(Vec<f32>, Vec<i32>)>)> = None;
                 let mut common = 0usize;
-                {
-                    let cached = &engine.seq_tokens[seq];
-                    let lim = cached.len().min(job.prompt_ids.len().saturating_sub(1));
-                    while common < lim && cached[common] == job.prompt_ids[common] {
-                        common += 1;
-                    }
-                }
-                let drafter_matches = match drafter.as_ref() {
-                    Some(d) if seq < d.max_seqs() => d.seq_ctx_len(seq) as usize == common,
-                    _ => true,
-                };
-                if common == 0 || common != engine.seq_tokens[seq].len() || !drafter_matches {
-                    let _ = engine.reset_seq(seq);
-                    if let Some(ref mut d) = drafter {
-                        if seq < d.max_seqs() {
-                            d.reset_seq(seq);
+                let can_ckpt = !job.json_grammar;
+                if can_ckpt && engine.checkpoint_match_len(seq, &job.prompt_ids) > 0 {
+                    if let Ok(Some((p_len, first_tok, topk))) = engine.restore_prompt_checkpoint(seq, &job.prompt_ids) {
+                        let d_ok = match drafter.as_mut() {
+                            Some(Drafter::DFlash2(df)) if seq < df.max_seqs => df.restore_prompt_checkpoint(seq, p_len as i32).unwrap_or(false),
+                            Some(Drafter::Dspark(_)) => false,
+                            _ => true,
+                        };
+                        if d_ok {
+                            if p_len == job.prompt_ids.len() && (job.sampling.is_greedy() || topk.is_some()) {
+                                ckpt_hit_exact = Some((p_len, first_tok, topk));
+                            } else if p_len < job.prompt_ids.len() {
+                                common = p_len;
+                            }
                         }
                     }
-                    common = 0;
-                } else if common > 0 {
-                    metrics.prefix_cache_hits_total.fetch_add(1, Ordering::Relaxed);
-                    metrics.prefix_cache_tokens_saved_total.fetch_add(common as u64, Ordering::Relaxed);
                 }
-                prefilling.push_back(PrefillSlot {
-                    seq,
-                    job,
-                    offset: common,
-                    cached_n: common,
-                    started_at: Instant::now(),
-                });
+                if let Some((p_len, mut first_tok, topk)) = ckpt_hit_exact {
+                    let mut sampling = job.sampling;
+                    if !sampling.is_greedy() {
+                        if let Some((ref tk_vals, ref tk_ids)) = topk {
+                            let seq_len = engine.seq_tokens[seq].len();
+                            let recent = &engine.seq_tokens[seq][seq_len.saturating_sub(128)..];
+                            first_tok = grammar::sample_from_topk(&tk_vals[..64], &tk_ids[..64], recent, &mut sampling);
+                        }
+                    }
+                    let pp_s = t_ckpt.elapsed().as_secs_f64();
+                    let pp_ms = pp_s * 1000.0;
+                    metrics.prefix_cache_hits_total.fetch_add(1, Ordering::Relaxed);
+                    metrics.prefix_cache_tokens_saved_total.fetch_add(p_len as u64, Ordering::Relaxed);
+                    metrics.prompt_tokens_total.fetch_add(p_len as u64, Ordering::Relaxed);
+                    metrics.prefill_us_total.fetch_add((pp_s * 1e6) as u64, Ordering::Relaxed);
+                    metrics.observe_ttft(pp_s);
+                    let _ = engine.paged_kv.ensure_tokens(seq, engine.seq_pos[seq] as usize, &engine.seq_tokens[seq]);
+                    sync_kv_metrics(&engine, &metrics);
+                    let _ = job.tx.send(GenEvent::Prefill { prompt_n: p_len, cached_n: p_len, pp_ms });
+                    if job.max_tokens == 0 || first_tok == 200006 || first_tok == 199999 {
+                        let _ = job.tx.send(GenEvent::Done { finish_reason: if job.max_tokens == 0 { "length" } else { "stop" }, pred_n: 0, dec_ms: 0.0 });
+                        free[seq] = true;
+                    } else {
+                        let _ = job.tx.send(GenEvent::Token(first_tok as u32));
+                        metrics.generated_tokens_total.fetch_add(1, Ordering::Relaxed);
+                        if job.max_tokens == 1 {
+                            let _ = job.tx.send(GenEvent::Done { finish_reason: "length", pred_n: 1, dec_ms: 0.0 });
+                            free[seq] = true;
+                        } else {
+                            let now = Instant::now();
+                            active.push(ActiveSlot {
+                                seq, next_tok: first_tok, max_tokens: job.max_tokens, emitted: 1, last_emits: 0,
+                                enable_thinking: job.enable_thinking, grammar: None, sampling,
+                                started_at: now, last_tok_at: now, tx: job.tx,
+                            });
+                        }
+                    }
+                } else {
+                    if common == 0 {
+                        let cached = &engine.seq_tokens[seq];
+                        let lim = cached.len().min(job.prompt_ids.len().saturating_sub(1));
+                        while common < lim && cached[common] == job.prompt_ids[common] {
+                            common += 1;
+                        }
+                    }
+                    let drafter_matches = match drafter.as_ref() {
+                        Some(d) if seq < d.max_seqs() => d.seq_ctx_len(seq) as usize == common,
+                        _ => true,
+                    };
+                    if common == 0 || common != engine.seq_tokens[seq].len() || !drafter_matches {
+                        let _ = engine.reset_seq(seq);
+                        if let Some(ref mut d) = drafter {
+                            if seq < d.max_seqs() {
+                                d.reset_seq(seq);
+                            }
+                        }
+                        common = 0;
+                    } else if common > 0 {
+                        metrics.prefix_cache_hits_total.fetch_add(1, Ordering::Relaxed);
+                        metrics.prefix_cache_tokens_saved_total.fetch_add(common as u64, Ordering::Relaxed);
+                    }
+                    prefilling.push_back(PrefillSlot {
+                        seq,
+                        job,
+                        offset: common,
+                        cached_n: common,
+                        started_at: Instant::now(),
+                    });
+                }
             }
         }
 
         let mut pf_budget = if active.is_empty() { 16384 } else if prefilling.len() > active.len() { 8192 } else { prefill_chunk_size.max(64).min(1024) };
         let mut burst_ready: Vec<(PrefillSlot, i32, Option<grammar::JsonGrammarState>, grammar::SamplingParams)> = Vec::new();
+        let mut pending_ckpts: Vec<(usize, i32, Option<(Vec<f32>, Vec<i32>)>)> = Vec::new();
         let mut pf_injected_any = false;
         while pf_budget > 0 {
             if prefilling.len() >= 2 && engine.multi_verify_cap >= 16 {
@@ -494,7 +554,11 @@ pub(crate) fn run_scheduler(
                                         let cnt = chunk.len() - s0;
                                         let (fptr, mb) = engine.batch_dspark_feats_ptr();
                                         let _ = df.inject_target_feats_batch_seq_async(pf.seq, fptr, mb, s0, pos0 + s0 as i32, cnt);
-                                        pf_injected_any = true;
+                                        if end < pf.job.prompt_ids.len() {
+                                            df.sync();
+                                        } else {
+                                            pf_injected_any = true;
+                                        }
                                     } else {
                                         df.advance_ctx_len_seq(pf.seq, pos0 + chunk.len() as i32);
                                     }
@@ -514,18 +578,23 @@ pub(crate) fn run_scheduler(
                             break;
                         }
                     } else {
+                        let greedy_tok = last_tok;
                         let mut gram = if pf.job.json_grammar { Some(grammar::JsonGrammarState::new_json()) } else { None };
                         let mut sampling = pf.job.sampling;
+                        let topk_opt = engine.read_batch_topk64(1).ok();
                         if let Some(ref mut g) = gram {
                             if let Ok(logits) = engine.read_batch_logits(0) {
                                 last_tok = vocab_grammar.select_best_token(&logits, g);
                             }
                         } else if !sampling.is_greedy() {
-                            if let Ok((tk_vals, tk_ids)) = engine.read_batch_topk64(1) {
+                            if let Some((ref tk_vals, ref tk_ids)) = topk_opt {
                                 let seq_len = engine.seq_tokens[pf.seq].len();
                                 let recent = &engine.seq_tokens[pf.seq][seq_len.saturating_sub(128)..];
                                 last_tok = grammar::sample_from_topk(&tk_vals[..64], &tk_ids[..64], recent, &mut sampling);
                             }
+                        }
+                        if pf.job.images.is_empty() && pf.job.prompt_ids.len() >= 16 {
+                            pending_ckpts.push((pf.seq, greedy_tok, topk_opt));
                         }
                         burst_ready.push((pf, last_tok, gram, sampling));
                     }
@@ -534,11 +603,6 @@ pub(crate) fn run_scheduler(
                     let _ = pf.job.tx.send(GenEvent::Error(format!("{e}")));
                     free[pf.seq] = true;
                 }
-            }
-        }
-        if pf_injected_any {
-            if let Some(ref mut d) = drafter {
-                d.sync();
             }
         }
         for (pf, last_tok, gram, sampling) in burst_ready {
@@ -583,6 +647,19 @@ pub(crate) fn run_scheduler(
                 }
             }
         }
+        if pf_injected_any {
+            if let Some(ref mut d) = drafter {
+                d.sync();
+            }
+        }
+        for (ckpt_seq, greedy_tok, topk_opt) in pending_ckpts {
+            let _ = engine.save_prompt_checkpoint(ckpt_seq, greedy_tok, topk_opt);
+            if let Some(Drafter::DFlash2(ref mut df)) = drafter {
+                if ckpt_seq < df.max_seqs {
+                    let _ = df.save_prompt_checkpoint(ckpt_seq);
+                }
+            }
+        }
 
         metrics.requests_active.store(active.len() as i64, Ordering::Relaxed);
         metrics.requests_queued.store(pending.len() as i64, Ordering::Relaxed);
@@ -612,17 +689,102 @@ pub(crate) fn run_scheduler(
                         } else {
                             128usize.min(rem_kv)
                         };
-                        let (draft, verified) = if let Some((ng, mlen)) = ngram_lookup_draft_cfg(&engine.seq_tokens[seq], slot.next_tok, max_ng_k, in_edit) {
-                            if mlen >= 5 {
-                                let v = if let Some(ds) = d.stream_opt() {
-                                    engine.verify_batch_seq_on(seq, &ng, ds)?
+                        let ng_hit = ngram_lookup_draft_cfg(&engine.seq_tokens[seq], slot.next_tok, max_ng_k, in_edit)
+                            .and_then(|(ng, mlen)| if mlen >= 5 { Some(ng) } else { None });
+                        #[cfg(target_os = "macos")]
+                        let use_tree = ng_hit.is_none() && d.tree_b() >= 2 && rem_kv >= d.tree_b();
+                        #[cfg(not(target_os = "macos"))]
+                        let use_tree = false;
+                        #[cfg(target_os = "macos")]
+                        if use_tree {
+                            let (tree_toks, tree_par, verified) = d.draft_and_verify_tree_seq(seq, slot.next_tok, &mut engine, spec_k)?;
+                            let tb = tree_toks.len();
+                            let rem_emit = slot.max_tokens.saturating_sub(slot.emitted).max(1);
+                            let mut path: Vec<i32> = Vec::with_capacity(spec_k);
+                            let mut cur = 0usize;
+                            path.push(0);
+                            let last_pred;
+                            if needs_logits {
+                                if let Some(ref mut g) = slot.grammar {
+                                    loop {
+                                        let logits = engine.read_batch_logits(cur)?;
+                                        let pred = vocab_grammar.select_best_token(&logits, g);
+                                        if pred == 200006 || pred == 199999 || path.len() >= rem_emit {
+                                            last_pred = pred;
+                                            break;
+                                        }
+                                        if let Some(ch) = (1..tb).find(|&c| tree_par[c] == cur as i32 && tree_toks[c] == pred) {
+                                            path.push(ch as i32);
+                                            cur = ch;
+                                        } else {
+                                            last_pred = pred;
+                                            break;
+                                        }
+                                    }
                                 } else {
-                                    engine.verify_batch_seq(seq, &ng)?
-                                };
-                                (ng, v)
+                                    let (tk_vals, tk_ids) = engine.read_batch_topk64(tb)?;
+                                    let seq_len = engine.seq_tokens[seq].len();
+                                    let mut recent: Vec<i32> = engine.seq_tokens[seq][seq_len.saturating_sub(128)..].to_vec();
+                                    loop {
+                                        recent.push(tree_toks[cur]);
+                                        let off = cur * 64;
+                                        let pred = grammar::sample_from_topk(
+                                            &tk_vals[off..off + 64],
+                                            &tk_ids[off..off + 64],
+                                            &recent,
+                                            &mut slot.sampling,
+                                        );
+                                        if pred == 200006 || pred == 199999 || path.len() >= rem_emit {
+                                            last_pred = pred;
+                                            break;
+                                        }
+                                        if let Some(ch) = (1..tb).find(|&c| tree_par[c] == cur as i32 && tree_toks[c] == pred) {
+                                            path.push(ch as i32);
+                                            cur = ch;
+                                        } else {
+                                            last_pred = pred;
+                                            break;
+                                        }
+                                    }
+                                }
                             } else {
-                                d.draft_and_verify_seq(seq, slot.next_tok, &mut engine, spec_k)?
+                                loop {
+                                    let pred = verified[cur];
+                                    if pred == 200006 || pred == 199999 || path.len() >= rem_emit {
+                                        last_pred = pred;
+                                        break;
+                                    }
+                                    if let Some(ch) = (1..tb).find(|&c| tree_par[c] == cur as i32 && tree_toks[c] == pred) {
+                                        path.push(ch as i32);
+                                        cur = ch;
+                                    } else {
+                                        last_pred = pred;
+                                        break;
+                                    }
+                                }
                             }
+                            let ds = d.stream_opt().unwrap_or(std::ptr::null_mut());
+                            engine.commit_tree_seq_on(seq, pos0, &path, ds)?;
+                            d.inject_tree_seq_async(seq, &engine, &path, pos0)?;
+                            for &ni in &path {
+                                engine.seq_tokens[seq].push(tree_toks[ni as usize]);
+                            }
+                            let _ = engine.paged_kv.ensure_tokens(seq, engine.seq_pos[seq] as usize, &engine.seq_tokens[seq]);
+                            let mut emitted_toks = Vec::with_capacity(path.len());
+                            for &ni in &path[1..] {
+                                emitted_toks.push(tree_toks[ni as usize]);
+                            }
+                            emitted_toks.push(last_pred);
+                            return Ok(emitted_toks);
+                        }
+                        let _ = use_tree;
+                        let (draft, verified) = if let Some(ng) = ng_hit {
+                            let v = if let Some(ds) = d.stream_opt() {
+                                engine.verify_batch_seq_on(seq, &ng, ds)?
+                            } else {
+                                engine.verify_batch_seq(seq, &ng)?
+                            };
+                            (ng, v)
                         } else {
                             d.draft_and_verify_seq(seq, slot.next_tok, &mut engine, spec_k)?
                         };

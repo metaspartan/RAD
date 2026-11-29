@@ -965,4 +965,449 @@ impl InklingEngine {
         }
     }
 
+    #[cfg(target_os = "macos")]
+    unsafe fn enqueue_layer_tree(&self, s: HipStream, il: usize, ip: usize, n_blocks: &mut usize, loop_idx: Option<usize>, b: usize, seq: usize) {
+        let l = &self.layers[ip];
+        let sl = &self.slots[il];
+        let e = self.cfg.n_embd as i32;
+        let mb = MAX_BATCH as i32;
+        let bi = b as i32;
+        let kv_dim = (self.cfg.n_head_kv * self.cfg.dh) as i32;
+        let q_dim = (self.cfg.n_head * self.cfg.dh) as i32;
+        let r_dim = (self.cfg.n_head * self.cfg.d_rel) as i32;
+
+        let cur = self.bsc.cur.ptr as *mut f32;
+        let ffn_inp = self.bsc.ffn_inp.ptr as *mut f32;
+        let blocks = self.bsc.blocks.ptr as *mut f32;
+        let mixed = self.bsc.mixed.ptr as *mut f32;
+        let msgs = self.bsc.msgs.ptr as *const f32;
+        let inp0 = self.bsc.inp0.ptr as *mut f32;
+        let inp1 = self.bsc.inp1.ptr as *mut f32;
+        let inp2 = self.bsc.inp2.ptr as *mut f32;
+        let d_par = self.bsc.d_tree_parent.ptr as *const i32;
+        let d_dep = self.bsc.d_tree_depth.ptr as *const i32;
+        let d_anc = self.bsc.d_tree_anc.ptr as *const u32;
+
+        let (p0, p1, p2): (*const f32, *const f32, *const f32);
+        if let Some(ref rq) = l.attn_res_query {
+            let nq = if l.is_swa { 1 } else { 3 };
+            if let Some(li) = loop_idx {
+                ops::ink_mix_batch(s, blocks, *n_blocks as i32, mb, cur, rq.ptr as *const f32, std::ptr::null(), std::ptr::null(), std::ptr::null(), mixed, e, nq, bi, self.cfg.eps);
+                let ll = &self.loop_layers[li];
+                let rank = self.cfg.gate_rank as i32;
+                let ch = self.bsc.ctrl_h.ptr as *mut f32;
+                let s0 = mixed as *const f32;
+                let s1 = if l.is_swa { mixed as *const f32 } else { mixed.add(MAX_BATCH * self.cfg.n_embd) as *const f32 };
+                let s2 = if l.is_swa { mixed as *const f32 } else { mixed.add(2 * MAX_BATCH * self.cfg.n_embd) as *const f32 };
+                let (nw0, nw1, nw2) = if l.is_swa {
+                    let nw = l.attn_norm.as_ref().unwrap().ptr as *const f32;
+                    (nw, nw, nw)
+                } else {
+                    (
+                        l.attn_q_inp_norm.as_ref().unwrap().ptr as *const f32,
+                        l.attn_k_inp_norm.as_ref().unwrap().ptr as *const f32,
+                        l.attn_v_inp_norm.as_ref().unwrap().ptr as *const f32,
+                    )
+                };
+                ops::ink_loop_ctrl_3_norm_batch(
+                    s, s0, s1, s2, msgs,
+                    ll.ctrl_down[0].ptr as *const f32, ll.ctrl_down[1].ptr as *const f32, ll.ctrl_down[2].ptr as *const f32,
+                    ll.ctrl_gain[0].ptr as *const f32, ll.ctrl_gain[1].ptr as *const f32, ll.ctrl_gain[2].ptr as *const f32,
+                    ll.ctrl_forget[0].ptr as *const f32, ll.ctrl_forget[1].ptr as *const f32, ll.ctrl_forget[2].ptr as *const f32,
+                    nw0, nw1, nw2, ch, inp0, inp1, inp2, e, rank, mb, bi, self.cfg.eps,
+                );
+                p0 = inp0; p1 = inp1; p2 = inp2;
+            } else if l.is_swa {
+                let nw = l.attn_norm.as_ref().unwrap().ptr as *const f32;
+                ops::ink_mix_batch(s, blocks, *n_blocks as i32, mb, cur, rq.ptr as *const f32, nw, nw, nw, inp0, e, 1, bi, self.cfg.eps);
+                p0 = inp0; p1 = inp0; p2 = inp0;
+            } else {
+                ops::ink_mix_batch(
+                    s, blocks, *n_blocks as i32, mb, cur, rq.ptr as *const f32,
+                    l.attn_q_inp_norm.as_ref().unwrap().ptr as *const f32,
+                    l.attn_k_inp_norm.as_ref().unwrap().ptr as *const f32,
+                    l.attn_v_inp_norm.as_ref().unwrap().ptr as *const f32,
+                    mixed, e, 3, bi, self.cfg.eps,
+                );
+                p0 = mixed;
+                p1 = mixed.add(MAX_BATCH * self.cfg.n_embd);
+                p2 = mixed.add(2 * MAX_BATCH * self.cfg.n_embd);
+            }
+        } else {
+            let nw = l.attn_norm.as_ref().unwrap().ptr as *const f32;
+            ops::ink_rmsnorm_batch(s, cur, nw, inp0, e, bi, self.cfg.eps);
+            p0 = inp0; p1 = inp0; p2 = inp0;
+        }
+
+        let q = self.bsc.q.ptr as *mut f32;
+        let k_raw = self.bsc.k_raw.ptr as *mut f32;
+        let v_raw = self.bsc.v_raw.ptr as *mut f32;
+        let r = self.bsc.r.ptr as *mut f32;
+        let sinks = self.bsc.sinks.ptr as *mut f32;
+        let gate_out = self.bsc.gate_out.ptr as *mut f32;
+        let k_dyn = self.bsc.k_dyn.ptr as *mut f32;
+        let v_dyn = self.bsc.v_dyn.ptr as *mut f32;
+
+        let (wkdyn_ptr, wvdyn_ptr, dyn_dim) = if l.is_swa {
+            (std::ptr::null(), std::ptr::null(), 0)
+        } else {
+            (
+                l.attn_k_conv_proj.as_ref().unwrap().buf.ptr as *const u16,
+                l.attn_v_conv_proj.as_ref().unwrap().buf.ptr as *const u16,
+                (4 * self.cfg.n_head_kv) as i32,
+            )
+        };
+
+        let xq_stride = MAX_BATCH * ((q_dim as usize) / 32) * 40;
+        let xq0 = self.bsc.xq.ptr;
+        let xq1 = (self.bsc.xq.ptr as *mut u8).add(xq_stride) as *mut core::ffi::c_void;
+        let xq2 = (self.bsc.xq.ptr as *mut u8).add(2 * xq_stride) as *mut core::ffi::c_void;
+        let (q1, q2) = if p0 == p1 && p0 == p2 {
+            ops::ink_quantize_q8_1(s, p0, xq0, e, bi);
+            (xq0 as *const core::ffi::c_void, xq0 as *const core::ffi::c_void)
+        } else {
+            ops::ink_quantize_q8_1_x3(s, p0, p1, p2, xq0, xq1, xq2, e, bi);
+            (xq1 as *const core::ffi::c_void, xq2 as *const core::ffi::c_void)
+        };
+        ops::ink_qkvrg_gemm_sudot4(
+            s,
+            l.wq.buf.ptr as *const u8, l.wk.buf.ptr as *const u8, l.wv.buf.ptr as *const u8,
+            l.wrel.buf.ptr as *const u8, l.wqkv_gate.buf.ptr as *const u8,
+            l.attn_sink_proj.buf.ptr as *const u16, wkdyn_ptr, wvdyn_ptr,
+            xq0, q1, q2, p0, p1, p2,
+            q, k_raw, v_raw, r, gate_out, sinks, k_dyn, v_dyn,
+            e, q_dim, kv_dim, r_dim, self.cfg.n_head as i32, dyn_dim,
+            bi, if l.wq.ty == WeightType::Q4_0 { 1 } else { 0 },
+        );
+
+        let seq_kv_off = seq * self.cfg.n_head_kv * sl.max_ctx * self.cfg.dh;
+        let seq_kh_off = seq * (kv_dim as usize) * 3;
+        let seq_sc_off = seq * self.cfg.n_head_kv * sl.max_ctx;
+        let d_pos0 = self.bsc.d_pos0.ptr as *const i32;
+        let (kc_ptr, vc_ptr, ks_ptr, vs_ptr, is_q8kv) = if let (Some(ref ks), Some(ref vs)) = (&sl.k_scale, &sl.v_scale) {
+            (
+                (sl.k_cache.ptr as *mut u8).add(seq_kv_off) as *mut core::ffi::c_void,
+                (sl.v_cache.ptr as *mut u8).add(seq_kv_off) as *mut core::ffi::c_void,
+                (ks.ptr as *mut u16).add(seq_sc_off),
+                (vs.ptr as *mut u16).add(seq_sc_off),
+                1i32,
+            )
+        } else {
+            (
+                (sl.k_cache.ptr as *mut u16).add(seq_kv_off) as *mut core::ffi::c_void,
+                (sl.v_cache.ptr as *mut u16).add(seq_kv_off) as *mut core::ffi::c_void,
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                0i32,
+            )
+        };
+        ops::ink_kv_conv_qkvr_store_tree(
+            s, q, k_raw, v_raw, r,
+            l.attn_k_conv.ptr as *const f32, l.attn_v_conv.ptr as *const f32,
+            if l.is_swa { std::ptr::null() } else { k_dyn },
+            if l.is_swa { std::ptr::null() } else { v_dyn },
+            (sl.k_hist.ptr as *const f32).add(seq_kh_off),
+            (sl.v_hist.ptr as *const f32).add(seq_kh_off),
+            sl.k_snap.ptr as *mut f32, sl.v_snap.ptr as *mut f32,
+            l.attn_q_clip.ptr as *const f32, l.attn_rel_clip.ptr as *const f32,
+            kc_ptr, vc_ptr, ks_ptr, vs_ptr,
+            d_pos0, d_par, d_dep, bi,
+            if sl.is_swa { 1 } else { 0 }, is_q8kv,
+            self.cfg.n_head as i32, self.cfg.n_head_kv as i32, self.cfg.dh as i32, self.cfg.d_rel as i32,
+            sl.max_ctx as i32, self.cfg.qk_clip, self.cfg.rel_clip, self.cfg.log_floor, self.cfg.log_alpha,
+        );
+        ops::ink_attn_tree(
+            s, q, r, sinks, l.attn_rel_bias.ptr as *const f32,
+            kc_ptr as *const core::ffi::c_void, vc_ptr as *const core::ffi::c_void,
+            ks_ptr as *const u16, vs_ptr as *const u16,
+            gate_out, d_pos0, d_dep, d_anc, self.bsc.xq.ptr,
+            self.cfg.n_head as i32, self.cfg.n_head_kv as i32, self.cfg.dh as i32, self.cfg.d_rel as i32,
+            self.cfg.rel_extent as i32, self.cfg.swa_window as i32,
+            if sl.is_swa { 1 } else { 0 }, is_q8kv, 1, sl.max_ctx as i32, bi,
+        );
+
+        let o_raw = self.bsc.o_raw.ptr as *mut f32;
+        let block_dst = if ip % self.cfg.attn_res_block == 0 {
+            let dst = blocks.add((*n_blocks) * MAX_BATCH * self.cfg.n_embd);
+            *n_blocks += 1;
+            dst
+        } else {
+            std::ptr::null_mut()
+        };
+        match l.wo.ty {
+            WeightType::Q4_0 => ops::ink_gemm_q4_0_sudot4(s, l.wo.buf.ptr as *const u8, self.bsc.xq.ptr, o_raw, e, q_dim, bi),
+            _ => ops::ink_gemm_q8_0_sudot4(s, l.wo.buf.ptr as *const u8, self.bsc.xq.ptr, o_raw, e, q_dim, bi),
+        };
+        let seq_eh_off = seq * self.cfg.n_embd * 3;
+        ops::ink_shortconv_res_tree(
+            s, o_raw, l.attn_post_conv.ptr as *const f32,
+            (sl.attn_post_hist.ptr as *const f32).add(seq_eh_off),
+            sl.attn_post_snap.ptr as *mut f32, cur, block_dst, ffn_inp, d_par, e, bi,
+        );
+
+        let ffn_normed = self.bsc.ffn_normed.ptr as *mut f32;
+        if let Some(li) = loop_idx {
+            ops::ink_mix_batch(s, blocks, *n_blocks as i32, mb, ffn_inp, l.ffn_res_query.ptr as *const f32, std::ptr::null(), std::ptr::null(), std::ptr::null(), mixed, e, 1, bi, self.cfg.eps);
+            let ll = &self.loop_layers[li];
+            let rank = self.cfg.gate_rank as i32;
+            let ch = self.bsc.ctrl_h.ptr as *mut f32;
+            ops::ink_loop_ctrl_1_norm_batch(
+                s, mixed, msgs.add(3 * MAX_BATCH * self.cfg.n_embd),
+                ll.ctrl_down[3].ptr as *const f32, ll.ctrl_gain[3].ptr as *const f32, ll.ctrl_forget[3].ptr as *const f32,
+                l.ffn_norm.ptr as *const f32, ch, ffn_normed, e, rank, mb, bi, self.cfg.eps,
+            );
+        } else {
+            let fnw = l.ffn_norm.ptr as *const f32;
+            ops::ink_mix_batch(s, blocks, *n_blocks as i32, mb, ffn_inp, l.ffn_res_query.ptr as *const f32, fnw, fnw, fnw, ffn_normed, e, 1, bi, self.cfg.eps);
+        }
+
+        let router_logits = self.bsc.router_logits.ptr as *mut f32;
+        ops::ink_gemm_f32(s, l.ffn_gate_inp.buf.ptr as *const f32, ffn_normed, router_logits, self.cfg.n_expert as i32, e, bi);
+        let bias_ptr = l.ffn_exp_probs_b.as_ref().map(|b| b.ptr as *const f32).unwrap_or(std::ptr::null());
+        let gu_sc = l.ffn_gate_up_scale.as_ref().map(|b| b.ptr as *const f32).unwrap_or(std::ptr::null());
+        let dn_sc = l.ffn_down_scale.as_ref().map(|b| b.ptr as *const f32).unwrap_or(std::ptr::null());
+        let moe_act = self.bsc.moe_act.ptr as *mut f32;
+        let moe_raw = self.bsc.moe_raw.ptr as *mut f32;
+
+        if l.ffn_gate_up_exps.ty == WeightType::Q4_0 && self.cfg.n_expert == 128 && self.cfg.n_expert_used == 8 {
+            ops::ink_moe_router_groups_and_q8(
+                s, router_logits, bias_ptr, dn_sc,
+                self.bsc.exp_counts.ptr as *mut i32, self.bsc.exp_offsets.ptr as *mut i32,
+                self.bsc.tok_sorted.ptr as *mut i32, self.bsc.slot_sorted.ptr as *mut i32,
+                self.bsc.wt_sorted.ptr as *mut f32, ffn_normed, self.bsc.xq.ptr,
+                self.cfg.route_scale, e, bi,
+            );
+            ops::ink_moe_gu_q4_0_sudot4_to_q8(
+                s, l.ffn_gate_up_exps.buf.ptr as *const u8, gu_sc, self.bsc.xq.ptr,
+                self.bsc.exp_counts.ptr as *const i32, self.bsc.exp_offsets.ptr as *const i32,
+                self.bsc.tok_sorted.ptr as *const i32, self.bsc.slot_sorted.ptr as *const i32,
+                self.bsc.act_q.ptr, self.cfg.n_ff_exp as i32, e, self.cfg.n_expert_used as i32,
+                self.cfg.situ_beta, self.cfg.situ_lb, bi,
+            );
+        } else {
+            ops::ink_moe_router_batch(s, router_logits, bias_ptr, self.bsc.wtop.ptr as *mut f32, self.bsc.itop.ptr as *mut i32, self.cfg.n_expert as i32, self.cfg.n_expert_used as i32, self.cfg.route_scale, bi);
+            match l.ffn_gate_up_exps.ty {
+                WeightType::Nvfp4 => {
+                    ops::ink_quantize_q8_1(s, ffn_normed, self.bsc.xq.ptr, e, bi);
+                    ops::ink_moe_build_groups(s, self.bsc.itop.ptr as *const i32, self.bsc.wtop.ptr as *const f32, dn_sc, self.bsc.exp_counts.ptr as *mut i32, self.bsc.exp_offsets.ptr as *mut i32, self.bsc.tok_sorted.ptr as *mut i32, self.bsc.slot_sorted.ptr as *mut i32, self.bsc.wt_sorted.ptr as *mut f32, self.cfg.n_expert_used as i32, bi);
+                    ops::ink_moe_gu_nvfp4_sudot4(s, l.ffn_gate_up_exps.buf.ptr as *const u8, gu_sc, self.bsc.xq.ptr, self.bsc.exp_counts.ptr as *const i32, self.bsc.exp_offsets.ptr as *const i32, self.bsc.tok_sorted.ptr as *const i32, self.bsc.slot_sorted.ptr as *const i32, moe_act, self.cfg.n_ff_exp as i32, e, self.cfg.n_expert_used as i32, self.cfg.situ_beta, self.cfg.situ_lb);
+                }
+                WeightType::Q8_0 => {
+                    ops::ink_moe_gu_q8_0_batch(s, l.ffn_gate_up_exps.buf.ptr as *const u8, gu_sc, ffn_normed, self.bsc.itop.ptr as *const i32, moe_act, self.cfg.n_ff_exp as i32, e, self.cfg.n_expert_used as i32, self.cfg.situ_beta, self.cfg.situ_lb, bi);
+                }
+                _ => unreachable!(),
+            }
+        }
+        match l.ffn_down_exps.ty {
+            WeightType::Q4_0 => {
+                ops::ink_moe_dn_q4_0_sudot4(
+                    s, l.ffn_down_exps.buf.ptr as *const u8, self.bsc.act_q.ptr,
+                    self.bsc.exp_counts.ptr as *const i32, self.bsc.exp_offsets.ptr as *const i32,
+                    self.bsc.tok_sorted.ptr as *const i32, self.bsc.slot_sorted.ptr as *const i32,
+                    self.bsc.wt_sorted.ptr as *const f32, moe_raw,
+                    e, self.cfg.n_ff_exp as i32, self.cfg.n_expert_used as i32, bi,
+                );
+            }
+            WeightType::Nvfp4 => {
+                ops::ink_quantize_q8_1(s, moe_act, self.bsc.act_q.ptr, self.cfg.n_ff_exp as i32, bi * self.cfg.n_expert_used as i32);
+                ops::ink_moe_dn_nvfp4_sudot4(s, l.ffn_down_exps.buf.ptr as *const u8, self.bsc.act_q.ptr, self.bsc.exp_counts.ptr as *const i32, self.bsc.exp_offsets.ptr as *const i32, self.bsc.tok_sorted.ptr as *const i32, self.bsc.slot_sorted.ptr as *const i32, self.bsc.wt_sorted.ptr as *const f32, moe_raw, e, self.cfg.n_ff_exp as i32, self.cfg.n_expert_used as i32, bi);
+            }
+            WeightType::Q8_0 => {
+                ops::ink_moe_dn_q8_0_batch(s, l.ffn_down_exps.buf.ptr as *const u8, dn_sc, moe_act, self.bsc.itop.ptr as *const i32, self.bsc.wtop.ptr as *const f32, moe_raw, e, self.cfg.n_ff_exp as i32, self.cfg.n_expert_used as i32, bi);
+            }
+            _ => unreachable!(),
+        }
+        ops::ink_shortconv_res_tree(
+            s, moe_raw, l.ffn_post_conv.ptr as *const f32,
+            (sl.ffn_post_hist.ptr as *const f32).add(seq_eh_off),
+            sl.ffn_post_snap.ptr as *mut f32, ffn_inp, std::ptr::null_mut(), cur, d_par, e, bi,
+        );
+    }
+
+    #[cfg(target_os = "macos")]
+    unsafe fn enqueue_forward_tree(&self, s: HipStream, seq: usize, b: usize) {
+        let e = self.cfg.n_embd as i32;
+        let mb = MAX_BATCH as i32;
+        let bi = b as i32;
+        let be = (b * self.cfg.n_embd) as i32;
+        let cur = self.bsc.cur.ptr as *mut f32;
+        let blocks = self.bsc.blocks.ptr as *mut f32;
+        let prelude = self.bsc.prelude.ptr as *mut f32;
+        let bank = self.bsc.bank.ptr as *mut f32;
+        let bank_out = self.bsc.bank_out.ptr as *mut f32;
+        let msgs = self.bsc.msgs.ptr as *mut f32;
+        let feats = self.bsc.dspark_feats.ptr as *mut f32;
+
+        ops::ink_embed_q8_0_norm_batch(s, self.tok_embd.buf.ptr as *const u8, self.tok_norm.ptr as *const f32, self.bsc.d_toks.ptr as *const i32, cur, e, bi);
+
+        let mut n_blocks = 0usize;
+        let mut visit = 0usize;
+        for il in 0..self.cfg.core_start {
+            self.enqueue_layer_tree(s, il, il, &mut n_blocks, None, b, seq);
+            visit += 1;
+            if visit == 5 { ops::ink_copy_f32(s, cur, feats, be); }
+        }
+        let prelude_n_blocks = n_blocks;
+        ops::ink_copy_f32(s, cur, prelude, be);
+
+        for pass in 0..self.cfg.n_passes {
+            let mut bank_len = 0usize;
+            if pass > 0 {
+                let start_b = prelude_n_blocks + 1;
+                bank_len = n_blocks - start_b;
+                for bk in 0..bank_len {
+                    ops::ink_copy_f32(s, blocks.add((start_b + bk) * MAX_BATCH * self.cfg.n_embd), bank.add(bk * MAX_BATCH * self.cfg.n_embd), be);
+                }
+                ops::ink_copy_f32(s, cur, bank_out, be);
+                ops::ink_copy_f32(s, prelude, cur, be);
+                n_blocks = prelude_n_blocks;
+            }
+            for ip in self.cfg.core_start..self.cfg.core_end {
+                let il = if pass == 0 {
+                    ip
+                } else {
+                    self.cfg.n_phys + (pass - 1) * (self.cfg.core_end - self.cfg.core_start) + (ip - self.cfg.core_start)
+                };
+                if pass == 0 {
+                    self.enqueue_layer_tree(s, il, ip, &mut n_blocks, None, b, seq);
+                } else {
+                    let li = ip - self.cfg.core_start;
+                    let ll = &self.loop_layers[li];
+                    ops::ink_mix_batch(s, bank, bank_len as i32, mb, bank_out, ll.msg_query.ptr as *const f32, std::ptr::null(), std::ptr::null(), std::ptr::null(), msgs, e, 4, bi, self.cfg.eps);
+                    self.enqueue_layer_tree(s, il, ip, &mut n_blocks, Some(li), b, seq);
+                }
+                visit += 1;
+                if visit == 23 { ops::ink_copy_f32(s, cur, feats.add(MAX_BATCH * self.cfg.n_embd), be); }
+                else if visit == 41 { ops::ink_copy_f32(s, cur, feats.add(2 * MAX_BATCH * self.cfg.n_embd), be); }
+            }
+        }
+        for il in self.cfg.core_end..self.cfg.n_phys {
+            self.enqueue_layer_tree(s, il, il, &mut n_blocks, None, b, seq);
+            visit += 1;
+            if visit == 48 { ops::ink_copy_f32(s, cur, feats.add(3 * MAX_BATCH * self.cfg.n_embd), be); }
+        }
+
+        let onw = self.output_norm.ptr as *const f32;
+        ops::ink_mix_batch(s, blocks, n_blocks as i32, mb, cur, self.output_res_query.ptr as *const f32, onw, onw, onw, self.bsc.mixed.ptr as *mut f32, e, 1, bi, self.cfg.eps);
+        ops::ink_quantize_q8_1(s, self.bsc.mixed.ptr as *const f32, self.bsc.xq.ptr, e, bi);
+        match self.output.ty {
+            WeightType::Q4_0 => ops::ink_gemm_q4_0_sudot4(s, self.output.buf.ptr as *const u8, self.bsc.xq.ptr, self.bsc.logits.ptr as *mut f32, self.cfg.vocab_padded as i32, e, bi),
+            _ => ops::ink_gemm_q8_0_sudot4(s, self.output.buf.ptr as *const u8, self.bsc.xq.ptr, self.bsc.logits.ptr as *mut f32, self.cfg.vocab_padded as i32, e, bi),
+        };
+        ops::ink_softcap_argmax_batch(s, self.bsc.logits.ptr as *mut f32, self.cfg.final_softcap, self.cfg.vocab_padded as i32, self.cfg.vocab_unpadded as i32, self.bsc.d_out_toks.ptr as *mut i32, bi);
+    }
+
+    #[cfg(target_os = "macos")]
+    pub fn verify_tree_seq_from_dev(
+        &mut self,
+        seq: usize,
+        d_toks_src: *const core::ffi::c_void,
+        d_par_src: *const i32,
+        d_dep_src: *const i32,
+        d_anc_src: *const u32,
+        b: usize,
+        stream: HipStream,
+    ) -> Result<(Vec<i32>, Vec<i32>, Vec<i32>)> {
+        assert!(b >= 2 && b <= 16);
+        let pos0 = self.seq_pos[seq];
+        let key = (seq, b);
+        if !self.tree_verify_graphs.contains_key(&key) {
+            let g = unsafe { CapturedGraph::capture(|s| self.enqueue_forward_tree(s, seq, b)) }.map_err(he)?;
+            self.tree_verify_graphs.insert(key, g);
+        }
+        let g = self.tree_verify_graphs.get(&key).unwrap();
+        let nb = b * 4;
+        unsafe {
+            let rc1 = rad_hip::hipMemcpyAsync(self.bsc.d_toks.ptr, d_toks_src, nb, rad_hip::HIP_MEMCPY_DEVICE_TO_DEVICE, stream);
+            if rc1 != rad_hip::HIP_SUCCESS { return Err(he(rc1)); }
+            let rc2 = rad_hip::hipMemcpyAsync(self.bsc.d_tree_parent.ptr, d_par_src as *const core::ffi::c_void, nb, rad_hip::HIP_MEMCPY_DEVICE_TO_DEVICE, stream);
+            if rc2 != rad_hip::HIP_SUCCESS { return Err(he(rc2)); }
+            let rc3 = rad_hip::hipMemcpyAsync(self.bsc.d_tree_depth.ptr, d_dep_src as *const core::ffi::c_void, nb, rad_hip::HIP_MEMCPY_DEVICE_TO_DEVICE, stream);
+            if rc3 != rad_hip::HIP_SUCCESS { return Err(he(rc3)); }
+            let rc4 = rad_hip::hipMemcpyAsync(self.bsc.d_tree_anc.ptr, d_anc_src as *const core::ffi::c_void, nb, rad_hip::HIP_MEMCPY_DEVICE_TO_DEVICE, stream);
+            if rc4 != rad_hip::HIP_SUCCESS { return Err(he(rc4)); }
+        }
+        self.bsc.d_pos0.copy_from(&pos0.to_le_bytes(), Some(stream)).map_err(he)?;
+        g.launch_on(stream).map_err(he)?;
+        let pin_t = self.h_io_pinned.ptr as *mut i32;
+        let pin_p = unsafe { pin_t.add(64) };
+        let pin_v = unsafe { pin_t.add(128) };
+        unsafe {
+            let r1 = rad_hip::hipMemcpyAsync(pin_t as *mut core::ffi::c_void, d_toks_src, nb, rad_hip::HIP_MEMCPY_DEVICE_TO_HOST, stream);
+            if r1 != rad_hip::HIP_SUCCESS { return Err(he(r1)); }
+            let r2 = rad_hip::hipMemcpyAsync(pin_p as *mut core::ffi::c_void, d_par_src as *const core::ffi::c_void, nb, rad_hip::HIP_MEMCPY_DEVICE_TO_HOST, stream);
+            if r2 != rad_hip::HIP_SUCCESS { return Err(he(r2)); }
+            let r3 = rad_hip::hipMemcpyAsync(pin_v as *mut core::ffi::c_void, self.bsc.d_out_toks.ptr, nb, rad_hip::HIP_MEMCPY_DEVICE_TO_HOST, stream);
+            if r3 != rad_hip::HIP_SUCCESS { return Err(he(r3)); }
+            let rs = rad_hip::hipStreamSynchronize(stream);
+            if rs != rad_hip::HIP_SUCCESS { return Err(he(rs)); }
+        }
+        let (toks, pars, preds) = unsafe {
+            (
+                std::slice::from_raw_parts(pin_t, b).to_vec(),
+                std::slice::from_raw_parts(pin_p, b).to_vec(),
+                std::slice::from_raw_parts(pin_v, b).to_vec(),
+            )
+        };
+        Ok((toks, pars, preds))
+    }
+
+    #[cfg(target_os = "macos")]
+    pub fn commit_tree_seq_on(&mut self, seq: usize, pos0: i32, path: &[i32], stream: HipStream) -> Result<()> {
+        let n_acc = path.len();
+        assert!(n_acc >= 1);
+        let needs_compact = path.iter().enumerate().any(|(d, &n)| n as usize != d);
+        if needs_compact {
+            let pbytes = unsafe { std::slice::from_raw_parts(path.as_ptr() as *const u8, n_acc * 4) };
+            self.bsc.d_tree_path.copy_from(pbytes, Some(stream)).map_err(he)?;
+            for sl in &self.slots {
+                let seq_kv_off = seq * self.cfg.n_head_kv * sl.max_ctx * self.cfg.dh;
+                let seq_sc_off = seq * self.cfg.n_head_kv * sl.max_ctx;
+                unsafe {
+                    if let (Some(ref ks), Some(ref vs)) = (&sl.k_scale, &sl.v_scale) {
+                        ops::ink_tree_compact_kv_slot(
+                            stream,
+                            (sl.k_cache.ptr as *mut u8).add(seq_kv_off) as *mut core::ffi::c_void,
+                            (sl.v_cache.ptr as *mut u8).add(seq_kv_off) as *mut core::ffi::c_void,
+                            (ks.ptr as *mut u16).add(seq_sc_off),
+                            (vs.ptr as *mut u16).add(seq_sc_off),
+                            self.bsc.d_tree_path.ptr as *const i32,
+                            pos0, sl.max_ctx as i32, self.cfg.n_head_kv as i32, self.cfg.dh as i32,
+                            if sl.is_swa { 1 } else { 0 }, 1, n_acc as i32,
+                        );
+                    } else {
+                        ops::ink_tree_compact_kv_slot(
+                            stream,
+                            (sl.k_cache.ptr as *mut u16).add(seq_kv_off) as *mut core::ffi::c_void,
+                            (sl.v_cache.ptr as *mut u16).add(seq_kv_off) as *mut core::ffi::c_void,
+                            std::ptr::null_mut(), std::ptr::null_mut(),
+                            self.bsc.d_tree_path.ptr as *const i32,
+                            pos0, sl.max_ctx as i32, self.cfg.n_head_kv as i32, self.cfg.dh as i32,
+                            if sl.is_swa { 1 } else { 0 }, 0, n_acc as i32,
+                        );
+                    }
+                }
+            }
+        }
+        let last_idx = path[n_acc - 1];
+        let kv_n = (self.cfg.n_head_kv * self.cfg.dh * 3) as i32;
+        let e_n = (self.cfg.n_embd * 3) as i32;
+        unsafe {
+            ops::ink_rewind_single_all_slots(
+                stream,
+                self.d_rewind_ptrs.ptr as *const u64,
+                seq as i32,
+                last_idx,
+                self.slots.len() as i32,
+                kv_n,
+                e_n,
+            );
+        }
+        self.seq_pos[seq] = pos0 + n_acc as i32;
+        if seq == 0 {
+            self.pos = self.seq_pos[0];
+        }
+        Ok(())
+    }
+
 }

@@ -358,6 +358,26 @@ struct BatchScratch {
     tok_sorted: DevBuf,
     slot_sorted: DevBuf,
     wt_sorted: DevBuf,
+    #[cfg(target_os = "macos")]
+    d_tree_parent: DevBuf,
+    #[cfg(target_os = "macos")]
+    d_tree_depth: DevBuf,
+    #[cfg(target_os = "macos")]
+    d_tree_anc: DevBuf,
+    #[cfg(target_os = "macos")]
+    d_tree_path: DevBuf,
+}
+
+struct PromptCheckpoint {
+    prompt_ids: Vec<i32>,
+    first_tok: i32,
+    topk: Option<(Vec<f32>, Vec<i32>)>,
+    swa_k: Vec<DevBuf>,
+    swa_v: Vec<DevBuf>,
+    k_hist: Vec<DevBuf>,
+    v_hist: Vec<DevBuf>,
+    attn_post_hist: Vec<DevBuf>,
+    ffn_post_hist: Vec<DevBuf>,
 }
 
 pub struct InklingEngine {
@@ -381,6 +401,8 @@ pub struct InklingEngine {
     seq_verify_graphs: std::collections::HashMap<(usize, usize), CapturedGraph>,
     multi_graphs: std::collections::HashMap<usize, CapturedGraph>,
     multi_verify_graphs: std::collections::HashMap<(usize, usize), CapturedGraph>,
+    #[cfg(target_os = "macos")]
+    tree_verify_graphs: std::collections::HashMap<(usize, usize), CapturedGraph>,
     pub pos: i32,
     pub seq_pos: Vec<i32>,
     pub seq_tokens: Vec<Vec<i32>>,
@@ -392,6 +414,7 @@ pub struct InklingEngine {
     h_io_pinned: rad_hip::PinnedBuf,
     last_logits_in_sc: bool,
     b1_sudot4: bool,
+    prompt_ckpts: Vec<Option<PromptCheckpoint>>,
 }
 
 unsafe impl Send for InklingEngine {}
@@ -662,6 +685,14 @@ impl InklingEngine {
             tok_sorted: DevBuf::new(mb * cfg.n_expert_used * 4).map_err(he)?,
             slot_sorted: DevBuf::new(mb * cfg.n_expert_used * 4).map_err(he)?,
             wt_sorted: DevBuf::new(mb * cfg.n_expert_used * 4).map_err(he)?,
+            #[cfg(target_os = "macos")]
+            d_tree_parent: DevBuf::new(64).map_err(he)?,
+            #[cfg(target_os = "macos")]
+            d_tree_depth: DevBuf::new(64).map_err(he)?,
+            #[cfg(target_os = "macos")]
+            d_tree_anc: DevBuf::new(64).map_err(he)?,
+            #[cfg(target_os = "macos")]
+            d_tree_path: DevBuf::new(64).map_err(he)?,
         };
 
         extern "C" {
@@ -709,6 +740,8 @@ impl InklingEngine {
             seq_verify_graphs: std::collections::HashMap::new(),
             multi_graphs: std::collections::HashMap::new(),
             multi_verify_graphs: std::collections::HashMap::new(),
+            #[cfg(target_os = "macos")]
+            tree_verify_graphs: std::collections::HashMap::new(),
             pos: 0,
             seq_pos: vec![0; max_seqs],
             seq_tokens: vec![Vec::new(); max_seqs],
@@ -725,6 +758,7 @@ impl InklingEngine {
             h_io_pinned: rad_hip::PinnedBuf::new(4096).map_err(he)?,
             last_logits_in_sc: false,
             b1_sudot4,
+            prompt_ckpts: (0..max_seqs).map(|_| None).collect(),
         })
     }
 

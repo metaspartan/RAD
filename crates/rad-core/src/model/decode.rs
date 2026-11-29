@@ -1391,4 +1391,135 @@ impl InklingEngine {
         Ok(())
     }
 
+    pub fn checkpoint_match_len(&self, seq: usize, prompt: &[i32]) -> usize {
+        if seq >= self.prompt_ckpts.len() {
+            return 0;
+        }
+        let Some(ref ckpt) = self.prompt_ckpts[seq] else {
+            return 0;
+        };
+        let p = ckpt.prompt_ids.len();
+        if p == 0 || prompt.len() < p || self.seq_tokens[seq].len() < p {
+            return 0;
+        }
+        if prompt[..p] == ckpt.prompt_ids[..] && self.seq_tokens[seq][..p] == ckpt.prompt_ids[..] {
+            p
+        } else {
+            0
+        }
+    }
+
+    pub fn save_prompt_checkpoint(&mut self, seq: usize, first_tok: i32, topk: Option<(Vec<f32>, Vec<i32>)>) -> Result<()> {
+        if seq >= self.prompt_ckpts.len() || seq >= 4 || self.seq_tokens[seq].len() < 16 {
+            return Ok(());
+        }
+        let kv_dim = self.cfg.n_head_kv * self.cfg.dh;
+        let kv_hist_bytes = kv_dim * 3 * 4;
+        let e_hist_bytes = self.cfg.n_embd * 3 * 4;
+        if self.prompt_ckpts[seq].is_none() {
+            let dev_id = rad_hip::get_device().unwrap_or(0);
+            let free_vram = rad_hip::mem_info(dev_id).map(|(f, _)| f).unwrap_or(usize::MAX);
+            if free_vram < 2_000_000_000 {
+                return Ok(());
+            }
+            let mut swa_k = Vec::new();
+            let mut swa_v = Vec::new();
+            let mut k_hist = Vec::with_capacity(self.slots.len());
+            let mut v_hist = Vec::with_capacity(self.slots.len());
+            let mut attn_post_hist = Vec::with_capacity(self.slots.len());
+            let mut ffn_post_hist = Vec::with_capacity(self.slots.len());
+            for sl in &self.slots {
+                if sl.is_swa {
+                    let b = self.cfg.n_head_kv * sl.max_ctx * self.cfg.dh * 2;
+                    swa_k.push(DevBuf::new(b).map_err(he)?);
+                    swa_v.push(DevBuf::new(b).map_err(he)?);
+                }
+                k_hist.push(DevBuf::new(kv_hist_bytes).map_err(he)?);
+                v_hist.push(DevBuf::new(kv_hist_bytes).map_err(he)?);
+                attn_post_hist.push(DevBuf::new(e_hist_bytes).map_err(he)?);
+                ffn_post_hist.push(DevBuf::new(e_hist_bytes).map_err(he)?);
+            }
+            self.prompt_ckpts[seq] = Some(PromptCheckpoint {
+                prompt_ids: Vec::new(),
+                first_tok,
+                topk: None,
+                swa_k,
+                swa_v,
+                k_hist,
+                v_hist,
+                attn_post_hist,
+                ffn_post_hist,
+            });
+        }
+        let ckpt = self.prompt_ckpts[seq].as_mut().unwrap();
+        let mut swa_idx = 0usize;
+        for (i, sl) in self.slots.iter().enumerate() {
+            if sl.is_swa {
+                let b = self.cfg.n_head_kv * sl.max_ctx * self.cfg.dh * 2;
+                unsafe {
+                    rad_hip::hipMemcpyAsync(ckpt.swa_k[swa_idx].ptr, (sl.k_cache.ptr as *const u8).add(seq * b) as *const core::ffi::c_void, b, rad_hip::HIP_MEMCPY_DEVICE_TO_DEVICE, self.stream);
+                    rad_hip::hipMemcpyAsync(ckpt.swa_v[swa_idx].ptr, (sl.v_cache.ptr as *const u8).add(seq * b) as *const core::ffi::c_void, b, rad_hip::HIP_MEMCPY_DEVICE_TO_DEVICE, self.stream);
+                }
+                swa_idx += 1;
+            }
+            unsafe {
+                rad_hip::hipMemcpyAsync(ckpt.k_hist[i].ptr, (sl.k_hist.ptr as *const u8).add(seq * kv_hist_bytes) as *const core::ffi::c_void, kv_hist_bytes, rad_hip::HIP_MEMCPY_DEVICE_TO_DEVICE, self.stream);
+                rad_hip::hipMemcpyAsync(ckpt.v_hist[i].ptr, (sl.v_hist.ptr as *const u8).add(seq * kv_hist_bytes) as *const core::ffi::c_void, kv_hist_bytes, rad_hip::HIP_MEMCPY_DEVICE_TO_DEVICE, self.stream);
+                rad_hip::hipMemcpyAsync(ckpt.attn_post_hist[i].ptr, (sl.attn_post_hist.ptr as *const u8).add(seq * e_hist_bytes) as *const core::ffi::c_void, e_hist_bytes, rad_hip::HIP_MEMCPY_DEVICE_TO_DEVICE, self.stream);
+                rad_hip::hipMemcpyAsync(ckpt.ffn_post_hist[i].ptr, (sl.ffn_post_hist.ptr as *const u8).add(seq * e_hist_bytes) as *const core::ffi::c_void, e_hist_bytes, rad_hip::HIP_MEMCPY_DEVICE_TO_DEVICE, self.stream);
+            }
+        }
+        unsafe { rad_hip::hipStreamSynchronize(self.stream) };
+        ckpt.prompt_ids.clear();
+        ckpt.prompt_ids.extend_from_slice(&self.seq_tokens[seq]);
+        ckpt.first_tok = first_tok;
+        ckpt.topk = topk;
+        Ok(())
+    }
+
+    pub fn restore_prompt_checkpoint(&mut self, seq: usize, prompt: &[i32]) -> Result<Option<(usize, i32, Option<(Vec<f32>, Vec<i32>)>)>> {
+        let p = self.checkpoint_match_len(seq, prompt);
+        if p == 0 {
+            return Ok(None);
+        }
+        if let Some((_, ref vg)) = self.verify_graph {
+            let _ = vg.sync();
+        }
+        for ((s_id, _), vg) in &self.seq_verify_graphs {
+            if *s_id == seq {
+                let _ = vg.sync();
+            }
+        }
+        let kv_dim = self.cfg.n_head_kv * self.cfg.dh;
+        let kv_hist_bytes = kv_dim * 3 * 4;
+        let e_hist_bytes = self.cfg.n_embd * 3 * 4;
+        let ckpt = self.prompt_ckpts[seq].as_ref().unwrap();
+        let mut swa_idx = 0usize;
+        for (i, sl) in self.slots.iter().enumerate() {
+            if sl.is_swa {
+                let b = self.cfg.n_head_kv * sl.max_ctx * self.cfg.dh * 2;
+                unsafe {
+                    rad_hip::hipMemcpyAsync((sl.k_cache.ptr as *mut u8).add(seq * b) as *mut core::ffi::c_void, ckpt.swa_k[swa_idx].ptr, b, rad_hip::HIP_MEMCPY_DEVICE_TO_DEVICE, self.stream);
+                    rad_hip::hipMemcpyAsync((sl.v_cache.ptr as *mut u8).add(seq * b) as *mut core::ffi::c_void, ckpt.swa_v[swa_idx].ptr, b, rad_hip::HIP_MEMCPY_DEVICE_TO_DEVICE, self.stream);
+                }
+                swa_idx += 1;
+            }
+            unsafe {
+                rad_hip::hipMemcpyAsync((sl.k_hist.ptr as *mut u8).add(seq * kv_hist_bytes) as *mut core::ffi::c_void, ckpt.k_hist[i].ptr, kv_hist_bytes, rad_hip::HIP_MEMCPY_DEVICE_TO_DEVICE, self.stream);
+                rad_hip::hipMemcpyAsync((sl.v_hist.ptr as *mut u8).add(seq * kv_hist_bytes) as *mut core::ffi::c_void, ckpt.v_hist[i].ptr, kv_hist_bytes, rad_hip::HIP_MEMCPY_DEVICE_TO_DEVICE, self.stream);
+                rad_hip::hipMemcpyAsync((sl.attn_post_hist.ptr as *mut u8).add(seq * e_hist_bytes) as *mut core::ffi::c_void, ckpt.attn_post_hist[i].ptr, e_hist_bytes, rad_hip::HIP_MEMCPY_DEVICE_TO_DEVICE, self.stream);
+                rad_hip::hipMemcpyAsync((sl.ffn_post_hist.ptr as *mut u8).add(seq * e_hist_bytes) as *mut core::ffi::c_void, ckpt.ffn_post_hist[i].ptr, e_hist_bytes, rad_hip::HIP_MEMCPY_DEVICE_TO_DEVICE, self.stream);
+            }
+        }
+        unsafe { rad_hip::hipStreamSynchronize(self.stream) };
+        let first_tok = ckpt.first_tok;
+        let topk = ckpt.topk.clone();
+        self.seq_pos[seq] = p as i32;
+        self.seq_tokens[seq].truncate(p);
+        if seq == 0 {
+            self.pos = p as i32;
+        }
+        Ok(Some((p, first_tok, topk)))
+    }
+
 }

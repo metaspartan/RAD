@@ -167,7 +167,48 @@ pub(crate) fn run_bench(opts: &CliOpts, tok_path: &str) -> anyhow::Result<()> {
             let mut v_ms = 0.0f64;
             let mut i_ms = 0.0f64;
             let t1 = Instant::now();
+            #[cfg(target_os = "macos")]
+            let use_tree = d.tree_b() >= 2;
+            #[cfg(not(target_os = "macos"))]
+            let use_tree = false;
             while gen < 160 {
+                #[cfg(target_os = "macos")]
+                if use_tree {
+                    let pos0 = engine.seq_pos[0];
+                    let tv0 = Instant::now();
+                    let (tree_toks, tree_par, preds) = d.draft_and_verify_tree_seq(0, ct, &mut engine, k_len)?;
+                    v_ms += tv0.elapsed().as_secs_f64() * 1000.0;
+                    let tb = tree_toks.len();
+                    let mut path: Vec<i32> = Vec::with_capacity(k_len);
+                    let mut cur = 0usize;
+                    path.push(0);
+                    let last_pred;
+                    loop {
+                        let pred = preds[cur];
+                        if pred == 200006 || pred == 200008 {
+                            last_pred = pred;
+                            break;
+                        }
+                        if let Some(ch) = (1..tb).find(|&c| tree_par[c] == cur as i32 && tree_toks[c] == pred) {
+                            path.push(ch as i32);
+                            cur = ch;
+                        } else {
+                            last_pred = pred;
+                            break;
+                        }
+                    }
+                    let ds = d.stream_opt().unwrap_or(std::ptr::null_mut());
+                    engine.commit_tree_seq_on(0, pos0, &path, ds)?;
+                    let ti0 = Instant::now();
+                    d.inject_tree_seq_async(0, &engine, &path, pos0)?;
+                    i_ms += ti0.elapsed().as_secs_f64() * 1000.0;
+                    ct = last_pred;
+                    gen += path.len();
+                    rounds += 1;
+                    if ct == 200006 || ct == 200008 { break; }
+                    continue;
+                }
+                let _ = use_tree;
                 let td0 = Instant::now();
                 let draft = d.draft(ct, &engine, k_len)?;
                 d_ms += td0.elapsed().as_secs_f64() * 1000.0;

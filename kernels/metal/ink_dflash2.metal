@@ -16,6 +16,23 @@ kernel void mtl_gather_dspark_feats_batch(
     }
 }
 
+kernel void mtl_gather_dspark_feats_tree(
+    const device float* bsc_feats [[buffer(0)]],
+    device float* dst [[buffer(1)]],
+    const device int* d_path [[buffer(2)]],
+    constant GatherFeatsParams& p [[buffer(3)]],
+    uint2 gid [[thread_position_in_grid]]
+) {
+    int j = int(gid.x);
+    int t = int(gid.y);
+    if (j >= p.n_embd || t >= p.n_tok) return;
+    int tok_idx = d_path[t];
+    for (int f = 0; f < 4; ++f) {
+        dst[(ulong(t) * 4ul + ulong(f)) * ulong(p.n_embd) + ulong(j)] =
+            bsc_feats[(ulong(f) * ulong(p.max_batch) + ulong(tok_idx)) * ulong(p.n_embd) + ulong(j)];
+    }
+}
+
 struct DsparkFuseParams { int n_embd; int use_softmax; };
 
 kernel void mtl_dspark_fuse(
@@ -669,6 +686,140 @@ kernel void mtl_dflash2_proj_conv_add_q4(
 }
 
 struct Df2TopkParams { int vocab_padded; int vocab_unpadded; int n_rows; };
+struct Df2TopkShardParams { int vocab_padded; int vocab_unpadded; int n_rows; int n_shards; };
+
+kernel void mtl_dflash2_topk16_s1(
+    const device float* logits [[buffer(0)]],
+    device int* shard_ids [[buffer(1)]],
+    device float* shard_vals [[buffer(2)]],
+    constant Df2TopkShardParams& p [[buffer(3)]],
+    uint2 tgid [[threadgroup_position_in_grid]],
+    uint tid [[thread_index_in_threadgroup]]
+) {
+    int sh = int(tgid.x);
+    int row = int(tgid.y);
+    if (sh >= p.n_shards || row >= p.n_rows) return;
+    int chunk = (p.vocab_unpadded + p.n_shards - 1) / p.n_shards;
+    int s0 = sh * chunk;
+    int s1 = min(s0 + chunk, p.vocab_unpadded);
+    const device float* rp = logits + ulong(row) * ulong(p.vocab_padded);
+    float bv[8];
+    int bi[8];
+    for (int k = 0; k < 8; ++k) { bv[k] = -1e30f; bi[k] = 0; }
+    int a0 = (s0 + 3) & ~3;
+    int a1 = s1 & ~3;
+    for (int i = s0 + int(tid); i < min(a0, s1); i += 128) {
+        float v = rp[i];
+        if (v > bv[7]) {
+            int pos = 7;
+            while (pos > 0 && v > bv[pos - 1]) { bv[pos] = bv[pos - 1]; bi[pos] = bi[pos - 1]; --pos; }
+            bv[pos] = v; bi[pos] = i;
+        }
+    }
+    const device float4* rp4 = reinterpret_cast<const device float4*>(rp);
+    for (int j = (a0 >> 2) + int(tid); j < (a1 >> 2); j += 128) {
+        float4 vf = rp4[j];
+        int base = j << 2;
+        float vals[4] = {vf.x, vf.y, vf.z, vf.w};
+        for (int q = 0; q < 4; ++q) {
+            float v = vals[q];
+            if (v > bv[7]) {
+                int pos = 7;
+                while (pos > 0 && v > bv[pos - 1]) { bv[pos] = bv[pos - 1]; bi[pos] = bi[pos - 1]; --pos; }
+                bv[pos] = v; bi[pos] = base + q;
+            }
+        }
+    }
+    for (int i = max(a1, s0) + int(tid); i < s1; i += 128) {
+        float v = rp[i];
+        if (v > bv[7]) {
+            int pos = 7;
+            while (pos > 0 && v > bv[pos - 1]) { bv[pos] = bv[pos - 1]; bi[pos] = bi[pos - 1]; --pos; }
+            bv[pos] = v; bi[pos] = i;
+        }
+    }
+    threadgroup float sm_v[4];
+    threadgroup int sm_i[4];
+    threadgroup int sm_t[4];
+    threadgroup int win_tid;
+    uint wid = tid >> 5;
+    uint lane = tid & 31u;
+    int out_base = (row * p.n_shards + sh) * 16;
+    for (int k = 0; k < 16; ++k) {
+        float lv = bv[0];
+        int li = bi[0];
+        int lt = int(tid);
+        for (uint off = 16u; off > 0u; off >>= 1u) {
+            float ov = simd_shuffle_down(lv, off);
+            int oi = simd_shuffle_down(li, off);
+            int ot = simd_shuffle_down(lt, off);
+            if (ov > lv || (ov == lv && ot < lt)) { lv = ov; li = oi; lt = ot; }
+        }
+        if (lane == 0u) { sm_v[wid] = lv; sm_i[wid] = li; sm_t[wid] = lt; }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (tid == 0u) {
+            float mv = sm_v[0]; int mi = sm_i[0]; int mt = sm_t[0];
+            for (int w = 1; w < 4; ++w) {
+                if (sm_v[w] > mv || (sm_v[w] == mv && sm_t[w] < mt)) { mv = sm_v[w]; mi = sm_i[w]; mt = sm_t[w]; }
+            }
+            shard_ids[out_base + k] = mi;
+            shard_vals[out_base + k] = mv;
+            win_tid = mt;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (int(tid) == win_tid) {
+            for (int r = 0; r < 7; ++r) { bv[r] = bv[r + 1]; bi[r] = bi[r + 1]; }
+            bv[7] = -1e30f; bi[7] = 0;
+        }
+    }
+}
+
+kernel void mtl_dflash2_topk16_s2(
+    const device int* shard_ids [[buffer(0)]],
+    const device float* shard_vals [[buffer(1)]],
+    device int* cand_ids [[buffer(2)]],
+    device float* cand_vals [[buffer(3)]],
+    constant Df2TopkShardParams& p [[buffer(4)]],
+    uint tgid [[threadgroup_position_in_grid]],
+    uint tid [[thread_index_in_threadgroup]]
+) {
+    int row = int(tgid);
+    if (row >= p.n_rows) return;
+    int tot = p.n_shards * 16;
+    int base = row * tot;
+    float lv = (int(tid) < tot) ? shard_vals[base + int(tid)] : -1e30f;
+    int li = (int(tid) < tot) ? shard_ids[base + int(tid)] : 0;
+    threadgroup float sm_v[8];
+    threadgroup int sm_i[8];
+    threadgroup int sm_t[8];
+    threadgroup int win_tid;
+    uint wid = tid >> 5;
+    uint lane = tid & 31u;
+    for (int k = 0; k < 16; ++k) {
+        float v = lv;
+        int idx = li;
+        int lt = int(tid);
+        for (uint off = 16u; off > 0u; off >>= 1u) {
+            float ov = simd_shuffle_down(v, off);
+            int oi = simd_shuffle_down(idx, off);
+            int ot = simd_shuffle_down(lt, off);
+            if (ov > v || (ov == v && ot < lt)) { v = ov; idx = oi; lt = ot; }
+        }
+        if (lane == 0u) { sm_v[wid] = v; sm_i[wid] = idx; sm_t[wid] = lt; }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (tid == 0u) {
+            float mv = sm_v[0]; int mi = sm_i[0]; int mt = sm_t[0];
+            for (int w = 1; w < 8; ++w) {
+                if (sm_v[w] > mv || (sm_v[w] == mv && sm_t[w] < mt)) { mv = sm_v[w]; mi = sm_i[w]; mt = sm_t[w]; }
+            }
+            cand_ids[row * 16 + k] = mi;
+            cand_vals[row * 16 + k] = mv;
+            win_tid = mt;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (int(tid) == win_tid) { lv = -1e30f; li = 0; }
+    }
+}
 
 kernel void mtl_dflash2_topk16(
     const device float* logits [[buffer(0)]],
@@ -839,6 +990,155 @@ kernel void mtl_dflash2_select_path(
             if (r4 > br) { br = r4; best_b = 4; }
             if (r6 > br) { br = r6; best_b = 6; }
             if (r8 > br) { best_b = 8; }
+        }
+        d_best_b[0] = best_b;
+    }
+}
+
+struct Df2TreeParams {
+    int K_len;
+    int tree_b;
+    int rank;
+    int has_best_b;
+    float softcap;
+    float evict_alpha;
+};
+
+kernel void mtl_dflash2_select_tree(
+    const device int* cand_ids [[buffer(0)]],
+    const device float* cand_vals [[buffer(1)]],
+    const device float* h_proj [[buffer(2)]],
+    const device ushort* pred_cb [[buffer(3)]],
+    const device ushort* succ_cb [[buffer(4)]],
+    device int* d_tree_toks [[buffer(5)]],
+    device int* d_tree_parent [[buffer(6)]],
+    device int* d_tree_depth [[buffer(7)]],
+    device uint* d_tree_anc [[buffer(8)]],
+    device int* d_best_b [[buffer(9)]],
+    constant Df2TreeParams& p [[buffer(10)]],
+    uint tid [[thread_index_in_threadgroup]]
+) {
+    threadgroup float cond_s[256];
+    threadgroup float scores_s[16];
+    threadgroup int node_tok[16];
+    threadgroup int node_par[16];
+    threadgroup int node_dep[16];
+    threadgroup uint node_anc[16];
+    threadgroup float node_lp[16];
+    threadgroup float pool_lp[16][16];
+    threadgroup int pool_tok[16][16];
+
+    float log_a = (p.evict_alpha > 0.0f) ? log(fmin(p.evict_alpha, 1.0f)) : 0.0f;
+    pool_lp[tid >> 4][tid & 15u] = -1e30f;
+    pool_tok[tid >> 4][tid & 15u] = 0;
+    if (tid == 0) {
+        node_tok[0] = d_tree_toks[0];
+        node_par[0] = -1;
+        node_dep[0] = 0;
+        node_anc[0] = 1u;
+        node_lp[0] = 0.0f;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    for (int step = 0; step < p.tree_b; ++step) {
+        if (step > 0 && tid == 0) {
+            float best_lp = -1e30f;
+            int best_u = 0;
+            int best_c = 0;
+            for (int u = 0; u < step; ++u) {
+                if (node_dep[u] >= p.K_len - 1) continue;
+                for (int c = 0; c < 16; ++c) {
+                    float v = pool_lp[u][c];
+                    if (v > best_lp) {
+                        best_lp = v;
+                        best_u = u;
+                        best_c = c;
+                    }
+                }
+            }
+            pool_lp[best_u][best_c] = -1e30f;
+            node_tok[step] = pool_tok[best_u][best_c];
+            node_par[step] = best_u;
+            node_dep[step] = node_dep[best_u] + 1;
+            node_anc[step] = node_anc[best_u] | (1u << uint(step));
+            node_lp[step] = best_lp;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        if (step == p.tree_b - 1) break;
+        int dep = node_dep[step];
+        if (dep < p.K_len - 1) {
+            int slot = dep + 1;
+            int pt = node_tok[step];
+            const device float* hp = h_proj + ulong(slot - 1) * ulong(p.rank);
+            const device ushort* pb = pred_cb + ulong(pt) * ulong(p.rank);
+            if (int(tid) < p.rank) cond_s[tid] = bf16_to_f32(pb[tid]) * hp[tid];
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+
+            int cand_idx = int(tid >> 4);
+            int lane16 = int(tid & 15u);
+            int cid = cand_ids[(slot - 1) * 16 + cand_idx];
+            const device ushort* sb = succ_cb + ulong(cid) * ulong(p.rank);
+            float dot = 0.0f;
+            for (int r = lane16; r < p.rank; r += 16) dot = fma(bf16_to_f32(sb[r]), cond_s[r], dot);
+            dot += simd_shuffle_down(dot, 8);
+            dot += simd_shuffle_down(dot, 4);
+            dot += simd_shuffle_down(dot, 2);
+            dot += simd_shuffle_down(dot, 1);
+            if (lane16 == 0) {
+                float sc = cand_vals[(slot - 1) * 16 + cand_idx] + dot;
+                if (p.softcap > 0.0f) sc = p.softcap * tanh(sc / p.softcap);
+                scores_s[cand_idx] = sc;
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+
+            if (tid == 0) {
+                float mx = scores_s[0];
+                for (int k = 1; k < 16; ++k) mx = fmax(mx, scores_s[k]);
+                float se = 0.0f;
+                for (int k = 0; k < 16; ++k) se += exp(scores_s[k] - mx);
+                float lse = mx + log(fmax(se, 1e-30f));
+                float base_lp = node_lp[step] + log_a;
+                for (int k = 0; k < 16; ++k) {
+                    pool_lp[step][k] = base_lp + (scores_s[k] - lse);
+                    pool_tok[step][k] = cand_ids[(slot - 1) * 16 + k];
+                }
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+        }
+    }
+
+    if (int(tid) < p.tree_b) {
+        d_tree_toks[tid] = node_tok[tid];
+        d_tree_parent[tid] = node_par[tid];
+        d_tree_depth[tid] = node_dep[tid];
+        d_tree_anc[tid] = node_anc[tid];
+    }
+    if (tid == 0 && p.has_best_b) {
+        int best_b = p.tree_b;
+        if (p.evict_alpha > 0.0f) {
+            float e_emit = 1.0f;
+            float best_rate = 0.0f;
+            for (int i = 1; i < p.tree_b; ++i) {
+                e_emit += fmin(1.0f, exp(node_lp[i]));
+                int b_now = i + 1;
+                float cost = 0.0f;
+                if (b_now == 2) cost = 13.0f;
+                else if (b_now == 3) cost = 15.5f;
+                else if (b_now == 4) cost = 18.0f;
+                else if (b_now == 6) cost = 22.5f;
+                else if (b_now == 8) cost = 27.0f;
+                else if (b_now == 10) cost = 31.5f;
+                else if (b_now == 12) cost = 35.5f;
+                else if (b_now == 16) cost = 42.0f;
+                if (cost > 0.0f) {
+                    float rate = e_emit / cost;
+                    if (rate > best_rate) {
+                        best_rate = rate;
+                        best_b = b_now;
+                    }
+                }
+            }
         }
         d_best_b[0] = best_b;
     }
