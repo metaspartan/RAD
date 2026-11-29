@@ -1,0 +1,46 @@
+#pragma once
+#include <stddef.h>
+#include <stdint.h>
+
+#ifdef __OBJC__
+#import <Metal/Metal.h>
+#import <Foundation/Foundation.h>
+#endif
+
+typedef void* hipStream_t;
+typedef void* hipEvent_t;
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+void rad_mtl_init(void);
+void rad_mtl_sync(hipStream_t stream);
+void rad_mtl_dispatch(
+    hipStream_t stream,
+    const char* kernel_name,
+    uint32_t gx, uint32_t gy, uint32_t gz,
+    uint32_t tx, uint32_t ty, uint32_t tz,
+    const void* const* bufs,
+    int n_bufs,
+    const void* params,
+    size_t params_size
+);
+void rad_mtl_dispatch_tgmem(
+    hipStream_t stream,
+    const char* kernel_name,
+    uint32_t gx, uint32_t gy, uint32_t gz,
+    uint32_t tx, uint32_t ty, uint32_t tz,
+    const void* const* bufs,
+    int n_bufs,
+    const void* params,
+    size_t params_size,
+    size_t tg_mem_bytes
+);
+void rad_mtl_blit_copy(hipStream_t stream, void* dst, const void* src, size_t bytes);
+void rad_mtl_blit_zero(hipStream_t stream, void* dst, size_t bytes);
+void* rad_mtl_scratch_arg(size_t bytes);
+
+#ifdef __cplusplus
+}
+#endif

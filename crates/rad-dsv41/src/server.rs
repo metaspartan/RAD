@@ -1,3 +1,4 @@
+use crate::vision::extract_content_and_images;
 use axum::extract::State;
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::sse::{Event, KeepAlive, Sse};
@@ -25,12 +26,14 @@ pub struct ServerState {
     pub api_keys: Vec<String>,
     pub max_ctx: usize,
     pub world_size: usize,
+    pub vision_enabled: bool,
     pub metrics: Arc<RadMetrics>,
     pub job_tx: mpsc::UnboundedSender<ServeJob>,
 }
 
 pub struct ServeJob {
     pub prompt: String,
+    pub images: Vec<Vec<u8>>,
     pub max_tokens: usize,
     pub enable_thinking: bool,
     pub tx: mpsc::UnboundedSender<ServeEvent>,
@@ -67,7 +70,8 @@ async fn health(State(st): State<Arc<ServerState>>) -> Json<Value> {
         "engine": "rad-cuda",
         "model": st.model_name,
         "world_size": st.world_size,
-        "max_ctx": st.max_ctx
+        "max_ctx": st.max_ctx,
+        "vision_enabled": st.vision_enabled
     }))
 }
 
@@ -110,9 +114,19 @@ pub fn format_dsv41_prompt(
     enable_thinking: bool,
     reasoning_effort: u32,
 ) -> String {
+    format_dsv41_prompt_with_images(messages, tools, enable_thinking, reasoning_effort).0
+}
+
+pub fn format_dsv41_prompt_with_images(
+    messages: &[Value],
+    tools: Option<&[Value]>,
+    enable_thinking: bool,
+    reasoning_effort: u32,
+) -> (String, Vec<Vec<u8>>) {
     let effort = reasoning_effort.clamp(1, 100);
     let has_tools = tools.map(|t| !t.is_empty()).unwrap_or(false);
     let drop_thinking = !has_tools;
+    let mut images: Vec<Vec<u8>> = Vec::new();
 
     struct NormMsg {
         role: String,
@@ -127,9 +141,9 @@ pub fn format_dsv41_prompt(
         let role = if role_raw == "developer" { "system" } else { role_raw };
         if role == "user" || role == "tool" {
             let part = if role == "tool" {
-                format!("<tool_result>{}</tool_result>", extract_content_str(m))
+                format!("<tool_result>{}</tool_result>", extract_content_and_images(m, &mut images))
             } else {
-                extract_content_str(m)
+                extract_content_and_images(m, &mut images)
             };
             if let Some(last) = norm.last_mut() {
                 if last.role == "user" {
@@ -286,7 +300,7 @@ pub fn format_dsv41_prompt(
             out.push_str("</think>");
         }
     }
-    out
+    (out, images)
 }
 
 fn extract_xml_attr(attrs: &str, key: &str) -> Option<String> {
@@ -530,13 +544,13 @@ async fn chat_completions(
     } else {
         25
     };
-    let prompt = format_dsv41_prompt(&req.messages, req.tools.as_deref(), enable_thinking, reasoning_effort);
+    let (prompt, images) = format_dsv41_prompt_with_images(&req.messages, req.tools.as_deref(), enable_thinking, reasoning_effort);
     let req_id = format!("chatcmpl-rad-{}", REQ_COUNTER.fetch_add(1, Ordering::Relaxed));
     let created = now_unix();
 
     let (tx, mut rx) = mpsc::unbounded_channel();
     st.metrics.requests_queued.fetch_add(1, Ordering::Relaxed);
-    if st.job_tx.send(ServeJob { prompt, max_tokens, enable_thinking, tx }).is_err() {
+    if st.job_tx.send(ServeJob { prompt, images, max_tokens, enable_thinking, tx }).is_err() {
         st.metrics.requests_queued.fetch_sub(1, Ordering::Relaxed);
         return (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({"error": "engine closed"}))).into_response();
     }

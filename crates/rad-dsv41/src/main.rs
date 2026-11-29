@@ -5,6 +5,7 @@ mod engine;
 mod mtp;
 mod safetensors;
 mod server;
+mod vision;
 mod weights;
 
 use anyhow::Result;
@@ -168,6 +169,23 @@ fn worker_loop(eng: &mut Dsv41Engine, comm: &mut Tp2Comm) -> Result<()> {
             6 => {
                 comm.broadcast_i32_vec(&mut toks)?;
                 let _ = eng.step_batch_last(&toks, comm)?;
+            }
+            8 => {
+                let mut hdr = [0u32; 2];
+                comm.broadcast_u32_array(&mut hdr)?;
+                let n_spans = hdr[0] as usize;
+                if n_spans == 0 {
+                    eng.clear_vision_spans();
+                } else {
+                    let mut flat = Vec::new();
+                    comm.broadcast_i32_vec(&mut flat)?;
+                    let bytes = comm.recv_bytes()?;
+                    let mut spans = Vec::with_capacity(n_spans);
+                    for i in 0..n_spans {
+                        spans.push((flat[i * 3] as usize, flat[i * 3 + 1] as usize, flat[i * 3 + 2] as usize));
+                    }
+                    eng.set_vision_spans(spans, &bytes)?;
+                }
             }
             99 => break,
             _ => {}
@@ -365,10 +383,12 @@ fn run_serve(cli: &Cli, mut comm: Tp2Comm) -> Result<()> {
     }
 
     let metrics = Arc::new(RadMetrics::default());
+    let vision_enabled = eng.vision.is_some();
     let m_worker = metrics.clone();
     let (job_tx, mut job_rx) = mpsc::unbounded_channel::<ServeJob>();
     std::thread::spawn(move || {
         let mut cached_seq: Vec<i32> = Vec::new();
+        let mut cached_img_sigs: Vec<(usize, usize, u64)> = Vec::new();
         while let Some(job) = job_rx.blocking_recv() {
             m_worker.requests_queued.fetch_sub(1, Ordering::Relaxed);
             if job.tx.is_closed() {
@@ -383,7 +403,57 @@ fn run_serve(cli: &Cli, mut comm: Tp2Comm) -> Result<()> {
                     continue;
                 }
             };
-            let p_ids: Vec<i32> = enc.get_ids().iter().map(|&x| x as i32).collect();
+            let raw_ids: Vec<i32> = enc.get_ids().iter().map(|&x| x as i32).collect();
+            let mut p_ids: Vec<i32> = Vec::with_capacity(raw_ids.len() + job.images.len() * 1024);
+            let mut vis_spans: Vec<(usize, usize, usize)> = Vec::new();
+            let mut new_img_sigs: Vec<(usize, usize, u64)> = Vec::new();
+            let mut vis_bytes: Vec<u8> = Vec::new();
+            let mut vis_err: Option<String> = None;
+            if !job.images.is_empty() {
+                if let Some(ref vis) = eng.vision {
+                    let mut encoded: Vec<(Vec<u8>, usize, u64)> = Vec::with_capacity(job.images.len());
+                    for img in &job.images {
+                        let h = vision::hash_bytes(img);
+                        match vis.encode_image(img) {
+                            Ok((bytes, span_n)) => encoded.push((bytes, span_n, h)),
+                            Err(e) => {
+                                vis_err = Some(format!("{e}"));
+                                break;
+                            }
+                        }
+                    }
+                    if vis_err.is_none() {
+                        let img_tid = eng.cfg.image_token_id;
+                        let mut img_i = 0usize;
+                        let mut row_off = 0usize;
+                        for &tid in &raw_ids {
+                            if tid == img_tid && img_i < encoded.len() {
+                                let seq_start = p_ids.len();
+                                let (ref bytes, span_n, h) = encoded[img_i];
+                                for _ in 0..span_n {
+                                    p_ids.push(img_tid);
+                                }
+                                vis_spans.push((seq_start, row_off, span_n));
+                                new_img_sigs.push((seq_start, span_n, h));
+                                vis_bytes.extend_from_slice(bytes);
+                                row_off += span_n;
+                                img_i += 1;
+                            } else {
+                                p_ids.push(tid);
+                            }
+                        }
+                    }
+                } else {
+                    vis_err = Some("vision encoder not loaded".to_string());
+                }
+            } else {
+                p_ids = raw_ids;
+            }
+            if let Some(e) = vis_err {
+                m_worker.requests_active.fetch_sub(1, Ordering::Relaxed);
+                let _ = job.tx.send(ServeEvent::Error(e));
+                continue;
+            }
             let prompt_n = p_ids.len();
             if prompt_n >= eng.max_ctx {
                 m_worker.requests_active.fetch_sub(1, Ordering::Relaxed);
@@ -398,6 +468,24 @@ fn run_serve(cli: &Cli, mut comm: Tp2Comm) -> Result<()> {
             while lcp < max_lcp && cached_seq[lcp] == p_ids[lcp] {
                 lcp += 1;
             }
+            for &(cs, cl, ch) in &cached_img_sigs {
+                if cs < lcp {
+                    let matched = new_img_sigs.iter().any(|&(ns, nl, nh)| ns == cs && nl == cl && nh == ch);
+                    if !matched {
+                        lcp = lcp.min(cs);
+                    }
+                }
+            }
+            for &(ns, nl, nh) in &new_img_sigs {
+                if ns < lcp {
+                    let matched = cached_img_sigs.iter().any(|&(cs, cl, ch)| cs == ns && cl == nl && ch == nh);
+                    if !matched {
+                        lcp = lcp.min(ns);
+                    } else if lcp < ns + nl {
+                        lcp = lcp.min(ns);
+                    }
+                }
+            }
             m_worker.prompt_tokens.fetch_add(prompt_n as u64, Ordering::Relaxed);
             m_worker.prefix_cache_queries.fetch_add(1, Ordering::Relaxed);
             if lcp > 0 {
@@ -409,16 +497,55 @@ fn run_serve(cli: &Cli, mut comm: Tp2Comm) -> Result<()> {
             let _ = comm.broadcast_u32(&mut pcmd);
             let mut pargs = [lcp as u32, 0u32];
             let _ = comm.broadcast_u32_array(&mut pargs);
+            let need_vis = vis_spans.iter().any(|&(s, _, l)| s + l > lcp);
+            if need_vis {
+                let mut vcmd = 8u32;
+                let _ = comm.broadcast_u32(&mut vcmd);
+                let mut hdr = [vis_spans.len() as u32, 0u32];
+                let _ = comm.broadcast_u32_array(&mut hdr);
+                let mut flat: Vec<i32> = Vec::with_capacity(vis_spans.len() * 3);
+                for &(s, r, l) in &vis_spans {
+                    flat.push(s as i32);
+                    flat.push(r as i32);
+                    flat.push(l as i32);
+                }
+                let _ = comm.broadcast_i32_vec(&mut flat);
+                if comm.world_size() > 1 {
+                    let _ = comm.send_bytes(&vis_bytes);
+                }
+                if let Err(e) = eng.set_vision_spans(vis_spans, &vis_bytes) {
+                    cached_seq.clear();
+                    cached_img_sigs.clear();
+                    m_worker.requests_active.fetch_sub(1, Ordering::Relaxed);
+                    let _ = job.tx.send(ServeEvent::Error(format!("{e}")));
+                    continue;
+                }
+            }
             let t_pre = Instant::now();
             let mut next_tok = match eng.prefill_tokens(&p_ids[lcp..], &mut comm) {
                 Ok(t) => t,
                 Err(e) => {
+                    if need_vis {
+                        let mut vcmd = 8u32;
+                        let _ = comm.broadcast_u32(&mut vcmd);
+                        let mut hdr = [0u32, 0u32];
+                        let _ = comm.broadcast_u32_array(&mut hdr);
+                        eng.clear_vision_spans();
+                    }
                     cached_seq.clear();
+                    cached_img_sigs.clear();
                     m_worker.requests_active.fetch_sub(1, Ordering::Relaxed);
                     let _ = job.tx.send(ServeEvent::Error(format!("{e}")));
                     continue;
                 }
             };
+            if need_vis {
+                let mut vcmd = 8u32;
+                let _ = comm.broadcast_u32(&mut vcmd);
+                let mut hdr = [0u32, 0u32];
+                let _ = comm.broadcast_u32_array(&mut hdr);
+                eng.clear_vision_spans();
+            }
             m_worker.ttft_us_sum.fetch_add(t_pre.elapsed().as_micros() as u64, Ordering::Relaxed);
             m_worker.ttft_count.fetch_add(1, Ordering::Relaxed);
             m_worker.kv_pos.store(eng.pos as u64, Ordering::Relaxed);
@@ -514,6 +641,7 @@ fn run_serve(cli: &Cli, mut comm: Tp2Comm) -> Result<()> {
             m_worker.requests_completed.fetch_add(1, Ordering::Relaxed);
             m_worker.requests_active.fetch_sub(1, Ordering::Relaxed);
             cached_seq = history;
+            cached_img_sigs = new_img_sigs;
             let _ = job.tx.send(ServeEvent::Done {
                 prompt_n,
                 cached_n: lcp,
@@ -528,6 +656,7 @@ fn run_serve(cli: &Cli, mut comm: Tp2Comm) -> Result<()> {
         api_keys,
         max_ctx: cli.max_ctx,
         world_size,
+        vision_enabled,
         metrics,
         job_tx,
     });

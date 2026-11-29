@@ -12,6 +12,7 @@ use crate::cuda_ops;
 use crate::engram::{EngramHost, EngramLayerWeights};
 use crate::mtp::{ngram_draft_cfg, DsparkMtp};
 use crate::safetensors::SafetensorsIndex;
+use crate::vision::Dsv41Vision;
 use crate::weights::{load_raw_buf_replicated, CompressorWeights, Exl3Linear, IndexerWeights, LayerWeights};
 
 pub const MAX_BATCH: usize = 4096;
@@ -59,6 +60,9 @@ pub struct Dsv41Engine {
     pub d_engram_kv: CudaBuf,
     pub tok_history: Vec<i32>,
     pub mtp: Option<DsparkMtp>,
+    pub vision: Option<Dsv41Vision>,
+    pub d_vis_rows: Option<CudaBuf>,
+    pub vis_spans: Vec<(usize, usize, usize)>,
     pub d_streams: CudaBuf,
     pub d_normed: CudaBuf,
     pub d_xrot: CudaBuf,
@@ -228,6 +232,22 @@ impl Dsv41Engine {
         } else {
             None
         };
+        let vision = if rank == 0 {
+            if let (Some(vc), Some(ref mut idx)) = (cfg.vision_config.clone(), idx_opt.as_mut()) {
+                if idx.contains("vision.patch_embed.proj.weight") {
+                    let v = Dsv41Vision::load(idx, vc, tc.hidden_size)?;
+                    println!("[load] Vision encoder ({} ViT layers, max_tokens={}) ready", v.blocks.len(), v.cfg.max_image_tokens);
+                    let _ = std::io::stdout().flush();
+                    Some(v)
+                } else {
+                    None
+                }
+            } else {
+                None
+            }
+        } else {
+            None
+        };
 
         let d = tc.hidden_size;
         unsafe {
@@ -268,6 +288,9 @@ impl Dsv41Engine {
             d_engram_kv: CudaBuf::new(engram_kv_bytes).map_err(CudaFail)?,
             tok_history: Vec::with_capacity(max_ctx),
             mtp,
+            vision,
+            d_vis_rows: None,
+            vis_spans: Vec::new(),
             d_streams: CudaBuf::new(MAX_BATCH * 4 * d * 4).map_err(CudaFail)?,
             d_normed: CudaBuf::new(MAX_BATCH * d * 2).map_err(CudaFail)?,
             d_xrot: CudaBuf::new(MAX_BATCH * (n_heads_local * tc.head_dim).max(3 * d) * 2).map_err(CudaFail)?,
@@ -1014,6 +1037,22 @@ impl Dsv41Engine {
         self.tok_history.extend_from_slice(tokens);
         unsafe {
             cuda_ops::rad_cuda_embed_to_mhc_f16(self.embed.ptr, self.d_tok_ids.ptr as *const i32, self.d_streams.ptr, mi, d as i32, stream);
+            if !self.vis_spans.is_empty() {
+                if let Some(ref d_vis) = self.d_vis_rows {
+                    for &(span_start, row_off, span_len) in &self.vis_spans {
+                        let ov_start = self.pos.max(span_start);
+                        let ov_end = (self.pos + m).min(span_start + span_len);
+                        if ov_start < ov_end {
+                            let cnt = ov_end - ov_start;
+                            let src_row = row_off + (ov_start - span_start);
+                            let dst_row = ov_start - self.pos;
+                            let src_ptr = (d_vis.ptr as *const u8).add(src_row * d * 2) as *const c_void;
+                            let dst_ptr = (self.d_streams.ptr as *mut u8).add(dst_row * 4 * d * 4) as *mut c_void;
+                            cuda_ops::rad_cuda_overlay_vis_mhc_bf16(src_ptr, dst_ptr, cnt as i32, d as i32, stream);
+                        }
+                    }
+                }
+            }
         }
 
         let start_pos = self.pos as i32;
@@ -1245,6 +1284,24 @@ impl Dsv41Engine {
             cuda_ops::rad_cuda_rope_yarn_f16(std::ptr::null_mut(), self.d_kv_normed_aux.ptr, mi, 0, 1, tc.head_dim as i32, tc.qk_rope_head_dim as i32, start_pos, d_sp, tc.rope_theta, 0, 1.0f32, aux);
             cuda_ops::rad_cuda_kv_scatter_f16(self.d_kv_normed_aux.ptr, self.d_kv_normed_aux.ptr, mtp.kv_caches[ml].k_cache.ptr, mtp.kv_caches[ml].k_cache.ptr, mi, start_pos, d_sp, self.max_ctx as i32, tc.head_dim as i32, aux);
         }
+    }
+
+    pub fn set_vision_spans(&mut self, spans: Vec<(usize, usize, usize)>, bf16_bytes: &[u8]) -> Result<()> {
+        if spans.is_empty() || bf16_bytes.is_empty() {
+            self.vis_spans.clear();
+            self.d_vis_rows = None;
+            return Ok(());
+        }
+        let mut buf = CudaBuf::new(bf16_bytes.len()).map_err(CudaFail)?;
+        buf.copy_from(bf16_bytes, None).map_err(CudaFail)?;
+        self.d_vis_rows = Some(buf);
+        self.vis_spans = spans;
+        Ok(())
+    }
+
+    pub fn clear_vision_spans(&mut self) {
+        self.vis_spans.clear();
+        self.d_vis_rows = None;
     }
 
     pub fn step_batch_no_head(&mut self, tokens: &[i32], comm: &mut Tp2Comm, update_mtp: bool) -> Result<()> {

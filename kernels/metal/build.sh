@@ -1,0 +1,64 @@
+#!/usr/bin/env bash
+set -euo pipefail
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+OUT="${SCRIPT_DIR}/librad_ops.dylib"
+OBJ_DIR="$(mktemp -d)"
+trap 'rm -rf "${OBJ_DIR}"' EXIT
+
+python3 - "${SCRIPT_DIR}" "${OBJ_DIR}/rad_metal_shaders.h" <<'PYEOF'
+import os, sys
+root, out_h = sys.argv[1], sys.argv[2]
+files = [
+    "ink_common.metal",
+    "ink_gemm.metal",
+    "ink_attn.metal",
+    "ink_moe.metal",
+    "ink_dflash2.metal",
+    "ink_vision.metal",
+]
+parts = []
+for f in files:
+    parts.append(open(os.path.join(root, f), "r", encoding="utf-8").read())
+combined = "\n".join(parts)
+data = combined.encode("utf-8") + b"\0"
+with open(out_h, "w", encoding="utf-8") as fp:
+    fp.write("#pragma once\n")
+    fp.write("static const char RAD_METAL_ALL_SHADERS[] = {\n")
+    for i in range(0, len(data), 24):
+        chunk = ",".join(str(b) for b in data[i:i+24])
+        fp.write(chunk + ",\n")
+    fp.write("};\n")
+PYEOF
+
+SRCS=(
+    rad_metal_rt.mm
+    rad_ane.mm
+    rad_ops_bridge.mm
+    rad_ops_dflash2.mm
+)
+
+PIDS=()
+OBJS=()
+for src in "${SRCS[@]}"; do
+    obj="${OBJ_DIR}/${src%.mm}.o"
+    OBJS+=("${obj}")
+    clang++ -std=c++17 -O3 -fobjc-arc -fPIC \
+        -I"${SCRIPT_DIR}" -I"${OBJ_DIR}" \
+        -c "${SCRIPT_DIR}/${src}" -o "${obj}" &
+    PIDS+=($!)
+done
+
+for pid in "${PIDS[@]}"; do
+    wait "${pid}"
+done
+
+clang++ -std=c++17 -O3 -fobjc-arc -shared "${OBJS[@]}" \
+    -install_name "@rpath/librad_ops.dylib" \
+    -framework Metal \
+    -framework Foundation \
+    -framework CoreML \
+    -framework Accelerate \
+    -framework IOSurface \
+    -o "${OUT}"
+
+echo "Built ${OUT} (Apple Silicon Metal + ANE)"

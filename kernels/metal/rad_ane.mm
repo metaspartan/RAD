@@ -1,0 +1,269 @@
+#import "rad_ane.h"
+#import <Foundation/Foundation.h>
+#import <CoreML/CoreML.h>
+#import <Accelerate/Accelerate.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <mutex>
+#include <unordered_map>
+#include <vector>
+
+struct AneKey {
+    uintptr_t w_ptr;
+    uintptr_t b_ptr;
+    int N;
+    int K;
+    int B;
+    bool operator==(const AneKey& o) const {
+        return w_ptr == o.w_ptr && b_ptr == o.b_ptr && N == o.N && K == o.K && B == o.B;
+    }
+};
+
+struct AneKeyHash {
+    size_t operator()(const AneKey& k) const {
+        size_t h = (size_t)k.w_ptr ^ ((size_t)k.b_ptr << 1);
+        h ^= (size_t)k.N * 0x9e3779b97f4a7c15ULL;
+        h ^= (size_t)k.K * 0xbf58476d1ce4e5b9ULL;
+        h ^= (size_t)k.B * 0x94d049bb133111ebULL;
+        return h;
+    }
+};
+
+struct AneEntry {
+    MLModel* model;
+    MLMultiArray* x_arr;
+    MLDictionaryFeatureProvider* provider;
+    size_t x_row_bytes;
+    std::vector<float> tmp_in;
+    std::vector<float> tmp_out;
+};
+
+static std::mutex g_ane_mtx;
+static std::unordered_map<AneKey, AneEntry*, AneKeyHash> g_ane_cache;
+static int g_ane_flag = -1;
+
+int rad_ane_enabled(void) {
+    if (g_ane_flag < 0) {
+        const char* env = getenv("RAD_ANE");
+        if (env && strcmp(env, "0") == 0) {
+            g_ane_flag = 0;
+        } else {
+            g_ane_flag = 1;
+        }
+    }
+    return g_ane_flag;
+}
+
+static void pb_varint(std::vector<uint8_t>& b, uint64_t v) {
+    while (v >= 0x80) {
+        b.push_back((uint8_t)((v & 0x7f) | 0x80));
+        v >>= 7;
+    }
+    b.push_back((uint8_t)v);
+}
+
+static void pb_tag(std::vector<uint8_t>& b, uint32_t f, uint32_t w) {
+    pb_varint(b, ((uint64_t)f << 3) | w);
+}
+
+static void pb_bytes(std::vector<uint8_t>& b, uint32_t f, const void* p, size_t n) {
+    pb_tag(b, f, 2);
+    pb_varint(b, n);
+    const uint8_t* u = reinterpret_cast<const uint8_t*>(p);
+    b.insert(b.end(), u, u + n);
+}
+
+static void pb_str(std::vector<uint8_t>& b, uint32_t f, const char* s) {
+    pb_bytes(b, f, s, strlen(s));
+}
+
+static void pb_msg(std::vector<uint8_t>& b, uint32_t f, const std::vector<uint8_t>& m) {
+    pb_bytes(b, f, m.data(), m.size());
+}
+
+static void pb_u64(std::vector<uint8_t>& b, uint32_t f, uint64_t v) {
+    pb_tag(b, f, 0);
+    pb_varint(b, v);
+}
+
+static std::vector<uint8_t> make_array_feat(const char* name, int64_t c, int64_t h, int64_t w) {
+    std::vector<uint8_t> at;
+    pb_u64(at, 1, (uint64_t)c);
+    pb_u64(at, 1, (uint64_t)h);
+    pb_u64(at, 1, (uint64_t)w);
+    pb_u64(at, 2, 65552);
+    std::vector<uint8_t> ft;
+    pb_msg(ft, 5, at);
+    std::vector<uint8_t> fd;
+    pb_str(fd, 1, name);
+    pb_msg(fd, 3, ft);
+    return fd;
+}
+
+static uint64_t fnv1a_bytes(uint64_t h, const void* p, size_t n) {
+    const uint8_t* u = reinterpret_cast<const uint8_t*>(p);
+    for (size_t i = 0; i < n; ++i) {
+        h ^= u[i];
+        h *= 1099511628211ULL;
+    }
+    return h;
+}
+
+static NSString* ane_cache_dir(void) {
+    NSString* home = NSHomeDirectory();
+    NSString* dir = [home stringByAppendingPathComponent:@".cache/rad-ane"];
+    [[NSFileManager defaultManager] createDirectoryAtPath:dir withIntermediateDirectories:YES attributes:nil error:nil];
+    return dir;
+}
+
+static AneEntry* compile_ane_linear(const uint16_t* W, const float* bias, int N, int K, int B) {
+    @autoreleasepool {
+        uint64_t h = 14695981039346656037ULL;
+        int dims[4] = {N, K, B, bias ? 1 : 0};
+        h = fnv1a_bytes(h, dims, sizeof(dims));
+        h = fnv1a_bytes(h, W, (size_t)N * K * 2);
+        if (bias) h = fnv1a_bytes(h, bias, (size_t)N * 4);
+
+        NSString* cdir = ane_cache_dir();
+        NSString* cpath = [cdir stringByAppendingPathComponent:
+            [NSString stringWithFormat:@"ane_%016llx_%d_%d_%d.mlmodelc", (unsigned long long)h, N, K, B]];
+        NSURL* comp = [NSURL fileURLWithPath:cpath];
+        NSFileManager* fm = [NSFileManager defaultManager];
+        NSError* err = nil;
+
+        if (![fm fileExistsAtPath:cpath]) {
+            std::vector<uint8_t> wp;
+            pb_bytes(wp, 2, W, (size_t)N * K * 2);
+
+            std::vector<uint8_t> valid;
+            std::vector<uint8_t> conv;
+            pb_u64(conv, 1, (uint64_t)N);
+            pb_u64(conv, 2, (uint64_t)K);
+            pb_u64(conv, 10, 1);
+            pb_u64(conv, 20, 1);
+            pb_u64(conv, 20, 1);
+            pb_u64(conv, 30, 1);
+            pb_u64(conv, 30, 1);
+            pb_msg(conv, 50, valid);
+            if (bias) {
+                std::vector<uint16_t> b16(N);
+                vImage_Buffer src_v = {(void*)bias, 1, (vImagePixelCount)N, (size_t)N * 4};
+                vImage_Buffer dst_v = {b16.data(), 1, (vImagePixelCount)N, (size_t)N * 2};
+                vImageConvert_PlanarFtoPlanar16F(&src_v, &dst_v, 0);
+                std::vector<uint8_t> bp;
+                pb_bytes(bp, 2, b16.data(), (size_t)N * 2);
+                pb_u64(conv, 70, 1);
+                pb_msg(conv, 90, wp);
+                pb_msg(conv, 91, bp);
+            } else {
+                pb_msg(conv, 90, wp);
+            }
+
+            std::vector<uint8_t> layer;
+            pb_str(layer, 1, "conv0");
+            pb_str(layer, 2, "x");
+            pb_str(layer, 3, "y");
+            pb_msg(layer, 100, conv);
+
+            std::vector<uint8_t> nn;
+            pb_msg(nn, 1, layer);
+
+            std::vector<uint8_t> desc;
+            pb_msg(desc, 1, make_array_feat("x", K, 1, B));
+            pb_msg(desc, 10, make_array_feat("y", N, 1, B));
+
+            std::vector<uint8_t> model;
+            pb_u64(model, 1, 7);
+            pb_msg(model, 2, desc);
+            pb_msg(model, 500, nn);
+
+            NSString* tmpDir = NSTemporaryDirectory();
+            NSString* fname = [NSString stringWithFormat:@"rad_ane_%016llx.mlmodel", (unsigned long long)h];
+            NSString* path = [tmpDir stringByAppendingPathComponent:fname];
+            NSData* data = [NSData dataWithBytes:model.data() length:model.size()];
+            if (![data writeToFile:path atomically:YES]) return nullptr;
+
+            NSURL* tmpComp = [MLModel compileModelAtURL:[NSURL fileURLWithPath:path] error:&err];
+            [fm removeItemAtPath:path error:nil];
+            if (!tmpComp) return nullptr;
+            [fm removeItemAtURL:comp error:nil];
+            if (![fm moveItemAtURL:tmpComp toURL:comp error:&err]) {
+                comp = tmpComp;
+            }
+        }
+
+        MLModelConfiguration* cfg = [[MLModelConfiguration alloc] init];
+        cfg.computeUnits = MLComputeUnitsCPUAndNeuralEngine;
+        MLModel* ml = [MLModel modelWithContentsOfURL:comp configuration:cfg error:&err];
+        if (!ml) return nullptr;
+
+        MLMultiArray* x_arr = [[MLMultiArray alloc] initWithShape:@[@(K), @1, @(B)]
+                                                         dataType:MLMultiArrayDataTypeFloat16
+                                                            error:&err];
+        if (!x_arr) return nullptr;
+        MLDictionaryFeatureProvider* prov =
+            [[MLDictionaryFeatureProvider alloc] initWithDictionary:@{@"x": x_arr} error:&err];
+        if (!prov) return nullptr;
+
+        AneEntry* ent = new AneEntry();
+        ent->model = ml;
+        ent->x_arr = x_arr;
+        ent->provider = prov;
+        ent->x_row_bytes = (size_t)x_arr.strides[0].unsignedLongValue * 2;
+        ent->tmp_in.resize((size_t)K * B);
+        ent->tmp_out.resize((size_t)N * B);
+        return ent;
+    }
+}
+
+int rad_ane_gemm_f16_bias(
+    hipStream_t s,
+    const uint16_t* W,
+    const float* bias,
+    const float* X,
+    float* Y,
+    int N,
+    int K,
+    int B
+) {
+    if (!rad_ane_enabled()) return 0;
+    if (B < 256 || K < 512 || N < 512 || (N < 4096 && K < 4096) || (K & 15) != 0 || (N & 15) != 0) return 0;
+
+    rad_mtl_sync(s);
+    AneKey key{(uintptr_t)W, (uintptr_t)bias, N, K, B};
+    AneEntry* ent = nullptr;
+    {
+        std::lock_guard<std::mutex> lk(g_ane_mtx);
+        auto it = g_ane_cache.find(key);
+        if (it != g_ane_cache.end()) {
+            ent = it->second;
+        }
+    }
+    if (!ent) {
+        ent = compile_ane_linear(W, bias, N, K, B);
+        if (!ent) return 0;
+        std::lock_guard<std::mutex> lk(g_ane_mtx);
+        g_ane_cache.emplace(key, ent);
+    }
+
+    @autoreleasepool {
+        vDSP_mtrans(X, 1, ent->tmp_in.data(), 1, (vDSP_Length)K, (vDSP_Length)B);
+        vImage_Buffer src_v = {ent->tmp_in.data(), (vImagePixelCount)K, (vImagePixelCount)B, (size_t)B * 4};
+        vImage_Buffer dst_v = {ent->x_arr.dataPointer, (vImagePixelCount)K, (vImagePixelCount)B, ent->x_row_bytes};
+        vImageConvert_PlanarFtoPlanar16F(&src_v, &dst_v, 0);
+
+        NSError* err = nil;
+        id<MLFeatureProvider> out = [ent->model predictionFromFeatures:ent->provider error:&err];
+        if (!out) return 0;
+        MLMultiArray* y_arr = [out featureValueForName:@"y"].multiArrayValue;
+        if (!y_arr) return 0;
+
+        size_t y_row_bytes = (size_t)y_arr.strides[0].unsignedLongValue * 2;
+        vImage_Buffer ys = {y_arr.dataPointer, (vImagePixelCount)N, (vImagePixelCount)B, y_row_bytes};
+        vImage_Buffer yd = {ent->tmp_out.data(), (vImagePixelCount)N, (vImagePixelCount)B, (size_t)B * 4};
+        vImageConvert_Planar16FtoPlanarF(&ys, &yd, 0);
+        vDSP_mtrans(ent->tmp_out.data(), 1, Y, 1, (vDSP_Length)B, (vDSP_Length)N);
+    }
+    return 1;
+}

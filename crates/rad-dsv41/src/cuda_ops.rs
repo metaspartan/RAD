@@ -594,4 +594,99 @@ extern "C" {
         scale: f32,
         stream: CudaStream,
     );
+
+    pub fn rad_cuda_vis_gemm_bias_bf16(
+        x: *const c_void,
+        w: *const c_void,
+        bias: *const c_void,
+        y: *mut c_void,
+        m: i32,
+        k: i32,
+        n: i32,
+        add_to_y: i32,
+        stream: CudaStream,
+    );
+
+    pub fn rad_cuda_vis_rmsnorm_bf16(
+        x: *const c_void,
+        w: *const c_void,
+        y: *mut c_void,
+        m: i32,
+        d: i32,
+        eps: f32,
+        stream: CudaStream,
+    );
+
+    pub fn rad_cuda_vis_rope2d_table(
+        cos_out: *mut c_void,
+        sin_out: *mut c_void,
+        nh: i32,
+        nw: i32,
+        theta: f32,
+        stream: CudaStream,
+    );
+
+    pub fn rad_cuda_vis_qkv_rope_bf16(
+        qkv: *mut c_void,
+        cos_tbl: *const c_void,
+        sin_tbl: *const c_void,
+        n: i32,
+        n_heads: i32,
+        head_dim: i32,
+        stream: CudaStream,
+    );
+
+    pub fn rad_cuda_vis_attn_bf16(
+        qkv: *const c_void,
+        out: *mut c_void,
+        n: i32,
+        n_heads: i32,
+        scale: f32,
+        stream: CudaStream,
+    );
+
+    pub fn rad_cuda_vis_swiglu_bf16(
+        gu: *const c_void,
+        out: *mut c_void,
+        n: i32,
+        inter: i32,
+        stream: CudaStream,
+    );
+
+    pub fn rad_cuda_vis_unfold3x3_bf16(
+        x: *const c_void,
+        out: *mut c_void,
+        nh: i32,
+        nw: i32,
+        n_llm_h: i32,
+        n_llm_w: i32,
+        d: i32,
+        stream: CudaStream,
+    );
+
+    pub fn rad_cuda_vis_gelu_bf16(
+        x: *mut c_void,
+        total: i32,
+        stream: CudaStream,
+    );
+
+    pub fn rad_cuda_vis_build_span_bf16(
+        cells_in: *const c_void,
+        img_start: *const c_void,
+        img_nl: *const c_void,
+        img_end: *const c_void,
+        span_out: *mut c_void,
+        n_llm_h: i32,
+        n_llm_w: i32,
+        d: i32,
+        stream: CudaStream,
+    );
+
+    pub fn rad_cuda_overlay_vis_mhc_bf16(
+        vis_bf16: *const c_void,
+        streams: *mut c_void,
+        m: i32,
+        d: i32,
+        stream: CudaStream,
+    );
 }

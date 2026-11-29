@@ -1,0 +1,299 @@
+#import "rad_metal_rt.h"
+#import "rad_ane.h"
+#include <stdint.h>
+#include <stddef.h>
+
+struct GatherFeatsParams { int start_tok; int max_batch; int n_embd; int n_tok; };
+struct DsparkFuseParams { int n_embd; int use_softmax; };
+struct Df2RopeCtxParams { int pos0; int use_dpos; int max_ctx; int n_head_kv; int dh; float freq_base; int is_swa; int n_tok; };
+struct Df2RopeQkParams { int n_users; int K_len; int n_head; int n_head_kv; int dh; float freq_base; int is_multi; };
+struct DsparkAttnParams { int n_users; int K_len; int n_head; int n_head_kv; int dh; int swa_window; int is_swa; int max_ctx; int out_q8; int is_multi; };
+struct VecNParams { int n; };
+struct QuantQ8Params { int k; int B; };
+struct RmsNormParams { int n; int B; int has_w; float eps; };
+struct Df2ConvParams { int n_embd; int block_size; int group_size; int side; int n_tokens; int mode; };
+struct Df2QkvParams { int k_dim; int q_dim; int kv_dim; int B; };
+struct Df2GuParams { int n_ff; int k_dim; int B; };
+struct Df2ProjConvAddParams { int n_embd; int k_dim; int group_size; int side; int B; };
+struct Df2TopkParams { int vocab_padded; int vocab_unpadded; int n_rows; };
+struct Df2SelectParams { int n_users; int K_len; int rank; int has_best_b; float softcap; float evict_alpha; };
+struct DsparkInitMultiParams { int n_embd; int n_users; int K_len; };
+struct DsparkScatterParams { int n_users; int K_len; int slot; };
+struct DsparkMarkovParams { int n_embd; int rank; int mode; int n_users; int K_len; int slot; };
+struct VisGemmParams { int N; int K; int B; int has_bias; };
+struct VisLnParams { int N; int rows; int has_b; float eps; };
+struct VisGeluParams { uint64_t n; };
+struct VisLsParams { int N; int rows; };
+struct VisAttnParams { int seq_len; int n_head; int dh; };
+struct VisMergeParams { int grid_h; int grid_w; int C; };
+
+static inline uint32_t cdiv(int a, int b) { return (uint32_t)((a + b - 1) / b); }
+
+extern "C" {
+
+int ink_gemm_q4_0_sudot4(hipStream_t s, const uint8_t* w, const void* xq, float* y, int n, int k, int b);
+
+int ink_gather_dspark_feats_batch(hipStream_t s, const float* bsc_feats, float* dst, int start_tok, int max_batch, int n_embd, int n_tok) {
+    const void* bufs[2] = {bsc_feats, dst};
+    GatherFeatsParams p{start_tok, max_batch, n_embd, n_tok};
+    rad_mtl_dispatch(s, "mtl_gather_dspark_feats_batch", cdiv(n_embd, 256), (uint32_t)n_tok, 1, 256, 1, 1, bufs, 2, &p, sizeof(p));
+    return 0;
+}
+
+int ink_gather_dspark_feats(hipStream_t s, const float* bsc_feats, float* dst, int tok_idx, int max_batch, int n_embd) {
+    return ink_gather_dspark_feats_batch(s, bsc_feats, dst, tok_idx, max_batch, n_embd, 1);
+}
+
+int ink_dspark_fuse(hipStream_t s, const float* feats, const float* fuse_w, float* out, int n_embd, int use_softmax) {
+    const void* bufs[3] = {feats, fuse_w, out};
+    DsparkFuseParams p{n_embd, use_softmax};
+    rad_mtl_dispatch(s, "mtl_dspark_fuse", cdiv(n_embd, 256), 1, 1, 256, 1, 1, bufs, 3, &p, sizeof(p));
+    return 0;
+}
+
+int ink_dspark_rope_norm_ctx(hipStream_t s, const float* k_in, const float* v_in, const float* k_norm_w, uint16_t* kc, uint16_t* vc, const int* d_pos, int max_ctx, int n_head_kv, int dh, float freq_base, int is_swa) {
+    const void* bufs[6] = {k_in, v_in, k_norm_w, kc, vc, d_pos};
+    Df2RopeCtxParams p{0, 1, max_ctx, n_head_kv, dh, freq_base, is_swa, 1};
+    rad_mtl_dispatch(s, "mtl_dflash2_rope_norm_ctx", (uint32_t)n_head_kv, 1, 1, 32, 1, 1, bufs, 6, &p, sizeof(p));
+    return 0;
+}
+
+int ink_dflash2_rope_norm_ctx_batch(hipStream_t s, const float* k_in, const float* v_in, const float* k_norm_w, uint16_t* kc, uint16_t* vc, int pos0, int max_ctx, int n_head_kv, int dh, float freq_base, int is_swa, int n_tok) {
+    const void* bufs[6] = {k_in, v_in, k_norm_w, kc, vc, nullptr};
+    Df2RopeCtxParams p{pos0, 0, max_ctx, n_head_kv, dh, freq_base, is_swa, n_tok};
+    rad_mtl_dispatch(s, "mtl_dflash2_rope_norm_ctx", (uint32_t)n_head_kv, (uint32_t)n_tok, 1, 32, 1, 1, bufs, 6, &p, sizeof(p));
+    return 0;
+}
+
+int ink_dflash2_rope_norm_ctx_batch_dpos(hipStream_t s, const float* k_in, const float* v_in, const float* k_norm_w, uint16_t* kc, uint16_t* vc, const int* d_pos0, int max_ctx, int n_head_kv, int dh, float freq_base, int is_swa, int n_tok) {
+    const void* bufs[6] = {k_in, v_in, k_norm_w, kc, vc, d_pos0};
+    Df2RopeCtxParams p{0, 1, max_ctx, n_head_kv, dh, freq_base, is_swa, n_tok};
+    rad_mtl_dispatch(s, "mtl_dflash2_rope_norm_ctx", (uint32_t)n_head_kv, (uint32_t)n_tok, 1, 32, 1, 1, bufs, 6, &p, sizeof(p));
+    return 0;
+}
+
+int ink_dspark_rope_norm_qk(hipStream_t s, float* q, float* k, const float* q_norm_w, const float* k_norm_w, const int* d_pos0, int k_len, int n_head, int n_head_kv, int dh, float freq_base) {
+    const void* bufs[5] = {q, k, q_norm_w, k_norm_w, d_pos0};
+    Df2RopeQkParams p{1, k_len, n_head, n_head_kv, dh, freq_base, 0};
+    rad_mtl_dispatch(s, "mtl_dspark_rope_norm_qk", (uint32_t)(n_head + n_head_kv), (uint32_t)k_len, 1, 32, 1, 1, bufs, 5, &p, sizeof(p));
+    return 0;
+}
+
+int ink_dspark_rope_norm_qk_multi(hipStream_t s, float* q, float* k, const float* q_norm_w, const float* k_norm_w, const int* d_pos0, int n_users, int k_len, int n_head, int n_head_kv, int dh, float freq_base) {
+    const void* bufs[5] = {q, k, q_norm_w, k_norm_w, d_pos0};
+    Df2RopeQkParams p{n_users, k_len, n_head, n_head_kv, dh, freq_base, 1};
+    rad_mtl_dispatch(s, "mtl_dspark_rope_norm_qk", (uint32_t)(n_head + n_head_kv), (uint32_t)(n_users * k_len), 1, 32, 1, 1, bufs, 5, &p, sizeof(p));
+    return 0;
+}
+
+int ink_dspark_attn(hipStream_t s, const float* q, const float* k_blk, const float* v_blk, const uint16_t* kc, const uint16_t* vc, const int* d_ctx_len, float* out, int k_len, int n_head, int n_head_kv, int dh, int swa_window, int is_swa, int max_ctx) {
+    const void* bufs[8] = {q, k_blk, v_blk, kc, vc, nullptr, d_ctx_len, out};
+    DsparkAttnParams p{1, k_len, n_head, n_head_kv, dh, swa_window, is_swa, max_ctx, 0, 0};
+    rad_mtl_dispatch(s, "mtl_dspark_attn", (uint32_t)n_head, (uint32_t)k_len, 1, 128, 1, 1, bufs, 8, &p, sizeof(p));
+    return 0;
+}
+
+int ink_dspark_attn_q8(hipStream_t s, const float* q, const float* k_blk, const float* v_blk, const uint16_t* kc, const uint16_t* vc, const int* d_ctx_len, void* out_q8, int k_len, int n_head, int n_head_kv, int dh, int swa_window, int is_swa, int max_ctx) {
+    const void* bufs[8] = {q, k_blk, v_blk, kc, vc, nullptr, d_ctx_len, out_q8};
+    DsparkAttnParams p{1, k_len, n_head, n_head_kv, dh, swa_window, is_swa, max_ctx, 1, 0};
+    rad_mtl_dispatch(s, "mtl_dspark_attn", (uint32_t)n_head, (uint32_t)k_len, 1, 128, 1, 1, bufs, 8, &p, sizeof(p));
+    return 0;
+}
+
+int ink_dspark_attn_wmma_q8(hipStream_t s, const float* q, const float* k_blk, const float* v_blk, const uint16_t* kc, const uint16_t* vc, const int* d_ctx_len, void* out_q8, int k_len, int n_head, int n_head_kv, int dh, int swa_window, int is_swa, int max_ctx) {
+    return ink_dspark_attn_q8(s, q, k_blk, v_blk, kc, vc, d_ctx_len, out_q8, k_len, n_head, n_head_kv, dh, swa_window, is_swa, max_ctx);
+}
+
+int ink_dspark_attn_multi(hipStream_t s, const float* q, const float* k_blk, const float* v_blk, const uint16_t* kc_pool, const uint16_t* vc_pool, const int* d_seq_ids, const int* d_ctx_lens, float* out, int n_users, int k_len, int n_head, int n_head_kv, int dh, int swa_window, int is_swa, int max_ctx) {
+    const void* bufs[8] = {q, k_blk, v_blk, kc_pool, vc_pool, d_seq_ids, d_ctx_lens, out};
+    DsparkAttnParams p{n_users, k_len, n_head, n_head_kv, dh, swa_window, is_swa, max_ctx, 0, 1};
+    rad_mtl_dispatch(s, "mtl_dspark_attn", (uint32_t)n_head, (uint32_t)(n_users * k_len), 1, 128, 1, 1, bufs, 8, &p, sizeof(p));
+    return 0;
+}
+
+int ink_dspark_swiglu(hipStream_t s, const float* gate, const float* up, float* out, int n) {
+    const void* bufs[3] = {gate, up, out};
+    VecNParams p{n};
+    rad_mtl_dispatch(s, "mtl_dspark_swiglu", cdiv(n, 256), 1, 1, 256, 1, 1, bufs, 3, &p, sizeof(p));
+    return 0;
+}
+
+int ink_dspark_swiglu_q8(hipStream_t s, const float* gate, const float* up, void* out_q8, int k, int b) {
+    const void* bufs[3] = {gate, up, out_q8};
+    QuantQ8Params p{k, b};
+    rad_mtl_dispatch(s, "mtl_dspark_swiglu_q8", cdiv(k >> 5, 4), (uint32_t)b, 1, 128, 1, 1, bufs, 3, &p, sizeof(p));
+    return 0;
+}
+
+int ink_dflash2_conv(hipStream_t s, const float* hidden, const float* dynamic, const float* base_kernel, float* out, int n_embd, int block_size, int group_size, int side, int n_tokens) {
+    const void* bufs[4] = {hidden, dynamic, base_kernel, out};
+    Df2ConvParams p{n_embd, block_size, group_size, side, n_tokens, 0};
+    rad_mtl_dispatch(s, "mtl_dflash2_conv", cdiv(n_embd, 256), (uint32_t)n_tokens, 1, 256, 1, 1, bufs, 4, &p, sizeof(p));
+    return 0;
+}
+
+int ink_dflash2_conv_add(hipStream_t s, const float* hidden, const float* dynamic, const float* base_kernel, float* x_inout, int n_embd, int block_size, int group_size, int side, int n_tokens) {
+    const void* bufs[4] = {hidden, dynamic, base_kernel, x_inout};
+    Df2ConvParams p{n_embd, block_size, group_size, side, n_tokens, 1};
+    rad_mtl_dispatch(s, "mtl_dflash2_conv", cdiv(n_embd, 256), (uint32_t)n_tokens, 1, 256, 1, 1, bufs, 4, &p, sizeof(p));
+    return 0;
+}
+
+int ink_dflash2_conv_q8(hipStream_t s, const float* hidden, const float* dynamic, const float* base_kernel, void* out_q8, int n_embd, int block_size, int group_size, int side, int n_tokens) {
+    const void* bufs[4] = {hidden, dynamic, base_kernel, out_q8};
+    Df2ConvParams p{n_embd, block_size, group_size, side, n_tokens, 0};
+    rad_mtl_dispatch(s, "mtl_dflash2_conv_q8", cdiv(n_embd >> 5, 4), (uint32_t)n_tokens, 1, 128, 1, 1, bufs, 4, &p, sizeof(p));
+    return 0;
+}
+
+int ink_dflash2_rmsnorm_q8(hipStream_t s, const float* x, const float* w, float* y_f32, void* y_q8, int n_embd, int n_tokens, float eps) {
+    const void* bufs[4] = {x, w, y_f32, y_q8};
+    RmsNormParams p{n_embd, n_tokens, y_f32 != nullptr ? 1 : 0, eps};
+    rad_mtl_dispatch(s, "mtl_dflash2_rmsnorm_q8", (uint32_t)n_tokens, 1, 1, 256, 1, 1, bufs, 4, &p, sizeof(p));
+    return 0;
+}
+
+int ink_dflash2_qkv_q4(hipStream_t s, const uint8_t* wq, const uint8_t* wk, const uint8_t* wv, const void* xq, float* q, float* k_out, float* v_out, int k_dim, int q_dim, int kv_dim, int b) {
+    const void* bufs[7] = {wq, wk, wv, xq, q, k_out, v_out};
+    Df2QkvParams p{k_dim, q_dim, kv_dim, b};
+    rad_mtl_dispatch(s, "mtl_dflash2_qkv_q4", cdiv(q_dim + 2 * kv_dim, 32), cdiv(b, 8), 1, 128, 1, 1, bufs, 7, &p, sizeof(p));
+    return 0;
+}
+
+int ink_dflash2_kv_q4(hipStream_t s, const uint8_t* wk, const uint8_t* wv, const void* xq, float* k_out, float* v_out, int kv_dim, int k_dim, int b) {
+    ink_gemm_q4_0_sudot4(s, wk, xq, k_out, kv_dim, k_dim, b);
+    ink_gemm_q4_0_sudot4(s, wv, xq, v_out, kv_dim, k_dim, b);
+    return 0;
+}
+
+int ink_dflash2_gu_swiglu_q8(hipStream_t s, const uint8_t* wg, const uint8_t* wu, const void* xq, void* out_q8, int n_ff, int k_dim, int b) {
+    const void* bufs[4] = {wg, wu, xq, out_q8};
+    Df2GuParams p{n_ff, k_dim, b};
+    rad_mtl_dispatch(s, "mtl_dflash2_gu_swiglu_q8", cdiv(n_ff, 32), cdiv(b, 8), 1, 128, 1, 1, bufs, 4, &p, sizeof(p));
+    return 0;
+}
+
+int ink_dflash2_proj_conv_add_q4(hipStream_t s, const uint8_t* w, const void* xq, const float* dynamic, const float* base_kernel, float* x_inout, int n_embd, int k_dim, int group_size, int side, int b) {
+    const void* bufs[5] = {w, xq, dynamic, base_kernel, x_inout};
+    Df2ProjConvAddParams p{n_embd, k_dim, group_size, side, b};
+    rad_mtl_dispatch(s, "mtl_dflash2_proj_conv_add_q4", cdiv(n_embd, 32), cdiv(b, 8), 1, 128, 1, 1, bufs, 5, &p, sizeof(p));
+    return 0;
+}
+
+int ink_dflash2_topk16(hipStream_t s, const float* logits, int* cand_ids, float* cand_vals, int vocab_padded, int vocab_unpadded, int n_rows) {
+    const void* bufs[3] = {logits, cand_ids, cand_vals};
+    Df2TopkParams p{vocab_padded, vocab_unpadded, n_rows};
+    rad_mtl_dispatch(s, "mtl_dflash2_topk16", (uint32_t)n_rows, 1, 1, 128, 1, 1, bufs, 3, &p, sizeof(p));
+    return 0;
+}
+
+int ink_dflash2_select_path(hipStream_t s, const int* cand_ids, const float* cand_vals, const float* h_proj, const uint16_t* pred_cb, const uint16_t* succ_cb, int* d_draft_toks, int* d_best_b, int n_users, int k_len, int rank, float softcap, float evict_alpha) {
+    const void* bufs[7] = {cand_ids, cand_vals, h_proj, pred_cb, succ_cb, d_draft_toks, d_best_b};
+    Df2SelectParams p{n_users, k_len, rank, d_best_b != nullptr ? 1 : 0, softcap, evict_alpha};
+    rad_mtl_dispatch(s, "mtl_dflash2_select_path", (uint32_t)n_users, 1, 1, 256, 1, 1, bufs, 7, &p, sizeof(p));
+    return 0;
+}
+
+int ink_dspark_init_multi(hipStream_t s, const float* anchors, const float* mask_embd, float* x, int n_embd, int n_users, int k_len) {
+    const void* bufs[3] = {anchors, mask_embd, x};
+    DsparkInitMultiParams p{n_embd, n_users, k_len};
+    rad_mtl_dispatch(s, "mtl_dspark_init_multi", cdiv(n_embd, 256), (uint32_t)(n_users * k_len), 1, 256, 1, 1, bufs, 3, &p, sizeof(p));
+    return 0;
+}
+
+int ink_dspark_scatter_toks(hipStream_t s, const int* src_toks, int* dst_toks, int n_users, int k_len, int slot) {
+    const void* bufs[2] = {src_toks, dst_toks};
+    DsparkScatterParams p{n_users, k_len, slot};
+    rad_mtl_dispatch(s, "mtl_dspark_scatter_toks", cdiv(n_users, 64), 1, 1, 64, 1, 1, bufs, 2, &p, sizeof(p));
+    return 0;
+}
+
+int ink_dspark_markov_inp(hipStream_t s, const float* state, const uint16_t* w1_bf16, const int* d_prev_tok, const float* hidden_i, const float* ctx_m, float* out, int n_embd, int rank, int mode) {
+    const void* bufs[7] = {state, w1_bf16, d_prev_tok, hidden_i, ctx_m, nullptr, out};
+    DsparkMarkovParams p{n_embd, rank, mode, 1, 1, -1};
+    rad_mtl_dispatch(s, "mtl_dspark_markov_inp", cdiv(n_embd + rank, 256), 1, 1, 256, 1, 1, bufs, 7, &p, sizeof(p));
+    return 0;
+}
+
+int ink_dspark_markov_inp_multi(hipStream_t s, const float* states, const uint16_t* w1_bf16, const int* d_draft_toks, const float* hidden, const float* ctx_m_pool, const int* d_seq_ids, float* out, int n_embd, int rank, int n_users, int k_len, int slot) {
+    const void* bufs[7] = {states, w1_bf16, d_draft_toks, hidden, ctx_m_pool, d_seq_ids, out};
+    DsparkMarkovParams p{n_embd, rank, 0, n_users, k_len, slot};
+    rad_mtl_dispatch(s, "mtl_dspark_markov_inp", cdiv(n_embd + rank, 256), (uint32_t)n_users, 1, 256, 1, 1, bufs, 7, &p, sizeof(p));
+    return 0;
+}
+
+int ink_dspark_markov_update(hipStream_t s, const float* joint, const float* bias, float* state, float* markov_out, int rank) {
+    const void* bufs[4] = {joint, bias, state, markov_out};
+    DsparkMarkovParams p{0, rank, 0, 1, 1, -1};
+    rad_mtl_dispatch(s, "mtl_dspark_markov_update", cdiv(rank, 256), 1, 1, 256, 1, 1, bufs, 4, &p, sizeof(p));
+    return 0;
+}
+
+int ink_dspark_markov_update_multi(hipStream_t s, const float* joint, const float* bias, float* states, float* markov_out, int rank, int n_users) {
+    const void* bufs[4] = {joint, bias, states, markov_out};
+    DsparkMarkovParams p{0, rank, 0, n_users, 1, -1};
+    rad_mtl_dispatch(s, "mtl_dspark_markov_update", cdiv(rank, 256), (uint32_t)n_users, 1, 256, 1, 1, bufs, 4, &p, sizeof(p));
+    return 0;
+}
+
+int ink_dspark_add_bias(hipStream_t s, const float* hidden_i, const float* delta, const float* bias, float* out, int n_embd) {
+    const void* bufs[4] = {hidden_i, delta, bias, out};
+    DsparkMarkovParams p{n_embd, 0, 0, 1, 1, -1};
+    rad_mtl_dispatch(s, "mtl_dspark_add_bias", cdiv(n_embd, 256), 1, 1, 256, 1, 1, bufs, 4, &p, sizeof(p));
+    return 0;
+}
+
+int ink_dspark_add_bias_multi(hipStream_t s, const float* hidden, const float* delta, const float* bias, float* out, int n_embd, int n_users, int k_len, int slot) {
+    const void* bufs[4] = {hidden, delta, bias, out};
+    DsparkMarkovParams p{n_embd, 0, 0, n_users, k_len, slot};
+    rad_mtl_dispatch(s, "mtl_dspark_add_bias", cdiv(n_embd, 256), (uint32_t)n_users, 1, 256, 1, 1, bufs, 4, &p, sizeof(p));
+    return 0;
+}
+
+int ink_gemm_f16_bias(hipStream_t s, const uint16_t* w, const float* bias, const float* x, float* y, int n, int k, int b) {
+    if (rad_ane_gemm_f16_bias(s, w, bias, x, y, n, k, b)) {
+        return 0;
+    }
+    const void* bufs[4] = {w, bias, x, y};
+    VisGemmParams p{n, k, b, bias != nullptr ? 1 : 0};
+    rad_mtl_dispatch(s, "mtl_gemm_f16_bias", cdiv(n, 32), cdiv(b, 32), 1, 128, 1, 1, bufs, 4, &p, sizeof(p));
+    return 0;
+}
+
+int ink_layernorm_f32(hipStream_t s, const float* x, const float* w, const float* b, float* y, int n, int rows, float eps) {
+    const void* bufs[4] = {x, w, b, y};
+    VisLnParams p{n, rows, b != nullptr ? 1 : 0, eps};
+    rad_mtl_dispatch(s, "mtl_layernorm_f32", (uint32_t)rows, 1, 1, 256, 1, 1, bufs, 4, &p, sizeof(p));
+    return 0;
+}
+
+int ink_gelu_f32(hipStream_t s, float* x, size_t n) {
+    const void* bufs[1] = {x};
+    VisGeluParams p{(uint64_t)n};
+    rad_mtl_dispatch(s, "mtl_gelu_f32", (uint32_t)((n + 255) / 256), 1, 1, 256, 1, 1, bufs, 1, &p, sizeof(p));
+    return 0;
+}
+
+int ink_ls_res_add_f32(hipStream_t s, float* x, const float* delta, const float* ls_w, int n, int rows) {
+    const void* bufs[3] = {x, delta, ls_w};
+    VisLsParams p{n, rows};
+    rad_mtl_dispatch(s, "mtl_ls_res_add_f32", cdiv(n, 256), (uint32_t)rows, 1, 256, 1, 1, bufs, 3, &p, sizeof(p));
+    return 0;
+}
+
+int ink_vit_attn_f32(hipStream_t s, const float* q, const float* k, const float* v, float* o, int seq_len, int n_head, int dh) {
+    const void* bufs[4] = {q, k, v, o};
+    VisAttnParams p{seq_len, n_head, dh};
+    rad_mtl_dispatch(s, "mtl_vit_attn_f32", (uint32_t)n_head, cdiv(seq_len, 4), 1, 128, 1, 1, bufs, 4, &p, sizeof(p));
+    return 0;
+}
+
+int ink_vit_merge_2x2(hipStream_t s, const float* x, float* y, int grid_h, int grid_w, int c) {
+    const void* bufs[2] = {x, y};
+    VisMergeParams p{grid_h, grid_w, c};
+    int out_tokens = (grid_h / 2) * (grid_w / 2);
+    rad_mtl_dispatch(s, "mtl_vit_merge_2x2", cdiv(c, 256), (uint32_t)out_tokens, 1, 256, 1, 1, bufs, 2, &p, sizeof(p));
+    return 0;
+}
+
+}

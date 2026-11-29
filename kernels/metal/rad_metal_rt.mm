@@ -1,0 +1,554 @@
+#import "rad_metal_rt.h"
+#import "rad_metal_shaders.h"
+#import "rad_ane.h"
+#import <Metal/Metal.h>
+#import <Foundation/Foundation.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <algorithm>
+#include <map>
+#include <mutex>
+#include <string>
+#include <unordered_map>
+#include <vector>
+
+struct BufEntry {
+    uintptr_t base;
+    size_t len;
+    id<MTLBuffer> buf;
+};
+
+struct MtlOp {
+    int kind;
+    const char* name;
+    id<MTLComputePipelineState> pso;
+    uint32_t gx, gy, gz;
+    uint32_t tx, ty, tz;
+    int n_bufs;
+    id<MTLBuffer> bufs[24];
+    NSUInteger offs[24];
+    uint8_t params[256];
+    size_t params_size;
+    size_t tg_mem_bytes;
+    id<MTLBuffer> blit_src;
+    NSUInteger blit_src_off;
+    id<MTLBuffer> blit_dst;
+    NSUInteger blit_dst_off;
+    size_t blit_bytes;
+};
+
+struct RadMtlGraph {
+    std::vector<MtlOp> ops;
+};
+
+struct RadMtlStream {
+    id<MTLCommandBuffer> cmd;
+    id<MTLComputeCommandEncoder> enc;
+    id<MTLComputePipelineState> last_pso;
+    bool capturing;
+    RadMtlGraph* cap_graph;
+};
+
+static id<MTLDevice> g_dev = nil;
+static id<MTLCommandQueue> g_queue = nil;
+static id<MTLLibrary> g_lib = nil;
+static id<MTLBuffer> g_dummy_buf = nil;
+static RadMtlStream g_default_stream = {nil, nil, nil, false, nullptr};
+static std::mutex g_alloc_mtx;
+static std::map<uintptr_t, BufEntry> g_allocs;
+static std::mutex g_pso_mtx;
+static std::unordered_map<std::string, id<MTLComputePipelineState>> g_psos;
+static std::once_flag g_init_once;
+static int g_last_err = 0;
+static int g_profile = -1;
+static std::mutex g_prof_mtx;
+static std::unordered_map<std::string, std::pair<uint64_t, double>> g_prof_stats;
+
+static void dump_profile() {
+    if (g_profile != 1 || g_prof_stats.empty()) return;
+    std::vector<std::pair<std::string, std::pair<uint64_t, double>>> v(g_prof_stats.begin(), g_prof_stats.end());
+    std::sort(v.begin(), v.end(), [](const auto& a, const auto& b) { return a.second.second > b.second.second; });
+    double tot = 0.0;
+    for (const auto& kv : v) tot += kv.second.second;
+    fprintf(stderr, "\n=== RAD METAL PROFILE (total=%.2f ms) ===\n", tot);
+    for (size_t i = 0; i < v.size() && i < 25; ++i) {
+        double ms = v[i].second.second;
+        uint64_t cnt = v[i].second.first;
+        fprintf(stderr, "  %-32s %7.2f ms (%5.1f%%)  calls=%6llu  avg=%6.3f ms\n",
+                v[i].first.c_str(), ms, tot > 0 ? 100.0 * ms / tot : 0.0,
+                (unsigned long long)cnt, ms / (double)cnt);
+    }
+    fflush(stderr);
+}
+
+static void* g_arg_scratch = nullptr;
+static size_t g_arg_scratch_sz = 0;
+
+static inline RadMtlStream* get_stream(hipStream_t s) {
+    return s ? reinterpret_cast<RadMtlStream*>(s) : &g_default_stream;
+}
+
+static void init_impl() {
+    const char* pe = getenv("RAD_MTL_PROFILE");
+    g_profile = (pe && strcmp(pe, "1") == 0) ? 1 : 0;
+    if (g_profile == 1) atexit(dump_profile);
+    @autoreleasepool {
+        g_dev = MTLCreateSystemDefaultDevice();
+        if (!g_dev) {
+            fprintf(stderr, "[rad-metal] FATAL: no Metal device found\n");
+            abort();
+        }
+        g_queue = [g_dev newCommandQueue];
+        g_dummy_buf = [g_dev newBufferWithLength:256 options:MTLResourceStorageModeShared];
+        memset(g_dummy_buf.contents, 0, 256);
+
+        MTLCompileOptions* opts = [[MTLCompileOptions alloc] init];
+        if (@available(macOS 15.0, *)) {
+            opts.mathMode = MTLMathModeFast;
+            opts.languageVersion = MTLLanguageVersion3_2;
+        } else if (@available(macOS 14.0, *)) {
+            opts.languageVersion = MTLLanguageVersion3_1;
+        }
+        NSString* src = [NSString stringWithUTF8String:RAD_METAL_ALL_SHADERS];
+        NSError* err = nil;
+        g_lib = [g_dev newLibraryWithSource:src options:opts error:&err];
+        if (!g_lib) {
+            fprintf(stderr, "[rad-metal] FATAL: Metal shader compile failed:\n%s\n",
+                    err ? err.localizedDescription.UTF8String : "unknown");
+            abort();
+        }
+        printf("[rad-metal] device=%s unified=%d maxWorkingSet=%.1fGB ane=%d\n",
+               g_dev.name.UTF8String,
+               (int)g_dev.hasUnifiedMemory,
+               (double)g_dev.recommendedMaxWorkingSetSize / 1e9,
+               rad_ane_enabled());
+        fflush(stdout);
+    }
+}
+
+void rad_mtl_init(void) {
+    std::call_once(g_init_once, init_impl);
+}
+
+static id<MTLComputePipelineState> get_pso(const char* name) {
+    rad_mtl_init();
+    std::lock_guard<std::mutex> lk(g_pso_mtx);
+    auto it = g_psos.find(name);
+    if (it != g_psos.end()) {
+        return it->second;
+    }
+    @autoreleasepool {
+        NSString* ns = [NSString stringWithUTF8String:name];
+        id<MTLFunction> fn = [g_lib newFunctionWithName:ns];
+        if (!fn) {
+            fprintf(stderr, "[rad-metal] FATAL: missing kernel function %s\n", name);
+            abort();
+        }
+        NSError* err = nil;
+        id<MTLComputePipelineState> pso = [g_dev newComputePipelineStateWithFunction:fn error:&err];
+        if (!pso) {
+            fprintf(stderr, "[rad-metal] FATAL: pipeline error for %s: %s\n",
+                    name, err ? err.localizedDescription.UTF8String : "unknown");
+            abort();
+        }
+        g_psos.emplace(name, pso);
+        return pso;
+    }
+}
+
+static void resolve_ptr(const void* ptr, __strong id<MTLBuffer>& out_buf, NSUInteger& out_off) {
+    if (!ptr) {
+        out_buf = g_dummy_buf;
+        out_off = 0;
+        return;
+    }
+    uintptr_t addr = reinterpret_cast<uintptr_t>(ptr);
+    std::lock_guard<std::mutex> lk(g_alloc_mtx);
+    auto it = g_allocs.lower_bound(addr + 1);
+    if (it != g_allocs.end() && addr >= it->second.base) {
+        out_buf = it->second.buf;
+        out_off = static_cast<NSUInteger>(addr - it->second.base);
+        return;
+    }
+    fprintf(stderr, "[rad-metal] FATAL: unresolved device pointer %p\n", ptr);
+    abort();
+}
+
+static void ensure_cmd(RadMtlStream* st) {
+    if (!st->cmd) {
+        st->cmd = [g_queue commandBufferWithUnretainedReferences];
+    }
+}
+
+static void ensure_compute_enc(RadMtlStream* st) {
+    ensure_cmd(st);
+    if (!st->enc) {
+        st->enc = [st->cmd computeCommandEncoder];
+    }
+}
+
+static void end_compute_enc(RadMtlStream* st) {
+    if (st->enc) {
+        [st->enc endEncoding];
+        st->enc = nil;
+        st->last_pso = nil;
+    }
+}
+
+static void encode_op(RadMtlStream* st, const MtlOp& op) {
+    if (g_profile == 1) {
+        end_compute_enc(st);
+        if (st->cmd) {
+            [st->cmd commit];
+            [st->cmd waitUntilCompleted];
+            st->cmd = nil;
+        }
+    }
+    if (op.kind == 0) {
+        ensure_compute_enc(st);
+        if (st->last_pso != op.pso) {
+            [st->enc setComputePipelineState:op.pso];
+            st->last_pso = op.pso;
+        }
+        if (op.n_bufs > 0) {
+            [st->enc setBuffers:op.bufs offsets:op.offs withRange:NSMakeRange(0, (NSUInteger)op.n_bufs)];
+        }
+        if (op.params_size > 0) {
+            [st->enc setBytes:op.params length:op.params_size atIndex:(NSUInteger)op.n_bufs];
+        }
+        if (op.tg_mem_bytes > 0) {
+            [st->enc setThreadgroupMemoryLength:op.tg_mem_bytes atIndex:0];
+        }
+        [st->enc dispatchThreadgroups:MTLSizeMake(op.gx, op.gy, op.gz)
+                threadsPerThreadgroup:MTLSizeMake(op.tx, op.ty, op.tz)];
+    } else if (op.kind == 1) {
+        end_compute_enc(st);
+        ensure_cmd(st);
+        id<MTLBlitCommandEncoder> blit = [st->cmd blitCommandEncoder];
+        [blit copyFromBuffer:op.blit_src sourceOffset:op.blit_src_off
+                    toBuffer:op.blit_dst destinationOffset:op.blit_dst_off
+                        size:op.blit_bytes];
+        [blit endEncoding];
+    } else if (op.kind == 2) {
+        end_compute_enc(st);
+        ensure_cmd(st);
+        id<MTLBlitCommandEncoder> blit = [st->cmd blitCommandEncoder];
+        [blit fillBuffer:op.blit_dst range:NSMakeRange(op.blit_dst_off, op.blit_bytes) value:0];
+        [blit endEncoding];
+    }
+    if (g_profile == 1) {
+        end_compute_enc(st);
+        id<MTLCommandBuffer> cb = st->cmd;
+        st->cmd = nil;
+        [cb commit];
+        [cb waitUntilCompleted];
+        double ms = (cb.GPUEndTime - cb.GPUStartTime) * 1000.0;
+        if (ms < 0.0) ms = 0.0;
+        const char* nm = op.name ? op.name : (op.kind == 1 ? "blit_copy" : "blit_zero");
+        std::lock_guard<std::mutex> lk(g_prof_mtx);
+        auto& e = g_prof_stats[nm];
+        e.first += 1;
+        e.second += ms;
+    }
+}
+
+void rad_mtl_sync(hipStream_t stream) {
+    rad_mtl_init();
+    RadMtlStream* st = get_stream(stream);
+    @autoreleasepool {
+        end_compute_enc(st);
+        if (st->cmd) {
+            id<MTLCommandBuffer> cb = st->cmd;
+            st->cmd = nil;
+            [cb commit];
+            [cb waitUntilCompleted];
+        }
+    }
+}
+
+static void sync_all_if_needed(hipStream_t stream) {
+    RadMtlStream* st = get_stream(stream);
+    if (st->cmd) {
+        rad_mtl_sync(stream);
+    }
+    if (st != &g_default_stream && g_default_stream.cmd) {
+        rad_mtl_sync(nullptr);
+    }
+}
+
+void rad_mtl_dispatch_tgmem(
+    hipStream_t stream,
+    const char* kernel_name,
+    uint32_t gx, uint32_t gy, uint32_t gz,
+    uint32_t tx, uint32_t ty, uint32_t tz,
+    const void* const* bufs,
+    int n_bufs,
+    const void* params,
+    size_t params_size,
+    size_t tg_mem_bytes
+) {
+    if (gx == 0 || gy == 0 || gz == 0 || tx == 0 || ty == 0 || tz == 0) return;
+    rad_mtl_init();
+    MtlOp op;
+    op.kind = 0;
+    op.name = kernel_name;
+    op.pso = get_pso(kernel_name);
+    op.gx = gx; op.gy = gy; op.gz = gz;
+    op.tx = tx; op.ty = ty; op.tz = tz;
+    op.n_bufs = n_bufs;
+    for (int i = 0; i < n_bufs; ++i) {
+        resolve_ptr(bufs[i], op.bufs[i], op.offs[i]);
+    }
+    op.params_size = params_size;
+    if (params && params_size > 0) {
+        memcpy(op.params, params, params_size);
+    }
+    op.tg_mem_bytes = tg_mem_bytes;
+    RadMtlStream* st = get_stream(stream);
+    if (st->capturing && st->cap_graph) {
+        st->cap_graph->ops.push_back(op);
+        return;
+    }
+    @autoreleasepool {
+        encode_op(st, op);
+    }
+}
+
+void rad_mtl_dispatch(
+    hipStream_t stream,
+    const char* kernel_name,
+    uint32_t gx, uint32_t gy, uint32_t gz,
+    uint32_t tx, uint32_t ty, uint32_t tz,
+    const void* const* bufs,
+    int n_bufs,
+    const void* params,
+    size_t params_size
+) {
+    rad_mtl_dispatch_tgmem(stream, kernel_name, gx, gy, gz, tx, ty, tz, bufs, n_bufs, params, params_size, 0);
+}
+
+void rad_mtl_blit_copy(hipStream_t stream, void* dst, const void* src, size_t bytes) {
+    if (bytes == 0) return;
+    rad_mtl_init();
+    MtlOp op;
+    op.kind = 1;
+    op.name = "blit_copy";
+    op.pso = nil;
+    op.n_bufs = 0;
+    op.params_size = 0;
+    op.tg_mem_bytes = 0;
+    resolve_ptr(src, op.blit_src, op.blit_src_off);
+    resolve_ptr(dst, op.blit_dst, op.blit_dst_off);
+    op.blit_bytes = bytes;
+    RadMtlStream* st = get_stream(stream);
+    if (st->capturing && st->cap_graph) {
+        st->cap_graph->ops.push_back(op);
+        return;
+    }
+    @autoreleasepool {
+        encode_op(st, op);
+    }
+}
+
+void rad_mtl_blit_zero(hipStream_t stream, void* dst, size_t bytes) {
+    if (bytes == 0) return;
+    rad_mtl_init();
+    MtlOp op;
+    op.kind = 2;
+    op.name = "blit_zero";
+    op.pso = nil;
+    op.n_bufs = 0;
+    op.params_size = 0;
+    op.tg_mem_bytes = 0;
+    resolve_ptr(dst, op.blit_dst, op.blit_dst_off);
+    op.blit_bytes = bytes;
+    RadMtlStream* st = get_stream(stream);
+    if (st->capturing && st->cap_graph) {
+        st->cap_graph->ops.push_back(op);
+        return;
+    }
+    @autoreleasepool {
+        encode_op(st, op);
+    }
+}
+
+extern "C" {
+
+int hipMalloc(void** ptr, size_t size) {
+    rad_mtl_init();
+    size_t alloc_sz = size < 64 ? 64 : ((size + 15) & ~(size_t)15);
+    @autoreleasepool {
+        id<MTLBuffer> buf = [g_dev newBufferWithLength:alloc_sz options:MTLResourceStorageModeShared];
+        if (!buf) {
+            g_last_err = 2;
+            return 2;
+        }
+        void* p = buf.contents;
+        uintptr_t base = reinterpret_cast<uintptr_t>(p);
+        std::lock_guard<std::mutex> lk(g_alloc_mtx);
+        g_allocs.emplace(base + alloc_sz, BufEntry{base, alloc_sz, buf});
+        *ptr = p;
+        return 0;
+    }
+}
+
+int hipFree(void* ptr) {
+    if (!ptr) return 0;
+    sync_all_if_needed(nullptr);
+    uintptr_t addr = reinterpret_cast<uintptr_t>(ptr);
+    std::lock_guard<std::mutex> lk(g_alloc_mtx);
+    auto it = g_allocs.lower_bound(addr + 1);
+    if (it != g_allocs.end() && it->second.base == addr) {
+        g_allocs.erase(it);
+    }
+    return 0;
+}
+
+int hipHostMalloc(void** ptr, size_t size, unsigned int flags) {
+    (void)flags;
+    return hipMalloc(ptr, size);
+}
+
+int hipHostFree(void* ptr) {
+    return hipFree(ptr);
+}
+
+int hipMemcpy(void* dst, const void* src, size_t size, int kind) {
+    (void)kind;
+    if (size == 0) return 0;
+    sync_all_if_needed(nullptr);
+    memcpy(dst, src, size);
+    return 0;
+}
+
+int hipMemcpyAsync(void* dst, const void* src, size_t size, int kind, hipStream_t stream) {
+    if (size == 0) return 0;
+    if (kind == 3) {
+        rad_mtl_blit_copy(stream, dst, src, size);
+        return 0;
+    }
+    sync_all_if_needed(stream);
+    memcpy(dst, src, size);
+    return 0;
+}
+
+int hipStreamCreate(hipStream_t* s) {
+    rad_mtl_init();
+    RadMtlStream* st = new RadMtlStream{nil, nil, nil, false, nullptr};
+    *s = reinterpret_cast<hipStream_t>(st);
+    return 0;
+}
+
+int hipStreamSynchronize(hipStream_t s) {
+    rad_mtl_sync(s);
+    return 0;
+}
+
+int hipEventCreateWithFlags(hipEvent_t* ev, unsigned int flags) {
+    (void)flags;
+    *ev = malloc(8);
+    return 0;
+}
+
+int hipEventDestroy(hipEvent_t ev) {
+    free(ev);
+    return 0;
+}
+
+int hipEventRecord(hipEvent_t ev, hipStream_t s) {
+    (void)ev;
+    rad_mtl_sync(s);
+    return 0;
+}
+
+int hipStreamWaitEvent(hipStream_t s, hipEvent_t ev, unsigned int flags) {
+    (void)s; (void)ev; (void)flags;
+    return 0;
+}
+
+int hipMemsetD32Async(void* dst, int value, size_t count, hipStream_t stream) {
+    size_t bytes = count * 4;
+    if (bytes == 0) return 0;
+    if (value == 0) {
+        rad_mtl_blit_zero(stream, dst, bytes);
+        return 0;
+    }
+    sync_all_if_needed(stream);
+    int* p = reinterpret_cast<int*>(dst);
+    for (size_t i = 0; i < count; ++i) p[i] = value;
+    return 0;
+}
+
+int hipStreamBeginCapture(hipStream_t s, int mode) {
+    (void)mode;
+    rad_mtl_init();
+    RadMtlStream* st = get_stream(s);
+    rad_mtl_sync(s);
+    st->capturing = true;
+    st->cap_graph = new RadMtlGraph();
+    return 0;
+}
+
+int hipStreamEndCapture(hipStream_t s, void** g) {
+    RadMtlStream* st = get_stream(s);
+    st->capturing = false;
+    *g = reinterpret_cast<void*>(st->cap_graph);
+    st->cap_graph = nullptr;
+    return 0;
+}
+
+int hipGraphInstantiate(void** exec, void* g, uint64_t flags) {
+    (void)flags;
+    *exec = g;
+    return 0;
+}
+
+int hipGraphLaunch(void* exec, hipStream_t s) {
+    if (!exec) return 0;
+    RadMtlGraph* g = reinterpret_cast<RadMtlGraph*>(exec);
+    RadMtlStream* st = get_stream(s);
+    @autoreleasepool {
+        for (const MtlOp& op : g->ops) {
+            encode_op(st, op);
+        }
+    }
+    return 0;
+}
+
+int hipSetDevice(int d) { (void)d; rad_mtl_init(); return 0; }
+int hipSetDeviceFlags(unsigned int flags) { (void)flags; rad_mtl_init(); return 0; }
+int hipGetDevice(int* d) { *d = 0; return 0; }
+int hipGetDeviceCount(int* count) { rad_mtl_init(); *count = 1; return 0; }
+int hipDeviceCanAccessPeer(int* can, int dev, int peer) { (void)dev; (void)peer; *can = 0; return 0; }
+int hipDeviceEnablePeerAccess(int peer, unsigned int flags) { (void)peer; (void)flags; return 0; }
+int hipMemcpyPeerAsync(void* dst, int dst_dev, const void* src, int src_dev, size_t size, hipStream_t stream) {
+    (void)dst_dev; (void)src_dev;
+    return hipMemcpyAsync(dst, src, size, 3, stream);
+}
+
+int hipMemGetInfo(size_t* free_b, size_t* total_b) {
+    rad_mtl_init();
+    uint64_t tot = (uint64_t)g_dev.recommendedMaxWorkingSetSize;
+    uint64_t cur = (uint64_t)g_dev.currentAllocatedSize;
+    *total_b = (size_t)tot;
+    *free_b = (tot > cur) ? (size_t)(tot - cur) : 0;
+    return 0;
+}
+
+int hipGetLastError(void) {
+    int e = g_last_err;
+    g_last_err = 0;
+    return e;
+}
+
+void* rad_mtl_scratch_arg(size_t bytes) {
+    if (g_arg_scratch_sz < bytes) {
+        if (g_arg_scratch) hipFree(g_arg_scratch);
+        hipMalloc(&g_arg_scratch, bytes);
+        g_arg_scratch_sz = bytes;
+    }
+    return g_arg_scratch;
+}
+
+}

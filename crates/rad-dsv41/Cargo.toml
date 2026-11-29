@@ -19,3 +19,5 @@ tokio = { version = "1", features = ["rt-multi-thread", "macros", "sync", "net"]
 tokio-stream = "0.1"
 futures-util = "0.3"
 tokenizers = { version = "0.21", default-features = false, features = ["fancy-regex"] }
+base64 = "0.22"
+image = { version = "0.25", default-features = false, features = ["png", "jpeg", "webp", "gif", "bmp"] }

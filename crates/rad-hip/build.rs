@@ -1,26 +1,41 @@
 use std::{env, path::{Path, PathBuf}};
 
 fn main() {
-    let rocm = env::var("ROCM_PATH").unwrap_or_else(|_| "/opt/rocm".into());
-    let lib_dir = if Path::new(&format!("{rocm}/lib/libamdhip64.so")).exists()
-        || Path::new(&format!("{rocm}/lib/libhipamd.so")).exists()
-    {
-        format!("{rocm}/lib")
-    } else if Path::new(&format!("{rocm}/core/lib/libamdhip64.so")).exists() {
-        format!("{rocm}/core/lib")
+    let target_os = env::var("CARGO_CFG_TARGET_OS").unwrap_or_default();
+    if target_os == "macos" {
+        let manifest_dir = PathBuf::from(env::var("CARGO_MANIFEST_DIR").unwrap());
+        let metal_dir = manifest_dir.parent().unwrap().parent().unwrap().join("kernels").join("metal");
+        println!("cargo:rustc-link-search=native={}", metal_dir.display());
+        println!("cargo:rustc-link-arg=-Wl,-rpath,{}", metal_dir.display());
+        println!("cargo:rustc-link-lib=dylib=rad_ops");
+        println!("cargo:rustc-link-lib=framework=Metal");
+        println!("cargo:rustc-link-lib=framework=Foundation");
+        println!("cargo:rustc-link-lib=framework=CoreML");
+        println!("cargo:rustc-link-lib=framework=Accelerate");
+        println!("cargo:rustc-link-lib=framework=IOSurface");
+        println!("cargo:rerun-if-changed={}", metal_dir.join("librad_ops.dylib").display());
     } else {
-        format!("{rocm}/lib")
-    };
-    println!("cargo:rustc-link-search=native={lib_dir}");
-    let hip_rt = if Path::new(&format!("{lib_dir}/libhipamd.so")).exists() {
-        "hipamd"
-    } else {
-        "amdhip64"
-    };
-    println!("cargo:rustc-link-lib=dylib={hip_rt}");
-    println!("cargo:rustc-link-lib=dylib=hipblas");
-    println!("cargo:rustc-link-lib=dylib=rocblas");
-    println!("cargo:rerun-if-env-changed=ROCM_PATH");
+        let rocm = env::var("ROCM_PATH").unwrap_or_else(|_| "/opt/rocm".into());
+        let lib_dir = if Path::new(&format!("{rocm}/lib/libamdhip64.so")).exists()
+            || Path::new(&format!("{rocm}/lib/libhipamd.so")).exists()
+        {
+            format!("{rocm}/lib")
+        } else if Path::new(&format!("{rocm}/core/lib/libamdhip64.so")).exists() {
+            format!("{rocm}/core/lib")
+        } else {
+            format!("{rocm}/lib")
+        };
+        println!("cargo:rustc-link-search=native={lib_dir}");
+        let hip_rt = if Path::new(&format!("{lib_dir}/libhipamd.so")).exists() {
+            "hipamd"
+        } else {
+            "amdhip64"
+        };
+        println!("cargo:rustc-link-lib=dylib={hip_rt}");
+        println!("cargo:rustc-link-lib=dylib=hipblas");
+        println!("cargo:rustc-link-lib=dylib=rocblas");
+        println!("cargo:rerun-if-env-changed=ROCM_PATH");
+    }
 
     let out = PathBuf::from(env::var("OUT_DIR").unwrap());
     std::fs::write(

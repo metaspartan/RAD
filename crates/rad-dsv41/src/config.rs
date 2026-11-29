@@ -71,11 +71,49 @@ pub struct TextConfig {
 
 #[allow(dead_code)]
 #[derive(Debug, Clone, Deserialize)]
+pub struct VisionConfig {
+    #[serde(default = "default_vis_layers")]
+    pub num_hidden_layers: usize,
+    #[serde(default = "default_vis_hidden")]
+    pub hidden_size: usize,
+    #[serde(default = "default_vis_heads")]
+    pub num_attention_heads: usize,
+    #[serde(default = "default_vis_inter")]
+    pub intermediate_size: usize,
+    #[serde(default = "default_vis_patch")]
+    pub patch_size: usize,
+    #[serde(default = "default_vis_rope")]
+    pub rope_theta: f32,
+    #[serde(default = "default_vis_ratio")]
+    pub downsample_ratio: usize,
+    #[serde(default = "default_vis_max_tokens")]
+    pub max_image_tokens: usize,
+    #[serde(default = "default_vis_min_pixels")]
+    pub min_pixels: usize,
+}
+
+fn default_vis_layers() -> usize { 32 }
+fn default_vis_hidden() -> usize { 1024 }
+fn default_vis_heads() -> usize { 16 }
+fn default_vis_inter() -> usize { 2816 }
+fn default_vis_patch() -> usize { 14 }
+fn default_vis_rope() -> f32 { 10000.0 }
+fn default_vis_ratio() -> usize { 3 }
+fn default_vis_max_tokens() -> usize { 1024 }
+fn default_vis_min_pixels() -> usize { 295936 }
+fn default_image_token_id() -> i32 { 129264 }
+
+#[allow(dead_code)]
+#[derive(Debug, Clone, Deserialize)]
 pub struct DeepseekV41Config {
     pub bos_token_id: i32,
     pub eos_token_id: i32,
     pub pad_token_id: i32,
+    #[serde(default = "default_image_token_id")]
+    pub image_token_id: i32,
     pub text_config: TextConfig,
+    #[serde(default)]
+    pub vision_config: Option<VisionConfig>,
 }
 
 impl DeepseekV41Config {

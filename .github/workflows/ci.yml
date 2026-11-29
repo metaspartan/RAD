@@ -43,3 +43,16 @@ jobs:
         run: |
           LD_LIBRARY_PATH="$PWD/kernels/rocm:/opt/rocm/lib" ldd target/release/rad
           LD_LIBRARY_PATH="$PWD/kernels/rocm:/opt/rocm/lib" ./target/release/rad --help
+
+  macos-metal-build:
+    runs-on: macos-15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Build Apple Silicon Metal and ANE kernels
+        run: bash kernels/metal/build.sh
+      - name: Build RAD macOS release binary
+        run: cargo build --release --bin rad
+      - name: Smoke test macOS CLI help
+        run: ./target/release/rad --help
