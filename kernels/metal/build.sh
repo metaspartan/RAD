@@ -21,11 +21,17 @@ for f in files:
     parts.append(open(os.path.join(root, f), "r", encoding="utf-8").read())
 combined = "\n".join(parts)
 data = combined.encode("utf-8") + b"\0"
+nax_data = open(os.path.join(root, "ink_nax.metal"), "r", encoding="utf-8").read().encode("utf-8") + b"\0"
 with open(out_h, "w", encoding="utf-8") as fp:
     fp.write("#pragma once\n")
     fp.write("static const char RAD_METAL_ALL_SHADERS[] = {\n")
     for i in range(0, len(data), 24):
         chunk = ",".join(str(b) for b in data[i:i+24])
+        fp.write(chunk + ",\n")
+    fp.write("};\n")
+    fp.write("static const char RAD_METAL_NAX_SHADERS[] = {\n")
+    for i in range(0, len(nax_data), 24):
+        chunk = ",".join(str(b) for b in nax_data[i:i+24])
         fp.write(chunk + ",\n")
     fp.write("};\n")
 PYEOF
@@ -59,6 +65,7 @@ clang++ -std=c++17 -O3 -fobjc-arc -shared "${OBJS[@]}" \
     -framework CoreML \
     -framework Accelerate \
     -framework IOSurface \
+    -framework IOKit \
     -o "${OUT}"
 
 echo "Built ${OUT} (Apple Silicon Metal + ANE)"

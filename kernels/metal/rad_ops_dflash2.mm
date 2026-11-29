@@ -156,6 +156,10 @@ int ink_dflash2_rmsnorm_q8(hipStream_t s, const float* x, const float* w, float*
 int ink_dflash2_qkv_q4(hipStream_t s, const uint8_t* wq, const uint8_t* wk, const uint8_t* wv, const void* xq, float* q, float* k_out, float* v_out, int k_dim, int q_dim, int kv_dim, int b) {
     const void* bufs[7] = {wq, wk, wv, xq, q, k_out, v_out};
     Df2QkvParams p{k_dim, q_dim, kv_dim, b};
+    if (b >= 3 && rad_mtl_has_nax() && (k_dim & 31) == 0 && (q_dim & 31) == 0 && (kv_dim & 31) == 0) {
+        rad_mtl_dispatch(s, "mtl_nax_dflash2_qkv_q4", cdiv(q_dim + 2 * kv_dim, 32), cdiv(b, 16), 1, 64, 1, 1, bufs, 7, &p, sizeof(p));
+        return 0;
+    }
     rad_mtl_dispatch(s, "mtl_dflash2_qkv_q4", cdiv(q_dim + 2 * kv_dim, 32), cdiv(b, 8), 1, 128, 1, 1, bufs, 7, &p, sizeof(p));
     return 0;
 }
@@ -169,6 +173,10 @@ int ink_dflash2_kv_q4(hipStream_t s, const uint8_t* wk, const uint8_t* wv, const
 int ink_dflash2_gu_swiglu_q8(hipStream_t s, const uint8_t* wg, const uint8_t* wu, const void* xq, void* out_q8, int n_ff, int k_dim, int b) {
     const void* bufs[4] = {wg, wu, xq, out_q8};
     Df2GuParams p{n_ff, k_dim, b};
+    if (b >= 3 && rad_mtl_has_nax() && (k_dim & 31) == 0 && (n_ff & 31) == 0) {
+        rad_mtl_dispatch(s, "mtl_nax_dflash2_gu_swiglu_q8", cdiv(n_ff, 32), cdiv(b, 16), 1, 64, 1, 1, bufs, 4, &p, sizeof(p));
+        return 0;
+    }
     rad_mtl_dispatch(s, "mtl_dflash2_gu_swiglu_q8", cdiv(n_ff, 32), cdiv(b, 8), 1, 128, 1, 1, bufs, 4, &p, sizeof(p));
     return 0;
 }
@@ -176,6 +184,10 @@ int ink_dflash2_gu_swiglu_q8(hipStream_t s, const uint8_t* wg, const uint8_t* wu
 int ink_dflash2_proj_conv_add_q4(hipStream_t s, const uint8_t* w, const void* xq, const float* dynamic, const float* base_kernel, float* x_inout, int n_embd, int k_dim, int group_size, int side, int b) {
     const void* bufs[5] = {w, xq, dynamic, base_kernel, x_inout};
     Df2ProjConvAddParams p{n_embd, k_dim, group_size, side, b};
+    if (b >= 3 && rad_mtl_has_nax() && (k_dim & 31) == 0 && (n_embd & 31) == 0) {
+        rad_mtl_dispatch(s, "mtl_nax_dflash2_proj_conv_add_q4", cdiv(n_embd, 32), cdiv(b, 8), 1, 64, 1, 1, bufs, 5, &p, sizeof(p));
+        return 0;
+    }
     rad_mtl_dispatch(s, "mtl_dflash2_proj_conv_add_q4", cdiv(n_embd, 32), cdiv(b, 8), 1, 128, 1, 1, bufs, 5, &p, sizeof(p));
     return 0;
 }
@@ -256,6 +268,10 @@ int ink_gemm_f16_bias(hipStream_t s, const uint16_t* w, const float* bias, const
     }
     const void* bufs[4] = {w, bias, x, y};
     VisGemmParams p{n, k, b, bias != nullptr ? 1 : 0};
+    if (b >= 16 && rad_mtl_has_nax() && (k & 15) == 0) {
+        rad_mtl_dispatch(s, "mtl_nax_gemm_f16_bias", cdiv(n, 64), cdiv(b, 32), 1, 128, 1, 1, bufs, 4, &p, sizeof(p));
+        return 0;
+    }
     rad_mtl_dispatch(s, "mtl_gemm_f16_bias", cdiv(n, 32), cdiv(b, 32), 1, 128, 1, 1, bufs, 4, &p, sizeof(p));
     return 0;
 }

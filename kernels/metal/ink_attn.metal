@@ -420,6 +420,209 @@ kernel void mtl_attn_uni(
     }
 }
 
+kernel void mtl_attn_prefill4(
+    const device float* Q [[buffer(0)]],
+    const device float* R [[buffer(1)]],
+    const device float* sinks [[buffer(2)]],
+    const device float* rel_bias [[buffer(3)]],
+    const device uchar* k_cache [[buffer(4)]],
+    const device uchar* v_cache [[buffer(5)]],
+    const device half* k_scale [[buffer(6)]],
+    const device half* v_scale [[buffer(7)]],
+    const device float* gate [[buffer(8)]],
+    const device int* d_pos0 [[buffer(9)]],
+    const device int* d_seq_ids [[buffer(10)]],
+    device uchar* out_buf [[buffer(11)]],
+    constant AttnUniParams& p [[buffer(12)]],
+    uint2 tgid [[threadgroup_position_in_grid]],
+    uint tid [[thread_index_in_threadgroup]]
+) {
+    int h = int(tgid.x);
+    int bt0 = int(tgid.y) * 4;
+    if (h >= p.n_head || bt0 >= p.B) return;
+    int nt = min(4, p.B - bt0);
+    int kv_h = h / (p.n_head / p.n_head_kv);
+    uint wid = tid >> 5;
+    uint lane = tid & 31u;
+    int q_dim = p.n_head * p.dh;
+    int r_dim = p.n_head * p.d_rel;
+    float q_scale = rsqrt(float(p.dh));
+
+    int pos0 = *d_pos0;
+    int p0 = pos0 + bt0;
+    int p_last = pos0 + bt0 + nt - 1;
+    int t_start = p.is_swa ? max(0, p0 - p.swa_window + 1) : 0;
+    int t_end = p_last + 1;
+    ulong head_slot_base = ulong(kv_h) * ulong(p.max_ctx);
+
+    int bt1 = bt0 + min(1, nt - 1);
+    int bt2 = bt0 + min(2, nt - 1);
+    int bt3 = bt0 + min(3, nt - 1);
+    float4 qv0 = reinterpret_cast<const device float4*>(Q + ulong(bt0) * ulong(q_dim) + ulong(h) * 128ul)[lane] * q_scale;
+    float4 qv1 = reinterpret_cast<const device float4*>(Q + ulong(bt1) * ulong(q_dim) + ulong(h) * 128ul)[lane] * q_scale;
+    float4 qv2 = reinterpret_cast<const device float4*>(Q + ulong(bt2) * ulong(q_dim) + ulong(h) * 128ul)[lane] * q_scale;
+    float4 qv3 = reinterpret_cast<const device float4*>(Q + ulong(bt3) * ulong(q_dim) + ulong(h) * 128ul)[lane] * q_scale;
+
+    float rr0 = (int(lane) < p.d_rel) ? R[ulong(bt0) * ulong(r_dim) + ulong(h) * ulong(p.d_rel) + ulong(lane)] : 0.0f;
+    float rr1 = (int(lane) < p.d_rel) ? R[ulong(bt1) * ulong(r_dim) + ulong(h) * ulong(p.d_rel) + ulong(lane)] : 0.0f;
+    float rr2 = (int(lane) < p.d_rel) ? R[ulong(bt2) * ulong(r_dim) + ulong(h) * ulong(p.d_rel) + ulong(lane)] : 0.0f;
+    float rr3 = (int(lane) < p.d_rel) ? R[ulong(bt3) * ulong(r_dim) + ulong(h) * ulong(p.d_rel) + ulong(lane)] : 0.0f;
+
+    float sk0 = sinks[ulong(bt0) * ulong(p.n_head) + ulong(h)];
+    float sk1 = sinks[ulong(bt1) * ulong(p.n_head) + ulong(h)];
+    float sk2 = sinks[ulong(bt2) * ulong(p.n_head) + ulong(h)];
+    float sk3 = sinks[ulong(bt3) * ulong(p.n_head) + ulong(h)];
+
+    float m0 = (wid == 0) ? 0.0f : -1e30f, l0 = (wid == 0) ? 1.0f : 0.0f;
+    float m1 = (wid == 0) ? 0.0f : -1e30f, l1 = (wid == 0) ? 1.0f : 0.0f;
+    float m2 = (wid == 0) ? 0.0f : -1e30f, l2 = (wid == 0) ? 1.0f : 0.0f;
+    float m3 = (wid == 0) ? 0.0f : -1e30f, l3 = (wid == 0) ? 1.0f : 0.0f;
+    float4 o0(0.0f), o1(0.0f), o2(0.0f), o3(0.0f);
+
+    if (p.is_q8kv) {
+        const device char4* kc4 = reinterpret_cast<const device char4*>(k_cache) + head_slot_base * 32ul;
+        const device char4* vc4 = reinterpret_cast<const device char4*>(v_cache) + head_slot_base * 32ul;
+        const device half* ks_base = k_scale + head_slot_base;
+        const device half* vs_base = v_scale + head_slot_base;
+        for (int t = t_start + int(wid); t < t_end; t += 4) {
+            int kv_slot = p.is_swa ? (t % p.max_ctx) : t;
+            float ks = float(ks_base[kv_slot]);
+            float vs = float(vs_base[kv_slot]);
+            float4 kv = float4(kc4[ulong(kv_slot) * 32ul + ulong(lane)]) * ks;
+            float4 vv = float4(vc4[ulong(kv_slot) * 32ul + ulong(lane)]) * vs;
+
+            int d0 = p0 - t;
+            if (d0 >= 0 && (!p.is_swa || d0 < p.swa_window)) {
+                float rp = (d0 < p.rel_extent && int(lane) < p.d_rel) ? (rel_bias[ulong(d0) * ulong(p.d_rel) + ulong(lane)] * rr0) : 0.0f;
+                float s = simd_sum(dot(qv0, kv) + rp) - sk0;
+                float mn = fmax(m0, s); float a = exp(m0 - mn); float pr = exp(s - mn);
+                l0 = l0 * a + pr; m0 = mn; o0 = fma(pr, vv, o0 * a);
+            }
+            if (nt > 1) {
+                int d1 = p0 + 1 - t;
+                if (d1 >= 0 && (!p.is_swa || d1 < p.swa_window)) {
+                    float rp = (d1 < p.rel_extent && int(lane) < p.d_rel) ? (rel_bias[ulong(d1) * ulong(p.d_rel) + ulong(lane)] * rr1) : 0.0f;
+                    float s = simd_sum(dot(qv1, kv) + rp) - sk1;
+                    float mn = fmax(m1, s); float a = exp(m1 - mn); float pr = exp(s - mn);
+                    l1 = l1 * a + pr; m1 = mn; o1 = fma(pr, vv, o1 * a);
+                }
+            }
+            if (nt > 2) {
+                int d2 = p0 + 2 - t;
+                if (d2 >= 0 && (!p.is_swa || d2 < p.swa_window)) {
+                    float rp = (d2 < p.rel_extent && int(lane) < p.d_rel) ? (rel_bias[ulong(d2) * ulong(p.d_rel) + ulong(lane)] * rr2) : 0.0f;
+                    float s = simd_sum(dot(qv2, kv) + rp) - sk2;
+                    float mn = fmax(m2, s); float a = exp(m2 - mn); float pr = exp(s - mn);
+                    l2 = l2 * a + pr; m2 = mn; o2 = fma(pr, vv, o2 * a);
+                }
+            }
+            if (nt > 3) {
+                int d3 = p0 + 3 - t;
+                if (d3 >= 0 && (!p.is_swa || d3 < p.swa_window)) {
+                    float rp = (d3 < p.rel_extent && int(lane) < p.d_rel) ? (rel_bias[ulong(d3) * ulong(p.d_rel) + ulong(lane)] * rr3) : 0.0f;
+                    float s = simd_sum(dot(qv3, kv) + rp) - sk3;
+                    float mn = fmax(m3, s); float a = exp(m3 - mn); float pr = exp(s - mn);
+                    l3 = l3 * a + pr; m3 = mn; o3 = fma(pr, vv, o3 * a);
+                }
+            }
+        }
+    } else {
+        const device half4* kc4 = reinterpret_cast<const device half4*>(k_cache) + head_slot_base * 32ul;
+        const device half4* vc4 = reinterpret_cast<const device half4*>(v_cache) + head_slot_base * 32ul;
+        for (int t = t_start + int(wid); t < t_end; t += 4) {
+            int kv_slot = p.is_swa ? (t % p.max_ctx) : t;
+            float4 kv = float4(kc4[ulong(kv_slot) * 32ul + ulong(lane)]);
+            float4 vv = float4(vc4[ulong(kv_slot) * 32ul + ulong(lane)]);
+
+            int d0 = p0 - t;
+            if (d0 >= 0 && (!p.is_swa || d0 < p.swa_window)) {
+                float rp = (d0 < p.rel_extent && int(lane) < p.d_rel) ? (rel_bias[ulong(d0) * ulong(p.d_rel) + ulong(lane)] * rr0) : 0.0f;
+                float s = simd_sum(dot(qv0, kv) + rp) - sk0;
+                float mn = fmax(m0, s); float a = exp(m0 - mn); float pr = exp(s - mn);
+                l0 = l0 * a + pr; m0 = mn; o0 = fma(pr, vv, o0 * a);
+            }
+            if (nt > 1) {
+                int d1 = p0 + 1 - t;
+                if (d1 >= 0 && (!p.is_swa || d1 < p.swa_window)) {
+                    float rp = (d1 < p.rel_extent && int(lane) < p.d_rel) ? (rel_bias[ulong(d1) * ulong(p.d_rel) + ulong(lane)] * rr1) : 0.0f;
+                    float s = simd_sum(dot(qv1, kv) + rp) - sk1;
+                    float mn = fmax(m1, s); float a = exp(m1 - mn); float pr = exp(s - mn);
+                    l1 = l1 * a + pr; m1 = mn; o1 = fma(pr, vv, o1 * a);
+                }
+            }
+            if (nt > 2) {
+                int d2 = p0 + 2 - t;
+                if (d2 >= 0 && (!p.is_swa || d2 < p.swa_window)) {
+                    float rp = (d2 < p.rel_extent && int(lane) < p.d_rel) ? (rel_bias[ulong(d2) * ulong(p.d_rel) + ulong(lane)] * rr2) : 0.0f;
+                    float s = simd_sum(dot(qv2, kv) + rp) - sk2;
+                    float mn = fmax(m2, s); float a = exp(m2 - mn); float pr = exp(s - mn);
+                    l2 = l2 * a + pr; m2 = mn; o2 = fma(pr, vv, o2 * a);
+                }
+            }
+            if (nt > 3) {
+                int d3 = p0 + 3 - t;
+                if (d3 >= 0 && (!p.is_swa || d3 < p.swa_window)) {
+                    float rp = (d3 < p.rel_extent && int(lane) < p.d_rel) ? (rel_bias[ulong(d3) * ulong(p.d_rel) + ulong(lane)] * rr3) : 0.0f;
+                    float s = simd_sum(dot(qv3, kv) + rp) - sk3;
+                    float mn = fmax(m3, s); float a = exp(m3 - mn); float pr = exp(s - mn);
+                    l3 = l3 * a + pr; m3 = mn; o3 = fma(pr, vv, o3 * a);
+                }
+            }
+        }
+    }
+
+    threadgroup float sm_m[4][4];
+    threadgroup float sm_l[4][4];
+    threadgroup float sm_o[4][4][128];
+    if (lane == 0) {
+        sm_m[0][wid] = m0; sm_l[0][wid] = l0;
+        sm_m[1][wid] = m1; sm_l[1][wid] = l1;
+        sm_m[2][wid] = m2; sm_l[2][wid] = l2;
+        sm_m[3][wid] = m3; sm_l[3][wid] = l3;
+    }
+    reinterpret_cast<threadgroup float4*>(sm_o[0][wid])[lane] = o0;
+    reinterpret_cast<threadgroup float4*>(sm_o[1][wid])[lane] = o1;
+    reinterpret_cast<threadgroup float4*>(sm_o[2][wid])[lane] = o2;
+    reinterpret_cast<threadgroup float4*>(sm_o[3][wid])[lane] = o3;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    int q_idx = int(wid);
+    if (q_idx < nt) {
+        int bt = bt0 + q_idx;
+        int d0 = int(lane), d1 = int(lane) + 32, d2 = int(lane) + 64, d3 = int(lane) + 96;
+        float gm = fmax(fmax(sm_m[q_idx][0], sm_m[q_idx][1]), fmax(sm_m[q_idx][2], sm_m[q_idx][3]));
+        float gl = 0.0f, go0 = 0.0f, go1 = 0.0f, go2 = 0.0f, go3 = 0.0f;
+        for (int w = 0; w < 4; ++w) {
+            float sc = exp(sm_m[q_idx][w] - gm);
+            gl += sm_l[q_idx][w] * sc;
+            go0 = fma(sm_o[q_idx][w][d0], sc, go0);
+            go1 = fma(sm_o[q_idx][w][d1], sc, go1);
+            go2 = fma(sm_o[q_idx][w][d2], sc, go2);
+            go3 = fma(sm_o[q_idx][w][d3], sc, go3);
+        }
+        float inv_l = 1.0f / gl;
+        float r0 = go0 * inv_l, r1 = go1 * inv_l, r2 = go2 * inv_l, r3 = go3 * inv_l;
+        if (p.has_gate) {
+            const device float* gh = gate + ulong(bt) * ulong(q_dim) + ulong(h) * 128ul;
+            r0 /= (1.0f + exp(-gh[d0]));
+            r1 /= (1.0f + exp(-gh[d1]));
+            r2 /= (1.0f + exp(-gh[d2]));
+            r3 /= (1.0f + exp(-gh[d3]));
+        }
+        if (p.out_q8) {
+            int nblk = q_dim >> 5;
+            device q8_1_blk* dst = reinterpret_cast<device q8_1_blk*>(out_buf) + ulong(bt) * ulong(nblk) + ulong(h) * 4ul;
+            store_q8_1_from_simd(r0, lane, dst + 0);
+            store_q8_1_from_simd(r1, lane, dst + 1);
+            store_q8_1_from_simd(r2, lane, dst + 2);
+            store_q8_1_from_simd(r3, lane, dst + 3);
+        } else {
+            device float* oh = reinterpret_cast<device float*>(out_buf) + ulong(bt) * ulong(q_dim) + ulong(h) * 128ul;
+            oh[d0] = r0; oh[d1] = r1; oh[d2] = r2; oh[d3] = r3;
+        }
+    }
+}
+
 kernel void mtl_attn_gate_mul(
     const device float* attn_out [[buffer(0)]],
     const device float* gate [[buffer(1)]],

@@ -79,26 +79,35 @@ kernel void mtl_layernorm_f32(
     if (r >= p.rows) return;
     const device float* xr = X + ulong(r) * ulong(p.N);
     device float* yr = Y + ulong(r) * ulong(p.N);
-    float s = 0.0f, sq = 0.0f;
+    float s = 0.0f;
     for (int i = int(tid); i < p.N; i += 256) {
-        float v = xr[i];
-        s += v;
-        sq = fma(v, v, sq);
+        s += xr[i];
     }
     s = simd_sum(s);
-    sq = simd_sum(sq);
     threadgroup float rs[8], rsq[8];
     uint wid = tid >> 5;
-    if ((tid & 31u) == 0u) { rs[wid] = s; rsq[wid] = sq; }
+    if ((tid & 31u) == 0u) rs[wid] = s;
     threadgroup_barrier(mem_flags::mem_threadgroup);
     threadgroup float mean_s, inv_s;
     if (tid == 0) {
-        float ts = 0.0f, tsq = 0.0f;
-        for (int i = 0; i < 8; ++i) { ts += rs[i]; tsq += rsq[i]; }
-        float mean = ts / float(p.N);
-        float var = fmax(0.0f, tsq / float(p.N) - mean * mean);
-        mean_s = mean;
-        inv_s = rsqrt(var + p.eps);
+        float ts = 0.0f;
+        for (int i = 0; i < 8; ++i) ts += rs[i];
+        mean_s = ts / float(p.N);
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    float sq = 0.0f;
+    float mn = mean_s;
+    for (int i = int(tid); i < p.N; i += 256) {
+        float d = xr[i] - mn;
+        sq = fma(d, d, sq);
+    }
+    sq = simd_sum(sq);
+    if ((tid & 31u) == 0u) rsq[wid] = sq;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (tid == 0) {
+        float tsq = 0.0f;
+        for (int i = 0; i < 8; ++i) tsq += rsq[i];
+        inv_s = rsqrt(tsq / float(p.N) + p.eps);
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
     for (int i = int(tid); i < p.N; i += 256) {
@@ -148,6 +157,25 @@ kernel void mtl_ls_res_add_f32(
 
 struct VisAttnParams { int seq_len; int n_head; int dh; };
 
+inline void mtl_vit_rope_angles(int tok, int gs, int dim_in_half, int half_dim, thread float& c_col, thread float& s_col, thread float& c_row, thread float& s_row) {
+    if (tok <= 0 || gs <= 0) {
+        c_col = 1.0f; s_col = 0.0f;
+        c_row = 1.0f; s_row = 0.0f;
+        return;
+    }
+    int p_idx = tok - 1;
+    int row = (p_idx / gs) + 1;
+    int col = (p_idx % gs) + 1;
+    int pair = dim_in_half >> 1;
+    float inv_freq = precise::pow(10000.0f, -float(2 * pair) / float(half_dim));
+    float ac = float(col) * inv_freq;
+    float ar = float(row) * inv_freq;
+    c_col = precise::cos(ac);
+    s_col = precise::sin(ac);
+    c_row = precise::cos(ar);
+    s_row = precise::sin(ar);
+}
+
 kernel void mtl_vit_attn_f32(
     const device float* Q [[buffer(0)]],
     const device float* K [[buffer(1)]],
@@ -162,13 +190,19 @@ kernel void mtl_vit_attn_f32(
     uint lane = tid & 31u;
     int tq = int(tgid.y) * 4 + int(warp);
     int dim = p.n_head * p.dh;
+    int half_dim = p.dh >> 1;
+    int gs = int(rint(sqrt(float(max(p.seq_len - 1, 0)))));
     float scale = rsqrt(float(p.dh));
+    float sign = (lane & 1u) ? 1.0f : -1.0f;
 
     float q0 = 0.0f, q1 = 0.0f;
     if (tq < p.seq_len) {
         const device float* qp = Q + ulong(tq) * ulong(dim) + ulong(h) * ulong(p.dh);
-        q0 = qp[lane] * scale;
-        q1 = qp[lane + 32] * scale;
+        float cc, sc, cr, sr;
+        mtl_vit_rope_angles(tq, gs, int(lane), half_dim, cc, sc, cr, sr);
+        uint pl = lane ^ 1u;
+        q0 = (qp[lane] * cc + sign * qp[pl] * sc) * scale;
+        q1 = (qp[lane + 32] * cr + sign * qp[pl + 32] * sr) * scale;
     }
 
     threadgroup float s_k[32][64];
@@ -179,11 +213,20 @@ kernel void mtl_vit_attn_f32(
 
     for (int base = 0; base < p.seq_len; base += 32) {
         int tile = min(32, p.seq_len - base);
-        for (int idx = int(tid); idx < tile * 64; idx += 128) {
-            int r = idx >> 6;
-            int c = idx & 63;
-            s_k[r][c] = K[ulong(base + r) * ulong(dim) + ulong(h) * 64ul + ulong(c)];
-            s_v[r][c] = V[ulong(base + r) * ulong(dim) + ulong(h) * 64ul + ulong(c)];
+        for (int idx = int(tid); idx < tile * 32; idx += 128) {
+            int r = idx >> 5;
+            int d = idx & 31;
+            int pd = d ^ 1;
+            float sgn = (d & 1) ? 1.0f : -1.0f;
+            int tk = base + r;
+            const device float* kp = K + ulong(tk) * ulong(dim) + ulong(h) * 64ul;
+            const device float* vp = V + ulong(tk) * ulong(dim) + ulong(h) * 64ul;
+            float cc, sc, cr, sr;
+            mtl_vit_rope_angles(tk, gs, d, half_dim, cc, sc, cr, sr);
+            s_k[r][d] = kp[d] * cc + sgn * kp[pd] * sc;
+            s_k[r][d + 32] = kp[d + 32] * cr + sgn * kp[pd + 32] * sr;
+            s_v[r][d] = vp[d];
+            s_v[r][d + 32] = vp[d + 32];
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
         if (tq < p.seq_len) {

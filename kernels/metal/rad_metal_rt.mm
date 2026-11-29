@@ -3,6 +3,7 @@
 #import "rad_ane.h"
 #import <Metal/Metal.h>
 #import <Foundation/Foundation.h>
+#include <IOKit/IOKitLib.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -53,7 +54,12 @@ struct RadMtlStream {
 static id<MTLDevice> g_dev = nil;
 static id<MTLCommandQueue> g_queue = nil;
 static id<MTLLibrary> g_lib = nil;
+static id<MTLLibrary> g_nax_lib = nil;
 static id<MTLBuffer> g_dummy_buf = nil;
+static int g_apple_family = 0;
+static int g_gpu_cores = 0;
+static int g_has_metal4 = 0;
+static int g_has_nax = 0;
 static RadMtlStream g_default_stream = {nil, nil, nil, false, nullptr};
 static std::mutex g_alloc_mtx;
 static std::map<uintptr_t, BufEntry> g_allocs;
@@ -89,6 +95,39 @@ static inline RadMtlStream* get_stream(hipStream_t s) {
     return s ? reinterpret_cast<RadMtlStream*>(s) : &g_default_stream;
 }
 
+static int probe_gpu_cores(uint64_t reg_id) {
+    int cores = 0;
+    auto read_prop = [&](io_registry_entry_t e) {
+        if (!e) return false;
+        CFTypeRef val = IORegistryEntryCreateCFProperty(e, CFSTR("gpu-core-count"), kCFAllocatorDefault, 0);
+        if (val) {
+            int64_t n = 0;
+            if (CFGetTypeID(val) == CFNumberGetTypeID() &&
+                CFNumberGetValue((CFNumberRef)val, kCFNumberSInt64Type, &n) && n > 0 && n <= 4096) {
+                cores = (int)n;
+            }
+            CFRelease(val);
+        }
+        return cores > 0;
+    };
+    io_registry_entry_t entry = IOServiceGetMatchingService(kIOMainPortDefault, IORegistryEntryIDMatching(reg_id));
+    for (int d = 0; entry && d < 4 && !read_prop(entry); ++d) {
+        io_registry_entry_t parent = MACH_PORT_NULL;
+        if (IORegistryEntryGetParentEntry(entry, kIOServicePlane, &parent) != KERN_SUCCESS) parent = MACH_PORT_NULL;
+        IOObjectRelease(entry);
+        entry = parent;
+    }
+    if (entry) IOObjectRelease(entry);
+    if (!cores) {
+        io_registry_entry_t acc = IOServiceGetMatchingService(kIOMainPortDefault, IOServiceMatching("IOAccelerator"));
+        if (acc) {
+            read_prop(acc);
+            IOObjectRelease(acc);
+        }
+    }
+    return cores;
+}
+
 static void init_impl() {
     const char* pe = getenv("RAD_MTL_PROFILE");
     g_profile = (pe && strcmp(pe, "1") == 0) ? 1 : 0;
@@ -102,6 +141,14 @@ static void init_impl() {
         g_queue = [g_dev newCommandQueue];
         g_dummy_buf = [g_dev newBufferWithLength:256 options:MTLResourceStorageModeShared];
         memset(g_dummy_buf.contents, 0, 256);
+
+        int fam = 0;
+        for (int next = 7; next <= 16; ++next) {
+            if ([g_dev supportsFamily:(MTLGPUFamily)(1000 + next)]) fam = next;
+            else break;
+        }
+        g_apple_family = fam;
+        g_gpu_cores = probe_gpu_cores(g_dev.registryID);
 
         MTLCompileOptions* opts = [[MTLCompileOptions alloc] init];
         if (@available(macOS 15.0, *)) {
@@ -118,14 +165,49 @@ static void init_impl() {
                     err ? err.localizedDescription.UTF8String : "unknown");
             abort();
         }
-        printf("[rad-metal] device=%s unified=%d maxWorkingSet=%.1fGB ane=%d\n",
+
+        NSOperatingSystemVersion os_ver = NSProcessInfo.processInfo.operatingSystemVersion;
+        const char* nax_env = getenv("RAD_NAX");
+        bool nax_disabled = (nax_env && strcmp(nax_env, "0") == 0);
+        bool nax_forced = (nax_env && strcmp(nax_env, "force") == 0);
+        if (os_ver.majorVersion >= 26 && !nax_disabled) {
+            MTLCompileOptions* opts4 = [[MTLCompileOptions alloc] init];
+            if (@available(macOS 15.0, *)) {
+                opts4.mathMode = MTLMathModeSafe;
+            }
+            NSUInteger lang4 = (4u << 16) + 0u;
+            opts4.languageVersion = (MTLLanguageVersion)lang4;
+            NSString* nax_src = [NSString stringWithUTF8String:RAD_METAL_NAX_SHADERS];
+            NSError* nax_err = nil;
+            g_nax_lib = [g_dev newLibraryWithSource:nax_src options:opts4 error:&nax_err];
+            if (g_nax_lib) {
+                g_has_metal4 = 1;
+                if (g_apple_family >= 10 || nax_forced) {
+                    g_has_nax = 1;
+                }
+            } else if (nax_err) {
+                fprintf(stderr, "[rad-metal] Metal 4 NAX shaders skipped: %s\n",
+                        nax_err.localizedDescription.UTF8String);
+            }
+        }
+
+        printf("[rad-metal] device=%s family=Apple%d cores=%d unified=%d maxWorkingSet=%.1fGB metal4=%d nax=%d ane=%d\n",
                g_dev.name.UTF8String,
+               g_apple_family,
+               g_gpu_cores,
                (int)g_dev.hasUnifiedMemory,
                (double)g_dev.recommendedMaxWorkingSetSize / 1e9,
+               g_has_metal4,
+               g_has_nax,
                rad_ane_enabled());
         fflush(stdout);
     }
 }
+
+int rad_mtl_has_metal4(void) { rad_mtl_init(); return g_has_metal4; }
+int rad_mtl_has_nax(void) { rad_mtl_init(); return g_has_nax; }
+int rad_mtl_apple_family(void) { rad_mtl_init(); return g_apple_family; }
+int rad_mtl_gpu_cores(void) { rad_mtl_init(); return g_gpu_cores; }
 
 void rad_mtl_init(void) {
     std::call_once(g_init_once, init_impl);
@@ -141,6 +223,9 @@ static id<MTLComputePipelineState> get_pso(const char* name) {
     @autoreleasepool {
         NSString* ns = [NSString stringWithUTF8String:name];
         id<MTLFunction> fn = [g_lib newFunctionWithName:ns];
+        if (!fn && g_nax_lib) {
+            fn = [g_nax_lib newFunctionWithName:ns];
+        }
         if (!fn) {
             fprintf(stderr, "[rad-metal] FATAL: missing kernel function %s\n", name);
             abort();

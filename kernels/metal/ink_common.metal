@@ -781,6 +781,124 @@ kernel void mtl_loop_ctrl_down_3(
     }
 }
 
+kernel void mtl_loop_ctrl_down_batch(
+    const device float* cur [[buffer(0)]],
+    const device float* msg [[buffer(1)]],
+    const device float* w_down [[buffer(2)]],
+    device float* h_out [[buffer(3)]],
+    constant LoopCtrlParams& p [[buffer(4)]],
+    uint tgid [[threadgroup_position_in_grid]],
+    uint tid [[thread_index_in_threadgroup]]
+) {
+    int t = int(tgid);
+    if (t >= p.B) return;
+    int n4 = p.n_embd >> 2;
+    const device float4* cur4 = reinterpret_cast<const device float4*>(cur + ulong(t) * ulong(p.n_embd));
+    const device float4* msg4 = reinterpret_cast<const device float4*>(msg + ulong(t) * ulong(p.n_embd));
+    threadgroup float red_c[8];
+    threadgroup float red_m[8];
+    alignas(16) threadgroup float4 x4[1152];
+    threadgroup float rc_s, rm_s;
+    uint wid = tid >> 5;
+    uint lane = tid & 31u;
+    float sc = 0.0f, sm = 0.0f;
+    for (int j = int(tid); j < n4; j += 256) {
+        float4 vc = cur4[j], vm = msg4[j];
+        sc += dot(vc, vc);
+        sm += dot(vm, vm);
+    }
+    sc = simd_sum(sc);
+    sm = simd_sum(sm);
+    if (lane == 0u) { red_c[wid] = sc; red_m[wid] = sm; }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (tid == 0u) {
+        float tc = 0.0f, tm = 0.0f;
+        for (int i = 0; i < 8; ++i) { tc += red_c[i]; tm += red_m[i]; }
+        rc_s = rsqrt(tc / float(p.n_embd) + 1e-6f);
+        rm_s = rsqrt(tm / float(p.n_embd) + 1e-6f);
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    float rc = rc_s, rm = rm_s;
+    for (int j = int(tid); j < n4; j += 256) {
+        x4[j] = cur4[j] * rc;
+        x4[n4 + j] = msg4[j] * rm;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    int k4 = n4 * 2;
+    for (int r = int(wid); r < p.rank; r += 8) {
+        const device float4* wr = reinterpret_cast<const device float4*>(w_down + ulong(r) * ulong(2 * p.n_embd));
+        float acc = 0.0f;
+        for (int j = int(lane); j < k4; j += 32) {
+            acc += dot(wr[j], x4[j]);
+        }
+        acc = simd_sum(acc);
+        if (lane == 0u) h_out[ulong(t) * ulong(p.rank) + ulong(r)] = acc;
+    }
+}
+
+kernel void mtl_loop_ctrl_down_3_batch(
+    const device float* cur0 [[buffer(0)]],
+    const device float* cur1 [[buffer(1)]],
+    const device float* cur2 [[buffer(2)]],
+    const device float* msgs [[buffer(3)]],
+    const device float* wd0 [[buffer(4)]],
+    const device float* wd1 [[buffer(5)]],
+    const device float* wd2 [[buffer(6)]],
+    device float* h_out [[buffer(7)]],
+    constant LoopCtrlParams& p [[buffer(8)]],
+    uint2 tgid [[threadgroup_position_in_grid]],
+    uint tid [[thread_index_in_threadgroup]]
+) {
+    int t = int(tgid.x);
+    int q = int(tgid.y);
+    if (t >= p.B || q >= 3) return;
+    const device float* cur = (q == 0) ? cur0 : ((q == 1) ? cur1 : cur2);
+    const device float* msg = msgs + ulong(q) * ulong(p.max_B) * ulong(p.n_embd);
+    const device float* wd = (q == 0) ? wd0 : ((q == 1) ? wd1 : wd2);
+    int n4 = p.n_embd >> 2;
+    const device float4* cur4 = reinterpret_cast<const device float4*>(cur + ulong(t) * ulong(p.n_embd));
+    const device float4* msg4 = reinterpret_cast<const device float4*>(msg + ulong(t) * ulong(p.n_embd));
+    threadgroup float red_c[8];
+    threadgroup float red_m[8];
+    alignas(16) threadgroup float4 x4[1152];
+    threadgroup float rc_s, rm_s;
+    uint wid = tid >> 5;
+    uint lane = tid & 31u;
+    float sc = 0.0f, sm = 0.0f;
+    for (int j = int(tid); j < n4; j += 256) {
+        float4 vc = cur4[j], vm = msg4[j];
+        sc += dot(vc, vc);
+        sm += dot(vm, vm);
+    }
+    sc = simd_sum(sc);
+    sm = simd_sum(sm);
+    if (lane == 0u) { red_c[wid] = sc; red_m[wid] = sm; }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (tid == 0u) {
+        float tc = 0.0f, tm = 0.0f;
+        for (int i = 0; i < 8; ++i) { tc += red_c[i]; tm += red_m[i]; }
+        rc_s = rsqrt(tc / float(p.n_embd) + 1e-6f);
+        rm_s = rsqrt(tm / float(p.n_embd) + 1e-6f);
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    float rc = rc_s, rm = rm_s;
+    for (int j = int(tid); j < n4; j += 256) {
+        x4[j] = cur4[j] * rc;
+        x4[n4 + j] = msg4[j] * rm;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    int k4 = n4 * 2;
+    for (int r = int(wid); r < p.rank; r += 8) {
+        const device float4* wr = reinterpret_cast<const device float4*>(wd + ulong(r) * ulong(2 * p.n_embd));
+        float acc = 0.0f;
+        for (int j = int(lane); j < k4; j += 32) {
+            acc += dot(wr[j], x4[j]);
+        }
+        acc = simd_sum(acc);
+        if (lane == 0u) h_out[(ulong(q) * ulong(p.B) + ulong(t)) * ulong(p.rank) + ulong(r)] = acc;
+    }
+}
+
 kernel void mtl_loop_ctrl_up_3(
     const device float* cur0 [[buffer(0)]],
     const device float* cur1 [[buffer(1)]],

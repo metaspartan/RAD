@@ -40,6 +40,10 @@ void rad_mtl_dispatch_tgmem(
 void rad_mtl_blit_copy(hipStream_t stream, void* dst, const void* src, size_t bytes);
 void rad_mtl_blit_zero(hipStream_t stream, void* dst, size_t bytes);
 void* rad_mtl_scratch_arg(size_t bytes);
+int rad_mtl_has_metal4(void);
+int rad_mtl_has_nax(void);
+int rad_mtl_apple_family(void);
+int rad_mtl_gpu_cores(void);
 
 #ifdef __cplusplus
 }

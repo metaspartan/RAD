@@ -60,7 +60,20 @@ extern "C" __global__ void layernorm_f32_k(const float* __restrict__ X,
         __syncthreads();
     }
     float mean = sm_sum[0] / (float)N;
-    float var = fmaxf(0.0f, sm_sq[0] / (float)N - mean * mean);
+    float s_var = 0.0f;
+    for (int i = tid; i < N; i += 256) {
+        float d = xr[i] - mean;
+        s_var += d * d;
+    }
+    sm_sq[tid] = s_var;
+    __syncthreads();
+    for (int st = 128; st > 0; st >>= 1) {
+        if (tid < st) {
+            sm_sq[tid] += sm_sq[tid + st];
+        }
+        __syncthreads();
+    }
+    float var = sm_sq[0] / (float)N;
     float inv = rsqrtf(var + eps);
     for (int i = tid; i < N; i += 256) {
         float v = (xr[i] - mean) * inv * W[i];
@@ -89,44 +102,97 @@ extern "C" __global__ void ls_res_add_f32_k(float* __restrict__ X,
     }
 }
 
+__device__ __forceinline__ void vit_rope_angles(int tok, int gs, int dim_in_half, int half_dim, float& c_col, float& s_col, float& c_row, float& s_row) {
+    if (tok <= 0 || gs <= 0) {
+        c_col = 1.0f; s_col = 0.0f;
+        c_row = 1.0f; s_row = 0.0f;
+        return;
+    }
+    int p_idx = tok - 1;
+    int row = (p_idx / gs) + 1;
+    int col = (p_idx % gs) + 1;
+    int pair = dim_in_half >> 1;
+    float inv_freq = powf(10000.0f, -float(2 * pair) / float(half_dim));
+    sincosf(float(col) * inv_freq, &s_col, &c_col);
+    sincosf(float(row) * inv_freq, &s_row, &c_row);
+}
+
 extern "C" __global__ void vit_attn_f32_k(const float* __restrict__ Q,
                                           const float* __restrict__ K,
                                           const float* __restrict__ V,
                                           float* __restrict__ O,
                                           int seq_len, int n_head, int dh) {
     int h = blockIdx.x;
-    int tq = blockIdx.y;
-    int lane = threadIdx.x;
+    int tid = threadIdx.x;
+    int warp = tid >> 5;
+    int lane = tid & 31;
+    int tq = blockIdx.y * 4 + warp;
     int dim = n_head * dh;
-    const float* qp = Q + (size_t)tq * dim + h * dh;
-    float q0 = qp[lane];
-    float q1 = qp[lane + 32];
+    int half_dim = dh >> 1;
+    int gs = (int)lrintf(sqrtf((float)max(seq_len - 1, 0)));
     float scale = rsqrtf((float)dh);
+    float sign = (lane & 1) ? 1.0f : -1.0f;
+
+    float q0 = 0.0f, q1 = 0.0f;
+    if (tq < seq_len) {
+        const float* qp = Q + (size_t)tq * dim + h * dh;
+        float cc, sc, cr, sr;
+        vit_rope_angles(tq, gs, lane, half_dim, cc, sc, cr, sr);
+        int pl = lane ^ 1;
+        q0 = (qp[lane] * cc + sign * qp[pl] * sc) * scale;
+        q1 = (qp[lane + 32] * cr + sign * qp[pl + 32] * sr) * scale;
+    }
+
+    __shared__ float s_k[32][64];
+    __shared__ float s_v[32][64];
     float m = -1e30f;
     float l = 0.0f;
     float o0 = 0.0f;
     float o1 = 0.0f;
-    for (int tk = 0; tk < seq_len; ++tk) {
-        const float* kp = K + (size_t)tk * dim + h * dh;
-        const float* vp = V + (size_t)tk * dim + h * dh;
-        float dot = q0 * kp[lane] + q1 * kp[lane + 32];
-#pragma unroll
-        for (int off = 16; off > 0; off >>= 1) {
-            dot += __shfl_xor(dot, off, 32);
+
+    for (int base = 0; base < seq_len; base += 32) {
+        int tile = min(32, seq_len - base);
+        for (int idx = tid; idx < tile * 32; idx += 128) {
+            int r = idx >> 5;
+            int d = idx & 31;
+            int pd = d ^ 1;
+            float sgn = (d & 1) ? 1.0f : -1.0f;
+            int tk = base + r;
+            const float* kp = K + (size_t)tk * dim + h * dh;
+            const float* vp = V + (size_t)tk * dim + h * dh;
+            float cc, sc, cr, sr;
+            vit_rope_angles(tk, gs, d, half_dim, cc, sc, cr, sr);
+            s_k[r][d] = kp[d] * cc + sgn * kp[pd] * sc;
+            s_k[r][d + 32] = kp[d + 32] * cr + sgn * kp[pd + 32] * sr;
+            s_v[r][d] = vp[d];
+            s_v[r][d + 32] = vp[d + 32];
         }
-        float s = dot * scale;
-        float m_new = fmaxf(m, s);
-        float alpha = expf(m - m_new);
-        float p = expf(s - m_new);
-        o0 = o0 * alpha + p * vp[lane];
-        o1 = o1 * alpha + p * vp[lane + 32];
-        l = l * alpha + p;
-        m = m_new;
+        __syncthreads();
+        if (tq < seq_len) {
+            for (int r = 0; r < tile; ++r) {
+                float dot = q0 * s_k[r][lane] + q1 * s_k[r][lane + 32];
+#pragma unroll
+                for (int off = 16; off > 0; off >>= 1) {
+                    dot += __shfl_xor(dot, off, 32);
+                }
+                float m_new = fmaxf(m, dot);
+                float alpha = expf(m - m_new);
+                float p = expf(dot - m_new);
+                o0 = fmaf(p, s_v[r][lane], o0 * alpha);
+                o1 = fmaf(p, s_v[r][lane + 32], o1 * alpha);
+                l = l * alpha + p;
+                m = m_new;
+            }
+        }
+        __syncthreads();
     }
-    float inv_l = (l > 0.0f) ? (1.0f / l) : 0.0f;
-    float* op = O + (size_t)tq * dim + h * dh;
-    op[lane] = o0 * inv_l;
-    op[lane + 32] = o1 * inv_l;
+
+    if (tq < seq_len) {
+        float inv_l = (l > 0.0f) ? (1.0f / l) : 0.0f;
+        float* op = O + (size_t)tq * dim + h * dh;
+        op[lane] = o0 * inv_l;
+        op[lane + 32] = o1 * inv_l;
+    }
 }
 
 extern "C" __global__ void vit_merge_2x2_k(const float* __restrict__ X,
@@ -169,7 +235,7 @@ extern "C" int ink_ls_res_add_f32(hipStream_t s, float* X, const float* delta, c
 }
 
 extern "C" int ink_vit_attn_f32(hipStream_t s, const float* Q, const float* K, const float* V, float* O, int seq_len, int n_head, int dh) {
-    vit_attn_f32_k<<<dim3(n_head, seq_len), dim3(32), 0, s>>>(Q, K, V, O, seq_len, n_head, dh);
+    vit_attn_f32_k<<<dim3(n_head, (seq_len + 3) / 4), dim3(128), 0, s>>>(Q, K, V, O, seq_len, n_head, dh);
     return 0;
 }
 
