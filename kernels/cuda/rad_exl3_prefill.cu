@@ -1,0 +1,444 @@
+#include <cuda_runtime.h>
+#include <cuda_fp16.h>
+#include <cublas_v2.h>
+#include <stdint.h>
+#include <math.h>
+
+__device__ __forceinline__ uint32_t pf_fshift(uint32_t b, uint32_t a, int shift) {
+    uint64_t merged = ((uint64_t)a << 32) | (uint64_t)b;
+    return (uint32_t)(merged >> shift);
+}
+
+__device__ __forceinline__ half2 pf_decode_mul1_2(uint32_t idx0, uint32_t idx1) {
+    uint32_t x0 = idx0 * 0x83DCD12Du;
+    uint32_t x1 = idx1 * 0x83DCD12Du;
+    uint32_t sum0 = __dp4a(x0, 0x01010101u, 0x6400u);
+    uint32_t sum1 = __dp4a(x1, 0x01010101u, 0x6400u);
+    half2 k_inv = __half2half2(__ushort_as_half(0x1eee));
+    half2 k_bias = __half2half2(__ushort_as_half(0xc931));
+    uint32_t p = __byte_perm(sum0, sum1, 0x5410u);
+    half2 h = *reinterpret_cast<const half2*>(&p);
+    return __hfma2(h, k_inv, k_bias);
+}
+
+template <int BITS>
+__device__ __forceinline__ void pf_dq4(const uint32_t* ptr, int t_offset, half2& out0, half2& out1) {
+    constexpr int WORDS = BITS * 8;
+    int b0 = (t_offset + 257) * BITS - 16;
+    int b2 = b0 + 3 * BITS + 16;
+    int i0 = b0 >> 5;
+    int i2 = (b2 - 1) >> 5;
+    int s2 = ((i2 + 1) << 5) - b2;
+    uint32_t a = ptr[(i0 >= WORDS) ? (i0 - WORDS) : i0];
+    uint32_t b = ptr[(i2 >= WORDS) ? (i2 - WORDS) : i2];
+    uint32_t w3 = pf_fshift(b, a, s2) & 0xffffu;
+    uint32_t w2 = pf_fshift(b, a, s2 + BITS) & 0xffffu;
+    uint32_t w1 = pf_fshift(b, a, s2 + BITS * 2) & 0xffffu;
+    uint32_t w0 = pf_fshift(b, a, s2 + BITS * 3) & 0xffffu;
+    out0 = pf_decode_mul1_2(w0, w1);
+    out1 = pf_decode_mul1_2(w2, w3);
+}
+
+template <int BITS>
+__device__ __forceinline__ void pf_dq2x2(const uint32_t* ptr, int t_offset, half2& out0, half2& out1) {
+    constexpr int WORDS = BITS * 8;
+    #pragma unroll
+    for (int i = 0; i < 2; ++i) {
+        int b0 = (t_offset + 2 * i + 257) * BITS - 16;
+        int b2 = b0 + BITS + 16;
+        int i0 = b0 >> 5;
+        int i2 = (b2 - 1) >> 5;
+        int s2 = ((i2 + 1) << 5) - b2;
+        uint32_t a = ptr[(i0 >= WORDS) ? (i0 - WORDS) : i0];
+        uint32_t b = ptr[(i2 >= WORDS) ? (i2 - WORDS) : i2];
+        uint32_t w1 = pf_fshift(b, a, s2) & 0xffffu;
+        uint32_t w0 = pf_fshift(b, a, s2 + BITS) & 0xffffu;
+        half2 d = pf_decode_mul1_2(w0, w1);
+        if (i == 0) out0 = d; else out1 = d;
+    }
+}
+
+__device__ __forceinline__ void pf_dq4_6bit(const uint32_t* ptr, int t_offset, half2& out0, half2& out1) {
+    constexpr int WORDS = 48;
+    int b0 = (t_offset + 257) * 6 - 16;
+    int i0 = b0 >> 5;
+    int sh = b0 & 31;
+    int i1 = i0 + 1;
+    int i2 = i0 + 2;
+    if (i0 >= WORDS) i0 -= WORDS;
+    if (i1 >= WORDS) i1 -= WORDS;
+    if (i2 >= WORDS) i2 -= WORDS;
+    uint32_t wA = ptr[i0];
+    uint32_t wB = ptr[i1];
+    uint32_t wC = ptr[i2];
+    uint32_t hi = __funnelshift_l(wB, wA, sh);
+    uint32_t lo = __funnelshift_l(wC, wB, sh);
+    uint32_t w0 = hi >> 16;
+    uint32_t w1 = (hi >> 10) & 0xffffu;
+    uint32_t w2 = (hi >> 4) & 0xffffu;
+    uint32_t w3 = __funnelshift_r(lo, hi, 30) & 0xffffu;
+    out0 = pf_decode_mul1_2(w0, w1);
+    out1 = pf_decode_mul1_2(w2, w3);
+}
+
+template <int BITS>
+__device__ __forceinline__ void pf_dq8(
+    const uint32_t* ptr,
+    int t_offset,
+    uint32_t& b00,
+    uint32_t& b01,
+    uint32_t& b10,
+    uint32_t& b11
+) {
+    half2 f0, f1, f2, f3;
+    if constexpr (BITS <= 5) {
+        pf_dq4<BITS>(ptr, t_offset, f0, f1);
+        pf_dq4<BITS>(ptr, t_offset + 4, f2, f3);
+    } else if constexpr (BITS == 6) {
+        pf_dq4_6bit(ptr, t_offset, f0, f1);
+        pf_dq4_6bit(ptr, t_offset + 4, f2, f3);
+    } else {
+        pf_dq2x2<BITS>(ptr, t_offset, f0, f1);
+        pf_dq2x2<BITS>(ptr, t_offset + 4, f2, f3);
+    }
+    b00 = *reinterpret_cast<const uint32_t*>(&f0);
+    b01 = *reinterpret_cast<const uint32_t*>(&f1);
+    b10 = *reinterpret_cast<const uint32_t*>(&f2);
+    b11 = *reinterpret_cast<const uint32_t*>(&f3);
+}
+
+__device__ __forceinline__ void pf_wht128_f32(float& v0, float& v1, float& v2, float& v3, int lane, float scale) {
+    float a0 = v0 + v1, a1 = v0 - v1;
+    float a2 = v2 + v3, a3 = v2 - v3;
+    v0 = a0 + a2; v1 = a1 + a3;
+    v2 = a0 - a2; v3 = a1 - a3;
+    #pragma unroll
+    for (int mask = 1; mask < 32; mask <<= 1) {
+        float sign = (lane & mask) ? -1.0f : 1.0f;
+        float p0 = __shfl_xor_sync(0xFFFFFFFFu, v0, mask);
+        float p1 = __shfl_xor_sync(0xFFFFFFFFu, v1, mask);
+        float p2 = __shfl_xor_sync(0xFFFFFFFFu, v2, mask);
+        float p3 = __shfl_xor_sync(0xFFFFFFFFu, v3, mask);
+        v0 = p0 + sign * v0; v1 = p1 + sign * v1;
+        v2 = p2 + sign * v2; v3 = p3 + sign * v3;
+    }
+    v0 *= scale; v1 *= scale; v2 *= scale; v3 *= scale;
+}
+
+template <int BITS>
+__global__ __launch_bounds__(256)
+void exl3_dequant_eff_f16_k(
+    const uint16_t* __restrict__ trellis,
+    const half* __restrict__ suh,
+    const half* __restrict__ svh,
+    half* __restrict__ w_out,
+    int K,
+    int N,
+    float wht_scale,
+    int apply_k_wht
+) {
+    constexpr int PACKED_U16 = 16 * BITS;
+    constexpr int PACKED_U32 = 8 * BITS;
+    constexpr int PACKED_U4 = 2 * BITS;
+    int t = threadIdx.x;
+    int lane = t & 31;
+    int warp = t >> 5;
+    int N_tiles = N >> 4;
+    int kb0 = blockIdx.y * 8;
+    int nb0 = blockIdx.x * 8;
+
+    __shared__ alignas(16) uint32_t s_p[8][PACKED_U32];
+    __shared__ alignas(16) half s_w[128][136];
+
+    int gid = lane >> 2;
+    int tid = lane & 3;
+    int n_tile = nb0 + warp;
+    for (int ks = 0; ks < 8; ++ks) {
+        int kt = kb0 + ks;
+        const uint4* g = reinterpret_cast<const uint4*>(trellis + ((size_t)kt * N_tiles + n_tile) * PACKED_U16);
+        if (lane < PACKED_U4) reinterpret_cast<uint4*>(s_p[warp])[lane] = __ldg(g + lane);
+        __syncwarp();
+        uint32_t b00, b01, b10, b11;
+        pf_dq8<BITS>(s_p[warp], lane * 8, b00, b01, b10, b11);
+        int lr0 = warp * 16 + gid;
+        int lr1 = lr0 + 8;
+        int lc0 = ks * 16 + tid * 2;
+        *reinterpret_cast<uint32_t*>(&s_w[lr0][lc0]) = b00;
+        *reinterpret_cast<uint32_t*>(&s_w[lr0][lc0 + 8]) = b01;
+        *reinterpret_cast<uint32_t*>(&s_w[lr1][lc0]) = b10;
+        *reinterpret_cast<uint32_t*>(&s_w[lr1][lc0 + 8]) = b11;
+        __syncwarp();
+    }
+    __syncthreads();
+
+    if (apply_k_wht) {
+        int k_base = blockIdx.y * 128 + lane * 4;
+        float su0 = 1.0f, su1 = 1.0f, su2 = 1.0f, su3 = 1.0f;
+        if (suh) {
+            uint2 sq = __ldg(reinterpret_cast<const uint2*>(suh + k_base));
+            float2 s01 = __half22float2(*reinterpret_cast<const half2*>(&sq.x));
+            float2 s23 = __half22float2(*reinterpret_cast<const half2*>(&sq.y));
+            su0 = s01.x; su1 = s01.y; su2 = s23.x; su3 = s23.y;
+        }
+        for (int r = warp; r < 128; r += 8) {
+            uint2 xq = *reinterpret_cast<const uint2*>(&s_w[r][lane * 4]);
+            float2 x01 = __half22float2(*reinterpret_cast<const half2*>(&xq.x));
+            float2 x23 = __half22float2(*reinterpret_cast<const half2*>(&xq.y));
+            float v0 = x01.x, v1 = x01.y, v2 = x23.x, v3 = x23.y;
+            pf_wht128_f32(v0, v1, v2, v3, lane, wht_scale);
+            v0 *= su0; v1 *= su1; v2 *= su2; v3 *= su3;
+            half2 h01 = __float22half2_rn(make_float2(v0, v1));
+            half2 h23 = __float22half2_rn(make_float2(v2, v3));
+            *reinterpret_cast<uint2*>(&s_w[r][lane * 4]) = make_uint2(*reinterpret_cast<const uint32_t*>(&h01), *reinterpret_cast<const uint32_t*>(&h23));
+        }
+        __syncthreads();
+    }
+
+    int n_base = blockIdx.x * 128 + lane * 4;
+    float sv0 = 1.0f, sv1 = 1.0f, sv2 = 1.0f, sv3 = 1.0f;
+    if (svh) {
+        uint2 sq = __ldg(reinterpret_cast<const uint2*>(svh + n_base));
+        float2 s01 = __half22float2(*reinterpret_cast<const half2*>(&sq.x));
+        float2 s23 = __half22float2(*reinterpret_cast<const half2*>(&sq.y));
+        sv0 = s01.x; sv1 = s01.y; sv2 = s23.x; sv3 = s23.y;
+    }
+    for (int c = warp; c < 128; c += 8) {
+        float v0 = __half2float(s_w[lane * 4 + 0][c]);
+        float v1 = __half2float(s_w[lane * 4 + 1][c]);
+        float v2 = __half2float(s_w[lane * 4 + 2][c]);
+        float v3 = __half2float(s_w[lane * 4 + 3][c]);
+        pf_wht128_f32(v0, v1, v2, v3, lane, wht_scale);
+        v0 *= sv0; v1 *= sv1; v2 *= sv2; v3 *= sv3;
+        s_w[lane * 4 + 0][c] = __float2half(v0);
+        s_w[lane * 4 + 1][c] = __float2half(v1);
+        s_w[lane * 4 + 2][c] = __float2half(v2);
+        s_w[lane * 4 + 3][c] = __float2half(v3);
+    }
+    __syncthreads();
+
+    int n0 = blockIdx.x * 128;
+    int k0 = blockIdx.y * 128;
+    for (int r = warp; r < 128; r += 8) {
+        *reinterpret_cast<uint2*>(w_out + (size_t)(n0 + r) * K + k0 + lane * 4) =
+            *reinterpret_cast<const uint2*>(&s_w[r][lane * 4]);
+    }
+}
+
+template <int BITS>
+__global__ __launch_bounds__(256)
+void exl3_dequant_eff_batched_f16_k(
+    const uint16_t* const* __restrict__ trellis_ptrs,
+    const half* const* __restrict__ suh_ptrs,
+    const half* const* __restrict__ svh_ptrs,
+    half* __restrict__ w_out,
+    int K,
+    int N,
+    float wht_scale
+) {
+    constexpr int PACKED_U16 = 16 * BITS;
+    constexpr int PACKED_U32 = 8 * BITS;
+    constexpr int PACKED_U4 = 2 * BITS;
+    int g = blockIdx.z;
+    const uint16_t* trellis = trellis_ptrs[g];
+    const half* suh = suh_ptrs[g];
+    const half* svh = svh_ptrs[g];
+    half* wg_out = w_out + (size_t)g * N * K;
+
+    int t = threadIdx.x;
+    int lane = t & 31;
+    int warp = t >> 5;
+    int N_tiles = N >> 4;
+    int kb0 = blockIdx.y * 8;
+    int nb0 = blockIdx.x * 8;
+
+    __shared__ alignas(16) uint32_t s_p[8][PACKED_U32];
+    __shared__ alignas(16) half s_w[128][136];
+
+    int gid = lane >> 2;
+    int tid = lane & 3;
+    int n_tile = nb0 + warp;
+    for (int ks = 0; ks < 8; ++ks) {
+        int kt = kb0 + ks;
+        const uint4* gp = reinterpret_cast<const uint4*>(trellis + ((size_t)kt * N_tiles + n_tile) * PACKED_U16);
+        if (lane < PACKED_U4) reinterpret_cast<uint4*>(s_p[warp])[lane] = __ldg(gp + lane);
+        __syncwarp();
+        uint32_t b00, b01, b10, b11;
+        pf_dq8<BITS>(s_p[warp], lane * 8, b00, b01, b10, b11);
+        int lr0 = warp * 16 + gid;
+        int lr1 = lr0 + 8;
+        int lc0 = ks * 16 + tid * 2;
+        *reinterpret_cast<uint32_t*>(&s_w[lr0][lc0]) = b00;
+        *reinterpret_cast<uint32_t*>(&s_w[lr0][lc0 + 8]) = b01;
+        *reinterpret_cast<uint32_t*>(&s_w[lr1][lc0]) = b10;
+        *reinterpret_cast<uint32_t*>(&s_w[lr1][lc0 + 8]) = b11;
+        __syncwarp();
+    }
+    __syncthreads();
+
+    int k_base = blockIdx.y * 128 + lane * 4;
+    float su0 = 1.0f, su1 = 1.0f, su2 = 1.0f, su3 = 1.0f;
+    if (suh) {
+        uint2 sq = __ldg(reinterpret_cast<const uint2*>(suh + k_base));
+        float2 s01 = __half22float2(*reinterpret_cast<const half2*>(&sq.x));
+        float2 s23 = __half22float2(*reinterpret_cast<const half2*>(&sq.y));
+        su0 = s01.x; su1 = s01.y; su2 = s23.x; su3 = s23.y;
+    }
+    for (int r = warp; r < 128; r += 8) {
+        uint2 xq = *reinterpret_cast<const uint2*>(&s_w[r][lane * 4]);
+        float2 x01 = __half22float2(*reinterpret_cast<const half2*>(&xq.x));
+        float2 x23 = __half22float2(*reinterpret_cast<const half2*>(&xq.y));
+        float v0 = x01.x, v1 = x01.y, v2 = x23.x, v3 = x23.y;
+        pf_wht128_f32(v0, v1, v2, v3, lane, wht_scale);
+        v0 *= su0; v1 *= su1; v2 *= su2; v3 *= su3;
+        half2 h01 = __float22half2_rn(make_float2(v0, v1));
+        half2 h23 = __float22half2_rn(make_float2(v2, v3));
+        *reinterpret_cast<uint2*>(&s_w[r][lane * 4]) = make_uint2(*reinterpret_cast<const uint32_t*>(&h01), *reinterpret_cast<const uint32_t*>(&h23));
+    }
+    __syncthreads();
+
+    int n_base = blockIdx.x * 128 + lane * 4;
+    float sv0 = 1.0f, sv1 = 1.0f, sv2 = 1.0f, sv3 = 1.0f;
+    if (svh) {
+        uint2 sq = __ldg(reinterpret_cast<const uint2*>(svh + n_base));
+        float2 s01 = __half22float2(*reinterpret_cast<const half2*>(&sq.x));
+        float2 s23 = __half22float2(*reinterpret_cast<const half2*>(&sq.y));
+        sv0 = s01.x; sv1 = s01.y; sv2 = s23.x; sv3 = s23.y;
+    }
+    for (int c = warp; c < 128; c += 8) {
+        float v0 = __half2float(s_w[lane * 4 + 0][c]);
+        float v1 = __half2float(s_w[lane * 4 + 1][c]);
+        float v2 = __half2float(s_w[lane * 4 + 2][c]);
+        float v3 = __half2float(s_w[lane * 4 + 3][c]);
+        pf_wht128_f32(v0, v1, v2, v3, lane, wht_scale);
+        v0 *= sv0; v1 *= sv1; v2 *= sv2; v3 *= sv3;
+        s_w[lane * 4 + 0][c] = __float2half(v0);
+        s_w[lane * 4 + 1][c] = __float2half(v1);
+        s_w[lane * 4 + 2][c] = __float2half(v2);
+        s_w[lane * 4 + 3][c] = __float2half(v3);
+    }
+    __syncthreads();
+
+    int n0 = blockIdx.x * 128;
+    int k0 = blockIdx.y * 128;
+    for (int r = warp; r < 128; r += 8) {
+        *reinterpret_cast<uint2*>(wg_out + (size_t)(n0 + r) * K + k0 + lane * 4) =
+            *reinterpret_cast<const uint2*>(&s_w[r][lane * 4]);
+    }
+}
+
+static cublasHandle_t g_cublas_main = nullptr;
+static cublasHandle_t g_cublas_aux = nullptr;
+
+static cublasHandle_t get_cublas_handle(cudaStream_t stream) {
+    cublasHandle_t* slot = (stream == nullptr) ? &g_cublas_main : &g_cublas_aux;
+    if (*slot == nullptr) {
+        cublasCreate(slot);
+    }
+    cublasSetStream(*slot, stream);
+    return *slot;
+}
+
+#define PF_DISPATCH_BITS(FN, GRID, ...) \
+    switch (bits) { \
+        case 2: FN<2><<<GRID, 256, 0, stream>>>(__VA_ARGS__); break; \
+        case 3: FN<3><<<GRID, 256, 0, stream>>>(__VA_ARGS__); break; \
+        case 4: FN<4><<<GRID, 256, 0, stream>>>(__VA_ARGS__); break; \
+        case 5: FN<5><<<GRID, 256, 0, stream>>>(__VA_ARGS__); break; \
+        case 6: FN<6><<<GRID, 256, 0, stream>>>(__VA_ARGS__); break; \
+        case 8: FN<8><<<GRID, 256, 0, stream>>>(__VA_ARGS__); break; \
+    }
+
+extern "C" {
+
+void rad_cuda_exl3_cublas_f16(
+    const half* x_in,
+    const uint16_t* trellis,
+    const half* suh,
+    const half* svh,
+    half* w_scratch,
+    half* y_out,
+    int M,
+    int K,
+    int N,
+    int bits,
+    float wht_scale,
+    int apply_k_wht,
+    int add_to_y,
+    cudaStream_t stream
+) {
+    dim3 dgrid(N / 128, K / 128);
+    PF_DISPATCH_BITS(exl3_dequant_eff_f16_k, dgrid, trellis, suh, svh, w_scratch, K, N, wht_scale, apply_k_wht);
+    cublasHandle_t h = get_cublas_handle(stream);
+    float alpha = 1.0f;
+    float beta = add_to_y ? 1.0f : 0.0f;
+    cublasGemmEx(
+        h,
+        CUBLAS_OP_T,
+        CUBLAS_OP_N,
+        N,
+        M,
+        K,
+        &alpha,
+        w_scratch,
+        CUDA_R_16F,
+        K,
+        x_in,
+        CUDA_R_16F,
+        K,
+        &beta,
+        y_out,
+        CUDA_R_16F,
+        N,
+        CUBLAS_COMPUTE_32F,
+        CUBLAS_GEMM_DEFAULT_TENSOR_OP
+    );
+}
+
+void rad_cuda_exl3_batched_group_cublas_f16(
+    const half* x_in,
+    const uint16_t* const* trellis_ptrs,
+    const half* const* suh_ptrs,
+    const half* const* svh_ptrs,
+    half* w_scratch,
+    half* y_out,
+    int M,
+    int G,
+    int K,
+    int N,
+    int bits,
+    float wht_scale,
+    cudaStream_t stream
+) {
+    dim3 dgrid(N / 128, K / 128, G);
+    PF_DISPATCH_BITS(exl3_dequant_eff_batched_f16_k, dgrid, trellis_ptrs, suh_ptrs, svh_ptrs, w_scratch, K, N, wht_scale);
+    cublasHandle_t h = get_cublas_handle(stream);
+    float alpha = 1.0f;
+    float beta = 0.0f;
+    cublasGemmStridedBatchedEx(
+        h,
+        CUBLAS_OP_T,
+        CUBLAS_OP_N,
+        N,
+        M,
+        K,
+        &alpha,
+        w_scratch,
+        CUDA_R_16F,
+        K,
+        (long long)K * N,
+        x_in,
+        CUDA_R_16F,
+        G * K,
+        K,
+        &beta,
+        y_out,
+        CUDA_R_16F,
+        G * N,
+        N,
+        G,
+        CUBLAS_COMPUTE_32F,
+        CUBLAS_GEMM_DEFAULT_TENSOR_OP
+    );
+}
+
+}

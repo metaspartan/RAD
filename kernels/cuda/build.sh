@@ -10,9 +10,12 @@ OUT="${SCRIPT_DIR}/librad_cuda_ops.so"
     -I"${SCRIPT_DIR}" \
     "${SCRIPT_DIR}/rad_exl3.cu" \
     "${SCRIPT_DIR}/rad_exl3_mma.cu" \
+    "${SCRIPT_DIR}/rad_exl3_prefill.cu" \
     "${SCRIPT_DIR}/rad_dsv41_ops.cu" \
     "${SCRIPT_DIR}/rad_dsv41_router.cu" \
+    "${SCRIPT_DIR}/rad_dsv41_dsa.cu" \
     "${SCRIPT_DIR}/rad_rdma.cu" \
     -libverbs \
+    -lcublas \
     -o "${OUT}"
 echo "Built ${OUT} for ${ARCH}"

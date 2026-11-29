@@ -20,6 +20,7 @@ extern "C" {
     fn rad_rdma_recv_dptr(handle: *mut c_void) -> *mut c_void;
     fn rad_rdma_send_hptr(handle: *mut c_void) -> *mut c_void;
     fn rad_rdma_recv_hptr(handle: *mut c_void) -> *mut c_void;
+    fn rad_rdma_drain_send(handle: *mut c_void) -> i32;
     fn rad_rdma_exchange_mapped(handle: *mut c_void, n_bytes: i32) -> i32;
     fn rad_rdma_close(handle: *mut c_void);
 }
@@ -242,6 +243,7 @@ impl Tp2Comm {
             let rh = unsafe { rad_rdma_recv_hptr(self.rdma) } as *const u8;
             if !sh.is_null() && !rh.is_null() {
                 unsafe {
+                    rad_rdma_drain_send(self.rdma);
                     let sbuf = std::slice::from_raw_parts_mut(sh, n_bytes);
                     for i in 0..m {
                         sbuf[i * 8..i * 8 + 4].copy_from_slice(&vals[i].to_le_bytes());
@@ -299,6 +301,7 @@ impl Tp2Comm {
             let rh = unsafe { rad_rdma_recv_hptr(self.rdma) } as *const u8;
             if !sh.is_null() && !rh.is_null() {
                 unsafe {
+                    rad_rdma_drain_send(self.rdma);
                     let sbuf = std::slice::from_raw_parts_mut(sh, 12);
                     sbuf[0..4].copy_from_slice(&val.to_le_bytes());
                     sbuf[4..8].copy_from_slice(&id.to_le_bytes());
@@ -395,6 +398,7 @@ impl Tp2Comm {
             let sh = unsafe { rad_rdma_send_hptr(self.rdma) } as *mut u8;
             let rh = unsafe { rad_rdma_recv_hptr(self.rdma) } as *const u8;
             if !sh.is_null() && !rh.is_null() {
+                unsafe { rad_rdma_drain_send(self.rdma); }
                 if self.rank == 0 {
                     unsafe {
                         std::ptr::copy_nonoverlapping(vals.as_ptr() as *const u8, sh, n_bytes);
@@ -429,6 +433,7 @@ impl Tp2Comm {
             let sh = unsafe { rad_rdma_send_hptr(self.rdma) } as *mut u8;
             let rh = unsafe { rad_rdma_recv_hptr(self.rdma) } as *const u8;
             if !sh.is_null() && !rh.is_null() {
+                unsafe { rad_rdma_drain_send(self.rdma); }
                 let inline_ok = if self.rank == 0 {
                     let n = data.len();
                     if n <= 60 {

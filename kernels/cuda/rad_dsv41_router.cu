@@ -109,7 +109,7 @@ void moe_gate_logits_mma_f16_k(
 }
 
 __global__ __launch_bounds__(256)
-void mhc_coeff_proj_24_4tok_k(
+void mhc_coeff_proj_24_8tok_k(
     const float* __restrict__ streams,
     const float* __restrict__ hc_fn,
     const float* __restrict__ hc_base,
@@ -121,78 +121,56 @@ void mhc_coeff_proj_24_4tok_k(
     float rms_eps,
     float hc_eps
 ) {
-    int m0 = blockIdx.x * 4;
+    int m0 = blockIdx.x * 8;
     int t = threadIdx.x;
     int lane = t & 31;
     int warp = t >> 5;
     int c0 = warp * 3;
     int d4_vec = D4 >> 2;
     const float4* fn4 = reinterpret_cast<const float4*>(hc_fn);
-    const float4* sr0 = (m0 + 0 < M) ? reinterpret_cast<const float4*>(streams + (size_t)(m0 + 0) * D4) : nullptr;
-    const float4* sr1 = (m0 + 1 < M) ? reinterpret_cast<const float4*>(streams + (size_t)(m0 + 1) * D4) : nullptr;
-    const float4* sr2 = (m0 + 2 < M) ? reinterpret_cast<const float4*>(streams + (size_t)(m0 + 2) * D4) : nullptr;
-    const float4* sr3 = (m0 + 3 < M) ? reinterpret_cast<const float4*>(streams + (size_t)(m0 + 3) * D4) : nullptr;
-
-    float dot[4][3];
+    const float4* sr[8];
     #pragma unroll
-    for (int r = 0; r < 4; ++r) {
-        dot[r][0] = 0.0f; dot[r][1] = 0.0f; dot[r][2] = 0.0f;
+    for (int r = 0; r < 8; ++r) {
+        sr[r] = (m0 + r < M) ? reinterpret_cast<const float4*>(streams + (size_t)(m0 + r) * D4) : nullptr;
     }
-    float ss0 = 0.0f, ss1 = 0.0f, ss2 = 0.0f, ss3 = 0.0f;
+
+    float dot[8][3];
+    float ss[8];
+    #pragma unroll
+    for (int r = 0; r < 8; ++r) {
+        dot[r][0] = 0.0f; dot[r][1] = 0.0f; dot[r][2] = 0.0f;
+        ss[r] = 0.0f;
+    }
 
     for (int i = lane; i < d4_vec; i += 32) {
         float4 w0 = __ldg(fn4 + (size_t)(c0 + 0) * d4_vec + i);
         float4 w1 = __ldg(fn4 + (size_t)(c0 + 1) * d4_vec + i);
         float4 w2 = __ldg(fn4 + (size_t)(c0 + 2) * d4_vec + i);
-        if (sr0) {
-            float4 x = sr0[i];
-            if (warp == 0) ss0 = fmaf(x.x, x.x, fmaf(x.y, x.y, fmaf(x.z, x.z, fmaf(x.w, x.w, ss0))));
-            dot[0][0] = fmaf(x.x, w0.x, fmaf(x.y, w0.y, fmaf(x.z, w0.z, fmaf(x.w, w0.w, dot[0][0]))));
-            dot[0][1] = fmaf(x.x, w1.x, fmaf(x.y, w1.y, fmaf(x.z, w1.z, fmaf(x.w, w1.w, dot[0][1]))));
-            dot[0][2] = fmaf(x.x, w2.x, fmaf(x.y, w2.y, fmaf(x.z, w2.z, fmaf(x.w, w2.w, dot[0][2]))));
-        }
-        if (sr1) {
-            float4 x = sr1[i];
-            if (warp == 0) ss1 = fmaf(x.x, x.x, fmaf(x.y, x.y, fmaf(x.z, x.z, fmaf(x.w, x.w, ss1))));
-            dot[1][0] = fmaf(x.x, w0.x, fmaf(x.y, w0.y, fmaf(x.z, w0.z, fmaf(x.w, w0.w, dot[1][0]))));
-            dot[1][1] = fmaf(x.x, w1.x, fmaf(x.y, w1.y, fmaf(x.z, w1.z, fmaf(x.w, w1.w, dot[1][1]))));
-            dot[1][2] = fmaf(x.x, w2.x, fmaf(x.y, w2.y, fmaf(x.z, w2.z, fmaf(x.w, w2.w, dot[1][2]))));
-        }
-        if (sr2) {
-            float4 x = sr2[i];
-            if (warp == 0) ss2 = fmaf(x.x, x.x, fmaf(x.y, x.y, fmaf(x.z, x.z, fmaf(x.w, x.w, ss2))));
-            dot[2][0] = fmaf(x.x, w0.x, fmaf(x.y, w0.y, fmaf(x.z, w0.z, fmaf(x.w, w0.w, dot[2][0]))));
-            dot[2][1] = fmaf(x.x, w1.x, fmaf(x.y, w1.y, fmaf(x.z, w1.z, fmaf(x.w, w1.w, dot[2][1]))));
-            dot[2][2] = fmaf(x.x, w2.x, fmaf(x.y, w2.y, fmaf(x.z, w2.z, fmaf(x.w, w2.w, dot[2][2]))));
-        }
-        if (sr3) {
-            float4 x = sr3[i];
-            if (warp == 0) ss3 = fmaf(x.x, x.x, fmaf(x.y, x.y, fmaf(x.z, x.z, fmaf(x.w, x.w, ss3))));
-            dot[3][0] = fmaf(x.x, w0.x, fmaf(x.y, w0.y, fmaf(x.z, w0.z, fmaf(x.w, w0.w, dot[3][0]))));
-            dot[3][1] = fmaf(x.x, w1.x, fmaf(x.y, w1.y, fmaf(x.z, w1.z, fmaf(x.w, w1.w, dot[3][1]))));
-            dot[3][2] = fmaf(x.x, w2.x, fmaf(x.y, w2.y, fmaf(x.z, w2.z, fmaf(x.w, w2.w, dot[3][2]))));
+        #pragma unroll
+        for (int r = 0; r < 8; ++r) {
+            if (sr[r]) {
+                float4 x = sr[r][i];
+                if (warp == 0) ss[r] = fmaf(x.x, x.x, fmaf(x.y, x.y, fmaf(x.z, x.z, fmaf(x.w, x.w, ss[r]))));
+                dot[r][0] = fmaf(x.x, w0.x, fmaf(x.y, w0.y, fmaf(x.z, w0.z, fmaf(x.w, w0.w, dot[r][0]))));
+                dot[r][1] = fmaf(x.x, w1.x, fmaf(x.y, w1.y, fmaf(x.z, w1.z, fmaf(x.w, w1.w, dot[r][1]))));
+                dot[r][2] = fmaf(x.x, w2.x, fmaf(x.y, w2.y, fmaf(x.z, w2.z, fmaf(x.w, w2.w, dot[r][2]))));
+            }
         }
     }
 
-    __shared__ float s_rsqrt[4];
+    __shared__ float s_rsqrt[8];
     if (warp == 0) {
-        for (int m = 16; m > 0; m >>= 1) {
-            ss0 += __shfl_xor_sync(0xFFFFFFFFu, ss0, m);
-            ss1 += __shfl_xor_sync(0xFFFFFFFFu, ss1, m);
-            ss2 += __shfl_xor_sync(0xFFFFFFFFu, ss2, m);
-            ss3 += __shfl_xor_sync(0xFFFFFFFFu, ss3, m);
-        }
-        if (lane == 0) {
-            s_rsqrt[0] = rsqrtf(ss0 / (float)D4 + rms_eps);
-            s_rsqrt[1] = rsqrtf(ss1 / (float)D4 + rms_eps);
-            s_rsqrt[2] = rsqrtf(ss2 / (float)D4 + rms_eps);
-            s_rsqrt[3] = rsqrtf(ss3 / (float)D4 + rms_eps);
+        #pragma unroll
+        for (int r = 0; r < 8; ++r) {
+            float sv = ss[r];
+            for (int m = 16; m > 0; m >>= 1) sv += __shfl_xor_sync(0xFFFFFFFFu, sv, m);
+            if (lane == 0) s_rsqrt[r] = rsqrtf(sv / (float)D4 + rms_eps);
         }
     }
     __syncthreads();
 
     #pragma unroll
-    for (int r = 0; r < 4; ++r) {
+    for (int r = 0; r < 8; ++r) {
         if (m0 + r >= M) break;
         float rsq = s_rsqrt[r];
         #pragma unroll
@@ -315,62 +293,65 @@ __global__ void moe_gate_logits_f16_k(
     }
 }
 
-__global__ void moe_topk_select_k(
+__global__ __launch_bounds__(256)
+void moe_topk_select_k(
     const float* __restrict__ raw_scores,
     const float* __restrict__ sel_scores,
     int* __restrict__ topk_ids,
     float* __restrict__ topk_weights,
+    int M,
     int n_experts,
     int top_k,
     float scaling_factor
 ) {
-    int mr = blockIdx.x;
-    int t = threadIdx.x;
+    int warp = threadIdx.x >> 5;
+    int lane = threadIdx.x & 31;
+    int mr = blockIdx.x * 8 + warp;
+    if (mr >= M) return;
     const float* rs = raw_scores + (size_t)mr * n_experts;
     const float* ss = sel_scores + (size_t)mr * n_experts;
     int* ids_out = topk_ids + (size_t)mr * top_k;
     float* w_out = topk_weights + (size_t)mr * top_k;
 
-    __shared__ float s_sel[512];
-    __shared__ float s_val[256];
-    __shared__ int s_idx[256];
-    __shared__ int chosen[8];
-    __shared__ float weights[8];
-
-    for (int e = t; e < n_experts; e += blockDim.x) {
-        s_sel[e] = ss[e];
+    float vals[16];
+    int idxs[16];
+    int cnt = 0;
+    for (int e = lane; e < n_experts; e += 32) {
+        vals[cnt] = ss[e];
+        idxs[cnt] = e;
+        cnt += 1;
     }
-    __syncthreads();
 
+    int chosen[8];
+    float weights[8];
     for (int k = 0; k < top_k; ++k) {
         float bv = -1e30f;
         int bi = 0;
-        for (int e = t; e < n_experts; e += blockDim.x) {
-            float v = s_sel[e];
-            if (v > bv) {
-                bv = v;
-                bi = e;
+        for (int j = 0; j < cnt; ++j) {
+            if (vals[j] > bv) {
+                bv = vals[j];
+                bi = idxs[j];
             }
         }
-        s_val[t] = bv;
-        s_idx[t] = bi;
-        __syncthreads();
-        for (int stride = 128; stride > 0; stride >>= 1) {
-            if (t < stride && s_val[t + stride] > s_val[t]) {
-                s_val[t] = s_val[t + stride];
-                s_idx[t] = s_idx[t + stride];
+        #pragma unroll
+        for (int m = 16; m > 0; m >>= 1) {
+            float ov = __shfl_xor_sync(0xFFFFFFFFu, bv, m);
+            int oi = __shfl_xor_sync(0xFFFFFFFFu, bi, m);
+            if (ov > bv || (ov == bv && oi < bi)) {
+                bv = ov;
+                bi = oi;
             }
-            __syncthreads();
         }
-        if (t == 0) {
-            int best_e = s_idx[0];
-            chosen[k] = best_e;
-            weights[k] = rs[best_e];
-            s_sel[best_e] = -1e30f;
+        int win_e = __shfl_sync(0xFFFFFFFFu, bi, 0);
+        for (int j = 0; j < cnt; ++j) {
+            if (idxs[j] == win_e) vals[j] = -1e30f;
         }
-        __syncthreads();
+        if (lane == 0) {
+            chosen[k] = win_e;
+            weights[k] = rs[win_e];
+        }
     }
-    if (t == 0) {
+    if (lane == 0) {
         float wsum = 0.0f;
         for (int k = 0; k < top_k; ++k) wsum += weights[k];
         float inv = scaling_factor / fmaxf(wsum, 1e-20f);
@@ -665,14 +646,14 @@ void rad_cuda_moe_route_sqrtsoftplus(
     float scaling_factor,
     cudaStream_t stream
 ) {
-    if (M >= 16 && (D % 16) == 0) {
+    if (M >= 48 && (D % 16) == 0) {
         dim3 g1((n_experts + 63) / 64, (M + 15) / 16);
         moe_gate_logits_mma_f16_k<<<g1, 256, 0, stream>>>(x, gate_w, gate_bias, raw_scores, sel_scores, M, n_experts, D);
     } else {
         dim3 g1(n_experts, M);
         moe_gate_logits_f16_k<<<g1, 256, 0, stream>>>(x, gate_w, gate_bias, raw_scores, sel_scores, n_experts, D);
     }
-    moe_topk_select_k<<<M, 256, 0, stream>>>(raw_scores, sel_scores, topk_ids, topk_weights, n_experts, top_k, scaling_factor);
+    moe_topk_select_k<<<(M + 7) / 8, 256, 0, stream>>>(raw_scores, sel_scores, topk_ids, topk_weights, M, n_experts, top_k, scaling_factor);
 }
 
 __global__ void mhc_sinkhorn_mix_pre_rmsnorm_f16_k(
@@ -860,9 +841,9 @@ void rad_cuda_mhc_sinkhorn_pre_coeff_rmsnorm(
     mhc_sinkhorn_mix_pre_rmsnorm_f16_k<<<M, 256, 0, stream>>>(
         streams, branch_out, peer_branch_out, h_coeff, prev_pre, norm_w, normed_out, D, sinkhorn_iters, rms_eps, hc_eps
     );
-    if (M >= 64) {
-        mhc_coeff_proj_24_4tok_k<<<(M + 3) / 4, 256, 0, stream>>>(streams, hc_fn, hc_base, hc_scale, h_coeff, next_pre, M, D * 4, rms_eps, hc_eps);
-    } else if (M >= 16) {
+    if (M >= 384) {
+        mhc_coeff_proj_24_8tok_k<<<(M + 7) / 8, 256, 0, stream>>>(streams, hc_fn, hc_base, hc_scale, h_coeff, next_pre, M, D * 4, rms_eps, hc_eps);
+    } else if (M >= 32) {
         mhc_coeff_proj_24_k<<<M, 256, 0, stream>>>(streams, hc_fn, hc_base, hc_scale, h_coeff, next_pre, D * 4, rms_eps, hc_eps);
     } else {
         dim3 g1(24, M);
@@ -903,9 +884,9 @@ void rad_cuda_mhc_coeff_proj_only(
     float hc_eps,
     cudaStream_t stream
 ) {
-    if (M >= 64) {
-        mhc_coeff_proj_24_4tok_k<<<(M + 3) / 4, 256, 0, stream>>>(streams, hc_fn, hc_base, hc_scale, h_coeff, next_pre, M, D * 4, rms_eps, hc_eps);
-    } else if (M >= 16) {
+    if (M >= 384) {
+        mhc_coeff_proj_24_8tok_k<<<(M + 7) / 8, 256, 0, stream>>>(streams, hc_fn, hc_base, hc_scale, h_coeff, next_pre, M, D * 4, rms_eps, hc_eps);
+    } else if (M >= 32) {
         mhc_coeff_proj_24_k<<<M, 256, 0, stream>>>(streams, hc_fn, hc_base, hc_scale, h_coeff, next_pre, D * 4, rms_eps, hc_eps);
     } else {
         dim3 g1(24, M);
@@ -929,9 +910,9 @@ void rad_cuda_mhc_pre_coeff_rmsnorm(
     float hc_eps,
     cudaStream_t stream
 ) {
-    if (M >= 64) {
-        mhc_coeff_proj_24_4tok_k<<<(M + 3) / 4, 256, 0, stream>>>(streams, hc_fn, hc_base, hc_scale, h_coeff, next_pre, M, D * 4, rms_eps, hc_eps);
-    } else if (M >= 16) {
+    if (M >= 384) {
+        mhc_coeff_proj_24_8tok_k<<<(M + 7) / 8, 256, 0, stream>>>(streams, hc_fn, hc_base, hc_scale, h_coeff, next_pre, M, D * 4, rms_eps, hc_eps);
+    } else if (M >= 32) {
         mhc_coeff_proj_24_k<<<M, 256, 0, stream>>>(streams, hc_fn, hc_base, hc_scale, h_coeff, next_pre, D * 4, rms_eps, hc_eps);
     } else {
         dim3 g1(24, M);
@@ -968,9 +949,9 @@ void rad_cuda_mhc_pre_and_coeff(
     float hc_eps,
     cudaStream_t stream
 ) {
-    if (M >= 64) {
-        mhc_coeff_proj_24_4tok_k<<<(M + 3) / 4, 256, 0, stream>>>(streams, hc_fn, hc_base, hc_scale, h_coeff, next_pre, M, D * 4, rms_eps, hc_eps);
-    } else if (M >= 16) {
+    if (M >= 384) {
+        mhc_coeff_proj_24_8tok_k<<<(M + 7) / 8, 256, 0, stream>>>(streams, hc_fn, hc_base, hc_scale, h_coeff, next_pre, M, D * 4, rms_eps, hc_eps);
+    } else if (M >= 32) {
         mhc_coeff_proj_24_k<<<M, 256, 0, stream>>>(streams, hc_fn, hc_base, hc_scale, h_coeff, next_pre, D * 4, rms_eps, hc_eps);
     } else {
         dim3 g1(24, M);

@@ -50,6 +50,7 @@ extern "C" {
     pub fn cudaGraphExecDestroy(e: *mut core::ffi::c_void) -> CudaError;
     pub fn cudaGraphLaunch(e: *mut core::ffi::c_void, s: CudaStream) -> CudaError;
     pub fn cudaSetDevice(d: i32) -> CudaError;
+    pub fn cudaSetDeviceFlags(flags: u32) -> CudaError;
     pub fn cudaGetDevice(d: *mut i32) -> CudaError;
     pub fn cudaGetDeviceCount(count: *mut i32) -> CudaError;
     pub fn cudaMemGetInfo(free: *mut usize, total: *mut usize) -> CudaError;
@@ -64,6 +65,8 @@ pub const CUDA_EVENT_DISABLE_TIMING: u32 = 2;
 pub const CUDA_MEM_ATTACH_GLOBAL: u32 = 1;
 pub const CUDA_HOST_ALLOC_MAPPED: u32 = 2;
 pub const CUDA_STREAM_CAPTURE_MODE_GLOBAL: i32 = 0;
+pub const CUDA_DEVICE_SCHEDULE_SPIN: u32 = 1;
+pub const CUDA_DEVICE_MAP_HOST: u32 = 8;
 "#,
     )
     .unwrap();

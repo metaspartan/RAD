@@ -258,7 +258,13 @@ pub fn device_count() -> Result<i32, CudaError> {
 }
 
 pub fn set_device(dev: i32) -> Result<(), CudaError> {
+    let _ = unsafe { cudaSetDeviceFlags(CUDA_DEVICE_SCHEDULE_SPIN | CUDA_DEVICE_MAP_HOST) };
     let rc = unsafe { cudaSetDevice(dev) };
+    if rc == CUDA_SUCCESS { Ok(()) } else { Err(rc) }
+}
+
+pub fn sync_stream(stream: CudaStream) -> Result<(), CudaError> {
+    let rc = unsafe { cudaStreamSynchronize(stream) };
     if rc == CUDA_SUCCESS { Ok(()) } else { Err(rc) }
 }
 

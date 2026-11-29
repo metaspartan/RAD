@@ -425,7 +425,7 @@ fn run_serve(cli: &Cli, mut comm: Tp2Comm) -> Result<()> {
             let t_dec = Instant::now();
             let mut history = p_ids;
             let mut gen_ids: Vec<u32> = Vec::new();
-            let mut prev_str = String::new();
+            let mut dec_stream = tok.decode_stream(true);
             let mut finish_reason = "length";
             let mut closed_think = !job.enable_thinking;
             let mut cycle_start = 0usize;
@@ -440,14 +440,10 @@ fn run_serve(cli: &Cli, mut comm: Tp2Comm) -> Result<()> {
                 }
                 gen_ids.push(next_tok as u32);
                 m_worker.generated_tokens.fetch_add(1, Ordering::Relaxed);
-                if let Ok(cur) = tok.decode(&gen_ids, true) {
-                    if cur.len() > prev_str.len() && cur.is_char_boundary(prev_str.len()) {
-                        let delta = cur[prev_str.len()..].to_string();
-                        prev_str = cur;
-                        if job.tx.send(ServeEvent::Token(delta)).is_err() {
-                            finish_reason = "stop";
-                            break;
-                        }
+                if let Ok(Some(delta)) = dec_stream.step(next_tok as u32) {
+                    if !delta.is_empty() && job.tx.send(ServeEvent::Token(delta)).is_err() {
+                        finish_reason = "stop";
+                        break;
                     }
                 }
                 let res = eng.step_speculative(&history, next_tok, &mut comm);
@@ -477,15 +473,11 @@ fn run_serve(cli: &Cli, mut comm: Tp2Comm) -> Result<()> {
                             gen_ids.push(a as u32);
                             m_worker.generated_tokens.fetch_add(1, Ordering::Relaxed);
                             history.push(a);
-                            if let Ok(cur) = tok.decode(&gen_ids, true) {
-                                if cur.len() > prev_str.len() && cur.is_char_boundary(prev_str.len()) {
-                                    let delta = cur[prev_str.len()..].to_string();
-                                    prev_str = cur;
-                                    if job.tx.send(ServeEvent::Token(delta)).is_err() {
-                                        finish_reason = "stop";
-                                        stopped = true;
-                                        break;
-                                    }
+                            if let Ok(Some(delta)) = dec_stream.step(a as u32) {
+                                if !delta.is_empty() && job.tx.send(ServeEvent::Token(delta)).is_err() {
+                                    finish_reason = "stop";
+                                    stopped = true;
+                                    break;
                                 }
                             }
                         }
@@ -524,6 +516,7 @@ fn run_serve(cli: &Cli, mut comm: Tp2Comm) -> Result<()> {
             cached_seq = history;
             let _ = job.tx.send(ServeEvent::Done {
                 prompt_n,
+                cached_n: lcp,
                 pred_n: gen_ids.len(),
                 finish_reason,
             });

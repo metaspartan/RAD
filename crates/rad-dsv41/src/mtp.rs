@@ -90,7 +90,7 @@ pub fn ngram_draft_cfg(history: &[i32], anchor: i32, max_k: usize, in_edit: bool
             while mlen < lim && history[i - mlen] == history[n - mlen] {
                 mlen += 1;
             }
-            if mlen >= 5 && mlen > best_len {
+            if mlen >= 8 && mlen > best_len {
                 best_len = mlen;
                 best_pos = Some(i);
                 if mlen >= 16 {
@@ -102,13 +102,15 @@ pub fn ngram_draft_cfg(history: &[i32], anchor: i32, max_k: usize, in_edit: bool
     }
     let pos = best_pos?;
     let cap_k = if in_edit {
-        max_k
-    } else if best_len >= 10 {
-        max_k
-    } else if best_len >= 7 {
-        max_k.min(64)
-    } else {
+        if best_len >= 12 {
+            max_k
+        } else {
+            max_k.min(64)
+        }
+    } else if best_len >= 12 {
         max_k.min(32)
+    } else {
+        max_k.min(16)
     };
     let avail = (n - pos).min(cap_k);
     let take = if avail >= 256 {
@@ -137,9 +139,9 @@ mod tests {
     #[test]
     fn ngram_draft_matches_repeated_suffix() {
         let mut h: Vec<i32> = (1..40).collect();
-        h.extend_from_slice(&[5, 6, 7, 8, 9]);
+        h.extend_from_slice(&[2, 3, 4, 5, 6, 7, 8, 9]);
         let d = ngram_draft_cfg(&h, 10, 32, false).expect("should match");
-        assert_eq!(d.len(), 32);
+        assert_eq!(d.len(), 16);
         assert_eq!(&d[..5], &[10, 11, 12, 13, 14]);
     }
 }

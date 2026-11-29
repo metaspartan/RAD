@@ -30,6 +30,7 @@ typedef struct {
     uint64_t remote_addr;
     uint8_t gid_index;
     uint64_t seq;
+    int pending_send;
 } RadRdmaCtx;
 
 static int find_roce_v2_gid(struct ibv_context* ctx, uint8_t port, union ibv_gid* out_gid) {
@@ -197,9 +198,26 @@ void* rad_rdma_recv_dptr(void* handle) {
     return r ? r->recv_dptr : NULL;
 }
 
+int rad_rdma_drain_send(void* handle) {
+    RadRdmaCtx* r = (RadRdmaCtx*)handle;
+    if (!r || !r->pending_send) return 0;
+    struct ibv_wc wc;
+    while (ibv_poll_cq(r->scq, 1, &wc) == 0) {}
+    r->pending_send = 0;
+    if (wc.status != IBV_WC_SUCCESS) return -3;
+    return 0;
+}
+
 int rad_rdma_exchange_mapped(void* handle, int n_bytes) {
     RadRdmaCtx* r = (RadRdmaCtx*)handle;
     if (!r || (size_t)n_bytes > r->buf_bytes) return -1;
+
+    if (r->pending_send) {
+        struct ibv_wc swc;
+        while (ibv_poll_cq(r->scq, 1, &swc) == 0) {}
+        r->pending_send = 0;
+        if (swc.status != IBV_WC_SUCCESS) return -3;
+    }
 
     struct ibv_sge sge;
     sge.addr = (uint64_t)(uintptr_t)r->send_buf;
@@ -214,11 +232,12 @@ int rad_rdma_exchange_mapped(void* handle, int n_bytes) {
     wr.sg_list = &sge;
     wr.num_sge = 1;
     wr.opcode = IBV_WR_RDMA_WRITE_WITH_IMM;
-    wr.send_flags = IBV_SEND_SIGNALED | ((n_bytes <= 256) ? IBV_SEND_INLINE : 0);
+    wr.send_flags = IBV_SEND_SIGNALED | ((n_bytes <= 512) ? IBV_SEND_INLINE : 0);
     wr.imm_data = (uint32_t)seq;
     wr.wr.rdma.remote_addr = r->remote_addr;
     wr.wr.rdma.rkey = r->remote_rkey;
     if (ibv_post_send(r->qp, &wr, &bad_wr) != 0) return -2;
+    r->pending_send = 1;
 
     struct ibv_wc wc;
     while (ibv_poll_cq(r->rcq, 1, &wc) == 0) {}
@@ -228,9 +247,6 @@ int rad_rdma_exchange_mapped(void* handle, int n_bytes) {
     memset(&rwr, 0, sizeof(rwr));
     rwr.wr_id = wc.wr_id;
     ibv_post_recv(r->qp, &rwr, &bad_rwr);
-
-    while (ibv_poll_cq(r->scq, 1, &wc) == 0) {}
-    if (wc.status != IBV_WC_SUCCESS) return -3;
     return 0;
 }
 

@@ -38,8 +38,13 @@ pub struct ServeJob {
 
 pub enum ServeEvent {
     Token(String),
-    Done { prompt_n: usize, pred_n: usize, finish_reason: &'static str },
+    Done { prompt_n: usize, cached_n: usize, pred_n: usize, finish_reason: &'static str },
     Error(String),
+}
+
+#[derive(Deserialize, Default)]
+pub struct StreamOptions {
+    pub include_usage: Option<bool>,
 }
 
 #[derive(Deserialize)]
@@ -50,6 +55,7 @@ pub struct ChatReq {
     pub max_tokens: Option<usize>,
     pub max_completion_tokens: Option<usize>,
     pub stream: Option<bool>,
+    pub stream_options: Option<StreamOptions>,
     pub enable_thinking: Option<bool>,
     pub reasoning_effort: Option<Value>,
     pub chat_template_kwargs: Option<ChatTemplateKwargs>,
@@ -507,18 +513,23 @@ async fn chat_completions(
     let model_id = req.model.unwrap_or_else(|| st.model_name.clone());
     let max_tokens = req.max_tokens.or(req.max_completion_tokens).unwrap_or(2048).min(32768);
     let stream = req.stream.unwrap_or(false);
+    let include_usage = req.stream_options.as_ref().and_then(|o| o.include_usage).unwrap_or(false);
     let enable_thinking = req
         .chat_template_kwargs
         .as_ref()
         .and_then(|k| k.enable_thinking)
         .or(req.enable_thinking)
         .unwrap_or(true);
-    let reasoning_effort = parse_reasoning_effort(
-        req.chat_template_kwargs
-            .as_ref()
-            .and_then(|k| k.reasoning_effort.as_ref())
-            .or(req.reasoning_effort.as_ref()),
-    );
+    let effort_opt = req
+        .chat_template_kwargs
+        .as_ref()
+        .and_then(|k| k.reasoning_effort.as_ref())
+        .or(req.reasoning_effort.as_ref());
+    let reasoning_effort = if effort_opt.is_some() {
+        parse_reasoning_effort(effort_opt)
+    } else {
+        25
+    };
     let prompt = format_dsv41_prompt(&req.messages, req.tools.as_deref(), enable_thinking, reasoning_effort);
     let req_id = format!("chatcmpl-rad-{}", REQ_COUNTER.fetch_add(1, Ordering::Relaxed));
     let created = now_unix();
@@ -631,7 +642,7 @@ async fn chat_completions(
                             }
                         }
                     }
-                    ServeEvent::Done { finish_reason, .. } => {
+                    ServeEvent::Done { prompt_n, cached_n, pred_n, finish_reason } => {
                         if !in_dsml && !pending.is_empty() {
                             let rem = std::mem::take(&mut pending);
                             let _ = emit_content(&rem, &mut sent_role, &sse_tx, &req_id, created, &model_id);
@@ -666,6 +677,22 @@ async fn chat_completions(
                             "choices": [{"index": 0, "delta": {}, "finish_reason": fr}]
                         });
                         let _ = sse_tx.send(Ok(Event::default().data(done.to_string())));
+                        if include_usage {
+                            let usage_chunk = json!({
+                                "id": req_id,
+                                "object": "chat.completion.chunk",
+                                "created": created,
+                                "model": model_id,
+                                "choices": [],
+                                "usage": {
+                                    "prompt_tokens": prompt_n,
+                                    "completion_tokens": pred_n,
+                                    "total_tokens": prompt_n + pred_n,
+                                    "prompt_tokens_details": {"cached_tokens": cached_n}
+                                }
+                            });
+                            let _ = sse_tx.send(Ok(Event::default().data(usage_chunk.to_string())));
+                        }
                         let _ = sse_tx.send(Ok(Event::default().data("[DONE]")));
                         break;
                     }
@@ -689,7 +716,7 @@ async fn chat_completions(
     while let Some(ev) = rx.recv().await {
         match ev {
             ServeEvent::Token(s) => raw.push_str(&s),
-            ServeEvent::Done { prompt_n: pn, pred_n: gn, finish_reason: fr } => {
+            ServeEvent::Done { prompt_n: pn, pred_n: gn, finish_reason: fr, .. } => {
                 prompt_n = pn;
                 pred_n = gn;
                 finish_reason = fr;

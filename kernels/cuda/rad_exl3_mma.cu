@@ -92,6 +92,29 @@ __device__ __forceinline__ void mma_dq2x2_mul1(const uint32_t* ptr, int t_offset
     }
 }
 
+__device__ __forceinline__ void mma_dq4_6bit_mul1(const uint32_t* ptr, int t_offset, half2& out0, half2& out1) {
+    constexpr int WORDS = 48;
+    int b0 = (t_offset + 257) * 6 - 16;
+    int i0 = b0 >> 5;
+    int sh = b0 & 31;
+    int i1 = i0 + 1;
+    int i2 = i0 + 2;
+    if (i0 >= WORDS) i0 -= WORDS;
+    if (i1 >= WORDS) i1 -= WORDS;
+    if (i2 >= WORDS) i2 -= WORDS;
+    uint32_t wA = ptr[i0];
+    uint32_t wB = ptr[i1];
+    uint32_t wC = ptr[i2];
+    uint32_t hi = __funnelshift_l(wB, wA, sh);
+    uint32_t lo = __funnelshift_l(wC, wB, sh);
+    uint32_t w0 = hi >> 16;
+    uint32_t w1 = (hi >> 10) & 0xffffu;
+    uint32_t w2 = (hi >> 4) & 0xffffu;
+    uint32_t w3 = __funnelshift_r(lo, hi, 30) & 0xffffu;
+    out0 = mma_decode_mul1_2(w0, w1);
+    out1 = mma_decode_mul1_2(w2, w3);
+}
+
 template <int BITS>
 __device__ __forceinline__ void mma_dq8_mul1(
     const uint32_t* ptr,
@@ -105,6 +128,9 @@ __device__ __forceinline__ void mma_dq8_mul1(
     if constexpr (BITS <= 5) {
         mma_dq4_mul1<BITS>(ptr, t_offset, f0, f1);
         mma_dq4_mul1<BITS>(ptr, t_offset + 4, f2, f3);
+    } else if constexpr (BITS == 6) {
+        mma_dq4_6bit_mul1(ptr, t_offset, f0, f1);
+        mma_dq4_6bit_mul1(ptr, t_offset + 4, f2, f3);
     } else {
         mma_dq2x2_mul1<BITS>(ptr, t_offset, f0, f1);
         mma_dq2x2_mul1<BITS>(ptr, t_offset + 4, f2, f3);
@@ -295,9 +321,10 @@ void exl3_mma_m16_mul1_k(
         for (int kt = kt_start; kt < kt_end; ++kt) {
             int cur_buf = (kt - kt_start) & 1;
             int nxt_buf = cur_buf ^ 1;
+            uint4 next_g;
             if (kt + 1 < kt_end && lane < PACKED_U4) {
                 const uint4* gn = reinterpret_cast<const uint4*>(trellis + ((size_t)(kt + 1) * N_tiles + n_tile) * PACKED_U16);
-                (nxt_buf ? s_u4_1 : s_u4_0)[lane] = mma_ld_trel_u4(gn + lane);
+                next_g = mma_ld_trel_u4(gn + lane);
             }
 
             uint32_t b00, b01, b10, b11;
@@ -319,6 +346,7 @@ void exl3_mma_m16_mul1_k(
             mma_m16n8k16_f32(c00, c01, c02, c03, a0, a1, a2, a3, b00, b01);
             mma_m16n8k16_f32(c10, c11, c12, c13, a0, a1, a2, a3, b10, b11);
             if (kt + 1 < kt_end) {
+                if (lane < PACKED_U4) (nxt_buf ? s_u4_1 : s_u4_0)[lane] = next_g;
                 __syncwarp();
             }
         }
@@ -396,7 +424,7 @@ void exl3_mma_m64_mul1_k(
     __shared__ alignas(16) union {
         struct {
             uint32_t s_packed[2][8][PACKED_U32];
-            half s_x[2][64][16];
+            half s_x[2][64][24];
         } k;
         float s_z[16][128];
     } smem;
@@ -452,6 +480,7 @@ void exl3_mma_m64_mul1_k(
 
                 #pragma unroll
                 for (int r = 0; r < 4; ++r) {
+                    if (m_base + r * 16 >= M) break;
                     int r0 = r * 16 + group_id;
                     int r1 = r0 + 8;
                     uint32_t a0 = *reinterpret_cast<const uint32_t*>(&smem.k.s_x[cur][r0][k_off0]);
@@ -731,11 +760,11 @@ __global__ void moe_build_groups_k(
     int* __restrict__ grp_lens,
     int* __restrict__ num_groups
 ) {
-    __shared__ int s_counts[256];
-    __shared__ int s_heads[256];
+    __shared__ int s_counts[512];
+    __shared__ int s_heads[512];
     int t = threadIdx.x;
-    if (t < n_local_experts) {
-        s_counts[t] = 0;
+    for (int e = t; e < n_local_experts; e += blockDim.x) {
+        s_counts[e] = 0;
     }
     __syncthreads();
     for (int p = t; p < pairs; p += blockDim.x) {
@@ -871,7 +900,7 @@ void exl3_moe_mma_grouped_m64_prerot_k(
     __shared__ alignas(16) union {
         struct {
             uint32_t s_packed[2][8][PACKED_U32];
-            half s_x[2][64][16];
+            half s_x[2][64][24];
         } k;
         float s_z[16][128];
     } smem;
@@ -930,6 +959,7 @@ void exl3_moe_mma_grouped_m64_prerot_k(
                 mma_dq8_mul1<BITS>(smem.k.s_packed[cur][warp], lane * 8, b00, b01, b10, b11);
                 #pragma unroll
                 for (int r = 0; r < 4; ++r) {
+                    if (r * 16 >= g_len) break;
                     int r0 = r * 16 + group_id;
                     int r1 = r0 + 8;
                     uint32_t a0 = *reinterpret_cast<const uint32_t*>(&smem.k.s_x[cur][r0][k_off0]);
@@ -1105,9 +1135,10 @@ void exl3_moe_mma_grouped_m16_mul1_k(
             for (int sub = 0; sub < 8; ++sub) {
                 int cur_buf = sub & 1;
                 int nxt_buf = cur_buf ^ 1;
+                uint4 next_g;
                 if (sub + 1 < 8 && lane < PACKED_U4) {
                     const uint4* gn = reinterpret_cast<const uint4*>(trellis + ((size_t)(kt0 + sub + 1) * N_tiles + n_tile) * PACKED_U16);
-                    (nxt_buf ? s_u4_1 : s_u4_0)[lane] = mma_ld_trel_u4(gn + lane);
+                    next_g = mma_ld_trel_u4(gn + lane);
                 }
                 uint32_t b00, b01, b10, b11;
                 mma_dq8_mul1<BITS>(smem.k.s_packed[cur_buf][warp], lane * 8, b00, b01, b10, b11);
@@ -1124,7 +1155,10 @@ void exl3_moe_mma_grouped_m16_mul1_k(
                 }
                 mma_m16n8k16_f32(c00, c01, c02, c03, a0, a1, a2, a3, b00, b01);
                 mma_m16n8k16_f32(c10, c11, c12, c13, a0, a1, a2, a3, b10, b11);
-                if (sub + 1 < 8) __syncwarp();
+                if (sub + 1 < 8) {
+                    if (lane < PACKED_U4) (nxt_buf ? s_u4_1 : s_u4_0)[lane] = next_g;
+                    __syncwarp();
+                }
             }
         }
         __syncthreads();
@@ -1378,7 +1412,7 @@ void exl3_batched_group_mma_m64_prerot_k(
     __shared__ alignas(16) union {
         struct {
             uint32_t s_packed[2][8][PACKED_U32];
-            half s_x[2][64][16];
+            half s_x[2][64][24];
         } k;
         float s_z[16][128];
     } smem;
@@ -1436,6 +1470,7 @@ void exl3_batched_group_mma_m64_prerot_k(
 
                 #pragma unroll
                 for (int r = 0; r < 4; ++r) {
+                    if (r * 16 >= m_len) break;
                     int r0 = r * 16 + group_id;
                     int r1 = r0 + 8;
                     uint32_t a0 = *reinterpret_cast<const uint32_t*>(&smem.k.s_x[cur][r0][k_off0]);
@@ -1584,6 +1619,7 @@ void exl3_batched_group_mma_m64_mul1_k(
                 mma_dq8_mul1<BITS>(s_packed[warp], lane * 8, b00, b01, b10, b11);
                 #pragma unroll
                 for (int r = 0; r < 4; ++r) {
+                    if (r * 16 >= m_len) break;
                     int r0 = r * 16 + group_id;
                     int r1 = r0 + 8;
                     uint32_t a0 = 0u, a1 = 0u, a2 = 0u, a3 = 0u;
@@ -1687,7 +1723,7 @@ void rad_cuda_exl3_moe_mma_f16(
 ) {
     int n_blocks = N / 128;
     int pairs = M * top_k;
-    if (M >= 2 && pairs <= 32768 && n_local_experts <= 256) {
+    if (M >= 2 && pairs <= 32768 && n_local_experts <= 512) {
         if (!g_moe_meta) {
             cudaMalloc(&g_moe_meta, 131072 * sizeof(int));
         }
@@ -1705,7 +1741,8 @@ void rad_cuda_exl3_moe_mma_f16(
             );
         }
         int max_groups = (pairs < n_local_experts + (pairs / gcap) + 1) ? pairs : (n_local_experts + (pairs / gcap) + 1);
-        int est_active = (pairs / 2 < n_local_experts) ? (pairs / 2) : n_local_experts;
+        int local_pairs = (expert_start == 0 && (n_local_experts == 384 || n_local_experts == 128)) ? pairs : (pairs / 2);
+        int est_active = (local_pairs < n_local_experts) ? local_pairs : n_local_experts;
         if (est_active < 1) est_active = 1;
         int split_k = (n_blocks * est_active < 64) ? 4 : ((n_blocks * est_active < 256 && M <= 8) ? 2 : ((n_blocks * est_active < 128) ? 2 : 1));
         if (K / 128 < split_k) split_k = K / 128;
@@ -1832,8 +1869,9 @@ void rad_cuda_exl3_mma_f16(
     int target_ctas = (M >= 64) ? 48 : 192;
     int split_k = (target_ctas + total_mn - 1) / total_mn;
     int max_sk = K / 128;
+    int cap_sk = (n_blocks == 4 && M <= 16) ? 12 : 16;
     if (split_k > max_sk) split_k = max_sk;
-    if (split_k > 16) split_k = 16;
+    if (split_k > cap_sk) split_k = cap_sk;
     if (split_k < 1) split_k = 1;
     int slice_stride = (split_k > 1 && (size_t)split_k * M * N <= MMA_SLICE_CAP) ? M : 0;
     if (split_k > 1 && slice_stride == 0) {
@@ -1874,8 +1912,9 @@ void rad_cuda_exl3_mma_swiglu_f16(
     int target_ctas = (M >= 64) ? 48 : 192;
     int split_k = (target_ctas + total_mn - 1) / total_mn;
     int max_sk = K / 128;
+    int cap_sk = (n_blocks == 4 && M <= 16) ? 12 : 16;
     if (split_k > max_sk) split_k = max_sk;
-    if (split_k > 16) split_k = 16;
+    if (split_k > cap_sk) split_k = cap_sk;
     if (split_k < 1) split_k = 1;
     int slice_stride = (split_k > 1 && (size_t)split_k * M * N <= MMA_SLICE_CAP) ? M : 0;
     if (split_k > 1 && slice_stride == 0) {

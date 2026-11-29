@@ -293,6 +293,37 @@ impl CompressorWeights {
     }
 }
 
+pub struct IndexerWeights {
+    pub wk: Option<Exl3Linear>,
+    pub k_norm: Option<CudaBuf>,
+    pub wq_b: Exl3Linear,
+    pub weights_proj: CudaBuf,
+}
+
+impl IndexerWeights {
+    pub fn load(
+        mut idx: Option<&mut SafetensorsIndex>,
+        layer_id: usize,
+        has_kv: bool,
+        comm: &mut Tp2Comm,
+    ) -> Result<Self> {
+        let p = format!("layers.{layer_id}.attn.indexer");
+        let wk = if has_kv {
+            Some(Exl3Linear::load_replicated(idx.as_deref_mut(), &format!("{p}.wk"), comm)?)
+        } else {
+            None
+        };
+        let k_norm = if has_kv {
+            Some(load_raw_buf_replicated(idx.as_deref_mut(), &format!("{p}.k_norm.weight"), comm)?)
+        } else {
+            None
+        };
+        let wq_b = Exl3Linear::load_replicated(idx.as_deref_mut(), &format!("{p}.wq_b"), comm)?;
+        let weights_proj = load_raw_buf_replicated(idx.as_deref_mut(), &format!("{p}.weights_proj.weight"), comm)?;
+        Ok(Self { wk, k_norm, wq_b, weights_proj })
+    }
+}
+
 pub struct ExpertWeights {
     pub w1: Exl3Linear,
     pub w2: Exl3Linear,
@@ -367,7 +398,6 @@ impl LayerWeights {
     ) -> Result<Self> {
         let tc = &cfg.text_config;
         let world = comm.world_size();
-        let rank = comm.rank;
 
         let groups_per_rank = tc.o_groups / world;
         let mut wo_a_slices = Vec::with_capacity(groups_per_rank);
@@ -377,29 +407,23 @@ impl LayerWeights {
             wo_a_slices.push(Exl3Linear::load_rank_only(idx.as_deref_mut(), &p0, &p1, comm)?);
         }
 
-        let exp_per_rank = n_routed_experts / world;
-        let expert_start = rank * exp_per_rank;
-        let mut experts = Vec::with_capacity(exp_per_rank);
-        for e_local in 0..exp_per_rank {
-            let e0 = e_local;
-            let e1 = e_local + exp_per_rank;
+        let expert_start = 0usize;
+        let mut experts = Vec::with_capacity(n_routed_experts);
+        for e in 0..n_routed_experts {
             experts.push(ExpertWeights {
-                w1: Exl3Linear::load_rank_only(
+                w1: Exl3Linear::load_col_shard(
                     idx.as_deref_mut(),
-                    &format!("{p}.ffn.experts.{e0}.w1"),
-                    &format!("{p}.ffn.experts.{e1}.w1"),
+                    &format!("{p}.ffn.experts.{e}.w1"),
                     comm,
                 )?,
-                w2: Exl3Linear::load_rank_only(
+                w2: Exl3Linear::load_row_shard(
                     idx.as_deref_mut(),
-                    &format!("{p}.ffn.experts.{e0}.w2"),
-                    &format!("{p}.ffn.experts.{e1}.w2"),
+                    &format!("{p}.ffn.experts.{e}.w2"),
                     comm,
                 )?,
-                w3: Exl3Linear::load_rank_only(
+                w3: Exl3Linear::load_col_shard(
                     idx.as_deref_mut(),
-                    &format!("{p}.ffn.experts.{e0}.w3"),
-                    &format!("{p}.ffn.experts.{e1}.w3"),
+                    &format!("{p}.ffn.experts.{e}.w3"),
                     comm,
                 )?,
             });

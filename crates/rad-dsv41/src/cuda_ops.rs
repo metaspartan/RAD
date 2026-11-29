@@ -88,6 +88,39 @@ extern "C" {
         stream: CudaStream,
     );
 
+    pub fn rad_cuda_exl3_cublas_f16(
+        x_in: *const c_void,
+        trellis: *const c_void,
+        suh: *const c_void,
+        svh: *const c_void,
+        w_scratch: *mut c_void,
+        y_out: *mut c_void,
+        m: i32,
+        k: i32,
+        n: i32,
+        bits: i32,
+        wht_scale: f32,
+        apply_k_wht: i32,
+        add_to_y: i32,
+        stream: CudaStream,
+    );
+
+    pub fn rad_cuda_exl3_batched_group_cublas_f16(
+        x_in: *const c_void,
+        trellis_ptrs: *const *const c_void,
+        suh_ptrs: *const *const c_void,
+        svh_ptrs: *const *const c_void,
+        w_scratch: *mut c_void,
+        y_out: *mut c_void,
+        m: i32,
+        g: i32,
+        k: i32,
+        n: i32,
+        bits: i32,
+        wht_scale: f32,
+        stream: CudaStream,
+    );
+
     pub fn rad_cuda_rms_norm_bf16w_f16(
         x: *const c_void,
         w: *const c_void,
@@ -484,6 +517,81 @@ extern "C" {
         out_id: *mut c_void,
         vocab_local: i32,
         rank: i32,
+        stream: CudaStream,
+    );
+
+    pub fn rad_cuda_idx_weights_proj_f16(
+        x: *const c_void,
+        w: *const c_void,
+        out: *mut c_void,
+        m: i32,
+        h: i32,
+        d: i32,
+        stream: CudaStream,
+    );
+
+    pub fn rad_cuda_idx_gather_comp_new_f16(
+        comp_kv: *const c_void,
+        out_tmp: *mut c_void,
+        c_start: i32,
+        n_new: i32,
+        d_start_pos: *const i32,
+        m_tokens: i32,
+        comp_ratio: i32,
+        comp_cap: i32,
+        stream: CudaStream,
+    );
+
+    pub fn rad_cuda_idx_k_norm_rope_scatter_f16(
+        k_in: *const c_void,
+        norm_w: *const c_void,
+        k_cache: *mut c_void,
+        c_start: i32,
+        n_new: i32,
+        d_start_pos: *const i32,
+        m_tokens: i32,
+        comp_ratio: i32,
+        comp_cap: i32,
+        rope_dim: i32,
+        theta: f32,
+        orig_len: i32,
+        eps: f32,
+        stream: CudaStream,
+    );
+
+    pub fn rad_cuda_idx_score_topk512_f16(
+        q_idx: *const c_void,
+        k_cache: *const c_void,
+        w_idx: *const c_void,
+        scores_scratch: *mut c_void,
+        topk_out: *mut c_void,
+        m: i32,
+        start_pos: i32,
+        d_start_pos: *const i32,
+        max_ctx: i32,
+        comp_ratio: i32,
+        n_comp_grid: i32,
+        score_stride: i32,
+        topk: i32,
+        stream: CudaStream,
+    );
+
+    pub fn rad_cuda_mqa_attn_sink_sparse_f16(
+        q: *const c_void,
+        k_cache: *const c_void,
+        comp_kv: *const c_void,
+        topk_idx: *const c_void,
+        attn_sink: *const f32,
+        out: *mut c_void,
+        split_scratch: *mut c_void,
+        m: i32,
+        n_heads: i32,
+        start_pos: i32,
+        d_start_pos: *const i32,
+        max_ctx: i32,
+        sliding_window: i32,
+        topk: i32,
+        scale: f32,
         stream: CudaStream,
     );
 }
