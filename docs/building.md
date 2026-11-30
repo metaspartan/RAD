@@ -11,6 +11,7 @@
 
 - **Inkling-2-Mini GGUF + Vision:** [unsloth/Inkling-2-Mini-GGUF](https://huggingface.co/unsloth/Inkling-2-Mini-GGUF) (`Inkling-2-Mini-UD-Q4_K_XL-v2.gguf`, `mmproj-F16.gguf`)
 - **DFlash 2 Drafter (Recommended):** [incoai/Inkling-2-Mini-DFlash2](https://huggingface.co/incoai/Inkling-2-Mini-DFlash2)
+- **LiquidAI LFM3-1.7B Tri-Hybrid:** [LiquidAI/LFM3-1.7B-GGUF](https://huggingface.co/LiquidAI/LFM3-1.7B-GGUF) (`LFM3-1.7B-QAD-Q4_0.gguf` + `tokenizer.json`)
 - **DeepSeek-V4.1-Flash-1017 EXL3:** [LibertAIDAI/DeepSeek-V4.1-Flash-1017-EXL3-2.9bpw](https://huggingface.co/LibertAIDAI/DeepSeek-V4.1-Flash-1017-EXL3-2.9bpw)
 - **FLUX.3 Klein:** See [docs/flux3.md](flux3.md)
 

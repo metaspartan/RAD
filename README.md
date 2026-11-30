@@ -11,19 +11,22 @@ It natively accelerates **Apple Silicon (M1-M5 Max)**, **AMD Radeon AI PRO R9700
 | **Inkling-2-Mini** | Metal 4 NAX + ANE, ROCm, CUDA | DFlash 2 tree speculation, DSpark, hybrid `K=128`, GPU/ANE Vision (`mmproj-F16.gguf`), 256K ctx |
 | **DeepSeek-V4.1-Flash-1017** | 2x DGX Spark (`sm_121`, CUDA + RDMA) | EXL3 `mul1` Tensor Core MMA, 384-expert EP=2 MoE, Engram FP8, DSpark MTP, DSML tools |
 | **FLUX.3 Klein (up to 4K)** | Metal 4 NAX + ANE, ROCm WMMA, CUDA Tensor Cores | W8A8 INT8 NAX / WMMA / cuBLAS DiT + tiled VAE up to `4096x4096`, OpenAI / fal.ai / ComfyUI APIs |
-| **General Dense & MoE LLMs / VLMs** | Metal 4 NAX + ANE, ROCm WMMA, CUDA Tensor Cores | **GLM-5.3-Flash (`glm5-next` MLA + mHC + KDA + DSA)**, **GLM-5 / GLM-4.5**, **Qwen3 / Qwen3-MoE / Qwen3-VL / Qwen3.8**, **Llama 3.x / Llama 4 (MoE + iRoPE)**, **Gemma 2/3/4**, **LFM2 / LFM3**, **PrismML Bonsai (1-bit / 2-bit)**, **BitNet (1.58-bit ternary)**, **Mistral 3 / Mixtral**, **DeepSeek-V3/R1 (MLA)**, **Phi-4**, **gpt-oss**, **MiniMax-M2**, **Olmo 2/3**, **Cohere** |
+| **General Dense & Hybrid LLMs / VLMs** | Metal 4 NAX + ANE, ROCm WMMA, CUDA Tensor Cores | **LiquidAI LFM3-1.7B (Tri-Hybrid ShortConv + SWA + Partial-RoPE Full Attn)**, **LFM2 / LFM2.5 / LFM2-MoE**, **GLM-5.3-Flash (`glm5-next` MLA + mHC + KDA + DSA)**, **GLM-5 / GLM-4.5**, **Qwen3 / Qwen3-MoE / Qwen3-VL / Qwen3.8**, **Llama 3.x / Llama 4 (MoE + iRoPE)**, **Gemma 2/3/4**, **PrismML Bonsai (1-bit / 2-bit)**, **BitNet (1.58-bit ternary)**, **Mistral 3 / Mixtral**, **DeepSeek-V3/R1 (MLA)**, **Phi-4**, **gpt-oss**, **MiniMax-M2**, **Olmo 2/3**, **Cohere** |
 
 **Weight Formats:** GGUF (`Q1_0` Bonsai 1-bit, `Q2_0` Bonsai/Ternary 2-bit, `TQ1_0`, `TQ2_0`, `Q2_K`, `Q3_K`, `IQ2_XXS`, `IQ2_XS`, `IQ2_S`, `IQ3_XXS`, `IQ3_S`, `Q4_0`, `Q4_K_M`, `Q4_K_XL`, `Q5_K`, `Q6_K`, `Q8_0`, `IQ4_NL`, `IQ4_XS`, `MXFP4`, `NVFP4`, `FP8`, `BF16`, `F16`, `F32`) and Safetensors (`BF16`, `F16`, `F32`, block-scaled `FP8`, `MXFP4`, `NVFP4`, `MLX 2/3/4/5/6/8-bit`).
 
 ## Headline Benchmarks
+
+![RAD Cross-Hardware & Cross-Engine Speedup Overview](assets/rad_hardware_overview.svg)
 
 | Platform | Workload | RAD Performance | Comparison |
 | --- | --- | --- | --- |
 | **Apple M5 Max (Metal 4 NAX)** | Inkling-2-Mini `UD-Q4_K_M` + DFlash2 (5-prompt avg / peak) | **`214.9 avg` / `276.1 tok/s`** (`865.4 ms` 3K TTFT, `7.0 ms` warm) | **`+17.1%` avg (`+38%` Math)** vs Splash 1.7.3 (`183.5`), **`3.19x`** oMLX, **`5.84x`** mlx-serve |
 | **Apple M5 Max (Metal 4 NAX)** | Inkling-2-Mini `UD-Q4_K_XL-v2` + DFlash2 (5-prompt avg / peak) | **`217.0 avg` / `271.4 tok/s`** (`864.3 ms` 3K TTFT, `22.9 ms/r`) | **`+44.3%`** vs Splash 1.7.3 (`150.4`), **`1.22x`** faster 3K TTFT (`-189 ms`) |
 | **Apple M5 Max (Metal 4 NAX)** | Inkling-2-Mini Vision (`mmproj-F16.gguf`, Cold / Turn 2) | **`152.1 ms`** / **`57.3 ms`** (`194.4` / `253.4 tok/s`) | **`2.18x`** / **`2.22x`** faster TTFT & **`1.36x-1.77x`** decode vs Splash 1.7.3 |
+| **Apple M5 Max (Metal 4 NAX)** | LiquidAI LFM3-1.7B Tri-Hybrid (`QAD-Q4_0`, Short / 2K ctx / PP2048) | **`288.3` CLI / `285.4` Short / `275.1 tok/s` @ 2K** (`13,039 tok/s` PP) | **`3.52x`** faster 2K decode via fused ShortConv/GU-Act/RMSNorm + Split-K GQA (`14.7 ms` TTFT) |
 | **Apple M5 Max (Metal 4 NAX)** | FLUX.3 Klein (`512px` / `1024px` / `2K` / `4K`, 4 steps) | **`0.68 s`** warm (`0.74 s` cold) / **`2.62 s`** warm (`2.67 s` cold) / **`16.36 s`** / **`49.54 s`** | **`1.49x-1.95x`** faster than `mflux 0.24.0` (`MLX 0.32.5`) across all sizes (`9.20 s` 16-step 1024px) |
-| **Apple M4 Pro (Apple9 + ANE)** | Inkling-2-Mini (`DFlash 2`) + ANE ViT (`1024x4096` MLP) | **`116.1 tok/s`** Math / **`174.0`** Long3K / **`2.57 s`** 1K TTFT | Zero-spill `32x64` SG Q4/F32/BF16 + SG LoopCtrl + pipelined MoE, **`3.91 ms`** ANE MLP |
+| **Apple M4 Pro (Apple9 + ANE)** | Inkling-2-Mini (`DFlash 2`) + LFM3-1.7B + ANE ViT (`1024x4096`) | **`174.0`** Long3K / **`149.5`** LFM3 (`142.1` @ 2K) / **`3.91 ms`** ANE MLP | Zero-spill `32x64` SG Q4/F32/BF16 + fused Apple9 Q4/Split-K GQA + CoreML ANE |
 | **AMD R9700 (`gfx1201`, ROCm 10.2)** | Inkling-2-Mini (`DFlash 2` / Hybrid `K=128` / `B=16`) | **`302.2`** / **`1,224.9`** / **`4,103.8 agg tok/s`** | **`4.29x-17.37x`** decode & **`5.79x`** `pp2048` vs `llama.cpp` |
 | **AMD R9700 (`gfx1201`, ROCm 10.2)** | FLUX.3 RDNA 4 WMMA Kernels (Q4 GEMM / Bidir Attn / VAE Conv) | **`82.1`** / **`30.9`** / **`15.5 TFLOPS`** | `0.24 ms` / `0.42 ms` / `0.31 ms` (`1.9e-5` parity) |
 | **2x DGX Spark (`sm_121`, CUDA)** | DeepSeek-V4.1-Flash-1017 EXL3 (`TP=2` RDMA) | **`63.3`** pure / **`269.5 tok/s`** hybrid (`132.5 ms` TTFT) | **`2.0x`** faster TTFT vs vLLM, `7 us` ConnectX-7 RDMA AllReduce |

@@ -71,6 +71,7 @@ struct Xf16Slot {
 };
 extern "C" int rad_mtl_try_consume_adaln_i8(const float* x, int k, int b, void** out_xi8, void** out_sx);
 extern "C" int rad_mtl_q8_tp_i8_prefill(hipStream_t s, const void* wtp, void* xi8, void* sx, float* y, int n, int k, int b);
+extern "C" int rad_mtl_nax_gemv_q4_tp_b1(hipStream_t s, const uint8_t* w, const void* xq, float* y, int n, int k);
 static Xf16Slot g_xf16_slots[16] = {};
 static int g_xf16_next = 0;
 static void* g_tmp_xh = nullptr;
@@ -623,8 +624,7 @@ int rad_gemm_q4_0_sudot4(hipStream_t s, const uint8_t* w, const void* xq, float*
     GemmParams p{n, k, b, 1.0f};
     if (g_tp_q4.count(w) > 0 && rad_mtl_has_nax() && (k & 31) == 0) {
         if (b == 1) {
-            rad_mtl_dispatch(s, "mtl_nax_gemv_q4_0_tp_b1", cdiv(n, 32), 1, 1, 128, 1, 1, bufs, 3, &p, sizeof(p));
-            return 0;
+            return rad_mtl_nax_gemv_q4_tp_b1(s, w, xq, y, n, k);
         }
         void* xh = find_xf16_slot(xq);
         if (xh != nullptr) {
@@ -702,6 +702,8 @@ int rad_gemm_q4_0_sudot4(hipStream_t s, const uint8_t* w, const void* xq, float*
     }
     if (b == 1 && (k >> 5) <= 72) {
         rad_mtl_dispatch(s, "mtl_gemv_q4_0_b1", cdiv(n, 32), 1, 1, 128, 1, 1, bufs, 3, &p, sizeof(p));
+    } else if (b == 1) {
+        rad_mtl_dispatch(s, "mtl_gemv_q4_0_b1_anyk", cdiv(n, 32), 1, 1, 128, 1, 1, bufs, 3, &p, sizeof(p));
     } else if (b >= 32 && k <= 4096 && rad_mtl_has_nax() && (k & 31) == 0 && find_xf16_slot(xq) != nullptr) {
         void* xh = find_xf16_slot(xq);
         const void* fbufs[3] = {w, xh, y};

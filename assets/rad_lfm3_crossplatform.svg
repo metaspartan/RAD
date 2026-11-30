@@ -1,0 +1,83 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 960 620" width="960" height="620">
+  <defs>
+    <linearGradient id="bg" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="#0b1020"/>
+      <stop offset="100%" stop-color="#11192e"/>
+    </linearGradient>
+    <linearGradient id="emeraldGrad" x1="0" y1="0" x2="1" y2="0">
+      <stop offset="0%" stop-color="#059669"/>
+      <stop offset="100%" stop-color="#34d399"/>
+    </linearGradient>
+    <linearGradient id="cyanGrad" x1="0" y1="0" x2="1" y2="0">
+      <stop offset="0%" stop-color="#0284c7"/>
+      <stop offset="100%" stop-color="#38bdf8"/>
+    </linearGradient>
+    <linearGradient id="amberGrad" x1="0" y1="0" x2="1" y2="0">
+      <stop offset="0%" stop-color="#d97706"/>
+      <stop offset="100%" stop-color="#fbbf24"/>
+    </linearGradient>
+    <linearGradient id="violetGrad" x1="0" y1="0" x2="1" y2="0">
+      <stop offset="0%" stop-color="#7c3aed"/>
+      <stop offset="100%" stop-color="#a78bfa"/>
+    </linearGradient>
+    <linearGradient id="slateGrad" x1="0" y1="0" x2="1" y2="0">
+      <stop offset="0%" stop-color="#475569"/>
+      <stop offset="100%" stop-color="#64748b"/>
+    </linearGradient>
+    <linearGradient id="roseGrad" x1="0" y1="0" x2="1" y2="0">
+      <stop offset="0%" stop-color="#e11d48"/>
+      <stop offset="100%" stop-color="#fb7185"/>
+    </linearGradient>
+  </defs>
+  <rect width="960" height="620" rx="16" fill="url(#bg)"/>
+  <rect x="1" y="1" width="958" height="618" rx="15" fill="none" stroke="#1e293b" stroke-width="2"/>
+  <text x="36" y="44" font-family="system-ui, -apple-system, Segoe UI, Roboto, sans-serif" font-size="22" font-weight="700" fill="#f8fafc">LiquidAI LFM3-1.7B Tri-Hybrid (QAD-Q4_0) &amp; Native Low-Bit Benchmarks</text>
+  <text x="36" y="68" font-family="system-ui, -apple-system, Segoe UI, Roboto, sans-serif" font-size="13" fill="#94a3b8">Fused ShortConv + SWA + Full Attention (Partial RoPE + Head Gate) + Split-K GQA + Fused GU-Act-Q8 across Metal, ROCm &amp; CUDA</text>
+  <rect x="36" y="84" width="12" height="12" rx="3" fill="url(#emeraldGrad)"/>
+  <text x="54" y="95" font-family="system-ui, -apple-system, Segoe UI, Roboto, sans-serif" font-size="12" font-weight="600" fill="#34d399">RAD M5 Max (Metal 4 NAX Fused + Split-K)</text>
+  <rect x="330" y="84" width="12" height="12" rx="3" fill="url(#cyanGrad)"/>
+  <text x="348" y="95" font-family="system-ui, -apple-system, Segoe UI, Roboto, sans-serif" font-size="12" fill="#38bdf8">RAD M4 Pro (Apple9 Non-NAX Fused + Split-K)</text>
+  <rect x="640" y="84" width="12" height="12" rx="3" fill="url(#slateGrad)"/>
+  <text x="658" y="95" font-family="system-ui, -apple-system, Segoe UI, Roboto, sans-serif" font-size="12" fill="#94a3b8">RAD M5 Max Pre-Optimization Baseline</text>
+  <text x="36" y="130" font-family="system-ui, -apple-system, Segoe UI, Roboto, sans-serif" font-size="14" font-weight="700" fill="#e2e8f0">LFM3-1.7B Decode Throughput Across Context Lengths (tok/s, Higher is Better)</text>
+  <text x="36" y="182" font-family="system-ui, -apple-system, Segoe UI, Roboto, sans-serif" font-size="12.5" font-weight="600" fill="#e2e8f0">Short Context (28 tok)</text>
+  <rect x="215" y="148" width="323" height="18" rx="4" fill="url(#emeraldGrad)"/>
+  <text x="546" y="161" font-family="system-ui, -apple-system, Segoe UI, Roboto, sans-serif" font-size="11.5" font-weight="700" fill="#34d399">285.4 tok/s (288.3 CLI, 14.7ms TTFT, +43% vs base)</text>
+  <rect x="215" y="172" width="169" height="18" rx="4" fill="url(#cyanGrad)"/>
+  <text x="392" y="185" font-family="system-ui, -apple-system, Segoe UI, Roboto, sans-serif" font-size="11.5" fill="#38bdf8">149.5 tok/s (67.1ms TTFT, 20-core Apple9)</text>
+  <rect x="215" y="196" width="226" height="18" rx="4" fill="url(#slateGrad)"/>
+  <text x="449" y="209" font-family="system-ui, -apple-system, Segoe UI, Roboto, sans-serif" font-size="11.5" fill="#94a3b8">199.5 tok/s (unfused baseline)</text>
+  <text x="36" y="270" font-family="system-ui, -apple-system, Segoe UI, Roboto, sans-serif" font-size="12.5" font-weight="600" fill="#e2e8f0">PP512 Context (530 tok)</text>
+  <rect x="215" y="236" width="318" height="18" rx="4" fill="url(#emeraldGrad)"/>
+  <text x="541" y="249" font-family="system-ui, -apple-system, Segoe UI, Roboto, sans-serif" font-size="11.5" font-weight="700" fill="#34d399">280.3 tok/s (75.1ms TTFT, 7,054 tok/s PP, 2.00x)</text>
+  <rect x="215" y="260" width="165" height="18" rx="4" fill="url(#cyanGrad)"/>
+  <text x="388" y="273" font-family="system-ui, -apple-system, Segoe UI, Roboto, sans-serif" font-size="11.5" fill="#38bdf8">145.8 tok/s (470.4ms TTFT, -2.5% vs short)</text>
+  <rect x="215" y="284" width="159" height="18" rx="4" fill="url(#slateGrad)"/>
+  <text x="382" y="297" font-family="system-ui, -apple-system, Segoe UI, Roboto, sans-serif" font-size="11.5" fill="#94a3b8">140.2 tok/s (serial GQA baseline)</text>
+  <text x="36" y="358" font-family="system-ui, -apple-system, Segoe UI, Roboto, sans-serif" font-size="12.5" font-weight="600" fill="#e2e8f0">PP2048 Context (2,194 tok)</text>
+  <rect x="215" y="324" width="312" height="18" rx="4" fill="url(#emeraldGrad)"/>
+  <text x="535" y="337" font-family="system-ui, -apple-system, Segoe UI, Roboto, sans-serif" font-size="11.5" font-weight="700" fill="#34d399">275.1 tok/s (168.3ms TTFT, 13,039 tok/s PP, 3.52x)</text>
+  <rect x="215" y="348" width="161" height="18" rx="4" fill="url(#cyanGrad)"/>
+  <text x="384" y="361" font-family="system-ui, -apple-system, Segoe UI, Roboto, sans-serif" font-size="11.5" fill="#38bdf8">142.1 tok/s (rock-steady -4.9% at 2K ctx)</text>
+  <rect x="215" y="372" width="89" height="18" rx="4" fill="url(#slateGrad)"/>
+  <text x="312" y="385" font-family="system-ui, -apple-system, Segoe UI, Roboto, sans-serif" font-size="11.5" fill="#94a3b8">78.2 tok/s (serial GQA baseline)</text>
+  <line x1="36" y1="416" x2="924" y2="416" stroke="#1e293b" stroke-width="1.5"/>
+  <text x="36" y="440" font-family="system-ui, -apple-system, Segoe UI, Roboto, sans-serif" font-size="14" font-weight="700" fill="#e2e8f0">M5 Max Prefill Roofline &amp; Native Bonsai 1-Bit (Q1_0) / 2-Bit (Q2_0) GPU Kernel Speedups</text>
+  <rect x="36" y="458" width="212" height="106" rx="10" fill="#0f172a" stroke="#1e293b" stroke-width="1.5"/>
+  <text x="50" y="484" font-family="system-ui, -apple-system, Segoe UI, Roboto, sans-serif" font-size="12" font-weight="600" fill="#94a3b8">LFM3 PP2048 Prefill</text>
+  <text x="50" y="518" font-family="system-ui, -apple-system, Segoe UI, Roboto, sans-serif" font-size="17.5" font-weight="700" fill="#34d399">13,039 tok/s</text>
+  <text x="50" y="544" font-family="system-ui, -apple-system, Segoe UI, Roboto, sans-serif" font-size="10.8" fill="#cbd5e1">168.3 ms TTFT (2,194 tok)</text>
+  <rect x="261" y="458" width="212" height="106" rx="10" fill="#0f172a" stroke="#1e293b" stroke-width="1.5"/>
+  <text x="275" y="484" font-family="system-ui, -apple-system, Segoe UI, Roboto, sans-serif" font-size="12" font-weight="600" fill="#94a3b8">LFM3 Cold Load</text>
+  <text x="275" y="518" font-family="system-ui, -apple-system, Segoe UI, Roboto, sans-serif" font-size="17.5" font-weight="700" fill="#38bdf8">0.48 s</text>
+  <text x="275" y="544" font-family="system-ui, -apple-system, Segoe UI, Roboto, sans-serif" font-size="10.8" fill="#cbd5e1">24 layers, 0 KV on ShortConv</text>
+  <rect x="486" y="458" width="212" height="106" rx="10" fill="#0f172a" stroke="#1e293b" stroke-width="1.5"/>
+  <text x="500" y="484" font-family="system-ui, -apple-system, Segoe UI, Roboto, sans-serif" font-size="12" font-weight="600" fill="#94a3b8">Bonsai Q1_0 (1.125 bpw)</text>
+  <text x="500" y="518" font-family="system-ui, -apple-system, Segoe UI, Roboto, sans-serif" font-size="17.5" font-weight="700" fill="#fbbf24">13.6 us / 116.8 us</text>
+  <text x="500" y="544" font-family="system-ui, -apple-system, Segoe UI, Roboto, sans-serif" font-size="10.8" fill="#cbd5e1">3.54x decode (174 GB/s) | 8.36x PF</text>
+  <rect x="711" y="458" width="212" height="106" rx="10" fill="#0f172a" stroke="#1e293b" stroke-width="1.5"/>
+  <text x="725" y="484" font-family="system-ui, -apple-system, Segoe UI, Roboto, sans-serif" font-size="12" font-weight="600" fill="#94a3b8">Bonsai Q2_0 (2.25 bpw)</text>
+  <text x="725" y="518" font-family="system-ui, -apple-system, Segoe UI, Roboto, sans-serif" font-size="17.5" font-weight="700" fill="#a78bfa">16.4 us / 119.9 us</text>
+  <text x="725" y="544" font-family="system-ui, -apple-system, Segoe UI, Roboto, sans-serif" font-size="10.8" fill="#cbd5e1">287 GB/s decode | 4.93x PF (36 TF)</text>
+  <text x="36" y="602" font-family="system-ui, -apple-system, Segoe UI, Roboto, sans-serif" font-size="11" fill="#64748b">Measured live on Apple M5 Max (128 GB, Metal 4 NAX) and Apple M4 Pro (64 GB, Apple9). Same LiquidAI/LFM3-1.7B-QAD-Q4_0.gguf, temp=0.0.</text>
+</svg>

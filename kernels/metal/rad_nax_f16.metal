@@ -1441,18 +1441,20 @@ kernel void mtl_nax_gemv_q4_0_tp_b1(
         uint4 wv = reinterpret_cast<const device uint4*>(bp)[lane];
         half4 dw = reinterpret_cast<const device half4*>(bp + 512ul)[cy];
         const device q8_1_blk& xb = xq[b];
-        short4 qlo = short4(xb.q[cx]);
-        short4 qhi = short4(xb.q[4 + cx]);
+        half4 hqlo = half4(xb.q[cx]);
+        half4 hqhi = half4(xb.q[4 + cx]);
+        float qsum8 = 8.0f * (float(hqlo.x) + float(hqlo.y) + float(hqlo.z) + float(hqlo.w)
+                            + float(hqhi.x) + float(hqhi.y) + float(hqhi.z) + float(hqhi.w));
         float xd = xb.d;
         uint w[4] = {wv.x, wv.y, wv.z, wv.w};
         float d[4] = {float(dw.x) * xd, float(dw.y) * xd, float(dw.z) * xd, float(dw.w) * xd};
         #pragma unroll
         for (int q = 0; q < 4; ++q) {
-            short4 lo = short4(as_type<uchar4>(w[q] & 0x0f0f0f0fu)) - short4(8);
-            short4 hi = short4(as_type<uchar4>((w[q] >> 4) & 0x0f0f0f0fu)) - short4(8);
-            short4 prod = lo * qlo + hi * qhi;
-            int si = int(prod.x) + int(prod.y) + int(prod.z) + int(prod.w);
-            acc[q] = fma(d[q], float(si), acc[q]);
+            half4 lo = half4(as_type<uchar4>(w[q] & 0x0f0f0f0fu));
+            half4 hi = half4(as_type<uchar4>((w[q] >> 4) & 0x0f0f0f0fu));
+            half4 prod = fma(lo, hqlo, hi * hqhi);
+            float si = (float(prod.x) + float(prod.y) + float(prod.z) + float(prod.w)) - qsum8;
+            acc[q] = fma(d[q], si, acc[q]);
         }
     }
     #pragma unroll

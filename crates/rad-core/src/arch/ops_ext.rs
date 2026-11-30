@@ -114,6 +114,65 @@ extern "C" {
         k: i32,
         b: i32,
     ) -> i32;
+    pub fn rad_llm_lfm_shortconv(
+        s: HipStream,
+        bcx: *const f32,
+        conv_w: *const f32,
+        state: *mut f32,
+        out: *mut f32,
+        out_q8: *mut core::ffi::c_void,
+        d_dim: i32,
+        l_cache: i32,
+        b: i32,
+        write_q8: i32,
+    ) -> i32;
+    pub fn rad_llm_head_gate_mul(
+        s: HipStream,
+        attn_out: *mut f32,
+        gate_logits: *const f32,
+        out_q8: *mut core::ffi::c_void,
+        n_head: i32,
+        dh: i32,
+        b: i32,
+        write_q8: i32,
+    ) -> i32;
+    pub fn rad_llm_post_res_rmsnorm_q8(
+        s: HipStream,
+        cur: *mut f32,
+        delta: *const f32,
+        post_w: *const f32,
+        norm_w: *const f32,
+        norm_out: *mut f32,
+        q8_out: *mut core::ffi::c_void,
+        n: i32,
+        b: i32,
+        eps: f32,
+        weight_offset: f32,
+        write_q8: i32,
+    ) -> i32;
+    pub fn rad_llm_gu_act_q8_b1(
+        s: HipStream,
+        w_gate: *const u8,
+        w_up: *const u8,
+        xq: *const core::ffi::c_void,
+        out_q8: *mut core::ffi::c_void,
+        n_ff: i32,
+        k_dim: i32,
+        act_kind: i32,
+    ) -> i32;
+    pub fn rad_llm_qkv_b1(
+        s: HipStream,
+        wq: *const u8,
+        wk: *const u8,
+        wv: *const u8,
+        xq: *const core::ffi::c_void,
+        q_out: *mut f32,
+        k_out: *mut f32,
+        v_out: *mut f32,
+        n_q: i32,
+        n_kv: i32,
+        k_dim: i32,
+    ) -> i32;
 
     pub fn rad_flux_adaln_mod(
         s: HipStream,

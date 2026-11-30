@@ -43,9 +43,12 @@ pub struct LlmConfig {
     pub head_dim: usize,
     pub vocab_size: usize,
     pub rope_dim: usize,
+    pub rope_dim_full: usize,
+    pub rope_full_head_split: bool,
     pub rope_theta: f32,
     pub rope_theta_local: f32,
     pub rope_neox: bool,
+    pub conv_l_cache: usize,
     pub rms_eps: f32,
     pub norm_weight_offset: f32,
     pub embd_scale: f32,
@@ -152,7 +155,17 @@ impl LlmConfig {
         let n_embd = g.kv_u64(&format!("{p}.embedding_length")).unwrap_or(2048) as usize;
         let n_ff = g.kv_u64(&format!("{p}.feed_forward_length")).unwrap_or(n_embd as u64 * 3) as usize;
         let n_head = g.kv_u64(&format!("{p}.attention.head_count")).unwrap_or(16) as usize;
-        let n_head_kv = g.kv_u64(&format!("{p}.attention.head_count_kv")).unwrap_or(n_head as u64) as usize;
+        let kv_arr_opt = g.kv_u32_arr(&format!("{p}.attention.head_count_kv"));
+        let n_head_kv = g
+            .kv_u64(&format!("{p}.attention.head_count_kv"))
+            .map(|v| v as usize)
+            .or_else(|| {
+                kv_arr_opt
+                    .as_ref()
+                    .and_then(|arr| arr.iter().copied().find(|&v| v > 0))
+                    .map(|v| v as usize)
+            })
+            .unwrap_or(n_head);
         let head_dim = g
             .kv_u64(&format!("{p}.attention.key_length"))
             .map(|v| v as usize)
@@ -161,17 +174,20 @@ impl LlmConfig {
             .kv_u64(&format!("{p}.rope.dimension_count"))
             .map(|v| v as usize)
             .unwrap_or(head_dim);
+        let rope_full_head_split = arch == ArchKind::Lfm && (arch_str == "lfm3" || g.has_tensor("rope_freqs.weight"));
+        let rope_dim_full = if rope_full_head_split { head_dim / 2 } else { rope_dim };
         let rope_theta = g.kv_f32(&format!("{p}.rope.freq_base")).unwrap_or(1000000.0);
         let rope_theta_local = g
             .kv_f32(&format!("{p}.rope.freq_base_local"))
-            .unwrap_or(if arch == ArchKind::Gemma { 10000.0 } else { rope_theta });
+            .or_else(|| g.kv_f32(&format!("{p}.rope.freq_base_swa")))
+            .unwrap_or(if arch == ArchKind::Gemma || arch == ArchKind::Lfm { 10000.0 } else { rope_theta });
         let rms_eps = g.kv_f32(&format!("{p}.attention.layer_norm_rms_epsilon")).unwrap_or(1e-6);
         let vocab_size = g
             .tensors
             .get("token_embd.weight")
             .map(|t| t.dims[1] as usize)
             .unwrap_or(151936);
-        let has_qk_norm = g.has_tensor("blk.0.attn_q_norm.weight");
+        let has_qk_norm = (0..n_layer).any(|li| g.has_tensor(&format!("blk.{li}.attn_q_norm.weight")));
         let has_post_attn_norm = g.has_tensor("blk.0.post_attention_norm.weight");
         let has_post_ffn_norm = g.has_tensor("blk.0.post_ffw_norm.weight");
         let tie_word_embeddings = !g.has_tensor("output.weight");
@@ -183,7 +199,11 @@ impl LlmConfig {
         let swa_pat = g.kv_u64(&format!("{p}.attention.sliding_window_pattern")).unwrap_or(0) as usize;
         let mut layer_is_swa = vec![false; n_layer];
         let mut layer_no_rope = vec![false; n_layer];
-        if swa_window > 0 {
+        if let Some(swa_arr) = g.kv_bool_arr(&format!("{p}.attention.sliding_window_pattern")) {
+            for (li, &v) in swa_arr.iter().enumerate().take(n_layer) {
+                layer_is_swa[li] = v;
+            }
+        } else if swa_window > 0 {
             if swa_pat > 1 {
                 for li in 0..n_layer {
                     layer_is_swa[li] = ((li + 1) % swa_pat) != 0;
@@ -237,8 +257,12 @@ impl LlmConfig {
         let hc_eps = g.kv_f32(&format!("{p}.hyper_connection.epsilon")).unwrap_or(1e-6);
         let kda_head_dim = g.kv_u64(&format!("{p}.kda.head_dim")).unwrap_or(0) as usize;
         let ssm_d_conv = g.kv_u64(&format!("{p}.ssm.conv_kernel")).unwrap_or(0) as usize;
+        let conv_l_cache = g
+            .kv_u64(&format!("{p}.shortconv.l_cache"))
+            .map(|v| v as usize)
+            .unwrap_or(if arch_str == "lfm3" { 7 } else if arch == ArchKind::Lfm { 3 } else { 0 });
         let mut layer_is_linear = vec![false; n_layer];
-        if let Some(kv_arr) = g.kv_u32_arr(&format!("{p}.attention.head_count_kv")) {
+        if let Some(kv_arr) = kv_arr_opt {
             for (li, &v) in kv_arr.iter().enumerate().take(n_layer) {
                 layer_is_linear[li] = v == 0;
             }
@@ -272,9 +296,12 @@ impl LlmConfig {
             head_dim,
             vocab_size,
             rope_dim,
+            rope_dim_full,
+            rope_full_head_split,
             rope_theta,
             rope_theta_local,
             rope_neox,
+            conv_l_cache,
             rms_eps,
             norm_weight_offset,
             embd_scale,
@@ -339,18 +366,40 @@ impl LlmConfig {
         let n_head = tc["num_attention_heads"].as_u64().unwrap_or(16) as usize;
         let n_head_kv = tc["num_key_value_heads"].as_u64().unwrap_or(n_head as u64) as usize;
         let head_dim = tc["head_dim"].as_u64().map(|v| v as usize).unwrap_or(n_embd / n_head.max(1));
-        let partial = tc["partial_rotary_factor"].as_f64().unwrap_or(1.0);
+        let partial = tc
+            .get("partial_rotary_factor")
+            .and_then(|v| v.as_f64())
+            .unwrap_or(1.0);
+        let full_partial = tc
+            .get("rope_parameters")
+            .and_then(|r| r.get("full_attention"))
+            .and_then(|f| f.get("partial_rotary_factor"))
+            .and_then(|v| v.as_f64())
+            .unwrap_or(partial);
         let rope_dim = ((head_dim as f64) * partial).round() as usize;
+        let rope_dim_full = ((head_dim as f64) * full_partial).round() as usize;
+        let rope_full_head_split = arch == ArchKind::Lfm && full_partial < 0.999;
         let rope_theta = tc
             .get("rope_theta")
             .and_then(|v| v.as_f64())
+            .or_else(|| tc.get("rope_parameters").and_then(|r| r.get("full_attention")).and_then(|f| f.get("rope_theta")).and_then(|v| v.as_f64()))
             .or_else(|| tc.get("rope_parameters").and_then(|r| r.get("rope_theta")).and_then(|v| v.as_f64()))
             .unwrap_or(1000000.0) as f32;
         let rope_theta_local = tc
             .get("rope_local_base_freq")
             .and_then(|v| v.as_f64())
-            .unwrap_or(if arch == ArchKind::Gemma { 10000.0 } else { rope_theta as f64 }) as f32;
-        let rms_eps = tc["rms_norm_eps"].as_f64().unwrap_or(1e-6) as f32;
+            .or_else(|| tc.get("rope_parameters").and_then(|r| r.get("sliding_attention")).and_then(|s| s.get("rope_theta")).and_then(|v| v.as_f64()))
+            .unwrap_or(if arch == ArchKind::Gemma || arch == ArchKind::Lfm { 10000.0 } else { rope_theta as f64 }) as f32;
+        let rms_eps = tc
+            .get("rms_norm_eps")
+            .or_else(|| tc.get("norm_eps"))
+            .and_then(|v| v.as_f64())
+            .unwrap_or(1e-6) as f32;
+        let conv_l_cache = tc
+            .get("conv_L_cache")
+            .and_then(|v| v.as_u64())
+            .map(|v| v as usize)
+            .unwrap_or(if mt == "lfm3" { 7 } else if arch == ArchKind::Lfm { 3 } else { 0 });
         let vocab_size = tc["vocab_size"].as_u64().unwrap_or(151936) as usize;
         let weight_prefix = if st.has_tensor("model.language_model.embed_tokens.weight") {
             "model.language_model.".to_string()
@@ -515,9 +564,12 @@ impl LlmConfig {
             head_dim,
             vocab_size,
             rope_dim,
+            rope_dim_full,
+            rope_full_head_split,
             rope_theta,
             rope_theta_local,
             rope_neox: true,
+            conv_l_cache,
             rms_eps,
             norm_weight_offset,
             embd_scale,

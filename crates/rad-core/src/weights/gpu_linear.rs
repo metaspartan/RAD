@@ -51,15 +51,11 @@ impl GpuLinear {
                     }
                 }
                 LinearFormat::Q8_0 => {
-                    if b == 1 {
-                        ops::rad_gemv_q8_0(stream, self.w.ptr as *const u8, x_f32, y_f32, n, k)
+                    let qrc = ops::rad_quantize_q8_1(stream, x_f32, x_q8_scratch, k, b);
+                    if qrc != 0 {
+                        qrc
                     } else {
-                        let qrc = ops::rad_quantize_q8_1(stream, x_f32, x_q8_scratch, k, b);
-                        if qrc != 0 {
-                            qrc
-                        } else {
-                            ops::rad_gemm_q8_0_sudot4(stream, self.w.ptr as *const u8, x_q8_scratch, y_f32, n, k, b)
-                        }
+                        ops::rad_gemm_q8_0_sudot4(stream, self.w.ptr as *const u8, x_q8_scratch, y_f32, n, k, b)
                     }
                 }
                 LinearFormat::Bf16 => {
