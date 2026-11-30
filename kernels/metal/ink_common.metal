@@ -1914,7 +1914,9 @@ kernel void mtl_mix_batch_1(
     threadgroup float red_dt[16][6];
     threadgroup float scores[16];
     float4 c0 = cur4[j0], c1 = cur4[j1], c2 = cur4[j2];
-    float4 b0_0(0.0f), b0_1(0.0f), b0_2(0.0f), b1_0(0.0f), b1_1(0.0f), b1_2(0.0f), b2_0(0.0f), b2_1(0.0f), b2_2(0.0f);
+    float4 b0_0(0.0f), b0_1(0.0f), b0_2(0.0f), b1_0(0.0f), b1_1(0.0f), b1_2(0.0f);
+    float4 b2_0(0.0f), b2_1(0.0f), b2_2(0.0f), b3_0(0.0f), b3_1(0.0f), b3_2(0.0f);
+    float4 b4_0(0.0f), b4_1(0.0f), b4_2(0.0f), b5_0(0.0f), b5_1(0.0f), b5_2(0.0f);
     for (int s = 0; s < n_states; ++s) {
         float4 v0, v1, v2;
         if (s < p.n_blocks) {
@@ -1923,6 +1925,9 @@ kernel void mtl_mix_batch_1(
             if (s == 0) { b0_0 = v0; b0_1 = v1; b0_2 = v2; }
             else if (s == 1) { b1_0 = v0; b1_1 = v1; b1_2 = v2; }
             else if (s == 2) { b2_0 = v0; b2_1 = v1; b2_2 = v2; }
+            else if (s == 3) { b3_0 = v0; b3_1 = v1; b3_2 = v2; }
+            else if (s == 4) { b4_0 = v0; b4_1 = v1; b4_2 = v2; }
+            else if (s == 5) { b5_0 = v0; b5_1 = v1; b5_2 = v2; }
         } else {
             v0 = c0; v1 = c1; v2 = c2;
         }
@@ -1955,7 +1960,10 @@ kernel void mtl_mix_batch_1(
     if (p.n_blocks > 0) { float scs = scores[0]; a0 = fma(float4(scs), b0_0, a0); a1 = fma(float4(scs), b0_1, a1); a2 = fma(float4(scs), b0_2, a2); }
     if (p.n_blocks > 1) { float scs = scores[1]; a0 = fma(float4(scs), b1_0, a0); a1 = fma(float4(scs), b1_1, a1); a2 = fma(float4(scs), b1_2, a2); }
     if (p.n_blocks > 2) { float scs = scores[2]; a0 = fma(float4(scs), b2_0, a0); a1 = fma(float4(scs), b2_1, a1); a2 = fma(float4(scs), b2_2, a2); }
-    for (int s = 3; s < p.n_blocks; ++s) {
+    if (p.n_blocks > 3) { float scs = scores[3]; a0 = fma(float4(scs), b3_0, a0); a1 = fma(float4(scs), b3_1, a1); a2 = fma(float4(scs), b3_2, a2); }
+    if (p.n_blocks > 4) { float scs = scores[4]; a0 = fma(float4(scs), b4_0, a0); a1 = fma(float4(scs), b4_1, a1); a2 = fma(float4(scs), b4_2, a2); }
+    if (p.n_blocks > 5) { float scs = scores[5]; a0 = fma(float4(scs), b5_0, a0); a1 = fma(float4(scs), b5_1, a1); a2 = fma(float4(scs), b5_2, a2); }
+    for (int s = 6; s < p.n_blocks; ++s) {
         float scs = scores[s];
         const device float4* b4 = reinterpret_cast<const device float4*>(blocks + (ulong(s) * ulong(p.max_B) + ulong(t)) * ulong(p.n_embd));
         a0 = fma(float4(scs), b4[j0], a0);

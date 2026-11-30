@@ -214,10 +214,15 @@ impl DFlash2Drafter {
         };
         let df = &cfg_val["dflash_config"];
         #[cfg(target_os = "macos")]
-        let default_q4 = unsafe { ops::rad_mtl_has_nax() == 0 };
+        let has_nax = unsafe { ops::rad_mtl_has_nax() != 0 };
         #[cfg(not(target_os = "macos"))]
-        let default_q4 = true;
-        let q4_draft = std::env::var("RAD_DFLASH2_Q4").map(|v| v != "0").unwrap_or(default_q4);
+        let has_nax = false;
+        let (q4_attn, q4_mlp) = match std::env::var("RAD_DFLASH2_Q4").ok().as_deref() {
+            Some("0") => (false, false),
+            Some("1") => (true, true),
+            Some("mlp") => (false, true),
+            _ => if has_nax { (false, true) } else { (true, true) },
+        };
         let n_layers = cfg_val["num_hidden_layers"].as_u64().unwrap_or(5) as usize;
         let n_embd = cfg_val["hidden_size"].as_u64().unwrap_or(2304) as usize;
         let n_head = cfg_val["num_attention_heads"].as_u64().unwrap_or(32) as usize;
@@ -246,19 +251,19 @@ impl DFlash2Drafter {
                 max_ctx: l_ctx,
                 input_norm: load_st_f32(&st, &p("input_layernorm.weight"))?,
                 attn_conv_base: load_st_f32(&st, &p("attention_conv.base_kernel"))?,
-                attn_conv_proj: load_st_linear_q8(&st, &p("attention_conv.kernel_projection.weight"))?,
-                wq: load_st_linear(&st, &p("self_attn.q_proj.weight"), q4_draft)?,
-                wk: load_st_linear(&st, &p("self_attn.k_proj.weight"), q4_draft)?,
-                wv: load_st_linear(&st, &p("self_attn.v_proj.weight"), q4_draft)?,
-                wo: load_st_linear(&st, &p("self_attn.o_proj.weight"), q4_draft)?,
+                attn_conv_proj: if has_nax { load_st_linear(&st, &p("attention_conv.kernel_projection.weight"), false)? } else { load_st_linear_q8(&st, &p("attention_conv.kernel_projection.weight"))? },
+                wq: load_st_linear(&st, &p("self_attn.q_proj.weight"), q4_attn)?,
+                wk: load_st_linear(&st, &p("self_attn.k_proj.weight"), q4_attn)?,
+                wv: load_st_linear(&st, &p("self_attn.v_proj.weight"), q4_attn)?,
+                wo: load_st_linear(&st, &p("self_attn.o_proj.weight"), q4_attn)?,
                 q_norm: load_st_f32(&st, &p("self_attn.q_norm.weight"))?,
                 k_norm: load_st_f32(&st, &p("self_attn.k_norm.weight"))?,
                 post_attn_norm: load_st_f32(&st, &p("post_attention_layernorm.weight"))?,
                 mlp_conv_base: load_st_f32(&st, &p("mlp_conv.base_kernel"))?,
-                mlp_conv_proj: load_st_linear_q8(&st, &p("mlp_conv.kernel_projection.weight"))?,
-                gate_proj: load_st_linear(&st, &p("mlp.gate_proj.weight"), q4_draft)?,
-                up_proj: load_st_linear(&st, &p("mlp.up_proj.weight"), q4_draft)?,
-                down_proj: load_st_linear(&st, &p("mlp.down_proj.weight"), q4_draft)?,
+                mlp_conv_proj: if has_nax { load_st_linear(&st, &p("mlp_conv.kernel_projection.weight"), false)? } else { load_st_linear_q8(&st, &p("mlp_conv.kernel_projection.weight"))? },
+                gate_proj: load_st_linear(&st, &p("mlp.gate_proj.weight"), q4_mlp)?,
+                up_proj: load_st_linear(&st, &p("mlp.up_proj.weight"), q4_mlp)?,
+                down_proj: load_st_linear(&st, &p("mlp.down_proj.weight"), q4_mlp)?,
                 k_cache,
                 v_cache,
             });
@@ -298,10 +303,10 @@ impl DFlash2Drafter {
             max_seqs,
             ctx_len: 0,
             seq_ctx_len: vec![0; max_seqs],
-            fc: load_st_linear(&st, "fc.weight", q4_draft)?,
+            fc: load_st_linear(&st, "fc.weight", q4_attn)?,
             hidden_norm: load_st_f32(&st, "hidden_norm.weight")?,
             output_norm: load_st_f32(&st, "norm.weight")?,
-            sel_hidden_proj: load_st_linear_q8(&st, "candidate_selector.hidden_projection.weight")?,
+            sel_hidden_proj: if has_nax { load_st_linear(&st, "candidate_selector.hidden_projection.weight", false)? } else { load_st_linear_q8(&st, "candidate_selector.hidden_projection.weight")? },
             sel_pred_cb: load_st_bf16_raw(&st, "candidate_selector.predecessor_codebook")?,
             sel_succ_cb: load_st_bf16_raw(&st, "candidate_selector.successor_codebook")?,
             layers,
@@ -786,10 +791,7 @@ impl DFlash2Drafter {
                 ops::ink_dflash2_conv(s, self.x_norm.ptr as *const f32, self.dyn_buf.ptr as *const f32, l.mlp_conv_base.ptr as *const f32, self.x_conv.ptr as *mut f32, e, ki, gs, 0, tot_b);
             }
             #[cfg(target_os = "macos")]
-            if nax_bf16 && n_users == 1 {
-                ops::ink_dflash2_gu_swiglu_bf16(s, l.gate_proj.buf.ptr as *const u16, l.up_proj.buf.ptr as *const u16, self.xq.ptr, self.gate.ptr, self.n_ff as i32, e, tot_b);
-                ops::ink_dflash2_proj_conv_add_bf16(s, l.down_proj.buf.ptr as *const u16, self.gate.ptr, self.dyn_buf.ptr as *const f32, l.mlp_conv_base.ptr as *const f32, self.x.ptr as *mut f32, e, self.n_ff as i32, gs, 1, tot_b);
-            } else if l.gate_proj.ty == WeightType::Q4_0 && l.down_proj.ty == WeightType::Q4_0 && (tot_b == 4 || tot_b == 6 || tot_b == 8) {
+            if l.gate_proj.ty == WeightType::Q4_0 && l.down_proj.ty == WeightType::Q4_0 && (tot_b == 4 || tot_b == 6 || tot_b == 8) {
                 ops::ink_dflash2_gu_swiglu_q8(s, l.gate_proj.buf.ptr as *const u8, l.up_proj.buf.ptr as *const u8, self.xq.ptr, self.gate.ptr, self.n_ff as i32, e, tot_b);
                 if n_users == 1 {
                     ops::ink_dflash2_proj_conv_add_q4(s, l.down_proj.buf.ptr as *const u8, self.gate.ptr, self.dyn_buf.ptr as *const f32, l.mlp_conv_base.ptr as *const f32, self.x.ptr as *mut f32, e, self.n_ff as i32, gs, 1, tot_b);
@@ -797,6 +799,9 @@ impl DFlash2Drafter {
                     self.gemm_w(s, &l.down_proj, self.gate.ptr as *const f32, self.gate.ptr, self.ffn_out.ptr as *mut f32, e, self.n_ff as i32, tot_b);
                     ops::ink_dflash2_conv_add(s, self.ffn_out.ptr as *const f32, self.dyn_buf.ptr as *const f32, l.mlp_conv_base.ptr as *const f32, self.x.ptr as *mut f32, e, ki, gs, 1, tot_b);
                 }
+            } else if nax_bf16 && n_users == 1 {
+                ops::ink_dflash2_gu_swiglu_bf16(s, l.gate_proj.buf.ptr as *const u16, l.up_proj.buf.ptr as *const u16, self.xq.ptr, self.gate.ptr, self.n_ff as i32, e, tot_b);
+                ops::ink_dflash2_proj_conv_add_bf16(s, l.down_proj.buf.ptr as *const u16, self.gate.ptr, self.dyn_buf.ptr as *const f32, l.mlp_conv_base.ptr as *const f32, self.x.ptr as *mut f32, e, self.n_ff as i32, gs, 1, tot_b);
             } else {
                 self.gemm_w(s, &l.gate_proj, self.x_conv.ptr as *const f32, self.xq.ptr, self.gate.ptr as *mut f32, self.n_ff as i32, e, tot_b);
                 self.gemm_w(s, &l.up_proj, self.x_conv.ptr as *const f32, self.xq.ptr, self.up.ptr as *mut f32, self.n_ff as i32, e, tot_b);
@@ -1295,26 +1300,22 @@ impl DFlash2Drafter {
             self.tree_draft_graphs.insert(key, g);
         }
         let g = self.tree_draft_graphs.get(&key).unwrap();
-        self.d_tree_toks.copy_from(&anchor_tok.to_le_bytes(), Some(stream)).map_err(he)?;
-        self.d_pos.copy_from(&pos0.to_le_bytes(), Some(stream)).map_err(he)?;
+        if unsafe { ops::rad_mtl_stream_idle(stream) != 0 } {
+            unsafe {
+                *(self.d_tree_toks.ptr as *mut i32) = anchor_tok;
+                *(self.d_pos.ptr as *mut i32) = pos0;
+            }
+        } else {
+            self.d_tree_toks.copy_from(&anchor_tok.to_le_bytes(), Some(stream)).map_err(he)?;
+            self.d_pos.copy_from(&pos0.to_le_bytes(), Some(stream)).map_err(he)?;
+        }
         g.launch_on(stream).map_err(he)?;
         let verify_b = if self.tree_alpha > 0.0f32 {
-            let pin = self.h_best_b_pinned.ptr as *mut i32;
-            let rc = unsafe {
-                let r = rad_hip::hipMemcpyAsync(
-                    pin as *mut core::ffi::c_void,
-                    self.d_best_b.ptr,
-                    4,
-                    rad_hip::HIP_MEMCPY_DEVICE_TO_HOST,
-                    stream,
-                );
-                let s = rad_hip::hipStreamSynchronize(stream);
-                if r != rad_hip::HIP_SUCCESS { r } else { s }
-            };
+            let rc = unsafe { rad_hip::hipStreamSynchronize(stream) };
             if rc != rad_hip::HIP_SUCCESS {
                 return Err(he(rc));
             }
-            let b = unsafe { *pin } as usize;
+            let b = unsafe { *(self.d_best_b.ptr as *const i32) } as usize;
             if b >= 2 && b <= tb { b } else { tb }
         } else {
             tb
@@ -1337,9 +1338,16 @@ impl DFlash2Drafter {
         let e = self.n_embd as i32;
         let kv_dim = (self.n_head_kv * self.dh) as i32;
         let ci = n_tok as i32;
-        let path_bytes = unsafe { std::slice::from_raw_parts(path.as_ptr() as *const u8, n_tok * 4) };
-        self.d_tree_path.copy_from(path_bytes, Some(self.stream)).map_err(he)?;
-        self.d_inj_pos0.copy_from(&pos0.to_le_bytes(), Some(self.stream)).map_err(he)?;
+        if unsafe { ops::rad_mtl_stream_idle(self.stream) != 0 } {
+            unsafe {
+                std::ptr::copy_nonoverlapping(path.as_ptr(), self.d_tree_path.ptr as *mut i32, n_tok);
+                *(self.d_inj_pos0.ptr as *mut i32) = pos0;
+            }
+        } else {
+            let path_bytes = unsafe { std::slice::from_raw_parts(path.as_ptr() as *const u8, n_tok * 4) };
+            self.d_tree_path.copy_from(path_bytes, Some(self.stream)).map_err(he)?;
+            self.d_inj_pos0.copy_from(&pos0.to_le_bytes(), Some(self.stream)).map_err(he)?;
+        }
         let key = (seq, bsc_feats as usize, n_tok);
         if !self.tree_inject_graphs.contains_key(&key) {
             let g = unsafe {

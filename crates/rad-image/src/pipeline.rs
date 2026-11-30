@@ -1,6 +1,7 @@
 use anyhow::Result;
 use base64::Engine as _;
-use image::{ImageBuffer, ImageFormat as ImgFmt, Rgb};
+use image::codecs::png::{CompressionType, FilterType, PngEncoder};
+use image::{ExtendedColorType, ImageBuffer, ImageEncoder, ImageFormat as ImgFmt, Rgb};
 use rad_core::arch::ops_ext;
 use rad_core::weights::{dev_alloc, dev_copy_from, dev_copy_to_host, upload_f32};
 use std::io::Cursor;
@@ -321,9 +322,14 @@ impl Flux3Pipeline {
 }
 
 pub fn encode_rgb(rgb: &[u8], w: usize, h: usize, fmt: ImageFormat) -> Result<Vec<u8>> {
+    let mut buf = Cursor::new(Vec::new());
+    if fmt == ImageFormat::Png {
+        let enc = PngEncoder::new_with_quality(&mut buf, CompressionType::Fast, FilterType::NoFilter);
+        enc.write_image(rgb, w as u32, h as u32, ExtendedColorType::Rgb8)?;
+        return Ok(buf.into_inner());
+    }
     let img: ImageBuffer<Rgb<u8>, Vec<u8>> = ImageBuffer::from_raw(w as u32, h as u32, rgb.to_vec())
         .ok_or_else(|| anyhow::anyhow!("invalid rgb buffer size"))?;
-    let mut buf = Cursor::new(Vec::new());
     let ifmt = match fmt {
         ImageFormat::Png => ImgFmt::Png,
         ImageFormat::Jpeg => ImgFmt::Jpeg,

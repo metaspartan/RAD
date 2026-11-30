@@ -490,7 +490,8 @@ kernel void mtl_nax_moe_dn_prefill_f16(
             if (lm < nt_sg && gn < p.n_embd) {
                 int r = m0 + lm;
                 float val = float(acc0[e]) * wt_sorted[r];
-                if (p.use_slots) y_out[(ulong(tok_sorted[r]) * ulong(p.n_used) + ulong(slot_sorted[r])) * ulong(p.n_embd) + ulong(gn)] = val;
+                if (p.use_slots == 2) reinterpret_cast<device half*>(y_out)[(ulong(tok_sorted[r]) * ulong(p.n_used) + ulong(slot_sorted[r])) * ulong(p.n_embd) + ulong(gn)] = half(val);
+                else if (p.use_slots) y_out[(ulong(tok_sorted[r]) * ulong(p.n_used) + ulong(slot_sorted[r])) * ulong(p.n_embd) + ulong(gn)] = val;
                 else nax_atomic_add_f32(&y_out[ulong(tok_sorted[r]) * ulong(p.n_embd) + ulong(gn)], val);
             }
         }
@@ -503,7 +504,8 @@ kernel void mtl_nax_moe_dn_prefill_f16(
                 if (lm < nt_sg && gn < p.n_embd) {
                     int r = m0 + lm;
                     float val = float(acc1[e]) * wt_sorted[r];
-                    if (p.use_slots) y_out[(ulong(tok_sorted[r]) * ulong(p.n_used) + ulong(slot_sorted[r])) * ulong(p.n_embd) + ulong(gn)] = val;
+                    if (p.use_slots == 2) reinterpret_cast<device half*>(y_out)[(ulong(tok_sorted[r]) * ulong(p.n_used) + ulong(slot_sorted[r])) * ulong(p.n_embd) + ulong(gn)] = half(val);
+                    else if (p.use_slots) y_out[(ulong(tok_sorted[r]) * ulong(p.n_used) + ulong(slot_sorted[r])) * ulong(p.n_embd) + ulong(gn)] = val;
                     else nax_atomic_add_f32(&y_out[ulong(tok_sorted[r]) * ulong(p.n_embd) + ulong(gn)], val);
                 }
             }
@@ -1312,7 +1314,8 @@ kernel void mtl_nax_moe_dn_prefill_tp(
             for (int lm = 0; lm < nt0; ++lm) {
                 int r = m0 + lm;
                 float val = sm_o[sg][lm * 32 + int(lane)] * wt_sorted[r];
-                if (p.use_slots) y_out[(ulong(tok_sorted[r]) * ulong(p.n_used) + ulong(slot_sorted[r])) * ulong(p.n_embd) + ulong(gn)] = val;
+                if (p.use_slots == 2) reinterpret_cast<device half*>(y_out)[(ulong(tok_sorted[r]) * ulong(p.n_used) + ulong(slot_sorted[r])) * ulong(p.n_embd) + ulong(gn)] = half(val);
+                else if (p.use_slots) y_out[(ulong(tok_sorted[r]) * ulong(p.n_used) + ulong(slot_sorted[r])) * ulong(p.n_embd) + ulong(gn)] = val;
                 else nax_atomic_add_f32(&y_out[ulong(tok_sorted[r]) * ulong(p.n_embd) + ulong(gn)], val);
             }
         }
@@ -1326,7 +1329,8 @@ kernel void mtl_nax_moe_dn_prefill_tp(
                 for (int lm = 0; lm < nt1; ++lm) {
                     int r = m0 + 16 + lm;
                     float val = sm_o[sg][lm * 32 + int(lane)] * wt_sorted[r];
-                    if (p.use_slots) y_out[(ulong(tok_sorted[r]) * ulong(p.n_used) + ulong(slot_sorted[r])) * ulong(p.n_embd) + ulong(gn)] = val;
+                    if (p.use_slots == 2) reinterpret_cast<device half*>(y_out)[(ulong(tok_sorted[r]) * ulong(p.n_used) + ulong(slot_sorted[r])) * ulong(p.n_embd) + ulong(gn)] = half(val);
+                    else if (p.use_slots) y_out[(ulong(tok_sorted[r]) * ulong(p.n_used) + ulong(slot_sorted[r])) * ulong(p.n_embd) + ulong(gn)] = val;
                     else nax_atomic_add_f32(&y_out[ulong(tok_sorted[r]) * ulong(p.n_embd) + ulong(gn)], val);
                 }
             }

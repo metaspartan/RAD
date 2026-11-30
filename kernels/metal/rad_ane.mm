@@ -270,3 +270,233 @@ int rad_ane_gemm_f16_bias(
     }
     return 1;
 }
+
+struct AneConvKey {
+    uintptr_t w_ptr;
+    uintptr_t b_ptr;
+    int cin;
+    int cout;
+    int hin;
+    int win;
+    int kh;
+    int kw;
+    int stride;
+    int pad;
+    bool operator==(const AneConvKey& o) const {
+        return w_ptr == o.w_ptr && b_ptr == o.b_ptr && cin == o.cin && cout == o.cout
+            && hin == o.hin && win == o.win && kh == o.kh && kw == o.kw
+            && stride == o.stride && pad == o.pad;
+    }
+};
+
+struct AneConvKeyHash {
+    size_t operator()(const AneConvKey& k) const {
+        size_t h = (size_t)k.w_ptr ^ ((size_t)k.b_ptr << 1);
+        h ^= (size_t)k.cin * 0x9e3779b97f4a7c15ULL;
+        h ^= (size_t)k.cout * 0xbf58476d1ce4e5b9ULL;
+        h ^= (size_t)(k.hin * 65537 + k.win) * 0x94d049bb133111ebULL;
+        h ^= (size_t)((k.kh << 8) | (k.kw << 4) | (k.stride << 2) | k.pad);
+        return h;
+    }
+};
+
+struct AneConvEntry {
+    MLModel* model;
+    MLMultiArray* x_arr;
+    MLDictionaryFeatureProvider* provider;
+    size_t x_c_stride;
+    size_t x_h_stride;
+};
+
+static std::unordered_map<AneConvKey, AneConvEntry*, AneConvKeyHash> g_ane_conv_cache;
+
+static AneConvEntry* compile_ane_conv2d(
+    const float* W, const float* bias,
+    int cin, int cout, int hin, int win, int hout, int wout, int kh, int kw, int stride, int pad
+) {
+    @autoreleasepool {
+        size_t nw = (size_t)cout * (size_t)cin * (size_t)kh * (size_t)kw;
+        uint64_t h = 14695981039346656037ULL;
+        int dims[10] = {cin, cout, hin, win, hout, wout, kh, kw, stride, pad};
+        h = fnv1a_bytes(h, dims, sizeof(dims));
+        h = fnv1a_bytes(h, W, nw * 4u);
+        if (bias) h = fnv1a_bytes(h, bias, (size_t)cout * 4u);
+
+        NSString* cdir = ane_cache_dir();
+        NSString* cpath = [cdir stringByAppendingPathComponent:
+            [NSString stringWithFormat:@"anec_%016llx_%d_%d_%dx%d_%d.mlmodelc", (unsigned long long)h, cin, cout, hin, win, kh]];
+        NSURL* comp = [NSURL fileURLWithPath:cpath];
+        NSFileManager* fm = [NSFileManager defaultManager];
+        NSError* err = nil;
+
+        if (![fm fileExistsAtPath:cpath]) {
+            std::vector<uint16_t> w16(nw);
+            vImage_Buffer sw_v = {(void*)W, 1, (vImagePixelCount)nw, nw * 4u};
+            vImage_Buffer dw_v = {w16.data(), 1, (vImagePixelCount)nw, nw * 2u};
+            vImageConvert_PlanarFtoPlanar16F(&sw_v, &dw_v, 0);
+            std::vector<uint8_t> wp;
+            pb_bytes(wp, 2, w16.data(), nw * 2u);
+
+            std::vector<uint8_t> pad_msg;
+            std::vector<uint8_t> conv;
+            pb_u64(conv, 1, (uint64_t)cout);
+            pb_u64(conv, 2, (uint64_t)cin);
+            pb_u64(conv, 10, 1);
+            pb_u64(conv, 20, (uint64_t)kh);
+            pb_u64(conv, 20, (uint64_t)kw);
+            pb_u64(conv, 30, (uint64_t)stride);
+            pb_u64(conv, 30, (uint64_t)stride);
+            if (pad > 0) {
+                pb_msg(conv, 51, pad_msg);
+            } else {
+                pb_msg(conv, 50, pad_msg);
+            }
+            if (bias) {
+                std::vector<uint16_t> b16(cout);
+                vImage_Buffer sb_v = {(void*)bias, 1, (vImagePixelCount)cout, (size_t)cout * 4u};
+                vImage_Buffer db_v = {b16.data(), 1, (vImagePixelCount)cout, (size_t)cout * 2u};
+                vImageConvert_PlanarFtoPlanar16F(&sb_v, &db_v, 0);
+                std::vector<uint8_t> bp;
+                pb_bytes(bp, 2, b16.data(), (size_t)cout * 2u);
+                pb_u64(conv, 70, 1);
+                pb_msg(conv, 90, wp);
+                pb_msg(conv, 91, bp);
+            } else {
+                pb_msg(conv, 90, wp);
+            }
+
+            std::vector<uint8_t> layer;
+            pb_str(layer, 1, "conv0");
+            pb_str(layer, 2, "x");
+            pb_str(layer, 3, "y");
+            pb_msg(layer, 100, conv);
+
+            std::vector<uint8_t> nn;
+            pb_msg(nn, 1, layer);
+
+            std::vector<uint8_t> desc;
+            pb_msg(desc, 1, make_array_feat("x", cin, hin, win));
+            pb_msg(desc, 10, make_array_feat("y", cout, hout, wout));
+
+            std::vector<uint8_t> model;
+            pb_u64(model, 1, 7);
+            pb_msg(model, 2, desc);
+            pb_msg(model, 500, nn);
+
+            NSString* tmpDir = NSTemporaryDirectory();
+            NSString* fname = [NSString stringWithFormat:@"rad_anec_%016llx.mlmodel", (unsigned long long)h];
+            NSString* path = [tmpDir stringByAppendingPathComponent:fname];
+            NSData* data = [NSData dataWithBytes:model.data() length:model.size()];
+            if (![data writeToFile:path atomically:YES]) return nullptr;
+
+            NSURL* tmpComp = [MLModel compileModelAtURL:[NSURL fileURLWithPath:path] error:&err];
+            [fm removeItemAtPath:path error:nil];
+            if (!tmpComp) return nullptr;
+            [fm removeItemAtURL:comp error:nil];
+            if (![fm moveItemAtURL:tmpComp toURL:comp error:&err]) {
+                comp = tmpComp;
+            }
+        }
+
+        MLModelConfiguration* cfg = [[MLModelConfiguration alloc] init];
+        cfg.computeUnits = MLComputeUnitsCPUAndNeuralEngine;
+        MLModel* ml = [MLModel modelWithContentsOfURL:comp configuration:cfg error:&err];
+        if (!ml) return nullptr;
+
+        MLMultiArray* x_arr = [[MLMultiArray alloc] initWithShape:@[@(cin), @(hin), @(win)]
+                                                         dataType:MLMultiArrayDataTypeFloat16
+                                                            error:&err];
+        if (!x_arr) return nullptr;
+        MLDictionaryFeatureProvider* prov =
+            [[MLDictionaryFeatureProvider alloc] initWithDictionary:@{@"x": x_arr} error:&err];
+        if (!prov) return nullptr;
+
+        AneConvEntry* ent = new AneConvEntry();
+        ent->model = ml;
+        ent->x_arr = x_arr;
+        ent->provider = prov;
+        ent->x_c_stride = (size_t)x_arr.strides[0].unsignedLongValue;
+        ent->x_h_stride = (size_t)x_arr.strides[1].unsignedLongValue;
+        return ent;
+    }
+}
+
+int rad_ane_conv2d_f32(
+    hipStream_t s,
+    const float* X,
+    const float* W,
+    const float* bias,
+    float* Y,
+    int cin,
+    int cout,
+    int hin,
+    int win,
+    int hout,
+    int wout,
+    int kh,
+    int kw,
+    int stride,
+    int pad
+) {
+    if (!rad_ane_enabled()) return 0;
+    const char* env = getenv("RAD_VAE_ANE");
+    bool forced = (env && strcmp(env, "1") == 0);
+    if (!forced && rad_mtl_has_nax()) return 0;
+    if (stride != 1) return 0;
+    if (!((kh == 3 && kw == 3 && pad == 1) || (kh == 1 && kw == 1 && pad == 0))) return 0;
+    if (cin < 32 || cout < 32 || hin * win < 1024) return 0;
+
+    rad_mtl_sync(s);
+    AneConvKey key{(uintptr_t)W, (uintptr_t)bias, cin, cout, hin, win, kh, kw, stride, pad};
+    AneConvEntry* ent = nullptr;
+    {
+        std::lock_guard<std::mutex> lk(g_ane_mtx);
+        auto it = g_ane_conv_cache.find(key);
+        if (it != g_ane_conv_cache.end()) ent = it->second;
+    }
+    if (!ent) {
+        ent = compile_ane_conv2d(W, bias, cin, cout, hin, win, hout, wout, kh, kw, stride, pad);
+        if (!ent) return 0;
+        std::lock_guard<std::mutex> lk(g_ane_mtx);
+        g_ane_conv_cache.emplace(key, ent);
+    }
+
+    @autoreleasepool {
+        uint16_t* xdst = reinterpret_cast<uint16_t*>(ent->x_arr.dataPointer);
+        if (ent->x_c_stride == (size_t)hin * (size_t)win && ent->x_h_stride == (size_t)win) {
+            size_t tot = (size_t)cin * (size_t)hin * (size_t)win;
+            vImage_Buffer sv = {(void*)X, 1, (vImagePixelCount)tot, tot * 4u};
+            vImage_Buffer dv = {xdst, 1, (vImagePixelCount)tot, tot * 2u};
+            vImageConvert_PlanarFtoPlanar16F(&sv, &dv, 0);
+        } else {
+            for (int c = 0; c < cin; ++c) {
+                vImage_Buffer sv = {(void*)(X + (size_t)c * (size_t)hin * (size_t)win), (vImagePixelCount)hin, (vImagePixelCount)win, (size_t)win * 4u};
+                vImage_Buffer dv = {xdst + (size_t)c * ent->x_c_stride, (vImagePixelCount)hin, (vImagePixelCount)win, ent->x_h_stride * 2u};
+                vImageConvert_PlanarFtoPlanar16F(&sv, &dv, 0);
+            }
+        }
+
+        NSError* err = nil;
+        id<MLFeatureProvider> out = [ent->model predictionFromFeatures:ent->provider error:&err];
+        if (!out) return 0;
+        MLMultiArray* y_arr = [out featureValueForName:@"y"].multiArrayValue;
+        if (!y_arr) return 0;
+
+        size_t y_c_stride = (size_t)y_arr.strides[0].unsignedLongValue;
+        size_t y_h_stride = (size_t)y_arr.strides[1].unsignedLongValue;
+        uint16_t* ysrc = reinterpret_cast<uint16_t*>(y_arr.dataPointer);
+        if (y_c_stride == (size_t)hout * (size_t)wout && y_h_stride == (size_t)wout) {
+            size_t tot = (size_t)cout * (size_t)hout * (size_t)wout;
+            vImage_Buffer sv = {ysrc, 1, (vImagePixelCount)tot, tot * 2u};
+            vImage_Buffer dv = {Y, 1, (vImagePixelCount)tot, tot * 4u};
+            vImageConvert_Planar16FtoPlanarF(&sv, &dv, 0);
+        } else {
+            for (int c = 0; c < cout; ++c) {
+                vImage_Buffer sv = {ysrc + (size_t)c * y_c_stride, (vImagePixelCount)hout, (vImagePixelCount)wout, y_h_stride * 2u};
+                vImage_Buffer dv = {Y + (size_t)c * (size_t)hout * (size_t)wout, (vImagePixelCount)hout, (vImagePixelCount)wout, (size_t)wout * 4u};
+                vImageConvert_Planar16FtoPlanarF(&sv, &dv, 0);
+            }
+        }
+    }
+    return 1;
+}

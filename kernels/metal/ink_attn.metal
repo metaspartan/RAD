@@ -1941,6 +1941,30 @@ kernel void mtl_attn_splitk_reduce(
     ulong base = (ulong(bt) * ulong(p.n_head) + ulong(h)) * ulong(p.n_splits);
     float gm = -1e30f;
     for (int s = 0; s < p.n_splits; ++s) gm = fmax(gm, sk_m[base + ulong(s)]);
+    if (p.out_q8 == 2 || p.out_q8 == 0) {
+        float gl = 0.0f;
+        float4 go(0.0f);
+        for (int s = 0; s < p.n_splits; ++s) {
+            float ms = sk_m[base + ulong(s)];
+            if (ms <= -1e29f) continue;
+            float sc = exp2(ms - gm);
+            gl += sk_l[base + ulong(s)] * sc;
+            float4 ov = reinterpret_cast<const device float4*>(sk_o + (base + ulong(s)) * 128ul)[lane];
+            go = fma(ov, sc, go);
+        }
+        float4 res = go * (1.0f / gl);
+        int q_dim = p.n_head * p.dh;
+        if (p.has_gate) {
+            float4 gv = reinterpret_cast<const device float4*>(gate + ulong(bt) * ulong(q_dim) + ulong(h) * 128ul)[lane];
+            res /= (float4(1.0f) + exp(-gv));
+        }
+        if (p.out_q8 == 2) {
+            reinterpret_cast<device half4*>(reinterpret_cast<device half*>(out_buf) + ulong(bt) * ulong(q_dim) + ulong(h) * 128ul)[lane] = half4(res);
+        } else {
+            reinterpret_cast<device float4*>(reinterpret_cast<device float*>(out_buf) + ulong(bt) * ulong(q_dim) + ulong(h) * 128ul)[lane] = res;
+        }
+        return;
+    }
     int d0 = int(lane), d1 = int(lane) + 32, d2 = int(lane) + 64, d3 = int(lane) + 96;
     float gl = 0.0f, go0 = 0.0f, go1 = 0.0f, go2 = 0.0f, go3 = 0.0f;
     for (int s = 0; s < p.n_splits; ++s) {
@@ -1964,18 +1988,10 @@ kernel void mtl_attn_splitk_reduce(
         r2 /= (1.0f + exp(-gh[d2]));
         r3 /= (1.0f + exp(-gh[d3]));
     }
-    if (p.out_q8 == 2) {
-        device half* oh = reinterpret_cast<device half*>(out_buf) + ulong(bt) * ulong(q_dim) + ulong(h) * 128ul;
-        oh[d0] = half(r0); oh[d1] = half(r1); oh[d2] = half(r2); oh[d3] = half(r3);
-    } else if (p.out_q8 == 1) {
-        int nblk = q_dim >> 5;
-        device q8_1_blk* dst = reinterpret_cast<device q8_1_blk*>(out_buf) + ulong(bt) * ulong(nblk) + ulong(h) * 4ul;
-        store_q8_1_from_simd(r0, lane, dst + 0);
-        store_q8_1_from_simd(r1, lane, dst + 1);
-        store_q8_1_from_simd(r2, lane, dst + 2);
-        store_q8_1_from_simd(r3, lane, dst + 3);
-    } else {
-        device float* oh = reinterpret_cast<device float*>(out_buf) + ulong(bt) * ulong(q_dim) + ulong(h) * 128ul;
-        oh[d0] = r0; oh[d1] = r1; oh[d2] = r2; oh[d3] = r3;
-    }
+    int nblk = q_dim >> 5;
+    device q8_1_blk* dst = reinterpret_cast<device q8_1_blk*>(out_buf) + ulong(bt) * ulong(nblk) + ulong(h) * 4ul;
+    store_q8_1_from_simd(r0, lane, dst + 0);
+    store_q8_1_from_simd(r1, lane, dst + 1);
+    store_q8_1_from_simd(r2, lane, dst + 2);
+    store_q8_1_from_simd(r3, lane, dst + 3);
 }

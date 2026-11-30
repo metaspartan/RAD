@@ -553,3 +553,446 @@ kernel void mtl_nax_gemm_i8_128x128(
         }
     }
 }
+
+kernel void mtl_nax_gemm_i8_128x64(
+    device int8_t* W [[buffer(0)]],
+    device int8_t* X [[buffer(1)]],
+    device float* Y [[buffer(2)]],
+    const device float* sw [[buffer(3)]],
+    const device float* sx [[buffer(4)]],
+    constant GemmParams& p [[buffer(5)]],
+    uint2 tgid [[threadgroup_position_in_grid]],
+    uint tid [[thread_index_in_threadgroup]])
+{
+    uint gx = uint((p.n + 63) >> 6);
+    uint gy = uint((p.B + 127) >> 7);
+    uint at = tgid.y * 16u + tgid.x;
+    if (at >= gx * gy) return;
+    uint2 tile = nax_f16_walk16(at, gx, gy);
+    int n0 = int(tile.x) * 64;
+    int m0 = int(tile.y) * 128;
+    if (m0 >= p.B || n0 >= p.n) return;
+
+    threadgroup float sm_sw[64];
+    threadgroup float sm_sx[128];
+    if (tid < 64u) {
+        sm_sw[tid] = (n0 + int(tid) < p.n) ? sw[n0 + int(tid)] : 0.0f;
+    }
+    if (tid < 128u) {
+        sm_sx[tid] = (m0 + int(tid) < p.B) ? sx[m0 + int(tid)] : 0.0f;
+    }
+
+    int m_pad = (p.B + 127) & ~127;
+    int n_pad = (p.n + 63) & ~63;
+    tensor<device int8_t, dextents<int, 2>, tensor_inline> tA(X, dextents<int, 2>(p.k, m_pad));
+    tensor<device int8_t, dextents<int, 2>, tensor_inline> tB(W, dextents<int, 2>(p.k, n_pad));
+    constexpr auto desc = matmul2d_descriptor(128, 64, 64, false, true, false, matmul2d_descriptor::mode::multiply_accumulate);
+    matmul2d<desc, execution_simdgroups<4>> op;
+    auto acc = op.template get_destination_cooperative_tensor<decltype(tA), decltype(tB), int32_t>();
+    for (ushort e = 0; e < acc.get_capacity(); ++e) acc[e] = 0;
+    for (int k0 = 0; k0 < p.k; k0 += 64) {
+        auto sA = tA.slice(k0, m0);
+        auto sB = tB.slice(k0, n0);
+        op.run(sA, sB, acc);
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    for (ushort e = 0; e < acc.get_capacity(); ++e) {
+        if (!acc.is_valid_element(e)) continue;
+        auto idx = acc.get_multidimensional_index(e);
+        int ln = int(idx[0]);
+        int lm = int(idx[1]);
+        int gn = n0 + ln;
+        int gm = m0 + lm;
+        if (gm < p.B && gn < p.n) {
+            Y[ulong(gm) * ulong(p.n) + ulong(gn)] = float(acc[e]) * sm_sx[lm] * sm_sw[ln];
+        }
+    }
+}
+
+kernel void mtl_nax_f32_to_i8_row(
+    const device float* src [[buffer(0)]],
+    device int8_t* dst [[buffer(1)]],
+    device float* sx [[buffer(2)]],
+    constant GemmParams& p [[buffer(3)]],
+    uint tgid [[threadgroup_position_in_grid]],
+    uint tid [[thread_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]],
+    uint sg [[simdgroup_index_in_threadgroup]])
+{
+    int m = int(tgid);
+    if (m >= p.B) return;
+    int k4 = p.k >> 2;
+    const device float4* s4 = reinterpret_cast<const device float4*>(src + ulong(m) * ulong(p.k));
+    device char4* d4 = reinterpret_cast<device char4*>(dst + ulong(m) * ulong(p.k));
+    float mx = 0.0f;
+    for (int j = int(tid); j < k4; j += 256) {
+        float4 v = fabs(s4[j]);
+        mx = fmax(mx, fmax(fmax(v.x, v.y), fmax(v.z, v.w)));
+    }
+    mx = simd_max(mx);
+    threadgroup float sm[8];
+    if (lane == 0u) sm[sg] = mx;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    threadgroup float sm_inv;
+    if (tid == 0u) {
+        float gm = fmax(fmax(fmax(sm[0], sm[1]), fmax(sm[2], sm[3])), fmax(fmax(sm[4], sm[5]), fmax(sm[6], sm[7])));
+        sx[m] = gm * (1.0f / 127.0f);
+        sm_inv = (gm > 1e-8f) ? (127.0f / gm) : 0.0f;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    float inv = sm_inv;
+    for (int j = int(tid); j < k4; j += 256) {
+        d4[j] = char4(clamp(rint(s4[j] * inv), -127.0f, 127.0f));
+    }
+}
+
+kernel void mtl_rad_flux_swiglu_to_i8(
+    const device float* x [[buffer(0)]],
+    device int8_t* dst [[buffer(1)]],
+    device float* sx [[buffer(2)]],
+    constant GemmParams& p [[buffer(3)]],
+    uint tgid [[threadgroup_position_in_grid]],
+    uint tid [[thread_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]],
+    uint sg [[simdgroup_index_in_threadgroup]])
+{
+    int m = int(tgid);
+    if (m >= p.B) return;
+    int k4 = p.k >> 2;
+    ulong src_base = ulong(m) * ulong(p.k * 2);
+    const device float4* g4 = reinterpret_cast<const device float4*>(x + src_base);
+    const device float4* u4 = reinterpret_cast<const device float4*>(x + src_base + ulong(p.k));
+    device char4* d4 = reinterpret_cast<device char4*>(dst + ulong(m) * ulong(p.k));
+    float4 cache[12];
+    int n_iter = (k4 + 255) >> 8;
+    float mx = 0.0f;
+    if (n_iter <= 12) {
+        for (int it = 0; it < n_iter; ++it) {
+            int j = it * 256 + int(tid);
+            if (j < k4) {
+                float4 g = g4[j];
+                float4 act = (g / (float4(1.0f) + exp(-g))) * u4[j];
+                cache[it] = act;
+                float4 av = fabs(act);
+                mx = fmax(mx, fmax(fmax(av.x, av.y), fmax(av.z, av.w)));
+            }
+        }
+    } else {
+        for (int j = int(tid); j < k4; j += 256) {
+            float4 g = g4[j];
+            float4 act = (g / (float4(1.0f) + exp(-g))) * u4[j];
+            float4 av = fabs(act);
+            mx = fmax(mx, fmax(fmax(av.x, av.y), fmax(av.z, av.w)));
+        }
+    }
+    mx = simd_max(mx);
+    threadgroup float sm[8];
+    if (lane == 0u) sm[sg] = mx;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    threadgroup float sm_inv;
+    if (tid == 0u) {
+        float gm = fmax(fmax(fmax(sm[0], sm[1]), fmax(sm[2], sm[3])), fmax(fmax(sm[4], sm[5]), fmax(sm[6], sm[7])));
+        sx[m] = gm * (1.0f / 127.0f);
+        sm_inv = (gm > 1e-8f) ? (127.0f / gm) : 0.0f;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    float inv = sm_inv;
+    if (n_iter <= 12) {
+        for (int it = 0; it < n_iter; ++it) {
+            int j = it * 256 + int(tid);
+            if (j < k4) d4[j] = char4(clamp(rint(cache[it] * inv), -127.0f, 127.0f));
+        }
+    } else {
+        for (int j = int(tid); j < k4; j += 256) {
+            float4 g = g4[j];
+            float4 act = (g / (float4(1.0f) + exp(-g))) * u4[j];
+            d4[j] = char4(clamp(rint(act * inv), -127.0f, 127.0f));
+        }
+    }
+}
+
+struct RadVaePackWI8Params { int cout; int k_raw; int k_pad; };
+struct RadVaePixAmaxParams { int cin; int hin; int win; };
+struct RadVaeIm2ColI8Params { int cin; int hin; int win; int hout; int wout; int kh; int kw; int stride; int pad; int y0; int strip_h; int k_raw; int k_pad; };
+struct RadVaeHwcChwCoalParams { int cout; int hout; int wout; int y0; int strip_h; int has_bias; };
+
+kernel void mtl_rad_vae_pack_w_i8(
+    const device float* w [[buffer(0)]],
+    device int8_t* wi8 [[buffer(1)]],
+    device float* sw [[buffer(2)]],
+    constant RadVaePackWI8Params& p [[buffer(3)]],
+    uint tgid [[threadgroup_position_in_grid]],
+    uint tid [[thread_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]],
+    uint sg [[simdgroup_index_in_threadgroup]])
+{
+    int oc = int(tgid);
+    if (oc >= p.cout) return;
+    const device float* wr = w + ulong(oc) * ulong(p.k_raw);
+    device int8_t* dr = wi8 + ulong(oc) * ulong(p.k_pad);
+    float mx = 0.0f;
+    for (int j = int(tid); j < p.k_raw; j += 256) mx = fmax(mx, fabs(wr[j]));
+    mx = simd_max(mx);
+    threadgroup float sm[8];
+    if (lane == 0u) sm[sg] = mx;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    threadgroup float sm_inv;
+    if (tid == 0u) {
+        float gm = fmax(fmax(fmax(sm[0], sm[1]), fmax(sm[2], sm[3])), fmax(fmax(sm[4], sm[5]), fmax(sm[6], sm[7])));
+        sw[oc] = gm * (1.0f / 127.0f);
+        sm_inv = (gm > 1e-8f) ? (127.0f / gm) : 0.0f;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    float inv = sm_inv;
+    for (int j = int(tid); j < p.k_pad; j += 256) {
+        dr[j] = (j < p.k_raw) ? int8_t(clamp(rint(wr[j] * inv), -127.0f, 127.0f)) : int8_t(0);
+    }
+}
+
+kernel void mtl_rad_vae_pix_amax(
+    const device float* x [[buffer(0)]],
+    device float* amax_hw [[buffer(1)]],
+    constant RadVaePixAmaxParams& p [[buffer(2)]],
+    uint gid [[thread_position_in_grid]])
+{
+    int hw = p.hin * p.win;
+    int sp4 = int(gid);
+    if ((hw & 3) == 0) {
+        int hw4 = hw >> 2;
+        if (sp4 >= hw4) return;
+        const device float4* x4 = reinterpret_cast<const device float4*>(x);
+        float4 mx = float4(0.0f);
+        for (int c = 0; c < p.cin; ++c) {
+            mx = fmax(mx, fabs(x4[ulong(c) * ulong(hw4) + ulong(sp4)]));
+        }
+        reinterpret_cast<device float4*>(amax_hw)[sp4] = mx;
+    } else {
+        int sp = int(gid);
+        if (sp >= hw) return;
+        ulong hw_u = ulong(hw);
+        float mx = 0.0f;
+        for (int c = 0; c < p.cin; ++c) {
+            mx = fmax(mx, fabs(x[ulong(c) * hw_u + ulong(sp)]));
+        }
+        amax_hw[sp] = mx;
+    }
+}
+
+kernel void mtl_rad_vae_im2col_i8_3x3(
+    const device float* x [[buffer(0)]],
+    const device float* inv_sx [[buffer(1)]],
+    device int8_t* xi8 [[buffer(2)]],
+    constant RadVaeIm2ColI8Params& p [[buffer(3)]],
+    uint3 tgid [[threadgroup_position_in_grid]],
+    uint3 ltid [[thread_position_in_threadgroup]])
+{
+    int ox0 = int(tgid.x) * 16;
+    int ly = int(tgid.y);
+    int ic0 = int(tgid.z) * 8;
+    if (ly >= p.strip_h || ox0 >= p.wout || ic0 >= p.cin) return;
+    int oy = p.y0 + ly;
+    int tid = int(ltid.y) * 16 + int(ltid.x);
+    int tx = int(ltid.x);
+    int ty = int(ltid.y);
+
+    threadgroup float sm_inv[16];
+    threadgroup float sm_x[8][3][18];
+    if (ty == 0) {
+        int ox = ox0 + tx;
+        sm_inv[tx] = (ox < p.wout) ? inv_sx[ly * p.wout + ox] : 0.0f;
+    }
+
+    int ic = ic0 + ty;
+    bool valid_ic = (ic < p.cin);
+    ulong c_base = ulong(ic) * ulong(p.hin) * ulong(p.win);
+    for (int ky = 0; ky < 3; ++ky) {
+        int iy = oy - 1 + ky;
+        bool valid_y = valid_ic && (iy >= 0 && iy < p.hin);
+        ulong r_base = c_base + ulong(iy) * ulong(p.win);
+        int ix = ox0 - 1 + tx;
+        sm_x[ty][ky][tx] = (valid_y && ix >= 0 && ix < p.win) ? x[r_base + ulong(ix)] : 0.0f;
+        if (tx < 2) {
+            int ix2 = ox0 + 15 + tx;
+            sm_x[ty][ky][16 + tx] = (valid_y && ix2 >= 0 && ix2 < p.win) ? x[r_base + ulong(ix2)] : 0.0f;
+        }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    int k_base = ic0 * 9;
+    int n_ch = min(8, p.cin - ic0);
+    int k_valid = n_ch * 9;
+    int k_end = (ic0 + 8 >= p.cin) ? p.k_pad : (k_base + k_valid);
+    int k_span = k_end - k_base;
+    int n_pix = min(16, p.wout - ox0);
+    int total = n_pix * k_span;
+    for (int idx = tid; idx < total; idx += 128) {
+        int lp = idx / k_span;
+        int lk = idx - lp * k_span;
+        int pix = ly * p.wout + ox0 + lp;
+        int8_t qv = 0;
+        if (lk < k_valid) {
+            int lc = lk / 9;
+            int rem = lk - lc * 9;
+            int ky = rem / 3;
+            int kx = rem - ky * 3;
+            float v = sm_x[lc][ky][lp + kx];
+            qv = int8_t(clamp(rint(v * sm_inv[lp]), -127.0f, 127.0f));
+        }
+        xi8[ulong(pix) * ulong(p.k_pad) + ulong(k_base + lk)] = qv;
+    }
+}
+
+kernel void mtl_rad_vae_strip_sx(
+    const device float* amax_hw [[buffer(0)]],
+    device float* sx [[buffer(1)]],
+    device float* inv_sx [[buffer(2)]],
+    constant RadVaeIm2ColI8Params& p [[buffer(3)]],
+    uint gid [[thread_position_in_grid]])
+{
+    int total_pix = p.strip_h * p.wout;
+    int pix = int(gid);
+    if (pix >= total_pix) return;
+    int ly = pix / p.wout;
+    int ox = pix - ly * p.wout;
+    int oy = p.y0 + ly;
+    float mx = 0.0f;
+    for (int ky = 0; ky < p.kh; ++ky) {
+        int iy = oy * p.stride - p.pad + ky;
+        if (iy < 0 || iy >= p.hin) continue;
+        int row_off = iy * p.win;
+        for (int kx = 0; kx < p.kw; ++kx) {
+            int ix = ox * p.stride - p.pad + kx;
+            if (ix >= 0 && ix < p.win) {
+                mx = fmax(mx, amax_hw[row_off + ix]);
+            }
+        }
+    }
+    sx[pix] = mx * (1.0f / 127.0f);
+    inv_sx[pix] = (mx > 1e-8f) ? (127.0f / mx) : 0.0f;
+}
+
+kernel void mtl_rad_vae_im2col_i8(
+    const device float* x [[buffer(0)]],
+    const device float* inv_sx [[buffer(1)]],
+    device int8_t* xi8 [[buffer(2)]],
+    constant RadVaeIm2ColI8Params& p [[buffer(3)]],
+    uint2 tgid [[threadgroup_position_in_grid]],
+    uint2 ltid [[thread_position_in_threadgroup]])
+{
+    int p0 = int(tgid.x) * 16;
+    int k0 = int(tgid.y) * 16;
+    int total_pix = p.strip_h * p.wout;
+    threadgroup float sm_inv[16];
+    threadgroup int8_t sm[16][17];
+    if (ltid.y == 0u) {
+        int pix = p0 + int(ltid.x);
+        sm_inv[ltid.x] = (pix < total_pix) ? inv_sx[pix] : 0.0f;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    int pix_r = p0 + int(ltid.x);
+    int k_r = k0 + int(ltid.y);
+    int8_t qv = 0;
+    if (pix_r < total_pix && k_r < p.k_raw) {
+        int ly = pix_r / p.wout;
+        int ox = pix_r - ly * p.wout;
+        int oy = p.y0 + ly;
+        int ksz = p.kh * p.kw;
+        int ic = k_r / ksz;
+        int rem = k_r - ic * ksz;
+        int ky = rem / p.kw;
+        int kx = rem - ky * p.kw;
+        int iy = oy * p.stride - p.pad + ky;
+        int ix = ox * p.stride - p.pad + kx;
+        if (iy >= 0 && iy < p.hin && ix >= 0 && ix < p.win) {
+            float v = x[(ulong(ic) * ulong(p.hin) + ulong(iy)) * ulong(p.win) + ulong(ix)];
+            qv = int8_t(clamp(rint(v * sm_inv[ltid.x]), -127.0f, 127.0f));
+        }
+    }
+    sm[ltid.x][ltid.y] = qv;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    int pix_w = p0 + int(ltid.y);
+    int k_w = k0 + int(ltid.x);
+    if (pix_w < total_pix && k_w < p.k_pad) {
+        xi8[ulong(pix_w) * ulong(p.k_pad) + ulong(k_w)] = sm[ltid.y][ltid.x];
+    }
+}
+
+kernel void mtl_rad_vae_im2col_f16_coal(
+    const device float* x [[buffer(0)]],
+    device half* xh [[buffer(1)]],
+    constant RadVaeIm2ColI8Params& p [[buffer(2)]],
+    uint2 tgid [[threadgroup_position_in_grid]],
+    uint2 ltid [[thread_position_in_threadgroup]])
+{
+    int p0 = int(tgid.x) * 16;
+    int k0 = int(tgid.y) * 16;
+    int total_pix = p.strip_h * p.wout;
+    threadgroup half sm[16][17];
+
+    int pix_r = p0 + int(ltid.x);
+    int k_r = k0 + int(ltid.y);
+    half hv = half(0.0h);
+    if (pix_r < total_pix && k_r < p.k_raw) {
+        int ly = pix_r / p.wout;
+        int ox = pix_r - ly * p.wout;
+        int oy = p.y0 + ly;
+        int ksz = p.kh * p.kw;
+        int ic = k_r / ksz;
+        int rem = k_r - ic * ksz;
+        int ky = rem / p.kw;
+        int kx = rem - ky * p.kw;
+        int iy = oy * p.stride - p.pad + ky;
+        int ix = ox * p.stride - p.pad + kx;
+        if (iy >= 0 && iy < p.hin && ix >= 0 && ix < p.win) {
+            hv = half(x[(ulong(ic) * ulong(p.hin) + ulong(iy)) * ulong(p.win) + ulong(ix)]);
+        }
+    }
+    sm[ltid.x][ltid.y] = hv;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    int pix_w = p0 + int(ltid.y);
+    int k_w = k0 + int(ltid.x);
+    if (pix_w < total_pix && k_w < p.k_pad) {
+        xh[ulong(pix_w) * ulong(p.k_pad) + ulong(k_w)] = sm[ltid.y][ltid.x];
+    }
+}
+
+kernel void mtl_rad_vae_hwc_to_chw_bias_coal(
+    const device float* y_hwc [[buffer(0)]],
+    const device float* bias [[buffer(1)]],
+    device float* y_chw [[buffer(2)]],
+    constant RadVaeHwcChwCoalParams& p [[buffer(3)]],
+    uint2 tgid [[threadgroup_position_in_grid]],
+    uint2 ltid [[thread_position_in_threadgroup]])
+{
+    int oc0 = int(tgid.x) * 16;
+    int p0 = int(tgid.y) * 16;
+    int total_pix = p.strip_h * p.wout;
+    threadgroup float sm_b[16];
+    threadgroup float sm[16][17];
+    if (ltid.y == 0u) {
+        int oc = oc0 + int(ltid.x);
+        sm_b[ltid.x] = (p.has_bias != 0 && oc < p.cout) ? bias[oc] : 0.0f;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    int oc_r = oc0 + int(ltid.x);
+    int pix_r = p0 + int(ltid.y);
+    float v = 0.0f;
+    if (oc_r < p.cout && pix_r < total_pix) {
+        v = y_hwc[ulong(pix_r) * ulong(p.cout) + ulong(oc_r)] + sm_b[ltid.x];
+    }
+    sm[ltid.y][ltid.x] = v;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    int pix_w = p0 + int(ltid.x);
+    int oc_w = oc0 + int(ltid.y);
+    if (oc_w < p.cout && pix_w < total_pix) {
+        int ly = pix_w / p.wout;
+        int ox = pix_w - ly * p.wout;
+        int oy = p.y0 + ly;
+        y_chw[(ulong(oc_w) * ulong(p.hout) + ulong(oy)) * ulong(p.wout) + ulong(ox)] = sm[ltid.x][ltid.y];
+    }
+}

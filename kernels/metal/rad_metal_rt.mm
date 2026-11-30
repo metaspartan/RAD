@@ -714,11 +714,11 @@ int hipGraphLaunch(void* exec, hipStream_t s) {
         size_t n = g->ops.size();
         for (size_t i = 0; i < n; ++i) {
             encode_op(st, g->ops[i]);
-            if (n >= 256 && (i == 95 || i == 255 || i == 447)) {
+            if (n >= 256 && i == 15) {
                 flush_stream_async(st);
             }
         }
-        if (n >= 24 && n < 256) {
+        if (n >= 40 && n < 256) {
             flush_stream_async(st);
         }
     }

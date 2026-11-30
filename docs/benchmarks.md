@@ -8,42 +8,42 @@ Measured on an idle Apple M5 Max (128 GB), `max_tokens=256`, `temperature=0.0`, 
 
 | Prompt | RAD (Metal 4 NAX) | Splash 1.7.3 | oMLX 0.8.2 (`oQ4e-mtp`) | `mlx-serve` (`NVFP4`) |
 | --- | ---: | ---: | ---: | ---: |
-| **5-Prompt Avg Decode** | **`196.6 tok/s`** | `182.6 tok/s` | `67.4 tok/s` | `36.8 tok/s` |
-| Math (direct) | **`231.8 tok/s`** | `198.5 tok/s` | `69.3 tok/s` | `37.4 tok/s` |
-| Math (think) | `223.5 tok/s` | **`230.7 tok/s`** | `71.6 tok/s` | `37.4 tok/s` |
-| Code (think) | **`169.1 tok/s`** | `160.8 tok/s` | `55.6 tok/s` | `37.6 tok/s` |
-| Code (direct) | **`220.5 tok/s`** | `162.6 tok/s` | `66.4 tok/s` | `37.6 tok/s` |
-| Long 3K (think, 3.2K ctx) | `137.9 tok/s` | **`160.5 tok/s`** | `74.2 tok/s` | `34.1 tok/s` |
-| **Short Prompt Cold TTFT** | **`76.4 ms`** | `83.2 ms` | `282.4 ms` | `293.0 ms` |
-| **Long 3K Cold TTFT** | **`938.2 ms`** | `970.8 ms` | `1,888.2 ms` | `2,479.5 ms` |
-| **Warm Prompt-Cache TTFT** | **`7.3 ms`** | `65.1 ms` | `235.0 ms` | `603.8 ms` |
+| **5-Prompt Avg Decode** | **`214.9 tok/s`** | `183.5 tok/s` | `67.4 tok/s` | `36.8 tok/s` |
+| Math (direct) | **`247.1 tok/s`** | `200.0 tok/s` | `69.3 tok/s` | `37.4 tok/s` |
+| Math (think) | **`243.1 tok/s`** | `242.4 tok/s` | `71.6 tok/s` | `37.4 tok/s` |
+| Code (think) | **`203.5 tok/s`** | `154.5 tok/s` | `55.6 tok/s` | `37.6 tok/s` |
+| Code (direct) | **`239.3 tok/s`** | `158.6 tok/s` | `66.4 tok/s` | `37.6 tok/s` |
+| Long 3K (think, 3.2K ctx) | **`158.9 tok/s`** | `157.8 tok/s` | `74.2 tok/s` | `34.1 tok/s` |
+| **Short Prompt Cold TTFT** | **`76.1 ms`** | `82.9 ms` | `282.4 ms` | `293.0 ms` |
+| **Long 3K Cold TTFT** | **`956.9 ms`** | `957.6 ms` | `1,888.2 ms` | `2,479.5 ms` |
+| **Warm Prompt-Cache TTFT** | **`7.0 ms`** | `65.1 ms` | `235.0 ms` | `603.8 ms` |
 
 ### Inkling-2-Mini (`UD-Q4_K_XL-v2` + DFlash 2, RAD vs Splash 1.7.3)
 
 | Metric | RAD (Metal 4 NAX) | Splash 1.7.3 | Delta |
 | --- | ---: | ---: | ---: |
-| **5-Prompt Avg Decode** | **`194.6 tok/s`** | `150.4 tok/s` | **`+29.4%`** |
-| Math (direct) | **`211.4 tok/s`** | `181.8 tok/s` | `+16.3%` |
-| Math (think) | **`223.6 tok/s`** | `163.7 tok/s` | `+36.6%` |
-| Code (think) | **`171.4 tok/s`** | `140.5 tok/s` | `+22.0%` |
-| Code (direct) | **`221.0 tok/s`** | `111.1 tok/s` | `+98.9%` |
-| Long 3K (think) | `145.6 tok/s` | `155.0 tok/s` | `-6.1%` |
-| **Short Cold TTFT** | **`76.2 ms`** | `86.8 ms` | **`-12.2%`** |
-| **Long 3K Cold TTFT** | **`940.2 ms`** | `1,053.6 ms` | **`-113.4 ms (-10.8%)`** |
-| **Warm Checkpoint TTFT** | **`8.0 ms`** | `66.2 ms` | **`8.3x faster`** |
+| **5-Prompt Avg Decode** | **`217.0 tok/s`** | `150.4 tok/s` | **`+44.3%`** |
+| Math (direct) | **`246.6 tok/s`** | `181.8 tok/s` | `+35.6%` |
+| Math (think) | **`243.5 tok/s`** | `163.7 tok/s` | `+48.7%` |
+| Code (think) | **`204.0 tok/s`** | `140.5 tok/s` | `+45.2%` |
+| Code (direct) | **`234.7 tok/s`** | `111.1 tok/s` | `+111.3%` |
+| Long 3K (think) | **`160.6 tok/s`** | `155.0 tok/s` | **`+3.6%`** |
+| **Short Cold TTFT** | **`76.7 ms`** | `86.8 ms` | **`-11.6%`** |
+| **Long 3K Cold TTFT** | **`958.6 ms`** | `1,053.6 ms` | **`-95.0 ms (-9.0%)`** |
+| **Warm Checkpoint TTFT** | **`7.7 ms`** | `66.2 ms` | **`8.6x faster`** |
 
-### FLUX.3 Klein Image Generation (M5 Max, `Q4_K_M`, End-to-End)
+### FLUX.3 Klein Image Generation (M5 Max, 4-bit, RAD vs `mflux 0.24.0`)
 
-End-to-end wall time including text encoder, DiT denoising (W8A8 INT8 NAX GEMM + `32x128` SageAttention), and tiled VAE decoding:
+Warm end-to-end wall time including Qwen3 text encoding, DiT denoising (`128x64x64` W8A8 INT8 NAX + `32x128` SageAttention), and W8A8 INT8 tiled VAE decoding vs `mflux 0.24.0` (`MLX 0.32.5`, `quantize=4`):
 
-| Resolution | Steps | RAD (FP16 NAX Baseline) | RAD (W8A8 INT8 NAX + SageAttn) | Denoise | VAE Decode |
+| Resolution | Steps | RAD (Metal 4 NAX INT8 + W8A8 VAE) | `mflux 0.24.0` (`MLX 0.32.5`) | RAD FP16 Baseline | Speedup vs `mflux` |
 | --- | ---: | ---: | ---: | ---: | ---: |
-| `512x512` | 4 | `1.58 s` | **`1.33 s`** | `0.90 s` | `0.37 s` |
-| `512x512` | 16 | `3.91 s` | **`2.99 s`** | `2.71 s` | `0.23 s` |
-| `1024x1024` | 4 | `4.80 s` | **`3.62 s`** | `2.62 s` | `0.94 s` |
-| `1024x1024` | 16 | `16.74 s` | **`11.80 s`** | `10.78 s` | `0.96 s` |
-| `2048x2048` (`2K`) | 4 | `38.63 s` | **`27.68 s`** | `18.66 s` | `8.93 s` |
-| `3840x2160` (`4K`) | 4 | `109.40 s` | **`77.86 s`** | `62.85 s` | `14.88 s` |
+| `512x512` | 4 | **`0.86 s`** (`0.65s` denoise, `0.18s` VAE) | `1.01 s` | `1.58 s` | **`1.17x`** |
+| `512x512` | 16 | **`2.80 s`** (`2.57s` denoise, `0.18s` VAE) | `3.40 s` | `3.91 s` | **`1.21x`** |
+| `1024x1024` | 4 | **`3.27 s`** (`2.47s` denoise, `0.75s` VAE) | `4.68 s` | `4.80 s` | **`1.43x`** |
+| `1024x1024` | 16 | **`11.18 s`** (`10.36s` denoise, `0.75s` VAE) | `16.46 s` | `16.74 s` | **`1.47x`** |
+| `2048x2048` (`2K`) | 4 | **`23.45 s`** (`19.22s` denoise, `4.12s` VAE) | `31.86 s` | `38.63 s` | **`1.36x`** |
+| `3840x2160` (`4K`) | 4 | **`71.88 s`** (`63.75s` denoise, `7.98s` VAE) | `89.28 s` | `109.40 s` | **`1.24x`** |
 
 ---
 

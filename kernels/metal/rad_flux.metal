@@ -75,11 +75,15 @@ kernel void mtl_rad_flux_gated_res_add(
     constant RadFluxGateParams& p [[buffer(4)]],
     uint2 gid [[thread_position_in_grid]])
 {
-    int i = int(gid.x);
+    int i4 = int(gid.x);
     int r = int(gid.y);
-    if (i < p.dim && r < p.seq_len) {
-        ulong idx = ulong(r) * ulong(p.dim) + ulong(i);
-        x[idx] += gate[i] * (a[idx] + b_in[idx]);
+    int d4 = p.dim >> 2;
+    if (i4 < d4 && r < p.seq_len) {
+        ulong off = ulong(r) * ulong(d4) + ulong(i4);
+        float4 g = reinterpret_cast<device const float4*>(gate)[i4];
+        float4 av = reinterpret_cast<device const float4*>(a)[off];
+        float4 bv = reinterpret_cast<device const float4*>(b_in)[off];
+        reinterpret_cast<device float4*>(x)[off] += g * (av + bv);
     }
 }
 

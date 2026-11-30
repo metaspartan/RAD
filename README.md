@@ -17,9 +17,9 @@ It natively accelerates Apple Silicon (**M4 / M5 Max**), **AMD Radeon AI PRO R97
 
 | Platform | Workload | RAD Performance | Comparison |
 | --- | --- | --- | --- |
-| **Apple M5 Max (Metal 4 NAX)** | Inkling-2-Mini `UD-Q4_K_M` + DFlash2 (5-prompt avg) | **`196.6 tok/s`** (`76.4 ms` TTFT, `7.3 ms` warm) | **`+7.7%`** vs Splash 1.7.3 (`182.6`), **`2.92x`** oMLX, **`5.34x`** mlx-serve |
-| **Apple M5 Max (Metal 4 NAX)** | Inkling-2-Mini `UD-Q4_K_XL-v2` + DFlash2 (5-prompt avg) | **`194.6 tok/s`** (`940.2 ms` 3K TTFT) | **`+29.4%`** vs Splash 1.7.3 (`150.4`), **`-113.4 ms`** 3K TTFT |
-| **Apple M5 Max (Metal 4 NAX)** | FLUX.3 Klein (`512px` / `1024px` / `2K` / `4K`, 4 steps) | **`1.33 s`** / **`3.62 s`** / **`27.68 s`** / **`77.86 s`** | Breaks M5 Max `3.85 s` FP16 roofline via W8A8 INT8 NAX + SageAttention |
+| **Apple M5 Max (Metal 4 NAX)** | Inkling-2-Mini `UD-Q4_K_M` + DFlash2 (5-prompt avg) | **`214.9 tok/s`** (`76.1 ms` TTFT, `7.0 ms` warm) | **`+17.1%`** vs Splash 1.7.3 (`183.5`), **`3.19x`** oMLX, **`5.84x`** mlx-serve |
+| **Apple M5 Max (Metal 4 NAX)** | Inkling-2-Mini `UD-Q4_K_XL-v2` + DFlash2 (5-prompt avg) | **`217.0 tok/s`** (`958.6 ms` 3K TTFT) | **`+44.3%`** vs Splash 1.7.3 (`150.4`), sweeps every prompt (`160.6` 3K) |
+| **Apple M5 Max (Metal 4 NAX)** | FLUX.3 Klein (`512px` / `1024px` / `2K` / `4K`, 4 steps) | **`0.86 s`** / **`3.27 s`** / **`23.45 s`** / **`71.88 s`** | **`1.17x-1.47x`** faster than `mflux 0.24.0` (`MLX 0.32.5`) across all sizes |
 | **AMD R9700 (`gfx1201`, ROCm)** | Inkling-2-Mini (`DFlash 2` / Hybrid `K=128` / `B=16`) | **`302.2`** / **`1,224.9`** / **`4,103.8 agg tok/s`** | **`4.29x-17.37x`** decode & **`5.79x`** `pp2048` vs `llama.cpp` |
 | **2x DGX Spark (`sm_121`, CUDA)** | DeepSeek-V4.1-Flash-1017 EXL3 (`TP=2` RDMA) | **`63.3`** pure / **`269.5 tok/s`** hybrid (`132.5 ms` TTFT) | **`2.0x`** faster TTFT vs vLLM, `7 us` ConnectX-7 RDMA AllReduce |
 

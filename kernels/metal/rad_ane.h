@@ -18,6 +18,23 @@ int rad_ane_gemm_f16_bias(
     int K,
     int B
 );
+int rad_ane_conv2d_f32(
+    hipStream_t s,
+    const float* X,
+    const float* W,
+    const float* bias,
+    float* Y,
+    int cin,
+    int cout,
+    int hin,
+    int win,
+    int hout,
+    int wout,
+    int kh,
+    int kw,
+    int stride,
+    int pad
+);
 
 #ifdef __cplusplus
 }

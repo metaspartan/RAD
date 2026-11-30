@@ -199,25 +199,70 @@ kernel void mtl_moe_router_and_groups(
     device int* slot_sorted [[buffer(6)]],
     device float* wt_sorted [[buffer(7)]],
     constant MoeRouterParams& p [[buffer(8)]],
-    uint tid [[thread_index_in_threadgroup]]
+    uint tid [[thread_index_in_threadgroup]],
+    uint tg_sz [[threads_per_threadgroup]]
 ) {
     threadgroup int sm_e[512];
     threadgroup float sm_w[512];
     threadgroup atomic_uint sm_cnt[128];
     threadgroup atomic_uint sm_cur[128];
-    if (tid < 128) {
+    threadgroup int sm_wc[4];
+    threadgroup int sm_wa[4];
+    if (tid < 128u) {
         atomic_store_explicit(&sm_cnt[tid], 0u, memory_order_relaxed);
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
 
     uint wid = tid >> 5;
     uint lane = tid & 31u;
-    for (int bt = int(wid); bt < p.B; bt += 8) {
-        const device float* lr = logits + ulong(bt) * 128ul;
+    int nw = int(tg_sz >> 5);
+    int ns = p.k_dim;
+    for (int bt = int(wid); bt < p.B; bt += nw) {
         int oe[8];
         float ow[8];
-        simd_topk_route_128(lr, bias, 128, 8, p.has_bias, p.route_scale, lane, oe, ow);
-        if (lane < 8) {
+        if (ns > 0) {
+            float pr[4];
+            float sel[4];
+            ulong stride = ulong(p.B) * 128ul;
+            ulong bt_off = ulong(bt) * 128ul;
+            for (int k = 0; k < 4; ++k) {
+                int e = int(lane) + k * 32;
+                float s = 0.0f;
+                for (int sp = 0; sp < ns; ++sp) s += logits[ulong(sp) * stride + bt_off + ulong(e)];
+                float v = 1.0f / (1.0f + exp(-s));
+                pr[k] = v;
+                sel[k] = p.has_bias ? (v + bias[e]) : v;
+            }
+            float wsum = 0.0f;
+            for (int t = 0; t < 8; ++t) {
+                float lv = sel[0];
+                int li = int(lane);
+                for (int k = 1; k < 4; ++k) {
+                    int e = int(lane) + k * 32;
+                    if (sel[k] > lv) { lv = sel[k]; li = e; }
+                }
+                float gmax = simd_max(lv);
+                int win_e = simd_min((lv == gmax) ? li : 999999);
+                float wp = 0.0f;
+                for (int k = 0; k < 4; ++k) {
+                    int e = int(lane) + k * 32;
+                    if (e == win_e) {
+                        wp = pr[k];
+                        sel[k] = -1e30f;
+                    }
+                }
+                float gw = simd_sum(wp);
+                oe[t] = win_e;
+                ow[t] = gw;
+                wsum += gw;
+            }
+            float inv = p.route_scale / (wsum + 1e-20f);
+            for (int t = 0; t < 8; ++t) ow[t] *= inv;
+        } else {
+            const device float* lr = logits + ulong(bt) * 128ul;
+            simd_topk_route_128(lr, bias, 128, 8, p.has_bias, p.route_scale, lane, oe, ow);
+        }
+        if (lane < 8u) {
             int e = oe[lane];
             sm_e[bt * 8 + int(lane)] = e;
             sm_w[bt * 8 + int(lane)] = ow[lane];
@@ -226,26 +271,47 @@ kernel void mtl_moe_router_and_groups(
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
 
-    if (tid == 0) {
-        int off = 0;
-        int n_act = 0;
-        for (int e = 0; e < 128; ++e) {
-            int c = int(atomic_load_explicit(&sm_cnt[e], memory_order_relaxed));
-            exp_counts[e] = c;
-            exp_offsets[e] = off;
-            atomic_store_explicit(&sm_cur[e], uint(off), memory_order_relaxed);
-            off += c;
-            if (c > 0) {
-                exp_counts[128 + n_act] = e;
-                n_act += 1;
-            }
+    int my_c = 0;
+    int my_act = 0;
+    int my_c_exc = 0;
+    int my_a_exc = 0;
+    if (tid < 128u) {
+        my_c = int(atomic_load_explicit(&sm_cnt[tid], memory_order_relaxed));
+        my_act = (my_c > 0) ? 1 : 0;
+        my_c_exc = simd_prefix_exclusive_sum(my_c);
+        my_a_exc = simd_prefix_exclusive_sum(my_act);
+        if (lane == 31u) {
+            sm_wc[wid] = my_c_exc + my_c;
+            sm_wa[wid] = my_a_exc + my_act;
         }
-        for (int i = n_act; i < 128; ++i) exp_counts[128 + i] = -1;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    if (tid < 128u) {
+        int c_base = 0;
+        int a_base = 0;
+        for (uint w = 0u; w < wid; ++w) {
+            c_base += sm_wc[w];
+            a_base += sm_wa[w];
+        }
+        int off = c_base + my_c_exc;
+        exp_counts[tid] = my_c;
+        exp_offsets[tid] = off;
+        atomic_store_explicit(&sm_cur[tid], uint(off), memory_order_relaxed);
+        if (my_c > 0) {
+            exp_counts[128 + a_base + my_a_exc] = int(tid);
+        }
+    } else if (tid < 256u) {
+        int n_act = sm_wa[0] + sm_wa[1] + sm_wa[2] + sm_wa[3];
+        int idx = int(tid) - 128;
+        if (idx >= n_act) {
+            exp_counts[128 + idx] = -1;
+        }
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
 
     int total = p.B * 8;
-    for (int i = int(tid); i < total; i += 256) {
+    for (int i = int(tid); i < total; i += int(tg_sz)) {
         int bt = i >> 3;
         int sl = i & 7;
         int e = sm_e[i];
@@ -1082,6 +1148,26 @@ kernel void mtl_moe_slot_reduce(
     float4 acc = float4(0.0f);
     for (int s = 0; s < p.n_used; ++s) {
         acc += slots[base + ulong(s) * ulong(n4)];
+    }
+    ulong dst = ulong(bt) * ulong(n4) + ulong(c4);
+    if (p.add_mode) y_out[dst] += acc;
+    else y_out[dst] = acc;
+}
+
+kernel void mtl_moe_slot_reduce_f16(
+    const device half4* slots [[buffer(0)]],
+    device float4* y_out [[buffer(1)]],
+    constant MoeSlotRedParams& p [[buffer(2)]],
+    uint2 gid [[thread_position_in_grid]]
+) {
+    int c4 = int(gid.x);
+    int bt = int(gid.y);
+    int n4 = p.n_embd >> 2;
+    if (c4 >= n4 || bt >= p.B) return;
+    ulong base = ulong(bt) * ulong(p.n_used) * ulong(n4) + ulong(c4);
+    float4 acc = float4(0.0f);
+    for (int s = 0; s < p.n_used; ++s) {
+        acc += float4(slots[base + ulong(s) * ulong(n4)]);
     }
     ulong dst = ulong(bt) * ulong(n4) + ulong(c4);
     if (p.add_mode) y_out[dst] += acc;

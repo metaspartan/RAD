@@ -1429,35 +1429,34 @@ impl InklingEngine {
         let g = self.tree_verify_graphs.get(&key).unwrap();
         let nb = b * 4;
         unsafe {
-            let rc1 = rad_hip::hipMemcpyAsync(self.bsc.d_toks.ptr, d_toks_src, nb, rad_hip::HIP_MEMCPY_DEVICE_TO_DEVICE, stream);
-            if rc1 != rad_hip::HIP_SUCCESS { return Err(he(rc1)); }
-            let rc2 = rad_hip::hipMemcpyAsync(self.bsc.d_tree_parent.ptr, d_par_src as *const core::ffi::c_void, nb, rad_hip::HIP_MEMCPY_DEVICE_TO_DEVICE, stream);
-            if rc2 != rad_hip::HIP_SUCCESS { return Err(he(rc2)); }
-            let rc3 = rad_hip::hipMemcpyAsync(self.bsc.d_tree_depth.ptr, d_dep_src as *const core::ffi::c_void, nb, rad_hip::HIP_MEMCPY_DEVICE_TO_DEVICE, stream);
-            if rc3 != rad_hip::HIP_SUCCESS { return Err(he(rc3)); }
-            let rc4 = rad_hip::hipMemcpyAsync(self.bsc.d_tree_anc.ptr, d_anc_src as *const core::ffi::c_void, nb, rad_hip::HIP_MEMCPY_DEVICE_TO_DEVICE, stream);
-            if rc4 != rad_hip::HIP_SUCCESS { return Err(he(rc4)); }
+            if ops::rad_mtl_stream_idle(stream) != 0 {
+                std::ptr::copy_nonoverlapping(d_toks_src as *const u8, self.bsc.d_toks.ptr as *mut u8, nb);
+                std::ptr::copy_nonoverlapping(d_par_src as *const u8, self.bsc.d_tree_parent.ptr as *mut u8, nb);
+                std::ptr::copy_nonoverlapping(d_dep_src as *const u8, self.bsc.d_tree_depth.ptr as *mut u8, nb);
+                std::ptr::copy_nonoverlapping(d_anc_src as *const u8, self.bsc.d_tree_anc.ptr as *mut u8, nb);
+                *(self.bsc.d_pos0.ptr as *mut i32) = pos0;
+            } else {
+                let rc1 = rad_hip::hipMemcpyAsync(self.bsc.d_toks.ptr, d_toks_src, nb, rad_hip::HIP_MEMCPY_DEVICE_TO_DEVICE, stream);
+                if rc1 != rad_hip::HIP_SUCCESS { return Err(he(rc1)); }
+                let rc2 = rad_hip::hipMemcpyAsync(self.bsc.d_tree_parent.ptr, d_par_src as *const core::ffi::c_void, nb, rad_hip::HIP_MEMCPY_DEVICE_TO_DEVICE, stream);
+                if rc2 != rad_hip::HIP_SUCCESS { return Err(he(rc2)); }
+                let rc3 = rad_hip::hipMemcpyAsync(self.bsc.d_tree_depth.ptr, d_dep_src as *const core::ffi::c_void, nb, rad_hip::HIP_MEMCPY_DEVICE_TO_DEVICE, stream);
+                if rc3 != rad_hip::HIP_SUCCESS { return Err(he(rc3)); }
+                let rc4 = rad_hip::hipMemcpyAsync(self.bsc.d_tree_anc.ptr, d_anc_src as *const core::ffi::c_void, nb, rad_hip::HIP_MEMCPY_DEVICE_TO_DEVICE, stream);
+                if rc4 != rad_hip::HIP_SUCCESS { return Err(he(rc4)); }
+                self.bsc.d_pos0.copy_from(&pos0.to_le_bytes(), Some(stream)).map_err(he)?;
+            }
         }
-        self.bsc.d_pos0.copy_from(&pos0.to_le_bytes(), Some(stream)).map_err(he)?;
         g.launch_on(stream).map_err(he)?;
-        let pin_t = self.h_io_pinned.ptr as *mut i32;
-        let pin_p = unsafe { pin_t.add(64) };
-        let pin_v = unsafe { pin_t.add(128) };
         unsafe {
-            let r1 = rad_hip::hipMemcpyAsync(pin_t as *mut core::ffi::c_void, d_toks_src, nb, rad_hip::HIP_MEMCPY_DEVICE_TO_HOST, stream);
-            if r1 != rad_hip::HIP_SUCCESS { return Err(he(r1)); }
-            let r2 = rad_hip::hipMemcpyAsync(pin_p as *mut core::ffi::c_void, d_par_src as *const core::ffi::c_void, nb, rad_hip::HIP_MEMCPY_DEVICE_TO_HOST, stream);
-            if r2 != rad_hip::HIP_SUCCESS { return Err(he(r2)); }
-            let r3 = rad_hip::hipMemcpyAsync(pin_v as *mut core::ffi::c_void, self.bsc.d_out_toks.ptr, nb, rad_hip::HIP_MEMCPY_DEVICE_TO_HOST, stream);
-            if r3 != rad_hip::HIP_SUCCESS { return Err(he(r3)); }
             let rs = rad_hip::hipStreamSynchronize(stream);
             if rs != rad_hip::HIP_SUCCESS { return Err(he(rs)); }
         }
         let (toks, pars, preds) = unsafe {
             (
-                std::slice::from_raw_parts(pin_t, b).to_vec(),
-                std::slice::from_raw_parts(pin_p, b).to_vec(),
-                std::slice::from_raw_parts(pin_v, b).to_vec(),
+                std::slice::from_raw_parts(d_toks_src as *const i32, b).to_vec(),
+                std::slice::from_raw_parts(d_par_src, b).to_vec(),
+                std::slice::from_raw_parts(self.bsc.d_out_toks.ptr as *const i32, b).to_vec(),
             )
         };
         Ok((toks, pars, preds))

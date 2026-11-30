@@ -133,27 +133,27 @@ impl Resnet2D {
         })
     }
 
-    fn forward(&self, s: HipStream, x: &DevBuf, c: usize, h: usize, w: usize, groups: usize) -> Result<(DevBuf, usize)> {
+    fn forward(&self, s: HipStream, x: &DevBuf, c: usize, h: usize, w: usize, groups: usize, keep: &mut Vec<DevBuf>) -> Result<(DevBuf, usize)> {
         let h1 = self.norm1.forward(s, x, c, h, w, groups, true)?;
         let (h2, _, _) = self.conv1.forward(s, &h1, h, w, 1, 1)?;
         let h3 = self.norm2.forward(s, &h2, self.conv1.cout, h, w, groups, true)?;
         let (h4, _, _) = self.conv2.forward(s, &h3, h, w, 1, 1)?;
         let cout = self.conv2.cout;
-        let res = if let Some(ref sc) = self.shortcut {
+        if let Some(ref sc) = self.shortcut {
             let (sx, _, _) = sc.forward(s, x, h, w, 1, 0)?;
             unsafe {
                 ops::ink_vec_add(s, sx.ptr as *const f32, h4.ptr as *const f32, h4.ptr as *mut f32, (cout * h * w) as i32);
-                rad_hip::hipStreamSynchronize(s);
             }
-            h4
+            keep.push(sx);
         } else {
             unsafe {
                 ops::ink_vec_add(s, x.ptr as *const f32, h4.ptr as *const f32, h4.ptr as *mut f32, (cout * h * w) as i32);
-                rad_hip::hipStreamSynchronize(s);
             }
-            h4
-        };
-        Ok((res, cout))
+        }
+        keep.push(h1);
+        keep.push(h2);
+        keep.push(h3);
+        Ok((h4, cout))
     }
 }
 
@@ -176,7 +176,7 @@ impl MidAttn {
         })
     }
 
-    fn forward(&self, s: HipStream, x: &DevBuf, c: usize, h: usize, w: usize, groups: usize) -> Result<DevBuf> {
+    fn forward(&self, s: HipStream, x: &DevBuf, c: usize, h: usize, w: usize, groups: usize, keep: &mut Vec<DevBuf>) -> Result<DevBuf> {
         let hw = h * w;
         let nx = self.gn.forward(s, x, c, h, w, groups, false)?;
         let (qd, _, _) = self.to_q.forward(s, &nx, h, w, 1, 0)?;
@@ -193,13 +193,16 @@ impl MidAttn {
                 c as i32,
                 hw as i32,
             );
-            rad_hip::hipStreamSynchronize(s);
         }
         let (proj, _, _) = self.to_out.forward(s, &out_chw, h, w, 1, 0)?;
         unsafe {
             ops::ink_vec_add(s, x.ptr as *const f32, proj.ptr as *const f32, proj.ptr as *mut f32, (c * hw) as i32);
-            rad_hip::hipStreamSynchronize(s);
         }
+        keep.push(nx);
+        keep.push(qd);
+        keep.push(kd);
+        keep.push(vd);
+        keep.push(out_chw);
         Ok(proj)
     }
 }
@@ -350,24 +353,35 @@ impl Flux2Vae {
                 self.cfg.batch_norm_eps,
             );
         }
+        let mut keep: Vec<DevBuf> = Vec::with_capacity(64);
         let z_post = if let Some(ref pqc) = self.post_quant_conv {
             let r = pqc.forward(s, &z_unpatch, h, w, 1, 0)?.0;
-            unsafe { rad_hip::hipStreamSynchronize(s) };
+            keep.push(z_unpatch);
             r
         } else {
-            unsafe { rad_hip::hipStreamSynchronize(s) };
             z_unpatch
         };
         let (mut cur, _, _) = self.dec_conv_in.forward(s, &z_post, h, w, 1, 1)?;
-        unsafe { rad_hip::hipStreamSynchronize(s) };
+        keep.push(z_post);
         let mut c = self.dec_conv_in.cout;
-        (cur, c) = self.dec_mid_res0.forward(s, &cur, c, h, w, groups)?;
-        cur = self.dec_mid_attn.forward(s, &cur, c, h, w, groups)?;
-        (cur, c) = self.dec_mid_res1.forward(s, &cur, c, h, w, groups)?;
+        let (ncur, nc) = self.dec_mid_res0.forward(s, &cur, c, h, w, groups, &mut keep)?;
+        keep.push(cur);
+        cur = ncur;
+        c = nc;
+        let ncur = self.dec_mid_attn.forward(s, &cur, c, h, w, groups, &mut keep)?;
+        keep.push(cur);
+        cur = ncur;
+        let (ncur, nc) = self.dec_mid_res1.forward(s, &cur, c, h, w, groups, &mut keep)?;
+        keep.push(cur);
+        cur = ncur;
+        c = nc;
 
         for up in &self.dec_ups {
             for res in &up.resnets {
-                (cur, c) = res.forward(s, &cur, c, h, w, groups)?;
+                let (ncur, nc) = res.forward(s, &cur, c, h, w, groups, &mut keep)?;
+                keep.push(cur);
+                cur = ncur;
+                c = nc;
             }
             if let Some(ref conv) = up.upsample {
                 let up_buf = dev_alloc(c * (h * 2) * (w * 2) * 4)?;
@@ -377,7 +391,8 @@ impl Flux2Vae {
                 h *= 2;
                 w *= 2;
                 let (next_cur, _, _) = conv.forward(s, &up_buf, h, w, 1, 1)?;
-                unsafe { rad_hip::hipStreamSynchronize(s) };
+                keep.push(cur);
+                keep.push(up_buf);
                 cur = next_cur;
                 c = conv.cout;
             }
@@ -386,6 +401,9 @@ impl Flux2Vae {
         let norm_out = self.dec_norm_out.forward(s, &cur, c, h, w, groups, true)?;
         let (rgb_dev, out_h, out_w) = self.dec_conv_out.forward(s, &norm_out, h, w, 1, 1)?;
         unsafe { rad_hip::hipStreamSynchronize(s) };
+        drop(norm_out);
+        drop(cur);
+        keep.clear();
 
         let hw = out_h * out_w;
         let mut host = vec![0.0f32; 3 * hw];
@@ -402,7 +420,7 @@ impl Flux2Vae {
             let mut full_lat = vec![0.0f32; lat_h * lat_w * c_pack];
             let raw = unsafe { std::slice::from_raw_parts_mut(full_lat.as_mut_ptr() as *mut u8, full_lat.len() * 4) };
             dev_copy_to_host(d_latents_seq, raw)?;
-            let tile = 64usize;
+            let tile = 72usize;
             let ov = 8usize;
             let step = tile - ov;
             let out_h = lat_h * 16;
@@ -516,31 +534,44 @@ impl Flux2Vae {
             }
         }
         let x_dev = upload_f32(&chw)?;
+        let mut keep: Vec<DevBuf> = Vec::with_capacity(64);
         let (mut cur, mut h, mut w) = enc_in.forward(s, &x_dev, height, width, 1, 1)?;
-        unsafe { rad_hip::hipStreamSynchronize(s) };
+        keep.push(x_dev);
         let mut c = enc_in.cout;
         for dn in &self.enc_downs {
             for res in &dn.resnets {
-                (cur, c) = res.forward(s, &cur, c, h, w, groups)?;
+                let (ncur, nc) = res.forward(s, &cur, c, h, w, groups, &mut keep)?;
+                keep.push(cur);
+                cur = ncur;
+                c = nc;
             }
             if let Some(ref conv) = dn.downsample {
                 let (next_cur, nh, nw) = conv.forward(s, &cur, h, w, 2, 0)?;
-                unsafe { rad_hip::hipStreamSynchronize(s) };
+                keep.push(cur);
                 cur = next_cur;
                 h = nh;
                 w = nw;
                 c = conv.cout;
             }
         }
-        (cur, c) = self.enc_mid_res0.as_ref().unwrap().forward(s, &cur, c, h, w, groups)?;
-        cur = self.enc_mid_attn.as_ref().unwrap().forward(s, &cur, c, h, w, groups)?;
-        (cur, c) = self.enc_mid_res1.as_ref().unwrap().forward(s, &cur, c, h, w, groups)?;
+        let (ncur, nc) = self.enc_mid_res0.as_ref().unwrap().forward(s, &cur, c, h, w, groups, &mut keep)?;
+        keep.push(cur);
+        cur = ncur;
+        c = nc;
+        let ncur = self.enc_mid_attn.as_ref().unwrap().forward(s, &cur, c, h, w, groups, &mut keep)?;
+        keep.push(cur);
+        cur = ncur;
+        let (ncur, nc) = self.enc_mid_res1.as_ref().unwrap().forward(s, &cur, c, h, w, groups, &mut keep)?;
+        keep.push(cur);
+        cur = ncur;
+        c = nc;
         let enc_norm = self.enc_norm_out.as_ref().unwrap().forward(s, &cur, c, h, w, groups, true)?;
         let (moments, mh, mw) = self.enc_conv_out.as_ref().unwrap().forward(s, &enc_norm, h, w, 1, 1)?;
-        unsafe { rad_hip::hipStreamSynchronize(s) };
+        keep.push(cur);
+        keep.push(enc_norm);
         let q_out = if let Some(ref qc) = self.quant_conv {
             let r = qc.forward(s, &moments, mh, mw, 1, 0)?.0;
-            unsafe { rad_hip::hipStreamSynchronize(s) };
+            keep.push(moments);
             r
         } else {
             moments
@@ -563,6 +594,8 @@ impl Flux2Vae {
             );
             rad_hip::hipStreamSynchronize(s);
         }
+        drop(q_out);
+        keep.clear();
         Ok((out_seq, lat_h, lat_w))
     }
 

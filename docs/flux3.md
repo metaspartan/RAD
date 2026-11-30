@@ -4,10 +4,10 @@ RAD includes a native, zero-Python **FLUX.3 Klein** image generation pipeline (`
 
 ## Architecture & Optimizations
 
-- **W8A8 INT8 NAX GEMM (M5 Max, `101-116 TOPS`):** On Apple10 Metal 4 NAX, DiT projections dequantize `Q4_0_tp` weights on-the-fly to per-row `int8_t` (`mtl_nax_q4_0_tp_dequant_i8`) and cache per-token `int8_t` activations (`mtl_nax_f16_to_i8_row`) across shared Q/K/V projections, running `128x128x128` 8-simdgroup INT8 NAX matmuls (`mtl_nax_gemm_i8_128x128`). Set `RAD_FLUX_FP16=1` to force pure FP16 NAX (`64.5 TFLOPS`).
+- **W8A8 INT8 NAX GEMM (M5 Max, `116 TOPS`):** On Apple10 Metal 4 NAX, DiT projections (image and text streams down to `B >= 128`) dequantize `Q4_0_tp` weights on-the-fly to per-row `int8_t` (`mtl_nax_q4_0_tp_dequant_i8`), fuse `f32 -> int8` (`mtl_nax_f32_to_i8_row`) and 1-pass register-cached SwiGLU -> `int8` (`mtl_rad_flux_swiglu_to_i8`), and execute `128x64x64` 4-simdgroup INT8 NAX matmuls (`mtl_nax_gemm_i8_128x64`). Set `RAD_FLUX_FP16=1` to force pure FP16 NAX (`64.5 TFLOPS`).
 - **`32x128` SageAttention (`INT8 QK^T` + `FP16 PV`):** `mtl_rad_flux_qkv_to_sage` + `mtl_nax_flux_bidir_attn_sage` run bidirectional attention `QK^T` in INT8 NAX and `PV` in FP16 NAX with fused online softmax.
-- **4K Tiled VAE Decoder:** For outputs above `1024px`, `crates/rad-image/src/vae.rs` automatically switches to overlapping latent tiles with smooth cosine-ramp feathering, keeping memory bounded while keeping tile seams below `8.2 / 255` at 4K (`3840x2160`).
-- **Dynamic 2D RoPE & Strip-Tiled Im2Col:** DiT 2D rotary embeddings and VAE `im2col` FP16 NAX convolutions scale dynamically to any multiple of 16 up to `4096x4096`.
+- **W8A8 INT8 NAX + Apple Neural Engine (ANE) VAE Decoder:** On Metal 4 NAX, VAE 3x3 convolutions run coalesced shared-memory `im2col_i8_3x3` + `128x64x64` INT8 NAX GEMMs + coalesced `hwc_to_chw_bias_coal` inside a single async GPU command stream (set `RAD_VAE_FP16=1` for FP16 NAX). On non-NAX Apple Silicon (M1/M2/M3/M4), `rad_ane_conv2d_f32` automatically offloads 3x3/1x1 convolutions directly to the Apple Neural Engine via CoreML (also testable on NAX via `RAD_VAE_ANE=1`).
+- **4K Tiled VAE Decoder:** For outputs above `1024px`, `crates/rad-image/src/vae.rs` switches to `72`-latent (`1152px`, `4` tiles at 2K, `8` tiles at 4K) overlapping tiles with smooth cosine-ramp feathering and fast lossless PNG encoding.
 
 ## Model Directory Layout
 

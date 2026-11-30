@@ -41,9 +41,45 @@ kernel void mtl_nax_moe_gu_grouped_tp_f16_fast(
 
     threadgroup float sm_g[4][16 * 32];
 
-    if (nt <= 2) {
+    if (nt == 1) {
         const device half4* x0 = reinterpret_cast<const device half4*>(x_sorted + ulong(m0) * ulong(p.k));
-        const device half4* x1 = (nt == 2) ? reinterpret_cast<const device half4*>(x_sorted + ulong(m0 + 1) * ulong(p.k)) : x0;
+        float a0[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+        for (int b = ks; b < nblk_k; b += 2) {
+            const device uchar* bp = tbase + ulong(b) * 576ul;
+            uint4 wv = reinterpret_cast<const device uint4*>(bp)[lane];
+            half4 dw = reinterpret_cast<const device half4*>(bp + 512ul)[cy];
+            float4 xl0 = float4(x0[b * 8 + cx]);
+            float4 xh0 = float4(x0[b * 8 + 4 + cx]);
+            float sx0 = -8.0f * ((xl0.x + xl0.y) + (xl0.z + xl0.w) + (xh0.x + xh0.y) + (xh0.z + xh0.w));
+            uint w[4] = {wv.x, wv.y, wv.z, wv.w};
+            float d[4] = {float(dw.x), float(dw.y), float(dw.z), float(dw.w)};
+            #pragma unroll
+            for (int q = 0; q < 4; ++q) {
+                float4 vlo = float4(as_type<uchar4>(w[q] & 0x0f0f0f0fu));
+                float4 vhi = float4(as_type<uchar4>((w[q] >> 4) & 0x0f0f0f0fu));
+                a0[q] = fma(d[q], dot(vlo, xl0) + dot(vhi, xh0) + sx0, a0[q]);
+            }
+        }
+        #pragma unroll
+        for (int q = 0; q < 4; ++q) {
+            a0[q] += simd_shuffle_xor(a0[q], 1u);
+            a0[q] += simd_shuffle_xor(a0[q], 8u);
+        }
+        if (cx == 0) {
+            for (int q = 0; q < 4; ++q) sm_g[sg][cy + q * 8] = a0[q];
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (sg == 0 && row_base + int(lane) < p.n_ff) {
+            float gv = (sm_g[0][lane] + sm_g[1][lane]) * sc;
+            float uv = (sm_g[2][lane] + sm_g[3][lane]) * sc;
+            act_sorted[ulong(m0) * ulong(p.n_ff) + ulong(row_base + int(lane))] = half(nax_moe_situ(gv, uv, p.beta, p.lb));
+        }
+        return;
+    }
+
+    if (nt == 2) {
+        const device half4* x0 = reinterpret_cast<const device half4*>(x_sorted + ulong(m0) * ulong(p.k));
+        const device half4* x1 = reinterpret_cast<const device half4*>(x_sorted + ulong(m0 + 1) * ulong(p.k));
         float a0[4] = {0.0f, 0.0f, 0.0f, 0.0f};
         float a1[4] = {0.0f, 0.0f, 0.0f, 0.0f};
         for (int b = ks; b < nblk_k; b += 2) {
@@ -52,31 +88,31 @@ kernel void mtl_nax_moe_gu_grouped_tp_f16_fast(
             half4 dw = reinterpret_cast<const device half4*>(bp + 512ul)[cy];
             float4 xl0 = float4(x0[b * 8 + cx]);
             float4 xh0 = float4(x0[b * 8 + 4 + cx]);
-            float4 xl1 = (nt == 2) ? float4(x1[b * 8 + cx]) : float4(0.0f);
-            float4 xh1 = (nt == 2) ? float4(x1[b * 8 + 4 + cx]) : float4(0.0f);
+            float4 xl1 = float4(x1[b * 8 + cx]);
+            float4 xh1 = float4(x1[b * 8 + 4 + cx]);
+            float sx0 = -8.0f * ((xl0.x + xl0.y) + (xl0.z + xl0.w) + (xh0.x + xh0.y) + (xh0.z + xh0.w));
+            float sx1 = -8.0f * ((xl1.x + xl1.y) + (xl1.z + xl1.w) + (xh1.x + xh1.y) + (xh1.z + xh1.w));
             uint w[4] = {wv.x, wv.y, wv.z, wv.w};
             float d[4] = {float(dw.x), float(dw.y), float(dw.z), float(dw.w)};
             #pragma unroll
             for (int q = 0; q < 4; ++q) {
-                float4 vlo = float4(short4(as_type<uchar4>(w[q] & 0x0f0f0f0fu)) - short4(8));
-                float4 vhi = float4(short4(as_type<uchar4>((w[q] >> 4) & 0x0f0f0f0fu)) - short4(8));
-                a0[q] = fma(d[q], dot(vlo, xl0) + dot(vhi, xh0), a0[q]);
-                if (nt == 2) a1[q] = fma(d[q], dot(vlo, xl1) + dot(vhi, xh1), a1[q]);
+                float4 vlo = float4(as_type<uchar4>(w[q] & 0x0f0f0f0fu));
+                float4 vhi = float4(as_type<uchar4>((w[q] >> 4) & 0x0f0f0f0fu));
+                a0[q] = fma(d[q], dot(vlo, xl0) + dot(vhi, xh0) + sx0, a0[q]);
+                a1[q] = fma(d[q], dot(vlo, xl1) + dot(vhi, xh1) + sx1, a1[q]);
             }
         }
         #pragma unroll
         for (int q = 0; q < 4; ++q) {
             a0[q] += simd_shuffle_xor(a0[q], 1u);
             a0[q] += simd_shuffle_xor(a0[q], 8u);
-            if (nt == 2) {
-                a1[q] += simd_shuffle_xor(a1[q], 1u);
-                a1[q] += simd_shuffle_xor(a1[q], 8u);
-            }
+            a1[q] += simd_shuffle_xor(a1[q], 1u);
+            a1[q] += simd_shuffle_xor(a1[q], 8u);
         }
         if (cx == 0) {
             for (int q = 0; q < 4; ++q) {
                 sm_g[sg][cy + q * 8] = a0[q];
-                if (nt == 2) sm_g[sg][32 + cy + q * 8] = a1[q];
+                sm_g[sg][32 + cy + q * 8] = a1[q];
             }
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
@@ -85,7 +121,7 @@ kernel void mtl_nax_moe_gu_grouped_tp_f16_fast(
                 float gv = (sm_g[0][lane] + sm_g[1][lane]) * sc;
                 float uv = (sm_g[2][lane] + sm_g[3][lane]) * sc;
                 act_sorted[ulong(m0) * ulong(p.n_ff) + ulong(row_base + int(lane))] = half(nax_moe_situ(gv, uv, p.beta, p.lb));
-            } else if (sg == 1 && nt == 2) {
+            } else if (sg == 1) {
                 float gv = (sm_g[0][32 + lane] + sm_g[1][32 + lane]) * sc;
                 float uv = (sm_g[2][32 + lane] + sm_g[3][32 + lane]) * sc;
                 act_sorted[ulong(m0 + 1) * ulong(p.n_ff) + ulong(row_base + int(lane))] = half(nax_moe_situ(gv, uv, p.beta, p.lb));
@@ -169,9 +205,46 @@ kernel void mtl_nax_moe_dn_grouped_tp_f16_fast(
 
     threadgroup float sm_p[4][16 * 32];
 
-    if (nt <= 2) {
+    if (nt == 1) {
         const device half4* x0 = reinterpret_cast<const device half4*>(act_sorted + ulong(m0) * ulong(p.n_ff));
-        const device half4* x1 = (nt == 2) ? reinterpret_cast<const device half4*>(act_sorted + ulong(m0 + 1) * ulong(p.n_ff)) : x0;
+        float a0[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+        for (int b = int(sg); b < nblk_ff; b += 4) {
+            const device uchar* bp = tbase + ulong(b) * 576ul;
+            uint4 wv = reinterpret_cast<const device uint4*>(bp)[lane];
+            half4 dw = reinterpret_cast<const device half4*>(bp + 512ul)[cy];
+            float4 xl0 = float4(x0[b * 8 + cx]);
+            float4 xh0 = float4(x0[b * 8 + 4 + cx]);
+            float sx0 = -8.0f * ((xl0.x + xl0.y) + (xl0.z + xl0.w) + (xh0.x + xh0.y) + (xh0.z + xh0.w));
+            uint w[4] = {wv.x, wv.y, wv.z, wv.w};
+            float d[4] = {float(dw.x), float(dw.y), float(dw.z), float(dw.w)};
+            #pragma unroll
+            for (int q = 0; q < 4; ++q) {
+                float4 vlo = float4(as_type<uchar4>(w[q] & 0x0f0f0f0fu));
+                float4 vhi = float4(as_type<uchar4>((w[q] >> 4) & 0x0f0f0f0fu));
+                a0[q] = fma(d[q], dot(vlo, xl0) + dot(vhi, xh0) + sx0, a0[q]);
+            }
+        }
+        #pragma unroll
+        for (int q = 0; q < 4; ++q) {
+            a0[q] += simd_shuffle_xor(a0[q], 1u);
+            a0[q] += simd_shuffle_xor(a0[q], 8u);
+        }
+        if (cx == 0) {
+            for (int q = 0; q < 4; ++q) sm_p[sg][cy + q * 8] = a0[q];
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        int gn = row_base + int(lane);
+        if (sg == 0 && gn < p.n_embd) {
+            float val = (sm_p[0][lane] + sm_p[1][lane] + sm_p[2][lane] + sm_p[3][lane]) * wt_sorted[m0];
+            if (p.use_slots) y_out[(ulong(tok_sorted[m0]) * ulong(p.n_used) + ulong(slot_sorted[m0])) * ulong(p.n_embd) + ulong(gn)] = val;
+            else nax_atomic_add_f32(&y_out[ulong(tok_sorted[m0]) * ulong(p.n_embd) + ulong(gn)], val);
+        }
+        return;
+    }
+
+    if (nt == 2) {
+        const device half4* x0 = reinterpret_cast<const device half4*>(act_sorted + ulong(m0) * ulong(p.n_ff));
+        const device half4* x1 = reinterpret_cast<const device half4*>(act_sorted + ulong(m0 + 1) * ulong(p.n_ff));
         float a0[4] = {0.0f, 0.0f, 0.0f, 0.0f};
         float a1[4] = {0.0f, 0.0f, 0.0f, 0.0f};
         for (int b = int(sg); b < nblk_ff; b += 4) {
@@ -180,31 +253,31 @@ kernel void mtl_nax_moe_dn_grouped_tp_f16_fast(
             half4 dw = reinterpret_cast<const device half4*>(bp + 512ul)[cy];
             float4 xl0 = float4(x0[b * 8 + cx]);
             float4 xh0 = float4(x0[b * 8 + 4 + cx]);
-            float4 xl1 = (nt == 2) ? float4(x1[b * 8 + cx]) : float4(0.0f);
-            float4 xh1 = (nt == 2) ? float4(x1[b * 8 + 4 + cx]) : float4(0.0f);
+            float4 xl1 = float4(x1[b * 8 + cx]);
+            float4 xh1 = float4(x1[b * 8 + 4 + cx]);
+            float sx0 = -8.0f * ((xl0.x + xl0.y) + (xl0.z + xl0.w) + (xh0.x + xh0.y) + (xh0.z + xh0.w));
+            float sx1 = -8.0f * ((xl1.x + xl1.y) + (xl1.z + xl1.w) + (xh1.x + xh1.y) + (xh1.z + xh1.w));
             uint w[4] = {wv.x, wv.y, wv.z, wv.w};
             float d[4] = {float(dw.x), float(dw.y), float(dw.z), float(dw.w)};
             #pragma unroll
             for (int q = 0; q < 4; ++q) {
-                float4 vlo = float4(short4(as_type<uchar4>(w[q] & 0x0f0f0f0fu)) - short4(8));
-                float4 vhi = float4(short4(as_type<uchar4>((w[q] >> 4) & 0x0f0f0f0fu)) - short4(8));
-                a0[q] = fma(d[q], dot(vlo, xl0) + dot(vhi, xh0), a0[q]);
-                if (nt == 2) a1[q] = fma(d[q], dot(vlo, xl1) + dot(vhi, xh1), a1[q]);
+                float4 vlo = float4(as_type<uchar4>(w[q] & 0x0f0f0f0fu));
+                float4 vhi = float4(as_type<uchar4>((w[q] >> 4) & 0x0f0f0f0fu));
+                a0[q] = fma(d[q], dot(vlo, xl0) + dot(vhi, xh0) + sx0, a0[q]);
+                a1[q] = fma(d[q], dot(vlo, xl1) + dot(vhi, xh1) + sx1, a1[q]);
             }
         }
         #pragma unroll
         for (int q = 0; q < 4; ++q) {
             a0[q] += simd_shuffle_xor(a0[q], 1u);
             a0[q] += simd_shuffle_xor(a0[q], 8u);
-            if (nt == 2) {
-                a1[q] += simd_shuffle_xor(a1[q], 1u);
-                a1[q] += simd_shuffle_xor(a1[q], 8u);
-            }
+            a1[q] += simd_shuffle_xor(a1[q], 1u);
+            a1[q] += simd_shuffle_xor(a1[q], 8u);
         }
         if (cx == 0) {
             for (int q = 0; q < 4; ++q) {
                 sm_p[sg][cy + q * 8] = a0[q];
-                if (nt == 2) sm_p[sg][32 + cy + q * 8] = a1[q];
+                sm_p[sg][32 + cy + q * 8] = a1[q];
             }
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
@@ -214,7 +287,7 @@ kernel void mtl_nax_moe_dn_grouped_tp_f16_fast(
                 float val = (sm_p[0][lane] + sm_p[1][lane] + sm_p[2][lane] + sm_p[3][lane]) * wt_sorted[m0];
                 if (p.use_slots) y_out[(ulong(tok_sorted[m0]) * ulong(p.n_used) + ulong(slot_sorted[m0])) * ulong(p.n_embd) + ulong(gn)] = val;
                 else nax_atomic_add_f32(&y_out[ulong(tok_sorted[m0]) * ulong(p.n_embd) + ulong(gn)], val);
-            } else if (sg == 1 && nt == 2) {
+            } else if (sg == 1) {
                 int r = m0 + 1;
                 float val = (sm_p[0][32 + lane] + sm_p[1][32 + lane] + sm_p[2][32 + lane] + sm_p[3][32 + lane]) * wt_sorted[r];
                 if (p.use_slots) y_out[(ulong(tok_sorted[r]) * ulong(p.n_used) + ulong(slot_sorted[r])) * ulong(p.n_embd) + ulong(gn)] = val;

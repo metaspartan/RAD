@@ -1128,6 +1128,7 @@ kernel void mtl_dflash2_select_tree(
                 else if (b_now == 6) cost = 18.2f;
                 else if (b_now == 7) cost = 19.1f;
                 else if (b_now == 8) cost = 20.0f;
+                else if (b_now == 9) cost = 21.0f;
                 else if (b_now == 10) cost = 22.0f;
                 else if (b_now == 12) cost = 24.0f;
                 else if (b_now == 16) cost = 27.5f;
