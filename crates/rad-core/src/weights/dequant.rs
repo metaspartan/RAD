@@ -630,6 +630,73 @@ pub fn dequant_mlx_affine_to_q(
     out
 }
 
+pub fn dequant_fp8_block_to_f32(
+    w_bytes: &[u8],
+    scale_inv: &[f32],
+    rows: usize,
+    cols: usize,
+    blk_r: usize,
+    blk_c: usize,
+) -> Vec<f32> {
+    let sc_cols = (cols + blk_c - 1) / blk_c;
+    let mut out = vec![0.0f32; rows * cols];
+    for r in 0..rows {
+        let sr = r / blk_r;
+        let w_row = &w_bytes[r * cols..(r + 1) * cols];
+        let o_row = &mut out[r * cols..(r + 1) * cols];
+        for c in 0..cols {
+            let sc = scale_inv[sr * sc_cols + c / blk_c];
+            o_row[c] = fp8_e4m3_to_f32(w_row[c]) * sc;
+        }
+    }
+    out
+}
+
+pub fn dequant_mxfp4_st_to_f32(blocks: &[u8], scales: &[u8], rows: usize, cols: usize) -> Vec<f32> {
+    let nblk_row = cols / 32;
+    let mut out = vec![0.0f32; rows * cols];
+    for r in 0..rows {
+        for b in 0..nblk_row {
+            let e = scales[r * nblk_row + b];
+            let sc = if e == 0 {
+                f32::from_bits(0x0040_0000)
+            } else {
+                f32::from_bits((e as u32) << 23)
+            };
+            let q = &blocks[(r * nblk_row + b) * 16..(r * nblk_row + b + 1) * 16];
+            let base = r * cols + b * 32;
+            for j in 0..16 {
+                out[base + j * 2] = sc * FP4_E2M1[(q[j] & 0x0f) as usize];
+                out[base + j * 2 + 1] = sc * FP4_E2M1[(q[j] >> 4) as usize];
+            }
+        }
+    }
+    out
+}
+
+pub fn dequant_nvfp4_st_to_f32(
+    packed: &[u8],
+    scale_fp8: &[u8],
+    scale2: f32,
+    rows: usize,
+    cols: usize,
+) -> Vec<f32> {
+    let nblk_row = cols / 16;
+    let mut out = vec![0.0f32; rows * cols];
+    for r in 0..rows {
+        for b in 0..nblk_row {
+            let sc = fp8_e4m3_to_f32(scale_fp8[r * nblk_row + b]) * scale2;
+            let q = &packed[(r * nblk_row + b) * 8..(r * nblk_row + b + 1) * 8];
+            let base = r * cols + b * 16;
+            for j in 0..8 {
+                out[base + j * 2] = sc * FP4_E2M1[(q[j] & 0x0f) as usize];
+                out[base + j * 2 + 1] = sc * FP4_E2M1[(q[j] >> 4) as usize];
+            }
+        }
+    }
+    out
+}
+
 pub fn quantize_f32_rows_to_q(vals: &[f32], to_q4: bool) -> Vec<u8> {
     let nblk = vals.len() / 32;
     let blk_out = if to_q4 { 18usize } else { 34usize };

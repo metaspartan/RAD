@@ -5,10 +5,20 @@ use crate::weights::WeightSource;
 pub enum ArchKind {
     Inkling2,
     Qwen3,
+    Qwen3Moe,
     Qwen2,
     Llama,
+    Llama4,
     Mistral,
+    Mixtral,
     Gemma,
+    DeepSeek,
+    Glm4,
+    Phi4,
+    GptOss,
+    MiniMax,
+    Olmo,
+    Cohere,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -30,16 +40,31 @@ pub struct LlmConfig {
     pub vocab_size: usize,
     pub rope_dim: usize,
     pub rope_theta: f32,
+    pub rope_theta_local: f32,
     pub rope_neox: bool,
     pub rms_eps: f32,
     pub norm_weight_offset: f32,
     pub embd_scale: f32,
     pub act_kind: ActKind,
     pub has_qk_norm: bool,
+    pub has_post_attn_norm: bool,
+    pub has_post_ffn_norm: bool,
     pub tie_word_embeddings: bool,
     pub swa_window: usize,
+    pub layer_is_swa: Vec<bool>,
+    pub layer_no_rope: Vec<bool>,
     pub attn_logit_softcap: f32,
     pub final_logit_softcap: f32,
+    pub n_expert: usize,
+    pub n_expert_used: usize,
+    pub n_ff_exp: usize,
+    pub n_shared_expert: usize,
+    pub n_ff_shared: usize,
+    pub moe_norm_topk: bool,
+    pub moe_sigmoid_router: bool,
+    pub moe_router_scale: f32,
+    pub first_k_dense_replace: usize,
+    pub moe_layer_step: usize,
     pub eos_token_ids: Vec<i32>,
     pub pad_token_id: i32,
     pub layer_prefix: String,
@@ -63,16 +88,41 @@ impl LlmConfig {
         false
     }
 
+    pub fn is_moe_layer(&self, li: usize) -> bool {
+        if self.n_expert == 0 || self.n_expert_used == 0 {
+            return false;
+        }
+        if li < self.first_k_dense_replace {
+            return false;
+        }
+        let step = self.moe_layer_step.max(1);
+        ((li - self.first_k_dense_replace) % step) == 0
+    }
+
+    fn map_arch(name: &str) -> ArchKind {
+        match name {
+            "inkling2_loop" | "inkling2" => ArchKind::Inkling2,
+            "qwen3moe" | "qwen3_moe" | "qwen3_5_moe" | "qwen3_5_moe_text" | "qwen35moe" => ArchKind::Qwen3Moe,
+            "qwen3" | "qwen3vl" | "qwen3_vl" | "qwen3_vl_text" | "qwen35" | "qwen3_5" | "qwen3_5_text" => ArchKind::Qwen3,
+            "qwen2" | "qwen2vl" | "qwen2_vl" | "qwen2_5_vl" => ArchKind::Qwen2,
+            "gemma" | "gemma2" | "gemma3" | "gemma3_text" | "gemma3n" | "gemma4" | "gemma4_text" => ArchKind::Gemma,
+            "llama4" | "llama4_text" => ArchKind::Llama4,
+            "mixtral" => ArchKind::Mixtral,
+            "mistral" | "mistral3" | "ministral" | "pixtral" => ArchKind::Mistral,
+            "deepseek2" | "deepseek3" | "deepseek_v3" | "deepseek_v4" => ArchKind::DeepSeek,
+            "glm4" | "glm4_moe" | "glm4moe" | "chatglm" => ArchKind::Glm4,
+            "phi3" | "phi4" | "phi4_multimodal" => ArchKind::Phi4,
+            "gpt_oss" | "gptoss" => ArchKind::GptOss,
+            "minimax" | "minimax_m2" | "minimax2" => ArchKind::MiniMax,
+            "olmo2" | "olmo3" => ArchKind::Olmo,
+            "cohere" | "cohere2" | "command-a" => ArchKind::Cohere,
+            _ => ArchKind::Llama,
+        }
+    }
+
     fn from_gguf(g: &rad_gguf::GgufFile) -> Result<Self> {
         let arch_str = g.kv_str("general.architecture").unwrap_or("llama").to_string();
-        let arch = match arch_str.as_str() {
-            "inkling2_loop" | "inkling2" => ArchKind::Inkling2,
-            "qwen3" | "qwen3vl" | "qwen3_vl" | "qwen35" => ArchKind::Qwen3,
-            "qwen2" | "qwen2vl" => ArchKind::Qwen2,
-            "gemma" | "gemma2" | "gemma3" | "gemma4" => ArchKind::Gemma,
-            "mistral" | "mistral3" => ArchKind::Mistral,
-            _ => ArchKind::Llama,
-        };
+        let arch = Self::map_arch(&arch_str);
         let p = arch_str.as_str();
         let n_layer = g.kv_u64(&format!("{p}.block_count")).unwrap_or(32) as usize;
         let n_embd = g.kv_u64(&format!("{p}.embedding_length")).unwrap_or(2048) as usize;
@@ -88,6 +138,9 @@ impl LlmConfig {
             .map(|v| v as usize)
             .unwrap_or(head_dim);
         let rope_theta = g.kv_f32(&format!("{p}.rope.freq_base")).unwrap_or(1000000.0);
+        let rope_theta_local = g
+            .kv_f32(&format!("{p}.rope.freq_base_local"))
+            .unwrap_or(if arch == ArchKind::Gemma { 10000.0 } else { rope_theta });
         let rms_eps = g.kv_f32(&format!("{p}.attention.layer_norm_rms_epsilon")).unwrap_or(1e-6);
         let vocab_size = g
             .tensors
@@ -95,14 +148,57 @@ impl LlmConfig {
             .map(|t| t.dims[1] as usize)
             .unwrap_or(151936);
         let has_qk_norm = g.has_tensor("blk.0.attn_q_norm.weight");
+        let has_post_attn_norm = g.has_tensor("blk.0.post_attention_norm.weight");
+        let has_post_ffn_norm = g.has_tensor("blk.0.post_ffw_norm.weight");
         let tie_word_embeddings = !g.has_tensor("output.weight");
-        let rope_neox = !matches!(arch, ArchKind::Llama | ArchKind::Mistral);
+        let rope_neox = !matches!(arch, ArchKind::Llama | ArchKind::Llama4 | ArchKind::Mistral | ArchKind::Mixtral);
         let norm_weight_offset = if arch == ArchKind::Gemma { 1.0 } else { 0.0 };
         let embd_scale = if arch == ArchKind::Gemma { (n_embd as f32).sqrt() } else { 1.0 };
         let act_kind = if arch == ArchKind::Gemma { ActKind::GeGlu } else { ActKind::SwiGlu };
         let swa_window = g.kv_u64(&format!("{p}.attention.sliding_window")).unwrap_or(0) as usize;
+        let swa_pat = g.kv_u64(&format!("{p}.attention.sliding_window_pattern")).unwrap_or(0) as usize;
+        let mut layer_is_swa = vec![false; n_layer];
+        let mut layer_no_rope = vec![false; n_layer];
+        if swa_window > 0 {
+            if swa_pat > 1 {
+                for li in 0..n_layer {
+                    layer_is_swa[li] = ((li + 1) % swa_pat) != 0;
+                }
+            } else if matches!(arch_str.as_str(), "gemma3" | "gemma4") {
+                for li in 0..n_layer {
+                    layer_is_swa[li] = ((li + 1) % 6) != 0;
+                }
+            } else if arch_str == "gemma2" {
+                for li in 0..n_layer {
+                    layer_is_swa[li] = (li % 2) == 0;
+                }
+            } else {
+                layer_is_swa.fill(true);
+            }
+        }
+        if arch == ArchKind::Llama4 {
+            for li in 0..n_layer {
+                layer_no_rope[li] = ((li + 1) % 4) == 0;
+            }
+        }
         let attn_logit_softcap = g.kv_f32(&format!("{p}.attn_logit_softcapping")).unwrap_or(0.0);
         let final_logit_softcap = g.kv_f32(&format!("{p}.final_logit_softcapping")).unwrap_or(0.0);
+        let n_expert = g.kv_u64(&format!("{p}.expert_count")).unwrap_or(0) as usize;
+        let n_expert_used = g.kv_u64(&format!("{p}.expert_used_count")).unwrap_or(0) as usize;
+        let n_ff_exp = g
+            .kv_u64(&format!("{p}.expert_feed_forward_length"))
+            .map(|v| v as usize)
+            .unwrap_or(n_ff);
+        let n_shared_expert = g.kv_u64(&format!("{p}.expert_shared_count")).unwrap_or(0) as usize;
+        let n_ff_shared = g
+            .kv_u64(&format!("{p}.expert_shared_feed_forward_length"))
+            .map(|v| v as usize)
+            .unwrap_or(n_ff_exp * n_shared_expert.max(1));
+        let first_k_dense_replace = g.kv_u64(&format!("{p}.leading_dense_block_count")).unwrap_or(0) as usize;
+        let moe_layer_step = g.kv_u64(&format!("{p}.interleave_moe_layer_step")).unwrap_or(1) as usize;
+        let moe_sigmoid_router = matches!(arch, ArchKind::DeepSeek | ArchKind::Llama4 | ArchKind::Glm4 | ArchKind::MiniMax);
+        let moe_norm_topk = !matches!(arch, ArchKind::Llama4);
+        let moe_router_scale = g.kv_f32(&format!("{p}.expert_weights_scale")).unwrap_or(1.0);
         let mut eos = Vec::new();
         if let Some(e) = g.kv_u64("tokenizer.ggml.eos_token_id") {
             eos.push(e as i32);
@@ -113,7 +209,7 @@ impl LlmConfig {
             }
         }
         if eos.is_empty() {
-            eos.push(if matches!(arch, ArchKind::Qwen3 | ArchKind::Qwen2) { 151645 } else { 2 });
+            eos.push(if matches!(arch, ArchKind::Qwen3 | ArchKind::Qwen3Moe | ArchKind::Qwen2) { 151645 } else { 2 });
         }
         let pad_token_id = g.kv_u64("tokenizer.ggml.padding_token_id").unwrap_or(151643) as i32;
         Ok(Self {
@@ -128,16 +224,31 @@ impl LlmConfig {
             vocab_size,
             rope_dim,
             rope_theta,
+            rope_theta_local,
             rope_neox,
             rms_eps,
             norm_weight_offset,
             embd_scale,
             act_kind,
             has_qk_norm,
+            has_post_attn_norm,
+            has_post_ffn_norm,
             tie_word_embeddings,
             swa_window,
+            layer_is_swa,
+            layer_no_rope,
             attn_logit_softcap,
             final_logit_softcap,
+            n_expert,
+            n_expert_used,
+            n_ff_exp,
+            n_shared_expert,
+            n_ff_shared,
+            moe_norm_topk,
+            moe_sigmoid_router,
+            moe_router_scale,
+            first_k_dense_replace,
+            moe_layer_step,
             eos_token_ids: eos,
             pad_token_id,
             layer_prefix: "blk.".to_string(),
@@ -152,14 +263,7 @@ impl LlmConfig {
             .or_else(|| root_cfg.get("model_type"))
             .and_then(|v| v.as_str())
             .unwrap_or("qwen3");
-        let arch = match mt {
-            "inkling2_loop" | "inkling2" => ArchKind::Inkling2,
-            "qwen3" | "qwen3_vl" | "qwen3_vl_text" | "qwen3_5" | "qwen3_5_text" => ArchKind::Qwen3,
-            "qwen2" | "qwen2_vl" => ArchKind::Qwen2,
-            "gemma" | "gemma2" | "gemma3" | "gemma3_text" | "gemma4" | "gemma4_text" => ArchKind::Gemma,
-            "mistral" | "mistral3" => ArchKind::Mistral,
-            _ => ArchKind::Llama,
-        };
+        let arch = Self::map_arch(mt);
         let n_layer = tc["num_hidden_layers"]
             .as_u64()
             .ok_or_else(|| anyhow!("missing num_hidden_layers in config.json"))? as usize;
@@ -177,6 +281,10 @@ impl LlmConfig {
             .and_then(|v| v.as_f64())
             .or_else(|| tc.get("rope_parameters").and_then(|r| r.get("rope_theta")).and_then(|v| v.as_f64()))
             .unwrap_or(1000000.0) as f32;
+        let rope_theta_local = tc
+            .get("rope_local_base_freq")
+            .and_then(|v| v.as_f64())
+            .unwrap_or(if arch == ArchKind::Gemma { 10000.0 } else { rope_theta as f64 }) as f32;
         let rms_eps = tc["rms_norm_eps"].as_f64().unwrap_or(1e-6) as f32;
         let vocab_size = tc["vocab_size"].as_u64().unwrap_or(151936) as usize;
         let weight_prefix = if st.has_tensor("model.language_model.embed_tokens.weight") {
@@ -190,6 +298,8 @@ impl LlmConfig {
         };
         let layer_prefix = format!("{weight_prefix}layers.");
         let has_qk_norm = st.has_tensor(&format!("{layer_prefix}0.self_attn.q_norm.weight"));
+        let has_post_attn_norm = st.has_tensor(&format!("{layer_prefix}0.pre_feedforward_layernorm.weight"));
+        let has_post_ffn_norm = st.has_tensor(&format!("{layer_prefix}0.post_feedforward_layernorm.weight"));
         let tie_word_embeddings = tc
             .get("tie_word_embeddings")
             .or_else(|| root_cfg.get("tie_word_embeddings"))
@@ -202,8 +312,87 @@ impl LlmConfig {
             _ => ActKind::SwiGlu,
         };
         let swa_window = tc.get("sliding_window").and_then(|v| v.as_u64()).unwrap_or(0) as usize;
+        let mut layer_is_swa = vec![false; n_layer];
+        let mut layer_no_rope = vec![false; n_layer];
+        if let Some(lt) = tc.get("layer_types").and_then(|v| v.as_array()) {
+            for (li, entry) in lt.iter().enumerate().take(n_layer) {
+                if let Some(s) = entry.as_str() {
+                    layer_is_swa[li] = s.contains("sliding");
+                }
+            }
+        } else if swa_window > 0 {
+            let pat = tc.get("sliding_window_pattern").and_then(|v| v.as_u64()).unwrap_or(0) as usize;
+            if pat > 1 {
+                for li in 0..n_layer {
+                    layer_is_swa[li] = ((li + 1) % pat) != 0;
+                }
+            } else if matches!(mt, "gemma3" | "gemma3_text" | "gemma4" | "gemma4_text") {
+                for li in 0..n_layer {
+                    layer_is_swa[li] = ((li + 1) % 6) != 0;
+                }
+            } else if mt == "gemma2" {
+                for li in 0..n_layer {
+                    layer_is_swa[li] = (li % 2) == 0;
+                }
+            } else {
+                layer_is_swa.fill(true);
+            }
+        }
+        if let Some(nrl) = tc.get("no_rope_layers").and_then(|v| v.as_array()) {
+            for (li, entry) in nrl.iter().enumerate().take(n_layer) {
+                if let Some(v) = entry.as_i64() {
+                    layer_no_rope[li] = v == 0;
+                }
+            }
+        } else if arch == ArchKind::Llama4 {
+            let step = tc.get("no_rope_layer_interval").and_then(|v| v.as_u64()).unwrap_or(4) as usize;
+            if step > 0 {
+                for li in 0..n_layer {
+                    layer_no_rope[li] = ((li + 1) % step) == 0;
+                }
+            }
+        }
         let attn_logit_softcap = tc.get("attn_logit_softcapping").and_then(|v| v.as_f64()).unwrap_or(0.0) as f32;
         let final_logit_softcap = tc.get("final_logit_softcapping").and_then(|v| v.as_f64()).unwrap_or(0.0) as f32;
+        let n_expert = tc
+            .get("num_experts")
+            .or_else(|| tc.get("num_local_experts"))
+            .or_else(|| tc.get("n_routed_experts"))
+            .and_then(|v| v.as_u64())
+            .unwrap_or(0) as usize;
+        let n_expert_used = tc
+            .get("num_experts_per_tok")
+            .or_else(|| tc.get("top_k"))
+            .and_then(|v| v.as_u64())
+            .unwrap_or(0) as usize;
+        let n_ff_exp = tc
+            .get("moe_intermediate_size")
+            .or_else(|| tc.get("intermediate_size_mlp"))
+            .and_then(|v| v.as_u64())
+            .map(|v| v as usize)
+            .unwrap_or(n_ff);
+        let n_shared_expert = tc.get("n_shared_experts").and_then(|v| v.as_u64()).unwrap_or(0) as usize;
+        let n_ff_shared = tc
+            .get("shared_expert_intermediate_size")
+            .and_then(|v| v.as_u64())
+            .map(|v| v as usize)
+            .unwrap_or(n_ff_exp * n_shared_expert.max(1));
+        let first_k_dense_replace = tc.get("first_k_dense_replace").and_then(|v| v.as_u64()).unwrap_or(0) as usize;
+        let moe_layer_step = tc
+            .get("interleave_moe_layer_step")
+            .or_else(|| tc.get("decoder_sparse_step"))
+            .and_then(|v| v.as_u64())
+            .unwrap_or(1) as usize;
+        let moe_norm_topk = tc
+            .get("norm_topk_prob")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(!matches!(arch, ArchKind::Llama4));
+        let moe_sigmoid_router = tc
+            .get("scoring_func")
+            .and_then(|v| v.as_str())
+            .map(|s| s == "sigmoid")
+            .unwrap_or(matches!(arch, ArchKind::DeepSeek | ArchKind::Llama4 | ArchKind::Glm4 | ArchKind::MiniMax));
+        let moe_router_scale = tc.get("routed_scaling_factor").and_then(|v| v.as_f64()).unwrap_or(1.0) as f32;
         let mut eos = Vec::new();
         if let Some(ev) = tc.get("eos_token_id").or_else(|| root_cfg.get("eos_token_id")) {
             if let Some(id) = ev.as_i64() {
@@ -217,7 +406,7 @@ impl LlmConfig {
             }
         }
         if eos.is_empty() {
-            eos.push(if matches!(arch, ArchKind::Qwen3 | ArchKind::Qwen2) { 151645 } else { 2 });
+            eos.push(if matches!(arch, ArchKind::Qwen3 | ArchKind::Qwen3Moe | ArchKind::Qwen2) { 151645 } else { 2 });
         }
         let pad_token_id = tc
             .get("pad_token_id")
@@ -236,16 +425,31 @@ impl LlmConfig {
             vocab_size,
             rope_dim,
             rope_theta,
+            rope_theta_local,
             rope_neox: true,
             rms_eps,
             norm_weight_offset,
             embd_scale,
             act_kind,
             has_qk_norm,
+            has_post_attn_norm,
+            has_post_ffn_norm,
             tie_word_embeddings,
             swa_window,
+            layer_is_swa,
+            layer_no_rope,
             attn_logit_softcap,
             final_logit_softcap,
+            n_expert,
+            n_expert_used,
+            n_ff_exp,
+            n_shared_expert,
+            n_ff_shared,
+            moe_norm_topk,
+            moe_sigmoid_router,
+            moe_router_scale,
+            first_k_dense_replace,
+            moe_layer_step,
             eos_token_ids: eos,
             pad_token_id,
             layer_prefix,

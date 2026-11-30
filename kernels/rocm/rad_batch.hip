@@ -949,33 +949,33 @@ extern "C" __global__ void moe_dn_q8_0_batch_k(const uint8_t* __restrict__ W,
 }
 
 
-extern "C" int ink_gemm_q8_0(hipStream_t s, const uint8_t* W, const float* X, float* Y, int n, int k, int B) {
+extern "C" int rad_gemm_q8_0(hipStream_t s, const uint8_t* W, const float* X, float* Y, int n, int k, int B) {
     gemm_q8_0_k<<<dim3((n + 7) / 8, (B + 7) / 8), dim3(256), 0, s>>>(W, X, Y, n, k, B);
     return 0;
 }
 
-extern "C" int ink_gemm_bf16(hipStream_t s, const uint16_t* W, const float* X, float* Y, int n, int k, int B) {
+extern "C" int rad_gemm_bf16(hipStream_t s, const uint16_t* W, const float* X, float* Y, int n, int k, int B) {
     gemm_bf16_k<<<dim3((n + 3) / 4, (B + 7) / 8), dim3(128), 0, s>>>(W, X, Y, n, k, B);
     return 0;
 }
 
-extern "C" int ink_qkvrg_gemm(hipStream_t s, const uint8_t* wq, const uint8_t* wk, const uint8_t* wv, const uint8_t* wrel, const uint8_t* wgate, const uint16_t* wsink, const uint16_t* wkdyn, const uint16_t* wvdyn, const float* inp0, const float* inp1, const float* inp2, float* q_out, float* k_out, float* v_out, float* r_out, float* gate_out, float* sink_out, float* kdyn_out, float* vdyn_out, int k_dim, int q_dim, int kv_dim, int r_dim, int n_head, int dyn_dim, int B) {
+extern "C" int rad_qkvrg_gemm(hipStream_t s, const uint8_t* wq, const uint8_t* wk, const uint8_t* wv, const uint8_t* wrel, const uint8_t* wgate, const uint16_t* wsink, const uint16_t* wkdyn, const uint16_t* wvdyn, const float* inp0, const float* inp1, const float* inp2, float* q_out, float* k_out, float* v_out, float* r_out, float* gate_out, float* sink_out, float* kdyn_out, float* vdyn_out, int k_dim, int q_dim, int kv_dim, int r_dim, int n_head, int dyn_dim, int B) {
     int total = q_dim + kv_dim + kv_dim + r_dim + q_dim + n_head + 2 * dyn_dim;
     qkvrg_gemm_k<<<dim3((total + 7) / 8, (B + 7) / 8), dim3(256), 0, s>>>(wq, wk, wv, wrel, wgate, wsink, wkdyn, wvdyn, inp0, inp1, inp2, q_out, k_out, v_out, r_out, gate_out, sink_out, kdyn_out, vdyn_out, k_dim, q_dim, kv_dim, r_dim, n_head, dyn_dim, B);
     return 0;
 }
 
-extern "C" int ink_embed_q8_0_norm_batch(hipStream_t s, const uint8_t* tok_embd, const float* tok_norm, const int* d_toks, float* out, int n_embd, int B) {
+extern "C" int rad_embed_q8_0_norm_batch(hipStream_t s, const uint8_t* tok_embd, const float* tok_norm, const int* d_toks, float* out, int n_embd, int B) {
     embed_q8_0_norm_batch_k<<<dim3(B), dim3(256), 0, s>>>(tok_embd, tok_norm, d_toks, out, n_embd);
     return 0;
 }
 
-extern "C" int ink_rmsnorm_batch(hipStream_t s, const float* X, const float* w, float* Y, int n, int B, float eps) {
+extern "C" int rad_rmsnorm_batch(hipStream_t s, const float* X, const float* w, float* Y, int n, int B, float eps) {
     rmsnorm_batch_k<<<dim3(B), dim3(256), 0, s>>>(X, w, Y, n, eps);
     return 0;
 }
 
-extern "C" int ink_kv_conv_qkvr_store_batch(hipStream_t s, float* Q, const float* K_raw, const float* V_raw, float* R, const float* k_conv_w, const float* v_conv_w, const float* k_dyn, const float* v_dyn, float* k_hist, float* v_hist, const float* q_clip, const float* rel_clip, __half* k_cache, __half* v_cache, const int* d_pos0, int B, int is_swa, int n_head, int n_head_kv, int dh, int d_rel, int max_ctx, float qk_thresh, float rel_thresh, float log_floor, float log_alpha) {
+extern "C" int rad_kv_conv_qkvr_store_batch(hipStream_t s, float* Q, const float* K_raw, const float* V_raw, float* R, const float* k_conv_w, const float* v_conv_w, const float* k_dyn, const float* v_dyn, float* k_hist, float* v_hist, const float* q_clip, const float* rel_clip, __half* k_cache, __half* v_cache, const int* d_pos0, int B, int is_swa, int n_head, int n_head_kv, int dh, int d_rel, int max_ctx, float qk_thresh, float rel_thresh, float log_floor, float log_alpha) {
     if (B > 16) {
         kv_conv_qkvr_store_pf_b_k<<<dim3(n_head + n_head_kv, B), dim3(32), 0, s>>>(Q, K_raw, V_raw, R, k_conv_w, v_conv_w, k_dyn, v_dyn, k_hist, v_hist, q_clip, rel_clip, k_cache, v_cache, d_pos0, is_swa, n_head, n_head_kv, dh, d_rel, max_ctx, qk_thresh, rel_thresh, log_floor, log_alpha);
         int kv_dim = n_head_kv * dh;
@@ -987,12 +987,12 @@ extern "C" int ink_kv_conv_qkvr_store_batch(hipStream_t s, float* Q, const float
     return 0;
 }
 
-extern "C" int ink_attn_batch_gated(hipStream_t s, const float* Q, const float* R, const float* sinks, const float* rel_bias, const __half* k_cache, const __half* v_cache, const float* gate, const int* d_pos0, float* out, int n_head, int n_head_kv, int dh, int d_rel, int rel_extent, int swa_window, int is_swa, int max_ctx, int B) {
+extern "C" int rad_attn_batch_gated(hipStream_t s, const float* Q, const float* R, const float* sinks, const float* rel_bias, const __half* k_cache, const __half* v_cache, const float* gate, const int* d_pos0, float* out, int n_head, int n_head_kv, int dh, int d_rel, int rel_extent, int swa_window, int is_swa, int max_ctx, int B) {
     inkling_attn_batch_gated_k<<<dim3(n_head, B), dim3(256), 0, s>>>(Q, R, sinks, rel_bias, k_cache, v_cache, gate, d_pos0, out, n_head, n_head_kv, dh, d_rel, rel_extent, swa_window, is_swa, max_ctx);
     return 0;
 }
 
-extern "C" int ink_shortconv_res_batch(hipStream_t s, const float* raw, const float* conv_w, float* hist, const float* add_src, float* block_dst, float* out, int n_embd, int B) {
+extern "C" int rad_shortconv_res_batch(hipStream_t s, const float* raw, const float* conv_w, float* hist, const float* add_src, float* block_dst, float* out, int n_embd, int B) {
     if (B > 16) {
         shortconv_res_pf_b_k<<<dim3((n_embd + 255) / 256, B), dim3(256), 0, s>>>(raw, conv_w, hist, add_src, block_dst, out, n_embd);
         batch_hist_update_3_k<<<dim3((n_embd + 255) / 256), dim3(256), 0, s>>>(raw, hist, n_embd, B);
@@ -1002,17 +1002,17 @@ extern "C" int ink_shortconv_res_batch(hipStream_t s, const float* raw, const fl
     return 0;
 }
 
-extern "C" int ink_moe_router_batch(hipStream_t s, const float* logits, const float* bias, float* wtop, int* itop, int n_expert, int k, float route_scale, int B) {
+extern "C" int rad_moe_router_batch(hipStream_t s, const float* logits, const float* bias, float* wtop, int* itop, int n_expert, int k, float route_scale, int B) {
     moe_router_batch_k<<<dim3(B), dim3(128), 0, s>>>(logits, bias, wtop, itop, n_expert, k, route_scale);
     return 0;
 }
 
-extern "C" int ink_moe_gu_q8_0_batch(hipStream_t s, const uint8_t* W, const float* scales, const float* X, const int* itop, float* act_out, int n_ff, int k, int n_used, float beta, float lb, int B) {
+extern "C" int rad_moe_gu_q8_0_batch(hipStream_t s, const uint8_t* W, const float* scales, const float* X, const int* itop, float* act_out, int n_ff, int k, int n_used, float beta, float lb, int B) {
     moe_gu_q8_0_batch_k<<<dim3((n_ff + 7) / 8, n_used, B), dim3(256), 0, s>>>(W, scales, X, itop, act_out, n_ff, k, n_used, beta, lb);
     return 0;
 }
 
-extern "C" int ink_moe_dn_q8_0_batch(hipStream_t s, const uint8_t* W, const float* scales, const float* act_in, const int* itop, const float* wtop, float* y_out, int n_embd, int n_ff, int n_used, int B) {
+extern "C" int rad_moe_dn_q8_0_batch(hipStream_t s, const uint8_t* W, const float* scales, const float* act_in, const int* itop, const float* wtop, float* y_out, int n_embd, int n_ff, int n_used, int B) {
     moe_dn_q8_0_batch_k<<<dim3((n_embd + 7) / 8, B), dim3(256), 0, s>>>(W, scales, act_in, itop, wtop, y_out, n_embd, n_ff, n_used);
     return 0;
 }

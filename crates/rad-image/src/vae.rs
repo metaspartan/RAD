@@ -142,12 +142,12 @@ impl Resnet2D {
         if let Some(ref sc) = self.shortcut {
             let (sx, _, _) = sc.forward(s, x, h, w, 1, 0)?;
             unsafe {
-                ops::ink_vec_add(s, sx.ptr as *const f32, h4.ptr as *const f32, h4.ptr as *mut f32, (cout * h * w) as i32);
+                ops::rad_vec_add(s, sx.ptr as *const f32, h4.ptr as *const f32, h4.ptr as *mut f32, (cout * h * w) as i32);
             }
             keep.push(sx);
         } else {
             unsafe {
-                ops::ink_vec_add(s, x.ptr as *const f32, h4.ptr as *const f32, h4.ptr as *mut f32, (cout * h * w) as i32);
+                ops::rad_vec_add(s, x.ptr as *const f32, h4.ptr as *const f32, h4.ptr as *mut f32, (cout * h * w) as i32);
             }
         }
         keep.push(h1);
@@ -196,7 +196,7 @@ impl MidAttn {
         }
         let (proj, _, _) = self.to_out.forward(s, &out_chw, h, w, 1, 0)?;
         unsafe {
-            ops::ink_vec_add(s, x.ptr as *const f32, proj.ptr as *const f32, proj.ptr as *mut f32, (c * hw) as i32);
+            ops::rad_vec_add(s, x.ptr as *const f32, proj.ptr as *const f32, proj.ptr as *mut f32, (c * hw) as i32);
         }
         keep.push(nx);
         keep.push(qd);

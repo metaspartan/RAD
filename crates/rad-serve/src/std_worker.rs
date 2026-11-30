@@ -14,7 +14,7 @@ pub(crate) fn format_prompt_for_arch(
 ) -> String {
     match arch {
         ArchKind::Inkling2 => crate::prompt::format_prompt(messages, thinking),
-        ArchKind::Qwen3 | ArchKind::Qwen2 => {
+        ArchKind::Qwen3 | ArchKind::Qwen3Moe | ArchKind::Qwen2 | ArchKind::Phi4 | ArchKind::Olmo | ArchKind::MiniMax => {
             let mut out = String::new();
             for m in messages {
                 let text = crate::prompt::msg_text_and_images(&m.content, &mut Vec::new());
@@ -25,12 +25,12 @@ pub(crate) fn format_prompt_for_arch(
                 out.push_str("<|im_end|>\n");
             }
             out.push_str("<|im_start|>assistant\n");
-            if !thinking && arch == ArchKind::Qwen3 {
+            if !thinking && matches!(arch, ArchKind::Qwen3 | ArchKind::Qwen3Moe) {
                 out.push_str("<think>\n\n</think>\n\n");
             }
             out
         }
-        ArchKind::Llama | ArchKind::Mistral => {
+        ArchKind::Llama | ArchKind::Llama4 | ArchKind::Mistral | ArchKind::Mixtral | ArchKind::DeepSeek | ArchKind::Glm4 | ArchKind::GptOss | ArchKind::Cohere => {
             let mut out = String::from("<|begin_of_text|>");
             for m in messages {
                 let text = crate::prompt::msg_text_and_images(&m.content, &mut Vec::new());

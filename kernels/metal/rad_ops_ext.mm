@@ -144,6 +144,15 @@ int rad_llm_res_add_batch(hipStream_t s, float* x, const float* delta, int n, in
     return 0;
 }
 
+struct RadLlmScaleAddParams { int n; int B; float scale; };
+
+int rad_llm_scale_add(hipStream_t s, float* dst, const float* src, float scale, int n, int b) {
+    const void* bufs[2] = {dst, src};
+    RadLlmScaleAddParams p{n, b, scale};
+    rad_mtl_dispatch(s, "mtl_rad_llm_scale_add", cdiv(n, 256), (uint32_t)b, 1, 256, 1, 1, bufs, 2, &p, sizeof(p));
+    return 0;
+}
+
 int rad_llm_qk_norm_rope_kv(
     hipStream_t s, float* q, float* k, const float* v,
     const float* q_norm_w, const float* k_norm_w,
@@ -171,11 +180,24 @@ int rad_llm_gqa_decode(hipStream_t s, const float* q, const uint16_t* kc, const 
 int rad_llm_gqa_prefill(hipStream_t s, const float* q, const uint16_t* kc, const uint16_t* vc, const int* d_attn_mask, float* out, int pos0, int b, int n_head, int n_head_kv, int dh, int max_ctx, int swa_window, float softcap, int use_mask) {
     const void* bufs[5] = {q, kc, vc, d_attn_mask ? (const void*)d_attn_mask : (const void*)q, out};
     RadLlmGqaPreParams p{pos0, b, n_head, n_head_kv, dh, max_ctx, swa_window, softcap, use_mask};
+    if (rad_mtl_has_nax() && dh == 128 && b >= 16) {
+        rad_mtl_dispatch(s, "mtl_nax_llm_gqa_prefill", (uint32_t)n_head, cdiv(b, 32), 1, 128, 1, 1, bufs, 5, &p, sizeof(p));
+        return 0;
+    }
     rad_mtl_dispatch(s, "mtl_rad_llm_gqa_prefill", (uint32_t)n_head, cdiv(b, 4), 1, 128, 1, 1, bufs, 5, &p, sizeof(p));
     return 0;
 }
 
+struct RadLlmActF16Params { int n; int B; int act_kind; };
+
 int rad_llm_act_mul_q8(hipStream_t s, const float* gate, const float* up, float* out_f32, void* out_q8, int n, int b, int act_kind, int write_q8) {
+    if (write_q8 == 2 && rad_mtl_has_nax() && b >= 2 && (n & 31) == 0 && rad_mtl_has_tp_q4()) {
+        void* xh = rad_mtl_alloc_xf16_slot(out_q8, (size_t)(b + 64) * (size_t)n * 2u);
+        RadLlmActF16Params fp{n, b, act_kind};
+        const void* fbufs[3] = {gate, up, xh};
+        rad_mtl_dispatch(s, "mtl_rad_llm_act_mul_f16", cdiv(n >> 2, 16), cdiv(b, 16), 1, 16, 16, 1, fbufs, 3, &fp, sizeof(fp));
+        return 0;
+    }
     const void* bufs[4] = {gate, up, out_f32, out_q8 ? out_q8 : out_f32};
     RadLlmActParams p{n, b, act_kind, write_q8};
     int nblk = n >> 5;

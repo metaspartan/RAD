@@ -79,7 +79,7 @@ impl DevWeight {
             src_dev.copy_from(src, None).map_err(he)?;
             let dst_dev = DevBuf::new(n_rows * rbytes).map_err(he)?;
             unsafe {
-                ops::ink_q8_0_to_q4_0(std::ptr::null_mut(), src_dev.ptr as *const u8, dst_dev.ptr as *mut u8, n_rows, nblk as i32);
+                ops::rad_q8_0_to_q4_0(std::ptr::null_mut(), src_dev.ptr as *const u8, dst_dev.ptr as *mut u8, n_rows, nblk as i32);
                 rad_hip::hipStreamSynchronize(std::ptr::null_mut());
             }
             drop(src_dev);
@@ -94,7 +94,7 @@ impl DevWeight {
             src_dev.copy_from(src, None).map_err(he)?;
             let dst_dev = DevBuf::new(n_rows * rbytes).map_err(he)?;
             unsafe {
-                ops::ink_nvfp4_to_q4_0(std::ptr::null_mut(), src_dev.ptr as *const u8, dst_dev.ptr as *mut u8, n_rows, nblk_nv as i32);
+                ops::rad_nvfp4_to_q4_0(std::ptr::null_mut(), src_dev.ptr as *const u8, dst_dev.ptr as *mut u8, n_rows, nblk_nv as i32);
                 rad_hip::hipStreamSynchronize(std::ptr::null_mut());
             }
             drop(src_dev);
@@ -124,19 +124,19 @@ impl DevWeight {
     unsafe fn gemv(&self, s: HipStream, x: *const f32, y: *mut f32) {
         match self.ty {
             WeightType::F32 => {
-                ops::ink_gemv_f32(s, self.buf.ptr as *const f32, x, y, self.n, self.k);
+                ops::rad_gemv_f32(s, self.buf.ptr as *const f32, x, y, self.n, self.k);
             }
             WeightType::Bf16 => {
-                ops::ink_gemv_bf16(s, self.buf.ptr as *const u16, x, y, self.n, self.k);
+                ops::rad_gemv_bf16(s, self.buf.ptr as *const u16, x, y, self.n, self.k);
             }
             WeightType::Q8_0 | WeightType::Q8_0Soa => {
-                ops::ink_gemv_q8_0(s, self.buf.ptr as *const u8, x, y, self.n, self.k);
+                ops::rad_gemv_q8_0(s, self.buf.ptr as *const u8, x, y, self.n, self.k);
             }
             WeightType::Q4_0 => {
-                ops::ink_gemv_q8_0(s, self.buf.ptr as *const u8, x, y, self.n, self.k);
+                ops::rad_gemv_q8_0(s, self.buf.ptr as *const u8, x, y, self.n, self.k);
             }
             WeightType::Nvfp4 => {
-                ops::ink_gemv_nvfp4(s, self.buf.ptr as *const u8, x, y, self.n, self.k, 1.0);
+                ops::rad_gemv_nvfp4(s, self.buf.ptr as *const u8, x, y, self.n, self.k, 1.0);
             }
         }
     }
@@ -816,7 +816,7 @@ impl InklingEngine {
         let mut vals = vec![0.0f32; count];
         let mut ids = vec![0i32; count];
         unsafe {
-            ops::ink_logits_topk64_batch(
+            ops::rad_logits_topk64_batch(
                 self.stream,
                 self.bsc.logits.ptr as *const f32,
                 self.cfg.vocab_padded as i32,

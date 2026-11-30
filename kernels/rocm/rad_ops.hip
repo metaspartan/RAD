@@ -866,111 +866,111 @@ extern "C" __global__ void softcap_argmax_k(float* __restrict__ logits,
     }
 }
 
-extern "C" int ink_gemv_q8_0(hipStream_t s, const uint8_t* W, const float* x, float* y, int n, int k) {
+extern "C" int rad_gemv_q8_0(hipStream_t s, const uint8_t* W, const float* x, float* y, int n, int k) {
     gemv_q8_0_k<<<dim3((n + 7) / 8), dim3(256), 0, s>>>(W, x, y, n, k);
     return 0;
 }
 
-extern "C" int ink_gemv_nvfp4(hipStream_t s, const uint8_t* W, const float* x, float* y, int n, int k, float scale) {
+extern "C" int rad_gemv_nvfp4(hipStream_t s, const uint8_t* W, const float* x, float* y, int n, int k, float scale) {
     gemv_nvfp4_k<<<dim3((n + 7) / 8), dim3(256), 0, s>>>(W, x, y, n, k, scale);
     return 0;
 }
 
-extern "C" int ink_gemv_bf16(hipStream_t s, const uint16_t* W, const float* x, float* y, int n, int k) {
+extern "C" int rad_gemv_bf16(hipStream_t s, const uint16_t* W, const float* x, float* y, int n, int k) {
     gemv_bf16_k<<<dim3((n + 3) / 4), dim3(128), 0, s>>>(W, x, y, n, k);
     return 0;
 }
 
-extern "C" int ink_gemv_f32(hipStream_t s, const float* W, const float* x, float* y, int n, int k) {
+extern "C" int rad_gemv_f32(hipStream_t s, const float* W, const float* x, float* y, int n, int k) {
     gemv_f32_k<<<dim3((n + 7) / 8), dim3(256), 0, s>>>(W, x, y, n, k);
     return 0;
 }
 
-extern "C" int ink_embed_q8_0_norm(hipStream_t s, const uint8_t* tok_embd, const float* tok_norm, const int* d_tok, float* out, int n_embd) {
+extern "C" int rad_embed_q8_0_norm(hipStream_t s, const uint8_t* tok_embd, const float* tok_norm, const int* d_tok, float* out, int n_embd) {
     embed_q8_0_norm_k<<<dim3(1), dim3(256), 0, s>>>(tok_embd, tok_norm, d_tok, out, n_embd);
     return 0;
 }
 
-extern "C" int ink_rmsnorm_batch(hipStream_t s, const float* X, const float* w, float* Y, int n, int B, float eps);
+extern "C" int rad_rmsnorm_batch(hipStream_t s, const float* X, const float* w, float* Y, int n, int B, float eps);
 
-extern "C" int ink_rmsnorm(hipStream_t s, const float* x, const float* w, float* y, int n, float eps) {
-    return ink_rmsnorm_batch(s, x, w, y, n, 1, eps);
+extern "C" int rad_rmsnorm(hipStream_t s, const float* x, const float* w, float* y, int n, float eps) {
+    return rad_rmsnorm_batch(s, x, w, y, n, 1, eps);
 }
 
-extern "C" int ink_mix_batch(hipStream_t s, const float* blocks, int n_blocks, int max_B, const float* cur, const float* query, const float* w0, const float* w1, const float* w2, float* out, int n_embd, int n_queries, int B, float eps);
+extern "C" int rad_mix_batch(hipStream_t s, const float* blocks, int n_blocks, int max_B, const float* cur, const float* query, const float* w0, const float* w1, const float* w2, float* out, int n_embd, int n_queries, int B, float eps);
 
-extern "C" int ink_attn_res_mix(hipStream_t s, const float* blocks, int n_blocks, const float* cur, const float* query, float* out, int n_embd, int n_queries) {
-    return ink_mix_batch(s, blocks, n_blocks, 1, cur, query, nullptr, nullptr, nullptr, out, n_embd, n_queries, 1, 1e-6f);
+extern "C" int rad_attn_res_mix(hipStream_t s, const float* blocks, int n_blocks, const float* cur, const float* query, float* out, int n_embd, int n_queries) {
+    return rad_mix_batch(s, blocks, n_blocks, 1, cur, query, nullptr, nullptr, nullptr, out, n_embd, n_queries, 1, 1e-6f);
 }
 
-extern "C" int ink_loop_ctrl(hipStream_t s, const float* cur, const float* msg, const float* w_down, const float* w_gain, const float* w_forget, float* h_buf, float* out, int n_embd, int rank) {
+extern "C" int rad_loop_ctrl(hipStream_t s, const float* cur, const float* msg, const float* w_down, const float* w_gain, const float* w_forget, float* h_buf, float* out, int n_embd, int rank) {
     loop_ctrl_down_k<<<dim3(rank), dim3(256), 0, s>>>(cur, msg, w_down, h_buf, n_embd, rank);
     loop_ctrl_up_k<<<dim3((n_embd + 255) / 256), dim3(256), 0, s>>>(cur, msg, h_buf, w_gain, w_forget, out, n_embd, rank);
     return 0;
 }
 
-extern "C" int ink_shortconv(hipStream_t s, const float* cur, const float* weight, const float* dynamic, float* hist, float* out, int n_channels, int n_heads_dyn) {
+extern "C" int rad_shortconv(hipStream_t s, const float* cur, const float* weight, const float* dynamic, float* hist, float* out, int n_channels, int n_heads_dyn) {
     shortconv_inkling_k<<<dim3((n_channels + 255) / 256), dim3(256), 0, s>>>(cur, weight, dynamic, hist, out, n_channels, n_heads_dyn);
     return 0;
 }
 
-extern "C" int ink_qkvr_post(hipStream_t s, float* Q, float* K, float* V, float* R, const float* q_clip, const float* rel_clip, const int* d_pos, int is_swa, int n_head, int n_head_kv, int dh, int d_rel, float qk_thresh, float rel_thresh, float log_floor, float log_alpha) {
+extern "C" int rad_qkvr_post(hipStream_t s, float* Q, float* K, float* V, float* R, const float* q_clip, const float* rel_clip, const int* d_pos, int is_swa, int n_head, int n_head_kv, int dh, int d_rel, float qk_thresh, float rel_thresh, float log_floor, float log_alpha) {
     qkvr_post_k<<<dim3(n_head + n_head_kv), dim3(32), 0, s>>>(Q, K, V, R, q_clip, rel_clip, d_pos, is_swa, n_head, n_head_kv, dh, d_rel, qk_thresh, rel_thresh, log_floor, log_alpha);
     return 0;
 }
 
-extern "C" int ink_kv_store_f16(hipStream_t s, const float* K, const float* V, __half* k_cache, __half* v_cache, const int* d_pos, int max_ctx, int n_head_kv, int dh, int is_swa) {
+extern "C" int rad_kv_store_f16(hipStream_t s, const float* K, const float* V, __half* k_cache, __half* v_cache, const int* d_pos, int max_ctx, int n_head_kv, int dh, int is_swa) {
     int total = n_head_kv * dh;
     kv_store_f16_k<<<dim3((total + 255) / 256), dim3(256), 0, s>>>(K, V, k_cache, v_cache, d_pos, max_ctx, n_head_kv, dh, is_swa);
     return 0;
 }
 
-extern "C" int ink_attn_decode(hipStream_t s, const float* Q, const float* R, const float* sinks, const float* rel_bias, const __half* k_cache, const __half* v_cache, const int* d_pos, float* out, int n_head, int n_head_kv, int dh, int d_rel, int rel_extent, int swa_window, int is_swa, int max_ctx) {
+extern "C" int rad_attn_decode(hipStream_t s, const float* Q, const float* R, const float* sinks, const float* rel_bias, const __half* k_cache, const __half* v_cache, const int* d_pos, float* out, int n_head, int n_head_kv, int dh, int d_rel, int rel_extent, int swa_window, int is_swa, int max_ctx) {
     inkling_attn_decode_k<<<dim3(n_head), dim3(256), 0, s>>>(Q, R, sinks, rel_bias, k_cache, v_cache, d_pos, out, n_head, n_head_kv, dh, d_rel, rel_extent, swa_window, is_swa, max_ctx);
     return 0;
 }
 
-extern "C" int ink_attn_gate_mul(hipStream_t s, const float* attn_out, const float* gate, float* out, int n) {
+extern "C" int rad_attn_gate_mul(hipStream_t s, const float* attn_out, const float* gate, float* out, int n) {
     attn_gate_mul_k<<<dim3((n + 255) / 256), dim3(256), 0, s>>>(attn_out, gate, out, n);
     return 0;
 }
 
-extern "C" int ink_moe_router(hipStream_t s, const float* logits, const float* bias, float* wtop, int* itop, int n_expert, int k, float route_scale) {
+extern "C" int rad_moe_router(hipStream_t s, const float* logits, const float* bias, float* wtop, int* itop, int n_expert, int k, float route_scale) {
     moe_router_sigmoid_k<<<dim3(1), dim3(128), 0, s>>>(logits, bias, wtop, itop, n_expert, k, route_scale);
     return 0;
 }
 
-extern "C" int ink_moe_gate_up_situ_nvfp4(hipStream_t s, const uint8_t* W, const float* scales, const float* x, const int* itop, float* act_out, int n_ff, int k, float beta, float lb) {
+extern "C" int rad_moe_gate_up_situ_nvfp4(hipStream_t s, const uint8_t* W, const float* scales, const float* x, const int* itop, float* act_out, int n_ff, int k, float beta, float lb) {
     moe_gate_up_situ_nvfp4_k<<<dim3((n_ff + 15) / 16, 8), dim3(128), 0, s>>>(W, scales, x, itop, act_out, n_ff, k, beta, lb);
     return 0;
 }
 
-extern "C" int ink_moe_down_nvfp4(hipStream_t s, const uint8_t* W, const float* scales, const float* act_in, const int* itop, const float* wtop, float* y_out, int n_embd, int n_ff, int n_used) {
+extern "C" int rad_moe_down_nvfp4(hipStream_t s, const uint8_t* W, const float* scales, const float* act_in, const int* itop, const float* wtop, float* y_out, int n_embd, int n_ff, int n_used) {
     moe_down_nvfp4_k<<<dim3((n_embd + 15) / 16), dim3(128), 0, s>>>(W, scales, act_in, itop, wtop, y_out, n_embd, n_ff, n_used);
     return 0;
 }
 
-extern "C" int ink_moe_gate_up_situ_q8_0(hipStream_t s, const uint8_t* W, const float* scales, const float* x, const int* itop, float* act_out, int n_ff, int k, float beta, float lb) {
+extern "C" int rad_moe_gate_up_situ_q8_0(hipStream_t s, const uint8_t* W, const float* scales, const float* x, const int* itop, float* act_out, int n_ff, int k, float beta, float lb) {
     moe_gate_up_situ_q8_0_k<<<dim3((n_ff + 7) / 8, 8), dim3(256), 0, s>>>(W, scales, x, itop, act_out, n_ff, k, beta, lb);
     return 0;
 }
 
-extern "C" int ink_moe_down_q8_0(hipStream_t s, const uint8_t* W, const float* scales, const float* act_in, const int* itop, const float* wtop, float* y_out, int n_embd, int n_ff, int n_used) {
+extern "C" int rad_moe_down_q8_0(hipStream_t s, const uint8_t* W, const float* scales, const float* act_in, const int* itop, const float* wtop, float* y_out, int n_embd, int n_ff, int n_used) {
     moe_down_q8_0_k<<<dim3((n_embd + 7) / 8), dim3(256), 0, s>>>(W, scales, act_in, itop, wtop, y_out, n_embd, n_ff, n_used);
     return 0;
 }
 
-extern "C" int ink_vec_add(hipStream_t s, const float* a, const float* b, float* y, int n) {
+extern "C" int rad_vec_add(hipStream_t s, const float* a, const float* b, float* y, int n) {
     vec_add_k<<<dim3((n + 255) / 256), dim3(256), 0, s>>>(a, b, y, n);
     return 0;
 }
 
-extern "C" int ink_copy_f32(hipStream_t s, const float* src, float* dst, int n) {
+extern "C" int rad_copy_f32(hipStream_t s, const float* src, float* dst, int n) {
     copy_f32_k<<<dim3((n + 255) / 256), dim3(256), 0, s>>>(src, dst, n);
     return 0;
 }
 
-extern "C" int ink_softcap_argmax(hipStream_t s, float* logits, float cap, int n_unpadded, int* out_tok) {
+extern "C" int rad_softcap_argmax(hipStream_t s, float* logits, float cap, int n_unpadded, int* out_tok) {
     softcap_argmax_p1_k<<<dim3(64), dim3(256), 0, s>>>(logits, cap, n_unpadded);
     softcap_argmax_p2_k<<<dim3(1), dim3(32), 0, s>>>(out_tok);
     return 0;

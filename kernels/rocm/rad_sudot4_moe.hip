@@ -1,6 +1,6 @@
 #include "rad_sudot4_common.cuh"
 
-extern "C" int ink_qkvrg_q4_b1(hipStream_t s, const uint8_t* wq, const uint8_t* wk, const uint8_t* wv, const uint8_t* wr, const uint8_t* wg, const uint16_t* wsink, const uint16_t* wkdyn, const uint16_t* wvdyn, const void* Xq0, const void* Xq1, const void* Xq2, const float* X0, const float* X1, const float* X2, float* Q, float* K, float* V, float* R, float* G, float* S, float* Kdyn, float* Vdyn, int k, int q_dim, int kv_dim, int r_dim, int n_head, int dyn_dim);
+extern "C" int rad_qkvrg_q4_b1(hipStream_t s, const uint8_t* wq, const uint8_t* wk, const uint8_t* wv, const uint8_t* wr, const uint8_t* wg, const uint16_t* wsink, const uint16_t* wkdyn, const uint16_t* wvdyn, const void* Xq0, const void* Xq1, const void* Xq2, const float* X0, const float* X1, const float* X2, float* Q, float* K, float* V, float* R, float* G, float* S, float* Kdyn, float* Vdyn, int k, int q_dim, int kv_dim, int r_dim, int n_head, int dyn_dim);
 
 
 extern "C" __global__ void zero_buf_f32_k(float* __restrict__ p, int n) {
@@ -948,7 +948,7 @@ __global__ __launch_bounds__(256, 4) void wo_conv_res_q4_nt_snap_k(const uint8_t
 }
 
 
-extern "C" int ink_wo_conv_res_q4_batch_snap(hipStream_t s, const uint8_t* W, const void* Xq, const float* conv_w, float* hist, float* snap, const float* add_src, float* block_dst, float* out, int n_embd, int q_dim, int B) {
+extern "C" int rad_wo_conv_res_q4_batch_snap(hipStream_t s, const uint8_t* W, const void* Xq, const float* conv_w, float* hist, float* snap, const float* add_src, float* block_dst, float* out, int n_embd, int q_dim, int B) {
     if (B == 8) {
         wo_conv_res_q4_nt_snap_k<8><<<dim3((n_embd + 31) / 32), dim3(256), 0, s>>>(W, (const q8_1_blk*)Xq, conv_w, hist, snap, add_src, block_dst, out, n_embd, q_dim);
         return 0;
@@ -973,9 +973,9 @@ extern "C" int ink_wo_conv_res_q4_batch_snap(hipStream_t s, const uint8_t* W, co
 }
 
 
-extern "C" int ink_qkvrg_gemm_sudot4(hipStream_t s, const uint8_t* wq, const uint8_t* wk, const uint8_t* wv, const uint8_t* wr, const uint8_t* wg, const uint16_t* wsink, const uint16_t* wkdyn, const uint16_t* wvdyn, const void* Xq0, const void* Xq1, const void* Xq2, const float* X0, const float* X1, const float* X2, float* Q, float* K, float* V, float* R, float* G, float* S, float* Kdyn, float* Vdyn, int k, int q_dim, int kv_dim, int r_dim, int n_head, int dyn_dim, int B, int is_q4) {
+extern "C" int rad_qkvrg_gemm_sudot4(hipStream_t s, const uint8_t* wq, const uint8_t* wk, const uint8_t* wv, const uint8_t* wr, const uint8_t* wg, const uint16_t* wsink, const uint16_t* wkdyn, const uint16_t* wvdyn, const void* Xq0, const void* Xq1, const void* Xq2, const float* X0, const float* X1, const float* X2, float* Q, float* K, float* V, float* R, float* G, float* S, float* Kdyn, float* Vdyn, int k, int q_dim, int kv_dim, int r_dim, int n_head, int dyn_dim, int B, int is_q4) {
     if (B == 1 && is_q4) {
-        return ink_qkvrg_q4_b1(s, wq, wk, wv, wr, wg, wsink, wkdyn, wvdyn, Xq0, Xq1, Xq2, X0, X1, X2, Q, K, V, R, G, S, Kdyn, Vdyn, k, q_dim, kv_dim, r_dim, n_head, dyn_dim);
+        return rad_qkvrg_q4_b1(s, wq, wk, wv, wr, wg, wsink, wkdyn, wvdyn, Xq0, Xq1, Xq2, X0, X1, X2, Q, K, V, R, G, S, Kdyn, Vdyn, k, q_dim, kv_dim, r_dim, n_head, dyn_dim);
     }
     int total_rows = q_dim + kv_dim + kv_dim + r_dim + q_dim + n_head + 2 * dyn_dim;
     if (is_q4 && B == 16) {
@@ -1007,38 +1007,38 @@ extern "C" int ink_qkvrg_gemm_sudot4(hipStream_t s, const uint8_t* wq, const uin
 }
 
 
-extern "C" int ink_moe_gu_nvfp4_b1_sudot4(hipStream_t s, const uint8_t* W, const float* scales, const void* Xq, const int* itop, float* act_out, int n_ff, int k, int n_used, float beta, float lb) {
+extern "C" int rad_moe_gu_nvfp4_b1_sudot4(hipStream_t s, const uint8_t* W, const float* scales, const void* Xq, const int* itop, float* act_out, int n_ff, int k, int n_used, float beta, float lb) {
     moe_gu_nvfp4_b1_sudot4_k<<<dim3((n_ff + 15) / 16, n_used), dim3(128), 0, s>>>(W, scales, (const q8_1_blk*)Xq, itop, act_out, n_ff, k, beta, lb);
     return 0;
 }
 
 
-extern "C" int ink_moe_dn_conv_add_nvfp4_b1_sudot4(hipStream_t s, const uint8_t* W, const float* scales, const void* act_q, const int* itop, const float* wtop, const float* conv_w, float* hist, const float* ffn_inp, float* cur, int n_embd, int n_ff, int n_used) {
+extern "C" int rad_moe_dn_conv_add_nvfp4_b1_sudot4(hipStream_t s, const uint8_t* W, const float* scales, const void* act_q, const int* itop, const float* wtop, const float* conv_w, float* hist, const float* ffn_inp, float* cur, int n_embd, int n_ff, int n_used) {
     moe_dn_conv_add_nvfp4_b1_sudot4_k<<<dim3((n_embd + 15) / 16), dim3(128), 0, s>>>(W, scales, (const q8_1_blk*)act_q, itop, wtop, conv_w, hist, ffn_inp, cur, n_embd, n_ff, n_used);
     return 0;
 }
 
 
-extern "C" int ink_moe_gu_q4_0_b1_sudot4(hipStream_t s, const uint8_t* W, const float* scales, const void* Xq, const int* itop, float* act_out, int n_ff, int k, int n_used, float beta, float lb) {
+extern "C" int rad_moe_gu_q4_0_b1_sudot4(hipStream_t s, const uint8_t* W, const float* scales, const void* Xq, const int* itop, float* act_out, int n_ff, int k, int n_used, float beta, float lb) {
     moe_gu_q4_0_b1_sudot4_k<<<dim3((n_ff + 15) / 16, n_used), dim3(128), 0, s>>>(W, scales, (const q8_1_blk*)Xq, itop, act_out, n_ff, k, beta, lb);
     return 0;
 }
 
 
-extern "C" int ink_moe_dn_conv_add_q4_0_b1_sudot4(hipStream_t s, const uint8_t* W, const float* scales, const void* act_q, const int* itop, const float* wtop, const float* conv_w, float* hist, const float* ffn_inp, float* cur, int n_embd, int n_ff, int n_used) {
+extern "C" int rad_moe_dn_conv_add_q4_0_b1_sudot4(hipStream_t s, const uint8_t* W, const float* scales, const void* act_q, const int* itop, const float* wtop, const float* conv_w, float* hist, const float* ffn_inp, float* cur, int n_embd, int n_ff, int n_used) {
     moe_dn_conv_add_q4_0_b1_sudot4_k<<<dim3((n_embd + 15) / 16), dim3(128), 0, s>>>(W, scales, (const q8_1_blk*)act_q, itop, wtop, conv_w, hist, ffn_inp, cur, n_embd, n_ff, n_used);
     return 0;
 }
 
 
-extern "C" int ink_moe_gu_q4_0_sudot4(hipStream_t s, const uint8_t* W, const float* scales, const void* Xq, const int* exp_counts, const int* exp_offsets, const int* tok_sorted, const int* slot_sorted, float* act_out, int n_ff, int k, int n_used, float beta, float lb, int B) {
+extern "C" int rad_moe_gu_q4_0_sudot4(hipStream_t s, const uint8_t* W, const float* scales, const void* Xq, const int* exp_counts, const int* exp_offsets, const int* tok_sorted, const int* slot_sorted, float* act_out, int n_ff, int k, int n_used, float beta, float lb, int B) {
     int gy = (B * n_used < 128) ? (B * n_used) : 128;
     moe_gu_q4_0_sudot4_k<<<dim3((n_ff + 31) / 32, gy), dim3(256), 0, s>>>(W, scales, (const q8_1_blk*)Xq, exp_counts, exp_offsets, tok_sorted, slot_sorted, act_out, n_ff, k, n_used, beta, lb);
     return 0;
 }
 
 
-extern "C" int ink_moe_dn_q4_0_sudot4(hipStream_t s, const uint8_t* W, const void* act_q, const int* exp_counts, const int* exp_offsets, const int* tok_sorted, const int* slot_sorted, const float* wt_sorted, float* y_out, int n_embd, int n_ff, int n_used, int B) {
+extern "C" int rad_moe_dn_q4_0_sudot4(hipStream_t s, const uint8_t* W, const void* act_q, const int* exp_counts, const int* exp_offsets, const int* tok_sorted, const int* slot_sorted, const float* wt_sorted, float* y_out, int n_embd, int n_ff, int n_used, int B) {
     int tot = B * n_embd;
     int gy = (B * n_used < 128) ? (B * n_used) : 128;
     int gz = (B >= 40) ? 4 : ((B >= 20) ? 2 : 1);
@@ -1052,7 +1052,7 @@ extern "C" int ink_moe_dn_q4_0_sudot4(hipStream_t s, const uint8_t* W, const voi
 }
 
 
-extern "C" int ink_moe_dn_q4_0_sudot4_nozero(hipStream_t s, const uint8_t* W, const void* act_q, const int* exp_counts, const int* exp_offsets, const int* tok_sorted, const int* slot_sorted, const float* wt_sorted, float* y_out, int n_embd, int n_ff, int n_used, int B) {
+extern "C" int rad_moe_dn_q4_0_sudot4_nozero(hipStream_t s, const uint8_t* W, const void* act_q, const int* exp_counts, const int* exp_offsets, const int* tok_sorted, const int* slot_sorted, const float* wt_sorted, float* y_out, int n_embd, int n_ff, int n_used, int B) {
     int gy = (B * n_used < 128) ? (B * n_used) : 128;
     int gz = (B >= 40) ? 4 : ((B >= 20) ? 2 : 1);
     if ((n_ff >> 5) <= 40) {
@@ -1242,7 +1242,7 @@ extern "C" __global__ void shortconv_res_batch_snap_k(const float* __restrict__ 
 }
 
 
-extern "C" int ink_gather_dspark_feats(hipStream_t s, const float* bsc_feats, float* dst, int tok_idx, int max_batch, int n_embd) {
+extern "C" int rad_gather_dspark_feats(hipStream_t s, const float* bsc_feats, float* dst, int tok_idx, int max_batch, int n_embd) {
     gather_dspark_feats_k<<<dim3((n_embd + 255) / 256, 4), dim3(256), 0, s>>>(bsc_feats, dst, tok_idx, max_batch, n_embd);
     return 0;
 }
@@ -1395,7 +1395,7 @@ extern "C" __global__ void shortconv_res_prefill_k(const float* __restrict__ raw
 }
 
 
-extern "C" int ink_kv_conv_qkvr_store_batch_snap(hipStream_t s, float* Q, const float* K_raw, const float* V_raw, float* R, const float* k_conv_w, const float* v_conv_w, const float* k_dyn, const float* v_dyn, float* k_hist, float* v_hist, float* k_snap, float* v_snap, const float* q_clip, const float* rel_clip, __half* kc, __half* vc, const int* d_pos0, int B, int is_swa, int n_head, int n_head_kv, int dh, int d_rel, int max_ctx, float qk_thresh, float rel_thresh, float log_floor, float log_alpha) {
+extern "C" int rad_kv_conv_qkvr_store_batch_snap(hipStream_t s, float* Q, const float* K_raw, const float* V_raw, float* R, const float* k_conv_w, const float* v_conv_w, const float* k_dyn, const float* v_dyn, float* k_hist, float* v_hist, float* k_snap, float* v_snap, const float* q_clip, const float* rel_clip, __half* kc, __half* vc, const int* d_pos0, int B, int is_swa, int n_head, int n_head_kv, int dh, int d_rel, int max_ctx, float qk_thresh, float rel_thresh, float log_floor, float log_alpha) {
     if (B > 8 && k_snap == nullptr && v_snap == nullptr) {
         kv_conv_qkvr_store_prefill_k<<<dim3(n_head + n_head_kv, B), dim3(32), 0, s>>>(Q, K_raw, V_raw, R, k_conv_w, v_conv_w, k_dyn, v_dyn, k_hist, v_hist, q_clip, rel_clip, kc, vc, d_pos0, is_swa, n_head, n_head_kv, dh, d_rel, max_ctx, qk_thresh, rel_thresh, log_floor, log_alpha);
         int kv_dim = n_head_kv * dh;
@@ -1443,13 +1443,13 @@ extern "C" __global__ void shortconv_res_batch_snap_clear_k(float* __restrict__ 
 }
 
 
-extern "C" int ink_shortconv_res_batch_snap_clear(hipStream_t s, float* raw, const float* conv_w, float* hist, float* snap, const float* add_src, float* block_dst, float* out, int n_embd, int B) {
+extern "C" int rad_shortconv_res_batch_snap_clear(hipStream_t s, float* raw, const float* conv_w, float* hist, float* snap, const float* add_src, float* block_dst, float* out, int n_embd, int B) {
     shortconv_res_batch_snap_clear_k<<<dim3((n_embd + 31) / 32), dim3(32), 0, s>>>(raw, conv_w, hist, snap, add_src, block_dst, out, n_embd, B);
     return 0;
 }
 
 
-extern "C" int ink_shortconv_res_batch_snap(hipStream_t s, const float* raw, const float* conv_w, float* hist, float* snap, const float* add_src, float* block_dst, float* out, int n_embd, int B) {
+extern "C" int rad_shortconv_res_batch_snap(hipStream_t s, const float* raw, const float* conv_w, float* hist, float* snap, const float* add_src, float* block_dst, float* out, int n_embd, int B) {
     if (B > 8 && snap == nullptr) {
         shortconv_res_prefill_k<<<dim3((n_embd + 255) / 256, B), dim3(256), 0, s>>>(raw, conv_w, hist, add_src, block_dst, out, n_embd);
         hist_update_3_k<<<dim3((n_embd + 255) / 256), dim3(256), 0, s>>>(raw, hist, n_embd, B);
@@ -1510,7 +1510,7 @@ extern "C" __global__ void nvfp4_to_q4_0_k(const uint8_t* __restrict__ src,
 }
 
 
-extern "C" int ink_nvfp4_to_q4_0(hipStream_t s, const uint8_t* src, uint8_t* dst, size_t n_rows, int nblk_nv) {
+extern "C" int rad_nvfp4_to_q4_0(hipStream_t s, const uint8_t* src, uint8_t* dst, size_t n_rows, int nblk_nv) {
     size_t total = n_rows * (size_t)nblk_nv;
     size_t grid = (total + 255) / 256;
     nvfp4_to_q4_0_k<<<dim3((unsigned int)grid), dim3(256), 0, s>>>(src, dst, n_rows, nblk_nv);

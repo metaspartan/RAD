@@ -575,13 +575,13 @@ extern "C" __global__ void kv_conv_qkvr_store_multi_snap_q8kv_k(float* __restric
 }
 
 
-extern "C" int ink_kv_conv_qkvr_store_b1_q8kv(hipStream_t s, float* Q, const float* K_raw, const float* V_raw, float* R, const float* k_conv_w, const float* v_conv_w, const float* k_dyn, const float* v_dyn, float* k_hist, float* v_hist, const float* q_clip, const float* rel_clip, int8_t* kc, int8_t* vc, __half* ks, __half* vs, const int* d_pos, int n_head, int n_head_kv, int dh, int d_rel, int max_ctx, float qk_thresh, float rel_thresh, float log_floor, float log_alpha) {
+extern "C" int rad_kv_conv_qkvr_store_b1_q8kv(hipStream_t s, float* Q, const float* K_raw, const float* V_raw, float* R, const float* k_conv_w, const float* v_conv_w, const float* k_dyn, const float* v_dyn, float* k_hist, float* v_hist, const float* q_clip, const float* rel_clip, int8_t* kc, int8_t* vc, __half* ks, __half* vs, const int* d_pos, int n_head, int n_head_kv, int dh, int d_rel, int max_ctx, float qk_thresh, float rel_thresh, float log_floor, float log_alpha) {
     kv_conv_qkvr_store_b1_q8kv_k<<<dim3(n_head + n_head_kv), dim3(32), 0, s>>>(Q, K_raw, V_raw, R, k_conv_w, v_conv_w, k_dyn, v_dyn, k_hist, v_hist, q_clip, rel_clip, kc, vc, ks, vs, d_pos, n_head, n_head_kv, dh, d_rel, max_ctx, qk_thresh, rel_thresh, log_floor, log_alpha);
     return 0;
 }
 
 
-extern "C" int ink_kv_conv_qkvr_store_batch_snap_q8kv(hipStream_t s, float* Q, const float* K_raw, const float* V_raw, float* R, const float* k_conv_w, const float* v_conv_w, const float* k_dyn, const float* v_dyn, float* k_hist, float* v_hist, float* k_snap, float* v_snap, const float* q_clip, const float* rel_clip, int8_t* kc, int8_t* vc, __half* ks, __half* vs, const int* d_pos0, int B, int n_head, int n_head_kv, int dh, int d_rel, int max_ctx, float qk_thresh, float rel_thresh, float log_floor, float log_alpha) {
+extern "C" int rad_kv_conv_qkvr_store_batch_snap_q8kv(hipStream_t s, float* Q, const float* K_raw, const float* V_raw, float* R, const float* k_conv_w, const float* v_conv_w, const float* k_dyn, const float* v_dyn, float* k_hist, float* v_hist, float* k_snap, float* v_snap, const float* q_clip, const float* rel_clip, int8_t* kc, int8_t* vc, __half* ks, __half* vs, const int* d_pos0, int B, int n_head, int n_head_kv, int dh, int d_rel, int max_ctx, float qk_thresh, float rel_thresh, float log_floor, float log_alpha) {
     if (B > 8 && k_snap == nullptr && v_snap == nullptr) {
         kv_conv_qkvr_store_prefill_q8kv_k<<<dim3(n_head + n_head_kv, B), dim3(32), 0, s>>>(Q, K_raw, V_raw, R, k_conv_w, v_conv_w, k_dyn, v_dyn, k_hist, v_hist, q_clip, rel_clip, kc, vc, ks, vs, d_pos0, n_head, n_head_kv, dh, d_rel, max_ctx, qk_thresh, rel_thresh, log_floor, log_alpha);
         int kv_dim = n_head_kv * dh;
@@ -594,13 +594,13 @@ extern "C" int ink_kv_conv_qkvr_store_batch_snap_q8kv(hipStream_t s, float* Q, c
 }
 
 
-extern "C" int ink_kv_conv_qkvr_store_multi_q8kv(hipStream_t s, float* Q, const float* K_raw, const float* V_raw, float* R, const float* k_conv_w, const float* v_conv_w, const float* k_dyn, const float* v_dyn, float* k_hist_pool, float* v_hist_pool, const float* q_clip, const float* rel_clip, int8_t* kc_pool, int8_t* vc_pool, __half* ks_pool, __half* vs_pool, const int* d_seq_ids, const int* d_positions, int B, int n_head, int n_head_kv, int dh, int d_rel, int max_ctx, float qk_thresh, float rel_thresh, float log_floor, float log_alpha) {
+extern "C" int rad_kv_conv_qkvr_store_multi_q8kv(hipStream_t s, float* Q, const float* K_raw, const float* V_raw, float* R, const float* k_conv_w, const float* v_conv_w, const float* k_dyn, const float* v_dyn, float* k_hist_pool, float* v_hist_pool, const float* q_clip, const float* rel_clip, int8_t* kc_pool, int8_t* vc_pool, __half* ks_pool, __half* vs_pool, const int* d_seq_ids, const int* d_positions, int B, int n_head, int n_head_kv, int dh, int d_rel, int max_ctx, float qk_thresh, float rel_thresh, float log_floor, float log_alpha) {
     kv_conv_qkvr_store_multi_q8kv_k<<<dim3(n_head + n_head_kv, B), dim3(32), 0, s>>>(Q, K_raw, V_raw, R, k_conv_w, v_conv_w, k_dyn, v_dyn, k_hist_pool, v_hist_pool, q_clip, rel_clip, kc_pool, vc_pool, ks_pool, vs_pool, d_seq_ids, d_positions, n_head, n_head_kv, dh, d_rel, max_ctx, qk_thresh, rel_thresh, log_floor, log_alpha);
     return 0;
 }
 
 
-extern "C" int ink_kv_conv_qkvr_store_multi_snap_q8kv(hipStream_t s, float* Q, const float* K_raw, const float* V_raw, float* R, const float* k_conv_w, const float* v_conv_w, const float* k_dyn, const float* v_dyn, float* k_hist_pool, float* v_hist_pool, float* k_snap_pool, float* v_snap_pool, const float* q_clip, const float* rel_clip, int8_t* kc_pool, int8_t* vc_pool, __half* ks_pool, __half* vs_pool, const int* d_seq_ids, const int* d_positions, int n_users, int K, int n_head, int n_head_kv, int dh, int d_rel, int max_ctx, float qk_thresh, float rel_thresh, float log_floor, float log_alpha) {
+extern "C" int rad_kv_conv_qkvr_store_multi_snap_q8kv(hipStream_t s, float* Q, const float* K_raw, const float* V_raw, float* R, const float* k_conv_w, const float* v_conv_w, const float* k_dyn, const float* v_dyn, float* k_hist_pool, float* v_hist_pool, float* k_snap_pool, float* v_snap_pool, const float* q_clip, const float* rel_clip, int8_t* kc_pool, int8_t* vc_pool, __half* ks_pool, __half* vs_pool, const int* d_seq_ids, const int* d_positions, int n_users, int K, int n_head, int n_head_kv, int dh, int d_rel, int max_ctx, float qk_thresh, float rel_thresh, float log_floor, float log_alpha) {
     kv_conv_qkvr_store_multi_snap_q8kv_k<<<dim3(n_head + n_head_kv, n_users), dim3(32), 0, s>>>(Q, K_raw, V_raw, R, k_conv_w, v_conv_w, k_dyn, v_dyn, k_hist_pool, v_hist_pool, k_snap_pool, v_snap_pool, q_clip, rel_clip, kc_pool, vc_pool, ks_pool, vs_pool, d_seq_ids, d_positions, K, n_head, n_head_kv, dh, d_rel, max_ctx, qk_thresh, rel_thresh, log_floor, log_alpha);
     return 0;
 }

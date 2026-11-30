@@ -9,12 +9,12 @@ python3 - "${SCRIPT_DIR}" "${OBJ_DIR}/rad_metal_shaders.h" <<'PYEOF'
 import os, sys
 root, out_h = sys.argv[1], sys.argv[2]
 files = [
-    "ink_common.metal",
-    "ink_gemm.metal",
-    "ink_attn.metal",
-    "ink_moe.metal",
-    "ink_dflash2.metal",
-    "ink_vision.metal",
+    "rad_common.metal",
+    "rad_gemm.metal",
+    "rad_attn.metal",
+    "rad_moe.metal",
+    "rad_dflash2.metal",
+    "rad_vision.metal",
     "rad_llm.metal",
     "rad_flux.metal",
 ]
@@ -23,7 +23,7 @@ for f in files:
     parts.append(open(os.path.join(root, f), "r", encoding="utf-8").read())
 combined = "\n".join(parts)
 data = combined.encode("utf-8") + b"\0"
-nax_files = ["ink_nax.metal", "ink_nax_f16.metal", "ink_nax_dense.metal", "ink_nax_nvfp4.metal", "ink_nax_dflash2.metal", "ink_nax_attn.metal", "ink_nax_moe_sparse.metal", "rad_nax_flux.metal"]
+nax_files = ["rad_nax.metal", "rad_nax_f16.metal", "rad_nax_dense.metal", "rad_nax_nvfp4.metal", "rad_nax_dflash2.metal", "rad_nax_attn.metal", "rad_nax_moe_sparse.metal", "rad_nax_flux.metal", "rad_nax_llm.metal"]
 nax_data = "\n".join(open(os.path.join(root, f), "r", encoding="utf-8").read() for f in nax_files).encode("utf-8") + b"\0"
 with open(out_h, "w", encoding="utf-8") as fp:
     fp.write("#pragma once\n")

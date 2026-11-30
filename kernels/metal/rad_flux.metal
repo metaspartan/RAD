@@ -842,3 +842,43 @@ kernel void mtl_rad_flux_qkv_to_sage(
         if (lane == 0u) sk[ulong(h) * ulong(p.seq_pad) + ulong(tok)] = s;
     }
 }
+
+struct RadLlmScaleAddParams { int n; int B; float scale; };
+
+kernel void mtl_rad_llm_scale_add(
+    device float* dst [[buffer(0)]],
+    device const float* src [[buffer(1)]],
+    constant RadLlmScaleAddParams& p [[buffer(2)]],
+    uint2 gid [[thread_position_in_grid]])
+{
+    int i = int(gid.x);
+    int r = int(gid.y);
+    if (i >= p.n || r >= p.B) return;
+    ulong off = ulong(r) * ulong(p.n) + ulong(i);
+    dst[off] += src[off] * p.scale;
+}
+
+struct RadLlmActF16Params { int n; int B; int act_kind; };
+
+kernel void mtl_rad_llm_act_mul_f16(
+    device const float* gate [[buffer(0)]],
+    device const float* up [[buffer(1)]],
+    device half* out_h [[buffer(2)]],
+    constant RadLlmActF16Params& p [[buffer(3)]],
+    uint2 gid [[thread_position_in_grid]])
+{
+    int c4 = int(gid.x) * 4;
+    int r = int(gid.y);
+    if (c4 >= p.n || r >= p.B) return;
+    ulong off = ulong(r) * ulong(p.n) + ulong(c4);
+    float4 g = *reinterpret_cast<device const float4*>(gate + off);
+    float4 u = *reinterpret_cast<device const float4*>(up + off);
+    float4 a;
+    if (p.act_kind == 1) {
+        float4 k = 0.7978845608f * (g + 0.044715f * g * g * g);
+        a = 0.5f * g * (1.0f + tanh(k));
+    } else {
+        a = g / (1.0f + exp(-g));
+    }
+    *reinterpret_cast<device half4*>(out_h + off) = half4(a * u);
+}

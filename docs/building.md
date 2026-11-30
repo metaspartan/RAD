@@ -52,7 +52,18 @@ Common CLI commands:
 ./target/release/rad info -m /path/to/model.gguf
 ```
 
-### 2x NVIDIA DGX Spark (`sm_121`, CUDA + ConnectX-7 RDMA)
+### NVIDIA CUDA (`sm_121`, FLUX.3 Klein & General LLMs)
+
+```bash
+RAD_CUDA_ARCH=sm_121 bash kernels/cuda/build_rad_ops.sh
+RAD_BACKEND=cuda cargo build --release --bin rad
+./target/release/rad serve --image-model /path/to/flux3-klein --port 6733
+./target/release/rad serve -m /path/to/qwen3-or-llama4-or-gemma4 --port 6733
+```
+
+`rad-hip` and `rad-core` also auto-detect CUDA when `/opt/rocm` is absent and `/usr/local/cuda` is present.
+
+### 2x NVIDIA DGX Spark (`sm_121`, DeepSeek-V4.1 EXL3 + ConnectX-7 RDMA)
 
 ```bash
 bash kernels/cuda/build.sh

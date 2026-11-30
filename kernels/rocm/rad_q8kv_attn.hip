@@ -1452,7 +1452,7 @@ extern "C" __global__ void inkling_attn_multi_gqa3_q8_q8kv_k(const float* __rest
 }
 
 
-extern "C" int ink_attn_b8_flash_q8_q8kv(hipStream_t s, const float* Q, const float* R, const float* sinks, const float* rel_bias, const int8_t* kc, const int8_t* vc, const __half* ks, const __half* vs, const float* gate, const int* d_pos0, void* out_q8, int n_head, int n_head_kv, int dh, int d_rel, int rel_extent, int max_ctx, int B) {
+extern "C" int rad_attn_b8_flash_q8_q8kv(hipStream_t s, const float* Q, const float* R, const float* sinks, const float* rel_bias, const int8_t* kc, const int8_t* vc, const __half* ks, const __half* vs, const float* gate, const int* d_pos0, void* out_q8, int n_head, int n_head_kv, int dh, int d_rel, int rel_extent, int max_ctx, int B) {
     int b_stride = (B > 64) ? 128 : 64;
     int max_sp = (B > 64) ? 48 : 96;
     int n_splits = (max_ctx > 65536) ? max_sp : ((max_ctx > 32768) ? ((64 < max_sp) ? 64 : max_sp) : ((max_ctx > 2048) ? 32 : 8));
@@ -1469,7 +1469,7 @@ extern "C" int ink_attn_b8_flash_q8_q8kv(hipStream_t s, const float* Q, const fl
 }
 
 
-extern "C" int ink_attn_decode_gated_q8_q8kv(hipStream_t s, const float* Q, const float* R, const float* sinks, const float* rel_bias, const int8_t* kc, const int8_t* vc, const __half* ks, const __half* vs, const float* gate, const int* d_pos, void* out_q8, int n_head, int n_head_kv, int dh, int d_rel, int rel_extent, int max_ctx) {
+extern "C" int rad_attn_decode_gated_q8_q8kv(hipStream_t s, const float* Q, const float* R, const float* sinks, const float* rel_bias, const int8_t* kc, const int8_t* vc, const __half* ks, const __half* vs, const float* gate, const int* d_pos, void* out_q8, int n_head, int n_head_kv, int dh, int d_rel, int rel_extent, int max_ctx) {
     int n_splits = (max_ctx > 32768) ? 64 : ((max_ctx > 2048) ? 32 : 8);
     float* sbuf = nullptr;
     (void)hipGetSymbolAddress((void**)&sbuf, HIP_SYMBOL(g_q8kv_b1_split_buf));
@@ -1479,7 +1479,7 @@ extern "C" int ink_attn_decode_gated_q8_q8kv(hipStream_t s, const float* Q, cons
 }
 
 
-extern "C" int ink_attn_batch_gated_flash_q8kv(hipStream_t s, const float* Q, const float* R, const float* sinks, const float* rel_bias, const int8_t* kc, const int8_t* vc, const __half* ks, const __half* vs, const float* gate, const int* d_pos0, float* out, int n_head, int n_head_kv, int dh, int d_rel, int rel_extent, int max_ctx, int B) {
+extern "C" int rad_attn_batch_gated_flash_q8kv(hipStream_t s, const float* Q, const float* R, const float* sinks, const float* rel_bias, const int8_t* kc, const int8_t* vc, const __half* ks, const __half* vs, const float* gate, const int* d_pos0, float* out, int n_head, int n_head_kv, int dh, int d_rel, int rel_extent, int max_ctx, int B) {
     if (n_head == n_head_kv * 3 && dh == 128) {
         attn_batch_gqa3_flash_q8kv_t<false><<<dim3(n_head_kv, (B + 63) / 64), dim3(384), 0, s>>>(Q, R, sinks, rel_bias, kc, vc, ks, vs, gate, d_pos0, nullptr, out, n_head, n_head_kv, dh, d_rel, rel_extent, max_ctx, B);
         return 0;
@@ -1489,7 +1489,7 @@ extern "C" int ink_attn_batch_gated_flash_q8kv(hipStream_t s, const float* Q, co
 }
 
 
-extern "C" int ink_attn_multi_b8_flash_q8_q8kv(hipStream_t s, const float* Q, const float* R, const float* sinks, const float* rel_bias, const int8_t* kc_pool, const int8_t* vc_pool, const __half* ks_pool, const __half* vs_pool, const float* gate, const int* d_seq_ids, const int* d_positions, void* out_q8, int n_head, int n_head_kv, int dh, int d_rel, int rel_extent, int max_ctx, int n_users, int K) {
+extern "C" int rad_attn_multi_b8_flash_q8_q8kv(hipStream_t s, const float* Q, const float* R, const float* sinks, const float* rel_bias, const int8_t* kc_pool, const int8_t* vc_pool, const __half* ks_pool, const __half* vs_pool, const float* gate, const int* d_seq_ids, const int* d_positions, void* out_q8, int n_head, int n_head_kv, int dh, int d_rel, int rel_extent, int max_ctx, int n_users, int K) {
     int B = n_users * K;
     int b_stride = (B > 64) ? 128 : 64;
     int max_sp = (B > 64) ? 48 : 96;
@@ -1503,13 +1503,13 @@ extern "C" int ink_attn_multi_b8_flash_q8_q8kv(hipStream_t s, const float* Q, co
 }
 
 
-extern "C" int ink_attn_multi_gated_flash_q8kv(hipStream_t s, const float* Q, const float* R, const float* sinks, const float* rel_bias, const int8_t* kc_pool, const int8_t* vc_pool, const __half* ks_pool, const __half* vs_pool, const float* gate, const int* d_seq_ids, const int* d_positions, float* out, int n_head, int n_head_kv, int dh, int d_rel, int rel_extent, int max_ctx, int n_users, int K) {
+extern "C" int rad_attn_multi_gated_flash_q8kv(hipStream_t s, const float* Q, const float* R, const float* sinks, const float* rel_bias, const int8_t* kc_pool, const int8_t* vc_pool, const __half* ks_pool, const __half* vs_pool, const float* gate, const int* d_seq_ids, const int* d_positions, float* out, int n_head, int n_head_kv, int dh, int d_rel, int rel_extent, int max_ctx, int n_users, int K) {
     attn_batch_gqa3_flash_q8kv_t<true><<<dim3(n_head_kv, (K + 63) / 64, n_users), dim3(384), 0, s>>>(Q, R, sinks, rel_bias, kc_pool, vc_pool, ks_pool, vs_pool, gate, d_positions, d_seq_ids, out, n_head, n_head_kv, dh, d_rel, rel_extent, max_ctx, K);
     return 0;
 }
 
 
-extern "C" int ink_attn_multi_gated_q8_q8kv(hipStream_t s, const float* Q, const float* R, const float* sinks, const float* rel_bias, const int8_t* kc_pool, const int8_t* vc_pool, const __half* ks_pool, const __half* vs_pool, const float* gate, const int* d_seq_ids, const int* d_positions, void* out_q8, int n_head, int n_head_kv, int dh, int d_rel, int rel_extent, int max_ctx, int B) {
+extern "C" int rad_attn_multi_gated_q8_q8kv(hipStream_t s, const float* Q, const float* R, const float* sinks, const float* rel_bias, const int8_t* kc_pool, const int8_t* vc_pool, const __half* ks_pool, const __half* vs_pool, const float* gate, const int* d_seq_ids, const int* d_positions, void* out_q8, int n_head, int n_head_kv, int dh, int d_rel, int rel_extent, int max_ctx, int B) {
     if (n_head == n_head_kv * 3 && dh == 128 && B >= 8) {
         inkling_attn_multi_gqa3_q8_q8kv_k<<<dim3(n_head_kv, B), dim3(256), 0, s>>>(Q, R, sinks, rel_bias, kc_pool, vc_pool, ks_pool, vs_pool, gate, d_seq_ids, d_positions, (q8kv_q8_1_blk*)out_q8, n_head, n_head_kv, dh, d_rel, rel_extent, max_ctx);
         return 0;

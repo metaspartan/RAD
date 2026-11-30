@@ -89,6 +89,14 @@ extern "C" {
         write_q8: i32,
     ) -> i32;
     pub fn rad_llm_res_add_batch(s: HipStream, x: *mut f32, delta: *const f32, n: i32, b: i32) -> i32;
+    pub fn rad_llm_scale_add(
+        s: HipStream,
+        dst: *mut f32,
+        src: *const f32,
+        scale: f32,
+        n: i32,
+        b: i32,
+    ) -> i32;
 
     pub fn rad_flux_adaln_mod(
         s: HipStream,

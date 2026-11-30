@@ -418,30 +418,30 @@ extern "C" __global__ void bf16_to_q8_soa_k(const uint16_t* __restrict__ src,
     }
 }
 
-extern "C" int ink_bf16_to_q8_soa(hipStream_t s, const uint16_t* src, uint8_t* dst, size_t n_rows, int nblk) {
+extern "C" int rad_bf16_to_q8_soa(hipStream_t s, const uint16_t* src, uint8_t* dst, size_t n_rows, int nblk) {
     size_t total = n_rows * (size_t)nblk;
     bf16_to_q8_soa_k<<<dim3((unsigned int)((total + 255) / 256)), dim3(256), 0, s>>>(src, dst, n_rows, nblk);
     return 0;
 }
 
-extern "C" int ink_bf16_to_q8_0(hipStream_t s, const uint16_t* src, uint8_t* dst, size_t n_rows, int nblk) {
+extern "C" int rad_bf16_to_q8_0(hipStream_t s, const uint16_t* src, uint8_t* dst, size_t n_rows, int nblk) {
     size_t total = n_rows * (size_t)nblk;
     bf16_to_q8_0_k<<<dim3((unsigned int)((total + 255) / 256)), dim3(256), 0, s>>>(src, dst, n_rows, nblk);
     return 0;
 }
 
-extern "C" int ink_bf16_to_q4_0(hipStream_t s, const uint16_t* src, uint8_t* dst, size_t n_rows, int nblk) {
+extern "C" int rad_bf16_to_q4_0(hipStream_t s, const uint16_t* src, uint8_t* dst, size_t n_rows, int nblk) {
     size_t total = n_rows * (size_t)nblk;
     bf16_to_q4_0_k<<<dim3((unsigned int)((total + 255) / 256)), dim3(256), 0, s>>>(src, dst, n_rows, nblk);
     return 0;
 }
 
-extern "C" int ink_bf16_to_f32(hipStream_t s, const uint16_t* src, float* dst, size_t n) {
+extern "C" int rad_bf16_to_f32(hipStream_t s, const uint16_t* src, float* dst, size_t n) {
     bf16_to_f32_k<<<dim3((unsigned int)((n + 255) / 256)), dim3(256), 0, s>>>(src, dst, n);
     return 0;
 }
 
-extern "C" int ink_dflash2_conv(hipStream_t s, const float* hidden, const float* dynamic, const float* base_kernel, float* out, int n_embd, int block_size, int group_size, int side, int n_tokens) {
+extern "C" int rad_dflash2_conv(hipStream_t s, const float* hidden, const float* dynamic, const float* base_kernel, float* out, int n_embd, int block_size, int group_size, int side, int n_tokens) {
     dflash2_conv_k<<<dim3((n_embd + 255) / 256, n_tokens), dim3(256), 0, s>>>(hidden, dynamic, base_kernel, out, n_embd, block_size, group_size, side);
     return 0;
 }
@@ -689,7 +689,7 @@ extern "C" __global__ void dflash2_rmsnorm_q8_k(const float* __restrict__ x,
     }
 }
 
-extern "C" int ink_dflash2_topk16(hipStream_t s, const float* logits, int* cand_ids, float* cand_vals, int vocab_padded, int vocab_unpadded, int n_rows) {
+extern "C" int rad_dflash2_topk16(hipStream_t s, const float* logits, int* cand_ids, float* cand_vals, int vocab_padded, int vocab_unpadded, int n_rows) {
     if (n_rows <= 64) {
         int n_chunks = 16;
         int* pids = nullptr;
@@ -704,13 +704,13 @@ extern "C" int ink_dflash2_topk16(hipStream_t s, const float* logits, int* cand_
     return 0;
 }
 
-extern "C" int ink_dflash2_conv_q8(hipStream_t s, const float* hidden, const float* dynamic, const float* base_kernel, void* out_q8, int n_embd, int block_size, int group_size, int side, int n_tokens) {
+extern "C" int rad_dflash2_conv_q8(hipStream_t s, const float* hidden, const float* dynamic, const float* base_kernel, void* out_q8, int n_embd, int block_size, int group_size, int side, int n_tokens) {
     int nblk = n_embd >> 5;
     dflash2_conv_q8_k<<<dim3((nblk + 3) / 4, n_tokens), dim3(128), 0, s>>>(hidden, dynamic, base_kernel, (df2_q8_1_blk*)out_q8, n_embd, block_size, group_size, side);
     return 0;
 }
 
-extern "C" int ink_dflash2_rmsnorm_q8(hipStream_t s, const float* x, const float* w, float* y_f32, void* y_q8, int n_embd, int n_tokens, float eps) {
+extern "C" int rad_dflash2_rmsnorm_q8(hipStream_t s, const float* x, const float* w, float* y_f32, void* y_q8, int n_embd, int n_tokens, float eps) {
     dflash2_rmsnorm_q8_k<<<dim3(n_tokens), dim3(256), 0, s>>>(x, w, y_f32, (df2_q8_1_blk*)y_q8, n_embd, eps);
     return 0;
 }
@@ -783,12 +783,12 @@ extern "C" __global__ void dflash2_rope_norm_ctx_batch_k(const float* __restrict
     }
 }
 
-extern "C" int ink_gather_dspark_feats_batch(hipStream_t s, const float* bsc_feats, float* dst, int start_tok, int max_batch, int n_embd, int n_tok) {
+extern "C" int rad_gather_dspark_feats_batch(hipStream_t s, const float* bsc_feats, float* dst, int start_tok, int max_batch, int n_embd, int n_tok) {
     gather_dspark_feats_batch_k<<<dim3((n_embd + 255) / 256, n_tok), dim3(256), 0, s>>>(bsc_feats, dst, start_tok, max_batch, n_embd, n_tok);
     return 0;
 }
 
-extern "C" int ink_dflash2_rope_norm_ctx_batch(hipStream_t s, const float* k_in, const float* v_in, const float* k_norm_w, __half* kc, __half* vc, int pos0, int max_ctx, int n_head_kv, int dh, float freq_base, int is_swa, int n_tok) {
+extern "C" int rad_dflash2_rope_norm_ctx_batch(hipStream_t s, const float* k_in, const float* v_in, const float* k_norm_w, __half* kc, __half* vc, int pos0, int max_ctx, int n_head_kv, int dh, float freq_base, int is_swa, int n_tok) {
     dflash2_rope_norm_ctx_batch_k<<<dim3(n_head_kv, n_tok), dim3(32), 0, s>>>(k_in, v_in, k_norm_w, kc, vc, pos0, max_ctx, n_head_kv, dh, freq_base, is_swa);
     return 0;
 }
@@ -846,22 +846,22 @@ extern "C" __global__ void dflash2_rope_norm_ctx_batch_dpos_k(const float* __res
     }
 }
 
-extern "C" int ink_dflash2_rope_norm_ctx_batch_dpos(hipStream_t s, const float* k_in, const float* v_in, const float* k_norm_w, __half* kc, __half* vc, const int* d_pos0, int max_ctx, int n_head_kv, int dh, float freq_base, int is_swa, int n_tok) {
+extern "C" int rad_dflash2_rope_norm_ctx_batch_dpos(hipStream_t s, const float* k_in, const float* v_in, const float* k_norm_w, __half* kc, __half* vc, const int* d_pos0, int max_ctx, int n_head_kv, int dh, float freq_base, int is_swa, int n_tok) {
     dflash2_rope_norm_ctx_batch_dpos_k<<<dim3(n_head_kv, n_tok), dim3(32), 0, s>>>(k_in, v_in, k_norm_w, kc, vc, d_pos0, max_ctx, n_head_kv, dh, freq_base, is_swa);
     return 0;
 }
 
-extern "C" int ink_dflash2_select_path(hipStream_t s, const int* cand_ids, const float* cand_vals, const float* h_proj, const uint16_t* pred_cb, const uint16_t* succ_cb, int* d_draft_toks, int* d_best_b, int n_users, int K_len, int rank, float softcap, float evict_alpha) {
+extern "C" int rad_dflash2_select_path(hipStream_t s, const int* cand_ids, const float* cand_vals, const float* h_proj, const uint16_t* pred_cb, const uint16_t* succ_cb, int* d_draft_toks, int* d_best_b, int n_users, int K_len, int rank, float softcap, float evict_alpha) {
     dflash2_select_path_k<<<dim3(n_users), dim3(256), 0, s>>>(cand_ids, cand_vals, h_proj, pred_cb, succ_cb, d_draft_toks, d_best_b, K_len, rank, softcap, evict_alpha);
     return 0;
 }
 
-extern "C" int ink_dflash2_conv_add(hipStream_t s, const float* hidden, const float* dynamic, const float* base_kernel, float* x_inout, int n_embd, int block_size, int group_size, int side, int B) {
+extern "C" int rad_dflash2_conv_add(hipStream_t s, const float* hidden, const float* dynamic, const float* base_kernel, float* x_inout, int n_embd, int block_size, int group_size, int side, int B) {
     dflash2_conv_add_k<<<dim3((n_embd + 255) / 256, B), dim3(256), 0, s>>>(hidden, dynamic, base_kernel, x_inout, n_embd, block_size, group_size, side);
     return 0;
 }
 
-extern "C" int ink_dspark_swiglu_q8(hipStream_t s, const float* gate, const float* up, void* out_q8, int k, int B) {
+extern "C" int rad_dspark_swiglu_q8(hipStream_t s, const float* gate, const float* up, void* out_q8, int k, int B) {
     int nblk = k >> 5;
     dspark_swiglu_q8_k<<<dim3((nblk + 3) / 4, B), dim3(128), 0, s>>>(gate, up, (df2_q8_1_blk*)out_q8, k);
     return 0;

@@ -231,32 +231,49 @@ impl VisionEncoder {
         self.patches_buf.copy_from(pbytes, Some(self.stream)).map_err(he)?;
 
         unsafe {
-            ops::ink_vec_add(self.stream, self.class_embd.ptr as *const f32, self.class_pos_embd.ptr as *const f32, self.x.ptr as *mut f32, e);
+            ops::rad_vec_add(self.stream, self.class_embd.ptr as *const f32, self.class_pos_embd.ptr as *const f32, self.x.ptr as *mut f32, e);
             let x_patches = (self.x.ptr as *mut f32).add(self.n_embd);
-            ops::ink_gemm_f16_bias(self.stream, self.patch_embd.ptr as *const u16, std::ptr::null(), self.patches_buf.ptr as *const f32, x_patches, e, patch_dim, np);
-            ops::ink_vec_add(self.stream, x_patches as *const f32, self.pos_embd.ptr as *const f32, x_patches, np * e);
-            ops::ink_layernorm_f32(self.stream, self.x.ptr as *const f32, self.pre_ln_w.ptr as *const f32, self.pre_ln_b.ptr as *const f32, self.x.ptr as *mut f32, e, nt, self.eps);
+            ops::rad_gemm_f16_bias(self.stream, self.patch_embd.ptr as *const u16, std::ptr::null(), self.patches_buf.ptr as *const f32, x_patches, e, patch_dim, np);
+            ops::rad_vec_add(self.stream, x_patches as *const f32, self.pos_embd.ptr as *const f32, x_patches, np * e);
+            ops::rad_layernorm_f32(self.stream, self.x.ptr as *const f32, self.pre_ln_w.ptr as *const f32, self.pre_ln_b.ptr as *const f32, self.x.ptr as *mut f32, e, nt, self.eps);
 
             for l in &self.layers {
-                ops::ink_layernorm_f32(self.stream, self.x.ptr as *const f32, l.ln1_w.ptr as *const f32, l.ln1_b.ptr as *const f32, self.h.ptr as *mut f32, e, nt, self.eps);
-                ops::ink_gemm_f16_bias(self.stream, l.wq.ptr as *const u16, l.bq.ptr as *const f32, self.h.ptr as *const f32, self.q.ptr as *mut f32, e, e, nt);
-                ops::ink_gemm_f16_bias(self.stream, l.wk.ptr as *const u16, l.bk.ptr as *const f32, self.h.ptr as *const f32, self.k.ptr as *mut f32, e, e, nt);
-                ops::ink_gemm_f16_bias(self.stream, l.wv.ptr as *const u16, l.bv.ptr as *const f32, self.h.ptr as *const f32, self.v.ptr as *mut f32, e, e, nt);
-                ops::ink_vit_attn_f32(self.stream, self.q.ptr as *const f32, self.k.ptr as *const f32, self.v.ptr as *const f32, self.attn_out.ptr as *mut f32, nt, self.n_head as i32, self.dh as i32);
-                ops::ink_gemm_f16_bias(self.stream, l.wo.ptr as *const u16, l.bo.ptr as *const f32, self.attn_out.ptr as *const f32, self.o_out.ptr as *mut f32, e, e, nt);
-                ops::ink_ls_res_add_f32(self.stream, self.x.ptr as *mut f32, self.o_out.ptr as *const f32, l.ls1_w.ptr as *const f32, e, nt);
+                ops::rad_layernorm_f32(self.stream, self.x.ptr as *const f32, l.ln1_w.ptr as *const f32, l.ln1_b.ptr as *const f32, self.h.ptr as *mut f32, e, nt, self.eps);
+                ops::rad_gemm_f16_bias(self.stream, l.wq.ptr as *const u16, l.bq.ptr as *const f32, self.h.ptr as *const f32, self.q.ptr as *mut f32, e, e, nt);
+                ops::rad_gemm_f16_bias(self.stream, l.wk.ptr as *const u16, l.bk.ptr as *const f32, self.h.ptr as *const f32, self.k.ptr as *mut f32, e, e, nt);
+                ops::rad_gemm_f16_bias(self.stream, l.wv.ptr as *const u16, l.bv.ptr as *const f32, self.h.ptr as *const f32, self.v.ptr as *mut f32, e, e, nt);
+                ops::rad_vit_attn_f32(self.stream, self.q.ptr as *const f32, self.k.ptr as *const f32, self.v.ptr as *const f32, self.attn_out.ptr as *mut f32, nt, self.n_head as i32, self.dh as i32);
+                ops::rad_gemm_f16_bias(self.stream, l.wo.ptr as *const u16, l.bo.ptr as *const f32, self.attn_out.ptr as *const f32, self.o_out.ptr as *mut f32, e, e, nt);
+                ops::rad_ls_res_add_f32(self.stream, self.x.ptr as *mut f32, self.o_out.ptr as *const f32, l.ls1_w.ptr as *const f32, e, nt);
 
-                ops::ink_layernorm_f32(self.stream, self.x.ptr as *const f32, l.ln2_w.ptr as *const f32, l.ln2_b.ptr as *const f32, self.h.ptr as *mut f32, e, nt, self.eps);
-                ops::ink_gemm_f16_bias(self.stream, l.ffn_up_w.ptr as *const u16, l.ffn_up_b.ptr as *const f32, self.h.ptr as *const f32, self.ff_mid.ptr as *mut f32, self.n_ff as i32, e, nt);
-                ops::ink_gelu_f32(self.stream, self.ff_mid.ptr as *mut f32, self.n_tokens * self.n_ff);
-                ops::ink_gemm_f16_bias(self.stream, l.ffn_dn_w.ptr as *const u16, l.ffn_dn_b.ptr as *const f32, self.ff_mid.ptr as *const f32, self.o_out.ptr as *mut f32, e, self.n_ff as i32, nt);
-                ops::ink_ls_res_add_f32(self.stream, self.x.ptr as *mut f32, self.o_out.ptr as *const f32, l.ls2_w.ptr as *const f32, e, nt);
+                ops::rad_layernorm_f32(self.stream, self.x.ptr as *const f32, l.ln2_w.ptr as *const f32, l.ln2_b.ptr as *const f32, self.h.ptr as *mut f32, e, nt, self.eps);
+                #[cfg(target_os = "macos")]
+                let used_ane_mlp = ops::rad_ane_vit_mlp_f16(
+                    self.stream,
+                    l.ffn_up_w.ptr as *const u16,
+                    l.ffn_up_b.ptr as *const f32,
+                    l.ffn_dn_w.ptr as *const u16,
+                    l.ffn_dn_b.ptr as *const f32,
+                    self.h.ptr as *const f32,
+                    self.o_out.ptr as *mut f32,
+                    e,
+                    self.n_ff as i32,
+                    nt,
+                ) != 0;
+                #[cfg(not(target_os = "macos"))]
+                let used_ane_mlp = false;
+                if !used_ane_mlp {
+                    ops::rad_gemm_f16_bias(self.stream, l.ffn_up_w.ptr as *const u16, l.ffn_up_b.ptr as *const f32, self.h.ptr as *const f32, self.ff_mid.ptr as *mut f32, self.n_ff as i32, e, nt);
+                    ops::rad_gelu_f32(self.stream, self.ff_mid.ptr as *mut f32, self.n_tokens * self.n_ff);
+                    ops::rad_gemm_f16_bias(self.stream, l.ffn_dn_w.ptr as *const u16, l.ffn_dn_b.ptr as *const f32, self.ff_mid.ptr as *const f32, self.o_out.ptr as *mut f32, e, self.n_ff as i32, nt);
+                }
+                ops::rad_ls_res_add_f32(self.stream, self.x.ptr as *mut f32, self.o_out.ptr as *const f32, l.ls2_w.ptr as *const f32, e, nt);
             }
 
-            ops::ink_vit_merge_2x2(self.stream, (self.x.ptr as *const f32).add(self.n_embd), self.merged.ptr as *mut f32, self.grid_size as i32, self.grid_size as i32, e);
-            ops::ink_gemm_f16_bias(self.stream, self.mm1.ptr as *const u16, std::ptr::null(), self.merged.ptr as *const f32, self.proj_mid.ptr as *mut f32, merged_dim, merged_dim, self.out_tokens as i32);
-            ops::ink_gelu_f32(self.stream, self.proj_mid.ptr as *mut f32, self.out_tokens * (merged_dim as usize));
-            ops::ink_gemm_f16_bias(self.stream, self.mm2.ptr as *const u16, std::ptr::null(), self.proj_mid.ptr as *const f32, self.proj_out.ptr as *mut f32, self.proj_dim as i32, merged_dim, self.out_tokens as i32);
+            ops::rad_vit_merge_2x2(self.stream, (self.x.ptr as *const f32).add(self.n_embd), self.merged.ptr as *mut f32, self.grid_size as i32, self.grid_size as i32, e);
+            ops::rad_gemm_f16_bias(self.stream, self.mm1.ptr as *const u16, std::ptr::null(), self.merged.ptr as *const f32, self.proj_mid.ptr as *mut f32, merged_dim, merged_dim, self.out_tokens as i32);
+            ops::rad_gelu_f32(self.stream, self.proj_mid.ptr as *mut f32, self.out_tokens * (merged_dim as usize));
+            ops::rad_gemm_f16_bias(self.stream, self.mm2.ptr as *const u16, std::ptr::null(), self.proj_mid.ptr as *const f32, self.proj_out.ptr as *mut f32, self.proj_dim as i32, merged_dim, self.out_tokens as i32);
             rad_hip::hipStreamSynchronize(self.stream);
         }
 

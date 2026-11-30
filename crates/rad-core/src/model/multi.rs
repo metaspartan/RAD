@@ -215,7 +215,7 @@ impl InklingEngine {
             self.d_rw_seq.copy_from(s_b, Some(self.stream)).map_err(he)?;
             self.d_rw_idx.copy_from(i_b, Some(self.stream)).map_err(he)?;
             unsafe {
-                ops::ink_rewind_multi_all_slots(
+                ops::rad_rewind_multi_all_slots(
                     self.stream,
                     self.d_rewind_ptrs.ptr as *const u64,
                     self.d_rw_u.ptr as *const i32,
@@ -256,7 +256,7 @@ impl InklingEngine {
         if let Some(ref rq) = l.attn_res_query {
             let nq = if l.is_swa { 1 } else { 3 };
             if let Some(li) = loop_idx {
-                ops::ink_mix_batch(s, blocks, *n_blocks as i32, mb, cur, rq.ptr as *const f32, std::ptr::null(), std::ptr::null(), std::ptr::null(), mixed, e, nq, bi, self.cfg.eps);
+                ops::rad_mix_batch(s, blocks, *n_blocks as i32, mb, cur, rq.ptr as *const f32, std::ptr::null(), std::ptr::null(), std::ptr::null(), mixed, e, nq, bi, self.cfg.eps);
                 let ll = &self.loop_layers[li];
                 let rank = self.cfg.gate_rank as i32;
                 let ch = self.bsc.ctrl_h.ptr as *mut f32;
@@ -273,7 +273,7 @@ impl InklingEngine {
                         l.attn_v_inp_norm.as_ref().unwrap().ptr as *const f32,
                     )
                 };
-                ops::ink_loop_ctrl_3_norm_batch(
+                ops::rad_loop_ctrl_3_norm_batch(
                     s, s0, s1, s2, msgs,
                     ll.ctrl_down[0].ptr as *const f32, ll.ctrl_down[1].ptr as *const f32, ll.ctrl_down[2].ptr as *const f32,
                     ll.ctrl_gain[0].ptr as *const f32, ll.ctrl_gain[1].ptr as *const f32, ll.ctrl_gain[2].ptr as *const f32,
@@ -283,10 +283,10 @@ impl InklingEngine {
                 p0 = inp0; p1 = inp1; p2 = inp2;
             } else if l.is_swa {
                 let nw = l.attn_norm.as_ref().unwrap().ptr as *const f32;
-                ops::ink_mix_batch(s, blocks, *n_blocks as i32, mb, cur, rq.ptr as *const f32, nw, nw, nw, inp0, e, 1, bi, self.cfg.eps);
+                ops::rad_mix_batch(s, blocks, *n_blocks as i32, mb, cur, rq.ptr as *const f32, nw, nw, nw, inp0, e, 1, bi, self.cfg.eps);
                 p0 = inp0; p1 = inp0; p2 = inp0;
             } else {
-                ops::ink_mix_batch(
+                ops::rad_mix_batch(
                     s, blocks, *n_blocks as i32, mb, cur, rq.ptr as *const f32,
                     l.attn_q_inp_norm.as_ref().unwrap().ptr as *const f32,
                     l.attn_k_inp_norm.as_ref().unwrap().ptr as *const f32,
@@ -299,7 +299,7 @@ impl InklingEngine {
             }
         } else {
             let nw = l.attn_norm.as_ref().unwrap().ptr as *const f32;
-            ops::ink_rmsnorm_batch(s, cur, nw, inp0, e, bi, self.cfg.eps);
+            ops::rad_rmsnorm_batch(s, cur, nw, inp0, e, bi, self.cfg.eps);
             p0 = inp0; p1 = inp0; p2 = inp0;
         }
 
@@ -327,14 +327,14 @@ impl InklingEngine {
         let xq1 = (self.bsc.xq.ptr as *mut u8).add(xq_stride) as *mut core::ffi::c_void;
         let xq2 = (self.bsc.xq.ptr as *mut u8).add(2 * xq_stride) as *mut core::ffi::c_void;
         let (q1, q2) = if p0 == p1 && p0 == p2 {
-            ops::ink_quantize_q8_1(s, p0, xq0, e, bi);
+            ops::rad_quantize_q8_1(s, p0, xq0, e, bi);
             (xq0 as *const core::ffi::c_void, xq0 as *const core::ffi::c_void)
         } else {
-            ops::ink_quantize_q8_1_x3(s, p0, p1, p2, xq0, xq1, xq2, e, bi);
+            ops::rad_quantize_q8_1_x3(s, p0, p1, p2, xq0, xq1, xq2, e, bi);
             (xq1 as *const core::ffi::c_void, xq2 as *const core::ffi::c_void)
         };
         if l.wq.ty == WeightType::Q4_0 && b >= 12 {
-            ops::ink_qkvrg_gemm_q4_wmma(
+            ops::rad_qkvrg_gemm_q4_wmma(
                 s,
                 l.wq.buf.ptr as *const u8,
                 l.wk.buf.ptr as *const u8,
@@ -350,7 +350,7 @@ impl InklingEngine {
                 bi,
             );
         } else {
-            ops::ink_qkvrg_gemm_sudot4(
+            ops::rad_qkvrg_gemm_sudot4(
                 s,
                 l.wq.buf.ptr as *const u8,
                 l.wk.buf.ptr as *const u8,
@@ -379,7 +379,7 @@ impl InklingEngine {
                 let v_snap_p = if multi_k > 1 { sl.v_snap.ptr as *mut f32 } else { std::ptr::null_mut() };
                 #[cfg(target_os = "macos")]
                 {
-                    ops::ink_kv_conv_qkvr_store_ex(
+                    ops::rad_kv_conv_qkvr_store_ex(
                         s, q, k_raw, v_raw, r,
                         l.attn_k_conv.ptr as *const f32, l.attn_v_conv.ptr as *const f32,
                         if l.is_swa { std::ptr::null() } else { k_dyn },
@@ -397,7 +397,7 @@ impl InklingEngine {
                         self.cfg.n_head as i32, self.cfg.n_head_kv as i32, self.cfg.dh as i32, self.cfg.d_rel as i32,
                         sl.max_ctx as i32, 1, 0, self.cfg.qk_clip, self.cfg.rel_clip, self.cfg.log_floor, self.cfg.log_alpha,
                     );
-                    ops::ink_attn_uni_ex(
+                    ops::rad_attn_uni_ex(
                         s, q, r, sinks, l.attn_rel_bias.ptr as *const f32,
                         (sl.k_cache.ptr as *const i8).add(seq_kv_off) as *const core::ffi::c_void,
                         (sl.v_cache.ptr as *const i8).add(seq_kv_off) as *const core::ffi::c_void,
@@ -412,7 +412,7 @@ impl InklingEngine {
                 }
                 #[cfg(not(target_os = "macos"))]
                 {
-                ops::ink_kv_conv_qkvr_store_batch_snap_q8kv(
+                ops::rad_kv_conv_qkvr_store_batch_snap_q8kv(
                     s, q, k_raw, v_raw, r,
                     l.attn_k_conv.ptr as *const f32, l.attn_v_conv.ptr as *const f32,
                     if l.is_swa { std::ptr::null() } else { k_dyn },
@@ -430,7 +430,7 @@ impl InklingEngine {
                     sl.max_ctx as i32, self.cfg.qk_clip, self.cfg.rel_clip, self.cfg.log_floor, self.cfg.log_alpha,
                 );
                 if b > 128 {
-                    ops::ink_attn_batch_gated_flash_q8kv(
+                    ops::rad_attn_batch_gated_flash_q8kv(
                         s, q, r, sinks, l.attn_rel_bias.ptr as *const f32,
                         (sl.k_cache.ptr as *const i8).add(seq_kv_off),
                         (sl.v_cache.ptr as *const i8).add(seq_kv_off),
@@ -441,7 +441,7 @@ impl InklingEngine {
                         self.cfg.rel_extent as i32, sl.max_ctx as i32, bi,
                     );
                 } else {
-                    ops::ink_attn_b8_flash_q8_q8kv(
+                    ops::rad_attn_b8_flash_q8_q8kv(
                         s, q, r, sinks, l.attn_rel_bias.ptr as *const f32,
                         (sl.k_cache.ptr as *const i8).add(seq_kv_off),
                         (sl.v_cache.ptr as *const i8).add(seq_kv_off),
@@ -456,7 +456,7 @@ impl InklingEngine {
                 }
             } else {
                 if multi_k > 1 {
-                    ops::ink_kv_conv_qkvr_store_batch_snap(
+                    ops::rad_kv_conv_qkvr_store_batch_snap(
                         s, q, k_raw, v_raw, r,
                         l.attn_k_conv.ptr as *const f32, l.attn_v_conv.ptr as *const f32,
                         if l.is_swa { std::ptr::null() } else { k_dyn },
@@ -472,7 +472,7 @@ impl InklingEngine {
                         sl.max_ctx as i32, self.cfg.qk_clip, self.cfg.rel_clip, self.cfg.log_floor, self.cfg.log_alpha,
                     );
                 } else {
-                    ops::ink_kv_conv_qkvr_store_batch(
+                    ops::rad_kv_conv_qkvr_store_batch(
                         s, q, k_raw, v_raw, r,
                         l.attn_k_conv.ptr as *const f32, l.attn_v_conv.ptr as *const f32,
                         if l.is_swa { std::ptr::null() } else { k_dyn },
@@ -489,7 +489,7 @@ impl InklingEngine {
                 }
                 #[cfg(target_os = "macos")]
                 {
-                    ops::ink_attn_uni_ex(
+                    ops::rad_attn_uni_ex(
                         s, q, r, sinks, l.attn_rel_bias.ptr as *const f32,
                         (sl.k_cache.ptr as *const u16).add(seq_kv_off) as *const core::ffi::c_void,
                         (sl.v_cache.ptr as *const u16).add(seq_kv_off) as *const core::ffi::c_void,
@@ -503,7 +503,7 @@ impl InklingEngine {
                 }
                 #[cfg(not(target_os = "macos"))]
                 if b >= 16 {
-                    ops::ink_attn_batch_gated_flash(
+                    ops::rad_attn_batch_gated_flash(
                         s, q, r, sinks, l.attn_rel_bias.ptr as *const f32,
                         (sl.k_cache.ptr as *const u16).add(seq_kv_off),
                         (sl.v_cache.ptr as *const u16).add(seq_kv_off),
@@ -513,7 +513,7 @@ impl InklingEngine {
                         sl.max_ctx as i32, bi,
                     );
                 } else {
-                    ops::ink_attn_batch_gated_q8(
+                    ops::rad_attn_batch_gated_q8(
                         s, q, r, sinks, l.attn_rel_bias.ptr as *const f32,
                         (sl.k_cache.ptr as *const u16).add(seq_kv_off),
                         (sl.v_cache.ptr as *const u16).add(seq_kv_off),
@@ -532,7 +532,7 @@ impl InklingEngine {
                 let k_len = if multi_k > 1 { multi_k as i32 } else { 1 };
                 let k_snap_p = if multi_k > 1 { sl.k_snap.ptr as *mut f32 } else { std::ptr::null_mut() };
                 let v_snap_p = if multi_k > 1 { sl.v_snap.ptr as *mut f32 } else { std::ptr::null_mut() };
-                ops::ink_kv_conv_qkvr_store_ex(
+                ops::rad_kv_conv_qkvr_store_ex(
                     s, q, k_raw, v_raw, r,
                     l.attn_k_conv.ptr as *const f32, l.attn_v_conv.ptr as *const f32,
                     if l.is_swa { std::ptr::null() } else { k_dyn },
@@ -547,7 +547,7 @@ impl InklingEngine {
                     self.cfg.n_head as i32, self.cfg.n_head_kv as i32, self.cfg.dh as i32, self.cfg.d_rel as i32,
                     sl.max_ctx as i32, 1, 1, self.cfg.qk_clip, self.cfg.rel_clip, self.cfg.log_floor, self.cfg.log_alpha,
                 );
-                ops::ink_attn_uni_ex(
+                ops::rad_attn_uni_ex(
                     s, q, r, sinks, l.attn_rel_bias.ptr as *const f32,
                     sl.k_cache.ptr, sl.v_cache.ptr,
                     ks.ptr as *const u16, vs.ptr as *const u16,
@@ -563,7 +563,7 @@ impl InklingEngine {
             {
             if multi_k > 1 {
                 let n_users = (b / multi_k) as i32;
-                ops::ink_kv_conv_qkvr_store_multi_snap_q8kv(
+                ops::rad_kv_conv_qkvr_store_multi_snap_q8kv(
                     s, q, k_raw, v_raw, r,
                     l.attn_k_conv.ptr as *const f32, l.attn_v_conv.ptr as *const f32,
                     if l.is_swa { std::ptr::null() } else { k_dyn },
@@ -579,7 +579,7 @@ impl InklingEngine {
                     sl.max_ctx as i32, self.cfg.qk_clip, self.cfg.rel_clip, self.cfg.log_floor, self.cfg.log_alpha,
                 );
             } else {
-                ops::ink_kv_conv_qkvr_store_multi_q8kv(
+                ops::rad_kv_conv_qkvr_store_multi_q8kv(
                     s, q, k_raw, v_raw, r,
                     l.attn_k_conv.ptr as *const f32, l.attn_v_conv.ptr as *const f32,
                     if l.is_swa { std::ptr::null() } else { k_dyn },
@@ -596,7 +596,7 @@ impl InklingEngine {
             }
             if multi_k >= 2 && multi_k <= 16 && b <= 128 && self.cfg.n_head == self.cfg.n_head_kv * 3 && self.cfg.dh == 128 {
                 let n_users = (b / multi_k) as i32;
-                ops::ink_attn_multi_b8_flash_q8_q8kv(
+                ops::rad_attn_multi_b8_flash_q8_q8kv(
                     s, q, r, sinks, l.attn_rel_bias.ptr as *const f32,
                     sl.k_cache.ptr as *const i8, sl.v_cache.ptr as *const i8,
                     ks.ptr as *const u16, vs.ptr as *const u16,
@@ -608,7 +608,7 @@ impl InklingEngine {
                 attn_already_q8 = true;
             } else if multi_k >= 8 && self.cfg.n_head == self.cfg.n_head_kv * 3 && self.cfg.dh == 128 {
                 let n_users = (b / multi_k) as i32;
-                ops::ink_attn_multi_gated_flash_q8kv(
+                ops::rad_attn_multi_gated_flash_q8kv(
                     s, q, r, sinks, l.attn_rel_bias.ptr as *const f32,
                     sl.k_cache.ptr as *const i8, sl.v_cache.ptr as *const i8,
                     ks.ptr as *const u16, vs.ptr as *const u16,
@@ -618,7 +618,7 @@ impl InklingEngine {
                     self.cfg.rel_extent as i32, sl.max_ctx as i32, n_users, multi_k as i32,
                 );
             } else {
-                ops::ink_attn_multi_gated_q8_q8kv(
+                ops::rad_attn_multi_gated_q8_q8kv(
                     s, q, r, sinks, l.attn_rel_bias.ptr as *const f32,
                     sl.k_cache.ptr as *const i8, sl.v_cache.ptr as *const i8,
                     ks.ptr as *const u16, vs.ptr as *const u16,
@@ -633,7 +633,7 @@ impl InklingEngine {
         } else {
             if multi_k > 1 {
                 let n_users = (b / multi_k) as i32;
-                ops::ink_kv_conv_qkvr_store_multi_snap(
+                ops::rad_kv_conv_qkvr_store_multi_snap(
                     s, q, k_raw, v_raw, r,
                     l.attn_k_conv.ptr as *const f32, l.attn_v_conv.ptr as *const f32,
                     if l.is_swa { std::ptr::null() } else { k_dyn },
@@ -648,7 +648,7 @@ impl InklingEngine {
                     sl.max_ctx as i32, self.cfg.qk_clip, self.cfg.rel_clip, self.cfg.log_floor, self.cfg.log_alpha,
                 );
             } else {
-                ops::ink_kv_conv_qkvr_store_multi(
+                ops::rad_kv_conv_qkvr_store_multi(
                     s, q, k_raw, v_raw, r,
                     l.attn_k_conv.ptr as *const f32, l.attn_v_conv.ptr as *const f32,
                     if l.is_swa { std::ptr::null() } else { k_dyn },
@@ -664,7 +664,7 @@ impl InklingEngine {
             }
             if multi_k >= 8 && self.cfg.n_head == self.cfg.n_head_kv * 3 && self.cfg.dh == 128 {
                 let n_users = (b / multi_k) as i32;
-                ops::ink_attn_multi_gated_flash(
+                ops::rad_attn_multi_gated_flash(
                     s, q, r, sinks, l.attn_rel_bias.ptr as *const f32,
                     sl.k_cache.ptr as *const u16, sl.v_cache.ptr as *const u16,
                     gate_out, self.bsc.d_seq_ids.ptr as *const i32, self.bsc.d_positions.ptr as *const i32,
@@ -674,7 +674,7 @@ impl InklingEngine {
                     sl.max_ctx as i32, n_users, multi_k as i32,
                 );
             } else {
-                ops::ink_attn_multi_gated_q8(
+                ops::rad_attn_multi_gated_q8(
                     s, q, r, sinks, l.attn_rel_bias.ptr as *const f32,
                     sl.k_cache.ptr as *const u16, sl.v_cache.ptr as *const u16,
                     gate_out, self.bsc.d_seq_ids.ptr as *const i32, self.bsc.d_positions.ptr as *const i32,
@@ -689,7 +689,7 @@ impl InklingEngine {
 
         let o_raw = self.bsc.o_raw.ptr as *mut f32;
         if !attn_already_q8 {
-            ops::ink_quantize_q8_1(s, attn_out, self.bsc.xq.ptr, q_dim, bi);
+            ops::rad_quantize_q8_1(s, attn_out, self.bsc.xq.ptr, q_dim, bi);
         }
         let block_dst = if ip % self.cfg.attn_res_block == 0 {
             let dst = blocks.add((*n_blocks) * MAX_BATCH * self.cfg.n_embd);
@@ -702,50 +702,50 @@ impl InklingEngine {
             let seq_eh_off = seq * self.cfg.n_embd * 3;
             let ap_snap = if multi_k > 1 { sl.attn_post_snap.ptr as *mut f32 } else { std::ptr::null_mut() };
             if l.wo.ty == WeightType::Q4_0 && (b == 4 || b == 6 || b == 8) {
-                ops::ink_wo_conv_res_q4_batch_snap(s, l.wo.buf.ptr as *const u8, self.bsc.xq.ptr, l.attn_post_conv.ptr as *const f32, (sl.attn_post_hist.ptr as *mut f32).add(seq_eh_off), ap_snap, cur, block_dst, ffn_inp, e, q_dim, bi);
+                ops::rad_wo_conv_res_q4_batch_snap(s, l.wo.buf.ptr as *const u8, self.bsc.xq.ptr, l.attn_post_conv.ptr as *const f32, (sl.attn_post_hist.ptr as *mut f32).add(seq_eh_off), ap_snap, cur, block_dst, ffn_inp, e, q_dim, bi);
             } else {
                 match l.wo.ty {
-                    WeightType::Q4_0 if b >= 12 => ops::ink_gemm_q4_0_wmma(s, l.wo.buf.ptr as *const u8, self.bsc.xq.ptr, o_raw, e, q_dim, bi),
-                    WeightType::Q4_0 => ops::ink_gemm_q4_0_sudot4(s, l.wo.buf.ptr as *const u8, self.bsc.xq.ptr, o_raw, e, q_dim, bi),
-                    _ => ops::ink_gemm_q8_0_sudot4(s, l.wo.buf.ptr as *const u8, self.bsc.xq.ptr, o_raw, e, q_dim, bi),
+                    WeightType::Q4_0 if b >= 12 => ops::rad_gemm_q4_0_wmma(s, l.wo.buf.ptr as *const u8, self.bsc.xq.ptr, o_raw, e, q_dim, bi),
+                    WeightType::Q4_0 => ops::rad_gemm_q4_0_sudot4(s, l.wo.buf.ptr as *const u8, self.bsc.xq.ptr, o_raw, e, q_dim, bi),
+                    _ => ops::rad_gemm_q8_0_sudot4(s, l.wo.buf.ptr as *const u8, self.bsc.xq.ptr, o_raw, e, q_dim, bi),
                 };
                 if multi_k > 1 {
-                    ops::ink_shortconv_res_batch_snap(s, o_raw, l.attn_post_conv.ptr as *const f32, (sl.attn_post_hist.ptr as *mut f32).add(seq_eh_off), ap_snap, cur, block_dst, ffn_inp, e, bi);
+                    ops::rad_shortconv_res_batch_snap(s, o_raw, l.attn_post_conv.ptr as *const f32, (sl.attn_post_hist.ptr as *mut f32).add(seq_eh_off), ap_snap, cur, block_dst, ffn_inp, e, bi);
                 } else {
-                    ops::ink_shortconv_res_batch(s, o_raw, l.attn_post_conv.ptr as *const f32, (sl.attn_post_hist.ptr as *mut f32).add(seq_eh_off), cur, block_dst, ffn_inp, e, bi);
+                    ops::rad_shortconv_res_batch(s, o_raw, l.attn_post_conv.ptr as *const f32, (sl.attn_post_hist.ptr as *mut f32).add(seq_eh_off), cur, block_dst, ffn_inp, e, bi);
                 }
             }
         } else {
             match l.wo.ty {
-                WeightType::Q4_0 if b >= 12 => ops::ink_gemm_q4_0_wmma(s, l.wo.buf.ptr as *const u8, self.bsc.xq.ptr, o_raw, e, q_dim, bi),
-                WeightType::Q4_0 => ops::ink_gemm_q4_0_sudot4(s, l.wo.buf.ptr as *const u8, self.bsc.xq.ptr, o_raw, e, q_dim, bi),
-                _ => ops::ink_gemm_q8_0_sudot4(s, l.wo.buf.ptr as *const u8, self.bsc.xq.ptr, o_raw, e, q_dim, bi),
+                WeightType::Q4_0 if b >= 12 => ops::rad_gemm_q4_0_wmma(s, l.wo.buf.ptr as *const u8, self.bsc.xq.ptr, o_raw, e, q_dim, bi),
+                WeightType::Q4_0 => ops::rad_gemm_q4_0_sudot4(s, l.wo.buf.ptr as *const u8, self.bsc.xq.ptr, o_raw, e, q_dim, bi),
+                _ => ops::rad_gemm_q8_0_sudot4(s, l.wo.buf.ptr as *const u8, self.bsc.xq.ptr, o_raw, e, q_dim, bi),
             };
             if multi_k > 1 {
-                ops::ink_shortconv_res_multi_snap(s, o_raw, l.attn_post_conv.ptr as *const f32, sl.attn_post_hist.ptr as *mut f32, sl.attn_post_snap.ptr as *mut f32, cur, block_dst, ffn_inp, self.bsc.d_seq_ids.ptr as *const i32, e, (b / multi_k) as i32, multi_k as i32);
+                ops::rad_shortconv_res_multi_snap(s, o_raw, l.attn_post_conv.ptr as *const f32, sl.attn_post_hist.ptr as *mut f32, sl.attn_post_snap.ptr as *mut f32, cur, block_dst, ffn_inp, self.bsc.d_seq_ids.ptr as *const i32, e, (b / multi_k) as i32, multi_k as i32);
             } else {
-                ops::ink_shortconv_res_multi(s, o_raw, l.attn_post_conv.ptr as *const f32, sl.attn_post_hist.ptr as *mut f32, cur, block_dst, ffn_inp, self.bsc.d_seq_ids.ptr as *const i32, e, bi);
+                ops::rad_shortconv_res_multi(s, o_raw, l.attn_post_conv.ptr as *const f32, sl.attn_post_hist.ptr as *mut f32, cur, block_dst, ffn_inp, self.bsc.d_seq_ids.ptr as *const i32, e, bi);
             }
         }
 
         let ffn_normed = self.bsc.ffn_normed.ptr as *mut f32;
         if let Some(li) = loop_idx {
-            ops::ink_mix_batch(s, blocks, *n_blocks as i32, mb, ffn_inp, l.ffn_res_query.ptr as *const f32, std::ptr::null(), std::ptr::null(), std::ptr::null(), mixed, e, 1, bi, self.cfg.eps);
+            ops::rad_mix_batch(s, blocks, *n_blocks as i32, mb, ffn_inp, l.ffn_res_query.ptr as *const f32, std::ptr::null(), std::ptr::null(), std::ptr::null(), mixed, e, 1, bi, self.cfg.eps);
             let ll = &self.loop_layers[li];
             let rank = self.cfg.gate_rank as i32;
             let ch = self.bsc.ctrl_h.ptr as *mut f32;
-            ops::ink_loop_ctrl_1_norm_batch(
+            ops::rad_loop_ctrl_1_norm_batch(
                 s, mixed, msgs.add(3 * MAX_BATCH * self.cfg.n_embd),
                 ll.ctrl_down[3].ptr as *const f32, ll.ctrl_gain[3].ptr as *const f32, ll.ctrl_forget[3].ptr as *const f32,
                 l.ffn_norm.ptr as *const f32, ch, ffn_normed, e, rank, mb, bi, self.cfg.eps,
             );
         } else {
             let fnw = l.ffn_norm.ptr as *const f32;
-            ops::ink_mix_batch(s, blocks, *n_blocks as i32, mb, ffn_inp, l.ffn_res_query.ptr as *const f32, fnw, fnw, fnw, ffn_normed, e, 1, bi, self.cfg.eps);
+            ops::rad_mix_batch(s, blocks, *n_blocks as i32, mb, ffn_inp, l.ffn_res_query.ptr as *const f32, fnw, fnw, fnw, ffn_normed, e, 1, bi, self.cfg.eps);
         }
 
         let router_logits = self.bsc.router_logits.ptr as *mut f32;
-        ops::ink_gemm_f32(s, l.ffn_gate_inp.buf.ptr as *const f32, ffn_normed, router_logits, self.cfg.n_expert as i32, e, bi);
+        ops::rad_gemm_f32(s, l.ffn_gate_inp.buf.ptr as *const f32, ffn_normed, router_logits, self.cfg.n_expert as i32, e, bi);
         let bias_ptr = l.ffn_exp_probs_b.as_ref().map(|b| b.ptr as *const f32).unwrap_or(std::ptr::null());
 
         let gu_sc = l.ffn_gate_up_scale.as_ref().map(|b| b.ptr as *const f32).unwrap_or(std::ptr::null());
@@ -755,7 +755,7 @@ impl InklingEngine {
 
         let fused_rg = l.ffn_gate_up_exps.ty == WeightType::Q4_0 && b <= 64 && self.cfg.n_expert == 128 && self.cfg.n_expert_used == 8;
         if fused_rg {
-            ops::ink_moe_router_groups_and_q8(
+            ops::rad_moe_router_groups_and_q8(
                 s, router_logits, bias_ptr, dn_sc,
                 self.bsc.exp_counts.ptr as *mut i32, self.bsc.exp_offsets.ptr as *mut i32,
                 self.bsc.tok_sorted.ptr as *mut i32, self.bsc.slot_sorted.ptr as *mut i32,
@@ -763,19 +763,19 @@ impl InklingEngine {
                 self.cfg.route_scale, e, bi,
             );
         } else {
-            ops::ink_moe_router_batch(s, router_logits, bias_ptr, self.bsc.wtop.ptr as *mut f32, self.bsc.itop.ptr as *mut i32, self.cfg.n_expert as i32, self.cfg.n_expert_used as i32, self.cfg.route_scale, bi);
+            ops::rad_moe_router_batch(s, router_logits, bias_ptr, self.bsc.wtop.ptr as *mut f32, self.bsc.itop.ptr as *mut i32, self.cfg.n_expert as i32, self.cfg.n_expert_used as i32, self.cfg.route_scale, bi);
         }
 
         match l.ffn_gate_up_exps.ty {
             WeightType::Nvfp4 => {
-                ops::ink_quantize_q8_1(s, ffn_normed, self.bsc.xq.ptr, e, bi);
-                ops::ink_moe_build_groups(
+                ops::rad_quantize_q8_1(s, ffn_normed, self.bsc.xq.ptr, e, bi);
+                ops::rad_moe_build_groups(
                     s, self.bsc.itop.ptr as *const i32, self.bsc.wtop.ptr as *const f32, dn_sc,
                     self.bsc.exp_counts.ptr as *mut i32, self.bsc.exp_offsets.ptr as *mut i32,
                     self.bsc.tok_sorted.ptr as *mut i32, self.bsc.slot_sorted.ptr as *mut i32,
                     self.bsc.wt_sorted.ptr as *mut f32, self.cfg.n_expert_used as i32, bi,
                 );
-                ops::ink_moe_gu_nvfp4_sudot4(
+                ops::rad_moe_gu_nvfp4_sudot4(
                     s, l.ffn_gate_up_exps.buf.ptr as *const u8, gu_sc, self.bsc.xq.ptr,
                     self.bsc.exp_counts.ptr as *const i32, self.bsc.exp_offsets.ptr as *const i32,
                     self.bsc.tok_sorted.ptr as *const i32, self.bsc.slot_sorted.ptr as *const i32,
@@ -785,8 +785,8 @@ impl InklingEngine {
             }
             WeightType::Q4_0 => {
                 if !fused_rg {
-                    ops::ink_quantize_q8_1(s, ffn_normed, self.bsc.xq.ptr, e, bi);
-                    ops::ink_moe_build_groups(
+                    ops::rad_quantize_q8_1(s, ffn_normed, self.bsc.xq.ptr, e, bi);
+                    ops::rad_moe_build_groups(
                         s, self.bsc.itop.ptr as *const i32, self.bsc.wtop.ptr as *const f32, dn_sc,
                         self.bsc.exp_counts.ptr as *mut i32, self.bsc.exp_offsets.ptr as *mut i32,
                         self.bsc.tok_sorted.ptr as *mut i32, self.bsc.slot_sorted.ptr as *mut i32,
@@ -794,7 +794,7 @@ impl InklingEngine {
                     );
                 }
                 if b >= 48 {
-                    ops::ink_moe_gu_q4_0_wmma_to_q8(
+                    ops::rad_moe_gu_q4_0_wmma_to_q8(
                         s, l.ffn_gate_up_exps.buf.ptr as *const u8, gu_sc, self.bsc.xq.ptr,
                         self.bsc.exp_counts.ptr as *const i32, self.bsc.exp_offsets.ptr as *const i32,
                         self.bsc.tok_sorted.ptr as *const i32, self.bsc.slot_sorted.ptr as *const i32,
@@ -802,7 +802,7 @@ impl InklingEngine {
                         self.cfg.situ_beta, self.cfg.situ_lb, bi,
                     );
                 } else {
-                    ops::ink_moe_gu_q4_0_sudot4_to_q8(
+                    ops::rad_moe_gu_q4_0_sudot4_to_q8(
                         s, l.ffn_gate_up_exps.buf.ptr as *const u8, gu_sc, self.bsc.xq.ptr,
                         self.bsc.exp_counts.ptr as *const i32, self.bsc.exp_offsets.ptr as *const i32,
                         self.bsc.tok_sorted.ptr as *const i32, self.bsc.slot_sorted.ptr as *const i32,
@@ -812,15 +812,15 @@ impl InklingEngine {
                 }
             }
             WeightType::Q8_0 => {
-                ops::ink_moe_gu_q8_0_batch(s, l.ffn_gate_up_exps.buf.ptr as *const u8, gu_sc, ffn_normed, self.bsc.itop.ptr as *const i32, moe_act, self.cfg.n_ff_exp as i32, e, self.cfg.n_expert_used as i32, self.cfg.situ_beta, self.cfg.situ_lb, bi);
+                ops::rad_moe_gu_q8_0_batch(s, l.ffn_gate_up_exps.buf.ptr as *const u8, gu_sc, ffn_normed, self.bsc.itop.ptr as *const i32, moe_act, self.cfg.n_ff_exp as i32, e, self.cfg.n_expert_used as i32, self.cfg.situ_beta, self.cfg.situ_lb, bi);
             }
             _ => unreachable!(),
         };
         let use_nozero = (seq_opt.is_none() || multi_k > 1) && b <= 128;
         match l.ffn_down_exps.ty {
             WeightType::Nvfp4 => {
-                ops::ink_quantize_q8_1(s, moe_act, self.bsc.act_q.ptr, self.cfg.n_ff_exp as i32, bi * self.cfg.n_expert_used as i32);
-                ops::ink_moe_dn_nvfp4_sudot4(
+                ops::rad_quantize_q8_1(s, moe_act, self.bsc.act_q.ptr, self.cfg.n_ff_exp as i32, bi * self.cfg.n_expert_used as i32);
+                ops::rad_moe_dn_nvfp4_sudot4(
                     s, l.ffn_down_exps.buf.ptr as *const u8, self.bsc.act_q.ptr,
                     self.bsc.exp_counts.ptr as *const i32, self.bsc.exp_offsets.ptr as *const i32,
                     self.bsc.tok_sorted.ptr as *const i32, self.bsc.slot_sorted.ptr as *const i32,
@@ -830,7 +830,7 @@ impl InklingEngine {
             }
             WeightType::Q4_0 => {
                 if b >= 48 {
-                    ops::ink_moe_dn_q4_0_wmma(
+                    ops::rad_moe_dn_q4_0_wmma(
                         s, l.ffn_down_exps.buf.ptr as *const u8, self.bsc.act_q.ptr,
                         self.bsc.exp_counts.ptr as *const i32, self.bsc.exp_offsets.ptr as *const i32,
                         self.bsc.tok_sorted.ptr as *const i32, self.bsc.slot_sorted.ptr as *const i32,
@@ -838,7 +838,7 @@ impl InklingEngine {
                         e, self.cfg.n_ff_exp as i32, self.cfg.n_expert_used as i32, bi,
                     );
                 } else if use_nozero {
-                    ops::ink_moe_dn_q4_0_sudot4_nozero(
+                    ops::rad_moe_dn_q4_0_sudot4_nozero(
                         s, l.ffn_down_exps.buf.ptr as *const u8, self.bsc.act_q.ptr,
                         self.bsc.exp_counts.ptr as *const i32, self.bsc.exp_offsets.ptr as *const i32,
                         self.bsc.tok_sorted.ptr as *const i32, self.bsc.slot_sorted.ptr as *const i32,
@@ -846,7 +846,7 @@ impl InklingEngine {
                         e, self.cfg.n_ff_exp as i32, self.cfg.n_expert_used as i32, bi,
                     );
                 } else {
-                    ops::ink_moe_dn_q4_0_sudot4(
+                    ops::rad_moe_dn_q4_0_sudot4(
                         s, l.ffn_down_exps.buf.ptr as *const u8, self.bsc.act_q.ptr,
                         self.bsc.exp_counts.ptr as *const i32, self.bsc.exp_offsets.ptr as *const i32,
                         self.bsc.tok_sorted.ptr as *const i32, self.bsc.slot_sorted.ptr as *const i32,
@@ -856,7 +856,7 @@ impl InklingEngine {
                 }
             }
             WeightType::Q8_0 => {
-                ops::ink_moe_dn_q8_0_batch(s, l.ffn_down_exps.buf.ptr as *const u8, dn_sc, moe_act, self.bsc.itop.ptr as *const i32, self.bsc.wtop.ptr as *const f32, moe_raw, e, self.cfg.n_ff_exp as i32, self.cfg.n_expert_used as i32, bi);
+                ops::rad_moe_dn_q8_0_batch(s, l.ffn_down_exps.buf.ptr as *const u8, dn_sc, moe_act, self.bsc.itop.ptr as *const i32, self.bsc.wtop.ptr as *const f32, moe_raw, e, self.cfg.n_ff_exp as i32, self.cfg.n_expert_used as i32, bi);
             }
             _ => unreachable!(),
         };
@@ -864,23 +864,23 @@ impl InklingEngine {
             let seq_eh_off = seq * self.cfg.n_embd * 3;
             if multi_k > 1 {
                 if use_nozero && l.ffn_down_exps.ty == WeightType::Q4_0 {
-                    ops::ink_shortconv_res_batch_snap_clear(s, moe_raw, l.ffn_post_conv.ptr as *const f32, (sl.ffn_post_hist.ptr as *mut f32).add(seq_eh_off), sl.ffn_post_snap.ptr as *mut f32, ffn_inp, std::ptr::null_mut(), cur, e, bi);
+                    ops::rad_shortconv_res_batch_snap_clear(s, moe_raw, l.ffn_post_conv.ptr as *const f32, (sl.ffn_post_hist.ptr as *mut f32).add(seq_eh_off), sl.ffn_post_snap.ptr as *mut f32, ffn_inp, std::ptr::null_mut(), cur, e, bi);
                 } else {
-                    ops::ink_shortconv_res_batch_snap(s, moe_raw, l.ffn_post_conv.ptr as *const f32, (sl.ffn_post_hist.ptr as *mut f32).add(seq_eh_off), sl.ffn_post_snap.ptr as *mut f32, ffn_inp, std::ptr::null_mut(), cur, e, bi);
+                    ops::rad_shortconv_res_batch_snap(s, moe_raw, l.ffn_post_conv.ptr as *const f32, (sl.ffn_post_hist.ptr as *mut f32).add(seq_eh_off), sl.ffn_post_snap.ptr as *mut f32, ffn_inp, std::ptr::null_mut(), cur, e, bi);
                 }
             } else {
-                ops::ink_shortconv_res_batch(s, moe_raw, l.ffn_post_conv.ptr as *const f32, (sl.ffn_post_hist.ptr as *mut f32).add(seq_eh_off), ffn_inp, std::ptr::null_mut(), cur, e, bi);
+                ops::rad_shortconv_res_batch(s, moe_raw, l.ffn_post_conv.ptr as *const f32, (sl.ffn_post_hist.ptr as *mut f32).add(seq_eh_off), ffn_inp, std::ptr::null_mut(), cur, e, bi);
             }
         } else if multi_k > 1 {
             if use_nozero && l.ffn_down_exps.ty == WeightType::Q4_0 {
-                ops::ink_shortconv_res_multi_snap_clear(s, moe_raw, l.ffn_post_conv.ptr as *const f32, sl.ffn_post_hist.ptr as *mut f32, sl.ffn_post_snap.ptr as *mut f32, ffn_inp, std::ptr::null_mut(), cur, self.bsc.d_seq_ids.ptr as *const i32, e, (b / multi_k) as i32, multi_k as i32);
+                ops::rad_shortconv_res_multi_snap_clear(s, moe_raw, l.ffn_post_conv.ptr as *const f32, sl.ffn_post_hist.ptr as *mut f32, sl.ffn_post_snap.ptr as *mut f32, ffn_inp, std::ptr::null_mut(), cur, self.bsc.d_seq_ids.ptr as *const i32, e, (b / multi_k) as i32, multi_k as i32);
             } else {
-                ops::ink_shortconv_res_multi_snap(s, moe_raw, l.ffn_post_conv.ptr as *const f32, sl.ffn_post_hist.ptr as *mut f32, sl.ffn_post_snap.ptr as *mut f32, ffn_inp, std::ptr::null_mut(), cur, self.bsc.d_seq_ids.ptr as *const i32, e, (b / multi_k) as i32, multi_k as i32);
+                ops::rad_shortconv_res_multi_snap(s, moe_raw, l.ffn_post_conv.ptr as *const f32, sl.ffn_post_hist.ptr as *mut f32, sl.ffn_post_snap.ptr as *mut f32, ffn_inp, std::ptr::null_mut(), cur, self.bsc.d_seq_ids.ptr as *const i32, e, (b / multi_k) as i32, multi_k as i32);
             }
         } else if use_nozero && l.ffn_down_exps.ty == WeightType::Q4_0 {
-            ops::ink_shortconv_res_multi_clear(s, moe_raw, l.ffn_post_conv.ptr as *const f32, sl.ffn_post_hist.ptr as *mut f32, ffn_inp, std::ptr::null_mut(), cur, self.bsc.d_seq_ids.ptr as *const i32, e, bi);
+            ops::rad_shortconv_res_multi_clear(s, moe_raw, l.ffn_post_conv.ptr as *const f32, sl.ffn_post_hist.ptr as *mut f32, ffn_inp, std::ptr::null_mut(), cur, self.bsc.d_seq_ids.ptr as *const i32, e, bi);
         } else {
-            ops::ink_shortconv_res_multi(s, moe_raw, l.ffn_post_conv.ptr as *const f32, sl.ffn_post_hist.ptr as *mut f32, ffn_inp, std::ptr::null_mut(), cur, self.bsc.d_seq_ids.ptr as *const i32, e, bi);
+            ops::rad_shortconv_res_multi(s, moe_raw, l.ffn_post_conv.ptr as *const f32, sl.ffn_post_hist.ptr as *mut f32, ffn_inp, std::ptr::null_mut(), cur, self.bsc.d_seq_ids.ptr as *const i32, e, bi);
         }
     }
 
@@ -970,7 +970,7 @@ impl InklingEngine {
         let bi = b as i32;
         let be = (b * self.cfg.n_embd) as i32;
         if (seq_opt.is_none() || multi_k > 1) && b <= 128 {
-            ops::ink_zero_f32(s, self.bsc.moe_raw.ptr as *mut f32, be);
+            ops::rad_zero_f32(s, self.bsc.moe_raw.ptr as *mut f32, be);
         }
         let cur = self.bsc.cur.ptr as *mut f32;
         let blocks = self.bsc.blocks.ptr as *mut f32;
@@ -981,7 +981,7 @@ impl InklingEngine {
         let feats = self.bsc.dspark_feats.ptr as *mut f32;
 
         if !skip_embed {
-            ops::ink_embed_q8_0_norm_batch(s, self.tok_embd.buf.ptr as *const u8, self.tok_norm.ptr as *const f32, self.bsc.d_toks.ptr as *const i32, cur, e, bi);
+            ops::rad_embed_q8_0_norm_batch(s, self.tok_embd.buf.ptr as *const u8, self.tok_norm.ptr as *const f32, self.bsc.d_toks.ptr as *const i32, cur, e, bi);
         }
 
         let mut n_blocks = 0usize;
@@ -989,10 +989,10 @@ impl InklingEngine {
         for il in 0..self.cfg.core_start {
             self.enqueue_layer_batch_ex(s, il, il, &mut n_blocks, None, b, seq_opt, multi_k, multi_seqs);
             visit += 1;
-            if visit == 5 { ops::ink_copy_f32(s, cur, feats, be); }
+            if visit == 5 { ops::rad_copy_f32(s, cur, feats, be); }
         }
         let prelude_n_blocks = n_blocks;
-        ops::ink_copy_f32(s, cur, prelude, be);
+        ops::rad_copy_f32(s, cur, prelude, be);
 
         for pass in 0..self.cfg.n_passes {
             let mut bank_len = 0usize;
@@ -1000,10 +1000,10 @@ impl InklingEngine {
                 let start_b = prelude_n_blocks + 1;
                 bank_len = n_blocks - start_b;
                 for bk in 0..bank_len {
-                    ops::ink_copy_f32(s, blocks.add((start_b + bk) * MAX_BATCH * self.cfg.n_embd), bank.add(bk * MAX_BATCH * self.cfg.n_embd), be);
+                    ops::rad_copy_f32(s, blocks.add((start_b + bk) * MAX_BATCH * self.cfg.n_embd), bank.add(bk * MAX_BATCH * self.cfg.n_embd), be);
                 }
-                ops::ink_copy_f32(s, cur, bank_out, be);
-                ops::ink_copy_f32(s, prelude, cur, be);
+                ops::rad_copy_f32(s, cur, bank_out, be);
+                ops::rad_copy_f32(s, prelude, cur, be);
                 n_blocks = prelude_n_blocks;
             }
             for ip in self.cfg.core_start..self.cfg.core_end {
@@ -1017,38 +1017,38 @@ impl InklingEngine {
                 } else {
                     let li = ip - self.cfg.core_start;
                     let ll = &self.loop_layers[li];
-                    ops::ink_mix_batch(s, bank, bank_len as i32, mb, bank_out, ll.msg_query.ptr as *const f32, std::ptr::null(), std::ptr::null(), std::ptr::null(), msgs, e, 4, bi, self.cfg.eps);
+                    ops::rad_mix_batch(s, bank, bank_len as i32, mb, bank_out, ll.msg_query.ptr as *const f32, std::ptr::null(), std::ptr::null(), std::ptr::null(), msgs, e, 4, bi, self.cfg.eps);
                     self.enqueue_layer_batch_ex(s, il, ip, &mut n_blocks, Some(li), b, seq_opt, multi_k, multi_seqs);
                 }
                 visit += 1;
-                if visit == 23 { ops::ink_copy_f32(s, cur, feats.add(MAX_BATCH * self.cfg.n_embd), be); }
-                else if visit == 41 { ops::ink_copy_f32(s, cur, feats.add(2 * MAX_BATCH * self.cfg.n_embd), be); }
+                if visit == 23 { ops::rad_copy_f32(s, cur, feats.add(MAX_BATCH * self.cfg.n_embd), be); }
+                else if visit == 41 { ops::rad_copy_f32(s, cur, feats.add(2 * MAX_BATCH * self.cfg.n_embd), be); }
             }
         }
         for il in self.cfg.core_end..self.cfg.n_phys {
             self.enqueue_layer_batch_ex(s, il, il, &mut n_blocks, None, b, seq_opt, multi_k, multi_seqs);
             visit += 1;
-            if visit == 48 { ops::ink_copy_f32(s, cur, feats.add(3 * MAX_BATCH * self.cfg.n_embd), be); }
+            if visit == 48 { ops::rad_copy_f32(s, cur, feats.add(3 * MAX_BATCH * self.cfg.n_embd), be); }
         }
 
         let onw = self.output_norm.ptr as *const f32;
-        ops::ink_mix_batch(s, blocks, n_blocks as i32, mb, cur, self.output_res_query.ptr as *const f32, onw, onw, onw, self.bsc.mixed.ptr as *mut f32, e, 1, bi, self.cfg.eps);
+        ops::rad_mix_batch(s, blocks, n_blocks as i32, mb, cur, self.output_res_query.ptr as *const f32, onw, onw, onw, self.bsc.mixed.ptr as *mut f32, e, 1, bi, self.cfg.eps);
         if all_logits {
-            ops::ink_quantize_q8_1(s, self.bsc.mixed.ptr as *const f32, self.bsc.xq.ptr, e, bi);
+            ops::rad_quantize_q8_1(s, self.bsc.mixed.ptr as *const f32, self.bsc.xq.ptr, e, bi);
             match self.output.ty {
-                WeightType::Q4_0 if b >= 12 => ops::ink_gemm_q4_0_wmma(s, self.output.buf.ptr as *const u8, self.bsc.xq.ptr, self.bsc.logits.ptr as *mut f32, self.cfg.vocab_padded as i32, e, bi),
-                WeightType::Q4_0 => ops::ink_gemm_q4_0_sudot4(s, self.output.buf.ptr as *const u8, self.bsc.xq.ptr, self.bsc.logits.ptr as *mut f32, self.cfg.vocab_padded as i32, e, bi),
-                _ => ops::ink_gemm_q8_0_sudot4(s, self.output.buf.ptr as *const u8, self.bsc.xq.ptr, self.bsc.logits.ptr as *mut f32, self.cfg.vocab_padded as i32, e, bi),
+                WeightType::Q4_0 if b >= 12 => ops::rad_gemm_q4_0_wmma(s, self.output.buf.ptr as *const u8, self.bsc.xq.ptr, self.bsc.logits.ptr as *mut f32, self.cfg.vocab_padded as i32, e, bi),
+                WeightType::Q4_0 => ops::rad_gemm_q4_0_sudot4(s, self.output.buf.ptr as *const u8, self.bsc.xq.ptr, self.bsc.logits.ptr as *mut f32, self.cfg.vocab_padded as i32, e, bi),
+                _ => ops::rad_gemm_q8_0_sudot4(s, self.output.buf.ptr as *const u8, self.bsc.xq.ptr, self.bsc.logits.ptr as *mut f32, self.cfg.vocab_padded as i32, e, bi),
             };
-            ops::ink_softcap_argmax_batch(s, self.bsc.logits.ptr as *mut f32, self.cfg.final_softcap, self.cfg.vocab_padded as i32, self.cfg.vocab_unpadded as i32, self.bsc.d_out_toks.ptr as *mut i32, bi);
+            ops::rad_softcap_argmax_batch(s, self.bsc.logits.ptr as *mut f32, self.cfg.final_softcap, self.cfg.vocab_padded as i32, self.cfg.vocab_unpadded as i32, self.bsc.d_out_toks.ptr as *mut i32, bi);
         } else {
             let last_x = (self.bsc.mixed.ptr as *const f32).add((b - 1) * self.cfg.n_embd);
-            ops::ink_quantize_q8_1(s, last_x, self.bsc.xq.ptr, e, 1);
+            ops::rad_quantize_q8_1(s, last_x, self.bsc.xq.ptr, e, 1);
             match self.output.ty {
-                WeightType::Q4_0 => ops::ink_gemm_q4_0_sudot4(s, self.output.buf.ptr as *const u8, self.bsc.xq.ptr, self.bsc.logits.ptr as *mut f32, self.cfg.vocab_padded as i32, e, 1),
-                _ => ops::ink_gemm_q8_0_sudot4(s, self.output.buf.ptr as *const u8, self.bsc.xq.ptr, self.bsc.logits.ptr as *mut f32, self.cfg.vocab_padded as i32, e, 1),
+                WeightType::Q4_0 => ops::rad_gemm_q4_0_sudot4(s, self.output.buf.ptr as *const u8, self.bsc.xq.ptr, self.bsc.logits.ptr as *mut f32, self.cfg.vocab_padded as i32, e, 1),
+                _ => ops::rad_gemm_q8_0_sudot4(s, self.output.buf.ptr as *const u8, self.bsc.xq.ptr, self.bsc.logits.ptr as *mut f32, self.cfg.vocab_padded as i32, e, 1),
             };
-            ops::ink_softcap_argmax(s, self.bsc.logits.ptr as *mut f32, self.cfg.final_softcap, self.cfg.vocab_unpadded as i32, self.bsc.d_out_toks.ptr as *mut i32);
+            ops::rad_softcap_argmax(s, self.bsc.logits.ptr as *mut f32, self.cfg.final_softcap, self.cfg.vocab_unpadded as i32, self.bsc.d_out_toks.ptr as *mut i32);
         }
     }
 
@@ -1079,7 +1079,7 @@ impl InklingEngine {
         if let Some(ref rq) = l.attn_res_query {
             let nq = if l.is_swa { 1 } else { 3 };
             if let Some(li) = loop_idx {
-                ops::ink_mix_batch(s, blocks, *n_blocks as i32, mb, cur, rq.ptr as *const f32, std::ptr::null(), std::ptr::null(), std::ptr::null(), mixed, e, nq, bi, self.cfg.eps);
+                ops::rad_mix_batch(s, blocks, *n_blocks as i32, mb, cur, rq.ptr as *const f32, std::ptr::null(), std::ptr::null(), std::ptr::null(), mixed, e, nq, bi, self.cfg.eps);
                 let ll = &self.loop_layers[li];
                 let rank = self.cfg.gate_rank as i32;
                 let ch = self.bsc.ctrl_h.ptr as *mut f32;
@@ -1096,7 +1096,7 @@ impl InklingEngine {
                         l.attn_v_inp_norm.as_ref().unwrap().ptr as *const f32,
                     )
                 };
-                ops::ink_loop_ctrl_3_norm_batch(
+                ops::rad_loop_ctrl_3_norm_batch(
                     s, s0, s1, s2, msgs,
                     ll.ctrl_down[0].ptr as *const f32, ll.ctrl_down[1].ptr as *const f32, ll.ctrl_down[2].ptr as *const f32,
                     ll.ctrl_gain[0].ptr as *const f32, ll.ctrl_gain[1].ptr as *const f32, ll.ctrl_gain[2].ptr as *const f32,
@@ -1106,10 +1106,10 @@ impl InklingEngine {
                 p0 = inp0; p1 = inp1; p2 = inp2;
             } else if l.is_swa {
                 let nw = l.attn_norm.as_ref().unwrap().ptr as *const f32;
-                ops::ink_mix_batch(s, blocks, *n_blocks as i32, mb, cur, rq.ptr as *const f32, nw, nw, nw, inp0, e, 1, bi, self.cfg.eps);
+                ops::rad_mix_batch(s, blocks, *n_blocks as i32, mb, cur, rq.ptr as *const f32, nw, nw, nw, inp0, e, 1, bi, self.cfg.eps);
                 p0 = inp0; p1 = inp0; p2 = inp0;
             } else {
-                ops::ink_mix_batch(
+                ops::rad_mix_batch(
                     s, blocks, *n_blocks as i32, mb, cur, rq.ptr as *const f32,
                     l.attn_q_inp_norm.as_ref().unwrap().ptr as *const f32,
                     l.attn_k_inp_norm.as_ref().unwrap().ptr as *const f32,
@@ -1122,7 +1122,7 @@ impl InklingEngine {
             }
         } else {
             let nw = l.attn_norm.as_ref().unwrap().ptr as *const f32;
-            ops::ink_rmsnorm_batch(s, cur, nw, inp0, e, bi, self.cfg.eps);
+            ops::rad_rmsnorm_batch(s, cur, nw, inp0, e, bi, self.cfg.eps);
             p0 = inp0; p1 = inp0; p2 = inp0;
         }
 
@@ -1150,13 +1150,13 @@ impl InklingEngine {
         let xq1 = (self.bsc.xq.ptr as *mut u8).add(xq_stride) as *mut core::ffi::c_void;
         let xq2 = (self.bsc.xq.ptr as *mut u8).add(2 * xq_stride) as *mut core::ffi::c_void;
         let (q1, q2) = if p0 == p1 && p0 == p2 {
-            ops::ink_quantize_q8_1(s, p0, xq0, e, bi);
+            ops::rad_quantize_q8_1(s, p0, xq0, e, bi);
             (xq0 as *const core::ffi::c_void, xq0 as *const core::ffi::c_void)
         } else {
-            ops::ink_quantize_q8_1_x3(s, p0, p1, p2, xq0, xq1, xq2, e, bi);
+            ops::rad_quantize_q8_1_x3(s, p0, p1, p2, xq0, xq1, xq2, e, bi);
             (xq1 as *const core::ffi::c_void, xq2 as *const core::ffi::c_void)
         };
-        ops::ink_qkvrg_gemm_sudot4(
+        ops::rad_qkvrg_gemm_sudot4(
             s,
             l.wq.buf.ptr as *const u8, l.wk.buf.ptr as *const u8, l.wv.buf.ptr as *const u8,
             l.wrel.buf.ptr as *const u8, l.wqkv_gate.buf.ptr as *const u8,
@@ -1188,7 +1188,7 @@ impl InklingEngine {
                 0i32,
             )
         };
-        ops::ink_kv_conv_qkvr_store_tree(
+        ops::rad_kv_conv_qkvr_store_tree(
             s, q, k_raw, v_raw, r,
             l.attn_k_conv.ptr as *const f32, l.attn_v_conv.ptr as *const f32,
             if l.is_swa { std::ptr::null() } else { k_dyn },
@@ -1203,7 +1203,7 @@ impl InklingEngine {
             self.cfg.n_head as i32, self.cfg.n_head_kv as i32, self.cfg.dh as i32, self.cfg.d_rel as i32,
             sl.max_ctx as i32, self.cfg.qk_clip, self.cfg.rel_clip, self.cfg.log_floor, self.cfg.log_alpha,
         );
-        ops::ink_attn_tree(
+        ops::rad_attn_tree(
             s, q, r, sinks, l.attn_rel_bias.ptr as *const f32,
             kc_ptr as *const core::ffi::c_void, vc_ptr as *const core::ffi::c_void,
             ks_ptr as *const u16, vs_ptr as *const u16,
@@ -1223,14 +1223,14 @@ impl InklingEngine {
         };
         let seq_eh_off = seq * self.cfg.n_embd * 3;
         if l.wo.ty == WeightType::Q4_0 && b <= 16 {
-            ops::ink_wo_conv_res_q4_tree(
+            ops::rad_wo_conv_res_q4_tree(
                 s, l.wo.buf.ptr as *const u8, self.bsc.xq.ptr, o_raw,
                 l.attn_post_conv.ptr as *const f32,
                 (sl.attn_post_hist.ptr as *const f32).add(seq_eh_off),
                 sl.attn_post_snap.ptr as *mut f32, cur, block_dst, ffn_inp, d_par, e, q_dim, bi,
             );
         } else if l.wo.ty == WeightType::Q8_0 && b <= 16 {
-            ops::ink_wo_conv_res_q8_tree(
+            ops::rad_wo_conv_res_q8_tree(
                 s, l.wo.buf.ptr as *const u8, self.bsc.xq.ptr, o_raw,
                 l.attn_post_conv.ptr as *const f32,
                 (sl.attn_post_hist.ptr as *const f32).add(seq_eh_off),
@@ -1238,10 +1238,10 @@ impl InklingEngine {
             );
         } else {
             match l.wo.ty {
-                WeightType::Q4_0 => ops::ink_gemm_q4_0_sudot4(s, l.wo.buf.ptr as *const u8, self.bsc.xq.ptr, o_raw, e, q_dim, bi),
-                _ => ops::ink_gemm_q8_0_sudot4(s, l.wo.buf.ptr as *const u8, self.bsc.xq.ptr, o_raw, e, q_dim, bi),
+                WeightType::Q4_0 => ops::rad_gemm_q4_0_sudot4(s, l.wo.buf.ptr as *const u8, self.bsc.xq.ptr, o_raw, e, q_dim, bi),
+                _ => ops::rad_gemm_q8_0_sudot4(s, l.wo.buf.ptr as *const u8, self.bsc.xq.ptr, o_raw, e, q_dim, bi),
             };
-            ops::ink_shortconv_res_tree(
+            ops::rad_shortconv_res_tree(
                 s, o_raw, l.attn_post_conv.ptr as *const f32,
                 (sl.attn_post_hist.ptr as *const f32).add(seq_eh_off),
                 sl.attn_post_snap.ptr as *mut f32, cur, block_dst, ffn_inp, d_par, e, bi,
@@ -1250,22 +1250,22 @@ impl InklingEngine {
 
         let ffn_normed = self.bsc.ffn_normed.ptr as *mut f32;
         if let Some(li) = loop_idx {
-            ops::ink_mix_batch(s, blocks, *n_blocks as i32, mb, ffn_inp, l.ffn_res_query.ptr as *const f32, std::ptr::null(), std::ptr::null(), std::ptr::null(), mixed, e, 1, bi, self.cfg.eps);
+            ops::rad_mix_batch(s, blocks, *n_blocks as i32, mb, ffn_inp, l.ffn_res_query.ptr as *const f32, std::ptr::null(), std::ptr::null(), std::ptr::null(), mixed, e, 1, bi, self.cfg.eps);
             let ll = &self.loop_layers[li];
             let rank = self.cfg.gate_rank as i32;
             let ch = self.bsc.ctrl_h.ptr as *mut f32;
-            ops::ink_loop_ctrl_1_norm_batch(
+            ops::rad_loop_ctrl_1_norm_batch(
                 s, mixed, msgs.add(3 * MAX_BATCH * self.cfg.n_embd),
                 ll.ctrl_down[3].ptr as *const f32, ll.ctrl_gain[3].ptr as *const f32, ll.ctrl_forget[3].ptr as *const f32,
                 l.ffn_norm.ptr as *const f32, ch, ffn_normed, e, rank, mb, bi, self.cfg.eps,
             );
         } else {
             let fnw = l.ffn_norm.ptr as *const f32;
-            ops::ink_mix_batch(s, blocks, *n_blocks as i32, mb, ffn_inp, l.ffn_res_query.ptr as *const f32, fnw, fnw, fnw, ffn_normed, e, 1, bi, self.cfg.eps);
+            ops::rad_mix_batch(s, blocks, *n_blocks as i32, mb, ffn_inp, l.ffn_res_query.ptr as *const f32, fnw, fnw, fnw, ffn_normed, e, 1, bi, self.cfg.eps);
         }
 
         let router_logits = self.bsc.router_logits.ptr as *mut f32;
-        ops::ink_gemm_f32(s, l.ffn_gate_inp.buf.ptr as *const f32, ffn_normed, router_logits, self.cfg.n_expert as i32, e, bi);
+        ops::rad_gemm_f32(s, l.ffn_gate_inp.buf.ptr as *const f32, ffn_normed, router_logits, self.cfg.n_expert as i32, e, bi);
         let bias_ptr = l.ffn_exp_probs_b.as_ref().map(|b| b.ptr as *const f32).unwrap_or(std::ptr::null());
         let gu_sc = l.ffn_gate_up_scale.as_ref().map(|b| b.ptr as *const f32).unwrap_or(std::ptr::null());
         let dn_sc = l.ffn_down_scale.as_ref().map(|b| b.ptr as *const f32).unwrap_or(std::ptr::null());
@@ -1273,14 +1273,14 @@ impl InklingEngine {
         let moe_raw = self.bsc.moe_raw.ptr as *mut f32;
 
         if l.ffn_gate_up_exps.ty == WeightType::Q4_0 && self.cfg.n_expert == 128 && self.cfg.n_expert_used == 8 {
-            ops::ink_moe_router_groups_and_q8(
+            ops::rad_moe_router_groups_and_q8(
                 s, router_logits, bias_ptr, dn_sc,
                 self.bsc.exp_counts.ptr as *mut i32, self.bsc.exp_offsets.ptr as *mut i32,
                 self.bsc.tok_sorted.ptr as *mut i32, self.bsc.slot_sorted.ptr as *mut i32,
                 self.bsc.wt_sorted.ptr as *mut f32, ffn_normed, self.bsc.xq.ptr,
                 self.cfg.route_scale, e, bi,
             );
-            ops::ink_moe_gu_q4_0_sudot4_to_q8(
+            ops::rad_moe_gu_q4_0_sudot4_to_q8(
                 s, l.ffn_gate_up_exps.buf.ptr as *const u8, gu_sc, self.bsc.xq.ptr,
                 self.bsc.exp_counts.ptr as *const i32, self.bsc.exp_offsets.ptr as *const i32,
                 self.bsc.tok_sorted.ptr as *const i32, self.bsc.slot_sorted.ptr as *const i32,
@@ -1288,22 +1288,22 @@ impl InklingEngine {
                 self.cfg.situ_beta, self.cfg.situ_lb, bi,
             );
         } else {
-            ops::ink_moe_router_batch(s, router_logits, bias_ptr, self.bsc.wtop.ptr as *mut f32, self.bsc.itop.ptr as *mut i32, self.cfg.n_expert as i32, self.cfg.n_expert_used as i32, self.cfg.route_scale, bi);
+            ops::rad_moe_router_batch(s, router_logits, bias_ptr, self.bsc.wtop.ptr as *mut f32, self.bsc.itop.ptr as *mut i32, self.cfg.n_expert as i32, self.cfg.n_expert_used as i32, self.cfg.route_scale, bi);
             match l.ffn_gate_up_exps.ty {
                 WeightType::Nvfp4 => {
-                    ops::ink_quantize_q8_1(s, ffn_normed, self.bsc.xq.ptr, e, bi);
-                    ops::ink_moe_build_groups(s, self.bsc.itop.ptr as *const i32, self.bsc.wtop.ptr as *const f32, dn_sc, self.bsc.exp_counts.ptr as *mut i32, self.bsc.exp_offsets.ptr as *mut i32, self.bsc.tok_sorted.ptr as *mut i32, self.bsc.slot_sorted.ptr as *mut i32, self.bsc.wt_sorted.ptr as *mut f32, self.cfg.n_expert_used as i32, bi);
-                    ops::ink_moe_gu_nvfp4_sudot4(s, l.ffn_gate_up_exps.buf.ptr as *const u8, gu_sc, self.bsc.xq.ptr, self.bsc.exp_counts.ptr as *const i32, self.bsc.exp_offsets.ptr as *const i32, self.bsc.tok_sorted.ptr as *const i32, self.bsc.slot_sorted.ptr as *const i32, moe_act, self.cfg.n_ff_exp as i32, e, self.cfg.n_expert_used as i32, self.cfg.situ_beta, self.cfg.situ_lb);
+                    ops::rad_quantize_q8_1(s, ffn_normed, self.bsc.xq.ptr, e, bi);
+                    ops::rad_moe_build_groups(s, self.bsc.itop.ptr as *const i32, self.bsc.wtop.ptr as *const f32, dn_sc, self.bsc.exp_counts.ptr as *mut i32, self.bsc.exp_offsets.ptr as *mut i32, self.bsc.tok_sorted.ptr as *mut i32, self.bsc.slot_sorted.ptr as *mut i32, self.bsc.wt_sorted.ptr as *mut f32, self.cfg.n_expert_used as i32, bi);
+                    ops::rad_moe_gu_nvfp4_sudot4(s, l.ffn_gate_up_exps.buf.ptr as *const u8, gu_sc, self.bsc.xq.ptr, self.bsc.exp_counts.ptr as *const i32, self.bsc.exp_offsets.ptr as *const i32, self.bsc.tok_sorted.ptr as *const i32, self.bsc.slot_sorted.ptr as *const i32, moe_act, self.cfg.n_ff_exp as i32, e, self.cfg.n_expert_used as i32, self.cfg.situ_beta, self.cfg.situ_lb);
                 }
                 WeightType::Q8_0 => {
-                    ops::ink_moe_gu_q8_0_batch(s, l.ffn_gate_up_exps.buf.ptr as *const u8, gu_sc, ffn_normed, self.bsc.itop.ptr as *const i32, moe_act, self.cfg.n_ff_exp as i32, e, self.cfg.n_expert_used as i32, self.cfg.situ_beta, self.cfg.situ_lb, bi);
+                    ops::rad_moe_gu_q8_0_batch(s, l.ffn_gate_up_exps.buf.ptr as *const u8, gu_sc, ffn_normed, self.bsc.itop.ptr as *const i32, moe_act, self.cfg.n_ff_exp as i32, e, self.cfg.n_expert_used as i32, self.cfg.situ_beta, self.cfg.situ_lb, bi);
                 }
                 _ => unreachable!(),
             }
         }
         match l.ffn_down_exps.ty {
             WeightType::Q4_0 => {
-                ops::ink_moe_dn_conv_res_q4_tree(
+                ops::rad_moe_dn_conv_res_q4_tree(
                     s, l.ffn_down_exps.buf.ptr as *const u8, self.bsc.act_q.ptr,
                     self.bsc.exp_counts.ptr as *const i32, self.bsc.exp_offsets.ptr as *const i32,
                     self.bsc.tok_sorted.ptr as *const i32, self.bsc.slot_sorted.ptr as *const i32,
@@ -1315,17 +1315,17 @@ impl InklingEngine {
                 );
             }
             WeightType::Nvfp4 => {
-                ops::ink_quantize_q8_1(s, moe_act, self.bsc.act_q.ptr, self.cfg.n_ff_exp as i32, bi * self.cfg.n_expert_used as i32);
-                ops::ink_moe_dn_nvfp4_sudot4(s, l.ffn_down_exps.buf.ptr as *const u8, self.bsc.act_q.ptr, self.bsc.exp_counts.ptr as *const i32, self.bsc.exp_offsets.ptr as *const i32, self.bsc.tok_sorted.ptr as *const i32, self.bsc.slot_sorted.ptr as *const i32, self.bsc.wt_sorted.ptr as *const f32, moe_raw, e, self.cfg.n_ff_exp as i32, self.cfg.n_expert_used as i32, bi);
-                ops::ink_shortconv_res_tree(
+                ops::rad_quantize_q8_1(s, moe_act, self.bsc.act_q.ptr, self.cfg.n_ff_exp as i32, bi * self.cfg.n_expert_used as i32);
+                ops::rad_moe_dn_nvfp4_sudot4(s, l.ffn_down_exps.buf.ptr as *const u8, self.bsc.act_q.ptr, self.bsc.exp_counts.ptr as *const i32, self.bsc.exp_offsets.ptr as *const i32, self.bsc.tok_sorted.ptr as *const i32, self.bsc.slot_sorted.ptr as *const i32, self.bsc.wt_sorted.ptr as *const f32, moe_raw, e, self.cfg.n_ff_exp as i32, self.cfg.n_expert_used as i32, bi);
+                ops::rad_shortconv_res_tree(
                     s, moe_raw, l.ffn_post_conv.ptr as *const f32,
                     (sl.ffn_post_hist.ptr as *const f32).add(seq_eh_off),
                     sl.ffn_post_snap.ptr as *mut f32, ffn_inp, std::ptr::null_mut(), cur, d_par, e, bi,
                 );
             }
             WeightType::Q8_0 => {
-                ops::ink_moe_dn_q8_0_batch(s, l.ffn_down_exps.buf.ptr as *const u8, dn_sc, moe_act, self.bsc.itop.ptr as *const i32, self.bsc.wtop.ptr as *const f32, moe_raw, e, self.cfg.n_ff_exp as i32, self.cfg.n_expert_used as i32, bi);
-                ops::ink_shortconv_res_tree(
+                ops::rad_moe_dn_q8_0_batch(s, l.ffn_down_exps.buf.ptr as *const u8, dn_sc, moe_act, self.bsc.itop.ptr as *const i32, self.bsc.wtop.ptr as *const f32, moe_raw, e, self.cfg.n_ff_exp as i32, self.cfg.n_expert_used as i32, bi);
+                ops::rad_shortconv_res_tree(
                     s, moe_raw, l.ffn_post_conv.ptr as *const f32,
                     (sl.ffn_post_hist.ptr as *const f32).add(seq_eh_off),
                     sl.ffn_post_snap.ptr as *mut f32, ffn_inp, std::ptr::null_mut(), cur, d_par, e, bi,
@@ -1349,17 +1349,17 @@ impl InklingEngine {
         let msgs = self.bsc.msgs.ptr as *mut f32;
         let feats = self.bsc.dspark_feats.ptr as *mut f32;
 
-        ops::ink_embed_q8_0_norm_batch(s, self.tok_embd.buf.ptr as *const u8, self.tok_norm.ptr as *const f32, self.bsc.d_toks.ptr as *const i32, cur, e, bi);
+        ops::rad_embed_q8_0_norm_batch(s, self.tok_embd.buf.ptr as *const u8, self.tok_norm.ptr as *const f32, self.bsc.d_toks.ptr as *const i32, cur, e, bi);
 
         let mut n_blocks = 0usize;
         let mut visit = 0usize;
         for il in 0..self.cfg.core_start {
             self.enqueue_layer_tree(s, il, il, &mut n_blocks, None, b, seq);
             visit += 1;
-            if visit == 5 { ops::ink_copy_f32(s, cur, feats, be); }
+            if visit == 5 { ops::rad_copy_f32(s, cur, feats, be); }
         }
         let prelude_n_blocks = n_blocks;
-        ops::ink_copy_f32(s, cur, prelude, be);
+        ops::rad_copy_f32(s, cur, prelude, be);
 
         for pass in 0..self.cfg.n_passes {
             let mut bank_len = 0usize;
@@ -1367,10 +1367,10 @@ impl InklingEngine {
                 let start_b = prelude_n_blocks + 1;
                 bank_len = n_blocks - start_b;
                 for bk in 0..bank_len {
-                    ops::ink_copy_f32(s, blocks.add((start_b + bk) * MAX_BATCH * self.cfg.n_embd), bank.add(bk * MAX_BATCH * self.cfg.n_embd), be);
+                    ops::rad_copy_f32(s, blocks.add((start_b + bk) * MAX_BATCH * self.cfg.n_embd), bank.add(bk * MAX_BATCH * self.cfg.n_embd), be);
                 }
-                ops::ink_copy_f32(s, cur, bank_out, be);
-                ops::ink_copy_f32(s, prelude, cur, be);
+                ops::rad_copy_f32(s, cur, bank_out, be);
+                ops::rad_copy_f32(s, prelude, cur, be);
                 n_blocks = prelude_n_blocks;
             }
             for ip in self.cfg.core_start..self.cfg.core_end {
@@ -1384,28 +1384,28 @@ impl InklingEngine {
                 } else {
                     let li = ip - self.cfg.core_start;
                     let ll = &self.loop_layers[li];
-                    ops::ink_mix_batch(s, bank, bank_len as i32, mb, bank_out, ll.msg_query.ptr as *const f32, std::ptr::null(), std::ptr::null(), std::ptr::null(), msgs, e, 4, bi, self.cfg.eps);
+                    ops::rad_mix_batch(s, bank, bank_len as i32, mb, bank_out, ll.msg_query.ptr as *const f32, std::ptr::null(), std::ptr::null(), std::ptr::null(), msgs, e, 4, bi, self.cfg.eps);
                     self.enqueue_layer_tree(s, il, ip, &mut n_blocks, Some(li), b, seq);
                 }
                 visit += 1;
-                if visit == 23 { ops::ink_copy_f32(s, cur, feats.add(MAX_BATCH * self.cfg.n_embd), be); }
-                else if visit == 41 { ops::ink_copy_f32(s, cur, feats.add(2 * MAX_BATCH * self.cfg.n_embd), be); }
+                if visit == 23 { ops::rad_copy_f32(s, cur, feats.add(MAX_BATCH * self.cfg.n_embd), be); }
+                else if visit == 41 { ops::rad_copy_f32(s, cur, feats.add(2 * MAX_BATCH * self.cfg.n_embd), be); }
             }
         }
         for il in self.cfg.core_end..self.cfg.n_phys {
             self.enqueue_layer_tree(s, il, il, &mut n_blocks, None, b, seq);
             visit += 1;
-            if visit == 48 { ops::ink_copy_f32(s, cur, feats.add(3 * MAX_BATCH * self.cfg.n_embd), be); }
+            if visit == 48 { ops::rad_copy_f32(s, cur, feats.add(3 * MAX_BATCH * self.cfg.n_embd), be); }
         }
 
         let onw = self.output_norm.ptr as *const f32;
-        ops::ink_mix_batch(s, blocks, n_blocks as i32, mb, cur, self.output_res_query.ptr as *const f32, onw, onw, onw, self.bsc.mixed.ptr as *mut f32, e, 1, bi, self.cfg.eps);
-        ops::ink_quantize_q8_1(s, self.bsc.mixed.ptr as *const f32, self.bsc.xq.ptr, e, bi);
+        ops::rad_mix_batch(s, blocks, n_blocks as i32, mb, cur, self.output_res_query.ptr as *const f32, onw, onw, onw, self.bsc.mixed.ptr as *mut f32, e, 1, bi, self.cfg.eps);
+        ops::rad_quantize_q8_1(s, self.bsc.mixed.ptr as *const f32, self.bsc.xq.ptr, e, bi);
         match self.output.ty {
-            WeightType::Q4_0 => ops::ink_gemm_q4_0_sudot4(s, self.output.buf.ptr as *const u8, self.bsc.xq.ptr, self.bsc.logits.ptr as *mut f32, self.cfg.vocab_padded as i32, e, bi),
-            _ => ops::ink_gemm_q8_0_sudot4(s, self.output.buf.ptr as *const u8, self.bsc.xq.ptr, self.bsc.logits.ptr as *mut f32, self.cfg.vocab_padded as i32, e, bi),
+            WeightType::Q4_0 => ops::rad_gemm_q4_0_sudot4(s, self.output.buf.ptr as *const u8, self.bsc.xq.ptr, self.bsc.logits.ptr as *mut f32, self.cfg.vocab_padded as i32, e, bi),
+            _ => ops::rad_gemm_q8_0_sudot4(s, self.output.buf.ptr as *const u8, self.bsc.xq.ptr, self.bsc.logits.ptr as *mut f32, self.cfg.vocab_padded as i32, e, bi),
         };
-        ops::ink_softcap_argmax_batch(s, self.bsc.logits.ptr as *mut f32, self.cfg.final_softcap, self.cfg.vocab_padded as i32, self.cfg.vocab_unpadded as i32, self.bsc.d_out_toks.ptr as *mut i32, bi);
+        ops::rad_softcap_argmax_batch(s, self.bsc.logits.ptr as *mut f32, self.cfg.final_softcap, self.cfg.vocab_padded as i32, self.cfg.vocab_unpadded as i32, self.bsc.d_out_toks.ptr as *mut i32, bi);
     }
 
     #[cfg(target_os = "macos")]
@@ -1470,7 +1470,7 @@ impl InklingEngine {
         let kv_n = (self.cfg.n_head_kv * self.cfg.dh * 3) as i32;
         let e_n = (self.cfg.n_embd * 3) as i32;
         unsafe {
-            ops::ink_rewind_single_all_slots(
+            ops::rad_rewind_single_all_slots(
                 stream,
                 self.d_rewind_ptrs.ptr as *const u64,
                 seq as i32,
@@ -1489,7 +1489,7 @@ impl InklingEngine {
                 let seq_sc_off = seq * self.cfg.n_head_kv * sl.max_ctx;
                 unsafe {
                     if let (Some(ref ks), Some(ref vs)) = (&sl.k_scale, &sl.v_scale) {
-                        ops::ink_tree_compact_kv_slot(
+                        ops::rad_tree_compact_kv_slot(
                             stream,
                             (sl.k_cache.ptr as *mut u8).add(seq_kv_off) as *mut core::ffi::c_void,
                             (sl.v_cache.ptr as *mut u8).add(seq_kv_off) as *mut core::ffi::c_void,
@@ -1500,7 +1500,7 @@ impl InklingEngine {
                             if sl.is_swa { 1 } else { 0 }, 1, n_acc as i32,
                         );
                     } else {
-                        ops::ink_tree_compact_kv_slot(
+                        ops::rad_tree_compact_kv_slot(
                             stream,
                             (sl.k_cache.ptr as *mut u16).add(seq_kv_off) as *mut core::ffi::c_void,
                             (sl.v_cache.ptr as *mut u16).add(seq_kv_off) as *mut core::ffi::c_void,

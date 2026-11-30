@@ -189,6 +189,60 @@ impl WeightSource {
                 let prefix = weight_name.strip_suffix(".weight").unwrap_or(weight_name);
                 let scales_key = format!("{prefix}.scales");
                 let biases_key = format!("{prefix}.biases");
+                let fp8_scale_key = if st.has_tensor(&format!("{prefix}.weight_scale_inv")) {
+                    Some(format!("{prefix}.weight_scale_inv"))
+                } else if st.has_tensor(&format!("{prefix}.scale_inv")) {
+                    Some(format!("{prefix}.scale_inv"))
+                } else {
+                    None
+                };
+                if t.dtype == "F8_E4M3" {
+                    if let Some(sk) = fp8_scale_key {
+                        let (st_sc, sc_b) = st.tensor_bytes(&sk)?;
+                        let sc = dequant::decode_st_to_f32(&st_sc.dtype, sc_b);
+                        let n_out = t.shape[0];
+                        let n_in = t.shape[1];
+                        let sr = if st_sc.shape.len() >= 2 && st_sc.shape[0] > 0 { st_sc.shape[0] } else { 1 };
+                        let sc_c = if st_sc.shape.len() >= 2 && st_sc.shape[1] > 0 { st_sc.shape[1] } else { 1 };
+                        let blk_r = (n_out + sr - 1) / sr;
+                        let blk_c = (n_in + sc_c - 1) / sc_c;
+                        let vals = dequant::dequant_fp8_block_to_f32(bytes, &sc, n_out, n_in, blk_r, blk_c);
+                        if target_fmt == LinearFormat::F32 || (n_in % 32) != 0 {
+                            return Ok(GpuLinear { w: upload_f32(&vals)?, bias, fmt: LinearFormat::F32, n_out, n_in });
+                        }
+                        let q8 = dequant::quantize_f32_rows_to_q(&vals, false);
+                        if target_fmt == LinearFormat::Q4_0 {
+                            return Ok(GpuLinear { w: convert_q8_host_to_gpu_q4(&q8, n_out, n_in)?, bias, fmt: LinearFormat::Q4_0, n_out, n_in });
+                        }
+                        return Ok(GpuLinear { w: upload_bytes(&q8)?, bias, fmt: LinearFormat::Q8_0, n_out, n_in });
+                    }
+                }
+                let nv_s1 = format!("{prefix}.weight_scale");
+                let nv_s2 = format!("{prefix}.weight_scale_2");
+                if t.dtype == "U8" && st.has_tensor(&nv_s1) && st.has_tensor(&nv_s2) {
+                    let (_, s1_b) = st.tensor_bytes(&nv_s1)?;
+                    let (s2_t, s2_b) = st.tensor_bytes(&nv_s2)?;
+                    let s2 = dequant::decode_st_to_f32(&s2_t.dtype, s2_b).first().copied().unwrap_or(1.0);
+                    let n_out = t.shape[0];
+                    let n_in = t.shape[1] * 2;
+                    let vals = dequant::dequant_nvfp4_st_to_f32(bytes, s1_b, s2, n_out, n_in);
+                    let q8 = dequant::quantize_f32_rows_to_q(&vals, false);
+                    if target_fmt == LinearFormat::Q4_0 {
+                        return Ok(GpuLinear { w: convert_q8_host_to_gpu_q4(&q8, n_out, n_in)?, bias, fmt: LinearFormat::Q4_0, n_out, n_in });
+                    }
+                    return Ok(GpuLinear { w: upload_bytes(&q8)?, bias, fmt: LinearFormat::Q8_0, n_out, n_in });
+                }
+                if t.dtype == "U8" && st.has_tensor(&scales_key) && !st.has_tensor(&biases_key) {
+                    let (_, sc_b) = st.tensor_bytes(&scales_key)?;
+                    let n_out = t.shape[0];
+                    let n_in = t.shape[1] * 2;
+                    let vals = dequant::dequant_mxfp4_st_to_f32(bytes, sc_b, n_out, n_in);
+                    let q8 = dequant::quantize_f32_rows_to_q(&vals, false);
+                    if target_fmt == LinearFormat::Q4_0 {
+                        return Ok(GpuLinear { w: convert_q8_host_to_gpu_q4(&q8, n_out, n_in)?, bias, fmt: LinearFormat::Q4_0, n_out, n_in });
+                    }
+                    return Ok(GpuLinear { w: upload_bytes(&q8)?, bias, fmt: LinearFormat::Q8_0, n_out, n_in });
+                }
                 if t.dtype == "U32" && st.has_tensor(&scales_key) && st.has_tensor(&biases_key) {
                     let (st_sc, sc_b) = st.tensor_bytes(&scales_key)?;
                     let (st_bi, bi_b) = st.tensor_bytes(&biases_key)?;
@@ -297,6 +351,36 @@ impl WeightSource {
         }
         Ok(GpuLinear { w: upload_bytes(&q8)?, bias: None, fmt: LinearFormat::Q8_0, n_out, n_in })
     }
+
+    pub fn load_gguf_experts_3d(&self, weight_name: &str, target_fmt: LinearFormat) -> Result<Vec<GpuLinear>> {
+        match self {
+            Self::Gguf(g, _) => {
+                let t = g.tensors.get(weight_name).ok_or_else(|| anyhow!("missing gguf tensor {weight_name}"))?;
+                let bytes = g.tensor_bytes(weight_name).ok_or_else(|| anyhow!("missing gguf bytes {weight_name}"))?;
+                if t.n_dims < 3 {
+                    anyhow::bail!("expected 3D expert tensor for {weight_name}, got {}D", t.n_dims);
+                }
+                let n_in = t.dims[0] as usize;
+                let n_out = t.dims[1] as usize;
+                let n_exp = t.dims[2] as usize;
+                let (blk_e, blk_b) = rad_gguf::ggml_type_block(t.ggml_type);
+                let exp_bytes = (n_in * n_out / blk_e as usize) * blk_b as usize;
+                let mut out = Vec::with_capacity(n_exp);
+                for e in 0..n_exp {
+                    let slice = &bytes[e * exp_bytes..(e + 1) * exp_bytes];
+                    let q8 = dequant::convert_gguf_to_q8_0(t.ggml_type, slice);
+                    let (fmt, w) = if target_fmt == LinearFormat::Q4_0 && (n_in % 32) == 0 {
+                        (LinearFormat::Q4_0, convert_q8_host_to_gpu_q4(&q8, n_out, n_in)?)
+                    } else {
+                        (LinearFormat::Q8_0, upload_bytes(&q8)?)
+                    };
+                    out.push(GpuLinear { w, bias: None, fmt, n_out, n_in });
+                }
+                Ok(out)
+            }
+            Self::Safetensors { .. } => anyhow::bail!("load_gguf_experts_3d requires gguf"),
+        }
+    }
 }
 
 pub fn q4_soa_row_bytes(nblk: usize) -> usize {
@@ -321,7 +405,7 @@ pub fn convert_q8_host_to_gpu_q4(q8_bytes: &[u8], n_out: usize, n_in: usize) -> 
     let dst_bytes = n_out * q4_soa_row_bytes(nblk);
     let dst = dev_alloc(dst_bytes.max(16))?;
     unsafe {
-        let rc = crate::ops::ink_q8_0_to_q4_0(
+        let rc = crate::ops::rad_q8_0_to_q4_0(
             std::ptr::null_mut(),
             src_dev.ptr as *const u8,
             dst.ptr as *mut u8,
@@ -329,7 +413,7 @@ pub fn convert_q8_host_to_gpu_q4(q8_bytes: &[u8], n_out: usize, n_in: usize) -> 
             nblk as i32,
         );
         if rc != 0 {
-            anyhow::bail!("ink_q8_0_to_q4_0 failed rc={rc}");
+            anyhow::bail!("rad_q8_0_to_q4_0 failed rc={rc}");
         }
         rad_hip::hipStreamSynchronize(std::ptr::null_mut());
     }
@@ -342,7 +426,7 @@ pub fn convert_bf16_host_to_gpu_q4(bf16_bytes: &[u8], n_out: usize, n_in: usize)
     let dst_bytes = n_out * q4_soa_row_bytes(nblk);
     let dst = dev_alloc(dst_bytes.max(16))?;
     unsafe {
-        let rc = crate::ops::ink_bf16_to_q4_0(
+        let rc = crate::ops::rad_bf16_to_q4_0(
             std::ptr::null_mut(),
             src_dev.ptr as *const u16,
             dst.ptr as *mut u8,
@@ -350,7 +434,7 @@ pub fn convert_bf16_host_to_gpu_q4(bf16_bytes: &[u8], n_out: usize, n_in: usize)
             nblk as i32,
         );
         if rc != 0 {
-            anyhow::bail!("ink_bf16_to_q4_0 failed rc={rc}");
+            anyhow::bail!("rad_bf16_to_q4_0 failed rc={rc}");
         }
         rad_hip::hipStreamSynchronize(std::ptr::null_mut());
     }

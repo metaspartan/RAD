@@ -6,6 +6,24 @@ use crate::arch::ops_ext;
 use crate::ops;
 use crate::weights::{dev_alloc, dev_copy_from, dev_copy_to_host, GpuLinear, LinearFormat, WeightSource};
 
+struct DenseMlp {
+    w_gate: GpuLinear,
+    w_up: GpuLinear,
+    w_down: GpuLinear,
+}
+
+struct MoeFfn {
+    router: GpuLinear,
+    router_bias: Option<Vec<f32>>,
+    experts: Vec<DenseMlp>,
+    shared: Option<DenseMlp>,
+}
+
+enum StdFfn {
+    Dense(DenseMlp),
+    Moe(MoeFfn),
+}
+
 struct StdLayer {
     attn_norm: DevBuf,
     wq: GpuLinear,
@@ -14,10 +32,10 @@ struct StdLayer {
     wo: GpuLinear,
     q_norm: Option<DevBuf>,
     k_norm: Option<DevBuf>,
+    post_attn_norm: Option<DevBuf>,
     ffn_norm: DevBuf,
-    w_gate: GpuLinear,
-    w_up: GpuLinear,
-    w_down: GpuLinear,
+    post_ffn_norm: Option<DevBuf>,
+    ffn: StdFfn,
 }
 
 struct StdKvLayer {
@@ -42,6 +60,8 @@ pub struct StandardLlm {
     v_buf: DevBuf,
     attn_out: DevBuf,
     proj_out: DevBuf,
+    moe_accum: DevBuf,
+    router_logits: DevBuf,
     gate_buf: DevBuf,
     up_buf: DevBuf,
     act_buf: DevBuf,
@@ -57,6 +77,104 @@ pub struct StandardLlm {
 }
 
 unsafe impl Send for StandardLlm {}
+
+fn load_moe_ffn(
+    src: &WeightSource,
+    cfg: &LlmConfig,
+    li: usize,
+    is_gguf: bool,
+    lin_fmt: LinearFormat,
+) -> Result<MoeFfn> {
+    let lp = &cfg.layer_prefix;
+    if is_gguf {
+        let p = format!("blk.{li}");
+        let router = src.load_linear_gpu(&format!("{p}.ffn_gate_inp.weight"), None, LinearFormat::F32)?;
+        let router_bias = if src.has_tensor(&format!("{p}.exp_probs_b.bias")) {
+            Some(src.load_f32(&format!("{p}.exp_probs_b.bias"))?)
+        } else {
+            None
+        };
+        let gates = src.load_gguf_experts_3d(&format!("{p}.ffn_gate_exps.weight"), lin_fmt)?;
+        let ups = src.load_gguf_experts_3d(&format!("{p}.ffn_up_exps.weight"), lin_fmt)?;
+        let downs = src.load_gguf_experts_3d(&format!("{p}.ffn_down_exps.weight"), lin_fmt)?;
+        let experts = gates
+            .into_iter()
+            .zip(ups)
+            .zip(downs)
+            .map(|((w_gate, w_up), w_down)| DenseMlp { w_gate, w_up, w_down })
+            .collect();
+        let shared = if src.has_tensor(&format!("{p}.ffn_gate_shexp.weight")) {
+            Some(DenseMlp {
+                w_gate: src.load_linear_gpu(&format!("{p}.ffn_gate_shexp.weight"), None, lin_fmt)?,
+                w_up: src.load_linear_gpu(&format!("{p}.ffn_up_shexp.weight"), None, lin_fmt)?,
+                w_down: src.load_linear_gpu(&format!("{p}.ffn_down_shexp.weight"), None, lin_fmt)?,
+            })
+        } else {
+            None
+        };
+        Ok(MoeFfn { router, router_bias, experts, shared })
+    } else {
+        let p = format!("{lp}{li}");
+        let moe_p = if src.has_tensor(&format!("{p}.block_sparse_moe.gate.weight")) {
+            format!("{p}.block_sparse_moe")
+        } else if src.has_tensor(&format!("{p}.feed_forward.router.weight")) {
+            format!("{p}.feed_forward")
+        } else {
+            format!("{p}.mlp")
+        };
+        let router = src.load_linear_first_of(
+            &[
+                &format!("{moe_p}.gate.weight"),
+                &format!("{moe_p}.router.weight"),
+            ],
+            &[&format!("{moe_p}.gate.bias")],
+            LinearFormat::F32,
+        )?;
+        let router_bias = src
+            .first_existing(&[
+                &format!("{moe_p}.gate.e_score_correction_bias"),
+                &format!("{moe_p}.router.e_score_correction_bias"),
+            ])
+            .and_then(|n| src.load_f32(n).ok());
+        let mut experts = Vec::with_capacity(cfg.n_expert);
+        for e in 0..cfg.n_expert {
+            let ep = format!("{moe_p}.experts.{e}");
+            let w_gate = src.load_linear_first_of(
+                &[&format!("{ep}.gate_proj.weight"), &format!("{ep}.w1.weight")],
+                &[],
+                lin_fmt,
+            )?;
+            let w_up = src.load_linear_first_of(
+                &[&format!("{ep}.up_proj.weight"), &format!("{ep}.w3.weight")],
+                &[],
+                lin_fmt,
+            )?;
+            let w_down = src.load_linear_first_of(
+                &[&format!("{ep}.down_proj.weight"), &format!("{ep}.w2.weight")],
+                &[],
+                lin_fmt,
+            )?;
+            experts.push(DenseMlp { w_gate, w_up, w_down });
+        }
+        let sh_p = if src.has_tensor(&format!("{moe_p}.shared_expert.gate_proj.weight")) {
+            Some(format!("{moe_p}.shared_expert"))
+        } else if src.has_tensor(&format!("{moe_p}.shared_experts.gate_proj.weight")) {
+            Some(format!("{moe_p}.shared_experts"))
+        } else {
+            None
+        };
+        let shared = if let Some(sp) = sh_p {
+            Some(DenseMlp {
+                w_gate: src.load_linear_gpu(&format!("{sp}.gate_proj.weight"), None, lin_fmt)?,
+                w_up: src.load_linear_gpu(&format!("{sp}.up_proj.weight"), None, lin_fmt)?,
+                w_down: src.load_linear_gpu(&format!("{sp}.down_proj.weight"), None, lin_fmt)?,
+            })
+        } else {
+            None
+        };
+        Ok(MoeFfn { router, router_bias, experts, shared })
+    }
+}
 
 impl StandardLlm {
     pub fn load(path: &Path, max_ctx: usize, prefer_q4: bool) -> Result<Self> {
@@ -126,30 +244,24 @@ impl StandardLlm {
         let lp = &cfg.layer_prefix;
         let mut layers = Vec::with_capacity(cfg.n_layer);
         for i in 0..cfg.n_layer {
+            let is_moe = cfg.is_moe_layer(i);
             let layer = if is_gguf {
                 let p = format!("blk.{i}");
+                let ffn = if is_moe && src.has_tensor(&format!("{p}.ffn_gate_exps.weight")) {
+                    StdFfn::Moe(load_moe_ffn(&src, &cfg, i, true, lin_fmt)?)
+                } else {
+                    StdFfn::Dense(DenseMlp {
+                        w_gate: src.load_linear_gpu(&format!("{p}.ffn_gate.weight"), None, lin_fmt)?,
+                        w_up: src.load_linear_gpu(&format!("{p}.ffn_up.weight"), None, lin_fmt)?,
+                        w_down: src.load_linear_gpu(&format!("{p}.ffn_down.weight"), None, lin_fmt)?,
+                    })
+                };
                 StdLayer {
                     attn_norm: src.load_f32_dev(&format!("{p}.attn_norm.weight"))?,
-                    wq: src.load_linear_gpu(
-                        &format!("{p}.attn_q.weight"),
-                        Some(&format!("{p}.attn_q.bias")),
-                        lin_fmt,
-                    )?,
-                    wk: src.load_linear_gpu(
-                        &format!("{p}.attn_k.weight"),
-                        Some(&format!("{p}.attn_k.bias")),
-                        lin_fmt,
-                    )?,
-                    wv: src.load_linear_gpu(
-                        &format!("{p}.attn_v.weight"),
-                        Some(&format!("{p}.attn_v.bias")),
-                        lin_fmt,
-                    )?,
-                    wo: src.load_linear_gpu(
-                        &format!("{p}.attn_output.weight"),
-                        Some(&format!("{p}.attn_output.bias")),
-                        lin_fmt,
-                    )?,
+                    wq: src.load_linear_gpu(&format!("{p}.attn_q.weight"), Some(&format!("{p}.attn_q.bias")), lin_fmt)?,
+                    wk: src.load_linear_gpu(&format!("{p}.attn_k.weight"), Some(&format!("{p}.attn_k.bias")), lin_fmt)?,
+                    wv: src.load_linear_gpu(&format!("{p}.attn_v.weight"), Some(&format!("{p}.attn_v.bias")), lin_fmt)?,
+                    wo: src.load_linear_gpu(&format!("{p}.attn_output.weight"), Some(&format!("{p}.attn_output.bias")), lin_fmt)?,
                     q_norm: if src.has_tensor(&format!("{p}.attn_q_norm.weight")) {
                         Some(src.load_f32_dev(&format!("{p}.attn_q_norm.weight"))?)
                     } else {
@@ -160,35 +272,54 @@ impl StandardLlm {
                     } else {
                         None
                     },
+                    post_attn_norm: if src.has_tensor(&format!("{p}.post_attention_norm.weight")) {
+                        Some(src.load_f32_dev(&format!("{p}.post_attention_norm.weight"))?)
+                    } else {
+                        None
+                    },
                     ffn_norm: src.load_f32_dev(&format!("{p}.ffn_norm.weight"))?,
-                    w_gate: src.load_linear_gpu(&format!("{p}.ffn_gate.weight"), None, lin_fmt)?,
-                    w_up: src.load_linear_gpu(&format!("{p}.ffn_up.weight"), None, lin_fmt)?,
-                    w_down: src.load_linear_gpu(&format!("{p}.ffn_down.weight"), None, lin_fmt)?,
+                    post_ffn_norm: if src.has_tensor(&format!("{p}.post_ffw_norm.weight")) {
+                        Some(src.load_f32_dev(&format!("{p}.post_ffw_norm.weight"))?)
+                    } else {
+                        None
+                    },
+                    ffn,
                 }
             } else {
                 let p = format!("{lp}{i}");
+                let has_pre_ff = src.has_tensor(&format!("{p}.pre_feedforward_layernorm.weight"));
+                let (post_attn_norm, ffn_norm) = if has_pre_ff {
+                    (
+                        Some(src.load_f32_dev(&format!("{p}.post_attention_layernorm.weight"))?),
+                        src.load_f32_dev(&format!("{p}.pre_feedforward_layernorm.weight"))?,
+                    )
+                } else {
+                    (None, src.load_f32_dev(&format!("{p}.post_attention_layernorm.weight"))?)
+                };
+                let post_ffn_norm = if src.has_tensor(&format!("{p}.post_feedforward_layernorm.weight")) {
+                    Some(src.load_f32_dev(&format!("{p}.post_feedforward_layernorm.weight"))?)
+                } else {
+                    None
+                };
+                let ffn = if is_moe
+                    && (src.has_tensor(&format!("{p}.mlp.gate.weight"))
+                        || src.has_tensor(&format!("{p}.block_sparse_moe.gate.weight"))
+                        || src.has_tensor(&format!("{p}.feed_forward.router.weight")))
+                {
+                    StdFfn::Moe(load_moe_ffn(&src, &cfg, i, false, lin_fmt)?)
+                } else {
+                    StdFfn::Dense(DenseMlp {
+                        w_gate: src.load_linear_gpu(&format!("{p}.mlp.gate_proj.weight"), None, lin_fmt)?,
+                        w_up: src.load_linear_gpu(&format!("{p}.mlp.up_proj.weight"), None, lin_fmt)?,
+                        w_down: src.load_linear_gpu(&format!("{p}.mlp.down_proj.weight"), None, lin_fmt)?,
+                    })
+                };
                 StdLayer {
                     attn_norm: src.load_f32_dev(&format!("{p}.input_layernorm.weight"))?,
-                    wq: src.load_linear_gpu(
-                        &format!("{p}.self_attn.q_proj.weight"),
-                        Some(&format!("{p}.self_attn.q_proj.bias")),
-                        lin_fmt,
-                    )?,
-                    wk: src.load_linear_gpu(
-                        &format!("{p}.self_attn.k_proj.weight"),
-                        Some(&format!("{p}.self_attn.k_proj.bias")),
-                        lin_fmt,
-                    )?,
-                    wv: src.load_linear_gpu(
-                        &format!("{p}.self_attn.v_proj.weight"),
-                        Some(&format!("{p}.self_attn.v_proj.bias")),
-                        lin_fmt,
-                    )?,
-                    wo: src.load_linear_gpu(
-                        &format!("{p}.self_attn.o_proj.weight"),
-                        Some(&format!("{p}.self_attn.o_proj.bias")),
-                        lin_fmt,
-                    )?,
+                    wq: src.load_linear_gpu(&format!("{p}.self_attn.q_proj.weight"), Some(&format!("{p}.self_attn.q_proj.bias")), lin_fmt)?,
+                    wk: src.load_linear_gpu(&format!("{p}.self_attn.k_proj.weight"), Some(&format!("{p}.self_attn.k_proj.bias")), lin_fmt)?,
+                    wv: src.load_linear_gpu(&format!("{p}.self_attn.v_proj.weight"), Some(&format!("{p}.self_attn.v_proj.bias")), lin_fmt)?,
+                    wo: src.load_linear_gpu(&format!("{p}.self_attn.o_proj.weight"), Some(&format!("{p}.self_attn.o_proj.bias")), lin_fmt)?,
                     q_norm: if src.has_tensor(&format!("{p}.self_attn.q_norm.weight")) {
                         Some(src.load_f32_dev(&format!("{p}.self_attn.q_norm.weight"))?)
                     } else {
@@ -199,10 +330,10 @@ impl StandardLlm {
                     } else {
                         None
                     },
-                    ffn_norm: src.load_f32_dev(&format!("{p}.post_attention_layernorm.weight"))?,
-                    w_gate: src.load_linear_gpu(&format!("{p}.mlp.gate_proj.weight"), None, lin_fmt)?,
-                    w_up: src.load_linear_gpu(&format!("{p}.mlp.up_proj.weight"), None, lin_fmt)?,
-                    w_down: src.load_linear_gpu(&format!("{p}.mlp.down_proj.weight"), None, lin_fmt)?,
+                    post_attn_norm,
+                    ffn_norm,
+                    post_ffn_norm,
+                    ffn,
                 }
             };
             layers.push(layer);
@@ -227,8 +358,10 @@ impl StandardLlm {
         let max_batch = 512usize.min(max_ctx.max(64));
         let q_dim = cfg.n_head * cfg.head_dim;
         let kv_dim = cfg.n_head_kv * cfg.head_dim;
-        let max_q8_dim = cfg.n_embd.max(q_dim).max(cfg.n_ff);
+        let max_ff = cfg.n_ff.max(cfg.n_ff_exp).max(cfg.n_ff_shared);
+        let max_q8_dim = cfg.n_embd.max(q_dim).max(max_ff);
         let xq_bytes = max_batch * (max_q8_dim / 32) * 36;
+        let moe_n = cfg.n_expert.max(1);
 
         let mut stream: HipStream = std::ptr::null_mut();
         unsafe {
@@ -246,9 +379,11 @@ impl StandardLlm {
             v_buf: dev_alloc(max_batch * kv_dim * 4)?,
             attn_out: dev_alloc(max_batch * q_dim * 4)?,
             proj_out: dev_alloc(max_batch * cfg.n_embd * 4)?,
-            gate_buf: dev_alloc(max_batch * cfg.n_ff * 4)?,
-            up_buf: dev_alloc(max_batch * cfg.n_ff * 4)?,
-            act_buf: dev_alloc(max_batch * cfg.n_ff * 4)?,
+            moe_accum: dev_alloc(if cfg.n_expert > 0 { max_batch * cfg.n_embd * 4 } else { 16 })?,
+            router_logits: dev_alloc(if cfg.n_expert > 0 { max_batch * moe_n * 4 } else { 16 })?,
+            gate_buf: dev_alloc(max_batch * max_ff * 4)?,
+            up_buf: dev_alloc(max_batch * max_ff * 4)?,
+            act_buf: dev_alloc(max_batch * max_ff * 4)?,
             xq_buf: dev_alloc(xq_bytes.max(64))?,
             logits_buf: dev_alloc(if load_lm_head { cfg.vocab_size * 4 } else { 16 })?,
             d_toks: dev_alloc(max_batch * 4)?,
@@ -276,6 +411,84 @@ impl StandardLlm {
 
     pub fn is_eos(&self, tok: i32) -> bool {
         self.cfg.eos_token_ids.contains(&tok)
+    }
+
+    fn run_dense_mlp_on(
+        s: HipStream,
+        mlp: &DenseMlp,
+        x_q8: *const core::ffi::c_void,
+        x_f32: *const f32,
+        gate_buf: *mut f32,
+        up_buf: *mut f32,
+        act_buf: *mut f32,
+        xq_scratch: *mut core::ffi::c_void,
+        out_f32: *mut f32,
+        b: usize,
+        act_i: i32,
+    ) -> Result<()> {
+        let n_ff = mlp.w_gate.n_out as i32;
+        mlp.w_gate.matmul_prequant(s, x_q8, x_f32, gate_buf, b)?;
+        mlp.w_up.matmul_prequant(s, x_q8, x_f32, up_buf, b)?;
+        let need_q8 = match mlp.w_down.fmt {
+            LinearFormat::Q4_0 => 2,
+            LinearFormat::Q8_0 => 1,
+            _ => 0,
+        };
+        unsafe {
+            ops_ext::rad_llm_act_mul_q8(s, gate_buf, up_buf, act_buf, xq_scratch, n_ff, b as i32, act_i, need_q8);
+        }
+        if need_q8 != 0 {
+            mlp.w_down.matmul_prequant(s, xq_scratch, act_buf, out_f32, b)?;
+        } else {
+            mlp.w_down.matmul(s, act_buf, xq_scratch, out_f32, b)?;
+        }
+        Ok(())
+    }
+
+    fn route_topk(&self, logits: &[f32], bias: Option<&[f32]>) -> Vec<(usize, f32)> {
+        let n_exp = logits.len();
+        let topk = self.cfg.n_expert_used.min(n_exp).max(1);
+        let mut probs = vec![0.0f32; n_exp];
+        if self.cfg.moe_sigmoid_router {
+            for i in 0..n_exp {
+                probs[i] = 1.0f32 / (1.0f32 + (-logits[i]).exp());
+            }
+        } else {
+            let max_v = logits.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+            let mut sum = 0.0f32;
+            for i in 0..n_exp {
+                let v = (logits[i] - max_v).exp();
+                probs[i] = v;
+                sum += v;
+            }
+            let inv = if sum > 0.0 { 1.0 / sum } else { 0.0 };
+            for p in &mut probs {
+                *p *= inv;
+            }
+        }
+        let mut order: Vec<(usize, f32)> = (0..n_exp)
+            .map(|i| {
+                let s = probs[i] + bias.map(|b| b[i]).unwrap_or(0.0);
+                (i, s)
+            })
+            .collect();
+        order.sort_by(|a, b| b.1.total_cmp(&a.1));
+        let mut sel: Vec<(usize, f32)> = order.into_iter().take(topk).map(|(i, _)| (i, probs[i])).collect();
+        if self.cfg.moe_norm_topk {
+            let sum: f32 = sel.iter().map(|(_, w)| *w).sum();
+            if sum > 0.0 {
+                for (_, w) in &mut sel {
+                    *w /= sum;
+                }
+            }
+        }
+        let sc = self.cfg.moe_router_scale;
+        if sc != 1.0 {
+            for (_, w) in &mut sel {
+                *w *= sc;
+            }
+        }
+        sel
     }
 
     fn forward_chunk(
@@ -307,8 +520,6 @@ impl StandardLlm {
         };
 
         let n_embd = self.cfg.n_embd as i32;
-        let q_dim = (self.cfg.n_head * self.cfg.head_dim) as i32;
-        let n_ff = self.cfg.n_ff as i32;
         unsafe {
             let rc = ops_ext::rad_llm_embed_lookup(
                 s,
@@ -338,121 +549,232 @@ impl StandardLlm {
         let act_i = self.cfg.act_kind as i32;
         let is_decode = b == 1 && use_mask == 0;
 
-        for (li, layer) in self.layers.iter().enumerate() {
+        for li in 0..self.layers.len() {
             let kv_idx = if self.kv.len() == 1 { 0 } else { li };
-            unsafe {
-                ops_ext::rad_llm_rmsnorm(
-                    s,
-                    self.cur.ptr as *const f32,
-                    layer.attn_norm.ptr as *const f32,
-                    self.norm_buf.ptr as *mut f32,
-                    n_embd,
-                    b as i32,
-                    self.cfg.rms_eps,
-                    self.cfg.norm_weight_offset,
-                );
-                ops::ink_quantize_q8_1(s, self.norm_buf.ptr as *const f32, self.xq_buf.ptr, n_embd, b as i32);
-            }
-            layer.wq.matmul_prequant(s, self.xq_buf.ptr, self.norm_buf.ptr as *const f32, self.q_buf.ptr as *mut f32, b)?;
-            layer.wk.matmul_prequant(s, self.xq_buf.ptr, self.norm_buf.ptr as *const f32, self.k_buf.ptr as *mut f32, b)?;
-            layer.wv.matmul_prequant(s, self.xq_buf.ptr, self.norm_buf.ptr as *const f32, self.v_buf.ptr as *mut f32, b)?;
+            let is_swa = self.cfg.layer_is_swa.get(li).copied().unwrap_or(false);
+            let layer_swa = if is_swa { self.cfg.swa_window as i32 } else { 0 };
+            let no_rope = self.cfg.layer_no_rope.get(li).copied().unwrap_or(false);
+            let layer_rope_dim = if no_rope { 0 } else { self.cfg.rope_dim as i32 };
+            let layer_theta = if is_swa { self.cfg.rope_theta_local } else { self.cfg.rope_theta };
 
-            let qn_ptr = layer.q_norm.as_ref().map(|d| d.ptr as *const f32).unwrap_or(std::ptr::null());
-            let kn_ptr = layer.k_norm.as_ref().map(|d| d.ptr as *const f32).unwrap_or(std::ptr::null());
-            unsafe {
-                ops_ext::rad_llm_qk_norm_rope_kv(
-                    s,
-                    self.q_buf.ptr as *mut f32,
-                    self.k_buf.ptr as *mut f32,
-                    self.v_buf.ptr as *const f32,
-                    qn_ptr,
-                    kn_ptr,
-                    self.kv[kv_idx].k.ptr as *mut u16,
-                    self.kv[kv_idx].v.ptr as *mut u16,
-                    self.d_pos.ptr as *const i32,
-                    self.d_kv_pos.ptr as *const i32,
-                    b as i32,
-                    self.cfg.n_head as i32,
-                    self.cfg.n_head_kv as i32,
-                    self.cfg.head_dim as i32,
-                    self.cfg.rope_dim as i32,
-                    self.max_ctx as i32,
-                    self.cfg.rope_theta,
-                    self.cfg.rms_eps,
-                    neox,
-                    self.cfg.norm_weight_offset,
-                    1,
-                );
-                if is_decode {
-                    ops_ext::rad_llm_gqa_decode(
+            {
+                let layer = &self.layers[li];
+                unsafe {
+                    ops_ext::rad_llm_rmsnorm(
                         s,
-                        self.q_buf.ptr as *const f32,
-                        self.kv[kv_idx].k.ptr as *const u16,
-                        self.kv[kv_idx].v.ptr as *const u16,
-                        self.attn_out.ptr as *mut f32,
-                        (kv_pos0 + 1) as i32,
-                        self.cfg.n_head as i32,
-                        self.cfg.n_head_kv as i32,
-                        self.cfg.head_dim as i32,
-                        self.max_ctx as i32,
-                        self.cfg.swa_window as i32,
-                        self.cfg.attn_logit_softcap,
+                        self.cur.ptr as *const f32,
+                        layer.attn_norm.ptr as *const f32,
+                        self.norm_buf.ptr as *mut f32,
+                        n_embd,
+                        b as i32,
+                        self.cfg.rms_eps,
+                        self.cfg.norm_weight_offset,
                     );
-                } else {
-                    ops_ext::rad_llm_gqa_prefill(
+                    ops::rad_quantize_q8_1(s, self.norm_buf.ptr as *const f32, self.xq_buf.ptr, n_embd, b as i32);
+                }
+                layer.wq.matmul_prequant(s, self.xq_buf.ptr, self.norm_buf.ptr as *const f32, self.q_buf.ptr as *mut f32, b)?;
+                layer.wk.matmul_prequant(s, self.xq_buf.ptr, self.norm_buf.ptr as *const f32, self.k_buf.ptr as *mut f32, b)?;
+                layer.wv.matmul_prequant(s, self.xq_buf.ptr, self.norm_buf.ptr as *const f32, self.v_buf.ptr as *mut f32, b)?;
+
+                let qn_ptr = layer.q_norm.as_ref().map(|d| d.ptr as *const f32).unwrap_or(std::ptr::null());
+                let kn_ptr = layer.k_norm.as_ref().map(|d| d.ptr as *const f32).unwrap_or(std::ptr::null());
+                unsafe {
+                    ops_ext::rad_llm_qk_norm_rope_kv(
                         s,
-                        self.q_buf.ptr as *const f32,
-                        self.kv[kv_idx].k.ptr as *const u16,
-                        self.kv[kv_idx].v.ptr as *const u16,
-                        self.d_mask.ptr as *const i32,
-                        self.attn_out.ptr as *mut f32,
-                        kv_pos0 as i32,
+                        self.q_buf.ptr as *mut f32,
+                        self.k_buf.ptr as *mut f32,
+                        self.v_buf.ptr as *const f32,
+                        qn_ptr,
+                        kn_ptr,
+                        self.kv[kv_idx].k.ptr as *mut u16,
+                        self.kv[kv_idx].v.ptr as *mut u16,
+                        self.d_pos.ptr as *const i32,
+                        self.d_kv_pos.ptr as *const i32,
                         b as i32,
                         self.cfg.n_head as i32,
                         self.cfg.n_head_kv as i32,
                         self.cfg.head_dim as i32,
+                        layer_rope_dim,
                         self.max_ctx as i32,
-                        self.cfg.swa_window as i32,
-                        self.cfg.attn_logit_softcap,
-                        use_mask,
+                        layer_theta,
+                        self.cfg.rms_eps,
+                        neox,
+                        self.cfg.norm_weight_offset,
+                        1,
+                    );
+                    if is_decode {
+                        ops_ext::rad_llm_gqa_decode(
+                            s,
+                            self.q_buf.ptr as *const f32,
+                            self.kv[kv_idx].k.ptr as *const u16,
+                            self.kv[kv_idx].v.ptr as *const u16,
+                            self.attn_out.ptr as *mut f32,
+                            (kv_pos0 + 1) as i32,
+                            self.cfg.n_head as i32,
+                            self.cfg.n_head_kv as i32,
+                            self.cfg.head_dim as i32,
+                            self.max_ctx as i32,
+                            layer_swa,
+                            self.cfg.attn_logit_softcap,
+                        );
+                    } else {
+                        ops_ext::rad_llm_gqa_prefill(
+                            s,
+                            self.q_buf.ptr as *const f32,
+                            self.kv[kv_idx].k.ptr as *const u16,
+                            self.kv[kv_idx].v.ptr as *const u16,
+                            self.d_mask.ptr as *const i32,
+                            self.attn_out.ptr as *mut f32,
+                            kv_pos0 as i32,
+                            b as i32,
+                            self.cfg.n_head as i32,
+                            self.cfg.n_head_kv as i32,
+                            self.cfg.head_dim as i32,
+                            self.max_ctx as i32,
+                            layer_swa,
+                            self.cfg.attn_logit_softcap,
+                            use_mask,
+                        );
+                    }
+                }
+                layer.wo.matmul(s, self.attn_out.ptr as *const f32, self.xq_buf.ptr, self.proj_out.ptr as *mut f32, b)?;
+                if let Some(ref pan) = layer.post_attn_norm {
+                    unsafe {
+                        ops_ext::rad_llm_rmsnorm(
+                            s,
+                            self.proj_out.ptr as *const f32,
+                            pan.ptr as *const f32,
+                            self.proj_out.ptr as *mut f32,
+                            n_embd,
+                            b as i32,
+                            self.cfg.rms_eps,
+                            self.cfg.norm_weight_offset,
+                        );
+                    }
+                }
+                unsafe {
+                    ops_ext::rad_llm_res_add_batch(s, self.cur.ptr as *mut f32, self.proj_out.ptr as *const f32, n_embd, b as i32);
+                    ops_ext::rad_llm_rmsnorm(
+                        s,
+                        self.cur.ptr as *const f32,
+                        layer.ffn_norm.ptr as *const f32,
+                        self.norm_buf.ptr as *mut f32,
+                        n_embd,
+                        b as i32,
+                        self.cfg.rms_eps,
+                        self.cfg.norm_weight_offset,
                     );
                 }
             }
-            layer.wo.matmul(s, self.attn_out.ptr as *const f32, self.xq_buf.ptr, self.proj_out.ptr as *mut f32, b)?;
-            unsafe {
-                ops_ext::rad_llm_res_add_batch(s, self.cur.ptr as *mut f32, self.proj_out.ptr as *const f32, n_embd, b as i32);
-                ops_ext::rad_llm_rmsnorm(
-                    s,
-                    self.cur.ptr as *const f32,
-                    layer.ffn_norm.ptr as *const f32,
-                    self.norm_buf.ptr as *mut f32,
-                    n_embd,
-                    b as i32,
-                    self.cfg.rms_eps,
-                    self.cfg.norm_weight_offset,
-                );
-                ops::ink_quantize_q8_1(s, self.norm_buf.ptr as *const f32, self.xq_buf.ptr, n_embd, b as i32);
+
+            match &self.layers[li].ffn {
+                StdFfn::Dense(mlp) => {
+                    unsafe {
+                        ops::rad_quantize_q8_1(s, self.norm_buf.ptr as *const f32, self.xq_buf.ptr, n_embd, b as i32);
+                    }
+                    Self::run_dense_mlp_on(
+                        s,
+                        mlp,
+                        self.xq_buf.ptr,
+                        self.norm_buf.ptr as *const f32,
+                        self.gate_buf.ptr as *mut f32,
+                        self.up_buf.ptr as *mut f32,
+                        self.act_buf.ptr as *mut f32,
+                        self.xq_buf.ptr,
+                        self.proj_out.ptr as *mut f32,
+                        b,
+                        act_i,
+                    )?;
+                }
+                StdFfn::Moe(moe) => {
+                    let n_exp = moe.experts.len();
+                    moe.router.matmul(
+                        s,
+                        self.norm_buf.ptr as *const f32,
+                        self.xq_buf.ptr,
+                        self.router_logits.ptr as *mut f32,
+                        b,
+                    )?;
+                    unsafe {
+                        ops::rad_zero_f32(s, self.moe_accum.ptr as *mut f32, (b * self.cfg.n_embd) as i32);
+                        rad_hip::hipStreamSynchronize(s);
+                    }
+                    let mut h_logits = vec![0.0f32; b * n_exp];
+                    let raw = unsafe { std::slice::from_raw_parts_mut(h_logits.as_mut_ptr() as *mut u8, h_logits.len() * 4) };
+                    dev_copy_to_host(&self.router_logits, raw)?;
+                    for t in 0..b {
+                        let sel = self.route_topk(&h_logits[t * n_exp..(t + 1) * n_exp], moe.router_bias.as_deref());
+                        let x_tok = unsafe { (self.norm_buf.ptr as *const f32).add(t * self.cfg.n_embd) };
+                        let dst_tok = unsafe { (self.moe_accum.ptr as *mut f32).add(t * self.cfg.n_embd) };
+                        for (ei, wt) in sel {
+                            let exp = &moe.experts[ei];
+                            unsafe {
+                                ops::rad_quantize_q8_1(s, x_tok, self.xq_buf.ptr, n_embd, 1);
+                            }
+                            Self::run_dense_mlp_on(
+                                s,
+                                exp,
+                                self.xq_buf.ptr,
+                                x_tok,
+                                self.gate_buf.ptr as *mut f32,
+                                self.up_buf.ptr as *mut f32,
+                                self.act_buf.ptr as *mut f32,
+                                self.xq_buf.ptr,
+                                self.proj_out.ptr as *mut f32,
+                                1,
+                                act_i,
+                            )?;
+                            unsafe {
+                                ops_ext::rad_llm_scale_add(s, dst_tok, self.proj_out.ptr as *const f32, wt, n_embd, 1);
+                            }
+                        }
+                    }
+                    if let Some(ref sh) = moe.shared {
+                        unsafe {
+                            ops::rad_quantize_q8_1(s, self.norm_buf.ptr as *const f32, self.xq_buf.ptr, n_embd, b as i32);
+                        }
+                        Self::run_dense_mlp_on(
+                            s,
+                            sh,
+                            self.xq_buf.ptr,
+                            self.norm_buf.ptr as *const f32,
+                            self.gate_buf.ptr as *mut f32,
+                            self.up_buf.ptr as *mut f32,
+                            self.act_buf.ptr as *mut f32,
+                            self.xq_buf.ptr,
+                            self.proj_out.ptr as *mut f32,
+                            b,
+                            act_i,
+                        )?;
+                        unsafe {
+                            ops_ext::rad_llm_res_add_batch(s, self.moe_accum.ptr as *mut f32, self.proj_out.ptr as *const f32, n_embd, b as i32);
+                        }
+                    }
+                    unsafe {
+                        rad_hip::hipMemcpyAsync(
+                            self.proj_out.ptr,
+                            self.moe_accum.ptr,
+                            b * self.cfg.n_embd * 4,
+                            rad_hip::HIP_MEMCPY_DEVICE_TO_DEVICE,
+                            s,
+                        );
+                    }
+                }
             }
-            layer.w_gate.matmul_prequant(s, self.xq_buf.ptr, self.norm_buf.ptr as *const f32, self.gate_buf.ptr as *mut f32, b)?;
-            layer.w_up.matmul_prequant(s, self.xq_buf.ptr, self.norm_buf.ptr as *const f32, self.up_buf.ptr as *mut f32, b)?;
-            let need_q8 = matches!(layer.w_down.fmt, LinearFormat::Q4_0 | LinearFormat::Q8_0) as i32;
-            unsafe {
-                ops_ext::rad_llm_act_mul_q8(
-                    s,
-                    self.gate_buf.ptr as *const f32,
-                    self.up_buf.ptr as *const f32,
-                    self.act_buf.ptr as *mut f32,
-                    self.xq_buf.ptr,
-                    n_ff,
-                    b as i32,
-                    act_i,
-                    need_q8,
-                );
-            }
-            if need_q8 != 0 {
-                layer.w_down.matmul_prequant(s, self.xq_buf.ptr, self.act_buf.ptr as *const f32, self.proj_out.ptr as *mut f32, b)?;
-            } else {
-                layer.w_down.matmul(s, self.act_buf.ptr as *const f32, self.xq_buf.ptr, self.proj_out.ptr as *mut f32, b)?;
+
+            if let Some(ref pfn) = self.layers[li].post_ffn_norm {
+                unsafe {
+                    ops_ext::rad_llm_rmsnorm(
+                        s,
+                        self.proj_out.ptr as *const f32,
+                        pfn.ptr as *const f32,
+                        self.proj_out.ptr as *mut f32,
+                        n_embd,
+                        b as i32,
+                        self.cfg.rms_eps,
+                        self.cfg.norm_weight_offset,
+                    );
+                }
             }
             unsafe {
                 ops_ext::rad_llm_res_add_batch(s, self.cur.ptr as *mut f32, self.proj_out.ptr as *const f32, n_embd, b as i32);
@@ -467,7 +789,6 @@ impl StandardLlm {
                     dev_copy_to_host(&self.cur, raw)?;
                 }
             }
-            let _ = q_dim;
         }
         Ok(())
     }
@@ -492,7 +813,7 @@ impl StandardLlm {
             head.matmul(s, self.norm_buf.ptr as *const f32, self.xq_buf.ptr, self.logits_buf.ptr as *mut f32, 1)?;
         } else {
             unsafe {
-                ops::ink_gemv_q8_0(
+                ops::rad_gemv_q8_0(
                     s,
                     self.tok_embd.ptr as *const u8,
                     self.norm_buf.ptr as *const f32,
@@ -503,7 +824,7 @@ impl StandardLlm {
             }
         }
         unsafe {
-            ops::ink_softcap_argmax(
+            ops::rad_softcap_argmax(
                 s,
                 self.logits_buf.ptr as *mut f32,
                 self.cfg.final_logit_softcap,

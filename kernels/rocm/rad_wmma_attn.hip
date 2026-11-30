@@ -1121,7 +1121,7 @@ extern "C" __global__ void attn_b8_flash_reduce_q8_k(const float* __restrict__ s
 }
 
 
-extern "C" int ink_attn_b8_flash_q8(hipStream_t s, const float* Q, const float* R, const float* sinks, const float* rel_bias, const __half* kc, const __half* vc, const float* gate, const int* d_pos0, void* out_q8, int n_head, int n_head_kv, int dh, int d_rel, int rel_extent, int swa_window, int is_swa, int max_ctx, int B) {
+extern "C" int rad_attn_b8_flash_q8(hipStream_t s, const float* Q, const float* R, const float* sinks, const float* rel_bias, const __half* kc, const __half* vc, const float* gate, const int* d_pos0, void* out_q8, int n_head, int n_head_kv, int dh, int d_rel, int rel_extent, int swa_window, int is_swa, int max_ctx, int B) {
     if (n_head <= 32) {
         float* sbuf = nullptr;
         (void)hipGetSymbolAddress((void**)&sbuf, HIP_SYMBOL(g_b8_split_buf));
@@ -1141,7 +1141,7 @@ extern "C" int ink_attn_b8_flash_q8(hipStream_t s, const float* Q, const float* 
 }
 
 
-extern "C" int ink_attn_batch_gated_flash(hipStream_t s, const float* Q, const float* R, const float* sinks, const float* rel_bias, const __half* kc, const __half* vc, const float* gate, const int* d_pos0, float* out, int n_head, int n_head_kv, int dh, int d_rel, int rel_extent, int swa_window, int is_swa, int max_ctx, int B) {
+extern "C" int rad_attn_batch_gated_flash(hipStream_t s, const float* Q, const float* R, const float* sinks, const float* rel_bias, const __half* kc, const __half* vc, const float* gate, const int* d_pos0, float* out, int n_head, int n_head_kv, int dh, int d_rel, int rel_extent, int swa_window, int is_swa, int max_ctx, int B) {
     if (n_head == n_head_kv * 3 && dh == 128) {
         attn_batch_gqa3_flash_fp16_t<false><<<dim3(n_head_kv, (B + 63) / 64), dim3(384), 0, s>>>(Q, R, sinks, rel_bias, kc, vc, gate, d_pos0, nullptr, out, n_head, n_head_kv, dh, d_rel, rel_extent, swa_window, is_swa, max_ctx, B);
         return 0;
@@ -1151,7 +1151,7 @@ extern "C" int ink_attn_batch_gated_flash(hipStream_t s, const float* Q, const f
 }
 
 
-extern "C" int ink_attn_multi_gated_flash(hipStream_t s, const float* Q, const float* R, const float* sinks, const float* rel_bias, const __half* kc_pool, const __half* vc_pool, const float* gate, const int* d_seq_ids, const int* d_positions, float* out, int n_head, int n_head_kv, int dh, int d_rel, int rel_extent, int swa_window, int is_swa, int max_ctx, int n_users, int K) {
+extern "C" int rad_attn_multi_gated_flash(hipStream_t s, const float* Q, const float* R, const float* sinks, const float* rel_bias, const __half* kc_pool, const __half* vc_pool, const float* gate, const int* d_seq_ids, const int* d_positions, float* out, int n_head, int n_head_kv, int dh, int d_rel, int rel_extent, int swa_window, int is_swa, int max_ctx, int n_users, int K) {
     attn_batch_gqa3_flash_fp16_t<true><<<dim3(n_head_kv, (K + 63) / 64, n_users), dim3(384), 0, s>>>(Q, R, sinks, rel_bias, kc_pool, vc_pool, gate, d_positions, d_seq_ids, out, n_head, n_head_kv, dh, d_rel, rel_extent, swa_window, is_swa, max_ctx, K);
     return 0;
 }
@@ -1388,7 +1388,7 @@ extern "C" __global__ void dspark_attn_wmma_reduce_q8_k(const float* __restrict_
 }
 
 
-extern "C" int ink_dspark_attn_wmma_q8(hipStream_t s, const float* Q, const float* K_blk, const float* V_blk, const __half* kc, const __half* vc, const int* d_ctx_len, void* out_q8, int K_len, int n_head, int n_head_kv, int dh, int swa_window, int is_swa, int max_ctx) {
+extern "C" int rad_dspark_attn_wmma_q8(hipStream_t s, const float* Q, const float* K_blk, const float* V_blk, const __half* kc, const __half* vc, const int* d_ctx_len, void* out_q8, int K_len, int n_head, int n_head_kv, int dh, int swa_window, int is_swa, int max_ctx) {
     int n_splits = 16;
     float* sbuf = nullptr;
     (void)hipGetSymbolAddress((void**)&sbuf, HIP_SYMBOL(g_df2_wmma_split_buf));

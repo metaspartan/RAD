@@ -1,6 +1,6 @@
 #include "rad_ops_common.cuh"
 
-extern "C" int ink_mix_batch(hipStream_t s, const float* blocks, int n_blocks, int max_B, const float* cur, const float* query, const float* w0, const float* w1, const float* w2, float* out, int n_embd, int n_queries, int B, float eps);
+extern "C" int rad_mix_batch(hipStream_t s, const float* blocks, int n_blocks, int max_B, const float* cur, const float* query, const float* w0, const float* w1, const float* w2, float* out, int n_embd, int n_queries, int B, float eps);
 
 extern "C" __global__ void qkvrg_gemv_k(const uint8_t* __restrict__ wq,
                                         const uint8_t* __restrict__ wk,
@@ -461,7 +461,7 @@ extern "C" __global__ void moe_down_conv_add_q8_0_k(const uint8_t* __restrict__ 
     }
 }
 
-extern "C" int ink_qkvrg_gemv(hipStream_t s,
+extern "C" int rad_qkvrg_gemv(hipStream_t s,
                               const uint8_t* wq, const uint8_t* wk, const uint8_t* wv,
                               const uint8_t* wrel, const uint8_t* wgate, const uint16_t* wsink,
                               const uint16_t* wkdyn, const uint16_t* wvdyn,
@@ -478,7 +478,7 @@ extern "C" int ink_qkvrg_gemv(hipStream_t s,
     return 0;
 }
 
-extern "C" int ink_kv_conv_qkvr_store(hipStream_t s,
+extern "C" int rad_kv_conv_qkvr_store(hipStream_t s,
                                       float* Q, const float* K_raw, const float* V_raw, float* R,
                                       const float* k_conv_w, const float* v_conv_w,
                                       const float* k_dyn, const float* v_dyn,
@@ -495,7 +495,7 @@ extern "C" int ink_kv_conv_qkvr_store(hipStream_t s,
     return 0;
 }
 
-extern "C" int ink_attn_decode_gated(hipStream_t s,
+extern "C" int rad_attn_decode_gated(hipStream_t s,
                                      const float* Q, const float* R, const float* sinks, const float* rel_bias,
                                      const __half* k_cache, const __half* v_cache, const float* gate,
                                      const int* d_pos, float* out,
@@ -507,7 +507,7 @@ extern "C" int ink_attn_decode_gated(hipStream_t s,
     return 0;
 }
 
-extern "C" int ink_wo_conv_res(hipStream_t s,
+extern "C" int rad_wo_conv_res(hipStream_t s,
                                const uint8_t* wo, const float* x, const float* conv_w,
                                float* hist, const float* add_src, float* block_dst, float* out,
                                int n_embd, int q_dim) {
@@ -516,7 +516,7 @@ extern "C" int ink_wo_conv_res(hipStream_t s,
     return 0;
 }
 
-extern "C" int ink_moe_router_fused(hipStream_t s,
+extern "C" int rad_moe_router_fused(hipStream_t s,
                                     const float* w_router, const float* x, const float* bias,
                                     float* wtop, int* itop,
                                     int n_expert, int k_dim, int n_used, float route_scale) {
@@ -525,7 +525,7 @@ extern "C" int ink_moe_router_fused(hipStream_t s,
     return 0;
 }
 
-extern "C" int ink_moe_down_conv_add_nvfp4(hipStream_t s,
+extern "C" int rad_moe_down_conv_add_nvfp4(hipStream_t s,
                                            const uint8_t* W, const float* scales, const float* act_in,
                                            const int* itop, const float* wtop,
                                            const float* conv_w, float* hist,
@@ -855,25 +855,25 @@ extern "C" __global__ void rmsnorm_multi_inplace_k(float* __restrict__ out0,
     }
 }
 
-extern "C" int ink_mix_rmsnorm(hipStream_t s, const float* blocks, int n_blocks, const float* cur, const float* query, const float* w0, const float* w1, const float* w2, float* out, int n_embd, int n_queries, float eps) {
-    return ink_mix_batch(s, blocks, n_blocks, 1, cur, query, w0, w1, w2, out, n_embd, n_queries, 1, eps);
+extern "C" int rad_mix_rmsnorm(hipStream_t s, const float* blocks, int n_blocks, const float* cur, const float* query, const float* w0, const float* w1, const float* w2, float* out, int n_embd, int n_queries, float eps) {
+    return rad_mix_batch(s, blocks, n_blocks, 1, cur, query, w0, w1, w2, out, n_embd, n_queries, 1, eps);
 }
 
-extern "C" int ink_loop_ctrl_3_norm(hipStream_t s, const float* cur0, const float* cur1, const float* cur2, const float* msgs, const float* wd0, const float* wd1, const float* wd2, const float* wg0, const float* wg1, const float* wg2, const float* wf0, const float* wf1, const float* wf2, const float* nw0, const float* nw1, const float* nw2, float* h_buf, float* out0, float* out1, float* out2, int n_embd, int rank, float eps) {
+extern "C" int rad_loop_ctrl_3_norm(hipStream_t s, const float* cur0, const float* cur1, const float* cur2, const float* msgs, const float* wd0, const float* wd1, const float* wd2, const float* wg0, const float* wg1, const float* wg2, const float* wf0, const float* wf1, const float* wf2, const float* nw0, const float* nw1, const float* nw2, float* h_buf, float* out0, float* out1, float* out2, int n_embd, int rank, float eps) {
     loop_ctrl_down_batch_k<<<dim3(rank, 3), dim3(256), 0, s>>>(cur0, cur1, cur2, msgs, wd0, wd1, wd2, h_buf, n_embd, rank);
     loop_ctrl_up_fast_k<<<dim3((n_embd + 7) / 8, 3), dim3(256), 0, s>>>(cur0, cur1, cur2, msgs, h_buf, wg0, wg1, wg2, wf0, wf1, wf2, out0, out1, out2, n_embd, rank);
     rmsnorm_multi_inplace_k<<<dim3(3), dim3(256), 0, s>>>(out0, out1, out2, nw0, nw1, nw2, n_embd, eps);
     return 0;
 }
 
-extern "C" int ink_loop_ctrl_1_norm(hipStream_t s, const float* cur, const float* msg, const float* wd, const float* wg, const float* wf, const float* nw, float* h_buf, float* out, int n_embd, int rank, float eps) {
+extern "C" int rad_loop_ctrl_1_norm(hipStream_t s, const float* cur, const float* msg, const float* wd, const float* wg, const float* wf, const float* nw, float* h_buf, float* out, int n_embd, int rank, float eps) {
     loop_ctrl_down_batch_k<<<dim3(rank, 1), dim3(256), 0, s>>>(cur, cur, cur, msg, wd, wd, wd, h_buf, n_embd, rank);
     loop_ctrl_up_fast_k<<<dim3((n_embd + 7) / 8, 1), dim3(256), 0, s>>>(cur, cur, cur, msg, h_buf, wg, wg, wg, wf, wf, wf, out, out, out, n_embd, rank);
     rmsnorm_multi_inplace_k<<<dim3(1), dim3(256), 0, s>>>(out, out, out, nw, nw, nw, n_embd, eps);
     return 0;
 }
 
-extern "C" int ink_moe_down_conv_add_q8_0(hipStream_t s,
+extern "C" int rad_moe_down_conv_add_q8_0(hipStream_t s,
                                           const uint8_t* W, const float* scales, const float* act_in,
                                           const int* itop, const float* wtop,
                                           const float* conv_w, float* hist,

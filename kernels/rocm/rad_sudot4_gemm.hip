@@ -1,6 +1,6 @@
 #include "rad_sudot4_common.cuh"
 
-extern "C" int ink_zero_f32(hipStream_t s, float* ptr, int n);
+extern "C" int rad_zero_f32(hipStream_t s, float* ptr, int n);
 
 
 extern "C" __global__ void quantize_q8_1_k(const float* __restrict__ X,
@@ -74,7 +74,7 @@ extern "C" __global__ void quantize_q8_1_x3_k(const float* __restrict__ X0,
 }
 
 
-extern "C" int ink_quantize_q8_1_x3(hipStream_t s, const float* X0, const float* X1, const float* X2, void* Y0, void* Y1, void* Y2, int k, int B) {
+extern "C" int rad_quantize_q8_1_x3(hipStream_t s, const float* X0, const float* X1, const float* X2, void* Y0, void* Y1, void* Y2, int k, int B) {
     int nblk = k >> 5;
     quantize_q8_1_x3_k<<<dim3((nblk + 3) / 4, B, 3), dim3(128), 0, s>>>(X0, X1, X2, (q8_1_blk*)Y0, (q8_1_blk*)Y1, (q8_1_blk*)Y2, k);
     return 0;
@@ -510,7 +510,7 @@ extern "C" __global__ void moe_router_and_groups_k(const float* __restrict__ log
 }
 
 
-extern "C" int ink_moe_router_and_groups(hipStream_t s, const float* logits, const float* bias, const float* scales, int* exp_counts, int* exp_offsets, int* tok_sorted, int* slot_sorted, float* wt_sorted, float route_scale, int B) {
+extern "C" int rad_moe_router_and_groups(hipStream_t s, const float* logits, const float* bias, const float* scales, int* exp_counts, int* exp_offsets, int* tok_sorted, int* slot_sorted, float* wt_sorted, float route_scale, int B) {
     moe_router_and_groups_k<<<dim3(1), dim3(256), 0, s>>>(logits, bias, scales, exp_counts, exp_offsets, tok_sorted, slot_sorted, wt_sorted, route_scale, B);
     return 0;
 }
@@ -612,7 +612,7 @@ extern "C" __global__ void b1_router_and_q8_k(const float* __restrict__ logits,
 }
 
 
-extern "C" int ink_b1_router_and_q8(hipStream_t s, const float* logits, const float* bias, float* wtop, int* itop, const float* x_in, void* xq_out, float route_scale, int k) {
+extern "C" int rad_b1_router_and_q8(hipStream_t s, const float* logits, const float* bias, float* wtop, int* itop, const float* x_in, void* xq_out, float route_scale, int k) {
     b1_router_and_q8_k<<<dim3(1), dim3(256), 0, s>>>(logits, bias, wtop, itop, x_in, (q8_1_blk*)xq_out, route_scale, k);
     return 0;
 }
@@ -769,7 +769,7 @@ extern "C" __global__ void moe_router_groups_and_q8_k(const float* __restrict__ 
 }
 
 
-extern "C" int ink_moe_router_groups_and_q8(hipStream_t s, const float* logits, const float* bias, const float* scales, int* exp_counts, int* exp_offsets, int* tok_sorted, int* slot_sorted, float* wt_sorted, const float* x_in, void* xq_out, float route_scale, int k, int B) {
+extern "C" int rad_moe_router_groups_and_q8(hipStream_t s, const float* logits, const float* bias, const float* scales, int* exp_counts, int* exp_offsets, int* tok_sorted, int* slot_sorted, float* wt_sorted, const float* x_in, void* xq_out, float route_scale, int k, int B) {
     moe_router_groups_and_q8_k<<<dim3(1 + B), dim3(256), 0, s>>>(logits, bias, scales, exp_counts, exp_offsets, tok_sorted, slot_sorted, wt_sorted, x_in, (q8_1_blk*)xq_out, route_scale, k, B);
     return 0;
 }
@@ -857,7 +857,7 @@ __global__ void dflash2_qkv_q4_nt_k(const uint8_t* __restrict__ wq,
 }
 
 
-extern "C" int ink_dflash2_qkv_q4(hipStream_t s, const uint8_t* wq, const uint8_t* wk, const uint8_t* wv, const void* Xq, float* Q, float* K, float* V, int k, int q_dim, int kv_dim, int B) {
+extern "C" int rad_dflash2_qkv_q4(hipStream_t s, const uint8_t* wq, const uint8_t* wk, const uint8_t* wv, const void* Xq, float* Q, float* K, float* V, int k, int q_dim, int kv_dim, int B) {
     int total_rows = q_dim + 2 * kv_dim;
     if (B == 16) {
         dflash2_qkv_q4_nt_k<16><<<dim3((total_rows + 31) / 32), dim3(256), 0, s>>>(wq, wk, wv, (const q8_1_blk*)Xq, Q, K, V, k, q_dim, kv_dim);
@@ -1038,16 +1038,16 @@ extern "C" __global__ void moe_dn_nvfp4_sudot4_k(const uint8_t* __restrict__ W,
 }
 
 
-extern "C" int ink_gemv_q4_b1(hipStream_t s, const uint8_t* W, const void* Xq, float* Y, int n, int k);
+extern "C" int rad_gemv_q4_b1(hipStream_t s, const uint8_t* W, const void* Xq, float* Y, int n, int k);
 
-extern "C" int ink_qkvrg_q4_b1(hipStream_t s, const uint8_t* wq, const uint8_t* wk, const uint8_t* wv, const uint8_t* wr, const uint8_t* wg, const uint16_t* wsink, const uint16_t* wkdyn, const uint16_t* wvdyn, const void* Xq0, const void* Xq1, const void* Xq2, const float* X0, const float* X1, const float* X2, float* Q, float* K, float* V, float* R, float* G, float* S, float* Kdyn, float* Vdyn, int k, int q_dim, int kv_dim, int r_dim, int n_head, int dyn_dim);
+extern "C" int rad_qkvrg_q4_b1(hipStream_t s, const uint8_t* wq, const uint8_t* wk, const uint8_t* wv, const uint8_t* wr, const uint8_t* wg, const uint16_t* wsink, const uint16_t* wkdyn, const uint16_t* wvdyn, const void* Xq0, const void* Xq1, const void* Xq2, const float* X0, const float* X1, const float* X2, float* Q, float* K, float* V, float* R, float* G, float* S, float* Kdyn, float* Vdyn, int k, int q_dim, int kv_dim, int r_dim, int n_head, int dyn_dim);
 
 extern "C" __global__ void wo_conv_res_q4_b1_8_k(const uint8_t* __restrict__ W, const q8_1_blk* __restrict__ Xq, const float* __restrict__ conv_w, float* __restrict__ hist, const float* __restrict__ add_src, float* __restrict__ block_dst, float* __restrict__ out, int n_embd, int q_dim);
 
 extern "C" __global__ void moe_dn_conv_add_q4_b1_4_k(const uint8_t* __restrict__ W, const float* __restrict__ scales, const q8_1_blk* __restrict__ act_q, const int* __restrict__ itop, const float* __restrict__ wtop, const float* __restrict__ conv_w, float* __restrict__ hist, const float* __restrict__ ffn_inp, float* __restrict__ cur, int n_embd, int n_ff, int n_used);
 
 
-extern "C" int ink_quantize_q8_1(hipStream_t s, const float* X, void* Y, int k, int B) {
+extern "C" int rad_quantize_q8_1(hipStream_t s, const float* X, void* Y, int k, int B) {
     int nblk = k >> 5;
     quantize_q8_1_k<<<dim3((nblk + 3) / 4, B), dim3(128), 0, s>>>(X, (q8_1_blk*)Y, k);
     return 0;
@@ -1224,7 +1224,7 @@ extern "C" __global__ void gemm_q8_soa_sudot4_k(const uint8_t* __restrict__ W,
 }
 
 
-extern "C" int ink_gemm_q8_soa_sudot4(hipStream_t s, const uint8_t* W, const void* Xq, float* Y, int n, int k, int B) {
+extern "C" int rad_gemm_q8_soa_sudot4(hipStream_t s, const uint8_t* W, const void* Xq, float* Y, int n, int k, int B) {
     bool use8 = (((k >> 5) & 31) != 0) && (((k >> 5) & 7) == 0);
     if (use8) {
         if (B == 16) { gemm_q8_soa_sudot4_nt8_k<16><<<dim3((n + 31) / 32, 1), dim3(256), 0, s>>>(W, (const q8_1_blk*)Xq, Y, n, k); return 0; }
@@ -1243,7 +1243,7 @@ extern "C" int ink_gemm_q8_soa_sudot4(hipStream_t s, const uint8_t* W, const voi
 }
 
 
-extern "C" int ink_gemm_q8_0_sudot4(hipStream_t s, const uint8_t* W, const void* Xq, float* Y, int n, int k, int B) {
+extern "C" int rad_gemm_q8_0_sudot4(hipStream_t s, const uint8_t* W, const void* Xq, float* Y, int n, int k, int B) {
     bool use8 = (((k >> 5) & 31) != 0) && (((k >> 5) & 7) == 0);
     if (use8) {
         if (B == 16) { gemm_q8_0_sudot4_nt8_k<16><<<dim3((n + 31) / 32, 1), dim3(256), 0, s>>>(W, (const q8_1_blk*)Xq, Y, n, k); return 0; }
@@ -1262,8 +1262,8 @@ extern "C" int ink_gemm_q8_0_sudot4(hipStream_t s, const uint8_t* W, const void*
 }
 
 
-extern "C" int ink_gemm_q4_0_sudot4(hipStream_t s, const uint8_t* W, const void* Xq, float* Y, int n, int k, int B) {
-    if (B == 1) return ink_gemv_q4_b1(s, W, Xq, Y, n, k);
+extern "C" int rad_gemm_q4_0_sudot4(hipStream_t s, const uint8_t* W, const void* Xq, float* Y, int n, int k, int B) {
+    if (B == 1) return rad_gemv_q4_b1(s, W, Xq, Y, n, k);
     bool use8 = (((k >> 5) & 31) != 0) && (((k >> 5) & 7) == 0);
     if (B == 16 && use8) {
         gemm_q4_0_sudot4_nt8_k<16><<<dim3((n + 63) / 64, 1), dim3(256), 0, s>>>(W, (const q8_1_blk*)Xq, Y, n, k);
@@ -1313,13 +1313,13 @@ extern "C" int ink_gemm_q4_0_sudot4(hipStream_t s, const uint8_t* W, const void*
 }
 
 
-extern "C" int ink_moe_build_groups(hipStream_t s, const int* itop, const float* wtop, const float* scales, int* exp_counts, int* exp_offsets, int* tok_sorted, int* slot_sorted, float* wt_sorted, int n_used, int B) {
+extern "C" int rad_moe_build_groups(hipStream_t s, const int* itop, const float* wtop, const float* scales, int* exp_counts, int* exp_offsets, int* tok_sorted, int* slot_sorted, float* wt_sorted, int n_used, int B) {
     moe_build_groups_k<<<dim3(1), dim3(128), 0, s>>>(itop, wtop, scales, exp_counts, exp_offsets, tok_sorted, slot_sorted, wt_sorted, n_used, B);
     return 0;
 }
 
 
-extern "C" int ink_moe_gu_nvfp4_sudot4(hipStream_t s, const uint8_t* W, const float* scales, const void* Xq, const int* exp_counts, const int* exp_offsets, const int* tok_sorted, const int* slot_sorted, float* act_out, int n_ff, int k, int n_used, float beta, float lb) {
+extern "C" int rad_moe_gu_nvfp4_sudot4(hipStream_t s, const uint8_t* W, const float* scales, const void* Xq, const int* exp_counts, const int* exp_offsets, const int* tok_sorted, const int* slot_sorted, float* act_out, int n_ff, int k, int n_used, float beta, float lb) {
     moe_gu_nvfp4_sudot4_k<<<dim3((n_ff + 15) / 16, 128), dim3(128), 0, s>>>(W, scales, (const q8_1_blk*)Xq, exp_counts, exp_offsets, tok_sorted, slot_sorted, act_out, n_ff, k, n_used, beta, lb);
     return 0;
 }
@@ -1584,13 +1584,13 @@ extern "C" __global__ void shortconv_res_multi_k(const float* __restrict__ raw,
 }
 
 
-extern "C" int ink_kv_conv_qkvr_store_multi(hipStream_t s, float* Q, const float* K_raw, const float* V_raw, float* R, const float* k_conv_w, const float* v_conv_w, const float* k_dyn, const float* v_dyn, float* k_hist_pool, float* v_hist_pool, const float* q_clip, const float* rel_clip, __half* kc_pool, __half* vc_pool, const int* d_seq_ids, const int* d_positions, int B, int is_swa, int n_head, int n_head_kv, int dh, int d_rel, int max_ctx, float qk_thresh, float rel_thresh, float log_floor, float log_alpha) {
+extern "C" int rad_kv_conv_qkvr_store_multi(hipStream_t s, float* Q, const float* K_raw, const float* V_raw, float* R, const float* k_conv_w, const float* v_conv_w, const float* k_dyn, const float* v_dyn, float* k_hist_pool, float* v_hist_pool, const float* q_clip, const float* rel_clip, __half* kc_pool, __half* vc_pool, const int* d_seq_ids, const int* d_positions, int B, int is_swa, int n_head, int n_head_kv, int dh, int d_rel, int max_ctx, float qk_thresh, float rel_thresh, float log_floor, float log_alpha) {
     kv_conv_qkvr_store_multi_k<<<dim3(n_head + n_head_kv, B), dim3(32), 0, s>>>(Q, K_raw, V_raw, R, k_conv_w, v_conv_w, k_dyn, v_dyn, k_hist_pool, v_hist_pool, q_clip, rel_clip, kc_pool, vc_pool, d_seq_ids, d_positions, is_swa, n_head, n_head_kv, dh, d_rel, max_ctx, qk_thresh, rel_thresh, log_floor, log_alpha);
     return 0;
 }
 
 
-extern "C" int ink_attn_multi_gated(hipStream_t s, const float* Q, const float* R, const float* sinks, const float* rel_bias, const __half* kc_pool, const __half* vc_pool, const float* gate, const int* d_seq_ids, const int* d_positions, float* out, int n_head, int n_head_kv, int dh, int d_rel, int rel_extent, int swa_window, int is_swa, int max_ctx, int B) {
+extern "C" int rad_attn_multi_gated(hipStream_t s, const float* Q, const float* R, const float* sinks, const float* rel_bias, const __half* kc_pool, const __half* vc_pool, const float* gate, const int* d_seq_ids, const int* d_positions, float* out, int n_head, int n_head_kv, int dh, int d_rel, int rel_extent, int swa_window, int is_swa, int max_ctx, int B) {
     inkling_attn_multi_gated_k<<<dim3(n_head, B), dim3(256), 0, s>>>(Q, R, sinks, rel_bias, kc_pool, vc_pool, gate, d_seq_ids, d_positions, out, n_head, n_head_kv, dh, d_rel, rel_extent, swa_window, is_swa, max_ctx);
     return 0;
 }
@@ -1625,21 +1625,21 @@ extern "C" __global__ void shortconv_res_multi_clear_k(float* __restrict__ raw,
 }
 
 
-extern "C" int ink_shortconv_res_multi(hipStream_t s, const float* raw, const float* conv_w, float* hist_pool, const float* add_src, float* block_dst, float* out, const int* d_seq_ids, int n_embd, int B) {
+extern "C" int rad_shortconv_res_multi(hipStream_t s, const float* raw, const float* conv_w, float* hist_pool, const float* add_src, float* block_dst, float* out, const int* d_seq_ids, int n_embd, int B) {
     shortconv_res_multi_k<<<dim3((n_embd + 255) / 256, B), dim3(256), 0, s>>>(raw, conv_w, hist_pool, add_src, block_dst, out, d_seq_ids, n_embd);
     return 0;
 }
 
 
-extern "C" int ink_shortconv_res_multi_clear(hipStream_t s, float* raw, const float* conv_w, float* hist_pool, const float* add_src, float* block_dst, float* out, const int* d_seq_ids, int n_embd, int B) {
+extern "C" int rad_shortconv_res_multi_clear(hipStream_t s, float* raw, const float* conv_w, float* hist_pool, const float* add_src, float* block_dst, float* out, const int* d_seq_ids, int n_embd, int B) {
     shortconv_res_multi_clear_k<<<dim3((n_embd + 255) / 256, B), dim3(256), 0, s>>>(raw, conv_w, hist_pool, add_src, block_dst, out, d_seq_ids, n_embd);
     return 0;
 }
 
 
-extern "C" int ink_moe_dn_nvfp4_sudot4(hipStream_t s, const uint8_t* W, const void* act_q, const int* exp_counts, const int* exp_offsets, const int* tok_sorted, const int* slot_sorted, const float* wt_sorted, float* y_out, int n_embd, int n_ff, int n_used, int B) {
+extern "C" int rad_moe_dn_nvfp4_sudot4(hipStream_t s, const uint8_t* W, const void* act_q, const int* exp_counts, const int* exp_offsets, const int* tok_sorted, const int* slot_sorted, const float* wt_sorted, float* y_out, int n_embd, int n_ff, int n_used, int B) {
     int tot = B * n_embd;
-    ink_zero_f32(s, y_out, tot);
+    rad_zero_f32(s, y_out, tot);
     moe_dn_nvfp4_sudot4_k<<<dim3((n_embd + 15) / 16, 128), dim3(128), 0, s>>>(W, (const q8_1_blk*)act_q, exp_counts, exp_offsets, tok_sorted, slot_sorted, wt_sorted, y_out, n_embd, n_ff, n_used);
     return 0;
 }
@@ -1720,7 +1720,7 @@ extern "C" __global__ void wo_conv_res_q4_0_sudot4_k(const uint8_t* __restrict__
 }
 
 
-extern "C" int ink_q8_0_to_q4_0(hipStream_t s, const uint8_t* src, uint8_t* dst, size_t n_rows, int nblk) {
+extern "C" int rad_q8_0_to_q4_0(hipStream_t s, const uint8_t* src, uint8_t* dst, size_t n_rows, int nblk) {
     size_t total = n_rows * (size_t)nblk;
     size_t grid = (total + 255) / 256;
     q8_0_to_q4_0_k<<<dim3((unsigned int)grid), dim3(256), 0, s>>>(src, dst, n_rows, nblk);
@@ -1728,7 +1728,7 @@ extern "C" int ink_q8_0_to_q4_0(hipStream_t s, const uint8_t* src, uint8_t* dst,
 }
 
 
-extern "C" int ink_wo_conv_res_q4_0_sudot4(hipStream_t s, const uint8_t* W, const void* Xq, const float* conv_w, float* hist, const float* add_src, float* block_dst, float* out, int n_embd, int q_dim) {
+extern "C" int rad_wo_conv_res_q4_0_sudot4(hipStream_t s, const uint8_t* W, const void* Xq, const float* conv_w, float* hist, const float* add_src, float* block_dst, float* out, int n_embd, int q_dim) {
     wo_conv_res_q4_b1_8_k<<<dim3((n_embd + 15) / 16), dim3(128), 0, s>>>(W, (const q8_1_blk*)Xq, conv_w, hist, add_src, block_dst, out, n_embd, q_dim);
     return 0;
 }
@@ -1787,12 +1787,12 @@ extern "C" __global__ void dflash2_kv_q4_k(const uint8_t* __restrict__ Wk,
     }
 }
 
-extern "C" int ink_dflash2_kv_q4(hipStream_t s, const uint8_t* wk, const uint8_t* wv, const void* xq, float* k_out, float* v_out, int kv_dim, int k_dim, int b) {
+extern "C" int rad_dflash2_kv_q4(hipStream_t s, const uint8_t* wk, const uint8_t* wv, const void* xq, float* k_out, float* v_out, int kv_dim, int k_dim, int b) {
     dflash2_kv_q4_k<<<dim3((kv_dim + 15) / 16, 2), dim3(128), 0, s>>>(wk, wv, (const q8_1_blk*)xq, k_out, v_out, kv_dim, k_dim, b);
     return 0;
 }
 
-extern "C" int ink_zero_f32(hipStream_t s, float* ptr, int n) {
-    ink_zero_f32(s, ptr, n);
+extern "C" int rad_zero_f32(hipStream_t s, float* ptr, int n) {
+    rad_zero_f32(s, ptr, n);
     return 0;
 }

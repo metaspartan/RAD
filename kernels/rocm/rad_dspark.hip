@@ -323,15 +323,15 @@ extern "C" __global__ void dspark_add_bias_k(const float* __restrict__ hidden_i,
     }
 }
 
-extern "C" int ink_dspark_fuse(hipStream_t s, const float* feats, const float* fuse_w, float* out, int n_embd, int use_softmax) {
+extern "C" int rad_dspark_fuse(hipStream_t s, const float* feats, const float* fuse_w, float* out, int n_embd, int use_softmax) {
     dspark_fuse_k<<<dim3((n_embd + 255) / 256, 4), dim3(256), 0, s>>>(feats, fuse_w, out, n_embd, use_softmax);
     return 0;
 }
-extern "C" int ink_dspark_rope_norm_ctx(hipStream_t s, const float* K_in, const float* V_in, const float* k_norm_w, __half* kc, __half* vc, const int* d_pos, int max_ctx, int n_head_kv, int dh, float freq_base, int is_swa) {
+extern "C" int rad_dspark_rope_norm_ctx(hipStream_t s, const float* K_in, const float* V_in, const float* k_norm_w, __half* kc, __half* vc, const int* d_pos, int max_ctx, int n_head_kv, int dh, float freq_base, int is_swa) {
     dspark_rope_norm_ctx_k<<<dim3(n_head_kv), dim3(32), 0, s>>>(K_in, V_in, k_norm_w, kc, vc, d_pos, max_ctx, n_head_kv, dh, freq_base, is_swa);
     return 0;
 }
-extern "C" int ink_dspark_rope_norm_qk(hipStream_t s, float* Q, float* K, const float* q_norm_w, const float* k_norm_w, const int* d_pos0, int K_len, int n_head, int n_head_kv, int dh, float freq_base) {
+extern "C" int rad_dspark_rope_norm_qk(hipStream_t s, float* Q, float* K, const float* q_norm_w, const float* k_norm_w, const int* d_pos0, int K_len, int n_head, int n_head_kv, int dh, float freq_base) {
     dspark_rope_norm_qk_k<<<dim3(n_head + n_head_kv, K_len), dim3(32), 0, s>>>(Q, K, q_norm_w, k_norm_w, d_pos0, K_len, n_head, n_head_kv, dh, freq_base);
     return 0;
 }
@@ -663,7 +663,7 @@ extern "C" __global__ void dspark_attn_split_reduce_q8_k(const float* __restrict
     }
 }
 
-extern "C" int ink_dspark_attn_q8(hipStream_t s, const float* Q, const float* K_blk, const float* V_blk, const __half* kc, const __half* vc, const int* d_ctx_len, void* out_q8, int K_len, int n_head, int n_head_kv, int dh, int swa_window, int is_swa, int max_ctx) {
+extern "C" int rad_dspark_attn_q8(hipStream_t s, const float* Q, const float* K_blk, const float* V_blk, const __half* kc, const __half* vc, const int* d_ctx_len, void* out_q8, int K_len, int n_head, int n_head_kv, int dh, int swa_window, int is_swa, int max_ctx) {
     float* sbuf = nullptr;
     (void)hipGetSymbolAddress((void**)&sbuf, HIP_SYMBOL(g_ds_split_buf));
     if ((n_head / n_head_kv) >= 2 && (n_head & 1) == 0) {
@@ -675,7 +675,7 @@ extern "C" int ink_dspark_attn_q8(hipStream_t s, const float* Q, const float* K_
     return 0;
 }
 
-extern "C" int ink_dspark_attn(hipStream_t s, const float* Q, const float* K_blk, const float* V_blk, const __half* kc, const __half* vc, const int* d_ctx_len, float* out, int K_len, int n_head, int n_head_kv, int dh, int swa_window, int is_swa, int max_ctx) {
+extern "C" int rad_dspark_attn(hipStream_t s, const float* Q, const float* K_blk, const float* V_blk, const __half* kc, const __half* vc, const int* d_ctx_len, float* out, int K_len, int n_head, int n_head_kv, int dh, int swa_window, int is_swa, int max_ctx) {
     if (dh == 128 && K_len <= 8 && n_head <= 32) {
         float* sbuf = nullptr;
         (void)hipGetSymbolAddress((void**)&sbuf, HIP_SYMBOL(g_ds_split_buf));
@@ -690,20 +690,20 @@ extern "C" int ink_dspark_attn(hipStream_t s, const float* Q, const float* K_blk
     dspark_attn_k<<<dim3(n_head, K_len), dim3(256), 0, s>>>(Q, K_blk, V_blk, kc, vc, d_ctx_len, out, K_len, n_head, n_head_kv, dh, swa_window, is_swa, max_ctx);
     return 0;
 }
-extern "C" int ink_dspark_swiglu(hipStream_t s, const float* gate, const float* up, float* out, int n) {
+extern "C" int rad_dspark_swiglu(hipStream_t s, const float* gate, const float* up, float* out, int n) {
     dspark_swiglu_k<<<dim3((n + 255) / 256), dim3(256), 0, s>>>(gate, up, out, n);
     return 0;
 }
-extern "C" int ink_dspark_markov_inp(hipStream_t s, const float* state, const uint16_t* w1_bf16, const int* d_prev_tok, const float* hidden_i, const float* ctx_m, float* out, int n_embd, int rank, int mode) {
+extern "C" int rad_dspark_markov_inp(hipStream_t s, const float* state, const uint16_t* w1_bf16, const int* d_prev_tok, const float* hidden_i, const float* ctx_m, float* out, int n_embd, int rank, int mode) {
     int tot = 2 * rank + 2 * n_embd;
     dspark_markov_inp_k<<<dim3((tot + 255) / 256), dim3(256), 0, s>>>(state, w1_bf16, d_prev_tok, hidden_i, ctx_m, out, n_embd, rank, mode);
     return 0;
 }
-extern "C" int ink_dspark_markov_update(hipStream_t s, const float* joint, const float* bias, float* state, float* markov_out, int rank) {
+extern "C" int rad_dspark_markov_update(hipStream_t s, const float* joint, const float* bias, float* state, float* markov_out, int rank) {
     dspark_markov_update_k<<<dim3((rank + 255) / 256), dim3(256), 0, s>>>(joint, bias, state, markov_out, rank);
     return 0;
 }
-extern "C" int ink_dspark_add_bias(hipStream_t s, const float* hidden_i, const float* delta, const float* bias, float* out, int n_embd) {
+extern "C" int rad_dspark_add_bias(hipStream_t s, const float* hidden_i, const float* delta, const float* bias, float* out, int n_embd) {
     dspark_add_bias_k<<<dim3((n_embd + 255) / 256), dim3(256), 0, s>>>(hidden_i, delta, bias, out, n_embd);
     return 0;
 }
@@ -966,12 +966,12 @@ extern "C" __global__ void dspark_scatter_toks_k(const int* __restrict__ src_tok
     }
 }
 
-extern "C" int ink_dspark_init_multi(hipStream_t s, const float* anchors, const float* mask_embd, float* x, int n_embd, int n_users, int K_len) {
+extern "C" int rad_dspark_init_multi(hipStream_t s, const float* anchors, const float* mask_embd, float* x, int n_embd, int n_users, int K_len) {
     dspark_init_mask_multi_k<<<dim3((n_embd + 255) / 256, n_users * K_len), dim3(256), 0, s>>>(mask_embd, x, n_embd, K_len);
     dspark_scatter_anchor_k<<<dim3((n_embd + 255) / 256, n_users), dim3(256), 0, s>>>(anchors, x, n_embd, K_len);
     return 0;
 }
-extern "C" int ink_dspark_rope_norm_qk_multi(hipStream_t s, float* Q, float* K, const float* q_norm_w, const float* k_norm_w, const int* d_pos0, int n_users, int K_len, int n_head, int n_head_kv, int dh, float freq_base) {
+extern "C" int rad_dspark_rope_norm_qk_multi(hipStream_t s, float* Q, float* K, const float* q_norm_w, const float* k_norm_w, const int* d_pos0, int n_users, int K_len, int n_head, int n_head_kv, int dh, float freq_base) {
     dspark_rope_norm_qk_multi_k<<<dim3(n_head + n_head_kv, n_users * K_len), dim3(32), 0, s>>>(Q, K, q_norm_w, k_norm_w, d_pos0, K_len, n_head, n_head_kv, dh, freq_base);
     return 0;
 }
@@ -1125,7 +1125,7 @@ extern "C" __global__ void dspark_attn_multi_split_reduce_k(const float* __restr
     oh[d3] = go3 * inv_l;
 }
 
-extern "C" int ink_dspark_attn_multi(hipStream_t s, const float* Q, const float* K_blk, const float* V_blk, const __half* kc_pool, const __half* vc_pool, const int* d_seq_ids, const int* d_ctx_lens, float* out, int n_users, int K_len, int n_head, int n_head_kv, int dh, int swa_window, int is_swa, int max_ctx) {
+extern "C" int rad_dspark_attn_multi(hipStream_t s, const float* Q, const float* K_blk, const float* V_blk, const __half* kc_pool, const __half* vc_pool, const int* d_seq_ids, const int* d_ctx_lens, float* out, int n_users, int K_len, int n_head, int n_head_kv, int dh, int swa_window, int is_swa, int max_ctx) {
     if (dh == 128 && n_users <= 8 && K_len <= 8 && n_head <= 32) {
         float* sbuf = nullptr;
         (void)hipGetSymbolAddress((void**)&sbuf, HIP_SYMBOL(g_ds_multi_split_buf));
@@ -1136,20 +1136,20 @@ extern "C" int ink_dspark_attn_multi(hipStream_t s, const float* Q, const float*
     dspark_attn_multi_k<<<dim3(n_head, n_users * K_len), dim3(256), 0, s>>>(Q, K_blk, V_blk, kc_pool, vc_pool, d_seq_ids, d_ctx_lens, out, K_len, n_head, n_head_kv, dh, swa_window, is_swa, max_ctx);
     return 0;
 }
-extern "C" int ink_dspark_markov_inp_multi(hipStream_t s, const float* states, const uint16_t* w1_bf16, const int* d_draft_toks, const float* hidden, const float* ctx_m_pool, const int* d_seq_ids, float* out, int n_embd, int rank, int n_users, int K_len, int slot) {
+extern "C" int rad_dspark_markov_inp_multi(hipStream_t s, const float* states, const uint16_t* w1_bf16, const int* d_draft_toks, const float* hidden, const float* ctx_m_pool, const int* d_seq_ids, float* out, int n_embd, int rank, int n_users, int K_len, int slot) {
     int tot = 2 * rank + 2 * n_embd;
     dspark_markov_inp_multi_k<<<dim3((tot + 255) / 256, n_users), dim3(256), 0, s>>>(states, w1_bf16, d_draft_toks, hidden, ctx_m_pool, d_seq_ids, out, n_embd, rank, K_len, slot);
     return 0;
 }
-extern "C" int ink_dspark_markov_update_multi(hipStream_t s, const float* joint, const float* bias, float* states, float* markov_out, int rank, int n_users) {
+extern "C" int rad_dspark_markov_update_multi(hipStream_t s, const float* joint, const float* bias, float* states, float* markov_out, int rank, int n_users) {
     dspark_markov_update_multi_k<<<dim3((rank + 255) / 256, n_users), dim3(256), 0, s>>>(joint, bias, states, markov_out, rank);
     return 0;
 }
-extern "C" int ink_dspark_add_bias_multi(hipStream_t s, const float* hidden, const float* delta, const float* bias, float* out, int n_embd, int n_users, int K_len, int slot) {
+extern "C" int rad_dspark_add_bias_multi(hipStream_t s, const float* hidden, const float* delta, const float* bias, float* out, int n_embd, int n_users, int K_len, int slot) {
     dspark_add_bias_multi_k<<<dim3((n_embd + 255) / 256, n_users), dim3(256), 0, s>>>(hidden, delta, bias, out, n_embd, K_len, slot);
     return 0;
 }
-extern "C" int ink_dspark_scatter_toks(hipStream_t s, const int* src_toks, int* dst_toks, int n_users, int K_len, int slot) {
+extern "C" int rad_dspark_scatter_toks(hipStream_t s, const int* src_toks, int* dst_toks, int n_users, int K_len, int slot) {
     dspark_scatter_toks_k<<<dim3((n_users + 31) / 32), dim3(32), 0, s>>>(src_toks, dst_toks, n_users, K_len, slot);
     return 0;
 }

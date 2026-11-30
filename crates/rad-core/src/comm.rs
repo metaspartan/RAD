@@ -153,10 +153,10 @@ impl MultiGpuComm {
             rad_hip::set_device(self.devices[0]).map_err(he)?;
             let _ = rad_hip::hipEventRecord(ev0, streams[0]);
             let _ = rad_hip::hipStreamWaitEvent(streams[0], ev1, 0);
-            ops::ink_vec_add(streams[0], bufs[0] as *const f32, self.stage_dev[0].ptr as *const f32, bufs[0], n as i32);
+            ops::rad_vec_add(streams[0], bufs[0] as *const f32, self.stage_dev[0].ptr as *const f32, bufs[0], n as i32);
             rad_hip::set_device(self.devices[1]).map_err(he)?;
             let _ = rad_hip::hipStreamWaitEvent(streams[1], ev0, 0);
-            ops::ink_vec_add(streams[1], bufs[1] as *const f32, self.stage_dev[1].ptr as *const f32, bufs[1], n as i32);
+            ops::rad_vec_add(streams[1], bufs[1] as *const f32, self.stage_dev[1].ptr as *const f32, bufs[1], n as i32);
             let _ = rad_hip::hipEventDestroy(ev0);
             let _ = rad_hip::hipEventDestroy(ev1);
             let _ = rad_hip::set_device(prev);

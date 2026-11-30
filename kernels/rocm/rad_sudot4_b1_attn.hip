@@ -274,7 +274,7 @@ extern "C" __global__ void attn_decode_splitkv_reduce_q8_k(const float* __restri
 
 __device__ float g_b1_split_buf[32 * 16 * 130];
 
-extern "C" int ink_attn_decode_gated_q8(hipStream_t s, const float* Q, const float* R, const float* sinks, const float* rel_bias, const __half* kc, const __half* vc, const float* gate, const int* d_pos, void* out_q8, int n_head, int n_head_kv, int dh, int d_rel, int rel_extent, int swa_window, int is_swa, int max_ctx) {
+extern "C" int rad_attn_decode_gated_q8(hipStream_t s, const float* Q, const float* R, const float* sinks, const float* rel_bias, const __half* kc, const __half* vc, const float* gate, const int* d_pos, void* out_q8, int n_head, int n_head_kv, int dh, int d_rel, int rel_extent, int swa_window, int is_swa, int max_ctx) {
     if (dh == 128 && n_head == n_head_kv * 3 && n_head <= 32) {
         int n_splits = 8;
         float* sbuf = nullptr;
@@ -344,7 +344,7 @@ extern "C" __global__ void moe_gu_q4_0_b1_to_q8_k(const uint8_t* __restrict__ W,
     }
 }
 
-extern "C" int ink_moe_gu_q4_0_b1_to_q8(hipStream_t s, const uint8_t* W, const float* scales, const void* Xq, const int* itop, void* act_q, int n_ff, int k, int n_used, float beta, float lb) {
+extern "C" int rad_moe_gu_q4_0_b1_to_q8(hipStream_t s, const uint8_t* W, const float* scales, const void* Xq, const int* itop, void* act_q, int n_ff, int k, int n_used, float beta, float lb) {
     moe_gu_q4_0_b1_to_q8_k<<<dim3((n_ff + 31) / 32, n_used), dim3(256), 0, s>>>(W, scales, (const q8_1_blk*)Xq, itop, (q8_1_blk*)act_q, n_ff, k, beta, lb);
     return 0;
 }
@@ -567,13 +567,13 @@ extern "C" __global__ void moe_dn_conv_add_q4_b1_4_k(const uint8_t* __restrict__
     }
 }
 
-extern "C" int ink_qkvrg_q4_b1(hipStream_t s, const uint8_t* wq, const uint8_t* wk, const uint8_t* wv, const uint8_t* wr, const uint8_t* wg, const uint16_t* wsink, const uint16_t* wkdyn, const uint16_t* wvdyn, const void* Xq0, const void* Xq1, const void* Xq2, const float* X0, const float* X1, const float* X2, float* Q, float* K, float* V, float* R, float* G, float* S, float* Kdyn, float* Vdyn, int k, int q_dim, int kv_dim, int r_dim, int n_head, int dyn_dim) {
+extern "C" int rad_qkvrg_q4_b1(hipStream_t s, const uint8_t* wq, const uint8_t* wk, const uint8_t* wv, const uint8_t* wr, const uint8_t* wg, const uint16_t* wsink, const uint16_t* wkdyn, const uint16_t* wvdyn, const void* Xq0, const void* Xq1, const void* Xq2, const float* X0, const float* X1, const float* X2, float* Q, float* K, float* V, float* R, float* G, float* S, float* Kdyn, float* Vdyn, int k, int q_dim, int kv_dim, int r_dim, int n_head, int dyn_dim) {
     int total_rows = q_dim + kv_dim + kv_dim + r_dim + q_dim + n_head + 2 * dyn_dim;
     qkvrg_q4_b1_k<<<dim3((total_rows + 15) / 16), dim3(128), 0, s>>>(wq, wk, wv, wr, wg, wsink, wkdyn, wvdyn, (const q8_1_blk*)Xq0, (const q8_1_blk*)Xq1, (const q8_1_blk*)Xq2, X0, X1, X2, Q, K, V, R, G, S, Kdyn, Vdyn, k, q_dim, kv_dim, r_dim, n_head, dyn_dim);
     return 0;
 }
 
-extern "C" int ink_gemv_q4_b1(hipStream_t s, const uint8_t* W, const void* Xq, float* Y, int n, int k) {
+extern "C" int rad_gemv_q4_b1(hipStream_t s, const uint8_t* W, const void* Xq, float* Y, int n, int k) {
     gemv_q4_b1_8_k<<<dim3((n + 15) / 16), dim3(128), 0, s>>>(W, (const q8_1_blk*)Xq, Y, n, k);
     return 0;
 }
@@ -823,7 +823,7 @@ extern "C" __global__ void inkling_attn_multi_gqa3_q8_k(const float* __restrict_
     }
 }
 
-extern "C" int ink_attn_multi_gated_q8(hipStream_t s, const float* Q, const float* R, const float* sinks, const float* rel_bias, const __half* kc_pool, const __half* vc_pool, const float* gate, const int* d_seq_ids, const int* d_positions, void* out_q8, int n_head, int n_head_kv, int dh, int d_rel, int rel_extent, int swa_window, int is_swa, int max_ctx, int B) {
+extern "C" int rad_attn_multi_gated_q8(hipStream_t s, const float* Q, const float* R, const float* sinks, const float* rel_bias, const __half* kc_pool, const __half* vc_pool, const float* gate, const int* d_seq_ids, const int* d_positions, void* out_q8, int n_head, int n_head_kv, int dh, int d_rel, int rel_extent, int swa_window, int is_swa, int max_ctx, int B) {
     if (dh == 128 && n_head == n_head_kv * 3 && B >= 8) {
         inkling_attn_multi_gqa3_q8_k<<<dim3(n_head_kv, B), dim3(256), 0, s>>>(Q, R, sinks, rel_bias, kc_pool, vc_pool, gate, d_seq_ids, d_positions, (q8_1_blk*)out_q8, n_head, n_head_kv, dh, d_rel, rel_extent, swa_window, is_swa, max_ctx);
         return 0;
@@ -1156,7 +1156,7 @@ extern "C" __global__ __launch_bounds__(256) void moe_gu_q4_0_sudot4_to_q8_k(con
     }
 }
 
-extern "C" int ink_moe_gu_q4_0_sudot4_to_q8(hipStream_t s, const uint8_t* W, const float* scales, const void* Xq, const int* exp_counts, const int* exp_offsets, const int* tok_sorted, const int* slot_sorted, void* act_q, int n_ff, int k, int n_used, float beta, float lb, int B) {
+extern "C" int rad_moe_gu_q4_0_sudot4_to_q8(hipStream_t s, const uint8_t* W, const float* scales, const void* Xq, const int* exp_counts, const int* exp_offsets, const int* tok_sorted, const int* slot_sorted, void* act_q, int n_ff, int k, int n_used, float beta, float lb, int B) {
     int gy = (B * n_used < 128) ? (B * n_used) : 128;
     int gz = (B >= 40) ? 4 : ((B >= 20) ? 2 : 1);
     moe_gu_q4_0_sudot4_to_q8_k<<<dim3((n_ff + 31) / 32, gy, gz), dim3(256), 0, s>>>(W, scales, (const q8_1_blk*)Xq, exp_counts, exp_offsets, tok_sorted, slot_sorted, (q8_1_blk*)act_q, n_ff, k, n_used, beta, lb);
@@ -1346,7 +1346,7 @@ extern "C" __global__ void shortconv_res_multi_snap_k(const float* __restrict__ 
     hc[0] = h0; hc[1] = h1; hc[2] = h2;
 }
 
-extern "C" int ink_kv_conv_qkvr_store_multi_snap(hipStream_t s, float* Q, const float* K_raw, const float* V_raw, float* R, const float* k_conv_w, const float* v_conv_w, const float* k_dyn, const float* v_dyn, float* k_hist_pool, float* v_hist_pool, float* k_snap_pool, float* v_snap_pool, const float* q_clip, const float* rel_clip, __half* kc_pool, __half* vc_pool, const int* d_seq_ids, const int* d_positions, int n_users, int K, int is_swa, int n_head, int n_head_kv, int dh, int d_rel, int max_ctx, float qk_thresh, float rel_thresh, float log_floor, float log_alpha) {
+extern "C" int rad_kv_conv_qkvr_store_multi_snap(hipStream_t s, float* Q, const float* K_raw, const float* V_raw, float* R, const float* k_conv_w, const float* v_conv_w, const float* k_dyn, const float* v_dyn, float* k_hist_pool, float* v_hist_pool, float* k_snap_pool, float* v_snap_pool, const float* q_clip, const float* rel_clip, __half* kc_pool, __half* vc_pool, const int* d_seq_ids, const int* d_positions, int n_users, int K, int is_swa, int n_head, int n_head_kv, int dh, int d_rel, int max_ctx, float qk_thresh, float rel_thresh, float log_floor, float log_alpha) {
     kv_conv_qkvr_store_multi_snap_k<<<dim3(n_head + n_head_kv, n_users), dim3(32), 0, s>>>(Q, K_raw, V_raw, R, k_conv_w, v_conv_w, k_dyn, v_dyn, k_hist_pool, v_hist_pool, k_snap_pool, v_snap_pool, q_clip, rel_clip, kc_pool, vc_pool, d_seq_ids, d_positions, K, is_swa, n_head, n_head_kv, dh, d_rel, max_ctx, qk_thresh, rel_thresh, log_floor, log_alpha);
     return 0;
 }
@@ -1416,17 +1416,17 @@ extern "C" __global__ void rewind_multi_all_slots_k(const uint64_t* __restrict__
     }
 }
 
-extern "C" int ink_shortconv_res_multi_snap(hipStream_t s, const float* raw, const float* conv_w, float* hist_pool, float* snap_pool, const float* add_src, float* block_dst, float* out, const int* d_seq_ids, int n_embd, int n_users, int K) {
+extern "C" int rad_shortconv_res_multi_snap(hipStream_t s, const float* raw, const float* conv_w, float* hist_pool, float* snap_pool, const float* add_src, float* block_dst, float* out, const int* d_seq_ids, int n_embd, int n_users, int K) {
     shortconv_res_multi_snap_k<<<dim3((n_embd + 255) / 256, n_users), dim3(256), 0, s>>>(raw, conv_w, hist_pool, snap_pool, add_src, block_dst, out, d_seq_ids, n_embd, K);
     return 0;
 }
 
-extern "C" int ink_shortconv_res_multi_snap_clear(hipStream_t s, float* raw, const float* conv_w, float* hist_pool, float* snap_pool, const float* add_src, float* block_dst, float* out, const int* d_seq_ids, int n_embd, int n_users, int K) {
+extern "C" int rad_shortconv_res_multi_snap_clear(hipStream_t s, float* raw, const float* conv_w, float* hist_pool, float* snap_pool, const float* add_src, float* block_dst, float* out, const int* d_seq_ids, int n_embd, int n_users, int K) {
     shortconv_res_multi_snap_clear_k<<<dim3((n_embd + 255) / 256, n_users), dim3(256), 0, s>>>(raw, conv_w, hist_pool, snap_pool, add_src, block_dst, out, d_seq_ids, n_embd, K);
     return 0;
 }
 
-extern "C" int ink_rewind_multi_all_slots(hipStream_t s, const uint64_t* slot_ptrs, const int* d_rw_u, const int* d_rw_seq, const int* d_rw_idx, int n_slots, int n_rw, int kv_n, int e_n, int k_stride) {
+extern "C" int rad_rewind_multi_all_slots(hipStream_t s, const uint64_t* slot_ptrs, const int* d_rw_u, const int* d_rw_seq, const int* d_rw_idx, int n_slots, int n_rw, int kv_n, int e_n, int k_stride) {
     int max_n = (kv_n > e_n) ? kv_n : e_n;
     rewind_multi_all_slots_k<<<dim3((max_n + 255) / 256, n_slots, n_rw), dim3(256), 0, s>>>(slot_ptrs, d_rw_u, d_rw_seq, d_rw_idx, kv_n, e_n, k_stride);
     return 0;
@@ -1452,7 +1452,7 @@ extern "C" __global__ void rewind_single_all_slots_k(const uint64_t* __restrict_
     }
 }
 
-extern "C" int ink_rewind_single_all_slots(hipStream_t s, const uint64_t* slot_ptrs, int su, int idx, int n_slots, int kv_n, int e_n) {
+extern "C" int rad_rewind_single_all_slots(hipStream_t s, const uint64_t* slot_ptrs, int su, int idx, int n_slots, int kv_n, int e_n) {
     int max_n = (kv_n > e_n) ? kv_n : e_n;
     rewind_single_all_slots_k<<<dim3((max_n + 255) / 256, n_slots), dim3(256), 0, s>>>(slot_ptrs, su, idx, kv_n, e_n);
     return 0;
@@ -1576,10 +1576,10 @@ extern "C" __global__ void inkling_attn_batch_gated_q8_k(const float* __restrict
     }
 }
 
-extern "C" int ink_attn_b8_flash_q8(hipStream_t s, const float* Q, const float* R, const float* sinks, const float* rel_bias, const __half* kc, const __half* vc, const float* gate, const int* d_pos0, void* out_q8, int n_head, int n_head_kv, int dh, int d_rel, int rel_extent, int swa_window, int is_swa, int max_ctx, int B);
-extern "C" int ink_attn_batch_gated_q8(hipStream_t s, const float* Q, const float* R, const float* sinks, const float* rel_bias, const __half* kc, const __half* vc, const float* gate, const int* d_pos0, void* out_q8, int n_head, int n_head_kv, int dh, int d_rel, int rel_extent, int swa_window, int is_swa, int max_ctx, int B) {
+extern "C" int rad_attn_b8_flash_q8(hipStream_t s, const float* Q, const float* R, const float* sinks, const float* rel_bias, const __half* kc, const __half* vc, const float* gate, const int* d_pos0, void* out_q8, int n_head, int n_head_kv, int dh, int d_rel, int rel_extent, int swa_window, int is_swa, int max_ctx, int B);
+extern "C" int rad_attn_batch_gated_q8(hipStream_t s, const float* Q, const float* R, const float* sinks, const float* rel_bias, const __half* kc, const __half* vc, const float* gate, const int* d_pos0, void* out_q8, int n_head, int n_head_kv, int dh, int d_rel, int rel_extent, int swa_window, int is_swa, int max_ctx, int B) {
     if (B >= 4 && B <= 64 && dh == 128 && d_rel == 16) {
-        return ink_attn_b8_flash_q8(s, Q, R, sinks, rel_bias, kc, vc, gate, d_pos0, out_q8, n_head, n_head_kv, dh, d_rel, rel_extent, swa_window, is_swa, max_ctx, B);
+        return rad_attn_b8_flash_q8(s, Q, R, sinks, rel_bias, kc, vc, gate, d_pos0, out_q8, n_head, n_head_kv, dh, d_rel, rel_extent, swa_window, is_swa, max_ctx, B);
     }
     inkling_attn_batch_gated_q8_k<<<dim3(n_head, B), dim3(256), 0, s>>>(Q, R, sinks, rel_bias, kc, vc, gate, d_pos0, (q8_1_blk*)out_q8, n_head, n_head_kv, dh, d_rel, rel_extent, swa_window, is_swa, max_ctx);
     return 0;
@@ -1676,7 +1676,7 @@ __global__ void dflash2_gu_swiglu_q8_nt_k(const uint8_t* __restrict__ wg,
     }
 }
 
-extern "C" int ink_dflash2_gu_swiglu_q8(hipStream_t s, const uint8_t* wg, const uint8_t* wu, const void* Xq, void* out_q8, int n_ff, int k, int B) {
+extern "C" int rad_dflash2_gu_swiglu_q8(hipStream_t s, const uint8_t* wg, const uint8_t* wu, const void* Xq, void* out_q8, int n_ff, int k, int B) {
     if (B == 8) {
         dflash2_gu_swiglu_q8_nt_k<8><<<dim3((n_ff + 31) / 32), dim3(256), 0, s>>>(wg, wu, (const q8_1_blk*)Xq, (q8_1_blk*)out_q8, n_ff, k);
         return 0;
@@ -1769,7 +1769,7 @@ __global__ void dflash2_proj_conv_add_q4_nt_k(const uint8_t* __restrict__ W,
     }
 }
 
-extern "C" int ink_dflash2_proj_conv_add_q4(hipStream_t s, const uint8_t* W, const void* Xq, const float* dynamic, const float* base_kernel, float* x_inout, int n_embd, int k, int group_size, int side, int B) {
+extern "C" int rad_dflash2_proj_conv_add_q4(hipStream_t s, const uint8_t* W, const void* Xq, const float* dynamic, const float* base_kernel, float* x_inout, int n_embd, int k, int group_size, int side, int B) {
     if (B == 8) {
         dflash2_proj_conv_add_q4_nt_k<8><<<dim3((n_embd + 31) / 32), dim3(256), 0, s>>>(W, (const q8_1_blk*)Xq, dynamic, base_kernel, x_inout, n_embd, k, group_size, side);
         return 0;

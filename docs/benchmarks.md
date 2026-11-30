@@ -42,12 +42,27 @@ Warm end-to-end wall time including Qwen3 text encoding, DiT denoising (`128x64x
 | `512x512` | 16 | **`2.80 s`** (`2.57s` denoise, `0.18s` VAE) | `3.40 s` | `3.91 s` | **`1.21x`** |
 | `1024x1024` | 4 | **`3.27 s`** (`2.47s` denoise, `0.75s` VAE) | `4.68 s` | `4.80 s` | **`1.43x`** |
 | `1024x1024` | 16 | **`11.18 s`** (`10.36s` denoise, `0.75s` VAE) | `16.46 s` | `16.74 s` | **`1.47x`** |
-| `2048x2048` (`2K`) | 4 | **`23.45 s`** (`19.22s` denoise, `4.12s` VAE) | `31.86 s` | `38.63 s` | **`1.36x`** |
-| `3840x2160` (`4K`) | 4 | **`71.88 s`** (`63.75s` denoise, `7.98s` VAE) | `89.28 s` | `109.40 s` | **`1.24x`** |
+| `2048x2048` (`2K`) | 4 | **`23.01 s`** (`18.89s` denoise, `4.05s` VAE) | `31.86 s` | `38.63 s` | **`1.38x`** |
+| `3840x2160` (`4K`) | 4 | **`71.76 s`** (`63.65s` denoise, `7.95s` VAE) | `89.28 s` | `109.40 s` | **`1.24x`** |
+
+### Apple Silicon General LLM & ANE Subgraph Benchmarks
+
+| Platform | Workload | Measured | Notes |
+| --- | --- | ---: | --- |
+| **Apple M5 Max (Metal 4 NAX)** | Qwen3-0.6B MLX 4-bit (`StandardLlm`, NAX FlashAttention + fused F16 SwiGLU) | **`230 tok/s`** (`0.27 s` e2e HTTP) | `mtl_nax_llm_gqa_prefill` + `mtl_rad_llm_act_mul_f16` |
+| **Apple M4 Pro (Metal + ANE)** | Fused CoreML ANE ViT MLP (`fc1 -> GELU -> fc2`, `B=1024, E=1024, FF=4096`) | **`3.91 ms`** (`4.39 TFLOPS`) | Single `.mlmodelc` on Neural Engine (`MLComputeUnitsCPUAndNeuralEngine`) |
 
 ---
 
-## AMD Radeon AI PRO R9700 (`gfx1201`, ROCm)
+## AMD Radeon AI PRO R9700 (`gfx1201`, ROCm 10.2)
+
+### FLUX.3 Klein & General LLM RDNA 4 WMMA Kernels (`gfx1201`)
+
+| Kernel (`kernels/rocm/rad_flux.hip` / `rad_wmma_gemm.hip`) | Shape | Latency | Effective Throughput |
+| --- | --- | ---: | ---: |
+| `rad_gemm_q4_0_wmma` (DiT Q4_0 Linear) | `3072 x 3072, B=1024` | **`0.24 ms`** | **`82.1 TFLOPS`** |
+| `rad_flux_bidir_attn` (RDNA 4 FP16 WMMA FlashAttention) | `seq=1024, 24H, dh=128` | **`0.42 ms`** | **`30.9 TFLOPS`** (`1.9e-5` parity) |
+| `rad_vae_conv2d` (Coalesced `im2col_f16` + RDNA 4 WMMA `64x64`) | `256 -> 256, 3x3, 64x64` | **`0.31 ms`** | **`15.5 TFLOPS`** |
 
 ### Single-User Decode & Prefill (RAD vs Stock `llama.cpp` & RTX PRO 6000 Blackwell)
 

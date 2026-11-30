@@ -24,7 +24,7 @@ fn load_st_f32(st: &SafetensorsFile, name: &str) -> Result<DevBuf> {
     src.copy_from(bytes, None).map_err(he)?;
     let dst = DevBuf::new(n * 4).map_err(he)?;
     unsafe {
-        ops::ink_bf16_to_f32(std::ptr::null_mut(), src.ptr as *const u16, dst.ptr as *mut f32, n);
+        ops::rad_bf16_to_f32(std::ptr::null_mut(), src.ptr as *const u16, dst.ptr as *mut f32, n);
         rad_hip::hipStreamSynchronize(std::ptr::null_mut());
     }
     drop(src);
@@ -44,7 +44,7 @@ fn load_st_linear_q8(st: &SafetensorsFile, name: &str) -> Result<DevWeight> {
     src.copy_from(bytes, None).map_err(he)?;
     let dst = DevBuf::new(n * rbytes).map_err(he)?;
     unsafe {
-        ops::ink_bf16_to_q8_soa(std::ptr::null_mut(), src.ptr as *const u16, dst.ptr as *mut u8, n, nblk as i32);
+        ops::rad_bf16_to_q8_soa(std::ptr::null_mut(), src.ptr as *const u16, dst.ptr as *mut u8, n, nblk as i32);
         rad_hip::hipStreamSynchronize(std::ptr::null_mut());
     }
     drop(src);
@@ -67,7 +67,7 @@ fn load_st_linear(st: &SafetensorsFile, name: &str, to_q4: bool) -> Result<DevWe
     let rbytes = nblk * 16 + ((nblk * 2 + 15) & !15);
     let dst = DevBuf::new(n * rbytes).map_err(he)?;
     unsafe {
-        ops::ink_bf16_to_q4_0(std::ptr::null_mut(), src.ptr as *const u16, dst.ptr as *mut u8, n, nblk as i32);
+        ops::rad_bf16_to_q4_0(std::ptr::null_mut(), src.ptr as *const u16, dst.ptr as *mut u8, n, nblk as i32);
         rad_hip::hipStreamSynchronize(std::ptr::null_mut());
     }
     drop(src);
@@ -400,19 +400,19 @@ impl DFlash2Drafter {
     unsafe fn gemm_w(&self, s: HipStream, w: &DevWeight, x_f32: *const f32, xq: *const core::ffi::c_void, y: *mut f32, n: i32, k: i32, b: i32) {
         match w.ty {
             WeightType::Q4_0 if b >= 12 => {
-                ops::ink_gemm_q4_0_wmma(s, w.buf.ptr as *const u8, xq, y, n, k, b);
+                ops::rad_gemm_q4_0_wmma(s, w.buf.ptr as *const u8, xq, y, n, k, b);
             }
             WeightType::Q4_0 => {
-                ops::ink_gemm_q4_0_sudot4(s, w.buf.ptr as *const u8, xq, y, n, k, b);
+                ops::rad_gemm_q4_0_sudot4(s, w.buf.ptr as *const u8, xq, y, n, k, b);
             }
             WeightType::Bf16 => {
-                ops::ink_gemm_bf16(s, w.buf.ptr as *const u16, x_f32, y, n, k, b);
+                ops::rad_gemm_bf16(s, w.buf.ptr as *const u16, x_f32, y, n, k, b);
             }
             WeightType::Q8_0Soa => {
-                ops::ink_gemm_q8_soa_sudot4(s, w.buf.ptr as *const u8, xq, y, n, k, b);
+                ops::rad_gemm_q8_soa_sudot4(s, w.buf.ptr as *const u8, xq, y, n, k, b);
             }
             _ => {
-                ops::ink_gemm_q8_0_sudot4(s, w.buf.ptr as *const u8, xq, y, n, k, b);
+                ops::rad_gemm_q8_0_sudot4(s, w.buf.ptr as *const u8, xq, y, n, k, b);
             }
         }
     }
@@ -429,20 +429,20 @@ impl DFlash2Drafter {
         self.d_pos.copy_from(&pos.to_le_bytes(), Some(self.stream)).map_err(he)?;
         unsafe {
             if self.fc.ty == WeightType::Q4_0 {
-                ops::ink_quantize_q8_1(self.stream, feats_ptr, self.xq.ptr, 4 * e, 1);
-                ops::ink_gemm_q4_0_sudot4(self.stream, self.fc.buf.ptr as *const u8, self.xq.ptr, self.ctx_proj.ptr as *mut f32, e, 4 * e, 1);
+                ops::rad_quantize_q8_1(self.stream, feats_ptr, self.xq.ptr, 4 * e, 1);
+                ops::rad_gemm_q4_0_sudot4(self.stream, self.fc.buf.ptr as *const u8, self.xq.ptr, self.ctx_proj.ptr as *mut f32, e, 4 * e, 1);
             } else {
-                ops::ink_gemv_bf16(self.stream, self.fc.buf.ptr as *const u16, feats_ptr, self.ctx_proj.ptr as *mut f32, e, 4 * e);
+                ops::rad_gemv_bf16(self.stream, self.fc.buf.ptr as *const u16, feats_ptr, self.ctx_proj.ptr as *mut f32, e, 4 * e);
             }
-            ops::ink_rmsnorm(self.stream, self.ctx_proj.ptr as *const f32, self.hidden_norm.ptr as *const f32, self.ctx_normed.ptr as *mut f32, e, self.eps);
+            ops::rad_rmsnorm(self.stream, self.ctx_proj.ptr as *const f32, self.hidden_norm.ptr as *const f32, self.ctx_normed.ptr as *mut f32, e, self.eps);
             if self.layers[0].wk.ty == WeightType::Q4_0 {
-                ops::ink_quantize_q8_1(self.stream, self.ctx_normed.ptr as *const f32, self.xq.ptr, e, 1);
+                ops::rad_quantize_q8_1(self.stream, self.ctx_normed.ptr as *const f32, self.xq.ptr, e, 1);
             }
             for l in &self.layers {
                 let kv_off = seq * self.n_head_kv * l.max_ctx * self.dh;
                 self.gemm_w(self.stream, &l.wk, self.ctx_normed.ptr as *const f32, self.xq.ptr, self.ctx_k.ptr as *mut f32, kv_dim, e, 1);
                 self.gemm_w(self.stream, &l.wv, self.ctx_normed.ptr as *const f32, self.xq.ptr, self.ctx_v.ptr as *mut f32, kv_dim, e, 1);
-                ops::ink_dspark_rope_norm_ctx(
+                ops::rad_dspark_rope_norm_ctx(
                     self.stream,
                     self.ctx_k.ptr as *const f32,
                     self.ctx_v.ptr as *const f32,
@@ -484,25 +484,25 @@ impl DFlash2Drafter {
         let e = self.n_embd as i32;
         let kv_dim = (self.n_head_kv * self.dh) as i32;
         let ci = n_tok as i32;
-        ops::ink_gather_dspark_feats_batch(s, bsc_feats, self.inj_feats.ptr as *mut f32, 0, max_batch as i32, e, ci);
+        ops::rad_gather_dspark_feats_batch(s, bsc_feats, self.inj_feats.ptr as *mut f32, 0, max_batch as i32, e, ci);
         if self.fc.ty == WeightType::Q4_0 {
-            ops::ink_quantize_q8_1(s, self.inj_feats.ptr as *const f32, self.inj_xq.ptr, 4 * e, ci);
+            ops::rad_quantize_q8_1(s, self.inj_feats.ptr as *const f32, self.inj_xq.ptr, 4 * e, ci);
         }
         self.gemm_w(s, &self.fc, self.inj_feats.ptr as *const f32, self.inj_xq.ptr, self.inj_proj.ptr as *mut f32, e, 4 * e, ci);
         if self.layers[0].wk.ty == WeightType::Q4_0 {
-            ops::ink_dflash2_rmsnorm_q8(s, self.inj_proj.ptr as *const f32, self.hidden_norm.ptr as *const f32, self.inj_normed.ptr as *mut f32, self.inj_xq.ptr, e, ci, self.eps);
+            ops::rad_dflash2_rmsnorm_q8(s, self.inj_proj.ptr as *const f32, self.hidden_norm.ptr as *const f32, self.inj_normed.ptr as *mut f32, self.inj_xq.ptr, e, ci, self.eps);
         } else {
-            ops::ink_rmsnorm_batch(s, self.inj_proj.ptr as *const f32, self.hidden_norm.ptr as *const f32, self.inj_normed.ptr as *mut f32, e, ci, self.eps);
+            ops::rad_rmsnorm_batch(s, self.inj_proj.ptr as *const f32, self.hidden_norm.ptr as *const f32, self.inj_normed.ptr as *mut f32, e, ci, self.eps);
         }
         for l in &self.layers {
             let kv_off = seq * self.n_head_kv * l.max_ctx * self.dh;
             if l.wk.ty == WeightType::Q4_0 && l.wv.ty == WeightType::Q4_0 && n_tok <= 8 {
-                ops::ink_dflash2_kv_q4(s, l.wk.buf.ptr as *const u8, l.wv.buf.ptr as *const u8, self.inj_xq.ptr, self.inj_k.ptr as *mut f32, self.inj_v.ptr as *mut f32, kv_dim, e, ci);
+                ops::rad_dflash2_kv_q4(s, l.wk.buf.ptr as *const u8, l.wv.buf.ptr as *const u8, self.inj_xq.ptr, self.inj_k.ptr as *mut f32, self.inj_v.ptr as *mut f32, kv_dim, e, ci);
             } else {
                 self.gemm_w(s, &l.wk, self.inj_normed.ptr as *const f32, self.inj_xq.ptr, self.inj_k.ptr as *mut f32, kv_dim, e, ci);
                 self.gemm_w(s, &l.wv, self.inj_normed.ptr as *const f32, self.inj_xq.ptr, self.inj_v.ptr as *mut f32, kv_dim, e, ci);
             }
-            ops::ink_dflash2_rope_norm_ctx_batch_dpos(
+            ops::rad_dflash2_rope_norm_ctx_batch_dpos(
                 s,
                 self.inj_k.ptr as *const f32,
                 self.inj_v.ptr as *const f32,
@@ -546,7 +546,7 @@ impl DFlash2Drafter {
             let chunk = (n_tok - off).min(256);
             let ci = chunk as i32;
             unsafe {
-                ops::ink_gather_dspark_feats_batch(
+                ops::rad_gather_dspark_feats_batch(
                     self.stream,
                     bsc_feats,
                     self.inj_feats.ptr as *mut f32,
@@ -556,19 +556,19 @@ impl DFlash2Drafter {
                     ci,
                 );
                 if self.fc.ty == WeightType::Q4_0 {
-                    ops::ink_quantize_q8_1(self.stream, self.inj_feats.ptr as *const f32, self.inj_xq.ptr, 4 * e, ci);
+                    ops::rad_quantize_q8_1(self.stream, self.inj_feats.ptr as *const f32, self.inj_xq.ptr, 4 * e, ci);
                 }
                 self.gemm_w(self.stream, &self.fc, self.inj_feats.ptr as *const f32, self.inj_xq.ptr, self.inj_proj.ptr as *mut f32, e, 4 * e, ci);
                 if self.layers[0].wk.ty == WeightType::Q4_0 {
-                    ops::ink_dflash2_rmsnorm_q8(self.stream, self.inj_proj.ptr as *const f32, self.hidden_norm.ptr as *const f32, self.inj_normed.ptr as *mut f32, self.inj_xq.ptr, e, ci, self.eps);
+                    ops::rad_dflash2_rmsnorm_q8(self.stream, self.inj_proj.ptr as *const f32, self.hidden_norm.ptr as *const f32, self.inj_normed.ptr as *mut f32, self.inj_xq.ptr, e, ci, self.eps);
                 } else {
-                    ops::ink_rmsnorm_batch(self.stream, self.inj_proj.ptr as *const f32, self.hidden_norm.ptr as *const f32, self.inj_normed.ptr as *mut f32, e, ci, self.eps);
+                    ops::rad_rmsnorm_batch(self.stream, self.inj_proj.ptr as *const f32, self.hidden_norm.ptr as *const f32, self.inj_normed.ptr as *mut f32, e, ci, self.eps);
                 }
                 for l in &self.layers {
                     let kv_off = seq * self.n_head_kv * l.max_ctx * self.dh;
                     self.gemm_w(self.stream, &l.wk, self.inj_normed.ptr as *const f32, self.inj_xq.ptr, self.inj_k.ptr as *mut f32, kv_dim, e, ci);
                     self.gemm_w(self.stream, &l.wv, self.inj_normed.ptr as *const f32, self.inj_xq.ptr, self.inj_v.ptr as *mut f32, kv_dim, e, ci);
-                    ops::ink_dflash2_rope_norm_ctx_batch(
+                    ops::rad_dflash2_rope_norm_ctx_batch(
                         self.stream,
                         self.inj_k.ptr as *const f32,
                         self.inj_v.ptr as *const f32,
@@ -621,21 +621,21 @@ impl DFlash2Drafter {
 
         for l in &self.layers {
             if l.attn_conv_proj.ty != WeightType::Bf16 {
-                ops::ink_dflash2_rmsnorm_q8(s, self.x.ptr as *const f32, l.input_norm.ptr as *const f32, self.x_norm.ptr as *mut f32, self.xq.ptr, e, tot_b, self.eps);
+                ops::rad_dflash2_rmsnorm_q8(s, self.x.ptr as *const f32, l.input_norm.ptr as *const f32, self.x_norm.ptr as *mut f32, self.xq.ptr, e, tot_b, self.eps);
             } else {
-                ops::ink_rmsnorm_batch(s, self.x.ptr as *const f32, l.input_norm.ptr as *const f32, self.x_norm.ptr as *mut f32, e, tot_b, self.eps);
+                ops::rad_rmsnorm_batch(s, self.x.ptr as *const f32, l.input_norm.ptr as *const f32, self.x_norm.ptr as *mut f32, e, tot_b, self.eps);
             }
             self.gemm_w(s, &l.attn_conv_proj, self.x_norm.ptr as *const f32, self.xq.ptr, self.dyn_buf.ptr as *mut f32, dyn_dim, e, tot_b);
             if l.wq.ty == WeightType::Q4_0 || nax_bf16 {
-                ops::ink_dflash2_conv_q8(s, self.x_norm.ptr as *const f32, self.dyn_buf.ptr as *const f32, l.attn_conv_base.ptr as *const f32, self.xq.ptr, e, ki, gs, 0, tot_b);
+                ops::rad_dflash2_conv_q8(s, self.x_norm.ptr as *const f32, self.dyn_buf.ptr as *const f32, l.attn_conv_base.ptr as *const f32, self.xq.ptr, e, ki, gs, 0, tot_b);
             } else {
-                ops::ink_dflash2_conv(s, self.x_norm.ptr as *const f32, self.dyn_buf.ptr as *const f32, l.attn_conv_base.ptr as *const f32, self.x_conv.ptr as *mut f32, e, ki, gs, 0, tot_b);
+                ops::rad_dflash2_conv(s, self.x_norm.ptr as *const f32, self.dyn_buf.ptr as *const f32, l.attn_conv_base.ptr as *const f32, self.x_conv.ptr as *mut f32, e, ki, gs, 0, tot_b);
             }
             #[cfg(target_os = "macos")]
             if nax_bf16 {
-                ops::ink_dflash2_qkv_bf16(s, l.wq.buf.ptr as *const u16, l.wk.buf.ptr as *const u16, l.wv.buf.ptr as *const u16, self.xq.ptr, self.q.ptr as *mut f32, self.k.ptr as *mut f32, self.v.ptr as *mut f32, e, q_dim, kv_dim, tot_b);
+                ops::rad_dflash2_qkv_bf16(s, l.wq.buf.ptr as *const u16, l.wk.buf.ptr as *const u16, l.wv.buf.ptr as *const u16, self.xq.ptr, self.q.ptr as *mut f32, self.k.ptr as *mut f32, self.v.ptr as *mut f32, e, q_dim, kv_dim, tot_b);
             } else if l.wq.ty == WeightType::Q4_0 && (tot_b == 4 || tot_b == 6 || tot_b == 8) {
-                ops::ink_dflash2_qkv_q4(s, l.wq.buf.ptr as *const u8, l.wk.buf.ptr as *const u8, l.wv.buf.ptr as *const u8, self.xq.ptr, self.q.ptr as *mut f32, self.k.ptr as *mut f32, self.v.ptr as *mut f32, e, q_dim, kv_dim, tot_b);
+                ops::rad_dflash2_qkv_q4(s, l.wq.buf.ptr as *const u8, l.wk.buf.ptr as *const u8, l.wv.buf.ptr as *const u8, self.xq.ptr, self.q.ptr as *mut f32, self.k.ptr as *mut f32, self.v.ptr as *mut f32, e, q_dim, kv_dim, tot_b);
             } else {
                 self.gemm_w(s, &l.wq, self.x_conv.ptr as *const f32, self.xq.ptr, self.q.ptr as *mut f32, q_dim, e, tot_b);
                 self.gemm_w(s, &l.wk, self.x_conv.ptr as *const f32, self.xq.ptr, self.k.ptr as *mut f32, kv_dim, e, tot_b);
@@ -643,7 +643,7 @@ impl DFlash2Drafter {
             }
             #[cfg(not(target_os = "macos"))]
             if l.wq.ty == WeightType::Q4_0 && (tot_b == 4 || tot_b == 6 || tot_b == 8) {
-                ops::ink_dflash2_qkv_q4(s, l.wq.buf.ptr as *const u8, l.wk.buf.ptr as *const u8, l.wv.buf.ptr as *const u8, self.xq.ptr, self.q.ptr as *mut f32, self.k.ptr as *mut f32, self.v.ptr as *mut f32, e, q_dim, kv_dim, tot_b);
+                ops::rad_dflash2_qkv_q4(s, l.wq.buf.ptr as *const u8, l.wk.buf.ptr as *const u8, l.wv.buf.ptr as *const u8, self.xq.ptr, self.q.ptr as *mut f32, self.k.ptr as *mut f32, self.v.ptr as *mut f32, e, q_dim, kv_dim, tot_b);
             } else {
                 self.gemm_w(s, &l.wq, self.x_conv.ptr as *const f32, self.xq.ptr, self.q.ptr as *mut f32, q_dim, e, tot_b);
                 self.gemm_w(s, &l.wk, self.x_conv.ptr as *const f32, self.xq.ptr, self.k.ptr as *mut f32, kv_dim, e, tot_b);
@@ -651,7 +651,7 @@ impl DFlash2Drafter {
             }
 
             if let Some(seq) = single_seq {
-                ops::ink_dspark_rope_norm_qk(
+                ops::rad_dspark_rope_norm_qk(
                     s,
                     self.q.ptr as *mut f32,
                     self.k.ptr as *mut f32,
@@ -666,7 +666,7 @@ impl DFlash2Drafter {
                 );
                 let kv_off = seq * self.n_head_kv * l.max_ctx * self.dh;
                 if (l.wo.ty == WeightType::Q4_0 || nax_bf16) && self.dh == 128 && k_len <= 8 && self.n_head == 4 * self.n_head_kv && self.n_head <= 32 {
-                    ops::ink_dspark_attn_wmma_q8(
+                    ops::rad_dspark_attn_wmma_q8(
                         s,
                         self.q.ptr as *const f32,
                         self.k.ptr as *const f32,
@@ -684,7 +684,7 @@ impl DFlash2Drafter {
                         l.max_ctx as i32,
                     );
                 } else if l.wo.ty == WeightType::Q4_0 && self.dh == 128 && k_len <= 8 && self.n_head <= 32 {
-                    ops::ink_dspark_attn_q8(
+                    ops::rad_dspark_attn_q8(
                         s,
                         self.q.ptr as *const f32,
                         self.k.ptr as *const f32,
@@ -702,7 +702,7 @@ impl DFlash2Drafter {
                         l.max_ctx as i32,
                     );
                 } else {
-                    ops::ink_dspark_attn(
+                    ops::rad_dspark_attn(
                         s,
                         self.q.ptr as *const f32,
                         self.k.ptr as *const f32,
@@ -720,11 +720,11 @@ impl DFlash2Drafter {
                         l.max_ctx as i32,
                     );
                     if l.wo.ty == WeightType::Q4_0 {
-                        ops::ink_quantize_q8_1(s, self.attn_out.ptr as *const f32, self.xq.ptr, q_dim, tot_b);
+                        ops::rad_quantize_q8_1(s, self.attn_out.ptr as *const f32, self.xq.ptr, q_dim, tot_b);
                     }
                 }
             } else {
-                ops::ink_dspark_rope_norm_qk_multi(
+                ops::rad_dspark_rope_norm_qk_multi(
                     s,
                     self.q.ptr as *mut f32,
                     self.k.ptr as *mut f32,
@@ -738,7 +738,7 @@ impl DFlash2Drafter {
                     self.dh as i32,
                     self.freq_base,
                 );
-                ops::ink_dspark_attn_multi(
+                ops::rad_dspark_attn_multi(
                     s,
                     self.q.ptr as *const f32,
                     self.k.ptr as *const f32,
@@ -758,85 +758,85 @@ impl DFlash2Drafter {
                     l.max_ctx as i32,
                 );
                 if l.wo.ty == WeightType::Q4_0 {
-                    ops::ink_quantize_q8_1(s, self.attn_out.ptr as *const f32, self.xq.ptr, q_dim, tot_b);
+                    ops::rad_quantize_q8_1(s, self.attn_out.ptr as *const f32, self.xq.ptr, q_dim, tot_b);
                 }
             }
 
             #[cfg(target_os = "macos")]
             if nax_bf16 && n_users == 1 {
-                ops::ink_dflash2_proj_conv_add_bf16(s, l.wo.buf.ptr as *const u16, self.xq.ptr, self.dyn_buf.ptr as *const f32, l.attn_conv_base.ptr as *const f32, self.x.ptr as *mut f32, e, q_dim, gs, 1, tot_b);
+                ops::rad_dflash2_proj_conv_add_bf16(s, l.wo.buf.ptr as *const u16, self.xq.ptr, self.dyn_buf.ptr as *const f32, l.attn_conv_base.ptr as *const f32, self.x.ptr as *mut f32, e, q_dim, gs, 1, tot_b);
             } else if l.wo.ty == WeightType::Q4_0 && n_users == 1 && (tot_b == 4 || tot_b == 6 || tot_b == 8) {
-                ops::ink_dflash2_proj_conv_add_q4(s, l.wo.buf.ptr as *const u8, self.xq.ptr, self.dyn_buf.ptr as *const f32, l.attn_conv_base.ptr as *const f32, self.x.ptr as *mut f32, e, q_dim, gs, 1, tot_b);
+                ops::rad_dflash2_proj_conv_add_q4(s, l.wo.buf.ptr as *const u8, self.xq.ptr, self.dyn_buf.ptr as *const f32, l.attn_conv_base.ptr as *const f32, self.x.ptr as *mut f32, e, q_dim, gs, 1, tot_b);
             } else {
                 self.gemm_w(s, &l.wo, self.attn_out.ptr as *const f32, self.xq.ptr, self.o_out.ptr as *mut f32, e, q_dim, tot_b);
-                ops::ink_dflash2_conv_add(s, self.o_out.ptr as *const f32, self.dyn_buf.ptr as *const f32, l.attn_conv_base.ptr as *const f32, self.x.ptr as *mut f32, e, ki, gs, 1, tot_b);
+                ops::rad_dflash2_conv_add(s, self.o_out.ptr as *const f32, self.dyn_buf.ptr as *const f32, l.attn_conv_base.ptr as *const f32, self.x.ptr as *mut f32, e, ki, gs, 1, tot_b);
             }
             #[cfg(not(target_os = "macos"))]
             if l.wo.ty == WeightType::Q4_0 && n_users == 1 && (tot_b == 4 || tot_b == 6 || tot_b == 8) {
-                ops::ink_dflash2_proj_conv_add_q4(s, l.wo.buf.ptr as *const u8, self.xq.ptr, self.dyn_buf.ptr as *const f32, l.attn_conv_base.ptr as *const f32, self.x.ptr as *mut f32, e, q_dim, gs, 1, tot_b);
+                ops::rad_dflash2_proj_conv_add_q4(s, l.wo.buf.ptr as *const u8, self.xq.ptr, self.dyn_buf.ptr as *const f32, l.attn_conv_base.ptr as *const f32, self.x.ptr as *mut f32, e, q_dim, gs, 1, tot_b);
             } else {
                 self.gemm_w(s, &l.wo, self.attn_out.ptr as *const f32, self.xq.ptr, self.o_out.ptr as *mut f32, e, q_dim, tot_b);
-                ops::ink_dflash2_conv_add(s, self.o_out.ptr as *const f32, self.dyn_buf.ptr as *const f32, l.attn_conv_base.ptr as *const f32, self.x.ptr as *mut f32, e, ki, gs, 1, tot_b);
+                ops::rad_dflash2_conv_add(s, self.o_out.ptr as *const f32, self.dyn_buf.ptr as *const f32, l.attn_conv_base.ptr as *const f32, self.x.ptr as *mut f32, e, ki, gs, 1, tot_b);
             }
 
             if l.mlp_conv_proj.ty != WeightType::Bf16 {
-                ops::ink_dflash2_rmsnorm_q8(s, self.x.ptr as *const f32, l.post_attn_norm.ptr as *const f32, self.x_norm.ptr as *mut f32, self.xq.ptr, e, tot_b, self.eps);
+                ops::rad_dflash2_rmsnorm_q8(s, self.x.ptr as *const f32, l.post_attn_norm.ptr as *const f32, self.x_norm.ptr as *mut f32, self.xq.ptr, e, tot_b, self.eps);
             } else {
-                ops::ink_rmsnorm_batch(s, self.x.ptr as *const f32, l.post_attn_norm.ptr as *const f32, self.x_norm.ptr as *mut f32, e, tot_b, self.eps);
+                ops::rad_rmsnorm_batch(s, self.x.ptr as *const f32, l.post_attn_norm.ptr as *const f32, self.x_norm.ptr as *mut f32, e, tot_b, self.eps);
             }
             self.gemm_w(s, &l.mlp_conv_proj, self.x_norm.ptr as *const f32, self.xq.ptr, self.dyn_buf.ptr as *mut f32, dyn_dim, e, tot_b);
             if l.gate_proj.ty == WeightType::Q4_0 || nax_bf16 {
-                ops::ink_dflash2_conv_q8(s, self.x_norm.ptr as *const f32, self.dyn_buf.ptr as *const f32, l.mlp_conv_base.ptr as *const f32, self.xq.ptr, e, ki, gs, 0, tot_b);
+                ops::rad_dflash2_conv_q8(s, self.x_norm.ptr as *const f32, self.dyn_buf.ptr as *const f32, l.mlp_conv_base.ptr as *const f32, self.xq.ptr, e, ki, gs, 0, tot_b);
             } else {
-                ops::ink_dflash2_conv(s, self.x_norm.ptr as *const f32, self.dyn_buf.ptr as *const f32, l.mlp_conv_base.ptr as *const f32, self.x_conv.ptr as *mut f32, e, ki, gs, 0, tot_b);
+                ops::rad_dflash2_conv(s, self.x_norm.ptr as *const f32, self.dyn_buf.ptr as *const f32, l.mlp_conv_base.ptr as *const f32, self.x_conv.ptr as *mut f32, e, ki, gs, 0, tot_b);
             }
             #[cfg(target_os = "macos")]
             if l.gate_proj.ty == WeightType::Q4_0 && l.down_proj.ty == WeightType::Q4_0 && (tot_b == 4 || tot_b == 6 || tot_b == 8) {
-                ops::ink_dflash2_gu_swiglu_q8(s, l.gate_proj.buf.ptr as *const u8, l.up_proj.buf.ptr as *const u8, self.xq.ptr, self.gate.ptr, self.n_ff as i32, e, tot_b);
+                ops::rad_dflash2_gu_swiglu_q8(s, l.gate_proj.buf.ptr as *const u8, l.up_proj.buf.ptr as *const u8, self.xq.ptr, self.gate.ptr, self.n_ff as i32, e, tot_b);
                 if n_users == 1 {
-                    ops::ink_dflash2_proj_conv_add_q4(s, l.down_proj.buf.ptr as *const u8, self.gate.ptr, self.dyn_buf.ptr as *const f32, l.mlp_conv_base.ptr as *const f32, self.x.ptr as *mut f32, e, self.n_ff as i32, gs, 1, tot_b);
+                    ops::rad_dflash2_proj_conv_add_q4(s, l.down_proj.buf.ptr as *const u8, self.gate.ptr, self.dyn_buf.ptr as *const f32, l.mlp_conv_base.ptr as *const f32, self.x.ptr as *mut f32, e, self.n_ff as i32, gs, 1, tot_b);
                 } else {
                     self.gemm_w(s, &l.down_proj, self.gate.ptr as *const f32, self.gate.ptr, self.ffn_out.ptr as *mut f32, e, self.n_ff as i32, tot_b);
-                    ops::ink_dflash2_conv_add(s, self.ffn_out.ptr as *const f32, self.dyn_buf.ptr as *const f32, l.mlp_conv_base.ptr as *const f32, self.x.ptr as *mut f32, e, ki, gs, 1, tot_b);
+                    ops::rad_dflash2_conv_add(s, self.ffn_out.ptr as *const f32, self.dyn_buf.ptr as *const f32, l.mlp_conv_base.ptr as *const f32, self.x.ptr as *mut f32, e, ki, gs, 1, tot_b);
                 }
             } else if nax_bf16 && n_users == 1 {
-                ops::ink_dflash2_gu_swiglu_bf16(s, l.gate_proj.buf.ptr as *const u16, l.up_proj.buf.ptr as *const u16, self.xq.ptr, self.gate.ptr, self.n_ff as i32, e, tot_b);
-                ops::ink_dflash2_proj_conv_add_bf16(s, l.down_proj.buf.ptr as *const u16, self.gate.ptr, self.dyn_buf.ptr as *const f32, l.mlp_conv_base.ptr as *const f32, self.x.ptr as *mut f32, e, self.n_ff as i32, gs, 1, tot_b);
+                ops::rad_dflash2_gu_swiglu_bf16(s, l.gate_proj.buf.ptr as *const u16, l.up_proj.buf.ptr as *const u16, self.xq.ptr, self.gate.ptr, self.n_ff as i32, e, tot_b);
+                ops::rad_dflash2_proj_conv_add_bf16(s, l.down_proj.buf.ptr as *const u16, self.gate.ptr, self.dyn_buf.ptr as *const f32, l.mlp_conv_base.ptr as *const f32, self.x.ptr as *mut f32, e, self.n_ff as i32, gs, 1, tot_b);
             } else {
                 self.gemm_w(s, &l.gate_proj, self.x_conv.ptr as *const f32, self.xq.ptr, self.gate.ptr as *mut f32, self.n_ff as i32, e, tot_b);
                 self.gemm_w(s, &l.up_proj, self.x_conv.ptr as *const f32, self.xq.ptr, self.up.ptr as *mut f32, self.n_ff as i32, e, tot_b);
                 if l.down_proj.ty == WeightType::Q4_0 {
-                    ops::ink_dspark_swiglu_q8(s, self.gate.ptr as *const f32, self.up.ptr as *const f32, self.xq.ptr, self.n_ff as i32, tot_b);
+                    ops::rad_dspark_swiglu_q8(s, self.gate.ptr as *const f32, self.up.ptr as *const f32, self.xq.ptr, self.n_ff as i32, tot_b);
                 } else {
-                    ops::ink_dspark_swiglu(s, self.gate.ptr as *const f32, self.up.ptr as *const f32, self.gate.ptr as *mut f32, tot_b * self.n_ff as i32);
+                    ops::rad_dspark_swiglu(s, self.gate.ptr as *const f32, self.up.ptr as *const f32, self.gate.ptr as *mut f32, tot_b * self.n_ff as i32);
                 }
                 self.gemm_w(s, &l.down_proj, self.gate.ptr as *const f32, self.xq.ptr, self.ffn_out.ptr as *mut f32, e, self.n_ff as i32, tot_b);
-                ops::ink_dflash2_conv_add(s, self.ffn_out.ptr as *const f32, self.dyn_buf.ptr as *const f32, l.mlp_conv_base.ptr as *const f32, self.x.ptr as *mut f32, e, ki, gs, 1, tot_b);
+                ops::rad_dflash2_conv_add(s, self.ffn_out.ptr as *const f32, self.dyn_buf.ptr as *const f32, l.mlp_conv_base.ptr as *const f32, self.x.ptr as *mut f32, e, ki, gs, 1, tot_b);
             }
             #[cfg(not(target_os = "macos"))]
             if l.gate_proj.ty == WeightType::Q4_0 && l.down_proj.ty == WeightType::Q4_0 && (tot_b == 4 || tot_b == 6 || tot_b == 8) {
-                ops::ink_dflash2_gu_swiglu_q8(s, l.gate_proj.buf.ptr as *const u8, l.up_proj.buf.ptr as *const u8, self.xq.ptr, self.gate.ptr, self.n_ff as i32, e, tot_b);
+                ops::rad_dflash2_gu_swiglu_q8(s, l.gate_proj.buf.ptr as *const u8, l.up_proj.buf.ptr as *const u8, self.xq.ptr, self.gate.ptr, self.n_ff as i32, e, tot_b);
                 if n_users == 1 {
-                    ops::ink_dflash2_proj_conv_add_q4(s, l.down_proj.buf.ptr as *const u8, self.gate.ptr, self.dyn_buf.ptr as *const f32, l.mlp_conv_base.ptr as *const f32, self.x.ptr as *mut f32, e, self.n_ff as i32, gs, 1, tot_b);
+                    ops::rad_dflash2_proj_conv_add_q4(s, l.down_proj.buf.ptr as *const u8, self.gate.ptr, self.dyn_buf.ptr as *const f32, l.mlp_conv_base.ptr as *const f32, self.x.ptr as *mut f32, e, self.n_ff as i32, gs, 1, tot_b);
                 } else {
                     self.gemm_w(s, &l.down_proj, self.gate.ptr as *const f32, self.gate.ptr, self.ffn_out.ptr as *mut f32, e, self.n_ff as i32, tot_b);
-                    ops::ink_dflash2_conv_add(s, self.ffn_out.ptr as *const f32, self.dyn_buf.ptr as *const f32, l.mlp_conv_base.ptr as *const f32, self.x.ptr as *mut f32, e, ki, gs, 1, tot_b);
+                    ops::rad_dflash2_conv_add(s, self.ffn_out.ptr as *const f32, self.dyn_buf.ptr as *const f32, l.mlp_conv_base.ptr as *const f32, self.x.ptr as *mut f32, e, ki, gs, 1, tot_b);
                 }
             } else {
                 self.gemm_w(s, &l.gate_proj, self.x_conv.ptr as *const f32, self.xq.ptr, self.gate.ptr as *mut f32, self.n_ff as i32, e, tot_b);
                 self.gemm_w(s, &l.up_proj, self.x_conv.ptr as *const f32, self.xq.ptr, self.up.ptr as *mut f32, self.n_ff as i32, e, tot_b);
                 if l.down_proj.ty == WeightType::Q4_0 {
-                    ops::ink_dspark_swiglu_q8(s, self.gate.ptr as *const f32, self.up.ptr as *const f32, self.xq.ptr, self.n_ff as i32, tot_b);
+                    ops::rad_dspark_swiglu_q8(s, self.gate.ptr as *const f32, self.up.ptr as *const f32, self.xq.ptr, self.n_ff as i32, tot_b);
                 } else {
-                    ops::ink_dspark_swiglu(s, self.gate.ptr as *const f32, self.up.ptr as *const f32, self.gate.ptr as *mut f32, tot_b * self.n_ff as i32);
+                    ops::rad_dspark_swiglu(s, self.gate.ptr as *const f32, self.up.ptr as *const f32, self.gate.ptr as *mut f32, tot_b * self.n_ff as i32);
                 }
                 self.gemm_w(s, &l.down_proj, self.gate.ptr as *const f32, self.xq.ptr, self.ffn_out.ptr as *mut f32, e, self.n_ff as i32, tot_b);
-                ops::ink_dflash2_conv_add(s, self.ffn_out.ptr as *const f32, self.dyn_buf.ptr as *const f32, l.mlp_conv_base.ptr as *const f32, self.x.ptr as *mut f32, e, ki, gs, 1, tot_b);
+                ops::rad_dflash2_conv_add(s, self.ffn_out.ptr as *const f32, self.dyn_buf.ptr as *const f32, l.mlp_conv_base.ptr as *const f32, self.x.ptr as *mut f32, e, ki, gs, 1, tot_b);
             }
         }
 
         if n_users > 1 {
-            ops::ink_rmsnorm_batch(s, self.x.ptr as *const f32, self.output_norm.ptr as *const f32, self.hidden.ptr as *mut f32, e, tot_b, self.eps);
+            ops::rad_rmsnorm_batch(s, self.x.ptr as *const f32, self.output_norm.ptr as *const f32, self.hidden.ptr as *mut f32, e, tot_b, self.eps);
         }
     }
 
@@ -846,7 +846,7 @@ impl DFlash2Drafter {
         let n_pred = (n_users * pred_per_u) as i32;
         let h_pred_ptr: *const f32 = if n_users == 1 {
             let hp = (self.hidden.ptr as *mut f32).add(self.n_embd);
-            ops::ink_dflash2_rmsnorm_q8(
+            ops::rad_dflash2_rmsnorm_q8(
                 s,
                 (self.x.ptr as *const f32).add(self.n_embd),
                 self.output_norm.ptr as *const f32,
@@ -859,27 +859,27 @@ impl DFlash2Drafter {
             hp as *const f32
         } else {
             for u in 0..n_users {
-                ops::ink_copy_f32(
+                ops::rad_copy_f32(
                     s,
                     (self.hidden.ptr as *const f32).add((u * k_len + 1) * self.n_embd),
                     (self.h_pred.ptr as *mut f32).add(u * pred_per_u * self.n_embd),
                     (pred_per_u * self.n_embd) as i32,
                 );
             }
-            ops::ink_quantize_q8_1(s, self.h_pred.ptr as *const f32, self.xq.ptr, e, n_pred);
+            ops::rad_quantize_q8_1(s, self.h_pred.ptr as *const f32, self.xq.ptr, e, n_pred);
             self.h_pred.ptr as *const f32
         };
         if target.output_is_q4() {
             if n_pred >= 12 {
-                ops::ink_gemm_q4_0_wmma(s, target.output_ptr(), self.xq.ptr, self.logits.ptr as *mut f32, target.cfg.vocab_padded as i32, e, n_pred);
+                ops::rad_gemm_q4_0_wmma(s, target.output_ptr(), self.xq.ptr, self.logits.ptr as *mut f32, target.cfg.vocab_padded as i32, e, n_pred);
             } else {
-                ops::ink_gemm_q4_0_sudot4(s, target.output_ptr(), self.xq.ptr, self.logits.ptr as *mut f32, target.cfg.vocab_padded as i32, e, n_pred);
+                ops::rad_gemm_q4_0_sudot4(s, target.output_ptr(), self.xq.ptr, self.logits.ptr as *mut f32, target.cfg.vocab_padded as i32, e, n_pred);
             }
         } else {
-            ops::ink_gemm_q8_0_sudot4(s, target.output_ptr(), self.xq.ptr, self.logits.ptr as *mut f32, target.cfg.vocab_padded as i32, e, n_pred);
+            ops::rad_gemm_q8_0_sudot4(s, target.output_ptr(), self.xq.ptr, self.logits.ptr as *mut f32, target.cfg.vocab_padded as i32, e, n_pred);
         }
 
-        ops::ink_dflash2_topk16(
+        ops::rad_dflash2_topk16(
             s,
             self.logits.ptr as *const f32,
             self.cand_ids.ptr as *mut i32,
@@ -900,7 +900,7 @@ impl DFlash2Drafter {
             n_pred,
         );
 
-        ops::ink_dflash2_select_path(
+        ops::rad_dflash2_select_path(
             s,
             self.cand_ids.ptr as *const i32,
             self.cand_vals.ptr as *const f32,
@@ -919,7 +919,7 @@ impl DFlash2Drafter {
 
     unsafe fn enqueue_draft_seq(&self, s: HipStream, target: &InklingEngine, seq: usize, k_len: usize) {
         let e = self.n_embd as i32;
-        ops::ink_embed_q8_0_norm(
+        ops::rad_embed_q8_0_norm(
             s,
             target.tok_embd_ptr(),
             target.tok_norm_ptr(),
@@ -927,7 +927,7 @@ impl DFlash2Drafter {
             self.anchors_emb.ptr as *mut f32,
             e,
         );
-        ops::ink_dspark_init_multi(
+        ops::rad_dspark_init_multi(
             s,
             self.anchors_emb.ptr as *const f32,
             self.mask_embd.ptr as *const f32,
@@ -944,8 +944,8 @@ impl DFlash2Drafter {
         let e = self.n_embd as i32;
         let nu = n_users as i32;
         let ki = k_len as i32;
-        ops::ink_dspark_scatter_toks(s, self.d_anchors.ptr as *const i32, self.d_draft_toks.ptr as *mut i32, nu, ki, 0);
-        ops::ink_embed_q8_0_norm_batch(
+        ops::rad_dspark_scatter_toks(s, self.d_anchors.ptr as *const i32, self.d_draft_toks.ptr as *mut i32, nu, ki, 0);
+        ops::rad_embed_q8_0_norm_batch(
             s,
             target.tok_embd_ptr(),
             target.tok_norm_ptr(),
@@ -954,7 +954,7 @@ impl DFlash2Drafter {
             e,
             nu,
         );
-        ops::ink_dspark_init_multi(
+        ops::rad_dspark_init_multi(
             s,
             self.anchors_emb.ptr as *const f32,
             self.mask_embd.ptr as *const f32,
@@ -969,7 +969,7 @@ impl DFlash2Drafter {
 
     fn init_mask_embd(&self, target: &InklingEngine) {
         unsafe {
-            ops::ink_embed_q8_0_norm(
+            ops::rad_embed_q8_0_norm(
                 self.stream,
                 target.tok_embd_ptr(),
                 target.tok_norm_ptr(),
@@ -1215,7 +1215,7 @@ impl DFlash2Drafter {
     unsafe fn enqueue_draft_tree_seq(&self, s: HipStream, target: &InklingEngine, seq: usize, k_len: usize, tree_b: usize) {
         let e = self.n_embd as i32;
         let n_pred = (k_len - 1) as i32;
-        ops::ink_embed_q8_0_norm(
+        ops::rad_embed_q8_0_norm(
             s,
             target.tok_embd_ptr(),
             target.tok_norm_ptr(),
@@ -1223,7 +1223,7 @@ impl DFlash2Drafter {
             self.anchors_emb.ptr as *mut f32,
             e,
         );
-        ops::ink_dspark_init_multi(
+        ops::rad_dspark_init_multi(
             s,
             self.anchors_emb.ptr as *const f32,
             self.mask_embd.ptr as *const f32,
@@ -1234,7 +1234,7 @@ impl DFlash2Drafter {
         );
         self.enqueue_backbone(s, 1, k_len, Some(seq));
         let hp = (self.hidden.ptr as *mut f32).add(self.n_embd);
-        ops::ink_dflash2_rmsnorm_q8(
+        ops::rad_dflash2_rmsnorm_q8(
             s,
             (self.x.ptr as *const f32).add(self.n_embd),
             self.output_norm.ptr as *const f32,
@@ -1245,11 +1245,11 @@ impl DFlash2Drafter {
             self.eps,
         );
         if target.output_is_q4() {
-            ops::ink_gemm_q4_0_sudot4(s, target.output_ptr(), self.xq.ptr, self.logits.ptr as *mut f32, target.cfg.vocab_padded as i32, e, n_pred);
+            ops::rad_gemm_q4_0_sudot4(s, target.output_ptr(), self.xq.ptr, self.logits.ptr as *mut f32, target.cfg.vocab_padded as i32, e, n_pred);
         } else {
-            ops::ink_gemm_q8_0_sudot4(s, target.output_ptr(), self.xq.ptr, self.logits.ptr as *mut f32, target.cfg.vocab_padded as i32, e, n_pred);
+            ops::rad_gemm_q8_0_sudot4(s, target.output_ptr(), self.xq.ptr, self.logits.ptr as *mut f32, target.cfg.vocab_padded as i32, e, n_pred);
         }
-        ops::ink_dflash2_topk16(
+        ops::rad_dflash2_topk16(
             s,
             self.logits.ptr as *const f32,
             self.cand_ids.ptr as *mut i32,
@@ -1259,7 +1259,7 @@ impl DFlash2Drafter {
             n_pred,
         );
         self.gemm_w(s, &self.sel_hidden_proj, hp as *const f32, self.xq.ptr, self.h_proj.ptr as *mut f32, self.selector_rank as i32, e, n_pred);
-        ops::ink_dflash2_select_tree(
+        ops::rad_dflash2_select_tree(
             s,
             self.cand_ids.ptr as *const i32,
             self.cand_vals.ptr as *const f32,
@@ -1352,25 +1352,25 @@ impl DFlash2Drafter {
         if !self.tree_inject_graphs.contains_key(&key) {
             let g = unsafe {
                 CapturedGraph::capture(|s| {
-                    ops::ink_gather_dspark_feats_tree(s, bsc_feats, self.inj_feats.ptr as *mut f32, self.d_tree_path.ptr as *const i32, max_batch as i32, e, ci);
+                    ops::rad_gather_dspark_feats_tree(s, bsc_feats, self.inj_feats.ptr as *mut f32, self.d_tree_path.ptr as *const i32, max_batch as i32, e, ci);
                     if self.fc.ty == WeightType::Q4_0 {
-                        ops::ink_quantize_q8_1(s, self.inj_feats.ptr as *const f32, self.inj_xq.ptr, 4 * e, ci);
+                        ops::rad_quantize_q8_1(s, self.inj_feats.ptr as *const f32, self.inj_xq.ptr, 4 * e, ci);
                     }
                     self.gemm_w(s, &self.fc, self.inj_feats.ptr as *const f32, self.inj_xq.ptr, self.inj_proj.ptr as *mut f32, e, 4 * e, ci);
                     if self.layers[0].wk.ty == WeightType::Q4_0 {
-                        ops::ink_dflash2_rmsnorm_q8(s, self.inj_proj.ptr as *const f32, self.hidden_norm.ptr as *const f32, self.inj_normed.ptr as *mut f32, self.inj_xq.ptr, e, ci, self.eps);
+                        ops::rad_dflash2_rmsnorm_q8(s, self.inj_proj.ptr as *const f32, self.hidden_norm.ptr as *const f32, self.inj_normed.ptr as *mut f32, self.inj_xq.ptr, e, ci, self.eps);
                     } else {
-                        ops::ink_rmsnorm_batch(s, self.inj_proj.ptr as *const f32, self.hidden_norm.ptr as *const f32, self.inj_normed.ptr as *mut f32, e, ci, self.eps);
+                        ops::rad_rmsnorm_batch(s, self.inj_proj.ptr as *const f32, self.hidden_norm.ptr as *const f32, self.inj_normed.ptr as *mut f32, e, ci, self.eps);
                     }
                     for l in &self.layers {
                         let kv_off = seq * self.n_head_kv * l.max_ctx * self.dh;
                         if l.wk.ty == WeightType::Q4_0 && l.wv.ty == WeightType::Q4_0 && n_tok <= 8 {
-                            ops::ink_dflash2_kv_q4(s, l.wk.buf.ptr as *const u8, l.wv.buf.ptr as *const u8, self.inj_xq.ptr, self.inj_k.ptr as *mut f32, self.inj_v.ptr as *mut f32, kv_dim, e, ci);
+                            ops::rad_dflash2_kv_q4(s, l.wk.buf.ptr as *const u8, l.wv.buf.ptr as *const u8, self.inj_xq.ptr, self.inj_k.ptr as *mut f32, self.inj_v.ptr as *mut f32, kv_dim, e, ci);
                         } else {
                             self.gemm_w(s, &l.wk, self.inj_normed.ptr as *const f32, self.inj_xq.ptr, self.inj_k.ptr as *mut f32, kv_dim, e, ci);
                             self.gemm_w(s, &l.wv, self.inj_normed.ptr as *const f32, self.inj_xq.ptr, self.inj_v.ptr as *mut f32, kv_dim, e, ci);
                         }
-                        ops::ink_dflash2_rope_norm_ctx_batch_dpos(
+                        ops::rad_dflash2_rope_norm_ctx_batch_dpos(
                             s,
                             self.inj_k.ptr as *const f32,
                             self.inj_v.ptr as *const f32,

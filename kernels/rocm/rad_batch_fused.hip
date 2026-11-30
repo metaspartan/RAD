@@ -554,10 +554,10 @@ __global__ void gemm_f32_f4_rem_k(const float* __restrict__ W,
 }
 
 
-extern "C" int ink_gemm_f32_wmma(hipStream_t s, const float* W, const float* X, float* Y, int n, int k, int B);
+extern "C" int rad_gemm_f32_wmma(hipStream_t s, const float* W, const float* X, float* Y, int n, int k, int B);
 
-extern "C" int ink_gemm_f32(hipStream_t s, const float* W, const float* X, float* Y, int n, int k, int B) {
-    if (B >= 32) return ink_gemm_f32_wmma(s, W, X, Y, n, k, B);
+extern "C" int rad_gemm_f32(hipStream_t s, const float* W, const float* X, float* Y, int n, int k, int B) {
+    if (B >= 32) return rad_gemm_f32_wmma(s, W, X, Y, n, k, B);
     if ((k & 3) == 0) {
         if (B == 8 || B == 16 || B == 24) {
             gemm_f32_f4_nt_k<8><<<dim3((n + 1) / 2, B / 8), dim3(64), 0, s>>>(W, X, Y, n, k, B);
@@ -751,7 +751,7 @@ __global__ void mix_batch_f4_k(const float* __restrict__ blocks,
 }
 
 
-extern "C" int ink_mix_batch(hipStream_t s, const float* blocks, int n_blocks, int max_B, const float* cur, const float* query, const float* w0, const float* w1, const float* w2, float* out, int n_embd, int n_queries, int B, float eps) {
+extern "C" int rad_mix_batch(hipStream_t s, const float* blocks, int n_blocks, int max_B, const float* cur, const float* query, const float* w0, const float* w1, const float* w2, float* out, int n_embd, int n_queries, int B, float eps) {
     if ((n_embd & 3) == 0 && n_embd <= 3072 && n_blocks < 16) {
         if (n_queries == 3) {
             mix_batch_f4_k<3><<<dim3(B), dim3(256), 0, s>>>(blocks, n_blocks, max_B, cur, query, w0, w1, w2, out, n_embd, eps);
@@ -894,11 +894,11 @@ extern "C" __global__ void rmsnorm_multi_inplace_b_k(float* __restrict__ out0,
 }
 
 
-extern "C" int ink_gemm_f32_wmma(hipStream_t s, const float* W, const float* X, float* Y, int n, int k, int B);
+extern "C" int rad_gemm_f32_wmma(hipStream_t s, const float* W, const float* X, float* Y, int n, int k, int B);
 
-extern "C" int ink_loop_ctrl_down_wmma(hipStream_t s, const float* cur0, const float* cur1, const float* cur2, const float* msgs, const float* wd0, const float* wd1, const float* wd2, float* h_buf, int n_embd, int rank, int max_B, int B, int n_ctrl);
+extern "C" int rad_loop_ctrl_down_wmma(hipStream_t s, const float* cur0, const float* cur1, const float* cur2, const float* msgs, const float* wd0, const float* wd1, const float* wd2, float* h_buf, int n_embd, int rank, int max_B, int B, int n_ctrl);
 
-extern "C" int ink_loop_ctrl_up_wmma(hipStream_t s, const float* cur0, const float* cur1, const float* cur2, const float* msgs, const float* h_buf, const float* wg0, const float* wg1, const float* wg2, const float* wf0, const float* wf1, const float* wf2, float* out0, float* out1, float* out2, int n_embd, int rank, int max_B, int B, int n_ctrl);
+extern "C" int rad_loop_ctrl_up_wmma(hipStream_t s, const float* cur0, const float* cur1, const float* cur2, const float* msgs, const float* h_buf, const float* wg0, const float* wg1, const float* wg2, const float* wf0, const float* wf1, const float* wf2, float* out0, float* out1, float* out2, int n_embd, int rank, int max_B, int B, int n_ctrl);
 
 
 template<int NT>
@@ -1056,14 +1056,14 @@ __global__ void loop_ctrl_up_fast_nt_k(const float* __restrict__ cur0,
 }
 
 
-extern "C" int ink_loop_ctrl_3_norm_batch(hipStream_t s, const float* cur0, const float* cur1, const float* cur2, const float* msgs, const float* wd0, const float* wd1, const float* wd2, const float* wg0, const float* wg1, const float* wg2, const float* wf0, const float* wf1, const float* wf2, const float* nw0, const float* nw1, const float* nw2, float* h_buf, float* out0, float* out1, float* out2, int n_embd, int rank, int max_B, int B, float eps) {
+extern "C" int rad_loop_ctrl_3_norm_batch(hipStream_t s, const float* cur0, const float* cur1, const float* cur2, const float* msgs, const float* wd0, const float* wd1, const float* wd2, const float* wg0, const float* wg1, const float* wg2, const float* wf0, const float* wf1, const float* wf2, const float* nw0, const float* nw1, const float* nw2, float* h_buf, float* out0, float* out1, float* out2, int n_embd, int rank, int max_B, int B, float eps) {
     if (B >= 12) {
         if (B <= 64 && (B & 7) == 0 && (n_embd & 3) == 0) {
             loop_ctrl_down_nt_k<8><<<dim3(rank, 3, B / 8), dim3(256), 0, s>>>(cur0, cur1, cur2, msgs, wd0, wd1, wd2, h_buf, n_embd, rank, max_B);
         } else {
-            ink_loop_ctrl_down_wmma(s, cur0, cur1, cur2, msgs, wd0, wd1, wd2, h_buf, n_embd, rank, max_B, B, 3);
+            rad_loop_ctrl_down_wmma(s, cur0, cur1, cur2, msgs, wd0, wd1, wd2, h_buf, n_embd, rank, max_B, B, 3);
         }
-        ink_loop_ctrl_up_wmma(s, cur0, cur1, cur2, msgs, h_buf, wg0, wg1, wg2, wf0, wf1, wf2, out0, out1, out2, n_embd, rank, max_B, B, 3);
+        rad_loop_ctrl_up_wmma(s, cur0, cur1, cur2, msgs, h_buf, wg0, wg1, wg2, wf0, wf1, wf2, out0, out1, out2, n_embd, rank, max_B, B, 3);
     } else if (B == 8 && (n_embd & 3) == 0) {
         loop_ctrl_down_nt_k<8><<<dim3(rank, 3, 1), dim3(256), 0, s>>>(cur0, cur1, cur2, msgs, wd0, wd1, wd2, h_buf, n_embd, rank, max_B);
         loop_ctrl_up_fast_nt_k<8><<<dim3((n_embd + 7) / 8, 3, 1), dim3(256), 0, s>>>(cur0, cur1, cur2, msgs, h_buf, wg0, wg1, wg2, wf0, wf1, wf2, out0, out1, out2, n_embd, rank, max_B);
@@ -1078,14 +1078,14 @@ extern "C" int ink_loop_ctrl_3_norm_batch(hipStream_t s, const float* cur0, cons
     return 0;
 }
 
-extern "C" int ink_loop_ctrl_1_norm_batch(hipStream_t s, const float* cur, const float* msg, const float* wd, const float* wg, const float* wf, const float* nw, float* h_buf, float* out, int n_embd, int rank, int max_B, int B, float eps) {
+extern "C" int rad_loop_ctrl_1_norm_batch(hipStream_t s, const float* cur, const float* msg, const float* wd, const float* wg, const float* wf, const float* nw, float* h_buf, float* out, int n_embd, int rank, int max_B, int B, float eps) {
     if (B >= 12) {
         if (B <= 64 && (B & 7) == 0 && (n_embd & 3) == 0) {
             loop_ctrl_down_nt_k<8><<<dim3(rank, 1, B / 8), dim3(256), 0, s>>>(cur, cur, cur, msg, wd, wd, wd, h_buf, n_embd, rank, max_B);
         } else {
-            ink_loop_ctrl_down_wmma(s, cur, cur, cur, msg, wd, wd, wd, h_buf, n_embd, rank, max_B, B, 1);
+            rad_loop_ctrl_down_wmma(s, cur, cur, cur, msg, wd, wd, wd, h_buf, n_embd, rank, max_B, B, 1);
         }
-        ink_loop_ctrl_up_wmma(s, cur, cur, cur, msg, h_buf, wg, wg, wg, wf, wf, wf, out, out, out, n_embd, rank, max_B, B, 1);
+        rad_loop_ctrl_up_wmma(s, cur, cur, cur, msg, h_buf, wg, wg, wg, wf, wf, wf, out, out, out, n_embd, rank, max_B, B, 1);
     } else if (B == 8 && (n_embd & 3) == 0) {
         loop_ctrl_down_nt_k<8><<<dim3(rank, 1, 1), dim3(256), 0, s>>>(cur, cur, cur, msg, wd, wd, wd, h_buf, n_embd, rank, max_B);
         loop_ctrl_up_fast_nt_k<8><<<dim3((n_embd + 7) / 8, 1, 1), dim3(256), 0, s>>>(cur, cur, cur, msg, h_buf, wg, wg, wg, wf, wf, wf, out, out, out, n_embd, rank, max_B);
@@ -1283,12 +1283,12 @@ extern "C" __global__ void zero_f32_k(float* __restrict__ p, int n) {
 }
 
 
-extern "C" int ink_moe_gu_nvfp4_batch(hipStream_t s, const uint8_t* W, const float* scales, const float* X, const int* itop, float* act_out, int n_ff, int k, int n_used, float beta, float lb, int B) {
+extern "C" int rad_moe_gu_nvfp4_batch(hipStream_t s, const uint8_t* W, const float* scales, const float* X, const int* itop, float* act_out, int n_ff, int k, int n_used, float beta, float lb, int B) {
     moe_gu_nvfp4_grouped_k<<<dim3((n_ff + 15) / 16, 128), dim3(128), 0, s>>>(W, scales, X, itop, act_out, n_ff, k, n_used, B, beta, lb);
     return 0;
 }
 
-extern "C" int ink_moe_dn_nvfp4_batch(hipStream_t s, const uint8_t* W, const float* scales, const float* act_in, const int* itop, const float* wtop, float* y_out, int n_embd, int n_ff, int n_used, int B) {
+extern "C" int rad_moe_dn_nvfp4_batch(hipStream_t s, const uint8_t* W, const float* scales, const float* act_in, const int* itop, const float* wtop, float* y_out, int n_embd, int n_ff, int n_used, int B) {
     int tot = B * n_embd;
     zero_f32_k<<<dim3((tot + 255) / 256), dim3(256), 0, s>>>(y_out, tot);
     moe_dn_nvfp4_grouped_k<<<dim3((n_embd + 15) / 16, 128), dim3(128), 0, s>>>(W, scales, act_in, itop, wtop, y_out, n_embd, n_ff, n_used, B);
@@ -1374,7 +1374,7 @@ extern "C" __global__ void logits_topk64_batch_k(const float* __restrict__ logit
 }
 
 
-extern "C" int ink_softcap_argmax_batch(hipStream_t s, float* logits, float cap, int vocab_padded, int n_unpadded, int* out_toks, int B) {
+extern "C" int rad_softcap_argmax_batch(hipStream_t s, float* logits, float cap, int vocab_padded, int n_unpadded, int* out_toks, int B) {
     if (B <= 128) {
         softcap_argmax_batch_p1_k<<<dim3(32, B), dim3(256), 0, s>>>(logits, cap, vocab_padded, n_unpadded);
         softcap_argmax_batch_p2_k<<<dim3(B), dim3(32), 0, s>>>(out_toks);
@@ -1385,7 +1385,7 @@ extern "C" int ink_softcap_argmax_batch(hipStream_t s, float* logits, float cap,
 }
 
 
-extern "C" int ink_logits_topk64_batch(hipStream_t s, const float* logits, int vocab_padded, int n_unpadded, float* out_vals, int* out_ids, int B) {
+extern "C" int rad_logits_topk64_batch(hipStream_t s, const float* logits, int vocab_padded, int n_unpadded, float* out_vals, int* out_ids, int B) {
     logits_topk64_batch_k<<<dim3(B), dim3(256), 0, s>>>(logits, vocab_padded, n_unpadded, out_vals, out_ids);
     return 0;
 }

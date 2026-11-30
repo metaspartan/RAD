@@ -248,7 +248,7 @@ impl DsparkDrafter {
         let kv_dim = (self.n_head_kv * self.dh) as i32;
         self.d_pos.copy_from(&pos.to_le_bytes(), Some(self.stream)).map_err(he)?;
         unsafe {
-            ops::ink_dspark_fuse(
+            ops::rad_dspark_fuse(
                 self.stream,
                 feats_ptr,
                 self.dspark_fuse.ptr as *const f32,
@@ -259,10 +259,10 @@ impl DsparkDrafter {
             for (il, l) in self.layers.iter().enumerate() {
                 let kv_off = seq * self.n_head_kv * l.max_ctx * self.dh;
                 let f_row = (self.fused_ctx.ptr as *const f32).add(il * self.n_embd);
-                ops::ink_rmsnorm(self.stream, f_row, l.dflare_norm.ptr as *const f32, self.ctx_normed.ptr as *mut f32, e, self.eps);
-                ops::ink_gemv_q8_0(self.stream, l.wk_ctx.buf.ptr as *const u8, self.ctx_normed.ptr as *const f32, self.ctx_k.ptr as *mut f32, kv_dim, e);
-                ops::ink_gemv_q8_0(self.stream, l.wv_ctx.buf.ptr as *const u8, self.ctx_normed.ptr as *const f32, self.ctx_v.ptr as *mut f32, kv_dim, e);
-                ops::ink_dspark_rope_norm_ctx(
+                ops::rad_rmsnorm(self.stream, f_row, l.dflare_norm.ptr as *const f32, self.ctx_normed.ptr as *mut f32, e, self.eps);
+                ops::rad_gemv_q8_0(self.stream, l.wk_ctx.buf.ptr as *const u8, self.ctx_normed.ptr as *const f32, self.ctx_k.ptr as *mut f32, kv_dim, e);
+                ops::rad_gemv_q8_0(self.stream, l.wv_ctx.buf.ptr as *const u8, self.ctx_normed.ptr as *const f32, self.ctx_v.ptr as *mut f32, kv_dim, e);
+                ops::rad_dspark_rope_norm_ctx(
                     self.stream,
                     self.ctx_k.ptr as *const f32,
                     self.ctx_v.ptr as *const f32,
@@ -278,7 +278,7 @@ impl DsparkDrafter {
                 );
             }
             let f_m = (self.fused_ctx.ptr as *const f32).add(3 * self.n_embd);
-            ops::ink_rmsnorm(self.stream, f_m, self.dspark_norm.ptr as *const f32, (self.ctx_m.ptr as *mut f32).add(seq * self.n_embd), e, self.eps);
+            ops::rad_rmsnorm(self.stream, f_m, self.dspark_norm.ptr as *const f32, (self.ctx_m.ptr as *mut f32).add(seq * self.n_embd), e, self.eps);
             rad_hip::hipStreamSynchronize(self.stream);
         }
         self.seq_ctx_len[seq] = pos + 1;
@@ -293,7 +293,7 @@ impl DsparkDrafter {
         let kv_dim = (self.n_head_kv * self.dh) as i32;
         self.d_pos.copy_from(&pos.to_le_bytes(), Some(self.stream)).map_err(he)?;
         unsafe {
-            ops::ink_dspark_fuse(
+            ops::rad_dspark_fuse(
                 self.stream,
                 feats_ptr,
                 self.dspark_fuse.ptr as *const f32,
@@ -303,10 +303,10 @@ impl DsparkDrafter {
             );
             for (il, l) in self.layers.iter().enumerate() {
                 let f_row = (self.fused_ctx.ptr as *const f32).add(il * self.n_embd);
-                ops::ink_rmsnorm(self.stream, f_row, l.dflare_norm.ptr as *const f32, self.ctx_normed.ptr as *mut f32, e, self.eps);
-                ops::ink_gemv_q8_0(self.stream, l.wk_ctx.buf.ptr as *const u8, self.ctx_normed.ptr as *const f32, self.ctx_k.ptr as *mut f32, kv_dim, e);
-                ops::ink_gemv_q8_0(self.stream, l.wv_ctx.buf.ptr as *const u8, self.ctx_normed.ptr as *const f32, self.ctx_v.ptr as *mut f32, kv_dim, e);
-                ops::ink_dspark_rope_norm_ctx(
+                ops::rad_rmsnorm(self.stream, f_row, l.dflare_norm.ptr as *const f32, self.ctx_normed.ptr as *mut f32, e, self.eps);
+                ops::rad_gemv_q8_0(self.stream, l.wk_ctx.buf.ptr as *const u8, self.ctx_normed.ptr as *const f32, self.ctx_k.ptr as *mut f32, kv_dim, e);
+                ops::rad_gemv_q8_0(self.stream, l.wv_ctx.buf.ptr as *const u8, self.ctx_normed.ptr as *const f32, self.ctx_v.ptr as *mut f32, kv_dim, e);
+                ops::rad_dspark_rope_norm_ctx(
                     self.stream,
                     self.ctx_k.ptr as *const f32,
                     self.ctx_v.ptr as *const f32,
@@ -322,7 +322,7 @@ impl DsparkDrafter {
                 );
             }
             let f_m = (self.fused_ctx.ptr as *const f32).add(3 * self.n_embd);
-            ops::ink_rmsnorm(self.stream, f_m, self.dspark_norm.ptr as *const f32, self.ctx_m.ptr as *mut f32, e, self.eps);
+            ops::rad_rmsnorm(self.stream, f_m, self.dspark_norm.ptr as *const f32, self.ctx_m.ptr as *mut f32, e, self.eps);
             rad_hip::hipStreamSynchronize(self.stream);
         }
         self.ctx_len = pos + 1;
@@ -336,13 +336,13 @@ impl DsparkDrafter {
     unsafe fn gemm_w(&self, s: HipStream, w: &DevWeight, xq: *const core::ffi::c_void, y: *mut f32, n: i32, k: i32, b: i32) {
         match w.ty {
             WeightType::Q4_0 if b >= 12 => {
-                ops::ink_gemm_q4_0_wmma(s, w.buf.ptr as *const u8, xq, y, n, k, b);
+                ops::rad_gemm_q4_0_wmma(s, w.buf.ptr as *const u8, xq, y, n, k, b);
             }
             WeightType::Q4_0 => {
-                ops::ink_gemm_q4_0_sudot4(s, w.buf.ptr as *const u8, xq, y, n, k, b);
+                ops::rad_gemm_q4_0_sudot4(s, w.buf.ptr as *const u8, xq, y, n, k, b);
             }
             _ => {
-                ops::ink_gemm_q8_0_sudot4(s, w.buf.ptr as *const u8, xq, y, n, k, b);
+                ops::rad_gemm_q8_0_sudot4(s, w.buf.ptr as *const u8, xq, y, n, k, b);
             }
         }
     }
@@ -356,8 +356,8 @@ impl DsparkDrafter {
         let tot_b = (n_users * k_len) as i32;
         let d_toks = self.d_draft_toks.ptr as *mut i32;
 
-        ops::ink_dspark_scatter_toks(s, self.d_anchors.ptr as *const i32, d_toks, nu, ki, 0);
-        ops::ink_embed_q8_0_norm_batch(
+        ops::rad_dspark_scatter_toks(s, self.d_anchors.ptr as *const i32, d_toks, nu, ki, 0);
+        ops::rad_embed_q8_0_norm_batch(
             s,
             target.tok_embd_ptr(),
             target.tok_norm_ptr(),
@@ -366,7 +366,7 @@ impl DsparkDrafter {
             e,
             nu,
         );
-        ops::ink_dspark_init_multi(
+        ops::rad_dspark_init_multi(
             s,
             self.anchors_emb.ptr as *const f32,
             self.mask_embd.ptr as *const f32,
@@ -377,12 +377,12 @@ impl DsparkDrafter {
         );
 
         for l in &self.layers {
-            ops::ink_rmsnorm_batch(s, self.x.ptr as *const f32, l.attn_norm.ptr as *const f32, self.x_norm.ptr as *mut f32, e, tot_b, self.eps);
-            ops::ink_quantize_q8_1(s, self.x_norm.ptr as *const f32, self.xq.ptr, e, tot_b);
+            ops::rad_rmsnorm_batch(s, self.x.ptr as *const f32, l.attn_norm.ptr as *const f32, self.x_norm.ptr as *mut f32, e, tot_b, self.eps);
+            ops::rad_quantize_q8_1(s, self.x_norm.ptr as *const f32, self.xq.ptr, e, tot_b);
             self.gemm_w(s, &l.wq, self.xq.ptr, self.q.ptr as *mut f32, q_dim, e, tot_b);
             self.gemm_w(s, &l.wk, self.xq.ptr, self.k.ptr as *mut f32, kv_dim, e, tot_b);
             self.gemm_w(s, &l.wv, self.xq.ptr, self.v.ptr as *mut f32, kv_dim, e, tot_b);
-            ops::ink_dspark_rope_norm_qk_multi(
+            ops::rad_dspark_rope_norm_qk_multi(
                 s,
                 self.q.ptr as *mut f32,
                 self.k.ptr as *mut f32,
@@ -396,7 +396,7 @@ impl DsparkDrafter {
                 self.dh as i32,
                 self.freq_base,
             );
-            ops::ink_dspark_attn_multi(
+            ops::rad_dspark_attn_multi(
                 s,
                 self.q.ptr as *const f32,
                 self.k.ptr as *const f32,
@@ -415,26 +415,26 @@ impl DsparkDrafter {
                 if l.is_swa { 1 } else { 0 },
                 l.max_ctx as i32,
             );
-            ops::ink_quantize_q8_1(s, self.attn_out.ptr as *const f32, self.xq.ptr, q_dim, tot_b);
+            ops::rad_quantize_q8_1(s, self.attn_out.ptr as *const f32, self.xq.ptr, q_dim, tot_b);
             self.gemm_w(s, &l.wo, self.xq.ptr, self.o_out.ptr as *mut f32, e, q_dim, tot_b);
-            ops::ink_vec_add(s, self.x.ptr as *const f32, self.o_out.ptr as *const f32, self.x.ptr as *mut f32, tot_b * e);
+            ops::rad_vec_add(s, self.x.ptr as *const f32, self.o_out.ptr as *const f32, self.x.ptr as *mut f32, tot_b * e);
 
-            ops::ink_rmsnorm_batch(s, self.x.ptr as *const f32, l.ffn_norm.ptr as *const f32, self.x_norm.ptr as *mut f32, e, tot_b, self.eps);
-            ops::ink_quantize_q8_1(s, self.x_norm.ptr as *const f32, self.xq.ptr, e, tot_b);
+            ops::rad_rmsnorm_batch(s, self.x.ptr as *const f32, l.ffn_norm.ptr as *const f32, self.x_norm.ptr as *mut f32, e, tot_b, self.eps);
+            ops::rad_quantize_q8_1(s, self.x_norm.ptr as *const f32, self.xq.ptr, e, tot_b);
             self.gemm_w(s, &l.ffn_gate, self.xq.ptr, self.gate.ptr as *mut f32, self.n_ff as i32, e, tot_b);
             self.gemm_w(s, &l.ffn_up, self.xq.ptr, self.up.ptr as *mut f32, self.n_ff as i32, e, tot_b);
-            ops::ink_dspark_swiglu(s, self.gate.ptr as *const f32, self.up.ptr as *const f32, self.gate.ptr as *mut f32, tot_b * self.n_ff as i32);
-            ops::ink_quantize_q8_1(s, self.gate.ptr as *const f32, self.xq.ptr, self.n_ff as i32, tot_b);
+            ops::rad_dspark_swiglu(s, self.gate.ptr as *const f32, self.up.ptr as *const f32, self.gate.ptr as *mut f32, tot_b * self.n_ff as i32);
+            ops::rad_quantize_q8_1(s, self.gate.ptr as *const f32, self.xq.ptr, self.n_ff as i32, tot_b);
             self.gemm_w(s, &l.ffn_down, self.xq.ptr, self.ffn_out.ptr as *mut f32, e, self.n_ff as i32, tot_b);
-            ops::ink_vec_add(s, self.x.ptr as *const f32, self.ffn_out.ptr as *const f32, self.x.ptr as *mut f32, tot_b * e);
+            ops::rad_vec_add(s, self.x.ptr as *const f32, self.ffn_out.ptr as *const f32, self.x.ptr as *mut f32, tot_b * e);
         }
 
-        ops::ink_rmsnorm_batch(s, self.x.ptr as *const f32, self.output_norm.ptr as *const f32, self.hidden.ptr as *mut f32, e, tot_b, self.eps);
-        ops::ink_zero_f32(s, self.state.ptr as *mut f32, nu * self.rank as i32);
+        ops::rad_rmsnorm_batch(s, self.x.ptr as *const f32, self.output_norm.ptr as *const f32, self.hidden.ptr as *mut f32, e, tot_b, self.eps);
+        ops::rad_zero_f32(s, self.state.ptr as *mut f32, nu * self.rank as i32);
 
         for slot in 1..k_len {
             let si = slot as i32;
-            ops::ink_dspark_markov_inp_multi(
+            ops::rad_dspark_markov_inp_multi(
                 s,
                 self.state.ptr as *const f32,
                 self.markov_w1.ptr as *const u16,
@@ -449,7 +449,7 @@ impl DsparkDrafter {
                 ki,
                 si,
             );
-            ops::ink_gemm_bf16(
+            ops::rad_gemm_bf16(
                 s,
                 self.joint_proj.buf.ptr as *const u16,
                 self.markov_inp.ptr as *const f32,
@@ -458,7 +458,7 @@ impl DsparkDrafter {
                 (2 * self.rank + 2 * self.n_embd) as i32,
                 nu,
             );
-            ops::ink_dspark_markov_update_multi(
+            ops::rad_dspark_markov_update_multi(
                 s,
                 self.joint.ptr as *const f32,
                 self.joint_proj_b.ptr as *const f32,
@@ -467,7 +467,7 @@ impl DsparkDrafter {
                 self.rank as i32,
                 nu,
             );
-            ops::ink_gemm_bf16(
+            ops::rad_gemm_bf16(
                 s,
                 self.hidden_out.buf.ptr as *const u16,
                 self.markov_out.ptr as *const f32,
@@ -476,7 +476,7 @@ impl DsparkDrafter {
                 self.rank as i32,
                 nu,
             );
-            ops::ink_dspark_add_bias_multi(
+            ops::rad_dspark_add_bias_multi(
                 s,
                 self.hidden.ptr as *const f32,
                 self.delta_h.ptr as *const f32,
@@ -487,17 +487,17 @@ impl DsparkDrafter {
                 ki,
                 si,
             );
-            ops::ink_quantize_q8_1(s, self.final_h.ptr as *const f32, self.xq.ptr, e, nu);
+            ops::rad_quantize_q8_1(s, self.final_h.ptr as *const f32, self.xq.ptr, e, nu);
             if target.output_is_q4() {
                 if n_users >= 12 {
-                    ops::ink_gemm_q4_0_wmma(s, target.output_ptr(), self.xq.ptr, self.logits.ptr as *mut f32, target.cfg.vocab_padded as i32, e, nu);
+                    ops::rad_gemm_q4_0_wmma(s, target.output_ptr(), self.xq.ptr, self.logits.ptr as *mut f32, target.cfg.vocab_padded as i32, e, nu);
                 } else {
-                    ops::ink_gemm_q4_0_sudot4(s, target.output_ptr(), self.xq.ptr, self.logits.ptr as *mut f32, target.cfg.vocab_padded as i32, e, nu);
+                    ops::rad_gemm_q4_0_sudot4(s, target.output_ptr(), self.xq.ptr, self.logits.ptr as *mut f32, target.cfg.vocab_padded as i32, e, nu);
                 }
             } else {
-                ops::ink_gemm_q8_0_sudot4(s, target.output_ptr(), self.xq.ptr, self.logits.ptr as *mut f32, target.cfg.vocab_padded as i32, e, nu);
+                ops::rad_gemm_q8_0_sudot4(s, target.output_ptr(), self.xq.ptr, self.logits.ptr as *mut f32, target.cfg.vocab_padded as i32, e, nu);
             }
-            ops::ink_softcap_argmax_batch(
+            ops::rad_softcap_argmax_batch(
                 s,
                 self.logits.ptr as *mut f32,
                 target.cfg.final_softcap,
@@ -506,7 +506,7 @@ impl DsparkDrafter {
                 self.d_slot_out.ptr as *mut i32,
                 nu,
             );
-            ops::ink_dspark_scatter_toks(s, self.d_slot_out.ptr as *const i32, d_toks, nu, ki, si);
+            ops::rad_dspark_scatter_toks(s, self.d_slot_out.ptr as *const i32, d_toks, nu, ki, si);
         }
     }
 
@@ -548,7 +548,7 @@ impl DsparkDrafter {
         let ki = k_len as i32;
         let d_toks = self.d_draft_toks.ptr as *mut i32;
 
-        ops::ink_embed_q8_0_norm(
+        ops::rad_embed_q8_0_norm(
             s,
             target.tok_embd_ptr(),
             if norm_anchor { target.tok_norm_ptr() } else { std::ptr::null() },
@@ -557,7 +557,7 @@ impl DsparkDrafter {
             e,
         );
         for slot in 1..k_len {
-            ops::ink_copy_f32(
+            ops::rad_copy_f32(
                 s,
                 self.mask_embd.ptr as *const f32,
                 (self.x.ptr as *mut f32).add(slot * self.n_embd),
@@ -566,12 +566,12 @@ impl DsparkDrafter {
         }
 
         for l in &self.layers {
-            ops::ink_rmsnorm_batch(s, self.x.ptr as *const f32, l.attn_norm.ptr as *const f32, self.x_norm.ptr as *mut f32, e, ki, self.eps);
-            ops::ink_quantize_q8_1(s, self.x_norm.ptr as *const f32, self.xq.ptr, e, ki);
+            ops::rad_rmsnorm_batch(s, self.x.ptr as *const f32, l.attn_norm.ptr as *const f32, self.x_norm.ptr as *mut f32, e, ki, self.eps);
+            ops::rad_quantize_q8_1(s, self.x_norm.ptr as *const f32, self.xq.ptr, e, ki);
             self.gemm_w(s, &l.wq, self.xq.ptr, self.q.ptr as *mut f32, q_dim, e, ki);
             self.gemm_w(s, &l.wk, self.xq.ptr, self.k.ptr as *mut f32, kv_dim, e, ki);
             self.gemm_w(s, &l.wv, self.xq.ptr, self.v.ptr as *mut f32, kv_dim, e, ki);
-            ops::ink_dspark_rope_norm_qk(
+            ops::rad_dspark_rope_norm_qk(
                 s,
                 self.q.ptr as *mut f32,
                 self.k.ptr as *mut f32,
@@ -585,7 +585,7 @@ impl DsparkDrafter {
                 self.freq_base,
             );
             let kv_off = seq * self.n_head_kv * l.max_ctx * self.dh;
-            ops::ink_dspark_attn(
+            ops::rad_dspark_attn(
                 s,
                 self.q.ptr as *const f32,
                 self.k.ptr as *const f32,
@@ -602,26 +602,26 @@ impl DsparkDrafter {
                 if l.is_swa { 1 } else { 0 },
                 l.max_ctx as i32,
             );
-            ops::ink_quantize_q8_1(s, self.attn_out.ptr as *const f32, self.xq.ptr, q_dim, ki);
+            ops::rad_quantize_q8_1(s, self.attn_out.ptr as *const f32, self.xq.ptr, q_dim, ki);
             self.gemm_w(s, &l.wo, self.xq.ptr, self.o_out.ptr as *mut f32, e, q_dim, ki);
-            ops::ink_vec_add(s, self.x.ptr as *const f32, self.o_out.ptr as *const f32, self.x.ptr as *mut f32, ki * e);
+            ops::rad_vec_add(s, self.x.ptr as *const f32, self.o_out.ptr as *const f32, self.x.ptr as *mut f32, ki * e);
 
-            ops::ink_rmsnorm_batch(s, self.x.ptr as *const f32, l.ffn_norm.ptr as *const f32, self.x_norm.ptr as *mut f32, e, ki, self.eps);
-            ops::ink_quantize_q8_1(s, self.x_norm.ptr as *const f32, self.xq.ptr, e, ki);
+            ops::rad_rmsnorm_batch(s, self.x.ptr as *const f32, l.ffn_norm.ptr as *const f32, self.x_norm.ptr as *mut f32, e, ki, self.eps);
+            ops::rad_quantize_q8_1(s, self.x_norm.ptr as *const f32, self.xq.ptr, e, ki);
             self.gemm_w(s, &l.ffn_gate, self.xq.ptr, self.gate.ptr as *mut f32, self.n_ff as i32, e, ki);
             self.gemm_w(s, &l.ffn_up, self.xq.ptr, self.up.ptr as *mut f32, self.n_ff as i32, e, ki);
-            ops::ink_dspark_swiglu(s, self.gate.ptr as *const f32, self.up.ptr as *const f32, self.gate.ptr as *mut f32, ki * self.n_ff as i32);
-            ops::ink_quantize_q8_1(s, self.gate.ptr as *const f32, self.xq.ptr, self.n_ff as i32, ki);
+            ops::rad_dspark_swiglu(s, self.gate.ptr as *const f32, self.up.ptr as *const f32, self.gate.ptr as *mut f32, ki * self.n_ff as i32);
+            ops::rad_quantize_q8_1(s, self.gate.ptr as *const f32, self.xq.ptr, self.n_ff as i32, ki);
             self.gemm_w(s, &l.ffn_down, self.xq.ptr, self.ffn_out.ptr as *mut f32, e, self.n_ff as i32, ki);
-            ops::ink_vec_add(s, self.x.ptr as *const f32, self.ffn_out.ptr as *const f32, self.x.ptr as *mut f32, ki * e);
+            ops::rad_vec_add(s, self.x.ptr as *const f32, self.ffn_out.ptr as *const f32, self.x.ptr as *mut f32, ki * e);
         }
 
-        ops::ink_rmsnorm_batch(s, self.x.ptr as *const f32, self.output_norm.ptr as *const f32, self.hidden.ptr as *mut f32, e, ki, self.eps);
-        ops::ink_zero_f32(s, self.state.ptr as *mut f32, self.rank as i32);
+        ops::rad_rmsnorm_batch(s, self.x.ptr as *const f32, self.output_norm.ptr as *const f32, self.hidden.ptr as *mut f32, e, ki, self.eps);
+        ops::rad_zero_f32(s, self.state.ptr as *mut f32, self.rank as i32);
 
         for slot in 1..k_len {
             let hi = (self.hidden.ptr as *const f32).add(slot * self.n_embd);
-            ops::ink_dspark_markov_inp(
+            ops::rad_dspark_markov_inp(
                 s,
                 self.state.ptr as *const f32,
                 self.markov_w1.ptr as *const u16,
@@ -633,7 +633,7 @@ impl DsparkDrafter {
                 self.rank as i32,
                 mode,
             );
-            ops::ink_gemv_bf16(
+            ops::rad_gemv_bf16(
                 s,
                 self.joint_proj.buf.ptr as *const u16,
                 self.markov_inp.ptr as *const f32,
@@ -641,7 +641,7 @@ impl DsparkDrafter {
                 (3 * self.rank) as i32,
                 (2 * self.rank + 2 * self.n_embd) as i32,
             );
-            ops::ink_dspark_markov_update(
+            ops::rad_dspark_markov_update(
                 s,
                 self.joint.ptr as *const f32,
                 self.joint_proj_b.ptr as *const f32,
@@ -649,7 +649,7 @@ impl DsparkDrafter {
                 self.markov_out.ptr as *mut f32,
                 self.rank as i32,
             );
-            ops::ink_gemv_bf16(
+            ops::rad_gemv_bf16(
                 s,
                 self.hidden_out.buf.ptr as *const u16,
                 self.markov_out.ptr as *const f32,
@@ -658,7 +658,7 @@ impl DsparkDrafter {
                 self.rank as i32,
             );
             if add_hidden {
-                ops::ink_dspark_add_bias(
+                ops::rad_dspark_add_bias(
                     s,
                     hi,
                     self.delta_h.ptr as *const f32,
@@ -667,7 +667,7 @@ impl DsparkDrafter {
                     e,
                 );
             } else {
-                ops::ink_vec_add(
+                ops::rad_vec_add(
                     s,
                     self.delta_h.ptr as *const f32,
                     self.hidden_out_b.ptr as *const f32,
@@ -675,9 +675,9 @@ impl DsparkDrafter {
                     e,
                 );
             }
-            ops::ink_quantize_q8_1(s, self.final_h.ptr as *const f32, self.xq.ptr, e, 1);
+            ops::rad_quantize_q8_1(s, self.final_h.ptr as *const f32, self.xq.ptr, e, 1);
             if target.output_is_q4() {
-                ops::ink_gemm_q4_0_sudot4(
+                ops::rad_gemm_q4_0_sudot4(
                     s,
                     target.output_ptr(),
                     self.xq.ptr,
@@ -687,7 +687,7 @@ impl DsparkDrafter {
                     1,
                 );
             } else {
-                ops::ink_gemm_q8_0_sudot4(
+                ops::rad_gemm_q8_0_sudot4(
                     s,
                     target.output_ptr(),
                     self.xq.ptr,
@@ -697,7 +697,7 @@ impl DsparkDrafter {
                     1,
                 );
             }
-            ops::ink_softcap_argmax(
+            ops::rad_softcap_argmax(
                 s,
                 self.logits.ptr as *mut f32,
                 target.cfg.final_softcap,

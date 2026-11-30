@@ -213,33 +213,33 @@ extern "C" __global__ void vit_merge_2x2_k(const float* __restrict__ X,
     }
 }
 
-extern "C" int ink_gemm_f16_bias(hipStream_t s, const __half* W, const float* bias, const float* X, float* Y, int N, int K, int B) {
+extern "C" int rad_gemm_f16_bias(hipStream_t s, const __half* W, const float* bias, const float* X, float* Y, int N, int K, int B) {
     dim3 grid((N + 15) / 16, (B + 15) / 16);
     gemm_f16_bias_k<<<grid, dim3(256), 0, s>>>(W, bias, X, Y, N, K, B);
     return 0;
 }
 
-extern "C" int ink_layernorm_f32(hipStream_t s, const float* X, const float* W, const float* B, float* Y, int N, int rows, float eps) {
+extern "C" int rad_layernorm_f32(hipStream_t s, const float* X, const float* W, const float* B, float* Y, int N, int rows, float eps) {
     layernorm_f32_k<<<dim3(rows), dim3(256), 0, s>>>(X, W, B, Y, N, eps);
     return 0;
 }
 
-extern "C" int ink_gelu_f32(hipStream_t s, float* X, size_t n) {
+extern "C" int rad_gelu_f32(hipStream_t s, float* X, size_t n) {
     gelu_f32_k<<<dim3((unsigned int)((n + 255) / 256)), dim3(256), 0, s>>>(X, n);
     return 0;
 }
 
-extern "C" int ink_ls_res_add_f32(hipStream_t s, float* X, const float* delta, const float* ls_w, int N, int rows) {
+extern "C" int rad_ls_res_add_f32(hipStream_t s, float* X, const float* delta, const float* ls_w, int N, int rows) {
     ls_res_add_f32_k<<<dim3((N + 255) / 256, rows), dim3(256), 0, s>>>(X, delta, ls_w, N, rows);
     return 0;
 }
 
-extern "C" int ink_vit_attn_f32(hipStream_t s, const float* Q, const float* K, const float* V, float* O, int seq_len, int n_head, int dh) {
+extern "C" int rad_vit_attn_f32(hipStream_t s, const float* Q, const float* K, const float* V, float* O, int seq_len, int n_head, int dh) {
     vit_attn_f32_k<<<dim3(n_head, (seq_len + 3) / 4), dim3(128), 0, s>>>(Q, K, V, O, seq_len, n_head, dh);
     return 0;
 }
 
-extern "C" int ink_vit_merge_2x2(hipStream_t s, const float* X, float* Y, int grid_h, int grid_w, int C) {
+extern "C" int rad_vit_merge_2x2(hipStream_t s, const float* X, float* Y, int grid_h, int grid_w, int C) {
     int out_tokens = (grid_h / 2) * (grid_w / 2);
     vit_merge_2x2_k<<<dim3((C + 255) / 256, out_tokens), dim3(256), 0, s>>>(X, Y, grid_h, grid_w, C);
     return 0;

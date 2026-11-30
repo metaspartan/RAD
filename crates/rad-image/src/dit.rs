@@ -382,7 +382,7 @@ impl Flux3DiT {
         xq: *mut core::ffi::c_void,
     ) -> Result<()> {
         unsafe {
-            ops::ink_quantize_q8_1(stream, norm_ptr, xq, dim as i32, seq_len as i32);
+            ops::rad_quantize_q8_1(stream, norm_ptr, xq, dim as i32, seq_len as i32);
         }
         blk.to_q.matmul_prequant(stream, xq, norm_ptr, q, seq_len)?;
         blk.to_k.matmul_prequant(stream, xq, norm_ptr, k, seq_len)?;
@@ -495,14 +495,14 @@ impl Flux3DiT {
                 self.buf_xq.ptr,
             )?;
             unsafe {
-                ops::ink_vec_add(
+                ops::rad_vec_add(
                     s,
                     self.buf_img_temb.ptr as *const f32,
                     self.buf_tgt_temb.ptr as *const f32,
                     self.buf_img_temb.ptr as *mut f32,
                     dim as i32,
                 );
-                ops::ink_vec_add(
+                ops::rad_vec_add(
                     s,
                     self.buf_zero_temb.ptr as *const f32,
                     self.buf_tgt_temb.ptr as *const f32,

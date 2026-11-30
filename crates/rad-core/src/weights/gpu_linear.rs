@@ -33,39 +33,39 @@ impl GpuLinear {
         let rc = unsafe {
             match self.fmt {
                 LinearFormat::Q4_0 => {
-                    let qrc = ops::ink_quantize_q8_1(stream, x_f32, x_q8_scratch, k, b);
+                    let qrc = ops::rad_quantize_q8_1(stream, x_f32, x_q8_scratch, k, b);
                     if qrc != 0 {
                         qrc
                     } else if b >= 8 {
-                        ops::ink_gemm_q4_0_wmma(stream, self.w.ptr as *const u8, x_q8_scratch, y_f32, n, k, b)
+                        ops::rad_gemm_q4_0_wmma(stream, self.w.ptr as *const u8, x_q8_scratch, y_f32, n, k, b)
                     } else {
-                        ops::ink_gemm_q4_0_sudot4(stream, self.w.ptr as *const u8, x_q8_scratch, y_f32, n, k, b)
+                        ops::rad_gemm_q4_0_sudot4(stream, self.w.ptr as *const u8, x_q8_scratch, y_f32, n, k, b)
                     }
                 }
                 LinearFormat::Q8_0 => {
                     if b == 1 {
-                        ops::ink_gemv_q8_0(stream, self.w.ptr as *const u8, x_f32, y_f32, n, k)
+                        ops::rad_gemv_q8_0(stream, self.w.ptr as *const u8, x_f32, y_f32, n, k)
                     } else {
-                        let qrc = ops::ink_quantize_q8_1(stream, x_f32, x_q8_scratch, k, b);
+                        let qrc = ops::rad_quantize_q8_1(stream, x_f32, x_q8_scratch, k, b);
                         if qrc != 0 {
                             qrc
                         } else {
-                            ops::ink_gemm_q8_0_sudot4(stream, self.w.ptr as *const u8, x_q8_scratch, y_f32, n, k, b)
+                            ops::rad_gemm_q8_0_sudot4(stream, self.w.ptr as *const u8, x_q8_scratch, y_f32, n, k, b)
                         }
                     }
                 }
                 LinearFormat::Bf16 => {
                     if b == 1 {
-                        ops::ink_gemv_bf16(stream, self.w.ptr as *const u16, x_f32, y_f32, n, k)
+                        ops::rad_gemv_bf16(stream, self.w.ptr as *const u16, x_f32, y_f32, n, k)
                     } else {
-                        ops::ink_gemm_bf16(stream, self.w.ptr as *const u16, x_f32, y_f32, n, k, b)
+                        ops::rad_gemm_bf16(stream, self.w.ptr as *const u16, x_f32, y_f32, n, k, b)
                     }
                 }
                 LinearFormat::F32 => {
                     if b == 1 {
-                        ops::ink_gemv_f32(stream, self.w.ptr as *const f32, x_f32, y_f32, n, k)
+                        ops::rad_gemv_f32(stream, self.w.ptr as *const f32, x_f32, y_f32, n, k)
                     } else {
-                        ops::ink_gemm_f32(stream, self.w.ptr as *const f32, x_f32, y_f32, n, k, b)
+                        ops::rad_gemm_f32(stream, self.w.ptr as *const f32, x_f32, y_f32, n, k, b)
                     }
                 }
             }
@@ -99,26 +99,26 @@ impl GpuLinear {
             match self.fmt {
                 LinearFormat::Q4_0 => {
                     if b >= 8 {
-                        ops::ink_gemm_q4_0_wmma(stream, self.w.ptr as *const u8, x_q8, y_f32, n, k, b)
+                        ops::rad_gemm_q4_0_wmma(stream, self.w.ptr as *const u8, x_q8, y_f32, n, k, b)
                     } else {
-                        ops::ink_gemm_q4_0_sudot4(stream, self.w.ptr as *const u8, x_q8, y_f32, n, k, b)
+                        ops::rad_gemm_q4_0_sudot4(stream, self.w.ptr as *const u8, x_q8, y_f32, n, k, b)
                     }
                 }
                 LinearFormat::Q8_0 => {
-                    ops::ink_gemm_q8_0_sudot4(stream, self.w.ptr as *const u8, x_q8, y_f32, n, k, b)
+                    ops::rad_gemm_q8_0_sudot4(stream, self.w.ptr as *const u8, x_q8, y_f32, n, k, b)
                 }
                 LinearFormat::Bf16 => {
                     if b == 1 {
-                        ops::ink_gemv_bf16(stream, self.w.ptr as *const u16, x_f32, y_f32, n, k)
+                        ops::rad_gemv_bf16(stream, self.w.ptr as *const u16, x_f32, y_f32, n, k)
                     } else {
-                        ops::ink_gemm_bf16(stream, self.w.ptr as *const u16, x_f32, y_f32, n, k, b)
+                        ops::rad_gemm_bf16(stream, self.w.ptr as *const u16, x_f32, y_f32, n, k, b)
                     }
                 }
                 LinearFormat::F32 => {
                     if b == 1 {
-                        ops::ink_gemv_f32(stream, self.w.ptr as *const f32, x_f32, y_f32, n, k)
+                        ops::rad_gemv_f32(stream, self.w.ptr as *const f32, x_f32, y_f32, n, k)
                     } else {
-                        ops::ink_gemm_f32(stream, self.w.ptr as *const f32, x_f32, y_f32, n, k, b)
+                        ops::rad_gemm_f32(stream, self.w.ptr as *const f32, x_f32, y_f32, n, k, b)
                     }
                 }
             }

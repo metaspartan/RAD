@@ -1,17 +1,19 @@
 # RAD
 
-**RAD** is a high-performance multimodal LLM and image generation inference engine written in **Rust**, **Metal 4 (NAX + ANE)**, **ROCm/HIP**, and **CUDA**.
+**RAD** is a high-performance multimodal LLM, VLM, and image generation inference engine written in **Rust**, **Metal 4 (NAX + ANE)**, **ROCm/HIP (RDNA 4 WMMA)**, and **CUDA (Blackwell Tensor Cores + cuBLAS)**.
 
-It natively accelerates Apple Silicon (**M4 / M5 Max**), **AMD Radeon AI PRO R9700 (`gfx1201`)**, and **NVIDIA Blackwell (`sm_121`, 2x DGX Spark over ConnectX-7 RDMA)** with zero external inference framework dependencies.
+It natively accelerates **Apple Silicon (M1-M5 Max)**, **AMD Radeon AI PRO R9700 (`gfx1201`)**, and **NVIDIA Blackwell (`sm_121`, DGX Spark + ConnectX-7 RDMA)** with zero external inference framework dependencies.
 
-## Supported Models & Modalities
+## Supported Models & Formats
 
-| Model / Family | Platforms | Key Capabilities |
+| Family / Modality | Platforms | Key Capabilities |
 | --- | --- | --- |
-| **Inkling-2-Mini** (`Q4_K_M`, `Q4_K_XL-v2`, `NVFP4`, `Q8_0`) | Apple Silicon (Metal 4 NAX), AMD R9700 (ROCm), CUDA | DFlash 2 tree speculation, DSpark, hybrid `K=128` lookup, GPU Vision (`mmproj-F16.gguf`), 256K context |
-| **DeepSeek-V4.1-Flash-1017** (EXL3 2-6 bpw) | 2x NVIDIA DGX Spark (`sm_121`, CUDA + RoCE v2 RDMA) | EXL3 `mul1` Tensor Core MMA, 384-expert EP=2 MoE, Engram FP8, DSpark MTP, DSML tools |
-| **FLUX.3 Klein** (`Q4_K_M`, `Q8_0`) | Apple Silicon (Metal 4 NAX), AMD ROCm, CUDA | W8A8 INT8 NAX GEMM, `32x128` SageAttention, tiled VAE up to **4K (`3840x2160` / `4096x4096`)**, OpenAI / fal.ai / ComfyUI APIs |
-| **General LLMs** (Llama, Qwen, Gemma, Mistral) | Metal, ROCm, CUDA | GGUF & Safetensors, GQA, RoPE/YaRN, QK-Norm, SwiGLU/GeGLU, continuous batching |
+| **Inkling-2-Mini** | Metal 4 NAX + ANE, ROCm, CUDA | DFlash 2 tree speculation, DSpark, hybrid `K=128`, GPU/ANE Vision (`mmproj-F16.gguf`), 256K ctx |
+| **DeepSeek-V4.1-Flash-1017** | 2x DGX Spark (`sm_121`, CUDA + RDMA) | EXL3 `mul1` Tensor Core MMA, 384-expert EP=2 MoE, Engram FP8, DSpark MTP, DSML tools |
+| **FLUX.3 Klein (up to 4K)** | Metal 4 NAX + ANE, ROCm WMMA, CUDA Tensor Cores | W8A8 INT8 NAX / WMMA / cuBLAS DiT + tiled VAE up to `4096x4096`, OpenAI / fal.ai / ComfyUI APIs |
+| **General Dense & MoE LLMs / VLMs** | Metal 4 NAX + ANE, ROCm WMMA, CUDA Tensor Cores | **Qwen3 / Qwen3-MoE / Qwen3-VL / Qwen3.5**, **Llama 3.x / Llama 4 (MoE + iRoPE)**, **Gemma 2/3/4 (4-norm + local/global SWA + dual RoPE)**, **Mistral 3 / Mixtral**, **DeepSeek-V3/R1**, **GLM-4.5**, **Phi-4**, **gpt-oss**, **MiniMax-M2**, **Olmo 2/3**, **Cohere** |
+
+**Weight Formats:** GGUF (`Q4_0`, `Q4_K_M`, `Q4_K_XL`, `Q5_K`, `Q6_K`, `Q8_0`, `IQ4_NL`, `IQ4_XS`, `MXFP4`, `NVFP4`, `FP8`, `BF16`, `F16`, `F32`) and Safetensors (`BF16`, `F16`, `F32`, block-scaled `FP8`, `MXFP4`, `NVFP4`, `MLX 4-bit/8-bit`).
 
 ## Headline Benchmarks
 
@@ -19,25 +21,33 @@ It natively accelerates Apple Silicon (**M4 / M5 Max**), **AMD Radeon AI PRO R97
 | --- | --- | --- | --- |
 | **Apple M5 Max (Metal 4 NAX)** | Inkling-2-Mini `UD-Q4_K_M` + DFlash2 (5-prompt avg) | **`214.9 tok/s`** (`76.1 ms` TTFT, `7.0 ms` warm) | **`+17.1%`** vs Splash 1.7.3 (`183.5`), **`3.19x`** oMLX, **`5.84x`** mlx-serve |
 | **Apple M5 Max (Metal 4 NAX)** | Inkling-2-Mini `UD-Q4_K_XL-v2` + DFlash2 (5-prompt avg) | **`217.0 tok/s`** (`958.6 ms` 3K TTFT) | **`+44.3%`** vs Splash 1.7.3 (`150.4`), sweeps every prompt (`160.6` 3K) |
-| **Apple M5 Max (Metal 4 NAX)** | FLUX.3 Klein (`512px` / `1024px` / `2K` / `4K`, 4 steps) | **`0.86 s`** / **`3.27 s`** / **`23.45 s`** / **`71.88 s`** | **`1.17x-1.47x`** faster than `mflux 0.24.0` (`MLX 0.32.5`) across all sizes |
-| **AMD R9700 (`gfx1201`, ROCm)** | Inkling-2-Mini (`DFlash 2` / Hybrid `K=128` / `B=16`) | **`302.2`** / **`1,224.9`** / **`4,103.8 agg tok/s`** | **`4.29x-17.37x`** decode & **`5.79x`** `pp2048` vs `llama.cpp` |
+| **Apple M5 Max (Metal 4 NAX)** | FLUX.3 Klein (`512px` / `1024px` / `2K` / `4K`, 4 steps) | **`0.86 s`** / **`3.27 s`** / **`23.01 s`** / **`71.76 s`** | **`1.17x-1.47x`** faster than `mflux 0.24.0` (`MLX 0.32.5`) across all sizes |
+| **Apple M4 Pro (Metal + ANE)** | Fused CoreML ANE ViT MLP (`fc1 -> GELU -> fc2`, `1024x4096`) | **`3.91 ms`** (`4.39 TFLOPS`) | Single `.mlmodelc` subgraph on Neural Engine, zero intermediate host copies |
+| **AMD R9700 (`gfx1201`, ROCm 10.2)** | Inkling-2-Mini (`DFlash 2` / Hybrid `K=128` / `B=16`) | **`302.2`** / **`1,224.9`** / **`4,103.8 agg tok/s`** | **`4.29x-17.37x`** decode & **`5.79x`** `pp2048` vs `llama.cpp` |
+| **AMD R9700 (`gfx1201`, ROCm 10.2)** | FLUX.3 RDNA 4 WMMA Kernels (Q4 GEMM / Bidir Attn / VAE Conv) | **`82.1`** / **`30.9`** / **`15.5 TFLOPS`** | `0.24 ms` / `0.42 ms` / `0.31 ms` (`1.9e-5` parity) |
 | **2x DGX Spark (`sm_121`, CUDA)** | DeepSeek-V4.1-Flash-1017 EXL3 (`TP=2` RDMA) | **`63.3`** pure / **`269.5 tok/s`** hybrid (`132.5 ms` TTFT) | **`2.0x`** faster TTFT vs vLLM, `7 us` ConnectX-7 RDMA AllReduce |
 
-Full benchmark tables, charts, and long-context scaling are in [docs/benchmarks.md](docs/benchmarks.md).
+Full benchmark tables and scaling curves are in [docs/benchmarks.md](docs/benchmarks.md).
 
 ## Quickstart
 
-### Build (Apple Silicon / AMD ROCm)
+### Build (Apple Silicon / AMD ROCm / NVIDIA CUDA)
 
 ```bash
-bash kernels/build.sh
-cargo build --release
+# Apple Silicon (Metal 4 NAX + ANE)
+bash kernels/metal/build.sh && cargo build --release
+
+# AMD ROCm (gfx1201 RDNA 4 WMMA)
+RAD_ARCH=gfx1201 bash kernels/rocm/build.sh && cargo build --release
+
+# NVIDIA CUDA (FLUX.3 Klein & General LLMs via Tensor Cores + cuBLAS)
+RAD_CUDA_ARCH=sm_121 bash kernels/cuda/build_rad_ops.sh && RAD_BACKEND=cuda cargo build --release
 ```
 
-### Serve an LLM (OpenAI & Anthropic APIs on `:6733`)
+### Serve an LLM or VLM (OpenAI & Anthropic APIs on `:6733`)
 
 ```bash
-./target/release/rad serve -m /path/to/Inkling-2-Mini-UD-Q4_K_XL-v2.gguf --port 6733
+./target/release/rad serve -m /path/to/model-or-gguf --port 6733
 ```
 
 ### Serve FLUX.3 Klein Image Generation (up to 4K)
@@ -53,19 +63,12 @@ cargo build --release -p rad-chat
 ./target/release/rad-chat --url http://127.0.0.1:6733
 ```
 
-### Build & Run CUDA Backend (2x DGX Spark `sm_121`)
-
-```bash
-bash kernels/cuda/build.sh
-cargo build --release --manifest-path crates/rad-dsv41/Cargo.toml
-```
-
 ## Documentation
 
-- [Benchmarks & Scaling](docs/benchmarks.md) - M5 Max (LLM + FLUX.3), R9700 (2K-256K + multi-user), and 2x DGX Spark RDMA results
-- [Building & Deployment](docs/building.md) - Platform setup, model weights, `rad bench`, Docker, `.deb`, Homebrew, Flatpak, and repo layout
+- [Benchmarks & Scaling](docs/benchmarks.md) - M5 Max, M4 Pro ANE, R9700 ROCm WMMA, and 2x DGX Spark CUDA results
+- [Building & Deployment](docs/building.md) - Platform setup (Metal, ROCm, CUDA), weights, `rad bench`, Docker, `.deb`, Homebrew, Flatpak
 - [API & Configuration](docs/api.md) - OpenAI, Anthropic, fal.ai, ComfyUI, WebSocket, `/metrics`, and environment variables
-- [FLUX.3 Klein Image Generation](docs/flux3.md) - W8A8 INT8 NAX + SageAttention, 4K tiled VAE decoding, and image API examples
+- [FLUX.3 Klein Image Generation](docs/flux3.md) - Metal 4 NAX INT8 + ANE, ROCm RDNA 4 WMMA, CUDA Tensor Cores, and 4K tiled VAE
 
 ## Demo Videos
 

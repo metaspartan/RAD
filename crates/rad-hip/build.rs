@@ -1,7 +1,30 @@
 use std::{env, path::{Path, PathBuf}};
 
+fn is_cuda_backend() -> bool {
+    if let Ok(b) = env::var("RAD_BACKEND") {
+        if b.eq_ignore_ascii_case("cuda") {
+            return true;
+        }
+        if b.eq_ignore_ascii_case("rocm") || b.eq_ignore_ascii_case("hip") {
+            return false;
+        }
+    }
+    let rocm = env::var("ROCM_PATH").unwrap_or_else(|_| "/opt/rocm".into());
+    let has_rocm = Path::new(&format!("{rocm}/lib/libamdhip64.so")).exists()
+        || Path::new(&format!("{rocm}/lib/libhipamd.so")).exists()
+        || Path::new(&format!("{rocm}/core/lib/libamdhip64.so")).exists();
+    if has_rocm {
+        return false;
+    }
+    let cuda = env::var("CUDA_PATH").unwrap_or_else(|_| "/usr/local/cuda".into());
+    Path::new(&format!("{cuda}/lib64/libcudart.so")).exists()
+}
+
 fn main() {
     let target_os = env::var("CARGO_CFG_TARGET_OS").unwrap_or_default();
+    println!("cargo:rerun-if-env-changed=RAD_BACKEND");
+    println!("cargo:rerun-if-env-changed=CUDA_PATH");
+    println!("cargo:rerun-if-env-changed=ROCM_PATH");
     if target_os == "macos" {
         let manifest_dir = PathBuf::from(env::var("CARGO_MANIFEST_DIR").unwrap());
         let metal_dir = manifest_dir.parent().unwrap().parent().unwrap().join("kernels").join("metal");
@@ -14,6 +37,18 @@ fn main() {
         println!("cargo:rustc-link-lib=framework=Accelerate");
         println!("cargo:rustc-link-lib=framework=IOSurface");
         println!("cargo:rerun-if-changed={}", metal_dir.join("librad_ops.dylib").display());
+    } else if is_cuda_backend() {
+        let manifest_dir = PathBuf::from(env::var("CARGO_MANIFEST_DIR").unwrap());
+        let cuda_kdir = manifest_dir.parent().unwrap().parent().unwrap().join("kernels").join("cuda");
+        let cuda = env::var("CUDA_PATH").unwrap_or_else(|_| "/usr/local/cuda".into());
+        println!("cargo:rustc-link-search=native={}", cuda_kdir.display());
+        println!("cargo:rustc-link-search=native={cuda}/lib64");
+        println!("cargo:rustc-link-arg=-Wl,-rpath,{}", cuda_kdir.display());
+        println!("cargo:rustc-link-arg=-Wl,-rpath,{cuda}/lib64");
+        println!("cargo:rustc-link-lib=dylib=rad_ops");
+        println!("cargo:rustc-link-lib=dylib=cudart");
+        println!("cargo:rustc-link-lib=dylib=cublas");
+        println!("cargo:rerun-if-changed={}", cuda_kdir.join("librad_ops.so").display());
     } else {
         let rocm = env::var("ROCM_PATH").unwrap_or_else(|_| "/opt/rocm".into());
         let lib_dir = if Path::new(&format!("{rocm}/lib/libamdhip64.so")).exists()
@@ -34,7 +69,6 @@ fn main() {
         println!("cargo:rustc-link-lib=dylib={hip_rt}");
         println!("cargo:rustc-link-lib=dylib=hipblas");
         println!("cargo:rustc-link-lib=dylib=rocblas");
-        println!("cargo:rerun-if-env-changed=ROCM_PATH");
     }
 
     let out = PathBuf::from(env::var("OUT_DIR").unwrap());
