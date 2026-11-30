@@ -51,10 +51,11 @@ try {
         if ($p.ExitCode -ne 0) { throw "nvcc failed with exit code $($p.ExitCode)" }
     }
 
-    $LinkArgs = @("-O3") + $ArchFlags + @("--shared") + $Objs + @(
-        "-L$CudaPath\lib\x64",
-        "-lcublas",
-        "-lcudart",
+    $CublasLib = Join-Path $CudaPath "lib\x64\cublas.lib"
+    $CudartLib = Join-Path $CudaPath "lib\x64\cudart.lib"
+    $LinkArgs = @("-O3") + $ArchFlags + @("--shared", "-Xcompiler", "/MD") + $Objs + @(
+        $CublasLib,
+        $CudartLib,
         "-Xlinker", "/DEF:$DefFile",
         "-o", $OutDll
     )

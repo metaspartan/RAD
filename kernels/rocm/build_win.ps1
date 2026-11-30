@@ -68,9 +68,9 @@ try {
         if ($item.Proc.ExitCode -ne 0) { throw "hipcc failed on $($item.Src)" }
     }
 
+    $HipLib = Join-Path $RocmPath "lib\amdhip64.lib"
     $LinkArgs = $ArchFlags + @("-shared") + $Objs + @(
-        "-L$RocmPath\lib",
-        "-lamdhip64",
+        $HipLib,
         "-Wl,/DEF:$DefFile",
         "-o", $OutDll
     )

@@ -226,7 +226,9 @@ jobs:
         shell: pwsh
         run: |
           pwsh -NoProfile -File kernels/cuda/build_rad_ops.ps1
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           cargo build --release --bin rad
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           .\target\release\rad.exe --help
       - name: Create Windows CUDA release zip
         shell: pwsh
@@ -282,6 +284,7 @@ jobs:
         shell: pwsh
         run: |
           pwsh -NoProfile -File kernels/rocm/build_win.ps1
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           New-Item -ItemType Directory -Force -Path "dist\win-rocm-lib" | Out-Null
           Copy-Item kernels\rocm\rad_ops.dll "dist\win-rocm-lib\rad_ops.dll"
       - uses: actions/upload-artifact@v4
