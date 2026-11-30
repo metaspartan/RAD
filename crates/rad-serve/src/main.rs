@@ -115,7 +115,10 @@ pub(crate) fn parse_cli() -> anyhow::Result<CliOpts> {
     let mut mmproj = std::env::var("RAD_MMPROJ").ok();
     let mut api_key = std::env::var("RAD_API_KEY").unwrap_or_default();
     let mut metrics_auth = std::env::var("RAD_METRICS_AUTH").map(|v| v == "1").unwrap_or(false);
-    let mut prefill_chunk_size: usize = std::env::var("RAD_PREFILL_CHUNK_SIZE").ok().and_then(|s| s.parse().ok()).unwrap_or(512);
+    let mut prefill_chunk_size: usize = std::env::var("RAD_PREFILL_CHUNK_SIZE")
+        .ok()
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(if cfg!(target_os = "macos") { 1664 } else { 512 });
     let mut kv_block_size: usize = std::env::var("RAD_KV_BLOCK_SIZE").ok().and_then(|s| s.parse().ok()).unwrap_or(16);
     let mut ctx: usize = std::env::var("RAD_CTX").ok().and_then(|s| s.parse().ok()).unwrap_or(8192);
     let mut max_seqs: usize = std::env::var("RAD_MAX_SEQS").ok().and_then(|s| s.parse().ok()).unwrap_or(32);

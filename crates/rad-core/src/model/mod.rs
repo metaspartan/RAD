@@ -6,6 +6,7 @@ use std::path::Path;
 
 
 mod decode;
+mod dequant;
 mod multi;
 mod profile;
 
@@ -34,6 +35,14 @@ impl DevWeight {
     pub fn load(g: &GgufFile, name: &str) -> Result<Self> {
         let info = g.tensors.get(name).ok_or_else(|| anyhow!("missing tensor {name}"))?;
         let bytes = g.tensor_bytes(name).ok_or_else(|| anyhow!("missing bytes {name}"))?;
+        let k = info.dims[0] as i32;
+        let n = if info.n_dims >= 2 { info.dims[1] as i32 } else { 1 };
+        if dequant::is_convertible_to_q8_0(info.ggml_type) {
+            let q8 = dequant::convert_to_q8_0(info.ggml_type, bytes);
+            let mut buf = DevBuf::new(q8.len()).map_err(he)?;
+            buf.copy_from(&q8, None).map_err(he)?;
+            return Ok(Self { buf, ty: WeightType::Q8_0, n, k });
+        }
         let ty = match info.ggml_type {
             0 => WeightType::F32,
             8 => WeightType::Q8_0,
@@ -43,8 +52,6 @@ impl DevWeight {
         };
         let mut buf = DevBuf::new(bytes.len()).map_err(he)?;
         buf.copy_from(bytes, None).map_err(he)?;
-        let k = info.dims[0] as i32;
-        let n = if info.n_dims >= 2 { info.dims[1] as i32 } else { 1 };
         Ok(Self { buf, ty, n, k })
     }
 
@@ -57,8 +64,15 @@ impl DevWeight {
         let n = if info.n_dims >= 2 { info.dims[1] as i32 } else { 1 };
         let nblk = (k as usize) / 32;
         let rbytes = nblk * 16 + ((nblk * 2 + 15) & !15);
-        if info.ggml_type == 8 {
-            let src = g.tensor_bytes(name).ok_or_else(|| anyhow!("missing bytes {name}"))?;
+        if info.ggml_type == 8 || dequant::is_convertible_to_q8_0(info.ggml_type) {
+            let raw = g.tensor_bytes(name).ok_or_else(|| anyhow!("missing bytes {name}"))?;
+            let owned;
+            let src: &[u8] = if info.ggml_type == 8 {
+                raw
+            } else {
+                owned = dequant::convert_to_q8_0(info.ggml_type, raw);
+                &owned
+            };
             let n_blocks = src.len() / 34;
             let n_rows = n_blocks / nblk;
             let mut src_dev = DevBuf::new(src.len()).map_err(he)?;
@@ -310,7 +324,7 @@ struct Scratch {
     dspark_feats: DevBuf,
 }
 
-const MAX_BATCH: usize = 1024;
+const MAX_BATCH: usize = 1664;
 
 struct BatchScratch {
     d_toks: DevBuf,
@@ -374,6 +388,8 @@ struct PromptCheckpoint {
     topk: Option<(Vec<f32>, Vec<i32>)>,
     swa_k: Vec<DevBuf>,
     swa_v: Vec<DevBuf>,
+    swa_ks: Vec<Option<DevBuf>>,
+    swa_vs: Vec<Option<DevBuf>>,
     k_hist: Vec<DevBuf>,
     v_hist: Vec<DevBuf>,
     attn_post_hist: Vec<DevBuf>,
@@ -505,6 +521,13 @@ impl InklingEngine {
         let n_slots = cfg.n_slots();
         let mut slots = Vec::with_capacity(n_slots);
         let kv_dim = cfg.n_head_kv * cfg.dh;
+        let dev_id = rad_hip::get_device().unwrap_or(0);
+        let free_vram = rad_hip::mem_info(dev_id).map(|(f, _)| f).unwrap_or(usize::MAX);
+        let swa_extra = if cfg!(target_os = "macos") {
+            if max_seqs <= 4 || free_vram >= 64_000_000_000 { MAX_BATCH } else { 512 }
+        } else {
+            16
+        };
         let mut est_kv_bytes = 0usize;
         for il in 0..n_slots {
             let ip = if il < cfg.n_phys {
@@ -513,7 +536,7 @@ impl InklingEngine {
                 cfg.core_start + ((il - cfg.n_phys) % (cfg.core_end - cfg.core_start))
             };
             let is_swa = cfg.is_swa[ip];
-            let slot_ctx = if is_swa { (cfg.swa_window + 16).min(max_ctx) } else { max_ctx };
+            let slot_ctx = if is_swa { (cfg.swa_window + swa_extra).min(max_ctx) } else { max_ctx };
             let kv_bytes = if is_swa {
                 max_seqs * cfg.n_head_kv * slot_ctx * cfg.dh * 2
             } else {
@@ -524,8 +547,6 @@ impl InklingEngine {
                 est_kv_bytes += max_seqs * cfg.n_head_kv * slot_ctx * 4;
             }
         }
-        let dev_id = rad_hip::get_device().unwrap_or(0);
-        let free_vram = rad_hip::mem_info(dev_id).map(|(f, _)| f).unwrap_or(usize::MAX);
         let rem_after_kv = free_vram.saturating_sub(est_kv_bytes);
         let snap_cap = if max_seqs >= 8 && max_ctx <= 32768 && rem_after_kv >= 5_500_000_000 {
             1024
@@ -543,7 +564,7 @@ impl InklingEngine {
                 cfg.core_start + ((il - cfg.n_phys) % (cfg.core_end - cfg.core_start))
             };
             let is_swa = cfg.is_swa[ip];
-            let slot_ctx = if is_swa { (cfg.swa_window + 16).min(max_ctx) } else { max_ctx };
+            let slot_ctx = if is_swa { (cfg.swa_window + swa_extra).min(max_ctx) } else { max_ctx };
             let kv_bytes = if is_swa {
                 max_seqs * cfg.n_head_kv * slot_ctx * cfg.dh * 2
             } else {

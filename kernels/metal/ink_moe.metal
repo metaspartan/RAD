@@ -212,7 +212,7 @@ kernel void mtl_moe_router_and_groups(
 
     uint wid = tid >> 5;
     uint lane = tid & 31u;
-    for (int bt = int(wid); bt < p.B; bt += 4) {
+    for (int bt = int(wid); bt < p.B; bt += 8) {
         const device float* lr = logits + ulong(bt) * 128ul;
         int oe[8];
         float ow[8];
@@ -245,7 +245,7 @@ kernel void mtl_moe_router_and_groups(
     threadgroup_barrier(mem_flags::mem_threadgroup);
 
     int total = p.B * 8;
-    for (int i = int(tid); i < total; i += 128) {
+    for (int i = int(tid); i < total; i += 256) {
         int bt = i >> 3;
         int sl = i & 7;
         int e = sm_e[i];

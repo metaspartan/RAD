@@ -158,7 +158,7 @@ pub(crate) fn format_prompt_with_tools(
         }
     }
     let mut effort_emitted = false;
-    let effort_str = if enable_thinking { "0.7" } else { "0" };
+    let effort_str = if enable_thinking { "0.9" } else { "0" };
     for m in messages {
         if !effort_emitted && !matches!(m.role.as_str(), "system" | "developer") {
             s.push_str("<|message_system|><|content_text|>Thinking effort level: ");

@@ -44,6 +44,7 @@ int rad_mtl_has_metal4(void);
 int rad_mtl_has_nax(void);
 int rad_mtl_apple_family(void);
 int rad_mtl_gpu_cores(void);
+int rad_mtl_stream_idle(hipStream_t stream);
 
 #ifdef __cplusplus
 }

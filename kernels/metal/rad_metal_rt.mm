@@ -7,6 +7,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <signal.h>
 #include <algorithm>
 #include <map>
 #include <mutex>
@@ -45,6 +46,7 @@ struct RadMtlGraph {
 
 struct RadMtlStream {
     id<MTLCommandBuffer> cmd;
+    id<MTLCommandBuffer> last_committed;
     id<MTLComputeCommandEncoder> enc;
     id<MTLBlitCommandEncoder> blit_enc;
     id<MTLComputePipelineState> last_pso;
@@ -64,7 +66,7 @@ static int g_apple_family = 0;
 static int g_gpu_cores = 0;
 static int g_has_metal4 = 0;
 static int g_has_nax = 0;
-static RadMtlStream g_default_stream = {nil, nil, nil, nil, false, nullptr};
+static RadMtlStream g_default_stream = {nil, nil, nil, nil, nil, false, nullptr};
 static std::mutex g_alloc_mtx;
 static std::map<uintptr_t, BufEntry> g_allocs;
 static std::mutex g_pso_mtx;
@@ -75,6 +77,9 @@ static int g_profile = -1;
 static std::mutex g_prof_mtx;
 static std::unordered_map<std::string, std::pair<uint64_t, double>> g_prof_stats;
 
+static volatile sig_atomic_t g_prof_dump_req = 0;
+static void prof_sig_handler(int sig) { (void)sig; g_prof_dump_req = 1; }
+
 static void dump_profile() {
     if (g_profile != 1 || g_prof_stats.empty()) return;
     std::vector<std::pair<std::string, std::pair<uint64_t, double>>> v(g_prof_stats.begin(), g_prof_stats.end());
@@ -82,10 +87,10 @@ static void dump_profile() {
     double tot = 0.0;
     for (const auto& kv : v) tot += kv.second.second;
     fprintf(stderr, "\n=== RAD METAL PROFILE (total=%.2f ms) ===\n", tot);
-    for (size_t i = 0; i < v.size() && i < 25; ++i) {
+    for (size_t i = 0; i < v.size() && i < 30; ++i) {
         double ms = v[i].second.second;
         uint64_t cnt = v[i].second.first;
-        fprintf(stderr, "  %-32s %7.2f ms (%5.1f%%)  calls=%6llu  avg=%6.3f ms\n",
+        fprintf(stderr, "  %-34s %7.2f ms (%5.1f%%)  calls=%6llu  avg=%6.3f ms\n",
                 v[i].first.c_str(), ms, tot > 0 ? 100.0 * ms / tot : 0.0,
                 (unsigned long long)cnt, ms / (double)cnt);
     }
@@ -135,7 +140,10 @@ static int probe_gpu_cores(uint64_t reg_id) {
 static void init_impl() {
     const char* pe = getenv("RAD_MTL_PROFILE");
     g_profile = (pe && strcmp(pe, "1") == 0) ? 1 : 0;
-    if (g_profile == 1) atexit(dump_profile);
+    if (g_profile == 1) {
+        atexit(dump_profile);
+        signal(SIGUSR1, prof_sig_handler);
+    }
     @autoreleasepool {
         g_dev = MTLCreateSystemDefaultDevice();
         if (!g_dev) {
@@ -214,6 +222,12 @@ int rad_mtl_has_metal4(void) { rad_mtl_init(); return g_has_metal4; }
 int rad_mtl_has_nax(void) { rad_mtl_init(); return g_has_nax; }
 int rad_mtl_apple_family(void) { rad_mtl_init(); return g_apple_family; }
 int rad_mtl_gpu_cores(void) { rad_mtl_init(); return g_gpu_cores; }
+int rad_mtl_stream_idle(hipStream_t stream) {
+    rad_mtl_init();
+    RadMtlStream* st = get_stream(stream);
+    return (!st->capturing && st->cmd == nil && st->last_committed == nil &&
+            g_default_stream.cmd == nil && g_default_stream.last_committed == nil) ? 1 : 0;
+}
 
 void rad_mtl_init(void) {
     std::call_once(g_init_once, init_impl);
@@ -366,13 +380,24 @@ static void encode_op(RadMtlStream* st, const MtlOp& op) {
 
 void rad_mtl_sync(hipStream_t stream) {
     rad_mtl_init();
+    if (g_profile == 1 && g_prof_dump_req) {
+        g_prof_dump_req = 0;
+        std::lock_guard<std::mutex> lk(g_prof_mtx);
+        dump_profile();
+        g_prof_stats.clear();
+    }
     RadMtlStream* st = get_stream(stream);
     @autoreleasepool {
         end_all_enc(st);
         if (st->cmd) {
             id<MTLCommandBuffer> cb = st->cmd;
             st->cmd = nil;
+            st->last_committed = nil;
             [cb commit];
+            [cb waitUntilCompleted];
+        } else if (st->last_committed) {
+            id<MTLCommandBuffer> cb = st->last_committed;
+            st->last_committed = nil;
             [cb waitUntilCompleted];
         }
     }
@@ -380,10 +405,10 @@ void rad_mtl_sync(hipStream_t stream) {
 
 static void sync_all_if_needed(hipStream_t stream) {
     RadMtlStream* st = get_stream(stream);
-    if (st->cmd) {
+    if (st->cmd || st->last_committed) {
         rad_mtl_sync(stream);
     }
-    if (st != &g_default_stream && g_default_stream.cmd) {
+    if (st != &g_default_stream && (g_default_stream.cmd || g_default_stream.last_committed)) {
         rad_mtl_sync(nullptr);
     }
 }
@@ -541,7 +566,7 @@ int hipMemcpyAsync(void* dst, const void* src, size_t size, int kind, hipStream_
     }
     rad_mtl_init();
     RadMtlStream* st = get_stream(stream);
-    if (kind == 1 && !st->capturing && st->cmd && size <= 65536) {
+    if (kind == 1 && !st->capturing && (st->cmd || st->last_committed) && size <= 65536) {
         size_t aligned = (size + 15u) & ~(size_t)15u;
         if (g_stage_off + aligned > kStageBufSize) g_stage_off = 0;
         {
@@ -570,7 +595,7 @@ int hipMemcpyAsync(void* dst, const void* src, size_t size, int kind, hipStream_
             }
         }
     }
-    if (kind == 2 && !st->capturing && st->cmd) {
+    if (kind == 2 && !st->capturing && (st->cmd || st->last_committed)) {
         id<MTLBuffer> dst_buf = nil;
         NSUInteger dst_off = 0;
         id<MTLBuffer> src_buf = nil;
@@ -601,7 +626,7 @@ int hipMemcpyAsync(void* dst, const void* src, size_t size, int kind, hipStream_
 
 int hipStreamCreate(hipStream_t* s) {
     rad_mtl_init();
-    RadMtlStream* st = new RadMtlStream{nil, nil, nil, nil, false, nullptr};
+    RadMtlStream* st = new RadMtlStream{nil, nil, nil, nil, nil, false, nullptr};
     *s = reinterpret_cast<hipStream_t>(st);
     return 0;
 }
@@ -670,13 +695,31 @@ int hipGraphInstantiate(void** exec, void* g, uint64_t flags) {
     return 0;
 }
 
+static void flush_stream_async(RadMtlStream* st) {
+    if (g_profile == 1 || st->capturing) return;
+    end_all_enc(st);
+    if (st->cmd) {
+        id<MTLCommandBuffer> cb = st->cmd;
+        st->cmd = nil;
+        st->last_committed = cb;
+        [cb commit];
+    }
+}
+
 int hipGraphLaunch(void* exec, hipStream_t s) {
     if (!exec) return 0;
     RadMtlGraph* g = reinterpret_cast<RadMtlGraph*>(exec);
     RadMtlStream* st = get_stream(s);
     @autoreleasepool {
-        for (const MtlOp& op : g->ops) {
-            encode_op(st, op);
+        size_t n = g->ops.size();
+        for (size_t i = 0; i < n; ++i) {
+            encode_op(st, g->ops[i]);
+            if (n >= 256 && (i == 95 || i == 255 || i == 447)) {
+                flush_stream_async(st);
+            }
+        }
+        if (n >= 24 && n < 256) {
+            flush_stream_async(st);
         }
     }
     return 0;

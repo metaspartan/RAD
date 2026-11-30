@@ -187,6 +187,8 @@ pub struct DFlash2Drafter {
     d_tree_path: DevBuf,
     #[cfg(target_os = "macos")]
     tree_draft_graphs: HashMap<(usize, usize), CapturedGraph>,
+    #[cfg(target_os = "macos")]
+    tree_inject_graphs: HashMap<(usize, usize, usize), CapturedGraph>,
 }
 
 unsafe impl Send for DFlash2Drafter {}
@@ -351,11 +353,11 @@ impl DFlash2Drafter {
             tree_b: std::env::var("RAD_TREE_B")
                 .ok()
                 .and_then(|s| s.parse().ok())
-                .unwrap_or(if cfg!(target_os = "macos") { 8usize } else { 0usize }),
+                .unwrap_or(if cfg!(target_os = "macos") { 16usize } else { 0usize }),
             tree_alpha: std::env::var("RAD_TREE_ALPHA")
                 .ok()
                 .and_then(|s| s.parse().ok())
-                .unwrap_or(0.0f32),
+                .unwrap_or(if cfg!(target_os = "macos") { 0.92f32 } else { 0.0f32 }),
             #[cfg(target_os = "macos")]
             d_tree_toks: DevBuf::new(64).map_err(he)?,
             #[cfg(target_os = "macos")]
@@ -368,6 +370,8 @@ impl DFlash2Drafter {
             d_tree_path: DevBuf::new(64).map_err(he)?,
             #[cfg(target_os = "macos")]
             tree_draft_graphs: HashMap::new(),
+            #[cfg(target_os = "macos")]
+            tree_inject_graphs: HashMap::new(),
         })
     }
 
@@ -1280,42 +1284,51 @@ impl DFlash2Drafter {
         let ci = n_tok as i32;
         let path_bytes = unsafe { std::slice::from_raw_parts(path.as_ptr() as *const u8, n_tok * 4) };
         self.d_tree_path.copy_from(path_bytes, Some(self.stream)).map_err(he)?;
-        unsafe {
-            ops::ink_gather_dspark_feats_tree(self.stream, bsc_feats, self.inj_feats.ptr as *mut f32, self.d_tree_path.ptr as *const i32, max_batch as i32, e, ci);
-            if self.fc.ty == WeightType::Q4_0 {
-                ops::ink_quantize_q8_1(self.stream, self.inj_feats.ptr as *const f32, self.inj_xq.ptr, 4 * e, ci);
-            }
-            self.gemm_w(self.stream, &self.fc, self.inj_feats.ptr as *const f32, self.inj_xq.ptr, self.inj_proj.ptr as *mut f32, e, 4 * e, ci);
-            if self.layers[0].wk.ty == WeightType::Q4_0 {
-                ops::ink_dflash2_rmsnorm_q8(self.stream, self.inj_proj.ptr as *const f32, self.hidden_norm.ptr as *const f32, self.inj_normed.ptr as *mut f32, self.inj_xq.ptr, e, ci, self.eps);
-            } else {
-                ops::ink_rmsnorm_batch(self.stream, self.inj_proj.ptr as *const f32, self.hidden_norm.ptr as *const f32, self.inj_normed.ptr as *mut f32, e, ci, self.eps);
-            }
-            for l in &self.layers {
-                let kv_off = seq * self.n_head_kv * l.max_ctx * self.dh;
-                if l.wk.ty == WeightType::Q4_0 && l.wv.ty == WeightType::Q4_0 && n_tok <= 8 {
-                    ops::ink_dflash2_kv_q4(self.stream, l.wk.buf.ptr as *const u8, l.wv.buf.ptr as *const u8, self.inj_xq.ptr, self.inj_k.ptr as *mut f32, self.inj_v.ptr as *mut f32, kv_dim, e, ci);
-                } else {
-                    self.gemm_w(self.stream, &l.wk, self.inj_normed.ptr as *const f32, self.inj_xq.ptr, self.inj_k.ptr as *mut f32, kv_dim, e, ci);
-                    self.gemm_w(self.stream, &l.wv, self.inj_normed.ptr as *const f32, self.inj_xq.ptr, self.inj_v.ptr as *mut f32, kv_dim, e, ci);
-                }
-                ops::ink_dflash2_rope_norm_ctx_batch(
-                    self.stream,
-                    self.inj_k.ptr as *const f32,
-                    self.inj_v.ptr as *const f32,
-                    l.k_norm.ptr as *const f32,
-                    (l.k_cache.ptr as *mut u16).add(kv_off),
-                    (l.v_cache.ptr as *mut u16).add(kv_off),
-                    pos0,
-                    l.max_ctx as i32,
-                    self.n_head_kv as i32,
-                    self.dh as i32,
-                    self.freq_base,
-                    1,
-                    ci,
-                );
-            }
+        self.d_inj_pos0.copy_from(&pos0.to_le_bytes(), Some(self.stream)).map_err(he)?;
+        let key = (seq, bsc_feats as usize, n_tok);
+        if !self.tree_inject_graphs.contains_key(&key) {
+            let g = unsafe {
+                CapturedGraph::capture(|s| {
+                    ops::ink_gather_dspark_feats_tree(s, bsc_feats, self.inj_feats.ptr as *mut f32, self.d_tree_path.ptr as *const i32, max_batch as i32, e, ci);
+                    if self.fc.ty == WeightType::Q4_0 {
+                        ops::ink_quantize_q8_1(s, self.inj_feats.ptr as *const f32, self.inj_xq.ptr, 4 * e, ci);
+                    }
+                    self.gemm_w(s, &self.fc, self.inj_feats.ptr as *const f32, self.inj_xq.ptr, self.inj_proj.ptr as *mut f32, e, 4 * e, ci);
+                    if self.layers[0].wk.ty == WeightType::Q4_0 {
+                        ops::ink_dflash2_rmsnorm_q8(s, self.inj_proj.ptr as *const f32, self.hidden_norm.ptr as *const f32, self.inj_normed.ptr as *mut f32, self.inj_xq.ptr, e, ci, self.eps);
+                    } else {
+                        ops::ink_rmsnorm_batch(s, self.inj_proj.ptr as *const f32, self.hidden_norm.ptr as *const f32, self.inj_normed.ptr as *mut f32, e, ci, self.eps);
+                    }
+                    for l in &self.layers {
+                        let kv_off = seq * self.n_head_kv * l.max_ctx * self.dh;
+                        if l.wk.ty == WeightType::Q4_0 && l.wv.ty == WeightType::Q4_0 && n_tok <= 8 {
+                            ops::ink_dflash2_kv_q4(s, l.wk.buf.ptr as *const u8, l.wv.buf.ptr as *const u8, self.inj_xq.ptr, self.inj_k.ptr as *mut f32, self.inj_v.ptr as *mut f32, kv_dim, e, ci);
+                        } else {
+                            self.gemm_w(s, &l.wk, self.inj_normed.ptr as *const f32, self.inj_xq.ptr, self.inj_k.ptr as *mut f32, kv_dim, e, ci);
+                            self.gemm_w(s, &l.wv, self.inj_normed.ptr as *const f32, self.inj_xq.ptr, self.inj_v.ptr as *mut f32, kv_dim, e, ci);
+                        }
+                        ops::ink_dflash2_rope_norm_ctx_batch_dpos(
+                            s,
+                            self.inj_k.ptr as *const f32,
+                            self.inj_v.ptr as *const f32,
+                            l.k_norm.ptr as *const f32,
+                            (l.k_cache.ptr as *mut u16).add(kv_off),
+                            (l.v_cache.ptr as *mut u16).add(kv_off),
+                            self.d_inj_pos0.ptr as *const i32,
+                            l.max_ctx as i32,
+                            self.n_head_kv as i32,
+                            self.dh as i32,
+                            self.freq_base,
+                            1,
+                            ci,
+                        );
+                    }
+                })
+            }.map_err(he)?;
+            self.tree_inject_graphs.insert(key, g);
         }
+        let g = self.tree_inject_graphs.get(&key).unwrap();
+        g.launch_on(self.stream).map_err(he)?;
         self.seq_ctx_len[seq] = pos0 + ci;
         if seq == 0 {
             self.ctx_len = pos0 + ci;

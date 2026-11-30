@@ -104,7 +104,7 @@ pub(crate) fn prefill_with_drafter(
                 let mut last = 0i32;
                 let mut i = 0usize;
                 while i < rem.len() {
-                    let chunk = &rem[i..(i + 1024).min(rem.len())];
+                    let chunk = &rem[i..(i + 1664).min(rem.len())];
                     let pos0 = engine.seq_pos[seq];
                     last = engine.prefill_tokens_seq(seq, chunk)?;
                     let chunk_start = common + i;
@@ -329,6 +329,9 @@ pub(crate) fn run_scheduler(
                     }
                 }
             } else {
+                if let Some(Drafter::DFlash2(df)) = drafter.as_mut() {
+                    df.sync();
+                }
                 let t_ckpt = Instant::now();
                 let mut ckpt_hit_exact: Option<(usize, i32, Option<(Vec<f32>, Vec<i32>)>)> = None;
                 let mut common = 0usize;
@@ -421,7 +424,7 @@ pub(crate) fn run_scheduler(
             }
         }
 
-        let mut pf_budget = if active.is_empty() { 16384 } else if prefilling.len() > active.len() { 8192 } else { prefill_chunk_size.max(64).min(1024) };
+        let mut pf_budget = if active.is_empty() { 16384 } else if prefilling.len() > active.len() { 8192 } else { prefill_chunk_size.max(64).min(1664) };
         let mut burst_ready: Vec<(PrefillSlot, i32, Option<grammar::JsonGrammarState>, grammar::SamplingParams)> = Vec::new();
         let mut pending_ckpts: Vec<(usize, i32, Option<(Vec<f32>, Vec<i32>)>)> = Vec::new();
         let mut pf_injected_any = false;
@@ -538,7 +541,7 @@ pub(crate) fn run_scheduler(
                 }
             }
             let Some(mut pf) = prefilling.pop_front() else { break; };
-            let end = (pf.offset + pf_budget.min(1024)).min(pf.job.prompt_ids.len());
+            let end = (pf.offset + pf_budget.min(1664)).min(pf.job.prompt_ids.len());
             let chunk = &pf.job.prompt_ids[pf.offset..end];
             pf_budget = pf_budget.saturating_sub(chunk.len());
             let pos0 = engine.seq_pos[pf.seq];
@@ -689,8 +692,9 @@ pub(crate) fn run_scheduler(
                         } else {
                             128usize.min(rem_kv)
                         };
+                        let min_ng_mlen = if !in_edit && d.tree_b() >= 2 { 12usize } else { 5usize };
                         let ng_hit = ngram_lookup_draft_cfg(&engine.seq_tokens[seq], slot.next_tok, max_ng_k, in_edit)
-                            .and_then(|(ng, mlen)| if mlen >= 5 { Some(ng) } else { None });
+                            .and_then(|(ng, mlen)| if mlen >= min_ng_mlen { Some(ng) } else { None });
                         #[cfg(target_os = "macos")]
                         let use_tree = ng_hit.is_none() && d.tree_b() >= 2 && rem_kv >= d.tree_b();
                         #[cfg(not(target_os = "macos"))]

@@ -208,7 +208,7 @@ kernel void mtl_dspark_attn(
     uint nw = tg_sz >> 5;
 
     threadgroup float qs[128];
-    float q_scale = rsqrt(float(p.dh));
+    float q_scale = rsqrt(float(p.dh)) * 1.44269504f;
     for (int d = int(tid); d < p.dh; d += int(tg_sz)) {
         qs[d] = Q[(ulong(bt) * ulong(p.n_head) + ulong(h)) * ulong(p.dh) + ulong(d)] * q_scale;
     }
@@ -244,8 +244,8 @@ kernel void mtl_dspark_attn(
         }
         float score = simd_sum(dot);
         float m_new = fmax(m, score);
-        float alpha = exp(m - m_new);
-        float prob = exp(score - m_new);
+        float alpha = exp2(m - m_new);
+        float prob = exp2(score - m_new);
         l = l * alpha + prob;
         m = m_new;
         o0 = fma(prob, v0, o0 * alpha);
@@ -266,7 +266,7 @@ kernel void mtl_dspark_attn(
         for (uint w = 1; w < nw; ++w) gm = fmax(gm, sm_m[w]);
         float gl = 0.0f, go0 = 0.0f, go1 = 0.0f, go2 = 0.0f, go3 = 0.0f;
         for (uint w = 0; w < nw; ++w) {
-            float sc = exp(sm_m[w] - gm);
+            float sc = exp2(sm_m[w] - gm);
             gl += sm_l[w] * sc;
             go0 = fma(sm_o[w][d0], sc, go0);
             go1 = fma(sm_o[w][d1], sc, go1);
@@ -1098,7 +1098,7 @@ kernel void mtl_dflash2_select_tree(
                 float se = 0.0f;
                 for (int k = 0; k < 16; ++k) se += exp(scores_s[k] - mx);
                 float lse = mx + log(fmax(se, 1e-30f));
-                float base_lp = node_lp[step] + log_a;
+                float base_lp = node_lp[step];
                 for (int k = 0; k < 16; ++k) {
                     pool_lp[step][k] = base_lp + (scores_s[k] - lse);
                     pool_tok[step][k] = cand_ids[(slot - 1) * 16 + k];
@@ -1120,17 +1120,15 @@ kernel void mtl_dflash2_select_tree(
             float e_emit = 1.0f;
             float best_rate = 0.0f;
             for (int i = 1; i < p.tree_b; ++i) {
-                e_emit += fmin(1.0f, exp(node_lp[i]));
+                e_emit += fmin(1.0f, exp(node_lp[i] + float(node_dep[i]) * log_a));
                 int b_now = i + 1;
                 float cost = 0.0f;
-                if (b_now == 2) cost = 13.0f;
-                else if (b_now == 3) cost = 15.5f;
-                else if (b_now == 4) cost = 18.0f;
-                else if (b_now == 6) cost = 22.5f;
-                else if (b_now == 8) cost = 27.0f;
-                else if (b_now == 10) cost = 31.5f;
-                else if (b_now == 12) cost = 35.5f;
-                else if (b_now == 16) cost = 42.0f;
+                if (b_now == 4) cost = 20.0f;
+                else if (b_now == 6) cost = 23.2f;
+                else if (b_now == 8) cost = 26.2f;
+                else if (b_now == 10) cost = 29.5f;
+                else if (b_now == 12) cost = 33.0f;
+                else if (b_now == 16) cost = 39.0f;
                 if (cost > 0.0f) {
                     float rate = e_emit / cost;
                     if (rate > best_rate) {
@@ -1241,4 +1239,229 @@ kernel void mtl_dspark_add_bias(
     ulong hoff = (p.slot >= 0) ? (ulong(u * p.K_len + p.slot) * ulong(p.n_embd) + ulong(c)) : ulong(c);
     ulong uoff = ulong(u) * ulong(p.n_embd) + ulong(c);
     out[uoff] = hidden[hoff] + delta[uoff] + bias[c];
+}
+
+struct DsparkAttnSplitKParams {
+    int K_len;
+    int n_head;
+    int n_head_kv;
+    int dh;
+    int swa_window;
+    int is_swa;
+    int max_ctx;
+    int out_q8;
+    int n_splits;
+};
+
+kernel void mtl_dspark_attn_gqa_splitk(
+    const device float* Q [[buffer(0)]],
+    const device float* K_blk [[buffer(1)]],
+    const device float* V_blk [[buffer(2)]],
+    const device half* kc_pool [[buffer(3)]],
+    const device half* vc_pool [[buffer(4)]],
+    const device int* d_ctx_lens [[buffer(5)]],
+    device float* sk_m [[buffer(6)]],
+    device float* sk_l [[buffer(7)]],
+    device float* sk_o [[buffer(8)]],
+    constant DsparkAttnSplitKParams& p [[buffer(9)]],
+    uint3 tgid [[threadgroup_position_in_grid]],
+    uint tid [[thread_index_in_threadgroup]]
+) {
+    int kv_h = int(tgid.x);
+    int sp = int(tgid.z);
+    if (kv_h >= p.n_head_kv || sp >= p.n_splits) return;
+    uint wid = tid >> 5;
+    uint lane = tid & 31u;
+    int qh = int(wid >> 1);
+    int h = kv_h * 4 + qh;
+    int bt0 = int(wid & 1u) * 4;
+    int nt = max(0, min(4, p.K_len - bt0));
+
+    int ctx_len = d_ctx_lens[0];
+    int t_start = p.is_swa ? max(0, ctx_len - p.swa_window) : 0;
+    int ctx_n = max(0, ctx_len - t_start);
+    int chunk = (ctx_n + p.n_splits - 1) / p.n_splits;
+    int c_lo = sp * chunk;
+    int c_hi = min(ctx_n, c_lo + chunk);
+    if (sp > 0 && c_lo >= c_hi) {
+        if (h < p.n_head) {
+            for (int q_i = 0; q_i < nt; ++q_i) {
+                int bt = bt0 + q_i;
+                ulong idx = (ulong(bt) * ulong(p.n_head) + ulong(h)) * ulong(p.n_splits) + ulong(sp);
+                if (lane == 0u) { sk_m[idx] = -1e30f; sk_l[idx] = 0.0f; }
+                reinterpret_cast<device float4*>(sk_o + idx * 128ul)[lane] = float4(0.0f);
+            }
+        }
+        return;
+    }
+
+    int q_dim = p.n_head * p.dh;
+    float q_scale = rsqrt(float(p.dh)) * 1.44269504f;
+    int bt_s0 = min(bt0, p.K_len - 1);
+    int bt_s1 = min(bt0 + 1, p.K_len - 1);
+    int bt_s2 = min(bt0 + 2, p.K_len - 1);
+    int bt_s3 = min(bt0 + 3, p.K_len - 1);
+    int h_s = min(h, p.n_head - 1);
+
+    float4 qv0 = reinterpret_cast<const device float4*>(Q + ulong(bt_s0) * ulong(q_dim) + ulong(h_s) * 128ul)[lane] * q_scale;
+    float4 qv1 = reinterpret_cast<const device float4*>(Q + ulong(bt_s1) * ulong(q_dim) + ulong(h_s) * 128ul)[lane] * q_scale;
+    float4 qv2 = reinterpret_cast<const device float4*>(Q + ulong(bt_s2) * ulong(q_dim) + ulong(h_s) * 128ul)[lane] * q_scale;
+    float4 qv3 = reinterpret_cast<const device float4*>(Q + ulong(bt_s3) * ulong(q_dim) + ulong(h_s) * 128ul)[lane] * q_scale;
+
+    float m0 = -1e30f, l0 = 0.0f;
+    float m1 = -1e30f, l1 = 0.0f;
+    float m2 = -1e30f, l2 = 0.0f;
+    float m3 = -1e30f, l3 = 0.0f;
+    float4 o0(0.0f), o1(0.0f), o2(0.0f), o3(0.0f);
+
+    alignas(16) threadgroup half ks_tg[16 * 128];
+    alignas(16) threadgroup half vs_tg[16 * 128];
+
+    const device half4* kc_h4 = reinterpret_cast<const device half4*>(kc_pool + ulong(kv_h) * ulong(p.max_ctx) * 128ul);
+    const device half4* vc_h4 = reinterpret_cast<const device half4*>(vc_pool + ulong(kv_h) * ulong(p.max_ctx) * 128ul);
+
+    for (int cb = c_lo; cb < c_hi; cb += 16) {
+        int n_tile = min(16, c_hi - cb);
+        int lim = n_tile * 32;
+        for (int i = int(tid); i < lim; i += 256) {
+            int kt = i >> 5;
+            int c4 = i & 31;
+            int tk = t_start + cb + kt;
+            int slot = p.is_swa ? (tk % p.max_ctx) : tk;
+            reinterpret_cast<threadgroup half4*>(ks_tg + kt * 128)[c4] = kc_h4[ulong(slot) * 32ul + ulong(c4)];
+            reinterpret_cast<threadgroup half4*>(vs_tg + kt * 128)[c4] = vc_h4[ulong(slot) * 32ul + ulong(c4)];
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (nt > 0 && h < p.n_head) {
+            for (int kt = 0; kt < n_tile; ++kt) {
+                float4 kv = float4(reinterpret_cast<threadgroup half4*>(ks_tg + kt * 128)[lane]);
+                float4 vv = float4(reinterpret_cast<threadgroup half4*>(vs_tg + kt * 128)[lane]);
+                float s0 = simd_sum(dot(qv0, kv));
+                if (s0 > m0) { float a0 = exp2(m0 - s0); l0 = l0 * a0 + 1.0f; m0 = s0; o0 = fma(o0, a0, vv); }
+                else { float pr0 = exp2(s0 - m0); l0 += pr0; o0 = fma(pr0, vv, o0); }
+                if (nt > 1) {
+                    float s1 = simd_sum(dot(qv1, kv));
+                    if (s1 > m1) { float a1 = exp2(m1 - s1); l1 = l1 * a1 + 1.0f; m1 = s1; o1 = fma(o1, a1, vv); }
+                    else { float pr1 = exp2(s1 - m1); l1 += pr1; o1 = fma(pr1, vv, o1); }
+                }
+                if (nt > 2) {
+                    float s2 = simd_sum(dot(qv2, kv));
+                    if (s2 > m2) { float a2 = exp2(m2 - s2); l2 = l2 * a2 + 1.0f; m2 = s2; o2 = fma(o2, a2, vv); }
+                    else { float pr2 = exp2(s2 - m2); l2 += pr2; o2 = fma(pr2, vv, o2); }
+                }
+                if (nt > 3) {
+                    float s3 = simd_sum(dot(qv3, kv));
+                    if (s3 > m3) { float a3 = exp2(m3 - s3); l3 = l3 * a3 + 1.0f; m3 = s3; o3 = fma(o3, a3, vv); }
+                    else { float pr3 = exp2(s3 - m3); l3 += pr3; o3 = fma(pr3, vv, o3); }
+                }
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+
+    if (sp == 0) {
+        int lim = p.K_len * 32;
+        for (int i = int(tid); i < lim; i += 256) {
+            int j = i >> 5;
+            int c4 = i & 31;
+            const device float4* kbf = reinterpret_cast<const device float4*>(K_blk + (ulong(j) * ulong(p.n_head_kv) + ulong(kv_h)) * 128ul);
+            const device float4* vbf = reinterpret_cast<const device float4*>(V_blk + (ulong(j) * ulong(p.n_head_kv) + ulong(kv_h)) * 128ul);
+            reinterpret_cast<threadgroup half4*>(ks_tg + j * 128)[c4] = half4(kbf[c4]);
+            reinterpret_cast<threadgroup half4*>(vs_tg + j * 128)[c4] = half4(vbf[c4]);
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (nt > 0 && h < p.n_head) {
+            for (int j = 0; j < p.K_len; ++j) {
+                float4 kv = float4(reinterpret_cast<threadgroup half4*>(ks_tg + j * 128)[lane]);
+                float4 vv = float4(reinterpret_cast<threadgroup half4*>(vs_tg + j * 128)[lane]);
+                float s0 = simd_sum(dot(qv0, kv));
+                if (s0 > m0) { float a0 = exp2(m0 - s0); l0 = l0 * a0 + 1.0f; m0 = s0; o0 = fma(o0, a0, vv); }
+                else { float pr0 = exp2(s0 - m0); l0 += pr0; o0 = fma(pr0, vv, o0); }
+                if (nt > 1) {
+                    float s1 = simd_sum(dot(qv1, kv));
+                    if (s1 > m1) { float a1 = exp2(m1 - s1); l1 = l1 * a1 + 1.0f; m1 = s1; o1 = fma(o1, a1, vv); }
+                    else { float pr1 = exp2(s1 - m1); l1 += pr1; o1 = fma(pr1, vv, o1); }
+                }
+                if (nt > 2) {
+                    float s2 = simd_sum(dot(qv2, kv));
+                    if (s2 > m2) { float a2 = exp2(m2 - s2); l2 = l2 * a2 + 1.0f; m2 = s2; o2 = fma(o2, a2, vv); }
+                    else { float pr2 = exp2(s2 - m2); l2 += pr2; o2 = fma(pr2, vv, o2); }
+                }
+                if (nt > 3) {
+                    float s3 = simd_sum(dot(qv3, kv));
+                    if (s3 > m3) { float a3 = exp2(m3 - s3); l3 = l3 * a3 + 1.0f; m3 = s3; o3 = fma(o3, a3, vv); }
+                    else { float pr3 = exp2(s3 - m3); l3 += pr3; o3 = fma(pr3, vv, o3); }
+                }
+            }
+        }
+    }
+
+    if (h < p.n_head) {
+        if (nt > 0) {
+            ulong idx = (ulong(bt0) * ulong(p.n_head) + ulong(h)) * ulong(p.n_splits) + ulong(sp);
+            if (lane == 0u) { sk_m[idx] = m0; sk_l[idx] = l0; }
+            reinterpret_cast<device float4*>(sk_o + idx * 128ul)[lane] = o0;
+        }
+        if (nt > 1) {
+            ulong idx = (ulong(bt0 + 1) * ulong(p.n_head) + ulong(h)) * ulong(p.n_splits) + ulong(sp);
+            if (lane == 0u) { sk_m[idx] = m1; sk_l[idx] = l1; }
+            reinterpret_cast<device float4*>(sk_o + idx * 128ul)[lane] = o1;
+        }
+        if (nt > 2) {
+            ulong idx = (ulong(bt0 + 2) * ulong(p.n_head) + ulong(h)) * ulong(p.n_splits) + ulong(sp);
+            if (lane == 0u) { sk_m[idx] = m2; sk_l[idx] = l2; }
+            reinterpret_cast<device float4*>(sk_o + idx * 128ul)[lane] = o2;
+        }
+        if (nt > 3) {
+            ulong idx = (ulong(bt0 + 3) * ulong(p.n_head) + ulong(h)) * ulong(p.n_splits) + ulong(sp);
+            if (lane == 0u) { sk_m[idx] = m3; sk_l[idx] = l3; }
+            reinterpret_cast<device float4*>(sk_o + idx * 128ul)[lane] = o3;
+        }
+    }
+}
+
+kernel void mtl_dspark_attn_splitk_reduce(
+    const device float* sk_m [[buffer(0)]],
+    const device float* sk_l [[buffer(1)]],
+    const device float* sk_o [[buffer(2)]],
+    device uchar* out_buf [[buffer(3)]],
+    constant DsparkAttnSplitKParams& p [[buffer(4)]],
+    uint2 tgid [[threadgroup_position_in_grid]],
+    uint lane [[thread_index_in_threadgroup]]
+) {
+    int h = int(tgid.x);
+    int bt = int(tgid.y);
+    if (h >= p.n_head || bt >= p.K_len) return;
+    ulong base = (ulong(bt) * ulong(p.n_head) + ulong(h)) * ulong(p.n_splits);
+    float gm = -1e30f;
+    for (int s = 0; s < p.n_splits; ++s) gm = fmax(gm, sk_m[base + ulong(s)]);
+    int d0 = int(lane), d1 = int(lane) + 32, d2 = int(lane) + 64, d3 = int(lane) + 96;
+    float gl = 0.0f, go0 = 0.0f, go1 = 0.0f, go2 = 0.0f, go3 = 0.0f;
+    for (int s = 0; s < p.n_splits; ++s) {
+        float ms = sk_m[base + ulong(s)];
+        float sc = (ms > -1e29f) ? exp2(ms - gm) : 0.0f;
+        gl += sk_l[base + ulong(s)] * sc;
+        const device float* od = sk_o + (base + ulong(s)) * 128ul;
+        go0 = fma(od[d0], sc, go0);
+        go1 = fma(od[d1], sc, go1);
+        go2 = fma(od[d2], sc, go2);
+        go3 = fma(od[d3], sc, go3);
+    }
+    float inv_l = 1.0f / gl;
+    float r0 = go0 * inv_l, r1 = go1 * inv_l, r2 = go2 * inv_l, r3 = go3 * inv_l;
+    int q_dim = p.n_head * p.dh;
+    if (p.out_q8 == 2) {
+        device half* oh = reinterpret_cast<device half*>(out_buf) + ulong(bt) * ulong(q_dim) + ulong(h) * 128ul;
+        oh[d0] = half(r0); oh[d1] = half(r1); oh[d2] = half(r2); oh[d3] = half(r3);
+    } else if (p.out_q8 == 1) {
+        int nblk = q_dim >> 5;
+        device q8_1_blk* dst = reinterpret_cast<device q8_1_blk*>(out_buf) + ulong(bt) * ulong(nblk) + ulong(h) * 4ul;
+        store_q8_1_from_simd(r0, lane, dst + 0);
+        store_q8_1_from_simd(r1, lane, dst + 1);
+        store_q8_1_from_simd(r2, lane, dst + 2);
+        store_q8_1_from_simd(r3, lane, dst + 3);
+    } else {
+        device float* oh = reinterpret_cast<device float*>(out_buf) + ulong(bt) * ulong(q_dim) + ulong(h) * 128ul;
+        oh[d0] = r0; oh[d1] = r1; oh[d2] = r2; oh[d3] = r3;
+    }
 }

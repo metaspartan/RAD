@@ -69,12 +69,7 @@ inline void nax_store_q8_1_from_simd(float val, uint lane, device q8_1_blk* dst)
 }
 
 inline void nax_atomic_add_f32(device float* addr, float val) {
-    device atomic_uint* a = reinterpret_cast<device atomic_uint*>(addr);
-    uint old = atomic_load_explicit(a, memory_order_relaxed);
-    while (true) {
-        uint next = as_type<uint>(as_type<float>(old) + val);
-        if (atomic_compare_exchange_weak_explicit(a, &old, next, memory_order_relaxed, memory_order_relaxed)) break;
-    }
+    atomic_fetch_add_explicit(reinterpret_cast<device atomic<float>*>(addr), val, memory_order_relaxed);
 }
 
 struct GemmParams { int n; int k; int B; float scale; };
@@ -1168,7 +1163,8 @@ kernel void mtl_nax_attn_prefill(
     int kv_h = h / (p.n_head / p.n_head_kv);
     int q_dim = p.n_head * 128;
     int r_dim = p.n_head * p.d_rel;
-    float q_scale = rsqrt(128.0f);
+    constexpr float kLog2E = 1.44269504f;
+    float q_scale = rsqrt(128.0f) * kLog2E;
 
     int pos0 = *d_pos0;
     int p0 = pos0 + bt0;
@@ -1183,6 +1179,7 @@ kernel void mtl_nax_attn_prefill(
     alignas(16) threadgroup half p_tg[32 * 32];
     threadgroup float row_sum[32];
     threadgroup float prev_scale[32];
+    threadgroup uint tg_rescale;
 
     for (int idx = int(tid); idx < 32 * 32; idx += 128) {
         int qr = idx >> 5;
@@ -1216,11 +1213,11 @@ kernel void mtl_nax_attn_prefill(
     float running_max = 0.0f;
     float running_sum = 1.0f;
     int q_pos = p0 + int(row);
-    float sink_r = (int(row) < nt) ? sinks[ulong(bt0 + int(row)) * ulong(p.n_head) + ulong(h)] : 0.0f;
+    float sink_r = ((int(row) < nt) ? sinks[ulong(bt0 + int(row)) * ulong(p.n_head) + ulong(h)] : 0.0f) * kLog2E;
     float4 rv0(0.0f), rv1(0.0f), rv2(0.0f), rv3(0.0f);
     if (int(row) < nt && p.d_rel == 16) {
         const device float4* rr4 = reinterpret_cast<const device float4*>(R + ulong(bt0 + int(row)) * ulong(r_dim) + ulong(h) * 16ul);
-        rv0 = rr4[0]; rv1 = rr4[1]; rv2 = rr4[2]; rv3 = rr4[3];
+        rv0 = rr4[0] * kLog2E; rv1 = rr4[1] * kLog2E; rv2 = rr4[2] * kLog2E; rv3 = rr4[3] * kLog2E;
     }
     const threadgroup float4* row_scores = reinterpret_cast<const threadgroup float4*>(s_tg + int(row) * 32);
     threadgroup half4* row_probs = reinterpret_cast<threadgroup half4*>(p_tg + int(row) * 32);
@@ -1282,6 +1279,7 @@ kernel void mtl_nax_attn_prefill(
                                 const device float* rrow = R + ulong(bt0 + int(row)) * ulong(r_dim) + ulong(h) * ulong(p.d_rel);
                                 const device float* rbp = rel_bias + ulong(dist) * ulong(p.d_rel);
                                 for (int rd = 0; rd < p.d_rel; ++rd) rb += rrow[rd] * rbp[rd];
+                                rb *= kLog2E;
                             }
                             val = sc[j] + rb - sink_r;
                         }
@@ -1293,25 +1291,29 @@ kernel void mtl_nax_attn_prefill(
             tile_max = fmax(tile_max, simd_shuffle_xor(tile_max, 1u));
             tile_max = fmax(tile_max, simd_shuffle_xor(tile_max, 2u));
             float next_max = fmax(running_max, tile_max);
-            float scale = fast::exp(running_max - next_max);
+            float scale = exp2(running_max - next_max);
             float tile_sum = 0.0f;
             for (int r = 0; r < 2; ++r) {
-                float4 ex;
-                for (int j = 0; j < 4; ++j) {
-                    float e = fast::exp(logits[r * 4 + j] - next_max);
-                    ex[j] = e;
-                    tile_sum += e;
-                }
+                float4 ex(
+                    exp2(logits[r * 4 + 0] - next_max),
+                    exp2(logits[r * 4 + 1] - next_max),
+                    exp2(logits[r * 4 + 2] - next_max),
+                    exp2(logits[r * 4 + 3] - next_max)
+                );
+                tile_sum += (ex.x + ex.y) + (ex.z + ex.w);
                 row_probs[r * 4 + int(part)] = half4(ex);
             }
             tile_sum += simd_shuffle_xor(tile_sum, 1u);
             tile_sum += simd_shuffle_xor(tile_sum, 2u);
             running_sum = running_sum * scale + tile_sum;
             running_max = next_max;
+            if (tid == 0) tg_rescale = 0u;
             if (part == 0u) {
                 prev_scale[row] = scale;
                 row_sum[row] = running_sum;
             }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            if (part == 0u && scale != 1.0f) tg_rescale = 1u;
 
             for (int idx = int(tid); idx < 32 * 32; idx += 128) {
                 int kr = idx >> 5;
@@ -1327,10 +1329,12 @@ kernel void mtl_nax_attn_prefill(
             }
             threadgroup_barrier(mem_flags::mem_threadgroup);
 
-            for (ushort e = 0; e < running.get_capacity(); ++e) {
-                if (!running.is_valid_element(e)) continue;
-                auto idx = running.get_multidimensional_index(e);
-                running[e] *= prev_scale[idx[1]];
+            if (tg_rescale != 0u) {
+                for (ushort e = 0; e < running.get_capacity(); ++e) {
+                    if (!running.is_valid_element(e)) continue;
+                    auto idx = running.get_multidimensional_index(e);
+                    running[e] *= prev_scale[idx[1]];
+                }
             }
             pv_op.run(tP, tV, running);
             threadgroup_barrier(mem_flags::mem_threadgroup);
@@ -1339,8 +1343,8 @@ kernel void mtl_nax_attn_prefill(
         device half* kh_raw = const_cast<device half*>(reinterpret_cast<const device half*>(k_cache)) + head_slot_base * 128ul;
         device half* vh_raw = const_cast<device half*>(reinterpret_cast<const device half*>(v_cache)) + head_slot_base * 128ul;
         for (int t0 = t_start; t0 < t_end; t0 += 32) {
-            bool direct = (t0 + 32 <= t_end) && (!p.is_swa || (t0 % p.max_ctx) + 32 <= p.max_ctx);
             int slot0 = p.is_swa ? (t0 % p.max_ctx) : t0;
+            bool direct = (t0 + 32 <= t_end) && (!p.is_swa || slot0 + 32 <= p.max_ctx);
             if (direct) {
                 tensor<device half, dextents<int, 2>, tensor_inline> dK(kh_raw + ulong(slot0) * 128ul, dextents<int, 2>(128, 32), array<int, 2>{1, 128});
                 auto scores = qk_op.template get_destination_cooperative_tensor<decltype(tQ), decltype(dK), float>();
@@ -1394,6 +1398,7 @@ kernel void mtl_nax_attn_prefill(
                                 const device float* rrow = R + ulong(bt0 + int(row)) * ulong(r_dim) + ulong(h) * ulong(p.d_rel);
                                 const device float* rbp = rel_bias + ulong(dist) * ulong(p.d_rel);
                                 for (int rd = 0; rd < p.d_rel; ++rd) rb += rrow[rd] * rbp[rd];
+                                rb *= kLog2E;
                             }
                             val = sc[j] + rb - sink_r;
                         }
@@ -1405,32 +1410,38 @@ kernel void mtl_nax_attn_prefill(
             tile_max = fmax(tile_max, simd_shuffle_xor(tile_max, 1u));
             tile_max = fmax(tile_max, simd_shuffle_xor(tile_max, 2u));
             float next_max = fmax(running_max, tile_max);
-            float scale = fast::exp(running_max - next_max);
+            float scale = exp2(running_max - next_max);
             float tile_sum = 0.0f;
             for (int r = 0; r < 2; ++r) {
-                float4 ex;
-                for (int j = 0; j < 4; ++j) {
-                    float e = fast::exp(logits[r * 4 + j] - next_max);
-                    ex[j] = e;
-                    tile_sum += e;
-                }
+                float4 ex(
+                    exp2(logits[r * 4 + 0] - next_max),
+                    exp2(logits[r * 4 + 1] - next_max),
+                    exp2(logits[r * 4 + 2] - next_max),
+                    exp2(logits[r * 4 + 3] - next_max)
+                );
+                tile_sum += (ex.x + ex.y) + (ex.z + ex.w);
                 row_probs[r * 4 + int(part)] = half4(ex);
             }
             tile_sum += simd_shuffle_xor(tile_sum, 1u);
             tile_sum += simd_shuffle_xor(tile_sum, 2u);
             running_sum = running_sum * scale + tile_sum;
             running_max = next_max;
+            if (tid == 0) tg_rescale = 0u;
             if (part == 0u) {
                 prev_scale[row] = scale;
                 row_sum[row] = running_sum;
             }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            if (part == 0u && scale != 1.0f) tg_rescale = 1u;
 
             if (direct) {
                 threadgroup_barrier(mem_flags::mem_threadgroup);
-                for (ushort e = 0; e < running.get_capacity(); ++e) {
-                    if (!running.is_valid_element(e)) continue;
-                    auto idx = running.get_multidimensional_index(e);
-                    running[e] *= prev_scale[idx[1]];
+                if (tg_rescale != 0u) {
+                    for (ushort e = 0; e < running.get_capacity(); ++e) {
+                        if (!running.is_valid_element(e)) continue;
+                        auto idx = running.get_multidimensional_index(e);
+                        running[e] *= prev_scale[idx[1]];
+                    }
                 }
                 tensor<device half, dextents<int, 2>, tensor_inline> dV(vh_raw + ulong(slot0) * 128ul, dextents<int, 2>(128, 32), array<int, 2>{1, 128});
                 pv_op.run(tP, dV, running);
@@ -1447,10 +1458,12 @@ kernel void mtl_nax_attn_prefill(
                     }
                 }
                 threadgroup_barrier(mem_flags::mem_threadgroup);
-                for (ushort e = 0; e < running.get_capacity(); ++e) {
-                    if (!running.is_valid_element(e)) continue;
-                    auto idx = running.get_multidimensional_index(e);
-                    running[e] *= prev_scale[idx[1]];
+                if (tg_rescale != 0u) {
+                    for (ushort e = 0; e < running.get_capacity(); ++e) {
+                        if (!running.is_valid_element(e)) continue;
+                        auto idx = running.get_multidimensional_index(e);
+                        running[e] *= prev_scale[idx[1]];
+                    }
                 }
                 pv_op.run(tP, tV, running);
             }
