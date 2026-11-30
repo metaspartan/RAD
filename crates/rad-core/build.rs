@@ -441,13 +441,283 @@ void rad_universal_init_c(void) {
     println!("cargo:rustc-link-lib=dylib=pthread");
 }
 
+fn build_universal_shim_windows(manifest_dir: &Path) {
+    let out_dir = PathBuf::from(env::var("OUT_DIR").unwrap());
+    let hip_build = manifest_dir.parent().unwrap().join("rad-hip").join("build.rs");
+    let ops_rs = manifest_dir.join("src").join("ops.rs");
+    let ops_ext_rs = manifest_dir.join("src").join("arch").join("ops_ext.rs");
+
+    let mut syms = Vec::new();
+    let mut seen = HashSet::new();
+    collect_extern_syms(&hip_build, &mut syms, &mut seen);
+    collect_extern_syms(&ops_rs, &mut syms, &mut seen);
+    collect_extern_syms(&ops_ext_rs, &mut syms, &mut seen);
+
+    let n = syms.len();
+    let mut asm = String::new();
+    asm.push_str(
+        "__rad_universal_lazy_init_win:\n\
+         sub rsp, 144\n\
+         mov qword ptr [rsp + 32], rcx\n\
+         mov qword ptr [rsp + 40], rdx\n\
+         mov qword ptr [rsp + 48], r8\n\
+         mov qword ptr [rsp + 56], r9\n\
+         movdqu xmmword ptr [rsp + 64], xmm0\n\
+         movdqu xmmword ptr [rsp + 80], xmm1\n\
+         movdqu xmmword ptr [rsp + 96], xmm2\n\
+         movdqu xmmword ptr [rsp + 112], xmm3\n\
+         mov qword ptr [rsp + 128], r10\n\
+         mov qword ptr [rsp + 136], r11\n\
+         call rad_universal_init_win\n\
+         movdqu xmm0, xmmword ptr [rsp + 64]\n\
+         movdqu xmm1, xmmword ptr [rsp + 80]\n\
+         movdqu xmm2, xmmword ptr [rsp + 96]\n\
+         movdqu xmm3, xmmword ptr [rsp + 112]\n\
+         mov rcx, qword ptr [rsp + 32]\n\
+         mov rdx, qword ptr [rsp + 40]\n\
+         mov r8, qword ptr [rsp + 48]\n\
+         mov r9, qword ptr [rsp + 56]\n\
+         mov r10, qword ptr [rsp + 128]\n\
+         mov r11, qword ptr [rsp + 136]\n\
+         add rsp, 144\n\
+         ret\n",
+    );
+    for (i, s) in syms.iter().enumerate() {
+        let off = i * 8;
+        asm.push_str(&format!(
+            ".globl {s}\n\
+             {s}:\n\
+             mov rax, qword ptr [rip + RAD_SYM_PTRS + {off}]\n\
+             test rax, rax\n\
+             jz 2f\n\
+             jmp rax\n\
+             2:\n\
+             call __rad_universal_lazy_init_win\n\
+             mov rax, qword ptr [rip + RAD_SYM_PTRS + {off}]\n\
+             jmp rax\n"
+        ));
+    }
+
+    let mut names_rs = String::new();
+    for s in &syms {
+        names_rs.push_str(&format!("    \"{s}\\0\",\n"));
+    }
+
+    let rs_src = format!(
+        r##"mod rad_universal_win_impl {{
+    use core::ffi::c_void;
+    use core::sync::atomic::{{AtomicUsize, Ordering}};
+    use std::ffi::CString;
+    use std::path::{{Path, PathBuf}};
+    use std::sync::Once;
+
+    #[no_mangle]
+    pub static RAD_SYM_PTRS: [AtomicUsize; {n}] = [const {{ AtomicUsize::new(0) }}; {n}];
+
+    static RAD_SYM_NAMES: [&str; {n}] = [
+{names_rs}    ];
+
+    static RAD_INIT_ONCE: Once = Once::new();
+
+    #[link(name = "kernel32")]
+    extern "system" {{
+        fn LoadLibraryA(name: *const u8) -> *mut c_void;
+        fn LoadLibraryExA(name: *const u8, file: *mut c_void, flags: u32) -> *mut c_void;
+        fn GetProcAddress(module: *mut c_void, name: *const u8) -> *const c_void;
+        fn GetModuleFileNameA(module: *mut c_void, buf: *mut u8, size: u32) -> u32;
+        fn SetDllDirectoryA(path: *const u8) -> i32;
+    }}
+
+    extern "C" fn rad_missing_sym_stub() -> i32 {{
+        eprintln!("[rad] error: invoked unsupported backend kernel symbol");
+        -1
+    }}
+
+    fn load_dll_path(p: &Path) -> *mut c_void {{
+        let s = p.to_string_lossy();
+        let Ok(cs) = CString::new(s.as_ref()) else {{ return core::ptr::null_mut(); }};
+        unsafe {{ LoadLibraryExA(cs.as_ptr() as *const u8, core::ptr::null_mut(), 0x0000_0008) }}
+    }}
+
+    fn load_dll_name(name: &str) -> *mut c_void {{
+        let Ok(cs) = CString::new(name) else {{ return core::ptr::null_mut(); }};
+        unsafe {{ LoadLibraryA(cs.as_ptr() as *const u8) }}
+    }}
+
+    fn set_dll_dir(p: &Path) {{
+        if p.is_dir() {{
+            if let Ok(cs) = CString::new(p.to_string_lossy().as_ref()) {{
+                unsafe {{ SetDllDirectoryA(cs.as_ptr() as *const u8); }}
+            }}
+        }}
+    }}
+
+    fn get_exe_dir() -> PathBuf {{
+        let mut buf = [0u8; 4096];
+        let n = unsafe {{ GetModuleFileNameA(core::ptr::null_mut(), buf.as_mut_ptr(), buf.len() as u32) }} as usize;
+        if n == 0 || n >= buf.len() {{
+            return PathBuf::from(".");
+        }}
+        let s = String::from_utf8_lossy(&buf[..n]);
+        Path::new(s.as_ref()).parent().map(Path::to_path_buf).unwrap_or_else(|| PathBuf::from("."))
+    }}
+
+    fn add_sdk_dll_dirs(backend: &str) {{
+        if backend == "cuda" {{
+            if let Ok(c) = std::env::var("CUDA_PATH") {{
+                set_dll_dir(&PathBuf::from(c).join("bin"));
+            }}
+        }} else {{
+            if let Ok(r) = std::env::var("ROCM_PATH").or_else(|_| std::env::var("HIP_PATH")) {{
+                set_dll_dir(&PathBuf::from(r).join("bin"));
+            }}
+        }}
+    }}
+
+    fn try_open_backend(backend: &str, exe_dir: &Path) -> Option<(*mut c_void, PathBuf)> {{
+        add_sdk_dll_dirs(backend);
+        let cands = [
+            exe_dir.join("lib").join(backend).join("rad_ops.dll"),
+            exe_dir.join(format!("rad_ops_{{backend}}.dll")),
+            exe_dir.join("rad_ops.dll"),
+            exe_dir.join("..").join("lib").join("rad").join(backend).join("rad_ops.dll"),
+            exe_dir.join("..").join("..").join("kernels").join(backend).join("rad_ops.dll"),
+        ];
+        for cand in cands {{
+            if cand.exists() {{
+                let h = load_dll_path(&cand);
+                if !h.is_null() {{
+                    return Some((h, cand));
+                }}
+            }}
+        }}
+        None
+    }}
+
+    fn open_rocm_runtime() -> *mut c_void {{
+        if let Ok(r) = std::env::var("ROCM_PATH").or_else(|_| std::env::var("HIP_PATH")) {{
+            let bin = PathBuf::from(r).join("bin");
+            for name in ["amdhip64_7.dll", "amdhip64_6.dll", "amdhip64.dll"] {{
+                let p = bin.join(name);
+                if p.exists() {{
+                    let h = load_dll_path(&p);
+                    if !h.is_null() {{ return h; }}
+                }}
+            }}
+        }}
+        for name in ["amdhip64_7.dll", "amdhip64_6.dll", "amdhip64.dll"] {{
+            let h = load_dll_name(name);
+            if !h.is_null() {{ return h; }}
+        }}
+        core::ptr::null_mut()
+    }}
+
+    #[no_mangle]
+    pub extern "C" fn rad_universal_init_win() {{
+        RAD_INIT_ONCE.call_once(|| {{
+            let exe_dir = get_exe_dir();
+            let mut handle: *mut c_void = core::ptr::null_mut();
+            let mut active = "custom";
+            let mut chosen = PathBuf::new();
+
+            if let Ok(explicit) = std::env::var("RAD_OPS_LIB") {{
+                if !explicit.is_empty() {{
+                    let p = PathBuf::from(&explicit);
+                    handle = load_dll_path(&p);
+                    if handle.is_null() {{
+                        eprintln!("[rad] failed to load RAD_OPS_LIB={{explicit}}");
+                        std::process::exit(1);
+                    }}
+                    chosen = p;
+                }}
+            }}
+
+            if handle.is_null() {{
+                let forced = std::env::var("RAD_BACKEND").unwrap_or_default();
+                let order: Vec<&str> = if forced.eq_ignore_ascii_case("cuda") {{
+                    vec!["cuda"]
+                }} else if forced.eq_ignore_ascii_case("rocm") || forced.eq_ignore_ascii_case("hip") {{
+                    vec!["rocm"]
+                }} else if !load_dll_name("nvcuda.dll").is_null() {{
+                    vec!["cuda", "rocm"]
+                }} else {{
+                    vec!["rocm", "cuda"]
+                }};
+                for b in order {{
+                    if let Some((h, p)) = try_open_backend(b, &exe_dir) {{
+                        handle = h;
+                        active = b;
+                        chosen = p;
+                        break;
+                    }}
+                }}
+            }}
+
+            if handle.is_null() {{
+                eprintln!(
+                    "[rad] error: no compatible GPU backend DLL found under {{}}\\lib\\(cuda|rocm)\\rad_ops.dll.\n\
+                     [rad] install NVIDIA CUDA or AMD HIP runtime, or set RAD_BACKEND=cuda|rocm or RAD_OPS_LIB=C:\\path\\to\\rad_ops.dll",
+                    exe_dir.display()
+                );
+                std::process::exit(1);
+            }}
+
+            let rt_handle = if active == "rocm" || active == "custom" {{
+                open_rocm_runtime()
+            }} else {{
+                core::ptr::null_mut()
+            }};
+
+            for i in 0..{n} {{
+                let cname = RAD_SYM_NAMES[i].as_ptr();
+                let mut sym = unsafe {{ GetProcAddress(handle, cname) }};
+                if sym.is_null() && !rt_handle.is_null() {{
+                    sym = unsafe {{ GetProcAddress(rt_handle, cname) }};
+                }}
+                let addr = if sym.is_null() {{
+                    rad_missing_sym_stub as *const () as usize
+                }} else {{
+                    sym as usize
+                }};
+                RAD_SYM_PTRS[i].store(addr, Ordering::Release);
+            }}
+            eprintln!("[rad] backend={{active}} ({{}})", chosen.display());
+        }});
+    }}
+
+    core::arch::global_asm!(r#"{asm}"#);
+}}
+"##
+    );
+
+    fs::write(out_dir.join("rad_universal_win.rs"), rs_src).unwrap();
+    println!("cargo:rustc-cfg=rad_win_universal");
+}
+
 fn main() {
     let manifest_dir = PathBuf::from(env::var("CARGO_MANIFEST_DIR").unwrap());
     let target_os = env::var("CARGO_CFG_TARGET_OS").unwrap_or_default();
+    println!("cargo:rustc-check-cfg=cfg(rad_win_universal)");
     println!("cargo:rerun-if-env-changed=RAD_BACKEND");
     println!("cargo:rerun-if-env-changed=CUDA_PATH");
     println!("cargo:rerun-if-env-changed=ROCM_PATH");
-    if target_os == "macos" {
+    println!("cargo:rerun-if-env-changed=HIP_PATH");
+    if target_os == "windows" {
+        let forced = env::var("RAD_BACKEND").unwrap_or_default();
+        if forced.is_empty() || forced.eq_ignore_ascii_case("universal") {
+            build_universal_shim_windows(&manifest_dir);
+        } else if forced.eq_ignore_ascii_case("cuda") {
+            let kernels_dir = manifest_dir.parent().unwrap().parent().unwrap().join("kernels").join("cuda");
+            println!("cargo:rustc-link-search=native={}", kernels_dir.display());
+            println!("cargo:rustc-link-lib=dylib=rad_ops");
+            println!("cargo:rerun-if-changed={}", kernels_dir.join("rad_ops.dll").display());
+        } else {
+            let kernels_dir = manifest_dir.parent().unwrap().parent().unwrap().join("kernels").join("rocm");
+            println!("cargo:rustc-link-search=native={}", kernels_dir.display());
+            println!("cargo:rustc-link-lib=dylib=rad_ops");
+            println!("cargo:rerun-if-changed={}", kernels_dir.join("rad_ops.dll").display());
+        }
+    } else if target_os == "macos" {
         let kernels_dir = manifest_dir.parent().unwrap().parent().unwrap().join("kernels").join("metal");
         println!("cargo:rustc-link-search=native={}", kernels_dir.display());
         println!("cargo:rustc-link-arg=-Wl,-rpath,@executable_path/lib");

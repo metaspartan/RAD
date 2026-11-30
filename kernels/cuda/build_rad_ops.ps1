@@ -1,0 +1,66 @@
+$ErrorActionPreference = "Stop"
+$ScriptDir = Split-Path -Parent $MyInvocation.MyCommand.Path
+$RepoRoot = Split-Path -Parent (Split-Path -Parent $ScriptDir)
+$CudaPath = $env:CUDA_PATH
+if (-not $CudaPath) {
+    $Found = Get-ChildItem "C:\Program Files\NVIDIA GPU Computing Toolkit\CUDA\v*" -Directory -ErrorAction SilentlyContinue | Sort-Object Name -Descending | Select-Object -First 1
+    $CudaPath = if ($Found) { $Found.FullName } else { "C:\Program Files\NVIDIA GPU Computing Toolkit\CUDA\v12.8" }
+}
+$ArchSpec = if ($env:RAD_CUDA_ARCH) { $env:RAD_CUDA_ARCH } else { "80,86,89,90,100,120" }
+$Nvcc = Join-Path $CudaPath "bin\nvcc.exe"
+$OutDll = Join-Path $ScriptDir "rad_ops.dll"
+$ObjDir = Join-Path ([System.IO.Path]::GetTempPath()) ("rad_cuda_win_" + [Guid]::NewGuid().ToString("N"))
+New-Item -ItemType Directory -Force -Path $ObjDir | Out-Null
+
+try {
+    $DefFile = Join-Path $ObjDir "rad_ops.def"
+    & python (Join-Path $RepoRoot "kernels\gen_win_def.py") cuda $DefFile
+    if ($LASTEXITCODE -ne 0) { throw "gen_win_def.py failed" }
+
+    $ArchFlags = @()
+    $Parts = $ArchSpec -split '[,;]' | Where-Object { $_ -ne "" }
+    $LastNum = ""
+    foreach ($raw in $Parts) {
+        $a = $raw -replace '^(sm_|compute_)', ''
+        if ($a -ne "") {
+            $ArchFlags += @("-gencode", "arch=compute_$a,code=sm_$a")
+            $LastNum = $a
+        }
+    }
+    if ($LastNum -ne "") {
+        $ArchFlags += @("-gencode", "arch=compute_$LastNum,code=compute_$LastNum")
+    }
+
+    $Srcs = @(
+        "rad_cuda_rt.cu",
+        "rad_ops_cuda.cu",
+        "rad_ops_cuda_stubs.cu",
+        "rad_llm.cu",
+        "rad_flux.cu"
+    )
+    $Objs = @()
+    $Procs = @()
+    foreach ($src in $Srcs) {
+        $obj = Join-Path $ObjDir ($src -replace '\.cu$', '.obj')
+        $Objs += $obj
+        $args = @("-O3") + $ArchFlags + @("--use_fast_math", "-Xcompiler", "/MD", "-I$ScriptDir", "-c", (Join-Path $ScriptDir $src), "-o", $obj)
+        $Procs += Start-Process -FilePath $Nvcc -ArgumentList $args -NoNewWindow -PassThru
+    }
+    foreach ($p in $Procs) {
+        $p.WaitForExit()
+        if ($p.ExitCode -ne 0) { throw "nvcc failed with exit code $($p.ExitCode)" }
+    }
+
+    $LinkArgs = @("-O3") + $ArchFlags + @("--shared") + $Objs + @(
+        "-L$CudaPath\lib\x64",
+        "-lcublas",
+        "-lcudart",
+        "-Xlinker", "/DEF:$DefFile",
+        "-o", $OutDll
+    )
+    & $Nvcc @LinkArgs
+    if ($LASTEXITCODE -ne 0) { throw "nvcc link failed" }
+    Write-Host "Built $OutDll for $ArchSpec"
+} finally {
+    if (Test-Path $ObjDir) { Remove-Item -Recurse -Force $ObjDir }
+}

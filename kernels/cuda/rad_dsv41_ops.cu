@@ -272,11 +272,12 @@ __global__ void rope_yarn_f16_k(
     const int* __restrict__ d_start_pos,
     float theta,
     int orig_len,
-    float sign
+    float sign,
+    int head_par
 ) {
     int warp = threadIdx.x >> 5;
     int i = threadIdx.x & 31;
-    int mr = blockIdx.x * 8 + warp;
+    int mr = head_par ? blockIdx.x : (blockIdx.x * 8 + warp);
     int half_r = rope_dim >> 1;
     if (mr >= M || i >= half_r) return;
     int start_pos = d_start_pos ? *d_start_pos : start_pos_val;
@@ -297,6 +298,20 @@ __global__ void rope_yarn_f16_k(
     sincosf(ang, &sn, &cs);
     sn *= sign;
     int rope_off = head_dim - rope_dim;
+    if (head_par) {
+        int h = blockIdx.y * 8 + warp;
+        if (h < n_q_heads) {
+            half2* p2 = reinterpret_cast<half2*>(q + ((size_t)mr * n_q_heads + h) * head_dim + rope_off);
+            float2 xv = __half22float2(p2[i]);
+            p2[i] = __float22half2_rn(make_float2(xv.x * cs - xv.y * sn, xv.x * sn + xv.y * cs));
+        }
+        if (blockIdx.y == 0 && warp < n_kv_heads) {
+            half2* p2 = reinterpret_cast<half2*>(k + ((size_t)mr * n_kv_heads + warp) * head_dim + rope_off);
+            float2 xv = __half22float2(p2[i]);
+            p2[i] = __float22half2_rn(make_float2(xv.x * cs - xv.y * sn, xv.x * sn + xv.y * cs));
+        }
+        return;
+    }
     for (int h = 0; h < n_q_heads; ++h) {
         half2* p2 = reinterpret_cast<half2*>(q + ((size_t)mr * n_q_heads + h) * head_dim + rope_off);
         float2 xv = __half22float2(p2[i]);
@@ -1493,10 +1508,17 @@ void rad_cuda_rope_yarn_f16(
     half* q, half* k, int M, int n_q_heads, int n_kv_heads, int head_dim, int rope_dim,
     int start_pos, const int* d_start_pos, float theta, int orig_len, float sign, cudaStream_t stream
 ) {
+    if (M <= 8 && n_q_heads >= 8 && n_kv_heads <= 8) {
+        dim3 grid(M, (n_q_heads + 7) / 8);
+        rope_yarn_f16_k<<<grid, 256, 0, stream>>>(
+            q, k, M, n_q_heads, n_kv_heads, head_dim, rope_dim, start_pos, d_start_pos, theta, orig_len, sign, 1
+        );
+        return;
+    }
     int n_blks = (M + 7) / 8;
     if (n_blks < 1) n_blks = 1;
     rope_yarn_f16_k<<<n_blks, 256, 0, stream>>>(
-        q, k, M, n_q_heads, n_kv_heads, head_dim, rope_dim, start_pos, d_start_pos, theta, orig_len, sign
+        q, k, M, n_q_heads, n_kv_heads, head_dim, rope_dim, start_pos, d_start_pos, theta, orig_len, sign, 0
     );
 }
 

@@ -129,6 +129,53 @@ kernel void mtl_moe_router_batch(
     }
 }
 
+struct B1RouterQ8Params {
+    int n_expert;
+    int n_used;
+    int has_bias;
+    int k;
+    float route_scale;
+};
+
+kernel void mtl_b1_router_and_q8(
+    const device float* logits [[buffer(0)]],
+    const device float* bias [[buffer(1)]],
+    device float* wtop [[buffer(2)]],
+    device int* itop [[buffer(3)]],
+    const device float* x_in [[buffer(4)]],
+    device q8_1_blk* xq_out [[buffer(5)]],
+    constant B1RouterQ8Params& p [[buffer(6)]],
+    uint tgid [[threadgroup_position_in_grid]],
+    uint lane [[thread_index_in_threadgroup]]
+) {
+    if (tgid == 0u) {
+        int oe[16];
+        float ow[16];
+        simd_topk_route_128(logits, bias, p.n_expert, p.n_used, p.has_bias, p.route_scale, lane, oe, ow);
+        if (lane == 0u) {
+            for (int t = 0; t < p.n_used; ++t) {
+                itop[t] = oe[t];
+                wtop[t] = ow[t];
+            }
+        }
+        return;
+    }
+    int blk = int(tgid) - 1;
+    int idx = blk * 32 + int(lane);
+    float v = (idx < p.k) ? x_in[idx] : 0.0f;
+    float amax = simd_max(fabs(v));
+    float d = amax / 127.0f;
+    float id = (amax > 0.0f) ? (127.0f / amax) : 0.0f;
+    int qi = clamp(int(rint(v * id)), -127, 127);
+    float s = simd_sum(v);
+    device char* dst_q = reinterpret_cast<device char*>(xq_out[blk].q);
+    dst_q[lane] = char(qi);
+    if (lane == 0u) {
+        xq_out[blk].d = d;
+        xq_out[blk].s = s;
+    }
+}
+
 kernel void mtl_moe_build_groups(
     const device int* itop [[buffer(0)]],
     const device float* wtop [[buffer(1)]],

@@ -35,6 +35,7 @@ Measured on an idle Apple M5 Max (128 GB), `max_tokens=256`, `temperature=0.0`, 
 | **Short Cold TTFT** | **`76.0 ms`** | `86.8 ms` | **`-12.4%`** |
 | **Long 3K Cold TTFT** | **`864.3 ms`** *(single-chunk 4096 + `direct128` + `128x128x128` `I8`)* | `1,053.6 ms` | **`-189.3 ms (1.22x faster)`** |
 | **Warm Checkpoint TTFT** | **`7.7 ms`** | `66.2 ms` | **`8.6x faster`** |
+| **No-Spec `tg128` (`d=0` / `d=2048`)** | **`103.3 tok/s`** / **`77.0 tok/s`** | `90.7` / `66.6` *(prev RAD)* | **`+13.9%`** / **`+15.6%`** *(8-warp `half4` NAX MoE + Split-K + fused tail/router)* |
 
 ### Inkling-2-Mini Vision (`UD-Q4_K_XL-v2` + `mmproj-F16.gguf`, RAD vs Splash 1.7.3)
 
@@ -85,7 +86,7 @@ Tri-hybrid architecture (13 causal gated `ShortConv` layers with `L=7` and zero 
 | **Apple M5 Max (Metal 4 NAX)** | Qwen3-0.6B MLX 4-bit (`StandardLlm`, NAX FlashAttention + fused F16 SwiGLU) | **`230 tok/s`** (`0.27 s` e2e HTTP) | `mtl_nax_llm_gqa_prefill` + `mtl_rad_llm_act_mul_f16` |
 | **Apple M5 Max (Metal 4 NAX)** | Native Bonsai 1-Bit `Q1_0` (`4096x4096`, `1.125 bpw`, `b=1` / `b=128`) | **`13.6 us`** (`173.9 GB/s`, **`3.54x`**) / **`116.8 us`** (**`8.36x`**, `36.8 TFLOPS`) | Branchless XOR sign-bit GEMV + NAX FP16 prefill across Metal, ROCm, CUDA (`Q1_0`/`PQ1_0`) |
 | **Apple M5 Max (Metal 4 NAX)** | Native Bonsai / Ternary `Q2_0` / `PQ2_0` / `PTQ1_0` (`4096x4096`, `b=1` / `b=128`) | **`16.4 us`** (`287.0 GB/s`, `300.7 GB/s` peak) / **`119.9 us`** (**`4.93x`**, `35.8 TFLOPS`) | Lossless `PQ2_0`/`PTQ1_0`/`TQ1_0`/`TQ2_0` -> native GPU `Q2_0` + fused GU-Act & QKV across Metal, ROCm, CUDA |
-| **Apple M4 Pro (Apple9 + ANE)** | Inkling-2-Mini `UD-Q4_K_XL-v2` + DFlash2 (`Math` / `Long3K` / `1K TTFT`) | **`116.1`** / **`174.0 tok/s`** / **`2.57 s`** | Zero-spill `32x64` SG Q4/F32/BF16 + `32x64` SG LoopCtrl + pipelined MoE (`1.47x` faster prefill) |
+| **Apple M4 Pro (Apple9 + ANE)** | Inkling-2-Mini `UD-Q4_K_XL-v2` + DFlash2 (`Long-Ctx 2K` / `4K` / `B=16 Hybrid`) | **`199.2`** / **`183.3 tok/s`** / **`337.5 agg tok/s`** | Zero-spill `32x64` SG Q4/F32/BF16 + `mtl_attn_b1_splitk` + `52.3` No-Spec (`102.3` Code `K=8`) |
 | **Apple M4 Pro (Apple9 + ANE)** | Inkling-2-Mini Vision (`mmproj-F16.gguf`, Cold Turn 1 / Turn 2 KV) | **`1,008 ms`** / **`118.2 ms`** (`100.3 tok/s`) | `mtl_vit_attn_simd_f16` + fused CoreML ANE ViT MLP (`3.91 ms`, `4.39 TFLOPS`) |
 
 ---

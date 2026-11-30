@@ -694,6 +694,11 @@ kernel void mtl_nax_moe_gu_b1_tp(
     const device uchar* gbase = W + (ulong(exp_id) * exp_tiles + ulong(n_tile)) * tile_bytes;
     const device uchar* ubase = gbase + ulong(n_tiles_ff) * tile_bytes;
 
+    threadgroup q8_1_blk smx[96];
+    bool use_smx = (nblk_k <= 96);
+    if (use_smx && int(tid) < nblk_k) smx[tid] = xq[tid];
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
     uint wid = tid >> 5;
     uint lane = tid & 31u;
     int cx = int((lane & 1u) | ((lane >> 2u) & 2u));
@@ -707,19 +712,20 @@ kernel void mtl_nax_moe_gu_b1_tp(
         const device uchar* bp = wbase + ulong(b) * 576ul;
         uint4 wv = reinterpret_cast<const device uint4*>(bp)[lane];
         half4 dw = reinterpret_cast<const device half4*>(bp + 512ul)[cy];
-        const device q8_1_blk& xb = xq[b];
-        short4 qlo = short4(xb.q[cx]);
-        short4 qhi = short4(xb.q[4 + cx]);
-        float xd = xb.d;
+        half4 hqlo = use_smx ? half4(smx[b].q[cx]) : half4(xq[b].q[cx]);
+        half4 hqhi = use_smx ? half4(smx[b].q[4 + cx]) : half4(xq[b].q[4 + cx]);
+        float xd = use_smx ? smx[b].d : xq[b].d;
+        float qsum8 = 8.0f * (float(hqlo.x) + float(hqlo.y) + float(hqlo.z) + float(hqlo.w)
+                            + float(hqhi.x) + float(hqhi.y) + float(hqhi.z) + float(hqhi.w));
         uint w[4] = {wv.x, wv.y, wv.z, wv.w};
         float d[4] = {float(dw.x) * xd, float(dw.y) * xd, float(dw.z) * xd, float(dw.w) * xd};
         #pragma unroll
         for (int q = 0; q < 4; ++q) {
-            short4 lo = short4(as_type<uchar4>(w[q] & 0x0f0f0f0fu)) - short4(8);
-            short4 hi = short4(as_type<uchar4>((w[q] >> 4) & 0x0f0f0f0fu)) - short4(8);
-            short4 prod = lo * qlo + hi * qhi;
-            int s = int(prod.x) + int(prod.y) + int(prod.z) + int(prod.w);
-            acc[q] = fma(d[q], float(s), acc[q]);
+            half4 lo = half4(as_type<uchar4>(w[q] & 0x0f0f0f0fu));
+            half4 hi = half4(as_type<uchar4>((w[q] >> 4) & 0x0f0f0f0fu));
+            half4 prod = fma(lo, hqlo, hi * hqhi);
+            float si = (float(prod.x) + float(prod.y) + float(prod.z) + float(prod.w)) - qsum8;
+            acc[q] = fma(d[q], si, acc[q]);
         }
     }
     #pragma unroll
@@ -771,7 +777,7 @@ kernel void mtl_nax_moe_dn_b1_tp(
     int cy = int(((lane >> 1u) & 3u) | ((lane >> 2u) & 4u));
 
     float acc[4] = {0.0f, 0.0f, 0.0f, 0.0f};
-    for (int s = int(wid); s < p.n_used; s += 4) {
+    for (int s = int(wid); s < p.n_used; s += 8) {
         int exp_id = itop[s];
         float wt = wtop[s] * (p.has_scales ? scales[exp_id] : 1.0f);
         const device uchar* tbase = W + (ulong(exp_id) * ulong(n_tiles_e) + ulong(n_tile)) * tile_bytes;
@@ -782,18 +788,20 @@ kernel void mtl_nax_moe_dn_b1_tp(
             uint4 wv = reinterpret_cast<const device uint4*>(bp)[lane];
             half4 dw = reinterpret_cast<const device half4*>(bp + 512ul)[cy];
             const device q8_1_blk& xb = xqs[b];
-            short4 qlo = short4(xb.q[cx]);
-            short4 qhi = short4(xb.q[4 + cx]);
+            half4 hqlo = half4(xb.q[cx]);
+            half4 hqhi = half4(xb.q[4 + cx]);
             float xd = xb.d;
+            float qsum8 = 8.0f * (float(hqlo.x) + float(hqlo.y) + float(hqlo.z) + float(hqlo.w)
+                                + float(hqhi.x) + float(hqhi.y) + float(hqhi.z) + float(hqhi.w));
             uint w[4] = {wv.x, wv.y, wv.z, wv.w};
             float d[4] = {float(dw.x) * xd, float(dw.y) * xd, float(dw.z) * xd, float(dw.w) * xd};
             #pragma unroll
             for (int q = 0; q < 4; ++q) {
-                short4 lo = short4(as_type<uchar4>(w[q] & 0x0f0f0f0fu)) - short4(8);
-                short4 hi = short4(as_type<uchar4>((w[q] >> 4) & 0x0f0f0f0fu)) - short4(8);
-                short4 prod = lo * qlo + hi * qhi;
-                int si = int(prod.x) + int(prod.y) + int(prod.z) + int(prod.w);
-                ea[q] = fma(d[q], float(si), ea[q]);
+                half4 lo = half4(as_type<uchar4>(w[q] & 0x0f0f0f0fu));
+                half4 hi = half4(as_type<uchar4>((w[q] >> 4) & 0x0f0f0f0fu));
+                half4 prod = fma(lo, hqlo, hi * hqhi);
+                float si = (float(prod.x) + float(prod.y) + float(prod.z) + float(prod.w)) - qsum8;
+                ea[q] = fma(d[q], si, ea[q]);
             }
         }
         #pragma unroll
@@ -804,14 +812,15 @@ kernel void mtl_nax_moe_dn_b1_tp(
         acc[q] += simd_shuffle_xor(acc[q], 1u);
         acc[q] += simd_shuffle_xor(acc[q], 8u);
     }
-    threadgroup float sm[4][32];
+    threadgroup float sm[8][32];
     if (cx == 0) {
         for (int q = 0; q < 4; ++q) sm[wid][cy + q * 8] = acc[q];
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
     if (tid < 32u) {
         int c = row_base + int(tid);
-        float x = sm[0][tid] + sm[1][tid] + sm[2][tid] + sm[3][tid];
+        float x = sm[0][tid] + sm[1][tid] + sm[2][tid] + sm[3][tid]
+                + sm[4][tid] + sm[5][tid] + sm[6][tid] + sm[7][tid];
         if (p.has_conv) {
             device float* hc = hist + ulong(c) * 3ul;
             const device float* wc = conv_w + ulong(c) * 4ul;

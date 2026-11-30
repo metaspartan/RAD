@@ -1,3 +1,6 @@
+#[cfg(rad_win_universal)]
+include!(concat!(env!("OUT_DIR"), "/rad_universal_win.rs"));
+
 pub mod arch;
 pub mod comm;
 pub mod dflash2;

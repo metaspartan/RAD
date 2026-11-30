@@ -81,8 +81,27 @@ RAD_BACKEND=universal cargo build --release --bin rad
 
 The resulting `rad` binary links only `libc`, `libm`, `libgcc_s`, and `libdl` (zero direct `DT_NEEDED` dependency on `libamdhip64`, `libcudart`, or `libcublas`). At first GPU call it auto-detects `/dev/nvidiactl` (CUDA) or `/dev/kfd` (ROCm), loads `$EXE_DIR/lib/{cuda,rocm}/librad_ops.so` via `dlopen`, and resolves all symbols through zero-overhead tail-jump thunks. Override with `RAD_BACKEND=cuda|rocm` or `RAD_OPS_LIB=/path/to/librad_ops.so`.
 
-GitHub Releases publish four archives per tag:
-- `rad-<ver>-linux-x86_64-universal.tar.gz` (single auto-detecting `rad` binary + both `lib/cuda/librad_ops.so` and `lib/rocm/librad_ops.so`)
+### Windows (x86_64 Native Installer, Universal Auto-Detect, CUDA & ROCm)
+
+Download and run `rad-<ver>-windows-x86_64-setup.exe` from GitHub Releases (installs `rad.exe`, `lib\cuda\rad_ops.dll`, `lib\rocm\rad_ops.dll`, Start Menu shortcut, and optional `PATH` registration), or extract `rad-<ver>-windows-x86_64-universal.zip`.
+
+At first GPU call, `rad.exe` probes `nvcuda.dll` (NVIDIA CUDA) or `amdhip64_7.dll` / `amdhip64.dll` (AMD ROCm HIP), loads `lib\{cuda,rocm}\rad_ops.dll` next to `rad.exe`, and dispatches through zero-overhead x64 tail-jump thunks. Override with `RAD_BACKEND=cuda|rocm` or `RAD_OPS_LIB=C:\path\to\rad_ops.dll`.
+
+To build from source on Windows (PowerShell + Visual Studio Build Tools + CUDA 12.8 and/or AMD HIP SDK):
+
+```powershell
+pwsh -NoProfile -File kernels\cuda\build_rad_ops.ps1
+pwsh -NoProfile -File kernels\rocm\build_win.ps1
+$env:RAD_BACKEND = "universal"
+cargo build --release --bin rad
+.\target\release\rad.exe --help
+```
+
+GitHub Releases publish binaries and installers for every platform per tag:
+- `rad-<ver>-windows-x86_64-setup.exe` (Windows Inno Setup installer with CUDA + ROCm + Universal auto-detect & PATH setup)
+- `rad-<ver>-windows-x86_64-universal.zip` (portable Windows universal `rad.exe` + `lib\cuda\rad_ops.dll` + `lib\rocm\rad_ops.dll`)
+- `rad-<ver>-windows-x86_64-cuda.zip` / `rad-<ver>-windows-x86_64-rocm.zip` (dedicated Windows CUDA / ROCm portable zips)
+- `rad-<ver>-linux-x86_64-universal.tar.gz` (single auto-detecting Linux `rad` binary + both `lib/cuda/librad_ops.so` and `lib/rocm/librad_ops.so`)
 - `rad-<ver>-linux-x86_64-cuda.tar.gz` (dedicated NVIDIA CUDA fatbin build, `sm_80` through `sm_120` + PTX)
 - `rad-<ver>-linux-x86_64-rocm.tar.gz` + `rad_<ver>_amd64.deb` (dedicated AMD ROCm RDNA 4 build)
 - `rad-<ver>-macos-arm64.tar.gz` (universal Apple Silicon Metal 4 NAX + Apple9 + ANE build)
@@ -122,8 +141,8 @@ Slash commands inside the TUI: `/clear`, `/model [name]`, `/url <http://...>`, `
   ```
 - **Debian / Ubuntu (`.deb`):**
   ```bash
-  bash packaging/deb/build_deb.sh 0.33.0
-  sudo dpkg -i dist/rad_0.33.0_amd64.deb
+  bash packaging/deb/build_deb.sh 0.34.0
+  sudo dpkg -i dist/rad_0.34.0_amd64.deb
   ```
 - **Homebrew:** `brew install --build-from-source packaging/homebrew/rad.rb`
 - **Flatpak:** `flatpak-builder --user --install --force-clean build-dir packaging/flatpak/io.github.metaspartan.RAD.yml`

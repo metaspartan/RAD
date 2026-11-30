@@ -1076,3 +1076,92 @@ void rad_cuda_mqa_attn_sink_sparse_f16(
 }
 
 }
+
+__global__ void kv_norm_rope_scatter_f16_k(
+    const half* __restrict__ kv_in,
+    const __nv_bfloat16* __restrict__ norm_w,
+    half* __restrict__ k_cache,
+    int start_pos_val,
+    const int* __restrict__ d_start_pos,
+    int max_ctx,
+    int head_dim,
+    int rope_dim,
+    float theta,
+    int orig_len,
+    float eps
+) {
+    int mr = blockIdx.x;
+    int t = threadIdx.x;
+    const half* xr = kv_in + (size_t)mr * head_dim;
+    int d2 = head_dim >> 1;
+    const half2* x2 = reinterpret_cast<const half2*>(xr);
+    const __nv_bfloat162* w2 = reinterpret_cast<const __nv_bfloat162*>(norm_w);
+    float ss = 0.0f;
+    for (int i = t; i < d2; i += blockDim.x) {
+        float2 v = __half22float2(x2[i]);
+        ss = fmaf(v.x, v.x, fmaf(v.y, v.y, ss));
+    }
+    __shared__ float sm[32];
+    int lane = t & 31;
+    int warp = t >> 5;
+    for (int m = 16; m > 0; m >>= 1) ss += __shfl_xor_sync(0xFFFFFFFFu, ss, m);
+    if (lane == 0) sm[warp] = ss;
+    __syncthreads();
+    if (warp == 0) {
+        float v = (lane < (blockDim.x >> 5)) ? sm[lane] : 0.0f;
+        for (int m = 16; m > 0; m >>= 1) v += __shfl_xor_sync(0xFFFFFFFFu, v, m);
+        if (lane == 0) sm[0] = rsqrtf(v / (float)head_dim + eps);
+    }
+    __syncthreads();
+    float inv = sm[0];
+    int start_pos = d_start_pos ? *d_start_pos : start_pos_val;
+    int pos = start_pos + mr;
+    int slot = pos % max_ctx;
+    half2* dst2 = reinterpret_cast<half2*>(k_cache + (size_t)slot * head_dim);
+    int rope_off2 = (head_dim - rope_dim) >> 1;
+    for (int i = t; i < d2; i += blockDim.x) {
+        float2 xv = __half22float2(x2[i]);
+        float2 wv = __bfloat1622float2(__ldg(w2 + i));
+        float a = xv.x * inv * wv.x;
+        float b = xv.y * inv * wv.y;
+        if (i >= rope_off2) {
+            int ri = i - rope_off2;
+            float freq = exp2f(-((float)(2 * ri) / (float)rope_dim) * log2f(theta));
+            if (orig_len > 0) {
+                float orig_ctx = (float)orig_len;
+                float inv_2logt = 0.5f / logf(theta);
+                float low = fmaxf(floorf((float)rope_dim * logf(orig_ctx / (32.0f * 6.2831853f)) * inv_2logt), 0.0f);
+                float high = fminf(ceilf((float)rope_dim * logf(orig_ctx / 6.2831853f) * inv_2logt), (float)(rope_dim - 1));
+                float ramp = fminf(fmaxf(((float)ri - low) / fmaxf(high - low, 0.001f), 0.0f), 1.0f);
+                freq = (freq / 16.0f) * ramp + freq * (1.0f - ramp);
+            }
+            float sn, cs;
+            sincosf((float)pos * freq, &sn, &cs);
+            float ra = a * cs - b * sn;
+            float rb = a * sn + b * cs;
+            a = ra;
+            b = rb;
+        }
+        dst2[i] = __float22half2_rn(make_float2(a, b));
+    }
+}
+
+extern "C" void rad_cuda_kv_norm_rope_scatter_f16(
+    const half* kv_in,
+    const __nv_bfloat16* norm_w,
+    half* k_cache,
+    int M,
+    int start_pos,
+    const int* d_start_pos,
+    int max_ctx,
+    int head_dim,
+    int rope_dim,
+    float theta,
+    int orig_len,
+    float eps,
+    cudaStream_t stream
+) {
+    kv_norm_rope_scatter_f16_k<<<M, 256, 0, stream>>>(
+        kv_in, norm_w, k_cache, start_pos, d_start_pos, max_ctx, head_dim, rope_dim, theta, orig_len, eps
+    );
+}

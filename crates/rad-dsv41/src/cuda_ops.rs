@@ -197,6 +197,22 @@ extern "C" {
         stream: CudaStream,
     );
 
+    pub fn rad_cuda_kv_norm_rope_scatter_f16(
+        kv_in: *const c_void,
+        norm_w: *const c_void,
+        k_cache: *mut c_void,
+        m: i32,
+        start_pos: i32,
+        d_start_pos: *const i32,
+        max_ctx: i32,
+        head_dim: i32,
+        rope_dim: i32,
+        theta: f32,
+        orig_len: i32,
+        eps: f32,
+        stream: CudaStream,
+    );
+
     pub fn rad_cuda_rope_yarn_f16(
         q: *mut c_void,
         k: *mut c_void,

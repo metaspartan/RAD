@@ -227,3 +227,140 @@ kernel void mtl_rad_llm_qkv_q2_0_b1(
     acc = simd_sum(acc);
     if (lane == 0u) Y[row] = acc;
 }
+
+kernel void mtl_attn_b1_splitk(
+    const device float* Q [[buffer(0)]],
+    const device float* R [[buffer(1)]],
+    const device float* sinks [[buffer(2)]],
+    const device float* rel_bias [[buffer(3)]],
+    const device uchar* k_cache [[buffer(4)]],
+    const device uchar* v_cache [[buffer(5)]],
+    const device half* k_scale [[buffer(6)]],
+    const device half* v_scale [[buffer(7)]],
+    const device int* d_pos0 [[buffer(8)]],
+    device float* sk_m [[buffer(9)]],
+    device float* sk_l [[buffer(10)]],
+    device float* sk_o [[buffer(11)]],
+    constant AttnSplitKParams& p [[buffer(12)]],
+    uint3 tgid [[threadgroup_position_in_grid]],
+    uint tid [[thread_index_in_threadgroup]]
+) {
+    int h = int(tgid.x);
+    int sp = int(tgid.z);
+    if (h >= p.n_head || sp >= p.n_splits) return;
+    int pos = *d_pos0;
+    int t_start = p.is_swa ? max(0, pos - p.swa_window + 1) : 0;
+    int t_end = pos + 1;
+    int len = max(0, t_end - t_start);
+    int eff_splits = (len <= 128) ? 1 : p.n_splits;
+    int chunk = (len + eff_splits - 1) / eff_splits;
+    int t_lo = (sp < eff_splits) ? (t_start + sp * chunk) : t_end;
+    int t_hi = min(t_end, t_lo + chunk);
+    ulong out_idx = ulong(h) * ulong(p.n_splits) + ulong(sp);
+    if (sp > 0 && t_lo >= t_hi) {
+        if (tid == 0u) {
+            sk_m[out_idx] = -1e30f;
+            sk_l[out_idx] = 0.0f;
+        }
+        return;
+    }
+
+    uint wid = tid >> 5;
+    uint lane = tid & 31u;
+    int kv_h = h / (p.n_head / p.n_head_kv);
+    constexpr float LOG2E = 1.44269504f;
+    float q_scale = rsqrt(float(p.dh)) * LOG2E;
+    float4 qv = reinterpret_cast<const device float4*>(Q + ulong(h) * 128ul)[lane] * q_scale;
+    float rv = (int(lane) < p.d_rel) ? (R[ulong(h) * ulong(p.d_rel) + ulong(lane)] * LOG2E) : 0.0f;
+    float sink_h = sinks[h] * LOG2E;
+    ulong head_slot_base = ulong(kv_h) * ulong(p.max_ctx);
+
+    bool init_sink = (sp == 0 && wid == 0u);
+    float m = init_sink ? 0.0f : -1e30f;
+    float l = init_sink ? 1.0f : 0.0f;
+    float4 ov(0.0f);
+
+    for (int t = t_lo + int(wid); t < t_hi; t += 4) {
+        int kv_slot = p.is_swa ? (t % p.max_ctx) : t;
+        ulong sidx = head_slot_base + ulong(kv_slot);
+        float dp;
+        float4 vv;
+        if (p.is_q8kv) {
+            float ks = float(k_scale[sidx]);
+            float vs = float(v_scale[sidx]);
+            char4 kt = reinterpret_cast<const device char4*>(k_cache + sidx * 128ul)[lane];
+            char4 vt = reinterpret_cast<const device char4*>(v_cache + sidx * 128ul)[lane];
+            dp = dot(qv, float4(kt)) * ks;
+            vv = float4(vt) * vs;
+        } else {
+            half4 kt = reinterpret_cast<const device half4*>(reinterpret_cast<const device half*>(k_cache) + sidx * 128ul)[lane];
+            half4 vt = reinterpret_cast<const device half4*>(reinterpret_cast<const device half*>(v_cache) + sidx * 128ul)[lane];
+            dp = dot(qv, float4(kt));
+            vv = float4(vt);
+        }
+        float score = simd_sum(dp);
+        int dist = pos - t;
+        if (dist < p.rel_extent) {
+            const device float* rb = rel_bias + ulong(dist) * ulong(p.d_rel);
+            float rp = (int(lane) < p.d_rel) ? (rb[lane] * rv) : 0.0f;
+            score += simd_sum(rp);
+        }
+        score -= sink_h;
+        float m_new = fmax(m, score);
+        float alpha = exp2(m - m_new);
+        float prob = exp2(score - m_new);
+        l = l * alpha + prob;
+        m = m_new;
+        ov = fma(vv, prob, ov * alpha);
+    }
+
+    threadgroup float sm_m[4];
+    threadgroup float sm_l[4];
+    threadgroup float4 sm_o[4][32];
+    if (lane == 0u) {
+        sm_m[wid] = m;
+        sm_l[wid] = l;
+    }
+    sm_o[wid][lane] = ov;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    if (wid == 0u) {
+        float gm = fmax(fmax(sm_m[0], sm_m[1]), fmax(sm_m[2], sm_m[3]));
+        float gl = 0.0f;
+        float4 go(0.0f);
+        for (int w = 0; w < 4; ++w) {
+            if (sm_m[w] <= -1e29f) continue;
+            float sc = exp2(sm_m[w] - gm);
+            gl += sm_l[w] * sc;
+            go = fma(sm_o[w][lane], sc, go);
+        }
+        if (lane == 0u) {
+            sk_m[out_idx] = gm;
+            sk_l[out_idx] = gl;
+        }
+        reinterpret_cast<device float4*>(sk_o + out_idx * 128ul)[lane] = go;
+    }
+}
+
+kernel void mtl_gemv_f16_b1(
+    const device half* W [[buffer(0)]],
+    const device float* X [[buffer(1)]],
+    device float* Y [[buffer(2)]],
+    constant GemmParams& p [[buffer(3)]],
+    uint tgid [[threadgroup_position_in_grid]],
+    uint tid [[thread_index_in_threadgroup]]
+) {
+    uint sg = tid >> 5;
+    uint lane = tid & 31u;
+    int row = int(tgid) * 4 + int(sg);
+    if (row >= p.n) return;
+    int k4 = p.k >> 2;
+    const device half4* w4 = reinterpret_cast<const device half4*>(W + ulong(row) * ulong(p.k));
+    const device float4* x4 = reinterpret_cast<const device float4*>(X);
+    float acc = 0.0f;
+    for (int i = int(lane); i < k4; i += 32) {
+        acc += dot(float4(w4[i]), x4[i]);
+    }
+    acc = simd_sum(acc);
+    if (lane == 0u) Y[row] = acc;
+}

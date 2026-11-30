@@ -31,7 +31,26 @@ fn main() {
     println!("cargo:rerun-if-env-changed=RAD_BACKEND");
     println!("cargo:rerun-if-env-changed=CUDA_PATH");
     println!("cargo:rerun-if-env-changed=ROCM_PATH");
-    if target_os == "macos" {
+    if target_os == "windows" {
+        let forced = env::var("RAD_BACKEND").unwrap_or_default();
+        if forced.is_empty() || forced.eq_ignore_ascii_case("universal") {
+        } else if forced.eq_ignore_ascii_case("cuda") {
+            let manifest_dir = PathBuf::from(env::var("CARGO_MANIFEST_DIR").unwrap());
+            let cuda_kdir = manifest_dir.parent().unwrap().parent().unwrap().join("kernels").join("cuda");
+            let cuda = env::var("CUDA_PATH").unwrap_or_else(|_| r"C:\Program Files\NVIDIA GPU Computing Toolkit\CUDA\v12.8".into());
+            println!("cargo:rustc-link-search=native={}", cuda_kdir.display());
+            println!("cargo:rustc-link-search=native={cuda}\\lib\\x64");
+            println!("cargo:rustc-link-lib=dylib=rad_ops");
+            println!("cargo:rustc-link-lib=dylib=cudart");
+            println!("cargo:rustc-link-lib=dylib=cublas");
+        } else {
+            let rocm = env::var("ROCM_PATH")
+                .or_else(|_| env::var("HIP_PATH"))
+                .unwrap_or_else(|_| r"C:\Program Files\AMD\ROCm\7.1".into());
+            println!("cargo:rustc-link-search=native={rocm}\\lib");
+            println!("cargo:rustc-link-lib=dylib=amdhip64");
+        }
+    } else if target_os == "macos" {
         let manifest_dir = PathBuf::from(env::var("CARGO_MANIFEST_DIR").unwrap());
         let metal_dir = manifest_dir.parent().unwrap().parent().unwrap().join("kernels").join("metal");
         println!("cargo:rustc-link-search=native={}", metal_dir.display());

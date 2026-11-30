@@ -22,7 +22,7 @@ It natively accelerates **Apple Silicon (M1-M5 Max)**, **AMD Radeon AI PRO R9700
 | Platform | Workload | RAD Performance | Comparison |
 | --- | --- | --- | --- |
 | **Apple M5 Max (Metal 4 NAX)** | Inkling-2-Mini `UD-Q4_K_M` + DFlash2 (5-prompt avg / peak) | **`214.9 avg` / `276.1 tok/s`** (`865.4 ms` 3K TTFT, `7.0 ms` warm) | **`+17.1%` avg (`+38%` Math)** vs Splash 1.7.3 (`183.5`), **`3.19x`** oMLX, **`5.84x`** mlx-serve |
-| **Apple M5 Max (Metal 4 NAX)** | Inkling-2-Mini `UD-Q4_K_XL-v2` + DFlash2 (5-prompt avg / peak) | **`217.0 avg` / `271.4 tok/s`** (`864.3 ms` 3K TTFT, `22.9 ms/r`) | **`+44.3%`** vs Splash 1.7.3 (`150.4`), **`1.22x`** faster 3K TTFT (`-189 ms`) |
+| **Apple M5 Max (Metal 4 NAX)** | Inkling-2-Mini `UD-Q4_K_XL-v2` (No-Spec / + DFlash2 avg / peak) | **`103.3` No-Spec (`77.0` @ 2K) / `217.0 avg` / `271.4 tok/s`** | **`+13.9%`** No-Spec (`half4` NAX MoE + Split-K + fused router/tail), **`+44.3%`** vs Splash 1.7.3 |
 | **Apple M5 Max (Metal 4 NAX)** | Inkling-2-Mini Vision (`mmproj-F16.gguf`, Cold / Turn 2) | **`152.1 ms`** / **`57.3 ms`** (`194.4` / `253.4 tok/s`) | **`2.18x`** / **`2.22x`** faster TTFT & **`1.36x-1.77x`** decode vs Splash 1.7.3 |
 | **Apple M5 Max (Metal 4 NAX)** | PrismML Ternary-Bonsai-1.7B (`PQ2_0`, `442 MB` native GPU `Q2_0`) | **`416.6` CLI / `402.2 tok/s` Short** (`9,587 tok/s` PP, `0.20 s` load) | Native 2-bit ternary `PQ2_0`/`PTQ1_0`/`Q2_0` + fused GU-Act & QKV (`15.1 ms` TTFT) |
 | **Apple M5 Max (Metal 4 NAX)** | LiquidAI LFM3-1.7B Tri-Hybrid (`QAD-Q4_0`, Short / 2K ctx / PP2048) | **`288.3` CLI / `285.4` Short / `275.1 tok/s` @ 2K** (`13,039 tok/s` PP) | **`3.52x`** faster 2K decode via fused ShortConv/GU-Act/RMSNorm + Split-K GQA (`14.7 ms` TTFT) |
@@ -36,21 +36,30 @@ Full benchmark tables and scaling curves are in [docs/benchmarks.md](docs/benchm
 
 ## Quickstart
 
-### Build (Apple Silicon / AMD ROCm / NVIDIA CUDA / Universal Linux)
+### Build (Apple Silicon / Windows / Linux ROCm / CUDA / Universal)
 
 ```bash
 # Apple Silicon (universal M1-M5 Metal 4 NAX + Apple9 + ANE)
 bash kernels/metal/build.sh && cargo build --release
 
-# AMD ROCm (gfx1201 RDNA 4 WMMA)
+# AMD ROCm Linux (gfx1201 RDNA 4 WMMA)
 RAD_ARCH=gfx1201 bash kernels/rocm/build.sh && cargo build --release
 
-# NVIDIA CUDA (multi-arch fatbin or single arch like sm_121)
+# NVIDIA CUDA Linux (multi-arch fatbin or single arch like sm_121)
 RAD_CUDA_ARCH=80,86,89,90,100,120 bash kernels/cuda/build_rad_ops.sh && RAD_BACKEND=cuda cargo build --release
 
 # Unified Linux binary (zero direct CUDA/ROCm link deps; auto-detects NVIDIA vs AMD at runtime)
 RAD_BACKEND=universal cargo build --release --bin rad
 ```
+
+```powershell
+# Windows (PowerShell): build NVIDIA CUDA and/or AMD ROCm DLLs + auto-detecting universal rad.exe
+pwsh -File kernels/cuda/build_rad_ops.ps1
+pwsh -File kernels/rocm/build_win.ps1
+$env:RAD_BACKEND="universal"; cargo build --release --bin rad
+```
+
+Prebuilt Windows installer (`rad-<ver>-windows-x86_64-setup.exe`), universal/CUDA/ROCm `.zip` archives, Linux universal/CUDA/ROCm tarballs + `.deb`, and macOS ARM64 tarballs are published on [GitHub Releases](https://github.com/metaspartan/RAD/releases).
 
 ### Serve an LLM or VLM (OpenAI & Anthropic APIs on `:6733`)
 

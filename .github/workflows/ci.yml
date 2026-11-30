@@ -107,3 +107,22 @@ jobs:
         run: cargo build --release --bin rad
       - name: Smoke test macOS CLI help
         run: ./target/release/rad --help
+
+  windows-universal-build:
+    runs-on: windows-2022
+    env:
+      RAD_BACKEND: universal
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Verify Windows export generator
+        shell: pwsh
+        run: |
+          python kernels/gen_win_def.py cuda $env:TEMP\rad_cuda.def
+          python kernels/gen_win_def.py rocm $env:TEMP\rad_rocm.def
+      - name: Build universal Windows rad.exe
+        shell: pwsh
+        run: |
+          cargo build --release --bin rad
+          .\target\release\rad.exe --help
