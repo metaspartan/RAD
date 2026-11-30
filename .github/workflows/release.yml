@@ -312,15 +312,18 @@ jobs:
           $ver = "${{ needs.build-linux-rocm.outputs.version }}"
           $rocmDir = "dist\rad-$ver-windows-x86_64-rocm"
           $uniDir = "dist\rad-$ver-windows-x86_64-universal"
+          $winExe = (Get-ChildItem artifacts\win-cuda -Recurse -Filter rad.exe | Select-Object -First 1).FullName
+          $cudaDll = (Get-ChildItem artifacts\win-cuda -Recurse -Filter rad_ops.dll | Select-Object -First 1).FullName
+          $rocmDll = (Get-ChildItem artifacts\win-rocm -Recurse -Filter rad_ops.dll | Select-Object -First 1).FullName
           New-Item -ItemType Directory -Force -Path "$rocmDir\lib\rocm", "$uniDir\lib\cuda", "$uniDir\lib\rocm" | Out-Null
-          Copy-Item artifacts\win-cuda\win-bin\rad.exe "$rocmDir\rad.exe"
-          Copy-Item artifacts\win-rocm\win-rocm-lib\rad_ops.dll "$rocmDir\lib\rocm\rad_ops.dll"
+          Copy-Item $winExe "$rocmDir\rad.exe"
+          Copy-Item $rocmDll "$rocmDir\lib\rocm\rad_ops.dll"
           Copy-Item LICENSE, README.md "$rocmDir\"
           Compress-Archive -Path $rocmDir -DestinationPath "dist\rad-$ver-windows-x86_64-rocm.zip" -Force
 
-          Copy-Item artifacts\win-cuda\win-bin\rad.exe "$uniDir\rad.exe"
-          Copy-Item artifacts\win-cuda\win-cuda-lib\rad_ops.dll "$uniDir\lib\cuda\rad_ops.dll"
-          Copy-Item artifacts\win-rocm\win-rocm-lib\rad_ops.dll "$uniDir\lib\rocm\rad_ops.dll"
+          Copy-Item $winExe "$uniDir\rad.exe"
+          Copy-Item $cudaDll "$uniDir\lib\cuda\rad_ops.dll"
+          Copy-Item $rocmDll "$uniDir\lib\rocm\rad_ops.dll"
           Copy-Item LICENSE, README.md "$uniDir\"
           & "$uniDir\rad.exe" --help
           Compress-Archive -Path $uniDir -DestinationPath "dist\rad-$ver-windows-x86_64-universal.zip" -Force
