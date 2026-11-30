@@ -96,7 +96,7 @@ jobs:
           LD_LIBRARY_PATH="$PWD/kernels/cuda:/usr/local/cuda/lib64" ./target/release/rad --help
 
   macos-metal-build:
-    runs-on: macos-latest
+    runs-on: macos-26
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
