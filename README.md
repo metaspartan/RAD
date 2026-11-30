@@ -32,17 +32,20 @@ Full benchmark tables and scaling curves are in [docs/benchmarks.md](docs/benchm
 
 ## Quickstart
 
-### Build (Apple Silicon / AMD ROCm / NVIDIA CUDA)
+### Build (Apple Silicon / AMD ROCm / NVIDIA CUDA / Universal Linux)
 
 ```bash
-# Apple Silicon (Metal 4 NAX + ANE)
+# Apple Silicon (universal M1-M5 Metal 4 NAX + Apple9 + ANE)
 bash kernels/metal/build.sh && cargo build --release
 
 # AMD ROCm (gfx1201 RDNA 4 WMMA)
 RAD_ARCH=gfx1201 bash kernels/rocm/build.sh && cargo build --release
 
-# NVIDIA CUDA (FLUX.3 Klein & General LLMs via Tensor Cores + cuBLAS)
-RAD_CUDA_ARCH=sm_121 bash kernels/cuda/build_rad_ops.sh && RAD_BACKEND=cuda cargo build --release
+# NVIDIA CUDA (multi-arch fatbin or single arch like sm_121)
+RAD_CUDA_ARCH=80,86,89,90,100,120 bash kernels/cuda/build_rad_ops.sh && RAD_BACKEND=cuda cargo build --release
+
+# Unified Linux binary (zero direct CUDA/ROCm link deps; auto-detects NVIDIA vs AMD at runtime)
+RAD_BACKEND=universal cargo build --release --bin rad
 ```
 
 ### Serve an LLM or VLM (OpenAI & Anthropic APIs on `:6733`)

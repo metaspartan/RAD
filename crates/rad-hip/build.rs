@@ -1,5 +1,11 @@
 use std::{env, path::{Path, PathBuf}};
 
+fn is_universal_backend() -> bool {
+    env::var("RAD_BACKEND")
+        .map(|b| b.eq_ignore_ascii_case("universal"))
+        .unwrap_or(false)
+}
+
 fn is_cuda_backend() -> bool {
     if let Ok(b) = env::var("RAD_BACKEND") {
         if b.eq_ignore_ascii_case("cuda") {
@@ -29,6 +35,8 @@ fn main() {
         let manifest_dir = PathBuf::from(env::var("CARGO_MANIFEST_DIR").unwrap());
         let metal_dir = manifest_dir.parent().unwrap().parent().unwrap().join("kernels").join("metal");
         println!("cargo:rustc-link-search=native={}", metal_dir.display());
+        println!("cargo:rustc-link-arg=-Wl,-rpath,@executable_path/lib");
+        println!("cargo:rustc-link-arg=-Wl,-rpath,@executable_path");
         println!("cargo:rustc-link-arg=-Wl,-rpath,{}", metal_dir.display());
         println!("cargo:rustc-link-lib=dylib=rad_ops");
         println!("cargo:rustc-link-lib=framework=Metal");
@@ -37,12 +45,15 @@ fn main() {
         println!("cargo:rustc-link-lib=framework=Accelerate");
         println!("cargo:rustc-link-lib=framework=IOSurface");
         println!("cargo:rerun-if-changed={}", metal_dir.join("librad_ops.dylib").display());
+    } else if is_universal_backend() {
+        println!("cargo:rustc-link-lib=dylib=dl");
     } else if is_cuda_backend() {
         let manifest_dir = PathBuf::from(env::var("CARGO_MANIFEST_DIR").unwrap());
         let cuda_kdir = manifest_dir.parent().unwrap().parent().unwrap().join("kernels").join("cuda");
         let cuda = env::var("CUDA_PATH").unwrap_or_else(|_| "/usr/local/cuda".into());
         println!("cargo:rustc-link-search=native={}", cuda_kdir.display());
         println!("cargo:rustc-link-search=native={cuda}/lib64");
+        println!("cargo:rustc-link-arg=-Wl,-rpath,$ORIGIN/lib");
         println!("cargo:rustc-link-arg=-Wl,-rpath,{}", cuda_kdir.display());
         println!("cargo:rustc-link-arg=-Wl,-rpath,{cuda}/lib64");
         println!("cargo:rustc-link-lib=dylib=rad_ops");
@@ -61,6 +72,7 @@ fn main() {
             format!("{rocm}/lib")
         };
         println!("cargo:rustc-link-search=native={lib_dir}");
+        println!("cargo:rustc-link-arg=-Wl,-rpath,$ORIGIN/lib");
         let hip_rt = if Path::new(&format!("{lib_dir}/libhipamd.so")).exists() {
             "hipamd"
         } else {

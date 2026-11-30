@@ -35,85 +35,92 @@ pub(crate) fn prefill_with_drafter(
     image_tok_id: Option<i32>,
     mut drafter: Option<&mut Drafter>,
     mut vision: Option<&mut VisionEncoder>,
-) -> anyhow::Result<(i32, usize)> {
+) -> anyhow::Result<(i32, usize, usize)> {
     if !images.is_empty() {
-        if let (Some(vis), Some(img_id)) = (vision.as_deref_mut(), image_tok_id) {
-            let n_vis = vis.out_tokens;
-            let n_embd = vis.proj_dim;
-            let mut img_embeds: Vec<Vec<f32>> = Vec::with_capacity(images.len());
-            let mut img_keys: Vec<i32> = Vec::with_capacity(images.len());
-            for url in images {
-                let h = VisionEncoder::hash_data_url(url);
-                img_keys.push(-1000 - ((h & 0x1fffffff) as i32));
-                img_embeds.push(vis.encode_data_url(url)?);
-            }
-            let mut exp_toks: Vec<i32> = Vec::with_capacity(prompt_ids.len() + images.len() * n_vis);
-            let mut exp_keys: Vec<i32> = Vec::with_capacity(prompt_ids.len() + images.len() * n_vis);
-            let mut img_spans: Vec<(usize, usize)> = Vec::new();
-            let mut img_idx = 0usize;
-            for &tid in prompt_ids {
-                if tid == img_id && img_idx < img_embeds.len() {
-                    let start = exp_toks.len();
-                    let base_key = img_keys[img_idx];
-                    for k in 0..n_vis {
-                        exp_toks.push(0);
-                        exp_keys.push(base_key.wrapping_sub(k as i32));
-                    }
-                    img_spans.push((start, img_idx));
-                    img_idx += 1;
-                } else {
-                    exp_toks.push(tid);
-                    exp_keys.push(tid);
-                }
-            }
-            let cached = &engine.seq_tokens[seq];
-            let mut common = 0usize;
-            let lim = cached.len().min(exp_keys.len().saturating_sub(1));
-            while common < lim && cached[common] == exp_keys[common] {
-                common += 1;
-            }
-            let df_ok = match &drafter {
-                Some(Drafter::DFlash2(d)) if seq < d.max_seqs => d.seq_ctx_len[seq] as usize == common,
-                _ => true,
-            };
-            if common == 0 || common != cached.len() || !df_ok {
-                engine.reset_seq(seq)?;
-                if let Some(ref mut d) = drafter {
-                    d.reset_seq(seq);
-                }
-                common = 0;
-            }
-            let mut last_tok = 0i32;
-            let mut pos = common;
-            let total = exp_toks.len();
-            while pos < total {
-                let end = (pos + rad_core::model::MAX_BATCH).min(total);
-                let chunk_len = end - pos;
-                let mut patches: Vec<(usize, &[f32])> = Vec::new();
-                for &(sp_start, ii) in &img_spans {
-                    let sp_end = sp_start + n_vis;
-                    let ov_s = sp_start.max(pos);
-                    let ov_e = sp_end.min(end);
-                    if ov_s < ov_e {
-                        let emb_s = (ov_s - sp_start) * n_embd;
-                        let emb_e = (ov_e - sp_start) * n_embd;
-                        patches.push((ov_s - pos, &img_embeds[ii][emb_s..emb_e]));
-                    }
-                }
-                let pos0 = engine.seq_pos[seq];
-                last_tok = engine.prefill_mixed_chunk_seq(seq, &exp_toks[pos..end], &exp_keys[pos..end], &patches)?;
-                if let Some(ref mut d) = drafter {
-                    if seq < d.max_seqs() {
-                        d.inject_batch_seq(seq, engine, 0, pos0, chunk_len)?;
-                    }
-                }
-                pos = end;
-            }
-            return Ok((last_tok, common));
+        let vis = vision.as_deref_mut().ok_or_else(|| {
+            anyhow::anyhow!("request includes {} image(s), but vision encoder is not loaded (provide --mmproj / mmproj-F16.gguf)", images.len())
+        })?;
+        let img_id = image_tok_id.ok_or_else(|| {
+            anyhow::anyhow!("request includes {} image(s), but tokenizer has no <|content_image|> token", images.len())
+        })?;
+        let n_vis = vis.out_tokens;
+        let n_embd = vis.proj_dim;
+        let mut img_embeds: Vec<Vec<f32>> = Vec::with_capacity(images.len());
+        let mut img_keys: Vec<i32> = Vec::with_capacity(images.len());
+        for url in images {
+            let h = VisionEncoder::hash_data_url(url);
+            img_keys.push(-1000 - ((h & 0x1fffffff) as i32));
+            img_embeds.push(vis.encode_data_url(url)?);
         }
+        let mut exp_toks: Vec<i32> = Vec::with_capacity(prompt_ids.len() + images.len() * n_vis);
+        let mut exp_keys: Vec<i32> = Vec::with_capacity(prompt_ids.len() + images.len() * n_vis);
+        let mut img_spans: Vec<(usize, usize)> = Vec::new();
+        let mut img_idx = 0usize;
+        for &tid in prompt_ids {
+            if tid == img_id && img_idx < img_embeds.len() {
+                let start = exp_toks.len();
+                let base_key = img_keys[img_idx];
+                for k in 0..n_vis {
+                    exp_toks.push(0);
+                    exp_keys.push(base_key.wrapping_sub(k as i32));
+                }
+                img_spans.push((start, img_idx));
+                img_idx += 1;
+            } else {
+                exp_toks.push(tid);
+                exp_keys.push(tid);
+            }
+        }
+        if img_spans.is_empty() {
+            anyhow::bail!("request includes {} image(s), but prompt contained no <|content_image|> marker", images.len());
+        }
+        let cached = &engine.seq_tokens[seq];
+        let mut common = 0usize;
+        let lim = cached.len().min(exp_keys.len().saturating_sub(1));
+        while common < lim && cached[common] == exp_keys[common] {
+            common += 1;
+        }
+        let df_ok = match &drafter {
+            Some(Drafter::DFlash2(d)) if seq < d.max_seqs => d.seq_ctx_len[seq] as usize == common,
+            _ => true,
+        };
+        if common == 0 || common != cached.len() || !df_ok {
+            engine.reset_seq(seq)?;
+            if let Some(ref mut d) = drafter {
+                d.reset_seq(seq);
+            }
+            common = 0;
+        }
+        let mut last_tok = 0i32;
+        let mut pos = common;
+        let total = exp_toks.len();
+        while pos < total {
+            let end = (pos + rad_core::model::MAX_BATCH).min(total);
+            let chunk_len = end - pos;
+            let mut patches: Vec<(usize, &[f32])> = Vec::new();
+            for &(sp_start, ii) in &img_spans {
+                let sp_end = sp_start + n_vis;
+                let ov_s = sp_start.max(pos);
+                let ov_e = sp_end.min(end);
+                if ov_s < ov_e {
+                    let emb_s = (ov_s - sp_start) * n_embd;
+                    let emb_e = (ov_e - sp_start) * n_embd;
+                    patches.push((ov_s - pos, &img_embeds[ii][emb_s..emb_e]));
+                }
+            }
+            let pos0 = engine.seq_pos[seq];
+            last_tok = engine.prefill_mixed_chunk_seq(seq, &exp_toks[pos..end], &exp_keys[pos..end], &patches)?;
+            if let Some(ref mut d) = drafter {
+                if seq < d.max_seqs() {
+                    d.inject_batch_seq(seq, engine, 0, pos0, chunk_len)?;
+                }
+            }
+            pos = end;
+        }
+        return Ok((last_tok, common, total));
     }
-    match drafter {
-        Some(Drafter::Dspark(d)) => engine.prefill_seq_dspark(seq, prompt_ids, Some(d)),
+    let (tok, cached_n) = match drafter {
+        Some(Drafter::Dspark(d)) => engine.prefill_seq_dspark(seq, prompt_ids, Some(d))?,
         Some(Drafter::DFlash2(d)) => {
             if seq < d.max_seqs {
                 let cached = &engine.seq_tokens[seq];
@@ -148,13 +155,14 @@ pub(crate) fn prefill_with_drafter(
                     }
                     i += chunk.len();
                 }
-                Ok((last, common))
+                (last, common)
             } else {
-                engine.prefill_seq_dspark(seq, prompt_ids, None)
+                engine.prefill_seq_dspark(seq, prompt_ids, None)?
             }
         }
-        None => engine.prefill_seq_dspark(seq, prompt_ids, None),
-    }
+        None => engine.prefill_seq_dspark(seq, prompt_ids, None)?,
+    };
+    Ok((tok, cached_n, prompt_ids.len()))
 }
 
 pub(crate) fn prefill_tail_bucket(n: usize) -> usize {
@@ -310,13 +318,13 @@ pub(crate) fn run_scheduler(
             let Some(seq) = slot_opt else { break; };
             let job = pending.pop_front().unwrap();
             free[seq] = false;
-            if !job.images.is_empty() && vision.is_some() && image_tok_id.is_some() {
+            if !job.images.is_empty() {
                 let tp = Instant::now();
                 match prefill_with_drafter(&mut engine, seq, &job.prompt_ids, &job.images, image_tok_id, drafter.as_mut(), vision.as_mut()) {
-                    Ok((mut first_tok, cached_n)) => {
+                    Ok((mut first_tok, cached_n, actual_prompt_n)) => {
                         let pp_s = tp.elapsed().as_secs_f64();
                         let pp_ms = pp_s * 1000.0;
-                        metrics.prompt_tokens_total.fetch_add(job.prompt_ids.len() as u64, Ordering::Relaxed);
+                        metrics.prompt_tokens_total.fetch_add(actual_prompt_n as u64, Ordering::Relaxed);
                         metrics.prefill_us_total.fetch_add((pp_s * 1e6) as u64, Ordering::Relaxed);
                         metrics.observe_ttft(pp_s);
                         let _ = engine.paged_kv.ensure_tokens(seq, engine.seq_pos[seq] as usize, &engine.seq_tokens[seq]);
@@ -332,7 +340,7 @@ pub(crate) fn run_scheduler(
                                 first_tok = grammar::sample_from_logits(&logits, &engine.seq_tokens[seq], &mut sampling);
                             }
                         }
-                        let _ = job.tx.send(GenEvent::Prefill { prompt_n: job.prompt_ids.len(), cached_n, pp_ms });
+                        let _ = job.tx.send(GenEvent::Prefill { prompt_n: actual_prompt_n, cached_n, pp_ms });
                         if job.max_tokens == 0 || first_tok == 200006 || first_tok == 199999 {
                             let _ = job.tx.send(GenEvent::Done { finish_reason: if job.max_tokens == 0 { "length" } else { "stop" }, pred_n: 0, dec_ms: 0.0 });
                             free[seq] = true;

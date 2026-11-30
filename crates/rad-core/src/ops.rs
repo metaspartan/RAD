@@ -1,6 +1,5 @@
 use rad_hip::HipStream;
 
-#[link(name = "rad_ops")]
 extern "C" {
     pub fn rad_gemv_q8_0(s: HipStream, w: *const u8, x: *const f32, y: *mut f32, n: i32, k: i32) -> i32;
     pub fn rad_gemv_nvfp4(s: HipStream, w: *const u8, x: *const f32, y: *mut f32, n: i32, k: i32, scale: f32) -> i32;
@@ -155,7 +154,6 @@ extern "C" {
 }
 
 #[cfg(target_os = "macos")]
-#[link(name = "rad_ops")]
 extern "C" {
     pub fn rad_gather_dspark_feats_tree(s: HipStream, bsc_feats: *const f32, dst: *mut f32, d_path: *const i32, max_batch: i32, n_embd: i32, n_tok: i32) -> i32;
     pub fn rad_dflash2_select_tree(s: HipStream, cand_ids: *const i32, cand_vals: *const f32, h_proj: *const f32, pred_cb: *const u16, succ_cb: *const u16, d_tree_toks: *mut i32, d_tree_parent: *mut i32, d_tree_depth: *mut i32, d_tree_anc: *mut u32, d_best_b: *mut i32, k_len: i32, tree_b: i32, rank: i32, softcap: f32, evict_alpha: f32) -> i32;

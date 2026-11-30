@@ -771,6 +771,74 @@ kernel void mtl_nax_q4_0_tp_dequant_i8(
     }
 }
 
+kernel void mtl_nax_q8_0_tp_dequant_i8(
+    const device uchar* W [[buffer(0)]],
+    device int8_t* dst [[buffer(1)]],
+    device float* sw [[buffer(2)]],
+    constant GemmParams& p [[buffer(3)]],
+    uint tgid [[threadgroup_position_in_grid]],
+    uint tid [[thread_index_in_threadgroup]],
+    ushort lane [[thread_index_in_simdgroup]],
+    ushort sg [[simdgroup_index_in_threadgroup]])
+{
+    int n_tile = int(tgid);
+    int row_base = n_tile * 32;
+    if (row_base >= p.n) return;
+    int nblk = p.k >> 5;
+    ulong tile_bytes = ulong(nblk) * 1088ul;
+    const device uchar* tbase = W + ulong(n_tile) * tile_bytes;
+    int cx = int((lane & 1u) | ((lane >> 2u) & 2u));
+    int cy = int(((lane >> 1u) & 3u) | ((lane >> 2u) & 4u));
+
+    float md[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+    for (int b = int(sg); b < nblk; b += 4) {
+        const device uchar* bp = tbase + ulong(b) * 1088ul;
+        half4 dw = reinterpret_cast<const device half4*>(bp + 1024ul)[cy];
+        md[0] = fmax(md[0], fabs(float(dw.x)));
+        md[1] = fmax(md[1], fabs(float(dw.y)));
+        md[2] = fmax(md[2], fabs(float(dw.z)));
+        md[3] = fmax(md[3], fabs(float(dw.w)));
+    }
+    threadgroup float sm_md[4][32];
+    threadgroup float sm_inv[32];
+    if (cx == 0) {
+        for (int q = 0; q < 4; ++q) sm_md[sg][cy + q * 8] = md[q];
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (tid < 32u) {
+        float mx = fmax(fmax(sm_md[0][tid], sm_md[1][tid]), fmax(sm_md[2][tid], sm_md[3][tid]));
+        float wmax = mx * 127.0f;
+        float s = wmax * (1.0f / 127.0f);
+        sm_inv[tid] = (wmax > 1e-8f) ? (127.0f / wmax) : 0.0f;
+        if (row_base + int(tid) < p.n) sw[row_base + int(tid)] = s;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    float inv_q[4];
+    for (int q = 0; q < 4; ++q) inv_q[q] = sm_inv[cy + q * 8];
+
+    for (int b = int(sg); b < nblk; b += 4) {
+        const device uchar* bp = tbase + ulong(b) * 1088ul;
+        uint4 wlov = reinterpret_cast<const device uint4*>(bp)[lane];
+        uint4 whiv = reinterpret_cast<const device uint4*>(bp + 512ul)[lane];
+        half4 dw = reinterpret_cast<const device half4*>(bp + 1024ul)[cy];
+        uint wlo[4] = {wlov.x, wlov.y, wlov.z, wlov.w};
+        uint whi[4] = {whiv.x, whiv.y, whiv.z, whiv.w};
+        float d[4] = {float(dw.x), float(dw.y), float(dw.z), float(dw.w)};
+        int k0 = b * 32 + cx * 4;
+        #pragma unroll
+        for (int q = 0; q < 4; ++q) {
+            int row = row_base + cy + q * 8;
+            float sc = d[q] * inv_q[q];
+            float4 lo = float4(as_type<char4>(wlo[q])) * sc;
+            float4 hi = float4(as_type<char4>(whi[q])) * sc;
+            device int8_t* rdst = dst + ulong(row) * ulong(p.k) + ulong(k0);
+            *reinterpret_cast<device char4*>(rdst) = char4(clamp(rint(lo), -127.0f, 127.0f));
+            *reinterpret_cast<device char4*>(rdst + 16) = char4(clamp(rint(hi), -127.0f, 127.0f));
+        }
+    }
+}
+
 kernel void mtl_nax_f16_to_i8_row(
     const device half* src [[buffer(0)]],
     device int8_t* dst [[buffer(1)]],

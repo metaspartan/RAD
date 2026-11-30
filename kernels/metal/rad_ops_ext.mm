@@ -181,7 +181,150 @@ int rad_llm_scale_add(hipStream_t s, float* dst, const float* src, float scale, 
 
 struct RadLlmLowBitParams { int n; int k; int B; };
 
+struct Q8I8Entry { void* wi8; void* sw; size_t bytes; };
+static std::unordered_map<const void*, Q8I8Entry> g_q8_to_i8_cache;
+static size_t g_q8_to_i8_bytes = 0;
+static constexpr size_t kQ8I8CacheCap = 4ULL * 1024ULL * 1024ULL * 1024ULL;
+static void* g_q8_tmp_wi8 = nullptr;
+static size_t g_q8_tmp_wi8_cap = 0;
+static void* g_q8_tmp_sw = nullptr;
+static size_t g_q8_tmp_sw_cap = 0;
+
+struct Q8GemmParams { int n; int k; int B; float scale; };
+
+int rad_mtl_q8_tp_i8_prefill(hipStream_t s, const void* wtp, void* xi8, void* sx, float* y, int n, int k, int b) {
+    Q8GemmParams p{n, k, b, 1.0f};
+    void* wi8 = nullptr;
+    void* sw = nullptr;
+    auto it = g_q8_to_i8_cache.find(wtp);
+    if (it != g_q8_to_i8_cache.end()) {
+        wi8 = it->second.wi8;
+        sw = it->second.sw;
+    } else {
+        size_t n_pad = (size_t)((n + 127) & ~127);
+        size_t wi8_bytes = n_pad * (size_t)k;
+        size_t sw_bytes = n_pad * 4u;
+        bool cached = false;
+        if (g_q8_to_i8_bytes + wi8_bytes + sw_bytes <= kQ8I8CacheCap) {
+            if (hipMalloc(&wi8, wi8_bytes) == 0 && hipMalloc(&sw, sw_bytes) == 0) {
+                Q8GemmParams qp{n, k, 1, 1.0f};
+                const void* qwbufs[3] = {wtp, wi8, sw};
+                rad_mtl_dispatch(s, "mtl_nax_q8_0_tp_dequant_i8", cdiv(n, 32), 1, 1, 128, 1, 1, qwbufs, 3, &qp, sizeof(qp));
+                g_q8_to_i8_cache.emplace(wtp, Q8I8Entry{wi8, sw, wi8_bytes + sw_bytes});
+                g_q8_to_i8_bytes += wi8_bytes + sw_bytes;
+                cached = true;
+            } else {
+                if (wi8) hipFree(wi8);
+                if (sw) hipFree(sw);
+                wi8 = nullptr;
+                sw = nullptr;
+            }
+        }
+        if (!cached) {
+            if (wi8_bytes > g_q8_tmp_wi8_cap) {
+                hipMalloc(&g_q8_tmp_wi8, wi8_bytes);
+                g_q8_tmp_wi8_cap = wi8_bytes;
+            }
+            if (sw_bytes > g_q8_tmp_sw_cap) {
+                hipMalloc(&g_q8_tmp_sw, sw_bytes);
+                g_q8_tmp_sw_cap = sw_bytes;
+            }
+            wi8 = g_q8_tmp_wi8;
+            sw = g_q8_tmp_sw;
+            const void* qwbufs[3] = {wtp, wi8, sw};
+            rad_mtl_dispatch(s, "mtl_nax_q8_0_tp_dequant_i8", cdiv(n, 32), 1, 1, 128, 1, 1, qwbufs, 3, &p, sizeof(p));
+        }
+    }
+    const void* ibufs[5] = {wi8, xi8, y, sw, sx};
+    if ((n & 127) == 0 && b >= 256 && n <= 8192) {
+        uint32_t gx = cdiv(n, 128);
+        uint32_t gy = cdiv(b, 128);
+        uint32_t tot_tiles = gx * gy;
+        const char* k128 = ((k & 127) == 0 && k >= 2048) ? "mtl_nax_gemm_i8_128x128_8sg_k128" : "mtl_nax_gemm_i8_128x128_8sg";
+        rad_mtl_dispatch(s, k128, 16, cdiv((int)tot_tiles, 16), 1, 256, 1, 1, ibufs, 5, &p, sizeof(p));
+    } else {
+        uint32_t gx = cdiv(n, 64);
+        uint32_t gy = cdiv(b, 128);
+        uint32_t tot_tiles = gx * gy;
+        rad_mtl_dispatch(s, "mtl_nax_gemm_i8_128x64", 16, cdiv((int)tot_tiles, 16), 1, 128, 1, 1, ibufs, 5, &p, sizeof(p));
+    }
+    return 0;
+}
+
+struct TreeCompactParamsExt { int pos0; int max_ctx; int n_head_kv; int dh; int is_swa; int is_q8kv; int n_acc; };
+
+int rad_tree_compact_kv_slot(hipStream_t s, void* kc, void* vc, uint16_t* ks, uint16_t* vs, const int* d_path, int pos0, int max_ctx, int n_head_kv, int dh, int is_swa, int is_q8kv, int n_acc) {
+    if (rad_mtl_stream_idle(s)) {
+        size_t elem_b = is_q8kv ? 1u : 2u;
+        size_t row_b = (size_t)dh * elem_b;
+        uint8_t* k8 = reinterpret_cast<uint8_t*>(kc);
+        uint8_t* v8 = reinterpret_cast<uint8_t*>(vc);
+        for (int h = 0; h < n_head_kv; ++h) {
+            size_t hbase = (size_t)h * (size_t)max_ctx;
+            for (int step = 1; step < n_acc; ++step) {
+                int src_idx = d_path[step];
+                if (src_idx == step) continue;
+                int s_slot = is_swa ? ((pos0 + src_idx) % max_ctx) : (pos0 + src_idx);
+                int d_slot = is_swa ? ((pos0 + step) % max_ctx) : (pos0 + step);
+                size_t sidx = hbase + (size_t)s_slot;
+                size_t didx = hbase + (size_t)d_slot;
+                memcpy(k8 + didx * row_b, k8 + sidx * row_b, row_b);
+                memcpy(v8 + didx * row_b, v8 + sidx * row_b, row_b);
+                if (is_q8kv) {
+                    ks[didx] = ks[sidx];
+                    vs[didx] = vs[sidx];
+                }
+            }
+        }
+        return 0;
+    }
+    const void* bufs[5] = {kc, vc, ks, vs, d_path};
+    TreeCompactParamsExt p{pos0, max_ctx, n_head_kv, dh, is_swa, is_q8kv, n_acc};
+    rad_mtl_dispatch(s, "mtl_tree_compact_kv_slot", (uint32_t)n_head_kv, 1, 1, (uint32_t)dh, 1, 1, bufs, 5, &p, sizeof(p));
+    return 0;
+}
+
+static void* g_lowbit_wh = nullptr;
+static size_t g_lowbit_wh_cap = 0;
+static void* g_lowbit_xh = nullptr;
+static size_t g_lowbit_xh_cap = 0;
+
+struct LowBitCastParams { uint64_t n; };
+
+static int dispatch_lowbit_nax_f16(hipStream_t s, const char* deq_k, const uint8_t* w, const float* x, float* y, int n, int k, int b) {
+    size_t wh_need = (size_t)n * (size_t)k * 2u;
+    size_t xh_need = (size_t)b * (size_t)k * 2u;
+    if (wh_need > g_lowbit_wh_cap) {
+        hipMalloc(&g_lowbit_wh, wh_need);
+        g_lowbit_wh_cap = wh_need;
+    }
+    if (xh_need > g_lowbit_xh_cap) {
+        hipMalloc(&g_lowbit_xh, xh_need);
+        g_lowbit_xh_cap = xh_need;
+    }
+    RadLlmLowBitParams lp{n, k, b};
+    const void* dbufs[2] = {w, g_lowbit_wh};
+    rad_mtl_dispatch(s, deq_k, (uint32_t)n, 1, 1, 128, 1, 1, dbufs, 2, &lp, sizeof(lp));
+    uint64_t nx = (uint64_t)b * (uint64_t)k;
+    LowBitCastParams cpx{nx};
+    const void* xbufs[2] = {x, g_lowbit_xh};
+    rad_mtl_dispatch(s, "mtl_nax_f32_to_f16", (uint32_t)((nx + 1023u) / 1024u), 1, 1, 256, 1, 1, xbufs, 2, &cpx, sizeof(cpx));
+    Q8GemmParams gp{n, k, b, 1.0f};
+    const void* mbufs[3] = {g_lowbit_wh, g_lowbit_xh, y};
+    if (b >= 128) {
+        uint32_t tot_tiles = cdiv(n, 64) * cdiv(b, 128);
+        rad_mtl_dispatch(s, "mtl_nax_gemm_f16_pf128x64", 16, cdiv((int)tot_tiles, 16), 1, 128, 1, 1, mbufs, 3, &gp, sizeof(gp));
+    } else {
+        uint32_t tot_tiles = cdiv(n, 64) * cdiv(b, 64);
+        rad_mtl_dispatch(s, "mtl_nax_gemm_f16_pf64_w", 16, cdiv((int)tot_tiles, 16), 1, 128, 1, 1, mbufs, 3, &gp, sizeof(gp));
+    }
+    return 0;
+}
+
 int rad_llm_gemm_q1_0(hipStream_t s, const uint8_t* w, const float* x, float* y, int n, int k, int b) {
+    if (rad_mtl_has_nax() && b >= 16 && (k & 127) == 0 && (n & 63) == 0) {
+        return dispatch_lowbit_nax_f16(s, "mtl_rad_llm_q1_0_dequant_f16", w, x, y, n, k, b);
+    }
     const void* bufs[3] = {w, x, y};
     RadLlmLowBitParams p{n, k, b};
     rad_mtl_dispatch(s, "mtl_rad_llm_gemm_q1_0", cdiv(n, 4), (uint32_t)b, 1, 128, 1, 1, bufs, 3, &p, sizeof(p));
@@ -189,6 +332,9 @@ int rad_llm_gemm_q1_0(hipStream_t s, const uint8_t* w, const float* x, float* y,
 }
 
 int rad_llm_gemm_q2_0(hipStream_t s, const uint8_t* w, const float* x, float* y, int n, int k, int b) {
+    if (rad_mtl_has_nax() && b >= 16 && (k & 63) == 0 && (n & 63) == 0) {
+        return dispatch_lowbit_nax_f16(s, "mtl_rad_llm_q2_0_dequant_f16", w, x, y, n, k, b);
+    }
     const void* bufs[3] = {w, x, y};
     RadLlmLowBitParams p{n, k, b};
     rad_mtl_dispatch(s, "mtl_rad_llm_gemm_q2_0", cdiv(n, 4), (uint32_t)b, 1, 128, 1, 1, bufs, 3, &p, sizeof(p));

@@ -52,16 +52,38 @@ Common CLI commands:
 ./target/release/rad info -m /path/to/model.gguf
 ```
 
-### NVIDIA CUDA (`sm_121`, FLUX.3 Klein & General LLMs)
+### NVIDIA CUDA (Multi-Arch Fatbin, FLUX.3 Klein & General LLMs)
 
 ```bash
+# Single GPU architecture (e.g. Blackwell sm_121 / RTX 5090 sm_120 / RTX 4090 sm_89)
 RAD_CUDA_ARCH=sm_121 bash kernels/cuda/build_rad_ops.sh
 RAD_BACKEND=cuda cargo build --release --bin rad
+
+# Multi-architecture release fatbin (Ampere -> Blackwell + PTX forward compatibility)
+RAD_CUDA_ARCH=80,86,89,90,100,120 bash kernels/cuda/build_rad_ops.sh
+RAD_BACKEND=cuda cargo build --release --bin rad
+
 ./target/release/rad serve --image-model /path/to/flux3-klein --port 6733
 ./target/release/rad serve -m /path/to/qwen3-or-llama4-or-gemma4 --port 6733
 ```
 
 `rad-hip` and `rad-core` also auto-detect CUDA when `/opt/rocm` is absent and `/usr/local/cuda` is present.
+
+### Unified Linux Binary (Auto-Detecting ROCm + CUDA)
+
+For single-package distribution across both AMD and NVIDIA Linux machines, build with `RAD_BACKEND=universal`:
+
+```bash
+RAD_BACKEND=universal cargo build --release --bin rad
+```
+
+The resulting `rad` binary links only `libc`, `libm`, `libgcc_s`, and `libdl` (zero direct `DT_NEEDED` dependency on `libamdhip64`, `libcudart`, or `libcublas`). At first GPU call it auto-detects `/dev/nvidiactl` (CUDA) or `/dev/kfd` (ROCm), loads `$EXE_DIR/lib/{cuda,rocm}/librad_ops.so` via `dlopen`, and resolves all symbols through zero-overhead tail-jump thunks. Override with `RAD_BACKEND=cuda|rocm` or `RAD_OPS_LIB=/path/to/librad_ops.so`.
+
+GitHub Releases publish four archives per tag:
+- `rad-<ver>-linux-x86_64-universal.tar.gz` (single auto-detecting `rad` binary + both `lib/cuda/librad_ops.so` and `lib/rocm/librad_ops.so`)
+- `rad-<ver>-linux-x86_64-cuda.tar.gz` (dedicated NVIDIA CUDA fatbin build, `sm_80` through `sm_120` + PTX)
+- `rad-<ver>-linux-x86_64-rocm.tar.gz` + `rad_<ver>_amd64.deb` (dedicated AMD ROCm RDNA 4 build)
+- `rad-<ver>-macos-arm64.tar.gz` (universal Apple Silicon Metal 4 NAX + Apple9 + ANE build)
 
 ### 2x NVIDIA DGX Spark (`sm_121`, DeepSeek-V4.1 EXL3 + ConnectX-7 RDMA)
 

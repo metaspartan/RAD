@@ -160,7 +160,7 @@ pub(crate) fn run_bench(opts: &CliOpts, tok_path: &str) -> anyhow::Result<()> {
             let ids: Vec<i32> = tokenizer.encode(p, false).map_err(|e| anyhow::anyhow!("{e}"))?.get_ids().iter().map(|&x| x as i32).collect();
             engine.reset_seq(0)?;
             d.reset_seq(0);
-            let (mut ct, _) = prefill_with_drafter(&mut engine, 0, &ids, &[], None, Some(d), None)?;
+            let (mut ct, _, _) = prefill_with_drafter(&mut engine, 0, &ids, &[], None, Some(d), None)?;
             let mut gen = 0usize;
             let mut rounds = 0usize;
             let mut d_ms = 0.0f64;
@@ -251,7 +251,7 @@ pub(crate) fn run_bench(opts: &CliOpts, tok_path: &str) -> anyhow::Result<()> {
                 for u in 0..b {
                     engine.reset_seq(u)?;
                     d.reset_seq(u);
-                    let (t, _) = prefill_with_drafter(&mut engine, u, &ids, &[], None, Some(d), None)?;
+                    let (t, _, _) = prefill_with_drafter(&mut engine, u, &ids, &[], None, Some(d), None)?;
                     cur[u] = t;
                 }
                 let _ = d.draft_multi(&seq_ids, &cur, &engine, mk)?;
@@ -293,7 +293,7 @@ pub(crate) fn run_bench(opts: &CliOpts, tok_path: &str) -> anyhow::Result<()> {
                     for u in 0..b {
                         engine.reset_seq(u)?;
                         d.reset_seq(u);
-                        let (t, _) = prefill_with_drafter(&mut engine, u, &hids, &[], None, Some(d), None)?;
+                        let (t, _, _) = prefill_with_drafter(&mut engine, u, &hids, &[], None, Some(d), None)?;
                         hcur[u] = t;
                     }
                     let warm_d: Vec<Vec<i32>> = (0..b).map(|u| vec![hcur[u]; hk_max]).collect();
@@ -301,7 +301,7 @@ pub(crate) fn run_bench(opts: &CliOpts, tok_path: &str) -> anyhow::Result<()> {
                     for u in 0..b {
                         engine.reset_seq(u)?;
                         d.reset_seq(u);
-                        let (t, _) = prefill_with_drafter(&mut engine, u, &hids, &[], None, Some(d), None)?;
+                        let (t, _, _) = prefill_with_drafter(&mut engine, u, &hids, &[], None, Some(d), None)?;
                         hcur[u] = t;
                     }
                     let mut htot = 0usize;
@@ -410,7 +410,7 @@ pub(crate) fn run_bench(opts: &CliOpts, tok_path: &str) -> anyhow::Result<()> {
                 engine.reset_seq(0)?;
                 d.reset_seq(0);
                 let tp = Instant::now();
-                let (mut ct, _) = prefill_with_drafter(&mut engine, 0, &ids, &[], None, Some(d), None)?;
+                let (mut ct, _, _) = prefill_with_drafter(&mut engine, 0, &ids, &[], None, Some(d), None)?;
                 let pp_s = tp.elapsed().as_secs_f64();
                 let pp_tps = ids.len() as f64 / pp_s.max(1e-6);
                 let mut gen = 0usize;

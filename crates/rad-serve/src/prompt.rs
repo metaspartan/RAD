@@ -14,6 +14,17 @@ pub(crate) fn msg_text_and_images(val: &serde_json::Value, images: &mut Vec<Stri
                         images.push(url.to_string());
                         out.push_str("<|content_image|>");
                     }
+                } else if ty == "image" {
+                    if let Some(src) = item.get("source") {
+                        if let Some(data) = src.get("data").and_then(|v| v.as_str()) {
+                            let mt = src.get("media_type").and_then(|v| v.as_str()).unwrap_or("image/png");
+                            images.push(format!("data:{mt};base64,{data}"));
+                            out.push_str("<|content_image|>");
+                        } else if let Some(url) = src.get("url").and_then(|v| v.as_str()) {
+                            images.push(url.to_string());
+                            out.push_str("<|content_image|>");
+                        }
+                    }
                 } else if let Some(t) = item.get("text").and_then(|v| v.as_str()) {
                     out.push_str(t);
                 } else if let Some(s) = item.as_str() {

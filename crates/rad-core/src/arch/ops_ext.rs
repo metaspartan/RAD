@@ -1,6 +1,5 @@
 use rad_hip::HipStream;
 
-#[link(name = "rad_ops")]
 extern "C" {
     pub fn rad_llm_embed_lookup(
         s: HipStream,

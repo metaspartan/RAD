@@ -1,4 +1,16 @@
-use std::{env, path::{Path, PathBuf}};
+use std::{
+    collections::HashSet,
+    env,
+    fs,
+    path::{Path, PathBuf},
+    process::Command,
+};
+
+fn is_universal_backend() -> bool {
+    env::var("RAD_BACKEND")
+        .map(|b| b.eq_ignore_ascii_case("universal"))
+        .unwrap_or(false)
+}
 
 fn is_cuda_backend() -> bool {
     if let Ok(b) = env::var("RAD_BACKEND") {
@@ -20,6 +32,415 @@ fn is_cuda_backend() -> bool {
     Path::new(&format!("{cuda}/lib64/libcudart.so")).exists()
 }
 
+fn collect_extern_syms(path: &Path, out: &mut Vec<String>, seen: &mut HashSet<String>) {
+    println!("cargo:rerun-if-changed={}", path.display());
+    let text = fs::read_to_string(path).unwrap_or_else(|e| panic!("read {}: {e}", path.display()));
+    let mut skip_macos_pending = false;
+    let mut skip_depth: i32 = 0;
+    let mut in_extern = false;
+    let mut ext_depth: i32 = 0;
+    for raw in text.lines() {
+        let line = raw.trim();
+        if line == "#[cfg(target_os = \"macos\")]" {
+            skip_macos_pending = true;
+            continue;
+        }
+        if skip_macos_pending {
+            if line.starts_with("#[") {
+                continue;
+            }
+            if line.contains('{') {
+                skip_depth += line.matches('{').count() as i32;
+                skip_depth -= line.matches('}').count() as i32;
+                skip_macos_pending = false;
+                continue;
+            }
+            skip_macos_pending = false;
+            continue;
+        }
+        if skip_depth > 0 {
+            skip_depth += line.matches('{').count() as i32;
+            skip_depth -= line.matches('}').count() as i32;
+            continue;
+        }
+        if !in_extern {
+            if line.contains("extern \"C\"") && line.contains('{') {
+                in_extern = true;
+                ext_depth = line.matches('{').count() as i32 - line.matches('}').count() as i32;
+            }
+            continue;
+        }
+        if let Some(rest) = line.strip_prefix("pub fn ") {
+            if let Some(idx) = rest.find('(') {
+                let name = rest[..idx].trim();
+                if !name.is_empty() && seen.insert(name.to_string()) {
+                    out.push(name.to_string());
+                }
+            }
+        }
+        ext_depth += line.matches('{').count() as i32;
+        ext_depth -= line.matches('}').count() as i32;
+        if ext_depth <= 0 {
+            in_extern = false;
+        }
+    }
+}
+
+fn build_universal_shim(manifest_dir: &Path) {
+    let out_dir = PathBuf::from(env::var("OUT_DIR").unwrap());
+    let arch = env::var("CARGO_CFG_TARGET_ARCH").unwrap_or_else(|_| "x86_64".into());
+    let hip_build = manifest_dir.parent().unwrap().join("rad-hip").join("build.rs");
+    let ops_rs = manifest_dir.join("src").join("ops.rs");
+    let ops_ext_rs = manifest_dir.join("src").join("arch").join("ops_ext.rs");
+
+    let mut syms = Vec::new();
+    let mut seen = HashSet::new();
+    collect_extern_syms(&hip_build, &mut syms, &mut seen);
+    collect_extern_syms(&ops_rs, &mut syms, &mut seen);
+    collect_extern_syms(&ops_ext_rs, &mut syms, &mut seen);
+
+    let mut asm = String::new();
+    asm.push_str(".text\n");
+    if arch == "x86_64" {
+        asm.push_str(
+            ".local __rad_universal_lazy_init\n\
+             .type __rad_universal_lazy_init, @function\n\
+             __rad_universal_lazy_init:\n\
+                 subq $192, %rsp\n\
+                 movq %rdi, 0(%rsp)\n\
+                 movq %rsi, 8(%rsp)\n\
+                 movq %rdx, 16(%rsp)\n\
+                 movq %rcx, 24(%rsp)\n\
+                 movq %r8, 32(%rsp)\n\
+                 movq %r9, 40(%rsp)\n\
+                 movq %rax, 48(%rsp)\n\
+                 movdqu %xmm0, 64(%rsp)\n\
+                 movdqu %xmm1, 80(%rsp)\n\
+                 movdqu %xmm2, 96(%rsp)\n\
+                 movdqu %xmm3, 112(%rsp)\n\
+                 movdqu %xmm4, 128(%rsp)\n\
+                 movdqu %xmm5, 144(%rsp)\n\
+                 movdqu %xmm6, 160(%rsp)\n\
+                 movdqu %xmm7, 176(%rsp)\n\
+                 call rad_universal_init_c\n\
+                 movdqu 64(%rsp), %xmm0\n\
+                 movdqu 80(%rsp), %xmm1\n\
+                 movdqu 96(%rsp), %xmm2\n\
+                 movdqu 112(%rsp), %xmm3\n\
+                 movdqu 128(%rsp), %xmm4\n\
+                 movdqu 144(%rsp), %xmm5\n\
+                 movdqu 160(%rsp), %xmm6\n\
+                 movdqu 176(%rsp), %xmm7\n\
+                 movq 0(%rsp), %rdi\n\
+                 movq 8(%rsp), %rsi\n\
+                 movq 16(%rsp), %rdx\n\
+                 movq 24(%rsp), %rcx\n\
+                 movq 32(%rsp), %r8\n\
+                 movq 40(%rsp), %r9\n\
+                 movq 48(%rsp), %rax\n\
+                 addq $192, %rsp\n\
+                 ret\n",
+        );
+        for s in &syms {
+            asm.push_str(&format!(
+                ".globl {s}\n\
+                 .type {s}, @function\n\
+                 {s}:\n\
+                     movq __rad_ptr_{s}(%rip), %r11\n\
+                     testq %r11, %r11\n\
+                     jz 1f\n\
+                     jmp *%r11\n\
+                 1:\n\
+                     call __rad_universal_lazy_init\n\
+                     movq __rad_ptr_{s}(%rip), %r11\n\
+                     jmp *%r11\n"
+            ));
+        }
+    } else if arch == "aarch64" {
+        asm.push_str(
+            ".local __rad_universal_lazy_init\n\
+             .type __rad_universal_lazy_init, %function\n\
+             __rad_universal_lazy_init:\n\
+                 sub sp, sp, #224\n\
+                 stp x0, x1, [sp, #0]\n\
+                 stp x2, x3, [sp, #16]\n\
+                 stp x4, x5, [sp, #32]\n\
+                 stp x6, x7, [sp, #48]\n\
+                 stp x8, x30, [sp, #64]\n\
+                 stp q0, q1, [sp, #96]\n\
+                 stp q2, q3, [sp, #128]\n\
+                 stp q4, q5, [sp, #160]\n\
+                 stp q6, q7, [sp, #192]\n\
+                 bl rad_universal_init_c\n\
+                 ldp q0, q1, [sp, #96]\n\
+                 ldp q2, q3, [sp, #128]\n\
+                 ldp q4, q5, [sp, #160]\n\
+                 ldp q6, q7, [sp, #192]\n\
+                 ldp x0, x1, [sp, #0]\n\
+                 ldp x2, x3, [sp, #16]\n\
+                 ldp x4, x5, [sp, #32]\n\
+                 ldp x6, x7, [sp, #48]\n\
+                 ldp x8, x30, [sp, #64]\n\
+                 add sp, sp, #224\n\
+                 ret\n",
+        );
+        for s in &syms {
+            asm.push_str(&format!(
+                ".globl {s}\n\
+                 .type {s}, %function\n\
+                 {s}:\n\
+                     adrp x16, __rad_ptr_{s}\n\
+                     ldr x16, [x16, :lo12:__rad_ptr_{s}]\n\
+                     cbz x16, 1f\n\
+                     br x16\n\
+                 1:\n\
+                     stp x29, x30, [sp, #-16]!\n\
+                     bl __rad_universal_lazy_init\n\
+                     ldp x29, x30, [sp], #16\n\
+                     adrp x16, __rad_ptr_{s}\n\
+                     ldr x16, [x16, :lo12:__rad_ptr_{s}]\n\
+                     br x16\n"
+            ));
+        }
+    } else {
+        panic!("RAD_BACKEND=universal supports x86_64 and aarch64 Linux, got {arch}");
+    }
+
+    asm.push_str(".bss\n.balign 8\n");
+    for s in &syms {
+        asm.push_str(&format!(".local __rad_ptr_{s}\n__rad_ptr_{s}:\n    .quad 0\n"));
+    }
+
+    asm.push_str(".section .rodata\n");
+    for (i, s) in syms.iter().enumerate() {
+        asm.push_str(&format!(".Lrad_sn_{i}:\n    .asciz \"{s}\"\n"));
+    }
+    asm.push_str(".globl g_rad_sym_count\n.balign 4\ng_rad_sym_count:\n    .long ");
+    asm.push_str(&syms.len().to_string());
+    asm.push('\n');
+
+    asm.push_str(".section .data.rel.ro,\"aw\",@progbits\n.balign 8\n");
+    asm.push_str(".globl g_rad_sym_names\ng_rad_sym_names:\n");
+    for i in 0..syms.len() {
+        asm.push_str(&format!("    .quad .Lrad_sn_{i}\n"));
+    }
+    asm.push_str(".globl g_rad_sym_slots\ng_rad_sym_slots:\n");
+    for s in &syms {
+        asm.push_str(&format!("    .quad __rad_ptr_{s}\n"));
+    }
+    asm.push_str(".globl g_rad_sym_thunks\ng_rad_sym_thunks:\n");
+    for s in &syms {
+        asm.push_str(&format!("    .quad {s}\n"));
+    }
+    asm.push_str(".section .note.GNU-stack,\"\",@progbits\n");
+
+    let c_src = r#"#define _GNU_SOURCE
+#include <dlfcn.h>
+#include <limits.h>
+#include <pthread.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <unistd.h>
+
+extern const int g_rad_sym_count;
+extern const char* const g_rad_sym_names[];
+extern void** const g_rad_sym_slots[];
+extern void* const g_rad_sym_thunks[];
+
+static pthread_once_t g_rad_once = PTHREAD_ONCE_INIT;
+
+static int rad_missing_sym_stub(void) {
+    fprintf(stderr, "[rad] error: invoked unsupported backend kernel symbol\n");
+    return -1;
+}
+
+static void get_exe_dir(char* buf, size_t cap) {
+    ssize_t n = readlink("/proc/self/exe", buf, cap - 1);
+    if (n <= 0) {
+        snprintf(buf, cap, ".");
+        return;
+    }
+    buf[n] = '\0';
+    char* slash = strrchr(buf, '/');
+    if (slash) {
+        *slash = '\0';
+    } else {
+        snprintf(buf, cap, ".");
+    }
+}
+
+static void* try_open_backend(const char* backend, const char* exe_dir, char* chosen, size_t chosen_cap) {
+    const char* patterns[] = {
+        "%s/lib/%s/librad_ops.so",
+        "%s/../lib/rad/%s/librad_ops.so",
+        "%s/librad_ops_%s.so",
+        "/usr/lib/rad/%s/librad_ops.so",
+        "%s/../../kernels/%s/librad_ops.so",
+        NULL
+    };
+    char path[PATH_MAX];
+    for (int i = 0; patterns[i] != NULL; ++i) {
+        if (i == 3) {
+            snprintf(path, sizeof(path), patterns[i], backend);
+        } else {
+            snprintf(path, sizeof(path), patterns[i], exe_dir, backend);
+        }
+        if (access(path, R_OK) == 0) {
+            void* h = dlopen(path, RTLD_NOW | RTLD_LOCAL);
+            if (h) {
+                snprintf(chosen, chosen_cap, "%s", path);
+                return h;
+            }
+            fprintf(stderr, "[rad] backend=%s failed loading %s: %s\n", backend, path, dlerror());
+        }
+    }
+    return NULL;
+}
+
+static void* open_rocm_runtime(void) {
+    const char* rocm = getenv("ROCM_PATH");
+    char custom[PATH_MAX];
+    if (rocm && rocm[0]) {
+        snprintf(custom, sizeof(custom), "%s/lib/libamdhip64.so", rocm);
+        void* h = dlopen(custom, RTLD_NOW | RTLD_LOCAL);
+        if (h) return h;
+        snprintf(custom, sizeof(custom), "%s/core/lib/libamdhip64.so", rocm);
+        h = dlopen(custom, RTLD_NOW | RTLD_LOCAL);
+        if (h) return h;
+    }
+    const char* cands[] = {
+        "libamdhip64.so",
+        "libamdhip64.so.7",
+        "libamdhip64.so.6",
+        "/opt/rocm/lib/libamdhip64.so",
+        "/opt/rocm/core/lib/libamdhip64.so",
+        "libhipamd.so",
+        NULL
+    };
+    for (int i = 0; cands[i] != NULL; ++i) {
+        void* h = dlopen(cands[i], RTLD_NOW | RTLD_LOCAL);
+        if (h) return h;
+    }
+    return NULL;
+}
+
+static void rad_universal_do_init(void) {
+    char exe_dir[PATH_MAX];
+    get_exe_dir(exe_dir, sizeof(exe_dir));
+
+    void* handle = NULL;
+    const char* active_backend = "custom";
+    char chosen[PATH_MAX];
+    chosen[0] = '\0';
+
+    const char* explicit_lib = getenv("RAD_OPS_LIB");
+    if (explicit_lib && explicit_lib[0]) {
+        handle = dlopen(explicit_lib, RTLD_NOW | RTLD_LOCAL);
+        if (!handle) {
+            fprintf(stderr, "[rad] failed to load RAD_OPS_LIB=%s: %s\n", explicit_lib, dlerror());
+            exit(1);
+        }
+        snprintf(chosen, sizeof(chosen), "%s", explicit_lib);
+    } else {
+        const char* forced = getenv("RAD_BACKEND");
+        const char* order[2] = { "cuda", "rocm" };
+        int n_try = 2;
+        if (forced && (strcasecmp(forced, "cuda") == 0)) {
+            order[0] = "cuda";
+            n_try = 1;
+        } else if (forced && (strcasecmp(forced, "rocm") == 0 || strcasecmp(forced, "hip") == 0)) {
+            order[0] = "rocm";
+            n_try = 1;
+        } else if (access("/dev/nvidiactl", F_OK) == 0) {
+            order[0] = "cuda";
+            order[1] = "rocm";
+        } else if (access("/dev/kfd", F_OK) == 0) {
+            order[0] = "rocm";
+            order[1] = "cuda";
+        }
+        for (int i = 0; i < n_try && !handle; ++i) {
+            handle = try_open_backend(order[i], exe_dir, chosen, sizeof(chosen));
+            if (handle) active_backend = order[i];
+        }
+    }
+
+    if (!handle) {
+        fprintf(stderr,
+            "[rad] error: no compatible GPU backend library found under %s/lib/{cuda,rocm}/librad_ops.so.\n"
+            "[rad] install CUDA or ROCm runtime, or set RAD_BACKEND=cuda|rocm or RAD_OPS_LIB=/path/to/librad_ops.so\n",
+            exe_dir);
+        exit(1);
+    }
+
+    void* rt_handle = NULL;
+    if (strcmp(active_backend, "rocm") == 0 || strcmp(active_backend, "custom") == 0) {
+        rt_handle = open_rocm_runtime();
+    }
+
+    for (int i = 0; i < g_rad_sym_count; ++i) {
+        void* sym = dlsym(handle, g_rad_sym_names[i]);
+        if ((!sym || sym == g_rad_sym_thunks[i]) && rt_handle) {
+            sym = dlsym(rt_handle, g_rad_sym_names[i]);
+        }
+        if (!sym || sym == g_rad_sym_thunks[i]) {
+            sym = (void*)rad_missing_sym_stub;
+        }
+        __atomic_store_n(g_rad_sym_slots[i], sym, __ATOMIC_RELEASE);
+    }
+
+    fprintf(stderr, "[rad] backend=%s (%s)\n", active_backend, chosen);
+}
+
+void rad_universal_init_c(void) {
+    pthread_once(&g_rad_once, rad_universal_do_init);
+}
+"#;
+
+    let asm_path = out_dir.join("rad_universal_thunks.S");
+    let c_path = out_dir.join("rad_universal_init.c");
+    let asm_obj = out_dir.join("rad_universal_thunks.o");
+    let c_obj = out_dir.join("rad_universal_init.o");
+    let archive = out_dir.join("librad_ops.a");
+
+    fs::write(&asm_path, asm).unwrap();
+    fs::write(&c_path, c_src).unwrap();
+
+    let cc = env::var("CC").unwrap_or_else(|_| "cc".into());
+    let st1 = Command::new(&cc)
+        .args(["-O2", "-fPIC", "-c"])
+        .arg(&asm_path)
+        .arg("-o")
+        .arg(&asm_obj)
+        .status()
+        .expect("run cc on rad_universal_thunks.S");
+    assert!(st1.success(), "cc failed on rad_universal_thunks.S");
+
+    let st2 = Command::new(&cc)
+        .args(["-O2", "-fPIC", "-c"])
+        .arg(&c_path)
+        .arg("-o")
+        .arg(&c_obj)
+        .status()
+        .expect("run cc on rad_universal_init.c");
+    assert!(st2.success(), "cc failed on rad_universal_init.c");
+
+    let ar = env::var("AR").unwrap_or_else(|_| "ar".into());
+    let st3 = Command::new(&ar)
+        .args(["rcs"])
+        .arg(&archive)
+        .arg(&asm_obj)
+        .arg(&c_obj)
+        .status()
+        .expect("run ar rcs librad_ops.a");
+    assert!(st3.success(), "ar failed creating librad_ops.a");
+
+    println!("cargo:rustc-link-search=native={}", out_dir.display());
+    println!("cargo:rustc-link-lib=static:+whole-archive=rad_ops");
+    println!("cargo:rustc-link-lib=dylib=dl");
+    println!("cargo:rustc-link-lib=dylib=pthread");
+}
+
 fn main() {
     let manifest_dir = PathBuf::from(env::var("CARGO_MANIFEST_DIR").unwrap());
     let target_os = env::var("CARGO_CFG_TARGET_OS").unwrap_or_default();
@@ -29,17 +450,26 @@ fn main() {
     if target_os == "macos" {
         let kernels_dir = manifest_dir.parent().unwrap().parent().unwrap().join("kernels").join("metal");
         println!("cargo:rustc-link-search=native={}", kernels_dir.display());
+        println!("cargo:rustc-link-arg=-Wl,-rpath,@executable_path/lib");
+        println!("cargo:rustc-link-arg=-Wl,-rpath,@executable_path");
         println!("cargo:rustc-link-arg=-Wl,-rpath,{}", kernels_dir.display());
+        println!("cargo:rustc-link-lib=dylib=rad_ops");
         println!("cargo:rerun-if-changed={}", kernels_dir.join("librad_ops.dylib").display());
+    } else if is_universal_backend() {
+        build_universal_shim(&manifest_dir);
     } else if is_cuda_backend() {
         let kernels_dir = manifest_dir.parent().unwrap().parent().unwrap().join("kernels").join("cuda");
         println!("cargo:rustc-link-search=native={}", kernels_dir.display());
+        println!("cargo:rustc-link-arg=-Wl,-rpath,$ORIGIN/lib");
         println!("cargo:rustc-link-arg=-Wl,-rpath,{}", kernels_dir.display());
+        println!("cargo:rustc-link-lib=dylib=rad_ops");
         println!("cargo:rerun-if-changed={}", kernels_dir.join("librad_ops.so").display());
     } else {
         let kernels_dir = manifest_dir.parent().unwrap().parent().unwrap().join("kernels").join("rocm");
         println!("cargo:rustc-link-search=native={}", kernels_dir.display());
+        println!("cargo:rustc-link-arg=-Wl,-rpath,$ORIGIN/lib");
         println!("cargo:rustc-link-arg=-Wl,-rpath,{}", kernels_dir.display());
+        println!("cargo:rustc-link-lib=dylib=rad_ops");
         println!("cargo:rerun-if-changed={}", kernels_dir.join("librad_ops.so").display());
     }
 }

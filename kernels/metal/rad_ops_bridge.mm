@@ -70,6 +70,7 @@ struct Xf16Slot {
     void* ext_xi8; void* ext_sx; int i8_valid;
 };
 extern "C" int rad_mtl_try_consume_adaln_i8(const float* x, int k, int b, void** out_xi8, void** out_sx);
+extern "C" int rad_mtl_q8_tp_i8_prefill(hipStream_t s, const void* wtp, void* xi8, void* sx, float* y, int n, int k, int b);
 static Xf16Slot g_xf16_slots[16] = {};
 static int g_xf16_next = 0;
 static void* g_tmp_xh = nullptr;
@@ -329,6 +330,20 @@ static int* get_moe_itop() {
 static float* get_moe_wtop() {
     if (!g_moe_wtop) hipMalloc(&g_moe_wtop, 4096ULL * 16ULL * 4ULL);
     return reinterpret_cast<float*>(g_moe_wtop);
+}
+
+static void ensure_slot_i8(hipStream_t s, Xf16Slot* slot, void* xh, int k, int b, void*& xi8_p, void*& sx_p) {
+    if (!slot->i8_valid) {
+        size_t m_pad = (size_t)((b + 127) & ~127);
+        void* xi8 = grow_buf(slot->xi8, slot->xi8_cap, m_pad * (size_t)k);
+        void* sx = grow_buf(slot->sx, slot->sx_cap, m_pad * 4u);
+        GemmParams qp{0, k, b, 1.0f};
+        const void* qxbufs[3] = {xh, xi8, sx};
+        rad_mtl_dispatch(s, "mtl_nax_f16_to_i8_row", (uint32_t)b, 1, 1, 256, 1, 1, qxbufs, 3, &qp, sizeof(qp));
+        slot->i8_valid = 1;
+    }
+    xi8_p = slot->ext_xi8 ? slot->ext_xi8 : slot->xi8;
+    sx_p = slot->ext_sx ? slot->ext_sx : slot->sx;
 }
 
 extern "C" {
@@ -616,17 +631,12 @@ int rad_gemm_q4_0_sudot4(hipStream_t s, const uint8_t* w, const void* xq, float*
             const void* fbufs[3] = {w, xh, y};
             if (b <= 16) {
                 rad_mtl_dispatch(s, "mtl_nax_gemm_q4_0_tp_f16_b16", cdiv(n, 64), 1, 1, 128, 1, 1, fbufs, 3, &p, sizeof(p));
-            } else if ((g_flux_i8_mode != 0 || (prefill_i8_enabled() && b >= 512)) && b >= 128 && (k & 63) == 0 && (n & 63) == 0) {
+            } else if (((g_flux_i8_mode != 0 && b >= 64) || (prefill_i8_enabled() && b >= 512)) && (k & 63) == 0 && (n & 63) == 0) {
                 Xf16Slot* slot = find_xf16_slot_entry(xq);
                 if (slot != nullptr) {
-                    if (!slot->i8_valid) {
-                        size_t m_pad = (size_t)((b + 127) & ~127);
-                        void* xi8 = grow_buf(slot->xi8, slot->xi8_cap, m_pad * (size_t)k);
-                        void* sx = grow_buf(slot->sx, slot->sx_cap, m_pad * 4u);
-                        const void* qxbufs[3] = {xh, xi8, sx};
-                        rad_mtl_dispatch(s, "mtl_nax_f16_to_i8_row", (uint32_t)b, 1, 1, 256, 1, 1, qxbufs, 3, &p, sizeof(p));
-                        slot->i8_valid = 1;
-                    }
+                    void* xi8_p = nullptr;
+                    void* sx_p = nullptr;
+                    ensure_slot_i8(s, slot, xh, k, b, xi8_p, sx_p);
                     void* wi8 = nullptr;
                     void* sw = nullptr;
                     if (!get_cached_q4_i8(s, w, n, k, wi8, sw)) {
@@ -636,8 +646,6 @@ int rad_gemm_q4_0_sudot4(hipStream_t s, const uint8_t* w, const void* xq, float*
                         const void* qwbufs[3] = {w, wi8, sw};
                         rad_mtl_dispatch(s, "mtl_nax_q4_0_tp_dequant_i8", cdiv(n, 32), 1, 1, 128, 1, 1, qwbufs, 3, &p, sizeof(p));
                     }
-                    void* xi8_p = slot->ext_xi8 ? slot->ext_xi8 : slot->xi8;
-                    void* sx_p = slot->ext_sx ? slot->ext_sx : slot->sx;
                     const void* ibufs[5] = {wi8, xi8_p, y, sw, sx_p};
                     if (g_flux_i8_mode != 0 && n >= 16384 && b >= 256 && (k & 127) == 0) {
                         g_flux_f16_tag = y;
@@ -740,10 +748,18 @@ int rad_gemm_q8_0_sudot4(hipStream_t s, const uint8_t* w, const void* xq, float*
             const void* fbufs[3] = {wtp, xh, y};
             if (b <= 16) {
                 rad_mtl_dispatch(s, "mtl_nax_gemm_q8_0_tp_f16_b16", cdiv(n, 64), 1, 1, 128, 1, 1, fbufs, 3, &p, sizeof(p));
+            } else if (prefill_i8_enabled() && b >= 512 && (k & 63) == 0 && (n & 63) == 0) {
+                Xf16Slot* slot = find_xf16_slot_entry(xq);
+                if (slot != nullptr) {
+                    void* xi8_p = nullptr;
+                    void* sx_p = nullptr;
+                    ensure_slot_i8(s, slot, xh, k, b, xi8_p, sx_p);
+                    return rad_mtl_q8_tp_i8_prefill(s, wtp, xi8_p, sx_p, y, n, k, b);
+                }
+                uint32_t tot_tiles = cdiv(n, 64) * cdiv(b, 64);
+                rad_mtl_dispatch(s, "mtl_nax_gemm_q8_0_tp_f16_pf", 16, cdiv((int)tot_tiles, 16), 1, 128, 1, 1, fbufs, 3, &p, sizeof(p));
             } else {
-                uint32_t gx = cdiv(n, 64);
-                uint32_t gy = cdiv(b, 64);
-                uint32_t tot_tiles = gx * gy;
+                uint32_t tot_tiles = cdiv(n, 64) * cdiv(b, 64);
                 rad_mtl_dispatch(s, "mtl_nax_gemm_q8_0_tp_f16_pf", 16, cdiv((int)tot_tiles, 16), 1, 128, 1, 1, fbufs, 3, &p, sizeof(p));
             }
             return 0;
@@ -1959,37 +1975,6 @@ int rad_kv_conv_qkvr_store_ex(hipStream_t s, float* q, const float* k_raw, const
 
 int rad_attn_uni_ex(hipStream_t s, const float* q, const float* r, const float* sinks, const float* rel_bias, const void* kc, const void* vc, const uint16_t* ks, const uint16_t* vs, const float* gate, const int* d_pos0, const int* d_seq_ids, void* out_buf, int n_head, int n_head_kv, int dh, int d_rel, int rel_extent, int swa_window, int is_swa, int max_ctx, int b, int is_q8kv, int out_q8, int is_multi) {
     return dispatch_attn_uni(s, q, r, sinks, rel_bias, kc, vc, ks, vs, gate, d_pos0, d_seq_ids, out_buf, n_head, n_head_kv, dh, d_rel, rel_extent, swa_window, is_swa, max_ctx, b, is_q8kv, out_q8, is_multi);
-}
-
-int rad_tree_compact_kv_slot(hipStream_t s, void* kc, void* vc, uint16_t* ks, uint16_t* vs, const int* d_path, int pos0, int max_ctx, int n_head_kv, int dh, int is_swa, int is_q8kv, int n_acc) {
-    if (rad_mtl_stream_idle(s)) {
-        size_t elem_b = is_q8kv ? 1u : 2u;
-        size_t row_b = (size_t)dh * elem_b;
-        uint8_t* k8 = reinterpret_cast<uint8_t*>(kc);
-        uint8_t* v8 = reinterpret_cast<uint8_t*>(vc);
-        for (int h = 0; h < n_head_kv; ++h) {
-            size_t hbase = (size_t)h * (size_t)max_ctx;
-            for (int step = 1; step < n_acc; ++step) {
-                int src_idx = d_path[step];
-                if (src_idx == step) continue;
-                int s_slot = is_swa ? ((pos0 + src_idx) % max_ctx) : (pos0 + src_idx);
-                int d_slot = is_swa ? ((pos0 + step) % max_ctx) : (pos0 + step);
-                size_t sidx = hbase + (size_t)s_slot;
-                size_t didx = hbase + (size_t)d_slot;
-                memcpy(k8 + didx * row_b, k8 + sidx * row_b, row_b);
-                memcpy(v8 + didx * row_b, v8 + sidx * row_b, row_b);
-                if (is_q8kv) {
-                    ks[didx] = ks[sidx];
-                    vs[didx] = vs[sidx];
-                }
-            }
-        }
-        return 0;
-    }
-    const void* bufs[5] = {kc, vc, ks, vs, d_path};
-    TreeCompactParams p{pos0, max_ctx, n_head_kv, dh, is_swa, is_q8kv, n_acc};
-    rad_mtl_dispatch(s, "mtl_tree_compact_kv_slot", (uint32_t)n_head_kv, 1, 1, (uint32_t)dh, 1, 1, bufs, 5, &p, sizeof(p));
-    return 0;
 }
 
 }

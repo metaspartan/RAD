@@ -385,9 +385,16 @@ pub(crate) fn load_vision(opts: &CliOpts) -> anyhow::Result<Option<VisionEncoder
         return Ok(None);
     }
     if let Some(ref p) = opts.mmproj {
-        if Path::new(p).exists() {
-            return Ok(Some(VisionEncoder::load(Path::new(p))?));
+        let path = Path::new(p);
+        if path.exists() {
+            let v = VisionEncoder::load(path)?;
+            eprintln!(
+                "rad vision: loaded {} ({}x{}, patch={}, {} vision tokens, dim={})",
+                p, v.image_size, v.image_size, v.patch_size, v.out_tokens, v.proj_dim
+            );
+            return Ok(Some(v));
         }
+        anyhow::bail!("vision mmproj path not found: {p}");
     }
     Ok(None)
 }
@@ -567,7 +574,15 @@ async fn main() -> anyhow::Result<()> {
         let mut engine = InklingEngine::load(Path::new(&opts.model), opts.ctx)?;
         engine.capture_decode_graph()?;
         let mut drafter = load_drafter(&opts, &mut engine, 1)?;
-        let mut vision = if opts.image.is_some() { load_vision(&opts)? } else { None };
+        let mut vision = if opts.image.is_some() {
+            let v = load_vision(&opts)?;
+            if v.is_none() {
+                anyhow::bail!("--image was provided, but no mmproj GGUF was found or --no-vision was set (pass --mmproj <PATH>)");
+            }
+            v
+        } else {
+            None
+        };
         let spec_mode = drafter.as_ref().map(|d| d.mode_name()).unwrap_or("none");
         eprintln!("rad loaded in {:.2}s (spec={}, vision={})", t0.elapsed().as_secs_f64(), spec_mode, vision.is_some());
         let (images, prompt_content) = if let Some(ref img_path) = opts.image {
@@ -581,7 +596,7 @@ async fn main() -> anyhow::Result<()> {
         );
         let ids: Vec<i32> = tokenizer.encode(formatted, false).map_err(|e| anyhow::anyhow!("{e}"))?.get_ids().iter().map(|&x| x as i32).collect();
         let tp = Instant::now();
-        let (mut cur_tok, _) = prefill_with_drafter(&mut engine, 0, &ids, &images, image_tok_id, drafter.as_mut(), vision.as_mut())?;
+        let (mut cur_tok, _, actual_prompt_n) = prefill_with_drafter(&mut engine, 0, &ids, &images, image_tok_id, drafter.as_mut(), vision.as_mut())?;
         let pp_ms = tp.elapsed().as_secs_f64() * 1000.0;
         let td = Instant::now();
         let mut emitted: Vec<u32> = Vec::new();
@@ -632,7 +647,7 @@ async fn main() -> anyhow::Result<()> {
         println!();
         eprintln!(
             "stats: prompt={} tok ({:.1}ms, {:.1} tok/s) | gen={} tok ({:.2}s, {:.1} tok/s)",
-            ids.len(), pp_ms, ids.len() as f64 / (pp_ms / 1000.0).max(1e-6),
+            actual_prompt_n, pp_ms, actual_prompt_n as f64 / (pp_ms / 1000.0).max(1e-6),
             emitted.len(), dec_s, emitted.len() as f64 / dec_s.max(1e-6)
         );
         return Ok(());

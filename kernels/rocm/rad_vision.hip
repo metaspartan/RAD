@@ -3,7 +3,7 @@
 #include <stdint.h>
 #include <math.h>
 
-#if defined(__gfx1200__) || defined(__gfx1201__)
+#if defined(RAD_GFX12) || defined(__gfx1200__) || defined(__gfx1201__)
 typedef _Float16 vis_f16x8 __attribute__((ext_vector_type(8)));
 typedef float vis_f32x8 __attribute__((ext_vector_type(8)));
 
@@ -213,7 +213,7 @@ extern "C" __global__ void vit_qkv_rope_f16_k(const float* __restrict__ Q,
     Vh[dst_base + d + 32] = __float2half(vp[d + 32]);
 }
 
-#if defined(__gfx1200__) || defined(__gfx1201__)
+#if defined(RAD_GFX12) || defined(__gfx1200__) || defined(__gfx1201__)
 extern "C" __global__ void vit_attn_wmma_f16_k(const __half* __restrict__ Qh,
                                                const __half* __restrict__ Kh,
                                                const __half* __restrict__ Vh,
@@ -450,7 +450,7 @@ static __half* g_rocm_vis_qkv = nullptr;
 static size_t g_rocm_vis_qkv_cap = 0;
 
 extern "C" int rad_gemm_f16_bias(hipStream_t s, const __half* W, const float* bias, const float* X, float* Y, int N, int K, int B) {
-#if defined(__gfx1200__) || defined(__gfx1201__)
+#if defined(RAD_GFX12) || defined(__gfx1200__) || defined(__gfx1201__)
     if (B >= 32 && (K & 15) == 0) {
         dim3 grid((N + 63) / 64, (B + 63) / 64);
         gemm_f16_bias_wmma_k<<<grid, dim3(128), 0, s>>>(W, bias, X, Y, N, K, B);
@@ -478,7 +478,7 @@ extern "C" int rad_ls_res_add_f32(hipStream_t s, float* X, const float* delta, c
 }
 
 extern "C" int rad_vit_attn_f32(hipStream_t s, const float* Q, const float* K, const float* V, float* O, int seq_len, int n_head, int dh) {
-#if defined(__gfx1200__) || defined(__gfx1201__)
+#if defined(RAD_GFX12) || defined(__gfx1200__) || defined(__gfx1201__)
     if (dh == 64 && seq_len >= 32) {
         int seq_pad = (seq_len + 31) & ~31;
         size_t one = (size_t)n_head * seq_pad * 64;
