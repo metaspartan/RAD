@@ -77,6 +77,16 @@ pub struct VisionEncoder {
     proj_mid: DevBuf,
     proj_out: DevBuf,
     stream: HipStream,
+    embed_cache: Vec<(u64, Vec<f32>)>,
+}
+
+fn fnv1a64(data: &[u8]) -> u64 {
+    let mut h: u64 = 0xcbf29ce484222325;
+    for &b in data {
+        h ^= b as u64;
+        h = h.wrapping_mul(0x100000001b3);
+    }
+    h
 }
 
 unsafe impl Send for VisionEncoder {}
@@ -172,7 +182,12 @@ impl VisionEncoder {
             proj_mid: DevBuf::new(out_tokens * merged_dim * 4).map_err(he)?,
             proj_out: DevBuf::new(out_tokens * proj_dim * 4).map_err(he)?,
             stream,
+            embed_cache: Vec::new(),
         })
+    }
+
+    pub fn hash_data_url(url: &str) -> u64 {
+        fnv1a64(url.as_bytes())
     }
 
     pub fn encode_image_path(&mut self, path: &Path) -> Result<Vec<f32>> {
@@ -181,20 +196,41 @@ impl VisionEncoder {
     }
 
     pub fn encode_data_url(&mut self, url: &str) -> Result<Vec<f32>> {
-        if let Some((_, b64)) = url.split_once("base64,") {
+        let key = Self::hash_data_url(url);
+        if let Some(pos) = self.embed_cache.iter().position(|(k, _)| *k == key) {
+            let entry = self.embed_cache.remove(pos);
+            let out = entry.1.clone();
+            self.embed_cache.push(entry);
+            return Ok(out);
+        }
+        let out = if let Some((_, b64)) = url.split_once("base64,") {
             let bytes = base64::engine::general_purpose::STANDARD.decode(b64.trim())?;
-            return self.encode_image_bytes(&bytes);
+            self.encode_image_bytes(&bytes)?
+        } else {
+            let p = Path::new(url.strip_prefix("file://").unwrap_or(url));
+            if p.exists() {
+                self.encode_image_path(p)?
+            } else {
+                return Err(anyhow!("unsupported image url (provide local path or data:image/...;base64,...)"));
+            }
+        };
+        if self.embed_cache.len() >= 16 {
+            self.embed_cache.remove(0);
         }
-        let p = Path::new(url.strip_prefix("file://").unwrap_or(url));
-        if p.exists() {
-            return self.encode_image_path(p);
-        }
-        Err(anyhow!("unsupported image url (provide local path or data:image/...;base64,...)"))
+        self.embed_cache.push((key, out.clone()));
+        Ok(out)
     }
 
     pub fn encode_image_bytes(&mut self, bytes: &[u8]) -> Result<Vec<f32>> {
+        let key = fnv1a64(bytes);
+        if let Some(pos) = self.embed_cache.iter().position(|(k, _)| *k == key) {
+            let entry = self.embed_cache.remove(pos);
+            let out = entry.1.clone();
+            self.embed_cache.push(entry);
+            return Ok(out);
+        }
         let img = image::load_from_memory(bytes)?
-            .resize_exact(self.image_size as u32, self.image_size as u32, FilterType::CatmullRom)
+            .resize_exact(self.image_size as u32, self.image_size as u32, FilterType::Triangle)
             .to_rgb8();
         let raw = img.as_raw();
         let ps = self.patch_size;
@@ -218,7 +254,12 @@ impl VisionEncoder {
                 }
             }
         }
-        self.encode_patches(&patches)
+        let out = self.encode_patches(&patches)?;
+        if self.embed_cache.len() >= 16 {
+            self.embed_cache.remove(0);
+        }
+        self.embed_cache.push((key, out.clone()));
+        Ok(out)
     }
 
     fn encode_patches(&mut self, patches: &[f32]) -> Result<Vec<f32>> {

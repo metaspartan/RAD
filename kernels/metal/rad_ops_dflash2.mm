@@ -432,8 +432,36 @@ int rad_dspark_add_bias_multi(hipStream_t s, const float* hidden, const float* d
     return 0;
 }
 
+static void* g_vis_xh = nullptr;
+static size_t g_vis_xh_cap = 0;
+static void* g_vis_qkv_h = nullptr;
+static size_t g_vis_qkv_h_cap = 0;
+static void* grow_vis_buf(void*& ptr, size_t& cap, size_t need) {
+    if (need > cap) {
+        if (ptr) hipFree(ptr);
+        size_t alloc = need + (need >> 2) + 4096u;
+        hipMalloc(&ptr, alloc);
+        cap = alloc;
+    }
+    return ptr;
+}
+
 int rad_gemm_f16_bias(hipStream_t s, const uint16_t* w, const float* bias, const float* x, float* y, int n, int k, int b) {
     if (rad_ane_gemm_f16_bias(s, w, bias, x, y, n, k, b)) {
+        return 0;
+    }
+    if (b >= 128 && rad_mtl_has_nax() && (k & 63) == 0 && (n & 63) == 0) {
+        int b_pad = (b + 127) & ~127;
+        void* xh = grow_vis_buf(g_vis_xh, g_vis_xh_cap, (size_t)b_pad * (size_t)k * 2u);
+        struct NaxVisGemmParams { int N; int K; int B; int has_bias; int B_pad; };
+        NaxVisGemmParams np{n, k, b, bias != nullptr ? 1 : 0, b_pad};
+        const void* cbufs[2] = {x, xh};
+        rad_mtl_dispatch(s, "mtl_nax_f32_to_f16_pad", cdiv(k >> 2, 256), (uint32_t)b_pad, 1, 256, 1, 1, cbufs, 2, &np, sizeof(np));
+        const void* gbufs[4] = {w, bias, xh, y};
+        uint32_t gx = cdiv(n, 64);
+        uint32_t gy = cdiv(b, 128);
+        uint32_t tot_tiles = gx * gy;
+        rad_mtl_dispatch(s, "mtl_nax_gemm_f16_bias_128x64", 16, cdiv((int)tot_tiles, 16), 1, 128, 1, 1, gbufs, 4, &np, sizeof(np));
         return 0;
     }
     const void* bufs[4] = {w, bias, x, y};
@@ -456,18 +484,40 @@ int rad_layernorm_f32(hipStream_t s, const float* x, const float* w, const float
 int rad_gelu_f32(hipStream_t s, float* x, size_t n) {
     const void* bufs[1] = {x};
     VisGeluParams p{(uint64_t)n};
-    rad_mtl_dispatch(s, "mtl_gelu_f32", (uint32_t)((n + 255) / 256), 1, 1, 256, 1, 1, bufs, 1, &p, sizeof(p));
+    uint64_t n4 = (n + 3u) >> 2;
+    rad_mtl_dispatch(s, "mtl_gelu_f32", (uint32_t)((n4 + 255u) / 256u), 1, 1, 256, 1, 1, bufs, 1, &p, sizeof(p));
     return 0;
 }
 
 int rad_ls_res_add_f32(hipStream_t s, float* x, const float* delta, const float* ls_w, int n, int rows) {
     const void* bufs[3] = {x, delta, ls_w};
     VisLsParams p{n, rows};
-    rad_mtl_dispatch(s, "mtl_ls_res_add_f32", cdiv(n, 256), (uint32_t)rows, 1, 256, 1, 1, bufs, 3, &p, sizeof(p));
+    rad_mtl_dispatch(s, "mtl_ls_res_add_f32", cdiv(n >> 2, 256), (uint32_t)rows, 1, 256, 1, 1, bufs, 3, &p, sizeof(p));
     return 0;
 }
 
 int rad_vit_attn_f32(hipStream_t s, const float* q, const float* k, const float* v, float* o, int seq_len, int n_head, int dh) {
+    if (dh == 64 && seq_len >= 32) {
+        int seq_pad = (seq_len + 63) & ~63;
+        size_t one_bytes = (size_t)n_head * (size_t)seq_pad * 64u * 2u;
+        uint8_t* qkv_h = (uint8_t*)grow_vis_buf(g_vis_qkv_h, g_vis_qkv_h_cap, one_bytes * 3u);
+        void* qh = qkv_h;
+        void* kh = qkv_h + one_bytes;
+        void* vh = qkv_h + one_bytes * 2u;
+        int gs = (int)llround(sqrt((double)(seq_len > 1 ? seq_len - 1 : 0)));
+        struct VisRopeF16Params { int seq_len; int seq_pad; int n_head; int dh; int gs; float q_scale; };
+        float q_scale = (1.0f / 8.0f) * 1.44269504f;
+        VisRopeF16Params rp{seq_len, seq_pad, n_head, dh, gs, q_scale};
+        const void* rbufs[6] = {q, k, v, qh, kh, vh};
+        rad_mtl_dispatch(s, "mtl_vit_qkv_rope_f16", (uint32_t)n_head, cdiv(seq_pad, 4), 1, 128, 1, 1, rbufs, 6, &rp, sizeof(rp));
+        const void* abufs[4] = {qh, kh, vh, o};
+        if (rad_mtl_has_nax()) {
+            rad_mtl_dispatch(s, "mtl_nax_vit_attn_f16_32x64", (uint32_t)n_head, cdiv(seq_len, 32), 1, 128, 1, 1, abufs, 4, &rp, sizeof(rp));
+        } else {
+            rad_mtl_dispatch(s, "mtl_vit_attn_simd_f16", (uint32_t)n_head, cdiv(seq_len, 32), 1, 128, 1, 1, abufs, 4, &rp, sizeof(rp));
+        }
+        return 0;
+    }
     const void* bufs[4] = {q, k, v, o};
     VisAttnParams p{seq_len, n_head, dh};
     rad_mtl_dispatch(s, "mtl_vit_attn_f32", (uint32_t)n_head, cdiv(seq_len, 4), 1, 128, 1, 1, bufs, 4, &p, sizeof(p));

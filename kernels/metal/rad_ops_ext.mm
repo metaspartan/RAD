@@ -3,6 +3,7 @@
 #include <stdint.h>
 #include <stddef.h>
 #include <stdlib.h>
+#include <string.h>
 #include <unordered_map>
 
 extern "C" int hipMalloc(void** ptr, size_t size);
@@ -13,6 +14,7 @@ struct RadVaeIm2ColParams { int cin; int hin; int win; int hout; int wout; int k
 struct RadVaePackWParams { int cout; int k_raw; int k_pad; };
 struct RadVaeHwcChwParams { int cout; int hout; int wout; int y0; int strip_h; int has_bias; };
 struct RadFluxQkvH16Params { int seq_len; int seq_pad; int n_head; int dh; };
+struct RadFluxRopeSage2Params { int seq_len; int seq_pad; int n_head; int dh; float eps; };
 struct RadVaeGnStatsParams { int c; int hw; int groups; int chunks; };
 struct RadVaeGnApplyParams { int c; int hw; int groups; float eps; int do_silu; };
 struct RadVaeChwHwcF16Params { int c; int hw; int hw_pad; };
@@ -34,6 +36,9 @@ static void* g_vae_y_buf = nullptr;
 static size_t g_vae_y_cap = 0;
 static void* g_flux_qkv_h16 = nullptr;
 static size_t g_flux_qkv_h16_cap = 0;
+static const void* g_flux_sage2_qk_tag = nullptr;
+static int g_flux_sage2_seq = 0;
+static int g_flux_sage2_heads = 0;
 static void* g_vae_gn_partial = nullptr;
 static size_t g_vae_gn_partial_cap = 0;
 static void* g_vae_gn_stats = nullptr;
@@ -50,8 +55,12 @@ static void* grow_vae_buf(void*& ptr, size_t& cap, size_t need) {
 static void* get_cached_vae_wf16(const float* w, int cout, int k_raw, int k_pad) {
     auto it = g_vae_wf16_cache.find(w);
     if (it != g_vae_wf16_cache.end()) return it->second;
+    int cout_pad = (cout + 31) & ~31;
     void* wh = nullptr;
-    hipMalloc(&wh, (size_t)cout * (size_t)k_pad * 2u);
+    hipMalloc(&wh, (size_t)cout_pad * (size_t)k_pad * 2u);
+    if (cout_pad > cout) {
+        memset((uint8_t*)wh + (size_t)cout * (size_t)k_pad * 2u, 0, (size_t)(cout_pad - cout) * (size_t)k_pad * 2u);
+    }
     const void* bufs[2] = {w, wh};
     RadVaePackWParams pp{cout, k_raw, k_pad};
     rad_mtl_dispatch(nullptr, "mtl_rad_vae_pack_w_f16", (uint32_t)((k_pad + 15) / 16), (uint32_t)((cout + 15) / 16), 1, 16, 16, 1, bufs, 2, &pp, sizeof(pp));
@@ -63,7 +72,7 @@ static void* get_cached_vae_wf16(const float* w, int cout, int k_raw, int k_pad)
 static VaeWI8Entry get_cached_vae_wi8(const float* w, int cout, int k_raw, int k_pad) {
     auto it = g_vae_wi8_cache.find(w);
     if (it != g_vae_wi8_cache.end()) return it->second;
-    size_t c_pad = (size_t)((cout + 63) & ~63);
+    size_t c_pad = (size_t)((cout + 127) & ~127);
     void* wi8 = nullptr;
     void* sw = nullptr;
     hipMalloc(&wi8, c_pad * (size_t)k_pad);
@@ -225,6 +234,26 @@ int rad_flux_gated_res_add(hipStream_t s, float* x, const float* a, const float*
 }
 
 int rad_flux_qk_norm_rope(hipStream_t s, float* q, float* k, const float* norm_q, const float* norm_k, const float* cos_tbl, const float* sin_tbl, int seq_len, int n_head, int dh, float eps) {
+    static int use_sage2 = (getenv("RAD_FLUX_SAGE2") == nullptr || strcmp(getenv("RAD_FLUX_SAGE2"), "0") != 0) ? 1 : 0;
+    if (rad_mtl_has_nax() && dh == 128 && use_sage2) {
+        int seq_pad = (seq_len + 127) & ~127;
+        size_t i8_bytes = (((size_t)n_head * (size_t)seq_pad * 128u) + 255u) & ~255u;
+        size_t sc_bytes = (((size_t)n_head * (size_t)seq_pad * 4u) + 255u) & ~255u;
+        size_t sv_bytes = (((size_t)n_head * 128u * 4u) + 255u) & ~255u;
+        uint8_t* base = reinterpret_cast<uint8_t*>(grow_vae_buf(g_flux_qkv_h16, g_flux_qkv_h16_cap, i8_bytes * 3u + sc_bytes * 2u + sv_bytes * 2u));
+        void* qi8 = base;
+        void* ki8 = base + i8_bytes;
+        void* sq = base + i8_bytes * 3u;
+        void* sk = base + i8_bytes * 3u + sc_bytes;
+        const void* bufs[10] = {q, k, norm_q, norm_k, cos_tbl, sin_tbl, qi8, ki8, sq, sk};
+        RadFluxRopeSage2Params rp{seq_len, seq_pad, n_head, dh, eps};
+        rad_mtl_dispatch(s, "mtl_rad_flux_qk_norm_rope_to_sage2", (uint32_t)n_head, (uint32_t)seq_pad, 1, 32, 1, 1, bufs, 10, &rp, sizeof(rp));
+        g_flux_sage2_qk_tag = q;
+        g_flux_sage2_seq = seq_len;
+        g_flux_sage2_heads = n_head;
+        return 0;
+    }
+    g_flux_sage2_qk_tag = nullptr;
     const void* bufs[6] = {q, k, norm_q, norm_k, cos_tbl, sin_tbl};
     RadFluxRopeParams p{seq_len, n_head, dh, eps};
     rad_mtl_dispatch(s, "mtl_rad_flux_qk_norm_rope", (uint32_t)n_head, (uint32_t)seq_len, 1, 32, 1, 1, bufs, 6, &p, sizeof(p));
@@ -233,17 +262,44 @@ int rad_flux_qk_norm_rope(hipStream_t s, float* q, float* k, const float* norm_q
 
 int rad_flux_bidir_attn(hipStream_t s, const float* q, const float* k, const float* v, float* out, int seq_len, int n_head, int dh) {
     if (rad_mtl_has_nax() && dh == 128) {
+        static int use_sage2 = (getenv("RAD_FLUX_SAGE2") == nullptr || strcmp(getenv("RAD_FLUX_SAGE2"), "0") != 0) ? 1 : 0;
         int seq_pad = (seq_len + 127) & ~127;
         size_t i8_bytes = (((size_t)n_head * (size_t)seq_pad * 128u) + 255u) & ~255u;
-        size_t vh_bytes = (((size_t)n_head * (size_t)seq_pad * 128u * 2u) + 255u) & ~255u;
         size_t sc_bytes = (((size_t)n_head * (size_t)seq_pad * 4u) + 255u) & ~255u;
+        RadFluxQkvH16Params hp{seq_len, seq_pad, n_head, dh};
+        if (use_sage2) {
+            bool qk_ready = (g_flux_sage2_qk_tag == q && g_flux_sage2_seq == seq_len && g_flux_sage2_heads == n_head);
+            g_flux_sage2_qk_tag = nullptr;
+            size_t sv_bytes = (((size_t)n_head * 128u * 4u) + 255u) & ~255u;
+            uint8_t* base = reinterpret_cast<uint8_t*>(grow_vae_buf(g_flux_qkv_h16, g_flux_qkv_h16_cap, i8_bytes * 3u + sc_bytes * 2u + sv_bytes * 2u));
+            void* qi8 = base;
+            void* ki8 = base + i8_bytes;
+            void* vi8 = base + i8_bytes * 2u;
+            void* sq = base + i8_bytes * 3u;
+            void* sk = base + i8_bytes * 3u + sc_bytes;
+            void* sv = base + i8_bytes * 3u + sc_bytes * 2u;
+            void* inv_sv = base + i8_bytes * 3u + sc_bytes * 2u + sv_bytes;
+            const void* vbufs[3] = {v, sv, inv_sv};
+            rad_mtl_dispatch(s, "mtl_rad_flux_v_col_scale", (uint32_t)n_head, 2, 1, 256, 1, 1, vbufs, 3, &hp, sizeof(hp));
+            if (qk_ready) {
+                const void* cbufs[3] = {v, vi8, inv_sv};
+                rad_mtl_dispatch(s, "mtl_rad_flux_v_to_sage2", (uint32_t)seq_pad, (uint32_t)n_head, 1, 32, 1, 1, cbufs, 3, &hp, sizeof(hp));
+            } else {
+                const void* cbufs[9] = {q, k, v, qi8, ki8, vi8, sq, sk, inv_sv};
+                rad_mtl_dispatch(s, "mtl_rad_flux_qkv_to_sage2", (uint32_t)seq_pad, (uint32_t)n_head, 3, 32, 1, 1, cbufs, 9, &hp, sizeof(hp));
+            }
+            const void* abufs[7] = {qi8, ki8, vi8, sq, sk, sv, out};
+            rad_mtl_dispatch(s, "mtl_nax_flux_bidir_attn_sage2", (uint32_t)n_head, cdiv(seq_len, 32), 1, 128, 1, 1, abufs, 7, &hp, sizeof(hp));
+            return 0;
+        }
+        g_flux_sage2_qk_tag = nullptr;
+        size_t vh_bytes = (((size_t)n_head * (size_t)seq_pad * 128u * 2u) + 255u) & ~255u;
         uint8_t* base = reinterpret_cast<uint8_t*>(grow_vae_buf(g_flux_qkv_h16, g_flux_qkv_h16_cap, i8_bytes * 2u + vh_bytes + sc_bytes * 2u));
         void* qi8 = base;
         void* ki8 = base + i8_bytes;
         void* vh = base + i8_bytes * 2u;
         void* sq = base + i8_bytes * 2u + vh_bytes;
         void* sk = base + i8_bytes * 2u + vh_bytes + sc_bytes;
-        RadFluxQkvH16Params hp{seq_len, seq_pad, n_head, dh};
         const void* cbufs[8] = {q, k, v, qi8, ki8, vh, sq, sk};
         rad_mtl_dispatch(s, "mtl_rad_flux_qkv_to_sage", (uint32_t)seq_pad, (uint32_t)n_head, 3, 32, 1, 1, cbufs, 8, &hp, sizeof(hp));
         const void* abufs[6] = {qi8, ki8, vh, sq, sk, out};
@@ -368,7 +424,7 @@ int rad_vae_conv2d(hipStream_t s, const float* x, const float* weight, const flo
         }
         return 0;
     }
-    if (rad_mtl_has_nax() && cout >= 32 && (cout & 31) == 0 && (hout * wout) >= 32) {
+    if (rad_mtl_has_nax() && cout >= 1 && (hout * wout) >= 32) {
         int k_raw = cin * kh * kw;
         int k_pad = (k_raw + 63) & ~63;
         void* wh = get_cached_vae_wf16(weight, cout, k_raw, k_pad);
@@ -412,6 +468,7 @@ int rad_vae_upsample2x(hipStream_t s, const float* x, float* y, int c, int h, in
 }
 
 int rad_vae_mid_attn(hipStream_t s, const float* q, const float* k, const float* v, float* out, int c, int hw) {
+    g_flux_sage2_qk_tag = nullptr;
     if (rad_mtl_has_nax() && (c & 127) == 0 && hw >= 32) {
         int hw_pad = (hw + 127) & ~127;
         size_t one_bytes = (size_t)hw_pad * (size_t)c * 2u;

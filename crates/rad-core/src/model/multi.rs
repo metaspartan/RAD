@@ -923,6 +923,61 @@ impl InklingEngine {
         Ok(last)
     }
 
+    pub fn prefill_mixed_chunk_seq(
+        &mut self,
+        seq: usize,
+        tok_ids: &[i32],
+        cache_keys: &[i32],
+        patches: &[(usize, &[f32])],
+    ) -> Result<i32> {
+        let b = tok_ids.len();
+        assert_eq!(b, cache_keys.len());
+        assert!(b <= MAX_BATCH);
+        let pos0 = self.seq_pos[seq];
+        let e = self.cfg.n_embd;
+        let tok_bytes = unsafe { std::slice::from_raw_parts(tok_ids.as_ptr() as *const u8, b * 4) };
+        self.bsc.d_toks.copy_from(tok_bytes, Some(self.stream)).map_err(he)?;
+        self.bsc.d_pos0.copy_from(&pos0.to_le_bytes(), Some(self.stream)).map_err(he)?;
+        unsafe {
+            ops::rad_embed_q8_0_norm_batch(
+                self.stream,
+                self.tok_embd.buf.ptr as *const u8,
+                self.tok_norm.ptr as *const f32,
+                self.bsc.d_toks.ptr as *const i32,
+                self.bsc.cur.ptr as *mut f32,
+                e as i32,
+                b as i32,
+            );
+            for &(rel_off, slice) in patches {
+                let dst = (self.bsc.cur.ptr as *mut f32).add(rel_off * e) as *mut core::ffi::c_void;
+                let rc = rad_hip::hipMemcpyAsync(
+                    dst,
+                    slice.as_ptr() as *const core::ffi::c_void,
+                    slice.len() * 4,
+                    rad_hip::HIP_MEMCPY_HOST_TO_DEVICE,
+                    self.stream,
+                );
+                if rc != rad_hip::HIP_SUCCESS {
+                    return Err(he(rc));
+                }
+            }
+            self.enqueue_forward_ex_emb(self.stream, b, false, Some(seq), 1, true);
+            rad_hip::hipStreamSynchronize(self.stream);
+        }
+        let mut out_b = [0u8; 4];
+        let rc = unsafe {
+            rad_hip::hipMemcpy(out_b.as_mut_ptr() as *mut core::ffi::c_void, self.bsc.d_out_toks.ptr, 4, rad_hip::HIP_MEMCPY_DEVICE_TO_HOST)
+        };
+        if rc != rad_hip::HIP_SUCCESS { return Err(he(rc)); }
+        let last = i32::from_le_bytes(out_b);
+        self.seq_pos[seq] += b as i32;
+        self.seq_tokens[seq].extend_from_slice(cache_keys);
+        if seq == 0 {
+            self.pos = self.seq_pos[0];
+        }
+        Ok(last)
+    }
+
     pub fn prefill_embeds_seq(&mut self, seq: usize, embeds: &[f32], n_tok: usize) -> Result<i32> {
         assert_eq!(embeds.len(), n_tok * self.cfg.n_embd);
         let mut last = 0i32;

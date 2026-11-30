@@ -38,49 +38,78 @@ pub(crate) fn prefill_with_drafter(
 ) -> anyhow::Result<(i32, usize)> {
     if !images.is_empty() {
         if let (Some(vis), Some(img_id)) = (vision.as_deref_mut(), image_tok_id) {
-            engine.reset_seq(seq)?;
-            if let Some(ref mut d) = drafter {
-                d.reset_seq(seq);
+            let n_vis = vis.out_tokens;
+            let n_embd = vis.proj_dim;
+            let mut img_embeds: Vec<Vec<f32>> = Vec::with_capacity(images.len());
+            let mut img_keys: Vec<i32> = Vec::with_capacity(images.len());
+            for url in images {
+                let h = VisionEncoder::hash_data_url(url);
+                img_keys.push(-1000 - ((h & 0x1fffffff) as i32));
+                img_embeds.push(vis.encode_data_url(url)?);
             }
+            let mut exp_toks: Vec<i32> = Vec::with_capacity(prompt_ids.len() + images.len() * n_vis);
+            let mut exp_keys: Vec<i32> = Vec::with_capacity(prompt_ids.len() + images.len() * n_vis);
+            let mut img_spans: Vec<(usize, usize)> = Vec::new();
             let mut img_idx = 0usize;
-            let mut seg_start = 0usize;
-            let mut last_tok = 0i32;
-            for idx in 0..prompt_ids.len() {
-                if prompt_ids[idx] == img_id && img_idx < images.len() {
-                    let seg = &prompt_ids[seg_start..idx];
-                    if !seg.is_empty() {
-                        let pos0 = engine.seq_pos[seq];
-                        let _ = engine.prefill_tokens_seq(seq, seg)?;
-                        if let Some(ref mut d) = drafter {
-                            if seq < d.max_seqs() {
-                                d.inject_batch_seq(seq, engine, 0, pos0, seg.len())?;
-                            }
-                        }
+            for &tid in prompt_ids {
+                if tid == img_id && img_idx < img_embeds.len() {
+                    let start = exp_toks.len();
+                    let base_key = img_keys[img_idx];
+                    for k in 0..n_vis {
+                        exp_toks.push(0);
+                        exp_keys.push(base_key.wrapping_sub(k as i32));
                     }
-                    let embeds = vis.encode_data_url(&images[img_idx])?;
-                    let n_vis = vis.out_tokens;
-                    let pos0 = engine.seq_pos[seq];
-                    last_tok = engine.prefill_embeds_seq(seq, &embeds, n_vis)?;
-                    if let Some(ref mut d) = drafter {
-                        if seq < d.max_seqs() {
-                            d.inject_batch_seq(seq, engine, 0, pos0, n_vis)?;
-                        }
-                    }
+                    img_spans.push((start, img_idx));
                     img_idx += 1;
-                    seg_start = idx + 1;
+                } else {
+                    exp_toks.push(tid);
+                    exp_keys.push(tid);
                 }
             }
-            if seg_start < prompt_ids.len() {
-                let seg = &prompt_ids[seg_start..];
+            let cached = &engine.seq_tokens[seq];
+            let mut common = 0usize;
+            let lim = cached.len().min(exp_keys.len().saturating_sub(1));
+            while common < lim && cached[common] == exp_keys[common] {
+                common += 1;
+            }
+            let df_ok = match &drafter {
+                Some(Drafter::DFlash2(d)) if seq < d.max_seqs => d.seq_ctx_len[seq] as usize == common,
+                _ => true,
+            };
+            if common == 0 || common != cached.len() || !df_ok {
+                engine.reset_seq(seq)?;
+                if let Some(ref mut d) = drafter {
+                    d.reset_seq(seq);
+                }
+                common = 0;
+            }
+            let mut last_tok = 0i32;
+            let mut pos = common;
+            let total = exp_toks.len();
+            while pos < total {
+                let end = (pos + 1664).min(total);
+                let chunk_len = end - pos;
+                let mut patches: Vec<(usize, &[f32])> = Vec::new();
+                for &(sp_start, ii) in &img_spans {
+                    let sp_end = sp_start + n_vis;
+                    let ov_s = sp_start.max(pos);
+                    let ov_e = sp_end.min(end);
+                    if ov_s < ov_e {
+                        let emb_s = (ov_s - sp_start) * n_embd;
+                        let emb_e = (ov_e - sp_start) * n_embd;
+                        patches.push((ov_s - pos, &img_embeds[ii][emb_s..emb_e]));
+                    }
+                }
                 let pos0 = engine.seq_pos[seq];
-                last_tok = engine.prefill_tokens_seq(seq, seg)?;
+                last_tok = engine.prefill_mixed_chunk_seq(seq, &exp_toks[pos..end], &exp_keys[pos..end], &patches)?;
                 if let Some(ref mut d) = drafter {
                     if seq < d.max_seqs() {
-                        d.inject_batch_seq(seq, engine, 0, pos0, seg.len())?;
+                        d.inject_batch_seq(seq, engine, 0, pos0, chunk_len)?;
                     }
                 }
+                pos = end;
             }
-            return Ok((last_tok, 0));
+            return Ok((last_tok, common));
         }
     }
     match drafter {

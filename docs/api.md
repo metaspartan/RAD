@@ -53,4 +53,6 @@ All endpoints are served on `--port` (default `6733`). When `--api-key` or `RAD_
 | `RAD_GPUS` | `0` | Comma-separated GPU IDs (`0,1`) or `auto` |
 | `RAD_API_KEY` | *(empty)* | Optional comma-separated Bearer / `x-api-key` tokens |
 | `RAD_FLUX_FP16` | *(unset)* | Set to `1` on Apple Silicon to force FP16 NAX instead of W8A8 INT8 NAX |
+| `RAD_FLUX_SAGE2` | `1` | Enable (`1`) or disable (`0`) SageAttention2 (`INT8 QK^T` + `INT8 PV`) on Metal 4 NAX |
+| `RAD_PREFILL_I8` | `0` | Set to `1` on Metal 4 NAX to cache `Q4 -> INT8` weights for `116 TOPS` LLM prefill (`B >= 256`) |
 | `RAD_ARCH` | `gfx1201` | Target GPU architecture for `kernels/rocm/build.sh` |

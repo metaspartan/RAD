@@ -20,9 +20,10 @@ It natively accelerates **Apple Silicon (M1-M5 Max)**, **AMD Radeon AI PRO R9700
 | Platform | Workload | RAD Performance | Comparison |
 | --- | --- | --- | --- |
 | **Apple M5 Max (Metal 4 NAX)** | Inkling-2-Mini `UD-Q4_K_M` + DFlash2 (5-prompt avg) | **`214.9 tok/s`** (`76.1 ms` TTFT, `7.0 ms` warm) | **`+17.1%`** vs Splash 1.7.3 (`183.5`), **`3.19x`** oMLX, **`5.84x`** mlx-serve |
-| **Apple M5 Max (Metal 4 NAX)** | Inkling-2-Mini `UD-Q4_K_XL-v2` + DFlash2 (5-prompt avg) | **`217.0 tok/s`** (`958.6 ms` 3K TTFT) | **`+44.3%`** vs Splash 1.7.3 (`150.4`), sweeps every prompt (`160.6` 3K) |
-| **Apple M5 Max (Metal 4 NAX)** | FLUX.3 Klein (`512px` / `1024px` / `2K` / `4K`, 4 steps) | **`0.86 s`** / **`3.27 s`** / **`23.01 s`** / **`71.76 s`** | **`1.17x-1.47x`** faster than `mflux 0.24.0` (`MLX 0.32.5`) across all sizes |
-| **Apple M4 Pro (Metal + ANE)** | Fused CoreML ANE ViT MLP (`fc1 -> GELU -> fc2`, `1024x4096`) | **`3.91 ms`** (`4.39 TFLOPS`) | Single `.mlmodelc` subgraph on Neural Engine, zero intermediate host copies |
+| **Apple M5 Max (Metal 4 NAX)** | Inkling-2-Mini `UD-Q4_K_XL-v2` + DFlash2 (5-prompt avg) | **`217.0 tok/s`** (`952.6 ms` 3K TTFT w/ `I8`) | **`+44.3%`** vs Splash 1.7.3 (`150.4`), sweeps every prompt (`160.6` 3K) |
+| **Apple M5 Max (Metal 4 NAX)** | Inkling-2-Mini Vision (`mmproj-F16.gguf`, Cold / Turn 2) | **`168.3 ms`** / **`61.2 ms`** (`165.3 tok/s`) | **`1.97x`** / **`2.08x`** faster TTFT & **`+15.7%`** decode vs Splash 1.7.3 |
+| **Apple M5 Max (Metal 4 NAX)** | FLUX.3 Klein (`512px` / `1024px` / `2K` / `4K`, 4 steps) | **`0.79 s`** / **`2.94 s`** / **`19.18 s`** / **`54.06 s`** | **`1.28x-1.66x`** faster than `mflux 0.24.0` (`MLX 0.32.5`) across all sizes |
+| **Apple M4 Pro (Apple9 + ANE)** | Inkling-2-Mini (`DFlash 2`) + ANE ViT (`1024x4096` MLP) | **`110.2 tok/s`** Math / **`108.6`** Code / **`118.3 ms`** Vis T2 | **`1.41x`** faster Apple9 `M=32` MoE + `simdgroup` FlashAttn prefill, **`3.91 ms`** ANE MLP |
 | **AMD R9700 (`gfx1201`, ROCm 10.2)** | Inkling-2-Mini (`DFlash 2` / Hybrid `K=128` / `B=16`) | **`302.2`** / **`1,224.9`** / **`4,103.8 agg tok/s`** | **`4.29x-17.37x`** decode & **`5.79x`** `pp2048` vs `llama.cpp` |
 | **AMD R9700 (`gfx1201`, ROCm 10.2)** | FLUX.3 RDNA 4 WMMA Kernels (Q4 GEMM / Bidir Attn / VAE Conv) | **`82.1`** / **`30.9`** / **`15.5 TFLOPS`** | `0.24 ms` / `0.42 ms` / `0.31 ms` (`1.9e-5` parity) |
 | **2x DGX Spark (`sm_121`, CUDA)** | DeepSeek-V4.1-Flash-1017 EXL3 (`TP=2` RDMA) | **`63.3`** pure / **`269.5 tok/s`** hybrid (`132.5 ms` TTFT) | **`2.0x`** faster TTFT vs vLLM, `7 us` ConnectX-7 RDMA AllReduce |
