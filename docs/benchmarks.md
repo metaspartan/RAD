@@ -25,13 +25,13 @@ Measured on an idle Apple M5 Max (128 GB), `max_tokens=256`, `temperature=0.0`, 
 | Metric | RAD (Metal 4 NAX) | Splash 1.7.3 | Delta |
 | --- | ---: | ---: | ---: |
 | **5-Prompt Avg Decode** | **`217.0 tok/s`** | `150.4 tok/s` | **`+44.3%`** |
-| Math (direct) | **`270.1 tok/s`** *(`23.0 ms/r`, wave-tuned split-K)* | `181.8 tok/s` | **`+48.6%`** |
+| Math (direct) | **`271.4 tok/s`** *(`22.9 ms/r`, pipelined `half4` MoE + 4-SG LM head)* | `181.8 tok/s` | **`+49.3%`** |
 | Math (think) | **`243.5 tok/s`** | `163.7 tok/s` | `+48.7%` |
 | Code (think) | **`204.0 tok/s`** | `140.5 tok/s` | `+45.2%` |
-| Code (direct) | **`236.6 tok/s`** | `111.1 tok/s` | `+113.0%` |
+| Code (direct) | **`244.6 tok/s`** | `111.1 tok/s` | `+120.2%` |
 | Long 3K (think) | **`160.6 tok/s`** | `155.0 tok/s` | **`+3.6%`** |
 | **Short Cold TTFT** | **`76.0 ms`** | `86.8 ms` | **`-12.4%`** |
-| **Long 3K Cold TTFT** | **`866.2 ms`** *(single-chunk 4096 + `direct128` + `128x128x128` `I8`)* | `1,053.6 ms` | **`-187.4 ms (1.22x faster)`** |
+| **Long 3K Cold TTFT** | **`864.3 ms`** *(single-chunk 4096 + `direct128` + `128x128x128` `I8`)* | `1,053.6 ms` | **`-189.3 ms (1.22x faster)`** |
 | **Warm Checkpoint TTFT** | **`7.7 ms`** | `66.2 ms` | **`8.6x faster`** |
 
 ### Inkling-2-Mini Vision (`UD-Q4_K_XL-v2` + `mmproj-F16.gguf`, RAD vs Splash 1.7.3)
@@ -51,16 +51,16 @@ Head-to-head multimodal benchmark on the same M5 Max, same `Inkling-2-Mini-UD-Q4
 
 ![Apple M5 Max FLUX.3 Klein 9B Image Generation Comparison](../assets/rad_m5max_flux3.svg)
 
-End-to-end wall time including Qwen3 text encoding (cold prompt + 16-entry LRU warm prompt cache), cached GPU 4D RoPE tables, zero inter-step syncs, DiT denoising (`106.1 TOPS` TG-staged coalesced `uint4` `ff_in` -> `half4` SwiGLU-INT8 + `96.9 TOPS` `128x128x128` 8-SG INT8 NAX + fused QK-RoPE-INT8 + fast-path `32x128` SageAttention2), and single-pass `128x128_8sg` fused CHW W8A8 INT8 tiled VAE decoding vs `mflux 0.24.0` (`MLX 0.32.5`, `quantize=4`):
+End-to-end wall time including Qwen3 text encoding (cold prompt + 16-entry LRU warm prompt cache), cached GPU 4D RoPE tables, zero inter-step syncs, DiT denoising (`113.5 TOPS` `K=128` TG-staged coalesced `uint4` `ff_in` -> `half4` SwiGLU-INT8 + `102.9 TOPS` `128x128x128` 8-SG INT8 NAX + fused AdaLN-to-INT8 + fused QK-RoPE-INT8 + 2-stage coalesced V-scale + fast-path `32x128` SageAttention2), and single-pass `K=128` `128x128_8sg` fused CHW W8A8 INT8 tiled VAE decoding (fused GroupNorm+amax, 4-row 3x3 im2col, single-pass 4-chunk 512ch mid-attention) vs `mflux 0.24.0` (`MLX 0.32.5`, `quantize=4`):
 
 | Resolution | Steps | RAD (Cold Prompt TE) | `mflux 0.24.0` (`MLX 0.32.5`) | RAD FP16 Baseline | Speedup vs `mflux` |
 | --- | ---: | ---: | ---: | ---: | ---: |
-| `512x512` | 4 | **`0.74 s`** *(`0.71 s` warm TE)* | `1.01 s` | `1.58 s` | **`1.36x`** *(`1.42x` warm)* |
-| `512x512` | 16 | **`2.40 s`** | `3.40 s` | `3.91 s` | **`1.42x`** |
-| `1024x1024` | 4 | **`2.77 s`** *(`denoise 2.09 s, VAE 0.61 s`)* | `4.68 s` | `4.80 s` | **`1.69x`** |
-| `1024x1024` | 16 | **`9.46 s`** | `16.46 s` | `16.74 s` | **`1.74x`** |
-| `2048x2048` (`2K`) | 4 | **`17.16 s`** | `31.86 s` | `38.63 s` | **`1.86x`** |
-| `3840x2160` (`4K`) | 4 | **`52.06 s`** | `89.28 s` | `109.40 s` | **`1.72x`** |
+| `512x512` | 4 | **`0.74 s`** *(`0.68 s` warm TE)* | `1.01 s` | `1.58 s` | **`1.36x`** *(`1.49x` warm)* |
+| `512x512` | 16 | **`2.36 s`** | `3.40 s` | `3.91 s` | **`1.44x`** |
+| `1024x1024` | 4 | **`2.67 s`** *(`2.62 s` warm TE; `denoise 2.04 s, VAE 0.57 s`)* | `4.68 s` | `4.80 s` | **`1.75x`** *(`1.79x` warm)* |
+| `1024x1024` | 16 | **`9.20 s`** | `16.46 s` | `16.74 s` | **`1.79x`** |
+| `2048x2048` (`2K`) | 4 | **`16.36 s`** | `31.86 s` | `38.63 s` | **`1.95x`** |
+| `3840x2160` (`4K`) | 4 | **`49.54 s`** | `89.28 s` | `109.40 s` | **`1.80x`** |
 
 ### Apple M4 Pro (20-Core Apple9 Non-NAX + ANE), General LLMs & Native Low-Bit Kernels
 
@@ -68,8 +68,8 @@ End-to-end wall time including Qwen3 text encoding (cold prompt + 16-entry LRU w
 | --- | --- | ---: | --- |
 | **Apple M5 Max (Metal 4 NAX)** | Qwen3-0.6B MLX 4-bit (`StandardLlm`, NAX FlashAttention + fused F16 SwiGLU) | **`230 tok/s`** (`0.27 s` e2e HTTP) | `mtl_nax_llm_gqa_prefill` + `mtl_rad_llm_act_mul_f16` |
 | **Apple M5 Max (Metal 4 NAX)** | Native Bonsai / Ternary GPU GEMV (`4096x4096, b=1`, `Q2_0` 2.25 bpw / `Q1_0` 1.125 bpw) | **`300.7 GB/s`** (`15.7 us` peak) | Bit-exact (`rel_err = 6.2e-7`) across Metal, ROCm, CUDA |
-| **Apple M4 Pro (Apple9 + ANE)** | Inkling-2-Mini `UD-Q4_K_XL-v2` + DFlash2 (`Math` / `Long3K` / `1K TTFT`) | **`116.0`** / **`176.0 tok/s`** / **`2.65 s`** | Zero-spill `32x64` SG Q4/F32/BF16 + balanced `M=32` MoE (`1.42x` faster prefill) |
-| **Apple M4 Pro (Apple9 + ANE)** | Inkling-2-Mini Vision (`mmproj-F16.gguf`, Cold Turn 1 / Turn 2 KV) | **`1,007 ms`** / **`117.5 ms`** (`100.2 tok/s`) | `mtl_vit_attn_simd_f16` + fused CoreML ANE ViT MLP (`3.91 ms`, `4.39 TFLOPS`) |
+| **Apple M4 Pro (Apple9 + ANE)** | Inkling-2-Mini `UD-Q4_K_XL-v2` + DFlash2 (`Math` / `Long3K` / `1K TTFT`) | **`116.1`** / **`174.0 tok/s`** / **`2.57 s`** | Zero-spill `32x64` SG Q4/F32/BF16 + `32x64` SG LoopCtrl + pipelined MoE (`1.47x` faster prefill) |
+| **Apple M4 Pro (Apple9 + ANE)** | Inkling-2-Mini Vision (`mmproj-F16.gguf`, Cold Turn 1 / Turn 2 KV) | **`1,008 ms`** / **`118.2 ms`** (`100.3 tok/s`) | `mtl_vit_attn_simd_f16` + fused CoreML ANE ViT MLP (`3.91 ms`, `4.39 TFLOPS`) |
 
 ---
 

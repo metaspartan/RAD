@@ -53,16 +53,16 @@
   <text x="36" y="294" font-family="system-ui, -apple-system, Segoe UI, Roboto, sans-serif" font-size="14" font-weight="700" fill="#e2e8f0">Apple M4 Pro (20-Core Apple9 + ANE) &amp; Native Low-Bit Quantization Kernels</text>
   <rect x="36" y="312" width="211" height="82" rx="10" fill="#0f172a" stroke="#1e293b" stroke-width="1.5"/>
   <text x="48" y="334" font-family="system-ui, -apple-system, Segoe UI, Roboto, sans-serif" font-size="11.5" font-weight="600" fill="#94a3b8">M4 Pro Math Decode</text>
-  <text x="48" y="362" font-family="system-ui, -apple-system, Segoe UI, Roboto, sans-serif" font-size="21" font-weight="700" fill="#34d399">116.0 tok/s</text>
-  <text x="48" y="382" font-family="system-ui, -apple-system, Segoe UI, Roboto, sans-serif" font-size="10" fill="#cbd5e1">Code: 103.5 | Long3K: 176.0 tok/s</text>
+  <text x="48" y="362" font-family="system-ui, -apple-system, Segoe UI, Roboto, sans-serif" font-size="21" font-weight="700" fill="#34d399">116.1 tok/s</text>
+  <text x="48" y="382" font-family="system-ui, -apple-system, Segoe UI, Roboto, sans-serif" font-size="10" fill="#cbd5e1">Long3K: 174.0 | Pipelined Q4 MoE</text>
   <rect x="262" y="312" width="211" height="82" rx="10" fill="#0f172a" stroke="#1e293b" stroke-width="1.5"/>
   <text x="274" y="334" font-family="system-ui, -apple-system, Segoe UI, Roboto, sans-serif" font-size="11.5" font-weight="600" fill="#94a3b8">M4 Pro 1K Prefill TTFT</text>
-  <text x="274" y="362" font-family="system-ui, -apple-system, Segoe UI, Roboto, sans-serif" font-size="21" font-weight="700" fill="#38bdf8">2.65 s</text>
-  <text x="274" y="382" font-family="system-ui, -apple-system, Segoe UI, Roboto, sans-serif" font-size="10" fill="#cbd5e1">32x64 SG Q4/F32/BF16 (1.42x faster)</text>
+  <text x="274" y="362" font-family="system-ui, -apple-system, Segoe UI, Roboto, sans-serif" font-size="21" font-weight="700" fill="#38bdf8">2.57 s</text>
+  <text x="274" y="382" font-family="system-ui, -apple-system, Segoe UI, Roboto, sans-serif" font-size="10" fill="#cbd5e1">32x64 SG Q4/F32/BF16 + LoopCtrl</text>
   <rect x="488" y="312" width="211" height="82" rx="10" fill="#0f172a" stroke="#1e293b" stroke-width="1.5"/>
   <text x="500" y="334" font-family="system-ui, -apple-system, Segoe UI, Roboto, sans-serif" font-size="11.5" font-weight="600" fill="#94a3b8">M4 Pro Vision Turn 2</text>
-  <text x="500" y="362" font-family="system-ui, -apple-system, Segoe UI, Roboto, sans-serif" font-size="21" font-weight="700" fill="#a78bfa">117.5 ms</text>
-  <text x="500" y="382" font-family="system-ui, -apple-system, Segoe UI, Roboto, sans-serif" font-size="10" fill="#cbd5e1">ANE ViT MLP: 3.91 ms (4.39 TFLOPS)</text>
+  <text x="500" y="362" font-family="system-ui, -apple-system, Segoe UI, Roboto, sans-serif" font-size="21" font-weight="700" fill="#a78bfa">118.2 ms</text>
+  <text x="500" y="382" font-family="system-ui, -apple-system, Segoe UI, Roboto, sans-serif" font-size="10" fill="#cbd5e1">100.3 tok/s | ANE MLP: 3.91 ms</text>
   <rect x="714" y="312" width="211" height="82" rx="10" fill="#0f172a" stroke="#1e293b" stroke-width="1.5"/>
   <text x="726" y="334" font-family="system-ui, -apple-system, Segoe UI, Roboto, sans-serif" font-size="11.5" font-weight="600" fill="#94a3b8">Bonsai Q2_0 (2.25 bpw)</text>
   <text x="726" y="362" font-family="system-ui, -apple-system, Segoe UI, Roboto, sans-serif" font-size="21" font-weight="700" fill="#fbbf24">300.7 GB/s</text>

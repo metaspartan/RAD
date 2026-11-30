@@ -1836,3 +1836,153 @@ kernel void mtl_loop_ctrl_down_3_b16(
         h_out[(ulong(q) * ulong(p.B) + ulong(t0 + m)) * ulong(p.rank) + ulong(r0 + rr)] = tot;
     }
 }
+
+union LoopDownSgSm {
+    struct {
+        half a[32][40];
+        half b[64][40];
+    } ab;
+    float c[32][64];
+};
+
+inline void loop_ctrl_down_sg32x64_core(
+    const device float* cur,
+    const device float* msg,
+    const device float* wd,
+    device float* h_dst,
+    threadgroup float* sm_rc,
+    threadgroup float* sm_rm,
+    threadgroup LoopDownSgSm& sm,
+    int n_embd, int rank, int B,
+    int r0, int t0,
+    uint tid, uint sg, uint lane
+) {
+    int nt = min(32, B - t0);
+    int nr = min(64, rank - r0);
+    int n4 = n_embd >> 2;
+    for (int m = int(sg); m < nt; m += 4) {
+        const device float4* c4 = reinterpret_cast<const device float4*>(cur + ulong(t0 + m) * ulong(n_embd));
+        const device float4* m4 = reinterpret_cast<const device float4*>(msg + ulong(t0 + m) * ulong(n_embd));
+        float sc = 0.0f, smv = 0.0f;
+        for (int j = int(lane); j < n4; j += 32) {
+            float4 vc = c4[j], vm = m4[j];
+            sc += dot(vc, vc);
+            smv += dot(vm, vm);
+        }
+        sc = simd_sum(sc);
+        smv = simd_sum(smv);
+        if (lane == 0u) {
+            sm_rc[m] = rsqrt(sc / float(n_embd) + 1e-6f);
+            sm_rm[m] = rsqrt(smv / float(n_embd) + 1e-6f);
+        }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    simdgroup_float8x8 acc[2][4];
+    for (int i = 0; i < 2; ++i)
+        for (int j = 0; j < 4; ++j)
+            acc[i][j] = simdgroup_float8x8(0.0f);
+
+    uint sg_m = (sg >> 1) * 16u;
+    uint sg_n = (sg & 1u) * 32u;
+    int row16 = int(tid >> 3);
+    int c4 = int(tid & 7u);
+    int w_stride4 = n4 * 2;
+    const device float4* cur4_all = reinterpret_cast<const device float4*>(cur);
+    const device float4* msg4_all = reinterpret_cast<const device float4*>(msg);
+    const device float4* wd4_all = reinterpret_cast<const device float4*>(wd);
+
+    for (int k0 = 0; k0 < n_embd; k0 += 32) {
+        int k4 = k0 >> 2;
+        for (int pass = 0; pass < 2; ++pass) {
+            const device float4* x4 = (pass == 0) ? cur4_all : msg4_all;
+            const threadgroup float* r_arr = (pass == 0) ? sm_rc : sm_rm;
+            int wk4 = k4 + pass * n4;
+            for (int ms = 0; ms < 2; ++ms) {
+                int lm = row16 + ms * 16;
+                half4 hv = (lm < nt) ? half4(x4[ulong(t0 + lm) * ulong(n4) + ulong(k4 + c4)] * r_arr[lm]) : half4(0.0h);
+                *reinterpret_cast<threadgroup half4*>(&sm.ab.a[lm][c4 * 4]) = hv;
+            }
+            for (int ns = 0; ns < 4; ++ns) {
+                int lr = row16 + ns * 16;
+                half4 hv = (lr < nr) ? half4(wd4_all[ulong(r0 + lr) * ulong(w_stride4) + ulong(wk4 + c4)]) : half4(0.0h);
+                *reinterpret_cast<threadgroup half4*>(&sm.ab.b[lr][c4 * 4]) = hv;
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            for (int kk = 0; kk < 32; kk += 8) {
+                simdgroup_half8x8 a0, a1, b0, b1, b2, b3;
+                simdgroup_load(a0, &sm.ab.a[sg_m + 0u][kk], 40);
+                simdgroup_load(a1, &sm.ab.a[sg_m + 8u][kk], 40);
+                simdgroup_load(b0, &sm.ab.b[sg_n + 0u][kk], 40, ulong2(0), true);
+                simdgroup_load(b1, &sm.ab.b[sg_n + 8u][kk], 40, ulong2(0), true);
+                simdgroup_load(b2, &sm.ab.b[sg_n + 16u][kk], 40, ulong2(0), true);
+                simdgroup_load(b3, &sm.ab.b[sg_n + 24u][kk], 40, ulong2(0), true);
+                simdgroup_multiply_accumulate(acc[0][0], a0, b0, acc[0][0]);
+                simdgroup_multiply_accumulate(acc[0][1], a0, b1, acc[0][1]);
+                simdgroup_multiply_accumulate(acc[0][2], a0, b2, acc[0][2]);
+                simdgroup_multiply_accumulate(acc[0][3], a0, b3, acc[0][3]);
+                simdgroup_multiply_accumulate(acc[1][0], a1, b0, acc[1][0]);
+                simdgroup_multiply_accumulate(acc[1][1], a1, b1, acc[1][1]);
+                simdgroup_multiply_accumulate(acc[1][2], a1, b2, acc[1][2]);
+                simdgroup_multiply_accumulate(acc[1][3], a1, b3, acc[1][3]);
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+        }
+    }
+
+    for (int i = 0; i < 2; ++i)
+        for (int j = 0; j < 4; ++j)
+            simdgroup_store(acc[i][j], &sm.c[sg_m + uint(i * 8)][sg_n + uint(j * 8)], 64);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    for (int idx = int(tid); idx < nt * nr; idx += 128) {
+        int lm = idx / nr;
+        int lr = idx - lm * nr;
+        h_dst[ulong(t0 + lm) * ulong(rank) + ulong(r0 + lr)] = sm.c[lm][lr];
+    }
+}
+
+kernel void mtl_loop_ctrl_down_sg32x64(
+    const device float* cur [[buffer(0)]],
+    const device float* msg [[buffer(1)]],
+    const device float* w_down [[buffer(2)]],
+    device float* h_out [[buffer(3)]],
+    constant LoopCtrlParams& p [[buffer(4)]],
+    uint2 tgid [[threadgroup_position_in_grid]],
+    uint tid [[thread_index_in_threadgroup]]
+) {
+    int r0 = int(tgid.x) * 64;
+    int t0 = int(tgid.y) * 32;
+    if (r0 >= p.rank || t0 >= p.B) return;
+    threadgroup float sm_rc[32];
+    threadgroup float sm_rm[32];
+    threadgroup LoopDownSgSm sm;
+    loop_ctrl_down_sg32x64_core(cur, msg, w_down, h_out, sm_rc, sm_rm, sm, p.n_embd, p.rank, p.B, r0, t0, tid, tid >> 5, tid & 31u);
+}
+
+kernel void mtl_loop_ctrl_down_3_sg32x64(
+    const device float* cur0 [[buffer(0)]],
+    const device float* cur1 [[buffer(1)]],
+    const device float* cur2 [[buffer(2)]],
+    const device float* msgs [[buffer(3)]],
+    const device float* wd0 [[buffer(4)]],
+    const device float* wd1 [[buffer(5)]],
+    const device float* wd2 [[buffer(6)]],
+    device float* h_out [[buffer(7)]],
+    constant LoopCtrlParams& p [[buffer(8)]],
+    uint3 tgid [[threadgroup_position_in_grid]],
+    uint tid [[thread_index_in_threadgroup]]
+) {
+    int r0 = int(tgid.x) * 64;
+    int t0 = int(tgid.y) * 32;
+    int q = int(tgid.z);
+    if (r0 >= p.rank || t0 >= p.B || q >= 3) return;
+    const device float* cur = (q == 0) ? cur0 : ((q == 1) ? cur1 : cur2);
+    const device float* msg = msgs + ulong(q) * ulong(p.max_B) * ulong(p.n_embd);
+    const device float* wd = (q == 0) ? wd0 : ((q == 1) ? wd1 : wd2);
+    device float* h_dst = h_out + ulong(q) * ulong(p.B) * ulong(p.rank);
+    threadgroup float sm_rc[32];
+    threadgroup float sm_rm[32];
+    threadgroup LoopDownSgSm sm;
+    loop_ctrl_down_sg32x64_core(cur, msg, wd, h_dst, sm_rc, sm_rm, sm, p.n_embd, p.rank, p.B, r0, t0, tid, tid >> 5, tid & 31u);
+}

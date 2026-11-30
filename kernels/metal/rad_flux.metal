@@ -948,6 +948,101 @@ kernel void mtl_rad_llm_act_mul_f16(
     *reinterpret_cast<device half4*>(out_h + off) = half4(a * u);
 }
 
+kernel void mtl_rad_vae_gn_apply_amax(
+    device const float* x [[buffer(0)]],
+    device const float* w [[buffer(1)]],
+    device const float* b [[buffer(2)]],
+    device const float* stats [[buffer(3)]],
+    device float* y [[buffer(4)]],
+    device float* amax_hw [[buffer(5)]],
+    constant RadVaeGnApplyParams& p [[buffer(6)]],
+    uint gid [[thread_position_in_grid]],
+    uint tid [[thread_index_in_threadgroup]])
+{
+    threadgroup float sm_scale[512];
+    threadgroup float sm_bias[512];
+    int cpg = p.c / p.groups;
+    for (int ch = int(tid); ch < p.c; ch += 256) {
+        int g = ch / cpg;
+        float mean = stats[g * 2 + 0];
+        float inv = rsqrt(stats[g * 2 + 1] + p.eps);
+        float sc = inv * w[ch];
+        sm_scale[ch] = sc;
+        sm_bias[ch] = b[ch] - mean * sc;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    int sp4 = int(gid);
+    int hw4 = p.hw >> 2;
+    if (sp4 >= hw4) return;
+    const device float4* x4 = reinterpret_cast<const device float4*>(x);
+    device float4* y4 = reinterpret_cast<device float4*>(y);
+    float4 mx = float4(0.0f);
+    for (int ch = 0; ch < p.c; ++ch) {
+        ulong off4 = ulong(ch) * ulong(hw4) + ulong(sp4);
+        float4 v = fma(x4[off4], float4(sm_scale[ch]), float4(sm_bias[ch]));
+        if (p.do_silu != 0) v = v / (float4(1.0f) + exp(-v));
+        y4[off4] = v;
+        mx = fmax(mx, fabs(v));
+    }
+    reinterpret_cast<device float4*>(amax_hw)[sp4] = mx;
+}
+
+struct RadFluxVColChunkParams { int seq_len; int n_head; int chunks; };
+
+kernel void mtl_rad_flux_v_col_scale_p1(
+    device const float* v_in [[buffer(0)]],
+    device float4* partial [[buffer(1)]],
+    constant RadFluxVColChunkParams& p [[buffer(2)]],
+    uint2 tgid [[threadgroup_position_in_grid]],
+    uint lane [[thread_index_in_simdgroup]],
+    uint sg [[simdgroup_index_in_threadgroup]])
+{
+    int h = int(tgid.x);
+    int ch = int(tgid.y);
+    if (h >= p.n_head || ch >= p.chunks) return;
+    int per = (p.seq_len + p.chunks - 1) / p.chunks;
+    int lo = ch * per;
+    int hi = min(p.seq_len, lo + per);
+    int stride_tok = p.n_head * 32;
+    const device float4* v4 = reinterpret_cast<const device float4*>(v_in);
+    ulong h_d4 = ulong(h) * 32ul + ulong(lane);
+    float4 mx = float4(0.0f);
+    for (int t = lo + int(sg); t < hi; t += 8) {
+        mx = fmax(mx, fabs(v4[ulong(t) * ulong(stride_tok) + h_d4]));
+    }
+    threadgroup float4 sm[8][32];
+    sm[sg][lane] = mx;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (sg == 0u) {
+        float4 gm = fmax(fmax(fmax(sm[0][lane], sm[1][lane]), fmax(sm[2][lane], sm[3][lane])),
+                         fmax(fmax(sm[4][lane], sm[5][lane]), fmax(sm[6][lane], sm[7][lane])));
+        partial[(ulong(h) * ulong(p.chunks) + ulong(ch)) * 32ul + ulong(lane)] = gm;
+    }
+}
+
+kernel void mtl_rad_flux_v_col_scale_p2(
+    device const float4* partial [[buffer(0)]],
+    device float* sv [[buffer(1)]],
+    device float* inv_sv [[buffer(2)]],
+    constant RadFluxVColChunkParams& p [[buffer(3)]],
+    uint tgid [[threadgroup_position_in_grid]],
+    uint lane [[thread_index_in_simdgroup]])
+{
+    int h = int(tgid);
+    if (h >= p.n_head) return;
+    float4 gm = float4(0.0f);
+    for (int ch = 0; ch < p.chunks; ++ch) {
+        gm = fmax(gm, partial[(ulong(h) * ulong(p.chunks) + ulong(ch)) * 32ul + ulong(lane)]);
+    }
+    ulong o = ulong(h) * 32ul + ulong(lane);
+    reinterpret_cast<device float4*>(sv)[o] = gm * (1.0f / 127.0f);
+    reinterpret_cast<device float4*>(inv_sv)[o] = float4(
+        (gm.x > 1e-8f) ? (127.0f / gm.x) : 0.0f,
+        (gm.y > 1e-8f) ? (127.0f / gm.y) : 0.0f,
+        (gm.z > 1e-8f) ? (127.0f / gm.z) : 0.0f,
+        (gm.w > 1e-8f) ? (127.0f / gm.w) : 0.0f);
+}
+
 kernel void mtl_rad_flux_v_col_scale(
     device const float* v_in [[buffer(0)]],
     device float* sv [[buffer(1)]],

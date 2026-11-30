@@ -547,14 +547,27 @@ kernel void mtl_moe_gu_grouped(
             const device half* du1 = reinterpret_cast<const device half*>(base + ulong(p.n_ff + r1c) * rbytes + ulong(nblk_k) * 16ul);
             if (nt == 1) {
                 float ag0 = 0, au0 = 0, ag1 = 0, au1 = 0;
-                for (int b = int(lane8); b < nblk_k; b += 8) {
-                    const threadgroup short4* sx = sm_x0 + b * 8;
-                    float xd = sm_d0[b];
-                    int xs = sm_s0[b];
-                    ag0 += dot_q4_smx_blk(qg0[b], float(dg0[b]), sx, xd, xs);
-                    au0 += dot_q4_smx_blk(qu0[b], float(du0[b]), sx, xd, xs);
-                    ag1 += dot_q4_smx_blk(qg1[b], float(dg1[b]), sx, xd, xs);
-                    au1 += dot_q4_smx_blk(qu1[b], float(du1[b]), sx, xd, xs);
+                int b = int(lane8);
+                if (b < nblk_k) {
+                    uint4 v_qg0 = qg0[b], v_qu0 = qu0[b], v_qg1 = qg1[b], v_qu1 = qu1[b];
+                    float v_dg0 = float(dg0[b]), v_du0 = float(du0[b]), v_dg1 = float(dg1[b]), v_du1 = float(du1[b]);
+                    for (; b < nblk_k; b += 8) {
+                        uint4 n_qg0, n_qu0, n_qg1, n_qu1;
+                        float n_dg0 = 0, n_du0 = 0, n_dg1 = 0, n_du1 = 0;
+                        if (b + 8 < nblk_k) {
+                            n_qg0 = qg0[b + 8]; n_qu0 = qu0[b + 8]; n_qg1 = qg1[b + 8]; n_qu1 = qu1[b + 8];
+                            n_dg0 = float(dg0[b + 8]); n_du0 = float(du0[b + 8]); n_dg1 = float(dg1[b + 8]); n_du1 = float(du1[b + 8]);
+                        }
+                        const threadgroup short4* sx = sm_x0 + b * 8;
+                        float xd = sm_d0[b];
+                        int xs = sm_s0[b];
+                        ag0 += dot_q4_smx_blk(v_qg0, v_dg0, sx, xd, xs);
+                        au0 += dot_q4_smx_blk(v_qu0, v_du0, sx, xd, xs);
+                        ag1 += dot_q4_smx_blk(v_qg1, v_dg1, sx, xd, xs);
+                        au1 += dot_q4_smx_blk(v_qu1, v_du1, sx, xd, xs);
+                        v_qg0 = n_qg0; v_qu0 = n_qu0; v_qg1 = n_qg1; v_qu1 = n_qu1;
+                        v_dg0 = n_dg0; v_du0 = n_du0; v_dg1 = n_dg1; v_du1 = n_du1;
+                    }
                 }
                 float g0 = warp_sum8(ag0) * sc, u0 = warp_sum8(au0) * sc;
                 float g1 = warp_sum8(ag1) * sc, u1 = warp_sum8(au1) * sc;
@@ -565,21 +578,32 @@ kernel void mtl_moe_gu_grouped(
             } else {
                 float ag00 = 0, au00 = 0, ag01 = 0, au01 = 0;
                 float ag10 = 0, au10 = 0, ag11 = 0, au11 = 0;
-                for (int b = int(lane8); b < nblk_k; b += 8) {
-                    const threadgroup short4* sx0 = sm_x0 + b * 8;
-                    const threadgroup short4* sx1 = sm_x1 + b * 8;
-                    float xd0 = sm_d0[b], xd1 = sm_d1[b];
-                    int xs0 = sm_s0[b], xs1 = sm_s1[b];
+                int b = int(lane8);
+                if (b < nblk_k) {
                     uint4 v_qg0 = qg0[b], v_qu0 = qu0[b], v_qg1 = qg1[b], v_qu1 = qu1[b];
                     float v_dg0 = float(dg0[b]), v_du0 = float(du0[b]), v_dg1 = float(dg1[b]), v_du1 = float(du1[b]);
-                    ag00 += dot_q4_smx_blk(v_qg0, v_dg0, sx0, xd0, xs0);
-                    au00 += dot_q4_smx_blk(v_qu0, v_du0, sx0, xd0, xs0);
-                    ag01 += dot_q4_smx_blk(v_qg1, v_dg1, sx0, xd0, xs0);
-                    au01 += dot_q4_smx_blk(v_qu1, v_du1, sx0, xd0, xs0);
-                    ag10 += dot_q4_smx_blk(v_qg0, v_dg0, sx1, xd1, xs1);
-                    au10 += dot_q4_smx_blk(v_qu0, v_du0, sx1, xd1, xs1);
-                    ag11 += dot_q4_smx_blk(v_qg1, v_dg1, sx1, xd1, xs1);
-                    au11 += dot_q4_smx_blk(v_qu1, v_du1, sx1, xd1, xs1);
+                    for (; b < nblk_k; b += 8) {
+                        uint4 n_qg0, n_qu0, n_qg1, n_qu1;
+                        float n_dg0 = 0, n_du0 = 0, n_dg1 = 0, n_du1 = 0;
+                        if (b + 8 < nblk_k) {
+                            n_qg0 = qg0[b + 8]; n_qu0 = qu0[b + 8]; n_qg1 = qg1[b + 8]; n_qu1 = qu1[b + 8];
+                            n_dg0 = float(dg0[b + 8]); n_du0 = float(du0[b + 8]); n_dg1 = float(dg1[b + 8]); n_du1 = float(du1[b + 8]);
+                        }
+                        const threadgroup short4* sx0 = sm_x0 + b * 8;
+                        const threadgroup short4* sx1 = sm_x1 + b * 8;
+                        float xd0 = sm_d0[b], xd1 = sm_d1[b];
+                        int xs0 = sm_s0[b], xs1 = sm_s1[b];
+                        ag00 += dot_q4_smx_blk(v_qg0, v_dg0, sx0, xd0, xs0);
+                        au00 += dot_q4_smx_blk(v_qu0, v_du0, sx0, xd0, xs0);
+                        ag01 += dot_q4_smx_blk(v_qg1, v_dg1, sx0, xd0, xs0);
+                        au01 += dot_q4_smx_blk(v_qu1, v_du1, sx0, xd0, xs0);
+                        ag10 += dot_q4_smx_blk(v_qg0, v_dg0, sx1, xd1, xs1);
+                        au10 += dot_q4_smx_blk(v_qu0, v_du0, sx1, xd1, xs1);
+                        ag11 += dot_q4_smx_blk(v_qg1, v_dg1, sx1, xd1, xs1);
+                        au11 += dot_q4_smx_blk(v_qu1, v_du1, sx1, xd1, xs1);
+                        v_qg0 = n_qg0; v_qu0 = n_qu0; v_qg1 = n_qg1; v_qu1 = n_qu1;
+                        v_dg0 = n_dg0; v_du0 = n_du0; v_dg1 = n_dg1; v_du1 = n_du1;
+                    }
                 }
                 float g00 = warp_sum8(ag00) * sc, u00 = warp_sum8(au00) * sc;
                 float g01 = warp_sum8(ag01) * sc, u01 = warp_sum8(au01) * sc;
@@ -1010,11 +1034,22 @@ kernel void mtl_moe_dn_grouped(
         const device uint4* qrow = reinterpret_cast<const device uint4*>(wrow);
         const device half* drow = reinterpret_cast<const device half*>(wrow + ulong(nblk) * 16ul);
         float acc0 = 0.0f, acc1 = 0.0f;
-        for (int b = int(lane4); b < nblk; b += 4) {
+        int b = int(lane4);
+        if (b < nblk) {
             uint4 qv = qrow[b];
             float dw = float(drow[b]);
-            acc0 += dot_q4_smx_blk(qv, dw, sm_a0 + b * 8, sm_ad0[b], sm_as0[b]);
-            if (nt == 2) acc1 += dot_q4_smx_blk(qv, dw, sm_a1 + b * 8, sm_ad1[b], sm_as1[b]);
+            for (; b < nblk; b += 4) {
+                uint4 qv_next;
+                float dw_next = 0.0f;
+                if (b + 4 < nblk) {
+                    qv_next = qrow[b + 4];
+                    dw_next = float(drow[b + 4]);
+                }
+                acc0 += dot_q4_smx_blk(qv, dw, sm_a0 + b * 8, sm_ad0[b], sm_as0[b]);
+                if (nt == 2) acc1 += dot_q4_smx_blk(qv, dw, sm_a1 + b * 8, sm_ad1[b], sm_as1[b]);
+                qv = qv_next;
+                dw = dw_next;
+            }
         }
         float v0 = warp_sum4(acc0) * sm_wt[0];
         float v1 = (nt == 2) ? (warp_sum4(acc1) * sm_wt[1]) : 0.0f;
