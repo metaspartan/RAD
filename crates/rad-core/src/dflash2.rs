@@ -174,6 +174,7 @@ pub struct DFlash2Drafter {
     inject_graphs: HashMap<(usize, usize, usize), CapturedGraph>,
     prompt_ckpts: Vec<Option<DFlash2Checkpoint>>,
     tree_b: usize,
+    #[allow(dead_code)]
     tree_alpha: f32,
     #[cfg(target_os = "macos")]
     d_tree_toks: DevBuf,

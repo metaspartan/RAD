@@ -18,6 +18,8 @@ SRCS=(
   rad_wmma_attn.hip
   rad_q8kv_store.hip
   rad_q8kv_attn.hip
+  rad_llm.hip
+  rad_flux.hip
 )
 OBJDIR="$(mktemp -d)"
 trap 'rm -rf "$OBJDIR"' EXIT

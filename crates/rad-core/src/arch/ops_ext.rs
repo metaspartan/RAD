@@ -1,0 +1,222 @@
+use rad_hip::HipStream;
+
+#[link(name = "rad_ops")]
+extern "C" {
+    pub fn rad_llm_embed_lookup(
+        s: HipStream,
+        embd: *const u8,
+        d_toks: *const i32,
+        out: *mut f32,
+        n_embd: i32,
+        b: i32,
+        fmt: i32,
+        scale: f32,
+    ) -> i32;
+    pub fn rad_llm_rmsnorm(
+        s: HipStream,
+        x: *const f32,
+        w: *const f32,
+        y: *mut f32,
+        n: i32,
+        b: i32,
+        eps: f32,
+        weight_offset: f32,
+    ) -> i32;
+    pub fn rad_llm_add_bias(s: HipStream, y: *mut f32, bias: *const f32, n: i32, b: i32) -> i32;
+    pub fn rad_llm_qk_norm_rope_kv(
+        s: HipStream,
+        q: *mut f32,
+        k: *mut f32,
+        v: *const f32,
+        q_norm_w: *const f32,
+        k_norm_w: *const f32,
+        kc: *mut u16,
+        vc: *mut u16,
+        d_pos: *const i32,
+        d_kv_pos: *const i32,
+        b: i32,
+        n_head: i32,
+        n_head_kv: i32,
+        dh: i32,
+        rope_dim: i32,
+        max_ctx: i32,
+        rope_theta: f32,
+        eps: f32,
+        neox: i32,
+        norm_offset: f32,
+        store_kv: i32,
+    ) -> i32;
+    pub fn rad_llm_gqa_decode(
+        s: HipStream,
+        q: *const f32,
+        kc: *const u16,
+        vc: *const u16,
+        out: *mut f32,
+        seq_len: i32,
+        n_head: i32,
+        n_head_kv: i32,
+        dh: i32,
+        max_ctx: i32,
+        swa_window: i32,
+        softcap: f32,
+    ) -> i32;
+    pub fn rad_llm_gqa_prefill(
+        s: HipStream,
+        q: *const f32,
+        kc: *const u16,
+        vc: *const u16,
+        d_attn_mask: *const i32,
+        out: *mut f32,
+        pos0: i32,
+        b: i32,
+        n_head: i32,
+        n_head_kv: i32,
+        dh: i32,
+        max_ctx: i32,
+        swa_window: i32,
+        softcap: f32,
+        use_mask: i32,
+    ) -> i32;
+    pub fn rad_llm_act_mul_q8(
+        s: HipStream,
+        gate: *const f32,
+        up: *const f32,
+        out_f32: *mut f32,
+        out_q8: *mut core::ffi::c_void,
+        n: i32,
+        b: i32,
+        act_kind: i32,
+        write_q8: i32,
+    ) -> i32;
+    pub fn rad_llm_res_add_batch(s: HipStream, x: *mut f32, delta: *const f32, n: i32, b: i32) -> i32;
+
+    pub fn rad_flux_adaln_mod(
+        s: HipStream,
+        x: *const f32,
+        mod_vec: *const f32,
+        y: *mut f32,
+        dim: i32,
+        seq_len: i32,
+        eps: f32,
+        mode: i32,
+    ) -> i32;
+    pub fn rad_flux_gated_res_add(
+        s: HipStream,
+        x: *mut f32,
+        a: *const f32,
+        b_in: *const f32,
+        gate: *const f32,
+        dim: i32,
+        seq_len: i32,
+    ) -> i32;
+    pub fn rad_flux_qk_norm_rope(
+        s: HipStream,
+        q: *mut f32,
+        k: *mut f32,
+        norm_q: *const f32,
+        norm_k: *const f32,
+        cos_tbl: *const f32,
+        sin_tbl: *const f32,
+        seq_len: i32,
+        n_head: i32,
+        dh: i32,
+        eps: f32,
+    ) -> i32;
+    pub fn rad_flux_bidir_attn(
+        s: HipStream,
+        q: *const f32,
+        k: *const f32,
+        v: *const f32,
+        out: *mut f32,
+        seq_len: i32,
+        n_head: i32,
+        dh: i32,
+    ) -> i32;
+    pub fn rad_flux_swiglu_split(
+        s: HipStream,
+        x: *const f32,
+        out_f32: *mut f32,
+        out_q8: *mut core::ffi::c_void,
+        inner_dim: i32,
+        seq_len: i32,
+        write_q8: i32,
+    ) -> i32;
+    pub fn rad_flux_silu(s: HipStream, x: *const f32, y: *mut f32, n: i32) -> i32;
+    pub fn rad_flux_euler_step(
+        s: HipStream,
+        latents: *mut f32,
+        vel: *const f32,
+        dt: f32,
+        n: i32,
+    ) -> i32;
+
+    pub fn rad_vae_groupnorm_silu(
+        s: HipStream,
+        x: *const f32,
+        w: *const f32,
+        b: *const f32,
+        y: *mut f32,
+        c: i32,
+        h: i32,
+        w_sp: i32,
+        groups: i32,
+        eps: f32,
+        do_silu: i32,
+    ) -> i32;
+    pub fn rad_vae_conv2d(
+        s: HipStream,
+        x: *const f32,
+        weight: *const f32,
+        bias: *const f32,
+        y: *mut f32,
+        cin: i32,
+        cout: i32,
+        hin: i32,
+        win: i32,
+        hout: i32,
+        wout: i32,
+        kh: i32,
+        kw: i32,
+        stride: i32,
+        pad: i32,
+    ) -> i32;
+    pub fn rad_vae_upsample2x(
+        s: HipStream,
+        x: *const f32,
+        y: *mut f32,
+        c: i32,
+        h: i32,
+        w: i32,
+    ) -> i32;
+    pub fn rad_vae_mid_attn(
+        s: HipStream,
+        q: *const f32,
+        k: *const f32,
+        v: *const f32,
+        out: *mut f32,
+        c: i32,
+        hw: i32,
+    ) -> i32;
+    pub fn rad_vae_bn_unpatchify(
+        s: HipStream,
+        latents_seq: *const f32,
+        bn_mean: *const f32,
+        bn_var: *const f32,
+        out: *mut f32,
+        c_lat: i32,
+        lh: i32,
+        lw: i32,
+        eps: f32,
+    ) -> i32;
+    pub fn rad_vae_patchify_bn(
+        s: HipStream,
+        latents: *const f32,
+        bn_mean: *const f32,
+        bn_var: *const f32,
+        out_seq: *mut f32,
+        c_lat: i32,
+        lh: i32,
+        lw: i32,
+        eps: f32,
+    ) -> i32;
+}

@@ -1,3 +1,4 @@
+pub mod arch;
 pub mod comm;
 pub mod dflash2;
 pub mod dspark;
@@ -7,7 +8,9 @@ pub mod paged_kv;
 pub mod safetensors;
 pub mod tp;
 pub mod vision;
+pub mod weights;
 
+pub use arch::{ArchKind, LlmConfig, StandardLlm};
 pub use comm::{GpuDeviceInfo, GpuTopology, MultiGpuComm};
 pub use dflash2::DFlash2Drafter;
 pub use dspark::DsparkDrafter;

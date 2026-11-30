@@ -1,0 +1,346 @@
+use anyhow::Result;
+use base64::Engine as _;
+use image::{ImageBuffer, ImageFormat as ImgFmt, Rgb};
+use rad_core::arch::ops_ext;
+use rad_core::weights::{dev_alloc, dev_copy_from, dev_copy_to_host, upload_f32};
+use std::io::Cursor;
+use std::path::Path;
+use std::time::Instant;
+use crate::dit::Flux3DiT;
+use crate::scheduler::{build_4d_rope_tables, make_image_ids, make_text_ids, FlowMatchEulerScheduler, SplitMixRng};
+use crate::text_enc::Flux3TextEncoder;
+use crate::vae::Flux2Vae;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ImageFormat {
+    Png,
+    Jpeg,
+    Webp,
+}
+
+impl ImageFormat {
+    pub fn from_str_opt(s: Option<&str>) -> Self {
+        match s.unwrap_or("png").to_ascii_lowercase().as_str() {
+            "jpeg" | "jpg" => Self::Jpeg,
+            "webp" => Self::Webp,
+            _ => Self::Png,
+        }
+    }
+
+    pub fn content_type(&self) -> &'static str {
+        match self {
+            Self::Png => "image/png",
+            Self::Jpeg => "image/jpeg",
+            Self::Webp => "image/webp",
+        }
+    }
+
+    pub fn ext(&self) -> &'static str {
+        match self {
+            Self::Png => "png",
+            Self::Jpeg => "jpg",
+            Self::Webp => "webp",
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct ImageGenRequest {
+    pub prompt: String,
+    pub negative_prompt: Option<String>,
+    pub width: usize,
+    pub height: usize,
+    pub steps: Option<usize>,
+    pub guidance_scale: Option<f32>,
+    pub seed: Option<u64>,
+    pub format: ImageFormat,
+    pub reference_images: Vec<Vec<u8>>,
+}
+
+pub struct ImageGenResult {
+    pub encoded: Vec<u8>,
+    pub width: usize,
+    pub height: usize,
+    pub seed: u64,
+    pub format: ImageFormat,
+    pub text_ms: f64,
+    pub denoise_ms: f64,
+    pub vae_ms: f64,
+    pub total_ms: f64,
+}
+
+pub struct Flux3Pipeline {
+    pub dit: Flux3DiT,
+    pub vae: Flux2Vae,
+    pub text_enc: Flux3TextEncoder,
+}
+
+impl Flux3Pipeline {
+    pub fn load(
+        dit_path: &Path,
+        vae_path: &Path,
+        text_encoder_path: &Path,
+        tokenizer_path: &Path,
+        prefer_q4: bool,
+    ) -> Result<Self> {
+        let t0 = Instant::now();
+        let dit = Flux3DiT::load(dit_path, prefer_q4)?;
+        let vae = Flux2Vae::load(vae_path)?;
+        let text_enc = Flux3TextEncoder::load(
+            text_encoder_path,
+            tokenizer_path,
+            dit.cfg.pad_multiple,
+            dit.cfg.text_out_layers.clone(),
+            prefer_q4,
+        )?;
+        eprintln!(
+            "rad-image Flux3Pipeline ready in {:.2}s (flow_map={}, steps={}, q4={})",
+            t0.elapsed().as_secs_f64(),
+            dit.cfg.flow_map,
+            dit.cfg.default_steps,
+            prefer_q4
+        );
+        Ok(Self { dit, vae, text_enc })
+    }
+
+    pub fn generate(&mut self, req: &ImageGenRequest) -> Result<ImageGenResult> {
+        let t_all = Instant::now();
+        let width = ((req.width.max(64) + 15) / 16) * 16;
+        let height = ((req.height.max(64) + 15) / 16) * 16;
+        let lat_w = width / 16;
+        let lat_h = height / 16;
+        let img_len = lat_h * lat_w;
+        let in_ch = self.dit.cfg.in_channels;
+        let steps = req.steps.unwrap_or(self.dit.cfg.default_steps).max(1);
+        let guidance = req.guidance_scale.unwrap_or(self.dit.cfg.default_guidance);
+        let seed = req.seed.unwrap_or_else(|| {
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos() as u64
+        });
+
+        let t_te = Instant::now();
+        let (txt_embeds, txt_len) = self.text_enc.encode(&req.prompt)?;
+        let dbg = std::env::var_os("RAD_FLUX_DEBUG").is_some();
+        if dbg {
+            let (mut mn, mut mx, mut sq, mut nans) = (f32::INFINITY, f32::NEG_INFINITY, 0.0f64, 0usize);
+            for &v in &txt_embeds {
+                if !v.is_finite() { nans += 1; continue; }
+                if v < mn { mn = v; }
+                if v > mx { mx = v; }
+                sq += (v as f64) * (v as f64);
+            }
+            let rms = (sq / txt_embeds.len().max(1) as f64).sqrt();
+            eprintln!("[flux3-dbg] txt_embeds len={} tokens={} min={:.4} max={:.4} rms={:.4} nans={}", txt_embeds.len(), txt_len, mn, mx, rms, nans);
+        }
+        let d_txt = upload_f32(&txt_embeds)?;
+        let use_cfg = !self.dit.cfg.flow_map && guidance > 1.0 + 1e-4;
+        let neg_pack = if use_cfg {
+            let neg_p = req.negative_prompt.as_deref().unwrap_or("");
+            let (ne, nl) = self.text_enc.encode(neg_p)?;
+            Some((upload_f32(&ne)?, nl))
+        } else {
+            None
+        };
+        let text_ms = t_te.elapsed().as_secs_f64() * 1000.0;
+
+        let mut cond_tokens_all: Vec<f32> = Vec::new();
+        let mut cond_ids_all: Vec<[f32; 4]> = Vec::new();
+        for (idx, img_bytes) in req.reference_images.iter().enumerate() {
+            let dyn_img = image::load_from_memory(img_bytes)?;
+            let rw = ((dyn_img.width() as usize).clamp(64, 1024) / 16) * 16;
+            let rh = ((dyn_img.height() as usize).clamp(64, 1024) / 16) * 16;
+            let rgb = dyn_img
+                .resize_exact(rw as u32, rh as u32, image::imageops::FilterType::Lanczos3)
+                .to_rgb8();
+            let (d_c, clh, clw) = self.vae.encode_rgb_to_tokens(rgb.as_raw(), rw, rh)?;
+            let mut host_c = vec![0.0f32; clh * clw * in_ch];
+            let raw = unsafe { std::slice::from_raw_parts_mut(host_c.as_mut_ptr() as *mut u8, host_c.len() * 4) };
+            dev_copy_to_host(&d_c, raw)?;
+            cond_tokens_all.extend_from_slice(&host_c);
+            cond_ids_all.extend_from_slice(&make_image_ids(
+                clh,
+                clw,
+                self.dit.cfg.image_rope_scale,
+                -((1 + idx) as f32),
+            ));
+        }
+        let cond_len = cond_ids_all.len();
+        let d_cond_opt = if cond_len > 0 {
+            Some(upload_f32(&cond_tokens_all)?)
+        } else {
+            None
+        };
+
+        let txt_ids = make_text_ids(txt_len);
+        let img_ids = make_image_ids(lat_h, lat_w, self.dit.cfg.image_rope_scale, 0.0);
+        let (tc, ts) = build_4d_rope_tables(&txt_ids, self.dit.cfg.axes_dims_rope, self.dit.cfg.rope_theta);
+        let (ic, is) = build_4d_rope_tables(&img_ids, self.dit.cfg.axes_dims_rope, self.dit.cfg.rope_theta);
+        let (cc_opt, cs_opt) = if cond_len > 0 {
+            let (cc, cs) = build_4d_rope_tables(&cond_ids_all, self.dit.cfg.axes_dims_rope, self.dit.cfg.rope_theta);
+            (Some(upload_f32(&cc)?), Some(upload_f32(&cs)?))
+        } else {
+            (None, None)
+        };
+        let mut joint_ids = Vec::with_capacity(txt_len + img_len + cond_len);
+        joint_ids.extend_from_slice(&txt_ids);
+        joint_ids.extend_from_slice(&img_ids);
+        joint_ids.extend_from_slice(&cond_ids_all);
+        let (jc, js) = build_4d_rope_tables(&joint_ids, self.dit.cfg.axes_dims_rope, self.dit.cfg.rope_theta);
+
+        let d_tc = upload_f32(&tc)?;
+        let d_ts = upload_f32(&ts)?;
+        let d_ic = upload_f32(&ic)?;
+        let d_is = upload_f32(&is)?;
+        let d_jc = upload_f32(&jc)?;
+        let d_js = upload_f32(&js)?;
+
+        let neg_rope = if let Some((_, nl)) = &neg_pack {
+            let nids = make_text_ids(*nl);
+            let (ntc, nts) = build_4d_rope_tables(&nids, self.dit.cfg.axes_dims_rope, self.dit.cfg.rope_theta);
+            let mut njids = Vec::with_capacity(*nl + img_len + cond_len);
+            njids.extend_from_slice(&nids);
+            njids.extend_from_slice(&img_ids);
+            njids.extend_from_slice(&cond_ids_all);
+            let (njc, njs) = build_4d_rope_tables(&njids, self.dit.cfg.axes_dims_rope, self.dit.cfg.rope_theta);
+            Some((upload_f32(&ntc)?, upload_f32(&nts)?, upload_f32(&njc)?, upload_f32(&njs)?))
+        } else {
+            None
+        };
+
+        let mut rng = SplitMixRng::new(seed);
+        let mut noise = vec![0.0f32; img_len * in_ch];
+        rng.fill_randn(&mut noise);
+        let d_latents = upload_f32(&noise)?;
+        let mut d_pred = dev_alloc(img_len * in_ch * 4)?;
+        let mut d_uncond = if use_cfg {
+            Some(dev_alloc(img_len * in_ch * 4)?)
+        } else {
+            None
+        };
+
+        let sched = FlowMatchEulerScheduler::new(self.dit.cfg.shift, steps);
+        let t_den = Instant::now();
+        for i in 0..steps {
+            let (t, t_next, dt) = sched.step_info(i);
+            let tgt = if self.dit.cfg.flow_map { Some(t_next) } else { None };
+            let cond_arg = d_cond_opt.as_ref().map(|b| (b, cond_len));
+            self.dit.forward(
+                &d_latents, img_len,
+                &d_txt, txt_len,
+                cond_arg,
+                t, tgt,
+                &d_tc, &d_ts,
+                &d_ic, &d_is,
+                cc_opt.as_ref(), cs_opt.as_ref(),
+                &d_jc, &d_js,
+                &mut d_pred,
+            )?;
+            if use_cfg {
+                if let (Some((ref d_ntxt, nl)), Some((ref d_ntc, ref d_nts, ref d_njc, ref d_njs)), Some(ref mut d_u)) =
+                    (&neg_pack, &neg_rope, &mut d_uncond)
+                {
+                    self.dit.forward(
+                        &d_latents, img_len,
+                        d_ntxt, *nl,
+                        cond_arg,
+                        t, None,
+                        d_ntc, d_nts,
+                        &d_ic, &d_is,
+                        cc_opt.as_ref(), cs_opt.as_ref(),
+                        d_njc, d_njs,
+                        d_u,
+                    )?;
+                    let n = img_len * in_ch;
+                    let mut p_h = vec![0.0f32; n];
+                    let mut u_h = vec![0.0f32; n];
+                    let pb = unsafe { std::slice::from_raw_parts_mut(p_h.as_mut_ptr() as *mut u8, n * 4) };
+                    let ub = unsafe { std::slice::from_raw_parts_mut(u_h.as_mut_ptr() as *mut u8, n * 4) };
+                    dev_copy_to_host(&d_pred, pb)?;
+                    dev_copy_to_host(d_u, ub)?;
+                    for k in 0..n {
+                        p_h[k] = u_h[k] + guidance * (p_h[k] - u_h[k]);
+                    }
+                    let src = unsafe { std::slice::from_raw_parts(p_h.as_ptr() as *const u8, n * 4) };
+                    dev_copy_from(&mut d_pred, src, None)?;
+                }
+            }
+            unsafe {
+                ops_ext::rad_flux_euler_step(
+                    self.dit.stream(),
+                    d_latents.ptr as *mut f32,
+                    d_pred.ptr as *const f32,
+                    dt,
+                    (img_len * in_ch) as i32,
+                );
+                rad_hip::hipStreamSynchronize(self.dit.stream());
+            }
+            if dbg && (i == 0 || i == steps - 1) {
+                let mut ph = vec![0.0f32; img_len * in_ch];
+                let mut lh = vec![0.0f32; img_len * in_ch];
+                let pb = unsafe { std::slice::from_raw_parts_mut(ph.as_mut_ptr() as *mut u8, ph.len() * 4) };
+                let lb = unsafe { std::slice::from_raw_parts_mut(lh.as_mut_ptr() as *mut u8, lh.len() * 4) };
+                dev_copy_to_host(&d_pred, pb)?;
+                dev_copy_to_host(&d_latents, lb)?;
+                let stats = |v: &[f32]| -> (f32, f32, f64, usize) {
+                    let (mut mn, mut mx, mut sq, mut na) = (f32::INFINITY, f32::NEG_INFINITY, 0.0f64, 0usize);
+                    for &x in v {
+                        if !x.is_finite() { na += 1; continue; }
+                        if x < mn { mn = x; }
+                        if x > mx { mx = x; }
+                        sq += (x as f64) * (x as f64);
+                    }
+                    (mn, mx, (sq / v.len().max(1) as f64).sqrt(), na)
+                };
+                let sp = stats(&ph);
+                let sl = stats(&lh);
+                eprintln!("[flux3-dbg] step={i} t={t:.4} dt={dt:.4} pred=(min={:.3},max={:.3},rms={:.3},nan={}) lat=(min={:.3},max={:.3},rms={:.3},nan={})", sp.0, sp.1, sp.2, sp.3, sl.0, sl.1, sl.2, sl.3);
+            }
+        }
+        let denoise_ms = t_den.elapsed().as_secs_f64() * 1000.0;
+
+        let t_vae = Instant::now();
+        let (rgb, out_w, out_h) = self.vae.decode_to_rgb(&d_latents, lat_h, lat_w)?;
+        let encoded = encode_rgb(&rgb, out_w, out_h, req.format)?;
+        let vae_ms = t_vae.elapsed().as_secs_f64() * 1000.0;
+        let total_ms = t_all.elapsed().as_secs_f64() * 1000.0;
+
+        Ok(ImageGenResult {
+            encoded,
+            width: out_w,
+            height: out_h,
+            seed,
+            format: req.format,
+            text_ms,
+            denoise_ms,
+            vae_ms,
+            total_ms,
+        })
+    }
+}
+
+pub fn encode_rgb(rgb: &[u8], w: usize, h: usize, fmt: ImageFormat) -> Result<Vec<u8>> {
+    let img: ImageBuffer<Rgb<u8>, Vec<u8>> = ImageBuffer::from_raw(w as u32, h as u32, rgb.to_vec())
+        .ok_or_else(|| anyhow::anyhow!("invalid rgb buffer size"))?;
+    let mut buf = Cursor::new(Vec::new());
+    let ifmt = match fmt {
+        ImageFormat::Png => ImgFmt::Png,
+        ImageFormat::Jpeg => ImgFmt::Jpeg,
+        ImageFormat::Webp => ImgFmt::WebP,
+    };
+    img.write_to(&mut buf, ifmt)?;
+    Ok(buf.into_inner())
+}
+
+pub fn decode_b64_or_path(spec: &str) -> Result<Vec<u8>> {
+    if let Some(rest) = spec.strip_prefix("data:") {
+        if let Some((_, b64)) = rest.split_once(";base64,") {
+            return Ok(base64::engine::general_purpose::STANDARD.decode(b64)?);
+        }
+    }
+    if Path::new(spec).is_file() {
+        return Ok(std::fs::read(spec)?);
+    }
+    Ok(base64::engine::general_purpose::STANDARD.decode(spec)?)
+}

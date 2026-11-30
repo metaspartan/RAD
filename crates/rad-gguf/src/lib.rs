@@ -122,6 +122,37 @@ impl GgufFile {
         }
     }
 
+    pub fn kv_bool(&self, k: &str) -> Option<bool> {
+        match self.kv.get(k)? {
+            Value::Bool(b) => Some(*b),
+            Value::U8(v) => Some(*v != 0),
+            Value::U32(v) => Some(*v != 0),
+            Value::I32(v) => Some(*v != 0),
+            _ => None,
+        }
+    }
+
+    pub fn kv_u32_arr(&self, k: &str) -> Option<Vec<u32>> {
+        match self.kv.get(k)? {
+            Value::Arr(a) => Some(
+                a.iter()
+                    .filter_map(|v| match v {
+                        Value::U32(x) => Some(*x),
+                        Value::I32(x) => Some(*x as u32),
+                        Value::U64(x) => Some(*x as u32),
+                        Value::I64(x) => Some(*x as u32),
+                        _ => None,
+                    })
+                    .collect(),
+            ),
+            _ => None,
+        }
+    }
+
+    pub fn has_tensor(&self, name: &str) -> bool {
+        self.tensors.contains_key(name)
+    }
+
     pub fn kv_bool_arr(&self, k: &str) -> Option<Vec<bool>> {
         match self.kv.get(k)? {
             Value::Arr(a) => Some(

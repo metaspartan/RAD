@@ -1,0 +1,583 @@
+use anyhow::Result;
+use rad_hip::{DevBuf, HipStream};
+use std::path::Path;
+use crate::arch::config::LlmConfig;
+use crate::arch::ops_ext;
+use crate::ops;
+use crate::weights::{dev_alloc, dev_copy_from, dev_copy_to_host, GpuLinear, LinearFormat, WeightSource};
+
+struct StdLayer {
+    attn_norm: DevBuf,
+    wq: GpuLinear,
+    wk: GpuLinear,
+    wv: GpuLinear,
+    wo: GpuLinear,
+    q_norm: Option<DevBuf>,
+    k_norm: Option<DevBuf>,
+    ffn_norm: DevBuf,
+    w_gate: GpuLinear,
+    w_up: GpuLinear,
+    w_down: GpuLinear,
+}
+
+struct StdKvLayer {
+    k: DevBuf,
+    v: DevBuf,
+}
+
+pub struct StandardLlm {
+    pub cfg: LlmConfig,
+    pub max_ctx: usize,
+    pub pos: usize,
+    tok_embd: DevBuf,
+    tok_embd_fmt: i32,
+    out_norm: DevBuf,
+    lm_head: Option<GpuLinear>,
+    layers: Vec<StdLayer>,
+    kv: Vec<StdKvLayer>,
+    cur: DevBuf,
+    norm_buf: DevBuf,
+    q_buf: DevBuf,
+    k_buf: DevBuf,
+    v_buf: DevBuf,
+    attn_out: DevBuf,
+    proj_out: DevBuf,
+    gate_buf: DevBuf,
+    up_buf: DevBuf,
+    act_buf: DevBuf,
+    xq_buf: DevBuf,
+    logits_buf: DevBuf,
+    d_toks: DevBuf,
+    d_pos: DevBuf,
+    d_kv_pos: DevBuf,
+    d_mask: DevBuf,
+    d_arg: DevBuf,
+    max_batch: usize,
+    stream: HipStream,
+}
+
+unsafe impl Send for StandardLlm {}
+
+impl StandardLlm {
+    pub fn load(path: &Path, max_ctx: usize, prefer_q4: bool) -> Result<Self> {
+        Self::load_with_layers(path, max_ctx, prefer_q4, None, true)
+    }
+
+    pub fn load_encoder(path: &Path, max_ctx: usize, max_layers: usize, prefer_q4: bool) -> Result<Self> {
+        Self::load_with_layers(path, max_ctx, prefer_q4, Some(max_layers), false)
+    }
+
+    fn load_with_layers(
+        path: &Path,
+        max_ctx: usize,
+        prefer_q4: bool,
+        layer_limit: Option<usize>,
+        load_lm_head: bool,
+    ) -> Result<Self> {
+        let src = WeightSource::open(path)?;
+        let mut cfg = LlmConfig::detect(&src)?;
+        if let Some(lim) = layer_limit {
+            cfg.n_layer = cfg.n_layer.min(lim);
+        }
+        let lin_fmt = if prefer_q4 { LinearFormat::Q4_0 } else { LinearFormat::Q8_0 };
+        let wp = &cfg.weight_prefix;
+        let emb_pref = format!("{wp}embed_tokens.weight");
+        let emb_name = src
+            .first_existing(&[
+                "token_embd.weight",
+                &emb_pref,
+                "model.embed_tokens.weight",
+                "embed_tokens.weight",
+            ])
+            .ok_or_else(|| anyhow::anyhow!("missing token embedding weight"))?;
+        let emb_lin = src.load_linear_gpu(emb_name, None, LinearFormat::Q8_0)?;
+        let tok_embd_fmt = match emb_lin.fmt {
+            LinearFormat::Q4_0 => 2,
+            LinearFormat::Q8_0 => 8,
+            LinearFormat::Bf16 => 30,
+            LinearFormat::F32 => 0,
+        };
+        let tok_embd = emb_lin.w;
+        let out_norm = if load_lm_head {
+            src.load_f32_dev_first(&[
+                "output_norm.weight",
+                &format!("{wp}norm.weight"),
+                "model.norm.weight",
+                "norm.weight",
+            ])?
+        } else {
+            crate::weights::upload_f32(&vec![1.0f32; cfg.n_embd])?
+        };
+        let lm_head = if load_lm_head {
+            if let Some(hn) = src.first_existing(&[
+                "output.weight",
+                "lm_head.weight",
+                "language_model.lm_head.weight",
+            ]) {
+                Some(src.load_linear_gpu(hn, None, LinearFormat::Q8_0)?)
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+
+        let is_gguf = src.is_gguf();
+        let lp = &cfg.layer_prefix;
+        let mut layers = Vec::with_capacity(cfg.n_layer);
+        for i in 0..cfg.n_layer {
+            let layer = if is_gguf {
+                let p = format!("blk.{i}");
+                StdLayer {
+                    attn_norm: src.load_f32_dev(&format!("{p}.attn_norm.weight"))?,
+                    wq: src.load_linear_gpu(
+                        &format!("{p}.attn_q.weight"),
+                        Some(&format!("{p}.attn_q.bias")),
+                        lin_fmt,
+                    )?,
+                    wk: src.load_linear_gpu(
+                        &format!("{p}.attn_k.weight"),
+                        Some(&format!("{p}.attn_k.bias")),
+                        lin_fmt,
+                    )?,
+                    wv: src.load_linear_gpu(
+                        &format!("{p}.attn_v.weight"),
+                        Some(&format!("{p}.attn_v.bias")),
+                        lin_fmt,
+                    )?,
+                    wo: src.load_linear_gpu(
+                        &format!("{p}.attn_output.weight"),
+                        Some(&format!("{p}.attn_output.bias")),
+                        lin_fmt,
+                    )?,
+                    q_norm: if src.has_tensor(&format!("{p}.attn_q_norm.weight")) {
+                        Some(src.load_f32_dev(&format!("{p}.attn_q_norm.weight"))?)
+                    } else {
+                        None
+                    },
+                    k_norm: if src.has_tensor(&format!("{p}.attn_k_norm.weight")) {
+                        Some(src.load_f32_dev(&format!("{p}.attn_k_norm.weight"))?)
+                    } else {
+                        None
+                    },
+                    ffn_norm: src.load_f32_dev(&format!("{p}.ffn_norm.weight"))?,
+                    w_gate: src.load_linear_gpu(&format!("{p}.ffn_gate.weight"), None, lin_fmt)?,
+                    w_up: src.load_linear_gpu(&format!("{p}.ffn_up.weight"), None, lin_fmt)?,
+                    w_down: src.load_linear_gpu(&format!("{p}.ffn_down.weight"), None, lin_fmt)?,
+                }
+            } else {
+                let p = format!("{lp}{i}");
+                StdLayer {
+                    attn_norm: src.load_f32_dev(&format!("{p}.input_layernorm.weight"))?,
+                    wq: src.load_linear_gpu(
+                        &format!("{p}.self_attn.q_proj.weight"),
+                        Some(&format!("{p}.self_attn.q_proj.bias")),
+                        lin_fmt,
+                    )?,
+                    wk: src.load_linear_gpu(
+                        &format!("{p}.self_attn.k_proj.weight"),
+                        Some(&format!("{p}.self_attn.k_proj.bias")),
+                        lin_fmt,
+                    )?,
+                    wv: src.load_linear_gpu(
+                        &format!("{p}.self_attn.v_proj.weight"),
+                        Some(&format!("{p}.self_attn.v_proj.bias")),
+                        lin_fmt,
+                    )?,
+                    wo: src.load_linear_gpu(
+                        &format!("{p}.self_attn.o_proj.weight"),
+                        Some(&format!("{p}.self_attn.o_proj.bias")),
+                        lin_fmt,
+                    )?,
+                    q_norm: if src.has_tensor(&format!("{p}.self_attn.q_norm.weight")) {
+                        Some(src.load_f32_dev(&format!("{p}.self_attn.q_norm.weight"))?)
+                    } else {
+                        None
+                    },
+                    k_norm: if src.has_tensor(&format!("{p}.self_attn.k_norm.weight")) {
+                        Some(src.load_f32_dev(&format!("{p}.self_attn.k_norm.weight"))?)
+                    } else {
+                        None
+                    },
+                    ffn_norm: src.load_f32_dev(&format!("{p}.post_attention_layernorm.weight"))?,
+                    w_gate: src.load_linear_gpu(&format!("{p}.mlp.gate_proj.weight"), None, lin_fmt)?,
+                    w_up: src.load_linear_gpu(&format!("{p}.mlp.up_proj.weight"), None, lin_fmt)?,
+                    w_down: src.load_linear_gpu(&format!("{p}.mlp.down_proj.weight"), None, lin_fmt)?,
+                }
+            };
+            layers.push(layer);
+        }
+
+        let kv_bytes = max_ctx * cfg.n_head_kv * cfg.head_dim * 2;
+        let mut kv = Vec::with_capacity(cfg.n_layer);
+        if load_lm_head {
+            for _ in 0..cfg.n_layer {
+                kv.push(StdKvLayer {
+                    k: dev_alloc(kv_bytes)?,
+                    v: dev_alloc(kv_bytes)?,
+                });
+            }
+        } else {
+            kv.push(StdKvLayer {
+                k: dev_alloc(kv_bytes)?,
+                v: dev_alloc(kv_bytes)?,
+            });
+        }
+
+        let max_batch = 512usize.min(max_ctx.max(64));
+        let q_dim = cfg.n_head * cfg.head_dim;
+        let kv_dim = cfg.n_head_kv * cfg.head_dim;
+        let max_q8_dim = cfg.n_embd.max(q_dim).max(cfg.n_ff);
+        let xq_bytes = max_batch * (max_q8_dim / 32) * 36;
+
+        let mut stream: HipStream = std::ptr::null_mut();
+        unsafe {
+            let rc = rad_hip::hipStreamCreate(&mut stream);
+            if rc != rad_hip::HIP_SUCCESS {
+                anyhow::bail!("hipStreamCreate failed rc={rc}");
+            }
+        }
+
+        Ok(Self {
+            cur: dev_alloc(max_batch * cfg.n_embd * 4)?,
+            norm_buf: dev_alloc(max_batch * cfg.n_embd * 4)?,
+            q_buf: dev_alloc(max_batch * q_dim * 4)?,
+            k_buf: dev_alloc(max_batch * kv_dim * 4)?,
+            v_buf: dev_alloc(max_batch * kv_dim * 4)?,
+            attn_out: dev_alloc(max_batch * q_dim * 4)?,
+            proj_out: dev_alloc(max_batch * cfg.n_embd * 4)?,
+            gate_buf: dev_alloc(max_batch * cfg.n_ff * 4)?,
+            up_buf: dev_alloc(max_batch * cfg.n_ff * 4)?,
+            act_buf: dev_alloc(max_batch * cfg.n_ff * 4)?,
+            xq_buf: dev_alloc(xq_bytes.max(64))?,
+            logits_buf: dev_alloc(if load_lm_head { cfg.vocab_size * 4 } else { 16 })?,
+            d_toks: dev_alloc(max_batch * 4)?,
+            d_pos: dev_alloc(max_batch * 4)?,
+            d_kv_pos: dev_alloc(max_batch * 4)?,
+            d_mask: dev_alloc(max_batch * 4)?,
+            d_arg: dev_alloc(4)?,
+            cfg,
+            max_ctx,
+            pos: 0,
+            tok_embd,
+            tok_embd_fmt,
+            out_norm,
+            lm_head,
+            layers,
+            kv,
+            max_batch,
+            stream,
+        })
+    }
+
+    pub fn reset(&mut self) {
+        self.pos = 0;
+    }
+
+    pub fn is_eos(&self, tok: i32) -> bool {
+        self.cfg.eos_token_ids.contains(&tok)
+    }
+
+    fn forward_chunk(
+        &mut self,
+        tokens: &[i32],
+        pos_ids: &[i32],
+        kv_pos0: usize,
+        attn_mask: Option<&[i32]>,
+        mut capture_layers: Option<&mut Vec<(usize, Vec<f32>)>>,
+    ) -> Result<()> {
+        let b = tokens.len();
+        if b == 0 || b > self.max_batch {
+            anyhow::bail!("invalid chunk size {b} (max {})", self.max_batch);
+        }
+        let s = self.stream;
+        let tok_bytes = unsafe { std::slice::from_raw_parts(tokens.as_ptr() as *const u8, b * 4) };
+        dev_copy_from(&mut self.d_toks, tok_bytes, Some(s))?;
+        let pos_bytes = unsafe { std::slice::from_raw_parts(pos_ids.as_ptr() as *const u8, b * 4) };
+        dev_copy_from(&mut self.d_pos, pos_bytes, Some(s))?;
+        let kv_pos: Vec<i32> = (0..b).map(|i| (kv_pos0 + i) as i32).collect();
+        let kv_pos_bytes = unsafe { std::slice::from_raw_parts(kv_pos.as_ptr() as *const u8, b * 4) };
+        dev_copy_from(&mut self.d_kv_pos, kv_pos_bytes, Some(s))?;
+        let use_mask = if let Some(m) = attn_mask {
+            let mb = unsafe { std::slice::from_raw_parts(m.as_ptr() as *const u8, b * 4) };
+            dev_copy_from(&mut self.d_mask, mb, Some(s))?;
+            1
+        } else {
+            0
+        };
+
+        let n_embd = self.cfg.n_embd as i32;
+        let q_dim = (self.cfg.n_head * self.cfg.head_dim) as i32;
+        let n_ff = self.cfg.n_ff as i32;
+        unsafe {
+            let rc = ops_ext::rad_llm_embed_lookup(
+                s,
+                self.tok_embd.ptr as *const u8,
+                self.d_toks.ptr as *const i32,
+                self.cur.ptr as *mut f32,
+                n_embd,
+                b as i32,
+                self.tok_embd_fmt,
+                self.cfg.embd_scale,
+            );
+            if rc != 0 {
+                anyhow::bail!("rad_llm_embed_lookup failed rc={rc}");
+            }
+        }
+
+        if let Some(ref mut cap) = capture_layers {
+            if let Some((_, dst)) = cap.iter_mut().find(|(li, _)| *li == 0) {
+                unsafe { rad_hip::hipStreamSynchronize(s) };
+                dst.resize(b * self.cfg.n_embd, 0.0);
+                let raw = unsafe { std::slice::from_raw_parts_mut(dst.as_mut_ptr() as *mut u8, dst.len() * 4) };
+                dev_copy_to_host(&self.cur, raw)?;
+            }
+        }
+
+        let neox = if self.cfg.rope_neox { 1 } else { 0 };
+        let act_i = self.cfg.act_kind as i32;
+        let is_decode = b == 1 && use_mask == 0;
+
+        for (li, layer) in self.layers.iter().enumerate() {
+            let kv_idx = if self.kv.len() == 1 { 0 } else { li };
+            unsafe {
+                ops_ext::rad_llm_rmsnorm(
+                    s,
+                    self.cur.ptr as *const f32,
+                    layer.attn_norm.ptr as *const f32,
+                    self.norm_buf.ptr as *mut f32,
+                    n_embd,
+                    b as i32,
+                    self.cfg.rms_eps,
+                    self.cfg.norm_weight_offset,
+                );
+                ops::ink_quantize_q8_1(s, self.norm_buf.ptr as *const f32, self.xq_buf.ptr, n_embd, b as i32);
+            }
+            layer.wq.matmul_prequant(s, self.xq_buf.ptr, self.norm_buf.ptr as *const f32, self.q_buf.ptr as *mut f32, b)?;
+            layer.wk.matmul_prequant(s, self.xq_buf.ptr, self.norm_buf.ptr as *const f32, self.k_buf.ptr as *mut f32, b)?;
+            layer.wv.matmul_prequant(s, self.xq_buf.ptr, self.norm_buf.ptr as *const f32, self.v_buf.ptr as *mut f32, b)?;
+
+            let qn_ptr = layer.q_norm.as_ref().map(|d| d.ptr as *const f32).unwrap_or(std::ptr::null());
+            let kn_ptr = layer.k_norm.as_ref().map(|d| d.ptr as *const f32).unwrap_or(std::ptr::null());
+            unsafe {
+                ops_ext::rad_llm_qk_norm_rope_kv(
+                    s,
+                    self.q_buf.ptr as *mut f32,
+                    self.k_buf.ptr as *mut f32,
+                    self.v_buf.ptr as *const f32,
+                    qn_ptr,
+                    kn_ptr,
+                    self.kv[kv_idx].k.ptr as *mut u16,
+                    self.kv[kv_idx].v.ptr as *mut u16,
+                    self.d_pos.ptr as *const i32,
+                    self.d_kv_pos.ptr as *const i32,
+                    b as i32,
+                    self.cfg.n_head as i32,
+                    self.cfg.n_head_kv as i32,
+                    self.cfg.head_dim as i32,
+                    self.cfg.rope_dim as i32,
+                    self.max_ctx as i32,
+                    self.cfg.rope_theta,
+                    self.cfg.rms_eps,
+                    neox,
+                    self.cfg.norm_weight_offset,
+                    1,
+                );
+                if is_decode {
+                    ops_ext::rad_llm_gqa_decode(
+                        s,
+                        self.q_buf.ptr as *const f32,
+                        self.kv[kv_idx].k.ptr as *const u16,
+                        self.kv[kv_idx].v.ptr as *const u16,
+                        self.attn_out.ptr as *mut f32,
+                        (kv_pos0 + 1) as i32,
+                        self.cfg.n_head as i32,
+                        self.cfg.n_head_kv as i32,
+                        self.cfg.head_dim as i32,
+                        self.max_ctx as i32,
+                        self.cfg.swa_window as i32,
+                        self.cfg.attn_logit_softcap,
+                    );
+                } else {
+                    ops_ext::rad_llm_gqa_prefill(
+                        s,
+                        self.q_buf.ptr as *const f32,
+                        self.kv[kv_idx].k.ptr as *const u16,
+                        self.kv[kv_idx].v.ptr as *const u16,
+                        self.d_mask.ptr as *const i32,
+                        self.attn_out.ptr as *mut f32,
+                        kv_pos0 as i32,
+                        b as i32,
+                        self.cfg.n_head as i32,
+                        self.cfg.n_head_kv as i32,
+                        self.cfg.head_dim as i32,
+                        self.max_ctx as i32,
+                        self.cfg.swa_window as i32,
+                        self.cfg.attn_logit_softcap,
+                        use_mask,
+                    );
+                }
+            }
+            layer.wo.matmul(s, self.attn_out.ptr as *const f32, self.xq_buf.ptr, self.proj_out.ptr as *mut f32, b)?;
+            unsafe {
+                ops_ext::rad_llm_res_add_batch(s, self.cur.ptr as *mut f32, self.proj_out.ptr as *const f32, n_embd, b as i32);
+                ops_ext::rad_llm_rmsnorm(
+                    s,
+                    self.cur.ptr as *const f32,
+                    layer.ffn_norm.ptr as *const f32,
+                    self.norm_buf.ptr as *mut f32,
+                    n_embd,
+                    b as i32,
+                    self.cfg.rms_eps,
+                    self.cfg.norm_weight_offset,
+                );
+                ops::ink_quantize_q8_1(s, self.norm_buf.ptr as *const f32, self.xq_buf.ptr, n_embd, b as i32);
+            }
+            layer.w_gate.matmul_prequant(s, self.xq_buf.ptr, self.norm_buf.ptr as *const f32, self.gate_buf.ptr as *mut f32, b)?;
+            layer.w_up.matmul_prequant(s, self.xq_buf.ptr, self.norm_buf.ptr as *const f32, self.up_buf.ptr as *mut f32, b)?;
+            let need_q8 = matches!(layer.w_down.fmt, LinearFormat::Q4_0 | LinearFormat::Q8_0) as i32;
+            unsafe {
+                ops_ext::rad_llm_act_mul_q8(
+                    s,
+                    self.gate_buf.ptr as *const f32,
+                    self.up_buf.ptr as *const f32,
+                    self.act_buf.ptr as *mut f32,
+                    self.xq_buf.ptr,
+                    n_ff,
+                    b as i32,
+                    act_i,
+                    need_q8,
+                );
+            }
+            if need_q8 != 0 {
+                layer.w_down.matmul_prequant(s, self.xq_buf.ptr, self.act_buf.ptr as *const f32, self.proj_out.ptr as *mut f32, b)?;
+            } else {
+                layer.w_down.matmul(s, self.act_buf.ptr as *const f32, self.xq_buf.ptr, self.proj_out.ptr as *mut f32, b)?;
+            }
+            unsafe {
+                ops_ext::rad_llm_res_add_batch(s, self.cur.ptr as *mut f32, self.proj_out.ptr as *const f32, n_embd, b as i32);
+            }
+
+            if let Some(ref mut cap) = capture_layers {
+                let state_idx = li + 1;
+                if let Some((_, dst)) = cap.iter_mut().find(|(idx, _)| *idx == state_idx) {
+                    unsafe { rad_hip::hipStreamSynchronize(s) };
+                    dst.resize(b * self.cfg.n_embd, 0.0);
+                    let raw = unsafe { std::slice::from_raw_parts_mut(dst.as_mut_ptr() as *mut u8, dst.len() * 4) };
+                    dev_copy_to_host(&self.cur, raw)?;
+                }
+            }
+            let _ = q_dim;
+        }
+        Ok(())
+    }
+
+    fn compute_last_logits_and_argmax(&mut self, last_idx: usize) -> Result<i32> {
+        let s = self.stream;
+        let n_embd = self.cfg.n_embd as i32;
+        let last_ptr = unsafe { (self.cur.ptr as *const f32).add(last_idx * self.cfg.n_embd) };
+        unsafe {
+            ops_ext::rad_llm_rmsnorm(
+                s,
+                last_ptr,
+                self.out_norm.ptr as *const f32,
+                self.norm_buf.ptr as *mut f32,
+                n_embd,
+                1,
+                self.cfg.rms_eps,
+                self.cfg.norm_weight_offset,
+            );
+        }
+        if let Some(ref head) = self.lm_head {
+            head.matmul(s, self.norm_buf.ptr as *const f32, self.xq_buf.ptr, self.logits_buf.ptr as *mut f32, 1)?;
+        } else {
+            unsafe {
+                ops::ink_gemv_q8_0(
+                    s,
+                    self.tok_embd.ptr as *const u8,
+                    self.norm_buf.ptr as *const f32,
+                    self.logits_buf.ptr as *mut f32,
+                    self.cfg.vocab_size as i32,
+                    n_embd,
+                );
+            }
+        }
+        unsafe {
+            ops::ink_softcap_argmax(
+                s,
+                self.logits_buf.ptr as *mut f32,
+                self.cfg.final_logit_softcap,
+                self.cfg.vocab_size as i32,
+                self.d_arg.ptr as *mut i32,
+            );
+            rad_hip::hipStreamSynchronize(s);
+        }
+        let mut tok = 0i32;
+        let raw = unsafe { std::slice::from_raw_parts_mut(&mut tok as *mut i32 as *mut u8, 4) };
+        dev_copy_to_host(&self.d_arg, raw)?;
+        Ok(tok)
+    }
+
+    pub fn prefill(&mut self, tokens: &[i32]) -> Result<i32> {
+        if tokens.is_empty() {
+            anyhow::bail!("empty prompt");
+        }
+        self.pos = 0;
+        let mut off = 0usize;
+        while off < tokens.len() {
+            let chunk = (tokens.len() - off).min(self.max_batch);
+            let pos_ids: Vec<i32> = (off..off + chunk).map(|i| i as i32).collect();
+            self.forward_chunk(&tokens[off..off + chunk], &pos_ids, off, None, None)?;
+            off += chunk;
+            self.pos = off;
+        }
+        let last_chunk_len = ((tokens.len() - 1) % self.max_batch) + 1;
+        self.compute_last_logits_and_argmax(last_chunk_len - 1)
+    }
+
+    pub fn step(&mut self, tok: i32) -> Result<i32> {
+        if self.pos >= self.max_ctx {
+            anyhow::bail!("context limit reached ({})", self.max_ctx);
+        }
+        let p = self.pos;
+        self.forward_chunk(&[tok], &[p as i32], p, None, None)?;
+        self.pos += 1;
+        self.compute_last_logits_and_argmax(0)
+    }
+
+    pub fn copy_logits(&mut self) -> Result<Vec<f32>> {
+        let mut out = vec![0.0f32; self.cfg.vocab_size];
+        let raw = unsafe { std::slice::from_raw_parts_mut(out.as_mut_ptr() as *mut u8, out.len() * 4) };
+        dev_copy_to_host(&self.logits_buf, raw)?;
+        Ok(out)
+    }
+
+    pub fn encode_hidden_layers(
+        &mut self,
+        tokens: &[i32],
+        pos_ids: &[i32],
+        attn_mask: &[i32],
+        out_layers: &[usize],
+    ) -> Result<Vec<f32>> {
+        let seq_len = tokens.len();
+        if seq_len > self.max_batch {
+            anyhow::bail!("encode_hidden_layers seq_len={seq_len} exceeds max_batch={}", self.max_batch);
+        }
+        let mut cap: Vec<(usize, Vec<f32>)> = out_layers.iter().map(|&l| (l, Vec::new())).collect();
+        self.forward_chunk(tokens, pos_ids, 0, Some(attn_mask), Some(&mut cap))?;
+        let n_embd = self.cfg.n_embd;
+        let n_sel = out_layers.len();
+        let mut stacked = vec![0.0f32; seq_len * n_sel * n_embd];
+        for (ci, (_, buf)) in cap.iter().enumerate() {
+            if buf.len() != seq_len * n_embd {
+                anyhow::bail!("layer capture {} had len {} expected {}", ci, buf.len(), seq_len * n_embd);
+            }
+            for t in 0..seq_len {
+                let src_off = t * n_embd;
+                let dst_off = t * n_sel * n_embd + ci * n_embd;
+                stacked[dst_off..dst_off + n_embd].copy_from_slice(&buf[src_off..src_off + n_embd]);
+            }
+        }
+        Ok(stacked)
+    }
+}

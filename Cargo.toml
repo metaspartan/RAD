@@ -6,6 +6,7 @@ members = [
     "crates/rad-hip",
     "crates/rad-gguf",
     "crates/rad-core",
+    "crates/rad-image",
     "crates/rad-serve",
 ]
 exclude = [

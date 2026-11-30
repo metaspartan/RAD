@@ -1,9 +1,11 @@
 mod bench;
 mod grammar;
 mod handlers;
+mod image_api;
 mod metrics;
 mod prompt;
 mod scheduler;
+mod std_worker;
 mod types;
 
 use std::path::Path;
@@ -13,12 +15,16 @@ use std::time::Instant;
 use axum::middleware;
 use axum::routing::{get, post};
 use axum::Router;
-use rad_core::{DFlash2Drafter, DsparkDrafter, GpuTopology, InklingEngine, Tokenizer, VisionEncoder};
+use rad_core::{ArchKind, DFlash2Drafter, DsparkDrafter, GpuTopology, InklingEngine, LlmConfig, StandardLlm, Tokenizer, VisionEncoder};
+use rad_core::weights::WeightSource;
+use rad_image::{decode_b64_or_path, Flux3Pipeline, ImageFormat, ImageGenRequest};
 use tokio::sync::mpsc;
 use crate::bench::run_bench;
 use crate::handlers::*;
+use crate::image_api::*;
 use crate::prompt::format_prompt;
 use crate::scheduler::{prefill_with_drafter, run_scheduler};
+use crate::std_worker::{format_prompt_for_arch, run_standard_worker};
 use crate::types::{AppState, ChatMessage, Drafter, WorkerHandle};
 
 pub(crate) struct CliOpts {
@@ -26,10 +32,22 @@ pub(crate) struct CliOpts {
     pub(crate) prompt: Option<String>,
     pub(crate) image: Option<String>,
     pub(crate) model: String,
+    pub(crate) model_explicit: bool,
     pub(crate) tokenizer: Option<String>,
     pub(crate) dflash2: Option<String>,
     pub(crate) dspark: Option<String>,
     pub(crate) mmproj: Option<String>,
+    pub(crate) image_model: Option<String>,
+    pub(crate) vae: Option<String>,
+    pub(crate) text_encoder: Option<String>,
+    pub(crate) te_tokenizer: Option<String>,
+    pub(crate) out_path: String,
+    pub(crate) width: usize,
+    pub(crate) height: usize,
+    pub(crate) steps: Option<usize>,
+    pub(crate) guidance: Option<f32>,
+    pub(crate) seed: Option<u64>,
+    pub(crate) prefer_q4: bool,
     pub(crate) api_key: String,
     pub(crate) metrics_auth: bool,
     pub(crate) prefill_chunk_size: usize,
@@ -46,21 +64,33 @@ pub(crate) struct CliOpts {
 }
 
 pub(crate) fn print_usage() {
-    println!("RAD - High-performance Rust + ROCm/HIP LLM inference engine");
+    println!("RAD - High-performance Rust + Metal/ROCm/CUDA LLM & Image Generation engine");
     println!();
     println!("USAGE:");
-    println!("  rad serve [OPTIONS]            Start OpenAI HTTP/SSE/WebSocket server");
-    println!("  rad run <PROMPT> [OPTIONS]     Run one-shot local generation");
+    println!("  rad serve [OPTIONS]            Start OpenAI / fal.ai / ComfyUI HTTP server");
+    println!("  rad run <PROMPT> [OPTIONS]     Run one-shot local LLM generation");
+    println!("  rad imagine <PROMPT> [OPTIONS] Generate an image with FLUX.3 Klein");
     println!("  rad bench [OPTIONS]            Run built-in decode, prefill, and multi-user benchmarks");
     println!("  rad info [OPTIONS]             Print engine configuration and detected files");
     println!();
     println!("OPTIONS:");
-    println!("  -m, --model <PATH>             Target GGUF model path (env: RAD_MODEL)");
+    println!("  -m, --model <PATH>             LLM model (GGUF, Safetensors dir/file, or MLX 4-bit/8-bit) [env: RAD_MODEL]");
     println!("  -t, --tokenizer <PATH>         HuggingFace tokenizer.json (auto-detected if next to model)");
     println!("      --dflash2 <PATH>           DFlash 2 safetensors dir/file (auto-detected, preferred over DSpark)");
     println!("  -d, --dspark <PATH>            DSpark draft GGUF (auto-detected if next to model)");
     println!("      --mmproj <PATH>            Vision mmproj GGUF (auto-detected, enabled by default)");
-    println!("  -i, --image <PATH>             Image file for `rad run` multimodal inference");
+    println!("      --image-model <PATH>       FLUX.3 Klein DiT path (GGUF or diffusers dir) [env: RAD_IMAGE_MODEL]");
+    println!("      --vae <PATH>               FLUX.2/3 VAE safetensors dir/file [env: RAD_VAE]");
+    println!("      --text-encoder <PATH>      Qwen3-VL text encoder dir/GGUF [env: RAD_TEXT_ENCODER]");
+    println!("      --te-tokenizer <PATH>      Text encoder tokenizer.json (auto-detected)");
+    println!("  -o, --out <PATH>               Output path for `rad imagine` [default: out.png]");
+    println!("      --width <PX>               Image width [default: 1024]");
+    println!("      --height <PX>              Image height [default: 1024]");
+    println!("      --steps <N>                Denoising steps (default: 16 distilled / 50 base)");
+    println!("      --guidance <F>             Guidance scale (CFG for base checkpoints)");
+    println!("      --seed <U64>               Deterministic RNG seed");
+    println!("      --q8                       Use Q8_0 instead of Q4_0 for generic LLM / DiT linear layers");
+    println!("  -i, --image <PATH>             Image file for multimodal `rad run` or `rad imagine` reference edit");
     println!("  -p, --port <PORT>              Server port [default: 6733] (env: RAD_PORT)");
     println!("      --ctx <TOKENS>             Context length per sequence [default: 8192] (env: RAD_CTX)");
     println!("      --max-seqs <N>             Max concurrent sequences [default: 32] (env: RAD_MAX_SEQS)");
@@ -69,8 +99,8 @@ pub(crate) fn print_usage() {
     println!("  -n, --max-tokens <N>           Max tokens for `rad run` [default: 256]");
     println!("      --api-key <KEY[,KEY2]>     Optional Bearer/X-API-Key auth (env: RAD_API_KEY)");
     println!("      --metrics-auth             Require API key for GET /metrics");
-    println!("      --gpus <LIST|auto>         HIP GPU IDs for multi-GPU data-parallel serving (e.g. 0,1 or auto) [env: RAD_GPUS]");
-    println!("      --tp <N>                   Tensor-parallel degree (default: 1) [env: RAD_TP]");
+    println!("      --gpus <LIST|auto>         GPU IDs for multi-GPU data-parallel serving [env: RAD_GPUS]");
+    println!("      --tp <N>                   Tensor-parallel degree [default: 1]");
     println!("      --no-spec                  Disable speculative decoding (DFlash 2 / DSpark)");
     println!("      --no-vision                Disable vision encoder loading");
     println!("      --thinking                 Enable thinking tokens for `rad run`");
@@ -78,9 +108,10 @@ pub(crate) fn print_usage() {
 }
 
 pub(crate) fn resolve_sibling(model_path: &str, candidates: &[&str]) -> Option<String> {
-    let parent = Path::new(model_path).parent()?;
+    let mp = Path::new(model_path);
+    let base = if mp.is_dir() { mp } else { mp.parent()? };
     for c in candidates {
-        let p = parent.join(c);
+        let p = base.join(c);
         if p.exists() {
             return Some(p.to_string_lossy().into_owned());
         }
@@ -94,7 +125,7 @@ pub(crate) fn parse_cli() -> anyhow::Result<CliOpts> {
     let mut idx = 0usize;
     if let Some(first) = args.first() {
         match first.as_str() {
-            "serve" | "run" | "bench" | "info" => {
+            "serve" | "run" | "imagine" | "bench" | "info" => {
                 cmd = first.clone();
                 idx = 1;
             }
@@ -107,12 +138,24 @@ pub(crate) fn parse_cli() -> anyhow::Result<CliOpts> {
     }
     let mut prompt: Option<String> = None;
     let mut image: Option<String> = None;
-    let mut model = std::env::var("RAD_MODEL")
-        .unwrap_or_else(|_| "./models/Inkling-2-Mini-UD-Q4_K_XL-v2.gguf".into());
+    let env_model = std::env::var("RAD_MODEL").ok();
+    let mut model_explicit = env_model.is_some();
+    let mut model = env_model.unwrap_or_else(|| "./models/Inkling-2-Mini-UD-Q4_K_XL-v2.gguf".into());
     let mut tokenizer = std::env::var("RAD_TOKENIZER").ok();
     let mut dflash2 = std::env::var("RAD_DFLASH2").ok();
     let mut dspark = std::env::var("RAD_DSPARK").ok();
     let mut mmproj = std::env::var("RAD_MMPROJ").ok();
+    let mut image_model = std::env::var("RAD_IMAGE_MODEL").ok();
+    let mut vae = std::env::var("RAD_VAE").ok();
+    let mut text_encoder = std::env::var("RAD_TEXT_ENCODER").ok();
+    let mut te_tokenizer = std::env::var("RAD_TE_TOKENIZER").ok();
+    let mut out_path = "out.png".to_string();
+    let mut width = 1024usize;
+    let mut height = 1024usize;
+    let mut steps: Option<usize> = None;
+    let mut guidance: Option<f32> = None;
+    let mut seed: Option<u64> = None;
+    let mut prefer_q4 = true;
     let mut api_key = std::env::var("RAD_API_KEY").unwrap_or_default();
     let mut metrics_auth = std::env::var("RAD_METRICS_AUTH").map(|v| v == "1").unwrap_or(false);
     let mut prefill_chunk_size: usize = std::env::var("RAD_PREFILL_CHUNK_SIZE")
@@ -139,6 +182,7 @@ pub(crate) fn parse_cli() -> anyhow::Result<CliOpts> {
             "-m" | "--model" => {
                 idx += 1;
                 model = args.get(idx).cloned().ok_or_else(|| anyhow::anyhow!("missing --model value"))?;
+                model_explicit = true;
             }
             "-t" | "--tokenizer" => {
                 idx += 1;
@@ -156,7 +200,50 @@ pub(crate) fn parse_cli() -> anyhow::Result<CliOpts> {
                 idx += 1;
                 mmproj = Some(args.get(idx).cloned().ok_or_else(|| anyhow::anyhow!("missing --mmproj value"))?);
             }
-            "-i" | "--image" => {
+            "--image-model" => {
+                idx += 1;
+                image_model = Some(args.get(idx).cloned().ok_or_else(|| anyhow::anyhow!("missing --image-model value"))?);
+            }
+            "--vae" => {
+                idx += 1;
+                vae = Some(args.get(idx).cloned().ok_or_else(|| anyhow::anyhow!("missing --vae value"))?);
+            }
+            "--text-encoder" => {
+                idx += 1;
+                text_encoder = Some(args.get(idx).cloned().ok_or_else(|| anyhow::anyhow!("missing --text-encoder value"))?);
+            }
+            "--te-tokenizer" => {
+                idx += 1;
+                te_tokenizer = Some(args.get(idx).cloned().ok_or_else(|| anyhow::anyhow!("missing --te-tokenizer value"))?);
+            }
+            "-o" | "--out" => {
+                idx += 1;
+                out_path = args.get(idx).cloned().ok_or_else(|| anyhow::anyhow!("missing --out value"))?;
+            }
+            "--width" => {
+                idx += 1;
+                width = args.get(idx).ok_or_else(|| anyhow::anyhow!("missing --width value"))?.parse()?;
+            }
+            "--height" => {
+                idx += 1;
+                height = args.get(idx).ok_or_else(|| anyhow::anyhow!("missing --height value"))?.parse()?;
+            }
+            "--steps" => {
+                idx += 1;
+                steps = Some(args.get(idx).ok_or_else(|| anyhow::anyhow!("missing --steps value"))?.parse()?);
+            }
+            "--guidance" => {
+                idx += 1;
+                guidance = Some(args.get(idx).ok_or_else(|| anyhow::anyhow!("missing --guidance value"))?.parse()?);
+            }
+            "--seed" => {
+                idx += 1;
+                seed = Some(args.get(idx).ok_or_else(|| anyhow::anyhow!("missing --seed value"))?.parse()?);
+            }
+            "--q8" => {
+                prefer_q4 = false;
+            }
+            "-i" | "--image" | "--ref-image" => {
                 idx += 1;
                 image = Some(args.get(idx).cloned().ok_or_else(|| anyhow::anyhow!("missing --image value"))?);
             }
@@ -208,7 +295,7 @@ pub(crate) fn parse_cli() -> anyhow::Result<CliOpts> {
             "--thinking" => {
                 thinking = true;
             }
-            other if !other.starts_with('-') && cmd == "run" && prompt.is_none() => {
+            other if !other.starts_with('-') && (cmd == "run" || cmd == "imagine") && prompt.is_none() => {
                 prompt = Some(other.to_string());
             }
             other => {
@@ -222,7 +309,7 @@ pub(crate) fn parse_cli() -> anyhow::Result<CliOpts> {
         tokenizer = resolve_sibling(&model, &["tokenizer.json", "../inkling2-src/tokenizer.json"]);
     }
     if dflash2.is_none() {
-        dflash2 = resolve_sibling(&model, &["../inkling2-dflash2/model.safetensors", "dflash2/model.safetensors", "model.safetensors"]);
+        dflash2 = resolve_sibling(&model, &["../inkling2-dflash2/model.safetensors", "dflash2/model.safetensors"]);
     }
     if dspark.is_none() {
         dspark = resolve_sibling(&model, &["dspark-Inkling-2-Mini-Q8_0.gguf", "dspark.gguf"]);
@@ -236,10 +323,22 @@ pub(crate) fn parse_cli() -> anyhow::Result<CliOpts> {
         prompt,
         image,
         model,
+        model_explicit,
         tokenizer,
         dflash2,
         dspark,
         mmproj,
+        image_model,
+        vae,
+        text_encoder,
+        te_tokenizer,
+        out_path,
+        width,
+        height,
+        steps,
+        guidance,
+        seed,
+        prefer_q4,
         api_key,
         metrics_auth,
         prefill_chunk_size,
@@ -293,7 +392,6 @@ pub(crate) fn load_vision(opts: &CliOpts) -> anyhow::Result<Option<VisionEncoder
     Ok(None)
 }
 
-
 fn resolve_gpu_ids(gpus_arg: &str) -> anyhow::Result<(Vec<i32>, usize)> {
     let trimmed = gpus_arg.trim();
     if trimmed.is_empty() {
@@ -329,6 +427,15 @@ fn resolve_gpu_ids(gpus_arg: &str) -> anyhow::Result<(Vec<i32>, usize)> {
     Ok((ids, topo.p2p_pairs()))
 }
 
+fn detect_arch(path: &str) -> ArchKind {
+    if let Ok(src) = WeightSource::open(Path::new(path)) {
+        if let Ok(cfg) = LlmConfig::detect(&src) {
+            return cfg.arch;
+        }
+    }
+    ArchKind::Inkling2
+}
+
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
     let opts = parse_cli()?;
@@ -338,31 +445,67 @@ async fn main() -> anyhow::Result<()> {
         return run_bench(&opts, &tok_path);
     }
 
+    if opts.cmd == "imagine" {
+        let user_prompt = opts.prompt.clone().ok_or_else(|| anyhow::anyhow!("rad imagine requires a <PROMPT>"))?;
+        let img_m = opts.image_model.as_deref().ok_or_else(|| anyhow::anyhow!("rad imagine requires --image-model <PATH>"))?;
+        let (dit_p, vae_p, te_p, te_tok_p) = resolve_flux3_paths(
+            img_m,
+            opts.vae.as_deref(),
+            opts.text_encoder.as_deref(),
+            opts.te_tokenizer.as_deref(),
+        )?;
+        let mut pipe = Flux3Pipeline::load(&dit_p, &vae_p, &te_p, &te_tok_p, opts.prefer_q4)?;
+        let mut refs = Vec::new();
+        if let Some(ref rp) = opts.image {
+            refs.push(decode_b64_or_path(rp)?);
+        }
+        let fmt = ImageFormat::from_str_opt(Path::new(&opts.out_path).extension().and_then(|s| s.to_str()));
+        let res = pipe.generate(&ImageGenRequest {
+            prompt: user_prompt,
+            negative_prompt: None,
+            width: opts.width,
+            height: opts.height,
+            steps: opts.steps,
+            guidance_scale: opts.guidance,
+            seed: opts.seed,
+            format: fmt,
+            reference_images: refs,
+        })?;
+        std::fs::write(&opts.out_path, &res.encoded)?;
+        eprintln!(
+            "saved {} ({}x{}, seed={}, text={:.0}ms, denoise={:.0}ms, vae={:.0}ms, total={:.2}s)",
+            opts.out_path,
+            res.width,
+            res.height,
+            res.seed,
+            res.text_ms,
+            res.denoise_ms,
+            res.vae_ms,
+            res.total_ms / 1000.0
+        );
+        return Ok(());
+    }
+
     if opts.cmd == "info" {
         println!("RAD v{}", env!("CARGO_PKG_VERSION"));
-        println!("  model:     {} (exists={})", opts.model, Path::new(&opts.model).exists());
-        println!("  tokenizer: {} (exists={})", tok_path, Path::new(&tok_path).exists());
-        println!("  dflash2:   {:?}", opts.dflash2);
-        println!("  dspark:    {:?}", opts.dspark);
-        println!("  mmproj:    {:?} (vision={})", opts.mmproj, opts.use_vision && opts.mmproj.is_some());
-        println!("  ctx:       {}", opts.ctx);
-        println!("  max_seqs:  {}", opts.max_seqs);
-        println!("  port:      {}", opts.port);
+        println!("  model:       {} (exists={})", opts.model, Path::new(&opts.model).exists());
+        println!("  tokenizer:   {} (exists={})", tok_path, Path::new(&tok_path).exists());
+        println!("  image_model: {:?}", opts.image_model);
+        println!("  dflash2:     {:?}", opts.dflash2);
+        println!("  dspark:      {:?}", opts.dspark);
+        println!("  mmproj:      {:?} (vision={})", opts.mmproj, opts.use_vision && opts.mmproj.is_some());
+        println!("  ctx:         {}", opts.ctx);
+        println!("  max_seqs:    {}", opts.max_seqs);
+        println!("  port:        {}", opts.port);
         if let Ok(topo) = GpuTopology::probe(None) {
-            println!("  gpus:      {} detected (p2p_pairs={})", topo.devices.len(), topo.p2p_pairs());
+            println!("  gpus:        {} detected (p2p_pairs={})", topo.devices.len(), topo.p2p_pairs());
             for d in &topo.devices {
                 let free_gb = d.free_bytes as f64 / (1024.0 * 1024.0 * 1024.0);
                 let tot_gb = d.total_bytes as f64 / (1024.0 * 1024.0 * 1024.0);
                 println!("    GPU {}: {:.2} / {:.2} GB free", d.id, free_gb, tot_gb);
             }
-            for i in 0..topo.devices.len() {
-                for j in (i + 1)..topo.devices.len() {
-                    let bi = topo.p2p[i][j] && topo.p2p[j][i];
-                    println!("    P2P GPU {} <-> GPU {}: {}", topo.devices[i].id, topo.devices[j].id, if bi { "enabled" } else { "host-staged" });
-                }
-            }
         }
-        println!("  endpoints: /health, /metrics, /v1/models, /v1/chat/completions, /v1/completions, /v1/responses (HTTP/SSE/WS)");
+        println!("  endpoints:   /v1/chat/completions, /v1/completions, /v1/responses, /v1/messages, /v1/images/generations, /v1/images/edits, /fal-ai/flux-3-klein, /prompt, /history, /view");
         return Ok(());
     }
 
@@ -370,6 +513,56 @@ async fn main() -> anyhow::Result<()> {
         let user_prompt = opts.prompt.clone().ok_or_else(|| anyhow::anyhow!("rad run requires a <PROMPT>"))?;
         let t0 = Instant::now();
         let tokenizer = Tokenizer::from_file(&tok_path).map_err(|e| anyhow::anyhow!("tokenizer: {e}"))?;
+        let arch = detect_arch(&opts.model);
+        if arch != ArchKind::Inkling2 {
+            let mut engine = StandardLlm::load(Path::new(&opts.model), opts.ctx, opts.prefer_q4)?;
+            eprintln!("rad loaded {} ({:?}) in {:.2}s", engine.cfg.arch_name, arch, t0.elapsed().as_secs_f64());
+            let formatted = format_prompt_for_arch(
+                arch,
+                &[ChatMessage {
+                    role: "user".into(),
+                    content: serde_json::Value::String(user_prompt),
+                    tool_calls: None,
+                    tool_call_id: None,
+                    name: None,
+                    reasoning_content: None,
+                }],
+                opts.thinking,
+            );
+            let ids: Vec<i32> = tokenizer.encode(formatted, false).map_err(|e| anyhow::anyhow!("{e}"))?.get_ids().iter().map(|&x| x as i32).collect();
+            let tp = Instant::now();
+            let mut cur_tok = engine.prefill(&ids)?;
+            let pp_ms = tp.elapsed().as_secs_f64() * 1000.0;
+            let td = Instant::now();
+            let mut emitted: Vec<u32> = Vec::new();
+            let mut prev_len = 0usize;
+            while emitted.len() < opts.max_tokens {
+                if engine.is_eos(cur_tok) {
+                    break;
+                }
+                emitted.push(cur_tok as u32);
+                let txt = tokenizer.decode(&emitted, true).unwrap_or_default();
+                if txt.len() > prev_len {
+                    print!("{}", &txt[prev_len..]);
+                    let _ = std::io::Write::flush(&mut std::io::stdout());
+                    prev_len = txt.len();
+                }
+                cur_tok = engine.step(cur_tok)?;
+            }
+            let dec_s = td.elapsed().as_secs_f64();
+            println!();
+            eprintln!(
+                "stats: prompt={} tok ({:.1}ms, {:.1} tok/s) | gen={} tok ({:.2}s, {:.1} tok/s)",
+                ids.len(),
+                pp_ms,
+                ids.len() as f64 / (pp_ms / 1000.0).max(1e-6),
+                emitted.len(),
+                dec_s,
+                emitted.len() as f64 / dec_s.max(1e-6)
+            );
+            return Ok(());
+        }
+
         let image_tok_id = tokenizer.token_to_id("<|content_image|>").map(|id| id as i32);
         let mut engine = InklingEngine::load(Path::new(&opts.model), opts.ctx)?;
         engine.capture_decode_graph()?;
@@ -454,7 +647,27 @@ async fn main() -> anyhow::Result<()> {
             p2p_links
         );
     }
-    let tokenizer = Arc::new(Tokenizer::from_file(&tok_path).map_err(|e| anyhow::anyhow!("tokenizer: {e}"))?);
+
+    let load_llm = opts.model_explicit || opts.image_model.is_none();
+    let mut image_worker: Option<Arc<ImageWorker>> = None;
+    let mut fallback_tok_path: Option<String> = None;
+    if let Some(ref img_m) = opts.image_model {
+        let (dit_p, vae_p, te_p, te_tok_p) = resolve_flux3_paths(
+            img_m,
+            opts.vae.as_deref(),
+            opts.text_encoder.as_deref(),
+            opts.te_tokenizer.as_deref(),
+        )?;
+        fallback_tok_path = Some(te_tok_p.to_string_lossy().into_owned());
+        image_worker = Some(ImageWorker::spawn(dit_p, vae_p, te_p, te_tok_p, opts.prefer_q4)?);
+    }
+
+    let eff_tok_path = if load_llm {
+        tok_path.clone()
+    } else {
+        fallback_tok_path.unwrap_or(tok_path.clone())
+    };
+    let tokenizer = Arc::new(Tokenizer::from_file(&eff_tok_path).map_err(|e| anyhow::anyhow!("tokenizer {eff_tok_path}: {e}"))?);
     let image_tok_id = tokenizer.token_to_id("<|content_image|>").map(|id| id as i32);
     std::env::set_var("RAD_KV_BLOCK_SIZE", opts.kv_block_size.to_string());
     let metrics = Arc::new(metrics::Metrics::new());
@@ -469,55 +682,76 @@ async fn main() -> anyhow::Result<()> {
     let mut spec_enabled = false;
     let mut spec_mode: &'static str = "none";
     let mut vision_enabled = false;
-    let mut vocab_grammar: Option<Arc<grammar::VocabGrammarTable>> = None;
+    let mut arch_kind = ArchKind::Inkling2;
+    let mut model_name = Path::new(&opts.model)
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or("rad")
+        .to_string();
 
-    for &dev_id in &gpu_ids {
-        rad_hip::set_device(dev_id).map_err(|e| anyhow::anyhow!("hipSetDevice({dev_id}) failed: rc={e}"))?;
-        let _ = rad_hip::set_device_spin();
-        let mut engine = InklingEngine::load_multi(Path::new(&opts.model), opts.ctx, opts.max_seqs)?;
-        engine.capture_decode_graph()?;
-        let drafter = load_drafter(&opts, &mut engine, opts.max_seqs.min(8))?;
-        let vision = load_vision(&opts)?;
-        spec_enabled = drafter.is_some();
-        spec_mode = drafter.as_ref().map(|d| d.mode_name()).unwrap_or("none");
-        vision_enabled = vision.is_some();
-        let vg = vocab_grammar
-            .get_or_insert_with(|| Arc::new(grammar::VocabGrammarTable::build(&tokenizer, engine.cfg.vocab_unpadded)))
-            .clone();
-        let (job_tx, job_rx) = mpsc::unbounded_channel();
-        let sched_metrics = metrics.clone();
-        let prefill_chunk = opts.prefill_chunk_size;
-        std::thread::spawn(move || {
-            let _ = rad_hip::set_device(dev_id);
-            run_scheduler(engine, drafter, vision, image_tok_id, vg, sched_metrics, prefill_chunk, job_rx);
-        });
-        workers.push(WorkerHandle {
-            dev_id,
-            job_tx,
-            in_flight: Arc::new(AtomicU64::new(0)),
-            last_prefix_hash: Arc::new(AtomicU64::new(0)),
-        });
+    if load_llm {
+        arch_kind = detect_arch(&opts.model);
+        let mut vocab_grammar: Option<Arc<grammar::VocabGrammarTable>> = None;
+        for &dev_id in &gpu_ids {
+            rad_hip::set_device(dev_id).map_err(|e| anyhow::anyhow!("hipSetDevice({dev_id}) failed: rc={e}"))?;
+            let _ = rad_hip::set_device_spin();
+            let (job_tx, job_rx) = mpsc::unbounded_channel();
+            let sched_metrics = metrics.clone();
+            if arch_kind == ArchKind::Inkling2 {
+                let mut engine = InklingEngine::load_multi(Path::new(&opts.model), opts.ctx, opts.max_seqs)?;
+                engine.capture_decode_graph()?;
+                let drafter = load_drafter(&opts, &mut engine, opts.max_seqs.min(8))?;
+                let vision = load_vision(&opts)?;
+                spec_enabled = drafter.is_some();
+                spec_mode = drafter.as_ref().map(|d| d.mode_name()).unwrap_or("none");
+                vision_enabled = vision.is_some();
+                let vg = vocab_grammar
+                    .get_or_insert_with(|| Arc::new(grammar::VocabGrammarTable::build(&tokenizer, engine.cfg.vocab_unpadded)))
+                    .clone();
+                let prefill_chunk = opts.prefill_chunk_size;
+                std::thread::spawn(move || {
+                    let _ = rad_hip::set_device(dev_id);
+                    run_scheduler(engine, drafter, vision, image_tok_id, vg, sched_metrics, prefill_chunk, job_rx);
+                });
+            } else {
+                let engine = StandardLlm::load(Path::new(&opts.model), opts.ctx, opts.prefer_q4)?;
+                let vg = vocab_grammar
+                    .get_or_insert_with(|| Arc::new(grammar::VocabGrammarTable::build(&tokenizer, engine.cfg.vocab_size)))
+                    .clone();
+                std::thread::spawn(move || {
+                    let _ = rad_hip::set_device(dev_id);
+                    run_standard_worker(engine, vg, sched_metrics, job_rx);
+                });
+            }
+            workers.push(WorkerHandle {
+                dev_id,
+                job_tx,
+                in_flight: Arc::new(AtomicU64::new(0)),
+                last_prefix_hash: Arc::new(AtomicU64::new(0)),
+            });
+        }
+    } else if let Some(ref iw) = image_worker {
+        model_name = iw.model_id.clone();
     }
 
     let parallel_mode = if gpu_ids.len() > 1 { "data-parallel" } else { "single" };
     eprintln!(
-        "rad serve ready in {:.2}s (gpus={:?}, mode={}, p2p={}, ctx={}, max_seqs={}, chunk={}, kv_blk={}, spec={}, vision={}, auth={}, port={})",
+        "rad serve ready in {:.2}s (arch={:?}, llm={}, image={}, gpus={:?}, spec={}, vision={}, port={})",
         t0.elapsed().as_secs_f64(),
+        arch_kind,
+        load_llm,
+        image_worker.is_some(),
         gpu_ids,
-        parallel_mode,
-        p2p_links,
-        opts.ctx,
-        opts.max_seqs,
-        opts.prefill_chunk_size,
-        opts.kv_block_size,
         spec_mode,
         vision_enabled,
-        !api_keys.is_empty(),
         opts.port
     );
 
     let state = Arc::new(AppState {
         workers,
+        image_worker,
+        arch_kind,
+        model_name,
         gpu_ids,
         parallel_mode,
         p2p_links,
@@ -555,6 +789,16 @@ async fn main() -> anyhow::Result<()> {
         .route("/v1/responses", post(responses_http).get(responses_ws))
         .route("/v1/messages", post(anthropic_messages))
         .route("/v1/messages/count_tokens", post(anthropic_count_tokens))
+        .route("/v1/images/generations", post(openai_images_generations))
+        .route("/v1/images/edits", post(openai_images_generations))
+        .route("/fal-ai/flux-3-klein", post(fal_flux3_generate))
+        .route("/v1/fal/flux-3-klein", post(fal_flux3_generate))
+        .route("/prompt", post(comfy_prompt))
+        .route("/history", get(comfy_history_all))
+        .route("/history/:prompt_id", get(comfy_history_one))
+        .route("/view", get(comfy_view))
+        .route("/object_info", get(comfy_object_info))
+        .route("/system_stats", get(comfy_system_stats))
         .layer(axum::extract::DefaultBodyLimit::max(64 * 1024 * 1024))
         .layer(middleware::from_fn(cors_and_req_id))
         .with_state(state);

@@ -272,6 +272,9 @@ pub(crate) fn compute_prefix_hash(tokens: &[i32]) -> u64 {
 
 pub(crate) struct AppState {
     pub(crate) workers: Vec<WorkerHandle>,
+    pub(crate) image_worker: Option<Arc<crate::image_api::ImageWorker>>,
+    pub(crate) arch_kind: rad_core::ArchKind,
+    pub(crate) model_name: String,
     pub(crate) gpu_ids: Vec<i32>,
     pub(crate) parallel_mode: &'static str,
     pub(crate) p2p_links: usize,
@@ -337,6 +340,7 @@ pub(crate) struct Health {
     pub(crate) speculative_decoding: bool,
     pub(crate) spec_mode: &'static str,
     pub(crate) vision_enabled: bool,
+    pub(crate) image_generation: bool,
     pub(crate) mmproj_detected: bool,
     pub(crate) paged_kv: bool,
     pub(crate) kv_block_size: usize,

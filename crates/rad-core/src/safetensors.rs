@@ -2,7 +2,7 @@ use anyhow::{anyhow, Result};
 use memmap2::Mmap;
 use std::collections::HashMap;
 use std::fs::File;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 pub struct StTensor {
     pub dtype: String,
@@ -43,7 +43,9 @@ impl SafetensorsFile {
                 .iter()
                 .map(|x| x.as_u64().unwrap_or(0) as usize)
                 .collect();
-            let offs = v["data_offsets"].as_array().ok_or_else(|| anyhow!("missing offsets for {k}"))?;
+            let offs = v["data_offsets"]
+                .as_array()
+                .ok_or_else(|| anyhow!("missing offsets for {k}"))?;
             let start = offs[0].as_u64().unwrap_or(0) as usize;
             let end = offs[1].as_u64().unwrap_or(0) as usize;
             tensors.insert(k.clone(), StTensor { dtype, shape, start, end });
@@ -56,5 +58,92 @@ impl SafetensorsFile {
         let s = self.data_offset + t.start;
         let e = self.data_offset + t.end;
         Ok((t, &self.mmap[s..e]))
+    }
+}
+
+pub struct ShardedSafetensors {
+    shards: Vec<SafetensorsFile>,
+    index: HashMap<String, usize>,
+    pub dir: PathBuf,
+}
+
+impl ShardedSafetensors {
+    pub fn open(path: &Path) -> Result<Self> {
+        if path.is_file() {
+            let sf = SafetensorsFile::open(path)?;
+            let mut index = HashMap::with_capacity(sf.tensors.len());
+            for k in sf.tensors.keys() {
+                index.insert(k.clone(), 0);
+            }
+            let dir = path.parent().unwrap_or(Path::new(".")).to_path_buf();
+            return Ok(Self { shards: vec![sf], index, dir });
+        }
+        if !path.is_dir() {
+            return Err(anyhow!("safetensors path does not exist: {}", path.display()));
+        }
+        let mut shard_paths: Vec<PathBuf> = Vec::new();
+        for idx_name in &["model.safetensors.index.json", "diffusion_pytorch_model.safetensors.index.json"] {
+            let idx_path = path.join(idx_name);
+            if idx_path.is_file() {
+                let raw = std::fs::read_to_string(&idx_path)?;
+                let val: serde_json::Value = serde_json::from_str(&raw)?;
+                if let Some(wm) = val.get("weight_map").and_then(|v| v.as_object()) {
+                    let mut uniq: Vec<String> = wm
+                        .values()
+                        .filter_map(|v| v.as_str().map(|s| s.to_string()))
+                        .collect();
+                    uniq.sort();
+                    uniq.dedup();
+                    for u in uniq {
+                        shard_paths.push(path.join(u));
+                    }
+                }
+                break;
+            }
+        }
+        if shard_paths.is_empty() {
+            for single in &["model.safetensors", "diffusion_pytorch_model.safetensors", "ae.safetensors"] {
+                let p = path.join(single);
+                if p.is_file() {
+                    shard_paths.push(p);
+                    break;
+                }
+            }
+        }
+        if shard_paths.is_empty() {
+            let mut entries: Vec<PathBuf> = std::fs::read_dir(path)?
+                .filter_map(|e| e.ok().map(|e| e.path()))
+                .filter(|p| p.extension().and_then(|s| s.to_str()) == Some("safetensors"))
+                .collect();
+            entries.sort();
+            shard_paths = entries;
+        }
+        if shard_paths.is_empty() {
+            return Err(anyhow!("no .safetensors files found in {}", path.display()));
+        }
+        let mut shards = Vec::with_capacity(shard_paths.len());
+        let mut index = HashMap::new();
+        for sp in shard_paths {
+            let sf = SafetensorsFile::open(&sp)?;
+            let si = shards.len();
+            for k in sf.tensors.keys() {
+                index.insert(k.clone(), si);
+            }
+            shards.push(sf);
+        }
+        Ok(Self { shards, index, dir: path.to_path_buf() })
+    }
+
+    pub fn has_tensor(&self, name: &str) -> bool {
+        self.index.contains_key(name)
+    }
+
+    pub fn tensor_bytes(&self, name: &str) -> Result<(&StTensor, &[u8])> {
+        let &si = self.index.get(name).ok_or_else(|| anyhow!("missing tensor {name}"))?;
+        self.shards[si].tensor_bytes(name)
+    }
+
+    pub fn tensor_names(&self) -> Vec<&str> {
+        self.index.keys().map(|s| s.as_str()).collect()
     }
 }

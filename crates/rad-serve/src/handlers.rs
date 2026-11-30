@@ -28,6 +28,7 @@ pub(crate) async fn health(State(st): State<Arc<AppState>>) -> Json<Health> {
         speculative_decoding: st.spec_enabled,
         spec_mode: st.spec_mode,
         vision_enabled: st.vision_enabled,
+        image_generation: st.image_worker.is_some(),
         mmproj_detected: st.mmproj_path.is_some(),
         paged_kv: true,
         kv_block_size: st.kv_block_size,
@@ -60,7 +61,7 @@ pub(crate) async fn props_endpoint(State(st): State<Arc<AppState>>, headers: Hea
     Json(json!({
         "default_generation_settings": {
             "n_ctx": st.max_ctx,
-            "model": "inkling-2-mini"
+            "model": st.model_name
         },
         "total_slots": st.workers.len(),
         "speculative_decoding": st.spec_enabled,
@@ -180,22 +181,36 @@ pub(crate) async fn models(State(st): State<Arc<AppState>>, headers: HeaderMap) 
         return (StatusCode::UNAUTHORIZED, Json(json!({"error":"unauthorized"}))).into_response();
     }
     let now = now_unix();
+    let mut list = Vec::new();
+    if !st.workers.is_empty() {
+        list.push(json!({
+            "id": st.model_name,
+            "object": "model",
+            "created": now,
+            "owned_by": "rad",
+            "capabilities": {
+                "speculative_decoding": st.spec_enabled,
+                "spec_mode": st.spec_mode,
+                "vision": st.vision_enabled,
+                "mmproj_detected": st.mmproj_path.is_some()
+            }
+        }));
+    }
+    if let Some(ref iw) = st.image_worker {
+        list.push(json!({
+            "id": iw.model_id,
+            "object": "model",
+            "created": now,
+            "owned_by": "rad",
+            "capabilities": {
+                "image_generation": true,
+                "image_editing": true
+            }
+        }));
+    }
     Json(json!({
         "object": "list",
-        "data": [
-            {
-                "id": "inkling-2-mini",
-                "object": "model",
-                "created": now,
-                "owned_by": "rad",
-                "capabilities": {
-                    "speculative_decoding": st.spec_enabled,
-                    "spec_mode": st.spec_mode,
-                    "vision": st.vision_enabled,
-                    "mmproj_detected": st.mmproj_path.is_some()
-                }
-            }
-        ]
+        "data": list
     }))
     .into_response()
 }
@@ -244,7 +259,15 @@ pub(crate) async fn chat_completions(
     };
 
     let eff_tools = if disable_tools { None } else { req.tools.as_deref() };
-    let (mut prompt, images, allowed_tools) = format_prompt_with_tools(&req.messages, eff_tools, initial_thinking);
+    let (mut prompt, images, allowed_tools) = if st.arch_kind == rad_core::ArchKind::Inkling2 {
+        format_prompt_with_tools(&req.messages, eff_tools, initial_thinking)
+    } else {
+        (
+            crate::std_worker::format_prompt_for_arch(st.arch_kind, &req.messages, initial_thinking),
+            Vec::new(),
+            Vec::new(),
+        )
+    };
     apply_tool_loop_guard(&mut prompt, &mut sampling, loop_repeats);
     if force_tool_json {
         let extra = if let Some(ref fn_name) = forced_tool_name {
