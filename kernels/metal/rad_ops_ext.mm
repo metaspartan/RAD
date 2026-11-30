@@ -432,10 +432,17 @@ int rad_vae_conv2d(hipStream_t s, const float* x, const float* weight, const flo
             }
             const void* gbufs[6] = {we.wi8, xi8, we.sw, sx, bias ? bias : sx, y};
             RadVaeGemmChwParams gp{cout, k_pad, spix, hout, wout, y0, bias != nullptr ? 1 : 0};
-            uint32_t gx = cdiv(cout, 64);
-            uint32_t gy = cdiv(spix, 128);
-            uint32_t tot_tiles = gx * gy;
-            rad_mtl_dispatch(s, "mtl_nax_gemm_i8_128x64_vae_chw", 16, cdiv((int)tot_tiles, 16), 1, 128, 1, 1, gbufs, 6, &gp, sizeof(gp));
+            if (cout >= 128 && (cout & 127) == 0 && spix >= 256) {
+                uint32_t gx = cdiv(cout, 128);
+                uint32_t gy = cdiv(spix, 128);
+                uint32_t tot_tiles = gx * gy;
+                rad_mtl_dispatch(s, "mtl_nax_gemm_i8_128x128_8sg_vae_chw", 16, cdiv((int)tot_tiles, 16), 1, 256, 1, 1, gbufs, 6, &gp, sizeof(gp));
+            } else {
+                uint32_t gx = cdiv(cout, 64);
+                uint32_t gy = cdiv(spix, 128);
+                uint32_t tot_tiles = gx * gy;
+                rad_mtl_dispatch(s, "mtl_nax_gemm_i8_128x64_vae_chw", 16, cdiv((int)tot_tiles, 16), 1, 128, 1, 1, gbufs, 6, &gp, sizeof(gp));
+            }
         }
         return 0;
     }

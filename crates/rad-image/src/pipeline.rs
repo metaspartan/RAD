@@ -4,6 +4,7 @@ use image::codecs::png::{CompressionType, FilterType, PngEncoder};
 use image::{ExtendedColorType, ImageBuffer, ImageEncoder, ImageFormat as ImgFmt, Rgb};
 use rad_core::arch::ops_ext;
 use rad_core::weights::{dev_alloc, dev_copy_from, dev_copy_to_host, upload_f32};
+use rad_hip::DevBuf;
 use std::io::Cursor;
 use std::path::Path;
 use std::time::Instant;
@@ -70,10 +71,24 @@ pub struct ImageGenResult {
     pub total_ms: f64,
 }
 
+struct RopeCacheEntry {
+    key: (usize, usize, usize),
+    d_tc: DevBuf,
+    d_ts: DevBuf,
+    d_ic: DevBuf,
+    d_is: DevBuf,
+    d_jc: DevBuf,
+    d_js: DevBuf,
+}
+
 pub struct Flux3Pipeline {
     pub dit: Flux3DiT,
     pub vae: Flux2Vae,
     pub text_enc: Flux3TextEncoder,
+    rope_cache: Option<RopeCacheEntry>,
+    lat_cap: usize,
+    d_latents: Option<DevBuf>,
+    d_pred: Option<DevBuf>,
 }
 
 impl Flux3Pipeline {
@@ -101,7 +116,15 @@ impl Flux3Pipeline {
             dit.cfg.default_steps,
             prefer_q4
         );
-        Ok(Self { dit, vae, text_enc })
+        Ok(Self {
+            dit,
+            vae,
+            text_enc,
+            rope_cache: None,
+            lat_cap: 0,
+            d_latents: None,
+            d_pred: None,
+        })
     }
 
     pub fn generate(&mut self, req: &ImageGenRequest) -> Result<ImageGenResult> {
@@ -174,31 +197,68 @@ impl Flux3Pipeline {
             None
         };
 
-        let txt_ids = make_text_ids(txt_len);
-        let img_ids = make_image_ids(lat_h, lat_w, self.dit.cfg.image_rope_scale, 0.0);
-        let (tc, ts) = build_4d_rope_tables(&txt_ids, self.dit.cfg.axes_dims_rope, self.dit.cfg.rope_theta);
-        let (ic, is) = build_4d_rope_tables(&img_ids, self.dit.cfg.axes_dims_rope, self.dit.cfg.rope_theta);
         let (cc_opt, cs_opt) = if cond_len > 0 {
             let (cc, cs) = build_4d_rope_tables(&cond_ids_all, self.dit.cfg.axes_dims_rope, self.dit.cfg.rope_theta);
             (Some(upload_f32(&cc)?), Some(upload_f32(&cs)?))
         } else {
             (None, None)
         };
-        let mut joint_ids = Vec::with_capacity(txt_len + img_len + cond_len);
-        joint_ids.extend_from_slice(&txt_ids);
-        joint_ids.extend_from_slice(&img_ids);
-        joint_ids.extend_from_slice(&cond_ids_all);
-        let (jc, js) = build_4d_rope_tables(&joint_ids, self.dit.cfg.axes_dims_rope, self.dit.cfg.rope_theta);
-
-        let d_tc = upload_f32(&tc)?;
-        let d_ts = upload_f32(&ts)?;
-        let d_ic = upload_f32(&ic)?;
-        let d_is = upload_f32(&is)?;
-        let d_jc = upload_f32(&jc)?;
-        let d_js = upload_f32(&js)?;
+        let rope_key = (lat_h, lat_w, txt_len);
+        let temp_rope = if cond_len == 0 {
+            let need_build = self.rope_cache.as_ref().map(|c| c.key != rope_key).unwrap_or(true);
+            if need_build {
+                let txt_ids = make_text_ids(txt_len);
+                let img_ids = make_image_ids(lat_h, lat_w, self.dit.cfg.image_rope_scale, 0.0);
+                let (tc, ts) = build_4d_rope_tables(&txt_ids, self.dit.cfg.axes_dims_rope, self.dit.cfg.rope_theta);
+                let (ic, is) = build_4d_rope_tables(&img_ids, self.dit.cfg.axes_dims_rope, self.dit.cfg.rope_theta);
+                let mut joint_ids = Vec::with_capacity(txt_len + img_len);
+                joint_ids.extend_from_slice(&txt_ids);
+                joint_ids.extend_from_slice(&img_ids);
+                let (jc, js) = build_4d_rope_tables(&joint_ids, self.dit.cfg.axes_dims_rope, self.dit.cfg.rope_theta);
+                self.rope_cache = Some(RopeCacheEntry {
+                    key: rope_key,
+                    d_tc: upload_f32(&tc)?,
+                    d_ts: upload_f32(&ts)?,
+                    d_ic: upload_f32(&ic)?,
+                    d_is: upload_f32(&is)?,
+                    d_jc: upload_f32(&jc)?,
+                    d_js: upload_f32(&js)?,
+                });
+            }
+            None
+        } else {
+            let txt_ids = make_text_ids(txt_len);
+            let img_ids = make_image_ids(lat_h, lat_w, self.dit.cfg.image_rope_scale, 0.0);
+            let (tc, ts) = build_4d_rope_tables(&txt_ids, self.dit.cfg.axes_dims_rope, self.dit.cfg.rope_theta);
+            let (ic, is) = build_4d_rope_tables(&img_ids, self.dit.cfg.axes_dims_rope, self.dit.cfg.rope_theta);
+            let mut joint_ids = Vec::with_capacity(txt_len + img_len + cond_len);
+            joint_ids.extend_from_slice(&txt_ids);
+            joint_ids.extend_from_slice(&img_ids);
+            joint_ids.extend_from_slice(&cond_ids_all);
+            let (jc, js) = build_4d_rope_tables(&joint_ids, self.dit.cfg.axes_dims_rope, self.dit.cfg.rope_theta);
+            Some(RopeCacheEntry {
+                key: rope_key,
+                d_tc: upload_f32(&tc)?,
+                d_ts: upload_f32(&ts)?,
+                d_ic: upload_f32(&ic)?,
+                d_is: upload_f32(&is)?,
+                d_jc: upload_f32(&jc)?,
+                d_js: upload_f32(&js)?,
+            })
+        };
+        let rope_ref = temp_rope.as_ref().unwrap_or_else(|| self.rope_cache.as_ref().unwrap());
+        let (d_tc, d_ts, d_ic, d_is, d_jc, d_js) = (
+            &rope_ref.d_tc,
+            &rope_ref.d_ts,
+            &rope_ref.d_ic,
+            &rope_ref.d_is,
+            &rope_ref.d_jc,
+            &rope_ref.d_js,
+        );
 
         let neg_rope = if let Some((_, nl)) = &neg_pack {
             let nids = make_text_ids(*nl);
+            let img_ids = make_image_ids(lat_h, lat_w, self.dit.cfg.image_rope_scale, 0.0);
             let (ntc, nts) = build_4d_rope_tables(&nids, self.dit.cfg.axes_dims_rope, self.dit.cfg.rope_theta);
             let mut njids = Vec::with_capacity(*nl + img_len + cond_len);
             njids.extend_from_slice(&nids);
@@ -211,12 +271,20 @@ impl Flux3Pipeline {
         };
 
         let mut rng = SplitMixRng::new(seed);
-        let mut noise = vec![0.0f32; img_len * in_ch];
+        let lat_elems = img_len * in_ch;
+        let mut noise = vec![0.0f32; lat_elems];
         rng.fill_randn(&mut noise);
-        let d_latents = upload_f32(&noise)?;
-        let mut d_pred = dev_alloc(img_len * in_ch * 4)?;
+        if lat_elems > self.lat_cap || self.d_latents.is_none() || self.d_pred.is_none() {
+            self.d_latents = Some(dev_alloc(lat_elems * 4)?);
+            self.d_pred = Some(dev_alloc(lat_elems * 4)?);
+            self.lat_cap = lat_elems;
+        }
+        let d_latents = self.d_latents.as_mut().unwrap();
+        let d_pred = self.d_pred.as_mut().unwrap();
+        let noise_bytes = unsafe { std::slice::from_raw_parts(noise.as_ptr() as *const u8, lat_elems * 4) };
+        dev_copy_from(d_latents, noise_bytes, Some(self.dit.stream()))?;
         let mut d_uncond = if use_cfg {
-            Some(dev_alloc(img_len * in_ch * 4)?)
+            Some(dev_alloc(lat_elems * 4)?)
         } else {
             None
         };
@@ -228,43 +296,44 @@ impl Flux3Pipeline {
             let tgt = if self.dit.cfg.flow_map { Some(t_next) } else { None };
             let cond_arg = d_cond_opt.as_ref().map(|b| (b, cond_len));
             self.dit.forward(
-                &d_latents, img_len,
+                d_latents, img_len,
                 &d_txt, txt_len,
                 cond_arg,
                 t, tgt,
-                &d_tc, &d_ts,
-                &d_ic, &d_is,
+                d_tc, d_ts,
+                d_ic, d_is,
                 cc_opt.as_ref(), cs_opt.as_ref(),
-                &d_jc, &d_js,
-                &mut d_pred,
+                d_jc, d_js,
+                d_pred,
             )?;
             if use_cfg {
                 if let (Some((ref d_ntxt, nl)), Some((ref d_ntc, ref d_nts, ref d_njc, ref d_njs)), Some(ref mut d_u)) =
                     (&neg_pack, &neg_rope, &mut d_uncond)
                 {
                     self.dit.forward(
-                        &d_latents, img_len,
+                        d_latents, img_len,
                         d_ntxt, *nl,
                         cond_arg,
                         t, None,
                         d_ntc, d_nts,
-                        &d_ic, &d_is,
+                        d_ic, d_is,
                         cc_opt.as_ref(), cs_opt.as_ref(),
                         d_njc, d_njs,
                         d_u,
                     )?;
+                    unsafe { rad_hip::hipStreamSynchronize(self.dit.stream()) };
                     let n = img_len * in_ch;
                     let mut p_h = vec![0.0f32; n];
                     let mut u_h = vec![0.0f32; n];
                     let pb = unsafe { std::slice::from_raw_parts_mut(p_h.as_mut_ptr() as *mut u8, n * 4) };
                     let ub = unsafe { std::slice::from_raw_parts_mut(u_h.as_mut_ptr() as *mut u8, n * 4) };
-                    dev_copy_to_host(&d_pred, pb)?;
+                    dev_copy_to_host(d_pred, pb)?;
                     dev_copy_to_host(d_u, ub)?;
                     for k in 0..n {
                         p_h[k] = u_h[k] + guidance * (p_h[k] - u_h[k]);
                     }
                     let src = unsafe { std::slice::from_raw_parts(p_h.as_ptr() as *const u8, n * 4) };
-                    dev_copy_from(&mut d_pred, src, None)?;
+                    dev_copy_from(d_pred, src, None)?;
                 }
             }
             unsafe {
@@ -275,15 +344,17 @@ impl Flux3Pipeline {
                     dt,
                     (img_len * in_ch) as i32,
                 );
-                rad_hip::hipStreamSynchronize(self.dit.stream());
+                if dbg {
+                    rad_hip::hipStreamSynchronize(self.dit.stream());
+                }
             }
             if dbg && (i == 0 || i == steps - 1) {
                 let mut ph = vec![0.0f32; img_len * in_ch];
                 let mut lh = vec![0.0f32; img_len * in_ch];
                 let pb = unsafe { std::slice::from_raw_parts_mut(ph.as_mut_ptr() as *mut u8, ph.len() * 4) };
                 let lb = unsafe { std::slice::from_raw_parts_mut(lh.as_mut_ptr() as *mut u8, lh.len() * 4) };
-                dev_copy_to_host(&d_pred, pb)?;
-                dev_copy_to_host(&d_latents, lb)?;
+                dev_copy_to_host(d_pred, pb)?;
+                dev_copy_to_host(d_latents, lb)?;
                 let stats = |v: &[f32]| -> (f32, f32, f64, usize) {
                     let (mut mn, mut mx, mut sq, mut na) = (f32::INFINITY, f32::NEG_INFINITY, 0.0f64, 0usize);
                     for &x in v {
@@ -299,10 +370,11 @@ impl Flux3Pipeline {
                 eprintln!("[flux3-dbg] step={i} t={t:.4} dt={dt:.4} pred=(min={:.3},max={:.3},rms={:.3},nan={}) lat=(min={:.3},max={:.3},rms={:.3},nan={})", sp.0, sp.1, sp.2, sp.3, sl.0, sl.1, sl.2, sl.3);
             }
         }
+        unsafe { rad_hip::hipStreamSynchronize(self.dit.stream()) };
         let denoise_ms = t_den.elapsed().as_secs_f64() * 1000.0;
 
         let t_vae = Instant::now();
-        let (rgb, out_w, out_h) = self.vae.decode_to_rgb(&d_latents, lat_h, lat_w)?;
+        let (rgb, out_w, out_h) = self.vae.decode_to_rgb(d_latents, lat_h, lat_w)?;
         let encoded = encode_rgb(&rgb, out_w, out_h, req.format)?;
         let vae_ms = t_vae.elapsed().as_secs_f64() * 1000.0;
         let total_ms = t_all.elapsed().as_secs_f64() * 1000.0;

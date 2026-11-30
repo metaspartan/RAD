@@ -1251,7 +1251,124 @@ kernel void mtl_nax_gemm_i8_128x128_8sg(
     }
 }
 
+kernel void mtl_nax_gemm_i8_128x128_8sg_k128(
+    device int8_t* W [[buffer(0)]],
+    device int8_t* X [[buffer(1)]],
+    device float* Y [[buffer(2)]],
+    const device float* sw [[buffer(3)]],
+    const device float* sx [[buffer(4)]],
+    constant GemmParams& p [[buffer(5)]],
+    uint2 tgid [[threadgroup_position_in_grid]],
+    uint tid [[thread_index_in_threadgroup]])
+{
+    uint gx = uint((p.n + 127) >> 7);
+    uint gy = uint((p.B + 127) >> 7);
+    uint at = tgid.y * 16u + tgid.x;
+    if (at >= gx * gy) return;
+    uint2 tile = nax_f16_walk16(at, gx, gy);
+    int n0 = int(tile.x) * 128;
+    int m0 = int(tile.y) * 128;
+    if (m0 >= p.B || n0 >= p.n) return;
+
+    threadgroup float sm_sw[128];
+    threadgroup float sm_sx[128];
+    if (tid < 128u) {
+        sm_sw[tid] = (n0 + int(tid) < p.n) ? sw[n0 + int(tid)] : 0.0f;
+    } else {
+        uint lt = tid - 128u;
+        sm_sx[lt] = (m0 + int(lt) < p.B) ? sx[m0 + int(lt)] : 0.0f;
+    }
+
+    int m_pad = (p.B + 127) & ~127;
+    int n_pad = (p.n + 127) & ~127;
+    tensor<device int8_t, dextents<int, 2>, tensor_inline> tA(X, dextents<int, 2>(p.k, m_pad));
+    tensor<device int8_t, dextents<int, 2>, tensor_inline> tB(W, dextents<int, 2>(p.k, n_pad));
+    constexpr auto desc = matmul2d_descriptor(128, 128, 128, false, true, false, matmul2d_descriptor::mode::multiply_accumulate);
+    matmul2d<desc, execution_simdgroups<8>> op;
+    auto acc = op.template get_destination_cooperative_tensor<decltype(tA), decltype(tB), int32_t>();
+    for (ushort e = 0; e < acc.get_capacity(); ++e) acc[e] = 0;
+    for (int k0 = 0; k0 < p.k; k0 += 128) {
+        auto sA = tA.slice(k0, m0);
+        auto sB = tB.slice(k0, n0);
+        op.run(sA, sB, acc);
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    for (ushort e = 0; e < acc.get_capacity(); ++e) {
+        if (!acc.is_valid_element(e)) continue;
+        auto idx = acc.get_multidimensional_index(e);
+        int ln = int(idx[0]);
+        int lm = int(idx[1]);
+        int gn = n0 + ln;
+        int gm = m0 + lm;
+        if (gm < p.B && gn < p.n) {
+            Y[ulong(gm) * ulong(p.n) + ulong(gn)] = float(acc[e]) * sm_sx[lm] * sm_sw[ln];
+        }
+    }
+}
+
 struct RadVaeGemmChwParams { int cout; int k_pad; int spix; int hout; int wout; int y0; int has_bias; };
+
+kernel void mtl_nax_gemm_i8_128x128_8sg_vae_chw(
+    device int8_t* W [[buffer(0)]],
+    device int8_t* X [[buffer(1)]],
+    const device float* sw [[buffer(2)]],
+    const device float* sx [[buffer(3)]],
+    const device float* bias [[buffer(4)]],
+    device float* y_chw [[buffer(5)]],
+    constant RadVaeGemmChwParams& p [[buffer(6)]],
+    uint2 tgid [[threadgroup_position_in_grid]],
+    uint tid [[thread_index_in_threadgroup]])
+{
+    uint gx = uint((p.cout + 127) >> 7);
+    uint gy = uint((p.spix + 127) >> 7);
+    uint at = tgid.y * 16u + tgid.x;
+    if (at >= gx * gy) return;
+    uint2 tile = nax_f16_walk16(at, gx, gy);
+    int n0 = int(tile.x) * 128;
+    int m0 = int(tile.y) * 128;
+    if (m0 >= p.spix || n0 >= p.cout) return;
+
+    threadgroup float sm_sw[128];
+    threadgroup float sm_b[128];
+    threadgroup float sm_sx[128];
+    if (tid < 128u) {
+        int gn = n0 + int(tid);
+        sm_sw[tid] = (gn < p.cout) ? sw[gn] : 0.0f;
+        sm_b[tid] = (p.has_bias != 0 && gn < p.cout) ? bias[gn] : 0.0f;
+    } else {
+        uint lt = tid - 128u;
+        int gm = m0 + int(lt);
+        sm_sx[lt] = (gm < p.spix) ? sx[gm] : 0.0f;
+    }
+
+    int m_pad = (p.spix + 127) & ~127;
+    int n_pad = (p.cout + 127) & ~127;
+    tensor<device int8_t, dextents<int, 2>, tensor_inline> tA(X, dextents<int, 2>(p.k_pad, m_pad));
+    tensor<device int8_t, dextents<int, 2>, tensor_inline> tB(W, dextents<int, 2>(p.k_pad, n_pad));
+    constexpr auto desc = matmul2d_descriptor(128, 128, 64, false, true, false, matmul2d_descriptor::mode::multiply_accumulate);
+    matmul2d<desc, execution_simdgroups<8>> op;
+    auto acc = op.template get_destination_cooperative_tensor<decltype(tA), decltype(tB), int32_t>();
+    for (ushort e = 0; e < acc.get_capacity(); ++e) acc[e] = 0;
+    for (int k0 = 0; k0 < p.k_pad; k0 += 64) {
+        auto sA = tA.slice(k0, m0);
+        auto sB = tB.slice(k0, n0);
+        op.run(sA, sB, acc);
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    ulong hw_tot = ulong(p.hout) * ulong(p.wout);
+    ulong pix_base = ulong(p.y0) * ulong(p.wout);
+    for (ushort e = 0; e < acc.get_capacity(); ++e) {
+        if (!acc.is_valid_element(e)) continue;
+        auto idx = acc.get_multidimensional_index(e);
+        int ln = int(idx[0]);
+        int lm = int(idx[1]);
+        int gn = n0 + ln;
+        int gm = m0 + lm;
+        if (gm < p.spix && gn < p.cout) {
+            y_chw[ulong(gn) * hw_tot + pix_base + ulong(gm)] = fma(float(acc[e]) * sm_sx[lm], sm_sw[ln], sm_b[ln]);
+        }
+    }
+}
 
 kernel void mtl_nax_gemm_i8_128x64_vae_chw(
     device int8_t* W [[buffer(0)]],
@@ -1357,15 +1474,29 @@ kernel void mtl_nax_gemm_i8_128x64_f16(
         op.run(sA, sB, acc);
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
+    threadgroup half sm_out[128 * 64];
     for (ushort e = 0; e < acc.get_capacity(); ++e) {
         if (!acc.is_valid_element(e)) continue;
         auto idx = acc.get_multidimensional_index(e);
         int ln = int(idx[0]);
         int lm = int(idx[1]);
-        int gn = n0 + ln;
-        int gm = m0 + lm;
-        if (gm < p.B && gn < p.n) {
-            Y[ulong(gm) * ulong(p.n) + ulong(gn)] = half(float(acc[e]) * sm_sx[lm] * sm_sw[ln]);
+        sm_out[lm * 64 + ln] = half(float(acc[e]) * sm_sx[lm] * sm_sw[ln]);
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (m0 + 128 <= p.B && n0 + 64 <= p.n && (p.n & 7) == 0) {
+        uint lane8 = tid & 7u;
+        uint row0 = tid >> 3;
+        for (uint r = row0; r < 128u; r += 16u) {
+            *reinterpret_cast<device uint4*>(Y + ulong(m0 + int(r)) * ulong(p.n) + ulong(n0 + int(lane8) * 8)) =
+                *reinterpret_cast<threadgroup uint4*>(sm_out + r * 64u + lane8 * 8u);
+        }
+    } else {
+        int m_lim = min(128, p.B - m0);
+        int n_lim = min(64, p.n - n0);
+        for (int idx = int(tid); idx < m_lim * n_lim; idx += 128) {
+            int lm = idx / n_lim;
+            int ln = idx % n_lim;
+            Y[ulong(m0 + lm) * ulong(p.n) + ulong(n0 + ln)] = sm_out[lm * 64 + ln];
         }
     }
 }

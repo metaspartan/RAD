@@ -169,6 +169,18 @@ kernel void mtl_nax_llm_gqa_prefill(
     }
 }
 
+union NaxAttnPrefillScratch {
+    float s128[32 * 128];
+    half p128[32 * 128];
+    struct {
+        half kv[32 * 128];
+        union {
+            float s32[32 * 32];
+            half p32[32 * 32];
+        } sp;
+    } fb;
+};
+
 kernel void mtl_nax_attn_prefill_32x64(
     const device float* Q [[buffer(0)]],
     const device float* R [[buffer(1)]],
@@ -207,8 +219,7 @@ kernel void mtl_nax_attn_prefill_32x64(
     ulong head_slot_base = ulong(kv_h) * ulong(p.max_ctx);
 
     alignas(16) threadgroup half q_tg[32 * 128];
-    alignas(16) threadgroup half kv_tg[32 * 128];
-    alignas(16) threadgroup NaxAttnSP64 sm_sp;
+    alignas(16) threadgroup NaxAttnPrefillScratch sm_sc;
     threadgroup float sm_m[32];
     threadgroup float sm_l[32];
     threadgroup float sm_eo[32];
@@ -258,24 +269,30 @@ kernel void mtl_nax_attn_prefill_32x64(
     const device half* vs_base = v_scale + head_slot_base;
 
     tensor<threadgroup half, dextents<int, 2>, tensor_inline> tQ(q_tg, dextents<int, 2>(128, 32));
-    tensor<threadgroup half, dextents<int, 2>, tensor_inline> tKV(kv_tg, dextents<int, 2>(128, 32));
+    tensor<threadgroup half, dextents<int, 2>, tensor_inline> tKV(sm_sc.fb.kv, dextents<int, 2>(128, 32));
     tensor<device half, dextents<int, 2>, tensor_inline> tKc(kh_raw, dextents<int, 2>(128, p.max_ctx));
     tensor<device half, dextents<int, 2>, tensor_inline> tVc(vh_raw, dextents<int, 2>(128, p.max_ctx));
-    tensor<threadgroup float, dextents<int, 2>, tensor_inline> tS64(sm_sp.s, dextents<int, 2>(64, 32));
-    tensor<threadgroup half, dextents<int, 2>, tensor_inline> tP64(sm_sp.p, dextents<int, 2>(64, 32));
-    tensor<threadgroup float, dextents<int, 2>, tensor_inline> tS32(sm_sp.s, dextents<int, 2>(32, 32));
-    tensor<threadgroup half, dextents<int, 2>, tensor_inline> tP32(sm_sp.p, dextents<int, 2>(32, 32));
+    tensor<threadgroup float, dextents<int, 2>, tensor_inline> tS128(sm_sc.s128, dextents<int, 2>(128, 32));
+    tensor<threadgroup half, dextents<int, 2>, tensor_inline> tP128(sm_sc.p128, dextents<int, 2>(128, 32));
+    tensor<threadgroup float, dextents<int, 2>, tensor_inline> tS64(sm_sc.s128, dextents<int, 2>(64, 32));
+    tensor<threadgroup half, dextents<int, 2>, tensor_inline> tP64(sm_sc.p128, dextents<int, 2>(64, 32));
+    tensor<threadgroup float, dextents<int, 2>, tensor_inline> tS32(sm_sc.fb.sp.s32, dextents<int, 2>(32, 32));
+    tensor<threadgroup half, dextents<int, 2>, tensor_inline> tP32(sm_sc.fb.sp.p32, dextents<int, 2>(32, 32));
 
+    constexpr auto desc_qk128 = matmul2d_descriptor(32, 128, 128, false, true, false, matmul2d_descriptor::mode::multiply);
+    constexpr auto desc_pv128 = matmul2d_descriptor(32, 128, 128, false, false, false, matmul2d_descriptor::mode::multiply_accumulate);
     constexpr auto desc_qk64 = matmul2d_descriptor(32, 64, 128, false, true, false, matmul2d_descriptor::mode::multiply);
     constexpr auto desc_pv64 = matmul2d_descriptor(32, 128, 64, false, false, false, matmul2d_descriptor::mode::multiply_accumulate);
     constexpr auto desc_qk32 = matmul2d_descriptor(32, 32, 128, false, true, false, matmul2d_descriptor::mode::multiply);
     constexpr auto desc_pv32 = matmul2d_descriptor(32, 128, 32, false, false, false, matmul2d_descriptor::mode::multiply_accumulate);
+    matmul2d<desc_qk128, execution_simdgroups<4>> op_qk128;
+    matmul2d<desc_pv128, execution_simdgroups<4>> op_pv128;
     matmul2d<desc_qk64, execution_simdgroups<4>> op_qk64;
     matmul2d<desc_pv64, execution_simdgroups<4>> op_pv64;
     matmul2d<desc_qk32, execution_simdgroups<4>> op_qk32;
     matmul2d<desc_pv32, execution_simdgroups<4>> op_pv32;
 
-    auto running = op_pv64.template get_destination_cooperative_tensor<decltype(tP64), decltype(tVc), float>();
+    auto running = op_pv128.template get_destination_cooperative_tensor<decltype(tP128), decltype(tVc), float>();
     for (ushort e = 0; e < running.get_capacity(); ++e) {
         if (running.is_valid_element(e)) running[e] = 0.0f;
     }
@@ -285,6 +302,115 @@ kernel void mtl_nax_attn_prefill_32x64(
     while (t0 < t_end) {
         int rem = t_end - t0;
         int slot0 = p.is_swa ? (t0 % p.max_ctx) : t0;
+        bool direct128 = (!p.is_q8kv) && (rem >= 128) && (!p.is_swa || slot0 + 128 <= p.max_ctx);
+        if (direct128) {
+            auto acc_s = op_qk128.template get_destination_cooperative_tensor<decltype(tQ), decltype(tKc), float>();
+            auto sKc = tKc.slice(0, slot0);
+            op_qk128.run(tQ, sKc, acc_s);
+            acc_s.store(tS128);
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+
+            half p_reg0[8], p_reg1[8], p_reg2[8], p_reg3[8];
+            bool local_rescale = false;
+            int c0 = int(lane);
+            int c1 = c0 + 32;
+            int c2 = c0 + 64;
+            int c3 = c0 + 96;
+            bool no_rel = (p0 - (t0 + 127) >= p.rel_extent);
+            bool full_valid = (nt == 32 && t0 + 127 <= p0 && (!p.is_swa || (p_last - t0) < p.swa_window));
+            if (full_valid && no_rel) {
+                for (int r = 0; r < 8; ++r) {
+                    int row = rbase + r;
+                    float sk = sm_sk[row];
+                    float sc0 = sm_sc.s128[row * 128 + c0] - sk;
+                    float sc1 = sm_sc.s128[row * 128 + c1] - sk;
+                    float sc2 = sm_sc.s128[row * 128 + c2] - sk;
+                    float sc3 = sm_sc.s128[row * 128 + c3] - sk;
+                    float mt = simd_max(fmax(fmax(sc0, sc1), fmax(sc2, sc3)));
+                    float m_old = sm_m[row];
+                    float m_new = fmax(m_old, mt);
+                    float eo = (m_new > m_old) ? exp2(m_old - m_new) : 1.0f;
+                    if (eo != 1.0f) local_rescale = true;
+                    float pv0 = exp2(sc0 - m_new);
+                    float pv1 = exp2(sc1 - m_new);
+                    float pv2 = exp2(sc2 - m_new);
+                    float pv3 = exp2(sc3 - m_new);
+                    float lsum = simd_sum((pv0 + pv1) + (pv2 + pv3));
+                    p_reg0[r] = half(pv0);
+                    p_reg1[r] = half(pv1);
+                    p_reg2[r] = half(pv2);
+                    p_reg3[r] = half(pv3);
+                    if (lane == 0u) {
+                        sm_eo[row] = eo;
+                        sm_m[row] = m_new;
+                        sm_l[row] = sm_l[row] * eo + lsum;
+                    }
+                }
+            } else {
+                for (int r = 0; r < 8; ++r) {
+                    int row = rbase + r;
+                    int q_pos = p0 + row;
+                    float sk = sm_sk[row];
+                    const threadgroup half4* rh = reinterpret_cast<const threadgroup half4*>(sm_r + row * 16);
+                    float scv[4] = {-1e30f, -1e30f, -1e30f, -1e30f};
+                    bool vv[4];
+                    #pragma unroll
+                    for (int k = 0; k < 4; ++k) {
+                        int cc = c0 + k * 32;
+                        int dd = q_pos - (t0 + cc);
+                        bool ok = (row < nt && dd >= 0 && (!p.is_swa || dd < p.swa_window));
+                        vv[k] = ok;
+                        if (ok) {
+                            float rb = 0.0f;
+                            if (!no_rel && dd < p.rel_extent && p.d_rel == 16) {
+                                const device float4* rb4 = reinterpret_cast<const device float4*>(rel_bias + ulong(dd) * 16ul);
+                                rb = dot(float4(rh[0]), rb4[0]) + dot(float4(rh[1]), rb4[1]) + dot(float4(rh[2]), rb4[2]) + dot(float4(rh[3]), rb4[3]);
+                            }
+                            scv[k] = sm_sc.s128[row * 128 + cc] + rb - sk;
+                        }
+                    }
+                    float mt = simd_max(fmax(fmax(scv[0], scv[1]), fmax(scv[2], scv[3])));
+                    float m_old = sm_m[row];
+                    float m_new = fmax(m_old, mt);
+                    float eo = (m_new > m_old) ? exp2(m_old - m_new) : 1.0f;
+                    if (eo != 1.0f) local_rescale = true;
+                    float pv0 = vv[0] ? exp2(scv[0] - m_new) : 0.0f;
+                    float pv1 = vv[1] ? exp2(scv[1] - m_new) : 0.0f;
+                    float pv2 = vv[2] ? exp2(scv[2] - m_new) : 0.0f;
+                    float pv3 = vv[3] ? exp2(scv[3] - m_new) : 0.0f;
+                    float lsum = simd_sum((pv0 + pv1) + (pv2 + pv3));
+                    p_reg0[r] = half(pv0);
+                    p_reg1[r] = half(pv1);
+                    p_reg2[r] = half(pv2);
+                    p_reg3[r] = half(pv3);
+                    if (lane == 0u) {
+                        sm_eo[row] = eo;
+                        sm_m[row] = m_new;
+                        sm_l[row] = sm_l[row] * eo + lsum;
+                    }
+                }
+            }
+            if (lane == 0u) sm_any[sg] = local_rescale ? 1 : 0;
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            for (int r = 0; r < 8; ++r) {
+                sm_sc.p128[(rbase + r) * 128 + c0] = p_reg0[r];
+                sm_sc.p128[(rbase + r) * 128 + c1] = p_reg1[r];
+                sm_sc.p128[(rbase + r) * 128 + c2] = p_reg2[r];
+                sm_sc.p128[(rbase + r) * 128 + c3] = p_reg3[r];
+            }
+            if ((sm_any[0] | sm_any[1] | sm_any[2] | sm_any[3]) != 0) {
+                for (ushort e = 0; e < running.get_capacity(); ++e) {
+                    if (!running.is_valid_element(e)) continue;
+                    running[e] *= sm_eo[int(running.get_multidimensional_index(e)[1])];
+                }
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            auto sVc = tVc.slice(0, slot0);
+            op_pv128.run(tP128, sVc, running);
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            t0 += 128;
+            continue;
+        }
         bool direct64 = (!p.is_q8kv) && (rem >= 64) && (!p.is_swa || slot0 + 64 <= p.max_ctx);
         if (direct64) {
             auto acc_s = op_qk64.template get_destination_cooperative_tensor<decltype(tQ), decltype(tKc), float>();
@@ -303,8 +429,8 @@ kernel void mtl_nax_attn_prefill_32x64(
                 for (int r = 0; r < 8; ++r) {
                     int row = rbase + r;
                     float sk = sm_sk[row];
-                    float sc0 = sm_sp.s[row * 64 + c0] - sk;
-                    float sc1 = sm_sp.s[row * 64 + c1] - sk;
+                    float sc0 = sm_sc.s128[row * 64 + c0] - sk;
+                    float sc1 = sm_sc.s128[row * 64 + c1] - sk;
                     float mt = simd_max(fmax(sc0, sc1));
                     float m_old = sm_m[row];
                     float m_new = fmax(m_old, mt);
@@ -339,7 +465,7 @@ kernel void mtl_nax_attn_prefill_32x64(
                             const threadgroup half4* rh = reinterpret_cast<const threadgroup half4*>(sm_r + row * 16);
                             rb0 = dot(float4(rh[0]), rb4[0]) + dot(float4(rh[1]), rb4[1]) + dot(float4(rh[2]), rb4[2]) + dot(float4(rh[3]), rb4[3]);
                         }
-                        sc0 = sm_sp.s[row * 64 + c0] + rb0 - sk;
+                        sc0 = sm_sc.s128[row * 64 + c0] + rb0 - sk;
                     }
                     if (v1) {
                         float rb1 = 0.0f;
@@ -348,7 +474,7 @@ kernel void mtl_nax_attn_prefill_32x64(
                             const threadgroup half4* rh = reinterpret_cast<const threadgroup half4*>(sm_r + row * 16);
                             rb1 = dot(float4(rh[0]), rb4[0]) + dot(float4(rh[1]), rb4[1]) + dot(float4(rh[2]), rb4[2]) + dot(float4(rh[3]), rb4[3]);
                         }
-                        sc1 = sm_sp.s[row * 64 + c1] + rb1 - sk;
+                        sc1 = sm_sc.s128[row * 64 + c1] + rb1 - sk;
                     }
                     float mt = simd_max(fmax(sc0, sc1));
                     float m_old = sm_m[row];
@@ -370,8 +496,8 @@ kernel void mtl_nax_attn_prefill_32x64(
             if (lane == 0u) sm_any[sg] = local_rescale ? 1 : 0;
             threadgroup_barrier(mem_flags::mem_threadgroup);
             for (int r = 0; r < 8; ++r) {
-                sm_sp.p[(rbase + r) * 64 + c0] = p_reg0[r];
-                sm_sp.p[(rbase + r) * 64 + c1] = p_reg1[r];
+                sm_sc.p128[(rbase + r) * 64 + c0] = p_reg0[r];
+                sm_sc.p128[(rbase + r) * 64 + c1] = p_reg1[r];
             }
             if ((sm_any[0] | sm_any[1] | sm_any[2] | sm_any[3]) != 0) {
                 for (ushort e = 0; e < running.get_capacity(); ++e) {
@@ -398,7 +524,7 @@ kernel void mtl_nax_attn_prefill_32x64(
                 for (int idx4 = int(tid); idx4 < 32 * 32; idx4 += 128) {
                     int kr = idx4 >> 5;
                     int c4 = idx4 & 31;
-                    threadgroup half4* dk = reinterpret_cast<threadgroup half4*>(kv_tg + kr * 128 + c4 * 4);
+                    threadgroup half4* dk = reinterpret_cast<threadgroup half4*>(sm_sc.fb.kv + kr * 128 + c4 * 4);
                     if (kr < n_tile) {
                         int tk = t0 + kr;
                         int sl = p.is_swa ? (tk % p.max_ctx) : tk;
@@ -411,7 +537,7 @@ kernel void mtl_nax_attn_prefill_32x64(
                 for (int idx4 = int(tid); idx4 < 32 * 32; idx4 += 128) {
                     int kr = idx4 >> 5;
                     int c4 = idx4 & 31;
-                    threadgroup half4* dk = reinterpret_cast<threadgroup half4*>(kv_tg + kr * 128 + c4 * 4);
+                    threadgroup half4* dk = reinterpret_cast<threadgroup half4*>(sm_sc.fb.kv + kr * 128 + c4 * 4);
                     if (kr < n_tile) {
                         int tk = t0 + kr;
                         int sl = p.is_swa ? (tk % p.max_ctx) : tk;
@@ -444,7 +570,7 @@ kernel void mtl_nax_attn_prefill_32x64(
                     const threadgroup half4* rh = reinterpret_cast<const threadgroup half4*>(sm_r + row * 16);
                     rb = dot(float4(rh[0]), rb4[0]) + dot(float4(rh[1]), rb4[1]) + dot(float4(rh[2]), rb4[2]) + dot(float4(rh[3]), rb4[3]);
                 }
-                sc = sm_sp.s[row * 32 + int(lane)] + rb - sm_sk[row];
+                sc = sm_sc.fb.sp.s32[row * 32 + int(lane)] + rb - sm_sk[row];
             }
             float mt = simd_max(sc);
             float m_old = sm_m[row];
@@ -462,7 +588,7 @@ kernel void mtl_nax_attn_prefill_32x64(
         }
         if (lane == 0u) sm_any[sg] = local_rescale ? 1 : 0;
         threadgroup_barrier(mem_flags::mem_threadgroup);
-        for (int r = 0; r < 8; ++r) sm_sp.p[(rbase + r) * 32 + int(lane)] = p_reg[r];
+        for (int r = 0; r < 8; ++r) sm_sc.fb.sp.p32[(rbase + r) * 32 + int(lane)] = p_reg[r];
         if ((sm_any[0] | sm_any[1] | sm_any[2] | sm_any[3]) != 0) {
             for (ushort e = 0; e < running.get_capacity(); ++e) {
                 if (!running.is_valid_element(e)) continue;
@@ -474,7 +600,7 @@ kernel void mtl_nax_attn_prefill_32x64(
                 for (int idx4 = int(tid); idx4 < 32 * 32; idx4 += 128) {
                     int kr = idx4 >> 5;
                     int c4 = idx4 & 31;
-                    threadgroup half4* dv = reinterpret_cast<threadgroup half4*>(kv_tg + kr * 128 + c4 * 4);
+                    threadgroup half4* dv = reinterpret_cast<threadgroup half4*>(sm_sc.fb.kv + kr * 128 + c4 * 4);
                     if (kr < n_tile) {
                         int tk = t0 + kr;
                         int sl = p.is_swa ? (tk % p.max_ctx) : tk;
@@ -487,7 +613,7 @@ kernel void mtl_nax_attn_prefill_32x64(
                 for (int idx4 = int(tid); idx4 < 32 * 32; idx4 += 128) {
                     int kr = idx4 >> 5;
                     int c4 = idx4 & 31;
-                    threadgroup half4* dv = reinterpret_cast<threadgroup half4*>(kv_tg + kr * 128 + c4 * 4);
+                    threadgroup half4* dv = reinterpret_cast<threadgroup half4*>(sm_sc.fb.kv + kr * 128 + c4 * 4);
                     if (kr < n_tile) {
                         int tk = t0 + kr;
                         int sl = p.is_swa ? (tk % p.max_ctx) : tk;
@@ -651,83 +777,6 @@ kernel void mtl_nax_vit_attn_f16_32x64(
         if (gt < p.seq_len && d < 64) {
             float inv_l = (sm_l[r] > 0.0f) ? (1.0f / sm_l[r]) : 0.0f;
             O[ulong(gt) * ulong(dim) + ulong(h) * 64ul + ulong(d)] = float(acc_o[e]) * inv_l;
-        }
-    }
-}
-
-struct NaxVisGemmParams { int N; int K; int B; int has_bias; int B_pad; };
-
-kernel void mtl_nax_f32_to_f16_pad(
-    const device float* src [[buffer(0)]],
-    device half* dst [[buffer(1)]],
-    constant NaxVisGemmParams& p [[buffer(2)]],
-    uint2 tgid [[threadgroup_position_in_grid]],
-    uint tid [[thread_index_in_threadgroup]])
-{
-    int m = int(tgid.y);
-    int c4 = int(tgid.x) * 256 + int(tid);
-    int k4 = p.K >> 2;
-    if (m >= p.B_pad || c4 >= k4) return;
-    device half4* d4 = reinterpret_cast<device half4*>(dst + ulong(m) * ulong(p.K));
-    if (m < p.B) {
-        const device float4* s4 = reinterpret_cast<const device float4*>(src + ulong(m) * ulong(p.K));
-        d4[c4] = half4(s4[c4]);
-    } else {
-        d4[c4] = half4(0.0h);
-    }
-}
-
-kernel void mtl_nax_gemm_f16_bias_128x64(
-    device half* W [[buffer(0)]],
-    const device float* bias [[buffer(1)]],
-    device half* Xh [[buffer(2)]],
-    device float* Y [[buffer(3)]],
-    constant NaxVisGemmParams& p [[buffer(4)]],
-    uint2 tgid [[threadgroup_position_in_grid]])
-{
-    uint gx = uint((p.N + 63) >> 6);
-    uint gy = uint((p.B + 127) >> 7);
-    uint at = tgid.y * 16u + tgid.x;
-    if (at >= gx * gy) return;
-    uint2 tile = nax_f16_walk16(at, gx, gy);
-    int n0 = int(tile.x) * 64;
-    int m0 = int(tile.y) * 128;
-    if (m0 >= p.B || n0 >= p.N) return;
-
-    tensor<device half, dextents<int, 2>, tensor_inline> tA(Xh, dextents<int, 2>(p.K, p.B_pad));
-    tensor<device half, dextents<int, 2>, tensor_inline> tB(W, dextents<int, 2>(p.K, p.N));
-    constexpr auto desc = matmul2d_descriptor(128, 64, 64, false, true, false, matmul2d_descriptor::mode::multiply_accumulate);
-    matmul2d<desc, execution_simdgroups<4>> op;
-    auto acc = op.template get_destination_cooperative_tensor<decltype(tA), decltype(tB), float>();
-    for (ushort e = 0; e < acc.get_capacity(); ++e) acc[e] = 0.0f;
-    for (int k0 = 0; k0 < p.K; k0 += 64) {
-        auto sA = tA.slice(k0, m0);
-        auto sB = tB.slice(k0, n0);
-        op.run(sA, sB, acc);
-    }
-    if (p.has_bias) {
-        for (ushort e = 0; e < acc.get_capacity(); ++e) {
-            if (!acc.is_valid_element(e)) continue;
-            auto idx = acc.get_multidimensional_index(e);
-            int gn = n0 + int(idx[0]);
-            int gm = m0 + int(idx[1]);
-            if (gm < p.B && gn < p.N) {
-                Y[ulong(gm) * ulong(p.N) + ulong(gn)] = float(acc[e]) + bias[gn];
-            }
-        }
-    } else if (m0 + 128 <= p.B && n0 + 64 <= p.N) {
-        tensor<device float, dextents<int, 2>, tensor_inline> tC(Y, dextents<int, 2>(p.N, p.B));
-        auto sC = tC.slice(n0, m0);
-        acc.store(sC);
-    } else {
-        for (ushort e = 0; e < acc.get_capacity(); ++e) {
-            if (!acc.is_valid_element(e)) continue;
-            auto idx = acc.get_multidimensional_index(e);
-            int gn = n0 + int(idx[0]);
-            int gm = m0 + int(idx[1]);
-            if (gm < p.B && gn < p.N) {
-                Y[ulong(gm) * ulong(p.N) + ulong(gn)] = float(acc[e]);
-            }
         }
     }
 }
@@ -1427,6 +1476,12 @@ kernel void mtl_nax_attn_tree_direct_h16_16x64(
             if (no_rel && all_in_swa) {
                 for (int r = 0; r < 8; ++r) {
                     int row = rbase + r;
+                    if (row >= p.B) {
+                        p_reg0[r] = half(0.0h);
+                        p_reg1[r] = half(0.0h);
+                        if (lane == 0u) sm_eo[row] = 1.0f;
+                        continue;
+                    }
                     float sk = sm_sk[row];
                     float sc0 = sm_sp.s[row * 64 + c0] * q_scale - sk;
                     float sc1 = sm_sp.s[row * 64 + c1] * q_scale - sk;
@@ -1449,6 +1504,12 @@ kernel void mtl_nax_attn_tree_direct_h16_16x64(
             } else {
                 for (int r = 0; r < 8; ++r) {
                     int row = rbase + r;
+                    if (row >= p.B) {
+                        p_reg0[r] = half(0.0h);
+                        p_reg1[r] = half(0.0h);
+                        if (lane == 0u) sm_eo[row] = 1.0f;
+                        continue;
+                    }
                     int q_pos = pos0 + sm_dep[row];
                     int d0 = q_pos - (t_base + c0);
                     int d1 = q_pos - (t_base + c1);
@@ -1550,6 +1611,11 @@ kernel void mtl_nax_attn_tree_direct_h16_16x64(
         bool local_rescale = false;
         for (int r = 0; r < 8; ++r) {
             int row = rbase + r;
+            if (row >= p.B) {
+                p_reg[r] = half(0.0h);
+                if (lane == 0u) sm_eo[row] = 1.0f;
+                continue;
+            }
             bool valid = (int(lane) < n_tile);
             int dist = pos0 + sm_dep[row] - (t_base + int(lane));
             if (!all_in_swa && valid && dist >= p.swa_window) valid = false;
@@ -1633,6 +1699,11 @@ kernel void mtl_nax_attn_tree_direct_h16_16x64(
     uint bit = (int(lane) < p.B) ? (1u << uint(lane)) : 0u;
     for (int r = 0; r < 8; ++r) {
         int row = rbase + r;
+        if (row >= p.B) {
+            p_reg[r] = half(0.0h);
+            if (lane == 0u) sm_eo[row] = 1.0f;
+            continue;
+        }
         bool valid = (int(lane) < p.B) && ((sm_anc[row] & bit) != 0u);
         float sc = -1e30f;
         if (valid) {

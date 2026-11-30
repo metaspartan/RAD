@@ -549,18 +549,26 @@ kernel void mtl_moe_gu_prefill_m32(
     simdgroup_float8x8 cu00(0.0f), cu01(0.0f), cu10(0.0f), cu11(0.0f);
 
     for (int b0k = 0; b0k < nblk_k; b0k += 2) {
+        {
+            int gm = int(tid >> 2);
+            int bk = int((tid >> 1) & 1u);
+            int h2 = int(tid & 1u);
+            int b = b0k + bk;
+            threadgroup half4* da = reinterpret_cast<threadgroup half4*>(&smA[gm][bk * 32 + h2 * 16]);
+            if (gm < nt && b < nblk_k) {
+                const device q8_1_blk& xb = xq[ulong(sm_tids[gm]) * ulong(nblk_k) + ulong(b)];
+                half hd = half(xb.d);
+                #pragma unroll
+                for (int j = 0; j < 4; ++j) da[j] = half4(xb.q[h2 * 4 + j]) * hd;
+            } else {
+                #pragma unroll
+                for (int j = 0; j < 4; ++j) da[j] = half4(0.0h);
+            }
+        }
         if (tid < 64u) {
             int gm = int(tid >> 1);
             int bk = int(tid & 1u);
             int b = b0k + bk;
-            threadgroup half4* da = reinterpret_cast<threadgroup half4*>(&smA[gm][bk * 32]);
-            if (gm < nt && b < nblk_k) {
-                q8_1_blk xb = xq[ulong(sm_tids[gm]) * ulong(nblk_k) + ulong(b)];
-                half hd = half(xb.d);
-                for (int j = 0; j < 8; ++j) da[j] = half4(xb.q[j]) * hd;
-            } else {
-                for (int j = 0; j < 8; ++j) da[j] = half4(0.0h);
-            }
             int gn = row_base + gm;
             threadgroup half4* dst = reinterpret_cast<threadgroup half4*>(&smBg[gm][bk * 32]);
             if (gn < p.n_ff && b < nblk_k) {

@@ -2,6 +2,9 @@
 #import "rad_ane.h"
 #include <stdint.h>
 #include <stddef.h>
+#include <stdlib.h>
+#include <string.h>
+#include <unordered_map>
 
 struct GatherFeatsParams { int start_tok; int max_batch; int n_embd; int n_tok; };
 struct DsparkFuseParams { int n_embd; int use_softmax; };
@@ -434,8 +437,20 @@ int rad_dspark_add_bias_multi(hipStream_t s, const float* hidden, const float* d
 
 static void* g_vis_xh = nullptr;
 static size_t g_vis_xh_cap = 0;
+static const void* g_vis_xh_tag = nullptr;
+static int g_vis_xh_k = 0;
+static int g_vis_xh_b = 0;
+static void* g_vis_xi8 = nullptr;
+static size_t g_vis_xi8_cap = 0;
+static void* g_vis_sx = nullptr;
+static size_t g_vis_sx_cap = 0;
+static const void* g_vis_xi8_tag = nullptr;
+static int g_vis_xi8_k = 0;
+static int g_vis_xi8_b = 0;
 static void* g_vis_qkv_h = nullptr;
 static size_t g_vis_qkv_h_cap = 0;
+struct VisWI8Entry { void* wi8; void* sw; };
+static std::unordered_map<const void*, VisWI8Entry> g_vis_wi8_cache;
 static void* grow_vis_buf(void*& ptr, size_t& cap, size_t need) {
     if (need > cap) {
         if (ptr) hipFree(ptr);
@@ -445,9 +460,52 @@ static void* grow_vis_buf(void*& ptr, size_t& cap, size_t need) {
     }
     return ptr;
 }
+static inline void inv_vis_x(const void* dst) {
+    if (g_vis_xh_tag == dst) g_vis_xh_tag = nullptr;
+    if (g_vis_xi8_tag == dst) g_vis_xi8_tag = nullptr;
+}
+static VisWI8Entry get_cached_vis_wi8(hipStream_t s, const uint16_t* w, int n, int k) {
+    auto it = g_vis_wi8_cache.find(w);
+    if (it != g_vis_wi8_cache.end()) return it->second;
+    int n_pad = (n + 127) & ~127;
+    void* wi8 = nullptr;
+    void* sw = nullptr;
+    hipMalloc(&wi8, (size_t)n_pad * (size_t)k);
+    hipMalloc(&sw, (size_t)n_pad * 4u);
+    struct NaxVisGemmParams { int N; int K; int B; int has_bias; int B_pad; };
+    NaxVisGemmParams np{n, k, n, 0, n_pad};
+    const void* bufs[3] = {w, wi8, sw};
+    rad_mtl_dispatch(s, "mtl_nax_f16_to_i8_row_vis", (uint32_t)n_pad, 1, 1, 256, 1, 1, bufs, 3, &np, sizeof(np));
+    VisWI8Entry ent{wi8, sw};
+    g_vis_wi8_cache[w] = ent;
+    return ent;
+}
 
 int rad_gemm_f16_bias(hipStream_t s, const uint16_t* w, const float* bias, const float* x, float* y, int n, int k, int b) {
+    inv_vis_x(y);
     if (rad_ane_gemm_f16_bias(s, w, bias, x, y, n, k, b)) {
+        return 0;
+    }
+    static int use_vit_i8 = (getenv("RAD_VIT_I8") != nullptr && strcmp(getenv("RAD_VIT_I8"), "0") == 0) ? 0 : 1;
+    if (use_vit_i8 && b >= 256 && rad_mtl_has_nax() && (k & 63) == 0 && (n & 127) == 0) {
+        int b_pad = (b + 127) & ~127;
+        void* xi8 = grow_vis_buf(g_vis_xi8, g_vis_xi8_cap, (size_t)b_pad * (size_t)k);
+        void* sx = grow_vis_buf(g_vis_sx, g_vis_sx_cap, (size_t)b_pad * 4u);
+        struct NaxVisGemmParams { int N; int K; int B; int has_bias; int B_pad; };
+        NaxVisGemmParams np{n, k, b, bias != nullptr ? 1 : 0, b_pad};
+        if (g_vis_xi8_tag != x || g_vis_xi8_k != k || g_vis_xi8_b != b) {
+            const void* qbufs[3] = {x, xi8, sx};
+            rad_mtl_dispatch(s, "mtl_nax_f32_to_i8_pad_vis", (uint32_t)b_pad, 1, 1, 256, 1, 1, qbufs, 3, &np, sizeof(np));
+            g_vis_xi8_tag = x;
+            g_vis_xi8_k = k;
+            g_vis_xi8_b = b;
+        }
+        VisWI8Entry we = get_cached_vis_wi8(s, w, n, k);
+        const void* gbufs[6] = {we.wi8, bias ? bias : (const float*)sx, xi8, y, we.sw, sx};
+        uint32_t gx = cdiv(n, 128);
+        uint32_t gy = cdiv(b, 128);
+        uint32_t tot_tiles = gx * gy;
+        rad_mtl_dispatch(s, "mtl_nax_gemm_i8_bias_128x128_8sg", 16, cdiv((int)tot_tiles, 16), 1, 256, 1, 1, gbufs, 6, &np, sizeof(np));
         return 0;
     }
     if (b >= 128 && rad_mtl_has_nax() && (k & 63) == 0 && (n & 63) == 0) {
@@ -455,13 +513,25 @@ int rad_gemm_f16_bias(hipStream_t s, const uint16_t* w, const float* bias, const
         void* xh = grow_vis_buf(g_vis_xh, g_vis_xh_cap, (size_t)b_pad * (size_t)k * 2u);
         struct NaxVisGemmParams { int N; int K; int B; int has_bias; int B_pad; };
         NaxVisGemmParams np{n, k, b, bias != nullptr ? 1 : 0, b_pad};
-        const void* cbufs[2] = {x, xh};
-        rad_mtl_dispatch(s, "mtl_nax_f32_to_f16_pad", cdiv(k >> 2, 256), (uint32_t)b_pad, 1, 256, 1, 1, cbufs, 2, &np, sizeof(np));
+        if (g_vis_xh_tag != x || g_vis_xh_k != k || g_vis_xh_b != b) {
+            const void* cbufs[2] = {x, xh};
+            rad_mtl_dispatch(s, "mtl_nax_f32_to_f16_pad", cdiv(k >> 2, 256), (uint32_t)b_pad, 1, 256, 1, 1, cbufs, 2, &np, sizeof(np));
+            g_vis_xh_tag = x;
+            g_vis_xh_k = k;
+            g_vis_xh_b = b;
+        }
         const void* gbufs[4] = {w, bias, xh, y};
-        uint32_t gx = cdiv(n, 64);
-        uint32_t gy = cdiv(b, 128);
-        uint32_t tot_tiles = gx * gy;
-        rad_mtl_dispatch(s, "mtl_nax_gemm_f16_bias_128x64", 16, cdiv((int)tot_tiles, 16), 1, 128, 1, 1, gbufs, 4, &np, sizeof(np));
+        if ((n & 127) == 0 && b >= 256) {
+            uint32_t gx = cdiv(n, 128);
+            uint32_t gy = cdiv(b, 128);
+            uint32_t tot_tiles = gx * gy;
+            rad_mtl_dispatch(s, "mtl_nax_gemm_f16_bias_128x128_8sg", 16, cdiv((int)tot_tiles, 16), 1, 256, 1, 1, gbufs, 4, &np, sizeof(np));
+        } else {
+            uint32_t gx = cdiv(n, 64);
+            uint32_t gy = cdiv(b, 128);
+            uint32_t tot_tiles = gx * gy;
+            rad_mtl_dispatch(s, "mtl_nax_gemm_f16_bias_128x64", 16, cdiv((int)tot_tiles, 16), 1, 128, 1, 1, gbufs, 4, &np, sizeof(np));
+        }
         return 0;
     }
     const void* bufs[4] = {w, bias, x, y};
@@ -475,6 +545,7 @@ int rad_gemm_f16_bias(hipStream_t s, const uint16_t* w, const float* bias, const
 }
 
 int rad_layernorm_f32(hipStream_t s, const float* x, const float* w, const float* b, float* y, int n, int rows, float eps) {
+    inv_vis_x(y);
     const void* bufs[4] = {x, w, b, y};
     VisLnParams p{n, rows, b != nullptr ? 1 : 0, eps};
     rad_mtl_dispatch(s, "mtl_layernorm_f32", (uint32_t)rows, 1, 1, 256, 1, 1, bufs, 4, &p, sizeof(p));
@@ -482,6 +553,7 @@ int rad_layernorm_f32(hipStream_t s, const float* x, const float* w, const float
 }
 
 int rad_gelu_f32(hipStream_t s, float* x, size_t n) {
+    inv_vis_x(x);
     const void* bufs[1] = {x};
     VisGeluParams p{(uint64_t)n};
     uint64_t n4 = (n + 3u) >> 2;
@@ -490,6 +562,7 @@ int rad_gelu_f32(hipStream_t s, float* x, size_t n) {
 }
 
 int rad_ls_res_add_f32(hipStream_t s, float* x, const float* delta, const float* ls_w, int n, int rows) {
+    inv_vis_x(x);
     const void* bufs[3] = {x, delta, ls_w};
     VisLsParams p{n, rows};
     rad_mtl_dispatch(s, "mtl_ls_res_add_f32", cdiv(n >> 2, 256), (uint32_t)rows, 1, 256, 1, 1, bufs, 3, &p, sizeof(p));
@@ -497,6 +570,7 @@ int rad_ls_res_add_f32(hipStream_t s, float* x, const float* delta, const float*
 }
 
 int rad_vit_attn_f32(hipStream_t s, const float* q, const float* k, const float* v, float* o, int seq_len, int n_head, int dh) {
+    inv_vis_x(o);
     if (dh == 64 && seq_len >= 32) {
         int seq_pad = (seq_len + 63) & ~63;
         size_t one_bytes = (size_t)n_head * (size_t)seq_pad * 64u * 2u;
@@ -525,6 +599,7 @@ int rad_vit_attn_f32(hipStream_t s, const float* q, const float* k, const float*
 }
 
 int rad_vit_merge_2x2(hipStream_t s, const float* x, float* y, int grid_h, int grid_w, int c) {
+    inv_vis_x(y);
     const void* bufs[2] = {x, y};
     VisMergeParams p{grid_h, grid_w, c};
     int out_tokens = (grid_h / 2) * (grid_w / 2);

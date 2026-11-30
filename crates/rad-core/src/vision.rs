@@ -229,26 +229,40 @@ impl VisionEncoder {
             self.embed_cache.push(entry);
             return Ok(out);
         }
-        let img = image::load_from_memory(bytes)?
-            .resize_exact(self.image_size as u32, self.image_size as u32, FilterType::Triangle)
-            .to_rgb8();
+        let decoded = image::load_from_memory(bytes)?;
+        let img = if decoded.width() == self.image_size as u32 && decoded.height() == self.image_size as u32 {
+            decoded.to_rgb8()
+        } else {
+            decoded
+                .resize_exact(self.image_size as u32, self.image_size as u32, FilterType::Triangle)
+                .to_rgb8()
+        };
         let raw = img.as_raw();
         let ps = self.patch_size;
         let gs = self.grid_size;
         let patch_dim = 3 * ps * ps;
+        let mut lut = [[0.0f32; 256]; 3];
+        for c in 0..3 {
+            let inv = 1.0 / (255.0 * self.std[c]);
+            let off = -self.mean[c] / self.std[c];
+            for v in 0..256 {
+                lut[c][v] = (v as f32) * inv + off;
+            }
+        }
         let mut patches = vec![0.0f32; self.n_patches * patch_dim];
+        let isz = self.image_size;
         for py in 0..gs {
             for px in 0..gs {
                 let p_idx = py * gs + px;
                 let base = p_idx * patch_dim;
                 for c in 0..3 {
+                    let lc = &lut[c];
+                    let cbase = base + c * ps * ps;
                     for dy in 0..ps {
-                        let y = py * ps + dy;
+                        let yrow = (py * ps + dy) * isz + px * ps;
+                        let drow = cbase + dy * ps;
                         for dx in 0..ps {
-                            let x = px * ps + dx;
-                            let pix = raw[(y * self.image_size + x) * 3 + c] as f32 / 255.0;
-                            let norm = (pix - self.mean[c]) / self.std[c];
-                            patches[base + (c * ps + dy) * ps + dx] = norm;
+                            patches[drow + dx] = lc[raw[(yrow + dx) * 3 + c] as usize];
                         }
                     }
                 }

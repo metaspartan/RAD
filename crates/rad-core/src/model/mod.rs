@@ -324,7 +324,10 @@ struct Scratch {
     dspark_feats: DevBuf,
 }
 
-const MAX_BATCH: usize = 1664;
+#[cfg(target_os = "macos")]
+pub const MAX_BATCH: usize = 4096;
+#[cfg(not(target_os = "macos"))]
+pub const MAX_BATCH: usize = 1664;
 
 struct BatchScratch {
     d_toks: DevBuf,

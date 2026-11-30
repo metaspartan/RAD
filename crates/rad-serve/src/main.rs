@@ -161,7 +161,7 @@ pub(crate) fn parse_cli() -> anyhow::Result<CliOpts> {
     let mut prefill_chunk_size: usize = std::env::var("RAD_PREFILL_CHUNK_SIZE")
         .ok()
         .and_then(|s| s.parse().ok())
-        .unwrap_or(if cfg!(target_os = "macos") { 1664 } else { 512 });
+        .unwrap_or(if cfg!(target_os = "macos") { rad_core::model::MAX_BATCH } else { 512 });
     let mut kv_block_size: usize = std::env::var("RAD_KV_BLOCK_SIZE").ok().and_then(|s| s.parse().ok()).unwrap_or(16);
     let mut ctx: usize = std::env::var("RAD_CTX").ok().and_then(|s| s.parse().ok()).unwrap_or(8192);
     let mut max_seqs: usize = std::env::var("RAD_MAX_SEQS").ok().and_then(|s| s.parse().ok()).unwrap_or(32);

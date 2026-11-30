@@ -109,8 +109,8 @@
   <text x="52" y="618" font-family="system-ui, -apple-system, Segoe UI, Roboto, sans-serif" font-size="11" fill="#cbd5e1">Splash: 82.9 ms | oMLX: 282 ms</text>
   <rect x="339" y="548" width="282" height="80" rx="10" fill="#0f172a" stroke="#1e293b" stroke-width="1.5"/>
   <text x="355" y="572" font-family="system-ui, -apple-system, Segoe UI, Roboto, sans-serif" font-size="12" font-weight="600" fill="#94a3b8">Long 3K Cold TTFT (XL-v2)</text>
-  <text x="355" y="600" font-family="system-ui, -apple-system, Segoe UI, Roboto, sans-serif" font-size="24" font-weight="700" fill="#38bdf8">952.6 ms</text>
-  <text x="355" y="618" font-family="system-ui, -apple-system, Segoe UI, Roboto, sans-serif" font-size="11" fill="#cbd5e1">Splash: 1,053.6 ms (-101 ms)</text>
+  <text x="355" y="600" font-family="system-ui, -apple-system, Segoe UI, Roboto, sans-serif" font-size="24" font-weight="700" fill="#38bdf8">866.2 ms</text>
+  <text x="355" y="618" font-family="system-ui, -apple-system, Segoe UI, Roboto, sans-serif" font-size="11" fill="#cbd5e1">Splash: 1,053.6 ms (-187 ms, 1.22x)</text>
   <rect x="642" y="548" width="282" height="80" rx="10" fill="#0f172a" stroke="#1e293b" stroke-width="1.5"/>
   <text x="658" y="572" font-family="system-ui, -apple-system, Segoe UI, Roboto, sans-serif" font-size="12" font-weight="600" fill="#94a3b8">Warm Prefix-Cache TTFT</text>
   <text x="658" y="600" font-family="system-ui, -apple-system, Segoe UI, Roboto, sans-serif" font-size="24" font-weight="700" fill="#a78bfa">7.0 ms</text>

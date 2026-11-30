@@ -644,7 +644,6 @@ impl Flux3DiT {
             ops_ext::rad_flux_adaln_mod(s, img_ptr, self.buf_norm_out_mod.ptr as *const f32, self.buf_norm.ptr as *mut f32, dim as i32, img_len as i32, eps, 1);
         }
         self.proj_out.matmul(s, self.buf_norm.ptr as *const f32, self.buf_xq.ptr, d_out.ptr as *mut f32, img_len)?;
-        unsafe { rad_hip::hipStreamSynchronize(s) };
         let _ = upload_f32;
         Ok(())
     }

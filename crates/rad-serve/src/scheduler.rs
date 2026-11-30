@@ -87,7 +87,7 @@ pub(crate) fn prefill_with_drafter(
             let mut pos = common;
             let total = exp_toks.len();
             while pos < total {
-                let end = (pos + 1664).min(total);
+                let end = (pos + rad_core::model::MAX_BATCH).min(total);
                 let chunk_len = end - pos;
                 let mut patches: Vec<(usize, &[f32])> = Vec::new();
                 for &(sp_start, ii) in &img_spans {
@@ -133,7 +133,7 @@ pub(crate) fn prefill_with_drafter(
                 let mut last = 0i32;
                 let mut i = 0usize;
                 while i < rem.len() {
-                    let chunk = &rem[i..(i + 1664).min(rem.len())];
+                    let chunk = &rem[i..(i + rad_core::model::MAX_BATCH).min(rem.len())];
                     let pos0 = engine.seq_pos[seq];
                     last = engine.prefill_tokens_seq(seq, chunk)?;
                     let chunk_start = common + i;
@@ -453,7 +453,7 @@ pub(crate) fn run_scheduler(
             }
         }
 
-        let mut pf_budget = if active.is_empty() { 16384 } else if prefilling.len() > active.len() { 8192 } else { prefill_chunk_size.max(64).min(1664) };
+        let mut pf_budget = if active.is_empty() { 16384 } else if prefilling.len() > active.len() { 8192 } else { prefill_chunk_size.max(64).min(rad_core::model::MAX_BATCH) };
         let mut burst_ready: Vec<(PrefillSlot, i32, Option<grammar::JsonGrammarState>, grammar::SamplingParams)> = Vec::new();
         let mut pending_ckpts: Vec<(usize, i32, Option<(Vec<f32>, Vec<i32>)>)> = Vec::new();
         let mut pf_injected_any = false;
@@ -570,7 +570,7 @@ pub(crate) fn run_scheduler(
                 }
             }
             let Some(mut pf) = prefilling.pop_front() else { break; };
-            let end = (pf.offset + pf_budget.min(1664)).min(pf.job.prompt_ids.len());
+            let end = (pf.offset + pf_budget.min(rad_core::model::MAX_BATCH)).min(pf.job.prompt_ids.len());
             let chunk = &pf.job.prompt_ids[pf.offset..end];
             pf_budget = pf_budget.saturating_sub(chunk.len());
             let pos0 = engine.seq_pos[pf.seq];

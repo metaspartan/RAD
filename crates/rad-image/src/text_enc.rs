@@ -8,6 +8,7 @@ pub struct Flux3TextEncoder {
     pad_token_id: i32,
     pad_multiple: usize,
     out_layers: Vec<usize>,
+    cache: Vec<(String, Vec<f32>, usize)>,
 }
 
 impl Flux3TextEncoder {
@@ -32,10 +33,17 @@ impl Flux3TextEncoder {
             pad_token_id,
             pad_multiple,
             out_layers,
+            cache: Vec::new(),
         })
     }
 
     pub fn encode(&mut self, prompt: &str) -> Result<(Vec<f32>, usize)> {
+        if let Some(pos) = self.cache.iter().position(|(k, _, _)| k == prompt) {
+            let entry = self.cache.remove(pos);
+            let out = (entry.1.clone(), entry.2);
+            self.cache.push(entry);
+            return Ok(out);
+        }
         let formatted = format!(
             "<|im_start|>user\n{prompt}<|im_end|>\n<|im_start|>assistant\n"
         );
@@ -62,6 +70,10 @@ impl Flux3TextEncoder {
         let embeds = self
             .llm
             .encode_hidden_layers(&ids, &pos_ids, &attn_mask, &self.out_layers)?;
+        if self.cache.len() >= 16 {
+            self.cache.remove(0);
+        }
+        self.cache.push((prompt.to_string(), embeds.clone(), padded_len));
         Ok((embeds, padded_len))
     }
 }
