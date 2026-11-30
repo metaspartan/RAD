@@ -51,7 +51,7 @@ jobs:
           LD_LIBRARY_PATH="$PWD/kernels/rocm:/opt/rocm/lib" ./target/release/rad --help
 
   macos-metal-build:
-    runs-on: macos-15
+    runs-on: macos-latest
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
