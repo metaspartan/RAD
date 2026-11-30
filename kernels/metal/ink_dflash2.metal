@@ -1123,12 +1123,14 @@ kernel void mtl_dflash2_select_tree(
                 e_emit += fmin(1.0f, exp(node_lp[i] + float(node_dep[i]) * log_a));
                 int b_now = i + 1;
                 float cost = 0.0f;
-                if (b_now == 4) cost = 20.0f;
-                else if (b_now == 6) cost = 23.2f;
-                else if (b_now == 8) cost = 26.2f;
-                else if (b_now == 10) cost = 29.5f;
-                else if (b_now == 12) cost = 33.0f;
-                else if (b_now == 16) cost = 39.0f;
+                if (b_now == 4) cost = 16.5f;
+                else if (b_now == 5) cost = 17.3f;
+                else if (b_now == 6) cost = 18.2f;
+                else if (b_now == 7) cost = 19.1f;
+                else if (b_now == 8) cost = 20.0f;
+                else if (b_now == 10) cost = 22.0f;
+                else if (b_now == 12) cost = 24.0f;
+                else if (b_now == 16) cost = 27.5f;
                 if (cost > 0.0f) {
                     float rate = e_emit / cost;
                     if (rate > best_rate) {

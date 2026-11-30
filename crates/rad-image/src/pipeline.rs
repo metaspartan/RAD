@@ -149,8 +149,8 @@ impl Flux3Pipeline {
         let mut cond_ids_all: Vec<[f32; 4]> = Vec::new();
         for (idx, img_bytes) in req.reference_images.iter().enumerate() {
             let dyn_img = image::load_from_memory(img_bytes)?;
-            let rw = ((dyn_img.width() as usize).clamp(64, 1024) / 16) * 16;
-            let rh = ((dyn_img.height() as usize).clamp(64, 1024) / 16) * 16;
+            let rw = ((dyn_img.width() as usize).clamp(64, 4096) / 16) * 16;
+            let rh = ((dyn_img.height() as usize).clamp(64, 4096) / 16) * 16;
             let rgb = dyn_img
                 .resize_exact(rw as u32, rh as u32, image::imageops::FilterType::Lanczos3)
                 .to_rgb8();

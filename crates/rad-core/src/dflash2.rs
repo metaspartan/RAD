@@ -213,7 +213,11 @@ impl DFlash2Drafter {
             serde_json::json!({})
         };
         let df = &cfg_val["dflash_config"];
-        let q4_draft = std::env::var("RAD_DFLASH2_Q4").map(|v| v != "0").unwrap_or(true);
+        #[cfg(target_os = "macos")]
+        let default_q4 = unsafe { ops::rad_mtl_has_nax() == 0 };
+        #[cfg(not(target_os = "macos"))]
+        let default_q4 = true;
+        let q4_draft = std::env::var("RAD_DFLASH2_Q4").map(|v| v != "0").unwrap_or(default_q4);
         let n_layers = cfg_val["num_hidden_layers"].as_u64().unwrap_or(5) as usize;
         let n_embd = cfg_val["hidden_size"].as_u64().unwrap_or(2304) as usize;
         let n_head = cfg_val["num_attention_heads"].as_u64().unwrap_or(32) as usize;
@@ -605,6 +609,11 @@ impl DFlash2Drafter {
         let tot_b = (n_users * k_len) as i32;
         let gs = self.conv_group_size as i32;
 
+        #[cfg(target_os = "macos")]
+        let nax_bf16 = ops::rad_mtl_has_nax() != 0 && self.layers[0].wq.ty == WeightType::Bf16 && (tot_b == 4 || tot_b == 6 || tot_b == 8);
+        #[cfg(not(target_os = "macos"))]
+        let nax_bf16 = false;
+
         for l in &self.layers {
             if l.attn_conv_proj.ty != WeightType::Bf16 {
                 ops::ink_dflash2_rmsnorm_q8(s, self.x.ptr as *const f32, l.input_norm.ptr as *const f32, self.x_norm.ptr as *mut f32, self.xq.ptr, e, tot_b, self.eps);
@@ -612,11 +621,22 @@ impl DFlash2Drafter {
                 ops::ink_rmsnorm_batch(s, self.x.ptr as *const f32, l.input_norm.ptr as *const f32, self.x_norm.ptr as *mut f32, e, tot_b, self.eps);
             }
             self.gemm_w(s, &l.attn_conv_proj, self.x_norm.ptr as *const f32, self.xq.ptr, self.dyn_buf.ptr as *mut f32, dyn_dim, e, tot_b);
-            if l.wq.ty == WeightType::Q4_0 {
+            if l.wq.ty == WeightType::Q4_0 || nax_bf16 {
                 ops::ink_dflash2_conv_q8(s, self.x_norm.ptr as *const f32, self.dyn_buf.ptr as *const f32, l.attn_conv_base.ptr as *const f32, self.xq.ptr, e, ki, gs, 0, tot_b);
             } else {
                 ops::ink_dflash2_conv(s, self.x_norm.ptr as *const f32, self.dyn_buf.ptr as *const f32, l.attn_conv_base.ptr as *const f32, self.x_conv.ptr as *mut f32, e, ki, gs, 0, tot_b);
             }
+            #[cfg(target_os = "macos")]
+            if nax_bf16 {
+                ops::ink_dflash2_qkv_bf16(s, l.wq.buf.ptr as *const u16, l.wk.buf.ptr as *const u16, l.wv.buf.ptr as *const u16, self.xq.ptr, self.q.ptr as *mut f32, self.k.ptr as *mut f32, self.v.ptr as *mut f32, e, q_dim, kv_dim, tot_b);
+            } else if l.wq.ty == WeightType::Q4_0 && (tot_b == 4 || tot_b == 6 || tot_b == 8) {
+                ops::ink_dflash2_qkv_q4(s, l.wq.buf.ptr as *const u8, l.wk.buf.ptr as *const u8, l.wv.buf.ptr as *const u8, self.xq.ptr, self.q.ptr as *mut f32, self.k.ptr as *mut f32, self.v.ptr as *mut f32, e, q_dim, kv_dim, tot_b);
+            } else {
+                self.gemm_w(s, &l.wq, self.x_conv.ptr as *const f32, self.xq.ptr, self.q.ptr as *mut f32, q_dim, e, tot_b);
+                self.gemm_w(s, &l.wk, self.x_conv.ptr as *const f32, self.xq.ptr, self.k.ptr as *mut f32, kv_dim, e, tot_b);
+                self.gemm_w(s, &l.wv, self.x_conv.ptr as *const f32, self.xq.ptr, self.v.ptr as *mut f32, kv_dim, e, tot_b);
+            }
+            #[cfg(not(target_os = "macos"))]
             if l.wq.ty == WeightType::Q4_0 && (tot_b == 4 || tot_b == 6 || tot_b == 8) {
                 ops::ink_dflash2_qkv_q4(s, l.wq.buf.ptr as *const u8, l.wk.buf.ptr as *const u8, l.wv.buf.ptr as *const u8, self.xq.ptr, self.q.ptr as *mut f32, self.k.ptr as *mut f32, self.v.ptr as *mut f32, e, q_dim, kv_dim, tot_b);
             } else {
@@ -640,7 +660,7 @@ impl DFlash2Drafter {
                     self.freq_base,
                 );
                 let kv_off = seq * self.n_head_kv * l.max_ctx * self.dh;
-                if l.wo.ty == WeightType::Q4_0 && self.dh == 128 && k_len <= 8 && self.n_head == 4 * self.n_head_kv && self.n_head <= 32 {
+                if (l.wo.ty == WeightType::Q4_0 || nax_bf16) && self.dh == 128 && k_len <= 8 && self.n_head == 4 * self.n_head_kv && self.n_head <= 32 {
                     ops::ink_dspark_attn_wmma_q8(
                         s,
                         self.q.ptr as *const f32,
@@ -737,6 +757,16 @@ impl DFlash2Drafter {
                 }
             }
 
+            #[cfg(target_os = "macos")]
+            if nax_bf16 && n_users == 1 {
+                ops::ink_dflash2_proj_conv_add_bf16(s, l.wo.buf.ptr as *const u16, self.xq.ptr, self.dyn_buf.ptr as *const f32, l.attn_conv_base.ptr as *const f32, self.x.ptr as *mut f32, e, q_dim, gs, 1, tot_b);
+            } else if l.wo.ty == WeightType::Q4_0 && n_users == 1 && (tot_b == 4 || tot_b == 6 || tot_b == 8) {
+                ops::ink_dflash2_proj_conv_add_q4(s, l.wo.buf.ptr as *const u8, self.xq.ptr, self.dyn_buf.ptr as *const f32, l.attn_conv_base.ptr as *const f32, self.x.ptr as *mut f32, e, q_dim, gs, 1, tot_b);
+            } else {
+                self.gemm_w(s, &l.wo, self.attn_out.ptr as *const f32, self.xq.ptr, self.o_out.ptr as *mut f32, e, q_dim, tot_b);
+                ops::ink_dflash2_conv_add(s, self.o_out.ptr as *const f32, self.dyn_buf.ptr as *const f32, l.attn_conv_base.ptr as *const f32, self.x.ptr as *mut f32, e, ki, gs, 1, tot_b);
+            }
+            #[cfg(not(target_os = "macos"))]
             if l.wo.ty == WeightType::Q4_0 && n_users == 1 && (tot_b == 4 || tot_b == 6 || tot_b == 8) {
                 ops::ink_dflash2_proj_conv_add_q4(s, l.wo.buf.ptr as *const u8, self.xq.ptr, self.dyn_buf.ptr as *const f32, l.attn_conv_base.ptr as *const f32, self.x.ptr as *mut f32, e, q_dim, gs, 1, tot_b);
             } else {
@@ -750,11 +780,35 @@ impl DFlash2Drafter {
                 ops::ink_rmsnorm_batch(s, self.x.ptr as *const f32, l.post_attn_norm.ptr as *const f32, self.x_norm.ptr as *mut f32, e, tot_b, self.eps);
             }
             self.gemm_w(s, &l.mlp_conv_proj, self.x_norm.ptr as *const f32, self.xq.ptr, self.dyn_buf.ptr as *mut f32, dyn_dim, e, tot_b);
-            if l.gate_proj.ty == WeightType::Q4_0 {
+            if l.gate_proj.ty == WeightType::Q4_0 || nax_bf16 {
                 ops::ink_dflash2_conv_q8(s, self.x_norm.ptr as *const f32, self.dyn_buf.ptr as *const f32, l.mlp_conv_base.ptr as *const f32, self.xq.ptr, e, ki, gs, 0, tot_b);
             } else {
                 ops::ink_dflash2_conv(s, self.x_norm.ptr as *const f32, self.dyn_buf.ptr as *const f32, l.mlp_conv_base.ptr as *const f32, self.x_conv.ptr as *mut f32, e, ki, gs, 0, tot_b);
             }
+            #[cfg(target_os = "macos")]
+            if nax_bf16 && n_users == 1 {
+                ops::ink_dflash2_gu_swiglu_bf16(s, l.gate_proj.buf.ptr as *const u16, l.up_proj.buf.ptr as *const u16, self.xq.ptr, self.gate.ptr, self.n_ff as i32, e, tot_b);
+                ops::ink_dflash2_proj_conv_add_bf16(s, l.down_proj.buf.ptr as *const u16, self.gate.ptr, self.dyn_buf.ptr as *const f32, l.mlp_conv_base.ptr as *const f32, self.x.ptr as *mut f32, e, self.n_ff as i32, gs, 1, tot_b);
+            } else if l.gate_proj.ty == WeightType::Q4_0 && l.down_proj.ty == WeightType::Q4_0 && (tot_b == 4 || tot_b == 6 || tot_b == 8) {
+                ops::ink_dflash2_gu_swiglu_q8(s, l.gate_proj.buf.ptr as *const u8, l.up_proj.buf.ptr as *const u8, self.xq.ptr, self.gate.ptr, self.n_ff as i32, e, tot_b);
+                if n_users == 1 {
+                    ops::ink_dflash2_proj_conv_add_q4(s, l.down_proj.buf.ptr as *const u8, self.gate.ptr, self.dyn_buf.ptr as *const f32, l.mlp_conv_base.ptr as *const f32, self.x.ptr as *mut f32, e, self.n_ff as i32, gs, 1, tot_b);
+                } else {
+                    self.gemm_w(s, &l.down_proj, self.gate.ptr as *const f32, self.gate.ptr, self.ffn_out.ptr as *mut f32, e, self.n_ff as i32, tot_b);
+                    ops::ink_dflash2_conv_add(s, self.ffn_out.ptr as *const f32, self.dyn_buf.ptr as *const f32, l.mlp_conv_base.ptr as *const f32, self.x.ptr as *mut f32, e, ki, gs, 1, tot_b);
+                }
+            } else {
+                self.gemm_w(s, &l.gate_proj, self.x_conv.ptr as *const f32, self.xq.ptr, self.gate.ptr as *mut f32, self.n_ff as i32, e, tot_b);
+                self.gemm_w(s, &l.up_proj, self.x_conv.ptr as *const f32, self.xq.ptr, self.up.ptr as *mut f32, self.n_ff as i32, e, tot_b);
+                if l.down_proj.ty == WeightType::Q4_0 {
+                    ops::ink_dspark_swiglu_q8(s, self.gate.ptr as *const f32, self.up.ptr as *const f32, self.xq.ptr, self.n_ff as i32, tot_b);
+                } else {
+                    ops::ink_dspark_swiglu(s, self.gate.ptr as *const f32, self.up.ptr as *const f32, self.gate.ptr as *mut f32, tot_b * self.n_ff as i32);
+                }
+                self.gemm_w(s, &l.down_proj, self.gate.ptr as *const f32, self.xq.ptr, self.ffn_out.ptr as *mut f32, e, self.n_ff as i32, tot_b);
+                ops::ink_dflash2_conv_add(s, self.ffn_out.ptr as *const f32, self.dyn_buf.ptr as *const f32, l.mlp_conv_base.ptr as *const f32, self.x.ptr as *mut f32, e, ki, gs, 1, tot_b);
+            }
+            #[cfg(not(target_os = "macos"))]
             if l.gate_proj.ty == WeightType::Q4_0 && l.down_proj.ty == WeightType::Q4_0 && (tot_b == 4 || tot_b == 6 || tot_b == 8) {
                 ops::ink_dflash2_gu_swiglu_q8(s, l.gate_proj.buf.ptr as *const u8, l.up_proj.buf.ptr as *const u8, self.xq.ptr, self.gate.ptr, self.n_ff as i32, e, tot_b);
                 if n_users == 1 {

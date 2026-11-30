@@ -309,33 +309,32 @@ extern "C" __global__ void rad_vae_mid_attn_k(
     int qi = blockIdx.x;
     if (qi >= hw) return;
     int tid = threadIdx.x;
+    size_t hw_u = (size_t)hw;
     float scale = rsqrtf((float)c);
     __shared__ float sm_q[512];
     __shared__ float sm_o[512];
     __shared__ float sm_red[256];
     for (int d = tid; d < c; d += 256) {
-        sm_q[d] = q[(size_t)qi * c + d];
+        sm_q[d] = q[(size_t)d * hw_u + (size_t)qi];
         sm_o[d] = 0.0f;
     }
     __syncthreads();
     float m_loc = -1e30f;
     float l_loc = 0.0f;
     for (int ki = 0; ki < hw; ++ki) {
-        const float* kr = k + (size_t)ki * c;
         float dot = 0.0f;
-        for (int d = tid; d < c; d += 256) dot += sm_q[d] * kr[d];
+        for (int d = tid; d < c; d += 256) dot += sm_q[d] * k[(size_t)d * hw_u + (size_t)ki];
         float sc = flux_block_sum256(dot, sm_red) * scale;
         float m_new = fmaxf(m_loc, sc);
         float eo = expf(m_loc - m_new);
         float ec = expf(sc - m_new);
         l_loc = l_loc * eo + ec;
-        const float* vr = v + (size_t)ki * c;
-        for (int d = tid; d < c; d += 256) sm_o[d] = sm_o[d] * eo + ec * vr[d];
+        for (int d = tid; d < c; d += 256) sm_o[d] = sm_o[d] * eo + ec * v[(size_t)d * hw_u + (size_t)ki];
         m_loc = m_new;
         __syncthreads();
     }
     float inv_l = l_loc > 0.0f ? (1.0f / l_loc) : 0.0f;
-    for (int d = tid; d < c; d += 256) out[(size_t)qi * c + d] = sm_o[d] * inv_l;
+    for (int d = tid; d < c; d += 256) out[(size_t)d * hw_u + (size_t)qi] = sm_o[d] * inv_l;
 }
 
 extern "C" __global__ void rad_vae_bn_unpatchify_k(

@@ -88,10 +88,8 @@ pub struct Flux3DiT {
     buf_k: DevBuf,
     buf_v: DevBuf,
     buf_attn: DevBuf,
-    buf_attn_proj: DevBuf,
     buf_ff_in: DevBuf,
     buf_ff_act: DevBuf,
-    buf_ff_out: DevBuf,
     buf_xq: DevBuf,
 }
 
@@ -334,10 +332,8 @@ impl Flux3DiT {
             buf_k: dev_alloc(init_cap * dim * 4)?,
             buf_v: dev_alloc(init_cap * dim * 4)?,
             buf_attn: dev_alloc(init_cap * dim * 4)?,
-            buf_attn_proj: dev_alloc(init_cap * dim * 4)?,
             buf_ff_in: dev_alloc(init_cap * mlp_dim * 2 * 4)?,
             buf_ff_act: dev_alloc(init_cap * mlp_dim * 4)?,
-            buf_ff_out: dev_alloc(init_cap * dim * 4)?,
             buf_xq: dev_alloc(init_cap * (max_q8_dim / 32) * 36)?,
             cfg,
         })
@@ -356,10 +352,8 @@ impl Flux3DiT {
         self.buf_k = dev_alloc(seq_len * dim * 4)?;
         self.buf_v = dev_alloc(seq_len * dim * 4)?;
         self.buf_attn = dev_alloc(seq_len * dim * 4)?;
-        self.buf_attn_proj = dev_alloc(seq_len * dim * 4)?;
         self.buf_ff_in = dev_alloc(seq_len * mlp_dim * 2 * 4)?;
         self.buf_ff_act = dev_alloc(seq_len * mlp_dim * 4)?;
-        self.buf_ff_out = dev_alloc(seq_len * dim * 4)?;
         self.buf_xq = dev_alloc(seq_len * (max_q8_dim / 32) * 36)?;
         self.scratch_cap = seq_len;
         Ok(())
@@ -556,12 +550,12 @@ impl Flux3DiT {
                 d_txt_cos.ptr as *const f32, d_txt_sin.ptr as *const f32,
                 txt_len, dim, mlp_dim, n_head, dh, eps,
                 self.buf_q.ptr as *mut f32, self.buf_k.ptr as *mut f32, self.buf_v.ptr as *mut f32,
-                self.buf_attn.ptr as *mut f32, self.buf_attn_proj.ptr as *mut f32,
-                self.buf_ff_in.ptr as *mut f32, self.buf_ff_act.ptr as *mut f32, self.buf_ff_out.ptr as *mut f32,
+                self.buf_attn.ptr as *mut f32, self.buf_q.ptr as *mut f32,
+                self.buf_ff_in.ptr as *mut f32, self.buf_ff_act.ptr as *mut f32, self.buf_k.ptr as *mut f32,
                 self.buf_xq.ptr,
             )?;
             unsafe {
-                ops_ext::rad_flux_gated_res_add(s, txt_ptr, self.buf_attn_proj.ptr as *const f32, self.buf_ff_out.ptr as *const f32, txt_gate_e, dim as i32, txt_len as i32);
+                ops_ext::rad_flux_gated_res_add(s, txt_ptr, self.buf_q.ptr as *const f32, self.buf_k.ptr as *const f32, txt_gate_e, dim as i32, txt_len as i32);
             }
         }
 
@@ -575,12 +569,12 @@ impl Flux3DiT {
                 d_img_cos.ptr as *const f32, d_img_sin.ptr as *const f32,
                 img_len, dim, mlp_dim, n_head, dh, eps,
                 self.buf_q.ptr as *mut f32, self.buf_k.ptr as *mut f32, self.buf_v.ptr as *mut f32,
-                self.buf_attn.ptr as *mut f32, self.buf_attn_proj.ptr as *mut f32,
-                self.buf_ff_in.ptr as *mut f32, self.buf_ff_act.ptr as *mut f32, self.buf_ff_out.ptr as *mut f32,
+                self.buf_attn.ptr as *mut f32, self.buf_q.ptr as *mut f32,
+                self.buf_ff_in.ptr as *mut f32, self.buf_ff_act.ptr as *mut f32, self.buf_k.ptr as *mut f32,
                 self.buf_xq.ptr,
             )?;
             unsafe {
-                ops_ext::rad_flux_gated_res_add(s, img_ptr, self.buf_attn_proj.ptr as *const f32, self.buf_ff_out.ptr as *const f32, img_gate_e, dim as i32, img_len as i32);
+                ops_ext::rad_flux_gated_res_add(s, img_ptr, self.buf_q.ptr as *const f32, self.buf_k.ptr as *const f32, img_gate_e, dim as i32, img_len as i32);
             }
         }
 
@@ -596,12 +590,12 @@ impl Flux3DiT {
                         c_cos.ptr as *const f32, c_sin.ptr as *const f32,
                         cond_len, dim, mlp_dim, n_head, dh, eps,
                         self.buf_q.ptr as *mut f32, self.buf_k.ptr as *mut f32, self.buf_v.ptr as *mut f32,
-                        self.buf_attn.ptr as *mut f32, self.buf_attn_proj.ptr as *mut f32,
-                        self.buf_ff_in.ptr as *mut f32, self.buf_ff_act.ptr as *mut f32, self.buf_ff_out.ptr as *mut f32,
+                        self.buf_attn.ptr as *mut f32, self.buf_q.ptr as *mut f32,
+                        self.buf_ff_in.ptr as *mut f32, self.buf_ff_act.ptr as *mut f32, self.buf_k.ptr as *mut f32,
                         self.buf_xq.ptr,
                     )?;
                     unsafe {
-                        ops_ext::rad_flux_gated_res_add(s, cond_ptr, self.buf_attn_proj.ptr as *const f32, self.buf_ff_out.ptr as *const f32, cond_gate_e, dim as i32, cond_len as i32);
+                        ops_ext::rad_flux_gated_res_add(s, cond_ptr, self.buf_q.ptr as *const f32, self.buf_k.ptr as *const f32, cond_gate_e, dim as i32, cond_len as i32);
                     }
                 }
             }
@@ -613,10 +607,10 @@ impl Flux3DiT {
         let norm_txt_ptr = self.buf_norm.ptr as *mut f32;
         let norm_img_ptr = unsafe { norm_txt_ptr.add(txt_len * dim) };
         let norm_cond_ptr = unsafe { norm_img_ptr.add(img_len * dim) };
-        let attn_txt_ptr = self.buf_attn_proj.ptr as *const f32;
+        let attn_txt_ptr = self.buf_q.ptr as *const f32;
         let attn_img_ptr = unsafe { attn_txt_ptr.add(txt_len * dim) };
         let attn_cond_ptr = unsafe { attn_img_ptr.add(img_len * dim) };
-        let ff_txt_ptr = self.buf_ff_out.ptr as *const f32;
+        let ff_txt_ptr = self.buf_k.ptr as *const f32;
         let ff_img_ptr = unsafe { ff_txt_ptr.add(txt_len * dim) };
         let ff_cond_ptr = unsafe { ff_img_ptr.add(img_len * dim) };
 
@@ -633,8 +627,8 @@ impl Flux3DiT {
                 d_joint_cos.ptr as *const f32, d_joint_sin.ptr as *const f32,
                 total_len, dim, mlp_dim, n_head, dh, eps,
                 self.buf_q.ptr as *mut f32, self.buf_k.ptr as *mut f32, self.buf_v.ptr as *mut f32,
-                self.buf_attn.ptr as *mut f32, self.buf_attn_proj.ptr as *mut f32,
-                self.buf_ff_in.ptr as *mut f32, self.buf_ff_act.ptr as *mut f32, self.buf_ff_out.ptr as *mut f32,
+                self.buf_attn.ptr as *mut f32, self.buf_q.ptr as *mut f32,
+                self.buf_ff_in.ptr as *mut f32, self.buf_ff_act.ptr as *mut f32, self.buf_k.ptr as *mut f32,
                 self.buf_xq.ptr,
             )?;
             unsafe {

@@ -452,7 +452,8 @@ impl InklingEngine {
         let tok_norm = DevWeight::load_f32(&g, "token_embd_norm.weight")?;
         let output_res_query = DevWeight::load_f32(&g, "output_res_query.weight")?;
         let output_norm = DevWeight::load_f32(&g, "output_norm.weight")?;
-        let output = DevWeight::load_maybe_q4(&g, "output.weight", fast_q4)?;
+        let output_q4 = std::env::var("RAD_OUTPUT_Q4").map(|v| v != "0").unwrap_or(fast_q4);
+        let output = DevWeight::load_maybe_q4(&g, "output.weight", output_q4)?;
 
         let mut layers = Vec::with_capacity(cfg.n_phys);
         for i in 0..cfg.n_phys {
@@ -491,9 +492,9 @@ impl InklingEngine {
                 ffn_norm: DevWeight::load_f32(&g, &p("ffn_norm.weight"))?,
                 ffn_gate_inp: DevWeight::load(&g, &p("ffn_gate_inp.weight"))?,
                 ffn_exp_probs_b: DevWeight::load_f32_opt(&g, &p("exp_probs_b.bias"))?,
-                ffn_gate_up_exps: DevWeight::load_maybe_q4(&g, &p("ffn_gate_up_exps.weight"), moe_q4_mode == "1" || moe_q4_mode == "all" || (moe_q4_mode == "q8" && i >= 20))?,
+                ffn_gate_up_exps: DevWeight::load_maybe_q4(&g, &p("ffn_gate_up_exps.weight"), moe_q4_mode == "1" || moe_q4_mode == "all" || (moe_q4_mode == "q8" && i < 20))?,
                 ffn_gate_up_scale: DevWeight::load_f32_opt(&g, &p("ffn_gate_up_exps.scale"))?,
-                ffn_down_exps: DevWeight::load_maybe_q4(&g, &p("ffn_down_exps.weight"), moe_q4_mode == "1" || moe_q4_mode == "all" || (moe_q4_mode == "q8" && i >= 20))?,
+                ffn_down_exps: DevWeight::load_maybe_q4(&g, &p("ffn_down_exps.weight"), moe_q4_mode == "1" || moe_q4_mode == "all" || (moe_q4_mode == "q8" && i < 20))?,
                 ffn_down_scale: DevWeight::load_f32_opt(&g, &p("ffn_down_exps.scale"))?,
             });
         }

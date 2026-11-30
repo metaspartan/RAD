@@ -57,6 +57,7 @@ void rad_mtl_invalidate_xf16(const void* xq);
 void rad_mtl_set_xf16_from_f32(hipStream_t s, const float* x, const void* xq, int k, int b);
 void* rad_mtl_alloc_xf16_slot(const void* xq, size_t need);
 void* rad_mtl_find_xf16_slot(const void* xq);
+void* rad_mtl_cached_bf16_w_f16(const uint16_t* w, size_t n_elems);
 int rad_mtl_is_tp_q4(const void* w);
 
 int ink_gather_dspark_feats_batch(hipStream_t s, const float* bsc_feats, float* dst, int start_tok, int max_batch, int n_embd, int n_tok) {
@@ -125,7 +126,11 @@ int ink_dspark_attn(hipStream_t s, const float* q, const float* k_blk, const flo
         ensure_df_splitk(k_len, n_head, n_splits);
         DsparkAttnSplitKParams sp{k_len, n_head, n_head_kv, dh, swa_window, is_swa, max_ctx, 0, n_splits};
         const void* s1[9] = {q, k_blk, v_blk, kc, vc, d_ctx_len, g_df_sk_m, g_df_sk_l, g_df_sk_o};
-        rad_mtl_dispatch(s, "mtl_dspark_attn_gqa_splitk", (uint32_t)n_head_kv, 1, (uint32_t)n_splits, 256, 1, 1, s1, 9, &sp, sizeof(sp));
+        if (rad_mtl_has_nax()) {
+            rad_mtl_dispatch(s, "mtl_nax_dspark_attn_gqa_splitk", (uint32_t)n_head_kv, 1, (uint32_t)n_splits, 128, 1, 1, s1, 9, &sp, sizeof(sp));
+        } else {
+            rad_mtl_dispatch(s, "mtl_dspark_attn_gqa_splitk", (uint32_t)n_head_kv, 1, (uint32_t)n_splits, 256, 1, 1, s1, 9, &sp, sizeof(sp));
+        }
         const void* s2[4] = {g_df_sk_m, g_df_sk_l, g_df_sk_o, out};
         rad_mtl_dispatch(s, "mtl_dspark_attn_splitk_reduce", (uint32_t)n_head, (uint32_t)k_len, 1, 32, 1, 1, s2, 4, &sp, sizeof(sp));
         return 0;
@@ -150,7 +155,11 @@ int ink_dspark_attn_q8(hipStream_t s, const float* q, const float* k_blk, const 
         }
         DsparkAttnSplitKParams sp{k_len, n_head, n_head_kv, dh, swa_window, is_swa, max_ctx, eff_q8, n_splits};
         const void* s1[9] = {q, k_blk, v_blk, kc, vc, d_ctx_len, g_df_sk_m, g_df_sk_l, g_df_sk_o};
-        rad_mtl_dispatch(s, "mtl_dspark_attn_gqa_splitk", (uint32_t)n_head_kv, 1, (uint32_t)n_splits, 256, 1, 1, s1, 9, &sp, sizeof(sp));
+        if (rad_mtl_has_nax()) {
+            rad_mtl_dispatch(s, "mtl_nax_dspark_attn_gqa_splitk", (uint32_t)n_head_kv, 1, (uint32_t)n_splits, 128, 1, 1, s1, 9, &sp, sizeof(sp));
+        } else {
+            rad_mtl_dispatch(s, "mtl_dspark_attn_gqa_splitk", (uint32_t)n_head_kv, 1, (uint32_t)n_splits, 256, 1, 1, s1, 9, &sp, sizeof(sp));
+        }
         const void* s2[4] = {g_df_sk_m, g_df_sk_l, g_df_sk_o, dst_buf};
         rad_mtl_dispatch(s, "mtl_dspark_attn_splitk_reduce", (uint32_t)n_head, (uint32_t)k_len, 1, 32, 1, 1, s2, 4, &sp, sizeof(sp));
         return 0;
@@ -290,6 +299,37 @@ int ink_dflash2_proj_conv_add_q4(hipStream_t s, const uint8_t* w, const void* xq
         return 0;
     }
     rad_mtl_dispatch(s, "mtl_dflash2_proj_conv_add_q4", cdiv(n_embd, 32), cdiv(b, 8), 1, 128, 1, 1, bufs, 5, &p, sizeof(p));
+    return 0;
+}
+
+int ink_dflash2_qkv_bf16(hipStream_t s, const uint16_t* wq, const uint16_t* wk, const uint16_t* wv, const void* xq, float* q, float* k_out, float* v_out, int k_dim, int q_dim, int kv_dim, int b) {
+    Df2QkvParams p{k_dim, q_dim, kv_dim, b};
+    void* xh = rad_mtl_find_xf16_slot(xq);
+    void* wqh = rad_mtl_cached_bf16_w_f16(wq, (size_t)q_dim * (size_t)k_dim);
+    void* wkh = rad_mtl_cached_bf16_w_f16(wk, (size_t)kv_dim * (size_t)k_dim);
+    void* wvh = rad_mtl_cached_bf16_w_f16(wv, (size_t)kv_dim * (size_t)k_dim);
+    const void* fbufs[7] = {wqh, wkh, wvh, xh, q, k_out, v_out};
+    rad_mtl_dispatch(s, "mtl_nax_dflash2_qkv_f16", cdiv(q_dim + 2 * kv_dim, 32), cdiv(b, 16), 1, 64, 1, 1, fbufs, 7, &p, sizeof(p));
+    return 0;
+}
+
+int ink_dflash2_gu_swiglu_bf16(hipStream_t s, const uint16_t* wg, const uint16_t* wu, const void* xq, void* out_tag, int n_ff, int k_dim, int b) {
+    Df2GuParams p{n_ff, k_dim, b};
+    void* xh = rad_mtl_find_xf16_slot(xq);
+    void* wgh = rad_mtl_cached_bf16_w_f16(wg, (size_t)n_ff * (size_t)k_dim);
+    void* wuh = rad_mtl_cached_bf16_w_f16(wu, (size_t)n_ff * (size_t)k_dim);
+    void* oh = rad_mtl_alloc_xf16_slot(out_tag, (size_t)(b + 64) * (size_t)n_ff * 2u);
+    const void* fbufs[4] = {wgh, wuh, xh, oh};
+    rad_mtl_dispatch(s, "mtl_nax_dflash2_gu_swiglu_f16", cdiv(n_ff, 32), cdiv(b, 16), 1, 128, 1, 1, fbufs, 4, &p, sizeof(p));
+    return 0;
+}
+
+int ink_dflash2_proj_conv_add_bf16(hipStream_t s, const uint16_t* w, const void* xq, const float* dynamic, const float* base_kernel, float* x_inout, int n_embd, int k_dim, int group_size, int side, int b) {
+    Df2ProjConvAddParams p{n_embd, k_dim, group_size, side, b};
+    void* xh = rad_mtl_find_xf16_slot(xq);
+    void* wh = rad_mtl_cached_bf16_w_f16(w, (size_t)n_embd * (size_t)k_dim);
+    const void* fbufs[5] = {wh, xh, dynamic, base_kernel, x_inout};
+    rad_mtl_dispatch(s, "mtl_nax_dflash2_proj_conv_add_f16", cdiv(n_embd, 32), cdiv(b, 8), 1, 128, 1, 1, fbufs, 5, &p, sizeof(p));
     return 0;
 }
 

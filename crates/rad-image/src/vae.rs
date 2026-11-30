@@ -182,24 +182,19 @@ impl MidAttn {
         let (qd, _, _) = self.to_q.forward(s, &nx, h, w, 1, 0)?;
         let (kd, _, _) = self.to_k.forward(s, &nx, h, w, 1, 0)?;
         let (vd, _, _) = self.to_v.forward(s, &nx, h, w, 1, 0)?;
-        unsafe { rad_hip::hipStreamSynchronize(s) };
-        let q_hwc = transpose_dev_chw_to_hwc(&qd, c, hw)?;
-        let k_hwc = transpose_dev_chw_to_hwc(&kd, c, hw)?;
-        let v_hwc = transpose_dev_chw_to_hwc(&vd, c, hw)?;
-        let out_hwc = dev_alloc(c * hw * 4)?;
+        let out_chw = dev_alloc(c * hw * 4)?;
         unsafe {
             ops_ext::rad_vae_mid_attn(
                 s,
-                q_hwc.ptr as *const f32,
-                k_hwc.ptr as *const f32,
-                v_hwc.ptr as *const f32,
-                out_hwc.ptr as *mut f32,
+                qd.ptr as *const f32,
+                kd.ptr as *const f32,
+                vd.ptr as *const f32,
+                out_chw.ptr as *mut f32,
                 c as i32,
                 hw as i32,
             );
             rad_hip::hipStreamSynchronize(s);
         }
-        let out_chw = transpose_dev_hwc_to_chw(&out_hwc, c, hw)?;
         let (proj, _, _) = self.to_out.forward(s, &out_chw, h, w, 1, 0)?;
         unsafe {
             ops::ink_vec_add(s, x.ptr as *const f32, proj.ptr as *const f32, proj.ptr as *mut f32, (c * hw) as i32);
@@ -207,34 +202,6 @@ impl MidAttn {
         }
         Ok(proj)
     }
-}
-
-fn transpose_dev_chw_to_hwc(src: &DevBuf, c: usize, hw: usize) -> Result<DevBuf> {
-    let mut host = vec![0.0f32; c * hw];
-    let raw = unsafe { std::slice::from_raw_parts_mut(host.as_mut_ptr() as *mut u8, host.len() * 4) };
-    dev_copy_to_host(src, raw)?;
-    let mut out = vec![0.0f32; c * hw];
-    for ch in 0..c {
-        let base = ch * hw;
-        for sp in 0..hw {
-            out[sp * c + ch] = host[base + sp];
-        }
-    }
-    upload_f32(&out)
-}
-
-fn transpose_dev_hwc_to_chw(src: &DevBuf, c: usize, hw: usize) -> Result<DevBuf> {
-    let mut host = vec![0.0f32; c * hw];
-    let raw = unsafe { std::slice::from_raw_parts_mut(host.as_mut_ptr() as *mut u8, host.len() * 4) };
-    dev_copy_to_host(src, raw)?;
-    let mut out = vec![0.0f32; c * hw];
-    for sp in 0..hw {
-        let base = sp * c;
-        for ch in 0..c {
-            out[ch * hw + sp] = host[base + ch];
-        }
-    }
-    upload_f32(&out)
 }
 
 struct UpBlock {
@@ -363,7 +330,7 @@ impl Flux2Vae {
         })
     }
 
-    pub fn decode_to_rgb(&self, d_latents_seq: &DevBuf, lat_h: usize, lat_w: usize) -> Result<(Vec<u8>, usize, usize)> {
+    fn decode_tile_f32(&self, d_latents_seq: &DevBuf, lat_h: usize, lat_w: usize) -> Result<(Vec<f32>, usize, usize)> {
         let s = self.stream;
         let c_lat = self.cfg.latent_channels;
         let groups = self.cfg.norm_num_groups;
@@ -424,6 +391,97 @@ impl Flux2Vae {
         let mut host = vec![0.0f32; 3 * hw];
         let raw = unsafe { std::slice::from_raw_parts_mut(host.as_mut_ptr() as *mut u8, host.len() * 4) };
         dev_copy_to_host(&rgb_dev, raw)?;
+        Ok((host, out_h, out_w))
+    }
+
+    pub fn decode_to_rgb(&self, d_latents_seq: &DevBuf, lat_h: usize, lat_w: usize) -> Result<(Vec<u8>, usize, usize)> {
+        let (host, out_h, out_w) = if lat_h <= 64 && lat_w <= 64 {
+            self.decode_tile_f32(d_latents_seq, lat_h, lat_w)?
+        } else {
+            let c_pack = self.cfg.latent_channels * 4;
+            let mut full_lat = vec![0.0f32; lat_h * lat_w * c_pack];
+            let raw = unsafe { std::slice::from_raw_parts_mut(full_lat.as_mut_ptr() as *mut u8, full_lat.len() * 4) };
+            dev_copy_to_host(d_latents_seq, raw)?;
+            let tile = 64usize;
+            let ov = 8usize;
+            let step = tile - ov;
+            let out_h = lat_h * 16;
+            let out_w = lat_w * 16;
+            let hw = out_h * out_w;
+            let mut acc = vec![0.0f32; 3 * hw];
+            let mut wsum = vec![0.0f32; hw];
+            let starts = |total: usize| -> Vec<(usize, usize)> {
+                let mut v = Vec::new();
+                if total <= tile {
+                    v.push((0, total));
+                    return v;
+                }
+                let mut p = 0usize;
+                loop {
+                    let e = (p + tile).min(total);
+                    let s = e.saturating_sub(tile);
+                    v.push((s, e));
+                    if e == total {
+                        break;
+                    }
+                    p += step;
+                }
+                v
+            };
+            let ys = starts(lat_h);
+            let xs = starts(lat_w);
+            let fpx = (ov * 16) as f32;
+            for &(ty0, ty1) in &ys {
+                let th = ty1 - ty0;
+                for &(tx0, tx1) in &xs {
+                    let tw = tx1 - tx0;
+                    let mut sub = vec![0.0f32; th * tw * c_pack];
+                    for y in 0..th {
+                        let s_off = ((ty0 + y) * lat_w + tx0) * c_pack;
+                        let d_off = y * tw * c_pack;
+                        sub[d_off..d_off + tw * c_pack].copy_from_slice(&full_lat[s_off..s_off + tw * c_pack]);
+                    }
+                    let d_sub = upload_f32(&sub)?;
+                    let (t_chw, ph, pw) = self.decode_tile_f32(&d_sub, th, tw)?;
+                    let py0 = ty0 * 16;
+                    let px0 = tx0 * 16;
+                    let thw = ph * pw;
+                    for y in 0..ph {
+                        let mut wy = 1.0f32;
+                        if ty0 > 0 && (y as f32) < fpx {
+                            wy = wy.min((y as f32 + 0.5) / fpx);
+                        }
+                        if ty1 < lat_h && ((ph - 1 - y) as f32) < fpx {
+                            wy = wy.min(((ph - 1 - y) as f32 + 0.5) / fpx);
+                        }
+                        let gy = py0 + y;
+                        for x in 0..pw {
+                            let mut wx = 1.0f32;
+                            if tx0 > 0 && (x as f32) < fpx {
+                                wx = wx.min((x as f32 + 0.5) / fpx);
+                            }
+                            if tx1 < lat_w && ((pw - 1 - x) as f32) < fpx {
+                                wx = wx.min(((pw - 1 - x) as f32 + 0.5) / fpx);
+                            }
+                            let wt = (wy * wx).max(1e-4);
+                            let gi = gy * out_w + px0 + x;
+                            let ti = y * pw + x;
+                            wsum[gi] += wt;
+                            acc[gi] += wt * t_chw[ti];
+                            acc[hw + gi] += wt * t_chw[thw + ti];
+                            acc[2 * hw + gi] += wt * t_chw[2 * thw + ti];
+                        }
+                    }
+                }
+            }
+            for i in 0..hw {
+                let inv = 1.0f32 / wsum[i].max(1e-6);
+                acc[i] *= inv;
+                acc[hw + i] *= inv;
+                acc[2 * hw + i] *= inv;
+            }
+            (acc, out_h, out_w)
+        };
         if std::env::var_os("RAD_FLUX_DEBUG").is_some() {
             let (mut mn, mut mx, mut sq, mut na) = (f32::INFINITY, f32::NEG_INFINITY, 0.0f64, 0usize);
             for &x in &host {
@@ -435,6 +493,7 @@ impl Flux2Vae {
             eprintln!("[flux3-dbg] vae_rgb min={:.4} max={:.4} rms={:.4} nan={}", mn, mx, (sq / host.len().max(1) as f64).sqrt(), na);
         }
 
+        let hw = out_h * out_w;
         let mut rgb = vec![0u8; hw * 3];
         for i in 0..hw {
             for ch in 0..3 {
@@ -445,7 +504,7 @@ impl Flux2Vae {
         Ok((rgb, out_w, out_h))
     }
 
-    pub fn encode_rgb_to_tokens(&self, rgb: &[u8], width: usize, height: usize) -> Result<(DevBuf, usize, usize)> {
+    fn encode_tile(&self, rgb: &[u8], width: usize, height: usize) -> Result<(DevBuf, usize, usize)> {
         let enc_in = self.enc_conv_in.as_ref().ok_or_else(|| anyhow::anyhow!("VAE has no encoder weights"))?;
         let s = self.stream;
         let groups = self.cfg.norm_num_groups;
@@ -505,5 +564,68 @@ impl Flux2Vae {
             rad_hip::hipStreamSynchronize(s);
         }
         Ok((out_seq, lat_h, lat_w))
+    }
+
+    pub fn encode_rgb_to_tokens(&self, rgb: &[u8], width: usize, height: usize) -> Result<(DevBuf, usize, usize)> {
+        if width <= 1024 && height <= 1024 {
+            return self.encode_tile(rgb, width, height);
+        }
+        let tile = 1024usize;
+        let ov = 128usize;
+        let step = tile - ov;
+        let lat_h = height / 16;
+        let lat_w = width / 16;
+        let c_pack = self.cfg.latent_channels * 4;
+        let mut out_host = vec![0.0f32; lat_h * lat_w * c_pack];
+        let starts = |total: usize| -> Vec<(usize, usize)> {
+            let mut v = Vec::new();
+            if total <= tile {
+                v.push((0, total));
+                return v;
+            }
+            let mut p = 0usize;
+            loop {
+                let e = (p + tile).min(total);
+                let s = e.saturating_sub(tile);
+                v.push((s, e));
+                if e == total {
+                    break;
+                }
+                p += step;
+            }
+            v
+        };
+        let ys = starts(height);
+        let xs = starts(width);
+        let half_ov_lat = (ov / 2) / 16;
+        for &(py0, py1) in &ys {
+            let ph = py1 - py0;
+            for &(px0, px1) in &xs {
+                let pw = px1 - px0;
+                let mut sub_rgb = vec![0u8; ph * pw * 3];
+                for y in 0..ph {
+                    let s_off = ((py0 + y) * width + px0) * 3;
+                    let d_off = y * pw * 3;
+                    sub_rgb[d_off..d_off + pw * 3].copy_from_slice(&rgb[s_off..s_off + pw * 3]);
+                }
+                let (d_tok, tlh, tlw) = self.encode_tile(&sub_rgb, pw, ph)?;
+                let mut t_host = vec![0.0f32; tlh * tlw * c_pack];
+                let raw = unsafe { std::slice::from_raw_parts_mut(t_host.as_mut_ptr() as *mut u8, t_host.len() * 4) };
+                dev_copy_to_host(&d_tok, raw)?;
+                let ly0 = py0 / 16;
+                let lx0 = px0 / 16;
+                let cy0 = if py0 > 0 { half_ov_lat } else { 0 };
+                let cy1 = if py1 < height { tlh - half_ov_lat } else { tlh };
+                let cx0 = if px0 > 0 { half_ov_lat } else { 0 };
+                let cx1 = if px1 < width { tlw - half_ov_lat } else { tlw };
+                for y in cy0..cy1 {
+                    let s_off = (y * tlw + cx0) * c_pack;
+                    let d_off = ((ly0 + y) * lat_w + lx0 + cx0) * c_pack;
+                    let len = (cx1 - cx0) * c_pack;
+                    out_host[d_off..d_off + len].copy_from_slice(&t_host[s_off..s_off + len]);
+                }
+            }
+        }
+        Ok((upload_f32(&out_host)?, lat_h, lat_w))
     }
 }

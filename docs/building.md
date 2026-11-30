@@ -1,0 +1,116 @@
+# Building & Deployment
+
+## Prerequisites
+
+- **Rust** toolchain (`cargo`, edition 2021)
+- **Apple Silicon (macOS):** Xcode Command Line Tools (`xcrun metal`, `clang++`, Metal 4 SDK for M5 NAX; works on M1-M5)
+- **AMD GPU (Linux):** ROCm 6.x / 7.x / 10.x (`hipcc`, `libamdhip64`, `libhipblas`, `librocblas`)
+- **NVIDIA GPU (Linux):** CUDA 12.x / 13.x (`nvcc`), `libibverbs-dev` for ConnectX-7 RoCE v2 RDMA
+
+## Model Weights
+
+- **Inkling-2-Mini GGUF + Vision:** [unsloth/Inkling-2-Mini-GGUF](https://huggingface.co/unsloth/Inkling-2-Mini-GGUF) (`Inkling-2-Mini-UD-Q4_K_XL-v2.gguf`, `mmproj-F16.gguf`)
+- **DFlash 2 Drafter (Recommended):** [incoai/Inkling-2-Mini-DFlash2](https://huggingface.co/incoai/Inkling-2-Mini-DFlash2)
+- **DeepSeek-V4.1-Flash-1017 EXL3:** [LibertAIDAI/DeepSeek-V4.1-Flash-1017-EXL3-2.9bpw](https://huggingface.co/LibertAIDAI/DeepSeek-V4.1-Flash-1017-EXL3-2.9bpw)
+- **FLUX.3 Klein:** See [docs/flux3.md](flux3.md)
+
+```bash
+huggingface-cli download unsloth/Inkling-2-Mini-GGUF \
+  Inkling-2-Mini-UD-Q4_K_XL-v2.gguf mmproj-F16.gguf \
+  --local-dir ./models/inkling2
+
+huggingface-cli download incoai/Inkling-2-Mini-DFlash2 \
+  --local-dir ./models/inkling2-dflash2
+```
+
+## Build & Run
+
+### Apple Silicon (Metal / Metal 4 NAX + ANE)
+
+```bash
+bash kernels/metal/build.sh
+cargo build --release
+./target/release/rad serve -m ./models/inkling2/Inkling-2-Mini-UD-Q4_K_XL-v2.gguf --port 6733
+```
+
+### AMD R9700 (`gfx1201`, ROCm/HIP)
+
+```bash
+RAD_ARCH=gfx1201 bash kernels/rocm/build.sh
+cargo build --release
+./target/release/rad serve -m ./models/inkling2/Inkling-2-Mini-UD-Q4_K_XL-v2.gguf --port 6733
+```
+
+Common CLI commands:
+
+```bash
+./target/release/rad serve -m /path/to/model.gguf --gpus 0,1 --port 6733
+./target/release/rad serve -m /path/to/model.gguf --ctx 131072 --max-seqs 2 --port 6733
+./target/release/rad run "Write a Python quicksort." -m /path/to/model.gguf
+./target/release/rad run "Describe this image." --image photo.png -m /path/to/model.gguf
+./target/release/rad bench -m /path/to/model.gguf --ctx 4096 --max-seqs 16
+./target/release/rad info -m /path/to/model.gguf
+```
+
+### 2x NVIDIA DGX Spark (`sm_121`, CUDA + ConnectX-7 RDMA)
+
+```bash
+bash kernels/cuda/build.sh
+cargo build --release --manifest-path crates/rad-dsv41/Cargo.toml
+
+./crates/rad-dsv41/target/release/rad-dsv41 \
+  --model-dir /path/to/deepseek-v4.1-flash-1017-exl3 \
+  --rank 0 --world-size 2 --peer-addr 10.100.232.1:29500 \
+  --rdma-dev rocep1s0f1 --port 8888
+
+./crates/rad-dsv41/target/release/rad-dsv41 \
+  --rank 1 --world-size 2 --peer-addr 10.100.232.1:29500 \
+  --rdma-dev rocep1s0f1
+```
+
+### Cross-Platform Chat CLI / TUI (`rad-chat`)
+
+```bash
+cargo build --release -p rad-chat
+./target/release/rad-chat --url http://127.0.0.1:6733
+./target/release/rad-chat --cli --url http://127.0.0.1:6733
+./target/release/rad-chat --url http://127.0.0.1:6733 --prompt "Write a fast Rust binary search."
+```
+
+Slash commands inside the TUI: `/clear`, `/model [name]`, `/url <http://...>`, `/think`, `/effort <low|medium|high>`, `/temp <f>`, `/stats`, `/exit`.
+
+## Packaging & Docker
+
+- **Docker (ROCm):**
+  ```bash
+  RAD_MODELS_DIR=/path/to/models docker compose up -d
+  ```
+- **Debian / Ubuntu (`.deb`):**
+  ```bash
+  bash packaging/deb/build_deb.sh 0.32.0
+  sudo dpkg -i dist/rad_0.32.0_amd64.deb
+  ```
+- **Homebrew:** `brew install --build-from-source packaging/homebrew/rad.rb`
+- **Flatpak:** `flatpak-builder --user --install --force-clean build-dir packaging/flatpak/io.github.metaspartan.RAD.yml`
+
+## Repository Layout
+
+```text
+RAD/
+├── kernels/
+│   ├── metal/       Apple Silicon Metal 3/4 NAX + ANE shaders & ObjC++ runtime
+│   ├── rocm/        AMD RDNA4 (gfx1201) HIP WMMA, FlashAttention, MoE, FLUX & Vision kernels
+│   └── cuda/        NVIDIA Blackwell (sm_121) EXL3 Tensor Core MMA, mHC, FLUX & RDMA kernels
+├── crates/
+│   ├── rad-gguf/    Zero-copy mmap GGUF reader
+│   ├── rad-hip/     Backend FFI (HIP / Metal / CUDA), DevBuf & CapturedGraph
+│   ├── rad-core/    InklingEngine, General LLM Engine, DFlash 2, DSpark, Paged KV, Vision
+│   ├── rad-image/   FLUX.3 Klein DiT, text encoder, tiled VAE (up to 4K), PNG encoder
+│   ├── rad-serve/   `rad` CLI + Axum HTTP/SSE/WS server (OpenAI, Anthropic, fal.ai, ComfyUI)
+│   ├── rad-http/    Shared OpenAI/Prometheus HTTP helpers, auth, CORS & cycle detection
+│   ├── rad-chat/    Cross-platform CLI & ratatui TUI client
+│   ├── rad-cuda/    CUDA FFI & ConnectX-7 RoCE v2 RDMA / TCP comm
+│   └── rad-dsv41/   DeepSeek-V4.1-Flash-1017 EXL3 TP=2 engine
+├── docs/            Detailed benchmarks, build guide, API reference, FLUX.3 guide
+└── scripts/         End-to-end HTTP, SSE, long-context, parity & multi-user test suites
+```

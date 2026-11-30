@@ -155,6 +155,10 @@ fn parse_size_str(s: &str) -> (usize, usize) {
         "portrait_16_9" => (576, 1024),
         "landscape_4_3" => (1024, 768),
         "landscape_16_9" => (1024, 576),
+        "2k" => (2048, 2048),
+        "4k" | "4k_uhd" | "uhd" => (3840, 2160),
+        "4k_square" => (4096, 4096),
+        "4k_portrait" => (2160, 3840),
         other => {
             if let Some((a, b)) = other.split_once('x').or_else(|| other.split_once('X')) {
                 let w = a.trim().parse::<usize>().unwrap_or(1024);

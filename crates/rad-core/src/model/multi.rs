@@ -1229,6 +1229,13 @@ impl InklingEngine {
                 (sl.attn_post_hist.ptr as *const f32).add(seq_eh_off),
                 sl.attn_post_snap.ptr as *mut f32, cur, block_dst, ffn_inp, d_par, e, q_dim, bi,
             );
+        } else if l.wo.ty == WeightType::Q8_0 && b <= 16 {
+            ops::ink_wo_conv_res_q8_tree(
+                s, l.wo.buf.ptr as *const u8, self.bsc.xq.ptr, o_raw,
+                l.attn_post_conv.ptr as *const f32,
+                (sl.attn_post_hist.ptr as *const f32).add(seq_eh_off),
+                sl.attn_post_snap.ptr as *mut f32, cur, block_dst, ffn_inp, d_par, e, q_dim, bi,
+            );
         } else {
             match l.wo.ty {
                 WeightType::Q4_0 => ops::ink_gemm_q4_0_sudot4(s, l.wo.buf.ptr as *const u8, self.bsc.xq.ptr, o_raw, e, q_dim, bi),

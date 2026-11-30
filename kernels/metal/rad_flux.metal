@@ -12,6 +12,10 @@ struct RadVaePatchParams { int c_lat; int lh; int lw; float eps; };
 struct RadVaeIm2ColParams { int cin; int hin; int win; int hout; int wout; int kh; int kw; int stride; int pad; int y0; int strip_h; int k_raw; int k_pad; };
 struct RadVaePackWParams { int cout; int k_raw; int k_pad; };
 struct RadVaeHwcChwParams { int cout; int hout; int wout; int y0; int strip_h; int has_bias; };
+struct RadFluxQkvH16Params { int seq_len; int seq_pad; int n_head; int dh; };
+struct RadVaeGnStatsParams { int c; int hw; int groups; int chunks; };
+struct RadVaeGnApplyParams { int c; int hw; int groups; float eps; int do_silu; };
+struct RadVaeChwHwcF16Params { int c; int hw; int hw_pad; };
 
 kernel void mtl_rad_flux_adaln_mod(
     device const float* x [[buffer(0)]],
@@ -475,12 +479,13 @@ kernel void mtl_rad_vae_mid_attn(
     int qi = int(gid);
     if (qi >= p.hw) return;
     int c = p.c;
+    ulong hw_u = ulong(p.hw);
     float scale = rsqrt(float(c));
     threadgroup float sm_q[512];
     threadgroup float sm_o[512];
     threadgroup float sm_red[8];
     for (int d = int(tid); d < c; d += 256) {
-        sm_q[d] = q[ulong(qi) * ulong(c) + ulong(d)];
+        sm_q[d] = q[ulong(d) * hw_u + ulong(qi)];
         sm_o[d] = 0.0f;
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
@@ -489,8 +494,7 @@ kernel void mtl_rad_vae_mid_attn(
     float l_loc = 0.0f;
     for (int ki = 0; ki < p.hw; ++ki) {
         float dot = 0.0f;
-        device const float* kr = k + ulong(ki) * ulong(c);
-        for (int d = int(tid); d < c; d += 256) dot += sm_q[d] * kr[d];
+        for (int d = int(tid); d < c; d += 256) dot += sm_q[d] * k[ulong(d) * hw_u + ulong(ki)];
         dot = simd_sum(dot);
         if (lane == 0) sm_red[sg] = dot;
         threadgroup_barrier(mem_flags::mem_threadgroup);
@@ -505,16 +509,15 @@ kernel void mtl_rad_vae_mid_attn(
         float eo = exp(m_loc - m_new);
         float ec = exp(sc - m_new);
         l_loc = l_loc * eo + ec;
-        device const float* vr = v + ulong(ki) * ulong(c);
         for (int d = int(tid); d < c; d += 256) {
-            sm_o[d] = sm_o[d] * eo + ec * vr[d];
+            sm_o[d] = sm_o[d] * eo + ec * v[ulong(d) * hw_u + ulong(ki)];
         }
         m_loc = m_new;
         threadgroup_barrier(mem_flags::mem_threadgroup);
     }
     float inv_l = l_loc > 0.0f ? (1.0f / l_loc) : 0.0f;
     for (int d = int(tid); d < c; d += 256) {
-        out[ulong(qi) * ulong(c) + ulong(d)] = sm_o[d] * inv_l;
+        out[ulong(d) * hw_u + ulong(qi)] = sm_o[d] * inv_l;
     }
 }
 
@@ -587,8 +590,8 @@ kernel void mtl_rad_vae_im2col_f16(
     constant RadVaeIm2ColParams& p [[buffer(2)]],
     uint2 gid [[thread_position_in_grid]])
 {
-    int k = int(gid.x);
-    int pix = int(gid.y);
+    int pix = int(gid.x);
+    int k = int(gid.y);
     int total_pix = p.strip_h * p.wout;
     if (k >= p.k_pad || pix >= total_pix) return;
     half val = half(0.0h);
@@ -627,4 +630,211 @@ kernel void mtl_rad_vae_hwc_to_chw_bias(
     float v = y_hwc[ulong(pix) * ulong(p.cout) + ulong(oc)];
     if (p.has_bias != 0) v += bias[oc];
     y_chw[(ulong(oc) * ulong(p.hout) + ulong(oy)) * ulong(p.wout) + ulong(ox)] = v;
+}
+
+kernel void mtl_rad_flux_qkv_to_h16(
+    device const float* q_in [[buffer(0)]],
+    device const float* k_in [[buffer(1)]],
+    device const float* v_in [[buffer(2)]],
+    device half* q_out [[buffer(3)]],
+    device half* k_out [[buffer(4)]],
+    device half* v_out [[buffer(5)]],
+    constant RadFluxQkvH16Params& p [[buffer(6)]],
+    uint3 gid [[thread_position_in_grid]])
+{
+    int d4 = int(gid.x);
+    int tok = int(gid.y);
+    int h = int(gid.z) / 3;
+    int which = int(gid.z) - h * 3;
+    if (d4 >= (p.dh >> 2) || tok >= p.seq_pad || h >= p.n_head) return;
+    device const float* src = (which == 0) ? q_in : ((which == 1) ? k_in : v_in);
+    device half* dst = (which == 0) ? q_out : ((which == 1) ? k_out : v_out);
+    ulong dst_off = (ulong(h) * ulong(p.seq_pad) + ulong(tok)) * ulong(p.dh) + ulong(d4 * 4);
+    if (tok < p.seq_len) {
+        ulong src_off = (ulong(tok) * ulong(p.n_head) + ulong(h)) * ulong(p.dh) + ulong(d4 * 4);
+        *reinterpret_cast<device half4*>(dst + dst_off) = half4(*reinterpret_cast<device const float4*>(src + src_off));
+    } else {
+        *reinterpret_cast<device half4*>(dst + dst_off) = half4(0.0h);
+    }
+}
+
+kernel void mtl_rad_flux_swiglu_f16(
+    device const float* x [[buffer(0)]],
+    device half* out_f16 [[buffer(1)]],
+    constant RadFluxSwiParams& p [[buffer(2)]],
+    uint2 gid [[thread_position_in_grid]])
+{
+    int col4 = int(gid.x);
+    int r = int(gid.y);
+    if (col4 >= (p.inner_dim >> 2) || r >= p.seq_len) return;
+    ulong src_base = ulong(r) * ulong(p.inner_dim * 2) + ulong(col4 * 4);
+    float4 g = *reinterpret_cast<device const float4*>(x + src_base);
+    float4 u = *reinterpret_cast<device const float4*>(x + src_base + ulong(p.inner_dim));
+    float4 act = (g / (float4(1.0f) + exp(-g))) * u;
+    *reinterpret_cast<device half4*>(out_f16 + ulong(r) * ulong(p.inner_dim) + ulong(col4 * 4)) = half4(act);
+}
+
+kernel void mtl_rad_vae_chw_to_hwc_f16(
+    device const float* q_in [[buffer(0)]],
+    device const float* k_in [[buffer(1)]],
+    device const float* v_in [[buffer(2)]],
+    device half* q_out [[buffer(3)]],
+    device half* k_out [[buffer(4)]],
+    device half* v_out [[buffer(5)]],
+    constant RadVaeChwHwcF16Params& p [[buffer(6)]],
+    uint3 gid [[thread_position_in_grid]])
+{
+    int sp = int(gid.x);
+    int ch = int(gid.y);
+    int which = int(gid.z);
+    if (sp >= p.hw_pad || ch >= p.c || which >= 3) return;
+    device const float* src = (which == 0) ? q_in : ((which == 1) ? k_in : v_in);
+    device half* dst = (which == 0) ? q_out : ((which == 1) ? k_out : v_out);
+    half val = (sp < p.hw) ? half(src[ulong(ch) * ulong(p.hw) + ulong(sp)]) : half(0.0h);
+    dst[ulong(sp) * ulong(p.c) + ulong(ch)] = val;
+}
+
+kernel void mtl_rad_vae_gn_stats_p1(
+    device const float* x [[buffer(0)]],
+    device float* partial [[buffer(1)]],
+    constant RadVaeGnStatsParams& p [[buffer(2)]],
+    uint2 tgid [[threadgroup_position_in_grid]],
+    uint tid [[thread_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]],
+    uint sg [[simdgroup_index_in_threadgroup]])
+{
+    int chunk = int(tgid.x);
+    int g = int(tgid.y);
+    if (chunk >= p.chunks || g >= p.groups) return;
+    int cpg = p.c / p.groups;
+    int total4 = (cpg * p.hw) >> 2;
+    int per = (total4 + p.chunks - 1) / p.chunks;
+    int lo = chunk * per;
+    int hi = min(total4, lo + per);
+    const device float4* x4 = reinterpret_cast<const device float4*>(x + ulong(g * cpg) * ulong(p.hw));
+    float s = 0.0f;
+    float s2 = 0.0f;
+    for (int i = lo + int(tid); i < hi; i += 256) {
+        float4 v = x4[i];
+        s += v.x + v.y + v.z + v.w;
+        s2 += dot(v, v);
+    }
+    s = simd_sum(s);
+    s2 = simd_sum(s2);
+    threadgroup float sm1[8];
+    threadgroup float sm2[8];
+    if (lane == 0u) { sm1[sg] = s; sm2[sg] = s2; }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (tid == 0u) {
+        float t1 = 0.0f, t2 = 0.0f;
+        for (int i = 0; i < 8; ++i) { t1 += sm1[i]; t2 += sm2[i]; }
+        ulong idx = (ulong(g) * ulong(p.chunks) + ulong(chunk)) * 2ul;
+        partial[idx + 0ul] = t1;
+        partial[idx + 1ul] = t2;
+    }
+}
+
+kernel void mtl_rad_vae_gn_stats_reduce(
+    device const float* partial [[buffer(0)]],
+    device float* stats [[buffer(1)]],
+    constant RadVaeGnStatsParams& p [[buffer(2)]],
+    uint g [[threadgroup_position_in_grid]],
+    uint tid [[thread_index_in_threadgroup]])
+{
+    if (int(g) >= p.groups) return;
+    int cpg = p.c / p.groups;
+    float inv_n = 1.0f / float(cpg * p.hw);
+    float s1 = 0.0f, s2 = 0.0f;
+    for (int i = int(tid); i < p.chunks; i += 32) {
+        ulong idx = (ulong(g) * ulong(p.chunks) + ulong(i)) * 2ul;
+        s1 += partial[idx + 0ul];
+        s2 += partial[idx + 1ul];
+    }
+    s1 = simd_sum(s1);
+    s2 = simd_sum(s2);
+    if (tid == 0u) {
+        float mean = s1 * inv_n;
+        float var = fmax(0.0f, s2 * inv_n - mean * mean);
+        stats[g * 2u + 0u] = mean;
+        stats[g * 2u + 1u] = var;
+    }
+}
+
+kernel void mtl_rad_vae_gn_apply_p2(
+    device const float* x [[buffer(0)]],
+    device const float* w [[buffer(1)]],
+    device const float* b [[buffer(2)]],
+    device const float* stats [[buffer(3)]],
+    device float* y [[buffer(4)]],
+    constant RadVaeGnApplyParams& p [[buffer(5)]],
+    uint2 gid [[thread_position_in_grid]])
+{
+    int sp4 = int(gid.x);
+    int ch = int(gid.y);
+    int hw4 = p.hw >> 2;
+    if (sp4 >= hw4 || ch >= p.c) return;
+    int cpg = p.c / p.groups;
+    int g = ch / cpg;
+    float mean = stats[g * 2 + 0];
+    float inv = rsqrt(stats[g * 2 + 1] + p.eps);
+    float scale = inv * w[ch];
+    float bias = b[ch] - mean * scale;
+    ulong off = ulong(ch) * ulong(p.hw) + ulong(sp4 * 4);
+    float4 v = *reinterpret_cast<device const float4*>(x + off);
+    v = fma(v, float4(scale), float4(bias));
+    if (p.do_silu != 0) v = v / (float4(1.0f) + exp(-v));
+    *reinterpret_cast<device float4*>(y + off) = v;
+}
+
+kernel void mtl_rad_flux_qkv_to_sage(
+    device const float* q_in [[buffer(0)]],
+    device const float* k_in [[buffer(1)]],
+    device const float* v_in [[buffer(2)]],
+    device int8_t* q_i8 [[buffer(3)]],
+    device int8_t* k_i8 [[buffer(4)]],
+    device half* v_h16 [[buffer(5)]],
+    device float* sq [[buffer(6)]],
+    device float* sk [[buffer(7)]],
+    constant RadFluxQkvH16Params& p [[buffer(8)]],
+    uint3 tgid [[threadgroup_position_in_grid]],
+    uint lane [[thread_index_in_simdgroup]])
+{
+    int tok = int(tgid.x);
+    int h = int(tgid.y);
+    int which = int(tgid.z);
+    if (tok >= p.seq_pad || h >= p.n_head || which >= 3) return;
+    ulong ho = (ulong(h) * ulong(p.seq_pad) + ulong(tok)) * 128ul + ulong(lane) * 4ul;
+    if (tok >= p.seq_len) {
+        if (which == 0) {
+            *reinterpret_cast<device char4*>(q_i8 + ho) = char4(0);
+            if (lane == 0u) sq[ulong(h) * ulong(p.seq_pad) + ulong(tok)] = 0.0f;
+        } else if (which == 1) {
+            *reinterpret_cast<device char4*>(k_i8 + ho) = char4(0);
+            if (lane == 0u) sk[ulong(h) * ulong(p.seq_pad) + ulong(tok)] = 0.0f;
+        } else {
+            *reinterpret_cast<device half4*>(v_h16 + ho) = half4(0.0h);
+        }
+        return;
+    }
+    int stride_tok = p.n_head * p.dh;
+    ulong src_off = ulong(tok) * ulong(stride_tok) + ulong(h * p.dh) + ulong(lane) * 4ul;
+    if (which == 2) {
+        float4 fv = *reinterpret_cast<device const float4*>(v_in + src_off);
+        *reinterpret_cast<device half4*>(v_h16 + ho) = half4(fv);
+        return;
+    }
+    device const float* src = (which == 0) ? q_in : k_in;
+    float4 fv = *reinterpret_cast<device const float4*>(src + src_off);
+    float4 av = fabs(fv);
+    float mx = simd_max(fmax(fmax(av.x, av.y), fmax(av.z, av.w)));
+    float s = mx * (1.0f / 127.0f);
+    float inv = (mx > 1e-8f) ? (127.0f / mx) : 0.0f;
+    char4 qv = char4(clamp(rint(fv * inv), -127.0f, 127.0f));
+    if (which == 0) {
+        *reinterpret_cast<device char4*>(q_i8 + ho) = qv;
+        if (lane == 0u) sq[ulong(h) * ulong(p.seq_pad) + ulong(tok)] = s;
+    } else {
+        *reinterpret_cast<device char4*>(k_i8 + ho) = qv;
+        if (lane == 0u) sk[ulong(h) * ulong(p.seq_pad) + ulong(tok)] = s;
+    }
 }

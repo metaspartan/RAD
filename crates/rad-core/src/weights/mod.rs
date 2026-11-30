@@ -26,6 +26,27 @@ impl WeightSource {
                 let g = GgufFile::open(path)?;
                 return Ok(Self::Gguf(g, path.to_path_buf()));
             }
+        } else if path.is_dir() {
+            let mut has_st = false;
+            let mut ggufs: Vec<PathBuf> = Vec::new();
+            if let Ok(rd) = std::fs::read_dir(path) {
+                for ent in rd.flatten() {
+                    let p = ent.path();
+                    if p.is_file() {
+                        let ext = p.extension().and_then(|s| s.to_str()).unwrap_or("");
+                        if ext.eq_ignore_ascii_case("safetensors") {
+                            has_st = true;
+                        } else if ext.eq_ignore_ascii_case("gguf") {
+                            ggufs.push(p);
+                        }
+                    }
+                }
+            }
+            if !has_st && !ggufs.is_empty() {
+                ggufs.sort();
+                let g = GgufFile::open(&ggufs[0])?;
+                return Ok(Self::Gguf(g, ggufs[0].clone()));
+            }
         }
         let st = ShardedSafetensors::open(path)?;
         let cfg_path = st.dir.join("config.json");
