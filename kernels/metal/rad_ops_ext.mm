@@ -429,6 +429,21 @@ int rad_llm_qkv_b1(hipStream_t s, const uint8_t* wq, const uint8_t* wk, const ui
     return 0;
 }
 
+int rad_llm_gu_act_q2_0_b1(hipStream_t s, const uint8_t* w_gate, const uint8_t* w_up, const float* x, float* out, int n_ff, int k_dim, int act_kind) {
+    const void* bufs[4] = {w_gate, w_up, x, out};
+    RadLlmGuActParamsExt p{n_ff, k_dim, act_kind};
+    rad_mtl_dispatch(s, "mtl_rad_llm_gu_act_q2_0_b1", cdiv(n_ff, 4), 1, 1, 128, 1, 1, bufs, 4, &p, sizeof(p));
+    return 0;
+}
+
+int rad_llm_qkv_q2_0_b1(hipStream_t s, const uint8_t* wq, const uint8_t* wk, const uint8_t* wv, const float* x, float* q_out, float* k_out, float* v_out, int n_q, int n_kv, int k_dim) {
+    const void* bufs[7] = {wq, wk, wv, x, q_out, k_out, v_out};
+    RadLlmQkvB1ParamsExt p{n_q, n_kv, k_dim};
+    uint32_t total_tiles = cdiv(n_q, 4) + 2u * cdiv(n_kv, 4);
+    rad_mtl_dispatch(s, "mtl_rad_llm_qkv_q2_0_b1", total_tiles, 1, 1, 128, 1, 1, bufs, 7, &p, sizeof(p));
+    return 0;
+}
+
 int rad_llm_qk_norm_rope_kv(
     hipStream_t s, float* q, float* k, const float* v,
     const float* q_norm_w, const float* k_norm_w,

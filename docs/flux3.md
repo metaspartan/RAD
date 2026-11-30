@@ -1,6 +1,6 @@
-# FLUX.3 Klein Image Generation
+# FLUX.3 Klein 5.6B Image Generation
 
-RAD includes a native, zero-Python **FLUX.3 Klein** image generation pipeline (`crates/rad-image`) with support for resolutions up to **4K (`3840x2160` / `4096x4096`)** across Apple Silicon Metal 4 NAX, AMD ROCm/HIP, and NVIDIA CUDA.
+RAD includes a native, zero-Python **FLUX.3 Klein 5.6B** image generation pipeline (`crates/rad-image`) with support for resolutions up to **4K (`3840x2160` / `4096x4096`)** across Apple Silicon Metal 4 NAX, AMD ROCm/HIP, and NVIDIA CUDA.
 
 ## Architecture & Optimizations
 

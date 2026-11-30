@@ -12,8 +12,9 @@
 - **Inkling-2-Mini GGUF + Vision:** [unsloth/Inkling-2-Mini-GGUF](https://huggingface.co/unsloth/Inkling-2-Mini-GGUF) (`Inkling-2-Mini-UD-Q4_K_XL-v2.gguf`, `mmproj-F16.gguf`)
 - **DFlash 2 Drafter (Recommended):** [incoai/Inkling-2-Mini-DFlash2](https://huggingface.co/incoai/Inkling-2-Mini-DFlash2)
 - **LiquidAI LFM3-1.7B Tri-Hybrid:** [LiquidAI/LFM3-1.7B-GGUF](https://huggingface.co/LiquidAI/LFM3-1.7B-GGUF) (`LFM3-1.7B-QAD-Q4_0.gguf` + `tokenizer.json`)
+- **PrismML Ternary-Bonsai (`Q1_0` / `PQ1_0` / `Q2_0` / `PQ2_0` / `PTQ1_0`):** [prism-ml/Ternary-Bonsai-1.7B-gguf](https://huggingface.co/prism-ml/Ternary-Bonsai-1.7B-gguf), [prism-ml/Ternary-Bonsai-2.5-27B-GGUF](https://huggingface.co/prism-ml/Ternary-Bonsai-2.5-27B-GGUF)
 - **DeepSeek-V4.1-Flash-1017 EXL3:** [LibertAIDAI/DeepSeek-V4.1-Flash-1017-EXL3-2.9bpw](https://huggingface.co/LibertAIDAI/DeepSeek-V4.1-Flash-1017-EXL3-2.9bpw)
-- **FLUX.3 Klein:** See [docs/flux3.md](flux3.md)
+- **FLUX.3 Klein 5.6B:** See [docs/flux3.md](flux3.md)
 
 ```bash
 huggingface-cli download unsloth/Inkling-2-Mini-GGUF \
@@ -121,8 +122,8 @@ Slash commands inside the TUI: `/clear`, `/model [name]`, `/url <http://...>`, `
   ```
 - **Debian / Ubuntu (`.deb`):**
   ```bash
-  bash packaging/deb/build_deb.sh 0.32.0
-  sudo dpkg -i dist/rad_0.32.0_amd64.deb
+  bash packaging/deb/build_deb.sh 0.33.0
+  sudo dpkg -i dist/rad_0.33.0_amd64.deb
   ```
 - **Homebrew:** `brew install --build-from-source packaging/homebrew/rad.rb`
 - **Flatpak:** `flatpak-builder --user --install --force-clean build-dir packaging/flatpak/io.github.metaspartan.RAD.yml`

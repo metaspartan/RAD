@@ -72,6 +72,30 @@ extern "C" __global__ void rad_llm_embed_lookup_k(
             __half dh = *reinterpret_cast<const __half*>(&dh_bits);
             dst[i] = __half2float(dh) * (float)((int8_t)blk[2 + j]) * scale;
         }
+    } else if (fmt == 41) {
+        int nblk = n_embd >> 7;
+        const uint8_t* row = embd + (size_t)tok * (size_t)nblk * 18u;
+        for (int i = threadIdx.x; i < n_embd; i += blockDim.x) {
+            int bi = i >> 7;
+            int j = i & 127;
+            const uint8_t* blk = row + (size_t)bi * 18u;
+            uint16_t dh_bits = (uint16_t)blk[0] | ((uint16_t)blk[1] << 8);
+            float d = __half2float(*reinterpret_cast<const __half*>(&dh_bits));
+            float sgn = ((blk[2 + (j >> 3)] >> (j & 7)) & 1u) ? 1.0f : -1.0f;
+            dst[i] = d * sgn * scale;
+        }
+    } else if (fmt == 42) {
+        int nblk = n_embd >> 6;
+        const uint8_t* row = embd + (size_t)tok * (size_t)nblk * 18u;
+        for (int i = threadIdx.x; i < n_embd; i += blockDim.x) {
+            int bi = i >> 6;
+            int j = i & 63;
+            const uint8_t* blk = row + (size_t)bi * 18u;
+            uint16_t dh_bits = (uint16_t)blk[0] | ((uint16_t)blk[1] << 8);
+            float d = __half2float(*reinterpret_cast<const __half*>(&dh_bits));
+            int q = (int)((blk[2 + (j >> 2)] >> ((j & 3) * 2)) & 3u) - 1;
+            dst[i] = d * (float)q * scale;
+        }
     } else if (fmt == 30) {
         const uint16_t* row = reinterpret_cast<const uint16_t*>(embd) + (size_t)tok * n_embd;
         for (int i = threadIdx.x; i < n_embd; i += blockDim.x) {
@@ -872,15 +896,17 @@ extern "C" __global__ void rad_llm_gemm_q2_0_k(
     int nblk = k >> 6;
     const uint8_t* wrow = w + (size_t)row * (size_t)nblk * 18u;
     const float4* x4 = reinterpret_cast<const float4*>(x + (size_t)bt * (size_t)k);
+    int sub = lane & 3;
+    int bi0 = lane >> 2;
     float acc = 0.0f;
-    for (int bi = lane; bi < nblk; bi += 32) {
+    for (int bi = bi0; bi < nblk; bi += 8) {
         const uint8_t* bp = wrow + (size_t)bi * 18u;
         uint16_t dh = (uint16_t)bp[0] | ((uint16_t)bp[1] << 8);
         float d = __half2float(*reinterpret_cast<const __half*>(&dh));
-        const float4* xb = x4 + (size_t)bi * 16u;
+        const float4* xb = x4 + (size_t)bi * 16u + (size_t)sub * 4u;
         float bsum = 0.0f;
-        for (int j = 0; j < 16; ++j) {
-            uint32_t b8 = (uint32_t)bp[2 + j];
+        for (int j = 0; j < 4; ++j) {
+            uint32_t b8 = (uint32_t)bp[2 + sub * 4 + j];
             float4 v = xb[j];
             bsum += v.x * (float)((int)((b8 >> 0) & 3u) - 1)
                   + v.y * (float)((int)((b8 >> 2) & 3u) - 1)
@@ -1166,10 +1192,122 @@ int rad_llm_gu_act_q8_b1(void* s_v, const uint8_t* w_gate, const uint8_t* w_up, 
         w_gate, w_up, reinterpret_cast<const q8_1_blk_llm*>(xq), reinterpret_cast<q8_1_blk_llm*>(out_q8), n_ff, k_dim, act_kind);
     return 0;
 }
+extern "C" __global__ void rad_llm_gu_act_q2_0_b1_k(
+    const uint8_t* __restrict__ wg, const uint8_t* __restrict__ wu,
+    const float* __restrict__ x, float* __restrict__ out,
+    int n_ff, int k_dim, int act_kind)
+{
+    int sg = threadIdx.x >> 5;
+    int lane = threadIdx.x & 31;
+    int row = blockIdx.x * 4 + sg;
+    if (row >= n_ff) return;
+    int nblk = k_dim >> 6;
+    size_t rbytes = (size_t)nblk * 18u;
+    const uint8_t* wgr = wg + (size_t)row * rbytes;
+    const uint8_t* wur = wu + (size_t)row * rbytes;
+    const float4* x4 = reinterpret_cast<const float4*>(x);
+    int sub = lane & 3;
+    int bi0 = lane >> 2;
+    float ag = 0.0f, au = 0.0f;
+    for (int bi = bi0; bi < nblk; bi += 8) {
+        const float4* xb = x4 + (size_t)bi * 16u + (size_t)sub * 4u;
+        const uint8_t* bg = wgr + (size_t)bi * 18u;
+        const uint8_t* bu = wur + (size_t)bi * 18u;
+        uint16_t dg_h = (uint16_t)bg[0] | ((uint16_t)bg[1] << 8);
+        uint16_t du_h = (uint16_t)bu[0] | ((uint16_t)bu[1] << 8);
+        float dg = __half2float(*reinterpret_cast<const __half*>(&dg_h));
+        float du = __half2float(*reinterpret_cast<const __half*>(&du_h));
+        float sg_b = 0.0f, su_b = 0.0f;
+        for (int j = 0; j < 4; ++j) {
+            float4 v = xb[j];
+            uint32_t g8 = (uint32_t)bg[2 + sub * 4 + j];
+            uint32_t u8 = (uint32_t)bu[2 + sub * 4 + j];
+            sg_b += v.x * (float)((int)((g8 >> 0) & 3u) - 1)
+                  + v.y * (float)((int)((g8 >> 2) & 3u) - 1)
+                  + v.z * (float)((int)((g8 >> 4) & 3u) - 1)
+                  + v.w * (float)((int)((g8 >> 6) & 3u) - 1);
+            su_b += v.x * (float)((int)((u8 >> 0) & 3u) - 1)
+                  + v.y * (float)((int)((u8 >> 2) & 3u) - 1)
+                  + v.z * (float)((int)((u8 >> 4) & 3u) - 1)
+                  + v.w * (float)((int)((u8 >> 6) & 3u) - 1);
+        }
+        ag = fmaf(sg_b, dg, ag);
+        au = fmaf(su_b, du, au);
+    }
+    for (int off = 16; off > 0; off >>= 1) {
+        ag += __shfl_xor_sync(0xffffffffu, ag, off);
+        au += __shfl_xor_sync(0xffffffffu, au, off);
+    }
+    if (lane == 0) {
+        float act = (act_kind == 1)
+            ? (0.5f * ag * (1.0f + tanhf(0.7978845608f * (ag + 0.044715f * ag * ag * ag))))
+            : (ag / (1.0f + expf(-ag)));
+        out[row] = act * au;
+    }
+}
+
+extern "C" __global__ void rad_llm_qkv_q2_0_b1_k(
+    const uint8_t* __restrict__ wq, const uint8_t* __restrict__ wk, const uint8_t* __restrict__ wv,
+    const float* __restrict__ x, float* __restrict__ q_out, float* __restrict__ k_out, float* __restrict__ v_out,
+    int n_q, int n_kv, int k_dim)
+{
+    int nt_q = (n_q + 3) >> 2;
+    int nt_kv = (n_kv + 3) >> 2;
+    int gid = blockIdx.x;
+    const uint8_t* w;
+    float* y;
+    int n_out;
+    int tile;
+    if (gid < nt_q) {
+        w = wq; y = q_out; n_out = n_q; tile = gid;
+    } else if (gid < nt_q + nt_kv) {
+        w = wk; y = k_out; n_out = n_kv; tile = gid - nt_q;
+    } else {
+        w = wv; y = v_out; n_out = n_kv; tile = gid - nt_q - nt_kv;
+    }
+    int sg = threadIdx.x >> 5;
+    int lane = threadIdx.x & 31;
+    int row = tile * 4 + sg;
+    if (row >= n_out) return;
+    int nblk = k_dim >> 6;
+    const uint8_t* wrow = w + (size_t)row * (size_t)nblk * 18u;
+    const float4* x4 = reinterpret_cast<const float4*>(x);
+    int sub = lane & 3;
+    int bi0 = lane >> 2;
+    float acc = 0.0f;
+    for (int bi = bi0; bi < nblk; bi += 8) {
+        const uint8_t* bp = wrow + (size_t)bi * 18u;
+        uint16_t dh = (uint16_t)bp[0] | ((uint16_t)bp[1] << 8);
+        float d = __half2float(*reinterpret_cast<const __half*>(&dh));
+        const float4* xb = x4 + (size_t)bi * 16u + (size_t)sub * 4u;
+        float bsum = 0.0f;
+        for (int j = 0; j < 4; ++j) {
+            uint32_t b8 = (uint32_t)bp[2 + sub * 4 + j];
+            float4 v = xb[j];
+            bsum += v.x * (float)((int)((b8 >> 0) & 3u) - 1)
+                  + v.y * (float)((int)((b8 >> 2) & 3u) - 1)
+                  + v.z * (float)((int)((b8 >> 4) & 3u) - 1)
+                  + v.w * (float)((int)((b8 >> 6) & 3u) - 1);
+        }
+        acc = fmaf(bsum, d, acc);
+    }
+    for (int off = 16; off > 0; off >>= 1) acc += __shfl_xor_sync(0xffffffffu, acc, off);
+    if (lane == 0) y[row] = acc;
+}
+
 int rad_llm_qkv_b1(void* s_v, const uint8_t* wq, const uint8_t* wk, const uint8_t* wv, const void* xq, float* q_out, float* k_out, float* v_out, int n_q, int n_kv, int k_dim) {
     unsigned int total_tiles = (unsigned int)((n_q + 31) / 32 + 2 * ((n_kv + 31) / 32));
     rad_llm_qkv_b1_k<<<dim3(total_tiles), dim3(128), 0, (cudaStream_t)s_v>>>(
         wq, wk, wv, reinterpret_cast<const q8_1_blk_llm*>(xq), q_out, k_out, v_out, n_q, n_kv, k_dim);
+    return 0;
+}
+int rad_llm_gu_act_q2_0_b1(void* s_v, const uint8_t* w_gate, const uint8_t* w_up, const float* x, float* out, int n_ff, int k_dim, int act_kind) {
+    rad_llm_gu_act_q2_0_b1_k<<<dim3((n_ff + 3) / 4), dim3(128), 0, (cudaStream_t)s_v>>>(w_gate, w_up, x, out, n_ff, k_dim, act_kind);
+    return 0;
+}
+int rad_llm_qkv_q2_0_b1(void* s_v, const uint8_t* wq, const uint8_t* wk, const uint8_t* wv, const float* x, float* q_out, float* k_out, float* v_out, int n_q, int n_kv, int k_dim) {
+    unsigned int total_tiles = (unsigned int)((n_q + 3) / 4 + 2 * ((n_kv + 3) / 4));
+    rad_llm_qkv_q2_0_b1_k<<<dim3(total_tiles), dim3(128), 0, (cudaStream_t)s_v>>>(wq, wk, wv, x, q_out, k_out, v_out, n_q, n_kv, k_dim);
     return 0;
 }
 

@@ -175,9 +175,12 @@ impl WeightSource {
                     (LinearFormat::F32, upload_f32(&f)?)
                 } else if target_fmt == LinearFormat::Bf16 && t.ggml_type == 30 {
                     (LinearFormat::Bf16, upload_bytes(bytes)?)
-                } else if target_fmt == LinearFormat::Q4_0 && t.ggml_type == 41 && (n_in % 128) == 0 {
+                } else if matches!(target_fmt, LinearFormat::Q4_0 | LinearFormat::Q8_0) && t.ggml_type == 41 && (n_in % 128) == 0 {
                     (LinearFormat::Q1_0, upload_bytes(bytes)?)
-                } else if target_fmt == LinearFormat::Q4_0 && matches!(t.ggml_type, 34 | 35 | 42) && (n_in % 64) == 0 {
+                } else if matches!(target_fmt, LinearFormat::Q4_0 | LinearFormat::Q8_0)
+                    && matches!(t.ggml_type, 34 | 35 | 42 | 142 | 143 | 144)
+                    && (n_in % 64) == 0
+                {
                     let q2 = dequant::convert_ternary_to_q2_0(t.ggml_type, bytes);
                     (LinearFormat::Q2_0, upload_bytes(&q2)?)
                 } else if target_fmt == LinearFormat::Q4_0 {
@@ -375,7 +378,10 @@ impl WeightSource {
                     let slice = &bytes[e * exp_bytes..(e + 1) * exp_bytes];
                     let (fmt, w) = if target_fmt == LinearFormat::Q4_0 && t.ggml_type == 41 && (n_in % 128) == 0 {
                         (LinearFormat::Q1_0, upload_bytes(slice)?)
-                    } else if target_fmt == LinearFormat::Q4_0 && matches!(t.ggml_type, 34 | 35 | 42) && (n_in % 64) == 0 {
+                    } else if target_fmt == LinearFormat::Q4_0
+                        && matches!(t.ggml_type, 34 | 35 | 42 | 142 | 143 | 144)
+                        && (n_in % 64) == 0
+                    {
                         let q2 = dequant::convert_ternary_to_q2_0(t.ggml_type, slice);
                         (LinearFormat::Q2_0, upload_bytes(&q2)?)
                     } else {

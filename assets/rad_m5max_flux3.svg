@@ -31,7 +31,7 @@
   </defs>
   <rect width="960" height="502" rx="16" fill="url(#bg)"/>
   <rect x="1" y="1" width="958" height="500" rx="15" fill="none" stroke="#1e293b" stroke-width="2"/>
-  <text x="36" y="44" font-family="system-ui, -apple-system, Segoe UI, Roboto, sans-serif" font-size="22" font-weight="700" fill="#f8fafc">Apple M5 Max: FLUX.3 Klein 9B Image Generation (512px to 4K, 4-bit)</text>
+  <text x="36" y="44" font-family="system-ui, -apple-system, Segoe UI, Roboto, sans-serif" font-size="22" font-weight="700" fill="#f8fafc">Apple M5 Max: FLUX.3 Klein 5.6B Image Generation (512px to 4K, 4-bit)</text>
   <text x="36" y="68" font-family="system-ui, -apple-system, Segoe UI, Roboto, sans-serif" font-size="13" fill="#94a3b8">RAD (128x128 INT8 NAX + SageAttention2 + Fused CHW VAE) vs mflux 0.24.0 &amp; RAD FP16 | Lower is Better</text>
   <rect x="36" y="84" width="12" height="12" rx="3" fill="url(#emeraldGrad)"/>
   <text x="54" y="95" font-family="system-ui, -apple-system, Segoe UI, Roboto, sans-serif" font-size="12" font-weight="600" fill="#34d399">RAD (NAX INT8 + SageAttn2 + Fused CHW VAE)</text>

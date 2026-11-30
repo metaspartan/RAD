@@ -173,6 +173,29 @@ extern "C" {
         n_kv: i32,
         k_dim: i32,
     ) -> i32;
+    pub fn rad_llm_gu_act_q2_0_b1(
+        s: HipStream,
+        w_gate: *const u8,
+        w_up: *const u8,
+        x: *const f32,
+        out: *mut f32,
+        n_ff: i32,
+        k_dim: i32,
+        act_kind: i32,
+    ) -> i32;
+    pub fn rad_llm_qkv_q2_0_b1(
+        s: HipStream,
+        wq: *const u8,
+        wk: *const u8,
+        wv: *const u8,
+        x: *const f32,
+        q_out: *mut f32,
+        k_out: *mut f32,
+        v_out: *mut f32,
+        n_q: i32,
+        n_kv: i32,
+        k_dim: i32,
+    ) -> i32;
 
     pub fn rad_flux_adaln_mod(
         s: HipStream,

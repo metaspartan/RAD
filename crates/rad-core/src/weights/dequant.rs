@@ -577,6 +577,62 @@ pub fn dequant_block_to_f32(ggml_type: u32, blk: &[u8], out: &mut [f32]) {
                 out[j] = (q as f32) * d;
             }
         }
+        142 => {
+            let d = f16_to_f32(u16::from_le_bytes([blk[0], blk[1]]));
+            let qs = &blk[2..34];
+            for j in 0..128 {
+                let q = ((qs[j >> 2] >> ((j & 3) * 2)) & 3) as i32 - 1;
+                out[j] = (q as f32) * d;
+            }
+        }
+        143 => {
+            let qs = &blk[0..24];
+            let qh = &blk[24..26];
+            let d = f16_to_f32(u16::from_le_bytes([blk[26], blk[27]]));
+            let pow3: [u8; 6] = [1, 3, 9, 27, 81, 243];
+            let stages: [usize; 3] = [32, 16, 8];
+            let mut oi = 0usize;
+            let mut j = 0usize;
+            for &c in &stages {
+                while j + c <= 24 {
+                    for n in 0..5 {
+                        for m in 0..c {
+                            let q = qs[j + m].wrapping_mul(pow3[n]);
+                            let xi = (((q as u16) * 3) >> 8) as i32;
+                            out[oi] = ((xi - 1) as f32) * d;
+                            oi += 1;
+                        }
+                    }
+                    j += c;
+                }
+            }
+            for n in 0..4 {
+                for h in 0..2 {
+                    let q = qh[h].wrapping_mul(pow3[n]);
+                    let xi = (((q as u16) * 3) >> 8) as i32;
+                    out[oi] = ((xi - 1) as f32) * d;
+                    oi += 1;
+                }
+            }
+        }
+        144 => {
+            let d = f16_to_f32(u16::from_le_bytes([blk[0], blk[1]]));
+            let neg_d = -d;
+            let qs = &blk[2..10];
+            for j in 0..64 {
+                let bit = (qs[j >> 3] >> (j & 7)) & 1;
+                out[j] = if bit != 0 { d } else { neg_d };
+            }
+        }
+        145 => {
+            let d = f16_to_f32(u16::from_le_bytes([blk[0], blk[1]]));
+            let m = f16_to_f32(u16::from_le_bytes([blk[2], blk[3]]));
+            let qs = &blk[4..36];
+            for j in 0..128 {
+                let q = ((qs[j >> 2] >> ((j & 3) * 2)) & 3) as f32;
+                out[j] = q * d + m;
+            }
+        }
         _ => panic!("unsupported ggml_type {ggml_type} for dequant"),
     }
 }
@@ -752,34 +808,82 @@ pub fn convert_ternary_to_q2_0(ggml_type: u32, src: &[u8]) -> Vec<u8> {
     if ggml_type == 42 {
         return src.to_vec();
     }
+    if ggml_type == 142 {
+        let n_blks = src.len() / 34;
+        let mut out = vec![0u8; n_blks * 36];
+        for bi in 0..n_blks {
+            let sb = &src[bi * 34..(bi + 1) * 34];
+            let d0 = &mut out[bi * 36..bi * 36 + 18];
+            d0[0] = sb[0];
+            d0[1] = sb[1];
+            d0[2..18].copy_from_slice(&sb[2..18]);
+            let d1 = &mut out[bi * 36 + 18..bi * 36 + 36];
+            d1[0] = sb[0];
+            d1[1] = sb[1];
+            d1[2..18].copy_from_slice(&sb[18..34]);
+        }
+        return out;
+    }
+    if ggml_type == 144 {
+        let n_blks = src.len() / 10;
+        let mut out = vec![0u8; n_blks * 18];
+        for bi in 0..n_blks {
+            let sb = &src[bi * 10..(bi + 1) * 10];
+            let dst = &mut out[bi * 18..(bi + 1) * 18];
+            dst[0] = sb[0];
+            dst[1] = sb[1];
+            for j in 0..64 {
+                let bit = (sb[2 + (j >> 3)] >> (j & 7)) & 1;
+                let code = if bit != 0 { 2u8 } else { 0u8 };
+                dst[2 + (j >> 2)] |= code << ((j & 3) * 2);
+            }
+        }
+        return out;
+    }
     let (blk_elems, blk_bytes) = rad_gguf::ggml_type_block(ggml_type);
     let blk_elems = blk_elems as usize;
     let blk_bytes = blk_bytes as usize;
     let n_blks = src.len() / blk_bytes;
     let q2_per_blk = blk_elems / 64;
-    let mut out = vec![0u8; n_blks * q2_per_blk * 18];
-    let mut tmp = vec![0.0f32; blk_elems];
-    for bi in 0..n_blks {
-        let sb = &src[bi * blk_bytes..(bi + 1) * blk_bytes];
-        let d_bits = if ggml_type == 34 {
-            [sb[52], sb[53]]
-        } else {
-            [sb[64], sb[65]]
-        };
-        let d = f16_to_f32(u16::from_le_bytes(d_bits));
-        let inv = if d != 0.0f32 { 1.0f32 / d } else { 0.0f32 };
-        dequant_block_to_f32(ggml_type, sb, &mut tmp);
-        for q in 0..q2_per_blk {
-            let dst = &mut out[(bi * q2_per_blk + q) * 18..(bi * q2_per_blk + q + 1) * 18];
-            dst[0] = d_bits[0];
-            dst[1] = d_bits[1];
-            for j in 0..64 {
-                let t = (tmp[q * 64 + j] * inv).round().clamp(-1.0f32, 2.0f32) as i32;
-                let code = (t + 1) as u8;
-                dst[2 + (j >> 2)] |= (code & 3) << ((j & 3) * 2);
-            }
+    let out_stride = q2_per_blk * 18;
+    let mut out = vec![0u8; n_blks * out_stride];
+    let n_threads = std::thread::available_parallelism()
+        .map(|n| n.get())
+        .unwrap_or(4)
+        .min(16)
+        .max(1);
+    let blks_per_t = (n_blks + n_threads - 1) / n_threads;
+    std::thread::scope(|sc| {
+        for (ti, dst_chunk) in out.chunks_mut(blks_per_t * out_stride).enumerate() {
+            let b0 = ti * blks_per_t;
+            let cnt = dst_chunk.len() / out_stride;
+            let src_chunk = &src[b0 * blk_bytes..(b0 + cnt) * blk_bytes];
+            sc.spawn(move || {
+                let mut tmp = vec![0.0f32; blk_elems];
+                for bi in 0..cnt {
+                    let sb = &src_chunk[bi * blk_bytes..(bi + 1) * blk_bytes];
+                    let d_bits = match ggml_type {
+                        34 => [sb[52], sb[53]],
+                        143 => [sb[26], sb[27]],
+                        _ => [sb[64], sb[65]],
+                    };
+                    let d = f16_to_f32(u16::from_le_bytes(d_bits));
+                    let inv = if d != 0.0f32 { 1.0f32 / d } else { 0.0f32 };
+                    dequant_block_to_f32(ggml_type, sb, &mut tmp);
+                    for q in 0..q2_per_blk {
+                        let dst = &mut dst_chunk[bi * out_stride + q * 18..bi * out_stride + (q + 1) * 18];
+                        dst[0] = d_bits[0];
+                        dst[1] = d_bits[1];
+                        for j in 0..64 {
+                            let t = (tmp[q * 64 + j] * inv).round().clamp(-1.0f32, 2.0f32) as i32;
+                            let code = (t + 1) as u8;
+                            dst[2 + (j >> 2)] |= (code & 3) << ((j & 3) * 2);
+                        }
+                    }
+                }
+            });
         }
-    }
+    });
     out
 }
 

@@ -14,6 +14,24 @@ struct RadLlmGqaPreParams {
 };
 struct RadLlmActParams { int n; int B; int act_kind; int write_q8; };
 
+inline void mtl_store_q8_1_warp(device q8_1_blk* dst, float v, uint lane) {
+    float amax = simd_max(fabs(v));
+    float d = amax / 127.0f;
+    float inv_q = amax > 0.0f ? (127.0f / amax) : 0.0f;
+    int qi = clamp(int(rint(v * inv_q)), -127, 127);
+    int qsum = simd_sum(qi);
+    int q1 = simd_shuffle_down(qi, 1);
+    int q2 = simd_shuffle_down(qi, 2);
+    int q3 = simd_shuffle_down(qi, 3);
+    if (lane == 0u) {
+        dst->d = d;
+        dst->s = qsum;
+    }
+    if ((lane & 3u) == 0u) {
+        dst->q[lane >> 2] = char4(char(qi), char(q1), char(q2), char(q3));
+    }
+}
+
 kernel void mtl_rad_llm_embed_lookup(
     device const uchar* embd [[buffer(0)]],
     device const int* d_toks [[buffer(1)]],
@@ -38,6 +56,30 @@ kernel void mtl_rad_llm_embed_lookup(
             float d = float(as_type<half>(dh_bits));
             float q = float(char(blk[2 + j]));
             dst[i] = d * q * p.scale;
+        }
+    } else if (p.fmt == 41) {
+        int nblk = p.n_embd >> 7;
+        device const uchar* row = embd + ulong(tok) * ulong(nblk) * 18ul;
+        for (int i = int(tid); i < p.n_embd; i += int(tpg)) {
+            int bi = i >> 7;
+            int j = i & 127;
+            device const uchar* blk = row + ulong(bi) * 18ul;
+            ushort dh_bits = ushort(blk[0]) | (ushort(blk[1]) << 8);
+            float d = float(as_type<half>(dh_bits));
+            float sgn = ((blk[2 + (j >> 3)] >> (j & 7)) & 1u) ? 1.0f : -1.0f;
+            dst[i] = d * sgn * p.scale;
+        }
+    } else if (p.fmt == 42) {
+        int nblk = p.n_embd >> 6;
+        device const uchar* row = embd + ulong(tok) * ulong(nblk) * 18ul;
+        for (int i = int(tid); i < p.n_embd; i += int(tpg)) {
+            int bi = i >> 6;
+            int j = i & 63;
+            device const uchar* blk = row + ulong(bi) * 18ul;
+            ushort dh_bits = ushort(blk[0]) | (ushort(blk[1]) << 8);
+            float d = float(as_type<half>(dh_bits));
+            int q = int((blk[2 + (j >> 2)] >> ((j & 3) * 2)) & 3u) - 1;
+            dst[i] = d * float(q) * p.scale;
         }
     } else if (p.fmt == 30) {
         device const ushort* row = reinterpret_cast<device const ushort*>(embd) + ulong(tok) * ulong(p.n_embd);
@@ -1155,136 +1197,6 @@ kernel void mtl_attn_prefill_simd16(
     }
 }
 
-struct RadLlmLowBitParams { int n; int k; int B; };
-
-kernel void mtl_rad_llm_q1_0_dequant_f16(
-    const device uchar* W [[buffer(0)]],
-    device half* dst [[buffer(1)]],
-    constant RadLlmLowBitParams& p [[buffer(2)]],
-    uint2 tgid [[threadgroup_position_in_grid]],
-    uint tid [[thread_index_in_threadgroup]])
-{
-    int row = int(tgid.x);
-    int nblk = p.k >> 7;
-    if (row >= p.n) return;
-    const device uchar* wrow = W + ulong(row) * ulong(nblk) * 18ul;
-    device half4* drow = reinterpret_cast<device half4*>(dst + ulong(row) * ulong(p.k));
-    int total_u16 = nblk * 8;
-    for (int idx = int(tid); idx < total_u16; idx += 128) {
-        int bi = idx >> 3;
-        int sub = idx & 7;
-        const device ushort* bp16 = reinterpret_cast<const device ushort*>(wrow + ulong(bi) * 18ul);
-        ushort dh = bp16[0];
-        ushort nw = ~bp16[1 + sub];
-        ulong doff = ulong(bi) * 32ul + ulong(sub) * 4ul;
-        ushort4 s0 = (ushort4(nw << 15, nw << 14, nw << 13, nw << 12) & ushort4(0x8000u)) ^ ushort4(dh);
-        ushort4 s1 = (ushort4(nw << 11, nw << 10, nw << 9,  nw << 8)  & ushort4(0x8000u)) ^ ushort4(dh);
-        ushort4 s2 = (ushort4(nw << 7,  nw << 6,  nw << 5,  nw << 4)  & ushort4(0x8000u)) ^ ushort4(dh);
-        ushort4 s3 = (ushort4(nw << 3,  nw << 2,  nw << 1,  nw)       & ushort4(0x8000u)) ^ ushort4(dh);
-        drow[doff + 0] = as_type<half4>(s0);
-        drow[doff + 1] = as_type<half4>(s1);
-        drow[doff + 2] = as_type<half4>(s2);
-        drow[doff + 3] = as_type<half4>(s3);
-    }
-}
-
-kernel void mtl_rad_llm_q2_0_dequant_f16(
-    const device uchar* W [[buffer(0)]],
-    device half* dst [[buffer(1)]],
-    constant RadLlmLowBitParams& p [[buffer(2)]],
-    uint2 tgid [[threadgroup_position_in_grid]],
-    uint tid [[thread_index_in_threadgroup]])
-{
-    int row = int(tgid.x);
-    int nblk = p.k >> 6;
-    if (row >= p.n) return;
-    const device uchar* wrow = W + ulong(row) * ulong(nblk) * 18ul;
-    device half4* drow = reinterpret_cast<device half4*>(dst + ulong(row) * ulong(p.k));
-    int total_u16 = nblk * 8;
-    for (int idx = int(tid); idx < total_u16; idx += 128) {
-        int bi = idx >> 3;
-        int sub = idx & 7;
-        const device ushort* bp16 = reinterpret_cast<const device ushort*>(wrow + ulong(bi) * 18ul);
-        half d = as_type<half>(bp16[0]);
-        uint w16 = uint(bp16[1 + sub]);
-        ulong doff = ulong(bi) * 16ul + ulong(sub) * 2ul;
-        half4 wv0 = half4(int(w16 & 3u) - 1, int((w16 >> 2) & 3u) - 1, int((w16 >> 4) & 3u) - 1, int((w16 >> 6) & 3u) - 1);
-        half4 wv1 = half4(int((w16 >> 8) & 3u) - 1, int((w16 >> 10) & 3u) - 1, int((w16 >> 12) & 3u) - 1, int((w16 >> 14) & 3u) - 1);
-        drow[doff + 0] = wv0 * d;
-        drow[doff + 1] = wv1 * d;
-    }
-}
-
-kernel void mtl_rad_llm_gemm_q1_0(
-    const device uchar* W [[buffer(0)]],
-    const device float* X [[buffer(1)]],
-    device float* Y [[buffer(2)]],
-    constant RadLlmLowBitParams& p [[buffer(3)]],
-    uint2 tgid [[threadgroup_position_in_grid]],
-    uint tid [[thread_index_in_threadgroup]],
-    uint lane [[thread_index_in_simdgroup]],
-    uint sg [[simdgroup_index_in_threadgroup]])
-{
-    int row = int(tgid.x) * 4 + int(sg);
-    int bt = int(tgid.y);
-    if (row >= p.n || bt >= p.B) return;
-    int nblk = p.k >> 7;
-    const device uchar* wrow = W + ulong(row) * ulong(nblk) * 18ul;
-    const device float4* x4 = reinterpret_cast<const device float4*>(X + ulong(bt) * ulong(p.k));
-    int sub = int(lane & 7u);
-    int bi0 = int(lane >> 3u);
-    float acc = 0.0f;
-    for (int bi = bi0; bi < nblk; bi += 4) {
-        const device ushort* bp = reinterpret_cast<const device ushort*>(wrow + ulong(bi) * 18ul);
-        float d = float(as_type<half>(bp[0]));
-        uint nw = ~uint(bp[1 + sub]);
-        const device float4* xb = x4 + ulong(bi) * 32ul + ulong(sub) * 4ul;
-        uint4 m0 = uint4(nw << 31, nw << 30, nw << 29, nw << 28) & 0x80000000u;
-        uint4 m1 = uint4(nw << 27, nw << 26, nw << 25, nw << 24) & 0x80000000u;
-        uint4 m2 = uint4(nw << 23, nw << 22, nw << 21, nw << 20) & 0x80000000u;
-        uint4 m3 = uint4(nw << 19, nw << 18, nw << 17, nw << 16) & 0x80000000u;
-        float4 s = (as_type<float4>(as_type<uint4>(xb[0]) ^ m0) + as_type<float4>(as_type<uint4>(xb[1]) ^ m1))
-                 + (as_type<float4>(as_type<uint4>(xb[2]) ^ m2) + as_type<float4>(as_type<uint4>(xb[3]) ^ m3));
-        acc = fma((s.x + s.y) + (s.z + s.w), d, acc);
-    }
-    acc = simd_sum(acc);
-    if (lane == 0u) Y[ulong(bt) * ulong(p.n) + ulong(row)] = acc;
-}
-
-kernel void mtl_rad_llm_gemm_q2_0(
-    const device uchar* W [[buffer(0)]],
-    const device float* X [[buffer(1)]],
-    device float* Y [[buffer(2)]],
-    constant RadLlmLowBitParams& p [[buffer(3)]],
-    uint2 tgid [[threadgroup_position_in_grid]],
-    uint tid [[thread_index_in_threadgroup]],
-    uint lane [[thread_index_in_simdgroup]],
-    uint sg [[simdgroup_index_in_threadgroup]])
-{
-    int row = int(tgid.x) * 4 + int(sg);
-    int bt = int(tgid.y);
-    if (row >= p.n || bt >= p.B) return;
-    int nblk = p.k >> 6;
-    const device uchar* wrow = W + ulong(row) * ulong(nblk) * 18ul;
-    const device float4* x4 = reinterpret_cast<const device float4*>(X + ulong(bt) * ulong(p.k));
-    float acc = 0.0f;
-    for (int bi = int(lane); bi < nblk; bi += 32) {
-        const device ushort* bp = reinterpret_cast<const device ushort*>(wrow + ulong(bi) * 18ul);
-        float d = float(as_type<half>(bp[0]));
-        const device float4* xb = x4 + ulong(bi) * 16ul;
-        float bsum = 0.0f;
-        for (int s = 0; s < 8; ++s) {
-            uint w16 = uint(bp[1 + s]);
-            float4 wv0 = float4(int(w16 & 3u) - 1, int((w16 >> 2) & 3u) - 1, int((w16 >> 4) & 3u) - 1, int((w16 >> 6) & 3u) - 1);
-            float4 wv1 = float4(int((w16 >> 8) & 3u) - 1, int((w16 >> 10) & 3u) - 1, int((w16 >> 12) & 3u) - 1, int((w16 >> 14) & 3u) - 1);
-            bsum += dot(xb[s * 2 + 0], wv0) + dot(xb[s * 2 + 1], wv1);
-        }
-        acc = fma(bsum, d, acc);
-    }
-    acc = simd_sum(acc);
-    if (lane == 0u) Y[ulong(bt) * ulong(p.n) + ulong(row)] = acc;
-}
-
 struct RadLlmShortConvParams { int d_dim; int l_cache; int B; int write_q8; };
 
 kernel void mtl_rad_llm_lfm_shortconv(
@@ -1324,22 +1236,7 @@ kernel void mtl_rad_llm_lfm_shortconv(
     }
     for (int k = 0; k < slen; ++k) sc[k] = st[k];
     if (p.write_q8 != 0 && p.B == 1) {
-        float amax = simd_max(fabs(last_y));
-        float d = amax / 127.0f;
-        float inv_q = amax > 0.0f ? (127.0f / amax) : 0.0f;
-        int qi = clamp(int(rint(last_y * inv_q)), -127, 127);
-        int qsum = simd_sum(qi);
-        int q1 = simd_shuffle_down(qi, 1);
-        int q2 = simd_shuffle_down(qi, 2);
-        int q3 = simd_shuffle_down(qi, 3);
-        device q8_1_blk* dst = out_q8 + ulong(c >> 5);
-        if (lane == 0u) {
-            dst->d = d;
-            dst->s = qsum;
-        }
-        if ((lane & 3u) == 0u) {
-            dst->q[lane >> 2] = char4(char(qi), char(q1), char(q2), char(q3));
-        }
+        mtl_store_q8_1_warp(out_q8 + ulong(c >> 5), last_y, lane);
     }
 }
 
@@ -1360,22 +1257,7 @@ kernel void mtl_rad_llm_head_gate_mul(
     float v = attn_out[gid] * g;
     attn_out[gid] = v;
     if (p.write_q8 != 0 && p.B == 1) {
-        float amax = simd_max(fabs(v));
-        float d = amax / 127.0f;
-        float inv_q = amax > 0.0f ? (127.0f / amax) : 0.0f;
-        int qi = clamp(int(rint(v * inv_q)), -127, 127);
-        int qsum = simd_sum(qi);
-        int q1 = simd_shuffle_down(qi, 1);
-        int q2 = simd_shuffle_down(qi, 2);
-        int q3 = simd_shuffle_down(qi, 3);
-        device q8_1_blk* dst = out_q8 + ulong(gid >> 5);
-        if (lane == 0u) {
-            dst->d = d;
-            dst->s = qsum;
-        }
-        if ((lane & 3u) == 0u) {
-            dst->q[lane >> 2] = char4(char(qi), char(q1), char(q2), char(q3));
-        }
+        mtl_store_q8_1_warp(out_q8 + ulong(gid >> 5), v, lane);
     }
 }
 
@@ -1473,21 +1355,7 @@ kernel void mtl_rad_llm_post_res_rmsnorm_q8(
             float y = c_reg[k_it] * inv_c * (norm_w[i] + p.offset);
             nr[i] = y;
             if (p.write_q8 != 0) {
-                float amax = simd_max(fabs(y));
-                float d = amax / 127.0f;
-                float inv_q = amax > 0.0f ? (127.0f / amax) : 0.0f;
-                int qi = clamp(int(rint(y * inv_q)), -127, 127);
-                int qsum = simd_sum(qi);
-                int q1 = simd_shuffle_down(qi, 1);
-                int q2 = simd_shuffle_down(qi, 2);
-                int q3 = simd_shuffle_down(qi, 3);
-                if (lane == 0u) {
-                    qr[bi].d = d;
-                    qr[bi].s = qsum;
-                }
-                if ((lane & 3u) == 0u) {
-                    qr[bi].q[lane >> 2] = char4(char(qi), char(q1), char(q2), char(q3));
-                }
+                mtl_store_q8_1_warp(qr + bi, y, lane);
             }
         }
         return;
@@ -1548,21 +1416,7 @@ kernel void mtl_rad_llm_post_res_rmsnorm_q8(
             int i = (bi << 5) + int(lane);
             float y = cr[i] * inv_c * (norm_w[i] + p.offset);
             nr[i] = y;
-            float amax = simd_max(fabs(y));
-            float d = amax / 127.0f;
-            float inv_q = amax > 0.0f ? (127.0f / amax) : 0.0f;
-            int qi = clamp(int(rint(y * inv_q)), -127, 127);
-            int qsum = simd_sum(qi);
-            int q1 = simd_shuffle_down(qi, 1);
-            int q2 = simd_shuffle_down(qi, 2);
-            int q3 = simd_shuffle_down(qi, 3);
-            if (lane == 0u) {
-                qr[bi].d = d;
-                qr[bi].s = qsum;
-            }
-            if ((lane & 3u) == 0u) {
-                qr[bi].q[lane >> 2] = char4(char(qi), char(q1), char(q2), char(q3));
-            }
+            mtl_store_q8_1_warp(qr + bi, y, lane);
         }
     } else {
         for (int i = int(tid); i < p.n; i += 256) {
@@ -1656,22 +1510,7 @@ kernel void mtl_nax_gu_act_q8_q4_tp_b1(
             ? (0.5f * g * (1.0f + tanh(0.7978845608f * (g + 0.044715f * g * g * g))))
             : (g / (1.0f + exp(-g)));
         float y = (row_base + int(tid) < p.n_ff) ? (act * u) : 0.0f;
-        float amax = simd_max(fabs(y));
-        float d = amax / 127.0f;
-        float inv_q = amax > 0.0f ? (127.0f / amax) : 0.0f;
-        int qi = clamp(int(rint(y * inv_q)), -127, 127);
-        int qsum = simd_sum(qi);
-        int q1 = simd_shuffle_down(qi, 1);
-        int q2 = simd_shuffle_down(qi, 2);
-        int q3 = simd_shuffle_down(qi, 3);
-        device q8_1_blk* dst = out_q8 + ulong(n_tile);
-        if (lane == 0u) {
-            dst->d = d;
-            dst->s = qsum;
-        }
-        if ((lane & 3u) == 0u) {
-            dst->q[lane >> 2] = char4(char(qi), char(q1), char(q2), char(q3));
-        }
+        mtl_store_q8_1_warp(out_q8 + ulong(n_tile), y, lane);
     }
 }
 
@@ -1809,22 +1648,7 @@ kernel void mtl_rad_llm_gu_act_q8_q4_b1(
             ? (0.5f * g * (1.0f + tanh(0.7978845608f * (g + 0.044715f * g * g * g))))
             : (g / (1.0f + exp(-g)));
         float y = (row_base + int(tid) < p.n_ff) ? (act * u) : 0.0f;
-        float amax = simd_max(fabs(y));
-        float d = amax / 127.0f;
-        float inv_q = amax > 0.0f ? (127.0f / amax) : 0.0f;
-        int qi = clamp(int(rint(y * inv_q)), -127, 127);
-        int qsum = simd_sum(qi);
-        int q1 = simd_shuffle_down(qi, 1);
-        int q2 = simd_shuffle_down(qi, 2);
-        int q3 = simd_shuffle_down(qi, 3);
-        device q8_1_blk* dst = out_q8 + ulong(n_tile);
-        if (lane == 0u) {
-            dst->d = d;
-            dst->s = qsum;
-        }
-        if ((lane & 3u) == 0u) {
-            dst->q[lane >> 2] = char4(char(qi), char(q1), char(q2), char(q3));
-        }
+        mtl_store_q8_1_warp(out_q8 + ulong(n_tile), y, lane);
     }
 }
 

@@ -587,6 +587,29 @@ impl StandardLlm {
             mlp.w_down.matmul_prequant(s, act_q8, act_buf, out_f32, 1)?;
             return Ok(());
         }
+        if b == 1
+            && mlp.w_gate.fmt == LinearFormat::Q2_0
+            && mlp.w_up.fmt == LinearFormat::Q2_0
+            && mlp.w_gate.bias.is_none()
+            && mlp.w_up.bias.is_none()
+            && mlp.w_down.fmt == LinearFormat::Q2_0
+            && (mlp.w_gate.n_in & 63) == 0
+        {
+            unsafe {
+                ops_ext::rad_llm_gu_act_q2_0_b1(
+                    s,
+                    mlp.w_gate.w.ptr as *const u8,
+                    mlp.w_up.w.ptr as *const u8,
+                    x_f32,
+                    act_buf,
+                    n_ff,
+                    mlp.w_gate.n_in as i32,
+                    act_i,
+                );
+            }
+            mlp.w_down.matmul_prequant(s, xq_scratch, act_buf, out_f32, 1)?;
+            return Ok(());
+        }
         mlp.w_gate.matmul_prequant(s, x_q8, x_f32, gate_buf, b)?;
         mlp.w_up.matmul_prequant(s, x_q8, x_f32, up_buf, b)?;
         let need_q8 = match mlp.w_down.fmt {
@@ -730,7 +753,12 @@ impl StandardLlm {
             let ffn_q8_ready;
             {
                 let layer = &self.layers[li];
-                let attn_fuse_q8 = if b == 1 && (n_embd & 31) == 0 { 1 } else { 0 };
+                let attn_needs_q8 = match &layer.attn {
+                    StdAttn::ShortConv(sc) => matches!(sc.in_proj.fmt, LinearFormat::Q4_0 | LinearFormat::Q8_0),
+                    StdAttn::Gqa(gqa) => matches!(gqa.wq.fmt, LinearFormat::Q4_0 | LinearFormat::Q8_0),
+                    StdAttn::Mla(_) => true,
+                };
+                let attn_fuse_q8 = if b == 1 && attn_needs_q8 && (n_embd & 31) == 0 { 1 } else { 0 };
                 let delta_ptr = if has_pending_res { self.proj_out.ptr as *const f32 } else { std::ptr::null() };
                 let post_ptr = if has_pending_res { pending_post_ffn } else { std::ptr::null() };
                 unsafe {
@@ -748,7 +776,7 @@ impl StandardLlm {
                         self.cfg.norm_weight_offset,
                         attn_fuse_q8,
                     );
-                    if attn_fuse_q8 == 0 {
+                    if attn_needs_q8 && attn_fuse_q8 == 0 {
                         ops::rad_quantize_q8_1(s, self.norm_buf.ptr as *const f32, self.xq_buf.ptr, n_embd, b as i32);
                     }
                 }
@@ -806,6 +834,30 @@ impl StandardLlm {
                                     gqa.wk.w.ptr as *const u8,
                                     gqa.wv.w.ptr as *const u8,
                                     self.xq_buf.ptr,
+                                    self.q_buf.ptr as *mut f32,
+                                    self.k_buf.ptr as *mut f32,
+                                    self.v_buf.ptr as *mut f32,
+                                    gqa.wq.n_out as i32,
+                                    gqa.wk.n_out as i32,
+                                    gqa.wq.n_in as i32,
+                                );
+                            }
+                        } else if b == 1
+                            && gqa.wq.fmt == LinearFormat::Q2_0
+                            && gqa.wk.fmt == LinearFormat::Q2_0
+                            && gqa.wv.fmt == LinearFormat::Q2_0
+                            && gqa.wq.bias.is_none()
+                            && gqa.wk.bias.is_none()
+                            && gqa.wv.bias.is_none()
+                            && (gqa.wq.n_in & 63) == 0
+                        {
+                            unsafe {
+                                ops_ext::rad_llm_qkv_q2_0_b1(
+                                    s,
+                                    gqa.wq.w.ptr as *const u8,
+                                    gqa.wk.w.ptr as *const u8,
+                                    gqa.wv.w.ptr as *const u8,
+                                    self.norm_buf.ptr as *const f32,
                                     self.q_buf.ptr as *mut f32,
                                     self.k_buf.ptr as *mut f32,
                                     self.v_buf.ptr as *mut f32,
@@ -989,7 +1041,11 @@ impl StandardLlm {
                     }
                 }
                 let pan_ptr = layer.post_attn_norm.as_ref().map(|d| d.ptr as *const f32).unwrap_or(std::ptr::null());
-                let ffn_fuse_q8 = if b == 1 && matches!(layer.ffn, StdFfn::Dense(_)) && (n_embd & 31) == 0 {
+                let ffn_needs_q8 = match &layer.ffn {
+                    StdFfn::Dense(mlp) => matches!(mlp.w_gate.fmt, LinearFormat::Q4_0 | LinearFormat::Q8_0),
+                    StdFfn::Moe(_) => false,
+                };
+                let ffn_fuse_q8 = if b == 1 && ffn_needs_q8 && (n_embd & 31) == 0 {
                     1
                 } else {
                     0
@@ -1010,7 +1066,7 @@ impl StandardLlm {
                         ffn_fuse_q8,
                     );
                 }
-                ffn_q8_ready = ffn_fuse_q8 != 0;
+                ffn_q8_ready = !ffn_needs_q8 || ffn_fuse_q8 != 0;
             }
 
             match &self.layers[li].ffn {
@@ -1170,8 +1226,28 @@ impl StandardLlm {
             head.matmul(s, self.norm_buf.ptr as *const f32, self.xq_buf.ptr, self.logits_buf.ptr as *mut f32, 1)?;
         } else {
             unsafe {
-                ops::rad_quantize_q8_1(s, self.norm_buf.ptr as *const f32, self.xq_buf.ptr, n_embd, 1);
-                if self.tok_embd_fmt == 2 {
+                if self.tok_embd_fmt == 41 {
+                    ops_ext::rad_llm_gemm_q1_0(
+                        s,
+                        self.tok_embd.ptr as *const u8,
+                        self.norm_buf.ptr as *const f32,
+                        self.logits_buf.ptr as *mut f32,
+                        self.cfg.vocab_size as i32,
+                        n_embd,
+                        1,
+                    );
+                } else if self.tok_embd_fmt == 42 {
+                    ops_ext::rad_llm_gemm_q2_0(
+                        s,
+                        self.tok_embd.ptr as *const u8,
+                        self.norm_buf.ptr as *const f32,
+                        self.logits_buf.ptr as *mut f32,
+                        self.cfg.vocab_size as i32,
+                        n_embd,
+                        1,
+                    );
+                } else if self.tok_embd_fmt == 2 {
+                    ops::rad_quantize_q8_1(s, self.norm_buf.ptr as *const f32, self.xq_buf.ptr, n_embd, 1);
                     ops::rad_gemm_q4_0_sudot4(
                         s,
                         self.tok_embd.ptr as *const u8,
@@ -1182,6 +1258,7 @@ impl StandardLlm {
                         1,
                     );
                 } else {
+                    ops::rad_quantize_q8_1(s, self.norm_buf.ptr as *const f32, self.xq_buf.ptr, n_embd, 1);
                     ops::rad_gemm_q8_0_sudot4(
                         s,
                         self.tok_embd.ptr as *const u8,
