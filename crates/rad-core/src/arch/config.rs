@@ -14,11 +14,15 @@ pub enum ArchKind {
     Gemma,
     DeepSeek,
     Glm4,
+    GlmDsa,
+    Glm5Next,
     Phi4,
     GptOss,
     MiniMax,
     Olmo,
     Cohere,
+    Lfm,
+    Bonsai,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -65,6 +69,22 @@ pub struct LlmConfig {
     pub moe_router_scale: f32,
     pub first_k_dense_replace: usize,
     pub moe_layer_step: usize,
+    pub q_lora_rank: usize,
+    pub kv_lora_rank: usize,
+    pub qk_nope_head_dim: usize,
+    pub qk_rope_head_dim: usize,
+    pub v_head_dim: usize,
+    pub hc_mult: usize,
+    pub hc_sinkhorn_iters: usize,
+    pub hc_eps: f32,
+    pub kda_head_dim: usize,
+    pub ssm_d_conv: usize,
+    pub layer_is_linear: Vec<bool>,
+    pub indexer_n_head: usize,
+    pub indexer_head_size: usize,
+    pub indexer_top_k: usize,
+    pub indexer_kpool: usize,
+    pub swiglu_clamp: f32,
     pub eos_token_ids: Vec<i32>,
     pub pad_token_id: i32,
     pub layer_prefix: String,
@@ -102,20 +122,24 @@ impl LlmConfig {
     fn map_arch(name: &str) -> ArchKind {
         match name {
             "inkling2_loop" | "inkling2" => ArchKind::Inkling2,
-            "qwen3moe" | "qwen3_moe" | "qwen3_5_moe" | "qwen3_5_moe_text" | "qwen35moe" => ArchKind::Qwen3Moe,
-            "qwen3" | "qwen3vl" | "qwen3_vl" | "qwen3_vl_text" | "qwen35" | "qwen3_5" | "qwen3_5_text" => ArchKind::Qwen3,
+            "qwen3moe" | "qwen3_moe" | "qwen3_5_moe" | "qwen3_5_moe_text" | "qwen35moe" | "qwen3_8_moe" => ArchKind::Qwen3Moe,
+            "qwen3" | "qwen3vl" | "qwen3_vl" | "qwen3_vl_text" | "qwen35" | "qwen3_5" | "qwen3_5_text" | "qwen3_8" | "qwen38" => ArchKind::Qwen3,
             "qwen2" | "qwen2vl" | "qwen2_vl" | "qwen2_5_vl" => ArchKind::Qwen2,
             "gemma" | "gemma2" | "gemma3" | "gemma3_text" | "gemma3n" | "gemma4" | "gemma4_text" => ArchKind::Gemma,
             "llama4" | "llama4_text" => ArchKind::Llama4,
             "mixtral" => ArchKind::Mixtral,
             "mistral" | "mistral3" | "ministral" | "pixtral" => ArchKind::Mistral,
             "deepseek2" | "deepseek3" | "deepseek_v3" | "deepseek_v4" => ArchKind::DeepSeek,
-            "glm4" | "glm4_moe" | "glm4moe" | "chatglm" => ArchKind::Glm4,
+            "glm5-next" | "glm5_next" | "glm5next" => ArchKind::Glm5Next,
+            "glm_moe_dsa" | "glm-dsa" | "glm_dsa" | "glm5" | "glm5_moe" => ArchKind::GlmDsa,
+            "glm4" | "glm4_moe" | "glm4moe" | "glm4_5" | "glm4_5_moe" | "chatglm" => ArchKind::Glm4,
             "phi3" | "phi4" | "phi4_multimodal" => ArchKind::Phi4,
             "gpt_oss" | "gptoss" => ArchKind::GptOss,
             "minimax" | "minimax_m2" | "minimax2" => ArchKind::MiniMax,
             "olmo2" | "olmo3" => ArchKind::Olmo,
             "cohere" | "cohere2" | "command-a" => ArchKind::Cohere,
+            "lfm" | "lfm2" | "lfm2moe" | "lfm3" | "lfm3_vl" => ArchKind::Lfm,
+            "bonsai" | "bitnet" | "bitnet_b158" => ArchKind::Bonsai,
             _ => ArchKind::Llama,
         }
     }
@@ -196,9 +220,34 @@ impl LlmConfig {
             .unwrap_or(n_ff_exp * n_shared_expert.max(1));
         let first_k_dense_replace = g.kv_u64(&format!("{p}.leading_dense_block_count")).unwrap_or(0) as usize;
         let moe_layer_step = g.kv_u64(&format!("{p}.interleave_moe_layer_step")).unwrap_or(1) as usize;
-        let moe_sigmoid_router = matches!(arch, ArchKind::DeepSeek | ArchKind::Llama4 | ArchKind::Glm4 | ArchKind::MiniMax);
+        let moe_sigmoid_router = matches!(
+            arch,
+            ArchKind::DeepSeek | ArchKind::Llama4 | ArchKind::Glm4 | ArchKind::GlmDsa | ArchKind::Glm5Next | ArchKind::MiniMax
+        );
         let moe_norm_topk = !matches!(arch, ArchKind::Llama4);
         let moe_router_scale = g.kv_f32(&format!("{p}.expert_weights_scale")).unwrap_or(1.0);
+        let q_lora_rank = g.kv_u64(&format!("{p}.attention.q_lora_rank")).unwrap_or(0) as usize;
+        let kv_lora_rank = g.kv_u64(&format!("{p}.attention.kv_lora_rank")).unwrap_or(0) as usize;
+        let key_mla = g.kv_u64(&format!("{p}.attention.key_length_mla")).unwrap_or(0) as usize;
+        let v_head_dim = g.kv_u64(&format!("{p}.attention.value_length_mla")).unwrap_or(head_dim as u64) as usize;
+        let qk_rope_head_dim = if key_mla > 0 { rope_dim.min(key_mla) } else { 0 };
+        let qk_nope_head_dim = key_mla.saturating_sub(qk_rope_head_dim);
+        let hc_mult = g.kv_u64(&format!("{p}.hyper_connection.count")).unwrap_or(1) as usize;
+        let hc_sinkhorn_iters = g.kv_u64(&format!("{p}.hyper_connection.sinkhorn_iterations")).unwrap_or(20) as usize;
+        let hc_eps = g.kv_f32(&format!("{p}.hyper_connection.epsilon")).unwrap_or(1e-6);
+        let kda_head_dim = g.kv_u64(&format!("{p}.kda.head_dim")).unwrap_or(0) as usize;
+        let ssm_d_conv = g.kv_u64(&format!("{p}.ssm.conv_kernel")).unwrap_or(0) as usize;
+        let mut layer_is_linear = vec![false; n_layer];
+        if let Some(kv_arr) = g.kv_u32_arr(&format!("{p}.attention.head_count_kv")) {
+            for (li, &v) in kv_arr.iter().enumerate().take(n_layer) {
+                layer_is_linear[li] = v == 0;
+            }
+        }
+        let indexer_n_head = g.kv_u64(&format!("{p}.attention.indexer.head_count")).unwrap_or(0) as usize;
+        let indexer_head_size = g.kv_u64(&format!("{p}.attention.indexer.key_length")).unwrap_or(0) as usize;
+        let indexer_top_k = g.kv_u64(&format!("{p}.attention.indexer.top_k")).unwrap_or(0) as usize;
+        let indexer_kpool = g.kv_u64(&format!("{p}.attention.indexer.kpool")).unwrap_or(1) as usize;
+        let swiglu_clamp = g.kv_f32(&format!("{p}.swiglu_clamp_exp")).unwrap_or(0.0);
         let mut eos = Vec::new();
         if let Some(e) = g.kv_u64("tokenizer.ggml.eos_token_id") {
             eos.push(e as i32);
@@ -249,6 +298,22 @@ impl LlmConfig {
             moe_router_scale,
             first_k_dense_replace,
             moe_layer_step,
+            q_lora_rank,
+            kv_lora_rank,
+            qk_nope_head_dim,
+            qk_rope_head_dim,
+            v_head_dim,
+            hc_mult,
+            hc_sinkhorn_iters,
+            hc_eps,
+            kda_head_dim,
+            ssm_d_conv,
+            layer_is_linear,
+            indexer_n_head,
+            indexer_head_size,
+            indexer_top_k,
+            indexer_kpool,
+            swiglu_clamp,
             eos_token_ids: eos,
             pad_token_id,
             layer_prefix: "blk.".to_string(),
@@ -391,8 +456,34 @@ impl LlmConfig {
             .get("scoring_func")
             .and_then(|v| v.as_str())
             .map(|s| s == "sigmoid")
-            .unwrap_or(matches!(arch, ArchKind::DeepSeek | ArchKind::Llama4 | ArchKind::Glm4 | ArchKind::MiniMax));
+            .unwrap_or(matches!(
+                arch,
+                ArchKind::DeepSeek | ArchKind::Llama4 | ArchKind::Glm4 | ArchKind::GlmDsa | ArchKind::Glm5Next | ArchKind::MiniMax
+            ));
         let moe_router_scale = tc.get("routed_scaling_factor").and_then(|v| v.as_f64()).unwrap_or(1.0) as f32;
+        let q_lora_rank = tc.get("q_lora_rank").and_then(|v| v.as_u64()).unwrap_or(0) as usize;
+        let kv_lora_rank = tc.get("kv_lora_rank").and_then(|v| v.as_u64()).unwrap_or(0) as usize;
+        let qk_nope_head_dim = tc.get("qk_nope_head_dim").and_then(|v| v.as_u64()).unwrap_or(0) as usize;
+        let qk_rope_head_dim = tc.get("qk_rope_head_dim").and_then(|v| v.as_u64()).unwrap_or(0) as usize;
+        let v_head_dim = tc.get("v_head_dim").and_then(|v| v.as_u64()).unwrap_or(head_dim as u64) as usize;
+        let hc_mult = tc.get("hc_mult").or_else(|| tc.get("mhc_streams")).and_then(|v| v.as_u64()).unwrap_or(1) as usize;
+        let hc_sinkhorn_iters = tc.get("hc_sinkhorn_iters").and_then(|v| v.as_u64()).unwrap_or(20) as usize;
+        let hc_eps = tc.get("hc_eps").and_then(|v| v.as_f64()).unwrap_or(1e-6) as f32;
+        let kda_head_dim = tc.get("kda_head_dim").or_else(|| tc.get("linear_key_head_dim")).and_then(|v| v.as_u64()).unwrap_or(0) as usize;
+        let ssm_d_conv = tc.get("conv_kernel").or_else(|| tc.get("linear_conv_kernel_dim")).and_then(|v| v.as_u64()).unwrap_or(0) as usize;
+        let mut layer_is_linear = vec![false; n_layer];
+        if let Some(lt) = tc.get("layer_types").and_then(|v| v.as_array()) {
+            for (li, entry) in lt.iter().enumerate().take(n_layer) {
+                if let Some(s) = entry.as_str() {
+                    layer_is_linear[li] = s.contains("linear") || s.contains("kda") || s.contains("conv");
+                }
+            }
+        }
+        let indexer_n_head = tc.get("index_n_heads").or_else(|| tc.get("indexer_n_head")).and_then(|v| v.as_u64()).unwrap_or(0) as usize;
+        let indexer_head_size = tc.get("index_head_dim").or_else(|| tc.get("indexer_head_size")).and_then(|v| v.as_u64()).unwrap_or(0) as usize;
+        let indexer_top_k = tc.get("index_topk").or_else(|| tc.get("indexer_top_k")).and_then(|v| v.as_u64()).unwrap_or(0) as usize;
+        let indexer_kpool = tc.get("indexer_kpool").and_then(|v| v.as_u64()).unwrap_or(1) as usize;
+        let swiglu_clamp = tc.get("swiglu_clamp").and_then(|v| v.as_f64()).unwrap_or(0.0) as f32;
         let mut eos = Vec::new();
         if let Some(ev) = tc.get("eos_token_id").or_else(|| root_cfg.get("eos_token_id")) {
             if let Some(id) = ev.as_i64() {
@@ -450,6 +541,22 @@ impl LlmConfig {
             moe_router_scale,
             first_k_dense_replace,
             moe_layer_step,
+            q_lora_rank,
+            kv_lora_rank,
+            qk_nope_head_dim,
+            qk_rope_head_dim,
+            v_head_dim,
+            hc_mult,
+            hc_sinkhorn_iters,
+            hc_eps,
+            kda_head_dim,
+            ssm_d_conv,
+            layer_is_linear,
+            indexer_n_head,
+            indexer_head_size,
+            indexer_top_k,
+            indexer_kpool,
+            swiglu_clamp,
             eos_token_ids: eos,
             pad_token_id,
             layer_prefix,

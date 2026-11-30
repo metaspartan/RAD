@@ -4,6 +4,8 @@ use crate::ops;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum LinearFormat {
+    Q1_0,
+    Q2_0,
     Q4_0,
     Q8_0,
     Bf16,
@@ -32,6 +34,12 @@ impl GpuLinear {
         let b = batch as i32;
         let rc = unsafe {
             match self.fmt {
+                LinearFormat::Q1_0 => {
+                    crate::arch::ops_ext::rad_llm_gemm_q1_0(stream, self.w.ptr as *const u8, x_f32, y_f32, n, k, b)
+                }
+                LinearFormat::Q2_0 => {
+                    crate::arch::ops_ext::rad_llm_gemm_q2_0(stream, self.w.ptr as *const u8, x_f32, y_f32, n, k, b)
+                }
                 LinearFormat::Q4_0 => {
                     let qrc = ops::rad_quantize_q8_1(stream, x_f32, x_q8_scratch, k, b);
                     if qrc != 0 {
@@ -97,6 +105,12 @@ impl GpuLinear {
         let b = batch as i32;
         let rc = unsafe {
             match self.fmt {
+                LinearFormat::Q1_0 => {
+                    crate::arch::ops_ext::rad_llm_gemm_q1_0(stream, self.w.ptr as *const u8, x_f32, y_f32, n, k, b)
+                }
+                LinearFormat::Q2_0 => {
+                    crate::arch::ops_ext::rad_llm_gemm_q2_0(stream, self.w.ptr as *const u8, x_f32, y_f32, n, k, b)
+                }
                 LinearFormat::Q4_0 => {
                     if b >= 8 {
                         ops::rad_gemm_q4_0_wmma(stream, self.w.ptr as *const u8, x_q8, y_f32, n, k, b)

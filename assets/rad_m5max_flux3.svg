@@ -1,0 +1,85 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 960 502" width="960" height="502">
+  <defs>
+    <linearGradient id="bg" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="#0b1020"/>
+      <stop offset="100%" stop-color="#11192e"/>
+    </linearGradient>
+    <linearGradient id="emeraldGrad" x1="0" y1="0" x2="1" y2="0">
+      <stop offset="0%" stop-color="#059669"/>
+      <stop offset="100%" stop-color="#34d399"/>
+    </linearGradient>
+    <linearGradient id="cyanGrad" x1="0" y1="0" x2="1" y2="0">
+      <stop offset="0%" stop-color="#0284c7"/>
+      <stop offset="100%" stop-color="#38bdf8"/>
+    </linearGradient>
+    <linearGradient id="amberGrad" x1="0" y1="0" x2="1" y2="0">
+      <stop offset="0%" stop-color="#d97706"/>
+      <stop offset="100%" stop-color="#fbbf24"/>
+    </linearGradient>
+    <linearGradient id="violetGrad" x1="0" y1="0" x2="1" y2="0">
+      <stop offset="0%" stop-color="#7c3aed"/>
+      <stop offset="100%" stop-color="#a78bfa"/>
+    </linearGradient>
+    <linearGradient id="slateGrad" x1="0" y1="0" x2="1" y2="0">
+      <stop offset="0%" stop-color="#475569"/>
+      <stop offset="100%" stop-color="#64748b"/>
+    </linearGradient>
+    <linearGradient id="roseGrad" x1="0" y1="0" x2="1" y2="0">
+      <stop offset="0%" stop-color="#e11d48"/>
+      <stop offset="100%" stop-color="#fb7185"/>
+    </linearGradient>
+  </defs>
+  <rect width="960" height="502" rx="16" fill="url(#bg)"/>
+  <rect x="1" y="1" width="958" height="500" rx="15" fill="none" stroke="#1e293b" stroke-width="2"/>
+  <text x="36" y="44" font-family="system-ui, -apple-system, Segoe UI, Roboto, sans-serif" font-size="22" font-weight="700" fill="#f8fafc">Apple M5 Max: FLUX.3 Klein 9B Image Generation (512px to 4K, 4-bit)</text>
+  <text x="36" y="68" font-family="system-ui, -apple-system, Segoe UI, Roboto, sans-serif" font-size="13" fill="#94a3b8">RAD (128x128 INT8 NAX + SageAttention2 + Fused CHW VAE) vs mflux 0.24.0 &amp; RAD FP16 | Lower is Better</text>
+  <rect x="36" y="84" width="12" height="12" rx="3" fill="url(#emeraldGrad)"/>
+  <text x="54" y="95" font-family="system-ui, -apple-system, Segoe UI, Roboto, sans-serif" font-size="12" font-weight="600" fill="#34d399">RAD (NAX INT8 + SageAttn2 + Fused CHW VAE)</text>
+  <rect x="360" y="84" width="12" height="12" rx="3" fill="url(#amberGrad)"/>
+  <text x="378" y="95" font-family="system-ui, -apple-system, Segoe UI, Roboto, sans-serif" font-size="12" fill="#94a3b8">mflux 0.24.0 (MLX 0.32.5, quantize=4)</text>
+  <rect x="640" y="84" width="12" height="12" rx="3" fill="url(#slateGrad)"/>
+  <text x="658" y="95" font-family="system-ui, -apple-system, Segoe UI, Roboto, sans-serif" font-size="12" fill="#94a3b8">RAD FP16 Baseline</text>
+  <text x="36" y="144" font-family="system-ui, -apple-system, Segoe UI, Roboto, sans-serif" font-size="12.5" font-weight="600" fill="#e2e8f0">512 x 512 (4 steps)</text>
+  <rect x="215" y="122" width="225.2" height="14" rx="4" fill="url(#emeraldGrad)"/>
+  <text x="448.1" y="133" font-family="system-ui, -apple-system, Segoe UI, Roboto, sans-serif" font-size="11.5" font-weight="700" fill="#34d399">0.79 s (1.28x vs mflux, 2.00x vs FP16)</text>
+  <rect x="215" y="139" width="287.9" height="11" rx="3" fill="url(#amberGrad)"/>
+  <text x="510.9" y="148" font-family="system-ui, -apple-system, Segoe UI, Roboto, sans-serif" font-size="10.5" fill="#fcd34d">1.01 s</text>
+  <rect x="215" y="152" width="450.3" height="9" rx="3" fill="url(#slateGrad)"/>
+  <text x="673.3" y="160" font-family="system-ui, -apple-system, Segoe UI, Roboto, sans-serif" font-size="10" fill="#94a3b8">1.58 s</text>
+  <text x="36" y="202" font-family="system-ui, -apple-system, Segoe UI, Roboto, sans-serif" font-size="12.5" font-weight="600" fill="#e2e8f0">512 x 512 (16 steps)</text>
+  <rect x="215" y="180" width="306.5" height="14" rx="4" fill="url(#emeraldGrad)"/>
+  <text x="529.5" y="191" font-family="system-ui, -apple-system, Segoe UI, Roboto, sans-serif" font-size="11.5" font-weight="700" fill="#34d399">2.42 s (1.40x vs mflux, 1.62x vs FP16)</text>
+  <rect x="215" y="197" width="430.7" height="11" rx="3" fill="url(#amberGrad)"/>
+  <text x="653.7" y="206" font-family="system-ui, -apple-system, Segoe UI, Roboto, sans-serif" font-size="10.5" fill="#fcd34d">3.40 s</text>
+  <rect x="215" y="210" width="495.3" height="9" rx="3" fill="url(#slateGrad)"/>
+  <text x="718.3" y="218" font-family="system-ui, -apple-system, Segoe UI, Roboto, sans-serif" font-size="10" fill="#94a3b8">3.91 s</text>
+  <text x="36" y="260" font-family="system-ui, -apple-system, Segoe UI, Roboto, sans-serif" font-size="12.5" font-weight="600" fill="#e2e8f0">1024 x 1024 (4 steps)</text>
+  <rect x="215" y="238" width="300.5" height="14" rx="4" fill="url(#emeraldGrad)"/>
+  <text x="523.5" y="249" font-family="system-ui, -apple-system, Segoe UI, Roboto, sans-serif" font-size="11.5" font-weight="700" fill="#34d399">2.90 s (1.61x vs mflux, 1.66x vs FP16)</text>
+  <rect x="215" y="255" width="485.0" height="11" rx="3" fill="url(#amberGrad)"/>
+  <text x="708.0" y="264" font-family="system-ui, -apple-system, Segoe UI, Roboto, sans-serif" font-size="10.5" fill="#fcd34d">4.68 s</text>
+  <rect x="215" y="268" width="497.5" height="9" rx="3" fill="url(#slateGrad)"/>
+  <text x="720.5" y="276" font-family="system-ui, -apple-system, Segoe UI, Roboto, sans-serif" font-size="10" fill="#94a3b8">4.80 s</text>
+  <text x="36" y="318" font-family="system-ui, -apple-system, Segoe UI, Roboto, sans-serif" font-size="12.5" font-weight="600" fill="#e2e8f0">1024 x 1024 (16 steps)</text>
+  <rect x="215" y="296" width="295.5" height="14" rx="4" fill="url(#emeraldGrad)"/>
+  <text x="518.5" y="307" font-family="system-ui, -apple-system, Segoe UI, Roboto, sans-serif" font-size="11.5" font-weight="700" fill="#34d399">9.85 s (1.67x vs mflux, 1.70x vs FP16)</text>
+  <rect x="215" y="313" width="493.8" height="11" rx="3" fill="url(#amberGrad)"/>
+  <text x="716.8" y="322" font-family="system-ui, -apple-system, Segoe UI, Roboto, sans-serif" font-size="10.5" fill="#fcd34d">16.46 s</text>
+  <rect x="215" y="326" width="502.2" height="9" rx="3" fill="url(#slateGrad)"/>
+  <text x="725.2" y="334" font-family="system-ui, -apple-system, Segoe UI, Roboto, sans-serif" font-size="10" fill="#94a3b8">16.74 s</text>
+  <text x="36" y="376" font-family="system-ui, -apple-system, Segoe UI, Roboto, sans-serif" font-size="12.5" font-weight="600" fill="#e2e8f0">2048 x 2048 2K (4 steps)</text>
+  <rect x="215" y="354" width="242.9" height="14" rx="4" fill="url(#emeraldGrad)"/>
+  <text x="465.9" y="365" font-family="system-ui, -apple-system, Segoe UI, Roboto, sans-serif" font-size="11.5" font-weight="700" fill="#34d399">17.90 s (1.78x vs mflux, 2.16x vs FP16)</text>
+  <rect x="215" y="371" width="432.4" height="11" rx="3" fill="url(#amberGrad)"/>
+  <text x="655.4" y="380" font-family="system-ui, -apple-system, Segoe UI, Roboto, sans-serif" font-size="10.5" fill="#fcd34d">31.86 s</text>
+  <rect x="215" y="384" width="524.3" height="9" rx="3" fill="url(#slateGrad)"/>
+  <text x="747.3" y="392" font-family="system-ui, -apple-system, Segoe UI, Roboto, sans-serif" font-size="10" fill="#94a3b8">38.63 s</text>
+  <text x="36" y="434" font-family="system-ui, -apple-system, Segoe UI, Roboto, sans-serif" font-size="12.5" font-weight="600" fill="#e2e8f0">3840 x 2160 4K (4 steps)</text>
+  <rect x="215" y="412" width="251.5" height="14" rx="4" fill="url(#emeraldGrad)"/>
+  <text x="474.5" y="423" font-family="system-ui, -apple-system, Segoe UI, Roboto, sans-serif" font-size="11.5" font-weight="700" fill="#34d399">52.06 s (1.71x vs mflux, 2.10x vs FP16)</text>
+  <rect x="215" y="429" width="431.3" height="11" rx="3" fill="url(#amberGrad)"/>
+  <text x="654.3" y="438" font-family="system-ui, -apple-system, Segoe UI, Roboto, sans-serif" font-size="10.5" fill="#fcd34d">89.28 s</text>
+  <rect x="215" y="442" width="528.5" height="9" rx="3" fill="url(#slateGrad)"/>
+  <text x="751.5" y="450" font-family="system-ui, -apple-system, Segoe UI, Roboto, sans-serif" font-size="10" fill="#94a3b8">109.40 s</text>
+  <text x="36" y="480" font-family="system-ui, -apple-system, Segoe UI, Roboto, sans-serif" font-size="11.5" fill="#64748b">Warm end-to-end wall time including Qwen3 text encoding, DiT denoising (96.7 TOPS INT8 NAX + SageAttn2), and fused CHW INT8 VAE decode. Lower is Better.</text>
+</svg>

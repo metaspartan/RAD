@@ -97,6 +97,24 @@ extern "C" {
         n: i32,
         b: i32,
     ) -> i32;
+    pub fn rad_llm_gemm_q1_0(
+        s: HipStream,
+        w: *const u8,
+        x: *const f32,
+        y: *mut f32,
+        n: i32,
+        k: i32,
+        b: i32,
+    ) -> i32;
+    pub fn rad_llm_gemm_q2_0(
+        s: HipStream,
+        w: *const u8,
+        x: *const f32,
+        y: *mut f32,
+        n: i32,
+        k: i32,
+        b: i32,
+    ) -> i32;
 
     pub fn rad_flux_adaln_mod(
         s: HipStream,

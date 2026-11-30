@@ -333,7 +333,12 @@ kernel void mtl_nax_flux_bidir_attn_sage2(
 
     auto acc_tile = op_pv.template get_destination_cooperative_tensor<decltype(tP), decltype(tV), int32_t>();
     float acc_o[32];
-    for (ushort e = 0; e < 32; ++e) acc_o[e] = 0.0f;
+    uchar row_of_e[32];
+    ushort cap = acc_tile.get_capacity();
+    for (ushort e = 0; e < 32; ++e) {
+        acc_o[e] = 0.0f;
+        row_of_e[e] = (e < cap && acc_tile.is_valid_element(e)) ? uchar(acc_tile.get_multidimensional_index(e)[1]) : uchar(0);
+    }
 
     auto sQ = tQ.slice(0, q0);
     int rbase = int(sg) * 8;
@@ -352,31 +357,63 @@ kernel void mtl_nax_flux_bidir_attn_sage2(
 
         bool local_rescale = false;
         float k0s = sm_sk[c0], k1s = sm_sk[c1], k2s = sm_sk[c2], k3s = sm_sk[c3];
-        for (int r = 0; r < 8; ++r) {
-            int row = rbase + r;
-            float qs = sm_sq[row];
-            float sc0 = (c0 < klim) ? (float(sm_si[row * 128 + c0]) * qs * k0s) : -1e30f;
-            float sc1 = (c1 < klim) ? (float(sm_si[row * 128 + c1]) * qs * k1s) : -1e30f;
-            float sc2 = (c2 < klim) ? (float(sm_si[row * 128 + c2]) * qs * k2s) : -1e30f;
-            float sc3 = (c3 < klim) ? (float(sm_si[row * 128 + c3]) * qs * k3s) : -1e30f;
-            float mt = simd_max(fmax(fmax(sc0, sc1), fmax(sc2, sc3)));
-            float m_old = sm_m[row];
-            float m_new = fmax(m_old, mt);
-            float eo = (m_old > -1e29f) ? ((m_new > m_old) ? exp2(m_old - m_new) : 1.0f) : 0.0f;
-            if (eo != 1.0f) local_rescale = true;
-            float p0v = (c0 < klim && m_new > -1e29f) ? exp2(sc0 - m_new) : 0.0f;
-            float p1v = (c1 < klim && m_new > -1e29f) ? exp2(sc1 - m_new) : 0.0f;
-            float p2v = (c2 < klim && m_new > -1e29f) ? exp2(sc2 - m_new) : 0.0f;
-            float p3v = (c3 < klim && m_new > -1e29f) ? exp2(sc3 - m_new) : 0.0f;
-            float lsum = simd_sum((p0v + p1v) + (p2v + p3v));
-            sm_pi8[row * 128 + c0] = int8_t(clamp(rint(p0v * 127.0f), 0.0f, 127.0f));
-            sm_pi8[row * 128 + c1] = int8_t(clamp(rint(p1v * 127.0f), 0.0f, 127.0f));
-            sm_pi8[row * 128 + c2] = int8_t(clamp(rint(p2v * 127.0f), 0.0f, 127.0f));
-            sm_pi8[row * 128 + c3] = int8_t(clamp(rint(p3v * 127.0f), 0.0f, 127.0f));
-            if (lane == 0u) {
-                sm_eo[row] = eo;
-                sm_m[row] = m_new;
-                sm_l[row] = sm_l[row] * eo + lsum;
+        if (klim == 128) {
+            for (int r = 0; r < 8; ++r) {
+                int row = rbase + r;
+                float qs = sm_sq[row];
+                int ro = row * 128;
+                float sc0 = float(sm_si[ro + c0]) * qs * k0s;
+                float sc1 = float(sm_si[ro + c1]) * qs * k1s;
+                float sc2 = float(sm_si[ro + c2]) * qs * k2s;
+                float sc3 = float(sm_si[ro + c3]) * qs * k3s;
+                float mt = simd_max(fmax(fmax(sc0, sc1), fmax(sc2, sc3)));
+                float m_old = sm_m[row];
+                float m_new = fmax(m_old, mt);
+                float eo = (m_old > -1e29f) ? ((m_new > m_old) ? exp2(m_old - m_new) : 1.0f) : 0.0f;
+                if (eo != 1.0f) local_rescale = true;
+                float p0v = exp2(sc0 - m_new);
+                float p1v = exp2(sc1 - m_new);
+                float p2v = exp2(sc2 - m_new);
+                float p3v = exp2(sc3 - m_new);
+                float lsum = simd_sum((p0v + p1v) + (p2v + p3v));
+                sm_pi8[ro + c0] = int8_t(rint(p0v * 127.0f));
+                sm_pi8[ro + c1] = int8_t(rint(p1v * 127.0f));
+                sm_pi8[ro + c2] = int8_t(rint(p2v * 127.0f));
+                sm_pi8[ro + c3] = int8_t(rint(p3v * 127.0f));
+                if (lane == 0u) {
+                    sm_eo[row] = eo;
+                    sm_m[row] = m_new;
+                    sm_l[row] = sm_l[row] * eo + lsum;
+                }
+            }
+        } else {
+            for (int r = 0; r < 8; ++r) {
+                int row = rbase + r;
+                float qs = sm_sq[row];
+                int ro = row * 128;
+                float sc0 = (c0 < klim) ? (float(sm_si[ro + c0]) * qs * k0s) : -1e30f;
+                float sc1 = (c1 < klim) ? (float(sm_si[ro + c1]) * qs * k1s) : -1e30f;
+                float sc2 = (c2 < klim) ? (float(sm_si[ro + c2]) * qs * k2s) : -1e30f;
+                float sc3 = (c3 < klim) ? (float(sm_si[ro + c3]) * qs * k3s) : -1e30f;
+                float mt = simd_max(fmax(fmax(sc0, sc1), fmax(sc2, sc3)));
+                float m_old = sm_m[row];
+                float m_new = fmax(m_old, mt);
+                float eo = (m_old > -1e29f) ? ((m_new > m_old) ? exp2(m_old - m_new) : 1.0f) : 0.0f;
+                if (eo != 1.0f) local_rescale = true;
+                float p0v = (c0 < klim && m_new > -1e29f) ? exp2(sc0 - m_new) : 0.0f;
+                float p1v = (c1 < klim && m_new > -1e29f) ? exp2(sc1 - m_new) : 0.0f;
+                float p2v = (c2 < klim && m_new > -1e29f) ? exp2(sc2 - m_new) : 0.0f;
+                float p3v = (c3 < klim && m_new > -1e29f) ? exp2(sc3 - m_new) : 0.0f;
+                float lsum = simd_sum((p0v + p1v) + (p2v + p3v));
+                sm_pi8[ro + c0] = int8_t(rint(p0v * 127.0f));
+                sm_pi8[ro + c1] = int8_t(rint(p1v * 127.0f));
+                sm_pi8[ro + c2] = int8_t(rint(p2v * 127.0f));
+                sm_pi8[ro + c3] = int8_t(rint(p3v * 127.0f));
+                if (lane == 0u) {
+                    sm_eo[row] = eo;
+                    sm_m[row] = m_new;
+                    sm_l[row] = sm_l[row] * eo + lsum;
+                }
             }
         }
         if (lane == 0u) sm_any[sg] = local_rescale ? 1 : 0;
@@ -386,12 +423,12 @@ kernel void mtl_nax_flux_bidir_attn_sage2(
         auto sV = tV.slice(0, k0);
         op_pv.run(tP, sV, acc_tile);
         if (any_r) {
-            for (ushort e = 0; e < acc_tile.get_capacity(); ++e) {
+            for (ushort e = 0; e < cap; ++e) {
                 if (!acc_tile.is_valid_element(e)) continue;
-                acc_o[e] = fma(acc_o[e], sm_eo[int(acc_tile.get_multidimensional_index(e)[1])], float(acc_tile[e]));
+                acc_o[e] = fma(acc_o[e], sm_eo[row_of_e[e]], float(acc_tile[e]));
             }
         } else {
-            for (ushort e = 0; e < acc_tile.get_capacity(); ++e) {
+            for (ushort e = 0; e < cap; ++e) {
                 if (!acc_tile.is_valid_element(e)) continue;
                 acc_o[e] += float(acc_tile[e]);
             }
@@ -1156,5 +1193,244 @@ kernel void mtl_rad_vae_hwc_to_chw_bias_coal(
         int ox = pix_w - ly * p.wout;
         int oy = p.y0 + ly;
         y_chw[(ulong(oc_w) * ulong(p.hout) + ulong(oy)) * ulong(p.wout) + ulong(ox)] = sm[ltid.x][ltid.y];
+    }
+}
+
+kernel void mtl_nax_gemm_i8_128x128_8sg(
+    device int8_t* W [[buffer(0)]],
+    device int8_t* X [[buffer(1)]],
+    device float* Y [[buffer(2)]],
+    const device float* sw [[buffer(3)]],
+    const device float* sx [[buffer(4)]],
+    constant GemmParams& p [[buffer(5)]],
+    uint2 tgid [[threadgroup_position_in_grid]],
+    uint tid [[thread_index_in_threadgroup]])
+{
+    uint gx = uint((p.n + 127) >> 7);
+    uint gy = uint((p.B + 127) >> 7);
+    uint at = tgid.y * 16u + tgid.x;
+    if (at >= gx * gy) return;
+    uint2 tile = nax_f16_walk16(at, gx, gy);
+    int n0 = int(tile.x) * 128;
+    int m0 = int(tile.y) * 128;
+    if (m0 >= p.B || n0 >= p.n) return;
+
+    threadgroup float sm_sw[128];
+    threadgroup float sm_sx[128];
+    if (tid < 128u) {
+        sm_sw[tid] = (n0 + int(tid) < p.n) ? sw[n0 + int(tid)] : 0.0f;
+    } else {
+        uint lt = tid - 128u;
+        sm_sx[lt] = (m0 + int(lt) < p.B) ? sx[m0 + int(lt)] : 0.0f;
+    }
+
+    int m_pad = (p.B + 127) & ~127;
+    int n_pad = (p.n + 127) & ~127;
+    tensor<device int8_t, dextents<int, 2>, tensor_inline> tA(X, dextents<int, 2>(p.k, m_pad));
+    tensor<device int8_t, dextents<int, 2>, tensor_inline> tB(W, dextents<int, 2>(p.k, n_pad));
+    constexpr auto desc = matmul2d_descriptor(128, 128, 64, false, true, false, matmul2d_descriptor::mode::multiply_accumulate);
+    matmul2d<desc, execution_simdgroups<8>> op;
+    auto acc = op.template get_destination_cooperative_tensor<decltype(tA), decltype(tB), int32_t>();
+    for (ushort e = 0; e < acc.get_capacity(); ++e) acc[e] = 0;
+    for (int k0 = 0; k0 < p.k; k0 += 64) {
+        auto sA = tA.slice(k0, m0);
+        auto sB = tB.slice(k0, n0);
+        op.run(sA, sB, acc);
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    for (ushort e = 0; e < acc.get_capacity(); ++e) {
+        if (!acc.is_valid_element(e)) continue;
+        auto idx = acc.get_multidimensional_index(e);
+        int ln = int(idx[0]);
+        int lm = int(idx[1]);
+        int gn = n0 + ln;
+        int gm = m0 + lm;
+        if (gm < p.B && gn < p.n) {
+            Y[ulong(gm) * ulong(p.n) + ulong(gn)] = float(acc[e]) * sm_sx[lm] * sm_sw[ln];
+        }
+    }
+}
+
+struct RadVaeGemmChwParams { int cout; int k_pad; int spix; int hout; int wout; int y0; int has_bias; };
+
+kernel void mtl_nax_gemm_i8_128x64_vae_chw(
+    device int8_t* W [[buffer(0)]],
+    device int8_t* X [[buffer(1)]],
+    const device float* sw [[buffer(2)]],
+    const device float* sx [[buffer(3)]],
+    const device float* bias [[buffer(4)]],
+    device float* y_chw [[buffer(5)]],
+    constant RadVaeGemmChwParams& p [[buffer(6)]],
+    uint2 tgid [[threadgroup_position_in_grid]],
+    uint tid [[thread_index_in_threadgroup]])
+{
+    uint gx = uint((p.cout + 63) >> 6);
+    uint gy = uint((p.spix + 127) >> 7);
+    uint at = tgid.y * 16u + tgid.x;
+    if (at >= gx * gy) return;
+    uint2 tile = nax_f16_walk16(at, gx, gy);
+    int n0 = int(tile.x) * 64;
+    int m0 = int(tile.y) * 128;
+    if (m0 >= p.spix || n0 >= p.cout) return;
+
+    threadgroup float sm_sw[64];
+    threadgroup float sm_b[64];
+    threadgroup float sm_sx[128];
+    if (tid < 64u) {
+        int gn = n0 + int(tid);
+        sm_sw[tid] = (gn < p.cout) ? sw[gn] : 0.0f;
+        sm_b[tid] = (p.has_bias != 0 && gn < p.cout) ? bias[gn] : 0.0f;
+    }
+    if (tid < 128u) {
+        int gm = m0 + int(tid);
+        sm_sx[tid] = (gm < p.spix) ? sx[gm] : 0.0f;
+    }
+
+    int m_pad = (p.spix + 127) & ~127;
+    int n_pad = (p.cout + 63) & ~63;
+    tensor<device int8_t, dextents<int, 2>, tensor_inline> tA(X, dextents<int, 2>(p.k_pad, m_pad));
+    tensor<device int8_t, dextents<int, 2>, tensor_inline> tB(W, dextents<int, 2>(p.k_pad, n_pad));
+    constexpr auto desc = matmul2d_descriptor(128, 64, 64, false, true, false, matmul2d_descriptor::mode::multiply_accumulate);
+    matmul2d<desc, execution_simdgroups<4>> op;
+    auto acc = op.template get_destination_cooperative_tensor<decltype(tA), decltype(tB), int32_t>();
+    for (ushort e = 0; e < acc.get_capacity(); ++e) acc[e] = 0;
+    for (int k0 = 0; k0 < p.k_pad; k0 += 64) {
+        auto sA = tA.slice(k0, m0);
+        auto sB = tB.slice(k0, n0);
+        op.run(sA, sB, acc);
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    ulong hw_tot = ulong(p.hout) * ulong(p.wout);
+    ulong pix_base = ulong(p.y0) * ulong(p.wout);
+    for (ushort e = 0; e < acc.get_capacity(); ++e) {
+        if (!acc.is_valid_element(e)) continue;
+        auto idx = acc.get_multidimensional_index(e);
+        int ln = int(idx[0]);
+        int lm = int(idx[1]);
+        int gn = n0 + ln;
+        int gm = m0 + lm;
+        if (gm < p.spix && gn < p.cout) {
+            y_chw[ulong(gn) * hw_tot + pix_base + ulong(gm)] = fma(float(acc[e]) * sm_sx[lm], sm_sw[ln], sm_b[ln]);
+        }
+    }
+}
+
+kernel void mtl_nax_gemm_i8_128x64_f16(
+    device int8_t* W [[buffer(0)]],
+    device int8_t* X [[buffer(1)]],
+    device half* Y [[buffer(2)]],
+    const device float* sw [[buffer(3)]],
+    const device float* sx [[buffer(4)]],
+    constant GemmParams& p [[buffer(5)]],
+    uint2 tgid [[threadgroup_position_in_grid]],
+    uint tid [[thread_index_in_threadgroup]])
+{
+    uint gx = uint((p.n + 63) >> 6);
+    uint gy = uint((p.B + 127) >> 7);
+    uint at = tgid.y * 16u + tgid.x;
+    if (at >= gx * gy) return;
+    uint2 tile = nax_f16_walk16(at, gx, gy);
+    int n0 = int(tile.x) * 64;
+    int m0 = int(tile.y) * 128;
+    if (m0 >= p.B || n0 >= p.n) return;
+
+    threadgroup float sm_sw[64];
+    threadgroup float sm_sx[128];
+    if (tid < 64u) {
+        sm_sw[tid] = (n0 + int(tid) < p.n) ? sw[n0 + int(tid)] : 0.0f;
+    }
+    if (tid < 128u) {
+        sm_sx[tid] = (m0 + int(tid) < p.B) ? sx[m0 + int(tid)] : 0.0f;
+    }
+
+    int m_pad = (p.B + 127) & ~127;
+    int n_pad = (p.n + 63) & ~63;
+    tensor<device int8_t, dextents<int, 2>, tensor_inline> tA(X, dextents<int, 2>(p.k, m_pad));
+    tensor<device int8_t, dextents<int, 2>, tensor_inline> tB(W, dextents<int, 2>(p.k, n_pad));
+    constexpr auto desc = matmul2d_descriptor(128, 64, 64, false, true, false, matmul2d_descriptor::mode::multiply_accumulate);
+    matmul2d<desc, execution_simdgroups<4>> op;
+    auto acc = op.template get_destination_cooperative_tensor<decltype(tA), decltype(tB), int32_t>();
+    for (ushort e = 0; e < acc.get_capacity(); ++e) acc[e] = 0;
+    for (int k0 = 0; k0 < p.k; k0 += 64) {
+        auto sA = tA.slice(k0, m0);
+        auto sB = tB.slice(k0, n0);
+        op.run(sA, sB, acc);
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    for (ushort e = 0; e < acc.get_capacity(); ++e) {
+        if (!acc.is_valid_element(e)) continue;
+        auto idx = acc.get_multidimensional_index(e);
+        int ln = int(idx[0]);
+        int lm = int(idx[1]);
+        int gn = n0 + ln;
+        int gm = m0 + lm;
+        if (gm < p.B && gn < p.n) {
+            Y[ulong(gm) * ulong(p.n) + ulong(gn)] = half(float(acc[e]) * sm_sx[lm] * sm_sw[ln]);
+        }
+    }
+}
+
+kernel void mtl_rad_flux_swiglu_f16_to_i8(
+    const device half* x [[buffer(0)]],
+    device int8_t* dst [[buffer(1)]],
+    device float* sx [[buffer(2)]],
+    constant GemmParams& p [[buffer(3)]],
+    uint tgid [[threadgroup_position_in_grid]],
+    uint tid [[thread_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]],
+    uint sg [[simdgroup_index_in_threadgroup]])
+{
+    int m = int(tgid);
+    if (m >= p.B) return;
+    int k4 = p.k >> 2;
+    ulong src_base = ulong(m) * ulong(p.k * 2);
+    const device half4* g4 = reinterpret_cast<const device half4*>(x + src_base);
+    const device half4* u4 = reinterpret_cast<const device half4*>(x + src_base + ulong(p.k));
+    device char4* d4 = reinterpret_cast<device char4*>(dst + ulong(m) * ulong(p.k));
+    float4 cache[12];
+    int n_iter = (k4 + 255) >> 8;
+    float mx = 0.0f;
+    if (n_iter <= 12) {
+        for (int it = 0; it < n_iter; ++it) {
+            int j = it * 256 + int(tid);
+            if (j < k4) {
+                float4 g = float4(g4[j]);
+                float4 act = (g / (float4(1.0f) + exp(-g))) * float4(u4[j]);
+                cache[it] = act;
+                float4 av = fabs(act);
+                mx = fmax(mx, fmax(fmax(av.x, av.y), fmax(av.z, av.w)));
+            }
+        }
+    } else {
+        for (int j = int(tid); j < k4; j += 256) {
+            float4 g = float4(g4[j]);
+            float4 act = (g / (float4(1.0f) + exp(-g))) * float4(u4[j]);
+            float4 av = fabs(act);
+            mx = fmax(mx, fmax(fmax(av.x, av.y), fmax(av.z, av.w)));
+        }
+    }
+    mx = simd_max(mx);
+    threadgroup float sm[8];
+    if (lane == 0u) sm[sg] = mx;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    threadgroup float sm_inv;
+    if (tid == 0u) {
+        float gm = fmax(fmax(fmax(sm[0], sm[1]), fmax(sm[2], sm[3])), fmax(fmax(sm[4], sm[5]), fmax(sm[6], sm[7])));
+        sx[m] = gm * (1.0f / 127.0f);
+        sm_inv = (gm > 1e-8f) ? (127.0f / gm) : 0.0f;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    float inv = sm_inv;
+    if (n_iter <= 12) {
+        for (int it = 0; it < n_iter; ++it) {
+            int j = it * 256 + int(tid);
+            if (j < k4) d4[j] = char4(clamp(rint(cache[it] * inv), -127.0f, 127.0f));
+        }
+    } else {
+        for (int j = int(tid); j < k4; j += 256) {
+            float4 g = float4(g4[j]);
+            float4 act = (g / (float4(1.0f) + exp(-g))) * float4(u4[j]);
+            d4[j] = char4(clamp(rint(act * inv), -127.0f, 127.0f));
+        }
     }
 }

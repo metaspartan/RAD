@@ -608,10 +608,89 @@ int rad_llm_gqa_prefill(void* s_v, const float* q, const uint16_t* kc, const uin
         d_attn_mask, out, pos0, b, n_head, n_head_kv, dh, swa_window, softcap, use_mask);
     return 0;
 }
+extern "C" __global__ void rad_llm_gemm_q1_0_k(
+    const uint8_t* __restrict__ w, const float* __restrict__ x, float* __restrict__ y,
+    int n, int k, int b)
+{
+    int sg = threadIdx.x >> 5;
+    int lane = threadIdx.x & 31;
+    int row = blockIdx.x * 4 + sg;
+    int bt = blockIdx.y;
+    if (row >= n || bt >= b) return;
+    int nblk = k >> 7;
+    const uint8_t* wrow = w + (size_t)row * (size_t)nblk * 18u;
+    const float4* x4 = reinterpret_cast<const float4*>(x + (size_t)bt * (size_t)k);
+    float acc = 0.0f;
+    for (int bi = lane; bi < nblk; bi += 32) {
+        const uint8_t* bp = wrow + (size_t)bi * 18u;
+        uint16_t dh = (uint16_t)bp[0] | ((uint16_t)bp[1] << 8);
+        float d = __half2float(*reinterpret_cast<const __half*>(&dh));
+        const float4* xb = x4 + (size_t)bi * 32u;
+        float bsum = 0.0f;
+        for (int j = 0; j < 16; ++j) {
+            uint32_t b8 = (uint32_t)bp[2 + j];
+            float4 v0 = xb[j * 2 + 0];
+            float4 v1 = xb[j * 2 + 1];
+            bsum += (((b8 >> 0) & 1u) ? v0.x : -v0.x)
+                  + (((b8 >> 1) & 1u) ? v0.y : -v0.y)
+                  + (((b8 >> 2) & 1u) ? v0.z : -v0.z)
+                  + (((b8 >> 3) & 1u) ? v0.w : -v0.w)
+                  + (((b8 >> 4) & 1u) ? v1.x : -v1.x)
+                  + (((b8 >> 5) & 1u) ? v1.y : -v1.y)
+                  + (((b8 >> 6) & 1u) ? v1.z : -v1.z)
+                  + (((b8 >> 7) & 1u) ? v1.w : -v1.w);
+        }
+        acc = fmaf(bsum, d, acc);
+    }
+    for (int off = 16; off > 0; off >>= 1) acc += __shfl_xor_sync(0xffffffffu, acc, off);
+    if (lane == 0) y[(size_t)bt * (size_t)n + (size_t)row] = acc;
+}
+
+extern "C" __global__ void rad_llm_gemm_q2_0_k(
+    const uint8_t* __restrict__ w, const float* __restrict__ x, float* __restrict__ y,
+    int n, int k, int b)
+{
+    int sg = threadIdx.x >> 5;
+    int lane = threadIdx.x & 31;
+    int row = blockIdx.x * 4 + sg;
+    int bt = blockIdx.y;
+    if (row >= n || bt >= b) return;
+    int nblk = k >> 6;
+    const uint8_t* wrow = w + (size_t)row * (size_t)nblk * 18u;
+    const float4* x4 = reinterpret_cast<const float4*>(x + (size_t)bt * (size_t)k);
+    float acc = 0.0f;
+    for (int bi = lane; bi < nblk; bi += 32) {
+        const uint8_t* bp = wrow + (size_t)bi * 18u;
+        uint16_t dh = (uint16_t)bp[0] | ((uint16_t)bp[1] << 8);
+        float d = __half2float(*reinterpret_cast<const __half*>(&dh));
+        const float4* xb = x4 + (size_t)bi * 16u;
+        float bsum = 0.0f;
+        for (int j = 0; j < 16; ++j) {
+            uint32_t b8 = (uint32_t)bp[2 + j];
+            float4 v = xb[j];
+            bsum += v.x * (float)((int)((b8 >> 0) & 3u) - 1)
+                  + v.y * (float)((int)((b8 >> 2) & 3u) - 1)
+                  + v.z * (float)((int)((b8 >> 4) & 3u) - 1)
+                  + v.w * (float)((int)((b8 >> 6) & 3u) - 1);
+        }
+        acc = fmaf(bsum, d, acc);
+    }
+    for (int off = 16; off > 0; off >>= 1) acc += __shfl_xor_sync(0xffffffffu, acc, off);
+    if (lane == 0) y[(size_t)bt * (size_t)n + (size_t)row] = acc;
+}
+
 int rad_llm_act_mul_q8(void* s_v, const float* gate, const float* up, float* out_f32, void* out_q8, int n, int b, int act_kind, int write_q8) {
     int nblk = n >> 5;
     rad_llm_act_mul_q8_k<<<dim3((nblk + 3) / 4, b), dim3(128), 0, (cudaStream_t)s_v>>>(
         gate, up, out_f32, reinterpret_cast<q8_1_blk_llm*>(out_q8), n, b, act_kind, write_q8);
+    return 0;
+}
+int rad_llm_gemm_q1_0(void* s_v, const uint8_t* w, const float* x, float* y, int n, int k, int b) {
+    rad_llm_gemm_q1_0_k<<<dim3((n + 3) / 4, b), dim3(128), 0, (cudaStream_t)s_v>>>(w, x, y, n, k, b);
+    return 0;
+}
+int rad_llm_gemm_q2_0(void* s_v, const uint8_t* w, const float* x, float* y, int n, int k, int b) {
+    rad_llm_gemm_q2_0_k<<<dim3((n + 3) / 4, b), dim3(128), 0, (cudaStream_t)s_v>>>(w, x, y, n, k, b);
     return 0;
 }
 

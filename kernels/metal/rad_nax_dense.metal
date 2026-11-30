@@ -175,24 +175,36 @@ kernel void mtl_nax_qkvrg_q4_tp_f16_b16(
     auto acc = op.template get_destination_cooperative_tensor<decltype(tA), decltype(ct_b), float>();
     for (ushort e = 0; e < acc.get_capacity(); ++e) acc[e] = 0.0f;
 
-    for (int b = int(sg); b < nblk; b += 4) {
+    int b = int(sg);
+    if (b < nblk) {
         const device uchar* bp = tbase + ulong(b) * 576ul;
         uint4 wv_u = reinterpret_cast<const device uint4*>(bp)[lane];
         half4 dw = reinterpret_cast<const device half4*>(bp + 512ul)[cy];
-        uint w[4] = {wv_u.x, wv_u.y, wv_u.z, wv_u.w};
-        half d[4] = {dw.x, dw.y, dw.z, dw.w};
-        #pragma unroll
-        for (int q = 0; q < 4; ++q) {
-            half4 dv = half4(d[q]);
-            half4 md = dv * half(-8.0h);
-            half4 lo = fma(half4(as_type<uchar4>(w[q] & 0x0f0f0f0fu)), dv, md);
-            half4 hi = fma(half4(as_type<uchar4>((w[q] >> 4) & 0x0f0f0f0fu)), dv, md);
-            int pb = q * 4;
-            ct_b[pb + 0] = lo.x; ct_b[pb + 1] = lo.y; ct_b[pb + 2] = lo.z; ct_b[pb + 3] = lo.w;
-            ct_b[16 + pb + 0] = hi.x; ct_b[16 + pb + 1] = hi.y; ct_b[16 + pb + 2] = hi.z; ct_b[16 + pb + 3] = hi.w;
+        for (; b < nblk; b += 4) {
+            uint w[4] = {wv_u.x, wv_u.y, wv_u.z, wv_u.w};
+            half d[4] = {dw.x, dw.y, dw.z, dw.w};
+            uint4 wv_next;
+            half4 dw_next;
+            if (b + 4 < nblk) {
+                const device uchar* bp_next = tbase + ulong(b + 4) * 576ul;
+                wv_next = reinterpret_cast<const device uint4*>(bp_next)[lane];
+                dw_next = reinterpret_cast<const device half4*>(bp_next + 512ul)[cy];
+            }
+            #pragma unroll
+            for (int q = 0; q < 4; ++q) {
+                half4 dv = half4(d[q]);
+                half4 md = dv * half(-8.0h);
+                half4 lo = fma(half4(as_type<uchar4>(w[q] & 0x0f0f0f0fu)), dv, md);
+                half4 hi = fma(half4(as_type<uchar4>((w[q] >> 4) & 0x0f0f0f0fu)), dv, md);
+                int pb = q * 4;
+                ct_b[pb + 0] = lo.x; ct_b[pb + 1] = lo.y; ct_b[pb + 2] = lo.z; ct_b[pb + 3] = lo.w;
+                ct_b[16 + pb + 0] = hi.x; ct_b[16 + pb + 1] = hi.y; ct_b[16 + pb + 2] = hi.z; ct_b[16 + pb + 3] = hi.w;
+            }
+            auto sA = tA.slice(b * 32, 0);
+            op.run(sA, ct_b, acc);
+            wv_u = wv_next;
+            dw = dw_next;
         }
-        auto sA = tA.slice(b * 32, 0);
-        op.run(sA, ct_b, acc);
     }
 
     threadgroup float sm_p[4][16 * 32];

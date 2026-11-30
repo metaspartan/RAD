@@ -1,0 +1,118 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 960 652" width="960" height="652">
+  <defs>
+    <linearGradient id="bg" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="#0b1020"/>
+      <stop offset="100%" stop-color="#11192e"/>
+    </linearGradient>
+    <linearGradient id="emeraldGrad" x1="0" y1="0" x2="1" y2="0">
+      <stop offset="0%" stop-color="#059669"/>
+      <stop offset="100%" stop-color="#34d399"/>
+    </linearGradient>
+    <linearGradient id="cyanGrad" x1="0" y1="0" x2="1" y2="0">
+      <stop offset="0%" stop-color="#0284c7"/>
+      <stop offset="100%" stop-color="#38bdf8"/>
+    </linearGradient>
+    <linearGradient id="amberGrad" x1="0" y1="0" x2="1" y2="0">
+      <stop offset="0%" stop-color="#d97706"/>
+      <stop offset="100%" stop-color="#fbbf24"/>
+    </linearGradient>
+    <linearGradient id="violetGrad" x1="0" y1="0" x2="1" y2="0">
+      <stop offset="0%" stop-color="#7c3aed"/>
+      <stop offset="100%" stop-color="#a78bfa"/>
+    </linearGradient>
+    <linearGradient id="slateGrad" x1="0" y1="0" x2="1" y2="0">
+      <stop offset="0%" stop-color="#475569"/>
+      <stop offset="100%" stop-color="#64748b"/>
+    </linearGradient>
+    <linearGradient id="roseGrad" x1="0" y1="0" x2="1" y2="0">
+      <stop offset="0%" stop-color="#e11d48"/>
+      <stop offset="100%" stop-color="#fb7185"/>
+    </linearGradient>
+  </defs>
+  <rect width="960" height="652" rx="16" fill="url(#bg)"/>
+  <rect x="1" y="1" width="958" height="650" rx="15" fill="none" stroke="#1e293b" stroke-width="2"/>
+  <text x="36" y="44" font-family="system-ui, -apple-system, Segoe UI, Roboto, sans-serif" font-size="22" font-weight="700" fill="#f8fafc">Apple M5 Max (40-Core Metal 4 NAX): Inkling-2-Mini 4-Engine Comparison</text>
+  <text x="36" y="68" font-family="system-ui, -apple-system, Segoe UI, Roboto, sans-serif" font-size="13" fill="#94a3b8">Identical Unsloth GGUF + DFlash 2 Weights vs Splash 1.7.3, oMLX 0.8.2, and mlx-serve | Live SSE Streaming</text>
+  <rect x="36" y="84" width="12" height="12" rx="3" fill="url(#emeraldGrad)"/>
+  <text x="54" y="95" font-family="system-ui, -apple-system, Segoe UI, Roboto, sans-serif" font-size="12" font-weight="600" fill="#34d399">RAD (Metal 4 NAX + DFlash 2)</text>
+  <rect x="255" y="84" width="12" height="12" rx="3" fill="url(#cyanGrad)"/>
+  <text x="273" y="95" font-family="system-ui, -apple-system, Segoe UI, Roboto, sans-serif" font-size="12" fill="#94a3b8">Splash 1.7.3 (Identical Weights)</text>
+  <rect x="485" y="84" width="12" height="12" rx="3" fill="url(#amberGrad)"/>
+  <text x="503" y="95" font-family="system-ui, -apple-system, Segoe UI, Roboto, sans-serif" font-size="12" fill="#94a3b8">oMLX 0.8.2 (oQ4e-mtp)</text>
+  <rect x="665" y="84" width="12" height="12" rx="3" fill="url(#slateGrad)"/>
+  <text x="683" y="95" font-family="system-ui, -apple-system, Segoe UI, Roboto, sans-serif" font-size="12" fill="#94a3b8">mlx-serve (NVFP4)</text>
+  <text x="36" y="124" font-family="system-ui, -apple-system, Segoe UI, Roboto, sans-serif" font-size="14" font-weight="700" fill="#e2e8f0">Decode Throughput (tok/s, Higher is Better)</text>
+  <text x="36" y="162" font-family="system-ui, -apple-system, Segoe UI, Roboto, sans-serif" font-size="12.5" font-weight="600" fill="#e2e8f0">Math (Direct)</text>
+  <rect x="230" y="142" width="547.4" height="12" rx="4" fill="url(#emeraldGrad)"/>
+  <text x="785.4" y="152" font-family="system-ui, -apple-system, Segoe UI, Roboto, sans-serif" font-size="11.5" font-weight="700" fill="#34d399">276.1 tok/s (+38.1% vs Splash)</text>
+  <rect x="230" y="156" width="396.6" height="10" rx="3" fill="url(#cyanGrad)"/>
+  <text x="634.6" y="165" font-family="system-ui, -apple-system, Segoe UI, Roboto, sans-serif" font-size="10.5" fill="#7dd3fc">200.0</text>
+  <rect x="230" y="168" width="137.4" height="7" rx="2.5" fill="url(#amberGrad)"/>
+  <text x="373.4" y="174" font-family="system-ui, -apple-system, Segoe UI, Roboto, sans-serif" font-size="9.5" fill="#fcd34d">69.3</text>
+  <rect x="230" y="177" width="74.2" height="7" rx="2.5" fill="url(#slateGrad)"/>
+  <text x="310.2" y="183" font-family="system-ui, -apple-system, Segoe UI, Roboto, sans-serif" font-size="9.5" fill="#94a3b8">37.4</text>
+  <text x="36" y="216" font-family="system-ui, -apple-system, Segoe UI, Roboto, sans-serif" font-size="12.5" font-weight="600" fill="#e2e8f0">Math (Think)</text>
+  <rect x="230" y="196" width="482.0" height="12" rx="4" fill="url(#emeraldGrad)"/>
+  <text x="720.0" y="206" font-family="system-ui, -apple-system, Segoe UI, Roboto, sans-serif" font-size="11.5" font-weight="700" fill="#34d399">243.1 tok/s (+0.3% vs Splash)</text>
+  <rect x="230" y="210" width="480.6" height="10" rx="3" fill="url(#cyanGrad)"/>
+  <text x="718.6" y="219" font-family="system-ui, -apple-system, Segoe UI, Roboto, sans-serif" font-size="10.5" fill="#7dd3fc">242.4</text>
+  <rect x="230" y="222" width="142.0" height="7" rx="2.5" fill="url(#amberGrad)"/>
+  <text x="378.0" y="228" font-family="system-ui, -apple-system, Segoe UI, Roboto, sans-serif" font-size="9.5" fill="#fcd34d">71.6</text>
+  <rect x="230" y="231" width="74.2" height="7" rx="2.5" fill="url(#slateGrad)"/>
+  <text x="310.2" y="237" font-family="system-ui, -apple-system, Segoe UI, Roboto, sans-serif" font-size="9.5" fill="#94a3b8">37.4</text>
+  <text x="36" y="270" font-family="system-ui, -apple-system, Segoe UI, Roboto, sans-serif" font-size="12.5" font-weight="600" fill="#e2e8f0">Code (Direct)</text>
+  <rect x="230" y="250" width="474.5" height="12" rx="4" fill="url(#emeraldGrad)"/>
+  <text x="712.5" y="260" font-family="system-ui, -apple-system, Segoe UI, Roboto, sans-serif" font-size="11.5" font-weight="700" fill="#34d399">239.3 tok/s (+50.9% vs Splash)</text>
+  <rect x="230" y="264" width="314.5" height="10" rx="3" fill="url(#cyanGrad)"/>
+  <text x="552.5" y="273" font-family="system-ui, -apple-system, Segoe UI, Roboto, sans-serif" font-size="10.5" fill="#7dd3fc">158.6</text>
+  <rect x="230" y="276" width="131.7" height="7" rx="2.5" fill="url(#amberGrad)"/>
+  <text x="367.7" y="282" font-family="system-ui, -apple-system, Segoe UI, Roboto, sans-serif" font-size="9.5" fill="#fcd34d">66.4</text>
+  <rect x="230" y="285" width="74.6" height="7" rx="2.5" fill="url(#slateGrad)"/>
+  <text x="310.6" y="291" font-family="system-ui, -apple-system, Segoe UI, Roboto, sans-serif" font-size="9.5" fill="#94a3b8">37.6</text>
+  <text x="36" y="324" font-family="system-ui, -apple-system, Segoe UI, Roboto, sans-serif" font-size="12.5" font-weight="600" fill="#e2e8f0">Code (Think)</text>
+  <rect x="230" y="304" width="403.5" height="12" rx="4" fill="url(#emeraldGrad)"/>
+  <text x="641.5" y="314" font-family="system-ui, -apple-system, Segoe UI, Roboto, sans-serif" font-size="11.5" font-weight="700" fill="#34d399">203.5 tok/s (+31.7% vs Splash)</text>
+  <rect x="230" y="318" width="306.3" height="10" rx="3" fill="url(#cyanGrad)"/>
+  <text x="544.3" y="327" font-family="system-ui, -apple-system, Segoe UI, Roboto, sans-serif" font-size="10.5" fill="#7dd3fc">154.5</text>
+  <rect x="230" y="330" width="110.2" height="7" rx="2.5" fill="url(#amberGrad)"/>
+  <text x="346.2" y="336" font-family="system-ui, -apple-system, Segoe UI, Roboto, sans-serif" font-size="9.5" fill="#fcd34d">55.6</text>
+  <rect x="230" y="339" width="74.6" height="7" rx="2.5" fill="url(#slateGrad)"/>
+  <text x="310.6" y="345" font-family="system-ui, -apple-system, Segoe UI, Roboto, sans-serif" font-size="9.5" fill="#94a3b8">37.6</text>
+  <text x="36" y="378" font-family="system-ui, -apple-system, Segoe UI, Roboto, sans-serif" font-size="12.5" font-weight="600" fill="#e2e8f0">Long 3K (3.2K ctx)</text>
+  <rect x="230" y="358" width="315.1" height="12" rx="4" fill="url(#emeraldGrad)"/>
+  <text x="553.1" y="368" font-family="system-ui, -apple-system, Segoe UI, Roboto, sans-serif" font-size="11.5" font-weight="700" fill="#34d399">158.9 tok/s (+0.7% vs Splash)</text>
+  <rect x="230" y="372" width="312.9" height="10" rx="3" fill="url(#cyanGrad)"/>
+  <text x="550.9" y="381" font-family="system-ui, -apple-system, Segoe UI, Roboto, sans-serif" font-size="10.5" fill="#7dd3fc">157.8</text>
+  <rect x="230" y="384" width="147.1" height="7" rx="2.5" fill="url(#amberGrad)"/>
+  <text x="383.1" y="390" font-family="system-ui, -apple-system, Segoe UI, Roboto, sans-serif" font-size="9.5" fill="#fcd34d">74.2</text>
+  <rect x="230" y="393" width="67.6" height="7" rx="2.5" fill="url(#slateGrad)"/>
+  <text x="303.6" y="399" font-family="system-ui, -apple-system, Segoe UI, Roboto, sans-serif" font-size="9.5" fill="#94a3b8">34.1</text>
+  <text x="36" y="432" font-family="system-ui, -apple-system, Segoe UI, Roboto, sans-serif" font-size="12.5" font-weight="600" fill="#e2e8f0">5-Prompt Avg (UD-Q4_K_M)</text>
+  <rect x="230" y="412" width="426.1" height="12" rx="4" fill="url(#emeraldGrad)"/>
+  <text x="664.1" y="422" font-family="system-ui, -apple-system, Segoe UI, Roboto, sans-serif" font-size="11.5" font-weight="700" fill="#34d399">214.9 tok/s (+17.1% vs Splash)</text>
+  <rect x="230" y="426" width="363.8" height="10" rx="3" fill="url(#cyanGrad)"/>
+  <text x="601.8" y="435" font-family="system-ui, -apple-system, Segoe UI, Roboto, sans-serif" font-size="10.5" fill="#7dd3fc">183.5</text>
+  <rect x="230" y="438" width="133.6" height="7" rx="2.5" fill="url(#amberGrad)"/>
+  <text x="369.6" y="444" font-family="system-ui, -apple-system, Segoe UI, Roboto, sans-serif" font-size="9.5" fill="#fcd34d">67.4</text>
+  <rect x="230" y="447" width="73.0" height="7" rx="2.5" fill="url(#slateGrad)"/>
+  <text x="309.0" y="453" font-family="system-ui, -apple-system, Segoe UI, Roboto, sans-serif" font-size="9.5" fill="#94a3b8">36.8</text>
+  <text x="36" y="486" font-family="system-ui, -apple-system, Segoe UI, Roboto, sans-serif" font-size="12.5" font-weight="600" fill="#e2e8f0">5-Prompt Avg (UD-Q4_K_XL-v2)</text>
+  <rect x="230" y="466" width="430.3" height="12" rx="4" fill="url(#emeraldGrad)"/>
+  <text x="668.3" y="476" font-family="system-ui, -apple-system, Segoe UI, Roboto, sans-serif" font-size="11.5" font-weight="700" fill="#34d399">217.0 tok/s (+44.3% vs Splash)</text>
+  <rect x="230" y="480" width="298.2" height="10" rx="3" fill="url(#cyanGrad)"/>
+  <text x="536.2" y="489" font-family="system-ui, -apple-system, Segoe UI, Roboto, sans-serif" font-size="10.5" fill="#7dd3fc">150.4</text>
+  <line x1="36" y1="508" x2="924" y2="508" stroke="#1e293b" stroke-width="1.5"/>
+  <text x="36" y="532" font-family="system-ui, -apple-system, Segoe UI, Roboto, sans-serif" font-size="14" font-weight="700" fill="#e2e8f0">Time to First Token (ms, Lower is Better)</text>
+  <rect x="36" y="548" width="282" height="80" rx="10" fill="#0f172a" stroke="#1e293b" stroke-width="1.5"/>
+  <text x="52" y="572" font-family="system-ui, -apple-system, Segoe UI, Roboto, sans-serif" font-size="12" font-weight="600" fill="#94a3b8">Short Prompt Cold TTFT</text>
+  <text x="52" y="600" font-family="system-ui, -apple-system, Segoe UI, Roboto, sans-serif" font-size="24" font-weight="700" fill="#34d399">76.0 ms</text>
+  <text x="52" y="618" font-family="system-ui, -apple-system, Segoe UI, Roboto, sans-serif" font-size="11" fill="#cbd5e1">Splash: 82.9 ms | oMLX: 282 ms</text>
+  <rect x="339" y="548" width="282" height="80" rx="10" fill="#0f172a" stroke="#1e293b" stroke-width="1.5"/>
+  <text x="355" y="572" font-family="system-ui, -apple-system, Segoe UI, Roboto, sans-serif" font-size="12" font-weight="600" fill="#94a3b8">Long 3K Cold TTFT (XL-v2)</text>
+  <text x="355" y="600" font-family="system-ui, -apple-system, Segoe UI, Roboto, sans-serif" font-size="24" font-weight="700" fill="#38bdf8">952.6 ms</text>
+  <text x="355" y="618" font-family="system-ui, -apple-system, Segoe UI, Roboto, sans-serif" font-size="11" fill="#cbd5e1">Splash: 1,053.6 ms (-101 ms)</text>
+  <rect x="642" y="548" width="282" height="80" rx="10" fill="#0f172a" stroke="#1e293b" stroke-width="1.5"/>
+  <text x="658" y="572" font-family="system-ui, -apple-system, Segoe UI, Roboto, sans-serif" font-size="12" font-weight="600" fill="#94a3b8">Warm Prefix-Cache TTFT</text>
+  <text x="658" y="600" font-family="system-ui, -apple-system, Segoe UI, Roboto, sans-serif" font-size="24" font-weight="700" fill="#a78bfa">7.0 ms</text>
+  <text x="658" y="618" font-family="system-ui, -apple-system, Segoe UI, Roboto, sans-serif" font-size="11" fill="#cbd5e1">Splash: 65.1 ms (9.3x faster)</text>
+</svg>

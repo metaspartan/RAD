@@ -62,15 +62,34 @@ __global__ void clamped_swiglu_f16_k(
     int N,
     float limit
 ) {
+    if ((N & 3) == 0) {
+        int i4 = blockIdx.x * blockDim.x + threadIdx.x;
+        int n4 = N >> 2;
+        if (i4 < n4) {
+            uint2 gq = reinterpret_cast<const uint2*>(gate)[i4];
+            uint2 uq = reinterpret_cast<const uint2*>(up)[i4];
+            float2 g01 = __half22float2(*reinterpret_cast<const half2*>(&gq.x));
+            float2 g23 = __half22float2(*reinterpret_cast<const half2*>(&gq.y));
+            float2 u01 = __half22float2(*reinterpret_cast<const half2*>(&uq.x));
+            float2 u23 = __half22float2(*reinterpret_cast<const half2*>(&uq.y));
+            float g0 = fminf(g01.x, limit), g1 = fminf(g01.y, limit);
+            float g2 = fminf(g23.x, limit), g3 = fminf(g23.y, limit);
+            float u0 = fminf(fmaxf(u01.x, -limit), limit), u1 = fminf(fmaxf(u01.y, -limit), limit);
+            float u2 = fminf(fmaxf(u23.x, -limit), limit), u3 = fminf(fmaxf(u23.y, -limit), limit);
+            half2 h01 = __float22half2_rn(make_float2((g0 / (1.0f + __expf(-g0))) * u0, (g1 / (1.0f + __expf(-g1))) * u1));
+            half2 h23 = __float22half2_rn(make_float2((g2 / (1.0f + __expf(-g2))) * u2, (g3 / (1.0f + __expf(-g3))) * u3));
+            uint2 oq;
+            oq.x = *reinterpret_cast<const uint32_t*>(&h01);
+            oq.y = *reinterpret_cast<const uint32_t*>(&h23);
+            reinterpret_cast<uint2*>(out)[i4] = oq;
+        }
+        return;
+    }
     int i = blockIdx.x * blockDim.x + threadIdx.x;
     if (i < N) {
-        float g = __half2float(gate[i]);
-        float u = __half2float(up[i]);
-        if (g > limit) g = limit;
-        if (u > limit) u = limit;
-        if (u < -limit) u = -limit;
-        float silu = g / (1.0f + expf(-g));
-        out[i] = __float2half(silu * u);
+        float g = fminf(__half2float(gate[i]), limit);
+        float u = fminf(fmaxf(__half2float(up[i]), -limit), limit);
+        out[i] = __float2half((g / (1.0f + __expf(-g))) * u);
     }
 }
 
@@ -153,9 +172,18 @@ __global__ void rms_norm_f32_bf16w_f16_k(
     const float* xr = x + (size_t)row * D;
     half* yr = y + (size_t)row * D;
     float ss = 0.0f;
-    for (int i = t; i < D; i += blockDim.x) {
-        float v = xr[i];
-        ss += v * v;
+    if ((D & 3) == 0) {
+        int d4 = D >> 2;
+        const float4* x4 = reinterpret_cast<const float4*>(xr);
+        for (int i = t; i < d4; i += blockDim.x) {
+            float4 v = x4[i];
+            ss = fmaf(v.x, v.x, fmaf(v.y, v.y, fmaf(v.z, v.z, fmaf(v.w, v.w, ss))));
+        }
+    } else {
+        for (int i = t; i < D; i += blockDim.x) {
+            float v = xr[i];
+            ss = fmaf(v, v, ss);
+        }
     }
     __shared__ float sm[32];
     int lane = t & 31;
@@ -170,8 +198,27 @@ __global__ void rms_norm_f32_bf16w_f16_k(
     }
     __syncthreads();
     float inv = sm[0];
-    for (int i = t; i < D; i += blockDim.x) {
-        yr[i] = __float2half(xr[i] * inv * __bfloat162float(w[i]));
+    if ((D & 3) == 0) {
+        int d4 = D >> 2;
+        const float4* x4 = reinterpret_cast<const float4*>(xr);
+        const uint2* w4 = reinterpret_cast<const uint2*>(w);
+        uint2* y4 = reinterpret_cast<uint2*>(yr);
+        for (int i = t; i < d4; i += blockDim.x) {
+            float4 xv = x4[i];
+            uint2 wq = __ldg(w4 + i);
+            float2 w01 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&wq.x));
+            float2 w23 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&wq.y));
+            half2 h01 = __float22half2_rn(make_float2(xv.x * inv * w01.x, xv.y * inv * w01.y));
+            half2 h23 = __float22half2_rn(make_float2(xv.z * inv * w23.x, xv.w * inv * w23.y));
+            uint2 oq;
+            oq.x = *reinterpret_cast<const uint32_t*>(&h01);
+            oq.y = *reinterpret_cast<const uint32_t*>(&h23);
+            y4[i] = oq;
+        }
+    } else {
+        for (int i = t; i < D; i += blockDim.x) {
+            yr[i] = __float2half(xr[i] * inv * __bfloat162float(w[i]));
+        }
     }
 }
 
@@ -1376,7 +1423,8 @@ void rad_cuda_clamped_swiglu_f16(
     float limit,
     cudaStream_t stream
 ) {
-    clamped_swiglu_f16_k<<<(N + 255) / 256, 256, 0, stream>>>(gate, up, out, N, limit);
+    int elems = ((N & 3) == 0) ? (N >> 2) : N;
+    clamped_swiglu_f16_k<<<(elems + 255) / 256, 256, 0, stream>>>(gate, up, out, N, limit);
 }
 
 void rad_cuda_moe_weighted_sum_f16(

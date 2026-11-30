@@ -20,7 +20,9 @@ struct RadVaeGnApplyParams { int c; int hw; int groups; float eps; int do_silu; 
 struct RadVaeChwHwcF16Params { int c; int hw; int hw_pad; };
 
 struct RadVaePixAmaxParams { int cin; int hin; int win; };
+struct RadVaeGemmChwParams { int cout; int k_pad; int spix; int hout; int wout; int y0; int has_bias; };
 struct VaeWI8Entry { void* wi8; void* sw; };
+extern "C" int rad_mtl_consume_flux_f16_tag(const void* ptr);
 
 static std::unordered_map<const void*, void*> g_vae_wf16_cache;
 static std::unordered_map<const void*, VaeWI8Entry> g_vae_wi8_cache;
@@ -159,6 +161,22 @@ int rad_llm_scale_add(hipStream_t s, float* dst, const float* src, float scale, 
     const void* bufs[2] = {dst, src};
     RadLlmScaleAddParams p{n, b, scale};
     rad_mtl_dispatch(s, "mtl_rad_llm_scale_add", cdiv(n, 256), (uint32_t)b, 1, 256, 1, 1, bufs, 2, &p, sizeof(p));
+    return 0;
+}
+
+struct RadLlmLowBitParams { int n; int k; int B; };
+
+int rad_llm_gemm_q1_0(hipStream_t s, const uint8_t* w, const float* x, float* y, int n, int k, int b) {
+    const void* bufs[3] = {w, x, y};
+    RadLlmLowBitParams p{n, k, b};
+    rad_mtl_dispatch(s, "mtl_rad_llm_gemm_q1_0", cdiv(n, 4), (uint32_t)b, 1, 128, 1, 1, bufs, 3, &p, sizeof(p));
+    return 0;
+}
+
+int rad_llm_gemm_q2_0(hipStream_t s, const uint8_t* w, const float* x, float* y, int n, int k, int b) {
+    const void* bufs[3] = {w, x, y};
+    RadLlmLowBitParams p{n, k, b};
+    rad_mtl_dispatch(s, "mtl_rad_llm_gemm_q2_0", cdiv(n, 4), (uint32_t)b, 1, 128, 1, 1, bufs, 3, &p, sizeof(p));
     return 0;
 }
 
@@ -313,13 +331,14 @@ int rad_flux_bidir_attn(hipStream_t s, const float* q, const float* k, const flo
 }
 
 int rad_flux_swiglu_split(hipStream_t s, const float* x, float* out_f32, void* out_q8, int inner_dim, int seq_len, int write_q8) {
+    int is_f16_in = rad_mtl_consume_flux_f16_tag(x);
     if (write_q8 != 0 && rad_mtl_has_nax() && rad_mtl_get_flux_i8() != 0 && seq_len >= 128 && (inner_dim & 63) == 0 && rad_mtl_has_tp_q4()) {
         void* xi8 = nullptr;
         void* sx = nullptr;
         if (rad_mtl_alloc_xf16_i8_slot(out_q8, inner_dim, seq_len, &xi8, &sx)) {
             GemmParamsExt gp{0, inner_dim, seq_len, 1.0f};
             const void* ibufs[3] = {x, xi8, sx};
-            rad_mtl_dispatch(s, "mtl_rad_flux_swiglu_to_i8", (uint32_t)seq_len, 1, 1, 256, 1, 1, ibufs, 3, &gp, sizeof(gp));
+            rad_mtl_dispatch(s, is_f16_in ? "mtl_rad_flux_swiglu_f16_to_i8" : "mtl_rad_flux_swiglu_to_i8", (uint32_t)seq_len, 1, 1, 256, 1, 1, ibufs, 3, &gp, sizeof(gp));
             return 0;
         }
     }
@@ -398,7 +417,6 @@ int rad_vae_conv2d(hipStream_t s, const float* x, const float* weight, const flo
         void* xi8 = grow_vae_buf(g_vae_im2col_buf, g_vae_im2col_cap, max_pix * (size_t)k_pad);
         void* sx = grow_vae_buf(g_vae_sx_buf, g_vae_sx_cap, max_pix * 4u);
         void* inv_sx = grow_vae_buf(g_vae_invsx_buf, g_vae_invsx_cap, max_pix * 4u);
-        void* y_hwc = grow_vae_buf(g_vae_y_buf, g_vae_y_cap, max_pix * (size_t)cout * 4u);
         for (int y0 = 0; y0 < hout; y0 += max_rows) {
             int sh = hout - y0;
             if (sh > max_rows) sh = max_rows;
@@ -412,15 +430,12 @@ int rad_vae_conv2d(hipStream_t s, const float* x, const float* weight, const flo
             } else {
                 rad_mtl_dispatch(s, "mtl_rad_vae_im2col_i8", cdiv(spix, 16), cdiv(k_pad, 16), 1, 16, 16, 1, ibufs, 3, &ip, sizeof(ip));
             }
-            const void* gbufs[5] = {we.wi8, xi8, y_hwc, we.sw, sx};
-            GemmParamsExt gp{cout, k_pad, spix, 1.0f};
+            const void* gbufs[6] = {we.wi8, xi8, we.sw, sx, bias ? bias : sx, y};
+            RadVaeGemmChwParams gp{cout, k_pad, spix, hout, wout, y0, bias != nullptr ? 1 : 0};
             uint32_t gx = cdiv(cout, 64);
             uint32_t gy = cdiv(spix, 128);
             uint32_t tot_tiles = gx * gy;
-            rad_mtl_dispatch(s, "mtl_nax_gemm_i8_128x64", 16, cdiv((int)tot_tiles, 16), 1, 128, 1, 1, gbufs, 5, &gp, sizeof(gp));
-            const void* obufs[3] = {y_hwc, bias ? bias : y_hwc, y};
-            RadVaeHwcChwParams op{cout, hout, wout, y0, sh, bias != nullptr ? 1 : 0};
-            rad_mtl_dispatch(s, "mtl_rad_vae_hwc_to_chw_bias_coal", cdiv(cout, 16), cdiv(spix, 16), 1, 16, 16, 1, obufs, 3, &op, sizeof(op));
+            rad_mtl_dispatch(s, "mtl_nax_gemm_i8_128x64_vae_chw", 16, cdiv((int)tot_tiles, 16), 1, 128, 1, 1, gbufs, 6, &gp, sizeof(gp));
         }
         return 0;
     }

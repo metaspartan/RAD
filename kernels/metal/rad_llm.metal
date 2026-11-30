@@ -959,3 +959,81 @@ kernel void mtl_attn_prefill_simd16(
         }
     }
 }
+
+struct RadLlmLowBitParams { int n; int k; int B; };
+
+kernel void mtl_rad_llm_gemm_q1_0(
+    const device uchar* W [[buffer(0)]],
+    const device float* X [[buffer(1)]],
+    device float* Y [[buffer(2)]],
+    constant RadLlmLowBitParams& p [[buffer(3)]],
+    uint2 tgid [[threadgroup_position_in_grid]],
+    uint tid [[thread_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]],
+    uint sg [[simdgroup_index_in_threadgroup]])
+{
+    int row = int(tgid.x) * 4 + int(sg);
+    int bt = int(tgid.y);
+    if (row >= p.n || bt >= p.B) return;
+    int nblk = p.k >> 7;
+    const device uchar* wrow = W + ulong(row) * ulong(nblk) * 18ul;
+    const device float4* x4 = reinterpret_cast<const device float4*>(X + ulong(bt) * ulong(p.k));
+    float acc = 0.0f;
+    for (int bi = int(lane); bi < nblk; bi += 32) {
+        const device uchar* bp = wrow + ulong(bi) * 18ul;
+        ushort dh = ushort(bp[0]) | (ushort(bp[1]) << 8);
+        float d = float(as_type<half>(dh));
+        const device float4* xb = x4 + ulong(bi) * 32ul;
+        float bsum = 0.0f;
+        for (int j = 0; j < 16; ++j) {
+            uint b8 = uint(bp[2 + j]);
+            float4 v0 = xb[j * 2 + 0];
+            float4 v1 = xb[j * 2 + 1];
+            float4 s0 = fma(float4(uint4(b8 & 1u, (b8 >> 1) & 1u, (b8 >> 2) & 1u, (b8 >> 3) & 1u)), 2.0f, -1.0f);
+            float4 s1 = fma(float4(uint4((b8 >> 4) & 1u, (b8 >> 5) & 1u, (b8 >> 6) & 1u, (b8 >> 7) & 1u)), 2.0f, -1.0f);
+            bsum += dot(v0, s0) + dot(v1, s1);
+        }
+        acc = fma(bsum, d, acc);
+    }
+    acc = simd_sum(acc);
+    if (lane == 0u) Y[ulong(bt) * ulong(p.n) + ulong(row)] = acc;
+}
+
+kernel void mtl_rad_llm_gemm_q2_0(
+    const device uchar* W [[buffer(0)]],
+    const device float* X [[buffer(1)]],
+    device float* Y [[buffer(2)]],
+    constant RadLlmLowBitParams& p [[buffer(3)]],
+    uint2 tgid [[threadgroup_position_in_grid]],
+    uint tid [[thread_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]],
+    uint sg [[simdgroup_index_in_threadgroup]])
+{
+    int row = int(tgid.x) * 4 + int(sg);
+    int bt = int(tgid.y);
+    if (row >= p.n || bt >= p.B) return;
+    int nblk = p.k >> 6;
+    const device uchar* wrow = W + ulong(row) * ulong(nblk) * 18ul;
+    const device float4* x4 = reinterpret_cast<const device float4*>(X + ulong(bt) * ulong(p.k));
+    float acc = 0.0f;
+    for (int bi = int(lane); bi < nblk; bi += 32) {
+        const device uchar* bp = wrow + ulong(bi) * 18ul;
+        ushort dh = ushort(bp[0]) | (ushort(bp[1]) << 8);
+        float d = float(as_type<half>(dh));
+        const device float4* xb = x4 + ulong(bi) * 16ul;
+        float bsum = 0.0f;
+        for (int j = 0; j < 16; ++j) {
+            uint b8 = uint(bp[2 + j]);
+            float4 wv = float4(
+                float(int((b8 >> 0) & 3u) - 1),
+                float(int((b8 >> 2) & 3u) - 1),
+                float(int((b8 >> 4) & 3u) - 1),
+                float(int((b8 >> 6) & 3u) - 1)
+            );
+            bsum += dot(xb[j], wv);
+        }
+        acc = fma(bsum, d, acc);
+    }
+    acc = simd_sum(acc);
+    if (lane == 0u) Y[ulong(bt) * ulong(p.n) + ulong(row)] = acc;
+}

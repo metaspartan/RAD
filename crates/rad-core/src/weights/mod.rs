@@ -1,5 +1,6 @@
 pub mod dequant;
 pub mod gpu_linear;
+pub mod iq_grids;
 
 use anyhow::{anyhow, Result};
 use rad_gguf::GgufFile;
@@ -107,8 +108,7 @@ impl WeightSource {
                 if t.dtype == "U32" && shape.len() == 2 {
                     let prefix = name.strip_suffix(".weight").unwrap_or(name);
                     if st.has_tensor(&format!("{prefix}.scales")) {
-                        let packs = 32 / (*mlx_bits).max(1);
-                        shape[1] *= packs;
+                        shape[1] = (shape[1] * 32) / (*mlx_bits).max(1);
                     }
                 }
                 Ok(shape)
@@ -175,6 +175,11 @@ impl WeightSource {
                     (LinearFormat::F32, upload_f32(&f)?)
                 } else if target_fmt == LinearFormat::Bf16 && t.ggml_type == 30 {
                     (LinearFormat::Bf16, upload_bytes(bytes)?)
+                } else if target_fmt == LinearFormat::Q4_0 && t.ggml_type == 41 && (n_in % 128) == 0 {
+                    (LinearFormat::Q1_0, upload_bytes(bytes)?)
+                } else if target_fmt == LinearFormat::Q4_0 && matches!(t.ggml_type, 34 | 35 | 42) && (n_in % 64) == 0 {
+                    let q2 = dequant::convert_ternary_to_q2_0(t.ggml_type, bytes);
+                    (LinearFormat::Q2_0, upload_bytes(&q2)?)
                 } else if target_fmt == LinearFormat::Q4_0 {
                     let q8 = dequant::convert_gguf_to_q8_0(t.ggml_type, bytes);
                     (LinearFormat::Q4_0, convert_q8_host_to_gpu_q4(&q8, n_out, n_in)?)
@@ -252,7 +257,7 @@ impl WeightSource {
                     let w_cols = t.shape[1];
                     let s_cols = st_sc.shape[1];
                     let bits = *mlx_bits;
-                    let n_in = w_cols * (32 / bits);
+                    let n_in = (w_cols * 32) / bits.max(1);
                     let group_size = if s_cols > 0 { n_in / s_cols } else { *mlx_group_size };
                     let q8 = dequant::dequant_mlx_affine_to_q(
                         bytes,
@@ -368,11 +373,18 @@ impl WeightSource {
                 let mut out = Vec::with_capacity(n_exp);
                 for e in 0..n_exp {
                     let slice = &bytes[e * exp_bytes..(e + 1) * exp_bytes];
-                    let q8 = dequant::convert_gguf_to_q8_0(t.ggml_type, slice);
-                    let (fmt, w) = if target_fmt == LinearFormat::Q4_0 && (n_in % 32) == 0 {
-                        (LinearFormat::Q4_0, convert_q8_host_to_gpu_q4(&q8, n_out, n_in)?)
+                    let (fmt, w) = if target_fmt == LinearFormat::Q4_0 && t.ggml_type == 41 && (n_in % 128) == 0 {
+                        (LinearFormat::Q1_0, upload_bytes(slice)?)
+                    } else if target_fmt == LinearFormat::Q4_0 && matches!(t.ggml_type, 34 | 35 | 42) && (n_in % 64) == 0 {
+                        let q2 = dequant::convert_ternary_to_q2_0(t.ggml_type, slice);
+                        (LinearFormat::Q2_0, upload_bytes(&q2)?)
                     } else {
-                        (LinearFormat::Q8_0, upload_bytes(&q8)?)
+                        let q8 = dequant::convert_gguf_to_q8_0(t.ggml_type, slice);
+                        if target_fmt == LinearFormat::Q4_0 && (n_in % 32) == 0 {
+                            (LinearFormat::Q4_0, convert_q8_host_to_gpu_q4(&q8, n_out, n_in)?)
+                        } else {
+                            (LinearFormat::Q8_0, upload_bytes(&q8)?)
+                        }
                     };
                     out.push(GpuLinear { w, bias: None, fmt, n_out, n_in });
                 }

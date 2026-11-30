@@ -33,6 +33,51 @@ extern "C" __global__ void rad_flux_adaln_mod_k(
     const float* xr = x + (size_t)row * dim;
     float* yr = y + (size_t)row * dim;
     __shared__ float sm[8];
+    int shift_off = (mode == 0) ? 0 : dim;
+    int scale_off = (mode == 0) ? dim : 0;
+    if ((dim & 3) == 0 && (dim >> 2) <= 1024) {
+        const float4* x4 = reinterpret_cast<const float4*>(xr);
+        const float4* sc4 = reinterpret_cast<const float4*>(mod_vec + scale_off);
+        const float4* sh4 = reinterpret_cast<const float4*>(mod_vec + shift_off);
+        float4* y4 = reinterpret_cast<float4*>(yr);
+        int d4 = dim >> 2;
+        float4 cache[4];
+        int n_it = (d4 + 255) >> 8;
+        float s = 0.0f;
+        for (int it = 0; it < n_it; ++it) {
+            int i = it * 256 + tid;
+            if (i < d4) {
+                float4 v = x4[i];
+                cache[it] = v;
+                s += (v.x + v.y) + (v.z + v.w);
+            }
+        }
+        float mean = flux_block_sum256(s, sm) / (float)dim;
+        float var = 0.0f;
+        for (int it = 0; it < n_it; ++it) {
+            int i = it * 256 + tid;
+            if (i < d4) {
+                float4 v = cache[it];
+                float d0 = v.x - mean, d1 = v.y - mean, d2 = v.z - mean, d3 = v.w - mean;
+                var += (d0 * d0 + d1 * d1) + (d2 * d2 + d3 * d3);
+            }
+        }
+        float inv = rsqrtf(flux_block_sum256(var, sm) / (float)dim + eps);
+        for (int it = 0; it < n_it; ++it) {
+            int i = it * 256 + tid;
+            if (i < d4) {
+                float4 v = cache[it];
+                float4 sc = sc4[i];
+                float4 sh = sh4[i];
+                y4[i] = make_float4(
+                    fmaf((v.x - mean) * inv, 1.0f + sc.x, sh.x),
+                    fmaf((v.y - mean) * inv, 1.0f + sc.y, sh.y),
+                    fmaf((v.z - mean) * inv, 1.0f + sc.z, sh.z),
+                    fmaf((v.w - mean) * inv, 1.0f + sc.w, sh.w));
+            }
+        }
+        return;
+    }
     float s = 0.0f;
     if ((dim & 3) == 0) {
         const float4* x4 = reinterpret_cast<const float4*>(xr);
@@ -61,8 +106,6 @@ extern "C" __global__ void rad_flux_adaln_mod_k(
         }
     }
     float inv = rsqrtf(flux_block_sum256(var, sm) / (float)dim + eps);
-    int shift_off = (mode == 0) ? 0 : dim;
-    int scale_off = (mode == 0) ? dim : 0;
     if ((dim & 3) == 0) {
         const float4* x4 = reinterpret_cast<const float4*>(xr);
         const float4* sc4 = reinterpret_cast<const float4*>(mod_vec + scale_off);
@@ -121,6 +164,29 @@ extern "C" __global__ void rad_flux_qk_norm_rope_k(
     size_t off = ((size_t)t * n_head + h) * dh;
     const float* ct = cos_tbl + (size_t)t * dh;
     const float* st = sin_tbl + (size_t)t * dh;
+    if (dh == 128) {
+        float4 qv = reinterpret_cast<const float4*>(q + off)[lane];
+        float sq = __shfl(w_warp_sum32((qv.x * qv.x + qv.y * qv.y) + (qv.z * qv.z + qv.w * qv.w)), 0, 32);
+        float inv_q = rsqrtf(sq * (1.0f / 128.0f) + eps);
+        float4 nq = reinterpret_cast<const float4*>(norm_q)[lane];
+        float4 cv = reinterpret_cast<const float4*>(ct)[lane];
+        float4 sv = reinterpret_cast<const float4*>(st)[lane];
+        float q0 = qv.x * inv_q * nq.x, q1 = qv.y * inv_q * nq.y;
+        float q2 = qv.z * inv_q * nq.z, q3 = qv.w * inv_q * nq.w;
+        reinterpret_cast<float4*>(q + off)[lane] = make_float4(
+            q0 * cv.x - q1 * sv.x, q0 * sv.x + q1 * cv.x,
+            q2 * cv.z - q3 * sv.z, q2 * sv.z + q3 * cv.z);
+        float4 kv = reinterpret_cast<const float4*>(k + off)[lane];
+        float sk = __shfl(w_warp_sum32((kv.x * kv.x + kv.y * kv.y) + (kv.z * kv.z + kv.w * kv.w)), 0, 32);
+        float inv_k = rsqrtf(sk * (1.0f / 128.0f) + eps);
+        float4 nk = reinterpret_cast<const float4*>(norm_k)[lane];
+        float k0 = kv.x * inv_k * nk.x, k1 = kv.y * inv_k * nk.y;
+        float k2 = kv.z * inv_k * nk.z, k3 = kv.w * inv_k * nk.w;
+        reinterpret_cast<float4*>(k + off)[lane] = make_float4(
+            k0 * cv.x - k1 * sv.x, k0 * sv.x + k1 * cv.x,
+            k2 * cv.z - k3 * sv.z, k2 * sv.z + k3 * cv.z);
+        return;
+    }
     __shared__ float sm_v[256];
 
     float sq = 0.0f;

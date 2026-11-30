@@ -14,7 +14,7 @@ pub(crate) fn format_prompt_for_arch(
 ) -> String {
     match arch {
         ArchKind::Inkling2 => crate::prompt::format_prompt(messages, thinking),
-        ArchKind::Qwen3 | ArchKind::Qwen3Moe | ArchKind::Qwen2 | ArchKind::Phi4 | ArchKind::Olmo | ArchKind::MiniMax => {
+        ArchKind::Qwen3 | ArchKind::Qwen3Moe | ArchKind::Qwen2 | ArchKind::Phi4 | ArchKind::Olmo | ArchKind::MiniMax | ArchKind::Lfm | ArchKind::Bonsai => {
             let mut out = String::new();
             for m in messages {
                 let text = crate::prompt::msg_text_and_images(&m.content, &mut Vec::new());
@@ -25,8 +25,23 @@ pub(crate) fn format_prompt_for_arch(
                 out.push_str("<|im_end|>\n");
             }
             out.push_str("<|im_start|>assistant\n");
-            if !thinking && matches!(arch, ArchKind::Qwen3 | ArchKind::Qwen3Moe) {
+            if !thinking && matches!(arch, ArchKind::Qwen3 | ArchKind::Qwen3Moe | ArchKind::Bonsai) {
                 out.push_str("<think>\n\n</think>\n\n");
+            }
+            out
+        }
+        ArchKind::GlmDsa | ArchKind::Glm5Next => {
+            let mut out = String::from("[gMASK]<sop>");
+            for m in messages {
+                let text = crate::prompt::msg_text_and_images(&m.content, &mut Vec::new());
+                out.push_str("<|");
+                out.push_str(&m.role);
+                out.push_str("|>\n");
+                out.push_str(&text);
+            }
+            out.push_str("<|assistant|>\n");
+            if !thinking {
+                out.push_str("<think></think>");
             }
             out
         }

@@ -2,6 +2,7 @@ use anyhow::Result;
 use rad_hip::{DevBuf, HipStream};
 use std::path::Path;
 use crate::arch::config::LlmConfig;
+use crate::arch::mla::{self, MlaAttn};
 use crate::arch::ops_ext;
 use crate::ops;
 use crate::weights::{dev_alloc, dev_copy_from, dev_copy_to_host, GpuLinear, LinearFormat, WeightSource};
@@ -24,12 +25,21 @@ enum StdFfn {
     Moe(MoeFfn),
 }
 
-struct StdLayer {
-    attn_norm: DevBuf,
+struct GqaAttn {
     wq: GpuLinear,
     wk: GpuLinear,
     wv: GpuLinear,
     wo: GpuLinear,
+}
+
+enum StdAttn {
+    Gqa(GqaAttn),
+    Mla(MlaAttn),
+}
+
+struct StdLayer {
+    attn_norm: DevBuf,
+    attn: StdAttn,
     q_norm: Option<DevBuf>,
     k_norm: Option<DevBuf>,
     post_attn_norm: Option<DevBuf>,
@@ -210,6 +220,8 @@ impl StandardLlm {
             .ok_or_else(|| anyhow::anyhow!("missing token embedding weight"))?;
         let emb_lin = src.load_linear_gpu(emb_name, None, LinearFormat::Q8_0)?;
         let tok_embd_fmt = match emb_lin.fmt {
+            LinearFormat::Q1_0 => 41,
+            LinearFormat::Q2_0 => 42,
             LinearFormat::Q4_0 => 2,
             LinearFormat::Q8_0 => 8,
             LinearFormat::Bf16 => 30,
@@ -256,12 +268,19 @@ impl StandardLlm {
                         w_down: src.load_linear_gpu(&format!("{p}.ffn_down.weight"), None, lin_fmt)?,
                     })
                 };
+                let attn = if mla::has_mla_tensors(&src, &cfg, i, true) {
+                    StdAttn::Mla(mla::load_mla_attn(&src, &cfg, i, true, lin_fmt)?)
+                } else {
+                    StdAttn::Gqa(GqaAttn {
+                        wq: src.load_linear_gpu(&format!("{p}.attn_q.weight"), Some(&format!("{p}.attn_q.bias")), lin_fmt)?,
+                        wk: src.load_linear_gpu(&format!("{p}.attn_k.weight"), Some(&format!("{p}.attn_k.bias")), lin_fmt)?,
+                        wv: src.load_linear_gpu(&format!("{p}.attn_v.weight"), Some(&format!("{p}.attn_v.bias")), lin_fmt)?,
+                        wo: src.load_linear_gpu(&format!("{p}.attn_output.weight"), Some(&format!("{p}.attn_output.bias")), lin_fmt)?,
+                    })
+                };
                 StdLayer {
                     attn_norm: src.load_f32_dev(&format!("{p}.attn_norm.weight"))?,
-                    wq: src.load_linear_gpu(&format!("{p}.attn_q.weight"), Some(&format!("{p}.attn_q.bias")), lin_fmt)?,
-                    wk: src.load_linear_gpu(&format!("{p}.attn_k.weight"), Some(&format!("{p}.attn_k.bias")), lin_fmt)?,
-                    wv: src.load_linear_gpu(&format!("{p}.attn_v.weight"), Some(&format!("{p}.attn_v.bias")), lin_fmt)?,
-                    wo: src.load_linear_gpu(&format!("{p}.attn_output.weight"), Some(&format!("{p}.attn_output.bias")), lin_fmt)?,
+                    attn,
                     q_norm: if src.has_tensor(&format!("{p}.attn_q_norm.weight")) {
                         Some(src.load_f32_dev(&format!("{p}.attn_q_norm.weight"))?)
                     } else {
@@ -314,12 +333,19 @@ impl StandardLlm {
                         w_down: src.load_linear_gpu(&format!("{p}.mlp.down_proj.weight"), None, lin_fmt)?,
                     })
                 };
+                let attn = if mla::has_mla_tensors(&src, &cfg, i, false) {
+                    StdAttn::Mla(mla::load_mla_attn(&src, &cfg, i, false, lin_fmt)?)
+                } else {
+                    StdAttn::Gqa(GqaAttn {
+                        wq: src.load_linear_gpu(&format!("{p}.self_attn.q_proj.weight"), Some(&format!("{p}.self_attn.q_proj.bias")), lin_fmt)?,
+                        wk: src.load_linear_gpu(&format!("{p}.self_attn.k_proj.weight"), Some(&format!("{p}.self_attn.k_proj.bias")), lin_fmt)?,
+                        wv: src.load_linear_gpu(&format!("{p}.self_attn.v_proj.weight"), Some(&format!("{p}.self_attn.v_proj.bias")), lin_fmt)?,
+                        wo: src.load_linear_gpu(&format!("{p}.self_attn.o_proj.weight"), Some(&format!("{p}.self_attn.o_proj.bias")), lin_fmt)?,
+                    })
+                };
                 StdLayer {
                     attn_norm: src.load_f32_dev(&format!("{p}.input_layernorm.weight"))?,
-                    wq: src.load_linear_gpu(&format!("{p}.self_attn.q_proj.weight"), Some(&format!("{p}.self_attn.q_proj.bias")), lin_fmt)?,
-                    wk: src.load_linear_gpu(&format!("{p}.self_attn.k_proj.weight"), Some(&format!("{p}.self_attn.k_proj.bias")), lin_fmt)?,
-                    wv: src.load_linear_gpu(&format!("{p}.self_attn.v_proj.weight"), Some(&format!("{p}.self_attn.v_proj.bias")), lin_fmt)?,
-                    wo: src.load_linear_gpu(&format!("{p}.self_attn.o_proj.weight"), Some(&format!("{p}.self_attn.o_proj.bias")), lin_fmt)?,
+                    attn,
                     q_norm: if src.has_tensor(&format!("{p}.self_attn.q_norm.weight")) {
                         Some(src.load_f32_dev(&format!("{p}.self_attn.q_norm.weight"))?)
                     } else {
@@ -572,9 +598,27 @@ impl StandardLlm {
                     );
                     ops::rad_quantize_q8_1(s, self.norm_buf.ptr as *const f32, self.xq_buf.ptr, n_embd, b as i32);
                 }
-                layer.wq.matmul_prequant(s, self.xq_buf.ptr, self.norm_buf.ptr as *const f32, self.q_buf.ptr as *mut f32, b)?;
-                layer.wk.matmul_prequant(s, self.xq_buf.ptr, self.norm_buf.ptr as *const f32, self.k_buf.ptr as *mut f32, b)?;
-                layer.wv.matmul_prequant(s, self.xq_buf.ptr, self.norm_buf.ptr as *const f32, self.v_buf.ptr as *mut f32, b)?;
+                match &layer.attn {
+                    StdAttn::Gqa(gqa) => {
+                        gqa.wq.matmul_prequant(s, self.xq_buf.ptr, self.norm_buf.ptr as *const f32, self.q_buf.ptr as *mut f32, b)?;
+                        gqa.wk.matmul_prequant(s, self.xq_buf.ptr, self.norm_buf.ptr as *const f32, self.k_buf.ptr as *mut f32, b)?;
+                        gqa.wv.matmul_prequant(s, self.xq_buf.ptr, self.norm_buf.ptr as *const f32, self.v_buf.ptr as *mut f32, b)?;
+                    }
+                    StdAttn::Mla(mla_a) => {
+                        mla::mla_project_qkv(
+                            s,
+                            mla_a,
+                            self.norm_buf.ptr as *const f32,
+                            self.xq_buf.ptr,
+                            self.q_buf.ptr as *mut f32,
+                            self.k_buf.ptr as *mut f32,
+                            self.v_buf.ptr as *mut f32,
+                            b,
+                            self.cfg.n_head,
+                            self.cfg.rms_eps,
+                        )?;
+                    }
+                }
 
                 let qn_ptr = layer.q_norm.as_ref().map(|d| d.ptr as *const f32).unwrap_or(std::ptr::null());
                 let kn_ptr = layer.k_norm.as_ref().map(|d| d.ptr as *const f32).unwrap_or(std::ptr::null());
@@ -637,7 +681,11 @@ impl StandardLlm {
                         );
                     }
                 }
-                layer.wo.matmul(s, self.attn_out.ptr as *const f32, self.xq_buf.ptr, self.proj_out.ptr as *mut f32, b)?;
+                let wo = match &layer.attn {
+                    StdAttn::Gqa(gqa) => &gqa.wo,
+                    StdAttn::Mla(mla_a) => &mla_a.wo,
+                };
+                wo.matmul(s, self.attn_out.ptr as *const f32, self.xq_buf.ptr, self.proj_out.ptr as *mut f32, b)?;
                 if let Some(ref pan) = layer.post_attn_norm {
                     unsafe {
                         ops_ext::rad_llm_rmsnorm(
