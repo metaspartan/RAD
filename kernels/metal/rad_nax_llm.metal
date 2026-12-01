@@ -2,15 +2,21 @@ struct RadLlmGqaPreNaxParams {
     int pos0; int B; int n_head; int n_head_kv; int dh; int max_ctx; int swa_window; float softcap; int use_mask;
 };
 
-union LlmNaxSP {
+struct LlmNaxTail32 {
+    half kv[32 * 128];
     float s[32 * 32];
-    half p[32 * 32];
+};
+
+union LlmNaxSP {
+    LlmNaxTail32 tail;
+    float s64[32 * 64];
+    half p64[32 * 64];
 };
 
 kernel void mtl_nax_llm_gqa_prefill(
     device const float* q [[buffer(0)]],
-    device const half* kc [[buffer(1)]],
-    device const half* vc [[buffer(2)]],
+    device half* kc [[buffer(1)]],
+    device half* vc [[buffer(2)]],
     device const int* attn_mask [[buffer(3)]],
     device float* out [[buffer(4)]],
     constant RadLlmGqaPreNaxParams& p [[buffer(5)]],
@@ -25,12 +31,12 @@ kernel void mtl_nax_llm_gqa_prefill(
     int kh = h * p.n_head_kv / p.n_head;
     int dh = p.dh;
     float scale = rsqrt(float(dh));
+    constexpr float kLog2E = 1.4426950408889634f;
+    float scale_l2 = scale * kLog2E;
     int stride_q = p.n_head * dh;
     int stride_kv = p.n_head_kv * dh;
 
     threadgroup half sm_q[32 * 128];
-    threadgroup half sm_k[32 * 128];
-    threadgroup half sm_v[32 * 128];
     threadgroup LlmNaxSP sm_sp;
     threadgroup float sm_m[32];
     threadgroup float sm_l[32];
@@ -56,6 +62,7 @@ kernel void mtl_nax_llm_gqa_prefill(
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
 
+    int nt = min(32, p.B - q0);
     int max_q_pos = p.pos0 + min(q0 + 31, p.B - 1);
     int min_q_pos = p.pos0 + q0;
     int k_start = 0;
@@ -65,95 +72,205 @@ kernel void mtl_nax_llm_gqa_prefill(
     int k_end = max_q_pos + 1;
 
     tensor<threadgroup half, dextents<int, 2>, tensor_inline> tQ(sm_q, dextents<int, 2>(128, 32));
-    tensor<threadgroup half, dextents<int, 2>, tensor_inline> tK(sm_k, dextents<int, 2>(128, 32));
-    tensor<threadgroup half, dextents<int, 2>, tensor_inline> tV(sm_v, dextents<int, 2>(128, 32));
-    tensor<threadgroup float, dextents<int, 2>, tensor_inline> tS(sm_sp.s, dextents<int, 2>(32, 32));
-    tensor<threadgroup half, dextents<int, 2>, tensor_inline> tP(sm_sp.p, dextents<int, 2>(32, 32));
+    tensor<threadgroup half, dextents<int, 2>, tensor_inline> tKV(sm_sp.tail.kv, dextents<int, 2>(128, 32));
+    tensor<threadgroup float, dextents<int, 2>, tensor_inline> tS32(sm_sp.tail.s, dextents<int, 2>(32, 32));
+    tensor<threadgroup half, dextents<int, 2>, tensor_inline> tP32(reinterpret_cast<threadgroup half*>(sm_sp.tail.s), dextents<int, 2>(32, 32));
+    tensor<threadgroup float, dextents<int, 2>, tensor_inline> tS64(sm_sp.s64, dextents<int, 2>(64, 32));
+    tensor<threadgroup half, dextents<int, 2>, tensor_inline> tP64(sm_sp.p64, dextents<int, 2>(64, 32));
 
+    constexpr auto desc_qk64 = matmul2d_descriptor(32, 64, 128, false, true, false, matmul2d_descriptor::mode::multiply);
+    constexpr auto desc_pv64 = matmul2d_descriptor(32, 128, 64, false, false, false, matmul2d_descriptor::mode::multiply_accumulate);
     constexpr auto desc_qk = matmul2d_descriptor(32, 32, 128, false, true, false, matmul2d_descriptor::mode::multiply);
-    matmul2d<desc_qk, execution_simdgroups<4>> op_qk;
     constexpr auto desc_pv = matmul2d_descriptor(32, 128, 32, false, false, false, matmul2d_descriptor::mode::multiply_accumulate);
+    matmul2d<desc_qk64, execution_simdgroups<4>> op_qk64;
+    matmul2d<desc_pv64, execution_simdgroups<4>> op_pv64;
+    matmul2d<desc_qk, execution_simdgroups<4>> op_qk;
     matmul2d<desc_pv, execution_simdgroups<4>> op_pv;
 
-    auto acc_o = op_pv.template get_destination_cooperative_tensor<decltype(tP), decltype(tV), float>();
+    auto acc_o = op_pv.template get_destination_cooperative_tensor<decltype(tP32), decltype(tKV), float>();
     for (ushort e = 0; e < acc_o.get_capacity(); ++e) acc_o[e] = 0.0f;
 
     int rbase = int(sg) * 8;
-    for (int k0 = k_start; k0 < k_end; k0 += 32) {
-        int klim = min(32, k_end - k0);
-        for (int idx4 = int(tid); idx4 < 32 * 32; idx4 += 128) {
-            int r = idx4 >> 5;
-            int d4 = idx4 & 31;
-            threadgroup half4* dk = reinterpret_cast<threadgroup half4*>(sm_k + r * 128 + d4 * 4);
-            threadgroup half4* dv = reinterpret_cast<threadgroup half4*>(sm_v + r * 128 + d4 * 4);
-            if (r < klim) {
-                ulong off = ulong(k0 + r) * ulong(stride_kv) + ulong(kh * dh + d4 * 4);
-                *dk = *reinterpret_cast<const device half4*>(kc + off);
-                *dv = *reinterpret_cast<const device half4*>(vc + off);
+    int k0 = k_start;
+    while (k0 < k_end) {
+        int rem = k_end - k0;
+        if (rem >= 64) {
+            ulong kv_base = ulong(k0) * ulong(stride_kv) + ulong(kh * dh);
+            tensor<device half, dextents<int, 2>, tensor_inline> dK(kc + kv_base, dextents<int, 2>(128, 64), array<int, 2>{1, stride_kv});
+            auto acc_s = op_qk64.template get_destination_cooperative_tensor<decltype(tQ), decltype(dK), float>();
+            op_qk64.run(tQ, dK, acc_s);
+            acc_s.store(tS64);
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+
+            half p_reg0[8], p_reg1[8];
+            bool local_rescale = false;
+            int c0 = int(lane);
+            int c1 = c0 + 32;
+            bool full_valid = (nt == 32 && (k0 + 63) <= min_q_pos && p.use_mask == 0 && p.softcap <= 0.0f && (p.swa_window <= 0 || (max_q_pos - k0) < p.swa_window));
+            if (full_valid) {
+                for (int r = 0; r < 8; ++r) {
+                    int row = rbase + r;
+                    float sc0 = sm_sp.s64[row * 64 + c0] * scale_l2;
+                    float sc1 = sm_sp.s64[row * 64 + c1] * scale_l2;
+                    float mt = simd_max(fmax(sc0, sc1));
+                    float m_old = sm_m[row];
+                    float m_new = fmax(m_old, mt);
+                    float eo = (m_old > -1e29f) ? ((m_new > m_old) ? exp2(m_old - m_new) : 1.0f) : 0.0f;
+                    if (eo != 1.0f) local_rescale = true;
+                    float pv0 = exp2(sc0 - m_new);
+                    float pv1 = exp2(sc1 - m_new);
+                    float lsum = simd_sum(pv0 + pv1);
+                    p_reg0[r] = half(pv0);
+                    p_reg1[r] = half(pv1);
+                    if (lane == 0u) {
+                        sm_eo[row] = eo;
+                        sm_m[row] = m_new;
+                        sm_l[row] = sm_l[row] * eo + lsum;
+                    }
+                }
             } else {
-                *dk = half4(0.0h);
-                *dv = half4(0.0h);
-            }
-        }
-        threadgroup_barrier(mem_flags::mem_threadgroup);
-
-        auto acc_s = op_qk.template get_destination_cooperative_tensor<decltype(tQ), decltype(tK), float>();
-        op_qk.run(tQ, tK, acc_s);
-        acc_s.store(tS);
-        threadgroup_barrier(mem_flags::mem_threadgroup);
-
-        half p_reg[8];
-        bool local_rescale = false;
-        int ks = k0 + int(lane);
-        bool k_mask_ok = (int(lane) < klim);
-        if (k_mask_ok && p.use_mask != 0) {
-            int m_idx = ks - p.pos0;
-            if (m_idx >= 0 && m_idx < p.B && attn_mask[m_idx] == 0) {
-                k_mask_ok = false;
-            }
-        }
-        for (int r = 0; r < 8; ++r) {
-            int row = rbase + r;
-            int gt = q0 + row;
-            int qpos = p.pos0 + gt;
-            int win_lo = (p.swa_window > 0 && qpos + 1 > p.swa_window) ? (qpos + 1 - p.swa_window) : 0;
-            bool valid = (gt < p.B) && k_mask_ok && (ks <= qpos) && (ks >= win_lo);
-            float sc = -1e30f;
-            if (valid) {
-                sc = sm_sp.s[row * 32 + int(lane)] * scale;
-                if (p.softcap > 0.0f) {
-                    sc = p.softcap * tanh(sc / p.softcap);
+                int ks0 = k0 + c0, ks1 = k0 + c1;
+                bool km0 = true, km1 = true;
+                if (p.use_mask != 0) {
+                    int m0 = ks0 - p.pos0;
+                    int m1 = ks1 - p.pos0;
+                    if (m0 >= 0 && m0 < p.B && attn_mask[m0] == 0) km0 = false;
+                    if (m1 >= 0 && m1 < p.B && attn_mask[m1] == 0) km1 = false;
+                }
+                for (int r = 0; r < 8; ++r) {
+                    int row = rbase + r;
+                    int gt = q0 + row;
+                    int qpos = p.pos0 + gt;
+                    int win_lo = (p.swa_window > 0 && qpos + 1 > p.swa_window) ? (qpos + 1 - p.swa_window) : 0;
+                    bool v0 = (gt < p.B) && km0 && (ks0 <= qpos) && (ks0 >= win_lo);
+                    bool v1 = (gt < p.B) && km1 && (ks1 <= qpos) && (ks1 >= win_lo);
+                    float sc0 = -1e30f, sc1 = -1e30f;
+                    if (v0) {
+                        sc0 = sm_sp.s64[row * 64 + c0] * scale;
+                        if (p.softcap > 0.0f) sc0 = p.softcap * tanh(sc0 / p.softcap);
+                        sc0 *= kLog2E;
+                    }
+                    if (v1) {
+                        sc1 = sm_sp.s64[row * 64 + c1] * scale;
+                        if (p.softcap > 0.0f) sc1 = p.softcap * tanh(sc1 / p.softcap);
+                        sc1 *= kLog2E;
+                    }
+                    float mt = simd_max(fmax(sc0, sc1));
+                    float m_old = sm_m[row];
+                    float m_new = fmax(m_old, mt);
+                    float eo = (m_old > -1e29f) ? ((m_new > m_old) ? exp2(m_old - m_new) : 1.0f) : 0.0f;
+                    if (eo != 1.0f) local_rescale = true;
+                    float pv0 = (v0 && m_new > -1e29f) ? exp2(sc0 - m_new) : 0.0f;
+                    float pv1 = (v1 && m_new > -1e29f) ? exp2(sc1 - m_new) : 0.0f;
+                    float lsum = simd_sum(pv0 + pv1);
+                    p_reg0[r] = half(pv0);
+                    p_reg1[r] = half(pv1);
+                    if (lane == 0u) {
+                        sm_eo[row] = eo;
+                        sm_m[row] = m_new;
+                        sm_l[row] = sm_l[row] * eo + lsum;
+                    }
                 }
             }
-            float mt = simd_max(sc);
-            float m_old = sm_m[row];
-            float m_new = fmax(m_old, mt);
-            float eo = (m_old > -1e29f) ? ((m_new > m_old) ? exp(m_old - m_new) : 1.0f) : 0.0f;
-            if (eo != 1.0f) local_rescale = true;
-            float pv = (valid && m_new > -1e29f) ? exp(sc - m_new) : 0.0f;
-            float lsum = simd_sum(pv);
-            p_reg[r] = half(pv);
-            if (lane == 0u) {
-                sm_eo[row] = eo;
-                sm_m[row] = m_new;
-                sm_l[row] = sm_l[row] * eo + lsum;
+            if (lane == 0u) sm_any[sg] = local_rescale ? 1 : 0;
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            for (int r = 0; r < 8; ++r) {
+                sm_sp.p64[(rbase + r) * 64 + c0] = p_reg0[r];
+                sm_sp.p64[(rbase + r) * 64 + c1] = p_reg1[r];
             }
-        }
-        if (lane == 0u) sm_any[sg] = local_rescale ? 1 : 0;
-        threadgroup_barrier(mem_flags::mem_threadgroup);
-        for (int r = 0; r < 8; ++r) {
-            sm_sp.p[(rbase + r) * 32 + int(lane)] = p_reg[r];
-        }
-        if ((sm_any[0] | sm_any[1] | sm_any[2] | sm_any[3]) != 0) {
-            for (ushort e = 0; e < acc_o.get_capacity(); ++e) {
-                if (!acc_o.is_valid_element(e)) continue;
-                acc_o[e] *= sm_eo[int(acc_o.get_multidimensional_index(e)[1])];
+            if ((sm_any[0] | sm_any[1] | sm_any[2] | sm_any[3]) != 0) {
+                for (ushort e = 0; e < acc_o.get_capacity(); ++e) {
+                    if (!acc_o.is_valid_element(e)) continue;
+                    acc_o[e] *= sm_eo[int(acc_o.get_multidimensional_index(e)[1])];
+                }
             }
-        }
-        threadgroup_barrier(mem_flags::mem_threadgroup);
+            threadgroup_barrier(mem_flags::mem_threadgroup);
 
-        op_pv.run(tP, tV, acc_o);
-        threadgroup_barrier(mem_flags::mem_threadgroup);
+            tensor<device half, dextents<int, 2>, tensor_inline> dV(vc + kv_base, dextents<int, 2>(128, 64), array<int, 2>{1, stride_kv});
+            op_pv64.run(tP64, dV, acc_o);
+            k0 += 64;
+        } else {
+            int klim = min(32, rem);
+            for (int idx4 = int(tid); idx4 < 32 * 32; idx4 += 128) {
+                int r = idx4 >> 5;
+                int d4 = idx4 & 31;
+                threadgroup half4* dk = reinterpret_cast<threadgroup half4*>(sm_sp.tail.kv + r * 128 + d4 * 4);
+                if (r < klim) {
+                    ulong off = ulong(k0 + r) * ulong(stride_kv) + ulong(kh * dh + d4 * 4);
+                    *dk = *reinterpret_cast<const device half4*>(kc + off);
+                } else {
+                    *dk = half4(0.0h);
+                }
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+
+            auto acc_s = op_qk.template get_destination_cooperative_tensor<decltype(tQ), decltype(tKV), float>();
+            op_qk.run(tQ, tKV, acc_s);
+            acc_s.store(tS32);
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+
+            half p_reg[8];
+            bool local_rescale = false;
+            int ks = k0 + int(lane);
+            bool k_mask_ok = (int(lane) < klim);
+            if (k_mask_ok && p.use_mask != 0) {
+                int m_idx = ks - p.pos0;
+                if (m_idx >= 0 && m_idx < p.B && attn_mask[m_idx] == 0) k_mask_ok = false;
+            }
+            for (int r = 0; r < 8; ++r) {
+                int row = rbase + r;
+                int gt = q0 + row;
+                int qpos = p.pos0 + gt;
+                int win_lo = (p.swa_window > 0 && qpos + 1 > p.swa_window) ? (qpos + 1 - p.swa_window) : 0;
+                bool valid = (gt < p.B) && k_mask_ok && (ks <= qpos) && (ks >= win_lo);
+                float sc = -1e30f;
+                if (valid) {
+                    sc = sm_sp.tail.s[row * 32 + int(lane)] * scale;
+                    if (p.softcap > 0.0f) sc = p.softcap * tanh(sc / p.softcap);
+                    sc *= kLog2E;
+                }
+                float mt = simd_max(sc);
+                float m_old = sm_m[row];
+                float m_new = fmax(m_old, mt);
+                float eo = (m_old > -1e29f) ? ((m_new > m_old) ? exp2(m_old - m_new) : 1.0f) : 0.0f;
+                if (eo != 1.0f) local_rescale = true;
+                float pv = (valid && m_new > -1e29f) ? exp2(sc - m_new) : 0.0f;
+                float lsum = simd_sum(pv);
+                p_reg[r] = half(pv);
+                if (lane == 0u) {
+                    sm_eo[row] = eo;
+                    sm_m[row] = m_new;
+                    sm_l[row] = sm_l[row] * eo + lsum;
+                }
+            }
+            if (lane == 0u) sm_any[sg] = local_rescale ? 1 : 0;
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            threadgroup half* sm_p32 = reinterpret_cast<threadgroup half*>(sm_sp.tail.s);
+            for (int r = 0; r < 8; ++r) {
+                sm_p32[(rbase + r) * 32 + int(lane)] = p_reg[r];
+            }
+            for (int idx4 = int(tid); idx4 < 32 * 32; idx4 += 128) {
+                int r = idx4 >> 5;
+                int d4 = idx4 & 31;
+                threadgroup half4* dv = reinterpret_cast<threadgroup half4*>(sm_sp.tail.kv + r * 128 + d4 * 4);
+                if (r < klim) {
+                    ulong off = ulong(k0 + r) * ulong(stride_kv) + ulong(kh * dh + d4 * 4);
+                    *dv = *reinterpret_cast<const device half4*>(vc + off);
+                } else {
+                    *dv = half4(0.0h);
+                }
+            }
+            if ((sm_any[0] | sm_any[1] | sm_any[2] | sm_any[3]) != 0) {
+                for (ushort e = 0; e < acc_o.get_capacity(); ++e) {
+                    if (!acc_o.is_valid_element(e)) continue;
+                    acc_o[e] *= sm_eo[int(acc_o.get_multidimensional_index(e)[1])];
+                }
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            op_pv.run(tP32, tKV, acc_o);
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            k0 += 32;
+        }
     }
 
     for (ushort e = 0; e < acc_o.get_capacity(); ++e) {

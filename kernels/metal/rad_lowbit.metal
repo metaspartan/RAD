@@ -909,24 +909,24 @@ kernel void mtl_rad_llm_act_mul_fwht(
         float4 peer = simd_shuffle_xor(u, m);
         u = ((lane & m) == 0u) ? (u + peer) : (peer - u);
     }
-    threadgroup float sm[1024];
-    reinterpret_cast<threadgroup float4*>(sm)[tid] = u;
+    threadgroup float4 sm4[256];
+    sm4[tid] = u;
     threadgroup_barrier(mem_flags::mem_threadgroup);
-    if (tid < 128u) {
+    if (tid < 32u) {
         constexpr float inv_sq = 0.03125f;
-        float u0 = sm[0 * 128 + tid], u1 = sm[1 * 128 + tid];
-        float u2 = sm[2 * 128 + tid], u3 = sm[3 * 128 + tid];
-        float u4 = sm[4 * 128 + tid], u5 = sm[5 * 128 + tid];
-        float u6 = sm[6 * 128 + tid], u7 = sm[7 * 128 + tid];
-        float t0 = u0 + u1, t1 = u0 - u1, t2 = u2 + u3, t3 = u2 - u3;
-        float t4 = u4 + u5, t5 = u4 - u5, t6 = u6 + u7, t7 = u6 - u7;
-        float s0 = t0 + t2, s1 = t1 + t3, s2 = t0 - t2, s3 = t1 - t3;
-        float s4 = t4 + t6, s5 = t5 + t7, s6 = t4 - t6, s7 = t5 - t7;
-        device float* yt = rot_out + ulong(t) * ulong(p.n) + ulong(col0) + ulong(tid);
-        yt[0 * 128] = (s0 + s4) * inv_sq; yt[1 * 128] = (s1 + s5) * inv_sq;
-        yt[2 * 128] = (s2 + s6) * inv_sq; yt[3 * 128] = (s3 + s7) * inv_sq;
-        yt[4 * 128] = (s0 - s4) * inv_sq; yt[5 * 128] = (s1 - s5) * inv_sq;
-        yt[6 * 128] = (s2 - s6) * inv_sq; yt[7 * 128] = (s3 - s7) * inv_sq;
+        float4 u0 = sm4[0 * 32 + tid], u1 = sm4[1 * 32 + tid];
+        float4 u2 = sm4[2 * 32 + tid], u3 = sm4[3 * 32 + tid];
+        float4 u4 = sm4[4 * 32 + tid], u5 = sm4[5 * 32 + tid];
+        float4 u6 = sm4[6 * 32 + tid], u7 = sm4[7 * 32 + tid];
+        float4 t0 = u0 + u1, t1 = u0 - u1, t2 = u2 + u3, t3 = u2 - u3;
+        float4 t4 = u4 + u5, t5 = u4 - u5, t6 = u6 + u7, t7 = u6 - u7;
+        float4 s0 = t0 + t2, s1 = t1 + t3, s2 = t0 - t2, s3 = t1 - t3;
+        float4 s4 = t4 + t6, s5 = t5 + t7, s6 = t4 - t6, s7 = t5 - t7;
+        device float4* yt4 = reinterpret_cast<device float4*>(rot_out + ulong(t) * ulong(p.n) + ulong(col0)) + ulong(tid);
+        yt4[0 * 32] = (s0 + s4) * inv_sq; yt4[1 * 32] = (s1 + s5) * inv_sq;
+        yt4[2 * 32] = (s2 + s6) * inv_sq; yt4[3 * 32] = (s3 + s7) * inv_sq;
+        yt4[4 * 32] = (s0 - s4) * inv_sq; yt4[5 * 32] = (s1 - s5) * inv_sq;
+        yt4[6 * 32] = (s2 - s6) * inv_sq; yt4[7 * 32] = (s3 - s7) * inv_sq;
     }
 }
 
@@ -957,10 +957,10 @@ kernel void mtl_rad_llm_post_res_rmsnorm_fwht(
     const device float4* nw4 = reinterpret_cast<const device float4*>(norm_w);
     const device float4* sg4 = reinterpret_cast<const device float4*>(signs);
     device float4* nr4 = reinterpret_cast<device float4*>(norm_out + ulong(row) * ulong(p.n));
-    device float* yt = rot_out + ulong(row) * ulong(p.n);
+    device float4* yr4 = reinterpret_cast<device float4*>(rot_out + ulong(row) * ulong(p.n));
 
     threadgroup float sm_r[8];
-    threadgroup float sm[1024];
+    threadgroup float4 sm4[5 * 256];
     float4 c_reg[8];
     float sq_c = 0.0f;
 
@@ -1019,6 +1019,42 @@ kernel void mtl_rad_llm_post_res_rmsnorm_fwht(
     float4 off4(p.offset);
     constexpr float inv_sq = 0.03125f;
 
+    if (nblk <= 5) {
+        for (int blk = 0; blk < nblk; ++blk) {
+            int idx = blk * 256 + int(tid);
+            float4 v = c_reg[blk] * inv_c * (nw4[idx] + off4);
+            if (p.write_norm != 0) nr4[idx] = v;
+            if (p.has_signs != 0) v *= sg4[idx];
+            float a0 = v.x + v.y, a1 = v.x - v.y, a2 = v.z + v.w, a3 = v.z - v.w;
+            float4 u = float4(a0 + a2, a1 + a3, a0 - a2, a1 - a3);
+            #pragma unroll
+            for (ushort m = 1; m <= 16; m <<= 1) {
+                float4 peer = simd_shuffle_xor(u, m);
+                u = ((lane & m) == 0u) ? (u + peer) : (peer - u);
+            }
+            sm4[blk * 256 + int(tid)] = u;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        int b_out = int(sg);
+        if (b_out < nblk) {
+            threadgroup float4* sb = sm4 + b_out * 256 + int(lane);
+            float4 u0 = sb[0 * 32], u1 = sb[1 * 32];
+            float4 u2 = sb[2 * 32], u3 = sb[3 * 32];
+            float4 u4 = sb[4 * 32], u5 = sb[5 * 32];
+            float4 u6 = sb[6 * 32], u7 = sb[7 * 32];
+            float4 t0 = u0 + u1, t1 = u0 - u1, t2 = u2 + u3, t3 = u2 - u3;
+            float4 t4 = u4 + u5, t5 = u4 - u5, t6 = u6 + u7, t7 = u6 - u7;
+            float4 s0 = t0 + t2, s1 = t1 + t3, s2 = t0 - t2, s3 = t1 - t3;
+            float4 s4 = t4 + t6, s5 = t5 + t7, s6 = t4 - t6, s7 = t5 - t7;
+            device float4* yo = yr4 + b_out * 256 + int(lane);
+            yo[0 * 32] = (s0 + s4) * inv_sq; yo[1 * 32] = (s1 + s5) * inv_sq;
+            yo[2 * 32] = (s2 + s6) * inv_sq; yo[3 * 32] = (s3 + s7) * inv_sq;
+            yo[4 * 32] = (s0 - s4) * inv_sq; yo[5 * 32] = (s1 - s5) * inv_sq;
+            yo[6 * 32] = (s2 - s6) * inv_sq; yo[7 * 32] = (s3 - s7) * inv_sq;
+        }
+        return;
+    }
+
     for (int blk = 0; blk < nblk; ++blk) {
         int idx = blk * 256 + int(tid);
         float4 v = c_reg[blk] * inv_c * (nw4[idx] + off4);
@@ -1031,28 +1067,141 @@ kernel void mtl_rad_llm_post_res_rmsnorm_fwht(
             float4 peer = simd_shuffle_xor(u, m);
             u = ((lane & m) == 0u) ? (u + peer) : (peer - u);
         }
-        reinterpret_cast<threadgroup float4*>(sm)[tid] = u;
+        sm4[tid] = u;
         threadgroup_barrier(mem_flags::mem_threadgroup);
-        if (tid < 128u) {
-            float u0 = sm[0 * 128 + tid], u1 = sm[1 * 128 + tid];
-            float u2 = sm[2 * 128 + tid], u3 = sm[3 * 128 + tid];
-            float u4 = sm[4 * 128 + tid], u5 = sm[5 * 128 + tid];
-            float u6 = sm[6 * 128 + tid], u7 = sm[7 * 128 + tid];
-            float t0 = u0 + u1, t1 = u0 - u1, t2 = u2 + u3, t3 = u2 - u3;
-            float t4 = u4 + u5, t5 = u4 - u5, t6 = u6 + u7, t7 = u6 - u7;
-            float s0 = t0 + t2, s1 = t1 + t3, s2 = t0 - t2, s3 = t1 - t3;
-            float s4 = t4 + t6, s5 = t5 + t7, s6 = t4 - t6, s7 = t5 - t7;
-            int c0 = blk * 1024 + int(tid);
-            yt[c0 + 0 * 128] = (s0 + s4) * inv_sq;
-            yt[c0 + 1 * 128] = (s1 + s5) * inv_sq;
-            yt[c0 + 2 * 128] = (s2 + s6) * inv_sq;
-            yt[c0 + 3 * 128] = (s3 + s7) * inv_sq;
-            yt[c0 + 4 * 128] = (s0 - s4) * inv_sq;
-            yt[c0 + 5 * 128] = (s1 - s5) * inv_sq;
-            yt[c0 + 6 * 128] = (s2 - s6) * inv_sq;
-            yt[c0 + 7 * 128] = (s3 - s7) * inv_sq;
+        if (tid < 32u) {
+            float4 u0 = sm4[0 * 32 + tid], u1 = sm4[1 * 32 + tid];
+            float4 u2 = sm4[2 * 32 + tid], u3 = sm4[3 * 32 + tid];
+            float4 u4 = sm4[4 * 32 + tid], u5 = sm4[5 * 32 + tid];
+            float4 u6 = sm4[6 * 32 + tid], u7 = sm4[7 * 32 + tid];
+            float4 t0 = u0 + u1, t1 = u0 - u1, t2 = u2 + u3, t3 = u2 - u3;
+            float4 t4 = u4 + u5, t5 = u4 - u5, t6 = u6 + u7, t7 = u6 - u7;
+            float4 s0 = t0 + t2, s1 = t1 + t3, s2 = t0 - t2, s3 = t1 - t3;
+            float4 s4 = t4 + t6, s5 = t5 + t7, s6 = t4 - t6, s7 = t5 - t7;
+            device float4* yo = yr4 + blk * 256 + int(tid);
+            yo[0 * 32] = (s0 + s4) * inv_sq; yo[1 * 32] = (s1 + s5) * inv_sq;
+            yo[2 * 32] = (s2 + s6) * inv_sq; yo[3 * 32] = (s3 + s7) * inv_sq;
+            yo[4 * 32] = (s0 - s4) * inv_sq; yo[5 * 32] = (s1 - s5) * inv_sq;
+            yo[6 * 32] = (s2 - s6) * inv_sq; yo[7 * 32] = (s3 - s7) * inv_sq;
         }
         if (blk + 1 < nblk) threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+}
+
+struct RadLlmGdnNormFwhtParams { int n_k_heads; int n_v_heads; int B; int rep; int has_signs; float eps; };
+
+kernel void mtl_rad_llm_gdn_norm_gate_fwht(
+    const device float* out_in [[buffer(0)]],
+    const device float* z [[buffer(1)]],
+    const device float* ssm_norm [[buffer(2)]],
+    const device float* signs [[buffer(3)]],
+    device float* rot_out [[buffer(4)]],
+    constant RadLlmGdnNormFwhtParams& p [[buffer(5)]],
+    uint2 tgid [[threadgroup_position_in_grid]],
+    uint tid [[thread_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]],
+    uint sg [[simdgroup_index_in_threadgroup]])
+{
+    int blk = int(tgid.x);
+    int t = int(tgid.y);
+    int head_g = blk * 8 + int(sg);
+    if (head_g >= p.n_v_heads || t >= p.B) return;
+    int hv = head_g;
+    if (p.rep > 1) {
+        int hk = head_g / p.rep;
+        int rr = head_g - hk * p.rep;
+        hv = rr * p.n_k_heads + hk;
+    }
+    ulong base = (ulong(t) * ulong(p.n_v_heads) + ulong(hv)) * 128ul;
+    const device float4* o4 = reinterpret_cast<const device float4*>(out_in + base);
+    const device float4* z4 = reinterpret_cast<const device float4*>(z + base);
+    const device float4* w4 = reinterpret_cast<const device float4*>(ssm_norm);
+    float4 yv = o4[lane];
+    float ss = simd_sum(dot(yv, yv));
+    float inv = rsqrt(ss * 0.0078125f + p.eps);
+    float4 zv = z4[lane];
+    float4 sz = zv / (float4(1.0f) + exp(-zv));
+    float4 v = yv * inv * w4[lane] * sz;
+    int col0 = blk * 1024;
+    if (p.has_signs != 0) {
+        v *= reinterpret_cast<const device float4*>(signs + ulong(col0))[tid];
+    }
+    float a0 = v.x + v.y, a1 = v.x - v.y, a2 = v.z + v.w, a3 = v.z - v.w;
+    float4 u = float4(a0 + a2, a1 + a3, a0 - a2, a1 - a3);
+    #pragma unroll
+    for (ushort m = 1; m <= 16; m <<= 1) {
+        float4 peer = simd_shuffle_xor(u, m);
+        u = ((lane & m) == 0u) ? (u + peer) : (peer - u);
+    }
+    threadgroup float4 sm4[256];
+    sm4[tid] = u;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (tid < 32u) {
+        constexpr float inv_sq = 0.03125f;
+        float4 u0 = sm4[0 * 32 + tid], u1 = sm4[1 * 32 + tid];
+        float4 u2 = sm4[2 * 32 + tid], u3 = sm4[3 * 32 + tid];
+        float4 u4 = sm4[4 * 32 + tid], u5 = sm4[5 * 32 + tid];
+        float4 u6 = sm4[6 * 32 + tid], u7 = sm4[7 * 32 + tid];
+        float4 t0 = u0 + u1, t1 = u0 - u1, t2 = u2 + u3, t3 = u2 - u3;
+        float4 t4 = u4 + u5, t5 = u4 - u5, t6 = u6 + u7, t7 = u6 - u7;
+        float4 s0 = t0 + t2, s1 = t1 + t3, s2 = t0 - t2, s3 = t1 - t3;
+        float4 s4 = t4 + t6, s5 = t5 + t7, s6 = t4 - t6, s7 = t5 - t7;
+        device float4* yt4 = reinterpret_cast<device float4*>(rot_out + ulong(t) * ulong(p.n_v_heads) * 128ul + ulong(col0)) + ulong(tid);
+        yt4[0 * 32] = (s0 + s4) * inv_sq; yt4[1 * 32] = (s1 + s5) * inv_sq;
+        yt4[2 * 32] = (s2 + s6) * inv_sq; yt4[3 * 32] = (s3 + s7) * inv_sq;
+        yt4[4 * 32] = (s0 - s4) * inv_sq; yt4[5 * 32] = (s1 - s5) * inv_sq;
+        yt4[6 * 32] = (s2 - s6) * inv_sq; yt4[7 * 32] = (s3 - s7) * inv_sq;
+    }
+}
+
+struct RadLlmElemGateFwhtParams { int n; int B; int has_signs; };
+
+kernel void mtl_rad_llm_elem_gate_mul_fwht(
+    const device float* attn_in [[buffer(0)]],
+    const device float* gate [[buffer(1)]],
+    const device float* signs [[buffer(2)]],
+    device float* rot_out [[buffer(3)]],
+    constant RadLlmElemGateFwhtParams& p [[buffer(4)]],
+    uint2 tgid [[threadgroup_position_in_grid]],
+    uint tid [[thread_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]])
+{
+    int blk = int(tgid.x);
+    int t = int(tgid.y);
+    int col0 = blk * 1024;
+    if (col0 >= p.n || t >= p.B) return;
+    ulong row_off = ulong(t) * ulong(p.n) + ulong(col0) + ulong(tid) * 4ul;
+    float4 a = *reinterpret_cast<const device float4*>(attn_in + row_off);
+    float4 g = *reinterpret_cast<const device float4*>(gate + row_off);
+    float4 v = a / (float4(1.0f) + exp(-g));
+    if (p.has_signs != 0) {
+        v *= *reinterpret_cast<const device float4*>(signs + ulong(col0) + ulong(tid) * 4ul);
+    }
+    float a0 = v.x + v.y, a1 = v.x - v.y, a2 = v.z + v.w, a3 = v.z - v.w;
+    float4 u = float4(a0 + a2, a1 + a3, a0 - a2, a1 - a3);
+    #pragma unroll
+    for (ushort m = 1; m <= 16; m <<= 1) {
+        float4 peer = simd_shuffle_xor(u, m);
+        u = ((lane & m) == 0u) ? (u + peer) : (peer - u);
+    }
+    threadgroup float4 sm4[256];
+    sm4[tid] = u;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (tid < 32u) {
+        constexpr float inv_sq = 0.03125f;
+        float4 u0 = sm4[0 * 32 + tid], u1 = sm4[1 * 32 + tid];
+        float4 u2 = sm4[2 * 32 + tid], u3 = sm4[3 * 32 + tid];
+        float4 u4 = sm4[4 * 32 + tid], u5 = sm4[5 * 32 + tid];
+        float4 u6 = sm4[6 * 32 + tid], u7 = sm4[7 * 32 + tid];
+        float4 t0 = u0 + u1, t1 = u0 - u1, t2 = u2 + u3, t3 = u2 - u3;
+        float4 t4 = u4 + u5, t5 = u4 - u5, t6 = u6 + u7, t7 = u6 - u7;
+        float4 s0 = t0 + t2, s1 = t1 + t3, s2 = t0 - t2, s3 = t1 - t3;
+        float4 s4 = t4 + t6, s5 = t5 + t7, s6 = t4 - t6, s7 = t5 - t7;
+        device float4* yt4 = reinterpret_cast<device float4*>(rot_out + ulong(t) * ulong(p.n) + ulong(col0)) + ulong(tid);
+        yt4[0 * 32] = (s0 + s4) * inv_sq; yt4[1 * 32] = (s1 + s5) * inv_sq;
+        yt4[2 * 32] = (s2 + s6) * inv_sq; yt4[3 * 32] = (s3 + s7) * inv_sq;
+        yt4[4 * 32] = (s0 - s4) * inv_sq; yt4[5 * 32] = (s1 - s5) * inv_sq;
+        yt4[6 * 32] = (s2 - s6) * inv_sq; yt4[7 * 32] = (s3 - s7) * inv_sq;
     }
 }
 

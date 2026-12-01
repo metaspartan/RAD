@@ -1662,11 +1662,21 @@ extern "C" __global__ void rad_llm_q_gate_split_k(
 extern "C" __global__ void rad_llm_elem_gate_mul_k(
     float* __restrict__ attn_out, const float* __restrict__ gate, int n, int b_cnt)
 {
-    int idx = blockIdx.x * blockDim.x + threadIdx.x;
+    int idx = (blockIdx.x * blockDim.x + threadIdx.x) * 4;
     int t = blockIdx.y;
     if (idx >= n || t >= b_cnt) return;
     size_t off = (size_t)t * (size_t)n + (size_t)idx;
-    attn_out[off] *= 1.0f / (1.0f + expf(-gate[off]));
+    if (idx + 3 < n && (n & 3) == 0) {
+        float4 a = *reinterpret_cast<const float4*>(attn_out + off);
+        float4 g = *reinterpret_cast<const float4*>(gate + off);
+        a.x /= (1.0f + expf(-g.x));
+        a.y /= (1.0f + expf(-g.y));
+        a.z /= (1.0f + expf(-g.z));
+        a.w /= (1.0f + expf(-g.w));
+        *reinterpret_cast<float4*>(attn_out + off) = a;
+    } else {
+        for (int k = 0; k < 4 && idx + k < n; ++k) attn_out[off + k] /= (1.0f + expf(-gate[off + k]));
+    }
 }
 
 extern "C" __global__ void rad_llm_gdn_conv_silu_k(
@@ -1856,7 +1866,7 @@ int rad_llm_q_gate_split(hipStream_t s, const float* q_full, float* q_out, float
     return 0;
 }
 int rad_llm_elem_gate_mul(hipStream_t s, float* attn_out, const float* gate, int n, int b) {
-    rad_llm_elem_gate_mul_k<<<dim3((n + 255) / 256, b), dim3(256), 0, s>>>(attn_out, gate, n, b);
+    rad_llm_elem_gate_mul_k<<<dim3((n + 1023) / 1024, b), dim3(256), 0, s>>>(attn_out, gate, n, b);
     return 0;
 }
 int rad_llm_gdn_conv_silu(hipStream_t s, const float* qkv, const float* conv_w, float* conv_state, float* qkv_out, int conv_dim, int d_conv, int b) {

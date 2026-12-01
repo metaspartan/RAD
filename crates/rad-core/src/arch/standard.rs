@@ -1179,52 +1179,29 @@ impl StandardLlm {
                             .ok_or_else(|| anyhow::anyhow!("missing gdn ssm state for layer {li}"))?
                             .ptr as *mut f32;
                         unsafe {
-                            ops_ext::rad_llm_gdn_conv_silu(
-                                s,
-                                self.bcx_buf.ptr as *const f32,
-                                gdn.conv_w.ptr as *const f32,
-                                c_st,
-                                self.gdn_qkv_conv_buf.ptr as *mut f32,
-                                conv_dim,
-                                gdn.d_conv as i32,
-                                b as i32,
-                            );
-                            ops_ext::rad_llm_gdn_recur_norm_gate(
-                                s,
-                                self.gdn_qkv_conv_buf.ptr as *const f32,
-                                self.gdn_z_buf.ptr as *const f32,
-                                self.gdn_alpha_buf.ptr as *const f32,
-                                self.gdn_beta_buf.ptr as *const f32,
-                                gdn.ssm_a.ptr as *const f32,
-                                gdn.ssm_dt.ptr as *const f32,
-                                gdn.ssm_norm.ptr as *const f32,
-                                s_st,
-                                self.attn_out.ptr as *mut f32,
-                                gdn.n_k_heads as i32,
-                                gdn.n_v_heads as i32,
-                                gdn.head_dim as i32,
-                                b as i32,
-                                self.cfg.rms_eps,
-                            );
+                            ops_ext::rad_llm_gdn_conv_silu(s, self.bcx_buf.ptr as *const f32, gdn.conv_w.ptr as *const f32, c_st, self.gdn_qkv_conv_buf.ptr as *mut f32, conv_dim, gdn.d_conv as i32, b as i32);
                         }
-                        let wo_in = if gdn.rot_o {
+                        #[cfg_attr(not(target_os = "macos"), allow(unused_mut))]
+                        let mut gdn_rot_fused = false;
+                        #[cfg(target_os = "macos")]
+                        if gdn.rot_o && gdn.head_dim == 128 && (gdn.n_v_heads & 7) == 0 {
+                            if let Some(ref h) = self.hadamard {
+                                if h.block_size == 1024 {
+                                    let rep = if h.gdn_v_grouped { gdn.n_v_heads / gdn.n_k_heads.max(1) } else { 1 };
+                                    unsafe { ops_ext::rad_llm_gdn_recur_norm_gate_fwht(s, self.gdn_qkv_conv_buf.ptr as *const f32, self.gdn_z_buf.ptr as *const f32, self.gdn_alpha_buf.ptr as *const f32, self.gdn_beta_buf.ptr as *const f32, gdn.ssm_a.ptr as *const f32, gdn.ssm_dt.ptr as *const f32, gdn.ssm_norm.ptr as *const f32, s_st, self.attn_out.ptr as *mut f32, h.signs_ptr(gdn.wo.n_in), self.rot_buf.ptr as *mut f32, gdn.n_k_heads as i32, gdn.n_v_heads as i32, gdn.head_dim as i32, b as i32, rep as i32, self.cfg.rms_eps); }
+                                    gdn_rot_fused = true;
+                                }
+                            }
+                        }
+                        if !gdn_rot_fused {
+                            unsafe { ops_ext::rad_llm_gdn_recur_norm_gate(s, self.gdn_qkv_conv_buf.ptr as *const f32, self.gdn_z_buf.ptr as *const f32, self.gdn_alpha_buf.ptr as *const f32, self.gdn_beta_buf.ptr as *const f32, gdn.ssm_a.ptr as *const f32, gdn.ssm_dt.ptr as *const f32, gdn.ssm_norm.ptr as *const f32, s_st, self.attn_out.ptr as *mut f32, gdn.n_k_heads as i32, gdn.n_v_heads as i32, gdn.head_dim as i32, b as i32, self.cfg.rms_eps); }
+                        }
+                        let wo_in = if gdn_rot_fused {
+                            self.rot_buf.ptr as *const f32
+                        } else if gdn.rot_o {
                             if let Some(ref h) = self.hadamard {
                                 let rep = if h.gdn_v_grouped { gdn.n_v_heads / gdn.n_k_heads.max(1) } else { 1 };
-                                unsafe {
-                                    ops_ext::rad_llm_fwht(
-                                        s,
-                                        self.attn_out.ptr as *const f32,
-                                        h.signs_ptr(gdn.wo.n_in),
-                                        self.rot_buf.ptr as *mut f32,
-                                        gdn.wo.n_in as i32,
-                                        b as i32,
-                                        h.block_size as i32,
-                                        0,
-                                        gdn.head_dim as i32,
-                                        gdn.n_k_heads as i32,
-                                        rep as i32,
-                                    );
-                                }
+                                unsafe { ops_ext::rad_llm_fwht(s, self.attn_out.ptr as *const f32, h.signs_ptr(gdn.wo.n_in), self.rot_buf.ptr as *mut f32, gdn.wo.n_in as i32, b as i32, h.block_size as i32, 0, gdn.head_dim as i32, gdn.n_k_heads as i32, rep as i32); }
                                 self.rot_buf.ptr as *const f32
                             } else {
                                 self.attn_out.ptr as *const f32
@@ -1369,38 +1346,33 @@ impl StandardLlm {
                                     use_mask,
                                 );
                             }
+                            #[cfg_attr(not(target_os = "macos"), allow(unused_mut))]
+                            let mut gqa_rot_fused = false;
                             if gqa.q_has_gate {
-                                ops_ext::rad_llm_elem_gate_mul(
-                                    s,
-                                    self.attn_out.ptr as *mut f32,
-                                    self.head_gate_buf.ptr as *const f32,
-                                    (self.cfg.n_head * self.cfg.head_dim) as i32,
-                                    b as i32,
-                                );
+                                #[cfg(target_os = "macos")]
+                                if gqa.rot_o && (gqa.wo.n_in & 1023) == 0 && gqa.wo.n_in == self.cfg.n_head * self.cfg.head_dim {
+                                    if let Some(ref h) = self.hadamard {
+                                        if h.block_size == 1024 {
+                                            ops_ext::rad_llm_elem_gate_mul_fwht(s, self.attn_out.ptr as *const f32, self.head_gate_buf.ptr as *const f32, h.signs_ptr(gqa.wo.n_in), self.rot_buf.ptr as *mut f32, gqa.wo.n_in as i32, b as i32);
+                                            gqa_rot_fused = true;
+                                        }
+                                    }
+                                }
+                                if !gqa_rot_fused {
+                                    ops_ext::rad_llm_elem_gate_mul(s, self.attn_out.ptr as *mut f32, self.head_gate_buf.ptr as *const f32, (self.cfg.n_head * self.cfg.head_dim) as i32, b as i32);
+                                }
                             } else if gqa.attn_gate.is_some() {
-                                let hg_q8 = if b == 1
-                                    && !gqa.rot_o
-                                    && matches!(gqa.wo.fmt, LinearFormat::Q4_0 | LinearFormat::Q8_0)
-                                    && ((self.cfg.n_head * self.cfg.head_dim) & 31) == 0
-                                {
-                                    1
-                                } else {
-                                    0
-                                };
-                                ops_ext::rad_llm_head_gate_mul(
-                                    s,
-                                    self.attn_out.ptr as *mut f32,
-                                    self.head_gate_buf.ptr as *const f32,
-                                    self.xq_buf.ptr,
-                                    self.cfg.n_head as i32,
-                                    self.cfg.head_dim as i32,
-                                    b as i32,
-                                    hg_q8,
-                                );
+                                let hg_q8 = if b == 1 && !gqa.rot_o && matches!(gqa.wo.fmt, LinearFormat::Q4_0 | LinearFormat::Q8_0) && ((self.cfg.n_head * self.cfg.head_dim) & 31) == 0 { 1 } else { 0 };
+                                ops_ext::rad_llm_head_gate_mul(s, self.attn_out.ptr as *mut f32, self.head_gate_buf.ptr as *const f32, self.xq_buf.ptr, self.cfg.n_head as i32, self.cfg.head_dim as i32, b as i32, hg_q8);
                                 wo_q8_ready = hg_q8 != 0;
                             }
+                            if gqa_rot_fused {
+                                gqa.wo.matmul(s, self.rot_buf.ptr as *const f32, self.xq_buf.ptr, self.proj_out.ptr as *mut f32, b)?;
+                                wo_q8_ready = true;
+                            }
                         }
-                        if wo_q8_ready {
+                        if wo_q8_ready && gqa.q_has_gate {
+                        } else if wo_q8_ready {
                             gqa.wo.matmul_prequant(s, self.xq_buf.ptr, self.attn_out.ptr as *const f32, self.proj_out.ptr as *mut f32, b)?;
                         } else if gqa.rot_o {
                             if let Some(ref h) = self.hadamard {

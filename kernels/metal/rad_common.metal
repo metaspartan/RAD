@@ -1337,7 +1337,9 @@ kernel void mtl_vec_add(
     constant VecNParams& p [[buffer(3)]],
     uint gid [[thread_position_in_grid]]
 ) {
-    if (int(gid) < p.n) y[gid] = a[gid] + b[gid];
+    int i = int(gid) * 4;
+    if (i + 3 < p.n) { *reinterpret_cast<device float4*>(y + i) = *reinterpret_cast<const device float4*>(a + i) + *reinterpret_cast<const device float4*>(b + i); }
+    else { for (int k = i; k < p.n; ++k) y[k] = a[k] + b[k]; }
 }
 
 kernel void mtl_copy_f32(
@@ -1346,7 +1348,9 @@ kernel void mtl_copy_f32(
     constant VecNParams& p [[buffer(2)]],
     uint gid [[thread_position_in_grid]]
 ) {
-    if (int(gid) < p.n) dst[gid] = src[gid];
+    int i = int(gid) * 4;
+    if (i + 3 < p.n) { *reinterpret_cast<device float4*>(dst + i) = *reinterpret_cast<const device float4*>(src + i); }
+    else { for (int k = i; k < p.n; ++k) dst[k] = src[k]; }
 }
 
 kernel void mtl_zero_f32(
@@ -1354,7 +1358,9 @@ kernel void mtl_zero_f32(
     constant VecNParams& p [[buffer(1)]],
     uint gid [[thread_position_in_grid]]
 ) {
-    if (int(gid) < p.n) ptr[gid] = 0.0f;
+    int i = int(gid) * 4;
+    if (i + 3 < p.n) { *reinterpret_cast<device float4*>(ptr + i) = float4(0.0f); }
+    else { for (int k = i; k < p.n; ++k) ptr[k] = 0.0f; }
 }
 
 struct SoftcapParams {

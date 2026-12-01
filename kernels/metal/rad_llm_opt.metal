@@ -373,29 +373,27 @@ kernel void mtl_rad_llm_fwht(
         }
         reinterpret_cast<threadgroup float4*>(sm)[tid] = u;
         threadgroup_barrier(mem_flags::mem_threadgroup);
-        if (tid < 128u) {
-            float inv_sq = 0.03125f;
-            float u0 = sm[0 * 128 + int(tid)], u1 = sm[1 * 128 + int(tid)];
-            float u2 = sm[2 * 128 + int(tid)], u3 = sm[3 * 128 + int(tid)];
-            float u4 = sm[4 * 128 + int(tid)], u5 = sm[5 * 128 + int(tid)];
-            float u6 = sm[6 * 128 + int(tid)], u7 = sm[7 * 128 + int(tid)];
-            float t0 = u0 + u1, t1 = u0 - u1, t2 = u2 + u3, t3 = u2 - u3;
-            float t4 = u4 + u5, t5 = u4 - u5, t6 = u6 + u7, t7 = u6 - u7;
-            float s0 = t0 + t2, s1 = t1 + t3, s2 = t0 - t2, s3 = t1 - t3;
-            float s4 = t4 + t6, s5 = t5 + t7, s6 = t4 - t6, s7 = t5 - t7;
-            float r0 = (s0 + s4) * inv_sq, r1 = (s1 + s5) * inv_sq, r2 = (s2 + s6) * inv_sq, r3 = (s3 + s7) * inv_sq;
-            float r4 = (s0 - s4) * inv_sq, r5 = (s1 - s5) * inv_sq, r6 = (s2 - s6) * inv_sq, r7 = (s3 - s7) * inv_sq;
-            int c0 = col0 + int(tid);
+        if (tid < 32u) {
+            constexpr float inv_sq = 0.03125f;
+            threadgroup float4* sm4 = reinterpret_cast<threadgroup float4*>(sm);
+            float4 u0 = sm4[0 * 32 + tid], u1 = sm4[1 * 32 + tid];
+            float4 u2 = sm4[2 * 32 + tid], u3 = sm4[3 * 32 + tid];
+            float4 u4 = sm4[4 * 32 + tid], u5 = sm4[5 * 32 + tid];
+            float4 u6 = sm4[6 * 32 + tid], u7 = sm4[7 * 32 + tid];
+            float4 t0 = u0 + u1, t1 = u0 - u1, t2 = u2 + u3, t3 = u2 - u3;
+            float4 t4 = u4 + u5, t5 = u4 - u5, t6 = u6 + u7, t7 = u6 - u7;
+            float4 s0 = t0 + t2, s1 = t1 + t3, s2 = t0 - t2, s3 = t1 - t3;
+            float4 s4 = t4 + t6, s5 = t5 + t7, s6 = t4 - t6, s7 = t5 - t7;
+            float4 r0 = (s0 + s4) * inv_sq, r1 = (s1 + s5) * inv_sq, r2 = (s2 + s6) * inv_sq, r3 = (s3 + s7) * inv_sq;
+            float4 r4 = (s0 - s4) * inv_sq, r5 = (s1 - s5) * inv_sq, r6 = (s2 - s6) * inv_sq, r7 = (s3 - s7) * inv_sq;
             if (p.inverse != 0 && p.has_signs != 0) {
-                r0 *= signs[c0 + 0 * 128]; r1 *= signs[c0 + 1 * 128];
-                r2 *= signs[c0 + 2 * 128]; r3 *= signs[c0 + 3 * 128];
-                r4 *= signs[c0 + 4 * 128]; r5 *= signs[c0 + 5 * 128];
-                r6 *= signs[c0 + 6 * 128]; r7 *= signs[c0 + 7 * 128];
+                const device float4* sg4 = reinterpret_cast<const device float4*>(signs + ulong(col0)) + ulong(tid);
+                r0 *= sg4[0 * 32]; r1 *= sg4[1 * 32]; r2 *= sg4[2 * 32]; r3 *= sg4[3 * 32];
+                r4 *= sg4[4 * 32]; r5 *= sg4[5 * 32]; r6 *= sg4[6 * 32]; r7 *= sg4[7 * 32];
             }
-            yt[c0 + 0 * 128] = r0; yt[c0 + 1 * 128] = r1;
-            yt[c0 + 2 * 128] = r2; yt[c0 + 3 * 128] = r3;
-            yt[c0 + 4 * 128] = r4; yt[c0 + 5 * 128] = r5;
-            yt[c0 + 6 * 128] = r6; yt[c0 + 7 * 128] = r7;
+            device float4* yt4 = reinterpret_cast<device float4*>(yt + ulong(col0)) + ulong(tid);
+            yt4[0 * 32] = r0; yt4[1 * 32] = r1; yt4[2 * 32] = r2; yt4[3 * 32] = r3;
+            yt4[4 * 32] = r4; yt4[5 * 32] = r5; yt4[6 * 32] = r6; yt4[7 * 32] = r7;
         }
         return;
     }

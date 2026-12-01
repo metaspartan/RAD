@@ -448,4 +448,33 @@ extern "C" {
         b: i32,
         act_kind: i32,
     ) -> i32;
+    pub fn rad_llm_gdn_recur_norm_gate_fwht(
+        s: HipStream,
+        qkv_conv: *const f32,
+        z: *const f32,
+        alpha: *const f32,
+        beta: *const f32,
+        ssm_a: *const f32,
+        ssm_dt: *const f32,
+        ssm_norm: *const f32,
+        ssm_state: *mut f32,
+        out: *mut f32,
+        signs: *const f32,
+        rot_out: *mut f32,
+        n_k_heads: i32,
+        n_v_heads: i32,
+        head_dim: i32,
+        b: i32,
+        rep: i32,
+        eps: f32,
+    ) -> i32;
+    pub fn rad_llm_elem_gate_mul_fwht(
+        s: HipStream,
+        attn_in: *const f32,
+        gate: *const f32,
+        signs: *const f32,
+        rot_out: *mut f32,
+        n: i32,
+        b: i32,
+    ) -> i32;
 }

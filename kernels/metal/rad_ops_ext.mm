@@ -1343,6 +1343,38 @@ int rad_llm_gdn_recur_norm_gate(hipStream_t s, const float* qkv_conv, const floa
 
 struct RadLlmActFwhtParamsExt { int n; int B; int act_kind; int has_signs; };
 
+struct RadLlmGdnNormFwhtParamsExt { int n_k_heads; int n_v_heads; int B; int rep; int has_signs; float eps; };
+struct RadLlmElemGateFwhtParamsExt { int n; int B; int has_signs; };
+
+int rad_llm_gdn_recur_norm_gate_fwht(hipStream_t s, const float* qkv_conv, const float* z, const float* alpha, const float* beta, const float* ssm_a, const float* ssm_dt, const float* ssm_norm, float* ssm_state, float* out, const float* signs, float* rot_out, int n_k_heads, int n_v_heads, int head_dim, int b, int rep, float eps) {
+    RadLlmGdnRecurParamsExt p{n_k_heads, n_v_heads, head_dim, b, eps};
+    if (b >= 16 && head_dim == 128) {
+        size_t need = (size_t)b * (size_t)n_v_heads * 8u;
+        void* dec_bv = grow_vae_buf(g_gdn_wy_buf, g_gdn_wy_cap, need);
+        const void* bqk[1] = {qkv_conv};
+        rad_mtl_dispatch(s, "mtl_rad_llm_gdn_prep_qk", (uint32_t)b, (uint32_t)n_k_heads, 1, 32, 1, 1, bqk, 1, &p, sizeof(p));
+        const void* bab[5] = {alpha, beta, ssm_a, ssm_dt, dec_bv};
+        uint32_t tot_ab = (uint32_t)((size_t)b * (size_t)n_v_heads);
+        rad_mtl_dispatch(s, "mtl_rad_llm_gdn_prep_ab", (tot_ab + 255u) / 256u, 1, 1, 256, 1, 1, bab, 5, &p, sizeof(p));
+        const void* br[4] = {qkv_conv, dec_bv, ssm_state, out};
+        rad_mtl_dispatch(s, "mtl_rad_llm_gdn_recur_fast", 4, (uint32_t)n_v_heads, 1, 128, 1, 1, br, 4, &p, sizeof(p));
+    } else {
+        const void* b1[7] = {qkv_conv, alpha, beta, ssm_a, ssm_dt, ssm_state, out};
+        rad_mtl_dispatch(s, "mtl_rad_llm_gdn_recur", cdiv(head_dim, 32), (uint32_t)n_v_heads, 1, 128, 1, 1, b1, 7, &p, sizeof(p));
+    }
+    const void* b2[5] = {out, z, ssm_norm, signs ? signs : ssm_norm, rot_out};
+    RadLlmGdnNormFwhtParamsExt fp{n_k_heads, n_v_heads, b, rep, signs != nullptr ? 1 : 0, eps};
+    rad_mtl_dispatch(s, "mtl_rad_llm_gdn_norm_gate_fwht", (uint32_t)(n_v_heads >> 3), (uint32_t)b, 1, 256, 1, 1, b2, 5, &fp, sizeof(fp));
+    return 0;
+}
+
+int rad_llm_elem_gate_mul_fwht(hipStream_t s, const float* attn_in, const float* gate, const float* signs, float* rot_out, int n, int b) {
+    const void* bufs[4] = {attn_in, gate, signs ? signs : gate, rot_out};
+    RadLlmElemGateFwhtParamsExt p{n, b, signs != nullptr ? 1 : 0};
+    rad_mtl_dispatch(s, "mtl_rad_llm_elem_gate_mul_fwht", (uint32_t)(n >> 10), (uint32_t)b, 1, 256, 1, 1, bufs, 4, &p, sizeof(p));
+    return 0;
+}
+
 int rad_llm_act_mul_fwht(hipStream_t s, const float* gate, const float* up, const float* signs, float* rot_out, int n, int b, int act_kind) {
     const void* bufs[4] = {gate, up, signs ? signs : gate, rot_out};
     RadLlmActFwhtParamsExt p{n, b, act_kind, signs != nullptr ? 1 : 0};

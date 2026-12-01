@@ -1758,21 +1758,21 @@ int rad_moe_dn_q8_0_batch(hipStream_t s, const uint8_t* w, const float* scales, 
 int rad_vec_add(hipStream_t s, const float* a, const float* b, float* y, int n) {
     const void* bufs[3] = {a, b, y};
     VecNParams p{n};
-    rad_mtl_dispatch(s, "mtl_vec_add", cdiv(n, 256), 1, 1, 256, 1, 1, bufs, 3, &p, sizeof(p));
+    rad_mtl_dispatch(s, "mtl_vec_add", cdiv(n, 1024), 1, 1, 256, 1, 1, bufs, 3, &p, sizeof(p));
     return 0;
 }
 
 int rad_copy_f32(hipStream_t s, const float* src, float* dst, int n) {
     const void* bufs[2] = {src, dst};
     VecNParams p{n};
-    rad_mtl_dispatch(s, "mtl_copy_f32", cdiv(n, 256), 1, 1, 256, 1, 1, bufs, 2, &p, sizeof(p));
+    rad_mtl_dispatch(s, "mtl_copy_f32", cdiv(n, 1024), 1, 1, 256, 1, 1, bufs, 2, &p, sizeof(p));
     return 0;
 }
 
 int rad_zero_f32(hipStream_t s, float* ptr, int n) {
     const void* bufs[1] = {ptr};
     VecNParams p{n};
-    rad_mtl_dispatch(s, "mtl_zero_f32", cdiv(n, 256), 1, 1, 256, 1, 1, bufs, 1, &p, sizeof(p));
+    rad_mtl_dispatch(s, "mtl_zero_f32", cdiv(n, 1024), 1, 1, 256, 1, 1, bufs, 1, &p, sizeof(p));
     return 0;
 }
 
