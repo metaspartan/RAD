@@ -495,6 +495,171 @@ static size_t g_cu_tmp_w_cap = 0;
 static half* g_cu_tmp_x = nullptr;
 static size_t g_cu_tmp_x_cap = 0;
 
+struct CuW8Entry {
+    int8_t* w;
+    float* sw;
+};
+static std::unordered_map<const void*, CuW8Entry> g_cu_q4_i8_cache;
+static size_t g_cu_q4_i8_bytes = 0;
+static constexpr size_t kMaxQ4I8Cache = 10ULL * 1024ULL * 1024ULL * 1024ULL;
+static int8_t* g_cu_tmp_xi8 = nullptr;
+static size_t g_cu_tmp_xi8_cap = 0;
+static float* g_cu_tmp_sx = nullptr;
+static size_t g_cu_tmp_sx_cap = 0;
+static int32_t* g_cu_tmp_ci32 = nullptr;
+static size_t g_cu_tmp_ci32_cap = 0;
+
+extern "C" __global__ void cu_dequant_q4_soa_to_i8_k(const uint8_t* __restrict__ W, int8_t* __restrict__ Wi8, float* __restrict__ sw, int n, int k) {
+    int r = blockIdx.x;
+    if (r >= n) return;
+    int tid = threadIdx.x;
+    int lane = tid & 31;
+    int wid = tid >> 5;
+    int nblk = k >> 5;
+    size_t rbytes = cu_q4_soa_row_bytes(nblk);
+    const uint8_t* wr = W + (size_t)r * rbytes;
+    const half* wd = reinterpret_cast<const half*>(wr + (size_t)nblk * 16u);
+    float amax = 0.0f;
+    for (int b = tid; b < nblk; b += 128) {
+        float d = __half2float(wd[b]);
+        const uint8_t* wq = wr + (size_t)b * 16u;
+        float bm = 0.0f;
+        for (int j = 0; j < 16; ++j) {
+            uint8_t byte = wq[j];
+            bm = fmaxf(bm, fabsf((float)((int)(byte & 0x0fu) - 8)));
+            bm = fmaxf(bm, fabsf((float)((int)(byte >> 4) - 8)));
+        }
+        amax = fmaxf(amax, fabsf(d) * bm);
+    }
+    amax = ops_warp_max(amax);
+    __shared__ float sm[4];
+    if (lane == 0) sm[wid] = amax;
+    __syncthreads();
+    if (wid == 0) {
+        float g = (lane < 4) ? sm[lane] : 0.0f;
+        g = fmaxf(g, __shfl_xor_sync(0xffffffffu, g, 2));
+        g = fmaxf(g, __shfl_xor_sync(0xffffffffu, g, 1));
+        if (lane == 0) {
+            sm[0] = (g > 1e-8f) ? (127.0f / g) : 0.0f;
+            sw[r] = g * (1.0f / 127.0f);
+        }
+    }
+    __syncthreads();
+    float inv = sm[0];
+    int8_t* dst = Wi8 + (size_t)r * k;
+    for (int b = tid; b < nblk; b += 128) {
+        float sc = __half2float(wd[b]) * inv;
+        const uint8_t* wq = wr + (size_t)b * 16u;
+        int8_t* db = dst + (size_t)b * 32u;
+        for (int j = 0; j < 16; ++j) {
+            uint8_t byte = wq[j];
+            int q0 = __float2int_rn(sc * (float)((int)(byte & 0x0fu) - 8));
+            int q1 = __float2int_rn(sc * (float)((int)(byte >> 4) - 8));
+            if (q0 > 127) q0 = 127; else if (q0 < -127) q0 = -127;
+            if (q1 > 127) q1 = 127; else if (q1 < -127) q1 = -127;
+            db[j] = (int8_t)q0;
+            db[j + 16] = (int8_t)q1;
+        }
+    }
+}
+
+extern "C" __global__ void cu_q8_1_to_i8_row_k(const q8_1_blk_ops* __restrict__ Xq, int8_t* __restrict__ Xi8, float* __restrict__ sx, int k, int B) {
+    int t = blockIdx.x;
+    if (t >= B) return;
+    int tid = threadIdx.x;
+    int lane = tid & 31;
+    int wid = tid >> 5;
+    int nblk = k >> 5;
+    const q8_1_blk_ops* xr = Xq + (size_t)t * nblk;
+    float amax = 0.0f;
+    for (int b = tid; b < nblk; b += 128) {
+        amax = fmaxf(amax, fabsf(xr[b].d) * 127.0f);
+    }
+    amax = ops_warp_max(amax);
+    __shared__ float sm[4];
+    if (lane == 0) sm[wid] = amax;
+    __syncthreads();
+    if (wid == 0) {
+        float g = (lane < 4) ? sm[lane] : 0.0f;
+        g = fmaxf(g, __shfl_xor_sync(0xffffffffu, g, 2));
+        g = fmaxf(g, __shfl_xor_sync(0xffffffffu, g, 1));
+        if (lane == 0) {
+            sm[0] = (g > 1e-8f) ? (127.0f / g) : 0.0f;
+            sx[t] = g * (1.0f / 127.0f);
+        }
+    }
+    __syncthreads();
+    float inv = sm[0];
+    int32_t* dst = reinterpret_cast<int32_t*>(Xi8 + (size_t)t * k);
+    for (int b = tid; b < nblk; b += 128) {
+        const q8_1_blk_ops& blk = xr[b];
+        float ratio = blk.d * inv;
+        const int8_t* qb = reinterpret_cast<const int8_t*>(blk.q);
+        int32_t* d8 = dst + (size_t)b * 8u;
+        #pragma unroll
+        for (int g = 0; g < 8; ++g) {
+            int q0 = __float2int_rn(ratio * (float)qb[g * 4 + 0]);
+            int q1 = __float2int_rn(ratio * (float)qb[g * 4 + 1]);
+            int q2 = __float2int_rn(ratio * (float)qb[g * 4 + 2]);
+            int q3 = __float2int_rn(ratio * (float)qb[g * 4 + 3]);
+            q0 = max(-127, min(127, q0));
+            q1 = max(-127, min(127, q1));
+            q2 = max(-127, min(127, q2));
+            q3 = max(-127, min(127, q3));
+            d8[g] = cu_pack4_i8((int8_t)q0, (int8_t)q1, (int8_t)q2, (int8_t)q3);
+        }
+    }
+}
+
+extern "C" __global__ void cu_dequant_i32_to_f32_k(const int32_t* __restrict__ C, const float* __restrict__ sw, const float* __restrict__ sx, float* __restrict__ Y, int n, int B) {
+    int j4 = blockIdx.x * blockDim.x + threadIdx.x;
+    int t = blockIdx.y;
+    int n4 = n >> 2;
+    if (j4 >= n4 || t >= B) return;
+    size_t idx = (size_t)t * n4 + j4;
+    int4 cv = reinterpret_cast<const int4*>(C)[idx];
+    float4 sv = reinterpret_cast<const float4*>(sw)[j4];
+    float s = sx[t];
+    reinterpret_cast<float4*>(Y)[idx] = make_float4(
+        (float)cv.x * sv.x * s,
+        (float)cv.y * sv.y * s,
+        (float)cv.z * sv.z * s,
+        (float)cv.w * sv.w * s);
+}
+
+static bool get_q4_as_i8(cudaStream_t s, const uint8_t* w, int n, int k, CuW8Entry& out) {
+    auto it = g_cu_q4_i8_cache.find(w);
+    if (it != g_cu_q4_i8_cache.end()) {
+        out = it->second;
+        return true;
+    }
+    size_t w_bytes = (size_t)n * (size_t)k;
+    size_t s_bytes = (size_t)n * sizeof(float);
+    if (g_cu_q4_i8_bytes + w_bytes + s_bytes > kMaxQ4I8Cache) return false;
+    int8_t* wi8 = nullptr;
+    float* sw = nullptr;
+    if (cudaMalloc(&wi8, w_bytes) != cudaSuccess) return false;
+    if (cudaMalloc(&sw, s_bytes) != cudaSuccess) {
+        cudaFree(wi8);
+        return false;
+    }
+    cu_dequant_q4_soa_to_i8_k<<<n, 128, 0, s>>>(w, wi8, sw, n, k);
+    out = CuW8Entry{wi8, sw};
+    g_cu_q4_i8_cache[w] = out;
+    g_cu_q4_i8_bytes += w_bytes + s_bytes;
+    return true;
+}
+
+template <typename T>
+static T* grow_typed(T*& ptr, size_t& cap, size_t need) {
+    if (need > cap) {
+        if (ptr) cudaFree(ptr);
+        cudaMalloc(&ptr, need * sizeof(T));
+        cap = need;
+    }
+    return ptr;
+}
+
 static half* grow_h16(half*& ptr, size_t& cap, size_t need_elems) {
     if (need_elems > cap) {
         if (ptr) cudaFree(ptr);
@@ -567,6 +732,30 @@ int rad_gemm_q4_0_wmma(void* s_v, const uint8_t* w, const void* xq, float* y, in
     if (b < 8) {
         cu_gemm_q4_0_dp4a_k<<<dim3((n + 3) / 4, b), dim3(128), 0, s>>>(w, reinterpret_cast<const q8_1_blk_ops*>(xq), y, n, k, b);
         return 0;
+    }
+    if (b >= 128 && (k & 31) == 0 && (n & 3) == 0) {
+        CuW8Entry we;
+        if (get_q4_as_i8(s, w, n, k, we)) {
+            int8_t* xi8 = grow_typed(g_cu_tmp_xi8, g_cu_tmp_xi8_cap, (size_t)b * k);
+            float* sx = grow_typed(g_cu_tmp_sx, g_cu_tmp_sx_cap, (size_t)b);
+            int32_t* ci32 = grow_typed(g_cu_tmp_ci32, g_cu_tmp_ci32_cap, (size_t)b * n);
+            cu_q8_1_to_i8_row_k<<<b, 128, 0, s>>>(reinterpret_cast<const q8_1_blk_ops*>(xq), xi8, sx, k, b);
+            cublasHandle_t h = rad_cuda_cublas_handle(s);
+            int32_t alpha_i = 1;
+            int32_t beta_i = 0;
+            cublasGemmEx(
+                h, CUBLAS_OP_T, CUBLAS_OP_N,
+                n, b, k,
+                &alpha_i,
+                we.w, CUDA_R_8I, k,
+                xi8, CUDA_R_8I, k,
+                &beta_i,
+                ci32, CUDA_R_32I, n,
+                CUBLAS_COMPUTE_32I, CUBLAS_GEMM_DEFAULT_TENSOR_OP);
+            int n4 = n >> 2;
+            cu_dequant_i32_to_f32_k<<<dim3((n4 + 255) / 256, b), dim3(256), 0, s>>>(ci32, we.sw, sx, y, n, b);
+            return 0;
+        }
     }
     half* wh = get_q4_as_f16(s, w, n, k);
     half* xh = grow_h16(g_cu_tmp_x, g_cu_tmp_x_cap, (size_t)b * k);

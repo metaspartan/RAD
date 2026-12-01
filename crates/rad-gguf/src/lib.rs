@@ -28,73 +28,153 @@ pub struct TensorInfo {
     pub ggml_type: u32,
     pub offset: u64,
     pub size: u64,
+    pub shard_idx: usize,
 }
 
 pub struct GgufFile {
-    mmap: Mmap,
+    mmaps: Vec<Mmap>,
     pub kv: HashMap<String, Value>,
     pub tensors: HashMap<String, TensorInfo>,
     pub version: u32,
 }
 
+fn parse_single_shard(
+    p: &Path,
+    shard_idx: usize,
+    kv: &mut HashMap<String, Value>,
+    tensors: &mut HashMap<String, TensorInfo>,
+    keep_kv: bool,
+) -> std::io::Result<(Mmap, u32)> {
+    let f = File::open(p)?;
+    let mmap = unsafe { Mmap::map(&f)? };
+    let mut c = Cursor { b: &mmap[..], pos: 0 };
+    let mut magic = [0u8; 4];
+    c.read_into(&mut magic);
+    assert_eq!(magic, GGUF_MAGIC, "not a gguf file");
+    let version = c.u32();
+    assert!(version >= 2 && version <= 3, "unsupported gguf v{version}");
+    let n_tensors = c.u64();
+    let n_kv = c.u64();
+    let mut local_align = 32usize;
+    for _ in 0..n_kv {
+        let key = c.string();
+        let val = c.value();
+        if key == "general.alignment" {
+            local_align = match val {
+                Value::U32(v) => v as usize,
+                Value::U64(v) => v as usize,
+                Value::I32(v) => v as usize,
+                _ => 32,
+            };
+        }
+        if keep_kv {
+            kv.insert(key, val);
+        } else {
+            kv.entry(key).or_insert(val);
+        }
+    }
+    let mut raw_tensors = Vec::with_capacity(n_tensors as usize);
+    for _ in 0..n_tensors {
+        let name = c.string();
+        let n_dims = c.u32();
+        let mut dims = [1u64; 4];
+        for d in dims.iter_mut().take(n_dims as usize) {
+            *d = c.u64();
+        }
+        let ggml_type = c.u32();
+        let rel_offset = c.u64();
+        let tsize = tensor_byte_size(ggml_type, &dims[..n_dims as usize]);
+        raw_tensors.push((name, n_dims, dims, ggml_type, rel_offset, tsize));
+    }
+    let data_start = c.align(local_align) as u64;
+    for (name, n_dims, dims, ggml_type, rel_offset, size) in raw_tensors {
+        tensors.insert(
+            name.clone(),
+            TensorInfo {
+                name,
+                n_dims,
+                dims,
+                ggml_type,
+                offset: data_start + rel_offset,
+                size,
+                shard_idx,
+            },
+        );
+    }
+    Ok((mmap, version))
+}
+
+fn discover_split_shards(p: &Path, split_count: usize) -> Vec<std::path::PathBuf> {
+    let fname = match p.file_name().and_then(|s| s.to_str()) {
+        Some(s) => s,
+        None => return vec![p.to_path_buf()],
+    };
+    let parent = p.parent().unwrap_or_else(|| Path::new("."));
+    let stem = match fname.strip_suffix(".gguf") {
+        Some(s) => s,
+        None => return vec![p.to_path_buf()],
+    };
+    if let Some(of_pos) = stem.rfind("-of-") {
+        let left = &stem[..of_pos];
+        let total_str = &stem[of_pos + 4..];
+        if let Some(dash_pos) = left.rfind('-') {
+            let prefix = &left[..dash_pos];
+            let idx_str = &left[dash_pos + 1..];
+            let width = idx_str.len().max(5);
+            if let Ok(total) = total_str.parse::<usize>() {
+                let count = split_count.max(total);
+                let mut paths = Vec::with_capacity(count);
+                for i in 1..=count {
+                    let cand = parent.join(format!("{prefix}-{i:0width$}-of-{count:0width$}.gguf"));
+                    if cand.exists() {
+                        paths.push(cand);
+                    }
+                }
+                if paths.len() == count {
+                    return paths;
+                }
+            }
+        }
+    }
+    vec![p.to_path_buf()]
+}
+
 impl GgufFile {
     pub fn open(p: &Path) -> std::io::Result<Self> {
-        let f = File::open(p)?;
-        let mmap = unsafe { Mmap::map(&f)? };
-        let mut c = Cursor { b: &mmap[..], pos: 0 };
-        let mut magic = [0u8; 4];
-        c.read_into(&mut magic);
-        assert_eq!(magic, GGUF_MAGIC, "not a gguf file");
-        let version = c.u32();
-        assert!(version >= 2 && version <= 3, "unsupported gguf v{version}");
-        let n_tensors = c.u64();
-        let n_kv = c.u64();
         let mut kv = HashMap::new();
-        for _ in 0..n_kv {
-            let key = c.string();
-            let val = c.value();
-            kv.insert(key, val);
-        }
-        let alignment = match kv.get("general.alignment") {
+        let mut tensors = HashMap::new();
+        let initial_shards = discover_split_shards(p, 1);
+        let first_path = &initial_shards[0];
+        let (first_mmap, version) = parse_single_shard(first_path, 0, &mut kv, &mut tensors, true)?;
+        let split_count = match kv.get("split.count") {
+            Some(Value::U16(v)) => *v as usize,
             Some(Value::U32(v)) => *v as usize,
             Some(Value::U64(v)) => *v as usize,
-            Some(Value::I32(v)) => *v as usize,
-            _ => 32,
+            Some(Value::I32(v)) => (*v).max(1) as usize,
+            _ => initial_shards.len(),
         };
-        let mut raw_tensors = Vec::with_capacity(n_tensors as usize);
-        for _ in 0..n_tensors {
-            let name = c.string();
-            let n_dims = c.u32();
-            let mut dims = [1u64; 4];
-            for d in dims.iter_mut().take(n_dims as usize) {
-                *d = c.u64();
-            }
-            let ggml_type = c.u32();
-            let rel_offset = c.u64();
-            let tsize = tensor_byte_size(ggml_type, &dims[..n_dims as usize]);
-            raw_tensors.push((name, n_dims, dims, ggml_type, rel_offset, tsize));
+        let shards = if split_count > 1 {
+            discover_split_shards(first_path, split_count)
+        } else {
+            vec![first_path.clone()]
+        };
+        let mut mmaps = Vec::with_capacity(shards.len());
+        mmaps.push(first_mmap);
+        for (idx, sp) in shards.iter().enumerate().skip(1) {
+            let (m, _) = parse_single_shard(sp, idx, &mut kv, &mut tensors, false)?;
+            mmaps.push(m);
         }
-        let data_start = c.align(alignment) as u64;
-        let mut tensors = HashMap::with_capacity(n_tensors as usize);
-        for (name, n_dims, dims, ggml_type, rel_offset, size) in raw_tensors {
-            tensors.insert(
-                name.clone(),
-                TensorInfo {
-                    name,
-                    n_dims,
-                    dims,
-                    ggml_type,
-                    offset: data_start + rel_offset,
-                    size,
-                },
-            );
-        }
-        Ok(Self { mmap, kv, tensors, version })
+        Ok(Self { mmaps, kv, tensors, version })
+    }
+
+    pub fn shard_count(&self) -> usize {
+        self.mmaps.len()
     }
 
     pub fn tensor_bytes(&self, name: &str) -> Option<&[u8]> {
         let t = self.tensors.get(name)?;
-        Some(&self.mmap[t.offset as usize..(t.offset + t.size) as usize])
+        let m = self.mmaps.get(t.shard_idx)?;
+        Some(&m[t.offset as usize..(t.offset + t.size) as usize])
     }
 
     pub fn kv_u64(&self, k: &str) -> Option<u64> {

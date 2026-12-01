@@ -8,13 +8,16 @@ RAD natively supports dense, MoE, hybrid SSM/DeltaNet/ShortConv, vision-language
 | --- | --- | --- |
 | **Inkling-2-Mini** | Metal 4 NAX + ANE, ROCm, CUDA | DFlash 2 tree speculation, DSpark, hybrid `K=128`, GPU/ANE Vision (`mmproj-F16.gguf`), 256K ctx |
 | **DeepSeek-V4.1-Flash-1017** | 2x DGX Spark (`sm_121`, CUDA + RDMA) | EXL3 `mul1` Tensor Core MMA, 384-expert EP=2 MoE, Engram FP8, DSpark MTP, DSML tools |
-| **FLUX.3 Klein 5.6B (up to 4K)** | Metal 4 NAX + ANE, ROCm WMMA, CUDA Tensor Cores | W8A8 INT8 NAX / WMMA / cuBLAS DiT + tiled VAE up to `4096x4096`, OpenAI / fal.ai / ComfyUI APIs |
+| **FLUX.3 Klein 5.6B (up to 4K)** | Metal 4 NAX + ANE, ROCm WMMA, CUDA Tensor Cores | W8A8 INT8 NAX / WMMA / cuBLAS DiT + PTX FA2 / SageAttention2 + tiled VAE up to `4096x4096`, OpenAI / fal.ai / ComfyUI APIs |
+| **MiniMax H3 & H3 Turbo (Video)** | Metal 4 NAX, ROCm WMMA, CUDA Tensor Cores | 50-layer 3D DiT (`5376` hidden, 56H, 3D RoPE) + 36-layer ViT 3D VAE decoder (`rad-video`), 4/6/8-step Turbo & 28-step Base shifted flow matching, GGUF (`udero/minimax-h3-turbo-gguf`) & Safetensors, `rad video` CLI + `/v1/videos/generations` + `/fal-ai/minimax-h3` |
 | **PrismML Ternary-Bonsai-2.5-27B** | Metal 4 NAX / Apple9, ROCm WMMA, CUDA Tensor Cores | `qwen35` Hybrid Gated DeltaNet (48 GDN + 16 GQA `dh=256` gated-query) + `prism.hadamard` (`block_size=1024`) FWHT; `PQ2_0`, `PTQ1_0`, `Q2_0` |
 | **PrismML Ternary-Bonsai 1 / 2** | Metal 4 NAX / Apple9, ROCm, CUDA | Native 1-bit (`Q1_0`, `PQ1_0`) and 2-bit ternary (`Q2_0`, `PQ2_0`, `PTQ1_0`) kernels |
 | **LiquidAI LFM3 / LFM2 / LFM2.5** | Metal 4 NAX + ANE, ROCm, CUDA | Tri-Hybrid `ShortConv` (`L=7`, zero KV) + SWA + Partial-RoPE Full Attention + head gating; LFM2-MoE |
-| **Qwen3.5 / Qwen3.8 / Qwen4** | Metal 4 NAX + ANE, ROCm, CUDA | `qwen35` hybrid GDN, `qwen4_exp`, `qwen4_moe`, Qwen3, Qwen3-MoE, Qwen3-VL |
+| **Qwen3.5 / Qwen3.8 Next Flash / Qwen4** | Metal 4 NAX + ANE, ROCm, CUDA | `qwen4exp` (4-stream low-rank mHC + GDN + 512-expert MoE + gated shared expert + QSA + multi-shard GGUF), `qwen35` hybrid GDN, `qwen4_moe`, Qwen3, Qwen3-MoE, Qwen3-VL |
+| **MiniMax M3.1 / M3 / M2.5** | Metal 4 NAX + ANE, ROCm, CUDA | `minimax_m3_vl` / `minimax_m3_1` (128-expert top-4 sigmoid MoE + shared expert + leading dense layers + Gemma RMSNorm offset + partial RoPE `rotary_dim=64` + `swigluoai`), MiniMax-M2 / M2.5 |
 | **GLM-5.3-Flash / GLM-5 / GLM-4.5** | Metal 4 NAX + ANE, ROCm, CUDA | `glm5-next` (MLA + mHC + KDA + DSA), dense and MoE variants |
-| **General Dense, MoE & Ternary LLMs** | Metal 4 NAX + ANE, ROCm, CUDA | Llama 3.x / Llama 4 (MoE + iRoPE), Gemma 2 / 3 / 4, BitNet (1.58-bit ternary), Mistral 3 / Mixtral, DeepSeek-V3 / R1 (MLA), Phi-4, gpt-oss, MiniMax-M2, Olmo 2 / 3, Cohere |
+| **General Dense, MoE & Ternary LLMs** | Metal 4 NAX + ANE, ROCm, CUDA | Llama 3.x / Llama 4 (MoE + iRoPE), Gemma 2 / 3 / 4, BitNet (1.58-bit ternary), Mistral 3 / Mixtral, DeepSeek-V3 / R1 (MLA), Phi-4, gpt-oss, Olmo 2 / 3, Cohere |
+| **Optional Multi-Device Cluster (`rad-cluster`)** | Metal + ROCm + CUDA (Cross-Vendor LAN / TB4 / TB5 / RDMA) | Strictly OFF by default (`--cluster` / `RAD_CLUSTER=1`); UDP multicast/broadcast zero-config auto-discovery, HAT-TP bandwidth-proportional asymmetric sharding, Adaptive Hybrid Crossover, and `3.76x` Q8-Delta / FP16 `TCP_NODELAY` AllReduce |
 
 ## Supported Weight Formats
 

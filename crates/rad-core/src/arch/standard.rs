@@ -5,6 +5,7 @@ use crate::arch::config::LlmConfig;
 use crate::arch::gdn::{self, GdnAttn, HadamardCtx};
 use crate::arch::mla::{self, MlaAttn};
 use crate::arch::ops_ext;
+use crate::arch::q4hc::{self, HcState};
 use crate::ops;
 use crate::weights::{dev_alloc, dev_copy_from, dev_copy_to_host, GpuLinear, LinearFormat, WeightSource};
 
@@ -21,6 +22,7 @@ struct MoeFfn {
     router_bias: Option<Vec<f32>>,
     experts: Vec<DenseMlp>,
     shared: Option<DenseMlp>,
+    shared_gate: Option<Vec<f32>>,
 }
 
 enum StdFfn {
@@ -80,6 +82,7 @@ pub struct StandardLlm {
     out_norm: DevBuf,
     lm_head: Option<GpuLinear>,
     hadamard: Option<HadamardCtx>,
+    hc: Option<HcState>,
     inv_embd: bool,
     rot_lm_head: bool,
     layers: Vec<StdLayer>,
@@ -157,7 +160,12 @@ fn load_moe_ffn(
         } else {
             None
         };
-        Ok(MoeFfn { router, router_bias, experts, shared })
+        let shared_gate = if src.has_tensor(&format!("{p}.ffn_gate_inp_shexp.weight")) {
+            Some(src.load_f32(&format!("{p}.ffn_gate_inp_shexp.weight"))?)
+        } else {
+            None
+        };
+        Ok(MoeFfn { router, router_bias, experts, shared, shared_gate })
     } else {
         let p = format!("{lp}{li}");
         let moe_p = if src.has_tensor(&format!("{p}.block_sparse_moe.gate.weight")) {
@@ -201,25 +209,31 @@ fn load_moe_ffn(
             )?;
             experts.push(DenseMlp { w_gate, w_up, w_down, rot_in: false, rot_down: false });
         }
-        let sh_p = if src.has_tensor(&format!("{moe_p}.shared_expert.gate_proj.weight")) {
+        let sh_p = if src.has_tensor(&format!("{moe_p}.shared_expert.gate_proj.weight")) || src.has_tensor(&format!("{moe_p}.shared_expert.w1.weight")) {
             Some(format!("{moe_p}.shared_expert"))
-        } else if src.has_tensor(&format!("{moe_p}.shared_experts.gate_proj.weight")) {
+        } else if src.has_tensor(&format!("{moe_p}.shared_experts.gate_proj.weight")) || src.has_tensor(&format!("{moe_p}.shared_experts.w1.weight")) {
             Some(format!("{moe_p}.shared_experts"))
         } else {
             None
         };
         let shared = if let Some(sp) = sh_p {
             Some(DenseMlp {
-                w_gate: src.load_linear_gpu(&format!("{sp}.gate_proj.weight"), None, lin_fmt)?,
-                w_up: src.load_linear_gpu(&format!("{sp}.up_proj.weight"), None, lin_fmt)?,
-                w_down: src.load_linear_gpu(&format!("{sp}.down_proj.weight"), None, lin_fmt)?,
+                w_gate: src.load_linear_first_of(&[&format!("{sp}.gate_proj.weight"), &format!("{sp}.w1.weight")], &[], lin_fmt)?,
+                w_up: src.load_linear_first_of(&[&format!("{sp}.up_proj.weight"), &format!("{sp}.w3.weight")], &[], lin_fmt)?,
+                w_down: src.load_linear_first_of(&[&format!("{sp}.down_proj.weight"), &format!("{sp}.w2.weight")], &[], lin_fmt)?,
                 rot_in: false,
                 rot_down: false,
             })
         } else {
             None
         };
-        Ok(MoeFfn { router, router_bias, experts, shared })
+        let shared_gate = src
+            .first_existing(&[
+                &format!("{moe_p}.shared_expert_gate.weight"),
+                &format!("{moe_p}.shared_experts_gate.weight"),
+            ])
+            .and_then(|n| src.load_f32(n).ok());
+        Ok(MoeFfn { router, router_bias, experts, shared, shared_gate })
     }
 }
 
@@ -271,7 +285,8 @@ impl StandardLlm {
                 &format!("{wp}norm.weight"),
                 "model.norm.weight",
                 "norm.weight",
-            ])?
+            ])
+            .or_else(|_| crate::weights::upload_f32(&vec![1.0f32; cfg.n_embd]))?
         } else {
             crate::weights::upload_f32(&vec![1.0f32; cfg.n_embd])?
         };
@@ -363,11 +378,18 @@ impl StandardLlm {
                         },
                         src.load_f32_dev(&format!("{p}.ffn_norm.weight"))?,
                     )
-                } else {
+                } else if src.has_tensor(&format!("{p}.post_attention_norm.weight")) {
                     (None, src.load_f32_dev(&format!("{p}.post_attention_norm.weight"))?)
+                } else {
+                    (None, crate::weights::upload_f32(&vec![1.0f32; cfg.n_embd])?)
+                };
+                let attn_norm = if src.has_tensor(&format!("{p}.attn_norm.weight")) {
+                    src.load_f32_dev(&format!("{p}.attn_norm.weight"))?
+                } else {
+                    crate::weights::upload_f32(&vec![1.0f32; cfg.n_embd])?
                 };
                 StdLayer {
-                    attn_norm: src.load_f32_dev(&format!("{p}.attn_norm.weight"))?,
+                    attn_norm,
                     attn,
                     q_norm: if src.has_tensor(&format!("{p}.attn_q_norm.weight")) {
                         Some(src.load_f32_dev(&format!("{p}.attn_q_norm.weight"))?)
@@ -594,10 +616,11 @@ impl StandardLlm {
         let max_batch = env_batch.min(max_ctx.max(64));
         let q_dim = cfg.n_head * cfg.head_dim;
         let kv_dim = cfg.n_head_kv * cfg.head_dim;
-        let max_ff = cfg.n_ff.max(cfg.n_ff_exp).max(cfg.n_ff_shared);
+        let max_ff = cfg.n_ff.max(cfg.n_ff_exp).max(cfg.n_ff_shared).max(cfg.n_ff_dense);
         let max_attn_out = q_dim.max(gdn_v_dim);
-        let max_q8_dim = cfg.n_embd.max(max_attn_out).max(max_ff);
+        let max_q8_dim = (cfg.n_embd * cfg.hc_mult.max(1)).max(max_attn_out).max(max_ff);
         let xq_bytes = max_batch * (max_q8_dim / 32) * 36;
+        let hc = HcState::try_load(&src, &cfg, lin_fmt, max_batch)?;
         let moe_n = cfg.n_expert.max(1);
         let gate_elems = if has_q_gate { q_dim } else if has_attn_gate { cfg.n_head } else { 0 };
 
@@ -651,6 +674,7 @@ impl StandardLlm {
             out_norm,
             lm_head,
             hadamard,
+            hc,
             inv_embd,
             rot_lm_head,
             layers,
@@ -1002,7 +1026,10 @@ impl StandardLlm {
             }
         }
         let is_decode = b == 1 && use_mask == 0;
-        let allow_defer = capture_layers.is_none();
+        let allow_defer = capture_layers.is_none() && self.hc.is_none();
+        if let Some(ref mut hc) = self.hc {
+            hc.init_from_embd(s, &self.cur, b)?;
+        }
         let mut has_pending_res = false;
         let mut pending_post_ffn: *const f32 = std::ptr::null();
 
@@ -1052,7 +1079,9 @@ impl StandardLlm {
                         }
                     }
                 }
-                if !attn_rot_done {
+                if let Some(ref hc) = self.hc {
+                    hc.pre_sublayer(s, li, false, &mut self.norm_buf, self.xq_buf.ptr, b, self.cfg.rms_eps, self.cfg.norm_weight_offset)?;
+                } else if !attn_rot_done {
                     unsafe { ops_ext::rad_llm_post_res_rmsnorm_q8(s, self.cur.ptr as *mut f32, delta_ptr, post_ptr, layer.attn_norm.ptr as *const f32, self.norm_buf.ptr as *mut f32, self.xq_buf.ptr, n_embd, b as i32, self.cfg.rms_eps, self.cfg.norm_weight_offset, attn_fuse_q8); }
                 }
                 let attn_x_ptr = if attn_rot_done {
@@ -1494,10 +1523,13 @@ impl StandardLlm {
                         }
                     }
                 }
-                if !ffn_rot_done {
+                if let Some(ref mut hc) = self.hc {
+                    hc.post_sublayer(s, li, false, &self.proj_out, b)?;
+                    hc.pre_sublayer(s, li, true, &mut self.norm_buf, self.xq_buf.ptr, b, self.cfg.rms_eps, self.cfg.norm_weight_offset)?;
+                } else if !ffn_rot_done {
                     unsafe { ops_ext::rad_llm_post_res_rmsnorm_q8(s, self.cur.ptr as *mut f32, self.proj_out.ptr as *const f32, pan_ptr, layer.ffn_norm.ptr as *const f32, self.norm_buf.ptr as *mut f32, self.xq_buf.ptr, n_embd, b as i32, self.cfg.rms_eps, self.cfg.norm_weight_offset, ffn_fuse_q8); }
                 }
-                ffn_q8_ready = !ffn_needs_q8 || ffn_fuse_q8 != 0;
+                ffn_q8_ready = !ffn_needs_q8 || (ffn_fuse_q8 != 0 && self.hc.is_none());
                 ffn_rot_fused = ffn_rot_done;
             }
 
@@ -1703,6 +1735,9 @@ impl StandardLlm {
                             b,
                             act_i,
                         )?;
+                        if let Some(ref sg) = moe.shared_gate {
+                            q4hc::apply_shared_expert_gate(s, &self.norm_buf, sg, &mut self.proj_out, self.cfg.n_embd, b)?;
+                        }
                         unsafe {
                             ops_ext::rad_llm_res_add_batch(s, self.moe_accum.ptr as *mut f32, self.proj_out.ptr as *const f32, n_embd, b as i32);
                         }
@@ -1741,8 +1776,12 @@ impl StandardLlm {
                         );
                     }
                 }
-                unsafe {
-                    ops_ext::rad_llm_res_add_batch(s, self.cur.ptr as *mut f32, self.proj_out.ptr as *const f32, n_embd, b as i32);
+                if let Some(ref mut hc) = self.hc {
+                    hc.post_sublayer(s, li, true, &self.proj_out, b)?;
+                } else {
+                    unsafe {
+                        ops_ext::rad_llm_res_add_batch(s, self.cur.ptr as *mut f32, self.proj_out.ptr as *const f32, n_embd, b as i32);
+                    }
                 }
             }
 
@@ -1755,6 +1794,9 @@ impl StandardLlm {
                     dev_copy_to_host(&self.cur, raw)?;
                 }
             }
+        }
+        if let Some(ref hc) = self.hc {
+            hc.collapse_to_out(s, &mut self.cur, self.xq_buf.ptr, b, self.cfg.rms_eps, self.cfg.norm_weight_offset)?;
         }
         Ok(())
     }

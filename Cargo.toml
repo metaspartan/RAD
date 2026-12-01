@@ -7,6 +7,8 @@ members = [
     "crates/rad-gguf",
     "crates/rad-core",
     "crates/rad-image",
+    "crates/rad-video",
+    "crates/rad-cluster",
     "crates/rad-serve",
 ]
 exclude = [

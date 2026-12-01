@@ -273,6 +273,8 @@ pub(crate) fn compute_prefix_hash(tokens: &[i32]) -> u64 {
 pub(crate) struct AppState {
     pub(crate) workers: Vec<WorkerHandle>,
     pub(crate) image_worker: Option<Arc<crate::image_api::ImageWorker>>,
+    pub(crate) video_worker: Option<crate::video_cluster::VideoWorkerHandle>,
+    pub(crate) cluster: Option<Arc<rad_cluster::ClusterRuntime>>,
     pub(crate) arch_kind: rad_core::ArchKind,
     pub(crate) model_name: String,
     pub(crate) gpu_ids: Vec<i32>,

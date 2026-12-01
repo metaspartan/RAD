@@ -1,6 +1,6 @@
 # RAD
 
-**RAD** is a native multimodal LLM, VLM, and image generation inference engine in **Rust**, **Metal 4 (NAX + ANE)**, **ROCm/HIP (RDNA 4 WMMA)**, and **CUDA (Blackwell Tensor Cores + RDMA)**. Zero external inference framework dependencies across Apple Silicon (M1-M5), AMD RDNA 4, and NVIDIA Blackwell.
+**RAD** is a native multimodal LLM, VLM, image, and video generation inference engine in **Rust**, **Metal 4 (NAX + ANE)**, **ROCm/HIP (RDNA 4 WMMA)**, and **CUDA (Blackwell Tensor Cores + RDMA)**. Zero external inference framework dependencies across Apple Silicon (M1-M5), AMD RDNA 4, and NVIDIA Blackwell, with optional multi-device HAT-TP networking (off by default).
 
 ![RAD Cross-Hardware & Cross-Engine Speedup Overview](assets/rad_hardware_overview.svg)
 
@@ -17,6 +17,8 @@
 | **Apple M5 Max** | LFM3-1.7B Tri-Hybrid (`QAD-Q4_0`) | **`291.3 tok/s`** (**`17,701` `PP2048`**, **`6.8 ms`** TTFT) | **`3.56x`** 2K decode, **`+44.2%`** `PP2048` (`124.0 ms`) vs baseline |
 | **Apple M4 Pro** | Inkling-2-Mini + LFM3-1.7B (Apple9 + ANE) | **`181.3`** 4K / **`156.2`** LFM3 (`2,602` PP, `25.6 ms` TTFT) | Concurrent GPU + INT8 ANE FFN, `3.91 ms` ANE ViT |
 | **Apple M5 Max** | FLUX.3 Klein 5.6B (`512` / `1K` / `2K` / `4K`, 4-step) | **`0.62 s`** / **`2.06 s`** / **`14.56 s`** / **`49.54 s`** | **`1.63x-2.27x`** faster than `mflux 0.24.0` |
+| **AMD R9700** | FLUX.3 Klein 5.6B (`512` / `1K` / `2K` / `4K`, 4-step) | **`0.78 s`** / **`3.51 s`** / **`24.65 s`** / **`73.72 s`** | W8A8 INT8 `128x128` WMMA + head-major FP16 FA (**`1.44x`** 4K) |
+| **DGX Spark (`sm_121`)** | FLUX.3 Klein 5.6B (`512` 4s / 16s / `1K` 4s / 16s) | **`1.06 s`** / **`3.35 s`** / **`4.61 s`** / **`14.84 s`** | W8A8 INT8 `cublasGemmEx` + pure-reg PTX FA2 (**`1.96x-2.40x`**) |
 | **AMD R9700** | Inkling-2-Mini (`DFlash 2` / Hybrid `K=128` / `B=16`) | **`302.2`** / **`1,224.9`** / **`4,103.8 agg tok/s`** (`4,435` `pp2048`) | **`4.29x-17.37x`** decode & **`5.79x`** `pp2048` vs `llama.cpp` |
 | **2x DGX Spark** | DeepSeek-V4.1-Flash-1017 EXL3 (`TP=2` RDMA) | **`63.3`** pure / **`269.5 tok/s`** hybrid (`132.5 ms` TTFT) | **`2.0x`** faster TTFT vs vLLM, `7 us` RDMA AllReduce |
 
@@ -33,8 +35,13 @@ bash kernels/metal/build.sh && cargo build --release
 # Serve an LLM or VLM (OpenAI & Anthropic APIs on :6733)
 ./target/release/rad serve -m /path/to/model-or-gguf --port 6733
 
-# Serve FLUX.3 Klein image generation (up to 4K)
+# Serve FLUX.3 Klein image generation (up to 4K) or MiniMax H3 Turbo video generation
 ./target/release/rad serve --image-model /path/to/flux3-klein --port 6733
+./target/release/rad video "A drone flight over snow-capped Alps at dawn" --video-model /path/to/minimax-h3-turbo --turbo --steps 4 -o out.mp4
+
+# Optional multi-device HAT-TP cluster auto-discovery & benchmark (OFF by default)
+./target/release/rad cluster serve --cluster-port 6735
+./target/release/rad cluster bench
 
 # Interactive CLI / TUI chat client
 cargo build --release -p rad-chat && ./target/release/rad-chat --url http://127.0.0.1:6733

@@ -72,14 +72,22 @@ pub struct LlmConfig {
     pub moe_router_scale: f32,
     pub first_k_dense_replace: usize,
     pub moe_layer_step: usize,
+    pub layer_is_moe: Vec<bool>,
+    pub n_ff_dense: usize,
+    pub has_shared_expert_gate: bool,
     pub q_lora_rank: usize,
     pub kv_lora_rank: usize,
     pub qk_nope_head_dim: usize,
     pub qk_rope_head_dim: usize,
     pub v_head_dim: usize,
     pub hc_mult: usize,
+    pub hc_low_rank: usize,
     pub hc_sinkhorn_iters: usize,
     pub hc_eps: f32,
+    pub ple_layers: Vec<usize>,
+    pub ple_ngram_size: usize,
+    pub ple_dim: usize,
+    pub ple_conv_kernel: usize,
     pub kda_head_dim: usize,
     pub ssm_d_conv: usize,
     pub ssm_state_size: usize,
@@ -94,6 +102,7 @@ pub struct LlmConfig {
     pub indexer_top_k: usize,
     pub indexer_kpool: usize,
     pub swiglu_clamp: f32,
+    pub swiglu_alpha: f32,
     pub eos_token_ids: Vec<i32>,
     pub pad_token_id: i32,
     pub layer_prefix: String,
@@ -121,6 +130,9 @@ impl LlmConfig {
         if self.n_expert == 0 || self.n_expert_used == 0 {
             return false;
         }
+        if let Some(&flag) = self.layer_is_moe.get(li) {
+            return flag;
+        }
         if li < self.first_k_dense_replace {
             return false;
         }
@@ -131,8 +143,8 @@ impl LlmConfig {
     fn map_arch(name: &str) -> ArchKind {
         match name {
             "inkling2_loop" | "inkling2" => ArchKind::Inkling2,
-            "qwen3moe" | "qwen3_moe" | "qwen3_5_moe" | "qwen3_5_moe_text" | "qwen35moe" | "qwen3_8_moe" | "qwen4_moe" => ArchKind::Qwen3Moe,
-            "qwen3" | "qwen3vl" | "qwen3_vl" | "qwen3_vl_text" | "qwen35" | "qwen3_5" | "qwen3_5_text" | "qwen3_8" | "qwen3_8_text" | "qwen38" | "qwen4" | "qwen4_exp" | "qwen4_text" | "prism_hadamard_qwen35" => ArchKind::Qwen3,
+            "qwen3moe" | "qwen3_moe" | "qwen3_5_moe" | "qwen3_5_moe_text" | "qwen35moe" | "qwen3_8_moe" | "qwen3_8_next" | "qwen3_8_flash_next" | "qwen4_moe" | "qwen4exp" | "qwen4_exp" => ArchKind::Qwen3Moe,
+            "qwen3" | "qwen3vl" | "qwen3_vl" | "qwen3_vl_text" | "qwen35" | "qwen3_5" | "qwen3_5_text" | "qwen3_8" | "qwen3_8_text" | "qwen38" | "qwen4" | "qwen4_text" | "prism_hadamard_qwen35" => ArchKind::Qwen3,
             "qwen2" | "qwen2vl" | "qwen2_vl" | "qwen2_5_vl" => ArchKind::Qwen2,
             "gemma" | "gemma2" | "gemma3" | "gemma3_text" | "gemma3n" | "gemma4" | "gemma4_text" | "gemma4_moe" => ArchKind::Gemma,
             "llama4" | "llama4_text" => ArchKind::Llama4,
@@ -144,7 +156,7 @@ impl LlmConfig {
             "glm4" | "glm4_moe" | "glm4moe" | "glm4_5" | "glm4_5_moe" | "glm4_7" | "glm47" | "chatglm" => ArchKind::Glm4,
             "phi3" | "phi4" | "phi4_multimodal" => ArchKind::Phi4,
             "gpt_oss" | "gptoss" => ArchKind::GptOss,
-            "minimax" | "minimax_m2" | "minimax2" | "minimax_m2_5" | "minimax_m3" => ArchKind::MiniMax,
+            "minimax" | "minimax_m2" | "minimax2" | "minimax_m2_5" | "minimax_m3" | "minimax-m3" | "minimax_m3_vl" | "minimax_m3_1" | "minimax_m3_flash" | "minimax_m3_sparse" => ArchKind::MiniMax,
             "olmo2" | "olmo3" => ArchKind::Olmo,
             "cohere" | "cohere2" | "command-a" => ArchKind::Cohere,
             "lfm" | "lfm2" | "lfm2moe" | "lfm3" | "lfm3_vl" => ArchKind::Lfm,
@@ -199,7 +211,7 @@ impl LlmConfig {
         let has_post_ffn_norm = g.has_tensor("blk.0.post_ffw_norm.weight");
         let tie_word_embeddings = !g.has_tensor("output.weight");
         let rope_neox = !matches!(arch, ArchKind::Llama | ArchKind::Llama4 | ArchKind::Mistral | ArchKind::Mixtral);
-        let norm_weight_offset = if arch == ArchKind::Gemma { 1.0 } else { 0.0 };
+        let norm_weight_offset = if arch == ArchKind::Gemma || g.kv_bool(&format!("{p}.use_gemma_norm")).unwrap_or(false) { 1.0 } else { 0.0 };
         let embd_scale = if arch == ArchKind::Gemma { (n_embd as f32).sqrt() } else { 1.0 };
         let act_kind = if arch == ArchKind::Gemma { ActKind::GeGlu } else { ActKind::SwiGlu };
         let swa_window = g.kv_u64(&format!("{p}.attention.sliding_window")).unwrap_or(0) as usize;
@@ -247,6 +259,17 @@ impl LlmConfig {
             .unwrap_or(n_ff_exp * n_shared_expert.max(1));
         let first_k_dense_replace = g.kv_u64(&format!("{p}.leading_dense_block_count")).unwrap_or(0) as usize;
         let moe_layer_step = g.kv_u64(&format!("{p}.interleave_moe_layer_step")).unwrap_or(1) as usize;
+        let layer_is_moe = if n_expert > 0 && n_expert_used > 0 {
+            let step = moe_layer_step.max(1);
+            (0..n_layer).map(|li| li >= first_k_dense_replace && ((li - first_k_dense_replace) % step) == 0).collect()
+        } else {
+            Vec::new()
+        };
+        let n_ff_dense = g
+            .kv_u64(&format!("{p}.dense_feed_forward_length"))
+            .map(|v| v as usize)
+            .unwrap_or(n_ff);
+        let has_shared_expert_gate = (0..n_layer).any(|li| g.has_tensor(&format!("blk.{li}.ffn_gate_inp_shexp.weight")));
         let moe_sigmoid_router = matches!(
             arch,
             ArchKind::DeepSeek | ArchKind::Llama4 | ArchKind::Glm4 | ArchKind::GlmDsa | ArchKind::Glm5Next | ArchKind::MiniMax
@@ -260,8 +283,16 @@ impl LlmConfig {
         let qk_rope_head_dim = if key_mla > 0 { rope_dim.min(key_mla) } else { 0 };
         let qk_nope_head_dim = key_mla.saturating_sub(qk_rope_head_dim);
         let hc_mult = g.kv_u64(&format!("{p}.hyper_connection.count")).unwrap_or(1) as usize;
+        let hc_low_rank = g.kv_u64(&format!("{p}.hyper_connection.low_rank")).unwrap_or(0) as usize;
         let hc_sinkhorn_iters = g.kv_u64(&format!("{p}.hyper_connection.sinkhorn_iterations")).unwrap_or(20) as usize;
         let hc_eps = g.kv_f32(&format!("{p}.hyper_connection.epsilon")).unwrap_or(1e-6);
+        let ple_layers = g
+            .kv_u32_arr(&format!("{p}.ple.layers"))
+            .map(|a| a.into_iter().map(|v| v as usize).collect())
+            .unwrap_or_default();
+        let ple_ngram_size = g.kv_u64(&format!("{p}.ple.ngram_size")).unwrap_or(0) as usize;
+        let ple_dim = g.kv_u64(&format!("{p}.embedding_length_per_layer_input")).unwrap_or(0) as usize;
+        let ple_conv_kernel = g.kv_u64(&format!("{p}.ple.conv_kernel")).unwrap_or(0) as usize;
         let kda_head_dim = g.kv_u64(&format!("{p}.kda.head_dim")).unwrap_or(0) as usize;
         let ssm_d_conv = g.kv_u64(&format!("{p}.ssm.conv_kernel")).unwrap_or(0) as usize;
         let ssm_state_size = g.kv_u64(&format!("{p}.ssm.state_size")).unwrap_or(0) as usize;
@@ -294,6 +325,8 @@ impl LlmConfig {
         let indexer_top_k = g.kv_u64(&format!("{p}.attention.indexer.top_k")).unwrap_or(0) as usize;
         let indexer_kpool = g.kv_u64(&format!("{p}.attention.indexer.kpool")).unwrap_or(1) as usize;
         let swiglu_clamp = g.kv_f32(&format!("{p}.swiglu_clamp_exp")).unwrap_or(0.0);
+        let swiglu_alpha = g.kv_f32(&format!("{p}.swiglu_alpha")).unwrap_or(1.0);
+        let norm_weight_offset = if arch == ArchKind::Gemma || g.kv_bool(&format!("{p}.use_gemma_norm")).unwrap_or(false) { 1.0 } else { norm_weight_offset };
         let mut eos = Vec::new();
         if let Some(e) = g.kv_u64("tokenizer.ggml.eos_token_id") {
             eos.push(e as i32);
@@ -347,14 +380,22 @@ impl LlmConfig {
             moe_router_scale,
             first_k_dense_replace,
             moe_layer_step,
+            layer_is_moe,
+            n_ff_dense,
+            has_shared_expert_gate,
             q_lora_rank,
             kv_lora_rank,
             qk_nope_head_dim,
             qk_rope_head_dim,
             v_head_dim,
             hc_mult,
+            hc_low_rank,
             hc_sinkhorn_iters,
             hc_eps,
+            ple_layers,
+            ple_ngram_size,
+            ple_dim,
+            ple_conv_kernel,
             kda_head_dim,
             ssm_d_conv,
             ssm_state_size,
@@ -369,6 +410,7 @@ impl LlmConfig {
             indexer_top_k,
             indexer_kpool,
             swiglu_clamp,
+            swiglu_alpha,
             eos_token_ids: eos,
             pad_token_id,
             layer_prefix: "blk.".to_string(),
@@ -404,8 +446,16 @@ impl LlmConfig {
             .and_then(|f| f.get("partial_rotary_factor"))
             .and_then(|v| v.as_f64())
             .unwrap_or(partial);
-        let rope_dim = ((head_dim as f64) * partial).round() as usize;
-        let rope_dim_full = ((head_dim as f64) * full_partial).round() as usize;
+        let rope_dim = tc
+            .get("rotary_dim")
+            .and_then(|v| v.as_u64())
+            .map(|v| v as usize)
+            .unwrap_or_else(|| ((head_dim as f64) * partial).round() as usize);
+        let rope_dim_full = tc
+            .get("rotary_dim")
+            .and_then(|v| v.as_u64())
+            .map(|v| v as usize)
+            .unwrap_or_else(|| ((head_dim as f64) * full_partial).round() as usize);
         let rope_full_head_split = arch == ArchKind::Lfm && full_partial < 0.999;
         let rope_theta = tc
             .get("rope_theta")
@@ -447,7 +497,7 @@ impl LlmConfig {
             .or_else(|| root_cfg.get("tie_word_embeddings"))
             .and_then(|v| v.as_bool())
             .unwrap_or_else(|| !st.has_tensor("lm_head.weight") && !st.has_tensor("language_model.lm_head.weight"));
-        let norm_weight_offset = if arch == ArchKind::Gemma { 1.0 } else { 0.0 };
+        let norm_weight_offset = if arch == ArchKind::Gemma || tc.get("use_gemma_norm").and_then(|v| v.as_bool()).unwrap_or(false) { 1.0 } else { 0.0 };
         let embd_scale = if arch == ArchKind::Gemma { (n_embd as f32).sqrt() } else { 1.0 };
         let act_kind = match tc.get("hidden_act").and_then(|v| v.as_str()).unwrap_or("silu") {
             "gelu" | "gelu_pytorch_tanh" | "gelu_new" => ActKind::GeGlu,
@@ -516,15 +566,30 @@ impl LlmConfig {
         let n_shared_expert = tc.get("n_shared_experts").and_then(|v| v.as_u64()).unwrap_or(0) as usize;
         let n_ff_shared = tc
             .get("shared_expert_intermediate_size")
+            .or_else(|| tc.get("shared_intermediate_size"))
             .and_then(|v| v.as_u64())
             .map(|v| v as usize)
             .unwrap_or(n_ff_exp * n_shared_expert.max(1));
+        let n_ff_dense = tc
+            .get("dense_intermediate_size")
+            .and_then(|v| v.as_u64())
+            .map(|v| v as usize)
+            .unwrap_or(n_ff);
         let first_k_dense_replace = tc.get("first_k_dense_replace").and_then(|v| v.as_u64()).unwrap_or(0) as usize;
         let moe_layer_step = tc
             .get("interleave_moe_layer_step")
             .or_else(|| tc.get("decoder_sparse_step"))
             .and_then(|v| v.as_u64())
             .unwrap_or(1) as usize;
+        let layer_is_moe = if let Some(arr) = tc.get("moe_layer_freq").and_then(|v| v.as_array()) {
+            arr.iter().take(n_layer).map(|v| v.as_i64().unwrap_or(0) != 0).collect()
+        } else if n_expert > 0 && n_expert_used > 0 {
+            let step = moe_layer_step.max(1);
+            (0..n_layer).map(|li| li >= first_k_dense_replace && ((li - first_k_dense_replace) % step) == 0).collect()
+        } else {
+            Vec::new()
+        };
+        let has_shared_expert_gate = st.has_tensor(&format!("{layer_prefix}0.mlp.shared_expert_gate.weight"));
         let moe_norm_topk = tc
             .get("norm_topk_prob")
             .and_then(|v| v.as_bool())
@@ -544,8 +609,17 @@ impl LlmConfig {
         let qk_rope_head_dim = tc.get("qk_rope_head_dim").and_then(|v| v.as_u64()).unwrap_or(0) as usize;
         let v_head_dim = tc.get("v_head_dim").and_then(|v| v.as_u64()).unwrap_or(head_dim as u64) as usize;
         let hc_mult = tc.get("hc_mult").or_else(|| tc.get("mhc_streams")).and_then(|v| v.as_u64()).unwrap_or(1) as usize;
+        let hc_low_rank = tc.get("hc_low_rank").and_then(|v| v.as_u64()).unwrap_or(0) as usize;
         let hc_sinkhorn_iters = tc.get("hc_sinkhorn_iters").and_then(|v| v.as_u64()).unwrap_or(20) as usize;
         let hc_eps = tc.get("hc_eps").and_then(|v| v.as_f64()).unwrap_or(1e-6) as f32;
+        let ple_layers = tc
+            .get("ple_layers")
+            .and_then(|v| v.as_array())
+            .map(|a| a.iter().filter_map(|x| x.as_u64().map(|u| u as usize)).collect())
+            .unwrap_or_default();
+        let ple_ngram_size = tc.get("ple_ngram_size").and_then(|v| v.as_u64()).unwrap_or(0) as usize;
+        let ple_dim = tc.get("embedding_length_per_layer_input").or_else(|| tc.get("ple_dim")).and_then(|v| v.as_u64()).unwrap_or(0) as usize;
+        let ple_conv_kernel = tc.get("ple_conv_kernel").and_then(|v| v.as_u64()).unwrap_or(0) as usize;
         let kda_head_dim = tc.get("kda_head_dim").or_else(|| tc.get("linear_key_head_dim")).and_then(|v| v.as_u64()).unwrap_or(0) as usize;
         let ssm_d_conv = tc.get("conv_kernel").or_else(|| tc.get("linear_conv_kernel_dim")).and_then(|v| v.as_u64()).unwrap_or(0) as usize;
         let ssm_state_size = tc.get("linear_key_head_dim").or_else(|| tc.get("linear_value_head_dim")).and_then(|v| v.as_u64()).unwrap_or(0) as usize;
@@ -571,7 +645,12 @@ impl LlmConfig {
         let indexer_head_size = tc.get("index_head_dim").or_else(|| tc.get("indexer_head_size")).and_then(|v| v.as_u64()).unwrap_or(0) as usize;
         let indexer_top_k = tc.get("index_topk").or_else(|| tc.get("indexer_top_k")).and_then(|v| v.as_u64()).unwrap_or(0) as usize;
         let indexer_kpool = tc.get("indexer_kpool").and_then(|v| v.as_u64()).unwrap_or(1) as usize;
-        let swiglu_clamp = tc.get("swiglu_clamp").and_then(|v| v.as_f64()).unwrap_or(0.0) as f32;
+        let swiglu_clamp = tc
+            .get("swiglu_clamp")
+            .or_else(|| tc.get("swiglu_limit"))
+            .and_then(|v| v.as_f64())
+            .unwrap_or(0.0) as f32;
+        let swiglu_alpha = tc.get("swiglu_alpha").and_then(|v| v.as_f64()).unwrap_or(1.0) as f32;
         let mut eos = Vec::new();
         if let Some(ev) = tc.get("eos_token_id").or_else(|| root_cfg.get("eos_token_id")) {
             if let Some(id) = ev.as_i64() {
@@ -632,14 +711,22 @@ impl LlmConfig {
             moe_router_scale,
             first_k_dense_replace,
             moe_layer_step,
+            layer_is_moe,
+            n_ff_dense,
+            has_shared_expert_gate,
             q_lora_rank,
             kv_lora_rank,
             qk_nope_head_dim,
             qk_rope_head_dim,
             v_head_dim,
             hc_mult,
+            hc_low_rank,
             hc_sinkhorn_iters,
             hc_eps,
+            ple_layers,
+            ple_ngram_size,
+            ple_dim,
+            ple_conv_kernel,
             kda_head_dim,
             ssm_d_conv,
             ssm_state_size,
@@ -654,6 +741,7 @@ impl LlmConfig {
             indexer_top_k,
             indexer_kpool,
             swiglu_clamp,
+            swiglu_alpha,
             eos_token_ids: eos,
             pad_token_id,
             layer_prefix,

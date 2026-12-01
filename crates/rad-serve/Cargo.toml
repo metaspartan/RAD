@@ -11,6 +11,8 @@ path = "src/main.rs"
 [dependencies]
 rad-core = { path = "../rad-core" }
 rad-image = { path = "../rad-image" }
+rad-video = { path = "../rad-video" }
+rad-cluster = { path = "../rad-cluster" }
 rad-hip = { path = "../rad-hip" }
 rad-http = { path = "../rad-http" }
 base64 = "0.22"

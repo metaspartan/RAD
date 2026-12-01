@@ -67,6 +67,20 @@ End-to-end wall time including Qwen3 text encoding (cold prompt + 16-entry LRU w
 | `2048x2048` (`2K`) | 4 | **`14.56 s`** | `31.86 s` | `38.63 s` | **`2.19x`** |
 | `3840x2160` (`4K`) | 4 | **`49.54 s`** | `89.28 s` | `109.40 s` | **`1.80x`** |
 
+### FLUX.3 Klein 5.6B Cross-Hardware Generation Timings (AMD R9700 ROCm & NVIDIA DGX Spark CUDA)
+
+End-to-end warm HTTP PNG generation (same `flux-3-image-klein-Q4_K_M.gguf` + VAE + Qwen3 text encoder, zero-copy stored-deflate PNG):
+
+| Resolution | Steps | AMD R9700 Baseline -> **Wave 7 (W8A8 WMMA128 + Head-Major FP16 FA)** | NVIDIA DGX Spark Baseline -> **Wave 7 (W8A8 INT8 cuBLAS + Pure-Reg PTX FA2)** |
+| --- | ---: | ---: | ---: |
+| `512x512` | 4 | `0.864 s` -> **`0.782 s`** (`1.10x`) | `2.065 s` -> **`1.055 s`** (**`1.96x`**) |
+| `512x512` | 16 | `2.755 s` -> **`2.421 s`** (`1.14x`) | `7.404 s` -> **`3.351 s`** (**`2.21x`**) |
+| `1024x1024` | 4 | `3.896 s` -> **`3.509 s`** (`1.11x`) | `9.776 s` -> **`4.610 s`** (**`2.12x`**) |
+| `1024x1024` | 16 | `12.690 s` -> **`11.121 s`** (`1.14x`) | `35.608 s` -> **`14.842 s`** (**`2.40x`**) |
+| `2048x2048` (`2K`) | 4 | `28.287 s` -> **`24.650 s`** (`1.15x`) | **`42.588 s`** |
+| `3840x2160` (`4K`) | 4 | `105.985 s` -> **`73.716 s`** (**`1.44x`**) | **`143.608 s`** |
+| Cold Pipeline Load | - | **`3.49 s`** | **`4.48 s`** |
+
 ### PrismML Ternary-Bonsai-2.5-27B (`qwen35` Hybrid GDN + Hadamard: `PQ2_0`, `PTQ1_0`, `Q2_0`)
 
 ![PrismML Ternary-Bonsai-2.5-27B RAD vs llama.cpp and MLX](../assets/rad_bonsai25_27b.svg)
@@ -180,3 +194,14 @@ Running **DeepSeek-V4.1-Flash-1017 EXL3** (40 layers, 384 experts, 2/3/4/5/6-bit
 | TP=2 Long-Context Prefill (`2K` / `5.5K` / `12K`) | **640.4** / **609.7** / **507.0 tok/s** | **`132.5 ms`** cold TTFT (`2.0x` vs vLLM) |
 | TP=2 Pure Gen (`DSpark MTP` + CUDA Graphs) | **63.3 tok/s** code (**86.6** peak) | `Math=55.0 tok/s`, `Prose=29.2 tok/s` |
 | TP=2 Hybrid (`K=128` Edit / 6.4K Web / 37K Cybara) | **212.6-269.5 tok/s** | `116.1 tok/s` 4-turn web avg, `99.4 tok/s` @ 37K |
+
+---
+
+## Optional Multi-Device HAT-TP Cluster Networking (`rad-cluster`, OFF by default)
+
+Verified live across heterogeneous cross-vendor hardware (zero-config UDP multicast/broadcast discovery + bandwidth-proportional asymmetric sharding + `3.76x` Q8-Delta / FP16 AllReduce):
+
+| Topology | Discovered Fleet | Aggregate BW | HAT-TP Shard Split | Measured AllReduce (`dim=4096`) |
+| --- | --- | ---: | --- | ---: |
+| **Wired Ethernet (2-Vendor)** | AMD R9700 (`640 GB/s`) + NVIDIA DGX Spark (`273 GB/s`) | **`913 GB/s`** | **`70.1%`** (`6 KV / 8,608 FF`) / **`29.9%`** (`2 KV / 3,680 FF`) | **`437.6 us`** FP16 / **`479.3 us`** Q8-Delta (`3.76x` wire) vs `545.3 us` FP32 |
+| **3-Vendor LAN Auto-Discovery** | AMD R9700 (`640`) + Apple M5 Max (`614`) + DGX Spark (`273`) | **`1,527 GB/s`** | **`41.9%`** / **`40.2%`** / **`17.9%`** | Auto-switches to Adaptive Pipeline over `3.5 ms` Wi-Fi (`3.76x` Q8-Delta) |

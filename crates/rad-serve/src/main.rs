@@ -7,6 +7,7 @@ mod prompt;
 mod scheduler;
 mod std_worker;
 mod types;
+mod video_cluster;
 
 use std::path::Path;
 use std::sync::atomic::AtomicU64;
@@ -38,6 +39,13 @@ pub(crate) struct CliOpts {
     pub(crate) dspark: Option<String>,
     pub(crate) mmproj: Option<String>,
     pub(crate) image_model: Option<String>,
+    pub(crate) video_model: Option<String>,
+    pub(crate) video_turbo: bool,
+    pub(crate) video_frames: usize,
+    pub(crate) video_fps: usize,
+    pub(crate) cluster_enabled: bool,
+    pub(crate) cluster_port: u16,
+    pub(crate) cluster_join: String,
     pub(crate) vae: Option<String>,
     pub(crate) text_encoder: Option<String>,
     pub(crate) te_tokenizer: Option<String>,
@@ -70,6 +78,8 @@ pub(crate) fn print_usage() {
     println!("  rad serve [OPTIONS]            Start OpenAI / fal.ai / ComfyUI HTTP server");
     println!("  rad run <PROMPT> [OPTIONS]     Run one-shot local LLM generation");
     println!("  rad imagine <PROMPT> [OPTIONS] Generate an image with FLUX.3 Klein");
+    println!("  rad video <PROMPT> [OPTIONS]   Generate a video with MiniMax H3 / H3 Turbo");
+    println!("  rad cluster [serve|bench]      Optional HAT-TP multi-device auto-discovery & benchmark");
     println!("  rad bench [OPTIONS]            Run built-in decode, prefill, and multi-user benchmarks");
     println!("  rad info [OPTIONS]             Print engine configuration and detected files");
     println!();
@@ -80,6 +90,13 @@ pub(crate) fn print_usage() {
     println!("  -d, --dspark <PATH>            DSpark draft GGUF (auto-detected if next to model)");
     println!("      --mmproj <PATH>            Vision mmproj GGUF (auto-detected, enabled by default)");
     println!("      --image-model <PATH>       FLUX.3 Klein DiT path (GGUF or diffusers dir) [env: RAD_IMAGE_MODEL]");
+    println!("      --video-model <PATH>       MiniMax H3 / H3 Turbo DiT path (GGUF or diffusers dir) [env: RAD_VIDEO_MODEL]");
+    println!("      --turbo / --no-turbo       Enable/disable MiniMax H3 Turbo 4/6/8-step mode [default: turbo]");
+    println!("      --frames <N>               Video frame count for `rad video` [default: 49]");
+    println!("      --fps <N>                  Video FPS for `rad video` [default: 24]");
+    println!("      --cluster                  Enable optional HAT-TP multi-device networking (OFF by default) [env: RAD_CLUSTER=1]");
+    println!("      --cluster-port <PORT>      Cluster RPC port [default: 6735]");
+    println!("      --cluster-join <HOST:PORT> Comma-separated peer RPC addresses (optional; LAN auto-discovery is active when --cluster is set)");
     println!("      --vae <PATH>               FLUX.2/3 VAE safetensors dir/file [env: RAD_VAE]");
     println!("      --text-encoder <PATH>      Qwen3-VL text encoder dir/GGUF [env: RAD_TEXT_ENCODER]");
     println!("      --te-tokenizer <PATH>      Text encoder tokenizer.json (auto-detected)");
@@ -125,7 +142,7 @@ pub(crate) fn parse_cli() -> anyhow::Result<CliOpts> {
     let mut idx = 0usize;
     if let Some(first) = args.first() {
         match first.as_str() {
-            "serve" | "run" | "imagine" | "bench" | "info" => {
+            "serve" | "run" | "imagine" | "video" | "cluster" | "bench" | "info" => {
                 cmd = first.clone();
                 idx = 1;
             }
@@ -146,6 +163,13 @@ pub(crate) fn parse_cli() -> anyhow::Result<CliOpts> {
     let mut dspark = std::env::var("RAD_DSPARK").ok();
     let mut mmproj = std::env::var("RAD_MMPROJ").ok();
     let mut image_model = std::env::var("RAD_IMAGE_MODEL").ok();
+    let mut video_model = std::env::var("RAD_VIDEO_MODEL").ok();
+    let mut video_turbo = true;
+    let mut video_frames = 49usize;
+    let mut video_fps = 24usize;
+    let mut cluster_enabled = std::env::var("RAD_CLUSTER").map(|v| v == "1" || v.eq_ignore_ascii_case("true")).unwrap_or(false);
+    let mut cluster_port: u16 = std::env::var("RAD_CLUSTER_PORT").ok().and_then(|s| s.parse().ok()).unwrap_or(rad_cluster::DEFAULT_RPC_PORT);
+    let mut cluster_join = std::env::var("RAD_CLUSTER_JOIN").unwrap_or_default();
     let mut vae = std::env::var("RAD_VAE").ok();
     let mut text_encoder = std::env::var("RAD_TEXT_ENCODER").ok();
     let mut te_tokenizer = std::env::var("RAD_TE_TOKENIZER").ok();
@@ -203,6 +227,36 @@ pub(crate) fn parse_cli() -> anyhow::Result<CliOpts> {
             "--image-model" => {
                 idx += 1;
                 image_model = Some(args.get(idx).cloned().ok_or_else(|| anyhow::anyhow!("missing --image-model value"))?);
+            }
+            "--video-model" => {
+                idx += 1;
+                video_model = Some(args.get(idx).cloned().ok_or_else(|| anyhow::anyhow!("missing --video-model value"))?);
+            }
+            "--turbo" => {
+                video_turbo = true;
+            }
+            "--no-turbo" => {
+                video_turbo = false;
+            }
+            "--frames" => {
+                idx += 1;
+                video_frames = args.get(idx).ok_or_else(|| anyhow::anyhow!("missing --frames value"))?.parse()?;
+            }
+            "--fps" => {
+                idx += 1;
+                video_fps = args.get(idx).ok_or_else(|| anyhow::anyhow!("missing --fps value"))?.parse()?;
+            }
+            "--cluster" => {
+                cluster_enabled = true;
+            }
+            "--cluster-port" => {
+                idx += 1;
+                cluster_port = args.get(idx).ok_or_else(|| anyhow::anyhow!("missing --cluster-port value"))?.parse()?;
+            }
+            "--cluster-join" => {
+                idx += 1;
+                cluster_join = args.get(idx).cloned().ok_or_else(|| anyhow::anyhow!("missing --cluster-join value"))?;
+                cluster_enabled = true;
             }
             "--vae" => {
                 idx += 1;
@@ -295,7 +349,7 @@ pub(crate) fn parse_cli() -> anyhow::Result<CliOpts> {
             "--thinking" => {
                 thinking = true;
             }
-            other if !other.starts_with('-') && (cmd == "run" || cmd == "imagine") && prompt.is_none() => {
+            other if !other.starts_with('-') && (cmd == "run" || cmd == "imagine" || cmd == "video" || cmd == "cluster") && prompt.is_none() => {
                 prompt = Some(other.to_string());
             }
             other => {
@@ -329,6 +383,13 @@ pub(crate) fn parse_cli() -> anyhow::Result<CliOpts> {
         dspark,
         mmproj,
         image_model,
+        video_model,
+        video_turbo,
+        video_frames,
+        video_fps,
+        cluster_enabled,
+        cluster_port,
+        cluster_join,
         vae,
         text_encoder,
         te_tokenizer,
@@ -450,6 +511,14 @@ async fn main() -> anyhow::Result<()> {
 
     if opts.cmd == "bench" {
         return run_bench(&opts, &tok_path);
+    }
+
+    if opts.cmd == "video" {
+        return video_cluster::run_video_cli(&opts);
+    }
+
+    if opts.cmd == "cluster" {
+        return video_cluster::run_cluster_cli(&opts);
     }
 
     if opts.cmd == "imagine" {
@@ -663,7 +732,24 @@ async fn main() -> anyhow::Result<()> {
         );
     }
 
-    let load_llm = opts.model_explicit || opts.image_model.is_none();
+    let load_llm = opts.model_explicit || (opts.image_model.is_none() && opts.video_model.is_none());
+    let video_worker = video_cluster::spawn_video_worker(&opts)?;
+    let cluster = if opts.cluster_enabled {
+        let joins: Vec<String> = opts
+            .cluster_join
+            .split(',')
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .collect();
+        Some(Arc::new(rad_cluster::ClusterRuntime::start(
+            opts.cluster_port,
+            rad_cluster::DEFAULT_DISCOVERY_PORT,
+            opts.port,
+            &joins,
+        )?))
+    } else {
+        None
+    };
     let mut image_worker: Option<Arc<ImageWorker>> = None;
     let mut fallback_tok_path: Option<String> = None;
     if let Some(ref img_m) = opts.image_model {
@@ -765,6 +851,8 @@ async fn main() -> anyhow::Result<()> {
     let state = Arc::new(AppState {
         workers,
         image_worker,
+        video_worker,
+        cluster,
         arch_kind,
         model_name,
         gpu_ids,
@@ -806,6 +894,9 @@ async fn main() -> anyhow::Result<()> {
         .route("/v1/messages/count_tokens", post(anthropic_count_tokens))
         .route("/v1/images/generations", post(openai_images_generations))
         .route("/v1/images/edits", post(openai_images_generations))
+        .route("/v1/videos/generations", post(video_cluster::openai_videos_generations))
+        .route("/fal-ai/minimax-h3", post(video_cluster::openai_videos_generations))
+        .route("/v1/cluster", get(video_cluster::cluster_status_endpoint))
         .route("/fal-ai/flux-3-klein", post(fal_flux3_generate))
         .route("/v1/fal/flux-3-klein", post(fal_flux3_generate))
         .route("/prompt", post(comfy_prompt))
