@@ -9,117 +9,120 @@ use crate::arch::q4hc::{self, HcState};
 use crate::ops;
 use crate::weights::{dev_alloc, dev_copy_from, dev_copy_to_host, GpuLinear, LinearFormat, WeightSource};
 
-struct DenseMlp {
-    w_gate: GpuLinear,
-    w_up: GpuLinear,
-    w_down: GpuLinear,
-    rot_in: bool,
-    rot_down: bool,
+pub(super) struct DenseMlp {
+    pub(super) w_gate: GpuLinear,
+    pub(super) w_up: GpuLinear,
+    pub(super) w_down: GpuLinear,
+    pub(super) rot_in: bool,
+    pub(super) rot_down: bool,
 }
 
-struct MoeFfn {
-    router: GpuLinear,
-    router_bias: Option<Vec<f32>>,
-    experts: Vec<DenseMlp>,
-    shared: Option<DenseMlp>,
-    shared_gate: Option<Vec<f32>>,
+pub(super) struct MoeFfn {
+    pub(super) router: GpuLinear,
+    pub(super) router_bias: Option<Vec<f32>>,
+    pub(super) experts: Vec<DenseMlp>,
+    pub(super) shared: Option<DenseMlp>,
+    pub(super) shared_gate: Option<Vec<f32>>,
 }
 
-enum StdFfn {
+pub(super) enum StdFfn {
     Dense(DenseMlp),
     Moe(MoeFfn),
 }
 
-struct GqaAttn {
-    wq: GpuLinear,
-    wk: GpuLinear,
-    wv: GpuLinear,
-    wo: GpuLinear,
-    attn_gate: Option<GpuLinear>,
-    q_has_gate: bool,
-    rot_in: bool,
-    rot_o: bool,
+pub(super) struct GqaAttn {
+    pub(super) wq: GpuLinear,
+    pub(super) wk: GpuLinear,
+    pub(super) wv: GpuLinear,
+    pub(super) wo: GpuLinear,
+    pub(super) attn_gate: Option<GpuLinear>,
+    pub(super) q_has_gate: bool,
+    pub(super) rot_in: bool,
+    pub(super) rot_o: bool,
 }
 
-struct ShortConvBlock {
-    in_proj: GpuLinear,
-    conv_w: DevBuf,
-    out_proj: GpuLinear,
-    l_cache: usize,
-    rot_in: bool,
-    rot_o: bool,
+pub(super) struct ShortConvBlock {
+    pub(super) in_proj: GpuLinear,
+    pub(super) conv_w: DevBuf,
+    pub(super) out_proj: GpuLinear,
+    pub(super) l_cache: usize,
+    pub(super) rot_in: bool,
+    pub(super) rot_o: bool,
 }
 
-enum StdAttn {
+pub(super) enum StdAttn {
     Gqa(GqaAttn),
     Mla(MlaAttn),
     ShortConv(ShortConvBlock),
     Gdn(GdnAttn),
 }
 
-struct StdLayer {
-    attn_norm: DevBuf,
-    attn: StdAttn,
-    q_norm: Option<DevBuf>,
-    k_norm: Option<DevBuf>,
-    post_attn_norm: Option<DevBuf>,
-    ffn_norm: DevBuf,
-    post_ffn_norm: Option<DevBuf>,
-    ffn: StdFfn,
+pub(super) struct StdLayer {
+    pub(super) attn_norm: DevBuf,
+    pub(super) attn: StdAttn,
+    pub(super) q_norm: Option<DevBuf>,
+    pub(super) k_norm: Option<DevBuf>,
+    pub(super) post_attn_norm: Option<DevBuf>,
+    pub(super) ffn_norm: DevBuf,
+    pub(super) post_ffn_norm: Option<DevBuf>,
+    pub(super) ffn: StdFfn,
 }
 
-struct StdKvLayer {
-    k: DevBuf,
-    v: DevBuf,
+pub(super) struct StdKvLayer {
+    pub(super) k: DevBuf,
+    pub(super) v: DevBuf,
 }
 
 pub struct StandardLlm {
     pub cfg: LlmConfig,
     pub max_ctx: usize,
     pub pos: usize,
-    tok_embd: DevBuf,
-    tok_embd_fmt: i32,
-    out_norm: DevBuf,
-    lm_head: Option<GpuLinear>,
-    hadamard: Option<HadamardCtx>,
-    hc: Option<HcState>,
-    inv_embd: bool,
-    rot_lm_head: bool,
-    layers: Vec<StdLayer>,
-    kv: Vec<StdKvLayer>,
-    conv_states: Vec<Option<DevBuf>>,
-    gdn_ssm_states: Vec<Option<DevBuf>>,
-    cur: DevBuf,
-    norm_buf: DevBuf,
-    rot_buf: DevBuf,
-    q_buf: DevBuf,
-    q_full_buf: DevBuf,
-    k_buf: DevBuf,
-    v_buf: DevBuf,
-    bcx_buf: DevBuf,
-    gdn_qkv_conv_buf: DevBuf,
-    gdn_z_buf: DevBuf,
-    gdn_alpha_buf: DevBuf,
-    gdn_beta_buf: DevBuf,
-    head_gate_buf: DevBuf,
-    attn_out: DevBuf,
-    proj_out: DevBuf,
-    moe_accum: DevBuf,
-    router_logits: DevBuf,
-    gate_buf: DevBuf,
-    up_buf: DevBuf,
-    act_buf: DevBuf,
-    xq_buf: DevBuf,
-    logits_buf: DevBuf,
-    d_toks: DevBuf,
-    d_pos: DevBuf,
-    d_kv_pos: DevBuf,
-    d_mask: DevBuf,
-    d_arg: DevBuf,
-    max_batch: usize,
-    stream: HipStream,
+    pub(super) layer_offset: usize,
+    pub(super) has_lm_head: bool,
+    pub(super) ar_host_buf: Vec<f32>,
+    pub(super) tok_embd: DevBuf,
+    pub(super) tok_embd_fmt: i32,
+    pub(super) out_norm: DevBuf,
+    pub(super) lm_head: Option<GpuLinear>,
+    pub(super) hadamard: Option<HadamardCtx>,
+    pub(super) hc: Option<HcState>,
+    pub(super) inv_embd: bool,
+    pub(super) rot_lm_head: bool,
+    pub(super) layers: Vec<StdLayer>,
+    pub(super) kv: Vec<StdKvLayer>,
+    pub(super) conv_states: Vec<Option<DevBuf>>,
+    pub(super) gdn_ssm_states: Vec<Option<DevBuf>>,
+    pub(super) cur: DevBuf,
+    pub(super) norm_buf: DevBuf,
+    pub(super) rot_buf: DevBuf,
+    pub(super) q_buf: DevBuf,
+    pub(super) q_full_buf: DevBuf,
+    pub(super) k_buf: DevBuf,
+    pub(super) v_buf: DevBuf,
+    pub(super) bcx_buf: DevBuf,
+    pub(super) gdn_qkv_conv_buf: DevBuf,
+    pub(super) gdn_z_buf: DevBuf,
+    pub(super) gdn_alpha_buf: DevBuf,
+    pub(super) gdn_beta_buf: DevBuf,
+    pub(super) head_gate_buf: DevBuf,
+    pub(super) attn_out: DevBuf,
+    pub(super) proj_out: DevBuf,
+    pub(super) moe_accum: DevBuf,
+    pub(super) router_logits: DevBuf,
+    pub(super) gate_buf: DevBuf,
+    pub(super) up_buf: DevBuf,
+    pub(super) act_buf: DevBuf,
+    pub(super) xq_buf: DevBuf,
+    pub(super) logits_buf: DevBuf,
+    pub(super) d_toks: DevBuf,
+    pub(super) d_pos: DevBuf,
+    pub(super) d_kv_pos: DevBuf,
+    pub(super) d_mask: DevBuf,
+    pub(super) d_arg: DevBuf,
+    pub(super) max_batch: usize,
+    pub(super) stream: HipStream,
     #[cfg(target_os = "macos")]
-    ane_prewarmed: bool,
+    pub(super) ane_prewarmed: bool,
 }
 
 unsafe impl Send for StandardLlm {}
@@ -669,6 +672,9 @@ impl StandardLlm {
             cfg,
             max_ctx,
             pos: 0,
+            layer_offset: 0,
+            has_lm_head: load_lm_head,
+            ar_host_buf: Vec::new(),
             tok_embd,
             tok_embd_fmt,
             out_norm,
@@ -694,7 +700,7 @@ impl StandardLlm {
         for (li, st) in self.conv_states.iter_mut().enumerate() {
             match (st.as_mut(), &self.layers[li].attn) {
                 (Some(buf), StdAttn::ShortConv(sc)) => {
-                    let n = (self.cfg.n_embd * sc.l_cache.saturating_sub(1).max(1)) as i32;
+                    let n = (sc.out_proj.n_in * sc.l_cache.saturating_sub(1).max(1)) as i32;
                     unsafe { ops::rad_zero_f32(s, buf.ptr as *mut f32, n) };
                 }
                 (Some(buf), StdAttn::Gdn(gdn)) => {
@@ -909,15 +915,26 @@ impl StandardLlm {
         pos_ids: &[i32],
         kv_pos0: usize,
         attn_mask: Option<&[i32]>,
-        mut capture_layers: Option<&mut Vec<(usize, Vec<f32>)>>,
+        capture_layers: Option<&mut Vec<(usize, Vec<f32>)>>,
     ) -> Result<()> {
-        let b = tokens.len();
+        self.forward_chunk_ext(Some(tokens), None, pos_ids, kv_pos0, attn_mask, capture_layers, None)
+    }
+
+    pub(super) fn forward_chunk_ext(
+        &mut self,
+        tokens: Option<&[i32]>,
+        hidden_in: Option<&[f32]>,
+        pos_ids: &[i32],
+        kv_pos0: usize,
+        attn_mask: Option<&[i32]>,
+        mut capture_layers: Option<&mut Vec<(usize, Vec<f32>)>>,
+        mut allreduce: Option<&mut dyn FnMut(&mut [f32], u32) -> Result<()>>,
+    ) -> Result<()> {
+        let b = pos_ids.len();
         if b == 0 || b > self.max_batch {
             anyhow::bail!("invalid chunk size {b} (max {})", self.max_batch);
         }
         let s = self.stream;
-        let tok_bytes = unsafe { std::slice::from_raw_parts(tokens.as_ptr() as *const u8, b * 4) };
-        dev_copy_from(&mut self.d_toks, tok_bytes, Some(s))?;
         let pos_bytes = unsafe { std::slice::from_raw_parts(pos_ids.as_ptr() as *const u8, b * 4) };
         dev_copy_from(&mut self.d_pos, pos_bytes, Some(s))?;
         let kv_pos: Vec<i32> = (0..b).map(|i| (kv_pos0 + i) as i32).collect();
@@ -932,37 +949,38 @@ impl StandardLlm {
         };
 
         let n_embd = self.cfg.n_embd as i32;
-        unsafe {
-            let rc = ops_ext::rad_llm_embed_lookup(
-                s,
-                self.tok_embd.ptr as *const u8,
-                self.d_toks.ptr as *const i32,
-                self.cur.ptr as *mut f32,
-                n_embd,
-                b as i32,
-                self.tok_embd_fmt,
-                self.cfg.embd_scale,
-            );
-            if rc != 0 {
-                anyhow::bail!("rad_llm_embed_lookup failed rc={rc}");
-            }
-            if self.inv_embd {
-                if let Some(ref h) = self.hadamard {
-                    ops_ext::rad_llm_fwht(
-                        s,
-                        self.cur.ptr as *const f32,
-                        h.signs_ptr(self.cfg.n_embd),
-                        self.cur.ptr as *mut f32,
-                        n_embd,
-                        b as i32,
-                        h.block_size as i32,
-                        1,
-                        0,
-                        0,
-                        0,
-                    );
+        if let Some(toks) = tokens {
+            let tok_bytes = unsafe { std::slice::from_raw_parts(toks.as_ptr() as *const u8, b * 4) };
+            dev_copy_from(&mut self.d_toks, tok_bytes, Some(s))?;
+            unsafe {
+                let rc = ops_ext::rad_llm_embed_lookup(
+                    s,
+                    self.tok_embd.ptr as *const u8,
+                    self.d_toks.ptr as *const i32,
+                    self.cur.ptr as *mut f32,
+                    n_embd,
+                    b as i32,
+                    self.tok_embd_fmt,
+                    self.cfg.embd_scale,
+                );
+                if rc != 0 {
+                    anyhow::bail!("rad_llm_embed_lookup failed rc={rc}");
+                }
+                if self.inv_embd {
+                    if let Some(ref h) = self.hadamard {
+                        ops_ext::rad_llm_fwht(s, self.cur.ptr as *const f32, h.signs_ptr(self.cfg.n_embd), self.cur.ptr as *mut f32, n_embd, b as i32, h.block_size as i32, 1, 0, 0, 0);
+                    }
                 }
             }
+        } else if let Some(hin) = hidden_in {
+            let need = b * self.cfg.n_embd;
+            if hin.len() < need {
+                anyhow::bail!("hidden_in len {} < expected {}", hin.len(), need);
+            }
+            let raw = unsafe { std::slice::from_raw_parts(hin.as_ptr() as *const u8, need * 4) };
+            dev_copy_from(&mut self.cur, raw, Some(s))?;
+        } else {
+            anyhow::bail!("forward_chunk_ext requires tokens or hidden_in");
         }
 
         if let Some(ref mut cap) = capture_layers {
@@ -1034,10 +1052,11 @@ impl StandardLlm {
         let mut pending_post_ffn: *const f32 = std::ptr::null();
 
         for li in 0..self.layers.len() {
+            let global_li = self.layer_offset + li;
             let kv_idx = if self.kv.len() == 1 { 0 } else { li };
-            let is_swa = self.cfg.layer_is_swa.get(li).copied().unwrap_or(false);
+            let is_swa = self.cfg.layer_is_swa.get(global_li).copied().unwrap_or(false);
             let layer_swa = if is_swa { self.cfg.swa_window as i32 } else { 0 };
-            let no_rope = self.cfg.layer_no_rope.get(li).copied().unwrap_or(false);
+            let no_rope = self.cfg.layer_no_rope.get(global_li).copied().unwrap_or(false);
             let layer_rope_dim = if no_rope {
                 0
             } else if !is_swa && self.cfg.rope_full_head_split {
@@ -1111,10 +1130,11 @@ impl StandardLlm {
                             .as_ref()
                             .ok_or_else(|| anyhow::anyhow!("missing conv state for layer {li}"))?
                             .ptr as *mut f32;
+                        let sc_dim = sc.out_proj.n_in as i32;
                         let sc_q8 = if b == 1
                             && !sc.rot_o
                             && matches!(sc.out_proj.fmt, LinearFormat::Q4_0 | LinearFormat::Q8_0)
-                            && (n_embd & 31) == 0
+                            && (sc_dim & 31) == 0
                         {
                             1
                         } else {
@@ -1128,7 +1148,7 @@ impl StandardLlm {
                                 st_ptr,
                                 self.attn_out.ptr as *mut f32,
                                 self.xq_buf.ptr,
-                                n_embd,
+                                sc_dim,
                                 sc.l_cache as i32,
                                 b as i32,
                                 sc_q8,
@@ -1505,6 +1525,9 @@ impl StandardLlm {
                         mla_a.wo.matmul(s, self.attn_out.ptr as *const f32, self.xq_buf.ptr, self.proj_out.ptr as *mut f32, b)?;
                     }
                 }
+                if let Some(ref mut ar) = allreduce {
+                    Self::allreduce_proj_out(s, &mut self.proj_out, &mut self.ar_host_buf, b * self.cfg.n_embd, (global_li * 2) as u32, *ar)?;
+                }
                 let pan_ptr = layer.post_attn_norm.as_ref().map(|d| d.ptr as *const f32).unwrap_or(std::ptr::null());
                 let ffn_needs_q8 = match &layer.ffn {
                     StdFfn::Dense(mlp) => matches!(mlp.w_gate.fmt, LinearFormat::Q4_0 | LinearFormat::Q8_0),
@@ -1754,6 +1777,9 @@ impl StandardLlm {
                 }
             }
 
+            if let Some(ref mut ar) = allreduce {
+                Self::allreduce_proj_out(s, &mut self.proj_out, &mut self.ar_host_buf, b * self.cfg.n_embd, (global_li * 2 + 1) as u32, *ar)?;
+            }
             if allow_defer && li + 1 < self.layers.len() {
                 has_pending_res = true;
                 pending_post_ffn = self.layers[li]
@@ -1801,7 +1827,7 @@ impl StandardLlm {
         Ok(())
     }
 
-    fn compute_last_logits_and_argmax(&mut self, last_idx: usize) -> Result<i32> {
+    pub(super) fn compute_last_logits_and_argmax(&mut self, last_idx: usize) -> Result<i32> {
         let s = self.stream;
         let n_embd = self.cfg.n_embd as i32;
         let last_ptr = unsafe { (self.cur.ptr as *const f32).add(last_idx * self.cfg.n_embd) };

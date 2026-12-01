@@ -197,11 +197,29 @@ Running **DeepSeek-V4.1-Flash-1017 EXL3** (40 layers, 384 experts, 2/3/4/5/6-bit
 
 ---
 
-## Optional Multi-Device HAT-TP Cluster Networking (`rad-cluster`, OFF by default)
+## Optional Multi-Device HAT-TP / HAT-PP Cluster Networking (`rad-cluster`, OFF by default)
 
-Verified live across heterogeneous cross-vendor hardware (zero-config UDP multicast/broadcast discovery + bandwidth-proportional asymmetric sharding + `3.76x` Q8-Delta / FP16 AllReduce):
+Verified live end-to-end across homogeneous 200 GbE RoCEv2 RDMA and heterogeneous cross-vendor (Apple Metal 4 + AMD ROCm RDNA 4 + NVIDIA Blackwell CUDA) fleets with zero-config UDP auto-discovery, native `libibverbs` one-sided RDMA (`IBV_WR_RDMA_WRITE_WITH_IMM`), bandwidth-proportional asymmetric sharding, overlapped microbatch HAT-PP prefill, hot-shard worker caching (`0.1 ms` warm reload), and lossless `fp32` / `fp16` / `3.55x` FP32-scale `q8-delta` wire codecs:
 
-| Topology | Discovered Fleet | Aggregate BW | HAT-TP Shard Split | Measured AllReduce (`dim=4096`) |
-| --- | --- | ---: | --- | ---: |
-| **Wired Ethernet (2-Vendor)** | AMD R9700 (`640 GB/s`) + NVIDIA DGX Spark (`273 GB/s`) | **`913 GB/s`** | **`70.1%`** (`6 KV / 8,608 FF`) / **`29.9%`** (`2 KV / 3,680 FF`) | **`437.6 us`** FP16 / **`479.3 us`** Q8-Delta (`3.76x` wire) vs `545.3 us` FP32 |
-| **3-Vendor LAN Auto-Discovery** | AMD R9700 (`640`) + Apple M5 Max (`614`) + DGX Spark (`273`) | **`1,527 GB/s`** | **`41.9%`** / **`40.2%`** / **`17.9%`** | Auto-switches to Adaptive Pipeline over `3.5 ms` Wi-Fi (`3.76x` Q8-Delta) |
+### Collective Latency (`dim=4096`, `60 layers`)
+
+| Topology & Transport | Fleet | Aggregate BW | RTT | FP32 AllReduce | FP16 AllReduce | Q8-Delta AllReduce |
+| --- | --- | ---: | ---: | ---: | ---: | ---: |
+| **2x DGX Spark (200 GbE RoCEv2 RDMA)** | 2x NVIDIA GB10 (`273 GB/s` each) | **`546 GB/s`** | **`1.90 us`** | **`5.76 us`** (`45.5 Gbps`) | **`15.06 us`** | **`18.84 us`** (`3.55x` wire) |
+| **2x DGX Spark (200 GbE Kernel TCP)** | 2x NVIDIA GB10 (`273 GB/s` each) | `546 GB/s` | `140.0 us` | `411.7 us` | `749.6 us` | `997.6 us` |
+| **Wired 1GbE (2-Vendor)** | AMD R9700 (`640`) + DGX Spark (`273`) | **`913 GB/s`** | `~210 us` | `545.3 us` | **`437.6 us`** | `479.3 us` |
+| **Cross-OS LAN Auto-Discovery** | Apple M5 Max (`614`) + AMD R9700 (`640`) | **`1,254 GB/s`** | `3.38 ms` | `6,380 us` | `5,601 us` | **`4,283 us`** |
+
+### Live End-to-End Multi-Device Generation Benchmarks
+
+| Cluster & Model | Mode / Transport / Codec | Shard Split | Prompt / TTFT | Live Decode | Comm Overhead / Parity |
+| --- | --- | --- | ---: | ---: | --- |
+| **1x DGX Spark (`Qwen3-VL-4B-Q4_K_M`)** | Single-Node Baseline | `100%` | `33 tok`: `426.7 ms` / `545 tok`: `324.2 ms` | `61.3` / `65.1 tok/s` | Baseline |
+| **2x DGX Spark (`Qwen3-VL-4B-Q4_K_M`)** | **HAT-TP (RoCEv2 RDMA, `fp32`)** | `50% / 50%` | `33 tok`: **`306.4 ms`** (**-28.2%**) | **`84.0-94.9 tok/s`** (**+45.8%**) | **`0.69-1.13 ms/tok`** (`9.8 us/call`), 100% exact |
+| **2x DGX Spark (`Qwen3-VL-4B-Q4_K_M`)** | **HAT-PP Microbatch (RDMA, `fp16`)** | `18 / 18` layers | `545 tok`: **`293.4 ms`** (**`1,857.2 tok/s`**) | `62.4 tok/s` | Beats 1x Spark prefill via overlapped microbatches |
+| **1x DGX Spark (`LFM3-1.7B-QAD-Q4_0`)** | Single-Node Baseline | `100%` | `31 tok`: `370.1 ms` | `147.5 tok/s` | Baseline |
+| **2x DGX Spark (`LFM3-1.7B-QAD-Q4_0`)** | **HAT-TP (RoCEv2 RDMA, `fp32`)** | `50% / 50%` | `31 tok`: **`303.7 ms`** (**-17.9%**) | **`169.2 tok/s`** (**+14.7%**) | **`0.90 ms/tok`** (`19.1 us/call`), **4.37x vs TCP** |
+| **2x DGX Spark (`Qwen3.8-27B-Q4_K_M`, 16 GB)** | **HAT-PP (RDMA, `fp16`, 64-layer GDN)** | `33 / 32` layers | Load **`6.93 s`** (vs `13.17 s` 1x) | **`12.1 tok/s`** (vs `11.6` 1x) | **1.90x faster cold load**, coherent 64-layer GDN |
+| **M5 Max (Metal) + R9700 (ROCm) (`LFM3-1.7B`)** | **Auto-Discovered HAT-PP (`fp16`)** | `49.0% / 51.0%` | `27 tok`: **`49.2 ms`** (`549 tok/s`) | **`94.0 tok/s`** | Zero-config UDP discovery, 100% char-exact parity |
+| **M5 Max (Metal) + R9700 (ROCm) (`Qwen3-4B`)** | **Auto-Discovered HAT-PP Microbatch (`q8`)** | `18 / 18` layers | `545 tok`: **`181.3 ms`** (**`3,005.4 tok/s`**) | **`85.0 tok/s`** | `0.2 ms` warm worker reload, coherent output |
+| **3-Vendor: M5 Max + R9700 + Spark1 (`LFM3-1.7B`)** | **Asymmetric HAT-PP (`fp16`) & HAT-TP (`q8`)** | **`40.2% / 41.9% / 17.9%`** | `27 tok`: `347.5 ms` (PP) | **`57.6 tok/s`** (PP) / `3.3 tok/s` (TP) | Live Apple Metal + AMD ROCm + NVIDIA CUDA together |

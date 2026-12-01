@@ -39,8 +39,9 @@ bash kernels/metal/build.sh && cargo build --release
 ./target/release/rad serve --image-model /path/to/flux3-klein --port 6733
 ./target/release/rad video "A drone flight over snow-capped Alps at dawn" --video-model /path/to/minimax-h3-turbo --turbo --steps 4 -o out.mp4
 
-# Optional multi-device HAT-TP cluster auto-discovery & benchmark (OFF by default)
+# Optional multi-device HAT-TP / HAT-PP cluster networking (OFF by default; auto-RDMA on 200GbE)
 ./target/release/rad cluster serve --cluster-port 6735
+./target/release/rad cluster run "Explain RDMA tensor parallelism" -m /path/to/model.gguf --cluster-mode auto
 ./target/release/rad cluster bench
 
 # Interactive CLI / TUI chat client

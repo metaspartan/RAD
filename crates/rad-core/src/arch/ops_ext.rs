@@ -235,6 +235,7 @@ extern "C" {
         d_conv: i32,
         b: i32,
     ) -> i32;
+    pub fn rad_cache_clear() -> i32;
     pub fn rad_llm_gdn_recur_norm_gate(
         s: HipStream,
         qkv_conv: *const f32,

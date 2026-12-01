@@ -221,7 +221,7 @@ pub(crate) async fn cluster_status_endpoint(State(st): State<Arc<AppState>>) -> 
     }))
 }
 
-pub(crate) fn run_cluster_cli(opts: &CliOpts) -> anyhow::Result<()> {
+pub(crate) fn run_cluster_cli(opts: &CliOpts, tok_path: &str) -> anyhow::Result<()> {
     let sub = opts.prompt.as_deref().unwrap_or("bench");
     let joins: Vec<String> = opts
         .cluster_join
@@ -229,7 +229,9 @@ pub(crate) fn run_cluster_cli(opts: &CliOpts) -> anyhow::Result<()> {
         .map(|s| s.trim().to_string())
         .filter(|s| !s.is_empty())
         .collect();
-    let rt = ClusterRuntime::start(opts.cluster_port, DEFAULT_DISCOVERY_PORT, opts.port, &joins)?;
+    let default_model = if opts.model_explicit { Some(opts.model.clone()) } else { None };
+    let handler = Arc::new(crate::cluster_run::GpuClusterWorker::new(default_model));
+    let rt = ClusterRuntime::start_with_handler(opts.cluster_port, DEFAULT_DISCOVERY_PORT, opts.port, &joins, handler)?;
     eprintln!(
         "rad cluster node={} chip=\"{}\" backend={} bw={:.1} GB/s link={} rpc_port={}",
         rt.local.node_id,
@@ -241,7 +243,7 @@ pub(crate) fn run_cluster_cli(opts: &CliOpts) -> anyhow::Result<()> {
     );
     match sub {
         "serve" | "worker" | "join" => {
-            eprintln!("rad cluster worker listening on 0.0.0.0:{} (auto-discovery UDP:{}, Ctrl-C to stop)", rt.local.rpc_port, DEFAULT_DISCOVERY_PORT);
+            eprintln!("rad cluster worker listening on 0.0.0.0:{} (auto-discovery UDP:{}, GPU HAT-TP/HAT-PP ready, Ctrl-C to stop)", rt.local.rpc_port, DEFAULT_DISCOVERY_PORT);
             loop {
                 std::thread::sleep(std::time::Duration::from_secs(5));
                 let ps = rt.snapshot_peers();
@@ -250,6 +252,7 @@ pub(crate) fn run_cluster_cli(opts: &CliOpts) -> anyhow::Result<()> {
                 }
             }
         }
+        "run" => crate::cluster_run::run_cluster_e2e(opts, &rt, tok_path),
         _ => {
             let discovered = if joins.is_empty() {
                 rt.wait_for_discovery(2500)

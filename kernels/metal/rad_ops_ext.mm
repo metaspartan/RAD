@@ -788,13 +788,22 @@ int rad_llm_gu_act_q8_b1(hipStream_t s, const uint8_t* w_gate, const uint8_t* w_
     return 0;
 }
 
+extern int rad_gemm_q4_0_sudot4(hipStream_t s, const uint8_t* W, const void* Xq, float* Y, int n, int k, int B);
+
 int rad_llm_qkv_b1(hipStream_t s, const uint8_t* wq, const uint8_t* wk, const uint8_t* wv, const void* xq, float* q_out, float* k_out, float* v_out, int n_q, int n_kv, int k_dim) {
+    bool tp_q = rad_mtl_has_nax() && rad_mtl_is_tp_q4(wq);
+    bool tp_k = rad_mtl_has_nax() && rad_mtl_is_tp_q4(wk);
+    bool tp_v = rad_mtl_has_nax() && rad_mtl_is_tp_q4(wv);
+    if (tp_q != tp_k || tp_q != tp_v) {
+        rad_gemm_q4_0_sudot4(s, wq, xq, q_out, n_q, k_dim, 1);
+        rad_gemm_q4_0_sudot4(s, wk, xq, k_out, n_kv, k_dim, 1);
+        rad_gemm_q4_0_sudot4(s, wv, xq, v_out, n_kv, k_dim, 1);
+        return 0;
+    }
     const void* bufs[7] = {wq, wk, wv, xq, q_out, k_out, v_out};
     RadLlmQkvB1ParamsExt p{n_q, n_kv, k_dim};
     uint32_t total_tiles = cdiv(n_q, 32) + 2u * cdiv(n_kv, 32);
-    const char* kname = (rad_mtl_has_nax() && rad_mtl_is_tp_q4(wq) && rad_mtl_is_tp_q4(wk) && rad_mtl_is_tp_q4(wv))
-        ? "mtl_nax_qkv_q4_tp_b1"
-        : "mtl_rad_llm_qkv_q4_b1";
+    const char* kname = tp_q ? "mtl_nax_qkv_q4_tp_b1" : "mtl_rad_llm_qkv_q4_b1";
     rad_mtl_dispatch(s, kname, total_tiles, 1, 1, 128, 1, 1, bufs, 7, &p, sizeof(p));
     return 0;
 }
@@ -1468,6 +1477,30 @@ int rad_llm_gemv_f16_pair_b1(hipStream_t s, const float* wa, const float* wb, co
     const void* bufs[5] = {wha, whb, x, ya, yb};
     RadLlmF16PairParamsExt p{n_a, n_b, k};
     rad_mtl_dispatch(s, "mtl_gemv_f16_pair_b1", (uint32_t)(n_a + n_b), 1, 1, 128, 1, 1, bufs, 5, &p, sizeof(p));
+    return 0;
+}
+
+extern void rad_bridge_cache_clear();
+
+int rad_cache_clear() {
+    rad_bridge_cache_clear();
+    for (auto& kv : g_vae_wf16_cache) if (kv.second) hipFree(kv.second);
+    g_vae_wf16_cache.clear();
+    for (auto& kv : g_vae_wi8_cache) { if (kv.second.wi8) hipFree(kv.second.wi8); if (kv.second.sw) hipFree(kv.second.sw); }
+    g_vae_wi8_cache.clear();
+    for (auto& kv : g_q8_to_i8_cache) { if (kv.second.wi8) hipFree(kv.second.wi8); if (kv.second.sw) hipFree(kv.second.sw); }
+    g_q8_to_i8_cache.clear();
+    for (auto& kv : g_q2_soa) {
+        if (kv.second.wsoa) hipFree(kv.second.wsoa);
+        if (kv.second.wt4) hipFree(kv.second.wt4);
+        if (kv.second.wi8) hipFree(kv.second.wi8);
+        if (kv.second.di8) hipFree(kv.second.di8);
+        if (kv.second.sw) hipFree(kv.second.sw);
+    }
+    g_q2_soa.clear();
+    g_q2_wi8_cached_bytes = 0;
+    for (auto& kv : g_q8_to_soa_cache) if (kv.second) hipFree(kv.second);
+    g_q8_to_soa_cache.clear();
     return 0;
 }
 

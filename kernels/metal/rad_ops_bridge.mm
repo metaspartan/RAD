@@ -1978,5 +1978,16 @@ int rad_kv_conv_qkvr_store_ex(hipStream_t s, float* q, const float* k_raw, const
 int rad_attn_uni_ex(hipStream_t s, const float* q, const float* r, const float* sinks, const float* rel_bias, const void* kc, const void* vc, const uint16_t* ks, const uint16_t* vs, const float* gate, const int* d_pos0, const int* d_seq_ids, void* out_buf, int n_head, int n_head_kv, int dh, int d_rel, int rel_extent, int swa_window, int is_swa, int max_ctx, int b, int is_q8kv, int out_q8, int is_multi) {
     return dispatch_attn_uni(s, q, r, sinks, rel_bias, kc, vc, ks, vs, gate, d_pos0, d_seq_ids, out_buf, n_head, n_head_kv, dh, d_rel, rel_extent, swa_window, is_swa, max_ctx, b, is_q8kv, out_q8, is_multi);
 }
+void rad_bridge_cache_clear() {
+    hipStreamSynchronize(nullptr);
+    for (auto& kv : g_q4_to_i8_cache) { if (kv.second.wi8) hipFree(kv.second.wi8); if (kv.second.sw) hipFree(kv.second.sw); }
+    g_q4_to_i8_cache.clear(); g_q4_to_i8_bytes = 0; g_tp_q4.clear(); g_tp_nvfp4.clear();
+    for (auto& kv : g_f32_to_f16_cache) if (kv.second) hipFree(kv.second);
+    g_f32_to_f16_cache.clear();
+    for (auto& kv : g_bf16_to_f16_cache) if (kv.second) hipFree(kv.second);
+    g_bf16_to_f16_cache.clear();
+    for (auto& kv : g_q8_to_tp_cache) if (kv.second) hipFree(kv.second);
+    g_q8_to_tp_cache.clear();
+}
 
 }

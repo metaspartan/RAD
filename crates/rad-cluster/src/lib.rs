@@ -1,6 +1,7 @@
 pub mod comm;
 pub mod discovery;
 pub mod planner;
+pub mod rdma;
 
 use anyhow::Result;
 use serde::{Deserialize, Serialize};
@@ -8,12 +9,15 @@ use std::net::SocketAddr;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
-pub use comm::{PeerChannel, ReduceCodec};
+pub use comm::{
+    allreduce_group, ClusterRpcHandler, NoopHandler, PeerChannel, PpForwardResp, ReduceCodec,
+    ShardLoadReq, ShardLoadResp, TpForwardReq, WorkerLink,
+};
 pub use discovery::{
     detect_local_capability, spawn_discovery, LinkKind, NodeCapability, PeerInfo,
     DEFAULT_DISCOVERY_PORT, DEFAULT_RPC_PORT,
 };
-pub use planner::{build_hat_tp_plan, ClusterPlan, NodeShard, ParallelMode};
+pub use planner::{allocate_proportional, build_hat_tp_plan, ClusterPlan, NodeShard, ParallelMode};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ClusterBenchReport {
@@ -39,28 +43,63 @@ pub struct ClusterRuntime {
 
 impl ClusterRuntime {
     pub fn start(rpc_port: u16, disc_port: u16, http_port: u16, explicit_joins: &[String]) -> Result<Self> {
+        Self::start_with_handler(rpc_port, disc_port, http_port, explicit_joins, Arc::new(NoopHandler))
+    }
+
+    pub fn start_with_handler(
+        rpc_port: u16,
+        disc_port: u16,
+        http_port: u16,
+        explicit_joins: &[String],
+        handler: Arc<dyn ClusterRpcHandler>,
+    ) -> Result<Self> {
         let mut local = detect_local_capability(rpc_port, http_port);
         let stop = Arc::new(AtomicBool::new(false));
-        let actual_port = comm::spawn_rpc_server(rpc_port, local.clone(), Arc::clone(&stop))?;
+        let actual_port = comm::spawn_rpc_server_with_handler(rpc_port, local.clone(), handler, Arc::clone(&stop))?;
         local.rpc_port = actual_port;
         let peers: Arc<Mutex<Vec<PeerInfo>>> = Arc::new(Mutex::new(Vec::new()));
         let _ = spawn_discovery(local.clone(), disc_port, Arc::clone(&peers), Arc::clone(&stop));
 
         for join in explicit_joins {
-            if let Ok(addr) = join.parse::<SocketAddr>() {
-                if let Ok((ch, rtt_us)) = PeerChannel::connect(addr, &local) {
-                    let est_gbps = ch.cap.link.est_bandwidth_gbps().min(local.link.est_bandwidth_gbps());
-                    let mut g = peers.lock().unwrap();
-                    if !g.iter().any(|p| p.cap.node_id == ch.cap.node_id) {
-                        g.push(PeerInfo {
-                            cap: ch.cap,
-                            addr,
-                            rtt_us,
-                            link_gbps: est_gbps,
-                            last_seen_ms: discovery::now_ms(),
-                        });
+            let parsed = join.parse::<SocketAddr>().or_else(|_| {
+                std::net::ToSocketAddrs::to_socket_addrs(join.as_str())
+                    .ok()
+                    .and_then(|mut it| it.next())
+                    .ok_or_else(|| anyhow::anyhow!("invalid peer address '{join}'"))
+            });
+            match parsed {
+                Ok(addr) => {
+                    let mut last_err = None;
+                    for attempt in 0..3 {
+                        match PeerChannel::connect(addr, &local) {
+                            Ok((ch, rtt_us)) => {
+                                let est_gbps = ch.cap.link.est_bandwidth_gbps().min(local.link.est_bandwidth_gbps());
+                                let mut g = peers.lock().unwrap();
+                                if !g.iter().any(|p| p.cap.node_id == ch.cap.node_id || p.addr == addr) {
+                                    g.push(PeerInfo {
+                                        cap: ch.cap,
+                                        addr,
+                                        rtt_us,
+                                        link_gbps: est_gbps,
+                                        last_seen_ms: discovery::now_ms(),
+                                    });
+                                }
+                                last_err = None;
+                                break;
+                            }
+                            Err(e) => {
+                                last_err = Some(e);
+                                if attempt < 2 {
+                                    std::thread::sleep(Duration::from_millis(250));
+                                }
+                            }
+                        }
+                    }
+                    if let Some(e) = last_err {
+                        eprintln!("rad cluster warning: failed to join {addr}: {e:#}");
                     }
                 }
+                Err(e) => eprintln!("rad cluster warning: {e:#}"),
             }
         }
         Ok(Self { local, peers, stop })
@@ -74,12 +113,32 @@ impl ClusterRuntime {
         let deadline = Instant::now() + Duration::from_millis(wait_ms);
         while Instant::now() < deadline {
             if !self.peers.lock().unwrap().is_empty() {
-                std::thread::sleep(Duration::from_millis(200));
+                std::thread::sleep(Duration::from_millis(250));
                 break;
             }
             std::thread::sleep(Duration::from_millis(50));
         }
         self.snapshot_peers()
+    }
+
+    pub fn connect_all_peers(&self) -> (Vec<PeerInfo>, Vec<PeerChannel>) {
+        let mut peers = self.snapshot_peers();
+        let mut connected_peers = Vec::new();
+        let mut channels = Vec::new();
+        for mut p in peers.drain(..) {
+            match PeerChannel::connect(p.addr, &self.local) {
+                Ok((ch, rtt_us)) => {
+                    p.rtt_us = rtt_us;
+                    p.cap = ch.cap.clone();
+                    connected_peers.push(p);
+                    channels.push(ch);
+                }
+                Err(e) => {
+                    eprintln!("rad cluster warning: skipping unreachable peer {}: {e:#}", p.addr);
+                }
+            }
+        }
+        (connected_peers, channels)
     }
 
     pub fn benchmark_collectives(
@@ -88,30 +147,33 @@ impl ClusterRuntime {
         layers: usize,
         model_gb: f64,
     ) -> Result<ClusterBenchReport> {
-        let mut peers = self.snapshot_peers();
-        let mut channels = Vec::new();
-        for p in &mut peers {
-            if let Ok((ch, rtt_us)) = PeerChannel::connect(p.addr, &self.local) {
-                p.rtt_us = rtt_us;
-                channels.push(ch);
-            }
-        }
-        let iters = (layers * 2).max(16);
+        let (mut peers, mut channels) = self.connect_all_peers();
+        let iters = (layers * 2).max(24);
         let bench_codec = |chans: &mut [PeerChannel], codec: ReduceCodec| -> Result<(f64, usize)> {
             if chans.is_empty() {
                 return Ok((0.0, 0));
             }
-            let wire = match codec {
-                ReduceCodec::F32 => comm::encode_f32_vec(&vec![0.5f32; dim]).len(),
-                ReduceCodec::F16 => comm::encode_f16_vec(&vec![0.5f32; dim]).len(),
-                ReduceCodec::Q8Block32 => comm::encode_q8_block32(&vec![0.5f32; dim]).len(),
-            };
-            let run_round = |chans: &mut [PeerChannel], tag: u32| -> Result<()> {
-                let mut partials: Vec<Vec<f32>> = vec![vec![0.5f32; dim]; chans.len()];
+            if chans.len() == 1 && chans[0].has_rdma() {
+                if let Ok(res) = chans[0].bench_rdma_allreduce(dim, iters, codec) {
+                    return Ok(res);
+                }
+            }
+            let wire = comm::codec_wire_len(codec, dim);
+            let mut buf = vec![0.5f32; dim];
+            let mut partials: Vec<Vec<f32>> = vec![vec![0.5f32; dim]; chans.len()];
+            let run_round = |chans: &mut [PeerChannel],
+                             buf: &mut [f32],
+                             partials: &mut [Vec<f32>],
+                             tag: u32|
+             -> Result<()> {
+                if chans.len() == 1 {
+                    chans[0].allreduce_sum(buf, tag, codec)?;
+                    return Ok(());
+                }
                 std::thread::scope(|s| -> Result<()> {
                     let mut handles = Vec::with_capacity(chans.len());
-                    for (c, buf) in chans.iter_mut().zip(partials.iter_mut()) {
-                        handles.push(s.spawn(move || c.allreduce_sum(buf, tag, codec)));
+                    for (c, b) in chans.iter_mut().zip(partials.iter_mut()) {
+                        handles.push(s.spawn(move || c.allreduce_sum(b, tag, codec)));
                     }
                     for h in handles {
                         h.join().map_err(|_| anyhow::anyhow!("allreduce worker panicked"))??;
@@ -119,12 +181,12 @@ impl ClusterRuntime {
                     Ok(())
                 })
             };
-            for i in 0..4u32 {
-                run_round(chans, i)?;
+            for i in 0..8u32 {
+                run_round(chans, &mut buf, &mut partials, i)?;
             }
             let t0 = Instant::now();
             for i in 0..iters as u32 {
-                run_round(chans, i)?;
+                run_round(chans, &mut buf, &mut partials, i)?;
             }
             Ok(((t0.elapsed().as_secs_f64() * 1e6) / (iters as f64), wire))
         };
@@ -213,6 +275,8 @@ mod tests {
         assert!(plan.shards[0].kv_head_count > plan.shards[1].kv_head_count);
         assert_eq!(plan.shards[0].kv_head_count + plan.shards[1].kv_head_count, 8);
         assert_eq!(plan.shards[0].ff_col_count + plan.shards[1].ff_col_count, 12288);
+        assert_eq!(plan.shards[0].layer_start, 0);
+        assert_eq!(plan.shards[1].layer_end, 60);
         assert!(plan.speedup_vs_uniform_tp > 1.3);
 
         let src: Vec<f32> = (0..4096).map(|i| ((i as f32 * 0.037).sin()) * 3.5).collect();
@@ -243,5 +307,14 @@ mod tests {
         assert!(bytes < 2048 * 2);
         assert!((v[0] - 1.25).abs() < 0.03);
         stop.store(true, Ordering::Relaxed);
+    }
+
+    #[test]
+    fn proportional_edge_cases() {
+        let a = allocate_proportional(2, &[614.0, 273.0, 273.0], 1);
+        assert_eq!(a.iter().sum::<usize>(), 2);
+        let b = allocate_proportional(8192, &[640.0, 614.0, 273.0], 64);
+        assert_eq!(b.iter().sum::<usize>(), 8192);
+        assert!(b.iter().all(|&x| x % 64 == 0 && x > 0));
     }
 }

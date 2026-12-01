@@ -7,6 +7,7 @@ pub const DEFAULT_DISCOVERY_PORT: u16 = 6734;
 pub const DEFAULT_RPC_PORT: u16 = 6735;
 pub const MULTICAST_ADDR: Ipv4Addr = Ipv4Addr::new(239, 255, 77, 33);
 const BEACON_MAGIC: &[u8; 4] = b"RADC";
+const PEER_TTL_MS: u64 = 15_000;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 pub enum LinkKind {
@@ -84,7 +85,10 @@ pub fn detect_local_capability(rpc_port: u16, http_port: u16) -> NodeCapability 
     let pid = std::process::id();
     let node_id = format!("{hostname}-{pid}-{rpc_port}");
     let (backend, chip, vram_bytes, mem_bw_gbps) = probe_hardware_profile();
-    let rdma_available = std::path::Path::new("/sys/class/infiniband").exists();
+    let rdma_available = std::path::Path::new("/sys/class/infiniband")
+        .read_dir()
+        .map(|mut d| d.next().is_some())
+        .unwrap_or(false);
     let link = detect_best_link(rdma_available);
     NodeCapability {
         node_id,
@@ -101,9 +105,6 @@ pub fn detect_local_capability(rpc_port: u16, http_port: u16) -> NodeCapability 
 }
 
 fn detect_best_link(rdma: bool) -> LinkKind {
-    if rdma {
-        return LinkKind::Rdma;
-    }
     if let Ok(v) = std::env::var("RAD_CLUSTER_LINK") {
         return match v.to_ascii_lowercase().as_str() {
             "rdma" => LinkKind::Rdma,
@@ -113,16 +114,83 @@ fn detect_best_link(rdma: bool) -> LinkKind {
             _ => LinkKind::Ethernet1G,
         };
     }
+    if rdma {
+        return LinkKind::Rdma;
+    }
     #[cfg(target_os = "macos")]
     {
-        if let Ok(out) = std::process::Command::new("ifconfig").arg("-l").output() {
+        if let Ok(out) = std::process::Command::new("ifconfig").arg("bridge0").output() {
             let s = String::from_utf8_lossy(&out.stdout);
-            if s.contains("bridge0") {
+            if s.contains("inet ") && s.contains("status: active") {
                 return LinkKind::Thunderbolt4;
             }
         }
+        if let Ok(out) = std::process::Command::new("ifconfig").output() {
+            let s = String::from_utf8_lossy(&out.stdout);
+            if s.contains("10Gbase") || s.contains("10000base") {
+                return LinkKind::Ethernet10G;
+            }
+        }
+        return LinkKind::Ethernet1G;
     }
-    LinkKind::Ethernet10G
+    #[cfg(target_os = "linux")]
+    {
+        let mut best_mbps: i64 = 0;
+        if let Ok(entries) = std::fs::read_dir("/sys/class/net") {
+            for ent in entries.flatten() {
+                let name = ent.file_name().to_string_lossy().into_owned();
+                if name == "lo"
+                    || name.starts_with("docker")
+                    || name.starts_with("br-")
+                    || name.starts_with("veth")
+                    || name.starts_with("virbr")
+                    || name.starts_with("tailscale")
+                {
+                    continue;
+                }
+                let oper = std::fs::read_to_string(ent.path().join("operstate")).unwrap_or_default();
+                if oper.trim() != "up" {
+                    continue;
+                }
+                if let Ok(sp) = std::fs::read_to_string(ent.path().join("speed")) {
+                    if let Ok(v) = sp.trim().parse::<i64>() {
+                        if v > best_mbps {
+                            best_mbps = v;
+                        }
+                    }
+                }
+            }
+        }
+        if best_mbps >= 100_000 {
+            return LinkKind::Rdma;
+        } else if best_mbps >= 40_000 {
+            return LinkKind::Thunderbolt5;
+        } else if best_mbps >= 20_000 {
+            return LinkKind::Thunderbolt4;
+        } else if best_mbps >= 10_000 {
+            return LinkKind::Ethernet10G;
+        }
+        return LinkKind::Ethernet1G;
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+    {
+        LinkKind::Ethernet1G
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn linux_mem_total_bytes() -> u64 {
+    if let Ok(s) = std::fs::read_to_string("/proc/meminfo") {
+        for line in s.lines() {
+            if let Some(rest) = line.strip_prefix("MemTotal:") {
+                let kb: u64 = rest.split_whitespace().next().and_then(|x| x.parse().ok()).unwrap_or(0);
+                if kb > 0 {
+                    return kb * 1024;
+                }
+            }
+        }
+    }
+    64 * 1024 * 1024 * 1024
 }
 
 fn probe_hardware_profile() -> (String, String, u64, f64) {
@@ -180,17 +248,23 @@ fn probe_hardware_profile() -> (String, String, u64, f64) {
                 if let Some(line) = s.lines().next() {
                     let parts: Vec<&str> = line.split(',').map(|x| x.trim()).collect();
                     let name = parts.first().copied().unwrap_or("NVIDIA GPU").to_string();
-                    let vram_mb = parts.get(1).and_then(|x| x.parse::<u64>().ok()).unwrap_or(128 * 1024);
+                    let vram_bytes = parts
+                        .get(1)
+                        .and_then(|x| x.parse::<u64>().ok())
+                        .map(|mb| mb * 1024 * 1024)
+                        .unwrap_or_else(|| (linux_mem_total_bytes() * 3) / 4);
                     let bw = if name.contains("GB10") {
                         273.0
                     } else if name.contains("5090") {
+                        1792.0
+                    } else if name.contains("6000") && name.contains("PRO") {
                         1792.0
                     } else if name.contains("4090") {
                         1008.0
                     } else {
                         500.0
                     };
-                    return ("cuda".to_string(), name, vram_mb * 1024 * 1024, bw);
+                    return ("cuda".to_string(), name, vram_bytes, bw);
                 }
             }
         }
@@ -234,6 +308,18 @@ pub fn decode_beacon(pkt: &[u8]) -> Option<NodeCapability> {
     serde_json::from_slice(&pkt[4..]).ok()
 }
 
+fn detect_subnet_broadcast() -> Option<Ipv4Addr> {
+    let s = UdpSocket::bind("0.0.0.0:0").ok()?;
+    s.connect("192.168.1.1:80").or_else(|_| s.connect("10.0.0.1:80")).ok()?;
+    match s.local_addr().ok()?.ip() {
+        IpAddr::V4(v4) => {
+            let o = v4.octets();
+            Some(Ipv4Addr::new(o[0], o[1], o[2], 255))
+        }
+        _ => None,
+    }
+}
+
 pub fn spawn_discovery(
     local: NodeCapability,
     disc_port: u16,
@@ -248,6 +334,7 @@ pub fn spawn_discovery(
     let payload = encode_beacon(&local);
     let mcast_dst = SocketAddr::new(IpAddr::V4(MULTICAST_ADDR), disc_port);
     let bcast_dst = SocketAddr::new(IpAddr::V4(Ipv4Addr::BROADCAST), disc_port);
+    let subnet_dst = detect_subnet_broadcast().map(|ip| SocketAddr::new(IpAddr::V4(ip), disc_port));
     std::thread::spawn(move || {
         let mut buf = [0u8; 4096];
         let mut last_tx = Instant::now() - Duration::from_secs(10);
@@ -255,6 +342,13 @@ pub fn spawn_discovery(
             if last_tx.elapsed() >= Duration::from_millis(500) {
                 let _ = sock.send_to(&payload, mcast_dst);
                 let _ = sock.send_to(&payload, bcast_dst);
+                if let Some(sd) = subnet_dst {
+                    let _ = sock.send_to(&payload, sd);
+                }
+                let now = now_ms();
+                if let Ok(mut guard) = peers.lock() {
+                    guard.retain(|p| now.saturating_sub(p.last_seen_ms) <= PEER_TTL_MS);
+                }
                 last_tx = Instant::now();
             }
             if let Ok((n, from)) = sock.recv_from(&mut buf) {
@@ -264,7 +358,10 @@ pub fn spawn_discovery(
                     }
                     let peer_addr = SocketAddr::new(from.ip(), cap.rpc_port);
                     let mut guard = peers.lock().unwrap();
-                    if let Some(existing) = guard.iter_mut().find(|p| p.cap.node_id == cap.node_id) {
+                    if let Some(existing) = guard
+                        .iter_mut()
+                        .find(|p| p.cap.node_id == cap.node_id || p.addr == peer_addr)
+                    {
                         existing.cap = cap;
                         existing.addr = peer_addr;
                         existing.last_seen_ms = now_ms();

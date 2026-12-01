@@ -1,4 +1,5 @@
 mod bench;
+mod cluster_run;
 mod grammar;
 mod handlers;
 mod image_api;
@@ -46,6 +47,9 @@ pub(crate) struct CliOpts {
     pub(crate) cluster_enabled: bool,
     pub(crate) cluster_port: u16,
     pub(crate) cluster_join: String,
+    pub(crate) cluster_mode: String,
+    pub(crate) cluster_codec: String,
+    pub(crate) cluster_prompt: Option<String>,
     pub(crate) vae: Option<String>,
     pub(crate) text_encoder: Option<String>,
     pub(crate) te_tokenizer: Option<String>,
@@ -79,7 +83,7 @@ pub(crate) fn print_usage() {
     println!("  rad run <PROMPT> [OPTIONS]     Run one-shot local LLM generation");
     println!("  rad imagine <PROMPT> [OPTIONS] Generate an image with FLUX.3 Klein");
     println!("  rad video <PROMPT> [OPTIONS]   Generate a video with MiniMax H3 / H3 Turbo");
-    println!("  rad cluster [serve|bench]      Optional HAT-TP multi-device auto-discovery & benchmark");
+    println!("  rad cluster [serve|run|bench]  Optional HAT-TP/HAT-PP multi-device auto-discovery, live generation & benchmark");
     println!("  rad bench [OPTIONS]            Run built-in decode, prefill, and multi-user benchmarks");
     println!("  rad info [OPTIONS]             Print engine configuration and detected files");
     println!();
@@ -170,6 +174,9 @@ pub(crate) fn parse_cli() -> anyhow::Result<CliOpts> {
     let mut cluster_enabled = std::env::var("RAD_CLUSTER").map(|v| v == "1" || v.eq_ignore_ascii_case("true")).unwrap_or(false);
     let mut cluster_port: u16 = std::env::var("RAD_CLUSTER_PORT").ok().and_then(|s| s.parse().ok()).unwrap_or(rad_cluster::DEFAULT_RPC_PORT);
     let mut cluster_join = std::env::var("RAD_CLUSTER_JOIN").unwrap_or_default();
+    let mut cluster_mode = std::env::var("RAD_CLUSTER_MODE").unwrap_or_else(|_| "auto".to_string());
+    let mut cluster_codec = std::env::var("RAD_CLUSTER_CODEC").unwrap_or_else(|_| "auto".to_string());
+    let mut cluster_prompt: Option<String> = None;
     let mut vae = std::env::var("RAD_VAE").ok();
     let mut text_encoder = std::env::var("RAD_TEXT_ENCODER").ok();
     let mut te_tokenizer = std::env::var("RAD_TE_TOKENIZER").ok();
@@ -257,6 +264,14 @@ pub(crate) fn parse_cli() -> anyhow::Result<CliOpts> {
                 idx += 1;
                 cluster_join = args.get(idx).cloned().ok_or_else(|| anyhow::anyhow!("missing --cluster-join value"))?;
                 cluster_enabled = true;
+            }
+            "--cluster-mode" => {
+                idx += 1;
+                cluster_mode = args.get(idx).cloned().ok_or_else(|| anyhow::anyhow!("missing --cluster-mode value"))?;
+            }
+            "--cluster-codec" => {
+                idx += 1;
+                cluster_codec = args.get(idx).cloned().ok_or_else(|| anyhow::anyhow!("missing --cluster-codec value"))?;
             }
             "--vae" => {
                 idx += 1;
@@ -352,6 +367,9 @@ pub(crate) fn parse_cli() -> anyhow::Result<CliOpts> {
             other if !other.starts_with('-') && (cmd == "run" || cmd == "imagine" || cmd == "video" || cmd == "cluster") && prompt.is_none() => {
                 prompt = Some(other.to_string());
             }
+            other if !other.starts_with('-') && cmd == "cluster" && cluster_prompt.is_none() => {
+                cluster_prompt = Some(other.to_string());
+            }
             other => {
                 anyhow::bail!("unknown argument: {other} (run `rad --help`)");
             }
@@ -390,6 +408,9 @@ pub(crate) fn parse_cli() -> anyhow::Result<CliOpts> {
         cluster_enabled,
         cluster_port,
         cluster_join,
+        cluster_mode,
+        cluster_codec,
+        cluster_prompt,
         vae,
         text_encoder,
         te_tokenizer,
@@ -518,7 +539,7 @@ async fn main() -> anyhow::Result<()> {
     }
 
     if opts.cmd == "cluster" {
-        return video_cluster::run_cluster_cli(&opts);
+        return video_cluster::run_cluster_cli(&opts, &tok_path);
     }
 
     if opts.cmd == "imagine" {

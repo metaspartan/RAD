@@ -1579,6 +1579,8 @@ static bool rocm_get_q4_as_i8(hipStream_t s, const uint8_t* w, int n, int k, Roc
 
 extern "C" int rad_rocm_gemm_q4_w8a8(hipStream_t s, const uint8_t* W, const void* Xq, float* Y, int n, int k, int B) {
     if (B < 128 || (k & 31) != 0 || (n & 31) != 0) return 0;
+    hipStreamCaptureStatus cstat = hipStreamCaptureStatusNone;
+    if (hipStreamIsCapturing(s, &cstat) == hipSuccess && cstat != hipStreamCaptureStatusNone) return 0;
     RocmW8Entry we;
     if (!rocm_get_q4_as_i8(s, W, n, k, we)) return 0;
     size_t need_x = (size_t)B * (size_t)k;
@@ -1596,8 +1598,30 @@ extern "C" int rad_rocm_gemm_q4_w8a8(hipStream_t s, const uint8_t* W, const void
     rocm_gemm_w8a8_wmma128_k<<<dim3((n + 127) / 128, (B + 127) / 128), dim3(256), 0, s>>>(we.w, g_rocm_tmp_xi8, we.sw, g_rocm_tmp_sx, Y, n, k, B);
     return 1;
 }
+extern "C" int rad_cache_clear() {
+    (void)hipDeviceSynchronize();
+    for (auto& kv : g_rocm_q4_i8_cache) {
+        if (kv.second.w) (void)hipFree(kv.second.w);
+        if (kv.second.sw) (void)hipFree(kv.second.sw);
+    }
+    g_rocm_q4_i8_cache.clear();
+    g_rocm_q4_i8_bytes = 0;
+    for (auto& kv : g_rocm_vae_wf16) {
+        if (kv.second) (void)hipFree(kv.second);
+    }
+    g_rocm_vae_wf16.clear();
+    return 0;
+}
 #else
 extern "C" int rad_rocm_gemm_q4_w8a8(hipStream_t, const uint8_t*, const void*, float*, int, int, int) {
+    return 0;
+}
+extern "C" int rad_cache_clear() {
+    (void)hipDeviceSynchronize();
+    for (auto& kv : g_rocm_vae_wf16) {
+        if (kv.second) (void)hipFree(kv.second);
+    }
+    g_rocm_vae_wf16.clear();
     return 0;
 }
 #endif

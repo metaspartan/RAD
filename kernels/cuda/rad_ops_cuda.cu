@@ -940,5 +940,20 @@ int rad_vit_merge_2x2(void* s_v, const float* x, float* y, int grid_h, int grid_
     cu_vit_merge_2x2_k<<<dim3(grid_w >> 1, grid_h >> 1), dim3(256), 0, (cudaStream_t)s_v>>>(x, y, grid_h, grid_w, c);
     return 0;
 }
+int rad_cache_clear() {
+    cudaDeviceSynchronize();
+    for (auto& kv : g_cu_q4_f16_cache) {
+        if (kv.second) cudaFree(kv.second);
+    }
+    g_cu_q4_f16_cache.clear();
+    g_cu_q4_f16_bytes = 0;
+    for (auto& kv : g_cu_q4_i8_cache) {
+        if (kv.second.w) cudaFree(kv.second.w);
+        if (kv.second.sw) cudaFree(kv.second.sw);
+    }
+    g_cu_q4_i8_cache.clear();
+    g_cu_q4_i8_bytes = 0;
+    return 0;
+}
 
 }

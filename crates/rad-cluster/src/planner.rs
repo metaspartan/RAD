@@ -21,6 +21,10 @@ pub struct NodeShard {
     pub kv_head_count: usize,
     pub ff_col_start: usize,
     pub ff_col_count: usize,
+    pub conv_start: usize,
+    pub conv_count: usize,
+    pub layer_start: usize,
+    pub layer_end: usize,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -63,12 +67,22 @@ pub fn build_hat_tp_plan(
             p.link_gbps.max(0.5),
         ));
     }
-    nodes.sort_by(|a, b| b.2.partial_cmp(&a.2).unwrap_or(std::cmp::Ordering::Equal));
+    let local_id = local.node_id.clone();
+    nodes.sort_by(|a, b| {
+        if a.0 == local_id {
+            std::cmp::Ordering::Less
+        } else if b.0 == local_id {
+            std::cmp::Ordering::Greater
+        } else {
+            b.2.partial_cmp(&a.2).unwrap_or(std::cmp::Ordering::Equal)
+        }
+    });
 
     let world_size = nodes.len();
-    let total_bw: f64 = nodes.iter().map(|n| n.2).sum();
-    let max_bw = nodes.iter().map(|n| n.2).fold(10.0f64, f64::max);
-    let min_bw = nodes.iter().map(|n| n.2).fold(f64::MAX, f64::min);
+    let bws: Vec<f64> = nodes.iter().map(|n| n.2).collect();
+    let total_bw: f64 = bws.iter().sum();
+    let max_bw = bws.iter().copied().fold(10.0f64, f64::max);
+    let min_bw = bws.iter().copied().fold(f64::MAX, f64::min);
     let avg_rtt_us = if peers.is_empty() {
         0.0
     } else {
@@ -77,16 +91,36 @@ pub fn build_hat_tp_plan(
     let min_link_gbps = nodes.iter().map(|n| n.4).fold(200.0f64, f64::min);
 
     let gqa_ratio = (n_head / n_head_kv.max(1)).max(1);
-    let kv_counts = allocate_proportional(n_head_kv.max(1), &nodes.iter().map(|n| n.2).collect::<Vec<_>>(), 1);
-    let ff_counts = allocate_proportional(n_ff.max(256), &nodes.iter().map(|n| n.2).collect::<Vec<_>>(), 32);
+    let kv_counts = allocate_proportional(n_head_kv.max(1), &bws, 1);
+    let ff_align = if n_ff >= world_size * 64 && (n_ff % 64) == 0 {
+        64
+    } else if n_ff >= world_size * 32 && (n_ff % 32) == 0 {
+        32
+    } else {
+        1
+    };
+    let ff_counts = allocate_proportional(n_ff.max(ff_align), &bws, ff_align);
+    let conv_align = if n_embd >= world_size * 64 && (n_embd % 64) == 0 {
+        64
+    } else if n_embd >= world_size * 32 && (n_embd % 32) == 0 {
+        32
+    } else {
+        1
+    };
+    let conv_counts = allocate_proportional(n_embd.max(conv_align), &bws, conv_align);
+    let layer_counts = allocate_proportional(n_layer.max(1), &bws, 1);
 
     let mut shards = Vec::with_capacity(world_size);
     let mut kv_cur = 0usize;
     let mut ff_cur = 0usize;
+    let mut conv_cur = 0usize;
+    let mut layer_cur = 0usize;
     for (rank, (nid, host, bw, _, _)) in nodes.iter().enumerate() {
         let kvc = kv_counts[rank];
         let qc = kvc * gqa_ratio;
         let ffc = ff_counts[rank];
+        let cc = conv_counts[rank];
+        let lc = layer_counts[rank];
         shards.push(NodeShard {
             node_id: nid.clone(),
             hostname: host.clone(),
@@ -99,18 +133,25 @@ pub fn build_hat_tp_plan(
             kv_head_count: kvc,
             ff_col_start: ff_cur,
             ff_col_count: ffc,
+            conv_start: conv_cur,
+            conv_count: cc,
+            layer_start: layer_cur,
+            layer_end: layer_cur + lc,
         });
         kv_cur += kvc;
         ff_cur += ffc;
+        conv_cur += cc;
+        layer_cur += lc;
     }
 
-    let codec = if min_link_gbps >= 40.0 { "fp16" } else { "q8-delta" }.to_string();
+    let codec = if min_link_gbps >= 10.0 { "fp16" } else { "q8-delta" }.to_string();
     let bytes_per_elem = if codec == "fp16" { 2.0 } else { 1.0625 };
     let msg_bytes = (n_embd as f64) * bytes_per_elem;
+    let one_way_factor = if world_size == 2 { 0.65 } else { 1.0 };
     let comm_per_layer_s = if world_size <= 1 {
         0.0
     } else {
-        2.0 * (avg_rtt_us * 1e-6 + msg_bytes / (min_link_gbps * 1e9 / 8.0))
+        2.0 * (avg_rtt_us * 1e-6 * one_way_factor + msg_bytes / (min_link_gbps * 1e9 / 8.0))
     };
     let total_comm_s = comm_per_layer_s * (n_layer as f64);
     let hat_compute_s = (model_bytes as f64) / (total_bw * 1e9);
@@ -118,19 +159,21 @@ pub fn build_hat_tp_plan(
     let uniform_compute_s = ((model_bytes as f64) / (world_size as f64)) / (min_bw * 1e9);
     let hat_total_s = hat_compute_s + total_comm_s;
     let uniform_total_s = uniform_compute_s + total_comm_s * (4.0 / bytes_per_elem);
-    let pp_total_s = ((model_bytes as f64) / (total_bw * 1e9)) * (world_size as f64)
-        + (world_size.saturating_sub(1) as f64) * (avg_rtt_us * 1e-6);
+    let pp_comm_s = (world_size.saturating_sub(1) as f64)
+        * (avg_rtt_us * 1e-6 * 0.5 + msg_bytes / (min_link_gbps * 1e9 / 8.0));
+    let pp_total_s = single_s * (max_bw / (total_bw / world_size as f64)).min(1.15) + pp_comm_s;
 
     let mode = if world_size <= 1 {
         ParallelMode::SingleNode
-    } else if hat_total_s <= pp_total_s || avg_rtt_us <= 600.0 {
+    } else if hat_total_s <= pp_total_s {
         ParallelMode::HatTp
     } else {
         ParallelMode::Pipeline
     };
 
-    let effective_bw_gbps = if hat_total_s > 0.0 {
-        (model_bytes as f64 / hat_total_s) / 1e9
+    let chosen_s = if mode == ParallelMode::HatTp { hat_total_s } else { pp_total_s };
+    let effective_bw_gbps = if chosen_s > 0.0 {
+        (model_bytes as f64 / chosen_s) / 1e9
     } else {
         max_bw
     };
@@ -140,7 +183,7 @@ pub fn build_hat_tp_plan(
         world_size,
         total_bw_gbps: total_bw,
         effective_bw_gbps,
-        speedup_vs_fastest: single_s / hat_total_s.max(1e-9),
+        speedup_vs_fastest: single_s / chosen_s.max(1e-9),
         speedup_vs_uniform_tp: uniform_total_s / hat_total_s.max(1e-9),
         avg_rtt_us,
         codec,
@@ -148,22 +191,37 @@ pub fn build_hat_tp_plan(
     }
 }
 
-fn allocate_proportional(total: usize, weights: &[f64], align: usize) -> Vec<usize> {
+pub fn allocate_proportional(total: usize, weights: &[f64], align: usize) -> Vec<usize> {
     let n = weights.len().max(1);
-    let units = (total / align.max(1)).max(n);
+    let a = align.max(1);
+    let units = total / a;
+    if units == 0 {
+        let mut out = vec![0usize; n];
+        out[0] = total;
+        return out;
+    }
     let sum_w: f64 = weights.iter().sum::<f64>().max(1e-9);
     let mut alloc = vec![0usize; n];
     let mut rems = Vec::with_capacity(n);
     let mut used = 0usize;
+    let min_each = if units >= n { 1usize } else { 0usize };
     for (i, &w) in weights.iter().enumerate() {
         let exact = (w / sum_w) * (units as f64);
-        let base = (exact.floor() as usize).max(1);
+        let base = (exact.floor() as usize).max(min_each);
         alloc[i] = base;
         used += base;
         rems.push((exact - exact.floor(), i));
     }
     while used > units {
-        if let Some((idx, _)) = alloc.iter().enumerate().filter(|&(_, &v)| v > 1).max_by_key(|&(_, &v)| v) {
+        if let Some((idx, _)) = alloc
+            .iter()
+            .enumerate()
+            .filter(|&(_, &v)| v > min_each)
+            .max_by_key(|&(_, &v)| v)
+        {
+            alloc[idx] -= 1;
+            used -= 1;
+        } else if let Some((idx, _)) = alloc.iter().enumerate().filter(|&(_, &v)| v > 0).max_by_key(|&(_, &v)| v) {
             alloc[idx] -= 1;
             used -= 1;
         } else {
@@ -178,5 +236,5 @@ fn allocate_proportional(total: usize, weights: &[f64], align: usize) -> Vec<usi
         used += 1;
         ri += 1;
     }
-    alloc.into_iter().map(|u| u * align).collect()
+    alloc.into_iter().map(|u| u * a).collect()
 }
