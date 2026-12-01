@@ -329,20 +329,27 @@ extern "C" __global__ void rad_llm_gqa_decode_split_p1_k(
         float dot_v = qv.x * kf0.x + qv.y * kf0.y + qv.z * kf1.x + qv.w * kf1.y;
         dot_v = __shfl(w_warp_sum32(dot_v), 0, 32);
         if (softcap > 0.0f) dot_v = softcap * tanhf(dot_v / softcap) * LOG2E;
-        float m_new = fmaxf(m_loc, dot_v);
-        float eo = exp2f(m_loc - m_new);
-        float ec = exp2f(dot_v - m_new);
-        l_loc = fmaf(l_loc, eo, ec);
         uint2 vu = vc4[off4];
         __half2 v0 = *reinterpret_cast<const __half2*>(&vu.x);
         __half2 v1 = *reinterpret_cast<const __half2*>(&vu.y);
         float2 vf0 = __half22float2(v0);
         float2 vf1 = __half22float2(v1);
-        o_loc.x = fmaf(o_loc.x, eo, ec * vf0.x);
-        o_loc.y = fmaf(o_loc.y, eo, ec * vf0.y);
-        o_loc.z = fmaf(o_loc.z, eo, ec * vf1.x);
-        o_loc.w = fmaf(o_loc.w, eo, ec * vf1.y);
-        m_loc = m_new;
+        if (dot_v > m_loc) {
+            float eo = exp2f(m_loc - dot_v);
+            l_loc = fmaf(l_loc, eo, 1.0f);
+            m_loc = dot_v;
+            o_loc.x = fmaf(o_loc.x, eo, vf0.x);
+            o_loc.y = fmaf(o_loc.y, eo, vf0.y);
+            o_loc.z = fmaf(o_loc.z, eo, vf1.x);
+            o_loc.w = fmaf(o_loc.w, eo, vf1.y);
+        } else {
+            float ec = exp2f(dot_v - m_loc);
+            l_loc += ec;
+            o_loc.x = fmaf(ec, vf0.x, o_loc.x);
+            o_loc.y = fmaf(ec, vf0.y, o_loc.y);
+            o_loc.z = fmaf(ec, vf1.x, o_loc.z);
+            o_loc.w = fmaf(ec, vf1.y, o_loc.w);
+        }
     }
 
     __shared__ float sm_m[4];
@@ -439,16 +446,25 @@ extern "C" __global__ void rad_llm_gqa_decode_k(
         }
         dot = __shfl(w_warp_sum32(dot), 0, 32) * scale;
         if (softcap > 0.0f) dot = softcap * tanhf(dot / softcap);
-        float m_new = fmaxf(m_loc, dot);
-        float eo = expf(m_loc - m_new);
-        float ec = expf(dot - m_new);
-        l_loc = l_loc * eo + ec;
-        for (int e = 0; e < elems; ++e) {
-            int d = lane + e * 32;
-            float vv = (d < dh) ? __half2float(vc[off + d]) : 0.0f;
-            o_loc[e] = o_loc[e] * eo + ec * vv;
+        dot *= LOG2E;
+        if (dot > m_loc) {
+            float eo = exp2f(m_loc - dot);
+            l_loc = fmaf(l_loc, eo, 1.0f);
+            m_loc = dot;
+            for (int e = 0; e < elems; ++e) {
+                int d = lane + e * 32;
+                float vv = (d < dh) ? __half2float(vc[off + d]) : 0.0f;
+                o_loc[e] = fmaf(o_loc[e], eo, vv);
+            }
+        } else {
+            float ec = exp2f(dot - m_loc);
+            l_loc += ec;
+            for (int e = 0; e < elems; ++e) {
+                int d = lane + e * 32;
+                float vv = (d < dh) ? __half2float(vc[off + d]) : 0.0f;
+                o_loc[e] = fmaf(ec, vv, o_loc[e]);
+            }
         }
-        m_loc = m_new;
     }
 
     __shared__ float sm_m[4];
@@ -466,10 +482,10 @@ extern "C" __global__ void rad_llm_gqa_decode_k(
 
     if (wid == 0) {
         float mg = fmaxf(fmaxf(sm_m[0], sm_m[1]), fmaxf(sm_m[2], sm_m[3]));
-        float w0 = expf(sm_m[0] - mg);
-        float w1 = expf(sm_m[1] - mg);
-        float w2 = expf(sm_m[2] - mg);
-        float w3 = expf(sm_m[3] - mg);
+        float w0 = exp2f(sm_m[0] - mg);
+        float w1 = exp2f(sm_m[1] - mg);
+        float w2 = exp2f(sm_m[2] - mg);
+        float w3 = exp2f(sm_m[3] - mg);
         float lg = sm_l[0] * w0 + sm_l[1] * w1 + sm_l[2] * w2 + sm_l[3] * w3;
         float inv_l = lg > 0.0f ? (1.0f / lg) : 0.0f;
         float* oh = out + (size_t)h * dh;
@@ -1800,8 +1816,11 @@ extern "C" __global__ void rad_llm_gdn_recur_k(
             km2 += __shfl_xor(km2, off, 32);
             km3 += __shfl_xor(km3, off, 32);
         }
-        float d0 = (vh[row0] - km0) * bv, d1 = (vh[r1] - km1) * bv;
-        float d2 = (vh[r2] - km2) * bv, d3 = (vh[r3] - km3) * bv;
+        float4 v4 = (row0 + 3 < head_dim)
+            ? *reinterpret_cast<const float4*>(vh + row0)
+            : make_float4(vh[row0], vh[r1], vh[r2], vh[r3]);
+        float d0 = (v4.x - km0) * bv, d1 = (v4.y - km1) * bv;
+        float d2 = (v4.z - km2) * bv, d3 = (v4.w - km3) * bv;
         sr0.x = fmaf(kv.x, d0, sr0.x); sr0.y = fmaf(kv.y, d0, sr0.y); sr0.z = fmaf(kv.z, d0, sr0.z); sr0.w = fmaf(kv.w, d0, sr0.w);
         sr1.x = fmaf(kv.x, d1, sr1.x); sr1.y = fmaf(kv.y, d1, sr1.y); sr1.z = fmaf(kv.z, d1, sr1.z); sr1.w = fmaf(kv.w, d1, sr1.w);
         sr2.x = fmaf(kv.x, d2, sr2.x); sr2.y = fmaf(kv.y, d2, sr2.y); sr2.z = fmaf(kv.z, d2, sr2.z); sr2.w = fmaf(kv.w, d2, sr2.w);
@@ -1817,11 +1836,14 @@ extern "C" __global__ void rad_llm_gdn_recur_k(
             y3 += __shfl_xor(y3, off, 32);
         }
         if (lane == 0) {
-            size_t ob = ((size_t)t * (size_t)n_v_heads + (size_t)hv) * (size_t)head_dim;
-            out[ob + (size_t)row0] = y0;
-            if (row0 + 1 < head_dim) out[ob + (size_t)(row0 + 1)] = y1;
-            if (row0 + 2 < head_dim) out[ob + (size_t)(row0 + 2)] = y2;
-            if (row0 + 3 < head_dim) out[ob + (size_t)(row0 + 3)] = y3;
+            size_t ob = ((size_t)t * (size_t)n_v_heads + (size_t)hv) * (size_t)head_dim + (size_t)row0;
+            if (row0 + 3 < head_dim) {
+                *reinterpret_cast<float4*>(out + ob) = make_float4(y0, y1, y2, y3);
+            } else {
+                out[ob] = y0;
+                if (row0 + 1 < head_dim) out[ob + 1] = y1;
+                if (row0 + 2 < head_dim) out[ob + 2] = y2;
+            }
         }
     }
     sp0[lane] = sr0;
