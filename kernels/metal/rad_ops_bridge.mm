@@ -161,6 +161,9 @@ static void* get_cached_q8_tp(const uint8_t* w, int n, int k) {
     g_q8_to_tp_cache[w] = dst;
     return dst;
 }
+extern "C" void rad_bridge_prepack_q8(const uint8_t* w, int n, int k) {
+    if (rad_mtl_has_nax() && (n & 31) == 0 && (k & 31) == 0 && n >= 384) (void)get_cached_q8_tp(w, n, k);
+}
 static void* get_cached_w_f16(const float* w, size_t n_elems) {
     auto it = g_f32_to_f16_cache.find(w);
     if (it != g_f32_to_f16_cache.end()) return it->second;

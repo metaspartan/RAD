@@ -58,6 +58,9 @@ static size_t g_vae_gn_stats_cap = 0;
 static const float* g_adaln_base = nullptr;
 static int g_adaln_dim = 0;
 static int g_adaln_rows = 0;
+static const float* g_adaln_f32_base = nullptr;
+static int g_adaln_f32_dim = 0;
+static int g_adaln_f32_rows = 0;
 static void* g_adaln_xi8 = nullptr;
 static size_t g_adaln_xi8_cap = 0;
 static void* g_adaln_sx = nullptr;
@@ -957,6 +960,8 @@ int rad_llm_act_mul_q8(hipStream_t s, const float* gate, const float* up, float*
 }
 
 int rad_mtl_try_consume_adaln_i8(const float* x, int k, int b, void** out_xi8, void** out_sx) {
+    g_adaln_f32_base = nullptr;
+    g_adaln_f32_rows = 0;
     if (g_adaln_base != nullptr && x == g_adaln_base && k == g_adaln_dim && b == g_adaln_rows && g_adaln_xi8 != nullptr && g_adaln_sx != nullptr) {
         *out_xi8 = g_adaln_xi8;
         *out_sx = g_adaln_sx;
@@ -973,17 +978,29 @@ int rad_flux_adaln_mod(hipStream_t s, const float* x, const float* mod_vec, floa
     static int use_i8 = (getenv("RAD_FLUX_FP16") == nullptr) ? 1 : 0;
     rad_mtl_set_flux_i8(use_i8);
     bool is_cont = (g_adaln_base != nullptr && y == g_adaln_base + (size_t)g_adaln_rows * (size_t)dim && dim == g_adaln_dim && g_adaln_rows >= 128);
+    bool is_f32_cont = (!is_cont && g_adaln_f32_base != nullptr && y == g_adaln_f32_base + (size_t)g_adaln_f32_rows * (size_t)dim && dim == g_adaln_f32_dim && g_adaln_f32_rows > 0);
     if (mode == 0 && rad_mtl_has_nax() && use_i8 && rad_mtl_has_tp_q4() && (dim & 63) == 0 && (seq_len >= 128 || is_cont)) {
         int row_off = 0;
+        const float* promote_src = nullptr;
+        int promote_rows = 0;
         if (is_cont) {
             row_off = g_adaln_rows;
             g_adaln_rows += seq_len;
+        } else if (is_f32_cont) {
+            promote_src = g_adaln_f32_base;
+            promote_rows = g_adaln_f32_rows;
+            g_adaln_base = g_adaln_f32_base;
+            g_adaln_dim = dim;
+            row_off = promote_rows;
+            g_adaln_rows = promote_rows + seq_len;
         } else {
             g_adaln_base = y;
             g_adaln_dim = dim;
             row_off = 0;
             g_adaln_rows = seq_len;
         }
+        g_adaln_f32_base = nullptr;
+        g_adaln_f32_rows = 0;
         size_t need_rows = (size_t)((row_off + seq_len + 127) & ~127);
         size_t need_i8 = need_rows * (size_t)dim;
         size_t need_sx = need_rows * 4u;
@@ -994,7 +1011,7 @@ int rad_flux_adaln_mod(hipStream_t s, const float* x, const float* mod_vec, floa
             void* new_sx = nullptr;
             hipMalloc(&new_i8, alloc_rows * (size_t)dim);
             hipMalloc(&new_sx, alloc_rows * 4u);
-            if (row_off > 0 && g_adaln_xi8 != nullptr && g_adaln_sx != nullptr) {
+            if (is_cont && row_off > 0 && g_adaln_xi8 != nullptr && g_adaln_sx != nullptr) {
                 hipStreamSynchronize(s);
                 memcpy(new_i8, g_adaln_xi8, (size_t)row_off * (size_t)dim);
                 memcpy(new_sx, g_adaln_sx, (size_t)row_off * 4u);
@@ -1006,6 +1023,11 @@ int rad_flux_adaln_mod(hipStream_t s, const float* x, const float* mod_vec, floa
             g_adaln_sx = new_sx;
             g_adaln_sx_cap = alloc_rows * 4u;
         }
+        if (promote_src != nullptr && promote_rows > 0) {
+            GemmParamsExt qp{0, dim, promote_rows, 1.0f};
+            const void* qbufs[3] = {promote_src, g_adaln_xi8, g_adaln_sx};
+            rad_mtl_dispatch(s, "mtl_nax_f32_to_i8_row", (uint32_t)promote_rows, 1, 1, 256, 1, 1, qbufs, 3, &qp, sizeof(qp));
+        }
         const void* ibufs[4] = {x, mod_vec, g_adaln_xi8, g_adaln_sx};
         RadFluxModI8Params ip{dim, seq_len, row_off, eps};
         rad_mtl_dispatch(s, "mtl_rad_flux_adaln_mod_to_i8", (uint32_t)seq_len, 1, 1, 256, 1, 1, ibufs, 4, &ip, sizeof(ip));
@@ -1013,6 +1035,14 @@ int rad_flux_adaln_mod(hipStream_t s, const float* x, const float* mod_vec, floa
     }
     g_adaln_base = nullptr;
     g_adaln_rows = 0;
+    if (mode == 0) {
+        g_adaln_f32_base = y;
+        g_adaln_f32_dim = dim;
+        g_adaln_f32_rows = seq_len;
+    } else {
+        g_adaln_f32_base = nullptr;
+        g_adaln_f32_rows = 0;
+    }
     const void* bufs[3] = {x, mod_vec, y};
     RadFluxModParams p{dim, seq_len, eps, mode};
     rad_mtl_dispatch(s, "mtl_rad_flux_adaln_mod", (uint32_t)seq_len, 1, 1, 256, 1, 1, bufs, 3, &p, sizeof(p));
@@ -1482,8 +1512,13 @@ int rad_llm_gemv_f16_pair_b1(hipStream_t s, const float* wa, const float* wb, co
 }
 
 extern void rad_bridge_cache_clear();
+extern void rad_bridge_prepack_q8(const uint8_t* w, int n, int k);
 
 int rad_llm_prepack_q2_0(hipStream_t s, const uint8_t* w, int n, int k) {
+    if (n < 0) {
+        rad_bridge_prepack_q8(w, -n, k);
+        return 0;
+    }
     if ((k & 63) == 0) {
         (void)get_or_pack_q2_soa_entry(s, w, n, k, false);
     }

@@ -1,6 +1,6 @@
 # RAD
 
-**RAD** is a native multimodal LLM, VLM, image, and video generation inference engine in **Rust**, **Metal 4 (NAX + ANE)**, **ROCm/HIP (RDNA 4 WMMA)**, and **CUDA (Blackwell Tensor Cores + RDMA)**. Zero external inference framework dependencies across Apple Silicon (M1-M5), AMD RDNA 4, and NVIDIA Blackwell, with optional multi-device HAT-TP networking (off by default).
+**RAD** is a native multimodal LLM, VLM, image, and video generation inference engine in **Rust**, **Metal 4 / 4.1 (NAX + ANE)**, **ROCm/HIP (RDNA 4 WMMA)**, and **CUDA (Ampere / Ada / Hopper / Blackwell Tensor Cores + RDMA)**. Zero external inference framework dependencies across Apple Silicon (M1-M5), AMD RDNA 4, and NVIDIA Ampere through Blackwell (`sm_80`-`sm_121`), with optional multi-device HAT-TP networking (off by default).
 
 ![RAD Cross-Hardware & Cross-Engine Speedup Overview](assets/rad_hardware_overview.svg)
 
@@ -11,10 +11,10 @@
 | **Apple M5 Max** | Inkling-2-Mini `UD-Q4_K_M` + DFlash2 | **`214.9 avg` / `276.1 tok/s`** (`7.0 ms` warm TTFT) | **`+17.1%`** vs Splash 1.7.3, **`3.19x`** oMLX, **`5.84x`** mlx-serve |
 | **Apple M5 Max** | Inkling-2-Mini `UD-Q4_K_XL-v2` (No-Spec / `d=2048` / `B=32` / DFlash2) | **`107.3`** / **`101.9`** / **`2,038.7 agg`** / **`217.0 avg`** (`3,294` `pp512`, `3,908` `pp2048`, `31.8 ms` TTFT) | **`+66.8%`** `B=32`, **`+29.5%`** `d=2048`, **`+44.3%`** vs Splash 1.7.3 |
 | **Apple M5 Max** | Inkling-2-Mini Vision (Cold / Turn 2) | **`152.1 ms`** / **`57.3 ms`** (`194.4` / `253.4 tok/s`) | **`2.18x-2.22x`** faster TTFT vs Splash 1.7.3 |
-| **Apple M5 Max** | Ternary-Bonsai-2.5-27B (`PQ2_0` / `PTQ1_0`) | **`61.00 tok/s`** (`1,122` `PP2048`, `100.6 ms` warm / **`124.2-129.5 ms`** cold TTFT) | **`2.02x`** dec / **`2.70x`** PP vs M5 Pro `llama.cpp`; **`2.06x-2.17x`** faster cold TTFT via load-time `Q2->T4` pre-pack |
+| **Apple M5 Max** | Ternary-Bonsai-2.5-27B (`PQ2_0` / `PTQ1_0`, Metal 4.1) | **`61.3 tok/s`** (`1,122` `PP2048`, `100.6 ms` warm / **`120.2-126.9 ms`** cold TTFT) | **`2.03x`** dec / **`2.70x`** PP vs M5 Pro `llama.cpp`; **`2.10x-2.24x`** faster cold TTFT via load-time `Q2->T4` + `Q8->Q8_TP` pre-pack |
 | **Apple M4 Pro** | Ternary-Bonsai-2.5-27B (`PQ2_0` / `PTQ1_0`, Plain) | **`26.58 tok/s`** (`136.0` `PP512`, `131.4` `PP2048`, `291 ms` TTFT) | **`+19.8%`** vs M4 Pro `llama.cpp` plain (`22.19`); beats MTP-on (`25.17`) & `125.9` PP |
 | **Apple M5 Max** | Ternary-Bonsai-1.7B (`PQ2_0`) | **`513.3 tok/s`** (**`16,066` `PP512`**, **`9.2 ms`** warm / **`42.5 ms`** cold TTFT, `0.20 s` load) | Native `2.00 bpw` `T4_7B` + NAX `32x64` short-prompt (`-56%` cold TTFT) + `direct64` FA |
-| **Apple M5 Max** | LFM3-1.7B Tri-Hybrid (`QAD-Q4_0`) | **`321.2 tok/s`** (**`17,701` `PP2048`**, **`6.8 ms`** warm / **`27.5 ms`** cold TTFT) | **`3.56x`** 2K decode, **`+8.1%`** decode via `float4` quad-Q8 RMSNorm + 8-SG FFN |
+| **Apple M5 Max** | LFM3-1.7B Tri-Hybrid (`QAD-Q4_0`, Metal 4.1) | **`327.6 tok/s`** (**`17,701` `PP2048`**, **`6.8 ms`** warm / **`19.7-23.0 ms`** cold TTFT) | **`3.56x`** 2K decode, load-time `Q8_TP` + `float4` quad-Q8 RMSNorm + 8-SG FFN |
 | **Apple M4 Pro** | Inkling-2-Mini + LFM3-1.7B (Apple9 + ANE) | **`181.3`** 4K / **`156.2`** LFM3 (`2,602` PP, `25.6 ms` TTFT) | Concurrent GPU + INT8 ANE FFN, `3.91 ms` ANE ViT |
 | **Apple M5 Max** | FLUX.3 Klein 5.6B (`512` / `1K` / `2K` / `4K`, 4-step) | **`0.62 s`** / **`2.06 s`** / **`14.56 s`** / **`49.54 s`** | **`1.63x-2.27x`** faster than `mflux 0.24.0` |
 | **AMD R9700** | FLUX.3 Klein 5.6B (`512` / `1K` / `2K` / `4K`, 4-step) | **`0.78 s`** / **`3.51 s`** / **`24.65 s`** / **`73.72 s`** | W8A8 INT8 `128x128` WMMA + head-major FP16 FA (**`1.44x`** 4K) |

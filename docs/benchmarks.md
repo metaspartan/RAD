@@ -2,7 +2,7 @@
 
 ![RAD Cross-Hardware & Cross-Engine Speedup Overview](../assets/rad_hardware_overview.svg)
 
-## Apple M5 Max (40-Core, Metal 4 NAX)
+## Apple M5 Max (40-Core, Metal 4 / 4.1 NAX)
 
 ### Inkling-2-Mini (`UD-Q4_K_M` + DFlash 2, 4-Engine Comparison)
 
@@ -94,8 +94,8 @@ Full native support for `Ternary-Bonsai-2.5-27B-GGUF` (all 3 ternary quant forma
 | Apple M4 Pro — PrismML `llama.cpp` *(Sept pub.)* | `PQ2_0` | `20.3 tok/s` | - | - | - / `125.9 tok/s` | - |
 | Apple M4 Pro — PrismML `llama.cpp` *(`prism-b12128` Plain)* | `PQ2_0` | `22.19 tok/s` | - | - | - / `125.9 tok/s` | - |
 | Apple M4 Pro — PrismML `llama.cpp` *(`prism-b12128` MTP-on)* | `PQ2_0` | `25.17 tok/s` | - | - | - | - |
-| **Apple M5 Max — RAD (Metal 4 NAX, Plain)** | `PQ2_0` | **`61.00 tok/s`** | **`60.35 tok/s`** | **`58.97 tok/s`** | **`1,006.5`** / **`1,122.2 tok/s`** | **`100.6 ms`** warm / **`129.5 ms`** cold (`2.06x`) |
-| **Apple M5 Max — RAD (Metal 4 NAX, Plain)** | `PTQ1_0` | **`60.45 tok/s`** | **`59.86 tok/s`** | **`57.05 tok/s`** | **`976.1`** / **`1,103.6 tok/s`** | **`102.6 ms`** warm / **`124.2 ms`** cold (`2.17x`) |
+| **Apple M5 Max — RAD (Metal 4.1 NAX, Plain)** | `PQ2_0` | **`61.00 tok/s`** | **`60.35 tok/s`** | **`58.97 tok/s`** | **`1,006.5`** / **`1,122.2 tok/s`** | **`100.6 ms`** warm / **`126.9 ms`** cold (`2.10x`) |
+| **Apple M5 Max — RAD (Metal 4.1 NAX, Plain)** | `PTQ1_0` | **`61.30 tok/s`** | **`59.86 tok/s`** | **`57.05 tok/s`** | **`976.1`** / **`1,103.6 tok/s`** | **`102.6 ms`** warm / **`120.2 ms`** cold (`2.24x`) |
 | Apple M5 Pro — PrismML `llama.cpp` *(Published)* | `PQ2_0` | `30.2 tok/s` | - | - | `416 tok/s` / - | - |
 | Apple M5 Pro — MLX 2-bit *(Published)* | `2-bit` | `21.7 tok/s` | - | - | `348 tok/s` / - | - |
 
@@ -107,7 +107,7 @@ Tri-hybrid architecture (13 causal gated `ShortConv` layers with `L=7` and zero 
 
 | Platform / Config | Short Decode (`28 tok`) | `PP512` Decode (`530 tok`) | `PP2048` Decode (`2,194 tok`) | Prefill (`PP512` / `PP2048`) | Cold Load |
 | --- | ---: | ---: | ---: | ---: | ---: |
-| **Apple M5 Max (RAD Fused + `float4` Quad-Q8 RMSNorm + 8-SG FFN + `direct64` FA + `I8`)** | **`321.2 tok/s`** *(`319.5` avg CLI, **`6.8 ms`** warm / **`27.5 ms`** cold TTFT)* | **`288.5 tok/s`** *(**`36.8-37.2 ms` TTFT**, `2.06x`)* | **`278.8 tok/s`** *(**`124.0 ms` TTFT**)* | **`14,252-14,415`** / **`17,701 tok/s`** | **`0.48 s`** |
+| **Apple M5 Max (RAD Metal 4.1 + `Q8_TP` + `float4` Quad-Q8 RMSNorm + 8-SG FFN + `direct64` FA + `I8`)** | **`327.6 tok/s`** *(`319.5` Metal 4.1 CLI, **`6.8 ms`** warm / **`19.7-23.0 ms`** cold TTFT)* | **`288.5 tok/s`** *(**`36.8-37.2 ms` TTFT**, `2.06x`)* | **`278.8 tok/s`** *(**`124.0 ms` TTFT**)* | **`14,252-14,415`** / **`17,701 tok/s`** | **`0.48 s`** |
 | Apple M5 Max (RAD Pre-Optimization) | `199.5 tok/s` | `140.2 tok/s` | `78.2 tok/s` | `6,724` / `12,274 tok/s` | `0.49 s` |
 | **Optimization Gain (M5 Max)** | **`+61.0%`** *(`2.1x` TTFT)* | **`2.06x`** | **`3.56x`** | **`2.14x`** / **`+44.2%`** | - |
 | **Apple M4 Pro (Apple9 `simd16` FA + GPU+ANE FFN + `short4` `Q8_0_SOA`)** | **`156.2 tok/s`** *(**`25.6 ms` TTFT**, `2.62x` faster)* | **`155.4 tok/s`** *(**`213.7 ms` TTFT**, `2.20x` faster)* | **`152.1 tok/s`** *(**`843-851 ms` TTFT**, **`3.41x` faster**)* | **`2,480`** / **`2,579-2,602 tok/s`** *(`2.20x` / `3.41x`)* | `2.41 s` |
@@ -220,7 +220,7 @@ Verified live end-to-end across homogeneous 200 GbE RoCEv2 RDMA and heterogeneou
 | **1x DGX Spark (`LFM3-1.7B-QAD-Q4_0`)** | **Single-Node CUDA Graph + `tile8` Q4** | `100%` | `26 tok`: **`15.6 ms`** (**23.7x** vs `370.1 ms`) | **`166.9 tok/s`** (**+13.2%** vs `147.5`) | Native small-`B` F32 + `tile8` Q4 + CUDA Graph |
 | **2x DGX Spark (`LFM3-1.7B-QAD-Q4_0`)** | **HAT-TP (RoCEv2 RDMA, `fp32`)** | `50% / 50%` | `26 tok`: **`15.9 ms`** (**23.3x** vs `370.1 ms`) | **`171.9 tok/s`** (**4.44x vs TCP**) | **`0.87 ms/tok`** (`1.6 us` RTT), 100% char-exact |
 | **1x / 2x DGX Spark (`Qwen3.8-27B-Q4_K_M`, 16 GB)** | **CUDA Graph (1x) / HAT-PP RDMA (2x)** | `100%` / `33+32` | `27 tok`: **`275.6 ms`** (`6.93 s` 2x load) | **`13.2 tok/s`** (**+13.8%** vs `11.6`) | Full 64-layer GDN+GQA (`dh=256`) CUDA Graph |
-| **AMD R9700 (`LFM3-1.7B` / `Qwen3-VL-4B`)** | **HIP Graph + 32-Lane Coalesced + Q8 Fix** | `100%` | **`10.1 ms`** / **`15.9 ms`** | **`336.9`** / **`159.9 tok/s`** | Fixed Q8 `p[8]` page fault + `B=1` `nt8` + HIP Graph |
+| **AMD R9700 (`LFM3-1.7B` / `Qwen3-VL-4B`)** | **HIP Graph + 32-Lane Coalesced (`w32`) + Q8 Fix** | `100%` | **`10.0 ms`** / **`15.3 ms`** | **`337.3`** / **`160.3 tok/s`** | Fixed Q8 `p[8]` page fault + `gemv_q4_b1_w32_k` + HIP Graph |
 | **M5 Max (Metal) + R9700 (ROCm) (`LFM3-1.7B`)** | **Auto-Discovered HAT-PP (`fp16`)** | `49.0% / 51.0%` | `27 tok`: **`49.2 ms`** (`549 tok/s`) | **`94.0 tok/s`** | Zero-config UDP discovery, 100% char-exact parity |
 | **M5 Max (Metal) + R9700 (ROCm) (`Qwen3-4B`)** | **Auto-Discovered HAT-PP Microbatch (`q8`)** | `18 / 18` layers | `545 tok`: **`181.3 ms`** (**`3,005.4 tok/s`**) | **`85.0 tok/s`** | `0.2 ms` warm worker reload, coherent output |
 | **3-Vendor: M5 Max + R9700 + Spark1 (`LFM3-1.7B`)** | **Asymmetric HAT-PP (`fp16`) & HAT-TP (`q8`)** | **`40.2% / 41.9% / 17.9%`** | `27 tok`: `347.5 ms` (PP) | **`57.6 tok/s`** (PP) / `3.3 tok/s` (TP) | Live Apple Metal + AMD ROCm + NVIDIA CUDA together |

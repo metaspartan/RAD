@@ -702,12 +702,22 @@ impl StandardLlm {
             }
         }
         if let Some(ref h) = self.lm_head {
-            if h.fmt == LinearFormat::Q2_0 { any = true; }
-            pack(h);
+            if h.fmt == LinearFormat::Q2_0 {
+                any = true;
+                pack(h);
+            } else if h.fmt == LinearFormat::Q8_0 {
+                unsafe {
+                    crate::arch::ops_ext::rad_llm_prepack_q2_0(s, h.w.ptr as *const u8, -(h.n_out as i32), h.n_in as i32);
+                }
+            }
         } else if self.tok_embd_fmt == 42 && (self.cfg.n_embd & 63) == 0 {
             any = true;
             unsafe {
                 crate::arch::ops_ext::rad_llm_prepack_q2_0(s, self.tok_embd.ptr as *const u8, self.cfg.vocab_size as i32, self.cfg.n_embd as i32);
+            }
+        } else if self.tok_embd_fmt == 8 && (self.cfg.n_embd & 31) == 0 {
+            unsafe {
+                crate::arch::ops_ext::rad_llm_prepack_q2_0(s, self.tok_embd.ptr as *const u8, -(self.cfg.vocab_size as i32), self.cfg.n_embd as i32);
             }
         }
         if any {

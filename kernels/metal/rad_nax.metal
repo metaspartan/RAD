@@ -2,6 +2,11 @@
 #include <MetalPerformancePrimitives/MetalPerformancePrimitives.h>
 using namespace metal;
 using namespace mpp::tensor_ops;
+template <typename T> struct nax_strip_as { using type = T; };
+#if __METAL_VERSION__ >= 410
+template <typename T> struct nax_strip_as<thread T> { using type = T; };
+#endif
+template <typename T> using nax_unqual_t = typename nax_strip_as<T>::type;
 
 struct q8_1_blk {
     float d;
@@ -112,8 +117,8 @@ kernel void mtl_nax_gemm_q4_0_i8(
     matmul2d<desc_acc, execution_simdgroup> op_acc;
     auto ct_a = op_acc.template get_left_input_cooperative_tensor<int8_t, int8_t, int32_t>();
     auto ct_b = op_acc.template get_right_input_cooperative_tensor<int8_t, int8_t, int32_t>();
-    auto acc0 = op_acc.template get_destination_cooperative_tensor<decltype(ct_a), decltype(ct_b), int32_t>();
-    auto acc1 = op_acc.template get_destination_cooperative_tensor<decltype(ct_a), decltype(ct_b), int32_t>();
+    auto acc0 = op_acc.template get_destination_cooperative_tensor<nax_unqual_t<decltype(ct_a)>, nax_unqual_t<decltype(ct_b)>, int32_t>();
+    auto acc1 = op_acc.template get_destination_cooperative_tensor<nax_unqual_t<decltype(ct_a)>, nax_unqual_t<decltype(ct_b)>, int32_t>();
 
     float cf0[16], cf1[16];
     for (int e = 0; e < 16; ++e) { cf0[e] = 0.0f; cf1[e] = 0.0f; }
@@ -221,7 +226,7 @@ inline void nax_q4_i8_b16_split2(
     matmul2d<desc_acc, execution_simdgroup> op_acc;
     auto ct_a = op_acc.template get_left_input_cooperative_tensor<int8_t, int8_t, int32_t>();
     auto ct_b = op_acc.template get_right_input_cooperative_tensor<int8_t, int8_t, int32_t>();
-    auto acc = op_acc.template get_destination_cooperative_tensor<decltype(ct_a), decltype(ct_b), int32_t>();
+    auto acc = op_acc.template get_destination_cooperative_tensor<nax_unqual_t<decltype(ct_a)>, nax_unqual_t<decltype(ct_b)>, int32_t>();
 
     for (int e = 0; e < 16; ++e) cf[e] = 0.0f;
 
@@ -577,7 +582,7 @@ kernel void mtl_nax_moe_gu_grouped_i8(
     matmul2d<desc_acc, execution_simdgroup> op_acc;
     auto ct_a = op_acc.template get_left_input_cooperative_tensor<int8_t, int8_t, int32_t>();
     auto ct_b = op_acc.template get_right_input_cooperative_tensor<int8_t, int8_t, int32_t>();
-    auto acc = op_acc.template get_destination_cooperative_tensor<decltype(ct_a), decltype(ct_b), int32_t>();
+    auto acc = op_acc.template get_destination_cooperative_tensor<nax_unqual_t<decltype(ct_a)>, nax_unqual_t<decltype(ct_b)>, int32_t>();
 
     float cf[16];
     for (int e = 0; e < 16; ++e) cf[e] = 0.0f;
@@ -760,7 +765,7 @@ kernel void mtl_nax_moe_dn_grouped_i8(
     matmul2d<desc_acc, execution_simdgroup> op_acc;
     auto ct_a = op_acc.template get_left_input_cooperative_tensor<int8_t, int8_t, int32_t>();
     auto ct_b = op_acc.template get_right_input_cooperative_tensor<int8_t, int8_t, int32_t>();
-    auto acc = op_acc.template get_destination_cooperative_tensor<decltype(ct_a), decltype(ct_b), int32_t>();
+    auto acc = op_acc.template get_destination_cooperative_tensor<nax_unqual_t<decltype(ct_a)>, nax_unqual_t<decltype(ct_b)>, int32_t>();
 
     float cf[16];
     for (int e = 0; e < 16; ++e) cf[e] = 0.0f;
@@ -924,7 +929,7 @@ kernel void mtl_nax_dflash2_gu_swiglu_q8(
     matmul2d<desc_acc, execution_simdgroup> op_acc;
     auto ct_a = op_acc.template get_left_input_cooperative_tensor<int8_t, int8_t, int32_t>();
     auto ct_b = op_acc.template get_right_input_cooperative_tensor<int8_t, int8_t, int32_t>();
-    auto acc = op_acc.template get_destination_cooperative_tensor<decltype(ct_a), decltype(ct_b), int32_t>();
+    auto acc = op_acc.template get_destination_cooperative_tensor<nax_unqual_t<decltype(ct_a)>, nax_unqual_t<decltype(ct_b)>, int32_t>();
 
     float cf[16];
     for (int e = 0; e < 16; ++e) cf[e] = 0.0f;
@@ -1088,7 +1093,7 @@ kernel void mtl_nax_gemm_f16_bias(
     tensor<threadgroup half, dextents<int, 2>, tensor_inline> tB(&smB[0][0], dextents<int, 2>(32, 64), array<int, 2>{1, 32});
     constexpr auto desc = matmul2d_descriptor(32, 64, 32, false, true, false, matmul2d_descriptor::mode::multiply_accumulate);
     matmul2d<desc, execution_simdgroups<4>> op;
-    auto acc = op.template get_destination_cooperative_tensor<decltype(tA), decltype(tB), float>();
+    auto acc = op.template get_destination_cooperative_tensor<nax_unqual_t<decltype(tA)>, nax_unqual_t<decltype(tB)>, float>();
     for (ushort e = 0; e < acc.get_capacity(); ++e) acc[e] = 0.0f;
 
     for (int k0 = 0; k0 < p.K; k0 += 32) {
@@ -1203,7 +1208,7 @@ kernel void mtl_nax_attn_prefill(
     constexpr auto pv_desc = matmul2d_descriptor(32, 128, 32, false, false, false, matmul2d_descriptor::mode::multiply_accumulate);
     matmul2d<qk_desc, execution_simdgroups<4>> qk_op;
     matmul2d<pv_desc, execution_simdgroups<4>> pv_op;
-    auto running = pv_op.template get_destination_cooperative_tensor<decltype(tP), decltype(tV), float>();
+    auto running = pv_op.template get_destination_cooperative_tensor<nax_unqual_t<decltype(tP)>, nax_unqual_t<decltype(tV)>, float>();
     for (ushort e = 0; e < running.get_capacity(); ++e) {
         if (running.is_valid_element(e)) running[e] = 0.0f;
     }
@@ -1245,7 +1250,7 @@ kernel void mtl_nax_attn_prefill(
             }
             threadgroup_barrier(mem_flags::mem_threadgroup);
 
-            auto scores = qk_op.template get_destination_cooperative_tensor<decltype(tQ), decltype(tK), float>();
+            auto scores = qk_op.template get_destination_cooperative_tensor<nax_unqual_t<decltype(tQ)>, nax_unqual_t<decltype(tK)>, float>();
             qk_op.run(tQ, tK, scores);
             scores.store(tS);
             threadgroup_barrier(mem_flags::mem_threadgroup);
@@ -1347,7 +1352,7 @@ kernel void mtl_nax_attn_prefill(
             bool direct = (t0 + 32 <= t_end) && (!p.is_swa || slot0 + 32 <= p.max_ctx);
             if (direct) {
                 tensor<device half, dextents<int, 2>, tensor_inline> dK(kh_raw + ulong(slot0) * 128ul, dextents<int, 2>(128, 32), array<int, 2>{1, 128});
-                auto scores = qk_op.template get_destination_cooperative_tensor<decltype(tQ), decltype(dK), float>();
+                auto scores = qk_op.template get_destination_cooperative_tensor<nax_unqual_t<decltype(tQ)>, nax_unqual_t<decltype(dK)>, float>();
                 qk_op.run(tQ, dK, scores);
                 scores.store(tS);
             } else {
@@ -1363,7 +1368,7 @@ kernel void mtl_nax_attn_prefill(
                     }
                 }
                 threadgroup_barrier(mem_flags::mem_threadgroup);
-                auto scores = qk_op.template get_destination_cooperative_tensor<decltype(tQ), decltype(tK), float>();
+                auto scores = qk_op.template get_destination_cooperative_tensor<nax_unqual_t<decltype(tQ)>, nax_unqual_t<decltype(tK)>, float>();
                 qk_op.run(tQ, tK, scores);
                 scores.store(tS);
             }
@@ -1573,8 +1578,8 @@ kernel void mtl_nax_moe_gu_prefill_i8(
     matmul2d<desc_acc, execution_simdgroup> op_acc;
     auto ct_a = op_acc.template get_left_input_cooperative_tensor<int8_t, int8_t, int32_t>();
     auto ct_b = op_acc.template get_right_input_cooperative_tensor<int8_t, int8_t, int32_t>();
-    auto acc0 = op_acc.template get_destination_cooperative_tensor<decltype(ct_a), decltype(ct_b), int32_t>();
-    auto acc1 = op_acc.template get_destination_cooperative_tensor<decltype(ct_a), decltype(ct_b), int32_t>();
+    auto acc0 = op_acc.template get_destination_cooperative_tensor<nax_unqual_t<decltype(ct_a)>, nax_unqual_t<decltype(ct_b)>, int32_t>();
+    auto acc1 = op_acc.template get_destination_cooperative_tensor<nax_unqual_t<decltype(ct_a)>, nax_unqual_t<decltype(ct_b)>, int32_t>();
 
     short2 coord = nax_coord(lane);
     int cx = coord.x >> 2;
@@ -1760,8 +1765,8 @@ kernel void mtl_nax_moe_dn_prefill_i8(
     matmul2d<desc_acc, execution_simdgroup> op_acc;
     auto ct_a = op_acc.template get_left_input_cooperative_tensor<int8_t, int8_t, int32_t>();
     auto ct_b = op_acc.template get_right_input_cooperative_tensor<int8_t, int8_t, int32_t>();
-    auto acc0 = op_acc.template get_destination_cooperative_tensor<decltype(ct_a), decltype(ct_b), int32_t>();
-    auto acc1 = op_acc.template get_destination_cooperative_tensor<decltype(ct_a), decltype(ct_b), int32_t>();
+    auto acc0 = op_acc.template get_destination_cooperative_tensor<nax_unqual_t<decltype(ct_a)>, nax_unqual_t<decltype(ct_b)>, int32_t>();
+    auto acc1 = op_acc.template get_destination_cooperative_tensor<nax_unqual_t<decltype(ct_a)>, nax_unqual_t<decltype(ct_b)>, int32_t>();
 
     short2 coord = nax_coord(lane);
     int cx = coord.x >> 2;

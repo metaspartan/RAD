@@ -3,9 +3,9 @@
 ## Prerequisites
 
 - **Rust** toolchain (`cargo`, edition 2021)
-- **Apple Silicon (macOS):** Xcode Command Line Tools (`xcrun metal`, `clang++`, Metal 4 SDK for M5 NAX; works on M1-M5)
+- **Apple Silicon (macOS):** Xcode Command Line Tools (`xcrun metal`, `clang++`, Metal 4.0 / 4.1 SDK for M5 NAX; works on M1-M5; auto-selects Metal 4.1 on macOS 27+ with automatic fallback to Metal 4.0 on macOS 26, override via `RAD_METAL_VERSION=4.0|4.1`)
 - **AMD GPU (Linux):** ROCm 6.x / 7.x / 10.x (`hipcc`, `libamdhip64`, `libhipblas`, `librocblas`)
-- **NVIDIA GPU (Linux):** CUDA 12.x / 13.x (`nvcc`), `libibverbs-dev` for ConnectX-7 RoCE v2 RDMA
+- **NVIDIA GPU (Linux):** CUDA 12.x / 13.x (`nvcc`), Ampere (`sm_80`/`sm_86`), Ada (`sm_89`), Hopper (`sm_90`), and Blackwell (`sm_100`/`sm_120`/`sm_121`); `libibverbs-dev` for ConnectX-7 RoCE v2 RDMA
 
 ## Model Weights
 
@@ -54,15 +54,16 @@ Common CLI commands:
 ./target/release/rad info -m /path/to/model.gguf
 ```
 
-### NVIDIA CUDA (Multi-Arch Fatbin, FLUX.3 Klein & General LLMs)
+### NVIDIA CUDA (Ampere / Ada / Hopper / Blackwell Auto-Detect & Multi-Arch Fatbin)
 
 ```bash
-# Single GPU architecture (e.g. Blackwell sm_121 / RTX 5090 sm_120 / RTX 4090 sm_89)
-RAD_CUDA_ARCH=sm_121 bash kernels/cuda/build_rad_ops.sh
+# Auto-detect local GPU compute capability via nvidia-smi (A100 sm_80, RTX 3090 sm_86, RTX 4090 sm_89, H100/H200 sm_90, B200 sm_100, RTX 5090 sm_120, DGX Spark sm_121)
+bash kernels/cuda/build_rad_ops.sh
 RAD_BACKEND=cuda cargo build --release --bin rad
 
-# Multi-architecture release fatbin (Ampere -> Blackwell + PTX forward compatibility)
-RAD_CUDA_ARCH=80,86,89,90,100,120 bash kernels/cuda/build_rad_ops.sh
+# Explicit single architecture or full portable multi-arch fatbin (Ampere -> Blackwell + PTX forward compatibility)
+RAD_CUDA_ARCH=all bash kernels/cuda/build_rad_ops.sh
+RAD_CUDA_ARCH=80,86,89,90,100,120,121 bash kernels/cuda/build_rad_ops.sh
 RAD_BACKEND=cuda cargo build --release --bin rad
 
 ./target/release/rad serve --image-model /path/to/flux3-klein --port 6733

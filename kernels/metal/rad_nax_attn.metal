@@ -205,7 +205,7 @@ kernel void mtl_nax_attn_tree_splitk(
     constexpr auto desc_pv64 = matmul2d_descriptor(32, 128, 64, false, false, false, matmul2d_descriptor::mode::multiply_accumulate);
     matmul2d<desc_pv64, execution_simdgroups<4>> op_pv64;
 
-    auto acc_o = op_pv64.template get_destination_cooperative_tensor<decltype(tP64), decltype(tVc), float>();
+    auto acc_o = op_pv64.template get_destination_cooperative_tensor<nax_unqual_t<decltype(tP64)>, nax_unqual_t<decltype(tVc)>, float>();
     for (ushort e = 0; e < acc_o.get_capacity(); ++e) acc_o[e] = 0.0f;
 
     int rbase = int(sg) * 8;
@@ -217,7 +217,7 @@ kernel void mtl_nax_attn_tree_splitk(
         if (direct64) {
             bool all_in_swa = (!p.is_swa) || (pos0 + max_dep - t_base < p.swa_window);
             bool no_rel = (pos0 - (t_base + 63) >= p.rel_extent);
-            auto acc_s = op_qk64.template get_destination_cooperative_tensor<decltype(tQ), decltype(tKc), float>();
+            auto acc_s = op_qk64.template get_destination_cooperative_tensor<nax_unqual_t<decltype(tQ)>, nax_unqual_t<decltype(tKc)>, float>();
             auto sKc = tKc.slice(0, slot0);
             op_qk64.run(tQ, sKc, acc_s);
             acc_s.store(tS64);
@@ -320,7 +320,7 @@ kernel void mtl_nax_attn_tree_splitk(
         bool no_rel = (pos0 - (t_base + n_tile - 1) >= p.rel_extent);
         bool direct = (!p.is_q8kv) && (n_tile == 32) && (!p.is_swa || slot0 + 32 <= p.max_ctx);
 
-        auto acc_s = op_qk32.template get_destination_cooperative_tensor<decltype(tQ), decltype(tKc), float>();
+        auto acc_s = op_qk32.template get_destination_cooperative_tensor<nax_unqual_t<decltype(tQ)>, nax_unqual_t<decltype(tKc)>, float>();
         if (direct) {
             auto sKc = tKc.slice(0, slot0);
             op_qk32.run(tQ, sKc, acc_s);
@@ -492,7 +492,7 @@ kernel void mtl_nax_attn_tree_splitk(
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
 
-        auto acc_s = op_qk32.template get_destination_cooperative_tensor<decltype(tQ), decltype(tKV), float>();
+        auto acc_s = op_qk32.template get_destination_cooperative_tensor<nax_unqual_t<decltype(tQ)>, nax_unqual_t<decltype(tKV)>, float>();
         op_qk32.run(tQ, tKV, acc_s);
         acc_s.store(tS32);
         threadgroup_barrier(mem_flags::mem_threadgroup);
@@ -920,7 +920,7 @@ kernel void mtl_nax_attn_tree_splitk_h16(
     constexpr auto desc_pv = matmul2d_descriptor(32, 128, 32, false, false, false, matmul2d_descriptor::mode::multiply_accumulate);
     matmul2d<desc_pv, execution_simdgroups<4>> op_pv;
 
-    auto acc_o = op_pv.template get_destination_cooperative_tensor<decltype(tP), decltype(tVc), float>();
+    auto acc_o = op_pv.template get_destination_cooperative_tensor<nax_unqual_t<decltype(tP)>, nax_unqual_t<decltype(tVc)>, float>();
     for (ushort e = 0; e < acc_o.get_capacity(); ++e) acc_o[e] = 0.0f;
 
     int rbase = int(sg) * 8;
@@ -931,7 +931,7 @@ kernel void mtl_nax_attn_tree_splitk_h16(
         int slot0 = p.is_swa ? (t_base % p.max_ctx) : t_base;
         bool direct = (!p.is_q8kv) && (n_tile == 32) && (!p.is_swa || slot0 + 32 <= p.max_ctx);
 
-        auto acc_s = op_qk.template get_destination_cooperative_tensor<decltype(tQ), decltype(tKc), float>();
+        auto acc_s = op_qk.template get_destination_cooperative_tensor<nax_unqual_t<decltype(tQ)>, nax_unqual_t<decltype(tKc)>, float>();
         if (direct) {
             auto sKc = tKc.slice(0, slot0);
             op_qk.run(tQ, sKc, acc_s);
@@ -1124,7 +1124,7 @@ kernel void mtl_nax_attn_tree_splitk_h16(
             }
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
-        auto acc_s = op_qk.template get_destination_cooperative_tensor<decltype(tQ), decltype(tKV), float>();
+        auto acc_s = op_qk.template get_destination_cooperative_tensor<nax_unqual_t<decltype(tQ)>, nax_unqual_t<decltype(tKV)>, float>();
         op_qk.run(tQ, tKV, acc_s);
         acc_s.store(tS);
         threadgroup_barrier(mem_flags::mem_threadgroup);
@@ -1321,7 +1321,7 @@ kernel void mtl_nax_dspark_attn_gqa_splitk(
     constexpr auto desc_pv64 = matmul2d_descriptor(32, 128, 64, false, false, false, matmul2d_descriptor::mode::multiply_accumulate);
     matmul2d<desc_pv64, execution_simdgroups<4>> op_pv64;
 
-    auto acc_o = op_pv64.template get_destination_cooperative_tensor<decltype(tP64), decltype(tVc), float>();
+    auto acc_o = op_pv64.template get_destination_cooperative_tensor<nax_unqual_t<decltype(tP64)>, nax_unqual_t<decltype(tVc)>, float>();
     for (ushort e = 0; e < acc_o.get_capacity(); ++e) acc_o[e] = 0.0f;
 
     int rbase = int(sg) * 8;
@@ -1332,7 +1332,7 @@ kernel void mtl_nax_dspark_attn_gqa_splitk(
         int slot0 = p.is_swa ? (t0 % p.max_ctx) : t0;
         bool direct64 = (rem >= 64) && (!p.is_swa || slot0 + 64 <= p.max_ctx);
         if (direct64) {
-            auto acc_s = op_qk64.template get_destination_cooperative_tensor<decltype(tQ), decltype(tKc), float>();
+            auto acc_s = op_qk64.template get_destination_cooperative_tensor<nax_unqual_t<decltype(tQ)>, nax_unqual_t<decltype(tKc)>, float>();
             auto sKc = tKc.slice(0, slot0);
             op_qk64.run(tQ, sKc, acc_s);
             acc_s.store(tS64);
@@ -1384,7 +1384,7 @@ kernel void mtl_nax_dspark_attn_gqa_splitk(
         int n_tile = min(32, rem);
         bool direct = (n_tile == 32) && (!p.is_swa || slot0 + 32 <= p.max_ctx);
 
-        auto acc_s = op_qk32.template get_destination_cooperative_tensor<decltype(tQ), decltype(tKc), float>();
+        auto acc_s = op_qk32.template get_destination_cooperative_tensor<nax_unqual_t<decltype(tQ)>, nax_unqual_t<decltype(tKc)>, float>();
         if (direct) {
             auto sKc = tKc.slice(0, slot0);
             op_qk32.run(tQ, sKc, acc_s);
@@ -1471,7 +1471,7 @@ kernel void mtl_nax_dspark_attn_gqa_splitk(
             }
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
-        auto acc_s = op_qk32.template get_destination_cooperative_tensor<decltype(tQ), decltype(tKV), float>();
+        auto acc_s = op_qk32.template get_destination_cooperative_tensor<nax_unqual_t<decltype(tQ)>, nax_unqual_t<decltype(tKV)>, float>();
         op_qk32.run(tQ, tKV, acc_s);
         acc_s.store(tS32);
         threadgroup_barrier(mem_flags::mem_threadgroup);
@@ -1642,7 +1642,7 @@ kernel void mtl_nax_attn_prefill_q8_64(
     matmul2d<desc_qk, execution_simdgroups<4>> op_qk;
     matmul2d<desc_pv, execution_simdgroups<4>> op_pv;
 
-    auto running = op_pv.template get_destination_cooperative_tensor<decltype(tP), decltype(tKV), float>();
+    auto running = op_pv.template get_destination_cooperative_tensor<nax_unqual_t<decltype(tP)>, nax_unqual_t<decltype(tKV)>, float>();
     for (ushort e = 0; e < running.get_capacity(); ++e) {
         if (running.is_valid_element(e)) running[e] = 0.0f;
     }
@@ -1663,7 +1663,7 @@ kernel void mtl_nax_attn_prefill_q8_64(
             }
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
-        auto acc_s = op_qk.template get_destination_cooperative_tensor<decltype(tQ), decltype(tKV), float>();
+        auto acc_s = op_qk.template get_destination_cooperative_tensor<nax_unqual_t<decltype(tQ)>, nax_unqual_t<decltype(tKV)>, float>();
         op_qk.run(tQ, tKV, acc_s);
         threadgroup_barrier(mem_flags::mem_threadgroup);
         acc_s.store(tS);

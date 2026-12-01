@@ -65,9 +65,12 @@ static constexpr size_t kStageBufSize = 2u * 1024u * 1024u;
 static int g_apple_family = 0;
 static int g_gpu_cores = 0;
 static int g_has_metal4 = 0;
+static int g_metal4_minor = -1;
 static int g_has_nax = 0;
 static uint64_t g_dispatch_gen = 1;
 static RadMtlStream g_default_stream = {nil, nil, nil, nil, nil, false, nullptr};
+static std::mutex g_streams_mtx;
+static std::vector<RadMtlStream*> g_streams;
 static std::mutex g_alloc_mtx;
 static std::map<uintptr_t, BufEntry> g_allocs;
 static std::mutex g_pso_mtx;
@@ -186,40 +189,66 @@ static void init_impl() {
         bool nax_disabled = (nax_env && strcmp(nax_env, "0") == 0);
         bool nax_forced = (nax_env && strcmp(nax_env, "force") == 0);
         if (os_ver.majorVersion >= 26 && !nax_disabled) {
-            MTLCompileOptions* opts4 = [[MTLCompileOptions alloc] init];
-            if (@available(macOS 15.0, *)) {
-                opts4.mathMode = MTLMathModeFast;
-            }
-            NSUInteger lang4 = (4u << 16) + 0u;
-            opts4.languageVersion = (MTLLanguageVersion)lang4;
             NSString* nax_src = [NSString stringWithUTF8String:RAD_METAL_NAX_SHADERS];
+            const char* mver_env = getenv("RAD_METAL_VERSION");
+            int max_minor = (os_ver.majorVersion >= 28) ? 2 : ((os_ver.majorVersion >= 27) ? 1 : 0);
+            if (mver_env && strcmp(mver_env, "4.0") == 0) {
+                max_minor = 0;
+            } else if (mver_env && strcmp(mver_env, "4.1") == 0) {
+                max_minor = 1;
+            } else if (mver_env && strcmp(mver_env, "4.2") == 0) {
+                max_minor = 2;
+            }
             NSError* nax_err = nil;
-            g_nax_lib = [g_dev newLibraryWithSource:nax_src options:opts4 error:&nax_err];
-            if (g_nax_lib) {
-                g_has_metal4 = 1;
-                if (g_apple_family >= 10 || nax_forced) {
-                    g_has_nax = 1;
+            for (int minor = max_minor; minor >= 0 && !g_nax_lib; --minor) {
+                MTLCompileOptions* opts4 = [[MTLCompileOptions alloc] init];
+                if (@available(macOS 15.0, *)) {
+                    opts4.mathMode = MTLMathModeFast;
                 }
-            } else if (nax_err) {
+                NSUInteger lang4 = (4u << 16) + (NSUInteger)minor;
+                opts4.languageVersion = (MTLLanguageVersion)lang4;
+                nax_err = nil;
+                g_nax_lib = [g_dev newLibraryWithSource:nax_src options:opts4 error:&nax_err];
+                if (g_nax_lib) {
+                    g_has_metal4 = 1;
+                    g_metal4_minor = minor;
+                    if (g_apple_family >= 10 || nax_forced) {
+                        g_has_nax = 1;
+                    }
+                }
+            }
+            if (!g_nax_lib && nax_err) {
                 fprintf(stderr, "[rad-metal] Metal 4 NAX shaders skipped: %s\n",
                         nax_err.localizedDescription.UTF8String);
             }
         }
 
-        printf("[rad-metal] device=%s family=Apple%d cores=%d unified=%d maxWorkingSet=%.1fGB metal4=%d nax=%d ane=%d\n",
-               g_dev.name.UTF8String,
-               g_apple_family,
-               g_gpu_cores,
-               (int)g_dev.hasUnifiedMemory,
-               (double)g_dev.recommendedMaxWorkingSetSize / 1e9,
-               g_has_metal4,
-               g_has_nax,
-               rad_ane_enabled());
+        if (g_has_metal4) {
+            printf("[rad-metal] device=%s family=Apple%d cores=%d unified=%d maxWorkingSet=%.1fGB metal4=4.%d nax=%d ane=%d\n",
+                   g_dev.name.UTF8String,
+                   g_apple_family,
+                   g_gpu_cores,
+                   (int)g_dev.hasUnifiedMemory,
+                   (double)g_dev.recommendedMaxWorkingSetSize / 1e9,
+                   g_metal4_minor,
+                   g_has_nax,
+                   rad_ane_enabled());
+        } else {
+            printf("[rad-metal] device=%s family=Apple%d cores=%d unified=%d maxWorkingSet=%.1fGB metal4=0 nax=%d ane=%d\n",
+                   g_dev.name.UTF8String,
+                   g_apple_family,
+                   g_gpu_cores,
+                   (int)g_dev.hasUnifiedMemory,
+                   (double)g_dev.recommendedMaxWorkingSetSize / 1e9,
+                   g_has_nax,
+                   rad_ane_enabled());
+        }
         fflush(stdout);
     }
 }
 
 int rad_mtl_has_metal4(void) { rad_mtl_init(); return g_has_metal4; }
+int rad_mtl_metal4_minor(void) { rad_mtl_init(); return g_metal4_minor; }
 int rad_mtl_has_nax(void) { rad_mtl_init(); return g_has_nax; }
 int rad_mtl_apple_family(void) { rad_mtl_init(); return g_apple_family; }
 int rad_mtl_gpu_cores(void) { rad_mtl_init(); return g_gpu_cores; }
@@ -428,6 +457,22 @@ static void sync_all_if_needed(hipStream_t stream) {
     }
 }
 
+static void sync_all_streams() {
+    if (g_default_stream.cmd || g_default_stream.last_committed) {
+        rad_mtl_sync(nullptr);
+    }
+    std::vector<RadMtlStream*> live;
+    {
+        std::lock_guard<std::mutex> lk(g_streams_mtx);
+        live = g_streams;
+    }
+    for (RadMtlStream* s : live) {
+        if (s && (s->cmd || s->last_committed)) {
+            rad_mtl_sync(reinterpret_cast<hipStream_t>(s));
+        }
+    }
+}
+
 void rad_mtl_dispatch_tgmem(
     hipStream_t stream,
     const char* kernel_name,
@@ -549,7 +594,7 @@ int hipMalloc(void** ptr, size_t size) {
 
 int hipFree(void* ptr) {
     if (!ptr) return 0;
-    sync_all_if_needed(nullptr);
+    sync_all_streams();
     uintptr_t addr = reinterpret_cast<uintptr_t>(ptr);
     std::lock_guard<std::mutex> lk(g_alloc_mtx);
     auto it = g_allocs.lower_bound(addr + 1);
@@ -571,7 +616,7 @@ int hipHostFree(void* ptr) {
 int hipMemcpy(void* dst, const void* src, size_t size, int kind) {
     (void)kind;
     if (size == 0) return 0;
-    sync_all_if_needed(nullptr);
+    sync_all_streams();
     memcpy(dst, src, size);
     return 0;
 }
@@ -645,6 +690,10 @@ int hipMemcpyAsync(void* dst, const void* src, size_t size, int kind, hipStream_
 int hipStreamCreate(hipStream_t* s) {
     rad_mtl_init();
     RadMtlStream* st = new RadMtlStream{nil, nil, nil, nil, nil, false, nullptr};
+    {
+        std::lock_guard<std::mutex> lk(g_streams_mtx);
+        g_streams.push_back(st);
+    }
     *s = reinterpret_cast<hipStream_t>(st);
     return 0;
 }

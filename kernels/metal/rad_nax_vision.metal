@@ -41,7 +41,7 @@ kernel void mtl_nax_gemm_f16_bias_128x64(
     tensor<device half, dextents<int, 2>, tensor_inline> tB(W, dextents<int, 2>(p.K, p.N));
     constexpr auto desc = matmul2d_descriptor(128, 64, 64, false, true, false, matmul2d_descriptor::mode::multiply_accumulate);
     matmul2d<desc, execution_simdgroups<4>> op;
-    auto acc = op.template get_destination_cooperative_tensor<decltype(tA), decltype(tB), float>();
+    auto acc = op.template get_destination_cooperative_tensor<nax_unqual_t<decltype(tA)>, nax_unqual_t<decltype(tB)>, float>();
     for (ushort e = 0; e < acc.get_capacity(); ++e) acc[e] = 0.0f;
     for (int k0 = 0; k0 < p.K; k0 += 64) {
         auto sA = tA.slice(k0, m0);
@@ -103,7 +103,7 @@ kernel void mtl_nax_gemm_f16_bias_128x128_8sg(
     tensor<device half, dextents<int, 2>, tensor_inline> tB(W, dextents<int, 2>(p.K, p.N));
     constexpr auto desc = matmul2d_descriptor(128, 128, 64, false, true, false, matmul2d_descriptor::mode::multiply_accumulate);
     matmul2d<desc, execution_simdgroups<8>> op;
-    auto acc = op.template get_destination_cooperative_tensor<decltype(tA), decltype(tB), float>();
+    auto acc = op.template get_destination_cooperative_tensor<nax_unqual_t<decltype(tA)>, nax_unqual_t<decltype(tB)>, float>();
     for (ushort e = 0; e < acc.get_capacity(); ++e) acc[e] = 0.0f;
     for (int k0 = 0; k0 < p.K; k0 += 64) {
         auto sA = tA.slice(k0, m0);
@@ -254,7 +254,7 @@ kernel void mtl_nax_gemm_i8_bias_128x128_8sg(
     tensor<device int8_t, dextents<int, 2>, tensor_inline> tB(W, dextents<int, 2>(p.K, n_pad));
     constexpr auto desc = matmul2d_descriptor(128, 128, 64, false, true, false, matmul2d_descriptor::mode::multiply_accumulate);
     matmul2d<desc, execution_simdgroups<8>> op;
-    auto acc = op.template get_destination_cooperative_tensor<decltype(tA), decltype(tB), int32_t>();
+    auto acc = op.template get_destination_cooperative_tensor<nax_unqual_t<decltype(tA)>, nax_unqual_t<decltype(tB)>, int32_t>();
     for (ushort e = 0; e < acc.get_capacity(); ++e) acc[e] = 0;
     for (int k0 = 0; k0 < p.K; k0 += 64) {
         auto sA = tA.slice(k0, m0);

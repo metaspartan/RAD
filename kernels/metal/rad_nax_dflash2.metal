@@ -61,7 +61,7 @@ kernel void mtl_nax_dflash2_qkv_q4_tp_f16(
     constexpr auto desc = matmul2d_descriptor(16, 32, 32, false, true, false, matmul2d_descriptor::mode::multiply_accumulate);
     matmul2d<desc, execution_simdgroup> op;
     auto ct_b = op.template get_right_input_cooperative_tensor<half, half, float>();
-    auto acc = op.template get_destination_cooperative_tensor<decltype(tA), decltype(ct_b), float>();
+    auto acc = op.template get_destination_cooperative_tensor<nax_unqual_t<decltype(tA)>, nax_unqual_t<decltype(ct_b)>, float>();
     for (ushort e = 0; e < acc.get_capacity(); ++e) acc[e] = 0.0f;
 
     int b = int(sg);
@@ -131,7 +131,7 @@ kernel void mtl_nax_dflash2_gu_swiglu_q4_tp_f16(
     constexpr auto desc = matmul2d_descriptor(16, 32, 32, false, true, false, matmul2d_descriptor::mode::multiply_accumulate);
     matmul2d<desc, execution_simdgroup> op;
     auto ct_b = op.template get_right_input_cooperative_tensor<half, half, float>();
-    auto acc = op.template get_destination_cooperative_tensor<decltype(tA), decltype(ct_b), float>();
+    auto acc = op.template get_destination_cooperative_tensor<nax_unqual_t<decltype(tA)>, nax_unqual_t<decltype(ct_b)>, float>();
     for (ushort e = 0; e < acc.get_capacity(); ++e) acc[e] = 0.0f;
 
     int b = int(sg & 1u);
@@ -205,7 +205,7 @@ kernel void mtl_nax_dflash2_proj_conv_add_q4_tp_f16(
     constexpr auto desc = matmul2d_descriptor(16, 32, 32, false, true, false, matmul2d_descriptor::mode::multiply_accumulate);
     matmul2d<desc, execution_simdgroup> op;
     auto ct_b = op.template get_right_input_cooperative_tensor<half, half, float>();
-    auto acc = op.template get_destination_cooperative_tensor<decltype(tA), decltype(ct_b), float>();
+    auto acc = op.template get_destination_cooperative_tensor<nax_unqual_t<decltype(tA)>, nax_unqual_t<decltype(ct_b)>, float>();
     for (ushort e = 0; e < acc.get_capacity(); ++e) acc[e] = 0.0f;
 
     int b = int(sg);
@@ -294,7 +294,7 @@ kernel void mtl_nax_dflash2_qkv_f16(
     tensor<device half, dextents<int, 2>, tensor_inline> tB(W, dextents<int, 2>(p.k_dim, n_out));
     constexpr auto desc = matmul2d_descriptor(16, 32, 64, false, true, false, matmul2d_descriptor::mode::multiply_accumulate);
     matmul2d<desc, execution_simdgroup> op;
-    auto acc = op.template get_destination_cooperative_tensor<decltype(tA), decltype(tB), float>();
+    auto acc = op.template get_destination_cooperative_tensor<nax_unqual_t<decltype(tA)>, nax_unqual_t<decltype(tB)>, float>();
     for (ushort e = 0; e < acc.get_capacity(); ++e) acc[e] = 0.0f;
 
     for (int k0 = int(sg) * 64; k0 < p.k_dim; k0 += 128) {
@@ -334,7 +334,7 @@ kernel void mtl_nax_dflash2_gu_swiglu_f16(
     tensor<device half, dextents<int, 2>, tensor_inline> tB(W, dextents<int, 2>(p.k_dim, p.n_ff));
     constexpr auto desc = matmul2d_descriptor(16, 32, 64, false, true, false, matmul2d_descriptor::mode::multiply_accumulate);
     matmul2d<desc, execution_simdgroup> op;
-    auto acc = op.template get_destination_cooperative_tensor<decltype(tA), decltype(tB), float>();
+    auto acc = op.template get_destination_cooperative_tensor<nax_unqual_t<decltype(tA)>, nax_unqual_t<decltype(tB)>, float>();
     for (ushort e = 0; e < acc.get_capacity(); ++e) acc[e] = 0.0f;
 
     for (int k0 = int(sg & 1u) * 64; k0 < p.k_dim; k0 += 128) {
@@ -377,7 +377,7 @@ kernel void mtl_nax_dflash2_proj_conv_add_f16(
     tensor<device half, dextents<int, 2>, tensor_inline> tB(W, dextents<int, 2>(p.k_dim, p.n_embd));
     constexpr auto desc = matmul2d_descriptor(16, 32, 64, false, true, false, matmul2d_descriptor::mode::multiply_accumulate);
     matmul2d<desc, execution_simdgroup> op;
-    auto acc = op.template get_destination_cooperative_tensor<decltype(tA), decltype(tB), float>();
+    auto acc = op.template get_destination_cooperative_tensor<nax_unqual_t<decltype(tA)>, nax_unqual_t<decltype(tB)>, float>();
     for (ushort e = 0; e < acc.get_capacity(); ++e) acc[e] = 0.0f;
 
     for (int k0 = int(sg) * 64; k0 < p.k_dim; k0 += 256) {

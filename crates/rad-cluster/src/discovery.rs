@@ -222,7 +222,9 @@ fn probe_hardware_profile() -> (String, String, u64, f64) {
             .and_then(|o| String::from_utf8(o.stdout).ok())
             .and_then(|s| s.trim().parse::<u64>().ok())
             .unwrap_or(64 * 1024 * 1024 * 1024);
-        let bw = if chip.contains("M5 Max") {
+        let bw = if chip.contains("M5 Ultra") {
+            1228.0
+        } else if chip.contains("M5 Max") {
             614.0
         } else if chip.contains("M4 Max") || chip.contains("M3 Max") {
             546.0
@@ -253,14 +255,32 @@ fn probe_hardware_profile() -> (String, String, u64, f64) {
                         .and_then(|x| x.parse::<u64>().ok())
                         .map(|mb| mb * 1024 * 1024)
                         .unwrap_or_else(|| (linux_mem_total_bytes() * 3) / 4);
-                    let bw = if name.contains("GB10") {
-                        273.0
-                    } else if name.contains("5090") {
-                        1792.0
-                    } else if name.contains("6000") && name.contains("PRO") {
+                    let bw = if name.contains("B200") || name.contains("B100") || name.contains("GB200") {
+                        8000.0
+                    } else if name.contains("H200") {
+                        4800.0
+                    } else if name.contains("H100") {
+                        3350.0
+                    } else if name.contains("A100") {
+                        2039.0
+                    } else if name.contains("5090") || (name.contains("6000") && name.contains("PRO")) {
                         1792.0
                     } else if name.contains("4090") {
                         1008.0
+                    } else if name.contains("3090") {
+                        936.0
+                    } else if name.contains("L40") {
+                        864.0
+                    } else if name.contains("A6000") {
+                        768.0
+                    } else if name.contains("3080") {
+                        760.0
+                    } else if name.contains("4080") {
+                        717.0
+                    } else if name.contains("A40") {
+                        696.0
+                    } else if name.contains("GB10") {
+                        273.0
                     } else {
                         500.0
                     };

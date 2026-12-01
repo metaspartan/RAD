@@ -573,7 +573,44 @@ extern "C" int rad_qkvrg_q4_b1(hipStream_t s, const uint8_t* wq, const uint8_t* 
     return 0;
 }
 
+extern "C" __global__ void gemv_q4_b1_w32_k(const uint8_t* __restrict__ W,
+                                            const q8_1_blk* __restrict__ Xq,
+                                            float* __restrict__ Y,
+                                            int n, int k) {
+    int wid = threadIdx.x >> 5;
+    int lane = threadIdx.x & 31;
+    int r0 = blockIdx.x * 8 + wid * 2;
+    if (r0 >= n) return;
+    int r1 = r0 + 1;
+    int r1c = (r1 < n) ? r1 : (n - 1);
+    int nblk = k >> 5;
+    size_t rbytes = q4_soa_row_bytes(nblk);
+    const uint8_t* wr0 = W + (size_t)r0 * rbytes;
+    const uint8_t* wr1 = W + (size_t)r1c * rbytes;
+    const uint4* q0 = reinterpret_cast<const uint4*>(wr0);
+    const __half* d0 = reinterpret_cast<const __half*>(wr0 + (size_t)nblk * 16);
+    const uint4* q1 = reinterpret_cast<const uint4*>(wr1);
+    const __half* d1 = reinterpret_cast<const __half*>(wr1 + (size_t)nblk * 16);
+    float s0 = 0.0f;
+    float s1 = 0.0f;
+    for (int b = lane; b < nblk; b += 32) {
+        q8_1_blk xb = Xq[b];
+        s0 += dot_q4_soa_q8_1_blk(q0[b], __half2float(d0[b]), xb);
+        s1 += dot_q4_soa_q8_1_blk(q1[b], __half2float(d1[b]), xb);
+    }
+    s0 = s_warp_sum32(s0);
+    s1 = s_warp_sum32(s1);
+    if (lane == 0) {
+        Y[r0] = s0;
+        if (r1 < n) Y[r1] = s1;
+    }
+}
+
 extern "C" int rad_gemv_q4_b1(hipStream_t s, const uint8_t* W, const void* Xq, float* Y, int n, int k) {
+    if ((k >> 5) > 96) {
+        gemv_q4_b1_w32_k<<<dim3((n + 7) / 8), dim3(128), 0, s>>>(W, (const q8_1_blk*)Xq, Y, n, k);
+        return 0;
+    }
     gemv_q4_b1_8_k<<<dim3((n + 15) / 16), dim3(128), 0, s>>>(W, (const q8_1_blk*)Xq, Y, n, k);
     return 0;
 }
