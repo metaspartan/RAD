@@ -607,25 +607,43 @@ __global__ void argmax_f16_stage2_k(
     int n_blks
 ) {
     int mr = blockIdx.x;
-    if (threadIdx.x != 0) return;
+    int lane = threadIdx.x;
     const float* bv_row = blk_vals + (size_t)mr * n_blks;
     const int* bi_row = blk_ids + (size_t)mr * n_blks;
     float bv = -1e30f;
     int bi = 0;
-    for (int i = 0; i < n_blks; ++i) {
-        if (bv_row[i] > bv) {
-            bv = bv_row[i];
-            bi = bi_row[i];
+    for (int i = lane; i < n_blks; i += 32) {
+        float v = bv_row[i];
+        int id = bi_row[i];
+        if (v > bv || (v == bv && id < bi)) {
+            bv = v;
+            bi = id;
         }
     }
-    out_val[mr] = bv;
-    out_id[mr] = bi;
+    #pragma unroll
+    for (int m = 16; m > 0; m >>= 1) {
+        float ov = __shfl_xor_sync(0xFFFFFFFFu, bv, m);
+        int oi = __shfl_xor_sync(0xFFFFFFFFu, bi, m);
+        if (ov > bv || (ov == bv && oi < bi)) {
+            bv = ov;
+            bi = oi;
+        }
+    }
+    if (lane == 0) {
+        out_val[mr] = bv;
+        out_id[mr] = bi;
+    }
 }
 
 __global__ void add_f16_k(half* __restrict__ dst, const half* __restrict__ src, int N) {
-    int i = blockIdx.x * blockDim.x + threadIdx.x;
-    if (i < N) {
-        dst[i] = __float2half(__half2float(dst[i]) + __half2float(src[i]));
+    int i2 = blockIdx.x * blockDim.x + threadIdx.x;
+    int n2 = N >> 1;
+    if (i2 < n2) {
+        half2* d2 = reinterpret_cast<half2*>(dst);
+        const half2* s2 = reinterpret_cast<const half2*>(src);
+        d2[i2] = __hadd2(d2[i2], s2[i2]);
+    } else if (i2 == n2 && (N & 1)) {
+        dst[N - 1] = __hadd(dst[N - 1], src[N - 1]);
     }
 }
 
@@ -986,7 +1004,7 @@ void rad_cuda_argmax_f16(
     int n_blks = (N + 1023) / 1024;
     dim3 g1(n_blks, M);
     argmax_f16_stage1_k<<<g1, 256, 0, stream>>>(logits, blk_vals, blk_ids, N, n_blks);
-    argmax_f16_stage2_k<<<M, 1, 0, stream>>>(blk_vals, blk_ids, out_val, out_id, n_blks);
+    argmax_f16_stage2_k<<<M, 32, 0, stream>>>(blk_vals, blk_ids, out_val, out_id, n_blks);
 }
 
 __device__ __forceinline__ void dspark_mma_m16n8k16_f32(
@@ -1752,7 +1770,8 @@ void rad_cuda_markov_argmax_conf_f16(
 }
 
 void rad_cuda_add_f16(half* dst, const half* src, int N, cudaStream_t stream) {
-    add_f16_k<<<(N + 255) / 256, 256, 0, stream>>>(dst, src, N);
+    int n2 = (N + 1) >> 1;
+    add_f16_k<<<(n2 + 255) / 256, 256, 0, stream>>>(dst, src, N);
 }
 
 }

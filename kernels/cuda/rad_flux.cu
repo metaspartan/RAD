@@ -270,12 +270,14 @@ extern "C" __global__ void rad_flux_bidir_attn_tc_k(
     int stride_tok = n_head * dh;
     float q_scale = rsqrtf((float)dh) * LOG2E_CU;
 
-    __shared__ half sm_q[32][128];
-    __shared__ half sm_k[32][128];
-    __shared__ half sm_v[32][128];
-    __shared__ float sm_s[32][32];
-    __shared__ half sm_p[32][32];
-    __shared__ float sm_o[32][128];
+    __shared__ half sm_q[32][136];
+    __shared__ half sm_v[32][136];
+    __shared__ union {
+        half k[32][136];
+        float o[32][132];
+    } sm_ko;
+    __shared__ float sm_s[32][36];
+    __shared__ half sm_p[32][40];
     __shared__ float sm_m[32];
     __shared__ float sm_l[32];
     __shared__ float sm_eo[32];
@@ -285,17 +287,14 @@ extern "C" __global__ void rad_flux_bidir_attn_tc_k(
         int r = idx4 >> 5;
         int d = (idx4 & 31) * 4;
         int gt = q0 + r;
+        half2* dq = reinterpret_cast<half2*>(&sm_q[r][d]);
         if (gt < seq_len) {
             float4 fv = *reinterpret_cast<const float4*>(q + (size_t)gt * stride_tok + (size_t)h * dh + d);
-            sm_q[r][d + 0] = __float2half(fv.x * q_scale);
-            sm_q[r][d + 1] = __float2half(fv.y * q_scale);
-            sm_q[r][d + 2] = __float2half(fv.z * q_scale);
-            sm_q[r][d + 3] = __float2half(fv.w * q_scale);
+            dq[0] = __float22half2_rn(make_float2(fv.x * q_scale, fv.y * q_scale));
+            dq[1] = __float22half2_rn(make_float2(fv.z * q_scale, fv.w * q_scale));
         } else {
-            sm_q[r][d + 0] = __float2half(0.0f);
-            sm_q[r][d + 1] = __float2half(0.0f);
-            sm_q[r][d + 2] = __float2half(0.0f);
-            sm_q[r][d + 3] = __float2half(0.0f);
+            dq[0] = __float2half2_rn(0.0f);
+            dq[1] = __float2half2_rn(0.0f);
         }
     }
     if (tid < 32) {
@@ -318,27 +317,20 @@ extern "C" __global__ void rad_flux_bidir_attn_tc_k(
         for (int idx4 = tid; idx4 < 32 * 32; idx4 += 128) {
             int r = idx4 >> 5;
             int d = (idx4 & 31) * 4;
+            half2* dk = reinterpret_cast<half2*>(&sm_ko.k[r][d]);
+            half2* dv = reinterpret_cast<half2*>(&sm_v[r][d]);
             if (r < klim) {
                 size_t koff = (size_t)(k0 + r) * stride_tok + (size_t)h * dh + d;
                 float4 kv = *reinterpret_cast<const float4*>(k + koff);
                 float4 vv = *reinterpret_cast<const float4*>(v + koff);
-                sm_k[r][d + 0] = __float2half(kv.x);
-                sm_k[r][d + 1] = __float2half(kv.y);
-                sm_k[r][d + 2] = __float2half(kv.z);
-                sm_k[r][d + 3] = __float2half(kv.w);
-                sm_v[r][d + 0] = __float2half(vv.x);
-                sm_v[r][d + 1] = __float2half(vv.y);
-                sm_v[r][d + 2] = __float2half(vv.z);
-                sm_v[r][d + 3] = __float2half(vv.w);
+                dk[0] = __float22half2_rn(make_float2(kv.x, kv.y));
+                dk[1] = __float22half2_rn(make_float2(kv.z, kv.w));
+                dv[0] = __float22half2_rn(make_float2(vv.x, vv.y));
+                dv[1] = __float22half2_rn(make_float2(vv.z, vv.w));
             } else {
-                sm_k[r][d + 0] = __float2half(0.0f);
-                sm_k[r][d + 1] = __float2half(0.0f);
-                sm_k[r][d + 2] = __float2half(0.0f);
-                sm_k[r][d + 3] = __float2half(0.0f);
-                sm_v[r][d + 0] = __float2half(0.0f);
-                sm_v[r][d + 1] = __float2half(0.0f);
-                sm_v[r][d + 2] = __float2half(0.0f);
-                sm_v[r][d + 3] = __float2half(0.0f);
+                half2 z2 = __float2half2_rn(0.0f);
+                dk[0] = z2; dk[1] = z2;
+                dv[0] = z2; dv[1] = z2;
             }
         }
         __syncthreads();
@@ -349,11 +341,11 @@ extern "C" __global__ void rad_flux_bidir_attn_tc_k(
         for (int db = 0; db < 8; ++db) {
             wmma::fragment<wmma::matrix_a, 16, 16, 16, half, wmma::row_major> q_frag;
             wmma::fragment<wmma::matrix_b, 16, 16, 16, half, wmma::col_major> k_frag;
-            wmma::load_matrix_sync(q_frag, &sm_q[wr * 16][db * 16], 128);
-            wmma::load_matrix_sync(k_frag, &sm_k[wc * 16][db * 16], 128);
+            wmma::load_matrix_sync(q_frag, &sm_q[wr * 16][db * 16], 136);
+            wmma::load_matrix_sync(k_frag, &sm_ko.k[wc * 16][db * 16], 136);
             wmma::mma_sync(s_frag, q_frag, k_frag, s_frag);
         }
-        wmma::store_matrix_sync(&sm_s[wr * 16][wc * 16], s_frag, 32, wmma::mem_row_major);
+        wmma::store_matrix_sync(&sm_s[wr * 16][wc * 16], s_frag, 36, wmma::mem_row_major);
         __syncthreads();
 
         int rbase = wid * 8;
@@ -381,7 +373,7 @@ extern "C" __global__ void rad_flux_bidir_attn_tc_k(
         if ((sm_any[0] | sm_any[1] | sm_any[2] | sm_any[3]) != 0) {
 #pragma unroll
             for (int cb = 0; cb < 4; ++cb) {
-                wmma::store_matrix_sync(&sm_o[wr * 16][col_base + cb * 16], o_frag[cb], 128, wmma::mem_row_major);
+                wmma::store_matrix_sync(&sm_ko.o[wr * 16][col_base + cb * 16], o_frag[cb], 132, wmma::mem_row_major);
             }
             __syncthreads();
             for (int idx4 = tid; idx4 < 32 * 32; idx4 += 128) {
@@ -389,16 +381,16 @@ extern "C" __global__ void rad_flux_bidir_attn_tc_k(
                 int d = (idx4 & 31) * 4;
                 float eo = sm_eo[r];
                 if (eo != 1.0f) {
-                    sm_o[r][d + 0] *= eo;
-                    sm_o[r][d + 1] *= eo;
-                    sm_o[r][d + 2] *= eo;
-                    sm_o[r][d + 3] *= eo;
+                    sm_ko.o[r][d + 0] *= eo;
+                    sm_ko.o[r][d + 1] *= eo;
+                    sm_ko.o[r][d + 2] *= eo;
+                    sm_ko.o[r][d + 3] *= eo;
                 }
             }
             __syncthreads();
 #pragma unroll
             for (int cb = 0; cb < 4; ++cb) {
-                wmma::load_matrix_sync(o_frag[cb], &sm_o[wr * 16][col_base + cb * 16], 128, wmma::mem_row_major);
+                wmma::load_matrix_sync(o_frag[cb], &sm_ko.o[wr * 16][col_base + cb * 16], 132, wmma::mem_row_major);
             }
         }
 
@@ -409,8 +401,8 @@ extern "C" __global__ void rad_flux_bidir_attn_tc_k(
             for (int ks = 0; ks < 2; ++ks) {
                 wmma::fragment<wmma::matrix_a, 16, 16, 16, half, wmma::row_major> p_frag;
                 wmma::fragment<wmma::matrix_b, 16, 16, 16, half, wmma::row_major> v_frag;
-                wmma::load_matrix_sync(p_frag, &sm_p[wr * 16][ks * 16], 32);
-                wmma::load_matrix_sync(v_frag, &sm_v[ks * 16][c_off], 128);
+                wmma::load_matrix_sync(p_frag, &sm_p[wr * 16][ks * 16], 40);
+                wmma::load_matrix_sync(v_frag, &sm_v[ks * 16][c_off], 136);
                 wmma::mma_sync(o_frag[cb], p_frag, v_frag, o_frag[cb]);
             }
         }
@@ -419,7 +411,7 @@ extern "C" __global__ void rad_flux_bidir_attn_tc_k(
 
 #pragma unroll
     for (int cb = 0; cb < 4; ++cb) {
-        wmma::store_matrix_sync(&sm_o[wr * 16][col_base + cb * 16], o_frag[cb], 128, wmma::mem_row_major);
+        wmma::store_matrix_sync(&sm_ko.o[wr * 16][col_base + cb * 16], o_frag[cb], 132, wmma::mem_row_major);
     }
     __syncthreads();
 
@@ -430,10 +422,10 @@ extern "C" __global__ void rad_flux_bidir_attn_tc_k(
         if (gt < seq_len) {
             float inv_l = sm_l[r] > 0.0f ? (1.0f / sm_l[r]) : 0.0f;
             float4 ov = make_float4(
-                sm_o[r][d + 0] * inv_l,
-                sm_o[r][d + 1] * inv_l,
-                sm_o[r][d + 2] * inv_l,
-                sm_o[r][d + 3] * inv_l);
+                sm_ko.o[r][d + 0] * inv_l,
+                sm_ko.o[r][d + 1] * inv_l,
+                sm_ko.o[r][d + 2] * inv_l,
+                sm_ko.o[r][d + 3] * inv_l);
             *reinterpret_cast<float4*>(out + (size_t)gt * stride_tok + (size_t)h * dh + d) = ov;
         }
     }

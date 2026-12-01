@@ -5,8 +5,7 @@
 #include <math.h>
 
 __device__ __forceinline__ uint32_t pf_fshift(uint32_t b, uint32_t a, int shift) {
-    uint64_t merged = ((uint64_t)a << 32) | (uint64_t)b;
-    return (uint32_t)(merged >> shift);
+    return __funnelshift_r(b, a, shift);
 }
 
 __device__ __forceinline__ half2 pf_decode_mul1_2(uint32_t idx0, uint32_t idx1) {

@@ -35,7 +35,7 @@ Measured on an idle Apple M5 Max (128 GB), `max_tokens=256`, `temperature=0.0`, 
 | **Short Cold TTFT** | **`76.0 ms`** | `86.8 ms` | **`-12.4%`** |
 | **Long 3K Cold TTFT** | **`864.3 ms`** *(single-chunk 4096 + `direct128` + `128x128x128` `I8`)* | `1,053.6 ms` | **`-189.3 ms (1.22x faster)`** |
 | **Warm Checkpoint TTFT** | **`7.7 ms`** | `66.2 ms` | **`8.6x faster`** |
-| **No-Spec `tg128` (`d=0` / `d=2048`)** | **`104.1 tok/s`** / **`78.3 tok/s`** | `90.7` / `66.6` *(prev RAD)* | **`+14.8%`** / **`+17.6%`** *(8-warp `half4` NAX MoE + `short4` Q8 LM head + 8-SG Q4 + Split-K)* |
+| **No-Spec `tg128` (`d=0` / `d=2048`)** | **`104.7 tok/s`** *(`106.2` CLI)* / **`78.3 tok/s`** | `90.7` / `66.6` *(prev RAD)* | **`+15.4%`** / **`+17.6%`** *(8-warp `half2`/`half4` NAX MoE + warp-parallel `mix_batch_1_576` + `short4` Q8 LM head + Split-K)* |
 | **No-Spec Prefill (`pp512` / `pp2048`)** | **`3,166.8`** / **`3,885.9 tok/s`** (`36.1 ms` short TTFT) | `3,129.0` / `3,791.7` *(prev RAD)* | `128x128x128` `I8` NAX + `direct128` FlashAttn + FP16 MoE slot reduce (`+94.2 tok/s` `pp2048`) |
 | **Multi-User `B=8` / `B=16` / `B=32` (No-Spec)** | **`669.8`** / **`1,276.3`** / **`1,235.0 agg tok/s`** | `747.4` *(prev `B=32`)* | **`+65.2%`** on `B=32` (`25.9 ms` ITL, single-read `32x32x32` NAX `b32` Q4 GEMM & QKVRG) |
 
@@ -56,7 +56,7 @@ Head-to-head multimodal benchmark on the same M5 Max, same `Inkling-2-Mini-UD-Q4
 
 ![Apple M5 Max FLUX.3 Klein 5.6B Image Generation Comparison](../assets/rad_m5max_flux3.svg)
 
-End-to-end wall time including Qwen3 text encoding (cold prompt + 16-entry LRU warm prompt cache), cached GPU 4D RoPE tables, zero inter-step syncs (async `TimestepEmbedder` + precomputed zero-temb), DiT denoising (`113.5 TOPS` `K=128` TG-staged coalesced `uint4` `ff_in` -> `half4` SwiGLU-INT8 + `102.9 TOPS` `128x128x128` 8-SG INT8 NAX + fused AdaLN-to-INT8 + fused QK-RoPE-INT8 + 2-stage coalesced V-scale + `fma` fast-path `32x128` SageAttention2 + FP16-cached modulation GEMV), and persistent 5-buffer scratch-pooled single-pass `K=128` `128x128_8sg` coalesced `float4` CHW W8A8 INT8 tiled VAE decoding (zero per-image GPU malloc/free churn, fused GroupNorm+amax, 4-row 3x3 im2col, single-pass 4-chunk 512ch mid-attention) vs `mflux 0.24.0` (`MLX 0.32.5`, `quantize=4`):
+End-to-end wall time including Qwen3 text encoding (cold prompt + 16-entry LRU warm prompt cache), cached GPU 4D RoPE tables, zero inter-step syncs (async `TimestepEmbedder` + precomputed zero-temb), DiT denoising (`113.5 TOPS` `K=128` TG-staged coalesced `uint4` `ff_in` -> `half4` SwiGLU-INT8 + `102.9 TOPS` `128x128x128` 8-SG INT8 NAX + fused AdaLN-to-INT8 + fused QK-RoPE-INT8 + 2-stage coalesced V-scale + `fma` fast-path `32x128` SageAttention2 + FP16-cached modulation GEMV), persistent 5-buffer scratch-pooled single-pass `K=128` `128x128_8sg` coalesced `float4` CHW W8A8 INT8 tiled VAE decoding (zero per-image GPU malloc/free churn, fused GroupNorm+amax, 4-row 3x3 im2col, single-pass 4-chunk 512ch mid-attention), and zero-copy stored-deflate PNG encoding (slice-by-4 IEEE CRC-32 + chunked Adler-32 across all platforms) vs `mflux 0.24.0` (`MLX 0.32.5`, `quantize=4`):
 
 | Resolution | Steps | RAD (Cold Prompt TE) | `mflux 0.24.0` (`MLX 0.32.5`) | RAD FP16 Baseline | Speedup vs `mflux` |
 | --- | ---: | ---: | ---: | ---: | ---: |
@@ -106,7 +106,7 @@ Tri-hybrid architecture (13 causal gated `ShortConv` layers with `L=7` and zero 
 | **Apple M5 Max (Metal 4 NAX)** | Qwen3-0.6B MLX 4-bit (`StandardLlm`, NAX FlashAttention + fused F16 SwiGLU) | **`230 tok/s`** (`0.27 s` e2e HTTP) | `mtl_nax_llm_gqa_prefill` + `mtl_rad_llm_act_mul_f16` |
 | **Apple M5 Max (Metal 4 NAX)** | Native Bonsai 1-Bit `Q1_0` (`4096x4096`, `1.125 bpw`, `b=1` / `b=128`) | **`13.6 us`** (`173.9 GB/s`, **`3.54x`**) / **`116.8 us`** (**`8.36x`**, `36.8 TFLOPS`) | Branchless XOR sign-bit GEMV + NAX FP16 prefill across Metal, ROCm, CUDA (`Q1_0`/`PQ1_0`) |
 | **Apple M5 Max (Metal 4 NAX)** | Native Bonsai / Ternary `Q2_0` / `PQ2_0` / `PTQ1_0` (`4096x4096`, `b=1` / `b=128`) | **`16.4 us`** (`287.0 GB/s`, `300.7 GB/s` peak) / **`119.9 us`** (**`4.93x`**, `35.8 TFLOPS`) | Lossless `PQ2_0`/`PTQ1_0`/`TQ1_0`/`TQ2_0` -> native GPU `Q2_0` + fused GU-Act & QKV across Metal, ROCm, CUDA |
-| **Apple M4 Pro (Apple9 + ANE)** | Inkling-2-Mini `UD-Q4_K_XL-v2` + DFlash2 (`pp512` / `pp2048` / `Long-Ctx 4K` / `B=16 Hybrid`) | **`437.9`** / **`480.5`** `pp` / **`181.3 tok/s`** 4K / **`337.5 agg tok/s`** | Strided Z-loop `m32` + FP16 MoE slots (`+8.4%` `pp2048`) + `mtl_attn_b1_splitk` (`51.8` No-Spec, `102.3` Code `K=8`) |
+| **Apple M4 Pro (Apple9 + ANE)** | Inkling-2-Mini `UD-Q4_K_XL-v2` + DFlash2 (`pp512` / `pp2048` / `Long-Ctx 4K` / `B=16 Hybrid`) | **`439.7`** / **`491.9`** `pp` / **`181.3 tok/s`** 4K / **`337.5 agg tok/s`** | Strided Z-loop `m32` + warp-parallel `mix_batch_1_576` + FP16 MoE slots + `mtl_attn_b1_splitk` (**`53.0`** No-Spec, `102.3` Code `K=8`) |
 | **Apple M4 Pro (Apple9 + ANE)** | Inkling-2-Mini Vision (`mmproj-F16.gguf`, Cold Turn 1 / Turn 2 KV) | **`1,008 ms`** / **`118.2 ms`** (`100.3 tok/s`) | `mtl_vit_attn_simd_f16` + fused CoreML ANE ViT MLP (`3.91 ms`, `4.39 TFLOPS`) |
 
 ---
@@ -175,7 +175,7 @@ Running **DeepSeek-V4.1-Flash-1017 EXL3** (40 layers, 384 experts, 2/3/4/5/6-bit
 | Component / Workload | Measured Performance | Notes |
 | --- | --- | --- |
 | EXL3 `mul1` Tensor Core GEMV (`M=1`, 4-bit) | **269.9 GB/s** (**98.9% peak**) | `mma.sync.aligned.m16n8k16`, `<2e-5` rel_err |
-| EXL3 `mul1` Tensor Core Prefill (`M=16..64`) | **21.02 TFLOPS** | Fused WHT-128 + `mul1` MMA |
+| EXL3 `mul1` Tensor Core Prefill (`M=16..64`) | **21.02 TFLOPS** | Fused WHT-128 + `mul1` MMA (`__funnelshift_r` + warp-parallel `argmax` + `half2` add) |
 | ConnectX-7 RoCE v2 RDMA AllReduce | **7 us** (**134x** vs TCP) | Zero-copy `cudaHostAllocMapped` + `libibverbs` |
 | TP=2 Long-Context Prefill (`2K` / `5.5K` / `12K`) | **640.4** / **609.7** / **507.0 tok/s** | **`132.5 ms`** cold TTFT (`2.0x` vs vLLM) |
 | TP=2 Pure Gen (`DSpark MTP` + CUDA Graphs) | **63.3 tok/s** code (**86.6** peak) | `Math=55.0 tok/s`, `Prose=29.2 tok/s` |

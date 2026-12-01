@@ -718,8 +718,8 @@ kernel void mtl_nax_moe_gu_b1_tp(
         half4 hqlo = use_smx ? half4(smx[b].q[cx]) : half4(xq[b].q[cx]);
         half4 hqhi = use_smx ? half4(smx[b].q[4 + cx]) : half4(xq[b].q[4 + cx]);
         float xd = use_smx ? smx[b].d : xq[b].d;
-        float qsum8 = 8.0f * (float(hqlo.x) + float(hqlo.y) + float(hqlo.z) + float(hqlo.w)
-                            + float(hqhi.x) + float(hqhi.y) + float(hqhi.z) + float(hqhi.w));
+        half2 h2 = (hqlo.xy + hqlo.zw) + (hqhi.xy + hqhi.zw);
+        half mq8 = half(-8.0h) * (h2.x + h2.y);
         uint w[4] = {wv.x, wv.y, wv.z, wv.w};
         float d[4] = {float(dw.x) * xd, float(dw.y) * xd, float(dw.z) * xd, float(dw.w) * xd};
         #pragma unroll
@@ -727,8 +727,8 @@ kernel void mtl_nax_moe_gu_b1_tp(
             half4 lo = half4(as_type<uchar4>(w[q] & 0x0f0f0f0fu));
             half4 hi = half4(as_type<uchar4>((w[q] >> 4) & 0x0f0f0f0fu));
             half4 prod = fma(lo, hqlo, hi * hqhi);
-            float si = (float(prod.x) + float(prod.y) + float(prod.z) + float(prod.w)) - qsum8;
-            acc[q] = fma(d[q], si, acc[q]);
+            half2 p2 = prod.xy + prod.zw;
+            acc[q] = fma(d[q], float((p2.x + p2.y) + mq8), acc[q]);
         }
     }
     #pragma unroll
@@ -794,8 +794,8 @@ kernel void mtl_nax_moe_dn_b1_tp(
             half4 hqlo = half4(xb.q[cx]);
             half4 hqhi = half4(xb.q[4 + cx]);
             float xd = xb.d;
-            float qsum8 = 8.0f * (float(hqlo.x) + float(hqlo.y) + float(hqlo.z) + float(hqlo.w)
-                                + float(hqhi.x) + float(hqhi.y) + float(hqhi.z) + float(hqhi.w));
+            half2 h2 = (hqlo.xy + hqlo.zw) + (hqhi.xy + hqhi.zw);
+            half mq8 = half(-8.0h) * (h2.x + h2.y);
             uint w[4] = {wv.x, wv.y, wv.z, wv.w};
             float d[4] = {float(dw.x) * xd, float(dw.y) * xd, float(dw.z) * xd, float(dw.w) * xd};
             #pragma unroll
@@ -803,8 +803,8 @@ kernel void mtl_nax_moe_dn_b1_tp(
                 half4 lo = half4(as_type<uchar4>(w[q] & 0x0f0f0f0fu));
                 half4 hi = half4(as_type<uchar4>((w[q] >> 4) & 0x0f0f0f0fu));
                 half4 prod = fma(lo, hqlo, hi * hqhi);
-                float si = (float(prod.x) + float(prod.y) + float(prod.z) + float(prod.w)) - qsum8;
-                ea[q] = fma(d[q], si, ea[q]);
+                half2 p2 = prod.xy + prod.zw;
+                ea[q] = fma(d[q], float((p2.x + p2.y) + mq8), ea[q]);
             }
         }
         #pragma unroll

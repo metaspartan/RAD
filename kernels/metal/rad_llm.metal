@@ -709,22 +709,23 @@ kernel void mtl_mix_batch_1_576(
         if ((tid & 31u) == 0u) { red_ss[s][wid] = ss; red_dt[s][wid] = dt; }
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
-    if (tid == 0) {
-        float invs[16];
-        float mx = -1e30f;
-        for (int s = 0; s < n_states; ++s) {
-            float tss = 0.0f, tdt = 0.0f;
-            for (int w = 0; w < 18; ++w) { tss += red_ss[s][w]; tdt += red_dt[s][w]; }
+    uint lane = tid & 31u;
+    if (int(wid) < n_states) {
+        float tss = simd_sum((lane < 18u) ? red_ss[wid][lane] : 0.0f);
+        float tdt = simd_sum((lane < 18u) ? red_dt[wid][lane] : 0.0f);
+        if (lane == 0u) {
             float inv = rsqrt(tss / float(p.n_embd) + 1e-6f);
-            invs[s] = inv;
-            float sc = tdt * inv * inv_sqrt_d;
-            scores[s] = sc;
-            mx = fmax(mx, sc);
+            red_ss[wid][0] = inv;
+            scores[wid] = tdt * inv * inv_sqrt_d;
         }
-        float sum = 0.0f;
-        for (int s = 0; s < n_states; ++s) { scores[s] = exp(scores[s] - mx); sum += scores[s]; }
-        float inv_sum = 1.0f / sum;
-        for (int s = 0; s < n_states; ++s) scores[s] *= inv_sum * invs[s];
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (wid == 0u) {
+        float sc = (int(lane) < n_states) ? scores[lane] : -1e30f;
+        float mx = simd_max(sc);
+        float ex = (int(lane) < n_states) ? exp(sc - mx) : 0.0f;
+        float inv_sum = 1.0f / simd_sum(ex);
+        if (int(lane) < n_states) scores[lane] = ex * inv_sum * red_ss[lane][0];
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
 
@@ -739,12 +740,11 @@ kernel void mtl_mix_batch_1_576(
         float oss = simd_sum(dot(acc, acc));
         threadgroup float red_o[18];
         threadgroup float inv_out;
-        if ((tid & 31u) == 0u) red_o[wid] = oss;
+        if (lane == 0u) red_o[wid] = oss;
         threadgroup_barrier(mem_flags::mem_threadgroup);
-        if (tid == 0) {
-            float tot = 0.0f;
-            for (int w = 0; w < 18; ++w) tot += red_o[w];
-            inv_out = rsqrt(tot / float(p.n_embd) + 1e-6f);
+        if (wid == 0u) {
+            float tot = simd_sum((lane < 18u) ? red_o[lane] : 0.0f);
+            if (lane == 0u) inv_out = rsqrt(tot / float(p.n_embd) + 1e-6f);
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
         float4 wv = reinterpret_cast<const device float4*>(w0)[tid];

@@ -9,7 +9,7 @@
 | Platform | Workload | RAD | Comparison |
 | --- | --- | --- | --- |
 | **Apple M5 Max** | Inkling-2-Mini `UD-Q4_K_M` + DFlash2 | **`214.9 avg` / `276.1 tok/s`** (`7.0 ms` warm TTFT) | **`+17.1%`** vs Splash 1.7.3, **`3.19x`** oMLX, **`5.84x`** mlx-serve |
-| **Apple M5 Max** | Inkling-2-Mini `UD-Q4_K_XL-v2` (No-Spec / `B=32` / DFlash2) | **`104.1`** / **`1,235.0 agg`** / **`217.0 avg`** (`3,886` `pp2048`) | **`+44.3%`** vs Splash 1.7.3 |
+| **Apple M5 Max** | Inkling-2-Mini `UD-Q4_K_XL-v2` (No-Spec / `B=32` / DFlash2) | **`104.7`** (`106.2` CLI) / **`1,235.0 agg`** / **`217.0 avg`** (`3,886` `pp2048`) | **`+44.3%`** vs Splash 1.7.3 |
 | **Apple M5 Max** | Inkling-2-Mini Vision (Cold / Turn 2) | **`152.1 ms`** / **`57.3 ms`** (`194.4` / `253.4 tok/s`) | **`2.18x-2.22x`** faster TTFT vs Splash 1.7.3 |
 | **Apple M5 Max** | Ternary-Bonsai-2.5-27B (`PQ2_0` / `PTQ1_0`) | **`61.00 tok/s`** (`1,122` `PP2048`, `100.6 ms` TTFT, `1.57 s` load) | **`2.02x`** dec / **`2.70x`** PP vs M5 Pro `llama.cpp`; **`2.81x`** / **`3.22x`** vs MLX |
 | **Apple M4 Pro** | Ternary-Bonsai-2.5-27B (`PQ2_0` / `PTQ1_0`, Plain) | **`26.58 tok/s`** (`136.0` `PP512`, `131.4` `PP2048`, `291 ms` TTFT) | **`+19.8%`** vs M4 Pro `llama.cpp` plain (`22.19`); beats MTP-on (`25.17`) & `125.9` PP |

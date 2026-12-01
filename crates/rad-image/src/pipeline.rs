@@ -1,7 +1,6 @@
 use anyhow::Result;
 use base64::Engine as _;
-use image::codecs::png::{CompressionType, FilterType, PngEncoder};
-use image::{ExtendedColorType, ImageBuffer, ImageEncoder, ImageFormat as ImgFmt, Rgb};
+use image::{ImageBuffer, ImageFormat as ImgFmt, Rgb};
 use rad_core::arch::ops_ext;
 use rad_core::weights::{dev_alloc, dev_copy_from, dev_copy_to_host, upload_f32};
 use rad_hip::DevBuf;
@@ -393,13 +392,137 @@ impl Flux3Pipeline {
     }
 }
 
-pub fn encode_rgb(rgb: &[u8], w: usize, h: usize, fmt: ImageFormat) -> Result<Vec<u8>> {
-    let mut buf = Cursor::new(Vec::new());
-    if fmt == ImageFormat::Png {
-        let enc = PngEncoder::new_with_quality(&mut buf, CompressionType::Fast, FilterType::NoFilter);
-        enc.write_image(rgb, w as u32, h as u32, ExtendedColorType::Rgb8)?;
-        return Ok(buf.into_inner());
+const fn make_crc32_tables() -> [[u32; 256]; 4] {
+    let mut t = [[0u32; 256]; 4];
+    let mut i = 0usize;
+    while i < 256 {
+        let mut c = i as u32;
+        let mut k = 0;
+        while k < 8 {
+            c = if (c & 1) != 0 { 0xEDB8_8320u32 ^ (c >> 1) } else { c >> 1 };
+            k += 1;
+        }
+        t[0][i] = c;
+        i += 1;
     }
+    let mut s = 1usize;
+    while s < 4 {
+        let mut j = 0usize;
+        while j < 256 {
+            let p = t[s - 1][j];
+            t[s][j] = (p >> 8) ^ t[0][(p & 0xFF) as usize];
+            j += 1;
+        }
+        s += 1;
+    }
+    t
+}
+
+const CRC32_T: [[u32; 256]; 4] = make_crc32_tables();
+
+fn crc32_ieee(data: &[u8]) -> u32 {
+    let mut c = 0xFFFF_FFFFu32;
+    let mut chunks = data.chunks_exact(4);
+    for ch in chunks.by_ref() {
+        c ^= u32::from_le_bytes([ch[0], ch[1], ch[2], ch[3]]);
+        c = CRC32_T[3][(c & 0xFF) as usize]
+            ^ CRC32_T[2][((c >> 8) & 0xFF) as usize]
+            ^ CRC32_T[1][((c >> 16) & 0xFF) as usize]
+            ^ CRC32_T[0][(c >> 24) as usize];
+    }
+    for &b in chunks.remainder() {
+        c = (c >> 8) ^ CRC32_T[0][((c ^ b as u32) & 0xFF) as usize];
+    }
+    !c
+}
+
+fn encode_png_stored_rgb(rgb: &[u8], w: usize, h: usize) -> Result<Vec<u8>> {
+    let row_rgb = w * 3;
+    if w == 0 || h == 0 || rgb.len() != h * row_rgb {
+        anyhow::bail!("invalid rgb buffer size");
+    }
+    let row_raw = row_rgb + 1;
+    let raw_len = h * row_raw;
+    let n_blocks = raw_len.div_ceil(65535);
+    let idat_len = 2 + n_blocks * 5 + raw_len + 4;
+    let mut out = Vec::with_capacity(8 + 25 + 12 + idat_len + 12);
+    out.extend_from_slice(&[137, 80, 78, 71, 13, 10, 26, 10]);
+
+    out.extend_from_slice(&13u32.to_be_bytes());
+    let ihdr_start = out.len();
+    out.extend_from_slice(b"IHDR");
+    out.extend_from_slice(&(w as u32).to_be_bytes());
+    out.extend_from_slice(&(h as u32).to_be_bytes());
+    out.extend_from_slice(&[8, 2, 0, 0, 0]);
+    let ihdr_crc = crc32_ieee(&out[ihdr_start..]);
+    out.extend_from_slice(&ihdr_crc.to_be_bytes());
+
+    out.extend_from_slice(&(idat_len as u32).to_be_bytes());
+    let idat_start = out.len();
+    out.extend_from_slice(b"IDAT");
+    out.extend_from_slice(&[0x78, 0x01]);
+
+    let mut rem_raw = raw_len;
+    let mut blk_rem = 0usize;
+    let mut s1 = 1u32;
+    let mut s2 = 0u32;
+
+    for y in 0..h {
+        if blk_rem == 0 {
+            let bl = rem_raw.min(65535);
+            let bfinal = u8::from(bl == rem_raw);
+            let bl16 = bl as u16;
+            out.push(bfinal);
+            out.extend_from_slice(&bl16.to_le_bytes());
+            out.extend_from_slice(&(!bl16).to_le_bytes());
+            blk_rem = bl;
+            rem_raw -= bl;
+        }
+        out.push(0u8);
+        blk_rem -= 1;
+        s2 += s1;
+        if s2 >= 65521 {
+            s2 -= 65521;
+        }
+        let mut row = &rgb[y * row_rgb..(y + 1) * row_rgb];
+        for chunk in row.chunks(5000) {
+            for &b in chunk {
+                s1 += b as u32;
+                s2 += s1;
+            }
+            s1 %= 65521;
+            s2 %= 65521;
+        }
+        while !row.is_empty() {
+            if blk_rem == 0 {
+                let bl = rem_raw.min(65535);
+                let bfinal = u8::from(bl == rem_raw);
+                let bl16 = bl as u16;
+                out.push(bfinal);
+                out.extend_from_slice(&bl16.to_le_bytes());
+                out.extend_from_slice(&(!bl16).to_le_bytes());
+                blk_rem = bl;
+                rem_raw -= bl;
+            }
+            let take = row.len().min(blk_rem);
+            out.extend_from_slice(&row[..take]);
+            row = &row[take..];
+            blk_rem -= take;
+        }
+    }
+    let adler = (s2 << 16) | s1;
+    out.extend_from_slice(&adler.to_be_bytes());
+    let idat_crc = crc32_ieee(&out[idat_start..]);
+    out.extend_from_slice(&idat_crc.to_be_bytes());
+    out.extend_from_slice(&[0, 0, 0, 0, b'I', b'E', b'N', b'D', 0xAE, 0x42, 0x60, 0x82]);
+    Ok(out)
+}
+
+pub fn encode_rgb(rgb: &[u8], w: usize, h: usize, fmt: ImageFormat) -> Result<Vec<u8>> {
+    if fmt == ImageFormat::Png {
+        return encode_png_stored_rgb(rgb, w, h);
+    }
+    let mut buf = Cursor::new(Vec::new());
     let img: ImageBuffer<Rgb<u8>, Vec<u8>> = ImageBuffer::from_raw(w as u32, h as u32, rgb.to_vec())
         .ok_or_else(|| anyhow::anyhow!("invalid rgb buffer size"))?;
     let ifmt = match fmt {
