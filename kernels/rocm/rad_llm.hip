@@ -1267,41 +1267,43 @@ extern "C" __global__ void rad_llm_gu_act_q8_b1_k(
     int row_base = n_tile * 32;
     if (row_base >= n_ff) return;
     int tid = threadIdx.x;
+    int wid = tid >> 5;
+    int lane = tid & 31;
     int nblk = k_dim >> 5;
-    int grp = tid >> 3;
-    int lane8 = tid & 7;
-    int r0 = row_base + grp * 2;
-    int r1 = r0 + 1;
-    int r0c = min(r0, n_ff - 1);
-    int r1c = min(r1, n_ff - 1);
     size_t rbytes = w_q4_soa_row_bytes(nblk);
-    const uint4* gq0 = reinterpret_cast<const uint4*>(wg + (size_t)r0c * rbytes);
-    const __half* gd0 = reinterpret_cast<const __half*>(wg + (size_t)r0c * rbytes + (size_t)nblk * 16u);
-    const uint4* gq1 = reinterpret_cast<const uint4*>(wg + (size_t)r1c * rbytes);
-    const __half* gd1 = reinterpret_cast<const __half*>(wg + (size_t)r1c * rbytes + (size_t)nblk * 16u);
-    const uint4* uq0 = reinterpret_cast<const uint4*>(wu + (size_t)r0c * rbytes);
-    const __half* ud0 = reinterpret_cast<const __half*>(wu + (size_t)r0c * rbytes + (size_t)nblk * 16u);
-    const uint4* uq1 = reinterpret_cast<const uint4*>(wu + (size_t)r1c * rbytes);
-    const __half* ud1 = reinterpret_cast<const __half*>(wu + (size_t)r1c * rbytes + (size_t)nblk * 16u);
-    float ag0 = 0.0f, ag1 = 0.0f, au0 = 0.0f, au1 = 0.0f;
-    for (int b = lane8; b < nblk; b += 8) {
-        q8_1_blk_hip xb = xq[b];
-        ag0 += hip_dot_q4_soa_q8_1(gq0[b], __half2float(gd0[b]), xb);
-        ag1 += hip_dot_q4_soa_q8_1(gq1[b], __half2float(gd1[b]), xb);
-        au0 += hip_dot_q4_soa_q8_1(uq0[b], __half2float(ud0[b]), xb);
-        au1 += hip_dot_q4_soa_q8_1(uq1[b], __half2float(ud1[b]), xb);
+    const uint4* gq[4];
+    const __half* gd[4];
+    const uint4* uq[4];
+    const __half* ud[4];
+    float ag[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+    float au[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+#pragma unroll
+    for (int j = 0; j < 4; ++j) {
+        int rc = min(row_base + wid * 4 + j, n_ff - 1);
+        size_t off = (size_t)rc * rbytes;
+        gq[j] = reinterpret_cast<const uint4*>(wg + off);
+        gd[j] = reinterpret_cast<const __half*>(wg + off + (size_t)nblk * 16u);
+        uq[j] = reinterpret_cast<const uint4*>(wu + off);
+        ud[j] = reinterpret_cast<const __half*>(wu + off + (size_t)nblk * 16u);
     }
-    ag0 = hip_warp_sum8(ag0);
-    ag1 = hip_warp_sum8(ag1);
-    au0 = hip_warp_sum8(au0);
-    au1 = hip_warp_sum8(au1);
+    for (int b = lane; b < nblk; b += 32) {
+        q8_1_blk_hip xb = xq[b];
+#pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            ag[j] += hip_dot_q4_soa_q8_1(gq[j][b], __half2float(gd[j][b]), xb);
+            au[j] += hip_dot_q4_soa_q8_1(uq[j][b], __half2float(ud[j][b]), xb);
+        }
+    }
     __shared__ float sm_g[32];
     __shared__ float sm_u[32];
-    if (lane8 == 0) {
-        sm_g[grp * 2] = ag0;
-        sm_g[grp * 2 + 1] = ag1;
-        sm_u[grp * 2] = au0;
-        sm_u[grp * 2 + 1] = au1;
+#pragma unroll
+    for (int j = 0; j < 4; ++j) {
+        ag[j] = w_warp_sum32(ag[j]);
+        au[j] = w_warp_sum32(au[j]);
+        if (lane == 0) {
+            sm_g[wid * 4 + j] = ag[j];
+            sm_u[wid * 4 + j] = au[j];
+        }
     }
     __syncthreads();
     if (tid < 32) {
@@ -1325,8 +1327,8 @@ extern "C" __global__ void rad_llm_qkv_b1_k(
     float* __restrict__ v_out,
     int n_q, int n_kv, int k_dim)
 {
-    int nt_q = (n_q + 31) >> 5;
-    int nt_kv = (n_kv + 31) >> 5;
+    int nt_q = (n_q + 7) >> 3;
+    int nt_kv = (n_kv + 7) >> 3;
     int gid = blockIdx.x;
     const uint8_t* w;
     float* y;
@@ -1340,10 +1342,10 @@ extern "C" __global__ void rad_llm_qkv_b1_k(
         w = wv; y = v_out; n_out = n_kv; n_tile = gid - nt_q - nt_kv;
     }
     int tid = threadIdx.x;
+    int wid = tid >> 5;
+    int lane = tid & 31;
     int nblk = k_dim >> 5;
-    int grp = tid >> 3;
-    int lane8 = tid & 7;
-    int r0 = n_tile * 32 + grp * 2;
+    int r0 = n_tile * 8 + wid * 2;
     int r1 = r0 + 1;
     if (r0 >= n_out) return;
     int r1c = min(r1, n_out - 1);
@@ -1353,14 +1355,14 @@ extern "C" __global__ void rad_llm_qkv_b1_k(
     const uint4* q1 = reinterpret_cast<const uint4*>(w + (size_t)r1c * rbytes);
     const __half* d1 = reinterpret_cast<const __half*>(w + (size_t)r1c * rbytes + (size_t)nblk * 16u);
     float acc0 = 0.0f, acc1 = 0.0f;
-    for (int b = lane8; b < nblk; b += 8) {
+    for (int b = lane; b < nblk; b += 32) {
         q8_1_blk_hip xb = xq[b];
         acc0 += hip_dot_q4_soa_q8_1(q0[b], __half2float(d0[b]), xb);
         acc1 += hip_dot_q4_soa_q8_1(q1[b], __half2float(d1[b]), xb);
     }
-    acc0 = hip_warp_sum8(acc0);
-    acc1 = hip_warp_sum8(acc1);
-    if (lane8 == 0) {
+    acc0 = w_warp_sum32(acc0);
+    acc1 = w_warp_sum32(acc1);
+    if (lane == 0) {
         y[r0] = acc0;
         if (r1 < n_out) y[r1] = acc1;
     }
@@ -1464,7 +1466,7 @@ int rad_llm_post_res_rmsnorm_q8(hipStream_t s, float* cur, const float* delta, c
     return 0;
 }
 int rad_llm_gu_act_q8_b1(hipStream_t s, const uint8_t* w_gate, const uint8_t* w_up, const void* xq, void* out_q8, int n_ff, int k_dim, int act_kind) {
-    rad_llm_gu_act_q8_b1_k<<<dim3((n_ff + 31) / 32), dim3(128), 0, s>>>(
+    rad_llm_gu_act_q8_b1_k<<<dim3((n_ff + 31) / 32), dim3(256), 0, s>>>(
         w_gate, w_up, reinterpret_cast<const q8_1_blk_hip*>(xq), reinterpret_cast<q8_1_blk_hip*>(out_q8), n_ff, k_dim, act_kind);
     return 0;
 }
@@ -1572,7 +1574,7 @@ extern "C" __global__ void rad_llm_qkv_q2_0_b1_k(
 }
 
 int rad_llm_qkv_b1(hipStream_t s, const uint8_t* wq, const uint8_t* wk, const uint8_t* wv, const void* xq, float* q_out, float* k_out, float* v_out, int n_q, int n_kv, int k_dim) {
-    unsigned int total_tiles = (unsigned int)((n_q + 31) / 32 + 2 * ((n_kv + 31) / 32));
+    unsigned int total_tiles = (unsigned int)((n_q + 7) / 8 + 2 * ((n_kv + 7) / 8));
     rad_llm_qkv_b1_k<<<dim3(total_tiles), dim3(128), 0, s>>>(
         wq, wk, wv, reinterpret_cast<const q8_1_blk_hip*>(xq), q_out, k_out, v_out, n_q, n_kv, k_dim);
     return 0;

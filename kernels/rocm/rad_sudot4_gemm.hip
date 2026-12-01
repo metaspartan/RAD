@@ -102,7 +102,8 @@ extern "C" __global__ void gemm_q8_0_sudot4_k(const uint8_t* __restrict__ W,
         if (((uintptr_t)bp & 2u) == 0u) {
             const uint32_t* p = reinterpret_cast<const uint32_t*>(bp);
             uint32_t u0 = p[0], u1 = p[1], u2 = p[2], u3 = p[3];
-            uint32_t u4 = p[4], u5 = p[5], u6 = p[6], u7 = p[7], u8 = p[8];
+            uint32_t u4 = p[4], u5 = p[5], u6 = p[6], u7 = p[7];
+            uint32_t u8 = (uint32_t)*reinterpret_cast<const uint16_t*>(bp + 32);
             dh_bits = (uint16_t)(u0 & 0xFFFFu);
             wq[0] = (int32_t)((u0 >> 16) | (u1 << 16));
             wq[1] = (int32_t)((u1 >> 16) | (u2 << 16));
@@ -1076,7 +1077,8 @@ __global__ void gemm_q8_0_sudot4_nt8_k(const uint8_t* __restrict__ W,
         if (((uintptr_t)bp & 2u) == 0u) {
             const uint32_t* p = reinterpret_cast<const uint32_t*>(bp);
             uint32_t u0 = p[0], u1 = p[1], u2 = p[2], u3 = p[3];
-            uint32_t u4 = p[4], u5 = p[5], u6 = p[6], u7 = p[7], u8 = p[8];
+            uint32_t u4 = p[4], u5 = p[5], u6 = p[6], u7 = p[7];
+            uint32_t u8 = (uint32_t)*reinterpret_cast<const uint16_t*>(bp + 32);
             dh_bits = (uint16_t)(u0 & 0xFFFFu);
             wq[0] = (int32_t)((u0 >> 16) | (u1 << 16));
             wq[1] = (int32_t)((u1 >> 16) | (u2 << 16));
@@ -1225,6 +1227,10 @@ extern "C" __global__ void gemm_q8_soa_sudot4_k(const uint8_t* __restrict__ W,
 
 
 extern "C" int rad_gemm_q8_soa_sudot4(hipStream_t s, const uint8_t* W, const void* Xq, float* Y, int n, int k, int B) {
+    if (B == 1 && (k & 31) == 0) {
+        gemm_q8_soa_sudot4_nt8_k<1><<<dim3((n + 31) / 32, 1), dim3(256), 0, s>>>(W, (const q8_1_blk*)Xq, Y, n, k);
+        return 0;
+    }
     bool use8 = (((k >> 5) & 31) != 0) && (((k >> 5) & 7) == 0);
     if (use8) {
         if (B == 16) { gemm_q8_soa_sudot4_nt8_k<16><<<dim3((n + 31) / 32, 1), dim3(256), 0, s>>>(W, (const q8_1_blk*)Xq, Y, n, k); return 0; }
@@ -1244,6 +1250,10 @@ extern "C" int rad_gemm_q8_soa_sudot4(hipStream_t s, const uint8_t* W, const voi
 
 
 extern "C" int rad_gemm_q8_0_sudot4(hipStream_t s, const uint8_t* W, const void* Xq, float* Y, int n, int k, int B) {
+    if (B == 1 && (k & 31) == 0) {
+        gemm_q8_0_sudot4_nt8_k<1><<<dim3((n + 31) / 32, 1), dim3(256), 0, s>>>(W, (const q8_1_blk*)Xq, Y, n, k);
+        return 0;
+    }
     bool use8 = (((k >> 5) & 31) != 0) && (((k >> 5) & 7) == 0);
     if (use8) {
         if (B == 16) { gemm_q8_0_sudot4_nt8_k<16><<<dim3((n + 31) / 32, 1), dim3(256), 0, s>>>(W, (const q8_1_blk*)Xq, Y, n, k); return 0; }

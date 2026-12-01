@@ -121,6 +121,9 @@ pub struct StandardLlm {
     pub(super) d_arg: DevBuf,
     pub(super) max_batch: usize,
     pub(super) stream: HipStream,
+    pub(super) decode_graph: Option<rad_hip::CapturedGraph>,
+    pub(super) graph_state: u8,
+    pub(super) graph_capturing: bool,
     #[cfg(target_os = "macos")]
     pub(super) ane_prewarmed: bool,
 }
@@ -635,7 +638,8 @@ impl StandardLlm {
             }
         }
 
-        Ok(Self {
+        #[cfg_attr(not(target_os = "macos"), allow(unused_mut))]
+        let mut model = Self {
             cur: dev_alloc(max_batch * cfg.n_embd * 4)?,
             norm_buf: dev_alloc(max_batch * cfg.n_embd * 4)?,
             rot_buf: dev_alloc(if hadamard.is_some() { max_batch * max_q8_dim * 4 } else { 16 })?,
@@ -689,9 +693,15 @@ impl StandardLlm {
             gdn_ssm_states,
             max_batch,
             stream,
+            decode_graph: None,
+            graph_state: 0,
+            graph_capturing: false,
             #[cfg(target_os = "macos")]
             ane_prewarmed: false,
-        })
+        };
+        #[cfg(target_os = "macos")]
+        model.prepack_q2_weights();
+        Ok(model)
     }
 
     pub fn reset(&mut self) {
@@ -935,11 +945,13 @@ impl StandardLlm {
             anyhow::bail!("invalid chunk size {b} (max {})", self.max_batch);
         }
         let s = self.stream;
-        let pos_bytes = unsafe { std::slice::from_raw_parts(pos_ids.as_ptr() as *const u8, b * 4) };
-        dev_copy_from(&mut self.d_pos, pos_bytes, Some(s))?;
-        let kv_pos: Vec<i32> = (0..b).map(|i| (kv_pos0 + i) as i32).collect();
-        let kv_pos_bytes = unsafe { std::slice::from_raw_parts(kv_pos.as_ptr() as *const u8, b * 4) };
-        dev_copy_from(&mut self.d_kv_pos, kv_pos_bytes, Some(s))?;
+        if !self.graph_capturing {
+            let pos_bytes = unsafe { std::slice::from_raw_parts(pos_ids.as_ptr() as *const u8, b * 4) };
+            dev_copy_from(&mut self.d_pos, pos_bytes, Some(s))?;
+            let kv_pos: Vec<i32> = (0..b).map(|i| (kv_pos0 + i) as i32).collect();
+            let kv_pos_bytes = unsafe { std::slice::from_raw_parts(kv_pos.as_ptr() as *const u8, b * 4) };
+            dev_copy_from(&mut self.d_kv_pos, kv_pos_bytes, Some(s))?;
+        }
         let use_mask = if let Some(m) = attn_mask {
             let mb = unsafe { std::slice::from_raw_parts(m.as_ptr() as *const u8, b * 4) };
             dev_copy_from(&mut self.d_mask, mb, Some(s))?;
@@ -950,8 +962,10 @@ impl StandardLlm {
 
         let n_embd = self.cfg.n_embd as i32;
         if let Some(toks) = tokens {
-            let tok_bytes = unsafe { std::slice::from_raw_parts(toks.as_ptr() as *const u8, b * 4) };
-            dev_copy_from(&mut self.d_toks, tok_bytes, Some(s))?;
+            if !self.graph_capturing {
+                let tok_bytes = unsafe { std::slice::from_raw_parts(toks.as_ptr() as *const u8, b * 4) };
+                dev_copy_from(&mut self.d_toks, tok_bytes, Some(s))?;
+            }
             unsafe {
                 let rc = ops_ext::rad_llm_embed_lookup(
                     s,
@@ -1361,7 +1375,22 @@ impl StandardLlm {
                                 self.cfg.norm_weight_offset,
                                 1,
                             );
-                            if is_decode {
+                            if is_decode && self.graph_capturing {
+                                ops_ext::rad_llm_gqa_decode_dpos(
+                                    s,
+                                    self.q_buf.ptr as *const f32,
+                                    self.kv[kv_idx].k.ptr as *const u16,
+                                    self.kv[kv_idx].v.ptr as *const u16,
+                                    self.attn_out.ptr as *mut f32,
+                                    self.d_kv_pos.ptr as *const i32,
+                                    self.cfg.n_head as i32,
+                                    self.cfg.n_head_kv as i32,
+                                    self.cfg.head_dim as i32,
+                                    self.max_ctx as i32,
+                                    layer_swa,
+                                    self.cfg.attn_logit_softcap,
+                                );
+                            } else if is_decode {
                                 ops_ext::rad_llm_gqa_decode(
                                     s,
                                     self.q_buf.ptr as *const f32,
@@ -1487,7 +1516,22 @@ impl StandardLlm {
                                 self.cfg.norm_weight_offset,
                                 1,
                             );
-                            if is_decode {
+                            if is_decode && self.graph_capturing {
+                                ops_ext::rad_llm_gqa_decode_dpos(
+                                    s,
+                                    self.q_buf.ptr as *const f32,
+                                    self.kv[kv_idx].k.ptr as *const u16,
+                                    self.kv[kv_idx].v.ptr as *const u16,
+                                    self.attn_out.ptr as *mut f32,
+                                    self.d_kv_pos.ptr as *const i32,
+                                    self.cfg.n_head as i32,
+                                    self.cfg.n_head_kv as i32,
+                                    self.cfg.head_dim as i32,
+                                    self.max_ctx as i32,
+                                    layer_swa,
+                                    self.cfg.attn_logit_softcap,
+                                );
+                            } else if is_decode {
                                 ops_ext::rad_llm_gqa_decode(
                                     s,
                                     self.q_buf.ptr as *const f32,
@@ -1827,111 +1871,6 @@ impl StandardLlm {
         Ok(())
     }
 
-    pub(super) fn compute_last_logits_and_argmax(&mut self, last_idx: usize) -> Result<i32> {
-        let s = self.stream;
-        let n_embd = self.cfg.n_embd as i32;
-        let last_ptr = unsafe { (self.cur.ptr as *const f32).add(last_idx * self.cfg.n_embd) };
-        unsafe {
-            ops_ext::rad_llm_rmsnorm(
-                s,
-                last_ptr,
-                self.out_norm.ptr as *const f32,
-                self.norm_buf.ptr as *mut f32,
-                n_embd,
-                1,
-                self.cfg.rms_eps,
-                self.cfg.norm_weight_offset,
-            );
-        }
-        let head_x_ptr = if self.rot_lm_head {
-            if let Some(ref h) = self.hadamard {
-                unsafe {
-                    ops_ext::rad_llm_fwht(
-                        s,
-                        self.norm_buf.ptr as *const f32,
-                        h.signs_ptr(self.cfg.n_embd),
-                        self.rot_buf.ptr as *mut f32,
-                        n_embd,
-                        1,
-                        h.block_size as i32,
-                        0,
-                        0,
-                        0,
-                        0,
-                    );
-                }
-                self.rot_buf.ptr as *const f32
-            } else {
-                self.norm_buf.ptr as *const f32
-            }
-        } else {
-            self.norm_buf.ptr as *const f32
-        };
-        if let Some(ref head) = self.lm_head {
-            head.matmul(s, head_x_ptr, self.xq_buf.ptr, self.logits_buf.ptr as *mut f32, 1)?;
-        } else {
-            unsafe {
-                if self.tok_embd_fmt == 41 {
-                    ops_ext::rad_llm_gemm_q1_0(
-                        s,
-                        self.tok_embd.ptr as *const u8,
-                        head_x_ptr,
-                        self.logits_buf.ptr as *mut f32,
-                        self.cfg.vocab_size as i32,
-                        n_embd,
-                        1,
-                    );
-                } else if self.tok_embd_fmt == 42 {
-                    ops_ext::rad_llm_gemm_q2_0(
-                        s,
-                        self.tok_embd.ptr as *const u8,
-                        head_x_ptr,
-                        self.logits_buf.ptr as *mut f32,
-                        self.cfg.vocab_size as i32,
-                        n_embd,
-                        1,
-                    );
-                } else if self.tok_embd_fmt == 2 {
-                    ops::rad_quantize_q8_1(s, head_x_ptr, self.xq_buf.ptr, n_embd, 1);
-                    ops::rad_gemm_q4_0_sudot4(
-                        s,
-                        self.tok_embd.ptr as *const u8,
-                        self.xq_buf.ptr,
-                        self.logits_buf.ptr as *mut f32,
-                        self.cfg.vocab_size as i32,
-                        n_embd,
-                        1,
-                    );
-                } else {
-                    ops::rad_quantize_q8_1(s, head_x_ptr, self.xq_buf.ptr, n_embd, 1);
-                    ops::rad_gemm_q8_0_sudot4(
-                        s,
-                        self.tok_embd.ptr as *const u8,
-                        self.xq_buf.ptr,
-                        self.logits_buf.ptr as *mut f32,
-                        self.cfg.vocab_size as i32,
-                        n_embd,
-                        1,
-                    );
-                }
-            }
-        }
-        unsafe {
-            ops::rad_softcap_argmax(
-                s,
-                self.logits_buf.ptr as *mut f32,
-                self.cfg.final_logit_softcap,
-                self.cfg.vocab_size as i32,
-                self.d_arg.ptr as *mut i32,
-            );
-            rad_hip::hipStreamSynchronize(s);
-        }
-        let mut tok = 0i32;
-        let raw = unsafe { std::slice::from_raw_parts_mut(&mut tok as *mut i32 as *mut u8, 4) };
-        dev_copy_to_host(&self.d_arg, raw)?;
-        Ok(tok)
-    }
-
     pub fn prefill(&mut self, tokens: &[i32]) -> Result<i32> {
         if tokens.is_empty() {
             anyhow::bail!("empty prompt");
@@ -1950,13 +1889,7 @@ impl StandardLlm {
     }
 
     pub fn step(&mut self, tok: i32) -> Result<i32> {
-        if self.pos >= self.max_ctx {
-            anyhow::bail!("context limit reached ({})", self.max_ctx);
-        }
-        let p = self.pos;
-        self.forward_chunk(&[tok], &[p as i32], p, None, None)?;
-        self.pos += 1;
-        self.compute_last_logits_and_argmax(0)
+        self.step_fast(tok)
     }
 
     pub fn copy_logits(&mut self) -> Result<Vec<f32>> {
@@ -1964,34 +1897,5 @@ impl StandardLlm {
         let raw = unsafe { std::slice::from_raw_parts_mut(out.as_mut_ptr() as *mut u8, out.len() * 4) };
         dev_copy_to_host(&self.logits_buf, raw)?;
         Ok(out)
-    }
-
-    pub fn encode_hidden_layers(
-        &mut self,
-        tokens: &[i32],
-        pos_ids: &[i32],
-        attn_mask: &[i32],
-        out_layers: &[usize],
-    ) -> Result<Vec<f32>> {
-        let seq_len = tokens.len();
-        if seq_len > self.max_batch {
-            anyhow::bail!("encode_hidden_layers seq_len={seq_len} exceeds max_batch={}", self.max_batch);
-        }
-        let mut cap: Vec<(usize, Vec<f32>)> = out_layers.iter().map(|&l| (l, Vec::new())).collect();
-        self.forward_chunk(tokens, pos_ids, 0, Some(attn_mask), Some(&mut cap))?;
-        let n_embd = self.cfg.n_embd;
-        let n_sel = out_layers.len();
-        let mut stacked = vec![0.0f32; seq_len * n_sel * n_embd];
-        for (ci, (_, buf)) in cap.iter().enumerate() {
-            if buf.len() != seq_len * n_embd {
-                anyhow::bail!("layer capture {} had len {} expected {}", ci, buf.len(), seq_len * n_embd);
-            }
-            for t in 0..seq_len {
-                let src_off = t * n_embd;
-                let dst_off = t * n_sel * n_embd + ci * n_embd;
-                stacked[dst_off..dst_off + n_embd].copy_from_slice(&buf[src_off..src_off + n_embd]);
-            }
-        }
-        Ok(stacked)
     }
 }

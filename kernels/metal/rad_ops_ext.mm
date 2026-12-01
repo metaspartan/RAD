@@ -8,6 +8,7 @@
 
 extern "C" int hipMalloc(void** ptr, size_t size);
 extern "C" int hipFree(void* ptr);
+extern "C" int hipMemcpy(void* dst, const void* src, size_t size, int kind);
 extern "C" int hipStreamSynchronize(hipStream_t s);
 extern "C" int hipMemGetInfo(size_t* free_b, size_t* total_b);
 
@@ -1481,6 +1482,20 @@ int rad_llm_gemv_f16_pair_b1(hipStream_t s, const float* wa, const float* wb, co
 }
 
 extern void rad_bridge_cache_clear();
+
+int rad_llm_prepack_q2_0(hipStream_t s, const uint8_t* w, int n, int k) {
+    if ((k & 63) == 0) {
+        (void)get_or_pack_q2_soa_entry(s, w, n, k, false);
+    }
+    return 0;
+}
+
+int rad_llm_gqa_decode_dpos(hipStream_t s, const float* q, const uint16_t* kc, const uint16_t* vc, float* out, const int* d_pos, int n_head, int n_head_kv, int dh, int max_ctx, int swa_window, float softcap) {
+    int pos = 0;
+    hipStreamSynchronize(s);
+    hipMemcpy(&pos, d_pos, sizeof(int), 2);
+    return rad_llm_gqa_decode(s, q, kc, vc, out, pos + 1, n_head, n_head_kv, dh, max_ctx, swa_window, softcap);
+}
 
 int rad_cache_clear() {
     rad_bridge_cache_clear();

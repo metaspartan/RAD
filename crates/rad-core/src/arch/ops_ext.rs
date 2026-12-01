@@ -235,6 +235,20 @@ extern "C" {
         d_conv: i32,
         b: i32,
     ) -> i32;
+    pub fn rad_llm_gqa_decode_dpos(
+        s: HipStream,
+        q: *const f32,
+        kc: *const u16,
+        vc: *const u16,
+        out: *mut f32,
+        d_pos: *const i32,
+        n_head: i32,
+        n_head_kv: i32,
+        dh: i32,
+        max_ctx: i32,
+        swa_window: i32,
+        softcap: f32,
+    ) -> i32;
     pub fn rad_cache_clear() -> i32;
     pub fn rad_llm_gdn_recur_norm_gate(
         s: HipStream,
@@ -477,5 +491,11 @@ extern "C" {
         rot_out: *mut f32,
         n: i32,
         b: i32,
+    ) -> i32;
+    pub fn rad_llm_prepack_q2_0(
+        s: HipStream,
+        w: *const u8,
+        n: i32,
+        k: i32,
     ) -> i32;
 }

@@ -585,6 +585,9 @@ impl StandardLlm {
             gdn_ssm_states,
             max_batch,
             stream,
+            decode_graph: None,
+            graph_state: 0,
+            graph_capturing: false,
             #[cfg(target_os = "macos")]
             ane_prewarmed: false,
         })
@@ -661,10 +664,272 @@ impl StandardLlm {
             Ok(None)
         }
     }
+
+    #[cfg(target_os = "macos")]
+    pub(super) fn prepack_q2_weights(&mut self) {
+        let s = self.stream;
+        let pack = |l: &crate::weights::GpuLinear| {
+            if l.fmt == LinearFormat::Q2_0 && (l.n_in & 63) == 0 {
+                unsafe {
+                    crate::arch::ops_ext::rad_llm_prepack_q2_0(s, l.w.ptr as *const u8, l.n_out as i32, l.n_in as i32);
+                }
+            }
+        };
+        let mut any = false;
+        for layer in &self.layers {
+            match &layer.attn {
+                StdAttn::Gqa(g) => {
+                    if g.wq.fmt == LinearFormat::Q2_0 { any = true; }
+                    pack(&g.wq); pack(&g.wk); pack(&g.wv); pack(&g.wo);
+                    if let Some(ref ag) = g.attn_gate { pack(ag); }
+                }
+                StdAttn::Gdn(g) => {
+                    if g.wqkv.fmt == LinearFormat::Q2_0 { any = true; }
+                    pack(&g.wqkv); pack(&g.wgate); pack(&g.wo);
+                }
+                StdAttn::ShortConv(sc) => {
+                    if sc.in_proj.fmt == LinearFormat::Q2_0 { any = true; }
+                    pack(&sc.in_proj); pack(&sc.out_proj);
+                }
+                StdAttn::Mla(_) => {}
+            }
+            match &layer.ffn {
+                StdFfn::Dense(m) => {
+                    if m.w_gate.fmt == LinearFormat::Q2_0 { any = true; }
+                    pack(&m.w_gate); pack(&m.w_up); pack(&m.w_down);
+                }
+                StdFfn::Moe(_) => {}
+            }
+        }
+        if let Some(ref h) = self.lm_head {
+            if h.fmt == LinearFormat::Q2_0 { any = true; }
+            pack(h);
+        } else if self.tok_embd_fmt == 42 && (self.cfg.n_embd & 63) == 0 {
+            any = true;
+            unsafe {
+                crate::arch::ops_ext::rad_llm_prepack_q2_0(s, self.tok_embd.ptr as *const u8, self.cfg.vocab_size as i32, self.cfg.n_embd as i32);
+            }
+        }
+        if any {
+            unsafe { rad_hip::hipStreamSynchronize(s) };
+        }
+    }
+
+    pub(super) fn enqueue_last_logits_and_argmax(&mut self, last_idx: usize) -> Result<()> {
+        let s = self.stream;
+        let n_embd = self.cfg.n_embd as i32;
+        let last_ptr = unsafe { (self.cur.ptr as *const f32).add(last_idx * self.cfg.n_embd) };
+        unsafe {
+            crate::arch::ops_ext::rad_llm_rmsnorm(
+                s,
+                last_ptr,
+                self.out_norm.ptr as *const f32,
+                self.norm_buf.ptr as *mut f32,
+                n_embd,
+                1,
+                self.cfg.rms_eps,
+                self.cfg.norm_weight_offset,
+            );
+        }
+        let head_x_ptr = if self.rot_lm_head {
+            if let Some(ref h) = self.hadamard {
+                unsafe {
+                    crate::arch::ops_ext::rad_llm_fwht(
+                        s,
+                        self.norm_buf.ptr as *const f32,
+                        h.signs_ptr(self.cfg.n_embd),
+                        self.rot_buf.ptr as *mut f32,
+                        n_embd,
+                        1,
+                        h.block_size as i32,
+                        0,
+                        0,
+                        0,
+                        0,
+                    );
+                }
+                self.rot_buf.ptr as *const f32
+            } else {
+                self.norm_buf.ptr as *const f32
+            }
+        } else {
+            self.norm_buf.ptr as *const f32
+        };
+        if let Some(ref head) = self.lm_head {
+            head.matmul(s, head_x_ptr, self.xq_buf.ptr, self.logits_buf.ptr as *mut f32, 1)?;
+        } else {
+            unsafe {
+                if self.tok_embd_fmt == 41 {
+                    crate::arch::ops_ext::rad_llm_gemm_q1_0(
+                        s,
+                        self.tok_embd.ptr as *const u8,
+                        head_x_ptr,
+                        self.logits_buf.ptr as *mut f32,
+                        self.cfg.vocab_size as i32,
+                        n_embd,
+                        1,
+                    );
+                } else if self.tok_embd_fmt == 42 {
+                    crate::arch::ops_ext::rad_llm_gemm_q2_0(
+                        s,
+                        self.tok_embd.ptr as *const u8,
+                        head_x_ptr,
+                        self.logits_buf.ptr as *mut f32,
+                        self.cfg.vocab_size as i32,
+                        n_embd,
+                        1,
+                    );
+                } else if self.tok_embd_fmt == 2 {
+                    crate::ops::rad_quantize_q8_1(s, head_x_ptr, self.xq_buf.ptr, n_embd, 1);
+                    crate::ops::rad_gemm_q4_0_sudot4(
+                        s,
+                        self.tok_embd.ptr as *const u8,
+                        self.xq_buf.ptr,
+                        self.logits_buf.ptr as *mut f32,
+                        self.cfg.vocab_size as i32,
+                        n_embd,
+                        1,
+                    );
+                } else {
+                    crate::ops::rad_quantize_q8_1(s, head_x_ptr, self.xq_buf.ptr, n_embd, 1);
+                    crate::ops::rad_gemm_q8_0_sudot4(
+                        s,
+                        self.tok_embd.ptr as *const u8,
+                        self.xq_buf.ptr,
+                        self.logits_buf.ptr as *mut f32,
+                        self.cfg.vocab_size as i32,
+                        n_embd,
+                        1,
+                    );
+                }
+            }
+        }
+        unsafe {
+            crate::ops::rad_softcap_argmax(
+                s,
+                self.logits_buf.ptr as *mut f32,
+                self.cfg.final_logit_softcap,
+                self.cfg.vocab_size as i32,
+                self.d_arg.ptr as *mut i32,
+            );
+        }
+        Ok(())
+    }
+
+    pub(super) fn compute_last_logits_and_argmax(&mut self, last_idx: usize) -> Result<i32> {
+        self.enqueue_last_logits_and_argmax(last_idx)?;
+        unsafe { rad_hip::hipStreamSynchronize(self.stream) };
+        let mut tok = 0i32;
+        let raw = unsafe { std::slice::from_raw_parts_mut(&mut tok as *mut i32 as *mut u8, 4) };
+        dev_copy_to_host(&self.d_arg, raw)?;
+        Ok(tok)
+    }
+
+    pub(super) fn step_fast(&mut self, tok: i32) -> Result<i32> {
+        if self.pos >= self.max_ctx {
+            anyhow::bail!("context limit reached ({})", self.max_ctx);
+        }
+        let p = self.pos;
+        if self.graph_state == 0 {
+            let can_graph = !cfg!(target_os = "macos")
+                && self.cfg.n_expert == 0
+                && self.hc.is_none()
+                && self.has_lm_head
+                && self.cfg.head_dim <= 256
+                && std::env::var("RAD_STD_NO_GRAPH").map(|v| v != "1").unwrap_or(true);
+            self.forward_chunk_ext(Some(&[tok]), None, &[p as i32], p, None, None, None)?;
+            self.pos += 1;
+            let out = self.compute_last_logits_and_argmax(0)?;
+            self.graph_state = if can_graph { 1 } else { 3 };
+            return Ok(out);
+        }
+        if self.graph_state == 1 {
+            let pi = p as i32;
+            let tb = unsafe { std::slice::from_raw_parts(&tok as *const i32 as *const u8, 4) };
+            let pb = unsafe { std::slice::from_raw_parts(&pi as *const i32 as *const u8, 4) };
+            dev_copy_from(&mut self.d_toks, tb, Some(self.stream))?;
+            dev_copy_from(&mut self.d_pos, pb, Some(self.stream))?;
+            dev_copy_from(&mut self.d_kv_pos, pb, Some(self.stream))?;
+            unsafe { rad_hip::hipStreamSynchronize(self.stream) };
+            let orig_s = self.stream;
+            let mut cap_ok = false;
+            let cap = unsafe {
+                rad_hip::CapturedGraph::capture(|gs| {
+                    self.stream = gs;
+                    self.graph_capturing = true;
+                    let r1 = self.forward_chunk_ext(Some(&[tok]), None, &[pi], p, None, None, None);
+                    let r2 = if r1.is_ok() { self.enqueue_last_logits_and_argmax(0) } else { Ok(()) };
+                    self.graph_capturing = false;
+                    self.stream = orig_s;
+                    cap_ok = r1.is_ok() && r2.is_ok();
+                })
+            };
+            if cap_ok {
+                if let Ok(g) = cap {
+                    self.decode_graph = Some(g);
+                    self.graph_state = 2;
+                } else {
+                    self.graph_state = 3;
+                }
+            } else {
+                self.graph_state = 3;
+            }
+        }
+        if self.graph_state == 2 {
+            let pi = p as i32;
+            let tb = unsafe { std::slice::from_raw_parts(&tok as *const i32 as *const u8, 4) };
+            let pb = unsafe { std::slice::from_raw_parts(&pi as *const i32 as *const u8, 4) };
+            dev_copy_from(&mut self.d_toks, tb, Some(self.stream))?;
+            dev_copy_from(&mut self.d_pos, pb, Some(self.stream))?;
+            dev_copy_from(&mut self.d_kv_pos, pb, Some(self.stream))?;
+            if let Some(ref g) = self.decode_graph {
+                g.launch_on(self.stream).map_err(rad_hip::HipFail)?;
+            }
+            unsafe { rad_hip::hipStreamSynchronize(self.stream) };
+            let mut out = 0i32;
+            let raw = unsafe { std::slice::from_raw_parts_mut(&mut out as *mut i32 as *mut u8, 4) };
+            dev_copy_to_host(&self.d_arg, raw)?;
+            self.pos += 1;
+            return Ok(out);
+        }
+        self.forward_chunk_ext(Some(&[tok]), None, &[p as i32], p, None, None, None)?;
+        self.pos += 1;
+        self.compute_last_logits_and_argmax(0)
+    }
+
+    pub fn encode_hidden_layers(
+        &mut self,
+        tokens: &[i32],
+        pos_ids: &[i32],
+        attn_mask: &[i32],
+        out_layers: &[usize],
+    ) -> Result<Vec<f32>> {
+        let seq_len = tokens.len();
+        if seq_len > self.max_batch {
+            anyhow::bail!("encode_hidden_layers seq_len={seq_len} exceeds max_batch={}", self.max_batch);
+        }
+        let mut cap: Vec<(usize, Vec<f32>)> = out_layers.iter().map(|&l| (l, Vec::new())).collect();
+        self.forward_chunk_ext(Some(tokens), None, pos_ids, 0, Some(attn_mask), Some(&mut cap), None)?;
+        let n_embd = self.cfg.n_embd;
+        let n_sel = out_layers.len();
+        let mut stacked = vec![0.0f32; seq_len * n_sel * n_embd];
+        for (ci, (_, buf)) in cap.iter().enumerate() {
+            if buf.len() != seq_len * n_embd {
+                anyhow::bail!("layer capture {} had len {} expected {}", ci, buf.len(), seq_len * n_embd);
+            }
+            for t in 0..seq_len {
+                let src_off = t * n_embd;
+                let dst_off = t * n_sel * n_embd + ci * n_embd;
+                stacked[dst_off..dst_off + n_embd].copy_from_slice(&buf[src_off..src_off + n_embd]);
+            }
+        }
+        Ok(stacked)
+    }
 }
 
 impl Drop for StandardLlm {
     fn drop(&mut self) {
+        self.decode_graph = None;
         unsafe {
             if !self.stream.is_null() {
                 let _ = rad_hip::hipStreamSynchronize(self.stream);
