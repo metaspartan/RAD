@@ -1236,3 +1236,195 @@ int rad_ane_llm_swiglu_ffn(
     }
     return 1;
 }
+
+struct AneLinKey {
+    uintptr_t w;
+    int n;
+    int k;
+    int chunk;
+    bool operator==(const AneLinKey& o) const {
+        return w == o.w && n == o.n && k == o.k && chunk == o.chunk;
+    }
+};
+
+struct AneLinKeyHash {
+    size_t operator()(const AneLinKey& x) const {
+        size_t h = (size_t)x.w;
+        h ^= (size_t)x.n * 0x9e3779b97f4a7c15ULL;
+        h ^= (size_t)x.k * 0xbf58476d1ce4e5b9ULL;
+        h ^= (size_t)x.chunk * 0x94d049bb133111ebULL;
+        return h;
+    }
+};
+
+static std::unordered_map<AneLinKey, AneEntry*, AneLinKeyHash> g_ane_lin_cache;
+
+static AneEntry* compile_ane_linear_q4_i8(const uint8_t* w_q4, int n, int k, int chunk) {
+    @autoreleasepool {
+        size_t est_bytes = (size_t)n * (size_t)k;
+        if (g_ane_swi_bytes.load() + est_bytes > kAneSwiMaxBytes) return nullptr;
+        bool tp = (rad_mtl_is_tp_q4(w_q4) != 0);
+        uint64_t h = 14695981039346656037ULL;
+        int dims[4] = {n, k, chunk, tp ? 1 : 0};
+        h = fnv1a_fast(h, dims, sizeof(dims));
+        h = fnv1a_fast(h, w_q4, ane_weight_bytes(n, k, 0, tp));
+
+        NSString* cdir = ane_cache_dir();
+        NSString* cpath = [cdir stringByAppendingPathComponent:
+            [NSString stringWithFormat:@"anelin1_%016llx_%d_%d_%d.mlmodelc", (unsigned long long)h, n, k, chunk]];
+        NSURL* comp = [NSURL fileURLWithPath:cpath];
+        NSFileManager* fm = [NSFileManager defaultManager];
+        NSError* err = nil;
+
+        if (![fm fileExistsAtPath:cpath]) {
+            std::vector<uint8_t> nn;
+            pb_msg(nn, 1, make_conv1x1_i8_layer("fc0", "x", "y", w_q4, n, k, 0, tp));
+            pb_u64(nn, 5, 1);
+
+            std::vector<uint8_t> desc;
+            pb_msg(desc, 1, make_array_feat4("x", 1, k, 1, chunk));
+            pb_msg(desc, 10, make_array_feat4("y", 1, n, 1, chunk));
+
+            std::vector<uint8_t> model;
+            pb_u64(model, 1, 7);
+            pb_msg(model, 2, desc);
+            pb_msg(model, 500, nn);
+
+            NSString* tmpDir = NSTemporaryDirectory();
+            NSString* fname = [NSString stringWithFormat:@"rad_anelin_%016llx_%u.mlmodel", (unsigned long long)h, (unsigned int)arc4random()];
+            NSString* path = [tmpDir stringByAppendingPathComponent:fname];
+            NSData* data = [NSData dataWithBytes:model.data() length:model.size()];
+            if (![data writeToFile:path atomically:YES]) return nullptr;
+
+            NSURL* tmpComp = [MLModel compileModelAtURL:[NSURL fileURLWithPath:path] error:&err];
+            [fm removeItemAtPath:path error:nil];
+            if (!tmpComp) return nullptr;
+            if (![fm fileExistsAtPath:cpath]) {
+                if (![fm moveItemAtURL:tmpComp toURL:comp error:&err]) {
+                    if (![fm fileExistsAtPath:cpath]) comp = tmpComp;
+                }
+            } else {
+                [fm removeItemAtURL:tmpComp error:nil];
+            }
+        }
+
+        MLModelConfiguration* cfg = [[MLModelConfiguration alloc] init];
+        cfg.computeUnits = MLComputeUnitsCPUAndNeuralEngine;
+        MLModel* ml = [MLModel modelWithContentsOfURL:comp configuration:cfg error:&err];
+        if (!ml) return nullptr;
+
+        MLMultiArray* x_arr = [[MLMultiArray alloc] initWithShape:@[@1, @(k), @1, @(chunk)]
+                                                         dataType:MLMultiArrayDataTypeFloat16
+                                                            error:&err];
+        if (!x_arr) return nullptr;
+        MLDictionaryFeatureProvider* prov =
+            [[MLDictionaryFeatureProvider alloc] initWithDictionary:@{@"x": x_arr} error:&err];
+        if (!prov) return nullptr;
+
+        g_ane_swi_bytes.fetch_add(est_bytes);
+        AneEntry* ent = new AneEntry();
+        ent->model = ml;
+        ent->x_arr = x_arr;
+        ent->provider = prov;
+        ent->x_row_bytes = (size_t)x_arr.strides[1].unsignedLongValue * 2u;
+        ent->tmp_in.resize((size_t)k * (size_t)chunk);
+        ent->tmp_out.resize((size_t)n * (size_t)chunk);
+        return ent;
+    }
+}
+
+int rad_ane_linear_split(int n, int k, int b) {
+    if (!rad_ane_enabled()) return 0;
+    const char* lin_env = getenv("RAD_ANE_LINEAR");
+    if (!lin_env || (strcmp(lin_env, "1") != 0 && strcmp(lin_env, "force") != 0)) return 0;
+    if (rad_mtl_has_nax()) return 0;
+    if (b < 256 || n < 1024 || k < 1024 || n > 16384 || k > 8192) return 0;
+    if ((n & 31) != 0 || (k & 31) != 0) return 0;
+    if ((size_t)n * (size_t)k < 4ULL * 1024ULL * 1024ULL) return 0;
+    if (g_ane_swi_bytes.load() >= kAneSwiMaxBytes) return 0;
+    int chunk = 128;
+    int pct = 70;
+    if (const char* sp = getenv("RAD_ANE_LIN_PCT")) {
+        int v = atoi(sp);
+        if (v > 0 && v <= 100) pct = v;
+    }
+    if (pct >= 100) return b;
+    int nc = ((b * pct) / 100 + (chunk / 2)) / chunk;
+    if (nc < 1) nc = 1;
+    int b_ane = nc * chunk;
+    if (b_ane > b) b_ane = b;
+    return b_ane;
+}
+
+int rad_ane_gemm_q4_i8(
+    hipStream_t s,
+    const uint8_t* w_q4,
+    const float* X,
+    float* Y,
+    int n,
+    int k,
+    int b_ane,
+    int need_sync
+) {
+    if (b_ane <= 0 || !X || !Y) return 0;
+    if (need_sync) rad_mtl_sync(s);
+    int chunk = 128;
+    AneLinKey key{(uintptr_t)w_q4, n, k, chunk};
+    AneEntry* ent = nullptr;
+    {
+        std::lock_guard<std::mutex> lk(g_ane_mtx);
+        auto it = g_ane_lin_cache.find(key);
+        if (it != g_ane_lin_cache.end()) ent = it->second;
+    }
+    if (!ent) {
+        ent = compile_ane_linear_q4_i8(w_q4, n, k, chunk);
+        if (!ent) return 0;
+        std::lock_guard<std::mutex> lk(g_ane_mtx);
+        auto it = g_ane_lin_cache.find(key);
+        if (it != g_ane_lin_cache.end()) {
+            delete ent;
+            ent = it->second;
+        } else {
+            g_ane_lin_cache.emplace(key, ent);
+        }
+    }
+    @autoreleasepool {
+        std::vector<float> pad_x;
+        std::vector<float> pad_y;
+        for (int off = 0; off < b_ane; off += chunk) {
+            int cur_b = b_ane - off;
+            if (cur_b > chunk) cur_b = chunk;
+            const float* src_x = X + (size_t)off * (size_t)k;
+            float* dst_y = Y + (size_t)off * (size_t)n;
+            if (cur_b == chunk) {
+                vDSP_mtrans(src_x, 1, ent->tmp_in.data(), 1, (vDSP_Length)k, (vDSP_Length)chunk);
+            } else {
+                pad_x.assign((size_t)chunk * (size_t)k, 0.0f);
+                memcpy(pad_x.data(), src_x, (size_t)cur_b * (size_t)k * 4u);
+                vDSP_mtrans(pad_x.data(), 1, ent->tmp_in.data(), 1, (vDSP_Length)k, (vDSP_Length)chunk);
+            }
+            vImage_Buffer sv = {ent->tmp_in.data(), (vImagePixelCount)k, (vImagePixelCount)chunk, (size_t)chunk * 4u};
+            vImage_Buffer dv = {ent->x_arr.dataPointer, (vImagePixelCount)k, (vImagePixelCount)chunk, ent->x_row_bytes};
+            vImageConvert_PlanarFtoPlanar16F(&sv, &dv, 0);
+
+            NSError* err = nil;
+            id<MLFeatureProvider> out = [ent->model predictionFromFeatures:ent->provider error:&err];
+            if (!out) return 0;
+            MLMultiArray* y_arr = [out featureValueForName:@"y"].multiArrayValue;
+            if (!y_arr) return 0;
+
+            size_t y_row_bytes = (size_t)y_arr.strides[1].unsignedLongValue * 2u;
+            vImage_Buffer ys = {y_arr.dataPointer, (vImagePixelCount)n, (vImagePixelCount)chunk, y_row_bytes};
+            vImage_Buffer yd = {ent->tmp_out.data(), (vImagePixelCount)n, (vImagePixelCount)chunk, (size_t)chunk * 4u};
+            vImageConvert_Planar16FtoPlanarF(&ys, &yd, 0);
+            if (cur_b == chunk) {
+                vDSP_mtrans(ent->tmp_out.data(), 1, dst_y, 1, (vDSP_Length)chunk, (vDSP_Length)n);
+            } else {
+                pad_y.resize((size_t)chunk * (size_t)n);
+                vDSP_mtrans(ent->tmp_out.data(), 1, pad_y.data(), 1, (vDSP_Length)chunk, (vDSP_Length)n);
+                memcpy(dst_y, pad_y.data(), (size_t)cur_b * (size_t)n * 4u);
+            }
+        }
+    }
+    return 1;
+}

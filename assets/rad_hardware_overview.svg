@@ -74,12 +74,12 @@
   <text x="36" y="552" font-family="system-ui, -apple-system, Segoe UI, Roboto, sans-serif" font-size="13.5" font-weight="700" fill="#e2e8f0">Headline Numbers Across All 4 Verified Hardware Platforms</text>
   <rect x="36" y="566" width="212" height="82" rx="10" fill="#0f172a" stroke="#1e293b" stroke-width="1.5"/>
   <text x="48" y="588" font-family="system-ui, -apple-system, Segoe UI, Roboto, sans-serif" font-size="11.2" font-weight="600" fill="#94a3b8">Apple M5 Max (Metal 4 NAX)</text>
-  <text x="48" y="613" font-family="system-ui, -apple-system, Segoe UI, Roboto, sans-serif" font-size="15.5" font-weight="700" fill="#34d399">416.6 / 1,276 tok/s</text>
-  <text x="48" y="634" font-family="system-ui, -apple-system, Segoe UI, Roboto, sans-serif" font-size="9.8" fill="#cbd5e1">Bonsai-1.7B / B=16-32 | 2.39s FLUX.3 5.6B</text>
+  <text x="48" y="613" font-family="system-ui, -apple-system, Segoe UI, Roboto, sans-serif" font-size="15.5" font-weight="700" fill="#34d399">416.6 / 3,886 tok/s</text>
+  <text x="48" y="634" font-family="system-ui, -apple-system, Segoe UI, Roboto, sans-serif" font-size="9.8" fill="#cbd5e1">Bonsai / Inkling PP2048 | 15,380 LFM3 PP</text>
   <rect x="261" y="566" width="212" height="82" rx="10" fill="#0f172a" stroke="#1e293b" stroke-width="1.5"/>
   <text x="273" y="588" font-family="system-ui, -apple-system, Segoe UI, Roboto, sans-serif" font-size="11.2" font-weight="600" fill="#94a3b8">Apple M4 Pro (Apple9 + ANE)</text>
-  <text x="273" y="613" font-family="system-ui, -apple-system, Segoe UI, Roboto, sans-serif" font-size="15.5" font-weight="700" fill="#38bdf8">174.0 / 149.5 tok/s</text>
-  <text x="273" y="634" font-family="system-ui, -apple-system, Segoe UI, Roboto, sans-serif" font-size="9.8" fill="#cbd5e1">Inkling Long3K / LFM3-1.7B | 3.91ms ANE ViT</text>
+  <text x="273" y="613" font-family="system-ui, -apple-system, Segoe UI, Roboto, sans-serif" font-size="15.5" font-weight="700" fill="#38bdf8">181.3 / 154.3 tok/s</text>
+  <text x="273" y="634" font-family="system-ui, -apple-system, Segoe UI, Roboto, sans-serif" font-size="9.8" fill="#cbd5e1">Inkling 4K / LFM3 (2,602 PP) | 3.91ms ANE</text>
   <rect x="486" y="566" width="212" height="82" rx="10" fill="#0f172a" stroke="#1e293b" stroke-width="1.5"/>
   <text x="498" y="588" font-family="system-ui, -apple-system, Segoe UI, Roboto, sans-serif" font-size="11.2" font-weight="600" fill="#94a3b8">AMD R9700 (ROCm RDNA 4)</text>
   <text x="498" y="613" font-family="system-ui, -apple-system, Segoe UI, Roboto, sans-serif" font-size="15.5" font-weight="700" fill="#fb7185">1,224.9 / 4,104 tok/s</text>

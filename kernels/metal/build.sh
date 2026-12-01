@@ -16,6 +16,7 @@ files = [
     "rad_dflash2.metal",
     "rad_vision.metal",
     "rad_llm.metal",
+    "rad_llm_opt.metal",
     "rad_lowbit.metal",
     "rad_flux.metal",
 ]

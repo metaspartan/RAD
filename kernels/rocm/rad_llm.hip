@@ -1206,7 +1206,72 @@ int rad_llm_gemm_q2_0(hipStream_t s, const uint8_t* w, const float* x, float* y,
     rad_llm_gemm_q2_0_k<<<dim3((n + 7) / 8, b), dim3(128), 0, s>>>(w, x, y, n, k, b);
     return 0;
 }
+extern "C" __global__ void rad_llm_lfm_shortconv_par_k(
+    const float* __restrict__ bcx, const float* __restrict__ conv_w,
+    const float* __restrict__ state, float* __restrict__ out,
+    int d_dim, int l_cache, int b)
+{
+    int c = blockIdx.x * blockDim.x + threadIdx.x;
+    int t0 = (blockIdx.y * blockDim.y + threadIdx.y) * 4;
+    if (c >= d_dim || t0 >= b) return;
+    int slen = l_cache > 1 ? (l_cache - 1) : 0;
+    size_t d = (size_t)d_dim;
+    size_t d3 = d * 3u;
+    const float* wc = conv_w + (size_t)c * (size_t)l_cache;
+    const float* sc = state + (size_t)c * (size_t)slen;
+    float w[16];
+    for (int k = 0; k < l_cache; ++k) w[k] = wc[k];
+    float hist[16];
+    for (int k = 0; k < slen; ++k) {
+        int ts = t0 - slen + k;
+        if (ts < 0) hist[k] = sc[slen + ts];
+        else {
+            const float* bts = bcx + (size_t)ts * d3;
+            hist[k] = bts[c] * bts[d * 2u + (size_t)c];
+        }
+    }
+    int t_lim = min(4, b - t0);
+    for (int j = 0; j < t_lim; ++j) {
+        int t = t0 + j;
+        const float* bt = bcx + (size_t)t * d3;
+        float u = bt[c] * bt[d * 2u + (size_t)c];
+        float y = w[l_cache - 1] * u;
+        for (int k = 0; k < slen; ++k) y = fmaf(w[k], hist[k], y);
+        for (int k = 0; k < slen - 1; ++k) hist[k] = hist[k + 1];
+        if (slen > 0) hist[slen - 1] = u;
+        out[(size_t)t * d + (size_t)c] = bt[d + (size_t)c] * y;
+    }
+}
+
+extern "C" __global__ void rad_llm_lfm_shortconv_state_k(
+    const float* __restrict__ bcx, float* __restrict__ state,
+    int d_dim, int l_cache, int b)
+{
+    int c = blockIdx.x * blockDim.x + threadIdx.x;
+    if (c >= d_dim) return;
+    int slen = l_cache > 1 ? (l_cache - 1) : 0;
+    if (slen <= 0) return;
+    size_t d = (size_t)d_dim;
+    size_t d3 = d * 3u;
+    float* sc = state + (size_t)c * (size_t)slen;
+    float nxt[16];
+    for (int k = 0; k < slen; ++k) {
+        int ts = b - slen + k;
+        if (ts < 0) nxt[k] = sc[slen + ts];
+        else {
+            const float* bts = bcx + (size_t)ts * d3;
+            nxt[k] = bts[c] * bts[d * 2u + (size_t)c];
+        }
+    }
+    for (int k = 0; k < slen; ++k) sc[k] = nxt[k];
+}
+
 int rad_llm_lfm_shortconv(hipStream_t s, const float* bcx, const float* conv_w, float* state, float* out, void* out_q8, int d_dim, int l_cache, int b, int write_q8) {
+    if (b >= 16 && l_cache <= 16) {
+        rad_llm_lfm_shortconv_par_k<<<dim3((d_dim + 63) / 64, (b + 15) / 16), dim3(64, 4), 0, s>>>(bcx, conv_w, state, out, d_dim, l_cache, b);
+        rad_llm_lfm_shortconv_state_k<<<dim3((d_dim + 255) / 256), dim3(256), 0, s>>>(bcx, state, d_dim, l_cache, b);
+        return 0;
+    }
     int do_q8 = (write_q8 != 0 && b == 1 && out_q8 != nullptr && (d_dim & 31) == 0) ? 1 : 0;
     rad_llm_lfm_shortconv_k<<<dim3((d_dim + 255) / 256), dim3(256), 0, s>>>(
         bcx, conv_w, state, out, reinterpret_cast<q8_1_blk_hip*>(out_q8), d_dim, l_cache, b, do_q8);

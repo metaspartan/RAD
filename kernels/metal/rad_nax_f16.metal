@@ -708,7 +708,10 @@ kernel void mtl_nax_moe_gu_b1_tp(
     const device uchar* wbase = (is_up == 0u) ? gbase : ubase;
 
     float acc[4] = {0.0f, 0.0f, 0.0f, 0.0f};
-    for (int b = int(half_w); b < nblk_k; b += 4) {
+    int chunk = (nblk_k + 3) >> 2;
+    int b0 = int(half_w) * chunk;
+    int b1 = min(nblk_k, b0 + chunk);
+    for (int b = b0; b < b1; ++b) {
         const device uchar* bp = wbase + ulong(b) * 576ul;
         uint4 wv = reinterpret_cast<const device uint4*>(bp)[lane];
         half4 dw = reinterpret_cast<const device half4*>(bp + 512ul)[cy];

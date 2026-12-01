@@ -379,12 +379,80 @@ int rad_mtl_nax_gemv_q4_tp_b1(hipStream_t s, const uint8_t* w, const void* xq, f
     return 0;
 }
 
+static std::unordered_map<const void*, void*> g_q8_to_soa_cache;
+
+int rad_mtl_q8_soa_b1_dispatch(hipStream_t s, const uint8_t* w, const void* xq, float* y, int n, int k) {
+    if ((k & 31) != 0 || n < 512) return 0;
+    void* wsoa = nullptr;
+    auto it = g_q8_to_soa_cache.find(w);
+    if (it != g_q8_to_soa_cache.end()) {
+        wsoa = it->second;
+    } else {
+        int nblk = k >> 5;
+        size_t rbytes = (size_t)nblk * 32u + (((size_t)nblk * 2u + 15u) & ~15u);
+        size_t bytes = (size_t)n * rbytes;
+        if (hipMalloc(&wsoa, bytes) != 0) return 0;
+        GemmParamsExt cp{n, k, 1, 1.0f};
+        const void* cbufs[2] = {w, wsoa};
+        uint64_t tot = (uint64_t)n * (uint64_t)nblk;
+        rad_mtl_dispatch(nullptr, "mtl_q8_0_to_q8_soa", (uint32_t)((tot + 255u) / 256u), 1, 1, 256, 1, 1, cbufs, 2, &cp, sizeof(cp));
+        hipStreamSynchronize(nullptr);
+        g_q8_to_soa_cache.emplace(w, wsoa);
+    }
+    GemmParamsExt gp{n, k, 1, 1.0f};
+    const void* bufs[3] = {wsoa, xq, y};
+    rad_mtl_dispatch(s, "mtl_gemv_q8_soa_b1", cdiv(n, 32), 1, 1, 128, 1, 1, bufs, 3, &gp, sizeof(gp));
+    return 1;
+}
+
+int rad_mtl_ane_q4_linear_try(hipStream_t s, const uint8_t* w, const void* xq, const float* xf32, float* y, int n, int k, int b) {
+    if (!xf32 || b < 256 || (k & 31) != 0) return 0;
+    int b_ane = rad_ane_linear_split(n, k, b);
+    if (b_ane <= 0 || b_ane > b) return 0;
+    hipStreamSynchronize(s);
+    int b_gpu = b - b_ane;
+    if (b_gpu > 0) {
+        int nblk = k >> 5;
+        const uint8_t* xq_gpu = reinterpret_cast<const uint8_t*>(xq) + (size_t)b_ane * (size_t)nblk * 40u;
+        float* y_gpu = y + (size_t)b_ane * (size_t)n;
+        GemmParamsExt gp{n, k, b_gpu, 1.0f};
+        const void* gbufs[3] = {w, xq_gpu, y_gpu};
+        if (b_gpu >= 32) {
+            rad_mtl_dispatch(s, "mtl_gemm_q4_0_simdgroup_32x64", cdiv(n, 64), cdiv(b_gpu, 32), 1, 128, 1, 1, gbufs, 3, &gp, sizeof(gp));
+        } else if (b_gpu >= 17) {
+            rad_mtl_dispatch(s, "mtl_gemm_q4_0_simdgroup", cdiv(n, 32), cdiv(b_gpu, 32), 1, 128, 1, 1, gbufs, 3, &gp, sizeof(gp));
+        } else if (b_gpu >= 9) {
+            rad_mtl_dispatch(s, "mtl_gemm_q4_0_b16_sg", cdiv(n, 32), cdiv(b_gpu, 16), 1, 128, 1, 1, gbufs, 3, &gp, sizeof(gp));
+        } else {
+            rad_mtl_dispatch(s, "mtl_gemm_q4_0_b8_sg", cdiv(n, 32), cdiv(b_gpu, 8), 1, 128, 1, 1, gbufs, 3, &gp, sizeof(gp));
+        }
+        rad_mtl_flush_async(s);
+    }
+    if (rad_ane_gemm_q4_i8(s, w, xf32, y, n, k, b_ane, 0)) {
+        return 1;
+    }
+    if (b_gpu > 0) {
+        GemmParamsExt gp{n, k, b_ane, 1.0f};
+        const void* gbufs[3] = {w, xq, y};
+        rad_mtl_dispatch(s, "mtl_gemm_q4_0_simdgroup_32x64", cdiv(n, 64), cdiv(b_ane, 32), 1, 128, 1, 1, gbufs, 3, &gp, sizeof(gp));
+        return 1;
+    }
+    return 0;
+}
+
 int rad_llm_lfm_shortconv(hipStream_t s, const float* bcx, const float* conv_w, float* state, float* out, void* out_q8, int d_dim, int l_cache, int b, int write_q8) {
     if (write_q8 != 0 && b == 1 && out_q8 != nullptr) {
         rad_mtl_invalidate_xf16(out_q8);
     }
-    const void* bufs[5] = {bcx, conv_w, state, out, out_q8 ? out_q8 : (void*)out};
     RadLlmShortConvParamsExt p{d_dim, l_cache, b, (write_q8 != 0 && b == 1 && out_q8 != nullptr) ? 1 : 0};
+    if (b >= 16 && l_cache <= 16) {
+        const void* pbufs[4] = {bcx, conv_w, state, out};
+        rad_mtl_dispatch(s, "mtl_rad_llm_lfm_shortconv_par", cdiv(d_dim, 64), cdiv(b, 16), 1, 64, 4, 1, pbufs, 4, &p, sizeof(p));
+        const void* sbufs[2] = {bcx, state};
+        rad_mtl_dispatch(s, "mtl_rad_llm_lfm_shortconv_state", cdiv(d_dim, 256), 1, 1, 256, 1, 1, sbufs, 2, &p, sizeof(p));
+        return 0;
+    }
+    const void* bufs[5] = {bcx, conv_w, state, out, out_q8 ? out_q8 : (void*)out};
     rad_mtl_dispatch(s, "mtl_rad_llm_lfm_shortconv", cdiv(d_dim, 256), 1, 1, 256, 1, 1, bufs, 5, &p, sizeof(p));
     return 0;
 }
@@ -489,6 +557,10 @@ int rad_llm_gqa_prefill(hipStream_t s, const float* q, const uint16_t* kc, const
     RadLlmGqaPreParams p{pos0, b, n_head, n_head_kv, dh, max_ctx, swa_window, softcap, use_mask};
     if (rad_mtl_has_nax() && dh == 128 && b >= 16) {
         rad_mtl_dispatch(s, "mtl_nax_llm_gqa_prefill", (uint32_t)n_head, cdiv(b, 32), 1, 128, 1, 1, bufs, 5, &p, sizeof(p));
+        return 0;
+    }
+    if (!rad_mtl_has_nax() && dh == 128 && b >= 16) {
+        rad_mtl_dispatch(s, "mtl_rad_llm_gqa_prefill_simd16", (uint32_t)n_head, cdiv(b, 16), 1, 128, 1, 1, bufs, 5, &p, sizeof(p));
         return 0;
     }
     rad_mtl_dispatch(s, "mtl_rad_llm_gqa_prefill", (uint32_t)n_head, cdiv(b, 4), 1, 128, 1, 1, bufs, 5, &p, sizeof(p));

@@ -743,15 +743,14 @@ kernel void mtl_moe_gu_prefill_m32(
     device uchar* out_buf [[buffer(7)]],
     constant MoeGuParams& p [[buffer(8)]],
     uint3 tgid [[threadgroup_position_in_grid]],
+    uint3 ntg [[threadgroups_per_grid]],
     uint tid [[thread_index_in_threadgroup]]
 ) {
     int exp_id = exp_counts[128 + int(tgid.y)];
     if (exp_id < 0) return;
     int cnt = exp_counts[exp_id];
-    int t0 = int(tgid.z) * 32;
-    if (cnt == 0 || t0 >= cnt) return;
+    if (cnt == 0) return;
     int off0 = exp_offsets[exp_id];
-    int nt = min(32, cnt - t0);
     int row_base = int(tgid.x) * 32;
     int nblk_k = p.k >> 5;
     int nblk_ff = p.n_ff >> 5;
@@ -762,18 +761,20 @@ kernel void mtl_moe_gu_prefill_m32(
     threadgroup half smA[32][72];
     threadgroup half smBg[32][72];
     threadgroup half smBu[32][72];
-    if (int(tid) < nt) {
-        sm_tids[tid] = tok_sorted[off0 + t0 + int(tid)];
-        sm_sids[tid] = slot_sorted[off0 + t0 + int(tid)];
-    }
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-
     ulong rbytes = q4_soa_row_bytes(nblk_k);
     ulong exp_bytes = ulong(2 * p.n_ff) * rbytes;
     const device uchar* base = W + ulong(exp_id) * exp_bytes;
     uint sg = tid >> 5;
     uint sg_m = (sg >> 1) * 16u;
     uint sg_n = (sg & 1u) * 16u;
+    int z_step = int(ntg.z) * 32;
+    for (int t0 = int(tgid.z) * 32; t0 < cnt; t0 += z_step) {
+    int nt = min(32, cnt - t0);
+    if (int(tid) < nt) {
+        sm_tids[tid] = tok_sorted[off0 + t0 + int(tid)];
+        sm_sids[tid] = slot_sorted[off0 + t0 + int(tid)];
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
     simdgroup_float8x8 cg00(0.0f), cg01(0.0f), cg10(0.0f), cg11(0.0f);
     simdgroup_float8x8 cu00(0.0f), cu01(0.0f), cu10(0.0f), cu11(0.0f);
 
@@ -862,6 +863,8 @@ kernel void mtl_moe_gu_prefill_m32(
             reinterpret_cast<device float*>(out_buf)[(ulong(sm_tids[m]) * ulong(p.n_used) + ulong(sm_sids[m])) * ulong(p.n_ff) + ulong(row_base + int(lane))] = val;
         }
     }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
 }
 
 kernel void mtl_moe_dn_prefill_m32(
@@ -875,15 +878,14 @@ kernel void mtl_moe_dn_prefill_m32(
     device float* y_out [[buffer(7)]],
     constant MoeDnParams& p [[buffer(8)]],
     uint3 tgid [[threadgroup_position_in_grid]],
+    uint3 ntg [[threadgroups_per_grid]],
     uint tid [[thread_index_in_threadgroup]]
 ) {
     int exp_id = exp_counts[128 + int(tgid.y)];
     if (exp_id < 0) return;
     int cnt = exp_counts[exp_id];
-    int t0 = int(tgid.z) * 32;
-    if (cnt == 0 || t0 >= cnt) return;
+    if (cnt == 0) return;
     int off0 = exp_offsets[exp_id];
-    int nt = min(32, cnt - t0);
     int n0 = int(tgid.x) * 64;
     int nblk = p.n_ff >> 5;
 
@@ -892,19 +894,21 @@ kernel void mtl_moe_dn_prefill_m32(
     threadgroup float sm_wt[32];
     threadgroup half smA[32][72];
     threadgroup half smB[64][72];
-    if (int(tid) < nt) {
-        sm_tids[tid] = tok_sorted[off0 + t0 + int(tid)];
-        sm_sids[tid] = slot_sorted[off0 + t0 + int(tid)];
-        sm_wt[tid] = wt_sorted[off0 + t0 + int(tid)];
-    }
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-
     ulong rbytes = q4_soa_row_bytes(nblk);
     ulong exp_bytes = ulong(p.n_embd) * rbytes;
     const device uchar* ebase = W + ulong(exp_id) * exp_bytes;
     uint sg = tid >> 5;
     uint sg_m = (sg >> 1) * 16u;
     uint sg_n = (sg & 1u) * 32u;
+    int z_step = int(ntg.z) * 32;
+    for (int t0 = int(tgid.z) * 32; t0 < cnt; t0 += z_step) {
+    int nt = min(32, cnt - t0);
+    if (int(tid) < nt) {
+        sm_tids[tid] = tok_sorted[off0 + t0 + int(tid)];
+        sm_sids[tid] = slot_sorted[off0 + t0 + int(tid)];
+        sm_wt[tid] = wt_sorted[off0 + t0 + int(tid)];
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
     simdgroup_float8x8 c00(0.0f), c01(0.0f), c02(0.0f), c03(0.0f);
     simdgroup_float8x8 c10(0.0f), c11(0.0f), c12(0.0f), c13(0.0f);
 
@@ -973,12 +977,16 @@ kernel void mtl_moe_dn_prefill_m32(
         int row = n0 + n;
         if (row < p.n_embd) {
             float v = smC[m * 64 + n] * sm_wt[m];
-            if (p.use_slots) {
+            if (p.use_slots == 2) {
+                reinterpret_cast<device half*>(y_out)[(ulong(sm_tids[m]) * ulong(p.n_used) + ulong(sm_sids[m])) * ulong(p.n_embd) + ulong(row)] = half(v);
+            } else if (p.use_slots) {
                 y_out[(ulong(sm_tids[m]) * ulong(p.n_used) + ulong(sm_sids[m])) * ulong(p.n_embd) + ulong(row)] = v;
             } else {
                 atomic_fetch_add_explicit(&ya[ulong(sm_tids[m]) * ulong(p.n_embd) + ulong(row)], v, memory_order_relaxed);
             }
         }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
     }
 }
 

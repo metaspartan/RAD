@@ -78,6 +78,17 @@ void rad_ane_llm_swiglu_prewarm(
     int n_embd,
     int act_kind
 );
+int rad_ane_linear_split(int n, int k, int b);
+int rad_ane_gemm_q4_i8(
+    hipStream_t s,
+    const uint8_t* w_q4,
+    const float* X,
+    float* Y,
+    int n,
+    int k,
+    int b_ane,
+    int need_sync
+);
 
 #ifdef __cplusplus
 }
