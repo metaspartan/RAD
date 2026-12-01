@@ -434,3 +434,65 @@ kernel void mtl_nax_qkvrg_q4_tp_f16_b32(
         }
     }
 }
+
+kernel void mtl_nax_gemm_q2_soa_pf128x128(
+    const device uchar* W [[buffer(0)]],
+    device half* X [[buffer(1)]],
+    device float* Y [[buffer(2)]],
+    constant GemmParams& p [[buffer(3)]],
+    uint2 tgid [[threadgroup_position_in_grid]],
+    uint tid [[thread_index_in_threadgroup]]
+) {
+    uint gx = uint((p.n + 127) >> 7);
+    uint gy = uint((p.B + 127) >> 7);
+    uint at = tgid.y * 16u + tgid.x;
+    if (at >= gx * gy) return;
+    uint2 tile = nax_f16_walk16(at, gx, gy);
+    int n0 = int(tile.x) * 128;
+    int m0 = int(tile.y) * 128;
+    if (m0 >= p.B || n0 >= p.n) return;
+    int nblk = p.k >> 6;
+    ulong rbytes = (ulong(nblk) * 18ul + 15ul) & ~15ul;
+    threadgroup half smB[128][64];
+    tensor<device half, dextents<int, 2>, tensor_inline> tA(X, dextents<int, 2>(p.k, p.B));
+    tensor<threadgroup half, dextents<int, 2>, tensor_inline> tB(&smB[0][0], dextents<int, 2>(64, 128), array<int, 2>{1, 64});
+    constexpr auto desc = matmul2d_descriptor(128, 128, 64, false, true, false, matmul2d_descriptor::mode::multiply_accumulate);
+    matmul2d<desc, execution_simdgroups<8>> op;
+    auto acc = op.template get_destination_cooperative_tensor<decltype(tA), decltype(tB), float>();
+    for (ushort e = 0; e < acc.get_capacity(); ++e) acc[e] = 0.0f;
+    int br = int(tid >> 1);
+    int bh = int(tid & 1u);
+    int gn_b = n0 + br;
+    const device uchar* wrow = (gn_b < p.n) ? (W + ulong(gn_b) * rbytes) : nullptr;
+    const device uint2* wq2 = wrow ? reinterpret_cast<const device uint2*>(wrow) : nullptr;
+    const device half* wd = wrow ? reinterpret_cast<const device half*>(wrow + ulong(nblk) * 16ul) : nullptr;
+    for (int b = 0; b < nblk; ++b) {
+        threadgroup half2* db = reinterpret_cast<threadgroup half2*>(&smB[br][bh * 32]);
+        if (wrow != nullptr) {
+            uint2 wv = wq2[b * 2 + bh];
+            half2 dv = half2(wd[b]);
+            half2 m5d = half2(-5.0h) * dv;
+            nax_q2_soa_unpack16(wv.x, dv, m5d, db);
+            nax_q2_soa_unpack16(wv.y, dv, m5d, db + 8);
+        } else {
+            #pragma unroll
+            for (int i = 0; i < 16; ++i) db[i] = half2(0.0h);
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        auto sA = tA.slice(b * 64, m0);
+        op.run(sA, tB, acc);
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+    if (m0 + 128 <= p.B && n0 + 128 <= p.n) {
+        tensor<device float, dextents<int, 2>, tensor_inline> tC(Y, dextents<int, 2>(p.n, p.B));
+        auto sC = tC.slice(n0, m0);
+        acc.store(sC);
+    } else {
+        for (ushort e = 0; e < acc.get_capacity(); ++e) {
+            if (!acc.is_valid_element(e)) continue;
+            auto idx = acc.get_multidimensional_index(e);
+            int gn = n0 + int(idx[0]), gm = m0 + int(idx[1]);
+            if (gm < p.B && gn < p.n) Y[ulong(gm) * ulong(p.n) + ulong(gn)] = float(acc[e]);
+        }
+    }
+}

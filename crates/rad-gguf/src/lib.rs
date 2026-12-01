@@ -149,6 +149,39 @@ impl GgufFile {
         }
     }
 
+    pub fn kv_i32_arr(&self, k: &str) -> Option<Vec<i32>> {
+        match self.kv.get(k)? {
+            Value::Arr(a) => Some(
+                a.iter()
+                    .filter_map(|v| match v {
+                        Value::I32(x) => Some(*x),
+                        Value::U32(x) => Some(*x as i32),
+                        Value::I8(x) => Some(*x as i32),
+                        Value::U8(x) => Some(*x as i32),
+                        Value::I64(x) => Some(*x as i32),
+                        Value::U64(x) => Some(*x as i32),
+                        _ => None,
+                    })
+                    .collect(),
+            ),
+            _ => None,
+        }
+    }
+
+    pub fn kv_str_arr(&self, k: &str) -> Option<Vec<String>> {
+        match self.kv.get(k)? {
+            Value::Arr(a) => Some(
+                a.iter()
+                    .filter_map(|v| match v {
+                        Value::Str(s) => Some(s.clone()),
+                        _ => None,
+                    })
+                    .collect(),
+            ),
+            _ => None,
+        }
+    }
+
     pub fn has_tensor(&self, name: &str) -> bool {
         self.tensors.contains_key(name)
     }

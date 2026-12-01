@@ -82,6 +82,12 @@ pub struct LlmConfig {
     pub hc_eps: f32,
     pub kda_head_dim: usize,
     pub ssm_d_conv: usize,
+    pub ssm_state_size: usize,
+    pub ssm_n_group: usize,
+    pub ssm_dt_rank: usize,
+    pub ssm_inner_size: usize,
+    pub hadamard_block_size: usize,
+    pub gdn_v_grouped: bool,
     pub layer_is_linear: Vec<bool>,
     pub indexer_n_head: usize,
     pub indexer_head_size: usize,
@@ -125,8 +131,8 @@ impl LlmConfig {
     fn map_arch(name: &str) -> ArchKind {
         match name {
             "inkling2_loop" | "inkling2" => ArchKind::Inkling2,
-            "qwen3moe" | "qwen3_moe" | "qwen3_5_moe" | "qwen3_5_moe_text" | "qwen35moe" | "qwen3_8_moe" => ArchKind::Qwen3Moe,
-            "qwen3" | "qwen3vl" | "qwen3_vl" | "qwen3_vl_text" | "qwen35" | "qwen3_5" | "qwen3_5_text" | "qwen3_8" | "qwen38" => ArchKind::Qwen3,
+            "qwen3moe" | "qwen3_moe" | "qwen3_5_moe" | "qwen3_5_moe_text" | "qwen35moe" | "qwen3_8_moe" | "qwen4_moe" => ArchKind::Qwen3Moe,
+            "qwen3" | "qwen3vl" | "qwen3_vl" | "qwen3_vl_text" | "qwen35" | "qwen3_5" | "qwen3_5_text" | "qwen3_8" | "qwen3_8_text" | "qwen38" | "qwen4" | "qwen4_exp" | "qwen4_text" | "prism_hadamard_qwen35" => ArchKind::Qwen3,
             "qwen2" | "qwen2vl" | "qwen2_vl" | "qwen2_5_vl" => ArchKind::Qwen2,
             "gemma" | "gemma2" | "gemma3" | "gemma3_text" | "gemma3n" | "gemma4" | "gemma4_text" | "gemma4_moe" => ArchKind::Gemma,
             "llama4" | "llama4_text" => ArchKind::Llama4,
@@ -258,14 +264,29 @@ impl LlmConfig {
         let hc_eps = g.kv_f32(&format!("{p}.hyper_connection.epsilon")).unwrap_or(1e-6);
         let kda_head_dim = g.kv_u64(&format!("{p}.kda.head_dim")).unwrap_or(0) as usize;
         let ssm_d_conv = g.kv_u64(&format!("{p}.ssm.conv_kernel")).unwrap_or(0) as usize;
+        let ssm_state_size = g.kv_u64(&format!("{p}.ssm.state_size")).unwrap_or(0) as usize;
+        let ssm_n_group = g.kv_u64(&format!("{p}.ssm.group_count")).unwrap_or(0) as usize;
+        let ssm_dt_rank = g.kv_u64(&format!("{p}.ssm.time_step_rank")).unwrap_or(0) as usize;
+        let ssm_inner_size = g.kv_u64(&format!("{p}.ssm.inner_size")).unwrap_or((ssm_state_size * ssm_dt_rank) as u64) as usize;
+        let hadamard_block_size = g.kv_u64("prism.hadamard.block_size").unwrap_or(0) as usize;
+        let gdn_v_grouped = g.kv_bool("prism.hadamard.gdn_v_grouped").unwrap_or(false);
         let conv_l_cache = g
             .kv_u64(&format!("{p}.shortconv.l_cache"))
             .map(|v| v as usize)
             .unwrap_or(if arch_str == "lfm3" { 7 } else if arch == ArchKind::Lfm { 3 } else { 0 });
         let mut layer_is_linear = vec![false; n_layer];
-        if let Some(kv_arr) = kv_arr_opt {
+        if let Some(recr) = g.kv_bool_arr(&format!("{p}.attention.recurrent_layers")) {
+            for (li, &v) in recr.iter().enumerate().take(n_layer) {
+                layer_is_linear[li] = v;
+            }
+        } else if let Some(kv_arr) = kv_arr_opt {
             for (li, &v) in kv_arr.iter().enumerate().take(n_layer) {
                 layer_is_linear[li] = v == 0;
+            }
+        } else if ssm_state_size > 0 {
+            let full_int = g.kv_u64(&format!("{p}.full_attention_interval")).unwrap_or(4) as usize;
+            for li in 0..n_layer {
+                layer_is_linear[li] = full_int > 0 && ((li + 1) % full_int) != 0;
             }
         }
         let indexer_n_head = g.kv_u64(&format!("{p}.attention.indexer.head_count")).unwrap_or(0) as usize;
@@ -336,6 +357,12 @@ impl LlmConfig {
             hc_eps,
             kda_head_dim,
             ssm_d_conv,
+            ssm_state_size,
+            ssm_n_group,
+            ssm_dt_rank,
+            ssm_inner_size,
+            hadamard_block_size,
+            gdn_v_grouped,
             layer_is_linear,
             indexer_n_head,
             indexer_head_size,
@@ -521,12 +548,23 @@ impl LlmConfig {
         let hc_eps = tc.get("hc_eps").and_then(|v| v.as_f64()).unwrap_or(1e-6) as f32;
         let kda_head_dim = tc.get("kda_head_dim").or_else(|| tc.get("linear_key_head_dim")).and_then(|v| v.as_u64()).unwrap_or(0) as usize;
         let ssm_d_conv = tc.get("conv_kernel").or_else(|| tc.get("linear_conv_kernel_dim")).and_then(|v| v.as_u64()).unwrap_or(0) as usize;
+        let ssm_state_size = tc.get("linear_key_head_dim").or_else(|| tc.get("linear_value_head_dim")).and_then(|v| v.as_u64()).unwrap_or(0) as usize;
+        let ssm_n_group = tc.get("linear_num_key_heads").and_then(|v| v.as_u64()).unwrap_or(0) as usize;
+        let ssm_dt_rank = tc.get("linear_num_value_heads").and_then(|v| v.as_u64()).unwrap_or(0) as usize;
+        let ssm_inner_size = ssm_state_size * ssm_dt_rank;
+        let hadamard_block_size = 0usize;
+        let gdn_v_grouped = false;
         let mut layer_is_linear = vec![false; n_layer];
         if let Some(lt) = tc.get("layer_types").and_then(|v| v.as_array()) {
             for (li, entry) in lt.iter().enumerate().take(n_layer) {
                 if let Some(s) = entry.as_str() {
                     layer_is_linear[li] = s.contains("linear") || s.contains("kda") || s.contains("conv");
                 }
+            }
+        } else if ssm_state_size > 0 {
+            let full_int = tc.get("full_attention_interval").and_then(|v| v.as_u64()).unwrap_or(4) as usize;
+            for li in 0..n_layer {
+                layer_is_linear[li] = full_int > 0 && ((li + 1) % full_int) != 0;
             }
         }
         let indexer_n_head = tc.get("index_n_heads").or_else(|| tc.get("indexer_n_head")).and_then(|v| v.as_u64()).unwrap_or(0) as usize;
@@ -604,6 +642,12 @@ impl LlmConfig {
             hc_eps,
             kda_head_dim,
             ssm_d_conv,
+            ssm_state_size,
+            ssm_n_group,
+            ssm_dt_rank,
+            ssm_inner_size,
+            hadamard_block_size,
+            gdn_v_grouped,
             layer_is_linear,
             indexer_n_head,
             indexer_head_size,

@@ -1293,15 +1293,15 @@ kernel void mtl_rad_llm_post_res_rmsnorm_q8(
     device float* nr = norm_out + ulong(row) * ulong(p.n);
     threadgroup float sm[8];
 
-    if (p.write_q8 == 0 && (p.n & 3) == 0 && p.n <= 4096) {
+    if (p.write_q8 == 0 && (p.n & 3) == 0 && p.n <= 8192) {
         int n4 = p.n >> 2;
         device float4* cr4 = reinterpret_cast<device float4*>(cr);
         device const float4* dr4 = reinterpret_cast<device const float4*>(dr);
         device const float4* pw4 = reinterpret_cast<device const float4*>(post_w);
         device const float4* nw4 = reinterpret_cast<device const float4*>(norm_w);
         device float4* nr4 = reinterpret_cast<device float4*>(nr);
-        float4 d_reg[4];
-        float4 c_reg[4];
+        float4 d_reg[8];
+        float4 c_reg[8];
         int k_it = 0;
         float sq_c = 0.0f;
         if (p.has_delta != 0) {

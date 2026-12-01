@@ -164,42 +164,28 @@ static void* get_cached_q8_tp(const uint8_t* w, int n, int k) {
 static void* get_cached_w_f16(const float* w, size_t n_elems) {
     auto it = g_f32_to_f16_cache.find(w);
     if (it != g_f32_to_f16_cache.end()) return it->second;
-    void* wh = nullptr;
-    hipMalloc(&wh, n_elems * 2u);
-    NaxF16CastParams cpw{(uint64_t)n_elems};
-    const void* bw[2] = {w, wh};
-    rad_mtl_dispatch(nullptr, "mtl_nax_f32_to_f16", (uint32_t)((n_elems + 1023u) / 1024u), 1, 1, 256, 1, 1, bw, 2, &cpw, sizeof(cpw));
-    hipStreamSynchronize(nullptr);
-    g_f32_to_f16_cache[w] = wh;
-    return wh;
+    void* wh = nullptr; hipMalloc(&wh, n_elems * 2u);
+    NaxF16CastParams cpw{(uint64_t)n_elems}; const void* bw[2] = {w, wh};
+    rad_mtl_dispatch(nullptr, rad_mtl_has_nax() ? "mtl_nax_f32_to_f16" : "mtl_rad_f32_to_f16", (uint32_t)((n_elems + 1023u) / 1024u), 1, 1, 256, 1, 1, bw, 2, &cpw, sizeof(cpw));
+    hipStreamSynchronize(nullptr); g_f32_to_f16_cache[w] = wh; return wh;
 }
 static void* get_cached_bf16_w_f16(const uint16_t* w, size_t n_elems) {
     auto it = g_bf16_to_f16_cache.find(w);
     if (it != g_bf16_to_f16_cache.end()) return it->second;
-    void* wh = nullptr;
-    hipMalloc(&wh, n_elems * 2u);
-    NaxF16CastParams cpw{(uint64_t)n_elems};
-    const void* bw[2] = {w, wh};
+    void* wh = nullptr; hipMalloc(&wh, n_elems * 2u);
+    NaxF16CastParams cpw{(uint64_t)n_elems}; const void* bw[2] = {w, wh};
     rad_mtl_dispatch(nullptr, "mtl_nax_bf16_to_f16", (uint32_t)((n_elems + 1023u) / 1024u), 1, 1, 256, 1, 1, bw, 2, &cpw, sizeof(cpw));
-    hipStreamSynchronize(nullptr);
-    g_bf16_to_f16_cache[w] = wh;
-    return wh;
+    hipStreamSynchronize(nullptr); g_bf16_to_f16_cache[w] = wh; return wh;
 }
-extern "C" void* rad_mtl_cached_bf16_w_f16(const uint16_t* w, size_t n_elems) {
-    return get_cached_bf16_w_f16(w, n_elems);
-}
-static void* g_attn_sk_m = nullptr;
-static void* g_attn_sk_l = nullptr;
-static void* g_attn_sk_o = nullptr;
+extern "C" void* rad_mtl_cached_bf16_w_f16(const uint16_t* w, size_t n_elems) { return get_cached_bf16_w_f16(w, n_elems); }
+static void *g_attn_sk_m = nullptr, *g_attn_sk_l = nullptr, *g_attn_sk_o = nullptr;
 static size_t g_attn_sk_cap = 0;
 
 static void ensure_attn_splitk(int b, int n_head, int n_splits) {
     size_t n = (size_t)b * (size_t)n_head * (size_t)n_splits;
     if (n > g_attn_sk_cap) {
         size_t alloc = n < (32ULL * 32ULL * 32ULL) ? (32ULL * 32ULL * 32ULL) : n;
-        hipMalloc(&g_attn_sk_m, alloc * 4u);
-        hipMalloc(&g_attn_sk_l, alloc * 4u);
-        hipMalloc(&g_attn_sk_o, alloc * 128u * 4u);
+        hipMalloc(&g_attn_sk_m, alloc * 4u); hipMalloc(&g_attn_sk_l, alloc * 4u); hipMalloc(&g_attn_sk_o, alloc * 128u * 4u);
         g_attn_sk_cap = alloc;
     }
 }
@@ -494,6 +480,12 @@ int rad_gemv_f32(hipStream_t s, const float* w, const float* x, float* y, int n,
 int rad_gemm_f32(hipStream_t s, const float* w, const float* x, float* y, int n, int k, int b) {
     const void* bufs[3] = {w, x, y};
     GemmParams p{n, k, b, 1.0f};
+    if (b == 1 && (k & 3) == 0 && n <= 128 && k >= 2048) {
+        void* wh = get_cached_w_f16(w, (size_t)n * (size_t)k);
+        const void* hbufs[3] = {wh, x, y};
+        rad_mtl_dispatch(s, "mtl_gemv_f16_b1_1row", (uint32_t)n, 1, 1, 128, 1, 1, hbufs, 3, &p, sizeof(p));
+        return 0;
+    }
     if (b == 1 && rad_mtl_has_nax() && (k & 3) == 0 && n <= 16384) {
         void* wh = get_cached_w_f16(w, (size_t)n * (size_t)k);
         const void* hbufs[3] = {wh, x, y};

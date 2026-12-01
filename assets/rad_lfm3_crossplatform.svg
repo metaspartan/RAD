@@ -65,8 +65,8 @@
   <text x="36" y="440" font-family="system-ui, -apple-system, Segoe UI, Roboto, sans-serif" font-size="14" font-weight="700" fill="#e2e8f0">M5 Max Prefill Roofline &amp; Native Bonsai 1-Bit (Q1_0) / 2-Bit (Q2_0) GPU Kernel Speedups</text>
   <rect x="36" y="458" width="212" height="106" rx="10" fill="#0f172a" stroke="#1e293b" stroke-width="1.5"/>
   <text x="50" y="484" font-family="system-ui, -apple-system, Segoe UI, Roboto, sans-serif" font-size="12" font-weight="600" fill="#94a3b8">Ternary-Bonsai-1.7B (PQ2_0)</text>
-  <text x="50" y="518" font-family="system-ui, -apple-system, Segoe UI, Roboto, sans-serif" font-size="17.5" font-weight="700" fill="#34d399">416.6 tok/s CLI</text>
-  <text x="50" y="544" font-family="system-ui, -apple-system, Segoe UI, Roboto, sans-serif" font-size="10.8" fill="#cbd5e1">409.4 Short | 374.5 PP512 | 14.3ms</text>
+  <text x="50" y="518" font-family="system-ui, -apple-system, Segoe UI, Roboto, sans-serif" font-size="17.5" font-weight="700" fill="#34d399">424.0 tok/s Short</text>
+  <text x="50" y="544" font-family="system-ui, -apple-system, Segoe UI, Roboto, sans-serif" font-size="10.8" fill="#cbd5e1">10,700 PP512 | 392.2 @ 512 | 14.2ms</text>
   <rect x="261" y="458" width="212" height="106" rx="10" fill="#0f172a" stroke="#1e293b" stroke-width="1.5"/>
   <text x="275" y="484" font-family="system-ui, -apple-system, Segoe UI, Roboto, sans-serif" font-size="12" font-weight="600" fill="#94a3b8">LFM3 PP2048 Prefill</text>
   <text x="275" y="518" font-family="system-ui, -apple-system, Segoe UI, Roboto, sans-serif" font-size="17.5" font-weight="700" fill="#38bdf8">15,380 tok/s</text>

@@ -196,6 +196,62 @@ extern "C" {
         n_kv: i32,
         k_dim: i32,
     ) -> i32;
+    pub fn rad_llm_fwht(
+        s: HipStream,
+        x: *const f32,
+        signs: *const f32,
+        y: *mut f32,
+        dim: i32,
+        b: i32,
+        block_size: i32,
+        inverse: i32,
+        perm_hd: i32,
+        perm_nk: i32,
+        perm_rep: i32,
+    ) -> i32;
+    pub fn rad_llm_q_gate_split(
+        s: HipStream,
+        q_full: *const f32,
+        q_out: *mut f32,
+        gate_out: *mut f32,
+        n_head: i32,
+        dh: i32,
+        b: i32,
+    ) -> i32;
+    pub fn rad_llm_elem_gate_mul(
+        s: HipStream,
+        attn_out: *mut f32,
+        gate: *const f32,
+        n: i32,
+        b: i32,
+    ) -> i32;
+    pub fn rad_llm_gdn_conv_silu(
+        s: HipStream,
+        qkv: *const f32,
+        conv_w: *const f32,
+        conv_state: *mut f32,
+        qkv_out: *mut f32,
+        conv_dim: i32,
+        d_conv: i32,
+        b: i32,
+    ) -> i32;
+    pub fn rad_llm_gdn_recur_norm_gate(
+        s: HipStream,
+        qkv_conv: *const f32,
+        z: *const f32,
+        alpha: *const f32,
+        beta: *const f32,
+        ssm_a: *const f32,
+        ssm_dt: *const f32,
+        ssm_norm: *const f32,
+        ssm_state: *mut f32,
+        out: *mut f32,
+        n_k_heads: i32,
+        n_v_heads: i32,
+        head_dim: i32,
+        b: i32,
+        eps: f32,
+    ) -> i32;
 
     pub fn rad_flux_adaln_mod(
         s: HipStream,
