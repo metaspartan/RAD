@@ -493,12 +493,17 @@ int rad_gemm_f32(hipStream_t s, const float* w, const float* x, float* y, int n,
         return 0;
     }
     if (b >= 17 && rad_mtl_has_nax() && (k & 63) == 0) {
+        static const void* s_f32_xh_src = nullptr;
+        static int s_f32_xh_b = 0, s_f32_xh_k = 0;
+        static uint64_t s_f32_xh_gen = 0;
         size_t nx = (size_t)b * (size_t)k;
         size_t nw = (size_t)n * (size_t)k;
         void* xh = grow_buf(g_tmp_xh, g_tmp_xh_cap, (size_t)(b + 64) * (size_t)k * 2u);
-        NaxF16CastParams cpx{(uint64_t)nx};
-        const void* bx[2] = {x, xh};
-        rad_mtl_dispatch(s, "mtl_nax_f32_to_f16", (uint32_t)((nx + 1023u) / 1024u), 1, 1, 256, 1, 1, bx, 2, &cpx, sizeof(cpx));
+        if (!(x == s_f32_xh_src && b == s_f32_xh_b && k == s_f32_xh_k && rad_mtl_get_gen() == s_f32_xh_gen)) {
+            NaxF16CastParams cpx{(uint64_t)nx};
+            const void* bx[2] = {x, xh};
+            rad_mtl_dispatch(s, "mtl_nax_f32_to_f16", (uint32_t)((nx + 1023u) / 1024u), 1, 1, 256, 1, 1, bx, 2, &cpx, sizeof(cpx));
+        }
         void* wh = get_cached_w_f16(w, nw);
         const void* mbufs[3] = {wh, xh, y};
         if (n <= 32) {
@@ -506,6 +511,7 @@ int rad_gemm_f32(hipStream_t s, const float* w, const float* x, float* y, int n,
         } else {
             rad_mtl_dispatch(s, "mtl_nax_gemm_f16_pf64", cdiv(n, 64), cdiv(b, 64), 1, 128, 1, 1, mbufs, 3, &p, sizeof(p));
         }
+        s_f32_xh_src = x; s_f32_xh_b = b; s_f32_xh_k = k; s_f32_xh_gen = rad_mtl_get_gen();
         return 0;
     }
     if (b >= 2 && b <= 16 && rad_mtl_has_nax() && (k & 63) == 0 && (n & 31) == 0) {
@@ -533,7 +539,7 @@ int rad_gemm_f32(hipStream_t s, const float* w, const float* x, float* y, int n,
         rad_mtl_dispatch(s, "mtl_nax_router_nax_b16", cdiv(n, 32), 1, 1, 128, 1, 1, mbufs, 3, &p, sizeof(p));
         return 0;
     }
-    if (b >= 32 && (k & 3) == 0 && n >= 64) {
+    if (b >= 32 && (k & 3) == 0 && n >= 16) {
         rad_mtl_dispatch(s, "mtl_gemm_f32_sg32x64", cdiv(n, 64), cdiv(b, 32), 1, 128, 1, 1, bufs, 3, &p, sizeof(p));
         return 0;
     }

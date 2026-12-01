@@ -283,27 +283,27 @@ kernel void mtl_gemv_q8_soa_b1(
     for (int b = int(lane8); b < nblk; b += 8) {
         const device q8_1_blk& xb = xq[b];
         float xd = xb.d;
-        half4 x0 = half4(xb.q[0]), x1 = half4(xb.q[1]), x2 = half4(xb.q[2]), x3 = half4(xb.q[3]);
-        half4 x4 = half4(xb.q[4]), x5 = half4(xb.q[5]), x6 = half4(xb.q[6]), x7 = half4(xb.q[7]);
+        short4 x0 = short4(xb.q[0]), x1 = short4(xb.q[1]), x2 = short4(xb.q[2]), x3 = short4(xb.q[3]);
+        short4 x4 = short4(xb.q[4]), x5 = short4(xb.q[5]), x6 = short4(xb.q[6]), x7 = short4(xb.q[7]);
         {
             uint4 wlo = q0[b * 2];
             uint4 whi = q0[b * 2 + 1];
-            half4 p0 = fma(half4(as_type<char4>(wlo.x)), x0, half4(as_type<char4>(wlo.y)) * x1);
-            half4 p1 = fma(half4(as_type<char4>(wlo.z)), x2, half4(as_type<char4>(wlo.w)) * x3);
-            half4 p2 = fma(half4(as_type<char4>(whi.x)), x4, half4(as_type<char4>(whi.y)) * x5);
-            half4 p3 = fma(half4(as_type<char4>(whi.z)), x6, half4(as_type<char4>(whi.w)) * x7);
-            float4 sf = (float4(p0) + float4(p1)) + (float4(p2) + float4(p3));
-            acc0 = fma(float(d0[b]) * xd, (sf.x + sf.y) + (sf.z + sf.w), acc0);
+            short4 a0 = short4(as_type<char4>(wlo.x)) * x0 + short4(as_type<char4>(wlo.y)) * x1;
+            short4 a1 = short4(as_type<char4>(wlo.z)) * x2 + short4(as_type<char4>(wlo.w)) * x3;
+            short4 a2 = short4(as_type<char4>(whi.x)) * x4 + short4(as_type<char4>(whi.y)) * x5;
+            short4 a3 = short4(as_type<char4>(whi.z)) * x6 + short4(as_type<char4>(whi.w)) * x7;
+            int4 si = (int4(a0) + int4(a1)) + (int4(a2) + int4(a3));
+            acc0 = fma(float(d0[b]) * xd, float((si.x + si.y) + (si.z + si.w)), acc0);
         }
         {
             uint4 wlo = q1[b * 2];
             uint4 whi = q1[b * 2 + 1];
-            half4 p0 = fma(half4(as_type<char4>(wlo.x)), x0, half4(as_type<char4>(wlo.y)) * x1);
-            half4 p1 = fma(half4(as_type<char4>(wlo.z)), x2, half4(as_type<char4>(wlo.w)) * x3);
-            half4 p2 = fma(half4(as_type<char4>(whi.x)), x4, half4(as_type<char4>(whi.y)) * x5);
-            half4 p3 = fma(half4(as_type<char4>(whi.z)), x6, half4(as_type<char4>(whi.w)) * x7);
-            float4 sf = (float4(p0) + float4(p1)) + (float4(p2) + float4(p3));
-            acc1 = fma(float(d1[b]) * xd, (sf.x + sf.y) + (sf.z + sf.w), acc1);
+            short4 a0 = short4(as_type<char4>(wlo.x)) * x0 + short4(as_type<char4>(wlo.y)) * x1;
+            short4 a1 = short4(as_type<char4>(wlo.z)) * x2 + short4(as_type<char4>(wlo.w)) * x3;
+            short4 a2 = short4(as_type<char4>(whi.x)) * x4 + short4(as_type<char4>(whi.y)) * x5;
+            short4 a3 = short4(as_type<char4>(whi.z)) * x6 + short4(as_type<char4>(whi.w)) * x7;
+            int4 si = (int4(a0) + int4(a1)) + (int4(a2) + int4(a3));
+            acc1 = fma(float(d1[b]) * xd, float((si.x + si.y) + (si.z + si.w)), acc1);
         }
     }
     acc0 = warp_sum8(acc0);
@@ -919,56 +919,42 @@ kernel void mtl_gemv_q2_soa_b1(
     int bt = int(tgid.y);
     int grp = int(tid >> 4);
     uint lane16 = tid & 15u;
-    int r0 = int(tgid.x) * 32 + grp * 4;
+    int r0 = int(tgid.x) * 16 + grp * 2;
     if (r0 >= p.n || bt >= p.B) return;
     int r1 = min(r0 + 1, p.n - 1);
-    int r2 = min(r0 + 2, p.n - 1);
-    int r3 = min(r0 + 3, p.n - 1);
     int nblk = p.k >> 6;
     ulong rbytes = q2_soa_row_bytes(nblk);
     const device uint4* q0 = reinterpret_cast<const device uint4*>(W + ulong(r0) * rbytes);
     const device half* d0 = reinterpret_cast<const device half*>(W + ulong(r0) * rbytes + ulong(nblk) * 16ul);
     const device uint4* q1 = reinterpret_cast<const device uint4*>(W + ulong(r1) * rbytes);
     const device half* d1 = reinterpret_cast<const device half*>(W + ulong(r1) * rbytes + ulong(nblk) * 16ul);
-    const device uint4* q2 = reinterpret_cast<const device uint4*>(W + ulong(r2) * rbytes);
-    const device half* d2 = reinterpret_cast<const device half*>(W + ulong(r2) * rbytes + ulong(nblk) * 16ul);
-    const device uint4* q3 = reinterpret_cast<const device uint4*>(W + ulong(r3) * rbytes);
-    const device half* d3 = reinterpret_cast<const device half*>(W + ulong(r3) * rbytes + ulong(nblk) * 16ul);
     const device float4* x4 = reinterpret_cast<const device float4*>(X + ulong(bt) * ulong(p.k));
-    float acc0 = 0.0f, acc1 = 0.0f, acc2 = 0.0f, acc3 = 0.0f;
+    float acc0 = 0.0f, acc1 = 0.0f;
     for (int b = int(lane16); b < nblk; b += 16) {
-        uint4 w0 = q0[b], w1 = q1[b], w2 = q2[b], w3 = q3[b];
-        float sc0 = float(d0[b]), sc1 = float(d1[b]), sc2 = float(d2[b]), sc3 = float(d3[b]);
+        uint4 w0 = q0[b], w1 = q1[b];
+        float sc0 = float(d0[b]), sc1 = float(d1[b]);
         const device float4* xb = x4 + ulong(b) * 16ul;
-        float2 s0 = float2(0.0f), s1 = float2(0.0f), s2 = float2(0.0f), s3 = float2(0.0f);
-        float2 xsum2 = float2(0.0f);
+        half2 s0 = half2(0.0h), s1 = half2(0.0h);
+        half2 xsum2 = half2(0.0h);
         #pragma unroll
         for (int h = 0; h < 4; ++h) {
             float4 f0 = xb[h * 4 + 0], f1 = xb[h * 4 + 1], f2 = xb[h * 4 + 2], f3 = xb[h * 4 + 3];
             half2 x0 = half2(f0.xy), x1 = half2(f0.zw), x2 = half2(f1.xy), x3 = half2(f1.zw);
             half2 x4v = half2(f2.xy), x5 = half2(f2.zw), x6 = half2(f3.xy), x7 = half2(f3.zw);
-            xsum2 += float2(x0 + x1 + x2 + x3) + float2(x4v + x5 + x6 + x7);
-            s0 += float2(q2_soa_dot16(w0[h], x0, x1, x2, x3, x4v, x5, x6, x7));
-            s1 += float2(q2_soa_dot16(w1[h], x0, x1, x2, x3, x4v, x5, x6, x7));
-            s2 += float2(q2_soa_dot16(w2[h], x0, x1, x2, x3, x4v, x5, x6, x7));
-            s3 += float2(q2_soa_dot16(w3[h], x0, x1, x2, x3, x4v, x5, x6, x7));
+            xsum2 += (x0 + x1) + (x2 + x3) + (x4v + x5) + (x6 + x7);
+            s0 += q2_soa_dot16(w0[h], x0, x1, x2, x3, x4v, x5, x6, x7);
+            s1 += q2_soa_dot16(w1[h], x0, x1, x2, x3, x4v, x5, x6, x7);
         }
-        float bias = 5.0f * (xsum2.x + xsum2.y);
-        acc0 += (s0.x + s0.y - bias) * sc0;
-        acc1 += (s1.x + s1.y - bias) * sc1;
-        acc2 += (s2.x + s2.y - bias) * sc2;
-        acc3 += (s3.x + s3.y - bias) * sc3;
+        float bias = 5.0f * (float(xsum2.x) + float(xsum2.y));
+        acc0 += (float(s0.x) + float(s0.y) - bias) * sc0;
+        acc1 += (float(s1.x) + float(s1.y) - bias) * sc1;
     }
     acc0 = warp_sum16(acc0);
     acc1 = warp_sum16(acc1);
-    acc2 = warp_sum16(acc2);
-    acc3 = warp_sum16(acc3);
     if (lane16 == 0u) {
         ulong yb = ulong(bt) * ulong(p.n);
         Y[yb + ulong(r0)] = acc0;
         if (r0 + 1 < p.n) Y[yb + ulong(r0 + 1)] = acc1;
-        if (r0 + 2 < p.n) Y[yb + ulong(r0 + 2)] = acc2;
-        if (r0 + 3 < p.n) Y[yb + ulong(r0 + 3)] = acc3;
     }
 }
 
@@ -983,60 +969,42 @@ kernel void mtl_gu_act_q2_soa_b1(
 {
     int grp = int(tid >> 4);
     uint lane16 = tid & 15u;
-    int r0 = int(tgid) * 16 + grp * 2;
-    int r1 = r0 + 1;
+    int r0 = int(tgid) * 8 + grp;
     if (r0 >= p.n_ff) return;
-    int r1c = min(r1, p.n_ff - 1);
     int nblk = p.k_dim >> 6;
     ulong rbytes = q2_soa_row_bytes(nblk);
     const device uint4* qg0 = reinterpret_cast<const device uint4*>(Wg + ulong(r0) * rbytes);
     const device half* dg0 = reinterpret_cast<const device half*>(Wg + ulong(r0) * rbytes + ulong(nblk) * 16ul);
     const device uint4* qu0 = reinterpret_cast<const device uint4*>(Wu + ulong(r0) * rbytes);
     const device half* du0 = reinterpret_cast<const device half*>(Wu + ulong(r0) * rbytes + ulong(nblk) * 16ul);
-    const device uint4* qg1 = reinterpret_cast<const device uint4*>(Wg + ulong(r1c) * rbytes);
-    const device half* dg1 = reinterpret_cast<const device half*>(Wg + ulong(r1c) * rbytes + ulong(nblk) * 16ul);
-    const device uint4* qu1 = reinterpret_cast<const device uint4*>(Wu + ulong(r1c) * rbytes);
-    const device half* du1 = reinterpret_cast<const device half*>(Wu + ulong(r1c) * rbytes + ulong(nblk) * 16ul);
     const device float4* x4 = reinterpret_cast<const device float4*>(X);
-    float ag0 = 0.0f, au0 = 0.0f, ag1 = 0.0f, au1 = 0.0f;
+    float ag0 = 0.0f, au0 = 0.0f;
     for (int b = int(lane16); b < nblk; b += 16) {
-        uint4 wg0 = qg0[b], wu0 = qu0[b], wg1 = qg1[b], wu1 = qu1[b];
-        float sg_d0 = float(dg0[b]), su_d0 = float(du0[b]), sg_d1 = float(dg1[b]), su_d1 = float(du1[b]);
+        uint4 wg0 = qg0[b], wu0 = qu0[b];
+        float sg_d0 = float(dg0[b]), su_d0 = float(du0[b]);
         const device float4* xb = x4 + ulong(b) * 16ul;
-        float2 sg0 = float2(0.0f), su0 = float2(0.0f), sg1 = float2(0.0f), su1 = float2(0.0f);
-        float2 xsum2 = float2(0.0f);
+        half2 sg0 = half2(0.0h), su0 = half2(0.0h);
+        half2 xsum2 = half2(0.0h);
         #pragma unroll
         for (int h = 0; h < 4; ++h) {
             float4 f0 = xb[h * 4 + 0], f1 = xb[h * 4 + 1], f2 = xb[h * 4 + 2], f3 = xb[h * 4 + 3];
             half2 x0 = half2(f0.xy), x1 = half2(f0.zw), x2 = half2(f1.xy), x3 = half2(f1.zw);
             half2 x4v = half2(f2.xy), x5 = half2(f2.zw), x6 = half2(f3.xy), x7 = half2(f3.zw);
-            xsum2 += float2(x0 + x1 + x2 + x3) + float2(x4v + x5 + x6 + x7);
-            sg0 += float2(q2_soa_dot16(wg0[h], x0, x1, x2, x3, x4v, x5, x6, x7));
-            su0 += float2(q2_soa_dot16(wu0[h], x0, x1, x2, x3, x4v, x5, x6, x7));
-            sg1 += float2(q2_soa_dot16(wg1[h], x0, x1, x2, x3, x4v, x5, x6, x7));
-            su1 += float2(q2_soa_dot16(wu1[h], x0, x1, x2, x3, x4v, x5, x6, x7));
+            xsum2 += (x0 + x1) + (x2 + x3) + (x4v + x5) + (x6 + x7);
+            sg0 += q2_soa_dot16(wg0[h], x0, x1, x2, x3, x4v, x5, x6, x7);
+            su0 += q2_soa_dot16(wu0[h], x0, x1, x2, x3, x4v, x5, x6, x7);
         }
-        float bias = 5.0f * (xsum2.x + xsum2.y);
-        ag0 += (sg0.x + sg0.y - bias) * sg_d0;
-        au0 += (su0.x + su0.y - bias) * su_d0;
-        ag1 += (sg1.x + sg1.y - bias) * sg_d1;
-        au1 += (su1.x + su1.y - bias) * su_d1;
+        float bias = 5.0f * (float(xsum2.x) + float(xsum2.y));
+        ag0 += (float(sg0.x) + float(sg0.y) - bias) * sg_d0;
+        au0 += (float(su0.x) + float(su0.y) - bias) * su_d0;
     }
     ag0 = warp_sum16(ag0);
     au0 = warp_sum16(au0);
-    ag1 = warp_sum16(ag1);
-    au1 = warp_sum16(au1);
     if (lane16 == 0u) {
         float act0 = (p.act_kind == 1)
             ? (0.5f * ag0 * (1.0f + tanh(0.7978845608f * (ag0 + 0.044715f * ag0 * ag0 * ag0))))
             : (ag0 / (1.0f + exp(-ag0)));
         out[r0] = act0 * au0;
-        if (r1 < p.n_ff) {
-            float act1 = (p.act_kind == 1)
-                ? (0.5f * ag1 * (1.0f + tanh(0.7978845608f * (ag1 + 0.044715f * ag1 * ag1 * ag1))))
-                : (ag1 / (1.0f + exp(-ag1)));
-            out[r1] = act1 * au1;
-        }
     }
 }
 
@@ -1053,8 +1021,8 @@ kernel void mtl_qkv_q2_soa_b1(
     uint tid [[thread_index_in_threadgroup]])
 {
     int n_kv_abs = p.n_kv < 0 ? -p.n_kv : p.n_kv;
-    int nt_q = (p.n_q + 31) >> 5;
-    int nt_kv = (n_kv_abs + 31) >> 5;
+    int nt_q = (p.n_q + 15) >> 4;
+    int nt_kv = (n_kv_abs + 15) >> 4;
     int gid = int(tgid);
     const device uchar* W;
     device float* Y;
@@ -1069,55 +1037,41 @@ kernel void mtl_qkv_q2_soa_b1(
     }
     int grp = int(tid >> 4);
     uint lane16 = tid & 15u;
-    int r0 = tile * 32 + grp * 4;
+    int r0 = tile * 16 + grp * 2;
     if (r0 >= n_out) return;
     int r1 = min(r0 + 1, n_out - 1);
-    int r2 = min(r0 + 2, n_out - 1);
-    int r3 = min(r0 + 3, n_out - 1);
     int nblk = p.k_dim >> 6;
     ulong rbytes = q2_soa_row_bytes(nblk);
     const device uint4* q0 = reinterpret_cast<const device uint4*>(W + ulong(r0) * rbytes);
     const device half* d0 = reinterpret_cast<const device half*>(W + ulong(r0) * rbytes + ulong(nblk) * 16ul);
     const device uint4* q1 = reinterpret_cast<const device uint4*>(W + ulong(r1) * rbytes);
     const device half* d1 = reinterpret_cast<const device half*>(W + ulong(r1) * rbytes + ulong(nblk) * 16ul);
-    const device uint4* q2 = reinterpret_cast<const device uint4*>(W + ulong(r2) * rbytes);
-    const device half* d2 = reinterpret_cast<const device half*>(W + ulong(r2) * rbytes + ulong(nblk) * 16ul);
-    const device uint4* q3 = reinterpret_cast<const device uint4*>(W + ulong(r3) * rbytes);
-    const device half* d3 = reinterpret_cast<const device half*>(W + ulong(r3) * rbytes + ulong(nblk) * 16ul);
     const device float4* x4 = reinterpret_cast<const device float4*>(X);
-    float acc0 = 0.0f, acc1 = 0.0f, acc2 = 0.0f, acc3 = 0.0f;
+    float acc0 = 0.0f, acc1 = 0.0f;
     for (int b = int(lane16); b < nblk; b += 16) {
-        uint4 w0 = q0[b], w1 = q1[b], w2 = q2[b], w3 = q3[b];
-        float sc0 = float(d0[b]), sc1 = float(d1[b]), sc2 = float(d2[b]), sc3 = float(d3[b]);
+        uint4 w0 = q0[b], w1 = q1[b];
+        float sc0 = float(d0[b]), sc1 = float(d1[b]);
         const device float4* xb = x4 + ulong(b) * 16ul;
-        float2 s0 = float2(0.0f), s1 = float2(0.0f), s2 = float2(0.0f), s3 = float2(0.0f);
-        float2 xsum2 = float2(0.0f);
+        half2 s0 = half2(0.0h), s1 = half2(0.0h);
+        half2 xsum2 = half2(0.0h);
         #pragma unroll
         for (int h = 0; h < 4; ++h) {
             float4 f0 = xb[h * 4 + 0], f1 = xb[h * 4 + 1], f2 = xb[h * 4 + 2], f3 = xb[h * 4 + 3];
             half2 x0 = half2(f0.xy), x1 = half2(f0.zw), x2 = half2(f1.xy), x3 = half2(f1.zw);
             half2 x4v = half2(f2.xy), x5 = half2(f2.zw), x6 = half2(f3.xy), x7 = half2(f3.zw);
-            xsum2 += float2(x0 + x1 + x2 + x3) + float2(x4v + x5 + x6 + x7);
-            s0 += float2(q2_soa_dot16(w0[h], x0, x1, x2, x3, x4v, x5, x6, x7));
-            s1 += float2(q2_soa_dot16(w1[h], x0, x1, x2, x3, x4v, x5, x6, x7));
-            s2 += float2(q2_soa_dot16(w2[h], x0, x1, x2, x3, x4v, x5, x6, x7));
-            s3 += float2(q2_soa_dot16(w3[h], x0, x1, x2, x3, x4v, x5, x6, x7));
+            xsum2 += (x0 + x1) + (x2 + x3) + (x4v + x5) + (x6 + x7);
+            s0 += q2_soa_dot16(w0[h], x0, x1, x2, x3, x4v, x5, x6, x7);
+            s1 += q2_soa_dot16(w1[h], x0, x1, x2, x3, x4v, x5, x6, x7);
         }
-        float bias = 5.0f * (xsum2.x + xsum2.y);
-        acc0 += (s0.x + s0.y - bias) * sc0;
-        acc1 += (s1.x + s1.y - bias) * sc1;
-        acc2 += (s2.x + s2.y - bias) * sc2;
-        acc3 += (s3.x + s3.y - bias) * sc3;
+        float bias = 5.0f * (float(xsum2.x) + float(xsum2.y));
+        acc0 += (float(s0.x) + float(s0.y) - bias) * sc0;
+        acc1 += (float(s1.x) + float(s1.y) - bias) * sc1;
     }
     acc0 = warp_sum16(acc0);
     acc1 = warp_sum16(acc1);
-    acc2 = warp_sum16(acc2);
-    acc3 = warp_sum16(acc3);
     if (lane16 == 0u) {
         Y[r0] = acc0;
         if (r0 + 1 < n_out) Y[r0 + 1] = acc1;
-        if (r0 + 2 < n_out) Y[r0 + 2] = acc2;
-        if (r0 + 3 < n_out) Y[r0 + 3] = acc3;
     }
 }
 

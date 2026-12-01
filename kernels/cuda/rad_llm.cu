@@ -735,6 +735,29 @@ extern "C" __global__ void rad_llm_gqa_prefill_k(
     for (int d = tid; d < dh; d += 128) oh[d] = sm_o[d] * inv_l;
 }
 
+extern "C" __global__ void rad_llm_act_mul_f32_k(
+    const float4* __restrict__ gate, const float4* __restrict__ up,
+    float4* __restrict__ out_f32, size_t tot4, int act_kind)
+{
+    size_t idx = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
+    if (idx >= tot4) return;
+    float4 g = gate[idx];
+    float4 u = up[idx];
+    float4 o;
+    if (act_kind == 1) {
+        o.x = 0.5f * g.x * (1.0f + tanhf(0.7978845608f * (g.x + 0.044715f * g.x * g.x * g.x))) * u.x;
+        o.y = 0.5f * g.y * (1.0f + tanhf(0.7978845608f * (g.y + 0.044715f * g.y * g.y * g.y))) * u.y;
+        o.z = 0.5f * g.z * (1.0f + tanhf(0.7978845608f * (g.z + 0.044715f * g.z * g.z * g.z))) * u.z;
+        o.w = 0.5f * g.w * (1.0f + tanhf(0.7978845608f * (g.w + 0.044715f * g.w * g.w * g.w))) * u.w;
+    } else {
+        o.x = (g.x / (1.0f + expf(-g.x))) * u.x;
+        o.y = (g.y / (1.0f + expf(-g.y))) * u.y;
+        o.z = (g.z / (1.0f + expf(-g.z))) * u.z;
+        o.w = (g.w / (1.0f + expf(-g.w))) * u.w;
+    }
+    out_f32[idx] = o;
+}
+
 extern "C" __global__ void rad_llm_act_mul_q8_k(
     const float* __restrict__ gate, const float* __restrict__ up,
     float* __restrict__ out_f32, q8_1_blk_llm* __restrict__ out_q8,
@@ -935,6 +958,13 @@ extern "C" __global__ void rad_llm_gemm_q2_0_k(
 }
 
 int rad_llm_act_mul_q8(void* s_v, const float* gate, const float* up, float* out_f32, void* out_q8, int n, int b, int act_kind, int write_q8) {
+    if (write_q8 == 0 && (n & 3) == 0) {
+        size_t tot4 = ((size_t)b * (size_t)n) >> 2;
+        rad_llm_act_mul_f32_k<<<dim3((unsigned int)((tot4 + 255u) / 256u)), dim3(256), 0, (cudaStream_t)s_v>>>(
+            reinterpret_cast<const float4*>(gate), reinterpret_cast<const float4*>(up),
+            reinterpret_cast<float4*>(out_f32), tot4, act_kind);
+        return 0;
+    }
     int nblk = n >> 5;
     rad_llm_act_mul_q8_k<<<dim3((nblk + 3) / 4, b), dim3(128), 0, (cudaStream_t)s_v>>>(
         gate, up, out_f32, reinterpret_cast<q8_1_blk_llm*>(out_q8), n, b, act_kind, write_q8);

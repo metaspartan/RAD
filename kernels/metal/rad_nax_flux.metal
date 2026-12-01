@@ -855,6 +855,33 @@ kernel void mtl_nax_f16_to_i8_row(
     const device half4* s4 = reinterpret_cast<const device half4*>(src + ulong(m) * ulong(p.k));
     device char4* d4 = reinterpret_cast<device char4*>(dst + ulong(m) * ulong(p.k));
     float mx = 0.0f;
+    if (k4 <= 2048) {
+        float4 reg[8];
+        int ri = 0;
+        for (int j = int(tid); j < k4; j += 256, ++ri) {
+            float4 v = float4(s4[j]);
+            reg[ri] = v;
+            float4 av = fabs(v);
+            mx = fmax(mx, fmax(fmax(av.x, av.y), fmax(av.z, av.w)));
+        }
+        mx = simd_max(mx);
+        threadgroup float sm[8];
+        if (lane == 0u) sm[sg] = mx;
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        threadgroup float sm_inv;
+        if (tid == 0u) {
+            float gm = fmax(fmax(fmax(sm[0], sm[1]), fmax(sm[2], sm[3])), fmax(fmax(sm[4], sm[5]), fmax(sm[6], sm[7])));
+            sx[m] = gm * (1.0f / 127.0f);
+            sm_inv = (gm > 1e-8f) ? (127.0f / gm) : 0.0f;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        float inv = sm_inv;
+        ri = 0;
+        for (int j = int(tid); j < k4; j += 256, ++ri) {
+            d4[j] = char4(clamp(rint(reg[ri] * inv), -127.0f, 127.0f));
+        }
+        return;
+    }
     for (int j = int(tid); j < k4; j += 256) {
         float4 v = fabs(float4(s4[j]));
         mx = fmax(mx, fmax(fmax(v.x, v.y), fmax(v.z, v.w)));
@@ -1000,6 +1027,33 @@ kernel void mtl_nax_f32_to_i8_row(
     const device float4* s4 = reinterpret_cast<const device float4*>(src + ulong(m) * ulong(p.k));
     device char4* d4 = reinterpret_cast<device char4*>(dst + ulong(m) * ulong(p.k));
     float mx = 0.0f;
+    if (k4 <= 2048) {
+        float4 reg[8];
+        int ri = 0;
+        for (int j = int(tid); j < k4; j += 256, ++ri) {
+            float4 v = float4(s4[j]);
+            reg[ri] = v;
+            float4 av = fabs(v);
+            mx = fmax(mx, fmax(fmax(av.x, av.y), fmax(av.z, av.w)));
+        }
+        mx = simd_max(mx);
+        threadgroup float sm[8];
+        if (lane == 0u) sm[sg] = mx;
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        threadgroup float sm_inv;
+        if (tid == 0u) {
+            float gm = fmax(fmax(fmax(sm[0], sm[1]), fmax(sm[2], sm[3])), fmax(fmax(sm[4], sm[5]), fmax(sm[6], sm[7])));
+            sx[m] = gm * (1.0f / 127.0f);
+            sm_inv = (gm > 1e-8f) ? (127.0f / gm) : 0.0f;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        float inv = sm_inv;
+        ri = 0;
+        for (int j = int(tid); j < k4; j += 256, ++ri) {
+            d4[j] = char4(clamp(rint(reg[ri] * inv), -127.0f, 127.0f));
+        }
+        return;
+    }
     for (int j = int(tid); j < k4; j += 256) {
         float4 v = fabs(s4[j]);
         mx = fmax(mx, fmax(fmax(v.x, v.y), fmax(v.z, v.w)));

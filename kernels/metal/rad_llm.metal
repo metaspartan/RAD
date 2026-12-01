@@ -602,6 +602,27 @@ kernel void mtl_rad_llm_gqa_prefill(
     }
 }
 
+kernel void mtl_rad_llm_act_mul_f32(
+    device const float4* gate [[buffer(0)]],
+    device const float4* up [[buffer(1)]],
+    device float4* out_f32 [[buffer(2)]],
+    constant RadLlmActParams& p [[buffer(3)]],
+    uint gid [[thread_position_in_grid]])
+{
+    ulong tot4 = (ulong(p.B) * ulong(p.n)) >> 2;
+    if (ulong(gid) >= tot4) return;
+    float4 g = gate[gid];
+    float4 u = up[gid];
+    float4 act;
+    if (p.act_kind == 1) {
+        float4 c = 0.7978845608f * (g + 0.044715f * g * g * g);
+        act = 0.5f * g * (1.0f + tanh(c)) * u;
+    } else {
+        act = (g / (1.0f + exp(-g))) * u;
+    }
+    out_f32[gid] = act;
+}
+
 kernel void mtl_rad_llm_act_mul_q8(
     device const float* gate [[buffer(0)]],
     device const float* up [[buffer(1)]],

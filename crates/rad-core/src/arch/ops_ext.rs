@@ -412,4 +412,40 @@ extern "C" {
         n_embd: i32,
         act_kind: i32,
     );
+    pub fn rad_llm_post_res_rmsnorm_fwht(
+        s: HipStream,
+        cur: *mut f32,
+        delta: *const f32,
+        post_w: *const f32,
+        norm_w: *const f32,
+        signs: *const f32,
+        norm_out: *mut f32,
+        rot_out: *mut f32,
+        n: i32,
+        b: i32,
+        eps: f32,
+        weight_offset: f32,
+        write_norm: i32,
+    ) -> i32;
+    pub fn rad_llm_gemv_f16_pair_b1(
+        s: HipStream,
+        wa: *const f32,
+        wb: *const f32,
+        x: *const f32,
+        ya: *mut f32,
+        yb: *mut f32,
+        n_a: i32,
+        n_b: i32,
+        k: i32,
+    ) -> i32;
+    pub fn rad_llm_act_mul_fwht(
+        s: HipStream,
+        gate: *const f32,
+        up: *const f32,
+        signs: *const f32,
+        rot_out: *mut f32,
+        n: i32,
+        b: i32,
+        act_kind: i32,
+    ) -> i32;
 }

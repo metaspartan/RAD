@@ -66,6 +66,7 @@ static int g_apple_family = 0;
 static int g_gpu_cores = 0;
 static int g_has_metal4 = 0;
 static int g_has_nax = 0;
+static uint64_t g_dispatch_gen = 1;
 static RadMtlStream g_default_stream = {nil, nil, nil, nil, nil, false, nullptr};
 static std::mutex g_alloc_mtx;
 static std::map<uintptr_t, BufEntry> g_allocs;
@@ -439,6 +440,7 @@ void rad_mtl_dispatch_tgmem(
     size_t tg_mem_bytes
 ) {
     if (gx == 0 || gy == 0 || gz == 0 || tx == 0 || ty == 0 || tz == 0) return;
+    ++g_dispatch_gen;
     rad_mtl_init();
     MtlOp op;
     op.kind = 0;
@@ -480,6 +482,7 @@ void rad_mtl_dispatch(
 
 void rad_mtl_blit_copy(hipStream_t stream, void* dst, const void* src, size_t bytes) {
     if (bytes == 0) return;
+    ++g_dispatch_gen;
     rad_mtl_init();
     MtlOp op;
     op.kind = 1;
@@ -503,6 +506,7 @@ void rad_mtl_blit_copy(hipStream_t stream, void* dst, const void* src, size_t by
 
 void rad_mtl_blit_zero(hipStream_t stream, void* dst, size_t bytes) {
     if (bytes == 0) return;
+    ++g_dispatch_gen;
     rad_mtl_init();
     MtlOp op;
     op.kind = 2;
@@ -772,6 +776,10 @@ void* rad_mtl_scratch_arg(size_t bytes) {
         g_arg_scratch_sz = bytes;
     }
     return g_arg_scratch;
+}
+
+uint64_t rad_mtl_get_gen(void) {
+    return g_dispatch_gen;
 }
 
 }
