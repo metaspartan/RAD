@@ -495,11 +495,35 @@ int rad_llm_gemm_q2_0(hipStream_t s, const uint8_t* w, const float* x, float* y,
             return 0;
         }
         if (b < 64 && ent.wt4 != nullptr) {
-            const void* bufs[3] = {ent.wt4, x, y};
-            RadLlmLowBitParams p{n, k, b};
             if (b == 1) {
+                const void* bufs[3] = {ent.wt4, x, y};
+                RadLlmLowBitParams p{n, k, b};
                 rad_mtl_dispatch(s, "mtl_gemv_q2_t4_b1_2r", cdiv(n, 16), 1, 1, 128, 1, 1, bufs, 3, &p, sizeof(p));
+            } else if (rad_mtl_has_nax() && b >= 8) {
+                size_t xh_need = (size_t)b * (size_t)k * 2u;
+                if (xh_need > g_lowbit_xh_cap) {
+                    if (g_lowbit_xh) { hipStreamSynchronize(s); hipFree(g_lowbit_xh); }
+                    hipMalloc(&g_lowbit_xh, xh_need);
+                    g_lowbit_xh_cap = xh_need;
+                    g_xh_cache_src = nullptr;
+                }
+                uint64_t nx = (uint64_t)b * (uint64_t)k;
+                LowBitCastParams cpx{nx};
+                const void* xbufs[2] = {x, g_lowbit_xh};
+                bool xh_hit = (x == g_xh_cache_src && b == g_xh_cache_b && k == g_xh_cache_k && rad_mtl_get_gen() == g_xh_cache_gen);
+                if (!xh_hit) {
+                    rad_mtl_dispatch(s, "mtl_nax_f32_to_f16", (uint32_t)((nx + 1023u) / 1024u), 1, 1, 256, 1, 1, xbufs, 2, &cpx, sizeof(cpx));
+                }
+                const void* mbufs[3] = {ent.wt4, g_lowbit_xh, y};
+                Q8GemmParams gp{n, k, b, 1.0f};
+                rad_mtl_dispatch(s, "mtl_nax_gemm_q2_t4_f16_b32", cdiv(n, 64), cdiv(b, 32), 1, 128, 1, 1, mbufs, 3, &gp, sizeof(gp));
+                g_xh_cache_src = x;
+                g_xh_cache_b = b;
+                g_xh_cache_k = k;
+                g_xh_cache_gen = rad_mtl_get_gen();
             } else {
+                const void* bufs[3] = {ent.wt4, x, y};
+                RadLlmLowBitParams p{n, k, b};
                 rad_mtl_dispatch(s, "mtl_gemm_q2_t4_b8", cdiv(n, 8), cdiv(b, 8), 1, 128, 1, 1, bufs, 3, &p, sizeof(p));
             }
             return 0;
@@ -634,7 +658,7 @@ static size_t g_gemv_split_part_cap = 0;
 
 int rad_mtl_nax_gemv_q4_tp_b1(hipStream_t s, const uint8_t* w, const void* xq, float* y, int n, int k) {
     int nblk = k >> 5;
-    if ((n & 3) == 0 && n <= 2560 && nblk >= 192) {
+    if ((n & 3) == 0 && n <= 1024 && nblk >= 192) {
         int n_splits = 4;
         size_t need = (size_t)n_splits * (size_t)n * 4u;
         void* part = grow_vae_buf(g_gemv_split_part, g_gemv_split_part_cap, need);
@@ -759,10 +783,8 @@ int rad_llm_gu_act_q8_b1(hipStream_t s, const uint8_t* w_gate, const uint8_t* w_
     rad_mtl_invalidate_xf16(out_q8);
     const void* bufs[4] = {w_gate, w_up, xq, out_q8};
     RadLlmGuActParamsExt p{n_ff, k_dim, act_kind};
-    const char* kname = (rad_mtl_has_nax() && rad_mtl_is_tp_q4(w_gate) && rad_mtl_is_tp_q4(w_up))
-        ? "mtl_nax_gu_act_q8_q4_tp_b1"
-        : "mtl_rad_llm_gu_act_q8_q4_b1";
-    rad_mtl_dispatch(s, kname, cdiv(n_ff, 32), 1, 1, 128, 1, 1, bufs, 4, &p, sizeof(p));
+    bool use_tp = (rad_mtl_has_nax() && rad_mtl_is_tp_q4(w_gate) && rad_mtl_is_tp_q4(w_up));
+    rad_mtl_dispatch(s, use_tp ? "mtl_nax_gu_act_q8_q4_tp_b1" : "mtl_rad_llm_gu_act_q8_q4_b1", cdiv(n_ff, 32), 1, 1, use_tp ? 256u : 128u, 1, 1, bufs, 4, &p, sizeof(p));
     return 0;
 }
 

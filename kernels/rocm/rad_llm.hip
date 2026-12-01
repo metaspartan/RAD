@@ -293,6 +293,29 @@ static __device__ __forceinline__ void hip_store_q8_1_warp(q8_1_blk_hip* dst, fl
     }
 }
 
+static __device__ __forceinline__ void hip_store_q8_1_quad(q8_1_blk_hip* dst, float4 v, int lane) {
+    int sub = lane & 7;
+    float amax = fmaxf(fmaxf(fabsf(v.x), fabsf(v.y)), fmaxf(fabsf(v.z), fabsf(v.w)));
+    amax = fmaxf(amax, __shfl_xor(amax, 1, 32));
+    amax = fmaxf(amax, __shfl_xor(amax, 2, 32));
+    amax = fmaxf(amax, __shfl_xor(amax, 4, 32));
+    float d = amax * (1.0f / 127.0f);
+    float inv_q = (amax > 0.0f) ? (127.0f / amax) : 0.0f;
+    int q0 = max(-127, min(127, __float2int_rn(v.x * inv_q)));
+    int q1 = max(-127, min(127, __float2int_rn(v.y * inv_q)));
+    int q2 = max(-127, min(127, __float2int_rn(v.z * inv_q)));
+    int q3 = max(-127, min(127, __float2int_rn(v.w * inv_q)));
+    int32_t qsum = (q0 + q1) + (q2 + q3);
+    qsum += __shfl_xor(qsum, 1, 32);
+    qsum += __shfl_xor(qsum, 2, 32);
+    qsum += __shfl_xor(qsum, 4, 32);
+    if (sub == 0) {
+        dst->d = d;
+        dst->s = qsum;
+    }
+    reinterpret_cast<int32_t*>(dst->q)[sub] = w_p4i8_top((int8_t)q0, (int8_t)q1, (int8_t)q2, (int8_t)q3);
+}
+
 extern "C" __global__ void rad_llm_gqa_decode_split_p1_k(
     const float* __restrict__ q, const __half* __restrict__ kc, const __half* __restrict__ vc,
     float* __restrict__ part, int seq_len, int n_head, int n_head_kv, int swa_window, int n_splits, float softcap)
@@ -1106,15 +1129,16 @@ extern "C" __global__ void rad_llm_post_res_rmsnorm_q8_k(
     float* nr = norm_out + (size_t)row * (size_t)n;
     __shared__ float sm[8];
 
-    if (!write_q8 && (n & 3) == 0 && n <= 4096) {
+    if (((!write_q8 && (n & 3) == 0) || (write_q8 && (n & 31) == 0)) && n <= 8192) {
         int n4 = n >> 2;
+        int nblk = n >> 5;
         float4* cr4 = reinterpret_cast<float4*>(cr);
         const float4* dr4 = reinterpret_cast<const float4*>(dr);
         const float4* pw4 = reinterpret_cast<const float4*>(post_w);
         const float4* nw4 = reinterpret_cast<const float4*>(norm_w);
         float4* nr4 = reinterpret_cast<float4*>(nr);
-        float4 d_reg[4];
-        float4 c_reg[4];
+        float4 d_reg[8];
+        float4 c_reg[8];
         int k_it = 0;
         float sq_c = 0.0f;
         if (has_delta) {
@@ -1158,15 +1182,30 @@ extern "C" __global__ void rad_llm_post_res_rmsnorm_q8_k(
             }
         }
         float inv_c = rsqrtf(hip_block_sum256(sq_c, sm) / (float)n + eps);
+        q8_1_blk_hip* qr = q8_out + (size_t)row * (size_t)nblk;
         k_it = 0;
-        for (int i = tid; i < n4; i += 256, ++k_it) {
-            float4 wv = nw4[i];
-            float4 c = c_reg[k_it];
-            nr4[i] = make_float4(
-                c.x * inv_c * (wv.x + offset),
-                c.y * inv_c * (wv.y + offset),
-                c.z * inv_c * (wv.z + offset),
-                c.w * inv_c * (wv.w + offset));
+        if (write_q8) {
+            for (int i = tid; i < n4; i += 256, ++k_it) {
+                float4 wv = nw4[i];
+                float4 c = c_reg[k_it];
+                float4 y4 = make_float4(
+                    c.x * inv_c * (wv.x + offset),
+                    c.y * inv_c * (wv.y + offset),
+                    c.z * inv_c * (wv.z + offset),
+                    c.w * inv_c * (wv.w + offset));
+                nr4[i] = y4;
+                hip_store_q8_1_quad(qr + (i >> 3), y4, lane);
+            }
+        } else {
+            for (int i = tid; i < n4; i += 256, ++k_it) {
+                float4 wv = nw4[i];
+                float4 c = c_reg[k_it];
+                nr4[i] = make_float4(
+                    c.x * inv_c * (wv.x + offset),
+                    c.y * inv_c * (wv.y + offset),
+                    c.z * inv_c * (wv.z + offset),
+                    c.w * inv_c * (wv.w + offset));
+            }
         }
         return;
     }

@@ -32,6 +32,27 @@ inline void mtl_store_q8_1_warp(device q8_1_blk* dst, float v, uint lane) {
     }
 }
 
+inline void mtl_store_q8_1_quad(device q8_1_blk* dst, float4 v, uint lane) {
+    uint sub = lane & 7u;
+    float4 av = fabs(v);
+    float amax = fmax(fmax(av.x, av.y), fmax(av.z, av.w));
+    amax = fmax(amax, simd_shuffle_xor(amax, 1u));
+    amax = fmax(amax, simd_shuffle_xor(amax, 2u));
+    amax = fmax(amax, simd_shuffle_xor(amax, 4u));
+    float d = amax * (1.0f / 127.0f);
+    float inv_q = amax > 0.0f ? (127.0f / amax) : 0.0f;
+    int4 qi = clamp(int4(rint(v * inv_q)), int4(-127), int4(127));
+    int qsum = (qi.x + qi.y) + (qi.z + qi.w);
+    qsum += simd_shuffle_xor(qsum, 1u);
+    qsum += simd_shuffle_xor(qsum, 2u);
+    qsum += simd_shuffle_xor(qsum, 4u);
+    if (sub == 0u) {
+        dst->d = d;
+        dst->s = qsum;
+    }
+    dst->q[sub] = char4(char(qi.x), char(qi.y), char(qi.z), char(qi.w));
+}
+
 kernel void mtl_rad_llm_embed_lookup(
     device const uchar* embd [[buffer(0)]],
     device const int* d_toks [[buffer(1)]],
@@ -1314,8 +1335,9 @@ kernel void mtl_rad_llm_post_res_rmsnorm_q8(
     device float* nr = norm_out + ulong(row) * ulong(p.n);
     threadgroup float sm[8];
 
-    if (p.write_q8 == 0 && (p.n & 3) == 0 && p.n <= 8192) {
+    if ((p.n & 31) == 0 && p.n <= 8192) {
         int n4 = p.n >> 2;
+        int nblk = p.n >> 5;
         device float4* cr4 = reinterpret_cast<device float4*>(cr);
         device const float4* dr4 = reinterpret_cast<device const float4*>(dr);
         device const float4* pw4 = reinterpret_cast<device const float4*>(post_w);
@@ -1375,84 +1397,17 @@ kernel void mtl_rad_llm_post_res_rmsnorm_q8(
         threadgroup_barrier(mem_flags::mem_threadgroup);
         float inv_c = sm[0];
         float4 off4(p.offset);
-        k_it = 0;
-        for (int i = int(tid); i < n4; i += 256, ++k_it) {
-            nr4[i] = c_reg[k_it] * inv_c * (nw4[i] + off4);
-        }
-        return;
-    }
-
-    if ((p.n & 31) == 0 && p.n <= 4096) {
-        int nblk = p.n >> 5;
-        float d_reg[16];
-        float c_reg[16];
-        int k_it = 0;
-        float sq_c = 0.0f;
-        if (p.has_delta != 0) {
-            if (p.has_post != 0) {
-                float sq_d = 0.0f;
-                k_it = 0;
-                for (int bi = int(sg); bi < nblk; bi += 8, ++k_it) {
-                    int i = (bi << 5) + int(lane);
-                    float dv = dr[i];
-                    d_reg[k_it] = dv;
-                    sq_d = fma(dv, dv, sq_d);
-                }
-                sq_d = simd_sum(sq_d);
-                if (lane == 0u) sm[sg] = sq_d;
-                threadgroup_barrier(mem_flags::mem_threadgroup);
-                if (tid == 0u) {
-                    float tot = 0.0f;
-                    for (int k = 0; k < 8; ++k) tot += sm[k];
-                    sm[0] = rsqrt(tot / float(p.n) + p.eps);
-                }
-                threadgroup_barrier(mem_flags::mem_threadgroup);
-                float inv_d = sm[0];
-                k_it = 0;
-                for (int bi = int(sg); bi < nblk; bi += 8, ++k_it) {
-                    int i = (bi << 5) + int(lane);
-                    float c = fma(d_reg[k_it] * inv_d, post_w[i] + p.offset, cr[i]);
-                    c_reg[k_it] = c;
-                    cr[i] = c;
-                    sq_c = fma(c, c, sq_c);
-                }
-            } else {
-                k_it = 0;
-                for (int bi = int(sg); bi < nblk; bi += 8, ++k_it) {
-                    int i = (bi << 5) + int(lane);
-                    float c = cr[i] + dr[i];
-                    c_reg[k_it] = c;
-                    cr[i] = c;
-                    sq_c = fma(c, c, sq_c);
-                }
-            }
-        } else {
-            k_it = 0;
-            for (int bi = int(sg); bi < nblk; bi += 8, ++k_it) {
-                int i = (bi << 5) + int(lane);
-                float c = cr[i];
-                c_reg[k_it] = c;
-                sq_c = fma(c, c, sq_c);
-            }
-        }
-        sq_c = simd_sum(sq_c);
-        if (lane == 0u) sm[sg] = sq_c;
-        threadgroup_barrier(mem_flags::mem_threadgroup);
-        if (tid == 0u) {
-            float tot = 0.0f;
-            for (int k = 0; k < 8; ++k) tot += sm[k];
-            sm[0] = rsqrt(tot / float(p.n) + p.eps);
-        }
-        threadgroup_barrier(mem_flags::mem_threadgroup);
-        float inv_c = sm[0];
         device q8_1_blk* qr = q8_out + ulong(row) * ulong(nblk);
         k_it = 0;
-        for (int bi = int(sg); bi < nblk; bi += 8, ++k_it) {
-            int i = (bi << 5) + int(lane);
-            float y = c_reg[k_it] * inv_c * (norm_w[i] + p.offset);
-            nr[i] = y;
-            if (p.write_q8 != 0) {
-                mtl_store_q8_1_warp(qr + bi, y, lane);
+        if (p.write_q8 != 0) {
+            for (int i = int(tid); i < n4; i += 256, ++k_it) {
+                float4 y4 = c_reg[k_it] * inv_c * (nw4[i] + off4);
+                nr4[i] = y4;
+                mtl_store_q8_1_quad(qr + (i >> 3), y4, lane);
+            }
+        } else {
+            for (int i = int(tid); i < n4; i += 256, ++k_it) {
+                nr4[i] = c_reg[k_it] * inv_c * (nw4[i] + off4);
             }
         }
         return;
@@ -1546,7 +1501,7 @@ kernel void mtl_nax_gu_act_q8_q4_tp_b1(
     int cy = int(((lane >> 1u) & 3u) | ((lane >> 2u) & 4u));
     float ag[4] = {0.0f, 0.0f, 0.0f, 0.0f};
     float au[4] = {0.0f, 0.0f, 0.0f, 0.0f};
-    for (int b = int(wid); b < nblk; b += 4) {
+    for (int b = int(wid); b < nblk; b += 8) {
         const device q8_1_blk& xb = xq[b];
         half4 hqlo = half4(xb.q[cx]);
         half4 hqhi = half4(xb.q[4 + cx]);
@@ -1591,8 +1546,8 @@ kernel void mtl_nax_gu_act_q8_q4_tp_b1(
         au[q] += simd_shuffle_xor(au[q], 1u);
         au[q] += simd_shuffle_xor(au[q], 8u);
     }
-    threadgroup float sm_g[4][32];
-    threadgroup float sm_u[4][32];
+    threadgroup float sm_g[8][32];
+    threadgroup float sm_u[8][32];
     if (cx == 0) {
         for (int q = 0; q < 4; ++q) {
             sm_g[wid][cy + q * 8] = ag[q];
@@ -1601,8 +1556,10 @@ kernel void mtl_nax_gu_act_q8_q4_tp_b1(
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
     if (tid < 32u) {
-        float g = sm_g[0][tid] + sm_g[1][tid] + sm_g[2][tid] + sm_g[3][tid];
-        float u = sm_u[0][tid] + sm_u[1][tid] + sm_u[2][tid] + sm_u[3][tid];
+        float g = (sm_g[0][tid] + sm_g[1][tid]) + (sm_g[2][tid] + sm_g[3][tid])
+                + (sm_g[4][tid] + sm_g[5][tid]) + (sm_g[6][tid] + sm_g[7][tid]);
+        float u = (sm_u[0][tid] + sm_u[1][tid]) + (sm_u[2][tid] + sm_u[3][tid])
+                + (sm_u[4][tid] + sm_u[5][tid]) + (sm_u[6][tid] + sm_u[7][tid]);
         float act = (p.act_kind == 1)
             ? (0.5f * g * (1.0f + tanh(0.7978845608f * (g + 0.044715f * g * g * g))))
             : (g / (1.0f + exp(-g)));

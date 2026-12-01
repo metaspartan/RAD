@@ -1156,6 +1156,90 @@ kernel void mtl_nax_loop_ctrl_up_1_f16(
     }
 }
 
+kernel void mtl_nax_loop_ctrl_down_1_f16(
+    const device float* cur [[buffer(0)]],
+    const device float* msg [[buffer(1)]],
+    const device half* wd [[buffer(2)]],
+    device float* h_out [[buffer(3)]],
+    constant NaxLoopCtrlParams& p [[buffer(4)]],
+    uint tgid [[threadgroup_position_in_grid]],
+    uint tid [[thread_index_in_threadgroup]]
+) {
+    int rr = int(tgid);
+    if (rr >= p.rank) return;
+    int n4 = p.n_embd >> 2;
+    uint wid = tid >> 5;
+    uint lane = tid & 31u;
+    const device float4* c4 = reinterpret_cast<const device float4*>(cur);
+    const device float4* m4 = reinterpret_cast<const device float4*>(msg);
+    const device half4* wr = reinterpret_cast<const device half4*>(wd + ulong(rr) * ulong(2 * p.n_embd));
+    float sc = 0.0f, sm = 0.0f, ac = 0.0f, am = 0.0f;
+    for (int i = int(tid); i < n4; i += 128) {
+        float4 cv = c4[i], mv = m4[i];
+        sc += dot(cv, cv);
+        sm += dot(mv, mv);
+        ac += dot(float4(wr[i]), cv);
+        am += dot(float4(wr[n4 + i]), mv);
+    }
+    sc = simd_sum(sc); sm = simd_sum(sm); ac = simd_sum(ac); am = simd_sum(am);
+    threadgroup float rc[4], rm[4], ra[4], rb[4];
+    if (lane == 0u) { rc[wid] = sc; rm[wid] = sm; ra[wid] = ac; rb[wid] = am; }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (tid == 0u) {
+        float tc = (rc[0] + rc[1]) + (rc[2] + rc[3]);
+        float tm = (rm[0] + rm[1]) + (rm[2] + rm[3]);
+        float ta = (ra[0] + ra[1]) + (ra[2] + ra[3]);
+        float tb = (rb[0] + rb[1]) + (rb[2] + rb[3]);
+        h_out[rr] = ta * rsqrt(tc / float(p.n_embd) + 1e-6f) + tb * rsqrt(tm / float(p.n_embd) + 1e-6f);
+    }
+}
+
+kernel void mtl_nax_loop_ctrl_down_3_f16_b1(
+    const device float* cur0 [[buffer(0)]],
+    const device float* cur1 [[buffer(1)]],
+    const device float* cur2 [[buffer(2)]],
+    const device float* msgs [[buffer(3)]],
+    const device half* wd0 [[buffer(4)]],
+    const device half* wd1 [[buffer(5)]],
+    const device half* wd2 [[buffer(6)]],
+    device float* h_out [[buffer(7)]],
+    constant NaxLoopCtrlParams& p [[buffer(8)]],
+    uint3 tgid [[threadgroup_position_in_grid]],
+    uint tid [[thread_index_in_threadgroup]]
+) {
+    int rr = int(tgid.x);
+    int q = int(tgid.z);
+    if (rr >= p.rank || q >= 3) return;
+    const device float* cur = (q == 0) ? cur0 : ((q == 1) ? cur1 : cur2);
+    const device float* msg = msgs + ulong(q) * ulong(p.max_B) * ulong(p.n_embd);
+    const device half* wd = (q == 0) ? wd0 : ((q == 1) ? wd1 : wd2);
+    int n4 = p.n_embd >> 2;
+    uint wid = tid >> 5;
+    uint lane = tid & 31u;
+    const device float4* c4 = reinterpret_cast<const device float4*>(cur);
+    const device float4* m4 = reinterpret_cast<const device float4*>(msg);
+    const device half4* wr = reinterpret_cast<const device half4*>(wd + ulong(rr) * ulong(2 * p.n_embd));
+    float sc = 0.0f, sm = 0.0f, ac = 0.0f, am = 0.0f;
+    for (int i = int(tid); i < n4; i += 128) {
+        float4 cv = c4[i], mv = m4[i];
+        sc += dot(cv, cv);
+        sm += dot(mv, mv);
+        ac += dot(float4(wr[i]), cv);
+        am += dot(float4(wr[n4 + i]), mv);
+    }
+    sc = simd_sum(sc); sm = simd_sum(sm); ac = simd_sum(ac); am = simd_sum(am);
+    threadgroup float rc[4], rm[4], ra[4], rb[4];
+    if (lane == 0u) { rc[wid] = sc; rm[wid] = sm; ra[wid] = ac; rb[wid] = am; }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (tid == 0u) {
+        float tc = (rc[0] + rc[1]) + (rc[2] + rc[3]);
+        float tm = (rm[0] + rm[1]) + (rm[2] + rm[3]);
+        float ta = (ra[0] + ra[1]) + (ra[2] + ra[3]);
+        float tb = (rb[0] + rb[1]) + (rb[2] + rb[3]);
+        h_out[ulong(q) * ulong(p.rank) + ulong(rr)] = ta * rsqrt(tc / float(p.n_embd) + 1e-6f) + tb * rsqrt(tm / float(p.n_embd) + 1e-6f);
+    }
+}
+
 kernel void mtl_nax_loop_ctrl_down_3_f16(
     const device float* cur0 [[buffer(0)]],
     const device float* cur1 [[buffer(1)]],

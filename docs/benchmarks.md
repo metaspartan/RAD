@@ -35,9 +35,9 @@ Measured on an idle Apple M5 Max (128 GB), `max_tokens=256`, `temperature=0.0`, 
 | **Short Cold TTFT** | **`76.0 ms`** | `86.8 ms` | **`-12.4%`** |
 | **Long 3K Cold TTFT** | **`864.3 ms`** *(single-chunk 4096 + `direct128` + `128x128x128` `I8`)* | `1,053.6 ms` | **`-189.3 ms (1.22x faster)`** |
 | **Warm Checkpoint TTFT** | **`7.7 ms`** | `66.2 ms` | **`8.6x faster`** |
-| **No-Spec `tg128` (`d=0` / `d=2048`)** | **`105.3 tok/s`** *(`106.2` CLI)* / **`101.1 tok/s`** | `90.7` / `66.6` *(prev RAD)* | **`+16.1%`** / **`+51.8%`** *(3-head GQA3 Split-K attention with zero-modulo SWA & fast `eff_splits==1` reduce + 8-warp NAX MoE)* |
-| **No-Spec Prefill (`pp512` / `pp2048`)** | **`3,289.9`** / **`3,908.2 tok/s`** (`31.8 ms` short TTFT) | `3,129.0` / `3,791.7` *(prev RAD)* | Fused `loop_ctrl_down_3_pf` + `pf32` saturated router/loop GEMM + `128x128x128` `I8` NAX + `direct128` FlashAttn + FP16 MoE slots (`+160.9` `pp512`, `-4.7 ms` TTFT) |
-| **Multi-User `B=8` / `B=16` / `B=32` (No-Spec)** | **`675.6`** / **`1,301.1`** / **`2,034.4 agg tok/s`** | `1,235.0` *(prev `B=32`)* | **`+64.7%`** on `B=32` (`15.7 ms` ITL, `63.6 tok/s/user`: `B<=64` NAX Split-K router & loop ctrl + `mtl_attn_multi_gqa3` + zero-TG-mem `Q8_0` `b32` LM head + fused `Q8` QKVRG) |
+| **No-Spec `tg128` (`d=0` / `d=2048`)** | **`107.3 tok/s`** *(`107.2` CLI)* / **`101.9 tok/s`** | `90.7` / `66.6` *(prev RAD)* | **`+18.3%`** / **`+53.0%`** *(single-pass 64/192-TG FP16 `loop_ctrl_down_{1,3}_f16` + 3-head GQA3 Split-K attention + 8-warp NAX MoE)* |
+| **No-Spec Prefill (`pp512` / `pp2048`)** | **`3,293.8`** / **`3,908.2 tok/s`** (`31.8 ms` short TTFT) | `3,129.0` / `3,791.7` *(prev RAD)* | Dedicated `mtl_nax_attn_prefill_q8_64` Q8 KV FlashAttn + fused `loop_ctrl_down_3_pf` + `128x128x128` `I8` NAX + `direct128` FlashAttn + FP16 MoE slots |
+| **Multi-User `B=8` / `B=16` / `B=32` (No-Spec)** | **`675.6`** / **`1,301.1`** / **`2,038.7 agg tok/s`** | `1,235.0` *(prev `B=32`)* | **`+65.1%`** on `B=32` (`15.7 ms` ITL, `63.7 tok/s/user`: `B<=64` NAX Split-K router & loop ctrl + `mtl_attn_multi_gqa3` + zero-TG-mem `Q8_0` `b32` LM head + fused `Q8` QKVRG) |
 
 ### Inkling-2-Mini Vision (`UD-Q4_K_XL-v2` + `mmproj-F16.gguf`, RAD vs Splash 1.7.3)
 
@@ -94,7 +94,7 @@ Full native support for `Ternary-Bonsai-2.5-27B-GGUF` (all 3 ternary quant forma
 | Apple M4 Pro — PrismML `llama.cpp` *(Sept pub.)* | `PQ2_0` | `20.3 tok/s` | - | - | - / `125.9 tok/s` | - |
 | Apple M4 Pro — PrismML `llama.cpp` *(`prism-b12128` Plain)* | `PQ2_0` | `22.19 tok/s` | - | - | - / `125.9 tok/s` | - |
 | Apple M4 Pro — PrismML `llama.cpp` *(`prism-b12128` MTP-on)* | `PQ2_0` | `25.17 tok/s` | - | - | - | - |
-| **Apple M5 Max — RAD (Metal 4 NAX, Plain)** | `PQ2_0` | **`61.00 tok/s`** | **`60.35 tok/s`** | **`58.97 tok/s`** | **`1,006.5`** / **`1,122.2 tok/s`** | **`100.6 ms`** / **`1.57 s`** |
+| **Apple M5 Max — RAD (Metal 4 NAX, Plain)** | `PQ2_0` | **`61.00 tok/s`** | **`60.35 tok/s`** | **`58.97 tok/s`** | **`1,006.5`** / **`1,122.2 tok/s`** | **`100.6 ms`** warm / **`283.9 ms`** cold / **`1.27 s`** |
 | **Apple M5 Max — RAD (Metal 4 NAX, Plain)** | `PTQ1_0` | **`60.45 tok/s`** | **`59.86 tok/s`** | **`57.05 tok/s`** | **`976.1`** / **`1,103.6 tok/s`** | **`102.6 ms`** / `4.39 s` |
 | Apple M5 Pro — PrismML `llama.cpp` *(Published)* | `PQ2_0` | `30.2 tok/s` | - | - | `416 tok/s` / - | - |
 | Apple M5 Pro — MLX 2-bit *(Published)* | `2-bit` | `21.7 tok/s` | - | - | `348 tok/s` / - | - |
@@ -107,16 +107,16 @@ Tri-hybrid architecture (13 causal gated `ShortConv` layers with `L=7` and zero 
 
 | Platform / Config | Short Decode (`28 tok`) | `PP512` Decode (`530 tok`) | `PP2048` Decode (`2,194 tok`) | Prefill (`PP512` / `PP2048`) | Cold Load |
 | --- | ---: | ---: | ---: | ---: | ---: |
-| **Apple M5 Max (RAD Fused + `direct64` FA + `short4` Q8 + 2D ShortConv + `I8`)** | **`291.3 tok/s`** *(`291.0` CLI, **`6.8 ms` TTFT**)* | **`288.5 tok/s`** *(**`36.8-37.2 ms` TTFT**, `2.06x`)* | **`278.8 tok/s`** *(**`124.0 ms` TTFT**)* | **`14,252-14,415`** / **`17,701 tok/s`** | **`0.48 s`** |
+| **Apple M5 Max (RAD Fused + `float4` Quad-Q8 RMSNorm + 8-SG FFN + `direct64` FA + `I8`)** | **`321.2 tok/s`** *(`319.5` avg CLI, **`6.8 ms`** warm / **`27.5 ms`** cold TTFT)* | **`288.5 tok/s`** *(**`36.8-37.2 ms` TTFT**, `2.06x`)* | **`278.8 tok/s`** *(**`124.0 ms` TTFT**)* | **`14,252-14,415`** / **`17,701 tok/s`** | **`0.48 s`** |
 | Apple M5 Max (RAD Pre-Optimization) | `199.5 tok/s` | `140.2 tok/s` | `78.2 tok/s` | `6,724` / `12,274 tok/s` | `0.49 s` |
-| **Optimization Gain (M5 Max)** | **`+46.0%`** *(`2.1x` TTFT)* | **`2.06x`** | **`3.56x`** | **`2.14x`** / **`+44.2%`** | - |
+| **Optimization Gain (M5 Max)** | **`+61.0%`** *(`2.1x` TTFT)* | **`2.06x`** | **`3.56x`** | **`2.14x`** / **`+44.2%`** | - |
 | **Apple M4 Pro (Apple9 `simd16` FA + GPU+ANE FFN + `short4` `Q8_0_SOA`)** | **`156.2 tok/s`** *(**`25.6 ms` TTFT**, `2.62x` faster)* | **`155.4 tok/s`** *(**`213.7 ms` TTFT**, `2.20x` faster)* | **`152.1 tok/s`** *(**`843-851 ms` TTFT**, **`3.41x` faster**)* | **`2,480`** / **`2,579-2,602 tok/s`** *(`2.20x` / `3.41x`)* | `2.41 s` |
 
 ### Apple M4 Pro (20-Core Apple9 Non-NAX + ANE), General LLMs & Native Low-Bit Kernels
 
 | Platform | Workload | Measured | Notes |
 | --- | --- | ---: | --- |
-| **Apple M5 Max (Metal 4 NAX)** | **PrismML Ternary-Bonsai-1.7B (`PQ2_0`, `442 MB`)** | **`513.3 tok/s`** Short (**`9.2 ms`** warm / **`53.1 ms`** cold TTFT) / **`455.2 tok/s`** @ 512 | **`16,066 tok/s`** PP512 (**`30.6 ms` TTFT**), **`0.20 s`** load, lazy `W_i8` + `T4_7B` `b8` short-prompt (`-45%` cold TTFT) + `direct64` FA |
+| **Apple M5 Max (Metal 4 NAX)** | **PrismML Ternary-Bonsai-1.7B (`PQ2_0`, `442 MB`)** | **`513.3 tok/s`** Short (**`9.2 ms`** warm / **`42.5 ms`** cold TTFT) / **`455.2 tok/s`** @ 512 | **`16,066 tok/s`** PP512 (**`30.6 ms` TTFT**), **`0.20 s`** load, lazy `W_i8` + `T4_7B` NAX `32x64` short-prompt (`-56%` cold TTFT) + `direct64` FA |
 | **Apple M5 Max (Metal 4 NAX)** | Qwen3-0.6B MLX 4-bit (`StandardLlm`, NAX FlashAttention + fused F16 SwiGLU) | **`230 tok/s`** (`0.27 s` e2e HTTP) | `mtl_nax_llm_gqa_prefill` + `mtl_rad_llm_act_mul_f16` |
 | **Apple M5 Max (Metal 4 NAX)** | Native Bonsai 1-Bit `Q1_0` (`4096x4096`, `1.125 bpw`, `b=1` / `b=128`) | **`13.6 us`** (`173.9 GB/s`, **`3.54x`**) / **`116.8 us`** (**`8.36x`**, `36.8 TFLOPS`) | Branchless XOR sign-bit GEMV + NAX FP16 prefill across Metal, ROCm, CUDA (`Q1_0`/`PQ1_0`) |
 | **Apple M5 Max (Metal 4 NAX)** | Native Bonsai / Ternary `Q2_0` / `PQ2_0` / `PTQ1_0` (`4096x4096`, `b=1` / `b=128`) | **`16.4 us`** (`287.0 GB/s`, `300.7 GB/s` peak) / **`119.9 us`** (**`4.93x`**, `35.8 TFLOPS`) | Lossless `PQ2_0`/`PTQ1_0`/`TQ1_0`/`TQ2_0` -> native GPU `Q2_0` + fused GU-Act & QKV across Metal, ROCm, CUDA |

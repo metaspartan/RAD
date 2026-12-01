@@ -1050,3 +1050,85 @@ kernel void mtl_nax_gemm_i8_32x128_4sg_k128(
         }
     }
 }
+
+kernel void mtl_nax_gemm_q2_t4_f16_b32(
+    const device uchar* W [[buffer(0)]],
+    device half* X [[buffer(1)]],
+    device float* Y [[buffer(2)]],
+    constant GemmParams& p [[buffer(3)]],
+    uint2 tgid [[threadgroup_position_in_grid]],
+    uint tid [[thread_index_in_threadgroup]])
+{
+    int n0 = int(tgid.x) * 64;
+    int m0 = int(tgid.y) * 32;
+    if (m0 >= p.B || n0 >= p.n) return;
+    threadgroup half4 t4_lut[81];
+    if (tid < 81u) {
+        int v = int(tid);
+        int w0 = (v % 3) - 1; v /= 3;
+        int w1 = (v % 3) - 1; v /= 3;
+        int w2 = (v % 3) - 1; v /= 3;
+        int w3 = (v % 3) - 1;
+        t4_lut[tid] = half4(half(w0), half(w1), half(w2), half(w3));
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    int nblk = p.k >> 6;
+    alignas(16) threadgroup half smB[64][64];
+    tensor<device half, dextents<int, 2>, tensor_inline> tA(X, dextents<int, 2>(p.k, p.B));
+    tensor<threadgroup half, dextents<int, 2>, tensor_inline> tB(&smB[0][0], dextents<int, 2>(64, 64), array<int, 2>{1, 64});
+    constexpr auto desc = matmul2d_descriptor(32, 64, 64, false, true, false, matmul2d_descriptor::mode::multiply_accumulate);
+    matmul2d<desc, execution_simdgroups<4>> op;
+    auto acc = op.template get_destination_cooperative_tensor<decltype(tA), decltype(tB), float>();
+    for (ushort e = 0; e < acc.get_capacity(); ++e) acc[e] = 0.0f;
+    int br = int(tid >> 1);
+    int bh = int(tid & 1u);
+    int gn_b = n0 + br;
+    const device uint4* wq4 = (gn_b < p.n) ? (reinterpret_cast<const device uint4*>(W) + ulong(gn_b) * ulong(nblk)) : nullptr;
+    uint4 wv_cur = (wq4 != nullptr && nblk > 0) ? wq4[0] : uint4(0u);
+    for (int b = 0; b < nblk; ++b) {
+        threadgroup half4* db = reinterpret_cast<threadgroup half4*>(&smB[br][bh * 32]);
+        if (wq4 != nullptr) {
+            half4 dv = half4(as_type<half>(ushort(wv_cur.w & 0xFFFFu)));
+            if (bh == 0) {
+                db[0] = t4_lut[wv_cur.x & 0x7Fu] * dv;
+                db[1] = t4_lut[(wv_cur.x >> 7) & 0x7Fu] * dv;
+                db[2] = t4_lut[(wv_cur.x >> 14) & 0x7Fu] * dv;
+                db[3] = t4_lut[(wv_cur.x >> 21) & 0x7Fu] * dv;
+                db[4] = t4_lut[wv_cur.y & 0x7Fu] * dv;
+                db[5] = t4_lut[(wv_cur.y >> 7) & 0x7Fu] * dv;
+                db[6] = t4_lut[(wv_cur.y >> 14) & 0x7Fu] * dv;
+                db[7] = t4_lut[(wv_cur.y >> 21) & 0x7Fu] * dv;
+            } else {
+                db[0] = t4_lut[wv_cur.z & 0x7Fu] * dv;
+                db[1] = t4_lut[(wv_cur.z >> 7) & 0x7Fu] * dv;
+                db[2] = t4_lut[(wv_cur.z >> 14) & 0x7Fu] * dv;
+                db[3] = t4_lut[(wv_cur.z >> 21) & 0x7Fu] * dv;
+                db[4] = t4_lut[((wv_cur.x >> 28) & 0xFu) | (((wv_cur.w >> 16) & 7u) << 4)] * dv;
+                db[5] = t4_lut[((wv_cur.y >> 28) & 0xFu) | (((wv_cur.w >> 19) & 7u) << 4)] * dv;
+                db[6] = t4_lut[((wv_cur.z >> 28) & 0xFu) | (((wv_cur.w >> 22) & 7u) << 4)] * dv;
+                db[7] = t4_lut[(wv_cur.w >> 25) & 0x7Fu] * dv;
+            }
+        } else {
+            #pragma unroll
+            for (int i = 0; i < 8; ++i) db[i] = half4(0.0h);
+        }
+        uint4 wv_nxt = (wq4 != nullptr && b + 1 < nblk) ? wq4[b + 1] : uint4(0u);
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        auto sA = tA.slice(b * 64, m0);
+        op.run(sA, tB, acc);
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        wv_cur = wv_nxt;
+    }
+    if (m0 + 32 <= p.B && n0 + 64 <= p.n) {
+        tensor<device float, dextents<int, 2>, tensor_inline> tC(Y, dextents<int, 2>(p.n, p.B));
+        auto sC = tC.slice(n0, m0);
+        acc.store(sC);
+    } else {
+        for (ushort e = 0; e < acc.get_capacity(); ++e) {
+            if (!acc.is_valid_element(e)) continue;
+            auto idx = acc.get_multidimensional_index(e);
+            int gn = n0 + int(idx[0]), gm = m0 + int(idx[1]);
+            if (gm < p.B && gn < p.n) Y[ulong(gm) * ulong(p.n) + ulong(gn)] = float(acc[e]);
+        }
+    }
+}

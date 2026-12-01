@@ -9,12 +9,12 @@
 | Platform | Workload | RAD | Comparison |
 | --- | --- | --- | --- |
 | **Apple M5 Max** | Inkling-2-Mini `UD-Q4_K_M` + DFlash2 | **`214.9 avg` / `276.1 tok/s`** (`7.0 ms` warm TTFT) | **`+17.1%`** vs Splash 1.7.3, **`3.19x`** oMLX, **`5.84x`** mlx-serve |
-| **Apple M5 Max** | Inkling-2-Mini `UD-Q4_K_XL-v2` (No-Spec / `d=2048` / `B=32` / DFlash2) | **`105.3`** / **`101.1`** / **`2,034.4 agg`** / **`217.0 avg`** (`3,290` `pp512`, `3,908` `pp2048`, `31.8 ms` TTFT) | **`+66.5%`** `B=32`, **`+28.5%`** `d=2048`, **`+44.3%`** vs Splash 1.7.3 |
+| **Apple M5 Max** | Inkling-2-Mini `UD-Q4_K_XL-v2` (No-Spec / `d=2048` / `B=32` / DFlash2) | **`107.3`** / **`101.9`** / **`2,038.7 agg`** / **`217.0 avg`** (`3,294` `pp512`, `3,908` `pp2048`, `31.8 ms` TTFT) | **`+66.8%`** `B=32`, **`+29.5%`** `d=2048`, **`+44.3%`** vs Splash 1.7.3 |
 | **Apple M5 Max** | Inkling-2-Mini Vision (Cold / Turn 2) | **`152.1 ms`** / **`57.3 ms`** (`194.4` / `253.4 tok/s`) | **`2.18x-2.22x`** faster TTFT vs Splash 1.7.3 |
-| **Apple M5 Max** | Ternary-Bonsai-2.5-27B (`PQ2_0` / `PTQ1_0`) | **`61.00 tok/s`** (`1,122` `PP2048`, `100.6 ms` TTFT, `1.57 s` load) | **`2.02x`** dec / **`2.70x`** PP vs M5 Pro `llama.cpp`; **`2.81x`** / **`3.22x`** vs MLX |
+| **Apple M5 Max** | Ternary-Bonsai-2.5-27B (`PQ2_0` / `PTQ1_0`) | **`61.00 tok/s`** (`1,122` `PP2048`, `100.6 ms` warm / **`283.9 ms`** cold TTFT, `1.27 s` load) | **`2.02x`** dec / **`2.70x`** PP vs M5 Pro `llama.cpp`; **`-44.5%`** cold TTFT via `T4` NAX `32x64` |
 | **Apple M4 Pro** | Ternary-Bonsai-2.5-27B (`PQ2_0` / `PTQ1_0`, Plain) | **`26.58 tok/s`** (`136.0` `PP512`, `131.4` `PP2048`, `291 ms` TTFT) | **`+19.8%`** vs M4 Pro `llama.cpp` plain (`22.19`); beats MTP-on (`25.17`) & `125.9` PP |
-| **Apple M5 Max** | Ternary-Bonsai-1.7B (`PQ2_0`) | **`513.3 tok/s`** (**`16,066` `PP512`**, **`9.2 ms`** warm / **`53.1 ms`** cold TTFT, `0.20 s` load) | Native `2.00 bpw` `T4_7B` (`b8` short-prompt) + cached `W_i8` NAX + `direct64` FA |
-| **Apple M5 Max** | LFM3-1.7B Tri-Hybrid (`QAD-Q4_0`) | **`297.0 tok/s`** (**`17,701` `PP2048`**, **`6.8 ms`** TTFT) | **`3.56x`** 2K decode, **`+44.2%`** `PP2048` (`124.0 ms`) vs baseline |
+| **Apple M5 Max** | Ternary-Bonsai-1.7B (`PQ2_0`) | **`513.3 tok/s`** (**`16,066` `PP512`**, **`9.2 ms`** warm / **`42.5 ms`** cold TTFT, `0.20 s` load) | Native `2.00 bpw` `T4_7B` + NAX `32x64` short-prompt (`-56%` cold TTFT) + `direct64` FA |
+| **Apple M5 Max** | LFM3-1.7B Tri-Hybrid (`QAD-Q4_0`) | **`321.2 tok/s`** (**`17,701` `PP2048`**, **`6.8 ms`** warm / **`27.5 ms`** cold TTFT) | **`3.56x`** 2K decode, **`+8.1%`** decode via `float4` quad-Q8 RMSNorm + 8-SG FFN |
 | **Apple M4 Pro** | Inkling-2-Mini + LFM3-1.7B (Apple9 + ANE) | **`181.3`** 4K / **`156.2`** LFM3 (`2,602` PP, `25.6 ms` TTFT) | Concurrent GPU + INT8 ANE FFN, `3.91 ms` ANE ViT |
 | **Apple M5 Max** | FLUX.3 Klein 5.6B (`512` / `1K` / `2K` / `4K`, 4-step) | **`0.62 s`** / **`2.06 s`** / **`14.56 s`** / **`49.54 s`** | **`1.63x-2.27x`** faster than `mflux 0.24.0` |
 | **AMD R9700** | FLUX.3 Klein 5.6B (`512` / `1K` / `2K` / `4K`, 4-step) | **`0.78 s`** / **`3.51 s`** / **`24.65 s`** / **`73.72 s`** | W8A8 INT8 `128x128` WMMA + head-major FP16 FA (**`1.44x`** 4K) |

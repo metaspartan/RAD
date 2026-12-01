@@ -597,10 +597,7 @@ kernel void mtl_nax_gemv_q8_0_tp_b1(
     int cx = int((lane & 1u) | ((lane >> 2u) & 2u));
     int cy = int(((lane >> 1u) & 3u) | ((lane >> 2u) & 4u));
     float acc[4] = {0.0f, 0.0f, 0.0f, 0.0f};
-    int chunk = (nblk + 3) >> 2;
-    int b0 = int(wid) * chunk;
-    int b1 = min(nblk, b0 + chunk);
-    for (int b = b0; b < b1; ++b) {
+    for (int b = int(wid); b < nblk; b += 4) {
         const device uchar* bp = tbase + ulong(b) * 1088ul;
         uint4 wlo = reinterpret_cast<const device uint4*>(bp)[lane];
         uint4 whi = reinterpret_cast<const device uint4*>(bp + 512ul)[lane];
@@ -889,10 +886,7 @@ kernel void mtl_nax_qkvrg_q8_tp_b1(
     int cx = int((lane & 1u) | ((lane >> 2u) & 2u));
     int cy = int(((lane >> 1u) & 3u) | ((lane >> 2u) & 4u));
     float acc[4] = {0.0f, 0.0f, 0.0f, 0.0f};
-    int chunk = (nblk + 3) >> 2;
-    int b0 = int(wid) * chunk;
-    int b1 = min(nblk, b0 + chunk);
-    for (int b = b0; b < b1; ++b) {
+    for (int b = int(wid); b < nblk; b += 4) {
         const device uchar* bp = tbase + ulong(b) * 1088ul;
         uint4 wlo = reinterpret_cast<const device uint4*>(bp)[lane];
         uint4 whi = reinterpret_cast<const device uint4*>(bp + 512ul)[lane];
