@@ -403,6 +403,20 @@ void rad_mtl_sync(hipStream_t stream) {
     }
 }
 
+void rad_mtl_flush_async(hipStream_t stream) {
+    RadMtlStream* st = get_stream(stream);
+    if (!st || st->capturing) return;
+    @autoreleasepool {
+        end_all_enc(st);
+        if (st->cmd) {
+            id<MTLCommandBuffer> cb = st->cmd;
+            st->cmd = nil;
+            st->last_committed = cb;
+            [cb commit];
+        }
+    }
+}
+
 static void sync_all_if_needed(hipStream_t stream) {
     RadMtlStream* st = get_stream(stream);
     if (st->cmd || st->last_committed) {

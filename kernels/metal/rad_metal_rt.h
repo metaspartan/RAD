@@ -16,6 +16,7 @@ extern "C" {
 
 void rad_mtl_init(void);
 void rad_mtl_sync(hipStream_t stream);
+void rad_mtl_flush_async(hipStream_t stream);
 void rad_mtl_dispatch(
     hipStream_t stream,
     const char* kernel_name,

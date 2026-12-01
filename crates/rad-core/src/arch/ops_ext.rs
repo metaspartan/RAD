@@ -327,3 +327,33 @@ extern "C" {
         eps: f32,
     ) -> i32;
 }
+
+#[cfg(target_os = "macos")]
+extern "C" {
+    pub fn rad_mtl_flush_async(s: HipStream);
+    pub fn rad_ane_llm_ffn_split(n_embd: i32, n_ff: i32, b: i32, fmt: i32, act_kind: i32) -> i32;
+    pub fn rad_ane_llm_swiglu_ffn(
+        s: HipStream,
+        w_gate: *const u8,
+        w_up: *const u8,
+        w_down: *const u8,
+        fmt: i32,
+        x: *const f32,
+        y: *mut f32,
+        n_embd: i32,
+        n_ff: i32,
+        b_ane: i32,
+        act_kind: i32,
+        need_sync: i32,
+    ) -> i32;
+    pub fn rad_ane_llm_swiglu_prewarm(
+        w_gate: *const *const u8,
+        w_up: *const *const u8,
+        w_down: *const *const u8,
+        fmts: *const i32,
+        n_ffs: *const i32,
+        n_layers: i32,
+        n_embd: i32,
+        act_kind: i32,
+    );
+}

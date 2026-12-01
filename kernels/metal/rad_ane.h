@@ -47,6 +47,37 @@ int rad_ane_vit_mlp_f16(
     int n_ff,
     int B
 );
+int rad_ane_llm_ffn_split(
+    int n_embd,
+    int n_ff,
+    int B,
+    int fmt,
+    int act_kind
+);
+int rad_ane_llm_swiglu_ffn(
+    hipStream_t s,
+    const uint8_t* w_gate,
+    const uint8_t* w_up,
+    const uint8_t* w_down,
+    int fmt,
+    const float* X,
+    float* Y,
+    int n_embd,
+    int n_ff,
+    int b_ane,
+    int act_kind,
+    int need_sync
+);
+void rad_ane_llm_swiglu_prewarm(
+    const uint8_t* const* w_gate,
+    const uint8_t* const* w_up,
+    const uint8_t* const* w_down,
+    const int* fmts,
+    const int* n_ffs,
+    int n_layers,
+    int n_embd,
+    int act_kind
+);
 
 #ifdef __cplusplus
 }

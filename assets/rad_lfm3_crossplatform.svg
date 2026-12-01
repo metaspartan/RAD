@@ -44,21 +44,21 @@
   <rect x="215" y="148" width="324" height="18" rx="4" fill="url(#emeraldGrad)"/>
   <text x="547" y="161" font-family="system-ui, -apple-system, Segoe UI, Roboto, sans-serif" font-size="11.5" font-weight="700" fill="#34d399">285.5 tok/s (288.3 CLI, 7.0ms TTFT, 2.1x TTFT)</text>
   <rect x="215" y="172" width="167" height="18" rx="4" fill="url(#cyanGrad)"/>
-  <text x="390" y="185" font-family="system-ui, -apple-system, Segoe UI, Roboto, sans-serif" font-size="11.5" fill="#38bdf8">147.7 tok/s (26.6ms TTFT, 2.52x faster TTFT)</text>
+  <text x="390" y="185" font-family="system-ui, -apple-system, Segoe UI, Roboto, sans-serif" font-size="11.5" fill="#38bdf8">147.1 tok/s (26.7ms TTFT, 2.51x faster TTFT)</text>
   <rect x="215" y="196" width="226" height="18" rx="4" fill="url(#slateGrad)"/>
   <text x="449" y="209" font-family="system-ui, -apple-system, Segoe UI, Roboto, sans-serif" font-size="11.5" fill="#94a3b8">199.5 tok/s (unfused baseline)</text>
   <text x="36" y="270" font-family="system-ui, -apple-system, Segoe UI, Roboto, sans-serif" font-size="12.5" font-weight="600" fill="#e2e8f0">PP512 Context (530 tok)</text>
   <rect x="215" y="236" width="320" height="18" rx="4" fill="url(#emeraldGrad)"/>
-  <text x="543" y="249" font-family="system-ui, -apple-system, Segoe UI, Roboto, sans-serif" font-size="11.5" font-weight="700" fill="#34d399">282.3 tok/s (67.0ms TTFT, 7,906 tok/s PP, 2.01x)</text>
-  <rect x="215" y="260" width="166" height="18" rx="4" fill="url(#cyanGrad)"/>
-  <text x="389" y="273" font-family="system-ui, -apple-system, Segoe UI, Roboto, sans-serif" font-size="11.5" fill="#38bdf8">146.2 tok/s (353.6ms TTFT, 1,499 PP, +33%)</text>
+  <text x="543" y="249" font-family="system-ui, -apple-system, Segoe UI, Roboto, sans-serif" font-size="11.5" font-weight="700" fill="#34d399">282.8 tok/s (41.8ms warm TTFT, 12,665 PP, 2.02x)</text>
+  <rect x="215" y="260" width="167" height="18" rx="4" fill="url(#cyanGrad)"/>
+  <text x="390" y="273" font-family="system-ui, -apple-system, Segoe UI, Roboto, sans-serif" font-size="11.5" fill="#38bdf8">147.2 tok/s (271.6ms GPU+ANE, 1,951 PP, +73%)</text>
   <rect x="215" y="284" width="159" height="18" rx="4" fill="url(#slateGrad)"/>
   <text x="382" y="297" font-family="system-ui, -apple-system, Segoe UI, Roboto, sans-serif" font-size="11.5" fill="#94a3b8">140.2 tok/s (serial GQA baseline)</text>
   <text x="36" y="358" font-family="system-ui, -apple-system, Segoe UI, Roboto, sans-serif" font-size="12.5" font-weight="600" fill="#e2e8f0">PP2048 Context (2,194 tok)</text>
   <rect x="215" y="324" width="315" height="18" rx="4" fill="url(#emeraldGrad)"/>
   <text x="538" y="337" font-family="system-ui, -apple-system, Segoe UI, Roboto, sans-serif" font-size="11.5" font-weight="700" fill="#34d399">278.3 tok/s (169.2ms TTFT, 12,970 PP, 3.56x)</text>
-  <rect x="215" y="348" width="162" height="18" rx="4" fill="url(#cyanGrad)"/>
-  <text x="385" y="361" font-family="system-ui, -apple-system, Segoe UI, Roboto, sans-serif" font-size="11.5" fill="#38bdf8">143.4 tok/s (1,138 tok/s PP, +49% vs prev)</text>
+  <rect x="215" y="348" width="164" height="18" rx="4" fill="url(#cyanGrad)"/>
+  <text x="387" y="361" font-family="system-ui, -apple-system, Segoe UI, Roboto, sans-serif" font-size="11.5" fill="#38bdf8">145.1 tok/s (1,581ms GPU+ANE, 1,387 PP, +82%)</text>
   <rect x="215" y="372" width="89" height="18" rx="4" fill="url(#slateGrad)"/>
   <text x="312" y="385" font-family="system-ui, -apple-system, Segoe UI, Roboto, sans-serif" font-size="11.5" fill="#94a3b8">78.2 tok/s (serial GQA baseline)</text>
   <line x1="36" y1="416" x2="924" y2="416" stroke="#1e293b" stroke-width="1.5"/>

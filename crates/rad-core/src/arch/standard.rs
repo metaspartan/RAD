@@ -96,6 +96,8 @@ pub struct StandardLlm {
     d_arg: DevBuf,
     max_batch: usize,
     stream: HipStream,
+    #[cfg(target_os = "macos")]
+    ane_prewarmed: bool,
 }
 
 unsafe impl Send for StandardLlm {}
@@ -530,6 +532,8 @@ impl StandardLlm {
             conv_states,
             max_batch,
             stream,
+            #[cfg(target_os = "macos")]
+            ane_prewarmed: false,
         })
     }
 
@@ -730,6 +734,55 @@ impl StandardLlm {
 
         let neox = if self.cfg.rope_neox { 1 } else { 0 };
         let act_i = self.cfg.act_kind as i32;
+        #[cfg(target_os = "macos")]
+        if (b >= 256 || (b >= 64 && self.cfg.n_embd >= 2560)) && !self.ane_prewarmed {
+            self.ane_prewarmed = true;
+            let mut wgs: Vec<*const u8> = Vec::new();
+            let mut wus: Vec<*const u8> = Vec::new();
+            let mut wds: Vec<*const u8> = Vec::new();
+            let mut fmts: Vec<i32> = Vec::new();
+            let mut nffs: Vec<i32> = Vec::new();
+            for l in &self.layers {
+                if let StdFfn::Dense(mlp) = &l.ffn {
+                    if mlp.w_gate.bias.is_none()
+                        && mlp.w_up.bias.is_none()
+                        && mlp.w_down.bias.is_none()
+                        && mlp.w_gate.fmt == mlp.w_up.fmt
+                        && mlp.w_gate.fmt == mlp.w_down.fmt
+                    {
+                        let fc = match mlp.w_gate.fmt {
+                            LinearFormat::Q4_0 => 0,
+                            LinearFormat::Q8_0 => 1,
+                            LinearFormat::Q2_0 => 2,
+                            LinearFormat::Bf16 => 3,
+                            LinearFormat::F32 => 4,
+                            _ => -1,
+                        };
+                        if fc >= 0 {
+                            wgs.push(mlp.w_gate.w.ptr as *const u8);
+                            wus.push(mlp.w_up.w.ptr as *const u8);
+                            wds.push(mlp.w_down.w.ptr as *const u8);
+                            fmts.push(fc);
+                            nffs.push(mlp.w_gate.n_out as i32);
+                        }
+                    }
+                }
+            }
+            if !wgs.is_empty() {
+                unsafe {
+                    ops_ext::rad_ane_llm_swiglu_prewarm(
+                        wgs.as_ptr(),
+                        wus.as_ptr(),
+                        wds.as_ptr(),
+                        fmts.as_ptr(),
+                        nffs.as_ptr(),
+                        wgs.len() as i32,
+                        n_embd,
+                        act_i,
+                    );
+                }
+            }
+        }
         let is_decode = b == 1 && use_mask == 0;
         let allow_defer = capture_layers.is_none();
         let mut has_pending_res = false;
@@ -1071,24 +1124,119 @@ impl StandardLlm {
 
             match &self.layers[li].ffn {
                 StdFfn::Dense(mlp) => {
-                    if !ffn_q8_ready {
-                        unsafe {
-                            ops::rad_quantize_q8_1(s, self.norm_buf.ptr as *const f32, self.xq_buf.ptr, n_embd, b as i32);
+                    #[cfg(target_os = "macos")]
+                    let mut ane_handled = false;
+                    #[cfg(target_os = "macos")]
+                    if b >= 64
+                        && mlp.w_gate.bias.is_none()
+                        && mlp.w_up.bias.is_none()
+                        && mlp.w_down.bias.is_none()
+                        && mlp.w_gate.fmt == mlp.w_up.fmt
+                        && mlp.w_gate.fmt == mlp.w_down.fmt
+                    {
+                        let fc = match mlp.w_gate.fmt {
+                            LinearFormat::Q4_0 => 0,
+                            LinearFormat::Q8_0 => 1,
+                            LinearFormat::Q2_0 => 2,
+                            LinearFormat::Bf16 => 3,
+                            LinearFormat::F32 => 4,
+                            _ => -1,
+                        };
+                        let n_ff_i = mlp.w_gate.n_out as i32;
+                        let b_ane = if fc >= 0 {
+                            unsafe { ops_ext::rad_ane_llm_ffn_split(n_embd, n_ff_i, b as i32, fc, act_i) as usize }
+                        } else {
+                            0
+                        };
+                        if b_ane > 0 && b_ane <= b {
+                            unsafe { rad_hip::hipStreamSynchronize(s) };
+                            let b_gpu = b - b_ane;
+                            if b_gpu > 0 {
+                                let x_gpu = unsafe { (self.norm_buf.ptr as *const f32).add(b_ane * self.cfg.n_embd) };
+                                let y_gpu = unsafe { (self.proj_out.ptr as *mut f32).add(b_ane * self.cfg.n_embd) };
+                                if matches!(mlp.w_gate.fmt, LinearFormat::Q4_0 | LinearFormat::Q8_0) {
+                                    unsafe {
+                                        ops::rad_quantize_q8_1(s, x_gpu, self.xq_buf.ptr, n_embd, b_gpu as i32);
+                                    }
+                                }
+                                Self::run_dense_mlp_on(
+                                    s,
+                                    mlp,
+                                    self.xq_buf.ptr,
+                                    x_gpu,
+                                    self.gate_buf.ptr as *mut f32,
+                                    self.up_buf.ptr as *mut f32,
+                                    self.act_buf.ptr as *mut f32,
+                                    self.xq_buf.ptr,
+                                    y_gpu,
+                                    b_gpu,
+                                    act_i,
+                                )?;
+                                unsafe { ops_ext::rad_mtl_flush_async(s) };
+                            }
+                            let ok = unsafe {
+                                ops_ext::rad_ane_llm_swiglu_ffn(
+                                    s,
+                                    mlp.w_gate.w.ptr as *const u8,
+                                    mlp.w_up.w.ptr as *const u8,
+                                    mlp.w_down.w.ptr as *const u8,
+                                    fc,
+                                    self.norm_buf.ptr as *const f32,
+                                    self.proj_out.ptr as *mut f32,
+                                    n_embd,
+                                    n_ff_i,
+                                    b_ane as i32,
+                                    act_i,
+                                    0,
+                                )
+                            };
+                            if ok != 0 {
+                                ane_handled = true;
+                            } else if b_gpu > 0 {
+                                if matches!(mlp.w_gate.fmt, LinearFormat::Q4_0 | LinearFormat::Q8_0) {
+                                    unsafe {
+                                        ops::rad_quantize_q8_1(s, self.norm_buf.ptr as *const f32, self.xq_buf.ptr, n_embd, b_ane as i32);
+                                    }
+                                }
+                                Self::run_dense_mlp_on(
+                                    s,
+                                    mlp,
+                                    self.xq_buf.ptr,
+                                    self.norm_buf.ptr as *const f32,
+                                    self.gate_buf.ptr as *mut f32,
+                                    self.up_buf.ptr as *mut f32,
+                                    self.act_buf.ptr as *mut f32,
+                                    self.xq_buf.ptr,
+                                    self.proj_out.ptr as *mut f32,
+                                    b_ane,
+                                    act_i,
+                                )?;
+                                ane_handled = true;
+                            }
                         }
                     }
-                    Self::run_dense_mlp_on(
-                        s,
-                        mlp,
-                        self.xq_buf.ptr,
-                        self.norm_buf.ptr as *const f32,
-                        self.gate_buf.ptr as *mut f32,
-                        self.up_buf.ptr as *mut f32,
-                        self.act_buf.ptr as *mut f32,
-                        self.xq_buf.ptr,
-                        self.proj_out.ptr as *mut f32,
-                        b,
-                        act_i,
-                    )?;
+                    #[cfg(not(target_os = "macos"))]
+                    let ane_handled = false;
+                    if !ane_handled {
+                        if !ffn_q8_ready {
+                            unsafe {
+                                ops::rad_quantize_q8_1(s, self.norm_buf.ptr as *const f32, self.xq_buf.ptr, n_embd, b as i32);
+                            }
+                        }
+                        Self::run_dense_mlp_on(
+                            s,
+                            mlp,
+                            self.xq_buf.ptr,
+                            self.norm_buf.ptr as *const f32,
+                            self.gate_buf.ptr as *mut f32,
+                            self.up_buf.ptr as *mut f32,
+                            self.act_buf.ptr as *mut f32,
+                            self.xq_buf.ptr,
+                            self.proj_out.ptr as *mut f32,
+                            b,
+                            act_i,
+                        )?;
+                    }
                 }
                 StdFfn::Moe(moe) => {
                     let n_exp = moe.experts.len();

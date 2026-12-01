@@ -71,14 +71,14 @@ End-to-end wall time including Qwen3 text encoding (cold prompt + 16-entry LRU w
 
 ![LiquidAI LFM3-1.7B Tri-Hybrid and Bonsai Low-Bit Benchmarks](../assets/rad_lfm3_crossplatform.svg)
 
-Tri-hybrid architecture (13 causal gated `ShortConv` layers with `L=7` and zero KV cache allocation + 5 `sliding_attention` SWA=256 layers + 6 `full_attention` layers with full-head-split partial RoPE + per-head sigmoid output gating + sandwich RMSNorms) accelerated with 4-in-1 register-cached `post_res_rmsnorm_q8`, fused `Q+K+V` (`rad_llm_qkv_b1`), fused `w_gate + w_up + SiLU + Q8_1` (`rad_llm_gu_act_q8_b1`), fused `ShortConv -> Q8_1` / `HeadGate -> Q8_1`, FP16 `half4` FMA NAX Q4 GEMV with Split-K, and 16-split vectorized `exp2` Split-K GQA decode across Metal, ROCm, and CUDA:
+Tri-hybrid architecture (13 causal gated `ShortConv` layers with `L=7` and zero KV cache allocation + 5 `sliding_attention` SWA=256 layers + 6 `full_attention` layers with full-head-split partial RoPE + per-head sigmoid output gating + sandwich RMSNorms) accelerated with 4-in-1 register-cached `post_res_rmsnorm_q8`, fused `Q+K+V` (`rad_llm_qkv_b1`), fused `w_gate + w_up + SiLU + Q8_1` (`rad_llm_gu_act_q8_b1`), fused `ShortConv -> Q8_1` / `HeadGate -> Q8_1`, FP16 `half4` FMA NAX Q4 GEMV (8-SG single-dispatch + Split-K), 16-split vectorized `exp2` Split-K GQA decode, and concurrent Metal GPU + per-channel INT8 CoreML ANE fused SwiGLU FFN prefill (`rad_ane_llm_swiglu_ffn`, accelerating all dense LLMs and the FLUX.3 Qwen3-4B text encoder on non-NAX Apple Silicon):
 
 | Platform / Config | Short Decode (`28 tok`) | `PP512` Decode (`530 tok`) | `PP2048` Decode (`2,194 tok`) | Prefill (`PP512` / `PP2048`) | Cold Load |
 | --- | ---: | ---: | ---: | ---: | ---: |
-| **Apple M5 Max (RAD Fused + 8-SG + Split-K)** | **`285.5 tok/s`** *(`288.3` CLI, **`7.0 ms` TTFT**)* | **`282.3 tok/s`** *(**`67.0 ms` TTFT**)* | **`278.3 tok/s`** *(`169.2 ms` TTFT)* | **`7,906`** / **`12,970 tok/s`** | **`0.48 s`** |
+| **Apple M5 Max (RAD Fused + 8-SG + Split-K)** | **`285.5 tok/s`** *(`288.3` CLI, **`7.0 ms` TTFT**)* | **`282.8 tok/s`** *(**`41.8 ms` warm TTFT**)* | **`278.3 tok/s`** *(`169.2 ms` TTFT)* | **`12,665`** / **`12,970 tok/s`** | **`0.48 s`** |
 | Apple M5 Max (RAD Pre-Optimization) | `199.5 tok/s` | `140.2 tok/s` | `78.2 tok/s` | `6,724` / `12,274 tok/s` | `0.49 s` |
-| **Optimization Gain (M5 Max)** | **`+43.1%`** *(`2.1x` TTFT)* | **`2.01x`** | **`3.56x`** | **`+17.6%`** / **`+5.7%`** | - |
-| **Apple M4 Pro (20-Core Apple9, Fused + Split-K)** | **`147.7 tok/s`** *(**`26.6 ms` TTFT**, `2.52x` faster)* | **`146.2 tok/s`** *(**`353.6 ms` TTFT**)* | **`143.4 tok/s`** *(`-2.9%` vs short)* | **`1,499`** / **`1,138 tok/s`** *(`+33%` / `+49%`)* | `2.41 s` |
+| **Optimization Gain (M5 Max)** | **`+43.1%`** *(`2.1x` TTFT)* | **`2.02x`** | **`3.56x`** | **`+88.4%`** / **`+5.7%`** | - |
+| **Apple M4 Pro (Apple9 GPU + ANE Concurrent FFN)** | **`147.1 tok/s`** *(**`26.7 ms` TTFT**, `2.51x` faster)* | **`147.2 tok/s`** *(**`271.6 ms` TTFT**, `-42%`)* | **`145.1 tok/s`** *(**`1,581.4 ms` TTFT**)* | **`1,951`** / **`1,387 tok/s`** *(`+73%` / `+82%`)* | `2.41 s` |
 
 ### Apple M4 Pro (20-Core Apple9 Non-NAX + ANE), General LLMs & Native Low-Bit Kernels
 
