@@ -36,13 +36,12 @@ impl TimestepEmbedder {
     ) -> Result<()> {
         let sin_emb = sinusoidal_timestep_embed(t_scaled, t_channels);
         let raw = unsafe { std::slice::from_raw_parts(sin_emb.as_ptr() as *const u8, sin_emb.len() * 4) };
-        dev_copy_from(buf_sin, raw, None)?;
+        dev_copy_from(buf_sin, raw, Some(stream))?;
         self.linear_1.matmul(stream, buf_sin.ptr as *const f32, xq, buf_h.ptr as *mut f32, 1)?;
         unsafe {
             ops_ext::rad_flux_silu(stream, buf_h.ptr as *const f32, buf_h.ptr as *mut f32, self.linear_1.n_out as i32);
         }
         self.linear_2.matmul(stream, buf_h.ptr as *const f32, xq, buf_out.ptr as *mut f32, 1)?;
-        unsafe { rad_hip::hipStreamSynchronize(stream) };
         Ok(())
     }
 }
@@ -70,6 +69,7 @@ pub struct Flux3DiT {
     buf_tsin: DevBuf,
     buf_th: DevBuf,
     buf_img_temb: DevBuf,
+    buf_zero_temb_base: DevBuf,
     buf_zero_temb: DevBuf,
     buf_tgt_temb: DevBuf,
     buf_img_temb_act: DevBuf,
@@ -292,6 +292,21 @@ impl Flux3DiT {
         let init_cap = 1280usize;
         let max_q8_dim = dim.max(mlp_dim).max(cfg.joint_attention_dim);
 
+        let mut buf_tsin = dev_alloc(cfg.timestep_channels * 4)?;
+        let mut buf_th = dev_alloc(dim * 4)?;
+        let mut buf_zero_temb_base = dev_alloc(dim * 4)?;
+        let buf_xq = dev_alloc(init_cap * (max_q8_dim / 32) * 36)?;
+        time_emb.forward(
+            stream,
+            0.0,
+            cfg.timestep_channels,
+            &mut buf_tsin,
+            &mut buf_th,
+            &mut buf_zero_temb_base,
+            buf_xq.ptr,
+        )?;
+        unsafe { rad_hip::hipStreamSynchronize(stream) };
+
         Ok(Self {
             x_emb_img,
             x_emb_cond,
@@ -311,9 +326,10 @@ impl Flux3DiT {
             norm_out_lin,
             proj_out,
             stream,
-            buf_tsin: dev_alloc(cfg.timestep_channels * 4)?,
-            buf_th: dev_alloc(dim * 4)?,
+            buf_tsin,
+            buf_th,
             buf_img_temb: dev_alloc(dim * 4)?,
+            buf_zero_temb_base,
             buf_zero_temb: dev_alloc(dim * 4)?,
             buf_tgt_temb: dev_alloc(dim * 4)?,
             buf_img_temb_act: dev_alloc(dim * 4)?,
@@ -334,7 +350,7 @@ impl Flux3DiT {
             buf_attn: dev_alloc(init_cap * dim * 4)?,
             buf_ff_in: dev_alloc(init_cap * mlp_dim * 2 * 4)?,
             buf_ff_act: dev_alloc(init_cap * mlp_dim * 4)?,
-            buf_xq: dev_alloc(init_cap * (max_q8_dim / 32) * 36)?,
+            buf_xq,
             cfg,
         })
     }
@@ -475,16 +491,7 @@ impl Flux3DiT {
             &mut self.buf_img_temb,
             self.buf_xq.ptr,
         )?;
-        self.time_emb.forward(
-            s,
-            0.0,
-            self.cfg.timestep_channels,
-            &mut self.buf_tsin,
-            &mut self.buf_th,
-            &mut self.buf_zero_temb,
-            self.buf_xq.ptr,
-        )?;
-        if let (Some(ref tgt_emb), Some(tgt_t)) = (&self.target_time_emb, target_timestep) {
+        let zero_src = if let (Some(ref tgt_emb), Some(tgt_t)) = (&self.target_time_emb, target_timestep) {
             tgt_emb.forward(
                 s,
                 tgt_t * 1000.0,
@@ -504,16 +511,19 @@ impl Flux3DiT {
                 );
                 ops::rad_vec_add(
                     s,
-                    self.buf_zero_temb.ptr as *const f32,
+                    self.buf_zero_temb_base.ptr as *const f32,
                     self.buf_tgt_temb.ptr as *const f32,
                     self.buf_zero_temb.ptr as *mut f32,
                     dim as i32,
                 );
             }
-        }
+            self.buf_zero_temb.ptr as *const f32
+        } else {
+            self.buf_zero_temb_base.ptr as *const f32
+        };
         unsafe {
             ops_ext::rad_flux_silu(s, self.buf_img_temb.ptr as *const f32, self.buf_img_temb_act.ptr as *mut f32, dim as i32);
-            ops_ext::rad_flux_silu(s, self.buf_zero_temb.ptr as *const f32, self.buf_zero_temb_act.ptr as *mut f32, dim as i32);
+            ops_ext::rad_flux_silu(s, zero_src, self.buf_zero_temb_act.ptr as *mut f32, dim as i32);
         }
 
         self.early_mod_img.matmul(s, self.buf_img_temb_act.ptr as *const f32, self.buf_xq.ptr, self.buf_mod_img_e.ptr as *mut f32, 1)?;

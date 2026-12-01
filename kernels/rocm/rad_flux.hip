@@ -625,8 +625,9 @@ extern "C" __global__ void rad_vae_im2col_f16_k(
 }
 
 extern "C" __global__ void rad_vae_wmma_gemm_f16_k(
-    const _Float16* __restrict__ W, const _Float16* __restrict__ X, float* __restrict__ Y,
-    int N, int K, int M)
+    const _Float16* __restrict__ W, const _Float16* __restrict__ X,
+    const float* __restrict__ bias, float* __restrict__ y_chw,
+    int N, int K, int M, int hout, int wout, int y0, int has_bias)
 {
     int tid = threadIdx.x;
     int wid = tid >> 5;
@@ -695,25 +696,29 @@ extern "C" __global__ void rad_vae_wmma_gemm_f16_k(
         __syncthreads();
     }
 
-    int gm0 = m_blk + wm * 32 + col;
-    int gm1 = gm0 + 16;
-    int gn0 = n_blk + wn * 32 + half * 8;
-    int gn1 = gn0 + 16;
-    if (gm0 < M) {
-        float* y0 = Y + (size_t)gm0 * N;
+    __shared__ float sm_out[64][65];
+    int lm0 = wm * 32 + col;
+    int lm1 = lm0 + 16;
+    int ln0 = wn * 32 + half * 8;
+    int ln1 = ln0 + 16;
 #pragma unroll
-        for (int i = 0; i < 8; ++i) {
-            if (gn0 + i < N) y0[gn0 + i] = acc00[i];
-            if (gn1 + i < N) y0[gn1 + i] = acc01[i];
-        }
+    for (int i = 0; i < 8; ++i) {
+        sm_out[ln0 + i][lm0] = acc00[i];
+        sm_out[ln1 + i][lm0] = acc01[i];
+        sm_out[ln0 + i][lm1] = acc10[i];
+        sm_out[ln1 + i][lm1] = acc11[i];
     }
-    if (gm1 < M) {
-        float* y1 = Y + (size_t)gm1 * N;
-#pragma unroll
-        for (int i = 0; i < 8; ++i) {
-            if (gn0 + i < N) y1[gn0 + i] = acc10[i];
-            if (gn1 + i < N) y1[gn1 + i] = acc11[i];
-        }
+    __syncthreads();
+    size_t hw = (size_t)hout * (size_t)wout;
+    size_t p_base = (size_t)y0 * (size_t)wout + (size_t)m_blk;
+    int c_lim = min(64, N - n_blk);
+    int m_lim = min(64, M - m_blk);
+    for (int lc = wid; lc < c_lim; lc += 4) {
+        int gn = n_blk + lc;
+        float bv = has_bias ? bias[gn] : 0.0f;
+        float* dst = y_chw + (size_t)gn * hw + p_base;
+        if (lane < m_lim) dst[lane] = sm_out[lc][lane] + bv;
+        if (lane + 32 < m_lim) dst[lane + 32] = sm_out[lc][lane + 32] + bv;
     }
 }
 
@@ -1087,7 +1092,7 @@ int rad_vae_groupnorm_silu(hipStream_t s, const float* x, const float* w, const 
     return 0;
 }
 int rad_vae_conv2d(hipStream_t s, const float* x, const float* weight, const float* bias, float* y, int cin, int cout, int hin, int win, int hout, int wout, int kh, int kw, int stride, int pad) {
-    if (cout >= 32 && (hout * wout) >= 64) {
+    if (cout >= 1 && (hout * wout) >= 64) {
         int k_raw = cin * kh * kw;
         int k_pad = (k_raw + 31) & ~31;
         _Float16* wh = get_rocm_vae_wf16(s, weight, cout, k_raw, k_pad);
@@ -1096,7 +1101,6 @@ int rad_vae_conv2d(hipStream_t s, const float* x, const float* weight, const flo
         if (max_rows > hout) max_rows = hout;
         size_t max_pix = (size_t)max_rows * wout;
         _Float16* xh = reinterpret_cast<_Float16*>(grow_rocm_buf(g_rocm_im2col, g_rocm_im2col_cap, max_pix * k_pad * sizeof(_Float16)));
-        float* y_hwc = reinterpret_cast<float*>(grow_rocm_buf(g_rocm_y_hwc, g_rocm_y_hwc_cap, max_pix * cout * sizeof(float)));
         for (int y0 = 0; y0 < hout; y0 += max_rows) {
             int sh = hout - y0;
             if (sh > max_rows) sh = max_rows;
@@ -1104,9 +1108,7 @@ int rad_vae_conv2d(hipStream_t s, const float* x, const float* weight, const flo
             rad_vae_im2col_f16_k<<<dim3((spix + 15) / 16, (k_pad + 15) / 16), dim3(16, 16), 0, s>>>(
                 x, xh, cin, hin, win, hout, wout, kh, kw, stride, pad, y0, sh, k_raw, k_pad);
             rad_vae_wmma_gemm_f16_k<<<dim3((spix + 63) / 64, (cout + 63) / 64), dim3(128), 0, s>>>(
-                wh, xh, y_hwc, cout, k_pad, spix);
-            rad_vae_hwc_to_chw_bias_k<<<dim3((cout + 15) / 16, (spix + 15) / 16), dim3(16, 16), 0, s>>>(
-                y_hwc, bias, y, cout, hout, wout, y0, sh, bias != nullptr ? 1 : 0);
+                wh, xh, bias ? bias : y, y, cout, k_pad, spix, hout, wout, y0, bias != nullptr ? 1 : 0);
         }
         return 0;
     }

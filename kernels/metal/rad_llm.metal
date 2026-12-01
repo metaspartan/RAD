@@ -1285,6 +1285,74 @@ kernel void mtl_rad_llm_post_res_rmsnorm_q8(
     device float* nr = norm_out + ulong(row) * ulong(p.n);
     threadgroup float sm[8];
 
+    if (p.write_q8 == 0 && (p.n & 3) == 0 && p.n <= 4096) {
+        int n4 = p.n >> 2;
+        device float4* cr4 = reinterpret_cast<device float4*>(cr);
+        device const float4* dr4 = reinterpret_cast<device const float4*>(dr);
+        device const float4* pw4 = reinterpret_cast<device const float4*>(post_w);
+        device const float4* nw4 = reinterpret_cast<device const float4*>(norm_w);
+        device float4* nr4 = reinterpret_cast<device float4*>(nr);
+        float4 d_reg[4];
+        float4 c_reg[4];
+        int k_it = 0;
+        float sq_c = 0.0f;
+        if (p.has_delta != 0) {
+            if (p.has_post != 0) {
+                float sq_d = 0.0f;
+                for (int i = int(tid); i < n4; i += 256, ++k_it) {
+                    float4 dv = dr4[i];
+                    d_reg[k_it] = dv;
+                    sq_d += dot(dv, dv);
+                }
+                sq_d = simd_sum(sq_d);
+                if (lane == 0u) sm[sg] = sq_d;
+                threadgroup_barrier(mem_flags::mem_threadgroup);
+                if (tid == 0u) {
+                    float tot = (sm[0] + sm[1]) + (sm[2] + sm[3]) + (sm[4] + sm[5]) + (sm[6] + sm[7]);
+                    sm[0] = rsqrt(tot / float(p.n) + p.eps);
+                }
+                threadgroup_barrier(mem_flags::mem_threadgroup);
+                float inv_d = sm[0];
+                float4 off4(p.offset);
+                k_it = 0;
+                for (int i = int(tid); i < n4; i += 256, ++k_it) {
+                    float4 c = fma(d_reg[k_it] * inv_d, pw4[i] + off4, cr4[i]);
+                    c_reg[k_it] = c;
+                    cr4[i] = c;
+                    sq_c += dot(c, c);
+                }
+            } else {
+                for (int i = int(tid); i < n4; i += 256, ++k_it) {
+                    float4 c = cr4[i] + dr4[i];
+                    c_reg[k_it] = c;
+                    cr4[i] = c;
+                    sq_c += dot(c, c);
+                }
+            }
+        } else {
+            for (int i = int(tid); i < n4; i += 256, ++k_it) {
+                float4 c = cr4[i];
+                c_reg[k_it] = c;
+                sq_c += dot(c, c);
+            }
+        }
+        sq_c = simd_sum(sq_c);
+        if (lane == 0u) sm[sg] = sq_c;
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (tid == 0u) {
+            float tot = (sm[0] + sm[1]) + (sm[2] + sm[3]) + (sm[4] + sm[5]) + (sm[6] + sm[7]);
+            sm[0] = rsqrt(tot / float(p.n) + p.eps);
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        float inv_c = sm[0];
+        float4 off4(p.offset);
+        k_it = 0;
+        for (int i = int(tid); i < n4; i += 256, ++k_it) {
+            nr4[i] = c_reg[k_it] * inv_c * (nw4[i] + off4);
+        }
+        return;
+    }
+
     if ((p.n & 31) == 0 && p.n <= 4096) {
         int nblk = p.n >> 5;
         float d_reg[16];
@@ -1695,19 +1763,20 @@ kernel void mtl_nax_qkv_q4_tp_b1(
         uint4 wv = reinterpret_cast<const device uint4*>(bp)[lane];
         half4 dw = reinterpret_cast<const device half4*>(bp + 512ul)[cy];
         const device q8_1_blk& xb = xq[b];
-        short4 qlo = short4(xb.q[cx]);
-        short4 qhi = short4(xb.q[4 + cx]);
-        int qsum8 = 8 * (int(qlo.x) + int(qlo.y) + int(qlo.z) + int(qlo.w) + int(qhi.x) + int(qhi.y) + int(qhi.z) + int(qhi.w));
+        half4 hqlo = half4(xb.q[cx]);
+        half4 hqhi = half4(xb.q[4 + cx]);
+        float qsum8 = 8.0f * (float(hqlo.x) + float(hqlo.y) + float(hqlo.z) + float(hqlo.w)
+                            + float(hqhi.x) + float(hqhi.y) + float(hqhi.z) + float(hqhi.w));
         float xd = xb.d;
         uint w[4] = {wv.x, wv.y, wv.z, wv.w};
         float d[4] = {float(dw.x) * xd, float(dw.y) * xd, float(dw.z) * xd, float(dw.w) * xd};
         #pragma unroll
         for (int q = 0; q < 4; ++q) {
-            short4 lo = short4(as_type<uchar4>(w[q] & 0x0f0f0f0fu));
-            short4 hi = short4(as_type<uchar4>((w[q] >> 4) & 0x0f0f0f0fu));
-            short4 prod = lo * qlo + hi * qhi;
-            int si = (int(prod.x) + int(prod.y) + int(prod.z) + int(prod.w)) - qsum8;
-            acc[q] = fma(d[q], float(si), acc[q]);
+            half4 lo = half4(as_type<uchar4>(w[q] & 0x0f0f0f0fu));
+            half4 hi = half4(as_type<uchar4>((w[q] >> 4) & 0x0f0f0f0fu));
+            half4 prod = fma(lo, hqlo, hi * hqhi);
+            float si = (float(prod.x) + float(prod.y) + float(prod.z) + float(prod.w)) - qsum8;
+            acc[q] = fma(d[q], si, acc[q]);
         }
     }
     #pragma unroll

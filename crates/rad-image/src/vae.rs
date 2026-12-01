@@ -4,7 +4,38 @@ use rad_core::ops;
 use rad_core::weights::{dev_alloc, dev_copy_to_host, upload_f32, WeightSource};
 use rad_hip::{DevBuf, HipStream};
 use std::path::Path;
+use std::sync::Mutex;
 use crate::config::VaeConfig;
+
+struct VaeScratch {
+    a: Option<DevBuf>,
+    b: Option<DevBuf>,
+    c: Option<DevBuf>,
+    d: Option<DevBuf>,
+    e: Option<DevBuf>,
+}
+
+impl VaeScratch {
+    fn new() -> Self {
+        Self { a: None, b: None, c: None, d: None, e: None }
+    }
+
+    fn ensure(slot: &mut Option<DevBuf>, bytes: usize) -> Result<*mut f32> {
+        let need = bytes.max(16);
+        let realloc = match slot {
+            Some(b) => b.len < need,
+            None => true,
+        };
+        if realloc {
+            *slot = Some(dev_alloc(need)?);
+        }
+        Ok(slot.as_ref().unwrap().ptr as *mut f32)
+    }
+
+    fn swap_ac(&mut self) {
+        std::mem::swap(&mut self.a, &mut self.c);
+    }
+}
 
 struct Conv2dW {
     w: DevBuf,
@@ -34,7 +65,7 @@ impl Conv2dW {
         })
     }
 
-    fn forward(&self, s: HipStream, x: &DevBuf, hin: usize, win: usize, stride: usize, pad: usize) -> Result<(DevBuf, usize, usize)> {
+    fn out_dims(&self, hin: usize, win: usize, stride: usize, pad: usize) -> (usize, usize) {
         let hout = if stride == 2 && pad == 0 {
             hin / 2
         } else {
@@ -45,14 +76,18 @@ impl Conv2dW {
         } else {
             (win + 2 * pad - self.kw) / stride + 1
         };
-        let out = dev_alloc(self.cout * hout * wout * 4)?;
+        (hout, wout)
+    }
+
+    fn forward_into(&self, s: HipStream, x: *const f32, out: *mut f32, hin: usize, win: usize, stride: usize, pad: usize) -> Result<(usize, usize)> {
+        let (hout, wout) = self.out_dims(hin, win, stride, pad);
         unsafe {
             let rc = ops_ext::rad_vae_conv2d(
                 s,
-                x.ptr as *const f32,
+                x,
                 self.w.ptr as *const f32,
                 self.b.ptr as *const f32,
-                out.ptr as *mut f32,
+                out,
                 self.cin as i32,
                 self.cout as i32,
                 hin as i32,
@@ -68,7 +103,7 @@ impl Conv2dW {
                 anyhow::bail!("rad_vae_conv2d failed rc={rc}");
             }
         }
-        Ok((out, hout, wout))
+        Ok((hout, wout))
     }
 }
 
@@ -85,15 +120,14 @@ impl GnW {
         })
     }
 
-    fn forward(&self, s: HipStream, x: &DevBuf, c: usize, h: usize, w: usize, groups: usize, do_silu: bool) -> Result<DevBuf> {
-        let out = dev_alloc(c * h * w * 4)?;
+    fn forward_into(&self, s: HipStream, x: *const f32, out: *mut f32, c: usize, h: usize, w: usize, groups: usize, do_silu: bool) -> Result<()> {
         unsafe {
             let rc = ops_ext::rad_vae_groupnorm_silu(
                 s,
-                x.ptr as *const f32,
+                x,
                 self.w.ptr as *const f32,
                 self.b.ptr as *const f32,
-                out.ptr as *mut f32,
+                out,
                 c as i32,
                 h as i32,
                 w as i32,
@@ -105,7 +139,7 @@ impl GnW {
                 anyhow::bail!("rad_vae_groupnorm_silu failed rc={rc}");
             }
         }
-        Ok(out)
+        Ok(())
     }
 }
 
@@ -133,27 +167,31 @@ impl Resnet2D {
         })
     }
 
-    fn forward(&self, s: HipStream, x: &DevBuf, c: usize, h: usize, w: usize, groups: usize, keep: &mut Vec<DevBuf>) -> Result<(DevBuf, usize)> {
-        let h1 = self.norm1.forward(s, x, c, h, w, groups, true)?;
-        let (h2, _, _) = self.conv1.forward(s, &h1, h, w, 1, 1)?;
-        let h3 = self.norm2.forward(s, &h2, self.conv1.cout, h, w, groups, true)?;
-        let (h4, _, _) = self.conv2.forward(s, &h3, h, w, 1, 1)?;
+    fn forward_scratch(&self, s: HipStream, sc: &mut VaeScratch, c: usize, h: usize, w: usize, groups: usize) -> Result<usize> {
+        let c1 = self.conv1.cout;
         let cout = self.conv2.cout;
-        if let Some(ref sc) = self.shortcut {
-            let (sx, _, _) = sc.forward(s, x, h, w, 1, 0)?;
+        let hw = h * w;
+        let max_b = c.max(c1).max(cout) * hw * 4;
+        let max_c = c1.max(cout) * hw * 4;
+        let p_b = VaeScratch::ensure(&mut sc.b, max_b)?;
+        let p_c = VaeScratch::ensure(&mut sc.c, max_c)?;
+        let p_a = sc.a.as_ref().unwrap().ptr as *const f32;
+        self.norm1.forward_into(s, p_a, p_b, c, h, w, groups, true)?;
+        self.conv1.forward_into(s, p_b, p_c, h, w, 1, 1)?;
+        self.norm2.forward_into(s, p_c, p_b, c1, h, w, groups, true)?;
+        self.conv2.forward_into(s, p_b, p_c, h, w, 1, 1)?;
+        if let Some(ref sh) = self.shortcut {
+            sh.forward_into(s, p_a, p_b, h, w, 1, 0)?;
             unsafe {
-                ops::rad_vec_add(s, sx.ptr as *const f32, h4.ptr as *const f32, h4.ptr as *mut f32, (cout * h * w) as i32);
+                ops::rad_vec_add(s, p_b, p_c, p_c, (cout * hw) as i32);
             }
-            keep.push(sx);
         } else {
             unsafe {
-                ops::rad_vec_add(s, x.ptr as *const f32, h4.ptr as *const f32, h4.ptr as *mut f32, (cout * h * w) as i32);
+                ops::rad_vec_add(s, p_a, p_c, p_c, (cout * hw) as i32);
             }
         }
-        keep.push(h1);
-        keep.push(h2);
-        keep.push(h3);
-        Ok((h4, cout))
+        std::mem::swap(&mut sc.a, &mut sc.c);
+        Ok(cout)
     }
 }
 
@@ -176,34 +214,27 @@ impl MidAttn {
         })
     }
 
-    fn forward(&self, s: HipStream, x: &DevBuf, c: usize, h: usize, w: usize, groups: usize, keep: &mut Vec<DevBuf>) -> Result<DevBuf> {
+    fn forward_scratch(&self, s: HipStream, sc: &mut VaeScratch, c: usize, h: usize, w: usize, groups: usize) -> Result<()> {
         let hw = h * w;
-        let nx = self.gn.forward(s, x, c, h, w, groups, false)?;
-        let (qd, _, _) = self.to_q.forward(s, &nx, h, w, 1, 0)?;
-        let (kd, _, _) = self.to_k.forward(s, &nx, h, w, 1, 0)?;
-        let (vd, _, _) = self.to_v.forward(s, &nx, h, w, 1, 0)?;
-        let out_chw = dev_alloc(c * hw * 4)?;
+        let bytes = c * hw * 4;
+        let p_b = VaeScratch::ensure(&mut sc.b, bytes)?;
+        let p_c = VaeScratch::ensure(&mut sc.c, bytes)?;
+        let p_d = VaeScratch::ensure(&mut sc.d, bytes)?;
+        let p_e = VaeScratch::ensure(&mut sc.e, bytes)?;
+        let p_a = sc.a.as_ref().unwrap().ptr as *const f32;
+        self.gn.forward_into(s, p_a, p_b, c, h, w, groups, false)?;
+        self.to_q.forward_into(s, p_b, p_c, h, w, 1, 0)?;
+        self.to_k.forward_into(s, p_b, p_d, h, w, 1, 0)?;
+        self.to_v.forward_into(s, p_b, p_e, h, w, 1, 0)?;
         unsafe {
-            ops_ext::rad_vae_mid_attn(
-                s,
-                qd.ptr as *const f32,
-                kd.ptr as *const f32,
-                vd.ptr as *const f32,
-                out_chw.ptr as *mut f32,
-                c as i32,
-                hw as i32,
-            );
+            ops_ext::rad_vae_mid_attn(s, p_c, p_d, p_e, p_b, c as i32, hw as i32);
         }
-        let (proj, _, _) = self.to_out.forward(s, &out_chw, h, w, 1, 0)?;
+        self.to_out.forward_into(s, p_b, p_c, h, w, 1, 0)?;
         unsafe {
-            ops::rad_vec_add(s, x.ptr as *const f32, proj.ptr as *const f32, proj.ptr as *mut f32, (c * hw) as i32);
+            ops::rad_vec_add(s, p_a, p_c, p_c, (c * hw) as i32);
         }
-        keep.push(nx);
-        keep.push(qd);
-        keep.push(kd);
-        keep.push(vd);
-        keep.push(out_chw);
-        Ok(proj)
+        std::mem::swap(&mut sc.a, &mut sc.c);
+        Ok(())
     }
 }
 
@@ -238,6 +269,7 @@ pub struct Flux2Vae {
     enc_norm_out: Option<GnW>,
     enc_conv_out: Option<Conv2dW>,
     stream: HipStream,
+    scratch: Mutex<VaeScratch>,
 }
 
 impl Flux2Vae {
@@ -330,6 +362,7 @@ impl Flux2Vae {
             enc_norm_out: if has_enc { Some(GnW::load(&src, "encoder.conv_norm_out")?) } else { None },
             enc_conv_out: if has_enc { Some(Conv2dW::load(&src, "encoder.conv_out")?) } else { None },
             stream,
+            scratch: Mutex::new(VaeScratch::new()),
         })
     }
 
@@ -339,76 +372,68 @@ impl Flux2Vae {
         let groups = self.cfg.norm_num_groups;
         let mut h = lat_h * 2;
         let mut w = lat_w * 2;
-        let z_unpatch = dev_alloc(c_lat * h * w * 4)?;
+        let mut sc = self.scratch.lock().map_err(|_| anyhow::anyhow!("vae scratch lock poisoned"))?;
+        let p_b = VaeScratch::ensure(&mut sc.b, c_lat * h * w * 4)?;
         unsafe {
             ops_ext::rad_vae_bn_unpatchify(
                 s,
                 d_latents_seq.ptr as *const f32,
                 self.bn_mean.ptr as *const f32,
                 self.bn_var.ptr as *const f32,
-                z_unpatch.ptr as *mut f32,
+                p_b,
                 c_lat as i32,
                 lat_h as i32,
                 lat_w as i32,
                 self.cfg.batch_norm_eps,
             );
         }
-        let mut keep: Vec<DevBuf> = Vec::with_capacity(64);
-        let z_post = if let Some(ref pqc) = self.post_quant_conv {
-            let r = pqc.forward(s, &z_unpatch, h, w, 1, 0)?.0;
-            keep.push(z_unpatch);
-            r
+        let z_in = if let Some(ref pqc) = self.post_quant_conv {
+            let p_c = VaeScratch::ensure(&mut sc.c, pqc.cout * h * w * 4)?;
+            pqc.forward_into(s, p_b, p_c, h, w, 1, 0)?;
+            p_c as *const f32
         } else {
-            z_unpatch
+            p_b as *const f32
         };
-        let (mut cur, _, _) = self.dec_conv_in.forward(s, &z_post, h, w, 1, 1)?;
-        keep.push(z_post);
         let mut c = self.dec_conv_in.cout;
-        let (ncur, nc) = self.dec_mid_res0.forward(s, &cur, c, h, w, groups, &mut keep)?;
-        keep.push(cur);
-        cur = ncur;
-        c = nc;
-        let ncur = self.dec_mid_attn.forward(s, &cur, c, h, w, groups, &mut keep)?;
-        keep.push(cur);
-        cur = ncur;
-        let (ncur, nc) = self.dec_mid_res1.forward(s, &cur, c, h, w, groups, &mut keep)?;
-        keep.push(cur);
-        cur = ncur;
-        c = nc;
+        let p_a = VaeScratch::ensure(&mut sc.a, c * h * w * 4)?;
+        self.dec_conv_in.forward_into(s, z_in, p_a, h, w, 1, 1)?;
+        c = self.dec_mid_res0.forward_scratch(s, &mut sc, c, h, w, groups)?;
+        self.dec_mid_attn.forward_scratch(s, &mut sc, c, h, w, groups)?;
+        c = self.dec_mid_res1.forward_scratch(s, &mut sc, c, h, w, groups)?;
 
         for up in &self.dec_ups {
             for res in &up.resnets {
-                let (ncur, nc) = res.forward(s, &cur, c, h, w, groups, &mut keep)?;
-                keep.push(cur);
-                cur = ncur;
-                c = nc;
+                c = res.forward_scratch(s, &mut sc, c, h, w, groups)?;
             }
             if let Some(ref conv) = up.upsample {
-                let up_buf = dev_alloc(c * (h * 2) * (w * 2) * 4)?;
+                let nh = h * 2;
+                let nw = w * 2;
+                let p_up = VaeScratch::ensure(&mut sc.b, c * nh * nw * 4)?;
+                let p_cur = sc.a.as_ref().unwrap().ptr as *const f32;
                 unsafe {
-                    ops_ext::rad_vae_upsample2x(s, cur.ptr as *const f32, up_buf.ptr as *mut f32, c as i32, h as i32, w as i32);
+                    ops_ext::rad_vae_upsample2x(s, p_cur, p_up, c as i32, h as i32, w as i32);
                 }
-                h *= 2;
-                w *= 2;
-                let (next_cur, _, _) = conv.forward(s, &up_buf, h, w, 1, 1)?;
-                keep.push(cur);
-                keep.push(up_buf);
-                cur = next_cur;
+                h = nh;
+                w = nw;
+                let p_next = VaeScratch::ensure(&mut sc.c, conv.cout * h * w * 4)?;
+                conv.forward_into(s, p_up, p_next, h, w, 1, 1)?;
+                sc.swap_ac();
                 c = conv.cout;
             }
         }
 
-        let norm_out = self.dec_norm_out.forward(s, &cur, c, h, w, groups, true)?;
-        let (rgb_dev, out_h, out_w) = self.dec_conv_out.forward(s, &norm_out, h, w, 1, 1)?;
+        let p_norm = VaeScratch::ensure(&mut sc.b, c * h * w * 4)?;
+        let p_cur = sc.a.as_ref().unwrap().ptr as *const f32;
+        self.dec_norm_out.forward_into(s, p_cur, p_norm, c, h, w, groups, true)?;
+        let (out_h, out_w) = self.dec_conv_out.out_dims(h, w, 1, 1);
+        let p_rgb = VaeScratch::ensure(&mut sc.c, self.dec_conv_out.cout * out_h * out_w * 4)?;
+        self.dec_conv_out.forward_into(s, p_norm, p_rgb, h, w, 1, 1)?;
         unsafe { rad_hip::hipStreamSynchronize(s) };
-        drop(norm_out);
-        drop(cur);
-        keep.clear();
 
         let hw = out_h * out_w;
         let mut host = vec![0.0f32; 3 * hw];
         let raw = unsafe { std::slice::from_raw_parts_mut(host.as_mut_ptr() as *mut u8, host.len() * 4) };
-        dev_copy_to_host(&rgb_dev, raw)?;
+        dev_copy_to_host(sc.c.as_ref().unwrap(), raw)?;
         Ok((host, out_h, out_w))
     }
 
@@ -513,11 +538,12 @@ impl Flux2Vae {
 
         let hw = out_h * out_w;
         let mut rgb = vec![0u8; hw * 3];
-        for i in 0..hw {
-            for ch in 0..3 {
-                let v = (host[ch * hw + i] * 0.5 + 0.5).clamp(0.0, 1.0);
-                rgb[i * 3 + ch] = (v * 255.0 + 0.5) as u8;
-            }
+        let (r_p, rest) = host.split_at(hw);
+        let (g_p, b_p) = rest.split_at(hw);
+        for (dst, ((&r, &g), &b)) in rgb.chunks_exact_mut(3).zip(r_p.iter().zip(g_p.iter()).zip(b_p.iter())) {
+            dst[0] = ((r * 0.5 + 0.5).clamp(0.0, 1.0) * 255.0 + 0.5) as u8;
+            dst[1] = ((g * 0.5 + 0.5).clamp(0.0, 1.0) * 255.0 + 0.5) as u8;
+            dst[2] = ((b * 0.5 + 0.5).clamp(0.0, 1.0) * 255.0 + 0.5) as u8;
         }
         Ok((rgb, out_w, out_h))
     }
@@ -534,47 +560,42 @@ impl Flux2Vae {
             }
         }
         let x_dev = upload_f32(&chw)?;
-        let mut keep: Vec<DevBuf> = Vec::with_capacity(64);
-        let (mut cur, mut h, mut w) = enc_in.forward(s, &x_dev, height, width, 1, 1)?;
-        keep.push(x_dev);
+        let mut sc = self.scratch.lock().map_err(|_| anyhow::anyhow!("vae scratch lock poisoned"))?;
+        let (mut h, mut w) = enc_in.out_dims(height, width, 1, 1);
         let mut c = enc_in.cout;
+        let p_a = VaeScratch::ensure(&mut sc.a, c * h * w * 4)?;
+        enc_in.forward_into(s, x_dev.ptr as *const f32, p_a, height, width, 1, 1)?;
         for dn in &self.enc_downs {
             for res in &dn.resnets {
-                let (ncur, nc) = res.forward(s, &cur, c, h, w, groups, &mut keep)?;
-                keep.push(cur);
-                cur = ncur;
-                c = nc;
+                c = res.forward_scratch(s, &mut sc, c, h, w, groups)?;
             }
             if let Some(ref conv) = dn.downsample {
-                let (next_cur, nh, nw) = conv.forward(s, &cur, h, w, 2, 0)?;
-                keep.push(cur);
-                cur = next_cur;
+                let (nh, nw) = conv.out_dims(h, w, 2, 0);
+                let p_next = VaeScratch::ensure(&mut sc.c, conv.cout * nh * nw * 4)?;
+                let p_cur = sc.a.as_ref().unwrap().ptr as *const f32;
+                conv.forward_into(s, p_cur, p_next, h, w, 2, 0)?;
+                sc.swap_ac();
                 h = nh;
                 w = nw;
                 c = conv.cout;
             }
         }
-        let (ncur, nc) = self.enc_mid_res0.as_ref().unwrap().forward(s, &cur, c, h, w, groups, &mut keep)?;
-        keep.push(cur);
-        cur = ncur;
-        c = nc;
-        let ncur = self.enc_mid_attn.as_ref().unwrap().forward(s, &cur, c, h, w, groups, &mut keep)?;
-        keep.push(cur);
-        cur = ncur;
-        let (ncur, nc) = self.enc_mid_res1.as_ref().unwrap().forward(s, &cur, c, h, w, groups, &mut keep)?;
-        keep.push(cur);
-        cur = ncur;
-        c = nc;
-        let enc_norm = self.enc_norm_out.as_ref().unwrap().forward(s, &cur, c, h, w, groups, true)?;
-        let (moments, mh, mw) = self.enc_conv_out.as_ref().unwrap().forward(s, &enc_norm, h, w, 1, 1)?;
-        keep.push(cur);
-        keep.push(enc_norm);
-        let q_out = if let Some(ref qc) = self.quant_conv {
-            let r = qc.forward(s, &moments, mh, mw, 1, 0)?.0;
-            keep.push(moments);
-            r
+        c = self.enc_mid_res0.as_ref().unwrap().forward_scratch(s, &mut sc, c, h, w, groups)?;
+        self.enc_mid_attn.as_ref().unwrap().forward_scratch(s, &mut sc, c, h, w, groups)?;
+        c = self.enc_mid_res1.as_ref().unwrap().forward_scratch(s, &mut sc, c, h, w, groups)?;
+        let p_norm = VaeScratch::ensure(&mut sc.b, c * h * w * 4)?;
+        let p_cur = sc.a.as_ref().unwrap().ptr as *const f32;
+        self.enc_norm_out.as_ref().unwrap().forward_into(s, p_cur, p_norm, c, h, w, groups, true)?;
+        let enc_out = self.enc_conv_out.as_ref().unwrap();
+        let (mh, mw) = enc_out.out_dims(h, w, 1, 1);
+        let p_mom = VaeScratch::ensure(&mut sc.c, enc_out.cout * mh * mw * 4)?;
+        enc_out.forward_into(s, p_norm, p_mom, h, w, 1, 1)?;
+        let q_ptr = if let Some(ref qc) = self.quant_conv {
+            let p_q = VaeScratch::ensure(&mut sc.b, qc.cout * mh * mw * 4)?;
+            qc.forward_into(s, p_mom, p_q, mh, mw, 1, 0)?;
+            p_q as *const f32
         } else {
-            moments
+            p_mom as *const f32
         };
         let lat_h = mh / 2;
         let lat_w = mw / 2;
@@ -583,7 +604,7 @@ impl Flux2Vae {
         unsafe {
             ops_ext::rad_vae_patchify_bn(
                 s,
-                q_out.ptr as *const f32,
+                q_ptr,
                 self.bn_mean.ptr as *const f32,
                 self.bn_var.ptr as *const f32,
                 out_seq.ptr as *mut f32,
@@ -594,8 +615,7 @@ impl Flux2Vae {
             );
             rad_hip::hipStreamSynchronize(s);
         }
-        drop(q_out);
-        keep.clear();
+        drop(x_dev);
         Ok((out_seq, lat_h, lat_w))
     }
 

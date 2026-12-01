@@ -339,7 +339,7 @@ int rad_llm_gemm_q2_0(hipStream_t s, const uint8_t* w, const float* x, float* y,
     }
     const void* bufs[3] = {w, x, y};
     RadLlmLowBitParams p{n, k, b};
-    rad_mtl_dispatch(s, "mtl_rad_llm_gemm_q2_0", cdiv(n, 4), (uint32_t)b, 1, 128, 1, 1, bufs, 3, &p, sizeof(p));
+    rad_mtl_dispatch(s, "mtl_rad_llm_gemm_q2_0", cdiv(n, 8), (uint32_t)b, 1, 128, 1, 1, bufs, 3, &p, sizeof(p));
     return 0;
 }
 
@@ -358,8 +358,8 @@ static size_t g_gemv_split_part_cap = 0;
 
 int rad_mtl_nax_gemv_q4_tp_b1(hipStream_t s, const uint8_t* w, const void* xq, float* y, int n, int k) {
     int nblk = k >> 5;
-    if ((n & 3) == 0 && n <= 2560 && nblk >= 64) {
-        int n_splits = (nblk >= 192) ? 4 : 2;
+    if ((n & 3) == 0 && n <= 2560 && nblk >= 192) {
+        int n_splits = 4;
         size_t need = (size_t)n_splits * (size_t)n * 4u;
         void* part = grow_vae_buf(g_gemv_split_part, g_gemv_split_part_cap, need);
         RadNaxGemvSplitParamsExt sp{n, k, n_splits};
@@ -371,6 +371,10 @@ int rad_mtl_nax_gemv_q4_tp_b1(hipStream_t s, const uint8_t* w, const void* xq, f
     }
     const void* bufs[3] = {w, xq, y};
     GemmParamsExt gp{n, k, 1, 1.0f};
+    if (n <= 2560 && nblk >= 64) {
+        rad_mtl_dispatch(s, "mtl_nax_gemv_q4_0_tp_b1_8sg", cdiv(n, 32), 1, 1, 256, 1, 1, bufs, 3, &gp, sizeof(gp));
+        return 0;
+    }
     rad_mtl_dispatch(s, "mtl_nax_gemv_q4_0_tp_b1", cdiv(n, 32), 1, 1, 128, 1, 1, bufs, 3, &gp, sizeof(gp));
     return 0;
 }
@@ -432,14 +436,14 @@ int rad_llm_qkv_b1(hipStream_t s, const uint8_t* wq, const uint8_t* wk, const ui
 int rad_llm_gu_act_q2_0_b1(hipStream_t s, const uint8_t* w_gate, const uint8_t* w_up, const float* x, float* out, int n_ff, int k_dim, int act_kind) {
     const void* bufs[4] = {w_gate, w_up, x, out};
     RadLlmGuActParamsExt p{n_ff, k_dim, act_kind};
-    rad_mtl_dispatch(s, "mtl_rad_llm_gu_act_q2_0_b1", cdiv(n_ff, 4), 1, 1, 128, 1, 1, bufs, 4, &p, sizeof(p));
+    rad_mtl_dispatch(s, "mtl_rad_llm_gu_act_q2_0_b1", cdiv(n_ff, 8), 1, 1, 128, 1, 1, bufs, 4, &p, sizeof(p));
     return 0;
 }
 
 int rad_llm_qkv_q2_0_b1(hipStream_t s, const uint8_t* wq, const uint8_t* wk, const uint8_t* wv, const float* x, float* q_out, float* k_out, float* v_out, int n_q, int n_kv, int k_dim) {
     const void* bufs[7] = {wq, wk, wv, x, q_out, k_out, v_out};
     RadLlmQkvB1ParamsExt p{n_q, n_kv, k_dim};
-    uint32_t total_tiles = cdiv(n_q, 4) + 2u * cdiv(n_kv, 4);
+    uint32_t total_tiles = cdiv(n_q, 8) + 2u * cdiv(n_kv, 8);
     rad_mtl_dispatch(s, "mtl_rad_llm_qkv_q2_0_b1", total_tiles, 1, 1, 128, 1, 1, bufs, 7, &p, sizeof(p));
     return 0;
 }
@@ -463,7 +467,7 @@ int rad_llm_qk_norm_rope_kv(
 
 int rad_llm_gqa_decode(hipStream_t s, const float* q, const uint16_t* kc, const uint16_t* vc, float* out, int seq_len, int n_head, int n_head_kv, int dh, int max_ctx, int swa_window, float softcap) {
     int eff_len = (swa_window > 0 && seq_len > swa_window) ? swa_window : seq_len;
-    if (dh == 128 && eff_len >= 64) {
+    if (dh == 128 && eff_len >= 192) {
         int n_splits = (eff_len >= 512) ? 16 : ((eff_len >= 192) ? 8 : 4);
         size_t need = (size_t)n_head * (size_t)n_splits * 132u * 4u;
         void* part = grow_vae_buf(g_gqa_split_part, g_gqa_split_part_cap, need);
@@ -791,7 +795,7 @@ int rad_vae_conv2d(hipStream_t s, const float* x, const float* weight, const flo
                 uint32_t gx = cdiv(cout, 128);
                 uint32_t gy = cdiv(spix, 128);
                 uint32_t tot_tiles = gx * gy;
-                const char* gk = ((k_pad & 127) == 0 && k_pad >= 1024) ? "mtl_nax_gemm_i8_128x128_8sg_k128_vae_chw" : "mtl_nax_gemm_i8_128x128_8sg_vae_chw";
+                const char* gk = ((k_pad & 127) == 0 && k_pad >= 1024) ? "mtl_nax_gemm_i8_128x128_8sg_k128_vae_chw_coal" : "mtl_nax_gemm_i8_128x128_8sg_vae_chw_coal";
                 rad_mtl_dispatch(s, gk, 16, cdiv((int)tot_tiles, 16), 1, 256, 1, 1, gbufs, 6, &gp, sizeof(gp));
             } else {
                 uint32_t gx = cdiv(cout, 64);

@@ -376,10 +376,10 @@ kernel void mtl_nax_flux_bidir_attn_sage2(
                 float p2v = exp2(sc2 - m_new);
                 float p3v = exp2(sc3 - m_new);
                 float lsum = simd_sum((p0v + p1v) + (p2v + p3v));
-                sm_pi8[ro + c0] = int8_t(rint(p0v * 127.0f));
-                sm_pi8[ro + c1] = int8_t(rint(p1v * 127.0f));
-                sm_pi8[ro + c2] = int8_t(rint(p2v * 127.0f));
-                sm_pi8[ro + c3] = int8_t(rint(p3v * 127.0f));
+                sm_pi8[ro + c0] = int8_t(fma(p0v, 127.0f, 0.5f));
+                sm_pi8[ro + c1] = int8_t(fma(p1v, 127.0f, 0.5f));
+                sm_pi8[ro + c2] = int8_t(fma(p2v, 127.0f, 0.5f));
+                sm_pi8[ro + c3] = int8_t(fma(p3v, 127.0f, 0.5f));
                 if (lane == 0u) {
                     sm_eo[row] = eo;
                     sm_m[row] = m_new;
@@ -405,10 +405,10 @@ kernel void mtl_nax_flux_bidir_attn_sage2(
                 float p2v = (c2 < klim && m_new > -1e29f) ? exp2(sc2 - m_new) : 0.0f;
                 float p3v = (c3 < klim && m_new > -1e29f) ? exp2(sc3 - m_new) : 0.0f;
                 float lsum = simd_sum((p0v + p1v) + (p2v + p3v));
-                sm_pi8[ro + c0] = int8_t(rint(p0v * 127.0f));
-                sm_pi8[ro + c1] = int8_t(rint(p1v * 127.0f));
-                sm_pi8[ro + c2] = int8_t(rint(p2v * 127.0f));
-                sm_pi8[ro + c3] = int8_t(rint(p3v * 127.0f));
+                sm_pi8[ro + c0] = int8_t(fma(p0v, 127.0f, 0.5f));
+                sm_pi8[ro + c1] = int8_t(fma(p1v, 127.0f, 0.5f));
+                sm_pi8[ro + c2] = int8_t(fma(p2v, 127.0f, 0.5f));
+                sm_pi8[ro + c3] = int8_t(fma(p3v, 127.0f, 0.5f));
                 if (lane == 0u) {
                     sm_eo[row] = eo;
                     sm_m[row] = m_new;

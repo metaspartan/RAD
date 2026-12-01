@@ -98,15 +98,16 @@ kernel void mtl_rad_llm_gemm_q1_0(
     if (lane == 0u) Y[ulong(bt) * ulong(p.n) + ulong(row)] = acc;
 }
 
-inline float mtl_q2_sub_dot(const device ushort* bp, int sub, float4 x0, float4 x1, float4 x2, float4 x3, float xsum) {
+inline float mtl_q2_sub_dot_h(const device ushort* bp, int sub, half4 x0, half4 x1, half4 x2, half4 x3, float xsum) {
     float d = float(as_type<half>(bp[0]));
     uint w0 = uint(bp[1 + sub * 2]);
     uint w1 = uint(bp[2 + sub * 2]);
-    float4 q0 = float4(w0 & 3u, (w0 >> 2) & 3u, (w0 >> 4) & 3u, (w0 >> 6) & 3u);
-    float4 q1 = float4((w0 >> 8) & 3u, (w0 >> 10) & 3u, (w0 >> 12) & 3u, (w0 >> 14) & 3u);
-    float4 q2 = float4(w1 & 3u, (w1 >> 2) & 3u, (w1 >> 4) & 3u, (w1 >> 6) & 3u);
-    float4 q3 = float4((w1 >> 8) & 3u, (w1 >> 10) & 3u, (w1 >> 12) & 3u, (w1 >> 14) & 3u);
-    return ((dot(x0, q0) + dot(x1, q1)) + (dot(x2, q2) + dot(x3, q3)) - xsum) * d;
+    half4 q0 = half4(w0 & 3u, (w0 >> 2) & 3u, (w0 >> 4) & 3u, (w0 >> 6) & 3u);
+    half4 q1 = half4((w0 >> 8) & 3u, (w0 >> 10) & 3u, (w0 >> 12) & 3u, (w0 >> 14) & 3u);
+    half4 q2 = half4(w1 & 3u, (w1 >> 2) & 3u, (w1 >> 4) & 3u, (w1 >> 6) & 3u);
+    half4 q3 = half4((w1 >> 8) & 3u, (w1 >> 10) & 3u, (w1 >> 12) & 3u, (w1 >> 14) & 3u);
+    half4 s = fma(x0, q0, fma(x1, q1, fma(x2, q2, x3 * q3)));
+    return ((float(s.x) + float(s.y)) + (float(s.z) + float(s.w)) - xsum) * d;
 }
 
 kernel void mtl_rad_llm_gemm_q2_0(
@@ -119,25 +120,39 @@ kernel void mtl_rad_llm_gemm_q2_0(
     uint lane [[thread_index_in_simdgroup]],
     uint sg [[simdgroup_index_in_threadgroup]])
 {
-    int row = int(tgid.x) * 4 + int(sg);
     int bt = int(tgid.y);
-    if (row >= p.n || bt >= p.B) return;
+    int row0 = int(tgid.x) * 8 + int(sg) * 2;
+    if (row0 >= p.n || bt >= p.B) return;
+    int row1 = row0 + 1;
+    bool has1 = (row1 < p.n);
     int nblk = p.k >> 6;
-    const device uchar* wrow = W + ulong(row) * ulong(nblk) * 18ul;
+    ulong rbytes = ulong(nblk) * 18ul;
+    const device uchar* wr0 = W + ulong(row0) * rbytes;
+    const device uchar* wr1 = W + ulong(has1 ? row1 : row0) * rbytes;
     const device float4* x4 = reinterpret_cast<const device float4*>(X + ulong(bt) * ulong(p.k));
     int sub = int(lane & 3u);
     int bi0 = int(lane >> 2u);
-    float acc = 0.0f;
+    float acc0 = 0.0f;
+    float acc1 = 0.0f;
     for (int bi = bi0; bi < nblk; bi += 8) {
-        const device ushort* bp = reinterpret_cast<const device ushort*>(wrow + ulong(bi) * 18ul);
         const device float4* xb = x4 + ulong(bi) * 16ul + ulong(sub) * 4ul;
-        float4 x0 = xb[0], x1 = xb[1], x2 = xb[2], x3 = xb[3];
-        float4 xs = (x0 + x1) + (x2 + x3);
-        float xsum = (xs.x + xs.y) + (xs.z + xs.w);
-        acc += mtl_q2_sub_dot(bp, sub, x0, x1, x2, x3, xsum);
+        half4 x0 = half4(xb[0]), x1 = half4(xb[1]), x2 = half4(xb[2]), x3 = half4(xb[3]);
+        half4 xs = (x0 + x1) + (x2 + x3);
+        float xsum = (float(xs.x) + float(xs.y)) + (float(xs.z) + float(xs.w));
+        const device ushort* bp0 = reinterpret_cast<const device ushort*>(wr0 + ulong(bi) * 18ul);
+        acc0 += mtl_q2_sub_dot_h(bp0, sub, x0, x1, x2, x3, xsum);
+        if (has1) {
+            const device ushort* bp1 = reinterpret_cast<const device ushort*>(wr1 + ulong(bi) * 18ul);
+            acc1 += mtl_q2_sub_dot_h(bp1, sub, x0, x1, x2, x3, xsum);
+        }
     }
-    acc = simd_sum(acc);
-    if (lane == 0u) Y[ulong(bt) * ulong(p.n) + ulong(row)] = acc;
+    acc0 = simd_sum(acc0);
+    acc1 = simd_sum(acc1);
+    if (lane == 0u) {
+        ulong yb = ulong(bt) * ulong(p.n);
+        Y[yb + ulong(row0)] = acc0;
+        if (has1) Y[yb + ulong(row1)] = acc1;
+    }
 }
 
 kernel void mtl_rad_llm_gu_act_q2_0_b1(
@@ -147,37 +162,52 @@ kernel void mtl_rad_llm_gu_act_q2_0_b1(
     device float* out [[buffer(3)]],
     constant RadLlmQ2GuParams& p [[buffer(4)]],
     uint tgid [[threadgroup_position_in_grid]],
+    uint tid [[thread_index_in_threadgroup]],
     uint lane [[thread_index_in_simdgroup]],
     uint sg [[simdgroup_index_in_threadgroup]])
 {
-    int row = int(tgid) * 4 + int(sg);
-    if (row >= p.n_ff) return;
+    int row0 = int(tgid) * 8 + int(sg) * 2;
+    if (row0 >= p.n_ff) return;
+    int row1 = row0 + 1;
+    bool has1 = (row1 < p.n_ff);
     int nblk = p.k_dim >> 6;
     ulong rbytes = ulong(nblk) * 18ul;
-    const device uchar* wgr = Wg + ulong(row) * rbytes;
-    const device uchar* wur = Wu + ulong(row) * rbytes;
+    const device uchar* wgr0 = Wg + ulong(row0) * rbytes;
+    const device uchar* wur0 = Wu + ulong(row0) * rbytes;
+    const device uchar* wgr1 = Wg + ulong(has1 ? row1 : row0) * rbytes;
+    const device uchar* wur1 = Wu + ulong(has1 ? row1 : row0) * rbytes;
     const device float4* x4 = reinterpret_cast<const device float4*>(X);
     int sub = int(lane & 3u);
     int bi0 = int(lane >> 2u);
-    float ag = 0.0f;
-    float au = 0.0f;
+    float ag0 = 0.0f, au0 = 0.0f;
+    float ag1 = 0.0f, au1 = 0.0f;
     for (int bi = bi0; bi < nblk; bi += 8) {
         const device float4* xb = x4 + ulong(bi) * 16ul + ulong(sub) * 4ul;
-        float4 x0 = xb[0], x1 = xb[1], x2 = xb[2], x3 = xb[3];
-        float4 xs = (x0 + x1) + (x2 + x3);
-        float xsum = (xs.x + xs.y) + (xs.z + xs.w);
-        const device ushort* bg = reinterpret_cast<const device ushort*>(wgr + ulong(bi) * 18ul);
-        const device ushort* bu = reinterpret_cast<const device ushort*>(wur + ulong(bi) * 18ul);
-        ag += mtl_q2_sub_dot(bg, sub, x0, x1, x2, x3, xsum);
-        au += mtl_q2_sub_dot(bu, sub, x0, x1, x2, x3, xsum);
+        half4 x0 = half4(xb[0]), x1 = half4(xb[1]), x2 = half4(xb[2]), x3 = half4(xb[3]);
+        half4 xs = (x0 + x1) + (x2 + x3);
+        float xsum = (float(xs.x) + float(xs.y)) + (float(xs.z) + float(xs.w));
+        ag0 += mtl_q2_sub_dot_h(reinterpret_cast<const device ushort*>(wgr0 + ulong(bi) * 18ul), sub, x0, x1, x2, x3, xsum);
+        au0 += mtl_q2_sub_dot_h(reinterpret_cast<const device ushort*>(wur0 + ulong(bi) * 18ul), sub, x0, x1, x2, x3, xsum);
+        if (has1) {
+            ag1 += mtl_q2_sub_dot_h(reinterpret_cast<const device ushort*>(wgr1 + ulong(bi) * 18ul), sub, x0, x1, x2, x3, xsum);
+            au1 += mtl_q2_sub_dot_h(reinterpret_cast<const device ushort*>(wur1 + ulong(bi) * 18ul), sub, x0, x1, x2, x3, xsum);
+        }
     }
-    ag = simd_sum(ag);
-    au = simd_sum(au);
+    ag0 = simd_sum(ag0);
+    au0 = simd_sum(au0);
+    ag1 = simd_sum(ag1);
+    au1 = simd_sum(au1);
     if (lane == 0u) {
-        float act = (p.act_kind == 1)
-            ? (0.5f * ag * (1.0f + tanh(0.7978845608f * (ag + 0.044715f * ag * ag * ag))))
-            : (ag / (1.0f + exp(-ag)));
-        out[row] = act * au;
+        float act0 = (p.act_kind == 1)
+            ? (0.5f * ag0 * (1.0f + tanh(0.7978845608f * (ag0 + 0.044715f * ag0 * ag0 * ag0))))
+            : (ag0 / (1.0f + exp(-ag0)));
+        out[row0] = act0 * au0;
+        if (has1) {
+            float act1 = (p.act_kind == 1)
+                ? (0.5f * ag1 * (1.0f + tanh(0.7978845608f * (ag1 + 0.044715f * ag1 * ag1 * ag1))))
+                : (ag1 / (1.0f + exp(-ag1)));
+            out[row1] = act1 * au1;
+        }
     }
 }
 
@@ -191,11 +221,12 @@ kernel void mtl_rad_llm_qkv_q2_0_b1(
     device float* V_out [[buffer(6)]],
     constant RadLlmQ2QkvParams& p [[buffer(7)]],
     uint tgid [[threadgroup_position_in_grid]],
+    uint tid [[thread_index_in_threadgroup]],
     uint lane [[thread_index_in_simdgroup]],
     uint sg [[simdgroup_index_in_threadgroup]])
 {
-    int nt_q = (p.n_q + 3) >> 2;
-    int nt_kv = (p.n_kv + 3) >> 2;
+    int nt_q = (p.n_q + 7) >> 3;
+    int nt_kv = (p.n_kv + 7) >> 3;
     int gid = int(tgid);
     const device uchar* W;
     device float* Y;
@@ -208,24 +239,37 @@ kernel void mtl_rad_llm_qkv_q2_0_b1(
     } else {
         W = Wv; Y = V_out; n_out = p.n_kv; tile = gid - nt_q - nt_kv;
     }
-    int row = tile * 4 + int(sg);
-    if (row >= n_out) return;
+    int row0 = tile * 8 + int(sg) * 2;
+    if (row0 >= n_out) return;
+    int row1 = row0 + 1;
+    bool has1 = (row1 < n_out);
     int nblk = p.k_dim >> 6;
-    const device uchar* wrow = W + ulong(row) * ulong(nblk) * 18ul;
+    ulong rbytes = ulong(nblk) * 18ul;
+    const device uchar* wr0 = W + ulong(row0) * rbytes;
+    const device uchar* wr1 = W + ulong(has1 ? row1 : row0) * rbytes;
     const device float4* x4 = reinterpret_cast<const device float4*>(X);
     int sub = int(lane & 3u);
     int bi0 = int(lane >> 2u);
-    float acc = 0.0f;
+    float acc0 = 0.0f;
+    float acc1 = 0.0f;
     for (int bi = bi0; bi < nblk; bi += 8) {
-        const device ushort* bp = reinterpret_cast<const device ushort*>(wrow + ulong(bi) * 18ul);
         const device float4* xb = x4 + ulong(bi) * 16ul + ulong(sub) * 4ul;
-        float4 x0 = xb[0], x1 = xb[1], x2 = xb[2], x3 = xb[3];
-        float4 xs = (x0 + x1) + (x2 + x3);
-        float xsum = (xs.x + xs.y) + (xs.z + xs.w);
-        acc += mtl_q2_sub_dot(bp, sub, x0, x1, x2, x3, xsum);
+        half4 x0 = half4(xb[0]), x1 = half4(xb[1]), x2 = half4(xb[2]), x3 = half4(xb[3]);
+        half4 xs = (x0 + x1) + (x2 + x3);
+        float xsum = (float(xs.x) + float(xs.y)) + (float(xs.z) + float(xs.w));
+        const device ushort* bp0 = reinterpret_cast<const device ushort*>(wr0 + ulong(bi) * 18ul);
+        acc0 += mtl_q2_sub_dot_h(bp0, sub, x0, x1, x2, x3, xsum);
+        if (has1) {
+            const device ushort* bp1 = reinterpret_cast<const device ushort*>(wr1 + ulong(bi) * 18ul);
+            acc1 += mtl_q2_sub_dot_h(bp1, sub, x0, x1, x2, x3, xsum);
+        }
     }
-    acc = simd_sum(acc);
-    if (lane == 0u) Y[row] = acc;
+    acc0 = simd_sum(acc0);
+    acc1 = simd_sum(acc1);
+    if (lane == 0u) {
+        Y[row0] = acc0;
+        if (has1) Y[row1] = acc1;
+    }
 }
 
 kernel void mtl_attn_b1_splitk(

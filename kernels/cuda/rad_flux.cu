@@ -279,6 +279,7 @@ extern "C" __global__ void rad_flux_bidir_attn_tc_k(
     __shared__ float sm_m[32];
     __shared__ float sm_l[32];
     __shared__ float sm_eo[32];
+    __shared__ int sm_any[4];
 
     for (int idx4 = tid; idx4 < 32 * 32; idx4 += 128) {
         int r = idx4 >> 5;
@@ -296,10 +297,6 @@ extern "C" __global__ void rad_flux_bidir_attn_tc_k(
             sm_q[r][d + 2] = __float2half(0.0f);
             sm_q[r][d + 3] = __float2half(0.0f);
         }
-        sm_o[r][d + 0] = 0.0f;
-        sm_o[r][d + 1] = 0.0f;
-        sm_o[r][d + 2] = 0.0f;
-        sm_o[r][d + 3] = 0.0f;
     }
     if (tid < 32) {
         sm_m[tid] = -1e30f;
@@ -310,6 +307,11 @@ extern "C" __global__ void rad_flux_bidir_attn_tc_k(
 
     int wr = wid >> 1;
     int wc = wid & 1;
+    int col_base = wc * 64;
+
+    wmma::fragment<wmma::accumulator, 16, 16, 16, float> o_frag[4];
+#pragma unroll
+    for (int cb = 0; cb < 4; ++cb) wmma::fill_fragment(o_frag[cb], 0.0f);
 
     for (int k0 = 0; k0 < seq_len; k0 += 32) {
         int klim = min(32, seq_len - k0);
@@ -355,6 +357,7 @@ extern "C" __global__ void rad_flux_bidir_attn_tc_k(
         __syncthreads();
 
         int rbase = wid * 8;
+        bool local_rescale = false;
         for (int r = 0; r < 8; ++r) {
             int row = rbase + r;
             float sc = (lane < klim) ? sm_s[row][lane] : -1e30f;
@@ -362,6 +365,7 @@ extern "C" __global__ void rad_flux_bidir_attn_tc_k(
             float m_old = sm_m[row];
             float m_new = fmaxf(m_old, mt);
             float eo = (m_old > -1e29f) ? ((m_new > m_old) ? exp2f(m_old - m_new) : 1.0f) : 0.0f;
+            if (eo != 1.0f && m_old > -1e29f) local_rescale = true;
             float pv = (lane < klim && m_new > -1e29f) ? exp2f(sc - m_new) : 0.0f;
             float lsum = cu_warp_sum(pv);
             sm_p[row][lane] = __float2half(pv);
@@ -371,39 +375,53 @@ extern "C" __global__ void rad_flux_bidir_attn_tc_k(
                 sm_l[row] = sm_l[row] * eo + lsum;
             }
         }
+        if (lane == 0) sm_any[wid] = local_rescale ? 1 : 0;
         __syncthreads();
 
-        for (int idx4 = tid; idx4 < 32 * 32; idx4 += 128) {
-            int r = idx4 >> 5;
-            int d = (idx4 & 31) * 4;
-            float eo = sm_eo[r];
-            if (eo != 1.0f) {
-                sm_o[r][d + 0] *= eo;
-                sm_o[r][d + 1] *= eo;
-                sm_o[r][d + 2] *= eo;
-                sm_o[r][d + 3] *= eo;
+        if ((sm_any[0] | sm_any[1] | sm_any[2] | sm_any[3]) != 0) {
+#pragma unroll
+            for (int cb = 0; cb < 4; ++cb) {
+                wmma::store_matrix_sync(&sm_o[wr * 16][col_base + cb * 16], o_frag[cb], 128, wmma::mem_row_major);
+            }
+            __syncthreads();
+            for (int idx4 = tid; idx4 < 32 * 32; idx4 += 128) {
+                int r = idx4 >> 5;
+                int d = (idx4 & 31) * 4;
+                float eo = sm_eo[r];
+                if (eo != 1.0f) {
+                    sm_o[r][d + 0] *= eo;
+                    sm_o[r][d + 1] *= eo;
+                    sm_o[r][d + 2] *= eo;
+                    sm_o[r][d + 3] *= eo;
+                }
+            }
+            __syncthreads();
+#pragma unroll
+            for (int cb = 0; cb < 4; ++cb) {
+                wmma::load_matrix_sync(o_frag[cb], &sm_o[wr * 16][col_base + cb * 16], 128, wmma::mem_row_major);
             }
         }
-        __syncthreads();
 
-        int col_base = wc * 64;
 #pragma unroll
         for (int cb = 0; cb < 4; ++cb) {
             int c_off = col_base + cb * 16;
-            wmma::fragment<wmma::accumulator, 16, 16, 16, float> o_frag;
-            wmma::load_matrix_sync(o_frag, &sm_o[wr * 16][c_off], 128, wmma::mem_row_major);
 #pragma unroll
             for (int ks = 0; ks < 2; ++ks) {
                 wmma::fragment<wmma::matrix_a, 16, 16, 16, half, wmma::row_major> p_frag;
                 wmma::fragment<wmma::matrix_b, 16, 16, 16, half, wmma::row_major> v_frag;
                 wmma::load_matrix_sync(p_frag, &sm_p[wr * 16][ks * 16], 32);
                 wmma::load_matrix_sync(v_frag, &sm_v[ks * 16][c_off], 128);
-                wmma::mma_sync(o_frag, p_frag, v_frag, o_frag);
+                wmma::mma_sync(o_frag[cb], p_frag, v_frag, o_frag[cb]);
             }
-            wmma::store_matrix_sync(&sm_o[wr * 16][c_off], o_frag, 128, wmma::mem_row_major);
         }
         __syncthreads();
     }
+
+#pragma unroll
+    for (int cb = 0; cb < 4; ++cb) {
+        wmma::store_matrix_sync(&sm_o[wr * 16][col_base + cb * 16], o_frag[cb], 128, wmma::mem_row_major);
+    }
+    __syncthreads();
 
     for (int idx4 = tid; idx4 < 32 * 32; idx4 += 128) {
         int r = idx4 >> 5;
@@ -883,7 +901,7 @@ int rad_vae_groupnorm_silu(void* s_v, const float* x, const float* w, const floa
 }
 int rad_vae_conv2d(void* s_v, const float* x, const float* weight, const float* bias, float* y, int cin, int cout, int hin, int win, int hout, int wout, int kh, int kw, int stride, int pad) {
     cudaStream_t s = (cudaStream_t)s_v;
-    if (cout >= 16 && (hout * wout) >= 64) {
+    if (cout >= 1 && (hout * wout) >= 64) {
         int k_raw = cin * kh * kw;
         int k_pad = (k_raw + 15) & ~15;
         half* wh = get_cu_vae_wf16(s, weight, cout, k_raw, k_pad);
