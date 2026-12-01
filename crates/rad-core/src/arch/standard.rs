@@ -1126,7 +1126,6 @@ impl StandardLlm {
                             && gdn.wqkv.bias.is_none()
                             && gdn.wgate.bias.is_none()
                             && (gdn.wqkv.n_in & 63) == 0
-                            && cfg!(target_os = "macos")
                         {
                             unsafe {
                                 ops_ext::rad_llm_qkv_q2_0_b1(

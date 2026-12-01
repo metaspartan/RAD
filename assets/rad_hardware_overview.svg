@@ -60,7 +60,7 @@
   <text x="432" y="318" font-family="system-ui, -apple-system, Segoe UI, Roboto, sans-serif" font-size="11.5" font-weight="700" fill="#34d399">2.11x 2K (15.10s vs 31.86s) | 1.96x 1024px (2.39s vs 4.68s)</text>
   <text x="36" y="361" font-family="system-ui, -apple-system, Segoe UI, Roboto, sans-serif" font-size="12" font-weight="600" fill="#e2e8f0">M5 Max: LFM3-1.7B 2K &amp; Bonsai PQ2_0</text>
   <rect x="325" y="347" width="163" height="20" rx="5" fill="url(#emeraldGrad)"/>
-  <text x="498" y="361" font-family="system-ui, -apple-system, Segoe UI, Roboto, sans-serif" font-size="11.5" font-weight="700" fill="#34d399">3.56x LFM3 2K (278.3 | 7.0ms TTFT) | Bonsai 416.6 tok/s</text>
+  <text x="498" y="361" font-family="system-ui, -apple-system, Segoe UI, Roboto, sans-serif" font-size="11.5" font-weight="700" fill="#34d399">3.55x LFM3 2K (278) | Bonsai 1.7B 452 / 27B 54.9 (1,019 PP)</text>
   <text x="36" y="404" font-family="system-ui, -apple-system, Segoe UI, Roboto, sans-serif" font-size="12" font-weight="600" fill="#e2e8f0">AMD R9700: Inkling-2-Mini DFlash2 (vs llama.cpp)</text>
   <rect x="325" y="390" width="197" height="20" rx="5" fill="url(#roseGrad)"/>
   <text x="532" y="404" font-family="system-ui, -apple-system, Segoe UI, Roboto, sans-serif" font-size="11.5" font-weight="700" fill="#fb7185">4.29x pure gen (302.2 vs 70.5 tok/s) | 17.37x hybrid (1,225)</text>
@@ -74,8 +74,8 @@
   <text x="36" y="552" font-family="system-ui, -apple-system, Segoe UI, Roboto, sans-serif" font-size="13.5" font-weight="700" fill="#e2e8f0">Headline Numbers Across All 4 Verified Hardware Platforms</text>
   <rect x="36" y="566" width="212" height="82" rx="10" fill="#0f172a" stroke="#1e293b" stroke-width="1.5"/>
   <text x="48" y="588" font-family="system-ui, -apple-system, Segoe UI, Roboto, sans-serif" font-size="11.2" font-weight="600" fill="#94a3b8">Apple M5 Max (Metal 4 NAX)</text>
-  <text x="48" y="613" font-family="system-ui, -apple-system, Segoe UI, Roboto, sans-serif" font-size="15.5" font-weight="700" fill="#34d399">416.6 / 3,886 tok/s</text>
-  <text x="48" y="634" font-family="system-ui, -apple-system, Segoe UI, Roboto, sans-serif" font-size="9.8" fill="#cbd5e1">Bonsai / Inkling PP2048 | 15,380 LFM3 PP</text>
+  <text x="48" y="613" font-family="system-ui, -apple-system, Segoe UI, Roboto, sans-serif" font-size="15.5" font-weight="700" fill="#34d399">452.0 / 3,886 tok/s</text>
+  <text x="48" y="634" font-family="system-ui, -apple-system, Segoe UI, Roboto, sans-serif" font-size="9.8" fill="#cbd5e1">Bonsai 1.7B / Inkling PP | 27B 54.9 / 1,019</text>
   <rect x="261" y="566" width="212" height="82" rx="10" fill="#0f172a" stroke="#1e293b" stroke-width="1.5"/>
   <text x="273" y="588" font-family="system-ui, -apple-system, Segoe UI, Roboto, sans-serif" font-size="11.2" font-weight="600" fill="#94a3b8">Apple M4 Pro (Apple9 + ANE)</text>
   <text x="273" y="613" font-family="system-ui, -apple-system, Segoe UI, Roboto, sans-serif" font-size="15.5" font-weight="700" fill="#38bdf8">181.3 / 154.3 tok/s</text>

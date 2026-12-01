@@ -940,8 +940,88 @@ int rad_llm_act_mul_q8(void* s_v, const float* gate, const float* up, float* out
         gate, up, out_f32, reinterpret_cast<q8_1_blk_llm*>(out_q8), n, b, act_kind, write_q8);
     return 0;
 }
+static __half* g_cu_lowbit_wh = nullptr;
+static size_t g_cu_lowbit_wh_cap = 0;
+
+extern "C" int rad_gemm_f16_bias(void* s_v, const uint16_t* w, const float* bias, const float* x, float* y, int n, int k, int b);
+
+extern "C" __global__ void rad_llm_q1_0_dequant_f16_k(
+    const uint8_t* __restrict__ w, __half* __restrict__ out, int n, int k)
+{
+    int r = blockIdx.x;
+    if (r >= n) return;
+    int nblk = k >> 7;
+    const uint8_t* wrow = w + (size_t)r * (size_t)nblk * 18u;
+    __half* orow = out + (size_t)r * (size_t)k;
+    for (int bi = threadIdx.x; bi < nblk; bi += blockDim.x) {
+        const uint8_t* bp = wrow + (size_t)bi * 18u;
+        uint16_t dh = (uint16_t)bp[0] | ((uint16_t)bp[1] << 8);
+        __half d = *reinterpret_cast<const __half*>(&dh);
+        __half md = __hneg(d);
+        __half* dst = orow + (size_t)bi * 128u;
+        for (int j = 0; j < 16; ++j) {
+            uint32_t b8 = (uint32_t)bp[2 + j];
+            dst[j * 8 + 0] = ((b8 >> 0) & 1u) ? d : md;
+            dst[j * 8 + 1] = ((b8 >> 1) & 1u) ? d : md;
+            dst[j * 8 + 2] = ((b8 >> 2) & 1u) ? d : md;
+            dst[j * 8 + 3] = ((b8 >> 3) & 1u) ? d : md;
+            dst[j * 8 + 4] = ((b8 >> 4) & 1u) ? d : md;
+            dst[j * 8 + 5] = ((b8 >> 5) & 1u) ? d : md;
+            dst[j * 8 + 6] = ((b8 >> 6) & 1u) ? d : md;
+            dst[j * 8 + 7] = ((b8 >> 7) & 1u) ? d : md;
+        }
+    }
+}
+
+extern "C" __global__ void rad_llm_q2_0_dequant_f16_k(
+    const uint8_t* __restrict__ w, __half* __restrict__ out, int n, int k)
+{
+    int r = blockIdx.x;
+    if (r >= n) return;
+    int nblk = k >> 6;
+    const uint8_t* wrow = w + (size_t)r * (size_t)nblk * 18u;
+    __half* orow = out + (size_t)r * (size_t)k;
+    for (int bi = threadIdx.x; bi < nblk; bi += blockDim.x) {
+        const uint8_t* bp = wrow + (size_t)bi * 18u;
+        uint16_t dh = (uint16_t)bp[0] | ((uint16_t)bp[1] << 8);
+        float d = __half2float(*reinterpret_cast<const __half*>(&dh));
+        __half* dst = orow + (size_t)bi * 64u;
+        for (int j = 0; j < 16; ++j) {
+            uint32_t bv = (uint32_t)bp[2 + j];
+            dst[j * 4 + 0] = __float2half((float)((int)(bv & 3u) - 1) * d);
+            dst[j * 4 + 1] = __float2half((float)((int)((bv >> 2) & 3u) - 1) * d);
+            dst[j * 4 + 2] = __float2half((float)((int)((bv >> 4) & 3u) - 1) * d);
+            dst[j * 4 + 3] = __float2half((float)((int)((bv >> 6) & 3u) - 1) * d);
+        }
+    }
+}
+
+static __half* cu_grow_lowbit_wh(cudaStream_t s, size_t elems) {
+    if (elems > g_cu_lowbit_wh_cap) {
+        if (g_cu_lowbit_wh) {
+            cudaStreamSynchronize(s);
+            cudaFree(g_cu_lowbit_wh);
+        }
+        if (cudaMalloc(&g_cu_lowbit_wh, elems * sizeof(__half)) != cudaSuccess) {
+            g_cu_lowbit_wh = nullptr;
+            g_cu_lowbit_wh_cap = 0;
+            return nullptr;
+        }
+        g_cu_lowbit_wh_cap = elems;
+    }
+    return g_cu_lowbit_wh;
+}
+
 int rad_llm_gemm_q1_0(void* s_v, const uint8_t* w, const float* x, float* y, int n, int k, int b) {
-    rad_llm_gemm_q1_0_k<<<dim3((n + 3) / 4, b), dim3(128), 0, (cudaStream_t)s_v>>>(w, x, y, n, k, b);
+    cudaStream_t s = (cudaStream_t)s_v;
+    if (b >= 16 && (k & 127) == 0 && (size_t)n * (size_t)k <= 160000000ULL) {
+        __half* wh = cu_grow_lowbit_wh(s, (size_t)n * (size_t)k);
+        if (wh != nullptr) {
+            rad_llm_q1_0_dequant_f16_k<<<dim3(n), dim3(128), 0, s>>>(w, wh, n, k);
+            return rad_gemm_f16_bias(s_v, reinterpret_cast<const uint16_t*>(wh), nullptr, x, y, n, k, b);
+        }
+    }
+    rad_llm_gemm_q1_0_k<<<dim3((n + 3) / 4, b), dim3(128), 0, s>>>(w, x, y, n, k, b);
     return 0;
 }
 extern "C" __global__ void rad_llm_lfm_shortconv_k(
@@ -1243,7 +1323,15 @@ extern "C" __global__ void rad_llm_qkv_b1_k(
 }
 
 int rad_llm_gemm_q2_0(void* s_v, const uint8_t* w, const float* x, float* y, int n, int k, int b) {
-    rad_llm_gemm_q2_0_k<<<dim3((n + 7) / 8, b), dim3(128), 0, (cudaStream_t)s_v>>>(w, x, y, n, k, b);
+    cudaStream_t s = (cudaStream_t)s_v;
+    if (b >= 16 && (k & 63) == 0 && (size_t)n * (size_t)k <= 160000000ULL) {
+        __half* wh = cu_grow_lowbit_wh(s, (size_t)n * (size_t)k);
+        if (wh != nullptr) {
+            rad_llm_q2_0_dequant_f16_k<<<dim3(n), dim3(128), 0, s>>>(w, wh, n, k);
+            return rad_gemm_f16_bias(s_v, reinterpret_cast<const uint16_t*>(wh), nullptr, x, y, n, k, b);
+        }
+    }
+    rad_llm_gemm_q2_0_k<<<dim3((n + 7) / 8, b), dim3(128), 0, s>>>(w, x, y, n, k, b);
     return 0;
 }
 extern "C" __global__ void rad_llm_lfm_shortconv_par_k(
@@ -1451,8 +1539,8 @@ int rad_llm_gu_act_q2_0_b1(void* s_v, const uint8_t* w_gate, const uint8_t* w_up
     return 0;
 }
 int rad_llm_qkv_q2_0_b1(void* s_v, const uint8_t* wq, const uint8_t* wk, const uint8_t* wv, const float* x, float* q_out, float* k_out, float* v_out, int n_q, int n_kv, int k_dim) {
-    unsigned int total_tiles = (unsigned int)((n_q + 7) / 8 + 2 * ((n_kv + 7) / 8));
-    rad_llm_qkv_q2_0_b1_k<<<dim3(total_tiles), dim3(128), 0, (cudaStream_t)s_v>>>(wq, wk, wv, x, q_out, k_out, v_out, n_q, n_kv, k_dim);
+    unsigned int total_tiles = (unsigned int)((n_q + 7) / 8 + (wv ? 2 : 1) * ((n_kv + 7) / 8));
+    rad_llm_qkv_q2_0_b1_k<<<dim3(total_tiles), dim3(128), 0, (cudaStream_t)s_v>>>(wq, wk, wv ? wv : wk, x, q_out, k_out, v_out ? v_out : k_out, n_q, n_kv, k_dim);
     return 0;
 }
 
@@ -1467,7 +1555,69 @@ extern "C" __global__ void rad_llm_fwht_k(
     __shared__ float sm[1024];
     const float* xt = x + (size_t)t * (size_t)dim;
     float* yt = y + (size_t)t * (size_t)dim;
-    for (int i = threadIdx.x; i < block_size; i += 256) {
+    int tid = threadIdx.x;
+    int lane = tid & 31;
+    if (block_size == 1024) {
+        int base_i = tid * 4;
+        float4 v;
+        if (perm_rep > 1 && inverse == 0) {
+            int col = col0 + base_i;
+            int head_g = col / perm_hd;
+            int d = col - head_g * perm_hd;
+            int hk = head_g / perm_rep;
+            int r = head_g - hk * perm_rep;
+            int src_col = (r * perm_nk + hk) * perm_hd + d;
+            v = *reinterpret_cast<const float4*>(xt + src_col);
+        } else {
+            v = *reinterpret_cast<const float4*>(xt + col0 + base_i);
+        }
+        if (inverse == 0 && signs != nullptr) {
+            float4 sv = *reinterpret_cast<const float4*>(signs + col0 + base_i);
+            v.x *= sv.x; v.y *= sv.y; v.z *= sv.z; v.w *= sv.w;
+        }
+        float a0 = v.x + v.y, a1 = v.x - v.y, a2 = v.z + v.w, a3 = v.z - v.w;
+        float4 u = make_float4(a0 + a2, a1 + a3, a0 - a2, a1 - a3);
+        #pragma unroll
+        for (int m = 1; m <= 16; m <<= 1) {
+            float px = __shfl_xor_sync(0xffffffffu, u.x, m);
+            float py = __shfl_xor_sync(0xffffffffu, u.y, m);
+            float pz = __shfl_xor_sync(0xffffffffu, u.z, m);
+            float pw = __shfl_xor_sync(0xffffffffu, u.w, m);
+            if ((lane & m) == 0) {
+                u.x += px; u.y += py; u.z += pz; u.w += pw;
+            } else {
+                u.x = px - u.x; u.y = py - u.y; u.z = pz - u.z; u.w = pw - u.w;
+            }
+        }
+        reinterpret_cast<float4*>(sm)[tid] = u;
+        __syncthreads();
+        if (tid < 128) {
+            float inv_sq = 0.03125f;
+            float u0 = sm[0 * 128 + tid], u1 = sm[1 * 128 + tid];
+            float u2 = sm[2 * 128 + tid], u3 = sm[3 * 128 + tid];
+            float u4 = sm[4 * 128 + tid], u5 = sm[5 * 128 + tid];
+            float u6 = sm[6 * 128 + tid], u7 = sm[7 * 128 + tid];
+            float t0 = u0 + u1, t1 = u0 - u1, t2 = u2 + u3, t3 = u2 - u3;
+            float t4 = u4 + u5, t5 = u4 - u5, t6 = u6 + u7, t7 = u6 - u7;
+            float s0 = t0 + t2, s1 = t1 + t3, s2 = t0 - t2, s3 = t1 - t3;
+            float s4 = t4 + t6, s5 = t5 + t7, s6 = t4 - t6, s7 = t5 - t7;
+            float r0 = (s0 + s4) * inv_sq, r1 = (s1 + s5) * inv_sq, r2 = (s2 + s6) * inv_sq, r3 = (s3 + s7) * inv_sq;
+            float r4 = (s0 - s4) * inv_sq, r5 = (s1 - s5) * inv_sq, r6 = (s2 - s6) * inv_sq, r7 = (s3 - s7) * inv_sq;
+            int c0 = col0 + tid;
+            if (inverse != 0 && signs != nullptr) {
+                r0 *= signs[c0 + 0 * 128]; r1 *= signs[c0 + 1 * 128];
+                r2 *= signs[c0 + 2 * 128]; r3 *= signs[c0 + 3 * 128];
+                r4 *= signs[c0 + 4 * 128]; r5 *= signs[c0 + 5 * 128];
+                r6 *= signs[c0 + 6 * 128]; r7 *= signs[c0 + 7 * 128];
+            }
+            yt[c0 + 0 * 128] = r0; yt[c0 + 1 * 128] = r1;
+            yt[c0 + 2 * 128] = r2; yt[c0 + 3 * 128] = r3;
+            yt[c0 + 4 * 128] = r4; yt[c0 + 5 * 128] = r5;
+            yt[c0 + 6 * 128] = r6; yt[c0 + 7 * 128] = r7;
+        }
+        return;
+    }
+    for (int i = tid; i < block_size; i += 256) {
         int col = col0 + i;
         int src_col = col;
         if (perm_rep > 1 && inverse == 0) {
@@ -1484,7 +1634,7 @@ extern "C" __global__ void rad_llm_fwht_k(
     __syncthreads();
     int half_bs = block_size >> 1;
     for (int step = 1; step < block_size; step <<= 1) {
-        for (int p_idx = threadIdx.x; p_idx < half_bs; p_idx += 256) {
+        for (int p_idx = tid; p_idx < half_bs; p_idx += 256) {
             int b_id = p_idx / step;
             int rem = p_idx & (step - 1);
             int i0 = b_id * (step << 1) + rem;
@@ -1497,7 +1647,7 @@ extern "C" __global__ void rad_llm_fwht_k(
         __syncthreads();
     }
     float inv_sq = rsqrtf((float)block_size);
-    for (int i = threadIdx.x; i < block_size; i += 256) {
+    for (int i = tid; i < block_size; i += 256) {
         int col = col0 + i;
         float v = sm[i] * inv_sq;
         if (inverse != 0 && signs != nullptr) v *= signs[col];
@@ -1569,6 +1719,28 @@ extern "C" __global__ void rad_llm_gdn_conv_state_upd_k(
     }
 }
 
+extern "C" __global__ void rad_llm_gdn_conv_silu_b1_k(
+    const float* __restrict__ qkv, const float* __restrict__ conv_w, float* __restrict__ conv_state,
+    float* __restrict__ qkv_out, int conv_dim, int d_conv)
+{
+    int c = blockIdx.x * blockDim.x + threadIdx.x;
+    if (c >= conv_dim) return;
+    int hist = d_conv - 1;
+    const float* cw = conv_w + (size_t)c * (size_t)d_conv;
+    float acc = 0.0f;
+    for (int tap = 0; tap < hist; ++tap) {
+        float v = conv_state[(size_t)tap * (size_t)conv_dim + (size_t)c];
+        acc = fmaf(v, cw[tap], acc);
+        if (tap + 1 < hist) {
+            conv_state[(size_t)tap * (size_t)conv_dim + (size_t)c] = conv_state[(size_t)(tap + 1) * (size_t)conv_dim + (size_t)c];
+        }
+    }
+    float cur = qkv[c];
+    acc = fmaf(cur, cw[hist], acc);
+    if (hist > 0) conv_state[(size_t)(hist - 1) * (size_t)conv_dim + (size_t)c] = cur;
+    qkv_out[c] = acc / (1.0f + expf(-acc));
+}
+
 extern "C" __global__ void rad_llm_gdn_recur_k(
     const float* __restrict__ qkv_conv, const float* __restrict__ alpha, const float* __restrict__ beta,
     const float* __restrict__ ssm_a, const float* __restrict__ ssm_dt, float* __restrict__ ssm_state,
@@ -1577,8 +1749,11 @@ extern "C" __global__ void rad_llm_gdn_recur_k(
     int sg = threadIdx.x >> 5;
     int lane = threadIdx.x & 31;
     int hv = blockIdx.y;
-    int row = blockIdx.x * 4 + sg;
-    if (hv >= n_v_heads || row >= head_dim) return;
+    int row0 = (blockIdx.x * 4 + sg) * 4;
+    if (hv >= n_v_heads || row0 >= head_dim) return;
+    int r1 = min(row0 + 1, head_dim - 1);
+    int r2 = min(row0 + 2, head_dim - 1);
+    int r3 = min(row0 + 3, head_dim - 1);
     int hk = hv % n_k_heads;
     int q_dim = n_k_heads * head_dim;
     int v_dim = n_v_heads * head_dim;
@@ -1586,8 +1761,12 @@ extern "C" __global__ void rad_llm_gdn_recur_k(
     float q_scale = rsqrtf((float)head_dim);
     float sa = ssm_a[hv];
     float dt_b = ssm_dt[hv];
-    float4* s_ptr = reinterpret_cast<float4*>(ssm_state + ((size_t)hv * (size_t)head_dim + (size_t)row) * (size_t)head_dim);
-    float4 sr = s_ptr[lane];
+    size_t h_off = (size_t)hv * (size_t)head_dim * (size_t)head_dim;
+    float4* sp0 = reinterpret_cast<float4*>(ssm_state + h_off + (size_t)row0 * (size_t)head_dim);
+    float4* sp1 = reinterpret_cast<float4*>(ssm_state + h_off + (size_t)r1 * (size_t)head_dim);
+    float4* sp2 = reinterpret_cast<float4*>(ssm_state + h_off + (size_t)r2 * (size_t)head_dim);
+    float4* sp3 = reinterpret_cast<float4*>(ssm_state + h_off + (size_t)r3 * (size_t)head_dim);
+    float4 sr0 = sp0[lane], sr1 = sp1[lane], sr2 = sp2[lane], sr3 = sp3[lane];
     for (int t = 0; t < b_cnt; ++t) {
         const float* qt = qkv_conv + (size_t)t * (size_t)conv_dim;
         const float4* qh4 = reinterpret_cast<const float4*>(qt + (size_t)hk * (size_t)head_dim);
@@ -1609,19 +1788,48 @@ extern "C" __global__ void rad_llm_gdn_recur_k(
         float sp = (a_in > 20.0f) ? a_in : logf(1.0f + expf(a_in));
         float decay = expf(sa * sp);
         float bv = 1.0f / (1.0f + expf(-beta[(size_t)t * (size_t)n_v_heads + (size_t)hv]));
-        sr.x *= decay; sr.y *= decay; sr.z *= decay; sr.w *= decay;
-        float kv_mem = sr.x * kv.x + sr.y * kv.y + sr.z * kv.z + sr.w * kv.w;
-        for (int off = 16; off > 0; off >>= 1) kv_mem += __shfl_xor_sync(0xffffffffu, kv_mem, off);
-        float delta = (vh[row] - kv_mem) * bv;
-        sr.x = fmaf(kv.x, delta, sr.x);
-        sr.y = fmaf(kv.y, delta, sr.y);
-        sr.z = fmaf(kv.z, delta, sr.z);
-        sr.w = fmaf(kv.w, delta, sr.w);
-        float yv = sr.x * qv.x + sr.y * qv.y + sr.z * qv.z + sr.w * qv.w;
-        for (int off = 16; off > 0; off >>= 1) yv += __shfl_xor_sync(0xffffffffu, yv, off);
-        if (lane == 0) out[((size_t)t * (size_t)n_v_heads + (size_t)hv) * (size_t)head_dim + (size_t)row] = yv;
+        sr0.x *= decay; sr0.y *= decay; sr0.z *= decay; sr0.w *= decay;
+        sr1.x *= decay; sr1.y *= decay; sr1.z *= decay; sr1.w *= decay;
+        sr2.x *= decay; sr2.y *= decay; sr2.z *= decay; sr2.w *= decay;
+        sr3.x *= decay; sr3.y *= decay; sr3.z *= decay; sr3.w *= decay;
+        float km0 = sr0.x * kv.x + sr0.y * kv.y + sr0.z * kv.z + sr0.w * kv.w;
+        float km1 = sr1.x * kv.x + sr1.y * kv.y + sr1.z * kv.z + sr1.w * kv.w;
+        float km2 = sr2.x * kv.x + sr2.y * kv.y + sr2.z * kv.z + sr2.w * kv.w;
+        float km3 = sr3.x * kv.x + sr3.y * kv.y + sr3.z * kv.z + sr3.w * kv.w;
+        for (int off = 16; off > 0; off >>= 1) {
+            km0 += __shfl_xor_sync(0xffffffffu, km0, off);
+            km1 += __shfl_xor_sync(0xffffffffu, km1, off);
+            km2 += __shfl_xor_sync(0xffffffffu, km2, off);
+            km3 += __shfl_xor_sync(0xffffffffu, km3, off);
+        }
+        float d0 = (vh[row0] - km0) * bv, d1 = (vh[r1] - km1) * bv;
+        float d2 = (vh[r2] - km2) * bv, d3 = (vh[r3] - km3) * bv;
+        sr0.x = fmaf(kv.x, d0, sr0.x); sr0.y = fmaf(kv.y, d0, sr0.y); sr0.z = fmaf(kv.z, d0, sr0.z); sr0.w = fmaf(kv.w, d0, sr0.w);
+        sr1.x = fmaf(kv.x, d1, sr1.x); sr1.y = fmaf(kv.y, d1, sr1.y); sr1.z = fmaf(kv.z, d1, sr1.z); sr1.w = fmaf(kv.w, d1, sr1.w);
+        sr2.x = fmaf(kv.x, d2, sr2.x); sr2.y = fmaf(kv.y, d2, sr2.y); sr2.z = fmaf(kv.z, d2, sr2.z); sr2.w = fmaf(kv.w, d2, sr2.w);
+        sr3.x = fmaf(kv.x, d3, sr3.x); sr3.y = fmaf(kv.y, d3, sr3.y); sr3.z = fmaf(kv.z, d3, sr3.z); sr3.w = fmaf(kv.w, d3, sr3.w);
+        float y0 = sr0.x * qv.x + sr0.y * qv.y + sr0.z * qv.z + sr0.w * qv.w;
+        float y1 = sr1.x * qv.x + sr1.y * qv.y + sr1.z * qv.z + sr1.w * qv.w;
+        float y2 = sr2.x * qv.x + sr2.y * qv.y + sr2.z * qv.z + sr2.w * qv.w;
+        float y3 = sr3.x * qv.x + sr3.y * qv.y + sr3.z * qv.z + sr3.w * qv.w;
+        for (int off = 16; off > 0; off >>= 1) {
+            y0 += __shfl_xor_sync(0xffffffffu, y0, off);
+            y1 += __shfl_xor_sync(0xffffffffu, y1, off);
+            y2 += __shfl_xor_sync(0xffffffffu, y2, off);
+            y3 += __shfl_xor_sync(0xffffffffu, y3, off);
+        }
+        if (lane == 0) {
+            size_t ob = ((size_t)t * (size_t)n_v_heads + (size_t)hv) * (size_t)head_dim;
+            out[ob + (size_t)row0] = y0;
+            if (row0 + 1 < head_dim) out[ob + (size_t)(row0 + 1)] = y1;
+            if (row0 + 2 < head_dim) out[ob + (size_t)(row0 + 2)] = y2;
+            if (row0 + 3 < head_dim) out[ob + (size_t)(row0 + 3)] = y3;
+        }
     }
-    s_ptr[lane] = sr;
+    sp0[lane] = sr0;
+    if (row0 + 1 < head_dim) sp1[lane] = sr1;
+    if (row0 + 2 < head_dim) sp2[lane] = sr2;
+    if (row0 + 3 < head_dim) sp3[lane] = sr3;
 }
 
 extern "C" __global__ void rad_llm_gdn_norm_gate_k(
@@ -1664,6 +1872,11 @@ int rad_llm_elem_gate_mul(void* s_v, float* attn_out, const float* gate, int n, 
     return 0;
 }
 int rad_llm_gdn_conv_silu(void* s_v, const float* qkv, const float* conv_w, float* conv_state, float* qkv_out, int conv_dim, int d_conv, int b) {
+    if (b == 1) {
+        rad_llm_gdn_conv_silu_b1_k<<<dim3((conv_dim + 255) / 256), dim3(256), 0, (cudaStream_t)s_v>>>(
+            qkv, conv_w, conv_state, qkv_out, conv_dim, d_conv);
+        return 0;
+    }
     rad_llm_gdn_conv_silu_k<<<dim3((conv_dim + 255) / 256, b), dim3(256), 0, (cudaStream_t)s_v>>>(
         qkv, conv_w, conv_state, qkv_out, conv_dim, d_conv, b);
     rad_llm_gdn_conv_state_upd_k<<<dim3((conv_dim + 255) / 256), dim3(256), 0, (cudaStream_t)s_v>>>(
@@ -1671,7 +1884,7 @@ int rad_llm_gdn_conv_silu(void* s_v, const float* qkv, const float* conv_w, floa
     return 0;
 }
 int rad_llm_gdn_recur_norm_gate(void* s_v, const float* qkv_conv, const float* z, const float* alpha, const float* beta, const float* ssm_a, const float* ssm_dt, const float* ssm_norm, float* ssm_state, float* out, int n_k_heads, int n_v_heads, int head_dim, int b, float eps) {
-    rad_llm_gdn_recur_k<<<dim3((head_dim + 3) / 4, n_v_heads), dim3(128), 0, (cudaStream_t)s_v>>>(
+    rad_llm_gdn_recur_k<<<dim3((head_dim + 15) / 16, n_v_heads), dim3(128), 0, (cudaStream_t)s_v>>>(
         qkv_conv, alpha, beta, ssm_a, ssm_dt, ssm_state, out, n_k_heads, n_v_heads, head_dim, b, eps);
     rad_llm_gdn_norm_gate_k<<<dim3(n_v_heads, b), dim3(32), 0, (cudaStream_t)s_v>>>(
         out, z, ssm_norm, n_v_heads, head_dim, b, eps);

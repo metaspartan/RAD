@@ -71,17 +71,17 @@ End-to-end wall time including Qwen3 text encoding (cold prompt + 16-entry LRU w
 
 ![PrismML Ternary-Bonsai-2.5-27B RAD vs llama.cpp and MLX](../assets/rad_bonsai25_27b.svg)
 
-Full native support for `Ternary-Bonsai-2.5-27B-GGUF` (all 3 ternary quant formats: `PQ2_0`, `PTQ1_0`, `Q2_0`) and the `Qwen3.5` / `Qwen3.8` / `Qwen4` hybrid architecture (48 Gated DeltaNet recurrent layers + 16 full GQA `dh=256` gated-query layers + `prism.hadamard` `block_size=1024` shared/grouped FWHT rotations) across Metal, CUDA, and ROCm. Accelerated on Metal with FP16 bit-magic (`0x4400`) 16-lane coalesced `Q2_0_SOA` decode, fused GDN `wqkv + wgate` 2-output GEMV, 1-barrier `simd_shuffle_xor` 1024-point FWHT, 4-row-per-simdgroup GDN recurrence, fused decode Conv+SiLU+StateUpdate, 1-row FP16 `walpha`/`wbeta` GEMV, vectorized `dh=256` Split-K decode & `simd16_d256` FlashAttention, bank-conflict-free L2-swizzled `64x64x32` SIMDgroup Q2 prefill on Apple9 (M4 Pro), and direct Metal 4 NAX `Q2_0_SOA` `128x64` prefill on Apple10 (M5 Max):
+Full native support for `Ternary-Bonsai-2.5-27B-GGUF` (all 3 ternary quant formats: `PQ2_0`, `PTQ1_0`, `Q2_0`) and the `Qwen3.5` / `Qwen3.8` / `Qwen4` hybrid architecture (48 Gated DeltaNet recurrent layers + 16 full GQA `dh=256` gated-query layers + `prism.hadamard` `block_size=1024` shared/grouped FWHT rotations) across Metal, CUDA, and ROCm. Accelerated on Apple Silicon with hybrid exact `2.00 bpw` `T4_7B` decode + cached `W_i8` direct Metal 4 NAX `128x128x128` prefill (with automatic `90 MB` scratch dequant->NAX fallback on `<60 GB` NAX Macs) + Metal 4 NAX `dh=256` FlashAttention (`2.41x` faster) + 8-row-per-simdgroup GDN recurrence on Apple10 (M5 Max), FP16 bit-magic (`0x4400`) 16-lane coalesced `Q2_0_SOA` decode + bank-conflict-free L2-swizzled `64x64x32` SIMDgroup Q2 prefill on Apple9 (M4 Pro), and on CUDA & ROCm with fused GDN `wqkv + wgate`, 1-barrier warp-shuffle 1024-point FWHT, 4-row-per-warp GDN recurrence, fused decode Conv+SiLU, and dequantized FP16 Tensor Core / RDNA 4 WMMA prefill:
 
 | Platform / Engine | Quant | Short Decode (`26 tok`) | `PP512` Decode (`510 tok`) | `PP2048` Decode (`2,050 tok`) | Prefill (`PP512` / `PP2048`) | Short TTFT / Load |
 | --- | --- | ---: | ---: | ---: | ---: | ---: |
-| **Apple M4 Pro — RAD (Apple9, Plain)** | `PQ2_0` | **`26.03 tok/s`** | **`25.62 tok/s`** | **`25.15 tok/s`** | **`131.9`** / **`123.4 tok/s`** | **`295.3 ms`** / **`1.58 s`** |
+| **Apple M4 Pro — RAD (Apple9, Plain)** | `PQ2_0` | **`26.03 tok/s`** | **`25.62 tok/s`** | **`25.26 tok/s`** | **`134.0`** / **`128.2 tok/s`** | **`294.6 ms`** / **`1.58 s`** |
 | **Apple M4 Pro — RAD (Apple9, Plain)** | `PTQ1_0` | **`26.00 tok/s`** | **`25.63 tok/s`** | **`24.81 tok/s`** | **`132.9`** / **`121.8 tok/s`** | **`294.4 ms`** / `6.54 s` |
 | Apple M4 Pro — PrismML `llama.cpp` *(Sept pub.)* | `PQ2_0` | `20.3 tok/s` | - | - | - / `125.9 tok/s` | - |
 | Apple M4 Pro — PrismML `llama.cpp` *(`prism-b12128` Plain)* | `PQ2_0` | `22.19 tok/s` | - | - | - / `125.9 tok/s` | - |
 | Apple M4 Pro — PrismML `llama.cpp` *(`prism-b12128` MTP-on)* | `PQ2_0` | `25.17 tok/s` | - | - | - | - |
-| **Apple M5 Max — RAD (Metal 4 NAX, Plain)** | `PQ2_0` | **`48.76 tok/s`** | **`48.34 tok/s`** | **`47.36 tok/s`** | **`825.4`** / **`744.7 tok/s`** | **`104.3 ms`** / **`1.56 s`** |
-| **Apple M5 Max — RAD (Metal 4 NAX, Plain)** | `PTQ1_0` | **`48.49 tok/s`** | **`48.02 tok/s`** | **`47.01 tok/s`** | **`825.0`** / **`742.8 tok/s`** | **`104.8 ms`** / `5.11 s` |
+| **Apple M5 Max — RAD (Metal 4 NAX, Plain)** | `PQ2_0` | **`54.88 tok/s`** | **`54.40 tok/s`** | **`53.23 tok/s`** | **`987.8`** / **`1,018.5 tok/s`** | **`119.3 ms`** / **`1.82 s`** |
+| **Apple M5 Max — RAD (Metal 4 NAX, Plain)** | `PTQ1_0` | **`54.89 tok/s`** | **`54.58 tok/s`** | **`53.38 tok/s`** | **`976.1`** / **`1,012.5 tok/s`** | **`119.5 ms`** / `4.39 s` |
 | Apple M5 Pro — PrismML `llama.cpp` *(Published)* | `PQ2_0` | `30.2 tok/s` | - | - | `416 tok/s` / - | - |
 | Apple M5 Pro — MLX 2-bit *(Published)* | `2-bit` | `21.7 tok/s` | - | - | `348 tok/s` / - | - |
 
@@ -102,7 +102,7 @@ Tri-hybrid architecture (13 causal gated `ShortConv` layers with `L=7` and zero 
 
 | Platform | Workload | Measured | Notes |
 | --- | --- | ---: | --- |
-| **Apple M5 Max (Metal 4 NAX)** | **PrismML Ternary-Bonsai-1.7B (`PQ2_0`, `442 MB`)** | **`424.0 tok/s`** Short (`14.2 ms` TTFT) / **`392.2 tok/s`** @ 512 | **`10,700 tok/s`** PP512 (`46.0 ms` TTFT), **`0.20 s`** load, bit-magic `Q2_0_SOA` + direct NAX Q2 prefill |
+| **Apple M5 Max (Metal 4 NAX)** | **PrismML Ternary-Bonsai-1.7B (`PQ2_0`, `442 MB`)** | **`452.0 tok/s`** Short (`13.5 ms` TTFT) / **`406.5 tok/s`** @ 512 | **`15,193 tok/s`** PP512 (`32.4 ms` TTFT, **`+42.0%`**), **`0.20 s`** load, `T4_7B` `2.00 bpw` + cached `W_i8` NAX |
 | **Apple M5 Max (Metal 4 NAX)** | Qwen3-0.6B MLX 4-bit (`StandardLlm`, NAX FlashAttention + fused F16 SwiGLU) | **`230 tok/s`** (`0.27 s` e2e HTTP) | `mtl_nax_llm_gqa_prefill` + `mtl_rad_llm_act_mul_f16` |
 | **Apple M5 Max (Metal 4 NAX)** | Native Bonsai 1-Bit `Q1_0` (`4096x4096`, `1.125 bpw`, `b=1` / `b=128`) | **`13.6 us`** (`173.9 GB/s`, **`3.54x`**) / **`116.8 us`** (**`8.36x`**, `36.8 TFLOPS`) | Branchless XOR sign-bit GEMV + NAX FP16 prefill across Metal, ROCm, CUDA (`Q1_0`/`PQ1_0`) |
 | **Apple M5 Max (Metal 4 NAX)** | Native Bonsai / Ternary `Q2_0` / `PQ2_0` / `PTQ1_0` (`4096x4096`, `b=1` / `b=128`) | **`16.4 us`** (`287.0 GB/s`, `300.7 GB/s` peak) / **`119.9 us`** (**`4.93x`**, `35.8 TFLOPS`) | Lossless `PQ2_0`/`PTQ1_0`/`TQ1_0`/`TQ2_0` -> native GPU `Q2_0` + fused GU-Act & QKV across Metal, ROCm, CUDA |
