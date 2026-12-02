@@ -377,7 +377,7 @@ impl DFlash2Drafter {
             tree_alpha: std::env::var("RAD_TREE_ALPHA")
                 .ok()
                 .and_then(|s| s.parse().ok())
-                .unwrap_or(if cfg!(target_os = "macos") { 0.92f32 } else { 0.0f32 }),
+                .unwrap_or(0.0f32),
             #[cfg(target_os = "macos")]
             d_tree_toks: DevBuf::new(128).map_err(he)?,
             #[cfg(target_os = "macos")]

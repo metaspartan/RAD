@@ -440,20 +440,22 @@ kernel void mtl_nax_wo_conv_res_q4_tp_f16_b16(
     }
 }
 
-kernel void mtl_nax_wo_conv_res_q4_tp_f16_tree(
-    const device uchar* W [[buffer(0)]],
-    device half* Xh [[buffer(1)]],
-    const device float* conv_w [[buffer(2)]],
-    const device float* hist [[buffer(3)]],
-    device float* snap [[buffer(4)]],
-    const device float* add_src [[buffer(5)]],
-    device float* block_dst [[buffer(6)]],
-    device float* out [[buffer(7)]],
-    const device int* tree_parent [[buffer(8)]],
-    constant WoConvResParams& p [[buffer(9)]],
-    uint tgid [[threadgroup_position_in_grid]],
-    ushort lane [[thread_index_in_simdgroup]],
-    ushort sg [[simdgroup_index_in_threadgroup]]
+template <int M>
+static inline void nax_wo_conv_res_q4_tp_f16_tree_impl(
+    const device uchar* W,
+    device half* Xh,
+    const device float* conv_w,
+    const device float* hist,
+    device float* snap,
+    const device float* add_src,
+    device float* block_dst,
+    device float* out,
+    const device int* tree_parent,
+    constant WoConvResParams& p,
+    threadgroup float (*sm_c)[M * 32],
+    uint tgid,
+    ushort lane,
+    ushort sg
 ) {
     int n_tile = int(tgid);
     int n0 = n_tile * 32;
@@ -464,7 +466,7 @@ kernel void mtl_nax_wo_conv_res_q4_tp_f16_tree(
     int cy = int(((lane >> 1u) & 3u) | ((lane >> 2u) & 4u));
 
     tensor<device half, dextents<int, 2>, tensor_inline> tA(Xh, dextents<int, 2>(p.q_dim, p.B + 64));
-    constexpr auto desc = matmul2d_descriptor(16, 32, 32, false, true, false, matmul2d_descriptor::mode::multiply_accumulate);
+    constexpr auto desc = matmul2d_descriptor(M, 32, 32, false, true, false, matmul2d_descriptor::mode::multiply_accumulate);
     matmul2d<desc, execution_simdgroup> op;
     auto ct_b = op.template get_right_input_cooperative_tensor<half, half, float>();
     auto acc = op.template get_destination_cooperative_tensor<nax_unqual_t<decltype(tA)>, nax_unqual_t<decltype(ct_b)>, float>();
@@ -502,8 +504,7 @@ kernel void mtl_nax_wo_conv_res_q4_tp_f16_tree(
         }
     }
 
-    threadgroup float sm_c[4][16 * 32];
-    tensor<threadgroup float, dextents<int, 2>, tensor_inline> tS(&sm_c[sg][0], dextents<int, 2>(32, 16));
+    tensor<threadgroup float, dextents<int, 2>, tensor_inline> tS(&sm_c[sg][0], dextents<int, 2>(32, M));
     acc.store(tS);
     threadgroup_barrier(mem_flags::mem_threadgroup);
 
@@ -546,6 +547,28 @@ kernel void mtl_nax_wo_conv_res_q4_tp_f16_tree(
             }
         }
     }
+}
+
+kernel void mtl_nax_wo_conv_res_q4_tp_f16_tree(
+    const device uchar* W [[buffer(0)]], device half* Xh [[buffer(1)]], const device float* conv_w [[buffer(2)]],
+    const device float* hist [[buffer(3)]], device float* snap [[buffer(4)]], const device float* add_src [[buffer(5)]],
+    device float* block_dst [[buffer(6)]], device float* out [[buffer(7)]], const device int* tree_parent [[buffer(8)]],
+    constant WoConvResParams& p [[buffer(9)]], uint tgid [[threadgroup_position_in_grid]],
+    ushort lane [[thread_index_in_simdgroup]], ushort sg [[simdgroup_index_in_threadgroup]]
+) {
+    threadgroup float sm_c[4][16 * 32];
+    nax_wo_conv_res_q4_tp_f16_tree_impl<16>(W, Xh, conv_w, hist, snap, add_src, block_dst, out, tree_parent, p, sm_c, tgid, lane, sg);
+}
+
+kernel void mtl_nax_wo_conv_res_q4_tp_f16_tree_32(
+    const device uchar* W [[buffer(0)]], device half* Xh [[buffer(1)]], const device float* conv_w [[buffer(2)]],
+    const device float* hist [[buffer(3)]], device float* snap [[buffer(4)]], const device float* add_src [[buffer(5)]],
+    device float* block_dst [[buffer(6)]], device float* out [[buffer(7)]], const device int* tree_parent [[buffer(8)]],
+    constant WoConvResParams& p [[buffer(9)]], uint tgid [[threadgroup_position_in_grid]],
+    ushort lane [[thread_index_in_simdgroup]], ushort sg [[simdgroup_index_in_threadgroup]]
+) {
+    threadgroup float sm_c[4][32 * 32];
+    nax_wo_conv_res_q4_tp_f16_tree_impl<32>(W, Xh, conv_w, hist, snap, add_src, block_dst, out, tree_parent, p, sm_c, tgid, lane, sg);
 }
 
 kernel void mtl_nax_q8_0_pack_tp(
@@ -1062,20 +1085,22 @@ kernel void mtl_nax_qkvrg_q8_tp_f16_b16(
     }
 }
 
-kernel void mtl_nax_wo_conv_res_q8_tp_f16_tree(
-    const device uchar* W [[buffer(0)]],
-    device half* Xh [[buffer(1)]],
-    const device float* conv_w [[buffer(2)]],
-    const device float* hist [[buffer(3)]],
-    device float* snap [[buffer(4)]],
-    const device float* add_src [[buffer(5)]],
-    device float* block_dst [[buffer(6)]],
-    device float* out [[buffer(7)]],
-    const device int* tree_parent [[buffer(8)]],
-    constant WoConvResParams& p [[buffer(9)]],
-    uint tgid [[threadgroup_position_in_grid]],
-    ushort lane [[thread_index_in_simdgroup]],
-    ushort sg [[simdgroup_index_in_threadgroup]]
+template <int M>
+static inline void nax_wo_conv_res_q8_tp_f16_tree_impl(
+    const device uchar* W,
+    device half* Xh,
+    const device float* conv_w,
+    const device float* hist,
+    device float* snap,
+    const device float* add_src,
+    device float* block_dst,
+    device float* out,
+    const device int* tree_parent,
+    constant WoConvResParams& p,
+    threadgroup float (*sm_c)[M * 32],
+    uint tgid,
+    ushort lane,
+    ushort sg
 ) {
     int n_tile = int(tgid);
     int n0 = n_tile * 32;
@@ -1086,7 +1111,7 @@ kernel void mtl_nax_wo_conv_res_q8_tp_f16_tree(
     int cy = int(((lane >> 1u) & 3u) | ((lane >> 2u) & 4u));
 
     tensor<device half, dextents<int, 2>, tensor_inline> tA(Xh, dextents<int, 2>(p.q_dim, p.B + 64));
-    constexpr auto desc = matmul2d_descriptor(16, 32, 32, false, true, false, matmul2d_descriptor::mode::multiply_accumulate);
+    constexpr auto desc = matmul2d_descriptor(M, 32, 32, false, true, false, matmul2d_descriptor::mode::multiply_accumulate);
     matmul2d<desc, execution_simdgroup> op;
     auto ct_b = op.template get_right_input_cooperative_tensor<half, half, float>();
     auto acc = op.template get_destination_cooperative_tensor<nax_unqual_t<decltype(tA)>, nax_unqual_t<decltype(ct_b)>, float>();
@@ -1125,8 +1150,7 @@ kernel void mtl_nax_wo_conv_res_q8_tp_f16_tree(
         }
     }
 
-    threadgroup float sm_c[4][16 * 32];
-    tensor<threadgroup float, dextents<int, 2>, tensor_inline> tS(&sm_c[sg][0], dextents<int, 2>(32, 16));
+    tensor<threadgroup float, dextents<int, 2>, tensor_inline> tS(&sm_c[sg][0], dextents<int, 2>(32, M));
     acc.store(tS);
     threadgroup_barrier(mem_flags::mem_threadgroup);
 
@@ -1169,4 +1193,26 @@ kernel void mtl_nax_wo_conv_res_q8_tp_f16_tree(
             }
         }
     }
+}
+
+kernel void mtl_nax_wo_conv_res_q8_tp_f16_tree(
+    const device uchar* W [[buffer(0)]], device half* Xh [[buffer(1)]], const device float* conv_w [[buffer(2)]],
+    const device float* hist [[buffer(3)]], device float* snap [[buffer(4)]], const device float* add_src [[buffer(5)]],
+    device float* block_dst [[buffer(6)]], device float* out [[buffer(7)]], const device int* tree_parent [[buffer(8)]],
+    constant WoConvResParams& p [[buffer(9)]], uint tgid [[threadgroup_position_in_grid]],
+    ushort lane [[thread_index_in_simdgroup]], ushort sg [[simdgroup_index_in_threadgroup]]
+) {
+    threadgroup float sm_c[4][16 * 32];
+    nax_wo_conv_res_q8_tp_f16_tree_impl<16>(W, Xh, conv_w, hist, snap, add_src, block_dst, out, tree_parent, p, sm_c, tgid, lane, sg);
+}
+
+kernel void mtl_nax_wo_conv_res_q8_tp_f16_tree_32(
+    const device uchar* W [[buffer(0)]], device half* Xh [[buffer(1)]], const device float* conv_w [[buffer(2)]],
+    const device float* hist [[buffer(3)]], device float* snap [[buffer(4)]], const device float* add_src [[buffer(5)]],
+    device float* block_dst [[buffer(6)]], device float* out [[buffer(7)]], const device int* tree_parent [[buffer(8)]],
+    constant WoConvResParams& p [[buffer(9)]], uint tgid [[threadgroup_position_in_grid]],
+    ushort lane [[thread_index_in_simdgroup]], ushort sg [[simdgroup_index_in_threadgroup]]
+) {
+    threadgroup float sm_c[4][32 * 32];
+    nax_wo_conv_res_q8_tp_f16_tree_impl<32>(W, Xh, conv_w, hist, snap, add_src, block_dst, out, tree_parent, p, sm_c, tgid, lane, sg);
 }

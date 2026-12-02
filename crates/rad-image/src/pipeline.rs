@@ -306,6 +306,7 @@ impl Flux3Pipeline {
                 d_jc, d_js,
                 d_pred,
             )?;
+            let mut cfg_blended = false;
             if use_cfg {
                 if let (Some((ref d_ntxt, nl)), Some((ref d_ntc, ref d_nts, ref d_njc, ref d_njs)), Some(ref mut d_u)) =
                     (&neg_pack, &neg_rope, &mut d_uncond)
@@ -321,29 +322,35 @@ impl Flux3Pipeline {
                         d_njc, d_njs,
                         d_u,
                     )?;
-                    unsafe { rad_hip::hipStreamSynchronize(self.dit.stream()) };
-                    let n = img_len * in_ch;
-                    let mut p_h = vec![0.0f32; n];
-                    let mut u_h = vec![0.0f32; n];
-                    let pb = unsafe { std::slice::from_raw_parts_mut(p_h.as_mut_ptr() as *mut u8, n * 4) };
-                    let ub = unsafe { std::slice::from_raw_parts_mut(u_h.as_mut_ptr() as *mut u8, n * 4) };
-                    dev_copy_to_host(d_pred, pb)?;
-                    dev_copy_to_host(d_u, ub)?;
-                    for k in 0..n {
-                        p_h[k] = u_h[k] + guidance * (p_h[k] - u_h[k]);
+                    unsafe {
+                        ops_ext::rad_flux_euler_step(
+                            self.dit.stream(),
+                            d_latents.ptr as *mut f32,
+                            d_u.ptr as *const f32,
+                            dt * (1.0 - guidance),
+                            (img_len * in_ch) as i32,
+                        );
+                        ops_ext::rad_flux_euler_step(
+                            self.dit.stream(),
+                            d_latents.ptr as *mut f32,
+                            d_pred.ptr as *const f32,
+                            dt * guidance,
+                            (img_len * in_ch) as i32,
+                        );
                     }
-                    let src = unsafe { std::slice::from_raw_parts(p_h.as_ptr() as *const u8, n * 4) };
-                    dev_copy_from(d_pred, src, None)?;
+                    cfg_blended = true;
                 }
             }
             unsafe {
-                ops_ext::rad_flux_euler_step(
-                    self.dit.stream(),
-                    d_latents.ptr as *mut f32,
-                    d_pred.ptr as *const f32,
-                    dt,
-                    (img_len * in_ch) as i32,
-                );
+                if !cfg_blended {
+                    ops_ext::rad_flux_euler_step(
+                        self.dit.stream(),
+                        d_latents.ptr as *mut f32,
+                        d_pred.ptr as *const f32,
+                        dt,
+                        (img_len * in_ch) as i32,
+                    );
+                }
                 if dbg {
                     rad_hip::hipStreamSynchronize(self.dit.stream());
                 }

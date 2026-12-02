@@ -706,7 +706,7 @@ impl InklingEngine {
                     self.bsc.xq.ptr,
                     self.cfg.n_head as i32, self.cfg.n_head_kv as i32, self.cfg.dh as i32, self.cfg.d_rel as i32,
                     self.cfg.rel_extent as i32, self.cfg.swa_window as i32, if sl.is_swa { 1 } else { 0 },
-                    sl.max_ctx as i32, bi, 1, 1, 1,
+                    sl.max_ctx as i32, bi, 1, 1, k_len,
                 );
                 attn_already_q8 = true;
             }
@@ -813,17 +813,34 @@ impl InklingEngine {
                     sl.max_ctx as i32, self.cfg.qk_clip, self.cfg.rel_clip, self.cfg.log_floor, self.cfg.log_alpha,
                 );
             }
-            if ((cfg!(target_os = "macos") && multi_k >= 4) || (!cfg!(target_os = "macos") && multi_k >= 8)) && self.cfg.n_head == self.cfg.n_head_kv * 3 && self.cfg.dh == 128 {
+            #[cfg(target_os = "macos")]
+            {
+                let k_len = if multi_k > 1 { multi_k as i32 } else { 1 };
+                ops::rad_attn_uni_ex(
+                    s, q, r, sinks, l.attn_rel_bias.ptr as *const f32,
+                    sl.k_cache.ptr, sl.v_cache.ptr,
+                    std::ptr::null(), std::ptr::null(),
+                    gate_out, self.bsc.d_positions.ptr as *const i32, self.bsc.d_seq_ids.ptr as *const i32,
+                    self.bsc.xq.ptr,
+                    self.cfg.n_head as i32, self.cfg.n_head_kv as i32, self.cfg.dh as i32, self.cfg.d_rel as i32,
+                    self.cfg.rel_extent as i32, self.cfg.swa_window as i32, if sl.is_swa { 1 } else { 0 },
+                    sl.max_ctx as i32, bi, 0, 1, k_len,
+                );
+                attn_already_q8 = true;
+            }
+            #[cfg(not(target_os = "macos"))]
+            if multi_k >= 4 && self.cfg.n_head == self.cfg.n_head_kv * 3 && self.cfg.dh == 128 {
                 let n_users = (b / multi_k) as i32;
-                ops::rad_attn_multi_gated_flash(
+                ops::rad_attn_multi_gated_flash_q8(
                     s, q, r, sinks, l.attn_rel_bias.ptr as *const f32,
                     sl.k_cache.ptr as *const u16, sl.v_cache.ptr as *const u16,
                     gate_out, self.bsc.d_seq_ids.ptr as *const i32, self.bsc.d_positions.ptr as *const i32,
-                    attn_out,
+                    self.bsc.xq.ptr,
                     self.cfg.n_head as i32, self.cfg.n_head_kv as i32, self.cfg.dh as i32, self.cfg.d_rel as i32,
                     self.cfg.rel_extent as i32, self.cfg.swa_window as i32, if sl.is_swa { 1 } else { 0 },
                     sl.max_ctx as i32, n_users, multi_k as i32,
                 );
+                attn_already_q8 = true;
             } else {
                 ops::rad_attn_multi_gated_q8(
                     s, q, r, sinks, l.attn_rel_bias.ptr as *const f32,
@@ -1450,14 +1467,14 @@ impl InklingEngine {
             std::ptr::null_mut()
         };
         let seq_eh_off = seq * self.cfg.n_embd * 3;
-        if l.wo.ty == WeightType::Q4_0 && b <= 16 {
+        if l.wo.ty == WeightType::Q4_0 && b <= 32 {
             ops::rad_wo_conv_res_q4_tree(
                 s, l.wo.buf.ptr as *const u8, self.bsc.xq.ptr, o_raw,
                 l.attn_post_conv.ptr as *const f32,
                 (sl.attn_post_hist.ptr as *const f32).add(seq_eh_off),
                 sl.attn_post_snap.ptr as *mut f32, cur, block_dst, ffn_inp, d_par, e, q_dim, bi,
             );
-        } else if l.wo.ty == WeightType::Q8_0 && b <= 16 {
+        } else if l.wo.ty == WeightType::Q8_0 && b <= 32 {
             ops::rad_wo_conv_res_q8_tree(
                 s, l.wo.buf.ptr as *const u8, self.bsc.xq.ptr, o_raw,
                 l.attn_post_conv.ptr as *const f32,

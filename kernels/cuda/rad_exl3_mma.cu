@@ -1817,7 +1817,7 @@ void rad_cuda_exl3_batched_group_mma_f16(
     cudaStream_t stream
 ) {
     int n_blocks = N / 128;
-    int use_m64 = (M >= 32);
+    int use_m64 = (M >= 17);
     int m_blocks = use_m64 ? ((M + 63) / 64) : ((M + 15) / 16);
     int total_blocks = n_blocks * m_blocks * G;
     int split_k = (total_blocks < 64) ? 4 : ((total_blocks < 128) ? 2 : 1);
@@ -1863,7 +1863,7 @@ void rad_cuda_exl3_mma_f16(
     cudaStream_t stream
 ) {
     int n_blocks = N / 128;
-    int use_m64 = (M >= 32);
+    int use_m64 = (M >= 17);
     int m_blocks = use_m64 ? ((M + 63) / 64) : ((M + 15) / 16);
     int total_mn = n_blocks * m_blocks;
     int target_ctas = (M >= 64) ? 48 : 192;
@@ -1906,7 +1906,7 @@ void rad_cuda_exl3_mma_swiglu_f16(
     cudaStream_t stream
 ) {
     int n_blocks = N / 128;
-    int use_m64 = (M >= 32);
+    int use_m64 = (M >= 17);
     int m_blocks = use_m64 ? ((M + 63) / 64) : ((M + 15) / 16);
     int total_mn = n_blocks * m_blocks;
     int target_ctas = (M >= 64) ? 48 : 192;

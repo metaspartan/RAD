@@ -1545,15 +1545,12 @@ kernel void mtl_nax_gemm_i8_128x128_8sg_k128(
     int n_pad = (p.n + 127) & ~127;
     tensor<device int8_t, dextents<int, 2>, tensor_inline> tA(X, dextents<int, 2>(p.k, m_pad));
     tensor<device int8_t, dextents<int, 2>, tensor_inline> tB(W, dextents<int, 2>(p.k, n_pad));
-    constexpr auto desc = matmul2d_descriptor(128, 128, 128, false, true, false, matmul2d_descriptor::mode::multiply_accumulate);
+    constexpr auto desc = matmul2d_descriptor(128, 128, dynamic_extent, false, true, false, matmul2d_descriptor::mode::multiply);
     matmul2d<desc, execution_simdgroups<8>> op;
     auto acc = op.template get_destination_cooperative_tensor<nax_unqual_t<decltype(tA)>, nax_unqual_t<decltype(tB)>, int32_t>();
-    for (ushort e = 0; e < acc.get_capacity(); ++e) acc[e] = 0;
-    for (int k0 = 0; k0 < p.k; k0 += 128) {
-        auto sA = tA.slice(k0, m0);
-        auto sB = tB.slice(k0, n0);
-        op.run(sA, sB, acc);
-    }
+    auto sA = tA.slice(0, m0);
+    auto sB = tB.slice(0, n0);
+    op.run(sA, sB, acc);
     threadgroup_barrier(mem_flags::mem_threadgroup);
     for (ushort e = 0; e < acc.get_capacity(); ++e) {
         if (!acc.is_valid_element(e)) continue;

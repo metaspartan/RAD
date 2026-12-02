@@ -662,7 +662,12 @@ pub(crate) fn run_scheduler(
                         let greedy_tok = last_tok;
                         let mut gram = if pf.job.json_grammar { Some(grammar::JsonGrammarState::new_json()) } else { None };
                         let mut sampling = pf.job.sampling;
-                        let topk_opt = engine.read_batch_topk64(1).ok();
+                        let will_ckpt = pf.job.images.is_empty() && pf.job.prompt_ids.len() >= 128 && prefilling.is_empty() && active.is_empty();
+                        let topk_opt = if (gram.is_none() && !sampling.is_greedy()) || will_ckpt {
+                            engine.read_batch_topk64(1).ok()
+                        } else {
+                            None
+                        };
                         if let Some(ref mut g) = gram {
                             if let Ok(logits) = engine.read_batch_logits(0) {
                                 last_tok = vocab_grammar.select_best_token(&logits, g);
@@ -674,7 +679,7 @@ pub(crate) fn run_scheduler(
                                 last_tok = grammar::sample_from_topk(&tk_vals[..64], &tk_ids[..64], recent, &mut sampling);
                             }
                         }
-                        if pf.job.images.is_empty() && pf.job.prompt_ids.len() >= 128 && prefilling.is_empty() && active.is_empty() {
+                        if will_ckpt {
                             pending_ckpts.push((pf.seq, greedy_tok, topk_opt));
                         }
                         burst_ready.push((pf, last_tok, gram, sampling));

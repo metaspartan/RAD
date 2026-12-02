@@ -1199,13 +1199,12 @@ __global__ void rope_yarn_multi_f16_k(
     sincosf(ang, &sn, &cs);
     sn *= sign;
     int rope_off = head_dim - rope_dim;
-    int h = blockIdx.y * 8 + warp;
-    if (h < n_q_heads) {
+    for (int h = warp; h < n_q_heads; h += 8) {
         half2* p2 = reinterpret_cast<half2*>(q + ((size_t)mr * n_q_heads + h) * head_dim + rope_off);
         float2 xv = __half22float2(p2[i]);
         p2[i] = __float22half2_rn(make_float2(xv.x * cs - xv.y * sn, xv.x * sn + xv.y * cs));
     }
-    if (blockIdx.y == 0 && warp < n_kv_heads) {
+    if (warp < n_kv_heads) {
         half2* p2 = reinterpret_cast<half2*>(k + ((size_t)mr * n_kv_heads + warp) * head_dim + rope_off);
         float2 xv = __half22float2(p2[i]);
         p2[i] = __float22half2_rn(make_float2(xv.x * cs - xv.y * sn, xv.x * sn + xv.y * cs));
@@ -1418,27 +1417,76 @@ __global__ void mqa_attn_sink_causal_multi_f16_k(
         l_sum[j] = attn_sink ? 1.0f : 0.0f;
     }
 
-    __shared__ float wsum[HB][8];
-    __shared__ float s_score[HB];
+    __shared__ float wsum[4][HB][8];
+    __shared__ float s_score[4][HB];
 
-    for (int p = p_start; p < seq_len; ++p) {
+    int p = p_start;
+    for (; p + 3 < seq_len; p += 4) {
+        float2 kv0 = __half22float2(__ldg(reinterpret_cast<const half2*>(kc + (size_t)(p + 0) * 512) + t));
+        float2 kv1 = __half22float2(__ldg(reinterpret_cast<const half2*>(kc + (size_t)(p + 1) * 512) + t));
+        float2 kv2 = __half22float2(__ldg(reinterpret_cast<const half2*>(kc + (size_t)(p + 2) * 512) + t));
+        float2 kv3 = __half22float2(__ldg(reinterpret_cast<const half2*>(kc + (size_t)(p + 3) * 512) + t));
+        #pragma unroll
+        for (int j = 0; j < HB; ++j) {
+            float d0 = fmaf(qx[j], kv0.x, qy[j] * kv0.y);
+            float d1 = fmaf(qx[j], kv1.x, qy[j] * kv1.y);
+            float d2 = fmaf(qx[j], kv2.x, qy[j] * kv2.y);
+            float d3 = fmaf(qx[j], kv3.x, qy[j] * kv3.y);
+            for (int m = 16; m > 0; m >>= 1) {
+                d0 += __shfl_xor_sync(0xFFFFFFFFu, d0, m);
+                d1 += __shfl_xor_sync(0xFFFFFFFFu, d1, m);
+                d2 += __shfl_xor_sync(0xFFFFFFFFu, d2, m);
+                d3 += __shfl_xor_sync(0xFFFFFFFFu, d3, m);
+            }
+            if (lane == 0) {
+                wsum[0][j][warp] = d0;
+                wsum[1][j][warp] = d1;
+                wsum[2][j][warp] = d2;
+                wsum[3][j][warp] = d3;
+            }
+        }
+        __syncthreads();
+        for (int s = warp; s < 4 * HB; s += 8) {
+            int ti = s / HB;
+            int hj = s % HB;
+            float v = (lane < 8) ? wsum[ti][hj][lane] : 0.0f;
+            for (int m = 4; m > 0; m >>= 1) v += __shfl_xor_sync(0xFFFFFFFFu, v, m);
+            if (lane == 0) s_score[ti][hj] = v * scale;
+        }
+        __syncthreads();
+        #pragma unroll
+        for (int j = 0; j < HB; ++j) {
+            float sc0 = s_score[0][j], sc1 = s_score[1][j], sc2 = s_score[2][j], sc3 = s_score[3][j];
+            float nm = fmaxf(m_max[j], fmaxf(fmaxf(sc0, sc1), fmaxf(sc2, sc3)));
+            float alpha = exp2f((m_max[j] - nm) * 1.44269504f);
+            float b0 = exp2f((sc0 - nm) * 1.44269504f);
+            float b1 = exp2f((sc1 - nm) * 1.44269504f);
+            float b2 = exp2f((sc2 - nm) * 1.44269504f);
+            float b3 = exp2f((sc3 - nm) * 1.44269504f);
+            l_sum[j] = l_sum[j] * alpha + (b0 + b1 + b2 + b3);
+            m_max[j] = nm;
+            ax[j] = fmaf(ax[j], alpha, fmaf(b0, kv0.x, fmaf(b1, kv1.x, fmaf(b2, kv2.x, b3 * kv3.x))));
+            ay[j] = fmaf(ay[j], alpha, fmaf(b0, kv0.y, fmaf(b1, kv1.y, fmaf(b2, kv2.y, b3 * kv3.y))));
+        }
+    }
+    for (; p < seq_len; ++p) {
         float2 kv = __half22float2(__ldg(reinterpret_cast<const half2*>(kc + (size_t)p * 512) + t));
         #pragma unroll
         for (int j = 0; j < HB; ++j) {
             float d = fmaf(qx[j], kv.x, qy[j] * kv.y);
             for (int m = 16; m > 0; m >>= 1) d += __shfl_xor_sync(0xFFFFFFFFu, d, m);
-            if (lane == 0) wsum[j][warp] = d;
+            if (lane == 0) wsum[0][j][warp] = d;
         }
         __syncthreads();
         if (warp < HB) {
-            float v = (lane < 8) ? wsum[warp][lane] : 0.0f;
+            float v = (lane < 8) ? wsum[0][warp][lane] : 0.0f;
             for (int m = 4; m > 0; m >>= 1) v += __shfl_xor_sync(0xFFFFFFFFu, v, m);
-            if (lane == 0) s_score[warp] = v * scale;
+            if (lane == 0) s_score[0][warp] = v * scale;
         }
         __syncthreads();
         #pragma unroll
         for (int j = 0; j < HB; ++j) {
-            float score = s_score[j];
+            float score = s_score[0][j];
             float nm = fmaxf(m_max[j], score);
             float alpha = exp2f((m_max[j] - nm) * 1.44269504f);
             float beta = exp2f((score - nm) * 1.44269504f);
@@ -1457,18 +1505,18 @@ __global__ void mqa_attn_sink_causal_multi_f16_k(
             for (int j = 0; j < HB; ++j) {
                 float d = fmaf(qx[j], kv.x, qy[j] * kv.y);
                 for (int m = 16; m > 0; m >>= 1) d += __shfl_xor_sync(0xFFFFFFFFu, d, m);
-                if (lane == 0) wsum[j][warp] = d;
+                if (lane == 0) wsum[0][j][warp] = d;
             }
             __syncthreads();
             if (warp < HB) {
-                float v = (lane < 8) ? wsum[warp][lane] : 0.0f;
+                float v = (lane < 8) ? wsum[0][warp][lane] : 0.0f;
                 for (int m = 4; m > 0; m >>= 1) v += __shfl_xor_sync(0xFFFFFFFFu, v, m);
-                if (lane == 0) s_score[warp] = v * scale;
+                if (lane == 0) s_score[0][warp] = v * scale;
             }
             __syncthreads();
             #pragma unroll
             for (int j = 0; j < HB; ++j) {
-                float score = s_score[j];
+                float score = s_score[0][j];
                 float nm = fmaxf(m_max[j], score);
                 float alpha = exp2f((m_max[j] - nm) * 1.44269504f);
                 float beta = exp2f((score - nm) * 1.44269504f);
@@ -1492,8 +1540,7 @@ extern "C" void rad_cuda_rope_yarn_multi_f16(
     half* q, half* k, int M, int n_q_heads, int n_kv_heads, int head_dim, int rope_dim,
     const int* d_pos, float theta, int orig_len, float sign, cudaStream_t stream
 ) {
-    dim3 grid(M, (n_q_heads + 7) / 8);
-    rope_yarn_multi_f16_k<<<grid, 256, 0, stream>>>(
+    rope_yarn_multi_f16_k<<<M, 256, 0, stream>>>(
         q, k, M, n_q_heads, n_kv_heads, head_dim, rope_dim, d_pos, theta, orig_len, sign
     );
 }
@@ -1608,28 +1655,77 @@ __global__ void mqa_attn_sink_dspark_multi_f16_k(
         l_sum[j] = attn_sink ? 1.0f : 0.0f;
     }
 
-    __shared__ float wsum[HB][8];
-    __shared__ float s_score[HB];
+    __shared__ float wsum[4][HB][8];
+    __shared__ float s_score[4][HB];
 
-    for (int p = p_start; p < q0; ++p) {
+    int p = p_start;
+    for (; p + 3 < q0; p += 4) {
+        float2 kv0 = __half22float2(__ldg(reinterpret_cast<const half2*>(kc + (size_t)((p + 0) % slot_ctx) * 512) + t));
+        float2 kv1 = __half22float2(__ldg(reinterpret_cast<const half2*>(kc + (size_t)((p + 1) % slot_ctx) * 512) + t));
+        float2 kv2 = __half22float2(__ldg(reinterpret_cast<const half2*>(kc + (size_t)((p + 2) % slot_ctx) * 512) + t));
+        float2 kv3 = __half22float2(__ldg(reinterpret_cast<const half2*>(kc + (size_t)((p + 3) % slot_ctx) * 512) + t));
+        #pragma unroll
+        for (int j = 0; j < HB; ++j) {
+            float d0 = fmaf(qx[j], kv0.x, qy[j] * kv0.y);
+            float d1 = fmaf(qx[j], kv1.x, qy[j] * kv1.y);
+            float d2 = fmaf(qx[j], kv2.x, qy[j] * kv2.y);
+            float d3 = fmaf(qx[j], kv3.x, qy[j] * kv3.y);
+            for (int m = 16; m > 0; m >>= 1) {
+                d0 += __shfl_xor_sync(0xFFFFFFFFu, d0, m);
+                d1 += __shfl_xor_sync(0xFFFFFFFFu, d1, m);
+                d2 += __shfl_xor_sync(0xFFFFFFFFu, d2, m);
+                d3 += __shfl_xor_sync(0xFFFFFFFFu, d3, m);
+            }
+            if (lane == 0) {
+                wsum[0][j][warp] = d0;
+                wsum[1][j][warp] = d1;
+                wsum[2][j][warp] = d2;
+                wsum[3][j][warp] = d3;
+            }
+        }
+        __syncthreads();
+        for (int s = warp; s < 4 * HB; s += 8) {
+            int ti = s / HB;
+            int hj = s % HB;
+            float v = (lane < 8) ? wsum[ti][hj][lane] : 0.0f;
+            for (int m = 4; m > 0; m >>= 1) v += __shfl_xor_sync(0xFFFFFFFFu, v, m);
+            if (lane == 0) s_score[ti][hj] = v * scale;
+        }
+        __syncthreads();
+        #pragma unroll
+        for (int j = 0; j < HB; ++j) {
+            float sc0 = s_score[0][j], sc1 = s_score[1][j], sc2 = s_score[2][j], sc3 = s_score[3][j];
+            float nm = fmaxf(m_max[j], fmaxf(fmaxf(sc0, sc1), fmaxf(sc2, sc3)));
+            float alpha = exp2f((m_max[j] - nm) * 1.44269504f);
+            float b0 = exp2f((sc0 - nm) * 1.44269504f);
+            float b1 = exp2f((sc1 - nm) * 1.44269504f);
+            float b2 = exp2f((sc2 - nm) * 1.44269504f);
+            float b3 = exp2f((sc3 - nm) * 1.44269504f);
+            l_sum[j] = l_sum[j] * alpha + (b0 + b1 + b2 + b3);
+            m_max[j] = nm;
+            ax[j] = fmaf(ax[j], alpha, fmaf(b0, kv0.x, fmaf(b1, kv1.x, fmaf(b2, kv2.x, b3 * kv3.x))));
+            ay[j] = fmaf(ay[j], alpha, fmaf(b0, kv0.y, fmaf(b1, kv1.y, fmaf(b2, kv2.y, b3 * kv3.y))));
+        }
+    }
+    for (; p < q0; ++p) {
         int slot = p % slot_ctx;
         float2 kv = __half22float2(__ldg(reinterpret_cast<const half2*>(kc + (size_t)slot * 512) + t));
         #pragma unroll
         for (int j = 0; j < HB; ++j) {
             float d = fmaf(qx[j], kv.x, qy[j] * kv.y);
             for (int m = 16; m > 0; m >>= 1) d += __shfl_xor_sync(0xFFFFFFFFu, d, m);
-            if (lane == 0) wsum[j][warp] = d;
+            if (lane == 0) wsum[0][j][warp] = d;
         }
         __syncthreads();
         if (warp < HB) {
-            float v = (lane < 8) ? wsum[warp][lane] : 0.0f;
+            float v = (lane < 8) ? wsum[0][warp][lane] : 0.0f;
             for (int m = 4; m > 0; m >>= 1) v += __shfl_xor_sync(0xFFFFFFFFu, v, m);
-            if (lane == 0) s_score[warp] = v * scale;
+            if (lane == 0) s_score[0][warp] = v * scale;
         }
         __syncthreads();
         #pragma unroll
         for (int j = 0; j < HB; ++j) {
-            float score = s_score[j];
+            float score = s_score[0][j];
             float nm = fmaxf(m_max[j], score);
             float alpha = exp2f((m_max[j] - nm) * 1.44269504f);
             float beta = exp2f((score - nm) * 1.44269504f);
@@ -1646,18 +1742,18 @@ __global__ void mqa_attn_sink_dspark_multi_f16_k(
         for (int j = 0; j < HB; ++j) {
             float d = fmaf(qx[j], kv.x, qy[j] * kv.y);
             for (int m = 16; m > 0; m >>= 1) d += __shfl_xor_sync(0xFFFFFFFFu, d, m);
-            if (lane == 0) wsum[j][warp] = d;
+            if (lane == 0) wsum[0][j][warp] = d;
         }
         __syncthreads();
         if (warp < HB) {
-            float v = (lane < 8) ? wsum[warp][lane] : 0.0f;
+            float v = (lane < 8) ? wsum[0][warp][lane] : 0.0f;
             for (int m = 4; m > 0; m >>= 1) v += __shfl_xor_sync(0xFFFFFFFFu, v, m);
-            if (lane == 0) s_score[warp] = v * scale;
+            if (lane == 0) s_score[0][warp] = v * scale;
         }
         __syncthreads();
         #pragma unroll
         for (int j = 0; j < HB; ++j) {
-            float score = s_score[j];
+            float score = s_score[0][j];
             float nm = fmaxf(m_max[j], score);
             float alpha = exp2f((m_max[j] - nm) * 1.44269504f);
             float beta = exp2f((score - nm) * 1.44269504f);

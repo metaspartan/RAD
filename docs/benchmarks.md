@@ -39,7 +39,7 @@ Measured on an idle Apple M5 Max (128 GB), `max_tokens=256`, `temperature=0.0`, 
 | **No-Spec Prefill (`pp512` / `pp2048`)** | **`3,339.9`** / **`5,274.6 tok/s`** (`31.8 ms` short TTFT; `K_M`: `3,214.5` / `5,139.2`) | `2,501.5` / `3,476.8` *(prev RAD)* | **`+33.5%` / `+51.7%`** via lazy `24.5 GB` W8A8 NAX MoE + `64x128` dynamic-K `I8` dense GEMM (`116.9 TOPS`) + direct INT8 Q8KV FlashAttention |
 | **Long-Context `2K` / `3.3K` / `4K` / `7.3K` (Hybrid `K=128`)** | **`1,440.1`** / **`1,490.3`** / **`1,340.6`** / **`1,048.6 tok/s`** | `885` / - / `790` / `735` *(prev RAD)* | **`+63%` / `+70%` / `+43%`** via `Q4_0_TP` `b <= 128` MoE + register-dequant LM head + fused QKVRG |
 | **Multi-User `B=4` / `B=8` / `B=16` (DFlash 2 `K=8`)** | **`843.1`** / **`1,292.2`** / **`1,645.5 agg tok/s`** (`210.8` / `161.5` / `102.8/user`) | `613.2` / `1,078.7` / `1,334.8` *(prev RAD)* | **`+37.5%`** (`B=4`) / **`+19.8%`** (`B=8`) / **`+23.3%`** (`B=16`) via `b <= 128` fused MoE router + zero-Q8_1 NAX + packed multi-user prefill LM-head gather + adaptive `K=4/6/8` |
-| **Multi-User `B=4` / `B=8` / `B=16` (Hybrid)** | **`1,906.5`** / **`2,525.6`** / **`2,739.7 agg tok/s`** | `1,827.3` / `2,291.9` / `2,455.7` *(prev RAD)* | **`+4.3%` / `+10.2%` / `+11.6%`** continuous batching + hybrid verification |
+| **Multi-User `B=4` / `B=8` / `B=16` (Hybrid)** | **`2,076.8`** / **`2,985.6`** / **`3,608.4 agg tok/s`** | `1,906.5` / `2,525.6` / `2,739.7` *(prev RAD)* | **`+8.9%` / `+18.2%` / `+31.7%`** via fixed NAX multi-user Q8KV + zero-quantize SWA FlashAttn + `tree_alpha=0` (`106.9 tok/s` prose, `5,335 tok/s` 4K PP) |
 | **Multi-User `B=8` / `B=16` / `B=32` (No-Spec)** | **`675.6`** / **`1,301.1`** / **`2,038.7 agg tok/s`** | `1,235.0` *(prev `B=32`)* | **`+65.1%`** on `B=32` (`15.7 ms` ITL, `63.7 tok/s/user`) |
 
 ### Apple M5 Max Multi-User Continuous Batching (All Models, Live HTTP SSE & `rad bench`)
@@ -52,7 +52,7 @@ Continuous multi-user batching is supported across `InklingEngine` (up to 16 con
 | --- | ---: | ---: | ---: | ---: | ---: |
 | **Inkling-2-Mini (`UD-Q4_K_XL-v2` + DFlash 2 `K=8`)** | `224.1` (`302.3` pk) | **`843.1`** (`210.8/u`) | **`1,292.2`** (`161.5/u`) | **`1,645.5 tok/s`** (`102.8/u`) | **`+19.8%`** `B=8` / **`8.34x`** vs initial |
 | **Inkling-2-Mini (Live SSE, 16 Distinct Prompts, Adaptive `K`)** | **`244.6`** (`37.1 ms`) | **`280.5`** (`70.1/u`, `71.2 ms`) | **`350.0`** (`43.7/u`, **`203.1 ms`**) | **`500.3 tok/s`** (`31.3/u`, `286.8 ms`) | **`3.54x` faster `B=8` TTFT** (`+36%` vs `K=8`, `+27%` vs No-Spec) |
-| **Inkling-2-Mini (`UD-Q4_K_XL-v2` Hybrid)** | `1,490.3` *(3.3K)* | **`1,906.5`** (`476.6/u`) | **`2,525.6`** (`315.7/u`) | **`2,739.7 tok/s`** (`171.2/u`) | **`+11.6%` vs prev** |
+| **Inkling-2-Mini (`UD-Q4_K_XL-v2` Hybrid)** | `1,490.3` *(3.3K)* | **`2,076.8`** (`519.2/u`) | **`2,985.6`** (`373.2/u`) | **`3,608.4 tok/s`** (`225.5/u`) | **`+31.7%` vs prev** (NAX Q8KV + fused SWA) |
 | **LFM3-1.7B (`Q4_0`, ShortConv + GQA, Live SSE)** | `306.5` | **`612.2`** (`153.1/u`) | **`1,157.8`** (`144.7/u`) | **`1,810.1 tok/s`** (`113.1/u`) | **`5.91x`** |
 | **Ternary-Bonsai-1.7B (`PQ2_0`, GQA, Live SSE)** | `453.4` | **`806.9`** (`201.7/u`) | **`845.3`** (`105.7/u`) | **`1,029.8 tok/s`** (`64.4/u`) | **`2.27x`** (`b4/b8/b16_f16`) |
 | **Ternary-Bonsai-2.5-27B (`PQ2_0`, GDN+GQA, Live SSE)** | `58.1` | **`108.5`** (`27.1/u`) | **`102.4`** (`12.8/u`) | **`166.1 tok/s`** (`10.4/u`) | **`2.86x`** (`b4/b8/b16_f16`) |
@@ -89,13 +89,13 @@ End-to-end wall time including Qwen3 text encoding (cold prompt + 16-entry LRU w
 
 End-to-end PNG generation (same `flux-3-image-klein-Q4_K_M.gguf` + VAE + Qwen3 text encoder, zero-copy stored-deflate PNG; W8A8 INT8 WMMA/cuBLAS DiT + cached `Xi8` activation reuse across `Q/K/V/ff_in` + W8A8 INT8 `rad_vae_conv2d` on ROCm & CUDA):
 
-| Resolution | Steps | AMD R9700 Baseline -> **v0.39 (W8A8 WMMA DiT + W8A8 CHW VAE)** | NVIDIA DGX Spark Baseline -> **v0.39 (W8A8 INT8 cuBLAS DiT + W8A8 VAE)** |
+| Resolution | Steps | AMD R9700 Baseline -> **v0.40 (W8A8 WMMA DiT + Coalesced Tiled CHW VAE)** | NVIDIA DGX Spark Baseline -> **v0.40 (W8A8 INT8 cuBLAS DiT + Tiled CHW VAE)** |
 | --- | ---: | ---: | ---: |
-| `512x512` | 4 | `0.864 s` -> **`0.77 s`** (`1.12x`, `201 ms` VAE) | `2.065 s` -> **`1.055 s`** warm / `1.89 s` cold (`1.96x`) |
+| `512x512` | 4 | `0.864 s` -> **`0.67 s`** (`1.29x`, **`97 ms` VAE, `2.07x` faster VAE**) | `2.065 s` -> **`1.055 s`** warm / **`1.74 s`** cold (`280 ms` VAE) |
 | `512x512` | 16 | `2.755 s` -> **`2.421 s`** (`1.14x`) | `7.404 s` -> **`3.351 s`** (`2.21x`) |
-| `1024x1024` | 4 | `3.896 s` -> **`3.35 s`** (`1.16x`, `824 ms` VAE) | `9.776 s` -> **`4.610 s`** warm / `5.56 s` cold (`2.12x`) |
+| `1024x1024` | 4 | `3.896 s` -> **`2.94 s`** (`1.33x`, **`411 ms` VAE, `2.00x` faster VAE**) | `9.776 s` -> **`4.610 s`** warm / **`5.19 s`** cold (`1.085 s` VAE, `-375 ms`) |
 | `1024x1024` | 16 | `12.690 s` -> **`11.121 s`** (`1.14x`) | `35.608 s` -> **`14.842 s`** (`2.40x`) |
-| `2048x2048` (`2K`) | 4 | `28.287 s` -> **`23.42 s`** (`1.21x`, `4.02 s` VAE) | **`42.588 s`** warm / `43.34 s` cold |
+| `2048x2048` (`2K`) | 4 | `28.287 s` -> **`21.57 s`** (`1.31x`, **`2.12 s` VAE, `1.90x` faster VAE**) | **`42.588 s`** warm / `43.34 s` cold |
 | `3840x2160` (`4K`) | 4 | `105.985 s` -> **`73.716 s`** (`1.44x`) | **`143.608 s`** |
 | Cold Pipeline Load | - | **`3.46 s`** | **`4.43 s`** |
 
@@ -217,7 +217,7 @@ Measured on the same AMD Radeon AI PRO R9700 (32 GB) and same `Inkling-2-Mini-UD
 | `B=8` No-Spec / DFlash 2 / Hybrid `K=128` | **643.6** / **791.0** / **3,867.1 agg tok/s** | `80.4` / `98.9` / `483.4 tok/s/user` |
 | `B=16` No-Spec / DFlash 2 / Hybrid `K=64` | **926.3** / **1,174.4** / **4,103.8 agg tok/s** | `57.9` / `73.4` / `256.5 tok/s/user` |
 | `B=32` / `B=64` / `B=128` No-Spec | **1,277.8** / **1,162.2** / **1,856.0 agg tok/s** | Continuous batching + Paged KV |
-| Live SSE (`B=1` / `B=4` / `B=8` Distinct Prompts, Adaptive `K`) | **229.0** / **237.9** / **340.9 agg tok/s** | **`40.6 ms`** / **`78.5 ms`** / **`129.6 ms`** TTFT (`+23.7%` `B=8` agg, `-25%` to `-31%` TTFT) |
+| Live SSE (`B=1` / `B=4` / `B=8` Distinct Prompts, Fused Q8 SWA + Adaptive `K`) | **229.0** (`148.7` code) / **265.7** / **381.2 agg tok/s** | **`40.6-44.1 ms`** / **`80.1 ms`** / **`108.6 ms`** TTFT (`+11.8%` `B=8` agg, `-16%` TTFT) |
 | Live SSE (`B=1` edit / `B=8` concurrent `temp=0.2`) | **1,074.8** / **3,306.5 agg tok/s** | `100.00%` bit-exact parity at `temp=0.0` |
 
 ---
@@ -241,12 +241,11 @@ Partitioning the existing `65,536`-token KV pool dynamically into `8 x 8,192` sl
 
 | Concurrency (Live HTTP SSE, Distinct Prompts) | Aggregate Decode (`tok/s`) | Per-User (`tok/s`) | Avg TTFT (Min) | Speedup vs Previous / Serialized Server |
 | --- | ---: | ---: | ---: | ---: |
-| `B=1` Warm (`DSpark MTP`) | **`80.1 tok/s`** | `80.1` | **`33.4 ms`** | **`+23.6%`** dec / **`2.65x`** TTFT vs `64.8` (`88.4 ms`) |
-| `B=2` Concurrent | **`49.2 tok/s`** | `24.6` | **`55.5 ms`** (`55.5 ms`) | **`+15.5%`** agg / **`2.07x`** TTFT vs `42.6` (`115.1 ms`) |
-| `B=4` Cold (4 Distinct Prompts) | **`73.6 tok/s`** | `18.4` | **`125.5 ms`** (`32.6 ms`) | **`+15.4%`** vs prev (`63.8`) / **`47.5x` lower TTFT** vs serialized |
-| `B=4` Warm (Multi-Slot Prefix Cache) | **`75.5 tok/s`** | `18.9` | **`126.6 ms`** (`62.4 ms`) | **`+19.8%`** agg vs prev (`63.0`) |
-| `B=8` Cold (8 Distinct Prompts) | **`105.5 tok/s`** | `13.2` | **`157.0 ms`** (`40.7 ms`) | **`+22.2%`** agg / **`-44.6%`** TTFT vs prev (`86.3` / `283.5 ms`) |
-| `B=8` Warm (Multi-Slot Prefix Cache) | **`108.1 tok/s`** | `13.5` | **`139.1 ms`** (`40.5 ms`) | **`+18.5%`** agg (`2.77x` vs serialized) / **`-25.7%`** TTFT (`187.3 ms`) |
+| `B=1` Warm (`DSpark MTP`) | **`80.1 tok/s`** (`50.6` cold code) | `80.1` | **`33.4-40.3 ms`** | **`+13.5%`** code (`44.6 -> 50.6`), skipped redundant TCP slot/pos syncs |
+| `B=2` Concurrent | **`73.7 tok/s`** | `36.9` | **`40.4 ms`** (`138.3 ms` med) | **`+49.8%`** agg vs prev (`49.2`) via 4x-tiled MQA + single-block RoPE |
+| `B=4` Concurrent (4 Distinct Prompts) | **`90.2 tok/s`** | `22.5` | **`37.1 ms`** min | **`+19.5%`** agg vs prev (`75.5`) via `use_m64` (`M >= 17`, `2x` less weight BW) |
+| `B=8` Cold (8 Distinct Prompts) | **`114.3 tok/s`** | `14.3` | **`34.5 ms`** min | **`+8.3%`** agg vs prev (`105.5`) |
+| `B=8` Warm (Multi-Slot Prefix Cache) | **`123.5 tok/s`** | `15.4` | **`178.8 ms`** med (`-58%`) | **`+14.2%`** agg vs prev (`108.1`) / **`3.17x`** vs serialized |
 
 ---
 

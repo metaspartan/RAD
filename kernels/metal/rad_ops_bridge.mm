@@ -648,10 +648,13 @@ int rad_gemm_q4_0_sudot4(hipStream_t s, const uint8_t* w, const void* xq, float*
                     const void* ibufs[5] = {wi8, xi8_p, y, sw, sx_p};
                     if (g_flux_i8_mode != 0 && n >= 16384 && b >= 256 && (n & 127) == 0 && (k & 127) == 0) {
                         g_flux_f16_tag = y;
-                        rad_mtl_dispatch(s, "mtl_nax_gemm_i8_64x128_4sg_dyn_f16", cdiv(n, 128), cdiv(b, 64), 1, 128, 1, 1, ibufs, 5, &p, sizeof(p));
+                        if (b >= 2048) rad_mtl_dispatch(s, "mtl_nax_gemm_i8_128x128_8sg_dyn_f16", 16, cdiv((int)(cdiv(n, 128) * cdiv(b, 128)), 16), 1, 256, 1, 1, ibufs, 5, &p, sizeof(p));
+                        else rad_mtl_dispatch(s, "mtl_nax_gemm_i8_64x128_4sg_dyn_f16", cdiv(n, 128), cdiv(b, 64), 1, 128, 1, 1, ibufs, 5, &p, sizeof(p));
                     } else if (g_flux_i8_mode != 0 && n >= 16384 && b >= 256 && (k & 127) == 0) {
                         g_flux_f16_tag = y;
                         rad_mtl_dispatch(s, "mtl_nax_gemm_i8_128x64_f16", 16, cdiv((int)(cdiv(n, 64) * cdiv(b, 128)), 16), 1, 128, 1, 1, ibufs, 5, &p, sizeof(p));
+                    } else if ((n & 127) == 0 && b >= 2048 && (k & 127) == 0 && g_flux_i8_mode != 0) {
+                        rad_mtl_dispatch(s, "mtl_nax_gemm_i8_128x128_8sg_dyn", 16, cdiv((int)(cdiv(n, 128) * cdiv(b, 128)), 16), 1, 256, 1, 1, ibufs, 5, &p, sizeof(p));
                     } else if ((n & 127) == 0 && b >= 256 && (n <= 8192 || g_flux_i8_mode != 0)) {
                         uint32_t gx = (n >= 4096) ? cdiv(n, 128) : cdiv(b, 64), gy = (n >= 4096) ? cdiv(b, 64) : cdiv(n, 128);
                         rad_mtl_dispatch(s, "mtl_nax_gemm_i8_64x128_4sg_dyn", gx, gy, 1, 128, 1, 1, ibufs, 5, &p, sizeof(p));
@@ -1867,12 +1870,12 @@ fallback_tree:
 }
 
 int rad_wo_conv_res_q4_tree(hipStream_t s, const uint8_t* w, const void* xq, float* o_raw, const float* conv_w, const float* hist, float* snap, const float* add_src, float* block_dst, float* out, const int* tree_parent, int n_embd, int q_dim, int b) {
-    if (g_tp_q4.count(w) > 0 && rad_mtl_has_nax() && (q_dim & 31) == 0 && b >= 2 && b <= 16) {
+    if (g_tp_q4.count(w) > 0 && rad_mtl_has_nax() && (q_dim & 31) == 0 && b >= 2 && b <= 32) {
         void* xh = find_xf16_slot(xq);
         if (xh != nullptr) {
             const void* fbufs[9] = {w, xh, conv_w, hist, snap, add_src, block_dst, out, tree_parent};
             WoConvResParams p{n_embd, q_dim, b, 1, snap != nullptr ? 1 : 0, block_dst != nullptr ? 1 : 0};
-            rad_mtl_dispatch(s, "mtl_nax_wo_conv_res_q4_tp_f16_tree", cdiv(n_embd, 32), 1, 1, 128, 1, 1, fbufs, 9, &p, sizeof(p));
+            rad_mtl_dispatch(s, b <= 16 ? "mtl_nax_wo_conv_res_q4_tp_f16_tree" : "mtl_nax_wo_conv_res_q4_tp_f16_tree_32", cdiv(n_embd, 32), 1, 1, 128, 1, 1, fbufs, 9, &p, sizeof(p));
             return 0;
         }
     }
@@ -1881,13 +1884,13 @@ int rad_wo_conv_res_q4_tree(hipStream_t s, const uint8_t* w, const void* xq, flo
 }
 
 int rad_wo_conv_res_q8_tree(hipStream_t s, const uint8_t* w, const void* xq, float* o_raw, const float* conv_w, const float* hist, float* snap, const float* add_src, float* block_dst, float* out, const int* tree_parent, int n_embd, int q_dim, int b) {
-    if (rad_mtl_has_nax() && (n_embd & 31) == 0 && (q_dim & 31) == 0 && b >= 2 && b <= 16) {
+    if (rad_mtl_has_nax() && (n_embd & 31) == 0 && (q_dim & 31) == 0 && b >= 2 && b <= 32) {
         void* xh = find_xf16_slot(xq);
         if (xh != nullptr) {
             void* wtp = get_cached_q8_tp(w, n_embd, q_dim);
             const void* fbufs[9] = {wtp, xh, conv_w, hist, snap, add_src, block_dst, out, tree_parent};
             WoConvResParams p{n_embd, q_dim, b, 0, snap != nullptr ? 1 : 0, block_dst != nullptr ? 1 : 0};
-            rad_mtl_dispatch(s, "mtl_nax_wo_conv_res_q8_tp_f16_tree", cdiv(n_embd, 32), 1, 1, 128, 1, 1, fbufs, 9, &p, sizeof(p));
+            rad_mtl_dispatch(s, b <= 16 ? "mtl_nax_wo_conv_res_q8_tp_f16_tree" : "mtl_nax_wo_conv_res_q8_tp_f16_tree_32", cdiv(n_embd, 32), 1, 1, 128, 1, 1, fbufs, 9, &p, sizeof(p));
             return 0;
         }
     }

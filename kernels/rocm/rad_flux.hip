@@ -1624,22 +1624,15 @@ extern "C" __global__ void rocm_vae_pack_w_i8_k(const float* __restrict__ w, int
     }
 }
 
-extern "C" __global__ void rocm_vae_im2col_i8_k(
-    const float* __restrict__ x, int8_t* __restrict__ xi8, float* __restrict__ sx,
-    int cin, int hin, int win, int wout, int kh, int kw, int stride, int pad,
-    int y0, int spix, int k_raw, int k_pad)
-{
+extern "C" __global__ void rocm_vae_im2col_i8_k(const float* __restrict__ x, int8_t* __restrict__ xi8, float* __restrict__ sx, int cin, int hin, int win, int wout, int kh, int kw, int stride, int pad, int y0, int spix, int k_raw, int k_pad) {
     int p = blockIdx.x;
     if (p >= spix) return;
-    int tid = threadIdx.x, lane = tid & 31, wid = tid >> 5;
-    int oy = y0 + p / wout, ox = p % wout, khw = kh * kw;
+    int tid = threadIdx.x, lane = tid & 31, wid = tid >> 5, oy = y0 + p / wout, ox = p % wout, khw = kh * kw;
     size_t hw = (size_t)hin * win;
     float amax = 0.0f;
     for (int k = tid; k < k_raw; k += 128) {
-        int ci = k / khw, rem = k - ci * khw, ky = rem / kw, kx = rem - ky * kw;
-        int iy = oy * stride + ky - pad, ix = ox * stride + kx - pad;
-        float v = (iy >= 0 && iy < hin && ix >= 0 && ix < win) ? x[(size_t)ci * hw + (size_t)iy * win + ix] : 0.0f;
-        amax = fmaxf(amax, fabsf(v));
+        int ci = k / khw, rem = k - ci * khw, ky = rem / kw, kx = rem - ky * kw, iy = oy * stride + ky - pad, ix = ox * stride + kx - pad;
+        if (iy >= 0 && iy < hin && ix >= 0 && ix < win) amax = fmaxf(amax, fabsf(x[(size_t)ci * hw + (size_t)iy * win + ix]));
     }
     for (int off = 16; off > 0; off >>= 1) amax = fmaxf(amax, __shfl_xor(amax, off, 32));
     __shared__ float sm[4];
@@ -1647,8 +1640,7 @@ extern "C" __global__ void rocm_vae_im2col_i8_k(
     __syncthreads();
     if (wid == 0) {
         float g = (lane < 4) ? sm[lane] : 0.0f;
-        g = fmaxf(g, __shfl_xor(g, 2, 32));
-        g = fmaxf(g, __shfl_xor(g, 1, 32));
+        g = fmaxf(g, __shfl_xor(g, 2, 32)); g = fmaxf(g, __shfl_xor(g, 1, 32));
         if (lane == 0) { sm[0] = (g > 1e-8f) ? (127.0f / g) : 0.0f; sx[p] = g * (1.0f / 127.0f); }
     }
     __syncthreads();
@@ -1656,12 +1648,70 @@ extern "C" __global__ void rocm_vae_im2col_i8_k(
     int8_t* dst = xi8 + (size_t)p * k_pad;
     for (int k = tid; k < k_pad; k += 128) {
         if (k < k_raw) {
-            int ci = k / khw, rem = k - ci * khw, ky = rem / kw, kx = rem - ky * kw;
-            int iy = oy * stride + ky - pad, ix = ox * stride + kx - pad;
+            int ci = k / khw, rem = k - ci * khw, ky = rem / kw, kx = rem - ky * kw, iy = oy * stride + ky - pad, ix = ox * stride + kx - pad;
             float v = (iy >= 0 && iy < hin && ix >= 0 && ix < win) ? x[(size_t)ci * hw + (size_t)iy * win + ix] : 0.0f;
             int q = __float2int_rn(v * inv);
             dst[k] = (int8_t)(q > 127 ? 127 : (q < -127 ? -127 : q));
         } else dst[k] = 0;
+    }
+}
+
+extern "C" __global__ void rocm_vae_im2col_3x3_i8_k(const float* __restrict__ x, int8_t* __restrict__ xi8, float* __restrict__ sx, int cin, int hin, int win, int wout, int y0, int k_raw, int k_pad) {
+    int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31, ox0 = blockIdx.x * 32, oy = y0 + blockIdx.y, ox = ox0 + lane, n_px = min(32, wout - ox0), p0 = blockIdx.y * wout + ox0;
+    size_t hw = (size_t)hin * win;
+    __shared__ float sm_r[4][3][34], sm_am[4][32];
+    __shared__ int8_t sm_t[32][36];
+    auto load3 = [&](int w, int ci) {
+        size_t cb = (size_t)ci * hw;
+        #pragma unroll
+        for (int r = 0; r < 3; ++r) {
+            int iy = oy + r - 1; bool vy = (iy >= 0 && iy < hin);
+            const float* rp = vy ? (x + cb + (size_t)iy * win) : nullptr;
+            sm_r[w][r][lane + 1] = (vy && ox < win) ? rp[ox] : 0.0f;
+            if (lane == 0) sm_r[w][r][0] = (vy && ox0 > 0) ? rp[ox0 - 1] : 0.0f;
+            if (lane == 31) sm_r[w][r][33] = (vy && ox0 + 32 < win) ? rp[ox0 + 32] : 0.0f;
+        }
+    };
+    float am = 0.0f;
+    for (int c0 = 0; c0 < cin; c0 += 4) {
+        int ci = c0 + warp;
+        if (ci < cin) load3(warp, ci);
+        __syncthreads();
+        if (ci < cin) for (int r = 0; r < 3; ++r) am = fmaxf(am, fmaxf(fabsf(sm_r[warp][r][lane]), fmaxf(fabsf(sm_r[warp][r][lane + 1]), fabsf(sm_r[warp][r][lane + 2]))));
+        __syncthreads();
+    }
+    sm_am[warp][lane] = am;
+    __syncthreads();
+    if (warp == 0) {
+        float g = fmaxf(fmaxf(sm_am[0][lane], sm_am[1][lane]), fmaxf(sm_am[2][lane], sm_am[3][lane]));
+        if (lane < n_px) sx[p0 + lane] = g * (1.0f / 127.0f);
+        sm_am[0][lane] = (g > 1e-8f) ? (127.0f / g) : 0.0f;
+    }
+    __syncthreads();
+    float inv = sm_am[0][lane];
+    for (int c0 = 0; c0 < cin; c0 += 4) {
+        int ci = c0 + warp;
+        if (ci < cin) load3(warp, ci);
+        __syncthreads();
+        if (ci < cin) {
+            int base = warp * 9;
+            for (int r = 0; r < 3; ++r) for (int c = 0; c < 3; ++c) {
+                int q = __float2int_rn(sm_r[warp][r][lane + c] * inv);
+                sm_t[lane][base + r * 3 + c] = (int8_t)(q > 127 ? 127 : (q < -127 ? -127 : q));
+            }
+        }
+        __syncthreads();
+        int n_k = min(4, cin - c0) * 9, k_off = c0 * 9;
+        for (int px = warp; px < n_px; px += 4) {
+            int8_t* dst = xi8 + (size_t)(p0 + px) * k_pad + k_off;
+            if (lane < n_k) dst[lane] = sm_t[px][lane];
+            if (lane + 32 < n_k) dst[lane + 32] = sm_t[px][lane + 32];
+        }
+        __syncthreads();
+    }
+    if (k_pad > k_raw) for (int px = warp; px < n_px; px += 4) {
+        int8_t* dst = xi8 + (size_t)(p0 + px) * k_pad;
+        for (int k = k_raw + lane; k < k_pad; k += 32) dst[k] = 0;
     }
 }
 
@@ -1674,72 +1724,79 @@ extern "C" __global__ void rocm_gemm_w8a8_wmma128_vae_chw_k(
     int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31, col = lane & 15, half = lane >> 4;
     int wm = warp >> 1, wn = warp & 1, blk_n0 = blockIdx.x * 128, blk_b0 = blockIdx.y * 128;
     if (blk_n0 >= n || blk_b0 >= B) return;
-    __shared__ int32_t sm_x[2][128][9];
-    __shared__ int32_t sm_w[2][128][9];
+    __shared__ union {
+        struct { int32_t x[2][128][9]; int32_t w[2][128][9]; } k;
+        float out[32][128];
+    } sm;
     int lr = tid >> 1, lc4 = (tid & 1) << 2, bg = blk_b0 + lr, ng = blk_n0 + lr;
     auto load_tile = [&](int buf, int k0) {
         int4 xv = (bg < B) ? *reinterpret_cast<const int4*>(X_i8 + (size_t)bg * k + k0 + lc4 * 4) : make_int4(0, 0, 0, 0);
-        sm_x[buf][lr][lc4 + 0] = xv.x; sm_x[buf][lr][lc4 + 1] = xv.y; sm_x[buf][lr][lc4 + 2] = xv.z; sm_x[buf][lr][lc4 + 3] = xv.w;
+        sm.k.x[buf][lr][lc4] = xv.x; sm.k.x[buf][lr][lc4 + 1] = xv.y; sm.k.x[buf][lr][lc4 + 2] = xv.z; sm.k.x[buf][lr][lc4 + 3] = xv.w;
         int4 wv = (ng < n) ? *reinterpret_cast<const int4*>(W_i8 + (size_t)ng * k + k0 + lc4 * 4) : make_int4(0, 0, 0, 0);
-        sm_w[buf][lr][lc4 + 0] = wv.x; sm_w[buf][lr][lc4 + 1] = wv.y; sm_w[buf][lr][lc4 + 2] = wv.z; sm_w[buf][lr][lc4 + 3] = wv.w;
+        sm.k.w[buf][lr][lc4] = wv.x; sm.k.w[buf][lr][lc4 + 1] = wv.y; sm.k.w[buf][lr][lc4 + 2] = wv.z; sm.k.w[buf][lr][lc4 + 3] = wv.w;
     };
     wmma_i8_f c0[4], c1[4];
-    #pragma unroll
     for (int j = 0; j < 4; ++j) { c0[j] = {0,0,0,0,0,0,0,0}; c1[j] = {0,0,0,0,0,0,0,0}; }
     int xm0 = wm * 32 + col, xm1 = wm * 32 + 16 + col, wn0 = wn * 64 + col;
-    load_tile(0, 0);
-    __syncthreads();
+    load_tile(0, 0); __syncthreads();
     for (int k0 = 0, step = 0; k0 < k; k0 += 32, ++step) {
         int cur = step & 1, nxt = cur ^ 1;
         if (k0 + 32 < k) load_tile(nxt, k0 + 32);
-        #pragma unroll
         for (int ks = 0; ks < 2; ++ks) {
             int ko = ks * 4 + half * 2;
-            wmma_i2_f ax0 = {sm_x[cur][xm0][ko], sm_x[cur][xm0][ko + 1]};
-            wmma_i2_f ax1 = {sm_x[cur][xm1][ko], sm_x[cur][xm1][ko + 1]};
-            #pragma unroll
+            wmma_i2_f ax0 = {sm.k.x[cur][xm0][ko], sm.k.x[cur][xm0][ko + 1]};
+            wmma_i2_f ax1 = {sm.k.x[cur][xm1][ko], sm.k.x[cur][xm1][ko + 1]};
             for (int j = 0; j < 4; ++j) {
-                wmma_i2_f bw = {sm_w[cur][wn0 + j * 16][ko], sm_w[cur][wn0 + j * 16][ko + 1]};
+                wmma_i2_f bw = {sm.k.w[cur][wn0 + j * 16][ko], sm.k.w[cur][wn0 + j * 16][ko + 1]};
                 c0[j] = rad_wmma_i32_16x16x16_iu8(true, ax0, true, bw, c0[j], false);
                 c1[j] = rad_wmma_i32_16x16x16_iu8(true, ax1, true, bw, c1[j], false);
             }
         }
         if (k0 + 32 < k) __syncthreads();
     }
-    float sw_c[4], bi_c[4];
-    size_t hw = (size_t)hout * wout;
-    size_t y_base = (size_t)y0 * wout;
-    #pragma unroll
+    __syncthreads();
+    float sw_c[4], bi_c[4], sx0[8], sx1[8];
+    size_t hw = (size_t)hout * wout, y_base = (size_t)y0 * wout;
     for (int j = 0; j < 4; ++j) {
         int rn = blk_n0 + wn * 64 + j * 16 + col;
-        sw_c[j] = (rn < n) ? sw[rn] : 0.0f;
-        bi_c[j] = (has_bias && rn < n) ? bias[rn] : 0.0f;
+        sw_c[j] = (rn < n) ? sw[rn] : 0.0f; bi_c[j] = (has_bias && rn < n) ? bias[rn] : 0.0f;
     }
-    int bt0 = blk_b0 + wm * 32 + half * 8;
-    #pragma unroll
+    int lm0 = wm * 32 + half * 8, lm1 = lm0 + 16;
     for (int i = 0; i < 8; ++i) {
-        int bt = bt0 + i;
-        if (bt < B) {
-            float sx_v = sx[bt];
+        sx0[i] = (blk_b0 + lm0 + i < B) ? sx[blk_b0 + lm0 + i] : 0.0f;
+        sx1[i] = (blk_b0 + lm1 + i < B) ? sx[blk_b0 + lm1 + i] : 0.0f;
+    }
+    bool aligned4 = (blk_b0 + 128 <= B) && (((y_base + blk_b0) & 3u) == 0u) && ((hw & 3u) == 0u);
+    for (int cp = 0; cp < 4; ++cp) {
+        int n_off = cp * 32;
+        if (blk_n0 + n_off >= n) break;
+        if (wn == (cp >> 1)) {
+            int j0 = (cp & 1) * 2;
             #pragma unroll
-            for (int j = 0; j < 4; ++j) {
-                int rn = blk_n0 + wn * 64 + j * 16 + col;
-                if (rn < n) y_chw[(size_t)rn * hw + y_base + bt] = (float)c0[j][i] * sw_c[j] * sx_v + bi_c[j];
+            for (int dj = 0; dj < 2; ++dj) {
+                int j = j0 + dj, lc = dj * 16 + col;
+                #pragma unroll
+                for (int i = 0; i < 8; ++i) {
+                    sm.out[lc][lm0 + i] = (float)c0[j][i] * sw_c[j] * sx0[i] + bi_c[j];
+                    sm.out[lc][lm1 + i] = (float)c1[j][i] * sw_c[j] * sx1[i] + bi_c[j];
+                }
             }
         }
-    }
-    int bt1 = blk_b0 + wm * 32 + 16 + half * 8;
-    #pragma unroll
-    for (int i = 0; i < 8; ++i) {
-        int bt = bt1 + i;
-        if (bt < B) {
-            float sx_v = sx[bt];
-            #pragma unroll
-            for (int j = 0; j < 4; ++j) {
-                int rn = blk_n0 + wn * 64 + j * 16 + col;
-                if (rn < n) y_chw[(size_t)rn * hw + y_base + bt] = (float)c1[j][i] * sw_c[j] * sx_v + bi_c[j];
+        __syncthreads();
+        if (aligned4 && blk_n0 + n_off + 32 <= n) {
+            int col32 = tid & 31, ch0 = tid >> 5;
+            for (int ch = ch0; ch < 32; ch += 8) {
+                *reinterpret_cast<float4*>(y_chw + (size_t)(blk_n0 + n_off + ch) * hw + y_base + blk_b0 + col32 * 4) =
+                    *reinterpret_cast<const float4*>(&sm.out[ch][col32 * 4]);
+            }
+        } else {
+            int c_lim = min(32, n - (blk_n0 + n_off)), m_lim = min(128, B - blk_b0);
+            for (int idx = tid; idx < c_lim * m_lim; idx += 256) {
+                int lc = idx / m_lim, lm = idx - lc * m_lim;
+                y_chw[(size_t)(blk_n0 + n_off + lc) * hw + y_base + blk_b0 + lm] = sm.out[lc][lm];
             }
         }
+        if (cp < 3) __syncthreads();
     }
 }
 
@@ -1778,7 +1835,11 @@ static int rad_rocm_vae_conv2d_w8a8(hipStream_t s, const float* x, const float* 
         int sh = hout - y0;
         if (sh > max_rows) sh = max_rows;
         int spix = sh * wout;
-        rocm_vae_im2col_i8_k<<<spix, 128, 0, s>>>(x, g_rocm_vae_xi8, g_rocm_vae_sx, cin, hin, win, wout, kh, kw, stride, pad, y0, spix, k_raw, k_pad);
+        if (kh == 3 && kw == 3 && stride == 1 && pad == 1) {
+            rocm_vae_im2col_3x3_i8_k<<<dim3((wout + 31) / 32, sh), dim3(128), 0, s>>>(x, g_rocm_vae_xi8, g_rocm_vae_sx, cin, hin, win, wout, y0, k_raw, k_pad);
+        } else {
+            rocm_vae_im2col_i8_k<<<spix, 128, 0, s>>>(x, g_rocm_vae_xi8, g_rocm_vae_sx, cin, hin, win, wout, kh, kw, stride, pad, y0, spix, k_raw, k_pad);
+        }
         rocm_gemm_w8a8_wmma128_vae_chw_k<<<dim3((cout + 127) / 128, (spix + 127) / 128), dim3(256), 0, s>>>(
             we.w, g_rocm_vae_xi8, we.sw, g_rocm_vae_sx, bias ? bias : y, y, cout, k_pad, spix, hout, wout, y0, bias != nullptr ? 1 : 0);
     }

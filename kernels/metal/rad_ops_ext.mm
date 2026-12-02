@@ -1066,7 +1066,7 @@ int rad_flux_gated_res_add(hipStream_t s, float* x, const float* a, const float*
 
 int rad_flux_qk_norm_rope(hipStream_t s, float* q, float* k, const float* norm_q, const float* norm_k, const float* cos_tbl, const float* sin_tbl, int seq_len, int n_head, int dh, float eps) {
     static int use_sage2 = (getenv("RAD_FLUX_SAGE2") == nullptr || strcmp(getenv("RAD_FLUX_SAGE2"), "0") != 0) ? 1 : 0;
-    if (rad_mtl_has_nax() && dh == 128 && use_sage2) {
+    if (rad_mtl_has_nax() && (dh == 128 || dh == 64) && use_sage2) {
         int seq_pad = (seq_len + 127) & ~127;
         size_t i8_bytes = (((size_t)n_head * (size_t)seq_pad * 128u) + 255u) & ~255u;
         size_t sc_bytes = (((size_t)n_head * (size_t)seq_pad * 4u) + 255u) & ~255u;
@@ -1101,7 +1101,7 @@ int rad_flux_bidir_attn(hipStream_t s, const float* q, const float* k, const flo
         size_t sc_bytes = (((size_t)n_head * (size_t)seq_pad * 4u) + 255u) & ~255u;
         RadFluxQkvH16Params hp{seq_len, seq_pad, n_head, dh};
         if (use_sage2) {
-            bool qk_ready = (dh == 128 && g_flux_sage2_qk_tag == q && g_flux_sage2_seq == seq_len && g_flux_sage2_heads == n_head);
+            bool qk_ready = ((dh == 128 || dh == 64) && g_flux_sage2_qk_tag == q && g_flux_sage2_seq == seq_len && g_flux_sage2_heads == n_head);
             g_flux_sage2_qk_tag = nullptr;
             size_t sv_bytes = (((size_t)n_head * 128u * 4u) + 255u) & ~255u;
             uint8_t* base = reinterpret_cast<uint8_t*>(grow_vae_buf(g_flux_qkv_h16, g_flux_qkv_h16_cap, i8_bytes * 3u + sc_bytes * 2u + sv_bytes * 2u));
@@ -1724,6 +1724,12 @@ int rad_cache_clear() {
     for (auto& kv : g_q8_to_soa_cache) if (kv.second) hipFree(kv.second);
     g_q8_to_soa_cache.clear();
     return 0;
+}
+
+int rad_attn_uni_ex(hipStream_t s, const float* q, const float* r, const float* sinks, const float* rel_bias, const void* kc, const void* vc, const uint16_t* ks, const uint16_t* vs, const float* gate, const int* d_pos0, const int* d_seq_ids, void* out_buf, int n_head, int n_head_kv, int dh, int d_rel, int rel_extent, int swa_window, int is_swa, int max_ctx, int b, int is_q8kv, int out_q8, int is_multi);
+
+int rad_attn_multi_gated_flash_q8(hipStream_t s, const float* q, const float* r, const float* sinks, const float* rel_bias, const uint16_t* kc_pool, const uint16_t* vc_pool, const float* gate, const int* d_seq_ids, const int* d_positions, void* out_q8, int n_head, int n_head_kv, int dh, int d_rel, int rel_extent, int swa_window, int is_swa, int max_ctx, int n_users, int k_len) {
+    return rad_attn_uni_ex(s, q, r, sinks, rel_bias, kc_pool, vc_pool, nullptr, nullptr, gate, d_positions, d_seq_ids, out_q8, n_head, n_head_kv, dh, d_rel, rel_extent, swa_window, is_swa, max_ctx, n_users * k_len, 0, 1, k_len);
 }
 
 }

@@ -1219,18 +1219,107 @@ extern "C" __global__ void cu_vae_im2col_i8_k(
     }
 }
 
+extern "C" __global__ void cu_vae_im2col_3x3_i8_k(
+    const float* __restrict__ x, int8_t* __restrict__ xi8, float* __restrict__ sx,
+    int cin, int hin, int win, int wout, int y0, int k_raw, int k_pad)
+{
+    int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31;
+    int ox0 = blockIdx.x * 32, oy = y0 + blockIdx.y;
+    int ox = ox0 + lane, n_px = min(32, wout - ox0);
+    int p0 = blockIdx.y * wout + ox0;
+    size_t hw = (size_t)hin * win;
+    __shared__ float sm_r[4][3][34];
+    __shared__ float sm_am[4][32];
+    __shared__ int8_t sm_t[32][36];
+    auto load3 = [&](int w, int ci) {
+        size_t cb = (size_t)ci * hw;
+        #pragma unroll
+        for (int r = 0; r < 3; ++r) {
+            int iy = oy + r - 1;
+            bool vy = (iy >= 0 && iy < hin);
+            const float* rp = vy ? (x + cb + (size_t)iy * win) : nullptr;
+            sm_r[w][r][lane + 1] = (vy && ox < win) ? rp[ox] : 0.0f;
+            if (lane == 0) sm_r[w][r][0] = (vy && ox0 > 0) ? rp[ox0 - 1] : 0.0f;
+            if (lane == 31) sm_r[w][r][33] = (vy && ox0 + 32 < win) ? rp[ox0 + 32] : 0.0f;
+        }
+    };
+    float am = 0.0f;
+    for (int c0 = 0; c0 < cin; c0 += 4) {
+        int ci = c0 + warp;
+        if (ci < cin) load3(warp, ci);
+        __syncthreads();
+        if (ci < cin) {
+            #pragma unroll
+            for (int r = 0; r < 3; ++r) {
+                am = fmaxf(am, fmaxf(fabsf(sm_r[warp][r][lane]), fmaxf(fabsf(sm_r[warp][r][lane + 1]), fabsf(sm_r[warp][r][lane + 2]))));
+            }
+        }
+        __syncthreads();
+    }
+    sm_am[warp][lane] = am;
+    __syncthreads();
+    if (warp == 0) {
+        float g = fmaxf(fmaxf(sm_am[0][lane], sm_am[1][lane]), fmaxf(sm_am[2][lane], sm_am[3][lane]));
+        if (lane < n_px) sx[p0 + lane] = g * (1.0f / 127.0f);
+        sm_am[0][lane] = (g > 1e-8f) ? (127.0f / g) : 0.0f;
+    }
+    __syncthreads();
+    float inv = sm_am[0][lane];
+    for (int c0 = 0; c0 < cin; c0 += 4) {
+        int ci = c0 + warp;
+        if (ci < cin) load3(warp, ci);
+        __syncthreads();
+        if (ci < cin) {
+            int base = warp * 9;
+            #pragma unroll
+            for (int r = 0; r < 3; ++r) {
+                #pragma unroll
+                for (int c = 0; c < 3; ++c) {
+                    int q = __float2int_rn(sm_r[warp][r][lane + c] * inv);
+                    sm_t[lane][base + r * 3 + c] = (int8_t)(q > 127 ? 127 : (q < -127 ? -127 : q));
+                }
+            }
+        }
+        __syncthreads();
+        int n_ch = min(4, cin - c0), n_k = n_ch * 9, k_off = c0 * 9;
+        for (int px = warp; px < n_px; px += 4) {
+            int8_t* dst = xi8 + (size_t)(p0 + px) * k_pad + k_off;
+            if (lane < n_k) dst[lane] = sm_t[px][lane];
+            if (lane + 32 < n_k) dst[lane + 32] = sm_t[px][lane + 32];
+        }
+        __syncthreads();
+    }
+    if (k_pad > k_raw) {
+        for (int px = warp; px < n_px; px += 4) {
+            int8_t* dst = xi8 + (size_t)(p0 + px) * k_pad;
+            for (int k = k_raw + lane; k < k_pad; k += 32) dst[k] = 0;
+        }
+    }
+}
+
 extern "C" __global__ void cu_vae_i32_hwc_to_chw_bias_k(
     const int32_t* __restrict__ c_hwc, const float* __restrict__ sw, const float* __restrict__ sx,
     const float* __restrict__ bias, float* __restrict__ y_chw,
     int cout, int hout, int wout, int y0, int sh, int has_bias)
 {
-    int co = blockIdx.x * blockDim.x + threadIdx.x;
-    int p = blockIdx.y * blockDim.y + threadIdx.y;
+    __shared__ float tile[32][33];
+    int co0 = blockIdx.x * 32, p0 = blockIdx.y * 32;
+    int tx = threadIdx.x, ty = threadIdx.y;
     int spix = sh * wout;
-    if (co >= cout || p >= spix) return;
-    float v = (float)c_hwc[(size_t)p * cout + co] * sw[co] * sx[p];
-    if (has_bias) v += bias[co];
-    y_chw[(size_t)co * (size_t)hout * wout + (size_t)y0 * wout + p] = v;
+    int co_r = co0 + tx;
+    float sw_v = (co_r < cout) ? sw[co_r] : 0.0f;
+    float bi_v = (has_bias && co_r < cout) ? bias[co_r] : 0.0f;
+    for (int j = ty; j < 32; j += 8) {
+        int p = p0 + j;
+        tile[j][tx] = (co_r < cout && p < spix) ? ((float)c_hwc[(size_t)p * cout + co_r] * sw_v * sx[p] + bi_v) : 0.0f;
+    }
+    __syncthreads();
+    int p_w = p0 + tx;
+    size_t hw = (size_t)hout * wout, y_base = (size_t)y0 * wout;
+    for (int j = ty; j < 32; j += 8) {
+        int co = co0 + j;
+        if (co < cout && p_w < spix) y_chw[(size_t)co * hw + y_base + p_w] = tile[tx][j];
+    }
 }
 
 static CuVaeW8Entry get_cu_vae_wi8(cudaStream_t s, const float* w, int cout, int k_raw, int k_pad) {
@@ -1298,7 +1387,11 @@ int rad_vae_conv2d(void* s_v, const float* x, const float* weight, const float* 
             int sh = hout - y0;
             if (sh > max_rows) sh = max_rows;
             int spix = sh * wout;
-            cu_vae_im2col_i8_k<<<spix, 128, 0, s>>>(x, xi8, sx, cin, hin, win, wout, kh, kw, stride, pad, y0, spix, k_raw, k_pad);
+            if (kh == 3 && kw == 3 && stride == 1 && pad == 1) {
+                cu_vae_im2col_3x3_i8_k<<<dim3((wout + 31) / 32, sh), dim3(128), 0, s>>>(x, xi8, sx, cin, hin, win, wout, y0, k_raw, k_pad);
+            } else {
+                cu_vae_im2col_i8_k<<<spix, 128, 0, s>>>(x, xi8, sx, cin, hin, win, wout, kh, kw, stride, pad, y0, spix, k_raw, k_pad);
+            }
             cublasGemmEx(
                 h, CUBLAS_OP_T, CUBLAS_OP_N,
                 cout, spix, k_pad,
@@ -1308,7 +1401,7 @@ int rad_vae_conv2d(void* s_v, const float* x, const float* weight, const float* 
                 &beta_i,
                 ci32, CUDA_R_32I, cout,
                 CUBLAS_COMPUTE_32I, CUBLAS_GEMM_DEFAULT_TENSOR_OP);
-            cu_vae_i32_hwc_to_chw_bias_k<<<dim3((cout + 15) / 16, (spix + 15) / 16), dim3(16, 16), 0, s>>>(
+            cu_vae_i32_hwc_to_chw_bias_k<<<dim3((cout + 31) / 32, (spix + 31) / 32), dim3(32, 8), 0, s>>>(
                 ci32, we.sw, sx, bias, y, cout, hout, wout, y0, sh, bias != nullptr ? 1 : 0);
         }
         return 0;

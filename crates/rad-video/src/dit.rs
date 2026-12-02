@@ -51,9 +51,11 @@ pub struct H3DiT {
     buf_th: DevBuf,
     buf_temb: DevBuf,
     buf_mod6: DevBuf,
+    buf_mod6_all: DevBuf,
     buf_norm_out_mod: DevBuf,
     scratch_cap: usize,
     buf_states: DevBuf,
+    buf_vid_proj: DevBuf,
     buf_norm: DevBuf,
     buf_q: DevBuf,
     buf_k: DevBuf,
@@ -74,6 +76,7 @@ pub struct H3DiT {
     rope_cache_key: Option<(usize, usize, usize, usize)>,
     txt_cache_key: Option<(usize, u64)>,
     uncond_cache_key: Option<(usize, u64)>,
+    step_cache_key: Option<(u32, usize)>,
 }
 
 unsafe impl Send for H3DiT {}
@@ -278,14 +281,17 @@ impl H3DiT {
         }
         let d = cfg.hidden_size;
         let tdim = cfg.time_embed_dim;
+        let n_blk = blocks.len().max(1);
         Ok(Self {
             buf_tsin: dev_alloc(cfg.freq_dim.max(256) * 4)?,
             buf_th: dev_alloc(cfg.time_embed_hidden_dim.max(d) * 4)?,
             buf_temb: dev_alloc(tdim.max(d) * 4)?,
             buf_mod6: dev_alloc(6 * d * 4)?,
+            buf_mod6_all: dev_alloc(n_blk * 6 * d * 4)?,
             buf_norm_out_mod: dev_alloc(2 * d * 4)?,
             scratch_cap: 0,
             buf_states: dev_alloc(16)?,
+            buf_vid_proj: dev_alloc(16)?,
             buf_norm: dev_alloc(16)?,
             buf_q: dev_alloc(16)?,
             buf_k: dev_alloc(16)?,
@@ -306,6 +312,7 @@ impl H3DiT {
             rope_cache_key: None,
             txt_cache_key: None,
             uncond_cache_key: None,
+            step_cache_key: None,
             cfg,
             proj_in,
             proj_out,
@@ -330,6 +337,7 @@ impl H3DiT {
         let ff_max = self.cfg.ffn_dim * 2;
         let max_q8 = d.max(qdim).max(ff_max).max(self.cfg.text_dim);
         self.buf_states = dev_alloc(seq * d * 4)?;
+        self.buf_vid_proj = dev_alloc(seq * d * 4)?;
         self.buf_norm = dev_alloc(seq * d * 4)?;
         self.buf_q = dev_alloc(seq * qdim * 4)?;
         self.buf_k = dev_alloc(seq * qdim * 4)?;
@@ -351,6 +359,7 @@ impl H3DiT {
         self.rope_cache_key = None;
         self.txt_cache_key = None;
         self.uncond_cache_key = None;
+        self.step_cache_key = None;
         self.scratch_cap = seq;
         Ok(())
     }
@@ -439,24 +448,49 @@ impl H3DiT {
         let hd = self.cfg.attention_head_dim as i32;
         let s = self.stream;
 
-        let tsin = sinusoidal_t_embed(sigma * 1000.0, self.cfg.freq_dim);
-        let tsin_raw = unsafe { std::slice::from_raw_parts(tsin.as_ptr() as *const u8, tsin.len() * 4) };
-        dev_copy_from(&mut self.buf_tsin, tsin_raw, Some(s))?;
-        self.time_lin1.matmul(s, self.buf_tsin.ptr as *const f32, self.buf_xq.ptr, self.buf_th.ptr as *mut f32, 1)?;
-        unsafe { ops_ext::rad_flux_silu(s, self.buf_th.ptr as *const f32, self.buf_th.ptr as *mut f32, self.time_lin1.n_out as i32); }
-        self.time_lin2.matmul(s, self.buf_th.ptr as *const f32, self.buf_xq.ptr, self.buf_temb.ptr as *mut f32, 1)?;
+        let step_key = (sigma.to_bits(), vid_len);
+        let reuse_step = self.step_cache_key == Some(step_key);
+        if !reuse_step {
+            let tsin = sinusoidal_t_embed(sigma * 1000.0, self.cfg.freq_dim);
+            let tsin_raw = unsafe { std::slice::from_raw_parts(tsin.as_ptr() as *const u8, tsin.len() * 4) };
+            dev_copy_from(&mut self.buf_tsin, tsin_raw, Some(s))?;
+            self.time_lin1.matmul(s, self.buf_tsin.ptr as *const f32, self.buf_xq.ptr, self.buf_th.ptr as *mut f32, 1)?;
+            unsafe { ops_ext::rad_flux_silu(s, self.buf_th.ptr as *const f32, self.buf_th.ptr as *mut f32, self.time_lin1.n_out as i32); }
+            self.time_lin2.matmul(s, self.buf_th.ptr as *const f32, self.buf_xq.ptr, self.buf_temb.ptr as *mut f32, 1)?;
+        }
 
         self.prepare_txt_cache(txt_emb, txt_len, use_uncond_slot)?;
 
         let vid_dst = unsafe { (self.buf_states.ptr as *mut f32).add(txt_len * d) };
-        self.proj_in.matmul(s, lat_patch_ptr, self.buf_xq.ptr, vid_dst, vid_len)?;
-
-        for blk in &self.blocks {
-            if let Some(ref adaln) = blk.adaln {
-                adaln.matmul(s, self.buf_temb.ptr as *const f32, self.buf_xq.ptr, self.buf_mod6.ptr as *mut f32, 1)?;
+        if reuse_step {
+            let rc = unsafe {
+                rad_hip::hipMemcpyAsync(vid_dst as *mut core::ffi::c_void, self.buf_vid_proj.ptr, vid_len * d * 4, rad_hip::HIP_MEMCPY_DEVICE_TO_DEVICE, s)
+            };
+            if rc != rad_hip::HIP_SUCCESS {
+                return Err(anyhow!("hipMemcpyAsync vid_proj failed rc={rc}"));
             }
+        } else {
+            self.proj_in.matmul(s, lat_patch_ptr, self.buf_xq.ptr, vid_dst, vid_len)?;
+            let rc = unsafe {
+                rad_hip::hipMemcpyAsync(self.buf_vid_proj.ptr, vid_dst as *const core::ffi::c_void, vid_len * d * 4, rad_hip::HIP_MEMCPY_DEVICE_TO_DEVICE, s)
+            };
+            if rc != rad_hip::HIP_SUCCESS {
+                return Err(anyhow!("hipMemcpyAsync vid_proj save failed rc={rc}"));
+            }
+        }
+
+        for (bi, blk) in self.blocks.iter().enumerate() {
+            let mod6_ptr = if blk.adaln.is_some() {
+                let slot = unsafe { (self.buf_mod6_all.ptr as *mut f32).add(bi * 6 * d) };
+                if !reuse_step {
+                    blk.adaln.as_ref().unwrap().matmul(s, self.buf_temb.ptr as *const f32, self.buf_xq.ptr, slot, 1)?;
+                }
+                slot as *const f32
+            } else {
+                self.buf_mod6.ptr as *const f32
+            };
             unsafe {
-                ops_ext::rad_flux_adaln_mod(s, self.buf_states.ptr as *const f32, self.buf_mod6.ptr as *const f32, self.buf_norm.ptr as *mut f32, d as i32, seq as i32, self.cfg.norm_eps, 0);
+                ops_ext::rad_flux_adaln_mod(s, self.buf_states.ptr as *const f32, mod6_ptr, self.buf_norm.ptr as *mut f32, d as i32, seq as i32, self.cfg.norm_eps, 0);
                 ops::rad_quantize_q8_1(s, self.buf_norm.ptr as *const f32, self.buf_xq.ptr, d as i32, seq as i32);
             }
             blk.to_q.matmul_prequant(s, self.buf_xq.ptr, self.buf_norm.ptr as *const f32, self.buf_q.ptr as *mut f32, seq)?;
@@ -467,9 +501,9 @@ impl H3DiT {
                 ops_ext::rad_flux_bidir_attn(s, self.buf_q.ptr as *const f32, self.buf_k.ptr as *const f32, self.buf_v.ptr as *const f32, self.buf_attn.ptr as *mut f32, seq as i32, nh, hd);
             }
             blk.to_out.matmul(s, self.buf_attn.ptr as *const f32, self.buf_xq.ptr, self.buf_proj.ptr as *mut f32, seq)?;
-            let gate_msa = unsafe { (self.buf_mod6.ptr as *const f32).add(2 * d) };
-            let mod_mlp = unsafe { (self.buf_mod6.ptr as *const f32).add(3 * d) };
-            let gate_mlp = unsafe { (self.buf_mod6.ptr as *const f32).add(5 * d) };
+            let gate_msa = unsafe { mod6_ptr.add(2 * d) };
+            let mod_mlp = unsafe { mod6_ptr.add(3 * d) };
+            let gate_mlp = unsafe { mod6_ptr.add(5 * d) };
             unsafe {
                 ops_ext::rad_flux_gated_res_add(s, self.buf_states.ptr as *mut f32, self.buf_proj.ptr as *const f32, std::ptr::null(), gate_msa, d as i32, seq as i32);
                 ops_ext::rad_flux_adaln_mod(s, self.buf_states.ptr as *const f32, mod_mlp, self.buf_norm.ptr as *mut f32, d as i32, seq as i32, self.cfg.norm_eps, 0);
@@ -492,7 +526,10 @@ impl H3DiT {
             }
         }
 
-        self.norm_out_lin.matmul(s, self.buf_temb.ptr as *const f32, self.buf_xq.ptr, self.buf_norm_out_mod.ptr as *mut f32, 1)?;
+        if !reuse_step {
+            self.norm_out_lin.matmul(s, self.buf_temb.ptr as *const f32, self.buf_xq.ptr, self.buf_norm_out_mod.ptr as *mut f32, 1)?;
+            self.step_cache_key = Some(step_key);
+        }
         let vid_src = unsafe { (self.buf_states.ptr as *const f32).add(txt_len * d) };
         unsafe {
             ops_ext::rad_llm_rmsnorm(s, vid_src, self.norm_out.ptr as *const f32, self.buf_norm.ptr as *mut f32, d as i32, vid_len as i32, self.cfg.final_norm_eps, 0.0);
@@ -543,6 +580,7 @@ impl H3DiT {
         for i in 0..steps {
             let sigma = sigmas[i];
             let dt = sigmas[i + 1] - sigma;
+            self.step_cache_key = None;
             let lat_ptr = self.buf_lat_patch.ptr as *const f32;
             if let Some(uc) = uncond_emb {
                 let vc_ptr = self.buf_vel_cond.ptr as *mut f32;
@@ -603,6 +641,7 @@ impl H3DiT {
         dev_copy_from(&mut self.buf_lat_patch, p_raw, Some(s))?;
         let lat_ptr = self.buf_lat_patch.ptr as *const f32;
         let out_ptr = self.buf_out_patch.ptr as *mut f32;
+        self.step_cache_key = None;
         self.forward_step_gpu(lat_ptr, out_ptr, vid_len, txt_emb, txt_len, false, sigma)?;
         unsafe { rad_hip::hipStreamSynchronize(s) };
 

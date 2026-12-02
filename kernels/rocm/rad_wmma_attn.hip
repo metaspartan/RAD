@@ -1,7 +1,7 @@
 #include "rad_wmma_common.cuh"
 
 
-template <bool MULTI>
+template <bool MULTI, bool OUT_Q8 = false>
 __global__ void attn_batch_gqa3_flash_fp16_t(const float* __restrict__ Q,
                                              const float* __restrict__ R,
                                              const float* __restrict__ sinks,
@@ -11,7 +11,7 @@ __global__ void attn_batch_gqa3_flash_fp16_t(const float* __restrict__ Q,
                                              const float* __restrict__ gate,
                                              const int* __restrict__ d_pos0,
                                              const int* __restrict__ d_seq_ids,
-                                             float* __restrict__ out,
+                                             void* __restrict__ out_raw,
                                              int n_head, int n_head_kv,
                                              int dh, int d_rel,
                                              int rel_extent, int swa_window,
@@ -28,6 +28,8 @@ __global__ void attn_batch_gqa3_flash_fp16_t(const float* __restrict__ Q,
     int h = kv_h * 3 + g;
     int q_dim = n_head * dh;
     int r_dim = n_head * d_rel;
+    float* out = reinterpret_cast<float*>(out_raw);
+    w_q8_1_blk* out_q8 = reinterpret_cast<w_q8_1_blk*>(out_raw);
     int pos0;
     if constexpr (MULTI) {
         int tok_off = blockIdx.z * B;
@@ -37,7 +39,11 @@ __global__ void attn_batch_gqa3_flash_fp16_t(const float* __restrict__ Q,
         R += (size_t)tok_off * r_dim;
         sinks += (size_t)tok_off * n_head;
         gate += (size_t)tok_off * q_dim;
-        out += (size_t)tok_off * q_dim;
+        if constexpr (OUT_Q8) {
+            out_q8 += (size_t)tok_off * (size_t)n_head * 4;
+        } else {
+            out += (size_t)tok_off * q_dim;
+        }
         size_t kv_seq_off = (size_t)seq * n_head_kv * max_ctx * dh;
         k_cache += kv_seq_off;
         v_cache += kv_seq_off;
@@ -206,14 +212,60 @@ __global__ void attn_batch_gqa3_flash_fp16_t(const float* __restrict__ Q,
 
     if (vq) {
         float inv_l = 1.0f / l_q;
-        float* oh = out + (size_t)bt_q * q_dim + (size_t)h * dh;
         const float* gh = gate + (size_t)bt_q * q_dim + (size_t)h * dh;
+        if constexpr (OUT_Q8) {
+            w_q8_1_blk* qdst = out_q8 + ((size_t)bt_q * n_head + h) * 4;
 #pragma unroll
-        for (int db = 0; db < 8; ++db) {
+            for (int qb = 0; qb < 4; ++qb) {
+                float v0[8], v1[8];
+                float am = 0.0f;
+                int db0 = qb * 2;
+                int db1 = db0 + 1;
 #pragma unroll
-            for (int i = 0; i < 8; ++i) {
-                int d = db * 16 + half * 8 + i;
-                oh[d] = (o_acc[db][i] * inv_l) / (1.0f + exp2f(-gh[d] * LOG2E));
+                for (int i = 0; i < 8; ++i) {
+                    int d0 = db0 * 16 + half * 8 + i;
+                    int d1 = db1 * 16 + half * 8 + i;
+                    float x0 = (o_acc[db0][i] * inv_l) / (1.0f + exp2f(-gh[d0] * LOG2E));
+                    float x1 = (o_acc[db1][i] * inv_l) / (1.0f + exp2f(-gh[d1] * LOG2E));
+                    v0[i] = x0;
+                    v1[i] = x1;
+                    am = fmaxf(am, fmaxf(fabsf(x0), fabsf(x1)));
+                }
+                am = fmaxf(am, __shfl_xor(am, 16, 32));
+                float d_sc = am * (1.0f / 127.0f);
+                float inv_d = (am > 0.0f) ? (127.0f / am) : 0.0f;
+                int8_t q0[8], q1[8];
+                int32_t qsum = 0;
+#pragma unroll
+                for (int i = 0; i < 8; ++i) {
+                    int r0 = __float2int_rn(v0[i] * inv_d);
+                    int r1 = __float2int_rn(v1[i] * inv_d);
+                    r0 = max(-127, min(127, r0));
+                    r1 = max(-127, min(127, r1));
+                    q0[i] = (int8_t)r0;
+                    q1[i] = (int8_t)r1;
+                    qsum += r0 + r1;
+                }
+                qsum += __shfl_xor(qsum, 16, 32);
+                w_q8_1_blk* blk = qdst + qb;
+                if (half == 0) {
+                    blk->d = d_sc;
+                    blk->s = qsum;
+                }
+                blk->q[half * 2 + 0] = w_p4i8_top(q0[0], q0[1], q0[2], q0[3]);
+                blk->q[half * 2 + 1] = w_p4i8_top(q0[4], q0[5], q0[6], q0[7]);
+                blk->q[4 + half * 2 + 0] = w_p4i8_top(q1[0], q1[1], q1[2], q1[3]);
+                blk->q[4 + half * 2 + 1] = w_p4i8_top(q1[4], q1[5], q1[6], q1[7]);
+            }
+        } else {
+            float* oh = out + (size_t)bt_q * q_dim + (size_t)h * dh;
+#pragma unroll
+            for (int db = 0; db < 8; ++db) {
+#pragma unroll
+                for (int i = 0; i < 8; ++i) {
+                    int d = db * 16 + half * 8 + i;
+                    oh[d] = (o_acc[db][i] * inv_l) / (1.0f + exp2f(-gh[d] * LOG2E));
+                }
             }
         }
     }
@@ -1152,7 +1204,13 @@ extern "C" int rad_attn_batch_gated_flash(hipStream_t s, const float* Q, const f
 
 
 extern "C" int rad_attn_multi_gated_flash(hipStream_t s, const float* Q, const float* R, const float* sinks, const float* rel_bias, const __half* kc_pool, const __half* vc_pool, const float* gate, const int* d_seq_ids, const int* d_positions, float* out, int n_head, int n_head_kv, int dh, int d_rel, int rel_extent, int swa_window, int is_swa, int max_ctx, int n_users, int K) {
-    attn_batch_gqa3_flash_fp16_t<true><<<dim3(n_head_kv, (K + 63) / 64, n_users), dim3(384), 0, s>>>(Q, R, sinks, rel_bias, kc_pool, vc_pool, gate, d_positions, d_seq_ids, out, n_head, n_head_kv, dh, d_rel, rel_extent, swa_window, is_swa, max_ctx, K);
+    attn_batch_gqa3_flash_fp16_t<true, false><<<dim3(n_head_kv, (K + 63) / 64, n_users), dim3(384), 0, s>>>(Q, R, sinks, rel_bias, kc_pool, vc_pool, gate, d_positions, d_seq_ids, out, n_head, n_head_kv, dh, d_rel, rel_extent, swa_window, is_swa, max_ctx, K);
+    return 0;
+}
+
+
+extern "C" int rad_attn_multi_gated_flash_q8(hipStream_t s, const float* Q, const float* R, const float* sinks, const float* rel_bias, const __half* kc_pool, const __half* vc_pool, const float* gate, const int* d_seq_ids, const int* d_positions, void* out_q8, int n_head, int n_head_kv, int dh, int d_rel, int rel_extent, int swa_window, int is_swa, int max_ctx, int n_users, int K) {
+    attn_batch_gqa3_flash_fp16_t<true, true><<<dim3(n_head_kv, (K + 63) / 64, n_users), dim3(384), 0, s>>>(Q, R, sinks, rel_bias, kc_pool, vc_pool, gate, d_positions, d_seq_ids, out_q8, n_head, n_head_kv, dh, d_rel, rel_extent, swa_window, is_swa, max_ctx, K);
     return 0;
 }
 

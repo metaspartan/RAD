@@ -604,8 +604,12 @@ pub fn run_scheduler_loop(
 
         if active.len() == 1 && active[0].slot == 0 && active[0].mtp_synced {
             let req = &mut active[0];
-            let _ = eng.set_kv_slot_synced(0, req.ctx_limit, &mut comm);
-            let _ = eng.set_pos_synced(req.pos, eng.mtp.as_ref().map(|m| m.last_ctx_row).unwrap_or(0), &mut comm);
+            if eng.kv_slot_base != 0 || eng.kv_slot_ctx != req.ctx_limit {
+                let _ = eng.set_kv_slot_synced(0, req.ctx_limit, &mut comm);
+            }
+            if eng.pos != req.pos {
+                let _ = eng.set_pos_synced(req.pos, eng.mtp.as_ref().map(|m| m.last_ctx_row).unwrap_or(0), &mut comm);
+            }
             let res = eng.step_speculative(&req.history, req.next_tok, &mut comm);
             req.history.push(req.next_tok);
             req.pos = eng.pos;

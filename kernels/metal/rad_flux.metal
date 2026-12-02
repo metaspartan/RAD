@@ -1117,41 +1117,43 @@ kernel void mtl_rad_flux_qk_norm_rope_to_sage2(
         }
         return;
     }
-    ulong f4_off = (ulong(t) * ulong(p.n_head) + ulong(h)) * 32ul + ulong(tid);
-    ulong cs_off = ulong(t) * 32ul + ulong(tid);
-    float4 cv = reinterpret_cast<device const float4*>(cos_tbl)[cs_off];
-    float4 sv = reinterpret_cast<device const float4*>(sin_tbl)[cs_off];
-    float4 nq = reinterpret_cast<device const float4*>(norm_q)[tid];
-    float4 nk = reinterpret_cast<device const float4*>(norm_k)[tid];
-
-    float4 qv = reinterpret_cast<device const float4*>(q)[f4_off];
-    float inv_q = rsqrt(simd_sum(dot(qv, qv)) * (1.0f / 128.0f) + p.eps);
-    qv = qv * inv_q * nq;
-    float4 qr = float4(
-        qv.x * cv.x - qv.y * sv.x,
-        qv.x * sv.x + qv.y * cv.x,
-        qv.z * cv.z - qv.w * sv.z,
-        qv.z * sv.z + qv.w * cv.z
-    );
+    uint dh4 = uint(p.dh >> 2);
+    bool active = (tid < dh4);
+    float4 qr = float4(0.0f);
+    float4 kr = float4(0.0f);
+    float q_sq = 0.0f;
+    float k_sq = 0.0f;
+    float4 cv = float4(1.0f), sv = float4(0.0f), nq = float4(0.0f), nk = float4(0.0f), qv = float4(0.0f), kv = float4(0.0f);
+    if (active) {
+        ulong f4_off = (ulong(t) * ulong(p.n_head) + ulong(h)) * ulong(dh4) + ulong(tid);
+        ulong cs_off = ulong(t) * ulong(dh4) + ulong(tid);
+        cv = reinterpret_cast<device const float4*>(cos_tbl)[cs_off];
+        sv = reinterpret_cast<device const float4*>(sin_tbl)[cs_off];
+        nq = reinterpret_cast<device const float4*>(norm_q)[tid];
+        nk = reinterpret_cast<device const float4*>(norm_k)[tid];
+        qv = reinterpret_cast<device const float4*>(q)[f4_off];
+        kv = reinterpret_cast<device const float4*>(k)[f4_off];
+        q_sq = dot(qv, qv);
+        k_sq = dot(kv, kv);
+    }
+    float inv_q = rsqrt(simd_sum(q_sq) / float(p.dh) + p.eps);
+    float inv_k = rsqrt(simd_sum(k_sq) / float(p.dh) + p.eps);
+    if (active) {
+        qv = qv * inv_q * nq;
+        qr = float4(qv.x * cv.x - qv.y * sv.x, qv.x * sv.x + qv.y * cv.x, qv.z * cv.z - qv.w * sv.z, qv.z * sv.z + qv.w * cv.z);
+        kv = kv * inv_k * nk;
+        kr = float4(kv.x * cv.x - kv.y * sv.x, kv.x * sv.x + kv.y * cv.x, kv.z * cv.z - kv.w * sv.z, kv.z * sv.z + kv.w * cv.z);
+    }
     float4 aq = fabs(qr);
     float mq = simd_max(fmax(fmax(aq.x, aq.y), fmax(aq.z, aq.w)));
     float iq = (mq > 1e-8f) ? (127.0f / mq) : 0.0f;
-    *reinterpret_cast<device char4*>(q_i8 + ho) = char4(clamp(rint(qr * iq), -127.0f, 127.0f));
+    *reinterpret_cast<device char4*>(q_i8 + ho) = active ? char4(clamp(rint(qr * iq), -127.0f, 127.0f)) : char4(0);
     if (tid == 0u) sq[so] = mq * (1.0f / 127.0f);
 
-    float4 kv = reinterpret_cast<device const float4*>(k)[f4_off];
-    float inv_k = rsqrt(simd_sum(dot(kv, kv)) * (1.0f / 128.0f) + p.eps);
-    kv = kv * inv_k * nk;
-    float4 kr = float4(
-        kv.x * cv.x - kv.y * sv.x,
-        kv.x * sv.x + kv.y * cv.x,
-        kv.z * cv.z - kv.w * sv.z,
-        kv.z * sv.z + kv.w * cv.z
-    );
     float4 ak = fabs(kr);
     float mk = simd_max(fmax(fmax(ak.x, ak.y), fmax(ak.z, ak.w)));
     float ik = (mk > 1e-8f) ? (127.0f / mk) : 0.0f;
-    *reinterpret_cast<device char4*>(k_i8 + ho) = char4(clamp(rint(kr * ik), -127.0f, 127.0f));
+    *reinterpret_cast<device char4*>(k_i8 + ho) = active ? char4(clamp(rint(kr * ik), -127.0f, 127.0f)) : char4(0);
     if (tid == 0u) sk[so] = mk * (1.0f / 127.0f);
 }
 
@@ -1167,7 +1169,7 @@ kernel void mtl_rad_flux_v_to_sage2(
     int h = int(tgid.y);
     if (tok >= p.seq_pad || h >= p.n_head) return;
     ulong ho = (ulong(h) * ulong(p.seq_pad) + ulong(tok)) * 128ul + ulong(lane) * 4ul;
-    if (tok >= p.seq_len) {
+    if (tok >= p.seq_len || int(lane) * 4 >= p.dh) {
         *reinterpret_cast<device char4*>(v_i8 + ho) = char4(0);
         return;
     }

@@ -55,9 +55,9 @@
   <rect x="348" y="221" width="222" height="18" rx="4" fill="url(#greenGrad)"/>
   <text x="578" y="234" font-family="system-ui, -apple-system, Segoe UI, Roboto, sans-serif" font-size="12" font-weight="700" fill="#34d399">1,645.5 tok/s (9.7 ms ITL | b=128 fused)</text>
 
-  <text x="56" y="264" font-family="system-ui, -apple-system, Segoe UI, Roboto, sans-serif" font-size="12" font-weight="700" fill="#f8fafc">Inkling-2-Mini B=16 Hybrid (171.2/user)</text>
-  <rect x="348" y="251" width="370" height="18" rx="4" fill="url(#greenGrad)"/>
-  <text x="726" y="264" font-family="system-ui, -apple-system, Segoe UI, Roboto, sans-serif" font-size="12" font-weight="700" fill="#34d399">2,739.7 tok/s (+11.6%)</text>
+  <text x="56" y="264" font-family="system-ui, -apple-system, Segoe UI, Roboto, sans-serif" font-size="12" font-weight="700" fill="#f8fafc">Inkling-2-Mini B=16 Hybrid (225.5/user)</text>
+  <rect x="348" y="251" width="410" height="18" rx="4" fill="url(#greenGrad)"/>
+  <text x="766" y="264" font-family="system-ui, -apple-system, Segoe UI, Roboto, sans-serif" font-size="12" font-weight="700" fill="#34d399">3,608.4 tok/s (+31.7%)</text>
 
   <text x="56" y="294" font-family="system-ui, -apple-system, Segoe UI, Roboto, sans-serif" font-size="12" fill="#e2e8f0">Inkling-2-Mini B=32 No-Spec (63.7/user)</text>
   <rect x="348" y="281" width="275" height="18" rx="4" fill="url(#purpleGrad)"/>
@@ -75,20 +75,20 @@
   <text x="541" y="420" font-family="system-ui, -apple-system, Segoe UI, Roboto, sans-serif" font-size="12" font-weight="700" fill="#38bdf8">80.1 tok/s (+23.6%) | 33.4 ms TTFT (2.65x)</text>
 
   <text x="56" y="450" font-family="system-ui, -apple-system, Segoe UI, Roboto, sans-serif" font-size="12" fill="#e2e8f0">B=2 Concurrent (2 Distinct Prompts)</text>
-  <rect x="348" y="437" width="114" height="18" rx="4" fill="url(#purpleGrad)"/>
-  <text x="470" y="450" font-family="system-ui, -apple-system, Segoe UI, Roboto, sans-serif" font-size="12" font-weight="700" fill="#a78bfa">49.2 tok/s (+15.5%) | 55.5 ms TTFT (2.07x)</text>
+  <rect x="348" y="437" width="166" height="18" rx="4" fill="url(#purpleGrad)"/>
+  <text x="522" y="450" font-family="system-ui, -apple-system, Segoe UI, Roboto, sans-serif" font-size="12" font-weight="700" fill="#a78bfa">73.7 tok/s (+49.8%) | 40.4 ms min TTFT</text>
 
-  <text x="56" y="480" font-family="system-ui, -apple-system, Segoe UI, Roboto, sans-serif" font-size="12" fill="#e2e8f0">B=4 Cold / Warm 8-Slot Cache (18.9/u)</text>
-  <rect x="348" y="467" width="175" height="18" rx="4" fill="url(#purpleGrad)"/>
-  <text x="531" y="480" font-family="system-ui, -apple-system, Segoe UI, Roboto, sans-serif" font-size="12" font-weight="700" fill="#a78bfa">75.5 tok/s (+19.8%) | 126 ms TTFT (32.6 min)</text>
+  <text x="56" y="480" font-family="system-ui, -apple-system, Segoe UI, Roboto, sans-serif" font-size="12" fill="#e2e8f0">B=4 Concurrent (4 Distinct, 22.5/user)</text>
+  <rect x="348" y="467" width="204" height="18" rx="4" fill="url(#purpleGrad)"/>
+  <text x="560" y="480" font-family="system-ui, -apple-system, Segoe UI, Roboto, sans-serif" font-size="12" font-weight="700" fill="#a78bfa">90.2 tok/s (+19.5%) | 37.1 ms min TTFT</text>
 
   <text x="56" y="510" font-family="system-ui, -apple-system, Segoe UI, Roboto, sans-serif" font-size="12" fill="#f8fafc">B=8 Cold Live SSE (8 Distinct Prompts)</text>
-  <rect x="348" y="497" width="244" height="18" rx="4" fill="url(#purpleGrad)"/>
-  <text x="600" y="510" font-family="system-ui, -apple-system, Segoe UI, Roboto, sans-serif" font-size="12" font-weight="700" fill="#c4b5fd">105.5 tok/s (+22.2%) | 157 ms TTFT (-45%)</text>
+  <rect x="348" y="497" width="258" height="18" rx="4" fill="url(#purpleGrad)"/>
+  <text x="614" y="510" font-family="system-ui, -apple-system, Segoe UI, Roboto, sans-serif" font-size="12" font-weight="700" fill="#c4b5fd">114.3 tok/s (+8.3%) | 34.5 ms min TTFT</text>
 
-  <text x="56" y="540" font-family="system-ui, -apple-system, Segoe UI, Roboto, sans-serif" font-size="12" font-weight="700" fill="#f8fafc">B=8 Warm 8-Slot Prefix Cache (13.5/u)</text>
-  <rect x="348" y="527" width="250" height="18" rx="4" fill="url(#greenGrad)"/>
-  <text x="606" y="540" font-family="system-ui, -apple-system, Segoe UI, Roboto, sans-serif" font-size="12" font-weight="700" fill="#34d399">108.1 tok/s (2.77x) | 99.1 ms TTFT (compact MTP)</text>
+  <text x="56" y="540" font-family="system-ui, -apple-system, Segoe UI, Roboto, sans-serif" font-size="12" font-weight="700" fill="#f8fafc">B=8 Warm 8-Slot Prefix Cache (15.4/u)</text>
+  <rect x="348" y="527" width="279" height="18" rx="4" fill="url(#greenGrad)"/>
+  <text x="635" y="540" font-family="system-ui, -apple-system, Segoe UI, Roboto, sans-serif" font-size="12" font-weight="700" fill="#34d399">123.5 tok/s (+14.2%) | 178.8 ms med (-58%)</text>
 
   <rect x="36" y="580" width="888" height="230" rx="12" fill="#161618" stroke="#262629" stroke-width="1.5"/>
   <text x="56" y="606" font-family="system-ui, -apple-system, Segoe UI, Roboto, sans-serif" font-size="13" font-weight="700" fill="#fb7185">AMD Radeon AI PRO R9700 (32 GB, ROCm RDNA 4) - Inkling-2-Mini Multi-User Scaling</text>
@@ -97,9 +97,9 @@
   <rect x="348" y="623" width="44" height="18" rx="4" fill="url(#cyanGrad)"/>
   <text x="400" y="636" font-family="system-ui, -apple-system, Segoe UI, Roboto, sans-serif" font-size="12" font-weight="700" fill="#38bdf8">229.0 / 237.9 tok/s (40.6 / 78.5 ms TTFT, -31%)</text>
 
-  <text x="56" y="666" font-family="system-ui, -apple-system, Segoe UI, Roboto, sans-serif" font-size="12" fill="#e2e8f0">B=8 Live SSE (8 Distinct, Burst Coalesced)</text>
-  <rect x="348" y="653" width="60" height="18" rx="4" fill="url(#cyanGrad)"/>
-  <text x="416" y="666" font-family="system-ui, -apple-system, Segoe UI, Roboto, sans-serif" font-size="12" font-weight="700" fill="#38bdf8">340.9 tok/s | 129.5 ms cold TTFT (1.88x faster)</text>
+  <text x="56" y="666" font-family="system-ui, -apple-system, Segoe UI, Roboto, sans-serif" font-size="12" fill="#e2e8f0">B=8 Live SSE (8 Distinct, Fused Q8 SWA)</text>
+  <rect x="348" y="653" width="68" height="18" rx="4" fill="url(#cyanGrad)"/>
+  <text x="424" y="666" font-family="system-ui, -apple-system, Segoe UI, Roboto, sans-serif" font-size="12" font-weight="700" fill="#38bdf8">381.2 tok/s (+11.8%) | 108.6 ms TTFT (-16%)</text>
 
   <text x="56" y="696" font-family="system-ui, -apple-system, Segoe UI, Roboto, sans-serif" font-size="12" fill="#cbd5e1">B=8 / B=16 Batched DFlash 2 K=8</text>
   <rect x="348" y="683" width="117" height="18" rx="4" fill="url(#tealGrad)"/>
