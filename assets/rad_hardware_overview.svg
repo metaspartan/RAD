@@ -1,8 +1,8 @@
 <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 960 732" width="960" height="732">
   <defs>
     <linearGradient id="bg" x1="0" y1="0" x2="1" y2="1">
-      <stop offset="0%" stop-color="#0b1020"/>
-      <stop offset="100%" stop-color="#11192e"/>
+      <stop offset="0%" stop-color="#0b0b0c"/>
+      <stop offset="100%" stop-color="#111112"/>
     </linearGradient>
     <linearGradient id="emeraldGrad" x1="0" y1="0" x2="1" y2="0">
       <stop offset="0%" stop-color="#059669"/>
@@ -26,15 +26,15 @@
     </linearGradient>
     <linearGradient id="slateGrad" x1="0" y1="0" x2="1" y2="0">
       <stop offset="0%" stop-color="#475569"/>
-      <stop offset="100%" stop-color="#64748b"/>
+      <stop offset="100%" stop-color="#737378"/>
     </linearGradient>
   </defs>
 
   <rect width="960" height="732" rx="16" fill="url(#bg)"/>
-  <rect x="1" y="1" width="958" height="730" rx="15" fill="none" stroke="#1e293b" stroke-width="2"/>
+  <rect x="1" y="1" width="958" height="730" rx="15" fill="none" stroke="#262629" stroke-width="2"/>
 
   <text x="36" y="42" font-family="system-ui, -apple-system, Segoe UI, Roboto, sans-serif" font-size="22" font-weight="700" fill="#f8fafc">Inkling-2-Mini + DFlash 2: RAD vs. Other Engines Across Hardware</text>
-  <text x="36" y="65" font-family="system-ui, -apple-system, Segoe UI, Roboto, sans-serif" font-size="13" fill="#94a3b8">Single-User Pure Decode (tok/s, Higher is Better) | Identical Unsloth GGUF + DFlash 2 Weights on Same Hardware</text>
+  <text x="36" y="65" font-family="system-ui, -apple-system, Segoe UI, Roboto, sans-serif" font-size="13" fill="#a3a3ab">Single-User Pure Decode (tok/s, Higher is Better) | Identical Unsloth GGUF + DFlash 2 Weights on Same Hardware</text>
 
   <rect x="36" y="81" width="12" height="12" rx="3" fill="url(#emeraldGrad)"/>
   <text x="54" y="92" font-family="system-ui, -apple-system, Segoe UI, Roboto, sans-serif" font-size="11.5" font-weight="600" fill="#34d399">RAD (DFlash 2)</text>
@@ -45,35 +45,35 @@
   <rect x="658" y="81" width="12" height="12" rx="3" fill="url(#amberGrad)"/>
   <text x="676" y="92" font-family="system-ui, -apple-system, Segoe UI, Roboto, sans-serif" font-size="11.5" fill="#fcd34d">oMLX 0.8.2</text>
   <rect x="762" y="81" width="12" height="12" rx="3" fill="url(#slateGrad)"/>
-  <text x="780" y="92" font-family="system-ui, -apple-system, Segoe UI, Roboto, sans-serif" font-size="11.5" fill="#94a3b8">mlx-serve / Ref.</text>
+  <text x="780" y="92" font-family="system-ui, -apple-system, Segoe UI, Roboto, sans-serif" font-size="11.5" fill="#a3a3ab">mlx-serve / Ref.</text>
 
-  <text x="282" y="117" font-family="system-ui, -apple-system, Segoe UI, Roboto, sans-serif" font-size="10.5" fill="#64748b">0</text>
-  <text x="426" y="117" font-family="system-ui, -apple-system, Segoe UI, Roboto, sans-serif" font-size="10.5" fill="#64748b">100</text>
-  <text x="576" y="117" font-family="system-ui, -apple-system, Segoe UI, Roboto, sans-serif" font-size="10.5" fill="#64748b">200</text>
-  <text x="720" y="117" font-family="system-ui, -apple-system, Segoe UI, Roboto, sans-serif" font-size="10.5" fill="#64748b">300 tok/s</text>
+  <text x="282" y="117" font-family="system-ui, -apple-system, Segoe UI, Roboto, sans-serif" font-size="10.5" fill="#737378">0</text>
+  <text x="426" y="117" font-family="system-ui, -apple-system, Segoe UI, Roboto, sans-serif" font-size="10.5" fill="#737378">100</text>
+  <text x="576" y="117" font-family="system-ui, -apple-system, Segoe UI, Roboto, sans-serif" font-size="10.5" fill="#737378">200</text>
+  <text x="720" y="117" font-family="system-ui, -apple-system, Segoe UI, Roboto, sans-serif" font-size="10.5" fill="#737378">300 tok/s</text>
 
   <text x="36" y="139" font-family="system-ui, -apple-system, Segoe UI, Roboto, sans-serif" font-size="12.5" font-weight="700" fill="#fb7185">AMD Radeon AI PRO R9700 (32 GB, ROCm RDNA 4) - UD-Q4_K_XL-v2</text>
-  <line x1="286" y1="146" x2="286" y2="207" stroke="#334155" stroke-width="1"/>
-  <line x1="436" y1="146" x2="436" y2="207" stroke="#1e293b" stroke-width="1" stroke-dasharray="4,4"/>
-  <line x1="586" y1="146" x2="586" y2="207" stroke="#1e293b" stroke-width="1" stroke-dasharray="4,4"/>
-  <line x1="736" y1="146" x2="736" y2="207" stroke="#1e293b" stroke-width="1" stroke-dasharray="4,4"/>
+  <line x1="286" y1="146" x2="286" y2="207" stroke="#333338" stroke-width="1"/>
+  <line x1="436" y1="146" x2="436" y2="207" stroke="#262629" stroke-width="1" stroke-dasharray="4,4"/>
+  <line x1="586" y1="146" x2="586" y2="207" stroke="#262629" stroke-width="1" stroke-dasharray="4,4"/>
+  <line x1="736" y1="146" x2="736" y2="207" stroke="#262629" stroke-width="1" stroke-dasharray="4,4"/>
   <text x="48" y="160" font-family="system-ui, -apple-system, Segoe UI, Roboto, sans-serif" font-size="11.5" font-weight="600" fill="#e2e8f0">RAD (ROCm + DFlash 2 Pure Gen)</text>
   <rect x="286" y="148" width="453.3" height="15" rx="4" fill="url(#emeraldGrad)"/>
   <text x="747" y="160" font-family="system-ui, -apple-system, Segoe UI, Roboto, sans-serif" font-size="11.5" font-weight="700" fill="#34d399">302.2 tok/s (4.29x vs llama.cpp)</text>
-  <text x="48" y="181" font-family="system-ui, -apple-system, Segoe UI, Roboto, sans-serif" font-size="11.5" fill="#94a3b8">RTX PRO 6000 Blackwell (96 GB, Ref.)</text>
+  <text x="48" y="181" font-family="system-ui, -apple-system, Segoe UI, Roboto, sans-serif" font-size="11.5" fill="#a3a3ab">RTX PRO 6000 Blackwell (96 GB, Ref.)</text>
   <rect x="286" y="169" width="187.5" height="13" rx="3.5" fill="url(#slateGrad)"/>
-  <text x="481" y="180" font-family="system-ui, -apple-system, Segoe UI, Roboto, sans-serif" font-size="11" fill="#94a3b8">125.0 tok/s (Unsloth claimed)</text>
+  <text x="481" y="180" font-family="system-ui, -apple-system, Segoe UI, Roboto, sans-serif" font-size="11" fill="#a3a3ab">125.0 tok/s (Unsloth claimed)</text>
   <text x="48" y="201" font-family="system-ui, -apple-system, Segoe UI, Roboto, sans-serif" font-size="11.5" fill="#cbd5e1">Stock llama.cpp (R9700 + DSpark)</text>
   <rect x="286" y="189" width="105.8" height="13" rx="3.5" fill="url(#violetGrad)"/>
   <text x="399" y="200" font-family="system-ui, -apple-system, Segoe UI, Roboto, sans-serif" font-size="11" fill="#c4b5fd">70.5 tok/s (765.5 tok/s PP2048)</text>
 
-  <line x1="36" y1="217" x2="924" y2="217" stroke="#1e293b" stroke-width="1"/>
+  <line x1="36" y1="217" x2="924" y2="217" stroke="#262629" stroke-width="1"/>
 
   <text x="36" y="237" font-family="system-ui, -apple-system, Segoe UI, Roboto, sans-serif" font-size="12.5" font-weight="700" fill="#34d399">Apple M5 Max (40-Core, Metal 4.1 NAX) - UD-Q4_K_XL-v2 + DFlash 2</text>
-  <line x1="286" y1="244" x2="286" y2="305" stroke="#334155" stroke-width="1"/>
-  <line x1="436" y1="244" x2="436" y2="305" stroke="#1e293b" stroke-width="1" stroke-dasharray="4,4"/>
-  <line x1="586" y1="244" x2="586" y2="305" stroke="#1e293b" stroke-width="1" stroke-dasharray="4,4"/>
-  <line x1="736" y1="244" x2="736" y2="305" stroke="#1e293b" stroke-width="1" stroke-dasharray="4,4"/>
+  <line x1="286" y1="244" x2="286" y2="305" stroke="#333338" stroke-width="1"/>
+  <line x1="436" y1="244" x2="436" y2="305" stroke="#262629" stroke-width="1" stroke-dasharray="4,4"/>
+  <line x1="586" y1="244" x2="586" y2="305" stroke="#262629" stroke-width="1" stroke-dasharray="4,4"/>
+  <line x1="736" y1="244" x2="736" y2="305" stroke="#262629" stroke-width="1" stroke-dasharray="4,4"/>
   <text x="48" y="258" font-family="system-ui, -apple-system, Segoe UI, Roboto, sans-serif" font-size="11.5" font-weight="600" fill="#e2e8f0">RAD (Metal 4.1 NAX, Peak SSE)</text>
   <rect x="286" y="246" width="453.5" height="15" rx="4" fill="url(#emeraldGrad)"/>
   <text x="747" y="258" font-family="system-ui, -apple-system, Segoe UI, Roboto, sans-serif" font-size="11.5" font-weight="700" fill="#34d399">302.3 tok/s (1.66x Splash peak)</text>
@@ -84,13 +84,13 @@
   <rect x="286" y="288" width="225.6" height="13" rx="3.5" fill="url(#cyanGrad)"/>
   <text x="519" y="299" font-family="system-ui, -apple-system, Segoe UI, Roboto, sans-serif" font-size="11" fill="#7dd3fc">150.4 tok/s (181.8 peak)</text>
 
-  <line x1="36" y1="315" x2="924" y2="315" stroke="#1e293b" stroke-width="1"/>
+  <line x1="36" y1="315" x2="924" y2="315" stroke="#262629" stroke-width="1"/>
 
   <text x="36" y="335" font-family="system-ui, -apple-system, Segoe UI, Roboto, sans-serif" font-size="12.5" font-weight="700" fill="#34d399">Apple M5 Max (40-Core, Metal 4.1 NAX) - UD-Q4_K_M + DFlash 2 (4-Engine)</text>
-  <line x1="286" y1="342" x2="286" y2="423" stroke="#334155" stroke-width="1"/>
-  <line x1="436" y1="342" x2="436" y2="423" stroke="#1e293b" stroke-width="1" stroke-dasharray="4,4"/>
-  <line x1="586" y1="342" x2="586" y2="423" stroke="#1e293b" stroke-width="1" stroke-dasharray="4,4"/>
-  <line x1="736" y1="342" x2="736" y2="423" stroke="#1e293b" stroke-width="1" stroke-dasharray="4,4"/>
+  <line x1="286" y1="342" x2="286" y2="423" stroke="#333338" stroke-width="1"/>
+  <line x1="436" y1="342" x2="436" y2="423" stroke="#262629" stroke-width="1" stroke-dasharray="4,4"/>
+  <line x1="586" y1="342" x2="586" y2="423" stroke="#262629" stroke-width="1" stroke-dasharray="4,4"/>
+  <line x1="736" y1="342" x2="736" y2="423" stroke="#262629" stroke-width="1" stroke-dasharray="4,4"/>
   <text x="48" y="356" font-family="system-ui, -apple-system, Segoe UI, Roboto, sans-serif" font-size="11.5" font-weight="600" fill="#e2e8f0">RAD (Metal 4.1 NAX, 5-Prompt Avg)</text>
   <rect x="286" y="344" width="322.4" height="15" rx="4" fill="url(#emeraldGrad)"/>
   <text x="616" y="356" font-family="system-ui, -apple-system, Segoe UI, Roboto, sans-serif" font-size="11.5" font-weight="700" fill="#34d399">214.9 tok/s (276.1 peak | 1.17x Splash)</text>
@@ -100,51 +100,51 @@
   <text x="48" y="397" font-family="system-ui, -apple-system, Segoe UI, Roboto, sans-serif" font-size="11.5" fill="#cbd5e1">oMLX 0.8.2 (oQ4e-mtp, 5-Avg)</text>
   <rect x="286" y="385" width="101.1" height="13" rx="3.5" fill="url(#amberGrad)"/>
   <text x="395" y="396" font-family="system-ui, -apple-system, Segoe UI, Roboto, sans-serif" font-size="11" fill="#fcd34d">67.4 tok/s (RAD 3.19x faster)</text>
-  <text x="48" y="417" font-family="system-ui, -apple-system, Segoe UI, Roboto, sans-serif" font-size="11.5" fill="#94a3b8">mlx-serve (NVFP4, 5-Avg)</text>
+  <text x="48" y="417" font-family="system-ui, -apple-system, Segoe UI, Roboto, sans-serif" font-size="11.5" fill="#a3a3ab">mlx-serve (NVFP4, 5-Avg)</text>
   <rect x="286" y="405" width="55.2" height="13" rx="3.5" fill="url(#slateGrad)"/>
-  <text x="349" y="416" font-family="system-ui, -apple-system, Segoe UI, Roboto, sans-serif" font-size="11" fill="#94a3b8">36.8 tok/s (RAD 5.84x faster)</text>
+  <text x="349" y="416" font-family="system-ui, -apple-system, Segoe UI, Roboto, sans-serif" font-size="11" fill="#a3a3ab">36.8 tok/s (RAD 5.84x faster)</text>
 
-  <line x1="36" y1="433" x2="924" y2="433" stroke="#1e293b" stroke-width="1"/>
+  <line x1="36" y1="433" x2="924" y2="433" stroke="#262629" stroke-width="1"/>
 
   <text x="36" y="453" font-family="system-ui, -apple-system, Segoe UI, Roboto, sans-serif" font-size="12.5" font-weight="700" fill="#38bdf8">Apple M4 Pro (20-Core, Apple9 Metal + ANE) - UD-Q4_K_XL-v2 + DFlash 2</text>
-  <line x1="286" y1="460" x2="286" y2="521" stroke="#334155" stroke-width="1"/>
-  <line x1="436" y1="460" x2="436" y2="521" stroke="#1e293b" stroke-width="1" stroke-dasharray="4,4"/>
-  <line x1="586" y1="460" x2="586" y2="521" stroke="#1e293b" stroke-width="1" stroke-dasharray="4,4"/>
-  <line x1="736" y1="460" x2="736" y2="521" stroke="#1e293b" stroke-width="1" stroke-dasharray="4,4"/>
+  <line x1="286" y1="460" x2="286" y2="521" stroke="#333338" stroke-width="1"/>
+  <line x1="436" y1="460" x2="436" y2="521" stroke="#262629" stroke-width="1" stroke-dasharray="4,4"/>
+  <line x1="586" y1="460" x2="586" y2="521" stroke="#262629" stroke-width="1" stroke-dasharray="4,4"/>
+  <line x1="736" y1="460" x2="736" y2="521" stroke="#262629" stroke-width="1" stroke-dasharray="4,4"/>
   <text x="48" y="474" font-family="system-ui, -apple-system, Segoe UI, Roboto, sans-serif" font-size="11.5" font-weight="600" fill="#e2e8f0">RAD (Apple9 + DFlash 2, 4K Hybrid)</text>
   <rect x="286" y="462" width="272.0" height="15" rx="4" fill="url(#emeraldGrad)"/>
   <text x="566" y="474" font-family="system-ui, -apple-system, Segoe UI, Roboto, sans-serif" font-size="11.5" font-weight="700" fill="#34d399">181.3 tok/s (3.42x vs No-Spec)</text>
   <text x="48" y="495" font-family="system-ui, -apple-system, Segoe UI, Roboto, sans-serif" font-size="11.5" font-weight="600" fill="#e2e8f0">RAD (Apple9 + DFlash 2, Pure Gen)</text>
   <rect x="286" y="483" width="174.2" height="15" rx="4" fill="url(#emeraldSoft)"/>
   <text x="468" y="495" font-family="system-ui, -apple-system, Segoe UI, Roboto, sans-serif" font-size="11.5" font-weight="700" fill="#34d399">116.1 tok/s Math | 102.3 Code (2.19x)</text>
-  <text x="48" y="516" font-family="system-ui, -apple-system, Segoe UI, Roboto, sans-serif" font-size="11.5" fill="#94a3b8">RAD (Apple9, No-Spec Baseline)</text>
+  <text x="48" y="516" font-family="system-ui, -apple-system, Segoe UI, Roboto, sans-serif" font-size="11.5" fill="#a3a3ab">RAD (Apple9, No-Spec Baseline)</text>
   <rect x="286" y="504" width="79.5" height="13" rx="3.5" fill="url(#slateGrad)"/>
-  <text x="373" y="515" font-family="system-ui, -apple-system, Segoe UI, Roboto, sans-serif" font-size="11" fill="#94a3b8">53.0 tok/s (491.9 tok/s PP2048)</text>
+  <text x="373" y="515" font-family="system-ui, -apple-system, Segoe UI, Roboto, sans-serif" font-size="11" fill="#a3a3ab">53.0 tok/s (491.9 tok/s PP2048)</text>
 
-  <text x="48" y="544" font-family="system-ui, -apple-system, Segoe UI, Roboto, sans-serif" font-size="11" fill="#64748b">M5 Max Vision (UD-Q4_K_XL-v2 + mmproj-F16): RAD 253.4 tok/s &amp; 152.1 ms cold TTFT vs Splash 1.7.3 142.9 tok/s &amp; 331.3 ms (1.77x / 2.18x)</text>
+  <text x="48" y="544" font-family="system-ui, -apple-system, Segoe UI, Roboto, sans-serif" font-size="11" fill="#737378">M5 Max Vision (UD-Q4_K_XL-v2 + mmproj-F16): RAD 253.4 tok/s &amp; 152.1 ms cold TTFT vs Splash 1.7.3 142.9 tok/s &amp; 331.3 ms (1.77x / 2.18x)</text>
 
-  <line x1="36" y1="570" x2="924" y2="570" stroke="#1e293b" stroke-width="1.5"/>
+  <line x1="36" y1="570" x2="924" y2="570" stroke="#262629" stroke-width="1.5"/>
   <text x="36" y="594" font-family="system-ui, -apple-system, Segoe UI, Roboto, sans-serif" font-size="13.5" font-weight="700" fill="#e2e8f0">Inkling-2-Mini + DFlash 2 Prefill, TTFT &amp; Multi-User Highlights</text>
 
-  <rect x="36" y="608" width="212" height="82" rx="10" fill="#0f172a" stroke="#1e293b" stroke-width="1.5"/>
-  <text x="48" y="630" font-family="system-ui, -apple-system, Segoe UI, Roboto, sans-serif" font-size="11.2" font-weight="600" fill="#94a3b8">M5 Max Prefill (PP2048)</text>
+  <rect x="36" y="608" width="212" height="82" rx="10" fill="#161618" stroke="#262629" stroke-width="1.5"/>
+  <text x="48" y="630" font-family="system-ui, -apple-system, Segoe UI, Roboto, sans-serif" font-size="11.2" font-weight="600" fill="#a3a3ab">M5 Max Prefill (PP2048)</text>
   <text x="48" y="655" font-family="system-ui, -apple-system, Segoe UI, Roboto, sans-serif" font-size="17" font-weight="700" fill="#34d399">5,275 tok/s</text>
-  <text x="48" y="676" font-family="system-ui, -apple-system, Segoe UI, Roboto, sans-serif" font-size="9.8" fill="#cbd5e1">3K TTFT: 864 ms vs 1,054 ms Splash</text>
+  <text x="48" y="676" font-family="system-ui, -apple-system, Segoe UI, Roboto, sans-serif" font-size="9.8" fill="#cbd5e1">3.2K: 3,702 vs 3,037 Splash (1.22x)</text>
 
-  <rect x="261" y="608" width="212" height="82" rx="10" fill="#0f172a" stroke="#1e293b" stroke-width="1.5"/>
-  <text x="273" y="630" font-family="system-ui, -apple-system, Segoe UI, Roboto, sans-serif" font-size="11.2" font-weight="600" fill="#94a3b8">M5 Max Warm Prefix TTFT</text>
-  <text x="273" y="655" font-family="system-ui, -apple-system, Segoe UI, Roboto, sans-serif" font-size="17" font-weight="700" fill="#38bdf8">7.0 ms (9.3x)</text>
-  <text x="273" y="676" font-family="system-ui, -apple-system, Segoe UI, Roboto, sans-serif" font-size="9.8" fill="#cbd5e1">vs Splash 65.1 ms | oMLX 235 ms</text>
+  <rect x="261" y="608" width="212" height="82" rx="10" fill="#161618" stroke="#262629" stroke-width="1.5"/>
+  <text x="273" y="630" font-family="system-ui, -apple-system, Segoe UI, Roboto, sans-serif" font-size="11.2" font-weight="600" fill="#a3a3ab">M5 Max Multi-User (DFlash 2)</text>
+  <text x="273" y="655" font-family="system-ui, -apple-system, Segoe UI, Roboto, sans-serif" font-size="17" font-weight="700" fill="#38bdf8">1,335 / 2,456</text>
+  <text x="273" y="676" font-family="system-ui, -apple-system, Segoe UI, Roboto, sans-serif" font-size="9.8" fill="#cbd5e1">B=16 K=8 (6.8x) / Hybrid agg tok/s</text>
 
-  <rect x="486" y="608" width="212" height="82" rx="10" fill="#0f172a" stroke="#1e293b" stroke-width="1.5"/>
-  <text x="498" y="630" font-family="system-ui, -apple-system, Segoe UI, Roboto, sans-serif" font-size="11.2" font-weight="600" fill="#94a3b8">AMD R9700 Prefill (PP2048)</text>
+  <rect x="486" y="608" width="212" height="82" rx="10" fill="#161618" stroke="#262629" stroke-width="1.5"/>
+  <text x="498" y="630" font-family="system-ui, -apple-system, Segoe UI, Roboto, sans-serif" font-size="11.2" font-weight="600" fill="#a3a3ab">AMD R9700 Prefill (PP2048)</text>
   <text x="498" y="655" font-family="system-ui, -apple-system, Segoe UI, Roboto, sans-serif" font-size="17" font-weight="700" fill="#fb7185">4,435 tok/s</text>
   <text x="498" y="676" font-family="system-ui, -apple-system, Segoe UI, Roboto, sans-serif" font-size="9.8" fill="#cbd5e1">5.79x vs llama.cpp (765.5 tok/s)</text>
 
-  <rect x="711" y="608" width="212" height="82" rx="10" fill="#0f172a" stroke="#1e293b" stroke-width="1.5"/>
-  <text x="723" y="630" font-family="system-ui, -apple-system, Segoe UI, Roboto, sans-serif" font-size="11.2" font-weight="600" fill="#94a3b8">AMD R9700 Hybrid &amp; B=16</text>
+  <rect x="711" y="608" width="212" height="82" rx="10" fill="#161618" stroke="#262629" stroke-width="1.5"/>
+  <text x="723" y="630" font-family="system-ui, -apple-system, Segoe UI, Roboto, sans-serif" font-size="11.2" font-weight="600" fill="#a3a3ab">AMD R9700 Hybrid &amp; B=16</text>
   <text x="723" y="655" font-family="system-ui, -apple-system, Segoe UI, Roboto, sans-serif" font-size="17" font-weight="700" fill="#a78bfa">1,225 / 4,104</text>
   <text x="723" y="676" font-family="system-ui, -apple-system, Segoe UI, Roboto, sans-serif" font-size="9.8" fill="#cbd5e1">tok/s B=1 (2K-256K) / B=16 Agg</text>
 
-  <text x="36" y="712" font-family="system-ui, -apple-system, Segoe UI, Roboto, sans-serif" font-size="10.8" fill="#64748b">Verified live on AMD R9700 (ROCm RDNA 4), Apple M5 Max (Metal 4.1 NAX), and Apple M4 Pro (Apple9 + ANE) with coherent outputs | github.com/metaspartan/RAD</text>
+  <text x="36" y="712" font-family="system-ui, -apple-system, Segoe UI, Roboto, sans-serif" font-size="10.8" fill="#737378">Verified live on AMD R9700 (ROCm RDNA 4), Apple M5 Max (Metal 4.1 NAX), and Apple M4 Pro (Apple9 + ANE) with coherent outputs | github.com/metaspartan/RAD</text>
 </svg>

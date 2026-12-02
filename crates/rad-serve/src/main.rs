@@ -822,7 +822,7 @@ async fn main() -> anyhow::Result<()> {
             if arch_kind == ArchKind::Inkling2 {
                 let mut engine = InklingEngine::load_multi(Path::new(&opts.model), opts.ctx, opts.max_seqs)?;
                 engine.capture_decode_graph()?;
-                let drafter = load_drafter(&opts, &mut engine, opts.max_seqs.min(8))?;
+                let drafter = load_drafter(&opts, &mut engine, opts.max_seqs.min(16))?;
                 let vision = load_vision(&opts)?;
                 spec_enabled = drafter.is_some();
                 spec_mode = drafter.as_ref().map(|d| d.mode_name()).unwrap_or("none");

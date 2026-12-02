@@ -398,6 +398,7 @@ jobs:
     steps:
       - uses: actions/download-artifact@v4
         with:
+          pattern: '*-dist'
           path: release-files
       - name: Assemble release files and checksums
         run: |

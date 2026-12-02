@@ -410,3 +410,20 @@ kernel void mtl_nax_dflash2_proj_conv_add_f16(
         }
     }
 }
+
+struct Df2SwigluF16Params { int k; int B; };
+
+kernel void mtl_nax_dspark_swiglu_f16(
+    const device float* gate [[buffer(0)]],
+    const device float* up [[buffer(1)]],
+    device half* out_f16 [[buffer(2)]],
+    constant Df2SwigluF16Params& p [[buffer(3)]],
+    uint gid [[thread_position_in_grid]]
+) {
+    ulong n = ulong(p.B) * ulong(p.k);
+    ulong i = ulong(gid);
+    if (i < n) {
+        float g = gate[i];
+        out_f16[i] = half((g / (1.0f + exp(-g))) * up[i]);
+    }
+}

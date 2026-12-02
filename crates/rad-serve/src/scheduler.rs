@@ -1103,9 +1103,9 @@ pub(crate) fn run_scheduler(
                                     let _ = engine.paged_kv.ensure_tokens(miss_seqs[0] as usize, engine.seq_pos[miss_seqs[0] as usize] as usize, &engine.seq_tokens[miss_seqs[0] as usize]);
                                 } else {
                                     engine.rewind_verify_multi(&miss_seqs, &emits, cu_k)?;
+                                    d.inject_multi_async(&miss_seqs, &engine, cu_k, &cu_pos_before, &emits)?;
                                     for u in 0..miss_seqs.len() {
                                         let su = miss_seqs[u] as usize;
-                                        d.inject_batch_seq_async(su, &engine, u * cu_k, cu_pos_before[u], emits[u])?;
                                         for j in 0..emits[u] {
                                             engine.seq_tokens[su].push(drafts[u][j]);
                                         }
@@ -1291,24 +1291,30 @@ pub(crate) fn run_scheduler(
                         outs.push(tok_out);
                     }
                     engine.rewind_verify_multi(&seq_ids, &emits, multi_k)?;
-                    let mut injected_any = false;
+                    if let Some(ref mut d) = drafter {
+                        let mut inj_seqs = Vec::with_capacity(active.len());
+                        let mut inj_pos = Vec::with_capacity(active.len());
+                        let mut inj_em = Vec::with_capacity(active.len());
+                        let mut any_inj = false;
+                        for u in 0..active.len() {
+                            let su = seq_ids[u] as usize;
+                            let ok = su < d.max_seqs() && d.seq_ctx_len(su) == pos_before[u];
+                            inj_seqs.push(seq_ids[u]);
+                            inj_pos.push(pos_before[u]);
+                            inj_em.push(if ok { emits[u] } else { 0 });
+                            if ok && emits[u] > 0 { any_inj = true; }
+                        }
+                        if any_inj {
+                            d.inject_multi_async(&inj_seqs, &engine, multi_k, &inj_pos, &inj_em)?;
+                            d.sync();
+                        }
+                    }
                     for u in 0..active.len() {
                         let su = seq_ids[u] as usize;
-                        if let Some(ref mut d) = drafter {
-                            if su < d.max_seqs() && d.seq_ctx_len(su) == pos_before[u] {
-                                d.inject_batch_seq_async(su, &engine, u * multi_k, pos_before[u], emits[u])?;
-                                injected_any = true;
-                            }
-                        }
                         for j in 0..emits[u] {
                             engine.seq_tokens[su].push(drafts[u][j]);
                         }
                         let _ = engine.paged_kv.ensure_tokens(su, engine.seq_pos[su] as usize, &engine.seq_tokens[su]);
-                    }
-                    if injected_any {
-                        if let Some(ref mut d) = drafter {
-                            d.sync();
-                        }
                     }
                     Ok(outs)
                 })();

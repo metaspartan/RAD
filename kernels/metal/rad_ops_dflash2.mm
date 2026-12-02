@@ -62,6 +62,7 @@ void* rad_mtl_alloc_xf16_slot(const void* xq, size_t need);
 void* rad_mtl_find_xf16_slot(const void* xq);
 void* rad_mtl_cached_bf16_w_f16(const uint16_t* w, size_t n_elems);
 int rad_mtl_is_tp_q4(const void* w);
+int rad_mtl_has_tp_q4(void);
 
 int rad_gather_dspark_feats_batch(hipStream_t s, const float* bsc_feats, float* dst, int start_tok, int max_batch, int n_embd, int n_tok) {
     const void* bufs[2] = {bsc_feats, dst};
@@ -106,6 +107,13 @@ int rad_dflash2_rope_norm_ctx_batch_dpos(hipStream_t s, const float* k_in, const
     const void* bufs[6] = {k_in, v_in, k_norm_w, kc, vc, d_pos0};
     Df2RopeCtxParams p{0, 1, max_ctx, n_head_kv, dh, freq_base, is_swa, n_tok};
     rad_mtl_dispatch(s, "mtl_dflash2_rope_norm_ctx", (uint32_t)n_head_kv, (uint32_t)n_tok, 1, 32, 1, 1, bufs, 6, &p, sizeof(p));
+    return 0;
+}
+
+int rad_dflash2_rope_norm_ctx_multi(hipStream_t s, const float* k_in, const float* v_in, const float* k_norm_w, uint16_t* kc_pool, uint16_t* vc_pool, const int* d_seq, const int* d_pos, int max_ctx, int n_head_kv, int dh, float freq_base, int is_swa, int n_tok) {
+    const void* bufs[7] = {k_in, v_in, k_norm_w, kc_pool, vc_pool, d_seq, d_pos};
+    Df2RopeCtxParams p{0, 1, max_ctx, n_head_kv, dh, freq_base, is_swa, n_tok};
+    rad_mtl_dispatch(s, "mtl_dflash2_rope_norm_ctx_multi", (uint32_t)n_head_kv, (uint32_t)n_tok, 1, 32, 1, 1, bufs, 7, &p, sizeof(p));
     return 0;
 }
 
@@ -193,6 +201,13 @@ int rad_dspark_swiglu(hipStream_t s, const float* gate, const float* up, float* 
 }
 
 int rad_dspark_swiglu_q8(hipStream_t s, const float* gate, const float* up, void* out_q8, int k, int b) {
+    if (rad_mtl_has_nax() && b >= 2 && (k & 31) == 0 && rad_mtl_has_tp_q4()) {
+        void* oh = rad_mtl_alloc_xf16_slot(out_q8, (size_t)(b + 64) * (size_t)k * 2u);
+        const void* fbufs[3] = {gate, up, oh};
+        QuantQ8Params p{k, b};
+        rad_mtl_dispatch(s, "mtl_nax_dspark_swiglu_f16", cdiv(b * k, 256), 1, 1, 256, 1, 1, fbufs, 3, &p, sizeof(p));
+        return 0;
+    }
     rad_mtl_invalidate_xf16(out_q8);
     const void* bufs[3] = {gate, up, out_q8};
     QuantQ8Params p{k, b};
@@ -342,11 +357,11 @@ static size_t g_topk_shard_cap = 0;
 
 int rad_dflash2_topk16(hipStream_t s, const float* logits, int* cand_ids, float* cand_vals, int vocab_padded, int vocab_unpadded, int n_rows) {
     constexpr int kShards = 16;
-    if (n_rows > 0 && n_rows <= 64 && vocab_unpadded >= 4096) {
+    if (n_rows > 0 && n_rows <= 256 && vocab_unpadded >= 4096) {
         size_t need = (size_t)n_rows * (size_t)kShards * 16u * 4u;
+        size_t floor_b = 256u * (size_t)kShards * 16u * 4u;
+        if (need < floor_b) need = floor_b;
         if (need > g_topk_shard_cap) {
-            if (g_topk_shard_ids) hipFree(g_topk_shard_ids);
-            if (g_topk_shard_vals) hipFree(g_topk_shard_vals);
             hipMalloc(&g_topk_shard_ids, need);
             hipMalloc(&g_topk_shard_vals, need);
             g_topk_shard_cap = need;

@@ -122,6 +122,27 @@ impl Drafter {
         }
     }
 
+    pub(crate) fn inject_multi_async(&mut self, seq_ids: &[i32], engine: &InklingEngine, k_stride: usize, pos_before: &[i32], emits: &[usize]) -> anyhow::Result<()> {
+        match self {
+            Drafter::DFlash2(d) => {
+                let (fptr, mb) = engine.batch_dspark_feats_ptr();
+                d.inject_target_feats_multi_async(seq_ids, fptr, mb, k_stride, pos_before, emits)
+            }
+            Drafter::Dspark(d) => {
+                for (u, (&su, (&p0, &em))) in seq_ids.iter().zip(pos_before.iter().zip(emits.iter())).enumerate() {
+                    let su_u = su as usize;
+                    if su_u < d.max_seqs {
+                        for j in 0..em {
+                            let fptr = engine.gather_batch_dspark_feats(u * k_stride + j);
+                            d.inject_target_feats_seq(su_u, fptr, p0 + j as i32)?;
+                        }
+                    }
+                }
+                Ok(())
+            }
+        }
+    }
+
     pub(crate) fn stream_opt(&self) -> Option<rad_hip::HipStream> {
         match self {
             Drafter::DFlash2(d) => Some(d.stream()),

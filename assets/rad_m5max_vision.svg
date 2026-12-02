@@ -1,8 +1,8 @@
 <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 960 418" width="960" height="418">
   <defs>
     <linearGradient id="bg" x1="0" y1="0" x2="1" y2="1">
-      <stop offset="0%" stop-color="#0b1020"/>
-      <stop offset="100%" stop-color="#11192e"/>
+      <stop offset="0%" stop-color="#0b0b0c"/>
+      <stop offset="100%" stop-color="#111112"/>
     </linearGradient>
     <linearGradient id="emeraldGrad" x1="0" y1="0" x2="1" y2="0">
       <stop offset="0%" stop-color="#059669"/>
@@ -22,7 +22,7 @@
     </linearGradient>
     <linearGradient id="slateGrad" x1="0" y1="0" x2="1" y2="0">
       <stop offset="0%" stop-color="#475569"/>
-      <stop offset="100%" stop-color="#64748b"/>
+      <stop offset="100%" stop-color="#737378"/>
     </linearGradient>
     <linearGradient id="roseGrad" x1="0" y1="0" x2="1" y2="0">
       <stop offset="0%" stop-color="#e11d48"/>
@@ -30,9 +30,9 @@
     </linearGradient>
   </defs>
   <rect width="960" height="418" rx="16" fill="url(#bg)"/>
-  <rect x="1" y="1" width="958" height="416" rx="15" fill="none" stroke="#1e293b" stroke-width="2"/>
+  <rect x="1" y="1" width="958" height="416" rx="15" fill="none" stroke="#262629" stroke-width="2"/>
   <text x="36" y="44" font-family="system-ui, -apple-system, Segoe UI, Roboto, sans-serif" font-size="22" font-weight="700" fill="#f8fafc">Apple Silicon Vision (M5 Max vs Splash) &amp; M4 Pro Apple9 + ANE</text>
-  <text x="36" y="68" font-family="system-ui, -apple-system, Segoe UI, Roboto, sans-serif" font-size="13" fill="#94a3b8">NAX ViT Attention + CoreML ANE MLP + Content-Hash Embedding Cache + Native Q1_0 / Q2_0 Low-Bit Kernels</text>
+  <text x="36" y="68" font-family="system-ui, -apple-system, Segoe UI, Roboto, sans-serif" font-size="13" fill="#a3a3ab">NAX ViT Attention + CoreML ANE MLP + Content-Hash Embedding Cache + Native Q1_0 / Q2_0 Low-Bit Kernels</text>
   <text x="36" y="102" font-family="system-ui, -apple-system, Segoe UI, Roboto, sans-serif" font-size="14" font-weight="700" fill="#e2e8f0">M5 Max Multimodal Vision: RAD vs Splash 1.7.3 (Identical UD-Q4_K_XL-v2 + mmproj-F16, 512x512 RGB)</text>
   <text x="36" y="140" font-family="system-ui, -apple-system, Segoe UI, Roboto, sans-serif" font-size="12.5" font-weight="600" fill="#e2e8f0">Cold Turn 1 TTFT (ms, Lower)</text>
   <rect x="250" y="122" width="228.2" height="14" rx="4" fill="url(#emeraldGrad)"/>
@@ -49,22 +49,22 @@
   <text x="661.8" y="225" font-family="system-ui, -apple-system, Segoe UI, Roboto, sans-serif" font-size="11.5" font-weight="700" fill="#34d399">RAD: 194.4 tok/s (+36.0% (253.4 T2))</text>
   <rect x="250" y="231" width="296.8" height="12" rx="3" fill="url(#cyanGrad)"/>
   <text x="554.8" y="241" font-family="system-ui, -apple-system, Segoe UI, Roboto, sans-serif" font-size="10.5" fill="#7dd3fc">Splash 1.7.3: 142.9 tok/s</text>
-  <line x1="36" y1="268" x2="924" y2="268" stroke="#1e293b" stroke-width="1.5"/>
+  <line x1="36" y1="268" x2="924" y2="268" stroke="#262629" stroke-width="1.5"/>
   <text x="36" y="294" font-family="system-ui, -apple-system, Segoe UI, Roboto, sans-serif" font-size="14" font-weight="700" fill="#e2e8f0">Apple M4 Pro (20-Core Apple9 + ANE) &amp; Native Low-Bit Quantization Kernels</text>
-  <rect x="36" y="312" width="211" height="82" rx="10" fill="#0f172a" stroke="#1e293b" stroke-width="1.5"/>
-  <text x="48" y="334" font-family="system-ui, -apple-system, Segoe UI, Roboto, sans-serif" font-size="11.5" font-weight="600" fill="#94a3b8">M4 Pro Math Decode</text>
+  <rect x="36" y="312" width="211" height="82" rx="10" fill="#161618" stroke="#262629" stroke-width="1.5"/>
+  <text x="48" y="334" font-family="system-ui, -apple-system, Segoe UI, Roboto, sans-serif" font-size="11.5" font-weight="600" fill="#a3a3ab">M4 Pro Math Decode</text>
   <text x="48" y="362" font-family="system-ui, -apple-system, Segoe UI, Roboto, sans-serif" font-size="21" font-weight="700" fill="#34d399">116.1 tok/s</text>
   <text x="48" y="382" font-family="system-ui, -apple-system, Segoe UI, Roboto, sans-serif" font-size="10" fill="#cbd5e1">Long3K: 174.0 | Pipelined Q4 MoE</text>
-  <rect x="262" y="312" width="211" height="82" rx="10" fill="#0f172a" stroke="#1e293b" stroke-width="1.5"/>
-  <text x="274" y="334" font-family="system-ui, -apple-system, Segoe UI, Roboto, sans-serif" font-size="11.5" font-weight="600" fill="#94a3b8">M4 Pro 1K Prefill TTFT</text>
+  <rect x="262" y="312" width="211" height="82" rx="10" fill="#161618" stroke="#262629" stroke-width="1.5"/>
+  <text x="274" y="334" font-family="system-ui, -apple-system, Segoe UI, Roboto, sans-serif" font-size="11.5" font-weight="600" fill="#a3a3ab">M4 Pro 1K Prefill TTFT</text>
   <text x="274" y="362" font-family="system-ui, -apple-system, Segoe UI, Roboto, sans-serif" font-size="21" font-weight="700" fill="#38bdf8">2.57 s</text>
   <text x="274" y="382" font-family="system-ui, -apple-system, Segoe UI, Roboto, sans-serif" font-size="10" fill="#cbd5e1">32x64 SG Q4/F32/BF16 + LoopCtrl</text>
-  <rect x="488" y="312" width="211" height="82" rx="10" fill="#0f172a" stroke="#1e293b" stroke-width="1.5"/>
-  <text x="500" y="334" font-family="system-ui, -apple-system, Segoe UI, Roboto, sans-serif" font-size="11.5" font-weight="600" fill="#94a3b8">M4 Pro Vision Turn 2</text>
+  <rect x="488" y="312" width="211" height="82" rx="10" fill="#161618" stroke="#262629" stroke-width="1.5"/>
+  <text x="500" y="334" font-family="system-ui, -apple-system, Segoe UI, Roboto, sans-serif" font-size="11.5" font-weight="600" fill="#a3a3ab">M4 Pro Vision Turn 2</text>
   <text x="500" y="362" font-family="system-ui, -apple-system, Segoe UI, Roboto, sans-serif" font-size="21" font-weight="700" fill="#a78bfa">118.2 ms</text>
   <text x="500" y="382" font-family="system-ui, -apple-system, Segoe UI, Roboto, sans-serif" font-size="10" fill="#cbd5e1">100.3 tok/s | ANE MLP: 3.91 ms</text>
-  <rect x="714" y="312" width="211" height="82" rx="10" fill="#0f172a" stroke="#1e293b" stroke-width="1.5"/>
-  <text x="726" y="334" font-family="system-ui, -apple-system, Segoe UI, Roboto, sans-serif" font-size="11.5" font-weight="600" fill="#94a3b8">Bonsai Q2_0 (2.25 bpw)</text>
+  <rect x="714" y="312" width="211" height="82" rx="10" fill="#161618" stroke="#262629" stroke-width="1.5"/>
+  <text x="726" y="334" font-family="system-ui, -apple-system, Segoe UI, Roboto, sans-serif" font-size="11.5" font-weight="600" fill="#a3a3ab">Bonsai Q2_0 (2.25 bpw)</text>
   <text x="726" y="362" font-family="system-ui, -apple-system, Segoe UI, Roboto, sans-serif" font-size="21" font-weight="700" fill="#fbbf24">300.7 GB/s</text>
   <text x="726" y="382" font-family="system-ui, -apple-system, Segoe UI, Roboto, sans-serif" font-size="10" fill="#cbd5e1">15.7 us peak (4096x4096 b=1) M5 Max</text>
 </svg>

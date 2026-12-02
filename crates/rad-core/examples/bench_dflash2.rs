@@ -132,14 +132,8 @@ fn run_multi(eng: &mut InklingEngine, df: &mut DFlash2Drafter, tok: &Tokenizer, 
         eng.rewind_verify_multi(&seq_ids, &emits, k_len).unwrap();
 
         let ti = Instant::now();
-        let ds = df.stream();
-        for u in 0..n_users {
-            let base = u * k_len;
-            for j in 0..emits[u] {
-                let fptr = eng.gather_batch_dspark_feats_async(ds, base + j);
-                df.inject_target_feats_seq_async(u, fptr, pos_before[u] + j as i32).unwrap();
-            }
-        }
+        let (fptr, mb) = eng.batch_dspark_feats_ptr();
+        df.inject_target_feats_multi_async(&seq_ids, fptr, mb, k_len, &pos_before, &emits).unwrap();
         df.sync();
         inject_ms += ti.elapsed().as_secs_f64() * 1000.0;
         rounds += 1;

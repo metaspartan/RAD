@@ -590,6 +590,7 @@ impl StandardLlm {
             graph_capturing: false,
             #[cfg(target_os = "macos")]
             ane_prewarmed: false,
+            multi: None,
         })
     }
 

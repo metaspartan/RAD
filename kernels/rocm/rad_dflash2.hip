@@ -851,6 +851,82 @@ extern "C" int rad_dflash2_rope_norm_ctx_batch_dpos(hipStream_t s, const float* 
     return 0;
 }
 
+extern "C" __global__ void gather_dspark_feats_tree_k(const float* __restrict__ bsc_feats, float* __restrict__ dst, const int* __restrict__ d_path, int max_batch, int n_embd) {
+    int j = blockIdx.x * blockDim.x + threadIdx.x;
+    int t = blockIdx.y;
+    if (j >= n_embd) return;
+    int tok_idx = d_path[t];
+    for (int f = 0; f < 4; ++f) {
+        dst[((size_t)t * 4 + f) * n_embd + j] = bsc_feats[((size_t)f * max_batch + tok_idx) * n_embd + j];
+    }
+}
+
+extern "C" int rad_gather_dspark_feats_tree(hipStream_t s, const float* bsc_feats, float* dst, const int* d_path, int max_batch, int n_embd, int n_tok) {
+    gather_dspark_feats_tree_k<<<dim3((n_embd + 255) / 256, n_tok), dim3(256), 0, s>>>(bsc_feats, dst, d_path, max_batch, n_embd);
+    return 0;
+}
+
+extern "C" __global__ void dflash2_rope_norm_ctx_multi_k(const float* __restrict__ K_in,
+                                                         const float* __restrict__ V_in,
+                                                         const float* __restrict__ k_norm_w,
+                                                         __half* __restrict__ kc_pool,
+                                                         __half* __restrict__ vc_pool,
+                                                         const int* __restrict__ d_seq,
+                                                         const int* __restrict__ d_pos, int max_ctx,
+                                                         int n_head_kv, int dh,
+                                                         float freq_base, int is_swa) {
+    int h = blockIdx.x;
+    int t = blockIdx.y;
+    int lane = threadIdx.x;
+    int seq = d_seq[t];
+    int pos = d_pos[t];
+    int slot = is_swa ? (pos % max_ctx) : pos;
+    int kv_dim = n_head_kv * dh;
+    const float* kh = K_in + (size_t)t * kv_dim + h * dh;
+    const float* vh = V_in + (size_t)t * kv_dim + h * dh;
+    size_t seq_off = (size_t)seq * n_head_kv * max_ctx;
+    __half* kd = kc_pool + (seq_off + (size_t)h * max_ctx + slot) * dh;
+    __half* vd = vc_pool + (seq_off + (size_t)h * max_ctx + slot) * dh;
+    float kv[4];
+    float ss = 0.0f;
+#pragma unroll
+    for (int p = 0; p < 4; ++p) {
+        int d = lane + p * 32;
+        kv[p] = kh[d];
+        ss += kv[p] * kv[p];
+        vd[d] = __float2half(vh[d]);
+    }
+#pragma unroll
+    for (int off = 16; off > 0; off >>= 1) {
+        ss += __shfl_xor(ss, off, 32);
+    }
+    float inv = rsqrtf(ss / (float)dh + 1e-6f);
+#pragma unroll
+    for (int p = 0; p < 4; ++p) {
+        int d = lane + p * 32;
+        kv[p] = kv[p] * inv * k_norm_w[d];
+    }
+    int half_dh = dh >> 1;
+    float log2_fb = log2f(freq_base);
+#pragma unroll
+    for (int p = 0; p < 2; ++p) {
+        int d = lane + p * 32;
+        float freq = exp2f((-2.0f * (float)d / (float)dh) * log2_fb);
+        float ang = (float)pos * freq;
+        float sa, ca;
+        sincosf(ang, &sa, &ca);
+        float x0 = kv[p];
+        float x1 = kv[p + 2];
+        kd[d] = __float2half(x0 * ca - x1 * sa);
+        kd[d + half_dh] = __float2half(x0 * sa + x1 * ca);
+    }
+}
+
+extern "C" int rad_dflash2_rope_norm_ctx_multi(hipStream_t s, const float* k_in, const float* v_in, const float* k_norm_w, __half* kc_pool, __half* vc_pool, const int* d_seq, const int* d_pos, int max_ctx, int n_head_kv, int dh, float freq_base, int is_swa, int n_tok) {
+    dflash2_rope_norm_ctx_multi_k<<<dim3(n_head_kv, n_tok), dim3(32), 0, s>>>(k_in, v_in, k_norm_w, kc_pool, vc_pool, d_seq, d_pos, max_ctx, n_head_kv, dh, freq_base, is_swa);
+    return 0;
+}
+
 extern "C" int rad_dflash2_select_path(hipStream_t s, const int* cand_ids, const float* cand_vals, const float* h_proj, const uint16_t* pred_cb, const uint16_t* succ_cb, int* d_draft_toks, int* d_best_b, int n_users, int K_len, int rank, float softcap, float evict_alpha) {
     dflash2_select_path_k<<<dim3(n_users), dim3(256), 0, s>>>(cand_ids, cand_vals, h_proj, pred_cb, succ_cb, d_draft_toks, d_best_b, K_len, rank, softcap, evict_alpha);
     return 0;

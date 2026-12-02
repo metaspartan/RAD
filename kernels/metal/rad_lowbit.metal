@@ -1162,6 +1162,123 @@ kernel void mtl_gemm_q2_t4_b8(
     }
 }
 
+template<int NB>
+static inline void lb_gemm_q2_t4_f16_body(
+    const device uchar* W,
+    const device half* Xh,
+    device float* Y,
+    constant RadLlmT4Params& p,
+    threadgroup half4* t4_lut,
+    uint2 tgid,
+    uint tid)
+{
+    lb_init_t4_lut(t4_lut, tid);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    int grp = int(tid >> 4);
+    uint lane16 = tid & 15u;
+    int r0 = int(tgid.x) * 8 + grp;
+    int bt0 = int(tgid.y) * NB;
+    if (r0 >= p.n || bt0 >= p.B) return;
+    int nt = min(NB, p.B - bt0);
+    int nblk = p.k >> 6;
+    const device uint4* q0 = reinterpret_cast<const device uint4*>(W) + ulong(r0) * ulong(nblk);
+    ulong k4 = ulong(p.k >> 2);
+    const device half4* x4 = reinterpret_cast<const device half4*>(Xh) + ulong(bt0) * k4;
+    float acc[NB];
+    #pragma unroll
+    for (int j = 0; j < NB; ++j) acc[j] = 0.0f;
+    for (int b = int(lane16); b < nblk; b += 16) {
+        uint4 w0 = q0[b];
+        float d = float(as_type<half>(ushort(w0.w & 0xFFFFu)));
+        ulong boff = ulong(b) * 16ul;
+        half sh[NB];
+        half4 v0 = t4_lut[w0.x & 0x7Fu];
+        half4 v1 = t4_lut[(w0.x >> 7) & 0x7Fu];
+        half4 v2 = t4_lut[(w0.x >> 14) & 0x7Fu];
+        half4 v3 = t4_lut[(w0.x >> 21) & 0x7Fu];
+        #pragma unroll
+        for (int j = 0; j < NB; ++j) {
+            const device half4* xb = x4 + ulong(min(j, nt - 1)) * k4 + boff;
+            half4 s = fma(v0, xb[0], fma(v1, xb[1], fma(v2, xb[2], v3 * xb[3])));
+            sh[j] = (s.x + s.y) + (s.z + s.w);
+        }
+        v0 = t4_lut[w0.y & 0x7Fu];
+        v1 = t4_lut[(w0.y >> 7) & 0x7Fu];
+        v2 = t4_lut[(w0.y >> 14) & 0x7Fu];
+        v3 = t4_lut[(w0.y >> 21) & 0x7Fu];
+        #pragma unroll
+        for (int j = 0; j < NB; ++j) {
+            const device half4* xb = x4 + ulong(min(j, nt - 1)) * k4 + boff + 4ul;
+            half4 s = fma(v0, xb[0], fma(v1, xb[1], fma(v2, xb[2], v3 * xb[3])));
+            sh[j] += (s.x + s.y) + (s.z + s.w);
+        }
+        v0 = t4_lut[w0.z & 0x7Fu];
+        v1 = t4_lut[(w0.z >> 7) & 0x7Fu];
+        v2 = t4_lut[(w0.z >> 14) & 0x7Fu];
+        v3 = t4_lut[(w0.z >> 21) & 0x7Fu];
+        #pragma unroll
+        for (int j = 0; j < NB; ++j) {
+            const device half4* xb = x4 + ulong(min(j, nt - 1)) * k4 + boff + 8ul;
+            half4 s = fma(v0, xb[0], fma(v1, xb[1], fma(v2, xb[2], v3 * xb[3])));
+            sh[j] += (s.x + s.y) + (s.z + s.w);
+        }
+        v0 = t4_lut[((w0.x >> 28) & 0xFu) | (((w0.w >> 16) & 7u) << 4)];
+        v1 = t4_lut[((w0.y >> 28) & 0xFu) | (((w0.w >> 19) & 7u) << 4)];
+        v2 = t4_lut[((w0.z >> 28) & 0xFu) | (((w0.w >> 22) & 7u) << 4)];
+        v3 = t4_lut[(w0.w >> 25) & 0x7Fu];
+        #pragma unroll
+        for (int j = 0; j < NB; ++j) {
+            const device half4* xb = x4 + ulong(min(j, nt - 1)) * k4 + boff + 12ul;
+            half4 s = fma(v0, xb[0], fma(v1, xb[1], fma(v2, xb[2], v3 * xb[3])));
+            acc[j] = fma(float(sh[j] + ((s.x + s.y) + (s.z + s.w))), d, acc[j]);
+        }
+    }
+    #pragma unroll
+    for (int j = 0; j < NB; ++j) acc[j] = lb_warp_sum16(acc[j]);
+    if (lane16 == 0u) {
+        #pragma unroll
+        for (int j = 0; j < NB; ++j) {
+            if (j < nt) Y[ulong(bt0 + j) * ulong(p.n) + ulong(r0)] = acc[j];
+        }
+    }
+}
+
+kernel void mtl_gemm_q2_t4_b4_f16(
+    const device uchar* W [[buffer(0)]],
+    const device half* Xh [[buffer(1)]],
+    device float* Y [[buffer(2)]],
+    constant RadLlmT4Params& p [[buffer(3)]],
+    uint2 tgid [[threadgroup_position_in_grid]],
+    uint tid [[thread_index_in_threadgroup]])
+{
+    threadgroup half4 t4_lut[81];
+    lb_gemm_q2_t4_f16_body<4>(W, Xh, Y, p, t4_lut, tgid, tid);
+}
+
+kernel void mtl_gemm_q2_t4_b8_f16(
+    const device uchar* W [[buffer(0)]],
+    const device half* Xh [[buffer(1)]],
+    device float* Y [[buffer(2)]],
+    constant RadLlmT4Params& p [[buffer(3)]],
+    uint2 tgid [[threadgroup_position_in_grid]],
+    uint tid [[thread_index_in_threadgroup]])
+{
+    threadgroup half4 t4_lut[81];
+    lb_gemm_q2_t4_f16_body<8>(W, Xh, Y, p, t4_lut, tgid, tid);
+}
+
+kernel void mtl_gemm_q2_t4_b16_f16(
+    const device uchar* W [[buffer(0)]],
+    const device half* Xh [[buffer(1)]],
+    device float* Y [[buffer(2)]],
+    constant RadLlmT4Params& p [[buffer(3)]],
+    uint2 tgid [[threadgroup_position_in_grid]],
+    uint tid [[thread_index_in_threadgroup]])
+{
+    threadgroup half4 t4_lut[81];
+    lb_gemm_q2_t4_f16_body<16>(W, Xh, Y, p, t4_lut, tgid, tid);
+}
+
 kernel void mtl_gu_act_q2_t4_b1(
     const device uchar* Wg [[buffer(0)]],
     const device uchar* Wu [[buffer(1)]],

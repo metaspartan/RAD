@@ -5,6 +5,7 @@ pub mod mla;
 pub mod ops_ext;
 pub mod q4hc;
 pub mod standard;
+pub mod standard_multi;
 
 pub use config::{ActKind, ArchKind, LlmConfig};
 pub use hat_tp::StandardShardSpec;

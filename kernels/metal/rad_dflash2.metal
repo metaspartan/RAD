@@ -114,6 +114,55 @@ kernel void mtl_dflash2_rope_norm_ctx(
     }
 }
 
+kernel void mtl_dflash2_rope_norm_ctx_multi(
+    const device float* K_in [[buffer(0)]],
+    const device float* V_in [[buffer(1)]],
+    const device float* k_norm_w [[buffer(2)]],
+    device half* kc_pool [[buffer(3)]],
+    device half* vc_pool [[buffer(4)]],
+    const device int* d_seq [[buffer(5)]],
+    const device int* d_pos [[buffer(6)]],
+    constant Df2RopeCtxParams& p [[buffer(7)]],
+    uint2 tgid [[threadgroup_position_in_grid]],
+    uint lane [[thread_index_in_threadgroup]]
+) {
+    int h = int(tgid.x);
+    int t = int(tgid.y);
+    if (h >= p.n_head_kv || t >= p.n_tok) return;
+    int seq = d_seq[t];
+    int pos = d_pos[t];
+    int slot = p.is_swa ? (pos % p.max_ctx) : pos;
+    int kv_dim = p.n_head_kv * p.dh;
+    const device float* kh = K_in + ulong(t) * ulong(kv_dim) + ulong(h) * ulong(p.dh);
+    const device float* vh = V_in + ulong(t) * ulong(kv_dim) + ulong(h) * ulong(p.dh);
+    ulong seq_off = ulong(seq) * ulong(p.n_head_kv) * ulong(p.max_ctx);
+    device half* kd = kc_pool + (seq_off + ulong(h) * ulong(p.max_ctx) + ulong(slot)) * ulong(p.dh);
+    device half* vd = vc_pool + (seq_off + ulong(h) * ulong(p.max_ctx) + ulong(slot)) * ulong(p.dh);
+    float kv[4];
+    float ss = 0.0f;
+    for (int q = 0; q < 4; ++q) {
+        int d = int(lane) + q * 32;
+        kv[q] = kh[d];
+        ss = fma(kv[q], kv[q], ss);
+        vd[d] = half(vh[d]);
+    }
+    float inv = rsqrt(simd_sum(ss) / float(p.dh) + 1e-6f);
+    for (int q = 0; q < 4; ++q) {
+        int d = int(lane) + q * 32;
+        kv[q] = kv[q] * inv * k_norm_w[d];
+    }
+    int half_dh = p.dh >> 1;
+    for (int q = 0; q < 2; ++q) {
+        int d = int(lane) + q * 32;
+        float theta = float(pos) * pow(p.freq_base, -2.0f * float(d) / float(p.dh));
+        float ca = cos(theta);
+        float sa = sin(theta);
+        float x0 = kv[q], x1 = kv[q + 2];
+        kd[d] = half(x0 * ca - x1 * sa);
+        kd[d + half_dh] = half(x0 * sa + x1 * ca);
+    }
+}
+
 struct Df2RopeQkParams {
     int n_users;
     int K_len;

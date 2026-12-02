@@ -85,7 +85,7 @@ static void* get_cached_vae_wf16(const float* w, int cout, int k_raw, int k_pad)
     }
     const void* bufs[2] = {w, wh};
     RadVaePackWParams pp{cout, k_raw, k_pad};
-    rad_mtl_dispatch(nullptr, "mtl_rad_vae_pack_w_f16", (uint32_t)((k_pad + 15) / 16), (uint32_t)((cout + 15) / 16), 1, 16, 16, 1, bufs, 2, &pp, sizeof(pp));
+    rad_mtl_dispatch_cache(nullptr, "mtl_rad_vae_pack_w_f16", (uint32_t)((k_pad + 15) / 16), (uint32_t)((cout + 15) / 16), 1, 16, 16, 1, bufs, 2, &pp, sizeof(pp));
     hipStreamSynchronize(nullptr);
     g_vae_wf16_cache[w] = wh;
     return wh;
@@ -101,7 +101,7 @@ static VaeWI8Entry get_cached_vae_wi8(const float* w, int cout, int k_raw, int k
     hipMalloc(&sw, c_pad * 4u);
     const void* bufs[3] = {w, wi8, sw};
     RadVaePackWParams pp{cout, k_raw, k_pad};
-    rad_mtl_dispatch(nullptr, "mtl_rad_vae_pack_w_i8", (uint32_t)cout, 1, 1, 256, 1, 1, bufs, 3, &pp, sizeof(pp));
+    rad_mtl_dispatch_cache(nullptr, "mtl_rad_vae_pack_w_i8", (uint32_t)cout, 1, 1, 256, 1, 1, bufs, 3, &pp, sizeof(pp));
     hipStreamSynchronize(nullptr);
     VaeWI8Entry ent{wi8, sw};
     g_vae_wi8_cache[w] = ent;
@@ -501,7 +501,7 @@ int rad_llm_gemm_q2_0(hipStream_t s, const uint8_t* w, const float* x, float* y,
                 const void* bufs[3] = {ent.wt4, x, y};
                 RadLlmLowBitParams p{n, k, b};
                 rad_mtl_dispatch(s, "mtl_gemv_q2_t4_b1_2r", cdiv(n, 16), 1, 1, 128, 1, 1, bufs, 3, &p, sizeof(p));
-            } else if (rad_mtl_has_nax() && b >= 8) {
+            } else {
                 size_t xh_need = (size_t)b * (size_t)k * 2u;
                 if (xh_need > g_lowbit_xh_cap) {
                     if (g_lowbit_xh) { hipStreamSynchronize(s); hipFree(g_lowbit_xh); }
@@ -514,19 +514,29 @@ int rad_llm_gemm_q2_0(hipStream_t s, const uint8_t* w, const float* x, float* y,
                 const void* xbufs[2] = {x, g_lowbit_xh};
                 bool xh_hit = (x == g_xh_cache_src && b == g_xh_cache_b && k == g_xh_cache_k && rad_mtl_get_gen() == g_xh_cache_gen);
                 if (!xh_hit) {
-                    rad_mtl_dispatch(s, "mtl_nax_f32_to_f16", (uint32_t)((nx + 1023u) / 1024u), 1, 1, 256, 1, 1, xbufs, 2, &cpx, sizeof(cpx));
+                    rad_mtl_dispatch(s, rad_mtl_has_nax() ? "mtl_nax_f32_to_f16" : "mtl_rad_f32_to_f16", (uint32_t)((nx + 1023u) / 1024u), 1, 1, 256, 1, 1, xbufs, 2, &cpx, sizeof(cpx));
                 }
                 const void* mbufs[3] = {ent.wt4, g_lowbit_xh, y};
-                Q8GemmParams gp{n, k, b, 1.0f};
-                rad_mtl_dispatch(s, "mtl_nax_gemm_q2_t4_f16_b32", cdiv(n, 64), cdiv(b, 32), 1, 128, 1, 1, mbufs, 3, &gp, sizeof(gp));
+                if (rad_mtl_has_nax() && b >= 17) {
+                    Q8GemmParams gp{n, k, b, 1.0f};
+                    rad_mtl_dispatch(s, "mtl_nax_gemm_q2_t4_f16_b32", cdiv(n, 64), cdiv(b, 32), 1, 128, 1, 1, mbufs, 3, &gp, sizeof(gp));
+                } else if (rad_mtl_has_nax() && b >= 9) {
+                    Q8GemmParams gp{n, k, b, 1.0f};
+                    rad_mtl_dispatch(s, "mtl_nax_gemm_q2_t4_f16_b16", cdiv(n, 64), cdiv(b, 16), 1, 128, 1, 1, mbufs, 3, &gp, sizeof(gp));
+                } else if (b <= 4) {
+                    RadLlmLowBitParams p{n, k, b};
+                    rad_mtl_dispatch(s, "mtl_gemm_q2_t4_b4_f16", cdiv(n, 8), 1, 1, 128, 1, 1, mbufs, 3, &p, sizeof(p));
+                } else if (b <= 8) {
+                    RadLlmLowBitParams p{n, k, b};
+                    rad_mtl_dispatch(s, "mtl_gemm_q2_t4_b8_f16", cdiv(n, 8), 1, 1, 128, 1, 1, mbufs, 3, &p, sizeof(p));
+                } else {
+                    RadLlmLowBitParams p{n, k, b};
+                    rad_mtl_dispatch(s, "mtl_gemm_q2_t4_b16_f16", cdiv(n, 8), cdiv(b, 16), 1, 128, 1, 1, mbufs, 3, &p, sizeof(p));
+                }
                 g_xh_cache_src = x;
                 g_xh_cache_b = b;
                 g_xh_cache_k = k;
                 g_xh_cache_gen = rad_mtl_get_gen();
-            } else {
-                const void* bufs[3] = {ent.wt4, x, y};
-                RadLlmLowBitParams p{n, k, b};
-                rad_mtl_dispatch(s, "mtl_gemm_q2_t4_b8", cdiv(n, 8), cdiv(b, 8), 1, 128, 1, 1, bufs, 3, &p, sizeof(p));
             }
             return 0;
         }
@@ -697,7 +707,7 @@ int rad_mtl_q8_soa_b1_dispatch(hipStream_t s, const uint8_t* w, const void* xq, 
         GemmParamsExt cp{n, k, 1, 1.0f};
         const void* cbufs[2] = {w, wsoa};
         uint64_t tot = (uint64_t)n * (uint64_t)nblk;
-        rad_mtl_dispatch(nullptr, "mtl_q8_0_to_q8_soa", (uint32_t)((tot + 255u) / 256u), 1, 1, 256, 1, 1, cbufs, 2, &cp, sizeof(cp));
+        rad_mtl_dispatch_cache(nullptr, "mtl_q8_0_to_q8_soa", (uint32_t)((tot + 255u) / 256u), 1, 1, 256, 1, 1, cbufs, 2, &cp, sizeof(cp));
         hipStreamSynchronize(nullptr);
         g_q8_to_soa_cache.emplace(w, wsoa);
     }
@@ -1612,7 +1622,7 @@ static bool get_cached_moe_w8(hipStream_t s, const uint8_t* w, int n_experts, in
 extern "C" int rad_mtl_get_xf16_i8_slot(const void* xq, void** out_xi8, void** out_sx);
 
 int rad_mtl_try_moe_gu_w8a8(hipStream_t s, const uint8_t* w, const float* scales, const void* xq, const float* xf32, void* xh, const int* exp_counts, const int* exp_offsets, const int* tok_sorted, void* act_sorted, int n_ff, int k, int n_used, float beta, float lb, int b) {
-    if (!moe_w8_enabled() || b < 128 || (k & 127) != 0 || (n_ff & 63) != 0) return 0;
+    if (!moe_w8_enabled() || b < 256 || (k & 127) != 0 || (n_ff & 63) != 0) return 0;
     void* wi8 = nullptr;
     void* sw = nullptr;
     if (!get_cached_moe_w8(s, w, 128, 2 * n_ff, k, true, wi8, sw)) return 0;
@@ -1649,7 +1659,7 @@ int rad_mtl_try_moe_gu_w8a8(hipStream_t s, const uint8_t* w, const float* scales
 }
 
 int rad_mtl_try_moe_dn_w8a8(hipStream_t s, const uint8_t* w, const void* act_f16, const int* exp_counts, const int* exp_offsets, const int* tok_sorted, const int* slot_sorted, const float* wt_sorted, float* y_slots, int n_embd, int n_ff, int n_used, int b) {
-    if (!moe_w8_enabled() || b < 128 || (n_ff & 127) != 0 || (n_embd & 127) != 0) return 0;
+    if (!moe_w8_enabled() || b < 256 || (n_ff & 127) != 0 || (n_embd & 127) != 0) return 0;
     void* wi8 = nullptr;
     void* sw = nullptr;
     if (!get_cached_moe_w8(s, w, 128, n_embd, n_ff, false, wi8, sw)) return 0;

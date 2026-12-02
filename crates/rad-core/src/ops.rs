@@ -132,8 +132,10 @@ extern "C" {
     pub fn rad_dflash2_topk16(s: HipStream, logits: *const f32, cand_ids: *mut i32, cand_vals: *mut f32, vocab_padded: i32, vocab_unpadded: i32, n_rows: i32) -> i32;
     pub fn rad_dflash2_select_path(s: HipStream, cand_ids: *const i32, cand_vals: *const f32, h_proj: *const f32, pred_cb: *const u16, succ_cb: *const u16, d_draft_toks: *mut i32, d_best_b: *mut i32, n_users: i32, k_len: i32, rank: i32, softcap: f32, evict_alpha: f32) -> i32;
     pub fn rad_gather_dspark_feats_batch(s: HipStream, bsc_feats: *const f32, dst: *mut f32, start_tok: i32, max_batch: i32, n_embd: i32, n_tok: i32) -> i32;
+    pub fn rad_gather_dspark_feats_tree(s: HipStream, bsc_feats: *const f32, dst: *mut f32, d_path: *const i32, max_batch: i32, n_embd: i32, n_tok: i32) -> i32;
     pub fn rad_dflash2_rope_norm_ctx_batch(s: HipStream, k_in: *const f32, v_in: *const f32, k_norm_w: *const f32, kc: *mut u16, vc: *mut u16, pos0: i32, max_ctx: i32, n_head_kv: i32, dh: i32, freq_base: f32, is_swa: i32, n_tok: i32) -> i32;
     pub fn rad_dflash2_rope_norm_ctx_batch_dpos(s: HipStream, k_in: *const f32, v_in: *const f32, k_norm_w: *const f32, kc: *mut u16, vc: *mut u16, d_pos0: *const i32, max_ctx: i32, n_head_kv: i32, dh: i32, freq_base: f32, is_swa: i32, n_tok: i32) -> i32;
+    pub fn rad_dflash2_rope_norm_ctx_multi(s: HipStream, k_in: *const f32, v_in: *const f32, k_norm_w: *const f32, kc_pool: *mut u16, vc_pool: *mut u16, d_seq: *const i32, d_pos: *const i32, max_ctx: i32, n_head_kv: i32, dh: i32, freq_base: f32, is_swa: i32, n_tok: i32) -> i32;
     pub fn rad_gemm_f16_bias(s: HipStream, w: *const u16, bias: *const f32, x: *const f32, y: *mut f32, n: i32, k: i32, b: i32) -> i32;
     pub fn rad_layernorm_f32(s: HipStream, x: *const f32, w: *const f32, b: *const f32, y: *mut f32, n: i32, rows: i32, eps: f32) -> i32;
     pub fn rad_gelu_f32(s: HipStream, x: *mut f32, n: usize) -> i32;
@@ -155,7 +157,6 @@ extern "C" {
 
 #[cfg(target_os = "macos")]
 extern "C" {
-    pub fn rad_gather_dspark_feats_tree(s: HipStream, bsc_feats: *const f32, dst: *mut f32, d_path: *const i32, max_batch: i32, n_embd: i32, n_tok: i32) -> i32;
     pub fn rad_dflash2_select_tree(s: HipStream, cand_ids: *const i32, cand_vals: *const f32, h_proj: *const f32, pred_cb: *const u16, succ_cb: *const u16, d_tree_toks: *mut i32, d_tree_parent: *mut i32, d_tree_depth: *mut i32, d_tree_anc: *mut u32, d_best_b: *mut i32, k_len: i32, tree_b: i32, rank: i32, softcap: f32, evict_alpha: f32) -> i32;
     pub fn rad_shortconv_res_tree(s: HipStream, raw: *const f32, conv_w: *const f32, hist: *const f32, snap: *mut f32, add_src: *const f32, block_dst: *mut f32, out: *mut f32, tree_parent: *const i32, n_embd: i32, b: i32) -> i32;
     pub fn rad_moe_dn_conv_res_q4_tree(s: HipStream, w: *const u8, act_q: *const core::ffi::c_void, exp_counts: *const i32, exp_offsets: *const i32, tok_sorted: *const i32, slot_sorted: *const i32, wt_sorted: *const f32, moe_raw: *mut f32, conv_w: *const f32, hist: *const f32, snap: *mut f32, add_src: *const f32, block_dst: *mut f32, out: *mut f32, tree_parent: *const i32, n_embd: i32, n_ff: i32, n_used: i32, b: i32) -> i32;

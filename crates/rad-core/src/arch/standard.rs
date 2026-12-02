@@ -126,6 +126,7 @@ pub struct StandardLlm {
     pub(super) graph_capturing: bool,
     #[cfg(target_os = "macos")]
     pub(super) ane_prewarmed: bool,
+    pub(super) multi: Option<crate::arch::standard_multi::StdMultiState>,
 }
 
 unsafe impl Send for StandardLlm {}
@@ -698,6 +699,7 @@ impl StandardLlm {
             graph_capturing: false,
             #[cfg(target_os = "macos")]
             ane_prewarmed: false,
+            multi: None,
         };
         #[cfg(target_os = "macos")]
         model.prepack_q2_weights();
@@ -731,7 +733,7 @@ impl StandardLlm {
         self.cfg.eos_token_ids.contains(&tok)
     }
 
-    fn run_dense_mlp_on(
+    pub(super) fn run_dense_mlp_on(
         s: HipStream,
         mlp: &DenseMlp,
         hadamard: Option<&HadamardCtx>,
@@ -873,7 +875,7 @@ impl StandardLlm {
         Ok(())
     }
 
-    fn route_topk(&self, logits: &[f32], bias: Option<&[f32]>) -> Vec<(usize, f32)> {
+    pub(super) fn route_topk(&self, logits: &[f32], bias: Option<&[f32]>) -> Vec<(usize, f32)> {
         let n_exp = logits.len();
         let topk = self.cfg.n_expert_used.min(n_exp).max(1);
         let mut probs = vec![0.0f32; n_exp];

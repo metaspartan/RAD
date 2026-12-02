@@ -15,13 +15,13 @@
 
 | Platform | Workload | RAD Speed |
 | --- | --- | ---: |
-| **Apple M5 Max** | Inkling-2-Mini (DFlash 2 / No-Spec / `pp2048`) | **`302.3`** / **`110.8`** / **`5,275 tok/s`** |
-| **Apple M5 Max** | Ternary-Bonsai-1.7B / LFM3-1.7B | **`517.0`** / **`327.6 tok/s`** (`17.7K` PP) |
-| **Apple M5 Max** | Ternary-Bonsai-2.5-27B (`PQ2_0` / `PTQ1_0`) | **`61.3 tok/s`** (`1,122` `pp2048`) |
+| **Apple M5 Max** | Inkling-2-Mini (DFlash 2 / `B=16` / Hybrid `B=16`) | **`302.3`** / **`1,335`** / **`2,456 tok/s`** (`5,275` `pp2048`) |
+| **Apple M5 Max** | LFM3-1.7B (`B=1` / `B=16` Live SSE / `pp2048`) | **`327.6`** / **`1,810`** / **`17,701 tok/s`** |
+| **Apple M5 Max** | Ternary-Bonsai-1.7B / 2.5-27B (`B=1` -> `B=16` Live) | **`513 -> 1,030`** / **`61.3 -> 166.1 tok/s`** |
 | **Apple M5 Max** | FLUX.3 Klein 5.6B (`512` / `1K` / `4K`, 4-step) | **`0.62 s`** / **`2.06 s`** / **`49.54 s`** |
-| **AMD R9700** | Inkling-2-Mini (DFlash 2 / Hybrid / `B=16`) | **`302.2`** / **`1,225`** / **`4,104 tok/s`** |
+| **AMD R9700** | Inkling-2-Mini (DFlash 2 / Hybrid / `B=16` / `pp2048`) | **`302.2`** / **`1,225`** / **`4,104`** / **`4,435 tok/s`** |
 | **AMD 8060S (Win11)** | LFM3-1.7B (`gfx1151` RDNA 3.5 WMMA) | **`117.4`** dec / **`2,462 tok/s`** PP (`29.5 ms` TTFT) |
-| **2x DGX Spark** | DeepSeek-V4.1-Flash-1017 EXL3 (`TP=2` RDMA) | **`63.3`** pure / **`269.5 tok/s`** hybrid |
+| **2x DGX Spark** | DeepSeek-V4.1-Flash-1017 EXL3 (`TP=2` RDMA) | **`63.3`** pure / **`269.5 tok/s`** hybrid (`2.0x` TTFT vs vLLM) |
 
 See [docs/benchmarks.md](docs/benchmarks.md) for full cross-engine comparisons, scaling curves, and kernel breakdowns.
 

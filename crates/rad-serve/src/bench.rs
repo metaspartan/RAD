@@ -272,9 +272,7 @@ pub(crate) fn run_bench(opts: &CliOpts, tok_path: &str) -> anyhow::Result<()> {
                         tot += n_acc;
                     }
                     engine.rewind_verify_multi(&seq_ids, &emits, mk)?;
-                    for u in 0..b {
-                        d.inject_batch_seq_async(u, &engine, u * mk, pos0[u], emits[u])?;
-                    }
+                    d.inject_multi_async(&seq_ids, &engine, mk, &pos0, &emits)?;
                     d.sync();
                 }
                 let agg = tot as f64 / t1.elapsed().as_secs_f64();
@@ -343,9 +341,7 @@ pub(crate) fn run_bench(opts: &CliOpts, tok_path: &str) -> anyhow::Result<()> {
                             htot += n_acc;
                         }
                         engine.rewind_verify_multi(&seq_ids, &emits, rk)?;
-                        for u in 0..b {
-                            d.inject_batch_seq_async(u, &engine, u * rk, pos0[u], emits[u])?;
-                        }
+                        d.inject_multi_async(&seq_ids, &engine, rk, &pos0, &emits)?;
                         d.sync();
                         hrounds += 1;
                     }

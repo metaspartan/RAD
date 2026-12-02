@@ -19,7 +19,7 @@ Measured on an idle Apple M5 Max (128 GB), `max_tokens=256`, `temperature=0.0`, 
 | Code (direct) | **`239.3 tok/s`** | `158.6 tok/s` | `66.4 tok/s` | `37.6 tok/s` |
 | Long 3K (think, 3.2K ctx) | **`158.9 tok/s`** | `157.8 tok/s` | `74.2 tok/s` | `34.1 tok/s` |
 | **Short Prompt Cold TTFT** | **`76.0 ms`** | `82.9 ms` | `282.4 ms` | `293.0 ms` |
-| **Long 3K Cold TTFT** | **`865.4 ms`** *(single-chunk 4096 + `direct128` NAX attn + `I8` dense)* | `957.6 ms` | `1,888.2 ms` | `2,479.5 ms` |
+| **Long 3K Cold TTFT / Prefill Speed** | **`865.4 ms`** (**`3,698 tok/s`** e2e; **`5,139 tok/s`** `pp2048`) | `957.6 ms` (`3,342 tok/s`) | `1,888.2 ms` (`1,695 tok/s`) | `2,479.5 ms` (`1,291 tok/s`) |
 | **Warm Prompt-Cache TTFT** | **`7.0 ms`** | `65.1 ms` | `235.0 ms` | `603.8 ms` |
 
 ### Inkling-2-Mini (`UD-Q4_K_XL-v2` + DFlash 2, RAD vs Splash 1.7.3)
@@ -33,11 +33,28 @@ Measured on an idle Apple M5 Max (128 GB), `max_tokens=256`, `temperature=0.0`, 
 | Code (direct) | **`270.6 tok/s`** | `111.1 tok/s` | **`+143.6%`** |
 | Long 3K (think) | **`160.6 tok/s`** *(fixed Metal graph-capture weight-cache init for all `>= 128`-token DFlash 2 prompts; `696 ms` 3.6K cold TTFT)* | `155.0 tok/s` | **`+3.6%`** |
 | **Short Cold TTFT** | **`76.0 ms`** | `86.8 ms` | **`-12.4%`** |
-| **Long 3K Cold TTFT** | **`864.3 ms`** *(single-chunk 4096 + `direct128` + `128x128x128` `I8`)* | `1,053.6 ms` | **`-189.3 ms (1.22x faster)`** |
+| **Long 3K Cold TTFT / Prefill Speed** | **`864.3 ms`** (**`3,702 tok/s`** e2e; **`5,274.6 tok/s`** `pp2048`) | `1,053.6 ms` (`3,037 tok/s`) | **`1.22x faster (-189.3 ms)`** |
 | **Warm Checkpoint TTFT** | **`7.7 ms`** | `66.2 ms` | **`8.6x faster`** |
-| **No-Spec `tg128` (`d=0` / `d=2048`)** | **`110.8 tok/s`** *(`± 0.1`)* / **`99.6 tok/s`** *(`101.9` DFlash)* | `107.3` / `97.2` *(prev RAD)* | **`+3.3%`** via 4-SG fused MoE Gate+Up + 2-way split MoE Down + 8-SG contiguous `wo_conv_res` + 2-tile 64-row LM head (matches 640 GB/s R9700 decode) |
-| **No-Spec Prefill (`pp512` / `pp2048`)** | **`3,339.9`** / **`5,274.6 tok/s`** (`31.8 ms` short TTFT) | `2,501.5` / `3,476.8` *(prev RAD)* | **`+33.5%` / `+51.7%`** via lazy `24.5 GB` W8A8 NAX MoE (GPU flat-tile worklist + Metal indirect dispatch + 64-row interleaved Gate+Up) + `64x128` dynamic-K `I8` dense GEMM (`116.9 TOPS`) + direct `F32->I8` quant + direct device-K INT8 Q8KV FlashAttention (`2.63x` faster) |
-| **Multi-User `B=8` / `B=16` / `B=32` (No-Spec)** | **`675.6`** / **`1,301.1`** / **`2,038.7 agg tok/s`** | `1,235.0` *(prev `B=32`)* | **`+65.1%`** on `B=32` (`15.7 ms` ITL, `63.7 tok/s/user`: `B<=64` NAX Split-K router & loop ctrl + `mtl_attn_multi_gqa3` + zero-TG-mem `Q8_0` `b32` LM head + fused `Q8` QKVRG) |
+| **No-Spec `tg128` (`d=0` / `d=2048`)** | **`110.8 tok/s`** *(`± 0.1`)* / **`99.6 tok/s`** *(`101.9` DFlash)* | `107.3` / `97.2` *(prev RAD)* | **`+3.3%`** via 4-SG fused MoE Gate+Up + 2-way split MoE Down + 8-SG contiguous `wo_conv_res` + 2-tile 64-row LM head |
+| **No-Spec Prefill (`pp512` / `pp2048`)** | **`3,339.9`** / **`5,274.6 tok/s`** (`31.8 ms` short TTFT; `K_M`: `3,214.5` / `5,139.2`) | `2,501.5` / `3,476.8` *(prev RAD)* | **`+33.5%` / `+51.7%`** via lazy `24.5 GB` W8A8 NAX MoE + `64x128` dynamic-K `I8` dense GEMM (`116.9 TOPS`) + direct INT8 Q8KV FlashAttention |
+| **Long-Context `2K` / `4K` / `7.3K` (Hybrid `K=128`)** | **`1,294.0`** / **`1,340.6`** / **`1,048.6 tok/s`** | `885` / `790` / `735` *(prev RAD)* | **`+46%` / `+70%` / `+43%`** via `Q4_0_TP` `b <= 128` MoE + register-dequant LM head + fused QKVRG |
+| **Multi-User `B=4` / `B=8` / `B=16` (DFlash 2 `K=8`)** | **`613.2`** / **`1,246.0`** / **`1,334.8 agg tok/s`** (`153.3` / `155.7` / `83.4/user`) | `128.8` / `205.1` / `197.4` *(prev RAD)* | **`4.76x` / `6.08x` / `6.76x`** via fused NAX multi-user DFlash 2 + 11.1x batched multi-user feature inject (`1.16 ms`) + `mtl_nax_dspark_swiglu_f16` + `b=128` Q4_0_TP cliff fix (`525.0 agg tok/s` diverse-prompt / `708.6` live SSE) |
+| **Multi-User `B=4` / `B=8` / `B=16` (Hybrid)** | **`1,827.3`** / **`2,291.9`** / **`2,455.7 agg tok/s`** | `1,370.5` / `1,777.9` / `1,858.3` *(prev RAD)* | **`+29%` to `+33%`** continuous batching + hybrid verification |
+| **Multi-User `B=8` / `B=16` / `B=32` (No-Spec)** | **`675.6`** / **`1,301.1`** / **`2,038.7 agg tok/s`** | `1,235.0` *(prev `B=32`)* | **`+65.1%`** on `B=32` (`15.7 ms` ITL, `63.7 tok/s/user`) |
+
+### Apple M5 Max Multi-User Continuous Batching (All Models, Live HTTP SSE & `rad bench`)
+
+![RAD Multi-User Continuous Batching Across Apple M5 Max and AMD R9700](../assets/rad_multiuser.svg)
+
+Continuous multi-user batching is supported across both `InklingEngine` (up to 16 concurrent DFlash 2 streams / 32+ No-Spec streams) and `StandardLlm` (GQA, ShortConv, GDN, and MLA models across Metal, ROCm, and CUDA, with lazy VRAM-aware slot allocation and zero `B=1` overhead). All streams verified 100% coherent:
+
+| Model (Apple M5 Max, Metal 4.1 NAX) | `B=1` | `B=4` Agg (`per-user`) | `B=8` Agg (`per-user`) | `B=16` Agg (`per-user`) | Scaling vs `B=1` |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| **Inkling-2-Mini (`UD-Q4_K_XL-v2` + DFlash 2 `K=8`)** | `224.1` (`302.3` pk) | **`613.2`** (`153.3/u`) | **`1,246.0`** (`155.7/u`) | **`1,334.8 tok/s`** (`83.4/u`) | **`5.96x`** (`6.76x` vs prev) |
+| **Inkling-2-Mini (`UD-Q4_K_XL-v2` Hybrid)** | `1,340.6` *(4K)* | **`1,827.3`** (`456.8/u`) | **`2,291.9`** (`286.5/u`) | **`2,455.7 tok/s`** (`153.5/u`) | **`+33%` vs prev** |
+| **LFM3-1.7B (`Q4_0`, ShortConv + GQA, Live SSE)** | `306.5` | **`612.2`** (`153.1/u`) | **`1,157.8`** (`144.7/u`) | **`1,810.1 tok/s`** (`113.1/u`) | **`5.91x`** |
+| **Ternary-Bonsai-1.7B (`PQ2_0`, GQA, Live SSE)** | `453.4` | **`806.9`** (`201.7/u`) | **`845.3`** (`105.7/u`) | **`1,029.8 tok/s`** (`64.4/u`) | **`2.27x`** (`b4/b8/b16_f16`) |
+| **Ternary-Bonsai-2.5-27B (`PQ2_0`, GDN+GQA, Live SSE)** | `58.1` | **`108.5`** (`27.1/u`) | **`102.4`** (`12.8/u`) | **`166.1 tok/s`** (`10.4/u`) | **`2.86x`** (`b4/b8/b16_f16`) |
 
 ### Inkling-2-Mini Vision (`UD-Q4_K_XL-v2` + `mmproj-F16.gguf`, RAD vs Splash 1.7.3)
 
