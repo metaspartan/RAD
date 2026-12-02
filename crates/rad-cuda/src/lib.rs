@@ -50,13 +50,18 @@ impl CudaBuf {
     }
 
     pub fn copy_from(&mut self, host: &[u8], stream: Option<CudaStream>) -> Result<(), CudaError> {
-        assert!(host.len() <= self.len);
+        self.copy_from_offset(0, host, stream)
+    }
+
+    pub fn copy_from_offset(&mut self, byte_off: usize, host: &[u8], stream: Option<CudaStream>) -> Result<(), CudaError> {
+        assert!(byte_off + host.len() <= self.len);
+        let dst = unsafe { (self.ptr as *mut u8).add(byte_off) as *mut core::ffi::c_void };
         let rc = match stream {
             Some(s) => unsafe {
-                cudaMemcpyAsync(self.ptr, host.as_ptr() as _, host.len(), CUDA_MEMCPY_HOST_TO_DEVICE, s)
+                cudaMemcpyAsync(dst, host.as_ptr() as _, host.len(), CUDA_MEMCPY_HOST_TO_DEVICE, s)
             },
             None => unsafe {
-                cudaMemcpy(self.ptr, host.as_ptr() as _, host.len(), CUDA_MEMCPY_HOST_TO_DEVICE)
+                cudaMemcpy(dst, host.as_ptr() as _, host.len(), CUDA_MEMCPY_HOST_TO_DEVICE)
             },
         };
         if rc == CUDA_SUCCESS { Ok(()) } else { Err(rc) }
@@ -135,6 +140,7 @@ unsafe impl Send for CudaCapturedGraph {}
 
 impl CudaCapturedGraph {
     pub unsafe fn capture(f: impl FnOnce(CudaStream)) -> Result<Self, CudaError> {
+        let _ = cudaDeviceSynchronize();
         let mut s = std::ptr::null_mut();
         let rc = cudaStreamCreateWithFlags(&mut s, CUDA_STREAM_NON_BLOCKING);
         if rc != CUDA_SUCCESS {

@@ -1488,12 +1488,12 @@ int rad_moe_build_groups(hipStream_t s, const int* itop, const float* wtop, cons
 int rad_moe_router_and_groups(hipStream_t s, const float* logits, const float* bias, const float* scales, int* exp_counts, int* exp_offsets, int* tok_sorted, int* slot_sorted, float* wt_sorted, float route_scale, int b) {
     int part_ns = 0;
     const float* lsrc = logits;
-    if (b <= 64 && g_router_part_tag == logits && g_router_part != nullptr && g_router_part_ns > 0) {
+    if (b <= 128 && g_router_part_tag == logits && g_router_part != nullptr && g_router_part_ns > 0) {
         lsrc = reinterpret_cast<const float*>(g_router_part);
         part_ns = g_router_part_ns;
     }
     g_router_part_tag = nullptr;
-    if (b <= 64) {
+    if (b <= 128) {
         const void* bufs[8] = {lsrc, bias, scales, exp_counts, exp_offsets, tok_sorted, slot_sorted, wt_sorted};
         MoeRouterParams p{128, part_ns, 8, b, bias != nullptr, scales != nullptr, route_scale};
         uint32_t rtgs = (b > 16) ? 1024u : ((b > 8) ? 512u : 256u);

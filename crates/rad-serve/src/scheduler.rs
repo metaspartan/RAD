@@ -288,11 +288,15 @@ pub(crate) fn run_scheduler(
     let mut prefilling: VecDeque<PrefillSlot> = VecDeque::new();
     let mut pending: VecDeque<GenJob> = VecDeque::new();
     let spec_k = drafter.as_ref().map(|d| d.spec_k()).unwrap_or(4);
+    let env_multi_k: Option<usize> = std::env::var("RAD_MULTI_K").ok().and_then(|s| s.parse().ok());
+    let mut multi_acc_ema = 4.5f32;
+    let mut drafter_inj_pending = false;
     let mut catchup_streak = 0usize;
     sync_kv_metrics(&engine, &metrics);
 
     loop {
         if active.is_empty() && prefilling.is_empty() && pending.is_empty() {
+            multi_acc_ema = 4.5f32;
             metrics.requests_active.store(0, Ordering::Relaxed);
             metrics.requests_queued.store(0, Ordering::Relaxed);
             metrics.requests_prefilling.store(0, Ordering::Relaxed);
@@ -515,15 +519,19 @@ pub(crate) fn run_scheduler(
                         padded_chunks.push(v);
                     }
                     pf_budget = pf_budget.saturating_sub(tot_actual);
-                    match engine.verify_multi(&seq_ids, &padded_chunks) {
+                    match engine.prefill_multi_packed(&seq_ids, &padded_chunks, &actual_lens) {
                         Ok(preds) => {
                             let any_samp = batch_pfs.iter().any(|p| !p.job.json_grammar && !p.job.sampling.is_greedy());
                             let topk_opt = if any_samp {
-                                engine.read_batch_topk64(n_b * k_pad).ok()
+                                engine.read_batch_topk64(n_b).ok()
                             } else {
                                 None
                             };
-                            let _ = engine.rewind_verify_multi(&seq_ids, &actual_lens, k_pad);
+                            if let Some(ds) = drafter.as_ref().and_then(|d| d.stream_opt()) {
+                                let _ = engine.rewind_verify_multi_on(&seq_ids, &actual_lens, k_pad, ds, false);
+                            } else {
+                                let _ = engine.rewind_verify_multi(&seq_ids, &actual_lens, k_pad);
+                            }
                             let mut df_spans: Vec<(usize, usize, i32, usize)> = Vec::new();
                             for (u, mut pf) in batch_pfs.into_iter().enumerate() {
                                 let su = pf.seq;
@@ -550,16 +558,16 @@ pub(crate) fn run_scheduler(
                                     }
                                 }
                                 let _ = engine.paged_kv.ensure_tokens(su, engine.seq_pos[su] as usize, &engine.seq_tokens[su]);
-                                let mut last_tok = preds[u][alen - 1];
+                                let mut last_tok = preds[u];
                                 let mut gram = if pf.job.json_grammar { Some(grammar::JsonGrammarState::new_json()) } else { None };
                                 let mut sampling = pf.job.sampling;
                                 if let Some(ref mut g) = gram {
-                                    if let Ok(logits) = engine.read_batch_logits(u * k_pad + alen - 1) {
+                                    if let Ok(logits) = engine.read_batch_logits(u) {
                                         last_tok = vocab_grammar.select_best_token(&logits, g);
                                     }
                                 } else if !sampling.is_greedy() {
                                     if let Some((ref tk_vals, ref tk_ids)) = topk_opt {
-                                        let off = (u * k_pad + alen - 1) * 64;
+                                        let off = u * 64;
                                         let seq_len = engine.seq_tokens[su].len();
                                         let recent = &engine.seq_tokens[su][seq_len.saturating_sub(128)..];
                                         last_tok = grammar::sample_from_topk(&tk_vals[off..off + 64], &tk_ids[off..off + 64], recent, &mut sampling);
@@ -1224,15 +1232,45 @@ pub(crate) fn run_scheduler(
                     }
                 }
             }
-            let use_drafter_multi = ng_drafts.is_none()
+            let prefer_nospec = ng_drafts.is_none() && env_multi_k == Some(1);
+            let use_drafter_multi = !prefer_nospec
+                && ng_drafts.is_none()
                 && drafter.as_ref().map(|d| {
                     active.iter().all(|a| a.seq < d.max_seqs() && d.seq_ctx_len(a.seq) == engine.seq_pos[a.seq])
                 }).unwrap_or(false);
             if ng_drafts.is_some() || use_drafter_multi {
+                let is_ng_round = ng_drafts.is_some();
                 let multi_k = if let Some(ref ng) = ng_drafts {
                     ng[0].len()
+                } else if let Some(ek) = env_multi_k {
+                    ek.min(spec_k).min(max_user_k).max(4)
                 } else {
-                    spec_k.min(max_user_k).max(4)
+                    let adapt_k = if n_u >= 8 && spec_k >= 8 {
+                        if multi_acc_ema < 3.8 {
+                            4
+                        } else if multi_acc_ema < 5.2 {
+                            6
+                        } else {
+                            8
+                        }
+                    } else if n_u >= 5 && spec_k >= 8 {
+                        if multi_acc_ema < 3.4 {
+                            4
+                        } else if multi_acc_ema < 4.6 {
+                            6
+                        } else {
+                            8
+                        }
+                    } else if n_u >= 4 && spec_k >= 8 {
+                        if multi_acc_ema < 2.6 {
+                            4
+                        } else {
+                            8
+                        }
+                    } else {
+                        spec_k
+                    };
+                    adapt_k.min(spec_k).min(max_user_k).max(4)
                 };
                 let any_sampling = active.iter().any(|a| !a.sampling.is_greedy());
                 let seq_ids: Vec<i32> = active.iter().map(|a| a.seq as i32).collect();
@@ -1308,7 +1346,7 @@ pub(crate) fn run_scheduler(
                     }
                     if let Some(ref mut d) = drafter {
                         if let Some(ds) = d.stream_opt() {
-                            engine.rewind_verify_multi_on(&seq_ids, &emits, multi_k, ds, cfg!(not(target_os = "macos")))?;
+                            engine.rewind_verify_multi_on(&seq_ids, &emits, multi_k, ds, false)?;
                         } else {
                             engine.rewind_verify_multi(&seq_ids, &emits, multi_k)?;
                         }
@@ -1328,6 +1366,9 @@ pub(crate) fn run_scheduler(
                             d.inject_multi_async(&inj_seqs, &engine, multi_k, &inj_pos, &inj_em)?;
                             if !prefilling.is_empty() || !pending.is_empty() {
                                 d.sync();
+                                drafter_inj_pending = false;
+                            } else {
+                                drafter_inj_pending = true;
                             }
                         }
                     } else {
@@ -1347,6 +1388,10 @@ pub(crate) fn run_scheduler(
                 match res {
                     Ok(all_outs) => {
                         let tot_out: usize = all_outs.iter().map(|v| v.len()).sum();
+                        if !is_ng_round && n_u >= 4 && tot_out > 0 {
+                            let avg_acc = tot_out as f32 / n_u as f32;
+                            multi_acc_ema = 0.55 * multi_acc_ema + 0.45 * avg_acc;
+                        }
                         metrics.spec_rounds_total.fetch_add(1, Ordering::Relaxed);
                         metrics.spec_accepted_tokens_total.fetch_add(tot_out as u64, Ordering::Relaxed);
                         metrics.decode_us_total.fetch_add((step_s * 1e6) as u64, Ordering::Relaxed);
@@ -1410,6 +1455,12 @@ pub(crate) fn run_scheduler(
         let seq_ids: Vec<i32> = active.iter().map(|a| a.seq as i32).collect();
         let toks: Vec<i32> = active.iter().map(|a| a.next_tok).collect();
         let any_step_sampling = active.iter().any(|a| a.grammar.is_none() && !a.sampling.is_greedy());
+        if drafter_inj_pending {
+            if let Some(ref mut d) = drafter {
+                d.sync();
+            }
+            drafter_inj_pending = false;
+        }
         let t_step = Instant::now();
         match engine.step_multi(&seq_ids, &toks) {
             Ok(nexts) => {

@@ -249,8 +249,8 @@ kernel void mtl_moe_router_and_groups(
     uint tid [[thread_index_in_threadgroup]],
     uint tg_sz [[threads_per_threadgroup]]
 ) {
-    threadgroup int sm_e[512];
-    threadgroup float sm_w[512];
+    threadgroup int sm_e[1024];
+    threadgroup float sm_w[1024];
     threadgroup atomic_uint sm_cnt[128];
     threadgroup atomic_uint sm_cur[128];
     threadgroup int sm_wc[4];

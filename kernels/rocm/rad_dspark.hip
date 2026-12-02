@@ -1125,7 +1125,204 @@ extern "C" __global__ void dspark_attn_multi_split_reduce_k(const float* __restr
     oh[d3] = go3 * inv_l;
 }
 
+__device__ __forceinline__ void ds_store_q8_1_from_warp(float v, int lane, ds_q8_1_blk* dst) {
+    float amax = __shfl(ds_warp_max32(fabsf(v)), 0, 32);
+    float d = amax / 127.0f;
+    float inv = (amax > 0.0f) ? (127.0f / amax) : 0.0f;
+    int qi = __float2int_rn(v * inv);
+    if (qi > 127) qi = 127;
+    if (qi < -127) qi = -127;
+    int32_t qsum = ds_warp_sum32_i(qi);
+    int q1 = __shfl_down(qi, 1, 32);
+    int q2 = __shfl_down(qi, 2, 32);
+    int q3 = __shfl_down(qi, 3, 32);
+    if (lane == 0) {
+        dst->d = d;
+        dst->s = qsum;
+    }
+    if ((lane & 3) == 0) {
+        dst->q[lane >> 2] = ds_pack4_i8((int8_t)qi, (int8_t)q1, (int8_t)q2, (int8_t)q3);
+    }
+}
+
+template <int OUT_Q8>
+__global__ void dspark_attn_multi_gqa_k(const float* __restrict__ Q,
+                                        const float* __restrict__ K_blk,
+                                        const float* __restrict__ V_blk,
+                                        const __half* __restrict__ kc_pool,
+                                        const __half* __restrict__ vc_pool,
+                                        const int* __restrict__ d_seq_ids,
+                                        const int* __restrict__ d_ctx_lens,
+                                        void* __restrict__ out_buf,
+                                        int n_users, int K_len, int n_head, int n_head_kv,
+                                        int swa_window, int is_swa, int max_ctx) {
+    int kv_h = blockIdx.x;
+    int u = blockIdx.y;
+    int bt0 = blockIdx.z * 4;
+    if (kv_h >= n_head_kv || u >= n_users || bt0 >= K_len) return;
+    int nt = min(4, K_len - bt0);
+    int tid = threadIdx.x;
+    int wid = tid >> 5;
+    int lane = tid & 31;
+    int h = kv_h * 4 + wid;
+    int seq = d_seq_ids[u];
+    int ctx_len = d_ctx_lens[u];
+    int t_start = is_swa ? max(0, ctx_len - swa_window) : 0;
+    int ctx_n = max(0, ctx_len - t_start);
+
+    int q_dim = n_head * 128;
+    float q_scale = rsqrtf(128.0f) * 1.4426950408889634f;
+    int base_bt = u * K_len;
+    int b0 = base_bt + bt0;
+    int b1 = base_bt + min(bt0 + 1, K_len - 1);
+    int b2 = base_bt + min(bt0 + 2, K_len - 1);
+    int b3 = base_bt + min(bt0 + 3, K_len - 1);
+    int hs = min(h, n_head - 1);
+
+    float4 qv0 = reinterpret_cast<const float4*>(Q + (size_t)b0 * q_dim + hs * 128)[lane];
+    float4 qv1 = reinterpret_cast<const float4*>(Q + (size_t)b1 * q_dim + hs * 128)[lane];
+    float4 qv2 = reinterpret_cast<const float4*>(Q + (size_t)b2 * q_dim + hs * 128)[lane];
+    float4 qv3 = reinterpret_cast<const float4*>(Q + (size_t)b3 * q_dim + hs * 128)[lane];
+    qv0.x *= q_scale; qv0.y *= q_scale; qv0.z *= q_scale; qv0.w *= q_scale;
+    qv1.x *= q_scale; qv1.y *= q_scale; qv1.z *= q_scale; qv1.w *= q_scale;
+    qv2.x *= q_scale; qv2.y *= q_scale; qv2.z *= q_scale; qv2.w *= q_scale;
+    qv3.x *= q_scale; qv3.y *= q_scale; qv3.z *= q_scale; qv3.w *= q_scale;
+
+    float m0 = -1e30f, l0 = 0.0f;
+    float m1 = -1e30f, l1 = 0.0f;
+    float m2 = -1e30f, l2 = 0.0f;
+    float m3 = -1e30f, l3 = 0.0f;
+    float4 o0 = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+    float4 o1 = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+    float4 o2 = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+    float4 o3 = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+
+    __shared__ __half2 ks_sm[16][64];
+    __shared__ __half2 vs_sm[16][64];
+    __shared__ float sm_q[4][128];
+
+    size_t seq_kv_off = ((size_t)seq * n_head_kv + kv_h) * max_ctx * 128;
+    const __half2* kc_h2 = reinterpret_cast<const __half2*>(kc_pool + seq_kv_off);
+    const __half2* vc_h2 = reinterpret_cast<const __half2*>(vc_pool + seq_kv_off);
+
+    for (int cb = 0; cb < ctx_n; cb += 16) {
+        int n_tile = min(16, ctx_n - cb);
+        int lim = n_tile * 64;
+        for (int i = tid; i < lim; i += 128) {
+            int kt = i >> 6;
+            int c2 = i & 63;
+            int tk = t_start + cb + kt;
+            int slot = is_swa ? (tk % max_ctx) : tk;
+            ks_sm[kt][c2] = kc_h2[(size_t)slot * 64 + c2];
+            vs_sm[kt][c2] = vc_h2[(size_t)slot * 64 + c2];
+        }
+        __syncthreads();
+        if (h < n_head) {
+            for (int kt = 0; kt < n_tile; ++kt) {
+                float2 k0 = __half22float2(ks_sm[kt][lane * 2]);
+                float2 k1 = __half22float2(ks_sm[kt][lane * 2 + 1]);
+                float2 v0 = __half22float2(vs_sm[kt][lane * 2]);
+                float2 v1 = __half22float2(vs_sm[kt][lane * 2 + 1]);
+                float d0 = fmaf(qv0.x, k0.x, fmaf(qv0.y, k0.y, fmaf(qv0.z, k1.x, qv0.w * k1.y)));
+                float s0 = __shfl(ds_warp_sum32(d0), 0, 32);
+                if (s0 > m0) { float a0 = exp2f(m0 - s0); l0 = l0 * a0 + 1.0f; m0 = s0; o0.x = fmaf(o0.x, a0, v0.x); o0.y = fmaf(o0.y, a0, v0.y); o0.z = fmaf(o0.z, a0, v1.x); o0.w = fmaf(o0.w, a0, v1.y); }
+                else { float pr0 = exp2f(s0 - m0); l0 += pr0; o0.x = fmaf(pr0, v0.x, o0.x); o0.y = fmaf(pr0, v0.y, o0.y); o0.z = fmaf(pr0, v1.x, o0.z); o0.w = fmaf(pr0, v1.y, o0.w); }
+                if (nt > 1) {
+                    float d1 = fmaf(qv1.x, k0.x, fmaf(qv1.y, k0.y, fmaf(qv1.z, k1.x, qv1.w * k1.y)));
+                    float s1 = __shfl(ds_warp_sum32(d1), 0, 32);
+                    if (s1 > m1) { float a1 = exp2f(m1 - s1); l1 = l1 * a1 + 1.0f; m1 = s1; o1.x = fmaf(o1.x, a1, v0.x); o1.y = fmaf(o1.y, a1, v0.y); o1.z = fmaf(o1.z, a1, v1.x); o1.w = fmaf(o1.w, a1, v1.y); }
+                    else { float pr1 = exp2f(s1 - m1); l1 += pr1; o1.x = fmaf(pr1, v0.x, o1.x); o1.y = fmaf(pr1, v0.y, o1.y); o1.z = fmaf(pr1, v1.x, o1.z); o1.w = fmaf(pr1, v1.y, o1.w); }
+                }
+                if (nt > 2) {
+                    float d2 = fmaf(qv2.x, k0.x, fmaf(qv2.y, k0.y, fmaf(qv2.z, k1.x, qv2.w * k1.y)));
+                    float s2 = __shfl(ds_warp_sum32(d2), 0, 32);
+                    if (s2 > m2) { float a2 = exp2f(m2 - s2); l2 = l2 * a2 + 1.0f; m2 = s2; o2.x = fmaf(o2.x, a2, v0.x); o2.y = fmaf(o2.y, a2, v0.y); o2.z = fmaf(o2.z, a2, v1.x); o2.w = fmaf(o2.w, a2, v1.y); }
+                    else { float pr2 = exp2f(s2 - m2); l2 += pr2; o2.x = fmaf(pr2, v0.x, o2.x); o2.y = fmaf(pr2, v0.y, o2.y); o2.z = fmaf(pr2, v1.x, o2.z); o2.w = fmaf(pr2, v1.y, o2.w); }
+                }
+                if (nt > 3) {
+                    float d3 = fmaf(qv3.x, k0.x, fmaf(qv3.y, k0.y, fmaf(qv3.z, k1.x, qv3.w * k1.y)));
+                    float s3 = __shfl(ds_warp_sum32(d3), 0, 32);
+                    if (s3 > m3) { float a3 = exp2f(m3 - s3); l3 = l3 * a3 + 1.0f; m3 = s3; o3.x = fmaf(o3.x, a3, v0.x); o3.y = fmaf(o3.y, a3, v0.y); o3.z = fmaf(o3.z, a3, v1.x); o3.w = fmaf(o3.w, a3, v1.y); }
+                    else { float pr3 = exp2f(s3 - m3); l3 += pr3; o3.x = fmaf(pr3, v0.x, o3.x); o3.y = fmaf(pr3, v0.y, o3.y); o3.z = fmaf(pr3, v1.x, o3.z); o3.w = fmaf(pr3, v1.y, o3.w); }
+                }
+            }
+        }
+        __syncthreads();
+    }
+
+    int lim_blk = K_len * 64;
+    for (int i = tid; i < lim_blk; i += 128) {
+        int j = i >> 6;
+        int c2 = i & 63;
+        int bi = base_bt + j;
+        const float2* kbf = reinterpret_cast<const float2*>(K_blk + ((size_t)bi * n_head_kv + kv_h) * 128);
+        const float2* vbf = reinterpret_cast<const float2*>(V_blk + ((size_t)bi * n_head_kv + kv_h) * 128);
+        ks_sm[j][c2] = __float22half2_rn(kbf[c2]);
+        vs_sm[j][c2] = __float22half2_rn(vbf[c2]);
+    }
+    __syncthreads();
+    if (h < n_head) {
+        for (int j = 0; j < K_len; ++j) {
+            float2 k0 = __half22float2(ks_sm[j][lane * 2]);
+            float2 k1 = __half22float2(ks_sm[j][lane * 2 + 1]);
+            float2 v0 = __half22float2(vs_sm[j][lane * 2]);
+            float2 v1 = __half22float2(vs_sm[j][lane * 2 + 1]);
+            float d0 = fmaf(qv0.x, k0.x, fmaf(qv0.y, k0.y, fmaf(qv0.z, k1.x, qv0.w * k1.y)));
+            float s0 = __shfl(ds_warp_sum32(d0), 0, 32);
+            if (s0 > m0) { float a0 = exp2f(m0 - s0); l0 = l0 * a0 + 1.0f; m0 = s0; o0.x = fmaf(o0.x, a0, v0.x); o0.y = fmaf(o0.y, a0, v0.y); o0.z = fmaf(o0.z, a0, v1.x); o0.w = fmaf(o0.w, a0, v1.y); }
+            else { float pr0 = exp2f(s0 - m0); l0 += pr0; o0.x = fmaf(pr0, v0.x, o0.x); o0.y = fmaf(pr0, v0.y, o0.y); o0.z = fmaf(pr0, v1.x, o0.z); o0.w = fmaf(pr0, v1.y, o0.w); }
+            if (nt > 1) {
+                float d1 = fmaf(qv1.x, k0.x, fmaf(qv1.y, k0.y, fmaf(qv1.z, k1.x, qv1.w * k1.y)));
+                float s1 = __shfl(ds_warp_sum32(d1), 0, 32);
+                if (s1 > m1) { float a1 = exp2f(m1 - s1); l1 = l1 * a1 + 1.0f; m1 = s1; o1.x = fmaf(o1.x, a1, v0.x); o1.y = fmaf(o1.y, a1, v0.y); o1.z = fmaf(o1.z, a1, v1.x); o1.w = fmaf(o1.w, a1, v1.y); }
+                else { float pr1 = exp2f(s1 - m1); l1 += pr1; o1.x = fmaf(pr1, v0.x, o1.x); o1.y = fmaf(pr1, v0.y, o1.y); o1.z = fmaf(pr1, v1.x, o1.z); o1.w = fmaf(pr1, v1.y, o1.w); }
+            }
+            if (nt > 2) {
+                float d2 = fmaf(qv2.x, k0.x, fmaf(qv2.y, k0.y, fmaf(qv2.z, k1.x, qv2.w * k1.y)));
+                float s2 = __shfl(ds_warp_sum32(d2), 0, 32);
+                if (s2 > m2) { float a2 = exp2f(m2 - s2); l2 = l2 * a2 + 1.0f; m2 = s2; o2.x = fmaf(o2.x, a2, v0.x); o2.y = fmaf(o2.y, a2, v0.y); o2.z = fmaf(o2.z, a2, v1.x); o2.w = fmaf(o2.w, a2, v1.y); }
+                else { float pr2 = exp2f(s2 - m2); l2 += pr2; o2.x = fmaf(pr2, v0.x, o2.x); o2.y = fmaf(pr2, v0.y, o2.y); o2.z = fmaf(pr2, v1.x, o2.z); o2.w = fmaf(pr2, v1.y, o2.w); }
+            }
+            if (nt > 3) {
+                float d3 = fmaf(qv3.x, k0.x, fmaf(qv3.y, k0.y, fmaf(qv3.z, k1.x, qv3.w * k1.y)));
+                float s3 = __shfl(ds_warp_sum32(d3), 0, 32);
+                if (s3 > m3) { float a3 = exp2f(m3 - s3); l3 = l3 * a3 + 1.0f; m3 = s3; o3.x = fmaf(o3.x, a3, v0.x); o3.y = fmaf(o3.y, a3, v0.y); o3.z = fmaf(o3.z, a3, v1.x); o3.w = fmaf(o3.w, a3, v1.y); }
+                else { float pr3 = exp2f(s3 - m3); l3 += pr3; o3.x = fmaf(pr3, v0.x, o3.x); o3.y = fmaf(pr3, v0.y, o3.y); o3.z = fmaf(pr3, v1.x, o3.z); o3.w = fmaf(pr3, v1.y, o3.w); }
+            }
+        }
+        float inv0 = 1.0f / l0, inv1 = 1.0f / l1, inv2 = 1.0f / l2, inv3 = 1.0f / l3;
+        float4 res[4] = {
+            make_float4(o0.x * inv0, o0.y * inv0, o0.z * inv0, o0.w * inv0),
+            make_float4(o1.x * inv1, o1.y * inv1, o1.z * inv1, o1.w * inv1),
+            make_float4(o2.x * inv2, o2.y * inv2, o2.z * inv2, o2.w * inv2),
+            make_float4(o3.x * inv3, o3.y * inv3, o3.z * inv3, o3.w * inv3)
+        };
+        if (OUT_Q8 == 0) {
+            for (int qi = 0; qi < nt; ++qi) {
+                int bt = base_bt + bt0 + qi;
+                reinterpret_cast<float4*>(reinterpret_cast<float*>(out_buf) + (size_t)bt * q_dim + h * 128)[lane] = res[qi];
+            }
+        } else {
+            int nblk = q_dim >> 5;
+            for (int qi = 0; qi < nt; ++qi) {
+                int bt = base_bt + bt0 + qi;
+                reinterpret_cast<float4*>(&sm_q[wid][0])[lane] = res[qi];
+                __threadfence_block();
+                ds_q8_1_blk* dst = reinterpret_cast<ds_q8_1_blk*>(out_buf) + (size_t)bt * nblk + h * 4;
+                ds_store_q8_1_from_warp(sm_q[wid][lane], lane, dst + 0);
+                ds_store_q8_1_from_warp(sm_q[wid][lane + 32], lane, dst + 1);
+                ds_store_q8_1_from_warp(sm_q[wid][lane + 64], lane, dst + 2);
+                ds_store_q8_1_from_warp(sm_q[wid][lane + 96], lane, dst + 3);
+            }
+        }
+    }
+}
+
 extern "C" int rad_dspark_attn_multi(hipStream_t s, const float* Q, const float* K_blk, const float* V_blk, const __half* kc_pool, const __half* vc_pool, const int* d_seq_ids, const int* d_ctx_lens, float* out, int n_users, int K_len, int n_head, int n_head_kv, int dh, int swa_window, int is_swa, int max_ctx) {
+    if (dh == 128 && K_len >= 1 && K_len <= 8 && n_head == 4 * n_head_kv) {
+        dspark_attn_multi_gqa_k<0><<<dim3(n_head_kv, n_users, (K_len + 3) / 4), dim3(128), 0, s>>>(Q, K_blk, V_blk, kc_pool, vc_pool, d_seq_ids, d_ctx_lens, out, n_users, K_len, n_head, n_head_kv, swa_window, is_swa, max_ctx);
+        return 0;
+    }
     if (dh == 128 && n_users <= 8 && K_len <= 8 && n_head <= 32) {
         float* sbuf = nullptr;
         (void)hipGetSymbolAddress((void**)&sbuf, HIP_SYMBOL(g_ds_multi_split_buf));
@@ -1134,6 +1331,11 @@ extern "C" int rad_dspark_attn_multi(hipStream_t s, const float* Q, const float*
         return 0;
     }
     dspark_attn_multi_k<<<dim3(n_head, n_users * K_len), dim3(256), 0, s>>>(Q, K_blk, V_blk, kc_pool, vc_pool, d_seq_ids, d_ctx_lens, out, K_len, n_head, n_head_kv, dh, swa_window, is_swa, max_ctx);
+    return 0;
+}
+
+extern "C" int rad_dspark_attn_multi_q8(hipStream_t s, const float* Q, const float* K_blk, const float* V_blk, const __half* kc_pool, const __half* vc_pool, const int* d_seq_ids, const int* d_ctx_lens, void* out_q8, int n_users, int K_len, int n_head, int n_head_kv, int dh, int swa_window, int is_swa, int max_ctx) {
+    dspark_attn_multi_gqa_k<1><<<dim3(n_head_kv, n_users, (K_len + 3) / 4), dim3(128), 0, s>>>(Q, K_blk, V_blk, kc_pool, vc_pool, d_seq_ids, d_ctx_lens, out_q8, n_users, K_len, n_head, n_head_kv, swa_window, is_swa, max_ctx);
     return 0;
 }
 extern "C" int rad_dspark_markov_inp_multi(hipStream_t s, const float* states, const uint16_t* w1_bf16, const int* d_draft_toks, const float* hidden, const float* ctx_m_pool, const int* d_seq_ids, float* out, int n_embd, int rank, int n_users, int K_len, int slot) {

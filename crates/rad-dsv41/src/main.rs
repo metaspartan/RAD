@@ -202,6 +202,26 @@ fn worker_loop(eng: &mut Dsv41Engine, comm: &mut Tp2Comm) -> Result<()> {
                 let m = (flat.len() - 1) / 3;
                 let _ = eng.step_multi(&flat[1..1 + m], &flat[1 + m..1 + 2 * m], &flat[1 + 2 * m..1 + 3 * m], slot_ctx, comm)?;
             }
+            11 => {
+                let mut flat = Vec::new();
+                comm.broadcast_i32_vec(&mut flat)?;
+                let slot_ctx = flat[0] as usize;
+                let m = flat[1] as usize;
+                let n_out = flat[2] as usize;
+                let o1 = 3;
+                let o2 = o1 + m;
+                let o3 = o2 + m;
+                let o4 = o3 + m;
+                let _ = eng.prefill_multi(&flat[o1..o2], &flat[o2..o3], &flat[o3..o4], &flat[o4..o4 + n_out], slot_ctx, comm)?;
+            }
+            12 => {
+                let mut flat = Vec::new();
+                comm.broadcast_i32_vec(&mut flat)?;
+                let slot_ctx = flat[0] as usize;
+                let n_draft = flat[1] as usize;
+                let n = (flat.len() - 2) / 3;
+                let _ = eng.draft_dspark_multi(&flat[2..2 + n], &flat[2 + n..2 + 2 * n], &flat[2 + 2 * n..2 + 3 * n], slot_ctx, n_draft, comm)?;
+            }
             99 => break,
             _ => {}
         }

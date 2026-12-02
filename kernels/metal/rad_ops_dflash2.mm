@@ -18,7 +18,7 @@ struct RmsNormParams { int n; int B; int has_w; float eps; };
 struct Df2ConvParams { int n_embd; int block_size; int group_size; int side; int n_tokens; int mode; };
 struct Df2QkvParams { int k_dim; int q_dim; int kv_dim; int B; };
 struct Df2GuParams { int n_ff; int k_dim; int B; };
-struct Df2ProjConvAddParams { int n_embd; int k_dim; int group_size; int side; int B; };
+struct Df2ProjConvAddParams { int n_embd; int k_dim; int group_size; int side; int B; int block_size; };
 struct Df2TopkParams { int vocab_padded; int vocab_unpadded; int n_rows; };
 struct Df2SelectParams { int n_users; int K_len; int rank; int has_best_b; float softcap; float evict_alpha; };
 struct Df2TreeParams { int K_len; int tree_b; int rank; int has_best_b; float softcap; float evict_alpha; };
@@ -282,6 +282,23 @@ int rad_dflash2_rmsnorm_q8(hipStream_t s, const float* x, const float* w, float*
     return 0;
 }
 
+int rad_dflash2_rmsnorm_q8_pred_multi(hipStream_t s, const float* x, const float* w, float* y_f32, void* y_q8, int n_embd, int n_users, int k_len, float eps) {
+    int n_pred = n_users * (k_len - 1);
+    struct RmsNormPredMultiParams { int n; int n_users; int k_len; int out_mode; float eps; };
+    void* dst_buf = y_q8;
+    int out_mode = 1;
+    if (rad_mtl_has_nax() && n_pred >= 2 && (n_embd & 31) == 0 && rad_mtl_has_tp_q4()) {
+        dst_buf = rad_mtl_alloc_xf16_slot(y_q8, (size_t)(n_pred + 64) * (size_t)n_embd * 2u);
+        out_mode = 2;
+    } else {
+        rad_mtl_invalidate_xf16(y_q8);
+    }
+    const void* bufs[4] = {x, w, y_f32, dst_buf};
+    RmsNormPredMultiParams p{n_embd, n_users, k_len, out_mode, eps};
+    rad_mtl_dispatch(s, "mtl_dflash2_rmsnorm_q8_pred_multi", (uint32_t)n_pred, 1, 1, 256, 1, 1, bufs, 4, &p, sizeof(p));
+    return 0;
+}
+
 int rad_dflash2_qkv_q4(hipStream_t s, const uint8_t* wq, const uint8_t* wk, const uint8_t* wv, const void* xq, float* q, float* k_out, float* v_out, int k_dim, int q_dim, int kv_dim, int b) {
     Df2QkvParams p{k_dim, q_dim, kv_dim, b};
     if (rad_mtl_has_nax() && b >= 2 && (k_dim & 31) == 0 && (q_dim & 31) == 0 && (kv_dim & 31) == 0
@@ -331,12 +348,14 @@ int rad_dflash2_gu_swiglu_q8(hipStream_t s, const uint8_t* wg, const uint8_t* wu
 }
 
 int rad_dflash2_proj_conv_add_q4(hipStream_t s, const uint8_t* w, const void* xq, const float* dynamic, const float* base_kernel, float* x_inout, int n_embd, int k_dim, int group_size, int side, int b) {
-    Df2ProjConvAddParams p{n_embd, k_dim, group_size, side, b};
+    int bs = (side >> 8) ? (side >> 8) : 8;
+    int s_clean = side & 1;
+    Df2ProjConvAddParams p{n_embd, k_dim, group_size, s_clean, b, bs};
     if (rad_mtl_has_nax() && b >= 2 && (k_dim & 31) == 0 && (n_embd & 31) == 0 && rad_mtl_is_tp_q4(w)) {
         void* xh = rad_mtl_find_xf16_slot(xq);
         if (xh != nullptr) {
             const void* fbufs[5] = {w, xh, dynamic, base_kernel, x_inout};
-            rad_mtl_dispatch(s, "mtl_nax_dflash2_proj_conv_add_q4_tp_f16", cdiv(n_embd, 32), cdiv(b, 8), 1, 128, 1, 1, fbufs, 5, &p, sizeof(p));
+            rad_mtl_dispatch(s, "mtl_nax_dflash2_proj_conv_add_q4_tp_f16", cdiv(n_embd, 32), cdiv(b, 16), 1, 128, 1, 1, fbufs, 5, &p, sizeof(p));
             return 0;
         }
     }
@@ -372,11 +391,13 @@ int rad_dflash2_gu_swiglu_bf16(hipStream_t s, const uint16_t* wg, const uint16_t
 }
 
 int rad_dflash2_proj_conv_add_bf16(hipStream_t s, const uint16_t* w, const void* xq, const float* dynamic, const float* base_kernel, float* x_inout, int n_embd, int k_dim, int group_size, int side, int b) {
-    Df2ProjConvAddParams p{n_embd, k_dim, group_size, side, b};
+    int bs = (side >> 8) ? (side >> 8) : 8;
+    int s_clean = side & 1;
+    Df2ProjConvAddParams p{n_embd, k_dim, group_size, s_clean, b, bs};
     void* xh = rad_mtl_find_xf16_slot(xq);
     void* wh = rad_mtl_cached_bf16_w_f16(w, (size_t)n_embd * (size_t)k_dim);
     const void* fbufs[5] = {wh, xh, dynamic, base_kernel, x_inout};
-    rad_mtl_dispatch(s, "mtl_nax_dflash2_proj_conv_add_f16", cdiv(n_embd, 32), cdiv(b, 8), 1, 128, 1, 1, fbufs, 5, &p, sizeof(p));
+    rad_mtl_dispatch(s, "mtl_nax_dflash2_proj_conv_add_f16", cdiv(n_embd, 32), cdiv(b, 16), 1, 128, 1, 1, fbufs, 5, &p, sizeof(p));
     return 0;
 }
 

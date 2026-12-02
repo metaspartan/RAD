@@ -474,6 +474,60 @@ kernel void mtl_dflash2_rmsnorm_q8(
     }
 }
 
+struct RmsNormPredMultiParams { int n; int n_users; int k_len; int out_mode; float eps; };
+
+kernel void mtl_dflash2_rmsnorm_q8_pred_multi(
+    const device float* x [[buffer(0)]],
+    const device float* w [[buffer(1)]],
+    device float* y_f32 [[buffer(2)]],
+    device uchar* y_out [[buffer(3)]],
+    constant RmsNormPredMultiParams& p [[buffer(4)]],
+    uint tgid [[threadgroup_position_in_grid]],
+    uint tid [[thread_index_in_threadgroup]]
+) {
+    int pred_per_u = p.k_len - 1;
+    int bt = int(tgid);
+    int n_pred = p.n_users * pred_per_u;
+    if (bt >= n_pred) return;
+    int u = bt / pred_per_u;
+    int j = bt - u * pred_per_u;
+    int src_row = u * p.k_len + 1 + j;
+    const device float* xr = x + ulong(src_row) * ulong(p.n);
+    device float* yf = y_f32 + ulong(bt) * ulong(p.n);
+    float ss = 0.0f;
+    for (int i = int(tid); i < p.n; i += 256) { float v = xr[i]; ss = fma(v, v, ss); }
+    ss = simd_sum(ss);
+    threadgroup float red[8];
+    uint wid = tid >> 5;
+    uint lane = tid & 31u;
+    if (lane == 0) red[wid] = ss;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    threadgroup float inv;
+    if (tid == 0) {
+        float tot = 0.0f;
+        for (int i = 0; i < 8; ++i) tot += red[i];
+        inv = rsqrt(tot / float(p.n) + p.eps);
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (p.out_mode == 2) {
+        device half* yh = reinterpret_cast<device half*>(y_out) + ulong(bt) * ulong(p.n);
+        for (int i = int(tid); i < p.n; i += 256) {
+            float v = xr[i] * inv * w[i];
+            yf[i] = v;
+            yh[i] = half(v);
+        }
+    } else {
+        int nblk = p.n >> 5;
+        device q8_1_blk* yq = reinterpret_cast<device q8_1_blk*>(y_out) + ulong(bt) * ulong(nblk);
+        for (int b = int(wid); b < nblk; b += 8) {
+            int i = (b << 5) + int(lane);
+            float v = xr[i] * inv * w[i];
+            yf[i] = v;
+            store_q8_1_from_simd(v, lane, yq + ulong(b));
+        }
+    }
+}
+
 struct Df2QkvParams { int k_dim; int q_dim; int kv_dim; int B; };
 
 kernel void mtl_dflash2_qkv_q4(

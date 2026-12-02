@@ -353,6 +353,49 @@ extern "C" {
         stream: CudaStream,
     );
 
+    pub fn rad_cuda_gather_rows_f16(
+        src: *const c_void,
+        dst: *mut c_void,
+        d_idx: *const i32,
+        n_rows: i32,
+        dim: i32,
+        stream: CudaStream,
+    );
+
+    pub fn rad_cuda_mqa_attn_sink_dspark_multi_f16(
+        q: *const c_void,
+        k_cache: *const c_void,
+        kv_blk: *const c_void,
+        attn_sink: *const f32,
+        out: *mut c_void,
+        n_users: i32,
+        blk: i32,
+        n_heads: i32,
+        d_slot_base: *const i32,
+        d_pos0: *const i32,
+        slot_ctx: i32,
+        sliding_window: i32,
+        scale: f32,
+        stream: CudaStream,
+    );
+
+    pub fn rad_cuda_markov_argmax_multi_f16(
+        logits: *const c_void,
+        markov_head: *const c_void,
+        markov_embed: *const c_void,
+        d_prev_toks: *const i32,
+        blk_vals: *mut c_void,
+        blk_ids: *mut c_void,
+        out_vals: *mut c_void,
+        out_ids: *mut c_void,
+        n_users: i32,
+        blk: i32,
+        step_j: i32,
+        vocab_local: i32,
+        rank: i32,
+        stream: CudaStream,
+    );
+
     pub fn rad_cuda_engram_gate_f32(
         streams: *mut c_void,
         kv: *const c_void,

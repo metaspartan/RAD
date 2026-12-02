@@ -715,6 +715,71 @@ extern "C" int rad_dflash2_rmsnorm_q8(hipStream_t s, const float* x, const float
     return 0;
 }
 
+extern "C" __global__ void dflash2_rmsnorm_q8_pred_multi_k(const float* __restrict__ x,
+                                                           const float* __restrict__ w,
+                                                           float* __restrict__ y_f32,
+                                                           df2_q8_1_blk* __restrict__ y_q8,
+                                                           int n_embd, int k_len, float eps) {
+    int bt = blockIdx.x;
+    int pred_per_u = k_len - 1;
+    int u = bt / pred_per_u;
+    int j = bt - u * pred_per_u;
+    int src_row = u * k_len + 1 + j;
+    int tid = threadIdx.x;
+    int wid = tid >> 5;
+    int lane = tid & 31;
+    const float* xr = x + (size_t)src_row * n_embd;
+    const float4* xr4 = reinterpret_cast<const float4*>(xr);
+    int n4 = n_embd >> 2;
+    float ss = 0.0f;
+    for (int i = tid; i < n4; i += 256) {
+        float4 v = xr4[i];
+        ss = fmaf(v.x, v.x, fmaf(v.y, v.y, fmaf(v.z, v.z, fmaf(v.w, v.w, ss))));
+    }
+    ss = df2_warp_sum32(ss);
+    __shared__ float sm_ss[8];
+    if (lane == 0) sm_ss[wid] = ss;
+    __syncthreads();
+    if (tid == 0) {
+        float tot = 0.0f;
+        for (int i = 0; i < 8; ++i) tot += sm_ss[i];
+        sm_ss[0] = rsqrtf(tot / (float)n_embd + eps);
+    }
+    __syncthreads();
+    float inv_rms = sm_ss[0];
+    int nblk = n_embd >> 5;
+    float* yr = y_f32 + (size_t)bt * n_embd;
+    for (int b = wid; b < nblk; b += 8) {
+        int c = (b << 5) + lane;
+        float v = xr[c] * inv_rms * w[c];
+        yr[c] = v;
+        float amax = __shfl(df2_warp_max32(fabsf(v)), 0, 32);
+        float d = amax / 127.0f;
+        float inv = (amax > 0.0f) ? (127.0f / amax) : 0.0f;
+        int qi = __float2int_rn(v * inv);
+        if (qi > 127) qi = 127;
+        if (qi < -127) qi = -127;
+        int32_t qsum = df2_warp_sum32_i(qi);
+        int q1 = __shfl_down(qi, 1, 32);
+        int q2 = __shfl_down(qi, 2, 32);
+        int q3 = __shfl_down(qi, 3, 32);
+        df2_q8_1_blk* dst = y_q8 + (size_t)bt * nblk + b;
+        if (lane == 0) {
+            dst->d = d;
+            dst->s = qsum;
+        }
+        if ((lane & 3) == 0) {
+            dst->q[lane >> 2] = df2_pack4_i8((int8_t)qi, (int8_t)q1, (int8_t)q2, (int8_t)q3);
+        }
+    }
+}
+
+extern "C" int rad_dflash2_rmsnorm_q8_pred_multi(hipStream_t s, const float* x, const float* w, float* y_f32, void* y_q8, int n_embd, int n_users, int k_len, float eps) {
+    int n_pred = n_users * (k_len - 1);
+    dflash2_rmsnorm_q8_pred_multi_k<<<dim3(n_pred), dim3(256), 0, s>>>(x, w, y_f32, (df2_q8_1_blk*)y_q8, n_embd, k_len, eps);
+    return 0;
+}
+
 extern "C" __global__ void gather_dspark_feats_batch_k(const float* __restrict__ bsc_feats,
                                                        float* __restrict__ dst,
                                                        int start_tok, int max_batch,

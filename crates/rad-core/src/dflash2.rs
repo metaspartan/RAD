@@ -174,6 +174,8 @@ pub struct DFlash2Drafter {
     draft_graph: Option<(usize, CapturedGraph)>,
     seq_draft_graphs: HashMap<(usize, usize), CapturedGraph>,
     multi_draft_graphs: HashMap<(usize, usize), CapturedGraph>,
+    multi_draft_hits: HashMap<(usize, usize), u32>,
+    mask_embd_ready: bool,
     inject_graphs: HashMap<(usize, usize, usize), CapturedGraph>,
     prompt_ckpts: Vec<Option<DFlash2Checkpoint>>,
     tree_b: usize,
@@ -364,6 +366,8 @@ impl DFlash2Drafter {
             draft_graph: None,
             seq_draft_graphs: HashMap::new(),
             multi_draft_graphs: HashMap::new(),
+            multi_draft_hits: HashMap::new(),
+            mask_embd_ready: false,
             inject_graphs: HashMap::new(),
             prompt_ckpts: (0..max_seqs).map(|_| None).collect(),
             tree_b: std::env::var("RAD_TREE_B")
@@ -881,8 +885,7 @@ impl DFlash2Drafter {
                     self.dh as i32,
                     self.freq_base,
                 );
-                #[cfg(target_os = "macos")]
-                let used_multi_q8 = if (l.wo.ty == WeightType::Q4_0 || (nax_bf16 && k_len == 8))
+                let used_multi_q8 = if (l.wo.ty == WeightType::Q4_0 || (nax_bf16 && k_len <= 8))
                     && self.dh == 128
                     && k_len <= 8
                     && self.n_head == 4 * self.n_head_kv
@@ -910,8 +913,6 @@ impl DFlash2Drafter {
                 } else {
                     false
                 };
-                #[cfg(not(target_os = "macos"))]
-                let used_multi_q8 = false;
                 if !used_multi_q8 {
                     ops::rad_dspark_attn_multi(
                         s,
@@ -932,17 +933,19 @@ impl DFlash2Drafter {
                         1,
                         l.max_ctx as i32,
                     );
-                    if l.wo.ty == WeightType::Q4_0 || (nax_bf16 && k_len == 8) {
+                    if l.wo.ty == WeightType::Q4_0 || (nax_bf16 && k_len <= 8) {
                         ops::rad_quantize_q8_1(s, self.attn_out.ptr as *const f32, self.xq.ptr, q_dim, tot_b);
                     }
                 }
             }
 
             #[cfg(target_os = "macos")]
-            if nax_bf16 && (n_users == 1 || k_len == 8) {
-                ops::rad_dflash2_proj_conv_add_bf16(s, l.wo.buf.ptr as *const u16, self.xq.ptr, self.dyn_buf.ptr as *const f32, l.attn_conv_base.ptr as *const f32, self.x.ptr as *mut f32, e, q_dim, gs, 1, tot_b);
-            } else if l.wo.ty == WeightType::Q4_0 && (n_users == 1 || k_len == 8) && (tot_b == 4 || tot_b == 6 || tot_b == 8 || nax_bf16) {
-                ops::rad_dflash2_proj_conv_add_q4(s, l.wo.buf.ptr as *const u8, self.xq.ptr, self.dyn_buf.ptr as *const f32, l.attn_conv_base.ptr as *const f32, self.x.ptr as *mut f32, e, q_dim, gs, 1, tot_b);
+            let nax_aligned_proj = n_users == 1 || k_len == 4 || k_len == 8;
+            #[cfg(target_os = "macos")]
+            if nax_bf16 && nax_aligned_proj {
+                ops::rad_dflash2_proj_conv_add_bf16(s, l.wo.buf.ptr as *const u16, self.xq.ptr, self.dyn_buf.ptr as *const f32, l.attn_conv_base.ptr as *const f32, self.x.ptr as *mut f32, e, q_dim, gs, 1 | (ki << 8), tot_b);
+            } else if l.wo.ty == WeightType::Q4_0 && nax_aligned_proj && (tot_b == 4 || tot_b == 6 || tot_b == 8 || nax_bf16) {
+                ops::rad_dflash2_proj_conv_add_q4(s, l.wo.buf.ptr as *const u8, self.xq.ptr, self.dyn_buf.ptr as *const f32, l.attn_conv_base.ptr as *const f32, self.x.ptr as *mut f32, e, q_dim, gs, 1 | (ki << 8), tot_b);
             } else {
                 self.gemm_w(s, &l.wo, self.attn_out.ptr as *const f32, self.xq.ptr, self.o_out.ptr as *mut f32, e, q_dim, tot_b);
                 ops::rad_dflash2_conv_add(s, self.o_out.ptr as *const f32, self.dyn_buf.ptr as *const f32, l.attn_conv_base.ptr as *const f32, self.x.ptr as *mut f32, e, ki, gs, 1, tot_b);
@@ -969,15 +972,15 @@ impl DFlash2Drafter {
             #[cfg(target_os = "macos")]
             if l.gate_proj.ty == WeightType::Q4_0 && l.down_proj.ty == WeightType::Q4_0 && (tot_b == 4 || tot_b == 6 || tot_b == 8 || (nax_bf16 && tot_b >= 2)) {
                 ops::rad_dflash2_gu_swiglu_q8(s, l.gate_proj.buf.ptr as *const u8, l.up_proj.buf.ptr as *const u8, self.xq.ptr, self.gate.ptr, self.n_ff as i32, e, tot_b);
-                if n_users == 1 || k_len == 8 {
-                    ops::rad_dflash2_proj_conv_add_q4(s, l.down_proj.buf.ptr as *const u8, self.gate.ptr, self.dyn_buf.ptr as *const f32, l.mlp_conv_base.ptr as *const f32, self.x.ptr as *mut f32, e, self.n_ff as i32, gs, 1, tot_b);
+                if nax_aligned_proj {
+                    ops::rad_dflash2_proj_conv_add_q4(s, l.down_proj.buf.ptr as *const u8, self.gate.ptr, self.dyn_buf.ptr as *const f32, l.mlp_conv_base.ptr as *const f32, self.x.ptr as *mut f32, e, self.n_ff as i32, gs, 1 | (ki << 8), tot_b);
                 } else {
                     self.gemm_w(s, &l.down_proj, self.gate.ptr as *const f32, self.gate.ptr, self.ffn_out.ptr as *mut f32, e, self.n_ff as i32, tot_b);
                     ops::rad_dflash2_conv_add(s, self.ffn_out.ptr as *const f32, self.dyn_buf.ptr as *const f32, l.mlp_conv_base.ptr as *const f32, self.x.ptr as *mut f32, e, ki, gs, 1, tot_b);
                 }
-            } else if nax_bf16 && (n_users == 1 || k_len == 8) {
+            } else if nax_bf16 && nax_aligned_proj {
                 ops::rad_dflash2_gu_swiglu_bf16(s, l.gate_proj.buf.ptr as *const u16, l.up_proj.buf.ptr as *const u16, self.xq.ptr, self.gate.ptr, self.n_ff as i32, e, tot_b);
-                ops::rad_dflash2_proj_conv_add_bf16(s, l.down_proj.buf.ptr as *const u16, self.gate.ptr, self.dyn_buf.ptr as *const f32, l.mlp_conv_base.ptr as *const f32, self.x.ptr as *mut f32, e, self.n_ff as i32, gs, 1, tot_b);
+                ops::rad_dflash2_proj_conv_add_bf16(s, l.down_proj.buf.ptr as *const u16, self.gate.ptr, self.dyn_buf.ptr as *const f32, l.mlp_conv_base.ptr as *const f32, self.x.ptr as *mut f32, e, self.n_ff as i32, gs, 1 | (ki << 8), tot_b);
             } else {
                 self.gemm_w(s, &l.gate_proj, self.x_conv.ptr as *const f32, self.xq.ptr, self.gate.ptr as *mut f32, self.n_ff as i32, e, tot_b);
                 self.gemm_w(s, &l.up_proj, self.x_conv.ptr as *const f32, self.xq.ptr, self.up.ptr as *mut f32, self.n_ff as i32, e, tot_b);
@@ -1011,9 +1014,6 @@ impl DFlash2Drafter {
             }
         }
 
-        if n_users > 1 {
-            ops::rad_rmsnorm_batch(s, self.x.ptr as *const f32, self.output_norm.ptr as *const f32, self.hidden.ptr as *mut f32, e, tot_b, self.eps);
-        }
     }
 
     unsafe fn enqueue_head_and_selector(&self, s: HipStream, target: &InklingEngine, n_users: usize, k_len: usize) {
@@ -1034,15 +1034,17 @@ impl DFlash2Drafter {
             );
             hp as *const f32
         } else {
-            for u in 0..n_users {
-                ops::rad_copy_f32(
-                    s,
-                    (self.hidden.ptr as *const f32).add((u * k_len + 1) * self.n_embd),
-                    (self.h_pred.ptr as *mut f32).add(u * pred_per_u * self.n_embd),
-                    (pred_per_u * self.n_embd) as i32,
-                );
-            }
-            ops::rad_quantize_q8_1(s, self.h_pred.ptr as *const f32, self.xq.ptr, e, n_pred);
+            ops::rad_dflash2_rmsnorm_q8_pred_multi(
+                s,
+                self.x.ptr as *const f32,
+                self.output_norm.ptr as *const f32,
+                self.h_pred.ptr as *mut f32,
+                self.xq.ptr,
+                e,
+                n_users as i32,
+                k_len as i32,
+                self.eps,
+            );
             self.h_pred.ptr as *const f32
         };
         if target.output_is_q4() {
@@ -1305,17 +1307,34 @@ impl DFlash2Drafter {
         let anc_bytes = unsafe { std::slice::from_raw_parts(anchor_toks.as_ptr() as *const u8, n_users * 4) };
         let ctx_bytes = unsafe { std::slice::from_raw_parts(ctx_lens.as_ptr() as *const u8, n_users * 4) };
         let key = (n_users, k_len);
-        if !self.multi_draft_graphs.contains_key(&key) {
+        if !self.mask_embd_ready {
             self.init_mask_embd(target);
+            self.mask_embd_ready = true;
+        }
+        let hits = self.multi_draft_hits.entry(key).or_insert(0);
+        *hits = hits.saturating_add(1);
+        let pow2_u = n_users == 2 || n_users == 4 || n_users == 8 || n_users == 16;
+        let cap_thresh = if k_len <= 8 && (cfg!(target_os = "macos") || pow2_u) {
+            1
+        } else if k_len <= 8 {
+            2
+        } else {
+            4
+        };
+        let use_graph = self.multi_draft_graphs.contains_key(&key) || *hits >= cap_thresh;
+        if use_graph && !self.multi_draft_graphs.contains_key(&key) {
             let g = unsafe { CapturedGraph::capture(|s| self.enqueue_draft_multi(s, target, n_users, k_len)) }.map_err(he)?;
             self.multi_draft_graphs.insert(key, g);
         }
-        let g = self.multi_draft_graphs.get(&key).unwrap();
         self.d_seq_ids.copy_from(seq_bytes, Some(stream)).map_err(he)?;
         self.d_anchors.copy_from(anc_bytes, Some(stream)).map_err(he)?;
         self.d_pos.copy_from(ctx_bytes, Some(stream)).map_err(he)?;
         self.d_ctx_len.copy_from(ctx_bytes, Some(stream)).map_err(he)?;
-        g.launch_on(stream).map_err(he)?;
+        if use_graph {
+            self.multi_draft_graphs.get(&key).unwrap().launch_on(stream).map_err(he)?;
+        } else {
+            unsafe { self.enqueue_draft_multi(stream, target, n_users, k_len); }
+        }
         Ok((self.d_draft_toks.ptr as *const core::ffi::c_void, k_len))
     }
 

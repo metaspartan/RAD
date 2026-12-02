@@ -420,6 +420,7 @@ pub struct InklingEngine {
     seq_verify_graphs: std::collections::HashMap<(usize, usize), CapturedGraph>,
     multi_graphs: std::collections::HashMap<usize, CapturedGraph>,
     multi_verify_graphs: std::collections::HashMap<(usize, usize), CapturedGraph>,
+    multi_verify_hits: std::collections::HashMap<(usize, usize), u32>,
     #[cfg(target_os = "macos")]
     tree_verify_graphs: std::collections::HashMap<(usize, usize), CapturedGraph>,
     pub pos: i32,
@@ -766,6 +767,7 @@ impl InklingEngine {
             seq_verify_graphs: std::collections::HashMap::new(),
             multi_graphs: std::collections::HashMap::new(),
             multi_verify_graphs: std::collections::HashMap::new(),
+            multi_verify_hits: std::collections::HashMap::new(),
             #[cfg(target_os = "macos")]
             tree_verify_graphs: std::collections::HashMap::new(),
             pos: 0,
@@ -881,6 +883,7 @@ impl InklingEngine {
         self.seq_verify_graphs.clear();
         self.multi_graphs.clear();
         self.multi_verify_graphs.clear();
+        self.multi_verify_hits.clear();
         #[cfg(target_os = "macos")]
         self.tree_verify_graphs.clear();
     }

@@ -106,6 +106,7 @@ extern "C" {
     pub fn rad_dspark_init_multi(s: HipStream, anchors: *const f32, mask_embd: *const f32, x: *mut f32, n_embd: i32, n_users: i32, k_len: i32) -> i32;
     pub fn rad_dspark_rope_norm_qk_multi(s: HipStream, q: *mut f32, k: *mut f32, q_norm_w: *const f32, k_norm_w: *const f32, d_pos0: *const i32, n_users: i32, k_len: i32, n_head: i32, n_head_kv: i32, dh: i32, freq_base: f32) -> i32;
     pub fn rad_dspark_attn_multi(s: HipStream, q: *const f32, k_blk: *const f32, v_blk: *const f32, kc_pool: *const u16, vc_pool: *const u16, d_seq_ids: *const i32, d_ctx_lens: *const i32, out: *mut f32, n_users: i32, k_len: i32, n_head: i32, n_head_kv: i32, dh: i32, swa_window: i32, is_swa: i32, max_ctx: i32) -> i32;
+    pub fn rad_dspark_attn_multi_q8(s: HipStream, q: *const f32, k_blk: *const f32, v_blk: *const f32, kc_pool: *const u16, vc_pool: *const u16, d_seq_ids: *const i32, d_ctx_lens: *const i32, out_q8: *mut core::ffi::c_void, n_users: i32, k_len: i32, n_head: i32, n_head_kv: i32, dh: i32, swa_window: i32, is_swa: i32, max_ctx: i32) -> i32;
     pub fn rad_dspark_markov_inp_multi(s: HipStream, states: *const f32, w1_bf16: *const u16, d_draft_toks: *const i32, hidden: *const f32, ctx_m_pool: *const f32, d_seq_ids: *const i32, out: *mut f32, n_embd: i32, rank: i32, n_users: i32, k_len: i32, slot: i32) -> i32;
     pub fn rad_dspark_markov_update_multi(s: HipStream, joint: *const f32, bias: *const f32, states: *mut f32, markov_out: *mut f32, rank: i32, n_users: i32) -> i32;
     pub fn rad_dspark_add_bias_multi(s: HipStream, hidden: *const f32, delta: *const f32, bias: *const f32, out: *mut f32, n_embd: i32, n_users: i32, k_len: i32, slot: i32) -> i32;
@@ -118,6 +119,7 @@ extern "C" {
     pub fn rad_dflash2_conv(s: HipStream, hidden: *const f32, dynamic: *const f32, base_kernel: *const f32, out: *mut f32, n_embd: i32, block_size: i32, group_size: i32, side: i32, n_tokens: i32) -> i32;
     pub fn rad_dflash2_conv_q8(s: HipStream, hidden: *const f32, dynamic: *const f32, base_kernel: *const f32, out_q8: *mut core::ffi::c_void, n_embd: i32, block_size: i32, group_size: i32, side: i32, n_tokens: i32) -> i32;
     pub fn rad_dflash2_rmsnorm_q8(s: HipStream, x: *const f32, w: *const f32, y_f32: *mut f32, y_q8: *mut core::ffi::c_void, n_embd: i32, n_tokens: i32, eps: f32) -> i32;
+    pub fn rad_dflash2_rmsnorm_q8_pred_multi(s: HipStream, x: *const f32, w: *const f32, y_f32: *mut f32, y_q8: *mut core::ffi::c_void, n_embd: i32, n_users: i32, k_len: i32, eps: f32) -> i32;
     pub fn rad_dspark_attn_wmma_q8(s: HipStream, q: *const f32, k_blk: *const f32, v_blk: *const f32, kc: *const u16, vc: *const u16, d_ctx_len: *const i32, out_q8: *mut core::ffi::c_void, k_len: i32, n_head: i32, n_head_kv: i32, dh: i32, swa_window: i32, is_swa: i32, max_ctx: i32) -> i32;
     pub fn rad_dflash2_conv_add(s: HipStream, hidden: *const f32, dynamic: *const f32, base_kernel: *const f32, x_inout: *mut f32, n_embd: i32, block_size: i32, group_size: i32, side: i32, n_tokens: i32) -> i32;
     pub fn rad_dspark_swiglu_q8(s: HipStream, gate: *const f32, up: *const f32, out_q8: *mut core::ffi::c_void, k: i32, b: i32) -> i32;
@@ -172,6 +174,5 @@ extern "C" {
     pub fn rad_dflash2_qkv_bf16(s: HipStream, wq: *const u16, wk: *const u16, wv: *const u16, xq: *const core::ffi::c_void, q: *mut f32, k_out: *mut f32, v_out: *mut f32, k_dim: i32, q_dim: i32, kv_dim: i32, b: i32) -> i32;
     pub fn rad_dflash2_gu_swiglu_bf16(s: HipStream, wg: *const u16, wu: *const u16, xq: *const core::ffi::c_void, out_tag: *mut core::ffi::c_void, n_ff: i32, k_dim: i32, b: i32) -> i32;
     pub fn rad_dflash2_proj_conv_add_bf16(s: HipStream, w: *const u16, xq: *const core::ffi::c_void, dynamic: *const f32, base_kernel: *const f32, x_inout: *mut f32, n_embd: i32, k_dim: i32, group_size: i32, side: i32, b: i32) -> i32;
-    pub fn rad_dspark_attn_multi_q8(s: HipStream, q: *const f32, k_blk: *const f32, v_blk: *const f32, kc_pool: *const u16, vc_pool: *const u16, d_seq_ids: *const i32, d_ctx_lens: *const i32, out_q8: *mut core::ffi::c_void, n_users: i32, k_len: i32, n_head: i32, n_head_kv: i32, dh: i32, swa_window: i32, is_swa: i32, max_ctx: i32) -> i32;
     pub fn rad_ane_vit_mlp_f16(s: HipStream, w1: *const u16, b1: *const f32, w2: *const u16, b2: *const f32, x: *const f32, y: *mut f32, n_embd: i32, n_ff: i32, b: i32) -> i32;
 }

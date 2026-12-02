@@ -1,7 +1,7 @@
 struct Df2ConvF16Params { int n_embd; int block_size; int group_size; int side; int n_tokens; };
 struct Df2QkvTpParams { int k_dim; int q_dim; int kv_dim; int B; };
 struct Df2GuTpParams { int n_ff; int k_dim; int B; };
-struct Df2ProjConvAddTpParams { int n_embd; int k_dim; int group_size; int side; int B; };
+struct Df2ProjConvAddTpParams { int n_embd; int k_dim; int group_size; int side; int B; int block_size; };
 
 kernel void mtl_nax_dflash2_conv_f16(
     const device float* hidden [[buffer(0)]],
@@ -193,9 +193,9 @@ kernel void mtl_nax_dflash2_proj_conv_add_q4_tp_f16(
 ) {
     int n_tile = int(tgid.x);
     int n0 = n_tile * 32;
-    int m0 = int(tgid.y) * 8;
+    int m0 = int(tgid.y) * 16;
     if (n0 >= p.n_embd || m0 >= p.B) return;
-    int nt = min(8, p.B - m0);
+    int nt = min(16, p.B - m0);
     int nblk = p.k_dim >> 5;
     ulong tile_bytes = ulong(nblk) * 576ul;
     const device uchar* tbase = W + ulong(n_tile) * tile_bytes;
@@ -252,8 +252,10 @@ kernel void mtl_nax_dflash2_proj_conv_add_q4_tp_f16(
         float b0 = base_s[row];
         float b1 = base_s[p.n_embd + row];
         float prev = 0.0f;
+        int bs = (p.block_size > 0) ? p.block_size : 8;
         for (int m = 0; m < nt; ++m) {
             int gm = m0 + m;
+            if ((gm % bs) == 0) prev = 0.0f;
             int idx = m * 32 + int(lane);
             float cur = (sm_p[0][idx] + sm_p[1][idx]) + (sm_p[2][idx] + sm_p[3][idx]);
             const device float* dyn_t = dynamic + ulong(gm) * ulong(4 * n_groups) + ulong(p.side * 2 * n_groups);
@@ -369,9 +371,9 @@ kernel void mtl_nax_dflash2_proj_conv_add_f16(
     ushort sg [[simdgroup_index_in_threadgroup]]
 ) {
     int n0 = int(tgid.x) * 32;
-    int m0 = int(tgid.y) * 8;
+    int m0 = int(tgid.y) * 16;
     if (n0 >= p.n_embd || m0 >= p.B) return;
-    int nt = min(8, p.B - m0);
+    int nt = min(16, p.B - m0);
 
     tensor<device half, dextents<int, 2>, tensor_inline> tA(Xh, dextents<int, 2>(p.k_dim, p.B + 64));
     tensor<device half, dextents<int, 2>, tensor_inline> tB(W, dextents<int, 2>(p.k_dim, p.n_embd));
@@ -398,8 +400,10 @@ kernel void mtl_nax_dflash2_proj_conv_add_f16(
         float b0 = base_s[row];
         float b1 = base_s[p.n_embd + row];
         float prev = 0.0f;
+        int bs = (p.block_size > 0) ? p.block_size : 8;
         for (int m = 0; m < nt; ++m) {
             int gm = m0 + m;
+            if ((gm % bs) == 0) prev = 0.0f;
             int idx = m * 32 + int(lane);
             float cur = (sm_p[0][idx] + sm_p[1][idx]) + (sm_p[2][idx] + sm_p[3][idx]);
             const device float* dyn_t = dynamic + ulong(gm) * ulong(4 * n_groups) + ulong(p.side * 2 * n_groups);

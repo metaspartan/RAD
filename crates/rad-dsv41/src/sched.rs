@@ -1,11 +1,12 @@
-use crate::engine::Dsv41Engine;
+use crate::engine::{Dsv41Engine, MAX_BATCH};
+use crate::mtp::ngram_draft_cfg;
 use crate::server::{RadMetrics, ServeEvent, ServeJob};
 use crate::vision;
 use rad_cuda::comm::Tp2Comm;
 use std::collections::VecDeque;
 use std::sync::atomic::Ordering;
 use std::sync::Arc;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 use tokenizers::DecodeStream;
 use tokenizers::Tokenizer;
 use tokio::sync::mpsc;
@@ -214,6 +215,93 @@ fn finish_req(
     });
 }
 
+fn pick_slot_for_job(
+    pj: &PreparedJob,
+    busy: &[bool],
+    slot_caches: &[SlotCache],
+    solo_start: bool,
+) -> Option<usize> {
+    let mut best_slot = None;
+    let mut best_lcp = 0usize;
+    let mut best_lru = u64::MAX;
+    for (s, &is_busy) in busy.iter().enumerate() {
+        if is_busy {
+            continue;
+        }
+        let lcp = compute_lcp(&slot_caches[s].seq, &slot_caches[s].img_sigs, &pj.p_ids, &pj.img_sigs);
+        if best_slot.is_none()
+            || lcp > best_lcp
+            || (lcp == best_lcp && ((solo_start && lcp == 0 && s == 0) || (lcp == 0 && slot_caches[s].last_used < best_lru)))
+        {
+            best_slot = Some(s);
+            best_lcp = lcp;
+            best_lru = slot_caches[s].last_used;
+        }
+    }
+    best_slot
+}
+
+fn build_active_req<'a>(
+    pj: PreparedJob,
+    slot: usize,
+    base: usize,
+    ctx_limit: usize,
+    new_pos: usize,
+    lcp: usize,
+    first_tok: i32,
+    exclusive: bool,
+    mtp_synced: bool,
+    eos: i32,
+    think_close_id: Option<i32>,
+    tok: &'a Tokenizer,
+    metrics: &RadMetrics,
+) -> (ActiveReq<'a>, Option<&'static str>) {
+    let prompt_n = pj.p_ids.len();
+    let mut dec_stream = tok.decode_stream(true);
+    let mut gen_ids = Vec::new();
+    let mut closed_think = !pj.job.enable_thinking;
+    let mut cycle_start = 0usize;
+    let mut done_reason: Option<&'static str> = None;
+    if first_tok == eos || pj.job.max_tokens == 0 || pj.job.tx.is_closed() {
+        done_reason = Some("stop");
+    } else {
+        if think_close_id == Some(first_tok) && !closed_think {
+            closed_think = true;
+            cycle_start = 1;
+        }
+        gen_ids.push(first_tok as u32);
+        metrics.generated_tokens.fetch_add(1, Ordering::Relaxed);
+        if let Ok(Some(delta)) = dec_stream.step(first_tok as u32) {
+            if !delta.is_empty() && pj.job.tx.send(ServeEvent::Token(delta)).is_err() {
+                done_reason = Some("stop");
+            }
+        }
+        if done_reason.is_none() && (gen_ids.len() >= pj.job.max_tokens || new_pos + 1 >= ctx_limit) {
+            done_reason = Some("length");
+        }
+    }
+    let req = ActiveReq {
+        slot,
+        base,
+        ctx_limit,
+        pos: new_pos,
+        mtp_synced,
+        exclusive,
+        job: pj.job,
+        prompt_n,
+        cached_n: lcp,
+        history: pj.p_ids,
+        img_sigs: pj.img_sigs,
+        gen_ids,
+        next_tok: first_tok,
+        dec_stream,
+        closed_think,
+        cycle_start,
+        t_dec: Instant::now(),
+    };
+    (req, done_reason)
+}
+
 pub fn run_scheduler_loop(
     mut eng: Dsv41Engine,
     mut comm: Tp2Comm,
@@ -237,6 +325,8 @@ pub fn run_scheduler_loop(
     } else {
         (eng.max_ctx / slot_ctx).clamp(1, 8)
     };
+    let env_multi_k: Option<usize> = std::env::var("RAD_MULTI_MTP_K").ok().and_then(|s| s.parse().ok());
+    let disable_multi_mtp = std::env::var("RAD_NO_MULTI_MTP").map(|v| v == "1").unwrap_or(false);
     let mut slot_caches: Vec<SlotCache> = (0..max_slots).map(|_| SlotCache::new()).collect();
     let mut pending: VecDeque<PreparedJob> = VecDeque::new();
     let mut active: Vec<ActiveReq<'_>> = Vec::new();
@@ -251,6 +341,9 @@ pub fn run_scheduler_loop(
             if let Some(pj) = prepare_job(job, &tok, &eng, &metrics) {
                 pending.push_back(pj);
             }
+            if max_slots > 1 {
+                std::thread::sleep(Duration::from_millis(1));
+            }
         }
         while let Ok(job) = job_rx.try_recv() {
             metrics.requests_queued.fetch_sub(1, Ordering::Relaxed);
@@ -258,6 +351,7 @@ pub fn run_scheduler_loop(
                 pending.push_back(pj);
             }
         }
+
         while !pending.is_empty() {
             if active.iter().any(|r| r.exclusive && r.pos + 64 >= slot_ctx) {
                 break;
@@ -277,9 +371,121 @@ pub fn run_scheduler_loop(
                     busy[s] = true;
                 }
             }
-            if !busy.iter().any(|&b| !b) {
+            let free_slots = busy.iter().filter(|&&b| !b).count();
+            if free_slots == 0 {
                 break;
             }
+
+            if !need_exclusive && pending.len() >= 2 && free_slots >= 2 && eng.engram_layers.is_empty() {
+                let mut batch: Vec<(PreparedJob, usize, usize, usize)> = Vec::new();
+                let mut total_toks = 0usize;
+                let max_pack_toks = 2048usize.min(MAX_BATCH);
+                while let Some(front) = pending.front() {
+                    if batch.len() >= free_slots
+                        || !front.vis_spans.is_empty()
+                        || front.p_ids.len() + 64 >= slot_ctx
+                    {
+                        break;
+                    }
+                    let Some(chosen) = pick_slot_for_job(front, &busy, &slot_caches, false) else {
+                        break;
+                    };
+                    let raw_lcp = compute_lcp(&slot_caches[chosen].seq, &slot_caches[chosen].img_sigs, &front.p_ids, &front.img_sigs);
+                    let lcp = raw_lcp.min(slot_ctx.saturating_sub(2));
+                    let rem = front.p_ids.len().saturating_sub(lcp).max(1);
+                    if !batch.is_empty() && total_toks + rem > max_pack_toks {
+                        break;
+                    }
+                    busy[chosen] = true;
+                    let pj = pending.pop_front().unwrap();
+                    if pj.job.tx.is_closed() {
+                        busy[chosen] = false;
+                        continue;
+                    }
+                    total_toks += rem;
+                    batch.push((pj, chosen, chosen * slot_ctx, lcp));
+                }
+                if batch.len() >= 2 {
+                    let n_b = batch.len();
+                    let mut flat_toks = Vec::with_capacity(total_toks);
+                    let mut flat_bases = Vec::with_capacity(total_toks);
+                    let mut flat_pos = Vec::with_capacity(total_toks);
+                    let mut last_idx = Vec::with_capacity(n_b);
+                    for (pj, _, base, lcp) in &batch {
+                        let prompt_n = pj.p_ids.len();
+                        metrics.requests_active.fetch_add(1, Ordering::Relaxed);
+                        metrics.prompt_tokens.fetch_add(prompt_n as u64, Ordering::Relaxed);
+                        metrics.prefix_cache_queries.fetch_add(1, Ordering::Relaxed);
+                        if *lcp > 0 {
+                            metrics.prefix_cache_hits.fetch_add(1, Ordering::Relaxed);
+                            metrics.cached_prompt_tokens.fetch_add(*lcp as u64, Ordering::Relaxed);
+                        }
+                        for (k, &tid) in pj.p_ids[*lcp..].iter().enumerate() {
+                            flat_toks.push(tid);
+                            flat_bases.push(*base as i32);
+                            flat_pos.push((*lcp + k) as i32);
+                        }
+                        last_idx.push((flat_toks.len() - 1) as i32);
+                    }
+                    let t_pre = Instant::now();
+                    let pre_res = if flat_toks.len() == n_b {
+                        eng.step_multi_synced(&flat_toks, &flat_bases, &flat_pos, slot_ctx, &mut comm)
+                    } else {
+                        eng.prefill_multi_synced(&flat_toks, &flat_bases, &flat_pos, &last_idx, slot_ctx, &mut comm)
+                    };
+                    let pre_us = t_pre.elapsed().as_micros() as u64;
+                    match pre_res {
+                        Ok(first_toks) => {
+                            let has_mtp = eng.mtp.is_some();
+                            for (u, (pj, chosen, base, lcp)) in batch.into_iter().enumerate() {
+                                metrics.ttft_us_sum.fetch_add(pre_us, Ordering::Relaxed);
+                                metrics.ttft_count.fetch_add(1, Ordering::Relaxed);
+                                let new_pos = pj.p_ids.len();
+                                metrics.kv_pos.store(new_pos as u64, Ordering::Relaxed);
+                                let (req, done_reason) = build_active_req(
+                                    pj,
+                                    chosen,
+                                    base,
+                                    slot_ctx,
+                                    new_pos,
+                                    lcp,
+                                    first_toks[u],
+                                    false,
+                                    has_mtp,
+                                    eos,
+                                    think_close_id,
+                                    &tok,
+                                    &metrics,
+                                );
+                                if let Some(reason) = done_reason {
+                                    finish_req(req, reason, &mut slot_caches, slot_ctx, &mut tick, &metrics);
+                                } else {
+                                    for r in &mut active {
+                                        if r.exclusive && r.pos + 64 < slot_ctx {
+                                            r.exclusive = false;
+                                            r.ctx_limit = slot_ctx;
+                                        }
+                                    }
+                                    active.push(req);
+                                }
+                            }
+                        }
+                        Err(e) => {
+                            let msg = format!("{e}");
+                            for (pj, chosen, _, _) in batch {
+                                slot_caches[chosen].seq.clear();
+                                slot_caches[chosen].img_sigs.clear();
+                                metrics.requests_active.fetch_sub(1, Ordering::Relaxed);
+                                let _ = pj.job.tx.send(ServeEvent::Error(msg.clone()));
+                            }
+                        }
+                    }
+                    continue;
+                } else if let Some((pj, _, _, _)) = batch.pop() {
+                    pending.push_front(pj);
+                }
+            }
+
             let pj = pending.pop_front().unwrap();
             if pj.job.tx.is_closed() {
                 continue;
@@ -288,24 +494,7 @@ pub fn run_scheduler_loop(
             let chosen_slot = if need_exclusive {
                 0usize
             } else {
-                let mut best_slot = None;
-                let mut best_lcp = 0usize;
-                let mut best_lru = u64::MAX;
-                for s in 0..max_slots {
-                    if busy[s] {
-                        continue;
-                    }
-                    let lcp = compute_lcp(&slot_caches[s].seq, &slot_caches[s].img_sigs, &pj.p_ids, &pj.img_sigs);
-                    if best_slot.is_none()
-                        || lcp > best_lcp
-                        || (lcp == best_lcp && ((solo_start && lcp == 0 && s == 0) || (lcp == 0 && slot_caches[s].last_used < best_lru)))
-                    {
-                        best_slot = Some(s);
-                        best_lcp = lcp;
-                        best_lru = slot_caches[s].last_used;
-                    }
-                }
-                best_slot.unwrap_or(0)
+                pick_slot_for_job(&pj, &busy, &slot_caches, solo_start).unwrap_or(0)
             };
             let exclusive = need_exclusive || (solo_start && chosen_slot == 0);
             let ctx_limit = if exclusive { eng.max_ctx } else { slot_ctx };
@@ -329,7 +518,7 @@ pub fn run_scheduler_loop(
             let _ = eng.set_pos_synced(lcp, 0, &mut comm);
             let need_vis = pj.vis_spans.iter().any(|&(s, _, l)| s + l > lcp);
             if need_vis {
-                if let Err(e) = send_vision_spans(&mut eng, &mut comm, pj.vis_spans, &pj.vis_bytes) {
+                if let Err(e) = send_vision_spans(&mut eng, &mut comm, pj.vis_spans.clone(), &pj.vis_bytes) {
                     slot_caches[chosen_slot].seq.clear();
                     slot_caches[chosen_slot].img_sigs.clear();
                     metrics.requests_active.fetch_sub(1, Ordering::Relaxed);
@@ -356,49 +545,21 @@ pub fn run_scheduler_loop(
             metrics.ttft_count.fetch_add(1, Ordering::Relaxed);
             let new_pos = eng.pos;
             metrics.kv_pos.store(new_pos as u64, Ordering::Relaxed);
-
-            let mut dec_stream = tok.decode_stream(true);
-            let mut gen_ids = Vec::new();
-            let mut closed_think = !pj.job.enable_thinking;
-            let mut cycle_start = 0usize;
-            let mut done_reason: Option<&'static str> = None;
-            if first_tok == eos || pj.job.max_tokens == 0 || pj.job.tx.is_closed() {
-                done_reason = Some("stop");
-            } else {
-                if think_close_id == Some(first_tok) && !closed_think {
-                    closed_think = true;
-                    cycle_start = 1;
-                }
-                gen_ids.push(first_tok as u32);
-                metrics.generated_tokens.fetch_add(1, Ordering::Relaxed);
-                if let Ok(Some(delta)) = dec_stream.step(first_tok as u32) {
-                    if !delta.is_empty() && pj.job.tx.send(ServeEvent::Token(delta)).is_err() {
-                        done_reason = Some("stop");
-                    }
-                }
-                if done_reason.is_none() && (gen_ids.len() >= pj.job.max_tokens || new_pos + 1 >= ctx_limit) {
-                    done_reason = Some("length");
-                }
-            }
-            let req = ActiveReq {
-                slot: chosen_slot,
+            let (req, done_reason) = build_active_req(
+                pj,
+                chosen_slot,
                 base,
                 ctx_limit,
-                pos: new_pos,
-                mtp_synced: chosen_slot == 0 && exclusive,
+                new_pos,
+                lcp,
+                first_tok,
                 exclusive,
-                job: pj.job,
-                prompt_n,
-                cached_n: lcp,
-                history: pj.p_ids,
-                img_sigs: pj.img_sigs,
-                gen_ids,
-                next_tok: first_tok,
-                dec_stream,
-                closed_think,
-                cycle_start,
-                t_dec: Instant::now(),
-            };
+                eng.mtp.is_some(),
+                eos,
+                think_close_id,
+                &tok,
+                &metrics,
+            );
             if let Some(reason) = done_reason {
                 finish_req(req, reason, &mut slot_caches, slot_ctx, &mut tick, &metrics);
             } else {
@@ -408,7 +569,6 @@ pub fn run_scheduler_loop(
                             r.exclusive = false;
                             r.ctx_limit = slot_ctx;
                         }
-                        r.mtp_synced = false;
                     }
                 }
                 active.push(req);
@@ -513,20 +673,185 @@ pub fn run_scheduler_loop(
         }
 
         let m = active.len();
-        let mut step_toks = Vec::with_capacity(m);
-        let mut step_bases = Vec::with_capacity(m);
-        let mut step_pos = Vec::with_capacity(m);
-        for r in &mut active {
-            r.mtp_synced = false;
-            step_toks.push(r.next_tok);
-            step_bases.push(r.base as i32);
-            step_pos.push(r.pos as i32);
-        }
         let step_ctx = if m == 1 && active[0].exclusive {
             active[0].ctx_limit
         } else {
             slot_ctx
         };
+        let can_multi_mtp = !disable_multi_mtp
+            && eng.mtp.is_some()
+            && eng.engram_layers.is_empty()
+            && active.iter().all(|r| r.mtp_synced && r.pos + 8 < r.ctx_limit);
+        if can_multi_mtp {
+            let blk = eng.cfg.text_config.dspark_block_size.max(2).min(8);
+            let default_k = if m <= 2 {
+                blk + 1
+            } else if m <= 4 {
+                (blk + 1).min(5)
+            } else {
+                (blk + 1).min(4)
+            };
+            let k_ver = env_multi_k.unwrap_or(default_k).clamp(2, blk + 1);
+            let anchors: Vec<i32> = active.iter().map(|r| r.next_tok).collect();
+            let bases: Vec<i32> = active.iter().map(|r| r.base as i32).collect();
+            let poss: Vec<i32> = active.iter().map(|r| r.pos as i32).collect();
+            let draft_res = eng.draft_dspark_multi_synced(&anchors, &bases, &poss, step_ctx, k_ver - 1, &mut comm);
+            let mut drafts = match draft_res {
+                Ok(d) => d,
+                Err(e) => {
+                    let msg = format!("{e}");
+                    for req in active.drain(..) {
+                        let _ = req.job.tx.send(ServeEvent::Error(msg.clone()));
+                        metrics.requests_active.fetch_sub(1, Ordering::Relaxed);
+                    }
+                    continue;
+                }
+            };
+            for (u, r) in active.iter().enumerate() {
+                if let Some(ng) = ngram_draft_cfg(&r.history, r.next_tok, k_ver, false) {
+                    if ng.len() >= k_ver {
+                        drafts[u] = ng[..k_ver].to_vec();
+                        continue;
+                    }
+                }
+                drafts[u].truncate(k_ver);
+            }
+            let mut ver_toks = Vec::with_capacity(m * k_ver);
+            let mut ver_bases = Vec::with_capacity(m * k_ver);
+            let mut ver_pos = Vec::with_capacity(m * k_ver);
+            for u in 0..m {
+                for j in 0..k_ver {
+                    ver_toks.push(drafts[u][j]);
+                    ver_bases.push(bases[u]);
+                    ver_pos.push(poss[u] + j as i32);
+                }
+            }
+            let preds = match eng.step_multi_synced(&ver_toks, &ver_bases, &ver_pos, step_ctx, &mut comm) {
+                Ok(p) => p,
+                Err(e) => {
+                    let msg = format!("{e}");
+                    for req in active.drain(..) {
+                        let _ = req.job.tx.send(ServeEvent::Error(msg.clone()));
+                        metrics.requests_active.fetch_sub(1, Ordering::Relaxed);
+                    }
+                    continue;
+                }
+            };
+            let mut max_pos = 0usize;
+            let mut done_list: Vec<(usize, &'static str)> = Vec::new();
+            let mut tot_drafted = 0u64;
+            let mut tot_accepted = 0u64;
+            for (u, r) in active.iter_mut().enumerate() {
+                let rem_emit = r.job.max_tokens.saturating_sub(r.gen_ids.len()).max(1);
+                let acc_lim = k_ver.min(rem_emit);
+                let mut n_acc = 1usize;
+                for j in 0..(acc_lim - 1) {
+                    let p = preds[u * k_ver + j];
+                    if p == eos {
+                        break;
+                    }
+                    if p == drafts[u][j + 1] {
+                        n_acc += 1;
+                    } else {
+                        break;
+                    }
+                }
+                let last_pred = preds[u * k_ver + n_acc - 1];
+                tot_drafted += (k_ver - 1) as u64;
+                tot_accepted += (n_acc - 1) as u64;
+                for j in 0..n_acc {
+                    r.history.push(drafts[u][j]);
+                }
+                r.pos += n_acc;
+                if r.pos > max_pos {
+                    max_pos = r.pos;
+                }
+                let mut done_reason: Option<&'static str> = None;
+                for &a in &drafts[u][1..n_acc] {
+                    if a == eos || r.gen_ids.len() >= r.job.max_tokens || r.job.tx.is_closed() {
+                        done_reason = Some(if a == eos || r.job.tx.is_closed() { "stop" } else { "length" });
+                        break;
+                    }
+                    if think_close_id == Some(a) && !r.closed_think {
+                        r.closed_think = true;
+                        r.cycle_start = r.gen_ids.len() + 1;
+                    }
+                    r.gen_ids.push(a as u32);
+                    metrics.generated_tokens.fetch_add(1, Ordering::Relaxed);
+                    if let Ok(Some(delta)) = r.dec_stream.step(a as u32) {
+                        if !delta.is_empty() && r.job.tx.send(ServeEvent::Token(delta)).is_err() {
+                            done_reason = Some("stop");
+                            break;
+                        }
+                    }
+                }
+                if done_reason.is_none() {
+                    if rad_http::detect_degenerate_cycle(&r.gen_ids[r.cycle_start..]) {
+                        if !r.closed_think {
+                            if let Some(tc_id) = think_close_id {
+                                r.closed_think = true;
+                                r.cycle_start = r.gen_ids.len() + 1;
+                                r.gen_ids.push(tc_id as u32);
+                                metrics.generated_tokens.fetch_add(1, Ordering::Relaxed);
+                                if let Ok(Some(delta)) = r.dec_stream.step(tc_id as u32) {
+                                    if !delta.is_empty() {
+                                        let _ = r.job.tx.send(ServeEvent::Token(delta));
+                                    }
+                                }
+                                r.next_tok = tc_id;
+                            } else {
+                                done_reason = Some("stop");
+                            }
+                        } else {
+                            done_reason = Some("stop");
+                        }
+                    } else if last_pred == eos || r.job.tx.is_closed() {
+                        done_reason = Some("stop");
+                    } else if r.gen_ids.len() >= r.job.max_tokens || r.pos + 1 >= r.ctx_limit {
+                        done_reason = Some("length");
+                    } else {
+                        if think_close_id == Some(last_pred) && !r.closed_think {
+                            r.closed_think = true;
+                            r.cycle_start = r.gen_ids.len() + 1;
+                        }
+                        r.gen_ids.push(last_pred as u32);
+                        metrics.generated_tokens.fetch_add(1, Ordering::Relaxed);
+                        if let Ok(Some(delta)) = r.dec_stream.step(last_pred as u32) {
+                            if !delta.is_empty() && r.job.tx.send(ServeEvent::Token(delta)).is_err() {
+                                done_reason = Some("stop");
+                            }
+                        }
+                        r.next_tok = last_pred;
+                        if done_reason.is_none() && r.gen_ids.len() >= r.job.max_tokens {
+                            done_reason = Some("length");
+                        }
+                    }
+                }
+                if let Some(reason) = done_reason {
+                    done_list.push((u, reason));
+                }
+            }
+            metrics.spec_drafted.fetch_add(tot_drafted, Ordering::Relaxed);
+            metrics.spec_accepted.fetch_add(tot_accepted, Ordering::Relaxed);
+            metrics.spec_rounds.fetch_add(1, Ordering::Relaxed);
+            metrics.kv_pos.store(max_pos as u64, Ordering::Relaxed);
+            for &(idx, reason) in done_list.iter().rev() {
+                let req = active.remove(idx);
+                finish_req(req, reason, &mut slot_caches, slot_ctx, &mut tick, &metrics);
+            }
+            continue;
+        }
+
+        let mut step_toks = Vec::with_capacity(m);
+        let mut step_bases = Vec::with_capacity(m);
+        let mut step_pos = Vec::with_capacity(m);
+        let has_mtp = eng.mtp.is_some();
+        for r in &mut active {
+            r.mtp_synced = has_mtp && r.mtp_synced;
+            step_toks.push(r.next_tok);
+            step_bases.push(r.base as i32);
+            step_pos.push(r.pos as i32);
+        }
         let preds = match eng.step_multi_synced(&step_toks, &step_bases, &step_pos, step_ctx, &mut comm) {
             Ok(p) => p,
             Err(e) => {
