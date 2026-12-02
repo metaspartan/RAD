@@ -95,6 +95,42 @@ jobs:
           LD_LIBRARY_PATH="$PWD/kernels/cuda:/usr/local/cuda/lib64" ldd target/release/rad
           LD_LIBRARY_PATH="$PWD/kernels/cuda:/usr/local/cuda/lib64" ./target/release/rad --help
 
+  cuda-arm64-build:
+    runs-on: ubuntu-24.04-arm
+    container:
+      image: nvidia/cuda:12.8.1-devel-ubuntu24.04
+    env:
+      CUDA_PATH: /usr/local/cuda
+      RAD_CUDA_ARCH: 87,90,100,120,121
+      RAD_BACKEND: cuda
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install Rust toolchain
+        run: |
+          apt-get -o Acquire::Retries=5 -o Acquire::http::Timeout=30 update
+          apt-get -o Acquire::Retries=5 -o Acquire::http::Timeout=30 install -y --no-install-recommends curl ca-certificates pkg-config libssl-dev
+          curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --default-toolchain stable
+          echo "$HOME/.cargo/bin" >> $GITHUB_PATH
+      - uses: Swatinem/rust-cache@v2
+      - name: Build ARM64 CUDA kernels
+        run: |
+          uname -m
+          nvcc --version
+          RAD_CUDA_ARCH=87,90,100,120,121 bash kernels/cuda/build_rad_ops.sh
+      - name: Build RAD ARM64 CUDA release binary
+        run: cargo build --release --bin rad
+      - name: Smoke test ARM64 CUDA CLI help and linkage
+        run: |
+          LD_LIBRARY_PATH="$PWD/kernels/cuda:/usr/local/cuda/lib64:/usr/local/cuda/targets/sbsa-linux/lib" ldd target/release/rad
+          LD_LIBRARY_PATH="$PWD/kernels/cuda:/usr/local/cuda/lib64:/usr/local/cuda/targets/sbsa-linux/lib" ./target/release/rad --help
+      - name: Verify ARM64 universal binary build
+        env:
+          RAD_BACKEND: universal
+        run: |
+          cargo build --release --bin rad
+          ldd target/release/rad
+          ./target/release/rad --help
+
   macos-metal-build:
     runs-on: macos-26
     steps:

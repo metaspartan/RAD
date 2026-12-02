@@ -1474,7 +1474,7 @@ impl InklingEngine {
         b: usize,
         stream: HipStream,
     ) -> Result<(Vec<i32>, Vec<i32>, Vec<i32>)> {
-        assert!(b >= 2 && b <= 16);
+        assert!(b >= 2 && b <= 32);
         let pos0 = self.seq_pos[seq];
         let key = (seq, b);
         if !self.tree_verify_graphs.contains_key(&key) {
@@ -1537,8 +1537,12 @@ impl InklingEngine {
         }
         let needs_compact = path.iter().enumerate().any(|(d, &n)| n as usize != d);
         if needs_compact {
-            let pbytes = unsafe { std::slice::from_raw_parts(path.as_ptr() as *const u8, n_acc * 4) };
-            self.bsc.d_tree_path.copy_from(pbytes, Some(stream)).map_err(he)?;
+            if unsafe { ops::rad_mtl_stream_idle(stream) != 0 } {
+                unsafe { std::ptr::copy_nonoverlapping(path.as_ptr(), self.bsc.d_tree_path.ptr as *mut i32, n_acc); }
+            } else {
+                let pbytes = unsafe { std::slice::from_raw_parts(path.as_ptr() as *const u8, n_acc * 4) };
+                self.bsc.d_tree_path.copy_from(pbytes, Some(stream)).map_err(he)?;
+            }
             for sl in &self.slots {
                 let seq_kv_off = seq * self.cfg.n_head_kv * sl.max_ctx * self.cfg.dh;
                 let seq_sc_off = seq * self.cfg.n_head_kv * sl.max_ctx;

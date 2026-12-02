@@ -27,6 +27,16 @@ void rad_mtl_dispatch(
     const void* params,
     size_t params_size
 );
+void rad_mtl_dispatch_cache(
+    hipStream_t stream,
+    const char* kernel_name,
+    uint32_t gx, uint32_t gy, uint32_t gz,
+    uint32_t tx, uint32_t ty, uint32_t tz,
+    const void* const* bufs,
+    int n_bufs,
+    const void* params,
+    size_t params_size
+);
 void rad_mtl_dispatch_tgmem(
     hipStream_t stream,
     const char* kernel_name,

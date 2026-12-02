@@ -115,7 +115,7 @@ static bool get_cached_q4_i8(hipStream_t s, const uint8_t* w, int n, int k, void
         if (hipMalloc(&wi8, wi8_bytes) == 0 && hipMalloc(&sw, sw_bytes) == 0) {
             GemmParams qp{n, k, 1, 1.0f};
             const void* qwbufs[3] = {w, wi8, sw};
-            rad_mtl_dispatch(s, "mtl_nax_q4_0_tp_dequant_i8", cdiv(n, 32), 1, 1, 128, 1, 1, qwbufs, 3, &qp, sizeof(qp));
+            rad_mtl_dispatch_cache(s, "mtl_nax_q4_0_tp_dequant_i8", cdiv(n, 32), 1, 1, 128, 1, 1, qwbufs, 3, &qp, sizeof(qp));
             g_q4_to_i8_cache.emplace(w, Q4I8Entry{wi8, sw, wi8_bytes + sw_bytes});
             g_q4_to_i8_bytes += wi8_bytes + sw_bytes;
             out_wi8 = wi8;
@@ -1832,12 +1832,13 @@ int rad_shortconv_res_tree(hipStream_t s, const float* raw, const float* conv_w,
 }
 
 int rad_moe_dn_conv_res_q4_tree(hipStream_t s, const uint8_t* w, const void* act_q, const int* exp_counts, const int* exp_offsets, const int* tok_sorted, const int* slot_sorted, const float* wt_sorted, float* moe_raw, const float* conv_w, const float* hist, float* snap, const float* add_src, float* block_dst, float* out, const int* tree_parent, int n_embd, int n_ff, int n_used, int b) {
-    if (b >= 1 && b <= 16 && n_used <= 8 && n_embd <= 4096 && (n_embd & 3) == 0) {
+    if (b >= 1 && b <= 32 && n_used <= 8 && n_embd <= 4096 && (n_embd & 3) == 0) {
         uint32_t ny = (uint32_t)((b * n_used < 128) ? (b * n_used) : 128);
         bool use_nax = (rad_mtl_has_nax() && (n_ff & 31) == 0);
         bool is_nvfp4 = (use_nax && g_tp_nvfp4.count(w) > 0);
         bool is_tp = (use_nax && g_tp_q4.count(w) > 0) || is_nvfp4;
         bool use_nax_f16 = (use_nax && is_tp && b >= 2 && g_moe_act_f16_tag == act_q && g_moe_act_f16 != nullptr);
+        if (b > 16 && !(use_nax_f16 && !is_nvfp4)) goto fallback_tree;
         g_moe_act_f16_tag = nullptr;
         uint32_t nz = use_nax ? cdiv(b, 16) : cdiv(b, 8);
         const char* kname;
@@ -1847,16 +1848,18 @@ int rad_moe_dn_conv_res_q4_tree(hipStream_t s, const uint8_t* w, const void* act
         else kname = "mtl_moe_dn_grouped";
         const void* act_src = use_nax_f16 ? g_moe_act_f16 : act_q;
         uint32_t tgs = (use_nax_f16 && !is_nvfp4) ? 128 : (use_nax ? 64 : 128);
-        size_t need = (size_t)b * (size_t)n_used * (size_t)n_embd * 4u;
+        bool f16_slots = (use_nax_f16 && !is_nvfp4);
+        size_t need = (size_t)b * (size_t)n_used * (size_t)n_embd * (f16_slots ? 2u : 4u);
         float* slots = get_moe_slots(need);
         const void* bufs[8] = {w, act_src, exp_counts, exp_offsets, tok_sorted, slot_sorted, wt_sorted, slots};
-        MoeDnParams p{n_embd, n_ff, n_used, b, 0, 0, 0, 1};
+        MoeDnParams p{n_embd, n_ff, n_used, b, 0, 0, 0, f16_slots ? 2 : 1};
         rad_mtl_dispatch(s, kname, cdiv(n_embd, 32), ny, nz, tgs, 1, 1, bufs, 8, &p, sizeof(p));
         const void* cbufs[8] = {slots, conv_w, hist, snap, add_src, block_dst, out, tree_parent};
         MoeSlotConvTreeParams cp{n_embd, n_used, b, snap != nullptr ? 1 : 0, block_dst != nullptr ? 1 : 0};
-        rad_mtl_dispatch(s, "mtl_moe_slot_reduce_conv_res_tree", cdiv(n_embd, 32), 1, 1, 64, 1, 1, cbufs, 8, &cp, sizeof(cp));
+        rad_mtl_dispatch(s, f16_slots ? "mtl_moe_slot_reduce_conv_res_tree_f16" : "mtl_moe_slot_reduce_conv_res_tree", cdiv(n_embd, 32), 1, 1, 64, 1, 1, cbufs, 8, &cp, sizeof(cp));
         return 0;
     }
+fallback_tree:
     rad_moe_dn_q4_0_sudot4(s, w, act_q, exp_counts, exp_offsets, tok_sorted, slot_sorted, wt_sorted, moe_raw, n_embd, n_ff, n_used, b);
     return rad_shortconv_res_tree(s, moe_raw, conv_w, hist, snap, add_src, block_dst, out, tree_parent, n_embd, b);
 }
@@ -1893,9 +1896,9 @@ int rad_wo_conv_res_q8_tree(hipStream_t s, const uint8_t* w, const void* xq, flo
 int rad_kv_conv_qkvr_store_tree(hipStream_t s, float* q, const float* k_raw, const float* v_raw, float* r, const float* k_conv_w, const float* v_conv_w, const float* k_dyn, const float* v_dyn, const float* k_hist, const float* v_hist, float* k_snap, float* v_snap, const float* q_clip, const float* rel_clip, void* kc, void* vc, uint16_t* ks, uint16_t* vs, const int* d_pos0, const int* tree_parent, const int* tree_depth, int b, int is_swa, int is_q8kv, int n_head, int n_head_kv, int dh, int d_rel, int max_ctx, float qk_thresh, float rel_thresh, float log_floor, float log_alpha) {
     KvConvStoreParams p{b, 1, b, is_swa, n_head, n_head_kv, dh, d_rel, max_ctx, k_dyn != nullptr, k_snap != nullptr, is_q8kv, 0, qk_thresh, rel_thresh, log_floor, log_alpha};
     uint32_t grid = (uint32_t)((n_head + n_head_kv) * b);
-    if (rad_mtl_has_nax() && dh == 128 && n_head == 3 * n_head_kv && d_rel == 16 && b >= 2 && b <= 16) {
-        size_t need = ((size_t)n_head_kv * 64u + 16u) * 128u * 2u;
-        void* qh = grow_buf_min(g_attn_q_h16, g_attn_q_h16_cap, need, (16u * 64u + 16u) * 128u * 2u);
+    if (rad_mtl_has_nax() && dh == 128 && n_head == 3 * n_head_kv && d_rel == 16 && b >= 2 && b <= 32) {
+        size_t need = ((size_t)n_head_kv * 96u + 16u) * 128u * 2u;
+        void* qh = grow_buf_min(g_attn_q_h16, g_attn_q_h16_cap, need, (16u * 96u + 16u) * 128u * 2u);
         g_attn_q_h16_tag = q;
         const void* bufs[22] = {q, k_raw, v_raw, r, k_conv_w, v_conv_w, k_dyn, v_dyn, k_hist, v_hist, k_snap, v_snap, q_clip, rel_clip, kc, vc, ks, vs, d_pos0, tree_parent, tree_depth, qh};
         rad_mtl_dispatch(s, "mtl_nax_kv_conv_qkvr_store_tree_h16", grid, 1, 1, 32, 1, 1, bufs, 22, &p, sizeof(p));
@@ -1924,7 +1927,7 @@ int rad_attn_tree(hipStream_t s, const float* q, const float* r, const float* si
         rad_mtl_dispatch(s, "mtl_nax_attn_tree_direct_h16_16x64", (uint32_t)n_head, 1, 1, 64, 1, 1, dbufs, 13, &nsp, sizeof(nsp));
         return 0;
     }
-    if (dh == 128 && b >= 2 && b <= 16) {
+    if (dh == 128 && b >= 2 && b <= 32) {
         int n_splits = rad_mtl_has_nax() ? (is_swa ? ((3 * b > 32) ? 5 : 10) : ((3 * b > 32) ? 10 : 20)) : (is_swa ? 8 : 16);
         ensure_attn_splitk(b, n_head, n_splits);
         void* dst_buf = out_buf;

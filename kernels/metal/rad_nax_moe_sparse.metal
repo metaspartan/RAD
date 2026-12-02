@@ -62,14 +62,15 @@ kernel void mtl_nax_moe_gu_grouped_tp_f16_fast(
                     xl0_next = x0[(b + 2) * 8 + cx];
                     xh0_next = x0[(b + 2) * 8 + 4 + cx];
                 }
-                half sx0 = half(-8.0h) * ((xl0.x + xl0.y) + (xl0.z + xl0.w) + (xh0.x + xh0.y) + (xh0.z + xh0.w));
+                half2 h0 = (xl0.xy + xl0.zw) + (xh0.xy + xh0.zw);
+                half sx0 = half(-8.0h) * (h0.x + h0.y);
                 uint w[4] = {wv.x, wv.y, wv.z, wv.w};
                 float d[4] = {float(dw.x), float(dw.y), float(dw.z), float(dw.w)};
                 #pragma unroll
                 for (int q = 0; q < 4; ++q) {
-                    half4 vlo = half4(as_type<uchar4>(w[q] & 0x0f0f0f0fu));
-                    half4 vhi = half4(as_type<uchar4>((w[q] >> 4) & 0x0f0f0f0fu));
-                    a0[q] = fma(d[q], float(dot(vlo, xl0) + dot(vhi, xh0) + sx0), a0[q]);
+                    half4 p0 = fma(half4(as_type<uchar4>(w[q] & 0x0f0f0f0fu)), xl0, half4(as_type<uchar4>((w[q] >> 4) & 0x0f0f0f0fu)) * xh0);
+                    half2 q0 = p0.xy + p0.zw;
+                    a0[q] = fma(d[q], float((q0.x + q0.y) + sx0), a0[q]);
                 }
                 wv = wv_next; dw = dw_next; xl0 = xl0_next; xh0 = xh0_next;
             }
@@ -113,16 +114,18 @@ kernel void mtl_nax_moe_gu_grouped_tp_f16_fast(
                     xl0_next = x0[(b + 2) * 8 + cx]; xh0_next = x0[(b + 2) * 8 + 4 + cx];
                     xl1_next = x1[(b + 2) * 8 + cx]; xh1_next = x1[(b + 2) * 8 + 4 + cx];
                 }
-                half sx0 = half(-8.0h) * ((xl0.x + xl0.y) + (xl0.z + xl0.w) + (xh0.x + xh0.y) + (xh0.z + xh0.w));
-                half sx1 = half(-8.0h) * ((xl1.x + xl1.y) + (xl1.z + xl1.w) + (xh1.x + xh1.y) + (xh1.z + xh1.w));
+                half2 h0 = (xl0.xy + xl0.zw) + (xh0.xy + xh0.zw);
+                half2 h1 = (xl1.xy + xl1.zw) + (xh1.xy + xh1.zw);
+                half sx0 = half(-8.0h) * (h0.x + h0.y);
+                half sx1 = half(-8.0h) * (h1.x + h1.y);
                 uint w[4] = {wv.x, wv.y, wv.z, wv.w};
                 float d[4] = {float(dw.x), float(dw.y), float(dw.z), float(dw.w)};
                 #pragma unroll
                 for (int q = 0; q < 4; ++q) {
                     half4 vlo = half4(as_type<uchar4>(w[q] & 0x0f0f0f0fu));
                     half4 vhi = half4(as_type<uchar4>((w[q] >> 4) & 0x0f0f0f0fu));
-                    a0[q] = fma(d[q], float(dot(vlo, xl0) + dot(vhi, xh0) + sx0), a0[q]);
-                    a1[q] = fma(d[q], float(dot(vlo, xl1) + dot(vhi, xh1) + sx1), a1[q]);
+                    half4 p0 = fma(vlo, xl0, vhi * xh0); half2 q0 = p0.xy + p0.zw; a0[q] = fma(d[q], float((q0.x + q0.y) + sx0), a0[q]);
+                    half4 p1 = fma(vlo, xl1, vhi * xh1); half2 q1 = p1.xy + p1.zw; a1[q] = fma(d[q], float((q1.x + q1.y) + sx1), a1[q]);
                 }
                 wv = wv_next; dw = dw_next;
                 xl0 = xl0_next; xh0 = xh0_next; xl1 = xl1_next; xh1 = xh1_next;
@@ -187,20 +190,24 @@ kernel void mtl_nax_moe_gu_grouped_tp_f16_fast(
                     xl2_n = x2[nb]; xh2_n = x2[nb + 4];
                     xl3_n = x3[nb]; xh3_n = x3[nb + 4];
                 }
-                half sx0 = half(-8.0h) * ((xl0.x + xl0.y) + (xl0.z + xl0.w) + (xh0.x + xh0.y) + (xh0.z + xh0.w));
-                half sx1 = half(-8.0h) * ((xl1.x + xl1.y) + (xl1.z + xl1.w) + (xh1.x + xh1.y) + (xh1.z + xh1.w));
-                half sx2 = half(-8.0h) * ((xl2.x + xl2.y) + (xl2.z + xl2.w) + (xh2.x + xh2.y) + (xh2.z + xh2.w));
-                half sx3 = half(-8.0h) * ((xl3.x + xl3.y) + (xl3.z + xl3.w) + (xh3.x + xh3.y) + (xh3.z + xh3.w));
+                half2 h0 = (xl0.xy + xl0.zw) + (xh0.xy + xh0.zw);
+                half2 h1 = (xl1.xy + xl1.zw) + (xh1.xy + xh1.zw);
+                half2 h2 = (xl2.xy + xl2.zw) + (xh2.xy + xh2.zw);
+                half2 h3 = (xl3.xy + xl3.zw) + (xh3.xy + xh3.zw);
+                half sx0 = half(-8.0h) * (h0.x + h0.y);
+                half sx1 = half(-8.0h) * (h1.x + h1.y);
+                half sx2 = half(-8.0h) * (h2.x + h2.y);
+                half sx3 = half(-8.0h) * (h3.x + h3.y);
                 uint w[4] = {wv.x, wv.y, wv.z, wv.w};
                 float d[4] = {float(dw.x), float(dw.y), float(dw.z), float(dw.w)};
                 #pragma unroll
                 for (int q = 0; q < 4; ++q) {
                     half4 vlo = half4(as_type<uchar4>(w[q] & 0x0f0f0f0fu));
                     half4 vhi = half4(as_type<uchar4>((w[q] >> 4) & 0x0f0f0f0fu));
-                    a0[q] = fma(d[q], float(dot(vlo, xl0) + dot(vhi, xh0) + sx0), a0[q]);
-                    a1[q] = fma(d[q], float(dot(vlo, xl1) + dot(vhi, xh1) + sx1), a1[q]);
-                    a2[q] = fma(d[q], float(dot(vlo, xl2) + dot(vhi, xh2) + sx2), a2[q]);
-                    a3[q] = fma(d[q], float(dot(vlo, xl3) + dot(vhi, xh3) + sx3), a3[q]);
+                    half4 p0 = fma(vlo, xl0, vhi * xh0); half2 q0 = p0.xy + p0.zw; a0[q] = fma(d[q], float((q0.x + q0.y) + sx0), a0[q]);
+                    half4 p1 = fma(vlo, xl1, vhi * xh1); half2 q1 = p1.xy + p1.zw; a1[q] = fma(d[q], float((q1.x + q1.y) + sx1), a1[q]);
+                    half4 p2 = fma(vlo, xl2, vhi * xh2); half2 q2 = p2.xy + p2.zw; a2[q] = fma(d[q], float((q2.x + q2.y) + sx2), a2[q]);
+                    half4 p3 = fma(vlo, xl3, vhi * xh3); half2 q3 = p3.xy + p3.zw; a3[q] = fma(d[q], float((q3.x + q3.y) + sx3), a3[q]);
                 }
                 wv = wv_next; dw = dw_next;
                 xl0 = xl0_n; xh0 = xh0_n; xl1 = xl1_n; xh1 = xh1_n;
@@ -344,14 +351,15 @@ kernel void mtl_nax_moe_dn_grouped_tp_f16_fast(
                     dw_next = reinterpret_cast<const device half4*>(bpn + 512ul)[cy];
                     xl0_next = x0[(b + 4) * 8 + cx]; xh0_next = x0[(b + 4) * 8 + 4 + cx];
                 }
-                half sx0 = half(-8.0h) * ((xl0.x + xl0.y) + (xl0.z + xl0.w) + (xh0.x + xh0.y) + (xh0.z + xh0.w));
+                half2 h0 = (xl0.xy + xl0.zw) + (xh0.xy + xh0.zw);
+                half sx0 = half(-8.0h) * (h0.x + h0.y);
                 uint w[4] = {wv.x, wv.y, wv.z, wv.w};
                 float d[4] = {float(dw.x), float(dw.y), float(dw.z), float(dw.w)};
                 #pragma unroll
                 for (int q = 0; q < 4; ++q) {
-                    half4 vlo = half4(as_type<uchar4>(w[q] & 0x0f0f0f0fu));
-                    half4 vhi = half4(as_type<uchar4>((w[q] >> 4) & 0x0f0f0f0fu));
-                    a0[q] = fma(d[q], float(dot(vlo, xl0) + dot(vhi, xh0) + sx0), a0[q]);
+                    half4 p0 = fma(half4(as_type<uchar4>(w[q] & 0x0f0f0f0fu)), xl0, half4(as_type<uchar4>((w[q] >> 4) & 0x0f0f0f0fu)) * xh0);
+                    half2 q0 = p0.xy + p0.zw;
+                    a0[q] = fma(d[q], float((q0.x + q0.y) + sx0), a0[q]);
                 }
                 wv = wv_next; dw = dw_next; xl0 = xl0_next; xh0 = xh0_next;
             }
@@ -398,16 +406,18 @@ kernel void mtl_nax_moe_dn_grouped_tp_f16_fast(
                     xl0_next = x0[(b + 4) * 8 + cx]; xh0_next = x0[(b + 4) * 8 + 4 + cx];
                     xl1_next = x1[(b + 4) * 8 + cx]; xh1_next = x1[(b + 4) * 8 + 4 + cx];
                 }
-                half sx0 = half(-8.0h) * ((xl0.x + xl0.y) + (xl0.z + xl0.w) + (xh0.x + xh0.y) + (xh0.z + xh0.w));
-                half sx1 = half(-8.0h) * ((xl1.x + xl1.y) + (xl1.z + xl1.w) + (xh1.x + xh1.y) + (xh1.z + xh1.w));
+                half2 h0 = (xl0.xy + xl0.zw) + (xh0.xy + xh0.zw);
+                half2 h1 = (xl1.xy + xl1.zw) + (xh1.xy + xh1.zw);
+                half sx0 = half(-8.0h) * (h0.x + h0.y);
+                half sx1 = half(-8.0h) * (h1.x + h1.y);
                 uint w[4] = {wv.x, wv.y, wv.z, wv.w};
                 float d[4] = {float(dw.x), float(dw.y), float(dw.z), float(dw.w)};
                 #pragma unroll
                 for (int q = 0; q < 4; ++q) {
                     half4 vlo = half4(as_type<uchar4>(w[q] & 0x0f0f0f0fu));
                     half4 vhi = half4(as_type<uchar4>((w[q] >> 4) & 0x0f0f0f0fu));
-                    a0[q] = fma(d[q], float(dot(vlo, xl0) + dot(vhi, xh0) + sx0), a0[q]);
-                    a1[q] = fma(d[q], float(dot(vlo, xl1) + dot(vhi, xh1) + sx1), a1[q]);
+                    half4 p0 = fma(vlo, xl0, vhi * xh0); half2 q0 = p0.xy + p0.zw; a0[q] = fma(d[q], float((q0.x + q0.y) + sx0), a0[q]);
+                    half4 p1 = fma(vlo, xl1, vhi * xh1); half2 q1 = p1.xy + p1.zw; a1[q] = fma(d[q], float((q1.x + q1.y) + sx1), a1[q]);
                 }
                 wv = wv_next; dw = dw_next;
                 xl0 = xl0_next; xh0 = xh0_next; xl1 = xl1_next; xh1 = xh1_next;
@@ -478,20 +488,24 @@ kernel void mtl_nax_moe_dn_grouped_tp_f16_fast(
                     xl2_n = x2[nb]; xh2_n = x2[nb + 4];
                     xl3_n = x3[nb]; xh3_n = x3[nb + 4];
                 }
-                half sx0 = half(-8.0h) * ((xl0.x + xl0.y) + (xl0.z + xl0.w) + (xh0.x + xh0.y) + (xh0.z + xh0.w));
-                half sx1 = half(-8.0h) * ((xl1.x + xl1.y) + (xl1.z + xl1.w) + (xh1.x + xh1.y) + (xh1.z + xh1.w));
-                half sx2 = half(-8.0h) * ((xl2.x + xl2.y) + (xl2.z + xl2.w) + (xh2.x + xh2.y) + (xh2.z + xh2.w));
-                half sx3 = half(-8.0h) * ((xl3.x + xl3.y) + (xl3.z + xl3.w) + (xh3.x + xh3.y) + (xh3.z + xh3.w));
+                half2 h0 = (xl0.xy + xl0.zw) + (xh0.xy + xh0.zw);
+                half2 h1 = (xl1.xy + xl1.zw) + (xh1.xy + xh1.zw);
+                half2 h2 = (xl2.xy + xl2.zw) + (xh2.xy + xh2.zw);
+                half2 h3 = (xl3.xy + xl3.zw) + (xh3.xy + xh3.zw);
+                half sx0 = half(-8.0h) * (h0.x + h0.y);
+                half sx1 = half(-8.0h) * (h1.x + h1.y);
+                half sx2 = half(-8.0h) * (h2.x + h2.y);
+                half sx3 = half(-8.0h) * (h3.x + h3.y);
                 uint w[4] = {wv.x, wv.y, wv.z, wv.w};
                 float d[4] = {float(dw.x), float(dw.y), float(dw.z), float(dw.w)};
                 #pragma unroll
                 for (int q = 0; q < 4; ++q) {
                     half4 vlo = half4(as_type<uchar4>(w[q] & 0x0f0f0f0fu));
                     half4 vhi = half4(as_type<uchar4>((w[q] >> 4) & 0x0f0f0f0fu));
-                    a0[q] = fma(d[q], float(dot(vlo, xl0) + dot(vhi, xh0) + sx0), a0[q]);
-                    a1[q] = fma(d[q], float(dot(vlo, xl1) + dot(vhi, xh1) + sx1), a1[q]);
-                    a2[q] = fma(d[q], float(dot(vlo, xl2) + dot(vhi, xh2) + sx2), a2[q]);
-                    a3[q] = fma(d[q], float(dot(vlo, xl3) + dot(vhi, xh3) + sx3), a3[q]);
+                    half4 p0 = fma(vlo, xl0, vhi * xh0); half2 q0 = p0.xy + p0.zw; a0[q] = fma(d[q], float((q0.x + q0.y) + sx0), a0[q]);
+                    half4 p1 = fma(vlo, xl1, vhi * xh1); half2 q1 = p1.xy + p1.zw; a1[q] = fma(d[q], float((q1.x + q1.y) + sx1), a1[q]);
+                    half4 p2 = fma(vlo, xl2, vhi * xh2); half2 q2 = p2.xy + p2.zw; a2[q] = fma(d[q], float((q2.x + q2.y) + sx2), a2[q]);
+                    half4 p3 = fma(vlo, xl3, vhi * xh3); half2 q3 = p3.xy + p3.zw; a3[q] = fma(d[q], float((q3.x + q3.y) + sx3), a3[q]);
                 }
                 wv = wv_next; dw = dw_next;
                 xl0 = xl0_n; xh0 = xh0_n; xl1 = xl1_n; xh1 = xh1_n;

@@ -36,7 +36,7 @@ detect_arch_spec() {
             return
         fi
     fi
-    local candidates=(80 86 89 90 100 120 121)
+    local candidates=(80 86 87 89 90 100 120 121)
     local out=()
     for c in "${candidates[@]}"; do
         if arch_supported "${c}"; then
@@ -50,14 +50,16 @@ detect_arch_spec() {
 ARCH_SPEC="$(detect_arch_spec)"
 
 ARCH_FLAGS=()
+BUILT_ARCHS=()
 if [[ "${ARCH_SPEC}" == *","* || "${ARCH_SPEC}" == *";"* ]]; then
     IFS=',;' read -ra ARCH_LIST <<< "${ARCH_SPEC}"
     LAST_NUM=""
     for raw in "${ARCH_LIST[@]}"; do
         a="${raw#sm_}"
         a="${a#compute_}"
-        if [[ -n "${a}" ]]; then
+        if [[ -n "${a}" ]] && arch_supported "${a}"; then
             ARCH_FLAGS+=(-gencode "arch=compute_${a},code=sm_${a}")
+            BUILT_ARCHS+=("${a}")
             LAST_NUM="${a}"
         fi
     done
@@ -67,8 +69,16 @@ if [[ "${ARCH_SPEC}" == *","* || "${ARCH_SPEC}" == *";"* ]]; then
 else
     a="${ARCH_SPEC#sm_}"
     a="${a#compute_}"
-    ARCH_FLAGS=(-gencode "arch=compute_${a},code=sm_${a}" -gencode "arch=compute_${a},code=compute_${a}")
+    if arch_supported "${a}"; then
+        ARCH_FLAGS=(-gencode "arch=compute_${a},code=sm_${a}" -gencode "arch=compute_${a},code=compute_${a}")
+        BUILT_ARCHS+=("${a}")
+    fi
 fi
+if (( ${#ARCH_FLAGS[@]} == 0 )); then
+    echo "No supported CUDA architectures found for RAD_CUDA_ARCH=${ARCH_SPEC}" >&2
+    exit 1
+fi
+ARCH_SPEC="$(IFS=','; echo "${BUILT_ARCHS[*]}")"
 
 SRCS=(
     rad_cuda_rt.cu

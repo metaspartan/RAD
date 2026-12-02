@@ -52,6 +52,7 @@ struct RadMtlStream {
     id<MTLComputeCommandEncoder> enc;
     id<MTLBlitCommandEncoder> blit_enc;
     id<MTLComputePipelineState> last_pso;
+    id<MTLBuffer> last_ind_buf;
     bool capturing;
     RadMtlGraph* cap_graph;
 };
@@ -70,7 +71,7 @@ static int g_has_metal4 = 0;
 static int g_metal4_minor = -1;
 static int g_has_nax = 0;
 static uint64_t g_dispatch_gen = 1;
-static RadMtlStream g_default_stream = {nil, nil, nil, nil, nil, false, nullptr};
+static RadMtlStream g_default_stream = {nil, nil, nil, nil, nil, nil, false, nullptr};
 static std::mutex g_streams_mtx;
 static std::vector<RadMtlStream*> g_streams;
 static std::mutex g_alloc_mtx;
@@ -328,6 +329,7 @@ static void end_compute_enc(RadMtlStream* st) {
         [st->enc endEncoding];
         st->enc = nil;
         st->last_pso = nil;
+        st->last_ind_buf = nil;
     }
 }
 
@@ -369,8 +371,14 @@ static void encode_op(RadMtlStream* st, const MtlOp& op) {
         }
     }
     if (op.kind == 0) {
-        if (op.ind_buf) end_compute_enc(st);
-        ensure_compute_enc(st);
+        if (op.ind_buf) {
+            if (st->last_ind_buf != op.ind_buf) end_compute_enc(st);
+            ensure_compute_enc(st);
+            st->last_ind_buf = op.ind_buf;
+        } else {
+            ensure_compute_enc(st);
+            st->last_ind_buf = nil;
+        }
         if (st->last_pso != op.pso) {
             [st->enc setComputePipelineState:op.pso];
             st->last_pso = op.pso;
@@ -578,6 +586,33 @@ void rad_mtl_dispatch(
     rad_mtl_dispatch_tgmem(stream, kernel_name, gx, gy, gz, tx, ty, tz, bufs, n_bufs, params, params_size, 0);
 }
 
+void rad_mtl_dispatch_cache(
+    hipStream_t stream,
+    const char* kernel_name,
+    uint32_t gx, uint32_t gy, uint32_t gz,
+    uint32_t tx, uint32_t ty, uint32_t tz,
+    const void* const* bufs,
+    int n_bufs,
+    const void* params,
+    size_t params_size
+) {
+    rad_mtl_init();
+    RadMtlStream* st = get_stream(stream);
+    if (!st->capturing) {
+        rad_mtl_dispatch_tgmem(stream, kernel_name, gx, gy, gz, tx, ty, tz, bufs, n_bufs, params, params_size, 0);
+        return;
+    }
+    @autoreleasepool {
+        RadMtlStream tmp = {nil, nil, nil, nil, nil, nil, false, nullptr};
+        rad_mtl_dispatch_tgmem(reinterpret_cast<hipStream_t>(&tmp), kernel_name, gx, gy, gz, tx, ty, tz, bufs, n_bufs, params, params_size, 0);
+        end_all_enc(&tmp);
+        if (tmp.cmd) {
+            [tmp.cmd commit];
+            [tmp.cmd waitUntilCompleted];
+        }
+    }
+}
+
 void rad_mtl_blit_copy(hipStream_t stream, void* dst, const void* src, size_t bytes) {
     if (bytes == 0) return;
     ++g_dispatch_gen;
@@ -742,7 +777,7 @@ int hipMemcpyAsync(void* dst, const void* src, size_t size, int kind, hipStream_
 
 int hipStreamCreate(hipStream_t* s) {
     rad_mtl_init();
-    RadMtlStream* st = new RadMtlStream{nil, nil, nil, nil, nil, false, nullptr};
+    RadMtlStream* st = new RadMtlStream{nil, nil, nil, nil, nil, nil, false, nullptr};
     {
         std::lock_guard<std::mutex> lk(g_streams_mtx);
         g_streams.push_back(st);

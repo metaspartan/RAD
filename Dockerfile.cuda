@@ -1,0 +1,43 @@
+FROM nvidia/cuda:12.8.1-devel-ubuntu24.04 AS builder
+
+ARG TARGETARCH
+ARG RAD_CUDA_ARCH=""
+ENV CUDA_PATH=/usr/local/cuda
+ENV RAD_BACKEND=cuda
+
+RUN apt-get update && apt-get install -y --no-install-recommends \
+    curl ca-certificates pkg-config libssl-dev \
+    && rm -rf /var/lib/apt/lists/*
+
+RUN curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --default-toolchain stable
+ENV PATH="/root/.cargo/bin:${PATH}"
+
+WORKDIR /src
+COPY . .
+
+RUN ARCH="${RAD_CUDA_ARCH}"; \
+    if [ -z "${ARCH}" ]; then \
+      if [ "${TARGETARCH}" = "arm64" ]; then ARCH="87,90,100,120,121"; else ARCH="80,86,89,90,100,120"; fi; \
+    fi; \
+    RAD_CUDA_ARCH="${ARCH}" bash kernels/cuda/build_rad_ops.sh \
+    && cargo build --release --bin rad
+
+FROM nvidia/cuda:12.8.1-runtime-ubuntu24.04
+
+RUN apt-get update && apt-get install -y --no-install-recommends \
+    ca-certificates libibverbs1 \
+    && rm -rf /var/lib/apt/lists/* \
+    && mkdir -p /opt/rad/lib /models
+
+COPY --from=builder /src/target/release/rad /usr/local/bin/rad
+COPY --from=builder /src/kernels/cuda/librad_ops.so /opt/rad/lib/librad_ops.so
+
+ENV CUDA_PATH=/usr/local/cuda
+ENV LD_LIBRARY_PATH="/opt/rad/lib:/usr/local/cuda/lib64:/usr/local/cuda/targets/sbsa-linux/lib:/usr/local/cuda/targets/aarch64-linux/lib:/usr/local/cuda/targets/x86_64-linux/lib"
+ENV NVIDIA_VISIBLE_DEVICES=all
+ENV NVIDIA_DRIVER_CAPABILITIES=compute,utility
+ENV RAD_PORT=8088
+EXPOSE 8088
+
+ENTRYPOINT ["rad"]
+CMD ["serve", "--port", "8088"]

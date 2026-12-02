@@ -933,15 +933,14 @@ kernel void mtl_nax_attn_tree_splitk_h16_32x64(
     int t_lo = (sp == 0) ? pos0 : (t_start + (sp - 1) * chunk);
     int t_hi = (sp == 0) ? pos0 : min(pos0, t_lo + chunk);
     if (sp > 0 && t_lo >= t_hi) {
-        for (int r = int(sg); r < 32; r += 4) {
-            int g = row_base + r;
+        if (tid < 32u) {
+            int g = row_base + int(tid);
             if (g < total_rows) {
                 int qh = g / p.B;
                 int bt = g - qh * p.B;
                 int h = kv_h * 3 + qh;
                 ulong idx = (ulong(bt) * ulong(p.n_head) + ulong(h)) * ulong(p.n_splits) + ulong(sp);
-                if (lane == 0u) { sk_m[idx] = -1e30f; sk_l[idx] = 0.0f; }
-                reinterpret_cast<device float4*>(sk_o + idx * 128ul)[lane] = float4(0.0f);
+                sk_m[idx] = -2e30f;
             }
         }
         return;
@@ -1125,29 +1124,33 @@ kernel void mtl_nax_attn_tree_splitk_h16_32x64(
                     bool v1 = all_in_swa || (d1 < p.swa_window);
                     float sk = sm_sk[row];
                     float sc0 = -1e30f, sc1 = -1e30f;
+                    const threadgroup half4* rh = reinterpret_cast<const threadgroup half4*>(sm_r + row * 16);
+                    half4 rh0 = rh[0], rh1 = rh[1], rh2 = rh[2], rh3 = rh[3];
                     if (v0) {
                         sc0 = sm_sp.s[row * 64 + c0] * q_scale - sk;
                         if (!no_rel && d0 >= 0 && d0 < p.rel_extent) {
-                            const threadgroup half4* rh = reinterpret_cast<const threadgroup half4*>(sm_r + row * 16);
                             if (use_sm_rb) {
                                 const threadgroup half4* rb = reinterpret_cast<const threadgroup half4*>(sm_rb + (d0 - rb_d0) * 16);
-                                sc0 += dot(float4(rh[0]), float4(rb[0])) + dot(float4(rh[1]), float4(rb[1])) + dot(float4(rh[2]), float4(rb[2])) + dot(float4(rh[3]), float4(rb[3]));
+                                half4 rs = fma(rh0, rb[0], fma(rh1, rb[1], fma(rh2, rb[2], rh3 * rb[3])));
+                                half2 rs2 = rs.xy + rs.zw;
+                                sc0 += float(rs2.x + rs2.y);
                             } else {
                                 const device float4* rb = reinterpret_cast<const device float4*>(rel_bias + ulong(d0) * 16ul);
-                                sc0 += dot(float4(rh[0]), rb[0]) + dot(float4(rh[1]), rb[1]) + dot(float4(rh[2]), rb[2]) + dot(float4(rh[3]), rb[3]);
+                                sc0 += dot(float4(rh0), rb[0]) + dot(float4(rh1), rb[1]) + dot(float4(rh2), rb[2]) + dot(float4(rh3), rb[3]);
                             }
                         }
                     }
                     if (v1) {
                         sc1 = sm_sp.s[row * 64 + c1] * q_scale - sk;
                         if (!no_rel && d1 >= 0 && d1 < p.rel_extent) {
-                            const threadgroup half4* rh = reinterpret_cast<const threadgroup half4*>(sm_r + row * 16);
                             if (use_sm_rb) {
                                 const threadgroup half4* rb = reinterpret_cast<const threadgroup half4*>(sm_rb + (d1 - rb_d0) * 16);
-                                sc1 += dot(float4(rh[0]), float4(rb[0])) + dot(float4(rh[1]), float4(rb[1])) + dot(float4(rh[2]), float4(rb[2])) + dot(float4(rh[3]), float4(rb[3]));
+                                half4 rs = fma(rh0, rb[0], fma(rh1, rb[1], fma(rh2, rb[2], rh3 * rb[3])));
+                                half2 rs2 = rs.xy + rs.zw;
+                                sc1 += float(rs2.x + rs2.y);
                             } else {
                                 const device float4* rb = reinterpret_cast<const device float4*>(rel_bias + ulong(d1) * 16ul);
-                                sc1 += dot(float4(rh[0]), rb[0]) + dot(float4(rh[1]), rb[1]) + dot(float4(rh[2]), rb[2]) + dot(float4(rh[3]), rb[3]);
+                                sc1 += dot(float4(rh0), rb[0]) + dot(float4(rh1), rb[1]) + dot(float4(rh2), rb[2]) + dot(float4(rh3), rb[3]);
                             }
                         }
                     }
@@ -1635,29 +1638,33 @@ kernel void mtl_nax_attn_tree_direct_h16_16x64(
                     bool v1 = all_in_swa || (d1 < p.swa_window);
                     float sk = sm_sk[row];
                     float sc0 = -1e30f, sc1 = -1e30f;
+                    const threadgroup half4* rh = reinterpret_cast<const threadgroup half4*>(sm_r + row * 16);
+                    half4 rh0 = rh[0], rh1 = rh[1], rh2 = rh[2], rh3 = rh[3];
                     if (v0) {
                         sc0 = sm_sp.s[row * 64 + c0] * q_scale - sk;
                         if (!no_rel && d0 >= 0 && d0 < p.rel_extent) {
-                            const threadgroup half4* rh = reinterpret_cast<const threadgroup half4*>(sm_r + row * 16);
                             if (use_sm_rb) {
                                 const threadgroup half4* rb = reinterpret_cast<const threadgroup half4*>(sm_rb + (d0 - rb_d0) * 16);
-                                sc0 += dot(float4(rh[0]), float4(rb[0])) + dot(float4(rh[1]), float4(rb[1])) + dot(float4(rh[2]), float4(rb[2])) + dot(float4(rh[3]), float4(rb[3]));
+                                half4 rs = fma(rh0, rb[0], fma(rh1, rb[1], fma(rh2, rb[2], rh3 * rb[3])));
+                                half2 rs2 = rs.xy + rs.zw;
+                                sc0 += float(rs2.x + rs2.y);
                             } else {
                                 const device float4* rb = reinterpret_cast<const device float4*>(rel_bias + ulong(d0) * 16ul);
-                                sc0 += dot(float4(rh[0]), rb[0]) + dot(float4(rh[1]), rb[1]) + dot(float4(rh[2]), rb[2]) + dot(float4(rh[3]), rb[3]);
+                                sc0 += dot(float4(rh0), rb[0]) + dot(float4(rh1), rb[1]) + dot(float4(rh2), rb[2]) + dot(float4(rh3), rb[3]);
                             }
                         }
                     }
                     if (v1) {
                         sc1 = sm_sp.s[row * 64 + c1] * q_scale - sk;
                         if (!no_rel && d1 >= 0 && d1 < p.rel_extent) {
-                            const threadgroup half4* rh = reinterpret_cast<const threadgroup half4*>(sm_r + row * 16);
                             if (use_sm_rb) {
                                 const threadgroup half4* rb = reinterpret_cast<const threadgroup half4*>(sm_rb + (d1 - rb_d0) * 16);
-                                sc1 += dot(float4(rh[0]), float4(rb[0])) + dot(float4(rh[1]), float4(rb[1])) + dot(float4(rh[2]), float4(rb[2])) + dot(float4(rh[3]), float4(rb[3]));
+                                half4 rs = fma(rh0, rb[0], fma(rh1, rb[1], fma(rh2, rb[2], rh3 * rb[3])));
+                                half2 rs2 = rs.xy + rs.zw;
+                                sc1 += float(rs2.x + rs2.y);
                             } else {
                                 const device float4* rb = reinterpret_cast<const device float4*>(rel_bias + ulong(d1) * 16ul);
-                                sc1 += dot(float4(rh[0]), rb[0]) + dot(float4(rh[1]), rb[1]) + dot(float4(rh[2]), rb[2]) + dot(float4(rh[3]), rb[3]);
+                                sc1 += dot(float4(rh0), rb[0]) + dot(float4(rh1), rb[1]) + dot(float4(rh2), rb[2]) + dot(float4(rh3), rb[3]);
                             }
                         }
                     }

@@ -8,14 +8,14 @@
 
 - **Apple Silicon (M1-M5):** Metal 3 / 4.0 / 4.1 NAX + CoreML ANE
 - **AMD GPUs (Linux & Windows):** RDNA 3 / 3.5 / 4 (`gfx1100`-`gfx1201`), CDNA 1-4 (`gfx908`-`gfx950`), and MI50/MI50X (`gfx906`)
-- **NVIDIA GPUs (Linux & Windows):** Ampere through Blackwell (`sm_80`-`sm_121`) + ConnectX-7 RoCE v2 RDMA
+- **NVIDIA GPUs (Linux `amd64`/`arm64` & Windows):** Ampere through Blackwell (`sm_80`-`sm_121`, Jetson/Grace/DGX Spark) + ConnectX-7 RoCE v2 RDMA
 - **Multi-Device Networking:** Optional HAT-TP / HAT-PP cluster mode (off by default, auto-discovers peers and RDMA)
 
 ## Highlights
 
 | Platform | Workload | RAD Speed |
 | --- | --- | ---: |
-| **Apple M5 Max** | Inkling-2-Mini (DFlash 2 / No-Spec / `pp2048`) | **`276.1`** / **`110.8`** / **`5,275 tok/s`** |
+| **Apple M5 Max** | Inkling-2-Mini (DFlash 2 / No-Spec / `pp2048`) | **`302.3`** / **`110.8`** / **`5,275 tok/s`** |
 | **Apple M5 Max** | Ternary-Bonsai-1.7B / LFM3-1.7B | **`517.0`** / **`327.6 tok/s`** (`17.7K` PP) |
 | **Apple M5 Max** | Ternary-Bonsai-2.5-27B (`PQ2_0` / `PTQ1_0`) | **`61.3 tok/s`** (`1,122` `pp2048`) |
 | **Apple M5 Max** | FLUX.3 Klein 5.6B (`512` / `1K` / `4K`, 4-step) | **`0.62 s`** / **`2.06 s`** / **`49.54 s`** |
@@ -27,7 +27,7 @@ See [docs/benchmarks.md](docs/benchmarks.md) for full cross-engine comparisons, 
 
 ## Quickstart
 
-Prebuilt binaries and installers (Windows `.exe`/`.zip`, Linux universal/CUDA/ROCm + `.deb`, macOS ARM64) are on [GitHub Releases](https://github.com/metaspartan/RAD/releases).
+Prebuilt binaries, `.deb` packages, and multi-arch Docker images (`linux/amd64` ROCm/CUDA and `linux/arm64` CUDA, Windows `.exe`/`.zip`, macOS ARM64) are on [GitHub Releases](https://github.com/metaspartan/RAD/releases) and `ghcr.io/metaspartan/rad`.
 
 ```bash
 # Build from source (Apple Silicon)

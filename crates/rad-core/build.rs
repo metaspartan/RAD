@@ -30,6 +30,8 @@ fn is_cuda_backend() -> bool {
     }
     let cuda = env::var("CUDA_PATH").unwrap_or_else(|_| "/usr/local/cuda".into());
     Path::new(&format!("{cuda}/lib64/libcudart.so")).exists()
+        || Path::new(&format!("{cuda}/targets/sbsa-linux/lib/libcudart.so")).exists()
+        || Path::new(&format!("{cuda}/targets/aarch64-linux/lib/libcudart.so")).exists()
 }
 
 fn collect_extern_syms(path: &Path, out: &mut Vec<String>, seen: &mut HashSet<String>) {

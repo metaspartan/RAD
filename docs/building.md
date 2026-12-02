@@ -108,9 +108,10 @@ GitHub Releases publish binaries and installers for every platform per tag:
 - `rad-<ver>-windows-x86_64-universal.zip` (portable Windows universal `rad.exe` + `lib\cuda\rad_ops.dll` + `lib\rocm\rad_ops.dll`)
 - `rad-<ver>-windows-x86_64-cuda.zip` / `rad-<ver>-windows-x86_64-rocm.zip` (dedicated Windows CUDA / ROCm portable zips)
 - `rad-<ver>-linux-x86_64-universal.tar.gz` (single auto-detecting Linux `rad` binary + both `lib/cuda/librad_ops.so` and `lib/rocm/librad_ops.so`)
-- `rad-<ver>-linux-x86_64-cuda.tar.gz` (dedicated NVIDIA CUDA fatbin build, `sm_80` through `sm_120` + PTX)
-- `rad-<ver>-linux-x86_64-rocm.tar.gz` + `rad_<ver>_amd64.deb` (dedicated AMD ROCm RDNA 4 build)
-- `rad-<ver>-macos-arm64.tar.gz` (universal Apple Silicon Metal 4 NAX + Apple9 + ANE build)
+- `rad-<ver>-linux-x86_64-cuda.tar.gz` (dedicated NVIDIA CUDA `x86_64` fatbin build, `sm_80` through `sm_120` + PTX)
+- `rad-<ver>-linux-arm64-cuda.tar.gz` + `rad_<ver>_arm64.deb` (native NVIDIA CUDA `linux/arm64` build for DGX Spark `sm_121`, Grace Hopper `sm_90`, and Jetson Orin `sm_87`)
+- `rad-<ver>-linux-x86_64-rocm.tar.gz` + `rad_<ver>_amd64.deb` (dedicated AMD ROCm multi-arch `gfx906`-`gfx1201` build)
+- `rad-<ver>-macos-arm64.tar.gz` (universal Apple Silicon Metal 4.0/4.1 NAX + Apple9 + ANE build)
 
 ### 2x NVIDIA DGX Spark (`sm_121`, DeepSeek-V4.1 EXL3 + ConnectX-7 RDMA)
 
@@ -141,14 +142,22 @@ Slash commands inside the TUI: `/clear`, `/model [name]`, `/url <http://...>`, `
 
 ## Packaging & Docker
 
-- **Docker (ROCm):**
+- **Multi-Arch Docker (`linux/amd64` + `linux/arm64`):**
+  - `ghcr.io/metaspartan/rad:cuda` - Native `linux/amd64` (`sm_80`-`sm_120`) + `linux/arm64` (`sm_87`/`sm_90`/`sm_100`/`sm_120`/`sm_121` for DGX Spark, Grace Hopper, Jetson) with `libibverbs1` RDMA runtime
+  - `ghcr.io/metaspartan/rad:rocm` - `linux/amd64` multi-arch ROCm (`gfx906`, `gfx90a`, `gfx942`, `gfx1100`, `gfx1151`, `gfx1201`)
+  - `ghcr.io/metaspartan/rad:latest` - Multi-arch manifest (`linux/amd64` ROCm + `linux/arm64` CUDA)
   ```bash
+  # NVIDIA CUDA (x86_64 or arm64 / DGX Spark / Grace Hopper / Jetson)
+  RAD_MODELS_DIR=/path/to/models docker compose -f docker-compose.cuda.yml up -d
+
+  # AMD ROCm (x86_64 multi-arch MI50 / CDNA / RDNA 3 / 3.5 / 4)
   RAD_MODELS_DIR=/path/to/models docker compose up -d
   ```
-- **Debian / Ubuntu (`.deb`):**
+- **Debian / Ubuntu (`.deb`, `amd64` & `arm64`):**
   ```bash
-  bash packaging/deb/build_deb.sh 0.35.0
-  sudo dpkg -i dist/rad_0.35.0_amd64.deb
+  bash packaging/deb/build_deb.sh 0.35.0 rocm
+  bash packaging/deb/build_deb.sh 0.35.0 cuda
+  sudo dpkg -i dist/rad_0.35.0_$(dpkg --print-architecture).deb
   ```
 - **Homebrew:** `brew install --build-from-source packaging/homebrew/rad.rb`
 - **Flatpak:** `flatpak-builder --user --install --force-clean build-dir packaging/flatpak/io.github.metaspartan.RAD.yml`

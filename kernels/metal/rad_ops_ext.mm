@@ -216,7 +216,7 @@ int rad_mtl_q8_tp_i8_prefill(hipStream_t s, const void* wtp, void* xi8, void* sx
             if (hipMalloc(&wi8, wi8_bytes) == 0 && hipMalloc(&sw, sw_bytes) == 0) {
                 Q8GemmParams qp{n, k, 1, 1.0f};
                 const void* qwbufs[3] = {wtp, wi8, sw};
-                rad_mtl_dispatch(s, "mtl_nax_q8_0_tp_dequant_i8", cdiv(n, 32), 1, 1, 128, 1, 1, qwbufs, 3, &qp, sizeof(qp));
+                rad_mtl_dispatch_cache(s, "mtl_nax_q8_0_tp_dequant_i8", cdiv(n, 32), 1, 1, 128, 1, 1, qwbufs, 3, &qp, sizeof(qp));
                 g_q8_to_i8_cache.emplace(wtp, Q8I8Entry{wi8, sw, wi8_bytes + sw_bytes});
                 g_q8_to_i8_bytes += wi8_bytes + sw_bytes;
                 cached = true;
@@ -337,7 +337,7 @@ static Q2SoaEntry get_or_pack_q2_soa_entry(hipStream_t s, const uint8_t* w, int 
                 if (hipMalloc(&wi8, wi8_bytes) == 0 && (!alloc_sw || hipMalloc(&sw, (size_t)n * 4u) == 0)) {
                     RadLlmLowBitParams p{n, k, 1};
                     const void* ibufs[3] = {w, wi8, sw};
-                    rad_mtl_dispatch(s, "mtl_q2_0_to_wi8", (uint32_t)n_pad, 1, 1, 128, 1, 1, ibufs, 3, &p, sizeof(p));
+                    rad_mtl_dispatch_cache(s, "mtl_q2_0_to_wi8", (uint32_t)n_pad, 1, 1, 128, 1, 1, ibufs, 3, &p, sizeof(p));
                     g_q2_wi8_cached_bytes += wi8_bytes;
                     ent.wi8 = wi8;
                     ent.sw = sw;
@@ -361,7 +361,7 @@ static Q2SoaEntry get_or_pack_q2_soa_entry(hipStream_t s, const uint8_t* w, int 
         if (hipMalloc(&wt4, t4_bytes) == 0 && wt4 != nullptr) {
             const void* bufs[2] = {w, wt4};
             uint64_t tot_blk = (uint64_t)n * (uint64_t)nblk;
-            rad_mtl_dispatch(s, "mtl_q2_0_to_t4", (uint32_t)((tot_blk + 255u) / 256u), 1, 1, 256, 1, 1, bufs, 2, &p, sizeof(p));
+            rad_mtl_dispatch_cache(s, "mtl_q2_0_to_t4", (uint32_t)((tot_blk + 255u) / 256u), 1, 1, 256, 1, 1, bufs, 2, &p, sizeof(p));
         }
         if (need_wi8 && (k & 127) == 0) {
             int n_pad = (n + 127) & ~127;
@@ -369,7 +369,7 @@ static Q2SoaEntry get_or_pack_q2_soa_entry(hipStream_t s, const uint8_t* w, int 
             if (wi8_bytes <= 160000000ULL && q2_wi8_cache_allowed(wi8_bytes)) {
                 if (hipMalloc(&wi8, wi8_bytes) == 0 && hipMalloc(&sw, (size_t)n * 4u) == 0) {
                     const void* ibufs[3] = {w, wi8, sw};
-                    rad_mtl_dispatch(s, "mtl_q2_0_to_wi8", (uint32_t)n_pad, 1, 1, 128, 1, 1, ibufs, 3, &p, sizeof(p));
+                    rad_mtl_dispatch_cache(s, "mtl_q2_0_to_wi8", (uint32_t)n_pad, 1, 1, 128, 1, 1, ibufs, 3, &p, sizeof(p));
                     g_q2_wi8_cached_bytes += wi8_bytes;
                 } else {
                     if (wi8) hipFree(wi8);
@@ -385,11 +385,11 @@ static Q2SoaEntry get_or_pack_q2_soa_entry(hipStream_t s, const uint8_t* w, int 
         size_t total = (size_t)n * rbytes;
         if (hipMalloc(&wsoa, total) == 0 && wsoa != nullptr) {
             const void* bufs[2] = {w, wsoa};
-            rad_mtl_dispatch(s, "mtl_q2_0_to_q2_soa", cdiv(nblk, 16), cdiv(n, 16), 1, 16, 16, 1, bufs, 2, &p, sizeof(p));
+            rad_mtl_dispatch_cache(s, "mtl_q2_0_to_q2_soa", cdiv(nblk, 16), cdiv(n, 16), 1, 16, 16, 1, bufs, 2, &p, sizeof(p));
             if (rad_mtl_has_nax() && (k & 127) == 0) {
                 if (hipMalloc(&di8, (size_t)n * (size_t)nblk) == 0 && hipMalloc(&sw, (size_t)n * 4u) == 0) {
                     const void* sbufs[3] = {wsoa, di8, sw};
-                    rad_mtl_dispatch(s, "mtl_q2_soa_build_i8_scales", (uint32_t)n, 1, 1, 128, 1, 1, sbufs, 3, &p, sizeof(p));
+                    rad_mtl_dispatch_cache(s, "mtl_q2_soa_build_i8_scales", (uint32_t)n, 1, 1, 128, 1, 1, sbufs, 3, &p, sizeof(p));
                 } else {
                     if (di8) hipFree(di8);
                     if (sw) hipFree(sw);
@@ -1494,7 +1494,7 @@ static void* get_cached_pair_wf16(hipStream_t s, const float* w, size_t elems) {
     if (hipMalloc(&wh, elems * 2u) != 0) return nullptr;
     LowBitCastParams cp{(uint64_t)elems};
     const void* bx[2] = {w, wh};
-    rad_mtl_dispatch(s, rad_mtl_has_nax() ? "mtl_nax_f32_to_f16" : "mtl_rad_f32_to_f16", (uint32_t)((elems + 1023u) / 1024u), 1, 1, 256, 1, 1, bx, 2, &cp, sizeof(cp));
+    rad_mtl_dispatch_cache(s, rad_mtl_has_nax() ? "mtl_nax_f32_to_f16" : "mtl_rad_f32_to_f16", (uint32_t)((elems + 1023u) / 1024u), 1, 1, 256, 1, 1, bx, 2, &cp, sizeof(cp));
     g_vae_wf16_cache.emplace(w, wh);
     return wh;
 }
@@ -1597,10 +1597,10 @@ static bool get_cached_moe_w8(hipStream_t s, const uint8_t* w, int n_experts, in
     const void* dbufs[3] = {w, wi8, sw};
     if (is_gu) {
         MoeDequantGuParamsExt dp{n_experts, rows_per_exp >> 1, k, 0};
-        rad_mtl_dispatch(s, "mtl_nax_q4_0_tp_dequant_gu_i8", cdiv(total_rows, 32), 1, 1, 128, 1, 1, dbufs, 3, &dp, sizeof(dp));
+        rad_mtl_dispatch_cache(s, "mtl_nax_q4_0_tp_dequant_gu_i8", cdiv(total_rows, 32), 1, 1, 128, 1, 1, dbufs, 3, &dp, sizeof(dp));
     } else {
         GemmParamsExt gp{total_rows, k, 0, 1.0f};
-        rad_mtl_dispatch(s, "mtl_nax_q4_0_tp_dequant_i8", cdiv(total_rows, 32), 1, 1, 128, 1, 1, dbufs, 3, &gp, sizeof(gp));
+        rad_mtl_dispatch_cache(s, "mtl_nax_q4_0_tp_dequant_i8", cdiv(total_rows, 32), 1, 1, 128, 1, 1, dbufs, 3, &gp, sizeof(gp));
     }
     g_moe_w8_cache[w] = MoeW8Entry{wi8, sw, need};
     g_moe_w8_bytes += need;

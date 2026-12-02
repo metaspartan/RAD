@@ -24,6 +24,8 @@ fn is_cuda_backend() -> bool {
     }
     let cuda = env::var("CUDA_PATH").unwrap_or_else(|_| "/usr/local/cuda".into());
     Path::new(&format!("{cuda}/lib64/libcudart.so")).exists()
+        || Path::new(&format!("{cuda}/targets/sbsa-linux/lib/libcudart.so")).exists()
+        || Path::new(&format!("{cuda}/targets/aarch64-linux/lib/libcudart.so")).exists()
 }
 
 fn main() {
@@ -72,6 +74,13 @@ fn main() {
         let cuda = env::var("CUDA_PATH").unwrap_or_else(|_| "/usr/local/cuda".into());
         println!("cargo:rustc-link-search=native={}", cuda_kdir.display());
         println!("cargo:rustc-link-search=native={cuda}/lib64");
+        for sub in ["targets/sbsa-linux/lib", "targets/aarch64-linux/lib", "targets/x86_64-linux/lib"] {
+            let p = format!("{cuda}/{sub}");
+            if Path::new(&p).is_dir() {
+                println!("cargo:rustc-link-search=native={p}");
+                println!("cargo:rustc-link-arg=-Wl,-rpath,{p}");
+            }
+        }
         println!("cargo:rustc-link-arg=-Wl,-rpath,$ORIGIN/lib");
         println!("cargo:rustc-link-arg=-Wl,-rpath,{}", cuda_kdir.display());
         println!("cargo:rustc-link-arg=-Wl,-rpath,{cuda}/lib64");

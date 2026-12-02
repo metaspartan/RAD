@@ -122,6 +122,53 @@ jobs:
             dist/rad-*-linux-x86_64-cuda.tar.gz
             dist/cuda-lib/librad_ops.so
 
+  build-linux-cuda-arm64:
+    runs-on: ubuntu-24.04-arm
+    container:
+      image: nvidia/cuda:12.8.1-devel-ubuntu24.04
+    env:
+      CUDA_PATH: /usr/local/cuda
+      RAD_CUDA_ARCH: 87,90,100,120,121
+      RAD_BACKEND: cuda
+    steps:
+      - uses: actions/checkout@v4
+      - name: Resolve version
+        id: ver
+        run: |
+          TAG="${GITHUB_REF_NAME}"
+          if [ "${GITHUB_EVENT_NAME}" = "workflow_dispatch" ]; then
+            TAG="${{ github.event.inputs.tag }}"
+          fi
+          echo "version=${TAG#v}" >> "$GITHUB_OUTPUT"
+      - name: Install Rust toolchain
+        run: |
+          apt-get -o Acquire::Retries=5 -o Acquire::http::Timeout=30 update
+          apt-get -o Acquire::Retries=5 -o Acquire::http::Timeout=30 install -y --no-install-recommends curl ca-certificates pkg-config libssl-dev dpkg-dev
+          curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --default-toolchain stable
+          echo "$HOME/.cargo/bin" >> $GITHUB_PATH
+      - uses: Swatinem/rust-cache@v2
+      - name: Build multi-arch ARM64 CUDA kernels and RAD binary
+        run: |
+          RAD_CUDA_ARCH=87,90,100,120,121 bash kernels/cuda/build_rad_ops.sh
+          cargo build --release --bin rad
+          LD_LIBRARY_PATH="$PWD/kernels/cuda:/usr/local/cuda/lib64:/usr/local/cuda/targets/sbsa-linux/lib" ./target/release/rad --help
+      - name: Create ARM64 CUDA release artifacts
+        run: |
+          VER="${{ steps.ver.outputs.version }}"
+          DIR="dist/rad-${VER}-linux-arm64-cuda"
+          mkdir -p "${DIR}/lib"
+          cp target/release/rad "${DIR}/"
+          cp kernels/cuda/librad_ops.so "${DIR}/lib/"
+          cp LICENSE README.md "${DIR}/"
+          tar -C dist -czf "dist/rad-${VER}-linux-arm64-cuda.tar.gz" "rad-${VER}-linux-arm64-cuda"
+          bash packaging/deb/build_deb.sh "${VER}" cuda
+      - uses: actions/upload-artifact@v4
+        with:
+          name: cuda-arm64-dist
+          path: |
+            dist/rad-*-linux-arm64-cuda.tar.gz
+            dist/rad_*_arm64.deb
+
   build-linux-universal:
     runs-on: ubuntu-latest
     needs: [build-linux-rocm, build-linux-cuda]
@@ -347,7 +394,7 @@ jobs:
 
   publish-release:
     runs-on: ubuntu-latest
-    needs: [build-linux-rocm, build-linux-cuda, build-linux-universal, build-macos-arm64, build-windows-cuda, build-windows-universal]
+    needs: [build-linux-rocm, build-linux-cuda, build-linux-cuda-arm64, build-linux-universal, build-macos-arm64, build-windows-cuda, build-windows-universal]
     steps:
       - uses: actions/download-artifact@v4
         with:
@@ -358,6 +405,8 @@ jobs:
           cp release-files/rocm-dist/*.tar.gz out/
           cp release-files/rocm-dist/*.deb out/
           cp release-files/cuda-dist/*.tar.gz out/
+          cp release-files/cuda-arm64-dist/*.tar.gz out/
+          cp release-files/cuda-arm64-dist/*.deb out/
           cp release-files/universal-dist/*.tar.gz out/
           cp release-files/macos-dist/*.tar.gz out/
           cp release-files/win-cuda-dist/*.zip out/
@@ -372,8 +421,10 @@ jobs:
           generate_release_notes: true
           files: out/*
 
-  docker-publish:
+  docker-rocm-amd64:
     runs-on: ubuntu-latest
+    outputs:
+      digest: ${{ steps.build.outputs.digest }}
     steps:
       - uses: actions/checkout@v4
       - uses: docker/setup-buildx-action@v3
@@ -382,13 +433,88 @@ jobs:
           registry: ghcr.io
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
-      - name: Build and push ROCm Docker image
+      - name: Build and push ROCm amd64 Docker image
+        id: build
         uses: docker/build-push-action@v6
         with:
           context: .
+          file: Dockerfile
+          platforms: linux/amd64
           push: true
-          cache-from: type=gha
-          cache-to: type=gha,mode=max
+          cache-from: type=gha,scope=rocm-amd64
+          cache-to: type=gha,mode=max,scope=rocm-amd64
           tags: |
-            ghcr.io/metaspartan/rad:latest
-            ghcr.io/metaspartan/rad:${{ github.ref_name }}
+            ghcr.io/metaspartan/rad:rocm
+            ghcr.io/metaspartan/rad:rocm-${{ github.ref_name }}
+
+  docker-cuda-amd64:
+    runs-on: ubuntu-latest
+    outputs:
+      digest: ${{ steps.build.outputs.digest }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: docker/setup-buildx-action@v3
+      - uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - name: Build and push CUDA amd64 Docker image by digest
+        id: build
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          file: Dockerfile.cuda
+          platforms: linux/amd64
+          outputs: type=image,name=ghcr.io/metaspartan/rad,push-by-digest=true,name-canonical=true,push=true
+          cache-from: type=gha,scope=cuda-amd64
+          cache-to: type=gha,mode=max,scope=cuda-amd64
+
+  docker-cuda-arm64:
+    runs-on: ubuntu-24.04-arm
+    outputs:
+      digest: ${{ steps.build.outputs.digest }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: docker/setup-buildx-action@v3
+      - uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - name: Build and push CUDA arm64 Docker image by digest
+        id: build
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          file: Dockerfile.cuda
+          platforms: linux/arm64
+          outputs: type=image,name=ghcr.io/metaspartan/rad,push-by-digest=true,name-canonical=true,push=true
+          cache-from: type=gha,scope=cuda-arm64
+          cache-to: type=gha,mode=max,scope=cuda-arm64
+
+  docker-manifest:
+    runs-on: ubuntu-latest
+    needs: [build-linux-rocm, docker-rocm-amd64, docker-cuda-amd64, docker-cuda-arm64]
+    steps:
+      - uses: docker/setup-buildx-action@v3
+      - uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - name: Publish multi-arch Docker manifests (linux/amd64 + linux/arm64)
+        run: |
+          TAG="${{ needs.build-linux-rocm.outputs.tag }}"
+          docker buildx imagetools create \
+            -t ghcr.io/metaspartan/rad:cuda \
+            -t "ghcr.io/metaspartan/rad:cuda-${TAG}" \
+            "ghcr.io/metaspartan/rad@${{ needs.docker-cuda-amd64.outputs.digest }}" \
+            "ghcr.io/metaspartan/rad@${{ needs.docker-cuda-arm64.outputs.digest }}"
+          docker buildx imagetools create \
+            -t ghcr.io/metaspartan/rad:latest \
+            -t "ghcr.io/metaspartan/rad:${TAG}" \
+            "ghcr.io/metaspartan/rad@${{ needs.docker-rocm-amd64.outputs.digest }}" \
+            "ghcr.io/metaspartan/rad@${{ needs.docker-cuda-arm64.outputs.digest }}"
+          docker buildx imagetools inspect ghcr.io/metaspartan/rad:cuda
+          docker buildx imagetools inspect ghcr.io/metaspartan/rad:latest

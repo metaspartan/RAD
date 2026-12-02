@@ -1,0 +1,27 @@
+services:
+  rad:
+    build:
+      context: .
+      dockerfile: Dockerfile.cuda
+    image: ghcr.io/metaspartan/rad:cuda
+    container_name: rad-serve-cuda
+    ports:
+      - "8088:8088"
+    deploy:
+      resources:
+        reservations:
+          devices:
+            - driver: nvidia
+              count: all
+              capabilities: [gpu]
+    ipc: host
+    shm_size: "16g"
+    volumes:
+      - "${RAD_MODELS_DIR:-./models}:/models:ro"
+    environment:
+      - NVIDIA_VISIBLE_DEVICES=all
+      - RAD_MODEL=/models/Inkling-2-Mini-UD-Q4_K_XL-v2.gguf
+      - RAD_CTX=32768
+      - RAD_MAX_SEQS=8
+      - RAD_PORT=8088
+    restart: unless-stopped

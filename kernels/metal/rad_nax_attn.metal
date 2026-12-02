@@ -77,15 +77,14 @@ kernel void mtl_nax_attn_tree_splitk(
     int t_lo = (sp == 0) ? pos0 : (t_start + (sp - 1) * chunk);
     int t_hi = (sp == 0) ? pos0 : min(pos0, t_lo + chunk);
     if (sp > 0 && t_lo >= t_hi) {
-        for (int r = int(sg); r < 32; r += 4) {
-            int g = row_base + r;
+        if (tid < 32u) {
+            int g = row_base + int(tid);
             if (g < total_rows) {
                 int qh = g / p.B;
                 int bt = g - qh * p.B;
                 int h = kv_h * 3 + qh;
                 ulong idx = (ulong(bt) * ulong(p.n_head) + ulong(h)) * ulong(p.n_splits) + ulong(sp);
-                if (lane == 0u) { sk_m[idx] = -1e30f; sk_l[idx] = 0.0f; }
-                reinterpret_cast<device float4*>(sk_o + idx * 128ul)[lane] = float4(0.0f);
+                sk_m[idx] = -2e30f;
             }
         }
         return;
@@ -814,15 +813,14 @@ kernel void mtl_nax_attn_tree_splitk_h16(
     int t_lo = (sp == 0) ? pos0 : (t_start + (sp - 1) * chunk);
     int t_hi = (sp == 0) ? pos0 : min(pos0, t_lo + chunk);
     if (sp > 0 && t_lo >= t_hi) {
-        for (int r = int(sg); r < 32; r += 4) {
-            int g = row_base + r;
+        if (tid < 32u) {
+            int g = row_base + int(tid);
             if (g < total_rows) {
                 int qh = g / p.B;
                 int bt = g - qh * p.B;
                 int h = kv_h * 3 + qh;
                 ulong idx = (ulong(bt) * ulong(p.n_head) + ulong(h)) * ulong(p.n_splits) + ulong(sp);
-                if (lane == 0u) { sk_m[idx] = -1e30f; sk_l[idx] = 0.0f; }
-                reinterpret_cast<device float4*>(sk_o + idx * 128ul)[lane] = float4(0.0f);
+                sk_m[idx] = -2e30f;
             }
         }
         return;
@@ -1254,12 +1252,13 @@ kernel void mtl_nax_dspark_attn_gqa_splitk(
     int c_lo = sp * chunk;
     int c_hi = min(ctx_n, c_lo + chunk);
     if (sp > 0 && c_lo >= c_hi) {
-        int h = kv_h * 4 + int(sg);
-        if (h < p.n_head) {
-            for (int bt = 0; bt < p.K_len; ++bt) {
-                ulong idx = (ulong(bt) * ulong(p.n_head) + ulong(h)) * ulong(p.n_splits) + ulong(sp);
-                if (lane == 0u) { sk_m[idx] = -1e30f; sk_l[idx] = 0.0f; }
-                reinterpret_cast<device float4*>(sk_o + idx * 128ul)[lane] = float4(0.0f);
+        if (lane == 0u) {
+            int h = kv_h * 4 + int(sg);
+            if (h < p.n_head) {
+                for (int bt = 0; bt < p.K_len; ++bt) {
+                    ulong idx = (ulong(bt) * ulong(p.n_head) + ulong(h)) * ulong(p.n_splits) + ulong(sp);
+                    sk_m[idx] = -2e30f;
+                }
             }
         }
         return;

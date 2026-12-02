@@ -3,8 +3,8 @@ services:
     build:
       context: .
       args:
-        RAD_ARCH: gfx1201
-    image: ghcr.io/metaspartan/rad:latest
+        RAD_ARCH: gfx906,gfx90a,gfx942,gfx1100,gfx1151,gfx1201
+    image: ghcr.io/metaspartan/rad:rocm
     container_name: rad-serve
     ports:
       - "8088:8088"

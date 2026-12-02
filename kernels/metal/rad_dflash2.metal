@@ -1020,17 +1020,19 @@ kernel void mtl_dflash2_select_tree(
 ) {
     threadgroup float cond_s[256];
     threadgroup float scores_s[16];
-    threadgroup int node_tok[16];
-    threadgroup int node_par[16];
-    threadgroup int node_dep[16];
-    threadgroup uint node_anc[16];
-    threadgroup float node_lp[16];
-    threadgroup float pool_lp[16][16];
-    threadgroup int pool_tok[16][16];
+    threadgroup int node_tok[32];
+    threadgroup int node_par[32];
+    threadgroup int node_dep[32];
+    threadgroup uint node_anc[32];
+    threadgroup float node_lp[32];
+    threadgroup float pool_lp[32][16];
+    threadgroup int pool_tok[32][16];
 
     float log_a = (p.evict_alpha > 0.0f) ? log(fmin(p.evict_alpha, 1.0f)) : 0.0f;
     pool_lp[tid >> 4][tid & 15u] = -1e30f;
     pool_tok[tid >> 4][tid & 15u] = 0;
+    pool_lp[(tid + 256u) >> 4][tid & 15u] = -1e30f;
+    pool_tok[(tid + 256u) >> 4][tid & 15u] = 0;
     if (tid == 0) {
         node_tok[0] = d_tree_toks[0];
         node_par[0] = -1;
@@ -1123,7 +1125,9 @@ kernel void mtl_dflash2_select_tree(
                 e_emit += fmin(1.0f, exp(node_lp[i] + float(node_dep[i]) * log_a));
                 int b_now = i + 1;
                 float cost = 0.0f;
-                if (b_now == 4) cost = 16.5f;
+                if (b_now == 2) cost = 14.5f;
+                else if (b_now == 3) cost = 15.5f;
+                else if (b_now == 4) cost = 16.5f;
                 else if (b_now == 5) cost = 17.3f;
                 else if (b_now == 6) cost = 18.2f;
                 else if (b_now == 7) cost = 19.1f;
@@ -1132,6 +1136,9 @@ kernel void mtl_dflash2_select_tree(
                 else if (b_now == 10) cost = 22.0f;
                 else if (b_now == 12) cost = 24.0f;
                 else if (b_now == 16) cost = 27.5f;
+                else if (b_now == 20) cost = 30.5f;
+                else if (b_now == 24) cost = 33.0f;
+                else if (b_now == 32) cost = 38.0f;
                 if (cost > 0.0f) {
                     float rate = e_emit / cost;
                     if (rate > best_rate) {
@@ -1436,13 +1443,34 @@ kernel void mtl_dspark_attn_splitk_reduce(
     int bt = int(tgid.y);
     if (h >= p.n_head || bt >= p.K_len) return;
     ulong base = (ulong(bt) * ulong(p.n_head) + ulong(h)) * ulong(p.n_splits);
-    float gm = -1e30f;
-    for (int s = 0; s < p.n_splits; ++s) gm = fmax(gm, sk_m[base + ulong(s)]);
+    float gm = sk_m[base];
+    for (int s = 1; s < p.n_splits; ++s) gm = fmax(gm, sk_m[base + ulong(s)]);
+    if (p.out_q8 == 2 || p.out_q8 == 0) {
+        float gl = 0.0f;
+        float4 go(0.0f);
+        for (int s = 0; s < p.n_splits; ++s) {
+            float ms = sk_m[base + ulong(s)];
+            if (ms <= -1e29f) continue;
+            float sc = exp2(ms - gm);
+            gl += sk_l[base + ulong(s)] * sc;
+            float4 ov = reinterpret_cast<const device float4*>(sk_o + (base + ulong(s)) * 128ul)[lane];
+            go = fma(ov, sc, go);
+        }
+        float4 res = go * (1.0f / gl);
+        int q_dim = p.n_head * p.dh;
+        if (p.out_q8 == 2) {
+            reinterpret_cast<device half4*>(reinterpret_cast<device half*>(out_buf) + ulong(bt) * ulong(q_dim) + ulong(h) * 128ul)[lane] = half4(res);
+        } else {
+            reinterpret_cast<device float4*>(reinterpret_cast<device float*>(out_buf) + ulong(bt) * ulong(q_dim) + ulong(h) * 128ul)[lane] = res;
+        }
+        return;
+    }
     int d0 = int(lane), d1 = int(lane) + 32, d2 = int(lane) + 64, d3 = int(lane) + 96;
     float gl = 0.0f, go0 = 0.0f, go1 = 0.0f, go2 = 0.0f, go3 = 0.0f;
     for (int s = 0; s < p.n_splits; ++s) {
         float ms = sk_m[base + ulong(s)];
-        float sc = (ms > -1e29f) ? exp2(ms - gm) : 0.0f;
+        if (ms <= -1e29f) continue;
+        float sc = exp2(ms - gm);
         gl += sk_l[base + ulong(s)] * sc;
         const device float* od = sk_o + (base + ulong(s)) * 128ul;
         go0 = fma(od[d0], sc, go0);
@@ -1453,18 +1481,10 @@ kernel void mtl_dspark_attn_splitk_reduce(
     float inv_l = 1.0f / gl;
     float r0 = go0 * inv_l, r1 = go1 * inv_l, r2 = go2 * inv_l, r3 = go3 * inv_l;
     int q_dim = p.n_head * p.dh;
-    if (p.out_q8 == 2) {
-        device half* oh = reinterpret_cast<device half*>(out_buf) + ulong(bt) * ulong(q_dim) + ulong(h) * 128ul;
-        oh[d0] = half(r0); oh[d1] = half(r1); oh[d2] = half(r2); oh[d3] = half(r3);
-    } else if (p.out_q8 == 1) {
-        int nblk = q_dim >> 5;
-        device q8_1_blk* dst = reinterpret_cast<device q8_1_blk*>(out_buf) + ulong(bt) * ulong(nblk) + ulong(h) * 4ul;
-        store_q8_1_from_simd(r0, lane, dst + 0);
-        store_q8_1_from_simd(r1, lane, dst + 1);
-        store_q8_1_from_simd(r2, lane, dst + 2);
-        store_q8_1_from_simd(r3, lane, dst + 3);
-    } else {
-        device float* oh = reinterpret_cast<device float*>(out_buf) + ulong(bt) * ulong(q_dim) + ulong(h) * 128ul;
-        oh[d0] = r0; oh[d1] = r1; oh[d2] = r2; oh[d3] = r3;
-    }
+    int nblk = q_dim >> 5;
+    device q8_1_blk* dst = reinterpret_cast<device q8_1_blk*>(out_buf) + ulong(bt) * ulong(nblk) + ulong(h) * 4ul;
+    store_q8_1_from_simd(r0, lane, dst + 0);
+    store_q8_1_from_simd(r1, lane, dst + 1);
+    store_q8_1_from_simd(r2, lane, dst + 2);
+    store_q8_1_from_simd(r3, lane, dst + 3);
 }

@@ -1,7 +1,8 @@
 FROM rocm/dev-ubuntu-24.04:10.2.0-full AS builder
 
-ARG RAD_ARCH=gfx1201
+ARG RAD_ARCH=gfx906,gfx90a,gfx942,gfx1100,gfx1151,gfx1201
 ENV ROCM_PATH=/opt/rocm
+ENV RAD_BACKEND=rocm
 
 RUN apt-get update && apt-get install -y --no-install-recommends \
     curl ca-certificates pkg-config libssl-dev \

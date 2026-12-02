@@ -711,13 +711,13 @@ impl InklingEngine {
             slot_sorted: DevBuf::new(mb * cfg.n_expert_used * 4).map_err(he)?,
             wt_sorted: DevBuf::new(mb * cfg.n_expert_used * 4).map_err(he)?,
             #[cfg(target_os = "macos")]
-            d_tree_parent: DevBuf::new(64).map_err(he)?,
+            d_tree_parent: DevBuf::new(128).map_err(he)?,
             #[cfg(target_os = "macos")]
-            d_tree_depth: DevBuf::new(64).map_err(he)?,
+            d_tree_depth: DevBuf::new(128).map_err(he)?,
             #[cfg(target_os = "macos")]
-            d_tree_anc: DevBuf::new(64).map_err(he)?,
+            d_tree_anc: DevBuf::new(128).map_err(he)?,
             #[cfg(target_os = "macos")]
-            d_tree_path: DevBuf::new(64).map_err(he)?,
+            d_tree_path: DevBuf::new(128).map_err(he)?,
         };
 
         extern "C" {

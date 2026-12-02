@@ -369,15 +369,15 @@ impl DFlash2Drafter {
                 .and_then(|s| s.parse().ok())
                 .unwrap_or(if cfg!(target_os = "macos") { 0.92f32 } else { 0.0f32 }),
             #[cfg(target_os = "macos")]
-            d_tree_toks: DevBuf::new(64).map_err(he)?,
+            d_tree_toks: DevBuf::new(128).map_err(he)?,
             #[cfg(target_os = "macos")]
-            d_tree_parent: DevBuf::new(64).map_err(he)?,
+            d_tree_parent: DevBuf::new(128).map_err(he)?,
             #[cfg(target_os = "macos")]
-            d_tree_depth: DevBuf::new(64).map_err(he)?,
+            d_tree_depth: DevBuf::new(128).map_err(he)?,
             #[cfg(target_os = "macos")]
-            d_tree_anc: DevBuf::new(64).map_err(he)?,
+            d_tree_anc: DevBuf::new(128).map_err(he)?,
             #[cfg(target_os = "macos")]
-            d_tree_path: DevBuf::new(64).map_err(he)?,
+            d_tree_path: DevBuf::new(128).map_err(he)?,
             #[cfg(target_os = "macos")]
             tree_draft_graphs: HashMap::new(),
             #[cfg(target_os = "macos")]
@@ -1204,7 +1204,7 @@ impl DFlash2Drafter {
     }
 
     pub fn tree_b(&self) -> usize {
-        if cfg!(target_os = "macos") && self.tree_b >= 2 && self.tree_b <= 16 {
+        if cfg!(target_os = "macos") && self.tree_b >= 2 && self.tree_b <= 32 {
             self.tree_b
         } else {
             0
@@ -1289,7 +1289,7 @@ impl DFlash2Drafter {
         stream: HipStream,
     ) -> Result<(*const core::ffi::c_void, *const i32, *const i32, *const u32, usize)> {
         let k_len = k_len.min(self.block_size);
-        let tb = self.tree_b.clamp(2, 16);
+        let tb = self.tree_b.clamp(2, 32);
         let pos0 = if seq == 0 { self.ctx_len } else { self.seq_ctx_len[seq] };
         let key = (seq, k_len);
         if !self.tree_draft_graphs.contains_key(&key) {
