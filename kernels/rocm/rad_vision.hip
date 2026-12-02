@@ -1,11 +1,8 @@
-#include <hip/hip_runtime.h>
-#include <hip/hip_fp16.h>
-#include <stdint.h>
+#include "rad_rocm_arch.cuh"
 #include <math.h>
 
-#if defined(RAD_GFX12) || defined(__gfx1200__) || defined(__gfx1201__)
-typedef _Float16 vis_f16x8 __attribute__((ext_vector_type(8)));
-typedef float vis_f32x8 __attribute__((ext_vector_type(8)));
+typedef wmma_h8_v vis_f16x8;
+typedef wmma_f8_v vis_f32x8;
 
 extern "C" __global__ void gemm_f16_bias_wmma_k(const __half* __restrict__ W,
                                                 const float* __restrict__ bias,
@@ -50,10 +47,10 @@ extern "C" __global__ void gemm_f16_bias_wmma_k(const __half* __restrict__ W,
                 b0[i] = smB[wn + lrow][kbase + i];
                 b1[i] = smB[wn + 16 + lrow][kbase + i];
             }
-            c00 = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32_gfx12(a0, b0, c00);
-            c01 = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32_gfx12(a0, b1, c01);
-            c10 = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32_gfx12(a1, b0, c10);
-            c11 = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32_gfx12(a1, b1, c11);
+            c00 = rad_wmma_f32_16x16x16_f16(a0, b0, c00);
+            c01 = rad_wmma_f32_16x16x16_f16(a0, b1, c01);
+            c10 = rad_wmma_f32_16x16x16_f16(a1, b0, c10);
+            c11 = rad_wmma_f32_16x16x16_f16(a1, b1, c11);
         }
         __syncthreads();
     }
@@ -72,7 +69,6 @@ extern "C" __global__ void gemm_f16_bias_wmma_k(const __half* __restrict__ W,
         if (r1 < B && gn1 < N) Y[(size_t)r1 * N + gn1] = c11[i] + b_val1;
     }
 }
-#endif
 
 extern "C" __global__ void gemm_f16_bias_k(const __half* __restrict__ W,
                                            const float* __restrict__ bias,
@@ -213,7 +209,6 @@ extern "C" __global__ void vit_qkv_rope_f16_k(const float* __restrict__ Q,
     Vh[dst_base + d + 32] = __float2half(vp[d + 32]);
 }
 
-#if defined(RAD_GFX12) || defined(__gfx1200__) || defined(__gfx1201__)
 extern "C" __global__ void vit_attn_wmma_f16_k(const __half* __restrict__ Qh,
                                                const __half* __restrict__ Kh,
                                                const __half* __restrict__ Vh,
@@ -276,7 +271,7 @@ extern "C" __global__ void vit_attn_wmma_f16_k(const __half* __restrict__ Qh,
                 aq[i] = sm_q[q_row_off + lrow][kb + i];
                 bk[i] = sm_k[k_col_off + lrow][kb + i];
             }
-            s_acc = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32_gfx12(aq, bk, s_acc);
+            s_acc = rad_wmma_f32_16x16x16_f16(aq, bk, s_acc);
         }
 #pragma unroll
         for (int i = 0; i < 8; ++i) {
@@ -326,8 +321,8 @@ extern "C" __global__ void vit_attn_wmma_f16_k(const __half* __restrict__ Qh,
                 bv0[i] = sm_v[kb + i][d_off0 + lrow];
                 bv1[i] = sm_v[kb + i][d_off1 + lrow];
             }
-            acc_o0 = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32_gfx12(ap, bv0, acc_o0);
-            acc_o1 = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32_gfx12(ap, bv1, acc_o1);
+            acc_o0 = rad_wmma_f32_16x16x16_f16(ap, bv0, acc_o0);
+            acc_o1 = rad_wmma_f32_16x16x16_f16(ap, bv1, acc_o1);
         }
         __syncthreads();
     }
@@ -348,7 +343,6 @@ extern "C" __global__ void vit_attn_wmma_f16_k(const __half* __restrict__ Qh,
         }
     }
 }
-#endif
 
 extern "C" __global__ void vit_attn_f32_k(const float* __restrict__ Q,
                                           const float* __restrict__ K,
@@ -450,13 +444,11 @@ static __half* g_rocm_vis_qkv = nullptr;
 static size_t g_rocm_vis_qkv_cap = 0;
 
 extern "C" int rad_gemm_f16_bias(hipStream_t s, const __half* W, const float* bias, const float* X, float* Y, int N, int K, int B) {
-#if defined(RAD_GFX12) || defined(__gfx1200__) || defined(__gfx1201__)
     if (B >= 32 && (K & 15) == 0) {
         dim3 grid((N + 63) / 64, (B + 63) / 64);
         gemm_f16_bias_wmma_k<<<grid, dim3(128), 0, s>>>(W, bias, X, Y, N, K, B);
         return 0;
     }
-#endif
     dim3 grid((N + 15) / 16, (B + 15) / 16);
     gemm_f16_bias_k<<<grid, dim3(256), 0, s>>>(W, bias, X, Y, N, K, B);
     return 0;
@@ -478,7 +470,6 @@ extern "C" int rad_ls_res_add_f32(hipStream_t s, float* X, const float* delta, c
 }
 
 extern "C" int rad_vit_attn_f32(hipStream_t s, const float* Q, const float* K, const float* V, float* O, int seq_len, int n_head, int dh) {
-#if defined(RAD_GFX12) || defined(__gfx1200__) || defined(__gfx1201__)
     if (dh == 64 && seq_len >= 32) {
         int seq_pad = (seq_len + 31) & ~31;
         size_t one = (size_t)n_head * seq_pad * 64;
@@ -497,7 +488,6 @@ extern "C" int rad_vit_attn_f32(hipStream_t s, const float* Q, const float* K, c
         vit_attn_wmma_f16_k<<<dim3(n_head, (seq_len + 31) / 32), dim3(128), 0, s>>>(qh, kh, vh, O, seq_len, seq_pad, n_head);
         return 0;
     }
-#endif
     vit_attn_f32_k<<<dim3(n_head, (seq_len + 3) / 4), dim3(128), 0, s>>>(Q, K, V, O, seq_len, n_head, dh);
     return 0;
 }

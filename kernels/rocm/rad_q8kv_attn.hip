@@ -185,7 +185,7 @@ __global__ void attn_b8_gqa3_flash_split_q8kv_t(const float* __restrict__ Q,
                     int dbase = db * 16 + half * 8;
 #pragma unroll
                     for (int j = 0; j < 8; ++j) kv_v[j] = sm_u.kv.k[tg][col][dbase + j];
-                    s_v = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32_gfx12(kv_v, q_reg[db], s_v);
+                    s_v = rad_wmma_f32_16x16x16_f16(kv_v, q_reg[db], s_v);
                 }
 
                 float local_max = -1e30f;
@@ -253,7 +253,7 @@ __global__ void attn_b8_gqa3_flash_split_q8kv_t(const float* __restrict__ Q,
                     int d_row = db * 16 + col;
 #pragma unroll
                     for (int j = 0; j < 8; ++j) vt_v[j] = sm_u.kv.vt[tg][d_row][half * 8 + j];
-                    o_acc[db] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32_gfx12(vt_v, p_reg, o_acc[db]);
+                    o_acc[db] = rad_wmma_f32_16x16x16_f16(vt_v, p_reg, o_acc[db]);
                 }
             }
             __syncthreads();
@@ -466,7 +466,7 @@ extern "C" __global__ void attn_b48_gqa3_flash_split_q8kv_k(const float* __restr
                     int dbase = db * 16 + half * 8;
 #pragma unroll
                     for (int j = 0; j < 8; ++j) kv_v[j] = sm_k[sub_off + col][dbase + j];
-                    s_v = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32_gfx12(kv_v, q_reg[db], s_v);
+                    s_v = rad_wmma_f32_16x16x16_f16(kv_v, q_reg[db], s_v);
                 }
 
                 float local_max = -1e30f;
@@ -534,7 +534,7 @@ extern "C" __global__ void attn_b48_gqa3_flash_split_q8kv_k(const float* __restr
                     int d_row = db * 16 + col;
 #pragma unroll
                     for (int j = 0; j < 8; ++j) vt_v[j] = sm_vt[d_row][sub_off + half * 8 + j];
-                    o_acc[db] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32_gfx12(vt_v, p_reg, o_acc[db]);
+                    o_acc[db] = rad_wmma_f32_16x16x16_f16(vt_v, p_reg, o_acc[db]);
                 }
             }
             __syncthreads();
@@ -929,7 +929,7 @@ __global__ void attn_batch_gqa3_flash_q8kv_t(const float* __restrict__ Q,
                 int dbase = db * 16 + half * 8;
 #pragma unroll
                 for (int j = 0; j < 8; ++j) kv_v[j] = sm_k[sub_off + col][dbase + j];
-                s_v = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32_gfx12(kv_v, q_reg[db], s_v);
+                s_v = rad_wmma_f32_16x16x16_f16(kv_v, q_reg[db], s_v);
             }
 
             float local_max = -1e30f;
@@ -997,7 +997,7 @@ __global__ void attn_batch_gqa3_flash_q8kv_t(const float* __restrict__ Q,
                 int d_row = db * 16 + col;
 #pragma unroll
                 for (int j = 0; j < 8; ++j) vt_v[j] = sm_vt[d_row][sub_off + half * 8 + j];
-                o_acc[db] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32_gfx12(vt_v, p_reg, o_acc[db]);
+                o_acc[db] = rad_wmma_f32_16x16x16_f16(vt_v, p_reg, o_acc[db]);
             }
         }
         __syncthreads();
@@ -1145,7 +1145,7 @@ extern "C" __global__ void attn_batch_gated_flash_q8kv_k(const float* __restrict
             int dbase = db * 16 + half * 8;
 #pragma unroll
             for (int j = 0; j < 8; ++j) kv_v[j] = sm_k[col][dbase + j];
-            s_v = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32_gfx12(kv_v, q_reg[db], s_v);
+            s_v = rad_wmma_f32_16x16x16_f16(kv_v, q_reg[db], s_v);
         }
 
         float local_max = -1e30f;
@@ -1198,7 +1198,7 @@ extern "C" __global__ void attn_batch_gated_flash_q8kv_k(const float* __restrict
             int d_row = db * 16 + col;
 #pragma unroll
             for (int j = 0; j < 8; ++j) vt_v[j] = sm_vt[d_row][half * 8 + j];
-            o_acc[db] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32_gfx12(vt_v, p_reg, o_acc[db]);
+            o_acc[db] = rad_wmma_f32_16x16x16_f16(vt_v, p_reg, o_acc[db]);
         }
         __syncthreads();
     }

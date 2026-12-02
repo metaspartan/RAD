@@ -320,7 +320,7 @@ extern "C" __global__ void rad_flux_bidir_attn_wmma_k(
                 int dbase = db * 16 + half * 8;
 #pragma unroll
                 for (int j = 0; j < 8; ++j) kv_v[j] = sm_k[sub_off + col][dbase + j];
-                s_v = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32_gfx12(kv_v, q_reg[db], s_v);
+                s_v = rad_wmma_f32_16x16x16_f16(kv_v, q_reg[db], s_v);
             }
 
             float local_max = -1e30f;
@@ -361,7 +361,7 @@ extern "C" __global__ void rad_flux_bidir_attn_wmma_k(
                 int d_row = db * 16 + col;
 #pragma unroll
                 for (int j = 0; j < 8; ++j) vt_v[j] = sm_vt[d_row][sub_off + half * 8 + j];
-                o_acc[db] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32_gfx12(vt_v, p_reg, o_acc[db]);
+                o_acc[db] = rad_wmma_f32_16x16x16_f16(vt_v, p_reg, o_acc[db]);
             }
         }
         __syncthreads();
@@ -688,10 +688,10 @@ extern "C" __global__ void rad_vae_wmma_gemm_f16_k(
                 x0[j] = sm_x[rm0][koff + j];
                 x1[j] = sm_x[rm1][koff + j];
             }
-            acc00 = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32_gfx12(w0, x0, acc00);
-            acc01 = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32_gfx12(w1, x0, acc01);
-            acc10 = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32_gfx12(w0, x1, acc10);
-            acc11 = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32_gfx12(w1, x1, acc11);
+            acc00 = rad_wmma_f32_16x16x16_f16(w0, x0, acc00);
+            acc01 = rad_wmma_f32_16x16x16_f16(w1, x0, acc01);
+            acc10 = rad_wmma_f32_16x16x16_f16(w0, x1, acc10);
+            acc11 = rad_wmma_f32_16x16x16_f16(w1, x1, acc11);
         }
         __syncthreads();
     }
@@ -859,7 +859,7 @@ extern "C" __global__ void rad_vae_mid_attn_wmma_k(
                     wmma_h8_v kv_v;
 #pragma unroll
                     for (int j = 0; j < 8; ++j) kv_v[j] = sm_k[sub * 16 + col][dbase + j];
-                    s_all[sub] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32_gfx12(kv_v, q_v, s_all[sub]);
+                    s_all[sub] = rad_wmma_f32_16x16x16_f16(kv_v, q_v, s_all[sub]);
                 }
             }
             __syncthreads();
@@ -923,7 +923,7 @@ extern "C" __global__ void rad_vae_mid_attn_wmma_k(
                 int d_row = db * 16 + col;
 #pragma unroll
                 for (int j = 0; j < 8; ++j) vt_v[j] = sm_vt[d_row][sub_off + half * 8 + j];
-                o_acc[db] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32_gfx12(vt_v, p_reg, o_acc[db]);
+                o_acc[db] = rad_wmma_f32_16x16x16_f16(vt_v, p_reg, o_acc[db]);
             }
         }
         __syncthreads();
@@ -1147,7 +1147,7 @@ extern "C" __global__ void rad_flux_bidir_attn_wmma_h16_k(
                 const _Float16* kp = reinterpret_cast<const _Float16*>(&kv8);
 #pragma unroll
                 for (int j = 0; j < 8; ++j) kv_v[j] = kp[j];
-                s_v = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32_gfx12(kv_v, q_reg[db], s_v);
+                s_v = rad_wmma_f32_16x16x16_f16(kv_v, q_reg[db], s_v);
             }
 
             float local_max = -1e30f;
@@ -1190,7 +1190,7 @@ extern "C" __global__ void rad_flux_bidir_attn_wmma_h16_k(
                 const _Float16* vtp = reinterpret_cast<const _Float16*>(&vt8);
 #pragma unroll
                 for (int j = 0; j < 8; ++j) vt_v[j] = vtp[j];
-                o_acc[db] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32_gfx12(vt_v, p_reg, o_acc[db]);
+                o_acc[db] = rad_wmma_f32_16x16x16_f16(vt_v, p_reg, o_acc[db]);
             }
         }
         __syncthreads();
@@ -1322,9 +1322,8 @@ int rad_vae_patchify_bn(hipStream_t s, const float* latents, const float* bn_mea
 
 }
 
-#ifdef RAD_GFX12
-typedef int32_t wmma_i2_f __attribute__((ext_vector_type(2)));
-typedef int32_t wmma_i8_f __attribute__((ext_vector_type(8)));
+typedef wmma_i2_v wmma_i2_f;
+typedef wmma_i8_v wmma_i8_f;
 
 struct RocmW8Entry {
     int8_t* w;
@@ -1511,8 +1510,8 @@ extern "C" __global__ void rocm_gemm_w8a8_wmma128_k(
             #pragma unroll
             for (int j = 0; j < 4; ++j) {
                 wmma_i2_f bw = {sm_w[cur][wn0 + j * 16][ko], sm_w[cur][wn0 + j * 16][ko + 1]};
-                c0[j] = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32_gfx12(true, ax0, true, bw, c0[j], false);
-                c1[j] = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32_gfx12(true, ax1, true, bw, c1[j], false);
+                c0[j] = rad_wmma_i32_16x16x16_iu8(true, ax0, true, bw, c0[j], false);
+                c1[j] = rad_wmma_i32_16x16x16_iu8(true, ax1, true, bw, c1[j], false);
             }
         }
         if (k0 + 32 < k) __syncthreads();
@@ -1612,19 +1611,6 @@ extern "C" int rad_cache_clear() {
     g_rocm_vae_wf16.clear();
     return 0;
 }
-#else
-extern "C" int rad_rocm_gemm_q4_w8a8(hipStream_t, const uint8_t*, const void*, float*, int, int, int) {
-    return 0;
-}
-extern "C" int rad_cache_clear() {
-    (void)hipDeviceSynchronize();
-    for (auto& kv : g_rocm_vae_wf16) {
-        if (kv.second) (void)hipFree(kv.second);
-    }
-    g_rocm_vae_wf16.clear();
-    return 0;
-}
-#endif
 
 extern "C" __global__ void rocm_gqa_decode_dpos_k(
     const float* __restrict__ Q,

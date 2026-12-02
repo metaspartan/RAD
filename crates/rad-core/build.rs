@@ -523,6 +523,7 @@ fn build_universal_shim_windows(manifest_dir: &Path) {
     extern "system" {{
         fn LoadLibraryA(name: *const u8) -> *mut c_void;
         fn LoadLibraryExA(name: *const u8, file: *mut c_void, flags: u32) -> *mut c_void;
+        fn GetModuleHandleA(name: *const u8) -> *mut c_void;
         fn GetProcAddress(module: *mut c_void, name: *const u8) -> *const c_void;
         fn GetModuleFileNameA(module: *mut c_void, buf: *mut u8, size: u32) -> u32;
         fn SetDllDirectoryA(path: *const u8) -> i32;
@@ -595,6 +596,12 @@ fn build_universal_shim_windows(manifest_dir: &Path) {
     }}
 
     fn open_rocm_runtime() -> *mut c_void {{
+        for name in ["amdhip64_7.dll", "amdhip64_6.dll", "amdhip64.dll"] {{
+            if let Ok(c) = CString::new(name) {{
+                let h = unsafe {{ GetModuleHandleA(c.as_ptr() as *const u8) }};
+                if !h.is_null() {{ return h; }}
+            }}
+        }}
         if let Ok(r) = std::env::var("ROCM_PATH").or_else(|_| std::env::var("HIP_PATH")) {{
             let bin = PathBuf::from(r).join("bin");
             for name in ["amdhip64_7.dll", "amdhip64_6.dll", "amdhip64.dll"] {{

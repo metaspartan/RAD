@@ -125,7 +125,7 @@ extern "C" __global__ void gemm_q8_0_sudot4_k(const uint8_t* __restrict__ W,
             int32_t sumi = 0;
 #pragma unroll
             for (int j = 0; j < 8; ++j) {
-                sumi = __builtin_amdgcn_sudot4(true, wq[j], true, xb.q[j], sumi, false);
+                sumi = rad_sudot4(true, wq[j], true, xb.q[j], sumi, false);
             }
             acc[m] = fmaf(dw * xb.d, (float)sumi, acc[m]);
         }
@@ -191,22 +191,22 @@ __global__ __launch_bounds__(256) void gemm_q4_0_sudot4_nt8_k(const uint8_t* __r
             for (int m = 0; m < NT; ++m) {
                 const q8_1_blk xb = sm_x[m][lane8];
                 int32_t sa = 0, sb = 0;
-                sa = __builtin_amdgcn_sudot4(false, wa0, true, xb.q[0], sa, false);
-                sb = __builtin_amdgcn_sudot4(false, wb0, true, xb.q[0], sb, false);
-                sa = __builtin_amdgcn_sudot4(false, wa1, true, xb.q[1], sa, false);
-                sb = __builtin_amdgcn_sudot4(false, wb1, true, xb.q[1], sb, false);
-                sa = __builtin_amdgcn_sudot4(false, wa2, true, xb.q[2], sa, false);
-                sb = __builtin_amdgcn_sudot4(false, wb2, true, xb.q[2], sb, false);
-                sa = __builtin_amdgcn_sudot4(false, wa3, true, xb.q[3], sa, false);
-                sb = __builtin_amdgcn_sudot4(false, wb3, true, xb.q[3], sb, false);
-                sa = __builtin_amdgcn_sudot4(false, wa4, true, xb.q[4], sa, false);
-                sb = __builtin_amdgcn_sudot4(false, wb4, true, xb.q[4], sb, false);
-                sa = __builtin_amdgcn_sudot4(false, wa5, true, xb.q[5], sa, false);
-                sb = __builtin_amdgcn_sudot4(false, wb5, true, xb.q[5], sb, false);
-                sa = __builtin_amdgcn_sudot4(false, wa6, true, xb.q[6], sa, false);
-                sb = __builtin_amdgcn_sudot4(false, wb6, true, xb.q[6], sb, false);
-                sa = __builtin_amdgcn_sudot4(false, wa7, true, xb.q[7], sa, false);
-                sb = __builtin_amdgcn_sudot4(false, wb7, true, xb.q[7], sb, false);
+                sa = rad_sudot4(false, wa0, true, xb.q[0], sa, false);
+                sb = rad_sudot4(false, wb0, true, xb.q[0], sb, false);
+                sa = rad_sudot4(false, wa1, true, xb.q[1], sa, false);
+                sb = rad_sudot4(false, wb1, true, xb.q[1], sb, false);
+                sa = rad_sudot4(false, wa2, true, xb.q[2], sa, false);
+                sb = rad_sudot4(false, wb2, true, xb.q[2], sb, false);
+                sa = rad_sudot4(false, wa3, true, xb.q[3], sa, false);
+                sb = rad_sudot4(false, wb3, true, xb.q[3], sb, false);
+                sa = rad_sudot4(false, wa4, true, xb.q[4], sa, false);
+                sb = rad_sudot4(false, wb4, true, xb.q[4], sb, false);
+                sa = rad_sudot4(false, wa5, true, xb.q[5], sa, false);
+                sb = rad_sudot4(false, wb5, true, xb.q[5], sb, false);
+                sa = rad_sudot4(false, wa6, true, xb.q[6], sa, false);
+                sb = rad_sudot4(false, wb6, true, xb.q[6], sb, false);
+                sa = rad_sudot4(false, wa7, true, xb.q[7], sa, false);
+                sb = rad_sudot4(false, wb7, true, xb.q[7], sb, false);
                 float x8 = (float)(8 * xb.s);
                 a0[m] = fmaf(dwa * xb.d, (float)sa - x8, a0[m]);
                 a1[m] = fmaf(dwb * xb.d, (float)sb - x8, a1[m]);
@@ -275,14 +275,14 @@ __global__ void gemm_q4_0_sudot4_nt_k(const uint8_t* __restrict__ W,
             for (int m = 0; m < NT; ++m) {
                 const q8_1_blk xb = sm_x[m][lane];
                 int32_t sumi = 0;
-                sumi = __builtin_amdgcn_sudot4(false, w0, true, xb.q[0], sumi, false);
-                sumi = __builtin_amdgcn_sudot4(false, w1, true, xb.q[1], sumi, false);
-                sumi = __builtin_amdgcn_sudot4(false, w2, true, xb.q[2], sumi, false);
-                sumi = __builtin_amdgcn_sudot4(false, w3, true, xb.q[3], sumi, false);
-                sumi = __builtin_amdgcn_sudot4(false, w4, true, xb.q[4], sumi, false);
-                sumi = __builtin_amdgcn_sudot4(false, w5, true, xb.q[5], sumi, false);
-                sumi = __builtin_amdgcn_sudot4(false, w6, true, xb.q[6], sumi, false);
-                sumi = __builtin_amdgcn_sudot4(false, w7, true, xb.q[7], sumi, false);
+                sumi = rad_sudot4(false, w0, true, xb.q[0], sumi, false);
+                sumi = rad_sudot4(false, w1, true, xb.q[1], sumi, false);
+                sumi = rad_sudot4(false, w2, true, xb.q[2], sumi, false);
+                sumi = rad_sudot4(false, w3, true, xb.q[3], sumi, false);
+                sumi = rad_sudot4(false, w4, true, xb.q[4], sumi, false);
+                sumi = rad_sudot4(false, w5, true, xb.q[5], sumi, false);
+                sumi = rad_sudot4(false, w6, true, xb.q[6], sumi, false);
+                sumi = rad_sudot4(false, w7, true, xb.q[7], sumi, false);
                 acc[m] = fmaf(dw * xb.d, (float)(sumi - 8 * xb.s), acc[m]);
             }
         }
@@ -324,14 +324,14 @@ extern "C" __global__ void gemm_q4_0_sudot4_k(const uint8_t* __restrict__ W,
         for (int m = 0; m < n_t; ++m) {
             const q8_1_blk xb = Xq[(size_t)(t0 + m) * nblk + b];
             int32_t sumi = 0;
-            sumi = __builtin_amdgcn_sudot4(false, w0, true, xb.q[0], sumi, false);
-            sumi = __builtin_amdgcn_sudot4(false, w1, true, xb.q[1], sumi, false);
-            sumi = __builtin_amdgcn_sudot4(false, w2, true, xb.q[2], sumi, false);
-            sumi = __builtin_amdgcn_sudot4(false, w3, true, xb.q[3], sumi, false);
-            sumi = __builtin_amdgcn_sudot4(false, w4, true, xb.q[4], sumi, false);
-            sumi = __builtin_amdgcn_sudot4(false, w5, true, xb.q[5], sumi, false);
-            sumi = __builtin_amdgcn_sudot4(false, w6, true, xb.q[6], sumi, false);
-            sumi = __builtin_amdgcn_sudot4(false, w7, true, xb.q[7], sumi, false);
+            sumi = rad_sudot4(false, w0, true, xb.q[0], sumi, false);
+            sumi = rad_sudot4(false, w1, true, xb.q[1], sumi, false);
+            sumi = rad_sudot4(false, w2, true, xb.q[2], sumi, false);
+            sumi = rad_sudot4(false, w3, true, xb.q[3], sumi, false);
+            sumi = rad_sudot4(false, w4, true, xb.q[4], sumi, false);
+            sumi = rad_sudot4(false, w5, true, xb.q[5], sumi, false);
+            sumi = rad_sudot4(false, w6, true, xb.q[6], sumi, false);
+            sumi = rad_sudot4(false, w7, true, xb.q[7], sumi, false);
             acc[m] = fmaf(dw * xb.d, (float)(sumi - 8 * xb.s), acc[m]);
         }
     }
@@ -836,14 +836,14 @@ __global__ void dflash2_qkv_q4_nt_k(const uint8_t* __restrict__ wq,
             for (int m = 0; m < NT; ++m) {
                 const q8_1_blk xb = sm_x[m][lane8];
                 int32_t sumi = 0;
-                sumi = __builtin_amdgcn_sudot4(false, w0, true, xb.q[0], sumi, false);
-                sumi = __builtin_amdgcn_sudot4(false, w1, true, xb.q[1], sumi, false);
-                sumi = __builtin_amdgcn_sudot4(false, w2, true, xb.q[2], sumi, false);
-                sumi = __builtin_amdgcn_sudot4(false, w3, true, xb.q[3], sumi, false);
-                sumi = __builtin_amdgcn_sudot4(false, w4, true, xb.q[4], sumi, false);
-                sumi = __builtin_amdgcn_sudot4(false, w5, true, xb.q[5], sumi, false);
-                sumi = __builtin_amdgcn_sudot4(false, w6, true, xb.q[6], sumi, false);
-                sumi = __builtin_amdgcn_sudot4(false, w7, true, xb.q[7], sumi, false);
+                sumi = rad_sudot4(false, w0, true, xb.q[0], sumi, false);
+                sumi = rad_sudot4(false, w1, true, xb.q[1], sumi, false);
+                sumi = rad_sudot4(false, w2, true, xb.q[2], sumi, false);
+                sumi = rad_sudot4(false, w3, true, xb.q[3], sumi, false);
+                sumi = rad_sudot4(false, w4, true, xb.q[4], sumi, false);
+                sumi = rad_sudot4(false, w5, true, xb.q[5], sumi, false);
+                sumi = rad_sudot4(false, w6, true, xb.q[6], sumi, false);
+                sumi = rad_sudot4(false, w7, true, xb.q[7], sumi, false);
                 acc[m] = fmaf(dw * xb.d, (float)(sumi - 8 * xb.s), acc[m]);
             }
         }
@@ -942,16 +942,16 @@ extern "C" __global__ void moe_gu_nvfp4_sudot4_k(const uint8_t* __restrict__ W,
                     const q8_1_blk& xb = Xq[(size_t)tids[m] * q8_nblk + xb_idx];
                     int32_t x0 = xb.q[qoff + 0], x1 = xb.q[qoff + 1], x2 = xb.q[qoff + 2], x3 = xb.q[qoff + 3];
                     int32_t sg_i = 0;
-                    sg_i = __builtin_amdgcn_sudot4(true, glo0, true, x0, sg_i, false);
-                    sg_i = __builtin_amdgcn_sudot4(true, glo1, true, x1, sg_i, false);
-                    sg_i = __builtin_amdgcn_sudot4(true, ghi0, true, x2, sg_i, false);
-                    sg_i = __builtin_amdgcn_sudot4(true, ghi1, true, x3, sg_i, false);
+                    sg_i = rad_sudot4(true, glo0, true, x0, sg_i, false);
+                    sg_i = rad_sudot4(true, glo1, true, x1, sg_i, false);
+                    sg_i = rad_sudot4(true, ghi0, true, x2, sg_i, false);
+                    sg_i = rad_sudot4(true, ghi1, true, x3, sg_i, false);
                     ag[m] = fmaf(dg * xb.d, (float)sg_i, ag[m]);
                     int32_t su_i = 0;
-                    su_i = __builtin_amdgcn_sudot4(true, ulo0, true, x0, su_i, false);
-                    su_i = __builtin_amdgcn_sudot4(true, ulo1, true, x1, su_i, false);
-                    su_i = __builtin_amdgcn_sudot4(true, uhi0, true, x2, su_i, false);
-                    su_i = __builtin_amdgcn_sudot4(true, uhi1, true, x3, su_i, false);
+                    su_i = rad_sudot4(true, ulo0, true, x0, su_i, false);
+                    su_i = rad_sudot4(true, ulo1, true, x1, su_i, false);
+                    su_i = rad_sudot4(true, uhi0, true, x2, su_i, false);
+                    su_i = rad_sudot4(true, uhi1, true, x3, su_i, false);
                     au[m] = fmaf(du * xb.d, (float)su_i, au[m]);
                 }
             }
@@ -1023,10 +1023,10 @@ extern "C" __global__ void moe_dn_nvfp4_sudot4_k(const uint8_t* __restrict__ W,
                 for (int m = 0; m < nt; ++m) {
                     const q8_1_blk& ab = act_q[((size_t)tids[m] * n_used + sids[m]) * q8_nblk + ab_idx];
                     int32_t sumi = 0;
-                    sumi = __builtin_amdgcn_sudot4(true, wlo0, true, ab.q[qoff + 0], sumi, false);
-                    sumi = __builtin_amdgcn_sudot4(true, wlo1, true, ab.q[qoff + 1], sumi, false);
-                    sumi = __builtin_amdgcn_sudot4(true, whi0, true, ab.q[qoff + 2], sumi, false);
-                    sumi = __builtin_amdgcn_sudot4(true, whi1, true, ab.q[qoff + 3], sumi, false);
+                    sumi = rad_sudot4(true, wlo0, true, ab.q[qoff + 0], sumi, false);
+                    sumi = rad_sudot4(true, wlo1, true, ab.q[qoff + 1], sumi, false);
+                    sumi = rad_sudot4(true, whi0, true, ab.q[qoff + 2], sumi, false);
+                    sumi = rad_sudot4(true, whi1, true, ab.q[qoff + 3], sumi, false);
                     acc[m] = fmaf(dw * ab.d, (float)sumi, acc[m]);
                 }
             }
@@ -1099,14 +1099,14 @@ __global__ void gemm_q8_0_sudot4_nt8_k(const uint8_t* __restrict__ W,
         for (int m = 0; m < NT; ++m) {
             const q8_1_blk& xb = Xq[(size_t)m * nblk + b];
             int32_t sumi = 0;
-            sumi = __builtin_amdgcn_sudot4(true, wq[0], true, xb.q[0], sumi, false);
-            sumi = __builtin_amdgcn_sudot4(true, wq[1], true, xb.q[1], sumi, false);
-            sumi = __builtin_amdgcn_sudot4(true, wq[2], true, xb.q[2], sumi, false);
-            sumi = __builtin_amdgcn_sudot4(true, wq[3], true, xb.q[3], sumi, false);
-            sumi = __builtin_amdgcn_sudot4(true, wq[4], true, xb.q[4], sumi, false);
-            sumi = __builtin_amdgcn_sudot4(true, wq[5], true, xb.q[5], sumi, false);
-            sumi = __builtin_amdgcn_sudot4(true, wq[6], true, xb.q[6], sumi, false);
-            sumi = __builtin_amdgcn_sudot4(true, wq[7], true, xb.q[7], sumi, false);
+            sumi = rad_sudot4(true, wq[0], true, xb.q[0], sumi, false);
+            sumi = rad_sudot4(true, wq[1], true, xb.q[1], sumi, false);
+            sumi = rad_sudot4(true, wq[2], true, xb.q[2], sumi, false);
+            sumi = rad_sudot4(true, wq[3], true, xb.q[3], sumi, false);
+            sumi = rad_sudot4(true, wq[4], true, xb.q[4], sumi, false);
+            sumi = rad_sudot4(true, wq[5], true, xb.q[5], sumi, false);
+            sumi = rad_sudot4(true, wq[6], true, xb.q[6], sumi, false);
+            sumi = rad_sudot4(true, wq[7], true, xb.q[7], sumi, false);
             acc[m] = fmaf(dw * xb.d, (float)sumi, acc[m]);
         }
     }
@@ -1160,14 +1160,14 @@ __global__ void gemm_q8_soa_sudot4_nt8_k(const uint8_t* __restrict__ W,
             for (int m = 0; m < NT; ++m) {
                 const q8_1_blk xb = sm_x[m][lane8];
                 int32_t sumi = 0;
-                sumi = __builtin_amdgcn_sudot4(true, w0, true, xb.q[0], sumi, false);
-                sumi = __builtin_amdgcn_sudot4(true, w1, true, xb.q[1], sumi, false);
-                sumi = __builtin_amdgcn_sudot4(true, w2, true, xb.q[2], sumi, false);
-                sumi = __builtin_amdgcn_sudot4(true, w3, true, xb.q[3], sumi, false);
-                sumi = __builtin_amdgcn_sudot4(true, w4, true, xb.q[4], sumi, false);
-                sumi = __builtin_amdgcn_sudot4(true, w5, true, xb.q[5], sumi, false);
-                sumi = __builtin_amdgcn_sudot4(true, w6, true, xb.q[6], sumi, false);
-                sumi = __builtin_amdgcn_sudot4(true, w7, true, xb.q[7], sumi, false);
+                sumi = rad_sudot4(true, w0, true, xb.q[0], sumi, false);
+                sumi = rad_sudot4(true, w1, true, xb.q[1], sumi, false);
+                sumi = rad_sudot4(true, w2, true, xb.q[2], sumi, false);
+                sumi = rad_sudot4(true, w3, true, xb.q[3], sumi, false);
+                sumi = rad_sudot4(true, w4, true, xb.q[4], sumi, false);
+                sumi = rad_sudot4(true, w5, true, xb.q[5], sumi, false);
+                sumi = rad_sudot4(true, w6, true, xb.q[6], sumi, false);
+                sumi = rad_sudot4(true, w7, true, xb.q[7], sumi, false);
                 acc[m] = fmaf(dw * xb.d, (float)sumi, acc[m]);
             }
         }
@@ -1208,14 +1208,14 @@ extern "C" __global__ void gemm_q8_soa_sudot4_k(const uint8_t* __restrict__ W,
         for (int m = 0; m < n_t; ++m) {
             const q8_1_blk& xb = Xq[(size_t)(t0 + m) * nblk + b];
             int32_t sumi = 0;
-            sumi = __builtin_amdgcn_sudot4(true, w0, true, xb.q[0], sumi, false);
-            sumi = __builtin_amdgcn_sudot4(true, w1, true, xb.q[1], sumi, false);
-            sumi = __builtin_amdgcn_sudot4(true, w2, true, xb.q[2], sumi, false);
-            sumi = __builtin_amdgcn_sudot4(true, w3, true, xb.q[3], sumi, false);
-            sumi = __builtin_amdgcn_sudot4(true, w4, true, xb.q[4], sumi, false);
-            sumi = __builtin_amdgcn_sudot4(true, w5, true, xb.q[5], sumi, false);
-            sumi = __builtin_amdgcn_sudot4(true, w6, true, xb.q[6], sumi, false);
-            sumi = __builtin_amdgcn_sudot4(true, w7, true, xb.q[7], sumi, false);
+            sumi = rad_sudot4(true, w0, true, xb.q[0], sumi, false);
+            sumi = rad_sudot4(true, w1, true, xb.q[1], sumi, false);
+            sumi = rad_sudot4(true, w2, true, xb.q[2], sumi, false);
+            sumi = rad_sudot4(true, w3, true, xb.q[3], sumi, false);
+            sumi = rad_sudot4(true, w4, true, xb.q[4], sumi, false);
+            sumi = rad_sudot4(true, w5, true, xb.q[5], sumi, false);
+            sumi = rad_sudot4(true, w6, true, xb.q[6], sumi, false);
+            sumi = rad_sudot4(true, w7, true, xb.q[7], sumi, false);
             acc[m] = fmaf(dw * xb.d, (float)sumi, acc[m]);
         }
     }
@@ -1780,14 +1780,14 @@ extern "C" __global__ void dflash2_kv_q4_k(const uint8_t* __restrict__ Wk,
         for (int t = 0; t < B; ++t) {
             const q8_1_blk& xb = Xq[(size_t)t * nblk + b];
             int32_t sumi = 0;
-            sumi = __builtin_amdgcn_sudot4(false, w0, true, xb.q[0], sumi, false);
-            sumi = __builtin_amdgcn_sudot4(false, w1, true, xb.q[1], sumi, false);
-            sumi = __builtin_amdgcn_sudot4(false, w2, true, xb.q[2], sumi, false);
-            sumi = __builtin_amdgcn_sudot4(false, w3, true, xb.q[3], sumi, false);
-            sumi = __builtin_amdgcn_sudot4(false, w4, true, xb.q[4], sumi, false);
-            sumi = __builtin_amdgcn_sudot4(false, w5, true, xb.q[5], sumi, false);
-            sumi = __builtin_amdgcn_sudot4(false, w6, true, xb.q[6], sumi, false);
-            sumi = __builtin_amdgcn_sudot4(false, w7, true, xb.q[7], sumi, false);
+            sumi = rad_sudot4(false, w0, true, xb.q[0], sumi, false);
+            sumi = rad_sudot4(false, w1, true, xb.q[1], sumi, false);
+            sumi = rad_sudot4(false, w2, true, xb.q[2], sumi, false);
+            sumi = rad_sudot4(false, w3, true, xb.q[3], sumi, false);
+            sumi = rad_sudot4(false, w4, true, xb.q[4], sumi, false);
+            sumi = rad_sudot4(false, w5, true, xb.q[5], sumi, false);
+            sumi = rad_sudot4(false, w6, true, xb.q[6], sumi, false);
+            sumi = rad_sudot4(false, w7, true, xb.q[7], sumi, false);
             acc[t] = fmaf(dw * xb.d, (float)(sumi - 8 * xb.s), acc[t]);
         }
     }

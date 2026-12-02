@@ -1,11 +1,9 @@
 #pragma once
-#include <hip/hip_runtime.h>
-#include <hip/hip_fp16.h>
-#include <stdint.h>
+#include "rad_rocm_arch.cuh"
 #include <math.h>
 
-typedef _Float16 q8kv_h8_v __attribute__((ext_vector_type(8)));
-typedef float q8kv_f8_v __attribute__((ext_vector_type(8)));
+typedef wmma_h8_v q8kv_h8_v;
+typedef wmma_f8_v q8kv_f8_v;
 
 struct q8kv_q8_1_blk {
     float d;

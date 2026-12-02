@@ -115,10 +115,10 @@ extern "C" __global__ void gemm_q4_0_wmma64_k(const uint8_t* __restrict__ W,
 
                 wmma_i8_v c00 = {0, 0, 0, 0, 0, 0, 0, 0};
                 wmma_i8_v c10 = {0, 0, 0, 0, 0, 0, 0, 0};
-                c00 = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32_gfx12(false, a0_lo, true, b0_lo, c00, false);
-                c10 = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32_gfx12(false, a1_lo, true, b0_lo, c10, false);
-                c00 = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32_gfx12(false, a0_hi, true, b0_hi, c00, false);
-                c10 = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32_gfx12(false, a1_hi, true, b0_hi, c10, false);
+                c00 = rad_wmma_i32_16x16x16_iu8(false, a0_lo, true, b0_lo, c00, false);
+                c10 = rad_wmma_i32_16x16x16_iu8(false, a1_lo, true, b0_lo, c10, false);
+                c00 = rad_wmma_i32_16x16x16_iu8(false, a0_hi, true, b0_hi, c00, false);
+                c10 = rad_wmma_i32_16x16x16_iu8(false, a1_hi, true, b0_hi, c10, false);
 
                 float xd0 = sm.kloop.xd[cur][kb][n0 + col];
                 int32_t xs0 = sm.kloop.xs[cur][kb][n0 + col];
@@ -137,10 +137,10 @@ extern "C" __global__ void gemm_q4_0_wmma64_k(const uint8_t* __restrict__ W,
 
                 wmma_i8_v c01 = {0, 0, 0, 0, 0, 0, 0, 0};
                 wmma_i8_v c11 = {0, 0, 0, 0, 0, 0, 0, 0};
-                c01 = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32_gfx12(false, a0_lo, true, b1_lo, c01, false);
-                c11 = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32_gfx12(false, a1_lo, true, b1_lo, c11, false);
-                c01 = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32_gfx12(false, a0_hi, true, b1_hi, c01, false);
-                c11 = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32_gfx12(false, a1_hi, true, b1_hi, c11, false);
+                c01 = rad_wmma_i32_16x16x16_iu8(false, a0_lo, true, b1_lo, c01, false);
+                c11 = rad_wmma_i32_16x16x16_iu8(false, a1_lo, true, b1_lo, c11, false);
+                c01 = rad_wmma_i32_16x16x16_iu8(false, a0_hi, true, b1_hi, c01, false);
+                c11 = rad_wmma_i32_16x16x16_iu8(false, a1_hi, true, b1_hi, c11, false);
 
                 float xd1 = sm.kloop.xd[cur][kb][n1 + col];
                 int32_t xs1 = sm.kloop.xs[cur][kb][n1 + col];
@@ -274,8 +274,8 @@ extern "C" __global__ __launch_bounds__(128, 4) void gemm_q4_0_wmma_k(const uint
             wmma_i2_v b0_lo = {x0l.x, x0l.y};
             wmma_i2_v b0_hi = {x0h.x, x0h.y};
             wmma_i8_v cv0 = {0, 0, 0, 0, 0, 0, 0, 0};
-            cv0 = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32_gfx12(false, a_lo, true, b0_lo, cv0, false);
-            cv0 = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32_gfx12(false, a_hi, true, b0_hi, cv0, false);
+            cv0 = rad_wmma_i32_16x16x16_iu8(false, a_lo, true, b0_lo, cv0, false);
+            cv0 = rad_wmma_i32_16x16x16_iu8(false, a_hi, true, b0_hi, cv0, false);
 
             wmma_i8_v cv1 = {0, 0, 0, 0, 0, 0, 0, 0};
             if (has1) {
@@ -283,8 +283,8 @@ extern "C" __global__ __launch_bounds__(128, 4) void gemm_q4_0_wmma_k(const uint
                 int2 x1h = sm_xq[kb][2 + half][16 + col];
                 wmma_i2_v b1_lo = {x1l.x, x1l.y};
                 wmma_i2_v b1_hi = {x1h.x, x1h.y};
-                cv1 = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32_gfx12(false, a_lo, true, b1_lo, cv1, false);
-                cv1 = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32_gfx12(false, a_hi, true, b1_hi, cv1, false);
+                cv1 = rad_wmma_i32_16x16x16_iu8(false, a_lo, true, b1_lo, cv1, false);
+                cv1 = rad_wmma_i32_16x16x16_iu8(false, a_hi, true, b1_hi, cv1, false);
             }
             float xd0 = sm_xd[kb][col];
             int32_t xs0 = sm_xs[kb][col];
@@ -461,10 +461,10 @@ extern "C" __global__ void qkvrg_gemm_q4_wmma64_k(const uint8_t* __restrict__ wq
 
                 wmma_i8_v c00 = {0, 0, 0, 0, 0, 0, 0, 0};
                 wmma_i8_v c10 = {0, 0, 0, 0, 0, 0, 0, 0};
-                c00 = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32_gfx12(false, a0_lo, true, b0_lo, c00, false);
-                c10 = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32_gfx12(false, a1_lo, true, b0_lo, c10, false);
-                c00 = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32_gfx12(false, a0_hi, true, b0_hi, c00, false);
-                c10 = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32_gfx12(false, a1_hi, true, b0_hi, c10, false);
+                c00 = rad_wmma_i32_16x16x16_iu8(false, a0_lo, true, b0_lo, c00, false);
+                c10 = rad_wmma_i32_16x16x16_iu8(false, a1_lo, true, b0_lo, c10, false);
+                c00 = rad_wmma_i32_16x16x16_iu8(false, a0_hi, true, b0_hi, c00, false);
+                c10 = rad_wmma_i32_16x16x16_iu8(false, a1_hi, true, b0_hi, c10, false);
 
                 float xd0 = sm.kloop.xd[cur][kb][n0 + col];
                 int32_t xs0 = sm.kloop.xs[cur][kb][n0 + col];
@@ -483,10 +483,10 @@ extern "C" __global__ void qkvrg_gemm_q4_wmma64_k(const uint8_t* __restrict__ wq
 
                 wmma_i8_v c01 = {0, 0, 0, 0, 0, 0, 0, 0};
                 wmma_i8_v c11 = {0, 0, 0, 0, 0, 0, 0, 0};
-                c01 = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32_gfx12(false, a0_lo, true, b1_lo, c01, false);
-                c11 = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32_gfx12(false, a1_lo, true, b1_lo, c11, false);
-                c01 = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32_gfx12(false, a0_hi, true, b1_hi, c01, false);
-                c11 = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32_gfx12(false, a1_hi, true, b1_hi, c11, false);
+                c01 = rad_wmma_i32_16x16x16_iu8(false, a0_lo, true, b1_lo, c01, false);
+                c11 = rad_wmma_i32_16x16x16_iu8(false, a1_lo, true, b1_lo, c11, false);
+                c01 = rad_wmma_i32_16x16x16_iu8(false, a0_hi, true, b1_hi, c01, false);
+                c11 = rad_wmma_i32_16x16x16_iu8(false, a1_hi, true, b1_hi, c11, false);
 
                 float xd1 = sm.kloop.xd[cur][kb][n1 + col];
                 int32_t xs1 = sm.kloop.xs[cur][kb][n1 + col];
@@ -648,8 +648,8 @@ extern "C" __global__ __launch_bounds__(128, 4) void qkvrg_gemm_q4_wmma_k(const 
             wmma_i2_v b0_lo = {x0l.x, x0l.y};
             wmma_i2_v b0_hi = {x0h.x, x0h.y};
             wmma_i8_v cv0 = {0, 0, 0, 0, 0, 0, 0, 0};
-            cv0 = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32_gfx12(false, a_lo, true, b0_lo, cv0, false);
-            cv0 = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32_gfx12(false, a_hi, true, b0_hi, cv0, false);
+            cv0 = rad_wmma_i32_16x16x16_iu8(false, a_lo, true, b0_lo, cv0, false);
+            cv0 = rad_wmma_i32_16x16x16_iu8(false, a_hi, true, b0_hi, cv0, false);
 
             wmma_i8_v cv1 = {0, 0, 0, 0, 0, 0, 0, 0};
             if (has1) {
@@ -657,8 +657,8 @@ extern "C" __global__ __launch_bounds__(128, 4) void qkvrg_gemm_q4_wmma_k(const 
                 int2 x1h = sm_xq[kb][2 + half][16 + col];
                 wmma_i2_v b1_lo = {x1l.x, x1l.y};
                 wmma_i2_v b1_hi = {x1h.x, x1h.y};
-                cv1 = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32_gfx12(false, a_lo, true, b1_lo, cv1, false);
-                cv1 = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32_gfx12(false, a_hi, true, b1_hi, cv1, false);
+                cv1 = rad_wmma_i32_16x16x16_iu8(false, a_lo, true, b1_lo, cv1, false);
+                cv1 = rad_wmma_i32_16x16x16_iu8(false, a_hi, true, b1_hi, cv1, false);
             }
             float xd0 = sm_xd[kb][col];
             int32_t xs0 = sm_xs[kb][col];
@@ -767,7 +767,7 @@ extern "C" __global__ void sink_dyn_bf16_wmma_k(const uint16_t* __restrict__ wsi
                 av[j] = sm_w[col][kbase + j];
                 bv[j] = sm_x[tn_base + col][kbase + j];
             }
-            cv = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32_gfx12(av, bv, cv);
+            cv = rad_wmma_f32_16x16x16_f16(av, bv, cv);
         }
         __syncthreads();
     }
@@ -1018,14 +1018,14 @@ extern "C" __global__ void moe_gu_q4_0_wmma_k(const uint8_t* __restrict__ W,
                 wmma_i8_v cu0 = {0, 0, 0, 0, 0, 0, 0, 0};
                 wmma_i8_v cg1 = {0, 0, 0, 0, 0, 0, 0, 0};
                 wmma_i8_v cu1 = {0, 0, 0, 0, 0, 0, 0, 0};
-                cg0 = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32_gfx12(false, ag_lo, true, b0_lo, cg0, false);
-                cg0 = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32_gfx12(false, ag_hi, true, b0_hi, cg0, false);
-                cu0 = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32_gfx12(false, au_lo, true, b0_lo, cu0, false);
-                cu0 = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32_gfx12(false, au_hi, true, b0_hi, cu0, false);
-                cg1 = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32_gfx12(false, ag_lo, true, b1_lo, cg1, false);
-                cg1 = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32_gfx12(false, ag_hi, true, b1_hi, cg1, false);
-                cu1 = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32_gfx12(false, au_lo, true, b1_lo, cu1, false);
-                cu1 = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32_gfx12(false, au_hi, true, b1_hi, cu1, false);
+                cg0 = rad_wmma_i32_16x16x16_iu8(false, ag_lo, true, b0_lo, cg0, false);
+                cg0 = rad_wmma_i32_16x16x16_iu8(false, ag_hi, true, b0_hi, cg0, false);
+                cu0 = rad_wmma_i32_16x16x16_iu8(false, au_lo, true, b0_lo, cu0, false);
+                cu0 = rad_wmma_i32_16x16x16_iu8(false, au_hi, true, b0_hi, cu0, false);
+                cg1 = rad_wmma_i32_16x16x16_iu8(false, ag_lo, true, b1_lo, cg1, false);
+                cg1 = rad_wmma_i32_16x16x16_iu8(false, ag_hi, true, b1_hi, cg1, false);
+                cu1 = rad_wmma_i32_16x16x16_iu8(false, au_lo, true, b1_lo, cu1, false);
+                cu1 = rad_wmma_i32_16x16x16_iu8(false, au_hi, true, b1_hi, cu1, false);
 
                 float xd0 = sm_xd[kb][n0 + col];
                 int32_t xs0 = sm_xs[kb][n0 + col];
@@ -1223,14 +1223,14 @@ extern "C" __global__ void moe_gu_q4_0_wmma_q8_k(const uint8_t* __restrict__ W,
 
                             wmma_i8_v cg1 = {0, 0, 0, 0, 0, 0, 0, 0};
                             wmma_i8_v cu1 = {0, 0, 0, 0, 0, 0, 0, 0};
-                            cg0 = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32_gfx12(false, ag_lo, true, b0_lo, cg0, false);
-                            cg0 = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32_gfx12(false, ag_hi, true, b0_hi, cg0, false);
-                            cu0 = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32_gfx12(false, au_lo, true, b0_lo, cu0, false);
-                            cu0 = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32_gfx12(false, au_hi, true, b0_hi, cu0, false);
-                            cg1 = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32_gfx12(false, ag_lo, true, b1_lo, cg1, false);
-                            cg1 = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32_gfx12(false, ag_hi, true, b1_hi, cg1, false);
-                            cu1 = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32_gfx12(false, au_lo, true, b1_lo, cu1, false);
-                            cu1 = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32_gfx12(false, au_hi, true, b1_hi, cu1, false);
+                            cg0 = rad_wmma_i32_16x16x16_iu8(false, ag_lo, true, b0_lo, cg0, false);
+                            cg0 = rad_wmma_i32_16x16x16_iu8(false, ag_hi, true, b0_hi, cg0, false);
+                            cu0 = rad_wmma_i32_16x16x16_iu8(false, au_lo, true, b0_lo, cu0, false);
+                            cu0 = rad_wmma_i32_16x16x16_iu8(false, au_hi, true, b0_hi, cu0, false);
+                            cg1 = rad_wmma_i32_16x16x16_iu8(false, ag_lo, true, b1_lo, cg1, false);
+                            cg1 = rad_wmma_i32_16x16x16_iu8(false, ag_hi, true, b1_hi, cg1, false);
+                            cu1 = rad_wmma_i32_16x16x16_iu8(false, au_lo, true, b1_lo, cu1, false);
+                            cu1 = rad_wmma_i32_16x16x16_iu8(false, au_hi, true, b1_hi, cu1, false);
 
                             float xd0 = sm.t.xd[cur][kb][n0 + col];
                             int32_t xs0 = sm.t.xs[cur][kb][n0 + col];
@@ -1246,10 +1246,10 @@ extern "C" __global__ void moe_gu_q4_0_wmma_q8_k(const uint8_t* __restrict__ W,
                                 au1[i] = fmaf(dui * xd1, (float)(cu1[i] - xs1), au1[i]);
                             }
                         } else {
-                            cg0 = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32_gfx12(false, ag_lo, true, b0_lo, cg0, false);
-                            cg0 = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32_gfx12(false, ag_hi, true, b0_hi, cg0, false);
-                            cu0 = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32_gfx12(false, au_lo, true, b0_lo, cu0, false);
-                            cu0 = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32_gfx12(false, au_hi, true, b0_hi, cu0, false);
+                            cg0 = rad_wmma_i32_16x16x16_iu8(false, ag_lo, true, b0_lo, cg0, false);
+                            cg0 = rad_wmma_i32_16x16x16_iu8(false, ag_hi, true, b0_hi, cg0, false);
+                            cu0 = rad_wmma_i32_16x16x16_iu8(false, au_lo, true, b0_lo, cu0, false);
+                            cu0 = rad_wmma_i32_16x16x16_iu8(false, au_hi, true, b0_hi, cu0, false);
 
                             float xd0 = sm.t.xd[cur][kb][n0 + col];
                             int32_t xs0 = sm.t.xs[cur][kb][n0 + col];
@@ -1475,14 +1475,14 @@ extern "C" __global__ void moe_dn_q4_0_wmma_k(const uint8_t* __restrict__ W,
                     wmma_i8_v c01 = {0, 0, 0, 0, 0, 0, 0, 0};
                     wmma_i8_v c10 = {0, 0, 0, 0, 0, 0, 0, 0};
                     wmma_i8_v c11 = {0, 0, 0, 0, 0, 0, 0, 0};
-                    c00 = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32_gfx12(false, a0_lo, true, b0_lo, c00, false);
-                    c00 = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32_gfx12(false, a0_hi, true, b0_hi, c00, false);
-                    c01 = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32_gfx12(false, a0_lo, true, b1_lo, c01, false);
-                    c01 = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32_gfx12(false, a0_hi, true, b1_hi, c01, false);
-                    c10 = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32_gfx12(false, a1_lo, true, b0_lo, c10, false);
-                    c10 = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32_gfx12(false, a1_hi, true, b0_hi, c10, false);
-                    c11 = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32_gfx12(false, a1_lo, true, b1_lo, c11, false);
-                    c11 = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32_gfx12(false, a1_hi, true, b1_hi, c11, false);
+                    c00 = rad_wmma_i32_16x16x16_iu8(false, a0_lo, true, b0_lo, c00, false);
+                    c00 = rad_wmma_i32_16x16x16_iu8(false, a0_hi, true, b0_hi, c00, false);
+                    c01 = rad_wmma_i32_16x16x16_iu8(false, a0_lo, true, b1_lo, c01, false);
+                    c01 = rad_wmma_i32_16x16x16_iu8(false, a0_hi, true, b1_hi, c01, false);
+                    c10 = rad_wmma_i32_16x16x16_iu8(false, a1_lo, true, b0_lo, c10, false);
+                    c10 = rad_wmma_i32_16x16x16_iu8(false, a1_hi, true, b0_hi, c10, false);
+                    c11 = rad_wmma_i32_16x16x16_iu8(false, a1_lo, true, b1_lo, c11, false);
+                    c11 = rad_wmma_i32_16x16x16_iu8(false, a1_hi, true, b1_hi, c11, false);
 
                     float ad0 = sm.kloop.ad[cur][kb][n0 + col];
                     int32_t as0 = sm.kloop.as[cur][kb][n0 + col];
@@ -1591,7 +1591,7 @@ extern "C" __global__ void gemm_f32_wmma_k(const float* __restrict__ W,
             av[j] = (_Float16)wrow[kb + j];
             bv[j] = (_Float16)xrow[kb + j];
         }
-        cv = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32_gfx12(av, bv, cv);
+        cv = rad_wmma_f32_16x16x16_f16(av, bv, cv);
     }
     __shared__ float sm[4][16][16];
 #pragma unroll
@@ -1706,8 +1706,8 @@ extern "C" __global__ void loop_ctrl_down_wmma_k(const float* __restrict__ cur0,
             aw1[j] = sm_w1[m0 + col][kb + j];
             ax1[j] = sm_x1[n0 + col][kb + j];
         }
-        cv = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32_gfx12(aw0, ax0, cv);
-        cv = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32_gfx12(aw1, ax1, cv);
+        cv = rad_wmma_f32_16x16x16_f16(aw0, ax0, cv);
+        cv = rad_wmma_f32_16x16x16_f16(aw1, ax1, cv);
         __syncthreads();
     }
     if (n0 + col < nt) {
@@ -1803,11 +1803,11 @@ extern "C" __global__ void loop_ctrl_up_wmma_k(const float* __restrict__ cur0,
             bh0[j] = sm_h[col][kb + j];
             bh1[j] = has1 ? sm_h[16 + col][kb + j] : (_Float16)0.0f;
         }
-        cg0 = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32_gfx12(ag, bh0, cg0);
-        cf0 = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32_gfx12(af, bh0, cf0);
+        cg0 = rad_wmma_f32_16x16x16_f16(ag, bh0, cg0);
+        cf0 = rad_wmma_f32_16x16x16_f16(af, bh0, cf0);
         if (has1) {
-            cg1 = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32_gfx12(ag, bh1, cg1);
-            cf1 = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32_gfx12(af, bh1, cf1);
+            cg1 = rad_wmma_f32_16x16x16_f16(ag, bh1, cg1);
+            cf1 = rad_wmma_f32_16x16x16_f16(af, bh1, cf1);
         }
         __syncthreads();
     }

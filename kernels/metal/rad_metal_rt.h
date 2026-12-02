@@ -38,6 +38,17 @@ void rad_mtl_dispatch_tgmem(
     size_t params_size,
     size_t tg_mem_bytes
 );
+void rad_mtl_dispatch_indirect(
+    hipStream_t stream,
+    const char* kernel_name,
+    const void* indirect_buf,
+    size_t indirect_offset,
+    uint32_t tx, uint32_t ty, uint32_t tz,
+    const void* const* bufs,
+    int n_bufs,
+    const void* params,
+    size_t params_size
+);
 void rad_mtl_blit_copy(hipStream_t stream, void* dst, const void* src, size_t bytes);
 void rad_mtl_blit_zero(hipStream_t stream, void* dst, size_t bytes);
 void* rad_mtl_scratch_arg(size_t bytes);

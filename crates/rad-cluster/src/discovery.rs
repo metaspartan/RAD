@@ -289,7 +289,14 @@ fn probe_hardware_profile() -> (String, String, u64, f64) {
             }
         }
         if std::path::Path::new("/opt/rocm").exists() {
-            return ("rocm".to_string(), "AMD RDNA4 R9700".to_string(), 32 * 1024 * 1024 * 1024, 640.0);
+            let (name, vram, bw) = probe_amd_profile_linux();
+            return ("rocm".to_string(), name, vram, bw);
+        }
+    }
+    #[cfg(target_os = "windows")]
+    {
+        if let Some((name, vram, bw)) = probe_amd_profile_windows() {
+            return ("rocm".to_string(), name, vram, bw);
         }
     }
     #[cfg(not(target_os = "macos"))]
@@ -297,6 +304,98 @@ fn probe_hardware_profile() -> (String, String, u64, f64) {
         let bw = microbench_host_bw();
         ("cpu".to_string(), std::env::consts::ARCH.to_string(), 32 * 1024 * 1024 * 1024, bw)
     }
+}
+
+#[cfg(any(target_os = "linux", target_os = "windows"))]
+fn amd_bw_from_name(name: &str) -> (f64, u64) {
+    let u = name.to_ascii_uppercase();
+    if u.contains("MI355") || u.contains("MI350") || u.contains("GFX950") {
+        (8000.0, 288 * 1024 * 1024 * 1024)
+    } else if u.contains("MI325") {
+        (6000.0, 256 * 1024 * 1024 * 1024)
+    } else if u.contains("MI300") || u.contains("GFX942") {
+        (5300.0, 192 * 1024 * 1024 * 1024)
+    } else if u.contains("MI250") {
+        (3276.0, 128 * 1024 * 1024 * 1024)
+    } else if u.contains("MI210") || u.contains("GFX90A") {
+        (1638.0, 64 * 1024 * 1024 * 1024)
+    } else if u.contains("MI100") || u.contains("GFX908") {
+        (1228.0, 32 * 1024 * 1024 * 1024)
+    } else if u.contains("MI50") || u.contains("MI60") || u.contains("RADEON VII") || u.contains("GFX906") {
+        (1024.0, 32 * 1024 * 1024 * 1024)
+    } else if u.contains("7900 XTX") || u.contains("W7900") {
+        (960.0, 24 * 1024 * 1024 * 1024)
+    } else if u.contains("7900 XT") || u.contains("GFX1100") {
+        (800.0, 20 * 1024 * 1024 * 1024)
+    } else if u.contains("R9700") || u.contains("9070") || u.contains("GFX1201") {
+        (640.0, 32 * 1024 * 1024 * 1024)
+    } else if u.contains("7800 XT") || u.contains("GFX1101") {
+        (624.0, 16 * 1024 * 1024 * 1024)
+    } else if u.contains("8060S") || u.contains("GFX1151") {
+        (256.0, 64 * 1024 * 1024 * 1024)
+    } else if u.contains("8050S") || u.contains("890M") || u.contains("GFX1150") {
+        (128.0, 32 * 1024 * 1024 * 1024)
+    } else {
+        (512.0, 24 * 1024 * 1024 * 1024)
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn probe_amd_profile_linux() -> (String, u64, f64) {
+    if let Ok(out) = std::process::Command::new("rocminfo").output() {
+        if out.status.success() {
+            let s = String::from_utf8_lossy(&out.stdout);
+            let mut mkt = String::new();
+            let mut gfx = String::new();
+            for line in s.lines() {
+                let t = line.trim();
+                if let Some(v) = t.strip_prefix("Marketing Name:") {
+                    let v = v.trim();
+                    if v.contains("AMD") || v.contains("Radeon") || v.contains("Instinct") {
+                        mkt = v.to_string();
+                    }
+                } else if let Some(v) = t.strip_prefix("Name:") {
+                    let v = v.trim();
+                    if v.starts_with("gfx") {
+                        gfx = v.to_string();
+                    }
+                }
+            }
+            let label = if !mkt.is_empty() { mkt } else if !gfx.is_empty() { format!("AMD {gfx}") } else { "AMD ROCm GPU".to_string() };
+            let (bw, vram) = amd_bw_from_name(&format!("{label} {gfx}"));
+            return (label, vram, bw);
+        }
+    }
+    ("AMD RDNA4 R9700".to_string(), 32 * 1024 * 1024 * 1024, 640.0)
+}
+
+#[cfg(target_os = "windows")]
+fn probe_amd_profile_windows() -> Option<(String, u64, f64)> {
+    let out = std::process::Command::new("hipInfo").output().ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    let s = String::from_utf8_lossy(&out.stdout);
+    let mut name = String::new();
+    let mut gfx = String::new();
+    for line in s.lines() {
+        let t = line.trim();
+        if let Some(v) = t.strip_prefix("name:") {
+            if name.is_empty() {
+                name = v.trim().to_string();
+            }
+        } else if let Some(v) = t.strip_prefix("gcnArchName:") {
+            if gfx.is_empty() {
+                gfx = v.trim().to_string();
+            }
+        }
+    }
+    if name.is_empty() && gfx.is_empty() {
+        return None;
+    }
+    let label = if !name.is_empty() { name } else { format!("AMD {gfx}") };
+    let (bw, vram) = amd_bw_from_name(&format!("{label} {gfx}"));
+    Some((label, vram, bw))
 }
 
 pub fn microbench_host_bw() -> f64 {

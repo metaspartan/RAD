@@ -36,7 +36,7 @@ Measured on an idle Apple M5 Max (128 GB), `max_tokens=256`, `temperature=0.0`, 
 | **Long 3K Cold TTFT** | **`864.3 ms`** *(single-chunk 4096 + `direct128` + `128x128x128` `I8`)* | `1,053.6 ms` | **`-189.3 ms (1.22x faster)`** |
 | **Warm Checkpoint TTFT** | **`7.7 ms`** | `66.2 ms` | **`8.6x faster`** |
 | **No-Spec `tg128` (`d=0` / `d=2048`)** | **`107.3 tok/s`** *(`107.2` CLI)* / **`101.9 tok/s`** | `90.7` / `66.6` *(prev RAD)* | **`+18.3%`** / **`+53.0%`** *(single-pass 64/192-TG FP16 `loop_ctrl_down_{1,3}_f16` + 3-head GQA3 Split-K attention + 8-warp NAX MoE)* |
-| **No-Spec Prefill (`pp512` / `pp2048`)** | **`3,293.8`** / **`3,908.2 tok/s`** (`31.8 ms` short TTFT) | `3,129.0` / `3,791.7` *(prev RAD)* | Dedicated `mtl_nax_attn_prefill_q8_64` Q8 KV FlashAttn + fused `loop_ctrl_down_3_pf` + `128x128x128` `I8` NAX + `direct128` FlashAttn + FP16 MoE slots |
+| **No-Spec Prefill (`pp512` / `pp2048`)** | **`3,319.3`** / **`5,268.0 tok/s`** (`31.8 ms` short TTFT) | `2,501.5` / `3,476.8` *(prev RAD)* | **`+32.7%` / `+51.5%`** via lazy `24.5 GB` W8A8 NAX MoE (GPU flat-tile worklist + Metal indirect dispatch + 64-row interleaved Gate+Up) + `64x128` dynamic-K `I8` dense GEMM (`116.9 TOPS`) + direct `F32->I8` quant + direct device-K INT8 Q8KV FlashAttention (`2.63x` faster) |
 | **Multi-User `B=8` / `B=16` / `B=32` (No-Spec)** | **`675.6`** / **`1,301.1`** / **`2,038.7 agg tok/s`** | `1,235.0` *(prev `B=32`)* | **`+65.1%`** on `B=32` (`15.7 ms` ITL, `63.7 tok/s/user`: `B<=64` NAX Split-K router & loop ctrl + `mtl_attn_multi_gqa3` + zero-TG-mem `Q8_0` `b32` LM head + fused `Q8` QKVRG) |
 
 ### Inkling-2-Mini Vision (`UD-Q4_K_XL-v2` + `mmproj-F16.gguf`, RAD vs Splash 1.7.3)
@@ -125,7 +125,18 @@ Tri-hybrid architecture (13 causal gated `ShortConv` layers with `L=7` and zero 
 
 ---
 
-## AMD Radeon AI PRO R9700 (`gfx1201`, ROCm 10.2)
+## AMD Radeon AI PRO R9700 (`gfx1201`, ROCm 10.2) & Multi-Arch RDNA 3 / 3.5 / CDNA (`gfx906`-`gfx1201`)
+
+RAD's ROCm kernel abstraction (`kernels/rocm/rad_rocm_arch.cuh`) targets **RDNA 4** (`gfx1200`/`gfx1201`), **RDNA 3.5** (`gfx1150`/`gfx1151`), **RDNA 3** (`gfx1100`/`gfx1101`/`gfx1102`), **CDNA 4** (`gfx950`, MI350X/MI355X), **CDNA 3** (`gfx940`-`gfx942`, MI300X/MI325X), **CDNA 2** (`gfx90a`, MI210/MI250X), **CDNA 1** (`gfx908`, MI100), and **Vega 20** (`gfx906`, MI50/MI50X/MI60). On `gfx11xx` (RDNA 3 & RDNA 3.5), `rad_wmma_f32_16x16x16_f16` and `rad_wmma_i32_16x16x16_iu8` use hardware WMMA instructions with register-level lane remapping (`max_f16_err = 2.38e-7`, `max_iu8_err = 0`).
+
+### Windows 11 Native AMD Radeon 8060S (`gfx1151`, RDNA 3.5, ROCm 7.1)
+
+Measured natively on Windows 11 (`RAD_BACKEND=universal` `rad.exe` + `rad_ops.dll` compiled for `gfx1151`, `LFM3-1.7B-QAD-Q4_0.gguf`, `--ctx 2048`):
+
+| Workload | Prefill (`tok/s`) | TTFT | Decode (`tok/s`) | Notes |
+| --- | ---: | ---: | ---: | --- |
+| Short prompt (`26 tok`) | `806.4 tok/s` | **`32.2 ms`** | **`117.4 tok/s`** | Coherent end-to-end, `~1.2 GB` VRAM |
+| 560-token WMMA prefill | **`1,593.8 tok/s`** | **`351.4 ms`** | **`83.6 tok/s`** | Hardware RDNA 3.5 `gfx1151` WMMA |
 
 ### FLUX.3 Klein & General LLM RDNA 4 WMMA Kernels (`gfx1201`)
 

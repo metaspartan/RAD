@@ -1,15 +1,8 @@
 #pragma once
-#include <hip/hip_runtime.h>
-#include <hip/hip_fp16.h>
-#include <stdint.h>
+#include "rad_rocm_arch.cuh"
 #include <math.h>
 
 static constexpr float LOG2E = 1.4426950408889634f;
-
-typedef int32_t wmma_i8_v __attribute__((ext_vector_type(8)));
-typedef int32_t wmma_i2_v __attribute__((ext_vector_type(2)));
-typedef float wmma_f8_v __attribute__((ext_vector_type(8)));
-typedef _Float16 wmma_h8_v __attribute__((ext_vector_type(8)));
 
 struct w_q8_1_blk {
     float d;

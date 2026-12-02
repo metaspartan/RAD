@@ -244,11 +244,9 @@ int rad_mtl_q8_tp_i8_prefill(hipStream_t s, const void* wtp, void* xi8, void* sx
     }
     const void* ibufs[5] = {wi8, xi8, y, sw, sx};
     if ((n & 127) == 0 && b >= 256 && n <= 8192) {
-        uint32_t gx = cdiv(n, 128);
-        uint32_t gy = cdiv(b, 128);
-        uint32_t tot_tiles = gx * gy;
-        const char* k128 = ((k & 127) == 0 && k >= 2048) ? "mtl_nax_gemm_i8_128x128_8sg_k128" : "mtl_nax_gemm_i8_128x128_8sg";
-        rad_mtl_dispatch(s, k128, 16, cdiv((int)tot_tiles, 16), 1, 256, 1, 1, ibufs, 5, &p, sizeof(p));
+        uint32_t gx = (n >= 4096) ? cdiv(n, 128) : cdiv(b, 64);
+        uint32_t gy = (n >= 4096) ? cdiv(b, 64) : cdiv(n, 128);
+        rad_mtl_dispatch(s, "mtl_nax_gemm_i8_64x128_4sg_dyn", gx, gy, 1, 128, 1, 1, ibufs, 5, &p, sizeof(p));
     } else {
         uint32_t gx = cdiv(n, 64);
         uint32_t gy = cdiv(b, 128);
@@ -1532,8 +1530,157 @@ int rad_llm_gqa_decode_dpos(hipStream_t s, const float* q, const uint16_t* kc, c
     return rad_llm_gqa_decode(s, q, kc, vc, out, pos + 1, n_head, n_head_kv, dh, max_ctx, swa_window, softcap);
 }
 
+struct MoeW8Entry { void* wi8; void* sw; size_t bytes; };
+static std::unordered_map<const void*, MoeW8Entry> g_moe_w8_cache;
+static size_t g_moe_w8_bytes = 0;
+static int g_moe_w8_enabled = -1;
+static void* g_moe_xtok_i8_buf = nullptr;
+static size_t g_moe_xtok_i8_cap = 0;
+static void* g_moe_sxtok_buf = nullptr;
+static size_t g_moe_sxtok_cap = 0;
+static void* g_moe_xi8_buf = nullptr;
+static size_t g_moe_xi8_cap = 0;
+static void* g_moe_sx_buf = nullptr;
+static size_t g_moe_sx_cap = 0;
+static void* g_moe_ai8_buf = nullptr;
+static size_t g_moe_ai8_cap = 0;
+static void* g_moe_sa_buf = nullptr;
+static size_t g_moe_sa_cap = 0;
+static void* g_moe_tiles_buf = nullptr;
+static size_t g_moe_tiles_cap = 0;
+static void* g_moe_ind_buf = nullptr;
+static size_t g_moe_ind_cap = 0;
+
+struct MoeGuParamsExt { int n_ff; int k; int n_used; int B; int has_scales; int to_q8; int fmt; float beta; float lb; };
+struct MoeDnParamsExt { int n_embd; int n_ff; int n_used; int B; int has_scales; int has_conv; int fmt; int use_slots; };
+struct NaxMoeGatherParamsExt { int n_routes; int k; };
+struct MoeDequantGuParamsExt { int n_experts; int n_ff; int k; int pad; };
+struct MoeTileBuildParamsExt { int n_experts; int bm; int n_blocks; int pad; };
+
+static int moe_w8_enabled() {
+    if (g_moe_w8_enabled < 0) {
+        const char* e = getenv("RAD_MOE_PREFILL_I8");
+        if (e) {
+            g_moe_w8_enabled = (strcmp(e, "0") == 0) ? 0 : 1;
+        } else {
+            size_t free_b = 0, tot_b = 0;
+            hipMemGetInfo(&free_b, &tot_b);
+            g_moe_w8_enabled = (rad_mtl_has_nax() && tot_b >= (60ULL << 30)) ? 1 : 0;
+        }
+    }
+    return g_moe_w8_enabled;
+}
+
+static bool get_cached_moe_w8(hipStream_t s, const uint8_t* w, int n_experts, int rows_per_exp, int k, bool is_gu, void*& out_wi8, void*& out_sw) {
+    auto it = g_moe_w8_cache.find(w);
+    if (it != g_moe_w8_cache.end()) {
+        out_wi8 = it->second.wi8;
+        out_sw = it->second.sw;
+        return true;
+    }
+    int total_rows = n_experts * rows_per_exp;
+    size_t w_bytes = (size_t)total_rows * (size_t)k;
+    size_t s_bytes = (size_t)total_rows * 4u;
+    size_t need = w_bytes + s_bytes;
+    size_t free_b = 0, tot_b = 0;
+    hipMemGetInfo(&free_b, &tot_b);
+    size_t cap = (tot_b > (24ULL << 30)) ? (tot_b - (24ULL << 30)) : (36ULL << 30);
+    if (cap > (44ULL << 30)) cap = (44ULL << 30);
+    if (g_moe_w8_bytes + need > cap) return false;
+    void* wi8 = nullptr;
+    void* sw = nullptr;
+    if (hipMalloc(&wi8, w_bytes) != 0) return false;
+    if (hipMalloc(&sw, s_bytes) != 0) {
+        hipFree(wi8);
+        return false;
+    }
+    const void* dbufs[3] = {w, wi8, sw};
+    if (is_gu) {
+        MoeDequantGuParamsExt dp{n_experts, rows_per_exp >> 1, k, 0};
+        rad_mtl_dispatch(s, "mtl_nax_q4_0_tp_dequant_gu_i8", cdiv(total_rows, 32), 1, 1, 128, 1, 1, dbufs, 3, &dp, sizeof(dp));
+    } else {
+        GemmParamsExt gp{total_rows, k, 0, 1.0f};
+        rad_mtl_dispatch(s, "mtl_nax_q4_0_tp_dequant_i8", cdiv(total_rows, 32), 1, 1, 128, 1, 1, dbufs, 3, &gp, sizeof(gp));
+    }
+    g_moe_w8_cache[w] = MoeW8Entry{wi8, sw, need};
+    g_moe_w8_bytes += need;
+    out_wi8 = wi8;
+    out_sw = sw;
+    return true;
+}
+
+extern "C" int rad_mtl_get_xf16_i8_slot(const void* xq, void** out_xi8, void** out_sx);
+
+int rad_mtl_try_moe_gu_w8a8(hipStream_t s, const uint8_t* w, const float* scales, const void* xq, const float* xf32, void* xh, const int* exp_counts, const int* exp_offsets, const int* tok_sorted, void* act_sorted, int n_ff, int k, int n_used, float beta, float lb, int b) {
+    if (!moe_w8_enabled() || b < 128 || (k & 127) != 0 || (n_ff & 63) != 0) return 0;
+    void* wi8 = nullptr;
+    void* sw = nullptr;
+    if (!get_cached_moe_w8(s, w, 128, 2 * n_ff, k, true, wi8, sw)) return 0;
+    int n_routes = b * n_used;
+    size_t n_pad = (size_t)((n_routes + 255) & ~127);
+    void* xi8 = grow_vae_buf(g_moe_xi8_buf, g_moe_xi8_cap, n_pad * (size_t)k);
+    void* sx = grow_vae_buf(g_moe_sx_buf, g_moe_sx_cap, n_pad * 4u);
+    void* tiles = grow_vae_buf(g_moe_tiles_buf, g_moe_tiles_cap, (size_t)(n_routes / 32 + 128) * 16u);
+    void* ind = grow_vae_buf(g_moe_ind_buf, g_moe_ind_cap, 64u);
+    void* xtok = nullptr;
+    void* sxtok = nullptr;
+    if (!rad_mtl_get_xf16_i8_slot(xq, &xtok, &sxtok)) {
+        xtok = grow_vae_buf(g_moe_xtok_i8_buf, g_moe_xtok_i8_cap, (size_t)b * (size_t)k);
+        sxtok = grow_vae_buf(g_moe_sxtok_buf, g_moe_sxtok_cap, (size_t)b * 4u);
+        GemmParamsExt qp{0, k, b, 1.0f};
+        if (xf32 != nullptr) {
+            const void* qbufs[3] = {xf32, xtok, sxtok};
+            rad_mtl_dispatch(s, "mtl_nax_f32_to_i8_row", (uint32_t)b, 1, 1, 256, 1, 1, qbufs, 3, &qp, sizeof(qp));
+        } else {
+            const void* qbufs[3] = {xh, xtok, sxtok};
+            rad_mtl_dispatch(s, "mtl_nax_f16_to_i8_row", (uint32_t)b, 1, 1, 256, 1, 1, qbufs, 3, &qp, sizeof(qp));
+        }
+    }
+    NaxMoeGatherParamsExt gp{n_routes, k};
+    const void* gbufs[5] = {xtok, sxtok, tok_sorted, xi8, sx};
+    rad_mtl_dispatch(s, "mtl_nax_moe_gather_i8_copy", (uint32_t)n_routes, 1, 1, 128, 1, 1, gbufs, 5, &gp, sizeof(gp));
+    MoeTileBuildParamsExt tp{128, 32, n_ff >> 6, 0};
+    const void* tbufs[4] = {exp_counts, exp_offsets, tiles, ind};
+    rad_mtl_dispatch(s, "mtl_nax_moe_build_tiles", 1, 1, 1, 1, 1, 1, tbufs, 4, &tp, sizeof(tp));
+    MoeGuParamsExt p{n_ff, k, n_used, b, scales != nullptr ? 1 : 0, 1, 0, beta, lb};
+    const void* fbufs[7] = {wi8, sw, scales ? scales : (const float*)sw, xi8, sx, tiles, act_sorted};
+    rad_mtl_dispatch_indirect(s, "mtl_nax_moe_gu_w8a8_32x128", ind, 0, 64, 1, 1, fbufs, 7, &p, sizeof(p));
+    return 1;
+}
+
+int rad_mtl_try_moe_dn_w8a8(hipStream_t s, const uint8_t* w, const void* act_f16, const int* exp_counts, const int* exp_offsets, const int* tok_sorted, const int* slot_sorted, const float* wt_sorted, float* y_slots, int n_embd, int n_ff, int n_used, int b) {
+    if (!moe_w8_enabled() || b < 128 || (n_ff & 127) != 0 || (n_embd & 127) != 0) return 0;
+    void* wi8 = nullptr;
+    void* sw = nullptr;
+    if (!get_cached_moe_w8(s, w, 128, n_embd, n_ff, false, wi8, sw)) return 0;
+    int n_routes = b * n_used;
+    size_t n_pad = (size_t)((n_routes + 255) & ~127);
+    void* ai8 = grow_vae_buf(g_moe_ai8_buf, g_moe_ai8_cap, n_pad * (size_t)n_ff);
+    void* sa = grow_vae_buf(g_moe_sa_buf, g_moe_sa_cap, n_pad * 4u);
+    int bm = (b >= 1024) ? 64 : 32;
+    void* tiles = grow_vae_buf(g_moe_tiles_buf, g_moe_tiles_cap, (size_t)(n_routes / bm + 128) * 16u);
+    void* ind = grow_vae_buf(g_moe_ind_buf, g_moe_ind_cap, 64u);
+    GemmParamsExt qp{0, n_ff, n_routes, 1.0f};
+    const void* qbufs[3] = {act_f16, ai8, sa};
+    rad_mtl_dispatch(s, "mtl_nax_f16_to_i8_row", (uint32_t)n_routes, 1, 1, 256, 1, 1, qbufs, 3, &qp, sizeof(qp));
+    MoeTileBuildParamsExt tp{128, bm, n_embd >> 7, 0};
+    const void* tbufs[4] = {exp_counts, exp_offsets, tiles, ind};
+    rad_mtl_dispatch(s, "mtl_nax_moe_build_tiles", 1, 1, 1, 1, 1, 1, tbufs, 4, &tp, sizeof(tp));
+    MoeDnParamsExt p{n_embd, n_ff, n_used, b, 0, 0, 0, 2};
+    const void* fbufs[9] = {wi8, sw, ai8, sa, tiles, tok_sorted, slot_sorted, wt_sorted, y_slots};
+    if (bm == 64) {
+        rad_mtl_dispatch_indirect(s, "mtl_nax_moe_dn_w8a8_64x128", ind, 0, 128, 1, 1, fbufs, 9, &p, sizeof(p));
+    } else {
+        rad_mtl_dispatch_indirect(s, "mtl_nax_moe_dn_w8a8_32x128", ind, 0, 64, 1, 1, fbufs, 9, &p, sizeof(p));
+    }
+    return 1;
+}
+
 int rad_cache_clear() {
     rad_bridge_cache_clear();
+    for (auto& kv : g_moe_w8_cache) { if (kv.second.wi8) hipFree(kv.second.wi8); if (kv.second.sw) hipFree(kv.second.sw); }
+    g_moe_w8_cache.clear();
+    g_moe_w8_bytes = 0;
     for (auto& kv : g_vae_wf16_cache) if (kv.second) hipFree(kv.second);
     g_vae_wf16_cache.clear();
     for (auto& kv : g_vae_wi8_cache) { if (kv.second.wi8) hipFree(kv.second.wi8); if (kv.second.sw) hipFree(kv.second.sw); }

@@ -38,6 +38,8 @@ struct MtlOp {
     id<MTLBuffer> blit_dst;
     NSUInteger blit_dst_off;
     size_t blit_bytes;
+    id<MTLBuffer> ind_buf;
+    NSUInteger ind_off;
 };
 
 struct RadMtlGraph {
@@ -367,6 +369,7 @@ static void encode_op(RadMtlStream* st, const MtlOp& op) {
         }
     }
     if (op.kind == 0) {
+        if (op.ind_buf) end_compute_enc(st);
         ensure_compute_enc(st);
         if (st->last_pso != op.pso) {
             [st->enc setComputePipelineState:op.pso];
@@ -381,8 +384,14 @@ static void encode_op(RadMtlStream* st, const MtlOp& op) {
         if (op.tg_mem_bytes > 0) {
             [st->enc setThreadgroupMemoryLength:op.tg_mem_bytes atIndex:0];
         }
-        [st->enc dispatchThreadgroups:MTLSizeMake(op.gx, op.gy, op.gz)
-                threadsPerThreadgroup:MTLSizeMake(op.tx, op.ty, op.tz)];
+        if (op.ind_buf) {
+            [st->enc dispatchThreadgroupsWithIndirectBuffer:op.ind_buf
+                                       indirectBufferOffset:op.ind_off
+                                      threadsPerThreadgroup:MTLSizeMake(op.tx, op.ty, op.tz)];
+        } else {
+            [st->enc dispatchThreadgroups:MTLSizeMake(op.gx, op.gy, op.gz)
+                    threadsPerThreadgroup:MTLSizeMake(op.tx, op.ty, op.tz)];
+        }
     } else if (op.kind == 1) {
         ensure_blit_enc(st);
         [st->blit_enc copyFromBuffer:op.blit_src sourceOffset:op.blit_src_off
@@ -502,6 +511,50 @@ void rad_mtl_dispatch_tgmem(
         memcpy(op.params, params, params_size);
     }
     op.tg_mem_bytes = tg_mem_bytes;
+    op.ind_buf = nil;
+    op.ind_off = 0;
+    RadMtlStream* st = get_stream(stream);
+    if (st->capturing && st->cap_graph) {
+        st->cap_graph->ops.push_back(op);
+        return;
+    }
+    @autoreleasepool {
+        encode_op(st, op);
+    }
+}
+
+void rad_mtl_dispatch_indirect(
+    hipStream_t stream,
+    const char* kernel_name,
+    const void* indirect_buf,
+    size_t indirect_offset,
+    uint32_t tx, uint32_t ty, uint32_t tz,
+    const void* const* bufs,
+    int n_bufs,
+    const void* params,
+    size_t params_size
+) {
+    if (tx == 0 || ty == 0 || tz == 0 || !indirect_buf) return;
+    ++g_dispatch_gen;
+    rad_mtl_init();
+    MtlOp op;
+    op.kind = 0;
+    op.name = kernel_name;
+    op.pso = get_pso(kernel_name);
+    op.gx = 0; op.gy = 0; op.gz = 0;
+    op.tx = tx; op.ty = ty; op.tz = tz;
+    op.n_bufs = n_bufs;
+    for (int i = 0; i < n_bufs; ++i) {
+        resolve_ptr(bufs[i], op.bufs[i], op.offs[i]);
+    }
+    op.params_size = params_size;
+    if (params && params_size > 0) {
+        memcpy(op.params, params, params_size);
+    }
+    op.tg_mem_bytes = 0;
+    NSUInteger base_off = 0;
+    resolve_ptr(indirect_buf, op.ind_buf, base_off);
+    op.ind_off = base_off + (NSUInteger)indirect_offset;
     RadMtlStream* st = get_stream(stream);
     if (st->capturing && st->cap_graph) {
         st->cap_graph->ops.push_back(op);

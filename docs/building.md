@@ -4,7 +4,7 @@
 
 - **Rust** toolchain (`cargo`, edition 2021)
 - **Apple Silicon (macOS):** Xcode Command Line Tools (`xcrun metal`, `clang++`, Metal 4.0 / 4.1 SDK for M5 NAX; works on M1-M5; auto-selects Metal 4.1 on macOS 27+ with automatic fallback to Metal 4.0 on macOS 26, override via `RAD_METAL_VERSION=4.0|4.1`)
-- **AMD GPU (Linux):** ROCm 6.x / 7.x / 10.x (`hipcc`, `libamdhip64`, `libhipblas`, `librocblas`)
+- **AMD GPU (Linux & Windows):** ROCm / HIP SDK 6.x / 7.x / 10.x (`hipcc`, `libamdhip64`, `libhipblas`, `librocblas`); supports **RDNA 4** (`gfx1200`/`gfx1201`), **RDNA 3.5** (`gfx1150`/`gfx1151`, e.g. Radeon 8060S), **RDNA 3** (`gfx1100`/`gfx1101`/`gfx1102`, e.g. RX 7900 XTX), **CDNA 1-4** (`gfx908`, `gfx90a`, `gfx940`-`gfx942`, `gfx950`, e.g. MI100/MI250X/MI300X/MI355X), and **Vega 20** (`gfx906`, MI50/MI50X)
 - **NVIDIA GPU (Linux):** CUDA 12.x / 13.x (`nvcc`), Ampere (`sm_80`/`sm_86`), Ada (`sm_89`), Hopper (`sm_90`), and Blackwell (`sm_100`/`sm_120`/`sm_121`); `libibverbs-dev` for ConnectX-7 RoCE v2 RDMA
 
 ## Model Weights
@@ -35,12 +35,17 @@ cargo build --release
 ./target/release/rad serve -m ./models/inkling2/Inkling-2-Mini-UD-Q4_K_XL-v2.gguf --port 6733
 ```
 
-### AMD R9700 (`gfx1201`, ROCm/HIP)
+### AMD ROCm / HIP (RDNA 3 / 3.5 / 4 & CDNA 1-4 / MI50 Auto-Detect & Multi-Arch)
 
 ```bash
-RAD_ARCH=gfx1201 bash kernels/rocm/build.sh
+# Auto-detect local AMD GPU architecture via amdgpu-arch / rocminfo
+bash kernels/rocm/build.sh
 cargo build --release
 ./target/release/rad serve -m ./models/inkling2/Inkling-2-Mini-UD-Q4_K_XL-v2.gguf --port 6733
+
+# Explicit target(s) or full portable multi-arch fatbin (gfx906 through gfx1201)
+RAD_ARCH=all bash kernels/rocm/build.sh
+RAD_ARCH=gfx906,gfx90a,gfx942,gfx1100,gfx1151,gfx1201 bash kernels/rocm/build.sh
 ```
 
 Common CLI commands:
@@ -154,7 +159,7 @@ Slash commands inside the TUI: `/clear`, `/model [name]`, `/url <http://...>`, `
 RAD/
 ├── kernels/
 │   ├── metal/       Apple Silicon Metal 3/4 NAX + ANE shaders & ObjC++ runtime
-│   ├── rocm/        AMD RDNA4 (gfx1201) HIP WMMA, FlashAttention, MoE, FLUX & Vision kernels
+│   ├── rocm/        AMD RDNA 3/3.5/4 & CDNA 1-4/MI50 (gfx906-gfx1201) HIP WMMA, FlashAttn, MoE, FLUX & Vision kernels
 │   └── cuda/        NVIDIA Blackwell (sm_121) EXL3 Tensor Core MMA, mHC, FLUX & RDMA kernels
 ├── crates/
 │   ├── rad-gguf/    Zero-copy mmap GGUF reader

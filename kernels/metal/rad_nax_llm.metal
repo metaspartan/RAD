@@ -469,6 +469,7 @@ kernel void mtl_nax_attn_prefill_32x64(
                     int q_pos = p0 + row;
                     float sk = sm_sk[row];
                     const threadgroup half4* rh = reinterpret_cast<const threadgroup half4*>(sm_r + row * 16);
+                    float4 rh0 = float4(rh[0]), rh1 = float4(rh[1]), rh2 = float4(rh[2]), rh3 = float4(rh[3]);
                     float scv[4] = {-1e30f, -1e30f, -1e30f, -1e30f};
                     bool vv[4];
                     #pragma unroll
@@ -481,7 +482,7 @@ kernel void mtl_nax_attn_prefill_32x64(
                             float rb = 0.0f;
                             if (!no_rel && dd < p.rel_extent && p.d_rel == 16) {
                                 const device float4* rb4 = reinterpret_cast<const device float4*>(rel_bias + ulong(dd) * 16ul);
-                                rb = dot(float4(rh[0]), rb4[0]) + dot(float4(rh[1]), rb4[1]) + dot(float4(rh[2]), rb4[2]) + dot(float4(rh[3]), rb4[3]);
+                                rb = dot(rh0, rb4[0]) + dot(rh1, rb4[1]) + dot(rh2, rb4[2]) + dot(rh3, rb4[3]);
                             }
                             scv[k] = sm_sc.s128[row * 128 + cc] + rb - sk;
                         }

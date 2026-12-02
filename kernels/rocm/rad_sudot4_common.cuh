@@ -1,7 +1,5 @@
 #pragma once
-#include <hip/hip_runtime.h>
-#include <hip/hip_fp16.h>
-#include <stdint.h>
+#include "rad_rocm_arch.cuh"
 #include <math.h>
 
 static constexpr float S_LOG2E = 1.4426950408889634f;
@@ -85,10 +83,10 @@ __device__ __forceinline__ float dot_nvfp4_q8_1_blk(const uint8_t* __restrict__ 
         int32_t wlo1 = pack4_i8(s_fp4_i8(q1), s_fp4_i8(q1 >> 8), s_fp4_i8(q1 >> 16), s_fp4_i8(q1 >> 24));
         int32_t whi1 = pack4_i8(s_fp4_i8(q1 >> 4), s_fp4_i8(q1 >> 12), s_fp4_i8(q1 >> 20), s_fp4_i8(q1 >> 28));
         int32_t sumi = 0;
-        sumi = __builtin_amdgcn_sudot4(true, wlo0, true, xb.q[qoff + 0], sumi, false);
-        sumi = __builtin_amdgcn_sudot4(true, wlo1, true, xb.q[qoff + 1], sumi, false);
-        sumi = __builtin_amdgcn_sudot4(true, whi0, true, xb.q[qoff + 2], sumi, false);
-        sumi = __builtin_amdgcn_sudot4(true, whi1, true, xb.q[qoff + 3], sumi, false);
+        sumi = rad_sudot4(true, wlo0, true, xb.q[qoff + 0], sumi, false);
+        sumi = rad_sudot4(true, wlo1, true, xb.q[qoff + 1], sumi, false);
+        sumi = rad_sudot4(true, whi0, true, xb.q[qoff + 2], sumi, false);
+        sumi = rad_sudot4(true, whi1, true, xb.q[qoff + 3], sumi, false);
         acc = fmaf(d * xb.d, (float)sumi, acc);
     }
     return acc;
@@ -106,14 +104,14 @@ __device__ __forceinline__ float dot_q4_soa_q8_1_blk(const uint4 q4,
                                                      float dw,
                                                      const q8_1_blk& xb) {
     int32_t s0 = 0, s1 = 0;
-    s0 = __builtin_amdgcn_sudot4(false, (int32_t)(q4.x & 0x0F0F0F0Fu), true, xb.q[0], s0, false);
-    s1 = __builtin_amdgcn_sudot4(false, (int32_t)(q4.y & 0x0F0F0F0Fu), true, xb.q[1], s1, false);
-    s0 = __builtin_amdgcn_sudot4(false, (int32_t)(q4.z & 0x0F0F0F0Fu), true, xb.q[2], s0, false);
-    s1 = __builtin_amdgcn_sudot4(false, (int32_t)(q4.w & 0x0F0F0F0Fu), true, xb.q[3], s1, false);
-    s0 = __builtin_amdgcn_sudot4(false, (int32_t)((q4.x >> 4) & 0x0F0F0F0Fu), true, xb.q[4], s0, false);
-    s1 = __builtin_amdgcn_sudot4(false, (int32_t)((q4.y >> 4) & 0x0F0F0F0Fu), true, xb.q[5], s1, false);
-    s0 = __builtin_amdgcn_sudot4(false, (int32_t)((q4.z >> 4) & 0x0F0F0F0Fu), true, xb.q[6], s0, false);
-    s1 = __builtin_amdgcn_sudot4(false, (int32_t)((q4.w >> 4) & 0x0F0F0F0Fu), true, xb.q[7], s1, false);
+    s0 = rad_sudot4(false, (int32_t)(q4.x & 0x0F0F0F0Fu), true, xb.q[0], s0, false);
+    s1 = rad_sudot4(false, (int32_t)(q4.y & 0x0F0F0F0Fu), true, xb.q[1], s1, false);
+    s0 = rad_sudot4(false, (int32_t)(q4.z & 0x0F0F0F0Fu), true, xb.q[2], s0, false);
+    s1 = rad_sudot4(false, (int32_t)(q4.w & 0x0F0F0F0Fu), true, xb.q[3], s1, false);
+    s0 = rad_sudot4(false, (int32_t)((q4.x >> 4) & 0x0F0F0F0Fu), true, xb.q[4], s0, false);
+    s1 = rad_sudot4(false, (int32_t)((q4.y >> 4) & 0x0F0F0F0Fu), true, xb.q[5], s1, false);
+    s0 = rad_sudot4(false, (int32_t)((q4.z >> 4) & 0x0F0F0F0Fu), true, xb.q[6], s0, false);
+    s1 = rad_sudot4(false, (int32_t)((q4.w >> 4) & 0x0F0F0F0Fu), true, xb.q[7], s1, false);
     return dw * xb.d * (float)((s0 + s1) - 8 * xb.s);
 }
 
@@ -127,7 +125,7 @@ __device__ __forceinline__ float dot_q8_0_q8_1_blk(const uint8_t* __restrict__ b
     int32_t sumi = 0;
 #pragma unroll
     for (int j = 0; j < 8; ++j) {
-        sumi = __builtin_amdgcn_sudot4(true, wq[j], true, xb.q[j], sumi, false);
+        sumi = rad_sudot4(true, wq[j], true, xb.q[j], sumi, false);
     }
     return dw * xb.d * (float)sumi;
 }

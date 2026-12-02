@@ -262,14 +262,14 @@ static __device__ __forceinline__ float hip_warp_sum8(float v) {
 static __device__ __forceinline__ float hip_dot_q4_soa_q8_1(uint4 q4, float dw, const q8_1_blk_hip& xb) {
     const int32_t* xq = reinterpret_cast<const int32_t*>(xb.q);
     int32_t s0 = 0, s1 = 0;
-    s0 = __builtin_amdgcn_sudot4(false, (int32_t)(q4.x & 0x0F0F0F0Fu), true, xq[0], s0, false);
-    s1 = __builtin_amdgcn_sudot4(false, (int32_t)(q4.y & 0x0F0F0F0Fu), true, xq[1], s1, false);
-    s0 = __builtin_amdgcn_sudot4(false, (int32_t)(q4.z & 0x0F0F0F0Fu), true, xq[2], s0, false);
-    s1 = __builtin_amdgcn_sudot4(false, (int32_t)(q4.w & 0x0F0F0F0Fu), true, xq[3], s1, false);
-    s0 = __builtin_amdgcn_sudot4(false, (int32_t)((q4.x >> 4) & 0x0F0F0F0Fu), true, xq[4], s0, false);
-    s1 = __builtin_amdgcn_sudot4(false, (int32_t)((q4.y >> 4) & 0x0F0F0F0Fu), true, xq[5], s1, false);
-    s0 = __builtin_amdgcn_sudot4(false, (int32_t)((q4.z >> 4) & 0x0F0F0F0Fu), true, xq[6], s0, false);
-    s1 = __builtin_amdgcn_sudot4(false, (int32_t)((q4.w >> 4) & 0x0F0F0F0Fu), true, xq[7], s1, false);
+    s0 = rad_sudot4(false, (int32_t)(q4.x & 0x0F0F0F0Fu), true, xq[0], s0, false);
+    s1 = rad_sudot4(false, (int32_t)(q4.y & 0x0F0F0F0Fu), true, xq[1], s1, false);
+    s0 = rad_sudot4(false, (int32_t)(q4.z & 0x0F0F0F0Fu), true, xq[2], s0, false);
+    s1 = rad_sudot4(false, (int32_t)(q4.w & 0x0F0F0F0Fu), true, xq[3], s1, false);
+    s0 = rad_sudot4(false, (int32_t)((q4.x >> 4) & 0x0F0F0F0Fu), true, xq[4], s0, false);
+    s1 = rad_sudot4(false, (int32_t)((q4.y >> 4) & 0x0F0F0F0Fu), true, xq[5], s1, false);
+    s0 = rad_sudot4(false, (int32_t)((q4.z >> 4) & 0x0F0F0F0Fu), true, xq[6], s0, false);
+    s1 = rad_sudot4(false, (int32_t)((q4.w >> 4) & 0x0F0F0F0Fu), true, xq[7], s1, false);
     return dw * xb.d * (float)((s0 + s1) - 8 * xb.s);
 }
 
@@ -620,7 +620,7 @@ extern "C" __global__ void rad_llm_gqa_prefill_wmma_k(
                 int dbase = db * 16 + half * 8;
 #pragma unroll
                 for (int j = 0; j < 8; ++j) kv_v[j] = sm_k[sub_off + col][dbase + j];
-                s_v = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32_gfx12(kv_v, q_reg[db], s_v);
+                s_v = rad_wmma_f32_16x16x16_f16(kv_v, q_reg[db], s_v);
             }
 
             float local_max = -1e30f;
@@ -665,7 +665,7 @@ extern "C" __global__ void rad_llm_gqa_prefill_wmma_k(
                 int d_row = db * 16 + col;
 #pragma unroll
                 for (int j = 0; j < 8; ++j) vt_v[j] = sm_vt[d_row][sub_off + half * 8 + j];
-                o_acc[db] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32_gfx12(vt_v, p_reg, o_acc[db]);
+                o_acc[db] = rad_wmma_f32_16x16x16_f16(vt_v, p_reg, o_acc[db]);
             }
         }
         __syncthreads();

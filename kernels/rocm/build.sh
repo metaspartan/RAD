@@ -1,8 +1,28 @@
 set -euo pipefail
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-ARCH_SPEC="${RAD_ARCH:-gfx1201}"
 ROCM_PATH="${ROCM_PATH:-/opt/rocm}"
 JOBS="${RAD_JOBS:-$(nproc 2>/dev/null || echo 4)}"
+ALL_ROCM_ARCHS="gfx906,gfx908,gfx90a,gfx942,gfx950,gfx1100,gfx1101,gfx1102,gfx1103,gfx1150,gfx1151,gfx1200,gfx1201"
+detect_rocm_arch() {
+  local found=""
+  if command -v amdgpu-arch >/dev/null 2>&1; then
+    found="$(amdgpu-arch 2>/dev/null | grep -E '^gfx[0-9a-f]+$' | sort -u | paste -sd, - || true)"
+  fi
+  if [ -z "$found" ] && command -v rocminfo >/dev/null 2>&1; then
+    found="$(rocminfo 2>/dev/null | grep -oE 'gfx[0-9]{3,4}[a-f]?' | sort -u | paste -sd, - || true)"
+  fi
+  if [ -n "$found" ]; then
+    echo "$found"
+  else
+    echo "gfx1201"
+  fi
+}
+ARCH_SPEC="${RAD_ARCH:-}"
+if [ -z "$ARCH_SPEC" ] || [ "$ARCH_SPEC" = "auto" ]; then
+  ARCH_SPEC="$(detect_rocm_arch)"
+elif [ "$ARCH_SPEC" = "all" ]; then
+  ARCH_SPEC="$ALL_ROCM_ARCHS"
+fi
 cd "$SCRIPT_DIR"
 SRCS=(
   rad_ops.hip
@@ -57,3 +77,4 @@ done
 hipcc "${ARCH_FLAGS[@]}" -shared "${OBJS[@]}" \
   "-Wl,-rpath,${ROCM_PATH}/lib" "-Wl,-rpath,${ROCM_PATH}/core/lib" \
   -o librad_ops.so
+echo "Built $SCRIPT_DIR/librad_ops.so for $ARCH_SPEC"

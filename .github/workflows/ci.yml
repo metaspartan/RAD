@@ -35,7 +35,7 @@ jobs:
       image: rocm/dev-ubuntu-24.04:10.2.0-full
     env:
       ROCM_PATH: /opt/rocm
-      RAD_ARCH: gfx1201
+      RAD_ARCH: gfx906,gfx90a,gfx942,gfx1100,gfx1151,gfx1201
       RAD_BACKEND: rocm
     steps:
       - uses: actions/checkout@v4
@@ -51,10 +51,10 @@ jobs:
           curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --default-toolchain stable
           echo "$HOME/.cargo/bin" >> $GITHUB_PATH
       - uses: Swatinem/rust-cache@v2
-      - name: Build RDNA 4 HIP kernels
+      - name: Build multi-arch HIP kernels (MI50 / CDNA / RDNA 3 / 3.5 / 4)
         run: |
           hipcc --version
-          RAD_ARCH=gfx1201 bash kernels/rocm/build.sh
+          RAD_ARCH=gfx906,gfx90a,gfx942,gfx1100,gfx1151,gfx1201 bash kernels/rocm/build.sh
       - name: Build RAD release binary
         run: cargo build --release --bin rad
       - name: Smoke test CLI help and linkage
