@@ -5,10 +5,11 @@ use rad_core::arch::ops_ext;
 use rad_core::weights::{dev_alloc, dev_copy_from, dev_copy_to_host, upload_f32};
 use rad_hip::DevBuf;
 use std::io::Cursor;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::time::Instant;
+use crate::config::FluxArch;
 use crate::dit::Flux3DiT;
-use crate::scheduler::{build_4d_rope_tables, make_image_ids, make_text_ids, FlowMatchEulerScheduler, SplitMixRng};
+use crate::scheduler::{build_4d_rope_tables, make_flux2_cond_ids, make_image_ids, make_text_ids, FlowMatchEulerScheduler, SplitMixRng};
 use crate::text_enc::Flux3TextEncoder;
 use crate::vae::Flux2Vae;
 
@@ -83,7 +84,11 @@ struct RopeCacheEntry {
 pub struct Flux3Pipeline {
     pub dit: Flux3DiT,
     pub vae: Flux2Vae,
-    pub text_enc: Flux3TextEncoder,
+    pub text_enc: Option<Flux3TextEncoder>,
+    te_path: PathBuf,
+    tok_path: PathBuf,
+    prefer_q4: bool,
+    prompt_cache: Vec<(String, Vec<f32>, usize)>,
     rope_cache: Option<RopeCacheEntry>,
     lat_cap: usize,
     d_latents: Option<DevBuf>,
@@ -101,17 +106,32 @@ impl Flux3Pipeline {
         let t0 = Instant::now();
         let dit = Flux3DiT::load(dit_path, prefer_q4)?;
         let vae = Flux2Vae::load(vae_path)?;
-        let text_enc = Flux3TextEncoder::load(
-            text_encoder_path,
-            tokenizer_path,
-            dit.cfg.pad_multiple,
-            dit.cfg.text_out_layers.clone(),
-            prefer_q4,
-        )?;
+        let mut free_b: usize = 0;
+        let mut tot_b: usize = 0;
+        let low_vram = unsafe { rad_hip::hipMemGetInfo(&mut free_b, &mut tot_b) } == rad_hip::HIP_SUCCESS
+            && free_b < 16 * 1024 * 1024 * 1024;
+        let offload_te = dit.cfg.arch == FluxArch::Flux2
+            && dit.cfg.joint_attention_dim >= 15360
+            && (low_vram || std::env::var("RAD_FLUX_OFFLOAD_TE").map(|v| v == "1").unwrap_or(false));
+        let text_enc = if offload_te {
+            None
+        } else {
+            Some(Flux3TextEncoder::load(
+                text_encoder_path,
+                tokenizer_path,
+                dit.cfg.pad_multiple,
+                dit.cfg.text_out_layers.clone(),
+                dit.cfg.prompt_template,
+                prefer_q4,
+            )?)
+        };
         eprintln!(
-            "rad-image Flux3Pipeline ready in {:.2}s (flow_map={}, steps={}, q4={})",
+            "rad-image {:?} pipeline ready in {:.2}s (flow_map={}, guidance_embed={}, offload_te={}, steps={}, q4={})",
+            dit.cfg.arch,
             t0.elapsed().as_secs_f64(),
             dit.cfg.flow_map,
+            dit.cfg.has_guidance_embed,
+            offload_te,
             dit.cfg.default_steps,
             prefer_q4
         );
@@ -119,11 +139,42 @@ impl Flux3Pipeline {
             dit,
             vae,
             text_enc,
+            te_path: text_encoder_path.to_path_buf(),
+            tok_path: tokenizer_path.to_path_buf(),
+            prefer_q4,
+            prompt_cache: Vec::new(),
             rope_cache: None,
             lat_cap: 0,
             d_latents: None,
             d_pred: None,
         })
+    }
+
+    fn encode_prompt(&mut self, prompt: &str) -> Result<(Vec<f32>, usize)> {
+        if let Some(ref mut te) = self.text_enc {
+            return te.encode(prompt);
+        }
+        if let Some(pos) = self.prompt_cache.iter().position(|(k, _, _)| k == prompt) {
+            let entry = self.prompt_cache.remove(pos);
+            let out = (entry.1.clone(), entry.2);
+            self.prompt_cache.push(entry);
+            return Ok(out);
+        }
+        let mut te = Flux3TextEncoder::load(
+            &self.te_path,
+            &self.tok_path,
+            self.dit.cfg.pad_multiple,
+            self.dit.cfg.text_out_layers.clone(),
+            self.dit.cfg.prompt_template,
+            self.prefer_q4,
+        )?;
+        let res = te.encode(prompt)?;
+        drop(te);
+        if self.prompt_cache.len() >= 8 {
+            self.prompt_cache.remove(0);
+        }
+        self.prompt_cache.push((prompt.to_string(), res.0.clone(), res.1));
+        Ok(res)
     }
 
     pub fn generate(&mut self, req: &ImageGenRequest) -> Result<ImageGenResult> {
@@ -144,7 +195,7 @@ impl Flux3Pipeline {
         });
 
         let t_te = Instant::now();
-        let (txt_embeds, txt_len) = self.text_enc.encode(&req.prompt)?;
+        let (txt_embeds, txt_len) = self.encode_prompt(&req.prompt)?;
         let dbg = std::env::var_os("RAD_FLUX_DEBUG").is_some();
         if dbg {
             let (mut mn, mut mx, mut sq, mut nans) = (f32::INFINITY, f32::NEG_INFINITY, 0.0f64, 0usize);
@@ -158,10 +209,10 @@ impl Flux3Pipeline {
             eprintln!("[flux3-dbg] txt_embeds len={} tokens={} min={:.4} max={:.4} rms={:.4} nans={}", txt_embeds.len(), txt_len, mn, mx, rms, nans);
         }
         let d_txt = upload_f32(&txt_embeds)?;
-        let use_cfg = !self.dit.cfg.flow_map && guidance > 1.0 + 1e-4;
+        let use_cfg = !self.dit.cfg.flow_map && !self.dit.cfg.has_guidance_embed && guidance > 1.0 + 1e-4;
         let neg_pack = if use_cfg {
             let neg_p = req.negative_prompt.as_deref().unwrap_or("");
-            let (ne, nl) = self.text_enc.encode(neg_p)?;
+            let (ne, nl) = self.encode_prompt(neg_p)?;
             Some((upload_f32(&ne)?, nl))
         } else {
             None
@@ -182,12 +233,16 @@ impl Flux3Pipeline {
             let raw = unsafe { std::slice::from_raw_parts_mut(host_c.as_mut_ptr() as *mut u8, host_c.len() * 4) };
             dev_copy_to_host(&d_c, raw)?;
             cond_tokens_all.extend_from_slice(&host_c);
-            cond_ids_all.extend_from_slice(&make_image_ids(
-                clh,
-                clw,
-                self.dit.cfg.image_rope_scale,
-                -((1 + idx) as f32),
-            ));
+            if self.dit.cfg.arch == FluxArch::Flux2 {
+                cond_ids_all.extend_from_slice(&make_flux2_cond_ids(clh, clw, 10.0 * (1 + idx) as f32));
+            } else {
+                cond_ids_all.extend_from_slice(&make_image_ids(
+                    clh,
+                    clw,
+                    self.dit.cfg.image_rope_scale,
+                    -((1 + idx) as f32),
+                ));
+            }
         }
         let cond_len = cond_ids_all.len();
         let d_cond_opt = if cond_len > 0 {
@@ -288,7 +343,11 @@ impl Flux3Pipeline {
             None
         };
 
-        let sched = FlowMatchEulerScheduler::new(self.dit.cfg.shift, steps);
+        let sched = if self.dit.cfg.arch == FluxArch::Flux2 {
+            FlowMatchEulerScheduler::new_flux2(img_len, steps)
+        } else {
+            FlowMatchEulerScheduler::new(self.dit.cfg.shift, steps)
+        };
         self.dit.reset_txt_cache();
         let t_den = Instant::now();
         for i in 0..steps {
@@ -299,7 +358,7 @@ impl Flux3Pipeline {
                 d_latents, img_len,
                 &d_txt, txt_len,
                 cond_arg,
-                t, tgt,
+                t, tgt, guidance,
                 d_tc, d_ts,
                 d_ic, d_is,
                 cc_opt.as_ref(), cs_opt.as_ref(),
@@ -315,7 +374,7 @@ impl Flux3Pipeline {
                         d_latents, img_len,
                         d_ntxt, *nl,
                         cond_arg,
-                        t, None,
+                        t, None, guidance,
                         d_ntc, d_nts,
                         d_ic, d_is,
                         cc_opt.as_ref(), cs_opt.as_ref(),

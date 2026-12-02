@@ -20,6 +20,33 @@ impl FlowMatchEulerScheduler {
         Self { shift, sigmas }
     }
 
+    pub fn new_flux2(img_seq_len: usize, num_steps: usize) -> Self {
+        let n = num_steps.max(1);
+        let a1 = 8.73809524e-05f32;
+        let b1 = 1.89833333f32;
+        let a2 = 0.00016927f32;
+        let b2 = 0.45666666f32;
+        let seq = img_seq_len as f32;
+        let mu = if img_seq_len > 4300 {
+            a2 * seq + b2
+        } else {
+            let m_200 = a2 * seq + b2;
+            let m_10 = a1 * seq + b1;
+            let a = (m_200 - m_10) / 190.0f32;
+            let b = m_200 - 200.0f32 * a;
+            a * (n as f32) + b
+        };
+        let exp_mu = mu.exp();
+        let mut sigmas = Vec::with_capacity(n + 1);
+        for i in 0..n {
+            let s = 1.0f32 - (i as f32) / (n as f32);
+            let shifted = exp_mu / (exp_mu + (1.0f32 / s.max(1e-6) - 1.0f32));
+            sigmas.push(shifted);
+        }
+        sigmas.push(0.0f32);
+        Self { shift: exp_mu, sigmas }
+    }
+
     pub fn step_info(&self, i: usize) -> (f32, f32, f32) {
         let t = self.sigmas[i];
         let t_next = self.sigmas[i + 1];
@@ -89,6 +116,16 @@ pub fn make_image_ids(lat_h: usize, lat_w: usize, rope_scale: f32, l_coord: f32)
     for h in 0..lat_h {
         for w in 0..lat_w {
             ids.push([0.0, (h as f32) * rope_scale, (w as f32) * rope_scale, l_coord]);
+        }
+    }
+    ids
+}
+
+pub fn make_flux2_cond_ids(lat_h: usize, lat_w: usize, t_coord: f32) -> Vec<[f32; 4]> {
+    let mut ids = Vec::with_capacity(lat_h * lat_w);
+    for h in 0..lat_h {
+        for w in 0..lat_w {
+            ids.push([t_coord, h as f32, w as f32, 0.0]);
         }
     }
     ids

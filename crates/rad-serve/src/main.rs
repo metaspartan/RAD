@@ -814,7 +814,11 @@ async fn main() -> anyhow::Result<()> {
     } else {
         fallback_tok_path.unwrap_or(tok_path.clone())
     };
-    let tokenizer = Arc::new(Tokenizer::from_file(&eff_tok_path).map_err(|e| anyhow::anyhow!("tokenizer {eff_tok_path}: {e}"))?);
+    let tokenizer = Arc::new(if eff_tok_path.ends_with(".gguf") {
+        rad_image::load_tokenizer_from_gguf(Path::new(&eff_tok_path))?
+    } else {
+        Tokenizer::from_file(&eff_tok_path).map_err(|e| anyhow::anyhow!("tokenizer {eff_tok_path}: {e}"))?
+    });
     let image_tok_id = tokenizer.token_to_id("<|content_image|>").map(|id| id as i32);
     std::env::set_var("RAD_KV_BLOCK_SIZE", opts.kv_block_size.to_string());
     let metrics = Arc::new(metrics::Metrics::new());
@@ -948,7 +952,11 @@ async fn main() -> anyhow::Result<()> {
         .route("/fal-ai/minimax-h3", post(video_cluster::openai_videos_generations))
         .route("/v1/cluster", get(video_cluster::cluster_status_endpoint))
         .route("/fal-ai/flux-3-klein", post(fal_flux3_generate))
+        .route("/fal-ai/flux-2-dev", post(fal_flux3_generate))
+        .route("/fal-ai/flux-2-klein", post(fal_flux3_generate))
         .route("/v1/fal/flux-3-klein", post(fal_flux3_generate))
+        .route("/v1/fal/flux-2-dev", post(fal_flux3_generate))
+        .route("/v1/fal/flux-2-klein", post(fal_flux3_generate))
         .route("/prompt", post(comfy_prompt))
         .route("/history", get(comfy_history_all))
         .route("/history/:prompt_id", get(comfy_history_one))

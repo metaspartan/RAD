@@ -1,5 +1,5 @@
 struct RadFluxModParams { int dim; int seq_len; float eps; int mode; };
-struct RadFluxGateParams { int dim; int seq_len; };
+struct RadFluxGateParams { int dim; int seq_len; int has_b; };
 struct RadFluxRopeParams { int seq_len; int n_head; int dh; float eps; };
 struct RadFluxAttnParams { int seq_len; int n_head; int dh; };
 struct RadFluxSwiParams { int inner_dim; int seq_len; int write_q8; };
@@ -118,7 +118,7 @@ kernel void mtl_rad_flux_gated_res_add(
         ulong off = ulong(r) * ulong(d4) + ulong(i4);
         float4 g = reinterpret_cast<device const float4*>(gate)[i4];
         float4 av = reinterpret_cast<device const float4*>(a)[off];
-        float4 bv = reinterpret_cast<device const float4*>(b_in)[off];
+        float4 bv = p.has_b ? reinterpret_cast<device const float4*>(b_in)[off] : float4(0.0f);
         reinterpret_cast<device float4*>(x)[off] += g * (av + bv);
     }
 }

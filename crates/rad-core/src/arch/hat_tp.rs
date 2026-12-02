@@ -516,7 +516,7 @@ impl StandardLlm {
         let max_ff = cfg.n_ff.max(cfg.n_ff_exp).max(cfg.n_ff_shared).max(cfg.n_ff_dense);
         let max_attn_out = q_dim.max(gdn_v_dim).max(max_sc_dim);
         let max_q8_dim = (full_n_embd * cfg.hc_mult.max(1)).max(max_attn_out).max(max_ff);
-        let xq_bytes = max_batch * (max_q8_dim / 32) * 36;
+        let xq_bytes = max_batch * (max_q8_dim / 32) * 40;
         let hc = if !spec.is_tp && l_start == 0 && l_end == full_n_layer {
             HcState::try_load(&src, &cfg, lin_fmt, max_batch)?
         } else {

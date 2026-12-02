@@ -912,6 +912,8 @@ static bool get_q8_as_i8(cudaStream_t s, const uint8_t* w, int n, int k, CuW8Ent
     size_t w_bytes = (size_t)n * (size_t)k;
     size_t s_bytes = (size_t)n * sizeof(float);
     if (g_cu_q4_i8_bytes + w_bytes + s_bytes > kMaxQ4I8Cache) return false;
+    size_t free_b = 0, tot_b = 0;
+    if (cudaMemGetInfo(&free_b, &tot_b) == cudaSuccess && free_b < w_bytes + s_bytes + (5632ULL << 20)) return false;
     int8_t* wi8 = nullptr;
     float* sw = nullptr;
     if (cudaMalloc(&wi8, w_bytes) != cudaSuccess) return false;
@@ -935,6 +937,8 @@ static bool get_q4_as_i8(cudaStream_t s, const uint8_t* w, int n, int k, CuW8Ent
     size_t w_bytes = (size_t)n * (size_t)k;
     size_t s_bytes = (size_t)n * sizeof(float);
     if (g_cu_q4_i8_bytes + w_bytes + s_bytes > kMaxQ4I8Cache) return false;
+    size_t free_b = 0, tot_b = 0;
+    if (cudaMemGetInfo(&free_b, &tot_b) == cudaSuccess && free_b < w_bytes + s_bytes + (5632ULL << 20)) return false;
     int8_t* wi8 = nullptr;
     float* sw = nullptr;
     if (cudaMalloc(&wi8, w_bytes) != cudaSuccess) return false;

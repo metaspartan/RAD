@@ -38,8 +38,9 @@ bash kernels/metal/build.sh && cargo build --release
 # Serve an LLM or VLM (OpenAI & Anthropic APIs on :6733)
 ./target/release/rad serve -m /path/to/model-or-gguf --port 6733
 
-# Generate images (FLUX.3 Klein) or videos (MiniMax H3 Turbo)
+# Generate or edit images (FLUX.3 Klein & FLUX.2) or videos (MiniMax H3 Turbo)
 ./target/release/rad serve --image-model /path/to/flux3-klein --port 6733
+./target/release/rad imagine "A neon sign reading FLUX 2 RAD" --image-model /path/to/flux2 -o out.png
 ./target/release/rad video "A drone flight over snow-capped Alps" --video-model /path/to/minimax-h3-turbo --turbo --steps 4 -o out.mp4
 
 # Optional multi-device cluster (OFF by default)

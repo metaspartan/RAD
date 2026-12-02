@@ -626,7 +626,7 @@ impl StandardLlm {
         let max_ff = cfg.n_ff.max(cfg.n_ff_exp).max(cfg.n_ff_shared).max(cfg.n_ff_dense);
         let max_attn_out = q_dim.max(gdn_v_dim);
         let max_q8_dim = (cfg.n_embd * cfg.hc_mult.max(1)).max(max_attn_out).max(max_ff);
-        let xq_bytes = max_batch * (max_q8_dim / 32) * 36;
+        let xq_bytes = max_batch * (max_q8_dim / 32) * 40;
         let hc = HcState::try_load(&src, &cfg, lin_fmt, max_batch)?;
         let moe_n = cfg.n_expert.max(1);
         let gate_elems = if has_q_gate { q_dim } else if has_attn_gate { cfg.n_head } else { 0 };

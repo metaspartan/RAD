@@ -8,7 +8,7 @@ RAD natively supports dense, MoE, hybrid SSM/DeltaNet/ShortConv, vision-language
 | --- | --- | --- |
 | **Inkling-2-Mini** | Metal 4 NAX + ANE, ROCm, CUDA | DFlash 2 tree speculation, DSpark, hybrid `K=128`, GPU/ANE Vision (`mmproj-F16.gguf`), 256K ctx |
 | **DeepSeek-V4.1-Flash-1017** | 2x DGX Spark (`sm_121`, CUDA + RDMA) | EXL3 `mul1` Tensor Core MMA, 384-expert EP=2 MoE, Engram FP8, DSpark MTP, DSML tools |
-| **FLUX.3 Klein 5.6B (up to 4K)** | Metal 4 NAX + ANE, ROCm WMMA, CUDA Tensor Cores | W8A8 INT8 NAX / WMMA / cuBLAS DiT + PTX FA2 / SageAttention2 + tiled VAE up to `4096x4096`, OpenAI / fal.ai / ComfyUI APIs |
+| **FLUX.3 Klein 5.6B & FLUX.2 (`dev` 32B / `klein` 4B-9B)** | Metal 4 NAX + ANE, ROCm WMMA, CUDA Tensor Cores | Text-to-image + multi-image editing up to `4096x4096`, W8A8 INT8 NAX / WMMA / cuBLAS DiT, PTX FA2 / SageAttention2, Mistral-Small-3.2 & Qwen3 text encoders (with embedded GGUF BPE tokenizer + auto TE offload on 32 GB GPUs), OpenAI / fal.ai / ComfyUI APIs |
 | **MiniMax H3 & H3 Turbo (Video)** | Metal 4 NAX, ROCm WMMA, CUDA Tensor Cores | 50-layer 3D DiT (`5376` hidden, 56H, 3D RoPE) + 36-layer ViT 3D VAE decoder (`rad-video`), 4/6/8-step Turbo & 28-step Base shifted flow matching, GGUF (`udero/minimax-h3-turbo-gguf`) & Safetensors, `rad video` CLI + `/v1/videos/generations` + `/fal-ai/minimax-h3` |
 | **PrismML Ternary-Bonsai-2.5-27B** | Metal 4 NAX / Apple9, ROCm WMMA, CUDA Tensor Cores | `qwen35` Hybrid Gated DeltaNet (48 GDN + 16 GQA `dh=256` gated-query) + `prism.hadamard` (`block_size=1024`) FWHT; `PQ2_0`, `PTQ1_0`, `Q2_0` |
 | **PrismML Ternary-Bonsai 1 / 2** | Metal 4 NAX / Apple9, ROCm, CUDA | Native 1-bit (`Q1_0`, `PQ1_0`) and 2-bit ternary (`Q2_0`, `PQ2_0`, `PTQ1_0`) kernels |

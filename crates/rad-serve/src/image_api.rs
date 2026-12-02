@@ -105,10 +105,31 @@ pub(crate) fn resolve_flux3_paths(
 ) -> anyhow::Result<(PathBuf, PathBuf, PathBuf, PathBuf)> {
     let mp = Path::new(image_model);
     let root = if mp.is_dir() { mp } else { mp.parent().unwrap_or(Path::new(".")) };
+    let find_by_hint = |dir: &Path, hints: &[&str], ext: &str| -> Option<PathBuf> {
+        let rd = std::fs::read_dir(dir).ok()?;
+        let mut matches: Vec<PathBuf> = rd
+            .flatten()
+            .map(|e| e.path())
+            .filter(|p| {
+                p.is_file()
+                    && p.extension().and_then(|s| s.to_str()).map(|s| s.eq_ignore_ascii_case(ext)).unwrap_or(false)
+                    && {
+                        let name = p.file_name().and_then(|s| s.to_str()).unwrap_or("").to_ascii_lowercase();
+                        hints.iter().any(|h| name.contains(h))
+                    }
+            })
+            .collect();
+        matches.sort();
+        matches.into_iter().next()
+    };
     let dit_path = if mp.is_file() {
         mp.to_path_buf()
     } else if mp.join("transformer").is_dir() {
         mp.join("transformer")
+    } else if let Some(p) = find_by_hint(mp, &["flux2", "flux-2", "flux-3", "flux3"], "gguf")
+        .or_else(|| find_by_hint(mp, &["flux2", "flux-2", "flux-3", "flux3"], "safetensors"))
+    {
+        p
     } else {
         mp.to_path_buf()
     };
@@ -118,17 +139,23 @@ pub(crate) fn resolve_flux3_paths(
         root.join("vae")
     } else if root.join("ae.safetensors").is_file() {
         root.join("ae.safetensors")
+    } else if root.join("flux2-vae.safetensors").is_file() {
+        root.join("flux2-vae.safetensors")
     } else if root.join("vae.safetensors").is_file() {
         root.join("vae.safetensors")
+    } else if let Some(p) = find_by_hint(root, &["vae", "ae"], "safetensors") {
+        p
     } else {
-        anyhow::bail!("missing --vae path (could not auto-detect vae/ or ae.safetensors near {image_model})");
+        anyhow::bail!("missing --vae path (could not auto-detect vae/ or flux2-vae.safetensors near {image_model})");
     };
     let te_path = if let Some(te) = text_encoder {
         PathBuf::from(te)
     } else if root.join("text_encoder").is_dir() {
         root.join("text_encoder")
+    } else if let Some(p) = find_by_hint(root, &["mistral", "qwen", "t5"], "gguf") {
+        p
     } else {
-        anyhow::bail!("missing --text-encoder path (could not auto-detect text_encoder/ near {image_model})");
+        anyhow::bail!("missing --text-encoder path (could not auto-detect text_encoder/ or text encoder gguf near {image_model})");
     };
     let tok_path = if let Some(tk) = te_tokenizer {
         PathBuf::from(tk)
@@ -139,10 +166,15 @@ pub(crate) fn resolve_flux3_paths(
             root.join("text_encoder/tokenizer.json"),
             root.join("tokenizer.json"),
         ];
-        candidates
-            .into_iter()
-            .find(|p| p.is_file())
-            .ok_or_else(|| anyhow::anyhow!("missing --te-tokenizer (could not find tokenizer.json)"))?
+        if let Some(found) = candidates.into_iter().find(|p| p.is_file()) {
+            found
+        } else if te_path.is_file()
+            && te_path.extension().and_then(|s| s.to_str()).map(|s| s.eq_ignore_ascii_case("gguf")).unwrap_or(false)
+        {
+            te_path.clone()
+        } else {
+            anyhow::bail!("missing --te-tokenizer (could not find tokenizer.json)")
+        }
     };
     Ok((dit_path, vae_path, te_path, tok_path))
 }

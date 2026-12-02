@@ -1084,7 +1084,9 @@ int rad_flux_gated_res_add(void* s_v, float* x, const float* a, const float* b_i
 }
 int rad_flux_qk_norm_rope(void* s_v, float* q, float* k, const float* norm_q, const float* norm_k, const float* cos_tbl, const float* sin_tbl, int seq_len, int n_head, int dh, float eps) {
     cudaStream_t s = (cudaStream_t)s_v;
-    if (dh == 128 || dh == 64) {
+    bool force_inplace = (eps < 0.0f);
+    if (force_inplace) eps = -eps;
+    if (!force_inplace && (dh == 128 || dh == 64)) {
         int seq_pad = (seq_len + 31) & ~31;
         size_t one = (size_t)n_head * (size_t)seq_pad * (size_t)dh * sizeof(half);
         uint8_t* base = reinterpret_cast<uint8_t*>(grow_cu_buf(g_cu_fa2_qkv, g_cu_fa2_qkv_cap, one * 3u));

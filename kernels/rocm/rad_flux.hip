@@ -1101,7 +1101,9 @@ int rad_flux_gated_res_add(hipStream_t s, float* x, const float* a, const float*
     return 0;
 }
 int rad_flux_qk_norm_rope(hipStream_t s, float* q, float* k, const float* norm_q, const float* norm_k, const float* cos_tbl, const float* sin_tbl, int seq_len, int n_head, int dh, float eps) {
-    if (dh == 128 || dh == 64) {
+    bool force_inplace = (eps < 0.0f);
+    if (force_inplace) eps = -eps;
+    if (!force_inplace && (dh == 128 || dh == 64)) {
         int seq_pad = (seq_len + 31) & ~31;
         size_t one = (size_t)n_head * (size_t)seq_pad * (size_t)dh * sizeof(_Float16);
         uint8_t* base = reinterpret_cast<uint8_t*>(grow_rocm_buf(g_rocm_fa_qkv, g_rocm_fa_qkv_cap, one * 3u));
@@ -1462,6 +1464,8 @@ static bool rocm_get_q4_as_i8(hipStream_t s, const uint8_t* w, int n, int k, Roc
     size_t w_bytes = (size_t)n * (size_t)k;
     size_t s_bytes = (size_t)n * sizeof(float);
     if (g_rocm_q4_i8_bytes + w_bytes + s_bytes > kMaxRocmQ4I8Cache) return false;
+    size_t free_b = 0, tot_b = 0;
+    if (hipMemGetInfo(&free_b, &tot_b) == hipSuccess && free_b < w_bytes + s_bytes + (5632ULL << 20)) return false;
     int8_t* wi8 = nullptr;
     float* sw = nullptr;
     if (hipMalloc(&wi8, w_bytes) != hipSuccess) return false;
@@ -1790,6 +1794,8 @@ static bool rocm_get_q8_as_i8(hipStream_t s, const uint8_t* w, int n, int k, Roc
     if (it != g_rocm_q4_i8_cache.end()) { out = it->second; return true; }
     size_t w_bytes = (size_t)n * (size_t)k, s_bytes = (size_t)n * sizeof(float);
     if (g_rocm_q4_i8_bytes + w_bytes + s_bytes > kMaxRocmQ4I8Cache) return false;
+    size_t free_b = 0, tot_b = 0;
+    if (hipMemGetInfo(&free_b, &tot_b) == hipSuccess && free_b < w_bytes + s_bytes + (5632ULL << 20)) return false;
     int8_t* wi8 = nullptr; float* sw = nullptr;
     if (hipMalloc(&wi8, w_bytes) != hipSuccess) return false;
     if (hipMalloc(&sw, s_bytes) != hipSuccess) { (void)hipFree(wi8); return false; }

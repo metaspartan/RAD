@@ -125,7 +125,7 @@ struct RadLlmGqaPreParams {
 struct RadLlmActParams { int n; int B; int act_kind; int write_q8; };
 
 struct RadFluxModParams { int dim; int seq_len; float eps; int mode; };
-struct RadFluxGateParams { int dim; int seq_len; };
+struct RadFluxGateParams { int dim; int seq_len; int has_b; };
 struct RadFluxRopeParams { int seq_len; int n_head; int dh; float eps; };
 struct RadFluxAttnParams { int seq_len; int n_head; int dh; };
 struct RadFluxSwiParams { int inner_dim; int seq_len; int write_q8; };
@@ -1060,15 +1060,17 @@ int rad_flux_adaln_mod(hipStream_t s, const float* x, const float* mod_vec, floa
 }
 
 int rad_flux_gated_res_add(hipStream_t s, float* x, const float* a, const float* b_in, const float* gate, int dim, int seq_len) {
-    const void* bufs[4] = {x, a, b_in, gate};
-    RadFluxGateParams p{dim, seq_len};
+    const void* bufs[4] = {x, a, b_in != nullptr ? b_in : a, gate};
+    RadFluxGateParams p{dim, seq_len, b_in != nullptr ? 1 : 0};
     rad_mtl_dispatch(s, "mtl_rad_flux_gated_res_add", cdiv(dim >> 2, 256), (uint32_t)seq_len, 1, 256, 1, 1, bufs, 4, &p, sizeof(p));
     return 0;
 }
 
 int rad_flux_qk_norm_rope(hipStream_t s, float* q, float* k, const float* norm_q, const float* norm_k, const float* cos_tbl, const float* sin_tbl, int seq_len, int n_head, int dh, float eps) {
     static int use_sage2 = (getenv("RAD_FLUX_SAGE2") == nullptr || strcmp(getenv("RAD_FLUX_SAGE2"), "0") != 0) ? 1 : 0;
-    if (rad_mtl_has_nax() && (dh == 128 || dh == 64) && use_sage2) {
+    bool force_inplace = (eps < 0.0f);
+    if (force_inplace) eps = -eps;
+    if (!force_inplace && rad_mtl_has_nax() && (dh == 128 || dh == 64) && use_sage2) {
         int seq_pad = (seq_len + 127) & ~127;
         size_t i8_bytes = (((size_t)n_head * (size_t)seq_pad * 128u) + 255u) & ~255u;
         size_t sc_bytes = (((size_t)n_head * (size_t)seq_pad * 4u) + 255u) & ~255u;
