@@ -76,6 +76,7 @@ extern "C" int rad_mtl_ane_q4_linear_try(hipStream_t s, const uint8_t* w, const 
 extern "C" int rad_mtl_nax_gemv_q4_tp_b1(hipStream_t s, const uint8_t* w, const void* xq, float* y, int n, int k);
 extern "C" int rad_mtl_try_moe_gu_w8a8(hipStream_t s, const uint8_t* w, const float* scales, const void* xq, const float* xf32, void* xh, const int* exp_counts, const int* exp_offsets, const int* tok_sorted, void* act_sorted, int n_ff, int k, int n_used, float beta, float lb, int b);
 extern "C" int rad_mtl_try_moe_dn_w8a8(hipStream_t s, const uint8_t* w, const void* act_f16, const int* exp_counts, const int* exp_offsets, const int* tok_sorted, const int* slot_sorted, const float* wt_sorted, float* y_slots, int n_embd, int n_ff, int n_used, int b);
+extern "C" int rad_mtl_moe_dn_b1_tp_sp2(hipStream_t s, const uint8_t* w, const float* scales, const void* act_in, const int* itop, const float* wtop, const float* conv_w, float* hist, const float* ffn_inp, float* out, int n_embd, int n_ff, int n_used, int has_conv);
 static Xf16Slot g_xf16_slots[16] = {};
 static int g_xf16_next = 0;
 static void* g_tmp_xh = nullptr;
@@ -1205,7 +1206,7 @@ int rad_wo_conv_res_q4_batch_snap(hipStream_t s, const uint8_t* w, const void* x
     WoConvResParams p{n_embd, q_dim, b, 1, snap != nullptr ? 1 : 0, block_dst != nullptr ? 1 : 0};
     if (g_tp_q4.count(w) > 0 && rad_mtl_has_nax() && (q_dim & 31) == 0) {
         if (b == 1) {
-            rad_mtl_dispatch(s, "mtl_nax_wo_conv_res_q4_tp_b1", cdiv(n_embd, 32), 1, 1, 128, 1, 1, bufs, 8, &p, sizeof(p));
+            rad_mtl_dispatch(s, "mtl_nax_wo_conv_res_q4_tp_b1", cdiv(n_embd, 32), 1, 1, 256, 1, 1, bufs, 8, &p, sizeof(p));
             return 0;
         }
         void* xh = find_xf16_slot(xq);
@@ -1524,7 +1525,8 @@ static int dispatch_moe_gu_b1(hipStream_t s, const uint8_t* w, const float* scal
     const void* bufs[5] = {w, scales, x_in, itop, out_buf};
     MoeGuParams p{n_ff, k, n_used, 1, scales != nullptr, to_q8, fmt, beta, lb};
     const char* kname = (fmt == 0 && g_tp_nvfp4.count(w) > 0) ? "mtl_nax_moe_gu_b1_nvfp4_tp" : ((fmt == 0 && g_tp_q4.count(w) > 0) ? "mtl_nax_moe_gu_b1_tp" : "mtl_moe_gu_b1");
-    rad_mtl_dispatch(s, kname, cdiv(n_ff, 32), (uint32_t)n_used, 1, 256, 1, 1, bufs, 5, &p, sizeof(p));
+    uint32_t tgs = (fmt == 0 && g_tp_nvfp4.count(w) == 0 && g_tp_q4.count(w) > 0) ? 128u : 256u;
+    rad_mtl_dispatch(s, kname, cdiv(n_ff, 32), (uint32_t)n_used, 1, tgs, 1, 1, bufs, 5, &p, sizeof(p));
     return 0;
 }
 int rad_moe_gu_q4_0_b1_to_q8(hipStream_t s, const uint8_t* w, const float* scales, const void* xq, const int* itop, void* act_q, int n_ff, int k, int n_used, float beta, float lb) { return dispatch_moe_gu_b1(s, w, scales, xq, itop, act_q, n_ff, k, n_used, 1, 0, beta, lb); }
@@ -1637,7 +1639,10 @@ static int dispatch_moe_dn_b1(hipStream_t s, const uint8_t* w, const float* scal
     const char* kname = "mtl_moe_dn_b1";
     uint32_t tgs = 128u;
     if (fmt == 0 && g_tp_nvfp4.count(w) > 0) kname = "mtl_nax_moe_dn_b1_nvfp4_tp";
-    else if (fmt == 0 && g_tp_q4.count(w) > 0) { kname = "mtl_nax_moe_dn_b1_tp"; tgs = 256u; }
+    else if (fmt == 0 && g_tp_q4.count(w) > 0) {
+        if (n_used == 8 && (n_embd & 31) == 0) return rad_mtl_moe_dn_b1_tp_sp2(s, w, scales, act_in, itop, wtop, conv_w, hist, ffn_inp, out, n_embd, n_ff, n_used, has_conv);
+        kname = "mtl_nax_moe_dn_b1_tp"; tgs = 256u;
+    }
     rad_mtl_dispatch(s, kname, cdiv(n_embd, 32), 1, 1, tgs, 1, 1, bufs, 9, &p, sizeof(p));
     return 0;
 }

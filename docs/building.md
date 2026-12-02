@@ -147,8 +147,8 @@ Slash commands inside the TUI: `/clear`, `/model [name]`, `/url <http://...>`, `
   ```
 - **Debian / Ubuntu (`.deb`):**
   ```bash
-  bash packaging/deb/build_deb.sh 0.34.0
-  sudo dpkg -i dist/rad_0.34.0_amd64.deb
+  bash packaging/deb/build_deb.sh 0.35.0
+  sudo dpkg -i dist/rad_0.35.0_amd64.deb
   ```
 - **Homebrew:** `brew install --build-from-source packaging/homebrew/rad.rb`
 - **Flatpak:** `flatpak-builder --user --install --force-clean build-dir packaging/flatpak/io.github.metaspartan.RAD.yml`

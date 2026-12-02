@@ -1,5 +1,5 @@
 #ifndef MyAppVersion
-  #define MyAppVersion "0.34.0"
+  #define MyAppVersion "0.35.0"
 #endif
 #ifndef SourceDir
   #define SourceDir "..\..\dist\rad-win-installer"

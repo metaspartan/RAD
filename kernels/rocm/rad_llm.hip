@@ -1286,8 +1286,12 @@ extern "C" __global__ void rad_llm_gu_act_q8_b1_k(
         uq[j] = reinterpret_cast<const uint4*>(wu + off);
         ud[j] = reinterpret_cast<const __half*>(wu + off + (size_t)nblk * 16u);
     }
+    __shared__ q8_1_blk_hip smx[128];
+    bool use_smx = (nblk <= 128);
+    if (use_smx && tid < nblk) smx[tid] = xq[tid];
+    __syncthreads();
     for (int b = lane; b < nblk; b += 32) {
-        q8_1_blk_hip xb = xq[b];
+        q8_1_blk_hip xb = use_smx ? smx[b] : xq[b];
 #pragma unroll
         for (int j = 0; j < 4; ++j) {
             ag[j] += hip_dot_q4_soa_q8_1(gq[j][b], __half2float(gd[j][b]), xb);
@@ -1354,9 +1358,13 @@ extern "C" __global__ void rad_llm_qkv_b1_k(
     const __half* d0 = reinterpret_cast<const __half*>(w + (size_t)r0 * rbytes + (size_t)nblk * 16u);
     const uint4* q1 = reinterpret_cast<const uint4*>(w + (size_t)r1c * rbytes);
     const __half* d1 = reinterpret_cast<const __half*>(w + (size_t)r1c * rbytes + (size_t)nblk * 16u);
+    __shared__ q8_1_blk_hip smx[128];
+    bool use_smx = (nblk <= 128);
+    if (use_smx && tid < nblk) smx[tid] = xq[tid];
+    __syncthreads();
     float acc0 = 0.0f, acc1 = 0.0f;
     for (int b = lane; b < nblk; b += 32) {
-        q8_1_blk_hip xb = xq[b];
+        q8_1_blk_hip xb = use_smx ? smx[b] : xq[b];
         acc0 += hip_dot_q4_soa_q8_1(q0[b], __half2float(d0[b]), xb);
         acc1 += hip_dot_q4_soa_q8_1(q1[b], __half2float(d1[b]), xb);
     }

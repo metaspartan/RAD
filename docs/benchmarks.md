@@ -35,8 +35,8 @@ Measured on an idle Apple M5 Max (128 GB), `max_tokens=256`, `temperature=0.0`, 
 | **Short Cold TTFT** | **`76.0 ms`** | `86.8 ms` | **`-12.4%`** |
 | **Long 3K Cold TTFT** | **`864.3 ms`** *(single-chunk 4096 + `direct128` + `128x128x128` `I8`)* | `1,053.6 ms` | **`-189.3 ms (1.22x faster)`** |
 | **Warm Checkpoint TTFT** | **`7.7 ms`** | `66.2 ms` | **`8.6x faster`** |
-| **No-Spec `tg128` (`d=0` / `d=2048`)** | **`107.3 tok/s`** *(`107.2` CLI)* / **`101.9 tok/s`** | `90.7` / `66.6` *(prev RAD)* | **`+18.3%`** / **`+53.0%`** *(single-pass 64/192-TG FP16 `loop_ctrl_down_{1,3}_f16` + 3-head GQA3 Split-K attention + 8-warp NAX MoE)* |
-| **No-Spec Prefill (`pp512` / `pp2048`)** | **`3,319.3`** / **`5,268.0 tok/s`** (`31.8 ms` short TTFT) | `2,501.5` / `3,476.8` *(prev RAD)* | **`+32.7%` / `+51.5%`** via lazy `24.5 GB` W8A8 NAX MoE (GPU flat-tile worklist + Metal indirect dispatch + 64-row interleaved Gate+Up) + `64x128` dynamic-K `I8` dense GEMM (`116.9 TOPS`) + direct `F32->I8` quant + direct device-K INT8 Q8KV FlashAttention (`2.63x` faster) |
+| **No-Spec `tg128` (`d=0` / `d=2048`)** | **`110.8 tok/s`** *(`± 0.1`)* / **`99.6 tok/s`** *(`101.9` DFlash)* | `107.3` / `97.2` *(prev RAD)* | **`+3.3%`** via 4-SG fused MoE Gate+Up + 2-way split MoE Down + 8-SG contiguous `wo_conv_res` + 2-tile 64-row LM head (matches 640 GB/s R9700 decode) |
+| **No-Spec Prefill (`pp512` / `pp2048`)** | **`3,339.9`** / **`5,274.6 tok/s`** (`31.8 ms` short TTFT) | `2,501.5` / `3,476.8` *(prev RAD)* | **`+33.5%` / `+51.7%`** via lazy `24.5 GB` W8A8 NAX MoE (GPU flat-tile worklist + Metal indirect dispatch + 64-row interleaved Gate+Up) + `64x128` dynamic-K `I8` dense GEMM (`116.9 TOPS`) + direct `F32->I8` quant + direct device-K INT8 Q8KV FlashAttention (`2.63x` faster) |
 | **Multi-User `B=8` / `B=16` / `B=32` (No-Spec)** | **`675.6`** / **`1,301.1`** / **`2,038.7 agg tok/s`** | `1,235.0` *(prev `B=32`)* | **`+65.1%`** on `B=32` (`15.7 ms` ITL, `63.7 tok/s/user`: `B<=64` NAX Split-K router & loop ctrl + `mtl_attn_multi_gqa3` + zero-TG-mem `Q8_0` `b32` LM head + fused `Q8` QKVRG) |
 
 ### Inkling-2-Mini Vision (`UD-Q4_K_XL-v2` + `mmproj-F16.gguf`, RAD vs Splash 1.7.3)
@@ -135,8 +135,8 @@ Measured natively on Windows 11 (`RAD_BACKEND=universal` `rad.exe` + `rad_ops.dl
 
 | Workload | Prefill (`tok/s`) | TTFT | Decode (`tok/s`) | Notes |
 | --- | ---: | ---: | ---: | --- |
-| Short prompt (`26 tok`) | `806.4 tok/s` | **`32.2 ms`** | **`117.4 tok/s`** | Coherent end-to-end, `~1.2 GB` VRAM |
-| 560-token WMMA prefill | **`1,593.8 tok/s`** | **`351.4 ms`** | **`83.6 tok/s`** | Hardware RDNA 3.5 `gfx1151` WMMA |
+| Short prompt (`20-26 tok`) | `678-806 tok/s` | **`29.5 ms`** | **`112.8-117.4 tok/s`** | Coherent end-to-end, `~1.2 GB` VRAM, `__shared__ smx` QKV/GU |
+| ~500-token WMMA prefill (`492 tok`) | **`2,461.8 tok/s`** | **`199.9 ms`** | **`94.0 tok/s`** | Hardware RDNA 3.5 `gfx1151` WMMA (`+54.5%` PP, `+12.4%` dec) |
 
 ### FLUX.3 Klein & General LLM RDNA 4 WMMA Kernels (`gfx1201`)
 

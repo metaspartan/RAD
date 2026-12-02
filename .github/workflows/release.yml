@@ -7,9 +7,9 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: Release tag (e.g. v0.34.0)
+        description: Release tag (e.g. v0.35.0)
         required: true
-        default: v0.34.0
+        default: v0.35.0
 
 permissions:
   contents: write
@@ -22,7 +22,7 @@ jobs:
       image: rocm/dev-ubuntu-24.04:10.2.0-full
     env:
       ROCM_PATH: /opt/rocm
-      RAD_ARCH: gfx1201
+      RAD_ARCH: gfx906,gfx90a,gfx942,gfx1100,gfx1151,gfx1201
       RAD_BACKEND: rocm
     outputs:
       tag: ${{ steps.ver.outputs.tag }}
@@ -50,9 +50,9 @@ jobs:
           curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --default-toolchain stable
           echo "$HOME/.cargo/bin" >> $GITHUB_PATH
       - uses: Swatinem/rust-cache@v2
-      - name: Build RDNA 4 HIP kernels and RAD binary
+      - name: Build multi-arch HIP kernels and RAD binary
         run: |
-          RAD_ARCH=gfx1201 bash kernels/rocm/build.sh
+          RAD_ARCH=gfx906,gfx90a,gfx942,gfx1100,gfx1151,gfx1201 bash kernels/rocm/build.sh
           cargo build --release --bin rad
           LD_LIBRARY_PATH="$PWD/kernels/rocm:/opt/rocm/lib" ./target/release/rad --help
       - name: Create ROCm release artifacts
@@ -253,7 +253,7 @@ jobs:
   build-windows-rocm:
     runs-on: windows-2022
     env:
-      RAD_ARCH: gfx1201
+      RAD_ARCH: gfx1100,gfx1151,gfx1201
       RAD_BACKEND: universal
     steps:
       - uses: actions/checkout@v4

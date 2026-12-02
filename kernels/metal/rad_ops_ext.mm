@@ -677,7 +677,7 @@ int rad_mtl_nax_gemv_q4_tp_b1(hipStream_t s, const uint8_t* w, const void* xq, f
         rad_mtl_dispatch(s, "mtl_nax_gemv_q4_0_tp_b1_8sg", cdiv(n, 32), 1, 1, 256, 1, 1, bufs, 3, &gp, sizeof(gp));
         return 0;
     }
-    rad_mtl_dispatch(s, "mtl_nax_gemv_q4_0_tp_b1", cdiv(n, 32), 1, 1, 128, 1, 1, bufs, 3, &gp, sizeof(gp));
+    rad_mtl_dispatch(s, "mtl_nax_gemv_q4_0_tp_b1", cdiv(n, 64), 1, 1, 128, 1, 1, bufs, 3, &gp, sizeof(gp));
     return 0;
 }
 
@@ -1674,6 +1674,19 @@ int rad_mtl_try_moe_dn_w8a8(hipStream_t s, const uint8_t* w, const void* act_f16
         rad_mtl_dispatch_indirect(s, "mtl_nax_moe_dn_w8a8_32x128", ind, 0, 64, 1, 1, fbufs, 9, &p, sizeof(p));
     }
     return 1;
+}
+
+static void* g_moe_dn_sp2_buf = nullptr;
+static size_t g_moe_dn_sp2_cap = 0;
+
+int rad_mtl_moe_dn_b1_tp_sp2(hipStream_t s, const uint8_t* w, const float* scales, const void* act_in, const int* itop, const float* wtop, const float* conv_w, float* hist, const float* ffn_inp, float* out, int n_embd, int n_ff, int n_used, int has_conv) {
+    void* part = grow_vae_buf(g_moe_dn_sp2_buf, g_moe_dn_sp2_cap, (size_t)n_embd * 8u);
+    MoeDnParamsExt p{n_embd, n_ff, n_used, 1, scales != nullptr ? 1 : 0, has_conv, 0, 0};
+    const void* b1[6] = {w, scales, act_in, itop, wtop, part};
+    rad_mtl_dispatch(s, "mtl_nax_moe_dn_b1_tp_sp2", cdiv(n_embd, 32), 2, 1, 128, 1, 1, b1, 6, &p, sizeof(p));
+    const void* b2[5] = {part, conv_w, hist, ffn_inp, out};
+    rad_mtl_dispatch(s, "mtl_nax_moe_dn_b1_sp2_red", cdiv(n_embd, 256), 1, 1, 256, 1, 1, b2, 5, &p, sizeof(p));
+    return 0;
 }
 
 int rad_cache_clear() {

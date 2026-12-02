@@ -79,17 +79,17 @@ kernel void mtl_nax_qkvrg_q4_tp_b1(
     int nblk = p.k >> 5;
     ulong tile_bytes = ulong(nblk) * 576ul;
     const device uchar* tbase = W + ulong(n_tile) * tile_bytes;
-    threadgroup q8_1_blk smx[96];
-    if (int(tid) < nblk) smx[tid] = xq[tid];
-    threadgroup_barrier(mem_flags::mem_threadgroup);
     int cx = int((lane & 1u) | ((lane >> 2u) & 2u));
     int cy = int(((lane >> 1u) & 3u) | ((lane >> 2u) & 4u));
     float acc[4] = {0.0f, 0.0f, 0.0f, 0.0f};
-    for (int b = int(wid); b < nblk; b += 4) {
+    int chunk = (nblk + 3) >> 2;
+    int b0 = int(wid) * chunk;
+    int b1 = min(nblk, b0 + chunk);
+    for (int b = b0; b < b1; ++b) {
         const device uchar* bp = tbase + ulong(b) * 576ul;
         uint4 wv_u = reinterpret_cast<const device uint4*>(bp)[lane];
         half4 dw = reinterpret_cast<const device half4*>(bp + 512ul)[cy];
-        threadgroup const q8_1_blk& xb = smx[b];
+        const device q8_1_blk& xb = xq[b];
         half4 hqlo = half4(xb.q[cx]);
         half4 hqhi = half4(xb.q[4 + cx]);
         float xd = xb.d;
@@ -282,33 +282,31 @@ kernel void mtl_nax_wo_conv_res_q4_tp_b1(
     int nblk = p.q_dim >> 5;
     ulong tile_bytes = ulong(nblk) * 576ul;
     const device uchar* tbase = W + ulong(n_tile) * tile_bytes;
-    threadgroup q8_1_blk smx[96];
-    if (int(tid) < nblk) smx[tid] = xq[tid];
-    threadgroup_barrier(mem_flags::mem_threadgroup);
     uint wid = tid >> 5;
     uint lane = tid & 31u;
     int cx = int((lane & 1u) | ((lane >> 2u) & 2u));
     int cy = int(((lane >> 1u) & 3u) | ((lane >> 2u) & 4u));
     float acc[4] = {0.0f, 0.0f, 0.0f, 0.0f};
-    for (int b = int(wid); b < nblk; b += 4) {
+    int chunk = (nblk + 7) >> 3;
+    int b0 = int(wid) * chunk;
+    int b1 = min(nblk, b0 + chunk);
+    for (int b = b0; b < b1; ++b) {
         const device uchar* bp = tbase + ulong(b) * 576ul;
         uint4 wv = reinterpret_cast<const device uint4*>(bp)[lane];
         half4 dw = reinterpret_cast<const device half4*>(bp + 512ul)[cy];
-        threadgroup const q8_1_blk& xb = smx[b];
+        const device q8_1_blk& xb = xq[b];
         half4 hqlo = half4(xb.q[cx]);
         half4 hqhi = half4(xb.q[4 + cx]);
         float xd = xb.d;
-        float qsum8 = 8.0f * (float(hqlo.x) + float(hqlo.y) + float(hqlo.z) + float(hqlo.w)
-                            + float(hqhi.x) + float(hqhi.y) + float(hqhi.z) + float(hqhi.w));
+        half2 h2 = (hqlo.xy + hqlo.zw) + (hqhi.xy + hqhi.zw);
+        half mq8 = half(-8.0h) * (h2.x + h2.y);
         uint w[4] = {wv.x, wv.y, wv.z, wv.w};
         float d[4] = {float(dw.x) * xd, float(dw.y) * xd, float(dw.z) * xd, float(dw.w) * xd};
         #pragma unroll
         for (int q = 0; q < 4; ++q) {
-            half4 lo = half4(as_type<uchar4>(w[q] & 0x0f0f0f0fu));
-            half4 hi = half4(as_type<uchar4>((w[q] >> 4) & 0x0f0f0f0fu));
-            half4 prod = fma(lo, hqlo, hi * hqhi);
-            float si = (float(prod.x) + float(prod.y) + float(prod.z) + float(prod.w)) - qsum8;
-            acc[q] = fma(d[q], si, acc[q]);
+            half4 prod = fma(half4(as_type<uchar4>(w[q] & 0x0f0f0f0fu)), hqlo, half4(as_type<uchar4>((w[q] >> 4) & 0x0f0f0f0fu)) * hqhi);
+            half2 p2 = prod.xy + prod.zw;
+            acc[q] = fma(d[q], float((p2.x + p2.y) + mq8), acc[q]);
         }
     }
     #pragma unroll
@@ -316,7 +314,7 @@ kernel void mtl_nax_wo_conv_res_q4_tp_b1(
         acc[q] += simd_shuffle_xor(acc[q], 1u);
         acc[q] += simd_shuffle_xor(acc[q], 8u);
     }
-    threadgroup float sm[4][32];
+    threadgroup float sm[8][32];
     if (cx == 0) {
         for (int q = 0; q < 4; ++q) sm[wid][cy + q * 8] = acc[q];
     }
@@ -324,7 +322,8 @@ kernel void mtl_nax_wo_conv_res_q4_tp_b1(
     if (tid < 32u) {
         int row = row_base + int(tid);
         if (row < p.n_embd) {
-            float o = sm[0][tid] + sm[1][tid] + sm[2][tid] + sm[3][tid];
+            float o = (sm[0][tid] + sm[1][tid]) + (sm[2][tid] + sm[3][tid])
+                    + (sm[4][tid] + sm[5][tid]) + (sm[6][tid] + sm[7][tid]);
             device float* hc = hist + ulong(row) * 3ul;
             float h0 = hc[0], h1 = hc[1], h2 = hc[2];
             const device float* wc = conv_w + ulong(row) * 4ul;

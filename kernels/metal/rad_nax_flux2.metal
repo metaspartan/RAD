@@ -1172,3 +1172,90 @@ kernel void mtl_nax_gemm_i8_64x128_4sg_dyn(
         }
     }
 }
+
+kernel void mtl_nax_moe_dn_b1_tp_sp2(
+    const device uchar* W [[buffer(0)]],
+    const device float* scales [[buffer(1)]],
+    const device q8_1_blk* act_q [[buffer(2)]],
+    const device int* itop [[buffer(3)]],
+    const device float* wtop [[buffer(4)]],
+    device float* part [[buffer(5)]],
+    constant MoeDnParams& p [[buffer(6)]],
+    uint2 tgid [[threadgroup_position_in_grid]],
+    uint tid [[thread_index_in_threadgroup]]
+) {
+    int n_tile = int(tgid.x);
+    int sp = int(tgid.y);
+    int row_base = n_tile * 32;
+    if (row_base >= p.n_embd) return;
+    int nblk_ff = p.n_ff >> 5;
+    int n_tiles_e = p.n_embd >> 5;
+    ulong tile_bytes = ulong(nblk_ff) * 576ul;
+    uint wid = tid >> 5;
+    uint lane = tid & 31u;
+    int cx = int((lane & 1u) | ((lane >> 2u) & 2u));
+    int cy = int(((lane >> 1u) & 3u) | ((lane >> 2u) & 4u));
+    int s = sp * 4 + int(wid);
+    int exp_id = itop[s];
+    float wt = wtop[s] * (p.has_scales ? scales[exp_id] : 1.0f);
+    const device uchar* tbase = W + (ulong(exp_id) * ulong(n_tiles_e) + ulong(n_tile)) * tile_bytes;
+    const device q8_1_blk* xqs = act_q + ulong(s) * ulong(nblk_ff);
+    float ea[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+    for (int b = 0; b < nblk_ff; ++b) {
+        const device uchar* bp = tbase + ulong(b) * 576ul;
+        uint4 wv = reinterpret_cast<const device uint4*>(bp)[lane];
+        half4 dw = reinterpret_cast<const device half4*>(bp + 512ul)[cy];
+        const device q8_1_blk& xb = xqs[b];
+        half4 hqlo = half4(xb.q[cx]);
+        half4 hqhi = half4(xb.q[4 + cx]);
+        float xd = xb.d;
+        half2 h2 = (hqlo.xy + hqlo.zw) + (hqhi.xy + hqhi.zw);
+        half mq8 = half(-8.0h) * (h2.x + h2.y);
+        uint w[4] = {wv.x, wv.y, wv.z, wv.w};
+        float d[4] = {float(dw.x) * xd, float(dw.y) * xd, float(dw.z) * xd, float(dw.w) * xd};
+        #pragma unroll
+        for (int q = 0; q < 4; ++q) {
+            half4 prod = fma(half4(as_type<uchar4>(w[q] & 0x0f0f0f0fu)), hqlo, half4(as_type<uchar4>((w[q] >> 4) & 0x0f0f0f0fu)) * hqhi);
+            half2 p2 = prod.xy + prod.zw;
+            ea[q] = fma(d[q], float((p2.x + p2.y) + mq8), ea[q]);
+        }
+    }
+    float acc[4];
+    #pragma unroll
+    for (int q = 0; q < 4; ++q) {
+        acc[q] = wt * ea[q];
+        acc[q] += simd_shuffle_xor(acc[q], 1u);
+        acc[q] += simd_shuffle_xor(acc[q], 8u);
+    }
+    threadgroup float sm[4][32];
+    if (cx == 0) {
+        for (int q = 0; q < 4; ++q) sm[wid][cy + q * 8] = acc[q];
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (tid < 32u) {
+        part[ulong(sp) * ulong(p.n_embd) + ulong(row_base + int(tid))] = sm[0][tid] + sm[1][tid] + sm[2][tid] + sm[3][tid];
+    }
+}
+
+kernel void mtl_nax_moe_dn_b1_sp2_red(
+    const device float* part [[buffer(0)]],
+    const device float* conv_w [[buffer(1)]],
+    device float* hist [[buffer(2)]],
+    const device float* ffn_inp [[buffer(3)]],
+    device float* out [[buffer(4)]],
+    constant MoeDnParams& p [[buffer(5)]],
+    uint gid [[thread_position_in_grid]]
+) {
+    int c = int(gid);
+    if (c >= p.n_embd) return;
+    float x = part[c] + part[p.n_embd + c];
+    if (p.has_conv) {
+        device float* hc = hist + ulong(c) * 3ul;
+        const device float* wc = conv_w + ulong(c) * 4ul;
+        float y = x + wc[0] * hc[0] + wc[1] * hc[1] + wc[2] * hc[2] + wc[3] * x;
+        hc[0] = hc[1]; hc[1] = hc[2]; hc[2] = x;
+        out[c] = ffn_inp[c] + y * rsqrt(5.0f);
+    } else {
+        out[c] = x;
+    }
+}
