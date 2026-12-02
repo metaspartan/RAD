@@ -187,9 +187,38 @@ int rad_dspark_attn_wmma_q8(hipStream_t s, const float* q, const float* k_blk, c
 }
 
 int rad_dspark_attn_multi(hipStream_t s, const float* q, const float* k_blk, const float* v_blk, const uint16_t* kc_pool, const uint16_t* vc_pool, const int* d_seq_ids, const int* d_ctx_lens, float* out, int n_users, int k_len, int n_head, int n_head_kv, int dh, int swa_window, int is_swa, int max_ctx) {
+    if (dh == 128 && k_len >= 1 && k_len <= 8 && n_head == 4 * n_head_kv) {
+        const void* bufs[8] = {q, k_blk, v_blk, kc_pool, vc_pool, d_seq_ids, d_ctx_lens, out};
+        DsparkAttnParams p{n_users, k_len, n_head, n_head_kv, dh, swa_window, is_swa, max_ctx, 0, 1};
+        rad_mtl_dispatch(s, "mtl_dspark_attn_multi_gqa", (uint32_t)n_head_kv, (uint32_t)n_users, (uint32_t)cdiv(k_len, 4), 128, 1, 1, bufs, 8, &p, sizeof(p));
+        return 0;
+    }
     const void* bufs[8] = {q, k_blk, v_blk, kc_pool, vc_pool, d_seq_ids, d_ctx_lens, out};
     DsparkAttnParams p{n_users, k_len, n_head, n_head_kv, dh, swa_window, is_swa, max_ctx, 0, 1};
     rad_mtl_dispatch(s, "mtl_dspark_attn", (uint32_t)n_head, (uint32_t)(n_users * k_len), 1, 128, 1, 1, bufs, 8, &p, sizeof(p));
+    return 0;
+}
+
+int rad_dspark_attn_multi_q8(hipStream_t s, const float* q, const float* k_blk, const float* v_blk, const uint16_t* kc_pool, const uint16_t* vc_pool, const int* d_seq_ids, const int* d_ctx_lens, void* out_q8, int n_users, int k_len, int n_head, int n_head_kv, int dh, int swa_window, int is_swa, int max_ctx) {
+    int tot_b = n_users * k_len;
+    if (dh == 128 && k_len >= 1 && k_len <= 8 && n_head == 4 * n_head_kv) {
+        void* dst_buf = out_q8;
+        int eff_q8 = 1;
+        if (rad_mtl_has_nax()) {
+            dst_buf = rad_mtl_alloc_xf16_slot(out_q8, (size_t)(tot_b + 64) * (size_t)(n_head * dh) * 2u);
+            eff_q8 = 2;
+        } else {
+            rad_mtl_invalidate_xf16(out_q8);
+        }
+        const void* bufs[8] = {q, k_blk, v_blk, kc_pool, vc_pool, d_seq_ids, d_ctx_lens, dst_buf};
+        DsparkAttnParams p{n_users, k_len, n_head, n_head_kv, dh, swa_window, is_swa, max_ctx, eff_q8, 1};
+        rad_mtl_dispatch(s, "mtl_dspark_attn_multi_gqa", (uint32_t)n_head_kv, (uint32_t)n_users, (uint32_t)cdiv(k_len, 4), 128, 1, 1, bufs, 8, &p, sizeof(p));
+        return 0;
+    }
+    rad_mtl_invalidate_xf16(out_q8);
+    const void* bufs[8] = {q, k_blk, v_blk, kc_pool, vc_pool, d_seq_ids, d_ctx_lens, out_q8};
+    DsparkAttnParams p{n_users, k_len, n_head, n_head_kv, dh, swa_window, is_swa, max_ctx, 1, 1};
+    rad_mtl_dispatch(s, "mtl_dspark_attn", (uint32_t)n_head, (uint32_t)tot_b, 1, 128, 1, 1, bufs, 8, &p, sizeof(p));
     return 0;
 }
 

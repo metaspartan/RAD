@@ -178,6 +178,28 @@ impl Drafter {
         }
     }
 
+    pub(crate) fn draft_and_verify_multi(
+        &mut self,
+        seq_ids: &[i32],
+        anchors: &[i32],
+        engine: &mut InklingEngine,
+        k_len: usize,
+    ) -> anyhow::Result<(Vec<Vec<i32>>, Vec<Vec<i32>>)> {
+        match self {
+            Drafter::DFlash2(d) => {
+                let k = k_len.min(d.block_size);
+                let s = d.stream();
+                let (d_ptr, eff_k) = d.draft_multi_enqueue_on(seq_ids, anchors, engine, k, s)?;
+                engine.verify_multi_from_dev(seq_ids, d_ptr, eff_k, s)
+            }
+            Drafter::Dspark(d) => {
+                let drafts = d.draft_multi(seq_ids, anchors, engine, k_len)?;
+                let preds = engine.verify_multi(seq_ids, &drafts)?;
+                Ok((drafts, preds))
+            }
+        }
+    }
+
     pub(crate) fn tree_b(&self) -> usize {
         match self {
             Drafter::DFlash2(d) => d.tree_b(),

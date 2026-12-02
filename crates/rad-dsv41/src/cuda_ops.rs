@@ -278,6 +278,81 @@ extern "C" {
         stream: CudaStream,
     );
 
+    pub fn rad_cuda_rope_yarn_multi_f16(
+        q: *mut c_void,
+        k: *mut c_void,
+        m: i32,
+        n_q_heads: i32,
+        n_kv_heads: i32,
+        head_dim: i32,
+        rope_dim: i32,
+        d_pos: *const i32,
+        theta: f32,
+        orig_len: i32,
+        sign: f32,
+        stream: CudaStream,
+    );
+
+    pub fn rad_cuda_kv_scatter_multi_f16(
+        k_in: *const c_void,
+        k_cache: *mut c_void,
+        m: i32,
+        d_slot_base: *const i32,
+        d_pos: *const i32,
+        slot_ctx: i32,
+        head_dim: i32,
+        stream: CudaStream,
+    );
+
+    pub fn rad_cuda_kv_norm_rope_scatter_multi_f16(
+        kv_in: *const c_void,
+        norm_w: *const c_void,
+        k_cache: *mut c_void,
+        m: i32,
+        d_slot_base: *const i32,
+        d_pos: *const i32,
+        slot_ctx: i32,
+        head_dim: i32,
+        rope_dim: i32,
+        theta: f32,
+        orig_len: i32,
+        eps: f32,
+        stream: CudaStream,
+    );
+
+    pub fn rad_cuda_csa2_compress_pair_multi_f16(
+        raw_kv: *const c_void,
+        raw_gate: *const c_void,
+        norm_w: *const c_void,
+        comp_out: *mut c_void,
+        m: i32,
+        d_slot_base: *const i32,
+        d_pos: *const i32,
+        head_dim: i32,
+        rope_dim: i32,
+        theta: f32,
+        orig_len: i32,
+        eps: f32,
+        stream: CudaStream,
+    );
+
+    pub fn rad_cuda_mqa_attn_sink_causal_multi_f16(
+        q: *const c_void,
+        k_cache: *const c_void,
+        comp_kv: *const c_void,
+        attn_sink: *const f32,
+        out: *mut c_void,
+        m: i32,
+        n_heads: i32,
+        d_slot_base: *const i32,
+        d_pos: *const i32,
+        slot_ctx: i32,
+        sliding_window: i32,
+        comp_ratio: i32,
+        scale: f32,
+        stream: CudaStream,
+    );
+
     pub fn rad_cuda_engram_gate_f32(
         streams: *mut c_void,
         kv: *const c_void,

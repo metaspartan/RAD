@@ -461,6 +461,11 @@ pub(crate) fn run_scheduler(
             }
         }
 
+        if !prefilling.is_empty() {
+            if let Some(ref mut d) = drafter {
+                d.sync();
+            }
+        }
         let mut pf_budget = if active.is_empty() { 16384 } else if prefilling.len() > active.len() { 8192 } else { prefill_chunk_size.max(64).min(rad_core::model::MAX_BATCH) };
         let mut burst_ready: Vec<(PrefillSlot, i32, Option<grammar::JsonGrammarState>, grammar::SamplingParams)> = Vec::new();
         let mut pending_ckpts: Vec<(usize, i32, Option<(Vec<f32>, Vec<i32>)>)> = Vec::new();
@@ -519,6 +524,7 @@ pub(crate) fn run_scheduler(
                                 None
                             };
                             let _ = engine.rewind_verify_multi(&seq_ids, &actual_lens, k_pad);
+                            let mut df_spans: Vec<(usize, usize, i32, usize)> = Vec::new();
                             for (u, mut pf) in batch_pfs.into_iter().enumerate() {
                                 let su = pf.seq;
                                 let alen = actual_lens[u];
@@ -532,9 +538,7 @@ pub(crate) fn run_scheduler(
                                                 if end > inj_start {
                                                     let s0 = inj_start.saturating_sub(pf.offset);
                                                     let cnt = alen - s0;
-                                                    let (fptr, mb) = engine.batch_dspark_feats_ptr();
-                                                    let _ = df.inject_target_feats_batch_seq_async(su, fptr, mb, u * k_pad + s0, pos_before[u] + s0 as i32, cnt);
-                                                    pf_injected_any = true;
+                                                    df_spans.push((su, u * k_pad + s0, pos_before[u] + s0 as i32, cnt));
                                                 } else {
                                                     df.advance_ctx_len_seq(su, pos_before[u] + alen as i32);
                                                 }
@@ -563,6 +567,13 @@ pub(crate) fn run_scheduler(
                                 }
                                 pf.offset = end;
                                 burst_ready.push((pf, last_tok, gram, sampling));
+                            }
+                            if !df_spans.is_empty() {
+                                if let Some(Drafter::DFlash2(ref mut df)) = drafter {
+                                    let (fptr, mb) = engine.batch_dspark_feats_ptr();
+                                    let _ = df.inject_target_feats_multi_spans_async(fptr, mb, &df_spans);
+                                    pf_injected_any = true;
+                                }
                             }
                             sync_kv_metrics(&engine, &metrics);
                         }
@@ -633,7 +644,7 @@ pub(crate) fn run_scheduler(
                                 last_tok = grammar::sample_from_topk(&tk_vals[..64], &tk_ids[..64], recent, &mut sampling);
                             }
                         }
-                        if pf.job.images.is_empty() && pf.job.prompt_ids.len() >= 16 {
+                        if pf.job.images.is_empty() && pf.job.prompt_ids.len() >= 128 && prefilling.is_empty() && active.is_empty() {
                             pending_ckpts.push((pf.seq, greedy_tok, topk_opt));
                         }
                         burst_ready.push((pf, last_tok, gram, sampling));
@@ -1229,11 +1240,16 @@ pub(crate) fn run_scheduler(
                 let pos_before: Vec<i32> = active.iter().map(|a| engine.seq_pos[a.seq]).collect();
                 let t_step = Instant::now();
                 let res = (|| -> anyhow::Result<Vec<Vec<i32>>> {
-                    let drafts = match ng_drafts {
-                        Some(ng) => ng,
-                        None => drafter.as_mut().unwrap().draft_multi(&seq_ids, &anchors, &engine, multi_k)?,
+                    let (drafts, preds) = match ng_drafts {
+                        Some(ng) => {
+                            if let Some(ref mut d) = drafter {
+                                d.sync();
+                            }
+                            let p = engine.verify_multi(&seq_ids, &ng)?;
+                            (ng, p)
+                        }
+                        None => drafter.as_mut().unwrap().draft_and_verify_multi(&seq_ids, &anchors, &mut engine, multi_k)?,
                     };
-                    let preds = engine.verify_multi(&seq_ids, &drafts)?;
                     let topk_opt = if any_sampling {
                         Some(engine.read_batch_topk64(n_u * multi_k)?)
                     } else {
@@ -1290,8 +1306,12 @@ pub(crate) fn run_scheduler(
                         tok_out.push(last_pred);
                         outs.push(tok_out);
                     }
-                    engine.rewind_verify_multi(&seq_ids, &emits, multi_k)?;
                     if let Some(ref mut d) = drafter {
+                        if let Some(ds) = d.stream_opt() {
+                            engine.rewind_verify_multi_on(&seq_ids, &emits, multi_k, ds, cfg!(not(target_os = "macos")))?;
+                        } else {
+                            engine.rewind_verify_multi(&seq_ids, &emits, multi_k)?;
+                        }
                         let mut inj_seqs = Vec::with_capacity(active.len());
                         let mut inj_pos = Vec::with_capacity(active.len());
                         let mut inj_em = Vec::with_capacity(active.len());
@@ -1306,8 +1326,12 @@ pub(crate) fn run_scheduler(
                         }
                         if any_inj {
                             d.inject_multi_async(&inj_seqs, &engine, multi_k, &inj_pos, &inj_em)?;
-                            d.sync();
+                            if !prefilling.is_empty() || !pending.is_empty() {
+                                d.sync();
+                            }
                         }
+                    } else {
+                        engine.rewind_verify_multi(&seq_ids, &emits, multi_k)?;
                     }
                     for u in 0..active.len() {
                         let su = seq_ids[u] as usize;

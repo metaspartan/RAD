@@ -1,6 +1,6 @@
 # RAD
 
-**RAD** is a native multimodal LLM, VLM, image, and video inference engine written in **Rust**, **Metal 4 / 4.1**, **ROCm/HIP**, and **CUDA**, with zero external inference framework dependencies.
+**RAD** is a native multimodal LLM, VLM, image, video, LoRA fine-tuning, and benchmarking engine written in **Rust**, **Metal 4 / 4.1**, **ROCm/HIP**, and **CUDA**, with zero external inference framework dependencies.
 
 ![Inkling-2-Mini + DFlash 2: RAD vs. Other Engines Across Hardware](assets/rad_hardware_overview.svg)
 
@@ -15,13 +15,13 @@
 
 | Platform | Workload | RAD Speed |
 | --- | --- | ---: |
-| **Apple M5 Max** | Inkling-2-Mini (DFlash 2 / `B=16` / Hybrid `B=16`) | **`302.3`** / **`1,335`** / **`2,456 tok/s`** (`5,275` `pp2048`) |
+| **Apple M5 Max** | Inkling-2-Mini (DFlash 2 / `B=16` / Hybrid `B=16`) | **`302.3`** / **`1,646`** / **`2,740 tok/s`** (`5,275` `pp2048`) |
 | **Apple M5 Max** | LFM3-1.7B (`B=1` / `B=16` Live SSE / `pp2048`) | **`327.6`** / **`1,810`** / **`17,701 tok/s`** |
 | **Apple M5 Max** | Ternary-Bonsai-1.7B / 2.5-27B (`B=1` -> `B=16` Live) | **`513 -> 1,030`** / **`61.3 -> 166.1 tok/s`** |
 | **Apple M5 Max** | FLUX.3 Klein 5.6B (`512` / `1K` / `4K`, 4-step) | **`0.62 s`** / **`2.06 s`** / **`49.54 s`** |
 | **AMD R9700** | Inkling-2-Mini (DFlash 2 / Hybrid / `B=16` / `pp2048`) | **`302.2`** / **`1,225`** / **`4,104`** / **`4,435 tok/s`** |
 | **AMD 8060S (Win11)** | LFM3-1.7B (`gfx1151` RDNA 3.5 WMMA) | **`117.4`** dec / **`2,462 tok/s`** PP (`29.5 ms` TTFT) |
-| **2x DGX Spark** | DeepSeek-V4.1-Flash-1017 EXL3 (`TP=2` RDMA) | **`63.3`** pure / **`269.5 tok/s`** hybrid (`2.0x` TTFT vs vLLM) |
+| **2x DGX Spark** | DeepSeek-V4.1-Flash-1017 EXL3 (`TP=2` RDMA, `B=1` / `B=8` / Hybrid) | **`64.8`** / **`91.2`** / **`269.5 tok/s`** (`131-187 ms` warm TTFT) |
 
 See [docs/benchmarks.md](docs/benchmarks.md) for full cross-engine comparisons, scaling curves, and kernel breakdowns.
 
@@ -44,6 +44,11 @@ bash kernels/metal/build.sh && cargo build --release
 ./target/release/rad cluster serve --cluster-port 6735
 ./target/release/rad cluster run "Explain RDMA tensor parallelism" -m /path/to/model.gguf
 
+# Distill a teacher model, train a native GPU LoRA (.radlora), and run built-in evals
+./target/release/rad distill --teacher-url http://127.0.0.1:8888 --teacher-model DeepSeek-V4.1-Flash-1017 -o distilled.jsonl
+./target/release/rad train -m /path/to/student.gguf --dataset distilled.jsonl --rank 16 -o adapter.radlora
+./target/release/rad eval -m /path/to/student.gguf --compare-lora adapter.radlora --suites humaneval,terminal-bench,swe-bench,gsm8k
+
 # Interactive CLI / TUI chat client
 cargo build --release -p rad-chat && ./target/release/rad-chat --url http://127.0.0.1:6733
 ```
@@ -51,6 +56,8 @@ cargo build --release -p rad-chat && ./target/release/rad-chat --url http://127.
 ## Documentation
 
 - [Benchmarks & Scaling](docs/benchmarks.md) - Full M5 Max, M4 Pro, R9700, 8060S, and DGX Spark results
+- [SDK & Library Usage](docs/sdk.md) - Embed RAD in Rust (`rad-sdk`), C/C++/Go/Swift (`librad_sdk`), and Python (`rad_sdk`)
+- [LoRA Training, Distillation & Benchmarks](docs/training.md) - Native GPU LoRA training (`.radlora`), teacher distillation, and `rad eval`
 - [Supported Models & Formats](docs/models.md) - LLMs, VLMs, Hybrid SSM/GDN, MoE, image/video, and quant formats
 - [Building & Deployment](docs/building.md) - Metal, ROCm, CUDA, Windows, universal builds, Docker, `.deb`, Homebrew
 - [API & Configuration](docs/api.md) - OpenAI, Anthropic, fal.ai, ComfyUI, WebSocket, `/metrics`, env vars

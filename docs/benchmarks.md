@@ -37,21 +37,22 @@ Measured on an idle Apple M5 Max (128 GB), `max_tokens=256`, `temperature=0.0`, 
 | **Warm Checkpoint TTFT** | **`7.7 ms`** | `66.2 ms` | **`8.6x faster`** |
 | **No-Spec `tg128` (`d=0` / `d=2048`)** | **`110.8 tok/s`** *(`± 0.1`)* / **`99.6 tok/s`** *(`101.9` DFlash)* | `107.3` / `97.2` *(prev RAD)* | **`+3.3%`** via 4-SG fused MoE Gate+Up + 2-way split MoE Down + 8-SG contiguous `wo_conv_res` + 2-tile 64-row LM head |
 | **No-Spec Prefill (`pp512` / `pp2048`)** | **`3,339.9`** / **`5,274.6 tok/s`** (`31.8 ms` short TTFT; `K_M`: `3,214.5` / `5,139.2`) | `2,501.5` / `3,476.8` *(prev RAD)* | **`+33.5%` / `+51.7%`** via lazy `24.5 GB` W8A8 NAX MoE + `64x128` dynamic-K `I8` dense GEMM (`116.9 TOPS`) + direct INT8 Q8KV FlashAttention |
-| **Long-Context `2K` / `4K` / `7.3K` (Hybrid `K=128`)** | **`1,294.0`** / **`1,340.6`** / **`1,048.6 tok/s`** | `885` / `790` / `735` *(prev RAD)* | **`+46%` / `+70%` / `+43%`** via `Q4_0_TP` `b <= 128` MoE + register-dequant LM head + fused QKVRG |
-| **Multi-User `B=4` / `B=8` / `B=16` (DFlash 2 `K=8`)** | **`613.2`** / **`1,246.0`** / **`1,334.8 agg tok/s`** (`153.3` / `155.7` / `83.4/user`) | `128.8` / `205.1` / `197.4` *(prev RAD)* | **`4.76x` / `6.08x` / `6.76x`** via fused NAX multi-user DFlash 2 + 11.1x batched multi-user feature inject (`1.16 ms`) + `mtl_nax_dspark_swiglu_f16` + `b=128` Q4_0_TP cliff fix (`525.0 agg tok/s` diverse-prompt / `708.6` live SSE) |
-| **Multi-User `B=4` / `B=8` / `B=16` (Hybrid)** | **`1,827.3`** / **`2,291.9`** / **`2,455.7 agg tok/s`** | `1,370.5` / `1,777.9` / `1,858.3` *(prev RAD)* | **`+29%` to `+33%`** continuous batching + hybrid verification |
+| **Long-Context `2K` / `3.3K` / `4K` / `7.3K` (Hybrid `K=128`)** | **`1,440.1`** / **`1,490.3`** / **`1,340.6`** / **`1,048.6 tok/s`** | `885` / - / `790` / `735` *(prev RAD)* | **`+63%` / `+70%` / `+43%`** via `Q4_0_TP` `b <= 128` MoE + register-dequant LM head + fused QKVRG |
+| **Multi-User `B=4` / `B=8` / `B=16` (DFlash 2 `K=8`)** | **`843.1`** / **`1,246.0`** / **`1,645.5 agg tok/s`** (`210.8` / `155.7` / `102.8/user`) | `613.2` / `1,246.0` / `1,334.8` *(prev RAD)* | **`+37.5%`** (`B=4`, `4.7 ms` ITL) & **`+23.3%`** (`B=16`, `9.7 ms` ITL, **`8.34x`** vs initial) via fused multi-user draft QKV+attn + FP16 MoE slots + `b=128` Q4_0_TP fix; live distinct-prompt SSE `B=1` **`219.0 tok/s`** (`38.7 ms` TTFT, `-18.4%`), `B=4` **`535.4 tok/s`** (`82.4 ms` TTFT, `-27.1%`), `B=16` **`863.5 tok/s`** (`1.96x`) |
+| **Multi-User `B=4` / `B=8` / `B=16` (Hybrid)** | **`1,906.5`** / **`2,525.6`** / **`2,739.7 agg tok/s`** | `1,827.3` / `2,291.9` / `2,455.7` *(prev RAD)* | **`+4.3%` / `+10.2%` / `+11.6%`** continuous batching + hybrid verification |
 | **Multi-User `B=8` / `B=16` / `B=32` (No-Spec)** | **`675.6`** / **`1,301.1`** / **`2,038.7 agg tok/s`** | `1,235.0` *(prev `B=32`)* | **`+65.1%`** on `B=32` (`15.7 ms` ITL, `63.7 tok/s/user`) |
 
 ### Apple M5 Max Multi-User Continuous Batching (All Models, Live HTTP SSE & `rad bench`)
 
-![RAD Multi-User Continuous Batching Across Apple M5 Max and AMD R9700](../assets/rad_multiuser.svg)
+![RAD Multi-User Continuous Batching Across Apple M5 Max, 2x DGX Spark, and AMD R9700](../assets/rad_multiuser.svg)
 
-Continuous multi-user batching is supported across both `InklingEngine` (up to 16 concurrent DFlash 2 streams / 32+ No-Spec streams) and `StandardLlm` (GQA, ShortConv, GDN, and MLA models across Metal, ROCm, and CUDA, with lazy VRAM-aware slot allocation and zero `B=1` overhead). All streams verified 100% coherent:
+Continuous multi-user batching is supported across `InklingEngine` (up to 16 concurrent DFlash 2 streams / 32+ No-Spec streams), `rad-dsv41` (zero-VRAM 8-slot CUDA-Graph continuous batching on 2x DGX Spark), and `StandardLlm` (GQA, ShortConv, GDN, and MLA models across Metal, ROCm, and CUDA, with lazy VRAM-aware slot allocation and zero `B=1` overhead). All streams verified 100% coherent:
 
 | Model (Apple M5 Max, Metal 4.1 NAX) | `B=1` | `B=4` Agg (`per-user`) | `B=8` Agg (`per-user`) | `B=16` Agg (`per-user`) | Scaling vs `B=1` |
 | --- | ---: | ---: | ---: | ---: | ---: |
-| **Inkling-2-Mini (`UD-Q4_K_XL-v2` + DFlash 2 `K=8`)** | `224.1` (`302.3` pk) | **`613.2`** (`153.3/u`) | **`1,246.0`** (`155.7/u`) | **`1,334.8 tok/s`** (`83.4/u`) | **`5.96x`** (`6.76x` vs prev) |
-| **Inkling-2-Mini (`UD-Q4_K_XL-v2` Hybrid)** | `1,340.6` *(4K)* | **`1,827.3`** (`456.8/u`) | **`2,291.9`** (`286.5/u`) | **`2,455.7 tok/s`** (`153.5/u`) | **`+33%` vs prev** |
+| **Inkling-2-Mini (`UD-Q4_K_XL-v2` + DFlash 2 `K=8`)** | `224.1` (`302.3` pk) | **`843.1`** (`210.8/u`) | **`1,246.0`** (`155.7/u`) | **`1,645.5 tok/s`** (`102.8/u`) | **`7.34x`** (`8.34x` vs initial) |
+| **Inkling-2-Mini (`UD-Q4_K_XL-v2` Live SSE, Distinct)** | `219.0` (`38.7 ms`) | **`535.4`** (`82.4 ms` TTFT) | - | **`863.5 tok/s`** (`54.0/u`) | **`1.96x` vs prev SSE** |
+| **Inkling-2-Mini (`UD-Q4_K_XL-v2` Hybrid)** | `1,490.3` *(3.3K)* | **`1,906.5`** (`476.6/u`) | **`2,525.6`** (`315.7/u`) | **`2,739.7 tok/s`** (`171.2/u`) | **`+11.6%` vs prev** |
 | **LFM3-1.7B (`Q4_0`, ShortConv + GQA, Live SSE)** | `306.5` | **`612.2`** (`153.1/u`) | **`1,157.8`** (`144.7/u`) | **`1,810.1 tok/s`** (`113.1/u`) | **`5.91x`** |
 | **Ternary-Bonsai-1.7B (`PQ2_0`, GQA, Live SSE)** | `453.4` | **`806.9`** (`201.7/u`) | **`845.3`** (`105.7/u`) | **`1,029.8 tok/s`** (`64.4/u`) | **`2.27x`** (`b4/b8/b16_f16`) |
 | **Ternary-Bonsai-2.5-27B (`PQ2_0`, GDN+GQA, Live SSE)** | `58.1` | **`108.5`** (`27.1/u`) | **`102.4`** (`12.8/u`) | **`166.1 tok/s`** (`10.4/u`) | **`2.86x`** (`b4/b8/b16_f16`) |
@@ -220,8 +221,40 @@ Running **DeepSeek-V4.1-Flash-1017 EXL3** (40 layers, 384 experts, 2/3/4/5/6-bit
 | EXL3 `mul1` Tensor Core Prefill (`M=16..64`) | **21.02 TFLOPS** | Fused WHT-128 + `mul1` MMA (`__funnelshift_r` + warp-parallel `argmax` + `half2` add) |
 | ConnectX-7 RoCE v2 RDMA AllReduce | **7 us** (**134x** vs TCP) | Zero-copy `cudaHostAllocMapped` + `libibverbs` |
 | TP=2 Long-Context Prefill (`2K` / `5.5K` / `12K`) | **640.4** / **609.7** / **507.0 tok/s** | **`132.5 ms`** cold TTFT (`2.0x` vs vLLM) |
-| TP=2 Pure Gen (`DSpark MTP` + CUDA Graphs) | **63.3 tok/s** code (**86.6** peak) | `Math=55.0 tok/s`, `Prose=29.2 tok/s` |
+| TP=2 Pure Gen (`DSpark MTP` + CUDA Graphs) | **64.8 tok/s** warm (`63.3` code, **86.6** peak) | `88.4 ms` warm TTFT (`Math=55.0`, `Prose=29.2 tok/s`) |
 | TP=2 Hybrid (`K=128` Edit / 6.4K Web / 37K Cybara) | **212.6-269.5 tok/s** | `116.1 tok/s` 4-turn web avg, `99.4 tok/s` @ 37K |
+
+### DeepSeek-V4.1-Flash-1017 Zero-VRAM Multi-User Continuous Batching & 8-Slot Prefix Cache (`TP=2`, Live HTTP SSE)
+
+Partitioning the existing `65,536`-token KV pool dynamically into `8 x 8,192` slots (`0` additional VRAM, `117 GiB / 121 GiB` used, preserving full `65K` context + DSpark MTP on `B=1`) with CUDA-Graph-captured multi-user decode (`rad_cuda_mqa_attn_sink_causal_multi_f16`, `rad_cuda_csa2_compress_pair_multi_f16`, `rad_cuda_kv_norm_rope_scatter_multi_f16`) and per-slot prefix caching (all 8 streams verified 100% coherent):
+
+| Concurrency (Live HTTP SSE, Distinct Prompts) | Aggregate Decode (`tok/s`) | Per-User (`tok/s`) | Avg TTFT (Min) | Speedup vs Previous Serialized Server |
+| --- | ---: | ---: | ---: | ---: |
+| `B=1` Warm (`DSpark MTP`) | **`64.8 tok/s`** | `64.8` | **`88.4 ms`** | `1.98x` dec / `4.79x` TTFT vs `32.8 tok/s` (`423.7 ms`) |
+| `B=2` Concurrent | **`42.6 tok/s`** | `21.3` | **`115.1 ms`** (`31.3 ms`) | Concurrent CUDA Graph multi-user decode |
+| `B=4` Cold (4 Distinct Prompts) | **`63.8 tok/s`** | `16.0` | **`186.6 ms`** | **`+63%` agg** (`39.1 -> 63.8`) / **`31.9x` lower TTFT** (`5,956.5 ms`) |
+| `B=4` Warm (Multi-Slot Prefix Cache) | **`63.0 tok/s`** | `15.8` | **`131.3 ms`** (`34.6 ms`) | **`45.4x` lower TTFT** (`5,956.5 -> 131.3 ms`) |
+| `B=8` Cold (8 Distinct Prompts) | **`86.3 tok/s`** | `10.8` | **`283.5 ms`** (`41.7 ms`) | **`2.21x` agg** vs serialized baseline |
+| `B=8` Warm (Multi-Slot Prefix Cache) | **`91.2 tok/s`** | `11.4` | **`187.3 ms`** (`34.5 ms`) | **`2.33x` agg** / **`~64x` lower TTFT** |
+
+---
+
+## Native GPU LoRA Distillation, Fine-Tuning & Built-In `rad eval` Benchmarks
+
+Verified end-to-end live distilling **DeepSeek-V4.1-Flash-1017** (`2x NVIDIA DGX Spark`) into **Inkling-2-Mini** (`UD-Q4_K_XL-v2` on Apple M5 Max Metal 4.1 NAX) and evaluating all three models on RAD's 19-task real sandboxed execution harness (`rad eval`, covering HumanEval Python tests, Terminal-Bench bash workflows, SWE-Lite repository bugfixes, and GSM8K arithmetic):
+
+- **Teacher Distillation (`rad distill`, `concurrency=4` against `2x DGX Spark`):** `20/20` responses generated in `71.42 s` (`14,990` chars).
+- **Native GPU LoRA Training (`rad train`, Apple M5 Max Metal 4.1 NAX, `rank=16, alpha=32, epochs=15`):**
+  - Total wall time: **`12.51 s`** (saved portable `13 MB` `.radlora` adapter).
+  - Frozen GPU feature/logit extraction: **`745.4 tok/s`** (`2.26 s`).
+  - LoRA analytic backprop + AdamW + exact active-set full-vocab CE: **`84,570.2 tok/s`** (`0.29 s`).
+  - Training loss: **`1.5758 -> 0.8121`** (perplexity **`4.83 -> 2.25`**).
+
+| Model / Adapter (`rad eval`, 19 Sandboxed Tasks) | Total Pass | HumanEval (8) | Terminal-Bench (4) | SWE-Lite (3) | GSM8K (4) | Avg Speed / TTFT |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| **Inkling-2-Mini Base (Apple M5 Max)** | **`18 / 19 (94.7%)`** | `8/8 (100%)` | `3/4 (75.0%)` | `3/3 (100%)` | `4/4 (100%)` | **`107.1 tok/s`** (`119.1 ms`) |
+| **Inkling-2-Mini + DeepSeek-1017 LoRA (M5 Max)** | **`17 / 19 (89.5%)`** | `8/8 (100%)` | `2/4 (50.0%)` | `3/3 (100%)` | `4/4 (100%)` | **`105.0 tok/s`** (`99.7 ms`, `1.9%` overhead) |
+| **DeepSeek-V4.1-Flash-1017 Teacher (2x DGX Spark)** | **`17 / 19 (89.5%)`** | `7/8 (87.5%)` | `3/4 (75.0%)` | `3/3 (100%)` | `4/4 (100%)` | **`56.9 tok/s`** (`176.2 ms`) |
 
 ---
 

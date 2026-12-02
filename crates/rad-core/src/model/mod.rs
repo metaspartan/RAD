@@ -434,6 +434,7 @@ pub struct InklingEngine {
     last_logits_in_sc: bool,
     b1_sudot4: bool,
     prompt_ckpts: Vec<Option<PromptCheckpoint>>,
+    pub lora: Option<crate::lora::LoraGpuAdapter>,
 }
 
 unsafe impl Send for InklingEngine {}
@@ -784,6 +785,7 @@ impl InklingEngine {
             last_logits_in_sc: false,
             b1_sudot4,
             prompt_ckpts: (0..max_seqs).map(|_| None).collect(),
+            lora: None,
         })
     }
 
@@ -871,5 +873,115 @@ impl InklingEngine {
             return Err(he(rc));
         }
         Ok(raw.chunks_exact(4).map(|c| f32::from_le_bytes(c.try_into().unwrap())).collect())
+    }
+
+    pub fn invalidate_graphs(&mut self) {
+        self.decode_graph = None;
+        self.verify_graph = None;
+        self.seq_verify_graphs.clear();
+        self.multi_graphs.clear();
+        self.multi_verify_graphs.clear();
+        #[cfg(target_os = "macos")]
+        self.tree_verify_graphs.clear();
+    }
+
+    pub fn set_lora(&mut self, w: &crate::lora::LoraWeights) -> Result<()> {
+        if w.meta.hidden_dim != self.cfg.n_embd {
+            anyhow::bail!("LoRA hidden_dim {} != model {}", w.meta.hidden_dim, self.cfg.n_embd);
+        }
+        if w.meta.vocab_size != self.cfg.vocab_unpadded {
+            anyhow::bail!("LoRA vocab_size {} != model {}", w.meta.vocab_size, self.cfg.vocab_unpadded);
+        }
+        let adapter = crate::lora::LoraGpuAdapter::from_weights(
+            w,
+            self.cfg.vocab_padded,
+            self.multi_verify_cap.max(self.max_seqs).max(16),
+        )?;
+        self.lora = Some(adapter);
+        self.invalidate_graphs();
+        Ok(())
+    }
+
+    pub fn load_lora_file(&mut self, path: &Path) -> Result<crate::lora::LoraMetadata> {
+        let w = crate::lora::LoraWeights::load(path)?;
+        let meta = w.meta.clone();
+        self.set_lora(&w)?;
+        Ok(meta)
+    }
+
+    pub fn clear_lora(&mut self) {
+        self.lora = None;
+        self.invalidate_graphs();
+    }
+
+    pub fn extract_hidden_and_logits(&mut self, tokens: &[i32]) -> Result<(Vec<f32>, Vec<f32>)> {
+        let saved_lora = self.lora.take();
+        let res = (|| -> Result<(Vec<f32>, Vec<f32>)> {
+            self.reset_seq(0)?;
+            let n = tokens.len();
+            let e = self.cfg.n_embd;
+            let vp = self.cfg.vocab_padded;
+            let vu = self.cfg.vocab_unpadded;
+            let cap = self.cfg.final_softcap;
+            let chunk_sz = self.multi_verify_cap.min(64).max(1);
+            let mut h_all = vec![0.0f32; n * e];
+            let mut z_all = vec![0.0f32; n * vu];
+            let mut raw_h = vec![0u8; chunk_sz * e * 4];
+            let mut raw_z = vec![0u8; chunk_sz * vp * 4];
+            let mut i = 0usize;
+            while i < n {
+                let b = (n - i).min(chunk_sz);
+                let chunk = &tokens[i..i + b];
+                let pos0 = self.seq_pos[0];
+                let tok_bytes = unsafe { std::slice::from_raw_parts(chunk.as_ptr() as *const u8, b * 4) };
+                self.bsc.d_toks.copy_from(tok_bytes, Some(self.stream)).map_err(he)?;
+                self.bsc.d_pos0.copy_from(&pos0.to_le_bytes(), Some(self.stream)).map_err(he)?;
+                unsafe {
+                    self.enqueue_forward_batch(self.stream, b, true);
+                    rad_hip::hipStreamSynchronize(self.stream);
+                    let rc1 = rad_hip::hipMemcpy(
+                        raw_h.as_mut_ptr() as *mut core::ffi::c_void,
+                        self.bsc.mixed.ptr,
+                        b * e * 4,
+                        rad_hip::HIP_MEMCPY_DEVICE_TO_HOST,
+                    );
+                    if rc1 != rad_hip::HIP_SUCCESS {
+                        return Err(he(rc1));
+                    }
+                    let rc2 = rad_hip::hipMemcpy(
+                        raw_z.as_mut_ptr() as *mut core::ffi::c_void,
+                        self.bsc.logits.ptr,
+                        b * vp * 4,
+                        rad_hip::HIP_MEMCPY_DEVICE_TO_HOST,
+                    );
+                    if rc2 != rad_hip::HIP_SUCCESS {
+                        return Err(he(rc2));
+                    }
+                }
+                let h_f = unsafe { std::slice::from_raw_parts(raw_h.as_ptr() as *const f32, b * e) };
+                h_all[i * e..(i + b) * e].copy_from_slice(h_f);
+                let z_f = unsafe { std::slice::from_raw_parts(raw_z.as_ptr() as *const f32, b * vp) };
+                for row in 0..b {
+                    let src = &z_f[row * vp..row * vp + vu];
+                    let dst = &mut z_all[(i + row) * vu..(i + row + 1) * vu];
+                    if cap > 0.0 {
+                        let inv_c = 1.0f32 / cap;
+                        for j in 0..vu {
+                            let r = (src[j] * inv_c).clamp(-0.99999, 0.99999);
+                            dst[j] = cap * r.atanh();
+                        }
+                    } else {
+                        dst.copy_from_slice(src);
+                    }
+                }
+                self.seq_pos[0] += b as i32;
+                self.pos = self.seq_pos[0];
+                self.seq_tokens[0].extend_from_slice(chunk);
+                i += b;
+            }
+            Ok((h_all, z_all))
+        })();
+        self.lora = saved_lora;
+        res
     }
 }

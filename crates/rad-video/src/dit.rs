@@ -1,9 +1,23 @@
 use anyhow::{anyhow, Result};
 use rad_core::arch::ops_ext;
+use rad_core::ops;
 use rad_core::weights::{dev_alloc, dev_copy_from, dev_copy_to_host, upload_f32, GpuLinear, LinearFormat, WeightSource};
 use rad_hip::{DevBuf, HipStream};
 use std::path::Path;
 use crate::config::H3TransformerConfig;
+
+fn hash_f32_slice(data: &[f32]) -> u64 {
+    let mut h = 0xcbf29ce484222325u64;
+    let bytes = unsafe { std::slice::from_raw_parts(data.as_ptr() as *const u8, data.len() * 4) };
+    let step = (bytes.len() / 256).max(1);
+    let mut i = 0usize;
+    while i < bytes.len() {
+        h ^= bytes[i] as u64;
+        h = h.wrapping_mul(0x100000001b3);
+        i += step;
+    }
+    h ^ (bytes.len() as u64)
+}
 
 struct H3AttnBlock {
     norm1: DevBuf,
@@ -53,6 +67,9 @@ pub struct H3DiT {
     buf_cos: DevBuf,
     buf_sin: DevBuf,
     buf_out_patch: DevBuf,
+    buf_txt_cache: DevBuf,
+    rope_cache_key: Option<(usize, usize, usize, usize)>,
+    txt_cache_key: Option<(usize, u64)>,
 }
 
 unsafe impl Send for H3DiT {}
@@ -278,6 +295,9 @@ impl H3DiT {
             buf_cos: dev_alloc(16)?,
             buf_sin: dev_alloc(16)?,
             buf_out_patch: dev_alloc(16)?,
+            buf_txt_cache: dev_alloc(16)?,
+            rope_cache_key: None,
+            txt_cache_key: None,
             cfg,
             proj_in,
             proj_out,
@@ -315,6 +335,9 @@ impl H3DiT {
         self.buf_cos = dev_alloc(seq * (self.cfg.attention_head_dim / 2) * 4)?;
         self.buf_sin = dev_alloc(seq * (self.cfg.attention_head_dim / 2) * 4)?;
         self.buf_out_patch = dev_alloc(seq * self.cfg.patch_in_dim().max(96) * 4)?;
+        self.buf_txt_cache = dev_alloc(seq * d * 4)?;
+        self.rope_cache_key = None;
+        self.txt_cache_key = None;
         self.scratch_cap = seq;
         Ok(())
     }
@@ -352,43 +375,82 @@ impl H3DiT {
         let p_raw = unsafe { std::slice::from_raw_parts(patches.as_ptr() as *const u8, patches.len() * 4) };
         dev_copy_from(&mut self.buf_out_patch, p_raw, Some(s))?;
 
-        let txt_raw = unsafe { std::slice::from_raw_parts(txt_emb.as_ptr() as *const u8, txt_emb.len() * 4) };
-        dev_copy_from(&mut self.buf_ff_in, txt_raw, Some(s))?;
-        self.ctx_emb.matmul(s, self.buf_ff_in.ptr as *const f32, self.buf_xq.ptr, self.buf_states.ptr as *mut f32, txt_len)?;
-
-        let (cos, sin) = build_rope_3d(ft, hp, wp, txt_len, self.cfg.attention_head_dim, self.cfg.rope_theta);
-        let cos_raw = unsafe { std::slice::from_raw_parts(cos.as_ptr() as *const u8, cos.len() * 4) };
-        let sin_raw = unsafe { std::slice::from_raw_parts(sin.as_ptr() as *const u8, sin.len() * 4) };
-        dev_copy_from(&mut self.buf_cos, cos_raw, Some(s))?;
-        dev_copy_from(&mut self.buf_sin, sin_raw, Some(s))?;
-
-        for rb in &self.refiner_blocks {
-            unsafe {
-                ops_ext::rad_llm_rmsnorm(s, self.buf_states.ptr as *const f32, rb.norm1.ptr as *const f32, self.buf_norm.ptr as *mut f32, d as i32, txt_len as i32, self.cfg.norm_eps, 0.0);
-            }
-            rb.to_q.matmul(s, self.buf_norm.ptr as *const f32, self.buf_xq.ptr, self.buf_q.ptr as *mut f32, txt_len)?;
-            rb.to_k.matmul(s, self.buf_norm.ptr as *const f32, self.buf_xq.ptr, self.buf_k.ptr as *mut f32, txt_len)?;
-            rb.to_v.matmul(s, self.buf_norm.ptr as *const f32, self.buf_xq.ptr, self.buf_v.ptr as *mut f32, txt_len)?;
-            unsafe {
-                ops_ext::rad_flux_qk_norm_rope(s, self.buf_q.ptr as *mut f32, self.buf_k.ptr as *mut f32, rb.norm_q.ptr as *const f32, rb.norm_k.ptr as *const f32, self.buf_cos.ptr as *const f32, self.buf_sin.ptr as *const f32, txt_len as i32, nh, hd, self.cfg.qk_norm_eps);
-                ops_ext::rad_flux_bidir_attn(s, self.buf_q.ptr as *const f32, self.buf_k.ptr as *const f32, self.buf_v.ptr as *const f32, self.buf_attn.ptr as *mut f32, txt_len as i32, nh, hd);
-            }
-            rb.to_out.matmul(s, self.buf_attn.ptr as *const f32, self.buf_xq.ptr, self.buf_proj.ptr as *mut f32, txt_len)?;
-            unsafe {
-                ops_ext::rad_llm_res_add_batch(s, self.buf_states.ptr as *mut f32, self.buf_proj.ptr as *const f32, d as i32, txt_len as i32);
-                ops_ext::rad_llm_rmsnorm(s, self.buf_states.ptr as *const f32, rb.norm2.ptr as *const f32, self.buf_norm.ptr as *mut f32, d as i32, txt_len as i32, self.cfg.norm_eps, 0.0);
-            }
-            rb.ff_in.matmul(s, self.buf_norm.ptr as *const f32, self.buf_xq.ptr, self.buf_ff_in.ptr as *mut f32, txt_len)?;
-            if rb.is_swiglu {
-                unsafe { ops_ext::rad_flux_swiglu_split(s, self.buf_ff_in.ptr as *const f32, self.buf_ff_act.ptr as *mut f32, self.buf_xq.ptr, rb.ff_out.n_in as i32, txt_len as i32, 0); }
-            } else {
-                unsafe { ops_ext::rad_flux_silu(s, self.buf_ff_in.ptr as *const f32, self.buf_ff_act.ptr as *mut f32, (txt_len * rb.ff_out.n_in) as i32); }
-            }
-            rb.ff_out.matmul(s, self.buf_ff_act.ptr as *const f32, self.buf_xq.ptr, self.buf_ff_out.ptr as *mut f32, txt_len)?;
-            unsafe { ops_ext::rad_llm_res_add_batch(s, self.buf_states.ptr as *mut f32, self.buf_ff_out.ptr as *const f32, d as i32, txt_len as i32); }
+        let rope_key = (ft, hp, wp, txt_len);
+        if self.rope_cache_key != Some(rope_key) {
+            let (cos, sin) = build_rope_3d(ft, hp, wp, txt_len, self.cfg.attention_head_dim, self.cfg.rope_theta);
+            let cos_raw = unsafe { std::slice::from_raw_parts(cos.as_ptr() as *const u8, cos.len() * 4) };
+            let sin_raw = unsafe { std::slice::from_raw_parts(sin.as_ptr() as *const u8, sin.len() * 4) };
+            dev_copy_from(&mut self.buf_cos, cos_raw, Some(s))?;
+            dev_copy_from(&mut self.buf_sin, sin_raw, Some(s))?;
+            self.rope_cache_key = Some(rope_key);
         }
-        if let Some(ref rfn) = self.refiner_final_norm {
-            unsafe { ops_ext::rad_llm_rmsnorm(s, self.buf_states.ptr as *const f32, rfn.ptr as *const f32, self.buf_states.ptr as *mut f32, d as i32, txt_len as i32, self.cfg.norm_eps, 0.0); }
+
+        let txt_key = (txt_len, hash_f32_slice(txt_emb));
+        if self.txt_cache_key == Some(txt_key) {
+            let rc = unsafe {
+                rad_hip::hipMemcpyAsync(
+                    self.buf_states.ptr,
+                    self.buf_txt_cache.ptr,
+                    txt_len * d * 4,
+                    rad_hip::HIP_MEMCPY_DEVICE_TO_DEVICE,
+                    s,
+                )
+            };
+            if rc != rad_hip::HIP_SUCCESS {
+                return Err(anyhow!("hipMemcpyAsync txt_cache failed rc={rc}"));
+            }
+        } else {
+            let txt_raw = unsafe { std::slice::from_raw_parts(txt_emb.as_ptr() as *const u8, txt_emb.len() * 4) };
+            dev_copy_from(&mut self.buf_ff_in, txt_raw, Some(s))?;
+            self.ctx_emb.matmul(s, self.buf_ff_in.ptr as *const f32, self.buf_xq.ptr, self.buf_states.ptr as *mut f32, txt_len)?;
+
+            for rb in &self.refiner_blocks {
+                unsafe {
+                    ops_ext::rad_llm_rmsnorm(s, self.buf_states.ptr as *const f32, rb.norm1.ptr as *const f32, self.buf_norm.ptr as *mut f32, d as i32, txt_len as i32, self.cfg.norm_eps, 0.0);
+                    ops::rad_quantize_q8_1(s, self.buf_norm.ptr as *const f32, self.buf_xq.ptr, d as i32, txt_len as i32);
+                }
+                rb.to_q.matmul_prequant(s, self.buf_xq.ptr, self.buf_norm.ptr as *const f32, self.buf_q.ptr as *mut f32, txt_len)?;
+                rb.to_k.matmul_prequant(s, self.buf_xq.ptr, self.buf_norm.ptr as *const f32, self.buf_k.ptr as *mut f32, txt_len)?;
+                rb.to_v.matmul_prequant(s, self.buf_xq.ptr, self.buf_norm.ptr as *const f32, self.buf_v.ptr as *mut f32, txt_len)?;
+                unsafe {
+                    ops_ext::rad_flux_qk_norm_rope(s, self.buf_q.ptr as *mut f32, self.buf_k.ptr as *mut f32, rb.norm_q.ptr as *const f32, rb.norm_k.ptr as *const f32, self.buf_cos.ptr as *const f32, self.buf_sin.ptr as *const f32, txt_len as i32, nh, hd, self.cfg.qk_norm_eps);
+                    ops_ext::rad_flux_bidir_attn(s, self.buf_q.ptr as *const f32, self.buf_k.ptr as *const f32, self.buf_v.ptr as *const f32, self.buf_attn.ptr as *mut f32, txt_len as i32, nh, hd);
+                }
+                rb.to_out.matmul(s, self.buf_attn.ptr as *const f32, self.buf_xq.ptr, self.buf_proj.ptr as *mut f32, txt_len)?;
+                unsafe {
+                    ops_ext::rad_llm_res_add_batch(s, self.buf_states.ptr as *mut f32, self.buf_proj.ptr as *const f32, d as i32, txt_len as i32);
+                    ops_ext::rad_llm_rmsnorm(s, self.buf_states.ptr as *const f32, rb.norm2.ptr as *const f32, self.buf_norm.ptr as *mut f32, d as i32, txt_len as i32, self.cfg.norm_eps, 0.0);
+                }
+                rb.ff_in.matmul(s, self.buf_norm.ptr as *const f32, self.buf_xq.ptr, self.buf_ff_in.ptr as *mut f32, txt_len)?;
+                let need_q8 = matches!(rb.ff_out.fmt, LinearFormat::Q4_0 | LinearFormat::Q8_0) as i32;
+                if rb.is_swiglu {
+                    unsafe { ops_ext::rad_flux_swiglu_split(s, self.buf_ff_in.ptr as *const f32, self.buf_ff_act.ptr as *mut f32, self.buf_xq.ptr, rb.ff_out.n_in as i32, txt_len as i32, need_q8); }
+                    if need_q8 != 0 {
+                        rb.ff_out.matmul_prequant(s, self.buf_xq.ptr, self.buf_ff_act.ptr as *const f32, self.buf_ff_out.ptr as *mut f32, txt_len)?;
+                    } else {
+                        rb.ff_out.matmul(s, self.buf_ff_act.ptr as *const f32, self.buf_xq.ptr, self.buf_ff_out.ptr as *mut f32, txt_len)?;
+                    }
+                } else {
+                    unsafe { ops_ext::rad_flux_silu(s, self.buf_ff_in.ptr as *const f32, self.buf_ff_act.ptr as *mut f32, (txt_len * rb.ff_out.n_in) as i32); }
+                    rb.ff_out.matmul(s, self.buf_ff_act.ptr as *const f32, self.buf_xq.ptr, self.buf_ff_out.ptr as *mut f32, txt_len)?;
+                }
+                unsafe { ops_ext::rad_llm_res_add_batch(s, self.buf_states.ptr as *mut f32, self.buf_ff_out.ptr as *const f32, d as i32, txt_len as i32); }
+            }
+            if let Some(ref rfn) = self.refiner_final_norm {
+                unsafe { ops_ext::rad_llm_rmsnorm(s, self.buf_states.ptr as *const f32, rfn.ptr as *const f32, self.buf_states.ptr as *mut f32, d as i32, txt_len as i32, self.cfg.norm_eps, 0.0); }
+            }
+            let rc = unsafe {
+                rad_hip::hipMemcpyAsync(
+                    self.buf_txt_cache.ptr,
+                    self.buf_states.ptr,
+                    txt_len * d * 4,
+                    rad_hip::HIP_MEMCPY_DEVICE_TO_DEVICE,
+                    s,
+                )
+            };
+            if rc == rad_hip::HIP_SUCCESS {
+                self.txt_cache_key = Some(txt_key);
+            }
         }
 
         let vid_dst = unsafe { (self.buf_states.ptr as *mut f32).add(txt_len * d) };
@@ -400,10 +462,11 @@ impl H3DiT {
             }
             unsafe {
                 ops_ext::rad_flux_adaln_mod(s, self.buf_states.ptr as *const f32, self.buf_mod6.ptr as *const f32, self.buf_norm.ptr as *mut f32, d as i32, seq as i32, self.cfg.norm_eps, 0);
+                ops::rad_quantize_q8_1(s, self.buf_norm.ptr as *const f32, self.buf_xq.ptr, d as i32, seq as i32);
             }
-            blk.to_q.matmul(s, self.buf_norm.ptr as *const f32, self.buf_xq.ptr, self.buf_q.ptr as *mut f32, seq)?;
-            blk.to_k.matmul(s, self.buf_norm.ptr as *const f32, self.buf_xq.ptr, self.buf_k.ptr as *mut f32, seq)?;
-            blk.to_v.matmul(s, self.buf_norm.ptr as *const f32, self.buf_xq.ptr, self.buf_v.ptr as *mut f32, seq)?;
+            blk.to_q.matmul_prequant(s, self.buf_xq.ptr, self.buf_norm.ptr as *const f32, self.buf_q.ptr as *mut f32, seq)?;
+            blk.to_k.matmul_prequant(s, self.buf_xq.ptr, self.buf_norm.ptr as *const f32, self.buf_k.ptr as *mut f32, seq)?;
+            blk.to_v.matmul_prequant(s, self.buf_xq.ptr, self.buf_norm.ptr as *const f32, self.buf_v.ptr as *mut f32, seq)?;
             unsafe {
                 ops_ext::rad_flux_qk_norm_rope(s, self.buf_q.ptr as *mut f32, self.buf_k.ptr as *mut f32, blk.norm_q.ptr as *const f32, blk.norm_k.ptr as *const f32, self.buf_cos.ptr as *const f32, self.buf_sin.ptr as *const f32, seq as i32, nh, hd, self.cfg.qk_norm_eps);
                 ops_ext::rad_flux_bidir_attn(s, self.buf_q.ptr as *const f32, self.buf_k.ptr as *const f32, self.buf_v.ptr as *const f32, self.buf_attn.ptr as *mut f32, seq as i32, nh, hd);
@@ -417,12 +480,18 @@ impl H3DiT {
                 ops_ext::rad_flux_adaln_mod(s, self.buf_states.ptr as *const f32, mod_mlp, self.buf_norm.ptr as *mut f32, d as i32, seq as i32, self.cfg.norm_eps, 0);
             }
             blk.ff_in.matmul(s, self.buf_norm.ptr as *const f32, self.buf_xq.ptr, self.buf_ff_in.ptr as *mut f32, seq)?;
+            let need_q8 = matches!(blk.ff_out.fmt, LinearFormat::Q4_0 | LinearFormat::Q8_0) as i32;
             if blk.is_swiglu {
-                unsafe { ops_ext::rad_flux_swiglu_split(s, self.buf_ff_in.ptr as *const f32, self.buf_ff_act.ptr as *mut f32, self.buf_xq.ptr, blk.ff_out.n_in as i32, seq as i32, 0); }
+                unsafe { ops_ext::rad_flux_swiglu_split(s, self.buf_ff_in.ptr as *const f32, self.buf_ff_act.ptr as *mut f32, self.buf_xq.ptr, blk.ff_out.n_in as i32, seq as i32, need_q8); }
+                if need_q8 != 0 {
+                    blk.ff_out.matmul_prequant(s, self.buf_xq.ptr, self.buf_ff_act.ptr as *const f32, self.buf_ff_out.ptr as *mut f32, seq)?;
+                } else {
+                    blk.ff_out.matmul(s, self.buf_ff_act.ptr as *const f32, self.buf_xq.ptr, self.buf_ff_out.ptr as *mut f32, seq)?;
+                }
             } else {
                 unsafe { ops_ext::rad_flux_silu(s, self.buf_ff_in.ptr as *const f32, self.buf_ff_act.ptr as *mut f32, (seq * blk.ff_out.n_in) as i32); }
+                blk.ff_out.matmul(s, self.buf_ff_act.ptr as *const f32, self.buf_xq.ptr, self.buf_ff_out.ptr as *mut f32, seq)?;
             }
-            blk.ff_out.matmul(s, self.buf_ff_act.ptr as *const f32, self.buf_xq.ptr, self.buf_ff_out.ptr as *mut f32, seq)?;
             unsafe {
                 ops_ext::rad_flux_gated_res_add(s, self.buf_states.ptr as *mut f32, self.buf_ff_out.ptr as *const f32, std::ptr::null(), gate_mlp, d as i32, seq as i32);
             }

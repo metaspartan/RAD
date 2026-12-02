@@ -1,0 +1,17 @@
+[package]
+name = "rad-sdk"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[lib]
+name = "rad_sdk"
+crate-type = ["rlib", "cdylib"]
+
+[dependencies]
+rad-core = { path = "../rad-core" }
+rad-eval = { path = "../rad-eval" }
+rad-train = { path = "../rad-train" }
+anyhow = "1"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"

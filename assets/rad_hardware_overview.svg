@@ -133,8 +133,8 @@
 
   <rect x="261" y="608" width="212" height="82" rx="10" fill="#161618" stroke="#262629" stroke-width="1.5"/>
   <text x="273" y="630" font-family="system-ui, -apple-system, Segoe UI, Roboto, sans-serif" font-size="11.2" font-weight="600" fill="#a3a3ab">M5 Max Multi-User (DFlash 2)</text>
-  <text x="273" y="655" font-family="system-ui, -apple-system, Segoe UI, Roboto, sans-serif" font-size="17" font-weight="700" fill="#38bdf8">1,335 / 2,456</text>
-  <text x="273" y="676" font-family="system-ui, -apple-system, Segoe UI, Roboto, sans-serif" font-size="9.8" fill="#cbd5e1">B=16 K=8 (6.8x) / Hybrid agg tok/s</text>
+  <text x="273" y="655" font-family="system-ui, -apple-system, Segoe UI, Roboto, sans-serif" font-size="17" font-weight="700" fill="#38bdf8">1,646 / 2,740</text>
+  <text x="273" y="676" font-family="system-ui, -apple-system, Segoe UI, Roboto, sans-serif" font-size="9.8" fill="#cbd5e1">B=16 K=8 (8.3x) / Hybrid agg tok/s</text>
 
   <rect x="486" y="608" width="212" height="82" rx="10" fill="#161618" stroke="#262629" stroke-width="1.5"/>
   <text x="498" y="630" font-family="system-ui, -apple-system, Segoe UI, Roboto, sans-serif" font-size="11.2" font-weight="600" fill="#a3a3ab">AMD R9700 Prefill (PP2048)</text>

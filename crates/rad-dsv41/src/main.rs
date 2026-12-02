@@ -3,7 +3,9 @@ mod cuda_ops;
 mod engram;
 mod engine;
 mod mtp;
+mod multi;
 mod safetensors;
+mod sched;
 mod server;
 mod vision;
 mod weights;
@@ -15,9 +17,8 @@ use engine::Dsv41Engine;
 use rad_cuda::comm::Tp2Comm;
 use rad_cuda::{CudaBuf, CudaFail};
 use safetensors::SafetensorsIndex;
-use server::{build_router, format_dsv41_prompt, RadMetrics, ServeEvent, ServeJob, ServerState};
+use server::{build_router, format_dsv41_prompt, RadMetrics, ServeJob, ServerState};
 use std::path::PathBuf;
-use std::sync::atomic::Ordering;
 use std::sync::Arc;
 use std::time::Instant;
 use tokenizers::Tokenizer;
@@ -36,6 +37,8 @@ struct Cli {
     bench_exl3: bool,
     #[arg(long, default_value_t = false)]
     bench_layer: bool,
+    #[arg(long, default_value_t = false)]
+    bench_multi: bool,
     #[arg(long)]
     prompt: Option<String>,
     #[arg(long, default_value_t = 64)]
@@ -186,6 +189,18 @@ fn worker_loop(eng: &mut Dsv41Engine, comm: &mut Tp2Comm) -> Result<()> {
                     }
                     eng.set_vision_spans(spans, &bytes)?;
                 }
+            }
+            9 => {
+                let mut args = [0u32; 2];
+                comm.broadcast_u32_array(&mut args)?;
+                eng.set_kv_slot(args[0] as usize, args[1] as usize);
+            }
+            10 => {
+                let mut flat = Vec::new();
+                comm.broadcast_i32_vec(&mut flat)?;
+                let slot_ctx = flat[0] as usize;
+                let m = (flat.len() - 1) / 3;
+                let _ = eng.step_multi(&flat[1..1 + m], &flat[1 + m..1 + 2 * m], &flat[1 + 2 * m..1 + 3 * m], slot_ctx, comm)?;
             }
             99 => break,
             _ => {}
@@ -338,6 +353,140 @@ fn run_prompt(cli: &Cli, prompt_text: &str, comm: &mut Tp2Comm) -> Result<()> {
     Ok(())
 }
 
+fn run_bench_multi(cli: &Cli, comm: &mut Tp2Comm) -> Result<()> {
+    let t_load = Instant::now();
+    let mut eng = Dsv41Engine::load(
+        &cli.model,
+        cli.engram_dir.as_deref(),
+        cli.max_ctx,
+        comm,
+        Some(cli.max_layers),
+        cli.enable_mtp,
+    )?;
+    println!(
+        "loaded {} layer(s) (rank={}/{}) in {:.2}s",
+        eng.layers.len(),
+        eng.rank,
+        eng.world,
+        t_load.elapsed().as_secs_f64()
+    );
+    if comm.rank != 0 {
+        return worker_loop(&mut eng, comm);
+    }
+    let slot_ctx = (cli.max_ctx / 8).min(8192).max(256);
+    let max_b = (cli.max_ctx / slot_ctx).clamp(1, 8);
+    let prompts: [&[i32]; 4] = [
+        &[0, 1000, 2000, 3000, 4000, 5000],
+        &[0, 1234, 5678, 9012, 3456],
+        &[0, 42, 43, 44, 45, 46, 47, 48],
+        &[0, 999, 888, 777, 666, 555, 444],
+    ];
+    let mut ref_outs: Vec<Vec<i32>> = Vec::new();
+    for p in &prompts {
+        eng.set_kv_slot_synced(0, eng.max_ctx, comm)?;
+        eng.set_pos_synced(0, 0, comm)?;
+        let mut tok = eng.prefill_tokens(p, comm)?;
+        let mut out = vec![tok];
+        for _ in 0..8 {
+            let mut one = vec![tok];
+            let mut cmd = 2u32;
+            comm.broadcast_u32(&mut cmd)?;
+            comm.broadcast_i32_vec(&mut one)?;
+            tok = eng.step_batch(&[tok], comm)?[0];
+            out.push(tok);
+        }
+        ref_outs.push(out);
+    }
+    let parity_b = max_b.min(4);
+    let mut cur_toks = Vec::with_capacity(parity_b);
+    let mut bases = Vec::with_capacity(parity_b);
+    let mut poss = Vec::with_capacity(parity_b);
+    let mut par_outs: Vec<Vec<i32>> = Vec::with_capacity(parity_b);
+    for s in 0..parity_b {
+        let base = s * slot_ctx;
+        eng.set_kv_slot_synced(base, slot_ctx, comm)?;
+        eng.set_pos_synced(0, 0, comm)?;
+        let t0 = eng.prefill_tokens(prompts[s], comm)?;
+        cur_toks.push(t0);
+        bases.push(base as i32);
+        poss.push(prompts[s].len() as i32);
+        par_outs.push(vec![t0]);
+    }
+    for _ in 0..8 {
+        let preds = eng.step_multi_synced(&cur_toks, &bases, &poss, slot_ctx, comm)?;
+        for s in 0..parity_b {
+            par_outs[s].push(preds[s]);
+            cur_toks[s] = preds[s];
+            poss[s] += 1;
+        }
+    }
+    let mut matched = 0usize;
+    let mut total_cmp = 0usize;
+    for s in 0..parity_b {
+        let mut sm = 0usize;
+        for (a, b) in ref_outs[s].iter().zip(par_outs[s].iter()) {
+            total_cmp += 1;
+            if a == b {
+                matched += 1;
+                sm += 1;
+            }
+        }
+        if sm != ref_outs[s].len() {
+            println!("PARITY DIFF slot={s} ({sm}/{}): ref={:?} got={:?}", ref_outs[s].len(), ref_outs[s], par_outs[s]);
+        }
+    }
+    println!("MULTI-SLOT PARITY (B={parity_b}, 8 steps): {matched}/{total_cmp} tokens exact match");
+
+    for &b in &[1usize, 2, 4, 8] {
+        if b > max_b {
+            continue;
+        }
+        let mut toks = Vec::with_capacity(b);
+        let mut bs = Vec::with_capacity(b);
+        let mut ps = Vec::with_capacity(b);
+        for s in 0..b {
+            let base = s * slot_ctx;
+            eng.set_kv_slot_synced(base, slot_ctx, comm)?;
+            eng.set_pos_synced(0, 0, comm)?;
+            let mut p = vec![0i32; 64];
+            for (i, v) in p.iter_mut().enumerate().skip(1) {
+                *v = 1000 + (s * 100 + i) as i32;
+            }
+            let t0 = eng.prefill_tokens(&p, comm)?;
+            toks.push(t0);
+            bs.push(base as i32);
+            ps.push(p.len() as i32);
+        }
+        for _ in 0..4 {
+            let preds = eng.step_multi_synced(&toks, &bs, &ps, slot_ctx, comm)?;
+            for s in 0..b {
+                toks[s] = preds[s];
+                ps[s] += 1;
+            }
+        }
+        let steps = 32usize;
+        let t0 = Instant::now();
+        for _ in 0..steps {
+            let preds = eng.step_multi_synced(&toks, &bs, &ps, slot_ctx, comm)?;
+            for s in 0..b {
+                toks[s] = preds[s];
+                ps[s] += 1;
+            }
+        }
+        let dt_s = t0.elapsed().as_secs_f64();
+        let agg_tps = (b * steps) as f64 / dt_s;
+        let user_tps = steps as f64 / dt_s;
+        let ms_step = dt_s * 1000.0 / steps as f64;
+        println!(
+            "BENCH_MULTI B={b} ({} layers): {agg_tps:.1} agg tok/s ({user_tps:.1} tok/s/user, {ms_step:.2} ms/step)",
+            eng.layers.len()
+        );
+    }
+    let mut quit = 99u32;
+    let _ = comm.broadcast_u32(&mut quit);
+    Ok(())
+}
+
 fn run_serve(cli: &Cli, mut comm: Tp2Comm) -> Result<()> {
     let t_load = Instant::now();
     let world_size = comm.world_size();
@@ -365,8 +514,6 @@ fn run_serve(cli: &Cli, mut comm: Tp2Comm) -> Result<()> {
 
     let tok_path = cli.model.join("tokenizer.json");
     let tok = Tokenizer::from_file(&tok_path).map_err(|e| anyhow::anyhow!("tokenizer load failed: {e}"))?;
-    let eos = eng.cfg.eos_token_id;
-    let think_close_id = tok.token_to_id("</think>").map(|id| id as i32);
 
     let mut api_keys = Vec::new();
     if let Some(ref k) = cli.api_key {
@@ -385,270 +532,9 @@ fn run_serve(cli: &Cli, mut comm: Tp2Comm) -> Result<()> {
     let metrics = Arc::new(RadMetrics::default());
     let vision_enabled = eng.vision.is_some();
     let m_worker = metrics.clone();
-    let (job_tx, mut job_rx) = mpsc::unbounded_channel::<ServeJob>();
+    let (job_tx, job_rx) = mpsc::unbounded_channel::<ServeJob>();
     std::thread::spawn(move || {
-        let mut cached_seq: Vec<i32> = Vec::new();
-        let mut cached_img_sigs: Vec<(usize, usize, u64)> = Vec::new();
-        while let Some(job) = job_rx.blocking_recv() {
-            m_worker.requests_queued.fetch_sub(1, Ordering::Relaxed);
-            if job.tx.is_closed() {
-                continue;
-            }
-            m_worker.requests_active.fetch_add(1, Ordering::Relaxed);
-            let enc = match tok.encode(job.prompt, false) {
-                Ok(e) => e,
-                Err(e) => {
-                    m_worker.requests_active.fetch_sub(1, Ordering::Relaxed);
-                    let _ = job.tx.send(ServeEvent::Error(format!("{e}")));
-                    continue;
-                }
-            };
-            let raw_ids: Vec<i32> = enc.get_ids().iter().map(|&x| x as i32).collect();
-            let mut p_ids: Vec<i32> = Vec::with_capacity(raw_ids.len() + job.images.len() * 1024);
-            let mut vis_spans: Vec<(usize, usize, usize)> = Vec::new();
-            let mut new_img_sigs: Vec<(usize, usize, u64)> = Vec::new();
-            let mut vis_bytes: Vec<u8> = Vec::new();
-            let mut vis_err: Option<String> = None;
-            if !job.images.is_empty() {
-                if let Some(ref vis) = eng.vision {
-                    let mut encoded: Vec<(Vec<u8>, usize, u64)> = Vec::with_capacity(job.images.len());
-                    for img in &job.images {
-                        let h = vision::hash_bytes(img);
-                        match vis.encode_image(img) {
-                            Ok((bytes, span_n)) => encoded.push((bytes, span_n, h)),
-                            Err(e) => {
-                                vis_err = Some(format!("{e}"));
-                                break;
-                            }
-                        }
-                    }
-                    if vis_err.is_none() {
-                        let img_tid = eng.cfg.image_token_id;
-                        let mut img_i = 0usize;
-                        let mut row_off = 0usize;
-                        for &tid in &raw_ids {
-                            if tid == img_tid && img_i < encoded.len() {
-                                let seq_start = p_ids.len();
-                                let (ref bytes, span_n, h) = encoded[img_i];
-                                for _ in 0..span_n {
-                                    p_ids.push(img_tid);
-                                }
-                                vis_spans.push((seq_start, row_off, span_n));
-                                new_img_sigs.push((seq_start, span_n, h));
-                                vis_bytes.extend_from_slice(bytes);
-                                row_off += span_n;
-                                img_i += 1;
-                            } else {
-                                p_ids.push(tid);
-                            }
-                        }
-                    }
-                } else {
-                    vis_err = Some("vision encoder not loaded".to_string());
-                }
-            } else {
-                p_ids = raw_ids;
-            }
-            if let Some(e) = vis_err {
-                m_worker.requests_active.fetch_sub(1, Ordering::Relaxed);
-                let _ = job.tx.send(ServeEvent::Error(e));
-                continue;
-            }
-            let prompt_n = p_ids.len();
-            if prompt_n >= eng.max_ctx {
-                m_worker.requests_active.fetch_sub(1, Ordering::Relaxed);
-                let _ = job.tx.send(ServeEvent::Error(format!(
-                    "prompt length {prompt_n} exceeds max_ctx {}",
-                    eng.max_ctx
-                )));
-                continue;
-            }
-            let mut lcp = 0usize;
-            let max_lcp = cached_seq.len().min(prompt_n.saturating_sub(1));
-            while lcp < max_lcp && cached_seq[lcp] == p_ids[lcp] {
-                lcp += 1;
-            }
-            for &(cs, cl, ch) in &cached_img_sigs {
-                if cs < lcp {
-                    let matched = new_img_sigs.iter().any(|&(ns, nl, nh)| ns == cs && nl == cl && nh == ch);
-                    if !matched {
-                        lcp = lcp.min(cs);
-                    }
-                }
-            }
-            for &(ns, nl, nh) in &new_img_sigs {
-                if ns < lcp {
-                    let matched = cached_img_sigs.iter().any(|&(cs, cl, ch)| cs == ns && cl == nl && ch == nh);
-                    if !matched {
-                        lcp = lcp.min(ns);
-                    } else if lcp < ns + nl {
-                        lcp = lcp.min(ns);
-                    }
-                }
-            }
-            m_worker.prompt_tokens.fetch_add(prompt_n as u64, Ordering::Relaxed);
-            m_worker.prefix_cache_queries.fetch_add(1, Ordering::Relaxed);
-            if lcp > 0 {
-                m_worker.prefix_cache_hits.fetch_add(1, Ordering::Relaxed);
-                m_worker.cached_prompt_tokens.fetch_add(lcp as u64, Ordering::Relaxed);
-            }
-            eng.pos = lcp;
-            let mut pcmd = 3u32;
-            let _ = comm.broadcast_u32(&mut pcmd);
-            let mut pargs = [lcp as u32, 0u32];
-            let _ = comm.broadcast_u32_array(&mut pargs);
-            let need_vis = vis_spans.iter().any(|&(s, _, l)| s + l > lcp);
-            if need_vis {
-                let mut vcmd = 8u32;
-                let _ = comm.broadcast_u32(&mut vcmd);
-                let mut hdr = [vis_spans.len() as u32, 0u32];
-                let _ = comm.broadcast_u32_array(&mut hdr);
-                let mut flat: Vec<i32> = Vec::with_capacity(vis_spans.len() * 3);
-                for &(s, r, l) in &vis_spans {
-                    flat.push(s as i32);
-                    flat.push(r as i32);
-                    flat.push(l as i32);
-                }
-                let _ = comm.broadcast_i32_vec(&mut flat);
-                if comm.world_size() > 1 {
-                    let _ = comm.send_bytes(&vis_bytes);
-                }
-                if let Err(e) = eng.set_vision_spans(vis_spans, &vis_bytes) {
-                    cached_seq.clear();
-                    cached_img_sigs.clear();
-                    m_worker.requests_active.fetch_sub(1, Ordering::Relaxed);
-                    let _ = job.tx.send(ServeEvent::Error(format!("{e}")));
-                    continue;
-                }
-            }
-            let t_pre = Instant::now();
-            let mut next_tok = match eng.prefill_tokens(&p_ids[lcp..], &mut comm) {
-                Ok(t) => t,
-                Err(e) => {
-                    if need_vis {
-                        let mut vcmd = 8u32;
-                        let _ = comm.broadcast_u32(&mut vcmd);
-                        let mut hdr = [0u32, 0u32];
-                        let _ = comm.broadcast_u32_array(&mut hdr);
-                        eng.clear_vision_spans();
-                    }
-                    cached_seq.clear();
-                    cached_img_sigs.clear();
-                    m_worker.requests_active.fetch_sub(1, Ordering::Relaxed);
-                    let _ = job.tx.send(ServeEvent::Error(format!("{e}")));
-                    continue;
-                }
-            };
-            if need_vis {
-                let mut vcmd = 8u32;
-                let _ = comm.broadcast_u32(&mut vcmd);
-                let mut hdr = [0u32, 0u32];
-                let _ = comm.broadcast_u32_array(&mut hdr);
-                eng.clear_vision_spans();
-            }
-            m_worker.ttft_us_sum.fetch_add(t_pre.elapsed().as_micros() as u64, Ordering::Relaxed);
-            m_worker.ttft_count.fetch_add(1, Ordering::Relaxed);
-            m_worker.kv_pos.store(eng.pos as u64, Ordering::Relaxed);
-            let t_dec = Instant::now();
-            let mut history = p_ids;
-            let mut gen_ids: Vec<u32> = Vec::new();
-            let mut dec_stream = tok.decode_stream(true);
-            let mut finish_reason = "length";
-            let mut closed_think = !job.enable_thinking;
-            let mut cycle_start = 0usize;
-            while gen_ids.len() < job.max_tokens && eng.pos + 1 < eng.max_ctx {
-                if next_tok == eos || job.tx.is_closed() {
-                    finish_reason = "stop";
-                    break;
-                }
-                if think_close_id == Some(next_tok) && !closed_think {
-                    closed_think = true;
-                    cycle_start = gen_ids.len() + 1;
-                }
-                gen_ids.push(next_tok as u32);
-                m_worker.generated_tokens.fetch_add(1, Ordering::Relaxed);
-                if let Ok(Some(delta)) = dec_stream.step(next_tok as u32) {
-                    if !delta.is_empty() && job.tx.send(ServeEvent::Token(delta)).is_err() {
-                        finish_reason = "stop";
-                        break;
-                    }
-                }
-                let res = eng.step_speculative(&history, next_tok, &mut comm);
-                history.push(next_tok);
-                m_worker.kv_pos.store(eng.pos as u64, Ordering::Relaxed);
-                match res {
-                    Ok(accepted) => {
-                        let drafted = eng.last_draft_len.saturating_sub(1);
-                        if drafted > 0 {
-                            let acc_draft = accepted.len().saturating_sub(1);
-                            m_worker.spec_drafted.fetch_add(drafted as u64, Ordering::Relaxed);
-                            m_worker.spec_accepted.fetch_add(acc_draft as u64, Ordering::Relaxed);
-                            m_worker.spec_rounds.fetch_add(1, Ordering::Relaxed);
-                        }
-                        let last = *accepted.last().unwrap_or(&eos);
-                        let mut stopped = false;
-                        for &a in &accepted[..accepted.len().saturating_sub(1)] {
-                            if a == eos || gen_ids.len() >= job.max_tokens || job.tx.is_closed() {
-                                finish_reason = "stop";
-                                stopped = true;
-                                break;
-                            }
-                            if think_close_id == Some(a) && !closed_think {
-                                closed_think = true;
-                                cycle_start = gen_ids.len() + 1;
-                            }
-                            gen_ids.push(a as u32);
-                            m_worker.generated_tokens.fetch_add(1, Ordering::Relaxed);
-                            history.push(a);
-                            if let Ok(Some(delta)) = dec_stream.step(a as u32) {
-                                if !delta.is_empty() && job.tx.send(ServeEvent::Token(delta)).is_err() {
-                                    finish_reason = "stop";
-                                    stopped = true;
-                                    break;
-                                }
-                            }
-                        }
-                        if stopped {
-                            finish_reason = "stop";
-                            break;
-                        }
-                        if rad_http::detect_degenerate_cycle(&gen_ids[cycle_start..]) {
-                            if !closed_think {
-                                if let Some(tc_id) = think_close_id {
-                                    closed_think = true;
-                                    cycle_start = gen_ids.len() + 1;
-                                    next_tok = tc_id;
-                                    continue;
-                                }
-                            }
-                            finish_reason = "stop";
-                            break;
-                        }
-                        next_tok = last;
-                    }
-                    Err(e) => {
-                        let _ = job.tx.send(ServeEvent::Error(format!("{e}")));
-                        break;
-                    }
-                }
-            }
-            if gen_ids.len() > 1 {
-                m_worker.decode_us_sum.fetch_add(t_dec.elapsed().as_micros() as u64, Ordering::Relaxed);
-                m_worker.decode_count.fetch_add(1, Ordering::Relaxed);
-                m_worker.req_gen_tokens_sum.fetch_add(gen_ids.len() as u64, Ordering::Relaxed);
-                m_worker.req_gen_tokens_count.fetch_add(1, Ordering::Relaxed);
-            }
-            m_worker.requests_completed.fetch_add(1, Ordering::Relaxed);
-            m_worker.requests_active.fetch_sub(1, Ordering::Relaxed);
-            cached_seq = history;
-            cached_img_sigs = new_img_sigs;
-            let _ = job.tx.send(ServeEvent::Done {
-                prompt_n,
-                cached_n: lcp,
-                pred_n: gen_ids.len(),
-                finish_reason,
-            });
-        }
+        sched::run_scheduler_loop(eng, comm, tok, m_worker, job_rx);
     });
 
     let state = Arc::new(ServerState {
@@ -683,6 +569,9 @@ fn main() -> Result<()> {
     }
     if cli.bench_layer {
         run_bench_layer(&cli, &mut comm)?;
+    }
+    if cli.bench_multi {
+        run_bench_multi(&cli, &mut comm)?;
     }
     if let Some(ref p) = cli.prompt {
         run_prompt(&cli, p, &mut comm)?;

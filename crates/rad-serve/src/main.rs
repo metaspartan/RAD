@@ -7,6 +7,7 @@ mod metrics;
 mod prompt;
 mod scheduler;
 mod std_worker;
+mod train_eval_cmd;
 mod types;
 mod video_cluster;
 
@@ -39,6 +40,7 @@ pub(crate) struct CliOpts {
     pub(crate) dflash2: Option<String>,
     pub(crate) dspark: Option<String>,
     pub(crate) mmproj: Option<String>,
+    pub(crate) lora: Option<String>,
     pub(crate) image_model: Option<String>,
     pub(crate) video_model: Option<String>,
     pub(crate) video_turbo: bool,
@@ -85,6 +87,9 @@ pub(crate) fn print_usage() {
     println!("  rad video <PROMPT> [OPTIONS]   Generate a video with MiniMax H3 / H3 Turbo");
     println!("  rad cluster [serve|run|bench]  Optional HAT-TP/HAT-PP multi-device auto-discovery, live generation & benchmark");
     println!("  rad bench [OPTIONS]            Run built-in decode, prefill, and multi-user benchmarks");
+    println!("  rad distill [OPTIONS]          Distill teacher traces (DeepSeek-1017, Opus, Fable, etc.) to JSONL");
+    println!("  rad train [OPTIONS]            Train a native GPU-accelerated LoRA adapter (.radlora)");
+    println!("  rad eval [OPTIONS]             Evaluate models or Base vs LoRA (HumanEval, Terminal-Bench, SWE, GSM8K)");
     println!("  rad info [OPTIONS]             Print engine configuration and detected files");
     println!();
     println!("OPTIONS:");
@@ -93,6 +98,7 @@ pub(crate) fn print_usage() {
     println!("      --dflash2 <PATH>           DFlash 2 safetensors dir/file (auto-detected, preferred over DSpark)");
     println!("  -d, --dspark <PATH>            DSpark draft GGUF (auto-detected if next to model)");
     println!("      --mmproj <PATH>            Vision mmproj GGUF (auto-detected, enabled by default)");
+    println!("      --lora <PATH>              Optional .radlora adapter to hot-load onto the LLM");
     println!("      --image-model <PATH>       FLUX.3 Klein DiT path (GGUF or diffusers dir) [env: RAD_IMAGE_MODEL]");
     println!("      --video-model <PATH>       MiniMax H3 / H3 Turbo DiT path (GGUF or diffusers dir) [env: RAD_VIDEO_MODEL]");
     println!("      --turbo / --no-turbo       Enable/disable MiniMax H3 Turbo 4/6/8-step mode [default: turbo]");
@@ -166,6 +172,7 @@ pub(crate) fn parse_cli() -> anyhow::Result<CliOpts> {
     let mut dflash2 = std::env::var("RAD_DFLASH2").ok();
     let mut dspark = std::env::var("RAD_DSPARK").ok();
     let mut mmproj = std::env::var("RAD_MMPROJ").ok();
+    let mut lora = std::env::var("RAD_LORA").ok();
     let mut image_model = std::env::var("RAD_IMAGE_MODEL").ok();
     let mut video_model = std::env::var("RAD_VIDEO_MODEL").ok();
     let mut video_turbo = true;
@@ -230,6 +237,10 @@ pub(crate) fn parse_cli() -> anyhow::Result<CliOpts> {
             "--mmproj" => {
                 idx += 1;
                 mmproj = Some(args.get(idx).cloned().ok_or_else(|| anyhow::anyhow!("missing --mmproj value"))?);
+            }
+            "--lora" => {
+                idx += 1;
+                lora = Some(args.get(idx).cloned().ok_or_else(|| anyhow::anyhow!("missing --lora value"))?);
             }
             "--image-model" => {
                 idx += 1;
@@ -400,6 +411,7 @@ pub(crate) fn parse_cli() -> anyhow::Result<CliOpts> {
         dflash2,
         dspark,
         mmproj,
+        lora,
         image_model,
         video_model,
         video_turbo,
@@ -527,6 +539,15 @@ fn detect_arch(path: &str) -> ArchKind {
 
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
+    let raw_args: Vec<String> = std::env::args().skip(1).collect();
+    if let Some(first) = raw_args.first().map(|s| s.as_str()) {
+        match first {
+            "distill" => return train_eval_cmd::run_distill_cmd(&raw_args[1..]),
+            "train" => return train_eval_cmd::run_train_cmd(&raw_args[1..]),
+            "eval" => return train_eval_cmd::run_eval_cmd(&raw_args[1..]),
+            _ => {}
+        }
+    }
     let opts = parse_cli()?;
     let tok_path = opts.tokenizer.clone().unwrap_or_else(|| "./models/tokenizer.json".into());
 
@@ -662,6 +683,10 @@ async fn main() -> anyhow::Result<()> {
 
         let image_tok_id = tokenizer.token_to_id("<|content_image|>").map(|id| id as i32);
         let mut engine = InklingEngine::load(Path::new(&opts.model), opts.ctx)?;
+        if let Some(ref lp) = opts.lora {
+            let meta = engine.load_lora_file(Path::new(lp))?;
+            eprintln!("rad loaded LoRA {} (rank={}, alpha={})", lp, meta.rank, meta.alpha);
+        }
         engine.capture_decode_graph()?;
         let mut drafter = load_drafter(&opts, &mut engine, 1)?;
         let mut vision = if opts.image.is_some() {
@@ -821,6 +846,10 @@ async fn main() -> anyhow::Result<()> {
             let sched_metrics = metrics.clone();
             if arch_kind == ArchKind::Inkling2 {
                 let mut engine = InklingEngine::load_multi(Path::new(&opts.model), opts.ctx, opts.max_seqs)?;
+                if let Some(ref lp) = opts.lora {
+                    let meta = engine.load_lora_file(Path::new(lp))?;
+                    eprintln!("rad loaded LoRA {} (rank={}, alpha={})", lp, meta.rank, meta.alpha);
+                }
                 engine.capture_decode_graph()?;
                 let drafter = load_drafter(&opts, &mut engine, opts.max_seqs.min(16))?;
                 let vision = load_vision(&opts)?;

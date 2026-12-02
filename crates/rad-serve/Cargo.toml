@@ -13,6 +13,8 @@ rad-core = { path = "../rad-core" }
 rad-image = { path = "../rad-image" }
 rad-video = { path = "../rad-video" }
 rad-cluster = { path = "../rad-cluster" }
+rad-train = { path = "../rad-train" }
+rad-eval = { path = "../rad-eval" }
 rad-hip = { path = "../rad-hip" }
 rad-http = { path = "../rad-http" }
 base64 = "0.22"

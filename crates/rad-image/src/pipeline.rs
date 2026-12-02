@@ -289,6 +289,7 @@ impl Flux3Pipeline {
         };
 
         let sched = FlowMatchEulerScheduler::new(self.dit.cfg.shift, steps);
+        self.dit.reset_txt_cache();
         let t_den = Instant::now();
         for i in 0..steps {
             let (t, t_next, dt) = sched.step_info(i);

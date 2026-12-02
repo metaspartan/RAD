@@ -94,21 +94,27 @@ pub struct Dsv41Engine {
     pub d_logits: CudaBuf,
     pub d_tok_ids: CudaPinnedBuf,
     pub d_start_pos: CudaPinnedBuf,
+    pub d_multi_bases: CudaPinnedBuf,
+    pub d_multi_pos: CudaPinnedBuf,
     pub d_arg_vals: CudaBuf,
     pub d_arg_ids: CudaBuf,
     pub d_best_val: CudaPinnedBuf,
     pub d_best_id: CudaPinnedBuf,
     pub h_ar_buf: Vec<u16>,
     pub attn_graphs: HashMap<(usize, usize, u8), CudaCapturedGraph>,
+    pub attn_multi_graphs: HashMap<(usize, usize, usize), CudaCapturedGraph>,
     pub ffn_graphs: HashMap<(usize, usize), CudaCapturedGraph>,
     pub mtp_attn_graphs: HashMap<(usize, u8), CudaCapturedGraph>,
     pub mtp_ffn_graphs: HashMap<usize, CudaCapturedGraph>,
     pub head_mtp_graphs: HashMap<usize, CudaCapturedGraph>,
+    pub head_multi_graphs: HashMap<usize, CudaCapturedGraph>,
     pub mtp_head_graph: Option<CudaCapturedGraph>,
     pub last_draft_len: usize,
     pub last_acc: usize,
     pub dspark_blocks: usize,
     pub pos: usize,
+    pub kv_slot_base: usize,
+    pub kv_slot_ctx: usize,
     pub wht_scale: f32,
 }
 
@@ -321,21 +327,27 @@ impl Dsv41Engine {
             d_logits: CudaBuf::new(max_head_m * vocab_local * 2).map_err(CudaFail)?,
             d_tok_ids: CudaPinnedBuf::new(MAX_BATCH * 4).map_err(CudaFail)?,
             d_start_pos: CudaPinnedBuf::new(16).map_err(CudaFail)?,
+            d_multi_bases: CudaPinnedBuf::new(MAX_DECODE_BATCH * 4).map_err(CudaFail)?,
+            d_multi_pos: CudaPinnedBuf::new(MAX_DECODE_BATCH * 4).map_err(CudaFail)?,
             d_arg_vals: CudaBuf::new(max_head_m * 256 * 4).map_err(CudaFail)?,
             d_arg_ids: CudaBuf::new(max_head_m * 256 * 4).map_err(CudaFail)?,
             d_best_val: CudaPinnedBuf::new(max_head_m * 4).map_err(CudaFail)?,
             d_best_id: CudaPinnedBuf::new(max_head_m * 4).map_err(CudaFail)?,
             h_ar_buf: vec![0u16; MAX_BATCH * d],
             attn_graphs: HashMap::new(),
+            attn_multi_graphs: HashMap::new(),
             ffn_graphs: HashMap::new(),
             mtp_attn_graphs: HashMap::new(),
             mtp_ffn_graphs: HashMap::new(),
             head_mtp_graphs: HashMap::new(),
+            head_multi_graphs: HashMap::new(),
             mtp_head_graph: None,
             last_draft_len: 1,
             last_acc: 0,
             dspark_blocks: 1,
             pos: 0,
+            kv_slot_base: 0,
+            kv_slot_ctx: max_ctx,
             wht_scale: 1.0f32 / 128.0f32.sqrt(),
         })
     }
@@ -372,11 +384,11 @@ impl Dsv41Engine {
         );
     }
 
-    unsafe fn exl3_proj(&self, x: *const c_void, w: &Exl3Linear, y: *mut c_void, m: i32, add_to_y: i32, stream: CudaStream) {
+    pub(crate) unsafe fn exl3_proj(&self, x: *const c_void, w: &Exl3Linear, y: *mut c_void, m: i32, add_to_y: i32, stream: CudaStream) {
         self.exl3_proj_impl(x, w, self.d_xrot.ptr, self.d_z_scratch.ptr, y, m, false, add_to_y, 33_554_432, stream);
     }
 
-    unsafe fn exl3_proj_prerot(&self, x_rot: *const c_void, w: &Exl3Linear, y: *mut c_void, m: i32, add_to_y: i32, stream: CudaStream) {
+    pub(crate) unsafe fn exl3_proj_prerot(&self, x_rot: *const c_void, w: &Exl3Linear, y: *mut c_void, m: i32, add_to_y: i32, stream: CudaStream) {
         self.exl3_proj_impl(x_rot, w, self.d_xrot.ptr, self.d_z_scratch.ptr, y, m, true, add_to_y, 33_554_432, stream);
     }
 
@@ -410,7 +422,7 @@ impl Dsv41Engine {
         );
     }
 
-    unsafe fn exl3_proj_aux(&self, x: *const c_void, w: &Exl3Linear, y: *mut c_void, m: i32, add_to_y: i32, stream: CudaStream) {
+    pub(crate) unsafe fn exl3_proj_aux(&self, x: *const c_void, w: &Exl3Linear, y: *mut c_void, m: i32, add_to_y: i32, stream: CudaStream) {
         self.exl3_proj_impl(x, w, self.d_xrot_aux.ptr, self.d_z_aux.ptr, y, m, false, add_to_y, 20_971_520, stream);
     }
 
@@ -491,9 +503,10 @@ impl Dsv41Engine {
                 aux,
             );
             self.exl3_proj_aux(self.d_normed.ptr, &lw.wkv, self.d_kv.ptr, mi, 0, aux);
+            let k_ptr = (self.kv_caches[l].k_cache.ptr as *mut u8).add(self.kv_slot_base * tc.head_dim * 2) as *mut c_void;
             cuda_ops::rad_cuda_kv_norm_rope_scatter_f16(
-                self.d_kv.ptr, lw.kv_norm.ptr, self.kv_caches[l].k_cache.ptr,
-                mi, start_pos, d_sp, self.max_ctx as i32, tc.head_dim as i32, tc.qk_rope_head_dim as i32,
+                self.d_kv.ptr, lw.kv_norm.ptr, k_ptr,
+                mi, start_pos, d_sp, self.kv_slot_ctx as i32, tc.head_dim as i32, tc.qk_rope_head_dim as i32,
                 r_theta, r_orig, tc.rms_norm_eps, aux,
             );
             self.exl3_proj(self.d_normed.ptr, &lw.wq_a, self.d_q_lora.ptr, mi, 0, stream);
@@ -533,9 +546,10 @@ impl Dsv41Engine {
             );
             self.aux_stream.fork(stream);
             self.exl3_proj_aux(self.d_normed.ptr, &lw.wkv, self.d_kv.ptr, mi, 0, aux);
+            let k_ptr = (self.kv_caches[l].k_cache.ptr as *mut u8).add(self.kv_slot_base * tc.head_dim * 2) as *mut c_void;
             cuda_ops::rad_cuda_kv_norm_rope_scatter_f16(
-                self.d_kv.ptr, lw.kv_norm.ptr, self.kv_caches[l].k_cache.ptr,
-                mi, start_pos, d_sp, self.max_ctx as i32, tc.head_dim as i32, tc.qk_rope_head_dim as i32,
+                self.d_kv.ptr, lw.kv_norm.ptr, k_ptr,
+                mi, start_pos, d_sp, self.kv_slot_ctx as i32, tc.head_dim as i32, tc.qk_rope_head_dim as i32,
                 r_theta, r_orig, tc.rms_norm_eps, aux,
             );
             self.exl3_proj(self.d_normed.ptr, &lw.wq_a, self.d_q_lora.ptr, mi, 0, stream);
@@ -545,7 +559,7 @@ impl Dsv41Engine {
         }
     }
 
-    unsafe fn enqueue_wo_proj(&self, l: usize, m: usize, branch_dst: *mut c_void, stream: CudaStream) {
+    pub(crate) unsafe fn enqueue_wo_proj(&self, l: usize, m: usize, branch_dst: *mut c_void, stream: CudaStream) {
         let tc = &self.cfg.text_config;
         let mi = m as i32;
         let groups_local = (tc.o_groups / self.world) as i32;
@@ -647,18 +661,23 @@ impl Dsv41Engine {
         );
         if let Some(cs_idx) = self.comp_slots.iter().position(|s| s.layer_id == l) {
             let ratio = self.comp_slots[cs_idx].weights.ratio;
+            let raw_off = self.kv_slot_base * tc.head_dim * 2;
+            let cmp_off = (self.kv_slot_base / ratio) * tc.head_dim * 2;
+            let cmp_dst = (self.comp_slots[cs_idx].comp_kv.ptr as *mut u8).add(cmp_off) as *mut c_void;
             self.exl3_proj(self.d_normed.ptr, &self.comp_slots[cs_idx].weights.wkv, self.d_kv.ptr, mi, 0, stream);
             if ratio == 1 {
                 cuda_ops::rad_cuda_kv_norm_rope_scatter_f16(
-                    self.d_kv.ptr, self.comp_slots[cs_idx].weights.norm.ptr, self.comp_slots[cs_idx].comp_kv.ptr,
-                    mi, start_pos, d_sp, self.max_ctx as i32, tc.head_dim as i32, tc.qk_rope_head_dim as i32,
+                    self.d_kv.ptr, self.comp_slots[cs_idx].weights.norm.ptr, cmp_dst,
+                    mi, start_pos, d_sp, self.kv_slot_ctx as i32, tc.head_dim as i32, tc.qk_rope_head_dim as i32,
                     r_theta, r_orig, tc.rms_norm_eps, stream,
                 );
             } else {
-                cuda_ops::rad_cuda_kv_scatter_f16(self.d_kv.ptr, self.d_kv.ptr, self.comp_slots[cs_idx].raw_kv.ptr, self.comp_slots[cs_idx].raw_kv.ptr, mi, start_pos, d_sp, self.max_ctx as i32, tc.head_dim as i32, stream);
+                let raw_dst = (self.comp_slots[cs_idx].raw_kv.ptr as *mut u8).add(raw_off) as *mut c_void;
+                cuda_ops::rad_cuda_kv_scatter_f16(self.d_kv.ptr, self.d_kv.ptr, raw_dst, raw_dst, mi, start_pos, d_sp, self.kv_slot_ctx as i32, tc.head_dim as i32, stream);
                 if let (Some(ref wg), Some(ref rg)) = (&self.comp_slots[cs_idx].weights.wgate, &self.comp_slots[cs_idx].raw_gate) {
+                    let rg_dst = (rg.ptr as *mut u8).add(raw_off) as *mut c_void;
                     self.exl3_proj(self.d_normed.ptr, wg, self.d_kv.ptr, mi, 0, stream);
-                    cuda_ops::rad_cuda_kv_scatter_f16(self.d_kv.ptr, self.d_kv.ptr, rg.ptr, rg.ptr, mi, start_pos, d_sp, self.max_ctx as i32, tc.head_dim as i32, stream);
+                    cuda_ops::rad_cuda_kv_scatter_f16(self.d_kv.ptr, self.d_kv.ptr, rg_dst, rg_dst, mi, start_pos, d_sp, self.kv_slot_ctx as i32, tc.head_dim as i32, stream);
                     let (c_start, n_pairs) = if !d_sp.is_null() {
                         (0, (mi + 1) / 2 + 1)
                     } else {
@@ -668,10 +687,10 @@ impl Dsv41Engine {
                     };
                     if n_pairs > 0 {
                         cuda_ops::rad_cuda_csa2_compress_pair_f16(
-                            self.comp_slots[cs_idx].raw_kv.ptr,
-                            rg.ptr,
+                            raw_dst,
+                            rg_dst,
                             self.comp_slots[cs_idx].weights.norm.ptr,
-                            self.comp_slots[cs_idx].comp_kv.ptr,
+                            cmp_dst,
                             c_start,
                             n_pairs,
                             d_sp,
@@ -692,14 +711,15 @@ impl Dsv41Engine {
         let (comp_ptr, comp_ratio, comp_cap) = if is_comp {
             if let Some(cs) = self.comp_slots.iter().rfind(|s| s.layer_id <= l) {
                 let r = cs.weights.ratio as i32;
-                (cs.comp_kv.ptr as *const c_void, r, (self.max_ctx / cs.weights.ratio).max(1) as i32)
+                let cp = (cs.comp_kv.ptr as *const u8).add((self.kv_slot_base / cs.weights.ratio) * tc.head_dim * 2) as *const c_void;
+                (cp, r, (self.kv_slot_ctx / cs.weights.ratio).max(1) as i32)
             } else {
                 (std::ptr::null(), 0, 1)
             }
         } else {
             (std::ptr::null(), 0, 1)
         };
-        if is_comp && !comp_ptr.is_null() {
+        if is_comp && !comp_ptr.is_null() && self.kv_slot_base == 0 && self.kv_slot_ctx == self.max_ctx {
             if let Some(is_idx) = self.idx_slots.iter().position(|s| s.layer_id == l) {
                 let islot = &self.idx_slots[is_idx];
                 if let (Some(ref wk), Some(ref k_norm), Some(ref kc)) = (&islot.weights.wk, &islot.weights.k_norm, &islot.k_cache) {
@@ -820,10 +840,11 @@ impl Dsv41Engine {
                 stream,
             );
         } else {
+            let k_ptr = (self.kv_caches[l].k_cache.ptr as *const u8).add(self.kv_slot_base * tc.head_dim * 2) as *const c_void;
             cuda_ops::rad_cuda_mqa_attn_sink_causal_f16(
                 self.d_q.ptr,
-                self.kv_caches[l].k_cache.ptr,
-                self.kv_caches[l].k_cache.ptr,
+                k_ptr,
+                k_ptr,
                 comp_ptr,
                 sink_ptr,
                 self.d_attn_out.ptr,
@@ -832,7 +853,7 @@ impl Dsv41Engine {
                 n_heads_local as i32,
                 start_pos,
                 d_sp,
-                self.max_ctx as i32,
+                self.kv_slot_ctx as i32,
                 sw,
                 comp_ratio,
                 tc.head_dim as i32,
@@ -858,7 +879,7 @@ impl Dsv41Engine {
         self.enqueue_wo_proj(l, m, branch_dst, stream);
     }
 
-    unsafe fn enqueue_ffn_half(
+    pub(crate) unsafe fn enqueue_ffn_half(
         &self,
         l: usize,
         mi: i32,
@@ -1007,7 +1028,7 @@ impl Dsv41Engine {
         );
     }
 
-    fn exchange_branch(&mut self, m: usize, comm: &mut Tp2Comm) -> Result<(*const c_void, *const c_void)> {
+    pub(crate) fn exchange_branch(&mut self, m: usize, comm: &mut Tp2Comm) -> Result<(*const c_void, *const c_void)> {
         if self.world <= 1 {
             return Ok((self.d_branch_out.ptr, std::ptr::null()));
         }
@@ -1066,7 +1087,8 @@ impl Dsv41Engine {
         }
         let rdma_ptrs = comm.rdma_ptrs();
         let branch_dst = rdma_ptrs.map(|(s, _)| s).unwrap_or(self.d_branch_out.ptr);
-        let use_graph = (m == 1 || m == 2 || m == 6 || m == 11 || m == 16 || m == 32 || m == 64 || m == 128 || m == 256) && rdma_ptrs.is_some();
+        let is_full_slot = self.kv_slot_base == 0 && self.kv_slot_ctx == self.max_ctx;
+        let use_graph = is_full_slot && (m == 1 || m == 2 || m == 6 || m == 11 || m == 16 || m == 32 || m == 64 || m == 128 || m == 256) && rdma_ptrs.is_some();
         let d_sp_ptr = self.d_start_pos.ptr as *const i32;
         static PROF_STEP: OnceLock<bool> = OnceLock::new();
         let do_prof = *PROF_STEP.get_or_init(|| std::env::var("RAD_PROF_STEP").map(|v| v == "1").unwrap_or(false)) && self.rank == 0 && (m == 6 || m == 11 || m >= 1024);
@@ -1119,7 +1141,7 @@ impl Dsv41Engine {
             } else {
                 0
             };
-            let use_dsa = !self.idx_slots.is_empty() && is_comp && n_comp_end > tc.index_topk as i32;
+            let use_dsa = is_full_slot && !self.idx_slots.is_empty() && is_comp && n_comp_end > tc.index_topk as i32;
             let is_idx_src = use_dsa && self.idx_slots.iter().any(|s| s.layer_id == l);
             let n_comp_grid = if use_graph && is_idx_src {
                 ((n_comp_end + 4095) / 4096) * 4096
@@ -1257,7 +1279,7 @@ impl Dsv41Engine {
                 (t_attn_us + t_ar1_us + t_ffn_us + t_ar2_us) * 1e-3
             );
         }
-        if update_mtp {
+        if update_mtp && self.kv_slot_base == 0 {
             if let Some(mtp) = self.mtp.take() {
                 unsafe {
                     self.exl3_proj(mtp.d_taps_f16.ptr, &mtp.main_proj, mtp.d_main_proj.ptr, mi, 0, stream);
@@ -1324,8 +1346,10 @@ impl Dsv41Engine {
         let tc = &self.cfg.text_config;
         let d = tc.hidden_size;
         let stream: CudaStream = std::ptr::null_mut();
-        let has_mtp = self.mtp.is_some();
-        let use_head_graph = (m == 1 || m == 2 || m == 6 || m == 11 || m == 16 || m == 32 || m == 64 || m == 128 || m == 256)
+        let has_mtp = self.mtp.is_some() && self.kv_slot_base == 0;
+        let use_head_graph = self.kv_slot_base == 0
+            && self.kv_slot_ctx == self.max_ctx
+            && (m == 1 || m == 2 || m == 6 || m == 11 || m == 16 || m == 32 || m == 64 || m == 128 || m == 256)
             && self.engram_layers.is_empty()
             && comm.rdma_ptrs().is_some();
         if use_head_graph {
@@ -1405,7 +1429,7 @@ impl Dsv41Engine {
         let d = tc.hidden_size;
         let stream: CudaStream = std::ptr::null_mut();
         let last = m - 1;
-        let has_mtp = self.mtp.is_some();
+        let has_mtp = self.mtp.is_some() && self.kv_slot_base == 0;
         unsafe {
             if has_mtp {
                 self.aux_stream.fork(stream);

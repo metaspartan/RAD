@@ -247,6 +247,13 @@ int rad_rdma_exchange_mapped(void* handle, int n_bytes) {
     memset(&rwr, 0, sizeof(rwr));
     rwr.wr_id = wc.wr_id;
     ibv_post_recv(r->qp, &rwr, &bad_rwr);
+    if (r->pending_send) {
+        struct ibv_wc swc;
+        while (ibv_poll_cq(r->scq, 1, &swc) == 0) {}
+        r->pending_send = 0;
+        if (swc.status != IBV_WC_SUCCESS) return -3;
+    }
+    __sync_synchronize();
     return 0;
 }
 

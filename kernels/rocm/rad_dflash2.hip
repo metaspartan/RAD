@@ -446,8 +446,8 @@ extern "C" int rad_dflash2_conv(hipStream_t s, const float* hidden, const float*
     return 0;
 }
 
-__device__ float g_df2_topk_v[64 * 16 * 16];
-__device__ int g_df2_topk_i[64 * 16 * 16];
+__device__ float g_df2_topk_v[256 * 16 * 16];
+__device__ int g_df2_topk_i[256 * 16 * 16];
 
 extern "C" __global__ void dflash2_topk16_part_k(const float* __restrict__ logits,
                                                  int* __restrict__ part_ids,
@@ -690,7 +690,7 @@ extern "C" __global__ void dflash2_rmsnorm_q8_k(const float* __restrict__ x,
 }
 
 extern "C" int rad_dflash2_topk16(hipStream_t s, const float* logits, int* cand_ids, float* cand_vals, int vocab_padded, int vocab_unpadded, int n_rows) {
-    if (n_rows <= 64) {
+    if (n_rows <= 256) {
         int n_chunks = 16;
         int* pids = nullptr;
         float* pvals = nullptr;

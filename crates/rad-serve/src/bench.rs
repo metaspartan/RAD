@@ -258,9 +258,8 @@ pub(crate) fn run_bench(opts: &CliOpts, tok_path: &str) -> anyhow::Result<()> {
                 let mut tot = 0usize;
                 let t1 = Instant::now();
                 while tot < b * 80 {
-                    let drafts = d.draft_multi(&seq_ids, &cur, &engine, mk)?;
                     let pos0: Vec<i32> = (0..b).map(|u| engine.seq_pos[u]).collect();
-                    let preds = engine.verify_multi(&seq_ids, &drafts)?;
+                    let (drafts, preds) = d.draft_and_verify_multi(&seq_ids, &cur, &mut engine, mk)?;
                     let mut emits = vec![0usize; b];
                     for u in 0..b {
                         let mut n_acc = 1usize;
@@ -271,10 +270,14 @@ pub(crate) fn run_bench(opts: &CliOpts, tok_path: &str) -> anyhow::Result<()> {
                         cur[u] = preds[u][n_acc - 1];
                         tot += n_acc;
                     }
-                    engine.rewind_verify_multi(&seq_ids, &emits, mk)?;
+                    if let Some(ds) = d.stream_opt() {
+                        engine.rewind_verify_multi_on(&seq_ids, &emits, mk, ds, cfg!(not(target_os = "macos")))?;
+                    } else {
+                        engine.rewind_verify_multi(&seq_ids, &emits, mk)?;
+                    }
                     d.inject_multi_async(&seq_ids, &engine, mk, &pos0, &emits)?;
-                    d.sync();
                 }
+                d.sync();
                 let agg = tot as f64 / t1.elapsed().as_secs_f64();
                 let per_u = agg / b as f64;
                 println!("| Multi-User B={b} ({spec_mode} K={mk}) | {:.1} agg tok/s | {:.1} tok/s/user (ITL {:.1}ms) |", agg, per_u, 1000.0 / per_u);

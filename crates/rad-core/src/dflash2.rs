@@ -606,6 +606,33 @@ impl DFlash2Drafter {
         Ok(())
     }
 
+    pub fn inject_target_feats_multi_spans_async(
+        &mut self,
+        bsc_feats: *const f32,
+        max_batch: usize,
+        spans: &[(usize, usize, i32, usize)],
+    ) -> Result<()> {
+        let mut tok_idx: Vec<i32> = Vec::with_capacity(spans.iter().map(|s| s.3).sum());
+        let mut dst_seq: Vec<i32> = Vec::with_capacity(tok_idx.capacity());
+        let mut dst_pos: Vec<i32> = Vec::with_capacity(tok_idx.capacity());
+        for &(su_usize, src_start, p0, cnt) in spans {
+            if su_usize >= self.max_seqs || cnt == 0 {
+                continue;
+            }
+            let su = su_usize as i32;
+            for j in 0..cnt {
+                tok_idx.push((src_start + j) as i32);
+                dst_seq.push(su);
+                dst_pos.push(p0 + j as i32);
+            }
+            self.seq_ctx_len[su_usize] = p0 + cnt as i32;
+            if su_usize == 0 {
+                self.ctx_len = p0 + cnt as i32;
+            }
+        }
+        self.enqueue_inject_multi_lists(bsc_feats, max_batch, &tok_idx, &dst_seq, &dst_pos)
+    }
+
     pub fn inject_target_feats_multi_async(
         &mut self,
         seq_ids: &[i32],
@@ -633,6 +660,17 @@ impl DFlash2Drafter {
                 self.ctx_len = p0 + em as i32;
             }
         }
+        self.enqueue_inject_multi_lists(bsc_feats, max_batch, &tok_idx, &dst_seq, &dst_pos)
+    }
+
+    fn enqueue_inject_multi_lists(
+        &mut self,
+        bsc_feats: *const f32,
+        max_batch: usize,
+        tok_idx: &[i32],
+        dst_seq: &[i32],
+        dst_pos: &[i32],
+    ) -> Result<()> {
         let n_tot = tok_idx.len();
         if n_tot == 0 {
             return Ok(());
@@ -843,27 +881,60 @@ impl DFlash2Drafter {
                     self.dh as i32,
                     self.freq_base,
                 );
-                ops::rad_dspark_attn_multi(
-                    s,
-                    self.q.ptr as *const f32,
-                    self.k.ptr as *const f32,
-                    self.v.ptr as *const f32,
-                    l.k_cache.ptr as *const u16,
-                    l.v_cache.ptr as *const u16,
-                    self.d_seq_ids.ptr as *const i32,
-                    self.d_ctx_len.ptr as *const i32,
-                    self.attn_out.ptr as *mut f32,
-                    nu,
-                    ki,
-                    self.n_head as i32,
-                    self.n_head_kv as i32,
-                    self.dh as i32,
-                    self.swa_window as i32,
-                    1,
-                    l.max_ctx as i32,
-                );
-                if l.wo.ty == WeightType::Q4_0 || (nax_bf16 && k_len == 8) {
-                    ops::rad_quantize_q8_1(s, self.attn_out.ptr as *const f32, self.xq.ptr, q_dim, tot_b);
+                #[cfg(target_os = "macos")]
+                let used_multi_q8 = if (l.wo.ty == WeightType::Q4_0 || (nax_bf16 && k_len == 8))
+                    && self.dh == 128
+                    && k_len <= 8
+                    && self.n_head == 4 * self.n_head_kv
+                {
+                    ops::rad_dspark_attn_multi_q8(
+                        s,
+                        self.q.ptr as *const f32,
+                        self.k.ptr as *const f32,
+                        self.v.ptr as *const f32,
+                        l.k_cache.ptr as *const u16,
+                        l.v_cache.ptr as *const u16,
+                        self.d_seq_ids.ptr as *const i32,
+                        self.d_ctx_len.ptr as *const i32,
+                        self.xq.ptr,
+                        nu,
+                        ki,
+                        self.n_head as i32,
+                        self.n_head_kv as i32,
+                        self.dh as i32,
+                        self.swa_window as i32,
+                        1,
+                        l.max_ctx as i32,
+                    );
+                    true
+                } else {
+                    false
+                };
+                #[cfg(not(target_os = "macos"))]
+                let used_multi_q8 = false;
+                if !used_multi_q8 {
+                    ops::rad_dspark_attn_multi(
+                        s,
+                        self.q.ptr as *const f32,
+                        self.k.ptr as *const f32,
+                        self.v.ptr as *const f32,
+                        l.k_cache.ptr as *const u16,
+                        l.v_cache.ptr as *const u16,
+                        self.d_seq_ids.ptr as *const i32,
+                        self.d_ctx_len.ptr as *const i32,
+                        self.attn_out.ptr as *mut f32,
+                        nu,
+                        ki,
+                        self.n_head as i32,
+                        self.n_head_kv as i32,
+                        self.dh as i32,
+                        self.swa_window as i32,
+                        1,
+                        l.max_ctx as i32,
+                    );
+                    if l.wo.ty == WeightType::Q4_0 || (nax_bf16 && k_len == 8) {
+                        ops::rad_quantize_q8_1(s, self.attn_out.ptr as *const f32, self.xq.ptr, q_dim, tot_b);
+                    }
                 }
             }
 
@@ -1218,7 +1289,14 @@ impl DFlash2Drafter {
         Ok(out_b.chunks_exact(4).map(|c| i32::from_le_bytes(c.try_into().unwrap())).collect())
     }
 
-    pub fn draft_multi(&mut self, seq_ids: &[i32], anchor_toks: &[i32], target: &InklingEngine, k_len: usize) -> Result<Vec<Vec<i32>>> {
+    pub fn draft_multi_enqueue_on(
+        &mut self,
+        seq_ids: &[i32],
+        anchor_toks: &[i32],
+        target: &InklingEngine,
+        k_len: usize,
+        stream: HipStream,
+    ) -> Result<(*const core::ffi::c_void, usize)> {
         let n_users = seq_ids.len();
         assert_eq!(n_users, anchor_toks.len());
         let k_len = k_len.min(self.block_size);
@@ -1233,15 +1311,23 @@ impl DFlash2Drafter {
             self.multi_draft_graphs.insert(key, g);
         }
         let g = self.multi_draft_graphs.get(&key).unwrap();
-        self.d_seq_ids.copy_from(seq_bytes, Some(g.stream)).map_err(he)?;
-        self.d_anchors.copy_from(anc_bytes, Some(g.stream)).map_err(he)?;
-        self.d_pos.copy_from(ctx_bytes, Some(g.stream)).map_err(he)?;
-        self.d_ctx_len.copy_from(ctx_bytes, Some(g.stream)).map_err(he)?;
-        g.launch().map_err(he)?;
-        g.sync().map_err(he)?;
+        self.d_seq_ids.copy_from(seq_bytes, Some(stream)).map_err(he)?;
+        self.d_anchors.copy_from(anc_bytes, Some(stream)).map_err(he)?;
+        self.d_pos.copy_from(ctx_bytes, Some(stream)).map_err(he)?;
+        self.d_ctx_len.copy_from(ctx_bytes, Some(stream)).map_err(he)?;
+        g.launch_on(stream).map_err(he)?;
+        Ok((self.d_draft_toks.ptr as *const core::ffi::c_void, k_len))
+    }
+
+    pub fn draft_multi(&mut self, seq_ids: &[i32], anchor_toks: &[i32], target: &InklingEngine, k_len: usize) -> Result<Vec<Vec<i32>>> {
+        let n_users = seq_ids.len();
+        let stream = self.stream;
+        let (d_ptr, k_len) = self.draft_multi_enqueue_on(seq_ids, anchor_toks, target, k_len, stream)?;
         let mut out_b = vec![0u8; n_users * k_len * 4];
         let rc = unsafe {
-            rad_hip::hipMemcpy(out_b.as_mut_ptr() as *mut core::ffi::c_void, self.d_draft_toks.ptr, n_users * k_len * 4, rad_hip::HIP_MEMCPY_DEVICE_TO_HOST)
+            let r = rad_hip::hipMemcpyAsync(out_b.as_mut_ptr() as *mut core::ffi::c_void, d_ptr, n_users * k_len * 4, rad_hip::HIP_MEMCPY_DEVICE_TO_HOST, stream);
+            rad_hip::hipStreamSynchronize(stream);
+            r
         };
         if rc != rad_hip::HIP_SUCCESS {
             return Err(he(rc));

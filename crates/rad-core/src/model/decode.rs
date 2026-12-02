@@ -559,6 +559,9 @@ impl InklingEngine {
                 self.output.gemv(s, cur, self.sc.logits.ptr as *mut f32);
             }
         }
+        if let Some(ref lora) = self.lora {
+            lora.apply_logits(s, cur, self.sc.logits.ptr as *mut f32, 1);
+        }
         ops::rad_softcap_argmax(
             s,
             self.sc.logits.ptr as *mut f32,
@@ -1140,6 +1143,9 @@ impl InklingEngine {
                 WeightType::Q4_0 => ops::rad_gemm_q4_0_sudot4(s, self.output.buf.ptr as *const u8, self.bsc.xq.ptr, self.bsc.logits.ptr as *mut f32, self.cfg.vocab_padded as i32, e, bi),
                 _ => ops::rad_gemm_q8_0_sudot4(s, self.output.buf.ptr as *const u8, self.bsc.xq.ptr, self.bsc.logits.ptr as *mut f32, self.cfg.vocab_padded as i32, e, bi),
             };
+            if let Some(ref lora) = self.lora {
+                lora.apply_logits(s, self.bsc.mixed.ptr as *const f32, self.bsc.logits.ptr as *mut f32, b);
+            }
             ops::rad_softcap_argmax_batch(s, self.bsc.logits.ptr as *mut f32, self.cfg.final_softcap, self.cfg.vocab_padded as i32, self.cfg.vocab_unpadded as i32, self.bsc.d_out_toks.ptr as *mut i32, bi);
         } else {
             let last_x = (self.bsc.mixed.ptr as *const f32).add((b - 1) * self.cfg.n_embd);
@@ -1148,6 +1154,9 @@ impl InklingEngine {
                 WeightType::Q4_0 => ops::rad_gemm_q4_0_sudot4(s, self.output.buf.ptr as *const u8, self.bsc.xq.ptr, self.bsc.logits.ptr as *mut f32, self.cfg.vocab_padded as i32, e, 1),
                 _ => ops::rad_gemm_q8_0_sudot4(s, self.output.buf.ptr as *const u8, self.bsc.xq.ptr, self.bsc.logits.ptr as *mut f32, self.cfg.vocab_padded as i32, e, 1),
             };
+            if let Some(ref lora) = self.lora {
+                lora.apply_logits(s, last_x, self.bsc.logits.ptr as *mut f32, 1);
+            }
             ops::rad_softcap_argmax(s, self.bsc.logits.ptr as *mut f32, self.cfg.final_softcap, self.cfg.vocab_unpadded as i32, self.bsc.d_out_toks.ptr as *mut i32);
         }
     }

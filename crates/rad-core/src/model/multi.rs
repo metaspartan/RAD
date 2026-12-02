@@ -189,7 +189,72 @@ impl InklingEngine {
         Ok(flat_out.chunks_exact(k_len).map(|c| c.to_vec()).collect())
     }
 
+    pub fn verify_multi_from_dev(
+        &mut self,
+        seq_ids: &[i32],
+        d_toks_src: *const core::ffi::c_void,
+        k_len: usize,
+        stream: HipStream,
+    ) -> Result<(Vec<Vec<i32>>, Vec<Vec<i32>>)> {
+        let n_users = seq_ids.len();
+        assert!(n_users >= 1 && n_users <= 16);
+        assert!(k_len >= 1 && k_len <= self.multi_verify_cap.min(256));
+        let total_b = n_users * k_len;
+        assert!(total_b <= self.multi_verify_cap && total_b <= 512);
+        let mut flat_seqs = Vec::with_capacity(total_b);
+        let mut flat_pos = Vec::with_capacity(total_b);
+        for &seq in seq_ids {
+            let pos0 = self.seq_pos[seq as usize];
+            for k in 0..k_len {
+                flat_seqs.push(seq);
+                flat_pos.push(pos0 + k as i32);
+            }
+        }
+        let seq_bytes = unsafe { std::slice::from_raw_parts(flat_seqs.as_ptr() as *const u8, total_b * 4) };
+        let pos_bytes = unsafe { std::slice::from_raw_parts(flat_pos.as_ptr() as *const u8, total_b * 4) };
+        let key = (n_users, k_len);
+        if !self.multi_verify_graphs.contains_key(&key) {
+            let g = unsafe { CapturedGraph::capture(|s| self.enqueue_forward_ex(s, total_b, true, None, k_len)) }.map_err(he)?;
+            self.multi_verify_graphs.insert(key, g);
+        }
+        let g = self.multi_verify_graphs.get(&key).unwrap();
+        let rc_cp = unsafe {
+            rad_hip::hipMemcpyAsync(self.bsc.d_toks.ptr, d_toks_src, total_b * 4, rad_hip::HIP_MEMCPY_DEVICE_TO_DEVICE, stream)
+        };
+        if rc_cp != rad_hip::HIP_SUCCESS { return Err(he(rc_cp)); }
+        self.bsc.d_seq_ids.copy_from(seq_bytes, Some(stream)).map_err(he)?;
+        self.bsc.d_positions.copy_from(pos_bytes, Some(stream)).map_err(he)?;
+        g.launch_on(stream).map_err(he)?;
+        let pin_d = self.h_io_pinned.ptr as *mut i32;
+        let pin_v = unsafe { pin_d.add(512) };
+        let rc_d = unsafe {
+            rad_hip::hipMemcpyAsync(pin_d as *mut core::ffi::c_void, d_toks_src, total_b * 4, rad_hip::HIP_MEMCPY_DEVICE_TO_HOST, stream)
+        };
+        if rc_d != rad_hip::HIP_SUCCESS { return Err(he(rc_d)); }
+        let rc_v = unsafe {
+            rad_hip::hipMemcpyAsync(pin_v as *mut core::ffi::c_void, self.bsc.d_out_toks.ptr, total_b * 4, rad_hip::HIP_MEMCPY_DEVICE_TO_HOST, stream)
+        };
+        if rc_v != rad_hip::HIP_SUCCESS { return Err(he(rc_v)); }
+        let rc_s = unsafe { rad_hip::hipStreamSynchronize(stream) };
+        if rc_s != rad_hip::HIP_SUCCESS { return Err(he(rc_s)); }
+        let flat_draft = unsafe { std::slice::from_raw_parts(pin_d, total_b) };
+        let flat_out = unsafe { std::slice::from_raw_parts(pin_v, total_b) };
+        for &sid in seq_ids {
+            let su = sid as usize;
+            self.seq_pos[su] += k_len as i32;
+            if su == 0 { self.pos = self.seq_pos[0]; }
+        }
+        Ok((
+            flat_draft.chunks_exact(k_len).map(|c| c.to_vec()).collect(),
+            flat_out.chunks_exact(k_len).map(|c| c.to_vec()).collect(),
+        ))
+    }
+
     pub fn rewind_verify_multi(&mut self, seq_ids: &[i32], n_acc: &[usize], k_len: usize) -> Result<()> {
+        self.rewind_verify_multi_on(seq_ids, n_acc, k_len, self.stream, true)
+    }
+
+    pub fn rewind_verify_multi_on(&mut self, seq_ids: &[i32], n_acc: &[usize], k_len: usize, stream: HipStream, sync: bool) -> Result<()> {
         let kv_n = (self.cfg.n_head_kv * self.cfg.dh * 3) as i32;
         let e_n = (self.cfg.n_embd * 3) as i32;
         let mut rw_u: Vec<i32> = Vec::with_capacity(seq_ids.len());
@@ -211,12 +276,12 @@ impl InklingEngine {
             let u_b = unsafe { std::slice::from_raw_parts(rw_u.as_ptr() as *const u8, n_rw * 4) };
             let s_b = unsafe { std::slice::from_raw_parts(rw_seq.as_ptr() as *const u8, n_rw * 4) };
             let i_b = unsafe { std::slice::from_raw_parts(rw_idx.as_ptr() as *const u8, n_rw * 4) };
-            self.d_rw_u.copy_from(u_b, Some(self.stream)).map_err(he)?;
-            self.d_rw_seq.copy_from(s_b, Some(self.stream)).map_err(he)?;
-            self.d_rw_idx.copy_from(i_b, Some(self.stream)).map_err(he)?;
+            self.d_rw_u.copy_from(u_b, Some(stream)).map_err(he)?;
+            self.d_rw_seq.copy_from(s_b, Some(stream)).map_err(he)?;
+            self.d_rw_idx.copy_from(i_b, Some(stream)).map_err(he)?;
             unsafe {
                 ops::rad_rewind_multi_all_slots(
-                    self.stream,
+                    stream,
                     self.d_rewind_ptrs.ptr as *const u64,
                     self.d_rw_u.ptr as *const i32,
                     self.d_rw_seq.ptr as *const i32,
@@ -227,7 +292,9 @@ impl InklingEngine {
                     e_n,
                     k_len as i32,
                 );
-                rad_hip::hipStreamSynchronize(self.stream);
+                if sync {
+                    rad_hip::hipStreamSynchronize(stream);
+                }
             }
         }
         Ok(())
@@ -1095,6 +1162,9 @@ impl InklingEngine {
                 WeightType::Q4_0 => ops::rad_gemm_q4_0_sudot4(s, self.output.buf.ptr as *const u8, self.bsc.xq.ptr, self.bsc.logits.ptr as *mut f32, self.cfg.vocab_padded as i32, e, bi),
                 _ => ops::rad_gemm_q8_0_sudot4(s, self.output.buf.ptr as *const u8, self.bsc.xq.ptr, self.bsc.logits.ptr as *mut f32, self.cfg.vocab_padded as i32, e, bi),
             };
+            if let Some(ref lora) = self.lora {
+                lora.apply_logits(s, self.bsc.mixed.ptr as *const f32, self.bsc.logits.ptr as *mut f32, b);
+            }
             ops::rad_softcap_argmax_batch(s, self.bsc.logits.ptr as *mut f32, self.cfg.final_softcap, self.cfg.vocab_padded as i32, self.cfg.vocab_unpadded as i32, self.bsc.d_out_toks.ptr as *mut i32, bi);
         } else {
             let last_x = (self.bsc.mixed.ptr as *const f32).add((b - 1) * self.cfg.n_embd);
@@ -1103,6 +1173,9 @@ impl InklingEngine {
                 WeightType::Q4_0 => ops::rad_gemm_q4_0_sudot4(s, self.output.buf.ptr as *const u8, self.bsc.xq.ptr, self.bsc.logits.ptr as *mut f32, self.cfg.vocab_padded as i32, e, 1),
                 _ => ops::rad_gemm_q8_0_sudot4(s, self.output.buf.ptr as *const u8, self.bsc.xq.ptr, self.bsc.logits.ptr as *mut f32, self.cfg.vocab_padded as i32, e, 1),
             };
+            if let Some(ref lora) = self.lora {
+                lora.apply_logits(s, last_x, self.bsc.logits.ptr as *mut f32, 1);
+            }
             ops::rad_softcap_argmax(s, self.bsc.logits.ptr as *mut f32, self.cfg.final_softcap, self.cfg.vocab_unpadded as i32, self.bsc.d_out_toks.ptr as *mut i32);
         }
     }
@@ -1460,6 +1533,9 @@ impl InklingEngine {
             WeightType::Q4_0 => ops::rad_gemm_q4_0_sudot4(s, self.output.buf.ptr as *const u8, self.bsc.xq.ptr, self.bsc.logits.ptr as *mut f32, self.cfg.vocab_padded as i32, e, bi),
             _ => ops::rad_gemm_q8_0_sudot4(s, self.output.buf.ptr as *const u8, self.bsc.xq.ptr, self.bsc.logits.ptr as *mut f32, self.cfg.vocab_padded as i32, e, bi),
         };
+        if let Some(ref lora) = self.lora {
+            lora.apply_logits(s, self.bsc.mixed.ptr as *const f32, self.bsc.logits.ptr as *mut f32, b);
+        }
         ops::rad_softcap_argmax_batch(s, self.bsc.logits.ptr as *mut f32, self.cfg.final_softcap, self.cfg.vocab_padded as i32, self.cfg.vocab_unpadded as i32, self.bsc.d_out_toks.ptr as *mut i32, bi);
     }
 
