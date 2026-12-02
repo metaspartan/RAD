@@ -608,6 +608,7 @@ impl StandardLlm {
                     }
                 }
                 let pan_ptr = layer.post_attn_norm.as_ref().map(|d| d.ptr as *const f32).unwrap_or(std::ptr::null());
+                #[allow(unused_variables)]
                 let ffn_rot_in = matches!(&layer.ffn, StdFfn::Dense(mlp) if mlp.rot_in);
                 #[cfg_attr(not(target_os = "macos"), allow(unused_mut))]
                 let mut ffn_rot_done = false;

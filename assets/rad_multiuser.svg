@@ -71,8 +71,8 @@
   <text x="56" y="390" font-family="system-ui, -apple-system, Segoe UI, Roboto, sans-serif" font-size="13" font-weight="700" fill="#a78bfa">2x NVIDIA DGX Spark (CUDA Graphs + 4-Slot RoCE v2 RDMA) - DeepSeek-V4.1-Flash-1017 Zero-VRAM Multi-User</text>
 
   <text x="56" y="420" font-family="system-ui, -apple-system, Segoe UI, Roboto, sans-serif" font-size="12" fill="#cbd5e1">B=1 Warm DSpark MTP (TP=2 RDMA)</text>
-  <rect x="348" y="407" width="185" height="18" rx="4" fill="url(#cyanGrad)"/>
-  <text x="541" y="420" font-family="system-ui, -apple-system, Segoe UI, Roboto, sans-serif" font-size="12" font-weight="700" fill="#38bdf8">80.1 tok/s (+23.6%) | 33.4 ms TTFT (2.65x)</text>
+  <rect x="348" y="407" width="193" height="18" rx="4" fill="url(#cyanGrad)"/>
+  <text x="549" y="420" font-family="system-ui, -apple-system, Segoe UI, Roboto, sans-serif" font-size="12" font-weight="700" fill="#38bdf8">83.7 tok/s (+29.2%) | 35.2 ms TTFT (overlapped)</text>
 
   <text x="56" y="450" font-family="system-ui, -apple-system, Segoe UI, Roboto, sans-serif" font-size="12" fill="#e2e8f0">B=2 Concurrent (2 Distinct Prompts)</text>
   <rect x="348" y="437" width="166" height="18" rx="4" fill="url(#purpleGrad)"/>
@@ -88,18 +88,18 @@
 
   <text x="56" y="540" font-family="system-ui, -apple-system, Segoe UI, Roboto, sans-serif" font-size="12" font-weight="700" fill="#f8fafc">B=8 Warm 8-Slot Prefix Cache (15.4/u)</text>
   <rect x="348" y="527" width="279" height="18" rx="4" fill="url(#greenGrad)"/>
-  <text x="635" y="540" font-family="system-ui, -apple-system, Segoe UI, Roboto, sans-serif" font-size="12" font-weight="700" fill="#34d399">123.5 tok/s (+14.2%) | 178.8 ms med (-58%)</text>
+  <text x="635" y="540" font-family="system-ui, -apple-system, Segoe UI, Roboto, sans-serif" font-size="12" font-weight="700" fill="#34d399">123.5 tok/s (+14.2%) | 140.4 ms avg TTFT</text>
 
   <rect x="36" y="580" width="888" height="230" rx="12" fill="#161618" stroke="#262629" stroke-width="1.5"/>
   <text x="56" y="606" font-family="system-ui, -apple-system, Segoe UI, Roboto, sans-serif" font-size="13" font-weight="700" fill="#fb7185">AMD Radeon AI PRO R9700 (32 GB, ROCm RDNA 4) - Inkling-2-Mini Multi-User Scaling</text>
 
   <text x="56" y="636" font-family="system-ui, -apple-system, Segoe UI, Roboto, sans-serif" font-size="12" fill="#cbd5e1">B=1 / B=4 Live SSE (Distinct Prompts)</text>
-  <rect x="348" y="623" width="44" height="18" rx="4" fill="url(#cyanGrad)"/>
-  <text x="400" y="636" font-family="system-ui, -apple-system, Segoe UI, Roboto, sans-serif" font-size="12" font-weight="700" fill="#38bdf8">229.0 / 237.9 tok/s (40.6 / 78.5 ms TTFT, -31%)</text>
+  <rect x="348" y="623" width="46" height="18" rx="4" fill="url(#cyanGrad)"/>
+  <text x="402" y="636" font-family="system-ui, -apple-system, Segoe UI, Roboto, sans-serif" font-size="12" font-weight="700" fill="#38bdf8">237.7 / 265.7 tok/s (43.3 / 79.3 ms TTFT)</text>
 
   <text x="56" y="666" font-family="system-ui, -apple-system, Segoe UI, Roboto, sans-serif" font-size="12" fill="#e2e8f0">B=8 Live SSE (8 Distinct, Fused Q8 SWA)</text>
   <rect x="348" y="653" width="68" height="18" rx="4" fill="url(#cyanGrad)"/>
-  <text x="424" y="666" font-family="system-ui, -apple-system, Segoe UI, Roboto, sans-serif" font-size="12" font-weight="700" fill="#38bdf8">381.2 tok/s (+11.8%) | 108.6 ms TTFT (-16%)</text>
+  <text x="424" y="666" font-family="system-ui, -apple-system, Segoe UI, Roboto, sans-serif" font-size="12" font-weight="700" fill="#38bdf8">381.2 tok/s (+11.8%) | 103.0 ms TTFT (-20%)</text>
 
   <text x="56" y="696" font-family="system-ui, -apple-system, Segoe UI, Roboto, sans-serif" font-size="12" fill="#cbd5e1">B=8 / B=16 Batched DFlash 2 K=8</text>
   <rect x="348" y="683" width="117" height="18" rx="4" fill="url(#tealGrad)"/>

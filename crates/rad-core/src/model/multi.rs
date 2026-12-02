@@ -519,6 +519,7 @@ impl InklingEngine {
         }
 
         let attn_out = self.bsc.attn_out.ptr as *mut f32;
+        #[allow(unused_assignments)]
         let mut attn_already_q8 = false;
         if let Some(seq) = seq_opt {
             let seq_kv_off = seq * self.cfg.n_head_kv * sl.max_ctx * self.cfg.dh;

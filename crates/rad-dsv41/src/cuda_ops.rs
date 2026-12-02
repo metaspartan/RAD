@@ -350,6 +350,9 @@ extern "C" {
         sliding_window: i32,
         comp_ratio: i32,
         scale: f32,
+        rope_dim: i32,
+        rope_theta: f32,
+        rope_orig: i32,
         stream: CudaStream,
     );
 
@@ -376,6 +379,8 @@ extern "C" {
         slot_ctx: i32,
         sliding_window: i32,
         scale: f32,
+        rope_dim: i32,
+        rope_theta: f32,
         stream: CudaStream,
     );
 

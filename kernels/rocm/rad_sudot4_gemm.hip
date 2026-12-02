@@ -1252,7 +1252,12 @@ extern "C" int rad_gemm_q8_soa_sudot4(hipStream_t s, const uint8_t* W, const voi
 }
 
 
+extern "C" int rad_rocm_gemm_q8_w8a8(hipStream_t s, const uint8_t* W, const void* Xq, float* Y, int n, int k, int B);
+
 extern "C" int rad_gemm_q8_0_sudot4(hipStream_t s, const uint8_t* W, const void* Xq, float* Y, int n, int k, int B) {
+    if (B >= 128 && (k & 31) == 0 && (n & 31) == 0 && rad_rocm_gemm_q8_w8a8(s, W, Xq, Y, n, k, B)) {
+        return 0;
+    }
     if (B == 1 && (k & 31) == 0) {
         gemm_q8_0_sudot4_nt8_k<1><<<dim3((n + 31) / 32, 1), dim3(256), 0, s>>>(W, (const q8_1_blk*)Xq, Y, n, k);
         return 0;

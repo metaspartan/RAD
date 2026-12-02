@@ -19,11 +19,11 @@
 | **Apple M5 Max** | LFM3-1.7B (`B=1` / `B=16` Live SSE / `pp2048`) | **`327.6`** / **`1,810`** / **`17,701 tok/s`** |
 | **Apple M5 Max** | Ternary-Bonsai-1.7B / 2.5-27B (`B=1` -> `B=16` Live) | **`513 -> 1,030`** / **`61.3 -> 166.1 tok/s`** |
 | **Apple M5 Max** | FLUX.3 Klein 5.6B (`512` / `1K` / `2K` / `4K`, 4-step) | **`0.53 s`** / **`2.06 s`** / **`13.43 s`** / **`49.54 s`** (`1K` 16-step `7.57 s`) |
-| **Apple M5 Max / R9700** | MiniMax H3 & H3 Turbo (`dh=64` 3D VAE FlashAttn + CFG Cache) | **`0.149 s`** (`33.1 TFLOPS`) / **`0.298 s`** (`133x-267x` vs scalar) |
-| **AMD R9700** | Inkling-2-Mini (DFlash 2 / `B=8` SSE / Hybrid `B=16` / `pp2048`) | **`302.2`** / **`381.2`** (`108.6 ms` TTFT) / **`4,104`** / **`4,435 tok/s`** |
-| **AMD R9700** | FLUX.3 Klein 5.6B (`512` / `1K` / `2K`, 4-step W8A8 + Tiled CHW VAE) | **`0.67 s`** (`97 ms` VAE) / **`2.94 s`** (`411 ms` VAE, `2.0x`) / **`21.57 s`** |
+| **Apple M5 Max / R9700 / Spark** | MiniMax H3 & H3 Turbo (`dh=64` 3D VAE FlashAttn + INT8 Q8_0) | **`0.149 s`** / **`0.108 s`** (`45.8 TFLOPS`, `368x`) / **`0.120 s`** (`41.3 TFLOPS`, `332x`) |
+| **AMD R9700** | Inkling-2-Mini (DFlash 2 / `B=8` SSE / Hybrid `B=16` / `pp2048`) | **`302.2`** / **`381.2`** (`103.0 ms` TTFT) / **`4,104`** / **`4,435 tok/s`** |
+| **AMD R9700** | FLUX.3 Klein 5.6B (`512` / `1K` / `2K`, 4-step Fused QK-RoPE + WMMA) | **`0.66 s`** (`97 ms` VAE) / **`2.86 s`** (`409 ms` VAE) / **`20.44 s`** (`-1.13 s`) |
 | **AMD 8060S (Win11)** | LFM3-1.7B (`gfx1151` RDNA 3.5 WMMA) | **`117.4`** dec / **`2,462 tok/s`** PP (`29.5 ms` TTFT) |
-| **2x DGX Spark** | DeepSeek-V4.1-Flash-1017 EXL3 (`TP=2` RDMA, `B=1` / `B=8` / Hybrid) | **`80.1`** / **`123.5`** / **`269.5 tok/s`** (`33.4-178.8 ms` TTFT) |
+| **2x DGX Spark** | DeepSeek-V4.1-Flash-1017 EXL3 (`TP=2` RDMA, `B=1` / `B=8` / Hybrid) | **`83.7`** / **`123.5`** / **`269.5 tok/s`** (`33.4-140.4 ms` TTFT) |
 
 See [docs/benchmarks.md](docs/benchmarks.md) for full cross-engine comparisons, scaling curves, and kernel breakdowns.
 

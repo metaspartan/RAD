@@ -131,6 +131,20 @@ impl Dsv41Engine {
                 stream,
             );
             self.exl3_proj_prerot(self.d_xrot.ptr, &lw.wq_b, self.d_q.ptr, mi, 0, stream);
+            cuda_ops::rad_cuda_rope_yarn_multi_f16(
+                self.d_q.ptr,
+                std::ptr::null_mut(),
+                mi,
+                n_heads_local as i32,
+                0,
+                tc.head_dim as i32,
+                tc.qk_rope_head_dim as i32,
+                d_pos,
+                r_theta,
+                r_orig,
+                1.0f32,
+                stream,
+            );
             self.aux_stream.join(stream);
         } else {
             if let Some(ref mtp) = self.mtp {
@@ -193,22 +207,22 @@ impl Dsv41Engine {
                 stream,
             );
             self.exl3_proj_prerot(self.d_xrot.ptr, &lw.wq_b, self.d_q.ptr, mi, 0, stream);
+            cuda_ops::rad_cuda_rope_yarn_multi_f16(
+                self.d_q.ptr,
+                std::ptr::null_mut(),
+                mi,
+                n_heads_local as i32,
+                0,
+                tc.head_dim as i32,
+                tc.qk_rope_head_dim as i32,
+                d_pos,
+                r_theta,
+                r_orig,
+                1.0f32,
+                stream,
+            );
             self.aux_stream.join(stream);
         }
-        cuda_ops::rad_cuda_rope_yarn_multi_f16(
-            self.d_q.ptr,
-            std::ptr::null_mut(),
-            mi,
-            n_heads_local as i32,
-            0,
-            tc.head_dim as i32,
-            tc.qk_rope_head_dim as i32,
-            d_pos,
-            r_theta,
-            r_orig,
-            1.0f32,
-            stream,
-        );
         if let Some(cs_idx) = self.comp_slots.iter().position(|s| s.layer_id == l) {
             let ratio = self.comp_slots[cs_idx].weights.ratio;
             self.exl3_proj(self.d_normed.ptr, &self.comp_slots[cs_idx].weights.wkv, self.d_kv.ptr, mi, 0, stream);
@@ -294,20 +308,9 @@ impl Dsv41Engine {
             sw,
             comp_ratio,
             attn_scale,
-            stream,
-        );
-        cuda_ops::rad_cuda_rope_yarn_multi_f16(
-            self.d_attn_out.ptr,
-            std::ptr::null_mut(),
-            mi,
-            n_heads_local as i32,
-            0,
-            tc.head_dim as i32,
             tc.qk_rope_head_dim as i32,
-            d_pos,
             r_theta,
             r_orig,
-            -1.0f32,
             stream,
         );
         self.enqueue_wo_proj(l, m, branch_dst, stream);
@@ -461,7 +464,8 @@ impl Dsv41Engine {
         let mi = m as i32;
         let stream: CudaStream = std::ptr::null_mut();
         let rdma_ptrs = comm.rdma_ptrs();
-        let no_graph = std::env::var("RAD_NO_MULTI_GRAPH").map(|v| v == "1").unwrap_or(false);
+        static NO_MULTI_GRAPH: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        let no_graph = *NO_MULTI_GRAPH.get_or_init(|| std::env::var("RAD_NO_MULTI_GRAPH").map(|v| v == "1").unwrap_or(false));
         let use_graph = !no_graph && self.engram_layers.is_empty() && rdma_ptrs.is_some();
         self.forward_multi_layers(tokens, slot_bases, slot_pos, slot_ctx, use_graph, comm)?;
 
@@ -616,7 +620,8 @@ impl Dsv41Engine {
         let attn_scale = 1.0f32 / (tc.head_dim as f32).sqrt();
         let rdma_ptrs = comm.rdma_ptrs();
         let branch_dst = rdma_ptrs.map(|(s, _)| s).unwrap_or(self.d_branch_out.ptr);
-        let no_graph = std::env::var("RAD_NO_MULTI_GRAPH").map(|v| v == "1").unwrap_or(false);
+        static NO_MULTI_GRAPH: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        let no_graph = *NO_MULTI_GRAPH.get_or_init(|| std::env::var("RAD_NO_MULTI_GRAPH").map(|v| v == "1").unwrap_or(false));
         let use_graph = !no_graph && rdma_ptrs.is_some();
         let v_local = self.head.n;
         let m_rank = tc.dspark_markov_rank.max(1) as i32;
@@ -695,9 +700,10 @@ impl Dsv41Engine {
                                 slot_ctx as i32,
                                 tc.sliding_window as i32,
                                 attn_scale,
+                                tc.qk_rope_head_dim as i32,
+                                tc.rope_theta,
                                 gs,
                             );
-                            cuda_ops::rad_cuda_rope_yarn_multi_f16(self.d_attn_out.ptr, std::ptr::null_mut(), mi, n_heads_local as i32, 0, tc.head_dim as i32, tc.qk_rope_head_dim as i32, d_pos, tc.rope_theta, 0, -1.0f32, gs);
                             let s0 = &lw.wo_a_slices[0];
                             cuda_ops::rad_cuda_exl3_batched_group_mma_f16(
                                 self.d_attn_out.ptr,
@@ -748,9 +754,10 @@ impl Dsv41Engine {
                         slot_ctx as i32,
                         tc.sliding_window as i32,
                         attn_scale,
+                        tc.qk_rope_head_dim as i32,
+                        tc.rope_theta,
                         stream,
                     );
-                    cuda_ops::rad_cuda_rope_yarn_multi_f16(self.d_attn_out.ptr, std::ptr::null_mut(), mi, n_heads_local as i32, 0, tc.head_dim as i32, tc.qk_rope_head_dim as i32, d_pos, tc.rope_theta, 0, -1.0f32, stream);
                     let s0 = &lw.wo_a_slices[0];
                     cuda_ops::rad_cuda_exl3_batched_group_mma_f16(
                         self.d_attn_out.ptr,

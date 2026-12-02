@@ -480,6 +480,7 @@ impl Dsv41Engine {
     ) {
         let tc = &self.cfg.text_config;
         let d = tc.hidden_size;
+        let n_heads_local = tc.num_attention_heads / self.world;
         let lw = &self.layers[l];
         let aux = self.aux_stream.stream;
         if l > 0 && self.engram_layers.is_empty() {
@@ -520,6 +521,7 @@ impl Dsv41Engine {
             self.exl3_proj(self.d_normed.ptr, &lw.wq_a, self.d_q_lora.ptr, mi, 0, stream);
             cuda_ops::rad_cuda_rms_norm_bf16w_wht128_f16(self.d_q_lora.ptr, lw.q_norm.ptr, lw.wq_b.suh.ptr, self.d_xrot.ptr, mi, tc.q_lora_rank as i32, tc.rms_norm_eps, self.wht_scale, stream);
             self.exl3_proj_prerot(self.d_xrot.ptr, &lw.wq_b, self.d_q.ptr, mi, 0, stream);
+            cuda_ops::rad_cuda_rope_yarn_f16(self.d_q.ptr, std::ptr::null_mut(), mi, n_heads_local as i32, 0, tc.head_dim as i32, tc.qk_rope_head_dim as i32, start_pos, d_sp, r_theta, r_orig, 1.0f32, stream);
             self.aux_stream.join(stream);
         } else {
             if let Some(ref mtp) = self.mtp {
@@ -563,6 +565,7 @@ impl Dsv41Engine {
             self.exl3_proj(self.d_normed.ptr, &lw.wq_a, self.d_q_lora.ptr, mi, 0, stream);
             cuda_ops::rad_cuda_rms_norm_bf16w_wht128_f16(self.d_q_lora.ptr, lw.q_norm.ptr, lw.wq_b.suh.ptr, self.d_xrot.ptr, mi, tc.q_lora_rank as i32, tc.rms_norm_eps, self.wht_scale, stream);
             self.exl3_proj_prerot(self.d_xrot.ptr, &lw.wq_b, self.d_q.ptr, mi, 0, stream);
+            cuda_ops::rad_cuda_rope_yarn_f16(self.d_q.ptr, std::ptr::null_mut(), mi, n_heads_local as i32, 0, tc.head_dim as i32, tc.qk_rope_head_dim as i32, start_pos, d_sp, r_theta, r_orig, 1.0f32, stream);
             self.aux_stream.join(stream);
         }
     }
@@ -652,21 +655,6 @@ impl Dsv41Engine {
             (tc.rope_theta, 0)
         };
         self.enqueue_qkv_proj(l, mi, start_pos, d_sp, r_theta, r_orig, stream);
-        cuda_ops::rad_cuda_rope_yarn_f16(
-            self.d_q.ptr,
-            std::ptr::null_mut(),
-            mi,
-            n_heads_local as i32,
-            0,
-            tc.head_dim as i32,
-            tc.qk_rope_head_dim as i32,
-            start_pos,
-            d_sp,
-            r_theta,
-            r_orig,
-            1.0f32,
-            stream,
-        );
         if let Some(cs_idx) = self.comp_slots.iter().position(|s| s.layer_id == l) {
             let ratio = self.comp_slots[cs_idx].weights.ratio;
             let raw_off = self.kv_slot_base * tc.head_dim * 2;
@@ -1094,7 +1082,7 @@ impl Dsv41Engine {
         let rdma_ptrs = comm.rdma_ptrs();
         let branch_dst = rdma_ptrs.map(|(s, _)| s).unwrap_or(self.d_branch_out.ptr);
         let is_full_slot = self.kv_slot_base == 0 && self.kv_slot_ctx == self.max_ctx;
-        let use_graph = is_full_slot && (m == 1 || m == 2 || m == 6 || m == 11 || m == 16 || m == 32 || m == 64 || m == 128 || m == 256) && rdma_ptrs.is_some();
+        let use_graph = is_full_slot && matches!(m, 1 | 2 | 3 | 4 | 5 | 6 | 8 | 11 | 12 | 16 | 24 | 32 | 64 | 128 | 256) && rdma_ptrs.is_some();
         let d_sp_ptr = self.d_start_pos.ptr as *const i32;
         static PROF_STEP: OnceLock<bool> = OnceLock::new();
         let do_prof = *PROF_STEP.get_or_init(|| std::env::var("RAD_PROF_STEP").map(|v| v == "1").unwrap_or(false)) && self.rank == 0 && (m == 6 || m == 11 || m >= 1024);
@@ -1357,7 +1345,7 @@ impl Dsv41Engine {
         let has_mtp = self.mtp.is_some();
         let use_head_graph = self.kv_slot_base == 0
             && self.kv_slot_ctx == self.max_ctx
-            && (m == 1 || m == 2 || m == 6 || m == 11 || m == 16 || m == 32 || m == 64 || m == 128 || m == 256)
+            && matches!(m, 1 | 2 | 3 | 4 | 5 | 6 | 8 | 11 | 12 | 16 | 24 | 32 | 64 | 128 | 256)
             && self.engram_layers.is_empty()
             && comm.rdma_ptrs().is_some();
         if use_head_graph {
@@ -1646,10 +1634,13 @@ impl Dsv41Engine {
         let mut out = Vec::with_capacity(n_blk * blk + 1);
         let mut probs = Vec::with_capacity(n_blk * blk);
         out.push(anchor);
-        let evict_alpha = std::env::var("RAD_SPARK_EVICT_ALPHA")
-            .ok()
-            .and_then(|s| s.parse::<f32>().ok())
-            .unwrap_or(1.0f32);
+        static EVICT_ALPHA: OnceLock<f32> = OnceLock::new();
+        let evict_alpha = *EVICT_ALPHA.get_or_init(|| {
+            std::env::var("RAD_SPARK_EVICT_ALPHA")
+                .ok()
+                .and_then(|s| s.parse::<f32>().ok())
+                .unwrap_or(1.0f32)
+        });
         let mut p_cum = 1.0f32;
 
         for b_idx in 0..n_blk {

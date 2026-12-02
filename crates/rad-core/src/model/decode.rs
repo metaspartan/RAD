@@ -1473,15 +1473,45 @@ impl InklingEngine {
         let e = self.cfg.n_embd;
         let kv_bytes = kv_dim * 3 * 4;
         let e_bytes = e * 3 * 4;
-        for sl in &mut self.slots {
-            unsafe {
-                rad_hip::hipMemsetD32Async((sl.k_hist.ptr as *mut u8).add(seq * kv_bytes) as *mut core::ffi::c_void, 0, kv_bytes / 4, self.stream);
-                rad_hip::hipMemsetD32Async((sl.v_hist.ptr as *mut u8).add(seq * kv_bytes) as *mut core::ffi::c_void, 0, kv_bytes / 4, self.stream);
-                rad_hip::hipMemsetD32Async((sl.attn_post_hist.ptr as *mut u8).add(seq * e_bytes) as *mut core::ffi::c_void, 0, e_bytes / 4, self.stream);
-                rad_hip::hipMemsetD32Async((sl.ffn_post_hist.ptr as *mut u8).add(seq * e_bytes) as *mut core::ffi::c_void, 0, e_bytes / 4, self.stream);
+        #[cfg(target_os = "macos")]
+        let zeroed_cpu = if unsafe { ops::rad_mtl_stream_idle(self.stream) != 0 } {
+            for sl in &mut self.slots {
+                unsafe {
+                    std::ptr::write_bytes((sl.k_hist.ptr as *mut u8).add(seq * kv_bytes), 0, kv_bytes);
+                    std::ptr::write_bytes((sl.v_hist.ptr as *mut u8).add(seq * kv_bytes), 0, kv_bytes);
+                    std::ptr::write_bytes((sl.attn_post_hist.ptr as *mut u8).add(seq * e_bytes), 0, e_bytes);
+                    std::ptr::write_bytes((sl.ffn_post_hist.ptr as *mut u8).add(seq * e_bytes), 0, e_bytes);
+                }
+            }
+            true
+        } else {
+            false
+        };
+        #[cfg(not(target_os = "macos"))]
+        let zeroed_cpu = false;
+        if !zeroed_cpu {
+            let fast_rc = unsafe {
+                ops::rad_rewind_single_all_slots(
+                    self.stream,
+                    self.d_rewind_ptrs.ptr as *const u64,
+                    seq as i32,
+                    -1,
+                    self.slots.len() as i32,
+                    (kv_dim * 3) as i32,
+                    (e * 3) as i32,
+                )
+            };
+            if fast_rc != 0 {
+                for sl in &mut self.slots {
+                    unsafe {
+                        rad_hip::hipMemsetD32Async((sl.k_hist.ptr as *mut u8).add(seq * kv_bytes) as *mut core::ffi::c_void, 0, kv_bytes / 4, self.stream);
+                        rad_hip::hipMemsetD32Async((sl.v_hist.ptr as *mut u8).add(seq * kv_bytes) as *mut core::ffi::c_void, 0, kv_bytes / 4, self.stream);
+                        rad_hip::hipMemsetD32Async((sl.attn_post_hist.ptr as *mut u8).add(seq * e_bytes) as *mut core::ffi::c_void, 0, e_bytes / 4, self.stream);
+                        rad_hip::hipMemsetD32Async((sl.ffn_post_hist.ptr as *mut u8).add(seq * e_bytes) as *mut core::ffi::c_void, 0, e_bytes / 4, self.stream);
+                    }
+                }
             }
         }
-        unsafe { rad_hip::hipStreamSynchronize(self.stream) };
         self.seq_pos[seq] = 0;
         self.seq_tokens[seq].clear();
         if seq == 0 {

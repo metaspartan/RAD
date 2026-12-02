@@ -1377,20 +1377,26 @@ __global__ void csa2_compress_pair_multi_f16_k(
     }
 }
 
+__device__ __forceinline__ float dsa_yarn_angle(int pos, int ri, int rope_dim, float theta, int orig_len) {
+    float freq = exp2f(-((float)(2 * ri) / (float)rope_dim) * log2f(theta));
+    if (orig_len > 0) {
+        float orig_ctx = (float)orig_len;
+        float inv_2logt = 0.5f / logf(theta);
+        float low = fmaxf(floorf((float)rope_dim * logf(orig_ctx / (32.0f * 6.2831853f)) * inv_2logt), 0.0f);
+        float high = fminf(ceilf((float)rope_dim * logf(orig_ctx / 6.2831853f) * inv_2logt), (float)(rope_dim - 1));
+        float ramp = fminf(fmaxf(((float)ri - low) / fmaxf(high - low, 0.001f), 0.0f), 1.0f);
+        freq = (freq / 16.0f) * ramp + freq * (1.0f - ramp);
+    }
+    return (float)pos * freq;
+}
+
 template<int HB>
 __global__ void mqa_attn_sink_causal_multi_f16_k(
-    const half* __restrict__ q,
-    const half* __restrict__ k_cache,
-    const half* __restrict__ comp_kv,
-    const float* __restrict__ attn_sink,
-    half* __restrict__ out,
-    int n_heads,
-    const int* __restrict__ d_slot_base,
-    const int* __restrict__ d_pos,
-    int slot_ctx,
-    int sliding_window,
-    int comp_ratio,
-    float scale
+    const half* __restrict__ q, const half* __restrict__ k_cache, const half* __restrict__ comp_kv,
+    const float* __restrict__ attn_sink, half* __restrict__ out, int n_heads,
+    const int* __restrict__ d_slot_base, const int* __restrict__ d_pos,
+    int slot_ctx, int sliding_window, int comp_ratio, float scale,
+    int rope_dim, float rope_theta, int rope_orig
 ) {
     int h0 = blockIdx.x * HB;
     int mr = blockIdx.y;
@@ -1528,11 +1534,24 @@ __global__ void mqa_attn_sink_causal_multi_f16_k(
         }
     }
 
+    int rope_off2 = (512 - rope_dim) >> 1;
+    bool do_inv_rope = (rope_dim > 0 && t >= rope_off2);
+    float r_cs = 1.0f, r_sn = 0.0f;
+    if (do_inv_rope) {
+        float ang = dsa_yarn_angle(d_pos[mr], t - rope_off2, rope_dim, rope_theta, rope_orig);
+        r_cs = __cosf(ang);
+        r_sn = -__sinf(ang);
+    }
     #pragma unroll
     for (int j = 0; j < HB; ++j) {
         float inv = 1.0f / fmaxf(l_sum[j], 1e-20f);
+        float ox = ax[j] * inv, oy = ay[j] * inv;
+        if (do_inv_rope) {
+            float rx = ox * r_cs - oy * r_sn, ry = ox * r_sn + oy * r_cs;
+            ox = rx; oy = ry;
+        }
         half2* oh2 = reinterpret_cast<half2*>(out + ((size_t)mr * n_heads + h0 + j) * 512);
-        oh2[t] = __float22half2_rn(make_float2(ax[j] * inv, ay[j] * inv));
+        oh2[t] = __float22half2_rn(make_float2(ox, oy));
     }
 }
 
@@ -1578,15 +1597,16 @@ extern "C" void rad_cuda_csa2_compress_pair_multi_f16(
 extern "C" void rad_cuda_mqa_attn_sink_causal_multi_f16(
     const half* q, const half* k_cache, const half* comp_kv, const float* attn_sink,
     half* out, int M, int n_heads, const int* d_slot_base, const int* d_pos,
-    int slot_ctx, int sliding_window, int comp_ratio, float scale, cudaStream_t stream
+    int slot_ctx, int sliding_window, int comp_ratio, float scale,
+    int rope_dim, float rope_theta, int rope_orig, cudaStream_t stream
 ) {
     if ((n_heads % 8) == 0) {
         mqa_attn_sink_causal_multi_f16_k<8><<<dim3(n_heads / 8, M), 256, 0, stream>>>(
-            q, k_cache, comp_kv, attn_sink, out, n_heads, d_slot_base, d_pos, slot_ctx, sliding_window, comp_ratio, scale
+            q, k_cache, comp_kv, attn_sink, out, n_heads, d_slot_base, d_pos, slot_ctx, sliding_window, comp_ratio, scale, rope_dim, rope_theta, rope_orig
         );
     } else {
         mqa_attn_sink_causal_multi_f16_k<4><<<dim3(n_heads / 4, M), 256, 0, stream>>>(
-            q, k_cache, comp_kv, attn_sink, out, n_heads, d_slot_base, d_pos, slot_ctx, sliding_window, comp_ratio, scale
+            q, k_cache, comp_kv, attn_sink, out, n_heads, d_slot_base, d_pos, slot_ctx, sliding_window, comp_ratio, scale, rope_dim, rope_theta, rope_orig
         );
     }
 }
@@ -1617,18 +1637,10 @@ extern "C" void rad_cuda_gather_rows_f16(
 
 template<int HB>
 __global__ void mqa_attn_sink_dspark_multi_f16_k(
-    const half* __restrict__ q,
-    const half* __restrict__ k_cache,
-    const half* __restrict__ kv_blk,
-    const float* __restrict__ attn_sink,
-    half* __restrict__ out,
-    int n_heads,
-    int blk,
-    const int* __restrict__ d_slot_base,
-    const int* __restrict__ d_pos0,
-    int slot_ctx,
-    int sliding_window,
-    float scale
+    const half* __restrict__ q, const half* __restrict__ k_cache, const half* __restrict__ kv_blk,
+    const float* __restrict__ attn_sink, half* __restrict__ out, int n_heads, int blk,
+    const int* __restrict__ d_slot_base, const int* __restrict__ d_pos0,
+    int slot_ctx, int sliding_window, float scale, int rope_dim, float rope_theta
 ) {
     int h0 = blockIdx.x * HB;
     int mr = blockIdx.y;
@@ -1764,27 +1776,41 @@ __global__ void mqa_attn_sink_dspark_multi_f16_k(
         }
     }
 
+    int rope_off2 = (512 - rope_dim) >> 1;
+    bool do_inv_rope = (rope_dim > 0 && t >= rope_off2);
+    float r_cs = 1.0f, r_sn = 0.0f;
+    if (do_inv_rope) {
+        int pos = q0 + (mr - u * blk);
+        float ang = dsa_yarn_angle(pos, t - rope_off2, rope_dim, rope_theta, 0);
+        r_cs = __cosf(ang);
+        r_sn = -__sinf(ang);
+    }
     #pragma unroll
     for (int j = 0; j < HB; ++j) {
         float inv = 1.0f / fmaxf(l_sum[j], 1e-20f);
+        float ox = ax[j] * inv, oy = ay[j] * inv;
+        if (do_inv_rope) {
+            float rx = ox * r_cs - oy * r_sn, ry = ox * r_sn + oy * r_cs;
+            ox = rx; oy = ry;
+        }
         half2* oh2 = reinterpret_cast<half2*>(out + ((size_t)mr * n_heads + h0 + j) * 512);
-        oh2[t] = __float22half2_rn(make_float2(ax[j] * inv, ay[j] * inv));
+        oh2[t] = __float22half2_rn(make_float2(ox, oy));
     }
 }
 
 extern "C" void rad_cuda_mqa_attn_sink_dspark_multi_f16(
     const half* q, const half* k_cache, const half* kv_blk, const float* attn_sink,
     half* out, int n_users, int blk, int n_heads, const int* d_slot_base, const int* d_pos0,
-    int slot_ctx, int sliding_window, float scale, cudaStream_t stream
+    int slot_ctx, int sliding_window, float scale, int rope_dim, float rope_theta, cudaStream_t stream
 ) {
     int total_m = n_users * blk;
     if ((n_heads % 8) == 0) {
         mqa_attn_sink_dspark_multi_f16_k<8><<<dim3(n_heads / 8, total_m), 256, 0, stream>>>(
-            q, k_cache, kv_blk, attn_sink, out, n_heads, blk, d_slot_base, d_pos0, slot_ctx, sliding_window, scale
+            q, k_cache, kv_blk, attn_sink, out, n_heads, blk, d_slot_base, d_pos0, slot_ctx, sliding_window, scale, rope_dim, rope_theta
         );
     } else {
         mqa_attn_sink_dspark_multi_f16_k<4><<<dim3(n_heads / 4, total_m), 256, 0, stream>>>(
-            q, k_cache, kv_blk, attn_sink, out, n_heads, blk, d_slot_base, d_pos0, slot_ctx, sliding_window, scale
+            q, k_cache, kv_blk, attn_sink, out, n_heads, blk, d_slot_base, d_pos0, slot_ctx, sliding_window, scale, rope_dim, rope_theta
         );
     }
 }

@@ -89,25 +89,26 @@ End-to-end wall time including Qwen3 text encoding (cold prompt + 16-entry LRU w
 
 End-to-end PNG generation (same `flux-3-image-klein-Q4_K_M.gguf` + VAE + Qwen3 text encoder, zero-copy stored-deflate PNG; W8A8 INT8 WMMA/cuBLAS DiT + cached `Xi8` activation reuse across `Q/K/V/ff_in` + W8A8 INT8 `rad_vae_conv2d` on ROCm & CUDA):
 
-| Resolution | Steps | AMD R9700 Baseline -> **v0.40 (W8A8 WMMA DiT + Coalesced Tiled CHW VAE)** | NVIDIA DGX Spark Baseline -> **v0.40 (W8A8 INT8 cuBLAS DiT + Tiled CHW VAE)** |
+| Resolution | Steps | AMD R9700 Baseline -> **v0.41 (Fused QK-RoPE + 32-KV WMMA + W8A8 Tiled VAE)** | NVIDIA DGX Spark Baseline -> **v0.41 (Fused QK-RoPE + FA2 + W8A8 Tiled VAE)** |
 | --- | ---: | ---: | ---: |
-| `512x512` | 4 | `0.864 s` -> **`0.67 s`** (`1.29x`, **`97 ms` VAE, `2.07x` faster VAE**) | `2.065 s` -> **`1.055 s`** warm / **`1.74 s`** cold (`280 ms` VAE) |
+| `512x512` | 4 | `0.864 s` -> **`0.66 s`** (`1.31x`, **`97 ms` VAE, `2.07x` faster VAE**) | `2.065 s` -> **`1.055 s`** warm / **`1.71 s`** cold (`280 ms` VAE) |
 | `512x512` | 16 | `2.755 s` -> **`2.421 s`** (`1.14x`) | `7.404 s` -> **`3.351 s`** (`2.21x`) |
-| `1024x1024` | 4 | `3.896 s` -> **`2.94 s`** (`1.33x`, **`411 ms` VAE, `2.00x` faster VAE**) | `9.776 s` -> **`4.610 s`** warm / **`5.19 s`** cold (`1.085 s` VAE, `-375 ms`) |
+| `1024x1024` | 4 | `3.896 s` -> **`2.86 s`** (`1.36x`, **`409 ms` VAE, `2.00x` faster VAE**) | `9.776 s` -> **`4.610 s`** warm / **`5.11 s`** cold (`1.085 s` VAE, `-375 ms`) |
 | `1024x1024` | 16 | `12.690 s` -> **`11.121 s`** (`1.14x`) | `35.608 s` -> **`14.842 s`** (`2.40x`) |
-| `2048x2048` (`2K`) | 4 | `28.287 s` -> **`21.57 s`** (`1.31x`, **`2.12 s` VAE, `1.90x` faster VAE**) | **`42.588 s`** warm / `43.34 s` cold |
+| `2048x2048` (`2K`) | 4 | `28.287 s` -> **`20.44 s`** (`1.38x`, **`-1.13 s` vs v0.40**, `2.12 s` VAE) | **`42.588 s`** warm / `43.34 s` cold |
 | `3840x2160` (`4K`) | 4 | `105.985 s` -> **`73.716 s`** (`1.44x`) | **`143.608 s`** |
 | Cold Pipeline Load | - | **`3.46 s`** | **`4.43 s`** |
 
 ### MiniMax H3 & H3 Turbo (`rad-video`, 3D DiT + 36-Layer `dh=64` 3D VAE)
 
-Full native Rust + GPU pipeline for MiniMax H3 Base (20-step CFG) and H3 Turbo (4/6/8-step CFG-free): GPU-resident zero-sync `denoise_latents` loop (zero per-step H2D/D2H transfers or CPU patchify/unpatchify), `Bf16` 50-layer `adaln` (`-8.85 GB` VRAM, 2x faster GEMV), dual `cond`/`uncond` text-refiner cache, prompt embedding cache, load-time `H3Vae3D` scale buffers (eliminating 72 blocking GPU syncs per clip), pre-quantized QKV (`3x` fewer quantizations), and zero-padded `dh=64` FlashAttention across Metal NAX Sage2, ROCm RDNA 4 WMMA, and CUDA Blackwell FA2:
+Full native Rust + GPU pipeline for MiniMax H3 Base (20-step CFG) and H3 Turbo (4/6/8-step CFG-free): GPU-resident zero-sync `denoise_latents` loop (zero per-step H2D/D2H transfers or CPU patchify/unpatchify), `Bf16` 50-layer `adaln` (`-8.85 GB` VRAM, 2x faster GEMV), dual `cond`/`uncond` text-refiner cache, prompt embedding cache, load-time `H3Vae3D` scale buffers (eliminating 72 blocking GPU syncs per clip), cached INT8 `Q8_0` Tensor Core / NAX / WMMA GEMMs (**`92.2 TFLOPS`** on M5 Max, **`84.7 TFLOPS`** on DGX Spark, **`50.5 TFLOPS`** on R9700), fused QK-norm+RoPE-to-FP16, and native templated `dh=64` FlashAttention across Metal NAX Sage2, ROCm RDNA 4 32-KV WMMA, and CUDA Blackwell FA2:
 
 | Hardware / Kernel (`H3Vae3D`, `32` heads, `dh=64`) | `seq=1024` | `seq=2048` | `seq=4096` (36-Layer Total) | Parity vs FP32 Reference |
 | --- | ---: | ---: | ---: | ---: |
-| **Apple M5 Max (Metal 4.1 NAX Sage2 INT8)** | **`1.24 ms/layer`** (`0.044 s`) | **`1.68 ms/layer`** (`20.4 TFLOPS`) | **`4.15 ms/layer`** (`33.1 TFLOPS`, **`0.149 s`**) | `cos_sim = 0.999963`, `nan = 0` |
-| **AMD R9700 (ROCm RDNA 4 WMMA FP16)** | **`0.70 ms/layer`** (`0.025 s`) | **`2.51 ms/layer`** (`13.7 TFLOPS`) | **`8.28 ms/layer`** (`16.6 TFLOPS`, **`0.298 s`**) | `cos_sim = 1.000000`, `nan = 0` |
-| **Baseline Scalar `dh=64` Attention** | `68.56 ms/layer` (`2.47 s`) | `274.34 ms/layer` (`9.88 s`) | `1,104.5 ms/layer` (`39.76 s`) | **`133x-267x` speedup** |
+| **AMD R9700 (ROCm RDNA 4 32-KV WMMA FP16)** | **`0.29 ms/layer`** (`0.010 s`, **`2.41x`**) | **`0.87 ms/layer`** (**`39.3 TFLOPS`**, **`2.89x`**) | **`3.00 ms/layer`** (**`45.8 TFLOPS`**, **`0.108 s`**) | `cos_sim = 0.999887`, `nan = 0` (**`368x`**) |
+| **NVIDIA DGX Spark (CUDA Blackwell FA2 FP16)** | **`0.37 ms/layer`** (`0.013 s`) | **`0.99 ms/layer`** (**`34.9 TFLOPS`**) | **`3.33 ms/layer`** (**`41.3 TFLOPS`**, **`0.120 s`**) | `cos_sim = 0.999887`, `nan = 0` (**`332x`**) |
+| **Apple M5 Max (Metal 4.1 NAX Sage2 INT8)** | **`1.24 ms/layer`** (`0.044 s`) | **`1.68 ms/layer`** (`20.4 TFLOPS`) | **`4.15 ms/layer`** (`33.1 TFLOPS`, **`0.149 s`**) | `cos_sim = 0.999963`, `nan = 0` (**`267x`**) |
+| **Baseline Scalar `dh=64` Attention** | `68.56 ms/layer` (`2.47 s`) | `274.34 ms/layer` (`9.88 s`) | `1,104.5 ms/layer` (`39.76 s`) | `1.0x` baseline |
 
 ### PrismML Ternary-Bonsai-2.5-27B (`qwen35` Hybrid GDN + Hadamard: `PQ2_0`, `PTQ1_0`, `Q2_0`)
 
@@ -217,7 +218,7 @@ Measured on the same AMD Radeon AI PRO R9700 (32 GB) and same `Inkling-2-Mini-UD
 | `B=8` No-Spec / DFlash 2 / Hybrid `K=128` | **643.6** / **791.0** / **3,867.1 agg tok/s** | `80.4` / `98.9` / `483.4 tok/s/user` |
 | `B=16` No-Spec / DFlash 2 / Hybrid `K=64` | **926.3** / **1,174.4** / **4,103.8 agg tok/s** | `57.9` / `73.4` / `256.5 tok/s/user` |
 | `B=32` / `B=64` / `B=128` No-Spec | **1,277.8** / **1,162.2** / **1,856.0 agg tok/s** | Continuous batching + Paged KV |
-| Live SSE (`B=1` / `B=4` / `B=8` Distinct Prompts, Fused Q8 SWA + Adaptive `K`) | **229.0** (`148.7` code) / **265.7** / **381.2 agg tok/s** | **`40.6-44.1 ms`** / **`80.1 ms`** / **`108.6 ms`** TTFT (`+11.8%` `B=8` agg, `-16%` TTFT) |
+| Live SSE (`B=1` / `B=4` / `B=8` Distinct Prompts, Fused Q8 SWA + 1-Kernel Reset + Adaptive `K`) | **237.7** (`148.7` code) / **265.7** / **381.2 agg tok/s** | **`40.6-43.3 ms`** / **`79.3 ms`** / **`103.0 ms`** TTFT (`+3.8%` `B=1`, `-5.2%` `B=8` TTFT) |
 | Live SSE (`B=1` edit / `B=8` concurrent `temp=0.2`) | **1,074.8** / **3,306.5 agg tok/s** | `100.00%` bit-exact parity at `temp=0.0` |
 
 ---
@@ -232,7 +233,7 @@ Running **DeepSeek-V4.1-Flash-1017 EXL3** (40 layers, 384 experts, 2/3/4/5/6-bit
 | EXL3 `mul1` Tensor Core Prefill (`M=16..64`) | **21.02 TFLOPS** | Fused WHT-128 + `mul1` MMA (`__funnelshift_r` + warp-parallel `argmax` + `half2` add) |
 | ConnectX-7 RoCE v2 RDMA AllReduce | **7 us** (**134x** vs TCP) | Zero-copy 4-slot race-free `cudaHostAllocMapped` + `libibverbs` |
 | TP=2 Long-Context Prefill (`2K` / `5.5K` / `12K`) | **640.4** / **609.7** / **507.0 tok/s** | **`132.5 ms`** cold TTFT (`2.0x` vs vLLM) |
-| TP=2 Pure Gen (`DSpark MTP` + CUDA Graphs) | **80.1 tok/s** warm (`63.3` code, **86.6** peak) | **`33.4 ms`** warm TTFT (`+23.6%` dec / `2.65x` TTFT vs prev) |
+| TP=2 Pure Gen (`DSpark MTP` + CUDA Graphs) | **83.7 tok/s** warm (`63.3` code, **86.6** peak) | **`33.4-35.2 ms`** warm TTFT (`+4.5%` vs v0.40 via overlapped Q RoPE + expanded graphs) |
 | TP=2 Hybrid (`K=128` Edit / 6.4K Web / 37K Cybara) | **212.6-269.5 tok/s** | `116.1 tok/s` 4-turn web avg, `99.4 tok/s` @ 37K |
 
 ### DeepSeek-V4.1-Flash-1017 Zero-VRAM Multi-User Continuous Batching & 8-Slot Prefix Cache (`TP=2`, Live HTTP SSE)
@@ -241,11 +242,11 @@ Partitioning the existing `65,536`-token KV pool dynamically into `8 x 8,192` sl
 
 | Concurrency (Live HTTP SSE, Distinct Prompts) | Aggregate Decode (`tok/s`) | Per-User (`tok/s`) | Avg TTFT (Min) | Speedup vs Previous / Serialized Server |
 | --- | ---: | ---: | ---: | ---: |
-| `B=1` Warm (`DSpark MTP`) | **`80.1 tok/s`** (`50.6` cold code) | `80.1` | **`33.4-40.3 ms`** | **`+13.5%`** code (`44.6 -> 50.6`), skipped redundant TCP slot/pos syncs |
-| `B=2` Concurrent | **`73.7 tok/s`** | `36.9` | **`40.4 ms`** (`138.3 ms` med) | **`+49.8%`** agg vs prev (`49.2`) via 4x-tiled MQA + single-block RoPE |
-| `B=4` Concurrent (4 Distinct Prompts) | **`90.2 tok/s`** | `22.5` | **`37.1 ms`** min | **`+19.5%`** agg vs prev (`75.5`) via `use_m64` (`M >= 17`, `2x` less weight BW) |
-| `B=8` Cold (8 Distinct Prompts) | **`114.3 tok/s`** | `14.3` | **`34.5 ms`** min | **`+8.3%`** agg vs prev (`105.5`) |
-| `B=8` Warm (Multi-Slot Prefix Cache) | **`123.5 tok/s`** | `15.4` | **`178.8 ms`** med (`-58%`) | **`+14.2%`** agg vs prev (`108.1`) / **`3.17x`** vs serialized |
+| `B=1` Warm (`DSpark MTP`) | **`83.7 tok/s`** (`50.6` cold code) | `83.7` | **`33.4-35.2 ms`** | **`+4.5%`** vs v0.40 (`80.1 -> 83.7`) via overlapped Q RoPE + expanded CUDA Graphs |
+| `B=2` Concurrent | **`73.7 tok/s`** | `36.9` | **`33.9-40.4 ms`** min | **`+49.8%`** agg vs prev (`49.2`) + zero-stack fused inverse RoPE (`+12-15%`) |
+| `B=4` Concurrent (4 Distinct Prompts) | **`90.2 tok/s`** | `22.5` | **`35.6 ms`** min (`109.5 ms` avg) | **`+19.5%`** agg vs prev (`75.5`) via `use_m64` (`M >= 17`, `2x` less weight BW) |
+| `B=8` Cold (8 Distinct Prompts) | **`114.3 tok/s`** | `14.3` | **`34.5 ms`** min (**`140.4 ms`** avg) | **`-21.5%`** `B=8` TTFT (`178.8 -> 140.4 ms`) + zero-stack fused inverse RoPE |
+| `B=8` Warm (Multi-Slot Prefix Cache) | **`123.5 tok/s`** | `15.4` | **`140.4-178.8 ms`** (`-58%`) | **`+14.2%`** agg vs prev (`108.1`) / **`3.17x`** vs serialized |
 
 ---
 

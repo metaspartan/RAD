@@ -1475,6 +1475,19 @@ extern "C" __global__ void rewind_single_all_slots_k(const uint64_t* __restrict_
     int i = blockIdx.x * blockDim.x + threadIdx.x;
     int sl = blockIdx.y;
     const uint64_t* sp = slot_ptrs + (size_t)sl * 8;
+    if (idx < 0) {
+        if (i < kv_n) {
+            size_t d_off = (size_t)su * kv_n + i;
+            reinterpret_cast<float*>(sp[1])[d_off] = 0.0f;
+            reinterpret_cast<float*>(sp[3])[d_off] = 0.0f;
+        }
+        if (i < e_n) {
+            size_t d_off = (size_t)su * e_n + i;
+            reinterpret_cast<float*>(sp[5])[d_off] = 0.0f;
+            reinterpret_cast<float*>(sp[7])[d_off] = 0.0f;
+        }
+        return;
+    }
     if (i < kv_n) {
         size_t s_off = (size_t)idx * kv_n + i;
         size_t d_off = (size_t)su * kv_n + i;

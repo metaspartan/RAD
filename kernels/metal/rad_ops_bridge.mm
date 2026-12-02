@@ -749,7 +749,7 @@ int rad_gemm_q8_0_sudot4(hipStream_t s, const uint8_t* w, const void* xq, float*
                 rad_mtl_dispatch(s, "mtl_nax_gemm_q8_0_tp_f16_b16", cdiv(n, 64), 1, 1, 128, 1, 1, fbufs, 3, &p, sizeof(p));
             } else if (b <= 32) {
                 rad_mtl_dispatch(s, "mtl_nax_gemm_q8_0_tp_f16_b32", cdiv(n, 128), 1, 1, 128, 1, 1, fbufs, 3, &p, sizeof(p));
-            } else if (prefill_i8_enabled() && b >= 512 && (k & 63) == 0 && (n & 63) == 0) {
+            } else if (((g_flux_i8_mode != 0 && b >= 64) || (prefill_i8_enabled() && b >= 256)) && (k & 63) == 0 && (n & 63) == 0) {
                 Xf16Slot* slot = find_xf16_slot_entry(xq);
                 if (slot != nullptr) {
                     void* xi8_p = nullptr;
@@ -1331,7 +1331,7 @@ static int dispatch_attn_uni(
     if (((!is_multi && B >= 32) || is_multi >= 4) && dh == 128 && rad_mtl_has_nax()) {
         int k_len = (is_multi > 0) ? is_multi : B;
         uint32_t nu = (is_multi > 0) ? (uint32_t)(B / k_len) : 1u;
-        const char* akn = (is_q8kv != 0 && (is_multi >= 4 || B >= 64)) ? "mtl_nax_attn_prefill_q8_64" : "mtl_nax_attn_prefill_32x64";
+        const char* akn = (is_q8kv != 0 && (is_multi >= 4 || B >= 32)) ? "mtl_nax_attn_prefill_q8_64" : "mtl_nax_attn_prefill_32x64";
         if (out_q8 == 1) {
             void* xh = alloc_xf16_slot(out_buf, (size_t)(B + 64) * (size_t)(n_head * dh) * 2u);
             const void* fbufs[12] = {q, r, sinks, rel_bias, kc, vc, ks, vs, gate, d_pos0, d_seq_ids, xh};
@@ -1795,6 +1795,7 @@ int rad_logits_topk64_batch(hipStream_t s, const float* logits, int vocab_padded
 }
 
 int rad_rewind_single_all_slots(hipStream_t s, const uint64_t* slot_ptrs, int su, int idx, int n_slots, int kv_n, int e_n) {
+    if (idx < 0) return -1;
     bool idle = rad_mtl_stream_idle(s) != 0;
     size_t kv_b = (size_t)kv_n * 4u, e_b = (size_t)e_n * 4u;
     for (int sl = 0; sl < n_slots; ++sl) {

@@ -857,6 +857,75 @@ extern "C" __global__ void cu_dequant_i32_to_f32_k(const int32_t* __restrict__ C
         (float)cv.w * sv.w * s);
 }
 
+extern "C" __global__ void cu_dequant_q8_0_to_i8_k(const uint8_t* __restrict__ W, int8_t* __restrict__ Wi8, float* __restrict__ sw, int n, int k) {
+    int r = blockIdx.x;
+    if (r >= n) return;
+    int tid = threadIdx.x, lane = tid & 31, wid = tid >> 5, nblk = k >> 5;
+    const uint8_t* wr = W + (size_t)r * (size_t)nblk * 34u;
+    float amax = 0.0f;
+    for (int b = tid; b < nblk; b += 128) {
+        const uint8_t* bp = wr + (size_t)b * 34u;
+        uint16_t dh_bits = (uint16_t)bp[0] | ((uint16_t)bp[1] << 8);
+        float d = __half2float(*reinterpret_cast<const half*>(&dh_bits));
+        int bm = 0;
+        for (int j = 0; j < 32; ++j) {
+            int v = (int)((int8_t)bp[2 + j]);
+            int av = v < 0 ? -v : v;
+            if (av > bm) bm = av;
+        }
+        amax = fmaxf(amax, fabsf(d) * (float)bm);
+    }
+    amax = ops_warp_max(amax);
+    __shared__ float sm[4];
+    if (lane == 0) sm[wid] = amax;
+    __syncthreads();
+    if (wid == 0) {
+        float g = (lane < 4) ? sm[lane] : 0.0f;
+        g = fmaxf(g, __shfl_xor_sync(0xffffffffu, g, 2));
+        g = fmaxf(g, __shfl_xor_sync(0xffffffffu, g, 1));
+        if (lane == 0) {
+            sm[0] = (g > 1e-8f) ? (127.0f / g) : 0.0f;
+            sw[r] = g * (1.0f / 127.0f);
+        }
+    }
+    __syncthreads();
+    float inv = sm[0];
+    int8_t* dst = Wi8 + (size_t)r * k;
+    for (int b = tid; b < nblk; b += 128) {
+        const uint8_t* bp = wr + (size_t)b * 34u;
+        uint16_t dh_bits = (uint16_t)bp[0] | ((uint16_t)bp[1] << 8);
+        float sc = __half2float(*reinterpret_cast<const half*>(&dh_bits)) * inv;
+        int8_t* db = dst + (size_t)b * 32u;
+        for (int j = 0; j < 32; ++j) {
+            int q = __float2int_rn(sc * (float)((int8_t)bp[2 + j]));
+            db[j] = (int8_t)(q > 127 ? 127 : (q < -127 ? -127 : q));
+        }
+    }
+}
+
+static bool get_q8_as_i8(cudaStream_t s, const uint8_t* w, int n, int k, CuW8Entry& out) {
+    auto it = g_cu_q4_i8_cache.find(w);
+    if (it != g_cu_q4_i8_cache.end()) {
+        out = it->second;
+        return true;
+    }
+    size_t w_bytes = (size_t)n * (size_t)k;
+    size_t s_bytes = (size_t)n * sizeof(float);
+    if (g_cu_q4_i8_bytes + w_bytes + s_bytes > kMaxQ4I8Cache) return false;
+    int8_t* wi8 = nullptr;
+    float* sw = nullptr;
+    if (cudaMalloc(&wi8, w_bytes) != cudaSuccess) return false;
+    if (cudaMalloc(&sw, s_bytes) != cudaSuccess) {
+        cudaFree(wi8);
+        return false;
+    }
+    cu_dequant_q8_0_to_i8_k<<<n, 128, 0, s>>>(w, wi8, sw, n, k);
+    out = CuW8Entry{wi8, sw};
+    g_cu_q4_i8_cache[w] = out;
+    g_cu_q4_i8_bytes += w_bytes + s_bytes;
+    return true;
+}
+
 static bool get_q4_as_i8(cudaStream_t s, const uint8_t* w, int n, int k, CuW8Entry& out) {
     auto it = g_cu_q4_i8_cache.find(w);
     if (it != g_cu_q4_i8_cache.end()) {
@@ -1040,6 +1109,35 @@ int rad_gemm_q8_0_sudot4(void* s_v, const uint8_t* w, const void* xq, float* y, 
     }
     cudaStreamCaptureStatus cstat = cudaStreamCaptureStatusNone;
     bool capturing = (cudaStreamIsCapturing(s, &cstat) == cudaSuccess && cstat != cudaStreamCaptureStatusNone);
+    if (b >= 128 && !capturing && (k & 31) == 0 && (n & 3) == 0) {
+        CuW8Entry we;
+        if (get_q8_as_i8(s, w, n, k, we)) {
+            int8_t* xi8 = grow_typed(g_cu_tmp_xi8, g_cu_tmp_xi8_cap, (size_t)b * k);
+            float* sx = grow_typed(g_cu_tmp_sx, g_cu_tmp_sx_cap, (size_t)b);
+            int32_t* ci32 = grow_typed(g_cu_tmp_ci32, g_cu_tmp_ci32_cap, (size_t)b * n);
+            if (g_cu_xi8_tag != xq || g_cu_xi8_k != k || g_cu_xi8_b != b) {
+                cu_q8_1_to_i8_row_k<<<b, 128, 0, s>>>(reinterpret_cast<const q8_1_blk_ops*>(xq), xi8, sx, k, b);
+                g_cu_xi8_tag = xq;
+                g_cu_xi8_k = k;
+                g_cu_xi8_b = b;
+            }
+            cublasHandle_t h = rad_cuda_cublas_handle(s);
+            int32_t alpha_i = 1;
+            int32_t beta_i = 0;
+            cublasGemmEx(
+                h, CUBLAS_OP_T, CUBLAS_OP_N,
+                n, b, k,
+                &alpha_i,
+                we.w, CUDA_R_8I, k,
+                xi8, CUDA_R_8I, k,
+                &beta_i,
+                ci32, CUDA_R_32I, n,
+                CUBLAS_COMPUTE_32I, CUBLAS_GEMM_DEFAULT_TENSOR_OP);
+            int n4 = n >> 2;
+            cu_dequant_i32_to_f32_k<<<dim3((n4 + 255) / 256, b), dim3(256), 0, s>>>(ci32, we.sw, sx, y, n, b);
+            return 0;
+        }
+    }
     if (b >= 32 && !capturing) {
         size_t nblk = (size_t)(k >> 5);
         size_t tot = (size_t)n * nblk;

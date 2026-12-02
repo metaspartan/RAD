@@ -883,3 +883,102 @@ extern "C" int rad_moe_down_conv_add_q8_0(hipStream_t s,
         W, scales, act_in, itop, wtop, conv_w, hist, ffn_inp, cur_out, n_embd, n_ff, n_used);
     return 0;
 }
+
+extern "C" __global__ void rocm_gqa_decode_dpos_k(
+    const float* __restrict__ Q,
+    const __half* __restrict__ K_cache,
+    const __half* __restrict__ V_cache,
+    const int* __restrict__ d_pos,
+    float* __restrict__ O,
+    int n_head, int n_head_kv, int dh, int max_ctx, int swa_window, float softcap)
+{
+    int h = blockIdx.x;
+    if (h >= n_head) return;
+    int seq_len = d_pos[0] + 1;
+    if (seq_len < 1) seq_len = 1;
+    if (seq_len > max_ctx) seq_len = max_ctx;
+    int kv_h = (h * n_head_kv) / n_head;
+    int tid = threadIdx.x;
+    int wid = tid >> 5;
+    int lane = tid & 31;
+    float scale = rsqrtf((float)dh);
+    int k_start = (swa_window > 0 && seq_len > swa_window) ? (seq_len - swa_window) : 0;
+    const float* qh = Q + (size_t)h * dh;
+    __shared__ float sq[256];
+    for (int d = tid; d < dh; d += 128) sq[d] = qh[d] * scale;
+    __syncthreads();
+    float m_w = -1e30f;
+    float l_w = 0.0f;
+    float acc[8];
+    int d_per_lane = (dh + 31) >> 5;
+    for (int i = 0; i < d_per_lane; ++i) acc[i] = 0.0f;
+    for (int pos = k_start + wid; pos < seq_len; pos += 4) {
+        size_t off = ((size_t)pos * n_head_kv + kv_h) * dh;
+        const __half* kp = K_cache + off;
+        const __half* vp = V_cache + off;
+        float dot = 0.0f;
+        for (int i = 0; i < d_per_lane; ++i) {
+            int d = lane + i * 32;
+            if (d < dh) dot = fmaf(sq[d], __half2float(kp[d]), dot);
+        }
+        for (int sft = 16; sft > 0; sft >>= 1) dot += __shfl_xor(dot, sft, 32);
+        if (softcap > 0.0f) dot = softcap * tanhf(dot / softcap);
+        float d2 = dot * 1.4426950408889634f;
+        if (d2 > m_w) {
+            float eo = exp2f(m_w - d2);
+            l_w = fmaf(l_w, eo, 1.0f);
+            m_w = d2;
+            for (int i = 0; i < d_per_lane; ++i) {
+                int d = lane + i * 32;
+                float vv = (d < dh) ? __half2float(vp[d]) : 0.0f;
+                acc[i] = fmaf(acc[i], eo, vv);
+            }
+        } else {
+            float ec = exp2f(d2 - m_w);
+            l_w += ec;
+            for (int i = 0; i < d_per_lane; ++i) {
+                int d = lane + i * 32;
+                float vv = (d < dh) ? __half2float(vp[d]) : 0.0f;
+                acc[i] = fmaf(ec, vv, acc[i]);
+            }
+        }
+    }
+    __shared__ float sm_m[4];
+    __shared__ float sm_l[4];
+    __shared__ float sm_o[4 * 256];
+    if (lane == 0) {
+        sm_m[wid] = m_w;
+        sm_l[wid] = l_w;
+    }
+    for (int i = 0; i < d_per_lane; ++i) {
+        int d = lane + i * 32;
+        if (d < dh) sm_o[wid * 256 + d] = acc[i];
+    }
+    __syncthreads();
+    if (tid < dh) {
+        float mg = fmaxf(fmaxf(sm_m[0], sm_m[1]), fmaxf(sm_m[2], sm_m[3]));
+        float w0 = exp2f(sm_m[0] - mg);
+        float w1 = exp2f(sm_m[1] - mg);
+        float w2 = exp2f(sm_m[2] - mg);
+        float w3 = exp2f(sm_m[3] - mg);
+        float denom = sm_l[0] * w0 + sm_l[1] * w1 + sm_l[2] * w2 + sm_l[3] * w3;
+        float inv = (denom > 0.0f) ? (1.0f / denom) : 0.0f;
+        for (int d = tid; d < dh; d += 128) {
+            float o = sm_o[0 * 256 + d] * w0 + sm_o[1 * 256 + d] * w1
+                    + sm_o[2 * 256 + d] * w2 + sm_o[3 * 256 + d] * w3;
+            O[(size_t)h * dh + d] = o * inv;
+        }
+    }
+}
+
+extern "C" int rad_llm_prepack_q2_0(hipStream_t s, const uint8_t* w, int n, int k) {
+    (void)s; (void)w; (void)n; (void)k;
+    return 0;
+}
+
+extern "C" int rad_llm_gqa_decode_dpos(hipStream_t s, const float* q, const uint16_t* kc, const uint16_t* vc, float* out, const int* d_pos, int n_head, int n_head_kv, int dh, int max_ctx, int swa_window, float softcap) {
+    rocm_gqa_decode_dpos_k<<<dim3(n_head), dim3(128), 0, s>>>(
+        q, reinterpret_cast<const __half*>(kc), reinterpret_cast<const __half*>(vc),
+        d_pos, out, n_head, n_head_kv, dh, max_ctx, swa_window, softcap);
+    return 0;
+}
