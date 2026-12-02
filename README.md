@@ -2,7 +2,7 @@
 
 **RAD** is a native multimodal LLM, VLM, image, and video inference engine written in **Rust**, **Metal 4 / 4.1**, **ROCm/HIP**, and **CUDA**, with zero external inference framework dependencies.
 
-![RAD Cross-Hardware & Cross-Engine Speedup Overview](assets/rad_hardware_overview.svg)
+![Inkling-2-Mini + DFlash 2: RAD vs. Other Engines Across Hardware](assets/rad_hardware_overview.svg)
 
 ## Supported Hardware
 

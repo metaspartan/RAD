@@ -1,6 +1,6 @@
 # RAD Benchmarks
 
-![RAD Cross-Hardware & Cross-Engine Speedup Overview](../assets/rad_hardware_overview.svg)
+![Inkling-2-Mini + DFlash 2: RAD vs. Other Engines Across Hardware](../assets/rad_hardware_overview.svg)
 
 ## Apple M5 Max (40-Core, Metal 4 / 4.1 NAX)
 
