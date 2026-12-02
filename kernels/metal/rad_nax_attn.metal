@@ -1565,28 +1565,30 @@ kernel void mtl_nax_attn_prefill_q8_64(
     const device int* d_seq_ids [[buffer(10)]],
     device uchar* out_buf [[buffer(11)]],
     constant AttnUniParams& p [[buffer(12)]],
-    uint2 tgid [[threadgroup_position_in_grid]],
+    uint3 tgid [[threadgroup_position_in_grid]],
     uint tid [[thread_index_in_threadgroup]],
     ushort lane [[thread_index_in_simdgroup]],
     ushort sg [[simdgroup_index_in_threadgroup]])
 {
-    (void)d_seq_ids;
     int h = int(tgid.x);
-    int bt0 = int(tgid.y) * 32;
-    if (h >= p.n_head || bt0 >= p.B) return;
-    int nt = min(32, p.B - bt0);
+    int k_len = (p.is_multi > 0) ? p.is_multi : p.B;
+    int k_off = int(tgid.y) * 32;
+    int u = (p.is_multi > 0) ? int(tgid.z) : 0;
+    if (h >= p.n_head || k_off >= k_len) return;
+    int nt = min(32, k_len - k_off);
+    int bt0 = u * k_len + k_off;
     int kv_h = h / (p.n_head / p.n_head_kv);
     int q_dim = p.n_head * 128;
     int r_dim = p.n_head * p.d_rel;
     constexpr float kLog2E = 1.44269504f;
     float q_scale = rsqrt(128.0f) * kLog2E;
 
-    int pos0 = *d_pos0;
-    int p0 = pos0 + bt0;
-    int p_last = pos0 + bt0 + nt - 1;
+    int seq = (p.is_multi > 0) ? d_seq_ids[bt0] : 0;
+    int p0 = (p.is_multi > 0) ? d_pos0[bt0] : ((*d_pos0) + k_off);
+    int p_last = p0 + nt - 1;
     int t_start = p.is_swa ? max(0, p0 - p.swa_window + 1) : 0;
     int t_end = p_last + 1;
-    ulong head_slot_base = ulong(kv_h) * ulong(p.max_ctx);
+    ulong head_slot_base = (ulong(seq) * ulong(p.n_head_kv) + ulong(kv_h)) * ulong(p.max_ctx);
 
     alignas(16) threadgroup int8_t q_i8[32 * 128];
     alignas(16) threadgroup half p_tg[32 * 64];

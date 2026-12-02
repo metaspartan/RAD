@@ -646,7 +646,10 @@ int rad_gemm_q4_0_sudot4(hipStream_t s, const uint8_t* w, const void* xq, float*
                         rad_mtl_dispatch(s, "mtl_nax_q4_0_tp_dequant_i8", cdiv(n, 32), 1, 1, 128, 1, 1, qwbufs, 3, &p, sizeof(p));
                     }
                     const void* ibufs[5] = {wi8, xi8_p, y, sw, sx_p};
-                    if (g_flux_i8_mode != 0 && n >= 16384 && b >= 256 && (k & 127) == 0) {
+                    if (g_flux_i8_mode != 0 && n >= 16384 && b >= 256 && (n & 127) == 0 && (k & 127) == 0) {
+                        g_flux_f16_tag = y;
+                        rad_mtl_dispatch(s, "mtl_nax_gemm_i8_64x128_4sg_dyn_f16", cdiv(n, 128), cdiv(b, 64), 1, 128, 1, 1, ibufs, 5, &p, sizeof(p));
+                    } else if (g_flux_i8_mode != 0 && n >= 16384 && b >= 256 && (k & 127) == 0) {
                         g_flux_f16_tag = y;
                         rad_mtl_dispatch(s, "mtl_nax_gemm_i8_128x64_f16", 16, cdiv((int)(cdiv(n, 64) * cdiv(b, 128)), 16), 1, 128, 1, 1, ibufs, 5, &p, sizeof(p));
                     } else if ((n & 127) == 0 && b >= 256 && (n <= 8192 || g_flux_i8_mode != 0)) {
@@ -1322,16 +1325,18 @@ static int dispatch_attn_uni(
 ) {
     const void* bufs[12] = {q, r, sinks, rel_bias, kc, vc, ks, vs, gate, d_pos0, d_seq_ids, out_buf};
     AttnUniParams p{n_head, n_head_kv, dh, d_rel, rel_extent, swa_window, is_swa, max_ctx, B, gate != nullptr ? 1 : 0, is_q8kv, out_q8, is_multi};
-    if (!is_multi && B >= 32 && dh == 128 && rad_mtl_has_nax()) {
-        const char* akn = (is_q8kv != 0 && B >= 64) ? "mtl_nax_attn_prefill_q8_64" : "mtl_nax_attn_prefill_32x64";
+    if (((!is_multi && B >= 32) || is_multi >= 4) && dh == 128 && rad_mtl_has_nax()) {
+        int k_len = (is_multi > 0) ? is_multi : B;
+        uint32_t nu = (is_multi > 0) ? (uint32_t)(B / k_len) : 1u;
+        const char* akn = (is_q8kv != 0 && (is_multi >= 4 || B >= 64)) ? "mtl_nax_attn_prefill_q8_64" : "mtl_nax_attn_prefill_32x64";
         if (out_q8 == 1) {
             void* xh = alloc_xf16_slot(out_buf, (size_t)(B + 64) * (size_t)(n_head * dh) * 2u);
             const void* fbufs[12] = {q, r, sinks, rel_bias, kc, vc, ks, vs, gate, d_pos0, d_seq_ids, xh};
             AttnUniParams fp = p;
             fp.out_q8 = 2;
-            rad_mtl_dispatch(s, akn, (uint32_t)n_head, cdiv(B, 32), 1, 128, 1, 1, fbufs, 12, &fp, sizeof(fp));
+            rad_mtl_dispatch(s, akn, (uint32_t)n_head, cdiv(k_len, 32), nu, 128, 1, 1, fbufs, 12, &fp, sizeof(fp));
         } else {
-            rad_mtl_dispatch(s, akn, (uint32_t)n_head, cdiv(B, 32), 1, 128, 1, 1, bufs, 12, &p, sizeof(p));
+            rad_mtl_dispatch(s, akn, (uint32_t)n_head, cdiv(k_len, 32), nu, 128, 1, 1, bufs, 12, &p, sizeof(p));
         }
         return 0;
     }
@@ -1438,13 +1443,13 @@ int rad_attn_multi_gated_q8(hipStream_t s, const float* q, const float* r, const
     return dispatch_attn_uni(s, q, r, sinks, rel_bias, kc_pool, vc_pool, nullptr, nullptr, gate, d_positions, d_seq_ids, out_q8, n_head, n_head_kv, dh, d_rel, rel_extent, swa_window, is_swa, max_ctx, b, 0, 1, 1);
 }
 int rad_attn_multi_gated_flash(hipStream_t s, const float* q, const float* r, const float* sinks, const float* rel_bias, const uint16_t* kc_pool, const uint16_t* vc_pool, const float* gate, const int* d_seq_ids, const int* d_positions, float* out, int n_head, int n_head_kv, int dh, int d_rel, int rel_extent, int swa_window, int is_swa, int max_ctx, int n_users, int k_len) {
-    return dispatch_attn_uni(s, q, r, sinks, rel_bias, kc_pool, vc_pool, nullptr, nullptr, gate, d_positions, d_seq_ids, out, n_head, n_head_kv, dh, d_rel, rel_extent, swa_window, is_swa, max_ctx, n_users * k_len, 0, 0, 1);
+    return dispatch_attn_uni(s, q, r, sinks, rel_bias, kc_pool, vc_pool, nullptr, nullptr, gate, d_positions, d_seq_ids, out, n_head, n_head_kv, dh, d_rel, rel_extent, swa_window, is_swa, max_ctx, n_users * k_len, 0, 0, k_len);
 }
 int rad_attn_multi_b8_flash_q8_q8kv(hipStream_t s, const float* q, const float* r, const float* sinks, const float* rel_bias, const int8_t* kc_pool, const int8_t* vc_pool, const uint16_t* ks_pool, const uint16_t* vs_pool, const float* gate, const int* d_seq_ids, const int* d_positions, void* out_q8, int n_head, int n_head_kv, int dh, int d_rel, int rel_extent, int max_ctx, int n_users, int k_len) {
-    return dispatch_attn_uni(s, q, r, sinks, rel_bias, kc_pool, vc_pool, ks_pool, vs_pool, gate, d_positions, d_seq_ids, out_q8, n_head, n_head_kv, dh, d_rel, rel_extent, max_ctx, 0, max_ctx, n_users * k_len, 1, 1, 1);
+    return dispatch_attn_uni(s, q, r, sinks, rel_bias, kc_pool, vc_pool, ks_pool, vs_pool, gate, d_positions, d_seq_ids, out_q8, n_head, n_head_kv, dh, d_rel, rel_extent, max_ctx, 0, max_ctx, n_users * k_len, 1, 1, k_len);
 }
 int rad_attn_multi_gated_flash_q8kv(hipStream_t s, const float* q, const float* r, const float* sinks, const float* rel_bias, const int8_t* kc_pool, const int8_t* vc_pool, const uint16_t* ks_pool, const uint16_t* vs_pool, const float* gate, const int* d_seq_ids, const int* d_positions, float* out, int n_head, int n_head_kv, int dh, int d_rel, int rel_extent, int max_ctx, int n_users, int k_len) {
-    return dispatch_attn_uni(s, q, r, sinks, rel_bias, kc_pool, vc_pool, ks_pool, vs_pool, gate, d_positions, d_seq_ids, out, n_head, n_head_kv, dh, d_rel, rel_extent, max_ctx, 0, max_ctx, n_users * k_len, 1, 0, 1);
+    return dispatch_attn_uni(s, q, r, sinks, rel_bias, kc_pool, vc_pool, ks_pool, vs_pool, gate, d_positions, d_seq_ids, out, n_head, n_head_kv, dh, d_rel, rel_extent, max_ctx, 0, max_ctx, n_users * k_len, 1, 0, k_len);
 }
 int rad_attn_multi_gated_q8_q8kv(hipStream_t s, const float* q, const float* r, const float* sinks, const float* rel_bias, const int8_t* kc_pool, const int8_t* vc_pool, const uint16_t* ks_pool, const uint16_t* vs_pool, const float* gate, const int* d_seq_ids, const int* d_positions, void* out_q8, int n_head, int n_head_kv, int dh, int d_rel, int rel_extent, int max_ctx, int b) {
     return dispatch_attn_uni(s, q, r, sinks, rel_bias, kc_pool, vc_pool, ks_pool, vs_pool, gate, d_positions, d_seq_ids, out_q8, n_head, n_head_kv, dh, d_rel, rel_extent, max_ctx, 0, max_ctx, b, 1, 1, 1);

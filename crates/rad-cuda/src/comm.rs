@@ -429,17 +429,23 @@ impl Tp2Comm {
             return Ok(());
         };
         if self.rank == 0 {
-            let len = (data.len() as u32).to_le_bytes();
-            s.write_all(&len)?;
-            let bytes = unsafe { std::slice::from_raw_parts(data.as_ptr() as *const u8, data.len() * 4) };
-            s.write_all(bytes)?;
+            let n = data.len();
+            let mut framed = Vec::with_capacity(4 + n * 4);
+            framed.extend_from_slice(&(n as u32).to_le_bytes());
+            if n > 0 {
+                let bytes = unsafe { std::slice::from_raw_parts(data.as_ptr() as *const u8, n * 4) };
+                framed.extend_from_slice(bytes);
+            }
+            s.write_all(&framed)?;
         } else {
             let mut lbuf = [0u8; 4];
             s.read_exact(&mut lbuf)?;
             let n = u32::from_le_bytes(lbuf) as usize;
             data.resize(n, 0);
-            let bytes = unsafe { std::slice::from_raw_parts_mut(data.as_mut_ptr() as *mut u8, n * 4) };
-            s.read_exact(bytes)?;
+            if n > 0 {
+                let bytes = unsafe { std::slice::from_raw_parts_mut(data.as_mut_ptr() as *mut u8, n * 4) };
+                s.read_exact(bytes)?;
+            }
         }
         Ok(())
     }

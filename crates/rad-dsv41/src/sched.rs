@@ -343,6 +343,29 @@ pub fn run_scheduler_loop(
             }
             if max_slots > 1 {
                 std::thread::sleep(Duration::from_millis(1));
+                while let Ok(job) = job_rx.try_recv() {
+                    metrics.requests_queued.fetch_sub(1, Ordering::Relaxed);
+                    if let Some(pj) = prepare_job(job, &tok, &eng, &metrics) {
+                        pending.push_back(pj);
+                    }
+                }
+                if pending.len() >= 2 && pending.len() < max_slots {
+                    let mut extra = 0u8;
+                    while extra < 3 && pending.len() < max_slots {
+                        let before = pending.len();
+                        std::thread::sleep(Duration::from_millis(1));
+                        while let Ok(job) = job_rx.try_recv() {
+                            metrics.requests_queued.fetch_sub(1, Ordering::Relaxed);
+                            if let Some(pj) = prepare_job(job, &tok, &eng, &metrics) {
+                                pending.push_back(pj);
+                            }
+                        }
+                        if pending.len() == before {
+                            break;
+                        }
+                        extra += 1;
+                    }
+                }
             }
         }
         while let Ok(job) = job_rx.try_recv() {

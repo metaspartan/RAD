@@ -165,6 +165,7 @@ pub(crate) fn prefill_with_drafter(
     Ok((tok, cached_n, prompt_ids.len()))
 }
 
+#[cfg(test)]
 pub(crate) fn prefill_tail_bucket(n: usize) -> usize {
     if n <= 8 { 8 }
     else if n <= 12 { 12 }
@@ -289,14 +290,14 @@ pub(crate) fn run_scheduler(
     let mut pending: VecDeque<GenJob> = VecDeque::new();
     let spec_k = drafter.as_ref().map(|d| d.spec_k()).unwrap_or(4);
     let env_multi_k: Option<usize> = std::env::var("RAD_MULTI_K").ok().and_then(|s| s.parse().ok());
-    let mut multi_acc_ema = 4.5f32;
+    let mut multi_acc_ema = 3.6f32;
     let mut drafter_inj_pending = false;
     let mut catchup_streak = 0usize;
     sync_kv_metrics(&engine, &metrics);
 
     loop {
         if active.is_empty() && prefilling.is_empty() && pending.is_empty() {
-            multi_acc_ema = 4.5f32;
+            multi_acc_ema = 3.6f32;
             metrics.requests_active.store(0, Ordering::Relaxed);
             metrics.requests_queued.store(0, Ordering::Relaxed);
             metrics.requests_prefilling.store(0, Ordering::Relaxed);
@@ -305,6 +306,23 @@ pub(crate) fn run_scheduler(
                     pending.push_back(job);
                     if max_seqs > 1 {
                         std::thread::sleep(std::time::Duration::from_millis(1));
+                        while let Ok(j) = rx.try_recv() {
+                            pending.push_back(j);
+                        }
+                        if pending.len() >= 2 && pending.len() < max_seqs {
+                            let mut extra = 0u8;
+                            while extra < 4 && pending.len() < max_seqs {
+                                let before = pending.len();
+                                std::thread::sleep(std::time::Duration::from_millis(1));
+                                while let Ok(j) = rx.try_recv() {
+                                    pending.push_back(j);
+                                }
+                                if pending.len() == before {
+                                    break;
+                                }
+                                extra += 1;
+                            }
+                        }
                     }
                 }
                 None => break,
@@ -482,15 +500,14 @@ pub(crate) fn run_scheduler(
                     let rem = pf.job.prompt_ids.len().saturating_sub(pf.offset);
                     if rem >= 1 && rem <= 128 {
                         let cand_max = max_rem.max(rem);
-                        let cand_k = prefill_tail_bucket(cand_max);
-                        if (short_cnt + 1) <= 16 && (short_cnt + 1) * cand_k <= engine.multi_verify_cap {
+                        if (short_cnt + 1) <= 16 && (short_cnt + 1) * cand_max <= engine.multi_verify_cap {
                             short_cnt += 1;
                             max_rem = cand_max;
                         }
                     }
                 }
                 if short_cnt >= 2 {
-                    let k_pad = prefill_tail_bucket(max_rem);
+                    let k_pad = max_rem;
                     let mut batch_pfs: Vec<PrefillSlot> = Vec::with_capacity(short_cnt);
                     let mut rest_pfs: VecDeque<PrefillSlot> = VecDeque::with_capacity(prefilling.len());
                     while let Some(pf) = prefilling.pop_front() {
@@ -527,9 +544,14 @@ pub(crate) fn run_scheduler(
                             } else {
                                 None
                             };
+                            #[cfg(not(target_os = "macos"))]
                             if let Some(ds) = drafter.as_ref().and_then(|d| d.stream_opt()) {
                                 let _ = engine.rewind_verify_multi_on(&seq_ids, &actual_lens, k_pad, ds, false);
                             } else {
+                                let _ = engine.rewind_verify_multi(&seq_ids, &actual_lens, k_pad);
+                            }
+                            #[cfg(target_os = "macos")]
+                            {
                                 let _ = engine.rewind_verify_multi(&seq_ids, &actual_lens, k_pad);
                             }
                             let mut df_spans: Vec<(usize, usize, i32, usize)> = Vec::new();
@@ -1246,23 +1268,23 @@ pub(crate) fn run_scheduler(
                     ek.min(spec_k).min(max_user_k).max(4)
                 } else {
                     let adapt_k = if n_u >= 8 && spec_k >= 8 {
-                        if multi_acc_ema < 3.8 {
+                        if multi_acc_ema < 4.4 {
                             4
-                        } else if multi_acc_ema < 5.2 {
+                        } else if multi_acc_ema < 5.6 {
                             6
                         } else {
                             8
                         }
                     } else if n_u >= 5 && spec_k >= 8 {
-                        if multi_acc_ema < 3.4 {
+                        if multi_acc_ema < 3.8 {
                             4
-                        } else if multi_acc_ema < 4.6 {
+                        } else if multi_acc_ema < 5.0 {
                             6
                         } else {
                             8
                         }
                     } else if n_u >= 4 && spec_k >= 8 {
-                        if multi_acc_ema < 2.6 {
+                        if multi_acc_ema < 2.8 {
                             4
                         } else {
                             8
@@ -1345,9 +1367,14 @@ pub(crate) fn run_scheduler(
                         outs.push(tok_out);
                     }
                     if let Some(ref mut d) = drafter {
+                        #[cfg(not(target_os = "macos"))]
                         if let Some(ds) = d.stream_opt() {
                             engine.rewind_verify_multi_on(&seq_ids, &emits, multi_k, ds, false)?;
                         } else {
+                            engine.rewind_verify_multi(&seq_ids, &emits, multi_k)?;
+                        }
+                        #[cfg(target_os = "macos")]
+                        {
                             engine.rewind_verify_multi(&seq_ids, &emits, multi_k)?;
                         }
                         let mut inj_seqs = Vec::with_capacity(active.len());

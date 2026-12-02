@@ -813,7 +813,7 @@ impl InklingEngine {
                     sl.max_ctx as i32, self.cfg.qk_clip, self.cfg.rel_clip, self.cfg.log_floor, self.cfg.log_alpha,
                 );
             }
-            if !cfg!(target_os = "macos") && multi_k >= 8 && self.cfg.n_head == self.cfg.n_head_kv * 3 && self.cfg.dh == 128 {
+            if ((cfg!(target_os = "macos") && multi_k >= 4) || (!cfg!(target_os = "macos") && multi_k >= 8)) && self.cfg.n_head == self.cfg.n_head_kv * 3 && self.cfg.dh == 128 {
                 let n_users = (b / multi_k) as i32;
                 ops::rad_attn_multi_gated_flash(
                     s, q, r, sinks, l.attn_rel_bias.ptr as *const f32,

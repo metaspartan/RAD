@@ -109,7 +109,7 @@ pub struct Dsv41Engine {
     pub mtp_ffn_graphs: HashMap<usize, CudaCapturedGraph>,
     pub mtp_multi_attn_graphs: HashMap<(usize, usize, usize), CudaCapturedGraph>,
     pub mtp_multi_ffn_graphs: HashMap<(usize, usize), CudaCapturedGraph>,
-    pub mtp_multi_head_graphs: HashMap<usize, CudaCapturedGraph>,
+    pub mtp_multi_head_graphs: HashMap<(usize, usize), CudaCapturedGraph>,
     pub head_mtp_graphs: HashMap<usize, CudaCapturedGraph>,
     pub head_multi_graphs: HashMap<(usize, usize), CudaCapturedGraph>,
     pub mtp_head_graph: Option<CudaCapturedGraph>,

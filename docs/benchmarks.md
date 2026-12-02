@@ -78,26 +78,36 @@ End-to-end wall time including Qwen3 text encoding (cold prompt + 16-entry LRU w
 
 | Resolution | Steps | RAD (Cold Prompt TE) | `mflux 0.24.0` (`MLX 0.32.5`) | RAD FP16 Baseline | Speedup vs `mflux` |
 | --- | ---: | ---: | ---: | ---: | ---: |
-| `512x512` | 4 | **`0.70 s`** *(`0.62 s` warm TE)* | `1.01 s` | `1.58 s` | **`1.44x`** *(`1.63x` warm)* |
+| `512x512` | 4 | **`0.70 s`** *(`0.53 s` warm TE)* | `1.01 s` | `1.58 s` | **`1.44x`** *(`1.91x` warm)* |
 | `512x512` | 16 | **`2.36 s`** | `3.40 s` | `3.91 s` | **`1.44x`** |
-| `1024x1024` | 4 | **`2.45 s`** *(`2.06 s` warm TE)* | `4.68 s` | `4.80 s` | **`1.91x`** *(`2.27x` warm)* |
-| `1024x1024` | 16 | **`8.71 s`** | `16.46 s` | `16.74 s` | **`1.89x`** |
-| `2048x2048` (`2K`) | 4 | **`14.56 s`** | `31.86 s` | `38.63 s` | **`2.19x`** |
+| `1024x1024` | 4 | **`2.35 s`** *(`2.06 s` warm TE, `418 ms` VAE)* | `4.68 s` | `4.80 s` | **`1.99x`** *(`2.27x` warm)* |
+| `1024x1024` | 16 | **`7.57 s`** | `16.46 s` | `16.74 s` | **`2.17x`** |
+| `2048x2048` (`2K`) | 4 | **`13.43 s`** *(`1.77 s` VAE)* | `31.86 s` | `38.63 s` | **`2.37x`** |
 | `3840x2160` (`4K`) | 4 | **`49.54 s`** | `89.28 s` | `109.40 s` | **`1.80x`** |
 
 ### FLUX.3 Klein 5.6B Cross-Hardware Generation Timings (AMD R9700 ROCm & NVIDIA DGX Spark CUDA)
 
-End-to-end warm HTTP PNG generation (same `flux-3-image-klein-Q4_K_M.gguf` + VAE + Qwen3 text encoder, zero-copy stored-deflate PNG):
+End-to-end PNG generation (same `flux-3-image-klein-Q4_K_M.gguf` + VAE + Qwen3 text encoder, zero-copy stored-deflate PNG; W8A8 INT8 WMMA/cuBLAS DiT + cached `Xi8` activation reuse across `Q/K/V/ff_in` + W8A8 INT8 `rad_vae_conv2d` on ROCm & CUDA):
 
-| Resolution | Steps | AMD R9700 Baseline -> **Wave 7 (W8A8 WMMA128 + Head-Major FP16 FA)** | NVIDIA DGX Spark Baseline -> **Wave 7 (W8A8 INT8 cuBLAS + Pure-Reg PTX FA2)** |
+| Resolution | Steps | AMD R9700 Baseline -> **v0.39 (W8A8 WMMA DiT + W8A8 CHW VAE)** | NVIDIA DGX Spark Baseline -> **v0.39 (W8A8 INT8 cuBLAS DiT + W8A8 VAE)** |
 | --- | ---: | ---: | ---: |
-| `512x512` | 4 | `0.864 s` -> **`0.782 s`** (`1.10x`) | `2.065 s` -> **`1.055 s`** (**`1.96x`**) |
-| `512x512` | 16 | `2.755 s` -> **`2.421 s`** (`1.14x`) | `7.404 s` -> **`3.351 s`** (**`2.21x`**) |
-| `1024x1024` | 4 | `3.896 s` -> **`3.509 s`** (`1.11x`) | `9.776 s` -> **`4.610 s`** (**`2.12x`**) |
-| `1024x1024` | 16 | `12.690 s` -> **`11.121 s`** (`1.14x`) | `35.608 s` -> **`14.842 s`** (**`2.40x`**) |
-| `2048x2048` (`2K`) | 4 | `28.287 s` -> **`24.650 s`** (`1.15x`) | **`42.588 s`** |
-| `3840x2160` (`4K`) | 4 | `105.985 s` -> **`73.716 s`** (**`1.44x`**) | **`143.608 s`** |
-| Cold Pipeline Load | - | **`3.49 s`** | **`4.48 s`** |
+| `512x512` | 4 | `0.864 s` -> **`0.77 s`** (`1.12x`, `201 ms` VAE) | `2.065 s` -> **`1.055 s`** warm / `1.89 s` cold (`1.96x`) |
+| `512x512` | 16 | `2.755 s` -> **`2.421 s`** (`1.14x`) | `7.404 s` -> **`3.351 s`** (`2.21x`) |
+| `1024x1024` | 4 | `3.896 s` -> **`3.35 s`** (`1.16x`, `824 ms` VAE) | `9.776 s` -> **`4.610 s`** warm / `5.56 s` cold (`2.12x`) |
+| `1024x1024` | 16 | `12.690 s` -> **`11.121 s`** (`1.14x`) | `35.608 s` -> **`14.842 s`** (`2.40x`) |
+| `2048x2048` (`2K`) | 4 | `28.287 s` -> **`23.42 s`** (`1.21x`, `4.02 s` VAE) | **`42.588 s`** warm / `43.34 s` cold |
+| `3840x2160` (`4K`) | 4 | `105.985 s` -> **`73.716 s`** (`1.44x`) | **`143.608 s`** |
+| Cold Pipeline Load | - | **`3.46 s`** | **`4.43 s`** |
+
+### MiniMax H3 & H3 Turbo (`rad-video`, 3D DiT + 36-Layer `dh=64` 3D VAE)
+
+Full native Rust + GPU pipeline for MiniMax H3 Base (20-step CFG) and H3 Turbo (4/6/8-step CFG-free): GPU-resident zero-sync `denoise_latents` loop (zero per-step H2D/D2H transfers or CPU patchify/unpatchify), `Bf16` 50-layer `adaln` (`-8.85 GB` VRAM, 2x faster GEMV), dual `cond`/`uncond` text-refiner cache, prompt embedding cache, load-time `H3Vae3D` scale buffers (eliminating 72 blocking GPU syncs per clip), pre-quantized QKV (`3x` fewer quantizations), and zero-padded `dh=64` FlashAttention across Metal NAX Sage2, ROCm RDNA 4 WMMA, and CUDA Blackwell FA2:
+
+| Hardware / Kernel (`H3Vae3D`, `32` heads, `dh=64`) | `seq=1024` | `seq=2048` | `seq=4096` (36-Layer Total) | Parity vs FP32 Reference |
+| --- | ---: | ---: | ---: | ---: |
+| **Apple M5 Max (Metal 4.1 NAX Sage2 INT8)** | **`1.24 ms/layer`** (`0.044 s`) | **`1.68 ms/layer`** (`20.4 TFLOPS`) | **`4.15 ms/layer`** (`33.1 TFLOPS`, **`0.149 s`**) | `cos_sim = 0.999963`, `nan = 0` |
+| **AMD R9700 (ROCm RDNA 4 WMMA FP16)** | **`0.70 ms/layer`** (`0.025 s`) | **`2.51 ms/layer`** (`13.7 TFLOPS`) | **`8.28 ms/layer`** (`16.6 TFLOPS`, **`0.298 s`**) | `cos_sim = 1.000000`, `nan = 0` |
+| **Baseline Scalar `dh=64` Attention** | `68.56 ms/layer` (`2.47 s`) | `274.34 ms/layer` (`9.88 s`) | `1,104.5 ms/layer` (`39.76 s`) | **`133x-267x` speedup** |
 
 ### PrismML Ternary-Bonsai-2.5-27B (`qwen35` Hybrid GDN + Hadamard: `PQ2_0`, `PTQ1_0`, `Q2_0`)
 

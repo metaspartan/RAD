@@ -833,26 +833,48 @@ impl Dsv41Engine {
             }
         }
 
+        let n_steps = n_draft.clamp(1, blk);
+        let n_head = n_users * n_steps;
+        if n_steps < blk {
+            let mut head_idx = Vec::with_capacity(n_head);
+            for u in 0..n_users {
+                for j in 0..n_steps {
+                    head_idx.push((u * blk + j) as i32);
+                }
+            }
+            let hbytes = unsafe { std::slice::from_raw_parts(head_idx.as_ptr() as *const u8, n_head * 4) };
+            self.d_gather_idx.copy_from(hbytes, Some(stream)).map_err(CudaFail)?;
+        }
         if use_graph {
-            if !self.mtp_multi_head_graphs.contains_key(&n_users) {
+            let hkey = (n_users, n_steps);
+            if !self.mtp_multi_head_graphs.contains_key(&hkey) {
                 let (rs, rr) = comm.rdma_ptrs_slot(1).unwrap();
                 let g = unsafe {
                     CudaCapturedGraph::capture(|gs| {
                         cuda_ops::rad_cuda_mhc_sinkhorn_mix_pre_rmsnorm_only(self.d_streams.ptr, rs, rr, self.d_h_coeff.ptr as *const f32, self.d_pre_b.ptr, mtp.final_norm.ptr, self.d_normed.ptr, mi, d as i32, tc.hc_sinkhorn_iters as i32, tc.rms_norm_eps, tc.hc_eps, gs);
-                        self.exl3_proj(self.d_normed.ptr, &self.head, self.d_logits.ptr, mi, 0, gs);
+                        if n_steps < blk {
+                            cuda_ops::rad_cuda_gather_rows_f16(self.d_normed.ptr, self.d_branch_out.ptr, self.d_gather_idx.ptr as *const i32, n_head as i32, d as i32, gs);
+                            self.exl3_proj(self.d_branch_out.ptr, &self.head, self.d_logits.ptr, n_head as i32, 0, gs);
+                        } else {
+                            self.exl3_proj(self.d_normed.ptr, &self.head, self.d_logits.ptr, mi, 0, gs);
+                        }
                     })
                 }
                 .map_err(CudaFail)?;
-                self.mtp_multi_head_graphs.insert(n_users, g);
+                self.mtp_multi_head_graphs.insert(hkey, g);
             }
-            self.mtp_multi_head_graphs.get(&n_users).unwrap().launch_on(stream).map_err(CudaFail)?;
+            self.mtp_multi_head_graphs.get(&hkey).unwrap().launch_on(stream).map_err(CudaFail)?;
         } else {
             unsafe {
-                self.exl3_proj(self.d_normed.ptr, &self.head, self.d_logits.ptr, mi, 0, stream);
+                if n_steps < blk {
+                    cuda_ops::rad_cuda_gather_rows_f16(self.d_normed.ptr, self.d_branch_out.ptr, self.d_gather_idx.ptr as *const i32, n_head as i32, d as i32, stream);
+                    self.exl3_proj(self.d_branch_out.ptr, &self.head, self.d_logits.ptr, n_head as i32, 0, stream);
+                } else {
+                    self.exl3_proj(self.d_normed.ptr, &self.head, self.d_logits.ptr, mi, 0, stream);
+                }
             }
         }
 
-        let n_steps = n_draft.clamp(1, blk);
         let mut outs: Vec<Vec<i32>> = anchors.iter().map(|&a| {
             let mut v = Vec::with_capacity(n_steps + 1);
             v.push(a);
@@ -875,7 +897,7 @@ impl Dsv41Engine {
                     self.d_best_val.ptr,
                     self.d_best_id.ptr,
                     n_users as i32,
-                    blk as i32,
+                    n_steps as i32,
                     j as i32,
                     v_local as i32,
                     m_rank,

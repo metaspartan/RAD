@@ -34,18 +34,18 @@
   <rect x="1" y="1" width="958" height="852" rx="15" fill="none" stroke="#262629" stroke-width="2"/>
 
   <text x="36" y="44" font-family="system-ui, -apple-system, Segoe UI, Roboto, sans-serif" font-size="22" font-weight="700" fill="#f8fafc">RAD Multi-User Continuous Batching: M5 Max, 2x DGX Spark &amp; R9700</text>
-  <text x="36" y="68" font-family="system-ui, -apple-system, Segoe UI, Roboto, sans-serif" font-size="13" fill="#a3a3ab">Aggregate Decode Throughput (tok/s, Higher is Better) &amp; TTFT | Adaptive DFlash 2, Packed Prefill &amp; 4-Slot RDMA TP=2</text>
+  <text x="36" y="68" font-family="system-ui, -apple-system, Segoe UI, Roboto, sans-serif" font-size="13" fill="#a3a3ab">Aggregate Decode Throughput (tok/s) &amp; TTFT | NAX Multi-User FlashAttn, Burst Coalescing &amp; Compact MTP 4-Slot RDMA</text>
 
   <rect x="36" y="88" width="888" height="260" rx="12" fill="#161618" stroke="#262629" stroke-width="1.5"/>
-  <text x="56" y="114" font-family="system-ui, -apple-system, Segoe UI, Roboto, sans-serif" font-size="13" font-weight="700" fill="#34d399">Apple M5 Max (Metal 4.1 NAX) - Inkling-2-Mini + Adaptive DFlash 2 &amp; StandardLlm Continuous Batching</text>
+  <text x="56" y="114" font-family="system-ui, -apple-system, Segoe UI, Roboto, sans-serif" font-size="13" font-weight="700" fill="#34d399">Apple M5 Max (Metal 4.1 NAX) - NAX Multi-User FlashAttn + Adaptive DFlash 2 &amp; StandardLlm</text>
 
-  <text x="56" y="144" font-family="system-ui, -apple-system, Segoe UI, Roboto, sans-serif" font-size="12" fill="#cbd5e1">Inkling-2-Mini B=8 Live SSE (8 Distinct)</text>
+  <text x="56" y="144" font-family="system-ui, -apple-system, Segoe UI, Roboto, sans-serif" font-size="12" fill="#cbd5e1">Inkling-2-Mini B=4 / B=8 Live SSE</text>
   <rect x="348" y="131" width="52" height="18" rx="4" fill="url(#cyanGrad)"/>
-  <text x="408" y="144" font-family="system-ui, -apple-system, Segoe UI, Roboto, sans-serif" font-size="12" font-weight="700" fill="#38bdf8">350.0 tok/s (+31% | 203 ms TTFT, 3.54x faster)</text>
+  <text x="408" y="144" font-family="system-ui, -apple-system, Segoe UI, Roboto, sans-serif" font-size="12" font-weight="700" fill="#38bdf8">280.5 / 350.0 tok/s (111.6 ms B=4 cold / 203 ms B=8)</text>
 
   <text x="56" y="174" font-family="system-ui, -apple-system, Segoe UI, Roboto, sans-serif" font-size="12" fill="#e2e8f0">Inkling-2-Mini B=16 Live SSE (16 Distinct)</text>
   <rect x="348" y="161" width="74" height="18" rx="4" fill="url(#cyanGrad)"/>
-  <text x="430" y="174" font-family="system-ui, -apple-system, Segoe UI, Roboto, sans-serif" font-size="12" font-weight="700" fill="#38bdf8">500.3 tok/s (+36% vs K=8 | +27% vs No-Spec)</text>
+  <text x="430" y="174" font-family="system-ui, -apple-system, Segoe UI, Roboto, sans-serif" font-size="12" font-weight="700" fill="#38bdf8">500.3 tok/s (285.6 ms cold TTFT | NAX multi-FA)</text>
 
   <text x="56" y="204" font-family="system-ui, -apple-system, Segoe UI, Roboto, sans-serif" font-size="12" fill="#cbd5e1">Inkling-2-Mini B=8 DFlash 2 (161.5/user)</text>
   <rect x="348" y="191" width="175" height="18" rx="4" fill="url(#tealGrad)"/>
@@ -88,7 +88,7 @@
 
   <text x="56" y="540" font-family="system-ui, -apple-system, Segoe UI, Roboto, sans-serif" font-size="12" font-weight="700" fill="#f8fafc">B=8 Warm 8-Slot Prefix Cache (13.5/u)</text>
   <rect x="348" y="527" width="250" height="18" rx="4" fill="url(#greenGrad)"/>
-  <text x="606" y="540" font-family="system-ui, -apple-system, Segoe UI, Roboto, sans-serif" font-size="12" font-weight="700" fill="#34d399">108.1 tok/s (2.77x) | 139 ms TTFT (-26%)</text>
+  <text x="606" y="540" font-family="system-ui, -apple-system, Segoe UI, Roboto, sans-serif" font-size="12" font-weight="700" fill="#34d399">108.1 tok/s (2.77x) | 99.1 ms TTFT (compact MTP)</text>
 
   <rect x="36" y="580" width="888" height="230" rx="12" fill="#161618" stroke="#262629" stroke-width="1.5"/>
   <text x="56" y="606" font-family="system-ui, -apple-system, Segoe UI, Roboto, sans-serif" font-size="13" font-weight="700" fill="#fb7185">AMD Radeon AI PRO R9700 (32 GB, ROCm RDNA 4) - Inkling-2-Mini Multi-User Scaling</text>
@@ -97,9 +97,9 @@
   <rect x="348" y="623" width="44" height="18" rx="4" fill="url(#cyanGrad)"/>
   <text x="400" y="636" font-family="system-ui, -apple-system, Segoe UI, Roboto, sans-serif" font-size="12" font-weight="700" fill="#38bdf8">229.0 / 237.9 tok/s (40.6 / 78.5 ms TTFT, -31%)</text>
 
-  <text x="56" y="666" font-family="system-ui, -apple-system, Segoe UI, Roboto, sans-serif" font-size="12" fill="#e2e8f0">B=8 Live SSE (8 Distinct, Adaptive K)</text>
+  <text x="56" y="666" font-family="system-ui, -apple-system, Segoe UI, Roboto, sans-serif" font-size="12" fill="#e2e8f0">B=8 Live SSE (8 Distinct, Burst Coalesced)</text>
   <rect x="348" y="653" width="60" height="18" rx="4" fill="url(#cyanGrad)"/>
-  <text x="416" y="666" font-family="system-ui, -apple-system, Segoe UI, Roboto, sans-serif" font-size="12" font-weight="700" fill="#38bdf8">340.9 tok/s (+23.7%) | 129.6 ms TTFT (-25%)</text>
+  <text x="416" y="666" font-family="system-ui, -apple-system, Segoe UI, Roboto, sans-serif" font-size="12" font-weight="700" fill="#38bdf8">340.9 tok/s | 129.5 ms cold TTFT (1.88x faster)</text>
 
   <text x="56" y="696" font-family="system-ui, -apple-system, Segoe UI, Roboto, sans-serif" font-size="12" fill="#cbd5e1">B=8 / B=16 Batched DFlash 2 K=8</text>
   <rect x="348" y="683" width="117" height="18" rx="4" fill="url(#tealGrad)"/>

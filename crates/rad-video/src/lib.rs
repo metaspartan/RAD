@@ -64,6 +64,7 @@ pub struct H3VideoPipeline {
     pub vae: H3Vae3D,
     pub scheduler: H3Scheduler,
     text_enc: Option<(StandardLlm, Tokenizer)>,
+    prompt_cache: Option<(String, Vec<f32>, usize)>,
 }
 
 fn randn_vec(n: usize, seed: u64) -> Vec<f32> {
@@ -112,10 +113,15 @@ impl H3VideoPipeline {
             _ => None,
         };
         let scheduler = H3Scheduler::new(variant, 12.0);
-        Ok(Self { variant, dit, vae, scheduler, text_enc })
+        Ok(Self { variant, dit, vae, scheduler, text_enc, prompt_cache: None })
     }
 
     fn encode_prompt(&mut self, prompt: &str) -> Result<(Vec<f32>, usize)> {
+        if let Some((ref cached_p, ref cached_e, cached_n)) = self.prompt_cache {
+            if cached_p == prompt {
+                return Ok((cached_e.clone(), cached_n));
+            }
+        }
         let text_dim = self.dit.cfg.text_dim;
         if let Some((ref mut llm, ref tok)) = self.text_enc {
             let enc = tok
@@ -142,6 +148,7 @@ impl H3VideoPipeline {
                     out[d_off..d_off + src_d].copy_from_slice(&hs[s_off..s_off + src_d]);
                 }
             }
+            self.prompt_cache = Some((prompt.to_string(), out.clone(), seq));
             return Ok((out, seq));
         }
         let seq = 32usize;
@@ -149,7 +156,9 @@ impl H3VideoPipeline {
         for b in prompt.as_bytes() {
             h = h.wrapping_mul(0x100000001B3).wrapping_add(*b as u64);
         }
-        Ok((randn_vec(seq * text_dim, h), seq))
+        let out = randn_vec(seq * text_dim, h);
+        self.prompt_cache = Some((prompt.to_string(), out.clone(), seq));
+        Ok((out, seq))
     }
 
     pub fn generate(&mut self, req: &VideoGenRequest) -> Result<VideoGenResult> {
@@ -179,23 +188,22 @@ impl H3VideoPipeline {
         let sched = H3Scheduler::new(active_variant, self.scheduler.shift);
         let sigmas = sched.build_sigmas(steps);
         let seed = req.seed.unwrap_or(42);
-        let mut latents = randn_vec(c * f_lat * h_lat * w_lat, seed);
+        let latents = randn_vec(c * f_lat * h_lat * w_lat, seed);
         let (txt_emb, txt_len) = self.encode_prompt(&req.prompt)?;
         let uncond = if guidance > 1.01 { Some(vec![0.0f32; txt_len * self.dit.cfg.text_dim]) } else { None };
 
         let t_dit0 = Instant::now();
-        for i in 0..steps {
-            let sigma = sigmas[i];
-            let sigma_next = sigmas[i + 1];
-            let mut v_pred = self.dit.forward_step(&latents, f_lat, h_lat, w_lat, &txt_emb, txt_len, sigma)?;
-            if let Some(ref uc) = uncond {
-                let v_uncond = self.dit.forward_step(&latents, f_lat, h_lat, w_lat, uc, txt_len, sigma)?;
-                for (vc, vu) in v_pred.iter_mut().zip(v_uncond.iter()) {
-                    *vc = *vu + guidance * (*vc - *vu);
-                }
-            }
-            H3Scheduler::euler_step(&mut latents, &v_pred, sigma, sigma_next);
-        }
+        let latents = self.dit.denoise_latents(
+            &latents,
+            f_lat,
+            h_lat,
+            w_lat,
+            &txt_emb,
+            uncond.as_deref(),
+            txt_len,
+            &sigmas,
+            guidance,
+        )?;
         let dit_secs = t_dit0.elapsed().as_secs_f64();
 
         let t_vae0 = Instant::now();

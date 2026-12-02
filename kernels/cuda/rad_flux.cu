@@ -836,7 +836,7 @@ static half* get_cu_vae_wf16(cudaStream_t s, const float* w, int cout, int k_raw
 extern "C" __global__ void rad_flux_qkv_to_h16_k(
     const float* __restrict__ q, const float* __restrict__ k, const float* __restrict__ v,
     half* __restrict__ qh, half* __restrict__ kh, half* __restrict__ vh,
-    int seq_len, int seq_pad, int n_head)
+    int seq_len, int seq_pad, int n_head, int dh)
 {
     int tok = blockIdx.x;
     int h = blockIdx.y;
@@ -846,17 +846,17 @@ extern "C" __global__ void rad_flux_qkv_to_h16_k(
     half* dst = (which == 0) ? qh : ((which == 1) ? kh : vh);
     size_t ho = ((size_t)h * seq_pad + tok) * 128u + (size_t)lane * 4u;
     half2* d2 = reinterpret_cast<half2*>(dst + ho);
-    if (tok >= seq_len) {
+    if (tok >= seq_len || lane >= (dh >> 2)) {
         half2 z2 = __float2half2_rn(0.0f);
         d2[0] = z2;
         d2[1] = z2;
         return;
     }
     const float* src = (which == 0) ? q : ((which == 1) ? k : v);
-    size_t so = ((size_t)tok * n_head + h) * 128u + (size_t)lane * 4u;
+    size_t so = ((size_t)tok * n_head + h) * (size_t)dh + (size_t)lane * 4u;
     float4 fv = *reinterpret_cast<const float4*>(src + so);
     if (which == 0) {
-        float sc = rsqrtf(128.0f) * LOG2E_CU;
+        float sc = rsqrtf((float)dh) * LOG2E_CU;
         d2[0] = __float22half2_rn(make_float2(fv.x * sc, fv.y * sc));
         d2[1] = __float22half2_rn(make_float2(fv.z * sc, fv.w * sc));
     } else {
@@ -880,7 +880,7 @@ __device__ __forceinline__ void fa2_mma_m16n8k16(
 
 extern "C" __global__ void __launch_bounds__(128) rad_flux_bidir_attn_fa2_k(
     const half* __restrict__ qh, const half* __restrict__ kh, const half* __restrict__ vh,
-    float* __restrict__ out, int seq_len, int seq_pad, int n_head)
+    float* __restrict__ out, int seq_len, int seq_pad, int n_head, int dh)
 {
     int h = blockIdx.x;
     int q0 = blockIdx.y * 64;
@@ -890,7 +890,7 @@ extern "C" __global__ void __launch_bounds__(128) rad_flux_bidir_attn_fa2_k(
     int lane = tid & 31;
     int gid = lane >> 2;
     int tid4 = lane & 3;
-    int stride_tok = n_head * 128;
+    int stride_tok = n_head * dh;
 
     size_t h_off = (size_t)h * seq_pad * 128u;
     const half* qh_h = qh + h_off;
@@ -1046,17 +1046,20 @@ extern "C" __global__ void __launch_bounds__(128) rad_flux_bidir_attn_fa2_k(
 
     float inv0 = (l0 > 0.0f) ? (1.0f / l0) : 0.0f;
     float inv1 = (l1 > 0.0f) ? (1.0f / l1) : 0.0f;
+    int cb_lim = dh >> 3;
     if (r0 < seq_len) {
-        float* o0p = out + (size_t)r0 * stride_tok + (size_t)h * 128u;
+        float* o0p = out + (size_t)r0 * stride_tok + (size_t)h * (size_t)dh;
 #pragma unroll
         for (int cb = 0; cb < 16; ++cb) {
+            if (cb >= cb_lim) break;
             *reinterpret_cast<float2*>(o0p + cb * 8 + tid4 * 2) = make_float2(o[cb][0] * inv0, o[cb][1] * inv0);
         }
     }
     if (r1 < seq_len) {
-        float* o1p = out + (size_t)r1 * stride_tok + (size_t)h * 128u;
+        float* o1p = out + (size_t)r1 * stride_tok + (size_t)h * (size_t)dh;
 #pragma unroll
         for (int cb = 0; cb < 16; ++cb) {
+            if (cb >= cb_lim) break;
             *reinterpret_cast<float2*>(o1p + cb * 8 + tid4 * 2) = make_float2(o[cb][2] * inv1, o[cb][3] * inv1);
         }
     }
@@ -1086,21 +1089,165 @@ int rad_flux_qk_norm_rope(void* s_v, float* q, float* k, const float* norm_q, co
 }
 int rad_flux_bidir_attn(void* s_v, const float* q, const float* k, const float* v, float* out, int seq_len, int n_head, int dh) {
     cudaStream_t s = (cudaStream_t)s_v;
-    if (dh == 128) {
+    if (dh == 128 || dh == 64) {
         int seq_pad = (seq_len + 31) & ~31;
         size_t one = (size_t)n_head * (size_t)seq_pad * 128u * sizeof(half);
         uint8_t* base = reinterpret_cast<uint8_t*>(grow_cu_buf(g_cu_fa2_qkv, g_cu_fa2_qkv_cap, one * 3u));
         half* qh = reinterpret_cast<half*>(base);
         half* kh = reinterpret_cast<half*>(base + one);
         half* vh = reinterpret_cast<half*>(base + one * 2u);
-        rad_flux_qkv_to_h16_k<<<dim3(seq_pad, n_head, 3), dim3(32), 0, s>>>(q, k, v, qh, kh, vh, seq_len, seq_pad, n_head);
-        rad_flux_bidir_attn_fa2_k<<<dim3(n_head, (seq_len + 63) / 64), dim3(128), 0, s>>>(qh, kh, vh, out, seq_len, seq_pad, n_head);
+        rad_flux_qkv_to_h16_k<<<dim3(seq_pad, n_head, 3), dim3(32), 0, s>>>(q, k, v, qh, kh, vh, seq_len, seq_pad, n_head, dh);
+        rad_flux_bidir_attn_fa2_k<<<dim3(n_head, (seq_len + 63) / 64), dim3(128), 0, s>>>(qh, kh, vh, out, seq_len, seq_pad, n_head, dh);
         return 0;
     }
     rad_flux_bidir_attn_scalar_k<<<dim3(n_head, seq_len), dim3(128), 0, s>>>(q, k, v, out, seq_len, n_head, dh);
     return 0;
 }
+struct CuVaeW8Entry {
+    int8_t* w;
+    float* sw;
+};
+
+static std::unordered_map<const void*, CuVaeW8Entry> g_cu_vae_wi8_cache;
+static void* g_cu_vae_xi8 = nullptr;
+static size_t g_cu_vae_xi8_cap = 0;
+static void* g_cu_vae_sx = nullptr;
+static size_t g_cu_vae_sx_cap = 0;
+static void* g_cu_vae_ci32 = nullptr;
+static size_t g_cu_vae_ci32_cap = 0;
+
+extern "C" void rad_cu_invalidate_xi8(const void* xq);
+
+extern "C" void rad_cu_vae_i8_cache_clear() {
+    for (auto& kv : g_cu_vae_wi8_cache) {
+        if (kv.second.w) cudaFree(kv.second.w);
+        if (kv.second.sw) cudaFree(kv.second.sw);
+    }
+    g_cu_vae_wi8_cache.clear();
+}
+
+extern "C" __global__ void cu_vae_pack_w_i8_k(const float* __restrict__ w, int8_t* __restrict__ wi8, float* __restrict__ sw, int cout, int k_raw, int k_pad) {
+    int co = blockIdx.x;
+    if (co >= cout) return;
+    int tid = threadIdx.x;
+    int lane = tid & 31;
+    int wid = tid >> 5;
+    const float* wr = w + (size_t)co * k_raw;
+    float amax = 0.0f;
+    for (int i = tid; i < k_raw; i += 128) amax = fmaxf(amax, fabsf(wr[i]));
+    for (int off = 16; off > 0; off >>= 1) amax = fmaxf(amax, __shfl_xor_sync(0xFFFFFFFFu, amax, off));
+    __shared__ float sm[4];
+    if (lane == 0) sm[wid] = amax;
+    __syncthreads();
+    if (wid == 0) {
+        float g = (lane < 4) ? sm[lane] : 0.0f;
+        g = fmaxf(g, __shfl_xor_sync(0xFFFFFFFFu, g, 2));
+        g = fmaxf(g, __shfl_xor_sync(0xFFFFFFFFu, g, 1));
+        if (lane == 0) {
+            sm[0] = (g > 1e-8f) ? (127.0f / g) : 0.0f;
+            sw[co] = g * (1.0f / 127.0f);
+        }
+    }
+    __syncthreads();
+    float inv = sm[0];
+    int8_t* dst = wi8 + (size_t)co * k_pad;
+    for (int i = tid; i < k_pad; i += 128) {
+        if (i < k_raw) {
+            int q = __float2int_rn(wr[i] * inv);
+            dst[i] = (int8_t)(q > 127 ? 127 : (q < -127 ? -127 : q));
+        } else {
+            dst[i] = 0;
+        }
+    }
+}
+
+extern "C" __global__ void cu_vae_im2col_i8_k(
+    const float* __restrict__ x, int8_t* __restrict__ xi8, float* __restrict__ sx,
+    int cin, int hin, int win, int wout, int kh, int kw, int stride, int pad,
+    int y0, int spix, int k_raw, int k_pad)
+{
+    int p = blockIdx.x;
+    if (p >= spix) return;
+    int tid = threadIdx.x;
+    int lane = tid & 31;
+    int wid = tid >> 5;
+    int oy = y0 + p / wout;
+    int ox = p % wout;
+    int khw = kh * kw;
+    size_t hw = (size_t)hin * win;
+    float amax = 0.0f;
+    for (int k = tid; k < k_raw; k += 128) {
+        int ci = k / khw;
+        int rem = k - ci * khw;
+        int ky = rem / kw;
+        int kx = rem - ky * kw;
+        int iy = oy * stride + ky - pad;
+        int ix = ox * stride + kx - pad;
+        float v = (iy >= 0 && iy < hin && ix >= 0 && ix < win) ? x[(size_t)ci * hw + (size_t)iy * win + ix] : 0.0f;
+        amax = fmaxf(amax, fabsf(v));
+    }
+    for (int off = 16; off > 0; off >>= 1) amax = fmaxf(amax, __shfl_xor_sync(0xFFFFFFFFu, amax, off));
+    __shared__ float sm[4];
+    if (lane == 0) sm[wid] = amax;
+    __syncthreads();
+    if (wid == 0) {
+        float g = (lane < 4) ? sm[lane] : 0.0f;
+        g = fmaxf(g, __shfl_xor_sync(0xFFFFFFFFu, g, 2));
+        g = fmaxf(g, __shfl_xor_sync(0xFFFFFFFFu, g, 1));
+        if (lane == 0) {
+            sm[0] = (g > 1e-8f) ? (127.0f / g) : 0.0f;
+            sx[p] = g * (1.0f / 127.0f);
+        }
+    }
+    __syncthreads();
+    float inv = sm[0];
+    int8_t* dst = xi8 + (size_t)p * k_pad;
+    for (int k = tid; k < k_pad; k += 128) {
+        if (k < k_raw) {
+            int ci = k / khw;
+            int rem = k - ci * khw;
+            int ky = rem / kw;
+            int kx = rem - ky * kw;
+            int iy = oy * stride + ky - pad;
+            int ix = ox * stride + kx - pad;
+            float v = (iy >= 0 && iy < hin && ix >= 0 && ix < win) ? x[(size_t)ci * hw + (size_t)iy * win + ix] : 0.0f;
+            int q = __float2int_rn(v * inv);
+            dst[k] = (int8_t)(q > 127 ? 127 : (q < -127 ? -127 : q));
+        } else {
+            dst[k] = 0;
+        }
+    }
+}
+
+extern "C" __global__ void cu_vae_i32_hwc_to_chw_bias_k(
+    const int32_t* __restrict__ c_hwc, const float* __restrict__ sw, const float* __restrict__ sx,
+    const float* __restrict__ bias, float* __restrict__ y_chw,
+    int cout, int hout, int wout, int y0, int sh, int has_bias)
+{
+    int co = blockIdx.x * blockDim.x + threadIdx.x;
+    int p = blockIdx.y * blockDim.y + threadIdx.y;
+    int spix = sh * wout;
+    if (co >= cout || p >= spix) return;
+    float v = (float)c_hwc[(size_t)p * cout + co] * sw[co] * sx[p];
+    if (has_bias) v += bias[co];
+    y_chw[(size_t)co * (size_t)hout * wout + (size_t)y0 * wout + p] = v;
+}
+
+static CuVaeW8Entry get_cu_vae_wi8(cudaStream_t s, const float* w, int cout, int k_raw, int k_pad) {
+    auto it = g_cu_vae_wi8_cache.find(w);
+    if (it != g_cu_vae_wi8_cache.end()) return it->second;
+    int8_t* wi8 = nullptr;
+    float* sw = nullptr;
+    cudaMalloc(&wi8, (size_t)cout * k_pad);
+    cudaMalloc(&sw, (size_t)cout * sizeof(float));
+    cu_vae_pack_w_i8_k<<<cout, 128, 0, s>>>(w, wi8, sw, cout, k_raw, k_pad);
+    CuVaeW8Entry ent{wi8, sw};
+    g_cu_vae_wi8_cache[w] = ent;
+    return ent;
+}
+
 int rad_flux_swiglu_split(void* s_v, const float* x, float* out_f32, void* out_q8, int inner_dim, int seq_len, int write_q8) {
+    if (write_q8 != 0) rad_cu_invalidate_xi8(out_q8);
     cudaStream_t s = (cudaStream_t)s_v;
     int nblk = inner_dim >> 5;
     rad_flux_swiglu_split_k<<<dim3((nblk + 3) / 4, seq_len), dim3(128), 0, s>>>(x, out_f32, reinterpret_cast<q8_1_blk_cu*>(out_q8), inner_dim, seq_len, write_q8);
@@ -1133,8 +1280,40 @@ int rad_vae_groupnorm_silu(void* s_v, const float* x, const float* w, const floa
 }
 int rad_vae_conv2d(void* s_v, const float* x, const float* weight, const float* bias, float* y, int cin, int cout, int hin, int win, int hout, int wout, int kh, int kw, int stride, int pad) {
     cudaStream_t s = (cudaStream_t)s_v;
+    int k_raw = cin * kh * kw;
+    if (cout >= 64 && (cout & 3) == 0 && (hout * wout) >= 256 && k_raw >= 128) {
+        int k_pad = (k_raw + 31) & ~31;
+        CuVaeW8Entry we = get_cu_vae_wi8(s, weight, cout, k_raw, k_pad);
+        int max_rows = 65536 / (wout > 0 ? wout : 1);
+        if (max_rows < 1) max_rows = 1;
+        if (max_rows > hout) max_rows = hout;
+        size_t max_pix = (size_t)max_rows * wout;
+        int8_t* xi8 = reinterpret_cast<int8_t*>(grow_cu_buf(g_cu_vae_xi8, g_cu_vae_xi8_cap, max_pix * k_pad));
+        float* sx = reinterpret_cast<float*>(grow_cu_buf(g_cu_vae_sx, g_cu_vae_sx_cap, max_pix * sizeof(float)));
+        int32_t* ci32 = reinterpret_cast<int32_t*>(grow_cu_buf(g_cu_vae_ci32, g_cu_vae_ci32_cap, max_pix * cout * sizeof(int32_t)));
+        cublasHandle_t h = rad_cuda_cublas_handle(s);
+        int32_t alpha_i = 1;
+        int32_t beta_i = 0;
+        for (int y0 = 0; y0 < hout; y0 += max_rows) {
+            int sh = hout - y0;
+            if (sh > max_rows) sh = max_rows;
+            int spix = sh * wout;
+            cu_vae_im2col_i8_k<<<spix, 128, 0, s>>>(x, xi8, sx, cin, hin, win, wout, kh, kw, stride, pad, y0, spix, k_raw, k_pad);
+            cublasGemmEx(
+                h, CUBLAS_OP_T, CUBLAS_OP_N,
+                cout, spix, k_pad,
+                &alpha_i,
+                we.w, CUDA_R_8I, k_pad,
+                xi8, CUDA_R_8I, k_pad,
+                &beta_i,
+                ci32, CUDA_R_32I, cout,
+                CUBLAS_COMPUTE_32I, CUBLAS_GEMM_DEFAULT_TENSOR_OP);
+            cu_vae_i32_hwc_to_chw_bias_k<<<dim3((cout + 15) / 16, (spix + 15) / 16), dim3(16, 16), 0, s>>>(
+                ci32, we.sw, sx, bias, y, cout, hout, wout, y0, sh, bias != nullptr ? 1 : 0);
+        }
+        return 0;
+    }
     if (cout >= 1 && (hout * wout) >= 64) {
-        int k_raw = cin * kh * kw;
         int k_pad = (k_raw + 15) & ~15;
         half* wh = get_cu_vae_wf16(s, weight, cout, k_raw, k_pad);
         int max_rows = 65536 / (wout > 0 ? wout : 1);

@@ -946,7 +946,20 @@ int rad_bf16_to_f32(void* s_v, const uint16_t* src, float* dst, size_t n) {
     cu_bf16_to_f32_k<<<(unsigned int)((n + 255u) / 256u), 256, 0, (cudaStream_t)s_v>>>(src, dst, n);
     return 0;
 }
+static const void* g_cu_xi8_tag = nullptr;
+static int g_cu_xi8_k = 0;
+static int g_cu_xi8_b = 0;
+
+extern "C" void rad_cu_invalidate_xi8(const void* xq) {
+    if (xq == nullptr || xq == g_cu_xi8_tag) {
+        g_cu_xi8_tag = nullptr;
+    }
+}
+
+extern "C" void rad_cu_vae_i8_cache_clear();
+
 int rad_quantize_q8_1(void* s_v, const float* x, void* y, int k, int b) {
+    rad_cu_invalidate_xi8(y);
     int nblk = k >> 5;
     cu_quantize_q8_1_k<<<dim3((nblk + 3) / 4, b), dim3(128), 0, (cudaStream_t)s_v>>>(x, reinterpret_cast<q8_1_blk_ops*>(y), k);
     return 0;
@@ -975,7 +988,12 @@ int rad_gemm_q4_0_wmma(void* s_v, const uint8_t* w, const void* xq, float* y, in
             int8_t* xi8 = grow_typed(g_cu_tmp_xi8, g_cu_tmp_xi8_cap, (size_t)b * k);
             float* sx = grow_typed(g_cu_tmp_sx, g_cu_tmp_sx_cap, (size_t)b);
             int32_t* ci32 = grow_typed(g_cu_tmp_ci32, g_cu_tmp_ci32_cap, (size_t)b * n);
-            cu_q8_1_to_i8_row_k<<<b, 128, 0, s>>>(reinterpret_cast<const q8_1_blk_ops*>(xq), xi8, sx, k, b);
+            if (g_cu_xi8_tag != xq || g_cu_xi8_k != k || g_cu_xi8_b != b) {
+                cu_q8_1_to_i8_row_k<<<b, 128, 0, s>>>(reinterpret_cast<const q8_1_blk_ops*>(xq), xi8, sx, k, b);
+                g_cu_xi8_tag = xq;
+                g_cu_xi8_k = k;
+                g_cu_xi8_b = b;
+            }
             cublasHandle_t h = rad_cuda_cublas_handle(s);
             int32_t alpha_i = 1;
             int32_t beta_i = 0;
@@ -1206,6 +1224,8 @@ int rad_cache_clear() {
     }
     g_cu_q4_i8_cache.clear();
     g_cu_q4_i8_bytes = 0;
+    g_cu_xi8_tag = nullptr;
+    rad_cu_vae_i8_cache_clear();
     return 0;
 }
 

@@ -1057,12 +1057,15 @@ kernel void mtl_rad_flux_v_col_scale(
     int lane16 = int(tid & 15u);
     int grp = int(tid >> 4);
     int d4 = half_id * 16 + lane16;
-    int stride_tok = p.n_head * 32;
+    int d4_lim = p.dh >> 2;
+    int stride_tok = p.n_head * d4_lim;
     const device float4* v4 = reinterpret_cast<const device float4*>(v_in);
-    ulong h_d4 = ulong(h) * 32ul + ulong(d4);
+    ulong h_d4 = ulong(h) * ulong(d4_lim) + ulong(d4);
     float4 mx = float4(0.0f);
-    for (int t = grp; t < p.seq_len; t += 16) {
-        mx = fmax(mx, fabs(v4[ulong(t) * ulong(stride_tok) + h_d4]));
+    if (d4 < d4_lim) {
+        for (int t = grp; t < p.seq_len; t += 16) {
+            mx = fmax(mx, fabs(v4[ulong(t) * ulong(stride_tok) + h_d4]));
+        }
     }
     threadgroup float4 sm[16][16];
     sm[grp][lane16] = mx;
@@ -1206,16 +1209,18 @@ kernel void mtl_rad_flux_qkv_to_sage2(
         }
         return;
     }
+    int d4_lim = p.dh >> 2;
+    bool in_dh = (int(lane) < d4_lim);
     int stride_tok = p.n_head * p.dh;
     ulong src_off = ulong(tok) * ulong(stride_tok) + ulong(h * p.dh) + ulong(lane) * 4ul;
     if (which == 2) {
-        float4 fv = *reinterpret_cast<device const float4*>(v_in + src_off);
+        float4 fv = in_dh ? *reinterpret_cast<device const float4*>(v_in + src_off) : float4(0.0f);
         float4 iv = reinterpret_cast<device const float4*>(inv_sv)[ulong(h) * 32ul + ulong(lane)];
         *reinterpret_cast<device char4*>(v_i8 + ho) = char4(clamp(rint(fv * iv), -127.0f, 127.0f));
         return;
     }
     device const float* src = (which == 0) ? q_in : k_in;
-    float4 fv = *reinterpret_cast<device const float4*>(src + src_off);
+    float4 fv = in_dh ? *reinterpret_cast<device const float4*>(src + src_off) : float4(0.0f);
     float4 av = fabs(fv);
     float mx = simd_max(fmax(fmax(av.x, av.y), fmax(av.z, av.w)));
     float s = mx * (1.0f / 127.0f);

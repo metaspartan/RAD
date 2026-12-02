@@ -1092,14 +1092,16 @@ int rad_flux_qk_norm_rope(hipStream_t s, float* q, float* k, const float* norm_q
 }
 
 int rad_flux_bidir_attn(hipStream_t s, const float* q, const float* k, const float* v, float* out, int seq_len, int n_head, int dh) {
-    if (rad_mtl_has_nax() && dh == 128) {
+    static int use_i8_flux = (getenv("RAD_FLUX_FP16") == nullptr) ? 1 : 0;
+    rad_mtl_set_flux_i8(use_i8_flux);
+    if (rad_mtl_has_nax() && (dh == 128 || dh == 64)) {
         static int use_sage2 = (getenv("RAD_FLUX_SAGE2") == nullptr || strcmp(getenv("RAD_FLUX_SAGE2"), "0") != 0) ? 1 : 0;
         int seq_pad = (seq_len + 127) & ~127;
         size_t i8_bytes = (((size_t)n_head * (size_t)seq_pad * 128u) + 255u) & ~255u;
         size_t sc_bytes = (((size_t)n_head * (size_t)seq_pad * 4u) + 255u) & ~255u;
         RadFluxQkvH16Params hp{seq_len, seq_pad, n_head, dh};
         if (use_sage2) {
-            bool qk_ready = (g_flux_sage2_qk_tag == q && g_flux_sage2_seq == seq_len && g_flux_sage2_heads == n_head);
+            bool qk_ready = (dh == 128 && g_flux_sage2_qk_tag == q && g_flux_sage2_seq == seq_len && g_flux_sage2_heads == n_head);
             g_flux_sage2_qk_tag = nullptr;
             size_t sv_bytes = (((size_t)n_head * 128u * 4u) + 255u) & ~255u;
             uint8_t* base = reinterpret_cast<uint8_t*>(grow_vae_buf(g_flux_qkv_h16, g_flux_qkv_h16_cap, i8_bytes * 3u + sc_bytes * 2u + sv_bytes * 2u));
@@ -1110,7 +1112,7 @@ int rad_flux_bidir_attn(hipStream_t s, const float* q, const float* k, const flo
             void* sk = base + i8_bytes * 3u + sc_bytes;
             void* sv = base + i8_bytes * 3u + sc_bytes * 2u;
             void* inv_sv = base + i8_bytes * 3u + sc_bytes * 2u + sv_bytes;
-            if (seq_len >= 1024) {
+            if (dh == 128 && seq_len >= 1024) {
                 int chunks = 8;
                 void* part = grow_vae_buf(g_flux_vcol_part, g_flux_vcol_part_cap, (size_t)n_head * (size_t)chunks * 128u * 4u);
                 RadFluxVColChunkParams vcp{seq_len, n_head, chunks};
