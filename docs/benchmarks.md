@@ -26,12 +26,12 @@ Measured on an idle Apple M5 Max (128 GB), `max_tokens=256`, `temperature=0.0`, 
 
 | Metric | RAD (Metal 4 NAX) | Splash 1.7.3 | Delta |
 | --- | ---: | ---: | ---: |
-| **5-Prompt Avg Decode** | **`221.8 tok/s`** *(up to **`302.3 tok/s`** peak)* | `150.4 tok/s` | **`+47.5%`** |
-| Math (direct) | **`271.4 tok/s`** *(FP16 MoE tree slots + fused `half4` FMA MoE + hoisted `half4` rel-bias + zero-overhead empty-split exits)* | `181.8 tok/s` | **`+49.3%`** |
+| **5-Prompt Avg Decode** | **`224.1 tok/s`** *(up to **`238.1 tok/s`** idle avg / **`302.3 tok/s`** peak)* | `150.4 tok/s` | **`+49.0%`** |
+| Math (direct) | **`274.9 tok/s`** *(FP16 MoE tree slots + fused `half4` FMA MoE + hoisted `half4` rel-bias + zero-overhead empty-split exits)* | `181.8 tok/s` | **`+51.2%`** |
 | Math (think) | **`302.3 tok/s`** *(peak SSE with FP16 MoE tree slots + `half4` FMA MoE)* | `163.7 tok/s` | **`+84.7%`** |
-| Code (think) | **`211.9 tok/s`** | `140.5 tok/s` | **`+50.8%`** |
-| Code (direct) | **`266.1 tok/s`** | `111.1 tok/s` | **`+139.5%`** |
-| Long 3K (think) | **`160.6 tok/s`** *(fixed Metal graph-capture weight-cache init for all `>= 128`-token DFlash 2 prompts; `763 ms` 3.6K cold TTFT)* | `155.0 tok/s` | **`+3.6%`** |
+| Code (think) | **`232.1 tok/s`** | `140.5 tok/s` | **`+65.2%`** |
+| Code (direct) | **`270.6 tok/s`** | `111.1 tok/s` | **`+143.6%`** |
+| Long 3K (think) | **`160.6 tok/s`** *(fixed Metal graph-capture weight-cache init for all `>= 128`-token DFlash 2 prompts; `696 ms` 3.6K cold TTFT)* | `155.0 tok/s` | **`+3.6%`** |
 | **Short Cold TTFT** | **`76.0 ms`** | `86.8 ms` | **`-12.4%`** |
 | **Long 3K Cold TTFT** | **`864.3 ms`** *(single-chunk 4096 + `direct128` + `128x128x128` `I8`)* | `1,053.6 ms` | **`-189.3 ms (1.22x faster)`** |
 | **Warm Checkpoint TTFT** | **`7.7 ms`** | `66.2 ms` | **`8.6x faster`** |

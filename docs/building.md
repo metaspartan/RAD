@@ -155,9 +155,9 @@ Slash commands inside the TUI: `/clear`, `/model [name]`, `/url <http://...>`, `
   ```
 - **Debian / Ubuntu (`.deb`, `amd64` & `arm64`):**
   ```bash
-  bash packaging/deb/build_deb.sh 0.35.0 rocm
-  bash packaging/deb/build_deb.sh 0.35.0 cuda
-  sudo dpkg -i dist/rad_0.35.0_$(dpkg --print-architecture).deb
+  bash packaging/deb/build_deb.sh 0.36.0 rocm
+  bash packaging/deb/build_deb.sh 0.36.0 cuda
+  sudo dpkg -i dist/rad_0.36.0_$(dpkg --print-architecture).deb
   ```
 - **Homebrew:** `brew install --build-from-source packaging/homebrew/rad.rb`
 - **Flatpak:** `flatpak-builder --user --install --force-clean build-dir packaging/flatpak/io.github.metaspartan.RAD.yml`
