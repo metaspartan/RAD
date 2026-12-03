@@ -736,8 +736,6 @@ static int8_t* g_cu_tmp_xi8 = nullptr;
 static size_t g_cu_tmp_xi8_cap = 0;
 static float* g_cu_tmp_sx = nullptr;
 static size_t g_cu_tmp_sx_cap = 0;
-static int32_t* g_cu_tmp_ci32 = nullptr;
-static size_t g_cu_tmp_ci32_cap = 0;
 
 extern "C" __global__ void cu_dequant_q4_soa_to_i8_k(const uint8_t* __restrict__ W, int8_t* __restrict__ Wi8, float* __restrict__ sw, int n, int k) {
     int r = blockIdx.x;
@@ -820,28 +818,17 @@ extern "C" __global__ void cu_q8_1_to_i8_row_k(const q8_1_blk_ops* __restrict__ 
     }
     __syncthreads();
     float inv = sm[0];
-    int32_t* dst = reinterpret_cast<int32_t*>(Xi8 + (size_t)t * k);
-    for (int b = tid; b < nblk; b += 128) {
+    int8_t* dst = Xi8 + (size_t)t * k;
+    for (int b = wid; b < nblk; b += 4) {
         const q8_1_blk_ops& blk = xr[b];
         float ratio = blk.d * inv;
         const int8_t* qb = reinterpret_cast<const int8_t*>(blk.q);
-        int32_t* d8 = dst + (size_t)b * 8u;
-        #pragma unroll
-        for (int g = 0; g < 8; ++g) {
-            int q0 = __float2int_rn(ratio * (float)qb[g * 4 + 0]);
-            int q1 = __float2int_rn(ratio * (float)qb[g * 4 + 1]);
-            int q2 = __float2int_rn(ratio * (float)qb[g * 4 + 2]);
-            int q3 = __float2int_rn(ratio * (float)qb[g * 4 + 3]);
-            q0 = max(-127, min(127, q0));
-            q1 = max(-127, min(127, q1));
-            q2 = max(-127, min(127, q2));
-            q3 = max(-127, min(127, q3));
-            d8[g] = cu_pack4_i8((int8_t)q0, (int8_t)q1, (int8_t)q2, (int8_t)q3);
-        }
+        int q = __float2int_rn(ratio * (float)qb[lane]);
+        dst[(size_t)b * 32u + lane] = (int8_t)(q > 127 ? 127 : (q < -127 ? -127 : q));
     }
 }
 
-extern "C" __global__ void cu_dequant_i32_to_f32_k(const int32_t* __restrict__ C, const float* __restrict__ sw, const float* __restrict__ sx, float* __restrict__ Y, int n, int B) {
+extern "C" __global__ void cu_dequant_i32_to_f32_k(int32_t* __restrict__ C, const float* __restrict__ sw, const float* __restrict__ sx, float* __restrict__ Y, int n, int B) {
     int j4 = blockIdx.x * blockDim.x + threadIdx.x;
     int t = blockIdx.y;
     int n4 = n >> 2;
@@ -1060,7 +1047,6 @@ int rad_gemm_q4_0_wmma(void* s_v, const uint8_t* w, const void* xq, float* y, in
         if (get_q4_as_i8(s, w, n, k, we)) {
             int8_t* xi8 = grow_typed(g_cu_tmp_xi8, g_cu_tmp_xi8_cap, (size_t)b * k);
             float* sx = grow_typed(g_cu_tmp_sx, g_cu_tmp_sx_cap, (size_t)b);
-            int32_t* ci32 = grow_typed(g_cu_tmp_ci32, g_cu_tmp_ci32_cap, (size_t)b * n);
             if (g_cu_xi8_tag != xq || g_cu_xi8_k != k || g_cu_xi8_b != b) {
                 cu_q8_1_to_i8_row_k<<<b, 128, 0, s>>>(reinterpret_cast<const q8_1_blk_ops*>(xq), xi8, sx, k, b);
                 g_cu_xi8_tag = xq;
@@ -1070,6 +1056,7 @@ int rad_gemm_q4_0_wmma(void* s_v, const uint8_t* w, const void* xq, float* y, in
             cublasHandle_t h = rad_cuda_cublas_handle(s);
             int32_t alpha_i = 1;
             int32_t beta_i = 0;
+            int32_t* yi32 = reinterpret_cast<int32_t*>(y);
             cublasGemmEx(
                 h, CUBLAS_OP_T, CUBLAS_OP_N,
                 n, b, k,
@@ -1077,10 +1064,10 @@ int rad_gemm_q4_0_wmma(void* s_v, const uint8_t* w, const void* xq, float* y, in
                 we.w, CUDA_R_8I, k,
                 xi8, CUDA_R_8I, k,
                 &beta_i,
-                ci32, CUDA_R_32I, n,
+                yi32, CUDA_R_32I, n,
                 CUBLAS_COMPUTE_32I, CUBLAS_GEMM_DEFAULT_TENSOR_OP);
             int n4 = n >> 2;
-            cu_dequant_i32_to_f32_k<<<dim3((n4 + 255) / 256, b), dim3(256), 0, s>>>(ci32, we.sw, sx, y, n, b);
+            cu_dequant_i32_to_f32_k<<<dim3((n4 + 255) / 256, b), dim3(256), 0, s>>>(yi32, we.sw, sx, y, n, b);
             return 0;
         }
     }
@@ -1118,7 +1105,6 @@ int rad_gemm_q8_0_sudot4(void* s_v, const uint8_t* w, const void* xq, float* y, 
         if (get_q8_as_i8(s, w, n, k, we)) {
             int8_t* xi8 = grow_typed(g_cu_tmp_xi8, g_cu_tmp_xi8_cap, (size_t)b * k);
             float* sx = grow_typed(g_cu_tmp_sx, g_cu_tmp_sx_cap, (size_t)b);
-            int32_t* ci32 = grow_typed(g_cu_tmp_ci32, g_cu_tmp_ci32_cap, (size_t)b * n);
             if (g_cu_xi8_tag != xq || g_cu_xi8_k != k || g_cu_xi8_b != b) {
                 cu_q8_1_to_i8_row_k<<<b, 128, 0, s>>>(reinterpret_cast<const q8_1_blk_ops*>(xq), xi8, sx, k, b);
                 g_cu_xi8_tag = xq;
@@ -1128,6 +1114,7 @@ int rad_gemm_q8_0_sudot4(void* s_v, const uint8_t* w, const void* xq, float* y, 
             cublasHandle_t h = rad_cuda_cublas_handle(s);
             int32_t alpha_i = 1;
             int32_t beta_i = 0;
+            int32_t* yi32 = reinterpret_cast<int32_t*>(y);
             cublasGemmEx(
                 h, CUBLAS_OP_T, CUBLAS_OP_N,
                 n, b, k,
@@ -1135,10 +1122,10 @@ int rad_gemm_q8_0_sudot4(void* s_v, const uint8_t* w, const void* xq, float* y, 
                 we.w, CUDA_R_8I, k,
                 xi8, CUDA_R_8I, k,
                 &beta_i,
-                ci32, CUDA_R_32I, n,
+                yi32, CUDA_R_32I, n,
                 CUBLAS_COMPUTE_32I, CUBLAS_GEMM_DEFAULT_TENSOR_OP);
             int n4 = n >> 2;
-            cu_dequant_i32_to_f32_k<<<dim3((n4 + 255) / 256, b), dim3(256), 0, s>>>(ci32, we.sw, sx, y, n, b);
+            cu_dequant_i32_to_f32_k<<<dim3((n4 + 255) / 256, b), dim3(256), 0, s>>>(yi32, we.sw, sx, y, n, b);
             return 0;
         }
     }

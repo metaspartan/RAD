@@ -89,17 +89,49 @@ extern "C" __global__ void rad_llm_rmsnorm_k(
 {
     int row = blockIdx.x;
     if (row >= b_cnt) return;
+    int tid = threadIdx.x;
     const float* xr = x + (size_t)row * n;
     float* yr = y + (size_t)row * n;
     __shared__ float sm[8];
+    if ((n & 3) == 0 && (n >> 2) <= 1024) {
+        int d4 = n >> 2;
+        const float4* x4 = reinterpret_cast<const float4*>(xr);
+        const float4* w4 = reinterpret_cast<const float4*>(w);
+        float4* y4 = reinterpret_cast<float4*>(yr);
+        float4 cache[4];
+        int n_it = (d4 + 255) >> 8;
+        float sq = 0.0f;
+        for (int it = 0; it < n_it; ++it) {
+            int i = it * 256 + tid;
+            if (i < d4) {
+                float4 v = x4[i];
+                cache[it] = v;
+                sq += (v.x * v.x + v.y * v.y) + (v.z * v.z + v.w * v.w);
+            }
+        }
+        float inv = rsqrtf(hip_block_sum256(sq, sm) / (float)n + eps);
+        for (int it = 0; it < n_it; ++it) {
+            int i = it * 256 + tid;
+            if (i < d4) {
+                float4 v = cache[it];
+                float4 wv = w4[i];
+                y4[i] = make_float4(
+                    v.x * inv * (wv.x + offset),
+                    v.y * inv * (wv.y + offset),
+                    v.z * inv * (wv.z + offset),
+                    v.w * inv * (wv.w + offset));
+            }
+        }
+        return;
+    }
     float sq = 0.0f;
-    for (int i = threadIdx.x; i < n; i += 256) {
+    for (int i = tid; i < n; i += 256) {
         float v = xr[i];
         sq += v * v;
     }
     float tot = hip_block_sum256(sq, sm);
     float inv = rsqrtf(tot / (float)n + eps);
-    for (int i = threadIdx.x; i < n; i += 256) {
+    for (int i = tid; i < n; i += 256) {
         yr[i] = xr[i] * inv * (w[i] + offset);
     }
 }

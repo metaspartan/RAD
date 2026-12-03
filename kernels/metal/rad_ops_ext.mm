@@ -724,6 +724,8 @@ int rad_mtl_q8_soa_b1_dispatch(hipStream_t s, const uint8_t* w, const void* xq, 
 
 static std::unordered_map<const void*, void*> g_nonnax_wf16_cache;
 static size_t g_nonnax_wf16_bytes = 0;
+static void* g_nonnax_wh_tmp = nullptr;
+static size_t g_nonnax_wh_tmp_cap = 0;
 static void* g_nonnax_xh_buf = nullptr;
 static size_t g_nonnax_xh_cap = 0;
 static const void* g_nonnax_xh_tag = nullptr;
@@ -732,7 +734,7 @@ static int g_nonnax_xh_b = 0;
 static uint64_t g_nonnax_xh_gen = 0;
 
 int rad_mtl_nonnax_f16_gemm(hipStream_t s, const uint8_t* w, const void* xq, float* y, int n, int k, int b, int is_q8) {
-    if (b < 128 || (k & 31) != 0 || (n & 31) != 0) return 0;
+    if (b < 64 || (k & 31) != 0 || (n & 31) != 0) return 0;
     void* wh = nullptr;
     auto it = g_nonnax_wf16_cache.find(w);
     if (it != g_nonnax_wf16_cache.end()) {
@@ -741,14 +743,20 @@ int rad_mtl_nonnax_f16_gemm(hipStream_t s, const uint8_t* w, const void* xq, flo
         size_t w_bytes = (size_t)n * (size_t)k * 2u;
         size_t free_b = 0, tot_b = 0;
         hipMemGetInfo(&free_b, &tot_b);
-        size_t cap = (tot_b >= (48ULL << 30)) ? (16ULL << 30) : ((tot_b >= (24ULL << 30)) ? (8ULL << 30) : (4ULL << 30));
-        if (g_nonnax_wf16_bytes + w_bytes > cap) return 0;
-        if (hipMalloc(&wh, w_bytes) != 0) return 0;
-        GemmParamsExt dp{n, k, 1, 1.0f};
-        const void* dbufs[2] = {w, wh};
-        rad_mtl_dispatch_cache(s, is_q8 ? "mtl_q8_0_to_f16" : "mtl_q4_0_soa_to_f16", (uint32_t)n, 1, 1, 128, 1, 1, dbufs, 2, &dp, sizeof(dp));
-        g_nonnax_wf16_cache.emplace(w, wh);
-        g_nonnax_wf16_bytes += w_bytes;
+        size_t cap = (tot_b >= (48ULL << 30)) ? (18ULL << 30) : ((tot_b >= (24ULL << 30)) ? (8ULL << 30) : (4ULL << 30));
+        if (g_nonnax_wf16_bytes + w_bytes <= cap && hipMalloc(&wh, w_bytes) == 0) {
+            GemmParamsExt dp{n, k, 1, 1.0f};
+            const void* dbufs[2] = {w, wh};
+            rad_mtl_dispatch_cache(s, is_q8 ? "mtl_q8_0_to_f16" : "mtl_q4_0_soa_to_f16", (uint32_t)n, 1, 1, 128, 1, 1, dbufs, 2, &dp, sizeof(dp));
+            g_nonnax_wf16_cache.emplace(w, wh);
+            g_nonnax_wf16_bytes += w_bytes;
+        } else {
+            wh = grow_vae_buf(g_nonnax_wh_tmp, g_nonnax_wh_tmp_cap, w_bytes);
+            if (!wh) return 0;
+            GemmParamsExt dp{n, k, 1, 1.0f};
+            const void* dbufs[2] = {w, wh};
+            rad_mtl_dispatch(s, is_q8 ? "mtl_q8_0_to_f16" : "mtl_q4_0_soa_to_f16", (uint32_t)n, 1, 1, 128, 1, 1, dbufs, 2, &dp, sizeof(dp));
+        }
     }
     size_t xh_bytes = (size_t)b * (size_t)k * 2u;
     void* xh = grow_vae_buf(g_nonnax_xh_buf, g_nonnax_xh_cap, xh_bytes);

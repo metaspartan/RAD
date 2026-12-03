@@ -291,7 +291,6 @@ extern "C" __global__ void rad_flux_swiglu_split_k(
     float g = x[src_base + col];
     float u = x[src_base + inner_dim + col];
     float act = (g / (1.0f + expf(-g))) * u;
-    out_f32[(size_t)r * inner_dim + col] = act;
     if (write_q8) {
         float amax = __shfl(w_fmax32_top(fabsf(act)), 0, 32);
         float d = amax / 127.0f;
@@ -306,6 +305,8 @@ extern "C" __global__ void rad_flux_swiglu_split_k(
             dst.d = d;
             dst.s = sumi;
         }
+    } else {
+        out_f32[(size_t)r * inner_dim + col] = act;
     }
 }
 
@@ -954,19 +955,45 @@ extern "C" __global__ void rad_flux_qk_norm_rope_to_h16_rocm_k(
     }
 }
 
-extern "C" __global__ void rad_flux_v_to_h16_rocm_k(
-    const float* __restrict__ v, _Float16* __restrict__ vh,
+extern "C" __global__ void rad_flux_v_to_h16_t32_rocm_k(
+    const float* __restrict__ v, _Float16* __restrict__ vh_t,
     int seq_len, int seq_pad, int n_head, int dh)
 {
-    int tok = blockIdx.x, h = blockIdx.y, lane = threadIdx.x;
-    if (tok >= seq_pad || h >= n_head || lane >= (dh >> 2)) return;
-    size_t ho = ((size_t)h * seq_pad + tok) * (size_t)dh + (size_t)lane * 4u;
-    if (tok >= seq_len) {
-        vh[ho] = (_Float16)0.f; vh[ho + 1] = (_Float16)0.f; vh[ho + 2] = (_Float16)0.f; vh[ho + 3] = (_Float16)0.f;
-        return;
+    int tile = blockIdx.x, h = blockIdx.y, tid = threadIdx.x;
+    int k_base = tile * 32;
+    if (k_base >= seq_pad || h >= n_head) return;
+    __shared__ _Float16 sm[32][130];
+    int d4 = dh >> 2;
+    int total4 = 32 * d4;
+    for (int idx = tid; idx < total4; idx += 256) {
+        int tk = idx / d4;
+        int c4 = idx - tk * d4;
+        int d = c4 << 2;
+        int gt = k_base + tk;
+        if (gt < seq_len) {
+            float4 fv = *reinterpret_cast<const float4*>(v + ((size_t)gt * n_head + h) * (size_t)dh + d);
+            sm[tk][d + 0] = (_Float16)fv.x;
+            sm[tk][d + 1] = (_Float16)fv.y;
+            sm[tk][d + 2] = (_Float16)fv.z;
+            sm[tk][d + 3] = (_Float16)fv.w;
+        } else {
+            sm[tk][d + 0] = (_Float16)0.0f;
+            sm[tk][d + 1] = (_Float16)0.0f;
+            sm[tk][d + 2] = (_Float16)0.0f;
+            sm[tk][d + 3] = (_Float16)0.0f;
+        }
     }
-    float4 fv = *reinterpret_cast<const float4*>(v + ((size_t)tok * n_head + h) * (size_t)dh + (size_t)lane * 4u);
-    vh[ho + 0] = (_Float16)fv.x; vh[ho + 1] = (_Float16)fv.y; vh[ho + 2] = (_Float16)fv.z; vh[ho + 3] = (_Float16)fv.w;
+    __syncthreads();
+    _Float16* dst_base = vh_t + ((size_t)h * seq_pad + k_base) * (size_t)dh;
+    int total8 = dh * 4;
+    for (int idx = tid; idx < total8; idx += 256) {
+        int d = idx >> 2;
+        int t8 = (idx & 3) << 3;
+        _Float16 pack[8];
+        #pragma unroll
+        for (int j = 0; j < 8; ++j) pack[j] = sm[t8 + j][d];
+        *reinterpret_cast<uint4*>(dst_base + (size_t)d * 32u + t8) = *reinterpret_cast<const uint4*>(pack);
+    }
 }
 
 extern "C" __global__ void rad_flux_mat_to_h16_rocm_k(
@@ -986,14 +1013,13 @@ extern "C" __global__ void rad_flux_mat_to_h16_rocm_k(
 }
 
 template <int DH>
-__global__ void rad_flux_bidir_attn_wmma_h16_t(
-    const _Float16* __restrict__ qh, const _Float16* __restrict__ kh, const _Float16* __restrict__ vh,
+__global__ __launch_bounds__(256) void rad_flux_bidir_attn_wmma_h16_t(
+    const _Float16* __restrict__ qh, const _Float16* __restrict__ kh, const _Float16* __restrict__ vh_t,
     float* __restrict__ out, int q_len, int q_pad, int kv_len, int kv_pad, int n_head, int is_causal)
 {
     constexpr int DB = DH >> 4;
     constexpr int D8 = DH >> 3;
-    constexpr int LOAD_IT = (32 * D8) >> 7;
-    int h = blockIdx.x, q_blk = blockIdx.y * 64;
+    int h = blockIdx.x, q_blk = blockIdx.y * 128;
     if (h >= n_head || q_blk >= q_len) return;
     int tid = threadIdx.x, wid = tid >> 5, lane = tid & 31, col = lane & 15, half = lane >> 4;
     int stride_tok = n_head * DH;
@@ -1001,7 +1027,7 @@ __global__ void rad_flux_bidir_attn_wmma_h16_t(
     bool vq = (q_idx < q_len);
     const _Float16 *qh_h = qh + (size_t)h * q_pad * (size_t)DH;
     const _Float16 *kh_h = kh + (size_t)h * kv_pad * (size_t)DH;
-    const _Float16 *vh_h = vh + (size_t)h * kv_pad * (size_t)DH;
+    const _Float16 *vh_h = vh_t + (size_t)h * kv_pad * (size_t)DH;
     wmma_h8_v q_reg[DB];
     if (vq) {
         const uint4* qp = reinterpret_cast<const uint4*>(qh_h + (size_t)q_idx * (size_t)DH);
@@ -1020,31 +1046,43 @@ __global__ void rad_flux_bidir_attn_wmma_h16_t(
     wmma_f8_v o_acc[DB];
     #pragma unroll
     for (int db = 0; db < DB; ++db) o_acc[db] = {0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
-    __shared__ _Float16 sm_k[32][DH + 8];
-    __shared__ _Float16 sm_vt[DH][40];
-    int k_lim = is_causal ? min(kv_len, q_blk + 64) : kv_len;
-    for (int k_base = 0; k_base < k_lim; k_base += 32) {
-        int n_kv_big = min(32, kv_len - k_base);
+    __shared__ _Float16 sm_k[2][32][DH + 8];
+    __shared__ _Float16 sm_vt[2][DH][36];
+    auto load_kv = [&](int buf, int k_base) {
         #pragma unroll
-        for (int it = 0; it < LOAD_IT; ++it) {
-            int idx8 = it * 128 + tid;
+        for (int it = 0; it < (32 * D8) / 256; ++it) {
+            int idx8 = it * 256 + tid;
             int tk = idx8 / D8, d = (idx8 % D8) * 8;
-            size_t koff = (size_t)(k_base + tk) * (size_t)DH + d;
-            *reinterpret_cast<uint4*>(&sm_k[tk][d]) = *reinterpret_cast<const uint4*>(kh_h + koff);
-            uint4 vv = *reinterpret_cast<const uint4*>(vh_h + koff);
-            const _Float16* vp = reinterpret_cast<const _Float16*>(&vv);
-            #pragma unroll
-            for (int j = 0; j < 8; ++j) sm_vt[d + j][tk] = vp[j];
+            *reinterpret_cast<uint4*>(&sm_k[buf][tk][d]) =
+                *reinterpret_cast<const uint4*>(kh_h + (size_t)(k_base + tk) * (size_t)DH + d);
         }
+        #pragma unroll
+        for (int it = 0; it < (DH * 4) / 256; ++it) {
+            int idx8 = it * 256 + tid;
+            int d = idx8 >> 2, t8 = (idx8 & 3) << 3;
+            *reinterpret_cast<uint4*>(&sm_vt[buf][d][t8]) =
+                *reinterpret_cast<const uint4*>(vh_h + (size_t)k_base * (size_t)DH + (size_t)d * 32u + t8);
+        }
+    };
+    int k_lim = is_causal ? min(kv_len, q_blk + 128) : kv_len;
+    int n_tiles = (k_lim + 31) >> 5;
+    if (n_tiles > 0) {
+        load_kv(0, 0);
         __syncthreads();
+    }
+    for (int tile = 0; tile < n_tiles; ++tile) {
+        int cur = tile & 1, nxt = cur ^ 1;
+        int k_base = tile * 32;
+        if (tile + 1 < n_tiles) load_kv(nxt, k_base + 32);
+        int n_kv_big = min(32, kv_len - k_base);
         wmma_f8_v s0 = {0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
         wmma_f8_v s1 = {0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
         #pragma unroll
         for (int db = 0; db < DB; ++db) {
             int dbase = db * 16 + half * 8;
             wmma_h8_v kv0, kv1;
-            uint4 k0u = *reinterpret_cast<const uint4*>(&sm_k[col][dbase]);
-            uint4 k1u = *reinterpret_cast<const uint4*>(&sm_k[16 + col][dbase]);
+            uint4 k0u = *reinterpret_cast<const uint4*>(&sm_k[cur][col][dbase]);
+            uint4 k1u = *reinterpret_cast<const uint4*>(&sm_k[cur][16 + col][dbase]);
             const _Float16* kp0 = reinterpret_cast<const _Float16*>(&k0u);
             const _Float16* kp1 = reinterpret_cast<const _Float16*>(&k1u);
             #pragma unroll
@@ -1088,8 +1126,8 @@ __global__ void rad_flux_bidir_attn_wmma_h16_t(
         for (int db = 0; db < DB; ++db) {
             int d_row = db * 16 + col;
             wmma_h8_v vt0, vt1;
-            uint4 v0u = *reinterpret_cast<const uint4*>(&sm_vt[d_row][half * 8]);
-            uint4 v1u = *reinterpret_cast<const uint4*>(&sm_vt[d_row][16 + half * 8]);
+            uint4 v0u = *reinterpret_cast<const uint4*>(&sm_vt[cur][d_row][half * 8]);
+            uint4 v1u = *reinterpret_cast<const uint4*>(&sm_vt[cur][d_row][16 + half * 8]);
             const _Float16* vp0 = reinterpret_cast<const _Float16*>(&v0u);
             const _Float16* vp1 = reinterpret_cast<const _Float16*>(&v1u);
             #pragma unroll
@@ -1097,7 +1135,7 @@ __global__ void rad_flux_bidir_attn_wmma_h16_t(
             o_acc[db] = rad_wmma_f32_16x16x16_f16(vt0, p0_reg, o_acc[db]);
             if (n_kv_big > 16) o_acc[db] = rad_wmma_f32_16x16x16_f16(vt1, p1_reg, o_acc[db]);
         }
-        __syncthreads();
+        if (tile + 1 < n_tiles) __syncthreads();
     }
     if (vq) {
         float inv_l = l_q > 0.0f ? (1.0f / l_q) : 0.0f;
@@ -1235,13 +1273,12 @@ int rad_flux_bidir_attn(hipStream_t s, const float* q, const float* k, const flo
         _Float16* vh = reinterpret_cast<_Float16*>(base + one * 2u);
         bool qk_ready = (g_rocm_fa_qk_tag == q && g_rocm_fa_seq == seq_len && g_rocm_fa_heads == n_head && g_rocm_fa_dh == dh);
         g_rocm_fa_qk_tag = nullptr;
-        if (qk_ready) {
-            rad_flux_v_to_h16_rocm_k<<<dim3(seq_pad, n_head), dim3(32), 0, s>>>(v, vh, seq_len, seq_pad, n_head, dh);
-        } else {
-            rad_flux_qkv_to_h16_rocm_k<<<dim3(seq_pad, n_head, 3), dim3(32), 0, s>>>(q, k, v, qh, kh, vh, seq_len, seq_pad, n_head, dh);
+        if (!qk_ready) {
+            rad_flux_qkv_to_h16_rocm_k<<<dim3(seq_pad, n_head, 2), dim3(32), 0, s>>>(q, k, v, qh, kh, vh, seq_len, seq_pad, n_head, dh);
         }
-        if (dh == 128) rad_flux_bidir_attn_wmma_h16_t<128><<<dim3(n_head, (seq_len + 63) / 64), dim3(128), 0, s>>>(qh, kh, vh, out, seq_len, seq_pad, seq_len, seq_pad, n_head, 0);
-        else rad_flux_bidir_attn_wmma_h16_t<64><<<dim3(n_head, (seq_len + 63) / 64), dim3(128), 0, s>>>(qh, kh, vh, out, seq_len, seq_pad, seq_len, seq_pad, n_head, 0);
+        rad_flux_v_to_h16_t32_rocm_k<<<dim3(seq_pad >> 5, n_head), dim3(256), 0, s>>>(v, vh, seq_len, seq_pad, n_head, dh);
+        if (dh == 128) rad_flux_bidir_attn_wmma_h16_t<128><<<dim3(n_head, (seq_len + 127) / 128), dim3(256), 0, s>>>(qh, kh, vh, out, seq_len, seq_pad, seq_len, seq_pad, n_head, 0);
+        else rad_flux_bidir_attn_wmma_h16_t<64><<<dim3(n_head, (seq_len + 127) / 128), dim3(256), 0, s>>>(qh, kh, vh, out, seq_len, seq_pad, seq_len, seq_pad, n_head, 0);
         return 0;
     }
     g_rocm_fa_qk_tag = nullptr;
@@ -1262,9 +1299,9 @@ int rad_flux_cross_attn(hipStream_t s, const float* q, const float* k, const flo
         float qsc = (1.0f / sqrtf((float)dh)) * LOG2E;
         rad_flux_mat_to_h16_rocm_k<<<dim3(q_pad, n_head), dim3(32), 0, s>>>(q, qh, q_len, q_pad, n_head, dh, qsc);
         rad_flux_mat_to_h16_rocm_k<<<dim3(kv_pad, n_head), dim3(32), 0, s>>>(k, kh, kv_len, kv_pad, n_head, dh, 1.0f);
-        rad_flux_mat_to_h16_rocm_k<<<dim3(kv_pad, n_head), dim3(32), 0, s>>>(v, vh, kv_len, kv_pad, n_head, dh, 1.0f);
-        if (dh == 128) rad_flux_bidir_attn_wmma_h16_t<128><<<dim3(n_head, (q_len + 63) / 64), dim3(128), 0, s>>>(qh, kh, vh, out, q_len, q_pad, kv_len, kv_pad, n_head, is_causal);
-        else rad_flux_bidir_attn_wmma_h16_t<64><<<dim3(n_head, (q_len + 63) / 64), dim3(128), 0, s>>>(qh, kh, vh, out, q_len, q_pad, kv_len, kv_pad, n_head, is_causal);
+        rad_flux_v_to_h16_t32_rocm_k<<<dim3(kv_pad >> 5, n_head), dim3(256), 0, s>>>(v, vh, kv_len, kv_pad, n_head, dh);
+        if (dh == 128) rad_flux_bidir_attn_wmma_h16_t<128><<<dim3(n_head, (q_len + 127) / 128), dim3(256), 0, s>>>(qh, kh, vh, out, q_len, q_pad, kv_len, kv_pad, n_head, is_causal);
+        else rad_flux_bidir_attn_wmma_h16_t<64><<<dim3(n_head, (q_len + 127) / 128), dim3(256), 0, s>>>(qh, kh, vh, out, q_len, q_pad, kv_len, kv_pad, n_head, is_causal);
         return 0;
     }
     return -1;
