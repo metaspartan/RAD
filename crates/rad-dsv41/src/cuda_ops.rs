@@ -828,4 +828,96 @@ extern "C" {
         d: i32,
         stream: CudaStream,
     );
+
+    pub fn rad_cuda_l2_prefetch(ptr: *const c_void, bytes: usize, stream: CudaStream);
+
+    pub fn rad_cuda_bf16_to_f16(src: *const c_void, dst: *mut c_void, n: usize, stream: CudaStream);
+
+    pub fn rad_cuda_embed_bf16_to_f16(
+        tbl: *const c_void,
+        tids: *const i32,
+        out: *mut c_void,
+        m: i32,
+        d: i32,
+        stream: CudaStream,
+    );
+
+    pub fn rad_cuda_glm5_add_f16(
+        a: *const c_void,
+        b: *const c_void,
+        c: *mut c_void,
+        n: i32,
+        stream: CudaStream,
+    );
+
+    pub fn rad_cuda_moe_gate_route_f16(
+        x_in: *const c_void,
+        gate_w_bf16: *const c_void,
+        gate_bias_f32: *const c_void,
+        raw_out: *mut f32,
+        topk_ids: *mut i32,
+        topk_w: *mut f32,
+        m: i32,
+        d: i32,
+        n_exp: i32,
+        topk: i32,
+        scale: f32,
+        stream: CudaStream,
+    );
+
+    pub fn rad_cuda_f16_gemm(
+        x_f16: *const c_void,
+        w_f16: *const c_void,
+        y_f16: *mut c_void,
+        m: i32,
+        k: i32,
+        n: i32,
+        add_to_y: i32,
+        stream: CudaStream,
+    );
+
+    pub fn rad_cuda_kda_conv_silu_f16(
+        x_in: *const c_void,
+        w_conv_bf16: *const c_void,
+        state_f32: *mut c_void,
+        x_out: *mut c_void,
+        dim: i32,
+        d_conv: i32,
+        m_tok: i32,
+        stream: CudaStream,
+    );
+
+    pub fn rad_cuda_kda_recur_norm_gate_f16(
+        q_in: *const c_void,
+        k_in: *const c_void,
+        v_in: *const c_void,
+        f_in: *const c_void,
+        b_in: *const c_void,
+        g_in: *const c_void,
+        a_log_f32: *const c_void,
+        dt_bias_f32: *const c_void,
+        o_norm_bf16: *const c_void,
+        ssm_state_f32: *mut c_void,
+        tmp_f32: *mut c_void,
+        y_out_f16: *mut c_void,
+        n_heads: i32,
+        head_dim: i32,
+        m_tok: i32,
+        gate_lower_bound: f32,
+        eps: f32,
+        stream: CudaStream,
+    );
+
+    pub fn rad_cuda_mla_nope_attn_f16(
+        q_in: *const c_void,
+        k_cache: *const c_void,
+        v_cache: *const c_void,
+        out: *mut c_void,
+        n_heads: i32,
+        head_dim: i32,
+        kv_len: i32,
+        q_len: i32,
+        pos0: i32,
+        stream: CudaStream,
+    );
 }

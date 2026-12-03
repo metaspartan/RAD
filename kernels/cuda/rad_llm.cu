@@ -1945,14 +1945,18 @@ extern "C" __global__ void rad_llm_gdn_norm_gate_k(
     float4 yv = o4[lane];
     float ss = yv.x * yv.x + yv.y * yv.y + yv.z * yv.z + yv.w * yv.w;
     for (int off = 16; off > 0; off >>= 1) ss += __shfl_xor_sync(0xffffffffu, ss, off);
-    float inv = rsqrtf(ss / (float)head_dim + eps);
+    float inv = rsqrtf(ss / (float)head_dim + fabsf(eps));
     float4 zv = z4[lane];
     float4 wv = w4[lane];
+    float m0 = (eps < 0.0f) ? 1.0f : zv.x;
+    float m1 = (eps < 0.0f) ? 1.0f : zv.y;
+    float m2 = (eps < 0.0f) ? 1.0f : zv.z;
+    float m3 = (eps < 0.0f) ? 1.0f : zv.w;
     o4[lane] = make_float4(
-        yv.x * inv * wv.x * (zv.x / (1.0f + expf(-zv.x))),
-        yv.y * inv * wv.y * (zv.y / (1.0f + expf(-zv.y))),
-        yv.z * inv * wv.z * (zv.z / (1.0f + expf(-zv.z))),
-        yv.w * inv * wv.w * (zv.w / (1.0f + expf(-zv.w))));
+        yv.x * inv * wv.x * (m0 / (1.0f + expf(-zv.x))),
+        yv.y * inv * wv.y * (m1 / (1.0f + expf(-zv.y))),
+        yv.z * inv * wv.z * (m2 / (1.0f + expf(-zv.z))),
+        yv.w * inv * wv.w * (m3 / (1.0f + expf(-zv.w))));
 }
 
 int rad_llm_fwht(void* s_v, const float* x, const float* signs, float* y, int dim, int b, int block_size, int inverse, int perm_hd, int perm_nk, int perm_rep) {
@@ -1983,7 +1987,7 @@ int rad_llm_gdn_conv_silu(void* s_v, const float* qkv, const float* conv_w, floa
 }
 int rad_llm_gdn_recur_norm_gate(void* s_v, const float* qkv_conv, const float* z, const float* alpha, const float* beta, const float* ssm_a, const float* ssm_dt, const float* ssm_norm, float* ssm_state, float* out, int n_k_heads, int n_v_heads, int head_dim, int b, float eps) {
     rad_llm_gdn_recur_k<<<dim3((head_dim + 15) / 16, n_v_heads), dim3(128), 0, (cudaStream_t)s_v>>>(
-        qkv_conv, alpha, beta, ssm_a, ssm_dt, ssm_state, out, n_k_heads, n_v_heads, head_dim, b, eps);
+        qkv_conv, alpha, beta, ssm_a, ssm_dt, ssm_state, out, n_k_heads, n_v_heads, head_dim, b, fabsf(eps));
     rad_llm_gdn_norm_gate_k<<<dim3(n_v_heads, b), dim3(32), 0, (cudaStream_t)s_v>>>(
         out, z, ssm_norm, n_v_heads, head_dim, b, eps);
     return 0;

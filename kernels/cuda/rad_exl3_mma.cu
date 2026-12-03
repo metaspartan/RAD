@@ -283,8 +283,25 @@ void exl3_mma_m16_mul1_k(
     int t = threadIdx.x;
     int lane = t & 31;
     int warp = t >> 5;
-    int n_tile = blockIdx.x * 8 + warp;
+    int n_blk = blockIdx.x;
     int m_block = blockIdx.y;
+    if (gridDim.x > 4 && gridDim.y >= 2) {
+        int full_strips = gridDim.x >> 2;
+        int full_ctas = full_strips * 4 * gridDim.y;
+        int lin = blockIdx.y * gridDim.x + blockIdx.x;
+        if (lin < full_ctas) {
+            int strip = lin / (4 * gridDim.y);
+            int rem = lin - strip * (4 * gridDim.y);
+            m_block = rem >> 2;
+            n_blk = (strip << 2) + (rem & 3);
+        } else {
+            int rem = lin - full_ctas;
+            int w_n = gridDim.x - (full_strips << 2);
+            m_block = rem / w_n;
+            n_blk = (full_strips << 2) + (rem - m_block * w_n);
+        }
+    }
+    int n_tile = n_blk * 8 + warp;
     int sk = blockIdx.z;
     int m_base = m_block * 16;
     int K_tiles = K >> 4;
@@ -360,7 +377,7 @@ void exl3_mma_m16_mul1_k(
         smem.s_z[group_id + 8][w_col + 0] = c02; smem.s_z[group_id + 8][w_col + 1] = c03;
         smem.s_z[group_id + 8][w_col + 8] = c12; smem.s_z[group_id + 8][w_col + 9] = c13;
         __syncthreads();
-        int col = blockIdx.x * 128 + lane * 4;
+        int col = n_blk * 128 + lane * 4;
         float sv0 = 1.0f, sv1 = 1.0f, sv2 = 1.0f, sv3 = 1.0f;
         if (svh) {
             uint2 sq = __ldg(reinterpret_cast<const uint2*>(svh + col));
@@ -410,8 +427,25 @@ void exl3_mma_m64_mul1_k(
     int t = threadIdx.x;
     int lane = t & 31;
     int warp = t >> 5;
-    int n_tile = blockIdx.x * 8 + warp;
+    int n_blk = blockIdx.x;
     int m_block = blockIdx.y;
+    if (gridDim.x > 4 && gridDim.y >= 2) {
+        int full_strips = gridDim.x >> 2;
+        int full_ctas = full_strips * 4 * gridDim.y;
+        int lin = blockIdx.y * gridDim.x + blockIdx.x;
+        if (lin < full_ctas) {
+            int strip = lin / (4 * gridDim.y);
+            int rem = lin - strip * (4 * gridDim.y);
+            m_block = rem >> 2;
+            n_blk = (strip << 2) + (rem & 3);
+        } else {
+            int rem = lin - full_ctas;
+            int w_n = gridDim.x - (full_strips << 2);
+            m_block = rem / w_n;
+            n_blk = (full_strips << 2) + (rem - m_block * w_n);
+        }
+    }
+    int n_tile = n_blk * 8 + warp;
     int sk = blockIdx.z;
     int m_base = m_block * 64;
     int K_tiles = K >> 4;
@@ -502,7 +536,7 @@ void exl3_mma_m64_mul1_k(
     }
 
     if (split_k == 1 && y_out != nullptr) {
-        int col = blockIdx.x * 128 + lane * 4;
+        int col = n_blk * 128 + lane * 4;
         float sv0 = 1.0f, sv1 = 1.0f, sv2 = 1.0f, sv3 = 1.0f;
         if (svh) {
             uint2 sq = __ldg(reinterpret_cast<const uint2*>(svh + col));
@@ -1727,7 +1761,7 @@ void rad_cuda_exl3_moe_mma_f16(
         if (!g_moe_meta) {
             cudaMalloc(&g_moe_meta, 131072 * sizeof(int));
         }
-        int use_m64 = (M >= 512 && x_rot_scratch != nullptr);
+        int use_m64 = (M >= 128 && x_rot_scratch != nullptr);
         int gcap = use_m64 ? 64 : 16;
         int* d_sorted = g_moe_meta;
         int* d_eids = g_moe_meta + 32768;

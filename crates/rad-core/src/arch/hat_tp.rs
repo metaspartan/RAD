@@ -4,7 +4,7 @@ use std::path::Path;
 use crate::arch::config::LlmConfig;
 use crate::arch::gdn;
 use crate::arch::mla;
-use crate::arch::q4hc::HcState;
+use crate::arch::q4hc::{self, HcState};
 use crate::arch::standard::{DenseMlp, GqaAttn, ShortConvBlock, StandardLlm, StdAttn, StdFfn, StdKvLayer, StdLayer};
 use crate::weights::{dev_alloc, dev_copy_from, dev_copy_to_host, LinearFormat, WeightSource};
 
@@ -146,29 +146,41 @@ impl StandardLlm {
 
         let mut layers = Vec::with_capacity(l_end.saturating_sub(l_start));
         for i in l_start..l_end {
+            let is_moe = cfg.is_moe_layer(i);
             if is_gguf {
                 let p = format!("blk.{i}");
-                let gn = format!("{p}.ffn_gate.weight");
-                let un = format!("{p}.ffn_up.weight");
-                let dn = format!("{p}.ffn_down.weight");
-                let rot_in = hadamard.is_some() && hdmd_weights.contains(&gn);
-                let rot_down = hadamard.is_some() && hdmd_weights.contains(&dn);
-                let ffn = if spec.is_tp {
-                    StdFfn::Dense(DenseMlp {
-                        w_gate: src.load_linear_gpu_sliced(&gn, None, lin_fmt, Some(&[ff_r.clone()]), None, true)?,
-                        w_up: src.load_linear_gpu_sliced(&un, None, lin_fmt, Some(&[ff_r.clone()]), None, true)?,
-                        w_down: src.load_linear_gpu_sliced(&dn, None, lin_fmt, None, Some(ff_r.clone()), keep_row_bias)?,
-                        rot_in,
-                        rot_down,
-                    })
+                let ffn = if is_moe && src.has_tensor(&format!("{p}.ffn_gate_exps.weight")) {
+                    if spec.is_tp {
+                        anyhow::bail!("MoE layer requires HAT-PP (pipeline) mode; pass --cluster-mode pp");
+                    }
+                    if q4hc::can_use_stacked_moe(&cfg, true, lin_fmt) {
+                        StdFfn::MoeStacked(q4hc::load_stacked_moe_gguf(&src, i, lin_fmt)?)
+                    } else {
+                        StdFfn::Moe(crate::arch::standard::load_moe_ffn(&src, &cfg, i, true, lin_fmt)?)
+                    }
                 } else {
-                    StdFfn::Dense(DenseMlp {
-                        w_gate: src.load_linear_gpu(&gn, None, lin_fmt)?,
-                        w_up: src.load_linear_gpu(&un, None, lin_fmt)?,
-                        w_down: src.load_linear_gpu(&dn, None, lin_fmt)?,
-                        rot_in,
-                        rot_down,
-                    })
+                    let gn = format!("{p}.ffn_gate.weight");
+                    let un = format!("{p}.ffn_up.weight");
+                    let dn = format!("{p}.ffn_down.weight");
+                    let rot_in = hadamard.is_some() && hdmd_weights.contains(&gn);
+                    let rot_down = hadamard.is_some() && hdmd_weights.contains(&dn);
+                    if spec.is_tp {
+                        StdFfn::Dense(DenseMlp {
+                            w_gate: src.load_linear_gpu_sliced(&gn, None, lin_fmt, Some(&[ff_r.clone()]), None, true)?,
+                            w_up: src.load_linear_gpu_sliced(&un, None, lin_fmt, Some(&[ff_r.clone()]), None, true)?,
+                            w_down: src.load_linear_gpu_sliced(&dn, None, lin_fmt, None, Some(ff_r.clone()), keep_row_bias)?,
+                            rot_in,
+                            rot_down,
+                        })
+                    } else {
+                        StdFfn::Dense(DenseMlp {
+                            w_gate: src.load_linear_gpu(&gn, None, lin_fmt)?,
+                            w_up: src.load_linear_gpu(&un, None, lin_fmt)?,
+                            w_down: src.load_linear_gpu(&dn, None, lin_fmt)?,
+                            rot_in,
+                            rot_down,
+                        })
+                    }
                 };
                 let attn = if src.has_tensor(&format!("{p}.shortconv.in_proj.weight")) {
                     let l_cache = cfg.conv_l_cache.max(3);
@@ -518,11 +530,18 @@ impl StandardLlm {
         let max_attn_out = q_dim.max(gdn_v_dim).max(max_sc_dim);
         let max_q8_dim = (full_n_embd * cfg.hc_mult.max(1)).max(max_attn_out).max(max_ff);
         let xq_bytes = max_batch * (max_q8_dim / 32) * 40;
-        let hc = if !spec.is_tp && l_start == 0 && l_end == full_n_layer {
-            HcState::try_load(&src, &cfg, lin_fmt, max_batch)?
+        let hc = if !spec.is_tp {
+            HcState::try_load_range(&src, &cfg, lin_fmt, max_batch, l_start, l_end, load_lm_head)?
         } else {
             None
         };
+        let has_stacked_moe = layers.iter().any(|l| matches!(l.ffn, StdFfn::MoeStacked(_)));
+        let stacked_moe_scratch = if has_stacked_moe {
+            Some(q4hc::StackedMoeScratch::new(max_batch, cfg.n_expert_used.max(1), cfg.n_ff_exp.max(32))?)
+        } else {
+            None
+        };
+        let moe_n = cfg.n_expert.max(1);
         let gate_elems = if has_q_gate { q_dim } else if has_attn_gate { cfg.n_head } else { 0 };
         let mut stream: rad_hip::HipStream = std::ptr::null_mut();
         unsafe {
@@ -554,8 +573,8 @@ impl StandardLlm {
             head_gate_buf: dev_alloc(if gate_elems > 0 { max_batch * gate_elems * 4 } else { 16 })?,
             attn_out: dev_alloc(max_batch * max_attn_out * 4)?,
             proj_out: dev_alloc(max_batch * full_n_embd * 4)?,
-            moe_accum: dev_alloc(16)?,
-            router_logits: dev_alloc(16)?,
+            moe_accum: dev_alloc(if cfg.n_expert > 0 { max_batch * full_n_embd * 4 } else { 16 })?,
+            router_logits: dev_alloc(if cfg.n_expert > 0 { max_batch * moe_n * 4 } else { 16 })?,
             gate_buf: dev_alloc(max_batch * max_ff * 4)?,
             up_buf: dev_alloc(max_batch * max_ff * 4)?,
             act_buf: dev_alloc(max_batch * max_ff * 4)?,
@@ -594,6 +613,7 @@ impl StandardLlm {
             ane_prewarmed: false,
             multi: None,
             tree_state: None,
+            stacked_moe_scratch,
         })
     }
 
@@ -639,10 +659,17 @@ impl StandardLlm {
         let pos_ids: Vec<i32> = (pos0..pos0 + b).map(|i| i as i32).collect();
         self.forward_chunk_ext(Some(tokens), None, &pos_ids, pos0, None, None, None)?;
         unsafe { rad_hip::hipStreamSynchronize(self.stream) };
-        let n = b * self.cfg.n_embd;
-        out_hidden.resize(n, 0.0);
-        let raw = unsafe { std::slice::from_raw_parts_mut(out_hidden.as_mut_ptr() as *mut u8, n * 4) };
-        dev_copy_to_host(&self.cur, raw)?;
+        if let Some(ref hc) = self.hc {
+            let n = b * hc.hc_dim;
+            out_hidden.resize(n, 0.0);
+            let raw = unsafe { std::slice::from_raw_parts_mut(out_hidden.as_mut_ptr() as *mut u8, n * 4) };
+            dev_copy_to_host(&hc.streams, raw)?;
+        } else {
+            let n = b * self.cfg.n_embd;
+            out_hidden.resize(n, 0.0);
+            let raw = unsafe { std::slice::from_raw_parts_mut(out_hidden.as_mut_ptr() as *mut u8, n * 4) };
+            dev_copy_to_host(&self.cur, raw)?;
+        }
         self.pos = pos0 + b;
         Ok(())
     }
@@ -661,10 +688,17 @@ impl StandardLlm {
             Ok(Some(self.compute_last_logits_and_argmax(n_tok - 1)?))
         } else {
             unsafe { rad_hip::hipStreamSynchronize(self.stream) };
-            let n = n_tok * self.cfg.n_embd;
-            out_hidden.resize(n, 0.0);
-            let raw = unsafe { std::slice::from_raw_parts_mut(out_hidden.as_mut_ptr() as *mut u8, n * 4) };
-            dev_copy_to_host(&self.cur, raw)?;
+            if let Some(ref hc) = self.hc {
+                let n = n_tok * hc.hc_dim;
+                out_hidden.resize(n, 0.0);
+                let raw = unsafe { std::slice::from_raw_parts_mut(out_hidden.as_mut_ptr() as *mut u8, n * 4) };
+                dev_copy_to_host(&hc.streams, raw)?;
+            } else {
+                let n = n_tok * self.cfg.n_embd;
+                out_hidden.resize(n, 0.0);
+                let raw = unsafe { std::slice::from_raw_parts_mut(out_hidden.as_mut_ptr() as *mut u8, n * 4) };
+                dev_copy_to_host(&self.cur, raw)?;
+            }
             Ok(None)
         }
     }
@@ -702,7 +736,7 @@ impl StandardLlm {
                     if m.w_gate.fmt == LinearFormat::Q2_0 { any = true; }
                     pack(&m.w_gate); pack(&m.w_up); pack(&m.w_down);
                 }
-                StdFfn::Moe(_) => {}
+                StdFfn::Moe(_) | StdFfn::MoeStacked(_) => {}
             }
         }
         if let Some(ref h) = self.lm_head {
@@ -733,24 +767,29 @@ impl StandardLlm {
         let s = self.stream;
         let n_embd = self.cfg.n_embd as i32;
         let last_ptr = unsafe { (self.cur.ptr as *const f32).add(last_idx * self.cfg.n_embd) };
-        unsafe {
-            crate::arch::ops_ext::rad_llm_rmsnorm(
-                s,
-                last_ptr,
-                self.out_norm.ptr as *const f32,
-                self.norm_buf.ptr as *mut f32,
-                n_embd,
-                1,
-                self.cfg.rms_eps,
-                self.cfg.norm_weight_offset,
-            );
-        }
+        let base_norm_ptr = if self.hc.as_ref().map(|h| h.out_norm.is_some()).unwrap_or(false) {
+            last_ptr
+        } else {
+            unsafe {
+                crate::arch::ops_ext::rad_llm_rmsnorm(
+                    s,
+                    last_ptr,
+                    self.out_norm.ptr as *const f32,
+                    self.norm_buf.ptr as *mut f32,
+                    n_embd,
+                    1,
+                    self.cfg.rms_eps,
+                    self.cfg.norm_weight_offset,
+                );
+            }
+            self.norm_buf.ptr as *const f32
+        };
         let head_x_ptr = if self.rot_lm_head {
             if let Some(ref h) = self.hadamard {
                 unsafe {
                     crate::arch::ops_ext::rad_llm_fwht(
                         s,
-                        self.norm_buf.ptr as *const f32,
+                        base_norm_ptr,
                         h.signs_ptr(self.cfg.n_embd),
                         self.rot_buf.ptr as *mut f32,
                         n_embd,
@@ -764,10 +803,10 @@ impl StandardLlm {
                 }
                 self.rot_buf.ptr as *const f32
             } else {
-                self.norm_buf.ptr as *const f32
+                base_norm_ptr
             }
         } else {
-            self.norm_buf.ptr as *const f32
+            base_norm_ptr
         };
         if let Some(ref head) = self.lm_head {
             head.matmul(s, head_x_ptr, self.xq_buf.ptr, self.logits_buf.ptr as *mut f32, 1)?;
@@ -845,10 +884,10 @@ impl StandardLlm {
         }
         let p = self.pos;
         if self.graph_state == 0 {
+            let all_moe_gpu = self.layers.iter().all(|l| !matches!(l.ffn, StdFfn::Moe(_)));
             let can_graph = !cfg!(target_os = "macos")
                 && self.kv_tq_bits == 0
-                && self.cfg.n_expert == 0
-                && self.hc.is_none()
+                && all_moe_gpu
                 && self.has_lm_head
                 && self.cfg.head_dim <= 256
                 && std::env::var("RAD_STD_NO_GRAPH").map(|v| v != "1").unwrap_or(true);

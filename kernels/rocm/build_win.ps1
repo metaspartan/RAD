@@ -94,6 +94,7 @@ try {
         "rad_llm.hip",
         "rad_ubtree.hip",
         "rad_tq.hip",
+        "rad_q4hc_moe.hip",
         "rad_flux.hip",
         "rad_flux_w8.hip"
     )

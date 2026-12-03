@@ -247,9 +247,12 @@ impl Qwen21DiT {
         ff_act: *mut f32,
         out: *mut f32,
         xq: *mut core::ffi::c_void,
+        xq_ready: bool,
     ) -> Result<()> {
-        unsafe {
-            ops::rad_quantize_q8_1(s, norm, xq, dim as i32, seq_len as i32);
+        if !xq_ready {
+            unsafe {
+                ops::rad_quantize_q8_1(s, norm, xq, dim as i32, seq_len as i32);
+            }
         }
         let need_q8 = matches!(blk.ff_out.fmt, LinearFormat::Q4_0 | LinearFormat::Q8_0) as i32;
         blk.ff_gate_up.matmul_prequant(s, xq, norm, ff_in, seq_len)?;
@@ -293,10 +296,15 @@ impl Qwen21DiT {
         let scale2 = unsafe { mod0.add(2 * dim) };
         let gate2 = unsafe { mod0.add(3 * dim) };
 
+        let fused_q8 = !cfg!(target_os = "macos") && (dim & 31) == 0 && dim <= 8192;
         for (li, blk) in self.blocks.iter().enumerate() {
             unsafe {
-                ops_ext::rad_flux_adaln_mod(s, x_ptr, scale1, norm_ptr, dim as i32, txt_len as i32, eps, 2);
-                ops::rad_quantize_q8_1(s, norm_ptr, self.buf_xq.ptr, dim as i32, txt_len as i32);
+                if fused_q8 {
+                    ops_ext::rad_flux_adaln_mod_q8(s, x_ptr, scale1, norm_ptr, self.buf_xq.ptr, dim as i32, txt_len as i32, eps, 2, 1);
+                } else {
+                    ops_ext::rad_flux_adaln_mod(s, x_ptr, scale1, norm_ptr, dim as i32, txt_len as i32, eps, 2);
+                    ops::rad_quantize_q8_1(s, norm_ptr, self.buf_xq.ptr, dim as i32, txt_len as i32);
+                }
             }
             blk.to_q.matmul_prequant(s, self.buf_xq.ptr, norm_ptr, self.buf_q.ptr as *mut f32, txt_len)?;
             blk.to_k.matmul_prequant(s, self.buf_xq.ptr, norm_ptr, self.buf_k.ptr as *mut f32, txt_len)?;
@@ -333,12 +341,16 @@ impl Qwen21DiT {
             blk.to_out.matmul(s, self.buf_attn.ptr as *const f32, self.buf_xq.ptr, norm_ptr, txt_len)?;
             unsafe {
                 ops_ext::rad_flux_gated_res_add(s, x_ptr, norm_ptr, std::ptr::null(), gate1, -(dim as i32), txt_len as i32);
-                ops_ext::rad_flux_adaln_mod(s, x_ptr, scale2, norm_ptr, dim as i32, txt_len as i32, eps, 2);
+                if fused_q8 {
+                    ops_ext::rad_flux_adaln_mod_q8(s, x_ptr, scale2, norm_ptr, self.buf_xq.ptr, dim as i32, txt_len as i32, eps, 2, 1);
+                } else {
+                    ops_ext::rad_flux_adaln_mod(s, x_ptr, scale2, norm_ptr, dim as i32, txt_len as i32, eps, 2);
+                }
             }
             Self::run_mlp(
                 s, blk, norm_ptr, txt_len, dim, mlp_dim,
                 self.buf_ff_in.ptr as *mut f32, self.buf_ff_act.ptr as *mut f32,
-                self.buf_attn.ptr as *mut f32, self.buf_xq.ptr,
+                self.buf_attn.ptr as *mut f32, self.buf_xq.ptr, fused_q8,
             )?;
             unsafe {
                 ops_ext::rad_flux_gated_res_add(s, x_ptr, self.buf_attn.ptr as *const f32, std::ptr::null(), gate2, -(dim as i32), txt_len as i32);
@@ -404,10 +416,15 @@ impl Qwen21DiT {
         let k_img = unsafe { k_full.add(txt_len * dim) };
         let v_img = unsafe { v_full.add(txt_len * dim) };
 
+        let fused_q8 = !cfg!(target_os = "macos") && (dim & 31) == 0 && dim <= 8192;
         for (li, blk) in self.blocks.iter().enumerate() {
             unsafe {
-                ops_ext::rad_flux_adaln_mod(s, x_ptr, scale1, norm_ptr, dim as i32, img_len as i32, eps, 2);
-                ops::rad_quantize_q8_1(s, norm_ptr, self.buf_xq.ptr, dim as i32, img_len as i32);
+                if fused_q8 {
+                    ops_ext::rad_flux_adaln_mod_q8(s, x_ptr, scale1, norm_ptr, self.buf_xq.ptr, dim as i32, img_len as i32, eps, 2, 1);
+                } else {
+                    ops_ext::rad_flux_adaln_mod(s, x_ptr, scale1, norm_ptr, dim as i32, img_len as i32, eps, 2);
+                    ops::rad_quantize_q8_1(s, norm_ptr, self.buf_xq.ptr, dim as i32, img_len as i32);
+                }
             }
             blk.to_q.matmul_prequant(s, self.buf_xq.ptr, norm_ptr, self.buf_q.ptr as *mut f32, img_len)?;
             blk.to_k.matmul_prequant(s, self.buf_xq.ptr, norm_ptr, k_img, img_len)?;
@@ -444,12 +461,16 @@ impl Qwen21DiT {
             blk.to_out.matmul(s, self.buf_attn.ptr as *const f32, self.buf_xq.ptr, norm_ptr, img_len)?;
             unsafe {
                 ops_ext::rad_flux_gated_res_add(s, x_ptr, norm_ptr, std::ptr::null(), gate1, -(dim as i32), img_len as i32);
-                ops_ext::rad_flux_adaln_mod(s, x_ptr, scale2, norm_ptr, dim as i32, img_len as i32, eps, 2);
+                if fused_q8 {
+                    ops_ext::rad_flux_adaln_mod_q8(s, x_ptr, scale2, norm_ptr, self.buf_xq.ptr, dim as i32, img_len as i32, eps, 2, 1);
+                } else {
+                    ops_ext::rad_flux_adaln_mod(s, x_ptr, scale2, norm_ptr, dim as i32, img_len as i32, eps, 2);
+                }
             }
             Self::run_mlp(
                 s, blk, norm_ptr, img_len, dim, mlp_dim,
                 self.buf_ff_in.ptr as *mut f32, self.buf_ff_act.ptr as *mut f32,
-                self.buf_attn.ptr as *mut f32, self.buf_xq.ptr,
+                self.buf_attn.ptr as *mut f32, self.buf_xq.ptr, fused_q8,
             )?;
             unsafe {
                 ops_ext::rad_flux_gated_res_add(s, x_ptr, self.buf_attn.ptr as *const f32, std::ptr::null(), gate2, -(dim as i32), img_len as i32);

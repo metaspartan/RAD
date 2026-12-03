@@ -608,6 +608,79 @@ impl WeightSource {
             Self::Safetensors { .. } => anyhow::bail!("load_gguf_experts_3d requires gguf"),
         }
     }
+
+    pub fn load_gguf_experts_stacked(&self, weight_name: &str) -> Result<(DevBuf, usize, usize, usize)> {
+        match self {
+            Self::Gguf(g, _) => {
+                let t = g.tensors.get(weight_name).ok_or_else(|| anyhow!("missing gguf tensor {weight_name}"))?;
+                let bytes = g.tensor_bytes(weight_name).ok_or_else(|| anyhow!("missing gguf bytes {weight_name}"))?;
+                if t.n_dims < 3 {
+                    anyhow::bail!("expected 3D expert tensor for {weight_name}, got {}D", t.n_dims);
+                }
+                let n_in = t.dims[0] as usize;
+                let n_out = t.dims[1] as usize;
+                let n_exp = t.dims[2] as usize;
+                if (n_in & 31) != 0 {
+                    anyhow::bail!("stacked expert weight {weight_name} n_in={n_in} not divisible by 32");
+                }
+                let (blk_e, blk_b) = rad_gguf::ggml_type_block(t.ggml_type);
+                let exp_src_bytes = (n_in * n_out / blk_e as usize) * blk_b as usize;
+                let nblk = n_in / 32;
+                let exp_q8_bytes = n_out * nblk * 34;
+                let exp_q4_bytes = n_out * q4_soa_row_bytes(nblk);
+                let dst = dev_alloc((n_exp * exp_q4_bytes).max(16))?;
+                let chunk_exp = 32usize.min(n_exp.max(1));
+                let mut tmp_q8 = dev_alloc((chunk_exp * exp_q8_bytes).max(16))?;
+                let mut host_q8 = vec![0u8; chunk_exp * exp_q8_bytes];
+                let ggml_ty = t.ggml_type;
+                let mut e0 = 0usize;
+                while e0 < n_exp {
+                    let cnt = (n_exp - e0).min(chunk_exp);
+                    let active_host = &mut host_q8[..cnt * exp_q8_bytes];
+                    let n_thr = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(4).min(8).min(cnt);
+                    let per = (cnt + n_thr - 1) / n_thr;
+                    std::thread::scope(|sc| {
+                        let mut rem = active_host;
+                        let mut cur_e = e0;
+                        let end_e = e0 + cnt;
+                        while cur_e < end_e {
+                            let take = (end_e - cur_e).min(per);
+                            let (part, rest) = rem.split_at_mut(take * exp_q8_bytes);
+                            rem = rest;
+                            let start = cur_e;
+                            cur_e += take;
+                            sc.spawn(move || {
+                                for i in 0..take {
+                                    let ei = start + i;
+                                    let sl = &bytes[ei * exp_src_bytes..(ei + 1) * exp_src_bytes];
+                                    let q8 = dequant::convert_gguf_to_q8_0(ggml_ty, sl);
+                                    part[i * exp_q8_bytes..(i + 1) * exp_q8_bytes].copy_from_slice(&q8);
+                                }
+                            });
+                        }
+                    });
+                    dev_copy_from(&mut tmp_q8, &host_q8[..cnt * exp_q8_bytes], None)?;
+                    unsafe {
+                        let dst_ptr = (dst.ptr as *mut u8).add(e0 * exp_q4_bytes);
+                        let rc = crate::ops::rad_q8_0_to_q4_0(
+                            std::ptr::null_mut(),
+                            tmp_q8.ptr as *const u8,
+                            dst_ptr,
+                            cnt * n_out,
+                            nblk as i32,
+                        );
+                        if rc != 0 {
+                            anyhow::bail!("rad_q8_0_to_q4_0 failed rc={rc}");
+                        }
+                        rad_hip::hipStreamSynchronize(std::ptr::null_mut());
+                    }
+                    e0 += cnt;
+                }
+                Ok((dst, n_exp, n_out, n_in))
+            }
+            Self::Safetensors { .. } => anyhow::bail!("load_gguf_experts_stacked requires gguf"),
+        }
+    }
 }
 
 pub fn q4_soa_row_bytes(nblk: usize) -> usize {

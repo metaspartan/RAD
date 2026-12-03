@@ -1634,20 +1634,21 @@ static void* g_gdn_wy_buf = nullptr;
 static size_t g_gdn_wy_cap = 0;
 
 int rad_llm_gdn_recur_norm_gate(hipStream_t s, const float* qkv_conv, const float* z, const float* alpha, const float* beta, const float* ssm_a, const float* ssm_dt, const float* ssm_norm, float* ssm_state, float* out, int n_k_heads, int n_v_heads, int head_dim, int b, float eps) {
+    RadLlmGdnRecurParamsExt pr{n_k_heads, n_v_heads, head_dim, b, fabsf(eps)};
     RadLlmGdnRecurParamsExt p{n_k_heads, n_v_heads, head_dim, b, eps};
     if (b >= 16 && head_dim == 128) {
         size_t need = (size_t)b * (size_t)n_v_heads * 8u;
         void* dec_bv = grow_vae_buf(g_gdn_wy_buf, g_gdn_wy_cap, need);
         const void* bqk[1] = {qkv_conv};
-        rad_mtl_dispatch(s, "mtl_rad_llm_gdn_prep_qk", (uint32_t)b, (uint32_t)n_k_heads, 1, 32, 1, 1, bqk, 1, &p, sizeof(p));
+        rad_mtl_dispatch(s, "mtl_rad_llm_gdn_prep_qk", (uint32_t)b, (uint32_t)n_k_heads, 1, 32, 1, 1, bqk, 1, &pr, sizeof(pr));
         const void* bab[5] = {alpha, beta, ssm_a, ssm_dt, dec_bv};
         uint32_t tot_ab = (uint32_t)((size_t)b * (size_t)n_v_heads);
-        rad_mtl_dispatch(s, "mtl_rad_llm_gdn_prep_ab", (tot_ab + 255u) / 256u, 1, 1, 256, 1, 1, bab, 5, &p, sizeof(p));
+        rad_mtl_dispatch(s, "mtl_rad_llm_gdn_prep_ab", (tot_ab + 255u) / 256u, 1, 1, 256, 1, 1, bab, 5, &pr, sizeof(pr));
         const void* br[4] = {qkv_conv, dec_bv, ssm_state, out};
-        rad_mtl_dispatch(s, "mtl_rad_llm_gdn_recur_fast", 4, (uint32_t)n_v_heads, 1, 128, 1, 1, br, 4, &p, sizeof(p));
+        rad_mtl_dispatch(s, "mtl_rad_llm_gdn_recur_fast", 4, (uint32_t)n_v_heads, 1, 128, 1, 1, br, 4, &pr, sizeof(pr));
     } else {
         const void* b1[7] = {qkv_conv, alpha, beta, ssm_a, ssm_dt, ssm_state, out};
-        rad_mtl_dispatch(s, "mtl_rad_llm_gdn_recur", cdiv(head_dim, 32), (uint32_t)n_v_heads, 1, 128, 1, 1, b1, 7, &p, sizeof(p));
+        rad_mtl_dispatch(s, "mtl_rad_llm_gdn_recur", cdiv(head_dim, 32), (uint32_t)n_v_heads, 1, 128, 1, 1, b1, 7, &pr, sizeof(pr));
     }
     const void* b2[3] = {out, z, ssm_norm};
     rad_mtl_dispatch(s, "mtl_rad_llm_gdn_norm_gate", (uint32_t)n_v_heads, (uint32_t)b, 1, 32, 1, 1, b2, 3, &p, sizeof(p));

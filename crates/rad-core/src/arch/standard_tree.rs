@@ -686,7 +686,7 @@ impl StandardLlm {
             let pan_ptr = layer.post_attn_norm.as_ref().map(|d| d.ptr as *const f32).unwrap_or(std::ptr::null());
             let ffn_needs_q8 = match &layer.ffn {
                 StdFfn::Dense(mlp) => matches!(mlp.w_gate.fmt, LinearFormat::Q4_0 | LinearFormat::Q8_0),
-                StdFfn::Moe(_) => false,
+                StdFfn::Moe(_) | StdFfn::MoeStacked(_) => false,
             };
             let ffn_fuse_q8 = if ffn_needs_q8 && can_fuse_q8 { 1 } else { 0 };
             unsafe {
@@ -765,6 +765,22 @@ impl StandardLlm {
                     }
                     unsafe {
                         rad_hip::hipMemcpyAsync(self.proj_out.ptr, self.moe_accum.ptr, b * n_embd * 4, rad_hip::HIP_MEMCPY_DEVICE_TO_DEVICE, s);
+                    }
+                }
+                StdFfn::MoeStacked(moe) => {
+                    let sc = self.stacked_moe_scratch.as_ref().ok_or_else(|| anyhow::anyhow!("missing stacked moe scratch"))?;
+                    let dst_routed = if moe.shared.is_some() { &self.moe_accum } else { &self.proj_out };
+                    crate::arch::q4hc::run_stacked_moe_routed(s, moe, sc, &self.cfg, &self.norm_buf, &self.xq_buf, &self.router_logits, dst_routed, b, act_i)?;
+                    if let Some(ref sh) = moe.shared {
+                        Self::run_dense_mlp_on(
+                            s, sh, self.hadamard.as_ref(), self.xq_buf.ptr, self.norm_buf.ptr as *const f32,
+                            self.rot_buf.ptr as *mut f32, self.gate_buf.ptr as *mut f32, self.up_buf.ptr as *mut f32,
+                            self.act_buf.ptr as *mut f32, self.xq_buf.ptr, self.proj_out.ptr as *mut f32, b, act_i,
+                        )?;
+                        if let Some(ref sg) = moe.shared_gate {
+                            crate::arch::q4hc::apply_shared_expert_gate_dev(s, &self.norm_buf, sg, &mut self.proj_out, n_embd, b)?;
+                        }
+                        unsafe { ops_ext::rad_llm_res_add_batch(s, self.proj_out.ptr as *mut f32, self.moe_accum.ptr as *const f32, n_embd_i, b as i32); }
                     }
                 }
             }

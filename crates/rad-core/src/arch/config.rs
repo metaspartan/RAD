@@ -151,7 +151,7 @@ impl LlmConfig {
             "mixtral" => ArchKind::Mixtral,
             "mistral" | "mistral3" | "ministral" | "pixtral" => ArchKind::Mistral,
             "deepseek2" | "deepseek3" | "deepseek_v3" | "deepseek_v4" | "deepseek_v4_1" | "deepseek_v41" | "deepseek4" => ArchKind::DeepSeek,
-            "glm5-next" | "glm5_next" | "glm5next" | "glm5_3" | "glm53" | "glm5_3_flash" => ArchKind::Glm5Next,
+            "glm5-next" | "glm5_next" | "glm5_next_text" | "glm5next" | "glm5_3" | "glm53" | "glm5_3_flash" => ArchKind::Glm5Next,
             "glm_moe_dsa" | "glm-dsa" | "glm_dsa" | "glm5" | "glm5_moe" => ArchKind::GlmDsa,
             "glm4" | "glm4_moe" | "glm4moe" | "glm4_5" | "glm4_5_moe" | "glm4_7" | "glm47" | "chatglm" => ArchKind::Glm4,
             "phi3" | "phi4" | "phi4_multimodal" => ArchKind::Phi4,

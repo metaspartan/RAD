@@ -257,7 +257,10 @@ pub(crate) fn run_cluster_e2e(opts: &CliOpts, rt: &ClusterRuntime, tok_path: &st
     let model_bytes = std::fs::metadata(model_path).map(|m| m.len()).unwrap_or(2_000_000_000);
     let has_hadamard_or_gdn = src.has_tensor("blk.0.ssm_conv1d.weight")
         || src.has_tensor("blk.1.ssm_conv1d.weight")
-        || cfg.arch_name.contains("qwen35");
+        || cfg.arch_name.contains("qwen35")
+        || cfg.arch_name.contains("qwen4")
+        || cfg.n_expert > 0
+        || cfg.hc_mult > 1;
     drop(src);
 
     let discovered = if opts.cluster_join.trim().is_empty() {

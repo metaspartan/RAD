@@ -78,6 +78,7 @@ SRCS=(
     rad_dsv41_router.cu
     rad_dsv41_dsa.cu
     rad_dsv41_vision.cu
+    rad_glm5_kda.cu
     rad_rdma.cu
 )
 

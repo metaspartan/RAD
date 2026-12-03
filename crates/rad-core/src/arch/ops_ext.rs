@@ -684,4 +684,105 @@ extern "C" {
         bits: i32,
         n_acc: i32,
     ) -> i32;
+    pub fn rad_llm_hc_init(
+        s: HipStream,
+        x_in: *const f32,
+        streams: *mut f32,
+        n_embd: i32,
+        hc_mult: i32,
+        b: i32,
+    ) -> i32;
+    pub fn rad_llm_hc_group_rmsnorm(
+        s: HipStream,
+        streams: *const f32,
+        w_norm: *const f32,
+        norm_buf: *mut f32,
+        n_embd: i32,
+        hc_mult: i32,
+        b: i32,
+        eps: f32,
+    ) -> i32;
+    pub fn rad_llm_hc_scale_silu(
+        s: HipStream,
+        x: *mut f32,
+        scale: f32,
+        n: i32,
+    ) -> i32;
+    pub fn rad_llm_hc_mean_collapse(
+        s: HipStream,
+        src: *const f32,
+        gate: *const f32,
+        dst: *mut f32,
+        n_embd: i32,
+        hc_mult: i32,
+        b: i32,
+    ) -> i32;
+    pub fn rad_llm_hc_inject(
+        s: HipStream,
+        streams: *mut f32,
+        norm_buf: *const f32,
+        delta: *const f32,
+        inject_w: *const f32,
+        n_embd: i32,
+        hc_mult: i32,
+        b: i32,
+    ) -> i32;
+    pub fn rad_llm_shared_gate(
+        s: HipStream,
+        norm_buf: *const f32,
+        gate_w: *const f32,
+        proj_out: *mut f32,
+        n_embd: i32,
+        b: i32,
+    ) -> i32;
+    pub fn rad_llm_moe_route_topk(
+        s: HipStream,
+        logits: *const f32,
+        bias: *const f32,
+        d_itop: *mut i32,
+        d_wtop: *mut f32,
+        n_exp: i32,
+        topk: i32,
+        b: i32,
+        use_sigmoid: i32,
+        norm_topk: i32,
+        scale: f32,
+    ) -> i32;
+    pub fn rad_llm_moe_gu_act_q4_0(
+        s: HipStream,
+        w_gate_exps: *const u8,
+        w_up_exps: *const u8,
+        xq: *const core::ffi::c_void,
+        d_itop: *const i32,
+        act_q8: *mut core::ffi::c_void,
+        n_ff: i32,
+        k_dim: i32,
+        topk: i32,
+        b: i32,
+        act_kind: i32,
+    ) -> i32;
+    pub fn rad_llm_moe_dn_q4_0(
+        s: HipStream,
+        w_down_exps: *const u8,
+        act_q8: *const core::ffi::c_void,
+        d_itop: *const i32,
+        d_wtop: *const f32,
+        out_f32: *mut f32,
+        n_embd: i32,
+        n_ff: i32,
+        topk: i32,
+        b: i32,
+    ) -> i32;
+    pub fn rad_flux_adaln_mod_q8(
+        s: HipStream,
+        x: *const f32,
+        mod_vec: *const f32,
+        y: *mut f32,
+        q8_out: *mut core::ffi::c_void,
+        dim: i32,
+        seq_len: i32,
+        eps: f32,
+        mode: i32,
+        write_q8: i32,
+    ) -> i32;
 }

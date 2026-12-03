@@ -426,7 +426,25 @@ extern "C" __global__ void rocm_gemm_w8a8_wmma128_k(
     int n, int k, int B)
 {
     int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31, col = lane & 15, half = lane >> 4;
-    int wm = warp >> 1, wn = warp & 1, blk_n0 = blockIdx.x * 128, blk_b0 = blockIdx.y * 128;
+    int bx = blockIdx.x;
+    int by = blockIdx.y;
+    if (gridDim.x > 4 && gridDim.y >= 2) {
+        int full_strips = gridDim.x >> 2;
+        int full_ctas = full_strips * 4 * gridDim.y;
+        int lin = blockIdx.y * gridDim.x + blockIdx.x;
+        if (lin < full_ctas) {
+            int strip = lin / (4 * gridDim.y);
+            int rem = lin - strip * (4 * gridDim.y);
+            by = rem >> 2;
+            bx = (strip << 2) + (rem & 3);
+        } else {
+            int rem = lin - full_ctas;
+            int w_x = gridDim.x - (full_strips << 2);
+            by = rem / w_x;
+            bx = (full_strips << 2) + (rem - by * w_x);
+        }
+    }
+    int wm = warp >> 1, wn = warp & 1, blk_n0 = bx * 128, blk_b0 = by * 128;
     if (blk_n0 >= n || blk_b0 >= B) return;
     __shared__ uint2 sm_x[2][128][5];
     __shared__ uint2 sm_w[2][128][5];
@@ -626,7 +644,25 @@ extern "C" __global__ void rocm_gemm_w8a8_wmma128_vae_chw_k(
     int n, int k, int B, int hout, int wout, int y0, int has_bias)
 {
     int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31, col = lane & 15, half = lane >> 4;
-    int wm = warp >> 1, wn = warp & 1, blk_n0 = blockIdx.x * 128, blk_b0 = blockIdx.y * 128;
+    int bx = blockIdx.x;
+    int by = blockIdx.y;
+    if (gridDim.x > 4 && gridDim.y >= 2) {
+        int full_strips = gridDim.x >> 2;
+        int full_ctas = full_strips * 4 * gridDim.y;
+        int lin = blockIdx.y * gridDim.x + blockIdx.x;
+        if (lin < full_ctas) {
+            int strip = lin / (4 * gridDim.y);
+            int rem = lin - strip * (4 * gridDim.y);
+            by = rem >> 2;
+            bx = (strip << 2) + (rem & 3);
+        } else {
+            int rem = lin - full_ctas;
+            int w_x = gridDim.x - (full_strips << 2);
+            by = rem / w_x;
+            bx = (full_strips << 2) + (rem - by * w_x);
+        }
+    }
+    int wm = warp >> 1, wn = warp & 1, blk_n0 = bx * 128, blk_b0 = by * 128;
     if (blk_n0 >= n || blk_b0 >= B) return;
     __shared__ union {
         struct { uint2 x[2][128][5]; uint2 w[2][128][5]; } k;

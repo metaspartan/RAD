@@ -28,6 +28,7 @@ pub(super) struct MoeFfn {
 pub(super) enum StdFfn {
     Dense(DenseMlp),
     Moe(MoeFfn),
+    MoeStacked(q4hc::StackedMoeFfn),
 }
 
 pub(super) struct GqaAttn {
@@ -129,11 +130,12 @@ pub struct StandardLlm {
     pub(super) ane_prewarmed: bool,
     pub(super) multi: Option<crate::arch::standard_multi::StdMultiState>,
     pub(super) tree_state: Option<crate::arch::standard_tree::StdTreeState>,
+    pub(super) stacked_moe_scratch: Option<q4hc::StackedMoeScratch>,
 }
 
 unsafe impl Send for StandardLlm {}
 
-fn load_moe_ffn(
+pub(super) fn load_moe_ffn(
     src: &WeightSource,
     cfg: &LlmConfig,
     li: usize,
@@ -326,7 +328,11 @@ impl StandardLlm {
             let layer = if is_gguf {
                 let p = format!("blk.{i}");
                 let ffn = if is_moe && src.has_tensor(&format!("{p}.ffn_gate_exps.weight")) {
-                    StdFfn::Moe(load_moe_ffn(&src, &cfg, i, true, lin_fmt)?)
+                    if q4hc::can_use_stacked_moe(&cfg, true, lin_fmt) {
+                        StdFfn::MoeStacked(q4hc::load_stacked_moe_gguf(&src, i, lin_fmt)?)
+                    } else {
+                        StdFfn::Moe(load_moe_ffn(&src, &cfg, i, true, lin_fmt)?)
+                    }
                 } else {
                     let gn = format!("{p}.ffn_gate.weight");
                     let un = format!("{p}.ffn_up.weight");
@@ -631,6 +637,12 @@ impl StandardLlm {
         let max_q8_dim = (cfg.n_embd * cfg.hc_mult.max(1)).max(max_attn_out).max(max_ff);
         let xq_bytes = max_batch * (max_q8_dim / 32) * 40;
         let hc = HcState::try_load(&src, &cfg, lin_fmt, max_batch)?;
+        let has_stacked_moe = layers.iter().any(|l| matches!(l.ffn, StdFfn::MoeStacked(_)));
+        let stacked_moe_scratch = if has_stacked_moe {
+            Some(q4hc::StackedMoeScratch::new(max_batch, cfg.n_expert_used.max(1), cfg.n_ff_exp.max(32))?)
+        } else {
+            None
+        };
         let moe_n = cfg.n_expert.max(1);
         let gate_elems = if has_q_gate { q_dim } else if has_attn_gate { cfg.n_head } else { 0 };
 
@@ -705,6 +717,7 @@ impl StandardLlm {
             ane_prewarmed: false,
             multi: None,
             tree_state: None,
+            stacked_moe_scratch,
         };
         #[cfg(target_os = "macos")]
         model.prepack_q2_weights();
@@ -994,12 +1007,21 @@ impl StandardLlm {
                 }
             }
         } else if let Some(hin) = hidden_in {
-            let need = b * self.cfg.n_embd;
-            if hin.len() < need {
-                anyhow::bail!("hidden_in len {} < expected {}", hin.len(), need);
+            if let Some(ref mut hc) = self.hc {
+                let need = b * hc.hc_dim;
+                if hin.len() < need {
+                    anyhow::bail!("hidden_in len {} < expected hc_dim {}", hin.len(), need);
+                }
+                let raw = unsafe { std::slice::from_raw_parts(hin.as_ptr() as *const u8, need * 4) };
+                dev_copy_from(&mut hc.streams, raw, Some(s))?;
+            } else {
+                let need = b * self.cfg.n_embd;
+                if hin.len() < need {
+                    anyhow::bail!("hidden_in len {} < expected {}", hin.len(), need);
+                }
+                let raw = unsafe { std::slice::from_raw_parts(hin.as_ptr() as *const u8, need * 4) };
+                dev_copy_from(&mut self.cur, raw, Some(s))?;
             }
-            let raw = unsafe { std::slice::from_raw_parts(hin.as_ptr() as *const u8, need * 4) };
-            dev_copy_from(&mut self.cur, raw, Some(s))?;
         } else {
             anyhow::bail!("forward_chunk_ext requires tokens or hidden_in");
         }
@@ -1066,8 +1088,10 @@ impl StandardLlm {
         }
         let is_decode = b == 1 && use_mask == 0;
         let allow_defer = capture_layers.is_none() && self.hc.is_none();
-        if let Some(ref mut hc) = self.hc {
-            hc.init_from_embd(s, &self.cur, b)?;
+        if tokens.is_some() {
+            if let Some(ref mut hc) = self.hc {
+                hc.init_from_embd(s, &self.cur, b)?;
+            }
         }
         let mut has_pending_res = false;
         let mut pending_post_ffn: *const f32 = std::ptr::null();
@@ -1104,7 +1128,7 @@ impl StandardLlm {
                     StdAttn::Gdn(gdn) => matches!(gdn.wqkv.fmt, LinearFormat::Q4_0 | LinearFormat::Q8_0),
                     StdAttn::Mla(_) => true,
                 };
-                let attn_fuse_q8 = if b == 1 && attn_needs_q8 && !attn_rot_in && (n_embd & 31) == 0 { 1 } else { 0 };
+                let attn_fuse_q8 = if b == 1 && attn_needs_q8 && !attn_rot_in && self.hc.is_none() && (n_embd & 31) == 0 { 1 } else { 0 };
                 let delta_ptr = if has_pending_res { self.proj_out.ptr as *const f32 } else { std::ptr::null() };
                 let post_ptr = if has_pending_res { pending_post_ffn } else { std::ptr::null() };
                 #[cfg_attr(not(target_os = "macos"), allow(unused_mut))]
@@ -1264,7 +1288,8 @@ impl StandardLlm {
                             }
                         }
                         if !gdn_rot_fused {
-                            unsafe { ops_ext::rad_llm_gdn_recur_norm_gate(s, self.gdn_qkv_conv_buf.ptr as *const f32, self.gdn_z_buf.ptr as *const f32, self.gdn_alpha_buf.ptr as *const f32, self.gdn_beta_buf.ptr as *const f32, gdn.ssm_a.ptr as *const f32, gdn.ssm_dt.ptr as *const f32, gdn.ssm_norm.ptr as *const f32, s_st, self.attn_out.ptr as *mut f32, gdn.n_k_heads as i32, gdn.n_v_heads as i32, gdn.head_dim as i32, b as i32, self.cfg.rms_eps); }
+                            let gdn_eps = if self.cfg.arch_name.contains("qwen4") { -self.cfg.rms_eps } else { self.cfg.rms_eps };
+                            unsafe { ops_ext::rad_llm_gdn_recur_norm_gate(s, self.gdn_qkv_conv_buf.ptr as *const f32, self.gdn_z_buf.ptr as *const f32, self.gdn_alpha_buf.ptr as *const f32, self.gdn_beta_buf.ptr as *const f32, gdn.ssm_a.ptr as *const f32, gdn.ssm_dt.ptr as *const f32, gdn.ssm_norm.ptr as *const f32, s_st, self.attn_out.ptr as *mut f32, gdn.n_k_heads as i32, gdn.n_v_heads as i32, gdn.head_dim as i32, b as i32, gdn_eps); }
                         }
                         let wo_in = if gdn_rot_fused {
                             self.rot_buf.ptr as *const f32
@@ -1464,7 +1489,7 @@ impl StandardLlm {
                 let pan_ptr = layer.post_attn_norm.as_ref().map(|d| d.ptr as *const f32).unwrap_or(std::ptr::null());
                 let ffn_needs_q8 = match &layer.ffn {
                     StdFfn::Dense(mlp) => matches!(mlp.w_gate.fmt, LinearFormat::Q4_0 | LinearFormat::Q8_0),
-                    StdFfn::Moe(_) => false,
+                    StdFfn::Moe(_) | StdFfn::MoeStacked(_) => false,
                 };
                 let ffn_rot_in = matches!(&layer.ffn, StdFfn::Dense(mlp) if mlp.rot_in);
                 let ffn_fuse_q8 = if b == 1 && ffn_needs_q8 && !ffn_rot_in && (n_embd & 31) == 0 { 1 } else { 0 };
@@ -1708,6 +1733,45 @@ impl StandardLlm {
                         );
                     }
                 }
+                StdFfn::MoeStacked(moe) => {
+                    let sc = self.stacked_moe_scratch.as_ref().ok_or_else(|| anyhow::anyhow!("missing stacked moe scratch"))?;
+                    let dst_routed = if moe.shared.is_some() { &self.moe_accum } else { &self.proj_out };
+                    q4hc::run_stacked_moe_routed(
+                        s,
+                        moe,
+                        sc,
+                        &self.cfg,
+                        &self.norm_buf,
+                        &self.xq_buf,
+                        &self.router_logits,
+                        dst_routed,
+                        b,
+                        act_i,
+                    )?;
+                    if let Some(ref sh) = moe.shared {
+                        Self::run_dense_mlp_on(
+                            s,
+                            sh,
+                            self.hadamard.as_ref(),
+                            self.xq_buf.ptr,
+                            self.norm_buf.ptr as *const f32,
+                            self.rot_buf.ptr as *mut f32,
+                            self.gate_buf.ptr as *mut f32,
+                            self.up_buf.ptr as *mut f32,
+                            self.act_buf.ptr as *mut f32,
+                            self.xq_buf.ptr,
+                            self.proj_out.ptr as *mut f32,
+                            b,
+                            act_i,
+                        )?;
+                        if let Some(ref sg) = moe.shared_gate {
+                            q4hc::apply_shared_expert_gate_dev(s, &self.norm_buf, sg, &mut self.proj_out, self.cfg.n_embd, b)?;
+                        }
+                        unsafe {
+                            ops_ext::rad_llm_res_add_batch(s, self.proj_out.ptr as *mut f32, self.moe_accum.ptr as *const f32, n_embd, b as i32);
+                        }
+                    }
+                }
             }
 
             if let Some(ref mut ar) = allreduce {
@@ -1754,8 +1818,10 @@ impl StandardLlm {
                 }
             }
         }
-        if let Some(ref hc) = self.hc {
-            hc.collapse_to_out(s, &mut self.cur, self.xq_buf.ptr, b, self.cfg.rms_eps, self.cfg.norm_weight_offset)?;
+        if self.has_lm_head {
+            if let Some(ref hc) = self.hc {
+                hc.collapse_to_out(s, &mut self.cur, self.xq_buf.ptr, b, self.cfg.rms_eps, self.cfg.norm_weight_offset)?;
+            }
         }
         Ok(())
     }

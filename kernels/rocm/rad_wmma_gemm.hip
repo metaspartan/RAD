@@ -12,8 +12,26 @@ extern "C" __global__ void gemm_q4_0_wmma64_k(const uint8_t* __restrict__ W,
     int half = lane >> 4;
     int wm = warp >> 1;
     int wn = warp & 1;
-    int blk_t0 = blockIdx.x * 64;
-    int blk_row0 = blockIdx.y * 128;
+    int bx = blockIdx.x;
+    int by = blockIdx.y;
+    if (gridDim.x > 4 && gridDim.y >= 2) {
+        int full_strips = gridDim.x >> 2;
+        int full_ctas = full_strips * 4 * gridDim.y;
+        int lin = blockIdx.y * gridDim.x + blockIdx.x;
+        if (lin < full_ctas) {
+            int strip = lin / (4 * gridDim.y);
+            int rem = lin - strip * (4 * gridDim.y);
+            by = rem >> 2;
+            bx = (strip << 2) + (rem & 3);
+        } else {
+            int rem = lin - full_ctas;
+            int w_x = gridDim.x - (full_strips << 2);
+            by = rem / w_x;
+            bx = (full_strips << 2) + (rem - by * w_x);
+        }
+    }
+    int blk_t0 = bx * 64;
+    int blk_row0 = by * 128;
     if (blk_row0 >= n || blk_t0 >= B) return;
 
     int nblk = k >> 5;
@@ -332,8 +350,26 @@ extern "C" __global__ void qkvrg_gemm_q4_wmma64_k(const uint8_t* __restrict__ wq
     int half = lane >> 4;
     int wm = warp >> 1;
     int wn = warp & 1;
-    int blk_t0 = blockIdx.x * 64;
-    int blk_row0 = blockIdx.y * 128;
+    int bx = blockIdx.x;
+    int by = blockIdx.y;
+    if (gridDim.x > 4 && gridDim.y >= 2) {
+        int full_strips = gridDim.x >> 2;
+        int full_ctas = full_strips * 4 * gridDim.y;
+        int lin = blockIdx.y * gridDim.x + blockIdx.x;
+        if (lin < full_ctas) {
+            int strip = lin / (4 * gridDim.y);
+            int rem = lin - strip * (4 * gridDim.y);
+            by = rem >> 2;
+            bx = (strip << 2) + (rem & 3);
+        } else {
+            int rem = lin - full_ctas;
+            int w_x = gridDim.x - (full_strips << 2);
+            by = rem / w_x;
+            bx = (full_strips << 2) + (rem - by * w_x);
+        }
+    }
+    int blk_t0 = bx * 64;
+    int blk_row0 = by * 128;
     if (blk_t0 >= B) return;
 
     int o1 = q_dim;

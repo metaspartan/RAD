@@ -553,9 +553,12 @@ impl Flux3DiT {
         ff_act: *mut f32,
         ff_out: *mut f32,
         xq: *mut core::ffi::c_void,
+        xq_ready: bool,
     ) -> Result<()> {
-        unsafe {
-            ops::rad_quantize_q8_1(stream, norm_ptr, xq, dim as i32, seq_len as i32);
+        if !xq_ready {
+            unsafe {
+                ops::rad_quantize_q8_1(stream, norm_ptr, xq, dim as i32, seq_len as i32);
+            }
         }
         blk.to_q.matmul_prequant(stream, xq, norm_ptr, q, seq_len)?;
         blk.to_k.matmul_prequant(stream, xq, norm_ptr, k, seq_len)?;
@@ -754,10 +757,15 @@ impl Flux3DiT {
                     self.txt_ctx_cache_key = Some(txt_key);
                 }
             }
+            let fused_q8 = !cfg!(target_os = "macos") && (dim & 31) == 0 && dim <= 8192;
             let txt_gate_e = unsafe { (self.buf_mod_txt_e.ptr as *const f32).add(2 * dim) };
             for blk in &self.txt_blocks {
                 unsafe {
-                    ops_ext::rad_flux_adaln_mod(s, txt_ptr, self.buf_mod_txt_e.ptr as *const f32, self.buf_norm.ptr as *mut f32, dim as i32, txt_len as i32, eps, 0);
+                    if fused_q8 {
+                        ops_ext::rad_flux_adaln_mod_q8(s, txt_ptr, self.buf_mod_txt_e.ptr as *const f32, self.buf_norm.ptr as *mut f32, self.buf_xq.ptr, dim as i32, txt_len as i32, eps, 0, 1);
+                    } else {
+                        ops_ext::rad_flux_adaln_mod(s, txt_ptr, self.buf_mod_txt_e.ptr as *const f32, self.buf_norm.ptr as *mut f32, dim as i32, txt_len as i32, eps, 0);
+                    }
                 }
                 Self::run_block_body(
                     s, blk, self.buf_norm.ptr as *const f32,
@@ -766,7 +774,7 @@ impl Flux3DiT {
                     self.buf_q.ptr as *mut f32, self.buf_k.ptr as *mut f32, self.buf_v.ptr as *mut f32,
                     self.buf_attn.ptr as *mut f32, self.buf_q.ptr as *mut f32,
                     self.buf_ff_in.ptr as *mut f32, self.buf_ff_act.ptr as *mut f32, self.buf_k.ptr as *mut f32,
-                    self.buf_xq.ptr,
+                    self.buf_xq.ptr, fused_q8,
                 )?;
                 unsafe {
                     ops_ext::rad_flux_gated_res_add(s, txt_ptr, self.buf_q.ptr as *const f32, self.buf_k.ptr as *const f32, txt_gate_e, dim as i32, txt_len as i32);
@@ -792,10 +800,16 @@ impl Flux3DiT {
             x_cond.matmul(s, c_in.ptr as *const f32, self.buf_xq.ptr, cond_ptr, c_len)?;
         }
 
+        let fused_q8 = !cfg!(target_os = "macos") && (dim & 31) == 0 && dim <= 8192;
+        let q8_row_b = (dim / 32) * 40;
         let img_gate_e = unsafe { (self.buf_mod_img_e.ptr as *const f32).add(2 * dim) };
         for blk in &self.img_blocks {
             unsafe {
-                ops_ext::rad_flux_adaln_mod(s, img_ptr, self.buf_mod_img_e.ptr as *const f32, self.buf_norm.ptr as *mut f32, dim as i32, img_len as i32, eps, 0);
+                if fused_q8 {
+                    ops_ext::rad_flux_adaln_mod_q8(s, img_ptr, self.buf_mod_img_e.ptr as *const f32, self.buf_norm.ptr as *mut f32, self.buf_xq.ptr, dim as i32, img_len as i32, eps, 0, 1);
+                } else {
+                    ops_ext::rad_flux_adaln_mod(s, img_ptr, self.buf_mod_img_e.ptr as *const f32, self.buf_norm.ptr as *mut f32, dim as i32, img_len as i32, eps, 0);
+                }
             }
             Self::run_block_body(
                 s, blk, self.buf_norm.ptr as *const f32,
@@ -804,7 +818,7 @@ impl Flux3DiT {
                 self.buf_q.ptr as *mut f32, self.buf_k.ptr as *mut f32, self.buf_v.ptr as *mut f32,
                 self.buf_attn.ptr as *mut f32, self.buf_q.ptr as *mut f32,
                 self.buf_ff_in.ptr as *mut f32, self.buf_ff_act.ptr as *mut f32, self.buf_k.ptr as *mut f32,
-                self.buf_xq.ptr,
+                self.buf_xq.ptr, fused_q8,
             )?;
             unsafe {
                 ops_ext::rad_flux_gated_res_add(s, img_ptr, self.buf_q.ptr as *const f32, self.buf_k.ptr as *const f32, img_gate_e, dim as i32, img_len as i32);
@@ -816,7 +830,11 @@ impl Flux3DiT {
                 let cond_gate_e = unsafe { (self.buf_mod_cond_e.ptr as *const f32).add(2 * dim) };
                 for blk in &self.cond_blocks {
                     unsafe {
-                        ops_ext::rad_flux_adaln_mod(s, cond_ptr, self.buf_mod_cond_e.ptr as *const f32, self.buf_norm.ptr as *mut f32, dim as i32, cond_len as i32, eps, 0);
+                        if fused_q8 {
+                            ops_ext::rad_flux_adaln_mod_q8(s, cond_ptr, self.buf_mod_cond_e.ptr as *const f32, self.buf_norm.ptr as *mut f32, self.buf_xq.ptr, dim as i32, cond_len as i32, eps, 0, 1);
+                        } else {
+                            ops_ext::rad_flux_adaln_mod(s, cond_ptr, self.buf_mod_cond_e.ptr as *const f32, self.buf_norm.ptr as *mut f32, dim as i32, cond_len as i32, eps, 0);
+                        }
                     }
                     Self::run_block_body(
                         s, blk, self.buf_norm.ptr as *const f32,
@@ -825,7 +843,7 @@ impl Flux3DiT {
                         self.buf_q.ptr as *mut f32, self.buf_k.ptr as *mut f32, self.buf_v.ptr as *mut f32,
                         self.buf_attn.ptr as *mut f32, self.buf_q.ptr as *mut f32,
                         self.buf_ff_in.ptr as *mut f32, self.buf_ff_act.ptr as *mut f32, self.buf_k.ptr as *mut f32,
-                        self.buf_xq.ptr,
+                        self.buf_xq.ptr, fused_q8,
                     )?;
                     unsafe {
                         ops_ext::rad_flux_gated_res_add(s, cond_ptr, self.buf_q.ptr as *const f32, self.buf_k.ptr as *const f32, cond_gate_e, dim as i32, cond_len as i32);
@@ -840,6 +858,9 @@ impl Flux3DiT {
         let norm_txt_ptr = self.buf_norm.ptr as *mut f32;
         let norm_img_ptr = unsafe { norm_txt_ptr.add(txt_len * dim) };
         let norm_cond_ptr = unsafe { norm_img_ptr.add(img_len * dim) };
+        let xq_txt_ptr = self.buf_xq.ptr;
+        let xq_img_ptr = unsafe { (self.buf_xq.ptr as *mut u8).add(txt_len * q8_row_b) as *mut core::ffi::c_void };
+        let xq_cond_ptr = unsafe { (self.buf_xq.ptr as *mut u8).add((txt_len + img_len) * q8_row_b) as *mut core::ffi::c_void };
         let attn_txt_ptr = self.buf_q.ptr as *const f32;
         let attn_img_ptr = unsafe { attn_txt_ptr.add(txt_len * dim) };
         let attn_cond_ptr = unsafe { attn_img_ptr.add(img_len * dim) };
@@ -849,10 +870,18 @@ impl Flux3DiT {
 
         for blk in &self.single_blocks {
             unsafe {
-                ops_ext::rad_flux_adaln_mod(s, txt_ptr, self.buf_mod_txt_s.ptr as *const f32, norm_txt_ptr, dim as i32, txt_len as i32, eps, 0);
-                ops_ext::rad_flux_adaln_mod(s, img_ptr, self.buf_mod_img_s.ptr as *const f32, norm_img_ptr, dim as i32, img_len as i32, eps, 0);
-                if cond_len > 0 {
-                    ops_ext::rad_flux_adaln_mod(s, cond_ptr, self.buf_mod_cond_s.ptr as *const f32, norm_cond_ptr, dim as i32, cond_len as i32, eps, 0);
+                if fused_q8 {
+                    ops_ext::rad_flux_adaln_mod_q8(s, txt_ptr, self.buf_mod_txt_s.ptr as *const f32, norm_txt_ptr, xq_txt_ptr, dim as i32, txt_len as i32, eps, 0, 1);
+                    ops_ext::rad_flux_adaln_mod_q8(s, img_ptr, self.buf_mod_img_s.ptr as *const f32, norm_img_ptr, xq_img_ptr, dim as i32, img_len as i32, eps, 0, 1);
+                    if cond_len > 0 {
+                        ops_ext::rad_flux_adaln_mod_q8(s, cond_ptr, self.buf_mod_cond_s.ptr as *const f32, norm_cond_ptr, xq_cond_ptr, dim as i32, cond_len as i32, eps, 0, 1);
+                    }
+                } else {
+                    ops_ext::rad_flux_adaln_mod(s, txt_ptr, self.buf_mod_txt_s.ptr as *const f32, norm_txt_ptr, dim as i32, txt_len as i32, eps, 0);
+                    ops_ext::rad_flux_adaln_mod(s, img_ptr, self.buf_mod_img_s.ptr as *const f32, norm_img_ptr, dim as i32, img_len as i32, eps, 0);
+                    if cond_len > 0 {
+                        ops_ext::rad_flux_adaln_mod(s, cond_ptr, self.buf_mod_cond_s.ptr as *const f32, norm_cond_ptr, dim as i32, cond_len as i32, eps, 0);
+                    }
                 }
             }
             Self::run_block_body(
@@ -862,7 +891,7 @@ impl Flux3DiT {
                 self.buf_q.ptr as *mut f32, self.buf_k.ptr as *mut f32, self.buf_v.ptr as *mut f32,
                 self.buf_attn.ptr as *mut f32, self.buf_q.ptr as *mut f32,
                 self.buf_ff_in.ptr as *mut f32, self.buf_ff_act.ptr as *mut f32, self.buf_k.ptr as *mut f32,
-                self.buf_xq.ptr,
+                self.buf_xq.ptr, fused_q8,
             )?;
             unsafe {
                 ops_ext::rad_flux_gated_res_add(s, txt_ptr, attn_txt_ptr, ff_txt_ptr, txt_gate_s, dim as i32, txt_len as i32);
@@ -1015,20 +1044,29 @@ impl Flux3DiT {
         let img_cos_ptr = unsafe { (d_joint_cos.ptr as *const f32).add(txt_len * dh) };
         let img_sin_ptr = unsafe { (d_joint_sin.ptr as *const f32).add(txt_len * dh) };
 
+        let fused_q8 = !cfg!(target_os = "macos") && (dim & 31) == 0 && dim <= 8192;
         for i in 0..self.img_blocks.len() {
             let ib = &self.img_blocks[i];
             let tb = &self.txt_blocks[i];
             unsafe {
-                ops_ext::rad_flux_adaln_mod(s, txt_ptr, mod_txt1, self.buf_norm.ptr as *mut f32, dim as i32, txt_len as i32, eps, 0);
-                ops::rad_quantize_q8_1(s, self.buf_norm.ptr as *const f32, self.buf_xq.ptr, dim as i32, txt_len as i32);
+                if fused_q8 {
+                    ops_ext::rad_flux_adaln_mod_q8(s, txt_ptr, mod_txt1, self.buf_norm.ptr as *mut f32, self.buf_xq.ptr, dim as i32, txt_len as i32, eps, 0, 1);
+                } else {
+                    ops_ext::rad_flux_adaln_mod(s, txt_ptr, mod_txt1, self.buf_norm.ptr as *mut f32, dim as i32, txt_len as i32, eps, 0);
+                    ops::rad_quantize_q8_1(s, self.buf_norm.ptr as *const f32, self.buf_xq.ptr, dim as i32, txt_len as i32);
+                }
             }
             tb.to_q.matmul_prequant(s, self.buf_xq.ptr, self.buf_norm.ptr as *const f32, q_txt, txt_len)?;
             tb.to_k.matmul_prequant(s, self.buf_xq.ptr, self.buf_norm.ptr as *const f32, k_txt, txt_len)?;
             tb.to_v.matmul_prequant(s, self.buf_xq.ptr, self.buf_norm.ptr as *const f32, v_txt, txt_len)?;
             unsafe {
                 ops_ext::rad_flux_qk_norm_rope(s, q_txt, k_txt, tb.norm_q.ptr as *const f32, tb.norm_k.ptr as *const f32, d_txt_cos.ptr as *const f32, d_txt_sin.ptr as *const f32, txt_len as i32, n_head as i32, dh as i32, -eps);
-                ops_ext::rad_flux_adaln_mod(s, img_ptr, mod_img1, self.buf_norm.ptr as *mut f32, dim as i32, img_all_len as i32, eps, 0);
-                ops::rad_quantize_q8_1(s, self.buf_norm.ptr as *const f32, self.buf_xq.ptr, dim as i32, img_all_len as i32);
+                if fused_q8 {
+                    ops_ext::rad_flux_adaln_mod_q8(s, img_ptr, mod_img1, self.buf_norm.ptr as *mut f32, self.buf_xq.ptr, dim as i32, img_all_len as i32, eps, 0, 1);
+                } else {
+                    ops_ext::rad_flux_adaln_mod(s, img_ptr, mod_img1, self.buf_norm.ptr as *mut f32, dim as i32, img_all_len as i32, eps, 0);
+                    ops::rad_quantize_q8_1(s, self.buf_norm.ptr as *const f32, self.buf_xq.ptr, dim as i32, img_all_len as i32);
+                }
             }
             ib.to_q.matmul_prequant(s, self.buf_xq.ptr, self.buf_norm.ptr as *const f32, q_img, img_all_len)?;
             ib.to_k.matmul_prequant(s, self.buf_xq.ptr, self.buf_norm.ptr as *const f32, k_img, img_all_len)?;
@@ -1078,7 +1116,11 @@ impl Flux3DiT {
         let single_gate = unsafe { (self.buf_mod_img_s.ptr as *const f32).add(2 * dim) };
         for blk in &self.single_blocks {
             unsafe {
-                ops_ext::rad_flux_adaln_mod(s, txt_ptr, self.buf_mod_img_s.ptr as *const f32, self.buf_norm.ptr as *mut f32, dim as i32, total_len as i32, eps, 0);
+                if fused_q8 {
+                    ops_ext::rad_flux_adaln_mod_q8(s, txt_ptr, self.buf_mod_img_s.ptr as *const f32, self.buf_norm.ptr as *mut f32, self.buf_xq.ptr, dim as i32, total_len as i32, eps, 0, 1);
+                } else {
+                    ops_ext::rad_flux_adaln_mod(s, txt_ptr, self.buf_mod_img_s.ptr as *const f32, self.buf_norm.ptr as *mut f32, dim as i32, total_len as i32, eps, 0);
+                }
             }
             Self::run_block_body(
                 s, blk, self.buf_norm.ptr as *const f32,
@@ -1087,7 +1129,7 @@ impl Flux3DiT {
                 self.buf_q.ptr as *mut f32, self.buf_k.ptr as *mut f32, self.buf_v.ptr as *mut f32,
                 self.buf_attn.ptr as *mut f32, self.buf_q.ptr as *mut f32,
                 self.buf_ff_in.ptr as *mut f32, self.buf_ff_act.ptr as *mut f32, self.buf_k.ptr as *mut f32,
-                self.buf_xq.ptr,
+                self.buf_xq.ptr, fused_q8,
             )?;
             unsafe {
                 ops_ext::rad_flux_gated_res_add(s, txt_ptr, self.buf_q.ptr as *const f32, self.buf_k.ptr as *const f32, single_gate, dim as i32, total_len as i32);

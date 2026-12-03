@@ -4,6 +4,17 @@
 #include <stdint.h>
 #include <math.h>
 
+__device__ __forceinline__ uint4 pf_ld_trel_u4(const uint4* p) {
+#if __CUDA_ARCH__ >= 800
+    uint4 v;
+    asm volatile("ld.global.nc.L1::no_allocate.L2::256B.v4.u32 {%0,%1,%2,%3}, [%4];"
+        : "=r"(v.x), "=r"(v.y), "=r"(v.z), "=r"(v.w) : "l"(p));
+    return v;
+#else
+    return __ldg(p);
+#endif
+}
+
 __device__ __forceinline__ uint32_t pf_fshift(uint32_t b, uint32_t a, int shift) {
     return __funnelshift_r(b, a, shift);
 }
@@ -155,7 +166,7 @@ void exl3_dequant_eff_f16_k(
     for (int ks = 0; ks < 8; ++ks) {
         int kt = kb0 + ks;
         const uint4* g = reinterpret_cast<const uint4*>(trellis + ((size_t)kt * N_tiles + n_tile) * PACKED_U16);
-        if (lane < PACKED_U4) reinterpret_cast<uint4*>(s_p[warp])[lane] = __ldg(g + lane);
+        if (lane < PACKED_U4) reinterpret_cast<uint4*>(s_p[warp])[lane] = pf_ld_trel_u4(g + lane);
         __syncwarp();
         uint32_t b00, b01, b10, b11;
         pf_dq8<BITS>(s_p[warp], lane * 8, b00, b01, b10, b11);

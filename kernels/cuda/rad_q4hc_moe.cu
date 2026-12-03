@@ -1,0 +1,577 @@
+#include <cuda_runtime.h>
+#include <cuda_fp16.h>
+#include <stdint.h>
+#include <math.h>
+
+struct q8_1_blk_qm {
+    float d;
+    int s;
+    int8_t q[32];
+};
+
+static __device__ __forceinline__ size_t qm_q4_soa_row_bytes(int nblk) {
+    return (size_t)nblk * 16u + (((size_t)nblk * 2u + 15u) & ~15u);
+}
+
+static __device__ __forceinline__ float qm_warp_sum(float v) {
+#pragma unroll
+    for (int off = 16; off > 0; off >>= 1) v += __shfl_xor_sync(0xffffffffu, v, off);
+    return v;
+}
+
+static __device__ __forceinline__ float qm_warp_max(float v) {
+#pragma unroll
+    for (int off = 16; off > 0; off >>= 1) v = fmaxf(v, __shfl_xor_sync(0xffffffffu, v, off));
+    return v;
+}
+
+static __device__ __forceinline__ int qm_warp_isum(int v) {
+#pragma unroll
+    for (int off = 16; off > 0; off >>= 1) v += __shfl_xor_sync(0xffffffffu, v, off);
+    return v;
+}
+
+static __device__ __forceinline__ float qm_block_sum256(float v, float* sm) {
+    int tid = threadIdx.x;
+    int wid = tid >> 5;
+    int lane = tid & 31;
+    v = qm_warp_sum(v);
+    if (lane == 0) sm[wid] = v;
+    __syncthreads();
+    if (tid == 0) {
+        float tot = 0.0f;
+        for (int i = 0; i < 8; ++i) tot += sm[i];
+        sm[0] = tot;
+    }
+    __syncthreads();
+    return sm[0];
+}
+
+static __device__ __forceinline__ float qm_dot_q4_soa_q8_1(uint4 q4, float dw, const q8_1_blk_qm& xb) {
+    const int32_t* xq = reinterpret_cast<const int32_t*>(xb.q);
+    int32_t s0 = 0, s1 = 0;
+    s0 = __dp4a((int32_t)(q4.x & 0x0F0F0F0Fu), xq[0], s0);
+    s1 = __dp4a((int32_t)(q4.y & 0x0F0F0F0Fu), xq[1], s1);
+    s0 = __dp4a((int32_t)(q4.z & 0x0F0F0F0Fu), xq[2], s0);
+    s1 = __dp4a((int32_t)(q4.w & 0x0F0F0F0Fu), xq[3], s1);
+    s0 = __dp4a((int32_t)((q4.x >> 4) & 0x0F0F0F0Fu), xq[4], s0);
+    s1 = __dp4a((int32_t)((q4.y >> 4) & 0x0F0F0F0Fu), xq[5], s1);
+    s0 = __dp4a((int32_t)((q4.z >> 4) & 0x0F0F0F0Fu), xq[6], s0);
+    s1 = __dp4a((int32_t)((q4.w >> 4) & 0x0F0F0F0Fu), xq[7], s1);
+    return dw * xb.d * (float)((s0 + s1) - 8 * xb.s);
+}
+
+static __device__ __forceinline__ void qm_store_q8_1_warp(q8_1_blk_qm* dst, float v, int lane) {
+    float amax = qm_warp_max(fabsf(v));
+    float d = amax / 127.0f;
+    float inv_q = (amax > 0.0f) ? (127.0f / amax) : 0.0f;
+    int qi = __float2int_rn(v * inv_q);
+    if (qi > 127) qi = 127;
+    if (qi < -127) qi = -127;
+    int qsum = qm_warp_isum(qi);
+    dst->q[lane] = (int8_t)qi;
+    if (lane == 0) {
+        dst->d = d;
+        dst->s = qsum;
+    }
+}
+
+static __device__ __forceinline__ void qm_store_q8_1_quad(q8_1_blk_qm* dst, float4 v, int lane) {
+    int sub = lane & 7;
+    float am = fmaxf(fmaxf(fabsf(v.x), fabsf(v.y)), fmaxf(fabsf(v.z), fabsf(v.w)));
+    am = fmaxf(am, __shfl_xor_sync(0xffffffffu, am, 1));
+    am = fmaxf(am, __shfl_xor_sync(0xffffffffu, am, 2));
+    am = fmaxf(am, __shfl_xor_sync(0xffffffffu, am, 4));
+    float d = am / 127.0f;
+    float inv_q = (am > 0.0f) ? (127.0f / am) : 0.0f;
+    int q0 = max(-127, min(127, __float2int_rn(v.x * inv_q)));
+    int q1 = max(-127, min(127, __float2int_rn(v.y * inv_q)));
+    int q2 = max(-127, min(127, __float2int_rn(v.z * inv_q)));
+    int q3 = max(-127, min(127, __float2int_rn(v.w * inv_q)));
+    int qs = q0 + q1 + q2 + q3;
+    qs += __shfl_xor_sync(0xffffffffu, qs, 1);
+    qs += __shfl_xor_sync(0xffffffffu, qs, 2);
+    qs += __shfl_xor_sync(0xffffffffu, qs, 4);
+    uint32_t pk = ((uint32_t)(uint8_t)(int8_t)q0)
+        | (((uint32_t)(uint8_t)(int8_t)q1) << 8)
+        | (((uint32_t)(uint8_t)(int8_t)q2) << 16)
+        | (((uint32_t)(uint8_t)(int8_t)q3) << 24);
+    reinterpret_cast<uint32_t*>(dst->q)[sub] = pk;
+    if (sub == 0) {
+        dst->d = d;
+        dst->s = qs;
+    }
+}
+
+extern "C" __global__ void rad_llm_hc_init_k(
+    const float* __restrict__ x_in, float* __restrict__ streams,
+    int n_embd, int hc_mult, int b_cnt)
+{
+    int t = blockIdx.y;
+    int j = blockIdx.x * blockDim.x + threadIdx.x;
+    if (t >= b_cnt || j >= n_embd) return;
+    float v = x_in[(size_t)t * n_embd + j];
+    size_t base = (size_t)t * (size_t)(hc_mult * n_embd);
+    for (int m = 0; m < hc_mult; ++m) {
+        streams[base + (size_t)m * n_embd + j] = v;
+    }
+}
+
+extern "C" __global__ void rad_llm_hc_group_rmsnorm_k(
+    const float* __restrict__ streams,
+    const float* __restrict__ w_norm,
+    float* __restrict__ norm_buf,
+    int n_embd, int hc_mult, int b_cnt, float eps)
+{
+    int m = blockIdx.x;
+    int t = blockIdx.y;
+    if (m >= hc_mult || t >= b_cnt) return;
+    int tid = threadIdx.x;
+    size_t off = ((size_t)t * (size_t)hc_mult + (size_t)m) * (size_t)n_embd;
+    const float* x = streams + off;
+    const float* w = w_norm + (size_t)m * (size_t)n_embd;
+    float* y = norm_buf + off;
+    __shared__ float sm[8];
+    float ss = 0.0f;
+    for (int i = tid; i < n_embd; i += 256) {
+        float v = x[i];
+        ss = fmaf(v, v, ss);
+    }
+    float inv = rsqrtf(qm_block_sum256(ss, sm) / (float)n_embd + eps);
+    for (int i = tid; i < n_embd; i += 256) {
+        y[i] = x[i] * inv * w[i];
+    }
+}
+
+extern "C" __global__ void rad_llm_hc_scale_silu_k(float* __restrict__ x, float scale, int n) {
+    int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < n) {
+        float v = x[i] * scale;
+        x[i] = v / (1.0f + expf(-v));
+    }
+}
+
+extern "C" __global__ void rad_llm_hc_mean_collapse_k(
+    const float* __restrict__ src, const float* __restrict__ gate, float* __restrict__ dst,
+    int n_embd, int hc_mult, int b_cnt)
+{
+    int t = blockIdx.y;
+    int j = blockIdx.x * blockDim.x + threadIdx.x;
+    if (t >= b_cnt || j >= n_embd) return;
+    size_t base = (size_t)t * (size_t)(hc_mult * n_embd);
+    float acc = 0.0f;
+    if (gate != nullptr) {
+        for (int m = 0; m < hc_mult; ++m) {
+            size_t idx = base + (size_t)m * n_embd + j;
+            float g = 1.0f / (1.0f + expf(-gate[idx]));
+            acc = fmaf(src[idx], g, acc);
+        }
+    } else {
+        for (int m = 0; m < hc_mult; ++m) {
+            acc += src[base + (size_t)m * n_embd + j];
+        }
+    }
+    dst[(size_t)t * n_embd + j] = acc / (float)hc_mult;
+}
+
+extern "C" __global__ void rad_llm_hc_inject_k(
+    float* __restrict__ streams,
+    const float* __restrict__ norm_buf,
+    const float* __restrict__ delta,
+    const float* __restrict__ inject_w,
+    int n_embd, int hc_mult, int b_cnt, int has_w)
+{
+    int t = blockIdx.x;
+    if (t >= b_cnt) return;
+    int tid = threadIdx.x;
+    int hc_dim = hc_mult * n_embd;
+    const float* nrm = norm_buf + (size_t)t * hc_dim;
+    const float* del = delta + (size_t)t * n_embd;
+    float* st = streams + (size_t)t * hc_dim;
+    __shared__ float sm[8];
+    __shared__ float s_g[16];
+    float inv_hc = 1.0f / (float)hc_mult;
+    for (int m = 0; m < hc_mult; ++m) {
+        if (has_w) {
+            const float* wm = inject_w + (size_t)m * hc_dim;
+            float acc = 0.0f;
+            for (int i = tid; i < hc_dim; i += 256) acc = fmaf(wm[i], nrm[i], acc);
+            float dot = qm_block_sum256(acc, sm) * inv_hc;
+            if (tid == 0) s_g[m] = 2.0f / (1.0f + expf(-dot));
+        } else {
+            if (tid == 0) s_g[m] = 1.0f;
+        }
+        __syncthreads();
+    }
+    __syncthreads();
+    for (int j = tid; j < n_embd; j += 256) {
+        float dv = del[j];
+        for (int m = 0; m < hc_mult; ++m) {
+            st[(size_t)m * n_embd + j] = fmaf(s_g[m], dv, st[(size_t)m * n_embd + j]);
+        }
+    }
+}
+
+extern "C" __global__ void rad_llm_shared_gate_k(
+    const float* __restrict__ norm_buf,
+    const float* __restrict__ gate_w,
+    float* __restrict__ proj_out,
+    int n_embd, int b_cnt)
+{
+    int t = blockIdx.x;
+    if (t >= b_cnt) return;
+    int tid = threadIdx.x;
+    const float* nr = norm_buf + (size_t)t * n_embd;
+    float* pr = proj_out + (size_t)t * n_embd;
+    __shared__ float sm[8];
+    float acc = 0.0f;
+    for (int i = tid; i < n_embd; i += 256) acc = fmaf(nr[i], gate_w[i], acc);
+    float dot = qm_block_sum256(acc, sm);
+    float g = 1.0f / (1.0f + expf(-dot));
+    for (int i = tid; i < n_embd; i += 256) pr[i] *= g;
+}
+
+extern "C" __global__ void rad_llm_moe_route_topk_k(
+    const float* __restrict__ logits,
+    const float* __restrict__ bias,
+    int* __restrict__ d_itop,
+    float* __restrict__ d_wtop,
+    int n_exp, int topk, int b_cnt, int use_sigmoid, int norm_topk, float scale)
+{
+    int t = blockIdx.x;
+    if (t >= b_cnt) return;
+    int tid = threadIdx.x;
+    const float* lr = logits + (size_t)t * n_exp;
+    __shared__ float sm[8];
+    __shared__ float s_prob[1024];
+    __shared__ float s_score[1024];
+    if (use_sigmoid) {
+        for (int i = tid; i < n_exp; i += 256) {
+            float p = 1.0f / (1.0f + expf(-lr[i]));
+            s_prob[i] = p;
+            s_score[i] = bias ? (p + bias[i]) : p;
+        }
+        __syncthreads();
+    } else {
+        float mx = -1e30f;
+        for (int i = tid; i < n_exp; i += 256) mx = fmaxf(mx, lr[i]);
+        int wid = tid >> 5;
+        int lane = tid & 31;
+        mx = qm_warp_max(mx);
+        if (lane == 0) sm[wid] = mx;
+        __syncthreads();
+        if (tid == 0) {
+            float gm = sm[0];
+            for (int i = 1; i < 8; ++i) gm = fmaxf(gm, sm[i]);
+            sm[0] = gm;
+        }
+        __syncthreads();
+        float gmax = sm[0];
+        float sum = 0.0f;
+        for (int i = tid; i < n_exp; i += 256) {
+            float e = expf(lr[i] - gmax);
+            s_prob[i] = e;
+            sum += e;
+        }
+        float tot = qm_block_sum256(sum, sm);
+        float inv = (tot > 0.0f) ? (1.0f / tot) : 0.0f;
+        for (int i = tid; i < n_exp; i += 256) {
+            float p = s_prob[i] * inv;
+            s_prob[i] = p;
+            s_score[i] = bias ? (p + bias[i]) : p;
+        }
+        __syncthreads();
+    }
+    __shared__ float w_mv[8];
+    __shared__ int w_mi[8];
+    __shared__ float sel_w[32];
+    __shared__ int sel_i[32];
+    int wid = tid >> 5;
+    int lane = tid & 31;
+    for (int k = 0; k < topk; ++k) {
+        float bv = -1e30f;
+        int bi = 0;
+        for (int i = tid; i < n_exp; i += 256) {
+            float v = s_score[i];
+            if (v > bv || (v == bv && i < bi)) {
+                bv = v;
+                bi = i;
+            }
+        }
+#pragma unroll
+        for (int off = 16; off > 0; off >>= 1) {
+            float ov = __shfl_xor_sync(0xffffffffu, bv, off);
+            int oi = __shfl_xor_sync(0xffffffffu, bi, off);
+            if (ov > bv || (ov == bv && oi < bi)) {
+                bv = ov;
+                bi = oi;
+            }
+        }
+        if (lane == 0) {
+            w_mv[wid] = bv;
+            w_mi[wid] = bi;
+        }
+        __syncthreads();
+        if (tid == 0) {
+            float gm = w_mv[0];
+            int gi = w_mi[0];
+            for (int w = 1; w < 8; ++w) {
+                if (w_mv[w] > gm || (w_mv[w] == gm && w_mi[w] < gi)) {
+                    gm = w_mv[w];
+                    gi = w_mi[w];
+                }
+            }
+            sel_i[k] = gi;
+            sel_w[k] = s_prob[gi];
+            s_score[gi] = -1e30f;
+        }
+        __syncthreads();
+    }
+    if (tid == 0) {
+        float ssum = 0.0f;
+        if (norm_topk) {
+            for (int k = 0; k < topk; ++k) ssum += sel_w[k];
+        }
+        float inv = (norm_topk && ssum > 0.0f) ? (scale / ssum) : scale;
+        int* ito = d_itop + (size_t)t * topk;
+        float* wto = d_wtop + (size_t)t * topk;
+        for (int k = 0; k < topk; ++k) {
+            ito[k] = sel_i[k];
+            wto[k] = sel_w[k] * inv;
+        }
+    }
+}
+
+extern "C" __global__ void rad_llm_moe_gu_act_q4_0_k(
+    const uint8_t* __restrict__ w_gate_exps,
+    const uint8_t* __restrict__ w_up_exps,
+    const q8_1_blk_qm* __restrict__ xq,
+    const int* __restrict__ d_itop,
+    q8_1_blk_qm* __restrict__ act_q8,
+    int n_ff, int k_dim, int topk, int b_cnt, int act_kind)
+{
+    int n_tile = blockIdx.x;
+    int pair = blockIdx.y;
+    int row_base = n_tile * 32;
+    if (row_base >= n_ff || pair >= b_cnt * topk) return;
+    int tok = pair / topk;
+    int eid = d_itop[pair];
+    int tid = threadIdx.x;
+    int wid = tid >> 5;
+    int lane = tid & 31;
+    int nblk = k_dim >> 5;
+    size_t rbytes = qm_q4_soa_row_bytes(nblk);
+    size_t ebytes = (size_t)n_ff * rbytes;
+    const uint8_t* wg = w_gate_exps + (size_t)eid * ebytes;
+    const uint8_t* wu = w_up_exps + (size_t)eid * ebytes;
+    const q8_1_blk_qm* xqt = xq + (size_t)tok * nblk;
+    const uint4* gq[4];
+    const __half* gd[4];
+    const uint4* uq[4];
+    const __half* ud[4];
+    float ag[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+    float au[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+#pragma unroll
+    for (int j = 0; j < 4; ++j) {
+        int rc = min(row_base + wid * 4 + j, n_ff - 1);
+        size_t off = (size_t)rc * rbytes;
+        gq[j] = reinterpret_cast<const uint4*>(wg + off);
+        gd[j] = reinterpret_cast<const __half*>(wg + off + (size_t)nblk * 16u);
+        uq[j] = reinterpret_cast<const uint4*>(wu + off);
+        ud[j] = reinterpret_cast<const __half*>(wu + off + (size_t)nblk * 16u);
+    }
+    for (int bi = lane; bi < nblk; bi += 32) {
+        q8_1_blk_qm xb = xqt[bi];
+#pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            ag[j] += qm_dot_q4_soa_q8_1(gq[j][bi], __half2float(gd[j][bi]), xb);
+            au[j] += qm_dot_q4_soa_q8_1(uq[j][bi], __half2float(ud[j][bi]), xb);
+        }
+    }
+    __shared__ float sm_g[32];
+    __shared__ float sm_u[32];
+#pragma unroll
+    for (int j = 0; j < 4; ++j) {
+        ag[j] = qm_warp_sum(ag[j]);
+        au[j] = qm_warp_sum(au[j]);
+        if (lane == 0) {
+            sm_g[wid * 4 + j] = ag[j];
+            sm_u[wid * 4 + j] = au[j];
+        }
+    }
+    __syncthreads();
+    if (tid < 32) {
+        float g = sm_g[tid];
+        float u = sm_u[tid];
+        float act = (act_kind == 1)
+            ? (0.5f * g * (1.0f + tanhf(0.7978845608f * (g + 0.044715f * g * g * g))))
+            : (g / (1.0f + expf(-g)));
+        float y = (row_base + tid < n_ff) ? (act * u) : 0.0f;
+        int ff_nblk = n_ff >> 5;
+        qm_store_q8_1_warp(act_q8 + (size_t)pair * ff_nblk + n_tile, y, tid);
+    }
+}
+
+extern "C" __global__ void rad_llm_moe_dn_q4_0_k(
+    const uint8_t* __restrict__ w_down_exps,
+    const q8_1_blk_qm* __restrict__ act_q8,
+    const int* __restrict__ d_itop,
+    const float* __restrict__ d_wtop,
+    float* __restrict__ out_f32,
+    int n_embd, int n_ff, int topk, int b_cnt)
+{
+    int wid = threadIdx.x >> 5;
+    int lane = threadIdx.x & 31;
+    int row = blockIdx.x * 8 + wid;
+    int tok = blockIdx.y;
+    if (row >= n_embd || tok >= b_cnt) return;
+    int nblk = n_ff >> 5;
+    size_t rbytes = qm_q4_soa_row_bytes(nblk);
+    size_t ebytes = (size_t)n_embd * rbytes;
+    float total = 0.0f;
+    for (int s = 0; s < topk; ++s) {
+        int pair = tok * topk + s;
+        int eid = d_itop[pair];
+        float wt = d_wtop[pair];
+        const uint8_t* wr = w_down_exps + (size_t)eid * ebytes + (size_t)row * rbytes;
+        const uint4* wq = reinterpret_cast<const uint4*>(wr);
+        const __half* wd = reinterpret_cast<const __half*>(wr + (size_t)nblk * 16u);
+        const q8_1_blk_qm* xq = act_q8 + (size_t)pair * nblk;
+        float acc = 0.0f;
+        for (int bi = lane; bi < nblk; bi += 32) {
+            acc += qm_dot_q4_soa_q8_1(wq[bi], __half2float(wd[bi]), xq[bi]);
+        }
+        total += wt * qm_warp_sum(acc);
+    }
+    if (lane == 0) out_f32[(size_t)tok * n_embd + row] = total;
+}
+
+extern "C" __global__ void rad_flux_adaln_mod_q8_k(
+    const float* __restrict__ x,
+    const float* __restrict__ mod_vec,
+    float* __restrict__ y,
+    q8_1_blk_qm* __restrict__ q8_out,
+    int dim, int seq_len, float eps, int mode, int write_q8)
+{
+    int row = blockIdx.x;
+    if (row >= seq_len) return;
+    int tid = threadIdx.x;
+    int lane = tid & 31;
+    const float* xr = x + (size_t)row * dim;
+    float* yr = y + (size_t)row * dim;
+    __shared__ float sm[8];
+    int no_shift = (mode == 2);
+    int shift_off = (mode == 0) ? 0 : dim;
+    int scale_off = (mode == 0) ? dim : 0;
+    int d4 = dim >> 2;
+    int nblk = dim >> 5;
+    if ((dim & 31) == 0 && d4 <= 2048) {
+        const float4* x4 = reinterpret_cast<const float4*>(xr);
+        const float4* sc4 = reinterpret_cast<const float4*>(mod_vec + scale_off);
+        const float4* sh4 = no_shift ? nullptr : reinterpret_cast<const float4*>(mod_vec + shift_off);
+        float4* y4 = reinterpret_cast<float4*>(yr);
+        q8_1_blk_qm* qr = q8_out + (size_t)row * nblk;
+        float4 cache[8];
+        int n_it = (d4 + 255) >> 8;
+        float s = 0.0f;
+        for (int it = 0; it < n_it; ++it) {
+            int i = it * 256 + tid;
+            if (i < d4) {
+                float4 v = x4[i];
+                cache[it] = v;
+                s += (v.x + v.y) + (v.z + v.w);
+            }
+        }
+        float mean = qm_block_sum256(s, sm) / (float)dim;
+        float var = 0.0f;
+        for (int it = 0; it < n_it; ++it) {
+            int i = it * 256 + tid;
+            if (i < d4) {
+                float4 v = cache[it];
+                float d0 = v.x - mean, d1 = v.y - mean, d2 = v.z - mean, d3 = v.w - mean;
+                var += (d0 * d0 + d1 * d1) + (d2 * d2 + d3 * d3);
+            }
+        }
+        float inv = rsqrtf(qm_block_sum256(var, sm) / (float)dim + eps);
+        for (int it = 0; it < n_it; ++it) {
+            int i = it * 256 + tid;
+            if (i < d4) {
+                float4 v = cache[it];
+                float4 sc = sc4[i];
+                float4 sh = sh4 ? sh4[i] : make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+                float4 yv = make_float4(
+                    fmaf((v.x - mean) * inv, 1.0f + sc.x, sh.x),
+                    fmaf((v.y - mean) * inv, 1.0f + sc.y, sh.y),
+                    fmaf((v.z - mean) * inv, 1.0f + sc.z, sh.z),
+                    fmaf((v.w - mean) * inv, 1.0f + sc.w, sh.w));
+                y4[i] = yv;
+                if (write_q8) qm_store_q8_1_quad(qr + (i >> 3), yv, lane);
+            }
+        }
+    }
+}
+
+extern "C" {
+
+int rad_llm_hc_init(void* s_v, const float* x_in, float* streams, int n_embd, int hc_mult, int b) {
+    rad_llm_hc_init_k<<<dim3((n_embd + 255) / 256, b), dim3(256), 0, (cudaStream_t)s_v>>>(
+        x_in, streams, n_embd, hc_mult, b);
+    return 0;
+}
+
+int rad_llm_hc_group_rmsnorm(void* s_v, const float* streams, const float* w_norm, float* norm_buf, int n_embd, int hc_mult, int b, float eps) {
+    rad_llm_hc_group_rmsnorm_k<<<dim3(hc_mult, b), dim3(256), 0, (cudaStream_t)s_v>>>(
+        streams, w_norm, norm_buf, n_embd, hc_mult, b, eps);
+    return 0;
+}
+
+int rad_llm_hc_scale_silu(void* s_v, float* x, float scale, int n) {
+    rad_llm_hc_scale_silu_k<<<dim3((n + 255) / 256), dim3(256), 0, (cudaStream_t)s_v>>>(x, scale, n);
+    return 0;
+}
+
+int rad_llm_hc_mean_collapse(void* s_v, const float* src, const float* gate, float* dst, int n_embd, int hc_mult, int b) {
+    rad_llm_hc_mean_collapse_k<<<dim3((n_embd + 255) / 256, b), dim3(256), 0, (cudaStream_t)s_v>>>(
+        src, gate, dst, n_embd, hc_mult, b);
+    return 0;
+}
+
+int rad_llm_hc_inject(void* s_v, float* streams, const float* norm_buf, const float* delta, const float* inject_w, int n_embd, int hc_mult, int b) {
+    rad_llm_hc_inject_k<<<dim3(b), dim3(256), 0, (cudaStream_t)s_v>>>(
+        streams, norm_buf, delta, inject_w, n_embd, hc_mult, b, inject_w != nullptr ? 1 : 0);
+    return 0;
+}
+
+int rad_llm_shared_gate(void* s_v, const float* norm_buf, const float* gate_w, float* proj_out, int n_embd, int b) {
+    rad_llm_shared_gate_k<<<dim3(b), dim3(256), 0, (cudaStream_t)s_v>>>(
+        norm_buf, gate_w, proj_out, n_embd, b);
+    return 0;
+}
+
+int rad_llm_moe_route_topk(void* s_v, const float* logits, const float* bias, int* d_itop, float* d_wtop, int n_exp, int topk, int b, int use_sigmoid, int norm_topk, float scale) {
+    rad_llm_moe_route_topk_k<<<dim3(b), dim3(256), 0, (cudaStream_t)s_v>>>(
+        logits, bias, d_itop, d_wtop, n_exp, topk, b, use_sigmoid, norm_topk, scale);
+    return 0;
+}
+
+int rad_llm_moe_gu_act_q4_0(void* s_v, const uint8_t* w_gate_exps, const uint8_t* w_up_exps, const void* xq, const int* d_itop, void* act_q8, int n_ff, int k_dim, int topk, int b, int act_kind) {
+    rad_llm_moe_gu_act_q4_0_k<<<dim3((n_ff + 31) / 32, b * topk), dim3(256), 0, (cudaStream_t)s_v>>>(
+        w_gate_exps, w_up_exps, reinterpret_cast<const q8_1_blk_qm*>(xq), d_itop,
+        reinterpret_cast<q8_1_blk_qm*>(act_q8), n_ff, k_dim, topk, b, act_kind);
+    return 0;
+}
+
+int rad_llm_moe_dn_q4_0(void* s_v, const uint8_t* w_down_exps, const void* act_q8, const int* d_itop, const float* d_wtop, float* out_f32, int n_embd, int n_ff, int topk, int b) {
+    rad_llm_moe_dn_q4_0_k<<<dim3((n_embd + 7) / 8, b), dim3(256), 0, (cudaStream_t)s_v>>>(
+        w_down_exps, reinterpret_cast<const q8_1_blk_qm*>(act_q8), d_itop, d_wtop, out_f32, n_embd, n_ff, topk, b);
+    return 0;
+}
+
+int rad_flux_adaln_mod_q8(void* s_v, const float* x, const float* mod_vec, float* y, void* q8_out, int dim, int seq_len, float eps, int mode, int write_q8) {
+    int do_q8 = (write_q8 != 0 && q8_out != nullptr && (dim & 31) == 0 && dim <= 8192) ? 1 : 0;
+    rad_flux_adaln_mod_q8_k<<<dim3(seq_len), dim3(256), 0, (cudaStream_t)s_v>>>(
+        x, mod_vec, y, reinterpret_cast<q8_1_blk_qm*>(q8_out), dim, seq_len, eps, mode, do_q8);
+    return 0;
+}
+
+}

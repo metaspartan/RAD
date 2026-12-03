@@ -1025,12 +1025,25 @@ impl Dsv41Engine {
     }
 
     pub(crate) fn exchange_branch_slot(&mut self, m: usize, slot: usize, comm: &mut Tp2Comm) -> Result<(*const c_void, *const c_void)> {
+        self.exchange_branch_slot_pf(m, slot, None, comm)
+    }
+
+    pub(crate) fn exchange_branch_slot_pf(
+        &mut self,
+        m: usize,
+        slot: usize,
+        pf: Option<(*const c_void, usize)>,
+        comm: &mut Tp2Comm,
+    ) -> Result<(*const c_void, *const c_void)> {
         if self.world <= 1 {
             return Ok((self.d_branch_out.ptr, std::ptr::null()));
         }
         let d = self.cfg.text_config.hidden_size;
         let elems = m * d;
         rad_cuda::sync_device().map_err(CudaFail)?;
+        if let Some((p, nb)) = pf {
+            unsafe { cuda_ops::rad_cuda_l2_prefetch(p, nb, self.aux_stream.stream) };
+        }
         if let Some((s_ptr, r_ptr)) = comm.rdma_ptrs_slot(slot) {
             comm.rdma_exchange_mapped_slot(elems * 2, slot)?;
             return Ok((s_ptr, r_ptr));
@@ -1192,7 +1205,8 @@ impl Dsv41Engine {
                 t_attn_us += t0.elapsed().as_secs_f64() * 1e6;
             }
             let tp1 = if do_prof { Some(Instant::now()) } else { None };
-            let (b_self, b_peer) = self.exchange_branch_slot(m, 0, comm)?;
+            let pf0 = Some((self.layers[l].shared_w1.trellis.ptr as *const c_void, self.layers[l].shared_w1.trellis.len));
+            let (b_self, b_peer) = self.exchange_branch_slot_pf(m, 0, pf0, comm)?;
             if let Some(t1) = tp1 {
                 t_ar1_us += t1.elapsed().as_secs_f64() * 1e6;
             }
@@ -1219,7 +1233,12 @@ impl Dsv41Engine {
                 t_ffn_us += t2.elapsed().as_secs_f64() * 1e6;
             }
             let tp3 = if do_prof { Some(Instant::now()) } else { None };
-            let (b_self2, b_peer2) = self.exchange_branch_slot(m, 1, comm)?;
+            let pf1 = if l + 1 < self.layers.len() {
+                Some((self.layers[l + 1].wq_a.trellis.ptr as *const c_void, self.layers[l + 1].wq_a.trellis.len))
+            } else {
+                None
+            };
+            let (b_self2, b_peer2) = self.exchange_branch_slot_pf(m, 1, pf1, comm)?;
             if let Some(t3) = tp3 {
                 t_ar2_us += t3.elapsed().as_secs_f64() * 1e6;
             }

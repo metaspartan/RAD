@@ -2,6 +2,7 @@ mod config;
 mod cuda_ops;
 mod engram;
 mod engine;
+mod glm5_next;
 mod mtp;
 mod multi;
 mod safetensors;
@@ -594,6 +595,10 @@ fn main() -> Result<()> {
         run_bench_multi(&cli, &mut comm)?;
     }
     if let Some(ref p) = cli.prompt {
+        if glm5_next::is_glm5_next_model(&cli.model) {
+            glm5_next::run_glm5_next_prompt(&cli.model, p, cli.gen_tokens, cli.max_ctx, Some(cli.max_layers), &mut comm)?;
+            return Ok(());
+        }
         run_prompt(&cli, p, &mut comm)?;
     }
     if cli.serve {

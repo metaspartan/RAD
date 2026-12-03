@@ -489,9 +489,14 @@ impl H3DiT {
             } else {
                 self.buf_mod6.ptr as *const f32
             };
+            let fused_q8 = !cfg!(target_os = "macos") && (d & 31) == 0 && d <= 8192;
             unsafe {
-                ops_ext::rad_flux_adaln_mod(s, self.buf_states.ptr as *const f32, mod6_ptr, self.buf_norm.ptr as *mut f32, d as i32, seq as i32, self.cfg.norm_eps, 0);
-                ops::rad_quantize_q8_1(s, self.buf_norm.ptr as *const f32, self.buf_xq.ptr, d as i32, seq as i32);
+                if fused_q8 {
+                    ops_ext::rad_flux_adaln_mod_q8(s, self.buf_states.ptr as *const f32, mod6_ptr, self.buf_norm.ptr as *mut f32, self.buf_xq.ptr, d as i32, seq as i32, self.cfg.norm_eps, 0, 1);
+                } else {
+                    ops_ext::rad_flux_adaln_mod(s, self.buf_states.ptr as *const f32, mod6_ptr, self.buf_norm.ptr as *mut f32, d as i32, seq as i32, self.cfg.norm_eps, 0);
+                    ops::rad_quantize_q8_1(s, self.buf_norm.ptr as *const f32, self.buf_xq.ptr, d as i32, seq as i32);
+                }
             }
             blk.to_q.matmul_prequant(s, self.buf_xq.ptr, self.buf_norm.ptr as *const f32, self.buf_q.ptr as *mut f32, seq)?;
             blk.to_k.matmul_prequant(s, self.buf_xq.ptr, self.buf_norm.ptr as *const f32, self.buf_k.ptr as *mut f32, seq)?;
@@ -506,9 +511,17 @@ impl H3DiT {
             let gate_mlp = unsafe { mod6_ptr.add(5 * d) };
             unsafe {
                 ops_ext::rad_flux_gated_res_add(s, self.buf_states.ptr as *mut f32, self.buf_proj.ptr as *const f32, std::ptr::null(), gate_msa, d as i32, seq as i32);
-                ops_ext::rad_flux_adaln_mod(s, self.buf_states.ptr as *const f32, mod_mlp, self.buf_norm.ptr as *mut f32, d as i32, seq as i32, self.cfg.norm_eps, 0);
+                if fused_q8 && matches!(blk.ff_in.fmt, LinearFormat::Q4_0 | LinearFormat::Q8_0) {
+                    ops_ext::rad_flux_adaln_mod_q8(s, self.buf_states.ptr as *const f32, mod_mlp, self.buf_norm.ptr as *mut f32, self.buf_xq.ptr, d as i32, seq as i32, self.cfg.norm_eps, 0, 1);
+                } else {
+                    ops_ext::rad_flux_adaln_mod(s, self.buf_states.ptr as *const f32, mod_mlp, self.buf_norm.ptr as *mut f32, d as i32, seq as i32, self.cfg.norm_eps, 0);
+                }
             }
-            blk.ff_in.matmul(s, self.buf_norm.ptr as *const f32, self.buf_xq.ptr, self.buf_ff_in.ptr as *mut f32, seq)?;
+            if fused_q8 && matches!(blk.ff_in.fmt, LinearFormat::Q4_0 | LinearFormat::Q8_0) {
+                blk.ff_in.matmul_prequant(s, self.buf_xq.ptr, self.buf_norm.ptr as *const f32, self.buf_ff_in.ptr as *mut f32, seq)?;
+            } else {
+                blk.ff_in.matmul(s, self.buf_norm.ptr as *const f32, self.buf_xq.ptr, self.buf_ff_in.ptr as *mut f32, seq)?;
+            }
             let need_q8 = matches!(blk.ff_out.fmt, LinearFormat::Q4_0 | LinearFormat::Q8_0) as i32;
             if blk.is_swiglu {
                 unsafe { ops_ext::rad_flux_swiglu_split(s, self.buf_ff_in.ptr as *const f32, self.buf_ff_act.ptr as *mut f32, self.buf_xq.ptr, blk.ff_out.n_in as i32, seq as i32, need_q8); }

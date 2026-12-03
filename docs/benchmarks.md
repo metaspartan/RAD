@@ -107,12 +107,12 @@ Measured end-to-end across **AMD Radeon AI PRO R9700** (32 GB, ROCm 10.2 `gfx120
 
 | Model (8 Steps) | Engine / Precision | Platform | `512x512` Warm | `1024x1024` Warm (`Cold`) | Pixel Parity vs Diffusers BF16 (`1024x1024`) |
 | --- | --- | --- | ---: | ---: | --- |
-| **Z-Image-Turbo** | **RAD `Q8_0` (`230 TOPS` Pipelined G256 WMMA v5 + FA2 v2)** | **AMD R9700 (ROCm)** | **`0.97 s`** (**`1.62x`**, sub-1s) | **`4.45 s`** (**`1.51x` vs 8s / `1.68x` vs 9s**) | **`PSNR = 30.71-31.88 dB`**, `MAE = 3.14-3.38/255`, `lat_cos = 0.9922-0.9937` |
+| **Z-Image-Turbo** | **RAD `Q8_0` (`230 TOPS` L2-Swizzled Pipelined G256 WMMA + FA2 v2)** | **AMD R9700 (ROCm)** | **`0.97 s`** (**`1.62x`**, sub-1s) | **`4.34 s`** (**`1.55x` vs 8s / `1.72x` vs 9s**, `-16.7%` vs v0.47) | **`PSNR = 30.71-31.88 dB`**, `MAE = 3.14-3.38/255`, `lat_cos = 0.9922-0.9937` |
 | **Z-Image-Turbo** | **RAD `Q4_0`** | **AMD R9700 (ROCm)** | **`1.45 s`** | **`6.81 s`** | `lat_cos = 0.9236` (`5.69 s` GGUF `Q4_K_M` load) |
 | Z-Image-Turbo | HuggingFace `diffusers` `BF16` *(reference)* | AMD R9700 (ROCm) | `1.57 s` | `6.71 s` (`7.46 s` @ 9-step) | `1.0000` reference |
 | **Z-Image-Turbo** | **RAD `Q8_0` / `Q4_0` (`cp.async` FA2 v2 + 1-Pass RMSNorm)** | **NVIDIA DGX Spark (GB10 CUDA)** | **`1.94 s`** / **`1.93 s`** | **`8.93 s`** / **`8.92 s`** | Visual pixel clone across ROCm/CUDA/Metal |
 | **Z-Image-Turbo** | **RAD `Q8_0` (MPS GEMM/VAE + Q-Cached `exp2` FA)** | **Apple M4 Pro (Metal)** | **`15.85 s`** | **`76.95 s`** | **`2.88x` faster** (`221.6 s -> 76.95 s`, `14x` MPS mid-attn) |
-| **Qwen-Image-2.1-Turbo** | **RAD `Q8_0` (Streaming Pipelined G256 WMMA v5 + FA2 v2)** | **AMD R9700 (ROCm)** | **`1.19 s`** (**`10.44x`**) | **`5.39 s`** (**`4.75x`** vs Diffusers) | `lat_cos = 0.9858`, `MAE = 6.72/255` (`<=5: 84.2%` w/ ref PE; `0.9665` Q8 TE) |
+| **Qwen-Image-2.1-Turbo** | **RAD `Q8_0` (L2-Swizzled G256 WMMA + Fused AdaLN-Q8 + FA2 v2)** | **AMD R9700 (ROCm)** | **`1.19 s`** (**`10.44x`**) | **`5.29 s`** (**`4.84x`** vs Diffusers, `-11.4%` vs v0.48) | `lat_cos = 0.9858`, `MAE = 6.72/255` (`<=5: 84.2%` w/ ref PE; `0.9665` Q8 TE) |
 | **Qwen-Image-2.1-Turbo** | **RAD `Q4_0`** | **AMD R9700 (ROCm)** | **`2.05 s`** | **`9.27 s`** | Fully resident on 32 GB (no CPU offload) |
 | Qwen-Image-2.1-Turbo | HuggingFace `diffusers` `BF16` *(CPU offload req.)* | AMD R9700 (ROCm) | `12.42 s` (`43.35 s` cold) | `25.63 s` (`27.89 s` cold) | `1.0000` reference |
 | **Qwen-Image-2.1-Turbo** | **RAD `Q8_0` / `Q4_0` (48GB INT8 Cache + `cp.async` FA2)** | **NVIDIA DGX Spark (GB10 CUDA)** | **`2.69 s`** / **`2.30 s`** | **`10.68 s`** / **`10.25 s`** | Visual pixel clone across ROCm/CUDA/Metal |
@@ -289,6 +289,16 @@ Partitioning the existing `65,536`-token KV pool dynamically into `8 x 8,192` sl
 | `B=4` Concurrent (4 Distinct Prompts) | **`90.2 tok/s`** | `22.5` | **`35.6 ms`** min (`109.5 ms` avg) | **`+19.5%`** agg vs prev (`75.5`) via `use_m64` (`M >= 17`, `2x` less weight BW) |
 | `B=8` Cold (8 Distinct Prompts) | **`114.3 tok/s`** | `14.3` | **`34.5 ms`** min (**`140.4 ms`** avg) | **`-21.5%`** `B=8` TTFT (`178.8 -> 140.4 ms`) + zero-stack fused inverse RoPE |
 | `B=8` Warm (Multi-Slot Prefix Cache) | **`123.5 tok/s`** | `15.4` | **`140.4-178.8 ms`** (`-58%`) | **`+14.2%`** agg vs prev (`108.1`) / **`3.17x`** vs serialized |
+| `B=1` / `B=2` / `B=4` / `B=8` No-Spec (`--bench-multi`, L2 Swizzle + RDMA L2 Prefetch) | **`32.4`** / **`45.6`** / **`74.9`** / **`104.7 tok/s`** | `32.4` / `22.8` / `18.7` / `13.1` | - | 4-wide 2D L2 CTA swizzle + L1 no-allocate streaming prefill + overlapped RDMA `prefetch.global.L2` |
+
+### Qwen3.8-Flash-Next (125B-A6B, `qwen4exp`, 100% GPU HC + Stacked `Q4_0` MoE + CUDA Graph, NVIDIA DGX Spark)
+
+Full 100% GPU execution for `Qwen3.8-Flash-Next-UD-Q4_K_XL` (48 layers, 512x10 MoE, 4-stream low-rank Hyper-Connections with per-stream grouped RMSNorm and gated mean collapse, sigmoid-gated Gated DeltaNet recurrence, and contiguous stacked `Q4_0` MoE buffers) across CUDA, ROCm, and Metal, with full CUDA Graph decode capture and automatic 2-node HAT-PP pipeline sharding:
+
+| Workload (`Qwen3.8-Flash-Next-UD-Q4_K_XL`, 125B-A6B) | Eager GPU (`B=1`) | CUDA Graph (`B=1`) | Notes |
+| --- | ---: | ---: | --- |
+| **Single-User Decode** | `29.9 tok/s` | **`32.0 tok/s`** (**`+7.0%`**) | 100% GPU HC + stacked 512-expert `Q4_0` MoE + sigmoid GDN |
+| **Short Prompt Prefill (`28 tok`)** | `169.3 tok/s` (`165.3 ms`) | **`169.3 tok/s`** (`165.3 ms`) | Contiguous parallel-loaded stacked MoE tensors, 100% coherent EOS |
 
 ---
 

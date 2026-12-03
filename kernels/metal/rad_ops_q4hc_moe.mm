@@ -1,0 +1,121 @@
+#include "rad_metal_rt.h"
+#include <stdint.h>
+
+struct HcBasicParamsHost {
+    int n_embd;
+    int hc_mult;
+    int b_cnt;
+    int has_w;
+    float eps;
+};
+
+struct MoeRouteParamsHost {
+    int n_exp;
+    int topk;
+    int b_cnt;
+    int use_sigmoid;
+    int norm_topk;
+    float scale;
+    int has_bias;
+};
+
+struct MoeGuParamsHost {
+    int n_ff;
+    int k_dim;
+    int topk;
+    int b_cnt;
+    int act_kind;
+};
+
+struct MoeDnParamsHost {
+    int n_embd;
+    int n_ff;
+    int topk;
+    int b_cnt;
+};
+
+struct FluxAdalnQ8ParamsHost {
+    int dim;
+    int seq_len;
+    float eps;
+    int mode;
+    int write_q8;
+};
+
+static inline uint32_t qm_cdiv(int a, int b) {
+    return (uint32_t)((a + b - 1) / b);
+}
+
+extern "C" {
+
+int rad_llm_hc_init(hipStream_t s, const float* x_in, float* streams, int n_embd, int hc_mult, int b) {
+    const void* bufs[2] = {x_in, streams};
+    HcBasicParamsHost p{n_embd, hc_mult, b, 0, 0.0f};
+    rad_mtl_dispatch(s, "mtl_llm_hc_init", qm_cdiv(n_embd, 256), (uint32_t)b, 1, 256, 1, 1, bufs, 2, &p, sizeof(p));
+    return 0;
+}
+
+int rad_llm_hc_group_rmsnorm(hipStream_t s, const float* streams, const float* w_norm, float* norm_buf, int n_embd, int hc_mult, int b, float eps) {
+    const void* bufs[3] = {streams, w_norm, norm_buf};
+    HcBasicParamsHost p{n_embd, hc_mult, b, 1, eps};
+    rad_mtl_dispatch(s, "mtl_llm_hc_group_rmsnorm", (uint32_t)hc_mult, (uint32_t)b, 1, 256, 1, 1, bufs, 3, &p, sizeof(p));
+    return 0;
+}
+
+int rad_llm_hc_scale_silu(hipStream_t s, float* x, float scale, int n) {
+    const void* bufs[1] = {x};
+    HcBasicParamsHost p{n, 1, 1, 0, scale};
+    rad_mtl_dispatch(s, "mtl_llm_hc_scale_silu", qm_cdiv(n, 256), 1, 1, 256, 1, 1, bufs, 1, &p, sizeof(p));
+    return 0;
+}
+
+int rad_llm_hc_mean_collapse(hipStream_t s, const float* src, const float* gate, float* dst, int n_embd, int hc_mult, int b) {
+    const void* bufs[3] = {src, gate ? gate : src, dst};
+    HcBasicParamsHost p{n_embd, hc_mult, b, gate != nullptr ? 1 : 0, 0.0f};
+    rad_mtl_dispatch(s, "mtl_llm_hc_mean_collapse", qm_cdiv(n_embd, 256), (uint32_t)b, 1, 256, 1, 1, bufs, 3, &p, sizeof(p));
+    return 0;
+}
+
+int rad_llm_hc_inject(hipStream_t s, float* streams, const float* norm_buf, const float* delta, const float* inject_w, int n_embd, int hc_mult, int b) {
+    const void* bufs[4] = {streams, norm_buf, delta, inject_w ? inject_w : norm_buf};
+    HcBasicParamsHost p{n_embd, hc_mult, b, inject_w != nullptr ? 1 : 0, 0.0f};
+    rad_mtl_dispatch(s, "mtl_llm_hc_inject", (uint32_t)b, 1, 1, 256, 1, 1, bufs, 4, &p, sizeof(p));
+    return 0;
+}
+
+int rad_llm_shared_gate(hipStream_t s, const float* norm_buf, const float* gate_w, float* proj_out, int n_embd, int b) {
+    const void* bufs[3] = {norm_buf, gate_w, proj_out};
+    HcBasicParamsHost p{n_embd, 1, b, 1, 0.0f};
+    rad_mtl_dispatch(s, "mtl_llm_shared_gate", (uint32_t)b, 1, 1, 256, 1, 1, bufs, 3, &p, sizeof(p));
+    return 0;
+}
+
+int rad_llm_moe_route_topk(hipStream_t s, const float* logits, const float* bias, int* d_itop, float* d_wtop, int n_exp, int topk, int b, int use_sigmoid, int norm_topk, float scale) {
+    const void* bufs[4] = {logits, bias ? bias : logits, d_itop, d_wtop};
+    MoeRouteParamsHost p{n_exp, topk, b, use_sigmoid, norm_topk, scale, bias != nullptr ? 1 : 0};
+    rad_mtl_dispatch(s, "mtl_llm_moe_route_topk", (uint32_t)b, 1, 1, 256, 1, 1, bufs, 4, &p, sizeof(p));
+    return 0;
+}
+
+int rad_llm_moe_gu_act_q4_0(hipStream_t s, const uint8_t* w_gate_exps, const uint8_t* w_up_exps, const void* xq, const int* d_itop, void* act_q8, int n_ff, int k_dim, int topk, int b, int act_kind) {
+    const void* bufs[5] = {w_gate_exps, w_up_exps, xq, d_itop, act_q8};
+    MoeGuParamsHost p{n_ff, k_dim, topk, b, act_kind};
+    rad_mtl_dispatch(s, "mtl_llm_moe_gu_act_q4_0", qm_cdiv(n_ff, 32), (uint32_t)(b * topk), 1, 256, 1, 1, bufs, 5, &p, sizeof(p));
+    return 0;
+}
+
+int rad_llm_moe_dn_q4_0(hipStream_t s, const uint8_t* w_down_exps, const void* act_q8, const int* d_itop, const float* d_wtop, float* out_f32, int n_embd, int n_ff, int topk, int b) {
+    const void* bufs[5] = {w_down_exps, act_q8, d_itop, d_wtop, out_f32};
+    MoeDnParamsHost p{n_embd, n_ff, topk, b};
+    rad_mtl_dispatch(s, "mtl_llm_moe_dn_q4_0", qm_cdiv(n_embd, 8), (uint32_t)b, 1, 256, 1, 1, bufs, 5, &p, sizeof(p));
+    return 0;
+}
+
+int rad_flux_adaln_mod_q8(hipStream_t s, const float* x, const float* mod_vec, float* y, void* q8_out, int dim, int seq_len, float eps, int mode, int write_q8) {
+    const void* bufs[4] = {x, mod_vec, y, q8_out ? q8_out : (void*)y};
+    FluxAdalnQ8ParamsHost p{dim, seq_len, eps, mode, 0};
+    rad_mtl_dispatch(s, "mtl_flux_adaln_mod_q8", (uint32_t)seq_len, 1, 1, 256, 1, 1, bufs, 4, &p, sizeof(p));
+    return 0;
+}
+
+}

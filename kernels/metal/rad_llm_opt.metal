@@ -662,9 +662,10 @@ kernel void mtl_rad_llm_gdn_norm_gate(
     const device float4* w4 = reinterpret_cast<const device float4*>(ssm_norm);
     float4 yv = o4[lane];
     float ss = simd_sum(dot(yv, yv));
-    float inv = rsqrt(ss / float(p.head_dim) + p.eps);
+    float inv = rsqrt(ss / float(p.head_dim) + abs(p.eps));
     float4 zv = z4[lane];
-    float4 sz = zv / (float4(1.0f) + exp(-zv));
+    float4 num = (p.eps < 0.0f) ? float4(1.0f) : zv;
+    float4 sz = num / (float4(1.0f) + exp(-zv));
     o4[lane] = yv * inv * w4[lane] * sz;
 }
 
