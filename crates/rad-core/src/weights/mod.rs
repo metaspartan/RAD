@@ -21,6 +21,10 @@ pub enum WeightSource {
 
 impl WeightSource {
     pub fn open(path: &Path) -> Result<Self> {
+        Self::open_filtered(path, None)
+    }
+
+    pub fn open_filtered(path: &Path, key_substr: Option<&str>) -> Result<Self> {
         if path.is_file() {
             let ext = path.extension().and_then(|s| s.to_str()).unwrap_or("");
             if ext.eq_ignore_ascii_case("gguf") {
@@ -49,7 +53,7 @@ impl WeightSource {
                 return Ok(Self::Gguf(g, ggufs[0].clone()));
             }
         }
-        let st = ShardedSafetensors::open(path)?;
+        let st = ShardedSafetensors::open_filtered(path, key_substr)?;
         let cfg_path = st.dir.join("config.json");
         let config = if cfg_path.is_file() {
             serde_json::from_str(&std::fs::read_to_string(&cfg_path)?).unwrap_or(serde_json::Value::Null)
@@ -680,6 +684,87 @@ impl WeightSource {
             }
             Self::Safetensors { .. } => anyhow::bail!("load_gguf_experts_stacked requires gguf"),
         }
+    }
+
+    pub fn load_safetensors_experts_stacked_q4(
+        &self,
+        gate_up_name: &str,
+        down_name: &str,
+    ) -> Result<(DevBuf, DevBuf, DevBuf, usize, usize, usize)> {
+        let Self::Safetensors { st, .. } = self else {
+            anyhow::bail!("load_safetensors_experts_stacked_q4 requires safetensors");
+        };
+        let (t_gu, b_gu) = st.tensor_bytes(gate_up_name)?;
+        let (t_dn, b_dn) = st.tensor_bytes(down_name)?;
+        if t_gu.shape.len() != 3 || t_dn.shape.len() != 3 {
+            anyhow::bail!("expected 3D expert tensors, got {:?} and {:?}", t_gu.shape, t_dn.shape);
+        }
+        let n_exp = t_gu.shape[0];
+        let n_ff2 = t_gu.shape[1];
+        let n_embd = t_gu.shape[2];
+        let n_ff = n_ff2 / 2;
+        if (n_embd & 31) != 0 || (n_ff & 31) != 0 || t_dn.shape != [n_exp, n_embd, n_ff] {
+            anyhow::bail!("invalid stacked MoE shapes gu={:?} dn={:?}", t_gu.shape, t_dn.shape);
+        }
+        if t_gu.dtype != "BF16" || t_dn.dtype != "BF16" {
+            anyhow::bail!("stacked safetensors MoE expects BF16, got {} / {}", t_gu.dtype, t_dn.dtype);
+        }
+        let nblk_in = n_embd / 32;
+        let nblk_ff = n_ff / 32;
+        let exp_q4_gu_bytes = n_ff * q4_soa_row_bytes(nblk_in);
+        let exp_q4_dn_bytes = n_embd * q4_soa_row_bytes(nblk_ff);
+        let dst_g = dev_alloc((n_exp * exp_q4_gu_bytes).max(16))?;
+        let dst_u = dev_alloc((n_exp * exp_q4_gu_bytes).max(16))?;
+        let dst_d = dev_alloc((n_exp * exp_q4_dn_bytes).max(16))?;
+
+        let chunk = 32usize.min(n_exp.max(1));
+        let exp_bf16_half = n_ff * n_embd * 2;
+        let mut tmp_g = dev_alloc((chunk * exp_bf16_half).max(16))?;
+        let mut tmp_u = dev_alloc((chunk * exp_bf16_half).max(16))?;
+        let mut host_g = vec![0u8; chunk * exp_bf16_half];
+        let mut host_u = vec![0u8; chunk * exp_bf16_half];
+        let mut e0 = 0usize;
+        while e0 < n_exp {
+            let cnt = (n_exp - e0).min(chunk);
+            for i in 0..cnt {
+                let ei = e0 + i;
+                let base = ei * 2 * exp_bf16_half;
+                host_g[i * exp_bf16_half..(i + 1) * exp_bf16_half].copy_from_slice(&b_gu[base..base + exp_bf16_half]);
+                host_u[i * exp_bf16_half..(i + 1) * exp_bf16_half].copy_from_slice(&b_gu[base + exp_bf16_half..base + 2 * exp_bf16_half]);
+            }
+            dev_copy_from(&mut tmp_g, &host_g[..cnt * exp_bf16_half], None)?;
+            dev_copy_from(&mut tmp_u, &host_u[..cnt * exp_bf16_half], None)?;
+            unsafe {
+                let dg = (dst_g.ptr as *mut u8).add(e0 * exp_q4_gu_bytes);
+                let du = (dst_u.ptr as *mut u8).add(e0 * exp_q4_gu_bytes);
+                let rc1 = crate::ops::rad_bf16_to_q4_0(std::ptr::null_mut(), tmp_g.ptr as *const u16, dg, cnt * n_ff, nblk_in as i32);
+                let rc2 = crate::ops::rad_bf16_to_q4_0(std::ptr::null_mut(), tmp_u.ptr as *const u16, du, cnt * n_ff, nblk_in as i32);
+                if rc1 != 0 || rc2 != 0 {
+                    anyhow::bail!("rad_bf16_to_q4_0 gu failed rc={rc1}/{rc2}");
+                }
+                rad_hip::hipStreamSynchronize(std::ptr::null_mut());
+            }
+            e0 += cnt;
+        }
+
+        let exp_bf16_dn = n_embd * n_ff * 2;
+        let mut tmp_d = dev_alloc((chunk * exp_bf16_dn).max(16))?;
+        let mut e0 = 0usize;
+        while e0 < n_exp {
+            let cnt = (n_exp - e0).min(chunk);
+            let off = e0 * exp_bf16_dn;
+            dev_copy_from(&mut tmp_d, &b_dn[off..off + cnt * exp_bf16_dn], None)?;
+            unsafe {
+                let dd = (dst_d.ptr as *mut u8).add(e0 * exp_q4_dn_bytes);
+                let rc = crate::ops::rad_bf16_to_q4_0(std::ptr::null_mut(), tmp_d.ptr as *const u16, dd, cnt * n_embd, nblk_ff as i32);
+                if rc != 0 {
+                    anyhow::bail!("rad_bf16_to_q4_0 dn failed rc={rc}");
+                }
+                rad_hip::hipStreamSynchronize(std::ptr::null_mut());
+            }
+            e0 += cnt;
+        }
+        Ok((dst_g, dst_u, dst_d, n_exp, n_ff, n_embd))
     }
 }
 

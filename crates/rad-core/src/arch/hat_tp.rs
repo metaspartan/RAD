@@ -984,6 +984,7 @@ impl StandardLlm {
 impl Drop for StandardLlm {
     fn drop(&mut self) {
         self.decode_graph = None;
+        self.tree_state = None;
         unsafe {
             if !self.stream.is_null() {
                 let _ = rad_hip::hipStreamSynchronize(self.stream);

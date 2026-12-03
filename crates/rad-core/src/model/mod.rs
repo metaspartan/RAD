@@ -781,6 +781,52 @@ impl InklingEngine {
         })
     }
 
+    pub fn sample_batch_gpu(
+        &self,
+        tok_idx: usize,
+        temp: f32,
+        top_k: i32,
+        top_p: f32,
+        min_p: f32,
+        seed: u64,
+    ) -> Result<i32> {
+        let vocab = self.cfg.vocab_unpadded as i32;
+        let stride = self.cfg.vocab_padded;
+        let logits_ptr = if self.last_logits_in_sc && tok_idx == 0 {
+            self.sc.logits.ptr as *const f32
+        } else {
+            unsafe { (self.bsc.logits.ptr as *const f32).add(tok_idx * stride) }
+        };
+        let out_ptr = self.bsc.topk_ids.ptr as *mut i32;
+        unsafe {
+            crate::arch::ops_ext::rad_llm_sample_topk_topp(
+                self.stream,
+                logits_ptr,
+                out_ptr,
+                vocab,
+                1,
+                temp,
+                top_k,
+                top_p,
+                min_p,
+                seed,
+            );
+            let mut tok = 0i32;
+            let rc = rad_hip::hipMemcpyAsync(
+                &mut tok as *mut i32 as *mut core::ffi::c_void,
+                out_ptr as *const core::ffi::c_void,
+                4,
+                rad_hip::HIP_MEMCPY_DEVICE_TO_HOST,
+                self.stream,
+            );
+            if rc != rad_hip::HIP_SUCCESS {
+                return Err(he(rc));
+            }
+            rad_hip::hipStreamSynchronize(self.stream);
+            Ok(tok)
+        }
+    }
+
     pub fn read_batch_logits(&self, tok_idx: usize) -> Result<Vec<f32>> {
         if self.last_logits_in_sc && tok_idx == 0 {
             return self.read_logits();

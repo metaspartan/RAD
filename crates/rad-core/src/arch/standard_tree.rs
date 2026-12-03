@@ -28,6 +28,8 @@ pub struct StdTreeState {
     pub tree_ssm: Option<DevBuf>,
     pub gdn_saved: Vec<GdnTreeLayerSaved>,
     pub last_pos0: usize,
+    pub verify_graph: Option<(usize, rad_hip::CapturedGraph)>,
+    pub verify_graph_failed_b: usize,
 }
 
 impl StandardLlm {
@@ -253,6 +255,8 @@ impl StandardLlm {
             tree_ssm,
             gdn_saved,
             last_pos0: 0,
+            verify_graph: None,
+            verify_graph_failed_b: 0,
         });
         Ok(())
     }
@@ -386,6 +390,18 @@ impl StandardLlm {
         tree_anc: &[u64],
         target_layer_ids: &[usize],
     ) -> Result<Vec<i32>> {
+        self.verify_ubtree_ext(tree_tokens, tree_parents, tree_depths, tree_anc, target_layer_ids, None)
+    }
+
+    fn verify_ubtree_ext(
+        &mut self,
+        tree_tokens: &[i32],
+        tree_parents: &[i32],
+        tree_depths: &[i32],
+        tree_anc: &[u64],
+        target_layer_ids: &[usize],
+        sample_cfg: Option<(f32, i32, f32, f32, u64)>,
+    ) -> Result<Vec<i32>> {
         let b = tree_tokens.len();
         if b == 0 || b > 64 || b > self.max_batch {
             anyhow::bail!("invalid tree size {b}");
@@ -397,7 +413,6 @@ impl StandardLlm {
         let pos0 = self.pos;
         let s = self.stream;
         let n_embd = self.cfg.n_embd;
-        let n_embd_i = n_embd as i32;
         let n_cap = target_layer_ids.len();
         let pos_ids: Vec<i32> = tree_depths.iter().map(|&d| (pos0 as i32) + d).collect();
         let kv_pos: Vec<i32> = (0..b).map(|i| (pos0 + i) as i32).collect();
@@ -421,6 +436,108 @@ impl StandardLlm {
             dev_copy_from(&mut st.d_parent, parb, Some(s))?;
             dev_copy_from(&mut st.d_anc, ancb, Some(s))?;
         }
+        let all_moe_gpu = self.layers.iter().all(|l| !matches!(l.ffn, StdFfn::Moe(_)));
+        let can_graph = !cfg!(target_os = "macos")
+            && target_layer_ids.is_empty()
+            && b <= 7
+            && self.kv_tq_bits == 0
+            && all_moe_gpu
+            && std::env::var("RAD_STD_NO_GRAPH").map(|v| v != "1").unwrap_or(true);
+        let mut ran_graph = false;
+        if can_graph {
+            let have_graph = self
+                .tree_state
+                .as_ref()
+                .and_then(|st| st.verify_graph.as_ref().map(|(gb, _)| *gb == b))
+                .unwrap_or(false);
+            let failed_b = self.tree_state.as_ref().map(|st| st.verify_graph_failed_b).unwrap_or(0);
+            if !have_graph && failed_b != b {
+                unsafe { rad_hip::hipStreamSynchronize(s) };
+                let mut cap_ok = false;
+                let cap = unsafe {
+                    rad_hip::CapturedGraph::capture(|gs| {
+                        cap_ok = self.enqueue_verify_body(gs, b, pos0, &[], true).is_ok();
+                    })
+                };
+                let st = self.tree_state.as_mut().unwrap();
+                if cap_ok {
+                    if let Ok(g) = cap {
+                        st.verify_graph = Some((b, g));
+                    } else {
+                        st.verify_graph_failed_b = b;
+                    }
+                } else {
+                    st.verify_graph_failed_b = b;
+                }
+            }
+            if let Some((gb, ref g)) = self.tree_state.as_ref().unwrap().verify_graph {
+                if gb == b {
+                    g.launch_on(s).map_err(rad_hip::HipFail)?;
+                    ran_graph = true;
+                }
+            }
+        }
+        if !ran_graph {
+            self.enqueue_verify_body(s, b, pos0, target_layer_ids, false)?;
+        }
+        let vocab = self.cfg.vocab_size;
+        let st = self.tree_state.as_ref().unwrap();
+        let logits_ptr = st.d_tree_logits.ptr as *mut f32;
+        unsafe {
+            if let Some((temp, top_k, top_p, min_p, seed)) = sample_cfg {
+                if temp > 1e-5 {
+                    ops_ext::rad_llm_sample_topk_topp(
+                        s,
+                        logits_ptr as *const f32,
+                        st.d_out_toks.ptr as *mut i32,
+                        vocab as i32,
+                        b as i32,
+                        temp,
+                        top_k,
+                        top_p,
+                        min_p,
+                        seed,
+                    );
+                } else {
+                    ops::rad_softcap_argmax_batch(
+                        s,
+                        logits_ptr,
+                        self.cfg.final_logit_softcap,
+                        vocab as i32,
+                        vocab as i32,
+                        st.d_out_toks.ptr as *mut i32,
+                        b as i32,
+                    );
+                }
+            } else {
+                ops::rad_softcap_argmax_batch(
+                    s,
+                    logits_ptr,
+                    self.cfg.final_logit_softcap,
+                    vocab as i32,
+                    vocab as i32,
+                    st.d_out_toks.ptr as *mut i32,
+                    b as i32,
+                );
+            }
+            rad_hip::hipStreamSynchronize(s);
+        }
+        let mut preds = vec![0i32; b];
+        let raw_p = unsafe { std::slice::from_raw_parts_mut(preds.as_mut_ptr() as *mut u8, b * 4) };
+        dev_copy_to_host(&st.d_out_toks, raw_p)?;
+        Ok(preds)
+    }
+
+    fn enqueue_verify_body(
+        &self,
+        s: rad_hip::HipStream,
+        b: usize,
+        pos0: usize,
+        target_layer_ids: &[usize],
+        use_dpos: bool,
+    ) -> Result<()> {
+        let n_embd = self.cfg.n_embd;
+        let n_embd_i = n_embd as i32;
         let d_parent_ptr = self.tree_state.as_ref().unwrap().d_parent.ptr as *const i32;
         let d_anc_ptr = self.tree_state.as_ref().unwrap().d_anc.ptr as *const u64;
         let d_cap_ptr = self.tree_state.as_ref().unwrap().d_cap_feats.as_ref().unwrap().ptr as *mut f32;
@@ -505,31 +622,47 @@ impl StandardLlm {
 
             match &layer.attn {
                 StdAttn::Gdn(gdn) => {
-                    gdn.wqkv.matmul_prequant(s, self.xq_buf.ptr, self.norm_buf.ptr as *const f32, self.bcx_buf.ptr as *mut f32, b)?;
+                    let gs_ptrs = self.tree_state.as_ref().and_then(|st| {
+                        st.gdn_saved.iter().find(|x| x.layer_idx == li).map(|gs| {
+                            (
+                                gs.qkv_raw.ptr as *mut f32,
+                                gs.qkv_conv.ptr as *mut f32,
+                                gs.alpha.ptr as *mut f32,
+                                gs.beta.ptr as *mut f32,
+                            )
+                        })
+                    });
+                    let (qkv_raw_ptr, qkv_conv_ptr, alpha_ptr, beta_ptr) = gs_ptrs.unwrap_or((
+                        self.bcx_buf.ptr as *mut f32,
+                        self.gdn_qkv_conv_buf.ptr as *mut f32,
+                        self.gdn_alpha_buf.ptr as *mut f32,
+                        self.gdn_beta_buf.ptr as *mut f32,
+                    ));
+                    gdn.wqkv.matmul_prequant(s, self.xq_buf.ptr, self.norm_buf.ptr as *const f32, qkv_raw_ptr, b)?;
                     gdn.wgate.matmul_prequant(s, self.xq_buf.ptr, self.norm_buf.ptr as *const f32, self.gdn_z_buf.ptr as *mut f32, b)?;
-                    gdn.walpha.matmul(s, self.norm_buf.ptr as *const f32, self.xq_buf.ptr, self.gdn_alpha_buf.ptr as *mut f32, b)?;
-                    gdn.wbeta.matmul(s, self.norm_buf.ptr as *const f32, self.xq_buf.ptr, self.gdn_beta_buf.ptr as *mut f32, b)?;
+                    gdn.walpha.matmul(s, self.norm_buf.ptr as *const f32, self.xq_buf.ptr, alpha_ptr, b)?;
+                    gdn.wbeta.matmul(s, self.norm_buf.ptr as *const f32, self.xq_buf.ptr, beta_ptr, b)?;
                     let conv_dim = (gdn.n_k_heads * gdn.head_dim * 2 + gdn.n_v_heads * gdn.head_dim) as i32;
                     let c_st = self.conv_states[li].as_ref().ok_or_else(|| anyhow::anyhow!("missing gdn conv state"))?.ptr as *const f32;
                     let s_st = self.gdn_ssm_states[li].as_ref().ok_or_else(|| anyhow::anyhow!("missing gdn ssm state"))?.ptr as *const f32;
                     unsafe {
                         ops_ext::rad_llm_gdn_conv_silu_tree(
                             s,
-                            self.bcx_buf.ptr as *const f32,
+                            qkv_raw_ptr as *const f32,
                             gdn.conv_w.ptr as *const f32,
                             c_st,
                             d_parent_ptr,
-                            self.gdn_qkv_conv_buf.ptr as *mut f32,
+                            qkv_conv_ptr,
                             conv_dim,
                             gdn.d_conv as i32,
                             b as i32,
                         );
                         ops_ext::rad_llm_gdn_recur_tree(
                             s,
-                            self.gdn_qkv_conv_buf.ptr as *const f32,
+                            qkv_conv_ptr as *const f32,
                             self.gdn_z_buf.ptr as *const f32,
-                            self.gdn_alpha_buf.ptr as *const f32,
-                            self.gdn_beta_buf.ptr as *const f32,
+                            alpha_ptr as *const f32,
+                            beta_ptr as *const f32,
                             gdn.ssm_a.ptr as *const f32,
                             gdn.ssm_dt.ptr as *const f32,
                             gdn.ssm_norm.ptr as *const f32,
@@ -543,18 +676,6 @@ impl StandardLlm {
                             b as i32,
                             self.cfg.rms_eps,
                         );
-                    }
-                    if let Some(ref st) = self.tree_state {
-                        if let Some(gs) = st.gdn_saved.iter().find(|x| x.layer_idx == li) {
-                            let cbytes = b * (conv_dim as usize) * 4;
-                            let hbytes = b * gdn.n_v_heads * 4;
-                            unsafe {
-                                rad_hip::hipMemcpyAsync(gs.qkv_raw.ptr, self.bcx_buf.ptr, cbytes, rad_hip::HIP_MEMCPY_DEVICE_TO_DEVICE, s);
-                                rad_hip::hipMemcpyAsync(gs.qkv_conv.ptr, self.gdn_qkv_conv_buf.ptr, cbytes, rad_hip::HIP_MEMCPY_DEVICE_TO_DEVICE, s);
-                                rad_hip::hipMemcpyAsync(gs.alpha.ptr, self.gdn_alpha_buf.ptr, hbytes, rad_hip::HIP_MEMCPY_DEVICE_TO_DEVICE, s);
-                                rad_hip::hipMemcpyAsync(gs.beta.ptr, self.gdn_beta_buf.ptr, hbytes, rad_hip::HIP_MEMCPY_DEVICE_TO_DEVICE, s);
-                            }
-                        }
                     }
                     gdn.wo.matmul(s, self.attn_out.ptr as *const f32, self.xq_buf.ptr, self.proj_out.ptr as *mut f32, b)?;
                 }
@@ -638,6 +759,23 @@ impl StandardLlm {
                                 self.cfg.attn_logit_softcap,
                                 self.kv_tq_bits,
                                 1,
+                            );
+                        } else if use_dpos {
+                            ops_ext::rad_llm_gqa_tree_dpos(
+                                s,
+                                self.q_buf.ptr as *const f32,
+                                self.kv[kv_idx].k.ptr as *const u16,
+                                self.kv[kv_idx].v.ptr as *const u16,
+                                d_anc_ptr,
+                                self.attn_out.ptr as *mut f32,
+                                self.d_kv_pos.ptr as *const i32,
+                                b as i32,
+                                self.cfg.n_head as i32,
+                                self.cfg.n_head_kv as i32,
+                                self.cfg.head_dim as i32,
+                                self.max_ctx as i32,
+                                layer_swa,
+                                self.cfg.attn_logit_softcap,
                             );
                         } else {
                             ops_ext::rad_llm_gqa_tree(
@@ -778,7 +916,7 @@ impl StandardLlm {
                             self.act_buf.ptr as *mut f32, self.xq_buf.ptr, self.proj_out.ptr as *mut f32, b, act_i,
                         )?;
                         if let Some(ref sg) = moe.shared_gate {
-                            crate::arch::q4hc::apply_shared_expert_gate_dev(s, &self.norm_buf, sg, &mut self.proj_out, n_embd, b)?;
+                            crate::arch::q4hc::apply_shared_expert_gate_dev(s, &self.norm_buf, sg, &self.proj_out, n_embd, b)?;
                         }
                         unsafe { ops_ext::rad_llm_res_add_batch(s, self.proj_out.ptr as *mut f32, self.moe_accum.ptr as *const f32, n_embd_i, b as i32); }
                     }
@@ -845,23 +983,7 @@ impl StandardLlm {
                 ops::rad_gemm_q8_0_sudot4(s, self.tok_embd.ptr as *const u8, self.xq_buf.ptr, logits_ptr, vocab as i32, n_embd_i, b as i32);
             }
         }
-        let st = self.tree_state.as_ref().unwrap();
-        unsafe {
-            ops::rad_softcap_argmax_batch(
-                s,
-                logits_ptr,
-                self.cfg.final_logit_softcap,
-                vocab as i32,
-                vocab as i32,
-                st.d_out_toks.ptr as *mut i32,
-                b as i32,
-            );
-            rad_hip::hipStreamSynchronize(s);
-        }
-        let mut preds = vec![0i32; b];
-        let raw_p = unsafe { std::slice::from_raw_parts_mut(preds.as_mut_ptr() as *mut u8, b * 4) };
-        dev_copy_to_host(&st.d_out_toks, raw_p)?;
-        Ok(preds)
+        Ok(())
     }
 
     pub fn gather_tree_cap_feats_to_dev(
@@ -1234,6 +1356,106 @@ impl StandardLlm {
         Ok((first_tok, d_hiddens))
     }
 
+    pub fn lm_head_sample_into_dev(
+        &mut self,
+        q4_head: Option<&crate::weights::GpuLinear>,
+        hidden_f32: *const f32,
+        prequant_xq: Option<*const std::ffi::c_void>,
+        d_tok_out: *mut i32,
+        sample_cfg: Option<(f32, i32, f32, f32, u64)>,
+    ) -> Result<()> {
+        self.ensure_tree_state(16)?;
+        let s = self.stream;
+        let vocab = self.cfg.vocab_size;
+        let logits_ptr = self.tree_state.as_ref().unwrap().d_tree_logits.ptr as *mut f32;
+        if let Some(q4h) = q4_head {
+            if let Some(xq) = prequant_xq {
+                q4h.matmul_prequant(s, xq, hidden_f32, logits_ptr, 1)?;
+            } else {
+                q4h.matmul(s, hidden_f32, self.xq_buf.ptr, logits_ptr, 1)?;
+            }
+        } else if let Some(ref head) = self.lm_head {
+            if let Some(xq) = prequant_xq {
+                if matches!(head.fmt, LinearFormat::Q4_0 | LinearFormat::Q8_0) {
+                    head.matmul_prequant(s, xq, hidden_f32, logits_ptr, 1)?;
+                } else {
+                    head.matmul(s, hidden_f32, self.xq_buf.ptr, logits_ptr, 1)?;
+                }
+            } else {
+                head.matmul(s, hidden_f32, self.xq_buf.ptr, logits_ptr, 1)?;
+            }
+        } else {
+            let n_embd = self.cfg.n_embd as i32;
+            match self.tok_embd_fmt {
+                8 => unsafe {
+                    let xq_p = match prequant_xq {
+                        Some(p) => p,
+                        None => {
+                            ops::rad_quantize_q8_1(s, hidden_f32, self.xq_buf.ptr, n_embd, 1);
+                            self.xq_buf.ptr as *const std::ffi::c_void
+                        }
+                    };
+                    ops::rad_gemm_q8_0_sudot4(s, self.tok_embd.ptr as *const u8, xq_p, logits_ptr, vocab as i32, n_embd, 1);
+                },
+                2 => unsafe {
+                    let xq_p = match prequant_xq {
+                        Some(p) => p,
+                        None => {
+                            ops::rad_quantize_q8_1(s, hidden_f32, self.xq_buf.ptr, n_embd, 1);
+                            self.xq_buf.ptr as *const std::ffi::c_void
+                        }
+                    };
+                    ops::rad_gemm_q4_0_sudot4(s, self.tok_embd.ptr as *const u8, xq_p, logits_ptr, vocab as i32, n_embd, 1);
+                },
+                30 => unsafe {
+                    ops::rad_gemm_bf16(s, self.tok_embd.ptr as *const u16, hidden_f32, logits_ptr, vocab as i32, n_embd, 1);
+                },
+                _ => unsafe {
+                    ops::rad_gemm_f32(s, self.tok_embd.ptr as *const f32, hidden_f32, logits_ptr, vocab as i32, n_embd, 1);
+                },
+            }
+        }
+        unsafe {
+            if let Some((temp, top_k, top_p, min_p, seed)) = sample_cfg {
+                if temp > 1e-5 {
+                    ops_ext::rad_llm_sample_topk_topp(
+                        s,
+                        logits_ptr as *const f32,
+                        d_tok_out,
+                        vocab as i32,
+                        1,
+                        temp,
+                        top_k,
+                        top_p,
+                        min_p,
+                        seed,
+                    );
+                } else {
+                    ops::rad_softcap_argmax_batch(
+                        s,
+                        logits_ptr,
+                        self.cfg.final_logit_softcap,
+                        vocab as i32,
+                        vocab as i32,
+                        d_tok_out,
+                        1,
+                    );
+                }
+            } else {
+                ops::rad_softcap_argmax_batch(
+                    s,
+                    logits_ptr,
+                    self.cfg.final_logit_softcap,
+                    vocab as i32,
+                    vocab as i32,
+                    d_tok_out,
+                    1,
+                );
+            }
+        }
+        Ok(())
+    }
+
     pub fn verify_mtp_chain(
         &mut self,
         chain_tokens: &[i32],
@@ -1246,33 +1468,6 @@ impl StandardLlm {
         let parents: Vec<i32> = (0..b).map(|i| i as i32 - 1).collect();
         let depths: Vec<i32> = (0..b).map(|i| i as i32).collect();
         let anc: Vec<u64> = (0..b).map(|i| (1u64 << (i + 1)) - 1).collect();
-        let greedy_preds = self.verify_ubtree(chain_tokens, &parents, &depths, &anc, &[])?;
-        let Some((temp, top_k, top_p, min_p, seed)) = sample_cfg else {
-            return Ok(greedy_preds);
-        };
-        if temp <= 1e-5 {
-            return Ok(greedy_preds);
-        }
-        let s = self.stream;
-        let st = self.tree_state.as_ref().unwrap();
-        unsafe {
-            ops_ext::rad_llm_sample_topk_topp(
-                s,
-                st.d_tree_logits.ptr as *const f32,
-                st.d_out_toks.ptr as *mut i32,
-                self.cfg.vocab_size as i32,
-                b as i32,
-                temp,
-                top_k,
-                top_p,
-                min_p,
-                seed,
-            );
-            rad_hip::hipStreamSynchronize(s);
-        }
-        let mut sampled = vec![0i32; b];
-        let raw = unsafe { std::slice::from_raw_parts_mut(sampled.as_mut_ptr() as *mut u8, b * 4) };
-        dev_copy_to_host(&st.d_out_toks, raw)?;
-        Ok(sampled)
+        self.verify_ubtree_ext(chain_tokens, &parents, &depths, &anc, &[], sample_cfg)
     }
 }

@@ -16,9 +16,11 @@ __global__ void rad_llm_gqa_tree_k(
     const __half* __restrict__ vc,
     const uint64_t* __restrict__ d_tree_anc,
     float* __restrict__ out,
-    int pos0, int b_cnt, int n_head, int n_head_kv, int dh,
+    const int* __restrict__ d_pos0,
+    int pos0_imm, int b_cnt, int n_head, int n_head_kv, int dh,
     int swa_window, float softcap
 ) {
+    int pos0 = (d_pos0 != nullptr) ? d_pos0[0] : pos0_imm;
     int kh = blockIdx.x;
     int gqa = n_head / n_head_kv;
     int total_q = gqa * b_cnt;
@@ -537,17 +539,44 @@ int rad_llm_gqa_tree(
     if (dh <= 64) {
         rad_llm_gqa_tree_k<2><<<dim3(n_head_kv, ny), dim3(256), 0, s>>>(
             q, (const __half*)kc, (const __half*)vc, d_tree_anc, out,
-            pos0, b, n_head, n_head_kv, dh, swa_window, softcap
+            nullptr, pos0, b, n_head, n_head_kv, dh, swa_window, softcap
         );
     } else if (dh <= 128) {
         rad_llm_gqa_tree_k<4><<<dim3(n_head_kv, ny), dim3(256), 0, s>>>(
             q, (const __half*)kc, (const __half*)vc, d_tree_anc, out,
-            pos0, b, n_head, n_head_kv, dh, swa_window, softcap
+            nullptr, pos0, b, n_head, n_head_kv, dh, swa_window, softcap
         );
     } else {
         rad_llm_gqa_tree_k<8><<<dim3(n_head_kv, ny), dim3(256), 0, s>>>(
             q, (const __half*)kc, (const __half*)vc, d_tree_anc, out,
-            pos0, b, n_head, n_head_kv, dh, swa_window, softcap
+            nullptr, pos0, b, n_head, n_head_kv, dh, swa_window, softcap
+        );
+    }
+    return 0;
+}
+
+int rad_llm_gqa_tree_dpos(
+    hipStream_t s, const float* q, const uint16_t* kc, const uint16_t* vc,
+    const uint64_t* d_tree_anc, float* out, const int* d_pos0, int b,
+    int n_head, int n_head_kv, int dh, int max_ctx, int swa_window, float softcap
+) {
+    (void)max_ctx;
+    int gqa = n_head / n_head_kv;
+    int ny = (gqa * b + 7) / 8;
+    if (dh <= 64) {
+        rad_llm_gqa_tree_k<2><<<dim3(n_head_kv, ny), dim3(256), 0, s>>>(
+            q, (const __half*)kc, (const __half*)vc, d_tree_anc, out,
+            d_pos0, 0, b, n_head, n_head_kv, dh, swa_window, softcap
+        );
+    } else if (dh <= 128) {
+        rad_llm_gqa_tree_k<4><<<dim3(n_head_kv, ny), dim3(256), 0, s>>>(
+            q, (const __half*)kc, (const __half*)vc, d_tree_anc, out,
+            d_pos0, 0, b, n_head, n_head_kv, dh, swa_window, softcap
+        );
+    } else {
+        rad_llm_gqa_tree_k<8><<<dim3(n_head_kv, ny), dim3(256), 0, s>>>(
+            q, (const __half*)kc, (const __half*)vc, d_tree_anc, out,
+            d_pos0, 0, b, n_head, n_head_kv, dh, swa_window, softcap
         );
     }
     return 0;

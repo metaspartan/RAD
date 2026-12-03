@@ -69,6 +69,10 @@ pub struct ShardedSafetensors {
 
 impl ShardedSafetensors {
     pub fn open(path: &Path) -> Result<Self> {
+        Self::open_filtered(path, None)
+    }
+
+    pub fn open_filtered(path: &Path, key_substr: Option<&str>) -> Result<Self> {
         if path.is_file() {
             let sf = SafetensorsFile::open(path)?;
             let mut index = HashMap::with_capacity(sf.tensors.len());
@@ -89,13 +93,17 @@ impl ShardedSafetensors {
                 let val: serde_json::Value = serde_json::from_str(&raw)?;
                 if let Some(wm) = val.get("weight_map").and_then(|v| v.as_object()) {
                     let mut uniq: Vec<String> = wm
-                        .values()
-                        .filter_map(|v| v.as_str().map(|s| s.to_string()))
+                        .iter()
+                        .filter(|(k, _)| key_substr.map(|sub| k.contains(sub)).unwrap_or(true))
+                        .filter_map(|(_, v)| v.as_str().map(|s| s.to_string()))
                         .collect();
                     uniq.sort();
                     uniq.dedup();
                     for u in uniq {
-                        shard_paths.push(path.join(u));
+                        let cand = path.join(&u);
+                        if cand.is_file() || key_substr.is_none() {
+                            shard_paths.push(cand);
+                        }
                     }
                 }
                 break;

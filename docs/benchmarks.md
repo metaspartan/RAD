@@ -268,19 +268,24 @@ Native UBTree parallel unigram proposer + CP-factorized residual bigram selector
 | **Single-User Math** | `13.2 tok/s` | `43.7 tok/s` (`3.31x`, `emit=5.19`) | `45.1 tok/s` (`3.44x`, `emit=5.72`) | **`45.9 tok/s`** (`16.41ms` draft, `113.8ms` verify) | **`3.49x`** (`emit=6.15`) |
 | **Single-User Prose** | `13.2 tok/s` | **`31.6 tok/s`** (`16.8ms` draft, `99.1ms` verify) | `30.1 tok/s` (`2.30x`, `emit=3.83`) | `30.7 tok/s` (`2.33x`, `emit=4.13`) | **`2.39x`** (`emit=3.74-4.13`) |
 
-### Qwen3.8-27B Native GPU MTP (`--mtp model_mtp.safetensors`) + Fused GPU Sampler + Suffix Hybrid & Qwen3.6-35B-A3B (NVIDIA DGX Spark `sm_121`)
+### Qwen3.8-27B & Qwen3.6-35B-A3B Native GPU Dense + MoE MTP (`--mtp`) + Expert-Grouped MoE + CUDA Graph Verify (NVIDIA DGX Spark `sm_121`)
 
-Native 1-layer GPU Multi-Token Prediction (`QwenMtpDrafter`) loading the official 15-tensor `model_mtp.safetensors` quantized to `Q4_0_SOA` on load (~240 MB) with fused `rad_llm_mtp_pre_fc` dual-RMSNorm concat, GPU-built `Q4_0_SOA` draft LM head (`2.06x` faster drafting), fused 1-kernel GPU Top-K/Top-P/Min-P sampler (`rad_llm_sample_topk_topp`, zero 1 MB D2H logit copies), and O(1) `SuffixIndex` prompt-copy hybrid:
+Native 1-layer GPU Multi-Token Prediction (`QwenMtpDrafter`) supporting both dense (`model_mtp.safetensors`, ~240 MB `Q4_0_SOA`) and 256x8 MoE + gated shared-expert (`open_filtered` loading only `mtp.*` shards in 2 ms with on-GPU BF16->`Q4_0_SOA` expert stacking) MTP checkpoints, accelerated by **CUDA/HIP Graph verification (`rad_llm_gqa_tree_dpos`)**, **2-row/warp zero-shared-memory small-batch DP4A Q4_0/Q8_0 (`b=2..8`)**, **zero-sync GPU-chained MTP drafting**, **cooperative shared-memory Expert-Grouped Batched MoE (`b >= 8`)**, **16-lane half-warp MoE down for `n_ff <= 512`**, **zero-copy GDN verify**, **GPU-built `Q4_0_SOA` draft LM head**, **fused 1-kernel GPU Top-K/Top-P/Min-P sampler**, and **O(1) `SuffixIndex` prompt-copy hybrid**:
 
 | Model / Workload (`ctx=4096`, Single DGX Spark) | AR Baseline | Native MTP (`K=4`) | Native MTP (`K=6`) | Speedup & Details |
 | --- | ---: | ---: | ---: | --- |
-| **Qwen3.8-27B Greedy Parity (AR vs MTP)** | Reference | **`64/64` exact** | **`64/64` exact** | 100% bit-exact greedy parity (`15.7s` cold load) |
-| **Qwen3.8-27B Code** | `13.3 tok/s` | **`33.2 tok/s`** (`14.4ms` draft, `92.2ms` ver) | `32.6 tok/s` (`23.1ms` draft, `93.7ms` ver) | **`2.50x`** (`emit=3.66-3.93`, zero third-party drafter) |
-| **Qwen3.8-27B Code Sampled (`T=1.0, k=20, p=0.95`)** | `13.3 tok/s` | **`30.8 tok/s`** (`17.0ms` draft, `92.4ms` ver) | `24.4 tok/s` | **`2.32x`** (`emit=3.48`, fused GPU sampler) |
-| **Qwen3.8-27B Math** | `13.3 tok/s` | **`27.3 tok/s`** (`emit=3.04`) | `26.3 tok/s` (`emit=3.16`) | **`2.06x`** |
-| **Qwen3.8-27B Prose** | `13.3 tok/s` | **`21.3 tok/s`** (`emit=2.37`) | `19.5 tok/s` (`emit=2.37`) | **`1.60x`** |
+| **Qwen3.8-27B Greedy Parity (AR vs MTP)** | Reference | **`64/64` exact** | **`64/64` exact** | 100% bit-exact greedy parity (`15.8s` cold load) |
+| **Qwen3.8-27B Code** | `13.2 tok/s` | `38.6 tok/s` (`2.93x`, `81.2ms` ver) | **`39.7 tok/s`** (`23.7ms` draft, `82.3ms` ver) | **`3.00x`** (`emit=4.34`, verify `-13.7ms` vs eager) |
+| **Qwen3.8-27B Code Sampled (`T=1.0, k=20, p=0.95`)** | `13.2 tok/s` | `29.2 tok/s` (`79.5ms` ver) | **`30.8 tok/s`** (`82.4ms` ver) | **`2.33x`** (`emit=3.45`, fused GPU sampler) |
+| **Qwen3.8-27B Math** | `13.2 tok/s` | **`30.8 tok/s`** (`80.2ms` ver) | `29.9 tok/s` (`82.8ms` ver) | **`2.33x`** |
+| **Qwen3.8-27B Prose** | `13.2 tok/s` | **`26.7 tok/s`** (`79.0ms` ver) | `24.6 tok/s` (`81.8ms` ver) | **`2.02x`** |
 | **Qwen3.8-27B Code Rewrite (Suffix + MTP Hybrid)** | `13.3 tok/s` | `115.0 tok/s` (`8.66x`, `emit=12.2`) | **`121.0 tok/s`** (`emit=13.15`, `6.7ms` draft) | **`9.12x`** over AR with 100% lossless target verify |
-| **Qwen3.6-35B-A3B (`UD-Q4_K_M`, 256x8 Stacked MoE)** | **`82.5 tok/s`** | - | - | **`45.7 ms`** short TTFT, **`465.8 tok/s`** `pp2048` (No-Spec AR) |
+| **Qwen3.6-35B-A3B Prefill (`pp512` / `pp2048`)** | `470.7 tok/s` *(prev `pp2048`)* | **`1,007.8`** / **`1,124.3 tok/s`** | - | **`2.39x`** faster prefill via `sm_x` Expert-Grouped MoE (`42.6 ms` TTFT) |
+| **Qwen3.6-35B-A3B Greedy Parity (AR vs MoE MTP)** | Reference | **`64/64` exact** | **`64/64` exact** | 100% bit-exact greedy parity (`82.6 tok/s` No-Spec AR) |
+| **Qwen3.6-35B-A3B Code (MoE MTP)** | `82.6 tok/s` | **`154.4 tok/s`** (`5.37ms` draft, `20.5ms` ver) | `125.0 tok/s` (`emit=4.47`) | **`1.87x`** (`emit=4.24` / `84.8%` acceptance at `K=4`) |
+| **Qwen3.6-35B-A3B Code Sampled (`T=1.0, k=20, p=0.95`)** | `82.5 tok/s` | **`142.6 tok/s`** (`6.90ms` draft, `20.3ms` ver) | - | **`1.73x`** (`emit=4.10`, fused GPU sampler) |
+| **Qwen3.6-35B-A3B Math / Prose (MoE MTP)** | `82.6 tok/s` | **`127.2`** / **`104.6 tok/s`** (`18.5ms` ver) | `105.4` / `83.4 tok/s` | **`1.54x`** Math / **`1.27x`** Prose |
+| **Qwen3.6-35B-A3B Code Rewrite (Suffix + MoE MTP)** | `82.6 tok/s` | **`126.1 tok/s`** (`3.34ms` draft) | `107.3 tok/s` | **`1.53x`** |
 
 ### TurboQuant KV Cache Compression (`--kv-cache f16|tq4|tq3`, CUDA / ROCm / Metal)
 

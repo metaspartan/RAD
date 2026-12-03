@@ -9,12 +9,12 @@ use crate::arch::q4hc::{self, HcState};
 use crate::ops;
 use crate::weights::{dev_alloc, dev_copy_from, dev_copy_to_host, GpuLinear, LinearFormat, WeightSource};
 
-pub(super) struct DenseMlp {
-    pub(super) w_gate: GpuLinear,
-    pub(super) w_up: GpuLinear,
-    pub(super) w_down: GpuLinear,
-    pub(super) rot_in: bool,
-    pub(super) rot_down: bool,
+pub struct DenseMlp {
+    pub w_gate: GpuLinear,
+    pub w_up: GpuLinear,
+    pub w_down: GpuLinear,
+    pub rot_in: bool,
+    pub rot_down: bool,
 }
 
 pub(super) struct MoeFfn {

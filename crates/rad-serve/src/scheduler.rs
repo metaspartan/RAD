@@ -358,7 +358,20 @@ pub(crate) fn run_scheduler(
                                 first_tok = vocab_grammar.select_best_token(&logits, g);
                             }
                         } else if !sampling.is_greedy() {
-                            if let Ok(logits) = engine.read_batch_logits(0) {
+                            if (sampling.repetition_penalty - 1.0).abs() < 1e-4 {
+                                let sd = sampling.seed;
+                                sampling.seed = sd.wrapping_add(1);
+                                if let Ok(st) = engine.sample_batch_gpu(
+                                    0,
+                                    sampling.temperature,
+                                    sampling.top_k as i32,
+                                    sampling.top_p,
+                                    sampling.min_p,
+                                    sd,
+                                ) {
+                                    first_tok = st;
+                                }
+                            } else if let Ok(logits) = engine.read_batch_logits(0) {
                                 first_tok = grammar::sample_from_logits(&logits, &engine.seq_tokens[seq], &mut sampling);
                             }
                         }
@@ -1507,7 +1520,20 @@ pub(crate) fn run_scheduler(
                             nxt = vocab_grammar.select_best_token(&logits, g);
                         }
                     } else if !slot.sampling.is_greedy() {
-                        if let Some((ref tk_vals, ref tk_ids)) = topk_opt {
+                        if (slot.sampling.repetition_penalty - 1.0).abs() < 1e-4 {
+                            let sd = slot.sampling.seed;
+                            slot.sampling.seed = sd.wrapping_add(1);
+                            if let Ok(st) = engine.sample_batch_gpu(
+                                u,
+                                slot.sampling.temperature,
+                                slot.sampling.top_k as i32,
+                                slot.sampling.top_p,
+                                slot.sampling.min_p,
+                                sd,
+                            ) {
+                                nxt = st;
+                            }
+                        } else if let Some((ref tk_vals, ref tk_ids)) = topk_opt {
                             let off = u * 64;
                             let seq_len = engine.seq_tokens[slot.seq].len();
                             let recent = &engine.seq_tokens[slot.seq][seq_len.saturating_sub(128)..];

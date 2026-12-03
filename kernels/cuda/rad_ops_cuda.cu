@@ -841,6 +841,115 @@ static __device__ __forceinline__ float cu_dot_q8_0_q8_1(const uint8_t* bp, cons
     return dw * xb.d * (float)acc;
 }
 
+template <int B_TOK>
+__global__ void cu_gemm_q4_0_dp4a_smallb_k(
+    const uint8_t* __restrict__ W, const q8_1_blk_ops* __restrict__ Xq, float* __restrict__ Y,
+    int n, int k)
+{
+    int wid = threadIdx.x >> 5;
+    int lane = threadIdx.x & 31;
+    int r0 = blockIdx.x * 8 + wid * 2;
+    int r1 = r0 + 1;
+    if (r0 >= n) return;
+    int r1c = (r1 < n) ? r1 : (n - 1);
+    int nblk = k >> 5;
+    size_t rbytes = cu_q4_soa_row_bytes(nblk);
+    const uint8_t* wr0 = W + (size_t)r0 * rbytes;
+    const uint4* wq0 = reinterpret_cast<const uint4*>(wr0);
+    const half* wd0 = reinterpret_cast<const half*>(wr0 + (size_t)nblk * 16u);
+    const uint8_t* wr1 = W + (size_t)r1c * rbytes;
+    const uint4* wq1 = reinterpret_cast<const uint4*>(wr1);
+    const half* wd1 = reinterpret_cast<const half*>(wr1 + (size_t)nblk * 16u);
+    float s0[B_TOK];
+    float s1[B_TOK];
+#pragma unroll
+    for (int ti = 0; ti < B_TOK; ++ti) {
+        s0[ti] = 0.0f;
+        s1[ti] = 0.0f;
+    }
+    for (int b = lane; b < nblk; b += 32) {
+        uint4 u0 = wq0[b];
+        float d0 = __half2float(wd0[b]);
+        uint4 u1 = wq1[b];
+        float d1 = __half2float(wd1[b]);
+        int a0 = (int)(u0.x & 0x0f0f0f0fu), a1 = (int)(u0.y & 0x0f0f0f0fu);
+        int a2 = (int)(u0.z & 0x0f0f0f0fu), a3 = (int)(u0.w & 0x0f0f0f0fu);
+        int a4 = (int)((u0.x >> 4) & 0x0f0f0f0fu), a5 = (int)((u0.y >> 4) & 0x0f0f0f0fu);
+        int a6 = (int)((u0.z >> 4) & 0x0f0f0f0fu), a7 = (int)((u0.w >> 4) & 0x0f0f0f0fu);
+        int b0 = (int)(u1.x & 0x0f0f0f0fu), b1 = (int)(u1.y & 0x0f0f0f0fu);
+        int b2 = (int)(u1.z & 0x0f0f0f0fu), b3 = (int)(u1.w & 0x0f0f0f0fu);
+        int b4 = (int)((u1.x >> 4) & 0x0f0f0f0fu), b5 = (int)((u1.y >> 4) & 0x0f0f0f0fu);
+        int b6 = (int)((u1.z >> 4) & 0x0f0f0f0fu), b7 = (int)((u1.w >> 4) & 0x0f0f0f0fu);
+#pragma unroll
+        for (int ti = 0; ti < B_TOK; ++ti) {
+            const q8_1_blk_ops& xb = Xq[(size_t)ti * nblk + b];
+            int c0 = 0, c1 = 0;
+            c0 = __dp4a(a0, xb.q[0], c0); c1 = __dp4a(b0, xb.q[0], c1);
+            c0 = __dp4a(a1, xb.q[1], c0); c1 = __dp4a(b1, xb.q[1], c1);
+            c0 = __dp4a(a2, xb.q[2], c0); c1 = __dp4a(b2, xb.q[2], c1);
+            c0 = __dp4a(a3, xb.q[3], c0); c1 = __dp4a(b3, xb.q[3], c1);
+            c0 = __dp4a(a4, xb.q[4], c0); c1 = __dp4a(b4, xb.q[4], c1);
+            c0 = __dp4a(a5, xb.q[5], c0); c1 = __dp4a(b5, xb.q[5], c1);
+            c0 = __dp4a(a6, xb.q[6], c0); c1 = __dp4a(b6, xb.q[6], c1);
+            c0 = __dp4a(a7, xb.q[7], c0); c1 = __dp4a(b7, xb.q[7], c1);
+            int sub = 8 * xb.s;
+            s0[ti] = fmaf(d0 * xb.d, (float)(c0 - sub), s0[ti]);
+            s1[ti] = fmaf(d1 * xb.d, (float)(c1 - sub), s1[ti]);
+        }
+    }
+#pragma unroll
+    for (int ti = 0; ti < B_TOK; ++ti) {
+        float v0 = ops_warp_sum(s0[ti]);
+        float v1 = ops_warp_sum(s1[ti]);
+        if (lane == 0) {
+            Y[(size_t)ti * n + r0] = v0;
+            if (r1 < n) Y[(size_t)ti * n + r1] = v1;
+        }
+    }
+}
+
+template <int B_TOK>
+__global__ void cu_gemm_q8_0_dp4a_smallb_k(
+    const uint8_t* __restrict__ W, const q8_1_blk_ops* __restrict__ Xq, float* __restrict__ Y,
+    int n, int k)
+{
+    int wid = threadIdx.x >> 5;
+    int lane = threadIdx.x & 31;
+    int row = blockIdx.x * 4 + wid;
+    if (row >= n) return;
+    int nblk = k >> 5;
+    size_t rbytes = (size_t)nblk * 34u;
+    const uint8_t* wr = W + (size_t)row * rbytes;
+    float sum[B_TOK];
+#pragma unroll
+    for (int ti = 0; ti < B_TOK; ++ti) sum[ti] = 0.0f;
+    for (int b = lane; b < nblk; b += 32) {
+        const uint16_t* h16 = reinterpret_cast<const uint16_t*>(wr + (size_t)b * 34u);
+        float dw = __half2float(*reinterpret_cast<const half*>(h16));
+        const uint16_t* q16 = h16 + 1;
+        int32_t wv[8];
+#pragma unroll
+        for (int j = 0; j < 8; ++j) {
+            wv[j] = (int32_t)((uint32_t)q16[j * 2] | ((uint32_t)q16[j * 2 + 1] << 16));
+        }
+#pragma unroll
+        for (int ti = 0; ti < B_TOK; ++ti) {
+            const q8_1_blk_ops& xb = Xq[(size_t)ti * nblk + b];
+            int acc = 0;
+#pragma unroll
+            for (int j = 0; j < 8; ++j) {
+                acc = __dp4a(wv[j], xb.q[j], acc);
+            }
+            sum[ti] = fmaf(dw * xb.d, (float)acc, sum[ti]);
+        }
+    }
+#pragma unroll
+    for (int ti = 0; ti < B_TOK; ++ti) {
+        float v = ops_warp_sum(sum[ti]);
+        if (lane == 0) Y[(size_t)ti * n + row] = v;
+    }
+}
+
 extern "C" __global__ void cu_gemm_q8_0_dp4a_b1_k(
     const uint8_t* __restrict__ W, const q8_1_blk_ops* __restrict__ Xq, float* __restrict__ Y,
     int n, int k)
@@ -1544,6 +1653,19 @@ int rad_gemm_q4_0_wmma(void* s_v, const uint8_t* w, const void* xq, float* y, in
         cu_gemm_q4_0_dp4a_b1_k<<<dim3((n + 7) / 8), dim3(128), 0, s>>>(w, reinterpret_cast<const q8_1_blk_ops*>(xq), y, n, k);
         return 0;
     }
+    if (b >= 2 && b <= 8) {
+        const q8_1_blk_ops* xqp = reinterpret_cast<const q8_1_blk_ops*>(xq);
+        dim3 gr((n + 7) / 8);
+        switch (b) {
+            case 2: cu_gemm_q4_0_dp4a_smallb_k<2><<<gr, dim3(128), 0, s>>>(w, xqp, y, n, k); return 0;
+            case 3: cu_gemm_q4_0_dp4a_smallb_k<3><<<gr, dim3(128), 0, s>>>(w, xqp, y, n, k); return 0;
+            case 4: cu_gemm_q4_0_dp4a_smallb_k<4><<<gr, dim3(128), 0, s>>>(w, xqp, y, n, k); return 0;
+            case 5: cu_gemm_q4_0_dp4a_smallb_k<5><<<gr, dim3(128), 0, s>>>(w, xqp, y, n, k); return 0;
+            case 6: cu_gemm_q4_0_dp4a_smallb_k<6><<<gr, dim3(128), 0, s>>>(w, xqp, y, n, k); return 0;
+            case 7: cu_gemm_q4_0_dp4a_smallb_k<7><<<gr, dim3(128), 0, s>>>(w, xqp, y, n, k); return 0;
+            default: cu_gemm_q4_0_dp4a_smallb_k<8><<<gr, dim3(128), 0, s>>>(w, xqp, y, n, k); return 0;
+        }
+    }
     cudaStreamCaptureStatus cstat = cudaStreamCaptureStatusNone;
     bool capturing = (cudaStreamIsCapturing(s, &cstat) == cudaSuccess && cstat != cudaStreamCaptureStatusNone);
     if (b < 64 || capturing) {
@@ -1615,6 +1737,19 @@ int rad_gemm_q8_0_sudot4(void* s_v, const uint8_t* w, const void* xq, float* y, 
     if (b == 1) {
         cu_gemm_q8_0_dp4a_b1_k<<<dim3((n + 7) / 8), dim3(128), 0, s>>>(w, reinterpret_cast<const q8_1_blk_ops*>(xq), y, n, k);
         return 0;
+    }
+    if (b >= 2 && b <= 8) {
+        const q8_1_blk_ops* xqp = reinterpret_cast<const q8_1_blk_ops*>(xq);
+        dim3 gr((n + 3) / 4);
+        switch (b) {
+            case 2: cu_gemm_q8_0_dp4a_smallb_k<2><<<gr, dim3(128), 0, s>>>(w, xqp, y, n, k); return 0;
+            case 3: cu_gemm_q8_0_dp4a_smallb_k<3><<<gr, dim3(128), 0, s>>>(w, xqp, y, n, k); return 0;
+            case 4: cu_gemm_q8_0_dp4a_smallb_k<4><<<gr, dim3(128), 0, s>>>(w, xqp, y, n, k); return 0;
+            case 5: cu_gemm_q8_0_dp4a_smallb_k<5><<<gr, dim3(128), 0, s>>>(w, xqp, y, n, k); return 0;
+            case 6: cu_gemm_q8_0_dp4a_smallb_k<6><<<gr, dim3(128), 0, s>>>(w, xqp, y, n, k); return 0;
+            case 7: cu_gemm_q8_0_dp4a_smallb_k<7><<<gr, dim3(128), 0, s>>>(w, xqp, y, n, k); return 0;
+            default: cu_gemm_q8_0_dp4a_smallb_k<8><<<gr, dim3(128), 0, s>>>(w, xqp, y, n, k); return 0;
+        }
     }
     cudaStreamCaptureStatus cstat = cudaStreamCaptureStatusNone;
     bool capturing = (cudaStreamIsCapturing(s, &cstat) == cudaSuccess && cstat != cudaStreamCaptureStatusNone);

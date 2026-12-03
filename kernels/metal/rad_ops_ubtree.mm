@@ -57,6 +57,15 @@ int rad_llm_gqa_tree(
     return 0;
 }
 
+int rad_llm_gqa_tree_dpos(
+    hipStream_t s, const float* q, const uint16_t* kc, const uint16_t* vc,
+    const uint64_t* d_tree_anc, float* out, const int* d_pos0, int b,
+    int n_head, int n_head_kv, int dh, int max_ctx, int swa_window, float softcap
+) {
+    int pos0 = d_pos0 ? d_pos0[0] : 0;
+    return rad_llm_gqa_tree(s, q, kc, vc, d_tree_anc, out, pos0, b, n_head, n_head_kv, dh, max_ctx, swa_window, softcap);
+}
+
 int rad_llm_kv_compact_tree(
     hipStream_t s, uint16_t* kc, uint16_t* vc, const int* d_path,
     int pos0, int max_ctx, int n_head_kv, int dh, int n_acc

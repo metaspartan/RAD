@@ -395,12 +395,36 @@ kernel void mtl_llm_moe_dn_q4_0(
     uint sg [[simdgroup_index_in_threadgroup]],
     uint lane [[thread_index_in_simdgroup]]
 ) {
-    int row = int(tgid.x) * 8 + int(sg);
     int tok = int(tgid.y);
-    if (row >= p.n_embd || tok >= p.b_cnt) return;
+    if (tok >= p.b_cnt) return;
     int nblk = p.n_ff >> 5;
     ulong rbytes = q4_soa_row_bytes(nblk);
     ulong ebytes = ulong(p.n_embd) * rbytes;
+    if (nblk <= 16) {
+        int half_id = int(lane >> 4);
+        int hl = int(lane & 15);
+        int row = int(tgid.x) * 16 + int(sg) * 2 + half_id;
+        if (row >= p.n_embd) return;
+        float total = 0.0f;
+        for (int s = 0; s < p.topk; ++s) {
+            int pair = tok * p.topk + s;
+            int eid = d_itop[pair];
+            float wt = d_wtop[pair];
+            float acc = 0.0f;
+            if (hl < nblk) {
+                const device uchar* wr = w_down_exps + ulong(eid) * ebytes + ulong(row) * rbytes;
+                const device half* wd = reinterpret_cast<const device half*>(wr + ulong(nblk) * 16ul);
+                const device q8_1_blk* xq = act_q8 + ulong(pair) * ulong(nblk);
+                acc = qm_mtl_dot_q4_soa(wr + ulong(hl) * 16ul, wd[hl], xq[hl]);
+            }
+            for (ushort off = 8; off > 0; off >>= 1) acc += simd_shuffle_xor(acc, off);
+            total += wt * acc;
+        }
+        if (hl == 0) out_f32[ulong(tok) * ulong(p.n_embd) + ulong(row)] = total;
+        return;
+    }
+    int row = int(tgid.x) * 8 + int(sg);
+    if (row >= p.n_embd) return;
     float total = 0.0f;
     for (int s = 0; s < p.topk; ++s) {
         int pair = tok * p.topk + s;
@@ -712,5 +736,245 @@ kernel void mtl_llm_sample_topk_topp(
             }
         }
         d_out_tok[row] = chosen;
+    }
+}
+
+struct MoeGroupParams {
+    int n_exp;
+    int total_pairs;
+};
+
+struct MoeGuGroupedParams {
+    int n_ff;
+    int k_dim;
+    int topk;
+    int act_kind;
+};
+
+struct MoeDnGroupedParams {
+    int n_embd;
+    int n_ff;
+    int topk;
+};
+
+kernel void mtl_llm_moe_group_experts(
+    const device int* d_itop [[buffer(0)]],
+    device int* d_act_exps [[buffer(1)]],
+    device int* d_exp_offsets [[buffer(2)]],
+    device int* d_exp_pairs [[buffer(3)]],
+    device int* d_n_act [[buffer(4)]],
+    constant MoeGroupParams& p [[buffer(5)]],
+    uint tid [[thread_index_in_threadgroup]]
+) {
+    threadgroup atomic_int s_cnt[1024];
+    threadgroup atomic_int s_pos[1024];
+    for (int i = int(tid); i < p.n_exp; i += 256) {
+        atomic_store_explicit(&s_cnt[i], 0, memory_order_relaxed);
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    for (int pr = int(tid); pr < p.total_pairs; pr += 256) {
+        int e = d_itop[pr];
+        if (e >= 0 && e < p.n_exp) {
+            atomic_fetch_add_explicit(&s_cnt[e], 1, memory_order_relaxed);
+        }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (tid == 0) {
+        int na = 0;
+        int off = 0;
+        for (int e = 0; e < p.n_exp; ++e) {
+            int c = atomic_load_explicit(&s_cnt[e], memory_order_relaxed);
+            if (c > 0) {
+                d_act_exps[na] = e;
+                d_exp_offsets[na] = off;
+                atomic_store_explicit(&s_pos[e], off, memory_order_relaxed);
+                off += c;
+                na += 1;
+            }
+        }
+        d_exp_offsets[na] = off;
+        d_n_act[0] = na;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    for (int pr = int(tid); pr < p.total_pairs; pr += 256) {
+        int e = d_itop[pr];
+        if (e >= 0 && e < p.n_exp) {
+            int dst = atomic_fetch_add_explicit(&s_pos[e], 1, memory_order_relaxed);
+            d_exp_pairs[dst] = pr;
+        }
+    }
+}
+
+kernel void mtl_llm_moe_gu_act_grouped_q4_0(
+    const device uchar* w_gate_exps [[buffer(0)]],
+    const device uchar* w_up_exps [[buffer(1)]],
+    const device q8_1_blk* xq [[buffer(2)]],
+    const device int* d_act_exps [[buffer(3)]],
+    const device int* d_exp_offsets [[buffer(4)]],
+    const device int* d_exp_pairs [[buffer(5)]],
+    const device int* d_n_act [[buffer(6)]],
+    device q8_1_blk* act_q8 [[buffer(7)]],
+    constant MoeGuGroupedParams& p [[buffer(8)]],
+    uint2 tgid [[threadgroup_position_in_grid]],
+    uint sg [[simdgroup_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]]
+) {
+    int n_tile = int(tgid.x);
+    int ai = int(tgid.y);
+    int row_base = n_tile * 32;
+    if (row_base >= p.n_ff || ai >= d_n_act[0]) return;
+    int eid = d_act_exps[ai];
+    int p0 = d_exp_offsets[ai];
+    int p1 = d_exp_offsets[ai + 1];
+    int nblk = p.k_dim >> 5;
+    int ff_nblk = p.n_ff >> 5;
+    ulong rbytes = q4_soa_row_bytes(nblk);
+    ulong ebytes = ulong(p.n_ff) * rbytes;
+    const device uchar* wg = w_gate_exps + ulong(eid) * ebytes;
+    const device uchar* wu = w_up_exps + ulong(eid) * ebytes;
+    threadgroup float sm_g[4][32];
+    threadgroup float sm_u[4][32];
+    for (int cur = p0; cur < p1; cur += 4) {
+        int cnt = min(4, p1 - cur);
+        int pairs[4];
+        const device q8_1_blk* xqt[4];
+        for (int m = 0; m < 4; ++m) {
+            int pr = (m < cnt) ? d_exp_pairs[cur + m] : d_exp_pairs[cur];
+            pairs[m] = pr;
+            xqt[m] = xq + ulong(pr / p.topk) * ulong(nblk);
+        }
+        float ag[4][4];
+        float au[4][4];
+        for (int j = 0; j < 4; ++j) {
+            for (int m = 0; m < 4; ++m) {
+                ag[j][m] = 0.0f;
+                au[j][m] = 0.0f;
+            }
+        }
+        for (int bi = int(lane); bi < nblk; bi += 32) {
+            q8_1_blk xb[4];
+            for (int m = 0; m < 4; ++m) {
+                if (m < cnt) xb[m] = xqt[m][bi];
+            }
+            for (int j = 0; j < 4; ++j) {
+                int rc = min(row_base + int(sg) * 4 + j, p.n_ff - 1);
+                ulong off = ulong(rc) * rbytes;
+                const device uchar* gp = wg + off + ulong(bi) * 16ul;
+                half gd = reinterpret_cast<const device half*>(wg + off + ulong(nblk) * 16ul)[bi];
+                const device uchar* up = wu + off + ulong(bi) * 16ul;
+                half ud = reinterpret_cast<const device half*>(wu + off + ulong(nblk) * 16ul)[bi];
+                for (int m = 0; m < 4; ++m) {
+                    if (m < cnt) {
+                        ag[j][m] += qm_mtl_dot_q4_soa(gp, gd, xb[m]);
+                        au[j][m] += qm_mtl_dot_q4_soa(up, ud, xb[m]);
+                    }
+                }
+            }
+        }
+        for (int m = 0; m < 4; ++m) {
+            if (m < cnt) {
+                for (int j = 0; j < 4; ++j) {
+                    float vg = simd_sum(ag[j][m]);
+                    float vu = simd_sum(au[j][m]);
+                    if (lane == 0) {
+                        sm_g[m][int(sg) * 4 + j] = vg;
+                        sm_u[m][int(sg) * 4 + j] = vu;
+                    }
+                }
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (int(sg) < cnt) {
+            float g = sm_g[sg][lane];
+            float u = sm_u[sg][lane];
+            float act = (p.act_kind == 1)
+                ? (0.5f * g * (1.0f + tanh(0.7978845608f * (g + 0.044715f * g * g * g))))
+                : (g / (1.0f + exp(-g)));
+            float y = (row_base + int(lane) < p.n_ff) ? (act * u) : 0.0f;
+            float amax = simd_max(fabs(y));
+            float d = amax / 127.0f;
+            float inv = (amax > 0.0f) ? (127.0f / amax) : 0.0f;
+            int q = clamp(int(rint(y * inv)), -127, 127);
+            float qs = simd_sum(float(q)) * d;
+            device q8_1_blk* dst = act_q8 + ulong(pairs[sg]) * ulong(ff_nblk) + ulong(n_tile);
+            dst->qs[lane] = char(q);
+            if (lane == 0) {
+                dst->d = d;
+                dst->s = qs;
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+}
+
+kernel void mtl_llm_moe_dn_grouped_q4_0(
+    const device uchar* w_down_exps [[buffer(0)]],
+    const device q8_1_blk* act_q8 [[buffer(1)]],
+    const device float* d_wtop [[buffer(2)]],
+    const device int* d_act_exps [[buffer(3)]],
+    const device int* d_exp_offsets [[buffer(4)]],
+    const device int* d_exp_pairs [[buffer(5)]],
+    const device int* d_n_act [[buffer(6)]],
+    device atomic_float* out_f32 [[buffer(7)]],
+    constant MoeDnGroupedParams& p [[buffer(8)]],
+    uint2 tgid [[threadgroup_position_in_grid]],
+    uint sg [[simdgroup_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]]
+) {
+    int ai = int(tgid.y);
+    if (ai >= d_n_act[0]) return;
+    int eid = d_act_exps[ai];
+    int p0 = d_exp_offsets[ai];
+    int p1 = d_exp_offsets[ai + 1];
+    int nblk = p.n_ff >> 5;
+    ulong rbytes = q4_soa_row_bytes(nblk);
+    ulong ebytes = ulong(p.n_embd) * rbytes;
+    if (nblk <= 16) {
+        int half_id = int(lane >> 4);
+        int hl = int(lane & 15);
+        int row = int(tgid.x) * 16 + int(sg) * 2 + half_id;
+        if (row >= p.n_embd) return;
+        const device uchar* wr = w_down_exps + ulong(eid) * ebytes + ulong(row) * rbytes;
+        const device half* wd = reinterpret_cast<const device half*>(wr + ulong(nblk) * 16ul);
+        for (int cur = p0; cur < p1; ++cur) {
+            int pr = d_exp_pairs[cur];
+            float acc = (hl < nblk) ? qm_mtl_dot_q4_soa(wr + ulong(hl) * 16ul, wd[hl], act_q8[ulong(pr) * ulong(nblk) + ulong(hl)]) : 0.0f;
+            for (ushort off = 8; off > 0; off >>= 1) acc += simd_shuffle_xor(acc, off);
+            if (hl == 0) {
+                int tok = pr / p.topk;
+                atomic_fetch_add_explicit(&out_f32[ulong(tok) * ulong(p.n_embd) + ulong(row)], d_wtop[pr] * acc, memory_order_relaxed);
+            }
+        }
+        return;
+    }
+    int row = int(tgid.x) * 8 + int(sg);
+    if (row >= p.n_embd) return;
+    const device uchar* wr = w_down_exps + ulong(eid) * ebytes + ulong(row) * rbytes;
+    const device half* wd = reinterpret_cast<const device half*>(wr + ulong(nblk) * 16ul);
+    for (int cur = p0; cur < p1; cur += 4) {
+        int cnt = min(4, p1 - cur);
+        int pairs[4];
+        float acc[4];
+        for (int m = 0; m < 4; ++m) {
+            pairs[m] = (m < cnt) ? d_exp_pairs[cur + m] : d_exp_pairs[cur];
+            acc[m] = 0.0f;
+        }
+        for (int bi = int(lane); bi < nblk; bi += 32) {
+            const device uchar* wp = wr + ulong(bi) * 16ul;
+            half wdv = wd[bi];
+            for (int m = 0; m < 4; ++m) {
+                if (m < cnt) acc[m] += qm_mtl_dot_q4_soa(wp, wdv, act_q8[ulong(pairs[m]) * ulong(nblk) + ulong(bi)]);
+            }
+        }
+        for (int m = 0; m < 4; ++m) {
+            if (m < cnt) {
+                float v = simd_sum(acc[m]);
+                if (lane == 0) {
+                    int pr = pairs[m];
+                    int tok = pr / p.topk;
+                    atomic_fetch_add_explicit(&out_f32[ulong(tok) * ulong(p.n_embd) + ulong(row)], d_wtop[pr] * v, memory_order_relaxed);
+                }
+            }
+        }
     }
 }

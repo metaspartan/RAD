@@ -64,6 +64,24 @@ struct SampleTopkParamsHost {
     uint64_t seed;
 };
 
+struct MoeGroupParamsHost {
+    int n_exp;
+    int total_pairs;
+};
+
+struct MoeGuGroupedParamsHost {
+    int n_ff;
+    int k_dim;
+    int topk;
+    int act_kind;
+};
+
+struct MoeDnGroupedParamsHost {
+    int n_embd;
+    int n_ff;
+    int topk;
+};
+
 static inline uint32_t qm_cdiv(int a, int b) {
     return (uint32_t)((a + b - 1) / b);
 }
@@ -129,7 +147,8 @@ int rad_llm_moe_gu_act_q4_0(hipStream_t s, const uint8_t* w_gate_exps, const uin
 int rad_llm_moe_dn_q4_0(hipStream_t s, const uint8_t* w_down_exps, const void* act_q8, const int* d_itop, const float* d_wtop, float* out_f32, int n_embd, int n_ff, int topk, int b) {
     const void* bufs[5] = {w_down_exps, act_q8, d_itop, d_wtop, out_f32};
     MoeDnParamsHost p{n_embd, n_ff, topk, b};
-    rad_mtl_dispatch(s, "mtl_llm_moe_dn_q4_0", qm_cdiv(n_embd, 8), (uint32_t)b, 1, 256, 1, 1, bufs, 5, &p, sizeof(p));
+    int rows_per_blk = ((n_ff >> 5) <= 16) ? 16 : 8;
+    rad_mtl_dispatch(s, "mtl_llm_moe_dn_q4_0", qm_cdiv(n_embd, rows_per_blk), (uint32_t)b, 1, 256, 1, 1, bufs, 5, &p, sizeof(p));
     return 0;
 }
 
@@ -158,6 +177,30 @@ int rad_llm_sample_topk_topp(hipStream_t s, const float* logits, int* d_out_tok,
     const void* bufs[2] = {logits, d_out_tok};
     SampleTopkParamsHost p{vocab, b, temp, top_k, top_p, min_p, seed};
     rad_mtl_dispatch(s, "mtl_llm_sample_topk_topp", (uint32_t)b, 1, 1, 256, 1, 1, bufs, 2, &p, sizeof(p));
+    return 0;
+}
+
+int rad_llm_moe_group_experts(hipStream_t s, const int* d_itop, int* d_act_exps, int* d_exp_offsets, int* d_exp_pairs, int* d_n_act, int n_exp, int total_pairs) {
+    const void* bufs[5] = {d_itop, d_act_exps, d_exp_offsets, d_exp_pairs, d_n_act};
+    MoeGroupParamsHost p{n_exp, total_pairs};
+    rad_mtl_dispatch(s, "mtl_llm_moe_group_experts", 1, 1, 1, 256, 1, 1, bufs, 5, &p, sizeof(p));
+    return 0;
+}
+
+int rad_llm_moe_gu_act_grouped_q4_0(hipStream_t s, const uint8_t* w_gate_exps, const uint8_t* w_up_exps, const void* xq, const int* d_act_exps, const int* d_exp_offsets, const int* d_exp_pairs, const int* d_n_act, void* act_q8, int n_ff, int k_dim, int topk, int n_exp, int total_pairs, int act_kind) {
+    const void* bufs[8] = {w_gate_exps, w_up_exps, xq, d_act_exps, d_exp_offsets, d_exp_pairs, d_n_act, act_q8};
+    MoeGuGroupedParamsHost p{n_ff, k_dim, topk, act_kind};
+    int gy = (n_exp < total_pairs) ? n_exp : total_pairs;
+    rad_mtl_dispatch(s, "mtl_llm_moe_gu_act_grouped_q4_0", qm_cdiv(n_ff, 32), (uint32_t)gy, 1, 256, 1, 1, bufs, 8, &p, sizeof(p));
+    return 0;
+}
+
+int rad_llm_moe_dn_grouped_q4_0(hipStream_t s, const uint8_t* w_down_exps, const void* act_q8, const float* d_wtop, const int* d_act_exps, const int* d_exp_offsets, const int* d_exp_pairs, const int* d_n_act, float* out_f32, int n_embd, int n_ff, int topk, int n_exp, int total_pairs) {
+    const void* bufs[8] = {w_down_exps, act_q8, d_wtop, d_act_exps, d_exp_offsets, d_exp_pairs, d_n_act, out_f32};
+    MoeDnGroupedParamsHost p{n_embd, n_ff, topk};
+    int rows_per_blk = ((n_ff >> 5) <= 16) ? 16 : 8;
+    int gy = (n_exp < total_pairs) ? n_exp : total_pairs;
+    rad_mtl_dispatch(s, "mtl_llm_moe_dn_grouped_q4_0", qm_cdiv(n_embd, rows_per_blk), (uint32_t)gy, 1, 256, 1, 1, bufs, 8, &p, sizeof(p));
     return 0;
 }
 

@@ -557,6 +557,22 @@ extern "C" {
         swa_window: i32,
         softcap: f32,
     ) -> i32;
+    pub fn rad_llm_gqa_tree_dpos(
+        s: HipStream,
+        q: *const f32,
+        kc: *const u16,
+        vc: *const u16,
+        d_tree_anc: *const u64,
+        out: *mut f32,
+        d_pos0: *const i32,
+        b: i32,
+        n_head: i32,
+        n_head_kv: i32,
+        dh: i32,
+        max_ctx: i32,
+        swa_window: i32,
+        softcap: f32,
+    ) -> i32;
     pub fn rad_llm_kv_compact_tree(
         s: HipStream,
         kc: *mut u16,
@@ -816,5 +832,48 @@ extern "C" {
         top_p: f32,
         min_p: f32,
         seed: u64,
+    ) -> i32;
+    pub fn rad_llm_moe_group_experts(
+        s: HipStream,
+        d_itop: *const i32,
+        d_act_exps: *mut i32,
+        d_exp_offsets: *mut i32,
+        d_exp_pairs: *mut i32,
+        d_n_act: *mut i32,
+        n_exp: i32,
+        total_pairs: i32,
+    ) -> i32;
+    pub fn rad_llm_moe_gu_act_grouped_q4_0(
+        s: HipStream,
+        w_gate_exps: *const u8,
+        w_up_exps: *const u8,
+        xq: *const core::ffi::c_void,
+        d_act_exps: *const i32,
+        d_exp_offsets: *const i32,
+        d_exp_pairs: *const i32,
+        d_n_act: *const i32,
+        act_q8: *mut core::ffi::c_void,
+        n_ff: i32,
+        k_dim: i32,
+        topk: i32,
+        n_exp: i32,
+        total_pairs: i32,
+        act_kind: i32,
+    ) -> i32;
+    pub fn rad_llm_moe_dn_grouped_q4_0(
+        s: HipStream,
+        w_down_exps: *const u8,
+        act_q8: *const core::ffi::c_void,
+        d_wtop: *const f32,
+        d_act_exps: *const i32,
+        d_exp_offsets: *const i32,
+        d_exp_pairs: *const i32,
+        d_n_act: *const i32,
+        out_f32: *mut f32,
+        n_embd: i32,
+        n_ff: i32,
+        topk: i32,
+        n_exp: i32,
+        total_pairs: i32,
     ) -> i32;
 }

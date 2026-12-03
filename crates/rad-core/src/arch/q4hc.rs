@@ -272,7 +272,7 @@ pub struct StackedMoeFfn {
     pub w_down_exps: DevBuf,
     pub n_expert: usize,
     pub n_ff_exp: usize,
-    pub(super) shared: Option<DenseMlp>,
+    pub shared: Option<DenseMlp>,
     pub shared_gate: Option<DevBuf>,
 }
 
@@ -280,6 +280,10 @@ pub struct StackedMoeScratch {
     pub d_itop: DevBuf,
     pub d_wtop: DevBuf,
     pub d_act_q8: DevBuf,
+    pub d_act_exps: DevBuf,
+    pub d_exp_offsets: DevBuf,
+    pub d_exp_pairs: DevBuf,
+    pub d_n_act: DevBuf,
 }
 
 impl StackedMoeScratch {
@@ -290,6 +294,10 @@ impl StackedMoeScratch {
             d_itop: dev_alloc(pairs * 4)?,
             d_wtop: dev_alloc(pairs * 4)?,
             d_act_q8: dev_alloc(pairs * nblk * 40)?,
+            d_act_exps: dev_alloc(1024 * 4)?,
+            d_exp_offsets: dev_alloc(1025 * 4)?,
+            d_exp_pairs: dev_alloc(pairs * 4)?,
+            d_n_act: dev_alloc(4)?,
         })
     }
 }
@@ -386,31 +394,79 @@ pub fn run_stacked_moe_routed(
             cfg.moe_router_scale,
         );
         ops::rad_quantize_q8_1(s, norm_buf.ptr as *const f32, xq_buf.ptr, n_embd, b as i32);
-        ops_ext::rad_llm_moe_gu_act_q4_0(
-            s,
-            moe.w_gate_exps.ptr as *const u8,
-            moe.w_up_exps.ptr as *const u8,
-            xq_buf.ptr,
-            sc.d_itop.ptr as *const i32,
-            sc.d_act_q8.ptr,
-            moe.n_ff_exp as i32,
-            n_embd,
-            topk,
-            b as i32,
-            act_i,
-        );
-        ops_ext::rad_llm_moe_dn_q4_0(
-            s,
-            moe.w_down_exps.ptr as *const u8,
-            sc.d_act_q8.ptr,
-            sc.d_itop.ptr as *const i32,
-            sc.d_wtop.ptr as *const f32,
-            out_buf.ptr as *mut f32,
-            n_embd,
-            moe.n_ff_exp as i32,
-            topk,
-            b as i32,
-        );
+        if b >= 8 && moe.n_expert <= 1024 {
+            let total_pairs = (b as i32) * topk;
+            ops_ext::rad_llm_moe_group_experts(
+                s,
+                sc.d_itop.ptr as *const i32,
+                sc.d_act_exps.ptr as *mut i32,
+                sc.d_exp_offsets.ptr as *mut i32,
+                sc.d_exp_pairs.ptr as *mut i32,
+                sc.d_n_act.ptr as *mut i32,
+                moe.n_expert as i32,
+                total_pairs,
+            );
+            ops_ext::rad_llm_moe_gu_act_grouped_q4_0(
+                s,
+                moe.w_gate_exps.ptr as *const u8,
+                moe.w_up_exps.ptr as *const u8,
+                xq_buf.ptr,
+                sc.d_act_exps.ptr as *const i32,
+                sc.d_exp_offsets.ptr as *const i32,
+                sc.d_exp_pairs.ptr as *const i32,
+                sc.d_n_act.ptr as *const i32,
+                sc.d_act_q8.ptr,
+                moe.n_ff_exp as i32,
+                n_embd,
+                topk,
+                moe.n_expert as i32,
+                total_pairs,
+                act_i,
+            );
+            ops::rad_zero_f32(s, out_buf.ptr as *mut f32, (b as i32) * n_embd);
+            ops_ext::rad_llm_moe_dn_grouped_q4_0(
+                s,
+                moe.w_down_exps.ptr as *const u8,
+                sc.d_act_q8.ptr,
+                sc.d_wtop.ptr as *const f32,
+                sc.d_act_exps.ptr as *const i32,
+                sc.d_exp_offsets.ptr as *const i32,
+                sc.d_exp_pairs.ptr as *const i32,
+                sc.d_n_act.ptr as *const i32,
+                out_buf.ptr as *mut f32,
+                n_embd,
+                moe.n_ff_exp as i32,
+                topk,
+                moe.n_expert as i32,
+                total_pairs,
+            );
+        } else {
+            ops_ext::rad_llm_moe_gu_act_q4_0(
+                s,
+                moe.w_gate_exps.ptr as *const u8,
+                moe.w_up_exps.ptr as *const u8,
+                xq_buf.ptr,
+                sc.d_itop.ptr as *const i32,
+                sc.d_act_q8.ptr,
+                moe.n_ff_exp as i32,
+                n_embd,
+                topk,
+                b as i32,
+                act_i,
+            );
+            ops_ext::rad_llm_moe_dn_q4_0(
+                s,
+                moe.w_down_exps.ptr as *const u8,
+                sc.d_act_q8.ptr,
+                sc.d_itop.ptr as *const i32,
+                sc.d_wtop.ptr as *const f32,
+                out_buf.ptr as *mut f32,
+                n_embd,
+                moe.n_ff_exp as i32,
+                topk,
+                b as i32,
+            );
+        }
     }
     Ok(())
 }
@@ -419,7 +475,7 @@ pub fn apply_shared_expert_gate_dev(
     s: HipStream,
     x_norm: &DevBuf,
     gate_w: &DevBuf,
-    sh_out: &mut DevBuf,
+    sh_out: &DevBuf,
     n_embd: usize,
     b: usize,
 ) -> Result<()> {
