@@ -99,6 +99,23 @@ End-to-end PNG generation (same `flux-3-image-klein-Q4_K_M.gguf` + VAE + Qwen3 t
 | `3840x2160` (`4K`) | 4 | `105.985 s` -> **`73.716 s`** (`1.44x`) | **`143.608 s`** |
 | Cold Pipeline Load | - | **`3.46 s`** | **`4.43 s`** |
 
+### Z-Image-Turbo & Qwen-Image-2.1-Turbo Cross-Hardware Speed & Pixel Parity (ROCm, CUDA, Metal vs HuggingFace `diffusers`)
+
+Measured end-to-end across **AMD Radeon AI PRO R9700** (32 GB, ROCm 10.2 `gfx1201`), **NVIDIA DGX Spark** (GB10 `sm_121`, CUDA), and **Apple M4 Pro** (20-Core Apple9, Metal 4.0) against official HuggingFace `diffusers` BF16 (`ZImagePipeline` and `QwenImage21Pipeline`) with identical initial noise (`seed=42`, `RAD_FLUX_NOISE_FILE`). Accelerated with Group-256 L2-swizzled double-buffered-scales W8A8 WMMA on ROCm, persistent 32-layer prefix KV caching + fused `w13`/`ff_gate_up` SwiGLU across all backends, and swizzled `64x64` FP16 simdgroup GEMM + zero-barrier `32x32` FP16 FlashAttention + `simdgroup_matrix` VAE attention on Apple Silicon (`2.64x` end-to-end speedup on Apple M4 Pro: `221.6 s -> 83.83 s`, `13.9x` faster VAE `66.1 s -> 4.74 s`):
+
+| Model (8 Steps) | Engine / Precision | Platform | `512x512` Warm | `1024x1024` Warm (`Cold`) | Pixel Parity vs Diffusers BF16 (`1024x1024`) |
+| --- | --- | --- | ---: | ---: | --- |
+| **Z-Image-Turbo** | **RAD `Q8_0` (Group-256 L2-Swizzle W8A8)** | **AMD R9700 (ROCm)** | **`1.32 s`** (`1.19x`) | **`6.27 s`** (`6.36 s` cold) | **`PSNR = 31.88 dB`**, `MAE = 3.14/255`, `lat_cos = 0.993733` (`<=5: 86.4%`) |
+| **Z-Image-Turbo** | **RAD `Q4_0`** | **AMD R9700 (ROCm)** | **`1.45 s`** | **`6.81 s`** | `lat_cos = 0.9236` (`5.69 s` GGUF `Q4_K_M` load) |
+| Z-Image-Turbo | HuggingFace `diffusers` `BF16` *(reference)* | AMD R9700 (ROCm) | `1.57 s` | `6.71 s` (`7.46 s` @ 9-step) | `1.0000` reference |
+| **Z-Image-Turbo** | **RAD `Q8_0` / `Q4_0`** | **NVIDIA DGX Spark (GB10 CUDA)** | **`2.02 s`** / **`2.03 s`** | **`9.21 s`** (`10.30 s`) / **`9.08 s`** | Visual pixel clone across ROCm/CUDA/Metal |
+| **Z-Image-Turbo** | **RAD `Q8_0` (`64x64` FP16 + H16 FA + SIMD VAE)** | **Apple M4 Pro (Metal)** | **`18.34 s`** (`0.80 s` VAE) | **`83.83 s`** (`4.74 s` VAE) | **`2.64x` faster** (`221.6 s -> 83.83 s`, `13.9x` VAE) |
+| **Qwen-Image-2.1-Turbo** | **RAD `Q8_0` (Fully Resident, Prefix KV Cache)** | **AMD R9700 (ROCm)** | **`1.84 s`** (**`6.75x`**) | **`8.03 s`** (`8.16 s`, **`3.19x`**) | `lat_cos = 0.9858`, `MAE = 6.72/255` (`<=5: 84.2%` w/ ref PE; `0.9665` Q8 TE) |
+| **Qwen-Image-2.1-Turbo** | **RAD `Q4_0`** | **AMD R9700 (ROCm)** | **`2.05 s`** | **`9.27 s`** | Fully resident on 32 GB (no CPU offload) |
+| Qwen-Image-2.1-Turbo | HuggingFace `diffusers` `BF16` *(CPU offload req.)* | AMD R9700 (ROCm) | `12.42 s` (`43.35 s` cold) | `25.63 s` (`27.89 s` cold) | `1.0000` reference |
+| **Qwen-Image-2.1-Turbo** | **RAD `Q8_0` / `Q4_0`** | **NVIDIA DGX Spark (GB10 CUDA)** | **`2.83 s`** / **`2.49 s`** | **`10.76 s`** (`12.25 s`) / **`10.39 s`** | Visual pixel clone across ROCm/CUDA/Metal |
+| **Qwen-Image-2.1-Turbo** | **RAD `Q8_0` (`64x64` FP16 + H16 FA + SIMD VAE)** | **Apple M4 Pro (Metal)** | **`23.84 s`** (`1.13 s` VAE) | **`104.28 s`** (`5.22 s` VAE) | 64-ch RGBA RMSNorm VAE, crisp typography |
+
 ### MiniMax H3 & H3 Turbo (`rad-video`, 3D DiT + 36-Layer `dh=64` 3D VAE)
 
 Full native Rust + GPU pipeline for MiniMax H3 Base (20-step CFG) and H3 Turbo (4/6/8-step CFG-free): GPU-resident zero-sync `denoise_latents` loop (zero per-step H2D/D2H transfers or CPU patchify/unpatchify), `Bf16` 50-layer `adaln` (`-8.85 GB` VRAM, 2x faster GEMV), dual `cond`/`uncond` text-refiner cache, prompt embedding cache, load-time `H3Vae3D` scale buffers (eliminating 72 blocking GPU syncs per clip), cached INT8 `Q8_0` Tensor Core / NAX / WMMA GEMMs (**`92.2 TFLOPS`** on M5 Max, **`84.7 TFLOPS`** on DGX Spark, **`50.5 TFLOPS`** on R9700), fused QK-norm+RoPE-to-FP16, and native templated `dh=64` FlashAttention across Metal NAX Sage2, ROCm RDNA 4 32-KV WMMA, and CUDA Blackwell FA2:

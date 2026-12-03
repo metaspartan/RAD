@@ -71,7 +71,7 @@ struct Xf16Slot {
 };
 extern "C" int rad_mtl_try_consume_adaln_i8(const float* x, int k, int b, void** out_xi8, void** out_sx);
 extern "C" int rad_mtl_q8_tp_i8_prefill(hipStream_t s, const void* wtp, void* xi8, void* sx, float* y, int n, int k, int b);
-extern "C" int rad_mtl_q8_soa_b1_dispatch(hipStream_t s, const uint8_t* w, const void* xq, float* y, int n, int k);
+extern "C" int rad_mtl_q8_soa_b1_dispatch(hipStream_t s, const uint8_t* w, const void* xq, float* y, int n, int k); extern "C" int rad_mtl_nonnax_f16_gemm(hipStream_t s, const uint8_t* w, const void* xq, float* y, int n, int k, int b, int is_q8);
 extern "C" int rad_mtl_ane_q4_linear_try(hipStream_t s, const uint8_t* w, const void* xq, const float* xf32, float* y, int n, int k, int b);
 extern "C" int rad_mtl_nax_gemv_q4_tp_b1(hipStream_t s, const uint8_t* w, const void* xq, float* y, int n, int k);
 extern "C" int rad_mtl_try_moe_gu_w8a8(hipStream_t s, const uint8_t* w, const float* scales, const void* xq, const float* xf32, void* xh, const int* exp_counts, const int* exp_offsets, const int* tok_sorted, void* act_sorted, int n_ff, int k, int n_used, float beta, float lb, int b);
@@ -766,7 +766,7 @@ int rad_gemm_q8_0_sudot4(hipStream_t s, const uint8_t* w, const void* xq, float*
             return 0;
         }
     }
-    if (b == 1 && !rad_mtl_has_nax() && rad_mtl_q8_soa_b1_dispatch(s, w, xq, y, n, k)) return 0;
+    if (!rad_mtl_has_nax() && ((b == 1 && rad_mtl_q8_soa_b1_dispatch(s, w, xq, y, n, k)) || (b >= 128 && rad_mtl_nonnax_f16_gemm(s, w, xq, y, n, k, b, 1)))) return 0;
     const void* bufs[3] = {w, xq, y};
     rad_mtl_dispatch(s, "mtl_gemm_q8_0_sudot4", cdiv(n, 4), cdiv(b, 8), 1, 128, 1, 1, bufs, 3, &p, sizeof(p));
     return 0;

@@ -8,6 +8,7 @@ use tokenizers::models::bpe::{Vocab, BPE};
 use tokenizers::pre_tokenizers::byte_level::ByteLevel;
 
 const FLUX2_MISTRAL_SYSTEM_PROMPT: &str = "You are an AI that reasons about image descriptions. You give structured responses focusing on object relationships, object attribution and actions without speculation.";
+const QWEN21_SYS_PROMPT: &str = "Comprehend and analyze the provided prompt.";
 
 pub fn load_tokenizer_from_gguf(gguf_path: &Path) -> Result<Tokenizer> {
     let g = GgufFile::open(gguf_path)
@@ -73,6 +74,8 @@ pub struct Flux3TextEncoder {
     bos_token_id: Option<i32>,
     pad_token_id: i32,
     pad_multiple: usize,
+    unpadded: bool,
+    drop_idx: usize,
     out_layers: Vec<usize>,
     cache: Vec<(String, Vec<f32>, usize)>,
 }
@@ -84,6 +87,7 @@ impl Flux3TextEncoder {
         pad_multiple: usize,
         out_layers: Vec<usize>,
         prompt_template: PromptTemplate,
+        unpadded: bool,
         prefer_q4: bool,
     ) -> Result<Self> {
         let max_layer = out_layers.iter().copied().max().unwrap_or(32);
@@ -103,7 +107,7 @@ impl Flux3TextEncoder {
                 .or_else(|| tokenizer.token_to_id("</s>"))
                 .map(|x| x as i32)
                 .unwrap_or(11),
-            PromptTemplate::Qwen3 => tokenizer
+            PromptTemplate::Qwen3 | PromptTemplate::QwenImage21 => tokenizer
                 .token_to_id("<|endoftext|>")
                 .map(|x| x as i32)
                 .unwrap_or(llm.cfg.pad_token_id),
@@ -113,7 +117,16 @@ impl Flux3TextEncoder {
                 .token_to_id("<s>")
                 .map(|x| x as i32)
                 .or(Some(1)),
-            PromptTemplate::Qwen3 => None,
+            PromptTemplate::Qwen3 | PromptTemplate::QwenImage21 => None,
+        };
+        let drop_idx = if prompt_template == PromptTemplate::QwenImage21 {
+            let sys_str = format!("<|im_start|>system\n{QWEN21_SYS_PROMPT}<|im_end|>\n");
+            tokenizer
+                .encode(sys_str, false)
+                .map(|e| e.get_ids().len())
+                .unwrap_or(0)
+        } else {
+            0
         };
         Ok(Self {
             llm,
@@ -122,6 +135,8 @@ impl Flux3TextEncoder {
             bos_token_id,
             pad_token_id,
             pad_multiple,
+            unpadded,
+            drop_idx,
             out_layers,
             cache: Vec::new(),
         })
@@ -141,6 +156,12 @@ impl Flux3TextEncoder {
             PromptTemplate::Mistral => format!(
                 "[SYSTEM_PROMPT]{FLUX2_MISTRAL_SYSTEM_PROMPT}[/SYSTEM_PROMPT][INST]{prompt}[/INST]"
             ),
+            PromptTemplate::QwenImage21 => {
+                let p = if prompt.is_empty() { " " } else { prompt };
+                format!(
+                    "<|im_start|>system\n{QWEN21_SYS_PROMPT}<|im_end|>\n<|im_start|>user\n{p}<|im_end|>\n<|im_start|>assistant\n"
+                )
+            }
         };
         let enc = self
             .tokenizer
@@ -158,23 +179,37 @@ impl Flux3TextEncoder {
             ids.truncate(max_len);
         }
         let real_len = ids.len();
-        let padded_len = (((real_len + self.pad_multiple - 1) / self.pad_multiple) * self.pad_multiple)
-            .max(self.pad_multiple)
-            .min(max_len);
-        ids.resize(padded_len, self.pad_token_id);
-        let mut attn_mask = vec![0i32; padded_len];
-        let mut pos_ids = vec![1i32; padded_len];
-        for i in 0..real_len {
-            attn_mask[i] = 1;
-            pos_ids[i] = i as i32;
-        }
-        let embeds = self
+        let (run_len, attn_mask, pos_ids) = if self.unpadded {
+            let mask = vec![1i32; real_len];
+            let pos: Vec<i32> = (0..real_len).map(|i| i as i32).collect();
+            (real_len, mask, pos)
+        } else {
+            let padded_len = (((real_len + self.pad_multiple - 1) / self.pad_multiple) * self.pad_multiple)
+                .max(self.pad_multiple)
+                .min(max_len);
+            ids.resize(padded_len, self.pad_token_id);
+            let mut mask = vec![0i32; padded_len];
+            let mut pos = vec![1i32; padded_len];
+            for i in 0..real_len {
+                mask[i] = 1;
+                pos[i] = i as i32;
+            }
+            (padded_len, mask, pos)
+        };
+        let mut embeds = self
             .llm
             .encode_hidden_layers(&ids, &pos_ids, &attn_mask, &self.out_layers)?;
+        let out_len = if self.drop_idx > 0 && run_len > self.drop_idx {
+            let stride = embeds.len() / run_len;
+            embeds = embeds[self.drop_idx * stride..].to_vec();
+            run_len - self.drop_idx
+        } else {
+            run_len
+        };
         if self.cache.len() >= 16 {
             self.cache.remove(0);
         }
-        self.cache.push((prompt.to_string(), embeds.clone(), padded_len));
-        Ok((embeds, padded_len))
+        self.cache.push((prompt.to_string(), embeds.clone(), out_len));
+        Ok((embeds, out_len))
     }
 }

@@ -310,6 +310,26 @@ extern "C" {
         n_head: i32,
         dh: i32,
     ) -> i32;
+    pub fn rad_flux_cross_attn(
+        s: HipStream,
+        q: *const f32,
+        k: *const f32,
+        v: *const f32,
+        out: *mut f32,
+        q_len: i32,
+        kv_len: i32,
+        n_head: i32,
+        dh: i32,
+        is_causal: i32,
+    ) -> i32;
+    pub fn rad_flux_vec_op(
+        s: HipStream,
+        a: *const f32,
+        b: *const f32,
+        y: *mut f32,
+        n: i32,
+        op: i32,
+    ) -> i32;
     pub fn rad_flux_swiglu_split(
         s: HipStream,
         x: *const f32,
@@ -396,6 +416,26 @@ extern "C" {
         lh: i32,
         lw: i32,
         eps: f32,
+    ) -> i32;
+    pub fn rad_vae_rmsnorm_silu(
+        s: HipStream,
+        x: *const f32,
+        gamma: *const f32,
+        y: *mut f32,
+        c: i32,
+        h: i32,
+        w_sp: i32,
+        do_silu: i32,
+    ) -> i32;
+    pub fn rad_vae_dup_up2x_add(
+        s: HipStream,
+        x: *const f32,
+        y: *mut f32,
+        c_in: i32,
+        c_out: i32,
+        h: i32,
+        w_sp: i32,
+        factor_t: i32,
     ) -> i32;
 }
 

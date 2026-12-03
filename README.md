@@ -22,6 +22,8 @@
 | **Apple M5 Max / R9700 / Spark** | MiniMax H3 & H3 Turbo (`dh=64` 3D VAE FlashAttn + INT8 Q8_0) | **`0.149 s`** / **`0.108 s`** (`45.8 TFLOPS`, `368x`) / **`0.120 s`** (`41.3 TFLOPS`, `332x`) |
 | **AMD R9700** | Inkling-2-Mini (DFlash 2 / `B=8` SSE / Hybrid `B=16` / `pp2048`) | **`302.2`** / **`381.2`** (`103.0 ms` TTFT) / **`4,104`** / **`4,435 tok/s`** |
 | **AMD R9700** | FLUX.3 Klein 5.6B (`512` / `1K` / `2K`, 4-step Fused QK-RoPE + WMMA) | **`0.66 s`** (`97 ms` VAE) / **`2.86 s`** (`409 ms` VAE) / **`20.44 s`** (`-1.13 s`) |
+| **AMD R9700 / DGX Spark / M4 Pro** | Z-Image-Turbo (`Q8_0`, 8-step, **`31.88 dB` PSNR** vs Diffusers BF16) | **`1.32 s`** / **`6.27 s`** (`1K`, faster than Diffusers) \| **`2.02 s`** / **`9.21 s`** \| **`18.34 s`** / **`83.83 s`** |
+| **AMD R9700 / DGX Spark / M4 Pro** | Qwen-Image-2.1-Turbo (`Q8_0`, 8-step, 64-ch RGBA VAE, Prefix KV Cache) | **`1.84 s`** (**`6.75x`**) / **`8.03 s`** (**`3.19x`** vs Diffusers) \| **`2.83 s`** / **`10.76 s`** \| **`23.84 s`** / **`104.28 s`** |
 | **AMD 8060S (Win11)** | LFM3-1.7B (`gfx1151` RDNA 3.5 WMMA) | **`117.4`** dec / **`2,462 tok/s`** PP (`29.5 ms` TTFT) |
 | **2x DGX Spark** | DeepSeek-V4.1-Flash-1017 EXL3 (`TP=2` RDMA, `B=1` / `B=8` / Hybrid) | **`83.7`** / **`123.5`** / **`269.5 tok/s`** (`33.4-140.4 ms` TTFT) |
 
@@ -38,9 +40,10 @@ bash kernels/metal/build.sh && cargo build --release
 # Serve an LLM or VLM (OpenAI & Anthropic APIs on :6733)
 ./target/release/rad serve -m /path/to/model-or-gguf --port 6733
 
-# Generate or edit images (FLUX.3 Klein & FLUX.2) or videos (MiniMax H3 Turbo)
+# Generate or edit images (FLUX.3 Klein, FLUX.2, Z-Image-Turbo, Qwen-Image-2.1) or videos (MiniMax H3 Turbo)
 ./target/release/rad serve --image-model /path/to/flux3-klein --port 6733
-./target/release/rad imagine "A neon sign reading FLUX 2 RAD" --image-model /path/to/flux2 -o out.png
+./target/release/rad imagine "A neon sign reading Z IMAGE RAD" --image-model /path/to/z-image-turbo --q8 -o out.png
+./target/release/rad imagine "A neon sign reading QWEN 2.1 RAD" --image-model /path/to/qwen-image-2.1-turbo --q8 -o out.png
 ./target/release/rad video "A drone flight over snow-capped Alps" --video-model /path/to/minimax-h3-turbo --turbo --steps 4 -o out.mp4
 
 # Optional multi-device cluster (OFF by default)

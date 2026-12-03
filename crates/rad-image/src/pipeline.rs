@@ -2,16 +2,23 @@ use anyhow::Result;
 use base64::Engine as _;
 use image::{ImageBuffer, ImageFormat as ImgFmt, Rgb};
 use rad_core::arch::ops_ext;
-use rad_core::weights::{dev_alloc, dev_copy_from, dev_copy_to_host, upload_f32};
+use rad_core::weights::{dev_alloc, dev_copy_from, dev_copy_to_host, upload_f32, WeightSource};
 use rad_hip::DevBuf;
 use std::io::Cursor;
 use std::path::{Path, PathBuf};
 use std::time::Instant;
-use crate::config::FluxArch;
+use crate::config::{Flux3Config, FluxArch};
 use crate::dit::Flux3DiT;
-use crate::scheduler::{build_4d_rope_tables, make_flux2_cond_ids, make_image_ids, make_text_ids, FlowMatchEulerScheduler, SplitMixRng};
+use crate::qwen21::Qwen21DiT;
+use crate::qwen21_vae::Qwen21Vae;
+use crate::scheduler::{
+    build_4d_rope_tables, make_flux2_cond_ids, make_image_ids, make_qwen21_img_ids,
+    make_qwen21_txt_ids, make_text_ids, make_zimage_cap_ids, make_zimage_img_ids,
+    FlowMatchEulerScheduler, SplitMixRng,
+};
 use crate::text_enc::Flux3TextEncoder;
 use crate::vae::Flux2Vae;
+use crate::zimage::ZImageDiT;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ImageFormat {
@@ -81,9 +88,55 @@ struct RopeCacheEntry {
     d_js: DevBuf,
 }
 
+pub enum DiTModel {
+    Flux(Flux3DiT),
+    ZImage(ZImageDiT),
+    Qwen21(Qwen21DiT),
+}
+
+impl DiTModel {
+    pub fn cfg(&self) -> &Flux3Config {
+        match self {
+            Self::Flux(m) => &m.cfg,
+            Self::ZImage(m) => &m.cfg,
+            Self::Qwen21(m) => &m.cfg,
+        }
+    }
+
+    pub fn stream(&self) -> rad_hip::HipStream {
+        match self {
+            Self::Flux(m) => m.stream(),
+            Self::ZImage(m) => m.stream(),
+            Self::Qwen21(m) => m.stream(),
+        }
+    }
+
+    pub fn reset_txt_cache(&mut self) {
+        match self {
+            Self::Flux(m) => m.reset_txt_cache(),
+            Self::ZImage(m) => m.reset_txt_cache(),
+            Self::Qwen21(m) => m.reset_txt_cache(),
+        }
+    }
+}
+
+pub enum VaeModel {
+    Flux(Flux2Vae),
+    Qwen21(Qwen21Vae),
+}
+
+impl VaeModel {
+    pub fn decode_to_rgb(&self, d_latents_seq: &DevBuf, lat_h: usize, lat_w: usize) -> Result<(Vec<u8>, usize, usize)> {
+        match self {
+            Self::Flux(v) => v.decode_to_rgb(d_latents_seq, lat_h, lat_w),
+            Self::Qwen21(v) => v.decode_to_rgb(d_latents_seq, lat_h, lat_w),
+        }
+    }
+}
+
 pub struct Flux3Pipeline {
-    pub dit: Flux3DiT,
-    pub vae: Flux2Vae,
+    pub dit: DiTModel,
+    pub vae: VaeModel,
     pub text_enc: Option<Flux3TextEncoder>,
     te_path: PathBuf,
     tok_path: PathBuf,
@@ -95,6 +148,61 @@ pub struct Flux3Pipeline {
     d_pred: Option<DevBuf>,
 }
 
+fn load_noise_f32(arch: FluxArch, lat_h: usize, lat_w: usize, in_ch: usize, seed: u64) -> Result<Vec<f32>> {
+    let img_len = lat_h * lat_w;
+    let lat_elems = img_len * in_ch;
+    if let Ok(path) = std::env::var("RAD_FLUX_NOISE_FILE") {
+        if !path.is_empty() {
+            let bytes = std::fs::read(&path)?;
+            if bytes.len() != lat_elems * 4 {
+                anyhow::bail!("RAD_FLUX_NOISE_FILE size mismatch: got {} bytes, expected {}", bytes.len(), lat_elems * 4);
+            }
+            let mut raw = vec![0.0f32; lat_elems];
+            for (i, ch) in bytes.chunks_exact(4).enumerate() {
+                raw[i] = f32::from_le_bytes([ch[0], ch[1], ch[2], ch[3]]);
+            }
+            return match arch {
+                FluxArch::ZImage => {
+                    let c = in_ch / 4;
+                    let h = lat_h * 2;
+                    let w = lat_w * 2;
+                    let hw = h * w;
+                    let mut packed = vec![0.0f32; lat_elems];
+                    for py in 0..lat_h {
+                        for px in 0..lat_w {
+                            let dst = &mut packed[(py * lat_w + px) * in_ch..(py * lat_w + px + 1) * in_ch];
+                            for dy in 0..2 {
+                                for dx in 0..2 {
+                                    let sp = (py * 2 + dy) * w + (px * 2 + dx);
+                                    let base = (dy * 2 + dx) * c;
+                                    for ch in 0..c {
+                                        dst[base + ch] = raw[ch * hw + sp];
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    Ok(packed)
+                }
+                FluxArch::QwenImage21 => {
+                    let mut packed = vec![0.0f32; lat_elems];
+                    for sp in 0..img_len {
+                        for ch in 0..in_ch {
+                            packed[sp * in_ch + ch] = raw[ch * img_len + sp];
+                        }
+                    }
+                    Ok(packed)
+                }
+                _ => Ok(raw),
+            };
+        }
+    }
+    let mut rng = SplitMixRng::new(seed);
+    let mut noise = vec![0.0f32; lat_elems];
+    rng.fill_randn(&mut noise);
+    Ok(noise)
+}
+
 impl Flux3Pipeline {
     pub fn load(
         dit_path: &Path,
@@ -104,35 +212,52 @@ impl Flux3Pipeline {
         prefer_q4: bool,
     ) -> Result<Self> {
         let t0 = Instant::now();
-        let dit = Flux3DiT::load(dit_path, prefer_q4)?;
-        let vae = Flux2Vae::load(vae_path)?;
+        let arch = {
+            let src = WeightSource::open(dit_path)?;
+            Flux3Config::from_source(&src)?.arch
+        };
+        let dit = match arch {
+            FluxArch::ZImage => DiTModel::ZImage(ZImageDiT::load(dit_path, prefer_q4)?),
+            FluxArch::QwenImage21 => DiTModel::Qwen21(Qwen21DiT::load(dit_path, prefer_q4)?),
+            FluxArch::Flux2 | FluxArch::Flux3 => DiTModel::Flux(Flux3DiT::load(dit_path, prefer_q4)?),
+        };
+        let vae = match arch {
+            FluxArch::QwenImage21 => VaeModel::Qwen21(Qwen21Vae::load(vae_path)?),
+            _ => VaeModel::Flux(Flux2Vae::load(vae_path)?),
+        };
+        let cfg = dit.cfg().clone();
         let mut free_b: usize = 0;
         let mut tot_b: usize = 0;
-        let low_vram = unsafe { rad_hip::hipMemGetInfo(&mut free_b, &mut tot_b) } == rad_hip::HIP_SUCCESS
-            && free_b < 16 * 1024 * 1024 * 1024;
-        let offload_te = dit.cfg.arch == FluxArch::Flux2
-            && dit.cfg.joint_attention_dim >= 15360
-            && (low_vram || std::env::var("RAD_FLUX_OFFLOAD_TE").map(|v| v == "1").unwrap_or(false));
+        let has_mem_info = unsafe { rad_hip::hipMemGetInfo(&mut free_b, &mut tot_b) } == rad_hip::HIP_SUCCESS;
+        let force_offload = std::env::var("RAD_FLUX_OFFLOAD_TE").map(|v| v == "1").unwrap_or(false);
+        let offload_te = force_offload
+            || (has_mem_info && match cfg.arch {
+                FluxArch::Flux2 if cfg.joint_attention_dim >= 15360 => free_b < 16 * 1024 * 1024 * 1024,
+                FluxArch::QwenImage21 => free_b < 10 * 1024 * 1024 * 1024,
+                FluxArch::ZImage => free_b < 6 * 1024 * 1024 * 1024,
+                _ => false,
+            });
         let text_enc = if offload_te {
             None
         } else {
             Some(Flux3TextEncoder::load(
                 text_encoder_path,
                 tokenizer_path,
-                dit.cfg.pad_multiple,
-                dit.cfg.text_out_layers.clone(),
-                dit.cfg.prompt_template,
+                cfg.pad_multiple,
+                cfg.text_out_layers.clone(),
+                cfg.prompt_template,
+                cfg.unpadded_text,
                 prefer_q4,
             )?)
         };
         eprintln!(
             "rad-image {:?} pipeline ready in {:.2}s (flow_map={}, guidance_embed={}, offload_te={}, steps={}, q4={})",
-            dit.cfg.arch,
+            cfg.arch,
             t0.elapsed().as_secs_f64(),
-            dit.cfg.flow_map,
-            dit.cfg.has_guidance_embed,
+            cfg.flow_map,
+            cfg.has_guidance_embed,
             offload_te,
-            dit.cfg.default_steps,
+            cfg.default_steps,
             prefer_q4
         );
         Ok(Self {
@@ -160,12 +285,14 @@ impl Flux3Pipeline {
             self.prompt_cache.push(entry);
             return Ok(out);
         }
+        let cfg = self.dit.cfg().clone();
         let mut te = Flux3TextEncoder::load(
             &self.te_path,
             &self.tok_path,
-            self.dit.cfg.pad_multiple,
-            self.dit.cfg.text_out_layers.clone(),
-            self.dit.cfg.prompt_template,
+            cfg.pad_multiple,
+            cfg.text_out_layers.clone(),
+            cfg.prompt_template,
+            cfg.unpadded_text,
             self.prefer_q4,
         )?;
         let res = te.encode(prompt)?;
@@ -177,16 +304,324 @@ impl Flux3Pipeline {
         Ok(res)
     }
 
-    pub fn generate(&mut self, req: &ImageGenRequest) -> Result<ImageGenResult> {
+    fn ensure_latents(&mut self, lat_elems: usize) -> Result<()> {
+        if lat_elems > self.lat_cap || self.d_latents.is_none() || self.d_pred.is_none() {
+            self.d_latents = None;
+            self.d_pred = None;
+            self.d_latents = Some(dev_alloc(lat_elems * 4)?);
+            self.d_pred = Some(dev_alloc(lat_elems * 4)?);
+            self.lat_cap = lat_elems;
+        }
+        Ok(())
+    }
+
+    fn maybe_dump_latents(d_latents: &DevBuf, lat_elems: usize) -> Result<()> {
+        if let Ok(path) = std::env::var("RAD_FLUX_DUMP_LATENTS") {
+            if !path.is_empty() {
+                let mut host = vec![0u8; lat_elems * 4];
+                dev_copy_to_host(d_latents, &mut host)?;
+                std::fs::write(&path, &host)?;
+            }
+        }
+        Ok(())
+    }
+
+    fn generate_zimage(&mut self, req: &ImageGenRequest) -> Result<ImageGenResult> {
         let t_all = Instant::now();
+        let cfg = self.dit.cfg().clone();
         let width = ((req.width.max(64) + 15) / 16) * 16;
         let height = ((req.height.max(64) + 15) / 16) * 16;
         let lat_w = width / 16;
         let lat_h = height / 16;
         let img_len = lat_h * lat_w;
-        let in_ch = self.dit.cfg.in_channels;
-        let steps = req.steps.unwrap_or(self.dit.cfg.default_steps).max(1);
-        let guidance = req.guidance_scale.unwrap_or(self.dit.cfg.default_guidance);
+        let in_ch = cfg.in_channels;
+        let steps = req.steps.unwrap_or(cfg.default_steps).max(1);
+        let guidance = req.guidance_scale.unwrap_or(cfg.default_guidance);
+        let seed = req.seed.unwrap_or_else(|| {
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos() as u64
+        });
+
+        let t_te = Instant::now();
+        let (cap_embeds, cap_ori_len) = self.encode_prompt(&req.prompt)?;
+        let d_cap = upload_f32(&cap_embeds)?;
+        let use_cfg = guidance > 0.0 + 1e-4;
+        let neg_pack = if use_cfg {
+            let neg_p = req.negative_prompt.as_deref().unwrap_or("");
+            let (ne, nl) = self.encode_prompt(neg_p)?;
+            Some((upload_f32(&ne)?, nl))
+        } else {
+            None
+        };
+        let text_ms = t_te.elapsed().as_secs_f64() * 1000.0;
+
+        let cap_pad_len = ((cap_ori_len + 31) / 32) * 32;
+        let img_pad_len = ((img_len + 31) / 32) * 32;
+        let rope_key = (lat_h, lat_w, cap_pad_len);
+        if self.rope_cache.as_ref().map(|c| c.key != rope_key).unwrap_or(true) {
+            let cap_ids = make_zimage_cap_ids(cap_pad_len);
+            let img_ids = make_zimage_img_ids(lat_h, lat_w, cap_pad_len, img_pad_len);
+            let mut uni_ids = Vec::with_capacity(img_pad_len + cap_pad_len);
+            uni_ids.extend_from_slice(&img_ids);
+            uni_ids.extend_from_slice(&cap_ids);
+            let (cc, cs) = build_4d_rope_tables(&cap_ids, cfg.axes_dims_rope, cfg.rope_theta);
+            let (ic, is) = build_4d_rope_tables(&img_ids, cfg.axes_dims_rope, cfg.rope_theta);
+            let (uc, us) = build_4d_rope_tables(&uni_ids, cfg.axes_dims_rope, cfg.rope_theta);
+            self.rope_cache = Some(RopeCacheEntry {
+                key: rope_key,
+                d_tc: upload_f32(&cc)?,
+                d_ts: upload_f32(&cs)?,
+                d_ic: upload_f32(&ic)?,
+                d_is: upload_f32(&is)?,
+                d_jc: upload_f32(&uc)?,
+                d_js: upload_f32(&us)?,
+            });
+        }
+        let neg_rope = if let Some((_, nl)) = &neg_pack {
+            let ncap_pad = ((*nl + 31) / 32) * 32;
+            let ncap_ids = make_zimage_cap_ids(ncap_pad);
+            let nimg_ids = make_zimage_img_ids(lat_h, lat_w, ncap_pad, img_pad_len);
+            let mut nuni_ids = Vec::with_capacity(img_pad_len + ncap_pad);
+            nuni_ids.extend_from_slice(&nimg_ids);
+            nuni_ids.extend_from_slice(&ncap_ids);
+            let (cc, cs) = build_4d_rope_tables(&ncap_ids, cfg.axes_dims_rope, cfg.rope_theta);
+            let (ic, is) = build_4d_rope_tables(&nimg_ids, cfg.axes_dims_rope, cfg.rope_theta);
+            let (uc, us) = build_4d_rope_tables(&nuni_ids, cfg.axes_dims_rope, cfg.rope_theta);
+            Some((
+                upload_f32(&cc)?, upload_f32(&cs)?,
+                upload_f32(&ic)?, upload_f32(&is)?,
+                upload_f32(&uc)?, upload_f32(&us)?,
+            ))
+        } else {
+            None
+        };
+
+        let lat_elems = img_len * in_ch;
+        let noise = load_noise_f32(FluxArch::ZImage, lat_h, lat_w, in_ch, seed)?;
+        self.ensure_latents(lat_elems)?;
+        let stream = self.dit.stream();
+        let noise_bytes = unsafe { std::slice::from_raw_parts(noise.as_ptr() as *const u8, lat_elems * 4) };
+        dev_copy_from(self.d_latents.as_mut().unwrap(), noise_bytes, Some(stream))?;
+        let mut d_uncond = if use_cfg { Some(dev_alloc(lat_elems * 4)?) } else { None };
+
+        let sched = FlowMatchEulerScheduler::new(cfg.shift, steps);
+        self.dit.reset_txt_cache();
+        let t_den = Instant::now();
+        let rope_ref = self.rope_cache.as_ref().unwrap();
+        let d_latents = self.d_latents.as_mut().unwrap();
+        let d_pred = self.d_pred.as_mut().unwrap();
+        let DiTModel::ZImage(ref mut zdit) = self.dit else { unreachable!() };
+        for i in 0..steps {
+            let (sigma, _, dt) = sched.step_info(i);
+            zdit.forward(
+                d_latents, img_len,
+                &d_cap, cap_ori_len,
+                sigma,
+                &rope_ref.d_tc, &rope_ref.d_ts,
+                &rope_ref.d_ic, &rope_ref.d_is,
+                &rope_ref.d_jc, &rope_ref.d_js,
+                d_pred,
+            )?;
+            if use_cfg {
+                if let (Some((ref d_ncap, nl)), Some((ref ncc, ref ncs, ref nic, ref nis, ref nuc, ref nus)), Some(ref mut d_u)) =
+                    (&neg_pack, &neg_rope, &mut d_uncond)
+                {
+                    zdit.forward(
+                        d_latents, img_len,
+                        d_ncap, *nl,
+                        sigma,
+                        ncc, ncs, nic, nis, nuc, nus,
+                        d_u,
+                    )?;
+                    unsafe {
+                        ops_ext::rad_flux_euler_step(stream, d_latents.ptr as *mut f32, d_pred.ptr as *const f32, -dt * (1.0 + guidance), lat_elems as i32);
+                        ops_ext::rad_flux_euler_step(stream, d_latents.ptr as *mut f32, d_u.ptr as *const f32, dt * guidance, lat_elems as i32);
+                    }
+                }
+            } else {
+                unsafe {
+                    ops_ext::rad_flux_euler_step(stream, d_latents.ptr as *mut f32, d_pred.ptr as *const f32, -dt, lat_elems as i32);
+                }
+            }
+        }
+        unsafe { rad_hip::hipStreamSynchronize(stream) };
+        let denoise_ms = t_den.elapsed().as_secs_f64() * 1000.0;
+        Self::maybe_dump_latents(d_latents, lat_elems)?;
+
+        let t_vae = Instant::now();
+        let (rgb, out_w, out_h) = self.vae.decode_to_rgb(d_latents, lat_h, lat_w)?;
+        let encoded = encode_rgb(&rgb, out_w, out_h, req.format)?;
+        let vae_ms = t_vae.elapsed().as_secs_f64() * 1000.0;
+        let total_ms = t_all.elapsed().as_secs_f64() * 1000.0;
+
+        Ok(ImageGenResult { encoded, width: out_w, height: out_h, seed, format: req.format, text_ms, denoise_ms, vae_ms, total_ms })
+    }
+
+    fn generate_qwen21(&mut self, req: &ImageGenRequest) -> Result<ImageGenResult> {
+        let t_all = Instant::now();
+        let cfg = self.dit.cfg().clone();
+        let width = ((req.width.max(64) + 31) / 32) * 32;
+        let height = ((req.height.max(64) + 31) / 32) * 32;
+        let lat_w = width / 16;
+        let lat_h = height / 16;
+        let img_len = lat_h * lat_w;
+        let in_ch = cfg.in_channels;
+        let steps = req.steps.unwrap_or(cfg.default_steps).max(1);
+        let guidance = req.guidance_scale.unwrap_or(cfg.default_guidance);
+        let seed = req.seed.unwrap_or_else(|| {
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos() as u64
+        });
+
+        let t_te = Instant::now();
+        let (txt_embeds, txt_len) = if let Ok(pe_path) = std::env::var("RAD_FLUX_PE_FILE") {
+            if !pe_path.is_empty() {
+                let bytes = std::fs::read(&pe_path)?;
+                let n = bytes.len() / 4;
+                let mut vals = vec![0.0f32; n];
+                for (i, ch) in bytes.chunks_exact(4).enumerate() {
+                    vals[i] = f32::from_le_bytes([ch[0], ch[1], ch[2], ch[3]]);
+                }
+                let seq = n / cfg.joint_attention_dim;
+                (vals, seq)
+            } else {
+                self.encode_prompt(&req.prompt)?
+            }
+        } else {
+            self.encode_prompt(&req.prompt)?
+        };
+        if let Ok(dump_pe) = std::env::var("RAD_FLUX_DUMP_PE") {
+            if !dump_pe.is_empty() {
+                let raw = unsafe { std::slice::from_raw_parts(txt_embeds.as_ptr() as *const u8, txt_embeds.len() * 4) };
+                let _ = std::fs::write(&dump_pe, raw);
+            }
+        }
+        let d_txt = upload_f32(&txt_embeds)?;
+        let use_cfg = guidance > 1.0 + 1e-4 && req.negative_prompt.is_some();
+        let neg_pack = if use_cfg {
+            let neg_p = req.negative_prompt.as_deref().unwrap_or("");
+            let (ne, nl) = self.encode_prompt(neg_p)?;
+            Some((upload_f32(&ne)?, nl))
+        } else {
+            None
+        };
+        let text_ms = t_te.elapsed().as_secs_f64() * 1000.0;
+
+        let rope_key = (lat_h, lat_w, txt_len);
+        if self.rope_cache.as_ref().map(|c| c.key != rope_key).unwrap_or(true) {
+            let txt_ids = make_qwen21_txt_ids(txt_len);
+            let img_ids = make_qwen21_img_ids(txt_len, lat_h, lat_w);
+            let (tc, ts) = build_4d_rope_tables(&txt_ids, cfg.axes_dims_rope, cfg.rope_theta);
+            let (ic, is) = build_4d_rope_tables(&img_ids, cfg.axes_dims_rope, cfg.rope_theta);
+            self.rope_cache = Some(RopeCacheEntry {
+                key: rope_key,
+                d_tc: upload_f32(&tc)?,
+                d_ts: upload_f32(&ts)?,
+                d_ic: upload_f32(&ic)?,
+                d_is: upload_f32(&is)?,
+                d_jc: dev_alloc(16)?,
+                d_js: dev_alloc(16)?,
+            });
+        }
+        let neg_rope = if let Some((_, nl)) = &neg_pack {
+            let ntxt_ids = make_qwen21_txt_ids(*nl);
+            let nimg_ids = make_qwen21_img_ids(*nl, lat_h, lat_w);
+            let (tc, ts) = build_4d_rope_tables(&ntxt_ids, cfg.axes_dims_rope, cfg.rope_theta);
+            let (ic, is) = build_4d_rope_tables(&nimg_ids, cfg.axes_dims_rope, cfg.rope_theta);
+            Some((upload_f32(&tc)?, upload_f32(&ts)?, upload_f32(&ic)?, upload_f32(&is)?))
+        } else {
+            None
+        };
+
+        let lat_elems = img_len * in_ch;
+        let noise = load_noise_f32(FluxArch::QwenImage21, lat_h, lat_w, in_ch, seed)?;
+        self.ensure_latents(lat_elems)?;
+        let stream = self.dit.stream();
+        let noise_bytes = unsafe { std::slice::from_raw_parts(noise.as_ptr() as *const u8, lat_elems * 4) };
+        dev_copy_from(self.d_latents.as_mut().unwrap(), noise_bytes, Some(stream))?;
+        let mut d_uncond = if use_cfg { Some(dev_alloc(lat_elems * 4)?) } else { None };
+
+        let sched = if let Some(ref sigs) = cfg.sample_sigmas {
+            if req.steps.is_none() || steps == sigs.len() {
+                FlowMatchEulerScheduler::from_sigmas(sigs)
+            } else {
+                FlowMatchEulerScheduler::new_qwen21(img_len, steps)
+            }
+        } else {
+            FlowMatchEulerScheduler::new_qwen21(img_len, steps)
+        };
+        let actual_steps = sched.sigmas.len().saturating_sub(1);
+        self.dit.reset_txt_cache();
+        let t_den = Instant::now();
+        let rope_ref = self.rope_cache.as_ref().unwrap();
+        let d_latents = self.d_latents.as_mut().unwrap();
+        let d_pred = self.d_pred.as_mut().unwrap();
+        let DiTModel::Qwen21(ref mut qdit) = self.dit else { unreachable!() };
+        for i in 0..actual_steps {
+            let (sigma, _, dt) = sched.step_info(i);
+            qdit.forward(
+                d_latents, img_len,
+                &d_txt, txt_len,
+                sigma,
+                &rope_ref.d_tc, &rope_ref.d_ts,
+                &rope_ref.d_ic, &rope_ref.d_is,
+                d_pred,
+            )?;
+            if use_cfg {
+                if let (Some((ref d_ntxt, nl)), Some((ref ntc, ref nts, ref nic, ref nis)), Some(ref mut d_u)) =
+                    (&neg_pack, &neg_rope, &mut d_uncond)
+                {
+                    qdit.forward(
+                        d_latents, img_len,
+                        d_ntxt, *nl,
+                        sigma,
+                        ntc, nts, nic, nis,
+                        d_u,
+                    )?;
+                    unsafe {
+                        ops_ext::rad_flux_euler_step(stream, d_latents.ptr as *mut f32, d_u.ptr as *const f32, dt * (1.0 - guidance), lat_elems as i32);
+                        ops_ext::rad_flux_euler_step(stream, d_latents.ptr as *mut f32, d_pred.ptr as *const f32, dt * guidance, lat_elems as i32);
+                    }
+                }
+            } else {
+                unsafe {
+                    ops_ext::rad_flux_euler_step(stream, d_latents.ptr as *mut f32, d_pred.ptr as *const f32, dt, lat_elems as i32);
+                }
+            }
+        }
+        unsafe { rad_hip::hipStreamSynchronize(stream) };
+        let denoise_ms = t_den.elapsed().as_secs_f64() * 1000.0;
+        Self::maybe_dump_latents(d_latents, lat_elems)?;
+
+        let t_vae = Instant::now();
+        let (rgb, out_w, out_h) = self.vae.decode_to_rgb(d_latents, lat_h, lat_w)?;
+        let encoded = encode_rgb(&rgb, out_w, out_h, req.format)?;
+        let vae_ms = t_vae.elapsed().as_secs_f64() * 1000.0;
+        let total_ms = t_all.elapsed().as_secs_f64() * 1000.0;
+
+        Ok(ImageGenResult { encoded, width: out_w, height: out_h, seed, format: req.format, text_ms, denoise_ms, vae_ms, total_ms })
+    }
+
+    pub fn generate(&mut self, req: &ImageGenRequest) -> Result<ImageGenResult> {
+        match self.dit {
+            DiTModel::ZImage(_) => return self.generate_zimage(req),
+            DiTModel::Qwen21(_) => return self.generate_qwen21(req),
+            DiTModel::Flux(_) => {}
+        }
+        let t_all = Instant::now();
+        let cfg = self.dit.cfg().clone();
+        let width = ((req.width.max(64) + 15) / 16) * 16;
+        let height = ((req.height.max(64) + 15) / 16) * 16;
+        let lat_w = width / 16;
+        let lat_h = height / 16;
+        let img_len = lat_h * lat_w;
+        let in_ch = cfg.in_channels;
+        let steps = req.steps.unwrap_or(cfg.default_steps).max(1);
+        let guidance = req.guidance_scale.unwrap_or(cfg.default_guidance);
         let seed = req.seed.unwrap_or_else(|| {
             std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
@@ -209,7 +644,7 @@ impl Flux3Pipeline {
             eprintln!("[flux3-dbg] txt_embeds len={} tokens={} min={:.4} max={:.4} rms={:.4} nans={}", txt_embeds.len(), txt_len, mn, mx, rms, nans);
         }
         let d_txt = upload_f32(&txt_embeds)?;
-        let use_cfg = !self.dit.cfg.flow_map && !self.dit.cfg.has_guidance_embed && guidance > 1.0 + 1e-4;
+        let use_cfg = !cfg.flow_map && !cfg.has_guidance_embed && guidance > 1.0 + 1e-4;
         let neg_pack = if use_cfg {
             let neg_p = req.negative_prompt.as_deref().unwrap_or("");
             let (ne, nl) = self.encode_prompt(neg_p)?;
@@ -221,38 +656,35 @@ impl Flux3Pipeline {
 
         let mut cond_tokens_all: Vec<f32> = Vec::new();
         let mut cond_ids_all: Vec<[f32; 4]> = Vec::new();
-        for (idx, img_bytes) in req.reference_images.iter().enumerate() {
-            let dyn_img = image::load_from_memory(img_bytes)?;
-            let rw = ((dyn_img.width() as usize).clamp(64, 4096) / 16) * 16;
-            let rh = ((dyn_img.height() as usize).clamp(64, 4096) / 16) * 16;
-            let rgb = dyn_img
-                .resize_exact(rw as u32, rh as u32, image::imageops::FilterType::Lanczos3)
-                .to_rgb8();
-            let (d_c, clh, clw) = self.vae.encode_rgb_to_tokens(rgb.as_raw(), rw, rh)?;
-            let mut host_c = vec![0.0f32; clh * clw * in_ch];
-            let raw = unsafe { std::slice::from_raw_parts_mut(host_c.as_mut_ptr() as *mut u8, host_c.len() * 4) };
-            dev_copy_to_host(&d_c, raw)?;
-            cond_tokens_all.extend_from_slice(&host_c);
-            if self.dit.cfg.arch == FluxArch::Flux2 {
-                cond_ids_all.extend_from_slice(&make_flux2_cond_ids(clh, clw, 10.0 * (1 + idx) as f32));
-            } else {
-                cond_ids_all.extend_from_slice(&make_image_ids(
-                    clh,
-                    clw,
-                    self.dit.cfg.image_rope_scale,
-                    -((1 + idx) as f32),
-                ));
+        if let VaeModel::Flux(ref fvae) = self.vae {
+            for (idx, img_bytes) in req.reference_images.iter().enumerate() {
+                let dyn_img = image::load_from_memory(img_bytes)?;
+                let rw = ((dyn_img.width() as usize).clamp(64, 4096) / 16) * 16;
+                let rh = ((dyn_img.height() as usize).clamp(64, 4096) / 16) * 16;
+                let rgb = dyn_img
+                    .resize_exact(rw as u32, rh as u32, image::imageops::FilterType::Lanczos3)
+                    .to_rgb8();
+                let (d_c, clh, clw) = fvae.encode_rgb_to_tokens(rgb.as_raw(), rw, rh)?;
+                let mut host_c = vec![0.0f32; clh * clw * in_ch];
+                let raw = unsafe { std::slice::from_raw_parts_mut(host_c.as_mut_ptr() as *mut u8, host_c.len() * 4) };
+                dev_copy_to_host(&d_c, raw)?;
+                cond_tokens_all.extend_from_slice(&host_c);
+                if cfg.arch == FluxArch::Flux2 {
+                    cond_ids_all.extend_from_slice(&make_flux2_cond_ids(clh, clw, 10.0 * (1 + idx) as f32));
+                } else {
+                    cond_ids_all.extend_from_slice(&make_image_ids(
+                        clh,
+                        clw,
+                        cfg.image_rope_scale,
+                        -((1 + idx) as f32),
+                    ));
+                }
             }
         }
         let cond_len = cond_ids_all.len();
-        let d_cond_opt = if cond_len > 0 {
-            Some(upload_f32(&cond_tokens_all)?)
-        } else {
-            None
-        };
-
+        let d_cond_opt = if cond_len > 0 { Some(upload_f32(&cond_tokens_all)?) } else { None };
         let (cc_opt, cs_opt) = if cond_len > 0 {
-            let (cc, cs) = build_4d_rope_tables(&cond_ids_all, self.dit.cfg.axes_dims_rope, self.dit.cfg.rope_theta);
+            let (cc, cs) = build_4d_rope_tables(&cond_ids_all, cfg.axes_dims_rope, cfg.rope_theta);
             (Some(upload_f32(&cc)?), Some(upload_f32(&cs)?))
         } else {
             (None, None)
@@ -262,13 +694,13 @@ impl Flux3Pipeline {
             let need_build = self.rope_cache.as_ref().map(|c| c.key != rope_key).unwrap_or(true);
             if need_build {
                 let txt_ids = make_text_ids(txt_len);
-                let img_ids = make_image_ids(lat_h, lat_w, self.dit.cfg.image_rope_scale, 0.0);
-                let (tc, ts) = build_4d_rope_tables(&txt_ids, self.dit.cfg.axes_dims_rope, self.dit.cfg.rope_theta);
-                let (ic, is) = build_4d_rope_tables(&img_ids, self.dit.cfg.axes_dims_rope, self.dit.cfg.rope_theta);
+                let img_ids = make_image_ids(lat_h, lat_w, cfg.image_rope_scale, 0.0);
+                let (tc, ts) = build_4d_rope_tables(&txt_ids, cfg.axes_dims_rope, cfg.rope_theta);
+                let (ic, is) = build_4d_rope_tables(&img_ids, cfg.axes_dims_rope, cfg.rope_theta);
                 let mut joint_ids = Vec::with_capacity(txt_len + img_len);
                 joint_ids.extend_from_slice(&txt_ids);
                 joint_ids.extend_from_slice(&img_ids);
-                let (jc, js) = build_4d_rope_tables(&joint_ids, self.dit.cfg.axes_dims_rope, self.dit.cfg.rope_theta);
+                let (jc, js) = build_4d_rope_tables(&joint_ids, cfg.axes_dims_rope, cfg.rope_theta);
                 self.rope_cache = Some(RopeCacheEntry {
                     key: rope_key,
                     d_tc: upload_f32(&tc)?,
@@ -282,14 +714,14 @@ impl Flux3Pipeline {
             None
         } else {
             let txt_ids = make_text_ids(txt_len);
-            let img_ids = make_image_ids(lat_h, lat_w, self.dit.cfg.image_rope_scale, 0.0);
-            let (tc, ts) = build_4d_rope_tables(&txt_ids, self.dit.cfg.axes_dims_rope, self.dit.cfg.rope_theta);
-            let (ic, is) = build_4d_rope_tables(&img_ids, self.dit.cfg.axes_dims_rope, self.dit.cfg.rope_theta);
+            let img_ids = make_image_ids(lat_h, lat_w, cfg.image_rope_scale, 0.0);
+            let (tc, ts) = build_4d_rope_tables(&txt_ids, cfg.axes_dims_rope, cfg.rope_theta);
+            let (ic, is) = build_4d_rope_tables(&img_ids, cfg.axes_dims_rope, cfg.rope_theta);
             let mut joint_ids = Vec::with_capacity(txt_len + img_len + cond_len);
             joint_ids.extend_from_slice(&txt_ids);
             joint_ids.extend_from_slice(&img_ids);
             joint_ids.extend_from_slice(&cond_ids_all);
-            let (jc, js) = build_4d_rope_tables(&joint_ids, self.dit.cfg.axes_dims_rope, self.dit.cfg.rope_theta);
+            let (jc, js) = build_4d_rope_tables(&joint_ids, cfg.axes_dims_rope, cfg.rope_theta);
             Some(RopeCacheEntry {
                 key: rope_key,
                 d_tc: upload_f32(&tc)?,
@@ -300,69 +732,52 @@ impl Flux3Pipeline {
                 d_js: upload_f32(&js)?,
             })
         };
-        let rope_ref = temp_rope.as_ref().unwrap_or_else(|| self.rope_cache.as_ref().unwrap());
-        let (d_tc, d_ts, d_ic, d_is, d_jc, d_js) = (
-            &rope_ref.d_tc,
-            &rope_ref.d_ts,
-            &rope_ref.d_ic,
-            &rope_ref.d_is,
-            &rope_ref.d_jc,
-            &rope_ref.d_js,
-        );
-
         let neg_rope = if let Some((_, nl)) = &neg_pack {
             let nids = make_text_ids(*nl);
-            let img_ids = make_image_ids(lat_h, lat_w, self.dit.cfg.image_rope_scale, 0.0);
-            let (ntc, nts) = build_4d_rope_tables(&nids, self.dit.cfg.axes_dims_rope, self.dit.cfg.rope_theta);
+            let img_ids = make_image_ids(lat_h, lat_w, cfg.image_rope_scale, 0.0);
+            let (ntc, nts) = build_4d_rope_tables(&nids, cfg.axes_dims_rope, cfg.rope_theta);
             let mut njids = Vec::with_capacity(*nl + img_len + cond_len);
             njids.extend_from_slice(&nids);
             njids.extend_from_slice(&img_ids);
             njids.extend_from_slice(&cond_ids_all);
-            let (njc, njs) = build_4d_rope_tables(&njids, self.dit.cfg.axes_dims_rope, self.dit.cfg.rope_theta);
+            let (njc, njs) = build_4d_rope_tables(&njids, cfg.axes_dims_rope, cfg.rope_theta);
             Some((upload_f32(&ntc)?, upload_f32(&nts)?, upload_f32(&njc)?, upload_f32(&njs)?))
         } else {
             None
         };
 
-        let mut rng = SplitMixRng::new(seed);
         let lat_elems = img_len * in_ch;
-        let mut noise = vec![0.0f32; lat_elems];
-        rng.fill_randn(&mut noise);
-        if lat_elems > self.lat_cap || self.d_latents.is_none() || self.d_pred.is_none() {
-            self.d_latents = Some(dev_alloc(lat_elems * 4)?);
-            self.d_pred = Some(dev_alloc(lat_elems * 4)?);
-            self.lat_cap = lat_elems;
-        }
+        let noise = load_noise_f32(cfg.arch, lat_h, lat_w, in_ch, seed)?;
+        self.ensure_latents(lat_elems)?;
+        let rope_ref = temp_rope.as_ref().unwrap_or_else(|| self.rope_cache.as_ref().unwrap());
+        let (d_tc, d_ts, d_ic, d_is, d_jc, d_js) = (
+            &rope_ref.d_tc, &rope_ref.d_ts, &rope_ref.d_ic, &rope_ref.d_is, &rope_ref.d_jc, &rope_ref.d_js,
+        );
+        let stream = self.dit.stream();
         let d_latents = self.d_latents.as_mut().unwrap();
         let d_pred = self.d_pred.as_mut().unwrap();
         let noise_bytes = unsafe { std::slice::from_raw_parts(noise.as_ptr() as *const u8, lat_elems * 4) };
-        dev_copy_from(d_latents, noise_bytes, Some(self.dit.stream()))?;
-        let mut d_uncond = if use_cfg {
-            Some(dev_alloc(lat_elems * 4)?)
-        } else {
-            None
-        };
+        dev_copy_from(d_latents, noise_bytes, Some(stream))?;
+        let mut d_uncond = if use_cfg { Some(dev_alloc(lat_elems * 4)?) } else { None };
 
-        let sched = if self.dit.cfg.arch == FluxArch::Flux2 {
+        let sched = if cfg.arch == FluxArch::Flux2 {
             FlowMatchEulerScheduler::new_flux2(img_len, steps)
         } else {
-            FlowMatchEulerScheduler::new(self.dit.cfg.shift, steps)
+            FlowMatchEulerScheduler::new(cfg.shift, steps)
         };
-        self.dit.reset_txt_cache();
+        let DiTModel::Flux(ref mut fdit) = self.dit else { unreachable!() };
+        fdit.reset_txt_cache();
         let t_den = Instant::now();
         for i in 0..steps {
             let (t, t_next, dt) = sched.step_info(i);
-            let tgt = if self.dit.cfg.flow_map { Some(t_next) } else { None };
+            let tgt = if cfg.flow_map { Some(t_next) } else { None };
             let cond_arg = d_cond_opt.as_ref().map(|b| (b, cond_len));
-            self.dit.forward(
+            fdit.forward(
                 d_latents, img_len,
                 &d_txt, txt_len,
                 cond_arg,
                 t, tgt, guidance,
-                d_tc, d_ts,
-                d_ic, d_is,
-                cc_opt.as_ref(), cs_opt.as_ref(),
-                d_jc, d_js,
+                d_tc, d_ts, d_ic, d_is, cc_opt.as_ref(), cs_opt.as_ref(), d_jc, d_js,
                 d_pred,
             )?;
             let mut cfg_blended = false;
@@ -370,74 +785,33 @@ impl Flux3Pipeline {
                 if let (Some((ref d_ntxt, nl)), Some((ref d_ntc, ref d_nts, ref d_njc, ref d_njs)), Some(ref mut d_u)) =
                     (&neg_pack, &neg_rope, &mut d_uncond)
                 {
-                    self.dit.forward(
+                    fdit.forward(
                         d_latents, img_len,
                         d_ntxt, *nl,
                         cond_arg,
                         t, None, guidance,
-                        d_ntc, d_nts,
-                        d_ic, d_is,
-                        cc_opt.as_ref(), cs_opt.as_ref(),
-                        d_njc, d_njs,
+                        d_ntc, d_nts, d_ic, d_is, cc_opt.as_ref(), cs_opt.as_ref(), d_njc, d_njs,
                         d_u,
                     )?;
                     unsafe {
-                        ops_ext::rad_flux_euler_step(
-                            self.dit.stream(),
-                            d_latents.ptr as *mut f32,
-                            d_u.ptr as *const f32,
-                            dt * (1.0 - guidance),
-                            (img_len * in_ch) as i32,
-                        );
-                        ops_ext::rad_flux_euler_step(
-                            self.dit.stream(),
-                            d_latents.ptr as *mut f32,
-                            d_pred.ptr as *const f32,
-                            dt * guidance,
-                            (img_len * in_ch) as i32,
-                        );
+                        ops_ext::rad_flux_euler_step(stream, d_latents.ptr as *mut f32, d_u.ptr as *const f32, dt * (1.0 - guidance), lat_elems as i32);
+                        ops_ext::rad_flux_euler_step(stream, d_latents.ptr as *mut f32, d_pred.ptr as *const f32, dt * guidance, lat_elems as i32);
                     }
                     cfg_blended = true;
                 }
             }
             unsafe {
                 if !cfg_blended {
-                    ops_ext::rad_flux_euler_step(
-                        self.dit.stream(),
-                        d_latents.ptr as *mut f32,
-                        d_pred.ptr as *const f32,
-                        dt,
-                        (img_len * in_ch) as i32,
-                    );
+                    ops_ext::rad_flux_euler_step(stream, d_latents.ptr as *mut f32, d_pred.ptr as *const f32, dt, lat_elems as i32);
                 }
                 if dbg {
-                    rad_hip::hipStreamSynchronize(self.dit.stream());
+                    rad_hip::hipStreamSynchronize(stream);
                 }
             }
-            if dbg && (i == 0 || i == steps - 1) {
-                let mut ph = vec![0.0f32; img_len * in_ch];
-                let mut lh = vec![0.0f32; img_len * in_ch];
-                let pb = unsafe { std::slice::from_raw_parts_mut(ph.as_mut_ptr() as *mut u8, ph.len() * 4) };
-                let lb = unsafe { std::slice::from_raw_parts_mut(lh.as_mut_ptr() as *mut u8, lh.len() * 4) };
-                dev_copy_to_host(d_pred, pb)?;
-                dev_copy_to_host(d_latents, lb)?;
-                let stats = |v: &[f32]| -> (f32, f32, f64, usize) {
-                    let (mut mn, mut mx, mut sq, mut na) = (f32::INFINITY, f32::NEG_INFINITY, 0.0f64, 0usize);
-                    for &x in v {
-                        if !x.is_finite() { na += 1; continue; }
-                        if x < mn { mn = x; }
-                        if x > mx { mx = x; }
-                        sq += (x as f64) * (x as f64);
-                    }
-                    (mn, mx, (sq / v.len().max(1) as f64).sqrt(), na)
-                };
-                let sp = stats(&ph);
-                let sl = stats(&lh);
-                eprintln!("[flux3-dbg] step={i} t={t:.4} dt={dt:.4} pred=(min={:.3},max={:.3},rms={:.3},nan={}) lat=(min={:.3},max={:.3},rms={:.3},nan={})", sp.0, sp.1, sp.2, sp.3, sl.0, sl.1, sl.2, sl.3);
-            }
         }
-        unsafe { rad_hip::hipStreamSynchronize(self.dit.stream()) };
+        unsafe { rad_hip::hipStreamSynchronize(stream) };
         let denoise_ms = t_den.elapsed().as_secs_f64() * 1000.0;
+        Self::maybe_dump_latents(d_latents, lat_elems)?;
 
         let t_vae = Instant::now();
         let (rgb, out_w, out_h) = self.vae.decode_to_rgb(d_latents, lat_h, lat_w)?;
@@ -445,17 +819,7 @@ impl Flux3Pipeline {
         let vae_ms = t_vae.elapsed().as_secs_f64() * 1000.0;
         let total_ms = t_all.elapsed().as_secs_f64() * 1000.0;
 
-        Ok(ImageGenResult {
-            encoded,
-            width: out_w,
-            height: out_h,
-            seed,
-            format: req.format,
-            text_ms,
-            denoise_ms,
-            vae_ms,
-            total_ms,
-        })
+        Ok(ImageGenResult { encoded, width: out_w, height: out_h, seed, format: req.format, text_ms, denoise_ms, vae_ms, total_ms })
     }
 }
 

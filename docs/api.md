@@ -13,13 +13,13 @@ All endpoints are served on `--port` (default `6733`). When `--api-key` or `RAD_
 | `POST` | `/v1/messages` | Anthropic Messages (sync & SSE) | System prompts, `thinking`, `tools` / `tool_use` / `tool_result`, `stop_sequences`, `cache_read_input_tokens` |
 | `POST` | `/v1/messages/count_tokens` | Anthropic Token Counting | Exact tokenizer input token count |
 
-## Image Generation & Editing Endpoints (FLUX.3 Klein & FLUX.2)
+## Image Generation & Editing Endpoints (FLUX.3 Klein, FLUX.2, Z-Image-Turbo, Qwen-Image-2.1)
 
 | Method | Endpoint | Style | Description |
 | --- | --- | --- | --- |
 | `POST` | `/v1/images/generations` | OpenAI | Supports `prompt`, `size` (`512x512`, `1024x1024`, `2048x2048`, `3840x2160`, `2k`, `4k`), `steps`, `seed`, `guidance_scale`, `response_format` (`b64_json` / `url`) |
 | `POST` | `/v1/images/edits` | OpenAI | Single/multi-image editing (`image` or `images` as base64, `data:image/...`, or local path) |
-| `POST` | `/fal-ai/flux-3-klein`, `/fal-ai/flux-2-dev`, `/fal-ai/flux-2-klein` | fal.ai | Synchronous JSON response with `images`, `timings`, `seed`, `image_size`, and `image_urls` editing |
+| `POST` | `/fal-ai/flux-3-klein`, `/fal-ai/flux-2-dev`, `/fal-ai/flux-2-klein`, `/fal-ai/z-image-turbo`, `/fal-ai/qwen-image-2.1`, `/fal-ai/qwen-image-2.1-turbo` | fal.ai | Synchronous JSON response with `images`, `timings`, `seed`, `image_size`, and `image_urls` editing |
 | `POST` | `/prompt` | ComfyUI | Submit workflow prompt; returns `prompt_id` |
 | `GET` | `/history/{prompt_id}` | ComfyUI | Poll generation status & output filename |
 | `GET` | `/view` | ComfyUI | Download generated PNG (`?filename=...`) |
@@ -41,7 +41,7 @@ All endpoints are served on `--port` (default `6733`). When `--api-key` or `RAD_
 | Environment Variable | Default | Description |
 | --- | --- | --- |
 | `RAD_MODEL` | *(none)* | Target LLM GGUF or Safetensors directory |
-| `RAD_IMAGE_MODEL` | *(none)* | FLUX.3 Klein or FLUX.2 (`dev` / `klein`) model directory or GGUF path (enables image generation & editing endpoints) |
+| `RAD_IMAGE_MODEL` | *(none)* | FLUX.3 Klein, FLUX.2 (`dev` / `klein`), Z-Image-Turbo, or Qwen-Image-2.1 model directory or GGUF path (enables image generation & editing endpoints) |
 | `RAD_TOKENIZER` | *(auto-detected)* | HuggingFace `tokenizer.json` path |
 | `RAD_DFLASH2` | *(auto-detected)* | DFlash 2 safetensors dir/file |
 | `RAD_DSPARK` | *(auto-detected)* | DSpark drafter GGUF path |

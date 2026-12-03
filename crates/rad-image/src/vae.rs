@@ -250,8 +250,8 @@ struct DownBlock {
 
 pub struct Flux2Vae {
     pub cfg: VaeConfig,
-    bn_mean: DevBuf,
-    bn_var: DevBuf,
+    bn_mean: Option<DevBuf>,
+    bn_var: Option<DevBuf>,
     post_quant_conv: Option<Conv2dW>,
     quant_conv: Option<Conv2dW>,
     dec_conv_in: Conv2dW,
@@ -276,8 +276,16 @@ impl Flux2Vae {
     pub fn load(path: &Path) -> Result<Self> {
         let src = WeightSource::open(path)?;
         let cfg = VaeConfig::from_dir(src.base_dir());
-        let bn_mean = src.load_f32_dev("bn.running_mean")?;
-        let bn_var = src.load_f32_dev("bn.running_var")?;
+        let bn_mean = if src.has_tensor("bn.running_mean") {
+            Some(src.load_f32_dev("bn.running_mean")?)
+        } else {
+            None
+        };
+        let bn_var = if src.has_tensor("bn.running_var") {
+            Some(src.load_f32_dev("bn.running_var")?)
+        } else {
+            None
+        };
         let post_quant_conv = if src.has_tensor("post_quant_conv.weight") {
             Some(Conv2dW::load(&src, "post_quant_conv")?)
         } else {
@@ -374,18 +382,46 @@ impl Flux2Vae {
         let mut w = lat_w * 2;
         let mut sc = self.scratch.lock().map_err(|_| anyhow::anyhow!("vae scratch lock poisoned"))?;
         let p_b = VaeScratch::ensure(&mut sc.b, c_lat * h * w * 4)?;
-        unsafe {
-            ops_ext::rad_vae_bn_unpatchify(
-                s,
-                d_latents_seq.ptr as *const f32,
-                self.bn_mean.ptr as *const f32,
-                self.bn_var.ptr as *const f32,
-                p_b,
-                c_lat as i32,
-                lat_h as i32,
-                lat_w as i32,
-                self.cfg.batch_norm_eps,
-            );
+        if let (Some(ref bm), Some(ref bv)) = (&self.bn_mean, &self.bn_var) {
+            unsafe {
+                ops_ext::rad_vae_bn_unpatchify(
+                    s,
+                    d_latents_seq.ptr as *const f32,
+                    bm.ptr as *const f32,
+                    bv.ptr as *const f32,
+                    p_b,
+                    c_lat as i32,
+                    lat_h as i32,
+                    lat_w as i32,
+                    self.cfg.batch_norm_eps,
+                );
+            }
+        } else {
+            let mut seq_host = vec![0.0f32; lat_h * lat_w * c_lat * 4];
+            let raw = unsafe { std::slice::from_raw_parts_mut(seq_host.as_mut_ptr() as *mut u8, seq_host.len() * 4) };
+            dev_copy_to_host(d_latents_seq, raw)?;
+            let mut chw = vec![0.0f32; c_lat * h * w];
+            let inv_sf = 1.0f32 / self.cfg.scaling_factor;
+            let sh = self.cfg.shift_factor;
+            let hw = h * w;
+            for py in 0..lat_h {
+                for px in 0..lat_w {
+                    let tok = &seq_host[(py * lat_w + px) * (c_lat * 4)..(py * lat_w + px + 1) * (c_lat * 4)];
+                    for dy in 0..2 {
+                        for dx in 0..2 {
+                            let y = py * 2 + dy;
+                            let x = px * 2 + dx;
+                            let sp = y * w + x;
+                            let base = (dy * 2 + dx) * c_lat;
+                            for ch in 0..c_lat {
+                                chw[ch * hw + sp] = tok[base + ch] * inv_sf + sh;
+                            }
+                        }
+                    }
+                }
+            }
+            let raw_chw = unsafe { std::slice::from_raw_parts(chw.as_ptr() as *const u8, chw.len() * 4) };
+            rad_core::weights::dev_copy_from(sc.b.as_mut().unwrap(), raw_chw, Some(s))?;
         }
         let z_in = if let Some(ref pqc) = self.post_quant_conv {
             let p_c = VaeScratch::ensure(&mut sc.c, pqc.cout * h * w * 4)?;
@@ -601,12 +637,15 @@ impl Flux2Vae {
         let lat_w = mw / 2;
         let c_lat = self.cfg.latent_channels;
         let out_seq = dev_alloc(lat_h * lat_w * (c_lat * 4) * 4)?;
+        let (Some(ref bm), Some(ref bv)) = (&self.bn_mean, &self.bn_var) else {
+            anyhow::bail!("VAE encode requires bn running stats");
+        };
         unsafe {
             ops_ext::rad_vae_patchify_bn(
                 s,
                 q_ptr,
-                self.bn_mean.ptr as *const f32,
-                self.bn_var.ptr as *const f32,
+                bm.ptr as *const f32,
+                bv.ptr as *const f32,
                 out_seq.ptr as *mut f32,
                 c_lat as i32,
                 lat_h as i32,

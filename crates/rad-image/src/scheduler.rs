@@ -47,6 +47,40 @@ impl FlowMatchEulerScheduler {
         Self { shift: exp_mu, sigmas }
     }
 
+    pub fn from_sigmas(raw: &[f32]) -> Self {
+        let mut sigmas = raw.to_vec();
+        if sigmas.last().copied().unwrap_or(1.0) != 0.0 {
+            sigmas.push(0.0f32);
+        }
+        Self { shift: 1.0, sigmas }
+    }
+
+    pub fn new_qwen21(img_seq_len: usize, num_steps: usize) -> Self {
+        let n = num_steps.max(1);
+        let m = (0.9f32 - 0.5f32) / (8192.0f32 - 256.0f32);
+        let b = 0.5f32 - m * 256.0f32;
+        let mu = (img_seq_len as f32) * m + b;
+        let exp_mu = mu.exp();
+        let mut sigmas = Vec::with_capacity(n + 1);
+        for i in 0..n {
+            let s = if n == 1 {
+                1.0f32
+            } else {
+                1.0f32 - (i as f32) * (1.0f32 - 1.0f32 / (n as f32)) / ((n - 1) as f32)
+            };
+            let shifted = exp_mu / (exp_mu + (1.0f32 / s.max(1e-6) - 1.0f32));
+            sigmas.push(shifted);
+        }
+        let shift_terminal = 0.02f32;
+        let last_omz = 1.0f32 - *sigmas.last().unwrap_or(&0.02);
+        let scale_factor = last_omz / (1.0f32 - shift_terminal);
+        for s in &mut sigmas {
+            *s = 1.0f32 - (1.0f32 - *s) / scale_factor;
+        }
+        sigmas.push(0.0f32);
+        Self { shift: exp_mu, sigmas }
+    }
+
     pub fn step_info(&self, i: usize) -> (f32, f32, f32) {
         let t = self.sigmas[i];
         let t_next = self.sigmas[i + 1];
@@ -126,6 +160,41 @@ pub fn make_flux2_cond_ids(lat_h: usize, lat_w: usize, t_coord: f32) -> Vec<[f32
     for h in 0..lat_h {
         for w in 0..lat_w {
             ids.push([t_coord, h as f32, w as f32, 0.0]);
+        }
+    }
+    ids
+}
+
+pub fn make_zimage_cap_ids(cap_pad_len: usize) -> Vec<[f32; 4]> {
+    (1..=cap_pad_len).map(|i| [i as f32, 0.0, 0.0, 0.0]).collect()
+}
+
+pub fn make_zimage_img_ids(lat_h: usize, lat_w: usize, cap_pad_len: usize, img_pad_len: usize) -> Vec<[f32; 4]> {
+    let mut ids = Vec::with_capacity(img_pad_len);
+    let t = (cap_pad_len + 1) as f32;
+    for h in 0..lat_h {
+        for w in 0..lat_w {
+            ids.push([t, h as f32, w as f32, 0.0]);
+        }
+    }
+    while ids.len() < img_pad_len {
+        ids.push([0.0, 0.0, 0.0, 0.0]);
+    }
+    ids
+}
+
+pub fn make_qwen21_txt_ids(txt_len: usize) -> Vec<[f32; 4]> {
+    (0..txt_len).map(|i| [i as f32, i as f32, i as f32, 0.0]).collect()
+}
+
+pub fn make_qwen21_img_ids(txt_len: usize, lat_h: usize, lat_w: usize) -> Vec<[f32; 4]> {
+    let mut ids = Vec::with_capacity(lat_h * lat_w);
+    let f = txt_len as f32;
+    let h0 = -((lat_h - lat_h / 2) as isize);
+    let w0 = -((lat_w - lat_w / 2) as isize);
+    for h in 0..lat_h {
+        for w in 0..lat_w {
+            ids.push([f, (h0 + h as isize) as f32, (w0 + w as isize) as f32, 0.0]);
         }
     }
     ids

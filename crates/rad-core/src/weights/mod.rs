@@ -462,6 +462,81 @@ impl WeightSource {
         self.load_linear_gpu(wn, bn, target_fmt)
     }
 
+    pub fn load_linear_gpu_concat(
+        &self,
+        weight_names: &[&str],
+        target_fmt: LinearFormat,
+    ) -> Result<GpuLinear> {
+        if weight_names.is_empty() {
+            anyhow::bail!("load_linear_gpu_concat requires at least one tensor");
+        }
+        if weight_names.len() == 1 {
+            return self.load_linear_gpu(weight_names[0], None, target_fmt);
+        }
+        let mut n_out = 0usize;
+        let mut n_in = 0usize;
+        for &wn in weight_names {
+            let sh = self.tensor_shape(wn)?;
+            if sh.len() < 2 {
+                anyhow::bail!("tensor {wn} rank < 2");
+            }
+            if n_in == 0 {
+                n_in = sh[1];
+            } else if sh[1] != n_in {
+                anyhow::bail!("concat mismatch for {wn}: {} != {n_in}", sh[1]);
+            }
+            n_out += sh[0];
+        }
+        let can_q = (n_in % 32) == 0;
+        match self {
+            Self::Gguf(g, _) => {
+                if !can_q || target_fmt == LinearFormat::F32 {
+                    let mut all = Vec::with_capacity(n_out * n_in);
+                    for &wn in weight_names {
+                        all.extend_from_slice(&self.load_f32(wn)?);
+                    }
+                    return Ok(GpuLinear { w: upload_f32(&all)?, bias: None, fmt: LinearFormat::F32, n_out, n_in });
+                }
+                let mut all_q8 = Vec::with_capacity(n_out * (n_in / 32) * 34);
+                for &wn in weight_names {
+                    let t = g.tensors.get(wn).ok_or_else(|| anyhow!("missing gguf weight {wn}"))?;
+                    let bytes = g.tensor_bytes(wn).ok_or_else(|| anyhow!("missing gguf bytes {wn}"))?;
+                    all_q8.extend_from_slice(&dequant::convert_gguf_to_q8_0(t.ggml_type, bytes));
+                }
+                if target_fmt == LinearFormat::Q4_0 {
+                    Ok(GpuLinear { w: convert_q8_host_to_gpu_q4(&all_q8, n_out, n_in)?, bias: None, fmt: LinearFormat::Q4_0, n_out, n_in })
+                } else {
+                    Ok(GpuLinear { w: upload_bytes(&all_q8)?, bias: None, fmt: LinearFormat::Q8_0, n_out, n_in })
+                }
+            }
+            Self::Safetensors { st, .. } => {
+                let all_bf16 = weight_names.iter().all(|&wn| st.tensor_bytes(wn).map(|(t, _)| t.dtype == "BF16").unwrap_or(false));
+                if all_bf16 && can_q && target_fmt == LinearFormat::Q4_0 {
+                    let mut raw = Vec::with_capacity(n_out * n_in * 2);
+                    for &wn in weight_names {
+                        let (_, bytes) = st.tensor_bytes(wn)?;
+                        raw.extend_from_slice(bytes);
+                    }
+                    let buf = convert_bf16_host_to_gpu_q4(&raw, n_out, n_in)?;
+                    return Ok(GpuLinear { w: buf, bias: None, fmt: LinearFormat::Q4_0, n_out, n_in });
+                }
+                let mut all = Vec::with_capacity(n_out * n_in);
+                for &wn in weight_names {
+                    all.extend_from_slice(&self.load_f32(wn)?);
+                }
+                if !can_q || target_fmt == LinearFormat::F32 {
+                    return Ok(GpuLinear { w: upload_f32(&all)?, bias: None, fmt: LinearFormat::F32, n_out, n_in });
+                }
+                let q8 = dequant::quantize_f32_rows_to_q(&all, false);
+                if target_fmt == LinearFormat::Q4_0 {
+                    Ok(GpuLinear { w: convert_q8_host_to_gpu_q4(&q8, n_out, n_in)?, bias: None, fmt: LinearFormat::Q4_0, n_out, n_in })
+                } else {
+                    Ok(GpuLinear { w: upload_bytes(&q8)?, bias: None, fmt: LinearFormat::Q8_0, n_out, n_in })
+                }
+            }
+        }
+    }
+
     pub fn load_linear_swapped_halves(
         &self,
         weight_name: &str,

@@ -279,7 +279,7 @@ kernel void mtl_gemm_q4_0_b8_sg(
             threadgroup half4* da = reinterpret_cast<threadgroup half4*>(&smA[gm][bk * 32]);
             if (m0 + gm < p.B && b < nblk) {
                 q8_1_blk xb = Xq[ulong(m0 + gm) * ulong(nblk) + ulong(b)];
-                half hd = half(xb.d);
+                half hd = half(xb.d * (1.0f / 256.0f));
                 for (int j = 0; j < 8; ++j) da[j] = half4(xb.q[j]) * hd;
             } else {
                 for (int j = 0; j < 8; ++j) da[j] = half4(0.0h);
@@ -312,7 +312,7 @@ kernel void mtl_gemm_q4_0_b8_sg(
     for (int idx = int(tid); idx < 8 * 32; idx += 128) {
         int m = idx >> 5;
         int n = idx & 31;
-        if (m0 + m < p.B && n0 + n < p.n) Y[ulong(m0 + m) * ulong(p.n) + ulong(n0 + n)] = smC[m][n];
+        if (m0 + m < p.B && n0 + n < p.n) Y[ulong(m0 + m) * ulong(p.n) + ulong(n0 + n)] = smC[m][n] * 256.0f;
     }
 }
 
@@ -343,7 +343,7 @@ kernel void mtl_gemm_q4_0_b16_sg(
             threadgroup half4* da = reinterpret_cast<threadgroup half4*>(&smA[gm][bk * 32]);
             if (m0 + gm < p.B && b < nblk) {
                 q8_1_blk xb = Xq[ulong(m0 + gm) * ulong(nblk) + ulong(b)];
-                half hd = half(xb.d);
+                half hd = half(xb.d * (1.0f / 256.0f));
                 for (int j = 0; j < 8; ++j) da[j] = half4(xb.q[j]) * hd;
             } else {
                 for (int j = 0; j < 8; ++j) da[j] = half4(0.0h);
@@ -379,7 +379,7 @@ kernel void mtl_gemm_q4_0_b16_sg(
     for (int idx = int(tid); idx < 16 * 32; idx += 128) {
         int m = idx >> 5;
         int n = idx & 31;
-        if (m0 + m < p.B && n0 + n < p.n) Y[ulong(m0 + m) * ulong(p.n) + ulong(n0 + n)] = smC[m][n];
+        if (m0 + m < p.B && n0 + n < p.n) Y[ulong(m0 + m) * ulong(p.n) + ulong(n0 + n)] = smC[m][n] * 256.0f;
     }
 }
 
@@ -454,7 +454,7 @@ kernel void mtl_gemm_q4_0_simdgroup(
             int gm = m0 + r;
             if (gm < p.B) {
                 q8_1_blk xb = Xq[ulong(gm) * ulong(nblk) + ulong(b)];
-                half hd = half(xb.d);
+                half hd = half(xb.d * (1.0f / 256.0f));
                 for (int j = 0; j < 8; ++j) {
                     half4 hv = half4(xb.q[j]) * hd;
                     smA[r][j * 4 + 0] = hv.x; smA[r][j * 4 + 1] = hv.y; smA[r][j * 4 + 2] = hv.z; smA[r][j * 4 + 3] = hv.w;
@@ -509,7 +509,7 @@ kernel void mtl_gemm_q4_0_simdgroup(
         int gm = m0 + r;
         int gn = n0 + c;
         if (gm < p.B && gn < p.n) {
-            Y[ulong(gm) * ulong(p.n) + ulong(gn)] = smC[r][c];
+            Y[ulong(gm) * ulong(p.n) + ulong(gn)] = smC[r][c] * 256.0f;
         }
     }
 }
@@ -549,7 +549,7 @@ kernel void mtl_gemm_q4_0_simdgroup_32x64(
         threadgroup half4* da = reinterpret_cast<threadgroup half4*>(&smA[am][abk * 32 + ah2 * 16]);
         if (gm_ld < p.B && ba < nblk) {
             const device q8_1_blk& xb = Xq[ulong(gm_ld) * ulong(nblk) + ulong(ba)];
-            half hd = half(xb.d);
+            half hd = half(xb.d * (1.0f / 256.0f));
             #pragma unroll
             for (int j = 0; j < 4; ++j) da[j] = half4(xb.q[ah2 * 4 + j]) * hd;
         } else {
@@ -604,7 +604,7 @@ kernel void mtl_gemm_q4_0_simdgroup_32x64(
         int gm = m0 + r;
         int gn = n0 + c;
         if (gm < p.B && gn < p.n) {
-            Y[ulong(gm) * ulong(p.n) + ulong(gn)] = smC[r * 64 + c];
+            Y[ulong(gm) * ulong(p.n) + ulong(gn)] = smC[r * 64 + c] * 256.0f;
         }
     }
 }

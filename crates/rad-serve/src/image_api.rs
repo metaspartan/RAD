@@ -126,8 +126,8 @@ pub(crate) fn resolve_flux3_paths(
         mp.to_path_buf()
     } else if mp.join("transformer").is_dir() {
         mp.join("transformer")
-    } else if let Some(p) = find_by_hint(mp, &["flux2", "flux-2", "flux-3", "flux3"], "gguf")
-        .or_else(|| find_by_hint(mp, &["flux2", "flux-2", "flux-3", "flux3"], "safetensors"))
+    } else if let Some(p) = find_by_hint(mp, &["flux2", "flux-2", "flux-3", "flux3", "z-image", "z_image", "qwen-image", "qwen_image"], "gguf")
+        .or_else(|| find_by_hint(mp, &["flux2", "flux-2", "flux-3", "flux3", "z-image", "z_image", "qwen-image", "qwen_image"], "safetensors"))
     {
         p
     } else {
@@ -163,6 +163,8 @@ pub(crate) fn resolve_flux3_paths(
         let te_dir = if te_path.is_dir() { te_path.as_path() } else { te_path.parent().unwrap_or(root) };
         let candidates = [
             te_dir.join("tokenizer.json"),
+            root.join("tokenizer/tokenizer.json"),
+            root.join("processor/tokenizer.json"),
             root.join("text_encoder/tokenizer.json"),
             root.join("tokenizer.json"),
         ];
