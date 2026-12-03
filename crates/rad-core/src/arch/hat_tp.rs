@@ -449,7 +449,8 @@ impl StandardLlm {
             }
         }
 
-        let kv_bytes = max_ctx * cfg.n_head_kv * dh * 2;
+        let kv_tq_bits = Self::detect_kv_tq_bits(dh, load_lm_head);
+        let (k_bytes, v_bytes) = Self::kv_layer_bytes(max_ctx, cfg.n_head_kv, dh, kv_tq_bits);
         let mut kv = Vec::with_capacity(layers.len());
         let mut conv_states: Vec<Option<DevBuf>> = Vec::with_capacity(layers.len());
         let mut gdn_ssm_states: Vec<Option<DevBuf>> = Vec::with_capacity(layers.len());
@@ -500,12 +501,12 @@ impl StandardLlm {
                     }
                     conv_states.push(None);
                     gdn_ssm_states.push(None);
-                    kv.push(StdKvLayer { k: dev_alloc(kv_bytes)?, v: dev_alloc(kv_bytes)? });
+                    kv.push(StdKvLayer { k: dev_alloc(k_bytes)?, v: dev_alloc(v_bytes)? });
                 }
                 StdAttn::Mla(_) => {
                     conv_states.push(None);
                     gdn_ssm_states.push(None);
-                    kv.push(StdKvLayer { k: dev_alloc(kv_bytes)?, v: dev_alloc(kv_bytes)? });
+                    kv.push(StdKvLayer { k: dev_alloc(k_bytes)?, v: dev_alloc(v_bytes)? });
                 }
             }
         }
@@ -568,6 +569,7 @@ impl StandardLlm {
             cfg,
             max_ctx,
             pos: 0,
+            kv_tq_bits,
             layer_offset: l_start,
             has_lm_head: load_lm_head,
             ar_host_buf: vec![0.0f32; max_batch * full_n_embd],
@@ -844,6 +846,7 @@ impl StandardLlm {
         let p = self.pos;
         if self.graph_state == 0 {
             let can_graph = !cfg!(target_os = "macos")
+                && self.kv_tq_bits == 0
                 && self.cfg.n_expert == 0
                 && self.hc.is_none()
                 && self.has_lm_head

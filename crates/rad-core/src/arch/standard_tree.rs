@@ -31,6 +31,183 @@ pub struct StdTreeState {
 }
 
 impl StandardLlm {
+    pub(super) fn detect_kv_tq_bits(head_dim: usize, load_lm_head: bool) -> i32 {
+        if !load_lm_head || !matches!(head_dim, 64 | 128 | 256) {
+            return 0;
+        }
+        let v = std::env::var("RAD_KV_CACHE").unwrap_or_default();
+        match v.trim().to_ascii_lowercase().as_str() {
+            "tq3" | "3" => 3,
+            "tq4" | "4" => 4,
+            _ => 0,
+        }
+    }
+
+    pub(super) fn kv_layer_bytes(max_ctx: usize, n_head_kv: usize, head_dim: usize, tq_bits: i32) -> (usize, usize) {
+        if tq_bits == 3 || tq_bits == 4 {
+            let dl = head_dim / 32;
+            let kw = 1 + dl * (tq_bits as usize + 1);
+            let vw = 1 + dl * (tq_bits as usize);
+            (max_ctx * n_head_kv * kw * 4, max_ctx * n_head_kv * vw * 4)
+        } else {
+            let b = max_ctx * n_head_kv * head_dim * 2;
+            (b, b)
+        }
+    }
+
+    pub fn kv_mode_str(&self) -> &'static str {
+        match self.kv_tq_bits {
+            3 => "tq3",
+            4 => "tq4",
+            _ => "f16",
+        }
+    }
+
+    pub fn kv_compression_ratio(&self) -> f32 {
+        let f16_bytes = (self.cfg.head_dim * 4) as f32;
+        let (kb, vb) = Self::kv_layer_bytes(1, 1, self.cfg.head_dim, self.kv_tq_bits);
+        f16_bytes / ((kb + vb) as f32)
+    }
+
+    pub(super) fn run_kv_store_and_attn(
+        &self,
+        s: rad_hip::HipStream,
+        kv_idx: usize,
+        qn_ptr: *const f32,
+        kn_ptr: *const f32,
+        b: usize,
+        kv_pos0: usize,
+        layer_rope_dim: i32,
+        layer_theta: f32,
+        layer_neox: i32,
+        layer_swa: i32,
+        use_mask: i32,
+        is_decode: bool,
+    ) {
+        let use_tq = self.kv_tq_bits > 0 && use_mask == 0;
+        unsafe {
+            ops_ext::rad_llm_qk_norm_rope_kv(
+                s,
+                self.q_buf.ptr as *mut f32,
+                self.k_buf.ptr as *mut f32,
+                self.v_buf.ptr as *const f32,
+                qn_ptr,
+                kn_ptr,
+                self.kv[kv_idx].k.ptr as *mut u16,
+                self.kv[kv_idx].v.ptr as *mut u16,
+                self.d_pos.ptr as *const i32,
+                self.d_kv_pos.ptr as *const i32,
+                b as i32,
+                self.cfg.n_head as i32,
+                self.cfg.n_head_kv as i32,
+                self.cfg.head_dim as i32,
+                layer_rope_dim,
+                self.max_ctx as i32,
+                layer_theta,
+                self.cfg.rms_eps,
+                layer_neox,
+                self.cfg.norm_weight_offset,
+                if use_tq { 0 } else { 1 },
+            );
+            if use_tq {
+                ops_ext::rad_llm_tq_store_kv(
+                    s,
+                    self.k_buf.ptr as *const f32,
+                    self.v_buf.ptr as *const f32,
+                    self.kv[kv_idx].k.ptr as *mut u32,
+                    self.kv[kv_idx].v.ptr as *mut u32,
+                    self.d_kv_pos.ptr as *const i32,
+                    b as i32,
+                    self.cfg.n_head_kv as i32,
+                    self.cfg.head_dim as i32,
+                    self.kv_tq_bits,
+                );
+                if is_decode {
+                    ops_ext::rad_llm_gqa_decode_tq(
+                        s,
+                        self.q_buf.ptr as *const f32,
+                        self.kv[kv_idx].k.ptr as *const u32,
+                        self.kv[kv_idx].v.ptr as *const u32,
+                        self.attn_out.ptr as *mut f32,
+                        (kv_pos0 + 1) as i32,
+                        self.cfg.n_head as i32,
+                        self.cfg.n_head_kv as i32,
+                        self.cfg.head_dim as i32,
+                        layer_swa,
+                        self.cfg.attn_logit_softcap,
+                        self.kv_tq_bits,
+                    );
+                } else {
+                    ops_ext::rad_llm_gqa_batch_tq(
+                        s,
+                        self.q_buf.ptr as *const f32,
+                        self.kv[kv_idx].k.ptr as *const u32,
+                        self.kv[kv_idx].v.ptr as *const u32,
+                        std::ptr::null(),
+                        self.attn_out.ptr as *mut f32,
+                        kv_pos0 as i32,
+                        b as i32,
+                        self.cfg.n_head as i32,
+                        self.cfg.n_head_kv as i32,
+                        self.cfg.head_dim as i32,
+                        layer_swa,
+                        self.cfg.attn_logit_softcap,
+                        self.kv_tq_bits,
+                        0,
+                    );
+                }
+            } else if is_decode && self.graph_capturing {
+                ops_ext::rad_llm_gqa_decode_dpos(
+                    s,
+                    self.q_buf.ptr as *const f32,
+                    self.kv[kv_idx].k.ptr as *const u16,
+                    self.kv[kv_idx].v.ptr as *const u16,
+                    self.attn_out.ptr as *mut f32,
+                    self.d_kv_pos.ptr as *const i32,
+                    self.cfg.n_head as i32,
+                    self.cfg.n_head_kv as i32,
+                    self.cfg.head_dim as i32,
+                    self.max_ctx as i32,
+                    layer_swa,
+                    self.cfg.attn_logit_softcap,
+                );
+            } else if is_decode {
+                ops_ext::rad_llm_gqa_decode(
+                    s,
+                    self.q_buf.ptr as *const f32,
+                    self.kv[kv_idx].k.ptr as *const u16,
+                    self.kv[kv_idx].v.ptr as *const u16,
+                    self.attn_out.ptr as *mut f32,
+                    (kv_pos0 + 1) as i32,
+                    self.cfg.n_head as i32,
+                    self.cfg.n_head_kv as i32,
+                    self.cfg.head_dim as i32,
+                    self.max_ctx as i32,
+                    layer_swa,
+                    self.cfg.attn_logit_softcap,
+                );
+            } else {
+                ops_ext::rad_llm_gqa_prefill(
+                    s,
+                    self.q_buf.ptr as *const f32,
+                    self.kv[kv_idx].k.ptr as *const u16,
+                    self.kv[kv_idx].v.ptr as *const u16,
+                    self.d_mask.ptr as *const i32,
+                    self.attn_out.ptr as *mut f32,
+                    kv_pos0 as i32,
+                    b as i32,
+                    self.cfg.n_head as i32,
+                    self.cfg.n_head_kv as i32,
+                    self.cfg.head_dim as i32,
+                    self.max_ctx as i32,
+                    layer_swa,
+                    self.cfg.attn_logit_softcap,
+                    use_mask,
+                );
+            }
+        }
+    }
+
     fn ensure_tree_state(&mut self, max_nodes: usize) -> Result<()> {
         let cap = max_nodes.max(64);
         if let Some(ref st) = self.tree_state {
@@ -81,9 +258,21 @@ impl StandardLlm {
     }
 
     pub fn embed_tokens_into_dev(&self, d_toks: *const i32, dst_f32: *mut f32, b: usize) -> Result<()> {
+        self.embed_tokens_into_dev_on(self.stream, d_toks, dst_f32, b)?;
+        unsafe { rad_hip::hipStreamSynchronize(self.stream) };
+        Ok(())
+    }
+
+    pub fn embed_tokens_into_dev_on(
+        &self,
+        stream: rad_hip::HipStream,
+        d_toks: *const i32,
+        dst_f32: *mut f32,
+        b: usize,
+    ) -> Result<()> {
         let rc = unsafe {
             ops_ext::rad_llm_embed_lookup(
-                self.stream,
+                stream,
                 self.tok_embd.ptr as *const u8,
                 d_toks,
                 dst_f32,
@@ -96,8 +285,11 @@ impl StandardLlm {
         if rc != 0 {
             anyhow::bail!("rad_llm_embed_lookup failed rc={rc}");
         }
-        unsafe { rad_hip::hipStreamSynchronize(self.stream) };
         Ok(())
+    }
+
+    pub fn sync_stream(&self) {
+        unsafe { rad_hip::hipStreamSynchronize(self.stream) };
     }
 
     pub fn lm_head_topk64_dev(
@@ -259,6 +451,9 @@ impl StandardLlm {
 
         let neox = if self.cfg.rope_neox { 1 } else { 0 };
         let act_i = self.cfg.act_kind as i32;
+        let can_fuse_q8 = (!cfg!(target_os = "macos") || b == 1) && n_embd <= 8192 && (n_embd & 31) == 0;
+        let mut has_pending_res = false;
+        let mut pending_post_ffn: *const f32 = std::ptr::null();
 
         for li in 0..self.layers.len() {
             let kv_idx = if self.kv.len() == 1 { 0 } else { li };
@@ -276,28 +471,37 @@ impl StandardLlm {
             let layer_theta = if is_swa { self.cfg.rope_theta_local } else { self.cfg.rope_theta };
 
             let layer = &self.layers[li];
-            unsafe {
-                ops_ext::rad_llm_rmsnorm(
-                    s,
-                    self.cur.ptr as *const f32,
-                    layer.attn_norm.ptr as *const f32,
-                    self.norm_buf.ptr as *mut f32,
-                    n_embd_i,
-                    b as i32,
-                    self.cfg.rms_eps,
-                    self.cfg.norm_weight_offset,
-                );
-            }
             let attn_needs_q8 = match &layer.attn {
                 StdAttn::Gqa(gqa) => matches!(gqa.wq.fmt, LinearFormat::Q4_0 | LinearFormat::Q8_0),
                 StdAttn::Gdn(gdn) => matches!(gdn.wqkv.fmt, LinearFormat::Q4_0 | LinearFormat::Q8_0),
                 _ => true,
             };
-            if attn_needs_q8 {
+            let attn_fuse_q8 = if attn_needs_q8 && can_fuse_q8 { 1 } else { 0 };
+            let delta_ptr = if has_pending_res { self.proj_out.ptr as *const f32 } else { std::ptr::null() };
+            let post_ptr = if has_pending_res { pending_post_ffn } else { std::ptr::null() };
+            unsafe {
+                ops_ext::rad_llm_post_res_rmsnorm_q8(
+                    s,
+                    self.cur.ptr as *mut f32,
+                    delta_ptr,
+                    post_ptr,
+                    layer.attn_norm.ptr as *const f32,
+                    self.norm_buf.ptr as *mut f32,
+                    self.xq_buf.ptr,
+                    n_embd_i,
+                    b as i32,
+                    self.cfg.rms_eps,
+                    self.cfg.norm_weight_offset,
+                    attn_fuse_q8,
+                );
+            }
+            if attn_needs_q8 && attn_fuse_q8 == 0 {
                 unsafe {
                     ops::rad_quantize_q8_1(s, self.norm_buf.ptr as *const f32, self.xq_buf.ptr, n_embd_i, b as i32);
                 }
             }
+            has_pending_res = false;
+            pending_post_ffn = std::ptr::null();
 
             match &layer.attn {
                 StdAttn::Gdn(gdn) => {
@@ -381,6 +585,7 @@ impl StandardLlm {
                     let qn_ptr = layer.q_norm.as_ref().map(|d| d.ptr as *const f32).unwrap_or(std::ptr::null());
                     let kn_ptr = layer.k_norm.as_ref().map(|d| d.ptr as *const f32).unwrap_or(std::ptr::null());
                     unsafe {
+                        let use_tq = self.kv_tq_bits > 0;
                         ops_ext::rad_llm_qk_norm_rope_kv(
                             s,
                             self.q_buf.ptr as *mut f32,
@@ -402,24 +607,56 @@ impl StandardLlm {
                             self.cfg.rms_eps,
                             layer_neox,
                             self.cfg.norm_weight_offset,
-                            1,
+                            if use_tq { 0 } else { 1 },
                         );
-                        ops_ext::rad_llm_gqa_tree(
-                            s,
-                            self.q_buf.ptr as *const f32,
-                            self.kv[kv_idx].k.ptr as *const u16,
-                            self.kv[kv_idx].v.ptr as *const u16,
-                            d_anc_ptr,
-                            self.attn_out.ptr as *mut f32,
-                            pos0 as i32,
-                            b as i32,
-                            self.cfg.n_head as i32,
-                            self.cfg.n_head_kv as i32,
-                            self.cfg.head_dim as i32,
-                            self.max_ctx as i32,
-                            layer_swa,
-                            self.cfg.attn_logit_softcap,
-                        );
+                        if use_tq {
+                            ops_ext::rad_llm_tq_store_kv(
+                                s,
+                                self.k_buf.ptr as *const f32,
+                                self.v_buf.ptr as *const f32,
+                                self.kv[kv_idx].k.ptr as *mut u32,
+                                self.kv[kv_idx].v.ptr as *mut u32,
+                                self.d_kv_pos.ptr as *const i32,
+                                b as i32,
+                                self.cfg.n_head_kv as i32,
+                                self.cfg.head_dim as i32,
+                                self.kv_tq_bits,
+                            );
+                            ops_ext::rad_llm_gqa_batch_tq(
+                                s,
+                                self.q_buf.ptr as *const f32,
+                                self.kv[kv_idx].k.ptr as *const u32,
+                                self.kv[kv_idx].v.ptr as *const u32,
+                                d_anc_ptr,
+                                self.attn_out.ptr as *mut f32,
+                                pos0 as i32,
+                                b as i32,
+                                self.cfg.n_head as i32,
+                                self.cfg.n_head_kv as i32,
+                                self.cfg.head_dim as i32,
+                                layer_swa,
+                                self.cfg.attn_logit_softcap,
+                                self.kv_tq_bits,
+                                1,
+                            );
+                        } else {
+                            ops_ext::rad_llm_gqa_tree(
+                                s,
+                                self.q_buf.ptr as *const f32,
+                                self.kv[kv_idx].k.ptr as *const u16,
+                                self.kv[kv_idx].v.ptr as *const u16,
+                                d_anc_ptr,
+                                self.attn_out.ptr as *mut f32,
+                                pos0 as i32,
+                                b as i32,
+                                self.cfg.n_head as i32,
+                                self.cfg.n_head_kv as i32,
+                                self.cfg.head_dim as i32,
+                                self.max_ctx as i32,
+                                layer_swa,
+                                self.cfg.attn_logit_softcap,
+                            );
+                        }
                         if gqa.q_has_gate {
                             ops_ext::rad_llm_elem_gate_mul(
                                 s,
@@ -446,19 +683,32 @@ impl StandardLlm {
                 _ => anyhow::bail!("verify_ubtree supports GQA and GDN attention layers"),
             }
 
-            if let Some(ref pan) = layer.post_attn_norm {
-                unsafe {
-                    ops_ext::rad_llm_rmsnorm(s, self.proj_out.ptr as *const f32, pan.ptr as *const f32, self.proj_out.ptr as *mut f32, n_embd_i, b as i32, self.cfg.rms_eps, self.cfg.norm_weight_offset);
-                }
-            }
+            let pan_ptr = layer.post_attn_norm.as_ref().map(|d| d.ptr as *const f32).unwrap_or(std::ptr::null());
+            let ffn_needs_q8 = match &layer.ffn {
+                StdFfn::Dense(mlp) => matches!(mlp.w_gate.fmt, LinearFormat::Q4_0 | LinearFormat::Q8_0),
+                StdFfn::Moe(_) => false,
+            };
+            let ffn_fuse_q8 = if ffn_needs_q8 && can_fuse_q8 { 1 } else { 0 };
             unsafe {
-                ops_ext::rad_llm_res_add_batch(s, self.cur.ptr as *mut f32, self.proj_out.ptr as *const f32, n_embd_i, b as i32);
-                ops_ext::rad_llm_rmsnorm(s, self.cur.ptr as *const f32, layer.ffn_norm.ptr as *const f32, self.norm_buf.ptr as *mut f32, n_embd_i, b as i32, self.cfg.rms_eps, self.cfg.norm_weight_offset);
+                ops_ext::rad_llm_post_res_rmsnorm_q8(
+                    s,
+                    self.cur.ptr as *mut f32,
+                    self.proj_out.ptr as *const f32,
+                    pan_ptr,
+                    layer.ffn_norm.ptr as *const f32,
+                    self.norm_buf.ptr as *mut f32,
+                    self.xq_buf.ptr,
+                    n_embd_i,
+                    b as i32,
+                    self.cfg.rms_eps,
+                    self.cfg.norm_weight_offset,
+                    ffn_fuse_q8,
+                );
             }
 
             match &layer.ffn {
                 StdFfn::Dense(mlp) => {
-                    if matches!(mlp.w_gate.fmt, LinearFormat::Q4_0 | LinearFormat::Q8_0) {
+                    if ffn_needs_q8 && ffn_fuse_q8 == 0 {
                         unsafe {
                             ops::rad_quantize_q8_1(s, self.norm_buf.ptr as *const f32, self.xq_buf.ptr, n_embd_i, b as i32);
                         }
@@ -519,34 +769,63 @@ impl StandardLlm {
                 }
             }
 
-            if let Some(ref pfn) = layer.post_ffn_norm {
-                unsafe {
-                    ops_ext::rad_llm_rmsnorm(s, self.proj_out.ptr as *const f32, pfn.ptr as *const f32, self.proj_out.ptr as *mut f32, n_embd_i, b as i32, self.cfg.rms_eps, self.cfg.norm_weight_offset);
-                }
-            }
-            unsafe {
-                ops_ext::rad_llm_res_add_batch(s, self.cur.ptr as *mut f32, self.proj_out.ptr as *const f32, n_embd_i, b as i32);
-            }
-
             let state_idx = li + 1;
-            if let Some(ci) = target_layer_ids.iter().position(|&lid| lid + 1 == state_idx) {
+            let cap_ci = target_layer_ids.iter().position(|&lid| lid + 1 == state_idx);
+            if cap_ci.is_none() && li + 1 < self.layers.len() {
+                has_pending_res = true;
+                pending_post_ffn = layer.post_ffn_norm.as_ref().map(|d| d.ptr as *const f32).unwrap_or(std::ptr::null());
+            } else {
+                if let Some(ref pfn) = layer.post_ffn_norm {
+                    unsafe {
+                        ops_ext::rad_llm_rmsnorm(s, self.proj_out.ptr as *const f32, pfn.ptr as *const f32, self.proj_out.ptr as *mut f32, n_embd_i, b as i32, self.cfg.rms_eps, self.cfg.norm_weight_offset);
+                    }
+                }
                 unsafe {
-                    let dst = d_cap_ptr.add(ci * b * n_embd) as *mut core::ffi::c_void;
-                    rad_hip::hipMemcpyAsync(dst, self.cur.ptr, b * n_embd * 4, rad_hip::HIP_MEMCPY_DEVICE_TO_DEVICE, s);
+                    ops_ext::rad_llm_res_add_batch(s, self.cur.ptr as *mut f32, self.proj_out.ptr as *const f32, n_embd_i, b as i32);
+                }
+                if let Some(ci) = cap_ci {
+                    unsafe {
+                        let dst = d_cap_ptr.add(ci * b * n_embd) as *mut core::ffi::c_void;
+                        rad_hip::hipMemcpyAsync(dst, self.cur.ptr, b * n_embd * 4, rad_hip::HIP_MEMCPY_DEVICE_TO_DEVICE, s);
+                    }
                 }
             }
         }
 
+        let head_needs_q8 = match &self.lm_head {
+            Some(head) => matches!(head.fmt, LinearFormat::Q4_0 | LinearFormat::Q8_0),
+            None => self.tok_embd_fmt == 8 || self.tok_embd_fmt == 2,
+        };
+        let head_fuse_q8 = if head_needs_q8 && can_fuse_q8 { 1 } else { 0 };
         unsafe {
-            ops_ext::rad_llm_rmsnorm(s, self.cur.ptr as *const f32, self.out_norm.ptr as *const f32, self.norm_buf.ptr as *mut f32, n_embd_i, b as i32, self.cfg.rms_eps, self.cfg.norm_weight_offset);
+            ops_ext::rad_llm_post_res_rmsnorm_q8(
+                s,
+                self.cur.ptr as *mut f32,
+                std::ptr::null(),
+                std::ptr::null(),
+                self.out_norm.ptr as *const f32,
+                self.norm_buf.ptr as *mut f32,
+                self.xq_buf.ptr,
+                n_embd_i,
+                b as i32,
+                self.cfg.rms_eps,
+                self.cfg.norm_weight_offset,
+                head_fuse_q8,
+            );
         }
         let vocab = self.cfg.vocab_size;
         let logits_ptr = self.tree_state.as_ref().unwrap().d_tree_logits.ptr as *mut f32;
         if let Some(ref head) = self.lm_head {
-            head.matmul(s, self.norm_buf.ptr as *const f32, self.xq_buf.ptr, logits_ptr, b)?;
+            if head_fuse_q8 != 0 {
+                head.matmul_prequant(s, self.xq_buf.ptr, self.norm_buf.ptr as *const f32, logits_ptr, b)?;
+            } else {
+                head.matmul(s, self.norm_buf.ptr as *const f32, self.xq_buf.ptr, logits_ptr, b)?;
+            }
         } else {
             unsafe {
-                ops::rad_quantize_q8_1(s, self.norm_buf.ptr as *const f32, self.xq_buf.ptr, n_embd_i, b as i32);
+                if head_fuse_q8 == 0 {
+                    ops::rad_quantize_q8_1(s, self.norm_buf.ptr as *const f32, self.xq_buf.ptr, n_embd_i, b as i32);
+                }
                 ops::rad_gemm_q8_0_sudot4(s, self.tok_embd.ptr as *const u8, self.xq_buf.ptr, logits_ptr, vocab as i32, n_embd_i, b as i32);
             }
         }
@@ -597,6 +876,12 @@ impl StandardLlm {
     }
 
     pub fn commit_ubtree(&mut self, path: &[i32]) -> Result<()> {
+        self.commit_ubtree_async(path)?;
+        unsafe { rad_hip::hipStreamSynchronize(self.stream) };
+        Ok(())
+    }
+
+    pub fn commit_ubtree_async(&mut self, path: &[i32]) -> Result<()> {
         let n_acc = path.len();
         if n_acc == 0 {
             return Ok(());
@@ -615,17 +900,31 @@ impl StandardLlm {
                     if needs_compact {
                         let kv_idx = if self.kv.len() == 1 { 0 } else { li };
                         unsafe {
-                            ops_ext::rad_llm_kv_compact_tree(
-                                s,
-                                self.kv[kv_idx].k.ptr as *mut u16,
-                                self.kv[kv_idx].v.ptr as *mut u16,
-                                d_path_ptr,
-                                pos0 as i32,
-                                self.max_ctx as i32,
-                                self.cfg.n_head_kv as i32,
-                                self.cfg.head_dim as i32,
-                                n_acc as i32,
-                            );
+                            if self.kv_tq_bits > 0 {
+                                ops_ext::rad_llm_tq_compact_tree(
+                                    s,
+                                    self.kv[kv_idx].k.ptr as *mut u32,
+                                    self.kv[kv_idx].v.ptr as *mut u32,
+                                    d_path_ptr,
+                                    pos0 as i32,
+                                    self.cfg.n_head_kv as i32,
+                                    self.cfg.head_dim as i32,
+                                    self.kv_tq_bits,
+                                    n_acc as i32,
+                                );
+                            } else {
+                                ops_ext::rad_llm_kv_compact_tree(
+                                    s,
+                                    self.kv[kv_idx].k.ptr as *mut u16,
+                                    self.kv[kv_idx].v.ptr as *mut u16,
+                                    d_path_ptr,
+                                    pos0 as i32,
+                                    self.max_ctx as i32,
+                                    self.cfg.n_head_kv as i32,
+                                    self.cfg.head_dim as i32,
+                                    n_acc as i32,
+                                );
+                            }
                         }
                     }
                 }
@@ -661,7 +960,6 @@ impl StandardLlm {
                 _ => {}
             }
         }
-        unsafe { rad_hip::hipStreamSynchronize(s) };
         self.pos = pos0 + n_acc;
         Ok(())
     }

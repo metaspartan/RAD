@@ -37,6 +37,7 @@ try {
         "rad_ops_cuda_stubs.cu",
         "rad_llm.cu",
         "rad_ubtree.cu",
+        "rad_tq.cu",
         "rad_flux.cu"
     )
     $Objs = @()

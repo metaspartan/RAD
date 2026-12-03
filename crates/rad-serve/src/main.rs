@@ -131,6 +131,7 @@ pub(crate) fn print_usage() {
     println!("      --max-seqs <N>             Max concurrent sequences [default: 32] (env: RAD_MAX_SEQS)");
     println!("      --prefill-chunk-size <N>   Chunked prefill tokens per tick [default: 512] (env: RAD_PREFILL_CHUNK_SIZE)");
     println!("      --kv-block-size <N>        Paged KV cache block size [default: 16] (env: RAD_KV_BLOCK_SIZE)");
+    println!("      --kv-cache <MODE>          KV cache format: f16, tq4 (TurboQuant 4-bit), tq3 (TurboQuant 3-bit) [env: RAD_KV_CACHE]");
     println!("  -n, --max-tokens <N>           Max tokens for `rad run` [default: 256]");
     println!("      --api-key <KEY[,KEY2]>     Optional Bearer/X-API-Key auth (env: RAD_API_KEY)");
     println!("      --metrics-auth             Require API key for GET /metrics");
@@ -391,6 +392,11 @@ pub(crate) fn parse_cli() -> anyhow::Result<CliOpts> {
                 idx += 1;
                 kv_block_size = args.get(idx).ok_or_else(|| anyhow::anyhow!("missing --kv-block-size value"))?.parse()?;
             }
+            "--kv-cache" => {
+                idx += 1;
+                let v = args.get(idx).cloned().ok_or_else(|| anyhow::anyhow!("missing --kv-cache value"))?;
+                std::env::set_var("RAD_KV_CACHE", &v);
+            }
             "--no-spec" => {
                 use_spec = false;
             }
@@ -631,11 +637,13 @@ fn resolve_gpu_ids(gpus_arg: &str) -> anyhow::Result<(Vec<i32>, usize)> {
 }
 
 pub(crate) fn load_tokenizer_auto(path: &str) -> anyhow::Result<Tokenizer> {
-    if path.ends_with(".gguf") {
-        rad_image::load_tokenizer_from_gguf(Path::new(path))
+    let mut tok = if path.ends_with(".gguf") {
+        rad_image::load_tokenizer_from_gguf(Path::new(path))?
     } else {
-        Tokenizer::from_file(path).map_err(|e| anyhow::anyhow!("tokenizer {path}: {e}"))
-    }
+        Tokenizer::from_file(path).map_err(|e| anyhow::anyhow!("tokenizer {path}: {e}"))?
+    };
+    let _ = tok.with_truncation(None);
+    Ok(tok)
 }
 
 pub(crate) fn detect_arch(path: &str) -> ArchKind {
@@ -839,8 +847,9 @@ async fn main() -> anyhow::Result<()> {
                             break;
                         }
                     }
-                    engine.commit_ubtree(&path)?;
+                    engine.commit_ubtree_async(&path)?;
                     dr.inject_accepted_path_dev(&engine, &path, pos0)?;
+                    engine.sync_stream();
                     let txt = tokenizer.decode(&emitted, true).unwrap_or_default();
                     if txt.len() > prev_len {
                         print!("{}", &txt[prev_len..]);

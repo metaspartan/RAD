@@ -35,7 +35,12 @@ fn run_bench_standard(opts: &CliOpts, tok_path: &str, arch: ArchKind) -> anyhow:
     };
     let load_s = t0.elapsed().as_secs_f64();
     let spec_mode = if ubt.is_some() { "ubtree" } else { "none" };
-    println!("Loaded {} in {:.2}s (spec={spec_mode}, ctx={})", engine.cfg.arch_name, load_s, opts.ctx);
+    let kv_desc = if engine.kv_tq_bits > 0 {
+        format!("{} ({:.2}x)", engine.kv_mode_str(), engine.kv_compression_ratio())
+    } else {
+        "f16".to_string()
+    };
+    println!("Loaded {} in {:.2}s (spec={spec_mode}, kv={kv_desc}, ctx={})", engine.cfg.arch_name, load_s, opts.ctx);
     println!();
 
     let short_p = format_prompt_for_arch(
@@ -95,7 +100,7 @@ fn run_bench_standard(opts: &CliOpts, tok_path: &str, arch: ArchKind) -> anyhow:
 
     println!("| Benchmark | Result | Details |");
     println!("| --- | --- | --- |");
-    println!("| Cold Load | {:.2} s | spec={spec_mode}, {} |", load_s, engine.cfg.arch_name);
+    println!("| Cold Load | {:.2} s | spec={spec_mode}, kv={kv_desc}, {} |", load_s, engine.cfg.arch_name);
     println!("| Short Prompt TTFT | {:.1} ± {:.1} ms | {} tokens (3 runs) |", ttft_ms, ttft_sd, short_ids.len());
     println!("| pp512 (No-Spec) | {:.1} tok/s | {} tokens |", pp512_tps, pp512_ids.len());
     println!("| pp2048 (No-Spec) | {:.1} tok/s | {} tokens |", pp2048_tps, pp2048_ids.len());
@@ -147,8 +152,9 @@ fn run_bench_standard(opts: &CliOpts, tok_path: &str, arch: ArchKind) -> anyhow:
                     break;
                 }
             }
-            engine.commit_ubtree(&path)?;
+            engine.commit_ubtree_async(&path)?;
             dr.inject_accepted_path_dev(&engine, &path, pos0)?;
+            engine.sync_stream();
             ct = last_pred;
         }
         let mut exact_match = 0usize;
@@ -224,8 +230,9 @@ fn run_bench_standard(opts: &CliOpts, tok_path: &str, arch: ArchKind) -> anyhow:
                     }
                 }
                 let tci0 = Instant::now();
-                engine.commit_ubtree(&path)?;
+                engine.commit_ubtree_async(&path)?;
                 dr.inject_accepted_path_dev(&engine, &path, pos0)?;
+                engine.sync_stream();
                 ci_ms += tci0.elapsed().as_secs_f64() * 1000.0;
                 ct = last_pred;
                 gen += path.len();

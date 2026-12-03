@@ -630,4 +630,58 @@ extern "C" {
         x: *mut f32,
         n: i32,
     ) -> i32;
+    pub fn rad_llm_tq_store_kv(
+        s: HipStream,
+        k_in: *const f32,
+        v_in: *const f32,
+        k_tq: *mut u32,
+        v_tq: *mut u32,
+        d_kv_pos: *const i32,
+        b: i32,
+        n_head_kv: i32,
+        dh: i32,
+        bits: i32,
+    ) -> i32;
+    pub fn rad_llm_gqa_decode_tq(
+        s: HipStream,
+        q: *const f32,
+        k_tq: *const u32,
+        v_tq: *const u32,
+        out: *mut f32,
+        seq_len: i32,
+        n_head: i32,
+        n_head_kv: i32,
+        dh: i32,
+        swa_window: i32,
+        softcap: f32,
+        bits: i32,
+    ) -> i32;
+    pub fn rad_llm_gqa_batch_tq(
+        s: HipStream,
+        q: *const f32,
+        k_tq: *const u32,
+        v_tq: *const u32,
+        d_tree_anc: *const u64,
+        out: *mut f32,
+        pos0: i32,
+        b: i32,
+        n_head: i32,
+        n_head_kv: i32,
+        dh: i32,
+        swa_window: i32,
+        softcap: f32,
+        bits: i32,
+        is_tree: i32,
+    ) -> i32;
+    pub fn rad_llm_tq_compact_tree(
+        s: HipStream,
+        k_tq: *mut u32,
+        v_tq: *mut u32,
+        d_path: *const i32,
+        pos0: i32,
+        n_head_kv: i32,
+        dh: i32,
+        bits: i32,
+        n_acc: i32,
+    ) -> i32;
 }

@@ -233,10 +233,11 @@ Measured on the same AMD Radeon AI PRO R9700 (32 GB) and same `Inkling-2-Mini-UD
 | Cold Load (`ctx=262144`, DFlash 2) | **1.80 s** | On-GPU `Q4_0_SOA` + `hipGraph` capture |
 | Short Prompt TTFT (`24 tok`, `B=1`) | **32.7 ms** | 8-warp LDS WMMA |
 | Prefix-Cached TTFT (`1,645 tok`, `1,639` cached) | **21.2 ms** | Prefix-cache hit + Split-KV FlashAttention |
-| `B=4` Batched DFlash 2 / Hybrid `K=128` | **538.1** / **3,011.4 agg tok/s** | `134.5` / `752.8 tok/s/user` |
-| `B=8` No-Spec / DFlash 2 / Hybrid `K=128` | **643.6** / **791.0** / **3,867.1 agg tok/s** | `80.4` / `98.9` / `483.4 tok/s/user` |
-| `B=16` No-Spec / DFlash 2 / Hybrid `K=64` | **926.3** / **1,174.4** / **4,103.8 agg tok/s** | `57.9` / `73.4` / `256.5 tok/s/user` |
-| `B=32` / `B=64` / `B=128` No-Spec | **1,277.8** / **1,162.2** / **1,856.0 agg tok/s** | Continuous batching + Paged KV |
+| `B=4` Batched DFlash 2 / Hybrid `K=128` | **618.2** / **2,901.4 agg tok/s** | `154.6` / `725.3 tok/s/user` |
+| `B=8` No-Spec / DFlash 2 / Hybrid `K=128` | **620.1** / **964.7** / **3,934.2 agg tok/s** | `77.5` / `120.6` / `491.8 tok/s/user` (`+41.4%` via MoE WMMA) |
+| `B=16` No-Spec / DFlash 2 / Hybrid `K=64` | **954.9** / **1,508.4** / **4,274.4 agg tok/s** | `59.7` / `94.3` / `267.1 tok/s/user` (`10.6 ms` ITL) |
+| `B=32` No-Spec (MoE WMMA `b >= 32`) | **1,671.6 - 1,731.7 agg tok/s** | **`+41.6%` to `+46.7%`** vs prev `1,180.2` (`52.2-54.1 tok/s/user`, `18.5-19.1 ms` ITL) |
+| Single-User Tree Verify (`RAD_TREE_B=16`, GQA-3 Shared KV) | **108.5 tok/s** Prose (`emit=2.73`) | **`+9.8%`** over chain (`98.8 tok/s`), 3x fewer KV reads per block |
 | Live SSE (`B=1` / `B=4` / `B=8` Distinct Prompts, Fused Q8 SWA + 1-Kernel Reset + Adaptive `K`) | **237.7** (`148.7` code) / **265.7** / **381.2 agg tok/s** | **`40.6-43.3 ms`** / **`79.3 ms`** / **`103.0 ms`** TTFT (`+3.8%` `B=1`, `-5.2%` `B=8` TTFT) |
 | Live SSE (`B=1` edit / `B=8` concurrent `temp=0.2`) | **1,074.8** / **3,306.5 agg tok/s** | `100.00%` bit-exact parity at `temp=0.0` |
 
@@ -261,11 +262,21 @@ Native UBTree parallel unigram proposer + CP-factorized residual bigram selector
 
 | Workload (`ctx=4096`) | AR Baseline (`B=1`) | UBTree `N=16` | UBTree `N=24` | UBTree `N=32` | Speedup & Avg Emit |
 | --- | ---: | ---: | ---: | ---: | --- |
-| **Short Prompt TTFT (21 tok)** | `213.3 ms` *(prev)* -> **`102.0 ms`** | **`102.0 ms`** | **`102.1 ms`** | `107.6 ms` | **`2.09x` faster TTFT** via `mma.sync` Q4_0 |
-| **Single-User Code** | `13.2 tok/s` | `58.4 tok/s` (`4.42x`, `emit=6.92`) | `61.9 tok/s` (`4.72x`, `emit=7.86`) | **`63.2 tok/s`** (`17.0ms` draft, `114.2ms` verify) | **`4.80x`** (`emit=8.50`, `64/64` exact) |
+| **Short Prompt TTFT (21 tok)** | `213.3 ms` *(prev)* -> **`100.6 ms`** | **`102.0 ms`** | **`102.1 ms`** | **`100.6 ms`** | **`2.12x` faster TTFT** via `mma.sync` Q4_0 + fused norm+Q8 |
+| **Single-User Code** | `13.2 tok/s` | `58.4 tok/s` (`4.42x`, `emit=6.92`) | `61.9 tok/s` (`4.72x`, `emit=7.86`) | **`63.9 tok/s`** (`16.37ms` draft, `113.2ms` verify, `2.62ms` commit+inj) | **`4.85x`** (`emit=8.45`, `64/64` exact) |
 | **Single-User Code (2K ctx)** | `13.1 tok/s` | `32.7 tok/s` (`2.48x`, `emit=6.42`) | **`50.3 tok/s`** (`20.4ms` draft, `120.6ms` verify) | `47.6 tok/s` (`3.61x`, `emit=7.25`) | **`3.83x`** (`emit=7.25`) |
-| **Single-User Math** | `13.2 tok/s` | `43.7 tok/s` (`3.31x`, `emit=5.19`) | `45.1 tok/s` (`3.44x`, `emit=5.72`) | **`45.9 tok/s`** (`16.8ms` draft, `114.0ms` verify) | **`3.49x`** (`emit=6.15`) |
+| **Single-User Math** | `13.2 tok/s` | `43.7 tok/s` (`3.31x`, `emit=5.19`) | `45.1 tok/s` (`3.44x`, `emit=5.72`) | **`45.9 tok/s`** (`16.41ms` draft, `113.8ms` verify) | **`3.49x`** (`emit=6.15`) |
 | **Single-User Prose** | `13.2 tok/s` | **`31.6 tok/s`** (`16.8ms` draft, `99.1ms` verify) | `30.1 tok/s` (`2.30x`, `emit=3.83`) | `30.7 tok/s` (`2.33x`, `emit=4.13`) | **`2.39x`** (`emit=3.74-4.13`) |
+
+### TurboQuant KV Cache Compression (`--kv-cache f16|tq4|tq3`, CUDA / ROCm / Metal)
+
+Native randomized FWHT + Gaussian Lloyd-Max 3-bit/4-bit centroids + 1-bit QJL unbiased inner-product residual on K and rotated-space V accumulation across CUDA, ROCm, and Metal (supporting single-user decode, prefill, multi-user batching, TP/HAT, and UBTree tree verification/compaction):
+
+| KV Cache Mode (`Qwen3.8-27B-Q4_K_M` + UBTree `N=32`, `dh=256`) | KV Memory Compression | `pp2048` Prefill | UBTree Code (`N=32`) | AR vs UBTree Parity | Generation Quality vs FP16 |
+| --- | ---: | ---: | ---: | ---: | --- |
+| **`f16`** *(baseline)* | `1.00x` (`1024 B/tok/head`) | `513.3 tok/s` | **`63.9 tok/s`** (`4.85x`) | **`64/64` exact** | Reference |
+| **`tq4` (TurboQuant 4-bit + 1-bit QJL)** | **`3.46x`** (`296 B/tok/head`) | `440.2 tok/s` | **`60.6 tok/s`** (`4.74x`) | **`64/64` exact** | **100% character-exact match** vs FP16 |
+| **`tq3` (TurboQuant 3-bit + 1-bit QJL)** | **`4.41x`** (`232 B/tok/head`, `3.62 b/el`) | **`584.0 tok/s`** (**`+13.8%`**) | **`58.1 tok/s`** (`4.54x`, `44.9` Math) | `36/64` exact | Near-identical coherent output (`47/48` chars exact) |
 
 ### DeepSeek-V4.1-Flash-1017 Zero-VRAM Multi-User Continuous Batching & 8-Slot Prefix Cache (`TP=2`, Live HTTP SSE)
 

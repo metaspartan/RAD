@@ -77,6 +77,7 @@ pub struct StandardLlm {
     pub cfg: LlmConfig,
     pub max_ctx: usize,
     pub pos: usize,
+    pub kv_tq_bits: i32,
     pub(super) layer_offset: usize,
     pub(super) has_lm_head: bool,
     pub(super) ar_host_buf: Vec<f32>,
@@ -531,7 +532,8 @@ impl StandardLlm {
             layers.push(layer);
         }
 
-        let kv_bytes = max_ctx * cfg.n_head_kv * cfg.head_dim * 2;
+        let kv_tq_bits = Self::detect_kv_tq_bits(cfg.head_dim, load_lm_head);
+        let (k_bytes, v_bytes) = Self::kv_layer_bytes(max_ctx, cfg.n_head_kv, cfg.head_dim, kv_tq_bits);
         let mut kv = Vec::with_capacity(cfg.n_layer);
         let mut conv_states: Vec<Option<DevBuf>> = Vec::with_capacity(cfg.n_layer);
         let mut gdn_ssm_states: Vec<Option<DevBuf>> = Vec::with_capacity(cfg.n_layer);
@@ -594,15 +596,15 @@ impl StandardLlm {
                     });
                 } else {
                     kv.push(StdKvLayer {
-                        k: dev_alloc(kv_bytes)?,
-                        v: dev_alloc(kv_bytes)?,
+                        k: dev_alloc(k_bytes)?,
+                        v: dev_alloc(v_bytes)?,
                     });
                 }
             }
         } else {
             kv.push(StdKvLayer {
-                k: dev_alloc(kv_bytes)?,
-                v: dev_alloc(kv_bytes)?,
+                k: dev_alloc(k_bytes)?,
+                v: dev_alloc(v_bytes)?,
             });
         }
 
@@ -678,6 +680,7 @@ impl StandardLlm {
             cfg,
             max_ctx,
             pos: 0,
+            kv_tq_bits,
             layer_offset: 0,
             has_lm_head: load_lm_head,
             ar_host_buf: Vec::new(),
@@ -1355,79 +1358,21 @@ impl StandardLlm {
                         let qn_ptr = layer.q_norm.as_ref().map(|d| d.ptr as *const f32).unwrap_or(std::ptr::null());
                         let kn_ptr = layer.k_norm.as_ref().map(|d| d.ptr as *const f32).unwrap_or(std::ptr::null());
                         let mut wo_q8_ready = false;
+                        self.run_kv_store_and_attn(
+                            s,
+                            kv_idx,
+                            qn_ptr,
+                            kn_ptr,
+                            b,
+                            kv_pos0,
+                            layer_rope_dim,
+                            layer_theta,
+                            layer_neox,
+                            layer_swa,
+                            use_mask,
+                            is_decode,
+                        );
                         unsafe {
-                            ops_ext::rad_llm_qk_norm_rope_kv(
-                                s,
-                                self.q_buf.ptr as *mut f32,
-                                self.k_buf.ptr as *mut f32,
-                                self.v_buf.ptr as *const f32,
-                                qn_ptr,
-                                kn_ptr,
-                                self.kv[kv_idx].k.ptr as *mut u16,
-                                self.kv[kv_idx].v.ptr as *mut u16,
-                                self.d_pos.ptr as *const i32,
-                                self.d_kv_pos.ptr as *const i32,
-                                b as i32,
-                                self.cfg.n_head as i32,
-                                self.cfg.n_head_kv as i32,
-                                self.cfg.head_dim as i32,
-                                layer_rope_dim,
-                                self.max_ctx as i32,
-                                layer_theta,
-                                self.cfg.rms_eps,
-                                layer_neox,
-                                self.cfg.norm_weight_offset,
-                                1,
-                            );
-                            if is_decode && self.graph_capturing {
-                                ops_ext::rad_llm_gqa_decode_dpos(
-                                    s,
-                                    self.q_buf.ptr as *const f32,
-                                    self.kv[kv_idx].k.ptr as *const u16,
-                                    self.kv[kv_idx].v.ptr as *const u16,
-                                    self.attn_out.ptr as *mut f32,
-                                    self.d_kv_pos.ptr as *const i32,
-                                    self.cfg.n_head as i32,
-                                    self.cfg.n_head_kv as i32,
-                                    self.cfg.head_dim as i32,
-                                    self.max_ctx as i32,
-                                    layer_swa,
-                                    self.cfg.attn_logit_softcap,
-                                );
-                            } else if is_decode {
-                                ops_ext::rad_llm_gqa_decode(
-                                    s,
-                                    self.q_buf.ptr as *const f32,
-                                    self.kv[kv_idx].k.ptr as *const u16,
-                                    self.kv[kv_idx].v.ptr as *const u16,
-                                    self.attn_out.ptr as *mut f32,
-                                    (kv_pos0 + 1) as i32,
-                                    self.cfg.n_head as i32,
-                                    self.cfg.n_head_kv as i32,
-                                    self.cfg.head_dim as i32,
-                                    self.max_ctx as i32,
-                                    layer_swa,
-                                    self.cfg.attn_logit_softcap,
-                                );
-                            } else {
-                                ops_ext::rad_llm_gqa_prefill(
-                                    s,
-                                    self.q_buf.ptr as *const f32,
-                                    self.kv[kv_idx].k.ptr as *const u16,
-                                    self.kv[kv_idx].v.ptr as *const u16,
-                                    self.d_mask.ptr as *const i32,
-                                    self.attn_out.ptr as *mut f32,
-                                    kv_pos0 as i32,
-                                    b as i32,
-                                    self.cfg.n_head as i32,
-                                    self.cfg.n_head_kv as i32,
-                                    self.cfg.head_dim as i32,
-                                    self.max_ctx as i32,
-                                    layer_swa,
-                                    self.cfg.attn_logit_softcap,
-                                    use_mask,
-                                );
-                            }
                             #[cfg_attr(not(target_os = "macos"), allow(unused_mut))]
                             let mut gqa_rot_fused = false;
                             if gqa.q_has_gate {
@@ -1496,80 +1441,20 @@ impl StandardLlm {
                         )?;
                         let qn_ptr = layer.q_norm.as_ref().map(|d| d.ptr as *const f32).unwrap_or(std::ptr::null());
                         let kn_ptr = layer.k_norm.as_ref().map(|d| d.ptr as *const f32).unwrap_or(std::ptr::null());
-                        unsafe {
-                            ops_ext::rad_llm_qk_norm_rope_kv(
-                                s,
-                                self.q_buf.ptr as *mut f32,
-                                self.k_buf.ptr as *mut f32,
-                                self.v_buf.ptr as *const f32,
-                                qn_ptr,
-                                kn_ptr,
-                                self.kv[kv_idx].k.ptr as *mut u16,
-                                self.kv[kv_idx].v.ptr as *mut u16,
-                                self.d_pos.ptr as *const i32,
-                                self.d_kv_pos.ptr as *const i32,
-                                b as i32,
-                                self.cfg.n_head as i32,
-                                self.cfg.n_head_kv as i32,
-                                self.cfg.head_dim as i32,
-                                layer_rope_dim,
-                                self.max_ctx as i32,
-                                layer_theta,
-                                self.cfg.rms_eps,
-                                layer_neox,
-                                self.cfg.norm_weight_offset,
-                                1,
-                            );
-                            if is_decode && self.graph_capturing {
-                                ops_ext::rad_llm_gqa_decode_dpos(
-                                    s,
-                                    self.q_buf.ptr as *const f32,
-                                    self.kv[kv_idx].k.ptr as *const u16,
-                                    self.kv[kv_idx].v.ptr as *const u16,
-                                    self.attn_out.ptr as *mut f32,
-                                    self.d_kv_pos.ptr as *const i32,
-                                    self.cfg.n_head as i32,
-                                    self.cfg.n_head_kv as i32,
-                                    self.cfg.head_dim as i32,
-                                    self.max_ctx as i32,
-                                    layer_swa,
-                                    self.cfg.attn_logit_softcap,
-                                );
-                            } else if is_decode {
-                                ops_ext::rad_llm_gqa_decode(
-                                    s,
-                                    self.q_buf.ptr as *const f32,
-                                    self.kv[kv_idx].k.ptr as *const u16,
-                                    self.kv[kv_idx].v.ptr as *const u16,
-                                    self.attn_out.ptr as *mut f32,
-                                    (kv_pos0 + 1) as i32,
-                                    self.cfg.n_head as i32,
-                                    self.cfg.n_head_kv as i32,
-                                    self.cfg.head_dim as i32,
-                                    self.max_ctx as i32,
-                                    layer_swa,
-                                    self.cfg.attn_logit_softcap,
-                                );
-                            } else {
-                                ops_ext::rad_llm_gqa_prefill(
-                                    s,
-                                    self.q_buf.ptr as *const f32,
-                                    self.kv[kv_idx].k.ptr as *const u16,
-                                    self.kv[kv_idx].v.ptr as *const u16,
-                                    self.d_mask.ptr as *const i32,
-                                    self.attn_out.ptr as *mut f32,
-                                    kv_pos0 as i32,
-                                    b as i32,
-                                    self.cfg.n_head as i32,
-                                    self.cfg.n_head_kv as i32,
-                                    self.cfg.head_dim as i32,
-                                    self.max_ctx as i32,
-                                    layer_swa,
-                                    self.cfg.attn_logit_softcap,
-                                    use_mask,
-                                );
-                            }
-                        }
+                        self.run_kv_store_and_attn(
+                            s,
+                            kv_idx,
+                            qn_ptr,
+                            kn_ptr,
+                            b,
+                            kv_pos0,
+                            layer_rope_dim,
+                            layer_theta,
+                            layer_neox,
+                            layer_swa,
+                            use_mask,
+                            is_decode,
+                        );
                         mla_a.wo.matmul(s, self.attn_out.ptr as *const f32, self.xq_buf.ptr, self.proj_out.ptr as *mut f32, b)?;
                     }
                 }

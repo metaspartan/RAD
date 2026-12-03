@@ -86,6 +86,7 @@ pub struct UBTreeDrafter {
     uniq_toks_dev: DevBuf,
     uniq_emb: DevBuf,
     fac_mid: DevBuf,
+    fac_mid2: DevBuf,
     pred_f_dev: DevBuf,
     succ_f_dev: DevBuf,
     stream: HipStream,
@@ -258,6 +259,7 @@ impl UBTreeDrafter {
             uniq_toks_dev: dev_alloc(max_uniq * 4)?,
             uniq_emb: dev_alloc(max_uniq * n_embd * 4)?,
             fac_mid: dev_alloc(max_uniq * fac_hidden * 4)?,
+            fac_mid2: dev_alloc(max_uniq * fac_hidden * 4)?,
             pred_f_dev: dev_alloc(max_uniq * rank * 4)?,
             succ_f_dev: dev_alloc(max_uniq * rank * 4)?,
             stream,
@@ -287,9 +289,11 @@ impl UBTreeDrafter {
             dev_copy_from(&mut self.d_kv_pos, pb, Some(s))?;
 
             self.fc.matmul(s, self.inj_feats.ptr as *const f32, self.xq_buf.ptr, self.inj_proj.ptr as *mut f32, chunk)?;
+            let inj_q8 = matches!(self.layers[0].wk.fmt, LinearFormat::Q4_0 | LinearFormat::Q8_0);
+            let inj_fuse_q8 = if inj_q8 && (!cfg!(target_os = "macos") || chunk == 1) && self.n_embd <= 8192 && (self.n_embd & 31) == 0 { 1 } else { 0 };
             unsafe {
-                ops_ext::rad_llm_rmsnorm(s, self.inj_proj.ptr as *const f32, self.hidden_norm.ptr as *const f32, self.inj_norm.ptr as *mut f32, n_embd_i, chunk as i32, self.eps, 0.0);
-                if matches!(self.layers[0].wk.fmt, LinearFormat::Q4_0 | LinearFormat::Q8_0) {
+                ops_ext::rad_llm_post_res_rmsnorm_q8(s, self.inj_proj.ptr as *mut f32, std::ptr::null(), std::ptr::null(), self.hidden_norm.ptr as *const f32, self.inj_norm.ptr as *mut f32, self.xq_buf.ptr, n_embd_i, chunk as i32, self.eps, 0.0, inj_fuse_q8);
+                if inj_q8 && inj_fuse_q8 == 0 {
                     ops::rad_quantize_q8_1(s, self.inj_norm.ptr as *const f32, self.xq_buf.ptr, n_embd_i, chunk as i32);
                 }
             }
@@ -353,9 +357,11 @@ impl UBTreeDrafter {
         dev_copy_from(&mut self.d_pos, pb, Some(s))?;
         dev_copy_from(&mut self.d_kv_pos, pb, Some(s))?;
         self.fc.matmul(s, self.inj_feats.ptr as *const f32, self.xq_buf.ptr, self.inj_proj.ptr as *mut f32, n_tok)?;
+        let inj_q8 = matches!(self.layers[0].wk.fmt, LinearFormat::Q4_0 | LinearFormat::Q8_0);
+        let inj_fuse_q8 = if inj_q8 && (!cfg!(target_os = "macos") || n_tok == 1) && self.n_embd <= 8192 && (self.n_embd & 31) == 0 { 1 } else { 0 };
         unsafe {
-            ops_ext::rad_llm_rmsnorm(s, self.inj_proj.ptr as *const f32, self.hidden_norm.ptr as *const f32, self.inj_norm.ptr as *mut f32, n_embd_i, n_tok as i32, self.eps, 0.0);
-            if matches!(self.layers[0].wk.fmt, LinearFormat::Q4_0 | LinearFormat::Q8_0) {
+            ops_ext::rad_llm_post_res_rmsnorm_q8(s, self.inj_proj.ptr as *mut f32, std::ptr::null(), std::ptr::null(), self.hidden_norm.ptr as *const f32, self.inj_norm.ptr as *mut f32, self.xq_buf.ptr, n_embd_i, n_tok as i32, self.eps, 0.0, inj_fuse_q8);
+            if inj_q8 && inj_fuse_q8 == 0 {
                 ops::rad_quantize_q8_1(s, self.inj_norm.ptr as *const f32, self.xq_buf.ptr, n_embd_i, n_tok as i32);
             }
         }
@@ -418,15 +424,18 @@ impl UBTreeDrafter {
         dev_copy_from(&mut self.d_toks, tb, Some(s))?;
         dev_copy_from(&mut self.d_pos, pb, Some(s))?;
         dev_copy_from(&mut self.d_kv_pos, pb, Some(s))?;
-        unsafe { rad_hip::hipStreamSynchronize(s) };
 
-        target.embed_tokens_into_dev(self.d_toks.ptr as *const i32, self.x.ptr as *mut f32, b)?;
-        unsafe { rad_hip::hipStreamSynchronize(std::ptr::null_mut()) };
+        target.embed_tokens_into_dev_on(s, self.d_toks.ptr as *const i32, self.x.ptr as *mut f32, b)?;
+        let can_fuse_q8 = (!cfg!(target_os = "macos") || b == 1) && n_embd <= 8192 && (n_embd & 31) == 0;
+        let can_act_q8 = !cfg!(target_os = "macos") && (self.n_ff & 31) == 0;
 
-        for l in &self.layers {
+        for (li, l) in self.layers.iter().enumerate() {
+            let attn_q8 = matches!(l.wq.fmt, LinearFormat::Q4_0 | LinearFormat::Q8_0);
+            let attn_fuse = if attn_q8 && can_fuse_q8 { 1 } else { 0 };
+            let delta_in = if li > 0 { self.proj_out.ptr as *const f32 } else { std::ptr::null() };
             unsafe {
-                ops_ext::rad_llm_rmsnorm(s, self.x.ptr as *const f32, l.input_norm.ptr as *const f32, self.x_norm.ptr as *mut f32, n_embd_i, b as i32, self.eps, 0.0);
-                if matches!(l.wq.fmt, LinearFormat::Q4_0 | LinearFormat::Q8_0) {
+                ops_ext::rad_llm_post_res_rmsnorm_q8(s, self.x.ptr as *mut f32, delta_in, std::ptr::null(), l.input_norm.ptr as *const f32, self.x_norm.ptr as *mut f32, self.xq_buf.ptr, n_embd_i, b as i32, self.eps, 0.0, attn_fuse);
+                if attn_q8 && attn_fuse == 0 {
                     ops::rad_quantize_q8_1(s, self.x_norm.ptr as *const f32, self.xq_buf.ptr, n_embd_i, b as i32);
                 }
             }
@@ -477,36 +486,40 @@ impl UBTreeDrafter {
                 );
             }
             l.wo.matmul(s, self.attn_out.ptr as *const f32, self.xq_buf.ptr, self.proj_out.ptr as *mut f32, b)?;
+            let ffn_q8 = matches!(l.w_gate.fmt, LinearFormat::Q4_0 | LinearFormat::Q8_0);
+            let ffn_fuse = if ffn_q8 && can_fuse_q8 { 1 } else { 0 };
             unsafe {
-                ops_ext::rad_llm_res_add_batch(s, self.x.ptr as *mut f32, self.proj_out.ptr as *const f32, n_embd_i, b as i32);
-                ops_ext::rad_llm_rmsnorm(s, self.x.ptr as *const f32, l.post_attn_norm.ptr as *const f32, self.x_norm.ptr as *mut f32, n_embd_i, b as i32, self.eps, 0.0);
-                if matches!(l.w_gate.fmt, LinearFormat::Q4_0 | LinearFormat::Q8_0) {
+                ops_ext::rad_llm_post_res_rmsnorm_q8(s, self.x.ptr as *mut f32, self.proj_out.ptr as *const f32, std::ptr::null(), l.post_attn_norm.ptr as *const f32, self.x_norm.ptr as *mut f32, self.xq_buf.ptr, n_embd_i, b as i32, self.eps, 0.0, ffn_fuse);
+                if ffn_q8 && ffn_fuse == 0 {
                     ops::rad_quantize_q8_1(s, self.x_norm.ptr as *const f32, self.xq_buf.ptr, n_embd_i, b as i32);
                 }
             }
             l.w_gate.matmul_prequant(s, self.xq_buf.ptr, self.x_norm.ptr as *const f32, self.gate_buf.ptr as *mut f32, b)?;
             l.w_up.matmul_prequant(s, self.xq_buf.ptr, self.x_norm.ptr as *const f32, self.up_buf.ptr as *mut f32, b)?;
+            let dn_q8 = matches!(l.w_down.fmt, LinearFormat::Q4_0 | LinearFormat::Q8_0) && can_act_q8;
             unsafe {
                 ops_ext::rad_llm_act_mul_q8(
                     s,
                     self.gate_buf.ptr as *const f32,
                     self.up_buf.ptr as *const f32,
                     self.act_buf.ptr as *mut f32,
-                    std::ptr::null_mut(),
+                    self.xq_buf.ptr,
                     self.n_ff as i32,
                     b as i32,
                     0,
-                    0,
+                    if dn_q8 { 1 } else { 0 },
                 );
             }
-            l.w_down.matmul(s, self.act_buf.ptr as *const f32, self.xq_buf.ptr, self.proj_out.ptr as *mut f32, b)?;
-            unsafe {
-                ops_ext::rad_llm_res_add_batch(s, self.x.ptr as *mut f32, self.proj_out.ptr as *const f32, n_embd_i, b as i32);
+            if dn_q8 {
+                l.w_down.matmul_prequant(s, self.xq_buf.ptr, self.act_buf.ptr as *const f32, self.proj_out.ptr as *mut f32, b)?;
+            } else {
+                l.w_down.matmul(s, self.act_buf.ptr as *const f32, self.xq_buf.ptr, self.proj_out.ptr as *mut f32, b)?;
             }
         }
 
+        let final_delta = if !self.layers.is_empty() { self.proj_out.ptr as *const f32 } else { std::ptr::null() };
         unsafe {
-            ops_ext::rad_llm_rmsnorm(s, self.x.ptr as *const f32, self.output_norm.ptr as *const f32, self.h_out.ptr as *mut f32, n_embd_i, b as i32, self.eps, 0.0);
+            ops_ext::rad_llm_post_res_rmsnorm_q8(s, self.x.ptr as *mut f32, final_delta, std::ptr::null(), self.output_norm.ptr as *const f32, self.h_out.ptr as *mut f32, std::ptr::null_mut(), n_embd_i, b as i32, self.eps, 0.0, 0);
         }
         let h_pred_ptr = unsafe { (self.h_out.ptr as *const f32).add(n_embd) };
         self.sel_hidden_proj.matmul(s, h_pred_ptr, self.xq_buf.ptr, self.h_gate.ptr as *mut f32, depth_count)?;
@@ -534,19 +547,30 @@ impl UBTreeDrafter {
         let u_cnt = uniq_ids.len();
         let ub = unsafe { std::slice::from_raw_parts(uniq_ids.as_ptr() as *const u8, u_cnt * 4) };
         dev_copy_from(&mut self.uniq_toks_dev, ub, Some(s))?;
-        unsafe { rad_hip::hipStreamSynchronize(s) };
-
-        target.embed_tokens_into_dev(self.uniq_toks_dev.ptr as *const i32, self.uniq_emb.ptr as *mut f32, u_cnt)?;
-        unsafe { rad_hip::hipStreamSynchronize(std::ptr::null_mut()) };
+        target.embed_tokens_into_dev_on(s, self.uniq_toks_dev.ptr as *const i32, self.uniq_emb.ptr as *mut f32, u_cnt)?;
 
         let fac_h = self.pred_in.n_out;
-        self.pred_in.matmul(s, self.uniq_emb.ptr as *const f32, self.xq_buf.ptr, self.fac_mid.ptr as *mut f32, u_cnt)?;
-        unsafe { ops_ext::rad_llm_silu(s, self.fac_mid.ptr as *mut f32, (u_cnt * fac_h) as i32); }
-        self.pred_out.matmul(s, self.fac_mid.ptr as *const f32, self.xq_buf.ptr, self.pred_f_dev.ptr as *mut f32, u_cnt)?;
+        let share_q8 = matches!(self.pred_in.fmt, LinearFormat::Q4_0 | LinearFormat::Q8_0)
+            && matches!(self.succ_in.fmt, LinearFormat::Q4_0 | LinearFormat::Q8_0);
+        if share_q8 {
+            unsafe { ops::rad_quantize_q8_1(s, self.uniq_emb.ptr as *const f32, self.xq_buf.ptr, n_embd_i, u_cnt as i32); }
+            self.pred_in.matmul_prequant(s, self.xq_buf.ptr, self.uniq_emb.ptr as *const f32, self.fac_mid.ptr as *mut f32, u_cnt)?;
+            self.succ_in.matmul_prequant(s, self.xq_buf.ptr, self.uniq_emb.ptr as *const f32, self.fac_mid2.ptr as *mut f32, u_cnt)?;
+            unsafe {
+                ops_ext::rad_llm_silu(s, self.fac_mid.ptr as *mut f32, (u_cnt * fac_h) as i32);
+                ops_ext::rad_llm_silu(s, self.fac_mid2.ptr as *mut f32, (u_cnt * fac_h) as i32);
+            }
+            self.pred_out.matmul(s, self.fac_mid.ptr as *const f32, self.xq_buf.ptr, self.pred_f_dev.ptr as *mut f32, u_cnt)?;
+            self.succ_out.matmul(s, self.fac_mid2.ptr as *const f32, self.xq_buf.ptr, self.succ_f_dev.ptr as *mut f32, u_cnt)?;
+        } else {
+            self.pred_in.matmul(s, self.uniq_emb.ptr as *const f32, self.xq_buf.ptr, self.fac_mid.ptr as *mut f32, u_cnt)?;
+            unsafe { ops_ext::rad_llm_silu(s, self.fac_mid.ptr as *mut f32, (u_cnt * fac_h) as i32); }
+            self.pred_out.matmul(s, self.fac_mid.ptr as *const f32, self.xq_buf.ptr, self.pred_f_dev.ptr as *mut f32, u_cnt)?;
 
-        self.succ_in.matmul(s, self.uniq_emb.ptr as *const f32, self.xq_buf.ptr, self.fac_mid.ptr as *mut f32, u_cnt)?;
-        unsafe { ops_ext::rad_llm_silu(s, self.fac_mid.ptr as *mut f32, (u_cnt * fac_h) as i32); }
-        self.succ_out.matmul(s, self.fac_mid.ptr as *const f32, self.xq_buf.ptr, self.succ_f_dev.ptr as *mut f32, u_cnt)?;
+            self.succ_in.matmul(s, self.uniq_emb.ptr as *const f32, self.xq_buf.ptr, self.fac_mid.ptr as *mut f32, u_cnt)?;
+            unsafe { ops_ext::rad_llm_silu(s, self.fac_mid.ptr as *mut f32, (u_cnt * fac_h) as i32); }
+            self.succ_out.matmul(s, self.fac_mid.ptr as *const f32, self.xq_buf.ptr, self.succ_f_dev.ptr as *mut f32, u_cnt)?;
+        }
         unsafe { rad_hip::hipStreamSynchronize(s) };
 
         let mut pred_f = vec![0.0f32; u_cnt * rank];
@@ -587,9 +611,23 @@ impl UBTreeDrafter {
                     let cid = cand_ids_64[d * 64 + c];
                     let cu = uniq_map[&cid];
                     let sf = &succ_f[cu * rank..(cu + 1) * rank];
-                    let mut dot = 0.0f32;
-                    for r in 0..rank {
+                    let mut d0 = 0.0f32;
+                    let mut d1 = 0.0f32;
+                    let mut d2 = 0.0f32;
+                    let mut d3 = 0.0f32;
+                    let chunks = rank & !3;
+                    let mut r = 0usize;
+                    while r < chunks {
+                        d0 += state_vec[r] * sf[r];
+                        d1 += state_vec[r + 1] * sf[r + 1];
+                        d2 += state_vec[r + 2] * sf[r + 2];
+                        d3 += state_vec[r + 3] * sf[r + 3];
+                        r += 4;
+                    }
+                    let mut dot = (d0 + d1) + (d2 + d3);
+                    while r < rank {
                         dot += state_vec[r] * sf[r];
+                        r += 1;
                     }
                     let sc = alpha * unary_vals_64[d * 64 + c] + lam * dot;
                     row_logits[c] = sc;

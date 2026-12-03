@@ -687,6 +687,202 @@ __global__ void attn_tree_k(
     }
 }
 
+template <int IS_Q8KV>
+__global__ void attn_tree_gqa3_k(
+    const float* __restrict__ Q,
+    const float* __restrict__ R,
+    const float* __restrict__ sinks,
+    const float* __restrict__ rel_bias,
+    const void* __restrict__ k_cache,
+    const void* __restrict__ v_cache,
+    const __half* __restrict__ k_scale,
+    const __half* __restrict__ v_scale,
+    const float* __restrict__ gate,
+    const int* __restrict__ d_pos0,
+    const int* __restrict__ tree_depth,
+    const uint32_t* __restrict__ tree_anc,
+    void* __restrict__ out_buf,
+    int n_head, int n_head_kv, int dh, int d_rel, int rel_extent,
+    int swa_window, int is_swa, int out_q8, int max_ctx, int B
+) {
+    int kv_h = blockIdx.x;
+    int bt0 = blockIdx.y * 2;
+    if (kv_h >= n_head_kv || bt0 >= B) return;
+    int nt = min(2, B - bt0);
+    int bt1 = bt0 + min(1, nt - 1);
+    int h0 = kv_h * 3;
+    int tid = threadIdx.x;
+    int wid = tid >> 5;
+    int lane = tid & 31;
+    int q_dim = n_head * dh;
+    int r_dim = n_head * d_rel;
+    const float LOG2E = 1.4426950408889634f;
+    float q_scale = rsqrtf((float)dh) * LOG2E;
+
+    int pos0 = *d_pos0;
+    int t_start = is_swa ? max(0, pos0 - swa_window + 1) : 0;
+    size_t head_slot_base = (size_t)kv_h * max_ctx;
+
+    float4 qv0[3], qv1[3];
+    float rr0[3], rr1[3];
+    float sk0[3], sk1[3];
+    float m0[3], l0[3], m1[3], l1[3];
+    float4 o0[3], o1[3];
+#pragma unroll
+    for (int g = 0; g < 3; ++g) {
+        int h = h0 + g;
+        float4 a = reinterpret_cast<const float4*>(Q + (size_t)bt0 * q_dim + (size_t)h * 128)[lane];
+        float4 b = reinterpret_cast<const float4*>(Q + (size_t)bt1 * q_dim + (size_t)h * 128)[lane];
+        a.x *= q_scale; a.y *= q_scale; a.z *= q_scale; a.w *= q_scale;
+        b.x *= q_scale; b.y *= q_scale; b.z *= q_scale; b.w *= q_scale;
+        qv0[g] = a;
+        qv1[g] = b;
+        rr0[g] = (lane < d_rel) ? (R[(size_t)bt0 * r_dim + (size_t)h * d_rel + lane] * LOG2E) : 0.0f;
+        rr1[g] = (lane < d_rel) ? (R[(size_t)bt1 * r_dim + (size_t)h * d_rel + lane] * LOG2E) : 0.0f;
+        sk0[g] = sinks[(size_t)bt0 * n_head + h] * LOG2E;
+        sk1[g] = sinks[(size_t)bt1 * n_head + h] * LOG2E;
+        m0[g] = (wid == 0) ? 0.0f : -1e30f;
+        l0[g] = (wid == 0) ? 1.0f : 0.0f;
+        m1[g] = (wid == 0) ? 0.0f : -1e30f;
+        l1[g] = (wid == 0) ? 1.0f : 0.0f;
+        o0[g] = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+        o1[g] = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+    }
+
+    int dep0 = tree_depth[bt0];
+    int dep1 = tree_depth[bt1];
+    uint32_t anc0 = tree_anc[bt0];
+    uint32_t anc1 = tree_anc[bt1];
+
+    const int8_t* kc8 = (const int8_t*)k_cache + head_slot_base * 128;
+    const int8_t* vc8 = (const int8_t*)v_cache + head_slot_base * 128;
+    const __half* kc16 = (const __half*)k_cache + head_slot_base * 128;
+    const __half* vc16 = (const __half*)v_cache + head_slot_base * 128;
+    const __half* ks_base = IS_Q8KV ? (k_scale + head_slot_base) : nullptr;
+    const __half* vs_base = IS_Q8KV ? (v_scale + head_slot_base) : nullptr;
+
+    for (int t = t_start + wid; t < pos0; t += 8) {
+        int kv_slot = is_swa ? (t % max_ctx) : t;
+        float4 kv, vv;
+        if constexpr (IS_Q8KV) {
+            kv = tree_load_q8kv4(kc8, (size_t)kv_slot, lane, __half2float(ks_base[kv_slot]));
+            vv = tree_load_q8kv4(vc8, (size_t)kv_slot, lane, __half2float(vs_base[kv_slot]));
+        } else {
+            kv = tree_load_f16kv4(kc16, (size_t)kv_slot, lane);
+            vv = tree_load_f16kv4(vc16, (size_t)kv_slot, lane);
+        }
+
+        int d0 = pos0 + dep0 - t;
+        if (!is_swa || d0 < swa_window) {
+            float rb = (d0 < rel_extent && lane < d_rel) ? rel_bias[(size_t)d0 * d_rel + lane] : 0.0f;
+#pragma unroll
+            for (int g = 0; g < 3; ++g) {
+                float s = tree_warp_sum32_all(tree_dot4(qv0[g], kv) + rb * rr0[g]) - sk0[g];
+                tree_attn_step(s, vv, m0[g], l0[g], o0[g]);
+            }
+        }
+        if (nt > 1) {
+            int d1 = pos0 + dep1 - t;
+            if (!is_swa || d1 < swa_window) {
+                float rb = (d1 < rel_extent && lane < d_rel) ? rel_bias[(size_t)d1 * d_rel + lane] : 0.0f;
+#pragma unroll
+                for (int g = 0; g < 3; ++g) {
+                    float s = tree_warp_sum32_all(tree_dot4(qv1[g], kv) + rb * rr1[g]) - sk1[g];
+                    tree_attn_step(s, vv, m1[g], l1[g], o1[g]);
+                }
+            }
+        }
+    }
+
+    for (int j = wid; j < B; j += 8) {
+        uint32_t bit = 1u << (uint32_t)j;
+        int kv_slot = is_swa ? ((pos0 + j) % max_ctx) : (pos0 + j);
+        int dj = tree_depth[j];
+        float4 kv, vv;
+        if constexpr (IS_Q8KV) {
+            kv = tree_load_q8kv4(kc8, (size_t)kv_slot, lane, __half2float(ks_base[kv_slot]));
+            vv = tree_load_q8kv4(vc8, (size_t)kv_slot, lane, __half2float(vs_base[kv_slot]));
+        } else {
+            kv = tree_load_f16kv4(kc16, (size_t)kv_slot, lane);
+            vv = tree_load_f16kv4(vc16, (size_t)kv_slot, lane);
+        }
+
+        if ((anc0 & bit) != 0u) {
+            int d0 = dep0 - dj;
+            float rb = (d0 < rel_extent && lane < d_rel) ? rel_bias[(size_t)d0 * d_rel + lane] : 0.0f;
+#pragma unroll
+            for (int g = 0; g < 3; ++g) {
+                float s = tree_warp_sum32_all(tree_dot4(qv0[g], kv) + rb * rr0[g]) - sk0[g];
+                tree_attn_step(s, vv, m0[g], l0[g], o0[g]);
+            }
+        }
+        if (nt > 1 && (anc1 & bit) != 0u) {
+            int d1 = dep1 - dj;
+            float rb = (d1 < rel_extent && lane < d_rel) ? rel_bias[(size_t)d1 * d_rel + lane] : 0.0f;
+#pragma unroll
+            for (int g = 0; g < 3; ++g) {
+                float s = tree_warp_sum32_all(tree_dot4(qv1[g], kv) + rb * rr1[g]) - sk1[g];
+                tree_attn_step(s, vv, m1[g], l1[g], o1[g]);
+            }
+        }
+    }
+
+    __shared__ float sm_m[6][8];
+    __shared__ float sm_l[6][8];
+    __shared__ float sm_o[6][8][128];
+#pragma unroll
+    for (int g = 0; g < 3; ++g) {
+        if (lane == 0) {
+            sm_m[g][wid] = m0[g]; sm_l[g][wid] = l0[g];
+            sm_m[3 + g][wid] = m1[g]; sm_l[3 + g][wid] = l1[g];
+        }
+        reinterpret_cast<float4*>(sm_o[g][wid])[lane] = o0[g];
+        reinterpret_cast<float4*>(sm_o[3 + g][wid])[lane] = o1[g];
+    }
+    __syncthreads();
+
+    if (wid < nt * 3) {
+        int q_idx = wid / 3;
+        int g = wid % 3;
+        int h = h0 + g;
+        int bt = bt0 + q_idx;
+        int d0 = lane, d1 = lane + 32, d2 = lane + 64, d3 = lane + 96;
+        float gm = sm_m[wid][0];
+#pragma unroll
+        for (int w = 1; w < 8; ++w) gm = fmaxf(gm, sm_m[wid][w]);
+        float gl = 0.0f, go0 = 0.0f, go1 = 0.0f, go2 = 0.0f, go3 = 0.0f;
+#pragma unroll
+        for (int w = 0; w < 8; ++w) {
+            float sc = exp2f(sm_m[wid][w] - gm);
+            gl += sm_l[wid][w] * sc;
+            go0 = fmaf(sm_o[wid][w][d0], sc, go0);
+            go1 = fmaf(sm_o[wid][w][d1], sc, go1);
+            go2 = fmaf(sm_o[wid][w][d2], sc, go2);
+            go3 = fmaf(sm_o[wid][w][d3], sc, go3);
+        }
+        float inv_l = 1.0f / gl;
+        float r0 = go0 * inv_l, r1 = go1 * inv_l, r2 = go2 * inv_l, r3 = go3 * inv_l;
+        if (gate != nullptr) {
+            const float* gh = gate + (size_t)bt * q_dim + (size_t)h * 128;
+            r0 /= (1.0f + expf(-gh[d0]));
+            r1 /= (1.0f + expf(-gh[d1]));
+            r2 /= (1.0f + expf(-gh[d2]));
+            r3 /= (1.0f + expf(-gh[d3]));
+        }
+        if (out_q8) {
+            int nblk = q_dim >> 5;
+            q8kv_q8_1_blk* dst = (q8kv_q8_1_blk*)out_buf + (size_t)bt * nblk + (size_t)h * 4;
+            tree_store_q8_1_fast(r0, lane, dst + 0);
+            tree_store_q8_1_fast(r1, lane, dst + 1);
+            tree_store_q8_1_fast(r2, lane, dst + 2);
+            tree_store_q8_1_fast(r3, lane, dst + 3);
+        } else {
+            float* oh = (float*)out_buf + (size_t)bt * q_dim + (size_t)h * 128;
+            oh[d0] = r0; oh[d1] = r1; oh[d2] = r2; oh[d3] = r3;
+        }
+    }
+}
+
 extern "C" int rad_attn_tree(
     hipStream_t s, const float* q, const float* r, const float* sinks, const float* rel_bias,
     const void* kc, const void* vc, const uint16_t* ks, const uint16_t* vs, const float* gate,
@@ -694,6 +890,23 @@ extern "C" int rad_attn_tree(
     int n_head, int n_head_kv, int dh, int d_rel, int rel_extent, int swa_window,
     int is_swa, int is_q8kv, int out_q8, int max_ctx, int b
 ) {
+    if (n_head == n_head_kv * 3 && dh == 128) {
+        dim3 grid(n_head_kv, (b + 1) / 2);
+        if (is_q8kv) {
+            attn_tree_gqa3_k<1><<<grid, dim3(256), 0, s>>>(
+                q, r, sinks, rel_bias, kc, vc, (const __half*)ks, (const __half*)vs, gate,
+                d_pos0, tree_depth, tree_anc, out_buf,
+                n_head, n_head_kv, dh, d_rel, rel_extent, swa_window, is_swa, out_q8, max_ctx, b
+            );
+        } else {
+            attn_tree_gqa3_k<0><<<grid, dim3(256), 0, s>>>(
+                q, r, sinks, rel_bias, kc, vc, nullptr, nullptr, gate,
+                d_pos0, tree_depth, tree_anc, out_buf,
+                n_head, n_head_kv, dh, d_rel, rel_extent, swa_window, is_swa, out_q8, max_ctx, b
+            );
+        }
+        return 0;
+    }
     dim3 grid(n_head, (b + 1) / 2);
     if (is_q8kv) {
         attn_tree_k<1><<<grid, dim3(256), 0, s>>>(

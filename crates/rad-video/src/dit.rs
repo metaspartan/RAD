@@ -347,7 +347,7 @@ impl H3DiT {
         self.buf_ff_in = dev_alloc(seq * ff_max * 4)?;
         self.buf_ff_act = dev_alloc(seq * self.cfg.ffn_dim * 4)?;
         self.buf_ff_out = dev_alloc(seq * d * 4)?;
-        self.buf_xq = dev_alloc(seq * (max_q8 / 32).max(1) * 36)?;
+        self.buf_xq = dev_alloc(seq * (max_q8 / 32).max(1) * 40)?;
         self.buf_cos = dev_alloc(seq * (self.cfg.attention_head_dim / 2) * 4)?;
         self.buf_sin = dev_alloc(seq * (self.cfg.attention_head_dim / 2) * 4)?;
         let pbytes = seq * self.cfg.patch_in_dim().max(96) * 4;

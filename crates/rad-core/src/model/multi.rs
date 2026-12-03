@@ -935,6 +935,16 @@ impl InklingEngine {
             ops::rad_moe_router_batch(s, router_logits, bias_ptr, self.bsc.wtop.ptr as *mut f32, self.bsc.itop.ptr as *mut i32, self.cfg.n_expert as i32, self.cfg.n_expert_used as i32, self.cfg.route_scale, bi);
         }
 
+        let moe_wmma_min: usize = {
+            static V: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+            *V.get_or_init(|| {
+                std::env::var("RAD_MOE_WMMA_MIN")
+                    .ok()
+                    .and_then(|v| v.parse::<usize>().ok())
+                    .unwrap_or(32)
+            })
+        };
+        let use_moe_wmma = b >= moe_wmma_min;
         match l.ffn_gate_up_exps.ty {
             WeightType::Nvfp4 => {
                 ops::rad_quantize_q8_1(s, ffn_normed, self.bsc.xq.ptr, e, bi);
@@ -962,7 +972,7 @@ impl InklingEngine {
                         self.bsc.wt_sorted.ptr as *mut f32, self.cfg.n_expert_used as i32, bi,
                     );
                 }
-                if b >= 48 {
+                if use_moe_wmma {
                     ops::rad_moe_gu_q4_0_wmma_to_q8(
                         s, l.ffn_gate_up_exps.buf.ptr as *const u8, gu_sc, self.bsc.xq.ptr,
                         self.bsc.exp_counts.ptr as *const i32, self.bsc.exp_offsets.ptr as *const i32,
@@ -985,7 +995,7 @@ impl InklingEngine {
             }
             _ => unreachable!(),
         };
-        let use_nozero = (seq_opt.is_none() || multi_k > 1) && b <= 128;
+        let use_nozero = (seq_opt.is_none() || multi_k > 1) && b <= 128 && !use_moe_wmma;
         match l.ffn_down_exps.ty {
             WeightType::Nvfp4 => {
                 ops::rad_quantize_q8_1(s, moe_act, self.bsc.act_q.ptr, self.cfg.n_ff_exp as i32, bi * self.cfg.n_expert_used as i32);
@@ -998,7 +1008,7 @@ impl InklingEngine {
                 );
             }
             WeightType::Q4_0 => {
-                if b >= 48 {
+                if use_moe_wmma {
                     ops::rad_moe_dn_q4_0_wmma(
                         s, l.ffn_down_exps.buf.ptr as *const u8, self.bsc.act_q.ptr,
                         self.bsc.exp_counts.ptr as *const i32, self.bsc.exp_offsets.ptr as *const i32,

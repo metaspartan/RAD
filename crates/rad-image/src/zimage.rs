@@ -259,19 +259,27 @@ impl ZImageDiT {
         xq: *mut core::ffi::c_void,
     ) -> Result<()> {
         let has_mod = blk.adaln_mod.is_some();
+        let can_fuse_q8 = !cfg!(target_os = "macos") && dim <= 8192 && (dim & 31) == 0;
         if let Some(ref mlin) = blk.adaln_mod {
             mlin.matmul(s, temb_ptr, xq, mod_ptr, 1)?;
             unsafe {
                 ops_ext::rad_flux_vec_op(s, blk.attn_norm1.ptr as *const f32, mod_ptr, eff_w, dim as i32, 0);
-                ops_ext::rad_llm_rmsnorm(s, x_ptr, eff_w, norm, dim as i32, seq_len as i32, eps, 0.0);
+                if can_fuse_q8 {
+                    ops_ext::rad_llm_post_res_rmsnorm_q8(s, x_ptr, std::ptr::null(), std::ptr::null(), eff_w, norm, xq, dim as i32, seq_len as i32, eps, 0.0, 1);
+                } else {
+                    ops_ext::rad_llm_rmsnorm(s, x_ptr, eff_w, norm, dim as i32, seq_len as i32, eps, 0.0);
+                    ops::rad_quantize_q8_1(s, norm, xq, dim as i32, seq_len as i32);
+                }
             }
         } else {
             unsafe {
-                ops_ext::rad_llm_rmsnorm(s, x_ptr, blk.attn_norm1.ptr as *const f32, norm, dim as i32, seq_len as i32, eps, 0.0);
+                if can_fuse_q8 {
+                    ops_ext::rad_llm_post_res_rmsnorm_q8(s, x_ptr, std::ptr::null(), std::ptr::null(), blk.attn_norm1.ptr as *const f32, norm, xq, dim as i32, seq_len as i32, eps, 0.0, 1);
+                } else {
+                    ops_ext::rad_llm_rmsnorm(s, x_ptr, blk.attn_norm1.ptr as *const f32, norm, dim as i32, seq_len as i32, eps, 0.0);
+                    ops::rad_quantize_q8_1(s, norm, xq, dim as i32, seq_len as i32);
+                }
             }
-        }
-        unsafe {
-            ops::rad_quantize_q8_1(s, norm, xq, dim as i32, seq_len as i32);
         }
         blk.to_q.matmul_prequant(s, xq, norm, q, seq_len)?;
         blk.to_k.matmul_prequant(s, xq, norm, k, seq_len)?;
@@ -295,15 +303,22 @@ impl ZImageDiT {
             unsafe {
                 let scale_mlp = mod_ptr.add(2 * dim);
                 ops_ext::rad_flux_vec_op(s, blk.ffn_norm1.ptr as *const f32, scale_mlp, eff_w, dim as i32, 0);
-                ops_ext::rad_llm_rmsnorm(s, x_ptr, eff_w, norm, dim as i32, seq_len as i32, eps, 0.0);
+                if can_fuse_q8 {
+                    ops_ext::rad_llm_post_res_rmsnorm_q8(s, x_ptr, std::ptr::null(), std::ptr::null(), eff_w, norm, xq, dim as i32, seq_len as i32, eps, 0.0, 1);
+                } else {
+                    ops_ext::rad_llm_rmsnorm(s, x_ptr, eff_w, norm, dim as i32, seq_len as i32, eps, 0.0);
+                    ops::rad_quantize_q8_1(s, norm, xq, dim as i32, seq_len as i32);
+                }
             }
         } else {
             unsafe {
-                ops_ext::rad_llm_rmsnorm(s, x_ptr, blk.ffn_norm1.ptr as *const f32, norm, dim as i32, seq_len as i32, eps, 0.0);
+                if can_fuse_q8 {
+                    ops_ext::rad_llm_post_res_rmsnorm_q8(s, x_ptr, std::ptr::null(), std::ptr::null(), blk.ffn_norm1.ptr as *const f32, norm, xq, dim as i32, seq_len as i32, eps, 0.0, 1);
+                } else {
+                    ops_ext::rad_llm_rmsnorm(s, x_ptr, blk.ffn_norm1.ptr as *const f32, norm, dim as i32, seq_len as i32, eps, 0.0);
+                    ops::rad_quantize_q8_1(s, norm, xq, dim as i32, seq_len as i32);
+                }
             }
-        }
-        unsafe {
-            ops::rad_quantize_q8_1(s, norm, xq, dim as i32, seq_len as i32);
         }
         blk.w13.matmul_prequant(s, xq, norm, ff_in, seq_len)?;
         let need_q8 = matches!(blk.w2.fmt, LinearFormat::Q4_0 | LinearFormat::Q8_0) as i32;

@@ -294,8 +294,9 @@ pub(crate) fn run_standard_worker(
                             break;
                         }
                     }
-                    engine.commit_ubtree(&path)?;
+                    engine.commit_ubtree_async(&path)?;
                     dr.inject_accepted_path_dev(&engine, &path, pos0)?;
+                    engine.sync_stream();
                     Ok((path, extra, last_pred))
                 })();
                 match step_res {
