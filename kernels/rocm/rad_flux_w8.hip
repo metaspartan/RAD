@@ -165,32 +165,33 @@ extern "C" __global__ __launch_bounds__(256) void rocm_gemm_w8a8_g256_wmma128_k(
     __shared__ float sm_sw[2][128];
 
     int lr = tid >> 1, c4 = (tid & 1) << 2, bg = blk_b0 + lr, ng = blk_n0 + lr;
+    bool bg_ok = (bg < B), ng_ok = (ng < n);
+    const int8_t* xp_base = bg_ok ? (X_i8 + (size_t)bg * k + c4 * 8) : X_i8;
+    const int8_t* wp_base = ng_ok ? (W_i8 + (size_t)ng * k + c4 * 8) : W_i8;
+    int4 xv0 = make_int4(0, 0, 0, 0), xv1 = make_int4(0, 0, 0, 0);
+    int4 wv0 = make_int4(0, 0, 0, 0), wv1 = make_int4(0, 0, 0, 0);
 
-    auto load_tile = [&](int buf, int k0) {
-        if (bg < B) {
-            const int4* xp = reinterpret_cast<const int4*>(X_i8 + (size_t)bg * k + k0 + c4 * 8);
-            int4 xv0 = xp[0];
-            int4 xv1 = xp[1];
-            sm_x[buf][lr][c4 + 0] = make_uint2(xv0.x, xv0.y);
-            sm_x[buf][lr][c4 + 1] = make_uint2(xv0.z, xv0.w);
-            sm_x[buf][lr][c4 + 2] = make_uint2(xv1.x, xv1.y);
-            sm_x[buf][lr][c4 + 3] = make_uint2(xv1.z, xv1.w);
-        } else {
-            #pragma unroll
-            for (int z = 0; z < 4; ++z) sm_x[buf][lr][c4 + z] = make_uint2(0, 0);
+    auto prefetch_g = [&](int k0) {
+        if (bg_ok) {
+            const int4* xp = reinterpret_cast<const int4*>(xp_base + k0);
+            xv0 = xp[0];
+            xv1 = xp[1];
         }
-        if (ng < n) {
-            const int4* wp = reinterpret_cast<const int4*>(W_i8 + (size_t)ng * k + k0 + c4 * 8);
-            int4 wv0 = wp[0];
-            int4 wv1 = wp[1];
-            sm_w[buf][lr][c4 + 0] = make_uint2(wv0.x, wv0.y);
-            sm_w[buf][lr][c4 + 1] = make_uint2(wv0.z, wv0.w);
-            sm_w[buf][lr][c4 + 2] = make_uint2(wv1.x, wv1.y);
-            sm_w[buf][lr][c4 + 3] = make_uint2(wv1.z, wv1.w);
-        } else {
-            #pragma unroll
-            for (int z = 0; z < 4; ++z) sm_w[buf][lr][c4 + z] = make_uint2(0, 0);
+        if (ng_ok) {
+            const int4* wp = reinterpret_cast<const int4*>(wp_base + k0);
+            wv0 = wp[0];
+            wv1 = wp[1];
         }
+    };
+    auto commit_lds = [&](int buf) {
+        sm_x[buf][lr][c4 + 0] = make_uint2(xv0.x, xv0.y);
+        sm_x[buf][lr][c4 + 1] = make_uint2(xv0.z, xv0.w);
+        sm_x[buf][lr][c4 + 2] = make_uint2(xv1.x, xv1.y);
+        sm_x[buf][lr][c4 + 3] = make_uint2(xv1.z, xv1.w);
+        sm_w[buf][lr][c4 + 0] = make_uint2(wv0.x, wv0.y);
+        sm_w[buf][lr][c4 + 1] = make_uint2(wv0.z, wv0.w);
+        sm_w[buf][lr][c4 + 2] = make_uint2(wv1.x, wv1.y);
+        sm_w[buf][lr][c4 + 3] = make_uint2(wv1.z, wv1.w);
     };
 
     float acc0[4][8];
@@ -205,7 +206,8 @@ extern "C" __global__ __launch_bounds__(256) void rocm_gemm_w8a8_g256_wmma128_k(
     int n_grp = k >> 8;
     int lm0 = wm * 32 + half * 8, lm1 = lm0 + 16;
 
-    load_tile(0, 0);
+    prefetch_g(0);
+    commit_lds(0);
     if (tid < 128) {
         int rb = blk_b0 + tid;
         int rn = blk_n0 + tid;
@@ -223,7 +225,7 @@ extern "C" __global__ __launch_bounds__(256) void rocm_gemm_w8a8_g256_wmma128_k(
             int step = g * 4 + s;
             int k0 = step * 64;
             int cur = step & 1, nxt = cur ^ 1;
-            if (k0 + 64 < k) load_tile(nxt, k0 + 64);
+            if (k0 + 64 < k) prefetch_g(k0 + 64);
             if (s == 1 && g + 1 < n_grp && tid < 128) {
                 int rb = blk_b0 + tid;
                 int rn = blk_n0 + tid;
@@ -262,7 +264,7 @@ extern "C" __global__ __launch_bounds__(256) void rocm_gemm_w8a8_g256_wmma128_k(
                 c0[3] = rad_wmma_i32_16x16x16_iu8(true, ax0, true, bw3, c0[3], false);
                 c1[3] = rad_wmma_i32_16x16x16_iu8(true, ax1, true, bw3, c1[3], false);
             }
-            if (k0 + 64 < k) __syncthreads();
+            if (k0 + 64 < k) { commit_lds(nxt); __syncthreads(); }
         }
         #pragma unroll
         for (int j = 0; j < 4; ++j) {
@@ -429,11 +431,14 @@ extern "C" __global__ void rocm_gemm_w8a8_wmma128_k(
     __shared__ uint2 sm_x[2][128][5];
     __shared__ uint2 sm_w[2][128][5];
     int lr = tid >> 1, c2 = (tid & 1) << 1, bg = blk_b0 + lr, ng = blk_n0 + lr;
-    auto load_tile = [&](int buf, int k0) {
-        int4 xv = (bg < B) ? *reinterpret_cast<const int4*>(X_i8 + (size_t)bg * k + k0 + c2 * 8) : make_int4(0, 0, 0, 0);
+    int4 xv = make_int4(0, 0, 0, 0), wv = make_int4(0, 0, 0, 0);
+    auto prefetch_g = [&](int k0) {
+        xv = (bg < B) ? *reinterpret_cast<const int4*>(X_i8 + (size_t)bg * k + k0 + c2 * 8) : make_int4(0, 0, 0, 0);
+        wv = (ng < n) ? *reinterpret_cast<const int4*>(W_i8 + (size_t)ng * k + k0 + c2 * 8) : make_int4(0, 0, 0, 0);
+    };
+    auto commit_lds = [&](int buf) {
         sm_x[buf][lr][c2 + 0] = make_uint2(xv.x, xv.y);
         sm_x[buf][lr][c2 + 1] = make_uint2(xv.z, xv.w);
-        int4 wv = (ng < n) ? *reinterpret_cast<const int4*>(W_i8 + (size_t)ng * k + k0 + c2 * 8) : make_int4(0, 0, 0, 0);
         sm_w[buf][lr][c2 + 0] = make_uint2(wv.x, wv.y);
         sm_w[buf][lr][c2 + 1] = make_uint2(wv.z, wv.w);
     };
@@ -441,10 +446,10 @@ extern "C" __global__ void rocm_gemm_w8a8_wmma128_k(
     #pragma unroll
     for (int j = 0; j < 4; ++j) { c0[j] = {0, 0, 0, 0, 0, 0, 0, 0}; c1[j] = {0, 0, 0, 0, 0, 0, 0, 0}; }
     int xm0 = wm * 32 + col, xm1 = wm * 32 + 16 + col, wn0 = wn * 64 + col;
-    load_tile(0, 0); __syncthreads();
+    prefetch_g(0); commit_lds(0); __syncthreads();
     for (int k0 = 0, step = 0; k0 < k; k0 += 32, ++step) {
         int cur = step & 1, nxt = cur ^ 1;
-        if (k0 + 32 < k) load_tile(nxt, k0 + 32);
+        if (k0 + 32 < k) prefetch_g(k0 + 32);
         #pragma unroll
         for (int ks = 0; ks < 2; ++ks) {
             int ko = ks * 2 + half;
@@ -466,7 +471,7 @@ extern "C" __global__ void rocm_gemm_w8a8_wmma128_k(
             c0[3] = rad_wmma_i32_16x16x16_iu8(true, ax0, true, bw3, c0[3], false);
             c1[3] = rad_wmma_i32_16x16x16_iu8(true, ax1, true, bw3, c1[3], false);
         }
-        if (k0 + 32 < k) __syncthreads();
+        if (k0 + 32 < k) { commit_lds(nxt); __syncthreads(); }
     }
     float sw_c[4];
     #pragma unroll
@@ -628,11 +633,14 @@ extern "C" __global__ void rocm_gemm_w8a8_wmma128_vae_chw_k(
         float out[32][128];
     } sm;
     int lr = tid >> 1, c2 = (tid & 1) << 1, bg = blk_b0 + lr, ng = blk_n0 + lr;
-    auto load_tile = [&](int buf, int k0) {
-        int4 xv = (bg < B) ? *reinterpret_cast<const int4*>(X_i8 + (size_t)bg * k + k0 + c2 * 8) : make_int4(0, 0, 0, 0);
+    int4 xv = make_int4(0, 0, 0, 0), wv = make_int4(0, 0, 0, 0);
+    auto prefetch_g = [&](int k0) {
+        xv = (bg < B) ? *reinterpret_cast<const int4*>(X_i8 + (size_t)bg * k + k0 + c2 * 8) : make_int4(0, 0, 0, 0);
+        wv = (ng < n) ? *reinterpret_cast<const int4*>(W_i8 + (size_t)ng * k + k0 + c2 * 8) : make_int4(0, 0, 0, 0);
+    };
+    auto commit_lds = [&](int buf) {
         sm.k.x[buf][lr][c2 + 0] = make_uint2(xv.x, xv.y);
         sm.k.x[buf][lr][c2 + 1] = make_uint2(xv.z, xv.w);
-        int4 wv = (ng < n) ? *reinterpret_cast<const int4*>(W_i8 + (size_t)ng * k + k0 + c2 * 8) : make_int4(0, 0, 0, 0);
         sm.k.w[buf][lr][c2 + 0] = make_uint2(wv.x, wv.y);
         sm.k.w[buf][lr][c2 + 1] = make_uint2(wv.z, wv.w);
     };
@@ -640,10 +648,10 @@ extern "C" __global__ void rocm_gemm_w8a8_wmma128_vae_chw_k(
     #pragma unroll
     for (int j = 0; j < 4; ++j) { c0[j] = {0,0,0,0,0,0,0,0}; c1[j] = {0,0,0,0,0,0,0,0}; }
     int xm0 = wm * 32 + col, xm1 = wm * 32 + 16 + col, wn0 = wn * 64 + col;
-    load_tile(0, 0); __syncthreads();
+    prefetch_g(0); commit_lds(0); __syncthreads();
     for (int k0 = 0, step = 0; k0 < k; k0 += 32, ++step) {
         int cur = step & 1, nxt = cur ^ 1;
-        if (k0 + 32 < k) load_tile(nxt, k0 + 32);
+        if (k0 + 32 < k) prefetch_g(k0 + 32);
         #pragma unroll
         for (int ks = 0; ks < 2; ++ks) {
             int ko = ks * 2 + half;
@@ -665,7 +673,7 @@ extern "C" __global__ void rocm_gemm_w8a8_wmma128_vae_chw_k(
             c0[3] = rad_wmma_i32_16x16x16_iu8(true, ax0, true, bw3, c0[3], false);
             c1[3] = rad_wmma_i32_16x16x16_iu8(true, ax1, true, bw3, c1[3], false);
         }
-        if (k0 + 32 < k) __syncthreads();
+        if (k0 + 32 < k) { commit_lds(nxt); __syncthreads(); }
     }
     __syncthreads();
     float sw_c[4], bi_c[4], sx0[8], sx1[8];

@@ -766,9 +766,11 @@ int rad_mtl_nonnax_f16_gemm(hipStream_t s, const uint8_t* w, const void* xq, flo
         const void* xbufs[2] = {xq, xh};
         rad_mtl_dispatch(s, "mtl_q8_1_to_f16_row", (uint32_t)b, 1, 1, 128, 1, 1, xbufs, 2, &xp, sizeof(xp));
     }
-    GemmParamsExt gp{n, k, b, 1.0f};
-    const void* gbufs[3] = {wh, xh, y};
-    rad_mtl_dispatch(s, "mtl_gemm_f16_simd64x64", cdiv(n, 64), cdiv(b, 64), 1, 128, 1, 1, gbufs, 3, &gp, sizeof(gp));
+    if (!rad_mtl_mps_f16_gemm(s, wh, xh, y, n, k, b)) {
+        GemmParamsExt gp{n, k, b, 1.0f};
+        const void* gbufs[3] = {wh, xh, y};
+        rad_mtl_dispatch(s, "mtl_gemm_f16_simd64x64", cdiv(n, 64), cdiv(b, 64), 1, 128, 1, 1, gbufs, 3, &gp, sizeof(gp));
+    }
     g_nonnax_xh_tag = xq;
     g_nonnax_xh_k = k;
     g_nonnax_xh_b = b;
@@ -1471,10 +1473,12 @@ int rad_vae_conv2d(hipStream_t s, const float* x, const float* weight, const flo
             rad_mtl_dispatch(s, "mtl_rad_vae_im2col_f16", cdiv(spix, 16), cdiv(k_pad, 16), 1, 16, 16, 1, ibufs, 2, &ip, sizeof(ip));
             const void* gbufs[3] = {wh, xh, y_hwc};
             GemmParamsExt gp{cout, k_pad, spix, 1.0f};
-            if (spix >= 64) {
-                rad_mtl_dispatch(s, "mtl_gemm_f16_simd64x64", cdiv(cout, 64), cdiv(spix, 64), 1, 128, 1, 1, gbufs, 3, &gp, sizeof(gp));
-            } else {
-                rad_mtl_dispatch(s, "mtl_gemm_f16_simd32x64", cdiv(cout, 64), cdiv(spix, 32), 1, 128, 1, 1, gbufs, 3, &gp, sizeof(gp));
+            if (!(spix >= 64 && rad_mtl_mps_f16_gemm(s, wh, xh, reinterpret_cast<float*>(y_hwc), cout, k_pad, spix))) {
+                if (spix >= 64) {
+                    rad_mtl_dispatch(s, "mtl_gemm_f16_simd64x64", cdiv(cout, 64), cdiv(spix, 64), 1, 128, 1, 1, gbufs, 3, &gp, sizeof(gp));
+                } else {
+                    rad_mtl_dispatch(s, "mtl_gemm_f16_simd32x64", cdiv(cout, 64), cdiv(spix, 32), 1, 128, 1, 1, gbufs, 3, &gp, sizeof(gp));
+                }
             }
             const void* obufs[3] = {y_hwc, bias ? bias : y_hwc, y};
             RadVaeHwcChwParams op{cout, hout, wout, y0, sh, bias != nullptr ? 1 : 0};
@@ -1514,6 +1518,41 @@ int rad_vae_mid_attn(hipStream_t s, const float* q, const float* k, const float*
             rad_mtl_dispatch(s, "mtl_nax_vae_mid_attn_f16_512", 1, cdiv(hw, 32), 1, 128, 1, 1, abufs, 4, &tp, sizeof(tp));
         } else {
             rad_mtl_dispatch(s, "mtl_nax_vae_mid_attn_f16", cdiv(c, 128), cdiv(hw, 32), 1, 128, 1, 1, abufs, 4, &tp, sizeof(tp));
+        }
+        return 0;
+    }
+    static int no_mps_mid = (getenv("RAD_NO_MPS_GEMM") != nullptr && strcmp(getenv("RAD_NO_MPS_GEMM"), "1") == 0) ? 1 : 0;
+    if (!no_mps_mid && !rad_mtl_has_nax() && (c & 63) == 0 && hw >= 256 && (hw & 7) == 0) {
+        size_t one_bytes = (size_t)hw * (size_t)c * 2u;
+        int chunk = (hw >= 4096) ? 1024 : hw;
+        size_t scores_bytes = (size_t)chunk * (size_t)hw * 4u;
+        size_t probs_bytes = (size_t)chunk * (size_t)hw * 2u;
+        size_t out_chunk_bytes = (size_t)chunk * (size_t)c * 4u;
+        uint8_t* base = reinterpret_cast<uint8_t*>(grow_vae_buf(g_flux_qkv_h16, g_flux_qkv_h16_cap, one_bytes * 3u + scores_bytes + probs_bytes + out_chunk_bytes + 1024u));
+        uint8_t* qh = base;
+        uint8_t* kh = base + one_bytes;
+        uint8_t* vh = base + one_bytes * 2u;
+        float* scores = reinterpret_cast<float*>(base + ((one_bytes * 3u + 255u) & ~255u));
+        uint8_t* probs = reinterpret_cast<uint8_t*>(scores) + ((scores_bytes + 255u) & ~255u);
+        float* out_hwc = reinterpret_cast<float*>(probs + ((probs_bytes + 255u) & ~255u));
+        RadVaeChwHwcF16Params tp{c, hw, hw};
+        const void* tbufs[6] = {q, k, v, qh, kh, vh};
+        rad_mtl_dispatch(s, "mtl_rad_vae_chw_to_hwc_f16", cdiv(hw, 16), cdiv(c, 16), 2, 16, 16, 1, tbufs, 6, &tp, sizeof(tp));
+        int n_chw = c * hw;
+        const void* vbufs[2] = {v, vh};
+        rad_mtl_dispatch(s, "mtl_rad_vae_f32_to_f16_flat", cdiv(n_chw >> 2, 256), 1, 1, 256, 1, 1, vbufs, 2, &n_chw, sizeof(n_chw));
+        float scale = 1.0f / sqrtf((float)c);
+        for (int q0 = 0; q0 < hw; q0 += chunk) {
+            int ch = (hw - q0 < chunk) ? (hw - q0) : chunk;
+            const void* qh_ptr = qh + (size_t)q0 * (size_t)c * 2u;
+            if (!rad_mtl_mps_f16_gemm(s, kh, qh_ptr, scores, hw, c, ch)) break;
+            struct { int hw; int rows; float scale; } sp{hw, ch, scale};
+            const void* sbufs[2] = {scores, probs};
+            rad_mtl_dispatch(s, "mtl_rad_vae_softmax_rows_to_f16", (uint32_t)ch, 1, 1, 256, 1, 1, sbufs, 2, &sp, sizeof(sp));
+            if (!rad_mtl_mps_f16_gemm(s, vh, probs, out_hwc, c, hw, ch)) break;
+            RadVaeHwcChwParams op{c, hw, 1, q0, ch, 0};
+            const void* obufs[3] = {out_hwc, out_hwc, out};
+            rad_mtl_dispatch(s, "mtl_rad_vae_hwc_to_chw_bias", cdiv(c, 16), cdiv(ch, 16), 1, 16, 16, 1, obufs, 3, &op, sizeof(op));
         }
         return 0;
     }

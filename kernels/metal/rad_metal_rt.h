@@ -61,6 +61,7 @@ void rad_mtl_dispatch_indirect(
 );
 void rad_mtl_blit_copy(hipStream_t stream, void* dst, const void* src, size_t bytes);
 void rad_mtl_blit_zero(hipStream_t stream, void* dst, size_t bytes);
+int rad_mtl_mps_f16_gemm(hipStream_t stream, const void* w_f16, const void* x_f16, float* y_f32, int n, int k, int b);
 void* rad_mtl_scratch_arg(size_t bytes);
 int rad_mtl_has_metal4(void);
 int rad_mtl_metal4_minor(void);

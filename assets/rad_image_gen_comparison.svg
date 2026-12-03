@@ -32,7 +32,7 @@
   <text x="36" y="65" font-family="system-ui, -apple-system, Segoe UI, Roboto, sans-serif" font-size="12.5" fill="#a3a3ab">End-to-end warm generation wall time (Lower is Better) | Qwen-Image-2.1-Turbo, Z-Image-Turbo (30.71 dB PSNR), FLUX.3 Klein</text>
 
   <rect x="36" y="80" width="12" height="12" rx="3" fill="url(#emeraldGrad)"/>
-  <text x="54" y="91" font-family="system-ui, -apple-system, Segoe UI, Roboto, sans-serif" font-size="11.5" font-weight="600" fill="#34d399">RAD ROCm (R9700 206 TOPS W8A8+FA2)</text>
+  <text x="54" y="91" font-family="system-ui, -apple-system, Segoe UI, Roboto, sans-serif" font-size="11.5" font-weight="600" fill="#34d399">RAD ROCm (R9700 230 TOPS W8A8+FA2)</text>
   <rect x="292" y="80" width="12" height="12" rx="3" fill="url(#cyanGrad)"/>
   <text x="310" y="91" font-family="system-ui, -apple-system, Segoe UI, Roboto, sans-serif" font-size="11.5" font-weight="600" fill="#38bdf8">RAD CUDA (DGX Spark GB10)</text>
   <rect x="498" y="80" width="12" height="12" rx="3" fill="url(#violetGrad)"/>
@@ -44,10 +44,10 @@
 
   <text x="36" y="132" font-family="system-ui, -apple-system, Segoe UI, Roboto, sans-serif" font-size="12.5" font-weight="700" fill="#f1f5f9">Qwen-Image-2.1-Turbo</text>
   <text x="36" y="148" font-family="system-ui, -apple-system, Segoe UI, Roboto, sans-serif" font-size="11" fill="#94a3b8">512x512 (8 steps, RGBA VAE)</text>
-  <rect x="232" y="116" width="44.6" height="14" rx="4" fill="url(#emeraldGrad)"/>
-  <text x="284.6" y="127" font-family="system-ui, -apple-system, Segoe UI, Roboto, sans-serif" font-size="11.5" font-weight="700" fill="#34d399">1.23 s | RAD R9700 Q8_0 (10.1x faster vs Diffusers)</text>
-  <rect x="232" y="134" width="85.9" height="13" rx="3.5" fill="url(#cyanGrad)"/>
-  <text x="325.9" y="144.5" font-family="system-ui, -apple-system, Segoe UI, Roboto, sans-serif" font-size="11" font-weight="600" fill="#38bdf8">2.37 s Q4 / 2.71 s Q8 | RAD DGX Spark GB10 (5.24x faster)</text>
+  <rect x="232" y="116" width="43.1" height="14" rx="4" fill="url(#emeraldGrad)"/>
+  <text x="283.1" y="127" font-family="system-ui, -apple-system, Segoe UI, Roboto, sans-serif" font-size="11.5" font-weight="700" fill="#34d399">1.19 s | RAD R9700 Q8_0 (10.44x faster vs Diffusers)</text>
+  <rect x="232" y="134" width="83.3" height="13" rx="3.5" fill="url(#cyanGrad)"/>
+  <text x="323.3" y="144.5" font-family="system-ui, -apple-system, Segoe UI, Roboto, sans-serif" font-size="11" font-weight="600" fill="#38bdf8">2.30 s Q4 / 2.69 s Q8 | RAD DGX Spark GB10 (5.40x faster)</text>
   <rect x="232" y="151" width="450.0" height="12" rx="3" fill="url(#amberGrad)"/>
   <text x="690.0" y="161" font-family="system-ui, -apple-system, Segoe UI, Roboto, sans-serif" font-size="10.5" fill="#fcd34d">12.42 s | Diffusers BF16 (R9700, offload)</text>
 
@@ -55,10 +55,10 @@
 
   <text x="36" y="202" font-family="system-ui, -apple-system, Segoe UI, Roboto, sans-serif" font-size="12.5" font-weight="700" fill="#f1f5f9">Qwen-Image-2.1-Turbo</text>
   <text x="36" y="218" font-family="system-ui, -apple-system, Segoe UI, Roboto, sans-serif" font-size="11" fill="#94a3b8">1024x1024 (8 steps, Prefix KV)</text>
-  <rect x="232" y="186" width="97.3" height="14" rx="4" fill="url(#emeraldGrad)"/>
-  <text x="337.3" y="197" font-family="system-ui, -apple-system, Segoe UI, Roboto, sans-serif" font-size="11.5" font-weight="700" fill="#34d399">5.54 s | RAD R9700 Q8_0 (4.63x faster, fully resident)</text>
-  <rect x="232" y="204" width="181.9" height="13" rx="3.5" fill="url(#cyanGrad)"/>
-  <text x="421.9" y="214.5" font-family="system-ui, -apple-system, Segoe UI, Roboto, sans-serif" font-size="11" font-weight="600" fill="#38bdf8">10.36 s Q4 / 10.70 s Q8 | RAD DGX Spark GB10 (2.47x faster)</text>
+  <rect x="232" y="186" width="94.6" height="14" rx="4" fill="url(#emeraldGrad)"/>
+  <text x="334.6" y="197" font-family="system-ui, -apple-system, Segoe UI, Roboto, sans-serif" font-size="11.5" font-weight="700" fill="#34d399">5.39 s | RAD R9700 Q8_0 (4.75x faster, fully resident)</text>
+  <rect x="232" y="204" width="180.0" height="13" rx="3.5" fill="url(#cyanGrad)"/>
+  <text x="420.0" y="214.5" font-family="system-ui, -apple-system, Segoe UI, Roboto, sans-serif" font-size="11" font-weight="600" fill="#38bdf8">10.25 s Q4 / 10.68 s Q8 | RAD DGX Spark GB10 (2.50x faster)</text>
   <rect x="232" y="221" width="450.0" height="12" rx="3" fill="url(#amberGrad)"/>
   <text x="690.0" y="231" font-family="system-ui, -apple-system, Segoe UI, Roboto, sans-serif" font-size="10.5" fill="#fcd34d">25.63 s | Diffusers BF16 (R9700, offload)</text>
 
@@ -66,8 +66,8 @@
 
   <text x="36" y="272" font-family="system-ui, -apple-system, Segoe UI, Roboto, sans-serif" font-size="12.5" font-weight="700" fill="#f1f5f9">Z-Image-Turbo</text>
   <text x="36" y="288" font-family="system-ui, -apple-system, Segoe UI, Roboto, sans-serif" font-size="11" fill="#94a3b8">512x512 (8 steps, 6B S3-DiT)</text>
-  <rect x="232" y="256" width="232.0" height="14" rx="4" fill="url(#emeraldGrad)"/>
-  <text x="472.0" y="267" font-family="system-ui, -apple-system, Segoe UI, Roboto, sans-serif" font-size="11.5" font-weight="700" fill="#34d399">1.00 s | RAD R9700 Q8_0 (1.57x faster vs Diffusers)</text>
+  <rect x="232" y="256" width="225.0" height="14" rx="4" fill="url(#emeraldGrad)"/>
+  <text x="465.0" y="267" font-family="system-ui, -apple-system, Segoe UI, Roboto, sans-serif" font-size="11.5" font-weight="700" fill="#34d399">0.97 s | RAD R9700 Q8_0 (1.62x faster, sub-1s)</text>
   <rect x="232" y="274" width="364.2" height="12" rx="3" fill="url(#amberGrad)"/>
   <text x="604.2" y="284" font-family="system-ui, -apple-system, Segoe UI, Roboto, sans-serif" font-size="10.5" fill="#fcd34d">1.57 s | Diffusers BF16 (R9700)</text>
   <rect x="232" y="290" width="450.0" height="13" rx="3.5" fill="url(#cyanGrad)"/>
@@ -77,8 +77,8 @@
 
   <text x="36" y="342" font-family="system-ui, -apple-system, Segoe UI, Roboto, sans-serif" font-size="12.5" font-weight="700" fill="#f1f5f9">Z-Image-Turbo</text>
   <text x="36" y="358" font-family="system-ui, -apple-system, Segoe UI, Roboto, sans-serif" font-size="11" fill="#94a3b8">1024x1024 (8 steps, 30.71 dB)</text>
-  <rect x="232" y="326" width="229.3" height="14" rx="4" fill="url(#emeraldGrad)"/>
-  <text x="469.3" y="337" font-family="system-ui, -apple-system, Segoe UI, Roboto, sans-serif" font-size="11.5" font-weight="700" fill="#34d399">4.55 s | RAD R9700 Q8_0 (1.48x vs 8s / 1.64x vs 9s)</text>
+  <rect x="232" y="326" width="224.2" height="14" rx="4" fill="url(#emeraldGrad)"/>
+  <text x="464.2" y="337" font-family="system-ui, -apple-system, Segoe UI, Roboto, sans-serif" font-size="11.5" font-weight="700" fill="#34d399">4.45 s | RAD R9700 Q8_0 (1.51x vs 8s / 1.68x vs 9s)</text>
   <rect x="232" y="344" width="338.1" height="12" rx="3" fill="url(#amberGrad)"/>
   <text x="578.1" y="354" font-family="system-ui, -apple-system, Segoe UI, Roboto, sans-serif" font-size="10.5" fill="#fcd34d">6.71 s (7.46 s @ 9-step) | Diffusers BF16 (R9700)</text>
   <rect x="232" y="360" width="450.0" height="13" rx="3.5" fill="url(#cyanGrad)"/>
@@ -88,12 +88,12 @@
 
   <text x="36" y="418" font-family="system-ui, -apple-system, Segoe UI, Roboto, sans-serif" font-size="12.5" font-weight="700" fill="#f1f5f9">FLUX.3 Klein 5.6B</text>
   <text x="36" y="434" font-family="system-ui, -apple-system, Segoe UI, Roboto, sans-serif" font-size="11" fill="#94a3b8">1024x1024 (4 steps, Q4_K_M)</text>
-  <rect x="232" y="396" width="190.4" height="14" rx="4" fill="url(#emeraldGrad)"/>
-  <text x="430.4" y="407" font-family="system-ui, -apple-system, Segoe UI, Roboto, sans-serif" font-size="11.5" font-weight="700" fill="#34d399">1.98 s | RAD AMD R9700 (2.36x vs mflux | sub-2s 1K)</text>
+  <rect x="232" y="396" width="186.5" height="14" rx="4" fill="url(#emeraldGrad)"/>
+  <text x="426.5" y="407" font-family="system-ui, -apple-system, Segoe UI, Roboto, sans-serif" font-size="11.5" font-weight="700" fill="#34d399">1.94 s | RAD AMD R9700 (2.41x vs mflux | sub-2s 1K)</text>
   <rect x="232" y="414" width="198.1" height="14" rx="4" fill="url(#violetGrad)"/>
   <text x="438.1" y="425" font-family="system-ui, -apple-system, Segoe UI, Roboto, sans-serif" font-size="11.5" font-weight="700" fill="#c4b5fd">2.06 s | RAD Apple M5 Max (2.27x vs mflux | 418 ms VAE)</text>
-  <rect x="232" y="432" width="364.4" height="13" rx="3.5" fill="url(#cyanGrad)"/>
-  <text x="604.4" y="442.5" font-family="system-ui, -apple-system, Segoe UI, Roboto, sans-serif" font-size="11" font-weight="600" fill="#38bdf8">3.79 s | RAD DGX Spark GB10 (1.23x vs mflux)</text>
+  <rect x="232" y="432" width="353.8" height="13" rx="3.5" fill="url(#cyanGrad)"/>
+  <text x="593.8" y="442.5" font-family="system-ui, -apple-system, Segoe UI, Roboto, sans-serif" font-size="11" font-weight="600" fill="#38bdf8">3.68 s | RAD DGX Spark GB10 (1.27x vs mflux)</text>
   <rect x="232" y="449" width="450.0" height="12" rx="3" fill="url(#amberGrad)"/>
   <text x="690.0" y="459" font-family="system-ui, -apple-system, Segoe UI, Roboto, sans-serif" font-size="10.5" fill="#fcd34d">4.68 s | mflux 0.24.0 (M5 Max, MLX 4-bit)</text>
 
@@ -101,17 +101,17 @@
 
   <text x="36" y="502" font-family="system-ui, -apple-system, Segoe UI, Roboto, sans-serif" font-size="12.5" font-weight="700" fill="#f1f5f9">Apple M4 Pro (Metal)</text>
   <text x="36" y="518" font-family="system-ui, -apple-system, Segoe UI, Roboto, sans-serif" font-size="11" fill="#94a3b8">1024x1024 (8 steps, Apple9)</text>
-  <rect x="232" y="486" width="169.9" height="14" rx="4" fill="url(#violetGrad)"/>
-  <text x="409.9" y="497" font-family="system-ui, -apple-system, Segoe UI, Roboto, sans-serif" font-size="11.5" font-weight="700" fill="#c4b5fd">83.66 s | Z-Image-Turbo Q8_0 (2.65x faster, 13.9x VAE)</text>
-  <rect x="232" y="504" width="201.7" height="13" rx="3.5" fill="url(#violetGrad)"/>
-  <text x="441.7" y="514.5" font-family="system-ui, -apple-system, Segoe UI, Roboto, sans-serif" font-size="11" font-weight="600" fill="#a78bfa">99.35 s | Qwen-Image-2.1-Turbo Q8_0 (sub-100s 20B 1K)</text>
+  <rect x="232" y="486" width="156.3" height="14" rx="4" fill="url(#violetGrad)"/>
+  <text x="396.3" y="497" font-family="system-ui, -apple-system, Segoe UI, Roboto, sans-serif" font-size="11.5" font-weight="700" fill="#c4b5fd">76.95 s | Z-Image-Turbo Q8_0 (2.88x faster, MPS VAE)</text>
+  <rect x="232" y="504" width="194.1" height="13" rx="3.5" fill="url(#violetGrad)"/>
+  <text x="434.1" y="514.5" font-family="system-ui, -apple-system, Segoe UI, Roboto, sans-serif" font-size="11" font-weight="600" fill="#a78bfa">95.58 s | Qwen-Image-2.1-Turbo Q8_0 (MPS + Q-cached FA)</text>
   <rect x="232" y="521" width="450.0" height="11" rx="3" fill="url(#slateGrad)"/>
   <text x="690.0" y="530.5" font-family="system-ui, -apple-system, Segoe UI, Roboto, sans-serif" font-size="10.5" fill="#a3a3ab">221.60 s | Pre-Opt Baseline (66.1 s VAE)</text>
 
   <rect x="36" y="554" width="888" height="72" rx="10" fill="#16161a" stroke="#262629" stroke-width="1"/>
   <text x="54" y="578" font-family="system-ui, -apple-system, Segoe UI, Roboto, sans-serif" font-size="12" font-weight="700" fill="#34d399">Verified Pixel-Exact Parity vs. HuggingFace Diffusers BF16 (Identical Seed &amp; Noise)</text>
-  <text x="54" y="598" font-family="system-ui, -apple-system, Segoe UI, Roboto, sans-serif" font-size="11.5" fill="#cbd5e1">Z-Image-Turbo Q8_0 (206 TOPS G256 WMMA v4 + 89 TF FA2 v2): lat_cos = 0.9922 | MAE = 3.38 / 255 | PSNR = 30.71 dB</text>
-  <text x="54" y="615" font-family="system-ui, -apple-system, Segoe UI, Roboto, sans-serif" font-size="11.5" fill="#cbd5e1">Qwen-Image-2.1-Turbo Q8_0 (Streaming G256 W8A8 + Prefix KV + RGBA VAE): lat_cos = 0.9858 | 4.63x faster @ 1K, 10.1x @ 512</text>
+  <text x="54" y="598" font-family="system-ui, -apple-system, Segoe UI, Roboto, sans-serif" font-size="11.5" fill="#cbd5e1">Z-Image-Turbo Q8_0 (230 TOPS Pipelined G256 WMMA v5 + 89 TF FA2 v2): lat_cos = 0.9922 | MAE = 3.38 / 255 | PSNR = 30.71 dB</text>
+  <text x="54" y="615" font-family="system-ui, -apple-system, Segoe UI, Roboto, sans-serif" font-size="11.5" fill="#cbd5e1">Qwen-Image-2.1-Turbo Q8_0 (Streaming G256 W8A8 + Prefix KV + RGBA VAE): lat_cos = 0.9858 | 4.75x faster @ 1K, 10.44x @ 512</text>
 
   <text x="36" y="648" font-family="system-ui, -apple-system, Segoe UI, Roboto, sans-serif" font-size="10.5" fill="#737378">Hardware: AMD R9700 (32 GB, ROCm 10.2), NVIDIA DGX Spark (GB10 sm_121, CUDA), Apple M5 Max (Metal 4.1 NAX), Apple M4 Pro (Apple9).</text>
 </svg>

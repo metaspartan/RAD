@@ -67,6 +67,7 @@ done
 clang++ -std=c++17 -O3 -fobjc-arc -shared "${OBJS[@]}" \
     -install_name "@rpath/librad_ops.dylib" \
     -framework Metal \
+    -framework MetalPerformanceShaders \
     -framework Foundation \
     -framework CoreML \
     -framework Accelerate \

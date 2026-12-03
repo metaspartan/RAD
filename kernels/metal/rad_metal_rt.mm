@@ -2,6 +2,7 @@
 #import "rad_metal_shaders.h"
 #import "rad_ane.h"
 #import <Metal/Metal.h>
+#import <MetalPerformanceShaders/MetalPerformanceShaders.h>
 #import <Foundation/Foundation.h>
 #include <IOKit/IOKitLib.h>
 #include <stdio.h>
@@ -658,6 +659,55 @@ void rad_mtl_blit_zero(hipStream_t stream, void* dst, size_t bytes) {
     @autoreleasepool {
         encode_op(st, op);
     }
+}
+
+static std::mutex g_mps_mtx;
+static std::unordered_map<uint64_t, MPSMatrixMultiplication*> g_mps_gemm_cache;
+
+int rad_mtl_mps_f16_gemm(hipStream_t stream, const void* w_f16, const void* x_f16, float* y_f32, int n, int k, int b) {
+    static int no_mps = (getenv("RAD_NO_MPS_GEMM") != nullptr && strcmp(getenv("RAD_NO_MPS_GEMM"), "1") == 0) ? 1 : 0;
+    if (no_mps || b < 64 || n < 64 || k < 64 || (k & 7) != 0 || (n & 3) != 0) return 0;
+    rad_mtl_init();
+    RadMtlStream* st = get_stream(stream);
+    if (st->capturing) return 0;
+    id<MTLBuffer> bufW = nil, bufX = nil, bufY = nil;
+    NSUInteger offW = 0, offX = 0, offY = 0;
+    resolve_ptr(w_f16, bufW, offW);
+    resolve_ptr(x_f16, bufX, offX);
+    resolve_ptr(y_f32, bufY, offY);
+    if (!bufW || !bufX || !bufY || (offW & 15) != 0 || (offX & 15) != 0 || (offY & 15) != 0) return 0;
+    ++g_dispatch_gen;
+    @autoreleasepool {
+        uint64_t key = ((uint64_t)(uint32_t)b << 42) | ((uint64_t)(uint32_t)n << 21) | (uint64_t)(uint32_t)k;
+        MPSMatrixMultiplication* mm = nil;
+        {
+            std::lock_guard<std::mutex> lk(g_mps_mtx);
+            auto it = g_mps_gemm_cache.find(key);
+            if (it != g_mps_gemm_cache.end()) {
+                mm = it->second;
+            } else {
+                mm = [[MPSMatrixMultiplication alloc] initWithDevice:g_dev
+                                                       transposeLeft:NO
+                                                      transposeRight:YES
+                                                          resultRows:(NSUInteger)b
+                                                       resultColumns:(NSUInteger)n
+                                                     interiorColumns:(NSUInteger)k
+                                                               alpha:1.0
+                                                                beta:0.0];
+                if (g_mps_gemm_cache.size() < 256) g_mps_gemm_cache.emplace(key, mm);
+            }
+        }
+        MPSMatrixDescriptor* dX = [MPSMatrixDescriptor matrixDescriptorWithRows:(NSUInteger)b columns:(NSUInteger)k rowBytes:(NSUInteger)k * 2u dataType:MPSDataTypeFloat16];
+        MPSMatrixDescriptor* dW = [MPSMatrixDescriptor matrixDescriptorWithRows:(NSUInteger)n columns:(NSUInteger)k rowBytes:(NSUInteger)k * 2u dataType:MPSDataTypeFloat16];
+        MPSMatrixDescriptor* dY = [MPSMatrixDescriptor matrixDescriptorWithRows:(NSUInteger)b columns:(NSUInteger)n rowBytes:(NSUInteger)n * 4u dataType:MPSDataTypeFloat32];
+        MPSMatrix* mX = [[MPSMatrix alloc] initWithBuffer:bufX offset:offX descriptor:dX];
+        MPSMatrix* mW = [[MPSMatrix alloc] initWithBuffer:bufW offset:offW descriptor:dW];
+        MPSMatrix* mY = [[MPSMatrix alloc] initWithBuffer:bufY offset:offY descriptor:dY];
+        end_all_enc(st);
+        if (!st->cmd) st->cmd = [g_queue commandBuffer];
+        [mm encodeToCommandBuffer:st->cmd leftMatrix:mX rightMatrix:mW resultMatrix:mY];
+    }
+    return 1;
 }
 
 extern "C" {

@@ -1691,7 +1691,12 @@ kernel void mtl_rad_flux_bidir_attn_h16_32x32(
     float l_val[8];
     for (int r = 0; r < 8; ++r) { m_val[r] = -1e30f; l_val[r] = 0.0f; }
 
-    float scale = rsqrt(128.0f);
+    simdgroup_half8x8 q_reg[16];
+    for (int kk = 0; kk < 16; ++kk) {
+        simdgroup_load(q_reg[kk], qh_row + ulong(kk * 8), 128);
+    }
+
+    float scale = rsqrt(128.0f) * 1.4426950408889634f;
     int k_end = p.is_causal ? min(p.kv_len, q0 + 8) : p.kv_len;
 
     for (int k0 = 0; k0 < k_end; k0 += 32) {
@@ -1700,17 +1705,17 @@ kernel void mtl_rad_flux_bidir_attn_h16_32x32(
         device const half* vp = vh_head + ulong(k0) * 128ul;
 
         simdgroup_float8x8 s0(0.0f), s1(0.0f), s2(0.0f), s3(0.0f);
-        for (int kk = 0; kk < 128; kk += 8) {
-            simdgroup_half8x8 qa, kb0, kb1, kb2, kb3;
-            simdgroup_load(qa, qh_row + kk, 128);
-            simdgroup_load(kb0, kp + 0ul * 128ul + kk, 128, ulong2(0), true);
-            simdgroup_load(kb1, kp + 8ul * 128ul + kk, 128, ulong2(0), true);
-            simdgroup_load(kb2, kp + 16ul * 128ul + kk, 128, ulong2(0), true);
-            simdgroup_load(kb3, kp + 24ul * 128ul + kk, 128, ulong2(0), true);
-            simdgroup_multiply_accumulate(s0, qa, kb0, s0);
-            simdgroup_multiply_accumulate(s1, qa, kb1, s1);
-            simdgroup_multiply_accumulate(s2, qa, kb2, s2);
-            simdgroup_multiply_accumulate(s3, qa, kb3, s3);
+        for (int kk = 0; kk < 16; ++kk) {
+            simdgroup_half8x8 kb0, kb1, kb2, kb3;
+            ulong off = ulong(kk * 8);
+            simdgroup_load(kb0, kp + 0ul * 128ul + off, 128, ulong2(0), true);
+            simdgroup_load(kb1, kp + 8ul * 128ul + off, 128, ulong2(0), true);
+            simdgroup_load(kb2, kp + 16ul * 128ul + off, 128, ulong2(0), true);
+            simdgroup_load(kb3, kp + 24ul * 128ul + off, 128, ulong2(0), true);
+            simdgroup_multiply_accumulate(s0, q_reg[kk], kb0, s0);
+            simdgroup_multiply_accumulate(s1, q_reg[kk], kb1, s1);
+            simdgroup_multiply_accumulate(s2, q_reg[kk], kb2, s2);
+            simdgroup_multiply_accumulate(s3, q_reg[kk], kb3, s3);
         }
         simdgroup_store(s0, &sm_s[sg][0], 32);
         simdgroup_store(s1, &sm_s[sg][8], 32);
@@ -1726,13 +1731,15 @@ kernel void mtl_rad_flux_bidir_attn_h16_32x32(
             float mt = simd_max(sc);
             float m_old = m_val[r];
             float m_new = max(m_old, mt);
-            float eo = (m_old > -1e29f) ? exp(m_old - m_new) : 0.0f;
-            float pv = (sc > -1e20f) ? exp(sc - m_new) : 0.0f;
+            float eo = (m_old > -1e29f) ? ((m_new > m_old) ? exp2(m_old - m_new) : 1.0f) : 0.0f;
+            float pv = (sc > -1e20f) ? exp2(sc - m_new) : 0.0f;
             float lsum = simd_sum(pv);
             sm_p[sg][r * 32 + int(lane)] = half(pv);
             m_val[r] = m_new;
             l_val[r] = l_val[r] * eo + lsum;
-            *reinterpret_cast<threadgroup float4*>(&sm_o[sg][r * 128 + int(lane) * 4]) *= eo;
+            if (eo != 1.0f) {
+                *reinterpret_cast<threadgroup float4*>(&sm_o[sg][r * 128 + int(lane) * 4]) *= eo;
+            }
         }
         simdgroup_barrier(mem_flags::mem_threadgroup);
 
@@ -1775,4 +1782,61 @@ kernel void mtl_rad_flux_bidir_attn_h16_32x32(
             *reinterpret_cast<device float4*>(out + (ulong(gt) * ulong(p.n_head) + ulong(h)) * 128ul + ulong(lane) * 4ul) = ov;
         }
     }
+}
+
+struct RadVaeSoftParams { int hw; int rows; float scale; };
+
+kernel void mtl_rad_vae_f32_to_f16_flat(
+    device const float* src [[buffer(0)]],
+    device half* dst [[buffer(1)]],
+    constant int& n [[buffer(2)]],
+    uint gid [[thread_position_in_grid]])
+{
+    int i4 = int(gid) * 4;
+    if (i4 + 3 < n) {
+        *reinterpret_cast<device half4*>(dst + i4) = half4(*reinterpret_cast<device const float4*>(src + i4));
+    } else {
+        for (int i = i4; i < n; ++i) dst[i] = half(src[i]);
+    }
+}
+
+kernel void mtl_rad_vae_softmax_rows_to_f16(
+    device const float* scores [[buffer(0)]],
+    device half* probs [[buffer(1)]],
+    constant RadVaeSoftParams& p [[buffer(2)]],
+    uint tgid [[threadgroup_position_in_grid]],
+    uint tid [[thread_index_in_threadgroup]])
+{
+    int r = int(tgid);
+    if (r >= p.rows) return;
+    int hw = p.hw;
+    float sc = p.scale * 1.4426950408889634f;
+    device const float* sr = scores + ulong(r) * ulong(hw);
+    device half* pr = probs + ulong(r) * ulong(hw);
+    float mx = -1e30f;
+    for (int i = int(tid); i < hw; i += 256) mx = max(mx, sr[i] * sc);
+    mx = simd_max(mx);
+    threadgroup float sm[8];
+    if ((tid & 31u) == 0u) sm[tid >> 5] = mx;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (tid < 32u) {
+        float g = (tid < 8u) ? sm[tid] : -1e30f;
+        g = simd_max(g);
+        if (tid == 0u) sm[0] = g;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    float mval = sm[0];
+    float sum = 0.0f;
+    for (int i = int(tid); i < hw; i += 256) sum += exp2(sr[i] * sc - mval);
+    sum = simd_sum(sum);
+    if ((tid & 31u) == 0u) sm[tid >> 5] = sum;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (tid < 32u) {
+        float g = (tid < 8u) ? sm[tid] : 0.0f;
+        g = simd_sum(g);
+        if (tid == 0u) sm[0] = (g > 0.0f) ? (1.0f / g) : 0.0f;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    float inv = sm[0];
+    for (int i = int(tid); i < hw; i += 256) pr[i] = half(exp2(sr[i] * sc - mval) * inv);
 }

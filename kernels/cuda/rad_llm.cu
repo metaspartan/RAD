@@ -109,25 +109,26 @@ extern "C" __global__ void rad_llm_embed_lookup_k(
     }
 }
 
-extern "C" __global__ void rad_llm_rmsnorm_k(
-    const float* __restrict__ x, const float* __restrict__ w,
-    float* __restrict__ y, int n, int b_cnt, float eps, float offset)
-{
-    int row = blockIdx.x;
+extern "C" __global__ void rad_llm_rmsnorm_k(const float* __restrict__ x, const float* __restrict__ w, float* __restrict__ y, int n, int b_cnt, float eps, float offset) {
+    int row = blockIdx.x, tid = threadIdx.x;
     if (row >= b_cnt) return;
     const float* xr = x + (size_t)row * n;
     float* yr = y + (size_t)row * n;
     __shared__ float sm[8];
+    if ((n & 3) == 0 && n <= 4096) {
+        int n4 = n >> 2, cnt = 0, idx = 0;
+        const float4 *x4 = reinterpret_cast<const float4*>(xr), *w4 = reinterpret_cast<const float4*>(w);
+        float4 *y4 = reinterpret_cast<float4*>(yr), c[4];
+        float sq = 0.0f;
+        for (int i = tid; i < n4; i += 256) { float4 v = x4[i]; c[cnt++] = v; sq = fmaf(v.x, v.x, fmaf(v.y, v.y, fmaf(v.z, v.z, fmaf(v.w, v.w, sq)))); }
+        float inv = rsqrtf(llm_block_sum256(sq, sm) / (float)n + eps);
+        for (int i = tid; i < n4; i += 256) { float4 v = c[idx++], ww = w4[i]; y4[i] = make_float4(v.x * inv * (ww.x + offset), v.y * inv * (ww.y + offset), v.z * inv * (ww.z + offset), v.w * inv * (ww.w + offset)); }
+        return;
+    }
     float sq = 0.0f;
-    for (int i = threadIdx.x; i < n; i += 256) {
-        float v = xr[i];
-        sq += v * v;
-    }
-    float tot = llm_block_sum256(sq, sm);
-    float inv = rsqrtf(tot / (float)n + eps);
-    for (int i = threadIdx.x; i < n; i += 256) {
-        yr[i] = xr[i] * inv * (w[i] + offset);
-    }
+    for (int i = tid; i < n; i += 256) { float v = xr[i]; sq += v * v; }
+    float inv = rsqrtf(llm_block_sum256(sq, sm) / (float)n + eps);
+    for (int i = tid; i < n; i += 256) yr[i] = xr[i] * inv * (w[i] + offset);
 }
 
 extern "C" __global__ void rad_llm_add_bias_k(float* __restrict__ y, const float* __restrict__ bias, int n, int b_cnt) {
@@ -279,12 +280,6 @@ extern "C" __global__ void rad_llm_qk_norm_rope_kv_k(
 
 static __device__ __forceinline__ size_t llm_q4_soa_row_bytes(int nblk) {
     return (size_t)nblk * 16u + (((size_t)nblk * 2u + 15u) & ~(size_t)15u);
-}
-
-static __device__ __forceinline__ float llm_warp_sum8(float v) {
-#pragma unroll
-    for (int off = 4; off > 0; off >>= 1) v += __shfl_down_sync(0xffffffffu, v, off, 8);
-    return v;
 }
 
 static __device__ __forceinline__ int32_t llm_pack4_i8(int8_t a, int8_t b, int8_t c, int8_t d) {

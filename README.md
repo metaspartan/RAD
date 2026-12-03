@@ -19,11 +19,11 @@
 | **Apple M5 Max** | LFM3-1.7B (`B=1` / `B=16` Live SSE / `pp2048`) | **`327.6`** / **`1,810`** / **`17,701 tok/s`** |
 | **Apple M5 Max** | Ternary-Bonsai-1.7B / 2.5-27B (`B=1` -> `B=16` Live) | **`513 -> 1,030`** / **`61.3 -> 166.1 tok/s`** |
 | **Apple M5 Max** | FLUX.3 Klein 5.6B (`512` / `1K` / `2K` / `4K`, 4-step) | **`0.53 s`** / **`2.06 s`** / **`13.43 s`** / **`49.54 s`** (`1K` 16-step `7.57 s`) |
-| **Apple M5 Max / R9700 / Spark** | MiniMax H3 & H3 Turbo (`dh=64` 3D VAE FlashAttn v2 + INT8 Q8_0) | **`0.149 s`** / **`0.135 s`** (`36.7 TFLOPS`, `cos=0.9999`) / **`0.104 s`** (`47.7 TFLOPS`, `383x`) |
+| **Apple M5 Max / R9700 / Spark** | MiniMax H3 & H3 Turbo (`dh=64` 3D VAE FlashAttn v2 + INT8 Q8_0) | **`0.149 s`** / **`0.135 s`** (`36.7 TFLOPS`, `cos=0.9999`) / **`0.097 s`** (`50.9 TFLOPS`, `409x`) |
 | **AMD R9700** | Inkling-2-Mini (DFlash 2 / `B=8` SSE / Hybrid `B=16` / `pp2048`) | **`302.2`** / **`381.2`** (`103.0 ms` TTFT) / **`4,104`** / **`4,435 tok/s`** |
-| **AMD R9700 / DGX Spark** | FLUX.3 Klein 5.6B (`512` / `1K`, 4-step `206 TOPS` WMMA v4 + FA2 v2) | **`0.46 s`** / **`1.98 s`** (`2.36x` vs mflux, sub-2s 1K) \| **`0.86 s`** / **`3.79 s`** (`1.23x` vs mflux) |
-| **AMD R9700 / DGX Spark / M4 Pro** | Z-Image-Turbo (`Q8_0`, 8-step, **`30.71-31.88 dB` PSNR** vs Diffusers) | **`1.00 s`** / **`4.55 s`** (`1K`, **`1.48x-1.64x`** vs Diffusers) \| **`1.93 s`** / **`8.92 s`** \| **`18.00 s`** / **`83.66 s`** |
-| **AMD R9700 / DGX Spark / M4 Pro** | Qwen-Image-2.1-Turbo (`Q8_0`, 8-step, 64-ch RGBA VAE, Prefix KV Cache) | **`1.23 s`** (**`10.1x`**) / **`5.54 s`** (**`4.63x`** vs Diffusers) \| **`2.37 s`** / **`10.36 s`** \| **`22.63 s`** / **`99.35 s`** |
+| **AMD R9700 / DGX Spark** | FLUX.3 Klein 5.6B (`512` / `1K`, 4-step `230 TOPS` WMMA v5 + FA2 v2) | **`0.45 s`** / **`1.94 s`** (`2.41x` vs mflux, sub-2s 1K) \| **`0.85 s`** / **`3.68 s`** (`1.27x` vs mflux) |
+| **AMD R9700 / DGX Spark / M4 Pro** | Z-Image-Turbo (`Q8_0`, 8-step, **`30.71-31.88 dB` PSNR** vs Diffusers) | **`0.97 s`** / **`4.45 s`** (`1K`, **`1.51x-1.68x`** vs Diffusers) \| **`1.93 s`** / **`8.92 s`** \| **`15.85 s`** / **`76.95 s`** |
+| **AMD R9700 / DGX Spark / M4 Pro** | Qwen-Image-2.1-Turbo (`Q8_0`, 8-step, 64-ch RGBA VAE, Prefix KV Cache) | **`1.19 s`** (**`10.44x`**) / **`5.39 s`** (**`4.75x`** vs Diffusers) \| **`2.30 s`** / **`10.25 s`** \| **`20.01 s`** / **`95.58 s`** |
 | **AMD 8060S (Win11)** | LFM3-1.7B (`gfx1151` RDNA 3.5 WMMA) | **`117.4`** dec / **`2,462 tok/s`** PP (`29.5 ms` TTFT) |
 | **2x DGX Spark** | DeepSeek-V4.1-Flash-1017 EXL3 (`TP=2` RDMA, `B=1` / `B=8` / Hybrid) | **`83.7`** / **`123.5`** / **`269.5 tok/s`** (`33.4-140.4 ms` TTFT) |
 

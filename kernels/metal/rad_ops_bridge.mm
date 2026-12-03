@@ -766,7 +766,7 @@ int rad_gemm_q8_0_sudot4(hipStream_t s, const uint8_t* w, const void* xq, float*
             return 0;
         }
     }
-    if (!rad_mtl_has_nax() && ((b == 1 && rad_mtl_q8_soa_b1_dispatch(s, w, xq, y, n, k)) || (b >= 128 && rad_mtl_nonnax_f16_gemm(s, w, xq, y, n, k, b, 1)))) return 0;
+    if (!rad_mtl_has_nax() && ((b == 1 && rad_mtl_q8_soa_b1_dispatch(s, w, xq, y, n, k)) || (b >= 64 && rad_mtl_nonnax_f16_gemm(s, w, xq, y, n, k, b, 1)))) return 0;
     const void* bufs[3] = {w, xq, y};
     rad_mtl_dispatch(s, "mtl_gemm_q8_0_sudot4", cdiv(n, 4), cdiv(b, 8), 1, 128, 1, 1, bufs, 3, &p, sizeof(p));
     return 0;

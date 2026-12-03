@@ -502,11 +502,14 @@ extern "C" __global__ void rad_flux_swiglu_split_k(
         if (q < -127) q = -127;
         if (q > 127) q = 127;
         int sumi = cu_warp_isum(q);
-        q8_1_blk_cu& dst = out_q8[(size_t)r * nblk + blk];
-        dst.q[lane] = (int8_t)q;
-        if (lane == 0) {
-            dst.d = d;
-            dst.s = sumi;
+        int q1 = __shfl_down_sync(0xffffffffu, q, 1);
+        int q2 = __shfl_down_sync(0xffffffffu, q, 2);
+        int q3 = __shfl_down_sync(0xffffffffu, q, 3);
+        int32_t p4 = ((int32_t)(uint8_t)(int8_t)q) | (((int32_t)(uint8_t)(int8_t)q1) << 8) | (((int32_t)(uint8_t)(int8_t)q2) << 16) | (((int32_t)(uint8_t)(int8_t)q3) << 24);
+        int32_t qword = __shfl_sync(0xffffffffu, p4, (lane - 2) << 2);
+        if (lane < 10) {
+            int32_t wv = (lane == 0) ? __float_as_int(d) : ((lane == 1) ? sumi : qword);
+            reinterpret_cast<int32_t*>(out_q8 + (size_t)r * nblk + blk)[lane] = wv;
         }
     } else {
         out_f32[(size_t)r * inner_dim + col] = act;
@@ -1011,32 +1014,36 @@ __global__ void __launch_bounds__(256) rad_flux_bidir_attn_fa2_t(
     float m0 = -1e30f, l0 = 0.0f, m1 = -1e30f, l1 = 0.0f;
     __shared__ alignas(16) half sm_k[2][32][DH + 8];
     __shared__ alignas(16) half sm_vt[2][DH][40];
-    auto load_kv = [&](int buf, int k_base) {
+    auto load_kv_async = [&](int buf, int k_base) {
         #pragma unroll
         for (int it = 0; it < (32 * D8) / 256; ++it) {
             int idx8 = it * 256 + tid;
             int r = idx8 / D8, d = (idx8 % D8) * 8;
-            *reinterpret_cast<uint4*>(&sm_k[buf][r][d]) =
-                *reinterpret_cast<const uint4*>(kh_h + (size_t)(k_base + r) * (size_t)DH + d);
+            uint32_t dst_s = (uint32_t)__cvta_generic_to_shared(&sm_k[buf][r][d]);
+            const void* src_g = kh_h + (size_t)(k_base + r) * (size_t)DH + d;
+            asm volatile("cp.async.ca.shared.global [%0], [%1], 16;\n" :: "r"(dst_s), "l"(src_g));
         }
         #pragma unroll
         for (int it = 0; it < (DH * 4) / 256; ++it) {
             int idx8 = it * 256 + tid;
             int d = idx8 >> 2, t8 = (idx8 & 3) << 3;
-            *reinterpret_cast<uint4*>(&sm_vt[buf][d][t8]) =
-                *reinterpret_cast<const uint4*>(vh_h + (size_t)k_base * (size_t)DH + (size_t)d * 32u + t8);
+            uint32_t dst_s = (uint32_t)__cvta_generic_to_shared(&sm_vt[buf][d][t8]);
+            const void* src_g = vh_h + (size_t)k_base * (size_t)DH + (size_t)d * 32u + t8;
+            asm volatile("cp.async.ca.shared.global [%0], [%1], 16;\n" :: "r"(dst_s), "l"(src_g));
         }
+        asm volatile("cp.async.commit_group;\n" ::: "memory");
     };
     int k_lim = is_causal ? min(kv_len, q0 + 128) : kv_len;
     int n_tiles = (k_lim + 31) >> 5;
     if (n_tiles > 0) {
-        load_kv(0, 0);
+        load_kv_async(0, 0);
+        asm volatile("cp.async.wait_group 0;\n" ::: "memory");
         __syncthreads();
     }
     for (int tile = 0; tile < n_tiles; ++tile) {
         int cur = tile & 1, nxt = cur ^ 1;
         int k0 = tile * 32;
-        if (tile + 1 < n_tiles) load_kv(nxt, k0 + 32);
+        if (tile + 1 < n_tiles) load_kv_async(nxt, k0 + 32);
         float s[4][4];
         #pragma unroll
         for (int nb = 0; nb < 4; ++nb) { s[nb][0] = 0.0f; s[nb][1] = 0.0f; s[nb][2] = 0.0f; s[nb][3] = 0.0f; }
@@ -1107,7 +1114,10 @@ __global__ void __launch_bounds__(256) rad_flux_bidir_attn_fa2_t(
             uint32_t b11 = *reinterpret_cast<const uint32_t*>(&sm_vt[cur][vn][24 + tid4 * 2]);
             fa2_mma_m16n8k16(o[cb][0], o[cb][1], o[cb][2], o[cb][3], pa[1][0], pa[1][1], pa[1][2], pa[1][3], b10, b11);
         }
-        if (tile + 1 < n_tiles) __syncthreads();
+        if (tile + 1 < n_tiles) {
+            asm volatile("cp.async.wait_group 0;\n" ::: "memory");
+            __syncthreads();
+        }
     }
     float inv0 = (l0 > 0.0f) ? (1.0f / l0) : 0.0f, inv1 = (l1 > 0.0f) ? (1.0f / l1) : 0.0f;
     if (r0 < q_len) {

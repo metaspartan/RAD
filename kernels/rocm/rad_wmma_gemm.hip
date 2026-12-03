@@ -54,45 +54,38 @@ extern "C" __global__ void gemm_q4_0_wmma64_k(const uint8_t* __restrict__ W,
     float acc10[8] = {0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
     float acc11[8] = {0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
 
-    auto load_tile = [&](int buf, int b0) {
+    uint4 pw0 = make_uint4(0, 0, 0, 0), pw1 = make_uint4(0, 0, 0, 0);
+    float pd0 = 0.0f, pd1 = 0.0f;
+    w_q8_1_blk pxb = {};
+    auto prefetch_g = [&](int b0) {
         int b = b0 + kb_load;
         if (tid < 128) {
-            if (b < nblk) {
-                sm.kloop.wq[buf][kb_load][r_loc] = qr0[b];
-                sm.kloop.dw[buf][kb_load][r_loc] = __half2float(dr0[b]);
-                sm.kloop.wq[buf][kb_load][r_loc + 64] = qr1[b];
-                sm.kloop.dw[buf][kb_load][r_loc + 64] = __half2float(dr1[b]);
-            } else {
-                sm.kloop.wq[buf][kb_load][r_loc] = make_uint4(0, 0, 0, 0);
-                sm.kloop.dw[buf][kb_load][r_loc] = 0.0f;
-                sm.kloop.wq[buf][kb_load][r_loc + 64] = make_uint4(0, 0, 0, 0);
-                sm.kloop.dw[buf][kb_load][r_loc + 64] = 0.0f;
-            }
+            if (b < nblk) { pw0 = qr0[b]; pd0 = __half2float(dr0[b]); pw1 = qr1[b]; pd1 = __half2float(dr1[b]); }
+            else { pw0 = make_uint4(0, 0, 0, 0); pd0 = 0.0f; pw1 = make_uint4(0, 0, 0, 0); pd1 = 0.0f; }
         } else {
-            if (b < nblk) {
-                const w_q8_1_blk xb0 = xr0[b];
-                sm.kloop.xq[buf][kb_load][0][r_loc] = make_int2(xb0.q[0], xb0.q[1]);
-                sm.kloop.xq[buf][kb_load][1][r_loc] = make_int2(xb0.q[2], xb0.q[3]);
-                sm.kloop.xq[buf][kb_load][2][r_loc] = make_int2(xb0.q[4], xb0.q[5]);
-                sm.kloop.xq[buf][kb_load][3][r_loc] = make_int2(xb0.q[6], xb0.q[7]);
-                sm.kloop.xd[buf][kb_load][r_loc] = xb0.d;
-                sm.kloop.xs[buf][kb_load][r_loc] = 8 * xb0.s;
-            } else {
-                sm.kloop.xd[buf][kb_load][r_loc] = 0.0f;
-                sm.kloop.xs[buf][kb_load][r_loc] = 0;
-            }
+            if (b < nblk) { pxb = xr0[b]; } else { pxb.d = 0.0f; pxb.s = 0; }
+        }
+    };
+    auto commit_lds = [&](int buf) {
+        if (tid < 128) {
+            sm.kloop.wq[buf][kb_load][r_loc] = pw0; sm.kloop.dw[buf][kb_load][r_loc] = pd0;
+            sm.kloop.wq[buf][kb_load][r_loc + 64] = pw1; sm.kloop.dw[buf][kb_load][r_loc + 64] = pd1;
+        } else {
+            sm.kloop.xq[buf][kb_load][0][r_loc] = make_int2(pxb.q[0], pxb.q[1]);
+            sm.kloop.xq[buf][kb_load][1][r_loc] = make_int2(pxb.q[2], pxb.q[3]);
+            sm.kloop.xq[buf][kb_load][2][r_loc] = make_int2(pxb.q[4], pxb.q[5]);
+            sm.kloop.xq[buf][kb_load][3][r_loc] = make_int2(pxb.q[6], pxb.q[7]);
+            sm.kloop.xd[buf][kb_load][r_loc] = pxb.d; sm.kloop.xs[buf][kb_load][r_loc] = 8 * pxb.s;
         }
     };
 
     if (nblk > 0) {
-        load_tile(0, 0);
+        prefetch_g(0); commit_lds(0);
         __syncthreads();
         for (int b0 = 0, step = 0; b0 < nblk; b0 += 2, ++step) {
             int cur = step & 1;
             int nxt = cur ^ 1;
-            if (b0 + 2 < nblk) {
-                load_tile(nxt, b0 + 2);
-            }
+            if (b0 + 2 < nblk) prefetch_g(b0 + 2);
 
 #pragma unroll
             for (int kb = 0; kb < 2; ++kb) {
@@ -152,9 +145,7 @@ extern "C" __global__ void gemm_q4_0_wmma64_k(const uint8_t* __restrict__ W,
                     acc11[i] = fmaf(dw1 * xd1, (float)(c11[i] - xs1), acc11[i]);
                 }
             }
-            if (b0 + 2 < nblk) {
-                __syncthreads();
-            }
+            if (b0 + 2 < nblk) { commit_lds(nxt); __syncthreads(); }
         }
     }
     __syncthreads();
@@ -400,45 +391,38 @@ extern "C" __global__ void qkvrg_gemm_q4_wmma64_k(const uint8_t* __restrict__ wq
     float acc10[8] = {0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
     float acc11[8] = {0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
 
-    auto load_tile = [&](int buf, int b0) {
+    uint4 pw0 = make_uint4(0, 0, 0, 0), pw1 = make_uint4(0, 0, 0, 0);
+    float pd0 = 0.0f, pd1 = 0.0f;
+    w_q8_1_blk pxb = {};
+    auto prefetch_g = [&](int b0) {
         int b = b0 + kb_load;
         if (tid < 128) {
-            if (b < nblk) {
-                sm.kloop.wq[buf][kb_load][r_loc] = qr0[b];
-                sm.kloop.dw[buf][kb_load][r_loc] = __half2float(dr0[b]);
-                sm.kloop.wq[buf][kb_load][r_loc + 64] = qr1[b];
-                sm.kloop.dw[buf][kb_load][r_loc + 64] = __half2float(dr1[b]);
-            } else {
-                sm.kloop.wq[buf][kb_load][r_loc] = make_uint4(0, 0, 0, 0);
-                sm.kloop.dw[buf][kb_load][r_loc] = 0.0f;
-                sm.kloop.wq[buf][kb_load][r_loc + 64] = make_uint4(0, 0, 0, 0);
-                sm.kloop.dw[buf][kb_load][r_loc + 64] = 0.0f;
-            }
+            if (b < nblk) { pw0 = qr0[b]; pd0 = __half2float(dr0[b]); pw1 = qr1[b]; pd1 = __half2float(dr1[b]); }
+            else { pw0 = make_uint4(0, 0, 0, 0); pd0 = 0.0f; pw1 = make_uint4(0, 0, 0, 0); pd1 = 0.0f; }
         } else {
-            if (b < nblk) {
-                const w_q8_1_blk xb0 = xr0[b];
-                sm.kloop.xq[buf][kb_load][0][r_loc] = make_int2(xb0.q[0], xb0.q[1]);
-                sm.kloop.xq[buf][kb_load][1][r_loc] = make_int2(xb0.q[2], xb0.q[3]);
-                sm.kloop.xq[buf][kb_load][2][r_loc] = make_int2(xb0.q[4], xb0.q[5]);
-                sm.kloop.xq[buf][kb_load][3][r_loc] = make_int2(xb0.q[6], xb0.q[7]);
-                sm.kloop.xd[buf][kb_load][r_loc] = xb0.d;
-                sm.kloop.xs[buf][kb_load][r_loc] = 8 * xb0.s;
-            } else {
-                sm.kloop.xd[buf][kb_load][r_loc] = 0.0f;
-                sm.kloop.xs[buf][kb_load][r_loc] = 0;
-            }
+            if (b < nblk) { pxb = xr0[b]; } else { pxb.d = 0.0f; pxb.s = 0; }
+        }
+    };
+    auto commit_lds = [&](int buf) {
+        if (tid < 128) {
+            sm.kloop.wq[buf][kb_load][r_loc] = pw0; sm.kloop.dw[buf][kb_load][r_loc] = pd0;
+            sm.kloop.wq[buf][kb_load][r_loc + 64] = pw1; sm.kloop.dw[buf][kb_load][r_loc + 64] = pd1;
+        } else {
+            sm.kloop.xq[buf][kb_load][0][r_loc] = make_int2(pxb.q[0], pxb.q[1]);
+            sm.kloop.xq[buf][kb_load][1][r_loc] = make_int2(pxb.q[2], pxb.q[3]);
+            sm.kloop.xq[buf][kb_load][2][r_loc] = make_int2(pxb.q[4], pxb.q[5]);
+            sm.kloop.xq[buf][kb_load][3][r_loc] = make_int2(pxb.q[6], pxb.q[7]);
+            sm.kloop.xd[buf][kb_load][r_loc] = pxb.d; sm.kloop.xs[buf][kb_load][r_loc] = 8 * pxb.s;
         }
     };
 
     if (nblk > 0) {
-        load_tile(0, 0);
+        prefetch_g(0); commit_lds(0);
         __syncthreads();
         for (int b0 = 0, step = 0; b0 < nblk; b0 += 2, ++step) {
             int cur = step & 1;
             int nxt = cur ^ 1;
-            if (b0 + 2 < nblk) {
-                load_tile(nxt, b0 + 2);
-            }
+            if (b0 + 2 < nblk) prefetch_g(b0 + 2);
 
 #pragma unroll
             for (int kb = 0; kb < 2; ++kb) {
@@ -498,9 +482,7 @@ extern "C" __global__ void qkvrg_gemm_q4_wmma64_k(const uint8_t* __restrict__ wq
                     acc11[i] = fmaf(dw1 * xd1, (float)(c11[i] - xs1), acc11[i]);
                 }
             }
-            if (b0 + 2 < nblk) {
-                __syncthreads();
-            }
+            if (b0 + 2 < nblk) { commit_lds(nxt); __syncthreads(); }
         }
     }
     __syncthreads();
@@ -1153,45 +1135,38 @@ extern "C" __global__ void moe_gu_q4_0_wmma_q8_k(const uint8_t* __restrict__ W,
         float ag1[8] = {0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
         float au1[8] = {0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
 
-        auto load_tile = [&](int buf, int b0) {
+        uint4 pwg = make_uint4(0, 0, 0, 0), pwu = make_uint4(0, 0, 0, 0);
+        float pdg = 0.0f, pdu = 0.0f;
+        w_q8_1_blk pxb = {};
+        auto prefetch_g = [&](int b0) {
             int b = b0 + kb_load;
             if (tid < 128) {
-                if (b < nblk) {
-                    sm.t.wg[buf][kb_load][r_loc] = qg_r[b];
-                    sm.t.dg[buf][kb_load][r_loc] = __half2float(dg_r[b]);
-                    sm.t.wu[buf][kb_load][r_loc] = qu_r[b];
-                    sm.t.du[buf][kb_load][r_loc] = __half2float(du_r[b]);
-                } else {
-                    sm.t.wg[buf][kb_load][r_loc] = make_uint4(0, 0, 0, 0);
-                    sm.t.dg[buf][kb_load][r_loc] = 0.0f;
-                    sm.t.wu[buf][kb_load][r_loc] = make_uint4(0, 0, 0, 0);
-                    sm.t.du[buf][kb_load][r_loc] = 0.0f;
-                }
+                if (b < nblk) { pwg = qg_r[b]; pdg = __half2float(dg_r[b]); pwu = qu_r[b]; pdu = __half2float(du_r[b]); }
+                else { pwg = make_uint4(0, 0, 0, 0); pdg = 0.0f; pwu = make_uint4(0, 0, 0, 0); pdu = 0.0f; }
             } else {
-                if (b < nblk) {
-                    const w_q8_1_blk xb = xr[b];
-                    sm.t.xq[buf][kb_load][0][r_loc] = make_int2(xb.q[0], xb.q[1]);
-                    sm.t.xq[buf][kb_load][1][r_loc] = make_int2(xb.q[2], xb.q[3]);
-                    sm.t.xq[buf][kb_load][2][r_loc] = make_int2(xb.q[4], xb.q[5]);
-                    sm.t.xq[buf][kb_load][3][r_loc] = make_int2(xb.q[6], xb.q[7]);
-                    sm.t.xd[buf][kb_load][r_loc] = xb.d;
-                    sm.t.xs[buf][kb_load][r_loc] = 8 * xb.s;
-                } else {
-                    sm.t.xd[buf][kb_load][r_loc] = 0.0f;
-                    sm.t.xs[buf][kb_load][r_loc] = 0;
-                }
+                if (b < nblk) { pxb = xr[b]; } else { pxb.d = 0.0f; pxb.s = 0; }
+            }
+        };
+        auto commit_lds = [&](int buf) {
+            if (tid < 128) {
+                sm.t.wg[buf][kb_load][r_loc] = pwg; sm.t.dg[buf][kb_load][r_loc] = pdg;
+                sm.t.wu[buf][kb_load][r_loc] = pwu; sm.t.du[buf][kb_load][r_loc] = pdu;
+            } else {
+                sm.t.xq[buf][kb_load][0][r_loc] = make_int2(pxb.q[0], pxb.q[1]);
+                sm.t.xq[buf][kb_load][1][r_loc] = make_int2(pxb.q[2], pxb.q[3]);
+                sm.t.xq[buf][kb_load][2][r_loc] = make_int2(pxb.q[4], pxb.q[5]);
+                sm.t.xq[buf][kb_load][3][r_loc] = make_int2(pxb.q[6], pxb.q[7]);
+                sm.t.xd[buf][kb_load][r_loc] = pxb.d; sm.t.xs[buf][kb_load][r_loc] = 8 * pxb.s;
             }
         };
 
         if (nblk > 0) {
-            load_tile(0, 0);
+            prefetch_g(0); commit_lds(0);
             __syncthreads();
             for (int b0 = 0, step = 0; b0 < nblk; b0 += 2, ++step) {
                 int cur = step & 1;
                 int nxt = cur ^ 1;
-                if (b0 + 2 < nblk) {
-                    load_tile(nxt, b0 + 2);
-                }
+                if (b0 + 2 < nblk) prefetch_g(b0 + 2);
 
 #pragma unroll
                 for (int kb = 0; kb < 2; ++kb) {
@@ -1263,9 +1238,7 @@ extern "C" __global__ void moe_gu_q4_0_wmma_q8_k(const uint8_t* __restrict__ W,
                         }
                     }
                 }
-                if (b0 + 2 < nblk) {
-                    __syncthreads();
-                }
+                if (b0 + 2 < nblk) { commit_lds(nxt); __syncthreads(); }
             }
         }
         __syncthreads();
@@ -1378,7 +1351,7 @@ extern "C" __global__ void moe_dn_q4_0_wmma_k(const uint8_t* __restrict__ W,
         __half out[32][136];
     } sm;
 
-    int r_loc = tid >> 1;
+    int r_loc = (tid & 127) >> 1;
     int kb_load = tid & 1;
     int r_g0 = min(blk_row0 + r_loc, n_embd - 1);
     int r_g1 = min(blk_row0 + r_loc + 64, n_embd - 1);
@@ -1411,41 +1384,38 @@ extern "C" __global__ void moe_dn_q4_0_wmma_k(const uint8_t* __restrict__ W,
         float acc10[8] = {0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
         float acc11[8] = {0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
 
-        auto load_tile = [&](int buf, int b0) {
+        uint4 pw0 = make_uint4(0, 0, 0, 0), pw1 = make_uint4(0, 0, 0, 0);
+        float pd0 = 0.0f, pd1 = 0.0f;
+        w_q8_1_blk pab = {};
+        auto prefetch_g = [&](int b0) {
+            int b = b0 + kb_load;
             if (tid < 128) {
-                int b = b0 + kb_load;
-                if (b < nblk) {
-                    sm.kloop.wq[buf][kb_load][r_loc] = qr0[b];
-                    sm.kloop.dw[buf][kb_load][r_loc] = __half2float(dr0[b]);
-                    sm.kloop.wq[buf][kb_load][r_loc + 64] = qr1[b];
-                    sm.kloop.dw[buf][kb_load][r_loc + 64] = __half2float(dr1[b]);
-                    const w_q8_1_blk ab0 = ar0[b];
-                    sm.kloop.aq[buf][kb_load][0][r_loc] = make_int2(ab0.q[0], ab0.q[1]);
-                    sm.kloop.aq[buf][kb_load][1][r_loc] = make_int2(ab0.q[2], ab0.q[3]);
-                    sm.kloop.aq[buf][kb_load][2][r_loc] = make_int2(ab0.q[4], ab0.q[5]);
-                    sm.kloop.aq[buf][kb_load][3][r_loc] = make_int2(ab0.q[6], ab0.q[7]);
-                    sm.kloop.ad[buf][kb_load][r_loc] = ab0.d;
-                    sm.kloop.as[buf][kb_load][r_loc] = 8 * ab0.s;
-                } else {
-                    sm.kloop.wq[buf][kb_load][r_loc] = make_uint4(0, 0, 0, 0);
-                    sm.kloop.dw[buf][kb_load][r_loc] = 0.0f;
-                    sm.kloop.wq[buf][kb_load][r_loc + 64] = make_uint4(0, 0, 0, 0);
-                    sm.kloop.dw[buf][kb_load][r_loc + 64] = 0.0f;
-                    sm.kloop.ad[buf][kb_load][r_loc] = 0.0f;
-                    sm.kloop.as[buf][kb_load][r_loc] = 0;
-                }
+                if (b < nblk) { pw0 = qr0[b]; pd0 = __half2float(dr0[b]); pw1 = qr1[b]; pd1 = __half2float(dr1[b]); }
+                else { pw0 = make_uint4(0, 0, 0, 0); pd0 = 0.0f; pw1 = make_uint4(0, 0, 0, 0); pd1 = 0.0f; }
+            } else {
+                if (b < nblk) { pab = ar0[b]; } else { pab.d = 0.0f; pab.s = 0; }
+            }
+        };
+        auto commit_lds = [&](int buf) {
+            if (tid < 128) {
+                sm.kloop.wq[buf][kb_load][r_loc] = pw0; sm.kloop.dw[buf][kb_load][r_loc] = pd0;
+                sm.kloop.wq[buf][kb_load][r_loc + 64] = pw1; sm.kloop.dw[buf][kb_load][r_loc + 64] = pd1;
+            } else {
+                sm.kloop.aq[buf][kb_load][0][r_loc] = make_int2(pab.q[0], pab.q[1]);
+                sm.kloop.aq[buf][kb_load][1][r_loc] = make_int2(pab.q[2], pab.q[3]);
+                sm.kloop.aq[buf][kb_load][2][r_loc] = make_int2(pab.q[4], pab.q[5]);
+                sm.kloop.aq[buf][kb_load][3][r_loc] = make_int2(pab.q[6], pab.q[7]);
+                sm.kloop.ad[buf][kb_load][r_loc] = pab.d; sm.kloop.as[buf][kb_load][r_loc] = 8 * pab.s;
             }
         };
 
         if (nblk > 0) {
-            load_tile(0, 0);
+            prefetch_g(0); commit_lds(0);
             __syncthreads();
             for (int b0 = 0, step = 0; b0 < nblk; b0 += 2, ++step) {
                 int cur = step & 1;
                 int nxt = cur ^ 1;
-                if (b0 + 2 < nblk) {
-                    load_tile(nxt, b0 + 2);
-                }
+                if (b0 + 2 < nblk) prefetch_g(b0 + 2);
 
 #pragma unroll
                 for (int kb = 0; kb < 2; ++kb) {
@@ -1498,9 +1468,7 @@ extern "C" __global__ void moe_dn_q4_0_wmma_k(const uint8_t* __restrict__ W,
                         acc11[i] = fmaf(dw1 * ad1, (float)(c11[i] - as1), acc11[i]);
                     }
                 }
-                if (b0 + 2 < nblk) {
-                    __syncthreads();
-                }
+                if (b0 + 2 < nblk) { commit_lds(nxt); __syncthreads(); }
             }
         }
         __syncthreads();

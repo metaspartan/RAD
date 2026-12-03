@@ -170,13 +170,11 @@ extern "C" __global__ void cu_quantize_q8_1_k(const float* __restrict__ X, q8_1_
     int q1 = __shfl_down_sync(0xffffffffu, qi, 1);
     int q2 = __shfl_down_sync(0xffffffffu, qi, 2);
     int q3 = __shfl_down_sync(0xffffffffu, qi, 3);
-    q8_1_blk_ops* dst = Y + (size_t)t * nblk + b;
-    if (lane == 0) {
-        dst->d = d;
-        dst->s = qsum;
-    }
-    if ((lane & 3) == 0) {
-        dst->q[lane >> 2] = cu_pack4_i8((int8_t)qi, (int8_t)q1, (int8_t)q2, (int8_t)q3);
+    int32_t p4 = cu_pack4_i8((int8_t)qi, (int8_t)q1, (int8_t)q2, (int8_t)q3);
+    int32_t qword = __shfl_sync(0xffffffffu, p4, (lane - 2) << 2);
+    if (lane < 10) {
+        int32_t wv = (lane == 0) ? __float_as_int(d) : ((lane == 1) ? qsum : qword);
+        reinterpret_cast<int32_t*>(Y + (size_t)t * nblk + b)[lane] = wv;
     }
 }
 
@@ -731,7 +729,10 @@ struct CuW8Entry {
 };
 static std::unordered_map<const void*, CuW8Entry> g_cu_q4_i8_cache;
 static size_t g_cu_q4_i8_bytes = 0;
-static constexpr size_t kMaxQ4I8Cache = 16ULL * 1024ULL * 1024ULL * 1024ULL;
+static int8_t* g_cu_tmp_wi8 = nullptr;
+static size_t g_cu_tmp_wi8_cap = 0;
+static float* g_cu_tmp_sw = nullptr;
+static size_t g_cu_tmp_sw_cap = 0;
 static int8_t* g_cu_tmp_xi8 = nullptr;
 static size_t g_cu_tmp_xi8_cap = 0;
 static float* g_cu_tmp_sx = nullptr;
@@ -890,6 +891,13 @@ extern "C" __global__ void cu_dequant_q8_0_to_i8_k(const uint8_t* __restrict__ W
     }
 }
 
+static size_t cu_i8_cache_limit(size_t tot_b) {
+    size_t lim = tot_b / 2u;
+    if (lim > (48ULL << 30)) lim = (48ULL << 30);
+    if (lim < (8ULL << 30)) lim = (8ULL << 30);
+    return lim;
+}
+
 static bool get_q8_as_i8(cudaStream_t s, const uint8_t* w, int n, int k, CuW8Entry& out) {
     auto it = g_cu_q4_i8_cache.find(w);
     if (it != g_cu_q4_i8_cache.end()) {
@@ -898,20 +906,35 @@ static bool get_q8_as_i8(cudaStream_t s, const uint8_t* w, int n, int k, CuW8Ent
     }
     size_t w_bytes = (size_t)n * (size_t)k;
     size_t s_bytes = (size_t)n * sizeof(float);
-    if (g_cu_q4_i8_bytes + w_bytes + s_bytes > kMaxQ4I8Cache) return false;
     size_t free_b = 0, tot_b = 0;
-    if (cudaMemGetInfo(&free_b, &tot_b) == cudaSuccess && free_b < w_bytes + s_bytes + (4096ULL << 20)) return false;
-    int8_t* wi8 = nullptr;
-    float* sw = nullptr;
-    if (cudaMalloc(&wi8, w_bytes) != cudaSuccess) return false;
-    if (cudaMalloc(&sw, s_bytes) != cudaSuccess) {
-        cudaFree(wi8);
-        return false;
+    bool mem_ok = (cudaMemGetInfo(&free_b, &tot_b) == cudaSuccess);
+    size_t cap = mem_ok ? cu_i8_cache_limit(tot_b) : (16ULL << 30);
+    if (g_cu_q4_i8_bytes + w_bytes + s_bytes <= cap && (!mem_ok || free_b >= w_bytes + s_bytes + (2048ULL << 20))) {
+        int8_t* wi8 = nullptr;
+        float* sw = nullptr;
+        if (cudaMalloc(&wi8, w_bytes) == cudaSuccess) {
+            if (cudaMalloc(&sw, s_bytes) == cudaSuccess) {
+                cu_dequant_q8_0_to_i8_k<<<n, 128, 0, s>>>(w, wi8, sw, n, k);
+                out = CuW8Entry{wi8, sw};
+                g_cu_q4_i8_cache[w] = out;
+                g_cu_q4_i8_bytes += w_bytes + s_bytes;
+                return true;
+            }
+            cudaFree(wi8);
+        }
     }
-    cu_dequant_q8_0_to_i8_k<<<n, 128, 0, s>>>(w, wi8, sw, n, k);
-    out = CuW8Entry{wi8, sw};
-    g_cu_q4_i8_cache[w] = out;
-    g_cu_q4_i8_bytes += w_bytes + s_bytes;
+    if (w_bytes > g_cu_tmp_wi8_cap) {
+        if (g_cu_tmp_wi8) cudaFree(g_cu_tmp_wi8);
+        if (cudaMalloc(&g_cu_tmp_wi8, w_bytes) != cudaSuccess) { g_cu_tmp_wi8 = nullptr; g_cu_tmp_wi8_cap = 0; return false; }
+        g_cu_tmp_wi8_cap = w_bytes;
+    }
+    if ((size_t)n > g_cu_tmp_sw_cap) {
+        if (g_cu_tmp_sw) cudaFree(g_cu_tmp_sw);
+        if (cudaMalloc(&g_cu_tmp_sw, s_bytes) != cudaSuccess) { g_cu_tmp_sw = nullptr; g_cu_tmp_sw_cap = 0; return false; }
+        g_cu_tmp_sw_cap = (size_t)n;
+    }
+    cu_dequant_q8_0_to_i8_k<<<n, 128, 0, s>>>(w, g_cu_tmp_wi8, g_cu_tmp_sw, n, k);
+    out = CuW8Entry{g_cu_tmp_wi8, g_cu_tmp_sw};
     return true;
 }
 
@@ -923,20 +946,35 @@ static bool get_q4_as_i8(cudaStream_t s, const uint8_t* w, int n, int k, CuW8Ent
     }
     size_t w_bytes = (size_t)n * (size_t)k;
     size_t s_bytes = (size_t)n * sizeof(float);
-    if (g_cu_q4_i8_bytes + w_bytes + s_bytes > kMaxQ4I8Cache) return false;
     size_t free_b = 0, tot_b = 0;
-    if (cudaMemGetInfo(&free_b, &tot_b) == cudaSuccess && free_b < w_bytes + s_bytes + (4096ULL << 20)) return false;
-    int8_t* wi8 = nullptr;
-    float* sw = nullptr;
-    if (cudaMalloc(&wi8, w_bytes) != cudaSuccess) return false;
-    if (cudaMalloc(&sw, s_bytes) != cudaSuccess) {
-        cudaFree(wi8);
-        return false;
+    bool mem_ok = (cudaMemGetInfo(&free_b, &tot_b) == cudaSuccess);
+    size_t cap = mem_ok ? cu_i8_cache_limit(tot_b) : (16ULL << 30);
+    if (g_cu_q4_i8_bytes + w_bytes + s_bytes <= cap && (!mem_ok || free_b >= w_bytes + s_bytes + (2048ULL << 20))) {
+        int8_t* wi8 = nullptr;
+        float* sw = nullptr;
+        if (cudaMalloc(&wi8, w_bytes) == cudaSuccess) {
+            if (cudaMalloc(&sw, s_bytes) == cudaSuccess) {
+                cu_dequant_q4_soa_to_i8_k<<<n, 128, 0, s>>>(w, wi8, sw, n, k);
+                out = CuW8Entry{wi8, sw};
+                g_cu_q4_i8_cache[w] = out;
+                g_cu_q4_i8_bytes += w_bytes + s_bytes;
+                return true;
+            }
+            cudaFree(wi8);
+        }
     }
-    cu_dequant_q4_soa_to_i8_k<<<n, 128, 0, s>>>(w, wi8, sw, n, k);
-    out = CuW8Entry{wi8, sw};
-    g_cu_q4_i8_cache[w] = out;
-    g_cu_q4_i8_bytes += w_bytes + s_bytes;
+    if (w_bytes > g_cu_tmp_wi8_cap) {
+        if (g_cu_tmp_wi8) cudaFree(g_cu_tmp_wi8);
+        if (cudaMalloc(&g_cu_tmp_wi8, w_bytes) != cudaSuccess) { g_cu_tmp_wi8 = nullptr; g_cu_tmp_wi8_cap = 0; return false; }
+        g_cu_tmp_wi8_cap = w_bytes;
+    }
+    if ((size_t)n > g_cu_tmp_sw_cap) {
+        if (g_cu_tmp_sw) cudaFree(g_cu_tmp_sw);
+        if (cudaMalloc(&g_cu_tmp_sw, s_bytes) != cudaSuccess) { g_cu_tmp_sw = nullptr; g_cu_tmp_sw_cap = 0; return false; }
+        g_cu_tmp_sw_cap = (size_t)n;
+    }
+    cu_dequant_q4_soa_to_i8_k<<<n, 128, 0, s>>>(w, g_cu_tmp_wi8, g_cu_tmp_sw, n, k);
+    out = CuW8Entry{g_cu_tmp_wi8, g_cu_tmp_sw};
     return true;
 }
 
@@ -1038,11 +1076,11 @@ int rad_gemm_q4_0_wmma(void* s_v, const uint8_t* w, const void* xq, float* y, in
     }
     cudaStreamCaptureStatus cstat = cudaStreamCaptureStatusNone;
     bool capturing = (cudaStreamIsCapturing(s, &cstat) == cudaSuccess && cstat != cudaStreamCaptureStatusNone);
-    if (b <= 64 || capturing) {
+    if (b < 64 || capturing) {
         cu_gemm_q4_0_dp4a_tile8_k<<<dim3((n + 3) / 4, (b + 7) / 8), dim3(128), 0, s>>>(w, reinterpret_cast<const q8_1_blk_ops*>(xq), y, n, k, b);
         return 0;
     }
-    if (b >= 128 && (k & 31) == 0 && (n & 3) == 0) {
+    if (b >= 64 && (k & 31) == 0 && (n & 3) == 0) {
         CuW8Entry we;
         if (get_q4_as_i8(s, w, n, k, we)) {
             int8_t* xi8 = grow_typed(g_cu_tmp_xi8, g_cu_tmp_xi8_cap, (size_t)b * k);
@@ -1100,7 +1138,7 @@ int rad_gemm_q8_0_sudot4(void* s_v, const uint8_t* w, const void* xq, float* y, 
     }
     cudaStreamCaptureStatus cstat = cudaStreamCaptureStatusNone;
     bool capturing = (cudaStreamIsCapturing(s, &cstat) == cudaSuccess && cstat != cudaStreamCaptureStatusNone);
-    if (b >= 128 && !capturing && (k & 31) == 0 && (n & 3) == 0) {
+    if (b >= 64 && !capturing && (k & 31) == 0 && (n & 3) == 0) {
         CuW8Entry we;
         if (get_q8_as_i8(s, w, n, k, we)) {
             int8_t* xi8 = grow_typed(g_cu_tmp_xi8, g_cu_tmp_xi8_cap, (size_t)b * k);

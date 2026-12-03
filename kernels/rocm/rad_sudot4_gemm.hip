@@ -15,7 +15,7 @@ extern "C" __global__ void quantize_q8_1_k(const float* __restrict__ X,
     float v = X[(size_t)t * k + (b << 5) + lane];
     float amax = s_warp_max32(fabsf(v));
     amax = __shfl(amax, 0, 32);
-    float d = amax / 127.0f;
+    float d = amax * (1.0f / 127.0f);
     float inv = (amax > 0.0f) ? (127.0f / amax) : 0.0f;
     int qi = __float2int_rn(v * inv);
     if (qi > 127) qi = 127;
@@ -24,13 +24,11 @@ extern "C" __global__ void quantize_q8_1_k(const float* __restrict__ X,
     int q1 = __shfl_down(qi, 1, 32);
     int q2 = __shfl_down(qi, 2, 32);
     int q3 = __shfl_down(qi, 3, 32);
-    q8_1_blk* dst = Y + (size_t)t * nblk + b;
-    if (lane == 0) {
-        dst->d = d;
-        dst->s = qsum;
-    }
-    if ((lane & 3) == 0) {
-        dst->q[lane >> 2] = pack4_i8((int8_t)qi, (int8_t)q1, (int8_t)q2, (int8_t)q3);
+    int32_t p4 = pack4_i8((int8_t)qi, (int8_t)q1, (int8_t)q2, (int8_t)q3);
+    int32_t qword = __shfl(p4, (lane - 2) << 2, 32);
+    if (lane < 10) {
+        int32_t w = (lane == 0) ? __float_as_int(d) : ((lane == 1) ? qsum : qword);
+        reinterpret_cast<int32_t*>(Y + (size_t)t * nblk + b)[lane] = w;
     }
 }
 
@@ -54,7 +52,7 @@ extern "C" __global__ void quantize_q8_1_x3_k(const float* __restrict__ X0,
     float v = X[(size_t)t * k + (b << 5) + lane];
     float amax = s_warp_max32(fabsf(v));
     amax = __shfl(amax, 0, 32);
-    float d = amax / 127.0f;
+    float d = amax * (1.0f / 127.0f);
     float inv = (amax > 0.0f) ? (127.0f / amax) : 0.0f;
     int qi = __float2int_rn(v * inv);
     if (qi > 127) qi = 127;
@@ -63,13 +61,11 @@ extern "C" __global__ void quantize_q8_1_x3_k(const float* __restrict__ X0,
     int q1 = __shfl_down(qi, 1, 32);
     int q2 = __shfl_down(qi, 2, 32);
     int q3 = __shfl_down(qi, 3, 32);
-    q8_1_blk* dst = Y + (size_t)t * nblk + b;
-    if (lane == 0) {
-        dst->d = d;
-        dst->s = qsum;
-    }
-    if ((lane & 3) == 0) {
-        dst->q[lane >> 2] = pack4_i8((int8_t)qi, (int8_t)q1, (int8_t)q2, (int8_t)q3);
+    int32_t p4 = pack4_i8((int8_t)qi, (int8_t)q1, (int8_t)q2, (int8_t)q3);
+    int32_t qword = __shfl(p4, (lane - 2) << 2, 32);
+    if (lane < 10) {
+        int32_t w = (lane == 0) ? __float_as_int(d) : ((lane == 1) ? qsum : qword);
+        reinterpret_cast<int32_t*>(Y + (size_t)t * nblk + b)[lane] = w;
     }
 }
 
