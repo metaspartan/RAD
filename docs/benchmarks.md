@@ -255,6 +255,18 @@ Running **DeepSeek-V4.1-Flash-1017 EXL3** (40 layers, 384 experts, 2/3/4/5/6-bit
 | TP=2 Pure Gen (`DSpark MTP` + CUDA Graphs) | **83.7 tok/s** warm (`63.3` code, **86.6** peak) | **`33.4-35.2 ms`** warm TTFT (`+4.5%` vs v0.40 via overlapped Q RoPE + expanded graphs) |
 | TP=2 Hybrid (`K=128` Edit / 6.4K Web / 37K Cybara) | **212.6-269.5 tok/s** | `116.1 tok/s` 4-turn web avg, `99.4 tok/s` @ 37K |
 
+### Qwen3.8-27B + inclusionAI UBTree Speculative Decoding (`Q4_K_M` + `inclusionAI/Qwen3.8-27B-UBTree`, Single NVIDIA DGX Spark `sm_121`)
+
+Native UBTree parallel unigram proposer + CP-factorized residual bigram selector + DFS-preordered pruned supertree verification across 48 Gated DeltaNet (GDN) layers + 16 GQA (`dh=256`) layers, accelerated by bank-conflict-free pipelined `mma.sync.aligned.m16n8k32.row.col.s32.s8.s8.s32` fused Q4_0/Q8_0 Tensor Core GEMMs, 8-warp GQA-shared tiled tree attention, DFS-preorder `need_store` GDN state compaction, single-pass register top-64 extraction, and zero-copy GPU feature gather (`64/64` exact greedy token-for-token parity vs AR baseline across all budgets):
+
+| Workload (`ctx=4096`) | AR Baseline (`B=1`) | UBTree `N=16` | UBTree `N=24` | UBTree `N=32` | Speedup & Avg Emit |
+| --- | ---: | ---: | ---: | ---: | --- |
+| **Short Prompt TTFT (21 tok)** | `213.3 ms` *(prev)* -> **`102.0 ms`** | **`102.0 ms`** | **`102.1 ms`** | `107.6 ms` | **`2.09x` faster TTFT** via `mma.sync` Q4_0 |
+| **Single-User Code** | `13.2 tok/s` | `58.4 tok/s` (`4.42x`, `emit=6.92`) | `61.9 tok/s` (`4.72x`, `emit=7.86`) | **`63.2 tok/s`** (`17.0ms` draft, `114.2ms` verify) | **`4.80x`** (`emit=8.50`, `64/64` exact) |
+| **Single-User Code (2K ctx)** | `13.1 tok/s` | `32.7 tok/s` (`2.48x`, `emit=6.42`) | **`50.3 tok/s`** (`20.4ms` draft, `120.6ms` verify) | `47.6 tok/s` (`3.61x`, `emit=7.25`) | **`3.83x`** (`emit=7.25`) |
+| **Single-User Math** | `13.2 tok/s` | `43.7 tok/s` (`3.31x`, `emit=5.19`) | `45.1 tok/s` (`3.44x`, `emit=5.72`) | **`45.9 tok/s`** (`16.8ms` draft, `114.0ms` verify) | **`3.49x`** (`emit=6.15`) |
+| **Single-User Prose** | `13.2 tok/s` | **`31.6 tok/s`** (`16.8ms` draft, `99.1ms` verify) | `30.1 tok/s` (`2.30x`, `emit=3.83`) | `30.7 tok/s` (`2.33x`, `emit=4.13`) | **`2.39x`** (`emit=3.74-4.13`) |
+
 ### DeepSeek-V4.1-Flash-1017 Zero-VRAM Multi-User Continuous Batching & 8-Slot Prefix Cache (`TP=2`, Live HTTP SSE)
 
 Partitioning the existing `65,536`-token KV pool dynamically into `8 x 8,192` slots (`0` additional VRAM, `117 GiB / 121 GiB` used, preserving full `65K` context + DSpark MTP on `B=1`) with CUDA-Graph-captured multi-user decode (`rad_cuda_mqa_attn_sink_causal_multi_f16`, `rad_cuda_csa2_compress_pair_multi_f16`, `rad_cuda_kv_norm_rope_scatter_multi_f16`), race-free 4-slot RDMA receive buffers, stream-ordered device input buffers, trimmed `n_draft = k_ver - 1` Markov steps, and per-slot prefix caching (all 8 streams verified 100% bit-exact deterministic and coherent):
@@ -310,7 +322,7 @@ Verified live end-to-end across homogeneous 200 GbE RoCEv2 RDMA and heterogeneou
 | **2x DGX Spark (`Qwen3-VL-4B-Q4_K_M`)** | **HAT-PP Microbatch (RDMA, `fp16`)** | `18 / 18` layers | `545 tok`: **`293.4 ms`** (**`1,857.2 tok/s`**) | `62.4 tok/s` | Beats 1x Spark prefill via overlapped microbatches |
 | **1x DGX Spark (`LFM3-1.7B-QAD-Q4_0`)** | **Single-Node CUDA Graph + `tile8` Q4** | `100%` | `26 tok`: **`15.6 ms`** (**23.7x** vs `370.1 ms`) | **`166.9 tok/s`** (**+13.2%** vs `147.5`) | Native small-`B` F32 + `tile8` Q4 + CUDA Graph |
 | **2x DGX Spark (`LFM3-1.7B-QAD-Q4_0`)** | **HAT-TP (RoCEv2 RDMA, `fp32`)** | `50% / 50%` | `26 tok`: **`15.9 ms`** (**23.3x** vs `370.1 ms`) | **`171.9 tok/s`** (**4.44x vs TCP**) | **`0.87 ms/tok`** (`1.6 us` RTT), 100% char-exact |
-| **1x / 2x DGX Spark (`Qwen3.8-27B-Q4_K_M`, 16 GB)** | **CUDA Graph (1x) / HAT-PP RDMA (2x)** | `100%` / `33+32` | `27 tok`: **`275.6 ms`** (`6.93 s` 2x load) | **`13.2 tok/s`** (**+13.8%** vs `11.6`) | Full 64-layer GDN+GQA (`dh=256`) CUDA Graph |
+| **1x / 2x DGX Spark (`Qwen3.8-27B-Q4_K_M`, 16 GB)** | **CUDA Graph (1x) / HAT-PP RDMA (2x)** | `100%` / `33+32` | `21 tok`: **`102.0 ms`** (`-52%` vs `213 ms`) | **`13.2 tok/s`** AR -> **`63.2 tok/s`** (**`4.80x` UBTree `N=32`**) | Exact GDN+GQA tree verify + bank-free pipelined `mma.sync.m16n8k32` Q4_0/Q8_0 (`64/64` exact greedy parity) |
 | **AMD R9700 (`LFM3-1.7B` / `Qwen3-VL-4B`)** | **HIP Graph + 32-Lane Coalesced (`w32`) + Q8 Fix** | `100%` | **`10.0 ms`** / **`15.3 ms`** | **`337.3`** / **`160.3 tok/s`** | Fixed Q8 `p[8]` page fault + `gemv_q4_b1_w32_k` + HIP Graph |
 | **M5 Max (Metal) + R9700 (ROCm) (`LFM3-1.7B`)** | **Auto-Discovered HAT-PP (`fp16`)** | `49.0% / 51.0%` | `27 tok`: **`49.2 ms`** (`549 tok/s`) | **`94.0 tok/s`** | Zero-config UDP discovery, 100% char-exact parity |
 | **M5 Max (Metal) + R9700 (ROCm) (`Qwen3-4B`)** | **Auto-Discovered HAT-PP Microbatch (`q8`)** | `18 / 18` layers | `545 tok`: **`181.3 ms`** (**`3,005.4 tok/s`**) | **`85.0 tok/s`** | `0.2 ms` warm worker reload, coherent output |

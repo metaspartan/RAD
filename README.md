@@ -20,11 +20,12 @@
 | **Apple M5 Max** | Ternary-Bonsai-1.7B / 2.5-27B (`B=1` -> `B=16` Live) | **`513 -> 1,030`** / **`61.3 -> 166.1 tok/s`** |
 | **Apple M5 Max** | FLUX.3 Klein 5.6B (`512` / `1K` / `2K` / `4K`, 4-step) | **`0.53 s`** / **`2.06 s`** / **`13.43 s`** / **`49.54 s`** (`1K` 16-step `7.57 s`) |
 | **Apple M5 Max / R9700 / Spark** | MiniMax H3 & H3 Turbo (`dh=64` 3D VAE FlashAttn v2 + INT8 Q8_0) | **`0.149 s`** / **`0.135 s`** (`36.7 TFLOPS`, `cos=0.9999`) / **`0.097 s`** (`50.9 TFLOPS`, `409x`) |
-| **AMD R9700** | Inkling-2-Mini (DFlash 2 / `B=8` SSE / Hybrid `B=16` / `pp2048`) | **`302.2`** / **`381.2`** (`103.0 ms` TTFT) / **`4,104`** / **`4,435 tok/s`** |
+| **AMD R9700** | Inkling-2-Mini (DFlash 2 / `B=16` DFlash 2 / Hybrid `B=16` / `pp2048`) | **`282.2`** (`302.2` pk) / **`1,461.7`** / **`4,270.4`** / **`4,757.9 tok/s`** (`32.7 ms` TTFT) |
 | **AMD R9700 / DGX Spark** | FLUX.3 Klein 5.6B (`512` / `1K`, 4-step `230 TOPS` WMMA v5 + FA2 v2) | **`0.45 s`** / **`1.94 s`** (`2.41x` vs mflux, sub-2s 1K) \| **`0.85 s`** / **`3.68 s`** (`1.27x` vs mflux) |
 | **AMD R9700 / DGX Spark / M4 Pro** | Z-Image-Turbo (`Q8_0`, 8-step, **`30.71-31.88 dB` PSNR** vs Diffusers) | **`0.97 s`** / **`4.45 s`** (`1K`, **`1.51x-1.68x`** vs Diffusers) \| **`1.93 s`** / **`8.92 s`** \| **`15.85 s`** / **`76.95 s`** |
 | **AMD R9700 / DGX Spark / M4 Pro** | Qwen-Image-2.1-Turbo (`Q8_0`, 8-step, 64-ch RGBA VAE, Prefix KV Cache) | **`1.19 s`** (**`10.44x`**) / **`5.39 s`** (**`4.75x`** vs Diffusers) \| **`2.30 s`** / **`10.25 s`** \| **`20.01 s`** / **`95.58 s`** |
 | **AMD 8060S (Win11)** | LFM3-1.7B (`gfx1151` RDNA 3.5 WMMA) | **`117.4`** dec / **`2,462 tok/s`** PP (`29.5 ms` TTFT) |
+| **NVIDIA DGX Spark** | Qwen3.8-27B + **UBTree** (`N=32`, fused Q4_0/Q8_0 `mma.sync` Tensor Cores, exact GDN+GQA tree verify) | **`63.2 tok/s`** (**`4.80x`** vs `13.2` AR, `emit=8.50`, `64/64` exact parity) \| **`50.3 tok/s`** 2K ctx (`3.83x`) \| **`45.9 tok/s`** Math (`3.49x`) \| **`102 ms`** TTFT |
 | **2x DGX Spark** | DeepSeek-V4.1-Flash-1017 EXL3 (`TP=2` RDMA, `B=1` / `B=8` / Hybrid) | **`83.7`** / **`123.5`** / **`269.5 tok/s`** (`33.4-140.4 ms` TTFT) |
 
 See [docs/benchmarks.md](docs/benchmarks.md) for full cross-engine comparisons, scaling curves, and kernel breakdowns.
@@ -44,9 +45,10 @@ bash kernels/metal/build.sh && cargo build --release
 ./target/release/rad serve z-image-turbo
 ./target/release/rad serve qwen-image-2.1-turbo
 ./target/release/rad serve inkling-2-mini
+./target/release/rad serve qwen3.8-27b
 
 # Or serve any local GGUF / Safetensors path directly (OpenAI, Anthropic, fal.ai & ComfyUI APIs on :6733)
-./target/release/rad serve -m /path/to/model-or-gguf --port 6733
+./target/release/rad serve -m /path/to/Qwen3.8-27B-Q4_K_M.gguf --ubtree /path/to/Qwen3.8-27B-UBTree --port 6733
 
 # Generate or edit images (FLUX.3 Klein, FLUX.2, Z-Image-Turbo, Qwen-Image-2.1) or videos (MiniMax H3 Turbo)
 ./target/release/rad imagine z-image-turbo "A neon sign reading Z IMAGE RAD" -o out.png

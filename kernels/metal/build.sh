@@ -19,6 +19,7 @@ files = [
     "rad_llm_opt.metal",
     "rad_lowbit.metal",
     "rad_flux.metal",
+    "rad_ubtree.metal",
 ]
 parts = []
 for f in files:
@@ -47,6 +48,7 @@ SRCS=(
     rad_ops_bridge.mm
     rad_ops_dflash2.mm
     rad_ops_ext.mm
+    rad_ops_ubtree.mm
 )
 
 PIDS=()

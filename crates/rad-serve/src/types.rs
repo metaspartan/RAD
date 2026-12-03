@@ -207,7 +207,6 @@ impl Drafter {
         }
     }
 
-    #[cfg(target_os = "macos")]
     pub(crate) fn draft_and_verify_tree_seq(
         &mut self,
         seq: usize,
@@ -226,7 +225,6 @@ impl Drafter {
         }
     }
 
-    #[cfg(target_os = "macos")]
     pub(crate) fn inject_tree_seq_async(
         &mut self,
         seq: usize,

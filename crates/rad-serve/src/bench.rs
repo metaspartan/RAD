@@ -1,11 +1,12 @@
 use std::path::Path;
 use std::time::Instant;
-use rad_core::{InklingEngine, Tokenizer};
+use rad_core::{ArchKind, InklingEngine, StandardLlm, UBTreeDrafter};
 use serde_json::json;
 use crate::prompt::format_prompt;
 use crate::scheduler::{ngram_bucket_len, ngram_lookup_draft, prefill_with_drafter};
+use crate::std_worker::format_prompt_for_arch;
 use crate::types::ChatMessage;
-use crate::{load_drafter, CliOpts};
+use crate::{detect_arch, load_drafter, load_tokenizer_auto, CliOpts};
 
 pub(crate) fn mean_std(vals: &[f64]) -> (f64, f64) {
     let n = vals.len().max(1) as f64;
@@ -14,10 +15,243 @@ pub(crate) fn mean_std(vals: &[f64]) -> (f64, f64) {
     (m, v.sqrt())
 }
 
+fn run_bench_standard(opts: &CliOpts, tok_path: &str, arch: ArchKind) -> anyhow::Result<()> {
+    println!("RAD StandardLlm Benchmark Suite (v{}, arch={:?})", env!("CARGO_PKG_VERSION"), arch);
+    let t0 = Instant::now();
+    let tokenizer = load_tokenizer_auto(tok_path)?;
+    let mut engine = StandardLlm::load(Path::new(&opts.model), opts.ctx.max(4096), opts.prefer_q4)?;
+    let mut ubt = if opts.use_spec {
+        if let Some(ref up) = opts.ubtree {
+            if Path::new(up).exists() {
+                Some(UBTreeDrafter::load(Path::new(up), opts.ctx.max(4096), opts.prefer_q4)?)
+            } else {
+                None
+            }
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+    let load_s = t0.elapsed().as_secs_f64();
+    let spec_mode = if ubt.is_some() { "ubtree" } else { "none" };
+    println!("Loaded {} in {:.2}s (spec={spec_mode}, ctx={})", engine.cfg.arch_name, load_s, opts.ctx);
+    println!();
+
+    let short_p = format_prompt_for_arch(
+        arch,
+        &[ChatMessage { role: "user".into(), content: json!("Explain GPU memory bandwidth in one paragraph."), tool_calls: None, tool_call_id: None, name: None, reasoning_content: None }],
+        opts.thinking,
+    );
+    let short_ids: Vec<i32> = tokenizer.encode(short_p, false).map_err(|e| anyhow::anyhow!("{e}"))?.get_ids().iter().map(|&x| x as i32).collect();
+    engine.reset();
+    let _ = engine.prefill(&short_ids)?;
+    let mut ttft_runs = Vec::new();
+    for _ in 0..3 {
+        engine.reset();
+        let ts = Instant::now();
+        let _ = engine.prefill(&short_ids)?;
+        ttft_runs.push(ts.elapsed().as_secs_f64() * 1000.0);
+    }
+    let (ttft_ms, ttft_sd) = mean_std(&ttft_runs);
+
+    let dec_n = 128usize;
+    let mut tg128_runs = Vec::new();
+    for _ in 0..2 {
+        engine.reset();
+        let mut ct = engine.prefill(&short_ids)?;
+        let td = Instant::now();
+        for _ in 0..dec_n {
+            ct = engine.step(ct)?;
+        }
+        let _ = ct;
+        tg128_runs.push(dec_n as f64 / td.elapsed().as_secs_f64());
+    }
+    let (tg128_tps, tg128_sd) = mean_std(&tg128_runs);
+
+    let long_chunk = "Modern GPU architectures execute thousands of lightweight threads in parallel across SIMD wavefronts while hiding global HBM latency with large register files, shared local data store memory, and multi-level caches. ";
+    let mut long_text = String::from("Summarize the following technical notes:\n");
+    for _ in 0..80 {
+        long_text.push_str(long_chunk);
+    }
+    let long_p = format_prompt_for_arch(
+        arch,
+        &[ChatMessage { role: "user".into(), content: json!(long_text), tool_calls: None, tool_call_id: None, name: None, reasoning_content: None }],
+        opts.thinking,
+    );
+    let base_ids: Vec<i32> = tokenizer.encode(long_p, false).map_err(|e| anyhow::anyhow!("{e}"))?.get_ids().iter().map(|&x| x as i32).collect();
+    let pp512_ids = &base_ids[..512.min(base_ids.len())];
+    let pp2048_ids = &base_ids[..2048.min(base_ids.len())];
+
+    engine.reset();
+    let tpp512 = Instant::now();
+    let _ = engine.prefill(pp512_ids)?;
+    let pp512_tps = pp512_ids.len() as f64 / tpp512.elapsed().as_secs_f64();
+
+    engine.reset();
+    let tpp2048 = Instant::now();
+    let _ = engine.prefill(pp2048_ids)?;
+    let pp2048_tps = pp2048_ids.len() as f64 / tpp2048.elapsed().as_secs_f64();
+
+    println!("| Benchmark | Result | Details |");
+    println!("| --- | --- | --- |");
+    println!("| Cold Load | {:.2} s | spec={spec_mode}, {} |", load_s, engine.cfg.arch_name);
+    println!("| Short Prompt TTFT | {:.1} ± {:.1} ms | {} tokens (3 runs) |", ttft_ms, ttft_sd, short_ids.len());
+    println!("| pp512 (No-Spec) | {:.1} tok/s | {} tokens |", pp512_tps, pp512_ids.len());
+    println!("| pp2048 (No-Spec) | {:.1} tok/s | {} tokens |", pp2048_tps, pp2048_ids.len());
+    println!("| tg128 (No-Spec AR) | {:.1} ± {:.1} tok/s | B=1 baseline (2 runs) |", tg128_tps, tg128_sd);
+
+    if let Some(ref mut dr) = ubt {
+        let n_nodes = if opts.ubtree_nodes >= 2 { opts.ubtree_nodes } else { dr.default_tree_nodes };
+        let parity_p = format_prompt_for_arch(
+            arch,
+            &[ChatMessage { role: "user".into(), content: json!("Write a Python function to compute Fibonacci numbers iteratively."), tool_calls: None, tool_call_id: None, name: None, reasoning_content: None }],
+            opts.thinking,
+        );
+        let pids: Vec<i32> = tokenizer.encode(parity_p, false).map_err(|e| anyhow::anyhow!("{e}"))?.get_ids().iter().map(|&x| x as i32).collect();
+        let parity_n = 64usize;
+        engine.reset();
+        let mut ar_toks = Vec::with_capacity(parity_n);
+        let mut ct = engine.prefill(&pids)?;
+        for _ in 0..parity_n {
+            ar_toks.push(ct);
+            if engine.is_eos(ct) { break; }
+            ct = engine.step(ct)?;
+        }
+
+        engine.reset();
+        dr.reset();
+        let mut ub_toks = Vec::with_capacity(parity_n);
+        let (mut ct, feats0) = engine.prefill_with_capture(&pids, &dr.target_layer_ids)?;
+        dr.inject_context(&feats0, 0, pids.len())?;
+        while ub_toks.len() < ar_toks.len() {
+            let prop = dr.draft_tree(ct, &mut engine, n_nodes)?;
+            let pos0 = engine.pos;
+            let preds = engine.verify_ubtree(&prop.tokens, &prop.parents, &prop.depths, &prop.anc, &dr.target_layer_ids)?;
+            let mut path: Vec<i32> = Vec::with_capacity(dr.block_size);
+            let mut cur = 0usize;
+            path.push(0);
+            let last_pred;
+            loop {
+                ub_toks.push(prop.tokens[cur]);
+                if ub_toks.len() >= ar_toks.len() || engine.is_eos(prop.tokens[cur]) {
+                    last_pred = preds[cur];
+                    break;
+                }
+                let pred = preds[cur];
+                if let Some(ch) = (1..prop.tokens.len()).find(|&c| prop.parents[c] == cur as i32 && prop.tokens[c] == pred) {
+                    path.push(ch as i32);
+                    cur = ch;
+                } else {
+                    last_pred = pred;
+                    break;
+                }
+            }
+            engine.commit_ubtree(&path)?;
+            dr.inject_accepted_path_dev(&engine, &path, pos0)?;
+            ct = last_pred;
+        }
+        let mut exact_match = 0usize;
+        for (a, b) in ar_toks.iter().zip(ub_toks.iter()) {
+            if a == b { exact_match += 1; } else { break; }
+        }
+        println!(
+            "| Greedy Parity (AR vs UBTree) | {}/{} exact | nodes={n_nodes}{} |",
+            exact_match,
+            ar_toks.len(),
+            if exact_match < ar_toks.len() {
+                format!(" (first diff @{}: ar={} ub={})", exact_match, ar_toks[exact_match], ub_toks[exact_match])
+            } else {
+                String::new()
+            }
+        );
+
+        let mut long_code_ctx = String::from("Here is an existing Rust networking library:\n```rust\n");
+        for i in 0..38 {
+            long_code_ctx.push_str(&format!(
+                "pub struct BufferPool{i} {{ cap: usize, used: usize }}\nimpl BufferPool{i} {{ pub fn new(cap: usize) -> Self {{ Self {{ cap, used: 0 }} }} pub fn remaining(&self) -> usize {{ self.cap - self.used }} }}\n"
+            ));
+        }
+        long_code_ctx.push_str("```\nNow write a complete Python implementation of quicksort and mergesort with a benchmark comparing them on random arrays.");
+        let prompts: [(&str, &str); 4] = [
+            ("Code", "Show me a Python implementation of quicksort and mergesort with a benchmark comparing them on random arrays."),
+            ("Code (2K ctx)", &long_code_ctx),
+            ("Math", "Derive the closed-form formula for the sum of squares 1^2 + 2^2 + ... + n^2 step by step and verify for n=5."),
+            ("Prose", "Explain how modern GPU memory hierarchies work, from registers to L1/L2 caches and HBM, and why memory bandwidth limits LLM decoding."),
+        ];
+        for (label, text) in prompts {
+            let p = format_prompt_for_arch(
+                arch,
+                &[ChatMessage { role: "user".into(), content: json!(text), tool_calls: None, tool_call_id: None, name: None, reasoning_content: None }],
+                opts.thinking,
+            );
+            let ids: Vec<i32> = tokenizer.encode(p, false).map_err(|e| anyhow::anyhow!("{e}"))?.get_ids().iter().map(|&x| x as i32).collect();
+            engine.reset();
+            dr.reset();
+            let (mut ct, feats0) = engine.prefill_with_capture(&ids, &dr.target_layer_ids)?;
+            dr.inject_context(&feats0, 0, ids.len())?;
+            let mut gen = 0usize;
+            let mut rounds = 0usize;
+            let mut d_ms = 0.0f64;
+            let mut v_ms = 0.0f64;
+            let mut ci_ms = 0.0f64;
+            let t1 = Instant::now();
+            while gen < 160 {
+                if engine.is_eos(ct) { break; }
+                let td0 = Instant::now();
+                let prop = dr.draft_tree(ct, &mut engine, n_nodes)?;
+                d_ms += td0.elapsed().as_secs_f64() * 1000.0;
+                let pos0 = engine.pos;
+                let tv0 = Instant::now();
+                let preds = engine.verify_ubtree(&prop.tokens, &prop.parents, &prop.depths, &prop.anc, &dr.target_layer_ids)?;
+                v_ms += tv0.elapsed().as_secs_f64() * 1000.0;
+                let mut path: Vec<i32> = Vec::with_capacity(dr.block_size);
+                let mut cur = 0usize;
+                path.push(0);
+                let last_pred;
+                loop {
+                    let pred = preds[cur];
+                    if engine.is_eos(pred) {
+                        last_pred = pred;
+                        break;
+                    }
+                    if let Some(ch) = (1..prop.tokens.len()).find(|&c| prop.parents[c] == cur as i32 && prop.tokens[c] == pred) {
+                        path.push(ch as i32);
+                        cur = ch;
+                    } else {
+                        last_pred = pred;
+                        break;
+                    }
+                }
+                let tci0 = Instant::now();
+                engine.commit_ubtree(&path)?;
+                dr.inject_accepted_path_dev(&engine, &path, pos0)?;
+                ci_ms += tci0.elapsed().as_secs_f64() * 1000.0;
+                ct = last_pred;
+                gen += path.len();
+                rounds += 1;
+                if engine.is_eos(ct) { break; }
+            }
+            let tps = gen as f64 / t1.elapsed().as_secs_f64();
+            let avg_e = gen as f64 / rounds.max(1) as f64;
+            let speedup = tps / tg128_tps.max(1e-6);
+            println!(
+                "| Single-User {label} (UBTree N={n_nodes}) | {:.1} tok/s ({:.2}x) | emit={:.2}, draft={:.2}ms, verify={:.2}ms, commit+inj={:.2}ms |",
+                tps, speedup, avg_e, d_ms / rounds.max(1) as f64, v_ms / rounds.max(1) as f64, ci_ms / rounds.max(1) as f64
+            );
+        }
+    }
+    Ok(())
+}
+
 pub(crate) fn run_bench(opts: &CliOpts, tok_path: &str) -> anyhow::Result<()> {
+    let arch = detect_arch(&opts.model);
+    if arch != ArchKind::Inkling2 {
+        return run_bench_standard(opts, tok_path, arch);
+    }
     println!("RAD Benchmark Suite (v{})", env!("CARGO_PKG_VERSION"));
     let t0 = Instant::now();
-    let tokenizer = Tokenizer::from_file(tok_path).map_err(|e| anyhow::anyhow!("tokenizer: {e}"))?;
+    let tokenizer = load_tokenizer_auto(tok_path)?;
     let max_seqs = if opts.ctx > 32768 {
         opts.max_seqs.max(1)
     } else if opts.ctx > 8192 {
@@ -167,12 +401,8 @@ pub(crate) fn run_bench(opts: &CliOpts, tok_path: &str) -> anyhow::Result<()> {
             let mut v_ms = 0.0f64;
             let mut i_ms = 0.0f64;
             let t1 = Instant::now();
-            #[cfg(target_os = "macos")]
             let use_tree = d.tree_b() >= 2;
-            #[cfg(not(target_os = "macos"))]
-            let use_tree = false;
             while gen < 160 {
-                #[cfg(target_os = "macos")]
                 if use_tree {
                     let pos0 = engine.seq_pos[0];
                     let tv0 = Instant::now();

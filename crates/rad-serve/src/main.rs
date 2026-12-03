@@ -19,7 +19,7 @@ use std::time::Instant;
 use axum::middleware;
 use axum::routing::{get, post};
 use axum::Router;
-use rad_core::{ArchKind, DFlash2Drafter, DsparkDrafter, GpuTopology, InklingEngine, LlmConfig, StandardLlm, Tokenizer, VisionEncoder};
+use rad_core::{ArchKind, DFlash2Drafter, DsparkDrafter, GpuTopology, InklingEngine, LlmConfig, StandardLlm, Tokenizer, UBTreeDrafter, VisionEncoder};
 use rad_core::weights::WeightSource;
 use rad_image::{decode_b64_or_path, Flux3Pipeline, ImageFormat, ImageGenRequest};
 use tokio::sync::mpsc;
@@ -40,6 +40,8 @@ pub(crate) struct CliOpts {
     pub(crate) tokenizer: Option<String>,
     pub(crate) dflash2: Option<String>,
     pub(crate) dspark: Option<String>,
+    pub(crate) ubtree: Option<String>,
+    pub(crate) ubtree_nodes: usize,
     pub(crate) mmproj: Option<String>,
     pub(crate) lora: Option<String>,
     pub(crate) image_model: Option<String>,
@@ -100,6 +102,8 @@ pub(crate) fn print_usage() {
     println!("  -t, --tokenizer <PATH>         HuggingFace tokenizer.json (auto-detected if next to model)");
     println!("      --dflash2 <PATH>           DFlash 2 safetensors dir/file (auto-detected, preferred over DSpark)");
     println!("  -d, --dspark <PATH>            DSpark draft GGUF (auto-detected if next to model)");
+    println!("      --ubtree <PATH>            UBTree drafter dir/safetensors (Qwen3.8-27B-UBTree, Ling-3.0-UBTree) [env: RAD_UBTREE]");
+    println!("      --ubtree-nodes <N>         UBTree verification node budget (2..64, 0=checkpoint default) [env: RAD_UBTREE_NODES]");
     println!("      --mmproj <PATH>            Vision mmproj GGUF (auto-detected, enabled by default)");
     println!("      --lora <PATH>              Optional .radlora adapter to hot-load onto the LLM");
     println!("      --image-model <PATH>       FLUX.3 Klein DiT path (GGUF or diffusers dir) [env: RAD_IMAGE_MODEL]");
@@ -175,6 +179,8 @@ pub(crate) fn parse_cli() -> anyhow::Result<CliOpts> {
     let mut tokenizer = std::env::var("RAD_TOKENIZER").ok();
     let mut dflash2 = std::env::var("RAD_DFLASH2").ok();
     let mut dspark = std::env::var("RAD_DSPARK").ok();
+    let mut ubtree = std::env::var("RAD_UBTREE").ok();
+    let mut ubtree_nodes: usize = std::env::var("RAD_UBTREE_NODES").ok().and_then(|s| s.parse().ok()).unwrap_or(0);
     let mut mmproj = std::env::var("RAD_MMPROJ").ok();
     let mut lora = std::env::var("RAD_LORA").ok();
     let mut image_model = std::env::var("RAD_IMAGE_MODEL").ok();
@@ -239,6 +245,14 @@ pub(crate) fn parse_cli() -> anyhow::Result<CliOpts> {
             "-d" | "--dspark" => {
                 idx += 1;
                 dspark = Some(args.get(idx).cloned().ok_or_else(|| anyhow::anyhow!("missing --dspark value"))?);
+            }
+            "--ubtree" => {
+                idx += 1;
+                ubtree = Some(args.get(idx).cloned().ok_or_else(|| anyhow::anyhow!("missing --ubtree value"))?);
+            }
+            "--ubtree-nodes" => {
+                idx += 1;
+                ubtree_nodes = args.get(idx).ok_or_else(|| anyhow::anyhow!("missing --ubtree-nodes value"))?.parse()?;
             }
             "--mmproj" => {
                 idx += 1;
@@ -463,6 +477,19 @@ pub(crate) fn parse_cli() -> anyhow::Result<CliOpts> {
 
     if tokenizer.is_none() {
         tokenizer = resolve_sibling(&model, &["tokenizer.json", "../inkling2-src/tokenizer.json"]);
+        if tokenizer.is_none() && model.ends_with(".gguf") {
+            tokenizer = Some(model.clone());
+        }
+    }
+    if ubtree.is_none() {
+        if let Some(ref df) = dflash2 {
+            if df.to_ascii_lowercase().contains("ubtree") {
+                ubtree = Some(df.clone());
+            }
+        }
+    }
+    if ubtree.is_none() {
+        ubtree = resolve_sibling(&model, &["ubtree/model.safetensors", "ubtree"]);
     }
     if dflash2.is_none() {
         dflash2 = resolve_sibling(&model, &["../inkling2-dflash2/model.safetensors", "dflash2/model.safetensors"]);
@@ -483,6 +510,8 @@ pub(crate) fn parse_cli() -> anyhow::Result<CliOpts> {
         tokenizer,
         dflash2,
         dspark,
+        ubtree,
+        ubtree_nodes,
         mmproj,
         lora,
         image_model,
@@ -601,7 +630,15 @@ fn resolve_gpu_ids(gpus_arg: &str) -> anyhow::Result<(Vec<i32>, usize)> {
     Ok((ids, topo.p2p_pairs()))
 }
 
-fn detect_arch(path: &str) -> ArchKind {
+pub(crate) fn load_tokenizer_auto(path: &str) -> anyhow::Result<Tokenizer> {
+    if path.ends_with(".gguf") {
+        rad_image::load_tokenizer_from_gguf(Path::new(path))
+    } else {
+        Tokenizer::from_file(path).map_err(|e| anyhow::anyhow!("tokenizer {path}: {e}"))
+    }
+}
+
+pub(crate) fn detect_arch(path: &str) -> ArchKind {
     if let Ok(src) = WeightSource::open(Path::new(path)) {
         if let Ok(cfg) = LlmConfig::detect(&src) {
             return cfg.arch;
@@ -686,6 +723,7 @@ async fn main() -> anyhow::Result<()> {
         println!("  image_model: {:?}", opts.image_model);
         println!("  dflash2:     {:?}", opts.dflash2);
         println!("  dspark:      {:?}", opts.dspark);
+        println!("  ubtree:      {:?} (nodes={})", opts.ubtree, opts.ubtree_nodes);
         println!("  mmproj:      {:?} (vision={})", opts.mmproj, opts.use_vision && opts.mmproj.is_some());
         println!("  ctx:         {}", opts.ctx);
         println!("  max_seqs:    {}", opts.max_seqs);
@@ -705,11 +743,30 @@ async fn main() -> anyhow::Result<()> {
     if opts.cmd == "run" {
         let user_prompt = opts.prompt.clone().ok_or_else(|| anyhow::anyhow!("rad run requires a <PROMPT>"))?;
         let t0 = Instant::now();
-        let tokenizer = Tokenizer::from_file(&tok_path).map_err(|e| anyhow::anyhow!("tokenizer: {e}"))?;
+        let tokenizer = load_tokenizer_auto(&tok_path)?;
         let arch = detect_arch(&opts.model);
         if arch != ArchKind::Inkling2 {
             let mut engine = StandardLlm::load(Path::new(&opts.model), opts.ctx, opts.prefer_q4)?;
-            eprintln!("rad loaded {} ({:?}) in {:.2}s", engine.cfg.arch_name, arch, t0.elapsed().as_secs_f64());
+            let mut ubt = if opts.use_spec {
+                if let Some(ref up) = opts.ubtree {
+                    if Path::new(up).exists() {
+                        Some(UBTreeDrafter::load(Path::new(up), opts.ctx, opts.prefer_q4)?)
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                }
+            } else {
+                None
+            };
+            eprintln!(
+                "rad loaded {} ({:?}, spec={}) in {:.2}s",
+                engine.cfg.arch_name,
+                arch,
+                if ubt.is_some() { "ubtree" } else { "none" },
+                t0.elapsed().as_secs_f64()
+            );
             let formatted = format_prompt_for_arch(
                 arch,
                 &[ChatMessage {
@@ -724,23 +781,91 @@ async fn main() -> anyhow::Result<()> {
             );
             let ids: Vec<i32> = tokenizer.encode(formatted, false).map_err(|e| anyhow::anyhow!("{e}"))?.get_ids().iter().map(|&x| x as i32).collect();
             let tp = Instant::now();
-            let mut cur_tok = engine.prefill(&ids)?;
+            let mut cur_tok = if let Some(ref mut dr) = ubt {
+                dr.reset();
+                let (t, feats) = engine.prefill_with_capture(&ids, &dr.target_layer_ids)?;
+                dr.inject_context(&feats, 0, ids.len())?;
+                t
+            } else {
+                engine.prefill(&ids)?
+            };
             let pp_ms = tp.elapsed().as_secs_f64() * 1000.0;
             let td = Instant::now();
             let mut emitted: Vec<u32> = Vec::new();
             let mut prev_len = 0usize;
-            while emitted.len() < opts.max_tokens {
-                if engine.is_eos(cur_tok) {
-                    break;
+            if let Some(ref mut dr) = ubt {
+                let n_nodes = if opts.ubtree_nodes >= 2 { opts.ubtree_nodes } else { dr.default_tree_nodes };
+                while emitted.len() < opts.max_tokens {
+                    if engine.is_eos(cur_tok) {
+                        break;
+                    }
+                    let prop = dr.draft_tree(cur_tok, &mut engine, n_nodes)?;
+                    let pos0 = engine.pos;
+                    let preds = engine.verify_ubtree(
+                        &prop.tokens,
+                        &prop.parents,
+                        &prop.depths,
+                        &prop.anc,
+                        &dr.target_layer_ids,
+                    )?;
+                    let mut path: Vec<i32> = Vec::with_capacity(dr.block_size);
+                    let mut cur = 0usize;
+                    path.push(0);
+                    let mut stop = false;
+                    let last_pred;
+                    loop {
+                        let tok_here = prop.tokens[cur];
+                        if engine.is_eos(tok_here) {
+                            stop = true;
+                            last_pred = tok_here;
+                            break;
+                        }
+                        emitted.push(tok_here as u32);
+                        if emitted.len() >= opts.max_tokens {
+                            stop = true;
+                            last_pred = preds[cur];
+                            break;
+                        }
+                        let pred = preds[cur];
+                        if engine.is_eos(pred) {
+                            last_pred = pred;
+                            break;
+                        }
+                        if let Some(ch) = (1..prop.tokens.len()).find(|&c| prop.parents[c] == cur as i32 && prop.tokens[c] == pred) {
+                            path.push(ch as i32);
+                            cur = ch;
+                        } else {
+                            last_pred = pred;
+                            break;
+                        }
+                    }
+                    engine.commit_ubtree(&path)?;
+                    dr.inject_accepted_path_dev(&engine, &path, pos0)?;
+                    let txt = tokenizer.decode(&emitted, true).unwrap_or_default();
+                    if txt.len() > prev_len {
+                        print!("{}", &txt[prev_len..]);
+                        let _ = std::io::Write::flush(&mut std::io::stdout());
+                        prev_len = txt.len();
+                    }
+                    cur_tok = last_pred;
+                    if stop || engine.is_eos(cur_tok) {
+                        break;
+                    }
                 }
-                emitted.push(cur_tok as u32);
-                let txt = tokenizer.decode(&emitted, true).unwrap_or_default();
-                if txt.len() > prev_len {
-                    print!("{}", &txt[prev_len..]);
-                    let _ = std::io::Write::flush(&mut std::io::stdout());
-                    prev_len = txt.len();
+            } else {
+                while emitted.len() < opts.max_tokens {
+                    if engine.is_eos(cur_tok) {
+                        break;
+                    }
+                    emitted.push(cur_tok as u32);
+                    let txt = tokenizer.decode(&emitted, true).unwrap_or_default();
+                    if txt.len() > prev_len {
+                        print!("{}", &txt[prev_len..]);
+                        let _ = std::io::Write::flush(&mut std::io::stdout());
+                        prev_len = txt.len();
+                    }
+                    cur_tok = engine.step(cur_tok)?;
                 }
-                cur_tok = engine.step(cur_tok)?;
             }
             let dec_s = td.elapsed().as_secs_f64();
             println!();
@@ -945,12 +1070,30 @@ async fn main() -> anyhow::Result<()> {
                 });
             } else {
                 let engine = StandardLlm::load(Path::new(&opts.model), opts.ctx, opts.prefer_q4)?;
+                let ubt = if opts.use_spec {
+                    if let Some(ref up) = opts.ubtree {
+                        if Path::new(up).exists() {
+                            Some(UBTreeDrafter::load(Path::new(up), opts.ctx, opts.prefer_q4)?)
+                        } else {
+                            None
+                        }
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                };
+                if ubt.is_some() {
+                    spec_enabled = true;
+                    spec_mode = "ubtree";
+                }
+                let ubt_nodes = opts.ubtree_nodes;
                 let vg = vocab_grammar
                     .get_or_insert_with(|| Arc::new(grammar::VocabGrammarTable::build(&tokenizer, engine.cfg.vocab_size)))
                     .clone();
                 std::thread::spawn(move || {
                     let _ = rad_hip::set_device(dev_id);
-                    run_standard_worker(engine, vg, sched_metrics, job_rx);
+                    run_standard_worker(engine, ubt, ubt_nodes, vg, sched_metrics, job_rx);
                 });
             }
             workers.push(WorkerHandle {

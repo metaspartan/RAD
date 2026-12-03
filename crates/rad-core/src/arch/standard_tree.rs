@@ -1,0 +1,668 @@
+use anyhow::Result;
+use rad_hip::DevBuf;
+use crate::arch::ops_ext;
+use crate::arch::standard::{StandardLlm, StdAttn, StdFfn};
+use crate::ops;
+use crate::weights::{dev_alloc, dev_copy_from, dev_copy_to_host, LinearFormat};
+
+pub struct GdnTreeLayerSaved {
+    pub layer_idx: usize,
+    pub qkv_raw: DevBuf,
+    pub qkv_conv: DevBuf,
+    pub alpha: DevBuf,
+    pub beta: DevBuf,
+}
+
+pub struct StdTreeState {
+    pub max_nodes: usize,
+    pub d_parent: DevBuf,
+    pub d_anc: DevBuf,
+    pub d_path: DevBuf,
+    pub d_out_toks: DevBuf,
+    pub d_topk_vals: DevBuf,
+    pub d_topk_ids: DevBuf,
+    pub d_tree_logits: DevBuf,
+    pub d_cap_feats: Option<DevBuf>,
+    pub cap_n_layers: usize,
+    pub cap_b: usize,
+    pub tree_ssm: Option<DevBuf>,
+    pub gdn_saved: Vec<GdnTreeLayerSaved>,
+    pub last_pos0: usize,
+}
+
+impl StandardLlm {
+    fn ensure_tree_state(&mut self, max_nodes: usize) -> Result<()> {
+        let cap = max_nodes.max(64);
+        if let Some(ref st) = self.tree_state {
+            if st.max_nodes >= cap {
+                return Ok(());
+            }
+        }
+        let mut max_ssm_elems = 0usize;
+        let mut gdn_saved = Vec::new();
+        for (li, l) in self.layers.iter().enumerate() {
+            if let StdAttn::Gdn(gdn) = &l.attn {
+                let ssm_e = gdn.n_v_heads * gdn.head_dim * gdn.head_dim;
+                if ssm_e > max_ssm_elems {
+                    max_ssm_elems = ssm_e;
+                }
+                let conv_dim = gdn.n_k_heads * gdn.head_dim * 2 + gdn.n_v_heads * gdn.head_dim;
+                gdn_saved.push(GdnTreeLayerSaved {
+                    layer_idx: li,
+                    qkv_raw: dev_alloc(cap * conv_dim * 4)?,
+                    qkv_conv: dev_alloc(cap * conv_dim * 4)?,
+                    alpha: dev_alloc(cap * gdn.n_v_heads * 4)?,
+                    beta: dev_alloc(cap * gdn.n_v_heads * 4)?,
+                });
+            }
+        }
+        let tree_ssm = if max_ssm_elems > 0 {
+            Some(dev_alloc(cap * max_ssm_elems * 4)?)
+        } else {
+            None
+        };
+        self.tree_state = Some(StdTreeState {
+            max_nodes: cap,
+            d_parent: dev_alloc(cap * 4)?,
+            d_anc: dev_alloc(cap * 8)?,
+            d_path: dev_alloc(cap * 4)?,
+            d_out_toks: dev_alloc(cap * 4)?,
+            d_topk_vals: dev_alloc(cap * 64 * 4)?,
+            d_topk_ids: dev_alloc(cap * 64 * 4)?,
+            d_tree_logits: dev_alloc(cap * self.cfg.vocab_size * 4)?,
+            d_cap_feats: None,
+            cap_n_layers: 0,
+            cap_b: 0,
+            tree_ssm,
+            gdn_saved,
+            last_pos0: 0,
+        });
+        Ok(())
+    }
+
+    pub fn embed_tokens_into_dev(&self, d_toks: *const i32, dst_f32: *mut f32, b: usize) -> Result<()> {
+        let rc = unsafe {
+            ops_ext::rad_llm_embed_lookup(
+                self.stream,
+                self.tok_embd.ptr as *const u8,
+                d_toks,
+                dst_f32,
+                self.cfg.n_embd as i32,
+                b as i32,
+                self.tok_embd_fmt,
+                self.cfg.embd_scale,
+            )
+        };
+        if rc != 0 {
+            anyhow::bail!("rad_llm_embed_lookup failed rc={rc}");
+        }
+        unsafe { rad_hip::hipStreamSynchronize(self.stream) };
+        Ok(())
+    }
+
+    pub fn lm_head_topk64_dev(
+        &mut self,
+        hidden_f32: *const f32,
+        n_rows: usize,
+    ) -> Result<(Vec<f32>, Vec<i32>)> {
+        self.ensure_tree_state(n_rows.max(64))?;
+        let s = self.stream;
+        let vocab = self.cfg.vocab_size;
+        let logits_ptr = self.tree_state.as_ref().unwrap().d_tree_logits.ptr as *mut f32;
+        if let Some(ref head) = self.lm_head {
+            head.matmul(s, hidden_f32, self.xq_buf.ptr, logits_ptr, n_rows)?;
+        } else {
+            let n_embd = self.cfg.n_embd as i32;
+            match self.tok_embd_fmt {
+                8 => unsafe {
+                    ops::rad_quantize_q8_1(s, hidden_f32, self.xq_buf.ptr, n_embd, n_rows as i32);
+                    ops::rad_gemm_q8_0_sudot4(s, self.tok_embd.ptr as *const u8, self.xq_buf.ptr, logits_ptr, vocab as i32, n_embd, n_rows as i32);
+                },
+                2 => unsafe {
+                    ops::rad_quantize_q8_1(s, hidden_f32, self.xq_buf.ptr, n_embd, n_rows as i32);
+                    ops::rad_gemm_q4_0_sudot4(s, self.tok_embd.ptr as *const u8, self.xq_buf.ptr, logits_ptr, vocab as i32, n_embd, n_rows as i32);
+                },
+                30 => unsafe {
+                    ops::rad_gemm_bf16(s, self.tok_embd.ptr as *const u16, hidden_f32, logits_ptr, vocab as i32, n_embd, n_rows as i32);
+                },
+                _ => unsafe {
+                    ops::rad_gemm_f32(s, self.tok_embd.ptr as *const f32, hidden_f32, logits_ptr, vocab as i32, n_embd, n_rows as i32);
+                },
+            }
+        }
+        let st = self.tree_state.as_ref().unwrap();
+        unsafe {
+            ops_ext::rad_llm_topk64_rows(
+                s,
+                logits_ptr as *const f32,
+                st.d_topk_vals.ptr as *mut f32,
+                st.d_topk_ids.ptr as *mut i32,
+                vocab as i32,
+                n_rows as i32,
+            );
+            rad_hip::hipStreamSynchronize(s);
+        }
+        let mut vals = vec![0.0f32; n_rows * 64];
+        let mut ids = vec![0i32; n_rows * 64];
+        let vb = unsafe { std::slice::from_raw_parts_mut(vals.as_mut_ptr() as *mut u8, vals.len() * 4) };
+        let ib = unsafe { std::slice::from_raw_parts_mut(ids.as_mut_ptr() as *mut u8, ids.len() * 4) };
+        dev_copy_to_host(&st.d_topk_vals, vb)?;
+        dev_copy_to_host(&st.d_topk_ids, ib)?;
+        Ok((vals, ids))
+    }
+
+    pub fn prefill_with_capture(
+        &mut self,
+        tokens: &[i32],
+        target_layer_ids: &[usize],
+    ) -> Result<(i32, Vec<f32>)> {
+        if tokens.is_empty() {
+            anyhow::bail!("empty prompt");
+        }
+        self.reset();
+        let n_embd = self.cfg.n_embd;
+        let n_cap = target_layer_ids.len();
+        let total = tokens.len();
+        let mut concat_feats = vec![0.0f32; total * n_cap * n_embd];
+        let mut off = 0usize;
+        while off < total {
+            let chunk = (total - off).min(self.max_batch);
+            let pos_ids: Vec<i32> = (off..off + chunk).map(|i| i as i32).collect();
+            let mut cap: Vec<(usize, Vec<f32>)> = target_layer_ids.iter().map(|&lid| (lid + 1, Vec::new())).collect();
+            self.forward_chunk_ext(Some(&tokens[off..off + chunk]), None, &pos_ids, off, None, Some(&mut cap), None)?;
+            for t in 0..chunk {
+                let dst_tok = (off + t) * n_cap * n_embd;
+                for (ci, (_, buf)) in cap.iter().enumerate() {
+                    let src_off = t * n_embd;
+                    let dst_off = dst_tok + ci * n_embd;
+                    concat_feats[dst_off..dst_off + n_embd].copy_from_slice(&buf[src_off..src_off + n_embd]);
+                }
+            }
+            off += chunk;
+            self.pos = off;
+        }
+        let last_chunk_len = ((total - 1) % self.max_batch) + 1;
+        let first_tok = self.compute_last_logits_and_argmax(last_chunk_len - 1)?;
+        Ok((first_tok, concat_feats))
+    }
+
+    pub fn verify_ubtree(
+        &mut self,
+        tree_tokens: &[i32],
+        tree_parents: &[i32],
+        tree_depths: &[i32],
+        tree_anc: &[u64],
+        target_layer_ids: &[usize],
+    ) -> Result<Vec<i32>> {
+        let b = tree_tokens.len();
+        if b == 0 || b > 64 || b > self.max_batch {
+            anyhow::bail!("invalid tree size {b}");
+        }
+        if self.pos + b > self.max_ctx {
+            anyhow::bail!("tree verify exceeds max_ctx");
+        }
+        self.ensure_tree_state(b)?;
+        let pos0 = self.pos;
+        let s = self.stream;
+        let n_embd = self.cfg.n_embd;
+        let n_embd_i = n_embd as i32;
+        let n_cap = target_layer_ids.len();
+        let pos_ids: Vec<i32> = tree_depths.iter().map(|&d| (pos0 as i32) + d).collect();
+        let kv_pos: Vec<i32> = (0..b).map(|i| (pos0 + i) as i32).collect();
+        {
+            let tb = unsafe { std::slice::from_raw_parts(tree_tokens.as_ptr() as *const u8, b * 4) };
+            let pb = unsafe { std::slice::from_raw_parts(pos_ids.as_ptr() as *const u8, b * 4) };
+            let kb = unsafe { std::slice::from_raw_parts(kv_pos.as_ptr() as *const u8, b * 4) };
+            let parb = unsafe { std::slice::from_raw_parts(tree_parents.as_ptr() as *const u8, b * 4) };
+            let ancb = unsafe { std::slice::from_raw_parts(tree_anc.as_ptr() as *const u8, b * 8) };
+            dev_copy_from(&mut self.d_toks, tb, Some(s))?;
+            dev_copy_from(&mut self.d_pos, pb, Some(s))?;
+            dev_copy_from(&mut self.d_kv_pos, kb, Some(s))?;
+            let st = self.tree_state.as_mut().unwrap();
+            let need_cap_bytes = st.max_nodes * n_cap * n_embd * 4;
+            if st.d_cap_feats.is_none() || st.cap_n_layers < n_cap {
+                st.d_cap_feats = Some(dev_alloc(need_cap_bytes.max(16))?);
+                st.cap_n_layers = n_cap;
+            }
+            st.cap_b = b;
+            st.last_pos0 = pos0;
+            dev_copy_from(&mut st.d_parent, parb, Some(s))?;
+            dev_copy_from(&mut st.d_anc, ancb, Some(s))?;
+        }
+        let d_parent_ptr = self.tree_state.as_ref().unwrap().d_parent.ptr as *const i32;
+        let d_anc_ptr = self.tree_state.as_ref().unwrap().d_anc.ptr as *const u64;
+        let d_cap_ptr = self.tree_state.as_ref().unwrap().d_cap_feats.as_ref().unwrap().ptr as *mut f32;
+        let tree_ssm_ptr = self
+            .tree_state
+            .as_ref()
+            .unwrap()
+            .tree_ssm
+            .as_ref()
+            .map(|x| x.ptr as *mut f32)
+            .unwrap_or(std::ptr::null_mut());
+
+        unsafe {
+            let rc = ops_ext::rad_llm_embed_lookup(
+                s,
+                self.tok_embd.ptr as *const u8,
+                self.d_toks.ptr as *const i32,
+                self.cur.ptr as *mut f32,
+                n_embd_i,
+                b as i32,
+                self.tok_embd_fmt,
+                self.cfg.embd_scale,
+            );
+            if rc != 0 {
+                anyhow::bail!("embed_lookup failed rc={rc}");
+            }
+        }
+
+        let neox = if self.cfg.rope_neox { 1 } else { 0 };
+        let act_i = self.cfg.act_kind as i32;
+
+        for li in 0..self.layers.len() {
+            let kv_idx = if self.kv.len() == 1 { 0 } else { li };
+            let is_swa = self.cfg.layer_is_swa.get(li).copied().unwrap_or(false);
+            let layer_swa = if is_swa { self.cfg.swa_window as i32 } else { 0 };
+            let no_rope = self.cfg.layer_no_rope.get(li).copied().unwrap_or(false);
+            let layer_rope_dim = if no_rope {
+                0
+            } else if !is_swa && self.cfg.rope_full_head_split {
+                self.cfg.rope_dim_full as i32
+            } else {
+                self.cfg.rope_dim as i32
+            };
+            let layer_neox = if !is_swa && self.cfg.rope_full_head_split { 2 } else { neox };
+            let layer_theta = if is_swa { self.cfg.rope_theta_local } else { self.cfg.rope_theta };
+
+            let layer = &self.layers[li];
+            unsafe {
+                ops_ext::rad_llm_rmsnorm(
+                    s,
+                    self.cur.ptr as *const f32,
+                    layer.attn_norm.ptr as *const f32,
+                    self.norm_buf.ptr as *mut f32,
+                    n_embd_i,
+                    b as i32,
+                    self.cfg.rms_eps,
+                    self.cfg.norm_weight_offset,
+                );
+            }
+            let attn_needs_q8 = match &layer.attn {
+                StdAttn::Gqa(gqa) => matches!(gqa.wq.fmt, LinearFormat::Q4_0 | LinearFormat::Q8_0),
+                StdAttn::Gdn(gdn) => matches!(gdn.wqkv.fmt, LinearFormat::Q4_0 | LinearFormat::Q8_0),
+                _ => true,
+            };
+            if attn_needs_q8 {
+                unsafe {
+                    ops::rad_quantize_q8_1(s, self.norm_buf.ptr as *const f32, self.xq_buf.ptr, n_embd_i, b as i32);
+                }
+            }
+
+            match &layer.attn {
+                StdAttn::Gdn(gdn) => {
+                    gdn.wqkv.matmul_prequant(s, self.xq_buf.ptr, self.norm_buf.ptr as *const f32, self.bcx_buf.ptr as *mut f32, b)?;
+                    gdn.wgate.matmul_prequant(s, self.xq_buf.ptr, self.norm_buf.ptr as *const f32, self.gdn_z_buf.ptr as *mut f32, b)?;
+                    gdn.walpha.matmul(s, self.norm_buf.ptr as *const f32, self.xq_buf.ptr, self.gdn_alpha_buf.ptr as *mut f32, b)?;
+                    gdn.wbeta.matmul(s, self.norm_buf.ptr as *const f32, self.xq_buf.ptr, self.gdn_beta_buf.ptr as *mut f32, b)?;
+                    let conv_dim = (gdn.n_k_heads * gdn.head_dim * 2 + gdn.n_v_heads * gdn.head_dim) as i32;
+                    let c_st = self.conv_states[li].as_ref().ok_or_else(|| anyhow::anyhow!("missing gdn conv state"))?.ptr as *const f32;
+                    let s_st = self.gdn_ssm_states[li].as_ref().ok_or_else(|| anyhow::anyhow!("missing gdn ssm state"))?.ptr as *const f32;
+                    unsafe {
+                        ops_ext::rad_llm_gdn_conv_silu_tree(
+                            s,
+                            self.bcx_buf.ptr as *const f32,
+                            gdn.conv_w.ptr as *const f32,
+                            c_st,
+                            d_parent_ptr,
+                            self.gdn_qkv_conv_buf.ptr as *mut f32,
+                            conv_dim,
+                            gdn.d_conv as i32,
+                            b as i32,
+                        );
+                        ops_ext::rad_llm_gdn_recur_tree(
+                            s,
+                            self.gdn_qkv_conv_buf.ptr as *const f32,
+                            self.gdn_z_buf.ptr as *const f32,
+                            self.gdn_alpha_buf.ptr as *const f32,
+                            self.gdn_beta_buf.ptr as *const f32,
+                            gdn.ssm_a.ptr as *const f32,
+                            gdn.ssm_dt.ptr as *const f32,
+                            gdn.ssm_norm.ptr as *const f32,
+                            s_st,
+                            tree_ssm_ptr,
+                            d_parent_ptr,
+                            self.attn_out.ptr as *mut f32,
+                            gdn.n_k_heads as i32,
+                            gdn.n_v_heads as i32,
+                            gdn.head_dim as i32,
+                            b as i32,
+                            self.cfg.rms_eps,
+                        );
+                    }
+                    if let Some(ref st) = self.tree_state {
+                        if let Some(gs) = st.gdn_saved.iter().find(|x| x.layer_idx == li) {
+                            let cbytes = b * (conv_dim as usize) * 4;
+                            let hbytes = b * gdn.n_v_heads * 4;
+                            unsafe {
+                                rad_hip::hipMemcpyAsync(gs.qkv_raw.ptr, self.bcx_buf.ptr, cbytes, rad_hip::HIP_MEMCPY_DEVICE_TO_DEVICE, s);
+                                rad_hip::hipMemcpyAsync(gs.qkv_conv.ptr, self.gdn_qkv_conv_buf.ptr, cbytes, rad_hip::HIP_MEMCPY_DEVICE_TO_DEVICE, s);
+                                rad_hip::hipMemcpyAsync(gs.alpha.ptr, self.gdn_alpha_buf.ptr, hbytes, rad_hip::HIP_MEMCPY_DEVICE_TO_DEVICE, s);
+                                rad_hip::hipMemcpyAsync(gs.beta.ptr, self.gdn_beta_buf.ptr, hbytes, rad_hip::HIP_MEMCPY_DEVICE_TO_DEVICE, s);
+                            }
+                        }
+                    }
+                    gdn.wo.matmul(s, self.attn_out.ptr as *const f32, self.xq_buf.ptr, self.proj_out.ptr as *mut f32, b)?;
+                }
+                StdAttn::Gqa(gqa) => {
+                    let q_proj_dst = if gqa.q_has_gate {
+                        self.q_full_buf.ptr as *mut f32
+                    } else {
+                        self.q_buf.ptr as *mut f32
+                    };
+                    gqa.wq.matmul_prequant(s, self.xq_buf.ptr, self.norm_buf.ptr as *const f32, q_proj_dst, b)?;
+                    gqa.wk.matmul_prequant(s, self.xq_buf.ptr, self.norm_buf.ptr as *const f32, self.k_buf.ptr as *mut f32, b)?;
+                    gqa.wv.matmul_prequant(s, self.xq_buf.ptr, self.norm_buf.ptr as *const f32, self.v_buf.ptr as *mut f32, b)?;
+                    if gqa.q_has_gate {
+                        unsafe {
+                            ops_ext::rad_llm_q_gate_split(
+                                s,
+                                self.q_full_buf.ptr as *const f32,
+                                self.q_buf.ptr as *mut f32,
+                                self.head_gate_buf.ptr as *mut f32,
+                                self.cfg.n_head as i32,
+                                self.cfg.head_dim as i32,
+                                b as i32,
+                            );
+                        }
+                    } else if let Some(ref ag) = gqa.attn_gate {
+                        ag.matmul(s, self.norm_buf.ptr as *const f32, self.xq_buf.ptr, self.head_gate_buf.ptr as *mut f32, b)?;
+                    }
+                    let qn_ptr = layer.q_norm.as_ref().map(|d| d.ptr as *const f32).unwrap_or(std::ptr::null());
+                    let kn_ptr = layer.k_norm.as_ref().map(|d| d.ptr as *const f32).unwrap_or(std::ptr::null());
+                    unsafe {
+                        ops_ext::rad_llm_qk_norm_rope_kv(
+                            s,
+                            self.q_buf.ptr as *mut f32,
+                            self.k_buf.ptr as *mut f32,
+                            self.v_buf.ptr as *const f32,
+                            qn_ptr,
+                            kn_ptr,
+                            self.kv[kv_idx].k.ptr as *mut u16,
+                            self.kv[kv_idx].v.ptr as *mut u16,
+                            self.d_pos.ptr as *const i32,
+                            self.d_kv_pos.ptr as *const i32,
+                            b as i32,
+                            self.cfg.n_head as i32,
+                            self.cfg.n_head_kv as i32,
+                            self.cfg.head_dim as i32,
+                            layer_rope_dim,
+                            self.max_ctx as i32,
+                            layer_theta,
+                            self.cfg.rms_eps,
+                            layer_neox,
+                            self.cfg.norm_weight_offset,
+                            1,
+                        );
+                        ops_ext::rad_llm_gqa_tree(
+                            s,
+                            self.q_buf.ptr as *const f32,
+                            self.kv[kv_idx].k.ptr as *const u16,
+                            self.kv[kv_idx].v.ptr as *const u16,
+                            d_anc_ptr,
+                            self.attn_out.ptr as *mut f32,
+                            pos0 as i32,
+                            b as i32,
+                            self.cfg.n_head as i32,
+                            self.cfg.n_head_kv as i32,
+                            self.cfg.head_dim as i32,
+                            self.max_ctx as i32,
+                            layer_swa,
+                            self.cfg.attn_logit_softcap,
+                        );
+                        if gqa.q_has_gate {
+                            ops_ext::rad_llm_elem_gate_mul(
+                                s,
+                                self.attn_out.ptr as *mut f32,
+                                self.head_gate_buf.ptr as *const f32,
+                                (self.cfg.n_head * self.cfg.head_dim) as i32,
+                                b as i32,
+                            );
+                        } else if gqa.attn_gate.is_some() {
+                            ops_ext::rad_llm_head_gate_mul(
+                                s,
+                                self.attn_out.ptr as *mut f32,
+                                self.head_gate_buf.ptr as *const f32,
+                                self.xq_buf.ptr,
+                                self.cfg.n_head as i32,
+                                self.cfg.head_dim as i32,
+                                b as i32,
+                                0,
+                            );
+                        }
+                    }
+                    gqa.wo.matmul(s, self.attn_out.ptr as *const f32, self.xq_buf.ptr, self.proj_out.ptr as *mut f32, b)?;
+                }
+                _ => anyhow::bail!("verify_ubtree supports GQA and GDN attention layers"),
+            }
+
+            if let Some(ref pan) = layer.post_attn_norm {
+                unsafe {
+                    ops_ext::rad_llm_rmsnorm(s, self.proj_out.ptr as *const f32, pan.ptr as *const f32, self.proj_out.ptr as *mut f32, n_embd_i, b as i32, self.cfg.rms_eps, self.cfg.norm_weight_offset);
+                }
+            }
+            unsafe {
+                ops_ext::rad_llm_res_add_batch(s, self.cur.ptr as *mut f32, self.proj_out.ptr as *const f32, n_embd_i, b as i32);
+                ops_ext::rad_llm_rmsnorm(s, self.cur.ptr as *const f32, layer.ffn_norm.ptr as *const f32, self.norm_buf.ptr as *mut f32, n_embd_i, b as i32, self.cfg.rms_eps, self.cfg.norm_weight_offset);
+            }
+
+            match &layer.ffn {
+                StdFfn::Dense(mlp) => {
+                    if matches!(mlp.w_gate.fmt, LinearFormat::Q4_0 | LinearFormat::Q8_0) {
+                        unsafe {
+                            ops::rad_quantize_q8_1(s, self.norm_buf.ptr as *const f32, self.xq_buf.ptr, n_embd_i, b as i32);
+                        }
+                    }
+                    Self::run_dense_mlp_on(
+                        s,
+                        mlp,
+                        self.hadamard.as_ref(),
+                        self.xq_buf.ptr,
+                        self.norm_buf.ptr as *const f32,
+                        self.rot_buf.ptr as *mut f32,
+                        self.gate_buf.ptr as *mut f32,
+                        self.up_buf.ptr as *mut f32,
+                        self.act_buf.ptr as *mut f32,
+                        self.xq_buf.ptr,
+                        self.proj_out.ptr as *mut f32,
+                        b,
+                        act_i,
+                    )?;
+                }
+                StdFfn::Moe(moe) => {
+                    let n_exp = moe.experts.len();
+                    moe.router.matmul(s, self.norm_buf.ptr as *const f32, self.xq_buf.ptr, self.router_logits.ptr as *mut f32, b)?;
+                    unsafe {
+                        ops::rad_zero_f32(s, self.moe_accum.ptr as *mut f32, (b * n_embd) as i32);
+                        rad_hip::hipStreamSynchronize(s);
+                    }
+                    let mut h_logits = vec![0.0f32; b * n_exp];
+                    let raw = unsafe { std::slice::from_raw_parts_mut(h_logits.as_mut_ptr() as *mut u8, h_logits.len() * 4) };
+                    dev_copy_to_host(&self.router_logits, raw)?;
+                    for t in 0..b {
+                        let sel = self.route_topk(&h_logits[t * n_exp..(t + 1) * n_exp], moe.router_bias.as_deref());
+                        let x_tok = unsafe { (self.norm_buf.ptr as *const f32).add(t * n_embd) };
+                        let dst_tok = unsafe { (self.moe_accum.ptr as *mut f32).add(t * n_embd) };
+                        for (ei, wt) in sel {
+                            let exp = &moe.experts[ei];
+                            unsafe { ops::rad_quantize_q8_1(s, x_tok, self.xq_buf.ptr, n_embd_i, 1); }
+                            Self::run_dense_mlp_on(
+                                s, exp, self.hadamard.as_ref(), self.xq_buf.ptr, x_tok,
+                                self.rot_buf.ptr as *mut f32, self.gate_buf.ptr as *mut f32, self.up_buf.ptr as *mut f32,
+                                self.act_buf.ptr as *mut f32, self.xq_buf.ptr, self.proj_out.ptr as *mut f32, 1, act_i,
+                            )?;
+                            unsafe { ops_ext::rad_llm_scale_add(s, dst_tok, self.proj_out.ptr as *const f32, wt, n_embd_i, 1); }
+                        }
+                    }
+                    if let Some(ref sh) = moe.shared {
+                        unsafe { ops::rad_quantize_q8_1(s, self.norm_buf.ptr as *const f32, self.xq_buf.ptr, n_embd_i, b as i32); }
+                        Self::run_dense_mlp_on(
+                            s, sh, self.hadamard.as_ref(), self.xq_buf.ptr, self.norm_buf.ptr as *const f32,
+                            self.rot_buf.ptr as *mut f32, self.gate_buf.ptr as *mut f32, self.up_buf.ptr as *mut f32,
+                            self.act_buf.ptr as *mut f32, self.xq_buf.ptr, self.proj_out.ptr as *mut f32, b, act_i,
+                        )?;
+                        unsafe { ops_ext::rad_llm_res_add_batch(s, self.moe_accum.ptr as *mut f32, self.proj_out.ptr as *const f32, n_embd_i, b as i32); }
+                    }
+                    unsafe {
+                        rad_hip::hipMemcpyAsync(self.proj_out.ptr, self.moe_accum.ptr, b * n_embd * 4, rad_hip::HIP_MEMCPY_DEVICE_TO_DEVICE, s);
+                    }
+                }
+            }
+
+            if let Some(ref pfn) = layer.post_ffn_norm {
+                unsafe {
+                    ops_ext::rad_llm_rmsnorm(s, self.proj_out.ptr as *const f32, pfn.ptr as *const f32, self.proj_out.ptr as *mut f32, n_embd_i, b as i32, self.cfg.rms_eps, self.cfg.norm_weight_offset);
+                }
+            }
+            unsafe {
+                ops_ext::rad_llm_res_add_batch(s, self.cur.ptr as *mut f32, self.proj_out.ptr as *const f32, n_embd_i, b as i32);
+            }
+
+            let state_idx = li + 1;
+            if let Some(ci) = target_layer_ids.iter().position(|&lid| lid + 1 == state_idx) {
+                unsafe {
+                    let dst = d_cap_ptr.add(ci * b * n_embd) as *mut core::ffi::c_void;
+                    rad_hip::hipMemcpyAsync(dst, self.cur.ptr, b * n_embd * 4, rad_hip::HIP_MEMCPY_DEVICE_TO_DEVICE, s);
+                }
+            }
+        }
+
+        unsafe {
+            ops_ext::rad_llm_rmsnorm(s, self.cur.ptr as *const f32, self.out_norm.ptr as *const f32, self.norm_buf.ptr as *mut f32, n_embd_i, b as i32, self.cfg.rms_eps, self.cfg.norm_weight_offset);
+        }
+        let vocab = self.cfg.vocab_size;
+        let logits_ptr = self.tree_state.as_ref().unwrap().d_tree_logits.ptr as *mut f32;
+        if let Some(ref head) = self.lm_head {
+            head.matmul(s, self.norm_buf.ptr as *const f32, self.xq_buf.ptr, logits_ptr, b)?;
+        } else {
+            unsafe {
+                ops::rad_quantize_q8_1(s, self.norm_buf.ptr as *const f32, self.xq_buf.ptr, n_embd_i, b as i32);
+                ops::rad_gemm_q8_0_sudot4(s, self.tok_embd.ptr as *const u8, self.xq_buf.ptr, logits_ptr, vocab as i32, n_embd_i, b as i32);
+            }
+        }
+        let st = self.tree_state.as_ref().unwrap();
+        unsafe {
+            ops::rad_softcap_argmax_batch(
+                s,
+                logits_ptr,
+                self.cfg.final_logit_softcap,
+                vocab as i32,
+                vocab as i32,
+                st.d_out_toks.ptr as *mut i32,
+                b as i32,
+            );
+            rad_hip::hipStreamSynchronize(s);
+        }
+        let mut preds = vec![0i32; b];
+        let raw_p = unsafe { std::slice::from_raw_parts_mut(preds.as_mut_ptr() as *mut u8, b * 4) };
+        dev_copy_to_host(&st.d_out_toks, raw_p)?;
+        Ok(preds)
+    }
+
+    pub fn gather_tree_cap_feats_to_dev(
+        &self,
+        path: &[i32],
+        dst_f32: *mut f32,
+        n_cap: usize,
+        stream: rad_hip::HipStream,
+    ) -> Result<()> {
+        let st = self.tree_state.as_ref().ok_or_else(|| anyhow::anyhow!("missing tree state"))?;
+        let cap_buf = st.d_cap_feats.as_ref().ok_or_else(|| anyhow::anyhow!("missing d_cap_feats"))?;
+        let b = st.cap_b;
+        let n_embd = self.cfg.n_embd;
+        let base_src = cap_buf.ptr as *const f32;
+        let row_bytes = n_embd * 4;
+        for (i, &nid) in path.iter().enumerate() {
+            let t = nid as usize;
+            let dst_tok = i * n_cap * n_embd;
+            for ci in 0..n_cap {
+                unsafe {
+                    let src = base_src.add((ci * b + t) * n_embd) as *const core::ffi::c_void;
+                    let dst = dst_f32.add(dst_tok + ci * n_embd) as *mut core::ffi::c_void;
+                    rad_hip::hipMemcpyAsync(dst, src, row_bytes, rad_hip::HIP_MEMCPY_DEVICE_TO_DEVICE, stream);
+                }
+            }
+        }
+        Ok(())
+    }
+
+    pub fn commit_ubtree(&mut self, path: &[i32]) -> Result<()> {
+        let n_acc = path.len();
+        if n_acc == 0 {
+            return Ok(());
+        }
+        let s = self.stream;
+        let (pos0, d_path_ptr) = {
+            let st = self.tree_state.as_mut().ok_or_else(|| anyhow::anyhow!("missing tree state"))?;
+            let pb = unsafe { std::slice::from_raw_parts(path.as_ptr() as *const u8, n_acc * 4) };
+            dev_copy_from(&mut st.d_path, pb, Some(s))?;
+            (st.last_pos0, st.d_path.ptr as *const i32)
+        };
+        let needs_compact = path.iter().enumerate().any(|(d, &n)| n as usize != d);
+        for (li, l) in self.layers.iter().enumerate() {
+            match &l.attn {
+                StdAttn::Gqa(_) => {
+                    if needs_compact {
+                        let kv_idx = if self.kv.len() == 1 { 0 } else { li };
+                        unsafe {
+                            ops_ext::rad_llm_kv_compact_tree(
+                                s,
+                                self.kv[kv_idx].k.ptr as *mut u16,
+                                self.kv[kv_idx].v.ptr as *mut u16,
+                                d_path_ptr,
+                                pos0 as i32,
+                                self.max_ctx as i32,
+                                self.cfg.n_head_kv as i32,
+                                self.cfg.head_dim as i32,
+                                n_acc as i32,
+                            );
+                        }
+                    }
+                }
+                StdAttn::Gdn(gdn) => {
+                    let st = self.tree_state.as_ref().unwrap();
+                    if let Some(gs) = st.gdn_saved.iter().find(|x| x.layer_idx == li) {
+                        let conv_dim = (gdn.n_k_heads * gdn.head_dim * 2 + gdn.n_v_heads * gdn.head_dim) as i32;
+                        let c_st = self.conv_states[li].as_ref().unwrap().ptr as *mut f32;
+                        let s_st = self.gdn_ssm_states[li].as_ref().unwrap().ptr as *mut f32;
+                        unsafe {
+                            ops_ext::rad_llm_gdn_commit_path(
+                                s,
+                                gs.qkv_raw.ptr as *const f32,
+                                gs.qkv_conv.ptr as *const f32,
+                                gs.alpha.ptr as *const f32,
+                                gs.beta.ptr as *const f32,
+                                gdn.ssm_a.ptr as *const f32,
+                                gdn.ssm_dt.ptr as *const f32,
+                                d_path_ptr,
+                                c_st,
+                                s_st,
+                                conv_dim,
+                                gdn.d_conv as i32,
+                                gdn.n_k_heads as i32,
+                                gdn.n_v_heads as i32,
+                                gdn.head_dim as i32,
+                                n_acc as i32,
+                                self.cfg.rms_eps,
+                            );
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+        unsafe { rad_hip::hipStreamSynchronize(s) };
+        self.pos = pos0 + n_acc;
+        Ok(())
+    }
+}

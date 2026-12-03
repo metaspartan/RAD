@@ -1,0 +1,127 @@
+#include "rad_metal_rt.h"
+#include <stdint.h>
+
+static inline uint32_t ubt_cdiv(int a, int b) {
+    return (uint32_t)((a + b - 1) / b);
+}
+
+struct UbtGqaTreeParams {
+    int pos0;
+    int b_cnt;
+    int n_head;
+    int n_head_kv;
+    int dh;
+    int swa_window;
+    float softcap;
+    int has_anc;
+};
+
+struct UbtKvCompactParams {
+    int pos0;
+    int n_head_kv;
+    int dh;
+    int n_acc;
+};
+
+struct UbtGdnConvParams {
+    int conv_dim;
+    int d_conv;
+    int b_cnt;
+};
+
+struct UbtGdnRecurParams {
+    int n_k_heads;
+    int n_v_heads;
+    int head_dim;
+    int b_cnt;
+    float eps;
+};
+
+struct UbtTopkParams {
+    int vocab_size;
+};
+
+extern "C" {
+
+int rad_llm_gqa_tree(
+    hipStream_t s, const float* q, const uint16_t* kc, const uint16_t* vc,
+    const uint64_t* d_tree_anc, float* out, int pos0, int b,
+    int n_head, int n_head_kv, int dh, int max_ctx, int swa_window, float softcap
+) {
+    (void)max_ctx;
+    int gqa = n_head / n_head_kv;
+    uint32_t ny = ubt_cdiv(gqa * b, 8);
+    UbtGqaTreeParams p{pos0, b, n_head, n_head_kv, dh, swa_window, softcap, d_tree_anc != nullptr ? 1 : 0};
+    const void* bufs[5] = {q, kc, vc, d_tree_anc ? (const void*)d_tree_anc : (const void*)q, out};
+    rad_mtl_dispatch(s, "mtl_llm_gqa_tree", (uint32_t)n_head_kv, ny, 1, 256, 1, 1, bufs, 5, &p, sizeof(p));
+    return 0;
+}
+
+int rad_llm_kv_compact_tree(
+    hipStream_t s, uint16_t* kc, uint16_t* vc, const int* d_path,
+    int pos0, int max_ctx, int n_head_kv, int dh, int n_acc
+) {
+    (void)max_ctx;
+    UbtKvCompactParams p{pos0, n_head_kv, dh, n_acc};
+    const void* bufs[3] = {kc, vc, d_path};
+    uint32_t tpb = (uint32_t)(dh < 256 ? dh : 256);
+    rad_mtl_dispatch(s, "mtl_llm_kv_compact_tree", (uint32_t)n_head_kv, 1, 1, tpb, 1, 1, bufs, 3, &p, sizeof(p));
+    return 0;
+}
+
+int rad_llm_gdn_conv_silu_tree(
+    hipStream_t s, const float* qkv, const float* conv_w, const float* conv_state,
+    const int* d_tree_parent, float* qkv_out, int conv_dim, int d_conv, int b
+) {
+    UbtGdnConvParams p{conv_dim, d_conv, b};
+    const void* bufs[5] = {qkv, conv_w, conv_state, d_tree_parent, qkv_out};
+    rad_mtl_dispatch(s, "mtl_llm_gdn_conv_silu_tree", ubt_cdiv(conv_dim, 256), (uint32_t)b, 1, 256, 1, 1, bufs, 5, &p, sizeof(p));
+    return 0;
+}
+
+int rad_llm_gdn_recur_tree(
+    hipStream_t s, const float* qkv_conv, const float* z, const float* alpha, const float* beta,
+    const float* ssm_a, const float* ssm_dt, const float* ssm_norm,
+    const float* ssm_state, float* tree_ssm, const int* d_tree_parent,
+    float* out, int n_k_heads, int n_v_heads, int head_dim, int b, float eps
+) {
+    UbtGdnRecurParams p{n_k_heads, n_v_heads, head_dim, b, eps};
+    const void* b1[9] = {qkv_conv, alpha, beta, ssm_a, ssm_dt, ssm_state, tree_ssm, d_tree_parent, out};
+    rad_mtl_dispatch(s, "mtl_llm_gdn_recur_tree", ubt_cdiv(head_dim, 16), (uint32_t)n_v_heads, 1, 128, 1, 1, b1, 9, &p, sizeof(p));
+    const void* b2[3] = {out, z, ssm_norm};
+    rad_mtl_dispatch(s, "mtl_llm_gdn_norm_gate_tree", (uint32_t)n_v_heads, (uint32_t)b, 1, 32, 1, 1, b2, 3, &p, sizeof(p));
+    return 0;
+}
+
+int rad_llm_gdn_commit_path(
+    hipStream_t s, const float* qkv_raw, const float* qkv_conv, const float* alpha, const float* beta,
+    const float* ssm_a, const float* ssm_dt, const int* d_path,
+    float* conv_state, float* ssm_state,
+    int conv_dim, int d_conv, int n_k_heads, int n_v_heads, int head_dim, int n_acc, float eps
+) {
+    UbtGdnConvParams pc{conv_dim, d_conv, n_acc};
+    const void* b1[3] = {qkv_raw, d_path, conv_state};
+    rad_mtl_dispatch(s, "mtl_llm_gdn_commit_conv", ubt_cdiv(conv_dim, 256), 1, 1, 256, 1, 1, b1, 3, &pc, sizeof(pc));
+    UbtGdnRecurParams pr{n_k_heads, n_v_heads, head_dim, n_acc, eps};
+    const void* b2[7] = {qkv_conv, alpha, beta, ssm_a, ssm_dt, d_path, ssm_state};
+    rad_mtl_dispatch(s, "mtl_llm_gdn_commit_ssm", ubt_cdiv(head_dim, 16), (uint32_t)n_v_heads, 1, 128, 1, 1, b2, 7, &pr, sizeof(pr));
+    return 0;
+}
+
+int rad_llm_topk64_rows(
+    hipStream_t s, const float* logits, float* out_vals, int* out_ids, int vocab_size, int n_rows
+) {
+    UbtTopkParams p{vocab_size};
+    const void* bufs[3] = {logits, out_vals, out_ids};
+    rad_mtl_dispatch(s, "mtl_llm_topk64_rows", (uint32_t)n_rows, 1, 1, 256, 1, 1, bufs, 3, &p, sizeof(p));
+    return 0;
+}
+
+int rad_llm_silu(hipStream_t s, float* x, int n) {
+    UbtTopkParams p{n};
+    const void* bufs[1] = {x};
+    rad_mtl_dispatch(s, "mtl_llm_silu", ubt_cdiv(n, 256), 1, 1, 256, 1, 1, bufs, 1, &p, sizeof(p));
+    return 0;
+}
+
+}

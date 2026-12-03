@@ -179,21 +179,13 @@ pub struct DFlash2Drafter {
     inject_graphs: HashMap<(usize, usize, usize), CapturedGraph>,
     prompt_ckpts: Vec<Option<DFlash2Checkpoint>>,
     tree_b: usize,
-    #[allow(dead_code)]
     tree_alpha: f32,
-    #[cfg(target_os = "macos")]
     d_tree_toks: DevBuf,
-    #[cfg(target_os = "macos")]
     d_tree_parent: DevBuf,
-    #[cfg(target_os = "macos")]
     d_tree_depth: DevBuf,
-    #[cfg(target_os = "macos")]
     d_tree_anc: DevBuf,
-    #[cfg(target_os = "macos")]
     d_tree_path: DevBuf,
-    #[cfg(target_os = "macos")]
     tree_draft_graphs: HashMap<(usize, usize), CapturedGraph>,
-    #[cfg(target_os = "macos")]
     tree_inject_graphs: HashMap<(usize, usize, usize), CapturedGraph>,
 }
 
@@ -378,19 +370,12 @@ impl DFlash2Drafter {
                 .ok()
                 .and_then(|s| s.parse().ok())
                 .unwrap_or(0.0f32),
-            #[cfg(target_os = "macos")]
             d_tree_toks: DevBuf::new(128).map_err(he)?,
-            #[cfg(target_os = "macos")]
             d_tree_parent: DevBuf::new(128).map_err(he)?,
-            #[cfg(target_os = "macos")]
             d_tree_depth: DevBuf::new(128).map_err(he)?,
-            #[cfg(target_os = "macos")]
             d_tree_anc: DevBuf::new(128).map_err(he)?,
-            #[cfg(target_os = "macos")]
             d_tree_path: DevBuf::new(128).map_err(he)?,
-            #[cfg(target_os = "macos")]
             tree_draft_graphs: HashMap::new(),
-            #[cfg(target_os = "macos")]
             tree_inject_graphs: HashMap::new(),
         })
     }
@@ -1414,14 +1399,13 @@ impl DFlash2Drafter {
     }
 
     pub fn tree_b(&self) -> usize {
-        if cfg!(target_os = "macos") && self.tree_b >= 2 && self.tree_b <= 32 {
+        if self.tree_b >= 2 && self.tree_b <= 32 {
             self.tree_b
         } else {
             0
         }
     }
 
-    #[cfg(target_os = "macos")]
     unsafe fn enqueue_draft_tree_seq(&self, s: HipStream, target: &InklingEngine, seq: usize, k_len: usize, tree_b: usize) {
         let e = self.n_embd as i32;
         let n_pred = (k_len - 1) as i32;
@@ -1489,7 +1473,6 @@ impl DFlash2Drafter {
         );
     }
 
-    #[cfg(target_os = "macos")]
     pub fn draft_tree_enqueue_on(
         &mut self,
         seq: usize,
@@ -1503,29 +1486,51 @@ impl DFlash2Drafter {
         let pos0 = if seq == 0 { self.ctx_len } else { self.seq_ctx_len[seq] };
         let key = (seq, k_len);
         if !self.tree_draft_graphs.contains_key(&key) {
-            if self.draft_graph.is_none() {
+            if !self.mask_embd_ready {
                 self.init_mask_embd(target);
+                self.mask_embd_ready = true;
             }
             let g = unsafe { CapturedGraph::capture(|s| self.enqueue_draft_tree_seq(s, target, seq, k_len, tb)) }.map_err(he)?;
             self.tree_draft_graphs.insert(key, g);
         }
         let g = self.tree_draft_graphs.get(&key).unwrap();
-        if unsafe { ops::rad_mtl_stream_idle(stream) != 0 } {
+        #[cfg(target_os = "macos")]
+        let used_idle = if unsafe { ops::rad_mtl_stream_idle(stream) != 0 } {
             unsafe {
                 *(self.d_tree_toks.ptr as *mut i32) = anchor_tok;
                 *(self.d_pos.ptr as *mut i32) = pos0;
             }
+            true
         } else {
+            false
+        };
+        #[cfg(not(target_os = "macos"))]
+        let used_idle = false;
+        if !used_idle {
             self.d_tree_toks.copy_from(&anchor_tok.to_le_bytes(), Some(stream)).map_err(he)?;
             self.d_pos.copy_from(&pos0.to_le_bytes(), Some(stream)).map_err(he)?;
         }
         g.launch_on(stream).map_err(he)?;
         let verify_b = if self.tree_alpha > 0.0f32 {
-            let rc = unsafe { rad_hip::hipStreamSynchronize(stream) };
-            if rc != rad_hip::HIP_SUCCESS {
-                return Err(he(rc));
-            }
-            let b = unsafe { *(self.d_best_b.ptr as *const i32) } as usize;
+            let b = {
+                #[cfg(target_os = "macos")]
+                {
+                    let rc = unsafe { rad_hip::hipStreamSynchronize(stream) };
+                    if rc != rad_hip::HIP_SUCCESS { return Err(he(rc)); }
+                    (unsafe { *(self.d_best_b.ptr as *const i32) }) as usize
+                }
+                #[cfg(not(target_os = "macos"))]
+                {
+                    let pin = self.h_best_b_pinned.ptr as *mut i32;
+                    let rc = unsafe {
+                        let r = rad_hip::hipMemcpyAsync(pin as *mut core::ffi::c_void, self.d_best_b.ptr, 4, rad_hip::HIP_MEMCPY_DEVICE_TO_HOST, stream);
+                        let s = rad_hip::hipStreamSynchronize(stream);
+                        if r != rad_hip::HIP_SUCCESS { r } else { s }
+                    };
+                    if rc != rad_hip::HIP_SUCCESS { return Err(he(rc)); }
+                    (unsafe { *pin }) as usize
+                }
+            };
             if b >= 2 && b <= tb { b } else { tb }
         } else {
             tb
@@ -1539,7 +1544,6 @@ impl DFlash2Drafter {
         ))
     }
 
-    #[cfg(target_os = "macos")]
     pub fn inject_target_feats_tree_seq_async(&mut self, seq: usize, bsc_feats: *const f32, max_batch: usize, path: &[i32], pos0: i32) -> Result<()> {
         let n_tok = path.len();
         if n_tok == 0 {
@@ -1548,12 +1552,19 @@ impl DFlash2Drafter {
         let e = self.n_embd as i32;
         let kv_dim = (self.n_head_kv * self.dh) as i32;
         let ci = n_tok as i32;
-        if unsafe { ops::rad_mtl_stream_idle(self.stream) != 0 } {
+        #[cfg(target_os = "macos")]
+        let used_idle = if unsafe { ops::rad_mtl_stream_idle(self.stream) != 0 } {
             unsafe {
                 std::ptr::copy_nonoverlapping(path.as_ptr(), self.d_tree_path.ptr as *mut i32, n_tok);
                 *(self.d_inj_pos0.ptr as *mut i32) = pos0;
             }
+            true
         } else {
+            false
+        };
+        #[cfg(not(target_os = "macos"))]
+        let used_idle = false;
+        if !used_idle {
             let path_bytes = unsafe { std::slice::from_raw_parts(path.as_ptr() as *const u8, n_tok * 4) };
             self.d_tree_path.copy_from(path_bytes, Some(self.stream)).map_err(he)?;
             self.d_inj_pos0.copy_from(&pos0.to_le_bytes(), Some(self.stream)).map_err(he)?;

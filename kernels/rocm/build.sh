@@ -31,6 +31,7 @@ SRCS=(
   rad_batch_fused.hip
   rad_dspark.hip
   rad_dflash2.hip
+  rad_tree.hip
   rad_vision.hip
   rad_sudot4_gemm.hip
   rad_sudot4_moe.hip
@@ -40,6 +41,7 @@ SRCS=(
   rad_q8kv_store.hip
   rad_q8kv_attn.hip
   rad_llm.hip
+  rad_ubtree.hip
   rad_flux.hip
   rad_flux_w8.hip
 )

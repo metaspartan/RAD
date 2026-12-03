@@ -1298,7 +1298,6 @@ impl InklingEngine {
         }
     }
 
-    #[cfg(target_os = "macos")]
     unsafe fn enqueue_layer_tree(&self, s: HipStream, il: usize, ip: usize, n_blocks: &mut usize, loop_idx: Option<usize>, b: usize, seq: usize) {
         let l = &self.layers[ip];
         let sl = &self.slots[il];
@@ -1402,16 +1401,29 @@ impl InklingEngine {
             ops::rad_quantize_q8_1_x3(s, p0, p1, p2, xq0, xq1, xq2, e, bi);
             (xq1 as *const core::ffi::c_void, xq2 as *const core::ffi::c_void)
         };
-        ops::rad_qkvrg_gemm_sudot4(
-            s,
-            l.wq.buf.ptr as *const u8, l.wk.buf.ptr as *const u8, l.wv.buf.ptr as *const u8,
-            l.wrel.buf.ptr as *const u8, l.wqkv_gate.buf.ptr as *const u8,
-            l.attn_sink_proj.buf.ptr as *const u16, wkdyn_ptr, wvdyn_ptr,
-            xq0, q1, q2, p0, p1, p2,
-            q, k_raw, v_raw, r, gate_out, sinks, k_dyn, v_dyn,
-            e, q_dim, kv_dim, r_dim, self.cfg.n_head as i32, dyn_dim,
-            bi, if l.wq.ty == WeightType::Q4_0 { 1 } else { 0 },
-        );
+        if l.wq.ty == WeightType::Q4_0 && b >= 12 && !cfg!(target_os = "macos") {
+            ops::rad_qkvrg_gemm_q4_wmma(
+                s,
+                l.wq.buf.ptr as *const u8, l.wk.buf.ptr as *const u8, l.wv.buf.ptr as *const u8,
+                l.wrel.buf.ptr as *const u8, l.wqkv_gate.buf.ptr as *const u8,
+                l.attn_sink_proj.buf.ptr as *const u16, wkdyn_ptr, wvdyn_ptr,
+                xq0, q1, q2, p0, p1, p2,
+                q, k_raw, v_raw, r, gate_out, sinks, k_dyn, v_dyn,
+                e, q_dim, kv_dim, r_dim, self.cfg.n_head as i32, dyn_dim,
+                bi,
+            );
+        } else {
+            ops::rad_qkvrg_gemm_sudot4(
+                s,
+                l.wq.buf.ptr as *const u8, l.wk.buf.ptr as *const u8, l.wv.buf.ptr as *const u8,
+                l.wrel.buf.ptr as *const u8, l.wqkv_gate.buf.ptr as *const u8,
+                l.attn_sink_proj.buf.ptr as *const u16, wkdyn_ptr, wvdyn_ptr,
+                xq0, q1, q2, p0, p1, p2,
+                q, k_raw, v_raw, r, gate_out, sinks, k_dyn, v_dyn,
+                e, q_dim, kv_dim, r_dim, self.cfg.n_head as i32, dyn_dim,
+                bi, if l.wq.ty == WeightType::Q4_0 { 1 } else { 0 },
+            );
+        }
 
         let seq_kv_off = seq * self.cfg.n_head_kv * sl.max_ctx * self.cfg.dh;
         let seq_kh_off = seq * (kv_dim as usize) * 3;
@@ -1581,7 +1593,6 @@ impl InklingEngine {
         }
     }
 
-    #[cfg(target_os = "macos")]
     unsafe fn enqueue_forward_tree(&self, s: HipStream, seq: usize, b: usize) {
         let e = self.cfg.n_embd as i32;
         let mb = MAX_BATCH as i32;
@@ -1648,6 +1659,7 @@ impl InklingEngine {
         ops::rad_mix_batch(s, blocks, n_blocks as i32, mb, cur, self.output_res_query.ptr as *const f32, onw, onw, onw, self.bsc.mixed.ptr as *mut f32, e, 1, bi, self.cfg.eps);
         ops::rad_quantize_q8_1(s, self.bsc.mixed.ptr as *const f32, self.bsc.xq.ptr, e, bi);
         match self.output.ty {
+            WeightType::Q4_0 if b >= 12 && !cfg!(target_os = "macos") => ops::rad_gemm_q4_0_wmma(s, self.output.buf.ptr as *const u8, self.bsc.xq.ptr, self.bsc.logits.ptr as *mut f32, self.cfg.vocab_padded as i32, e, bi),
             WeightType::Q4_0 => ops::rad_gemm_q4_0_sudot4(s, self.output.buf.ptr as *const u8, self.bsc.xq.ptr, self.bsc.logits.ptr as *mut f32, self.cfg.vocab_padded as i32, e, bi),
             _ => ops::rad_gemm_q8_0_sudot4(s, self.output.buf.ptr as *const u8, self.bsc.xq.ptr, self.bsc.logits.ptr as *mut f32, self.cfg.vocab_padded as i32, e, bi),
         };
@@ -1657,7 +1669,6 @@ impl InklingEngine {
         ops::rad_softcap_argmax_batch(s, self.bsc.logits.ptr as *mut f32, self.cfg.final_softcap, self.cfg.vocab_padded as i32, self.cfg.vocab_unpadded as i32, self.bsc.d_out_toks.ptr as *mut i32, bi);
     }
 
-    #[cfg(target_os = "macos")]
     pub fn verify_tree_seq_from_dev(
         &mut self,
         seq: usize,
@@ -1677,14 +1688,23 @@ impl InklingEngine {
         }
         let g = self.tree_verify_graphs.get(&key).unwrap();
         let nb = b * 4;
-        unsafe {
-            if ops::rad_mtl_stream_idle(stream) != 0 {
+        #[cfg(target_os = "macos")]
+        let used_idle = if unsafe { ops::rad_mtl_stream_idle(stream) != 0 } {
+            unsafe {
                 std::ptr::copy_nonoverlapping(d_toks_src as *const u8, self.bsc.d_toks.ptr as *mut u8, nb);
                 std::ptr::copy_nonoverlapping(d_par_src as *const u8, self.bsc.d_tree_parent.ptr as *mut u8, nb);
                 std::ptr::copy_nonoverlapping(d_dep_src as *const u8, self.bsc.d_tree_depth.ptr as *mut u8, nb);
                 std::ptr::copy_nonoverlapping(d_anc_src as *const u8, self.bsc.d_tree_anc.ptr as *mut u8, nb);
                 *(self.bsc.d_pos0.ptr as *mut i32) = pos0;
-            } else {
+            }
+            true
+        } else {
+            false
+        };
+        #[cfg(not(target_os = "macos"))]
+        let used_idle = false;
+        if !used_idle {
+            unsafe {
                 let rc1 = rad_hip::hipMemcpyAsync(self.bsc.d_toks.ptr, d_toks_src, nb, rad_hip::HIP_MEMCPY_DEVICE_TO_DEVICE, stream);
                 if rc1 != rad_hip::HIP_SUCCESS { return Err(he(rc1)); }
                 let rc2 = rad_hip::hipMemcpyAsync(self.bsc.d_tree_parent.ptr, d_par_src as *const core::ffi::c_void, nb, rad_hip::HIP_MEMCPY_DEVICE_TO_DEVICE, stream);
@@ -1697,21 +1717,38 @@ impl InklingEngine {
             }
         }
         g.launch_on(stream).map_err(he)?;
-        unsafe {
+        #[cfg(target_os = "macos")]
+        let (toks, pars, preds) = unsafe {
             let rs = rad_hip::hipStreamSynchronize(stream);
             if rs != rad_hip::HIP_SUCCESS { return Err(he(rs)); }
-        }
-        let (toks, pars, preds) = unsafe {
             (
                 std::slice::from_raw_parts(d_toks_src as *const i32, b).to_vec(),
                 std::slice::from_raw_parts(d_par_src, b).to_vec(),
                 std::slice::from_raw_parts(self.bsc.d_out_toks.ptr as *const i32, b).to_vec(),
             )
         };
+        #[cfg(not(target_os = "macos"))]
+        let (toks, pars, preds) = unsafe {
+            let p_tok = self.h_io_pinned.ptr as *mut u8;
+            let p_par = p_tok.add(128);
+            let p_prd = p_tok.add(256);
+            let r1 = rad_hip::hipMemcpyAsync(p_tok as *mut core::ffi::c_void, d_toks_src, nb, rad_hip::HIP_MEMCPY_DEVICE_TO_HOST, stream);
+            let r2 = rad_hip::hipMemcpyAsync(p_par as *mut core::ffi::c_void, d_par_src as *const core::ffi::c_void, nb, rad_hip::HIP_MEMCPY_DEVICE_TO_HOST, stream);
+            let r3 = rad_hip::hipMemcpyAsync(p_prd as *mut core::ffi::c_void, self.bsc.d_out_toks.ptr, nb, rad_hip::HIP_MEMCPY_DEVICE_TO_HOST, stream);
+            let rs = rad_hip::hipStreamSynchronize(stream);
+            if r1 != rad_hip::HIP_SUCCESS { return Err(he(r1)); }
+            if r2 != rad_hip::HIP_SUCCESS { return Err(he(r2)); }
+            if r3 != rad_hip::HIP_SUCCESS { return Err(he(r3)); }
+            if rs != rad_hip::HIP_SUCCESS { return Err(he(rs)); }
+            (
+                std::slice::from_raw_parts(p_tok as *const i32, b).to_vec(),
+                std::slice::from_raw_parts(p_par as *const i32, b).to_vec(),
+                std::slice::from_raw_parts(p_prd as *const i32, b).to_vec(),
+            )
+        };
         Ok((toks, pars, preds))
     }
 
-    #[cfg(target_os = "macos")]
     pub fn commit_tree_seq_on(&mut self, seq: usize, pos0: i32, path: &[i32], stream: HipStream) -> Result<()> {
         let n_acc = path.len();
         assert!(n_acc >= 1);
@@ -1731,9 +1768,16 @@ impl InklingEngine {
         }
         let needs_compact = path.iter().enumerate().any(|(d, &n)| n as usize != d);
         if needs_compact {
-            if unsafe { ops::rad_mtl_stream_idle(stream) != 0 } {
+            #[cfg(target_os = "macos")]
+            let used_idle = if unsafe { ops::rad_mtl_stream_idle(stream) != 0 } {
                 unsafe { std::ptr::copy_nonoverlapping(path.as_ptr(), self.bsc.d_tree_path.ptr as *mut i32, n_acc); }
+                true
             } else {
+                false
+            };
+            #[cfg(not(target_os = "macos"))]
+            let used_idle = false;
+            if !used_idle {
                 let pbytes = unsafe { std::slice::from_raw_parts(path.as_ptr() as *const u8, n_acc * 4) };
                 self.bsc.d_tree_path.copy_from(pbytes, Some(stream)).map_err(he)?;
             }

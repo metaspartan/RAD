@@ -778,11 +778,7 @@ pub(crate) fn run_scheduler(
                         let min_ng_mlen = if !in_edit && d.tree_b() >= 2 { 12usize } else { 5usize };
                         let ng_hit = ngram_lookup_draft_cfg(&engine.seq_tokens[seq], slot.next_tok, max_ng_k, in_edit)
                             .and_then(|(ng, mlen)| if mlen >= min_ng_mlen { Some(ng) } else { None });
-                        #[cfg(target_os = "macos")]
                         let use_tree = ng_hit.is_none() && d.tree_b() >= 2 && rem_kv >= d.tree_b();
-                        #[cfg(not(target_os = "macos"))]
-                        let use_tree = false;
-                        #[cfg(target_os = "macos")]
                         if use_tree {
                             let (tree_toks, tree_par, verified) = d.draft_and_verify_tree_seq(seq, slot.next_tok, &mut engine, spec_k)?;
                             let tb = tree_toks.len();

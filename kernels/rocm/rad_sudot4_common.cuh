@@ -42,7 +42,7 @@ __device__ __forceinline__ float s_warp_sum32(float v) {
 
 __device__ __forceinline__ int32_t s_warp_sum32_i(int32_t v) {
 #pragma unroll
-    for (int off = 16; off > 0; off >>= 1) v += __shfl_down(v, off, 32);
+    for (int off = 16; off > 0; off >>= 1) v += __shfl_xor(v, off, 32);
     return v;
 }
 

@@ -127,6 +127,7 @@ pub struct StandardLlm {
     #[cfg(target_os = "macos")]
     pub(super) ane_prewarmed: bool,
     pub(super) multi: Option<crate::arch::standard_multi::StdMultiState>,
+    pub(super) tree_state: Option<crate::arch::standard_tree::StdTreeState>,
 }
 
 unsafe impl Send for StandardLlm {}
@@ -700,6 +701,7 @@ impl StandardLlm {
             #[cfg(target_os = "macos")]
             ane_prewarmed: false,
             multi: None,
+            tree_state: None,
         };
         #[cfg(target_os = "macos")]
         model.prepack_q2_weights();

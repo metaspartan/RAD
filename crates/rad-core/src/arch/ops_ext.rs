@@ -539,3 +539,95 @@ extern "C" {
         k: i32,
     ) -> i32;
 }
+
+extern "C" {
+    pub fn rad_llm_gqa_tree(
+        s: HipStream,
+        q: *const f32,
+        kc: *const u16,
+        vc: *const u16,
+        d_tree_anc: *const u64,
+        out: *mut f32,
+        pos0: i32,
+        b: i32,
+        n_head: i32,
+        n_head_kv: i32,
+        dh: i32,
+        max_ctx: i32,
+        swa_window: i32,
+        softcap: f32,
+    ) -> i32;
+    pub fn rad_llm_kv_compact_tree(
+        s: HipStream,
+        kc: *mut u16,
+        vc: *mut u16,
+        d_path: *const i32,
+        pos0: i32,
+        max_ctx: i32,
+        n_head_kv: i32,
+        dh: i32,
+        n_acc: i32,
+    ) -> i32;
+    pub fn rad_llm_gdn_conv_silu_tree(
+        s: HipStream,
+        qkv: *const f32,
+        conv_w: *const f32,
+        conv_state: *const f32,
+        d_tree_parent: *const i32,
+        qkv_out: *mut f32,
+        conv_dim: i32,
+        d_conv: i32,
+        b: i32,
+    ) -> i32;
+    pub fn rad_llm_gdn_recur_tree(
+        s: HipStream,
+        qkv_conv: *const f32,
+        z: *const f32,
+        alpha: *const f32,
+        beta: *const f32,
+        ssm_a: *const f32,
+        ssm_dt: *const f32,
+        ssm_norm: *const f32,
+        ssm_state: *const f32,
+        tree_ssm: *mut f32,
+        d_tree_parent: *const i32,
+        out: *mut f32,
+        n_k_heads: i32,
+        n_v_heads: i32,
+        head_dim: i32,
+        b: i32,
+        eps: f32,
+    ) -> i32;
+    pub fn rad_llm_gdn_commit_path(
+        s: HipStream,
+        qkv_raw: *const f32,
+        qkv_conv: *const f32,
+        alpha: *const f32,
+        beta: *const f32,
+        ssm_a: *const f32,
+        ssm_dt: *const f32,
+        d_path: *const i32,
+        conv_state: *mut f32,
+        ssm_state: *mut f32,
+        conv_dim: i32,
+        d_conv: i32,
+        n_k_heads: i32,
+        n_v_heads: i32,
+        head_dim: i32,
+        n_acc: i32,
+        eps: f32,
+    ) -> i32;
+    pub fn rad_llm_topk64_rows(
+        s: HipStream,
+        logits: *const f32,
+        out_vals: *mut f32,
+        out_ids: *mut i32,
+        vocab_size: i32,
+        n_rows: i32,
+    ) -> i32;
+    pub fn rad_llm_silu(
+        s: HipStream,
+        x: *mut f32,
+        n: i32,
+    ) -> i32;
+}

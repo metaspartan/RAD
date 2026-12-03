@@ -375,13 +375,9 @@ struct BatchScratch {
     tok_sorted: DevBuf,
     slot_sorted: DevBuf,
     wt_sorted: DevBuf,
-    #[cfg(target_os = "macos")]
     d_tree_parent: DevBuf,
-    #[cfg(target_os = "macos")]
     d_tree_depth: DevBuf,
-    #[cfg(target_os = "macos")]
     d_tree_anc: DevBuf,
-    #[cfg(target_os = "macos")]
     d_tree_path: DevBuf,
 }
 
@@ -421,7 +417,6 @@ pub struct InklingEngine {
     multi_graphs: std::collections::HashMap<usize, CapturedGraph>,
     multi_verify_graphs: std::collections::HashMap<(usize, usize), CapturedGraph>,
     multi_verify_hits: std::collections::HashMap<(usize, usize), u32>,
-    #[cfg(target_os = "macos")]
     tree_verify_graphs: std::collections::HashMap<(usize, usize), CapturedGraph>,
     pub pos: i32,
     pub seq_pos: Vec<i32>,
@@ -532,7 +527,7 @@ impl InklingEngine {
         let swa_extra = if cfg!(target_os = "macos") {
             if max_seqs <= 4 || free_vram >= 64_000_000_000 { MAX_BATCH } else { 512 }
         } else {
-            16
+            64
         };
         let mut est_kv_bytes = 0usize;
         for il in 0..n_slots {
@@ -712,13 +707,9 @@ impl InklingEngine {
             tok_sorted: DevBuf::new(mb * cfg.n_expert_used * 4).map_err(he)?,
             slot_sorted: DevBuf::new(mb * cfg.n_expert_used * 4).map_err(he)?,
             wt_sorted: DevBuf::new(mb * cfg.n_expert_used * 4).map_err(he)?,
-            #[cfg(target_os = "macos")]
             d_tree_parent: DevBuf::new(128).map_err(he)?,
-            #[cfg(target_os = "macos")]
             d_tree_depth: DevBuf::new(128).map_err(he)?,
-            #[cfg(target_os = "macos")]
             d_tree_anc: DevBuf::new(128).map_err(he)?,
-            #[cfg(target_os = "macos")]
             d_tree_path: DevBuf::new(128).map_err(he)?,
         };
 
@@ -768,7 +759,6 @@ impl InklingEngine {
             multi_graphs: std::collections::HashMap::new(),
             multi_verify_graphs: std::collections::HashMap::new(),
             multi_verify_hits: std::collections::HashMap::new(),
-            #[cfg(target_os = "macos")]
             tree_verify_graphs: std::collections::HashMap::new(),
             pos: 0,
             seq_pos: vec![0; max_seqs],
@@ -884,7 +874,6 @@ impl InklingEngine {
         self.multi_graphs.clear();
         self.multi_verify_graphs.clear();
         self.multi_verify_hits.clear();
-        #[cfg(target_os = "macos")]
         self.tree_verify_graphs.clear();
     }
 

@@ -591,6 +591,7 @@ impl StandardLlm {
             #[cfg(target_os = "macos")]
             ane_prewarmed: false,
             multi: None,
+            tree_state: None,
         })
     }
 

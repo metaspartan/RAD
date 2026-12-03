@@ -11,6 +11,7 @@ pub mod ops;
 pub mod paged_kv;
 pub mod safetensors;
 pub mod tp;
+pub mod ubtree;
 pub mod vision;
 pub mod weights;
 
@@ -23,4 +24,5 @@ pub use model::{InklingConfig, InklingEngine};
 pub use paged_kv::{PagedKvManager, PagedKvStats};
 pub use tokenizers::Tokenizer;
 pub use tp::{TpConfig, TpShardPlan};
+pub use ubtree::{UBTreeDrafter, UBTreeProposal};
 pub use vision::VisionEncoder;
