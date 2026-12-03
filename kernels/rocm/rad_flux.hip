@@ -1259,7 +1259,7 @@ int rad_flux_cross_attn(hipStream_t s, const float* q, const float* k, const flo
         _Float16* qh = reinterpret_cast<_Float16*>(base);
         _Float16* kh = reinterpret_cast<_Float16*>(base + q_bytes);
         _Float16* vh = reinterpret_cast<_Float16*>(base + q_bytes + kv_bytes);
-        float qsc = rsqrtf((float)dh) * LOG2E;
+        float qsc = (1.0f / sqrtf((float)dh)) * LOG2E;
         rad_flux_mat_to_h16_rocm_k<<<dim3(q_pad, n_head), dim3(32), 0, s>>>(q, qh, q_len, q_pad, n_head, dh, qsc);
         rad_flux_mat_to_h16_rocm_k<<<dim3(kv_pad, n_head), dim3(32), 0, s>>>(k, kh, kv_len, kv_pad, n_head, dh, 1.0f);
         rad_flux_mat_to_h16_rocm_k<<<dim3(kv_pad, n_head), dim3(32), 0, s>>>(v, vh, kv_len, kv_pad, n_head, dh, 1.0f);
