@@ -268,6 +268,20 @@ Native UBTree parallel unigram proposer + CP-factorized residual bigram selector
 | **Single-User Math** | `13.2 tok/s` | `43.7 tok/s` (`3.31x`, `emit=5.19`) | `45.1 tok/s` (`3.44x`, `emit=5.72`) | **`45.9 tok/s`** (`16.41ms` draft, `113.8ms` verify) | **`3.49x`** (`emit=6.15`) |
 | **Single-User Prose** | `13.2 tok/s` | **`31.6 tok/s`** (`16.8ms` draft, `99.1ms` verify) | `30.1 tok/s` (`2.30x`, `emit=3.83`) | `30.7 tok/s` (`2.33x`, `emit=4.13`) | **`2.39x`** (`emit=3.74-4.13`) |
 
+### Qwen3.8-27B Native GPU MTP (`--mtp model_mtp.safetensors`) + Fused GPU Sampler + Suffix Hybrid & Qwen3.6-35B-A3B (NVIDIA DGX Spark `sm_121`)
+
+Native 1-layer GPU Multi-Token Prediction (`QwenMtpDrafter`) loading the official 15-tensor `model_mtp.safetensors` quantized to `Q4_0_SOA` on load (~240 MB) with fused `rad_llm_mtp_pre_fc` dual-RMSNorm concat, GPU-built `Q4_0_SOA` draft LM head (`2.06x` faster drafting), fused 1-kernel GPU Top-K/Top-P/Min-P sampler (`rad_llm_sample_topk_topp`, zero 1 MB D2H logit copies), and O(1) `SuffixIndex` prompt-copy hybrid:
+
+| Model / Workload (`ctx=4096`, Single DGX Spark) | AR Baseline | Native MTP (`K=4`) | Native MTP (`K=6`) | Speedup & Details |
+| --- | ---: | ---: | ---: | --- |
+| **Qwen3.8-27B Greedy Parity (AR vs MTP)** | Reference | **`64/64` exact** | **`64/64` exact** | 100% bit-exact greedy parity (`15.7s` cold load) |
+| **Qwen3.8-27B Code** | `13.3 tok/s` | **`33.2 tok/s`** (`14.4ms` draft, `92.2ms` ver) | `32.6 tok/s` (`23.1ms` draft, `93.7ms` ver) | **`2.50x`** (`emit=3.66-3.93`, zero third-party drafter) |
+| **Qwen3.8-27B Code Sampled (`T=1.0, k=20, p=0.95`)** | `13.3 tok/s` | **`30.8 tok/s`** (`17.0ms` draft, `92.4ms` ver) | `24.4 tok/s` | **`2.32x`** (`emit=3.48`, fused GPU sampler) |
+| **Qwen3.8-27B Math** | `13.3 tok/s` | **`27.3 tok/s`** (`emit=3.04`) | `26.3 tok/s` (`emit=3.16`) | **`2.06x`** |
+| **Qwen3.8-27B Prose** | `13.3 tok/s` | **`21.3 tok/s`** (`emit=2.37`) | `19.5 tok/s` (`emit=2.37`) | **`1.60x`** |
+| **Qwen3.8-27B Code Rewrite (Suffix + MTP Hybrid)** | `13.3 tok/s` | `115.0 tok/s` (`8.66x`, `emit=12.2`) | **`121.0 tok/s`** (`emit=13.15`, `6.7ms` draft) | **`9.12x`** over AR with 100% lossless target verify |
+| **Qwen3.6-35B-A3B (`UD-Q4_K_M`, 256x8 Stacked MoE)** | **`82.5 tok/s`** | - | - | **`45.7 ms`** short TTFT, **`465.8 tok/s`** `pp2048` (No-Spec AR) |
+
 ### TurboQuant KV Cache Compression (`--kv-cache f16|tq4|tq3`, CUDA / ROCm / Metal)
 
 Native randomized FWHT + Gaussian Lloyd-Max 3-bit/4-bit centroids + 1-bit QJL unbiased inner-product residual on K and rotated-space V accumulation across CUDA, ROCm, and Metal (supporting single-user decode, prefill, multi-user batching, TP/HAT, and UBTree tree verification/compaction):

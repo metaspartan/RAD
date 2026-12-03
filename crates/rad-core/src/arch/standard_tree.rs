@@ -979,4 +979,300 @@ impl StandardLlm {
         self.pos = pos0 + n_acc;
         Ok(())
     }
+
+    pub fn stream_handle(&self) -> rad_hip::HipStream {
+        self.stream
+    }
+
+    pub fn last_hidden_dev_ptr(&self) -> *const f32 {
+        self.cur.ptr as *const f32
+    }
+
+    pub fn build_q4_draft_lm_head(&self) -> Result<Option<crate::weights::GpuLinear>> {
+        let n_out = self.cfg.vocab_size;
+        let n_in = self.cfg.n_embd;
+        if (n_in & 31) != 0 {
+            return Ok(None);
+        }
+        let src_ptr = if let Some(ref h) = self.lm_head {
+            if h.fmt == LinearFormat::Q8_0 {
+                h.w.ptr as *const u8
+            } else {
+                return Ok(None);
+            }
+        } else if self.tok_embd_fmt == 8 {
+            self.tok_embd.ptr as *const u8
+        } else {
+            return Ok(None);
+        };
+        let nblk = n_in / 32;
+        let dst_bytes = n_out * crate::weights::q4_soa_row_bytes(nblk);
+        let dst = dev_alloc(dst_bytes.max(16))?;
+        unsafe {
+            let rc = ops::rad_q8_0_to_q4_0(
+                self.stream,
+                src_ptr,
+                dst.ptr as *mut u8,
+                n_out,
+                nblk as i32,
+            );
+            if rc != 0 {
+                return Ok(None);
+            }
+            rad_hip::hipStreamSynchronize(self.stream);
+        }
+        Ok(Some(crate::weights::GpuLinear {
+            w: dst,
+            bias: None,
+            fmt: LinearFormat::Q4_0,
+            n_out,
+            n_in,
+        }))
+    }
+
+    pub fn lm_head_sample_with_q4(
+        &mut self,
+        q4_head: &crate::weights::GpuLinear,
+        hidden_f32: *const f32,
+        n_rows: usize,
+        sample_cfg: Option<(f32, i32, f32, f32, u64)>,
+    ) -> Result<Vec<i32>> {
+        self.ensure_tree_state(n_rows.max(16))?;
+        let s = self.stream;
+        let vocab = self.cfg.vocab_size;
+        let logits_ptr = self.tree_state.as_ref().unwrap().d_tree_logits.ptr as *mut f32;
+        q4_head.matmul(s, hidden_f32, self.xq_buf.ptr, logits_ptr, n_rows)?;
+        let st = self.tree_state.as_ref().unwrap();
+        unsafe {
+            if let Some((temp, top_k, top_p, min_p, seed)) = sample_cfg {
+                ops_ext::rad_llm_sample_topk_topp(
+                    s,
+                    logits_ptr as *const f32,
+                    st.d_out_toks.ptr as *mut i32,
+                    vocab as i32,
+                    n_rows as i32,
+                    temp,
+                    top_k,
+                    top_p,
+                    min_p,
+                    seed,
+                );
+            } else {
+                ops::rad_softcap_argmax_batch(
+                    s,
+                    logits_ptr,
+                    self.cfg.final_logit_softcap,
+                    vocab as i32,
+                    vocab as i32,
+                    st.d_out_toks.ptr as *mut i32,
+                    n_rows as i32,
+                );
+            }
+            rad_hip::hipStreamSynchronize(s);
+        }
+        let mut toks = vec![0i32; n_rows];
+        let raw = unsafe { std::slice::from_raw_parts_mut(toks.as_mut_ptr() as *mut u8, n_rows * 4) };
+        dev_copy_to_host(&st.d_out_toks, raw)?;
+        Ok(toks)
+    }
+
+    pub fn sample_last_logits_gpu(
+        &mut self,
+        temp: f32,
+        top_k: i32,
+        top_p: f32,
+        min_p: f32,
+        seed: u64,
+    ) -> Result<i32> {
+        let s = self.stream;
+        unsafe {
+            ops_ext::rad_llm_sample_topk_topp(
+                s,
+                self.logits_buf.ptr as *const f32,
+                self.d_toks.ptr as *mut i32,
+                self.cfg.vocab_size as i32,
+                1,
+                temp,
+                top_k,
+                top_p,
+                min_p,
+                seed,
+            );
+            rad_hip::hipStreamSynchronize(s);
+        }
+        let mut out = [0u8; 4];
+        dev_copy_to_host(&self.d_toks, &mut out)?;
+        Ok(i32::from_le_bytes(out))
+    }
+
+    pub fn sample_multi_logits_gpu(
+        &mut self,
+        idx: usize,
+        temp: f32,
+        top_k: i32,
+        top_p: f32,
+        min_p: f32,
+        seed: u64,
+    ) -> Result<i32> {
+        let s = self.stream;
+        let vocab = self.cfg.vocab_size;
+        let multi_ptr = self
+            .multi
+            .as_ref()
+            .ok_or_else(|| anyhow::anyhow!("multi state not enabled"))?
+            .logits_multi
+            .ptr as *const f32;
+        unsafe {
+            let row_ptr = multi_ptr.add(idx * vocab);
+            ops_ext::rad_llm_sample_topk_topp(
+                s,
+                row_ptr,
+                self.d_toks.ptr as *mut i32,
+                vocab as i32,
+                1,
+                temp,
+                top_k,
+                top_p,
+                min_p,
+                seed,
+            );
+            rad_hip::hipStreamSynchronize(s);
+        }
+        let mut out = [0u8; 4];
+        dev_copy_to_host(&self.d_toks, &mut out)?;
+        Ok(i32::from_le_bytes(out))
+    }
+
+    pub fn lm_head_sample_dev(
+        &mut self,
+        hidden_f32: *const f32,
+        n_rows: usize,
+        sample_cfg: Option<(f32, i32, f32, f32, u64)>,
+    ) -> Result<Vec<i32>> {
+        self.ensure_tree_state(n_rows.max(16))?;
+        let s = self.stream;
+        let vocab = self.cfg.vocab_size;
+        let logits_ptr = self.tree_state.as_ref().unwrap().d_tree_logits.ptr as *mut f32;
+        if let Some(ref head) = self.lm_head {
+            head.matmul(s, hidden_f32, self.xq_buf.ptr, logits_ptr, n_rows)?;
+        } else {
+            let n_embd = self.cfg.n_embd as i32;
+            match self.tok_embd_fmt {
+                8 => unsafe {
+                    ops::rad_quantize_q8_1(s, hidden_f32, self.xq_buf.ptr, n_embd, n_rows as i32);
+                    ops::rad_gemm_q8_0_sudot4(s, self.tok_embd.ptr as *const u8, self.xq_buf.ptr, logits_ptr, vocab as i32, n_embd, n_rows as i32);
+                },
+                2 => unsafe {
+                    ops::rad_quantize_q8_1(s, hidden_f32, self.xq_buf.ptr, n_embd, n_rows as i32);
+                    ops::rad_gemm_q4_0_sudot4(s, self.tok_embd.ptr as *const u8, self.xq_buf.ptr, logits_ptr, vocab as i32, n_embd, n_rows as i32);
+                },
+                30 => unsafe {
+                    ops::rad_gemm_bf16(s, self.tok_embd.ptr as *const u16, hidden_f32, logits_ptr, vocab as i32, n_embd, n_rows as i32);
+                },
+                _ => unsafe {
+                    ops::rad_gemm_f32(s, self.tok_embd.ptr as *const f32, hidden_f32, logits_ptr, vocab as i32, n_embd, n_rows as i32);
+                },
+            }
+        }
+        let st = self.tree_state.as_ref().unwrap();
+        unsafe {
+            if let Some((temp, top_k, top_p, min_p, seed)) = sample_cfg {
+                ops_ext::rad_llm_sample_topk_topp(
+                    s,
+                    logits_ptr as *const f32,
+                    st.d_out_toks.ptr as *mut i32,
+                    vocab as i32,
+                    n_rows as i32,
+                    temp,
+                    top_k,
+                    top_p,
+                    min_p,
+                    seed,
+                );
+            } else {
+                ops::rad_softcap_argmax_batch(
+                    s,
+                    logits_ptr,
+                    self.cfg.final_logit_softcap,
+                    vocab as i32,
+                    vocab as i32,
+                    st.d_out_toks.ptr as *mut i32,
+                    n_rows as i32,
+                );
+            }
+            rad_hip::hipStreamSynchronize(s);
+        }
+        let mut toks = vec![0i32; n_rows];
+        let raw = unsafe { std::slice::from_raw_parts_mut(toks.as_mut_ptr() as *mut u8, n_rows * 4) };
+        dev_copy_to_host(&st.d_out_toks, raw)?;
+        Ok(toks)
+    }
+
+    pub fn prefill_for_mtp(&mut self, tokens: &[i32]) -> Result<(i32, DevBuf)> {
+        if tokens.is_empty() {
+            anyhow::bail!("empty prompt");
+        }
+        self.reset();
+        let total = tokens.len();
+        let n_embd = self.cfg.n_embd;
+        let d_hiddens = dev_alloc(total * n_embd * 4)?;
+        let s = self.stream;
+        let mut off = 0usize;
+        while off < total {
+            let chunk = (total - off).min(self.max_batch);
+            let pos_ids: Vec<i32> = (off..off + chunk).map(|i| i as i32).collect();
+            self.forward_chunk_ext(Some(&tokens[off..off + chunk]), None, &pos_ids, off, None, None, None)?;
+            unsafe {
+                let dst = (d_hiddens.ptr as *mut f32).add(off * n_embd) as *mut core::ffi::c_void;
+                rad_hip::hipMemcpyAsync(dst, self.cur.ptr, chunk * n_embd * 4, rad_hip::HIP_MEMCPY_DEVICE_TO_DEVICE, s);
+            }
+            off += chunk;
+            self.pos = off;
+        }
+        let last_chunk_len = ((total - 1) % self.max_batch) + 1;
+        let first_tok = self.compute_last_logits_and_argmax(last_chunk_len - 1)?;
+        Ok((first_tok, d_hiddens))
+    }
+
+    pub fn verify_mtp_chain(
+        &mut self,
+        chain_tokens: &[i32],
+        sample_cfg: Option<(f32, i32, f32, f32, u64)>,
+    ) -> Result<Vec<i32>> {
+        let b = chain_tokens.len();
+        if b == 0 || b > 32 {
+            anyhow::bail!("invalid mtp chain len {b}");
+        }
+        let parents: Vec<i32> = (0..b).map(|i| i as i32 - 1).collect();
+        let depths: Vec<i32> = (0..b).map(|i| i as i32).collect();
+        let anc: Vec<u64> = (0..b).map(|i| (1u64 << (i + 1)) - 1).collect();
+        let greedy_preds = self.verify_ubtree(chain_tokens, &parents, &depths, &anc, &[])?;
+        let Some((temp, top_k, top_p, min_p, seed)) = sample_cfg else {
+            return Ok(greedy_preds);
+        };
+        if temp <= 1e-5 {
+            return Ok(greedy_preds);
+        }
+        let s = self.stream;
+        let st = self.tree_state.as_ref().unwrap();
+        unsafe {
+            ops_ext::rad_llm_sample_topk_topp(
+                s,
+                st.d_tree_logits.ptr as *const f32,
+                st.d_out_toks.ptr as *mut i32,
+                self.cfg.vocab_size as i32,
+                b as i32,
+                temp,
+                top_k,
+                top_p,
+                min_p,
+                seed,
+            );
+            rad_hip::hipStreamSynchronize(s);
+        }
+        let mut sampled = vec![0i32; b];
+        let raw = unsafe { std::slice::from_raw_parts_mut(sampled.as_mut_ptr() as *mut u8, b * 4) };
+        dev_copy_to_host(&st.d_out_toks, raw)?;
+        Ok(sampled)
+    }
 }

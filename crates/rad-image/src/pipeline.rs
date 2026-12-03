@@ -64,6 +64,7 @@ pub struct ImageGenRequest {
     pub seed: Option<u64>,
     pub format: ImageFormat,
     pub reference_images: Vec<Vec<u8>>,
+    pub mask_image: Option<Vec<u8>>,
 }
 
 pub struct ImageGenResult {
@@ -451,7 +452,10 @@ impl Flux3Pipeline {
         Self::maybe_dump_latents(d_latents, lat_elems)?;
 
         let t_vae = Instant::now();
-        let (rgb, out_w, out_h) = self.vae.decode_to_rgb(d_latents, lat_h, lat_w)?;
+        let (mut rgb, out_w, out_h) = self.vae.decode_to_rgb(d_latents, lat_h, lat_w)?;
+        if let (Some(ref mask_bytes), Some(ref base_bytes)) = (&req.mask_image, req.reference_images.first()) {
+            apply_mask_composite_rgb(&mut rgb, out_w, out_h, base_bytes, mask_bytes)?;
+        }
         let encoded = encode_rgb(&rgb, out_w, out_h, req.format)?;
         let vae_ms = t_vae.elapsed().as_secs_f64() * 1000.0;
         let total_ms = t_all.elapsed().as_secs_f64() * 1000.0;
@@ -598,7 +602,10 @@ impl Flux3Pipeline {
         Self::maybe_dump_latents(d_latents, lat_elems)?;
 
         let t_vae = Instant::now();
-        let (rgb, out_w, out_h) = self.vae.decode_to_rgb(d_latents, lat_h, lat_w)?;
+        let (mut rgb, out_w, out_h) = self.vae.decode_to_rgb(d_latents, lat_h, lat_w)?;
+        if let (Some(ref mask_bytes), Some(ref base_bytes)) = (&req.mask_image, req.reference_images.first()) {
+            apply_mask_composite_rgb(&mut rgb, out_w, out_h, base_bytes, mask_bytes)?;
+        }
         let encoded = encode_rgb(&rgb, out_w, out_h, req.format)?;
         let vae_ms = t_vae.elapsed().as_secs_f64() * 1000.0;
         let total_ms = t_all.elapsed().as_secs_f64() * 1000.0;
@@ -814,7 +821,10 @@ impl Flux3Pipeline {
         Self::maybe_dump_latents(d_latents, lat_elems)?;
 
         let t_vae = Instant::now();
-        let (rgb, out_w, out_h) = self.vae.decode_to_rgb(d_latents, lat_h, lat_w)?;
+        let (mut rgb, out_w, out_h) = self.vae.decode_to_rgb(d_latents, lat_h, lat_w)?;
+        if let (Some(ref mask_bytes), Some(ref base_bytes)) = (&req.mask_image, req.reference_images.first()) {
+            apply_mask_composite_rgb(&mut rgb, out_w, out_h, base_bytes, mask_bytes)?;
+        }
         let encoded = encode_rgb(&rgb, out_w, out_h, req.format)?;
         let vae_ms = t_vae.elapsed().as_secs_f64() * 1000.0;
         let total_ms = t_all.elapsed().as_secs_f64() * 1000.0;
@@ -963,6 +973,33 @@ pub fn encode_rgb(rgb: &[u8], w: usize, h: usize, fmt: ImageFormat) -> Result<Ve
     };
     img.write_to(&mut buf, ifmt)?;
     Ok(buf.into_inner())
+}
+
+pub fn apply_mask_composite_rgb(
+    edited_rgb: &mut [u8],
+    out_w: usize,
+    out_h: usize,
+    base_bytes: &[u8],
+    mask_bytes: &[u8],
+) -> Result<()> {
+    let base_img = image::load_from_memory(base_bytes)?
+        .resize_exact(out_w as u32, out_h as u32, image::imageops::FilterType::Lanczos3)
+        .to_rgb8();
+    let mask_img = image::load_from_memory(mask_bytes)?
+        .resize_exact(out_w as u32, out_h as u32, image::imageops::FilterType::Triangle)
+        .to_luma8();
+    let base_raw = base_img.as_raw();
+    let mask_raw = mask_img.as_raw();
+    for i in 0..(out_w * out_h) {
+        let a = mask_raw[i] as f32 / 255.0;
+        let inv = 1.0 - a;
+        let o = i * 3;
+        for c in 0..3 {
+            let v = (edited_rgb[o + c] as f32) * a + (base_raw[o + c] as f32) * inv;
+            edited_rgb[o + c] = v.round().clamp(0.0, 255.0) as u8;
+        }
+    }
+    Ok(())
 }
 
 pub fn decode_b64_or_path(spec: &str) -> Result<Vec<u8>> {

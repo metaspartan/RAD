@@ -1,4 +1,4 @@
-use rad_core::{ArchKind, StandardLlm, UBTreeDrafter};
+use rad_core::{ArchKind, QwenMtpDrafter, StandardLlm, UBTreeDrafter};
 use std::sync::atomic::Ordering;
 use std::sync::Arc;
 use std::time::Instant;
@@ -32,7 +32,7 @@ pub(crate) fn format_prompt_for_arch(
             }
             out
         }
-        ArchKind::Qwen3 | ArchKind::Qwen3Moe | ArchKind::Qwen2 | ArchKind::Phi4 | ArchKind::Olmo | ArchKind::MiniMax | ArchKind::Bonsai => {
+        ArchKind::Qwen3 | ArchKind::Qwen3Moe | ArchKind::Qwen2 | ArchKind::Phi4 | ArchKind::Olmo | ArchKind::MiniMax | ArchKind::Ernie5 | ArchKind::Bonsai => {
             let mut out = String::new();
             for m in messages {
                 let text = crate::prompt::msg_text_and_images(&m.content, &mut Vec::new());
@@ -100,6 +100,7 @@ struct StdActiveSlot {
     emitted: usize,
     greedy: bool,
     ubtree_synced: bool,
+    mtp_synced: bool,
     grammar: Option<JsonGrammarState>,
     recent: Vec<i32>,
     started_at: Instant,
@@ -109,6 +110,8 @@ pub(crate) fn run_standard_worker(
     mut engine: StandardLlm,
     mut ubtree: Option<UBTreeDrafter>,
     ubtree_nodes: usize,
+    mut mtp: Option<QwenMtpDrafter>,
+    mtp_depth: usize,
     vocab_grammar: Arc<VocabGrammarTable>,
     metrics: Arc<Metrics>,
     mut rx: mpsc::UnboundedReceiver<GenJob>,
@@ -153,6 +156,7 @@ pub(crate) fn run_standard_worker(
                 None
             };
             let mut ubtree_synced = false;
+            let mut mtp_synced = false;
             let mut cur_tok = if seq == 0 && greedy && active.is_empty() && ubtree.is_some() {
                 let dr = ubtree.as_mut().unwrap();
                 dr.reset();
@@ -162,6 +166,41 @@ pub(crate) fn run_standard_worker(
                             ubtree_synced = true;
                         }
                         t
+                    }
+                    Err(e) => {
+                        let _ = job.tx.send(GenEvent::Error(format!("prefill error: {e}")));
+                        engine.reset_seq(seq);
+                        free_seqs.push(seq);
+                        continue;
+                    }
+                }
+            } else if seq == 0 && !job.json_grammar && active.is_empty() && mtp.is_some() {
+                let md = mtp.as_mut().unwrap();
+                match engine.prefill_for_mtp(&job.prompt_ids) {
+                    Ok((t_arg, d_hid)) => {
+                        let first = if greedy {
+                            t_arg
+                        } else if (job.sampling.repetition_penalty - 1.0).abs() < 1e-4 {
+                            let sd = job.sampling.seed;
+                            job.sampling.seed = sd.wrapping_add(1);
+                            engine
+                                .sample_last_logits_gpu(
+                                    job.sampling.temperature,
+                                    job.sampling.top_k as i32,
+                                    job.sampling.top_p,
+                                    job.sampling.min_p,
+                                    sd,
+                                )
+                                .unwrap_or(t_arg)
+                        } else if let Ok(logits) = engine.copy_logits() {
+                            sample_from_logits(&logits, &[], &mut job.sampling)
+                        } else {
+                            t_arg
+                        };
+                        if md.prefill_from_target(&mut engine, &job.prompt_ids, first, &d_hid).is_ok() {
+                            mtp_synced = true;
+                        }
+                        first
                     }
                     Err(e) => {
                         let _ = job.tx.send(GenEvent::Error(format!("prefill error: {e}")));
@@ -181,8 +220,20 @@ pub(crate) fn run_standard_worker(
                     }
                 }
             };
-            if !greedy {
-                if let Ok(logits) = engine.copy_logits() {
+            if !greedy && !mtp_synced {
+                if grammar.is_none() && (job.sampling.repetition_penalty - 1.0).abs() < 1e-4 && seq == 0 {
+                    let sd = job.sampling.seed;
+                    job.sampling.seed = sd.wrapping_add(1);
+                    if let Ok(st) = engine.sample_last_logits_gpu(
+                        job.sampling.temperature,
+                        job.sampling.top_k as i32,
+                        job.sampling.top_p,
+                        job.sampling.min_p,
+                        sd,
+                    ) {
+                        cur_tok = st;
+                    }
+                } else if let Ok(logits) = engine.copy_logits() {
                     if let Some(ref mut g) = grammar {
                         cur_tok = vocab_grammar.select_best_token(&logits, g);
                     } else {
@@ -200,6 +251,7 @@ pub(crate) fn run_standard_worker(
                 emitted: 0,
                 greedy,
                 ubtree_synced,
+                mtp_synced,
                 grammar,
                 recent: Vec::new(),
                 started_at: Instant::now(),
@@ -336,13 +388,134 @@ pub(crate) fn run_standard_worker(
             }
         }
 
+        if active.len() == 1 && active[0].seq == 0 && active[0].mtp_synced && mtp.is_some() && pending.is_empty() {
+            let md = mtp.as_mut().unwrap();
+            let slot = &mut active[0];
+            let depth = if mtp_depth >= 1 { mtp_depth } else { md.default_depth };
+            let avail_ctx = engine.max_ctx.saturating_sub(engine.pos + 2);
+            let rem_tok = slot.job.max_tokens.saturating_sub(slot.emitted);
+            if avail_ctx >= 4 && rem_tok >= 2 {
+                let eff_d = depth.min(avail_ctx - 1).min(rem_tok);
+                let sample_cfg = if slot.greedy {
+                    None
+                } else {
+                    let sd = slot.job.sampling.seed;
+                    slot.job.sampling.seed = sd.wrapping_add(eff_d as u64 + 8);
+                    Some((
+                        slot.job.sampling.temperature,
+                        slot.job.sampling.top_k as i32,
+                        slot.job.sampling.top_p,
+                        slot.job.sampling.min_p,
+                        sd,
+                    ))
+                };
+                let step_res = (|| -> anyhow::Result<(Vec<i32>, i32)> {
+                    let drafts = if let Some(suf) = md.propose_suffix(eff_d.max(16).min(avail_ctx - 1).min(rem_tok)) {
+                        suf
+                    } else {
+                        md.sync_and_draft_chain(&mut engine, &[], std::ptr::null(), md.mtp_pos, eff_d, sample_cfg)?
+                    };
+                    let mut chain = Vec::with_capacity(1 + drafts.len());
+                    chain.push(slot.cur_tok);
+                    chain.extend_from_slice(&drafts);
+                    let pos0 = engine.pos;
+                    let preds = engine.verify_mtp_chain(&chain, sample_cfg)?;
+                    let mut n_acc = 1usize;
+                    let mut extra = Vec::with_capacity(drafts.len());
+                    for j in 0..drafts.len() {
+                        let p = preds[j];
+                        if p == drafts[j]
+                            && !engine.is_eos(p)
+                            && slot.emitted + extra.len() + 1 < slot.job.max_tokens
+                            && pos0 + n_acc + 1 < engine.max_ctx
+                        {
+                            extra.push(p);
+                            n_acc += 1;
+                        } else {
+                            break;
+                        }
+                    }
+                    let last_pred = preds[n_acc - 1];
+                    let path: Vec<i32> = (0..n_acc as i32).collect();
+                    engine.commit_ubtree_async(&path)?;
+                    let mut next_toks = Vec::with_capacity(n_acc);
+                    for j in 0..(n_acc - 1) {
+                        next_toks.push(drafts[j]);
+                    }
+                    next_toks.push(last_pred);
+                    md.observe_tokens(&next_toks);
+                    let h_ptr = engine.last_hidden_dev_ptr();
+                    md.sync_and_draft_chain(&mut engine, &next_toks, h_ptr, pos0, 0, None)?;
+                    engine.sync_stream();
+                    Ok((extra, last_pred))
+                })();
+                match step_res {
+                    Ok((extra, last_pred)) => {
+                        let mut cancelled = false;
+                        for tok in extra {
+                            if slot.job.tx.send(GenEvent::Token(tok as u32)).is_err() {
+                                cancelled = true;
+                                break;
+                            }
+                            slot.recent.push(tok);
+                            slot.emitted += 1;
+                            metrics.generated_tokens_total.fetch_add(1, Ordering::Relaxed);
+                        }
+                        if cancelled {
+                            let dec_ms = slot.started_at.elapsed().as_secs_f64() * 1000.0;
+                            let _ = slot.job.tx.send(GenEvent::Done { finish_reason: "cancelled", pred_n: slot.emitted, dec_ms });
+                            engine.reset_seq(slot.seq);
+                            free_seqs.push(slot.seq);
+                            active.clear();
+                        } else {
+                            slot.cur_tok = last_pred;
+                        }
+                    }
+                    Err(e) => {
+                        let _ = slot.job.tx.send(GenEvent::Error(format!("mtp decode error: {e}")));
+                        let dec_ms = slot.started_at.elapsed().as_secs_f64() * 1000.0;
+                        let _ = slot.job.tx.send(GenEvent::Done { finish_reason: "error", pred_n: slot.emitted, dec_ms });
+                        engine.reset_seq(slot.seq);
+                        free_seqs.push(slot.seq);
+                        active.clear();
+                    }
+                }
+                continue;
+            } else {
+                slot.mtp_synced = false;
+            }
+        }
+
         if active.len() == 1 {
             active[0].ubtree_synced = false;
+            active[0].mtp_synced = false;
             let slot = &mut active[0];
             match engine.step_seq(slot.seq, slot.cur_tok) {
                 Ok(t) => {
                     if slot.greedy {
                         slot.cur_tok = t;
+                    } else if slot.grammar.is_none() && (slot.job.sampling.repetition_penalty - 1.0).abs() < 1e-4 {
+                        let sd = slot.job.sampling.seed;
+                        slot.job.sampling.seed = sd.wrapping_add(1);
+                        let st = if slot.seq == 0 {
+                            engine.sample_last_logits_gpu(
+                                slot.job.sampling.temperature,
+                                slot.job.sampling.top_k as i32,
+                                slot.job.sampling.top_p,
+                                slot.job.sampling.min_p,
+                                sd,
+                            )
+                        } else {
+                            engine.sample_multi_logits_gpu(
+                                0,
+                                slot.job.sampling.temperature,
+                                slot.job.sampling.top_k as i32,
+                                slot.job.sampling.top_p,
+                                slot.job.sampling.min_p,
+                                sd,
+                            )
+                        };
+                        slot.cur_tok = st.unwrap_or(t);
                     } else {
                         let lg = if slot.seq == 0 { engine.copy_logits() } else { engine.copy_logits_multi(0) };
                         if let Ok(logits) = lg {
@@ -368,6 +541,7 @@ pub(crate) fn run_standard_worker(
         } else {
             for s in &mut active {
                 s.ubtree_synced = false;
+                s.mtp_synced = false;
             }
             let seqs: Vec<usize> = active.iter().map(|s| s.seq).collect();
             let toks: Vec<i32> = active.iter().map(|s| s.cur_tok).collect();
@@ -376,6 +550,19 @@ pub(crate) fn run_standard_worker(
                     for (idx, (slot, t)) in active.iter_mut().zip(next_toks.into_iter()).enumerate() {
                         if slot.greedy {
                             slot.cur_tok = t;
+                        } else if slot.grammar.is_none() && (slot.job.sampling.repetition_penalty - 1.0).abs() < 1e-4 {
+                            let sd = slot.job.sampling.seed;
+                            slot.job.sampling.seed = sd.wrapping_add(1);
+                            slot.cur_tok = engine
+                                .sample_multi_logits_gpu(
+                                    idx,
+                                    slot.job.sampling.temperature,
+                                    slot.job.sampling.top_k as i32,
+                                    slot.job.sampling.top_p,
+                                    slot.job.sampling.min_p,
+                                    sd,
+                                )
+                                .unwrap_or(t);
                         } else if let Ok(logits) = engine.copy_logits_multi(idx) {
                             if let Some(ref mut g) = slot.grammar {
                                 slot.cur_tok = vocab_grammar.select_best_token(&logits, g);

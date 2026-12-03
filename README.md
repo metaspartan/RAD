@@ -26,7 +26,8 @@
 | **AMD R9700 / DGX Spark / M4 Pro** | Qwen-Image-2.1-Turbo (`Q8_0`, 8-step, 64-ch RGBA VAE, Prefix KV + Fused AdaLN-Q8) | **`1.19 s`** (**`10.44x`**) / **`5.29 s`** (**`4.84x`** vs Diffusers) \| **`2.30 s`** / **`10.25 s`** \| **`20.01 s`** / **`95.58 s`** |
 | **AMD 8060S (Win11)** | LFM3-1.7B (`gfx1151` RDNA 3.5 WMMA) | **`117.4`** dec / **`2,462 tok/s`** PP (`29.5 ms` TTFT) |
 | **NVIDIA DGX Spark** | Qwen3.8-Flash-Next (`125B-A6B`, `qwen4exp`, 100% GPU HC + Stacked `Q4_0` MoE + CUDA Graph) | **`32.0 tok/s`** decode (**`+7.0%`** CUDA Graph) \| **`169.3 tok/s`** short PP (`165 ms`) \| 2-node HAT-PP ready |
-| **NVIDIA DGX Spark** | Qwen3.8-27B + **UBTree** + **TurboQuant** (`--kv-cache f16\|tq4\|tq3`, `3.46x-4.41x` KV compression) | **`63.9 tok/s`** (**`4.85x`** `f16`, `64/64` parity) \| **`60.6 tok/s`** `tq4` (`3.46x` KV, char-exact) \| **`584 tok/s`** `tq3` `pp2048` (`+13.8%`) \| **`100.6 ms`** TTFT |
+| **NVIDIA DGX Spark** | Qwen3.8-27B + **Native MTP** (`--mtp`, `Q4_0` LM head + Suffix Hybrid) / **UBTree** / **TurboQuant** | **`33.2 tok/s`** Code (`2.50x`, `64/64` exact) \| **`30.8 tok/s`** Sampled (`T=1.0`, GPU sampler) \| **`121.0 tok/s`** Rewrite (`9.12x`) \| **`63.9 tok/s`** UBTree \| **`60.6 tok/s`** `tq4` |
+| **NVIDIA DGX Spark** | Qwen3.6-35B-A3B (`UD-Q4_K_M`, 256x8 100% GPU Stacked MoE + CUDA Graph) | **`82.5 tok/s`** No-Spec AR \| **`45.7 ms`** short TTFT \| **`465.8 tok/s`** `pp2048` |
 | **2x DGX Spark** | DeepSeek-V4.1-Flash-1017 EXL3 (`TP=2` RDMA + L2 Swizzle + RDMA L2 Prefetch) & **GLM-5.3-Flash** (`KDA+DSA`) | **`83.7`** / **`123.5`** / **`269.5 tok/s`** (`104.7` No-Spec `B=8`, `33.4-140.4 ms` TTFT) |
 
 See [docs/benchmarks.md](docs/benchmarks.md) for full cross-engine comparisons, scaling curves, and kernel breakdowns.

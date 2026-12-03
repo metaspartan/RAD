@@ -471,3 +471,246 @@ kernel void mtl_flux_adaln_mod_q8(
     }
     (void)q8_out;
 }
+
+struct MtpPreFcParams {
+    int n_embd;
+    int b_cnt;
+    float eps;
+    float offset;
+};
+
+struct SituMulParams {
+    int n;
+    float beta;
+};
+
+struct SampleTopkParams {
+    int vocab;
+    int b_cnt;
+    float temp;
+    int top_k;
+    float top_p;
+    float min_p;
+    ulong seed;
+};
+
+kernel void mtl_llm_mtp_pre_fc(
+    const device float* emb [[buffer(0)]],
+    const device float* hid [[buffer(1)]],
+    const device float* w_emb [[buffer(2)]],
+    const device float* w_hid [[buffer(3)]],
+    device float* out_concat [[buffer(4)]],
+    constant MtpPreFcParams& p [[buffer(5)]],
+    uint2 tgid [[threadgroup_position_in_grid]],
+    uint tid [[thread_index_in_threadgroup]],
+    uint sg [[simdgroup_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]]
+) {
+    int branch = int(tgid.x);
+    int tok = int(tgid.y);
+    if (tok >= p.b_cnt) return;
+    const device float* src = (branch == 0 ? emb : hid) + ulong(tok) * ulong(p.n_embd);
+    const device float* w = (branch == 0 ? w_emb : w_hid);
+    device float* dst = out_concat + (ulong(tok) * 2ul + ulong(branch)) * ulong(p.n_embd);
+    threadgroup float sm[8];
+    float ss = 0.0f;
+    for (int i = int(tid); i < p.n_embd; i += 256) {
+        float v = src[i];
+        ss = fma(v, v, ss);
+    }
+    ss = simd_sum(ss);
+    if (lane == 0) sm[sg] = ss;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (tid == 0) {
+        float tot = 0.0f;
+        for (int k = 0; k < 8; ++k) tot += sm[k];
+        sm[0] = rsqrt(tot / float(p.n_embd) + p.eps);
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    float inv = sm[0];
+    for (int i = int(tid); i < p.n_embd; i += 256) {
+        dst[i] = src[i] * inv * (w[i] + p.offset);
+    }
+}
+
+kernel void mtl_llm_situ_mul(
+    const device float* gate [[buffer(0)]],
+    const device float* up [[buffer(1)]],
+    device float* out [[buffer(2)]],
+    constant SituMulParams& p [[buffer(3)]],
+    uint gid [[thread_position_in_grid]]
+) {
+    int i = int(gid);
+    if (i < p.n) {
+        float g = gate[i];
+        float s = g / (1.0f + exp(-p.beta * g));
+        out[i] = s * up[i];
+    }
+}
+
+kernel void mtl_llm_sample_topk_topp(
+    const device float* logits [[buffer(0)]],
+    device int* d_out_tok [[buffer(1)]],
+    constant SampleTopkParams& p [[buffer(2)]],
+    uint tgid [[threadgroup_position_in_grid]],
+    uint tid [[thread_index_in_threadgroup]],
+    uint sg [[simdgroup_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]]
+) {
+    int row = int(tgid);
+    if (row >= p.b_cnt) return;
+    const device float* row_l = logits + ulong(row) * ulong(p.vocab);
+    threadgroup float cand_v[1024];
+    threadgroup int cand_i[1024];
+    threadgroup float top_v[64];
+    threadgroup int top_i[64];
+    threadgroup float red_v[8];
+    threadgroup int red_i[8];
+
+    if (p.temp <= 1e-5f) {
+        float bv = -1e30f;
+        int bi = 0;
+        for (int i = int(tid); i < p.vocab; i += 256) {
+            float v = row_l[i];
+            if (v > bv) {
+                bv = v;
+                bi = i;
+            }
+        }
+        for (ushort off = 16; off > 0; off >>= 1) {
+            float ov = simd_shuffle_xor(bv, off);
+            int oi = simd_shuffle_xor(bi, off);
+            if (ov > bv || (ov == bv && oi < bi)) {
+                bv = ov;
+                bi = oi;
+            }
+        }
+        if (lane == 0) {
+            red_v[sg] = bv;
+            red_i[sg] = bi;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (tid == 0) {
+            float fv = red_v[0];
+            int fi = red_i[0];
+            for (int w = 1; w < 8; ++w) {
+                if (red_v[w] > fv || (red_v[w] == fv && red_i[w] < fi)) {
+                    fv = red_v[w];
+                    fi = red_i[w];
+                }
+            }
+            d_out_tok[row] = fi;
+        }
+        return;
+    }
+
+    float tv[4] = {-1e30f, -1e30f, -1e30f, -1e30f};
+    int ti[4] = {0, 0, 0, 0};
+    for (int i = int(tid); i < p.vocab; i += 256) {
+        float v = row_l[i];
+        if (v > tv[3]) {
+            int pos = 3;
+            while (pos > 0 && v > tv[pos - 1]) {
+                tv[pos] = tv[pos - 1];
+                ti[pos] = ti[pos - 1];
+                --pos;
+            }
+            tv[pos] = v;
+            ti[pos] = i;
+        }
+    }
+    for (int j = 0; j < 4; ++j) {
+        cand_v[tid * 4 + j] = tv[j];
+        cand_i[tid * 4 + j] = ti[j];
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    int k_eff = (p.top_k > 0 && p.top_k <= 64) ? p.top_k : 64;
+    if (k_eff > p.vocab) k_eff = p.vocab;
+    for (int r = 0; r < k_eff; ++r) {
+        float bv = -1e30f;
+        int bslot = -1;
+        for (int c = int(tid); c < 1024; c += 256) {
+            float v = cand_v[c];
+            if (v > bv) {
+                bv = v;
+                bslot = c;
+            }
+        }
+        for (ushort off = 16; off > 0; off >>= 1) {
+            float ov = simd_shuffle_xor(bv, off);
+            int os = simd_shuffle_xor(bslot, off);
+            if (ov > bv) {
+                bv = ov;
+                bslot = os;
+            }
+        }
+        if (lane == 0) {
+            red_v[sg] = bv;
+            red_i[sg] = bslot;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (tid == 0) {
+            float fv = red_v[0];
+            int fs = red_i[0];
+            for (int w = 1; w < 8; ++w) {
+                if (red_v[w] > fv) {
+                    fv = red_v[w];
+                    fs = red_i[w];
+                }
+            }
+            top_v[r] = fv;
+            top_i[r] = (fs >= 0) ? cand_i[fs] : 0;
+            if (fs >= 0) cand_v[fs] = -1e30f;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+
+    if (tid == 0) {
+        float inv_t = 1.0f / p.temp;
+        float vmax = top_v[0];
+        float probs[64];
+        float sum_p = 0.0f;
+        for (int r = 0; r < k_eff; ++r) {
+            float pr = exp((top_v[r] - vmax) * inv_t);
+            probs[r] = pr;
+            sum_p += pr;
+        }
+        float inv_sum = (sum_p > 0.0f) ? (1.0f / sum_p) : 1.0f;
+        for (int r = 0; r < k_eff; ++r) probs[r] *= inv_sum;
+        if (p.min_p > 0.0f) {
+            float cut = p.min_p * probs[0];
+            for (int r = 1; r < k_eff; ++r) {
+                if (probs[r] < cut) probs[r] = 0.0f;
+            }
+        }
+        int keep = k_eff;
+        if (p.top_p > 0.0f && p.top_p < 1.0f) {
+            float cdf = 0.0f;
+            for (int r = 0; r < k_eff; ++r) {
+                cdf += probs[r];
+                if (cdf >= p.top_p) {
+                    keep = r + 1;
+                    break;
+                }
+            }
+        }
+        float tot = 0.0f;
+        for (int r = 0; r < keep; ++r) tot += probs[r];
+        ulong z = p.seed + ulong(row + 1) * 0x9e3779b97f4a7c15ul;
+        z = (z ^ (z >> 30)) * 0xbf58476d1ce4e5b9ul;
+        z = (z ^ (z >> 27)) * 0x94d049bb133111ebul;
+        z = z ^ (z >> 31);
+        float u = float(z >> 40) * (1.0f / 16777216.0f) * tot;
+        float acc = 0.0f;
+        int chosen = top_i[0];
+        for (int r = 0; r < keep; ++r) {
+            acc += probs[r];
+            if (acc >= u) {
+                chosen = top_i[r];
+                break;
+            }
+        }
+        d_out_tok[row] = chosen;
+    }
+}

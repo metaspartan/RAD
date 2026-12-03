@@ -121,7 +121,7 @@ pub struct StandardLlm {
     pub(super) d_kv_pos: DevBuf,
     pub(super) d_mask: DevBuf,
     pub(super) d_arg: DevBuf,
-    pub(super) max_batch: usize,
+    pub max_batch: usize,
     pub(super) stream: HipStream,
     pub(super) decode_graph: Option<rad_hip::CapturedGraph>,
     pub(super) graph_state: u8,
@@ -862,7 +862,14 @@ impl StandardLlm {
             }
         };
         unsafe {
-            ops_ext::rad_llm_act_mul_q8(s, gate_buf, up_buf, act_buf, xq_scratch, n_ff, b as i32, act_i, need_q8);
+            if act_i == 2 {
+                ops_ext::rad_llm_situ_mul(s, gate_buf, up_buf, act_buf, n_ff * b as i32, 4.0);
+                if need_q8 != 0 {
+                    ops::rad_quantize_q8_1(s, act_buf, xq_scratch, n_ff, b as i32);
+                }
+            } else {
+                ops_ext::rad_llm_act_mul_q8(s, gate_buf, up_buf, act_buf, xq_scratch, n_ff, b as i32, act_i, need_q8);
+            }
         }
         if need_q8 != 0 {
             mlp.w_down.matmul_prequant(s, xq_scratch, act_buf, out_f32, b)?;

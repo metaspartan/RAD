@@ -785,4 +785,36 @@ extern "C" {
         mode: i32,
         write_q8: i32,
     ) -> i32;
+    pub fn rad_llm_mtp_pre_fc(
+        s: HipStream,
+        emb: *const f32,
+        hid: *const f32,
+        w_emb: *const f32,
+        w_hid: *const f32,
+        out_concat: *mut f32,
+        n_embd: i32,
+        b: i32,
+        eps: f32,
+        offset: f32,
+    ) -> i32;
+    pub fn rad_llm_situ_mul(
+        s: HipStream,
+        gate: *const f32,
+        up: *const f32,
+        out: *mut f32,
+        n: i32,
+        beta: f32,
+    ) -> i32;
+    pub fn rad_llm_sample_topk_topp(
+        s: HipStream,
+        logits: *const f32,
+        d_out_tok: *mut i32,
+        vocab: i32,
+        b: i32,
+        temp: f32,
+        top_k: i32,
+        top_p: f32,
+        min_p: f32,
+        seed: u64,
+    ) -> i32;
 }

@@ -235,6 +235,8 @@ pub(crate) struct OpenAiImageReq {
     pub(crate) image: Option<String>,
     #[serde(default)]
     pub(crate) images: Option<Vec<String>>,
+    #[serde(default)]
+    pub(crate) mask: Option<String>,
 }
 
 pub(crate) async fn openai_images_generations(
@@ -274,6 +276,8 @@ pub(crate) async fn openai_images_generations(
         }
     }
 
+    let mask_image = req.mask.as_deref().and_then(|m| decode_b64_or_path(m).ok());
+
     let mut data = Vec::with_capacity(count);
     let mut last_timings = json!({});
     for idx in 0..count {
@@ -287,6 +291,7 @@ pub(crate) async fn openai_images_generations(
             seed: req.seed.map(|s| s.wrapping_add(idx as u64)),
             format: fmt,
             reference_images: refs.clone(),
+            mask_image: mask_image.clone(),
         };
         match worker.submit(gen_req).await {
             Ok(res) => {
@@ -357,6 +362,8 @@ pub(crate) struct FalRequest {
     #[serde(default)]
     pub(crate) image_urls: Option<Vec<String>>,
     #[serde(default)]
+    pub(crate) mask_url: Option<String>,
+    #[serde(default)]
     pub(crate) sync_mode: Option<bool>,
 }
 
@@ -391,6 +398,7 @@ pub(crate) async fn fal_flux3_generate(
             }
         }
     }
+    let mask_image = req.mask_url.as_deref().and_then(|m| decode_b64_or_path(m).ok());
     let mut images_out = Vec::with_capacity(count);
     let mut last_seed = 0u64;
     let mut total_s = 0.0f64;
@@ -408,6 +416,7 @@ pub(crate) async fn fal_flux3_generate(
             seed: req.seed.map(|s| s.wrapping_add(idx as u64)),
             format: fmt,
             reference_images: refs.clone(),
+            mask_image: mask_image.clone(),
         };
         match worker.submit(gen_req).await {
             Ok(res) => {
@@ -502,6 +511,7 @@ fn parse_comfy_graph(graph: &serde_json::Value) -> ImageGenRequest {
         seed,
         format: ImageFormat::Png,
         reference_images: Vec::new(),
+        mask_image: None,
     }
 }
 

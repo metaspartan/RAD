@@ -712,7 +712,7 @@ int rad_gemm_q4_0_sudot4(hipStream_t s, const uint8_t* w, const void* xq, float*
         uint32_t gy = cdiv(b, 32);
         uint32_t tot_tiles = gx * gy;
         rad_mtl_dispatch(s, "mtl_nax_gemm_q4_0_i8", 16, cdiv((int)tot_tiles, 16), 1, 64, 1, 1, bufs, 3, &p, sizeof(p));
-    } else if (b >= 3 && b <= 16 && rad_mtl_has_nax() && (k & 31) == 0) {
+    } else if (b >= 2 && b <= 16 && rad_mtl_has_nax() && (k & 31) == 0) {
         rad_mtl_dispatch(s, "mtl_nax_gemm_q4_0_i8_b16", cdiv(n, 32), cdiv(b, 16), 1, 64, 1, 1, bufs, 3, &p, sizeof(p));
     } else if (b >= 32) {
         if (b >= 256 && !rad_mtl_has_nax() && rad_mtl_ane_q4_linear_try(s, w, xq, find_xf32_slot(xq), y, n, k, b)) return 0;

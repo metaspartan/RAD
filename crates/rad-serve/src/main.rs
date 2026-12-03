@@ -9,6 +9,7 @@ mod prompt;
 mod scheduler;
 mod std_worker;
 mod train_eval_cmd;
+mod transformers_worker;
 mod types;
 mod video_cluster;
 
@@ -19,7 +20,7 @@ use std::time::Instant;
 use axum::middleware;
 use axum::routing::{get, post};
 use axum::Router;
-use rad_core::{ArchKind, DFlash2Drafter, DsparkDrafter, GpuTopology, InklingEngine, LlmConfig, StandardLlm, Tokenizer, UBTreeDrafter, VisionEncoder};
+use rad_core::{ArchKind, DFlash2Drafter, DsparkDrafter, GpuTopology, InklingEngine, LlmConfig, QwenMtpDrafter, StandardLlm, Tokenizer, UBTreeDrafter, VisionEncoder};
 use rad_core::weights::WeightSource;
 use rad_image::{decode_b64_or_path, Flux3Pipeline, ImageFormat, ImageGenRequest};
 use tokio::sync::mpsc;
@@ -35,6 +36,7 @@ pub(crate) struct CliOpts {
     pub(crate) cmd: String,
     pub(crate) prompt: Option<String>,
     pub(crate) image: Option<String>,
+    pub(crate) mask: Option<String>,
     pub(crate) model: String,
     pub(crate) model_explicit: bool,
     pub(crate) tokenizer: Option<String>,
@@ -42,6 +44,10 @@ pub(crate) struct CliOpts {
     pub(crate) dspark: Option<String>,
     pub(crate) ubtree: Option<String>,
     pub(crate) ubtree_nodes: usize,
+    pub(crate) mtp: Option<String>,
+    pub(crate) mtp_depth: usize,
+    pub(crate) engine: String,
+    pub(crate) trust_remote_code: bool,
     pub(crate) mmproj: Option<String>,
     pub(crate) lora: Option<String>,
     pub(crate) image_model: Option<String>,
@@ -104,6 +110,11 @@ pub(crate) fn print_usage() {
     println!("  -d, --dspark <PATH>            DSpark draft GGUF (auto-detected if next to model)");
     println!("      --ubtree <PATH>            UBTree drafter dir/safetensors (Qwen3.8-27B-UBTree, Ling-3.0-UBTree) [env: RAD_UBTREE]");
     println!("      --ubtree-nodes <N>         UBTree verification node budget (2..64, 0=checkpoint default) [env: RAD_UBTREE_NODES]");
+    println!("      --mtp <PATH>               Native Qwen3.8/3.5/3.6 MTP weights (model_mtp.safetensors or dir) [env: RAD_MTP]");
+    println!("      --mtp-depth <N>            MTP speculative draft depth (1..12, default 4) [env: RAD_MTP_DEPTH]");
+    println!("      --engine <MODE>            Runtime backend: native (default), transformers (Day-0 HF PyTorch), or auto [env: RAD_ENGINE]");
+    println!("      --trust-remote-code        Allow trust_remote_code when using --engine transformers");
+    println!("      --mask <PATH>              Optional mask image (white=edit, black=lock) for `rad imagine` masked editing");
     println!("      --mmproj <PATH>            Vision mmproj GGUF (auto-detected, enabled by default)");
     println!("      --lora <PATH>              Optional .radlora adapter to hot-load onto the LLM");
     println!("      --image-model <PATH>       FLUX.3 Klein DiT path (GGUF or diffusers dir) [env: RAD_IMAGE_MODEL]");
@@ -174,6 +185,7 @@ pub(crate) fn parse_cli() -> anyhow::Result<CliOpts> {
     }
     let mut prompt: Option<String> = None;
     let mut image: Option<String> = None;
+    let mut mask: Option<String> = None;
     let env_model = std::env::var("RAD_MODEL").ok();
     let mut model_explicit = env_model.is_some();
     let mut model = env_model.unwrap_or_else(|| "./models/Inkling-2-Mini-UD-Q4_K_XL-v2.gguf".into());
@@ -182,6 +194,10 @@ pub(crate) fn parse_cli() -> anyhow::Result<CliOpts> {
     let mut dspark = std::env::var("RAD_DSPARK").ok();
     let mut ubtree = std::env::var("RAD_UBTREE").ok();
     let mut ubtree_nodes: usize = std::env::var("RAD_UBTREE_NODES").ok().and_then(|s| s.parse().ok()).unwrap_or(0);
+    let mut mtp = std::env::var("RAD_MTP").ok();
+    let mut mtp_depth: usize = std::env::var("RAD_MTP_DEPTH").ok().and_then(|s| s.parse().ok()).unwrap_or(0);
+    let mut engine = std::env::var("RAD_ENGINE").unwrap_or_else(|_| "native".to_string());
+    let mut trust_remote_code = std::env::var("RAD_TRUST_REMOTE_CODE").map(|v| v == "1").unwrap_or(false);
     let mut mmproj = std::env::var("RAD_MMPROJ").ok();
     let mut lora = std::env::var("RAD_LORA").ok();
     let mut image_model = std::env::var("RAD_IMAGE_MODEL").ok();
@@ -254,6 +270,25 @@ pub(crate) fn parse_cli() -> anyhow::Result<CliOpts> {
             "--ubtree-nodes" => {
                 idx += 1;
                 ubtree_nodes = args.get(idx).ok_or_else(|| anyhow::anyhow!("missing --ubtree-nodes value"))?.parse()?;
+            }
+            "--mtp" => {
+                idx += 1;
+                mtp = Some(args.get(idx).cloned().ok_or_else(|| anyhow::anyhow!("missing --mtp value"))?);
+            }
+            "--mtp-depth" => {
+                idx += 1;
+                mtp_depth = args.get(idx).ok_or_else(|| anyhow::anyhow!("missing --mtp-depth value"))?.parse()?;
+            }
+            "--engine" => {
+                idx += 1;
+                engine = args.get(idx).cloned().ok_or_else(|| anyhow::anyhow!("missing --engine value"))?;
+            }
+            "--trust-remote-code" => {
+                trust_remote_code = true;
+            }
+            "--mask" => {
+                idx += 1;
+                mask = Some(args.get(idx).cloned().ok_or_else(|| anyhow::anyhow!("missing --mask value"))?);
             }
             "--mmproj" => {
                 idx += 1;
@@ -511,6 +546,7 @@ pub(crate) fn parse_cli() -> anyhow::Result<CliOpts> {
         cmd,
         prompt,
         image,
+        mask,
         model,
         model_explicit,
         tokenizer,
@@ -518,6 +554,10 @@ pub(crate) fn parse_cli() -> anyhow::Result<CliOpts> {
         dspark,
         ubtree,
         ubtree_nodes,
+        mtp,
+        mtp_depth,
+        engine,
+        trust_remote_code,
         mmproj,
         lora,
         image_model,
@@ -697,6 +737,11 @@ async fn main() -> anyhow::Result<()> {
         if let Some(ref rp) = opts.image {
             refs.push(decode_b64_or_path(rp)?);
         }
+        let mask_image = if let Some(ref mp) = opts.mask {
+            Some(decode_b64_or_path(mp)?)
+        } else {
+            None
+        };
         let fmt = ImageFormat::from_str_opt(Path::new(&opts.out_path).extension().and_then(|s| s.to_str()));
         let res = pipe.generate(&ImageGenRequest {
             prompt: user_prompt,
@@ -708,6 +753,7 @@ async fn main() -> anyhow::Result<()> {
             seed: opts.seed,
             format: fmt,
             reference_images: refs,
+            mask_image,
         })?;
         std::fs::write(&opts.out_path, &res.encoded)?;
         eprintln!(
@@ -732,6 +778,8 @@ async fn main() -> anyhow::Result<()> {
         println!("  dflash2:     {:?}", opts.dflash2);
         println!("  dspark:      {:?}", opts.dspark);
         println!("  ubtree:      {:?} (nodes={})", opts.ubtree, opts.ubtree_nodes);
+        println!("  mtp:         {:?} (depth={})", opts.mtp, opts.mtp_depth);
+        println!("  engine:      {} (trust_remote_code={})", opts.engine, opts.trust_remote_code);
         println!("  mmproj:      {:?} (vision={})", opts.mmproj, opts.use_vision && opts.mmproj.is_some());
         println!("  ctx:         {}", opts.ctx);
         println!("  max_seqs:    {}", opts.max_seqs);
@@ -768,11 +816,24 @@ async fn main() -> anyhow::Result<()> {
             } else {
                 None
             };
+            let mut mtp = if opts.use_spec && ubt.is_none() {
+                if let Some(ref mp) = opts.mtp {
+                    if Path::new(mp).exists() {
+                        Some(QwenMtpDrafter::load(Path::new(mp), &engine, opts.prefer_q4)?)
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                }
+            } else {
+                None
+            };
             eprintln!(
                 "rad loaded {} ({:?}, spec={}) in {:.2}s",
                 engine.cfg.arch_name,
                 arch,
-                if ubt.is_some() { "ubtree" } else { "none" },
+                if ubt.is_some() { "ubtree" } else if mtp.is_some() { "mtp" } else { "none" },
                 t0.elapsed().as_secs_f64()
             );
             let formatted = format_prompt_for_arch(
@@ -793,6 +854,10 @@ async fn main() -> anyhow::Result<()> {
                 dr.reset();
                 let (t, feats) = engine.prefill_with_capture(&ids, &dr.target_layer_ids)?;
                 dr.inject_context(&feats, 0, ids.len())?;
+                t
+            } else if let Some(ref mut md) = mtp {
+                let (t, d_hid0) = engine.prefill_for_mtp(&ids)?;
+                md.prefill_from_target(&mut engine, &ids, t, &d_hid0)?;
                 t
             } else {
                 engine.prefill(&ids)?
@@ -849,6 +914,64 @@ async fn main() -> anyhow::Result<()> {
                     }
                     engine.commit_ubtree_async(&path)?;
                     dr.inject_accepted_path_dev(&engine, &path, pos0)?;
+                    engine.sync_stream();
+                    let txt = tokenizer.decode(&emitted, true).unwrap_or_default();
+                    if txt.len() > prev_len {
+                        print!("{}", &txt[prev_len..]);
+                        let _ = std::io::Write::flush(&mut std::io::stdout());
+                        prev_len = txt.len();
+                    }
+                    cur_tok = last_pred;
+                    if stop || engine.is_eos(cur_tok) {
+                        break;
+                    }
+                }
+            } else if let Some(ref mut md) = mtp {
+                let depth = if opts.mtp_depth >= 1 { opts.mtp_depth } else { md.default_depth };
+                while emitted.len() < opts.max_tokens {
+                    if engine.is_eos(cur_tok) {
+                        break;
+                    }
+                    let drafts = if let Some(suf) = md.propose_suffix(depth.max(8)) {
+                        suf
+                    } else {
+                        md.sync_and_draft_chain(&mut engine, &[], std::ptr::null(), md.mtp_pos, depth, None)?
+                    };
+                    let mut chain = Vec::with_capacity(1 + drafts.len());
+                    chain.push(cur_tok);
+                    chain.extend_from_slice(&drafts);
+                    let pos0 = engine.pos;
+                    let preds = engine.verify_mtp_chain(&chain, None)?;
+                    let mut n_acc = 1usize;
+                    let mut stop = false;
+                    for j in 0..drafts.len() {
+                        if preds[j] == drafts[j] && !engine.is_eos(preds[j]) {
+                            n_acc += 1;
+                        } else {
+                            break;
+                        }
+                    }
+                    for j in 0..n_acc {
+                        let tk = chain[j];
+                        if engine.is_eos(tk) {
+                            stop = true;
+                            break;
+                        }
+                        emitted.push(tk as u32);
+                        if emitted.len() >= opts.max_tokens {
+                            stop = true;
+                            break;
+                        }
+                    }
+                    let last_pred = preds[n_acc - 1];
+                    let path: Vec<i32> = (0..n_acc as i32).collect();
+                    engine.commit_ubtree_async(&path)?;
+                    let mut next_toks = Vec::with_capacity(n_acc);
+                    for j in 0..(n_acc - 1) { next_toks.push(drafts[j]); }
+                    next_toks.push(last_pred);
+                    md.observe_tokens(&next_toks);
+                    let h_ptr = engine.last_hidden_dev_ptr();
+                    md.sync_and_draft_chain(&mut engine, &next_toks, h_ptr, pos0, 0, None)?;
                     engine.sync_stream();
                     let txt = tokenizer.decode(&emitted, true).unwrap_or_default();
                     if txt.len() > prev_len {
@@ -978,6 +1101,15 @@ async fn main() -> anyhow::Result<()> {
     }
 
     let t0 = Instant::now();
+    if opts.engine.eq_ignore_ascii_case("transformers") {
+        let api_keys: Vec<String> = opts
+            .api_key
+            .split(',')
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .collect();
+        return transformers_worker::serve_transformers(&opts.model, opts.trust_remote_code, api_keys, opts.port).await;
+    }
     let (gpu_ids, p2p_links) = resolve_gpu_ids(&opts.gpus)?;
     if opts.tp > 1 {
         anyhow::bail!(
@@ -1092,17 +1224,34 @@ async fn main() -> anyhow::Result<()> {
                 } else {
                     None
                 };
+                let mtp = if opts.use_spec && ubt.is_none() {
+                    if let Some(ref mp) = opts.mtp {
+                        if Path::new(mp).exists() {
+                            Some(QwenMtpDrafter::load(Path::new(mp), &engine, opts.prefer_q4)?)
+                        } else {
+                            None
+                        }
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                };
                 if ubt.is_some() {
                     spec_enabled = true;
                     spec_mode = "ubtree";
+                } else if mtp.is_some() {
+                    spec_enabled = true;
+                    spec_mode = "mtp";
                 }
                 let ubt_nodes = opts.ubtree_nodes;
+                let mtp_d = opts.mtp_depth;
                 let vg = vocab_grammar
                     .get_or_insert_with(|| Arc::new(grammar::VocabGrammarTable::build(&tokenizer, engine.cfg.vocab_size)))
                     .clone();
                 std::thread::spawn(move || {
                     let _ = rad_hip::set_device(dev_id);
-                    run_standard_worker(engine, ubt, ubt_nodes, vg, sched_metrics, job_rx);
+                    run_standard_worker(engine, ubt, ubt_nodes, mtp, mtp_d, vg, sched_metrics, job_rx);
                 });
             }
             workers.push(WorkerHandle {

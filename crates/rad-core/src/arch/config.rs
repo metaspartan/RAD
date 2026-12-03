@@ -19,6 +19,7 @@ pub enum ArchKind {
     Phi4,
     GptOss,
     MiniMax,
+    Ernie5,
     Olmo,
     Cohere,
     Lfm,
@@ -29,6 +30,7 @@ pub enum ArchKind {
 pub enum ActKind {
     SwiGlu = 0,
     GeGlu = 1,
+    Situ = 2,
 }
 
 #[derive(Debug, Clone)]
@@ -156,7 +158,8 @@ impl LlmConfig {
             "glm4" | "glm4_moe" | "glm4moe" | "glm4_5" | "glm4_5_moe" | "glm4_7" | "glm47" | "chatglm" => ArchKind::Glm4,
             "phi3" | "phi4" | "phi4_multimodal" => ArchKind::Phi4,
             "gpt_oss" | "gptoss" => ArchKind::GptOss,
-            "minimax" | "minimax_m2" | "minimax2" | "minimax_m2_5" | "minimax_m3" | "minimax-m3" | "minimax_m3_vl" | "minimax_m3_1" | "minimax_m3_flash" | "minimax_m3_sparse" => ArchKind::MiniMax,
+            "minimax" | "minimax_m2" | "minimax2" | "minimax_m2_5" | "minimax_m3" | "minimax-m3" | "minimax_m3_vl" | "minimax_m3_1" | "minimax_m3_flash" | "minimax_m3_sparse" | "minimax_m4" | "minimax-m4" | "minimax_m4_vl" | "minimax_m4_flash" => ArchKind::MiniMax,
+            "ernie5_5_moe" | "ernie5_5" | "ernie55" | "ernie_5_5_moe" | "ernie5" => ArchKind::Ernie5,
             "olmo2" | "olmo3" => ArchKind::Olmo,
             "cohere" | "cohere2" | "command-a" => ArchKind::Cohere,
             "lfm" | "lfm2" | "lfm2moe" | "lfm3" | "lfm3_vl" => ArchKind::Lfm,
@@ -272,7 +275,7 @@ impl LlmConfig {
         let has_shared_expert_gate = (0..n_layer).any(|li| g.has_tensor(&format!("blk.{li}.ffn_gate_inp_shexp.weight")));
         let moe_sigmoid_router = matches!(
             arch,
-            ArchKind::DeepSeek | ArchKind::Llama4 | ArchKind::Glm4 | ArchKind::GlmDsa | ArchKind::Glm5Next | ArchKind::MiniMax
+            ArchKind::DeepSeek | ArchKind::Llama4 | ArchKind::Glm4 | ArchKind::GlmDsa | ArchKind::Glm5Next | ArchKind::MiniMax | ArchKind::Ernie5
         );
         let moe_norm_topk = !matches!(arch, ArchKind::Llama4);
         let moe_router_scale = g.kv_f32(&format!("{p}.expert_weights_scale")).unwrap_or(1.0);
@@ -501,6 +504,7 @@ impl LlmConfig {
         let embd_scale = if arch == ArchKind::Gemma { (n_embd as f32).sqrt() } else { 1.0 };
         let act_kind = match tc.get("hidden_act").and_then(|v| v.as_str()).unwrap_or("silu") {
             "gelu" | "gelu_pytorch_tanh" | "gelu_new" => ActKind::GeGlu,
+            "situ" => ActKind::Situ,
             _ => ActKind::SwiGlu,
         };
         let swa_window = tc.get("sliding_window").and_then(|v| v.as_u64()).unwrap_or(0) as usize;
@@ -600,7 +604,7 @@ impl LlmConfig {
             .map(|s| s == "sigmoid")
             .unwrap_or(matches!(
                 arch,
-                ArchKind::DeepSeek | ArchKind::Llama4 | ArchKind::Glm4 | ArchKind::GlmDsa | ArchKind::Glm5Next | ArchKind::MiniMax
+                ArchKind::DeepSeek | ArchKind::Llama4 | ArchKind::Glm4 | ArchKind::GlmDsa | ArchKind::Glm5Next | ArchKind::MiniMax | ArchKind::Ernie5
             ));
         let moe_router_scale = tc.get("routed_scaling_factor").and_then(|v| v.as_f64()).unwrap_or(1.0) as f32;
         let q_lora_rank = tc.get("q_lora_rank").and_then(|v| v.as_u64()).unwrap_or(0) as usize;

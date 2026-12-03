@@ -498,6 +498,225 @@ extern "C" __global__ void rad_flux_adaln_mod_q8_k(
     }
 }
 
+__global__ void rad_llm_mtp_pre_fc_k(
+    const float* __restrict__ emb,
+    const float* __restrict__ hid,
+    const float* __restrict__ w_emb,
+    const float* __restrict__ w_hid,
+    float* __restrict__ out_concat,
+    int n_embd,
+    int b_cnt,
+    float eps,
+    float offset
+) {
+    int branch = blockIdx.x;
+    int tok = blockIdx.y;
+    if (tok >= b_cnt) return;
+    int tid = threadIdx.x;
+    const float* src = (branch == 0 ? emb : hid) + (size_t)tok * n_embd;
+    const float* w = (branch == 0 ? w_emb : w_hid);
+    float* dst = out_concat + ((size_t)tok * 2 + branch) * n_embd;
+    __shared__ float sm[8];
+    float ss = 0.0f;
+    for (int i = tid; i < n_embd; i += 256) {
+        float v = src[i];
+        ss = fmaf(v, v, ss);
+    }
+    float inv = rsqrtf(qm_block_sum256(ss, sm) / (float)n_embd + eps);
+    for (int i = tid; i < n_embd; i += 256) {
+        dst[i] = src[i] * inv * (w[i] + offset);
+    }
+}
+
+__global__ void rad_llm_situ_mul_k(
+    const float* __restrict__ gate,
+    const float* __restrict__ up,
+    float* __restrict__ out,
+    int n,
+    float beta
+) {
+    int i = blockIdx.x * 256 + threadIdx.x;
+    if (i < n) {
+        float g = gate[i];
+        float s = g / (1.0f + expf(-beta * g));
+        out[i] = s * up[i];
+    }
+}
+
+__global__ void rad_llm_sample_topk_topp_k(
+    const float* __restrict__ logits,
+    int* __restrict__ d_out_tok,
+    int vocab,
+    int b_cnt,
+    float temp,
+    int top_k,
+    float top_p,
+    float min_p,
+    uint64_t seed
+) {
+    int row = blockIdx.x;
+    if (row >= b_cnt) return;
+    int tid = threadIdx.x;
+    const float* row_l = logits + (size_t)row * vocab;
+    __shared__ float cand_v[1024];
+    __shared__ int cand_i[1024];
+    __shared__ float top_v[64];
+    __shared__ int top_i[64];
+    __shared__ float red_v[8];
+    __shared__ int red_i[8];
+
+    if (temp <= 1e-5f) {
+        float bv = -1e30f;
+        int bi = 0;
+        for (int i = tid; i < vocab; i += 256) {
+            float v = row_l[i];
+            if (v > bv) {
+                bv = v;
+                bi = i;
+            }
+        }
+        int wid = tid >> 5;
+        int lane = tid & 31;
+        for (int off = 16; off > 0; off >>= 1) {
+            float ov = __shfl_xor(bv, off, 32);
+            int oi = __shfl_xor(bi, off, 32);
+            if (ov > bv || (ov == bv && oi < bi)) {
+                bv = ov;
+                bi = oi;
+            }
+        }
+        if (lane == 0) {
+            red_v[wid] = bv;
+            red_i[wid] = bi;
+        }
+        __syncthreads();
+        if (tid == 0) {
+            float fv = red_v[0];
+            int fi = red_i[0];
+            for (int w = 1; w < 8; ++w) {
+                if (red_v[w] > fv || (red_v[w] == fv && red_i[w] < fi)) {
+                    fv = red_v[w];
+                    fi = red_i[w];
+                }
+            }
+            d_out_tok[row] = fi;
+        }
+        return;
+    }
+
+    float tv[4] = {-1e30f, -1e30f, -1e30f, -1e30f};
+    int ti[4] = {0, 0, 0, 0};
+    for (int i = tid; i < vocab; i += 256) {
+        float v = row_l[i];
+        if (v > tv[3]) {
+            int pos = 3;
+            while (pos > 0 && v > tv[pos - 1]) {
+                tv[pos] = tv[pos - 1];
+                ti[pos] = ti[pos - 1];
+                --pos;
+            }
+            tv[pos] = v;
+            ti[pos] = i;
+        }
+    }
+    for (int j = 0; j < 4; ++j) {
+        cand_v[tid * 4 + j] = tv[j];
+        cand_i[tid * 4 + j] = ti[j];
+    }
+    __syncthreads();
+
+    int k_eff = (top_k > 0 && top_k <= 64) ? top_k : 64;
+    if (k_eff > vocab) k_eff = vocab;
+    int wid = tid >> 5;
+    int lane = tid & 31;
+    for (int r = 0; r < k_eff; ++r) {
+        float bv = -1e30f;
+        int bslot = -1;
+        for (int c = tid; c < 1024; c += 256) {
+            float v = cand_v[c];
+            if (v > bv) {
+                bv = v;
+                bslot = c;
+            }
+        }
+        for (int off = 16; off > 0; off >>= 1) {
+            float ov = __shfl_xor(bv, off, 32);
+            int os = __shfl_xor(bslot, off, 32);
+            if (ov > bv) {
+                bv = ov;
+                bslot = os;
+            }
+        }
+        if (lane == 0) {
+            red_v[wid] = bv;
+            red_i[wid] = bslot;
+        }
+        __syncthreads();
+        if (tid == 0) {
+            float fv = red_v[0];
+            int fs = red_i[0];
+            for (int w = 1; w < 8; ++w) {
+                if (red_v[w] > fv) {
+                    fv = red_v[w];
+                    fs = red_i[w];
+                }
+            }
+            top_v[r] = fv;
+            top_i[r] = (fs >= 0) ? cand_i[fs] : 0;
+            if (fs >= 0) cand_v[fs] = -1e30f;
+        }
+        __syncthreads();
+    }
+
+    if (tid == 0) {
+        float inv_t = 1.0f / temp;
+        float vmax = top_v[0];
+        float probs[64];
+        float sum_p = 0.0f;
+        for (int r = 0; r < k_eff; ++r) {
+            float p = expf((top_v[r] - vmax) * inv_t);
+            probs[r] = p;
+            sum_p += p;
+        }
+        float inv_sum = (sum_p > 0.0f) ? (1.0f / sum_p) : 1.0f;
+        for (int r = 0; r < k_eff; ++r) probs[r] *= inv_sum;
+        if (min_p > 0.0f) {
+            float cut = min_p * probs[0];
+            for (int r = 1; r < k_eff; ++r) {
+                if (probs[r] < cut) probs[r] = 0.0f;
+            }
+        }
+        int keep = k_eff;
+        if (top_p > 0.0f && top_p < 1.0f) {
+            float cdf = 0.0f;
+            for (int r = 0; r < k_eff; ++r) {
+                cdf += probs[r];
+                if (cdf >= top_p) {
+                    keep = r + 1;
+                    break;
+                }
+            }
+        }
+        float tot = 0.0f;
+        for (int r = 0; r < keep; ++r) tot += probs[r];
+        uint64_t z = seed + (uint64_t)(row + 1) * 0x9e3779b97f4a7c15ULL;
+        z = (z ^ (z >> 30)) * 0xbf58476d1ce4e5b9ULL;
+        z = (z ^ (z >> 27)) * 0x94d049bb133111ebULL;
+        z = z ^ (z >> 31);
+        float u = (float)(z >> 40) * (1.0f / 16777216.0f) * tot;
+        float acc = 0.0f;
+        int chosen = top_i[0];
+        for (int r = 0; r < keep; ++r) {
+            acc += probs[r];
+            if (acc >= u) {
+                chosen = top_i[r];
+                break;
+            }
+        }
+        d_out_tok[row] = chosen;
+    }
+}
+
 extern "C" {
 
 int rad_llm_hc_init(hipStream_t s, const float* x_in, float* streams, int n_embd, int hc_mult, int b) {
@@ -558,6 +777,23 @@ int rad_flux_adaln_mod_q8(hipStream_t s, const float* x, const float* mod_vec, f
     int do_q8 = (write_q8 != 0 && q8_out != nullptr && (dim & 31) == 0 && dim <= 8192) ? 1 : 0;
     rad_flux_adaln_mod_q8_k<<<dim3(seq_len), dim3(256), 0, s>>>(
         x, mod_vec, y, reinterpret_cast<q8_1_blk_qm*>(q8_out), dim, seq_len, eps, mode, do_q8);
+    return 0;
+}
+
+int rad_llm_mtp_pre_fc(hipStream_t s, const float* emb, const float* hid, const float* w_emb, const float* w_hid, float* out_concat, int n_embd, int b, float eps, float offset) {
+    rad_llm_mtp_pre_fc_k<<<dim3(2, b), dim3(256), 0, s>>>(
+        emb, hid, w_emb, w_hid, out_concat, n_embd, b, eps, offset);
+    return 0;
+}
+
+int rad_llm_situ_mul(hipStream_t s, const float* gate, const float* up, float* out, int n, float beta) {
+    rad_llm_situ_mul_k<<<dim3((n + 255) / 256), dim3(256), 0, s>>>(gate, up, out, n, beta);
+    return 0;
+}
+
+int rad_llm_sample_topk_topp(hipStream_t s, const float* logits, int* d_out_tok, int vocab, int b, float temp, int top_k, float top_p, float min_p, uint64_t seed) {
+    rad_llm_sample_topk_topp_k<<<dim3(b), dim3(256), 0, s>>>(
+        logits, d_out_tok, vocab, b, temp, top_k, top_p, min_p, seed);
     return 0;
 }
 

@@ -42,6 +42,28 @@ struct FluxAdalnQ8ParamsHost {
     int write_q8;
 };
 
+struct MtpPreFcParamsHost {
+    int n_embd;
+    int b_cnt;
+    float eps;
+    float offset;
+};
+
+struct SituMulParamsHost {
+    int n;
+    float beta;
+};
+
+struct SampleTopkParamsHost {
+    int vocab;
+    int b_cnt;
+    float temp;
+    int top_k;
+    float top_p;
+    float min_p;
+    uint64_t seed;
+};
+
 static inline uint32_t qm_cdiv(int a, int b) {
     return (uint32_t)((a + b - 1) / b);
 }
@@ -115,6 +137,27 @@ int rad_flux_adaln_mod_q8(hipStream_t s, const float* x, const float* mod_vec, f
     const void* bufs[4] = {x, mod_vec, y, q8_out ? q8_out : (void*)y};
     FluxAdalnQ8ParamsHost p{dim, seq_len, eps, mode, 0};
     rad_mtl_dispatch(s, "mtl_flux_adaln_mod_q8", (uint32_t)seq_len, 1, 1, 256, 1, 1, bufs, 4, &p, sizeof(p));
+    return 0;
+}
+
+int rad_llm_mtp_pre_fc(hipStream_t s, const float* emb, const float* hid, const float* w_emb, const float* w_hid, float* out_concat, int n_embd, int b, float eps, float offset) {
+    const void* bufs[5] = {emb, hid, w_emb, w_hid, out_concat};
+    MtpPreFcParamsHost p{n_embd, b, eps, offset};
+    rad_mtl_dispatch(s, "mtl_llm_mtp_pre_fc", 2, (uint32_t)b, 1, 256, 1, 1, bufs, 5, &p, sizeof(p));
+    return 0;
+}
+
+int rad_llm_situ_mul(hipStream_t s, const float* gate, const float* up, float* out, int n, float beta) {
+    const void* bufs[3] = {gate, up, out};
+    SituMulParamsHost p{n, beta};
+    rad_mtl_dispatch(s, "mtl_llm_situ_mul", qm_cdiv(n, 256), 1, 1, 256, 1, 1, bufs, 3, &p, sizeof(p));
+    return 0;
+}
+
+int rad_llm_sample_topk_topp(hipStream_t s, const float* logits, int* d_out_tok, int vocab, int b, float temp, int top_k, float top_p, float min_p, uint64_t seed) {
+    const void* bufs[2] = {logits, d_out_tok};
+    SampleTopkParamsHost p{vocab, b, temp, top_k, top_p, min_p, seed};
+    rad_mtl_dispatch(s, "mtl_llm_sample_topk_topp", (uint32_t)b, 1, 1, 256, 1, 1, bufs, 2, &p, sizeof(p));
     return 0;
 }
 
