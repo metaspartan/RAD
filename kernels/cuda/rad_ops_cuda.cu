@@ -719,7 +719,7 @@ extern "C" __global__ void cu_vit_merge_2x2_k(const float* __restrict__ x, float
 
 static std::unordered_map<const void*, half*> g_cu_q4_f16_cache;
 static size_t g_cu_q4_f16_bytes = 0;
-static constexpr size_t kMaxQ4F16Cache = 8ULL * 1024ULL * 1024ULL * 1024ULL;
+static constexpr size_t kMaxQ4F16Cache = 16ULL * 1024ULL * 1024ULL * 1024ULL;
 static half* g_cu_tmp_w = nullptr;
 static size_t g_cu_tmp_w_cap = 0;
 static half* g_cu_tmp_x = nullptr;
@@ -731,7 +731,7 @@ struct CuW8Entry {
 };
 static std::unordered_map<const void*, CuW8Entry> g_cu_q4_i8_cache;
 static size_t g_cu_q4_i8_bytes = 0;
-static constexpr size_t kMaxQ4I8Cache = 10ULL * 1024ULL * 1024ULL * 1024ULL;
+static constexpr size_t kMaxQ4I8Cache = 16ULL * 1024ULL * 1024ULL * 1024ULL;
 static int8_t* g_cu_tmp_xi8 = nullptr;
 static size_t g_cu_tmp_xi8_cap = 0;
 static float* g_cu_tmp_sx = nullptr;
@@ -913,7 +913,7 @@ static bool get_q8_as_i8(cudaStream_t s, const uint8_t* w, int n, int k, CuW8Ent
     size_t s_bytes = (size_t)n * sizeof(float);
     if (g_cu_q4_i8_bytes + w_bytes + s_bytes > kMaxQ4I8Cache) return false;
     size_t free_b = 0, tot_b = 0;
-    if (cudaMemGetInfo(&free_b, &tot_b) == cudaSuccess && free_b < w_bytes + s_bytes + (5632ULL << 20)) return false;
+    if (cudaMemGetInfo(&free_b, &tot_b) == cudaSuccess && free_b < w_bytes + s_bytes + (4096ULL << 20)) return false;
     int8_t* wi8 = nullptr;
     float* sw = nullptr;
     if (cudaMalloc(&wi8, w_bytes) != cudaSuccess) return false;
@@ -938,7 +938,7 @@ static bool get_q4_as_i8(cudaStream_t s, const uint8_t* w, int n, int k, CuW8Ent
     size_t s_bytes = (size_t)n * sizeof(float);
     if (g_cu_q4_i8_bytes + w_bytes + s_bytes > kMaxQ4I8Cache) return false;
     size_t free_b = 0, tot_b = 0;
-    if (cudaMemGetInfo(&free_b, &tot_b) == cudaSuccess && free_b < w_bytes + s_bytes + (5632ULL << 20)) return false;
+    if (cudaMemGetInfo(&free_b, &tot_b) == cudaSuccess && free_b < w_bytes + s_bytes + (4096ULL << 20)) return false;
     int8_t* wi8 = nullptr;
     float* sw = nullptr;
     if (cudaMalloc(&wi8, w_bytes) != cudaSuccess) return false;

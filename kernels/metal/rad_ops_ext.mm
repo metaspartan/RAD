@@ -1229,7 +1229,7 @@ int rad_flux_bidir_attn(hipStream_t s, const float* q, const float* k, const flo
 
 int rad_flux_cross_attn(hipStream_t s, const float* q, const float* k, const float* v, float* out, int q_len, int kv_len, int n_head, int dh, int is_causal) {
     g_flux_sage2_qk_tag = nullptr;
-    if (!rad_mtl_has_nax() && dh == 128 && q_len >= 64 && kv_len >= 64) {
+    if (dh == 128 && q_len >= 64 && kv_len >= 64) {
         int q_pad = (q_len + 31) & ~31;
         int kv_pad = (kv_len + 31) & ~31;
         size_t q_bytes = (((size_t)n_head * (size_t)q_pad * 128u * 2u) + 255u) & ~255u;

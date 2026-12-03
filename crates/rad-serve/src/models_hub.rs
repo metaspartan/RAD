@@ -1,0 +1,578 @@
+use anyhow::{bail, Context, Result};
+use std::path::{Path, PathBuf};
+use std::process::Command;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ModelModality {
+    Llm,
+    Image,
+    Video,
+}
+
+impl ModelModality {
+    pub(crate) fn as_str(&self) -> &'static str {
+        match self {
+            ModelModality::Llm => "llm",
+            ModelModality::Image => "image",
+            ModelModality::Video => "video",
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct ModelAliasEntry {
+    pub(crate) name: &'static str,
+    pub(crate) aliases: &'static [&'static str],
+    pub(crate) modality: ModelModality,
+    pub(crate) repo: &'static str,
+    pub(crate) files: &'static [&'static str],
+    pub(crate) primary_file: Option<&'static str>,
+    pub(crate) companion_repo: Option<&'static str>,
+    pub(crate) companion_dir: Option<&'static str>,
+    pub(crate) prefer_q8: bool,
+    pub(crate) description: &'static str,
+}
+
+pub(crate) const MODEL_REGISTRY: &[ModelAliasEntry] = &[
+    ModelAliasEntry {
+        name: "z-image-turbo",
+        aliases: &["zimage", "z-image", "zimage-turbo", "z-image-turbo:q8"],
+        modality: ModelModality::Image,
+        repo: "Tongyi-MAI/Z-Image-Turbo",
+        files: &[],
+        primary_file: None,
+        companion_repo: None,
+        companion_dir: None,
+        prefer_q8: true,
+        description: "Z-Image-Turbo 6B S3-DiT (8-step, 31.88 dB PSNR vs Diffusers BF16)",
+    },
+    ModelAliasEntry {
+        name: "z-image-turbo-gguf",
+        aliases: &["zimage-gguf", "z-image-turbo:q4"],
+        modality: ModelModality::Image,
+        repo: "unsloth/Z-Image-Turbo-GGUF",
+        files: &["z-image-turbo-Q4_K_M.gguf"],
+        primary_file: Some("z-image-turbo-Q4_K_M.gguf"),
+        companion_repo: None,
+        companion_dir: None,
+        prefer_q8: false,
+        description: "Z-Image-Turbo compact Q4_K_M GGUF DiT (pair with --vae & --text-encoder)",
+    },
+    ModelAliasEntry {
+        name: "qwen-image-2.1-turbo",
+        aliases: &["qwen21-turbo", "qwen-2.1-turbo", "qwen-image-2.1-turbo:q8"],
+        modality: ModelModality::Image,
+        repo: "Qwen/Qwen-Image-2.1-Turbo",
+        files: &[],
+        primary_file: None,
+        companion_repo: None,
+        companion_dir: None,
+        prefer_q8: true,
+        description: "Qwen-Image-2.1-Turbo 7B DiT (8-step, 64-ch RGBA VAE, Prefix KV Cache)",
+    },
+    ModelAliasEntry {
+        name: "qwen-image-2.1",
+        aliases: &["qwen21", "qwen-2.1"],
+        modality: ModelModality::Image,
+        repo: "Qwen/Qwen-Image-2.1",
+        files: &[],
+        primary_file: None,
+        companion_repo: None,
+        companion_dir: None,
+        prefer_q8: true,
+        description: "Qwen-Image-2.1 Base 7B DiT (64-ch RGBA VAE, Qwen3-VL-8B TE)",
+    },
+    ModelAliasEntry {
+        name: "flux3-klein",
+        aliases: &["flux-3-klein", "flux-3-image-klein", "flux3"],
+        modality: ModelModality::Image,
+        repo: "black-forest-labs/flux-3-image-klein",
+        files: &[],
+        primary_file: None,
+        companion_repo: None,
+        companion_dir: None,
+        prefer_q8: false,
+        description: "FLUX.3 Image Klein 5.6B (text-to-image + multi-image edit up to 4K)",
+    },
+    ModelAliasEntry {
+        name: "flux3-klein-base",
+        aliases: &["flux-3-klein-base", "flux-3-image-klein-base"],
+        modality: ModelModality::Image,
+        repo: "black-forest-labs/flux-3-image-klein-base",
+        files: &[],
+        primary_file: None,
+        companion_repo: None,
+        companion_dir: None,
+        prefer_q8: false,
+        description: "FLUX.3 Image Klein 5.6B Base (undistilled CFG checkpoint)",
+    },
+    ModelAliasEntry {
+        name: "flux2-klein",
+        aliases: &["flux-2-klein", "flux2-klein-4b", "flux-2-klein-4b"],
+        modality: ModelModality::Image,
+        repo: "black-forest-labs/FLUX.2-klein-4B",
+        files: &[],
+        primary_file: None,
+        companion_repo: None,
+        companion_dir: None,
+        prefer_q8: false,
+        description: "FLUX.2 Klein 4B distilled image generator & editor",
+    },
+    ModelAliasEntry {
+        name: "flux2-klein-9b",
+        aliases: &["flux-2-klein-9b"],
+        modality: ModelModality::Image,
+        repo: "black-forest-labs/FLUX.2-klein-9B",
+        files: &[],
+        primary_file: None,
+        companion_repo: None,
+        companion_dir: None,
+        prefer_q8: false,
+        description: "FLUX.2 Klein 9B distilled image generator & editor",
+    },
+    ModelAliasEntry {
+        name: "flux2-dev",
+        aliases: &["flux-2-dev", "flux2"],
+        modality: ModelModality::Image,
+        repo: "black-forest-labs/FLUX.2-dev",
+        files: &[],
+        primary_file: None,
+        companion_repo: None,
+        companion_dir: None,
+        prefer_q8: false,
+        description: "FLUX.2 Dev 32B (Mistral-Small-3.2 TE, auto TE offload on 32 GB GPUs)",
+    },
+    ModelAliasEntry {
+        name: "inkling-2-mini",
+        aliases: &["inkling2", "inkling", "inkling-2-mini:q4"],
+        modality: ModelModality::Llm,
+        repo: "unsloth/Inkling-2-Mini-GGUF",
+        files: &["Inkling-2-Mini-UD-Q4_K_XL-v2.gguf", "mmproj-F16.gguf"],
+        primary_file: Some("Inkling-2-Mini-UD-Q4_K_XL-v2.gguf"),
+        companion_repo: Some("incoai/Inkling-2-Mini-DFlash2"),
+        companion_dir: Some("dflash2"),
+        prefer_q8: false,
+        description: "Inkling-2-Mini 26B MoE + Vision mmproj + DFlash 2 drafter",
+    },
+    ModelAliasEntry {
+        name: "lfm3-1.7b",
+        aliases: &["lfm3", "liquid-lfm3"],
+        modality: ModelModality::Llm,
+        repo: "LiquidAI/LFM3-1.7B-GGUF",
+        files: &["LFM3-1.7B-QAD-Q4_0.gguf", "tokenizer.json"],
+        primary_file: Some("LFM3-1.7B-QAD-Q4_0.gguf"),
+        companion_repo: None,
+        companion_dir: None,
+        prefer_q8: false,
+        description: "LiquidAI LFM3-1.7B Tri-Hybrid (ShortConv + SWA + Partial-RoPE GQA)",
+    },
+    ModelAliasEntry {
+        name: "bonsai-1.7b",
+        aliases: &["ternary-bonsai-1.7b", "bonsai1.7b"],
+        modality: ModelModality::Llm,
+        repo: "prism-ml/Ternary-Bonsai-1.7B-gguf",
+        files: &["Ternary-Bonsai-1.7B-PQ2_0.gguf"],
+        primary_file: Some("Ternary-Bonsai-1.7B-PQ2_0.gguf"),
+        companion_repo: None,
+        companion_dir: None,
+        prefer_q8: false,
+        description: "PrismML Ternary-Bonsai-1.7B native 2-bit PQ2_0 (442 MB)",
+    },
+    ModelAliasEntry {
+        name: "bonsai-2.5-27b",
+        aliases: &["ternary-bonsai-2.5-27b", "bonsai27b"],
+        modality: ModelModality::Llm,
+        repo: "prism-ml/Ternary-Bonsai-2.5-27B-GGUF",
+        files: &["Ternary-Bonsai-2.5-27B-PQ2_0.gguf"],
+        primary_file: Some("Ternary-Bonsai-2.5-27B-PQ2_0.gguf"),
+        companion_repo: None,
+        companion_dir: None,
+        prefer_q8: false,
+        description: "PrismML Ternary-Bonsai-2.5-27B Hybrid GDN + Hadamard PQ2_0",
+    },
+    ModelAliasEntry {
+        name: "minimax-h3-turbo",
+        aliases: &["h3-turbo", "minimax-h3"],
+        modality: ModelModality::Video,
+        repo: "udero/minimax-h3-turbo-gguf",
+        files: &[],
+        primary_file: None,
+        companion_repo: None,
+        companion_dir: None,
+        prefer_q8: false,
+        description: "MiniMax H3 Turbo 3D DiT + 36-Layer 3D VAE video generator",
+    },
+];
+
+pub(crate) struct ResolvedModel {
+    pub(crate) path: String,
+    pub(crate) modality: ModelModality,
+    pub(crate) dflash2: Option<String>,
+    pub(crate) prefer_q8: bool,
+}
+
+pub(crate) fn models_cache_root() -> PathBuf {
+    if let Ok(dir) = std::env::var("RAD_MODELS_DIR") {
+        let trimmed = dir.trim();
+        if !trimmed.is_empty() {
+            return PathBuf::from(trimmed);
+        }
+    }
+    if let Ok(home) = std::env::var("HOME") {
+        if !home.is_empty() {
+            return PathBuf::from(home).join(".cache").join("rad").join("models");
+        }
+    }
+    if let Ok(profile) = std::env::var("USERPROFILE") {
+        if !profile.is_empty() {
+            return PathBuf::from(profile).join(".cache").join("rad").join("models");
+        }
+    }
+    PathBuf::from("./models")
+}
+
+pub(crate) fn lookup_alias(spec: &str) -> Option<&'static ModelAliasEntry> {
+    let key = spec.trim().to_ascii_lowercase();
+    for entry in MODEL_REGISTRY {
+        if entry.name == key || entry.aliases.iter().any(|&a| a == key) {
+            return Some(entry);
+        }
+    }
+    None
+}
+
+pub(crate) fn looks_like_model_spec(spec: &str) -> bool {
+    let s = spec.trim();
+    if s.is_empty() || s.starts_with('-') {
+        return false;
+    }
+    if lookup_alias(s).is_some() {
+        return true;
+    }
+    if s.starts_with("hf://") {
+        return true;
+    }
+    if Path::new(s).exists() {
+        return true;
+    }
+    let clean = s.split(':').next().unwrap_or(s);
+    let parts: Vec<&str> = clean.split('/').collect();
+    parts.len() == 2
+        && !parts[0].is_empty()
+        && !parts[1].is_empty()
+        && !clean.contains(' ')
+        && !clean.starts_with('.')
+        && !clean.contains('\\')
+}
+
+fn dir_has_weights(dir: &Path) -> bool {
+    if !dir.is_dir() {
+        return false;
+    }
+    if dir.join("model_index.json").exists() || dir.join("config.json").exists() {
+        return true;
+    }
+    if let Ok(rd) = std::fs::read_dir(dir) {
+        for ent in rd.flatten() {
+            let p = ent.path();
+            if let Some(ext) = p.extension().and_then(|e| e.to_str()) {
+                if matches!(ext, "gguf" | "safetensors") {
+                    return true;
+                }
+            }
+        }
+    }
+    false
+}
+
+fn find_existing_local_alias(entry: &ModelAliasEntry) -> Option<PathBuf> {
+    let mut dirs = vec![
+        models_cache_root().join(entry.name),
+        PathBuf::from("./models").join(entry.name),
+    ];
+    if let Ok(home) = std::env::var("HOME") {
+        if !home.is_empty() {
+            dirs.push(PathBuf::from(&home).join("models").join(entry.name));
+        }
+    }
+    if let Ok(profile) = std::env::var("USERPROFILE") {
+        if !profile.is_empty() {
+            dirs.push(PathBuf::from(&profile).join("models").join(entry.name));
+        }
+    }
+    for d in dirs {
+        if let Some(pf) = entry.primary_file {
+            let fp = d.join(pf);
+            if fp.is_file() {
+                return Some(fp);
+            }
+        } else if dir_has_weights(&d) {
+            return Some(d);
+        }
+    }
+    None
+}
+
+fn find_hf_cli() -> Option<String> {
+    for cand in ["hf", "huggingface-cli"] {
+        if Command::new(cand).arg("--help").output().map(|o| o.status.success()).unwrap_or(false) {
+            return Some(cand.to_string());
+        }
+    }
+    if let Ok(home) = std::env::var("HOME") {
+        for rel in [".local/bin/hf", ".local/bin/huggingface-cli"] {
+            let p = PathBuf::from(&home).join(rel);
+            if p.is_file() {
+                return Some(p.to_string_lossy().into_owned());
+            }
+        }
+    }
+    None
+}
+
+fn curl_download_file(url: &str, dst: &Path) -> Result<()> {
+    if let Some(parent) = dst.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    let mut cmd = Command::new("curl");
+    cmd.arg("-fL").arg("--retry").arg("3").arg("-C").arg("-");
+    if let Ok(tok) = std::env::var("HF_TOKEN").or_else(|_| std::env::var("HUGGING_FACE_HUB_TOKEN")) {
+        if !tok.trim().is_empty() {
+            cmd.arg("-H").arg(format!("Authorization: Bearer {}", tok.trim()));
+        }
+    }
+    cmd.arg("-o").arg(dst).arg(url);
+    let st = cmd.status().with_context(|| format!("failed to run curl for {url}"))?;
+    if !st.success() {
+        bail!("curl download failed ({st}) for {url}");
+    }
+    Ok(())
+}
+
+fn download_hf_repo_curl(repo: &str, files: &[&str], dst_dir: &Path) -> Result<()> {
+    std::fs::create_dir_all(dst_dir)?;
+    let target_files: Vec<String> = if !files.is_empty() {
+        files.iter().map(|s| s.to_string()).collect()
+    } else {
+        let api_url = format!("https://huggingface.co/api/models/{repo}");
+        let mut cmd = Command::new("curl");
+        cmd.arg("-fsSL");
+        if let Ok(tok) = std::env::var("HF_TOKEN").or_else(|_| std::env::var("HUGGING_FACE_HUB_TOKEN")) {
+            if !tok.trim().is_empty() {
+                cmd.arg("-H").arg(format!("Authorization: Bearer {}", tok.trim()));
+            }
+        }
+        cmd.arg(&api_url);
+        let out = cmd.output().with_context(|| format!("failed to query HuggingFace API for {repo}"))?;
+        if !out.status.success() {
+            bail!("HuggingFace API request failed for {repo} (check repo name or set HF_TOKEN)");
+        }
+        let v: serde_json::Value = serde_json::from_slice(&out.stdout)?;
+        let siblings = v
+            .get("siblings")
+            .and_then(|s| s.as_array())
+            .ok_or_else(|| anyhow::anyhow!("unexpected HuggingFace API response for {repo}"))?;
+        let mut list = Vec::new();
+        for s in siblings {
+            if let Some(rf) = s.get("rfilename").and_then(|x| x.as_str()) {
+                if rf.starts_with('.') || rf.ends_with(".md") || rf.ends_with(".png") || rf.ends_with(".jpg") || rf.ends_with(".webp") {
+                    continue;
+                }
+                list.push(rf.to_string());
+            }
+        }
+        list
+    };
+    if target_files.is_empty() {
+        bail!("no downloadable files found in {repo}");
+    }
+    for (idx, rf) in target_files.iter().enumerate() {
+        let dst = dst_dir.join(rf);
+        if dst.is_file() && std::fs::metadata(&dst).map(|m| m.len() > 0).unwrap_or(false) {
+            continue;
+        }
+        eprintln!("[rad hub] ({}/{}) downloading {repo}/{rf}", idx + 1, target_files.len());
+        let url = format!("https://huggingface.co/{repo}/resolve/main/{rf}");
+        curl_download_file(&url, &dst)?;
+    }
+    Ok(())
+}
+
+fn download_hf_repo(repo: &str, files: &[&str], dst_dir: &Path) -> Result<()> {
+    std::fs::create_dir_all(dst_dir)?;
+    eprintln!("[rad hub] fetching https://huggingface.co/{repo} -> {}", dst_dir.display());
+    if let Some(cli) = find_hf_cli() {
+        let mut cmd = Command::new(&cli);
+        cmd.arg("download").arg(repo);
+        for f in files {
+            cmd.arg(f);
+        }
+        cmd.arg("--local-dir").arg(dst_dir);
+        let st = cmd.status();
+        if let Ok(s) = st {
+            if s.success() {
+                return Ok(());
+            }
+        }
+    }
+    download_hf_repo_curl(repo, files, dst_dir)
+}
+
+fn detect_dir_modality(dir: &Path, fallback: ModelModality) -> ModelModality {
+    if let Ok(txt) = std::fs::read_to_string(dir.join("model_index.json")) {
+        let low = txt.to_ascii_lowercase();
+        if low.contains("video") || low.contains("minimaxh3") || low.contains("wan") {
+            return ModelModality::Video;
+        }
+        return ModelModality::Image;
+    }
+    if dir.join("transformer").is_dir() && dir.join("vae").is_dir() {
+        return ModelModality::Image;
+    }
+    fallback
+}
+
+pub(crate) fn resolve_or_download(spec: &str, expected: Option<ModelModality>) -> Result<ResolvedModel> {
+    let trimmed = spec.trim();
+    if Path::new(trimmed).exists() {
+        let p = Path::new(trimmed);
+        let modality = if let Some(m) = expected {
+            m
+        } else if p.is_dir() {
+            detect_dir_modality(p, ModelModality::Llm)
+        } else {
+            ModelModality::Llm
+        };
+        return Ok(ResolvedModel {
+            path: trimmed.to_string(),
+            modality,
+            dflash2: None,
+            prefer_q8: false,
+        });
+    }
+
+    if let Some(entry) = lookup_alias(trimmed) {
+        if let Some(existing) = find_existing_local_alias(entry) {
+            let dflash2 = entry.companion_dir.and_then(|cd| {
+                let base = if existing.is_dir() { existing.clone() } else { existing.parent()?.to_path_buf() };
+                let p = base.join(cd).join("model.safetensors");
+                if p.exists() { Some(p.to_string_lossy().into_owned()) } else { None }
+            });
+            return Ok(ResolvedModel {
+                path: existing.to_string_lossy().into_owned(),
+                modality: entry.modality,
+                dflash2,
+                prefer_q8: entry.prefer_q8,
+            });
+        }
+        let dst_dir = models_cache_root().join(entry.name);
+        download_hf_repo(entry.repo, entry.files, &dst_dir)?;
+        let mut dflash2 = None;
+        if let (Some(crepo), Some(cdir)) = (entry.companion_repo, entry.companion_dir) {
+            let cdst = dst_dir.join(cdir);
+            if !cdst.join("model.safetensors").exists() {
+                let _ = download_hf_repo(crepo, &[], &cdst);
+            }
+            if cdst.join("model.safetensors").exists() {
+                dflash2 = Some(cdst.join("model.safetensors").to_string_lossy().into_owned());
+            }
+        }
+        let final_path = if let Some(pf) = entry.primary_file {
+            dst_dir.join(pf)
+        } else {
+            dst_dir
+        };
+        return Ok(ResolvedModel {
+            path: final_path.to_string_lossy().into_owned(),
+            modality: entry.modality,
+            dflash2,
+            prefer_q8: entry.prefer_q8,
+        });
+    }
+
+    let cleaned = trimmed.strip_prefix("hf://").unwrap_or(trimmed);
+    let (repo, file_opt) = if let Some((r, f)) = cleaned.split_once(':') {
+        (r, Some(f))
+    } else {
+        (cleaned, None)
+    };
+    let segs: Vec<&str> = repo.split('/').collect();
+    if segs.len() == 2 && !segs[0].is_empty() && !segs[1].is_empty() {
+        let slug = format!("{}--{}", segs[0], segs[1]);
+        let dst_dir = models_cache_root().join(slug);
+        if let Some(f) = file_opt {
+            let fp = dst_dir.join(f);
+            if !fp.is_file() {
+                download_hf_repo(repo, &[f], &dst_dir)?;
+            }
+            let modality = expected.unwrap_or_else(|| {
+                let low = f.to_ascii_lowercase();
+                if low.contains("flux") || low.contains("z-image") || low.contains("qwen-image") {
+                    ModelModality::Image
+                } else if low.contains("minimax-h3") {
+                    ModelModality::Video
+                } else {
+                    ModelModality::Llm
+                }
+            });
+            return Ok(ResolvedModel {
+                path: fp.to_string_lossy().into_owned(),
+                modality,
+                dflash2: None,
+                prefer_q8: false,
+            });
+        }
+        if !dir_has_weights(&dst_dir) {
+            download_hf_repo(repo, &[], &dst_dir)?;
+        }
+        let modality = expected.unwrap_or_else(|| detect_dir_modality(&dst_dir, ModelModality::Llm));
+        let low = repo.to_ascii_lowercase();
+        let prefer_q8 = low.contains("z-image") || low.contains("qwen-image-2.1");
+        return Ok(ResolvedModel {
+            path: dst_dir.to_string_lossy().into_owned(),
+            modality,
+            dflash2: None,
+            prefer_q8,
+        });
+    }
+
+    bail!("model path or alias not found: {trimmed} (run `rad list` to see built-in aliases or pass `org/repo`)")
+}
+
+pub(crate) fn run_pull_cmd(args: &[String]) -> Result<()> {
+    let spec = args
+        .first()
+        .ok_or_else(|| anyhow::anyhow!("usage: rad pull <alias | org/repo[:file]>"))?;
+    let res = resolve_or_download(spec, None)?;
+    println!("Ready [{}]: {}", res.modality.as_str(), res.path);
+    if let Some(ref d) = res.dflash2 {
+        println!("Companion DFlash2: {d}");
+    }
+    Ok(())
+}
+
+pub(crate) fn run_list_cmd() -> Result<()> {
+    let root = models_cache_root();
+    println!("RAD Model Aliases (cache: {})", root.display());
+    println!();
+    println!("{:<22} {:<7} {:<10} {:<40} {}", "ALIAS", "TYPE", "STATUS", "HUGGINGFACE REPO", "DESCRIPTION");
+    for entry in MODEL_REGISTRY {
+        let status = if find_existing_local_alias(entry).is_some() { "cached" } else { "remote" };
+        println!(
+            "{:<22} {:<7} {:<10} {:<40} {}",
+            entry.name,
+            entry.modality.as_str(),
+            status,
+            entry.repo,
+            entry.description
+        );
+    }
+    println!();
+    println!("Examples:");
+    println!("  rad serve z-image-turbo");
+    println!("  rad serve qwen-image-2.1-turbo");
+    println!("  rad serve inkling-2-mini");
+    println!("  rad pull Tongyi-MAI/Z-Image-Turbo");
+    println!("  rad imagine --image-model z-image-turbo \"A neon sign reading RAD\" -o out.png");
+    Ok(())
+}

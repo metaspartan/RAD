@@ -4,6 +4,7 @@ mod grammar;
 mod handlers;
 mod image_api;
 mod metrics;
+mod models_hub;
 mod prompt;
 mod scheduler;
 mod std_worker;
@@ -81,10 +82,12 @@ pub(crate) fn print_usage() {
     println!("RAD - High-performance Rust + Metal/ROCm/CUDA LLM & Image Generation engine");
     println!();
     println!("USAGE:");
-    println!("  rad serve [OPTIONS]            Start OpenAI / fal.ai / ComfyUI HTTP server");
-    println!("  rad run <PROMPT> [OPTIONS]     Run one-shot local LLM generation");
-    println!("  rad imagine <PROMPT> [OPTIONS] Generate an image with FLUX.3 Klein");
-    println!("  rad video <PROMPT> [OPTIONS]   Generate a video with MiniMax H3 / H3 Turbo");
+    println!("  rad serve [ALIAS|REPO] [OPTS]  Start OpenAI / fal.ai / ComfyUI HTTP server (e.g. `rad serve z-image-turbo`)");
+    println!("  rad pull <ALIAS|ORG/REPO>      Download and cache a model from HuggingFace");
+    println!("  rad list                       List built-in Ollama-style model aliases and local cache status");
+    println!("  rad run [ALIAS] <PROMPT>       Run one-shot local LLM generation");
+    println!("  rad imagine [ALIAS] <PROMPT>   Generate an image (FLUX.3 Klein, FLUX.2, Z-Image-Turbo, Qwen-Image-2.1)");
+    println!("  rad video [ALIAS] <PROMPT>     Generate a video with MiniMax H3 / H3 Turbo");
     println!("  rad cluster [serve|run|bench]  Optional HAT-TP/HAT-PP multi-device auto-discovery, live generation & benchmark");
     println!("  rad bench [OPTIONS]            Run built-in decode, prefill, and multi-user benchmarks");
     println!("  rad distill [OPTIONS]          Distill teacher traces (DeepSeek-1017, Opus, Fable, etc.) to JSONL");
@@ -117,6 +120,7 @@ pub(crate) fn print_usage() {
     println!("      --guidance <F>             Guidance scale (CFG for base checkpoints)");
     println!("      --seed <U64>               Deterministic RNG seed");
     println!("      --q8                       Use Q8_0 instead of Q4_0 for generic LLM / DiT linear layers");
+    println!("      --q4                       Force Q4_0 for generic LLM / DiT linear layers");
     println!("  -i, --image <PATH>             Image file for multimodal `rad run` or `rad imagine` reference edit");
     println!("  -p, --port <PORT>              Server port [default: 6733] (env: RAD_PORT)");
     println!("      --ctx <TOKENS>             Context length per sequence [default: 8192] (env: RAD_CTX)");
@@ -194,6 +198,8 @@ pub(crate) fn parse_cli() -> anyhow::Result<CliOpts> {
     let mut guidance: Option<f32> = None;
     let mut seed: Option<u64> = None;
     let mut prefer_q4 = true;
+    let mut quant_explicit = false;
+    let mut positional_model: Option<String> = None;
     let mut api_key = std::env::var("RAD_API_KEY").unwrap_or_default();
     let mut metrics_auth = std::env::var("RAD_METRICS_AUTH").map(|v| v == "1").unwrap_or(false);
     let mut prefill_chunk_size: usize = std::env::var("RAD_PREFILL_CHUNK_SIZE")
@@ -322,6 +328,11 @@ pub(crate) fn parse_cli() -> anyhow::Result<CliOpts> {
             }
             "--q8" => {
                 prefer_q4 = false;
+                quant_explicit = true;
+            }
+            "--q4" => {
+                prefer_q4 = true;
+                quant_explicit = true;
             }
             "-i" | "--image" | "--ref-image" => {
                 idx += 1;
@@ -375,6 +386,12 @@ pub(crate) fn parse_cli() -> anyhow::Result<CliOpts> {
             "--thinking" => {
                 thinking = true;
             }
+            other if !other.starts_with('-') && cmd == "serve" && positional_model.is_none() => {
+                positional_model = Some(other.to_string());
+            }
+            other if !other.starts_with('-') && (cmd == "run" || cmd == "imagine" || cmd == "video") && positional_model.is_none() && prompt.is_none() && models_hub::looks_like_model_spec(other) && args.get(idx + 1).map(|s| !s.starts_with('-')).unwrap_or(false) => {
+                positional_model = Some(other.to_string());
+            }
             other if !other.starts_with('-') && (cmd == "run" || cmd == "imagine" || cmd == "video" || cmd == "cluster") && prompt.is_none() => {
                 prompt = Some(other.to_string());
             }
@@ -386,6 +403,62 @@ pub(crate) fn parse_cli() -> anyhow::Result<CliOpts> {
             }
         }
         idx += 1;
+    }
+
+    if let Some(ref pspec) = positional_model {
+        let expected = match cmd.as_str() {
+            "imagine" => Some(models_hub::ModelModality::Image),
+            "video" => Some(models_hub::ModelModality::Video),
+            "run" => Some(models_hub::ModelModality::Llm),
+            _ => None,
+        };
+        let resolved = models_hub::resolve_or_download(pspec, expected)?;
+        if !quant_explicit && resolved.prefer_q8 {
+            prefer_q4 = false;
+        }
+        if dflash2.is_none() {
+            dflash2 = resolved.dflash2;
+        }
+        match resolved.modality {
+            models_hub::ModelModality::Image => {
+                image_model = Some(resolved.path);
+            }
+            models_hub::ModelModality::Video => {
+                video_model = Some(resolved.path);
+            }
+            models_hub::ModelModality::Llm => {
+                model = resolved.path;
+                model_explicit = true;
+            }
+        }
+    }
+
+    if model_explicit && !Path::new(&model).exists() && models_hub::looks_like_model_spec(&model) {
+        let resolved = models_hub::resolve_or_download(&model, Some(models_hub::ModelModality::Llm))?;
+        if !quant_explicit && resolved.prefer_q8 {
+            prefer_q4 = false;
+        }
+        if dflash2.is_none() {
+            dflash2 = resolved.dflash2;
+        }
+        model = resolved.path;
+    }
+
+    if let Some(ref im) = image_model.clone() {
+        if !Path::new(im).exists() && models_hub::looks_like_model_spec(im) {
+            let resolved = models_hub::resolve_or_download(im, Some(models_hub::ModelModality::Image))?;
+            if !quant_explicit && resolved.prefer_q8 {
+                prefer_q4 = false;
+            }
+            image_model = Some(resolved.path);
+        }
+    }
+
+    if let Some(ref vm) = video_model.clone() {
+        if !Path::new(vm).exists() && models_hub::looks_like_model_spec(vm) {
+            let resolved = models_hub::resolve_or_download(vm, Some(models_hub::ModelModality::Video))?;
+            video_model = Some(resolved.path);
+        }
     }
 
     if tokenizer.is_none() {
@@ -545,6 +618,8 @@ async fn main() -> anyhow::Result<()> {
             "distill" => return train_eval_cmd::run_distill_cmd(&raw_args[1..]),
             "train" => return train_eval_cmd::run_train_cmd(&raw_args[1..]),
             "eval" => return train_eval_cmd::run_eval_cmd(&raw_args[1..]),
+            "pull" => return models_hub::run_pull_cmd(&raw_args[1..]),
+            "list" | "models" => return models_hub::run_list_cmd(),
             _ => {}
         }
     }

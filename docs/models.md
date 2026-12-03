@@ -33,3 +33,62 @@ RAD natively supports dense, MoE, hybrid SSM/DeltaNet/ShortConv, vision-language
 
 - **Safetensors:** `BF16`, `F16`, `F32`, block-scaled `FP8`, `MXFP4`, `NVFP4`, `MLX 2/3/4/5/6/8-bit`
 - **EXL3:** 2/3/4/5/6-bit `mul1` Tensor Core MMA (`sm_121`)
+
+## Ollama-Style Model Aliases & Auto-Download (`rad pull` / `rad serve <alias>`)
+
+RAD includes a built-in model alias registry and HuggingFace downloader (`rad list`, `rad pull`, and direct alias support across `rad serve`, `rad run`, `rad imagine`, and `rad video`). Downloaded weights are cached in `~/.cache/rad/models` (override with `RAD_MODELS_DIR`), and existing local directories or files are reused automatically with zero network calls. Set `HF_TOKEN` for gated repositories.
+
+```bash
+# List all built-in aliases and local cache status
+rad list
+
+# One-command auto-download & serve (Ollama-style)
+rad serve z-image-turbo
+rad serve qwen-image-2.1-turbo
+rad serve flux3-klein
+rad serve inkling-2-mini
+rad serve lfm3-1.7b
+rad serve bonsai-2.5-27b
+
+# Pre-download by alias or any HuggingFace org/repo[:file]
+rad pull z-image-turbo
+rad pull Tongyi-MAI/Z-Image-Turbo
+rad pull unsloth/Z-Image-Turbo-GGUF:z-image-turbo-Q4_K_M.gguf
+
+# Generate directly by alias
+rad imagine z-image-turbo "A neon sign reading Z IMAGE RAD" -o out.png
+rad imagine qwen-image-2.1-turbo "A neon sign reading QWEN 2.1 RAD" -o out.png
+```
+
+## Direct HuggingFace Model Download Links
+
+### Image Generation & Editing Models
+
+| Model | RAD Alias | Direct HuggingFace Link | Recommended Command |
+| --- | --- | --- | --- |
+| **Z-Image-Turbo (6B S3-DiT, 8-step)** | `z-image-turbo` | [Tongyi-MAI/Z-Image-Turbo](https://huggingface.co/Tongyi-MAI/Z-Image-Turbo) | `rad serve z-image-turbo` |
+| **Z-Image-Turbo GGUF (`Q4_K_M` / `Q8_0`)** | `z-image-turbo-gguf` | [unsloth/Z-Image-Turbo-GGUF](https://huggingface.co/unsloth/Z-Image-Turbo-GGUF) | `rad pull z-image-turbo-gguf` |
+| **Qwen-Image-2.1-Turbo (7B, 8-step, RGBA VAE)** | `qwen-image-2.1-turbo` | [Qwen/Qwen-Image-2.1-Turbo](https://huggingface.co/Qwen/Qwen-Image-2.1-Turbo) | `rad serve qwen-image-2.1-turbo` |
+| **Qwen-Image-2.1 Base (7B, RGBA VAE)** | `qwen-image-2.1` | [Qwen/Qwen-Image-2.1](https://huggingface.co/Qwen/Qwen-Image-2.1) | `rad serve qwen-image-2.1` |
+| **FLUX.3 Image Klein (5.6B, 4K + Editing)** | `flux3-klein` | [black-forest-labs/flux-3-image-klein](https://huggingface.co/black-forest-labs/flux-3-image-klein) | `rad serve flux3-klein` |
+| **FLUX.3 Image Klein Base (5.6B)** | `flux3-klein-base` | [black-forest-labs/flux-3-image-klein-base](https://huggingface.co/black-forest-labs/flux-3-image-klein-base) | `rad serve flux3-klein-base` |
+| **FLUX.2 Klein 4B** | `flux2-klein` | [black-forest-labs/FLUX.2-klein-4B](https://huggingface.co/black-forest-labs/FLUX.2-klein-4B) | `rad serve flux2-klein` |
+| **FLUX.2 Klein 9B** | `flux2-klein-9b` | [black-forest-labs/FLUX.2-klein-9B](https://huggingface.co/black-forest-labs/FLUX.2-klein-9B) | `rad serve flux2-klein-9b` |
+| **FLUX.2 Dev (32B)** | `flux2-dev` | [black-forest-labs/FLUX.2-dev](https://huggingface.co/black-forest-labs/FLUX.2-dev) | `rad serve flux2-dev` |
+
+### LLM, VLM & Speculative Drafter Models
+
+| Model | RAD Alias | Direct HuggingFace Link | Recommended Command |
+| --- | --- | --- | --- |
+| **Inkling-2-Mini 26B MoE (`UD-Q4_K_XL-v2` + `mmproj`)** | `inkling-2-mini` | [unsloth/Inkling-2-Mini-GGUF](https://huggingface.co/unsloth/Inkling-2-Mini-GGUF) | `rad serve inkling-2-mini` |
+| **Inkling-2-Mini DFlash 2 Drafter** | *(auto-pulled with `inkling-2-mini`)* | [incoai/Inkling-2-Mini-DFlash2](https://huggingface.co/incoai/Inkling-2-Mini-DFlash2) | `rad pull incoai/Inkling-2-Mini-DFlash2` |
+| **DeepSeek-V4.1-Flash-1017 EXL3 (`2.9 bpw`)** | *(EXL3 `rad-dsv41`)* | [LibertAIDAI/DeepSeek-V4.1-Flash-1017-EXL3-2.9bpw](https://huggingface.co/LibertAIDAI/DeepSeek-V4.1-Flash-1017-EXL3-2.9bpw) | `hf download LibertAIDAI/DeepSeek-V4.1-Flash-1017-EXL3-2.9bpw` |
+| **LiquidAI LFM3-1.7B Tri-Hybrid (`QAD-Q4_0`)** | `lfm3-1.7b` | [LiquidAI/LFM3-1.7B-GGUF](https://huggingface.co/LiquidAI/LFM3-1.7B-GGUF) | `rad serve lfm3-1.7b` |
+| **PrismML Ternary-Bonsai-1.7B (`PQ2_0`, 442 MB)** | `bonsai-1.7b` | [prism-ml/Ternary-Bonsai-1.7B-gguf](https://huggingface.co/prism-ml/Ternary-Bonsai-1.7B-gguf) | `rad serve bonsai-1.7b` |
+| **PrismML Ternary-Bonsai-2.5-27B (`PQ2_0` / `PTQ1_0`)** | `bonsai-2.5-27b` | [prism-ml/Ternary-Bonsai-2.5-27B-GGUF](https://huggingface.co/prism-ml/Ternary-Bonsai-2.5-27B-GGUF) | `rad serve bonsai-2.5-27b` |
+
+### Video Generation Models
+
+| Model | RAD Alias | Direct HuggingFace Link | Recommended Command |
+| --- | --- | --- | --- |
+| **MiniMax H3 Turbo (3D DiT + 3D VAE)** | `minimax-h3-turbo` | [udero/minimax-h3-turbo-gguf](https://huggingface.co/udero/minimax-h3-turbo-gguf) | `rad video minimax-h3-turbo "Drone flight over Alps" -o out.mp4` |

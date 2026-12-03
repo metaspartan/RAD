@@ -1245,7 +1245,7 @@ int rad_flux_cross_attn(void* s_v, const float* q, const float* k, const float* 
         half* qh = reinterpret_cast<half*>(base);
         half* kh = reinterpret_cast<half*>(base + q_bytes);
         half* vh = reinterpret_cast<half*>(base + q_bytes + kv_bytes);
-        float qsc = rsqrtf((float)dh) * LOG2E_CU;
+        float qsc = (1.0f / sqrtf((float)dh)) * LOG2E_CU;
         rad_flux_mat_to_h16_cu_k<<<dim3(q_pad, n_head), dim3(32), 0, s>>>(q, qh, q_len, q_pad, n_head, dh, qsc);
         rad_flux_mat_to_h16_cu_k<<<dim3(kv_pad, n_head), dim3(32), 0, s>>>(k, kh, kv_len, kv_pad, n_head, dh, 1.0f);
         rad_flux_mat_to_h16_cu_k<<<dim3(kv_pad, n_head), dim3(32), 0, s>>>(v, vh, kv_len, kv_pad, n_head, dh, 1.0f);

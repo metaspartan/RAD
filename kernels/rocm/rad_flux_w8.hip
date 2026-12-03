@@ -155,18 +155,32 @@ extern "C" __global__ __launch_bounds__(256) void rocm_gemm_w8a8_g256_wmma128_k(
     int blk_n0 = tn * 128, blk_b0 = tb * 128;
     if (blk_n0 >= n || blk_b0 >= B) return;
 
-    __shared__ int32_t sm_x[2][128][9];
-    __shared__ int32_t sm_w[2][128][9];
+    __shared__ int32_t sm_x[2][128][17];
+    __shared__ int32_t sm_w[2][128][17];
     __shared__ float sm_sx[2][128];
     __shared__ float sm_sw[2][128];
 
-    int lr = tid >> 1, lc4 = (tid & 1) << 2, bg = blk_b0 + lr, ng = blk_n0 + lr;
+    int lr = tid >> 1, lc8 = (tid & 1) << 3, bg = blk_b0 + lr, ng = blk_n0 + lr;
 
     auto load_tile = [&](int buf, int k0) {
-        int4 xv = (bg < B) ? *reinterpret_cast<const int4*>(X_i8 + (size_t)bg * k + k0 + lc4 * 4) : make_int4(0, 0, 0, 0);
-        sm_x[buf][lr][lc4 + 0] = xv.x; sm_x[buf][lr][lc4 + 1] = xv.y; sm_x[buf][lr][lc4 + 2] = xv.z; sm_x[buf][lr][lc4 + 3] = xv.w;
-        int4 wv = (ng < n) ? *reinterpret_cast<const int4*>(W_i8 + (size_t)ng * k + k0 + lc4 * 4) : make_int4(0, 0, 0, 0);
-        sm_w[buf][lr][lc4 + 0] = wv.x; sm_w[buf][lr][lc4 + 1] = wv.y; sm_w[buf][lr][lc4 + 2] = wv.z; sm_w[buf][lr][lc4 + 3] = wv.w;
+        if (bg < B) {
+            const int4* xp = reinterpret_cast<const int4*>(X_i8 + (size_t)bg * k + k0 + lc8 * 4);
+            int4 xv0 = xp[0];
+            int4 xv1 = xp[1];
+            sm_x[buf][lr][lc8 + 0] = xv0.x; sm_x[buf][lr][lc8 + 1] = xv0.y; sm_x[buf][lr][lc8 + 2] = xv0.z; sm_x[buf][lr][lc8 + 3] = xv0.w;
+            sm_x[buf][lr][lc8 + 4] = xv1.x; sm_x[buf][lr][lc8 + 5] = xv1.y; sm_x[buf][lr][lc8 + 6] = xv1.z; sm_x[buf][lr][lc8 + 7] = xv1.w;
+        } else {
+            for (int z = 0; z < 8; ++z) sm_x[buf][lr][lc8 + z] = 0;
+        }
+        if (ng < n) {
+            const int4* wp = reinterpret_cast<const int4*>(W_i8 + (size_t)ng * k + k0 + lc8 * 4);
+            int4 wv0 = wp[0];
+            int4 wv1 = wp[1];
+            sm_w[buf][lr][lc8 + 0] = wv0.x; sm_w[buf][lr][lc8 + 1] = wv0.y; sm_w[buf][lr][lc8 + 2] = wv0.z; sm_w[buf][lr][lc8 + 3] = wv0.w;
+            sm_w[buf][lr][lc8 + 4] = wv1.x; sm_w[buf][lr][lc8 + 5] = wv1.y; sm_w[buf][lr][lc8 + 6] = wv1.z; sm_w[buf][lr][lc8 + 7] = wv1.w;
+        } else {
+            for (int z = 0; z < 8; ++z) sm_w[buf][lr][lc8 + z] = 0;
+        }
     };
 
     float acc0[4][8];
@@ -192,18 +206,18 @@ extern "C" __global__ __launch_bounds__(256) void rocm_gemm_w8a8_g256_wmma128_k(
         int ngbuf = gbuf ^ 1;
         wmma_i8_f c0[4], c1[4];
         for (int j = 0; j < 4; ++j) { c0[j] = {0,0,0,0,0,0,0,0}; c1[j] = {0,0,0,0,0,0,0,0}; }
-        for (int s = 0; s < 8; ++s) {
-            int step = g * 8 + s;
-            int k0 = step * 32;
+        for (int s = 0; s < 4; ++s) {
+            int step = g * 4 + s;
+            int k0 = step * 64;
             int cur = step & 1, nxt = cur ^ 1;
-            if (k0 + 32 < k) load_tile(nxt, k0 + 32);
-            if (s == 0 && g + 1 < n_grp && tid < 128) {
+            if (k0 + 64 < k) load_tile(nxt, k0 + 64);
+            if (s == 1 && g + 1 < n_grp && tid < 128) {
                 int rb = blk_b0 + tid;
                 int rn = blk_n0 + tid;
                 sm_sx[ngbuf][tid] = (rb < B) ? sx[(size_t)rb * n_grp + (g + 1)] : 0.0f;
                 sm_sw[ngbuf][tid] = (rn < n) ? sw[(size_t)rn * n_grp + (g + 1)] : 0.0f;
             }
-            for (int ks = 0; ks < 2; ++ks) {
+            for (int ks = 0; ks < 4; ++ks) {
                 int ko = ks * 4 + half * 2;
                 wmma_i2_f ax0 = {sm_x[cur][xm0][ko], sm_x[cur][xm0][ko + 1]};
                 wmma_i2_f ax1 = {sm_x[cur][xm1][ko], sm_x[cur][xm1][ko + 1]};
@@ -213,7 +227,7 @@ extern "C" __global__ __launch_bounds__(256) void rocm_gemm_w8a8_g256_wmma128_k(
                     c1[j] = rad_wmma_i32_16x16x16_iu8(true, ax1, true, bw, c1[j], false);
                 }
             }
-            if (k0 + 32 < k) __syncthreads();
+            if (k0 + 64 < k) __syncthreads();
         }
         for (int j = 0; j < 4; ++j) {
             float sw_v = sm_sw[gbuf][wn0 + j * 16];
