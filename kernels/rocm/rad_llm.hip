@@ -887,17 +887,19 @@ int rad_llm_gqa_decode(hipStream_t s, const float* q, const uint16_t* kc, const 
         out, seq_len, n_head, n_head_kv, dh, swa_window, softcap);
     return 0;
 }
+extern "C" void rad_rocm_invalidate_xi8(const void* xq);
+extern "C" int rad_llm_gqa_prefill_dh256(hipStream_t s, const float* q, const uint16_t* kc, const uint16_t* vc, const int* d_attn_mask, float* out, int pos0, int b, int n_head, int n_head_kv, int swa_window, float softcap, int use_mask);
+
 int rad_llm_gqa_prefill(hipStream_t s, const float* q, const uint16_t* kc, const uint16_t* vc, const int* d_attn_mask, float* out, int pos0, int b, int n_head, int n_head_kv, int dh, int max_ctx, int swa_window, float softcap, int use_mask) {
     (void)max_ctx;
     if (dh == 128 && b >= 16) {
-        rad_llm_gqa_prefill_wmma_k<<<dim3(n_head, (b + 63) / 64), dim3(128), 0, s>>>(
-            q, reinterpret_cast<const __half*>(kc), reinterpret_cast<const __half*>(vc),
-            d_attn_mask, out, pos0, b, n_head, n_head_kv, dh, swa_window, softcap, use_mask);
+        rad_llm_gqa_prefill_wmma_k<<<dim3(n_head, (b + 63) / 64), dim3(128), 0, s>>>(q, reinterpret_cast<const __half*>(kc), reinterpret_cast<const __half*>(vc), d_attn_mask, out, pos0, b, n_head, n_head_kv, dh, swa_window, softcap, use_mask);
         return 0;
     }
-    rad_llm_gqa_prefill_k<<<dim3(n_head, b), dim3(128), 0, s>>>(
-        q, reinterpret_cast<const __half*>(kc), reinterpret_cast<const __half*>(vc),
-        d_attn_mask, out, pos0, b, n_head, n_head_kv, dh, swa_window, softcap, use_mask);
+    if (dh == 256 && b >= 8) {
+        return rad_llm_gqa_prefill_dh256(s, q, kc, vc, d_attn_mask, out, pos0, b, n_head, n_head_kv, swa_window, softcap, use_mask);
+    }
+    rad_llm_gqa_prefill_k<<<dim3(n_head, b), dim3(128), 0, s>>>(q, reinterpret_cast<const __half*>(kc), reinterpret_cast<const __half*>(vc), d_attn_mask, out, pos0, b, n_head, n_head_kv, dh, swa_window, softcap, use_mask);
     return 0;
 }
 extern "C" __global__ void rad_llm_gemm_q1_0_k(
@@ -989,16 +991,14 @@ extern "C" __global__ void rad_llm_gemm_q2_0_k(
 }
 
 int rad_llm_act_mul_q8(hipStream_t s, const float* gate, const float* up, float* out_f32, void* out_q8, int n, int b, int act_kind, int write_q8) {
+    if (write_q8 != 0 && out_q8 != nullptr) rad_rocm_invalidate_xi8(out_q8);
     if (write_q8 == 0 && (n & 3) == 0) {
         size_t tot4 = ((size_t)b * (size_t)n) >> 2;
-        rad_llm_act_mul_f32_k<<<dim3((unsigned int)((tot4 + 255u) / 256u)), dim3(256), 0, s>>>(
-            reinterpret_cast<const float4*>(gate), reinterpret_cast<const float4*>(up),
-            reinterpret_cast<float4*>(out_f32), tot4, act_kind);
+        rad_llm_act_mul_f32_k<<<dim3((unsigned int)((tot4 + 255u) / 256u)), dim3(256), 0, s>>>(reinterpret_cast<const float4*>(gate), reinterpret_cast<const float4*>(up), reinterpret_cast<float4*>(out_f32), tot4, act_kind);
         return 0;
     }
     int nblk = n >> 5;
-    rad_llm_act_mul_q8_k<<<dim3((nblk + 3) / 4, b), dim3(128), 0, s>>>(
-        gate, up, out_f32, reinterpret_cast<q8_1_blk_hip*>(out_q8), n, b, act_kind, write_q8);
+    rad_llm_act_mul_q8_k<<<dim3((nblk + 3) / 4, b), dim3(128), 0, s>>>(gate, up, out_f32, reinterpret_cast<q8_1_blk_hip*>(out_q8), n, b, act_kind, write_q8);
     return 0;
 }
 static __half* g_hip_lowbit_wh = nullptr;
@@ -1499,10 +1499,8 @@ int rad_llm_head_gate_mul(hipStream_t s, float* attn_out, const float* gate_logi
 }
 int rad_llm_post_res_rmsnorm_q8(hipStream_t s, float* cur, const float* delta, const float* post_w, const float* norm_w, float* norm_out, void* q8_out, int n, int b, float eps, float weight_offset, int write_q8) {
     int do_q8 = (write_q8 != 0 && q8_out != nullptr && (n & 31) == 0) ? 1 : 0;
-    rad_llm_post_res_rmsnorm_q8_k<<<dim3(b), dim3(256), 0, s>>>(
-        cur, delta ? delta : cur, post_w ? post_w : norm_w, norm_w, norm_out,
-        reinterpret_cast<q8_1_blk_hip*>(q8_out), n, b, eps, weight_offset,
-        delta != nullptr ? 1 : 0, post_w != nullptr ? 1 : 0, do_q8);
+    if (do_q8) rad_rocm_invalidate_xi8(q8_out);
+    rad_llm_post_res_rmsnorm_q8_k<<<dim3(b), dim3(256), 0, s>>>(cur, delta ? delta : cur, post_w ? post_w : norm_w, norm_w, norm_out, reinterpret_cast<q8_1_blk_hip*>(q8_out), n, b, eps, weight_offset, delta != nullptr ? 1 : 0, post_w != nullptr ? 1 : 0, do_q8);
     return 0;
 }
 int rad_llm_gu_act_q8_b1(hipStream_t s, const uint8_t* w_gate, const uint8_t* w_up, const void* xq, void* out_q8, int n_ff, int k_dim, int act_kind) {

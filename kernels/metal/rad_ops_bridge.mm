@@ -71,7 +71,7 @@ struct Xf16Slot {
 };
 extern "C" int rad_mtl_try_consume_adaln_i8(const float* x, int k, int b, void** out_xi8, void** out_sx);
 extern "C" int rad_mtl_q8_tp_i8_prefill(hipStream_t s, const void* wtp, void* xi8, void* sx, float* y, int n, int k, int b);
-extern "C" int rad_mtl_q8_soa_b1_dispatch(hipStream_t s, const uint8_t* w, const void* xq, float* y, int n, int k); extern "C" int rad_mtl_nonnax_f16_gemm(hipStream_t s, const uint8_t* w, const void* xq, float* y, int n, int k, int b, int is_q8);
+extern "C" int rad_mtl_q8_soa_dispatch(hipStream_t s, const uint8_t* w, const void* xq, float* y, int n, int k, int b); extern "C" int rad_mtl_nonnax_f16_gemm(hipStream_t s, const uint8_t* w, const void* xq, float* y, int n, int k, int b, int is_q8);
 extern "C" int rad_mtl_ane_q4_linear_try(hipStream_t s, const uint8_t* w, const void* xq, const float* xf32, float* y, int n, int k, int b);
 extern "C" int rad_mtl_nax_gemv_q4_tp_b1(hipStream_t s, const uint8_t* w, const void* xq, float* y, int n, int k);
 extern "C" int rad_mtl_try_moe_gu_w8a8(hipStream_t s, const uint8_t* w, const float* scales, const void* xq, const float* xf32, void* xh, const int* exp_counts, const int* exp_offsets, const int* tok_sorted, void* act_sorted, int n_ff, int k, int n_used, float beta, float lb, int b);
@@ -700,7 +700,7 @@ int rad_gemm_q4_0_sudot4(hipStream_t s, const uint8_t* w, const void* xq, float*
         rad_mtl_dispatch(s, "mtl_gemv_q4_0_b1", cdiv(n, 32), 1, 1, 128, 1, 1, bufs, 3, &p, sizeof(p));
     } else if (b == 1) {
         rad_mtl_dispatch(s, "mtl_gemv_q4_0_b1_anyk", cdiv(n, 32), 1, 1, 128, 1, 1, bufs, 3, &p, sizeof(p));
-    } else if (b >= 32 && k <= 4096 && rad_mtl_has_nax() && (k & 31) == 0 && find_xf16_slot(xq) != nullptr) {
+    } else if (b >= 32 && rad_mtl_has_nax() && (k & 31) == 0 && find_xf16_slot(xq) != nullptr) {
         void* xh = find_xf16_slot(xq);
         const void* fbufs[3] = {w, xh, y};
         uint32_t gx = cdiv(n, 64);
@@ -715,14 +715,14 @@ int rad_gemm_q4_0_sudot4(hipStream_t s, const uint8_t* w, const void* xq, float*
     } else if (b >= 2 && b <= 16 && rad_mtl_has_nax() && (k & 31) == 0) {
         rad_mtl_dispatch(s, "mtl_nax_gemm_q4_0_i8_b16", cdiv(n, 32), cdiv(b, 16), 1, 64, 1, 1, bufs, 3, &p, sizeof(p));
     } else if (b >= 32) {
-        if (b >= 256 && !rad_mtl_has_nax() && rad_mtl_ane_q4_linear_try(s, w, xq, find_xf32_slot(xq), y, n, k, b)) return 0;
+        if (b >= 64 && !rad_mtl_has_nax() && rad_mtl_ane_q4_linear_try(s, w, xq, find_xf32_slot(xq), y, n, k, b)) return 0;
         rad_mtl_dispatch(s, "mtl_gemm_q4_0_simdgroup_32x64", cdiv(n, 64), cdiv(b, 32), 1, 128, 1, 1, bufs, 3, &p, sizeof(p));
     } else if (b >= 17) {
         rad_mtl_dispatch(s, "mtl_gemm_q4_0_simdgroup", cdiv(n, 32), cdiv(b, 32), 1, 128, 1, 1, bufs, 3, &p, sizeof(p));
     } else if (b >= 9) {
         rad_mtl_dispatch(s, "mtl_gemm_q4_0_b16_sg", cdiv(n, 32), cdiv(b, 16), 1, 128, 1, 1, bufs, 3, &p, sizeof(p));
     } else if (b >= 2) {
-        rad_mtl_dispatch(s, "mtl_gemm_q4_0_b8_sg", cdiv(n, 32), cdiv(b, 8), 1, 128, 1, 1, bufs, 3, &p, sizeof(p));
+        rad_mtl_dispatch(s, "mtl_gemm_q4_0_b8_sg", cdiv(n, 16), cdiv(b, 8), 1, 128, 1, 1, bufs, 3, &p, sizeof(p));
     } else {
         rad_mtl_dispatch(s, "mtl_gemm_q4_0_sudot4", cdiv(n, 16), cdiv(b, 8), 1, 128, 1, 1, bufs, 3, &p, sizeof(p));
     }
@@ -750,23 +750,19 @@ int rad_gemm_q8_0_sudot4(hipStream_t s, const uint8_t* w, const void* xq, float*
             } else if (b <= 32) {
                 rad_mtl_dispatch(s, "mtl_nax_gemm_q8_0_tp_f16_b32", cdiv(n, 128), 1, 1, 128, 1, 1, fbufs, 3, &p, sizeof(p));
             } else if (((g_flux_i8_mode != 0 && b >= 64) || (prefill_i8_enabled() && b >= 256)) && (k & 63) == 0 && (n & 63) == 0) {
-                Xf16Slot* slot = find_xf16_slot_entry(xq);
-                if (slot != nullptr) {
-                    void* xi8_p = nullptr;
-                    void* sx_p = nullptr;
+                if (Xf16Slot* slot = find_xf16_slot_entry(xq)) {
+                    void *xi8_p = nullptr, *sx_p = nullptr;
                     ensure_slot_i8(s, slot, xh, k, b, xi8_p, sx_p);
                     return rad_mtl_q8_tp_i8_prefill(s, wtp, xi8_p, sx_p, y, n, k, b);
                 }
-                uint32_t tot_tiles = cdiv(n, 64) * cdiv(b, 64);
-                rad_mtl_dispatch(s, "mtl_nax_gemm_q8_0_tp_f16_pf", 16, cdiv((int)tot_tiles, 16), 1, 128, 1, 1, fbufs, 3, &p, sizeof(p));
+                rad_mtl_dispatch(s, "mtl_nax_gemm_q8_0_tp_f16_pf", 16, cdiv((int)(cdiv(n, 64) * cdiv(b, 64)), 16), 1, 128, 1, 1, fbufs, 3, &p, sizeof(p));
             } else {
-                uint32_t tot_tiles = cdiv(n, 64) * cdiv(b, 64);
-                rad_mtl_dispatch(s, "mtl_nax_gemm_q8_0_tp_f16_pf", 16, cdiv((int)tot_tiles, 16), 1, 128, 1, 1, fbufs, 3, &p, sizeof(p));
+                rad_mtl_dispatch(s, "mtl_nax_gemm_q8_0_tp_f16_pf", 16, cdiv((int)(cdiv(n, 64) * cdiv(b, 64)), 16), 1, 128, 1, 1, fbufs, 3, &p, sizeof(p));
             }
             return 0;
         }
     }
-    if (!rad_mtl_has_nax() && ((b == 1 && rad_mtl_q8_soa_b1_dispatch(s, w, xq, y, n, k)) || (b >= 64 && rad_mtl_nonnax_f16_gemm(s, w, xq, y, n, k, b, 1)))) return 0;
+    if (!rad_mtl_has_nax() && ((b <= 32 && rad_mtl_q8_soa_dispatch(s, w, xq, y, n, k, b)) || (b >= 64 && rad_mtl_nonnax_f16_gemm(s, w, xq, y, n, k, b, 1)))) return 0;
     const void* bufs[3] = {w, xq, y};
     rad_mtl_dispatch(s, "mtl_gemm_q8_0_sudot4", cdiv(n, 4), cdiv(b, 8), 1, 128, 1, 1, bufs, 3, &p, sizeof(p));
     return 0;
@@ -775,7 +771,9 @@ int rad_gemm_q8_0_sudot4(hipStream_t s, const uint8_t* w, const void* xq, float*
 int rad_gemm_q8_soa_sudot4(hipStream_t s, const uint8_t* w, const void* xq, float* y, int n, int k, int b) {
     const void* bufs[3] = {w, xq, y};
     GemmParams p{n, k, b, 1.0f};
-    rad_mtl_dispatch(s, "mtl_gemm_q8_soa_sudot4", cdiv(n, 4), cdiv(b, 8), 1, 128, 1, 1, bufs, 3, &p, sizeof(p));
+    if (b == 1) rad_mtl_dispatch(s, "mtl_gemv_q8_soa_b1", cdiv(n, 32), 1, 1, 128, 1, 1, bufs, 3, &p, sizeof(p));
+    else if (b <= 32) rad_mtl_dispatch(s, "mtl_gemm_q8_soa_b8_fast", cdiv(n, 16), cdiv(b, 8), 1, 128, 1, 1, bufs, 3, &p, sizeof(p));
+    else rad_mtl_dispatch(s, "mtl_gemm_q8_soa_sudot4", cdiv(n, 4), cdiv(b, 8), 1, 128, 1, 1, bufs, 3, &p, sizeof(p));
     return 0;
 }
 

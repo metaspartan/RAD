@@ -168,7 +168,9 @@ Tri-hybrid architecture (13 causal gated `ShortConv` layers with `L=7` and zero 
 | **Apple M5 Max (Metal 4 NAX)** | Qwen3-0.6B MLX 4-bit (`StandardLlm`, NAX FlashAttention + fused F16 SwiGLU) | **`230 tok/s`** (`0.27 s` e2e HTTP) | `mtl_nax_llm_gqa_prefill` + `mtl_rad_llm_act_mul_f16` |
 | **Apple M5 Max (Metal 4 NAX)** | Native Bonsai 1-Bit `Q1_0` (`4096x4096`, `1.125 bpw`, `b=1` / `b=128`) | **`13.6 us`** (`173.9 GB/s`, **`3.54x`**) / **`116.8 us`** (**`8.36x`**, `36.8 TFLOPS`) | Branchless XOR sign-bit GEMV + NAX FP16 prefill across Metal, ROCm, CUDA (`Q1_0`/`PQ1_0`) |
 | **Apple M5 Max (Metal 4 NAX)** | Native Bonsai / Ternary `Q2_0` / `PQ2_0` / `PTQ1_0` (`4096x4096`, `b=1` / `b=128`) | **`16.4 us`** (`287.0 GB/s`, `300.7 GB/s` peak) / **`119.9 us`** (**`4.93x`**, `35.8 TFLOPS`) | Lossless `PQ2_0`/`PTQ1_0`/`TQ1_0`/`TQ2_0` -> native GPU `Q2_0` + fused GU-Act & QKV across Metal, ROCm, CUDA |
-| **Apple M4 Pro (Apple9 + ANE)** | Inkling-2-Mini `UD-Q4_K_XL-v2` + DFlash2 (`pp512` / `pp2048` / `Long-Ctx 4K` / `B=16 Hybrid`) | **`439.7`** / **`491.9`** `pp` / **`181.3 tok/s`** 4K / **`337.5 agg tok/s`** | Strided Z-loop `m32` + warp-parallel `mix_batch_1_576` + FP16 MoE slots + `mtl_attn_b1_splitk` (**`53.0`** No-Spec, `102.3` Code `K=8`) |
+| **Apple M4 Pro (Apple9 + ANE)** | Inkling-2-Mini `UD-Q4_K_XL-v2` + DFlash2 (`pp512` / `pp2048` / `B=8` / `B=16` Hybrid) | **`437.4`** / **`489.3`** `pp` / **`402.4`** / **`411.9 agg tok/s`** | 128-byte coalesced `16x8` split-K `simdgroup_half8x8` + `B=16` No-Spec `292.0 agg tok/s` + `B=1` `51.7-54.8 tok/s` |
+| **Apple M4 Pro (Apple9 + ANE)** | **Qwen3.8-27B `Q4_K_M` + Native GPU MTP (`K=4`)** | **`23.3 tok/s`** Code Sampled (`1.69x`) / **`20.3`** Math / **`37.9`** Rewrite (`2.75x`) | **`64/64` exact parity**, verify **`327 -> 146.5 ms` (`2.2x` faster)** via `16x8` split-K `simdgroup_half8x8` |
+| **Apple M4 Pro (Apple9 + ANE)** | **Qwen3.6-35B-A3B `UD-Q4_K_M` + Native GPU MoE MTP (`K=4`)** | **`83.0 tok/s`** Sampled (`1.59x`) / **`78.8`** Code / **`70.9`** Math / **`117.2`** Rewrite (`2.24x`) | **`64/64` exact parity** (fixed `char4` RMW race), `tg128=52.3`, `pp2048=283.9`, verify **`48.2 -> 36.5 ms`** |
 | **Apple M4 Pro (Apple9 + ANE)** | Inkling-2-Mini Vision (`mmproj-F16.gguf`, Cold Turn 1 / Turn 2 KV) | **`1,008 ms`** / **`118.2 ms`** (`100.3 tok/s`) | `mtl_vit_attn_simd_f16` + fused CoreML ANE ViT MLP (`3.91 ms`, `4.39 TFLOPS`) |
 
 ---
@@ -223,6 +225,20 @@ Measured on the same AMD Radeon AI PRO R9700 (32 GB) and same `Inkling-2-Mini-UD
 | 64K | 65,444 | **3,255.7** | 20.10 s | **1,009.2** | 104.0 |
 | 128K | 130,994 | **2,717.2** | 48.21 s | **881.6** | 104.0 |
 | 256K | 261,334 | **2,046.4** | 127.71 s | **674.4** | 96.5 |
+
+### Qwen3.8-27B & Qwen3.6-35B-A3B Native GPU Dense + MoE MTP (`--mtp`, AMD R9700 ROCm `gfx1201`)
+
+Measured on **AMD Radeon AI PRO R9700** (32 GB GDDR6, `ctx=4096`) with tiled `dh=256` GQA prefill (`rad_llm_gqa_prefill_dh256_k`), unrestricted `nt8_k<2..8>` SUDOT4 GEMM across all `k` multiples of 32, vectorized `rad_zero_f32_v4_k`, W8A8 `xi8` invalidation, and shared-memory MoE activation caching (`64/64` exact greedy AR vs MTP parity on both models):
+
+| Model / Workload (`ctx=4096`, AMD R9700 ROCm) | AR Baseline | Native MTP (`K=4`) | Native MTP (`K=6`) | Speedup & Details |
+| --- | ---: | ---: | ---: | --- |
+| **Qwen3.8-27B Prefill (`pp512` / `pp2048`)** | `1,258.6` / `830.0 tok/s` *(prev)* | **`1,460.2`** / **`1,689.0 tok/s`** | - | **`+103%` (`2.03x`)** `pp2048` via tiled `dh=256` GQA prefill (`52.6 ms` TTFT) |
+| **Qwen3.8-27B Greedy Parity / Code** | `33.5 tok/s` (`64/64` ref) | `82.8 tok/s` (`2.48x`, `38.9ms` ver) | **`84.0 tok/s`** (`39.2ms` ver) | **`2.51x`** (`emit=4.21`, **`64/64` exact**) |
+| **Qwen3.8-27B Math / Prose / Sampled (`T=1.0`)** | `33.5 tok/s` | `73.5` / **`54.4`** / **`79.8 tok/s`** | **`75.3`** / `53.2` / `57.7 tok/s` | **`2.25x`** Math / **`1.62x`** Prose / **`2.39x`** Sampled |
+| **Qwen3.8-27B Code Rewrite (Suffix + MTP)** | `33.5 tok/s` | `209.5 tok/s` (`6.26x`, `emit=12.2`) | **`239.5 tok/s`** (`emit=14.25`) | **`7.16x`** over AR with 100% lossless verify |
+| **Qwen3.6-35B-A3B Prefill (`pp512` / `pp2048`)** | `2,596.6` / `1,777.3 tok/s` *(prev)* | **`3,105.1`** / **`3,045.1 tok/s`** | - | **`+71%`** `pp2048` (`23.2 ms` short TTFT), `tg128` **`117.9 -> 135.9 tok/s` (`+15%`)** |
+| **Qwen3.6-35B-A3B Code / Math / Prose (MoE MTP)** | `135.9 tok/s` | **`258.5`** / **`230.6`** / **`197.9 tok/s`** | - | **`1.90x`** Code (`emit=4.13`, `12.6ms` ver, **`64/64` exact**) |
+| **Qwen3.6-35B-A3B Sampled (`T=1.0`) / Rewrite** | `135.9 tok/s` | **`219.8`** / **`516.8 tok/s`** | - | **`1.62x`** Sampled / **`3.80x`** Code Rewrite (`emit=12.21`) |
 
 ### Multi-User Continuous Batching (Single R9700)
 
@@ -303,11 +319,11 @@ Partitioning the existing `65,536`-token KV pool dynamically into `8 x 8,192` sl
 
 | Concurrency (Live HTTP SSE, Distinct Prompts) | Aggregate Decode (`tok/s`) | Per-User (`tok/s`) | Avg TTFT (Min) | Speedup vs Previous / Serialized Server |
 | --- | ---: | ---: | ---: | ---: |
-| `B=1` Warm (`DSpark MTP`) | **`83.7 tok/s`** (`50.6` cold code) | `83.7` | **`33.4-35.2 ms`** | **`+4.5%`** vs v0.40 (`80.1 -> 83.7`) via overlapped Q RoPE + expanded CUDA Graphs |
-| `B=2` Concurrent | **`73.7 tok/s`** | `36.9` | **`33.9-40.4 ms`** min | **`+49.8%`** agg vs prev (`49.2`) + zero-stack fused inverse RoPE (`+12-15%`) |
-| `B=4` Concurrent (4 Distinct Prompts) | **`90.2 tok/s`** | `22.5` | **`35.6 ms`** min (`109.5 ms` avg) | **`+19.5%`** agg vs prev (`75.5`) via `use_m64` (`M >= 17`, `2x` less weight BW) |
-| `B=8` Cold (8 Distinct Prompts) | **`114.3 tok/s`** | `14.3` | **`34.5 ms`** min (**`140.4 ms`** avg) | **`-21.5%`** `B=8` TTFT (`178.8 -> 140.4 ms`) + zero-stack fused inverse RoPE |
-| `B=8` Warm (Multi-Slot Prefix Cache) | **`123.5 tok/s`** | `15.4` | **`140.4-178.8 ms`** (`-58%`) | **`+14.2%`** agg vs prev (`108.1`) / **`3.17x`** vs serialized |
+| `B=1` Warm (`DSpark MTP` + Tuned Multi-Block Conf + Fused `wq_b` WHT) | **`80.9-83.7 tok/s`** (`65.9 -> 80.9` live code, **`+22.8%`**) | `80.9-83.7` | **`33.4-38.0 ms`** | **`+22.8%`** live `B=1` code via calibrated multi-block DSpark + fused `wq_b` post-WHT (`split_k=1`) + 48-SM `wo_a` |
+| `B=2` Concurrent | **`59.9-73.7 tok/s`** (`46.7 -> 59.9` mixed code+prose, **`+28.3%`**) | `30.0-36.9` | **`39.7 ms`** min (`86.0 ms` avg) | **`+28.3%`** live mixed `B=2` + **`3.0x`** faster avg TTFT (`261 -> 86 ms`) |
+| `B=4` Concurrent (4 Distinct Prompts) | **`72.3-90.2 tok/s`** (`65.9 -> 77.6` mixed 4-prompt, **`+17.8%`**) | `18.1-22.5` | **`34.8 ms`** min (`112.1 ms` avg) | **`+17.8%`** live mixed `B=4` via fused `wq_b` WHT + `split_k=1` MoE (`>=128` CTAs) |
+| `B=8` Cold (8 Distinct Prompts) | **`105.6-114.3 tok/s`** (`83.8 -> 105.6` mixed 8-prompt, **`+26.0%`**) | `13.2-14.3` | **`34.5 ms`** min (`140.4-192.5 ms` avg) | **`+26.0%`** cold `B=8` throughput + zero-stack fused inverse RoPE |
+| `B=8` Warm (Multi-Slot Prefix Cache) | **`107.5-123.5 tok/s`** (`103.2 -> 107.5` mixed 8-prompt, **`+4.2%`**) | `13.4-15.4` | **`34.2 ms`** min (`140.4-215.8 ms` avg) | **`3.17x`** vs serialized, 100% bit-exact deterministic |
 | `B=1` / `B=2` / `B=4` / `B=8` No-Spec (`--bench-multi`, L2 Swizzle + RDMA L2 Prefetch) | **`32.4`** / **`45.6`** / **`74.9`** / **`104.7 tok/s`** | `32.4` / `22.8` / `18.7` / `13.1` | - | 4-wide 2D L2 CTA swizzle + L1 no-allocate streaming prefill + overlapped RDMA `prefetch.global.L2` |
 
 ### Qwen3.8-Flash-Next (125B-A6B, `qwen4exp`, 100% GPU HC + Stacked `Q4_0` MoE + CUDA Graph, NVIDIA DGX Spark)

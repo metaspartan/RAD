@@ -1778,7 +1778,7 @@ void rad_cuda_exl3_moe_mma_f16(
         int local_pairs = (expert_start == 0 && (n_local_experts == 384 || n_local_experts == 128)) ? pairs : (pairs / 2);
         int est_active = (local_pairs < n_local_experts) ? local_pairs : n_local_experts;
         if (est_active < 1) est_active = 1;
-        int split_k = (n_blocks * est_active < 64) ? 4 : ((n_blocks * est_active < 256 && M <= 8) ? 2 : ((n_blocks * est_active < 128) ? 2 : 1));
+        int split_k = (n_blocks * est_active < 64) ? 4 : ((n_blocks * est_active < 128) ? 2 : 1);
         if (K / 128 < split_k) split_k = K / 128;
         if (split_k < 1) split_k = 1;
         int slice_stride = (split_k > 1 && (size_t)split_k * pairs * N <= MMA_SLICE_CAP) ? pairs : 0;
@@ -1854,7 +1854,7 @@ void rad_cuda_exl3_batched_group_mma_f16(
     int use_m64 = (M >= 17);
     int m_blocks = use_m64 ? ((M + 63) / 64) : ((M + 15) / 16);
     int total_blocks = n_blocks * m_blocks * G;
-    int split_k = (total_blocks < 64) ? 4 : ((total_blocks < 128) ? 2 : 1);
+    int split_k = (total_blocks < 16) ? 6 : ((total_blocks < 48) ? 4 : ((total_blocks < 96) ? 2 : 1));
     int max_sk = K / 128;
     if (split_k > max_sk) split_k = max_sk;
     if (split_k < 1) split_k = 1;
@@ -1900,7 +1900,7 @@ void rad_cuda_exl3_mma_f16(
     int use_m64 = (M >= 17);
     int m_blocks = use_m64 ? ((M + 63) / 64) : ((M + 15) / 16);
     int total_mn = n_blocks * m_blocks;
-    int target_ctas = (M >= 64) ? 48 : 192;
+    int target_ctas = (M >= 64) ? 48 : ((total_mn >= 128) ? 128 : 192);
     int split_k = (target_ctas + total_mn - 1) / total_mn;
     int max_sk = K / 128;
     int cap_sk = (n_blocks == 4 && M <= 16) ? 12 : 16;
@@ -1943,7 +1943,7 @@ void rad_cuda_exl3_mma_swiglu_f16(
     int use_m64 = (M >= 17);
     int m_blocks = use_m64 ? ((M + 63) / 64) : ((M + 15) / 16);
     int total_mn = n_blocks * m_blocks;
-    int target_ctas = (M >= 64) ? 48 : 192;
+    int target_ctas = (M >= 64) ? 48 : ((total_mn >= 128) ? 128 : 192);
     int split_k = (target_ctas + total_mn - 1) / total_mn;
     int max_sk = K / 128;
     int cap_sk = (n_blocks == 4 && M <= 16) ? 12 : 16;

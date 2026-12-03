@@ -21,6 +21,8 @@
 | **Apple M5 Max** | FLUX.3 Klein 5.6B (`512` / `1K` / `2K` / `4K`, 4-step) | **`0.53 s`** / **`2.06 s`** / **`13.43 s`** / **`49.54 s`** (`1K` 16-step `7.57 s`) |
 | **Apple M5 Max / R9700 / Spark** | MiniMax H3 & H3 Turbo (`dh=64` 3D VAE FlashAttn v2 + INT8 Q8_0) | **`0.149 s`** / **`0.135 s`** (`36.7 TFLOPS`, `cos=0.9999`) / **`0.097 s`** (`50.9 TFLOPS`, `409x`) |
 | **AMD R9700** | Inkling-2-Mini (DFlash 2 / `B=16` DFlash 2 / `B=32` No-Spec / Hybrid `B=16`) | **`283.6`** (`108.5` GQA-3 tree prose) / **`1,508.4`** / **`1,731.7`** (**`+46.7%`**) / **`4,274.4 tok/s`** (`4,767` `pp2048`) |
+| **AMD R9700** | **Qwen3.8-27B** & **Qwen3.6-35B-A3B** (Native GPU MTP / MoE MTP + Tiled `dh=256` GQA) | **`84.0 tok/s`** Q3.8 Code (`2.51x`, **`239.5`** Rewrite `7.16x`, `1,689` `pp2048` `2.03x`) \| **`258.5 tok/s`** Q3.6 Code (`1.90x`, **`516.8`** Rewrite `3.80x`, `3,105` `pp512`, `64/64` exact) |
+| **Apple M4 Pro** | **Qwen3.8-27B** & **Qwen3.6-35B-A3B** (Native MTP + `16x8` Split-K `simdgroup_half8x8`) & Inkling-2-Mini | **`23.3`** Q3.8 Sampled (`37.9` Rewrite, `2.2x` faster verify) \| **`83.0`** Q3.6 Sampled (`78.8` Code, **`117.2`** Rewrite, `64/64` exact) \| **`411.9 agg tok/s`** Inkling `B=16` Hybrid |
 | **AMD R9700 / DGX Spark** | FLUX.3 Klein 5.6B (`512` / `1K`, 4-step L2-swizzled WMMA + fused AdaLN-Q8 + FA2 v2) | **`0.45 s`** / **`1.94-1.97 s`** (`2.41x` vs mflux, sub-2s 1K) \| **`0.85 s`** / **`3.68 s`** (`1.27x` vs mflux) |
 | **AMD R9700 / DGX Spark / M4 Pro** | Z-Image-Turbo (`Q8_0` / `Q4_0`, 8-step, **`30.71-31.88 dB` PSNR** vs Diffusers) | **`0.97 s`** / **`4.34 s`** (**`-16.7%`**, `1.55x` vs Diffusers) \| **`1.93 s`** / **`8.92 s`** \| **`15.85 s`** / **`76.95 s`** |
 | **AMD R9700 / DGX Spark / M4 Pro** | Qwen-Image-2.1-Turbo (`Q8_0`, 8-step, 64-ch RGBA VAE, Prefix KV + Fused AdaLN-Q8) | **`1.19 s`** (**`10.44x`**) / **`5.29 s`** (**`4.84x`** vs Diffusers) \| **`2.30 s`** / **`10.25 s`** \| **`20.01 s`** / **`95.58 s`** |
@@ -28,7 +30,7 @@
 | **NVIDIA DGX Spark** | Qwen3.8-Flash-Next (`125B-A6B`, `qwen4exp`, 100% GPU HC + Stacked `Q4_0` MoE + CUDA Graph) | **`32.0 tok/s`** decode (**`+7.0%`** CUDA Graph) \| **`169.3 tok/s`** short PP (`165 ms`) \| 2-node HAT-PP ready |
 | **NVIDIA DGX Spark** | Qwen3.8-27B + **Native MTP** (`--mtp`, CUDA Graph verify + 2-row DP4A + `Q4_0` LM head) / **UBTree** / **TurboQuant** | **`39.7 tok/s`** Code (`3.00x`, `64/64` exact) \| **`30.8 tok/s`** Math/Sampled (`T=1.0`, GPU sampler) \| **`121.0 tok/s`** Rewrite (`9.12x`) \| **`63.9 tok/s`** UBTree \| **`60.6 tok/s`** `tq4` |
 | **NVIDIA DGX Spark** | Qwen3.6-35B-A3B (`UD-Q4_K_M`, 256x8 **Native GPU MoE MTP** + Expert-Grouped MoE + CUDA Graph verify) | **`154.4 tok/s`** Code (`1.87x`, `64/64` exact) \| **`142.6 tok/s`** Sampled (`T=1.0`) \| **`127.2`** Math \| **`104.6`** Prose \| **`1,124.3 tok/s`** `pp2048` (**`2.39x`**) |
-| **2x DGX Spark** | DeepSeek-V4.1-Flash-1017 EXL3 (`TP=2` RDMA + L2 Swizzle + RDMA L2 Prefetch) & **GLM-5.3-Flash** (`KDA+DSA`) | **`83.7`** / **`123.5`** / **`269.5 tok/s`** (`104.7` No-Spec `B=8`, `33.4-140.4 ms` TTFT) |
+| **2x DGX Spark** | DeepSeek-V4.1-Flash-1017 EXL3 (`TP=2` RDMA + Fused `wq_b` WHT + 48-SM `wo_a` + Multi-Block DSpark) & **GLM-5.3-Flash** (`KDA+DSA`) | **`80.9-83.7`** (`+22.8%` `B=1` code) / **`59.9-73.7`** (`+28.3%` `B=2`) / **`107.5-123.5`** (`B=8`) / **`269.5 tok/s`** (`33.4-38.0 ms` TTFT) |
 
 See [docs/benchmarks.md](docs/benchmarks.md) for full cross-engine comparisons, scaling curves, and kernel breakdowns.
 

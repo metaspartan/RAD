@@ -367,8 +367,12 @@ extern "C" __global__ void rad_llm_moe_gu_act_q4_0_k(
         uq[j] = reinterpret_cast<const uint4*>(wu + off);
         ud[j] = reinterpret_cast<const __half*>(wu + off + (size_t)nblk * 16u);
     }
+    __shared__ q8_1_blk_qm smx[128];
+    bool use_smx = (nblk <= 128);
+    if (use_smx && tid < nblk) smx[tid] = xqt[tid];
+    __syncthreads();
     for (int bi = lane; bi < nblk; bi += 32) {
-        q8_1_blk_qm xb = xqt[bi];
+        q8_1_blk_qm xb = use_smx ? smx[bi] : xqt[bi];
 #pragma unroll
         for (int j = 0; j < 4; ++j) {
             ag[j] += qm_dot_q4_soa_q8_1(gq[j][bi], __half2float(gd[j][bi]), xb);
@@ -415,6 +419,22 @@ extern "C" __global__ void rad_llm_moe_dn_q4_0_k(
     size_t rbytes = qm_q4_soa_row_bytes(nblk);
     size_t ebytes = (size_t)n_embd * rbytes;
     if (nblk <= 16) {
+        int tid = threadIdx.x;
+        __shared__ q8_1_blk_qm sm_act[16 * 16];
+        __shared__ int sm_eid[16];
+        __shared__ float sm_wt[16];
+        bool use_sm = (topk <= 16);
+        if (use_sm) {
+            if (tid < topk) {
+                int pair = tok * topk + tid;
+                sm_eid[tid] = d_itop[pair];
+                sm_wt[tid] = d_wtop[pair];
+            }
+            int tot_b = topk * nblk;
+            const q8_1_blk_qm* xbase = act_q8 + (size_t)(tok * topk) * nblk;
+            for (int i = tid; i < tot_b; i += 256) sm_act[i] = xbase[i];
+            __syncthreads();
+        }
         int half_id = lane >> 4;
         int hl = lane & 15;
         int row = blockIdx.x * 16 + wid * 2 + half_id;
@@ -422,15 +442,15 @@ extern "C" __global__ void rad_llm_moe_dn_q4_0_k(
         float total = 0.0f;
         for (int s = 0; s < topk; ++s) {
             int pair = tok * topk + s;
-            int eid = d_itop[pair];
-            float wt = d_wtop[pair];
+            int eid = use_sm ? sm_eid[s] : d_itop[pair];
+            float wt = use_sm ? sm_wt[s] : d_wtop[pair];
             float acc = 0.0f;
             if (hl < nblk) {
                 const uint8_t* wr = w_down_exps + (size_t)eid * ebytes + (size_t)row * rbytes;
                 const uint4* wq = reinterpret_cast<const uint4*>(wr);
                 const __half* wd = reinterpret_cast<const __half*>(wr + (size_t)nblk * 16u);
-                const q8_1_blk_qm* xq = act_q8 + (size_t)pair * nblk;
-                acc = qm_dot_q4_soa_q8_1(wq[hl], __half2float(wd[hl]), xq[hl]);
+                const q8_1_blk_qm xb = use_sm ? sm_act[s * nblk + hl] : act_q8[(size_t)pair * nblk + hl];
+                acc = qm_dot_q4_soa_q8_1(wq[hl], __half2float(wd[hl]), xb);
             }
 #pragma unroll
             for (int off = 8; off > 0; off >>= 1) acc += __shfl_xor(acc, off, 32);

@@ -1663,7 +1663,7 @@ impl Dsv41Engine {
         let mut p_cum = 1.0f32;
 
         for b_idx in 0..n_blk {
-            let min_p = if b_idx == 1 { 0.38f32 } else { 0.30f32 };
+            let min_p = if b_idx == 1 { 0.22f32 } else { 0.18f32 };
             if b_idx > 0 && (evict_alpha <= 0.0f32 || p_cum < min_p) {
                 break;
             }
@@ -1883,7 +1883,7 @@ impl Dsv41Engine {
             let mut pc = 1.0f32;
             let mut ee = 1.0f32;
             for (idx, &p) in probs.iter().enumerate() {
-                pc *= p;
+                pc *= p.powf(0.75f32);
                 ee += pc;
                 let m_len = idx + 2;
                 if m_len < e_at.len() {

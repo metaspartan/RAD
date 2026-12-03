@@ -526,6 +526,118 @@ extern "C" __global__ void rad_llm_silu_k(float* __restrict__ x, int n) {
     }
 }
 
+extern "C" __global__ void rad_llm_gqa_prefill_dh256_k(
+    const float* __restrict__ q,
+    const __half* __restrict__ kc,
+    const __half* __restrict__ vc,
+    const int* __restrict__ d_mask,
+    float* __restrict__ out,
+    int pos0, int b_cnt, int n_head, int n_head_kv, int swa_window, float softcap, int use_mask
+) {
+    int kh = blockIdx.x;
+    int gqa = n_head / n_head_kv;
+    int tid = threadIdx.x;
+    int wid = tid >> 5;
+    int lane = tid & 31;
+    int t_blk = blockIdx.y * 8;
+    int t = t_blk + wid;
+    int h = kh * gqa + blockIdx.z;
+    if (kh >= n_head_kv || h >= n_head || t_blk >= b_cnt) return;
+    bool active = (t < b_cnt);
+    int q_pos = pos0 + t;
+    int win_lo = (swa_window > 0 && q_pos + 1 > swa_window) ? (q_pos + 1 - swa_window) : 0;
+    int min_q_pos = pos0 + t_blk;
+    int max_q_pos = pos0 + min(t_blk + 7, b_cnt - 1);
+    int k_start = (swa_window > 0 && min_q_pos + 1 > swa_window) ? (min_q_pos + 1 - swa_window) : 0;
+    int k_end = max_q_pos + 1;
+
+    const float LOG2E = 1.4426950408889634f;
+    float scale = rsqrtf(256.0f) * (softcap > 0.0f ? 1.0f : LOG2E);
+    float q_reg[8];
+    float o_reg[8];
+    if (active) {
+        const float* qp = q + ((size_t)t * n_head + h) * 256u;
+#pragma unroll
+        for (int i = 0; i < 8; ++i) {
+            q_reg[i] = qp[lane + i * 32] * scale;
+            o_reg[i] = 0.0f;
+        }
+    } else {
+#pragma unroll
+        for (int i = 0; i < 8; ++i) { q_reg[i] = 0.0f; o_reg[i] = 0.0f; }
+    }
+
+    __shared__ __half sm_k[8][256];
+    __shared__ __half sm_v[8][256];
+
+    float m_loc = -1e30f;
+    float l_loc = 0.0f;
+    for (int s0 = k_start; s0 < k_end; s0 += 8) {
+        int s_load = s0 + wid;
+        if (s_load < k_end) {
+            size_t off = ((size_t)s_load * n_head_kv + kh) * 256u;
+            reinterpret_cast<uint4*>(sm_k[wid])[lane] = reinterpret_cast<const uint4*>(kc + off)[lane];
+            reinterpret_cast<uint4*>(sm_v[wid])[lane] = reinterpret_cast<const uint4*>(vc + off)[lane];
+        }
+        __syncthreads();
+        if (active) {
+            int tile_n = min(8, k_end - s0);
+            for (int k = 0; k < tile_n; ++k) {
+                int s = s0 + k;
+                if (s > q_pos || s < win_lo) continue;
+                if (use_mask && s >= pos0 && s < pos0 + b_cnt && d_mask[s - pos0] == 0) continue;
+                const __half* kp = sm_k[k];
+                const __half* vp = sm_v[k];
+                float dot = 0.0f;
+#pragma unroll
+                for (int i = 0; i < 8; ++i) {
+                    dot = fmaf(q_reg[i], __half2float(kp[lane + i * 32]), dot);
+                }
+                dot = ubt_warp_sum(dot);
+                if (softcap > 0.0f) dot = softcap * tanhf(dot / softcap) * LOG2E;
+                if (dot > m_loc) {
+                    float eo = exp2f(m_loc - dot);
+                    l_loc = fmaf(l_loc, eo, 1.0f);
+                    m_loc = dot;
+#pragma unroll
+                    for (int i = 0; i < 8; ++i) {
+                        o_reg[i] = fmaf(o_reg[i], eo, __half2float(vp[lane + i * 32]));
+                    }
+                } else {
+                    float ec = exp2f(dot - m_loc);
+                    l_loc += ec;
+#pragma unroll
+                    for (int i = 0; i < 8; ++i) {
+                        o_reg[i] = fmaf(ec, __half2float(vp[lane + i * 32]), o_reg[i]);
+                    }
+                }
+            }
+        }
+        __syncthreads();
+    }
+    if (active) {
+        float inv_l = (l_loc > 0.0f) ? (1.0f / l_loc) : 0.0f;
+        float* oh = out + ((size_t)t * n_head + h) * 256u;
+#pragma unroll
+        for (int i = 0; i < 8; ++i) {
+            oh[lane + i * 32] = o_reg[i] * inv_l;
+        }
+    }
+}
+
+extern "C" int rad_llm_gqa_prefill_dh256(
+    hipStream_t s, const float* q, const uint16_t* kc, const uint16_t* vc,
+    const int* d_attn_mask, float* out, int pos0, int b, int n_head, int n_head_kv,
+    int swa_window, float softcap, int use_mask
+) {
+    int gqa = n_head / n_head_kv;
+    rad_llm_gqa_prefill_dh256_k<<<dim3(n_head_kv, (b + 7) / 8, gqa), dim3(256), 0, s>>>(
+        q, reinterpret_cast<const __half*>(kc), reinterpret_cast<const __half*>(vc),
+        d_attn_mask, out, pos0, b, n_head, n_head_kv, swa_window, softcap, use_mask
+    );
+    return 0;
+}
+
 extern "C" {
 
 int rad_llm_gqa_tree(

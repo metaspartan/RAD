@@ -1230,7 +1230,7 @@ extern "C" int rad_gemm_q8_soa_sudot4(hipStream_t s, const uint8_t* W, const voi
         gemm_q8_soa_sudot4_nt8_k<1><<<dim3((n + 31) / 32, 1), dim3(256), 0, s>>>(W, (const q8_1_blk*)Xq, Y, n, k);
         return 0;
     }
-    bool use8 = (((k >> 5) & 31) != 0) && (((k >> 5) & 7) == 0);
+    bool use8 = ((k & 31) == 0);
     if (use8) {
         if (B == 16) { gemm_q8_soa_sudot4_nt8_k<16><<<dim3((n + 31) / 32, 1), dim3(256), 0, s>>>(W, (const q8_1_blk*)Xq, Y, n, k); return 0; }
         if (B == 15) { gemm_q8_soa_sudot4_nt8_k<15><<<dim3((n + 31) / 32, 1), dim3(256), 0, s>>>(W, (const q8_1_blk*)Xq, Y, n, k); return 0; }
@@ -1258,7 +1258,7 @@ extern "C" int rad_gemm_q8_0_sudot4(hipStream_t s, const uint8_t* W, const void*
         gemm_q8_0_sudot4_nt8_k<1><<<dim3((n + 31) / 32, 1), dim3(256), 0, s>>>(W, (const q8_1_blk*)Xq, Y, n, k);
         return 0;
     }
-    bool use8 = (((k >> 5) & 31) != 0) && (((k >> 5) & 7) == 0);
+    bool use8 = ((k & 31) == 0);
     if (use8) {
         if (B == 16) { gemm_q8_0_sudot4_nt8_k<16><<<dim3((n + 31) / 32, 1), dim3(256), 0, s>>>(W, (const q8_1_blk*)Xq, Y, n, k); return 0; }
         if (B == 15) { gemm_q8_0_sudot4_nt8_k<15><<<dim3((n + 31) / 32, 1), dim3(256), 0, s>>>(W, (const q8_1_blk*)Xq, Y, n, k); return 0; }
@@ -1278,7 +1278,7 @@ extern "C" int rad_gemm_q8_0_sudot4(hipStream_t s, const uint8_t* W, const void*
 
 extern "C" int rad_gemm_q4_0_sudot4(hipStream_t s, const uint8_t* W, const void* Xq, float* Y, int n, int k, int B) {
     if (B == 1) return rad_gemv_q4_b1(s, W, Xq, Y, n, k);
-    bool use8 = (((k >> 5) & 31) != 0) && (((k >> 5) & 7) == 0);
+    bool use8 = ((k & 31) == 0);
     if (B == 16 && use8) {
         gemm_q4_0_sudot4_nt8_k<16><<<dim3((n + 63) / 64, 1), dim3(256), 0, s>>>(W, (const q8_1_blk*)Xq, Y, n, k);
         return 0;
@@ -1806,7 +1806,23 @@ extern "C" int rad_dflash2_kv_q4(hipStream_t s, const uint8_t* wk, const uint8_t
     return 0;
 }
 
+extern "C" __global__ void rad_zero_f32_k(float* __restrict__ ptr, int n) {
+    int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < n) ptr[i] = 0.0f;
+}
+
+extern "C" __global__ void rad_zero_f32_v4_k(float4* __restrict__ ptr, int n4) {
+    int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < n4) ptr[i] = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+}
+
 extern "C" int rad_zero_f32(hipStream_t s, float* ptr, int n) {
-    rad_zero_f32(s, ptr, n);
+    if (n <= 0 || ptr == nullptr) return 0;
+    if ((n & 3) == 0 && (((uintptr_t)ptr) & 15u) == 0u) {
+        int n4 = n >> 2;
+        rad_zero_f32_v4_k<<<dim3((n4 + 255) / 256), dim3(256), 0, s>>>(reinterpret_cast<float4*>(ptr), n4);
+    } else {
+        rad_zero_f32_k<<<dim3((n + 255) / 256), dim3(256), 0, s>>>(ptr, n);
+    }
     return 0;
 }
