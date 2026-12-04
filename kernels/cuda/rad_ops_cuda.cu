@@ -1872,8 +1872,12 @@ int rad_gemm_bf16(void* s_v, const uint16_t* w, const float* x, float* y, int n,
         CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP);
     return 0;
 }
+int rad_cuda_try_gemm_f32_w16(void* s_v, const float* w, const float* x, float* y, int n, int k, int b);
 int rad_gemm_f32(void* s_v, const float* w, const float* x, float* y, int n, int k, int b) {
     cudaStream_t s = (cudaStream_t)s_v;
+    if (b <= 16 && rad_cuda_try_gemm_f32_w16(s_v, w, x, y, n, k, b) == 0) {
+        return 0;
+    }
     if (b <= 64 || n <= 64) {
         cu_gemm_f32_small_k<<<dim3((n + 3) / 4, b), dim3(128), 0, s>>>(w, x, y, n, k, b);
         return 0;

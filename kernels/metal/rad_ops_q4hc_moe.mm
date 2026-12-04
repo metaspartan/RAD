@@ -223,6 +223,15 @@ int rad_llm_gdn_conv_silu_multi(hipStream_t s, const float* qkv, const float* co
     return 0;
 }
 
+static inline int qm_mtl_gdn_state_f16() {
+    static int v = -1;
+    if (v < 0) {
+        const char* ev = getenv("RAD_GDN_STATE_F16");
+        v = (ev && ev[0] == '0') ? 0 : 1;
+    }
+    return v;
+}
+
 int rad_llm_gdn_recur_norm_gate_multi(hipStream_t s, const float* qkv_conv, const float* z, const float* alpha, const float* beta, const float* ssm_a, const float* ssm_dt, const float* ssm_norm, float* const* ssm_ptrs, float* out, int n_k_heads, int n_v_heads, int head_dim, int b, float eps) {
     int nk = (n_k_heads < 0) ? -n_k_heads : n_k_heads;
     int conv_dim = nk * head_dim * 2 + n_v_heads * head_dim;
@@ -233,15 +242,17 @@ int rad_llm_gdn_recur_norm_gate_multi(hipStream_t s, const float* qkv_conv, cons
         }
         return 0;
     }
-    uint32_t row_tgs = qm_cdiv(head_dim, 32);
+    int hd_arg = qm_mtl_gdn_state_f16() ? -128 : 128;
     for (int off = 0; off < b; off += 8) {
         int nb = (b - off > 8) ? 8 : (b - off);
-        const void* bufs[14] = {
+        const void* bufs[16] = {
             qkv_conv + (size_t)off * conv_dim,
+            z + (size_t)off * v_dim,
             alpha + (size_t)off * n_v_heads,
             beta + (size_t)off * n_v_heads,
             ssm_a,
             ssm_dt,
+            ssm_norm,
             out + (size_t)off * v_dim,
             ssm_ptrs[off + 0],
             ssm_ptrs[off + (nb > 1 ? 1 : 0)],
@@ -252,12 +263,9 @@ int rad_llm_gdn_recur_norm_gate_multi(hipStream_t s, const float* qkv_conv, cons
             ssm_ptrs[off + (nb > 6 ? 6 : 0)],
             ssm_ptrs[off + (nb > 7 ? 7 : 0)],
         };
-        GdnRecurMultiParamsHost p{n_k_heads, n_v_heads, head_dim, nb, eps};
-        rad_mtl_dispatch(s, "mtl_rad_llm_gdn_recur_multi8", row_tgs, (uint32_t)n_v_heads, (uint32_t)nb, 128, 1, 1, bufs, 14, &p, sizeof(p));
+        GdnRecurMultiParamsHost p{n_k_heads, n_v_heads, hd_arg, nb, eps};
+        rad_mtl_dispatch(s, "mtl_llm_gdn_recur_norm_gate_multi8_128", (uint32_t)n_v_heads, (uint32_t)nb, 1, 512, 1, 1, bufs, 16, &p, sizeof(p));
     }
-    const void* nbufs[3] = {out, z, ssm_norm};
-    GdnRecurMultiParamsHost np{n_k_heads, n_v_heads, head_dim, b, eps};
-    rad_mtl_dispatch(s, "mtl_rad_llm_gdn_norm_gate", (uint32_t)n_v_heads, (uint32_t)b, 1, 32, 1, 1, nbufs, 3, &np, sizeof(np));
     return 0;
 }
 
@@ -781,8 +789,9 @@ int rad_mtl_try_gdn_chunk32(
     NaxGdnChunkHost p{n_k_heads, n_v_heads, b, n_chunks, eps < 0.0f ? -eps : eps};
     const void* b1[11] = {qkv_conv, alpha, beta, ssm_a, ssm_dt, w_buf, u_buf, q_buf, k_buf, m_buf, dec_buf};
     rad_mtl_dispatch(s, "mtl_nax_gdn_chunk32_prep", (uint32_t)n_chunks, (uint32_t)n_v_heads, 1, 128, 1, 1, b1, 11, &p, sizeof(p));
+    NaxGdnChunkHost ps{n_k_heads, qm_mtl_gdn_state_f16() ? -n_v_heads : n_v_heads, b, n_chunks, eps < 0.0f ? -eps : eps};
     const void* b2[8] = {w_buf, u_buf, q_buf, k_buf, m_buf, dec_buf, ssm_state, out};
-    rad_mtl_dispatch(s, "mtl_nax_gdn_chunk32_state", 8, (uint32_t)n_v_heads, 1, 128, 1, 1, b2, 8, &p, sizeof(p));
+    rad_mtl_dispatch(s, "mtl_nax_gdn_chunk32_state", 8, (uint32_t)n_v_heads, 1, 128, 1, 1, b2, 8, &ps, sizeof(ps));
     return 1;
 }
 

@@ -1402,8 +1402,21 @@ int rad_llm_moe_group_experts(void* s_v, const int* d_itop, int* d_act_exps, int
     return 0;
 }
 
+int rad_cuda_moe_gu_act_wmma_q4_0(
+    void* s_v, const uint8_t* w_gate_exps, const uint8_t* w_up_exps, const void* xq,
+    const int* d_act_exps, const int* d_exp_offsets, const int* d_exp_pairs, const int* d_n_act,
+    void* act_q8, int n_ff, int k_dim, int topk, int gy, int act_kind);
+
+int rad_cuda_moe_dn_wmma_q4_0(
+    void* s_v, const uint8_t* w_down_exps, const void* act_q8, const float* d_wtop,
+    const int* d_act_exps, const int* d_exp_offsets, const int* d_exp_pairs, const int* d_n_act,
+    float* out_f32, int n_embd, int n_ff, int topk, int gy);
+
 int rad_llm_moe_gu_act_grouped_q4_0(void* s_v, const uint8_t* w_gate_exps, const uint8_t* w_up_exps, const void* xq, const int* d_act_exps, const int* d_exp_offsets, const int* d_exp_pairs, const int* d_n_act, void* act_q8, int n_ff, int k_dim, int topk, int n_exp, int total_pairs, int act_kind) {
     int gy = (n_exp < total_pairs) ? n_exp : total_pairs;
+    if (total_pairs >= n_exp * 2 && (n_ff & 31) == 0 && (k_dim & 31) == 0) {
+        return rad_cuda_moe_gu_act_wmma_q4_0(s_v, w_gate_exps, w_up_exps, xq, d_act_exps, d_exp_offsets, d_exp_pairs, d_n_act, act_q8, n_ff, k_dim, topk, gy, act_kind);
+    }
     rad_llm_moe_gu_act_grouped_q4_0_k<<<dim3((n_ff + 31) / 32, gy), dim3(256), 0, (cudaStream_t)s_v>>>(
         w_gate_exps, w_up_exps, reinterpret_cast<const q8_1_blk_qm*>(xq),
         d_act_exps, d_exp_offsets, d_exp_pairs, d_n_act,
@@ -1412,8 +1425,11 @@ int rad_llm_moe_gu_act_grouped_q4_0(void* s_v, const uint8_t* w_gate_exps, const
 }
 
 int rad_llm_moe_dn_grouped_q4_0(void* s_v, const uint8_t* w_down_exps, const void* act_q8, const float* d_wtop, const int* d_act_exps, const int* d_exp_offsets, const int* d_exp_pairs, const int* d_n_act, float* out_f32, int n_embd, int n_ff, int topk, int n_exp, int total_pairs) {
-    int rows_per_blk = ((n_ff >> 5) <= 16) ? 16 : 8;
     int gy = (n_exp < total_pairs) ? n_exp : total_pairs;
+    if (total_pairs >= n_exp * 2 && (n_embd & 31) == 0 && (n_ff & 31) == 0) {
+        return rad_cuda_moe_dn_wmma_q4_0(s_v, w_down_exps, act_q8, d_wtop, d_act_exps, d_exp_offsets, d_exp_pairs, d_n_act, out_f32, n_embd, n_ff, topk, gy);
+    }
+    int rows_per_blk = ((n_ff >> 5) <= 16) ? 16 : 8;
     rad_llm_moe_dn_grouped_q4_0_k<<<dim3((n_embd + rows_per_blk - 1) / rows_per_blk, gy), dim3(256), 0, (cudaStream_t)s_v>>>(
         w_down_exps, reinterpret_cast<const q8_1_blk_qm*>(act_q8), d_wtop,
         d_act_exps, d_exp_offsets, d_exp_pairs, d_n_act, out_f32, n_embd, n_ff, topk);
@@ -1594,7 +1610,15 @@ int rad_llm_gdn_conv_silu_multi(void* s_v, const float* qkv, const float* conv_w
     return 0;
 }
 
+int rad_cuda_gdn_recur_norm_gate_multi_128(
+    void* s_v, const float* qkv_conv, const float* z, const float* alpha, const float* beta,
+    const float* ssm_a, const float* ssm_dt, const float* ssm_norm, float* const* ssm_ptrs,
+    float* out, int n_k_heads, int n_v_heads, int b, float eps);
+
 int rad_llm_gdn_recur_norm_gate_multi(void* s_v, const float* qkv_conv, const float* z, const float* alpha, const float* beta, const float* ssm_a, const float* ssm_dt, const float* ssm_norm, float* const* ssm_ptrs, float* out, int n_k_heads, int n_v_heads, int head_dim, int b, float eps) {
+    if (head_dim == 128) {
+        return rad_cuda_gdn_recur_norm_gate_multi_128(s_v, qkv_conv, z, alpha, beta, ssm_a, ssm_dt, ssm_norm, ssm_ptrs, out, n_k_heads, n_v_heads, b, eps);
+    }
     cudaStream_t s = (cudaStream_t)s_v;
     int nk = n_k_heads < 0 ? -n_k_heads : n_k_heads;
     int conv_dim = nk * head_dim * 2 + n_v_heads * head_dim;

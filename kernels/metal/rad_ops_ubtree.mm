@@ -134,13 +134,28 @@ int rad_llm_gdn_conv_silu_tree(
     return 0;
 }
 
+static inline int ubt_mtl_gdn_state_f16() {
+    static int v = -1;
+    if (v < 0) {
+        const char* ev = getenv("RAD_GDN_STATE_F16");
+        v = (ev && ev[0] == '0') ? 0 : 1;
+    }
+    return v;
+}
+
 int rad_llm_gdn_recur_tree(
     hipStream_t s, const float* qkv_conv, const float* z, const float* alpha, const float* beta,
     const float* ssm_a, const float* ssm_dt, const float* ssm_norm,
     const float* ssm_state, float* tree_ssm, const int* d_tree_parent,
     float* out, int n_k_heads, int n_v_heads, int head_dim, int b, float eps
 ) {
-    UbtGdnRecurParams p{n_k_heads, n_v_heads, head_dim, b, eps};
+    int hd_arg = (head_dim == 128 && ubt_mtl_gdn_state_f16()) ? -128 : head_dim;
+    UbtGdnRecurParams p{n_k_heads, n_v_heads, hd_arg, b, eps};
+    if (head_dim == 128) {
+        const void* bf[11] = {qkv_conv, z, alpha, beta, ssm_a, ssm_dt, ssm_norm, ssm_state, tree_ssm, d_tree_parent, out};
+        rad_mtl_dispatch(s, "mtl_llm_gdn_recur_norm_gate_tree_128", (uint32_t)n_v_heads, 1, 1, 512, 1, 1, bf, 11, &p, sizeof(p));
+        return 0;
+    }
     const void* b1[9] = {qkv_conv, alpha, beta, ssm_a, ssm_dt, ssm_state, tree_ssm, d_tree_parent, out};
     rad_mtl_dispatch(s, "mtl_llm_gdn_recur_tree", ubt_cdiv(head_dim, 32), (uint32_t)n_v_heads, 1, 128, 1, 1, b1, 9, &p, sizeof(p));
     const void* b2[3] = {out, z, ssm_norm};
@@ -157,7 +172,8 @@ int rad_llm_gdn_commit_path(
     UbtGdnConvParams pc{conv_dim, d_conv, n_acc};
     const void* b1[3] = {qkv_raw, d_path, conv_state};
     rad_mtl_dispatch(s, "mtl_llm_gdn_commit_conv", ubt_cdiv(conv_dim, 256), 1, 1, 256, 1, 1, b1, 3, &pc, sizeof(pc));
-    UbtGdnRecurParams pr{n_k_heads, n_v_heads, head_dim, n_acc, eps};
+    int hd_arg = (head_dim == 128 && ubt_mtl_gdn_state_f16()) ? -128 : head_dim;
+    UbtGdnRecurParams pr{n_k_heads, n_v_heads, hd_arg, n_acc, eps};
     const void* b2[7] = {qkv_conv, alpha, beta, ssm_a, ssm_dt, d_path, ssm_state};
     rad_mtl_dispatch(s, "mtl_llm_gdn_commit_ssm", ubt_cdiv(head_dim, 32), (uint32_t)n_v_heads, 1, 128, 1, 1, b2, 7, &pr, sizeof(pr));
     return 0;

@@ -1109,4 +1109,33 @@ extern "C" {
         k_dim: i32,
         b: i32,
     ) -> i32;
+    pub fn rad_llm_q2u_subset_pack(
+        s: HipStream,
+        w_exact: *const u8,
+        n_vocab: i32,
+        k_dim: i32,
+        d_sub_ids: *const i32,
+        n_sub: i32,
+        start_idx: i32,
+    ) -> i32;
+    pub fn rad_llm_lm_head_screen_sample(
+        s: HipStream,
+        w_exact: *const u8,
+        w_fmt: i32,
+        xq: *const core::ffi::c_void,
+        x_f32: *const f32,
+        n_vocab: i32,
+        k_dim: i32,
+        b: i32,
+        use_subset: i32,
+        n_sub: i32,
+        softcap: f32,
+        temp: f32,
+        top_k: i32,
+        top_p: f32,
+        min_p: f32,
+        seed: u64,
+        d_tok_out: *mut i32,
+        d_conf_out: *mut f32,
+    ) -> i32;
 }

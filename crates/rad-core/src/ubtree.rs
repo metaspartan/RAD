@@ -239,7 +239,7 @@ impl UBTreeDrafter {
             let evict_alpha = std::env::var("RAD_EVICT_ALPHA")
                 .ok()
                 .and_then(|v| v.parse::<f32>().ok())
-                .unwrap_or(0.0f32);
+                .unwrap_or_else(|| if block_size == 8 { 0.95f32 } else { 0.0f32 });
             Some(DFlash2CodebookSelector {
                 hidden_proj,
                 pred_cb,
@@ -429,7 +429,7 @@ impl UBTreeDrafter {
     }
 
     pub fn propose_suffix(&self, anchor_tok: i32, max_len: usize) -> Option<UBTreeProposal> {
-        let cap = max_len.clamp(1, 31);
+        let cap = max_len.clamp(1, 15);
         let suf = self.suffix.propose(cap)?;
         let n = 1 + suf.len();
         let mut tokens = Vec::with_capacity(n);
@@ -741,19 +741,29 @@ impl UBTreeDrafter {
         let h_pred_ptr = unsafe { (self.h_out.ptr as *const f32).add(n_embd) };
         if let Some(ref mut df2) = self.df2_selector {
             df2.hidden_proj.matmul(s, h_pred_ptr, self.xq_buf.ptr, df2.h_proj.ptr as *mut f32, depth_count)?;
-            unsafe { rad_hip::hipStreamSynchronize(s) };
-            let (unary_vals_64, cand_ids_64) = target.lm_head_topk64_dev(h_pred_ptr, depth_count)?;
-            let mut cids16 = vec![0i32; depth_count * 16];
-            let mut cvals16 = vec![0.0f32; depth_count * 16];
-            for d in 0..depth_count {
-                cids16[d * 16..(d + 1) * 16].copy_from_slice(&cand_ids_64[d * 64..d * 64 + 16]);
-                cvals16[d * 16..(d + 1) * 16].copy_from_slice(&unary_vals_64[d * 64..d * 64 + 16]);
-            }
-            let ib = unsafe { std::slice::from_raw_parts(cids16.as_ptr() as *const u8, cids16.len() * 4) };
-            let vb = unsafe { std::slice::from_raw_parts(cvals16.as_ptr() as *const u8, cvals16.len() * 4) };
             let ab = unsafe { std::slice::from_raw_parts(&anchor_tok as *const i32 as *const u8, 4) };
-            dev_copy_from(&mut df2.d_cand_ids, ib, Some(s))?;
-            dev_copy_from(&mut df2.d_cand_vals, vb, Some(s))?;
+            let screened = target.try_lm_head_screen_topk16_on(
+                s,
+                h_pred_ptr,
+                self.xq_buf.ptr,
+                depth_count,
+                df2.d_cand_ids.ptr as *mut i32,
+                df2.d_cand_vals.ptr as *mut f32,
+            );
+            if !screened {
+                unsafe { rad_hip::hipStreamSynchronize(s) };
+                let (unary_vals_64, cand_ids_64) = target.lm_head_topk64_dev(h_pred_ptr, depth_count)?;
+                let mut cids16 = vec![0i32; depth_count * 16];
+                let mut cvals16 = vec![0.0f32; depth_count * 16];
+                for d in 0..depth_count {
+                    cids16[d * 16..(d + 1) * 16].copy_from_slice(&cand_ids_64[d * 64..d * 64 + 16]);
+                    cvals16[d * 16..(d + 1) * 16].copy_from_slice(&unary_vals_64[d * 64..d * 64 + 16]);
+                }
+                let ib = unsafe { std::slice::from_raw_parts(cids16.as_ptr() as *const u8, cids16.len() * 4) };
+                let vb = unsafe { std::slice::from_raw_parts(cvals16.as_ptr() as *const u8, cvals16.len() * 4) };
+                dev_copy_from(&mut df2.d_cand_ids, ib, Some(s))?;
+                dev_copy_from(&mut df2.d_cand_vals, vb, Some(s))?;
+            }
             dev_copy_from(&mut df2.d_draft_toks, ab, Some(s))?;
             let use_tree = df2.tree_b > 0 || tree_nodes > b;
             if use_tree {

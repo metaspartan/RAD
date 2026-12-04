@@ -1460,16 +1460,28 @@ kernel void mtl_rad_llm_gdn_recur_fast(
     int v_dim = p.n_v_heads * 128;
     int conv_dim = q_dim * 2 + v_dim;
     ulong h_off = ulong(hv) * 16384ul;
-    device float4* sp0 = reinterpret_cast<device float4*>(ssm_state + h_off + ulong(row0 + 0) * 128ul);
-    device float4* sp1 = reinterpret_cast<device float4*>(ssm_state + h_off + ulong(row0 + 1) * 128ul);
-    device float4* sp2 = reinterpret_cast<device float4*>(ssm_state + h_off + ulong(row0 + 2) * 128ul);
-    device float4* sp3 = reinterpret_cast<device float4*>(ssm_state + h_off + ulong(row0 + 3) * 128ul);
-    device float4* sp4 = reinterpret_cast<device float4*>(ssm_state + h_off + ulong(row0 + 4) * 128ul);
-    device float4* sp5 = reinterpret_cast<device float4*>(ssm_state + h_off + ulong(row0 + 5) * 128ul);
-    device float4* sp6 = reinterpret_cast<device float4*>(ssm_state + h_off + ulong(row0 + 6) * 128ul);
-    device float4* sp7 = reinterpret_cast<device float4*>(ssm_state + h_off + ulong(row0 + 7) * 128ul);
-    float4 sr0 = sp0[lane], sr1 = sp1[lane], sr2 = sp2[lane], sr3 = sp3[lane];
-    float4 sr4 = sp4[lane], sr5 = sp5[lane], sr6 = sp6[lane], sr7 = sp7[lane];
+    bool state_f16 = (p.head_dim < 0);
+    float4 sr0, sr1, sr2, sr3, sr4, sr5, sr6, sr7;
+    if (state_f16) {
+        device half* ssm_h = reinterpret_cast<device half*>(ssm_state);
+        sr0 = float4(reinterpret_cast<device half4*>(ssm_h + h_off + ulong(row0 + 0) * 128ul)[lane]);
+        sr1 = float4(reinterpret_cast<device half4*>(ssm_h + h_off + ulong(row0 + 1) * 128ul)[lane]);
+        sr2 = float4(reinterpret_cast<device half4*>(ssm_h + h_off + ulong(row0 + 2) * 128ul)[lane]);
+        sr3 = float4(reinterpret_cast<device half4*>(ssm_h + h_off + ulong(row0 + 3) * 128ul)[lane]);
+        sr4 = float4(reinterpret_cast<device half4*>(ssm_h + h_off + ulong(row0 + 4) * 128ul)[lane]);
+        sr5 = float4(reinterpret_cast<device half4*>(ssm_h + h_off + ulong(row0 + 5) * 128ul)[lane]);
+        sr6 = float4(reinterpret_cast<device half4*>(ssm_h + h_off + ulong(row0 + 6) * 128ul)[lane]);
+        sr7 = float4(reinterpret_cast<device half4*>(ssm_h + h_off + ulong(row0 + 7) * 128ul)[lane]);
+    } else {
+        sr0 = reinterpret_cast<device float4*>(ssm_state + h_off + ulong(row0 + 0) * 128ul)[lane];
+        sr1 = reinterpret_cast<device float4*>(ssm_state + h_off + ulong(row0 + 1) * 128ul)[lane];
+        sr2 = reinterpret_cast<device float4*>(ssm_state + h_off + ulong(row0 + 2) * 128ul)[lane];
+        sr3 = reinterpret_cast<device float4*>(ssm_state + h_off + ulong(row0 + 3) * 128ul)[lane];
+        sr4 = reinterpret_cast<device float4*>(ssm_state + h_off + ulong(row0 + 4) * 128ul)[lane];
+        sr5 = reinterpret_cast<device float4*>(ssm_state + h_off + ulong(row0 + 5) * 128ul)[lane];
+        sr6 = reinterpret_cast<device float4*>(ssm_state + h_off + ulong(row0 + 6) * 128ul)[lane];
+        sr7 = reinterpret_cast<device float4*>(ssm_state + h_off + ulong(row0 + 7) * 128ul)[lane];
+    }
     if (p.B > 0) {
         const device float* qt = qkv_conv;
         float4 qv = reinterpret_cast<const device float4*>(qt + ulong(hk) * 128ul)[lane];
@@ -1518,8 +1530,26 @@ kernel void mtl_rad_llm_gdn_recur_fast(
             qv = qv_n; kv = kv_n; v0 = v0_n; v1 = v1_n; db = db_n;
         }
     }
-    sp0[lane] = sr0; sp1[lane] = sr1; sp2[lane] = sr2; sp3[lane] = sr3;
-    sp4[lane] = sr4; sp5[lane] = sr5; sp6[lane] = sr6; sp7[lane] = sr7;
+    if (state_f16) {
+        device half* ssm_h = reinterpret_cast<device half*>(ssm_state);
+        reinterpret_cast<device half4*>(ssm_h + h_off + ulong(row0 + 0) * 128ul)[lane] = half4(sr0);
+        reinterpret_cast<device half4*>(ssm_h + h_off + ulong(row0 + 1) * 128ul)[lane] = half4(sr1);
+        reinterpret_cast<device half4*>(ssm_h + h_off + ulong(row0 + 2) * 128ul)[lane] = half4(sr2);
+        reinterpret_cast<device half4*>(ssm_h + h_off + ulong(row0 + 3) * 128ul)[lane] = half4(sr3);
+        reinterpret_cast<device half4*>(ssm_h + h_off + ulong(row0 + 4) * 128ul)[lane] = half4(sr4);
+        reinterpret_cast<device half4*>(ssm_h + h_off + ulong(row0 + 5) * 128ul)[lane] = half4(sr5);
+        reinterpret_cast<device half4*>(ssm_h + h_off + ulong(row0 + 6) * 128ul)[lane] = half4(sr6);
+        reinterpret_cast<device half4*>(ssm_h + h_off + ulong(row0 + 7) * 128ul)[lane] = half4(sr7);
+    } else {
+        reinterpret_cast<device float4*>(ssm_state + h_off + ulong(row0 + 0) * 128ul)[lane] = sr0;
+        reinterpret_cast<device float4*>(ssm_state + h_off + ulong(row0 + 1) * 128ul)[lane] = sr1;
+        reinterpret_cast<device float4*>(ssm_state + h_off + ulong(row0 + 2) * 128ul)[lane] = sr2;
+        reinterpret_cast<device float4*>(ssm_state + h_off + ulong(row0 + 3) * 128ul)[lane] = sr3;
+        reinterpret_cast<device float4*>(ssm_state + h_off + ulong(row0 + 4) * 128ul)[lane] = sr4;
+        reinterpret_cast<device float4*>(ssm_state + h_off + ulong(row0 + 5) * 128ul)[lane] = sr5;
+        reinterpret_cast<device float4*>(ssm_state + h_off + ulong(row0 + 6) * 128ul)[lane] = sr6;
+        reinterpret_cast<device float4*>(ssm_state + h_off + ulong(row0 + 7) * 128ul)[lane] = sr7;
+    }
 }
 
 struct RadLlmActFwhtParams { int n; int B; int act_kind; int has_signs; };

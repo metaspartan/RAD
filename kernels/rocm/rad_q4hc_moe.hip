@@ -1622,7 +1622,13 @@ int rad_llm_gdn_conv_silu_multi(hipStream_t s, const float* qkv, const float* co
     return 0;
 }
 
+extern "C" int rad_rocm_gdn_recur_norm_gate_multi_128(hipStream_t s, const float* qkv_conv, const float* z, const float* alpha, const float* beta, const float* ssm_a, const float* ssm_dt, const float* ssm_norm, float* const* ssm_ptrs, float* out, int n_k_heads, int n_v_heads, int b, float eps);
+
 int rad_llm_gdn_recur_norm_gate_multi(hipStream_t s, const float* qkv_conv, const float* z, const float* alpha, const float* beta, const float* ssm_a, const float* ssm_dt, const float* ssm_norm, float* const* ssm_ptrs, float* out, int n_k_heads, int n_v_heads, int head_dim, int b, float eps) {
+    if (head_dim == 128) {
+        rad_rocm_gdn_recur_norm_gate_multi_128(s, qkv_conv, z, alpha, beta, ssm_a, ssm_dt, ssm_norm, ssm_ptrs, out, n_k_heads, n_v_heads, b, eps);
+        return 0;
+    }
     int nk = n_k_heads < 0 ? -n_k_heads : n_k_heads;
     int conv_dim = nk * head_dim * 2 + n_v_heads * head_dim;
     int v_dim = n_v_heads * head_dim;

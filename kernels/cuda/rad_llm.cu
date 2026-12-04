@@ -1836,8 +1836,10 @@ extern "C" __global__ void rad_llm_gdn_conv_silu_b1_k(
 extern "C" __global__ void rad_llm_gdn_recur_k(
     const float* __restrict__ qkv_conv, const float* __restrict__ alpha, const float* __restrict__ beta,
     const float* __restrict__ ssm_a, const float* __restrict__ ssm_dt, float* __restrict__ ssm_state,
-    float* __restrict__ out, int n_k_heads, int n_v_heads, int head_dim, int b_cnt, float eps)
+    float* __restrict__ out, int n_k_heads, int n_v_heads, int head_dim_arg, int b_cnt, float eps)
 {
+    bool state_f16 = (head_dim_arg < 0);
+    int head_dim = state_f16 ? -head_dim_arg : head_dim_arg;
     int sg = threadIdx.x >> 5;
     int lane = threadIdx.x & 31;
     int hv = blockIdx.y;
@@ -1854,11 +1856,24 @@ extern "C" __global__ void rad_llm_gdn_recur_k(
     float sa = ssm_a[hv];
     float dt_b = ssm_dt[hv];
     size_t h_off = (size_t)hv * (size_t)head_dim * (size_t)head_dim;
-    float4* sp0 = reinterpret_cast<float4*>(ssm_state + h_off + (size_t)row0 * (size_t)head_dim);
-    float4* sp1 = reinterpret_cast<float4*>(ssm_state + h_off + (size_t)r1 * (size_t)head_dim);
-    float4* sp2 = reinterpret_cast<float4*>(ssm_state + h_off + (size_t)r2 * (size_t)head_dim);
-    float4* sp3 = reinterpret_cast<float4*>(ssm_state + h_off + (size_t)r3 * (size_t)head_dim);
-    float4 sr0 = sp0[lane], sr1 = sp1[lane], sr2 = sp2[lane], sr3 = sp3[lane];
+    auto ld4 = [&](size_t e_off) -> float4 {
+        if (!state_f16) return reinterpret_cast<const float4*>(ssm_state + e_off)[lane];
+        uint2 v = reinterpret_cast<const uint2*>(reinterpret_cast<const __half*>(ssm_state) + e_off)[lane];
+        const __half2* h = reinterpret_cast<const __half2*>(&v);
+        float2 f0 = __half22float2(h[0]), f1 = __half22float2(h[1]);
+        return make_float4(f0.x, f0.y, f1.x, f1.y);
+    };
+    auto st4 = [&](size_t e_off, float4 v) {
+        if (!state_f16) { reinterpret_cast<float4*>(ssm_state + e_off)[lane] = v; return; }
+        uint2 u; __half2* h = reinterpret_cast<__half2*>(&u);
+        h[0] = __float22half2_rn(make_float2(v.x, v.y));
+        h[1] = __float22half2_rn(make_float2(v.z, v.w));
+        reinterpret_cast<uint2*>(reinterpret_cast<__half*>(ssm_state) + e_off)[lane] = u;
+    };
+    float4 sr0 = ld4(h_off + (size_t)row0 * (size_t)head_dim);
+    float4 sr1 = ld4(h_off + (size_t)r1 * (size_t)head_dim);
+    float4 sr2 = ld4(h_off + (size_t)r2 * (size_t)head_dim);
+    float4 sr3 = ld4(h_off + (size_t)r3 * (size_t)head_dim);
     for (int t = 0; t < b_cnt; ++t) {
         const float* qt = qkv_conv + (size_t)t * (size_t)conv_dim;
         const float4* qh4 = reinterpret_cast<const float4*>(qt + (size_t)hk * (size_t)head_dim);
@@ -1917,80 +1932,51 @@ extern "C" __global__ void rad_llm_gdn_recur_k(
             size_t ob = ((size_t)t * (size_t)n_v_heads + (size_t)hv) * (size_t)head_dim + (size_t)row0;
             if (row0 + 3 < head_dim) {
                 *reinterpret_cast<float4*>(out + ob) = make_float4(y0, y1, y2, y3);
-            } else {
-                out[ob] = y0;
-                if (row0 + 1 < head_dim) out[ob + 1] = y1;
-                if (row0 + 2 < head_dim) out[ob + 2] = y2;
-            }
+            } else { out[ob] = y0; if (row0 + 1 < head_dim) out[ob + 1] = y1; if (row0 + 2 < head_dim) out[ob + 2] = y2; }
         }
     }
-    sp0[lane] = sr0;
-    if (row0 + 1 < head_dim) sp1[lane] = sr1;
-    if (row0 + 2 < head_dim) sp2[lane] = sr2;
-    if (row0 + 3 < head_dim) sp3[lane] = sr3;
+    st4(h_off + (size_t)row0 * (size_t)head_dim, sr0);
+    if (row0 + 1 < head_dim) st4(h_off + (size_t)r1 * (size_t)head_dim, sr1);
+    if (row0 + 2 < head_dim) st4(h_off + (size_t)r2 * (size_t)head_dim, sr2);
+    if (row0 + 3 < head_dim) st4(h_off + (size_t)r3 * (size_t)head_dim, sr3);
 }
 
-extern "C" __global__ void rad_llm_gdn_norm_gate_k(
-    float* __restrict__ out, const float* __restrict__ z, const float* __restrict__ ssm_norm,
-    int n_v_heads, int head_dim, int b_cnt, float eps)
-{
-    int hv = blockIdx.x;
-    int t = blockIdx.y;
-    int lane = threadIdx.x;
+extern "C" __global__ void rad_llm_gdn_norm_gate_k(float* __restrict__ out, const float* __restrict__ z, const float* __restrict__ ssm_norm, int n_v_heads, int head_dim, int b_cnt, float eps) {
+    int hv = blockIdx.x, t = blockIdx.y, lane = threadIdx.x;
     if (hv >= n_v_heads || t >= b_cnt) return;
     size_t base = ((size_t)t * (size_t)n_v_heads + (size_t)hv) * (size_t)head_dim;
     float4* o4 = reinterpret_cast<float4*>(out + base);
-    const float4* z4 = reinterpret_cast<const float4*>(z + base);
-    const float4* w4 = reinterpret_cast<const float4*>(ssm_norm);
-    float4 yv = o4[lane];
+    float4 yv = o4[lane], zv = reinterpret_cast<const float4*>(z + base)[lane], wv = reinterpret_cast<const float4*>(ssm_norm)[lane];
     float ss = yv.x * yv.x + yv.y * yv.y + yv.z * yv.z + yv.w * yv.w;
     for (int off = 16; off > 0; off >>= 1) ss += __shfl_xor_sync(0xffffffffu, ss, off);
     float inv = rsqrtf(ss / (float)head_dim + fabsf(eps));
-    float4 zv = z4[lane];
-    float4 wv = w4[lane];
-    float m0 = (eps < 0.0f) ? 1.0f : zv.x;
-    float m1 = (eps < 0.0f) ? 1.0f : zv.y;
-    float m2 = (eps < 0.0f) ? 1.0f : zv.z;
-    float m3 = (eps < 0.0f) ? 1.0f : zv.w;
-    o4[lane] = make_float4(
-        yv.x * inv * wv.x * (m0 / (1.0f + expf(-zv.x))),
-        yv.y * inv * wv.y * (m1 / (1.0f + expf(-zv.y))),
-        yv.z * inv * wv.z * (m2 / (1.0f + expf(-zv.z))),
-        yv.w * inv * wv.w * (m3 / (1.0f + expf(-zv.w))));
+    float m0 = (eps < 0.0f) ? 1.0f : zv.x, m1 = (eps < 0.0f) ? 1.0f : zv.y, m2 = (eps < 0.0f) ? 1.0f : zv.z, m3 = (eps < 0.0f) ? 1.0f : zv.w;
+    o4[lane] = make_float4(yv.x * inv * wv.x * (m0 / (1.0f + expf(-zv.x))), yv.y * inv * wv.y * (m1 / (1.0f + expf(-zv.y))), yv.z * inv * wv.z * (m2 / (1.0f + expf(-zv.z))), yv.w * inv * wv.w * (m3 / (1.0f + expf(-zv.w))));
 }
 
 int rad_llm_fwht(void* s_v, const float* x, const float* signs, float* y, int dim, int b, int block_size, int inverse, int perm_hd, int perm_nk, int perm_rep) {
-    rad_llm_fwht_k<<<dim3(dim / block_size, b), dim3(256), 0, (cudaStream_t)s_v>>>(
-        x, signs, y, dim, b, block_size, inverse, perm_hd, perm_nk, perm_rep);
-    return 0;
+    rad_llm_fwht_k<<<dim3(dim / block_size, b), dim3(256), 0, (cudaStream_t)s_v>>>(x, signs, y, dim, b, block_size, inverse, perm_hd, perm_nk, perm_rep); return 0;
 }
 int rad_llm_q_gate_split(void* s_v, const float* q_full, float* q_out, float* gate_out, int n_head, int dh, int b) {
-    rad_llm_q_gate_split_k<<<dim3((n_head * dh + 255) / 256, b), dim3(256), 0, (cudaStream_t)s_v>>>(
-        q_full, q_out, gate_out, n_head, dh, b);
-    return 0;
+    rad_llm_q_gate_split_k<<<dim3((n_head * dh + 255) / 256, b), dim3(256), 0, (cudaStream_t)s_v>>>(q_full, q_out, gate_out, n_head, dh, b); return 0;
 }
 int rad_llm_elem_gate_mul(void* s_v, float* attn_out, const float* gate, int n, int b) {
-    rad_llm_elem_gate_mul_k<<<dim3((n + 1023) / 1024, b), dim3(256), 0, (cudaStream_t)s_v>>>(attn_out, gate, n, b);
-    return 0;
+    rad_llm_elem_gate_mul_k<<<dim3((n + 1023) / 1024, b), dim3(256), 0, (cudaStream_t)s_v>>>(attn_out, gate, n, b); return 0;
 }
 int rad_llm_gdn_conv_silu(void* s_v, const float* qkv, const float* conv_w, float* conv_state, float* qkv_out, int conv_dim, int d_conv, int b) {
-    if (b == 1) {
-        rad_llm_gdn_conv_silu_b1_k<<<dim3((conv_dim + 255) / 256), dim3(256), 0, (cudaStream_t)s_v>>>(
-            qkv, conv_w, conv_state, qkv_out, conv_dim, d_conv);
-        return 0;
-    }
-    rad_llm_gdn_conv_silu_k<<<dim3((conv_dim + 255) / 256, b), dim3(256), 0, (cudaStream_t)s_v>>>(
-        qkv, conv_w, conv_state, qkv_out, conv_dim, d_conv, b);
-    rad_llm_gdn_conv_state_upd_k<<<dim3((conv_dim + 255) / 256), dim3(256), 0, (cudaStream_t)s_v>>>(
-        qkv, conv_state, conv_dim, d_conv, b);
-    return 0;
+    if (b == 1) { rad_llm_gdn_conv_silu_b1_k<<<dim3((conv_dim + 255) / 256), dim3(256), 0, (cudaStream_t)s_v>>>(qkv, conv_w, conv_state, qkv_out, conv_dim, d_conv); return 0; }
+    rad_llm_gdn_conv_silu_k<<<dim3((conv_dim + 255) / 256, b), dim3(256), 0, (cudaStream_t)s_v>>>(qkv, conv_w, conv_state, qkv_out, conv_dim, d_conv, b);
+    rad_llm_gdn_conv_state_upd_k<<<dim3((conv_dim + 255) / 256), dim3(256), 0, (cudaStream_t)s_v>>>(qkv, conv_state, conv_dim, d_conv, b); return 0;
 }
+int rad_cuda_gdn_recur_norm_gate_b1_128(void* s_v, const float* qkv_conv, const float* z, const float* alpha, const float* beta, const float* ssm_a, const float* ssm_dt, const float* ssm_norm, float* ssm_state, float* out, int n_k_heads, int n_v_heads, float eps);
+int rad_cuda_gdn_recur_chunk32(void* s_v, const float* qkv_conv, const float* alpha, const float* beta, const float* ssm_a, const float* ssm_dt, float* ssm_state, float* out, int n_k_heads, int n_v_heads, int head_dim, int b, float eps);
+int rad_cuda_gdn_state_f16_flag();
 int rad_llm_gdn_recur_norm_gate(void* s_v, const float* qkv_conv, const float* z, const float* alpha, const float* beta, const float* ssm_a, const float* ssm_dt, const float* ssm_norm, float* ssm_state, float* out, int n_k_heads, int n_v_heads, int head_dim, int b, float eps) {
-    rad_llm_gdn_recur_k<<<dim3((head_dim + 15) / 16, n_v_heads), dim3(128), 0, (cudaStream_t)s_v>>>(
-        qkv_conv, alpha, beta, ssm_a, ssm_dt, ssm_state, out, n_k_heads, n_v_heads, head_dim, b, fabsf(eps));
-    rad_llm_gdn_norm_gate_k<<<dim3(n_v_heads, b), dim3(32), 0, (cudaStream_t)s_v>>>(
-        out, z, ssm_norm, n_v_heads, head_dim, b, eps);
-    return 0;
+    if (b == 1 && head_dim == 128) return rad_cuda_gdn_recur_norm_gate_b1_128(s_v, qkv_conv, z, alpha, beta, ssm_a, ssm_dt, ssm_norm, ssm_state, out, n_k_heads, n_v_heads, eps);
+    if (b < 32 || head_dim != 128 || rad_cuda_gdn_recur_chunk32(s_v, qkv_conv, alpha, beta, ssm_a, ssm_dt, ssm_state, out, n_k_heads, n_v_heads, head_dim, b, eps) != 0) {
+        int hd_arg = (head_dim == 128 && rad_cuda_gdn_state_f16_flag()) ? -128 : head_dim;
+        rad_llm_gdn_recur_k<<<dim3((head_dim + 15) / 16, n_v_heads), dim3(128), 0, (cudaStream_t)s_v>>>(qkv_conv, alpha, beta, ssm_a, ssm_dt, ssm_state, out, n_k_heads, n_v_heads, hd_arg, b, fabsf(eps));
+    }
+    rad_llm_gdn_norm_gate_k<<<dim3(n_v_heads, b), dim3(32), 0, (cudaStream_t)s_v>>>(out, z, ssm_norm, n_v_heads, head_dim, b, eps); return 0;
 }
-
 }

@@ -45,6 +45,7 @@ SRCS=(
   rad_tq.hip
   rad_q4hc_moe.hip
   rad_q4_prefill.hip
+  rad_q2u_lm.hip
   rad_flux.hip
   rad_flux_w8.hip
 )

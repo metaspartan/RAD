@@ -1653,10 +1653,26 @@ static size_t g_gdn_wy_cap = 0;
 
 extern int rad_mtl_try_gdn_chunk32(hipStream_t s, const float* qkv_conv, const float* alpha, const float* beta, const float* ssm_a, const float* ssm_dt, float* ssm_state, float* out, int n_k_heads, int n_v_heads, int head_dim, int b, float eps);
 
+static inline int mtl_gdn_state_f16() {
+    static int v = -1;
+    if (v < 0) {
+        const char* ev = getenv("RAD_GDN_STATE_F16");
+        v = (ev && ev[0] == '0') ? 0 : 1;
+    }
+    return v;
+}
+
 int rad_llm_gdn_recur_norm_gate(hipStream_t s, const float* qkv_conv, const float* z, const float* alpha, const float* beta, const float* ssm_a, const float* ssm_dt, const float* ssm_norm, float* ssm_state, float* out, int n_k_heads, int n_v_heads, int head_dim, int b, float eps) {
+    int hd_arg = (head_dim == 128 && mtl_gdn_state_f16()) ? -128 : head_dim;
+    if (b == 1 && head_dim == 128) {
+        RadLlmGdnRecurParamsExt pf{n_k_heads, n_v_heads, hd_arg, 1, eps};
+        const void* bf[9] = {qkv_conv, z, alpha, beta, ssm_a, ssm_dt, ssm_norm, ssm_state, out};
+        rad_mtl_dispatch(s, "mtl_llm_gdn_recur_norm_gate_b1_128", (uint32_t)n_v_heads, 1, 1, 512, 1, 1, bf, 9, &pf, sizeof(pf));
+        return 0;
+    }
     int nk = (n_k_heads < 0) ? -n_k_heads : n_k_heads;
     RadLlmGdnRecurParamsExt pr_qk{nk, n_v_heads, head_dim, b, fabsf(eps)};
-    RadLlmGdnRecurParamsExt pr{n_k_heads, n_v_heads, head_dim, b, fabsf(eps)};
+    RadLlmGdnRecurParamsExt pr{n_k_heads, n_v_heads, hd_arg, b, fabsf(eps)};
     RadLlmGdnRecurParamsExt p{nk, n_v_heads, head_dim, b, eps};
     if (rad_mtl_try_gdn_chunk32(s, qkv_conv, alpha, beta, ssm_a, ssm_dt, ssm_state, out, n_k_heads, n_v_heads, head_dim, b, eps)) {
     } else if (b >= 16 && head_dim == 128) {
@@ -1944,39 +1960,29 @@ int rad_mtl_moe_dn_b1_tp_sp2(hipStream_t s, const uint8_t* w, const float* scale
     return 0;
 }
 
+extern "C" void rad_mtl_q2u_lm_clear();
+
 int rad_cache_clear() {
     rad_bridge_cache_clear();
+    rad_mtl_q2u_lm_clear();
     for (auto& kv : g_moe_w8_cache) { if (kv.second.wi8) hipFree(kv.second.wi8); if (kv.second.sw) hipFree(kv.second.sw); }
-    g_moe_w8_cache.clear();
-    g_moe_w8_bytes = 0;
+    g_moe_w8_cache.clear(); g_moe_w8_bytes = 0;
     for (auto& kv : g_vae_wf16_cache) if (kv.second) hipFree(kv.second);
     g_vae_wf16_cache.clear();
     for (auto& kv : g_vae_wi8_cache) { if (kv.second.wi8) hipFree(kv.second.wi8); if (kv.second.sw) hipFree(kv.second.sw); }
     g_vae_wi8_cache.clear();
     for (auto& kv : g_q8_to_i8_cache) { if (kv.second.wi8) hipFree(kv.second.wi8); if (kv.second.sw) hipFree(kv.second.sw); }
     g_q8_to_i8_cache.clear();
-    for (auto& kv : g_q2_soa) {
-        if (kv.second.wsoa) hipFree(kv.second.wsoa);
-        if (kv.second.wt4) hipFree(kv.second.wt4);
-        if (kv.second.wi8) hipFree(kv.second.wi8);
-        if (kv.second.di8) hipFree(kv.second.di8);
-        if (kv.second.sw) hipFree(kv.second.sw);
-    }
-    g_q2_soa.clear();
-    g_q2_wi8_cached_bytes = 0;
+    for (auto& kv : g_q2_soa) { if (kv.second.wsoa) hipFree(kv.second.wsoa); if (kv.second.wt4) hipFree(kv.second.wt4); if (kv.second.wi8) hipFree(kv.second.wi8); if (kv.second.di8) hipFree(kv.second.di8); if (kv.second.sw) hipFree(kv.second.sw); }
+    g_q2_soa.clear(); g_q2_wi8_cached_bytes = 0;
     for (auto& kv : g_q8_to_soa_cache) if (kv.second) hipFree(kv.second);
     g_q8_to_soa_cache.clear();
     for (auto& kv : g_nonnax_wf16_cache) if (kv.second) hipFree(kv.second);
-    g_nonnax_wf16_cache.clear();
-    g_nonnax_wf16_bytes = 0;
-    g_nonnax_xh_tag = nullptr;
+    g_nonnax_wf16_cache.clear(); g_nonnax_wf16_bytes = 0; g_nonnax_xh_tag = nullptr;
     return 0;
 }
-
 int rad_attn_uni_ex(hipStream_t s, const float* q, const float* r, const float* sinks, const float* rel_bias, const void* kc, const void* vc, const uint16_t* ks, const uint16_t* vs, const float* gate, const int* d_pos0, const int* d_seq_ids, void* out_buf, int n_head, int n_head_kv, int dh, int d_rel, int rel_extent, int swa_window, int is_swa, int max_ctx, int b, int is_q8kv, int out_q8, int is_multi);
-
 int rad_attn_multi_gated_flash_q8(hipStream_t s, const float* q, const float* r, const float* sinks, const float* rel_bias, const uint16_t* kc_pool, const uint16_t* vc_pool, const float* gate, const int* d_seq_ids, const int* d_positions, void* out_q8, int n_head, int n_head_kv, int dh, int d_rel, int rel_extent, int swa_window, int is_swa, int max_ctx, int n_users, int k_len) {
     return rad_attn_uni_ex(s, q, r, sinks, rel_bias, kc_pool, vc_pool, nullptr, nullptr, gate, d_positions, d_seq_ids, out_q8, n_head, n_head_kv, dh, d_rel, rel_extent, swa_window, is_swa, max_ctx, n_users * k_len, 0, 1, k_len);
 }
-
 }

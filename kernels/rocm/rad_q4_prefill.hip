@@ -684,7 +684,7 @@ __global__ void rocm_gdn_chunk32_state_wmma_k(
     const float* __restrict__ decay_buf,
     float* __restrict__ ssm_state,
     float* __restrict__ out,
-    int n_v_heads, int b_cnt, int n_chunks)
+    int n_v_heads, int b_cnt, int n_chunks, int state_f16)
 {
     int r_blk = blockIdx.x;
     int hv = blockIdx.y;
@@ -705,10 +705,19 @@ __global__ void rocm_gdn_chunk32_state_wmma_k(
     __shared__ _Float16 sm_M[32][32];
 
     size_t h_off = (size_t)hv * 16384u;
-    for (int r = 0; r < 32; ++r) {
-        float sv = ssm_state[h_off + (size_t)(row0 + r) * 128u + tid];
-        sm_S[r][tid] = sv;
-        sm_Sh[r][tid] = (_Float16)sv;
+    if (state_f16) {
+        const _Float16* ssm_h = reinterpret_cast<const _Float16*>(ssm_state);
+        for (int r = 0; r < 32; ++r) {
+            _Float16 sv = ssm_h[h_off + (size_t)(row0 + r) * 128u + tid];
+            sm_S[r][tid] = (float)sv;
+            sm_Sh[r][tid] = sv;
+        }
+    } else {
+        for (int r = 0; r < 32; ++r) {
+            float sv = ssm_state[h_off + (size_t)(row0 + r) * 128u + tid];
+            sm_S[r][tid] = sv;
+            sm_Sh[r][tid] = (_Float16)sv;
+        }
     }
     __syncthreads();
 
@@ -808,8 +817,15 @@ __global__ void rocm_gdn_chunk32_state_wmma_k(
         __syncthreads();
     }
 
-    for (int r = 0; r < 32; ++r) {
-        ssm_state[h_off + (size_t)(row0 + r) * 128u + tid] = sm_S[r][tid];
+    if (state_f16) {
+        _Float16* ssm_h = reinterpret_cast<_Float16*>(ssm_state);
+        for (int r = 0; r < 32; ++r) {
+            ssm_h[h_off + (size_t)(row0 + r) * 128u + tid] = (_Float16)sm_S[r][tid];
+        }
+    } else {
+        for (int r = 0; r < 32; ++r) {
+            ssm_state[h_off + (size_t)(row0 + r) * 128u + tid] = sm_S[r][tid];
+        }
     }
 }
 
@@ -853,9 +869,11 @@ extern "C" int rad_rocm_gdn_recur_chunk32(
         qkv_conv, alpha, beta, ssm_a, ssm_dt,
         W_buf, U_buf, Q_buf, K_buf, M_buf, decay_buf,
         n_k_heads, n_v_heads, b, n_chunks, fabsf(eps));
+    extern int rad_rocm_gdn_state_f16_flag();
+    int sf16 = rad_rocm_gdn_state_f16_flag();
     rocm_gdn_chunk32_state_wmma_k<<<dim3(4, n_v_heads), dim3(128), 0, s>>>(
         W_buf, U_buf, Q_buf, K_buf, M_buf, decay_buf,
-        ssm_state, out, n_v_heads, b, n_chunks);
+        ssm_state, out, n_v_heads, b, n_chunks, sf16);
     return 1;
 }
 

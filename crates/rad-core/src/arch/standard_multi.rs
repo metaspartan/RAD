@@ -22,6 +22,7 @@ pub(super) struct StdMultiState {
     pub(super) logits_multi: DevBuf,
     pub(super) d_args_multi: DevBuf,
     pub(super) last_b: usize,
+    pub(super) logits_screened: bool,
 }
 
 impl StandardLlm {
@@ -132,6 +133,7 @@ impl StandardLlm {
             logits_multi,
             d_args_multi,
             last_b: 0,
+            logits_screened: false,
         });
         Ok(cap)
     }
@@ -189,6 +191,24 @@ impl StandardLlm {
     }
 
     pub fn copy_logits_multi(&mut self, idx: usize) -> Result<Vec<f32>> {
+        let need_mat = self.multi.as_ref().map(|m| m.logits_screened).unwrap_or(false);
+        if need_mat {
+            let b = self.multi.as_ref().map(|m| m.last_b).unwrap_or(0);
+            if b > 0 {
+                let s = self.stream;
+                let skip_out_norm = self.hc.as_ref().map(|h| h.out_norm.is_some()).unwrap_or(false);
+                let base_head_ptr = if skip_out_norm { self.cur.ptr as *const f32 } else { self.norm_buf.ptr as *const f32 };
+                let head_x_ptr = if self.rot_lm_head && self.hadamard.is_some() { self.rot_buf.ptr as *const f32 } else { base_head_ptr };
+                let logits_ptr = self.multi.as_ref().unwrap().logits_multi.ptr as *mut f32;
+                if let Some(ref head) = self.lm_head {
+                    head.matmul(s, head_x_ptr, self.xq_buf.ptr, logits_ptr, b)?;
+                    unsafe { rad_hip::hipStreamSynchronize(s) };
+                }
+            }
+            if let Some(ref mut m) = self.multi {
+                m.logits_screened = false;
+            }
+        }
         let m = self.multi.as_ref().ok_or_else(|| anyhow::anyhow!("multi not enabled"))?;
         if idx >= m.last_b {
             anyhow::bail!("logits idx {idx} out of range ({})", m.last_b);
@@ -912,31 +932,72 @@ impl StandardLlm {
         let (logits_ptr, args_ptr) = {
             let m = self.multi.as_mut().unwrap();
             m.last_b = b;
+            m.logits_screened = false;
             (m.logits_multi.ptr as *mut f32, m.d_args_multi.ptr as *mut i32)
         };
-        if let Some(ref head) = self.lm_head {
-            if head_q8_ready {
-                head.matmul_prequant(s, self.xq_buf.ptr, head_x_ptr, logits_ptr, b)?;
-            } else {
-                head.matmul(s, head_x_ptr, self.xq_buf.ptr, logits_ptr, b)?;
-            }
-        } else {
-            unsafe {
-                if self.tok_embd_fmt == 41 {
-                    ops_ext::rad_llm_gemm_q1_0(s, self.tok_embd.ptr as *const u8, head_x_ptr, logits_ptr, self.cfg.vocab_size as i32, n_embd, b as i32);
-                } else if self.tok_embd_fmt == 42 {
-                    ops_ext::rad_llm_gemm_q2_0(s, self.tok_embd.ptr as *const u8, head_x_ptr, logits_ptr, self.cfg.vocab_size as i32, n_embd, b as i32);
-                } else if self.tok_embd_fmt == 2 {
-                    ops::rad_quantize_q8_1(s, head_x_ptr, self.xq_buf.ptr, n_embd, b as i32);
-                    ops::rad_gemm_q4_0_sudot4(s, self.tok_embd.ptr as *const u8, self.xq_buf.ptr, logits_ptr, self.cfg.vocab_size as i32, n_embd, b as i32);
-                } else {
-                    ops::rad_quantize_q8_1(s, head_x_ptr, self.xq_buf.ptr, n_embd, b as i32);
-                    ops::rad_gemm_q8_0_sudot4(s, self.tok_embd.ptr as *const u8, self.xq_buf.ptr, logits_ptr, self.cfg.vocab_size as i32, n_embd, b as i32);
+        let mut screened_ok = false;
+        if self.can_screen_lm_head(b) {
+            if let Some(ref head) = self.lm_head {
+                if !head_q8_ready && !cfg!(target_os = "macos") {
+                    unsafe { ops::rad_quantize_q8_1(s, head_x_ptr, self.xq_buf.ptr, n_embd, b as i32); }
+                }
+                let rc = unsafe {
+                    ops_ext::rad_llm_lm_head_screen_sample(
+                        s,
+                        head.w.ptr as *const u8,
+                        8,
+                        self.xq_buf.ptr,
+                        head_x_ptr,
+                        self.cfg.vocab_size as i32,
+                        n_embd,
+                        b as i32,
+                        0,
+                        0,
+                        self.cfg.final_logit_softcap,
+                        0.0,
+                        0,
+                        1.0,
+                        0.0,
+                        0,
+                        args_ptr,
+                        std::ptr::null_mut(),
+                    )
+                };
+                if rc == 0 {
+                    screened_ok = true;
+                    if let Some(ref mut m) = self.multi {
+                        m.logits_screened = true;
+                    }
                 }
             }
         }
+        if !screened_ok {
+            if let Some(ref head) = self.lm_head {
+                if head_q8_ready {
+                    head.matmul_prequant(s, self.xq_buf.ptr, head_x_ptr, logits_ptr, b)?;
+                } else {
+                    head.matmul(s, head_x_ptr, self.xq_buf.ptr, logits_ptr, b)?;
+                }
+            } else {
+                unsafe {
+                    if self.tok_embd_fmt == 41 {
+                        ops_ext::rad_llm_gemm_q1_0(s, self.tok_embd.ptr as *const u8, head_x_ptr, logits_ptr, self.cfg.vocab_size as i32, n_embd, b as i32);
+                    } else if self.tok_embd_fmt == 42 {
+                        ops_ext::rad_llm_gemm_q2_0(s, self.tok_embd.ptr as *const u8, head_x_ptr, logits_ptr, self.cfg.vocab_size as i32, n_embd, b as i32);
+                    } else if self.tok_embd_fmt == 2 {
+                        ops::rad_quantize_q8_1(s, head_x_ptr, self.xq_buf.ptr, n_embd, b as i32);
+                        ops::rad_gemm_q4_0_sudot4(s, self.tok_embd.ptr as *const u8, self.xq_buf.ptr, logits_ptr, self.cfg.vocab_size as i32, n_embd, b as i32);
+                    } else {
+                        ops::rad_quantize_q8_1(s, head_x_ptr, self.xq_buf.ptr, n_embd, b as i32);
+                        ops::rad_gemm_q8_0_sudot4(s, self.tok_embd.ptr as *const u8, self.xq_buf.ptr, logits_ptr, self.cfg.vocab_size as i32, n_embd, b as i32);
+                    }
+                }
+            }
+            unsafe {
+                ops::rad_softcap_argmax_batch(s, logits_ptr, self.cfg.final_logit_softcap, self.cfg.vocab_size as i32, self.cfg.vocab_size as i32, args_ptr, b as i32);
+            }
+        }
         unsafe {
-            ops::rad_softcap_argmax_batch(s, logits_ptr, self.cfg.final_logit_softcap, self.cfg.vocab_size as i32, self.cfg.vocab_size as i32, args_ptr, b as i32);
             rad_hip::hipStreamSynchronize(s);
         }
         let mut out_toks = vec![0i32; b];

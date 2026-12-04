@@ -1202,11 +1202,13 @@ int rad_rocm_gemm_q8_w8a8(hipStream_t s, const uint8_t* W, const void* Xq, float
 }
 
 extern "C" void rad_rocm_w16_cache_clear();
+extern "C" void rad_rocm_q2u_lm_clear();
 
 int rad_cache_clear() {
     (void)hipDeviceSynchronize();
     rad_rocm_flux_clear_f16_caches();
     rad_rocm_w16_cache_clear();
+    rad_rocm_q2u_lm_clear();
     for (auto& kv : g_rocm_q4_i8_cache) {
         if (kv.second.w) (void)hipFree(kv.second.w);
         if (kv.second.sw) (void)hipFree(kv.second.sw);

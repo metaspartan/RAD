@@ -7,6 +7,7 @@ pub mod dflash2;
 pub mod dspark;
 pub mod lora;
 pub mod model;
+pub mod mtp_policy;
 pub mod ops;
 pub mod paged_kv;
 pub mod qwen_mtp;

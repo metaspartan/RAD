@@ -1,0 +1,292 @@
+use anyhow::Result;
+use crate::arch::ops_ext;
+use crate::arch::standard::StandardLlm;
+use crate::ops;
+use crate::weights::{dev_copy_to_host, LinearFormat};
+
+impl StandardLlm {
+    pub fn lm_head_topk64_dev(
+        &mut self,
+        hidden_f32: *const f32,
+        n_rows: usize,
+    ) -> Result<(Vec<f32>, Vec<i32>)> {
+        self.ensure_tree_state(n_rows.max(64))?;
+        let s = self.stream;
+        let vocab = self.cfg.vocab_size;
+        let logits_ptr = self.tree_state.as_ref().unwrap().d_tree_logits.ptr as *mut f32;
+        if let Some(ref head) = self.lm_head {
+            head.matmul(s, hidden_f32, self.xq_buf.ptr, logits_ptr, n_rows)?;
+        } else {
+            let n_embd = self.cfg.n_embd as i32;
+            match self.tok_embd_fmt {
+                8 => unsafe {
+                    ops::rad_quantize_q8_1(s, hidden_f32, self.xq_buf.ptr, n_embd, n_rows as i32);
+                    ops::rad_gemm_q8_0_sudot4(s, self.tok_embd.ptr as *const u8, self.xq_buf.ptr, logits_ptr, vocab as i32, n_embd, n_rows as i32);
+                },
+                2 => unsafe {
+                    ops::rad_quantize_q8_1(s, hidden_f32, self.xq_buf.ptr, n_embd, n_rows as i32);
+                    ops::rad_gemm_q4_0_sudot4(s, self.tok_embd.ptr as *const u8, self.xq_buf.ptr, logits_ptr, vocab as i32, n_embd, n_rows as i32);
+                },
+                30 => unsafe {
+                    ops::rad_gemm_bf16(s, self.tok_embd.ptr as *const u16, hidden_f32, logits_ptr, vocab as i32, n_embd, n_rows as i32);
+                },
+                _ => unsafe {
+                    ops::rad_gemm_f32(s, self.tok_embd.ptr as *const f32, hidden_f32, logits_ptr, vocab as i32, n_embd, n_rows as i32);
+                },
+            }
+        }
+        let st = self.tree_state.as_ref().unwrap();
+        unsafe {
+            ops_ext::rad_llm_topk64_rows(
+                s,
+                logits_ptr as *const f32,
+                st.d_topk_vals.ptr as *mut f32,
+                st.d_topk_ids.ptr as *mut i32,
+                vocab as i32,
+                n_rows as i32,
+            );
+            rad_hip::hipStreamSynchronize(s);
+        }
+        let mut vals = vec![0.0f32; n_rows * 64];
+        let mut ids = vec![0i32; n_rows * 64];
+        let vb = unsafe { std::slice::from_raw_parts_mut(vals.as_mut_ptr() as *mut u8, vals.len() * 4) };
+        let ib = unsafe { std::slice::from_raw_parts_mut(ids.as_mut_ptr() as *mut u8, ids.len() * 4) };
+        dev_copy_to_host(&st.d_topk_vals, vb)?;
+        dev_copy_to_host(&st.d_topk_ids, ib)?;
+        Ok((vals, ids))
+    }
+
+    pub fn try_lm_head_screen_topk16_on(
+        &self,
+        s: rad_hip::HipStream,
+        hidden_f32: *const f32,
+        xq_scratch: *mut std::ffi::c_void,
+        n_rows: usize,
+        d_ids_out: *mut i32,
+        d_vals_out: *mut f32,
+    ) -> bool {
+        if !self.can_screen_lm_head(n_rows) {
+            return false;
+        }
+        let head = match self.lm_head.as_ref() {
+            Some(h) => h,
+            None => return false,
+        };
+        let xq_p = if cfg!(target_os = "macos") {
+            std::ptr::null()
+        } else {
+            unsafe { ops::rad_quantize_q8_1(s, hidden_f32, xq_scratch, self.cfg.n_embd as i32, n_rows as i32); }
+            xq_scratch as *const std::ffi::c_void
+        };
+        unsafe {
+            ops_ext::rad_llm_lm_head_screen_sample(
+                s,
+                head.w.ptr as *const u8,
+                8,
+                xq_p,
+                hidden_f32,
+                self.cfg.vocab_size as i32,
+                self.cfg.n_embd as i32,
+                n_rows as i32,
+                0,
+                0,
+                0.0,
+                0.0,
+                -16,
+                1.0,
+                0.0,
+                0,
+                d_ids_out,
+                d_vals_out,
+            ) == 0
+        }
+    }
+
+    pub(super) fn prewarm_q2u_lm_head(&self) {
+        if !self.can_screen_lm_head(1) {
+            return;
+        }
+        if let Some(ref head) = self.lm_head {
+            unsafe {
+                let _ = ops_ext::rad_llm_lm_head_screen_sample(
+                    self.stream,
+                    head.w.ptr as *const u8,
+                    8,
+                    std::ptr::null(),
+                    std::ptr::null(),
+                    self.cfg.vocab_size as i32,
+                    self.cfg.n_embd as i32,
+                    0,
+                    0,
+                    0,
+                    0.0,
+                    0.0,
+                    0,
+                    1.0,
+                    0.0,
+                    0,
+                    std::ptr::null_mut(),
+                    std::ptr::null_mut(),
+                );
+            }
+        }
+    }
+
+    pub fn can_screen_lm_head(&self, b: usize) -> bool {
+        static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        let en = *ENABLED.get_or_init(|| std::env::var("RAD_SCREEN_LM_HEAD").map(|v| v != "0").unwrap_or(true));
+        if !en || b == 0 || b > 16 || self.cfg.vocab_size < 65536 || (self.cfg.n_embd & 31) != 0 {
+            return false;
+        }
+        matches!(self.lm_head.as_ref(), Some(h) if h.fmt == LinearFormat::Q8_0 && h.bias.is_none())
+    }
+
+    pub fn pack_q2u_draft_subset(&self, d_sub_ids: *const i32, n_sub: usize, start_idx: usize) -> Result<bool> {
+        if !self.can_screen_lm_head(1) {
+            return Ok(false);
+        }
+        if let Some(ref head) = self.lm_head {
+            let rc = unsafe {
+                ops_ext::rad_llm_q2u_subset_pack(
+                    self.stream,
+                    head.w.ptr as *const u8,
+                    self.cfg.vocab_size as i32,
+                    self.cfg.n_embd as i32,
+                    d_sub_ids,
+                    n_sub as i32,
+                    start_idx as i32,
+                )
+            };
+            return Ok(rc == 0);
+        }
+        Ok(false)
+    }
+
+    pub(super) fn materialize_logits_if_screened(&mut self) -> Result<()> {
+        if !self.logits_screened {
+            return Ok(());
+        }
+        let s = self.stream;
+        let last_ptr = unsafe { (self.cur.ptr as *const f32).add(self.last_head_idx * self.cfg.n_embd) };
+        let base_norm_ptr = if self.hc.as_ref().map(|h| h.out_norm.is_some()).unwrap_or(false) {
+            last_ptr
+        } else {
+            self.norm_buf.ptr as *const f32
+        };
+        let head_x_ptr = if self.rot_lm_head && self.hadamard.is_some() {
+            self.rot_buf.ptr as *const f32
+        } else {
+            base_norm_ptr
+        };
+        if let Some(ref head) = self.lm_head {
+            head.matmul(s, head_x_ptr, self.xq_buf.ptr, self.logits_buf.ptr as *mut f32, 1)?;
+            unsafe { rad_hip::hipStreamSynchronize(s) };
+        }
+        self.logits_screened = false;
+        Ok(())
+    }
+
+    pub(super) fn verify_head_x_ptr(&self) -> *const f32 {
+        let skip_out_norm = self.hc.as_ref().map(|h| h.out_norm.is_some()).unwrap_or(false);
+        let base = if skip_out_norm {
+            self.cur.ptr as *const f32
+        } else {
+            self.norm_buf.ptr as *const f32
+        };
+        if self.rot_lm_head && self.hadamard.is_some() {
+            self.rot_buf.ptr as *const f32
+        } else {
+            base
+        }
+    }
+
+    pub(super) fn try_screen_verify_sample(
+        &self,
+        s: rad_hip::HipStream,
+        b: usize,
+        sample_cfg: Option<(f32, i32, f32, f32, u64)>,
+        d_out_toks: *mut i32,
+    ) -> bool {
+        if !self.can_screen_lm_head(b) {
+            return false;
+        }
+        let head = match self.lm_head.as_ref() {
+            Some(h) => h,
+            None => return false,
+        };
+        let (temp, top_k, top_p, min_p, seed) = sample_cfg.unwrap_or((0.0, 0, 1.0, 0.0, 0));
+        let head_x_ptr = self.verify_head_x_ptr();
+        unsafe {
+            ops_ext::rad_llm_lm_head_screen_sample(
+                s,
+                head.w.ptr as *const u8,
+                8,
+                self.xq_buf.ptr,
+                head_x_ptr,
+                self.cfg.vocab_size as i32,
+                self.cfg.n_embd as i32,
+                b as i32,
+                0,
+                0,
+                self.cfg.final_logit_softcap,
+                temp,
+                top_k,
+                top_p,
+                min_p,
+                seed,
+                d_out_toks,
+                std::ptr::null_mut(),
+            ) == 0
+        }
+    }
+
+    pub fn lm_head_screen_draft_into_dev(
+        &self,
+        hidden_f32: *const f32,
+        prequant_xq: Option<*const std::ffi::c_void>,
+        d_tok_out: *mut i32,
+        d_conf_out: *mut f32,
+        sample_cfg: Option<(f32, i32, f32, f32, u64)>,
+        use_subset: i32,
+        n_sub: usize,
+    ) -> bool {
+        if !self.can_screen_lm_head(1) {
+            return false;
+        }
+        let head = match self.lm_head.as_ref() {
+            Some(h) => h,
+            None => return false,
+        };
+        let s = self.stream;
+        let xq_p = match prequant_xq {
+            Some(p) => p,
+            None => {
+                unsafe { ops::rad_quantize_q8_1(s, hidden_f32, self.xq_buf.ptr, self.cfg.n_embd as i32, 1); }
+                self.xq_buf.ptr as *const std::ffi::c_void
+            }
+        };
+        let (temp, top_k, top_p, min_p, seed) = sample_cfg.unwrap_or((0.0, 0, 1.0, 0.0, 0));
+        unsafe {
+            ops_ext::rad_llm_lm_head_screen_sample(
+                s,
+                head.w.ptr as *const u8,
+                8,
+                xq_p,
+                hidden_f32,
+                self.cfg.vocab_size as i32,
+                self.cfg.n_embd as i32,
+                1,
+                use_subset,
+                n_sub as i32,
+                self.cfg.final_logit_softcap,
+                temp,
+                top_k,
+                top_p,
+                min_p,
+                seed,
+                d_tok_out,
+                d_conf_out,
+            ) == 0
+        }
+    }
+}

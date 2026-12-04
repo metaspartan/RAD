@@ -580,6 +580,8 @@ impl StandardLlm {
             act_buf: dev_alloc(max_batch * max_ff * 4)?,
             xq_buf: dev_alloc(xq_bytes.max(64))?,
             logits_buf: dev_alloc(if load_lm_head { cfg.vocab_size * 4 } else { 16 })?,
+            logits_screened: false,
+            last_head_idx: 0,
             d_toks: dev_alloc(max_batch * 4)?,
             d_pos: dev_alloc(max_batch * 4)?,
             d_kv_pos: dev_alloc(max_batch * 4)?,
@@ -809,6 +811,39 @@ impl StandardLlm {
         } else {
             base_norm_ptr
         };
+        self.last_head_idx = last_idx;
+        if self.can_screen_lm_head(1) {
+            if let Some(ref head) = self.lm_head {
+                let rc = unsafe {
+                    crate::ops::rad_quantize_q8_1(s, head_x_ptr, self.xq_buf.ptr, n_embd, 1);
+                    crate::arch::ops_ext::rad_llm_lm_head_screen_sample(
+                        s,
+                        head.w.ptr as *const u8,
+                        8,
+                        self.xq_buf.ptr,
+                        head_x_ptr,
+                        self.cfg.vocab_size as i32,
+                        n_embd,
+                        1,
+                        0,
+                        0,
+                        self.cfg.final_logit_softcap,
+                        0.0,
+                        0,
+                        1.0,
+                        0.0,
+                        0,
+                        self.d_arg.ptr as *mut i32,
+                        std::ptr::null_mut(),
+                    )
+                };
+                if rc == 0 {
+                    self.logits_screened = true;
+                    return Ok(());
+                }
+            }
+        }
+        self.logits_screened = false;
         if let Some(ref head) = self.lm_head {
             head.matmul(s, head_x_ptr, self.xq_buf.ptr, self.logits_buf.ptr as *mut f32, 1)?;
         } else {

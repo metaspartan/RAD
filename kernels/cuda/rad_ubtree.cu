@@ -365,8 +365,10 @@ extern "C" __global__ void rad_llm_gdn_commit_ssm_k(
     const float* __restrict__ ssm_dt,
     const int* __restrict__ d_path,
     float* __restrict__ ssm_state,
-    int n_k_heads, int n_v_heads, int head_dim, int n_acc, float eps
+    int n_k_heads, int n_v_heads, int head_dim_arg, int n_acc, float eps
 ) {
+    bool state_f16 = (head_dim_arg < 0);
+    int head_dim = state_f16 ? -head_dim_arg : head_dim_arg;
     int sg = threadIdx.x >> 5;
     int lane = threadIdx.x & 31;
     int hv = blockIdx.y;
@@ -383,11 +385,24 @@ extern "C" __global__ void rad_llm_gdn_commit_ssm_k(
     float sa = ssm_a[hv];
     float dt_b = ssm_dt[hv];
     size_t h_off = (size_t)hv * head_dim * head_dim;
-    float4* sp0 = reinterpret_cast<float4*>(ssm_state + h_off + (size_t)row0 * head_dim);
-    float4* sp1 = reinterpret_cast<float4*>(ssm_state + h_off + (size_t)r1 * head_dim);
-    float4* sp2 = reinterpret_cast<float4*>(ssm_state + h_off + (size_t)r2 * head_dim);
-    float4* sp3 = reinterpret_cast<float4*>(ssm_state + h_off + (size_t)r3 * head_dim);
-    float4 sr0 = sp0[lane], sr1 = sp1[lane], sr2 = sp2[lane], sr3 = sp3[lane];
+    auto ld4 = [&](size_t e_off) -> float4 {
+        if (!state_f16) return reinterpret_cast<const float4*>(ssm_state + e_off)[lane];
+        uint2 v = reinterpret_cast<const uint2*>(reinterpret_cast<const __half*>(ssm_state) + e_off)[lane];
+        const __half2* h = reinterpret_cast<const __half2*>(&v);
+        float2 f0 = __half22float2(h[0]), f1 = __half22float2(h[1]);
+        return make_float4(f0.x, f0.y, f1.x, f1.y);
+    };
+    auto st4 = [&](size_t e_off, float4 v) {
+        if (!state_f16) { reinterpret_cast<float4*>(ssm_state + e_off)[lane] = v; return; }
+        uint2 u; __half2* h = reinterpret_cast<__half2*>(&u);
+        h[0] = __float22half2_rn(make_float2(v.x, v.y));
+        h[1] = __float22half2_rn(make_float2(v.z, v.w));
+        reinterpret_cast<uint2*>(reinterpret_cast<__half*>(ssm_state) + e_off)[lane] = u;
+    };
+    float4 sr0 = ld4(h_off + (size_t)row0 * head_dim);
+    float4 sr1 = ld4(h_off + (size_t)r1 * head_dim);
+    float4 sr2 = ld4(h_off + (size_t)r2 * head_dim);
+    float4 sr3 = ld4(h_off + (size_t)r3 * head_dim);
     for (int k = 0; k < n_acc; ++k) {
         int t = d_path[k];
         const float* qt = qkv_conv + (size_t)t * conv_dim;
@@ -419,10 +434,10 @@ extern "C" __global__ void rad_llm_gdn_commit_ssm_k(
         sr2.x = fmaf(kv.x, d2, sr2.x); sr2.y = fmaf(kv.y, d2, sr2.y); sr2.z = fmaf(kv.z, d2, sr2.z); sr2.w = fmaf(kv.w, d2, sr2.w);
         sr3.x = fmaf(kv.x, d3, sr3.x); sr3.y = fmaf(kv.y, d3, sr3.y); sr3.z = fmaf(kv.z, d3, sr3.z); sr3.w = fmaf(kv.w, d3, sr3.w);
     }
-    sp0[lane] = sr0;
-    if (row0 + 1 < head_dim) sp1[lane] = sr1;
-    if (row0 + 2 < head_dim) sp2[lane] = sr2;
-    if (row0 + 3 < head_dim) sp3[lane] = sr3;
+    st4(h_off + (size_t)row0 * head_dim, sr0);
+    if (row0 + 1 < head_dim) st4(h_off + (size_t)r1 * head_dim, sr1);
+    if (row0 + 2 < head_dim) st4(h_off + (size_t)r2 * head_dim, sr2);
+    if (row0 + 3 < head_dim) st4(h_off + (size_t)r3 * head_dim, sr3);
 }
 
 extern "C" __global__ void rad_llm_topk64_rows_k(
@@ -659,12 +674,21 @@ int rad_llm_gdn_conv_silu_tree(
     return 0;
 }
 
+int rad_cuda_gdn_recur_norm_gate_tree_128(
+    void* s_v, const float* qkv_conv, const float* z, const float* alpha, const float* beta,
+    const float* ssm_a, const float* ssm_dt, const float* ssm_norm,
+    const float* ssm_state, float* tree_ssm, const int* d_tree_parent,
+    float* out, int n_k_heads, int n_v_heads, int b, float eps);
+
 int rad_llm_gdn_recur_tree(
     void* s_v, const float* qkv_conv, const float* z, const float* alpha, const float* beta,
     const float* ssm_a, const float* ssm_dt, const float* ssm_norm,
     const float* ssm_state, float* tree_ssm, const int* d_tree_parent,
     float* out, int n_k_heads, int n_v_heads, int head_dim, int b, float eps
 ) {
+    if (head_dim == 128) {
+        return rad_cuda_gdn_recur_norm_gate_tree_128(s_v, qkv_conv, z, alpha, beta, ssm_a, ssm_dt, ssm_norm, ssm_state, tree_ssm, d_tree_parent, out, n_k_heads, n_v_heads, b, eps);
+    }
     cudaStream_t st = (cudaStream_t)s_v;
     rad_llm_gdn_recur_tree_k<<<dim3((head_dim + 15) / 16, n_v_heads), dim3(128), 0, st>>>(
         qkv_conv, alpha, beta, ssm_a, ssm_dt, ssm_state, tree_ssm, d_tree_parent,
@@ -676,6 +700,8 @@ int rad_llm_gdn_recur_tree(
     return 0;
 }
 
+int rad_cuda_gdn_state_f16_flag();
+
 int rad_llm_gdn_commit_path(
     void* s_v, const float* qkv_raw, const float* qkv_conv, const float* alpha, const float* beta,
     const float* ssm_a, const float* ssm_dt, const int* d_path,
@@ -686,9 +712,10 @@ int rad_llm_gdn_commit_path(
     rad_llm_gdn_commit_conv_k<<<dim3((conv_dim + 255) / 256), dim3(256), 0, st>>>(
         qkv_raw, d_path, conv_state, conv_dim, d_conv, n_acc
     );
+    int hd_arg = (head_dim == 128 && rad_cuda_gdn_state_f16_flag()) ? -128 : head_dim;
     rad_llm_gdn_commit_ssm_k<<<dim3((head_dim + 15) / 16, n_v_heads), dim3(128), 0, st>>>(
         qkv_conv, alpha, beta, ssm_a, ssm_dt, d_path, ssm_state,
-        n_k_heads, n_v_heads, head_dim, n_acc, eps
+        n_k_heads, n_v_heads, hd_arg, n_acc, eps
     );
     return 0;
 }

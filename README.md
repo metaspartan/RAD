@@ -2,7 +2,7 @@
 
 **RAD** is a native multimodal LLM, VLM, image, video, LoRA fine-tuning, and benchmarking engine written in **Rust**, **Metal 4 / 4.1**, **ROCm/HIP**, and **CUDA**, with zero external inference framework dependencies.
 
-![Inkling-2-Mini + DFlash 2: RAD vs. Other Engines Across Hardware](assets/rad_hardware_overview.svg)
+![Qwen4-35B-A3B: RAD v0.52.0 Across M5 Max, R9700 & DGX Spark](assets/rad_qwen4_35b_a3b.svg)
 
 ## Supported Hardware
 
@@ -15,8 +15,10 @@
 
 | Platform | Workload | RAD Speed |
 | --- | --- | ---: |
+| **Apple M5 Max** | **Qwen4-35B-A3B** (`UD-Q4_K_M` / `oQ4e-mtp`, Metal 4.1 NAX + **DFlash 2** + HC-MTP + FP16 GDN State + `Q2_U` LM Head) | **`254.7`** Code (**`1.93x`** vs oMLX, `303.3` `rad run`) / **`290.5`** Math (**`2.19x`**) / **`186.3`** Prose / **`321.2`** Rewrite (**`2.43x`**) / **`203.9`** MTP / **`365.4`** `B=4` (**`2.38x`**) / **`602.2 tok/s`** `B=8` (**`2.23x`**, **`4,479.0`** `pp2048`, **`31.5-54.1 ms`** TTFT, `133.9` AR) |
+| **AMD R9700** | **Qwen4-35B-A3B** (`UD-Q4_K_M`, RDNA 4 INT8 WMMA MoE + Chunk32 GDN + FP16 GDN State + **DFlash 2** + `Q2_U` LM Head + **1M Context**) | **`300.8`** Code (**`3.09x`** vs llama.cpp, `330.6` `rad run`) / **`307.8`** 2K Code / **`338.0`** Math (**`2.81x`**) / **`210.4`** Prose / **`388.1`** Rewrite (**`3.99x`**) / **`230.7-284.1`** MTP / **`148.2`** AR (**`2.26x`**) / **`364.6`** `B=4` (**`2.24x`**) / **`505.6 tok/s`** `B=8` (**`2.14x`**, **`6,127.8`** `pp2048`, **`31.5 ms`** TTFT) |
+| **NVIDIA DGX Spark** | **Qwen4-35B-A3B** (`UD-Q4_K_M`, CUDA `sm_121` FP16 WMMA MoE + Chunk32 GDN + FP16 GDN State + **DFlash 2** + `Q2_U` LM Head) | **`201.2`** Code (`227.1` `rad run`, `64/64` exact) / **`211.2`** Math / **`145.0`** Prose / **`217.1`** Rewrite (**`3.14x`**) / **`131.6-159.2`** MTP / **`79.6`** AR / **`215.5`** `B=4` / **`338.5 tok/s`** `B=8` (**`1,203.6`** `pp2048`, **`57.2 ms`** TTFT) |
 | **Apple M5 Max** | Inkling-2-Mini (DFlash 2 / `B=8` / `B=16` / Hybrid `B=16`) | **`302.3`** / **`1,292`** / **`1,646`** / **`3,608 tok/s`** (`5,335` 4K PP) |
-| **Apple M5 Max** | **Qwen4-35B-A3B** (`oQ4e-mtp` / `UD-Q4_K_M`, Metal 4.1 NAX `N=64/128` MoE + Chunk32 GDN + Split-K `B=8` + Adaptive `FR-Spec` HC-MTP) | **`186.8`** Code (**`1.42x`** vs oMLX) / **`184.1`** Math / **`166.1`** Prose / **`201.2-217.3`** Rewrite (**`1.52-1.64x`**) / **`347.5-352.1`** `B=4` (**`2.26x`**) / **`547.7-551.9 tok/s`** `B=8` (**`2.03x`**, **`4,443.6`** `pp2048`, **`32.2-54.3 ms`** TTFT, `121.6` AR) |
 | **Apple M5 Max** | **Qwen3.8-27B** (UBTree NAX Tree-FA + MTP) & **Qwen3.6-35B-A3B** (NAX `Q4_0_TP` MoE MTP) | **`155.7 tok/s`** Q3.8 UBTree 2K (`4.93x`, `150.3` Code, **`224.3`** MTP Rewrite) \| **`224.4 tok/s`** Q3.6 Sampled (`218.7` Code, **`575.9`** Rewrite `4.19x`, `4,995` `pp2048`) |
 | **Apple M5 Max** | LFM3-1.7B (`B=1` / `SuffixSpec` Rewrite / `B=16` Live SSE / `pp2048`) | **`327.6`** / **`1,220.5`** (`3.98x`, `64/64`) / **`1,810`** / **`22,705 tok/s`** (`6.4 ms` TTFT) |
 | **Apple M5 Max** | Ternary-Bonsai-1.7B / 2.5-27B (`B=1` / `SuffixSpec` Rewrite / `B=16` Live) | **`513`** / **`521`** / **`1,030`** \| **`61.3`** / **`212.3`** (`3.49x`, `64/64`) / **`166.1 tok/s`** |
@@ -24,7 +26,6 @@
 | **Apple M5 Max** | **Z-Image-Turbo** & **Qwen-Image-2.1-Turbo** (8-step Metal 4.1 NAX Sage2 + Fused Norm-I8) | **`1.22 s`** / **`5.60 s`** Z-Image (`1.20x` vs Diffusers R9700) \| **`1.53 s`** / **`7.49 s`** Qwen-2.1 (`3.42x` vs Diffusers) |
 | **Apple M5 Max / R9700 / Spark** | MiniMax H3 & H3 Turbo (`dh=64` 3D VAE FlashAttn v2 + INT8 Q8_0) | **`0.149 s`** / **`0.135 s`** (`36.7 TFLOPS`, `cos=0.9999`) / **`0.097 s`** (`50.9 TFLOPS`, `409x`) |
 | **AMD R9700** | Inkling-2-Mini (DFlash 2 / `B=16` DFlash 2 / `B=32` No-Spec / Hybrid `B=16`) | **`283.6`** (`108.5` GQA-3 tree prose) / **`1,508.4`** / **`1,731.7`** (**`+46.7%`**) / **`4,274.4 tok/s`** (`4,767` `pp2048`) |
-| **AMD R9700** | **Qwen4-35B-A3B** (`UD-Q4_K_M`, RDNA 4 INT8 WMMA Grouped MoE + Chunk32 GDN + FP16 Router Cache + Adaptive `FR-Spec` HC-MTP + **1M Context**) | **`202.1`** Code (**`2.08x`** vs llama.cpp, `209.8` `rad run`) / **`213.1`** Math / **`193.8`** Prose / **`217.4`** Rewrite (**`2.23x`**) / **`202.5`** Sampled / **`139.0`** AR (**`2.12x`**) / **`341.1`** `B=4` (**`2.10x`**) / **`473.3 tok/s`** `B=8` (**`2.01x`**, **`6,097.2`** `pp2048` `+98%`, **`31.8 ms`** TTFT) |
 | **AMD R9700** | **Qwen3.8-27B** & **Qwen3.6-35B-A3B** (Native GPU MTP / MoE MTP + Tiled `dh=256` GQA) | **`84.0 tok/s`** Q3.8 Code (`2.51x`, **`239.5`** Rewrite `7.16x`, `1,689` `pp2048` `2.03x`) \| **`258.5 tok/s`** Q3.6 Code (`1.90x`, **`516.8`** Rewrite `3.80x`, `3,105` `pp512`, `64/64` exact) |
 | **Apple M4 Pro** | **Qwen3.8-27B** & **Qwen3.6-35B-A3B** (Native MTP + `16x8` Split-K `simdgroup_half8x8`) & Inkling-2-Mini | **`23.3`** Q3.8 Sampled (`37.9` Rewrite, `2.2x` faster verify) \| **`83.0`** Q3.6 Sampled (`78.8` Code, **`117.2`** Rewrite, `64/64` exact) \| **`411.9 agg tok/s`** Inkling `B=16` Hybrid |
 | **AMD R9700 / DGX Spark** | FLUX.3 Klein 5.6B (`512` / `1K`, 4-step L2-swizzled WMMA + fused F16-SwiGLU-I8 + FA2 v2) | **`0.432 s`** / **`1.878 s`** (`2.49x` vs mflux, sub-1.9s 1K) \| **`0.85 s`** / **`3.68 s`** (`1.27x` vs mflux) |
@@ -38,7 +39,7 @@
 
 See [docs/benchmarks.md](docs/benchmarks.md) for full cross-engine comparisons, scaling curves, and kernel breakdowns.
 
-![Qwen4-35B-A3B: RAD v0.51.0 vs. oMLX and llama.cpp Across Hardware](assets/rad_qwen4_35b_a3b.svg)
+![Inkling-2-Mini + DFlash 2: RAD vs. Other Engines Across Hardware](assets/rad_hardware_overview.svg)
 
 ![Image Generation Speed: RAD vs. Diffusers and mflux Across Hardware](assets/rad_image_gen_comparison.svg)
 

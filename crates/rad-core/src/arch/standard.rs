@@ -118,6 +118,8 @@ pub struct StandardLlm {
     pub(super) act_buf: DevBuf,
     pub(super) xq_buf: DevBuf,
     pub(super) logits_buf: DevBuf,
+    pub(super) logits_screened: bool,
+    pub(super) last_head_idx: usize,
     pub(super) d_toks: DevBuf,
     pub(super) d_pos: DevBuf,
     pub(super) d_kv_pos: DevBuf,
@@ -699,6 +701,8 @@ impl StandardLlm {
             act_buf: dev_alloc(max_batch * max_ff * 4)?,
             xq_buf: dev_alloc(xq_bytes.max(64))?,
             logits_buf: dev_alloc(if load_lm_head { cfg.vocab_size * 4 } else { 16 })?,
+            logits_screened: false,
+            last_head_idx: 0,
             d_toks: dev_alloc(max_batch * 4)?,
             d_pos: dev_alloc(max_batch * 4)?,
             d_kv_pos: dev_alloc(max_batch * 4)?,
@@ -737,6 +741,7 @@ impl StandardLlm {
         };
         #[cfg(target_os = "macos")]
         model.prepack_q2_weights();
+        model.prewarm_q2u_lm_head();
         Ok(model)
     }
 
@@ -1158,6 +1163,7 @@ impl StandardLlm {
         let mut has_pending_res = false;
         let mut pending_post_ffn: *const f32 = std::ptr::null();
         let mut hc_next_norm_done = false;
+        let use_block_input_tap = self.use_hc_block_input_tap();
 
         for li in 0..self.layers.len() {
             let global_li = self.layer_offset + li;
@@ -1218,6 +1224,16 @@ impl StandardLlm {
                         hc_next_norm_done = false;
                     } else {
                         hc_attn_q8_ready = hc.pre_sublayer(s, li, false, &mut self.norm_buf, self.xq_buf.ptr, b, self.cfg.rms_eps, self.cfg.norm_weight_offset, attn_needs_q8 && !attn_rot_in)?;
+                    }
+                    if use_block_input_tap {
+                        if let Some(ref mut cap) = capture_layers {
+                            if let Some((_, dst)) = cap.iter_mut().find(|(idx, _)| *idx == global_li) {
+                                unsafe { rad_hip::hipStreamSynchronize(s) };
+                                dst.resize(b * self.cfg.n_embd, 0.0);
+                                let raw = unsafe { std::slice::from_raw_parts_mut(dst.as_mut_ptr() as *mut u8, dst.len() * 4) };
+                                dev_copy_to_host(&self.norm_buf, raw)?;
+                            }
+                        }
                     }
                 } else if !attn_rot_done {
                     unsafe { ops_ext::rad_llm_post_res_rmsnorm_q8(s, self.cur.ptr as *mut f32, delta_ptr, post_ptr, layer.attn_norm.ptr as *const f32, self.norm_buf.ptr as *mut f32, self.xq_buf.ptr, n_embd, b as i32, self.cfg.rms_eps, self.cfg.norm_weight_offset, attn_fuse_q8); }
@@ -1913,11 +1929,13 @@ impl StandardLlm {
                 let state_idx = global_li + 1;
                 if let Some((_, dst)) = cap.iter_mut().find(|(idx, _)| *idx == state_idx) {
                     if let Some(ref hc) = self.hc {
-                        hc.mean_collapse_to(s, self.norm_buf.ptr as *mut f32, b);
-                        unsafe { rad_hip::hipStreamSynchronize(s) };
-                        dst.resize(b * self.cfg.n_embd, 0.0);
-                        let raw = unsafe { std::slice::from_raw_parts_mut(dst.as_mut_ptr() as *mut u8, dst.len() * 4) };
-                        dev_copy_to_host(&self.norm_buf, raw)?;
+                        if !use_block_input_tap {
+                            hc.mean_collapse_to(s, self.norm_buf.ptr as *mut f32, b);
+                            unsafe { rad_hip::hipStreamSynchronize(s) };
+                            dst.resize(b * self.cfg.n_embd, 0.0);
+                            let raw = unsafe { std::slice::from_raw_parts_mut(dst.as_mut_ptr() as *mut u8, dst.len() * 4) };
+                            dev_copy_to_host(&self.norm_buf, raw)?;
+                        }
                     } else {
                         unsafe { rad_hip::hipStreamSynchronize(s) };
                         dst.resize(b * self.cfg.n_embd, 0.0);
@@ -1957,6 +1975,7 @@ impl StandardLlm {
     }
 
     pub fn copy_logits(&mut self) -> Result<Vec<f32>> {
+        self.materialize_logits_if_screened()?;
         let mut out = vec![0.0f32; self.cfg.vocab_size];
         let raw = unsafe { std::slice::from_raw_parts_mut(out.as_mut_ptr() as *mut u8, out.len() * 4) };
         dev_copy_to_host(&self.logits_buf, raw)?;

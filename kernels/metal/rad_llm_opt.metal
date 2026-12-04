@@ -560,7 +560,8 @@ kernel void mtl_rad_llm_gdn_recur(
 {
     int hv = int(tgid.y);
     int r0 = int(tgid.x) * 32 + int(sg) * 8;
-    int hd = p.head_dim;
+    bool state_f16 = (p.head_dim < 0);
+    int hd = state_f16 ? -p.head_dim : p.head_dim;
     if (hv >= p.n_v_heads || r0 >= hd) return;
     int nk = (p.n_k_heads < 0) ? -p.n_k_heads : p.n_k_heads;
     int hk = (p.n_k_heads < 0) ? (hv / (p.n_v_heads / nk)) : (hv % nk);
@@ -572,10 +573,19 @@ kernel void mtl_rad_llm_gdn_recur(
     float dt_b = ssm_dt[hv];
     ulong st_hv = ulong(hv) * ulong(hd);
     float4 sr[8];
-    #pragma unroll
-    for (int i = 0; i < 8; ++i) {
-        int ri = min(r0 + i, hd - 1);
-        sr[i] = reinterpret_cast<device float4*>(ssm_state + (st_hv + ulong(ri)) * ulong(hd))[lane];
+    if (state_f16) {
+        device half* ssm_h = reinterpret_cast<device half*>(ssm_state);
+        #pragma unroll
+        for (int i = 0; i < 8; ++i) {
+            int ri = min(r0 + i, hd - 1);
+            sr[i] = float4(reinterpret_cast<device half4*>(ssm_h + (st_hv + ulong(ri)) * ulong(hd))[lane]);
+        }
+    } else {
+        #pragma unroll
+        for (int i = 0; i < 8; ++i) {
+            int ri = min(r0 + i, hd - 1);
+            sr[i] = reinterpret_cast<device float4*>(ssm_state + (st_hv + ulong(ri)) * ulong(hd))[lane];
+        }
     }
     for (int t = 0; t < p.B; ++t) {
         const device float* qt = qkv_conv + ulong(t) * ulong(conv_dim);
@@ -610,10 +620,20 @@ kernel void mtl_rad_llm_gdn_recur(
             }
         }
     }
-    #pragma unroll
-    for (int i = 0; i < 8; ++i) {
-        if (r0 + i < hd) {
-            reinterpret_cast<device float4*>(ssm_state + (st_hv + ulong(r0 + i)) * ulong(hd))[lane] = sr[i];
+    if (state_f16) {
+        device half* ssm_h = reinterpret_cast<device half*>(ssm_state);
+        #pragma unroll
+        for (int i = 0; i < 8; ++i) {
+            if (r0 + i < hd) {
+                reinterpret_cast<device half4*>(ssm_h + (st_hv + ulong(r0 + i)) * ulong(hd))[lane] = half4(sr[i]);
+            }
+        }
+    } else {
+        #pragma unroll
+        for (int i = 0; i < 8; ++i) {
+            if (r0 + i < hd) {
+                reinterpret_cast<device float4*>(ssm_state + (st_hv + ulong(r0 + i)) * ulong(hd))[lane] = sr[i];
+            }
         }
     }
 }

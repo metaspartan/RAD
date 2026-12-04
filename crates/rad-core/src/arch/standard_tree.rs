@@ -38,12 +38,28 @@ pub struct StdTreeState {
     pub sc_saved: Vec<ShortConvTreeSaved>,
     pub last_pos0: usize,
     pub last_tree_tokens: Vec<i32>,
-    pub verify_graph: Option<(usize, Vec<usize>, rad_hip::CapturedGraph)>,
-    pub verify_graph_failed_b: usize,
-    pub verify_graph_warmed_b: usize,
+    pub verify_graphs: Vec<(usize, Vec<usize>, rad_hip::CapturedGraph)>,
+    pub verify_graph_failed_mask: u64,
+    pub verify_graph_warmed_mask: u64,
 }
 
 impl StandardLlm {
+    pub(super) fn use_hc_block_input_tap(&self) -> bool {
+        if self.hc.is_none() {
+            return false;
+        }
+        if let Ok(v) = std::env::var("RAD_DFLASH_TAP") {
+            let s = v.trim().to_ascii_lowercase();
+            if s == "output" {
+                return false;
+            }
+            if s == "block-input" || s == "block_input" || s == "block" {
+                return true;
+            }
+        }
+        matches!(self.cfg.arch, crate::arch::ArchKind::Qwen4 | crate::arch::ArchKind::Qwen4Moe)
+    }
+
     pub(super) fn detect_kv_tq_bits(head_dim: usize, load_lm_head: bool) -> i32 {
         if !load_lm_head || !matches!(head_dim, 64 | 128 | 256) {
             return 0;
@@ -225,7 +241,7 @@ impl StandardLlm {
         self.layers.iter().all(|l| matches!(l.attn, StdAttn::Gqa(_) | StdAttn::Gdn(_) | StdAttn::ShortConv(_)))
     }
 
-    fn ensure_tree_state(&mut self, max_nodes: usize) -> Result<()> {
+    pub(super) fn ensure_tree_state(&mut self, max_nodes: usize) -> Result<()> {
         let cap = max_nodes.max(64);
         if let Some(ref st) = self.tree_state {
             if st.max_nodes >= cap {
@@ -287,9 +303,9 @@ impl StandardLlm {
             sc_saved,
             last_pos0: 0,
             last_tree_tokens: Vec::new(),
-            verify_graph: None,
-            verify_graph_failed_b: 0,
-            verify_graph_warmed_b: 0,
+            verify_graphs: Vec::new(),
+            verify_graph_failed_mask: 0,
+            verify_graph_warmed_mask: 0,
         });
         Ok(())
     }
@@ -327,57 +343,6 @@ impl StandardLlm {
 
     pub fn sync_stream(&self) {
         unsafe { rad_hip::hipStreamSynchronize(self.stream) };
-    }
-
-    pub fn lm_head_topk64_dev(
-        &mut self,
-        hidden_f32: *const f32,
-        n_rows: usize,
-    ) -> Result<(Vec<f32>, Vec<i32>)> {
-        self.ensure_tree_state(n_rows.max(64))?;
-        let s = self.stream;
-        let vocab = self.cfg.vocab_size;
-        let logits_ptr = self.tree_state.as_ref().unwrap().d_tree_logits.ptr as *mut f32;
-        if let Some(ref head) = self.lm_head {
-            head.matmul(s, hidden_f32, self.xq_buf.ptr, logits_ptr, n_rows)?;
-        } else {
-            let n_embd = self.cfg.n_embd as i32;
-            match self.tok_embd_fmt {
-                8 => unsafe {
-                    ops::rad_quantize_q8_1(s, hidden_f32, self.xq_buf.ptr, n_embd, n_rows as i32);
-                    ops::rad_gemm_q8_0_sudot4(s, self.tok_embd.ptr as *const u8, self.xq_buf.ptr, logits_ptr, vocab as i32, n_embd, n_rows as i32);
-                },
-                2 => unsafe {
-                    ops::rad_quantize_q8_1(s, hidden_f32, self.xq_buf.ptr, n_embd, n_rows as i32);
-                    ops::rad_gemm_q4_0_sudot4(s, self.tok_embd.ptr as *const u8, self.xq_buf.ptr, logits_ptr, vocab as i32, n_embd, n_rows as i32);
-                },
-                30 => unsafe {
-                    ops::rad_gemm_bf16(s, self.tok_embd.ptr as *const u16, hidden_f32, logits_ptr, vocab as i32, n_embd, n_rows as i32);
-                },
-                _ => unsafe {
-                    ops::rad_gemm_f32(s, self.tok_embd.ptr as *const f32, hidden_f32, logits_ptr, vocab as i32, n_embd, n_rows as i32);
-                },
-            }
-        }
-        let st = self.tree_state.as_ref().unwrap();
-        unsafe {
-            ops_ext::rad_llm_topk64_rows(
-                s,
-                logits_ptr as *const f32,
-                st.d_topk_vals.ptr as *mut f32,
-                st.d_topk_ids.ptr as *mut i32,
-                vocab as i32,
-                n_rows as i32,
-            );
-            rad_hip::hipStreamSynchronize(s);
-        }
-        let mut vals = vec![0.0f32; n_rows * 64];
-        let mut ids = vec![0i32; n_rows * 64];
-        let vb = unsafe { std::slice::from_raw_parts_mut(vals.as_mut_ptr() as *mut u8, vals.len() * 4) };
-        let ib = unsafe { std::slice::from_raw_parts_mut(ids.as_mut_ptr() as *mut u8, ids.len() * 4) };
-        dev_copy_to_host(&st.d_topk_vals, vb)?;
-        dev_copy_to_host(&st.d_topk_ids, ib)?;
-        Ok((vals, ids))
     }
 
     pub fn prefill_with_capture(
@@ -492,20 +457,21 @@ impl StandardLlm {
             && std::env::var("RAD_STD_NO_GRAPH").map(|v| v != "1").unwrap_or(true);
         let mut ran_graph = false;
         if can_graph {
+            let b_bit = 1u64 << (b.min(63) as u32);
             let have_graph = self
                 .tree_state
                 .as_ref()
-                .and_then(|st| {
-                    st.verify_graph
-                        .as_ref()
-                        .map(|(gb, gids, _)| *gb == b && gids.as_slice() == target_layer_ids)
+                .map(|st| {
+                    st.verify_graphs
+                        .iter()
+                        .any(|(gb, gids, _)| *gb == b && gids.as_slice() == target_layer_ids)
                 })
                 .unwrap_or(false);
-            let failed_b = self.tree_state.as_ref().map(|st| st.verify_graph_failed_b).unwrap_or(0);
-            let warmed_b = self.tree_state.as_ref().map(|st| st.verify_graph_warmed_b).unwrap_or(0);
-            if !have_graph && failed_b != b {
-                if warmed_b != b {
-                    self.tree_state.as_mut().unwrap().verify_graph_warmed_b = b;
+            let failed = self.tree_state.as_ref().map(|st| (st.verify_graph_failed_mask & b_bit) != 0).unwrap_or(false);
+            let warmed = self.tree_state.as_ref().map(|st| (st.verify_graph_warmed_mask & b_bit) != 0).unwrap_or(false);
+            if !have_graph && !failed {
+                if !warmed {
+                    self.tree_state.as_mut().unwrap().verify_graph_warmed_mask |= b_bit;
                     self.enqueue_verify_body(s, b, pos0, target_layer_ids, true)?;
                     ran_graph = true;
                 } else {
@@ -519,21 +485,29 @@ impl StandardLlm {
                     let st = self.tree_state.as_mut().unwrap();
                     if cap_ok {
                         if let Ok(g) = cap {
-                            st.verify_graph = Some((b, target_layer_ids.to_vec(), g));
+                            if st.verify_graphs.len() >= 12 {
+                                st.verify_graphs.remove(0);
+                            }
+                            st.verify_graphs.push((b, target_layer_ids.to_vec(), g));
                         } else {
-                            st.verify_graph_failed_b = b;
+                            st.verify_graph_failed_mask |= b_bit;
                         }
                     } else {
-                        st.verify_graph_failed_b = b;
+                        st.verify_graph_failed_mask |= b_bit;
                     }
                 }
             }
             if !ran_graph {
-                if let Some((gb, ref gids, ref g)) = self.tree_state.as_ref().unwrap().verify_graph {
-                    if gb == b && gids.as_slice() == target_layer_ids {
-                        g.launch_on(s).map_err(rad_hip::HipFail)?;
-                        ran_graph = true;
-                    }
+                if let Some((_, _, ref g)) = self
+                    .tree_state
+                    .as_ref()
+                    .unwrap()
+                    .verify_graphs
+                    .iter()
+                    .find(|(gb, gids, _)| *gb == b && gids.as_slice() == target_layer_ids)
+                {
+                    g.launch_on(s).map_err(rad_hip::HipFail)?;
+                    ran_graph = true;
                 }
             }
         }
@@ -543,45 +517,20 @@ impl StandardLlm {
         let vocab = self.cfg.vocab_size;
         let st = self.tree_state.as_ref().unwrap();
         let logits_ptr = st.d_tree_logits.ptr as *mut f32;
-        unsafe {
-            if let Some((temp, top_k, top_p, min_p, seed)) = sample_cfg {
-                if temp > 1e-5 {
-                    ops_ext::rad_llm_sample_topk_topp(
-                        s,
-                        logits_ptr as *const f32,
-                        st.d_out_toks.ptr as *mut i32,
-                        vocab as i32,
-                        b as i32,
-                        temp,
-                        top_k,
-                        top_p,
-                        min_p,
-                        seed,
-                    );
+        if !self.try_screen_verify_sample(s, b, sample_cfg, st.d_out_toks.ptr as *mut i32) {
+            unsafe {
+                if let Some((temp, top_k, top_p, min_p, seed)) = sample_cfg {
+                    if temp > 1e-5 {
+                        ops_ext::rad_llm_sample_topk_topp(s, logits_ptr as *const f32, st.d_out_toks.ptr as *mut i32, vocab as i32, b as i32, temp, top_k, top_p, min_p, seed);
+                    } else {
+                        ops::rad_softcap_argmax_batch(s, logits_ptr, self.cfg.final_logit_softcap, vocab as i32, vocab as i32, st.d_out_toks.ptr as *mut i32, b as i32);
+                    }
                 } else {
-                    ops::rad_softcap_argmax_batch(
-                        s,
-                        logits_ptr,
-                        self.cfg.final_logit_softcap,
-                        vocab as i32,
-                        vocab as i32,
-                        st.d_out_toks.ptr as *mut i32,
-                        b as i32,
-                    );
+                    ops::rad_softcap_argmax_batch(s, logits_ptr, self.cfg.final_logit_softcap, vocab as i32, vocab as i32, st.d_out_toks.ptr as *mut i32, b as i32);
                 }
-            } else {
-                ops::rad_softcap_argmax_batch(
-                    s,
-                    logits_ptr,
-                    self.cfg.final_logit_softcap,
-                    vocab as i32,
-                    vocab as i32,
-                    st.d_out_toks.ptr as *mut i32,
-                    b as i32,
-                );
             }
-            rad_hip::hipStreamSynchronize(s);
         }
+        unsafe { rad_hip::hipStreamSynchronize(s); }
         let mut preds = vec![0i32; b];
         let raw_p = unsafe { std::slice::from_raw_parts_mut(preds.as_mut_ptr() as *mut u8, b * 4) };
         dev_copy_to_host(&st.d_out_toks, raw_p)?;
@@ -653,6 +602,7 @@ impl StandardLlm {
         let mut pending_post_ffn: *const f32 = std::ptr::null();
 
         let mut hc_next_norm_done = false;
+        let use_block_input_tap = self.use_hc_block_input_tap();
         for li in 0..self.layers.len() {
             if let Some(ref hc) = self.hc {
                 if let Some(ref ple) = self.ple {
@@ -724,6 +674,14 @@ impl StandardLlm {
                     hc_next_norm_done = false;
                 } else {
                     hc_attn_q8_ready = hc.pre_sublayer(s, li, false, &self.norm_buf, self.xq_buf.ptr, b, self.cfg.rms_eps, self.cfg.norm_weight_offset, attn_needs_q8 && !attn_rot_in)?;
+                }
+                if use_block_input_tap {
+                    if let Some(ci) = target_layer_ids.iter().position(|&lid| lid + 1 == li) {
+                        unsafe {
+                            let dst = d_cap_ptr.add(ci * b * n_embd) as *mut core::ffi::c_void;
+                            rad_hip::hipMemcpyAsync(dst, self.norm_buf.ptr, b * n_embd * 4, rad_hip::HIP_MEMCPY_DEVICE_TO_DEVICE, s);
+                        }
+                    }
                 }
             } else if !attn_rot_done {
                 unsafe {
@@ -1289,7 +1247,7 @@ impl StandardLlm {
                             self.act_buf.ptr as *mut f32, self.xq_buf.ptr, self.proj_out.ptr as *mut f32, b, act_i,
                         )?;
                         if let (Some(ref sg), Some(ref hc)) = (&moe.shared_gate, &self.hc) {
-                            let can_fuse_next = li + 1 < self.layers.len() && !target_layer_ids.contains(&li) && self.ple.as_ref().map_or(true, |p| p.layer_slot_idx(li + 1).is_none());
+                            let can_fuse_next = li + 1 < self.layers.len() && (use_block_input_tap || !target_layer_ids.contains(&li)) && self.ple.as_ref().map_or(true, |p| p.layer_slot_idx(li + 1).is_none());
                             if can_fuse_next && hc.try_post_ffn_shared_moe_next_norm(s, li, &self.norm_buf, sg, &self.proj_out, &self.moe_accum, self.xq_buf.ptr, b, self.cfg.rms_eps) {
                                 hc_post_ffn_done = true;
                                 hc_next_norm_done = true;
@@ -1311,8 +1269,10 @@ impl StandardLlm {
                 if !hc_post_ffn_done {
                     hc.post_sublayer(s, li, true, &self.proj_out, b)?;
                 }
-                if let Some(ci) = target_layer_ids.iter().position(|&lid| lid == li) {
-                    hc.mean_collapse_to(s, unsafe { d_cap_ptr.add(ci * b * n_embd) }, b);
+                if !use_block_input_tap {
+                    if let Some(ci) = target_layer_ids.iter().position(|&lid| lid == li) {
+                        hc.mean_collapse_to(s, unsafe { d_cap_ptr.add(ci * b * n_embd) }, b);
+                    }
                 }
             } else {
                 let state_idx = li + 1;
@@ -1395,6 +1355,12 @@ impl StandardLlm {
             base_head_ptr
         };
         let vocab = self.cfg.vocab_size;
+        if self.can_screen_lm_head(b) {
+            if head_fuse_q8 == 0 && !cfg!(target_os = "macos") {
+                unsafe { ops::rad_quantize_q8_1(s, head_x_ptr, self.xq_buf.ptr, n_embd_i, b as i32); }
+            }
+            return Ok(());
+        }
         let logits_ptr = self.tree_state.as_ref().unwrap().d_tree_logits.ptr as *mut f32;
         if let Some(ref head) = self.lm_head {
             if head_fuse_q8 != 0 {
@@ -1694,6 +1660,7 @@ impl StandardLlm {
         min_p: f32,
         seed: u64,
     ) -> Result<i32> {
+        self.materialize_logits_if_screened()?;
         let s = self.stream;
         unsafe {
             ops_ext::rad_llm_sample_topk_topp(
@@ -1857,6 +1824,15 @@ impl StandardLlm {
         self.ensure_tree_state(16)?;
         let s = self.stream;
         let full_vocab = self.cfg.vocab_size;
+        if q4_head.is_none() {
+            let (use_sub, n_sub) = match vocab_limit {
+                Some(vl) if vl > 0 && vl < full_vocab => (1, vl),
+                _ => (0, 0),
+            };
+            if self.lm_head_screen_draft_into_dev(hidden_f32, prequant_xq, d_tok_out, std::ptr::null_mut(), sample_cfg, use_sub, n_sub) {
+                return Ok(());
+            }
+        }
         let logits_ptr = self.tree_state.as_ref().unwrap().d_tree_logits.ptr as *mut f32;
         let mut eff_vocab = full_vocab;
         if let Some(q4h) = q4_head {

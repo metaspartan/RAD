@@ -160,18 +160,14 @@ kernel void mtl_nax_gdn_chunk32_prep(
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
 
-    constexpr auto desc_tw = matmul2d_descriptor(32, 32, 32, false, false, false, matmul2d_descriptor::mode::multiply);
+    constexpr auto desc_tw = matmul2d_descriptor(32, 128, 32, false, false, false, matmul2d_descriptor::mode::multiply);
     matmul2d<desc_tw, execution_simdgroups<4>> op_tw;
-    for (int d0 = 0; d0 < 128; d0 += 32) {
-        auto sK = tK.slice(d0, 0);
-        auto acc_w = op_tw.template get_destination_cooperative_tensor<nax_unqual_t<decltype(tTh)>, nax_unqual_t<decltype(sK)>, float>();
-        op_tw.run(tTh, sK, acc_w);
-        acc_w.store(tA);
-        threadgroup_barrier(mem_flags::mem_threadgroup);
-        for (int i = int(sg); i < 32; i += 4) {
-            W_out[i * 128 + d0 + j] = half(sm_A[i * 32 + j]);
-        }
-        threadgroup_barrier(mem_flags::mem_threadgroup);
+    auto acc_w = op_tw.template get_destination_cooperative_tensor<nax_unqual_t<decltype(tTh)>, nax_unqual_t<decltype(tK)>, float>();
+    op_tw.run(tTh, tK, acc_w);
+    for (ushort e = 0; e < acc_w.get_capacity(); ++e) {
+        if (!acc_w.is_valid_element(e)) continue;
+        auto idx = acc_w.get_multidimensional_index(e);
+        W_out[int(idx[1]) * 128 + int(idx[0])] = half(acc_w[e]);
     }
 
     for (int i = int(sg); i < 32; i += 4) {
@@ -185,16 +181,12 @@ kernel void mtl_nax_gdn_chunk32_prep(
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
 
-    for (int d0 = 0; d0 < 128; d0 += 32) {
-        auto sQ = tQ.slice(d0, 0);
-        auto acc_u = op_tw.template get_destination_cooperative_tensor<nax_unqual_t<decltype(tTh)>, nax_unqual_t<decltype(sQ)>, float>();
-        op_tw.run(tTh, sQ, acc_u);
-        acc_u.store(tA);
-        threadgroup_barrier(mem_flags::mem_threadgroup);
-        for (int i = int(sg); i < 32; i += 4) {
-            U_out[i * 128 + d0 + j] = half(sm_A[i * 32 + j]);
-        }
-        if (d0 + 32 < 128) threadgroup_barrier(mem_flags::mem_threadgroup);
+    auto acc_u = op_tw.template get_destination_cooperative_tensor<nax_unqual_t<decltype(tTh)>, nax_unqual_t<decltype(tQ)>, float>();
+    op_tw.run(tTh, tQ, acc_u);
+    for (ushort e = 0; e < acc_u.get_capacity(); ++e) {
+        if (!acc_u.is_valid_element(e)) continue;
+        auto idx = acc_u.get_multidimensional_index(e);
+        U_out[int(idx[1]) * 128 + int(idx[0])] = half(acc_u[e]);
     }
 }
 
@@ -216,9 +208,10 @@ kernel void mtl_nax_gdn_chunk32_state(
     int r_blk = int(tgid.x);
     int hv = int(tgid.y);
     int row0 = r_blk * 16;
-    if (hv >= p.n_v_heads || row0 >= 128) return;
+    bool state_f16 = (p.n_v_heads < 0);
+    int nv = state_f16 ? -p.n_v_heads : p.n_v_heads;
+    if (hv >= nv || row0 >= 128) return;
 
-    threadgroup float sm_S[16 * 128];
     threadgroup half sm_Sh[16 * 128];
     threadgroup half sm_Ut[16 * 32];
     threadgroup float sm_tmp[16 * 32];
@@ -226,10 +219,20 @@ kernel void mtl_nax_gdn_chunk32_state(
     threadgroup float sm_dS[16 * 128];
 
     ulong h_off = ulong(hv) * 16384ul;
-    for (int r = 0; r < 16; ++r) {
-        float sv = ssm_state[h_off + ulong(row0 + r) * 128ul + ulong(tid)];
-        sm_S[r * 128 + int(tid)] = sv;
-        sm_Sh[r * 128 + int(tid)] = half(sv);
+    float s_reg[16];
+    if (state_f16) {
+        device half* ssm_h = reinterpret_cast<device half*>(ssm_state);
+        for (int r = 0; r < 16; ++r) {
+            half hv_s = ssm_h[h_off + ulong(row0 + r) * 128ul + ulong(tid)];
+            s_reg[r] = float(hv_s);
+            sm_Sh[r * 128 + int(tid)] = hv_s;
+        }
+    } else {
+        for (int r = 0; r < 16; ++r) {
+            float sv = ssm_state[h_off + ulong(row0 + r) * 128ul + ulong(tid)];
+            s_reg[r] = sv;
+            sm_Sh[r * 128 + int(tid)] = half(sv);
+        }
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
 
@@ -281,7 +284,7 @@ kernel void mtl_nax_gdn_chunk32_state(
         threadgroup_barrier(mem_flags::mem_threadgroup);
 
         if (tk < ct) {
-            ulong ob = (ulong(t0 + tk) * ulong(p.n_v_heads) + ulong(hv)) * 128ul + ulong(row0);
+            ulong ob = (ulong(t0 + tk) * ulong(nv) + ulong(hv)) * 128ul + ulong(row0);
             for (int r = int(sg); r < 16; r += 4) {
                 out[ob + ulong(r)] = sm_tmp[r * 32 + tk] + sm_tmp2[r * 32 + tk];
             }
@@ -295,15 +298,22 @@ kernel void mtl_nax_gdn_chunk32_state(
 
         for (int r = 0; r < 16; ++r) {
             int idx = r * 128 + int(tid);
-            float nv = fma(sm_S[idx], dec, sm_dS[idx]);
-            sm_S[idx] = nv;
+            float nv = fma(s_reg[r], dec, sm_dS[idx]);
+            s_reg[r] = nv;
             sm_Sh[idx] = half(nv);
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
     }
 
-    for (int r = 0; r < 16; ++r) {
-        ssm_state[h_off + ulong(row0 + r) * 128ul + ulong(tid)] = sm_S[r * 128 + int(tid)];
+    if (state_f16) {
+        device half* ssm_h = reinterpret_cast<device half*>(ssm_state);
+        for (int r = 0; r < 16; ++r) {
+            ssm_h[h_off + ulong(row0 + r) * 128ul + ulong(tid)] = half(s_reg[r]);
+        }
+    } else {
+        for (int r = 0; r < 16; ++r) {
+            ssm_state[h_off + ulong(row0 + r) * 128ul + ulong(tid)] = s_reg[r];
+        }
     }
 }
 
