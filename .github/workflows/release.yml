@@ -442,8 +442,6 @@ jobs:
           file: Dockerfile
           platforms: linux/amd64
           push: true
-          cache-from: type=gha,scope=rocm-amd64
-          cache-to: type=gha,mode=max,scope=rocm-amd64
           tags: |
             ghcr.io/metaspartan/rad:rocm
             ghcr.io/metaspartan/rad:rocm-${{ github.ref_name }}
