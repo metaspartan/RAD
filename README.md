@@ -38,6 +38,8 @@
 
 See [docs/benchmarks.md](docs/benchmarks.md) for full cross-engine comparisons, scaling curves, and kernel breakdowns.
 
+![Qwen4-35B-A3B: RAD v0.51.0 vs. oMLX and llama.cpp Across Hardware](assets/rad_qwen4_35b_a3b.svg)
+
 ![Image Generation Speed: RAD vs. Diffusers and mflux Across Hardware](assets/rad_image_gen_comparison.svg)
 
 ## Quickstart

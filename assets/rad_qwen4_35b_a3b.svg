@@ -1,0 +1,152 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 960 762" width="960" height="762">
+  <defs>
+    <linearGradient id="bg" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="#0b0b0c"/>
+      <stop offset="100%" stop-color="#111112"/>
+    </linearGradient>
+    <linearGradient id="emeraldGrad" x1="0" y1="0" x2="1" y2="0">
+      <stop offset="0%" stop-color="#059669"/>
+      <stop offset="100%" stop-color="#34d399"/>
+    </linearGradient>
+    <linearGradient id="cyanGrad" x1="0" y1="0" x2="1" y2="0">
+      <stop offset="0%" stop-color="#0284c7"/>
+      <stop offset="100%" stop-color="#38bdf8"/>
+    </linearGradient>
+    <linearGradient id="amberGrad" x1="0" y1="0" x2="1" y2="0">
+      <stop offset="0%" stop-color="#d97706"/>
+      <stop offset="100%" stop-color="#fbbf24"/>
+    </linearGradient>
+    <linearGradient id="violetGrad" x1="0" y1="0" x2="1" y2="0">
+      <stop offset="0%" stop-color="#7c3aed"/>
+      <stop offset="100%" stop-color="#a78bfa"/>
+    </linearGradient>
+  </defs>
+
+  <rect width="960" height="762" rx="16" fill="url(#bg)"/>
+  <rect x="1" y="1" width="958" height="760" rx="15" fill="none" stroke="#262629" stroke-width="2"/>
+
+  <text x="36" y="42" font-family="system-ui, -apple-system, Segoe UI, Roboto, sans-serif" font-size="22" font-weight="700" fill="#f8fafc">Qwen4-35B-A3B: RAD v0.51.0 vs. oMLX &amp; llama.cpp Across Hardware</text>
+  <text x="36" y="65" font-family="system-ui, -apple-system, Segoe UI, Roboto, sans-serif" font-size="13" fill="#a3a3ab">Identical Weights per Platform | Metal 4.1 NAX (M5 Max) &amp; ROCm RDNA 4 WMMA (R9700) | 64/64 Exact Parity</text>
+
+  <rect x="36" y="81" width="12" height="12" rx="3" fill="url(#emeraldGrad)"/>
+  <text x="54" y="92" font-family="system-ui, -apple-system, Segoe UI, Roboto, sans-serif" font-size="11.5" font-weight="600" fill="#34d399">RAD v0.51.0 (NAX / WMMA + Adaptive FR-Spec HC-MTP)</text>
+  <rect x="392" y="81" width="12" height="12" rx="3" fill="url(#amberGrad)"/>
+  <text x="410" y="92" font-family="system-ui, -apple-system, Segoe UI, Roboto, sans-serif" font-size="11.5" fill="#fcd34d">oMLX v0.8.5 (M5 Max, oQ4e-mtp)</text>
+  <rect x="636" y="81" width="12" height="12" rx="3" fill="url(#violetGrad)"/>
+  <text x="654" y="92" font-family="system-ui, -apple-system, Segoe UI, Roboto, sans-serif" font-size="11.5" fill="#c4b5fd">llama.cpp (R9700, UD-Q4_K_M)</text>
+
+  <text x="36" y="122" font-family="system-ui, -apple-system, Segoe UI, Roboto, sans-serif" font-size="14" font-weight="700" fill="#e2e8f0">Single-User Decode Throughput (tok/s, Higher is Better)</text>
+  <text x="237" y="138" font-family="system-ui, -apple-system, Segoe UI, Roboto, sans-serif" font-size="10" fill="#737378">0</text>
+  <text x="344" y="138" font-family="system-ui, -apple-system, Segoe UI, Roboto, sans-serif" font-size="10" fill="#737378">60</text>
+  <text x="452" y="138" font-family="system-ui, -apple-system, Segoe UI, Roboto, sans-serif" font-size="10" fill="#737378">120</text>
+  <text x="563" y="138" font-family="system-ui, -apple-system, Segoe UI, Roboto, sans-serif" font-size="10" fill="#737378">180</text>
+  <text x="666" y="138" font-family="system-ui, -apple-system, Segoe UI, Roboto, sans-serif" font-size="10" fill="#737378">240 tok/s</text>
+
+  <text x="36" y="156" font-family="system-ui, -apple-system, Segoe UI, Roboto, sans-serif" font-size="12" font-weight="700" fill="#34d399">Apple M5 Max (40-Core, Metal 4.1 NAX) - Identical oQ4e-mtp Weights</text>
+  <line x1="240" y1="162" x2="240" y2="266" stroke="#333338" stroke-width="1"/>
+  <line x1="351" y1="162" x2="351" y2="266" stroke="#262629" stroke-width="1" stroke-dasharray="4,4"/>
+  <line x1="462" y1="162" x2="462" y2="266" stroke="#262629" stroke-width="1" stroke-dasharray="4,4"/>
+  <line x1="573" y1="162" x2="573" y2="266" stroke="#262629" stroke-width="1" stroke-dasharray="4,4"/>
+  <line x1="684" y1="162" x2="684" y2="266" stroke="#262629" stroke-width="1" stroke-dasharray="4,4"/>
+
+  <text x="44" y="180" font-family="system-ui, -apple-system, Segoe UI, Roboto, sans-serif" font-size="12" font-weight="600" fill="#e2e8f0">4-Prompt Avg (MTP K=2)</text>
+  <rect x="240" y="164" width="338.7" height="13" rx="3.5" fill="url(#emeraldGrad)"/>
+  <text x="586.7" y="175" font-family="system-ui, -apple-system, Segoe UI, Roboto, sans-serif" font-size="11.5" font-weight="700" fill="#34d399">183.1 tok/s (1.38x vs oMLX)</text>
+  <rect x="240" y="180" width="244.8" height="10" rx="3" fill="url(#amberGrad)"/>
+  <text x="492.8" y="189" font-family="system-ui, -apple-system, Segoe UI, Roboto, sans-serif" font-size="10.5" fill="#fcd34d">132.3</text>
+
+  <text x="44" y="216" font-family="system-ui, -apple-system, Segoe UI, Roboto, sans-serif" font-size="12" font-weight="600" fill="#e2e8f0">Code (MTP K=2)</text>
+  <rect x="240" y="200" width="345.6" height="13" rx="3.5" fill="url(#emeraldGrad)"/>
+  <text x="593.6" y="211" font-family="system-ui, -apple-system, Segoe UI, Roboto, sans-serif" font-size="11.5" font-weight="700" fill="#34d399">186.8 tok/s (1.42x vs oMLX)</text>
+  <rect x="240" y="216" width="244.0" height="10" rx="3" fill="url(#amberGrad)"/>
+  <text x="492.0" y="225" font-family="system-ui, -apple-system, Segoe UI, Roboto, sans-serif" font-size="10.5" fill="#fcd34d">131.9</text>
+
+  <text x="44" y="252" font-family="system-ui, -apple-system, Segoe UI, Roboto, sans-serif" font-size="12" font-weight="600" fill="#e2e8f0">Code Rewrite (Suffix+MTP)</text>
+  <rect x="240" y="236" width="372.2" height="13" rx="3.5" fill="url(#emeraldGrad)"/>
+  <text x="620.2" y="247" font-family="system-ui, -apple-system, Segoe UI, Roboto, sans-serif" font-size="11.5" font-weight="700" fill="#34d399">201.2 tok/s (1.52x | 217.3 Q4_K_M)</text>
+  <rect x="240" y="252" width="244.6" height="10" rx="3" fill="url(#amberGrad)"/>
+  <text x="492.6" y="261" font-family="system-ui, -apple-system, Segoe UI, Roboto, sans-serif" font-size="10.5" fill="#fcd34d">132.2</text>
+
+  <text x="36" y="290" font-family="system-ui, -apple-system, Segoe UI, Roboto, sans-serif" font-size="12" font-weight="700" fill="#fb7185">AMD Radeon AI PRO R9700 (32 GB, ROCm RDNA 4) - Identical UD-Q4_K_M Weights</text>
+  <line x1="240" y1="296" x2="240" y2="400" stroke="#333338" stroke-width="1"/>
+  <line x1="351" y1="296" x2="351" y2="400" stroke="#262629" stroke-width="1" stroke-dasharray="4,4"/>
+  <line x1="462" y1="296" x2="462" y2="400" stroke="#262629" stroke-width="1" stroke-dasharray="4,4"/>
+  <line x1="573" y1="296" x2="573" y2="400" stroke="#262629" stroke-width="1" stroke-dasharray="4,4"/>
+  <line x1="684" y1="296" x2="684" y2="400" stroke="#262629" stroke-width="1" stroke-dasharray="4,4"/>
+
+  <text x="44" y="314" font-family="system-ui, -apple-system, Segoe UI, Roboto, sans-serif" font-size="12" font-weight="600" fill="#e2e8f0">No-Spec AR (tg128)</text>
+  <rect x="240" y="298" width="257.2" height="13" rx="3.5" fill="url(#emeraldGrad)"/>
+  <text x="505.2" y="309" font-family="system-ui, -apple-system, Segoe UI, Roboto, sans-serif" font-size="11.5" font-weight="700" fill="#34d399">139.0 tok/s (2.12x vs llama.cpp)</text>
+  <rect x="240" y="314" width="121.2" height="10" rx="3" fill="url(#violetGrad)"/>
+  <text x="369.2" y="323" font-family="system-ui, -apple-system, Segoe UI, Roboto, sans-serif" font-size="10.5" fill="#c4b5fd">65.5</text>
+
+  <text x="44" y="350" font-family="system-ui, -apple-system, Segoe UI, Roboto, sans-serif" font-size="12" font-weight="600" fill="#e2e8f0">Code / Math (MTP K=2)</text>
+  <rect x="240" y="334" width="373.9" height="13" rx="3.5" fill="url(#emeraldGrad)"/>
+  <text x="621.9" y="345" font-family="system-ui, -apple-system, Segoe UI, Roboto, sans-serif" font-size="11.5" font-weight="700" fill="#34d399">202.1 Code / 213.1 Math (2.08x)</text>
+  <rect x="240" y="350" width="180.0" height="10" rx="3" fill="url(#violetGrad)"/>
+  <text x="428.0" y="359" font-family="system-ui, -apple-system, Segoe UI, Roboto, sans-serif" font-size="10.5" fill="#c4b5fd">97.3 Code / 120.1 Math</text>
+
+  <text x="44" y="386" font-family="system-ui, -apple-system, Segoe UI, Roboto, sans-serif" font-size="12" font-weight="600" fill="#e2e8f0">Code Rewrite (Suffix+MTP)</text>
+  <rect x="240" y="370" width="402.2" height="13" rx="3.5" fill="url(#emeraldGrad)"/>
+  <text x="650.2" y="381" font-family="system-ui, -apple-system, Segoe UI, Roboto, sans-serif" font-size="11.5" font-weight="700" fill="#34d399">217.4 tok/s (2.23x vs llama.cpp)</text>
+  <rect x="240" y="386" width="180.0" height="10" rx="3" fill="url(#violetGrad)"/>
+  <text x="428.0" y="395" font-family="system-ui, -apple-system, Segoe UI, Roboto, sans-serif" font-size="10.5" fill="#c4b5fd">97.3</text>
+
+  <line x1="36" y1="414" x2="924" y2="414" stroke="#262629" stroke-width="1.5"/>
+
+  <text x="36" y="438" font-family="system-ui, -apple-system, Segoe UI, Roboto, sans-serif" font-size="14" font-weight="700" fill="#e2e8f0">Multi-User Continuous Batching Aggregate Decode (tok/s, Higher is Better)</text>
+  <text x="237" y="454" font-family="system-ui, -apple-system, Segoe UI, Roboto, sans-serif" font-size="10" fill="#737378">0</text>
+  <text x="341" y="454" font-family="system-ui, -apple-system, Segoe UI, Roboto, sans-serif" font-size="10" fill="#737378">150</text>
+  <text x="452" y="454" font-family="system-ui, -apple-system, Segoe UI, Roboto, sans-serif" font-size="10" fill="#737378">300</text>
+  <text x="563" y="454" font-family="system-ui, -apple-system, Segoe UI, Roboto, sans-serif" font-size="10" fill="#737378">450</text>
+  <text x="666" y="454" font-family="system-ui, -apple-system, Segoe UI, Roboto, sans-serif" font-size="10" fill="#737378">600 tok/s</text>
+
+  <line x1="240" y1="462" x2="240" y2="604" stroke="#333338" stroke-width="1"/>
+  <line x1="351" y1="462" x2="351" y2="604" stroke="#262629" stroke-width="1" stroke-dasharray="4,4"/>
+  <line x1="462" y1="462" x2="462" y2="604" stroke="#262629" stroke-width="1" stroke-dasharray="4,4"/>
+  <line x1="573" y1="462" x2="573" y2="604" stroke="#262629" stroke-width="1" stroke-dasharray="4,4"/>
+  <line x1="684" y1="462" x2="684" y2="604" stroke="#262629" stroke-width="1" stroke-dasharray="4,4"/>
+
+  <text x="44" y="482" font-family="system-ui, -apple-system, Segoe UI, Roboto, sans-serif" font-size="12" font-weight="600" fill="#e2e8f0">M5 Max B=4 (4 Users)</text>
+  <rect x="240" y="466" width="257.2" height="13" rx="3.5" fill="url(#emeraldGrad)"/>
+  <text x="505.2" y="477" font-family="system-ui, -apple-system, Segoe UI, Roboto, sans-serif" font-size="11.5" font-weight="700" fill="#34d399">347.5 tok/s (2.26x | 86.9/user)</text>
+  <rect x="240" y="482" width="113.8" height="10" rx="3" fill="url(#amberGrad)"/>
+  <text x="361.8" y="491" font-family="system-ui, -apple-system, Segoe UI, Roboto, sans-serif" font-size="10.5" fill="#fcd34d">153.8 (38.5/user)</text>
+
+  <text x="44" y="518" font-family="system-ui, -apple-system, Segoe UI, Roboto, sans-serif" font-size="12" font-weight="600" fill="#e2e8f0">M5 Max B=8 (8 Users)</text>
+  <rect x="240" y="502" width="405.3" height="13" rx="3.5" fill="url(#emeraldGrad)"/>
+  <text x="653.3" y="513" font-family="system-ui, -apple-system, Segoe UI, Roboto, sans-serif" font-size="11.5" font-weight="700" fill="#34d399">547.7 tok/s (2.03x | 551.9 Q4_K_M)</text>
+  <rect x="240" y="518" width="199.6" height="10" rx="3" fill="url(#amberGrad)"/>
+  <text x="447.6" y="527" font-family="system-ui, -apple-system, Segoe UI, Roboto, sans-serif" font-size="10.5" fill="#fcd34d">269.7 (33.7/user)</text>
+
+  <text x="44" y="554" font-family="system-ui, -apple-system, Segoe UI, Roboto, sans-serif" font-size="12" font-weight="600" fill="#e2e8f0">R9700 B=4 (4 Users)</text>
+  <rect x="240" y="538" width="252.4" height="13" rx="3.5" fill="url(#emeraldGrad)"/>
+  <text x="500.4" y="549" font-family="system-ui, -apple-system, Segoe UI, Roboto, sans-serif" font-size="11.5" font-weight="700" fill="#34d399">341.1 tok/s (2.10x | 85.3/user)</text>
+  <rect x="240" y="554" width="120.3" height="10" rx="3" fill="url(#violetGrad)"/>
+  <text x="368.3" y="563" font-family="system-ui, -apple-system, Segoe UI, Roboto, sans-serif" font-size="10.5" fill="#c4b5fd">162.5 (40.6/user)</text>
+
+  <text x="44" y="590" font-family="system-ui, -apple-system, Segoe UI, Roboto, sans-serif" font-size="12" font-weight="600" fill="#e2e8f0">R9700 B=8 (8 Users)</text>
+  <rect x="240" y="574" width="350.2" height="13" rx="3.5" fill="url(#emeraldGrad)"/>
+  <text x="598.2" y="585" font-family="system-ui, -apple-system, Segoe UI, Roboto, sans-serif" font-size="11.5" font-weight="700" fill="#34d399">473.3 tok/s (2.01x | 59.2/user)</text>
+  <rect x="240" y="590" width="174.5" height="10" rx="3" fill="url(#violetGrad)"/>
+  <text x="422.5" y="599" font-family="system-ui, -apple-system, Segoe UI, Roboto, sans-serif" font-size="10.5" fill="#c4b5fd">235.8 (29.5/user)</text>
+
+  <line x1="36" y1="618" x2="924" y2="618" stroke="#262629" stroke-width="1.5"/>
+
+  <text x="36" y="642" font-family="system-ui, -apple-system, Segoe UI, Roboto, sans-serif" font-size="14" font-weight="700" fill="#e2e8f0">Prefill Throughput, Time to First Token &amp; 1M Context</text>
+
+  <rect x="36" y="656" width="282" height="82" rx="10" fill="#161618" stroke="#262629" stroke-width="1.5"/>
+  <text x="52" y="680" font-family="system-ui, -apple-system, Segoe UI, Roboto, sans-serif" font-size="12" font-weight="600" fill="#a3a3ab">Prefill pp2048 (R9700 / M5 Max)</text>
+  <text x="52" y="706" font-family="system-ui, -apple-system, Segoe UI, Roboto, sans-serif" font-size="19" font-weight="700" fill="#34d399">6,097 / 4,444 tok/s</text>
+  <text x="52" y="726" font-family="system-ui, -apple-system, Segoe UI, Roboto, sans-serif" font-size="10.5" fill="#cbd5e1">pp512: 4,777 (+70%) | 2,935 (+21%)</text>
+
+  <rect x="339" y="656" width="282" height="82" rx="10" fill="#161618" stroke="#262629" stroke-width="1.5"/>
+  <text x="355" y="680" font-family="system-ui, -apple-system, Segoe UI, Roboto, sans-serif" font-size="12" font-weight="600" fill="#a3a3ab">Short Prompt TTFT (R9700 / M5 Max)</text>
+  <text x="355" y="706" font-family="system-ui, -apple-system, Segoe UI, Roboto, sans-serif" font-size="19" font-weight="700" fill="#38bdf8">31.8 ms / 54.3 ms</text>
+  <text x="355" y="726" font-family="system-ui, -apple-system, Segoe UI, Roboto, sans-serif" font-size="10.5" fill="#cbd5e1">1.57x llama | 1.48x oMLX (32.2ms K_M)</text>
+
+  <rect x="642" y="656" width="282" height="82" rx="10" fill="#161618" stroke="#262629" stroke-width="1.5"/>
+  <text x="658" y="680" font-family="system-ui, -apple-system, Segoe UI, Roboto, sans-serif" font-size="12" font-weight="600" fill="#a3a3ab">Live 1M Context &amp; Greedy Parity</text>
+  <text x="658" y="706" font-family="system-ui, -apple-system, Segoe UI, Roboto, sans-serif" font-size="19" font-weight="700" fill="#a78bfa">1,048,576 ctx | 64/64</text>
+  <text x="658" y="726" font-family="system-ui, -apple-system, Segoe UI, Roboto, sans-serif" font-size="10.5" fill="#cbd5e1">TQ3 KV on 32GB R9700 | 321ms cached 33K</text>
+</svg>

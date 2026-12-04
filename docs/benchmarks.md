@@ -246,6 +246,8 @@ Measured on the same AMD Radeon AI PRO R9700 (32 GB) and same `Inkling-2-Mini-UD
 
 ### Qwen4-35B-A3B (`oQ4e-mtp` & `UD-Q4_K_M`, Apple M5 Max vs `oMLX v0.8.5` & AMD R9700 vs `llama.cpp`)
 
+![Qwen4-35B-A3B: RAD v0.51.0 vs. oMLX and llama.cpp Across Hardware](../assets/rad_qwen4_35b_a3b.svg)
+
 Full native support for **Qwen4-35B-A3B** (40 layers: 30 GDN + 10 full GQA `dh=256`, 4-stream low-rank Hyper-Connections, parallel-prefaulted & multi-threaded RAM-resident Per-Layer Embeddings with causal dilated conv, 256x8 stacked MoE + gated shared expert, native embedded HC-MTP drafter with fused QKV/HC/shared-expert + **Adaptive Lossless `FR-Spec`** `65,536`-vocab draft LM head + Suffix Hybrid, Qwen4 XML tool calling, and **1M (`1,048,576`) context** on 32 GB GPUs via `--kv-cache tq3` + 4-slot CPU-RAM prefix caching). Accelerated across Metal 4.1 NAX, ROCm RDNA 4, and CUDA with **RDNA 4 INT8 WMMA grouped MoE** (`rad_rocm_moe_gu_act_grouped_wmma_k`, `rad_rocm_moe_dn_grouped_wmma_k`, lock-free `slots_f16` reduction), **Chunkwise Parallel WY GDN `C=32`** on both ROCm WMMA and Metal 4.1 NAX, **Metal 4.1 NAX `M=32` `N=64/128` prefill MoE**, **software-pipelined Split-K `B=8`/`B=16` fused NAX kernels**, **lazy FP16 router weight caching** on ROCm, native `Q6_0` `lm_head` (`413 MB` vs `540 MB`, `-23.5%` DRAM, opt-out `RAD_Q6_LM_HEAD=0`), vectorized 8-warp `dh=256` GQA decode, thread-local zero-overhead Metal dispatch (`0.26 ms/step` CPU), and RDNA 4 4-warp GQA-shared WMMA TQ3/FP16 FlashAttention:
 
 | Hardware & Identical Weights | Metric / Workload (`ctx=4096`) | RAD | Competitor Engine | Speedup |
