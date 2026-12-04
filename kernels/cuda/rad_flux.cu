@@ -1616,6 +1616,47 @@ __global__ void rad_flux_swiglu_to_i8_cu_k(
     }
 }
 
+__global__ void rad_cu_f32_to_i8_row_k(const float* __restrict__ x, int8_t* __restrict__ xi8, float* __restrict__ sx, int k, int b) {
+    int row = blockIdx.x;
+    if (row >= b) return;
+    int tid = threadIdx.x, lane = tid & 31, wid = tid >> 5;
+    int k4 = k >> 2;
+    const float4* x4 = reinterpret_cast<const float4*>(x + (size_t)row * k);
+    float mx = 0.0f;
+    for (int i = tid; i < k4; i += 256) {
+        float4 v = x4[i];
+        mx = fmaxf(mx, fmaxf(fmaxf(fabsf(v.x), fabsf(v.y)), fmaxf(fabsf(v.z), fabsf(v.w))));
+    }
+    for (int off = 16; off > 0; off >>= 1) mx = fmaxf(mx, __shfl_xor_sync(0xffffffffu, mx, off));
+    __shared__ float sm[8];
+    if (lane == 0) sm[wid] = mx;
+    __syncthreads();
+    if (wid == 0) {
+        float m = (lane < 8) ? sm[lane] : 0.0f;
+        for (int off = 4; off > 0; off >>= 1) m = fmaxf(m, __shfl_xor_sync(0xffffffffu, m, off));
+        if (lane == 0) {
+            sm[0] = (m > 1e-8f) ? (127.0f / m) : 0.0f;
+            sx[row] = (m > 1e-8f) ? (m * (1.0f / 127.0f)) : 0.0f;
+        }
+    }
+    __syncthreads();
+    float inv = sm[0];
+    char4* dst = reinterpret_cast<char4*>(xi8 + (size_t)row * k);
+    for (int i = tid; i < k4; i += 256) {
+        float4 v = x4[i];
+        auto qf = [inv](float f) -> int8_t {
+            int q = __float2int_rn(f * inv);
+            return (int8_t)(q > 127 ? 127 : (q < -127 ? -127 : q));
+        };
+        dst[i] = make_char4(qf(v.x), qf(v.y), qf(v.z), qf(v.w));
+    }
+}
+
+int rad_cu_f32_to_i8_row_launch(void* s_v, const float* x, int8_t* xi8, float* sx, int k, int b) {
+    rad_cu_f32_to_i8_row_k<<<dim3(b), dim3(256), 0, (cudaStream_t)s_v>>>(x, xi8, sx, k, b);
+    return 0;
+}
+
 int rad_flux_swiglu_split(void* s_v, const float* x, float* out_f32, void* out_q8, int inner_dim, int seq_len, int write_q8) {
     cudaStream_t s = (cudaStream_t)s_v;
     const float* sw = nullptr;

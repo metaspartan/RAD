@@ -702,6 +702,39 @@ kernel void mtl_rad_vae_im2col_f16(
     }
 }
 
+kernel void mtl_rad_vae_im2col_3x3_f16(
+    device const float* x [[buffer(0)]], device half* xh [[buffer(1)]],
+    constant RadVaeIm2ColParams& p [[buffer(2)]],
+    uint3 tgid [[threadgroup_position_in_grid]], uint3 ltid [[thread_position_in_threadgroup]])
+{
+    int ox0 = int(tgid.x) * 16, ly = int(tgid.y), ic0 = int(tgid.z) * 16;
+    if (ly >= p.strip_h || ox0 >= p.wout || ic0 >= p.cin) return;
+    int oy = p.y0 + ly, tid = int(ltid.y) * 16 + int(ltid.x), ch = int(ltid.y), ic = ic0 + ch;
+    threadgroup half sm_in[16][3][18];
+    threadgroup half sm_out[16][145];
+    for (int ky = 0; ky < 3; ++ky) {
+        int iy = oy - 1 + ky;
+        bool row_ok = (ic < p.cin && iy >= 0 && iy < p.hin);
+        ulong base = (ulong(ic) * ulong(p.hin) + ulong(iy)) * ulong(p.win);
+        for (int dx = int(ltid.x); dx < 18; dx += 16) {
+            int ix = ox0 - 1 + dx;
+            sm_in[ch][ky][dx] = (row_ok && ix >= 0 && ix < p.win) ? half(x[base + ulong(ix)]) : half(0.0h);
+        }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    int px = int(ltid.x), tap0 = ch * 9;
+    sm_out[px][tap0 + 0] = sm_in[ch][0][px + 0]; sm_out[px][tap0 + 1] = sm_in[ch][0][px + 1]; sm_out[px][tap0 + 2] = sm_in[ch][0][px + 2];
+    sm_out[px][tap0 + 3] = sm_in[ch][1][px + 0]; sm_out[px][tap0 + 4] = sm_in[ch][1][px + 1]; sm_out[px][tap0 + 5] = sm_in[ch][1][px + 2];
+    sm_out[px][tap0 + 6] = sm_in[ch][2][px + 0]; sm_out[px][tap0 + 7] = sm_in[ch][2][px + 1]; sm_out[px][tap0 + 8] = sm_in[ch][2][px + 2];
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    int k_base = ic0 * 9, k_cnt = min(16, p.cin - ic0) * 9, pix_base = ly * p.wout + ox0;
+    int w_lim = min(16, p.wout - ox0), k_end = (ic0 + 16 >= p.cin) ? (p.k_pad - k_base) : k_cnt;
+    for (int idx = tid; idx < w_lim * k_end; idx += 256) {
+        int lp = idx / k_end, lk = idx - lp * k_end;
+        xh[ulong(pix_base + lp) * ulong(p.k_pad) + ulong(k_base + lk)] = (lk < k_cnt) ? sm_out[lp][lk] : half(0.0h);
+    }
+}
+
 kernel void mtl_rad_vae_hwc_to_chw_bias(
     device const float* y_hwc [[buffer(0)]],
     device const float* bias [[buffer(1)]],

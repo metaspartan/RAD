@@ -1644,8 +1644,14 @@ extern "C" int rad_cu_consume_i32_tag(const void* ptr, const float** out_sw, con
 extern "C" void rad_cu_invalidate_xi8(const void* xq) { if (xq == nullptr || xq == g_cu_xi8_tag) g_cu_xi8_tag = nullptr; }
 
 extern "C" void rad_cu_vae_i8_cache_clear();
+extern "C" int rad_cu_f32_to_i8_row_launch(void* s_v, const float* x, int8_t* xi8, float* sx, int k, int b);
 
 int rad_quantize_q8_1(void* s_v, const float* x, void* y, int k, int b) {
+    if (g_cu_flux_mode != 0 && b >= 64 && (k & 31) == 0) {
+        int8_t* xi8 = nullptr; float* sx = nullptr;
+        rad_cu_alloc_xi8(y, k, b, &xi8, &sx);
+        return rad_cu_f32_to_i8_row_launch(s_v, x, xi8, sx, k, b);
+    }
     rad_cu_invalidate_xi8(y);
     int nblk = k >> 5;
     cu_quantize_q8_1_k<<<dim3((nblk + 3) / 4, b), dim3(128), 0, (cudaStream_t)s_v>>>(x, reinterpret_cast<q8_1_blk_ops*>(y), k);

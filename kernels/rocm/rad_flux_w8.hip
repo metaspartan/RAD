@@ -1076,6 +1076,59 @@ int rad_rocm_flux_adaln_m2_try(hipStream_t s, const float* x, const float* mod_v
     return 1;
 }
 
+__global__ void rocm_f32_to_i8_g256_k(
+    const float* __restrict__ X,
+    int8_t* __restrict__ xi8,
+    float* __restrict__ sx,
+    int k, int B)
+{
+    int g_idx = blockIdx.x;
+    int r = blockIdx.y;
+    int tid = threadIdx.x;
+    int col = g_idx * 256 + tid;
+    if (r >= B || col >= k) return;
+    float v = X[(size_t)r * k + col];
+    float am = fabsf(v);
+    for (int off = 16; off > 0; off >>= 1) am = fmaxf(am, __shfl_xor(am, off, 32));
+    __shared__ float sm[8];
+    int lane = tid & 31, wid = tid >> 5;
+    if (lane == 0) sm[wid] = am;
+    __syncthreads();
+    if (wid == 0) {
+        float m = (lane < 8) ? sm[lane] : 0.0f;
+        for (int off = 4; off > 0; off >>= 1) m = fmaxf(m, __shfl_xor(m, off, 32));
+        if (lane == 0) {
+            sm[0] = (m > 1e-8f) ? (127.0f / m) : 0.0f;
+            sx[(size_t)r * (k >> 8) + g_idx] = (m > 1e-8f) ? (m * (1.0f / 127.0f)) : 0.0f;
+        }
+    }
+    __syncthreads();
+    int q = __float2int_rn(v * sm[0]);
+    if (q > 127) q = 127; else if (q < -127) q = -127;
+    xi8[(size_t)r * k + col] = (int8_t)q;
+}
+
+int rad_rocm_quantize_i8_g256_try(hipStream_t s, const float* X, void* Y, int k, int B) {
+    static int no_w8 = getenv("RAD_NO_W8A8") ? 1 : 0;
+    if (no_w8 || g_rocm_flux_mode == 0 || B < 128 || (k & 255) != 0) return 0;
+    int n_grp = k >> 8;
+    size_t need_x = (size_t)B * (size_t)k;
+    size_t need_sx = (size_t)B * (size_t)n_grp;
+    if (need_x > g_rocm_tmp_xi8_cap) {
+        if (g_rocm_tmp_xi8) (void)hipFree(g_rocm_tmp_xi8);
+        (void)hipMalloc(&g_rocm_tmp_xi8, need_x);
+        g_rocm_tmp_xi8_cap = need_x;
+    }
+    if (need_sx > g_rocm_tmp_sx_cap) {
+        if (g_rocm_tmp_sx) (void)hipFree(g_rocm_tmp_sx);
+        (void)hipMalloc(&g_rocm_tmp_sx, need_sx * sizeof(float));
+        g_rocm_tmp_sx_cap = need_sx;
+    }
+    g_rocm_xi8_tag = Y; g_rocm_xi8_k = k; g_rocm_xi8_b = B; g_rocm_xi8_g = n_grp;
+    rocm_f32_to_i8_g256_k<<<dim3(n_grp, B), dim3(256), 0, s>>>(X, g_rocm_tmp_xi8, g_rocm_tmp_sx, k, B);
+    return 1;
+}
+
 void rad_rocm_invalidate_xi8(const void* xq) {
     if (xq == nullptr || xq == g_rocm_xi8_tag) g_rocm_xi8_tag = nullptr;
 }

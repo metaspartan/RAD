@@ -1045,8 +1045,10 @@ extern "C" __global__ void moe_dn_conv_add_q4_b1_4_k(const uint8_t* __restrict__
 
 
 extern "C" void rad_rocm_invalidate_xi8(const void* xq);
+extern "C" int rad_rocm_quantize_i8_g256_try(hipStream_t s, const float* X, void* Y, int k, int B);
 
 extern "C" int rad_quantize_q8_1(hipStream_t s, const float* X, void* Y, int k, int B) {
+    if (rad_rocm_quantize_i8_g256_try(s, X, Y, k, B)) return 0;
     rad_rocm_invalidate_xi8(Y);
     int nblk = k >> 5;
     quantize_q8_1_k<<<dim3((nblk + 3) / 4, B), dim3(128), 0, s>>>(X, (q8_1_blk*)Y, k);
