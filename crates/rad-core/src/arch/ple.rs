@@ -166,6 +166,72 @@ enum PleTable {
 }
 
 impl PleTable {
+    fn touch_slice(data: &[u8]) {
+        let len = data.len();
+        if len == 0 {
+            return;
+        }
+        let n_thr = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(4).min(8);
+        let chunk = (len + n_thr - 1) / n_thr;
+        std::thread::scope(|sc| {
+            for c in data.chunks(chunk.max(4096)) {
+                sc.spawn(move || {
+                    let mut acc = 0u64;
+                    let mut i = 0usize;
+                    while i < c.len() {
+                        acc = acc.wrapping_add(c[i] as u64);
+                        i += 4096;
+                    }
+                    std::hint::black_box(acc);
+                });
+            }
+        });
+    }
+
+    fn prefault(&self) {
+        match self {
+            Self::Gguf { mmap, table_off, table_rows, row_bytes, .. } => {
+                let len = (*table_rows).saturating_mul(*row_bytes);
+                let end = (*table_off).saturating_add(len).min(mmap.len());
+                if *table_off < end {
+                    #[cfg(unix)]
+                    let _ = mmap.advise_range(memmap2::Advice::WillNeed, *table_off, end - *table_off);
+                    Self::touch_slice(&mmap[*table_off..end]);
+                }
+            }
+            Self::MlxShards { mmaps, shards, .. } => {
+                for sh in shards {
+                    let w_len = sh.row_count.saturating_mul(sh.w_row_bytes);
+                    let wm = &mmaps[sh.w_mmap];
+                    let w_end = sh.w_off.saturating_add(w_len).min(wm.len());
+                    if sh.w_off < w_end {
+                        #[cfg(unix)]
+                        let _ = wm.advise_range(memmap2::Advice::WillNeed, sh.w_off, w_end - sh.w_off);
+                        Self::touch_slice(&wm[sh.w_off..w_end]);
+                    }
+                    if sh.bits > 0 {
+                        let s_len = sh.row_count.saturating_mul(sh.s_row_bytes);
+                        let sm = &mmaps[sh.s_mmap];
+                        let s_end = sh.s_off.saturating_add(s_len).min(sm.len());
+                        if sh.s_off < s_end {
+                            #[cfg(unix)]
+                            let _ = sm.advise_range(memmap2::Advice::WillNeed, sh.s_off, s_end - sh.s_off);
+                            Self::touch_slice(&sm[sh.s_off..s_end]);
+                        }
+                        let b_len = sh.row_count.saturating_mul(sh.b_row_bytes);
+                        let bm = &mmaps[sh.b_mmap];
+                        let b_end = sh.b_off.saturating_add(b_len).min(bm.len());
+                        if sh.b_off < b_end {
+                            #[cfg(unix)]
+                            let _ = bm.advise_range(memmap2::Advice::WillNeed, sh.b_off, b_end - sh.b_off);
+                            Self::touch_slice(&bm[sh.b_off..b_end]);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
     fn read_row(&self, row: usize, dst: &mut [f32]) {
         match self {
             Self::Gguf { mmap, table_off, table_rows, table_ggml_type, row_bytes } => {
@@ -321,6 +387,7 @@ impl PleState {
         let (blk_elems, blk_bytes) = rad_gguf::ggml_type_block(table_ggml_type);
         let row_bytes = ((head_dim as u64).div_ceil(blk_elems) * blk_bytes) as usize;
         let table = PleTable::Gguf { mmap, table_off, table_rows, table_ggml_type, row_bytes };
+        table.prefault();
 
         let ngram_size = cfg.ple_ngram_size.max(3);
         let heads_per_ngram = g.kv_u64(&format!("{p}.ple.heads_per_ngram")).unwrap_or(8) as usize;
@@ -521,6 +588,7 @@ impl PleState {
             return Ok(None);
         }
         let table = PleTable::MlxShards { mmaps, shards, total_rows };
+        table.prefault();
         let multipliers: Vec<u64> = src.load_i64(&mult_key)?.into_iter().map(|v| v as u64).collect();
         let head_offsets: Vec<u64> = src
             .load_i64(&format!("{p0}.ple_embedding.ngram_heads_offsets"))?

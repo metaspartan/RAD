@@ -713,3 +713,339 @@ int rad_softcap_argmax_batch(void* s_v, float* logits, float cap, int vocab_padd
 }
 
 }
+
+struct ubt_q8_1_blk {
+    float d;
+    int32_t s;
+    int32_t q[8];
+};
+
+static __device__ __forceinline__ size_t ubt_q4_soa_row_bytes(int nblk) {
+    return (size_t)nblk * 16u + (((size_t)nblk * 2u + 15u) & ~15u);
+}
+
+static __device__ __forceinline__ float ubt_dot_q4_soa_q8_1(uint4 q4, float dw, const ubt_q8_1_blk& xb) {
+    int32_t s0 = 0, s1 = 0;
+    s0 = __dp4a((int32_t)(q4.x & 0x0F0F0F0Fu), xb.q[0], s0);
+    s1 = __dp4a((int32_t)(q4.y & 0x0F0F0F0Fu), xb.q[1], s1);
+    s0 = __dp4a((int32_t)(q4.z & 0x0F0F0F0Fu), xb.q[2], s0);
+    s1 = __dp4a((int32_t)(q4.w & 0x0F0F0F0Fu), xb.q[3], s1);
+    s0 = __dp4a((int32_t)((q4.x >> 4) & 0x0F0F0F0Fu), xb.q[4], s0);
+    s1 = __dp4a((int32_t)((q4.y >> 4) & 0x0F0F0F0Fu), xb.q[5], s1);
+    s0 = __dp4a((int32_t)((q4.z >> 4) & 0x0F0F0F0Fu), xb.q[6], s0);
+    s1 = __dp4a((int32_t)((q4.w >> 4) & 0x0F0F0F0Fu), xb.q[7], s1);
+    return dw * xb.d * (float)((s0 + s1) - 8 * xb.s);
+}
+
+static __device__ __forceinline__ void ubt_store_q8_1_warp(ubt_q8_1_blk* dst, float v, int lane) {
+    float amax = fabsf(v);
+#pragma unroll
+    for (int off = 16; off > 0; off >>= 1) amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, off));
+    float d = amax * (1.0f / 127.0f);
+    float inv = (amax > 0.0f) ? (127.0f / amax) : 0.0f;
+    int qi = max(-127, min(127, __float2int_rn(v * inv)));
+    int qsum = qi;
+#pragma unroll
+    for (int off = 16; off > 0; off >>= 1) qsum += __shfl_xor_sync(0xffffffffu, qsum, off);
+    reinterpret_cast<int8_t*>(dst->q)[lane] = (int8_t)qi;
+    if (lane == 0) { dst->d = d; dst->s = qsum; }
+}
+
+__global__ void ubt_gemv_f32_pair_k(
+    const float* __restrict__ wa, const float* __restrict__ wb,
+    const float* __restrict__ x, float* __restrict__ ya, float* __restrict__ yb,
+    int n_a, int n_b, int k, int b_cnt)
+{
+    int wid = threadIdx.x >> 5;
+    int lane = threadIdx.x & 31;
+    int g_row = blockIdx.x * 8 + wid;
+    int t = blockIdx.y;
+    if (t >= b_cnt || g_row >= n_a + n_b) return;
+    bool is_b = (g_row >= n_a);
+    int row = is_b ? (g_row - n_a) : g_row;
+    const float4* wr = reinterpret_cast<const float4*>((is_b ? wb : wa) + (size_t)row * k);
+    const float4* xr = reinterpret_cast<const float4*>(x + (size_t)t * k);
+    int k4 = k >> 2;
+    float acc = 0.0f;
+    for (int i = lane; i < k4; i += 32) {
+        float4 wv = wr[i], xv = xr[i];
+        acc = fmaf(wv.x, xv.x, fmaf(wv.y, xv.y, fmaf(wv.z, xv.z, fmaf(wv.w, xv.w, acc))));
+    }
+    acc = ubt_warp_sum(acc);
+    if (lane == 0) {
+        if (is_b) yb[(size_t)t * n_b + row] = acc;
+        else ya[(size_t)t * n_a + row] = acc;
+    }
+}
+
+template <int NT>
+__global__ void ubt_gu_act_q4_nt_k(
+    const uint8_t* __restrict__ wg, const uint8_t* __restrict__ wu,
+    const ubt_q8_1_blk* __restrict__ xq, ubt_q8_1_blk* __restrict__ act_q8,
+    int n_ff, int k_dim, int act_kind)
+{
+    int n_tile = blockIdx.x;
+    int row_base = n_tile * 32;
+    if (row_base >= n_ff) return;
+    int tid = threadIdx.x, wid = tid >> 5, lane = tid & 31;
+    int nblk = k_dim >> 5;
+    int ff_nblk = n_ff >> 5;
+    size_t rbytes = ubt_q4_soa_row_bytes(nblk);
+    const uint4* gq[4]; const __half* gd[4];
+    const uint4* uq[4]; const __half* ud[4];
+#pragma unroll
+    for (int j = 0; j < 4; ++j) {
+        int r = min(row_base + wid * 4 + j, n_ff - 1);
+        size_t off = (size_t)r * rbytes;
+        gq[j] = reinterpret_cast<const uint4*>(wg + off);
+        gd[j] = reinterpret_cast<const __half*>(wg + off + (size_t)nblk * 16u);
+        uq[j] = reinterpret_cast<const uint4*>(wu + off);
+        ud[j] = reinterpret_cast<const __half*>(wu + off + (size_t)nblk * 16u);
+    }
+    __shared__ ubt_q8_1_blk smx[NT][32];
+    float ag0[NT], ag1[NT], ag2[NT], ag3[NT];
+    float au0[NT], au1[NT], au2[NT], au3[NT];
+#pragma unroll
+    for (int m = 0; m < NT; ++m) { ag0[m]=0; ag1[m]=0; ag2[m]=0; ag3[m]=0; au0[m]=0; au1[m]=0; au2[m]=0; au3[m]=0; }
+    for (int b0 = 0; b0 < nblk; b0 += 32) {
+        int bi = b0 + lane;
+        for (int m = wid; m < NT; m += 8) {
+            if (bi < nblk) smx[m][lane] = xq[(size_t)m * nblk + bi];
+        }
+        __syncthreads();
+        if (bi < nblk) {
+            uint4 g0 = gq[0][bi], u0 = uq[0][bi]; float gd0 = __half2float(gd[0][bi]), ud0 = __half2float(ud[0][bi]);
+            uint4 g1 = gq[1][bi], u1 = uq[1][bi]; float gd1 = __half2float(gd[1][bi]), ud1 = __half2float(ud[1][bi]);
+            uint4 g2 = gq[2][bi], u2 = uq[2][bi]; float gd2 = __half2float(gd[2][bi]), ud2 = __half2float(ud[2][bi]);
+            uint4 g3 = gq[3][bi], u3 = uq[3][bi]; float gd3 = __half2float(gd[3][bi]), ud3 = __half2float(ud[3][bi]);
+#pragma unroll
+            for (int m = 0; m < NT; ++m) {
+                ubt_q8_1_blk xb = smx[m][lane];
+                ag0[m] += ubt_dot_q4_soa_q8_1(g0, gd0, xb); au0[m] += ubt_dot_q4_soa_q8_1(u0, ud0, xb);
+                ag1[m] += ubt_dot_q4_soa_q8_1(g1, gd1, xb); au1[m] += ubt_dot_q4_soa_q8_1(u1, ud1, xb);
+                ag2[m] += ubt_dot_q4_soa_q8_1(g2, gd2, xb); au2[m] += ubt_dot_q4_soa_q8_1(u2, ud2, xb);
+                ag3[m] += ubt_dot_q4_soa_q8_1(g3, gd3, xb); au3[m] += ubt_dot_q4_soa_q8_1(u3, ud3, xb);
+            }
+        }
+        __syncthreads();
+    }
+    __shared__ float sm_g[NT][32];
+    __shared__ float sm_u[NT][32];
+#pragma unroll
+    for (int m = 0; m < NT; ++m) {
+        float vg0 = ubt_warp_sum(ag0[m]), vu0 = ubt_warp_sum(au0[m]);
+        float vg1 = ubt_warp_sum(ag1[m]), vu1 = ubt_warp_sum(au1[m]);
+        float vg2 = ubt_warp_sum(ag2[m]), vu2 = ubt_warp_sum(au2[m]);
+        float vg3 = ubt_warp_sum(ag3[m]), vu3 = ubt_warp_sum(au3[m]);
+        if (lane == 0) {
+            sm_g[m][wid * 4 + 0] = vg0; sm_u[m][wid * 4 + 0] = vu0;
+            sm_g[m][wid * 4 + 1] = vg1; sm_u[m][wid * 4 + 1] = vu1;
+            sm_g[m][wid * 4 + 2] = vg2; sm_u[m][wid * 4 + 2] = vu2;
+            sm_g[m][wid * 4 + 3] = vg3; sm_u[m][wid * 4 + 3] = vu3;
+        }
+    }
+    __syncthreads();
+    for (int m = wid; m < NT; m += 8) {
+        float g = sm_g[m][lane], u = sm_u[m][lane];
+        float act = (act_kind == 1)
+            ? (0.5f * g * (1.0f + tanhf(0.7978845608f * (g + 0.044715f * g * g * g))))
+            : (g / (1.0f + expf(-g)));
+        float y = (row_base + lane < n_ff) ? (act * u) : 0.0f;
+        ubt_store_q8_1_warp(act_q8 + (size_t)m * ff_nblk + n_tile, y, lane);
+    }
+}
+
+template <int NT>
+__global__ void ubt_pair_q4_nt_k(
+    const uint8_t* __restrict__ wa, const uint8_t* __restrict__ wb,
+    const ubt_q8_1_blk* __restrict__ xq, float* __restrict__ ya, float* __restrict__ yb,
+    int n_a, int n_b, int k_dim)
+{
+    int tiles_a = (n_a + 31) >> 5;
+    bool is_b = (blockIdx.x >= tiles_a);
+    int n_lim = is_b ? n_b : n_a;
+    int row_base = (is_b ? (blockIdx.x - tiles_a) : blockIdx.x) * 32;
+    if (row_base >= n_lim) return;
+    const uint8_t* W = is_b ? wb : wa;
+    float* Y = is_b ? yb : ya;
+    int tid = threadIdx.x, wid = tid >> 5, lane = tid & 31;
+    int nblk = k_dim >> 5;
+    size_t rbytes = ubt_q4_soa_row_bytes(nblk);
+    const uint4* wq[4]; const __half* wd[4];
+#pragma unroll
+    for (int j = 0; j < 4; ++j) {
+        int r = min(row_base + wid * 4 + j, n_lim - 1);
+        const uint8_t* rp = W + (size_t)r * rbytes;
+        wq[j] = reinterpret_cast<const uint4*>(rp);
+        wd[j] = reinterpret_cast<const __half*>(rp + (size_t)nblk * 16u);
+    }
+    __shared__ ubt_q8_1_blk smx[NT][32];
+    float a0[NT], a1[NT], a2[NT], a3[NT];
+#pragma unroll
+    for (int m = 0; m < NT; ++m) { a0[m]=0; a1[m]=0; a2[m]=0; a3[m]=0; }
+    for (int b0 = 0; b0 < nblk; b0 += 32) {
+        int bi = b0 + lane;
+        for (int m = wid; m < NT; m += 8) {
+            if (bi < nblk) smx[m][lane] = xq[(size_t)m * nblk + bi];
+        }
+        __syncthreads();
+        if (bi < nblk) {
+            uint4 q0 = wq[0][bi], q1 = wq[1][bi], q2 = wq[2][bi], q3 = wq[3][bi];
+            float d0 = __half2float(wd[0][bi]), d1 = __half2float(wd[1][bi]), d2 = __half2float(wd[2][bi]), d3 = __half2float(wd[3][bi]);
+#pragma unroll
+            for (int m = 0; m < NT; ++m) {
+                ubt_q8_1_blk xb = smx[m][lane];
+                a0[m] += ubt_dot_q4_soa_q8_1(q0, d0, xb);
+                a1[m] += ubt_dot_q4_soa_q8_1(q1, d1, xb);
+                a2[m] += ubt_dot_q4_soa_q8_1(q2, d2, xb);
+                a3[m] += ubt_dot_q4_soa_q8_1(q3, d3, xb);
+            }
+        }
+        __syncthreads();
+    }
+#pragma unroll
+    for (int m = 0; m < NT; ++m) {
+        float v0 = ubt_warp_sum(a0[m]), v1 = ubt_warp_sum(a1[m]), v2 = ubt_warp_sum(a2[m]), v3 = ubt_warp_sum(a3[m]);
+        if (lane == 0) {
+            int r0 = row_base + wid * 4;
+            size_t yb_off = (size_t)m * n_lim + r0;
+            if (r0 + 0 < n_lim) Y[yb_off + 0] = v0;
+            if (r0 + 1 < n_lim) Y[yb_off + 1] = v1;
+            if (r0 + 2 < n_lim) Y[yb_off + 2] = v2;
+            if (r0 + 3 < n_lim) Y[yb_off + 3] = v3;
+        }
+    }
+}
+
+template <int NT>
+__global__ void ubt_qkv_q4_nt_k(
+    const uint8_t* __restrict__ wq, const uint8_t* __restrict__ wk, const uint8_t* __restrict__ wv,
+    const ubt_q8_1_blk* __restrict__ xq, float* __restrict__ yq, float* __restrict__ yk, float* __restrict__ yv,
+    int n_q, int n_kv, int k_dim)
+{
+    int tq = (n_q + 31) >> 5;
+    int tk = (n_kv + 31) >> 5;
+    const uint8_t* W;
+    float* Y;
+    int n_lim, row_base;
+    if (blockIdx.x < tq) { W = wq; Y = yq; n_lim = n_q; row_base = blockIdx.x * 32; }
+    else if (blockIdx.x < tq + tk) { W = wk; Y = yk; n_lim = n_kv; row_base = (blockIdx.x - tq) * 32; }
+    else { W = wv; Y = yv; n_lim = n_kv; row_base = (blockIdx.x - tq - tk) * 32; }
+    if (row_base >= n_lim) return;
+    int tid = threadIdx.x, wid = tid >> 5, lane = tid & 31;
+    int nblk = k_dim >> 5;
+    size_t rbytes = ubt_q4_soa_row_bytes(nblk);
+    const uint4* wqp[4]; const __half* wdp[4];
+#pragma unroll
+    for (int j = 0; j < 4; ++j) {
+        int r = min(row_base + wid * 4 + j, n_lim - 1);
+        const uint8_t* rp = W + (size_t)r * rbytes;
+        wqp[j] = reinterpret_cast<const uint4*>(rp);
+        wdp[j] = reinterpret_cast<const __half*>(rp + (size_t)nblk * 16u);
+    }
+    __shared__ ubt_q8_1_blk smx[NT][32];
+    float a0[NT], a1[NT], a2[NT], a3[NT];
+#pragma unroll
+    for (int m = 0; m < NT; ++m) { a0[m]=0; a1[m]=0; a2[m]=0; a3[m]=0; }
+    for (int b0 = 0; b0 < nblk; b0 += 32) {
+        int bi = b0 + lane;
+        for (int m = wid; m < NT; m += 8) {
+            if (bi < nblk) smx[m][lane] = xq[(size_t)m * nblk + bi];
+        }
+        __syncthreads();
+        if (bi < nblk) {
+            uint4 q0 = wqp[0][bi], q1 = wqp[1][bi], q2 = wqp[2][bi], q3 = wqp[3][bi];
+            float d0 = __half2float(wdp[0][bi]), d1 = __half2float(wdp[1][bi]), d2 = __half2float(wdp[2][bi]), d3 = __half2float(wdp[3][bi]);
+#pragma unroll
+            for (int m = 0; m < NT; ++m) {
+                ubt_q8_1_blk xb = smx[m][lane];
+                a0[m] += ubt_dot_q4_soa_q8_1(q0, d0, xb);
+                a1[m] += ubt_dot_q4_soa_q8_1(q1, d1, xb);
+                a2[m] += ubt_dot_q4_soa_q8_1(q2, d2, xb);
+                a3[m] += ubt_dot_q4_soa_q8_1(q3, d3, xb);
+            }
+        }
+        __syncthreads();
+    }
+#pragma unroll
+    for (int m = 0; m < NT; ++m) {
+        float v0 = ubt_warp_sum(a0[m]), v1 = ubt_warp_sum(a1[m]), v2 = ubt_warp_sum(a2[m]), v3 = ubt_warp_sum(a3[m]);
+        if (lane == 0) {
+            int r0 = row_base + wid * 4;
+            size_t yb_off = (size_t)m * n_lim + r0;
+            if (r0 + 0 < n_lim) Y[yb_off + 0] = v0;
+            if (r0 + 1 < n_lim) Y[yb_off + 1] = v1;
+            if (r0 + 2 < n_lim) Y[yb_off + 2] = v2;
+            if (r0 + 3 < n_lim) Y[yb_off + 3] = v3;
+        }
+    }
+}
+
+extern "C" {
+
+int rad_llm_gemv_f16_pair_b1(void* s_v, const float* wa, const float* wb, const float* x, float* ya, float* yb, int n_a, int n_b, int k) {
+    if ((k & 3) != 0) return 1;
+    ubt_gemv_f32_pair_k<<<dim3((n_a + n_b + 7) / 8, 1), dim3(256), 0, (cudaStream_t)s_v>>>(wa, wb, x, ya, yb, n_a, n_b, k, 1);
+    return 0;
+}
+
+int rad_llm_gemv_f16_pair_b4(void* s_v, const float* wa, const float* wb, const float* x, float* ya, float* yb, int n_a, int n_b, int k, int b) {
+    if ((k & 3) != 0 || b < 1 || b > 16) return 1;
+    ubt_gemv_f32_pair_k<<<dim3((n_a + n_b + 7) / 8, b), dim3(256), 0, (cudaStream_t)s_v>>>(wa, wb, x, ya, yb, n_a, n_b, k, b);
+    return 0;
+}
+
+int rad_llm_gu_act_q4_b4(void* s_v, const uint8_t* w_gate, const uint8_t* w_up, const void* xq, void* act_q8, int n_ff, int k_dim, int b, int act_kind) {
+    if ((n_ff & 31) != 0 || (k_dim & 31) != 0) return 1;
+    cudaStream_t s = (cudaStream_t)s_v;
+    dim3 g((n_ff + 31) / 32, 1), th(256);
+    const ubt_q8_1_blk* xqb = reinterpret_cast<const ubt_q8_1_blk*>(xq);
+    ubt_q8_1_blk* oqb = reinterpret_cast<ubt_q8_1_blk*>(act_q8);
+    switch (b) {
+        case 2: ubt_gu_act_q4_nt_k<2><<<g, th, 0, s>>>(w_gate, w_up, xqb, oqb, n_ff, k_dim, act_kind); return 0;
+        case 3: ubt_gu_act_q4_nt_k<3><<<g, th, 0, s>>>(w_gate, w_up, xqb, oqb, n_ff, k_dim, act_kind); return 0;
+        case 4: ubt_gu_act_q4_nt_k<4><<<g, th, 0, s>>>(w_gate, w_up, xqb, oqb, n_ff, k_dim, act_kind); return 0;
+        case 5: ubt_gu_act_q4_nt_k<5><<<g, th, 0, s>>>(w_gate, w_up, xqb, oqb, n_ff, k_dim, act_kind); return 0;
+        case 6: ubt_gu_act_q4_nt_k<6><<<g, th, 0, s>>>(w_gate, w_up, xqb, oqb, n_ff, k_dim, act_kind); return 0;
+        case 7: ubt_gu_act_q4_nt_k<7><<<g, th, 0, s>>>(w_gate, w_up, xqb, oqb, n_ff, k_dim, act_kind); return 0;
+        case 8: ubt_gu_act_q4_nt_k<8><<<g, th, 0, s>>>(w_gate, w_up, xqb, oqb, n_ff, k_dim, act_kind); return 0;
+        default: return 1;
+    }
+}
+
+int rad_llm_pair_q4_b14(void* s_v, const uint8_t* wa, const uint8_t* wb, const void* xq, float* ya, float* yb, int n_a, int n_b, int k, int b) {
+    if ((k & 31) != 0) return 1;
+    cudaStream_t s = (cudaStream_t)s_v;
+    dim3 g((n_a + 31) / 32 + (n_b + 31) / 32, 1), th(256);
+    const ubt_q8_1_blk* xqb = reinterpret_cast<const ubt_q8_1_blk*>(xq);
+    switch (b) {
+        case 1: ubt_pair_q4_nt_k<1><<<g, th, 0, s>>>(wa, wb, xqb, ya, yb, n_a, n_b, k); return 0;
+        case 2: ubt_pair_q4_nt_k<2><<<g, th, 0, s>>>(wa, wb, xqb, ya, yb, n_a, n_b, k); return 0;
+        case 3: ubt_pair_q4_nt_k<3><<<g, th, 0, s>>>(wa, wb, xqb, ya, yb, n_a, n_b, k); return 0;
+        case 4: ubt_pair_q4_nt_k<4><<<g, th, 0, s>>>(wa, wb, xqb, ya, yb, n_a, n_b, k); return 0;
+        case 5: ubt_pair_q4_nt_k<5><<<g, th, 0, s>>>(wa, wb, xqb, ya, yb, n_a, n_b, k); return 0;
+        case 6: ubt_pair_q4_nt_k<6><<<g, th, 0, s>>>(wa, wb, xqb, ya, yb, n_a, n_b, k); return 0;
+        case 7: ubt_pair_q4_nt_k<7><<<g, th, 0, s>>>(wa, wb, xqb, ya, yb, n_a, n_b, k); return 0;
+        case 8: ubt_pair_q4_nt_k<8><<<g, th, 0, s>>>(wa, wb, xqb, ya, yb, n_a, n_b, k); return 0;
+        default: return 1;
+    }
+}
+
+int rad_llm_qkv_q4_b4(void* s_v, const uint8_t* wq, const uint8_t* wk, const uint8_t* wv, const void* xq, float* q, float* k, float* v, int n_q, int n_kv, int k_dim, int b) {
+    if ((k_dim & 31) != 0) return 1;
+    cudaStream_t s = (cudaStream_t)s_v;
+    dim3 g((n_q + 31) / 32 + 2 * ((n_kv + 31) / 32), 1), th(256);
+    const ubt_q8_1_blk* xqb = reinterpret_cast<const ubt_q8_1_blk*>(xq);
+    switch (b) {
+        case 2: ubt_qkv_q4_nt_k<2><<<g, th, 0, s>>>(wq, wk, wv, xqb, q, k, v, n_q, n_kv, k_dim); return 0;
+        case 3: ubt_qkv_q4_nt_k<3><<<g, th, 0, s>>>(wq, wk, wv, xqb, q, k, v, n_q, n_kv, k_dim); return 0;
+        case 4: ubt_qkv_q4_nt_k<4><<<g, th, 0, s>>>(wq, wk, wv, xqb, q, k, v, n_q, n_kv, k_dim); return 0;
+        case 5: ubt_qkv_q4_nt_k<5><<<g, th, 0, s>>>(wq, wk, wv, xqb, q, k, v, n_q, n_kv, k_dim); return 0;
+        case 6: ubt_qkv_q4_nt_k<6><<<g, th, 0, s>>>(wq, wk, wv, xqb, q, k, v, n_q, n_kv, k_dim); return 0;
+        case 7: ubt_qkv_q4_nt_k<7><<<g, th, 0, s>>>(wq, wk, wv, xqb, q, k, v, n_q, n_kv, k_dim); return 0;
+        case 8: ubt_qkv_q4_nt_k<8><<<g, th, 0, s>>>(wq, wk, wv, xqb, q, k, v, n_q, n_kv, k_dim); return 0;
+        default: return 1;
+    }
+}
+
+}

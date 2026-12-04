@@ -246,25 +246,26 @@ Measured on the same AMD Radeon AI PRO R9700 (32 GB) and same `Inkling-2-Mini-UD
 
 ### Qwen4-35B-A3B (`oQ4e-mtp` & `UD-Q4_K_M`, Apple M5 Max vs `oMLX v0.8.5` & AMD R9700 vs `llama.cpp`)
 
-Full native support for **Qwen4-35B-A3B** (40 layers: 30 GDN + 10 full GQA `dh=256`, 4-stream low-rank Hyper-Connections, RAM-resident Per-Layer Embeddings with causal dilated conv, 256x8 stacked MoE + gated shared expert, native embedded HC-MTP drafter + Suffix Hybrid, Qwen4 XML tool calling, and **1M (`1,048,576`) context** on 32 GB GPUs via `--kv-cache tq3` + 4-slot CPU-RAM prefix caching). Accelerated with Metal 4.1 NAX split-K / 8-SG `half4` FMA `Q4_0_TP` GEMV (`b <= 4`), fused FP16 HC kernels, fused shared-expert `gu_act_q4_tp_b4`, fused `walpha+wbeta` pair GEMV, 8-row GDN recurrence, batched 8-stream multi-user Metal GDN, and RDNA 4 4-warp GQA-shared WMMA TQ3/FP16 FlashAttention:
+Full native support for **Qwen4-35B-A3B** (40 layers: 30 GDN + 10 full GQA `dh=256`, 4-stream low-rank Hyper-Connections, parallel-prefaulted RAM-resident Per-Layer Embeddings with causal dilated conv, 256x8 stacked MoE + gated shared expert, native embedded HC-MTP drafter + Suffix Hybrid with single-submission commit+draft, Qwen4 XML tool calling, and **1M (`1,048,576`) context** on 32 GB GPUs via `--kv-cache tq3` + 4-slot CPU-RAM prefix caching). Accelerated across Metal 4.1 NAX, ROCm RDNA 4, and CUDA with fused HC mega-kernels (`hc_down_silu_inject_q4`, `hc_up_collapse_q4`, `hc_inject_group_rmsnorm_q8`, `shared_gate_res_hc_inject_group_rmsnorm_q8`), fused `wqkv+wgate` / `qkv` / `gu_act` / `walpha+wbeta` kernels, 1-warp softmax Top-K router, native `Q6_0` `lm_head` (`413 MB` vs `540 MB`, `-23.5%` DRAM, opt-out `RAD_Q6_LM_HEAD=0`), vectorized 8-warp `dh=256` GQA decode, thread-local zero-overhead Metal dispatch (`0.26 ms/step` CPU), and RDNA 4 4-warp GQA-shared WMMA TQ3/FP16 FlashAttention:
 
 | Hardware & Identical Weights | Metric / Workload (`ctx=4096`) | RAD | Competitor Engine | Speedup |
 | --- | --- | ---: | ---: | ---: |
-| **Apple M5 Max (`oQ4e-mtp`, RAD vs `oMLX v0.8.5`)** | **Short Prompt TTFT** | **`55.7 ms`** (`33.4 ms` `UD-Q4_K_M`) | `80.5 ms` | **`1.45x faster`** |
-| **Apple M5 Max (`oQ4e-mtp`, RAD vs `oMLX v0.8.5`)** | **Single-User Code (MTP K=2)** | **`138.6 tok/s`** (`14.2ms` ver) | `131.9 tok/s` | **`1.05x`** |
-| **Apple M5 Max (`oQ4e-mtp`, RAD vs `oMLX v0.8.5`)** | **Single-User Math (MTP K=2)** | **`137.0 tok/s`** | `132.9 tok/s` | **`1.03x`** |
-| **Apple M5 Max (`oQ4e-mtp`, RAD vs `oMLX v0.8.5`)** | **Single-User Prose (MTP K=2)** | **`124.5 tok/s`** | `132.3 tok/s` | `0.94x` *(4-prompt avg `135.9` vs `132.3`)* |
-| **Apple M5 Max (`oQ4e-mtp`, RAD vs `oMLX v0.8.5`)** | **Single-User Rewrite (Suffix+MTP)** | **`150.6 tok/s`** (`160.4` `UD-Q4_K_M`) | `132.2 tok/s` (`60.3` e2e) | **`1.14x`** *(`2.50x` e2e)* |
-| **Apple M5 Max (`oQ4e-mtp`, RAD vs `oMLX v0.8.5`)** | **Multi-User `B=4` Aggregate** | **`310.0 tok/s`** (`77.5/u`, `12.9ms` ITL) | `153.8 tok/s` (`38.5/u`) | **`2.02x faster`** |
-| **Apple M5 Max (`oQ4e-mtp`, RAD vs `oMLX v0.8.5`)** | **Multi-User `B=8` Aggregate** | **`468.3 tok/s`** (`58.5/u`, `17.1ms` ITL) | `269.7 tok/s` (`33.7/u`) | **`1.74x faster`** |
-| **Apple M5 Max (`oQ4e-mtp` / `UD-Q4_K_M`)** | **No-Spec `pp2048` Prefill** | **`3,822.6`** / **`3,846.6 tok/s`** | - | `63/64` exact parity (`UD-Q4_K_M`) |
-| **AMD R9700 (`UD-Q4_K_M`, RAD vs `llama.cpp`)** | **Short Prompt TTFT** | **`28.6 ms`** | `49.9 ms` | **`1.74x faster`** |
-| **AMD R9700 (`UD-Q4_K_M`, RAD vs `llama.cpp`)** | **No-Spec AR (`tg128`)** | **`96.7 tok/s`** | `65.5 tok/s` | **`1.48x faster`** |
-| **AMD R9700 (`UD-Q4_K_M`, RAD vs `llama.cpp`)** | **Single-User Code (MTP K=2)** | **`157.2 tok/s`** | `97.3 tok/s` | **`1.62x faster`** |
-| **AMD R9700 (`UD-Q4_K_M`, RAD vs `llama.cpp`)** | **Single-User Math / Prose (MTP K=2)** | **`141.8`** (`152.7` pk) / **`142.2 tok/s`** | `120.1 tok/s` | **`1.18x-1.46x`** |
-| **AMD R9700 (`UD-Q4_K_M`, RAD vs `llama.cpp`)** | **Single-User Rewrite (Suffix+MTP)** | **`176.0 tok/s`** | `97.3 tok/s` | **`1.81x faster`** |
-| **AMD R9700 (`UD-Q4_K_M`, RAD vs `llama.cpp`)** | **Multi-User `B=4` Aggregate** | **`257.7 tok/s`** (`64.4/u`) | `162.5 tok/s` (`40.6/u`) | **`1.59x faster`** |
-| **AMD R9700 (`UD-Q4_K_M`, RAD vs `llama.cpp`)** | **Multi-User `B=8` Aggregate** | **`351.0 tok/s`** (`43.9/u`) | `235.8 tok/s` (`29.5/u`) | **`1.49x faster`** |
+| **Apple M5 Max (`oQ4e-mtp`, RAD vs `oMLX v0.8.5`)** | **Short Prompt TTFT** | **`55.2 ms`** (`32.3 ms` `UD-Q4_K_M`) | `80.5 ms` | **`1.46x faster`** |
+| **Apple M5 Max (`oQ4e-mtp`, RAD vs `oMLX v0.8.5`)** | **No-Spec AR (`tg128`)** | **`120.4 tok/s`** (`120.7` `UD-Q4_K_M`) | - | **`64/64 exact`** parity (`oQ4e-mtp`) |
+| **Apple M5 Max (`oQ4e-mtp`, RAD vs `oMLX v0.8.5`)** | **Single-User Code (MTP K=2)** | **`160.1 tok/s`** (`11.5ms` ver) | `131.9 tok/s` | **`1.21x faster`** |
+| **Apple M5 Max (`oQ4e-mtp`, RAD vs `oMLX v0.8.5`)** | **Single-User Math (MTP K=2)** | **`160.8 tok/s`** (`163.3` `UD-Q4_K_M`) | `132.9 tok/s` | **`1.21x faster`** |
+| **Apple M5 Max (`oQ4e-mtp`, RAD vs `oMLX v0.8.5`)** | **Single-User Prose (MTP K=2)** | **`152.8 tok/s`** (`10.8ms` ver) | `132.3 tok/s` | **`1.16x faster`** *(4-prompt avg `157.7` vs `132.3`)* |
+| **Apple M5 Max (`oQ4e-mtp`, RAD vs `oMLX v0.8.5`)** | **Single-User Rewrite (Suffix+MTP)** | **`157.1 tok/s`** (`187.8` `UD-Q4_K_M`) | `132.2 tok/s` (`60.3` e2e) | **`1.19x faster`** *(`1.42x` `UD-Q4_K_M`)* |
+| **Apple M5 Max (`oQ4e-mtp`, RAD vs `oMLX v0.8.5`)** | **Multi-User `B=4` Aggregate** | **`340.9 tok/s`** (`85.2/u`, `11.7ms` ITL) | `153.8 tok/s` (`38.5/u`) | **`2.22x faster`** |
+| **Apple M5 Max (`oQ4e-mtp`, RAD vs `oMLX v0.8.5`)** | **Multi-User `B=8` Aggregate** | **`487.4 tok/s`** (`60.9/u`, `16.4ms` ITL) | `269.7 tok/s` (`33.7/u`) | **`1.81x faster`** |
+| **Apple M5 Max (`oQ4e-mtp` / `UD-Q4_K_M`)** | **No-Spec `pp2048` Prefill** | **`3,770.0`** / **`3,836.9 tok/s`** | - | `2,432.2` / `2,498.7 tok/s` `pp512` |
+| **AMD R9700 (`UD-Q4_K_M`, RAD vs `llama.cpp`)** | **Short Prompt TTFT** | **`32.6 ms`** | `49.9 ms` | **`1.53x faster`** |
+| **AMD R9700 (`UD-Q4_K_M`, RAD vs `llama.cpp`)** | **No-Spec AR (`tg128`)** | **`137.0 tok/s`** (`7.30ms/step`) | `65.5 tok/s` | **`2.09x faster`** |
+| **AMD R9700 (`UD-Q4_K_M`, RAD vs `llama.cpp`)** | **Single-User Code (MTP K=2)** | **`195.0 tok/s`** (`202.3` `rad run`) | `97.3 tok/s` | **`2.00x faster`** |
+| **AMD R9700 (`UD-Q4_K_M`, RAD vs `llama.cpp`)** | **Single-User Math / Prose (MTP K=2)** | **`186.2`** / **`181.1 tok/s`** | `120.1` / `97.3 tok/s` | **`1.55x`** / **`1.86x faster`** |
+| **AMD R9700 (`UD-Q4_K_M`, RAD vs `llama.cpp`)** | **Single-User Rewrite (Suffix+MTP)** | **`197.8 tok/s`** (`186.5` sampled) | `97.3 tok/s` | **`2.03x faster`** *(`64/64` exact w/ `Q8_0` LM head)* |
+| **AMD R9700 (`UD-Q4_K_M`, RAD vs `llama.cpp`)** | **Multi-User `B=4` Aggregate** | **`322.2 tok/s`** (`80.5/u`, `12.4ms` ITL) | `162.5 tok/s` (`40.6/u`) | **`1.98x faster`** |
+| **AMD R9700 (`UD-Q4_K_M`, RAD vs `llama.cpp`)** | **Multi-User `B=8` Aggregate** | **`438.2 tok/s`** (`54.8/u`, `18.3ms` ITL) | `235.8 tok/s` (`29.5/u`) | **`1.86x faster`** |
 | **AMD R9700 (Live 1M Ctx + `tq3` + Prefix Cache)** | **33K-Token 2-Turn Tool Call TTFT** | **`321 ms`** (`33,341` cached tok) | `122,000 ms` *(prev uncached)* | **`32.7 / 34.2 GB` VRAM w/ FLUX.3 Klein** |
 
 ### Qwen3.8-27B & Qwen3.6-35B-A3B Native GPU Dense + MoE MTP (`--mtp`, AMD R9700 ROCm `gfx1201`)

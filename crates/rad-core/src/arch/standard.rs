@@ -812,9 +812,9 @@ impl StandardLlm {
             mlp.w_down.matmul_prequant(s, act_q8, act_buf, out_f32, 1)?;
             return Ok(());
         }
-        #[cfg(target_os = "macos")]
+        let max_gu_b = if cfg!(target_os = "macos") { 4 } else { 8 };
         if b >= 2
-            && b <= 4
+            && b <= max_gu_b
             && !mlp.rot_down
             && mlp.w_gate.fmt == LinearFormat::Q4_0
             && mlp.w_up.fmt == LinearFormat::Q4_0
@@ -1157,6 +1157,7 @@ impl StandardLlm {
         }
         let mut has_pending_res = false;
         let mut pending_post_ffn: *const f32 = std::ptr::null();
+        let mut hc_next_norm_done = false;
 
         for li in 0..self.layers.len() {
             let global_li = self.layer_offset + li;
@@ -1212,7 +1213,12 @@ impl StandardLlm {
                 }
                 let mut hc_attn_q8_ready = false;
                 if let Some(ref hc) = self.hc {
-                    hc_attn_q8_ready = hc.pre_sublayer(s, li, false, &mut self.norm_buf, self.xq_buf.ptr, b, self.cfg.rms_eps, self.cfg.norm_weight_offset, attn_needs_q8 && !attn_rot_in)?;
+                    if hc_next_norm_done {
+                        hc_attn_q8_ready = hc.pre_sublayer_from_normed(s, li, false, &self.norm_buf, self.xq_buf.ptr, b, attn_needs_q8 && !attn_rot_in)?;
+                        hc_next_norm_done = false;
+                    } else {
+                        hc_attn_q8_ready = hc.pre_sublayer(s, li, false, &mut self.norm_buf, self.xq_buf.ptr, b, self.cfg.rms_eps, self.cfg.norm_weight_offset, attn_needs_q8 && !attn_rot_in)?;
+                    }
                 } else if !attn_rot_done {
                     unsafe { ops_ext::rad_llm_post_res_rmsnorm_q8(s, self.cur.ptr as *mut f32, delta_ptr, post_ptr, layer.attn_norm.ptr as *const f32, self.norm_buf.ptr as *mut f32, self.xq_buf.ptr, n_embd, b as i32, self.cfg.rms_eps, self.cfg.norm_weight_offset, attn_fuse_q8); }
                 }
@@ -1318,15 +1324,19 @@ impl StandardLlm {
                                 );
                             }
                         } else {
-                            gdn.wqkv.matmul_prequant(s, self.xq_buf.ptr, attn_x_ptr, self.bcx_buf.ptr as *mut f32, b)?;
-                            gdn.wgate.matmul_prequant(s, self.xq_buf.ptr, attn_x_ptr, self.gdn_z_buf.ptr as *mut f32, b)?;
+                            let max_pair_b = if cfg!(target_os = "macos") { 4 } else { 8 };
+                            let mut gdn_pair_done = false;
+                            if b >= 1 && b <= max_pair_b && gdn.wqkv.fmt == LinearFormat::Q4_0 && gdn.wgate.fmt == LinearFormat::Q4_0 && gdn.wqkv.bias.is_none() && gdn.wgate.bias.is_none() {
+                                gdn_pair_done = unsafe { ops_ext::rad_llm_pair_q4_b14(s, gdn.wqkv.w.ptr as *const u8, gdn.wgate.w.ptr as *const u8, self.xq_buf.ptr, self.bcx_buf.ptr as *mut f32, self.gdn_z_buf.ptr as *mut f32, gdn.wqkv.n_out as i32, gdn.wgate.n_out as i32, gdn.wqkv.n_in as i32, b as i32) == 0 };
+                            }
+                            if !gdn_pair_done {
+                                gdn.wqkv.matmul_prequant(s, self.xq_buf.ptr, attn_x_ptr, self.bcx_buf.ptr as *mut f32, b)?;
+                                gdn.wgate.matmul_prequant(s, self.xq_buf.ptr, attn_x_ptr, self.gdn_z_buf.ptr as *mut f32, b)?;
+                            }
                         }
-                        #[cfg(target_os = "macos")]
                         let pair_done = if b == 1 && gdn.walpha.fmt == LinearFormat::F32 && gdn.wbeta.fmt == LinearFormat::F32 && gdn.walpha.bias.is_none() && gdn.wbeta.bias.is_none() && (gdn.walpha.n_in & 3) == 0 {
                             unsafe { ops_ext::rad_llm_gemv_f16_pair_b1(s, gdn.walpha.w.ptr as *const f32, gdn.wbeta.w.ptr as *const f32, self.norm_buf.ptr as *const f32, self.gdn_alpha_buf.ptr as *mut f32, self.gdn_beta_buf.ptr as *mut f32, gdn.walpha.n_out as i32, gdn.wbeta.n_out as i32, gdn.walpha.n_in as i32) == 0 }
                         } else { false };
-                        #[cfg(not(target_os = "macos"))]
-                        let pair_done = false;
                         if !pair_done {
                             gdn.walpha.matmul(s, self.norm_buf.ptr as *const f32, self.xq_buf.ptr, self.gdn_alpha_buf.ptr as *mut f32, b)?;
                             gdn.wbeta.matmul(s, self.norm_buf.ptr as *const f32, self.xq_buf.ptr, self.gdn_beta_buf.ptr as *mut f32, b)?;
@@ -1576,8 +1586,7 @@ impl StandardLlm {
                 let mut hc_ffn_q8_ready = false;
                 let want_ffn_q8 = ffn_needs_q8 || matches!(layer.ffn, StdFfn::MoeStacked(_));
                 if let Some(ref mut hc) = self.hc {
-                    hc.post_sublayer(s, li, false, &self.proj_out, b)?;
-                    hc_ffn_q8_ready = hc.pre_sublayer(s, li, true, &mut self.norm_buf, self.xq_buf.ptr, b, self.cfg.rms_eps, self.cfg.norm_weight_offset, want_ffn_q8 && !ffn_rot_in)?;
+                    hc_ffn_q8_ready = hc.post_attn_pre_ffn(s, li, &self.proj_out, &mut self.norm_buf, self.xq_buf.ptr, b, self.cfg.rms_eps, self.cfg.norm_weight_offset, want_ffn_q8 && !ffn_rot_in)?;
                 } else if !ffn_rot_done {
                     unsafe { ops_ext::rad_llm_post_res_rmsnorm_q8(s, self.cur.ptr as *mut f32, self.proj_out.ptr as *const f32, pan_ptr, layer.ffn_norm.ptr as *const f32, self.norm_buf.ptr as *mut f32, self.xq_buf.ptr, n_embd, b as i32, self.cfg.rms_eps, self.cfg.norm_weight_offset, ffn_fuse_q8); }
                 }
@@ -1589,6 +1598,7 @@ impl StandardLlm {
                 ffn_rot_fused = ffn_rot_done;
             }
 
+            let mut hc_post_ffn_done = false;
             match &self.layers[li].ffn {
                 StdFfn::Dense(mlp) => {
                     #[cfg(target_os = "macos")]
@@ -1840,46 +1850,61 @@ impl StandardLlm {
                             b,
                             act_i,
                         )?;
-                        if let Some(ref sg) = moe.shared_gate {
-                            q4hc::apply_shared_expert_gate_dev(s, &self.norm_buf, sg, &mut self.proj_out, self.cfg.n_embd, b)?;
+                        if let (Some(ref sg), Some(ref hc)) = (&moe.shared_gate, &self.hc) {
+                            if allreduce.is_none() && self.layers[li].post_ffn_norm.is_none() {
+                                let can_fuse_next = li + 1 < self.layers.len() && capture_layers.is_none() && self.ple.as_ref().map_or(true, |p| p.layer_slot_idx(global_li + 1).is_none());
+                                if can_fuse_next && hc.try_post_ffn_shared_moe_next_norm(s, li, &self.norm_buf, sg, &self.proj_out, &self.moe_accum, self.xq_buf.ptr, b, self.cfg.rms_eps) {
+                                    hc_post_ffn_done = true;
+                                    hc_next_norm_done = true;
+                                } else if hc.try_post_ffn_shared_moe(s, li, &self.norm_buf, sg, &self.proj_out, &self.moe_accum, b) {
+                                    hc_post_ffn_done = true;
+                                }
+                            }
                         }
-                        unsafe {
-                            ops_ext::rad_llm_res_add_batch(s, self.proj_out.ptr as *mut f32, self.moe_accum.ptr as *const f32, n_embd, b as i32);
+                        if !hc_post_ffn_done {
+                            if let Some(ref sg) = moe.shared_gate {
+                                q4hc::apply_shared_expert_gate_dev(s, &self.norm_buf, sg, &mut self.proj_out, self.cfg.n_embd, b)?;
+                            }
+                            unsafe {
+                                ops_ext::rad_llm_res_add_batch(s, self.proj_out.ptr as *mut f32, self.moe_accum.ptr as *const f32, n_embd, b as i32);
+                            }
                         }
                     }
                 }
             }
 
-            if let Some(ref mut ar) = allreduce {
-                Self::allreduce_proj_out(s, &mut self.proj_out, &mut self.ar_host_buf, b * self.cfg.n_embd, (global_li * 2 + 1) as u32, *ar)?;
-            }
-            if allow_defer && li + 1 < self.layers.len() {
-                has_pending_res = true;
-                pending_post_ffn = self.layers[li]
-                    .post_ffn_norm
-                    .as_ref()
-                    .map(|d| d.ptr as *const f32)
-                    .unwrap_or(std::ptr::null());
-            } else {
-                if let Some(ref pfn) = self.layers[li].post_ffn_norm {
-                    unsafe {
-                        ops_ext::rad_llm_rmsnorm(
-                            s,
-                            self.proj_out.ptr as *const f32,
-                            pfn.ptr as *const f32,
-                            self.proj_out.ptr as *mut f32,
-                            n_embd,
-                            b as i32,
-                            self.cfg.rms_eps,
-                            self.cfg.norm_weight_offset,
-                        );
-                    }
+            if !hc_post_ffn_done {
+                if let Some(ref mut ar) = allreduce {
+                    Self::allreduce_proj_out(s, &mut self.proj_out, &mut self.ar_host_buf, b * self.cfg.n_embd, (global_li * 2 + 1) as u32, *ar)?;
                 }
-                if let Some(ref mut hc) = self.hc {
-                    hc.post_sublayer(s, li, true, &self.proj_out, b)?;
+                if allow_defer && li + 1 < self.layers.len() {
+                    has_pending_res = true;
+                    pending_post_ffn = self.layers[li]
+                        .post_ffn_norm
+                        .as_ref()
+                        .map(|d| d.ptr as *const f32)
+                        .unwrap_or(std::ptr::null());
                 } else {
-                    unsafe {
-                        ops_ext::rad_llm_res_add_batch(s, self.cur.ptr as *mut f32, self.proj_out.ptr as *const f32, n_embd, b as i32);
+                    if let Some(ref pfn) = self.layers[li].post_ffn_norm {
+                        unsafe {
+                            ops_ext::rad_llm_rmsnorm(
+                                s,
+                                self.proj_out.ptr as *const f32,
+                                pfn.ptr as *const f32,
+                                self.proj_out.ptr as *mut f32,
+                                n_embd,
+                                b as i32,
+                                self.cfg.rms_eps,
+                                self.cfg.norm_weight_offset,
+                            );
+                        }
+                    }
+                    if let Some(ref mut hc) = self.hc {
+                        hc.post_sublayer(s, li, true, &self.proj_out, b)?;
+                    } else {
+                        unsafe {
+                            ops_ext::rad_llm_res_add_batch(s, self.cur.ptr as *mut f32, self.proj_out.ptr as *const f32, n_embd, b as i32);
+                        }
                     }
                 }
             }

@@ -333,7 +333,6 @@ fn run_bench_standard(opts: &CliOpts, tok_path: &str, arch: ArchKind) -> anyhow:
             next_toks.push(last_pred);
             let h_ptr = engine.last_hidden_dev_ptr();
             md.sync_and_draft_chain(&mut engine, &next_toks, h_ptr, pos0, 0, None)?;
-            engine.sync_stream();
             ct = last_pred;
             if engine.is_eos(ct) { break; }
         }
@@ -416,7 +415,6 @@ fn run_bench_standard(opts: &CliOpts, tok_path: &str, arch: ArchKind) -> anyhow:
                 md.observe_tokens(&next_toks);
                 let h_ptr = engine.last_hidden_dev_ptr();
                 md.sync_and_draft_chain(&mut engine, &next_toks, h_ptr, pos0, 0, None)?;
-                engine.sync_stream();
                 s_ms += ts0.elapsed().as_secs_f64() * 1000.0;
                 ct = last_pred;
                 gen += n_acc;

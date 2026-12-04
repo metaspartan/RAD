@@ -1016,7 +1016,6 @@ async fn main() -> anyhow::Result<()> {
                     md.observe_tokens(&next_toks);
                     let h_ptr = engine.last_hidden_dev_ptr();
                     md.sync_and_draft_chain(&mut engine, &next_toks, h_ptr, pos0, 0, None)?;
-                    engine.sync_stream();
                     let txt = tokenizer.decode(&emitted, true).unwrap_or_default();
                     if txt.len() > prev_len {
                         print!("{}", &txt[prev_len..]);

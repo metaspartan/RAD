@@ -35,7 +35,9 @@ static __device__ __forceinline__ float qm_block_sum256(float v, float* sm) {
         sm[0] = tot;
     }
     __syncthreads();
-    return sm[0];
+    float res = sm[0];
+    __syncthreads();
+    return res;
 }
 
 static __device__ __forceinline__ float qm_dot_q4_soa_q8_1(uint4 q4, float dw, const q8_1_blk_qm& xb) {
@@ -328,6 +330,59 @@ extern "C" __global__ void rad_llm_shared_gate_k(
     float dot = qm_block_sum256(acc, sm);
     float g = 1.0f / (1.0f + expf(-dot));
     for (int i = tid; i < n_embd; i += 256) pr[i] *= g;
+}
+
+extern "C" __global__ void rad_llm_moe_route_topk_fast_k(
+    const float* __restrict__ logits,
+    int* __restrict__ d_itop,
+    float* __restrict__ d_wtop,
+    int n_exp, int topk, int b_cnt, float scale)
+{
+    int t = blockIdx.x;
+    if (t >= b_cnt) return;
+    int lane = threadIdx.x;
+    const float* lr = logits + (size_t)t * n_exp;
+    int n_slots = (n_exp + 31) >> 5;
+    float ss[16];
+    for (int j = 0; j < n_slots; ++j) {
+        int idx = lane + (j << 5);
+        ss[j] = (idx < n_exp) ? lr[idx] : -1e30f;
+    }
+    int sel_i[16];
+    float sel_v[16];
+    for (int k = 0; k < topk; ++k) {
+        float lv = -1e30f;
+        int li = 0x7fffffff;
+        for (int j = 0; j < n_slots; ++j) {
+            if (ss[j] > lv) { lv = ss[j]; li = lane + (j << 5); }
+        }
+        float bv = lv;
+        int bi = li;
+#pragma unroll
+        for (int off = 16; off > 0; off >>= 1) {
+            float ov = __shfl_xor(bv, off, 32);
+            int oi = __shfl_xor(bi, off, 32);
+            if (ov > bv || (ov == bv && oi < bi)) { bv = ov; bi = oi; }
+        }
+        int wlane = bi & 31;
+        int wj = bi >> 5;
+        if (lane == wlane && wj < n_slots) ss[wj] = -1e30f;
+        if (lane == 0) { sel_i[k] = bi; sel_v[k] = bv; }
+    }
+    if (lane == 0) {
+        float m0 = sel_v[0];
+        float ssum = 0.0f;
+        for (int k = 0; k < topk; ++k) {
+            sel_v[k] = expf(sel_v[k] - m0);
+            ssum += sel_v[k];
+        }
+        float inv = (ssum > 0.0f) ? (scale / ssum) : scale;
+        size_t ob = (size_t)t * (size_t)topk;
+        for (int k = 0; k < topk; ++k) {
+            d_itop[ob + k] = sel_i[k];
+            d_wtop[ob + k] = sel_v[k] * inv;
+        }
+    }
 }
 
 extern "C" __global__ void rad_llm_moe_route_topk_k(
@@ -1305,6 +1360,10 @@ int rad_llm_shared_gate(hipStream_t s, const float* norm_buf, const float* gate_
 }
 
 int rad_llm_moe_route_topk(hipStream_t s, const float* logits, const float* bias, int* d_itop, float* d_wtop, int n_exp, int topk, int b, int use_sigmoid, int norm_topk, float scale) {
+    if (!use_sigmoid && bias == nullptr && norm_topk != 0 && n_exp <= 512 && topk <= 16) {
+        rad_llm_moe_route_topk_fast_k<<<dim3(b), dim3(32), 0, s>>>(logits, d_itop, d_wtop, n_exp, topk, b, scale);
+        return 0;
+    }
     rad_llm_moe_route_topk_k<<<dim3(b), dim3(256), 0, s>>>(
         logits, bias, d_itop, d_wtop, n_exp, topk, b, use_sigmoid, norm_topk, scale);
     return 0;
@@ -1571,6 +1630,242 @@ int rad_llm_gdn_recur_norm_gate_multi(hipStream_t s, const float* qkv_conv, cons
 int rad_llm_ple_conv_commit(hipStream_t s, const float* gv_normed, const int* d_path, float* conv_state, int hc_dim, int hist, int n_acc) {
     rad_llm_ple_conv_commit_k<<<dim3((hc_dim + 255) / 256), dim3(256), 0, s>>>(
         gv_normed, d_path, conv_state, hc_dim, hist, n_acc);
+    return 0;
+}
+
+__global__ void rad_llm_shared_gate_res_hc_inject_k(
+    const float* __restrict__ norm_buf, const float* __restrict__ gate_w,
+    const float* __restrict__ sh_out, const float* __restrict__ moe_accum,
+    float* __restrict__ streams, const float* __restrict__ inject_g,
+    int n_embd, int hc_mult, int b_cnt)
+{
+    int t = blockIdx.x;
+    if (t >= b_cnt) return;
+    int tid = threadIdx.x;
+    int n4 = n_embd >> 2;
+    const float4* nr4 = reinterpret_cast<const float4*>(norm_buf + (size_t)t * n_embd);
+    const float4* gw4 = reinterpret_cast<const float4*>(gate_w);
+    const float4* sh4 = reinterpret_cast<const float4*>(sh_out + (size_t)t * n_embd);
+    const float4* ma4 = reinterpret_cast<const float4*>(moe_accum + (size_t)t * n_embd);
+    __shared__ float sm[8];
+    float acc = 0.0f;
+    for (int i = tid; i < n4; i += 256) {
+        float4 a = nr4[i], b = gw4[i];
+        acc = fmaf(a.x, b.x, fmaf(a.y, b.y, fmaf(a.z, b.z, fmaf(a.w, b.w, acc))));
+    }
+    float g = 1.0f / (1.0f + expf(-qm_block_sum256(acc, sm)));
+    const float* gs = inject_g + (size_t)t * hc_mult;
+    float ig0 = gs[0], ig1 = hc_mult > 1 ? gs[1] : 0.0f, ig2 = hc_mult > 2 ? gs[2] : 0.0f, ig3 = hc_mult > 3 ? gs[3] : 0.0f;
+    float* st = streams + (size_t)t * (size_t)(hc_mult * n_embd);
+    float4* s0 = reinterpret_cast<float4*>(st);
+    float4* s1 = reinterpret_cast<float4*>(st + n_embd);
+    float4* s2 = reinterpret_cast<float4*>(st + (size_t)n_embd * 2u);
+    float4* s3 = reinterpret_cast<float4*>(st + (size_t)n_embd * 3u);
+    for (int i = tid; i < n4; i += 256) {
+        float4 shv = sh4[i], mav = ma4[i];
+        float4 dv = make_float4(fmaf(g, shv.x, mav.x), fmaf(g, shv.y, mav.y), fmaf(g, shv.z, mav.z), fmaf(g, shv.w, mav.w));
+        float4 v0 = s0[i]; s0[i] = make_float4(fmaf(ig0, dv.x, v0.x), fmaf(ig0, dv.y, v0.y), fmaf(ig0, dv.z, v0.z), fmaf(ig0, dv.w, v0.w));
+        if (hc_mult > 1) { float4 v1 = s1[i]; s1[i] = make_float4(fmaf(ig1, dv.x, v1.x), fmaf(ig1, dv.y, v1.y), fmaf(ig1, dv.z, v1.z), fmaf(ig1, dv.w, v1.w)); }
+        if (hc_mult > 2) { float4 v2 = s2[i]; s2[i] = make_float4(fmaf(ig2, dv.x, v2.x), fmaf(ig2, dv.y, v2.y), fmaf(ig2, dv.z, v2.z), fmaf(ig2, dv.w, v2.w)); }
+        if (hc_mult > 3) { float4 v3 = s3[i]; s3[i] = make_float4(fmaf(ig3, dv.x, v3.x), fmaf(ig3, dv.y, v3.y), fmaf(ig3, dv.z, v3.z), fmaf(ig3, dv.w, v3.w)); }
+    }
+}
+
+__global__ void rad_llm_hc_inject_group_rmsnorm_q8_k(
+    float* __restrict__ streams, const float* __restrict__ delta, const float* __restrict__ inject_g,
+    const float* __restrict__ w_norm, float* __restrict__ norm_buf, q8_1_blk_qm* __restrict__ q8_out,
+    int n_embd, int hc_mult, int b_cnt, float eps, int write_q8)
+{
+    int m = blockIdx.x, t = blockIdx.y;
+    if (m >= hc_mult || t >= b_cnt) return;
+    int tid = threadIdx.x, lane = tid & 31;
+    size_t off = ((size_t)t * hc_mult + m) * n_embd;
+    float* x = streams + off;
+    const float* del = delta + (size_t)t * n_embd;
+    const float* w = w_norm + (size_t)m * n_embd;
+    float* y = norm_buf + off;
+    float ig = inject_g[(size_t)t * hc_mult + m];
+    __shared__ float sm[8];
+    float ss = 0.0f;
+    for (int i = tid; i < n_embd; i += 256) {
+        float v = fmaf(ig, del[i], x[i]);
+        x[i] = v;
+        ss = fmaf(v, v, ss);
+    }
+    float inv = rsqrtf(qm_block_sum256(ss, sm) / (float)n_embd + eps);
+    size_t qbase = ((size_t)t * hc_mult + m) * (size_t)(n_embd >> 5);
+    for (int i = tid; i < n_embd; i += 256) {
+        float v = x[i] * inv * w[i];
+        y[i] = v;
+        if (write_q8 && q8_out) qm_store_q8_1_warp(q8_out + qbase + (i >> 5), v, lane);
+    }
+}
+
+__global__ void rad_llm_shared_gate_res_hc_inject_group_rmsnorm_q8_k(
+    const float* __restrict__ norm_in, const float* __restrict__ gate_w,
+    const float* __restrict__ sh_out, const float* __restrict__ moe_accum,
+    float* __restrict__ streams, const float* __restrict__ inject_g,
+    const float* __restrict__ w_next, float* __restrict__ next_norm_buf, q8_1_blk_qm* __restrict__ q8_out,
+    int n_embd, int hc_mult, int b_cnt, float eps, int write_q8)
+{
+    int m = blockIdx.x, t = blockIdx.y;
+    if (m >= hc_mult || t >= b_cnt) return;
+    int tid = threadIdx.x, lane = tid & 31;
+    int n4 = n_embd >> 2;
+    const float4* nr4 = reinterpret_cast<const float4*>(norm_in + (size_t)t * n_embd);
+    const float4* gw4 = reinterpret_cast<const float4*>(gate_w);
+    __shared__ float sm_g[8];
+    __shared__ float sm_s[8];
+    float gacc = 0.0f;
+    for (int i = tid; i < n4; i += 256) {
+        float4 a = nr4[i], b = gw4[i];
+        gacc = fmaf(a.x, b.x, fmaf(a.y, b.y, fmaf(a.z, b.z, fmaf(a.w, b.w, gacc))));
+    }
+    float g = 1.0f / (1.0f + expf(-qm_block_sum256(gacc, sm_g)));
+    float ig = inject_g[(size_t)t * hc_mult + m];
+    size_t off = ((size_t)t * hc_mult + m) * n_embd;
+    float* x = streams + off;
+    const float* sh = sh_out + (size_t)t * n_embd;
+    const float* ma = moe_accum + (size_t)t * n_embd;
+    const float* w = w_next + (size_t)m * n_embd;
+    float* y = next_norm_buf + off;
+    float ss = 0.0f;
+    for (int i = tid; i < n_embd; i += 256) {
+        float v = fmaf(ig, fmaf(g, sh[i], ma[i]), x[i]);
+        x[i] = v;
+        ss = fmaf(v, v, ss);
+    }
+    float inv = rsqrtf(qm_block_sum256(ss, sm_s) / (float)n_embd + eps);
+    size_t qbase = ((size_t)t * hc_mult + m) * (size_t)(n_embd >> 5);
+    for (int i = tid; i < n_embd; i += 256) {
+        float v = x[i] * inv * w[i];
+        y[i] = v;
+        if (write_q8 && q8_out) qm_store_q8_1_warp(q8_out + qbase + (i >> 5), v, lane);
+    }
+}
+
+__global__ void rad_llm_hc_down_silu_inject_q4_k(
+    const uint8_t* __restrict__ w_down, const q8_1_blk_qm* __restrict__ xq,
+    q8_1_blk_qm* __restrict__ q8_out, float* __restrict__ inject_g,
+    int n_out, int low_rank, int k_dim, int hc_mult, int b_cnt, int fused_inject)
+{
+    int n_tile = blockIdx.x, t = blockIdx.y;
+    int row_base = n_tile * 32;
+    if (row_base >= n_out || t >= b_cnt) return;
+    int tid = threadIdx.x, wid = tid >> 5, lane = tid & 31;
+    int nblk = k_dim >> 5;
+    size_t rbytes = qm_q4_soa_row_bytes(nblk);
+    const q8_1_blk_qm* xqt = xq + (size_t)t * nblk;
+    float acc[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+    const uint4* wq[4];
+    const __half* wd[4];
+#pragma unroll
+    for (int j = 0; j < 4; ++j) {
+        int r = min(row_base + wid * 4 + j, n_out - 1);
+        const uint8_t* rp = w_down + (size_t)r * rbytes;
+        wq[j] = reinterpret_cast<const uint4*>(rp);
+        wd[j] = reinterpret_cast<const __half*>(rp + (size_t)nblk * 16u);
+    }
+    for (int bi = lane; bi < nblk; bi += 32) {
+        q8_1_blk_qm xb = xqt[bi];
+#pragma unroll
+        for (int j = 0; j < 4; ++j) acc[j] += qm_dot_q4_soa_q8_1(wq[j][bi], __half2float(wd[j][bi]), xb);
+    }
+    __shared__ float sm[32];
+#pragma unroll
+    for (int j = 0; j < 4; ++j) {
+        float s = w_warp_sum32(acc[j]);
+        if (lane == 0) sm[wid * 4 + j] = s;
+    }
+    __syncthreads();
+    if (tid < 32) {
+        int row = row_base + tid;
+        float val = sm[tid] / (float)hc_mult;
+        if (row_base < low_rank) {
+            float v = (row < low_rank) ? (val / (1.0f + expf(-val))) : 0.0f;
+            qm_store_q8_1_warp(q8_out + (size_t)t * (size_t)(low_rank >> 5) + n_tile, v, tid);
+        }
+        if (fused_inject && inject_g && row >= low_rank && row < low_rank + hc_mult) {
+            inject_g[(size_t)t * hc_mult + (row - low_rank)] = 2.0f / (1.0f + expf(-val));
+        }
+    }
+}
+
+__global__ void rad_llm_hc_up_collapse_q4_k(
+    const uint8_t* __restrict__ w_up, const q8_1_blk_qm* __restrict__ xq,
+    const float* __restrict__ norm_buf, float* __restrict__ dst, q8_1_blk_qm* __restrict__ q8_out,
+    int n_embd, int low_rank, int hc_mult, int b_cnt, int write_q8)
+{
+    int n_tile = blockIdx.x, t = blockIdx.y;
+    int row_base = n_tile * 32;
+    if (row_base >= n_embd || t >= b_cnt) return;
+    int tid = threadIdx.x, wid = tid >> 5, lane = tid & 31;
+    int nblk = low_rank >> 5;
+    size_t rbytes = qm_q4_soa_row_bytes(nblk);
+    __shared__ q8_1_blk_qm smx[32];
+    if (tid < nblk && nblk <= 32) smx[tid] = xq[(size_t)t * nblk + tid];
+    __syncthreads();
+    int m = lane >> 3;
+    int bi0 = lane & 7;
+    __shared__ float sm_out[32];
+    for (int r = 0; r < 4; ++r) {
+        int row = row_base + wid * 4 + r;
+        float dot_m = 0.0f;
+        if (row < n_embd && m < hc_mult) {
+            const uint8_t* rp = w_up + ((size_t)m * n_embd + row) * rbytes;
+            const uint4* wq = reinterpret_cast<const uint4*>(rp);
+            const __half* wd = reinterpret_cast<const __half*>(rp + (size_t)nblk * 16u);
+            for (int bi = bi0; bi < nblk; bi += 8) {
+                q8_1_blk_qm xb = (nblk <= 32) ? smx[bi] : xq[(size_t)t * nblk + bi];
+                dot_m += qm_dot_q4_soa_q8_1(wq[bi], __half2float(wd[bi]), xb);
+            }
+        }
+        dot_m += __shfl_xor(dot_m, 1, 32);
+        dot_m += __shfl_xor(dot_m, 2, 32);
+        dot_m += __shfl_xor(dot_m, 4, 32);
+        float contrib = 0.0f;
+        if (bi0 == 0 && m < hc_mult && row < n_embd) {
+            float g = 1.0f / (1.0f + expf(-dot_m));
+            contrib = norm_buf[((size_t)t * hc_mult + m) * n_embd + row] * g;
+        }
+        float tot = w_warp_sum32(contrib);
+        if (lane == 0) sm_out[wid * 4 + r] = tot / (float)hc_mult;
+    }
+    __syncthreads();
+    if (tid < 32) {
+        int row = row_base + tid;
+        float v = (row < n_embd) ? sm_out[tid] : 0.0f;
+        if (row < n_embd) dst[(size_t)t * n_embd + row] = v;
+        if (write_q8 && q8_out) qm_store_q8_1_warp(q8_out + (size_t)t * (size_t)(n_embd >> 5) + n_tile, v, tid);
+    }
+}
+
+int rad_llm_shared_gate_res_hc_inject(hipStream_t s, const float* norm_buf, const float* gate_w, const float* sh_out, const float* moe_accum, float* streams, const float* inject_g, int n_embd, int hc_mult, int b) {
+    if ((n_embd & 3) != 0 || hc_mult > 4) return 1;
+    rad_llm_shared_gate_res_hc_inject_k<<<dim3(b), dim3(256), 0, s>>>(norm_buf, gate_w, sh_out, moe_accum, streams, inject_g, n_embd, hc_mult, b);
+    return 0;
+}
+
+int rad_llm_hc_inject_group_rmsnorm_q8(hipStream_t s, float* streams, const float* delta, const float* inject_g, const float* w_norm, float* norm_buf, void* q8_out, int n_embd, int hc_mult, int b, float eps, int write_q8) {
+    rad_llm_hc_inject_group_rmsnorm_q8_k<<<dim3(hc_mult, b), dim3(256), 0, s>>>(streams, delta, inject_g, w_norm, norm_buf, reinterpret_cast<q8_1_blk_qm*>(q8_out), n_embd, hc_mult, b, eps, write_q8);
+    return 0;
+}
+
+int rad_llm_shared_gate_res_hc_inject_group_rmsnorm_q8(hipStream_t s, const float* norm_in, const float* gate_w, const float* sh_out, const float* moe_accum, float* streams, const float* inject_g, const float* w_next, float* next_norm_buf, void* q8_out, int n_embd, int hc_mult, int b, float eps, int write_q8) {
+    if ((n_embd & 3) != 0 || hc_mult > 4) return 1;
+    rad_llm_shared_gate_res_hc_inject_group_rmsnorm_q8_k<<<dim3(hc_mult, b), dim3(256), 0, s>>>(norm_in, gate_w, sh_out, moe_accum, streams, inject_g, w_next, next_norm_buf, reinterpret_cast<q8_1_blk_qm*>(q8_out), n_embd, hc_mult, b, eps, write_q8);
+    return 0;
+}
+
+int rad_llm_hc_down_silu_inject_q4(hipStream_t s, const uint8_t* w_down, const void* xq, void* q8_out, float* inject_g, int n_out, int low_rank, int k_dim, int hc_mult, int b, int fused_inject) {
+    if (b < 1 || b > 16 || hc_mult < 1 || hc_mult > 4 || (low_rank & 31) != 0 || (k_dim & 31) != 0 || !q8_out) return 1;
+    rad_llm_hc_down_silu_inject_q4_k<<<dim3((n_out + 31) / 32, b), dim3(256), 0, s>>>(w_down, reinterpret_cast<const q8_1_blk_qm*>(xq), reinterpret_cast<q8_1_blk_qm*>(q8_out), inject_g, n_out, low_rank, k_dim, hc_mult, b, fused_inject);
+    return 0;
+}
+
+int rad_llm_hc_up_collapse_q4(hipStream_t s, const uint8_t* w_up, const void* xq, const float* norm_buf, float* dst, void* q8_out, int n_embd, int low_rank, int hc_mult, int b, int write_q8) {
+    if (b < 1 || b > 16 || hc_mult < 1 || hc_mult > 4 || (n_embd & 31) != 0 || (low_rank & 31) != 0) return 1;
+    rad_llm_hc_up_collapse_q4_k<<<dim3((n_embd + 31) / 32, b), dim3(256), 0, s>>>(w_up, reinterpret_cast<const q8_1_blk_qm*>(xq), norm_buf, dst, reinterpret_cast<q8_1_blk_qm*>(q8_out), n_embd, low_rank, hc_mult, b, write_q8);
     return 0;
 }
 

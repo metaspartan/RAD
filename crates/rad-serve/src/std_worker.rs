@@ -824,7 +824,6 @@ pub(crate) fn run_standard_worker(
                     md.observe_tokens(&next_toks);
                     let h_ptr = engine.last_hidden_dev_ptr();
                     md.sync_and_draft_chain(&mut engine, &next_toks, h_ptr, pos0, 0, None)?;
-                    engine.sync_stream();
                     Ok((extra, last_pred))
                 })();
                 match step_res {

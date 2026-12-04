@@ -75,6 +75,8 @@ extern "C" int rad_mtl_q8_soa_dispatch(hipStream_t s, const uint8_t* w, const vo
 extern "C" int rad_mtl_ane_q4_linear_try(hipStream_t s, const uint8_t* w, const void* xq, const float* xf32, float* y, int n, int k, int b);
 extern "C" int rad_mtl_nax_gemv_q4_tp_b1(hipStream_t s, const uint8_t* w, const void* xq, float* y, int n, int k);
 extern "C" int rad_mtl_nax_gemv_q4_tp_b4(hipStream_t s, const uint8_t* w, const void* xh, float* y, int n, int k, int b);
+extern "C" void rad_mtl_prepack_q6_lm_head(const uint8_t* w, int n, int k);
+extern "C" int rad_mtl_try_q6_lm_head(hipStream_t s, const uint8_t* w, const void* xq, void* xh, float* y, int n, int k, int b);
 extern "C" int rad_mtl_try_moe_gu_w8a8(hipStream_t s, const uint8_t* w, const float* scales, const void* xq, const float* xf32, void* xh, const int* exp_counts, const int* exp_offsets, const int* tok_sorted, void* act_sorted, int n_ff, int k, int n_used, float beta, float lb, int b);
 extern "C" int rad_mtl_try_moe_dn_w8a8(hipStream_t s, const uint8_t* w, const void* act_f16, const int* exp_counts, const int* exp_offsets, const int* tok_sorted, const int* slot_sorted, const float* wt_sorted, float* y_slots, int n_embd, int n_ff, int n_used, int b);
 extern "C" int rad_mtl_moe_dn_b1_tp_sp2(hipStream_t s, const uint8_t* w, const float* scales, const void* act_in, const int* itop, const float* wtop, const float* conv_w, float* hist, const float* ffn_inp, float* out, int n_embd, int n_ff, int n_used, int has_conv);
@@ -169,7 +171,10 @@ static void* get_cached_q8_tp(const uint8_t* w, int n, int k) {
     return dst;
 }
 extern "C" void rad_bridge_prepack_q8(const uint8_t* w, int n, int k) {
-    if (rad_mtl_has_nax() && (n & 31) == 0 && (k & 31) == 0 && n >= 32) (void)get_cached_q8_tp(w, n, k);
+    if (rad_mtl_has_nax() && (n & 31) == 0 && (k & 31) == 0 && n >= 32) {
+        if (n >= 100000) rad_mtl_prepack_q6_lm_head(w, n, k);
+        else (void)get_cached_q8_tp(w, n, k);
+    }
 }
 static void* get_cached_w_f16(const float* w, size_t n_elems) {
     auto it = g_f32_to_f16_cache.find(w);
@@ -751,13 +756,14 @@ int rad_gemm_q4_0_wmma(hipStream_t s, const uint8_t* w, const void* xq, float* y
 int rad_gemm_q8_0_sudot4(hipStream_t s, const uint8_t* w, const void* xq, float* y, int n, int k, int b) {
     GemmParams p{n, k, b, 1.0f};
     if (rad_mtl_has_nax() && (n & 31) == 0 && (k & 31) == 0 && n >= 32) {
+        void* xh = (b >= 2) ? find_xf16_slot(xq) : nullptr;
+        if (n >= 100000 && rad_mtl_try_q6_lm_head(s, w, xq, xh, y, n, k, b)) return 0;
         void* wtp = get_cached_q8_tp(w, n, k);
         if (b == 1) {
             const void* tbufs[3] = {wtp, xq, y};
             rad_mtl_dispatch(s, "mtl_nax_gemv_q8_0_tp_b1", cdiv(n, 32), 1, 1, 128, 1, 1, tbufs, 3, &p, sizeof(p));
             return 0;
         }
-        void* xh = find_xf16_slot(xq);
         if (xh != nullptr) {
             const void* fbufs[3] = {wtp, xh, y};
             if (b <= 4) {

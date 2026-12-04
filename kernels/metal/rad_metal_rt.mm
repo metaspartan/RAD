@@ -10,6 +10,7 @@
 #include <string.h>
 #include <signal.h>
 #include <algorithm>
+#include <atomic>
 #include <map>
 #include <mutex>
 #include <string>
@@ -77,6 +78,7 @@ static std::mutex g_streams_mtx;
 static std::vector<RadMtlStream*> g_streams;
 static std::mutex g_alloc_mtx;
 static std::map<uintptr_t, BufEntry> g_allocs;
+static std::atomic<uint64_t> g_alloc_gen{1};
 static std::mutex g_pso_mtx;
 static std::unordered_map<std::string, id<MTLComputePipelineState>> g_psos;
 static std::once_flag g_init_once;
@@ -313,6 +315,56 @@ static bool try_resolve_ptr(const void* ptr, __strong id<MTLBuffer>& out_buf, NS
     return false;
 }
 
+static inline void get_pso_fast(const char* name, __unsafe_unretained id<MTLComputePipelineState>& out_pso) {
+    struct PsoSlot { const char* key; __unsafe_unretained id<MTLComputePipelineState> pso; };
+    static thread_local PsoSlot tl_pso[256] = {};
+    uint32_t idx = (uint32_t)((reinterpret_cast<uintptr_t>(name) >> 3) ^ (reinterpret_cast<uintptr_t>(name) >> 11)) & 255u;
+    if (tl_pso[idx].key == name && tl_pso[idx].pso != nil) {
+        out_pso = tl_pso[idx].pso;
+        return;
+    }
+    id<MTLComputePipelineState> pso = get_pso(name);
+    tl_pso[idx].key = name;
+    tl_pso[idx].pso = pso;
+    out_pso = pso;
+}
+
+static inline void resolve_ptr_fast(const void* ptr, __unsafe_unretained id<MTLBuffer>& out_buf, NSUInteger& out_off) {
+    if (!ptr) {
+        out_buf = g_dummy_buf;
+        out_off = 0;
+        return;
+    }
+    struct PtrSlot { uintptr_t base; uintptr_t end; __unsafe_unretained id<MTLBuffer> buf; };
+    static thread_local PtrSlot tl_buf[1024] = {};
+    static thread_local uint64_t tl_gen = 0;
+    uint64_t cur_gen = g_alloc_gen.load(std::memory_order_acquire);
+    if (tl_gen != cur_gen) {
+        memset(tl_buf, 0, sizeof(tl_buf));
+        tl_gen = cur_gen;
+    }
+    uintptr_t addr = reinterpret_cast<uintptr_t>(ptr);
+    uint32_t idx = (uint32_t)((addr >> 6) ^ (addr >> 18)) & 1023u;
+    PtrSlot& s = tl_buf[idx];
+    if (addr >= s.base && addr < s.end) {
+        out_buf = s.buf;
+        out_off = static_cast<NSUInteger>(addr - s.base);
+        return;
+    }
+    std::lock_guard<std::mutex> lk(g_alloc_mtx);
+    auto it = g_allocs.lower_bound(addr + 1);
+    if (it != g_allocs.end() && addr >= it->second.base) {
+        s.base = it->second.base;
+        s.end = it->second.base + it->second.len;
+        s.buf = it->second.buf;
+        out_buf = s.buf;
+        out_off = static_cast<NSUInteger>(addr - s.base);
+        return;
+    }
+    fprintf(stderr, "[rad-metal] FATAL: unresolved device pointer %p\n", ptr);
+    abort();
+}
+
 static void resolve_ptr(const void* ptr, __strong id<MTLBuffer>& out_buf, NSUInteger& out_off) {
     if (try_resolve_ptr(ptr, out_buf, out_off)) return;
     fprintf(stderr, "[rad-metal] FATAL: unresolved device pointer %p\n", ptr);
@@ -505,6 +557,36 @@ void rad_mtl_dispatch_tgmem(
     if (gx == 0 || gy == 0 || gz == 0 || tx == 0 || ty == 0 || tz == 0) return;
     ++g_dispatch_gen;
     rad_mtl_init();
+    RadMtlStream* st = get_stream(stream);
+    if (!st->capturing && g_profile != 1) {
+        __unsafe_unretained id<MTLComputePipelineState> pso = nil;
+        get_pso_fast(kernel_name, pso);
+        __unsafe_unretained id<MTLBuffer> rbufs[24];
+        NSUInteger roffs[24];
+        for (int i = 0; i < n_bufs; ++i) {
+            resolve_ptr_fast(bufs[i], rbufs[i], roffs[i]);
+        }
+        if (st->blit_enc || !st->enc) {
+            @autoreleasepool { ensure_compute_enc(st); }
+        }
+        st->last_ind_buf = nil;
+        if (st->last_pso != pso) {
+            [st->enc setComputePipelineState:pso];
+            st->last_pso = pso;
+        }
+        if (n_bufs > 0) {
+            [st->enc setBuffers:rbufs offsets:roffs withRange:NSMakeRange(0, (NSUInteger)n_bufs)];
+        }
+        if (params && params_size > 0) {
+            [st->enc setBytes:params length:params_size atIndex:(NSUInteger)n_bufs];
+        }
+        if (tg_mem_bytes > 0) {
+            [st->enc setThreadgroupMemoryLength:tg_mem_bytes atIndex:0];
+        }
+        [st->enc dispatchThreadgroups:MTLSizeMake(gx, gy, gz)
+                threadsPerThreadgroup:MTLSizeMake(tx, ty, tz)];
+        return;
+    }
     MtlOp op;
     op.kind = 0;
     op.name = kernel_name;
@@ -522,7 +604,6 @@ void rad_mtl_dispatch_tgmem(
     op.tg_mem_bytes = tg_mem_bytes;
     op.ind_buf = nil;
     op.ind_off = 0;
-    RadMtlStream* st = get_stream(stream);
     if (st->capturing && st->cap_graph) {
         st->cap_graph->ops.push_back(op);
         return;
@@ -738,6 +819,7 @@ int hipFree(void* ptr) {
     auto it = g_allocs.lower_bound(addr + 1);
     if (it != g_allocs.end() && it->second.base == addr) {
         g_allocs.erase(it);
+        g_alloc_gen.fetch_add(1, std::memory_order_release);
     }
     return 0;
 }

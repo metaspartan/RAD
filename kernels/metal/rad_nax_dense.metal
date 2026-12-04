@@ -619,23 +619,37 @@ kernel void mtl_nax_gemv_q8_0_tp_b1(
     int cx = int((lane & 1u) | ((lane >> 2u) & 2u));
     int cy = int(((lane >> 1u) & 3u) | ((lane >> 2u) & 4u));
     float acc[4] = {0.0f, 0.0f, 0.0f, 0.0f};
-    for (int b = int(wid); b < nblk; b += 4) {
-        const device uchar* bp = tbase + ulong(b) * 1088ul;
+    int chunk = (nblk + 3) >> 2;
+    int kb0 = int(wid) * chunk;
+    int kb1 = min(nblk, kb0 + chunk);
+    if (kb0 < kb1) {
+        const device uchar* bp = tbase + ulong(kb0) * 1088ul;
         uint4 wlo = reinterpret_cast<const device uint4*>(bp)[lane];
         uint4 whi = reinterpret_cast<const device uint4*>(bp + 512ul)[lane];
         half4 dw = reinterpret_cast<const device half4*>(bp + 1024ul)[cy];
-        const device q8_1_blk& xb = xq[b];
-        short4 sqlo = short4(xb.q[cx]);
-        short4 sqhi = short4(xb.q[4 + cx]);
-        float xd = xb.d;
-        uint wl[4] = {wlo.x, wlo.y, wlo.z, wlo.w};
-        uint wh[4] = {whi.x, whi.y, whi.z, whi.w};
-        float d[4] = {float(dw.x) * xd, float(dw.y) * xd, float(dw.z) * xd, float(dw.w) * xd};
-        #pragma unroll
-        for (int q = 0; q < 4; ++q) {
-            short4 prod = short4(as_type<char4>(wl[q])) * sqlo + short4(as_type<char4>(wh[q])) * sqhi;
-            int si = (int(prod.x) + int(prod.y)) + (int(prod.z) + int(prod.w));
-            acc[q] = fma(d[q], float(si), acc[q]);
+        for (int b = kb0; b < kb1; ++b) {
+            uint4 wlo_n, whi_n;
+            half4 dw_n;
+            if (b + 1 < kb1) {
+                const device uchar* bpn = tbase + ulong(b + 1) * 1088ul;
+                wlo_n = reinterpret_cast<const device uint4*>(bpn)[lane];
+                whi_n = reinterpret_cast<const device uint4*>(bpn + 512ul)[lane];
+                dw_n = reinterpret_cast<const device half4*>(bpn + 1024ul)[cy];
+            }
+            const device q8_1_blk& xb = xq[b];
+            short4 sqlo = short4(xb.q[cx]);
+            short4 sqhi = short4(xb.q[4 + cx]);
+            float xd = xb.d;
+            uint wl[4] = {wlo.x, wlo.y, wlo.z, wlo.w};
+            uint wh[4] = {whi.x, whi.y, whi.z, whi.w};
+            float d[4] = {float(dw.x) * xd, float(dw.y) * xd, float(dw.z) * xd, float(dw.w) * xd};
+            #pragma unroll
+            for (int q = 0; q < 4; ++q) {
+                short4 prod = short4(as_type<char4>(wl[q])) * sqlo + short4(as_type<char4>(wh[q])) * sqhi;
+                int si = (int(prod.x) + int(prod.y)) + (int(prod.z) + int(prod.w));
+                acc[q] = fma(d[q], float(si), acc[q]);
+            }
+            wlo = wlo_n; whi = whi_n; dw = dw_n;
         }
     }
     #pragma unroll
@@ -908,23 +922,37 @@ kernel void mtl_nax_qkvrg_q8_tp_b1(
     int cx = int((lane & 1u) | ((lane >> 2u) & 2u));
     int cy = int(((lane >> 1u) & 3u) | ((lane >> 2u) & 4u));
     float acc[4] = {0.0f, 0.0f, 0.0f, 0.0f};
-    for (int b = int(wid); b < nblk; b += 4) {
-        const device uchar* bp = tbase + ulong(b) * 1088ul;
+    int chunk = (nblk + 3) >> 2;
+    int kb0 = int(wid) * chunk;
+    int kb1 = min(nblk, kb0 + chunk);
+    if (kb0 < kb1) {
+        const device uchar* bp = tbase + ulong(kb0) * 1088ul;
         uint4 wlo = reinterpret_cast<const device uint4*>(bp)[lane];
         uint4 whi = reinterpret_cast<const device uint4*>(bp + 512ul)[lane];
         half4 dw = reinterpret_cast<const device half4*>(bp + 1024ul)[cy];
-        const device q8_1_blk& xb = xq[b];
-        short4 sqlo = short4(xb.q[cx]);
-        short4 sqhi = short4(xb.q[4 + cx]);
-        float xd = xb.d;
-        uint wl[4] = {wlo.x, wlo.y, wlo.z, wlo.w};
-        uint wh[4] = {whi.x, whi.y, whi.z, whi.w};
-        float d[4] = {float(dw.x) * xd, float(dw.y) * xd, float(dw.z) * xd, float(dw.w) * xd};
-        #pragma unroll
-        for (int q = 0; q < 4; ++q) {
-            short4 prod = short4(as_type<char4>(wl[q])) * sqlo + short4(as_type<char4>(wh[q])) * sqhi;
-            int si = (int(prod.x) + int(prod.y)) + (int(prod.z) + int(prod.w));
-            acc[q] = fma(d[q], float(si), acc[q]);
+        for (int b = kb0; b < kb1; ++b) {
+            uint4 wlo_n, whi_n;
+            half4 dw_n;
+            if (b + 1 < kb1) {
+                const device uchar* bpn = tbase + ulong(b + 1) * 1088ul;
+                wlo_n = reinterpret_cast<const device uint4*>(bpn)[lane];
+                whi_n = reinterpret_cast<const device uint4*>(bpn + 512ul)[lane];
+                dw_n = reinterpret_cast<const device half4*>(bpn + 1024ul)[cy];
+            }
+            const device q8_1_blk& xb = xq[b];
+            short4 sqlo = short4(xb.q[cx]);
+            short4 sqhi = short4(xb.q[4 + cx]);
+            float xd = xb.d;
+            uint wl[4] = {wlo.x, wlo.y, wlo.z, wlo.w};
+            uint wh[4] = {whi.x, whi.y, whi.z, whi.w};
+            float d[4] = {float(dw.x) * xd, float(dw.y) * xd, float(dw.z) * xd, float(dw.w) * xd};
+            #pragma unroll
+            for (int q = 0; q < 4; ++q) {
+                short4 prod = short4(as_type<char4>(wl[q])) * sqlo + short4(as_type<char4>(wh[q])) * sqhi;
+                int si = (int(prod.x) + int(prod.y)) + (int(prod.z) + int(prod.w));
+                acc[q] = fma(d[q], float(si), acc[q]);
+            }
+            wlo = wlo_n; whi = whi_n; dw = dw_n;
         }
     }
     #pragma unroll
@@ -1364,16 +1392,18 @@ kernel void mtl_nax_gemv_q4_0_tp_b4_8sg(
     float a2[4] = {0.0f, 0.0f, 0.0f, 0.0f};
     float a3[4] = {0.0f, 0.0f, 0.0f, 0.0f};
     ulong k_ul = ulong(p.k);
-    int b = int(wid);
-    if (b < nblk) {
-        const device uchar* bp = tbase + ulong(b) * 576ul;
+    int chunk = (nblk + 7) >> 3;
+    int kb0 = int(wid) * chunk;
+    int kb1 = min(nblk, kb0 + chunk);
+    if (kb0 < kb1) {
+        const device uchar* bp = tbase + ulong(kb0) * 576ul;
         uint4 wv = reinterpret_cast<const device uint4*>(bp)[lane];
         half4 dw = reinterpret_cast<const device half4*>(bp + 512ul)[cy];
-        for (; b < nblk; b += 8) {
+        for (int b = kb0; b < kb1; ++b) {
             uint4 wv_n;
             half4 dw_n;
-            if (b + 8 < nblk) {
-                const device uchar* bpn = tbase + ulong(b + 8) * 576ul;
+            if (b + 1 < kb1) {
+                const device uchar* bpn = tbase + ulong(b + 1) * 576ul;
                 wv_n = reinterpret_cast<const device uint4*>(bpn)[lane];
                 dw_n = reinterpret_cast<const device half4*>(bpn + 512ul)[cy];
             }
@@ -1463,11 +1493,23 @@ kernel void mtl_nax_gemv_q8_0_tp_b4(
     float a2[4] = {0.0f, 0.0f, 0.0f, 0.0f};
     float a3[4] = {0.0f, 0.0f, 0.0f, 0.0f};
     ulong k_ul = ulong(p.k);
-    for (int b = int(wid); b < nblk; b += 4) {
-        const device uchar* bp = tbase + ulong(b) * 1088ul;
+    int chunk = (nblk + 3) >> 2;
+    int kb0 = int(wid) * chunk;
+    int kb1 = min(nblk, kb0 + chunk);
+    if (kb0 < kb1) {
+        const device uchar* bp = tbase + ulong(kb0) * 1088ul;
         uint4 wlo = reinterpret_cast<const device uint4*>(bp)[lane];
         uint4 whi = reinterpret_cast<const device uint4*>(bp + 512ul)[lane];
         half4 dw = reinterpret_cast<const device half4*>(bp + 1024ul)[cy];
+        for (int b = kb0; b < kb1; ++b) {
+            uint4 wlo_n, whi_n;
+            half4 dw_n;
+            if (b + 1 < kb1) {
+                const device uchar* bpn = tbase + ulong(b + 1) * 1088ul;
+                wlo_n = reinterpret_cast<const device uint4*>(bpn)[lane];
+                whi_n = reinterpret_cast<const device uint4*>(bpn + 512ul)[lane];
+                dw_n = reinterpret_cast<const device half4*>(bpn + 1024ul)[cy];
+            }
         ulong x_off = ulong(b) * 32ul;
         const device half4* xm0 = reinterpret_cast<const device half4*>(Xh + x_off);
         half4 xl0 = xm0[cx], xh0 = xm0[4 + cx];
@@ -1497,6 +1539,8 @@ kernel void mtl_nax_gemv_q8_0_tp_b4(
             a1[q] = fma(d[q], dot(lq, fl1) + dot(hq, fh1), a1[q]);
             if (b_cnt > 2) a2[q] = fma(d[q], dot(lq, fl2) + dot(hq, fh2), a2[q]);
             if (b_cnt > 3) a3[q] = fma(d[q], dot(lq, fl3) + dot(hq, fh3), a3[q]);
+        }
+            wlo = wlo_n; whi = whi_n; dw = dw_n;
         }
     }
     threadgroup float sm[4][4][32];
@@ -1653,8 +1697,9 @@ kernel void mtl_nax_gu_act_q4_tp_b4(
     uint tgid [[threadgroup_position_in_grid]],
     uint tid [[thread_index_in_threadgroup]]
 ) {
-    int n_tile = int(tgid);
-    int row_base = n_tile * 32;
+    int n_tile = int(tgid >> 1);
+    int half_hi = int(tgid & 1u);
+    int row_base = n_tile * 32 + half_hi * 16;
     if (row_base >= p.n_ff) return;
     int nblk = p.k >> 5;
     ulong tile_bytes = ulong(nblk) * 576ul;
@@ -1667,23 +1712,27 @@ kernel void mtl_nax_gu_act_q4_tp_b4(
     int cx = int((lane & 1u) | ((lane >> 2u) & 2u));
     int cy = int(((lane >> 1u) & 3u) | ((lane >> 2u) & 4u));
     int b_cnt = p.B;
-    float a0[4] = {0.0f, 0.0f, 0.0f, 0.0f};
-    float a1[4] = {0.0f, 0.0f, 0.0f, 0.0f};
-    float a2[4] = {0.0f, 0.0f, 0.0f, 0.0f};
-    float a3[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+    float a0[2] = {0.0f, 0.0f};
+    float a1[2] = {0.0f, 0.0f};
+    float a2[2] = {0.0f, 0.0f};
+    float a3[2] = {0.0f, 0.0f};
     ulong k_ul = ulong(p.k);
-    int b = ks;
-    if (b < nblk) {
-        const device uchar* bp = tbase + ulong(b) * 576ul;
-        uint4 wv = reinterpret_cast<const device uint4*>(bp)[lane];
-        half4 dw = reinterpret_cast<const device half4*>(bp + 512ul)[cy];
-        for (; b < nblk; b += 4) {
-            uint4 wv_n;
-            half4 dw_n;
-            if (b + 4 < nblk) {
-                const device uchar* bpn = tbase + ulong(b + 4) * 576ul;
-                wv_n = reinterpret_cast<const device uint4*>(bpn)[lane];
-                dw_n = reinterpret_cast<const device half4*>(bpn + 512ul)[cy];
+    ulong q_off = ulong(lane) * 16ul + ulong(half_hi) * 8ul;
+    ulong d_off = 512ul + ulong(cy) * 8ul + ulong(half_hi) * 4ul;
+    int chunk = (nblk + 3) >> 2;
+    int kb0 = ks * chunk;
+    int kb1 = min(nblk, kb0 + chunk);
+    if (kb0 < kb1) {
+        const device uchar* bp = tbase + ulong(kb0) * 576ul;
+        uint2 wv = *reinterpret_cast<const device uint2*>(bp + q_off);
+        half2 dw = *reinterpret_cast<const device half2*>(bp + d_off);
+        for (int b = kb0; b < kb1; ++b) {
+            uint2 wv_n;
+            half2 dw_n;
+            if (b + 1 < kb1) {
+                const device uchar* bpn = tbase + ulong(b + 1) * 576ul;
+                wv_n = *reinterpret_cast<const device uint2*>(bpn + q_off);
+                dw_n = *reinterpret_cast<const device half2*>(bpn + d_off);
             }
             ulong x_off = ulong(b) * 32ul;
             const device half4* xm0 = reinterpret_cast<const device half4*>(Xh + x_off);
@@ -1708,10 +1757,10 @@ kernel void mtl_nax_gu_act_q4_tp_b4(
                 half2 s23 = (xl3.xy + xl3.zw) + (xh3.xy + xh3.zw);
                 sx3 = half(-8.0h) * (s23.x + s23.y);
             }
-            uint w[4] = {wv.x, wv.y, wv.z, wv.w};
-            float d[4] = {float(dw.x), float(dw.y), float(dw.z), float(dw.w)};
+            uint w[2] = {wv.x, wv.y};
+            float d[2] = {float(dw.x), float(dw.y)};
             #pragma unroll
-            for (int q = 0; q < 4; ++q) {
+            for (int q = 0; q < 2; ++q) {
                 half4 lq = half4(as_type<uchar4>(w[q] & 0x0f0f0f0fu));
                 half4 hq = half4(as_type<uchar4>((w[q] >> 4) & 0x0f0f0f0fu));
                 half4 p0 = fma(lq, xl0, hq * xh0); half2 q0 = p0.xy + p0.zw; a0[q] = fma(d[q], float((q0.x + q0.y) + sx0), a0[q]);
@@ -1723,16 +1772,16 @@ kernel void mtl_nax_gu_act_q4_tp_b4(
             dw = dw_n;
         }
     }
-    threadgroup float sm[4][8][32];
+    threadgroup float sm[4][8][16];
     #pragma unroll
-    for (int q = 0; q < 4; ++q) {
+    for (int q = 0; q < 2; ++q) {
         a0[q] += simd_shuffle_xor(a0[q], 1u); a0[q] += simd_shuffle_xor(a0[q], 8u);
         a1[q] += simd_shuffle_xor(a1[q], 1u); a1[q] += simd_shuffle_xor(a1[q], 8u);
         if (b_cnt > 2) { a2[q] += simd_shuffle_xor(a2[q], 1u); a2[q] += simd_shuffle_xor(a2[q], 8u); }
         if (b_cnt > 3) { a3[q] += simd_shuffle_xor(a3[q], 1u); a3[q] += simd_shuffle_xor(a3[q], 8u); }
     }
     if (cx == 0) {
-        for (int q = 0; q < 4; ++q) {
+        for (int q = 0; q < 2; ++q) {
             sm[0][wid][cy + q * 8] = a0[q];
             sm[1][wid][cy + q * 8] = a1[q];
             if (b_cnt > 2) sm[2][wid][cy + q * 8] = a2[q];
@@ -1740,7 +1789,7 @@ kernel void mtl_nax_gu_act_q4_tp_b4(
         }
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
-    if (int(wid) < b_cnt && row_base + int(lane) < p.n_ff) {
+    if (int(wid) < b_cnt && lane < 16u && row_base + int(lane) < p.n_ff) {
         float g = (sm[wid][0][lane] + sm[wid][1][lane]) + (sm[wid][2][lane] + sm[wid][3][lane]);
         float u = (sm[wid][4][lane] + sm[wid][5][lane]) + (sm[wid][6][lane] + sm[wid][7][lane]);
         float act = (p.act_kind == 1)

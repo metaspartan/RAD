@@ -183,25 +183,37 @@ kernel void mtl_nax_gemv_q4_0_tp_b1_8sg(
     int cx = int((lane & 1u) | ((lane >> 2u) & 2u));
     int cy = int(((lane >> 1u) & 3u) | ((lane >> 2u) & 4u));
     float acc[4] = {0.0f, 0.0f, 0.0f, 0.0f};
-    for (int b = int(wid); b < nblk; b += 8) {
-        const device uchar* bp = tbase + ulong(b) * 576ul;
+    int chunk = (nblk + 7) >> 3;
+    int kb0 = int(wid) * chunk;
+    int kb1 = min(nblk, kb0 + chunk);
+    if (kb0 < kb1) {
+        const device uchar* bp = tbase + ulong(kb0) * 576ul;
         uint4 wv = reinterpret_cast<const device uint4*>(bp)[lane];
         half4 dw = reinterpret_cast<const device half4*>(bp + 512ul)[cy];
-        const device q8_1_blk& xb = xq[b];
-        half4 hqlo = half4(xb.q[cx]);
-        half4 hqhi = half4(xb.q[4 + cx]);
-        float qsum8 = 8.0f * (float(hqlo.x) + float(hqlo.y) + float(hqlo.z) + float(hqlo.w)
-                            + float(hqhi.x) + float(hqhi.y) + float(hqhi.z) + float(hqhi.w));
-        float xd = xb.d;
-        uint w[4] = {wv.x, wv.y, wv.z, wv.w};
-        float d[4] = {float(dw.x) * xd, float(dw.y) * xd, float(dw.z) * xd, float(dw.w) * xd};
-        #pragma unroll
-        for (int q = 0; q < 4; ++q) {
-            half4 lo = half4(as_type<uchar4>(w[q] & 0x0f0f0f0fu));
-            half4 hi = half4(as_type<uchar4>((w[q] >> 4) & 0x0f0f0f0fu));
-            half4 prod = fma(lo, hqlo, hi * hqhi);
-            float si = (float(prod.x) + float(prod.y) + float(prod.z) + float(prod.w)) - qsum8;
-            acc[q] = fma(d[q], si, acc[q]);
+        for (int b = kb0; b < kb1; ++b) {
+            uint4 wv_n;
+            half4 dw_n;
+            if (b + 1 < kb1) {
+                const device uchar* bpn = tbase + ulong(b + 1) * 576ul;
+                wv_n = reinterpret_cast<const device uint4*>(bpn)[lane];
+                dw_n = reinterpret_cast<const device half4*>(bpn + 512ul)[cy];
+            }
+            const device q8_1_blk& xb = xq[b];
+            half4 hqlo = half4(xb.q[cx]);
+            half4 hqhi = half4(xb.q[4 + cx]);
+            half2 h2 = (hqlo.xy + hqlo.zw) + (hqhi.xy + hqhi.zw);
+            half mq8 = half(-8.0h) * (h2.x + h2.y);
+            float xd = xb.d;
+            uint w[4] = {wv.x, wv.y, wv.z, wv.w};
+            float d[4] = {float(dw.x) * xd, float(dw.y) * xd, float(dw.z) * xd, float(dw.w) * xd};
+            #pragma unroll
+            for (int q = 0; q < 4; ++q) {
+                half4 prod = fma(half4(as_type<uchar4>(w[q] & 0x0f0f0f0fu)), hqlo, half4(as_type<uchar4>((w[q] >> 4) & 0x0f0f0f0fu)) * hqhi);
+                half2 p2 = prod.xy + prod.zw;
+                acc[q] = fma(d[q], float((p2.x + p2.y) + mq8), acc[q]);
+            }
+            wv = wv_n;
+            dw = dw_n;
         }
     }
     #pragma unroll

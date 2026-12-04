@@ -386,6 +386,178 @@ kernel void mtl_llm_shared_gate(
     for (int i = int(tid); i < p.n_embd; i += 256) pr[i] *= g;
 }
 
+kernel void mtl_llm_shared_gate_res_hc_inject(
+    const device float* norm_buf [[buffer(0)]],
+    const device float* gate_w [[buffer(1)]],
+    const device float* sh_out [[buffer(2)]],
+    const device float* moe_accum [[buffer(3)]],
+    device float* streams [[buffer(4)]],
+    const device float* inject_g [[buffer(5)]],
+    constant HcBasicParams& p [[buffer(6)]],
+    uint tgid [[threadgroup_position_in_grid]],
+    uint tid [[thread_index_in_threadgroup]],
+    uint sg [[simdgroup_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]]
+) {
+    int t = int(tgid);
+    if (t >= p.b_cnt) return;
+    const device float4* nr4 = reinterpret_cast<const device float4*>(norm_buf + ulong(t) * ulong(p.n_embd));
+    const device float4* gw4 = reinterpret_cast<const device float4*>(gate_w);
+    const device float4* sh4 = reinterpret_cast<const device float4*>(sh_out + ulong(t) * ulong(p.n_embd));
+    const device float4* ma4 = reinterpret_cast<const device float4*>(moe_accum + ulong(t) * ulong(p.n_embd));
+    int n4 = p.n_embd >> 2;
+    threadgroup float sm[8];
+    float acc = 0.0f;
+    for (int i = int(tid); i < n4; i += 256) acc += dot(nr4[i], gw4[i]);
+    acc = simd_sum(acc);
+    if (lane == 0) sm[sg] = acc;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (tid == 0) {
+        float tot = (sm[0] + sm[1] + sm[2] + sm[3]) + (sm[4] + sm[5] + sm[6] + sm[7]);
+        sm[0] = 1.0f / (1.0f + exp(-tot));
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    float g = sm[0];
+    const device float* gs = inject_g + ulong(t) * ulong(p.hc_mult);
+    float ig0 = gs[0];
+    float ig1 = (p.hc_mult > 1) ? gs[1] : 0.0f;
+    float ig2 = (p.hc_mult > 2) ? gs[2] : 0.0f;
+    float ig3 = (p.hc_mult > 3) ? gs[3] : 0.0f;
+    device float* st_base = streams + ulong(t) * ulong(p.hc_mult * p.n_embd);
+    device float4* s0 = reinterpret_cast<device float4*>(st_base);
+    device float4* s1 = reinterpret_cast<device float4*>(st_base + ulong(p.n_embd));
+    device float4* s2 = reinterpret_cast<device float4*>(st_base + ulong(p.n_embd) * 2ul);
+    device float4* s3 = reinterpret_cast<device float4*>(st_base + ulong(p.n_embd) * 3ul);
+    for (int i = int(tid); i < n4; i += 256) {
+        float4 dv = fma(float4(g), sh4[i], ma4[i]);
+        s0[i] = fma(float4(ig0), dv, s0[i]);
+        if (p.hc_mult > 1) s1[i] = fma(float4(ig1), dv, s1[i]);
+        if (p.hc_mult > 2) s2[i] = fma(float4(ig2), dv, s2[i]);
+        if (p.hc_mult > 3) s3[i] = fma(float4(ig3), dv, s3[i]);
+    }
+}
+
+kernel void mtl_llm_shared_gate_res_hc_inject_group_rmsnorm_q8(
+    const device float* norm_in [[buffer(0)]],
+    const device float* gate_w [[buffer(1)]],
+    const device float* sh_out [[buffer(2)]],
+    const device float* moe_accum [[buffer(3)]],
+    device float* streams [[buffer(4)]],
+    const device float* inject_g [[buffer(5)]],
+    const device float* w_next [[buffer(6)]],
+    device float* next_norm_buf [[buffer(7)]],
+    device q8_1_blk* q8_out [[buffer(8)]],
+    constant HcFusedParams& p [[buffer(9)]],
+    uint2 tgid [[threadgroup_position_in_grid]],
+    uint tid [[thread_index_in_threadgroup]],
+    uint sg [[simdgroup_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]]
+) {
+    int m = int(tgid.x);
+    int t = int(tgid.y);
+    if (m >= p.hc_mult || t >= p.b_cnt) return;
+    int n4 = p.n_embd >> 2;
+    const device float4* nr4 = reinterpret_cast<const device float4*>(norm_in + ulong(t) * ulong(p.n_embd));
+    const device float4* gw4 = reinterpret_cast<const device float4*>(gate_w);
+    threadgroup float sm[8];
+    float gacc = 0.0f;
+    for (int i = int(tid); i < n4; i += 256) gacc += dot(nr4[i], gw4[i]);
+    gacc = simd_sum(gacc);
+    if (lane == 0) sm[sg] = gacc;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (tid == 0) {
+        float tot = (sm[0] + sm[1] + sm[2] + sm[3]) + (sm[4] + sm[5] + sm[6] + sm[7]);
+        sm[0] = 1.0f / (1.0f + exp(-tot));
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    float g = sm[0];
+    float ig = inject_g[ulong(t) * ulong(p.hc_mult) + ulong(m)];
+    ulong off = (ulong(t) * ulong(p.hc_mult) + ulong(m)) * ulong(p.n_embd);
+    device float* x = streams + off;
+    const device float* sh = sh_out + ulong(t) * ulong(p.n_embd);
+    const device float* ma = moe_accum + ulong(t) * ulong(p.n_embd);
+    const device float* w = w_next + ulong(m) * ulong(p.n_embd);
+    device float* y = next_norm_buf + off;
+    float ss = 0.0f;
+    for (int i = int(tid); i < p.n_embd; i += 256) {
+        float dv = fma(g, sh[i], ma[i]);
+        float v = fma(ig, dv, x[i]);
+        x[i] = v;
+        ss = fma(v, v, ss);
+    }
+    ss = simd_sum(ss);
+    if (lane == 0) sm[sg] = ss;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (tid == 0) {
+        float tot = (sm[0] + sm[1] + sm[2] + sm[3]) + (sm[4] + sm[5] + sm[6] + sm[7]);
+        sm[0] = rsqrt(tot / float(p.n_embd) + p.eps);
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    float inv = sm[0];
+    ulong qbase = (ulong(t) * ulong(p.hc_mult) + ulong(m)) * ulong(p.n_embd >> 5);
+    device half* h_out = reinterpret_cast<device half*>(q8_out);
+    for (int i = int(tid); i < p.n_embd; i += 256) {
+        float v = x[i] * inv * w[i];
+        y[i] = v;
+        if (p.write_q8 == 2) {
+            h_out[off + ulong(i)] = half(v);
+        } else if (p.write_q8 != 0) {
+            qm_mtl_store_q8_1_sg(q8_out + qbase + ulong(i >> 5), v, lane);
+        }
+    }
+}
+
+kernel void mtl_llm_hc_inject_group_rmsnorm_q8(
+    device float* streams [[buffer(0)]],
+    const device float* delta [[buffer(1)]],
+    const device float* inject_g [[buffer(2)]],
+    const device float* w_norm [[buffer(3)]],
+    device float* norm_buf [[buffer(4)]],
+    device q8_1_blk* q8_out [[buffer(5)]],
+    constant HcFusedParams& p [[buffer(6)]],
+    uint2 tgid [[threadgroup_position_in_grid]],
+    uint tid [[thread_index_in_threadgroup]],
+    uint sg [[simdgroup_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]]
+) {
+    int m = int(tgid.x);
+    int t = int(tgid.y);
+    if (m >= p.hc_mult || t >= p.b_cnt) return;
+    ulong off = (ulong(t) * ulong(p.hc_mult) + ulong(m)) * ulong(p.n_embd);
+    device float* x = streams + off;
+    const device float* del = delta + ulong(t) * ulong(p.n_embd);
+    const device float* w = w_norm + ulong(m) * ulong(p.n_embd);
+    device float* y = norm_buf + off;
+    float ig = inject_g[ulong(t) * ulong(p.hc_mult) + ulong(m)];
+    threadgroup float sm[8];
+    float ss = 0.0f;
+    for (int i = int(tid); i < p.n_embd; i += 256) {
+        float v = fma(ig, del[i], x[i]);
+        x[i] = v;
+        ss = fma(v, v, ss);
+    }
+    ss = simd_sum(ss);
+    if (lane == 0) sm[sg] = ss;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (tid == 0) {
+        float tot = (sm[0] + sm[1] + sm[2] + sm[3]) + (sm[4] + sm[5] + sm[6] + sm[7]);
+        sm[0] = rsqrt(tot / float(p.n_embd) + p.eps);
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    float inv = sm[0];
+    ulong qbase = (ulong(t) * ulong(p.hc_mult) + ulong(m)) * ulong(p.n_embd >> 5);
+    device half* h_out = reinterpret_cast<device half*>(q8_out);
+    for (int i = int(tid); i < p.n_embd; i += 256) {
+        float v = x[i] * inv * w[i];
+        y[i] = v;
+        if (p.write_q8 == 2) {
+            h_out[off + ulong(i)] = half(v);
+        } else if (p.write_q8 != 0) {
+            qm_mtl_store_q8_1_sg(q8_out + qbase + ulong(i >> 5), v, lane);
+        }
+    }
+}
+
 kernel void mtl_llm_moe_route_topk_sg(
     const device float* logits [[buffer(0)]],
     const device float* bias [[buffer(1)]],
@@ -401,6 +573,48 @@ kernel void mtl_llm_moe_route_topk_sg(
     int n_slots = (p.n_exp + 31) >> 5;
     float sp[16];
     float ss[16];
+    if (p.use_sigmoid == 0 && p.has_bias == 0 && p.norm_topk != 0) {
+        for (int j = 0; j < n_slots; ++j) {
+            int idx = int(lane) + (j << 5);
+            ss[j] = (idx < p.n_exp) ? lr[idx] : -1e30f;
+        }
+        int sel_i[16];
+        float sel_v[16];
+        for (int k = 0; k < p.topk; ++k) {
+            float lv = -1e30f;
+            int li = 0x7fffffff;
+            for (int j = 0; j < n_slots; ++j) {
+                if (ss[j] > lv) {
+                    lv = ss[j];
+                    li = int(lane) + (j << 5);
+                }
+            }
+            float gm = simd_max(lv);
+            int win = simd_min((lv == gm) ? li : 0x7fffffff);
+            int wlane = win & 31;
+            int wj = win >> 5;
+            if (int(lane) == wlane && wj < n_slots) ss[wj] = -1e30f;
+            if (lane == 0u) {
+                sel_i[k] = win;
+                sel_v[k] = gm;
+            }
+        }
+        if (lane == 0u) {
+            float m0 = sel_v[0];
+            float ssum = 0.0f;
+            for (int k = 0; k < p.topk; ++k) {
+                sel_v[k] = exp(sel_v[k] - m0);
+                ssum += sel_v[k];
+            }
+            float inv = (ssum > 0.0f) ? (p.scale / ssum) : p.scale;
+            ulong ob = ulong(t) * ulong(p.topk);
+            for (int k = 0; k < p.topk; ++k) {
+                d_itop[ob + ulong(k)] = sel_i[k];
+                d_wtop[ob + ulong(k)] = sel_v[k] * inv;
+            }
+        }
+        return;
+    }
     if (p.use_sigmoid != 0) {
         for (int j = 0; j < n_slots; ++j) {
             int idx = int(lane) + (j << 5);
