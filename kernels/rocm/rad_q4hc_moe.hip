@@ -1417,7 +1417,14 @@ int rad_llm_moe_group_experts(hipStream_t s, const int* d_itop, int* d_act_exps,
     return 0;
 }
 
+int rad_rocm_moe_gu_act_grouped_wmma(hipStream_t s, const uint8_t* w_gate_exps, const uint8_t* w_up_exps, const void* xq, const int* d_act_exps, const int* d_exp_offsets, const int* d_exp_pairs, const int* d_n_act, void* act_q8, int n_ff, int k_dim, int topk, int n_exp, int total_pairs, int act_kind);
+int rad_rocm_moe_dn_grouped_wmma(hipStream_t s, const uint8_t* w_down_exps, const void* act_q8, const float* d_wtop, const int* d_act_exps, const int* d_exp_offsets, const int* d_exp_pairs, const int* d_n_act, float* out_f32, int n_embd, int n_ff, int topk, int n_exp, int total_pairs, int use_wmma);
+
 int rad_llm_moe_gu_act_grouped_q4_0(hipStream_t s, const uint8_t* w_gate_exps, const uint8_t* w_up_exps, const void* xq, const int* d_act_exps, const int* d_exp_offsets, const int* d_exp_pairs, const int* d_n_act, void* act_q8, int n_ff, int k_dim, int topk, int n_exp, int total_pairs, int act_kind) {
+    int b_tok = (topk > 0) ? (total_pairs / topk) : total_pairs;
+    if (b_tok >= 256 && (n_ff & 31) == 0 && (k_dim & 31) == 0) {
+        return rad_rocm_moe_gu_act_grouped_wmma(s, w_gate_exps, w_up_exps, xq, d_act_exps, d_exp_offsets, d_exp_pairs, d_n_act, act_q8, n_ff, k_dim, topk, n_exp, total_pairs, act_kind);
+    }
     int gy = (n_exp < total_pairs) ? n_exp : total_pairs;
     rad_llm_moe_gu_act_grouped_q4_0_k<<<dim3((n_ff + 31) / 32, gy), dim3(256), 0, s>>>(
         w_gate_exps, w_up_exps, reinterpret_cast<const q8_1_blk_qm*>(xq),
@@ -1427,6 +1434,13 @@ int rad_llm_moe_gu_act_grouped_q4_0(hipStream_t s, const uint8_t* w_gate_exps, c
 }
 
 int rad_llm_moe_dn_grouped_q4_0(hipStream_t s, const uint8_t* w_down_exps, const void* act_q8, const float* d_wtop, const int* d_act_exps, const int* d_exp_offsets, const int* d_exp_pairs, const int* d_n_act, float* out_f32, int n_embd, int n_ff, int topk, int n_exp, int total_pairs) {
+    int b_tok = (topk > 0) ? (total_pairs / topk) : total_pairs;
+    if (b_tok >= 256 && (n_embd & 63) == 0 && (n_ff & 31) == 0) {
+        if (rad_rocm_moe_dn_grouped_wmma(s, w_down_exps, act_q8, d_wtop, d_act_exps, d_exp_offsets, d_exp_pairs, d_n_act, out_f32, n_embd, n_ff, topk, n_exp, total_pairs, 1) == 0) return 0;
+    }
+    if (b_tok >= 8 && (n_embd & 3) == 0 && (n_ff >> 5) <= 16) {
+        if (rad_rocm_moe_dn_grouped_wmma(s, w_down_exps, act_q8, d_wtop, d_act_exps, d_exp_offsets, d_exp_pairs, d_n_act, out_f32, n_embd, n_ff, topk, n_exp, total_pairs, 0) == 0) return 0;
+    }
     int rows_per_blk = ((n_ff >> 5) <= 16) ? 16 : 8;
     int gy = (n_exp < total_pairs) ? n_exp : total_pairs;
     rad_llm_moe_dn_grouped_q4_0_k<<<dim3((n_embd + rows_per_blk - 1) / rows_per_blk, gy), dim3(256), 0, s>>>(

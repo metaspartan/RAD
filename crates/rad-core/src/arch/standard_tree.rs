@@ -857,7 +857,7 @@ impl StandardLlm {
                         self.gdn_alpha_buf.ptr as *mut f32,
                         self.gdn_beta_buf.ptr as *mut f32,
                     ));
-                    let max_pair_b = if cfg!(target_os = "macos") { 4 } else { 8 };
+                    let max_pair_b = if cfg!(target_os = "macos") { 16 } else { 8 };
                     let mut gdn_pair_done = false;
                     if b >= 1 && b <= max_pair_b && gdn.wqkv.fmt == LinearFormat::Q4_0 && gdn.wgate.fmt == LinearFormat::Q4_0 && gdn.wqkv.bias.is_none() && gdn.wgate.bias.is_none() {
                         gdn_pair_done = unsafe { ops_ext::rad_llm_pair_q4_b14(s, gdn.wqkv.w.ptr as *const u8, gdn.wgate.w.ptr as *const u8, self.xq_buf.ptr, qkv_raw_ptr, self.gdn_z_buf.ptr as *mut f32, gdn.wqkv.n_out as i32, gdn.wgate.n_out as i32, gdn.wqkv.n_in as i32, b as i32) == 0 };
@@ -866,7 +866,7 @@ impl StandardLlm {
                         gdn.wqkv.matmul_prequant(s, self.xq_buf.ptr, attn_x_ptr, qkv_raw_ptr, b)?;
                         gdn.wgate.matmul_prequant(s, self.xq_buf.ptr, attn_x_ptr, self.gdn_z_buf.ptr as *mut f32, b)?;
                     }
-                    let max_ab_b = if cfg!(target_os = "macos") { 4 } else { 16 };
+                    let max_ab_b = 16;
                     let mut ab_done = false;
                     if b >= 2 && b <= max_ab_b && gdn.walpha.fmt == LinearFormat::F32 && gdn.wbeta.fmt == LinearFormat::F32 && gdn.walpha.bias.is_none() && gdn.wbeta.bias.is_none() {
                         ab_done = unsafe {
@@ -946,7 +946,7 @@ impl StandardLlm {
                     } else {
                         self.q_buf.ptr as *mut f32
                     };
-                    let max_qkv_b = if cfg!(target_os = "macos") { 4 } else { 8 };
+                    let max_qkv_b = if cfg!(target_os = "macos") { 16 } else { 8 };
                     let mut qkv_done = false;
                     if b >= 2 && b <= max_qkv_b && gqa.wq.fmt == LinearFormat::Q4_0 && gqa.wk.fmt == LinearFormat::Q4_0 && gqa.wv.fmt == LinearFormat::Q4_0 && gqa.wq.bias.is_none() && gqa.wk.bias.is_none() && gqa.wv.bias.is_none() {
                         qkv_done = unsafe { ops_ext::rad_llm_qkv_q4_b4(s, gqa.wq.w.ptr as *const u8, gqa.wk.w.ptr as *const u8, gqa.wv.w.ptr as *const u8, self.xq_buf.ptr, q_proj_dst, self.k_buf.ptr as *mut f32, self.v_buf.ptr as *mut f32, gqa.wq.n_out as i32, gqa.wk.n_out as i32, gqa.wq.n_in as i32, b as i32) == 0 };
@@ -1852,24 +1852,44 @@ impl StandardLlm {
         prequant_xq: Option<*const std::ffi::c_void>,
         d_tok_out: *mut i32,
         sample_cfg: Option<(f32, i32, f32, f32, u64)>,
+        vocab_limit: Option<usize>,
     ) -> Result<()> {
         self.ensure_tree_state(16)?;
         let s = self.stream;
-        let vocab = self.cfg.vocab_size;
+        let full_vocab = self.cfg.vocab_size;
         let logits_ptr = self.tree_state.as_ref().unwrap().d_tree_logits.ptr as *mut f32;
+        let mut eff_vocab = full_vocab;
         if let Some(q4h) = q4_head {
+            if let Some(vl) = vocab_limit {
+                if vl > 0 && vl < full_vocab && (vl & 31) == 0 && matches!(q4h.fmt, LinearFormat::Q4_0) {
+                    eff_vocab = vl;
+                }
+            }
             if let Some(xq) = prequant_xq {
-                q4h.matmul_prequant(s, xq, hidden_f32, logits_ptr, 1)?;
+                q4h.matmul_prequant_rows(s, xq, hidden_f32, logits_ptr, 1, eff_vocab)?;
             } else {
-                q4h.matmul(s, hidden_f32, self.xq_buf.ptr, logits_ptr, 1)?;
+                if eff_vocab < full_vocab {
+                    unsafe { ops::rad_quantize_q8_1(s, hidden_f32, self.xq_buf.ptr, self.cfg.n_embd as i32, 1); }
+                    q4h.matmul_prequant_rows(s, self.xq_buf.ptr, hidden_f32, logits_ptr, 1, eff_vocab)?;
+                } else {
+                    q4h.matmul(s, hidden_f32, self.xq_buf.ptr, logits_ptr, 1)?;
+                }
             }
         } else if let Some(ref head) = self.lm_head {
+            if let Some(vl) = vocab_limit {
+                if vl > 0 && vl < full_vocab && (vl & 31) == 0 && matches!(head.fmt, LinearFormat::Q4_0 | LinearFormat::Q8_0) {
+                    eff_vocab = vl;
+                }
+            }
             if let Some(xq) = prequant_xq {
                 if matches!(head.fmt, LinearFormat::Q4_0 | LinearFormat::Q8_0) {
-                    head.matmul_prequant(s, xq, hidden_f32, logits_ptr, 1)?;
+                    head.matmul_prequant_rows(s, xq, hidden_f32, logits_ptr, 1, eff_vocab)?;
                 } else {
                     head.matmul(s, hidden_f32, self.xq_buf.ptr, logits_ptr, 1)?;
                 }
+            } else if eff_vocab < full_vocab && matches!(head.fmt, LinearFormat::Q4_0 | LinearFormat::Q8_0) {
+                unsafe { ops::rad_quantize_q8_1(s, hidden_f32, self.xq_buf.ptr, self.cfg.n_embd as i32, 1); }
+                head.matmul_prequant_rows(s, self.xq_buf.ptr, hidden_f32, logits_ptr, 1, eff_vocab)?;
             } else {
                 head.matmul(s, hidden_f32, self.xq_buf.ptr, logits_ptr, 1)?;
             }
@@ -1884,7 +1904,7 @@ impl StandardLlm {
                             self.xq_buf.ptr as *const std::ffi::c_void
                         }
                     };
-                    ops::rad_gemm_q8_0_sudot4(s, self.tok_embd.ptr as *const u8, xq_p, logits_ptr, vocab as i32, n_embd, 1);
+                    ops::rad_gemm_q8_0_sudot4(s, self.tok_embd.ptr as *const u8, xq_p, logits_ptr, full_vocab as i32, n_embd, 1);
                 },
                 2 => unsafe {
                     let xq_p = match prequant_xq {
@@ -1894,13 +1914,13 @@ impl StandardLlm {
                             self.xq_buf.ptr as *const std::ffi::c_void
                         }
                     };
-                    ops::rad_gemm_q4_0_sudot4(s, self.tok_embd.ptr as *const u8, xq_p, logits_ptr, vocab as i32, n_embd, 1);
+                    ops::rad_gemm_q4_0_sudot4(s, self.tok_embd.ptr as *const u8, xq_p, logits_ptr, full_vocab as i32, n_embd, 1);
                 },
                 30 => unsafe {
-                    ops::rad_gemm_bf16(s, self.tok_embd.ptr as *const u16, hidden_f32, logits_ptr, vocab as i32, n_embd, 1);
+                    ops::rad_gemm_bf16(s, self.tok_embd.ptr as *const u16, hidden_f32, logits_ptr, full_vocab as i32, n_embd, 1);
                 },
                 _ => unsafe {
-                    ops::rad_gemm_f32(s, self.tok_embd.ptr as *const f32, hidden_f32, logits_ptr, vocab as i32, n_embd, 1);
+                    ops::rad_gemm_f32(s, self.tok_embd.ptr as *const f32, hidden_f32, logits_ptr, full_vocab as i32, n_embd, 1);
                 },
             }
         }
@@ -1911,7 +1931,7 @@ impl StandardLlm {
                         s,
                         logits_ptr as *const f32,
                         d_tok_out,
-                        vocab as i32,
+                        eff_vocab as i32,
                         1,
                         temp,
                         top_k,
@@ -1924,8 +1944,8 @@ impl StandardLlm {
                         s,
                         logits_ptr,
                         self.cfg.final_logit_softcap,
-                        vocab as i32,
-                        vocab as i32,
+                        eff_vocab as i32,
+                        eff_vocab as i32,
                         d_tok_out,
                         1,
                     );
@@ -1935,8 +1955,8 @@ impl StandardLlm {
                     s,
                     logits_ptr,
                     self.cfg.final_logit_softcap,
-                    vocab as i32,
-                    vocab as i32,
+                    eff_vocab as i32,
+                    eff_vocab as i32,
                     d_tok_out,
                     1,
                 );

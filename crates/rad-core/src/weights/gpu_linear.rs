@@ -96,7 +96,19 @@ impl GpuLinear {
         y_f32: *mut f32,
         batch: usize,
     ) -> Result<()> {
-        let n = self.n_out as i32;
+        self.matmul_prequant_rows(stream, x_q8, x_f32, y_f32, batch, self.n_out)
+    }
+
+    pub fn matmul_prequant_rows(
+        &self,
+        stream: HipStream,
+        x_q8: *const core::ffi::c_void,
+        x_f32: *const f32,
+        y_f32: *mut f32,
+        batch: usize,
+        n_rows: usize,
+    ) -> Result<()> {
+        let n = n_rows.min(self.n_out) as i32;
         let k = self.n_in as i32;
         let b = batch as i32;
         let rc = unsafe {

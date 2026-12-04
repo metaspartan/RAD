@@ -419,7 +419,7 @@ impl StandardLlm {
                         }
                     }
                     StdAttn::Gdn(gdn) => {
-                        let max_pair_b = if cfg!(target_os = "macos") { 4 } else { 8 };
+                        let max_pair_b = if cfg!(target_os = "macos") { 16 } else { 8 };
                         let mut gdn_pair_done = false;
                         if b >= 1 && b <= max_pair_b && gdn.wqkv.fmt == LinearFormat::Q4_0 && gdn.wgate.fmt == LinearFormat::Q4_0 && gdn.wqkv.bias.is_none() && gdn.wgate.bias.is_none() {
                             gdn_pair_done = unsafe { ops_ext::rad_llm_pair_q4_b14(s, gdn.wqkv.w.ptr as *const u8, gdn.wgate.w.ptr as *const u8, self.xq_buf.ptr, self.bcx_buf.ptr as *mut f32, self.gdn_z_buf.ptr as *mut f32, gdn.wqkv.n_out as i32, gdn.wgate.n_out as i32, gdn.wqkv.n_in as i32, b as i32) == 0 };
@@ -428,7 +428,7 @@ impl StandardLlm {
                             gdn.wqkv.matmul_prequant(s, self.xq_buf.ptr, attn_x_ptr, self.bcx_buf.ptr as *mut f32, b)?;
                             gdn.wgate.matmul_prequant(s, self.xq_buf.ptr, attn_x_ptr, self.gdn_z_buf.ptr as *mut f32, b)?;
                         }
-                        let max_ab_b = if cfg!(target_os = "macos") { 4 } else { 16 };
+                        let max_ab_b = 16;
                         let mut ab_done = false;
                         if b >= 2 && b <= max_ab_b && gdn.walpha.fmt == LinearFormat::F32 && gdn.wbeta.fmt == LinearFormat::F32 && gdn.walpha.bias.is_none() && gdn.wbeta.bias.is_none() {
                             ab_done = unsafe {
@@ -546,7 +546,7 @@ impl StandardLlm {
                     }
                     StdAttn::Gqa(gqa) => {
                         let q_proj_dst = if gqa.q_has_gate { self.q_full_buf.ptr as *mut f32 } else { self.q_buf.ptr as *mut f32 };
-                        let max_qkv_b = if cfg!(target_os = "macos") { 4 } else { 8 };
+                        let max_qkv_b = if cfg!(target_os = "macos") { 16 } else { 8 };
                         let mut qkv_done = false;
                         if b >= 2 && b <= max_qkv_b && gqa.wq.fmt == LinearFormat::Q4_0 && gqa.wk.fmt == LinearFormat::Q4_0 && gqa.wv.fmt == LinearFormat::Q4_0 && gqa.wq.bias.is_none() && gqa.wk.bias.is_none() && gqa.wv.bias.is_none() {
                             qkv_done = unsafe { ops_ext::rad_llm_qkv_q4_b4(s, gqa.wq.w.ptr as *const u8, gqa.wk.w.ptr as *const u8, gqa.wv.w.ptr as *const u8, self.xq_buf.ptr, q_proj_dst, self.k_buf.ptr as *mut f32, self.v_buf.ptr as *mut f32, gqa.wq.n_out as i32, gqa.wk.n_out as i32, gqa.wq.n_in as i32, b as i32) == 0 };

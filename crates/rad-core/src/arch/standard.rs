@@ -812,7 +812,7 @@ impl StandardLlm {
             mlp.w_down.matmul_prequant(s, act_q8, act_buf, out_f32, 1)?;
             return Ok(());
         }
-        let max_gu_b = if cfg!(target_os = "macos") { 4 } else { 8 };
+        let max_gu_b = if cfg!(target_os = "macos") { 16 } else { 8 };
         if b >= 2
             && b <= max_gu_b
             && !mlp.rot_down
@@ -1324,7 +1324,7 @@ impl StandardLlm {
                                 );
                             }
                         } else {
-                            let max_pair_b = if cfg!(target_os = "macos") { 4 } else { 8 };
+                            let max_pair_b = if cfg!(target_os = "macos") { 16 } else { 8 };
                             let mut gdn_pair_done = false;
                             if b >= 1 && b <= max_pair_b && gdn.wqkv.fmt == LinearFormat::Q4_0 && gdn.wgate.fmt == LinearFormat::Q4_0 && gdn.wqkv.bias.is_none() && gdn.wgate.bias.is_none() {
                                 gdn_pair_done = unsafe { ops_ext::rad_llm_pair_q4_b14(s, gdn.wqkv.w.ptr as *const u8, gdn.wgate.w.ptr as *const u8, self.xq_buf.ptr, self.bcx_buf.ptr as *mut f32, self.gdn_z_buf.ptr as *mut f32, gdn.wqkv.n_out as i32, gdn.wgate.n_out as i32, gdn.wqkv.n_in as i32, b as i32) == 0 };

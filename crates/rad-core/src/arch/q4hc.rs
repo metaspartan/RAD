@@ -353,7 +353,7 @@ impl HcState {
         out_q: bool,
     ) -> Result<bool> {
         let low_q_ptr = self.mix_buf.ptr;
-        let max_hc_b = if cfg!(target_os = "macos") { 4 } else { 16 };
+        let max_hc_b = 16;
         let mut dn_fused_done = false;
         if dn_q && up_q && b >= 1 && b <= max_hc_b && self.hc_mult <= 4 && sub.down.fmt == LinearFormat::Q4_0 && sub.up.fmt == LinearFormat::Q4_0 && sub.down.bias.is_none() && sub.up.bias.is_none() {
             let inj_g_ptr = if sub.fused_inject { self.inject_g_buf.ptr as *mut f32 } else { std::ptr::null_mut() };

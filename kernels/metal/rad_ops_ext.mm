@@ -1651,12 +1651,15 @@ int rad_llm_gdn_conv_silu(hipStream_t s, const float* qkv, const float* conv_w, 
 static void* g_gdn_wy_buf = nullptr;
 static size_t g_gdn_wy_cap = 0;
 
+extern int rad_mtl_try_gdn_chunk32(hipStream_t s, const float* qkv_conv, const float* alpha, const float* beta, const float* ssm_a, const float* ssm_dt, float* ssm_state, float* out, int n_k_heads, int n_v_heads, int head_dim, int b, float eps);
+
 int rad_llm_gdn_recur_norm_gate(hipStream_t s, const float* qkv_conv, const float* z, const float* alpha, const float* beta, const float* ssm_a, const float* ssm_dt, const float* ssm_norm, float* ssm_state, float* out, int n_k_heads, int n_v_heads, int head_dim, int b, float eps) {
     int nk = (n_k_heads < 0) ? -n_k_heads : n_k_heads;
     RadLlmGdnRecurParamsExt pr_qk{nk, n_v_heads, head_dim, b, fabsf(eps)};
     RadLlmGdnRecurParamsExt pr{n_k_heads, n_v_heads, head_dim, b, fabsf(eps)};
     RadLlmGdnRecurParamsExt p{nk, n_v_heads, head_dim, b, eps};
-    if (b >= 16 && head_dim == 128) {
+    if (rad_mtl_try_gdn_chunk32(s, qkv_conv, alpha, beta, ssm_a, ssm_dt, ssm_state, out, n_k_heads, n_v_heads, head_dim, b, eps)) {
+    } else if (b >= 16 && head_dim == 128) {
         size_t need = (size_t)b * (size_t)n_v_heads * 8u;
         void* dec_bv = grow_vae_buf(g_gdn_wy_buf, g_gdn_wy_cap, need);
         const void* bqk[1] = {qkv_conv};
@@ -1682,7 +1685,8 @@ struct RadLlmElemGateFwhtParamsExt { int n; int B; int has_signs; };
 
 int rad_llm_gdn_recur_norm_gate_fwht(hipStream_t s, const float* qkv_conv, const float* z, const float* alpha, const float* beta, const float* ssm_a, const float* ssm_dt, const float* ssm_norm, float* ssm_state, float* out, const float* signs, float* rot_out, int n_k_heads, int n_v_heads, int head_dim, int b, int rep, float eps) {
     RadLlmGdnRecurParamsExt p{n_k_heads, n_v_heads, head_dim, b, eps};
-    if (b >= 16 && head_dim == 128) {
+    if (rad_mtl_try_gdn_chunk32(s, qkv_conv, alpha, beta, ssm_a, ssm_dt, ssm_state, out, n_k_heads, n_v_heads, head_dim, b, eps)) {
+    } else if (b >= 16 && head_dim == 128) {
         size_t need = (size_t)b * (size_t)n_v_heads * 8u;
         void* dec_bv = grow_vae_buf(g_gdn_wy_buf, g_gdn_wy_cap, need);
         const void* bqk[1] = {qkv_conv};

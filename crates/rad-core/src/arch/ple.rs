@@ -288,6 +288,30 @@ impl PleTable {
                 };
                 let bits = sh.bits;
                 let gs = sh.group_size.max(1);
+                if bits == 4 && (cols & 7) == 0 && (gs & 7) == 0 {
+                    let n_grp = cols / gs;
+                    let words_per_grp = gs / 8;
+                    for g in 0..n_grp {
+                        let sc = decode_sb(sb, g, sh.s_dtype);
+                        let bi = decode_sb(bb, g, sh.s_dtype);
+                        let base_c = g * gs;
+                        let base_w = g * words_per_grp;
+                        for wj in 0..words_per_grp {
+                            let wi = (base_w + wj) * 4;
+                            let w0 = u32::from_le_bytes([wb[wi], wb[wi + 1], wb[wi + 2], wb[wi + 3]]);
+                            let dc = base_c + wj * 8;
+                            dst[dc] = ((w0 & 0x0f) as f32) * sc + bi;
+                            dst[dc + 1] = (((w0 >> 4) & 0x0f) as f32) * sc + bi;
+                            dst[dc + 2] = (((w0 >> 8) & 0x0f) as f32) * sc + bi;
+                            dst[dc + 3] = (((w0 >> 12) & 0x0f) as f32) * sc + bi;
+                            dst[dc + 4] = (((w0 >> 16) & 0x0f) as f32) * sc + bi;
+                            dst[dc + 5] = (((w0 >> 20) & 0x0f) as f32) * sc + bi;
+                            dst[dc + 6] = (((w0 >> 24) & 0x0f) as f32) * sc + bi;
+                            dst[dc + 7] = (((w0 >> 28) & 0x0f) as f32) * sc + bi;
+                        }
+                    }
+                    return;
+                }
                 let mask = ((1u32 << bits) - 1) as u32;
                 for c in 0..cols {
                     let bit_pos = c * bits;
@@ -705,21 +729,46 @@ impl PleState {
         Ok(())
     }
 
-    fn fill_row_for_ctx(&mut self, tok_idx: usize, ctx: &[i32]) {
-        let base_off = tok_idx * self.ple_embed_dim;
-        for n in 2..=self.ngram_size {
-            let mut mixed = (ctx[0] as u64).wrapping_mul(self.multipliers[0]);
+    fn fill_row_into(
+        table: &PleTable,
+        ngram_size: usize,
+        heads_per_ngram: usize,
+        head_dim: usize,
+        multipliers: &[u64],
+        head_vocab_sizes: &[u64],
+        head_offsets: &[u64],
+        dst_row: &mut [f32],
+        ctx: &[i32],
+    ) {
+        for n in 2..=ngram_size {
+            let mut mixed = (ctx[0] as u64).wrapping_mul(multipliers[0]);
             for j in 1..n {
-                mixed ^= (ctx[j] as u64).wrapping_mul(self.multipliers[j]);
+                mixed ^= (ctx[j] as u64).wrapping_mul(multipliers[j]);
             }
-            let h_base = (n - 2) * self.heads_per_ngram;
-            for g in 0..self.heads_per_ngram {
+            let h_base = (n - 2) * heads_per_ngram;
+            for g in 0..heads_per_ngram {
                 let h_i = h_base + g;
-                let row = ((mixed % self.head_vocab_sizes[h_i]) + self.head_offsets[h_i]) as usize;
-                let dst = &mut self.host_emb[base_off + h_i * self.head_dim..base_off + (h_i + 1) * self.head_dim];
-                self.table.read_row(row, dst);
+                let row = ((mixed % head_vocab_sizes[h_i]) + head_offsets[h_i]) as usize;
+                let dst = &mut dst_row[h_i * head_dim..(h_i + 1) * head_dim];
+                table.read_row(row, dst);
             }
         }
+    }
+
+    fn fill_row_for_ctx(&mut self, tok_idx: usize, ctx: &[i32]) {
+        let base_off = tok_idx * self.ple_embed_dim;
+        let dst_row = &mut self.host_emb[base_off..base_off + self.ple_embed_dim];
+        Self::fill_row_into(
+            &self.table,
+            self.ngram_size,
+            self.heads_per_ngram,
+            self.head_dim,
+            &self.multipliers,
+            &self.head_vocab_sizes,
+            &self.head_offsets,
+            dst_row,
+            ctx,
+        );
     }
 
     pub fn prepare_seq(&mut self, s: HipStream, tokens: &[i32], advance_prev: bool) -> Result<()> {
@@ -732,32 +781,98 @@ impl PleState {
             self.host_emb.resize(need, 0.0);
         }
         let n_prev = self.ngram_size - 1;
-        let mut ctx = vec![self.eos_token_id; self.ngram_size];
         let prev_snap = self.prev_tokens.clone();
-        for i in 0..b {
-            ctx[0] = tokens[i];
-            let mut cut = false;
-            for shift in 1..self.ngram_size {
-                let t = if cut {
-                    -1
-                } else if i >= shift {
-                    tokens[i - shift]
-                } else {
-                    let need_back = shift - i;
-                    if need_back <= n_prev {
-                        prev_snap[n_prev - need_back]
-                    } else {
-                        -1
-                    }
-                };
-                if t < 0 || t == self.eos_token_id {
-                    cut = true;
-                    ctx[shift] = self.eos_token_id;
-                } else {
-                    ctx[shift] = t;
+        if b >= 64 {
+            let n_thr = std::thread::available_parallelism()
+                .map(|n| n.get())
+                .unwrap_or(4)
+                .min(8)
+                .min((b + 31) / 32)
+                .max(1);
+            let rows_per_thr = (b + n_thr - 1) / n_thr;
+            let table = &self.table;
+            let ngram_size = self.ngram_size;
+            let heads_per_ngram = self.heads_per_ngram;
+            let head_dim = self.head_dim;
+            let ple_embed_dim = self.ple_embed_dim;
+            let eos_token_id = self.eos_token_id;
+            let multipliers = &self.multipliers;
+            let head_vocab_sizes = &self.head_vocab_sizes;
+            let head_offsets = &self.head_offsets;
+            let prev_ref = &prev_snap;
+            std::thread::scope(|sc| {
+                for (ti, chunk) in self.host_emb[..need].chunks_mut(rows_per_thr * ple_embed_dim).enumerate() {
+                    let row_start = ti * rows_per_thr;
+                    let row_cnt = chunk.len() / ple_embed_dim;
+                    sc.spawn(move || {
+                        let mut ctx = vec![eos_token_id; ngram_size];
+                        for li in 0..row_cnt {
+                            let i = row_start + li;
+                            ctx[0] = tokens[i];
+                            let mut cut = false;
+                            for shift in 1..ngram_size {
+                                let t = if cut {
+                                    -1
+                                } else if i >= shift {
+                                    tokens[i - shift]
+                                } else {
+                                    let need_back = shift - i;
+                                    if need_back <= n_prev {
+                                        prev_ref[n_prev - need_back]
+                                    } else {
+                                        -1
+                                    }
+                                };
+                                if t < 0 || t == eos_token_id {
+                                    cut = true;
+                                    ctx[shift] = eos_token_id;
+                                } else {
+                                    ctx[shift] = t;
+                                }
+                            }
+                            let dst_row = &mut chunk[li * ple_embed_dim..(li + 1) * ple_embed_dim];
+                            Self::fill_row_into(
+                                table,
+                                ngram_size,
+                                heads_per_ngram,
+                                head_dim,
+                                multipliers,
+                                head_vocab_sizes,
+                                head_offsets,
+                                dst_row,
+                                &ctx,
+                            );
+                        }
+                    });
                 }
+            });
+        } else {
+            let mut ctx = vec![self.eos_token_id; self.ngram_size];
+            for i in 0..b {
+                ctx[0] = tokens[i];
+                let mut cut = false;
+                for shift in 1..self.ngram_size {
+                    let t = if cut {
+                        -1
+                    } else if i >= shift {
+                        tokens[i - shift]
+                    } else {
+                        let need_back = shift - i;
+                        if need_back <= n_prev {
+                            prev_snap[n_prev - need_back]
+                        } else {
+                            -1
+                        }
+                    };
+                    if t < 0 || t == self.eos_token_id {
+                        cut = true;
+                        ctx[shift] = self.eos_token_id;
+                    } else {
+                        ctx[shift] = t;
+                    }
+                }
+                self.fill_row_for_ctx(i, &ctx);
             }
-            self.fill_row_for_ctx(i, &ctx);
         }
         if advance_prev {
             if b >= n_prev {

@@ -881,7 +881,10 @@ extern "C" int rad_gemv_bf16(hipStream_t s, const uint16_t* W, const float* x, f
     return 0;
 }
 
+extern "C" int rad_rocm_try_gemm_f32_w16(hipStream_t s, const float* W, const float* X, float* Y, int n, int k, int B);
+
 extern "C" int rad_gemv_f32(hipStream_t s, const float* W, const float* x, float* y, int n, int k) {
+    if (rad_rocm_try_gemm_f32_w16(s, W, x, y, n, k, 1)) return 0;
     gemv_f32_k<<<dim3((n + 7) / 8), dim3(256), 0, s>>>(W, x, y, n, k);
     return 0;
 }

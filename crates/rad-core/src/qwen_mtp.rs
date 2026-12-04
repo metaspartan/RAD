@@ -156,6 +156,9 @@ pub struct QwenMtpDrafter {
     pub max_batch: usize,
     pub default_depth: usize,
     pub mtp_pos: usize,
+    fr_vocab_limit: usize,
+    active_draft_vocab: usize,
+    fr_oor_count: usize,
     pre_fc_norm_emb: DevBuf,
     pre_fc_norm_hid: DevBuf,
     fc: Option<GpuLinear>,
@@ -488,6 +491,16 @@ impl QwenMtpDrafter {
         } else {
             None
         };
+        let default_fr = if target.cfg.vocab_size >= 131072 { 65536usize } else { 0usize };
+        let fr_vocab_limit = std::env::var("RAD_MTP_FR_VOCAB")
+            .ok()
+            .and_then(|s| s.parse::<usize>().ok())
+            .unwrap_or(default_fr);
+        let fr_vocab_limit = if fr_vocab_limit > 0 && fr_vocab_limit < target.cfg.vocab_size {
+            fr_vocab_limit & !31usize
+        } else {
+            0
+        };
 
         Ok(Self {
             n_embd,
@@ -507,6 +520,9 @@ impl QwenMtpDrafter {
             max_batch,
             default_depth,
             mtp_pos: 0,
+            fr_vocab_limit,
+            active_draft_vocab: fr_vocab_limit,
+            fr_oor_count: 0,
             pre_fc_norm_emb,
             pre_fc_norm_hid,
             fc,
@@ -552,10 +568,33 @@ impl QwenMtpDrafter {
 
     pub fn reset(&mut self) {
         self.mtp_pos = 0;
+        self.active_draft_vocab = self.fr_vocab_limit;
+        self.fr_oor_count = 0;
         self.suffix.reset();
     }
 
+    fn note_vocab_tokens(&mut self, toks: &[i32]) {
+        let lim = self.active_draft_vocab;
+        if lim == 0 {
+            return;
+        }
+        let non_ascii_floor = lim.max(98304);
+        for &t in toks {
+            if t >= 0 {
+                let tu = t as usize;
+                if tu >= non_ascii_floor && tu < 248000 {
+                    self.fr_oor_count += 1;
+                    if self.fr_oor_count >= 2 {
+                        self.active_draft_vocab = 0;
+                        return;
+                    }
+                }
+            }
+        }
+    }
+
     pub fn observe_tokens(&mut self, toks: &[i32]) {
+        self.note_vocab_tokens(toks);
         self.suffix.extend(toks);
     }
 
@@ -563,7 +602,8 @@ impl QwenMtpDrafter {
         if std::env::var("RAD_MTP_NO_SUFFIX").map(|v| v == "1").unwrap_or(false) {
             return None;
         }
-        self.suffix.propose(max_len)
+        let cap = if self.hc.is_some() { max_len.min(8) } else { max_len };
+        self.suffix.propose(cap)
     }
 
     fn forward_batch_dev(
@@ -696,9 +736,54 @@ impl QwenMtpDrafter {
             }
         }
         let q_dst = if self.q_has_gate { self.q_full_buf.ptr as *mut f32 } else { self.q_buf.ptr as *mut f32 };
-        self.wq.matmul_prequant(s, self.xq_buf.ptr, self.norm_buf.ptr as *const f32, q_dst, b)?;
-        self.wk.matmul_prequant(s, self.xq_buf.ptr, self.norm_buf.ptr as *const f32, self.k_buf.ptr as *mut f32, b)?;
-        self.wv.matmul_prequant(s, self.xq_buf.ptr, self.norm_buf.ptr as *const f32, self.v_buf.ptr as *mut f32, b)?;
+        let mut qkv_done = false;
+        if self.wq.bias.is_none()
+            && self.wk.bias.is_none()
+            && self.wv.bias.is_none()
+            && matches!(self.wq.fmt, LinearFormat::Q4_0)
+            && matches!(self.wk.fmt, LinearFormat::Q4_0)
+            && matches!(self.wv.fmt, LinearFormat::Q4_0)
+        {
+            if b == 1 {
+                qkv_done = unsafe {
+                    ops_ext::rad_llm_qkv_b1(
+                        s,
+                        self.wq.w.ptr as *const u8,
+                        self.wk.w.ptr as *const u8,
+                        self.wv.w.ptr as *const u8,
+                        self.xq_buf.ptr,
+                        q_dst,
+                        self.k_buf.ptr as *mut f32,
+                        self.v_buf.ptr as *mut f32,
+                        self.wq.n_out as i32,
+                        self.wk.n_out as i32,
+                        self.wq.n_in as i32,
+                    ) == 0
+                };
+            } else if b <= 4 {
+                qkv_done = unsafe {
+                    ops_ext::rad_llm_qkv_q4_b4(
+                        s,
+                        self.wq.w.ptr as *const u8,
+                        self.wk.w.ptr as *const u8,
+                        self.wv.w.ptr as *const u8,
+                        self.xq_buf.ptr,
+                        q_dst,
+                        self.k_buf.ptr as *mut f32,
+                        self.v_buf.ptr as *mut f32,
+                        self.wq.n_out as i32,
+                        self.wk.n_out as i32,
+                        self.wq.n_in as i32,
+                        b as i32,
+                    ) == 0
+                };
+            }
+        }
+        if !qkv_done {
+            self.wq.matmul_prequant(s, self.xq_buf.ptr, self.norm_buf.ptr as *const f32, q_dst, b)?;
+            self.wk.matmul_prequant(s, self.xq_buf.ptr, self.norm_buf.ptr as *const f32, self.k_buf.ptr as *mut f32, b)?;
+            self.wv.matmul_prequant(s, self.xq_buf.ptr, self.norm_buf.ptr as *const f32, self.v_buf.ptr as *mut f32, b)?;
+        }
         if self.q_has_gate {
             unsafe {
                 ops_ext::rad_llm_q_gate_split(
@@ -834,8 +919,7 @@ impl QwenMtpDrafter {
         let mlp_is_dense = matches!(self.mlp, MtpMlp::Dense { .. });
         let mut hc_ffn_q8_ready = false;
         if let Some(ref hc) = self.hc {
-            hc.post_sublayer(s, 0, false, &self.proj_out, b)?;
-            hc_ffn_q8_ready = hc.pre_sublayer(s, 0, true, &self.norm_buf, self.xq_buf.ptr, b, self.eps, 0.0, true)?;
+            hc_ffn_q8_ready = hc.post_attn_pre_ffn(s, 0, &self.proj_out, &mut self.norm_buf, self.xq_buf.ptr, b, self.eps, 0.0, true)?;
             if mlp_is_dense && !hc_ffn_q8_ready {
                 unsafe {
                     ops::rad_quantize_q8_1(s, self.norm_buf.ptr as *const f32, self.xq_buf.ptr, n_embd_i, b as i32);
@@ -864,6 +948,7 @@ impl QwenMtpDrafter {
                 }
             }
         }
+        let mut hc_post_done = false;
         match &self.mlp {
             MtpMlp::Dense { w_gate, w_up, w_down } => {
                 w_gate.matmul_prequant(s, self.xq_buf.ptr, self.norm_buf.ptr as *const f32, self.gate_buf.ptr as *mut f32, b)?;
@@ -895,38 +980,91 @@ impl QwenMtpDrafter {
                 )?;
                 if let Some(ref sh) = ffn.shared {
                     let sh_ff = sh.w_gate.n_out as i32;
-                    sh.w_gate.matmul_prequant(s, self.xq_buf.ptr, self.norm_buf.ptr as *const f32, self.gate_buf.ptr as *mut f32, b)?;
-                    sh.w_up.matmul_prequant(s, self.xq_buf.ptr, self.norm_buf.ptr as *const f32, self.up_buf.ptr as *mut f32, b)?;
                     let dn_q8 = if matches!(sh.w_down.fmt, LinearFormat::Q4_0 | LinearFormat::Q8_0) { 1 } else { 0 };
-                    unsafe {
-                        ops_ext::rad_llm_act_mul_q8(
-                            s,
-                            self.gate_buf.ptr as *const f32,
-                            self.up_buf.ptr as *const f32,
-                            self.act_buf.ptr as *mut f32,
-                            self.xq_buf.ptr,
-                            sh_ff,
-                            b as i32,
-                            0,
-                            dn_q8,
-                        );
+                    let mut sh_gu_fused = false;
+                    if dn_q8 != 0
+                        && sh.w_gate.bias.is_none()
+                        && sh.w_up.bias.is_none()
+                        && matches!(sh.w_gate.fmt, LinearFormat::Q4_0)
+                        && matches!(sh.w_up.fmt, LinearFormat::Q4_0)
+                    {
+                        if b == 1 {
+                            sh_gu_fused = unsafe {
+                                ops_ext::rad_llm_gu_act_q8_b1(
+                                    s,
+                                    sh.w_gate.w.ptr as *const u8,
+                                    sh.w_up.w.ptr as *const u8,
+                                    self.xq_buf.ptr,
+                                    self.act_buf.ptr as *mut core::ffi::c_void,
+                                    sh_ff,
+                                    sh.w_gate.n_in as i32,
+                                    0,
+                                ) == 0
+                            };
+                        } else if b <= 4 {
+                            sh_gu_fused = unsafe {
+                                ops_ext::rad_llm_gu_act_q4_b4(
+                                    s,
+                                    sh.w_gate.w.ptr as *const u8,
+                                    sh.w_up.w.ptr as *const u8,
+                                    self.xq_buf.ptr,
+                                    self.act_buf.ptr as *mut core::ffi::c_void,
+                                    sh_ff,
+                                    sh.w_gate.n_in as i32,
+                                    b as i32,
+                                    0,
+                                ) == 0
+                            };
+                        }
                     }
-                    if dn_q8 != 0 {
-                        sh.w_down.matmul_prequant(s, self.xq_buf.ptr, self.act_buf.ptr as *const f32, self.proj_out.ptr as *mut f32, b)?;
+                    if sh_gu_fused {
+                        sh.w_down.matmul_prequant(s, self.act_buf.ptr, self.act_buf.ptr as *const f32, self.proj_out.ptr as *mut f32, b)?;
                     } else {
-                        sh.w_down.matmul(s, self.act_buf.ptr as *const f32, self.xq_buf.ptr, self.proj_out.ptr as *mut f32, b)?;
+                        sh.w_gate.matmul_prequant(s, self.xq_buf.ptr, self.norm_buf.ptr as *const f32, self.gate_buf.ptr as *mut f32, b)?;
+                        sh.w_up.matmul_prequant(s, self.xq_buf.ptr, self.norm_buf.ptr as *const f32, self.up_buf.ptr as *mut f32, b)?;
+                        unsafe {
+                            ops_ext::rad_llm_act_mul_q8(
+                                s,
+                                self.gate_buf.ptr as *const f32,
+                                self.up_buf.ptr as *const f32,
+                                self.act_buf.ptr as *mut f32,
+                                self.xq_buf.ptr,
+                                sh_ff,
+                                b as i32,
+                                0,
+                                dn_q8,
+                            );
+                        }
+                        if dn_q8 != 0 {
+                            sh.w_down.matmul_prequant(s, self.xq_buf.ptr, self.act_buf.ptr as *const f32, self.proj_out.ptr as *mut f32, b)?;
+                        } else {
+                            sh.w_down.matmul(s, self.act_buf.ptr as *const f32, self.xq_buf.ptr, self.proj_out.ptr as *mut f32, b)?;
+                        }
                     }
                     if let Some(ref sg) = ffn.shared_gate {
-                        q4hc::apply_shared_expert_gate_dev(s, &self.norm_buf, sg, &mut self.proj_out, self.n_embd, b)?;
-                    }
-                    unsafe {
-                        ops_ext::rad_llm_res_add_batch(s, self.proj_out.ptr as *mut f32, moe_accum.ptr as *const f32, n_embd_i, b as i32);
+                        if let Some(ref hc) = self.hc {
+                            if hc.try_post_ffn_shared_moe(s, 0, &self.norm_buf, sg, &self.proj_out, moe_accum, b) {
+                                hc_post_done = true;
+                            }
+                        }
+                        if !hc_post_done {
+                            q4hc::apply_shared_expert_gate_dev(s, &self.norm_buf, sg, &mut self.proj_out, self.n_embd, b)?;
+                            unsafe {
+                                ops_ext::rad_llm_res_add_batch(s, self.proj_out.ptr as *mut f32, moe_accum.ptr as *const f32, n_embd_i, b as i32);
+                            }
+                        }
+                    } else {
+                        unsafe {
+                            ops_ext::rad_llm_res_add_batch(s, self.proj_out.ptr as *mut f32, moe_accum.ptr as *const f32, n_embd_i, b as i32);
+                        }
                     }
                 }
             }
         }
         if let Some(ref hc) = self.hc {
-            hc.post_sublayer(s, 0, true, &self.proj_out, b)?;
+            if !hc_post_done {
+                hc.post_sublayer(s, 0, true, &self.proj_out, b)?;
+            }
             unsafe {
                 rad_hip::hipMemcpyAsync(
                     self.h_buf.ptr,
@@ -952,6 +1090,8 @@ impl QwenMtpDrafter {
         d_hiddens: &DevBuf,
     ) -> Result<()> {
         self.reset();
+        self.note_vocab_tokens(prompt);
+        self.note_vocab_tokens(&[first_tok]);
         self.suffix.index_prompt(prompt);
         self.suffix.push(first_tok);
         let p = prompt.len();
@@ -978,6 +1118,8 @@ impl QwenMtpDrafter {
     }
 
     pub fn index_suffix_prompt(&mut self, prompt: &[i32], first_tok: i32) {
+        self.note_vocab_tokens(prompt);
+        self.note_vocab_tokens(&[first_tok]);
         self.suffix.reset();
         self.suffix.index_prompt(prompt);
         self.suffix.push(first_tok);
@@ -1061,6 +1203,7 @@ impl QwenMtpDrafter {
         let hid_dim = self.hid_dim;
         let n_embd_i = self.n_embd as i32;
         if !accepted_next_toks.is_empty() {
+            self.note_vocab_tokens(accepted_next_toks);
             self.forward_batch_dev(target, accepted_next_toks, d_accepted_hiddens, pos_start)?;
             let last_idx = accepted_next_toks.len() - 1;
             unsafe {
@@ -1081,17 +1224,20 @@ impl QwenMtpDrafter {
         let fuse_q8 = if can_fuse_q8 { 1 } else { 0 };
         let d_toks_base = self.d_toks.ptr as *mut i32;
         let d_pos_base = self.d_pos.ptr as *const i32;
+        let vlim = if self.active_draft_vocab > 0 { Some(self.active_draft_vocab) } else { None };
         for d in 0..steps {
             let h_in = if d == 0 { self.h_chain.ptr as *mut f32 } else { self.h_buf.ptr as *mut f32 };
             let prequant = if let Some(ref hc) = self.hc {
-                unsafe {
-                    rad_hip::hipMemcpyAsync(
-                        hc.streams.ptr,
-                        h_in as *const core::ffi::c_void,
-                        hid_dim * 4,
-                        rad_hip::HIP_MEMCPY_DEVICE_TO_DEVICE,
-                        s,
-                    );
+                if d == 0 {
+                    unsafe {
+                        rad_hip::hipMemcpyAsync(
+                            hc.streams.ptr,
+                            h_in as *const core::ffi::c_void,
+                            hid_dim * 4,
+                            rad_hip::HIP_MEMCPY_DEVICE_TO_DEVICE,
+                            s,
+                        );
+                    }
                 }
                 let q8_ok = hc.collapse_to_out(s, &self.norm_buf, self.xq_buf.ptr, 1, self.eps, 0.0, true)?;
                 if !q8_ok {
@@ -1128,6 +1274,7 @@ impl QwenMtpDrafter {
                 prequant,
                 d_tok_dst,
                 step_cfg,
+                vlim,
             )?;
             if d + 1 < steps {
                 let d_pos_p = unsafe { d_pos_base.add(d) };

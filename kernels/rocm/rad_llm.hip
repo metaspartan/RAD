@@ -1986,11 +1986,10 @@ int rad_llm_gdn_conv_silu(hipStream_t s, const float* qkv, const float* conv_w, 
         qkv, conv_state, conv_dim, d_conv, b);
     return 0;
 }
+extern "C" int rad_rocm_gdn_recur_chunk32(hipStream_t s, const float* qkv_conv, const float* alpha, const float* beta, const float* ssm_a, const float* ssm_dt, float* ssm_state, float* out, int n_k_heads, int n_v_heads, int head_dim, int b, float eps);
 int rad_llm_gdn_recur_norm_gate(hipStream_t s, const float* qkv_conv, const float* z, const float* alpha, const float* beta, const float* ssm_a, const float* ssm_dt, const float* ssm_norm, float* ssm_state, float* out, int n_k_heads, int n_v_heads, int head_dim, int b, float eps) {
-    rad_llm_gdn_recur_k<<<dim3((head_dim + 15) / 16, n_v_heads), dim3(128), 0, s>>>(
-        qkv_conv, alpha, beta, ssm_a, ssm_dt, ssm_state, out, n_k_heads, n_v_heads, head_dim, b, fabsf(eps));
-    rad_llm_gdn_norm_gate_k<<<dim3(n_v_heads, b), dim3(32), 0, s>>>(
-        out, z, ssm_norm, n_v_heads, head_dim, b, eps);
+    if (!rad_rocm_gdn_recur_chunk32(s, qkv_conv, alpha, beta, ssm_a, ssm_dt, ssm_state, out, n_k_heads, n_v_heads, head_dim, b, eps)) rad_llm_gdn_recur_k<<<dim3((head_dim + 15) / 16, n_v_heads), dim3(128), 0, s>>>(qkv_conv, alpha, beta, ssm_a, ssm_dt, ssm_state, out, n_k_heads, n_v_heads, head_dim, b, fabsf(eps));
+    rad_llm_gdn_norm_gate_k<<<dim3(n_v_heads, b), dim3(32), 0, s>>>(out, z, ssm_norm, n_v_heads, head_dim, b, eps);
     return 0;
 }
 

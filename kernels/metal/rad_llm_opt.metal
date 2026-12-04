@@ -743,6 +743,51 @@ kernel void mtl_gemv_f16_pair_b4(
     }
 }
 
+kernel void mtl_gemv_f16_pair_b16(
+    const device half* Wa [[buffer(0)]],
+    const device half* Wb [[buffer(1)]],
+    const device float* X [[buffer(2)]],
+    device float* Ya [[buffer(3)]],
+    device float* Yb [[buffer(4)]],
+    constant RadLlmF16PairB4Params& p [[buffer(5)]],
+    uint tgid [[threadgroup_position_in_grid]],
+    uint tid [[thread_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]],
+    uint sg [[simdgroup_index_in_threadgroup]])
+{
+    int gid = int(tgid);
+    if (gid >= p.n_a + p.n_b) return;
+    bool is_b = (gid >= p.n_a);
+    int row = is_b ? (gid - p.n_a) : gid;
+    int n_out = is_b ? p.n_b : p.n_a;
+    const device half* W = is_b ? Wb : Wa;
+    device float* Y = is_b ? Yb : Ya;
+    int k4 = p.k >> 2;
+    int b_cnt = p.B;
+    const device half4* w4 = reinterpret_cast<const device half4*>(W + ulong(row) * ulong(p.k));
+    threadgroup float sm[8][4];
+    for (int m0 = 0; m0 < b_cnt; m0 += 8) {
+        int nb = min(8, b_cnt - m0);
+        float a[8] = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
+        for (int j = int(tid); j < k4; j += 128) {
+            float4 wf = float4(w4[j]);
+            for (int m = 0; m < nb; ++m) {
+                const device float4* xm = reinterpret_cast<const device float4*>(X + ulong(m0 + m) * ulong(p.k));
+                a[m] += dot(wf, xm[j]);
+            }
+        }
+        for (int m = 0; m < nb; ++m) {
+            float sv = simd_sum(a[m]);
+            if (lane == 0u) sm[m][sg] = sv;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (int(tid) < nb) {
+            Y[ulong(m0 + int(tid)) * ulong(n_out) + ulong(row)] = (sm[tid][0] + sm[tid][1]) + (sm[tid][2] + sm[tid][3]);
+        }
+        if (m0 + 8 < b_cnt) threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+}
+
 kernel void mtl_rad_llm_gdn_norm_gate(
     device float* out [[buffer(0)]],
     const device float* z [[buffer(1)]],
