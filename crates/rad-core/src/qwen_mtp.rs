@@ -27,8 +27,15 @@ enum MtpMlp {
 pub struct SuffixIndex {
     tokens: Vec<i32>,
     prompt_len: usize,
+    map6: HashMap<[i32; 6], usize>,
     map4: HashMap<[i32; 4], usize>,
     map3: HashMap<[i32; 3], usize>,
+}
+
+impl Default for SuffixIndex {
+    fn default() -> Self {
+        Self::new()
+    }
 }
 
 impl SuffixIndex {
@@ -36,6 +43,7 @@ impl SuffixIndex {
         Self {
             tokens: Vec::new(),
             prompt_len: 0,
+            map6: HashMap::new(),
             map4: HashMap::new(),
             map3: HashMap::new(),
         }
@@ -44,6 +52,7 @@ impl SuffixIndex {
     pub fn reset(&mut self) {
         self.tokens.clear();
         self.prompt_len = 0;
+        self.map6.clear();
         self.map4.clear();
         self.map3.clear();
     }
@@ -52,6 +61,10 @@ impl SuffixIndex {
         self.reset();
         self.tokens.extend_from_slice(prompt);
         self.prompt_len = prompt.len();
+        for i in 5..prompt.len() {
+            let k6 = [prompt[i - 5], prompt[i - 4], prompt[i - 3], prompt[i - 2], prompt[i - 1], prompt[i]];
+            self.map6.entry(k6).or_insert(i + 1);
+        }
         for i in 3..prompt.len() {
             let k4 = [prompt[i - 3], prompt[i - 2], prompt[i - 1], prompt[i]];
             self.map4.entry(k4).or_insert(i + 1);
@@ -67,6 +80,10 @@ impl SuffixIndex {
         let n = self.tokens.len();
         if n >= self.prompt_len + 12 {
             let i = n - 8;
+            if i >= 5 {
+                let k6 = [self.tokens[i - 5], self.tokens[i - 4], self.tokens[i - 3], self.tokens[i - 2], self.tokens[i - 1], self.tokens[i]];
+                self.map6.entry(k6).or_insert(i + 1);
+            }
             let k4 = [self.tokens[i - 3], self.tokens[i - 2], self.tokens[i - 1], self.tokens[i]];
             self.map4.entry(k4).or_insert(i + 1);
         }
@@ -82,6 +99,16 @@ impl SuffixIndex {
         let n = self.tokens.len();
         if n < 6 || max_len == 0 {
             return None;
+        }
+        if n >= 6 {
+            let k6 = [self.tokens[n - 6], self.tokens[n - 5], self.tokens[n - 4], self.tokens[n - 3], self.tokens[n - 2], self.tokens[n - 1]];
+            if let Some(&pos) = self.map6.get(&k6) {
+                let end_limit = if pos < self.prompt_len { self.prompt_len } else { n };
+                if pos < end_limit && end_limit - pos >= 2 {
+                    let avail = (end_limit - pos).min(max_len);
+                    return Some(self.tokens[pos..pos + avail].to_vec());
+                }
+            }
         }
         if n >= 4 {
             let k4 = [self.tokens[n - 4], self.tokens[n - 3], self.tokens[n - 2], self.tokens[n - 1]];

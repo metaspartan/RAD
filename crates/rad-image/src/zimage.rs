@@ -259,7 +259,10 @@ impl ZImageDiT {
         xq: *mut core::ffi::c_void,
     ) -> Result<()> {
         let has_mod = blk.adaln_mod.is_some();
-        let can_fuse_q8 = !cfg!(target_os = "macos") && dim <= 8192 && (dim & 31) == 0;
+        let can_fuse_q8 = dim <= 8192
+            && (dim & 31) == 0
+            && matches!(blk.to_q.fmt, LinearFormat::Q4_0 | LinearFormat::Q8_0)
+            && matches!(blk.w13.fmt, LinearFormat::Q4_0 | LinearFormat::Q8_0);
         if let Some(ref mlin) = blk.adaln_mod {
             mlin.matmul(s, temb_ptr, xq, mod_ptr, 1)?;
             unsafe {

@@ -231,6 +231,7 @@ static Xf16Slot* find_xf16_slot_entry(const void* xq) {
 }
 extern "C" void rad_mtl_set_flux_i8(int v) { g_flux_i8_mode = v; }
 extern "C" int rad_mtl_get_flux_i8(void) { return g_flux_i8_mode; }
+extern "C" void rad_mtl_set_flux_f16_tag(const void* ptr) { g_flux_f16_tag = ptr; }
 extern "C" int rad_mtl_consume_flux_f16_tag(const void* ptr) {
     if (g_flux_f16_tag != nullptr && g_flux_f16_tag == ptr) { g_flux_f16_tag = nullptr; return 1; }
     return 0;
@@ -270,7 +271,7 @@ extern "C" void* rad_mtl_alloc_xf16_slot(const void* xq, size_t need) { return a
 extern "C" void* rad_mtl_find_xf16_slot(const void* xq) { return find_xf16_slot(xq); }
 extern "C" int rad_mtl_is_tp_q4(const void* w) { return g_tp_q4.count(w) > 0 ? 1 : 0; }
 extern "C" int rad_mtl_has_tp_q4(void) {
-    return g_tp_q4.empty() ? 0 : 1;
+    return (!g_tp_q4.empty() || !g_q8_to_tp_cache.empty()) ? 1 : 0;
 }
 extern "C" void rad_mtl_invalidate_xf16(const void* xq) {
     for (int i = 0; i < 16; ++i) {

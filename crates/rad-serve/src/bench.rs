@@ -1,6 +1,6 @@
 use std::path::Path;
 use std::time::Instant;
-use rad_core::{ArchKind, InklingEngine, QwenMtpDrafter, StandardLlm, UBTreeDrafter};
+use rad_core::{ArchKind, InklingEngine, QwenMtpDrafter, StandardLlm, SuffixIndex, UBTreeDrafter};
 use serde_json::json;
 use crate::prompt::format_prompt;
 use crate::scheduler::{ngram_bucket_len, ngram_lookup_draft, prefill_with_drafter};
@@ -48,9 +48,11 @@ fn run_bench_standard(opts: &CliOpts, tok_path: &str, arch: ArchKind) -> anyhow:
     };
     let load_s = t0.elapsed().as_secs_f64();
     let spec_mode = if ubt.is_some() {
-        "ubtree"
+        "ubtree+suffix"
     } else if mtp.is_some() {
-        "mtp"
+        "mtp+suffix"
+    } else if opts.use_spec && engine.supports_suffix_spec() && std::env::var("RAD_SUFFIX_SPEC").map(|v| v != "0").unwrap_or(true) {
+        "suffix"
     } else {
         "none"
     };
@@ -198,11 +200,14 @@ fn run_bench_standard(opts: &CliOpts, tok_path: &str, arch: ArchKind) -> anyhow:
             ));
         }
         long_code_ctx.push_str("```\nNow write a complete Python implementation of quicksort and mergesort with a benchmark comparing them on random arrays.");
-        let prompts: [(&str, &str); 4] = [
+        let ub_rewrite_src = "pub struct CachePool {\n    pub cap: usize,\n    pub used: usize,\n    pub hits: u64,\n    pub misses: u64,\n}\nimpl CachePool {\n    pub fn new(cap: usize) -> Self {\n        Self { cap, used: 0, hits: 0, misses: 0 }\n    }\n    pub fn remaining(&self) -> usize {\n        self.cap.saturating_sub(self.used)\n    }\n    pub fn alloc(&mut self, n: usize) -> bool {\n        if self.remaining() < n { return false; }\n        self.used += n;\n        self.hits += 1;\n        true\n    }\n    pub fn free(&mut self, n: usize) {\n        self.used = self.used.saturating_sub(n);\n    }\n}\n";
+        let ub_rewrite_prompt = format!("Rewrite this exact Rust code with only the struct renamed to KvCachePool (keep every method identical):\n```rust\n{ub_rewrite_src}```");
+        let prompts: [(&str, &str); 5] = [
             ("Code", "Show me a Python implementation of quicksort and mergesort with a benchmark comparing them on random arrays."),
             ("Code (2K ctx)", &long_code_ctx),
             ("Math", "Derive the closed-form formula for the sum of squares 1^2 + 2^2 + ... + n^2 step by step and verify for n=5."),
             ("Prose", "Explain how modern GPU memory hierarchies work, from registers to L1/L2 caches and HBM, and why memory bandwidth limits LLM decoding."),
+            ("Code Rewrite (Suffix+UBTree)", &ub_rewrite_prompt),
         ];
         for (label, text) in prompts {
             let p = format_prompt_for_arch(
@@ -215,6 +220,7 @@ fn run_bench_standard(opts: &CliOpts, tok_path: &str, arch: ArchKind) -> anyhow:
             dr.reset();
             let (mut ct, feats0) = engine.prefill_with_capture(&ids, &dr.target_layer_ids)?;
             dr.inject_context(&feats0, 0, ids.len())?;
+            dr.index_prompt(&ids, ct);
             let mut gen = 0usize;
             let mut rounds = 0usize;
             let mut d_ms = 0.0f64;
@@ -224,13 +230,18 @@ fn run_bench_standard(opts: &CliOpts, tok_path: &str, arch: ArchKind) -> anyhow:
             while gen < 160 {
                 if engine.is_eos(ct) { break; }
                 let td0 = Instant::now();
-                let prop = dr.draft_tree(ct, &mut engine, n_nodes)?;
+                let prop = if let Some(sp) = dr.propose_suffix(ct, n_nodes.max(17) - 1) {
+                    sp
+                } else {
+                    dr.draft_tree(ct, &mut engine, n_nodes)?
+                };
                 d_ms += td0.elapsed().as_secs_f64() * 1000.0;
                 let pos0 = engine.pos;
                 let tv0 = Instant::now();
                 let preds = engine.verify_ubtree(&prop.tokens, &prop.parents, &prop.depths, &prop.anc, &dr.target_layer_ids)?;
                 v_ms += tv0.elapsed().as_secs_f64() * 1000.0;
-                let mut path: Vec<i32> = Vec::with_capacity(dr.block_size);
+                let mut path: Vec<i32> = Vec::with_capacity(dr.block_size.max(prop.tokens.len()));
+                let mut obs: Vec<i32> = Vec::with_capacity(dr.block_size.max(prop.tokens.len()));
                 let mut cur = 0usize;
                 path.push(0);
                 let last_pred;
@@ -242,6 +253,7 @@ fn run_bench_standard(opts: &CliOpts, tok_path: &str, arch: ArchKind) -> anyhow:
                     }
                     if let Some(ch) = (1..prop.tokens.len()).find(|&c| prop.parents[c] == cur as i32 && prop.tokens[c] == pred) {
                         path.push(ch as i32);
+                        obs.push(prop.tokens[ch]);
                         cur = ch;
                     } else {
                         last_pred = pred;
@@ -251,6 +263,8 @@ fn run_bench_standard(opts: &CliOpts, tok_path: &str, arch: ArchKind) -> anyhow:
                 let tci0 = Instant::now();
                 engine.commit_ubtree_async(&path)?;
                 dr.inject_accepted_path_dev(&engine, &path, pos0)?;
+                obs.push(last_pred);
+                dr.observe_tokens(&obs);
                 engine.sync_stream();
                 ci_ms += tci0.elapsed().as_secs_f64() * 1000.0;
                 ct = last_pred;
@@ -410,6 +424,133 @@ fn run_bench_standard(opts: &CliOpts, tok_path: &str, arch: ArchKind) -> anyhow:
             println!(
                 "| Single-User {label} (MTP K={depth}) | {:.1} tok/s ({:.2}x) | emit={:.2}, draft={:.2}ms, verify={:.2}ms, sync={:.2}ms |",
                 tps, speedup, avg_e, d_ms / rounds.max(1) as f64, v_ms / rounds.max(1) as f64, s_ms / rounds.max(1) as f64
+            );
+        }
+    }
+
+    if ubt.is_none() && mtp.is_none() && spec_mode == "suffix" {
+        let rewrite_src = "pub struct CachePool {\n    pub cap: usize,\n    pub used: usize,\n    pub hits: u64,\n    pub misses: u64,\n}\nimpl CachePool {\n    pub fn new(cap: usize) -> Self {\n        Self { cap, used: 0, hits: 0, misses: 0 }\n    }\n    pub fn remaining(&self) -> usize {\n        self.cap.saturating_sub(self.used)\n    }\n    pub fn alloc(&mut self, n: usize) -> bool {\n        if self.remaining() < n { return false; }\n        self.used += n;\n        self.hits += 1;\n        true\n    }\n    pub fn free(&mut self, n: usize) {\n        self.used = self.used.saturating_sub(n);\n    }\n}\n";
+        let rewrite_prompt = format!("Rewrite this exact Rust code with only the struct renamed to KvCachePool (keep every method identical):\n```rust\n{rewrite_src}```");
+        let parity_p = format_prompt_for_arch(
+            arch,
+            &[ChatMessage { role: "user".into(), content: json!(rewrite_prompt), tool_calls: None, tool_call_id: None, name: None, reasoning_content: None }],
+            opts.thinking,
+        );
+        let pids: Vec<i32> = tokenizer.encode(parity_p, false).map_err(|e| anyhow::anyhow!("{e}"))?.get_ids().iter().map(|&x| x as i32).collect();
+        let parity_n = 64usize;
+        engine.reset();
+        let mut ar_toks = Vec::with_capacity(parity_n);
+        let mut ct = engine.prefill(&pids)?;
+        for _ in 0..parity_n {
+            ar_toks.push(ct);
+            if engine.is_eos(ct) { break; }
+            ct = engine.step(ct)?;
+        }
+
+        engine.reset();
+        let mut sf_toks = Vec::with_capacity(parity_n);
+        let mut ct = engine.prefill(&pids)?;
+        let mut si = SuffixIndex::new();
+        si.index_prompt(&pids);
+        si.push(ct);
+        while sf_toks.len() < ar_toks.len() {
+            if let Some(drafts) = si.propose(15) {
+                let mut chain = Vec::with_capacity(1 + drafts.len());
+                chain.push(ct);
+                chain.extend_from_slice(&drafts);
+                let preds = engine.verify_mtp_chain(&chain, None)?;
+                let mut n_acc = 1usize;
+                for j in 0..drafts.len() {
+                    if preds[j] == drafts[j] { n_acc += 1; } else { break; }
+                }
+                for j in 0..n_acc {
+                    if sf_toks.len() < ar_toks.len() {
+                        sf_toks.push(chain[j]);
+                    }
+                }
+                let last_pred = preds[n_acc - 1];
+                let path: Vec<i32> = (0..n_acc as i32).collect();
+                engine.commit_ubtree_async(&path)?;
+                engine.sync_stream();
+                for j in 0..(n_acc - 1) { si.push(drafts[j]); }
+                si.push(last_pred);
+                ct = last_pred;
+                if engine.is_eos(ct) { break; }
+            } else {
+                sf_toks.push(ct);
+                if sf_toks.len() >= ar_toks.len() || engine.is_eos(ct) { break; }
+                ct = engine.step(ct)?;
+                si.push(ct);
+            }
+        }
+        let mut exact_match = 0usize;
+        for (a, b) in ar_toks.iter().zip(sf_toks.iter()) {
+            if a == b { exact_match += 1; } else { break; }
+        }
+        println!(
+            "| Greedy Parity (AR vs SuffixSpec) | {}/{} exact | zero-weight suffix |",
+            exact_match,
+            ar_toks.len()
+        );
+
+        let sf_cases: [(&str, &str); 2] = [
+            ("Code Rewrite", &rewrite_prompt),
+            ("Code", "Show me a Python implementation of quicksort and mergesort with a benchmark comparing them on random arrays."),
+        ];
+        for (label, text) in sf_cases {
+            let p = format_prompt_for_arch(
+                arch,
+                &[ChatMessage { role: "user".into(), content: json!(text), tool_calls: None, tool_call_id: None, name: None, reasoning_content: None }],
+                opts.thinking,
+            );
+            let ids: Vec<i32> = tokenizer.encode(p, false).map_err(|e| anyhow::anyhow!("{e}"))?.get_ids().iter().map(|&x| x as i32).collect();
+            engine.reset();
+            let mut ct = engine.prefill(&ids)?;
+            let mut si = SuffixIndex::new();
+            si.index_prompt(&ids);
+            si.push(ct);
+            let mut gen = 0usize;
+            let mut rounds = 0usize;
+            let mut hits = 0usize;
+            let t1 = Instant::now();
+            while gen < 160 {
+                if engine.is_eos(ct) { break; }
+                if let Some(drafts) = si.propose(15) {
+                    let mut chain = Vec::with_capacity(1 + drafts.len());
+                    chain.push(ct);
+                    chain.extend_from_slice(&drafts);
+                    let preds = engine.verify_mtp_chain(&chain, None)?;
+                    let mut n_acc = 1usize;
+                    for j in 0..drafts.len() {
+                        if preds[j] == drafts[j] && !engine.is_eos(preds[j]) {
+                            n_acc += 1;
+                        } else {
+                            break;
+                        }
+                    }
+                    let last_pred = preds[n_acc - 1];
+                    let path: Vec<i32> = (0..n_acc as i32).collect();
+                    engine.commit_ubtree_async(&path)?;
+                    engine.sync_stream();
+                    for j in 0..(n_acc - 1) { si.push(drafts[j]); }
+                    si.push(last_pred);
+                    ct = last_pred;
+                    gen += n_acc;
+                    rounds += 1;
+                    hits += 1;
+                } else {
+                    ct = engine.step(ct)?;
+                    si.push(ct);
+                    gen += 1;
+                    rounds += 1;
+                }
+            }
+            let tps = gen as f64 / t1.elapsed().as_secs_f64();
+            let avg_e = gen as f64 / rounds.max(1) as f64;
+            let speedup = tps / tg128_tps.max(1e-6);
+            println!(
+                "| Single-User {label} (SuffixSpec) | {:.1} tok/s ({:.2}x) | emit={:.2}, suffix_hits={hits}/{rounds} |",
+                tps, speedup, avg_e
             );
         }
     }

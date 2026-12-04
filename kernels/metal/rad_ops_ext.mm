@@ -27,6 +27,7 @@ struct RadVaeChwHwcF16Params { int c; int hw; int hw_pad; };
 struct RadVaePixAmaxParams { int cin; int hin; int win; };
 struct RadVaeGemmChwParams { int cout; int k_pad; int spix; int hout; int wout; int y0; int has_bias; };
 struct VaeWI8Entry { void* wi8; void* sw; };
+extern "C" void rad_mtl_set_flux_f16_tag(const void* ptr);
 extern "C" int rad_mtl_consume_flux_f16_tag(const void* ptr);
 
 static std::unordered_map<const void*, void*> g_vae_wf16_cache;
@@ -246,7 +247,11 @@ int rad_mtl_q8_tp_i8_prefill(hipStream_t s, const void* wtp, void* xi8, void* sx
         }
     }
     const void* ibufs[5] = {wi8, xi8, y, sw, sx};
-    if ((n & 127) == 0 && (k & 127) == 0 && b >= 2048) {
+    if (rad_mtl_get_flux_i8() != 0 && n >= 16384 && b >= 256 && (n & 127) == 0 && (k & 127) == 0) {
+        rad_mtl_set_flux_f16_tag(y);
+        if (b >= 2048) rad_mtl_dispatch(s, "mtl_nax_gemm_i8_128x128_8sg_dyn_f16", 16, cdiv((int)(cdiv(n, 128) * cdiv(b, 128)), 16), 1, 256, 1, 1, ibufs, 5, &p, sizeof(p));
+        else rad_mtl_dispatch(s, "mtl_nax_gemm_i8_64x128_4sg_dyn_f16", cdiv(n, 128), cdiv(b, 64), 1, 128, 1, 1, ibufs, 5, &p, sizeof(p));
+    } else if ((n & 127) == 0 && (k & 127) == 0 && b >= 2048) {
         rad_mtl_dispatch(s, "mtl_nax_gemm_i8_128x128_8sg_dyn", 16, cdiv((int)(cdiv(n, 128) * cdiv(b, 128)), 16), 1, 256, 1, 1, ibufs, 5, &p, sizeof(p));
     } else if ((n & 127) == 0 && b >= 256) {
         uint32_t gx = cdiv(n, 128);
@@ -416,7 +421,7 @@ static void* get_or_pack_q2_soa(hipStream_t s, const uint8_t* w, int n, int k) {
 
 static int dispatch_lowbit_f16(hipStream_t s, const char* deq_k, const uint8_t* w, const float* x, float* y, int n, int k, int b) {
     size_t wh_need = (size_t)n * (size_t)k * 2u;
-    size_t xh_need = (size_t)b * (size_t)k * 2u;
+    size_t xh_need = (size_t)(b + 64) * (size_t)k * 2u;
     if (wh_need > g_lowbit_wh_cap) {
         if (g_lowbit_wh) {
             hipStreamSynchronize(s);
@@ -443,7 +448,9 @@ static int dispatch_lowbit_f16(hipStream_t s, const char* deq_k, const uint8_t* 
     Q8GemmParams gp{n, k, b, 1.0f};
     if (rad_mtl_has_nax()) {
         rad_mtl_dispatch(s, "mtl_nax_f32_to_f16", (uint32_t)((nx + 1023u) / 1024u), 1, 1, 256, 1, 1, xbufs, 2, &cpx, sizeof(cpx));
-        if (b >= 128) {
+        if (b <= 16) {
+            rad_mtl_dispatch(s, "mtl_nax_gemm_f16_b16", cdiv(n, 32), 1, 1, 64, 1, 1, mbufs, 3, &gp, sizeof(gp));
+        } else if (b >= 128) {
             uint32_t tot_tiles = cdiv(n, 64) * cdiv(b, 128);
             rad_mtl_dispatch(s, "mtl_nax_gemm_f16_pf128x64", 16, cdiv((int)tot_tiles, 16), 1, 128, 1, 1, mbufs, 3, &gp, sizeof(gp));
         } else {
@@ -458,7 +465,7 @@ static int dispatch_lowbit_f16(hipStream_t s, const char* deq_k, const uint8_t* 
 }
 
 int rad_llm_gemm_q1_0(hipStream_t s, const uint8_t* w, const float* x, float* y, int n, int k, int b) {
-    if (b >= 16 && (k & 127) == 0 && (n & 63) == 0 && (size_t)n * (size_t)k <= 160000000ULL) {
+    if (b >= (rad_mtl_has_nax() ? 4 : 16) && (k & 127) == 0 && (n & 63) == 0 && (size_t)n * (size_t)k <= 160000000ULL) {
         return dispatch_lowbit_f16(s, "mtl_rad_llm_q1_0_dequant_f16", w, x, y, n, k, b);
     }
     const void* bufs[3] = {w, x, y};
@@ -525,9 +532,9 @@ int rad_llm_gemm_q2_0(hipStream_t s, const uint8_t* w, const float* x, float* y,
                 if (rad_mtl_has_nax() && b >= 17) {
                     Q8GemmParams gp{n, k, b, 1.0f};
                     rad_mtl_dispatch(s, "mtl_nax_gemm_q2_t4_f16_b32", cdiv(n, 64), cdiv(b, 32), 1, 128, 1, 1, mbufs, 3, &gp, sizeof(gp));
-                } else if (rad_mtl_has_nax() && b >= 9) {
+                } else if (rad_mtl_has_nax() && b >= 5) {
                     Q8GemmParams gp{n, k, b, 1.0f};
-                    rad_mtl_dispatch(s, "mtl_nax_gemm_q2_t4_f16_b16", cdiv(n, 64), cdiv(b, 16), 1, 128, 1, 1, mbufs, 3, &gp, sizeof(gp));
+                    rad_mtl_dispatch(s, "mtl_nax_gemm_q2_t4_f16_b16", cdiv(n, 32), cdiv(b, 16), 1, 128, 1, 1, mbufs, 3, &gp, sizeof(gp));
                 } else if (b <= 4) {
                     RadLlmLowBitParams p{n, k, b};
                     rad_mtl_dispatch(s, "mtl_gemm_q2_t4_b4_f16", cdiv(n, 8), 1, 1, 128, 1, 1, mbufs, 3, &p, sizeof(p));
@@ -602,7 +609,7 @@ int rad_llm_gemm_q2_0(hipStream_t s, const uint8_t* w, const float* x, float* y,
                 g_xi8_cache_gen = rad_mtl_get_gen();
                 return 0;
             }
-            if (b >= (rad_mtl_has_nax() ? 16 : 6)) {
+            if (b >= (rad_mtl_has_nax() ? 2 : 6)) {
                 size_t xh_need = (size_t)b * (size_t)k * 2u;
                 if (xh_need > g_lowbit_xh_cap) {
                     if (g_lowbit_xh) {
@@ -623,7 +630,9 @@ int rad_llm_gemm_q2_0(hipStream_t s, const uint8_t* w, const float* x, float* y,
                         rad_mtl_dispatch(s, "mtl_nax_f32_to_f16", (uint32_t)((nx + 1023u) / 1024u), 1, 1, 256, 1, 1, xbufs, 2, &cpx, sizeof(cpx));
                     }
                     Q8GemmParams gp{n, k, b, 1.0f};
-                    if (b >= 128) {
+                    if (b <= 16) {
+                        rad_mtl_dispatch(s, "mtl_nax_gemm_q2_soa_b16", cdiv(n, 64), 1, 1, 128, 1, 1, mbufs, 3, &gp, sizeof(gp));
+                    } else if (b >= 128) {
                         uint32_t tot_tiles = cdiv(n, 64) * cdiv(b, 128);
                         rad_mtl_dispatch(s, "mtl_nax_gemm_q2_soa_pf128x64", 16, cdiv((int)tot_tiles, 16), 1, 128, 1, 1, mbufs, 3, &gp, sizeof(gp));
                     } else {
@@ -850,7 +859,13 @@ int rad_llm_head_gate_mul(hipStream_t s, float* attn_out, const float* gate_logi
     return 0;
 }
 
+extern "C" int rad_nax_rmsnorm_to_i8_try(hipStream_t s, const float* x, const float* w, void* q8_out, int n, int b, float eps, float offset);
+extern "C" int rad_quantize_q8_1(hipStream_t s, const float* x, void* y, int k, int b);
+
 int rad_llm_post_res_rmsnorm_q8(hipStream_t s, float* cur, const float* delta, const float* post_w, const float* norm_w, float* norm_out, void* q8_out, int n, int b, float eps, float weight_offset, int write_q8) {
+    if (write_q8 != 0 && delta == nullptr && q8_out != nullptr && rad_nax_rmsnorm_to_i8_try(s, cur, norm_w, q8_out, n, b, eps, weight_offset)) {
+        return 0;
+    }
     int do_q8 = (write_q8 != 0 && b == 1 && q8_out != nullptr && (n & 31) == 0) ? 1 : 0;
     if (do_q8 != 0) {
         rad_mtl_invalidate_xf16(q8_out);
@@ -858,6 +873,9 @@ int rad_llm_post_res_rmsnorm_q8(hipStream_t s, float* cur, const float* delta, c
     const void* bufs[6] = {cur, delta ? delta : cur, post_w ? post_w : norm_w, norm_w, norm_out, q8_out ? q8_out : (void*)norm_out};
     RadLlmPostResRmsParamsExt p{n, b, eps, weight_offset, delta != nullptr ? 1 : 0, post_w != nullptr ? 1 : 0, do_q8};
     rad_mtl_dispatch(s, "mtl_rad_llm_post_res_rmsnorm_q8", (uint32_t)b, 1, 1, 256, 1, 1, bufs, 6, &p, sizeof(p));
+    if (write_q8 != 0 && do_q8 == 0 && q8_out != nullptr && (n & 31) == 0) {
+        rad_quantize_q8_1(s, norm_out, q8_out, n, b);
+    }
     return 0;
 }
 
@@ -1245,35 +1263,13 @@ int rad_flux_bidir_attn(hipStream_t s, const float* q, const float* k, const flo
     return 0;
 }
 
+extern "C" int rad_nax_flux_cross_attn_sage2_dispatch(hipStream_t s, const float* q, const float* k, const float* v, float* out, int q_len, int kv_len, int n_head, int dh, int is_causal);
+
 int rad_flux_cross_attn(hipStream_t s, const float* q, const float* k, const float* v, float* out, int q_len, int kv_len, int n_head, int dh, int is_causal) {
+    static int use_i8_flux = (getenv("RAD_FLUX_FP16") == nullptr) ? 1 : 0;
+    rad_mtl_set_flux_i8(use_i8_flux);
     g_flux_sage2_qk_tag = nullptr;
-    if (dh == 128 && q_len >= 64 && kv_len >= 64) {
-        int q_pad = (q_len + 31) & ~31;
-        int kv_pad = (kv_len + 31) & ~31;
-        size_t q_bytes = (((size_t)n_head * (size_t)q_pad * 128u * 2u) + 255u) & ~255u;
-        size_t kv_bytes = (((size_t)n_head * (size_t)kv_pad * 128u * 2u) + 255u) & ~255u;
-        uint8_t* base = reinterpret_cast<uint8_t*>(grow_vae_buf(g_flux_qkv_h16, g_flux_qkv_h16_cap, q_bytes + kv_bytes * 2u));
-        void* qh = base;
-        void* kh = base + q_bytes;
-        void* vh = base + q_bytes + kv_bytes;
-        RadFluxQkvH16Params qp{q_len, q_pad, n_head, 128};
-        RadFluxQkvH16Params kvp{kv_len, kv_pad, n_head, 128};
-        const void* bq[2] = {q, qh};
-        const void* bk[2] = {k, kh};
-        const void* bv[2] = {v, vh};
-        rad_mtl_dispatch(s, "mtl_rad_flux_mat_to_h16", 2, cdiv(q_pad, 16), (uint32_t)n_head, 16, 16, 1, bq, 2, &qp, sizeof(qp));
-        rad_mtl_dispatch(s, "mtl_rad_flux_mat_to_h16", 2, cdiv(kv_pad, 16), (uint32_t)n_head, 16, 16, 1, bk, 2, &kvp, sizeof(kvp));
-        rad_mtl_dispatch(s, "mtl_rad_flux_mat_to_h16", 2, cdiv(kv_pad, 16), (uint32_t)n_head, 16, 16, 1, bv, 2, &kvp, sizeof(kvp));
-        struct RadFluxAttnH16Params { int q_len; int kv_len; int q_pad; int kv_pad; int n_head; int dh; int is_causal; };
-        RadFluxAttnH16Params ap{q_len, kv_len, q_pad, kv_pad, n_head, 128, is_causal};
-        const void* abufs[4] = {qh, kh, vh, out};
-        rad_mtl_dispatch(s, "mtl_rad_flux_bidir_attn_h16_32x32", (uint32_t)n_head, cdiv(q_len, 64), 1, 256, 1, 1, abufs, 4, &ap, sizeof(ap));
-        return 0;
-    }
-    const void* bufs[4] = {q, k, v, out};
-    RadFluxAttnParams p{q_len, kv_len, n_head, dh, is_causal};
-    rad_mtl_dispatch(s, "mtl_rad_flux_bidir_attn", (uint32_t)n_head, cdiv(q_len, 16), 1, 128, 1, 1, bufs, 4, &p, sizeof(p));
-    return 0;
+    return rad_nax_flux_cross_attn_sage2_dispatch(s, q, k, v, out, q_len, kv_len, n_head, dh, is_causal);
 }
 
 int rad_flux_vec_op(hipStream_t s, const float* a, const float* b, float* y, int n, int op) {

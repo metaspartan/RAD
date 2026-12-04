@@ -145,7 +145,7 @@ impl H3Vae3D {
             self.d_proj = dev_alloc(seq * d * 4)?;
             self.d_ff = dev_alloc(seq * ff_max * 4)?;
             self.d_ff_act = dev_alloc(seq * ff_inner * 4)?;
-            self.d_xq = dev_alloc(seq * (max_q8 / 32).max(1) * 36)?;
+            self.d_xq = dev_alloc(seq * (max_q8 / 32).max(1) * 40)?;
             self.d_cos = dev_alloc(seq * (self.cfg.decoder_attention_head_dim / 2) * 4)?;
             self.d_sin = dev_alloc(seq * (self.cfg.decoder_attention_head_dim / 2) * 4)?;
             self.scratch_seq = seq;

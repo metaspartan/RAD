@@ -5,6 +5,7 @@ use std::path::Path;
 use crate::arch::ops_ext;
 use crate::arch::standard::StandardLlm;
 use crate::ops;
+use crate::qwen_mtp::SuffixIndex;
 use crate::weights::{dev_alloc, dev_copy_from, dev_copy_to_host, GpuLinear, LinearFormat, WeightSource};
 
 pub struct UBTreeProposal {
@@ -89,6 +90,7 @@ pub struct UBTreeDrafter {
     fac_mid2: DevBuf,
     pred_f_dev: DevBuf,
     succ_f_dev: DevBuf,
+    suffix: SuffixIndex,
     stream: HipStream,
 }
 
@@ -262,12 +264,36 @@ impl UBTreeDrafter {
             fac_mid2: dev_alloc(max_uniq * fac_hidden * 4)?,
             pred_f_dev: dev_alloc(max_uniq * rank * 4)?,
             succ_f_dev: dev_alloc(max_uniq * rank * 4)?,
+            suffix: SuffixIndex::new(),
             stream,
         })
     }
 
     pub fn reset(&mut self) {
         self.ctx_len = 0;
+        self.suffix.reset();
+    }
+
+    pub fn index_prompt(&mut self, prompt: &[i32], first_tok: i32) {
+        self.suffix.index_prompt(prompt);
+        self.suffix.push(first_tok);
+    }
+
+    pub fn observe_tokens(&mut self, toks: &[i32]) {
+        self.suffix.extend(toks);
+    }
+
+    pub fn propose_suffix(&self, anchor_tok: i32, max_len: usize) -> Option<UBTreeProposal> {
+        let cap = max_len.clamp(1, 31);
+        let suf = self.suffix.propose(cap)?;
+        let n = 1 + suf.len();
+        let mut tokens = Vec::with_capacity(n);
+        tokens.push(anchor_tok);
+        tokens.extend_from_slice(&suf);
+        let parents: Vec<i32> = (0..n).map(|i| i as i32 - 1).collect();
+        let depths: Vec<i32> = (0..n).map(|i| i as i32).collect();
+        let anc: Vec<u64> = (0..n).map(|i| (1u64 << (i + 1)) - 1).collect();
+        Some(UBTreeProposal { tokens, parents, depths, anc })
     }
 
     pub fn inject_context(&mut self, concat_feats: &[f32], pos0: usize, n_tok: usize) -> Result<()> {

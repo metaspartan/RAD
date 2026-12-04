@@ -1,4 +1,4 @@
-use rad_core::{ArchKind, QwenMtpDrafter, StandardLlm, UBTreeDrafter};
+use rad_core::{ArchKind, QwenMtpDrafter, StandardLlm, SuffixIndex, UBTreeDrafter};
 use std::sync::atomic::Ordering;
 use std::sync::Arc;
 use std::time::Instant;
@@ -101,6 +101,7 @@ struct StdActiveSlot {
     greedy: bool,
     ubtree_synced: bool,
     mtp_synced: bool,
+    suffix: Option<SuffixIndex>,
     grammar: Option<JsonGrammarState>,
     recent: Vec<i32>,
     started_at: Instant,
@@ -121,6 +122,10 @@ pub(crate) fn run_standard_worker(
         .and_then(|s| s.parse::<usize>().ok())
         .unwrap_or(16)
         .clamp(1, 16);
+    let suffix_enabled = ubtree.is_none()
+        && mtp.is_none()
+        && engine.supports_suffix_spec()
+        && std::env::var("RAD_SUFFIX_SPEC").map(|v| v != "0").unwrap_or(true);
     let max_seqs = engine.enable_multi(want_seqs).unwrap_or(1);
     let mut free_seqs: Vec<usize> = (0..max_seqs).rev().collect();
     let mut active: Vec<StdActiveSlot> = Vec::new();
@@ -163,6 +168,7 @@ pub(crate) fn run_standard_worker(
                 match engine.prefill_with_capture(&job.prompt_ids, &dr.target_layer_ids) {
                     Ok((t, feats)) => {
                         if dr.inject_context(&feats, 0, prompt_n).is_ok() {
+                            dr.index_prompt(&job.prompt_ids, t);
                             ubtree_synced = true;
                         }
                         t
@@ -244,6 +250,14 @@ pub(crate) fn run_standard_worker(
             let pp_ms = tp.elapsed().as_secs_f64() * 1000.0;
             let _ = job.tx.send(GenEvent::Prefill { prompt_n, cached_n: 0, pp_ms });
             metrics.prompt_tokens_total.fetch_add(prompt_n as u64, Ordering::Relaxed);
+            let suffix = if suffix_enabled && grammar.is_none() {
+                let mut si = SuffixIndex::new();
+                si.index_prompt(&job.prompt_ids);
+                si.push(cur_tok);
+                Some(si)
+            } else {
+                None
+            };
             active.push(StdActiveSlot {
                 seq,
                 job,
@@ -252,6 +266,7 @@ pub(crate) fn run_standard_worker(
                 greedy,
                 ubtree_synced,
                 mtp_synced,
+                suffix,
                 grammar,
                 recent: Vec::new(),
                 started_at: Instant::now(),
@@ -311,7 +326,11 @@ pub(crate) fn run_standard_worker(
             if avail_ctx >= 4 && slot.emitted + 1 < slot.job.max_tokens {
                 let eff_nodes = n_nodes.min(avail_ctx);
                 let step_res = (|| -> anyhow::Result<(Vec<i32>, Vec<i32>, i32)> {
-                    let prop = dr.draft_tree(slot.cur_tok, &mut engine, eff_nodes)?;
+                    let prop = if let Some(sp) = dr.propose_suffix(slot.cur_tok, eff_nodes.max(17) - 1) {
+                        sp
+                    } else {
+                        dr.draft_tree(slot.cur_tok, &mut engine, eff_nodes)?
+                    };
                     let pos0 = engine.pos;
                     let preds = engine.verify_ubtree(
                         &prop.tokens,
@@ -320,8 +339,8 @@ pub(crate) fn run_standard_worker(
                         &prop.anc,
                         &dr.target_layer_ids,
                     )?;
-                    let mut path: Vec<i32> = Vec::with_capacity(dr.block_size);
-                    let mut extra: Vec<i32> = Vec::with_capacity(dr.block_size);
+                    let mut path: Vec<i32> = Vec::with_capacity(dr.block_size.max(prop.tokens.len()));
+                    let mut extra: Vec<i32> = Vec::with_capacity(dr.block_size.max(prop.tokens.len()));
                     let mut cur = 0usize;
                     path.push(0);
                     let last_pred;
@@ -348,6 +367,8 @@ pub(crate) fn run_standard_worker(
                     }
                     engine.commit_ubtree_async(&path)?;
                     dr.inject_accepted_path_dev(&engine, &path, pos0)?;
+                    dr.observe_tokens(&extra);
+                    dr.observe_tokens(&[last_pred]);
                     engine.sync_stream();
                     Ok((path, extra, last_pred))
                 })();
@@ -486,6 +507,98 @@ pub(crate) fn run_standard_worker(
             }
         }
 
+        if active.len() == 1
+            && active[0].seq == 0
+            && active[0].suffix.is_some()
+            && active[0].grammar.is_none()
+            && (active[0].greedy || (active[0].job.sampling.repetition_penalty - 1.0).abs() < 1e-4)
+            && pending.is_empty()
+        {
+            let slot = &mut active[0];
+            let avail_ctx = engine.max_ctx.saturating_sub(engine.pos + 2);
+            let rem_tok = slot.job.max_tokens.saturating_sub(slot.emitted);
+            if avail_ctx >= 4 && rem_tok >= 2 {
+                let max_draft = 15usize.min(avail_ctx - 1).min(rem_tok);
+                if let Some(drafts) = slot.suffix.as_ref().and_then(|si| si.propose(max_draft)) {
+                    let sample_cfg = if slot.greedy {
+                        None
+                    } else {
+                        let sd = slot.job.sampling.seed;
+                        slot.job.sampling.seed = sd.wrapping_add(drafts.len() as u64 + 8);
+                        Some((
+                            slot.job.sampling.temperature,
+                            slot.job.sampling.top_k as i32,
+                            slot.job.sampling.top_p,
+                            slot.job.sampling.min_p,
+                            sd,
+                        ))
+                    };
+                    let mut chain = Vec::with_capacity(1 + drafts.len());
+                    chain.push(slot.cur_tok);
+                    chain.extend_from_slice(&drafts);
+                    let pos0 = engine.pos;
+                    match engine.verify_mtp_chain(&chain, sample_cfg) {
+                        Ok(preds) => {
+                            let mut n_acc = 1usize;
+                            let mut extra = Vec::with_capacity(drafts.len());
+                            for j in 0..drafts.len() {
+                                let p = preds[j];
+                                if p == drafts[j]
+                                    && !engine.is_eos(p)
+                                    && slot.emitted + extra.len() + 1 < slot.job.max_tokens
+                                    && pos0 + n_acc + 1 < engine.max_ctx
+                                {
+                                    extra.push(p);
+                                    n_acc += 1;
+                                } else {
+                                    break;
+                                }
+                            }
+                            let last_pred = preds[n_acc - 1];
+                            let path: Vec<i32> = (0..n_acc as i32).collect();
+                            if let Err(e) = engine.commit_ubtree_async(&path) {
+                                let _ = slot.job.tx.send(GenEvent::Error(format!("suffix commit error: {e}")));
+                                let dec_ms = slot.started_at.elapsed().as_secs_f64() * 1000.0;
+                                let _ = slot.job.tx.send(GenEvent::Done { finish_reason: "error", pred_n: slot.emitted, dec_ms });
+                                engine.reset_seq(slot.seq);
+                                free_seqs.push(slot.seq);
+                                active.clear();
+                                continue;
+                            }
+                            engine.sync_stream();
+                            if let Some(ref mut si) = slot.suffix {
+                                si.extend(&extra);
+                                si.push(last_pred);
+                            }
+                            let mut cancelled = false;
+                            for tok in extra {
+                                if slot.job.tx.send(GenEvent::Token(tok as u32)).is_err() {
+                                    cancelled = true;
+                                    break;
+                                }
+                                slot.recent.push(tok);
+                                slot.emitted += 1;
+                                metrics.generated_tokens_total.fetch_add(1, Ordering::Relaxed);
+                            }
+                            if cancelled {
+                                let dec_ms = slot.started_at.elapsed().as_secs_f64() * 1000.0;
+                                let _ = slot.job.tx.send(GenEvent::Done { finish_reason: "cancelled", pred_n: slot.emitted, dec_ms });
+                                engine.reset_seq(slot.seq);
+                                free_seqs.push(slot.seq);
+                                active.clear();
+                            } else {
+                                slot.cur_tok = last_pred;
+                            }
+                            continue;
+                        }
+                        Err(_) => {
+                            slot.suffix = None;
+                        }
+                    }
+                }
+            }
+        }
+
         if active.len() == 1 {
             active[0].ubtree_synced = false;
             active[0].mtp_synced = false;
@@ -527,6 +640,9 @@ pub(crate) fn run_standard_worker(
                         } else {
                             slot.cur_tok = t;
                         }
+                    }
+                    if let Some(ref mut si) = slot.suffix {
+                        si.push(slot.cur_tok);
                     }
                 }
                 Err(e) => {
@@ -571,6 +687,9 @@ pub(crate) fn run_standard_worker(
                             }
                         } else {
                             slot.cur_tok = t;
+                        }
+                        if let Some(ref mut si) = slot.suffix {
+                            si.push(slot.cur_tok);
                         }
                     }
                 }
