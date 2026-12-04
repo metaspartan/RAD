@@ -17,9 +17,10 @@
 | --- | --- | ---: |
 | **Apple M5 Max** | Inkling-2-Mini (DFlash 2 / `B=8` / `B=16` / Hybrid `B=16`) | **`302.3`** / **`1,292`** / **`1,646`** / **`3,608 tok/s`** (`5,335` 4K PP) |
 | **Apple M5 Max** | **Qwen3.8-27B** (UBTree NAX Tree-FA + MTP) & **Qwen3.6-35B-A3B** (NAX `Q4_0_TP` MoE MTP) | **`155.7 tok/s`** Q3.8 UBTree 2K (`4.93x`, `150.3` Code, **`224.3`** MTP Rewrite) \| **`224.4 tok/s`** Q3.6 Sampled (`218.7` Code, **`575.9`** Rewrite `4.19x`, `4,995` `pp2048`) |
-| **Apple M5 Max** | LFM3-1.7B (`B=1` / `B=16` Live SSE / `pp2048`) | **`327.6`** / **`1,810`** / **`22,705 tok/s`** (`6.4 ms` TTFT) |
-| **Apple M5 Max** | Ternary-Bonsai-1.7B / 2.5-27B (`B=1` -> `B=16` Live) | **`513 -> 1,030`** / **`61.3 -> 166.1 tok/s`** |
+| **Apple M5 Max** | LFM3-1.7B (`B=1` / `SuffixSpec` Rewrite / `B=16` Live SSE / `pp2048`) | **`327.6`** / **`1,220.5`** (`3.98x`, `64/64`) / **`1,810`** / **`22,705 tok/s`** (`6.4 ms` TTFT) |
+| **Apple M5 Max** | Ternary-Bonsai-1.7B / 2.5-27B (`B=1` / `SuffixSpec` Rewrite / `B=16` Live) | **`513`** / **`521`** / **`1,030`** \| **`61.3`** / **`212.3`** (`3.49x`, `64/64`) / **`166.1 tok/s`** |
 | **Apple M5 Max** | FLUX.3 Klein 5.6B (`512` / `1K` / `2K` / `4K`, 4-step) | **`0.53 s`** / **`2.06 s`** / **`13.43 s`** / **`49.54 s`** (`1K` 16-step `7.57 s`) |
+| **Apple M5 Max** | **Z-Image-Turbo** & **Qwen-Image-2.1-Turbo** (8-step Metal 4.1 NAX Sage2 + Fused Norm-I8) | **`1.22 s`** / **`5.60 s`** Z-Image (`1.20x` vs Diffusers R9700) \| **`1.53 s`** / **`7.49 s`** Qwen-2.1 (`3.42x` vs Diffusers) |
 | **Apple M5 Max / R9700 / Spark** | MiniMax H3 & H3 Turbo (`dh=64` 3D VAE FlashAttn v2 + INT8 Q8_0) | **`0.149 s`** / **`0.135 s`** (`36.7 TFLOPS`, `cos=0.9999`) / **`0.097 s`** (`50.9 TFLOPS`, `409x`) |
 | **AMD R9700** | Inkling-2-Mini (DFlash 2 / `B=16` DFlash 2 / `B=32` No-Spec / Hybrid `B=16`) | **`283.6`** (`108.5` GQA-3 tree prose) / **`1,508.4`** / **`1,731.7`** (**`+46.7%`**) / **`4,274.4 tok/s`** (`4,767` `pp2048`) |
 | **AMD R9700** | **Qwen3.8-27B** & **Qwen3.6-35B-A3B** (Native GPU MTP / MoE MTP + Tiled `dh=256` GQA) | **`84.0 tok/s`** Q3.8 Code (`2.51x`, **`239.5`** Rewrite `7.16x`, `1,689` `pp2048` `2.03x`) \| **`258.5 tok/s`** Q3.6 Code (`1.90x`, **`516.8`** Rewrite `3.80x`, `3,105` `pp512`, `64/64` exact) |

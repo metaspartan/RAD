@@ -100,3 +100,17 @@ rad imagine qwen-image-2.1-turbo "A neon sign reading QWEN 2.1 RAD" -o out.png
 | Model | RAD Alias | Direct HuggingFace Link | Recommended Command |
 | --- | --- | --- | --- |
 | **MiniMax H3 Turbo (3D DiT + 3D VAE)** | `minimax-h3-turbo` | [udero/minimax-h3-turbo-gguf](https://huggingface.co/udero/minimax-h3-turbo-gguf) | `rad video minimax-h3-turbo "Drone flight over Alps" -o out.mp4` |
+
+## Fastest Speculative & Runtime Setup by Model & Hardware
+
+Every supported model automatically selects or supports a dedicated lossless speculative decoding method with exact target parity:
+
+| Model Family | Recommended Speculative Method | Recommended Flags / Notes | Apple M5 Max (`Metal 4.1 NAX`) | Apple M4 Pro (`Apple9 + ANE`) | AMD R9700 (`ROCm RDNA 4`) | NVIDIA DGX Spark (`CUDA sm_121`) |
+| --- | --- | --- | --- | --- | --- | --- |
+| **Inkling-2-Mini** | **DFlash 2 + Suffix Hybrid (`K=8` / `K=128`)** | `--dflash2 <DIR>` (auto-detected) | Pure NAX (`302` pk / `1,490` Hybrid / `3,608` `B=16`) | Apple9 + ANE (`412` `B=16` Hybrid) | RDNA 4 WMMA (`302` pure / `1,225` Hybrid / `4,274` `B=16`) | Blackwell TC + Graph |
+| **Qwen3.8-27B** | **UBTree + Suffix Hybrid** (best pure gen) or **Native MTP + Suffix** (lowest VRAM) | `--ubtree <DIR> --ubtree-nodes 16` or `--mtp <PATH>` | **`155.7`** UBTree 2K / **`224.3`** MTP Rewrite | **`23.3`** Sampled / **`37.9`** MTP Rewrite | **`84.0`** Code / **`239.5`** MTP Rewrite | **`63.9`** UBTree / **`121.0`** MTP Rewrite |
+| **Qwen3.6-35B-A3B** | **Native GPU MoE MTP + Suffix Hybrid** | `--mtp <PATH>` (default `K=4` / `K=6` rewrite) | **`224.4`** Sampled / **`575.9`** Rewrite | **`83.0`** Sampled / **`117.2`** Rewrite | **`258.5`** Code / **`516.8`** Rewrite | **`154.4`** Code (`1.87x`) |
+| **DeepSeek-V4.1-Flash-1017** | **Multi-Block DSpark MTP + Suffix Hybrid** | 2-node EXL3 `TP=2` over RoCE v2 RDMA | - | - | - | **`83.7`** `B=1` / **`123.5`** `B=8` / **`269.5`** peak |
+| **Ternary-Bonsai-2.5-27B (`PQ2_0` / `PTQ1_0`)** | **Zero-Weight `SuffixSpec`** (automatic) | On by default (`RAD_SUFFIX_SPEC=0` to disable) | **`212.3`** Rewrite (`3.49x`) / `65.4` Code | Apple9 `Q2_0_SOA` + `SuffixSpec` | ROCm WMMA + `SuffixSpec` | CUDA TC + `SuffixSpec` |
+| **LiquidAI LFM3-1.7B (`ShortConv`)** | **Zero-Weight `SuffixSpec`** (automatic) | On by default (`ShortConv` state save/replay) | **`1,220.5`** Rewrite (`3.98x`) / `22.7K` `pp2048` | Apple9 + ANE (`156` AR / `2.6K` PP) | ROCm WMMA + `SuffixSpec` | CUDA + `SuffixSpec` |
+| **FLUX.3 / Z-Image / Qwen-Image-2.1** | **W8A8 INT8 + Sage2 / FA2 v2 + Fused SwiGLU-I8** | Pure NAX on M5 Max; MPS+ANE on Apple9; `--q8` on R9700/Spark | **`0.53s`/`2.06s`** F3 \| **`1.22s`/`5.60s`** Z \| **`1.53s`/`7.49s`** Q2.1 | **`15.85s`/`76.13s`** Z \| **`20.01s`/`93.61s`** Q2.1 | **`0.43s`/`1.88s`** F3 \| **`0.93s`/`4.30s`** Z \| **`1.09s`/`5.09s`** Q2.1 | **`0.85s`/`3.68s`** F3 \| **`1.93s`/`8.92s`** Z \| **`2.30s`/`10.25s`** Q2.1 |
