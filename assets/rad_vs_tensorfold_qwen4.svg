@@ -1,0 +1,137 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 960 760" width="960" height="760">
+  <defs>
+    <linearGradient id="bg" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="#0b0b0c"/>
+      <stop offset="100%" stop-color="#111112"/>
+    </linearGradient>
+    <linearGradient id="emeraldGrad" x1="0" y1="0" x2="1" y2="0">
+      <stop offset="0%" stop-color="#059669"/>
+      <stop offset="100%" stop-color="#34d399"/>
+    </linearGradient>
+    <linearGradient id="cyanGrad" x1="0" y1="0" x2="1" y2="0">
+      <stop offset="0%" stop-color="#0284c7"/>
+      <stop offset="100%" stop-color="#38bdf8"/>
+    </linearGradient>
+    <linearGradient id="roseGrad" x1="0" y1="0" x2="1" y2="0">
+      <stop offset="0%" stop-color="#e11d48"/>
+      <stop offset="100%" stop-color="#fb7185"/>
+    </linearGradient>
+    <linearGradient id="amberGrad" x1="0" y1="0" x2="1" y2="0">
+      <stop offset="0%" stop-color="#d97706"/>
+      <stop offset="100%" stop-color="#fbbf24"/>
+    </linearGradient>
+  </defs>
+
+  <rect width="960" height="760" rx="16" fill="url(#bg)"/>
+  <rect x="1" y="1" width="958" height="758" rx="15" fill="none" stroke="#262629" stroke-width="2"/>
+
+  <text x="36" y="42" font-family="system-ui, -apple-system, Segoe UI, Roboto, sans-serif" font-size="22" font-weight="700" fill="#f8fafc">Qwen4-35B-A3B: RAD v0.53.0 vs TensorFold v1.3.8</text>
+  <text x="36" y="65" font-family="system-ui, -apple-system, Segoe UI, Roboto, sans-serif" font-size="13" fill="#a3a3ab">Same-Hardware NVIDIA DGX Spark (GB10 sm_121) &amp; Cross-Class External DFlash 2 vs RTX PRO 6000 Blackwell (TensorFold PR #6281 / #6286)</text>
+
+  <rect x="36" y="81" width="12" height="12" rx="3" fill="url(#emeraldGrad)"/>
+  <text x="54" y="92" font-family="system-ui, -apple-system, Segoe UI, Roboto, sans-serif" font-size="11.5" font-weight="600" fill="#34d399">RAD v0.53.0 (UD-Q4_K_M + DFlash 2 / MTP)</text>
+  <rect x="330" y="81" width="12" height="12" rx="3" fill="url(#cyanGrad)"/>
+  <text x="348" y="92" font-family="system-ui, -apple-system, Segoe UI, Roboto, sans-serif" font-size="11.5" font-weight="600" fill="#38bdf8">RAD v0.53.0 Plain AR / MTP</text>
+  <rect x="530" y="81" width="12" height="12" rx="3" fill="url(#roseGrad)"/>
+  <text x="548" y="92" font-family="system-ui, -apple-system, Segoe UI, Roboto, sans-serif" font-size="11.5" fill="#fda4af">TensorFold v1.3.8 NVFP4 (#6281)</text>
+  <rect x="752" y="81" width="12" height="12" rx="3" fill="url(#amberGrad)"/>
+  <text x="770" y="92" font-family="system-ui, -apple-system, Segoe UI, Roboto, sans-serif" font-size="11.5" fill="#fcd34d">TensorFold TFQ5 (#6286)</text>
+
+  <text x="36" y="124" font-family="system-ui, -apple-system, Segoe UI, Roboto, sans-serif" font-size="14" font-weight="700" fill="#e2e8f0">Same-Hardware Head-to-Head: NVIDIA DGX Spark (GB10 sm_121, 273 GB/s LPDDR5X)</text>
+  <text x="257" y="140" font-family="system-ui, -apple-system, Segoe UI, Roboto, sans-serif" font-size="10" fill="#737378">0</text>
+  <text x="339" y="140" font-family="system-ui, -apple-system, Segoe UI, Roboto, sans-serif" font-size="10" fill="#737378">50</text>
+  <text x="421" y="140" font-family="system-ui, -apple-system, Segoe UI, Roboto, sans-serif" font-size="10" fill="#737378">100</text>
+  <text x="506" y="140" font-family="system-ui, -apple-system, Segoe UI, Roboto, sans-serif" font-size="10" fill="#737378">150</text>
+  <text x="591" y="140" font-family="system-ui, -apple-system, Segoe UI, Roboto, sans-serif" font-size="10" fill="#737378">200</text>
+  <text x="670" y="140" font-family="system-ui, -apple-system, Segoe UI, Roboto, sans-serif" font-size="10" fill="#737378">250 tok/s</text>
+
+  <line x1="260" y1="148" x2="260" y2="378" stroke="#333338" stroke-width="1"/>
+  <line x1="345" y1="148" x2="345" y2="378" stroke="#262629" stroke-width="1" stroke-dasharray="4,4"/>
+  <line x1="430" y1="148" x2="430" y2="378" stroke="#262629" stroke-width="1" stroke-dasharray="4,4"/>
+  <line x1="515" y1="148" x2="515" y2="378" stroke="#262629" stroke-width="1" stroke-dasharray="4,4"/>
+  <line x1="600" y1="148" x2="600" y2="378" stroke="#262629" stroke-width="1" stroke-dasharray="4,4"/>
+  <line x1="685" y1="148" x2="685" y2="378" stroke="#262629" stroke-width="1" stroke-dasharray="4,4"/>
+
+  <text x="44" y="170" font-family="system-ui, -apple-system, Segoe UI, Roboto, sans-serif" font-size="12" font-weight="600" fill="#e2e8f0">Plain AR Decode (No-Spec)</text>
+  <rect x="260" y="152" width="136.0" height="13" rx="3.5" fill="url(#cyanGrad)"/>
+  <text x="404.0" y="163" font-family="system-ui, -apple-system, Segoe UI, Roboto, sans-serif" font-size="11.5" font-weight="700" fill="#38bdf8">80.0 tok/s (2.42x vs NVFP4 | 3.32x vs TFQ5)</text>
+  <rect x="260" y="168" width="56.3" height="9" rx="2.5" fill="url(#roseGrad)"/>
+  <text x="324.3" y="176" font-family="system-ui, -apple-system, Segoe UI, Roboto, sans-serif" font-size="10.5" fill="#fda4af">33.1 TensorFold NVFP4 (#6281)</text>
+  <rect x="260" y="179" width="41.0" height="9" rx="2.5" fill="url(#amberGrad)"/>
+  <text x="309.0" y="187" font-family="system-ui, -apple-system, Segoe UI, Roboto, sans-serif" font-size="10.5" fill="#fcd34d">24.1 TensorFold TFQ5 Ultra (#6286)</text>
+
+  <text x="44" y="218" font-family="system-ui, -apple-system, Segoe UI, Roboto, sans-serif" font-size="12" font-weight="600" fill="#e2e8f0">Embedded MTP (K=2)</text>
+  <rect x="260" y="202" width="235.3" height="13" rx="3.5" fill="url(#cyanGrad)"/>
+  <text x="503.3" y="213" font-family="system-ui, -apple-system, Segoe UI, Roboto, sans-serif" font-size="11.5" font-weight="700" fill="#38bdf8">138.4 Math (2.38x) / 171.1 Rewrite (2.94x)</text>
+  <rect x="260" y="218" width="98.8" height="10" rx="3" fill="url(#roseGrad)"/>
+  <text x="366.8" y="227" font-family="system-ui, -apple-system, Segoe UI, Roboto, sans-serif" font-size="10.5" fill="#fda4af">58.1 TensorFold MTP (depth=2, #6281)</text>
+
+  <text x="44" y="260" font-family="system-ui, -apple-system, Segoe UI, Roboto, sans-serif" font-size="12" font-weight="600" fill="#e2e8f0">External DFlash 2 (Code)</text>
+  <rect x="260" y="244" width="342.0" height="13" rx="3.5" fill="url(#emeraldGrad)"/>
+  <text x="610.0" y="255" font-family="system-ui, -apple-system, Segoe UI, Roboto, sans-serif" font-size="11.5" font-weight="700" fill="#34d399">201.2 tok/s (4.86x | 227.1 rad run)</text>
+  <rect x="260" y="260" width="70.4" height="10" rx="3" fill="url(#roseGrad)"/>
+  <text x="338.4" y="269" font-family="system-ui, -apple-system, Segoe UI, Roboto, sans-serif" font-size="10.5" fill="#fda4af">41.4 TensorFold DFlash 2 (#6281)</text>
+
+  <text x="44" y="302" font-family="system-ui, -apple-system, Segoe UI, Roboto, sans-serif" font-size="12" font-weight="600" fill="#e2e8f0">External DFlash 2 (Math/Rewrite)</text>
+  <rect x="260" y="286" width="369.1" height="13" rx="3.5" fill="url(#emeraldGrad)"/>
+  <text x="637.1" y="297" font-family="system-ui, -apple-system, Segoe UI, Roboto, sans-serif" font-size="11.5" font-weight="700" fill="#34d399">211.2 Math (5.10x) / 217.1 Rewrite (5.24x)</text>
+  <rect x="260" y="302" width="70.4" height="10" rx="3" fill="url(#roseGrad)"/>
+  <text x="338.4" y="311" font-family="system-ui, -apple-system, Segoe UI, Roboto, sans-serif" font-size="10.5" fill="#fda4af">41.4 TensorFold DFlash 2 (#6281)</text>
+
+  <text x="44" y="344" font-family="system-ui, -apple-system, Segoe UI, Roboto, sans-serif" font-size="12" font-weight="600" fill="#e2e8f0">External DFlash 2 (2K Context)</text>
+  <rect x="260" y="328" width="256.2" height="13" rx="3.5" fill="url(#emeraldGrad)"/>
+  <text x="524.2" y="339" font-family="system-ui, -apple-system, Segoe UI, Roboto, sans-serif" font-size="11.5" font-weight="700" fill="#34d399">150.7 tok/s (+31% Split-K | 3.64x vs TF)</text>
+  <rect x="260" y="344" width="70.4" height="10" rx="3" fill="url(#roseGrad)"/>
+  <text x="338.4" y="353" font-family="system-ui, -apple-system, Segoe UI, Roboto, sans-serif" font-size="10.5" fill="#fda4af">41.4 TensorFold DFlash 2 (short-ctx)</text>
+
+  <line x1="36" y1="392" x2="924" y2="392" stroke="#262629" stroke-width="1.5"/>
+
+  <text x="36" y="418" font-family="system-ui, -apple-system, Segoe UI, Roboto, sans-serif" font-size="14" font-weight="700" fill="#e2e8f0">Cross-Class External DFlash 2: RAD (273-640 GB/s) vs TensorFold on RTX PRO 6000 Blackwell (1,792 GB/s)</text>
+  <text x="257" y="434" font-family="system-ui, -apple-system, Segoe UI, Roboto, sans-serif" font-size="10" fill="#737378">0</text>
+  <text x="347" y="434" font-family="system-ui, -apple-system, Segoe UI, Roboto, sans-serif" font-size="10" fill="#737378">100</text>
+  <text x="442" y="434" font-family="system-ui, -apple-system, Segoe UI, Roboto, sans-serif" font-size="10" fill="#737378">200</text>
+  <text x="537" y="434" font-family="system-ui, -apple-system, Segoe UI, Roboto, sans-serif" font-size="10" fill="#737378">300</text>
+  <text x="625" y="434" font-family="system-ui, -apple-system, Segoe UI, Roboto, sans-serif" font-size="10" fill="#737378">400 tok/s</text>
+
+  <line x1="260" y1="442" x2="260" y2="600" stroke="#333338" stroke-width="1"/>
+  <line x1="355" y1="442" x2="355" y2="600" stroke="#262629" stroke-width="1" stroke-dasharray="4,4"/>
+  <line x1="450" y1="442" x2="450" y2="600" stroke="#262629" stroke-width="1" stroke-dasharray="4,4"/>
+  <line x1="545" y1="442" x2="545" y2="600" stroke="#262629" stroke-width="1" stroke-dasharray="4,4"/>
+  <line x1="640" y1="442" x2="640" y2="600" stroke="#262629" stroke-width="1" stroke-dasharray="4,4"/>
+
+  <text x="44" y="465" font-family="system-ui, -apple-system, Segoe UI, Roboto, sans-serif" font-size="12" font-weight="600" fill="#e2e8f0">RAD on AMD R9700 (640 GB/s)</text>
+  <rect x="260" y="451" width="368.7" height="18" rx="4" fill="url(#emeraldGrad)"/>
+  <text x="636.7" y="464" font-family="system-ui, -apple-system, Segoe UI, Roboto, sans-serif" font-size="11.5" font-weight="700" fill="#34d399">302.9 Code / 350.0 Math / 388.1 Rw (2.24x)</text>
+
+  <text x="44" y="503" font-family="system-ui, -apple-system, Segoe UI, Roboto, sans-serif" font-size="12" font-weight="600" fill="#e2e8f0">RAD on Apple M5 Max (614 GB/s)</text>
+  <rect x="260" y="489" width="331.8" height="18" rx="4" fill="url(#emeraldGrad)"/>
+  <text x="599.8" y="502" font-family="system-ui, -apple-system, Segoe UI, Roboto, sans-serif" font-size="11.5" font-weight="700" fill="#34d399">283.4 Code / 290.5 Math / 349.3 Rw (2.02x)</text>
+
+  <text x="44" y="541" font-family="system-ui, -apple-system, Segoe UI, Roboto, sans-serif" font-size="12" font-weight="600" fill="#e2e8f0">RAD on DGX Spark (273 GB/s)</text>
+  <rect x="260" y="527" width="206.2" height="18" rx="4" fill="url(#cyanGrad)"/>
+  <text x="474.2" y="540" font-family="system-ui, -apple-system, Segoe UI, Roboto, sans-serif" font-size="11.5" font-weight="700" fill="#38bdf8">201.2 Code / 217.1 Rw (1.25x @ 6.6x less BW!)</text>
+
+  <text x="44" y="579" font-family="system-ui, -apple-system, Segoe UI, Roboto, sans-serif" font-size="12" font-weight="600" fill="#fda4af">TensorFold RTX PRO 6000 (1,792 GB/s)</text>
+  <rect x="260" y="565" width="164.6" height="18" rx="4" fill="url(#roseGrad)"/>
+  <text x="432.6" y="578" font-family="system-ui, -apple-system, Segoe UI, Roboto, sans-serif" font-size="11.5" fill="#fda4af">173.3 tok/s External DFlash 2 (450W Blackwell, #6281)</text>
+
+  <line x1="36" y1="616" x2="924" y2="616" stroke="#262629" stroke-width="1.5"/>
+
+  <rect x="36" y="636" width="282" height="94" rx="10" fill="#161618" stroke="#262629" stroke-width="1.5"/>
+  <text x="52" y="660" font-family="system-ui, -apple-system, Segoe UI, Roboto, sans-serif" font-size="12" font-weight="600" fill="#a3a3ab">DGX Spark Prefill (pp2048)</text>
+  <text x="52" y="688" font-family="system-ui, -apple-system, Segoe UI, Roboto, sans-serif" font-size="20" font-weight="700" fill="#34d399">1,772.9 tok/s</text>
+  <text x="52" y="708" font-family="system-ui, -apple-system, Segoe UI, Roboto, sans-serif" font-size="10.5" fill="#cbd5e1">+47% via dh=256 WMMA FA &amp; M16xN64 MoE</text>
+  <text x="52" y="722" font-family="system-ui, -apple-system, Segoe UI, Roboto, sans-serif" font-size="10" fill="#94a3b8">vs TensorFold TFQ5 Ultra: 110.8-144 tok/s (12.3x+)</text>
+
+  <rect x="339" y="636" width="282" height="94" rx="10" fill="#161618" stroke="#262629" stroke-width="1.5"/>
+  <text x="355" y="660" font-family="system-ui, -apple-system, Segoe UI, Roboto, sans-serif" font-size="12" font-weight="600" fill="#a3a3ab">DGX Spark Multi-User Batching</text>
+  <text x="355" y="688" font-family="system-ui, -apple-system, Segoe UI, Roboto, sans-serif" font-size="20" font-weight="700" fill="#38bdf8">223.6 B=4 / 338.5 B=8</text>
+  <text x="355" y="708" font-family="system-ui, -apple-system, Segoe UI, Roboto, sans-serif" font-size="10.5" fill="#cbd5e1">55.9 / 42.3 tok/s/user (17.9 / 23.6ms ITL)</text>
+  <text x="355" y="722" font-family="system-ui, -apple-system, Segoe UI, Roboto, sans-serif" font-size="10" fill="#94a3b8">FP16 GDN State + Small-b Zero-LDS MoE</text>
+
+  <rect x="642" y="636" width="282" height="94" rx="10" fill="#161618" stroke="#262629" stroke-width="1.5"/>
+  <text x="658" y="660" font-family="system-ui, -apple-system, Segoe UI, Roboto, sans-serif" font-size="12" font-weight="600" fill="#a3a3ab">Exact Speculative Verification</text>
+  <text x="658" y="688" font-family="system-ui, -apple-system, Segoe UI, Roboto, sans-serif" font-size="20" font-weight="700" fill="#fb7185">64/64 Exact Parity</text>
+  <text x="658" y="708" font-family="system-ui, -apple-system, Segoe UI, Roboto, sans-serif" font-size="10.5" fill="#cbd5e1">Both External DFlash 2 &amp; Embedded MTP</text>
+  <text x="658" y="722" font-family="system-ui, -apple-system, Segoe UI, Roboto, sans-serif" font-size="10" fill="#94a3b8">Sources: ashhart/TensorFold PR #6281 &amp; #6286</text>
+</svg>

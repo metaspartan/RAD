@@ -80,6 +80,20 @@ int rad_llm_gqa_tree(
     uint32_t ny = ubt_cdiv(gqa * b, 8);
     int span = pos0 + b;
     if (swa_window > 0 && span > swa_window) span = swa_window;
+    if (rad_mtl_has_nax() && dh == 256 && span >= 128) {
+        uint32_t ny_nax = ubt_cdiv(gqa * b, 32);
+        if ((uint32_t)n_head_kv * ny_nax < 32u) {
+            int n_splits = (span >= 1024) ? 16 : (span >= 512 ? 8 : 4);
+            size_t need_ml = (size_t)b * (size_t)n_head * (size_t)n_splits;
+            ensure_mtl_ubt_splitk(need_ml, need_ml * 256u);
+            UbtGqaTreeParams p{pos0, b, n_head, n_head_kv, dh, swa_window, softcap, d_tree_anc != nullptr ? 1 : 0, n_splits};
+            const void* b1[7] = {q, kc, vc, d_tree_anc ? (const void*)d_tree_anc : (const void*)q, g_mtl_ubt_sk_m, g_mtl_ubt_sk_l, g_mtl_ubt_sk_o};
+            rad_mtl_dispatch(s, "mtl_nax_llm_gqa_tree_d256_splitk", (uint32_t)n_head_kv, ny_nax, (uint32_t)n_splits, 128, 1, 1, b1, 7, &p, sizeof(p));
+            const void* b2[4] = {g_mtl_ubt_sk_m, g_mtl_ubt_sk_l, g_mtl_ubt_sk_o, out};
+            rad_mtl_dispatch(s, "mtl_llm_gqa_tree_splitk_reduce", (uint32_t)n_head, (uint32_t)b, 1, 256, 1, 1, b2, 4, &p, sizeof(p));
+            return 0;
+        }
+    }
     if (span >= 48 && (uint32_t)n_head_kv * ny < 48u && dh <= 256) {
         int n_splits = (span >= 1024 && (uint32_t)n_head_kv * ny <= 24u) ? 16 : (span >= 256 ? 8 : 4);
         size_t need_ml = (size_t)b * (size_t)n_head * (size_t)n_splits;

@@ -867,9 +867,21 @@ int rad_llm_qk_norm_rope_kv(
 static float* g_cu_gqa_split_part = nullptr;
 static size_t g_cu_gqa_split_part_cap = 0;
 
+int rad_cuda_gqa_prefill_tc_dh256(
+    void* s_v, const float* q, const uint16_t* kc, const uint16_t* vc,
+    const int* d_attn_mask, float* out, int pos0, int b, int n_head, int n_head_kv,
+    int swa_window, float softcap, int use_mask);
+void rad_cuda_prewarm_ubt_splitk(void* s_v);
+int rad_llm_gqa_tree(
+    void* s_v, const float* q, const uint16_t* kc, const uint16_t* vc,
+    const uint64_t* d_tree_anc, float* out, int pos0, int b,
+    int n_head, int n_head_kv, int dh, int max_ctx, int swa_window, float softcap);
+
 int rad_llm_gqa_decode(void* s_v, const float* q, const uint16_t* kc, const uint16_t* vc, float* out, int seq_len, int n_head, int n_head_kv, int dh, int max_ctx, int swa_window, float softcap) {
-    (void)max_ctx;
     int eff_len = (swa_window > 0 && seq_len > swa_window) ? swa_window : seq_len;
+    if (dh == 256 && eff_len >= 128 && n_head >= n_head_kv && (n_head % n_head_kv) == 0) {
+        return rad_llm_gqa_tree(s_v, q, kc, vc, nullptr, out, seq_len - 1, 1, n_head, n_head_kv, dh, max_ctx, swa_window, softcap);
+    }
     if (dh == 128 && eff_len >= 192) {
         int n_splits = (eff_len >= 512) ? 16 : ((eff_len >= 192) ? 8 : 4);
         size_t need = (size_t)n_head * (size_t)n_splits * 132u * sizeof(float);
@@ -892,6 +904,10 @@ int rad_llm_gqa_decode(void* s_v, const float* q, const uint16_t* kc, const uint
 }
 int rad_llm_gqa_prefill(void* s_v, const float* q, const uint16_t* kc, const uint16_t* vc, const int* d_attn_mask, float* out, int pos0, int b, int n_head, int n_head_kv, int dh, int max_ctx, int swa_window, float softcap, int use_mask) {
     (void)max_ctx;
+    if (dh == 256 && b >= 16) {
+        rad_cuda_prewarm_ubt_splitk(s_v);
+        return rad_cuda_gqa_prefill_tc_dh256(s_v, q, kc, vc, d_attn_mask, out, pos0, b, n_head, n_head_kv, swa_window, softcap, use_mask);
+    }
     if (dh == 128 && b >= 16) {
         rad_llm_gqa_prefill_tc_k<<<dim3(n_head, (b + 31) / 32), dim3(128), 0, (cudaStream_t)s_v>>>(
             q, reinterpret_cast<const __half*>(kc), reinterpret_cast<const __half*>(vc),

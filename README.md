@@ -2,7 +2,7 @@
 
 **RAD** is a native multimodal LLM, VLM, image, video, LoRA fine-tuning, and benchmarking engine written in **Rust**, **Metal 4 / 4.1**, **ROCm/HIP**, and **CUDA**, with zero external inference framework dependencies.
 
-![Qwen4-35B-A3B: RAD v0.52.0 Across M5 Max, R9700 & DGX Spark](assets/rad_qwen4_35b_a3b.svg)
+![Qwen4-35B-A3B: RAD v0.53.0 vs oMLX, llama.cpp & TensorFold](assets/rad_qwen4_35b_a3b.svg)
 
 ## Supported Hardware
 
@@ -15,9 +15,9 @@
 
 | Platform | Workload | RAD Speed |
 | --- | --- | ---: |
-| **Apple M5 Max** | **Qwen4-35B-A3B** (`UD-Q4_K_M` / `oQ4e-mtp`, Metal 4.1 NAX + **DFlash 2** + HC-MTP + FP16 GDN State + `Q2_U` LM Head) | **`254.7`** Code (**`1.93x`** vs oMLX, `303.3` `rad run`) / **`290.5`** Math (**`2.19x`**) / **`186.3`** Prose / **`321.2`** Rewrite (**`2.43x`**) / **`203.9`** MTP / **`365.4`** `B=4` (**`2.38x`**) / **`602.2 tok/s`** `B=8` (**`2.23x`**, **`4,479.0`** `pp2048`, **`31.5-54.1 ms`** TTFT, `133.9` AR) |
-| **AMD R9700** | **Qwen4-35B-A3B** (`UD-Q4_K_M`, RDNA 4 INT8 WMMA MoE + Chunk32 GDN + FP16 GDN State + **DFlash 2** + `Q2_U` LM Head + **1M Context**) | **`300.8`** Code (**`3.09x`** vs llama.cpp, `330.6` `rad run`) / **`307.8`** 2K Code / **`338.0`** Math (**`2.81x`**) / **`210.4`** Prose / **`388.1`** Rewrite (**`3.99x`**) / **`230.7-284.1`** MTP / **`148.2`** AR (**`2.26x`**) / **`364.6`** `B=4` (**`2.24x`**) / **`505.6 tok/s`** `B=8` (**`2.14x`**, **`6,127.8`** `pp2048`, **`31.5 ms`** TTFT) |
-| **NVIDIA DGX Spark** | **Qwen4-35B-A3B** (`UD-Q4_K_M`, CUDA `sm_121` FP16 WMMA MoE + Chunk32 GDN + FP16 GDN State + **DFlash 2** + `Q2_U` LM Head) | **`201.2`** Code (`227.1` `rad run`, `64/64` exact) / **`211.2`** Math / **`145.0`** Prose / **`217.1`** Rewrite (**`3.14x`**) / **`131.6-159.2`** MTP / **`79.6`** AR / **`215.5`** `B=4` / **`338.5 tok/s`** `B=8` (**`1,203.6`** `pp2048`, **`57.2 ms`** TTFT) |
+| **Apple M5 Max** | **Qwen4-35B-A3B** (`UD-Q4_K_M` / `oQ4e-mtp`, Metal 4.1 NAX Split-K Tree FA + **DFlash 2** + HC-MTP + FP16 GDN + `Q2_U` LM Head) | **`283.4`** Code (**`2.15x`** vs oMLX, `303.3` `rad run`) / **`216.8`** 2K Code / **`290.5`** Math (**`2.19x`**) / **`349.3`** Rewrite (**`2.64x`**) / **`203.9-251.9`** MTP / **`365.4`** `B=4` (**`2.38x`**) / **`604.6 tok/s`** `B=8` (**`2.24x`**, **`4,479.0`** `pp2048`, **`31.5-54.1 ms`** TTFT, `133.9` AR) |
+| **AMD R9700** | **Qwen4-35B-A3B** (`UD-Q4_K_M`, RDNA 4 INT8 WMMA + Zero-LDS Small-`b` MoE + Chunk32 GDN + **DFlash 2** + `Q2_U` LM Head + **1M Ctx**) | **`302.9`** Code (**`3.11x`** vs llama.cpp, `330.6` `rad run`) / **`307.8`** 2K Code / **`350.0`** Math (**`2.91x`**) / **`210.4`** Prose / **`388.1`** Rewrite (**`3.99x`**) / **`230.7-284.1`** MTP (`213.4` Sampled) / **`148.2`** AR (**`2.26x`**) / **`366.6`** `B=4` (**`2.26x`**) / **`507.2 tok/s`** `B=8` (**`2.15x`**, **`6,127.8`** `pp2048`, **`31.5 ms`** TTFT) |
+| **NVIDIA DGX Spark** | **Qwen4-35B-A3B** (`UD-Q4_K_M`, CUDA `sm_121` `dh=256` WMMA FA + `M=16xN=64` WMMA MoE + Split-K Tree FA + **DFlash 2**, vs **TensorFold v1.3.8**) | **`201.2`** Code (**`4.86x`** vs TensorFold `41.4`, `227.1` `rad run`) / **`150.7`** 2K Code (**`+31%`**) / **`211.2`** Math (**`5.10x`**) / **`217.1`** Rewrite (**`5.24x`**) / **`138.4-171.1`** MTP (**`2.38x-2.94x`** vs `58.1`) / **`80.0`** AR (**`2.42x`** vs `33.1`, `64/64` exact) / **`223.6`** `B=4` / **`338.5`** `B=8` (**`1,772.9`** `pp2048` **`+47%`**, **`57.2 ms`** TTFT) |
 | **Apple M5 Max** | Inkling-2-Mini (DFlash 2 / `B=8` / `B=16` / Hybrid `B=16`) | **`302.3`** / **`1,292`** / **`1,646`** / **`3,608 tok/s`** (`5,335` 4K PP) |
 | **Apple M5 Max** | **Qwen3.8-27B** (UBTree NAX Tree-FA + MTP) & **Qwen3.6-35B-A3B** (NAX `Q4_0_TP` MoE MTP) | **`155.7 tok/s`** Q3.8 UBTree 2K (`4.93x`, `150.3` Code, **`224.3`** MTP Rewrite) \| **`224.4 tok/s`** Q3.6 Sampled (`218.7` Code, **`575.9`** Rewrite `4.19x`, `4,995` `pp2048`) |
 | **Apple M5 Max** | LFM3-1.7B (`B=1` / `SuffixSpec` Rewrite / `B=16` Live SSE / `pp2048`) | **`327.6`** / **`1,220.5`** (`3.98x`, `64/64`) / **`1,810`** / **`22,705 tok/s`** (`6.4 ms` TTFT) |
@@ -38,6 +38,8 @@
 | **2x DGX Spark** | DeepSeek-V4.1-Flash-1017 EXL3 (`TP=2` RDMA + Fused `wq_b` WHT + 48-SM `wo_a` + Multi-Block DSpark) & **GLM-5.3-Flash** (`KDA+DSA`) | **`80.9-83.7`** (`+22.8%` `B=1` code) / **`59.9-73.7`** (`+28.3%` `B=2`) / **`107.5-123.5`** (`B=8`) / **`269.5 tok/s`** (`33.4-38.0 ms` TTFT) |
 
 See [docs/benchmarks.md](docs/benchmarks.md) for full cross-engine comparisons, scaling curves, and kernel breakdowns.
+
+![Qwen4-35B-A3B: RAD v0.53.0 vs TensorFold v1.3.8](assets/rad_vs_tensorfold_qwen4.svg)
 
 ![Inkling-2-Mini + DFlash 2: RAD vs. Other Engines Across Hardware](assets/rad_hardware_overview.svg)
 

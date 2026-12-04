@@ -682,6 +682,82 @@ extern "C" __global__ void rad_llm_moe_group_experts_k(
     }
 }
 
+extern "C" __global__ void rad_llm_moe_gu_act_grouped_smallb_q4_0_k(
+    const uint8_t* __restrict__ w_gate_exps, const uint8_t* __restrict__ w_up_exps,
+    const q8_1_blk_qm* __restrict__ xq, const int* __restrict__ d_act_exps,
+    const int* __restrict__ d_exp_offsets, const int* __restrict__ d_exp_pairs,
+    const int* __restrict__ d_n_act, q8_1_blk_qm* __restrict__ act_q8,
+    int n_ff, int k_dim, int topk, int act_kind)
+{
+    int n_tile = blockIdx.x, ai = blockIdx.y, row_base = n_tile * 32;
+    if (row_base >= n_ff || ai >= d_n_act[0]) return;
+    int eid = d_act_exps[ai], p0 = d_exp_offsets[ai], p1 = d_exp_offsets[ai + 1];
+    if (p0 >= p1) return;
+    int tid = threadIdx.x, wid = tid >> 5, lane = tid & 31;
+    int nblk = k_dim >> 5, ff_nblk = n_ff >> 5;
+    size_t rbytes = qm_q4_soa_row_bytes(nblk), ebytes = (size_t)n_ff * rbytes;
+    const uint8_t* wg = w_gate_exps + (size_t)eid * ebytes;
+    const uint8_t* wu = w_up_exps + (size_t)eid * ebytes;
+    const uint4* gq[4]; const __half* gd[4]; const uint4* uq[4]; const __half* ud[4];
+#pragma unroll
+    for (int j = 0; j < 4; ++j) {
+        size_t off = (size_t)min(row_base + wid * 4 + j, n_ff - 1) * rbytes;
+        gq[j] = reinterpret_cast<const uint4*>(wg + off);
+        gd[j] = reinterpret_cast<const __half*>(wg + off + (size_t)nblk * 16u);
+        uq[j] = reinterpret_cast<const uint4*>(wu + off);
+        ud[j] = reinterpret_cast<const __half*>(wu + off + (size_t)nblk * 16u);
+    }
+    __shared__ float sm_g[2][32];
+    __shared__ float sm_u[2][32];
+    for (int cur = p0; cur < p1; cur += 2) {
+        int cnt = min(2, p1 - cur);
+        int pr0 = d_exp_pairs[cur], pr1 = (cnt > 1) ? d_exp_pairs[cur + 1] : pr0;
+        const q8_1_blk_qm* x0 = xq + (size_t)(pr0 / topk) * nblk;
+        const q8_1_blk_qm* x1 = xq + (size_t)(pr1 / topk) * nblk;
+        float ag0_0 = 0.0f, ag1_0 = 0.0f, ag2_0 = 0.0f, ag3_0 = 0.0f, au0_0 = 0.0f, au1_0 = 0.0f, au2_0 = 0.0f, au3_0 = 0.0f;
+        float ag0_1 = 0.0f, ag1_1 = 0.0f, ag2_1 = 0.0f, ag3_1 = 0.0f, au0_1 = 0.0f, au1_1 = 0.0f, au2_1 = 0.0f, au3_1 = 0.0f;
+        for (int bi = lane; bi < nblk; bi += 32) {
+            uint4 gv0 = gq[0][bi], uv0 = uq[0][bi]; float gd0 = __half2float(gd[0][bi]), ud0 = __half2float(ud[0][bi]);
+            uint4 gv1 = gq[1][bi], uv1 = uq[1][bi]; float gd1 = __half2float(gd[1][bi]), ud1 = __half2float(ud[1][bi]);
+            uint4 gv2 = gq[2][bi], uv2 = uq[2][bi]; float gd2 = __half2float(gd[2][bi]), ud2 = __half2float(ud[2][bi]);
+            uint4 gv3 = gq[3][bi], uv3 = uq[3][bi]; float gd3 = __half2float(gd[3][bi]), ud3 = __half2float(ud[3][bi]);
+            q8_1_blk_qm xb0 = x0[bi];
+            ag0_0 += qm_dot_q4_soa_q8_1(gv0, gd0, xb0); au0_0 += qm_dot_q4_soa_q8_1(uv0, ud0, xb0);
+            ag1_0 += qm_dot_q4_soa_q8_1(gv1, gd1, xb0); au1_0 += qm_dot_q4_soa_q8_1(uv1, ud1, xb0);
+            ag2_0 += qm_dot_q4_soa_q8_1(gv2, gd2, xb0); au2_0 += qm_dot_q4_soa_q8_1(uv2, ud2, xb0);
+            ag3_0 += qm_dot_q4_soa_q8_1(gv3, gd3, xb0); au3_0 += qm_dot_q4_soa_q8_1(uv3, ud3, xb0);
+            if (cnt > 1) {
+                q8_1_blk_qm xb1 = x1[bi];
+                ag0_1 += qm_dot_q4_soa_q8_1(gv0, gd0, xb1); au0_1 += qm_dot_q4_soa_q8_1(uv0, ud0, xb1);
+                ag1_1 += qm_dot_q4_soa_q8_1(gv1, gd1, xb1); au1_1 += qm_dot_q4_soa_q8_1(uv1, ud1, xb1);
+                ag2_1 += qm_dot_q4_soa_q8_1(gv2, gd2, xb1); au2_1 += qm_dot_q4_soa_q8_1(uv2, ud2, xb1);
+                ag3_1 += qm_dot_q4_soa_q8_1(gv3, gd3, xb1); au3_1 += qm_dot_q4_soa_q8_1(uv3, ud3, xb1);
+            }
+        }
+        float vg0 = qm_warp_sum(ag0_0), vu0 = qm_warp_sum(au0_0), vg1 = qm_warp_sum(ag1_0), vu1 = qm_warp_sum(au1_0);
+        float vg2 = qm_warp_sum(ag2_0), vu2 = qm_warp_sum(au2_0), vg3 = qm_warp_sum(ag3_0), vu3 = qm_warp_sum(au3_0);
+        if (lane == 0) {
+            sm_g[0][wid * 4 + 0] = vg0; sm_u[0][wid * 4 + 0] = vu0; sm_g[0][wid * 4 + 1] = vg1; sm_u[0][wid * 4 + 1] = vu1;
+            sm_g[0][wid * 4 + 2] = vg2; sm_u[0][wid * 4 + 2] = vu2; sm_g[0][wid * 4 + 3] = vg3; sm_u[0][wid * 4 + 3] = vu3;
+        }
+        if (cnt > 1) {
+            float wg0 = qm_warp_sum(ag0_1), wu0 = qm_warp_sum(au0_1), wg1 = qm_warp_sum(ag1_1), wu1 = qm_warp_sum(au1_1);
+            float wg2 = qm_warp_sum(ag2_1), wu2 = qm_warp_sum(au2_1), wg3 = qm_warp_sum(ag3_1), wu3 = qm_warp_sum(au3_1);
+            if (lane == 0) {
+                sm_g[1][wid * 4 + 0] = wg0; sm_u[1][wid * 4 + 0] = wu0; sm_g[1][wid * 4 + 1] = wg1; sm_u[1][wid * 4 + 1] = wu1;
+                sm_g[1][wid * 4 + 2] = wg2; sm_u[1][wid * 4 + 2] = wu2; sm_g[1][wid * 4 + 3] = wg3; sm_u[1][wid * 4 + 3] = wu3;
+            }
+        }
+        __syncthreads();
+        if (wid < cnt) {
+            float g = sm_g[wid][lane], u = sm_u[wid][lane];
+            float act = (act_kind == 1) ? (0.5f * g * (1.0f + tanhf(0.7978845608f * (g + 0.044715f * g * g * g)))) : (g / (1.0f + expf(-g)));
+            qm_store_q8_1_warp(act_q8 + (size_t)(wid == 0 ? pr0 : pr1) * ff_nblk + n_tile, (row_base + lane < n_ff) ? (act * u) : 0.0f, lane);
+        }
+        __syncthreads();
+    }
+}
+
 extern "C" __global__ void rad_llm_moe_gu_act_grouped_q4_0_k(
     const uint8_t* __restrict__ w_gate_exps,
     const uint8_t* __restrict__ w_up_exps,
@@ -1410,12 +1486,19 @@ int rad_cuda_moe_gu_act_wmma_q4_0(
 int rad_cuda_moe_dn_wmma_q4_0(
     void* s_v, const uint8_t* w_down_exps, const void* act_q8, const float* d_wtop,
     const int* d_act_exps, const int* d_exp_offsets, const int* d_exp_pairs, const int* d_n_act,
-    float* out_f32, int n_embd, int n_ff, int topk, int gy);
+    float* out_f32, int n_embd, int n_ff, int topk, int gy, int total_pairs);
 
 int rad_llm_moe_gu_act_grouped_q4_0(void* s_v, const uint8_t* w_gate_exps, const uint8_t* w_up_exps, const void* xq, const int* d_act_exps, const int* d_exp_offsets, const int* d_exp_pairs, const int* d_n_act, void* act_q8, int n_ff, int k_dim, int topk, int n_exp, int total_pairs, int act_kind) {
     int gy = (n_exp < total_pairs) ? n_exp : total_pairs;
-    if (total_pairs >= n_exp * 2 && (n_ff & 31) == 0 && (k_dim & 31) == 0) {
+    if (total_pairs >= n_exp * 2 && (n_ff & 63) == 0 && (k_dim & 31) == 0) {
         return rad_cuda_moe_gu_act_wmma_q4_0(s_v, w_gate_exps, w_up_exps, xq, d_act_exps, d_exp_offsets, d_exp_pairs, d_n_act, act_q8, n_ff, k_dim, topk, gy, act_kind);
+    }
+    if (total_pairs <= 40) {
+        rad_llm_moe_gu_act_grouped_smallb_q4_0_k<<<dim3((n_ff + 31) / 32, gy), dim3(256), 0, (cudaStream_t)s_v>>>(
+            w_gate_exps, w_up_exps, reinterpret_cast<const q8_1_blk_qm*>(xq),
+            d_act_exps, d_exp_offsets, d_exp_pairs, d_n_act,
+            reinterpret_cast<q8_1_blk_qm*>(act_q8), n_ff, k_dim, topk, act_kind);
+        return 0;
     }
     rad_llm_moe_gu_act_grouped_q4_0_k<<<dim3((n_ff + 31) / 32, gy), dim3(256), 0, (cudaStream_t)s_v>>>(
         w_gate_exps, w_up_exps, reinterpret_cast<const q8_1_blk_qm*>(xq),
@@ -1426,8 +1509,8 @@ int rad_llm_moe_gu_act_grouped_q4_0(void* s_v, const uint8_t* w_gate_exps, const
 
 int rad_llm_moe_dn_grouped_q4_0(void* s_v, const uint8_t* w_down_exps, const void* act_q8, const float* d_wtop, const int* d_act_exps, const int* d_exp_offsets, const int* d_exp_pairs, const int* d_n_act, float* out_f32, int n_embd, int n_ff, int topk, int n_exp, int total_pairs) {
     int gy = (n_exp < total_pairs) ? n_exp : total_pairs;
-    if (total_pairs >= n_exp * 2 && (n_embd & 31) == 0 && (n_ff & 31) == 0) {
-        return rad_cuda_moe_dn_wmma_q4_0(s_v, w_down_exps, act_q8, d_wtop, d_act_exps, d_exp_offsets, d_exp_pairs, d_n_act, out_f32, n_embd, n_ff, topk, gy);
+    if (total_pairs >= n_exp * 2 && (n_embd & 63) == 0 && (n_ff & 31) == 0) {
+        return rad_cuda_moe_dn_wmma_q4_0(s_v, w_down_exps, act_q8, d_wtop, d_act_exps, d_exp_offsets, d_exp_pairs, d_n_act, out_f32, n_embd, n_ff, topk, gy, total_pairs);
     }
     int rows_per_blk = ((n_ff >> 5) <= 16) ? 16 : 8;
     rad_llm_moe_dn_grouped_q4_0_k<<<dim3((n_embd + rows_per_blk - 1) / rows_per_blk, gy), dim3(256), 0, (cudaStream_t)s_v>>>(

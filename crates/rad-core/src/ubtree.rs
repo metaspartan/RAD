@@ -103,6 +103,8 @@ pub struct UBTreeDrafter {
     d_toks: DevBuf,
     d_pos: DevBuf,
     d_kv_pos: DevBuf,
+    d_inj_pos: DevBuf,
+    d_inj_kv_pos: DevBuf,
     inj_feats: DevBuf,
     inj_proj: DevBuf,
     inj_norm: DevBuf,
@@ -389,6 +391,8 @@ impl UBTreeDrafter {
             d_toks: dev_alloc(inj_chunk * 4)?,
             d_pos: dev_alloc(inj_chunk * 4)?,
             d_kv_pos: dev_alloc(inj_chunk * 4)?,
+            d_inj_pos: dev_alloc(inj_chunk * 4)?,
+            d_inj_kv_pos: dev_alloc(inj_chunk * 4)?,
             inj_feats: dev_alloc(inj_chunk * n_cap * n_embd * 4)?,
             inj_proj: dev_alloc(inj_chunk * n_embd * 4)?,
             inj_norm: dev_alloc(inj_chunk * n_embd * 4)?,
@@ -525,8 +529,8 @@ impl UBTreeDrafter {
         target.gather_tree_cap_feats_to_dev(path, self.inj_feats.ptr as *mut f32, n_cap, s)?;
         let pos_ids: Vec<i32> = (0..n_tok).map(|i| (pos0 + i) as i32).collect();
         let pb = unsafe { std::slice::from_raw_parts(pos_ids.as_ptr() as *const u8, n_tok * 4) };
-        dev_copy_from(&mut self.d_pos, pb, Some(s))?;
-        dev_copy_from(&mut self.d_kv_pos, pb, Some(s))?;
+        dev_copy_from(&mut self.d_inj_pos, pb, Some(s))?;
+        dev_copy_from(&mut self.d_inj_kv_pos, pb, Some(s))?;
         self.fc.matmul(s, self.inj_feats.ptr as *const f32, self.xq_buf.ptr, self.inj_proj.ptr as *mut f32, n_tok)?;
         let inj_q8 = matches!(self.layers[0].wk.fmt, LinearFormat::Q4_0 | LinearFormat::Q8_0);
         let inj_fuse_q8 = if inj_q8 && (!cfg!(target_os = "macos") || n_tok == 1) && self.n_embd <= 8192 && (self.n_embd & 31) == 0 { 1 } else { 0 };
@@ -551,8 +555,8 @@ impl UBTreeDrafter {
                     kn_ptr,
                     l.k_cache.ptr as *mut u16,
                     l.v_cache.ptr as *mut u16,
-                    self.d_pos.ptr as *const i32,
-                    self.d_kv_pos.ptr as *const i32,
+                    self.d_inj_pos.ptr as *const i32,
+                    self.d_inj_kv_pos.ptr as *const i32,
                     n_tok as i32,
                     self.n_head as i32,
                     self.n_head_kv as i32,
@@ -567,7 +571,6 @@ impl UBTreeDrafter {
                 );
             }
         }
-        unsafe { rad_hip::hipStreamSynchronize(s) };
         self.ctx_len = pos0 + n_tok;
         Ok(())
     }
