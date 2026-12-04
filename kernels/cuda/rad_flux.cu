@@ -1616,6 +1616,11 @@ __global__ void rad_flux_swiglu_to_i8_cu_k(
     }
 }
 
+static __device__ __forceinline__ int8_t cu_q_i8_f(float f, float inv) {
+    int q = __float2int_rn(f * inv);
+    return (int8_t)(q > 127 ? 127 : (q < -127 ? -127 : q));
+}
+
 __global__ void rad_cu_f32_to_i8_row_k(const float* __restrict__ x, int8_t* __restrict__ xi8, float* __restrict__ sx, int k, int b) {
     int row = blockIdx.x;
     if (row >= b) return;
@@ -1644,11 +1649,7 @@ __global__ void rad_cu_f32_to_i8_row_k(const float* __restrict__ x, int8_t* __re
     char4* dst = reinterpret_cast<char4*>(xi8 + (size_t)row * k);
     for (int i = tid; i < k4; i += 256) {
         float4 v = x4[i];
-        auto qf = [inv](float f) -> int8_t {
-            int q = __float2int_rn(f * inv);
-            return (int8_t)(q > 127 ? 127 : (q < -127 ? -127 : q));
-        };
-        dst[i] = make_char4(qf(v.x), qf(v.y), qf(v.z), qf(v.w));
+        dst[i] = make_char4(cu_q_i8_f(v.x, inv), cu_q_i8_f(v.y, inv), cu_q_i8_f(v.z, inv), cu_q_i8_f(v.w, inv));
     }
 }
 

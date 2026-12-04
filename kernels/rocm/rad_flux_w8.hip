@@ -377,6 +377,11 @@ __global__ void rocm_flux_swiglu_to_i8_g256_k(
     xi8[(size_t)r * inner_dim + col] = (int8_t)q;
 }
 
+static __device__ __forceinline__ int8_t rocm_q_i8(float val, float qinv) {
+    int q = __float2int_rn(val * qinv);
+    return (int8_t)(q > 127 ? 127 : (q < -127 ? -127 : q));
+}
+
 __global__ void rocm_flux_adaln_m2_to_i8_g256_k(
     const float* __restrict__ x,
     const float* __restrict__ mod_vec,
@@ -457,12 +462,7 @@ __global__ void rocm_flux_adaln_m2_to_i8_g256_k(
             float gm = fmaxf(sm[g_local * 2], sm[g_local * 2 + 1]);
             float qinv = (gm > 1e-8f) ? (127.0f / gm) : 0.0f;
             if ((tid & 63) == 0 && g_idx < n_grp) sx_r[g_idx] = (gm > 1e-8f) ? (gm * (1.0f / 127.0f)) : 0.0f;
-            auto qf = [qinv](float val) -> int8_t {
-                int q = __float2int_rn(val * qinv);
-                if (q > 127) q = 127; else if (q < -127) q = -127;
-                return (int8_t)q;
-            };
-            int32_t pk = rocm_pack4_i8_w8(qf(yv.x), qf(yv.y), qf(yv.z), qf(yv.w));
+            int32_t pk = rocm_pack4_i8_w8(rocm_q_i8(yv.x, qinv), rocm_q_i8(yv.y, qinv), rocm_q_i8(yv.z, qinv), rocm_q_i8(yv.w, qinv));
             reinterpret_cast<int32_t*>(dst_r)[i] = pk;
         }
         __syncthreads();
