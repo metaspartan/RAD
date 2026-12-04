@@ -75,14 +75,14 @@ impl DsparkMtp {
 
 pub fn ngram_draft_cfg(history: &[i32], anchor: i32, max_k: usize, in_edit: bool) -> Option<Vec<i32>> {
     let n = history.len();
-    if n < 16 || max_k < 16 {
+    if n < 12 || max_k < 8 {
         return None;
     }
     let c = history[n - 1];
     let b = history[n - 2];
     let mut best_pos: Option<usize> = None;
     let mut best_len = 0usize;
-    let mut i = n.saturating_sub(17);
+    let mut i = n.saturating_sub(9);
     while i >= 4 {
         if history[i] == anchor && history[i - 1] == c && history[i - 2] == b {
             let mut mlen = 3usize;
@@ -90,7 +90,7 @@ pub fn ngram_draft_cfg(history: &[i32], anchor: i32, max_k: usize, in_edit: bool
             while mlen < lim && history[i - mlen] == history[n - mlen] {
                 mlen += 1;
             }
-            if mlen >= 8 && mlen > best_len {
+            if mlen >= 5 && mlen > best_len {
                 best_len = mlen;
                 best_pos = Some(i);
                 if mlen >= 16 {
@@ -104,13 +104,19 @@ pub fn ngram_draft_cfg(history: &[i32], anchor: i32, max_k: usize, in_edit: bool
     let cap_k = if in_edit {
         if best_len >= 12 {
             max_k
-        } else {
+        } else if best_len >= 8 {
             max_k.min(64)
+        } else {
+            max_k.min(16)
         }
     } else if best_len >= 12 {
         max_k.min(32)
-    } else {
+    } else if best_len >= 8 {
         max_k.min(16)
+    } else if best_len >= 6 {
+        max_k.min(12)
+    } else {
+        max_k.min(8)
     };
     let avail = (n - pos).min(cap_k);
     let take = if avail >= 256 {
@@ -123,6 +129,10 @@ pub fn ngram_draft_cfg(history: &[i32], anchor: i32, max_k: usize, in_edit: bool
         32
     } else if avail >= 16 {
         16
+    } else if avail >= 12 {
+        12
+    } else if avail >= 8 {
+        8
     } else {
         return None;
     };

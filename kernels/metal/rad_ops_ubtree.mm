@@ -1,6 +1,9 @@
 #include "rad_metal_rt.h"
 #include <stdint.h>
 
+extern "C" int hipMalloc(void** ptr, size_t size);
+extern "C" int hipFree(void* ptr);
+
 static inline uint32_t ubt_cdiv(int a, int b) {
     return (uint32_t)((a + b - 1) / b);
 }
@@ -14,7 +17,31 @@ struct UbtGqaTreeParams {
     int swa_window;
     float softcap;
     int has_anc;
+    int n_splits;
 };
+
+static void* g_mtl_ubt_sk_m = nullptr;
+static void* g_mtl_ubt_sk_l = nullptr;
+static void* g_mtl_ubt_sk_o = nullptr;
+static size_t g_mtl_ubt_sk_cap_ml = 0;
+static size_t g_mtl_ubt_sk_cap_o = 0;
+
+static void ensure_mtl_ubt_splitk(size_t need_ml, size_t need_o) {
+    if (need_ml > g_mtl_ubt_sk_cap_ml) {
+        if (g_mtl_ubt_sk_m) hipFree(g_mtl_ubt_sk_m);
+        if (g_mtl_ubt_sk_l) hipFree(g_mtl_ubt_sk_l);
+        size_t alloc_ml = need_ml < (32ULL * 32ULL * 16ULL) ? (32ULL * 32ULL * 16ULL) : need_ml;
+        hipMalloc(&g_mtl_ubt_sk_m, alloc_ml * sizeof(float));
+        hipMalloc(&g_mtl_ubt_sk_l, alloc_ml * sizeof(float));
+        g_mtl_ubt_sk_cap_ml = alloc_ml;
+    }
+    if (need_o > g_mtl_ubt_sk_cap_o) {
+        if (g_mtl_ubt_sk_o) hipFree(g_mtl_ubt_sk_o);
+        size_t alloc_o = need_o < (32ULL * 32ULL * 16ULL * 256ULL) ? (32ULL * 32ULL * 16ULL * 256ULL) : need_o;
+        hipMalloc(&g_mtl_ubt_sk_o, alloc_o * sizeof(float));
+        g_mtl_ubt_sk_cap_o = alloc_o;
+    }
+}
 
 struct UbtKvCompactParams {
     int pos0;
@@ -50,14 +77,28 @@ int rad_llm_gqa_tree(
 ) {
     (void)max_ctx;
     int gqa = n_head / n_head_kv;
-    UbtGqaTreeParams p{pos0, b, n_head, n_head_kv, dh, swa_window, softcap, d_tree_anc != nullptr ? 1 : 0};
+    uint32_t ny = ubt_cdiv(gqa * b, 8);
+    int span = pos0 + b;
+    if (swa_window > 0 && span > swa_window) span = swa_window;
+    if (span >= 48 && (uint32_t)n_head_kv * ny < 48u && dh <= 256) {
+        int n_splits = (span >= 1024 && (uint32_t)n_head_kv * ny <= 24u) ? 16 : (span >= 256 ? 8 : 4);
+        size_t need_ml = (size_t)b * (size_t)n_head * (size_t)n_splits;
+        ensure_mtl_ubt_splitk(need_ml, need_ml * (size_t)dh);
+        UbtGqaTreeParams p{pos0, b, n_head, n_head_kv, dh, swa_window, softcap, d_tree_anc != nullptr ? 1 : 0, n_splits};
+        const void* b1[7] = {q, kc, vc, d_tree_anc ? (const void*)d_tree_anc : (const void*)q, g_mtl_ubt_sk_m, g_mtl_ubt_sk_l, g_mtl_ubt_sk_o};
+        rad_mtl_dispatch(s, "mtl_llm_gqa_tree_splitk", (uint32_t)n_head_kv, ny, (uint32_t)n_splits, 256, 1, 1, b1, 7, &p, sizeof(p));
+        const void* b2[4] = {g_mtl_ubt_sk_m, g_mtl_ubt_sk_l, g_mtl_ubt_sk_o, out};
+        uint32_t rtpb = (uint32_t)(dh <= 64 ? 64 : (dh <= 128 ? 128 : 256));
+        rad_mtl_dispatch(s, "mtl_llm_gqa_tree_splitk_reduce", (uint32_t)n_head, (uint32_t)b, 1, rtpb, 1, 1, b2, 4, &p, sizeof(p));
+        return 0;
+    }
+    UbtGqaTreeParams p{pos0, b, n_head, n_head_kv, dh, swa_window, softcap, d_tree_anc != nullptr ? 1 : 0, 1};
     const void* bufs[5] = {q, kc, vc, d_tree_anc ? (const void*)d_tree_anc : (const void*)q, out};
     if (rad_mtl_has_nax() && dh == 256 && (pos0 + b) >= 64) {
         uint32_t ny_nax = ubt_cdiv(gqa * b, 32);
         rad_mtl_dispatch(s, "mtl_nax_llm_gqa_tree_d256", (uint32_t)n_head_kv, ny_nax, 1, 128, 1, 1, bufs, 5, &p, sizeof(p));
         return 0;
     }
-    uint32_t ny = ubt_cdiv(gqa * b, 8);
     rad_mtl_dispatch(s, "mtl_llm_gqa_tree", (uint32_t)n_head_kv, ny, 1, 256, 1, 1, bufs, 5, &p, sizeof(p));
     return 0;
 }
@@ -101,7 +142,7 @@ int rad_llm_gdn_recur_tree(
 ) {
     UbtGdnRecurParams p{n_k_heads, n_v_heads, head_dim, b, eps};
     const void* b1[9] = {qkv_conv, alpha, beta, ssm_a, ssm_dt, ssm_state, tree_ssm, d_tree_parent, out};
-    rad_mtl_dispatch(s, "mtl_llm_gdn_recur_tree", ubt_cdiv(head_dim, 16), (uint32_t)n_v_heads, 1, 128, 1, 1, b1, 9, &p, sizeof(p));
+    rad_mtl_dispatch(s, "mtl_llm_gdn_recur_tree", ubt_cdiv(head_dim, 32), (uint32_t)n_v_heads, 1, 128, 1, 1, b1, 9, &p, sizeof(p));
     const void* b2[3] = {out, z, ssm_norm};
     rad_mtl_dispatch(s, "mtl_llm_gdn_norm_gate_tree", (uint32_t)n_v_heads, (uint32_t)b, 1, 32, 1, 1, b2, 3, &p, sizeof(p));
     return 0;
@@ -118,7 +159,7 @@ int rad_llm_gdn_commit_path(
     rad_mtl_dispatch(s, "mtl_llm_gdn_commit_conv", ubt_cdiv(conv_dim, 256), 1, 1, 256, 1, 1, b1, 3, &pc, sizeof(pc));
     UbtGdnRecurParams pr{n_k_heads, n_v_heads, head_dim, n_acc, eps};
     const void* b2[7] = {qkv_conv, alpha, beta, ssm_a, ssm_dt, d_path, ssm_state};
-    rad_mtl_dispatch(s, "mtl_llm_gdn_commit_ssm", ubt_cdiv(head_dim, 16), (uint32_t)n_v_heads, 1, 128, 1, 1, b2, 7, &pr, sizeof(pr));
+    rad_mtl_dispatch(s, "mtl_llm_gdn_commit_ssm", ubt_cdiv(head_dim, 32), (uint32_t)n_v_heads, 1, 128, 1, 1, b2, 7, &pr, sizeof(pr));
     return 0;
 }
 

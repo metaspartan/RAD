@@ -6,6 +6,8 @@ pub enum ArchKind {
     Inkling2,
     Qwen3,
     Qwen3Moe,
+    Qwen4,
+    Qwen4Moe,
     Qwen2,
     Llama,
     Llama4,
@@ -107,6 +109,7 @@ pub struct LlmConfig {
     pub swiglu_alpha: f32,
     pub eos_token_ids: Vec<i32>,
     pub pad_token_id: i32,
+    pub n_nextn_layers: usize,
     pub layer_prefix: String,
     pub weight_prefix: String,
 }
@@ -145,8 +148,10 @@ impl LlmConfig {
     fn map_arch(name: &str) -> ArchKind {
         match name {
             "inkling2_loop" | "inkling2" => ArchKind::Inkling2,
-            "qwen3moe" | "qwen3_moe" | "qwen3_5_moe" | "qwen3_5_moe_text" | "qwen35moe" | "qwen3_8_moe" | "qwen3_8_next" | "qwen3_8_flash_next" | "qwen4_moe" | "qwen4exp" | "qwen4_exp" => ArchKind::Qwen3Moe,
-            "qwen3" | "qwen3vl" | "qwen3_vl" | "qwen3_vl_text" | "qwen35" | "qwen3_5" | "qwen3_5_text" | "qwen3_8" | "qwen3_8_text" | "qwen38" | "qwen4" | "qwen4_text" | "prism_hadamard_qwen35" => ArchKind::Qwen3,
+            "qwen4_moe" | "qwen4moe" | "qwen4_next" | "qwen4_vl_moe" | "qwen4exp" | "qwen4_exp" | "qwen4_moe_text" => ArchKind::Qwen4Moe,
+            "qwen4" | "qwen4_text" | "qwen4_vl" | "qwen4vl" | "qwen4_dense" => ArchKind::Qwen4,
+            "qwen3moe" | "qwen3_moe" | "qwen3_5_moe" | "qwen3_5_moe_text" | "qwen35moe" | "qwen3_8_moe" | "qwen3_8_next" | "qwen3_8_flash_next" | "ornith" | "ornith_moe" => ArchKind::Qwen3Moe,
+            "qwen3" | "qwen3vl" | "qwen3_vl" | "qwen3_vl_text" | "qwen35" | "qwen3_5" | "qwen3_5_text" | "qwen3_8" | "qwen3_8_text" | "qwen38" | "prism_hadamard_qwen35" => ArchKind::Qwen3,
             "qwen2" | "qwen2vl" | "qwen2_vl" | "qwen2_5_vl" => ArchKind::Qwen2,
             "gemma" | "gemma2" | "gemma3" | "gemma3_text" | "gemma3n" | "gemma4" | "gemma4_text" | "gemma4_moe" => ArchKind::Gemma,
             "llama4" | "llama4_text" => ArchKind::Llama4,
@@ -173,7 +178,15 @@ impl LlmConfig {
         let arch_str = g.kv_str("general.architecture").unwrap_or("llama").to_string();
         let arch = Self::map_arch(&arch_str);
         let p = arch_str.as_str();
-        let n_layer = g.kv_u64(&format!("{p}.block_count")).unwrap_or(32) as usize;
+        let mut n_layer = g.kv_u64(&format!("{p}.block_count")).unwrap_or(32) as usize;
+        let mut n_nextn_layers = 0usize;
+        while n_layer > 1 && g.has_tensor(&format!("blk.{}.nextn.eh_proj.weight", n_layer - 1)) {
+            n_layer -= 1;
+            n_nextn_layers += 1;
+        }
+        while g.has_tensor(&format!("blk.{}.nextn.eh_proj.weight", n_layer + n_nextn_layers)) {
+            n_nextn_layers += 1;
+        }
         let n_embd = g.kv_u64(&format!("{p}.embedding_length")).unwrap_or(2048) as usize;
         let n_ff = g.kv_u64(&format!("{p}.feed_forward_length")).unwrap_or(n_embd as u64 * 3) as usize;
         let n_head = g.kv_u64(&format!("{p}.attention.head_count")).unwrap_or(16) as usize;
@@ -340,7 +353,7 @@ impl LlmConfig {
             }
         }
         if eos.is_empty() {
-            eos.push(if matches!(arch, ArchKind::Qwen3 | ArchKind::Qwen3Moe | ArchKind::Qwen2) { 151645 } else { 2 });
+            eos.push(if matches!(arch, ArchKind::Qwen4 | ArchKind::Qwen4Moe) { 248046 } else if matches!(arch, ArchKind::Qwen3 | ArchKind::Qwen3Moe | ArchKind::Qwen2) { 151645 } else { 2 });
         }
         let pad_token_id = g.kv_u64("tokenizer.ggml.padding_token_id").unwrap_or(151643) as i32;
         Ok(Self {
@@ -416,6 +429,7 @@ impl LlmConfig {
             swiglu_alpha,
             eos_token_ids: eos,
             pad_token_id,
+            n_nextn_layers,
             layer_prefix: "blk.".to_string(),
             weight_prefix: String::new(),
         })
@@ -441,6 +455,7 @@ impl LlmConfig {
         let head_dim = tc["head_dim"].as_u64().map(|v| v as usize).unwrap_or(n_embd / n_head.max(1));
         let partial = tc
             .get("partial_rotary_factor")
+            .or_else(|| tc.get("rope_parameters").and_then(|r| r.get("partial_rotary_factor")))
             .and_then(|v| v.as_f64())
             .unwrap_or(1.0);
         let full_partial = tc
@@ -492,7 +507,7 @@ impl LlmConfig {
             String::new()
         };
         let layer_prefix = format!("{weight_prefix}layers.");
-        let has_qk_norm = st.has_tensor(&format!("{layer_prefix}0.self_attn.q_norm.weight"));
+        let has_qk_norm = (0..n_layer.min(8)).any(|i| st.has_tensor(&format!("{layer_prefix}{i}.self_attn.q_norm.weight")));
         let has_post_attn_norm = st.has_tensor(&format!("{layer_prefix}0.pre_feedforward_layernorm.weight"));
         let has_post_ffn_norm = st.has_tensor(&format!("{layer_prefix}0.post_feedforward_layernorm.weight"));
         let tie_word_embeddings = tc
@@ -500,7 +515,13 @@ impl LlmConfig {
             .or_else(|| root_cfg.get("tie_word_embeddings"))
             .and_then(|v| v.as_bool())
             .unwrap_or_else(|| !st.has_tensor("lm_head.weight") && !st.has_tensor("language_model.lm_head.weight"));
-        let norm_weight_offset = if arch == ArchKind::Gemma || tc.get("use_gemma_norm").and_then(|v| v.as_bool()).unwrap_or(false) { 1.0 } else { 0.0 };
+        let norm_weight_offset = if matches!(arch, ArchKind::Gemma | ArchKind::Qwen4 | ArchKind::Qwen4Moe)
+            || tc.get("use_gemma_norm").and_then(|v| v.as_bool()).unwrap_or(false)
+        {
+            1.0
+        } else {
+            0.0
+        };
         let embd_scale = if arch == ArchKind::Gemma { (n_embd as f32).sqrt() } else { 1.0 };
         let act_kind = match tc.get("hidden_act").and_then(|v| v.as_str()).unwrap_or("silu") {
             "gelu" | "gelu_pytorch_tanh" | "gelu_new" => ActKind::GeGlu,
@@ -612,18 +633,42 @@ impl LlmConfig {
         let qk_nope_head_dim = tc.get("qk_nope_head_dim").and_then(|v| v.as_u64()).unwrap_or(0) as usize;
         let qk_rope_head_dim = tc.get("qk_rope_head_dim").and_then(|v| v.as_u64()).unwrap_or(0) as usize;
         let v_head_dim = tc.get("v_head_dim").and_then(|v| v.as_u64()).unwrap_or(head_dim as u64) as usize;
-        let hc_mult = tc.get("hc_mult").or_else(|| tc.get("mhc_streams")).and_then(|v| v.as_u64()).unwrap_or(1) as usize;
-        let hc_low_rank = tc.get("hc_low_rank").and_then(|v| v.as_u64()).unwrap_or(0) as usize;
+        let hc_mult = tc
+            .get("hc_mult")
+            .or_else(|| tc.get("mhc_streams"))
+            .or_else(|| tc.get("hc_count"))
+            .and_then(|v| v.as_u64())
+            .unwrap_or(1) as usize;
+        let hc_low_rank = tc
+            .get("hc_low_rank")
+            .or_else(|| tc.get("hc_lowrank"))
+            .and_then(|v| v.as_u64())
+            .unwrap_or(0) as usize;
         let hc_sinkhorn_iters = tc.get("hc_sinkhorn_iters").and_then(|v| v.as_u64()).unwrap_or(20) as usize;
         let hc_eps = tc.get("hc_eps").and_then(|v| v.as_f64()).unwrap_or(1e-6) as f32;
-        let ple_layers = tc
-            .get("ple_layers")
-            .and_then(|v| v.as_array())
-            .map(|a| a.iter().filter_map(|x| x.as_u64().map(|u| u as usize)).collect())
-            .unwrap_or_default();
-        let ple_ngram_size = tc.get("ple_ngram_size").and_then(|v| v.as_u64()).unwrap_or(0) as usize;
-        let ple_dim = tc.get("embedding_length_per_layer_input").or_else(|| tc.get("ple_dim")).and_then(|v| v.as_u64()).unwrap_or(0) as usize;
-        let ple_conv_kernel = tc.get("ple_conv_kernel").and_then(|v| v.as_u64()).unwrap_or(0) as usize;
+        let ple_layers = if let Some(a) = tc.get("ple_layers").and_then(|v| v.as_array()) {
+            a.iter().filter_map(|x| x.as_u64().map(|u| u as usize)).collect()
+        } else if let Some(a) = tc.get("ple_layer_ids").and_then(|v| v.as_array()) {
+            a.iter().filter_map(|x| x.as_u64().and_then(|u| u.checked_sub(1)).map(|u| u as usize)).collect()
+        } else {
+            Vec::new()
+        };
+        let ple_ngram_size = tc
+            .get("ple_ngram_size")
+            .or_else(|| tc.get("ngram_size"))
+            .and_then(|v| v.as_u64())
+            .unwrap_or(0) as usize;
+        let ple_dim = tc
+            .get("embedding_length_per_layer_input")
+            .or_else(|| tc.get("ple_dim"))
+            .or_else(|| tc.get("ple_embed_dim"))
+            .and_then(|v| v.as_u64())
+            .unwrap_or(0) as usize;
+        let ple_conv_kernel = tc
+            .get("ple_conv_kernel")
+            .or_else(|| tc.get("ple_conv_kernel_size"))
+            .and_then(|v| v.as_u64())
+            .unwrap_or(0) as usize;
         let kda_head_dim = tc.get("kda_head_dim").or_else(|| tc.get("linear_key_head_dim")).and_then(|v| v.as_u64()).unwrap_or(0) as usize;
         let ssm_d_conv = tc.get("conv_kernel").or_else(|| tc.get("linear_conv_kernel_dim")).and_then(|v| v.as_u64()).unwrap_or(0) as usize;
         let ssm_state_size = tc.get("linear_key_head_dim").or_else(|| tc.get("linear_value_head_dim")).and_then(|v| v.as_u64()).unwrap_or(0) as usize;
@@ -668,13 +713,23 @@ impl LlmConfig {
             }
         }
         if eos.is_empty() {
-            eos.push(if matches!(arch, ArchKind::Qwen3 | ArchKind::Qwen3Moe | ArchKind::Qwen2) { 151645 } else { 2 });
+            eos.push(if matches!(arch, ArchKind::Qwen4 | ArchKind::Qwen4Moe) { 248046 } else if matches!(arch, ArchKind::Qwen3 | ArchKind::Qwen3Moe | ArchKind::Qwen2) { 151645 } else { 2 });
         }
         let pad_token_id = tc
             .get("pad_token_id")
             .or_else(|| root_cfg.get("pad_token_id"))
             .and_then(|v| v.as_i64())
             .unwrap_or(151643) as i32;
+        let mut n_nextn_layers = tc
+            .get("num_nextn_predict_layers")
+            .or_else(|| tc.get("mtp_num_hidden_layers"))
+            .and_then(|v| v.as_u64())
+            .unwrap_or(0) as usize;
+        if n_nextn_layers == 0
+            && (st.has_tensor("mtp.fc_embedding.weight") || st.has_tensor("mtp.fc.weight"))
+        {
+            n_nextn_layers = 1;
+        }
         Ok(Self {
             arch,
             arch_name: mt.to_string(),
@@ -748,6 +803,7 @@ impl LlmConfig {
             swiglu_alpha,
             eos_token_ids: eos,
             pad_token_id,
+            n_nextn_layers,
             layer_prefix,
             weight_prefix,
         })

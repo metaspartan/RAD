@@ -1846,8 +1846,8 @@ extern "C" __global__ void rad_llm_gdn_recur_k(
     int r1 = min(row0 + 1, head_dim - 1);
     int r2 = min(row0 + 2, head_dim - 1);
     int r3 = min(row0 + 3, head_dim - 1);
-    int hk = hv % n_k_heads;
-    int q_dim = n_k_heads * head_dim;
+    int nk = n_k_heads < 0 ? -n_k_heads : n_k_heads; int hk = n_k_heads < 0 ? hv / (n_v_heads / nk) : hv % nk;
+    int q_dim = nk * head_dim;
     int v_dim = n_v_heads * head_dim;
     int conv_dim = q_dim * 2 + v_dim;
     float q_scale = rsqrtf((float)head_dim);

@@ -606,8 +606,44 @@ extern "C" __global__ void gemv_q4_b1_w32_k(const uint8_t* __restrict__ W,
     }
 }
 
+extern "C" __global__ void gemv_q4_b1_row_k(const uint8_t* __restrict__ W,
+                                            const q8_1_blk* __restrict__ Xq,
+                                            float* __restrict__ Y,
+                                            int n, int k) {
+    int row = blockIdx.x;
+    if (row >= n) return;
+    int tid = threadIdx.x;
+    int wid = tid >> 5;
+    int lane = tid & 31;
+    int nw = blockDim.x >> 5;
+    int nblk = k >> 5;
+    size_t rbytes = q4_soa_row_bytes(nblk);
+    const uint8_t* wr = W + (size_t)row * rbytes;
+    const uint4* q = reinterpret_cast<const uint4*>(wr);
+    const __half* d = reinterpret_cast<const __half*>(wr + (size_t)nblk * 16);
+    float acc = 0.0f;
+    for (int b = tid; b < nblk; b += blockDim.x) {
+        acc += dot_q4_soa_q8_1_blk(q[b], __half2float(d[b]), Xq[b]);
+    }
+    acc = s_warp_sum32(acc);
+    __shared__ float sm[8];
+    if (lane == 0) sm[wid] = acc;
+    __syncthreads();
+    if (tid == 0) {
+        float tot = 0.0f;
+        for (int w = 0; w < nw; ++w) tot += sm[w];
+        Y[row] = tot;
+    }
+}
+
 extern "C" int rad_gemv_q4_b1(hipStream_t s, const uint8_t* W, const void* Xq, float* Y, int n, int k) {
-    if ((k >> 5) > 96) {
+    int nblk = k >> 5;
+    if (n <= 512 && nblk >= 64) {
+        int tpb = (nblk >= 192) ? 256 : ((nblk >= 96) ? 128 : 64);
+        gemv_q4_b1_row_k<<<dim3(n), dim3(tpb), 0, s>>>(W, (const q8_1_blk*)Xq, Y, n, k);
+        return 0;
+    }
+    if (nblk > 96) {
         gemv_q4_b1_w32_k<<<dim3((n + 7) / 8), dim3(128), 0, s>>>(W, (const q8_1_blk*)Xq, Y, n, k);
         return 0;
     }

@@ -1,4 +1,4 @@
-use rad_core::{ArchKind, QwenMtpDrafter, StandardLlm, SuffixIndex, UBTreeDrafter};
+use rad_core::{ArchKind, MtpPrefixSnap, QwenMtpDrafter, StandardLlm, StdPrefixSnap, SuffixIndex, UBTreeDrafter};
 use std::sync::atomic::Ordering;
 use std::sync::Arc;
 use std::time::Instant;
@@ -12,16 +12,181 @@ pub(crate) fn format_prompt_for_arch(
     messages: &[ChatMessage],
     thinking: bool,
 ) -> String {
+    format_prompt_for_arch_with_tools(arch, messages, None, thinking).0
+}
+
+fn render_qwen4_tool_calls(tool_calls: &[serde_json::Value]) -> String {
+    let mut s = String::new();
+    for tc in tool_calls {
+        let fn_obj = tc.get("function").unwrap_or(tc);
+        let name = fn_obj.get("name").and_then(|v| v.as_str()).unwrap_or("");
+        let args_val = fn_obj
+            .get("arguments")
+            .or_else(|| fn_obj.get("args"))
+            .cloned()
+            .unwrap_or(serde_json::Value::Null);
+        let args_obj = match args_val {
+            serde_json::Value::String(ref st) => serde_json::from_str::<serde_json::Value>(st).unwrap_or(serde_json::Value::Null),
+            other => other,
+        };
+        s.push_str("<tool_call>\n<function=");
+        s.push_str(name);
+        s.push_str(">\n");
+        if let Some(map) = args_obj.as_object() {
+            for (k, v) in map {
+                s.push_str("<parameter=");
+                s.push_str(k);
+                s.push_str(">\n");
+                match v {
+                    serde_json::Value::String(vs) => s.push_str(vs),
+                    other => s.push_str(&serde_json::to_string(other).unwrap_or_default()),
+                }
+                s.push_str("\n</parameter>\n");
+            }
+        }
+        s.push_str("</function>\n</tool_call>");
+    }
+    s
+}
+
+fn render_qwen3_tool_calls(tool_calls: &[serde_json::Value]) -> String {
+    let mut s = String::new();
+    for tc in tool_calls {
+        let fn_obj = tc.get("function").unwrap_or(tc);
+        let name = fn_obj.get("name").and_then(|v| v.as_str()).unwrap_or("");
+        let args_val = fn_obj
+            .get("arguments")
+            .or_else(|| fn_obj.get("args"))
+            .cloned()
+            .unwrap_or_else(|| serde_json::json!({}));
+        let args_obj = match args_val {
+            serde_json::Value::String(ref st) => serde_json::from_str::<serde_json::Value>(st).unwrap_or_else(|_| serde_json::json!({})),
+            other => other,
+        };
+        s.push_str("<tool_call>\n");
+        s.push_str(&serde_json::json!({"name": name, "arguments": args_obj}).to_string());
+        s.push_str("\n</tool_call>\n");
+    }
+    s
+}
+
+fn render_tool_defs_block(tools: &[serde_json::Value], qwen4_xml: bool) -> (String, Vec<String>) {
+    let mut names = Vec::new();
+    let mut s = String::from("# Tools\n\nYou may call one or more functions to assist with the user query.\n\nYou are provided with function signatures within <tools></tools> XML tags:\n<tools>\n");
+    for t in tools {
+        let fn_obj = t.get("function").unwrap_or(t);
+        if let Some(n) = fn_obj.get("name").and_then(|v| v.as_str()) {
+            names.push(n.to_string());
+        }
+        if t.get("type").and_then(|v| v.as_str()) == Some("function") && t.get("function").is_some() {
+            s.push_str(&t.to_string());
+        } else if let Some(f) = t.get("function") {
+            s.push_str(&serde_json::json!({"type": "function", "function": f}).to_string());
+        } else {
+            s.push_str(&serde_json::json!({"type": "function", "function": t}).to_string());
+        }
+        s.push('\n');
+    }
+    if qwen4_xml {
+        s.push_str("</tools>\n\nIf you choose to call a function, use exactly this format:\n<tool_call>\n<function={function-name}>\n<parameter={parameter-name}>\n{parameter-value}\n</parameter>\n</function>\n</tool_call>");
+    } else {
+        s.push_str("</tools>\n\nFor each function call, return a json object with function name and arguments within <tool_call></tool_call> XML tags:\n<tool_call>\n{\"name\": <function-name>, \"arguments\": <args-json-object>}\n</tool_call>");
+    }
+    (s, names)
+}
+
+pub(crate) fn format_prompt_for_arch_with_tools(
+    arch: ArchKind,
+    messages: &[ChatMessage],
+    tools: Option<&[serde_json::Value]>,
+    thinking: bool,
+) -> (String, Vec<String>, Vec<String>) {
+    let mut images = Vec::new();
     match arch {
-        ArchKind::Inkling2 => crate::prompt::format_prompt(messages, thinking),
-        ArchKind::Lfm => {
-            let mut out = String::from("<|startoftext|>");
+        ArchKind::Inkling2 => crate::prompt::format_prompt_with_tools(messages, tools, thinking),
+        ArchKind::Qwen4 | ArchKind::Qwen4Moe => {
+            let mut allowed = Vec::new();
+            let mut out = String::new();
+            let effort = if thinking { "medium" } else { "off" };
+            out.push_str("<|im_start|>system\nReasoning effort is set to ");
+            out.push_str(effort);
+            out.push('.');
+            if let Some(ts) = tools {
+                if !ts.is_empty() {
+                    let (tb, names) = render_tool_defs_block(ts, true);
+                    allowed = names;
+                    out.push_str("\n\n");
+                    out.push_str(&tb);
+                }
+            }
+            out.push_str("<|im_end|>\n");
             for m in messages {
-                let text = crate::prompt::msg_text_and_images(&m.content, &mut Vec::new());
+                let role = if m.role == "developer" { "system" } else { m.role.as_str() };
+                let text = crate::prompt::msg_text_and_images(&m.content, &mut images);
+                match role {
+                    "system" | "user" => {
+                        out.push_str("<|im_start|>");
+                        out.push_str(role);
+                        out.push('\n');
+                        out.push_str(&text);
+                        out.push_str("<|im_end|>\n");
+                    }
+                    "assistant" => {
+                        let rc = m.reasoning_content.as_deref().unwrap_or("").trim();
+                        out.push_str("<|im_start|>assistant\n<think>");
+                        out.push_str(rc);
+                        out.push_str("</think>");
+                        out.push_str(text.trim());
+                        if let Some(ref tcs) = m.tool_calls {
+                            if !tcs.is_empty() {
+                                out.push_str(&render_qwen4_tool_calls(tcs));
+                            }
+                        }
+                        out.push_str("<|im_end|>\n");
+                    }
+                    "tool" => {
+                        out.push_str("<|im_start|>tool\n");
+                        out.push_str(&text);
+                        out.push_str("\n<|im_end|>\n");
+                    }
+                    other => {
+                        out.push_str("<|im_start|>");
+                        out.push_str(other);
+                        out.push('\n');
+                        out.push_str(&text);
+                        out.push_str("<|im_end|>\n");
+                    }
+                }
+            }
+            out.push_str("<|im_start|>assistant\n<think>");
+            if !thinking {
+                out.push_str("</think>");
+            }
+            (out, images, allowed)
+        }
+        ArchKind::Lfm => {
+            let mut allowed = Vec::new();
+            let mut out = String::from("<|startoftext|>");
+            if let Some(ts) = tools {
+                if !ts.is_empty() {
+                    let (tb, names) = render_tool_defs_block(ts, false);
+                    allowed = names;
+                    out.push_str("<|im_start|>system\n");
+                    out.push_str(&tb);
+                    out.push_str("<|im_end|>\n");
+                }
+            }
+            for m in messages {
+                let text = crate::prompt::msg_text_and_images(&m.content, &mut images);
                 out.push_str("<|im_start|>");
                 out.push_str(&m.role);
                 out.push('\n');
                 out.push_str(&text);
+                if let Some(ref tcs) = m.tool_calls {
+                    if !tcs.is_empty() {
+                        out.push_str(&render_qwen3_tool_calls(tcs));
+                    }
+                }
                 out.push_str("<|im_end|>\n");
             }
             out.push_str("<|im_start|>assistant\n");
@@ -30,28 +195,74 @@ pub(crate) fn format_prompt_for_arch(
             } else {
                 out.push_str("<think></think>");
             }
-            out
+            (out, images, allowed)
         }
         ArchKind::Qwen3 | ArchKind::Qwen3Moe | ArchKind::Qwen2 | ArchKind::Phi4 | ArchKind::Olmo | ArchKind::MiniMax | ArchKind::Ernie5 | ArchKind::Bonsai => {
+            let mut allowed = Vec::new();
             let mut out = String::new();
-            for m in messages {
-                let text = crate::prompt::msg_text_and_images(&m.content, &mut Vec::new());
-                out.push_str("<|im_start|>");
-                out.push_str(&m.role);
-                out.push('\n');
-                out.push_str(&text);
-                out.push_str("<|im_end|>\n");
+            let mut tool_block: Option<String> = None;
+            if let Some(ts) = tools {
+                if !ts.is_empty() {
+                    let (tb, names) = render_tool_defs_block(ts, false);
+                    allowed = names;
+                    tool_block = Some(tb);
+                }
+            }
+            let mut injected = false;
+            if let Some(first) = messages.first() {
+                if first.role == "system" || first.role == "developer" {
+                    let text = crate::prompt::msg_text_and_images(&first.content, &mut images);
+                    out.push_str("<|im_start|>system\n");
+                    out.push_str(&text);
+                    if let Some(ref tb) = tool_block {
+                        out.push_str("\n\n");
+                        out.push_str(tb);
+                    }
+                    out.push_str("<|im_end|>\n");
+                    injected = true;
+                }
+            }
+            if !injected {
+                if let Some(ref tb) = tool_block {
+                    out.push_str("<|im_start|>system\n");
+                    out.push_str(tb);
+                    out.push_str("<|im_end|>\n");
+                }
+            }
+            let start_idx = if injected { 1 } else { 0 };
+            for m in &messages[start_idx..] {
+                let text = crate::prompt::msg_text_and_images(&m.content, &mut images);
+                let role = if m.role == "developer" { "system" } else { m.role.as_str() };
+                if role == "tool" {
+                    out.push_str("<|im_start|>user\n<tool_response>\n");
+                    out.push_str(&text);
+                    out.push_str("\n</tool_response><|im_end|>\n");
+                } else {
+                    out.push_str("<|im_start|>");
+                    out.push_str(role);
+                    out.push('\n');
+                    out.push_str(&text);
+                    if let Some(ref tcs) = m.tool_calls {
+                        if !tcs.is_empty() {
+                            if !text.is_empty() {
+                                out.push('\n');
+                            }
+                            out.push_str(&render_qwen3_tool_calls(tcs));
+                        }
+                    }
+                    out.push_str("<|im_end|>\n");
+                }
             }
             out.push_str("<|im_start|>assistant\n");
             if !thinking && matches!(arch, ArchKind::Qwen3 | ArchKind::Qwen3Moe | ArchKind::Bonsai) {
                 out.push_str("<think>\n\n</think>\n\n");
             }
-            out
+            (out, images, allowed)
         }
         ArchKind::GlmDsa | ArchKind::Glm5Next => {
             let mut out = String::from("[gMASK]<sop>");
             for m in messages {
-                let text = crate::prompt::msg_text_and_images(&m.content, &mut Vec::new());
+                let text = crate::prompt::msg_text_and_images(&m.content, &mut images);
                 out.push_str("<|");
                 out.push_str(&m.role);
                 out.push_str("|>\n");
@@ -61,12 +272,12 @@ pub(crate) fn format_prompt_for_arch(
             if !thinking {
                 out.push_str("<think></think>");
             }
-            out
+            (out, images, Vec::new())
         }
         ArchKind::Llama | ArchKind::Llama4 | ArchKind::Mistral | ArchKind::Mixtral | ArchKind::DeepSeek | ArchKind::Glm4 | ArchKind::GptOss | ArchKind::Cohere => {
             let mut out = String::from("<|begin_of_text|>");
             for m in messages {
-                let text = crate::prompt::msg_text_and_images(&m.content, &mut Vec::new());
+                let text = crate::prompt::msg_text_and_images(&m.content, &mut images);
                 out.push_str("<|start_header_id|>");
                 out.push_str(&m.role);
                 out.push_str("<|end_header_id|>\n\n");
@@ -74,12 +285,12 @@ pub(crate) fn format_prompt_for_arch(
                 out.push_str("<|eot_id|>");
             }
             out.push_str("<|start_header_id|>assistant<|end_header_id|>\n\n");
-            out
+            (out, images, Vec::new())
         }
         ArchKind::Gemma => {
             let mut out = String::from("<bos>");
             for m in messages {
-                let text = crate::prompt::msg_text_and_images(&m.content, &mut Vec::new());
+                let text = crate::prompt::msg_text_and_images(&m.content, &mut images);
                 let role = if m.role == "assistant" { "model" } else { "user" };
                 out.push_str("<start_of_turn>");
                 out.push_str(role);
@@ -88,7 +299,7 @@ pub(crate) fn format_prompt_for_arch(
                 out.push_str("<end_of_turn>\n");
             }
             out.push_str("<start_of_turn>model\n");
-            out
+            (out, images, Vec::new())
         }
     }
 }
@@ -105,6 +316,74 @@ struct StdActiveSlot {
     grammar: Option<JsonGrammarState>,
     recent: Vec<i32>,
     started_at: Instant,
+}
+
+struct PrefixEntry {
+    target: StdPrefixSnap,
+    mtp: Option<MtpPrefixSnap>,
+}
+
+fn find_system_checkpoint(prompt_ids: &[i32], stop_ids: &[i32]) -> Option<usize> {
+    let n = prompt_ids.len();
+    if n < 256 || stop_ids.is_empty() {
+        return None;
+    }
+    let sys_hdr = if n >= 2 { Some((prompt_ids[0], prompt_ids[1])) } else { None };
+    let mut best: Option<usize> = None;
+    let mut i = 0usize;
+    while i < n {
+        if i >= 128 && i + 8 < n && stop_ids.contains(&prompt_ids[i]) {
+            best = Some(i + 1);
+            let mut next = i + 1;
+            while next < n && (prompt_ids[next] == 198 || prompt_ids[next] == 271) {
+                next += 1;
+            }
+            if let Some((h0, h1)) = sys_hdr {
+                if next + 2 < n && prompt_ids[next] == h0 && prompt_ids[next + 1] == h1 {
+                    i = next + 2;
+                    continue;
+                }
+            }
+            break;
+        }
+        i += 1;
+    }
+    best
+}
+
+fn pick_prefix_entry<'a>(
+    sys_snaps: &'a [PrefixEntry],
+    last_snap: &'a Option<PrefixEntry>,
+    prompt_ids: &[i32],
+    need_mtp: bool,
+) -> Option<&'a PrefixEntry> {
+    let n = prompt_ids.len();
+    let mut best: Option<&PrefixEntry> = None;
+    for cand in last_snap.iter().chain(sys_snaps.iter()) {
+        let len = cand.target.tokens.len();
+        if len >= 64 && len < n && (!need_mtp || cand.mtp.is_some()) && prompt_ids.starts_with(&cand.target.tokens) {
+            if best.map(|b| len > b.target.tokens.len()).unwrap_or(true) {
+                best = Some(cand);
+            }
+        }
+    }
+    best
+}
+
+fn push_sys_snap(sys_snaps: &mut Vec<PrefixEntry>, entry: PrefixEntry) {
+    if let Some(pos) = sys_snaps.iter().position(|e| e.target.tokens == entry.target.tokens) {
+        sys_snaps[pos] = entry;
+        return;
+    }
+    if sys_snaps.len() >= 4 {
+        if let Some((min_i, _)) = sys_snaps.iter().enumerate().min_by_key(|(_, e)| e.target.tokens.len()) {
+            if entry.target.tokens.len() >= sys_snaps[min_i].target.tokens.len() {
+                sys_snaps[min_i] = entry;
+            }
+        }
+        return;
+    }
+    sys_snaps.push(entry);
 }
 
 pub(crate) fn run_standard_worker(
@@ -126,10 +405,13 @@ pub(crate) fn run_standard_worker(
         && mtp.is_none()
         && engine.supports_suffix_spec()
         && std::env::var("RAD_SUFFIX_SPEC").map(|v| v != "0").unwrap_or(true);
+    let prefix_cache_enabled = std::env::var("RAD_PREFIX_CACHE").map(|v| v != "0").unwrap_or(true);
     let max_seqs = engine.enable_multi(want_seqs).unwrap_or(1);
     let mut free_seqs: Vec<usize> = (0..max_seqs).rev().collect();
     let mut active: Vec<StdActiveSlot> = Vec::new();
     let mut pending: Vec<GenJob> = Vec::new();
+    let mut sys_snaps: Vec<PrefixEntry> = Vec::new();
+    let mut last_snap: Option<PrefixEntry> = None;
 
     loop {
         if active.is_empty() && pending.is_empty() {
@@ -162,6 +444,7 @@ pub(crate) fn run_standard_worker(
             };
             let mut ubtree_synced = false;
             let mut mtp_synced = false;
+            let mut cached_n = 0usize;
             let mut cur_tok = if seq == 0 && greedy && active.is_empty() && ubtree.is_some() {
                 let dr = ubtree.as_mut().unwrap();
                 dr.reset();
@@ -182,8 +465,49 @@ pub(crate) fn run_standard_worker(
                 }
             } else if seq == 0 && !job.json_grammar && active.is_empty() && mtp.is_some() {
                 let md = mtp.as_mut().unwrap();
-                match engine.prefill_for_mtp(&job.prompt_ids) {
-                    Ok((t_arg, d_hid)) => {
+                let mut start_pos = 0usize;
+                let mut prev_hid: Option<Vec<u8>> = None;
+                if prefix_cache_enabled {
+                    if let Some(hit) = pick_prefix_entry(&sys_snaps, &last_snap, &job.prompt_ids, true) {
+                        if engine.restore_prefix_snapshot(&hit.target).is_ok() {
+                            if let Some(ref ms) = hit.mtp {
+                                if md.restore_prefix_snapshot(ms).is_ok() {
+                                    start_pos = hit.target.tokens.len();
+                                    cached_n = start_pos;
+                                    prev_hid = Some(hit.target.last_hid_host.clone());
+                                    metrics.prefix_cache_hits_total.fetch_add(1, Ordering::Relaxed);
+                                    metrics.prefix_cache_tokens_saved_total.fetch_add(start_pos as u64, Ordering::Relaxed);
+                                }
+                            }
+                        }
+                    }
+                }
+                let mut stop_cand = engine.cfg.eos_token_ids.clone();
+                stop_cand.extend_from_slice(&[248046, 151645, 128009]);
+                let cp_pos = if prefix_cache_enabled {
+                    find_system_checkpoint(&job.prompt_ids, &stop_cand).filter(|&cp| cp > start_pos)
+                } else {
+                    None
+                };
+                match engine.prefill_from_pos_with_mtp(Some(md), &job.prompt_ids, start_pos, prev_hid.as_deref(), cp_pos) {
+                    Ok((t_arg, d_last_hid, saved_cp)) => {
+                        if let Some((ts, ms)) = saved_cp {
+                            push_sys_snap(&mut sys_snaps, PrefixEntry { target: ts, mtp: ms });
+                        }
+                        if prefix_cache_enabled && prompt_n >= 128 && prompt_n <= 131072 {
+                            let keep_last = last_snap
+                                .as_ref()
+                                .map(|l| prompt_n >= 1024 || l.target.tokens.len() < 4096)
+                                .unwrap_or(true);
+                            if keep_last {
+                                if let (Ok(ts), Ok(ms)) = (
+                                    engine.save_prefix_snapshot(&job.prompt_ids, d_last_hid.ptr as *const f32),
+                                    md.save_prefix_snapshot(prompt_n.saturating_sub(1)),
+                                ) {
+                                    last_snap = Some(PrefixEntry { target: ts, mtp: Some(ms) });
+                                }
+                            }
+                        }
                         let first = if greedy {
                             t_arg
                         } else if (job.sampling.repetition_penalty - 1.0).abs() < 1e-4 {
@@ -203,10 +527,43 @@ pub(crate) fn run_standard_worker(
                         } else {
                             t_arg
                         };
-                        if md.prefill_from_target(&mut engine, &job.prompt_ids, first, &d_hid).is_ok() {
+                        if md.prefill_chunk_from_target(&engine, &[first], d_last_hid.ptr as *const f32, prompt_n - 1, true).is_ok() {
+                            md.index_suffix_prompt(&job.prompt_ids, first);
                             mtp_synced = true;
                         }
                         first
+                    }
+                    Err(e) => {
+                        let _ = job.tx.send(GenEvent::Error(format!("prefill error: {e}")));
+                        engine.reset_seq(seq);
+                        free_seqs.push(seq);
+                        continue;
+                    }
+                }
+            } else if seq == 0 && active.is_empty() && prefix_cache_enabled {
+                let mut start_pos = 0usize;
+                if let Some(hit) = pick_prefix_entry(&sys_snaps, &last_snap, &job.prompt_ids, false) {
+                    if engine.restore_prefix_snapshot(&hit.target).is_ok() {
+                        start_pos = hit.target.tokens.len();
+                        cached_n = start_pos;
+                        metrics.prefix_cache_hits_total.fetch_add(1, Ordering::Relaxed);
+                        metrics.prefix_cache_tokens_saved_total.fetch_add(start_pos as u64, Ordering::Relaxed);
+                    }
+                }
+                let mut stop_cand = engine.cfg.eos_token_ids.clone();
+                stop_cand.extend_from_slice(&[248046, 151645, 128009]);
+                let cp_pos = find_system_checkpoint(&job.prompt_ids, &stop_cand).filter(|&cp| cp > start_pos);
+                match engine.prefill_from_pos_with_mtp(None, &job.prompt_ids, start_pos, None, cp_pos) {
+                    Ok((t, d_last_hid, saved_cp)) => {
+                        if let Some((ts, ms)) = saved_cp {
+                            push_sys_snap(&mut sys_snaps, PrefixEntry { target: ts, mtp: ms });
+                        }
+                        if prompt_n >= 128 && prompt_n <= 131072 {
+                            if let Ok(ts) = engine.save_prefix_snapshot(&job.prompt_ids, d_last_hid.ptr as *const f32) {
+                                last_snap = Some(PrefixEntry { target: ts, mtp: None });
+                            }
+                        }
+                        t
                     }
                     Err(e) => {
                         let _ = job.tx.send(GenEvent::Error(format!("prefill error: {e}")));
@@ -248,7 +605,7 @@ pub(crate) fn run_standard_worker(
                 }
             }
             let pp_ms = tp.elapsed().as_secs_f64() * 1000.0;
-            let _ = job.tx.send(GenEvent::Prefill { prompt_n, cached_n: 0, pp_ms });
+            let _ = job.tx.send(GenEvent::Prefill { prompt_n, cached_n, pp_ms });
             metrics.prompt_tokens_total.fetch_add(prompt_n as u64, Ordering::Relaxed);
             let suffix = if suffix_enabled && grammar.is_none() {
                 let mut si = SuffixIndex::new();

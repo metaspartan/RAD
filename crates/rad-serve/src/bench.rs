@@ -20,8 +20,9 @@ fn run_bench_standard(opts: &CliOpts, tok_path: &str, arch: ArchKind) -> anyhow:
     let t0 = Instant::now();
     let tokenizer = load_tokenizer_auto(tok_path)?;
     let mut engine = StandardLlm::load(Path::new(&opts.model), opts.ctx.max(4096), opts.prefer_q4)?;
+    let ubt_path = opts.ubtree.as_deref().or(opts.dflash2.as_deref());
     let mut ubt = if opts.use_spec {
-        if let Some(ref up) = opts.ubtree {
+        if let Some(up) = ubt_path {
             if Path::new(up).exists() {
                 Some(UBTreeDrafter::load(Path::new(up), opts.ctx.max(4096), opts.prefer_q4)?)
             } else {
@@ -33,10 +34,12 @@ fn run_bench_standard(opts: &CliOpts, tok_path: &str, arch: ArchKind) -> anyhow:
     } else {
         None
     };
+    let auto_mtp = engine.cfg.n_nextn_layers > 0 && std::env::var("RAD_AUTO_MTP").map(|v| v != "0").unwrap_or(true);
+    let mtp_path = opts.mtp.as_deref().or(if auto_mtp { Some(opts.model.as_str()) } else { None });
     let mut mtp = if opts.use_spec && ubt.is_none() {
-        if let Some(ref mp) = opts.mtp {
+        if let Some(mp) = mtp_path {
             if Path::new(mp).exists() {
-                Some(QwenMtpDrafter::load(Path::new(mp), &engine, opts.prefer_q4)?)
+                QwenMtpDrafter::load(Path::new(mp), &engine, opts.prefer_q4).ok()
             } else {
                 None
             }
@@ -47,8 +50,8 @@ fn run_bench_standard(opts: &CliOpts, tok_path: &str, arch: ArchKind) -> anyhow:
         None
     };
     let load_s = t0.elapsed().as_secs_f64();
-    let spec_mode = if ubt.is_some() {
-        "ubtree+suffix"
+    let spec_mode = if let Some(ref dr) = ubt {
+        if dr.is_pure_dflash { "dflash+suffix" } else { "ubtree+suffix" }
     } else if mtp.is_some() {
         "mtp+suffix"
     } else if opts.use_spec && engine.supports_suffix_spec() && std::env::var("RAD_SUFFIX_SPEC").map(|v| v != "0").unwrap_or(true) {
@@ -182,8 +185,9 @@ fn run_bench_standard(opts: &CliOpts, tok_path: &str, arch: ArchKind) -> anyhow:
         for (a, b) in ar_toks.iter().zip(ub_toks.iter()) {
             if a == b { exact_match += 1; } else { break; }
         }
+        let dr_tag = if dr.is_pure_dflash { "DFlash" } else { "UBTree" };
         println!(
-            "| Greedy Parity (AR vs UBTree) | {}/{} exact | nodes={n_nodes}{} |",
+            "| Greedy Parity (AR vs {dr_tag}) | {}/{} exact | nodes={n_nodes}{} |",
             exact_match,
             ar_toks.len(),
             if exact_match < ar_toks.len() {
@@ -275,8 +279,9 @@ fn run_bench_standard(opts: &CliOpts, tok_path: &str, arch: ArchKind) -> anyhow:
             let tps = gen as f64 / t1.elapsed().as_secs_f64();
             let avg_e = gen as f64 / rounds.max(1) as f64;
             let speedup = tps / tg128_tps.max(1e-6);
+            let dr_tag = if dr.is_pure_dflash { "DFlash" } else { "UBTree" };
             println!(
-                "| Single-User {label} (UBTree N={n_nodes}) | {:.1} tok/s ({:.2}x) | emit={:.2}, draft={:.2}ms, verify={:.2}ms, commit+inj={:.2}ms |",
+                "| Single-User {label} ({dr_tag} N={n_nodes}) | {:.1} tok/s ({:.2}x) | emit={:.2}, draft={:.2}ms, verify={:.2}ms, commit+inj={:.2}ms |",
                 tps, speedup, avg_e, d_ms / rounds.max(1) as f64, v_ms / rounds.max(1) as f64, ci_ms / rounds.max(1) as f64
             );
         }
@@ -552,6 +557,34 @@ fn run_bench_standard(opts: &CliOpts, tok_path: &str, arch: ArchKind) -> anyhow:
                 "| Single-User {label} (SuffixSpec) | {:.1} tok/s ({:.2}x) | emit={:.2}, suffix_hits={hits}/{rounds} |",
                 tps, speedup, avg_e
             );
+        }
+    }
+    let max_m = engine.enable_multi(8)?;
+    if max_m >= 4 {
+        let mp = format_prompt_for_arch(
+            arch,
+            &[ChatMessage { role: "user".into(), content: json!("Show me a Python implementation of quicksort and mergesort."), tool_calls: None, tool_call_id: None, name: None, reasoning_content: None }],
+            opts.thinking,
+        );
+        let mids: Vec<i32> = tokenizer.encode(mp, false).map_err(|e| anyhow::anyhow!("{e}"))?.get_ids().iter().map(|&x| x as i32).collect();
+        for &b in &[4usize, 8usize] {
+            if b > max_m { continue; }
+            let seqs: Vec<usize> = (0..b).collect();
+            let mut cur = vec![0i32; b];
+            for u in 0..b {
+                engine.reset_seq(u);
+                cur[u] = engine.prefill_seq(u, &mids)?;
+            }
+            let _ = engine.step_multi(&seqs, &cur)?;
+            let steps = 64usize;
+            let t1 = Instant::now();
+            for _ in 0..steps {
+                cur = engine.step_multi(&seqs, &cur)?;
+            }
+            let tot = b * steps;
+            let agg = tot as f64 / t1.elapsed().as_secs_f64();
+            let per_u = agg / b as f64;
+            println!("| Multi-User B={b} (Continuous Batching) | {:.1} agg tok/s | {:.1} tok/s/user (ITL {:.1}ms) |", agg, per_u, 1000.0 / per_u);
         }
     }
     Ok(())

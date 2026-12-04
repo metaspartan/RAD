@@ -130,20 +130,21 @@ pub(crate) fn apply_tool_loop_guard(
     if repeat_count == 0 {
         return;
     }
-    if repeat_count == 1 {
+    let msg = if repeat_count == 1 {
         sampling.temperature = sampling.temperature.max(0.5);
         sampling.repetition_penalty = sampling.repetition_penalty.max(1.08);
-        let nudge = "<|message_system|><|content_text|>You already ran that exact tool call and received its output above. Do NOT repeat the same command again. Take a different action or answer the user directly.<|end_message|>";
-        if let Some(pos) = prompt.rfind("<|message_model|>") {
-            prompt.insert_str(pos, nudge);
-        }
+        "You already ran that exact tool call and received its output above. Do NOT repeat the same command again. Take a different action or answer the user directly."
     } else {
         sampling.temperature = sampling.temperature.max(0.6);
         sampling.repetition_penalty = sampling.repetition_penalty.max(1.12);
-        let nudge = "<|message_system|><|content_text|>STOP: You have repeated the exact same tool call multiple times in a row. That identical tool call is now blocked. Do NOT run it again. Either run a completely different command to make progress or reply directly to the user in plain text now.<|end_message|>";
-        if let Some(pos) = prompt.rfind("<|message_model|>") {
-            prompt.insert_str(pos, nudge);
-        }
+        "STOP: You have repeated the exact same tool call multiple times in a row. That identical tool call is now blocked. Do NOT run it again. Either run a completely different command to make progress or reply directly to the user in plain text now."
+    };
+    if let Some(pos) = prompt.rfind("<|message_model|>") {
+        let nudge = format!("<|message_system|><|content_text|>{msg}<|end_message|>");
+        prompt.insert_str(pos, &nudge);
+    } else if let Some(pos) = prompt.rfind("<|im_start|>assistant") {
+        let nudge = format!("<|im_start|>system\n{msg}<|im_end|>\n");
+        prompt.insert_str(pos, &nudge);
     }
 }
 
@@ -312,6 +313,7 @@ pub(crate) fn format_prompt(messages: &[ChatMessage], enable_thinking: bool) -> 
 }
 
 pub(crate) fn format_responses_input_with_tools(
+    arch: rad_core::ArchKind,
     input: &serde_json::Value,
     instructions: Option<&str>,
     tools: Option<&[serde_json::Value]>,
@@ -404,7 +406,7 @@ pub(crate) fn format_responses_input_with_tools(
             });
         }
     }
-    format_prompt_with_tools(&msgs, tools, enable_thinking)
+    crate::std_worker::format_prompt_for_arch_with_tools(arch, &msgs, tools, enable_thinking)
 }
 
 #[allow(dead_code)]

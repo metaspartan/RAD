@@ -13,7 +13,7 @@ use serde_json::json;
 use tokio::sync::mpsc;
 use tokio_stream::wrappers::UnboundedReceiverStream;
 use crate::grammar;
-use crate::prompt::{apply_tool_loop_guard, canonical_tool_sig, convert_anthropic_request, detect_repeated_tool_loop, format_prompt_with_tools, format_responses_input_with_tools};
+use crate::prompt::{apply_tool_loop_guard, canonical_tool_sig, convert_anthropic_request, detect_repeated_tool_loop, format_responses_input_with_tools};
 use crate::scheduler::collect_job;
 use crate::types::*;
 
@@ -259,29 +259,25 @@ pub(crate) async fn chat_completions(
     };
 
     let eff_tools = if disable_tools { None } else { req.tools.as_deref() };
-    let (mut prompt, images, allowed_tools) = if st.arch_kind == rad_core::ArchKind::Inkling2 {
-        format_prompt_with_tools(&req.messages, eff_tools, initial_thinking)
-    } else {
-        (
-            crate::std_worker::format_prompt_for_arch(st.arch_kind, &req.messages, initial_thinking),
-            Vec::new(),
-            Vec::new(),
-        )
-    };
+    let (mut prompt, images, allowed_tools) =
+        crate::std_worker::format_prompt_for_arch_with_tools(st.arch_kind, &req.messages, eff_tools, initial_thinking);
     apply_tool_loop_guard(&mut prompt, &mut sampling, loop_repeats);
     if force_tool_json {
-        let extra = if let Some(ref fn_name) = forced_tool_name {
-            format!("<|message_system|><|content_text|>You MUST invoke the `{fn_name}` tool now to complete the request.<|end_message|>")
+        let extra_text = if let Some(ref fn_name) = forced_tool_name {
+            format!("You MUST invoke the `{fn_name}` tool now to complete the request.")
         } else {
-            "<|message_system|><|content_text|>You MUST invoke one of the declared tools now to complete the request.<|end_message|>".to_string()
+            "You MUST invoke one of the declared tools now to complete the request.".to_string()
         };
         if let Some(pos) = prompt.rfind("<|message_model|>") {
-            prompt.insert_str(pos, &extra);
+            prompt.insert_str(pos, &format!("<|message_system|><|content_text|>{extra_text}<|end_message|>"));
+        } else if let Some(pos) = prompt.rfind("<|im_start|>assistant") {
+            prompt.insert_str(pos, &format!("<|im_start|>system\n{extra_text}<|im_end|>\n"));
         }
     } else if response_json {
-        let json_sys = "<|message_system|><|content_text|>Respond ONLY with valid JSON.<|end_message|>";
         if let Some(rest) = prompt.strip_prefix("<|begin_of_text|>") {
-            prompt = format!("<|begin_of_text|>{json_sys}{rest}");
+            prompt = format!("<|begin_of_text|><|message_system|><|content_text|>Respond ONLY with valid JSON.<|end_message|>{rest}");
+        } else if let Some(pos) = prompt.rfind("<|im_start|>assistant") {
+            prompt.insert_str(pos, "<|im_start|>system\nRespond ONLY with valid JSON.<|im_end|>\n");
         }
     }
 
@@ -343,9 +339,10 @@ pub(crate) async fn chat_completions(
         st.metrics.requests_ok.fetch_add(1, Ordering::Relaxed);
         let (sse_tx, sse_rx) = mpsc::unbounded_channel::<Result<Event, Infallible>>();
         let tok = st.tokenizer.clone();
+        let arch_kind = st.arch_kind;
         tokio::spawn(async move {
             let _guard = in_flight;
-            let mut parser = grammar::InklingStreamParser::new(initial_thinking, call_prefix, allowed_tools);
+            let mut parser = grammar::InklingStreamParser::new_for_arch(arch_kind, &tok, initial_thinking, call_prefix, allowed_tools);
             let mut sent_role = false;
             let mut tc_index = 0usize;
             let mut prompt_n_sse = 0usize;
@@ -549,7 +546,7 @@ pub(crate) async fn chat_completions(
         };
     st.metrics.requests_ok.fetch_add(1, Ordering::Relaxed);
     let pred_n = out_ids.len();
-    let mut parsed = grammar::parse_inkling_tokens(&out_ids, &st.tokenizer, initial_thinking, &allowed_tools, &call_prefix);
+    let mut parsed = grammar::parse_tokens_for_arch(st.arch_kind, &out_ids, &st.tokenizer, initial_thinking, &allowed_tools, &call_prefix);
     if !blocked_sigs.is_empty() {
         parsed.tool_calls.retain(|tc| {
             let sig = canonical_tool_sig(&tc.name, &tc.arguments);
@@ -792,7 +789,7 @@ pub(crate) async fn anthropic_count_tokens(
         return (StatusCode::UNAUTHORIZED, Json(json!({"type":"error","error":{"type":"authentication_error","message":"unauthorized"}}))).into_response();
     }
     let (msgs, oai_tools, enable_thinking) = convert_anthropic_request(&req);
-    let (prompt, _, _) = format_prompt_with_tools(&msgs, oai_tools.as_deref(), enable_thinking);
+    let (prompt, _, _) = crate::std_worker::format_prompt_for_arch_with_tools(st.arch_kind, &msgs, oai_tools.as_deref(), enable_thinking);
     match st.tokenizer.encode(prompt, false) {
         Ok(enc) => Json(json!({"input_tokens": enc.get_ids().len()})).into_response(),
         Err(e) => (StatusCode::BAD_REQUEST, Json(json!({"type":"error","error":{"type":"invalid_request_error","message":format!("{e}")}}))).into_response(),
@@ -818,7 +815,7 @@ pub(crate) async fn anthropic_messages(
     if let Some(mp) = req.min_p { sampling.min_p = mp.clamp(0.0, 1.0); }
     let (msgs, oai_tools, enable_thinking) = convert_anthropic_request(&req);
     let (loop_repeats, blocked_sigs) = detect_repeated_tool_loop(&msgs);
-    let (mut prompt, images, allowed_tools) = format_prompt_with_tools(&msgs, oai_tools.as_deref(), enable_thinking);
+    let (mut prompt, images, allowed_tools) = crate::std_worker::format_prompt_for_arch_with_tools(st.arch_kind, &msgs, oai_tools.as_deref(), enable_thinking);
     apply_tool_loop_guard(&mut prompt, &mut sampling, loop_repeats);
     let enc = match st.tokenizer.encode(prompt, false) {
         Ok(e) => e,
@@ -840,9 +837,10 @@ pub(crate) async fn anthropic_messages(
         };
         let (sse_tx, sse_rx) = mpsc::unbounded_channel::<Result<Event, Infallible>>();
         let tok = st.tokenizer.clone();
+        let arch_kind = st.arch_kind;
         tokio::spawn(async move {
             let _guard = in_flight;
-            let mut parser = grammar::InklingStreamParser::new(enable_thinking, call_prefix, allowed_tools);
+            let mut parser = grammar::InklingStreamParser::new_for_arch(arch_kind, &tok, enable_thinking, call_prefix, allowed_tools);
             let mut block_idx = 0usize;
             let mut text_open = false;
             let mut think_open = false;
@@ -1037,7 +1035,7 @@ pub(crate) async fn anthropic_messages(
             Err(e) => return (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({"type":"error","error":{"type":"api_error","message":e}}))).into_response(),
         };
     let pred_n = out_ids.len();
-    let mut parsed = grammar::parse_inkling_tokens(&out_ids, &st.tokenizer, enable_thinking, &allowed_tools, &call_prefix);
+    let mut parsed = grammar::parse_tokens_for_arch(st.arch_kind, &out_ids, &st.tokenizer, enable_thinking, &allowed_tools, &call_prefix);
     if !blocked_sigs.is_empty() {
         parsed.tool_calls.retain(|tc| {
             let sig = canonical_tool_sig(&tc.name, &tc.arguments);
@@ -1105,6 +1103,7 @@ pub(crate) async fn responses_http(
         .map(|s| s != "none")
         .unwrap_or(false);
     let (prompt, images, allowed_tools) = format_responses_input_with_tools(
+        st.arch_kind,
         &req.input,
         req.instructions.as_deref(),
         req.tools.as_deref(),
@@ -1130,9 +1129,10 @@ pub(crate) async fn responses_http(
         };
         let (sse_tx, sse_rx) = mpsc::unbounded_channel::<Result<Event, Infallible>>();
         let tok = st.tokenizer.clone();
+        let arch_kind = st.arch_kind;
         tokio::spawn(async move {
             let _guard = in_flight;
-            let mut parser = grammar::InklingStreamParser::new(enable_thinking, call_prefix, allowed_tools);
+            let mut parser = grammar::InklingStreamParser::new_for_arch(arch_kind, &tok, enable_thinking, call_prefix, allowed_tools);
             let mut msg_started = false;
             let mut output_items: Vec<serde_json::Value> = Vec::new();
             let mut out_index = 0usize;
@@ -1325,7 +1325,7 @@ pub(crate) async fn responses_http(
             Err(e) => return (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({"error": e}))).into_response(),
         };
     let pred_n = out_ids.len();
-    let parsed = grammar::parse_inkling_tokens(&out_ids, &st.tokenizer, enable_thinking, &allowed_tools, &call_prefix);
+    let parsed = grammar::parse_tokens_for_arch(st.arch_kind, &out_ids, &st.tokenizer, enable_thinking, &allowed_tools, &call_prefix);
     let mut output_items: Vec<serde_json::Value> = Vec::new();
     if !parsed.content.is_empty() || parsed.tool_calls.is_empty() {
         output_items.push(json!({
@@ -1407,7 +1407,7 @@ pub(crate) async fn handle_ws(mut socket: WebSocket, st: Arc<AppState>) {
         let instructions = body.get("instructions").and_then(|v| v.as_str());
         let input = body.get("input").cloned().unwrap_or_else(|| json!(""));
         let tools_vec = body.get("tools").and_then(|v| v.as_array()).cloned();
-        let (prompt, images, allowed_tools) = format_responses_input_with_tools(&input, instructions, tools_vec.as_deref(), false);
+        let (prompt, images, allowed_tools) = format_responses_input_with_tools(st.arch_kind, &input, instructions, tools_vec.as_deref(), false);
         let enc = match st.tokenizer.encode(prompt, false) {
             Ok(e) => e,
             Err(e) => {
@@ -1432,7 +1432,7 @@ pub(crate) async fn handle_ws(mut socket: WebSocket, st: Arc<AppState>) {
             "response": {"id": resp_id, "object": "response", "status": "in_progress", "model": model_id, "output": []}
         }).to_string())).await;
 
-        let mut parser = grammar::InklingStreamParser::new(false, call_prefix, allowed_tools);
+        let mut parser = grammar::InklingStreamParser::new_for_arch(st.arch_kind, &st.tokenizer, false, call_prefix, allowed_tools);
         let mut output_items: Vec<serde_json::Value> = Vec::new();
         let mut msg_started = false;
         let mut out_index = 0usize;

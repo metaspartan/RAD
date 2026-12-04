@@ -244,6 +244,29 @@ Measured on the same AMD Radeon AI PRO R9700 (32 GB) and same `Inkling-2-Mini-UD
 | 128K | 130,994 | **2,717.2** | 48.21 s | **881.6** | 104.0 |
 | 256K | 261,334 | **2,046.4** | 127.71 s | **674.4** | 96.5 |
 
+### Qwen4-35B-A3B (`oQ4e-mtp` & `UD-Q4_K_M`, Apple M5 Max vs `oMLX v0.8.5` & AMD R9700 vs `llama.cpp`)
+
+Full native support for **Qwen4-35B-A3B** (40 layers: 30 GDN + 10 full GQA `dh=256`, 4-stream low-rank Hyper-Connections, RAM-resident Per-Layer Embeddings with causal dilated conv, 256x8 stacked MoE + gated shared expert, native embedded HC-MTP drafter + Suffix Hybrid, Qwen4 XML tool calling, and **1M (`1,048,576`) context** on 32 GB GPUs via `--kv-cache tq3` + 4-slot CPU-RAM prefix caching). Accelerated with Metal 4.1 NAX split-K / 8-SG `half4` FMA `Q4_0_TP` GEMV (`b <= 4`), fused FP16 HC kernels, fused shared-expert `gu_act_q4_tp_b4`, fused `walpha+wbeta` pair GEMV, 8-row GDN recurrence, batched 8-stream multi-user Metal GDN, and RDNA 4 4-warp GQA-shared WMMA TQ3/FP16 FlashAttention:
+
+| Hardware & Identical Weights | Metric / Workload (`ctx=4096`) | RAD | Competitor Engine | Speedup |
+| --- | --- | ---: | ---: | ---: |
+| **Apple M5 Max (`oQ4e-mtp`, RAD vs `oMLX v0.8.5`)** | **Short Prompt TTFT** | **`55.7 ms`** (`33.4 ms` `UD-Q4_K_M`) | `80.5 ms` | **`1.45x faster`** |
+| **Apple M5 Max (`oQ4e-mtp`, RAD vs `oMLX v0.8.5`)** | **Single-User Code (MTP K=2)** | **`138.6 tok/s`** (`14.2ms` ver) | `131.9 tok/s` | **`1.05x`** |
+| **Apple M5 Max (`oQ4e-mtp`, RAD vs `oMLX v0.8.5`)** | **Single-User Math (MTP K=2)** | **`137.0 tok/s`** | `132.9 tok/s` | **`1.03x`** |
+| **Apple M5 Max (`oQ4e-mtp`, RAD vs `oMLX v0.8.5`)** | **Single-User Prose (MTP K=2)** | **`124.5 tok/s`** | `132.3 tok/s` | `0.94x` *(4-prompt avg `135.9` vs `132.3`)* |
+| **Apple M5 Max (`oQ4e-mtp`, RAD vs `oMLX v0.8.5`)** | **Single-User Rewrite (Suffix+MTP)** | **`150.6 tok/s`** (`160.4` `UD-Q4_K_M`) | `132.2 tok/s` (`60.3` e2e) | **`1.14x`** *(`2.50x` e2e)* |
+| **Apple M5 Max (`oQ4e-mtp`, RAD vs `oMLX v0.8.5`)** | **Multi-User `B=4` Aggregate** | **`310.0 tok/s`** (`77.5/u`, `12.9ms` ITL) | `153.8 tok/s` (`38.5/u`) | **`2.02x faster`** |
+| **Apple M5 Max (`oQ4e-mtp`, RAD vs `oMLX v0.8.5`)** | **Multi-User `B=8` Aggregate** | **`468.3 tok/s`** (`58.5/u`, `17.1ms` ITL) | `269.7 tok/s` (`33.7/u`) | **`1.74x faster`** |
+| **Apple M5 Max (`oQ4e-mtp` / `UD-Q4_K_M`)** | **No-Spec `pp2048` Prefill** | **`3,822.6`** / **`3,846.6 tok/s`** | - | `63/64` exact parity (`UD-Q4_K_M`) |
+| **AMD R9700 (`UD-Q4_K_M`, RAD vs `llama.cpp`)** | **Short Prompt TTFT** | **`28.6 ms`** | `49.9 ms` | **`1.74x faster`** |
+| **AMD R9700 (`UD-Q4_K_M`, RAD vs `llama.cpp`)** | **No-Spec AR (`tg128`)** | **`96.7 tok/s`** | `65.5 tok/s` | **`1.48x faster`** |
+| **AMD R9700 (`UD-Q4_K_M`, RAD vs `llama.cpp`)** | **Single-User Code (MTP K=2)** | **`157.2 tok/s`** | `97.3 tok/s` | **`1.62x faster`** |
+| **AMD R9700 (`UD-Q4_K_M`, RAD vs `llama.cpp`)** | **Single-User Math / Prose (MTP K=2)** | **`141.8`** (`152.7` pk) / **`142.2 tok/s`** | `120.1 tok/s` | **`1.18x-1.46x`** |
+| **AMD R9700 (`UD-Q4_K_M`, RAD vs `llama.cpp`)** | **Single-User Rewrite (Suffix+MTP)** | **`176.0 tok/s`** | `97.3 tok/s` | **`1.81x faster`** |
+| **AMD R9700 (`UD-Q4_K_M`, RAD vs `llama.cpp`)** | **Multi-User `B=4` Aggregate** | **`257.7 tok/s`** (`64.4/u`) | `162.5 tok/s` (`40.6/u`) | **`1.59x faster`** |
+| **AMD R9700 (`UD-Q4_K_M`, RAD vs `llama.cpp`)** | **Multi-User `B=8` Aggregate** | **`351.0 tok/s`** (`43.9/u`) | `235.8 tok/s` (`29.5/u`) | **`1.49x faster`** |
+| **AMD R9700 (Live 1M Ctx + `tq3` + Prefix Cache)** | **33K-Token 2-Turn Tool Call TTFT** | **`321 ms`** (`33,341` cached tok) | `122,000 ms` *(prev uncached)* | **`32.7 / 34.2 GB` VRAM w/ FLUX.3 Klein** |
+
 ### Qwen3.8-27B & Qwen3.6-35B-A3B Native GPU Dense + MoE MTP (`--mtp`, AMD R9700 ROCm `gfx1201`)
 
 Measured on **AMD Radeon AI PRO R9700** (32 GB GDDR6, `ctx=4096`) with tiled `dh=256` GQA prefill (`rad_llm_gqa_prefill_dh256_k`), unrestricted `nt8_k<2..8>` SUDOT4 GEMM across all `k` multiples of 32, vectorized `rad_zero_f32_v4_k`, W8A8 `xi8` invalidation, and shared-memory MoE activation caching (`64/64` exact greedy AR vs MTP parity on both models):

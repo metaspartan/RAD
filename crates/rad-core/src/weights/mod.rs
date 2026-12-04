@@ -96,6 +96,24 @@ impl WeightSource {
         candidates.iter().copied().find(|n| self.has_tensor(n))
     }
 
+    pub fn mlx_quant_for(&self, weight_name: &str) -> (usize, usize) {
+        match self {
+            Self::Safetensors { config, mlx_bits, mlx_group_size, .. } => {
+                let prefix = weight_name.strip_suffix(".weight").unwrap_or(weight_name);
+                let q_obj = config
+                    .get("quantization")
+                    .or_else(|| config.get("quantization_config"));
+                if let Some(sub) = q_obj.and_then(|q| q.get(prefix)).and_then(|v| v.as_object()) {
+                    let b = sub.get("bits").and_then(|v| v.as_u64()).map(|v| v as usize).unwrap_or(*mlx_bits);
+                    let g = sub.get("group_size").and_then(|v| v.as_u64()).map(|v| v as usize).unwrap_or(*mlx_group_size);
+                    return (b.max(1), g.max(1));
+                }
+                ((*mlx_bits).max(1), (*mlx_group_size).max(1))
+            }
+            Self::Gguf(_, _) => (4, 64),
+        }
+    }
+
     pub fn tensor_shape(&self, name: &str) -> Result<Vec<usize>> {
         match self {
             Self::Gguf(g, _) => {
@@ -106,13 +124,15 @@ impl WeightSource {
                 }
                 Ok(dims)
             }
-            Self::Safetensors { st, mlx_bits, .. } => {
+            Self::Safetensors { st, .. } => {
                 let (t, _) = st.tensor_bytes(name)?;
                 let mut shape = t.shape.clone();
-                if t.dtype == "U32" && shape.len() == 2 {
+                if t.dtype == "U32" && shape.len() >= 2 {
                     let prefix = name.strip_suffix(".weight").unwrap_or(name);
                     if st.has_tensor(&format!("{prefix}.scales")) {
-                        shape[1] = (shape[1] * 32) / (*mlx_bits).max(1);
+                        let (bits, _) = self.mlx_quant_for(name);
+                        let last = shape.len() - 1;
+                        shape[last] = (shape[last] * 32) / bits.max(1);
                     }
                 }
                 Ok(shape)
@@ -130,8 +150,43 @@ impl WeightSource {
             }
             Self::Safetensors { st, .. } => {
                 let (t, bytes) = st.tensor_bytes(name)?;
+                let prefix = name.strip_suffix(".weight").unwrap_or(name);
+                let scales_key = format!("{prefix}.scales");
+                let biases_key = format!("{prefix}.biases");
+                if t.dtype == "U32" && t.shape.len() == 2 && st.has_tensor(&scales_key) && st.has_tensor(&biases_key) {
+                    let (st_sc, sc_b) = st.tensor_bytes(&scales_key)?;
+                    let (st_bi, bi_b) = st.tensor_bytes(&biases_key)?;
+                    let scales = dequant::decode_st_to_f32(&st_sc.dtype, sc_b);
+                    let biases = dequant::decode_st_to_f32(&st_bi.dtype, bi_b);
+                    let (bits, def_gs) = self.mlx_quant_for(name);
+                    let rows = t.shape[0];
+                    let cols = (t.shape[1] * 32) / bits.max(1);
+                    let s_cols = st_sc.shape.last().copied().unwrap_or(0);
+                    let gs = if s_cols > 0 { cols / s_cols } else { def_gs };
+                    return Ok(dequant::dequant_mlx_affine_to_f32(bytes, &scales, &biases, rows, cols, bits, gs));
+                }
                 Ok(dequant::decode_st_to_f32(&t.dtype, bytes))
             }
+        }
+    }
+
+    pub fn load_i64(&self, name: &str) -> Result<Vec<i64>> {
+        match self {
+            Self::Safetensors { st, .. } => {
+                let (t, bytes) = st.tensor_bytes(name)?;
+                match t.dtype.as_str() {
+                    "I64" => Ok(bytes
+                        .chunks_exact(8)
+                        .map(|c| i64::from_le_bytes([c[0], c[1], c[2], c[3], c[4], c[5], c[6], c[7]]))
+                        .collect()),
+                    "I32" => Ok(bytes
+                        .chunks_exact(4)
+                        .map(|c| i32::from_le_bytes([c[0], c[1], c[2], c[3]]) as i64)
+                        .collect()),
+                    _ => anyhow::bail!("unsupported integer dtype {} for {name}", t.dtype),
+                }
+            }
+            Self::Gguf(_, _) => anyhow::bail!("load_i64 requires safetensors"),
         }
     }
 
@@ -330,7 +385,7 @@ impl WeightSource {
                 };
                 Ok(GpuLinear { w: buf, bias, fmt, n_out, n_in })
             }
-            Self::Safetensors { st, mlx_bits, mlx_group_size, .. } => {
+            Self::Safetensors { st, .. } => {
                 let (t, bytes) = st.tensor_bytes(weight_name)?;
                 let prefix = weight_name.strip_suffix(".weight").unwrap_or(weight_name);
                 let scales_key = format!("{prefix}.scales");
@@ -397,9 +452,13 @@ impl WeightSource {
                     let n_out = t.shape[0];
                     let w_cols = t.shape[1];
                     let s_cols = st_sc.shape[1];
-                    let bits = *mlx_bits;
+                    let (bits, def_gs) = self.mlx_quant_for(weight_name);
                     let n_in = (w_cols * 32) / bits.max(1);
-                    let group_size = if s_cols > 0 { n_in / s_cols } else { *mlx_group_size };
+                    let group_size = if s_cols > 0 { n_in / s_cols } else { def_gs };
+                    if target_fmt == LinearFormat::F32 || (n_in % 32) != 0 {
+                        let vals = dequant::dequant_mlx_affine_to_f32(bytes, &scales, &biases, n_out, n_in, bits, group_size);
+                        return Ok(GpuLinear { w: upload_f32(&vals)?, bias, fmt: LinearFormat::F32, n_out, n_in });
+                    }
                     let q8 = dequant::dequant_mlx_affine_to_q(
                         bytes,
                         &scales,
@@ -464,6 +523,86 @@ impl WeightSource {
             .ok_or_else(|| anyhow!("none of {:?} found in weights", weight_candidates))?;
         let bn = self.first_existing(bias_candidates);
         self.load_linear_gpu(wn, bn, target_fmt)
+    }
+
+    pub fn load_linear_gpu_concat_padded(
+        &self,
+        weight_names: &[&str],
+        target_fmt: LinearFormat,
+        pad_align: usize,
+    ) -> Result<GpuLinear> {
+        if weight_names.is_empty() {
+            anyhow::bail!("load_linear_gpu_concat_padded requires at least one tensor");
+        }
+        let mut n_out = 0usize;
+        let mut n_in = 0usize;
+        for &wn in weight_names {
+            let sh = self.tensor_shape(wn)?;
+            if sh.len() < 2 {
+                anyhow::bail!("tensor {wn} rank < 2");
+            }
+            if n_in == 0 {
+                n_in = sh[1];
+            } else if sh[1] != n_in {
+                anyhow::bail!("concat mismatch for {wn}: {} != {n_in}", sh[1]);
+            }
+            n_out += sh[0];
+        }
+        let align = pad_align.max(1);
+        let n_pad = n_out.div_ceil(align) * align;
+        let can_q = (n_in % 32) == 0;
+        match self {
+            Self::Gguf(g, _) => {
+                if !can_q || target_fmt == LinearFormat::F32 {
+                    let mut all = Vec::with_capacity(n_pad * n_in);
+                    for &wn in weight_names {
+                        all.extend_from_slice(&self.load_f32(wn)?);
+                    }
+                    all.resize(n_pad * n_in, 0.0f32);
+                    return Ok(GpuLinear { w: upload_f32(&all)?, bias: None, fmt: LinearFormat::F32, n_out: n_pad, n_in });
+                }
+                let row_q8 = (n_in / 32) * 34;
+                let mut all_q8 = Vec::with_capacity(n_pad * row_q8);
+                for &wn in weight_names {
+                    let t = g.tensors.get(wn).ok_or_else(|| anyhow!("missing gguf weight {wn}"))?;
+                    let bytes = g.tensor_bytes(wn).ok_or_else(|| anyhow!("missing gguf bytes {wn}"))?;
+                    all_q8.extend_from_slice(&dequant::convert_gguf_to_q8_0(t.ggml_type, bytes));
+                }
+                all_q8.resize(n_pad * row_q8, 0u8);
+                if target_fmt == LinearFormat::Q4_0 {
+                    Ok(GpuLinear { w: convert_q8_host_to_gpu_q4(&all_q8, n_pad, n_in)?, bias: None, fmt: LinearFormat::Q4_0, n_out: n_pad, n_in })
+                } else {
+                    Ok(GpuLinear { w: upload_bytes(&all_q8)?, bias: None, fmt: LinearFormat::Q8_0, n_out: n_pad, n_in })
+                }
+            }
+            Self::Safetensors { st, .. } => {
+                let all_bf16 = weight_names.iter().all(|&wn| st.tensor_bytes(wn).map(|(t, _)| t.dtype == "BF16").unwrap_or(false));
+                if all_bf16 && can_q && target_fmt == LinearFormat::Q4_0 {
+                    let mut raw = Vec::with_capacity(n_pad * n_in * 2);
+                    for &wn in weight_names {
+                        let (_, bytes) = st.tensor_bytes(wn)?;
+                        raw.extend_from_slice(bytes);
+                    }
+                    raw.resize(n_pad * n_in * 2, 0u8);
+                    let buf = convert_bf16_host_to_gpu_q4(&raw, n_pad, n_in)?;
+                    return Ok(GpuLinear { w: buf, bias: None, fmt: LinearFormat::Q4_0, n_out: n_pad, n_in });
+                }
+                let mut all = Vec::with_capacity(n_pad * n_in);
+                for &wn in weight_names {
+                    all.extend_from_slice(&self.load_f32(wn)?);
+                }
+                all.resize(n_pad * n_in, 0.0f32);
+                if !can_q || target_fmt == LinearFormat::F32 {
+                    return Ok(GpuLinear { w: upload_f32(&all)?, bias: None, fmt: LinearFormat::F32, n_out: n_pad, n_in });
+                }
+                let q8 = dequant::quantize_f32_rows_to_q(&all, false);
+                if target_fmt == LinearFormat::Q4_0 {
+                    Ok(GpuLinear { w: convert_q8_host_to_gpu_q4(&q8, n_pad, n_in)?, bias: None, fmt: LinearFormat::Q4_0, n_out: n_pad, n_in })
+                } else {
+                    Ok(GpuLinear { w: upload_bytes(&q8)?, bias: None, fmt: LinearFormat::Q8_0, n_out: n_pad, n_in })
+                }
+            }
+        }
     }
 
     pub fn load_linear_gpu_concat(
@@ -684,6 +823,82 @@ impl WeightSource {
             }
             Self::Safetensors { .. } => anyhow::bail!("load_gguf_experts_stacked requires gguf"),
         }
+    }
+
+    pub fn load_safetensors_mlx_switch_moe_q4(
+        &self,
+        gate_prefix: &str,
+        up_prefix: &str,
+        down_prefix: &str,
+    ) -> Result<(DevBuf, DevBuf, DevBuf, usize, usize, usize)> {
+        let Self::Safetensors { st, .. } = self else {
+            anyhow::bail!("load_safetensors_mlx_switch_moe_q4 requires safetensors");
+        };
+        let load_one = |prefix: &str| -> Result<(DevBuf, usize, usize, usize)> {
+            let wn = format!("{prefix}.weight");
+            let sn = format!("{prefix}.scales");
+            let bn = format!("{prefix}.biases");
+            let (tw, bw) = st.tensor_bytes(&wn)?;
+            let (ts, bs) = st.tensor_bytes(&sn)?;
+            let (tb, bb) = st.tensor_bytes(&bn)?;
+            if tw.shape.len() != 3 || tw.dtype != "U32" {
+                anyhow::bail!("expected 3D U32 MLX switch weight for {wn}, got {:?} {}", tw.shape, tw.dtype);
+            }
+            let n_exp = tw.shape[0];
+            let n_out = tw.shape[1];
+            let w_cols = tw.shape[2];
+            let s_cols = ts.shape[2];
+            let (bits, def_gs) = self.mlx_quant_for(&wn);
+            let n_in = (w_cols * 32) / bits.max(1);
+            let gs = if s_cols > 0 { n_in / s_cols } else { def_gs };
+            if (n_in & 31) != 0 {
+                anyhow::bail!("MLX switch MoE {wn} n_in={n_in} not divisible by 32");
+            }
+            let scales_all = dequant::decode_st_to_f32(&ts.dtype, bs);
+            let biases_all = dequant::decode_st_to_f32(&tb.dtype, bb);
+            let exp_w_bytes = n_out * w_cols * 4;
+            let exp_s_elems = n_out * s_cols;
+            let nblk = n_in / 32;
+            let exp_q8_bytes = n_out * nblk * 34;
+            let exp_q4_bytes = n_out * q4_soa_row_bytes(nblk);
+            let dst = dev_alloc((n_exp * exp_q4_bytes).max(16))?;
+            let chunk = 32usize.min(n_exp.max(1));
+            let mut tmp_q8 = dev_alloc((chunk * exp_q8_bytes).max(16))?;
+            let mut host_q8 = vec![0u8; chunk * exp_q8_bytes];
+            let mut e0 = 0usize;
+            while e0 < n_exp {
+                let cnt = (n_exp - e0).min(chunk);
+                for i in 0..cnt {
+                    let ei = e0 + i;
+                    let w_sl = &bw[ei * exp_w_bytes..(ei + 1) * exp_w_bytes];
+                    let s_sl = &scales_all[ei * exp_s_elems..(ei + 1) * exp_s_elems];
+                    let b_sl = &biases_all[ei * exp_s_elems..(ei + 1) * exp_s_elems];
+                    let q8 = dequant::dequant_mlx_affine_to_q(w_sl, s_sl, b_sl, n_out, n_in, bits, gs, false);
+                    host_q8[i * exp_q8_bytes..(i + 1) * exp_q8_bytes].copy_from_slice(&q8);
+                }
+                dev_copy_from(&mut tmp_q8, &host_q8[..cnt * exp_q8_bytes], None)?;
+                unsafe {
+                    let dp = (dst.ptr as *mut u8).add(e0 * exp_q4_bytes);
+                    let rc = crate::ops::rad_q8_0_to_q4_0(
+                        std::ptr::null_mut(),
+                        tmp_q8.ptr as *const u8,
+                        dp,
+                        cnt * n_out,
+                        nblk as i32,
+                    );
+                    if rc != 0 {
+                        anyhow::bail!("rad_q8_0_to_q4_0 failed for {wn} rc={rc}");
+                    }
+                    rad_hip::hipStreamSynchronize(std::ptr::null_mut());
+                }
+                e0 += cnt;
+            }
+            Ok((dst, n_exp, n_out, n_in))
+        };
+        let (dst_g, n_exp, n_ff, n_embd) = load_one(gate_prefix)?;
+        let (dst_u, _, _, _) = load_one(up_prefix)?;
+        let (dst_d, _, _, _) = load_one(down_prefix)?;
+        Ok((dst_g, dst_u, dst_d, n_exp, n_ff, n_embd))
     }
 
     pub fn load_safetensors_experts_stacked_q4(

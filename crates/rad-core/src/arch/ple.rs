@@ -1,0 +1,1136 @@
+use anyhow::{anyhow, Result};
+use memmap2::Mmap;
+use rad_hip::{DevBuf, HipStream};
+use std::fs::File;
+use crate::arch::config::LlmConfig;
+use crate::arch::ops_ext;
+use crate::weights::{dev_alloc, dev_copy_from, GpuLinear, LinearFormat, WeightSource};
+
+const IQ4NL_LUT: [i8; 16] = [
+    -127, -104, -83, -65, -49, -35, -22, -10, 1, 13, 25, 38, 53, 69, 89, 113,
+];
+
+fn f16_to_f32(bits: u16) -> f32 {
+    let sign = ((bits >> 15) as u32) << 31;
+    let exp = ((bits >> 10) & 0x1f) as u32;
+    let mant = (bits & 0x03ff) as u32;
+    if exp == 0 {
+        if mant == 0 {
+            f32::from_bits(sign)
+        } else {
+            let mut m = mant;
+            let mut e = 127i32 - 14;
+            while (m & 0x0400) == 0 {
+                m <<= 1;
+                e -= 1;
+            }
+            m &= 0x03ff;
+            f32::from_bits(sign | ((e as u32) << 23) | (m << 13))
+        }
+    } else if exp == 31 {
+        f32::from_bits(sign | 0x7f80_0000 | (mant << 13))
+    } else {
+        f32::from_bits(sign | ((exp + 112) << 23) | (mant << 13))
+    }
+}
+
+fn bf16_to_f32(bits: u16) -> f32 {
+    f32::from_bits((bits as u32) << 16)
+}
+
+fn dequant_ple_row(ggml_type: u32, row_bytes: &[u8], out: &mut [f32]) {
+    match ggml_type {
+        20 => {
+            let nblk = out.len() / 32;
+            for b in 0..nblk {
+                let blk = &row_bytes[b * 18..(b + 1) * 18];
+                let d = f16_to_f32(u16::from_le_bytes([blk[0], blk[1]]));
+                let qs = &blk[2..18];
+                let dst = &mut out[b * 32..(b + 1) * 32];
+                for j in 0..16 {
+                    let byte = qs[j];
+                    dst[j] = d * (IQ4NL_LUT[(byte & 0x0f) as usize] as f32);
+                    dst[j + 16] = d * (IQ4NL_LUT[(byte >> 4) as usize] as f32);
+                }
+            }
+        }
+        8 => {
+            let nblk = out.len() / 32;
+            for b in 0..nblk {
+                let blk = &row_bytes[b * 34..(b + 1) * 34];
+                let d = f16_to_f32(u16::from_le_bytes([blk[0], blk[1]]));
+                let qs = &blk[2..34];
+                let dst = &mut out[b * 32..(b + 1) * 32];
+                for j in 0..32 {
+                    dst[j] = d * (qs[j] as i8 as f32);
+                }
+            }
+        }
+        2 => {
+            let nblk = out.len() / 32;
+            for b in 0..nblk {
+                let blk = &row_bytes[b * 18..(b + 1) * 18];
+                let d = f16_to_f32(u16::from_le_bytes([blk[0], blk[1]]));
+                let qs = &blk[2..18];
+                let dst = &mut out[b * 32..(b + 1) * 32];
+                for j in 0..16 {
+                    let byte = qs[j];
+                    dst[j] = d * (((byte & 0x0f) as i32 - 8) as f32);
+                    dst[j + 16] = d * (((byte >> 4) as i32 - 8) as f32);
+                }
+            }
+        }
+        7 => {
+            let nblk = out.len() / 32;
+            for b in 0..nblk {
+                let blk = &row_bytes[b * 24..(b + 1) * 24];
+                let d = f16_to_f32(u16::from_le_bytes([blk[0], blk[1]]));
+                let m = f16_to_f32(u16::from_le_bytes([blk[2], blk[3]]));
+                let qh = u32::from_le_bytes([blk[4], blk[5], blk[6], blk[7]]);
+                let qs = &blk[8..24];
+                let dst = &mut out[b * 32..(b + 1) * 32];
+                for j in 0..16 {
+                    let b0 = (qs[j] & 0x0f) as u32 | (((qh >> j) & 1) << 4);
+                    let b1 = (qs[j] >> 4) as u32 | (((qh >> (j + 16)) & 1) << 4);
+                    dst[j] = d * (b0 as f32) + m;
+                    dst[j + 16] = d * (b1 as f32) + m;
+                }
+            }
+        }
+        30 => {
+            for (i, dst) in out.iter_mut().enumerate() {
+                let bits = u16::from_le_bytes([row_bytes[i * 2], row_bytes[i * 2 + 1]]);
+                *dst = bf16_to_f32(bits);
+            }
+        }
+        1 => {
+            for (i, dst) in out.iter_mut().enumerate() {
+                let bits = u16::from_le_bytes([row_bytes[i * 2], row_bytes[i * 2 + 1]]);
+                *dst = f16_to_f32(bits);
+            }
+        }
+        0 => {
+            for (i, dst) in out.iter_mut().enumerate() {
+                let o = i * 4;
+                *dst = f32::from_le_bytes([row_bytes[o], row_bytes[o + 1], row_bytes[o + 2], row_bytes[o + 3]]);
+            }
+        }
+        _ => {
+            out.fill(0.0);
+        }
+    }
+}
+
+pub struct PleLayer {
+    pub layer_idx: usize,
+    pub key_proj: GpuLinear,
+    pub value_proj: GpuLinear,
+    pub norm_key: DevBuf,
+    pub norm_query: DevBuf,
+    pub norm_conv: DevBuf,
+    pub conv_w: DevBuf,
+    pub conv_state: DevBuf,
+    pub tree_gv_norm: Option<DevBuf>,
+}
+
+struct MlxPleShard {
+    row_start: usize,
+    row_count: usize,
+    w_mmap: usize,
+    w_off: usize,
+    w_row_bytes: usize,
+    s_mmap: usize,
+    s_off: usize,
+    s_row_bytes: usize,
+    b_mmap: usize,
+    b_off: usize,
+    b_row_bytes: usize,
+    s_dtype: u8,
+    bits: usize,
+    group_size: usize,
+}
+
+enum PleTable {
+    Gguf {
+        mmap: Mmap,
+        table_off: usize,
+        table_rows: usize,
+        table_ggml_type: u32,
+        row_bytes: usize,
+    },
+    MlxShards {
+        mmaps: Vec<Mmap>,
+        shards: Vec<MlxPleShard>,
+        total_rows: usize,
+    },
+}
+
+impl PleTable {
+    fn read_row(&self, row: usize, dst: &mut [f32]) {
+        match self {
+            Self::Gguf { mmap, table_off, table_rows, table_ggml_type, row_bytes } => {
+                if row < *table_rows {
+                    let bo = table_off + row * row_bytes;
+                    let bytes = &mmap[bo..bo + row_bytes];
+                    dequant_ple_row(*table_ggml_type, bytes, dst);
+                } else {
+                    dst.fill(0.0);
+                }
+            }
+            Self::MlxShards { mmaps, shards, total_rows } => {
+                if row >= *total_rows || shards.is_empty() {
+                    dst.fill(0.0);
+                    return;
+                }
+                let si = shards.partition_point(|s| s.row_start + s.row_count <= row);
+                if si >= shards.len() {
+                    dst.fill(0.0);
+                    return;
+                }
+                let sh = &shards[si];
+                let lr = row - sh.row_start;
+                let cols = dst.len();
+                let wb = &mmaps[sh.w_mmap][sh.w_off + lr * sh.w_row_bytes..sh.w_off + (lr + 1) * sh.w_row_bytes];
+                if sh.bits == 0 {
+                    if sh.s_dtype == 1 {
+                        for (i, d) in dst.iter_mut().enumerate() {
+                            *d = bf16_to_f32(u16::from_le_bytes([wb[i * 2], wb[i * 2 + 1]]));
+                        }
+                    } else if sh.s_dtype == 2 {
+                        for (i, d) in dst.iter_mut().enumerate() {
+                            *d = f16_to_f32(u16::from_le_bytes([wb[i * 2], wb[i * 2 + 1]]));
+                        }
+                    } else {
+                        for (i, d) in dst.iter_mut().enumerate() {
+                            let o = i * 4;
+                            *d = f32::from_le_bytes([wb[o], wb[o + 1], wb[o + 2], wb[o + 3]]);
+                        }
+                    }
+                    return;
+                }
+                let sb = &mmaps[sh.s_mmap][sh.s_off + lr * sh.s_row_bytes..sh.s_off + (lr + 1) * sh.s_row_bytes];
+                let bb = &mmaps[sh.b_mmap][sh.b_off + lr * sh.b_row_bytes..sh.b_off + (lr + 1) * sh.b_row_bytes];
+                let decode_sb = |raw: &[u8], idx: usize, dt: u8| -> f32 {
+                    match dt {
+                        1 => bf16_to_f32(u16::from_le_bytes([raw[idx * 2], raw[idx * 2 + 1]])),
+                        2 => f16_to_f32(u16::from_le_bytes([raw[idx * 2], raw[idx * 2 + 1]])),
+                        _ => {
+                            let o = idx * 4;
+                            f32::from_le_bytes([raw[o], raw[o + 1], raw[o + 2], raw[o + 3]])
+                        }
+                    }
+                };
+                let bits = sh.bits;
+                let gs = sh.group_size.max(1);
+                let mask = ((1u32 << bits) - 1) as u32;
+                for c in 0..cols {
+                    let bit_pos = c * bits;
+                    let wi = bit_pos / 32;
+                    let bo = bit_pos % 32;
+                    let w0 = u32::from_le_bytes([wb[wi * 4], wb[wi * 4 + 1], wb[wi * 4 + 2], wb[wi * 4 + 3]]);
+                    let q = if bo + bits <= 32 {
+                        (w0 >> bo) & mask
+                    } else {
+                        let w1 = u32::from_le_bytes([wb[(wi + 1) * 4], wb[(wi + 1) * 4 + 1], wb[(wi + 1) * 4 + 2], wb[(wi + 1) * 4 + 3]]);
+                        ((w0 >> bo) | (w1 << (32 - bo))) & mask
+                    };
+                    let g = c / gs;
+                    let sc = decode_sb(sb, g, sh.s_dtype);
+                    let bi = decode_sb(bb, g, sh.s_dtype);
+                    dst[c] = (q as f32) * sc + bi;
+                }
+            }
+        }
+    }
+}
+
+pub struct PleState {
+    table: PleTable,
+    pub head_dim: usize,
+    pub ngram_size: usize,
+    pub heads_per_ngram: usize,
+    pub n_heads: usize,
+    pub ple_embed_dim: usize,
+    pub conv_kernel: usize,
+    pub conv_dilation: usize,
+    pub conv_hist: usize,
+    pub eos_token_id: i32,
+    pub n_embd: usize,
+    pub hc_mult: usize,
+    pub hc_dim: usize,
+    multipliers: Vec<u64>,
+    head_offsets: Vec<u64>,
+    head_vocab_sizes: Vec<u64>,
+    prev_tokens: Vec<i32>,
+    host_emb: Vec<f32>,
+    pub layers: Vec<PleLayer>,
+    d_ple_emb: DevBuf,
+    d_key: DevBuf,
+    d_val: DevBuf,
+    d_key_norm: DevBuf,
+    d_q_norm: DevBuf,
+    d_gv: DevBuf,
+    d_gv_norm: DevBuf,
+}
+
+unsafe impl Send for PleState {}
+
+impl PleState {
+    pub fn try_load(
+        src: &WeightSource,
+        cfg: &LlmConfig,
+        lin_fmt: LinearFormat,
+        max_batch: usize,
+    ) -> Result<Option<Self>> {
+        if std::env::var("RAD_NO_PLE").map(|v| v == "1").unwrap_or(false) {
+            return Ok(None);
+        }
+        if cfg.ple_layers.is_empty() {
+            return Ok(None);
+        }
+        match src {
+            WeightSource::Gguf(g, _) => Self::try_load_gguf(src, g, cfg, lin_fmt, max_batch),
+            WeightSource::Safetensors { st, config, .. } => Self::try_load_st(src, st, config, cfg, lin_fmt, max_batch),
+        }
+    }
+
+    fn try_load_gguf(
+        src: &WeightSource,
+        g: &rad_gguf::GgufFile,
+        cfg: &LlmConfig,
+        lin_fmt: LinearFormat,
+        max_batch: usize,
+    ) -> Result<Option<Self>> {
+        if !g.has_tensor("per_layer_token_embd.weight") {
+            return Ok(None);
+        }
+        let p = cfg.arch_name.as_str();
+        let t = g
+            .tensors
+            .get("per_layer_token_embd.weight")
+            .ok_or_else(|| anyhow!("missing per_layer_token_embd.weight"))?;
+        let shard_path = g
+            .tensor_shard_path("per_layer_token_embd.weight")
+            .ok_or_else(|| anyhow!("missing shard path for per_layer_token_embd.weight"))?;
+        let f = File::open(shard_path)?;
+        let mmap = unsafe { Mmap::map(&f)? };
+        let head_dim = t.dims[0] as usize;
+        let table_rows = t.dims[1] as usize;
+        let table_off = t.offset as usize;
+        let table_ggml_type = t.ggml_type;
+        let (blk_elems, blk_bytes) = rad_gguf::ggml_type_block(table_ggml_type);
+        let row_bytes = ((head_dim as u64).div_ceil(blk_elems) * blk_bytes) as usize;
+        let table = PleTable::Gguf { mmap, table_off, table_rows, table_ggml_type, row_bytes };
+
+        let ngram_size = cfg.ple_ngram_size.max(3);
+        let heads_per_ngram = g.kv_u64(&format!("{p}.ple.heads_per_ngram")).unwrap_or(8) as usize;
+        let n_heads = (ngram_size - 1) * heads_per_ngram;
+        let ple_embed_dim = n_heads * head_dim;
+        let conv_kernel = cfg.ple_conv_kernel.max(4);
+        let conv_dilation = ngram_size;
+        let conv_hist = (conv_kernel - 1) * conv_dilation;
+        let eos_token_id = g
+            .kv_u64(&format!("{p}.ple.eos_token_id"))
+            .map(|v| v as i32)
+            .unwrap_or_else(|| cfg.eos_token_ids.first().copied().unwrap_or(248044));
+        let multipliers = g
+            .kv_u64_arr(&format!("{p}.ple.layer_multipliers"))
+            .ok_or_else(|| anyhow!("missing {p}.ple.layer_multipliers"))?;
+        let head_offsets = g
+            .kv_u64_arr(&format!("{p}.ple.head_offsets"))
+            .ok_or_else(|| anyhow!("missing {p}.ple.head_offsets"))?;
+        let head_vocab_sizes = g
+            .kv_u64_arr(&format!("{p}.ple.head_vocab_sizes"))
+            .ok_or_else(|| anyhow!("missing {p}.ple.head_vocab_sizes"))?;
+
+        let n_embd = cfg.n_embd;
+        let hc_mult = cfg.hc_mult.max(1);
+        let hc_dim = n_embd * hc_mult;
+        let mut layers = Vec::with_capacity(cfg.ple_layers.len());
+        for &li in &cfg.ple_layers {
+            let lp = format!("blk.{li}");
+            if !src.has_tensor(&format!("{lp}.ple_key.weight")) {
+                continue;
+            }
+            let st_bytes = conv_hist * hc_dim * 4;
+            let mut conv_state = dev_alloc(st_bytes)?;
+            dev_copy_from(&mut conv_state, &vec![0u8; st_bytes], None)?;
+            layers.push(PleLayer {
+                layer_idx: li,
+                key_proj: src.load_linear_gpu(&format!("{lp}.ple_key.weight"), None, lin_fmt)?,
+                value_proj: src.load_linear_gpu(&format!("{lp}.ple_value.weight"), None, lin_fmt)?,
+                norm_key: src.load_f32_dev(&format!("{lp}.ple_norm_key.weight"))?,
+                norm_query: src.load_f32_dev(&format!("{lp}.ple_norm_query.weight"))?,
+                norm_conv: src.load_f32_dev(&format!("{lp}.ple_norm_conv.weight"))?,
+                conv_w: src.load_f32_dev(&format!("{lp}.ple_conv1d.weight"))?,
+                conv_state,
+                tree_gv_norm: None,
+            });
+        }
+        if layers.is_empty() {
+            return Ok(None);
+        }
+        let n_prev = ngram_size - 1;
+        Ok(Some(Self {
+            table,
+            head_dim,
+            ngram_size,
+            heads_per_ngram,
+            n_heads,
+            ple_embed_dim,
+            conv_kernel,
+            conv_dilation,
+            conv_hist,
+            eos_token_id,
+            n_embd,
+            hc_mult,
+            hc_dim,
+            multipliers,
+            head_offsets,
+            head_vocab_sizes,
+            prev_tokens: vec![eos_token_id; n_prev],
+            host_emb: vec![0.0f32; max_batch * ple_embed_dim],
+            layers,
+            d_ple_emb: dev_alloc(max_batch * ple_embed_dim * 4)?,
+            d_key: dev_alloc(max_batch * hc_dim * 4)?,
+            d_val: dev_alloc(max_batch * n_embd * 4)?,
+            d_key_norm: dev_alloc(max_batch * hc_dim * 4)?,
+            d_q_norm: dev_alloc(max_batch * hc_dim * 4)?,
+            d_gv: dev_alloc(max_batch * hc_dim * 4)?,
+            d_gv_norm: dev_alloc(max_batch * hc_dim * 4)?,
+        }))
+    }
+
+    fn try_load_st(
+        src: &WeightSource,
+        st: &crate::safetensors::ShardedSafetensors,
+        root_cfg: &serde_json::Value,
+        cfg: &LlmConfig,
+        lin_fmt: LinearFormat,
+        max_batch: usize,
+    ) -> Result<Option<Self>> {
+        let lp = &cfg.layer_prefix;
+        let first_li = match cfg.ple_layers.first() {
+            Some(&li) => li,
+            None => return Ok(None),
+        };
+        let p0 = format!("{lp}{first_li}.ple");
+        let mult_key = format!("{p0}.ple_embedding.layer_multipliers");
+        if !st.has_tensor(&mult_key) {
+            return Ok(None);
+        }
+        let tc = root_cfg.get("text_config").unwrap_or(root_cfg);
+        let n_parts = tc.get("split_ngram_parts").and_then(|v| v.as_u64()).unwrap_or(128) as usize;
+        let mut path_to_mmap: std::collections::HashMap<std::path::PathBuf, usize> = std::collections::HashMap::new();
+        let mut mmaps: Vec<Mmap> = Vec::new();
+        let mut get_mmap = |p: &std::path::Path| -> Result<usize> {
+            if let Some(&idx) = path_to_mmap.get(p) {
+                return Ok(idx);
+            }
+            let f = File::open(p)?;
+            let mm = unsafe { Mmap::map(&f)? };
+            let idx = mmaps.len();
+            mmaps.push(mm);
+            path_to_mmap.insert(p.to_path_buf(), idx);
+            Ok(idx)
+        };
+        let mut shards: Vec<MlxPleShard> = Vec::with_capacity(n_parts);
+        let mut total_rows = 0usize;
+        let mut head_dim = 0usize;
+        for si in 0..n_parts {
+            let mlx_pref = format!("{p0}.ple_embedding.ngram_embedding.shards.{si}");
+            let hf_name = format!("{p0}.ple_embedding.ngram_embedding.shard_{si}.weight");
+            let w_key = if st.has_tensor(&format!("{mlx_pref}.weight")) {
+                format!("{mlx_pref}.weight")
+            } else if st.has_tensor(&hf_name) {
+                hf_name
+            } else {
+                break;
+            };
+            let (wp, w_off, wt) = st.tensor_file_loc(&w_key)?;
+            let w_mmap = get_mmap(wp)?;
+            let row_count = wt.shape[0];
+            let s_key = format!("{mlx_pref}.scales");
+            let b_key = format!("{mlx_pref}.biases");
+            if wt.dtype == "U32" && st.has_tensor(&s_key) && st.has_tensor(&b_key) {
+                let (sp, s_off, st_t) = st.tensor_file_loc(&s_key)?;
+                let (bp, b_off, bt_t) = st.tensor_file_loc(&b_key)?;
+                let s_mmap = get_mmap(sp)?;
+                let b_mmap = get_mmap(bp)?;
+                let (bits, def_gs) = src.mlx_quant_for(&w_key);
+                let cols = (wt.shape[1] * 32) / bits.max(1);
+                let s_cols = st_t.shape[1];
+                let gs = if s_cols > 0 { cols / s_cols } else { def_gs };
+                let s_dtype = match st_t.dtype.as_str() {
+                    "BF16" => 1u8,
+                    "F16" => 2u8,
+                    _ => 0u8,
+                };
+                let elem_b = if s_dtype == 0 { 4usize } else { 2usize };
+                let _ = bt_t;
+                if head_dim == 0 {
+                    head_dim = cols;
+                }
+                shards.push(MlxPleShard {
+                    row_start: total_rows,
+                    row_count,
+                    w_mmap,
+                    w_off,
+                    w_row_bytes: wt.shape[1] * 4,
+                    s_mmap,
+                    s_off,
+                    s_row_bytes: s_cols * elem_b,
+                    b_mmap,
+                    b_off,
+                    b_row_bytes: s_cols * elem_b,
+                    s_dtype,
+                    bits,
+                    group_size: gs,
+                });
+            } else {
+                let cols = wt.shape[1];
+                let s_dtype = match wt.dtype.as_str() {
+                    "BF16" => 1u8,
+                    "F16" => 2u8,
+                    _ => 0u8,
+                };
+                let elem_b = if s_dtype == 0 { 4usize } else { 2usize };
+                if head_dim == 0 {
+                    head_dim = cols;
+                }
+                shards.push(MlxPleShard {
+                    row_start: total_rows,
+                    row_count,
+                    w_mmap,
+                    w_off,
+                    w_row_bytes: cols * elem_b,
+                    s_mmap: w_mmap,
+                    s_off: w_off,
+                    s_row_bytes: 0,
+                    b_mmap: w_mmap,
+                    b_off: w_off,
+                    b_row_bytes: 0,
+                    s_dtype,
+                    bits: 0,
+                    group_size: 1,
+                });
+            }
+            total_rows += row_count;
+        }
+        if shards.is_empty() || head_dim == 0 {
+            return Ok(None);
+        }
+        let table = PleTable::MlxShards { mmaps, shards, total_rows };
+        let multipliers: Vec<u64> = src.load_i64(&mult_key)?.into_iter().map(|v| v as u64).collect();
+        let head_offsets: Vec<u64> = src
+            .load_i64(&format!("{p0}.ple_embedding.ngram_heads_offsets"))?
+            .into_iter()
+            .map(|v| v as u64)
+            .collect();
+        let head_vocab_sizes: Vec<u64> = src
+            .load_i64(&format!("{p0}.ple_embedding.ngram_heads_vocab_sizes"))?
+            .into_iter()
+            .map(|v| v as u64)
+            .collect();
+        let ngram_size = cfg.ple_ngram_size.max(3);
+        let heads_per_ngram = tc.get("heads_per_ngram").and_then(|v| v.as_u64()).unwrap_or(8) as usize;
+        let n_heads = (ngram_size - 1) * heads_per_ngram;
+        let ple_embed_dim = n_heads * head_dim;
+        let conv_kernel = cfg.ple_conv_kernel.max(4);
+        let conv_dilation = ngram_size;
+        let conv_hist = (conv_kernel - 1) * conv_dilation;
+        let eos_token_id = tc
+            .get("eos_token_id")
+            .or_else(|| root_cfg.get("eos_token_id"))
+            .and_then(|v| v.as_i64().or_else(|| v.as_array().and_then(|a| a.last()).and_then(|x| x.as_i64())))
+            .map(|v| v as i32)
+            .unwrap_or_else(|| cfg.eos_token_ids.first().copied().unwrap_or(248044));
+        let load_norm_plus = |name: &str| -> Result<DevBuf> {
+            let mut v = src.load_f32(name)?;
+            for x in &mut v {
+                *x += 1.0f32;
+            }
+            crate::weights::upload_f32(&v)
+        };
+        let n_embd = cfg.n_embd;
+        let hc_mult = cfg.hc_mult.max(1);
+        let hc_dim = n_embd * hc_mult;
+        let mut layers = Vec::with_capacity(cfg.ple_layers.len());
+        for &li in &cfg.ple_layers {
+            let pl = format!("{lp}{li}.ple");
+            if !src.has_tensor(&format!("{pl}.key_proj.weight")) {
+                continue;
+            }
+            let st_bytes = conv_hist * hc_dim * 4;
+            let mut conv_state = dev_alloc(st_bytes)?;
+            dev_copy_from(&mut conv_state, &vec![0u8; st_bytes], None)?;
+            layers.push(PleLayer {
+                layer_idx: li,
+                key_proj: src.load_linear_gpu(&format!("{pl}.key_proj.weight"), None, lin_fmt)?,
+                value_proj: src.load_linear_gpu(&format!("{pl}.value_proj.weight"), None, lin_fmt)?,
+                norm_key: load_norm_plus(&format!("{pl}.norm_key.weight"))?,
+                norm_query: load_norm_plus(&format!("{pl}.norm_query.weight"))?,
+                norm_conv: load_norm_plus(&format!("{pl}.norm_conv.weight"))?,
+                conv_w: src.load_f32_dev(&format!("{pl}.conv1d.weight"))?,
+                conv_state,
+                tree_gv_norm: None,
+            });
+        }
+        if layers.is_empty() {
+            return Ok(None);
+        }
+        let n_prev = ngram_size - 1;
+        Ok(Some(Self {
+            table,
+            head_dim,
+            ngram_size,
+            heads_per_ngram,
+            n_heads,
+            ple_embed_dim,
+            conv_kernel,
+            conv_dilation,
+            conv_hist,
+            eos_token_id,
+            n_embd,
+            hc_mult,
+            hc_dim,
+            multipliers,
+            head_offsets,
+            head_vocab_sizes,
+            prev_tokens: vec![eos_token_id; n_prev],
+            host_emb: vec![0.0f32; max_batch * ple_embed_dim],
+            layers,
+            d_ple_emb: dev_alloc(max_batch * ple_embed_dim * 4)?,
+            d_key: dev_alloc(max_batch * hc_dim * 4)?,
+            d_val: dev_alloc(max_batch * n_embd * 4)?,
+            d_key_norm: dev_alloc(max_batch * hc_dim * 4)?,
+            d_q_norm: dev_alloc(max_batch * hc_dim * 4)?,
+            d_gv: dev_alloc(max_batch * hc_dim * 4)?,
+            d_gv_norm: dev_alloc(max_batch * hc_dim * 4)?,
+        }))
+    }
+
+    pub fn has_layer(&self, li: usize) -> bool {
+        self.layers.iter().any(|l| l.layer_idx == li)
+    }
+
+    pub fn reset(&mut self, s: HipStream) -> Result<()> {
+        for v in &mut self.prev_tokens {
+            *v = self.eos_token_id;
+        }
+        let n_f32 = (self.conv_hist * self.hc_dim) as i32;
+        for l in &mut self.layers {
+            unsafe {
+                crate::ops::rad_zero_f32(s, l.conv_state.ptr as *mut f32, n_f32);
+            }
+        }
+        Ok(())
+    }
+
+    pub fn ensure_tree_bufs(&mut self, max_nodes: usize) -> Result<()> {
+        let need = max_nodes * self.hc_dim * 4;
+        for l in &mut self.layers {
+            if l.tree_gv_norm.as_ref().map(|b| b.len < need).unwrap_or(true) {
+                l.tree_gv_norm = Some(dev_alloc(need)?);
+            }
+        }
+        Ok(())
+    }
+
+    fn fill_row_for_ctx(&mut self, tok_idx: usize, ctx: &[i32]) {
+        let base_off = tok_idx * self.ple_embed_dim;
+        for n in 2..=self.ngram_size {
+            let mut mixed = (ctx[0] as u64).wrapping_mul(self.multipliers[0]);
+            for j in 1..n {
+                mixed ^= (ctx[j] as u64).wrapping_mul(self.multipliers[j]);
+            }
+            let h_base = (n - 2) * self.heads_per_ngram;
+            for g in 0..self.heads_per_ngram {
+                let h_i = h_base + g;
+                let row = ((mixed % self.head_vocab_sizes[h_i]) + self.head_offsets[h_i]) as usize;
+                let dst = &mut self.host_emb[base_off + h_i * self.head_dim..base_off + (h_i + 1) * self.head_dim];
+                self.table.read_row(row, dst);
+            }
+        }
+    }
+
+    pub fn prepare_seq(&mut self, s: HipStream, tokens: &[i32], advance_prev: bool) -> Result<()> {
+        let b = tokens.len();
+        if b == 0 {
+            return Ok(());
+        }
+        let need = b * self.ple_embed_dim;
+        if self.host_emb.len() < need {
+            self.host_emb.resize(need, 0.0);
+        }
+        let n_prev = self.ngram_size - 1;
+        let mut ctx = vec![self.eos_token_id; self.ngram_size];
+        let prev_snap = self.prev_tokens.clone();
+        for i in 0..b {
+            ctx[0] = tokens[i];
+            let mut cut = false;
+            for shift in 1..self.ngram_size {
+                let t = if cut {
+                    -1
+                } else if i >= shift {
+                    tokens[i - shift]
+                } else {
+                    let need_back = shift - i;
+                    if need_back <= n_prev {
+                        prev_snap[n_prev - need_back]
+                    } else {
+                        -1
+                    }
+                };
+                if t < 0 || t == self.eos_token_id {
+                    cut = true;
+                    ctx[shift] = self.eos_token_id;
+                } else {
+                    ctx[shift] = t;
+                }
+            }
+            self.fill_row_for_ctx(i, &ctx);
+        }
+        if advance_prev {
+            if b >= n_prev {
+                self.prev_tokens.copy_from_slice(&tokens[b - n_prev..b]);
+            } else {
+                self.prev_tokens.rotate_left(b);
+                let keep = n_prev - b;
+                self.prev_tokens[keep..].copy_from_slice(tokens);
+            }
+        }
+        let raw = unsafe { std::slice::from_raw_parts(self.host_emb.as_ptr() as *const u8, need * 4) };
+        dev_copy_from(&mut self.d_ple_emb, raw, Some(s))?;
+        Ok(())
+    }
+
+    pub fn prepare_tree(&mut self, s: HipStream, tokens: &[i32], parents: &[i32]) -> Result<()> {
+        let b = tokens.len();
+        if b == 0 {
+            return Ok(());
+        }
+        let need = b * self.ple_embed_dim;
+        if self.host_emb.len() < need {
+            self.host_emb.resize(need, 0.0);
+        }
+        let n_prev = self.ngram_size - 1;
+        let mut ctx = vec![self.eos_token_id; self.ngram_size];
+        let prev_snap = self.prev_tokens.clone();
+        for i in 0..b {
+            ctx[0] = tokens[i];
+            let mut cut = false;
+            let mut cur = i as i32;
+            for shift in 1..self.ngram_size {
+                if cur >= 0 {
+                    cur = parents[cur as usize];
+                } else {
+                    cur -= 1;
+                }
+                let t = if cut {
+                    -1
+                } else if cur >= 0 {
+                    tokens[cur as usize]
+                } else {
+                    let back = (-cur) as usize;
+                    if back <= n_prev {
+                        prev_snap[n_prev - back]
+                    } else {
+                        -1
+                    }
+                };
+                if t < 0 || t == self.eos_token_id {
+                    cut = true;
+                    ctx[shift] = self.eos_token_id;
+                } else {
+                    ctx[shift] = t;
+                }
+            }
+            self.fill_row_for_ctx(i, &ctx);
+        }
+        let raw = unsafe { std::slice::from_raw_parts(self.host_emb.as_ptr() as *const u8, need * 4) };
+        dev_copy_from(&mut self.d_ple_emb, raw, Some(s))?;
+        Ok(())
+    }
+
+    pub fn apply_seq(
+        &self,
+        s: HipStream,
+        li: usize,
+        streams: &DevBuf,
+        xq_ptr: *mut core::ffi::c_void,
+        b: usize,
+        eps: f32,
+    ) -> Result<()> {
+        let layer = match self.layers.iter().find(|l| l.layer_idx == li) {
+            Some(l) => l,
+            None => return Ok(()),
+        };
+        let can_pq = matches!(layer.key_proj.fmt, LinearFormat::Q4_0 | LinearFormat::Q8_0)
+            && matches!(layer.value_proj.fmt, LinearFormat::Q4_0 | LinearFormat::Q8_0);
+        if can_pq {
+            unsafe {
+                crate::ops::rad_quantize_q8_1(s, self.d_ple_emb.ptr as *const f32, xq_ptr, self.ple_embed_dim as i32, b as i32);
+            }
+            layer.key_proj.matmul_prequant(s, xq_ptr, self.d_ple_emb.ptr as *const f32, self.d_key.ptr as *mut f32, b)?;
+            layer.value_proj.matmul_prequant(s, xq_ptr, self.d_ple_emb.ptr as *const f32, self.d_val.ptr as *mut f32, b)?;
+        } else {
+            layer.key_proj.matmul(s, self.d_ple_emb.ptr as *const f32, xq_ptr, self.d_key.ptr as *mut f32, b)?;
+            layer.value_proj.matmul(s, self.d_ple_emb.ptr as *const f32, xq_ptr, self.d_val.ptr as *mut f32, b)?;
+        }
+        unsafe {
+            ops_ext::rad_llm_hc_group_rmsnorm(
+                s,
+                self.d_key.ptr as *const f32,
+                layer.norm_key.ptr as *const f32,
+                self.d_key_norm.ptr as *mut f32,
+                self.n_embd as i32,
+                self.hc_mult as i32,
+                b as i32,
+                eps,
+            );
+            ops_ext::rad_llm_hc_group_rmsnorm(
+                s,
+                streams.ptr as *const f32,
+                layer.norm_query.ptr as *const f32,
+                self.d_q_norm.ptr as *mut f32,
+                self.n_embd as i32,
+                self.hc_mult as i32,
+                b as i32,
+                eps,
+            );
+            ops_ext::rad_llm_ple_gate_val(
+                s,
+                self.d_key_norm.ptr as *const f32,
+                self.d_q_norm.ptr as *const f32,
+                self.d_val.ptr as *const f32,
+                self.d_gv.ptr as *mut f32,
+                self.n_embd as i32,
+                self.hc_mult as i32,
+                b as i32,
+            );
+            ops_ext::rad_llm_hc_group_rmsnorm(
+                s,
+                self.d_gv.ptr as *const f32,
+                layer.norm_conv.ptr as *const f32,
+                self.d_gv_norm.ptr as *mut f32,
+                self.n_embd as i32,
+                self.hc_mult as i32,
+                b as i32,
+                eps,
+            );
+            ops_ext::rad_llm_ple_conv_add(
+                s,
+                self.d_gv.ptr as *const f32,
+                self.d_gv_norm.ptr as *const f32,
+                layer.conv_w.ptr as *const f32,
+                layer.conv_state.ptr as *mut f32,
+                streams.ptr as *mut f32,
+                self.hc_dim as i32,
+                self.conv_kernel as i32,
+                self.conv_dilation as i32,
+                b as i32,
+            );
+        }
+        Ok(())
+    }
+
+    pub fn apply_tree(
+        &self,
+        s: HipStream,
+        li: usize,
+        streams: &DevBuf,
+        xq_ptr: *mut core::ffi::c_void,
+        d_parent: *const i32,
+        b: usize,
+        eps: f32,
+    ) -> Result<()> {
+        let layer = match self.layers.iter().find(|l| l.layer_idx == li) {
+            Some(l) => l,
+            None => return Ok(()),
+        };
+        let gv_norm_dst = layer
+            .tree_gv_norm
+            .as_ref()
+            .map(|b| b.ptr as *mut f32)
+            .unwrap_or(self.d_gv_norm.ptr as *mut f32);
+        let can_pq = matches!(layer.key_proj.fmt, LinearFormat::Q4_0 | LinearFormat::Q8_0)
+            && matches!(layer.value_proj.fmt, LinearFormat::Q4_0 | LinearFormat::Q8_0);
+        if can_pq {
+            unsafe {
+                crate::ops::rad_quantize_q8_1(s, self.d_ple_emb.ptr as *const f32, xq_ptr, self.ple_embed_dim as i32, b as i32);
+            }
+            layer.key_proj.matmul_prequant(s, xq_ptr, self.d_ple_emb.ptr as *const f32, self.d_key.ptr as *mut f32, b)?;
+            layer.value_proj.matmul_prequant(s, xq_ptr, self.d_ple_emb.ptr as *const f32, self.d_val.ptr as *mut f32, b)?;
+        } else {
+            layer.key_proj.matmul(s, self.d_ple_emb.ptr as *const f32, xq_ptr, self.d_key.ptr as *mut f32, b)?;
+            layer.value_proj.matmul(s, self.d_ple_emb.ptr as *const f32, xq_ptr, self.d_val.ptr as *mut f32, b)?;
+        }
+        unsafe {
+            ops_ext::rad_llm_hc_group_rmsnorm(
+                s,
+                self.d_key.ptr as *const f32,
+                layer.norm_key.ptr as *const f32,
+                self.d_key_norm.ptr as *mut f32,
+                self.n_embd as i32,
+                self.hc_mult as i32,
+                b as i32,
+                eps,
+            );
+            ops_ext::rad_llm_hc_group_rmsnorm(
+                s,
+                streams.ptr as *const f32,
+                layer.norm_query.ptr as *const f32,
+                self.d_q_norm.ptr as *mut f32,
+                self.n_embd as i32,
+                self.hc_mult as i32,
+                b as i32,
+                eps,
+            );
+            ops_ext::rad_llm_ple_gate_val(
+                s,
+                self.d_key_norm.ptr as *const f32,
+                self.d_q_norm.ptr as *const f32,
+                self.d_val.ptr as *const f32,
+                self.d_gv.ptr as *mut f32,
+                self.n_embd as i32,
+                self.hc_mult as i32,
+                b as i32,
+            );
+            ops_ext::rad_llm_hc_group_rmsnorm(
+                s,
+                self.d_gv.ptr as *const f32,
+                layer.norm_conv.ptr as *const f32,
+                gv_norm_dst,
+                self.n_embd as i32,
+                self.hc_mult as i32,
+                b as i32,
+                eps,
+            );
+            ops_ext::rad_llm_ple_conv_add_tree(
+                s,
+                self.d_gv.ptr as *const f32,
+                gv_norm_dst as *const f32,
+                layer.conv_w.ptr as *const f32,
+                layer.conv_state.ptr as *const f32,
+                d_parent,
+                streams.ptr as *mut f32,
+                self.hc_dim as i32,
+                self.conv_kernel as i32,
+                self.conv_dilation as i32,
+                b as i32,
+            );
+        }
+        Ok(())
+    }
+
+    pub fn commit_tree(
+        &mut self,
+        s: HipStream,
+        d_path: *const i32,
+        acc_tokens: &[i32],
+    ) {
+        let n_acc = acc_tokens.len();
+        if n_acc == 0 {
+            return;
+        }
+        for l in &mut self.layers {
+            if let Some(ref saved) = l.tree_gv_norm {
+                unsafe {
+                    ops_ext::rad_llm_ple_conv_commit(
+                        s,
+                        saved.ptr as *const f32,
+                        d_path,
+                        l.conv_state.ptr as *mut f32,
+                        self.hc_dim as i32,
+                        self.conv_hist as i32,
+                        n_acc as i32,
+                    );
+                }
+            }
+        }
+        let n_prev = self.prev_tokens.len();
+        if n_acc >= n_prev {
+            self.prev_tokens.copy_from_slice(&acc_tokens[n_acc - n_prev..n_acc]);
+        } else {
+            self.prev_tokens.rotate_left(n_acc);
+            let keep = n_prev - n_acc;
+            self.prev_tokens[keep..].copy_from_slice(acc_tokens);
+        }
+    }
+
+    pub fn slot_bytes(&self) -> usize {
+        self.layers.len() * self.conv_hist * self.hc_dim * 4
+    }
+
+    pub fn alloc_slot_state(&self) -> Result<(Vec<i32>, Vec<DevBuf>)> {
+        let prev = vec![self.eos_token_id; self.ngram_size - 1];
+        let st_bytes = self.conv_hist * self.hc_dim * 4;
+        let zeros = vec![0u8; st_bytes];
+        let mut convs = Vec::with_capacity(self.layers.len());
+        for _ in &self.layers {
+            let mut buf = dev_alloc(st_bytes)?;
+            dev_copy_from(&mut buf, &zeros, None)?;
+            convs.push(buf);
+        }
+        Ok((prev, convs))
+    }
+
+    pub fn swap_slot(&mut self, slot_prev: &mut Vec<i32>, slot_convs: &mut Vec<DevBuf>) {
+        std::mem::swap(&mut self.prev_tokens, slot_prev);
+        for (l, sc) in self.layers.iter_mut().zip(slot_convs.iter_mut()) {
+            std::mem::swap(&mut l.conv_state, sc);
+        }
+    }
+
+    pub fn save_host_state(&self) -> Result<(Vec<i32>, Vec<Vec<u8>>)> {
+        let mut convs = Vec::with_capacity(self.layers.len());
+        for l in &self.layers {
+            let mut buf = vec![0u8; l.conv_state.len];
+            crate::weights::dev_copy_to_host(&l.conv_state, &mut buf)?;
+            convs.push(buf);
+        }
+        Ok((self.prev_tokens.clone(), convs))
+    }
+
+    pub fn restore_host_state(&mut self, prev: &[i32], convs: &[Vec<u8>]) -> Result<()> {
+        self.prev_tokens.clear();
+        self.prev_tokens.extend_from_slice(prev);
+        for (l, src) in self.layers.iter_mut().zip(convs.iter()) {
+            dev_copy_from(&mut l.conv_state, src, None)?;
+        }
+        Ok(())
+    }
+
+    pub fn layer_slot_idx(&self, li: usize) -> Option<usize> {
+        self.layers.iter().position(|l| l.layer_idx == li)
+    }
+
+    pub fn fill_multi_slot(&mut self, tok_idx: usize, tok: i32, prev: Option<&mut Vec<i32>>) {
+        let need = (tok_idx + 1) * self.ple_embed_dim;
+        if self.host_emb.len() < need {
+            self.host_emb.resize(need, 0.0);
+        }
+        let n_prev = self.ngram_size - 1;
+        let mut ctx = vec![self.eos_token_id; self.ngram_size];
+        ctx[0] = tok;
+        {
+            let p_slice: &[i32] = match prev.as_deref() {
+                Some(v) => v,
+                None => &self.prev_tokens,
+            };
+            let mut cut = false;
+            for shift in 1..self.ngram_size {
+                let t = if cut || shift > n_prev { -1 } else { p_slice[n_prev - shift] };
+                if t < 0 || t == self.eos_token_id {
+                    cut = true;
+                    ctx[shift] = self.eos_token_id;
+                } else {
+                    ctx[shift] = t;
+                }
+            }
+        }
+        self.fill_row_for_ctx(tok_idx, &ctx);
+        let p_mut: &mut Vec<i32> = match prev {
+            Some(v) => v,
+            None => &mut self.prev_tokens,
+        };
+        if n_prev >= 1 {
+            p_mut.rotate_left(1);
+            p_mut[n_prev - 1] = tok;
+        }
+    }
+
+    pub fn upload_multi_emb(&mut self, s: HipStream, b: usize) -> Result<()> {
+        let need = b * self.ple_embed_dim;
+        let raw = unsafe { std::slice::from_raw_parts(self.host_emb.as_ptr() as *const u8, need * 4) };
+        dev_copy_from(&mut self.d_ple_emb, raw, Some(s))?;
+        Ok(())
+    }
+
+    pub fn apply_multi(
+        &self,
+        s: HipStream,
+        li: usize,
+        streams: &DevBuf,
+        xq_ptr: *mut core::ffi::c_void,
+        conv_ptrs: &[*mut f32],
+        eps: f32,
+    ) -> Result<()> {
+        let layer = match self.layers.iter().find(|l| l.layer_idx == li) {
+            Some(l) => l,
+            None => return Ok(()),
+        };
+        let b = conv_ptrs.len();
+        let can_pq = matches!(layer.key_proj.fmt, LinearFormat::Q4_0 | LinearFormat::Q8_0)
+            && matches!(layer.value_proj.fmt, LinearFormat::Q4_0 | LinearFormat::Q8_0);
+        if can_pq {
+            unsafe {
+                crate::ops::rad_quantize_q8_1(s, self.d_ple_emb.ptr as *const f32, xq_ptr, self.ple_embed_dim as i32, b as i32);
+            }
+            layer.key_proj.matmul_prequant(s, xq_ptr, self.d_ple_emb.ptr as *const f32, self.d_key.ptr as *mut f32, b)?;
+            layer.value_proj.matmul_prequant(s, xq_ptr, self.d_ple_emb.ptr as *const f32, self.d_val.ptr as *mut f32, b)?;
+        } else {
+            layer.key_proj.matmul(s, self.d_ple_emb.ptr as *const f32, xq_ptr, self.d_key.ptr as *mut f32, b)?;
+            layer.value_proj.matmul(s, self.d_ple_emb.ptr as *const f32, xq_ptr, self.d_val.ptr as *mut f32, b)?;
+        }
+        unsafe {
+            ops_ext::rad_llm_hc_group_rmsnorm(
+                s,
+                self.d_key.ptr as *const f32,
+                layer.norm_key.ptr as *const f32,
+                self.d_key_norm.ptr as *mut f32,
+                self.n_embd as i32,
+                self.hc_mult as i32,
+                b as i32,
+                eps,
+            );
+            ops_ext::rad_llm_hc_group_rmsnorm(
+                s,
+                streams.ptr as *const f32,
+                layer.norm_query.ptr as *const f32,
+                self.d_q_norm.ptr as *mut f32,
+                self.n_embd as i32,
+                self.hc_mult as i32,
+                b as i32,
+                eps,
+            );
+            ops_ext::rad_llm_ple_gate_val(
+                s,
+                self.d_key_norm.ptr as *const f32,
+                self.d_q_norm.ptr as *const f32,
+                self.d_val.ptr as *const f32,
+                self.d_gv.ptr as *mut f32,
+                self.n_embd as i32,
+                self.hc_mult as i32,
+                b as i32,
+            );
+            ops_ext::rad_llm_hc_group_rmsnorm(
+                s,
+                self.d_gv.ptr as *const f32,
+                layer.norm_conv.ptr as *const f32,
+                self.d_gv_norm.ptr as *mut f32,
+                self.n_embd as i32,
+                self.hc_mult as i32,
+                b as i32,
+                eps,
+            );
+            for (u, &cst_ptr) in conv_ptrs.iter().enumerate() {
+                let off = u * self.hc_dim;
+                ops_ext::rad_llm_ple_conv_add(
+                    s,
+                    (self.d_gv.ptr as *const f32).add(off),
+                    (self.d_gv_norm.ptr as *const f32).add(off),
+                    layer.conv_w.ptr as *const f32,
+                    cst_ptr,
+                    (streams.ptr as *mut f32).add(off),
+                    self.hc_dim as i32,
+                    self.conv_kernel as i32,
+                    self.conv_dilation as i32,
+                    1,
+                );
+            }
+        }
+        Ok(())
+    }
+}

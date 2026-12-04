@@ -14,6 +14,7 @@ pub struct StTensor {
 pub struct SafetensorsFile {
     mmap: Mmap,
     data_offset: usize,
+    pub path: PathBuf,
     pub tensors: HashMap<String, StTensor>,
 }
 
@@ -50,7 +51,12 @@ impl SafetensorsFile {
             let end = offs[1].as_u64().unwrap_or(0) as usize;
             tensors.insert(k.clone(), StTensor { dtype, shape, start, end });
         }
-        Ok(Self { mmap, data_offset, tensors })
+        Ok(Self { mmap, data_offset, path: path.to_path_buf(), tensors })
+    }
+
+    pub fn tensor_file_loc(&self, name: &str) -> Result<(&Path, usize, &StTensor)> {
+        let t = self.tensors.get(name).ok_or_else(|| anyhow!("missing tensor {name}"))?;
+        Ok((&self.path, self.data_offset + t.start, t))
     }
 
     pub fn tensor_bytes(&self, name: &str) -> Result<(&StTensor, &[u8])> {
@@ -149,6 +155,11 @@ impl ShardedSafetensors {
     pub fn tensor_bytes(&self, name: &str) -> Result<(&StTensor, &[u8])> {
         let &si = self.index.get(name).ok_or_else(|| anyhow!("missing tensor {name}"))?;
         self.shards[si].tensor_bytes(name)
+    }
+
+    pub fn tensor_file_loc(&self, name: &str) -> Result<(&Path, usize, &StTensor)> {
+        let &si = self.index.get(name).ok_or_else(|| anyhow!("missing tensor {name}"))?;
+        self.shards[si].tensor_file_loc(name)
     }
 
     pub fn tensor_names(&self) -> Vec<&str> {

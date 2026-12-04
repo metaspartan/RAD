@@ -7,7 +7,158 @@ struct UbtGqaTreeParams {
     int swa_window;
     float softcap;
     int has_anc;
+    int n_splits;
 };
+
+kernel void mtl_llm_gqa_tree_splitk(
+    const device float* q [[buffer(0)]],
+    const device half* kc [[buffer(1)]],
+    const device half* vc [[buffer(2)]],
+    const device ulong* d_tree_anc [[buffer(3)]],
+    device float* sk_m [[buffer(4)]],
+    device float* sk_l [[buffer(5)]],
+    device float* sk_o [[buffer(6)]],
+    constant UbtGqaTreeParams& p [[buffer(7)]],
+    uint3 tgid [[threadgroup_position_in_grid]],
+    uint tid [[thread_index_in_threadgroup]]
+) {
+    int kh = int(tgid.x);
+    int sp = int(tgid.z);
+    int gqa = p.n_head / p.n_head_kv;
+    int total_q = gqa * p.b_cnt;
+    int wid = int(tid >> 5);
+    int lane = int(tid & 31u);
+    int qi = int(tgid.y) * 8 + wid;
+    bool active = (kh < p.n_head_kv && qi < total_q);
+    int t = active ? (qi / gqa) : 0;
+    int h = active ? (kh * gqa + (qi % gqa)) : 0;
+    int end_all = p.pos0 + p.b_cnt;
+    int start_all = (p.swa_window > 0 && end_all > p.swa_window) ? (end_all - p.swa_window) : 0;
+    int span = end_all - start_all;
+    int chunk = (span + p.n_splits - 1) / p.n_splits;
+    int s_beg = start_all + sp * chunk;
+    int s_end = min(end_all, s_beg + chunk);
+    const float LOG2E = 1.4426950408889634f;
+    float scale = rsqrt(float(p.dh)) * (p.softcap > 0.0f ? 1.0f : LOG2E);
+    ulong anc = (active && p.has_anc != 0) ? d_tree_anc[t] : ~0ul;
+
+    int d_per_lane = (p.dh + 31) >> 5;
+    float q_reg[8];
+    float o_reg[8];
+    if (active) {
+        const device float* qh = q + (ulong(t) * ulong(p.n_head) + ulong(h)) * ulong(p.dh);
+        for (int i = 0; i < d_per_lane; ++i) {
+            int d = lane + i * 32;
+            q_reg[i] = (d < p.dh) ? (qh[d] * scale) : 0.0f;
+            o_reg[i] = 0.0f;
+        }
+    }
+
+    threadgroup half sm_k[8 * 256];
+    threadgroup half sm_v[8 * 256];
+
+    float m_loc = -1e30f;
+    float l_loc = 0.0f;
+    for (int s0 = s_beg; s0 < s_end; s0 += 8) {
+        int s_load = s0 + wid;
+        if (s_load < s_end) {
+            ulong off = (ulong(s_load) * ulong(p.n_head_kv) + ulong(kh)) * ulong(p.dh);
+            for (int d = lane; d < p.dh; d += 32) {
+                sm_k[wid * 256 + d] = kc[off + ulong(d)];
+                sm_v[wid * 256 + d] = vc[off + ulong(d)];
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (active) {
+            int tile_n = s_end - s0;
+            if (tile_n > 8) tile_n = 8;
+            for (int k = 0; k < tile_n; ++k) {
+                int s = s0 + k;
+                if (s >= p.pos0) {
+                    int j = s - p.pos0;
+                    if (((anc >> uint(j)) & 1ul) == 0ul) continue;
+                }
+                const threadgroup half* kp = sm_k + k * 256;
+                const threadgroup half* vp = sm_v + k * 256;
+                float dot = 0.0f;
+                for (int i = 0; i < d_per_lane; ++i) {
+                    int d = lane + i * 32;
+                    if (d < p.dh) dot = fma(q_reg[i], float(kp[d]), dot);
+                }
+                dot = simd_sum(dot);
+                if (p.softcap > 0.0f) dot = p.softcap * tanh(dot / p.softcap) * LOG2E;
+                if (dot > m_loc) {
+                    float eo = exp2(m_loc - dot);
+                    l_loc = fma(l_loc, eo, 1.0f);
+                    m_loc = dot;
+                    for (int i = 0; i < d_per_lane; ++i) {
+                        int d = lane + i * 32;
+                        float vv = (d < p.dh) ? float(vp[d]) : 0.0f;
+                        o_reg[i] = fma(o_reg[i], eo, vv);
+                    }
+                } else {
+                    float ec = exp2(dot - m_loc);
+                    l_loc += ec;
+                    for (int i = 0; i < d_per_lane; ++i) {
+                        int d = lane + i * 32;
+                        float vv = (d < p.dh) ? float(vp[d]) : 0.0f;
+                        o_reg[i] = fma(ec, vv, o_reg[i]);
+                    }
+                }
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+    if (active) {
+        ulong sidx = (ulong(t) * ulong(p.n_head) + ulong(h)) * ulong(p.n_splits) + ulong(sp);
+        if (lane == 0) {
+            sk_m[sidx] = m_loc;
+            sk_l[sidx] = l_loc;
+        }
+        device float* op = sk_o + sidx * ulong(p.dh);
+        for (int i = 0; i < d_per_lane; ++i) {
+            int d = lane + i * 32;
+            if (d < p.dh) op[d] = o_reg[i];
+        }
+    }
+}
+
+kernel void mtl_llm_gqa_tree_splitk_reduce(
+    const device float* sk_m [[buffer(0)]],
+    const device float* sk_l [[buffer(1)]],
+    const device float* sk_o [[buffer(2)]],
+    device float* out [[buffer(3)]],
+    constant UbtGqaTreeParams& p [[buffer(4)]],
+    uint2 tgid [[threadgroup_position_in_grid]],
+    uint tid [[thread_index_in_threadgroup]],
+    uint2 tg_sz [[threads_per_threadgroup]]
+) {
+    int h = int(tgid.x);
+    int t = int(tgid.y);
+    ulong base = (ulong(t) * ulong(p.n_head) + ulong(h)) * ulong(p.n_splits);
+    float m_max = -1e30f;
+    for (int sp = 0; sp < p.n_splits; ++sp) {
+        float ms = sk_m[base + ulong(sp)];
+        if (ms > m_max) m_max = ms;
+    }
+    float l_sum = 0.0f;
+    float w_sp[16];
+    for (int sp = 0; sp < p.n_splits; ++sp) {
+        float ls = sk_l[base + ulong(sp)];
+        float w = (ls > 0.0f) ? exp2(sk_m[base + ulong(sp)] - m_max) : 0.0f;
+        w_sp[sp] = w;
+        l_sum += ls * w;
+    }
+    float inv_l = (l_sum > 0.0f) ? (1.0f / l_sum) : 0.0f;
+    device float* oh = out + (ulong(t) * ulong(p.n_head) + ulong(h)) * ulong(p.dh);
+    for (int d = int(tid); d < p.dh; d += int(tg_sz.x)) {
+        float acc = 0.0f;
+        for (int sp = 0; sp < p.n_splits; ++sp) {
+            acc = fma(w_sp[sp], sk_o[(base + ulong(sp)) * ulong(p.dh) + ulong(d)], acc);
+        }
+        oh[d] = acc * inv_l;
+    }
+}
 
 kernel void mtl_llm_gqa_tree(
     const device float* q [[buffer(0)]],
@@ -207,13 +358,11 @@ kernel void mtl_llm_gdn_recur_tree(
     int sg = int(tid >> 5);
     int lane = int(tid & 31u);
     int hv = int(tgid.y);
-    int row0 = (int(tgid.x) * 4 + sg) * 4;
+    int row0 = (int(tgid.x) * 4 + sg) * 8;
     if (hv >= p.n_v_heads || row0 >= p.head_dim) return;
-    int r1 = min(row0 + 1, p.head_dim - 1);
-    int r2 = min(row0 + 2, p.head_dim - 1);
-    int r3 = min(row0 + 3, p.head_dim - 1);
-    int hk = hv % p.n_k_heads;
-    int q_dim = p.n_k_heads * p.head_dim;
+    int nk = (p.n_k_heads < 0) ? -p.n_k_heads : p.n_k_heads;
+    int hk = (p.n_k_heads < 0) ? (hv / (p.n_v_heads / nk)) : (hv % nk);
+    int q_dim = nk * p.head_dim;
     int v_dim = p.n_v_heads * p.head_dim;
     int conv_dim = q_dim * 2 + v_dim;
     float q_scale = rsqrt(float(p.head_dim));
@@ -221,10 +370,6 @@ kernel void mtl_llm_gdn_recur_tree(
     float dt_b = ssm_dt[hv];
     ulong layer_elems = ulong(p.n_v_heads) * ulong(p.head_dim) * ulong(p.head_dim);
     ulong h_off = ulong(hv) * ulong(p.head_dim) * ulong(p.head_dim);
-    ulong o0 = h_off + ulong(row0) * ulong(p.head_dim);
-    ulong o1 = h_off + ulong(r1) * ulong(p.head_dim);
-    ulong o2 = h_off + ulong(r2) * ulong(p.head_dim);
-    ulong o3 = h_off + ulong(r3) * ulong(p.head_dim);
 
     ulong need_store = 0ul;
     for (int j = 1; j < p.b_cnt; ++j) {
@@ -232,16 +377,19 @@ kernel void mtl_llm_gdn_recur_tree(
         if (par_j >= 0 && j != par_j + 1) need_store |= (1ul << uint(par_j));
     }
 
-    float4 sr0(0.0f), sr1(0.0f), sr2(0.0f), sr3(0.0f);
+    float4 sr[8];
+    #pragma unroll
+    for (int i = 0; i < 8; ++i) sr[i] = float4(0.0f);
     int last_t = -2;
     for (int t = 0; t < p.b_cnt; ++t) {
         int par = d_tree_parent[t];
         if (par != last_t) {
             const device float* src = (par < 0) ? ssm_state : (tree_ssm + ulong(par) * layer_elems);
-            sr0 = reinterpret_cast<const device float4*>(src + o0)[lane];
-            sr1 = reinterpret_cast<const device float4*>(src + o1)[lane];
-            sr2 = reinterpret_cast<const device float4*>(src + o2)[lane];
-            sr3 = reinterpret_cast<const device float4*>(src + o3)[lane];
+            #pragma unroll
+            for (int i = 0; i < 8; ++i) {
+                int ri = min(row0 + i, p.head_dim - 1);
+                sr[i] = reinterpret_cast<const device float4*>(src + h_off + ulong(ri) * ulong(p.head_dim))[lane];
+            }
         }
         const device float* qt = qkv_conv + ulong(t) * ulong(conv_dim);
         const device float4* qh4 = reinterpret_cast<const device float4*>(qt + ulong(hk) * ulong(p.head_dim));
@@ -251,44 +399,41 @@ kernel void mtl_llm_gdn_recur_tree(
         float4 kv = kh4[lane];
         float qq = simd_sum(dot(qv, qv));
         float kk = simd_sum(dot(kv, kv));
-        qv *= rsqrt(qq + p.eps) * q_scale;
-        kv *= rsqrt(kk + p.eps);
+        float aeps = fabs(p.eps);
+        qv *= rsqrt(qq + aeps) * q_scale;
+        kv *= rsqrt(kk + aeps);
         float a_in = alpha[ulong(t) * ulong(p.n_v_heads) + ulong(hv)] + dt_b;
         float sp = (a_in > 20.0f) ? a_in : log(1.0f + exp(a_in));
         float decay = exp(sa * sp);
         float bv = 1.0f / (1.0f + exp(-beta[ulong(t) * ulong(p.n_v_heads) + ulong(hv)]));
-        sr0 *= decay; sr1 *= decay; sr2 *= decay; sr3 *= decay;
-        float km0 = simd_sum(dot(sr0, kv));
-        float km1 = simd_sum(dot(sr1, kv));
-        float km2 = simd_sum(dot(sr2, kv));
-        float km3 = simd_sum(dot(sr3, kv));
-        float4 v4 = (row0 + 3 < p.head_dim)
-            ? *reinterpret_cast<const device float4*>(vh + row0)
-            : float4(vh[row0], vh[r1], vh[r2], vh[r3]);
-        sr0 = fma(kv, (v4.x - km0) * bv, sr0);
-        sr1 = fma(kv, (v4.y - km1) * bv, sr1);
-        sr2 = fma(kv, (v4.z - km2) * bv, sr2);
-        sr3 = fma(kv, (v4.w - km3) * bv, sr3);
-        float y0 = simd_sum(dot(sr0, qv));
-        float y1 = simd_sum(dot(sr1, qv));
-        float y2 = simd_sum(dot(sr2, qv));
-        float y3 = simd_sum(dot(sr3, qv));
+        float yv[8];
+        #pragma unroll
+        for (int i = 0; i < 8; ++i) {
+            int ri = min(row0 + i, p.head_dim - 1);
+            sr[i] *= decay;
+            float km = simd_sum(dot(sr[i], kv));
+            sr[i] = fma(kv, float4((vh[ri] - km) * bv), sr[i]);
+            yv[i] = simd_sum(dot(sr[i], qv));
+        }
         if (lane == 0) {
             ulong ob = (ulong(t) * ulong(p.n_v_heads) + ulong(hv)) * ulong(p.head_dim) + ulong(row0);
-            if (row0 + 3 < p.head_dim) {
-                *reinterpret_cast<device float4*>(out + ob) = float4(y0, y1, y2, y3);
+            if (row0 + 7 < p.head_dim) {
+                *reinterpret_cast<device float4*>(out + ob) = float4(yv[0], yv[1], yv[2], yv[3]);
+                *reinterpret_cast<device float4*>(out + ob + 4ul) = float4(yv[4], yv[5], yv[6], yv[7]);
             } else {
-                out[ob] = y0;
-                if (row0 + 1 < p.head_dim) out[ob + 1] = y1;
-                if (row0 + 2 < p.head_dim) out[ob + 2] = y2;
+                for (int i = 0; i < 8; ++i) {
+                    if (row0 + i < p.head_dim) out[ob + ulong(i)] = yv[i];
+                }
             }
         }
         if (((need_store >> uint(t)) & 1ul) != 0ul) {
             device float* dst = tree_ssm + ulong(t) * layer_elems;
-            reinterpret_cast<device float4*>(dst + o0)[lane] = sr0;
-            if (row0 + 1 < p.head_dim) reinterpret_cast<device float4*>(dst + o1)[lane] = sr1;
-            if (row0 + 2 < p.head_dim) reinterpret_cast<device float4*>(dst + o2)[lane] = sr2;
-            if (row0 + 3 < p.head_dim) reinterpret_cast<device float4*>(dst + o3)[lane] = sr3;
+            #pragma unroll
+            for (int i = 0; i < 8; ++i) {
+                if (row0 + i < p.head_dim) {
+                    reinterpret_cast<device float4*>(dst + h_off + ulong(row0 + i) * ulong(p.head_dim))[lane] = sr[i];
+                }
+            }
         }
         last_t = t;
     }
@@ -311,14 +456,19 @@ kernel void mtl_llm_gdn_norm_gate_tree(
     const device float4* w4 = reinterpret_cast<const device float4*>(ssm_norm);
     float4 yv = o4[lane];
     float ss = simd_sum(dot(yv, yv));
-    float inv = rsqrt(ss / float(p.head_dim) + p.eps);
+    int use_sig = (p.eps < 0.0f) ? 1 : 0;
+    float inv = rsqrt(ss / float(p.head_dim) + fabs(p.eps));
     float4 zv = z4[lane];
     float4 wv = w4[lane];
+    float gx = use_sig ? (1.0f / (1.0f + exp(-zv.x))) : (zv.x / (1.0f + exp(-zv.x)));
+    float gy = use_sig ? (1.0f / (1.0f + exp(-zv.y))) : (zv.y / (1.0f + exp(-zv.y)));
+    float gz = use_sig ? (1.0f / (1.0f + exp(-zv.z))) : (zv.z / (1.0f + exp(-zv.z)));
+    float gw = use_sig ? (1.0f / (1.0f + exp(-zv.w))) : (zv.w / (1.0f + exp(-zv.w)));
     o4[lane] = float4(
-        yv.x * inv * wv.x * (zv.x / (1.0f + exp(-zv.x))),
-        yv.y * inv * wv.y * (zv.y / (1.0f + exp(-zv.y))),
-        yv.z * inv * wv.z * (zv.z / (1.0f + exp(-zv.z))),
-        yv.w * inv * wv.w * (zv.w / (1.0f + exp(-zv.w))));
+        yv.x * inv * wv.x * gx,
+        yv.y * inv * wv.y * gy,
+        yv.z * inv * wv.z * gz,
+        yv.w * inv * wv.w * gw);
 }
 
 kernel void mtl_llm_gdn_commit_conv(
@@ -361,23 +511,22 @@ kernel void mtl_llm_gdn_commit_ssm(
     int sg = int(tid >> 5);
     int lane = int(tid & 31u);
     int hv = int(tgid.y);
-    int row0 = (int(tgid.x) * 4 + sg) * 4;
+    int row0 = (int(tgid.x) * 4 + sg) * 8;
     if (hv >= p.n_v_heads || row0 >= p.head_dim) return;
-    int r1 = min(row0 + 1, p.head_dim - 1);
-    int r2 = min(row0 + 2, p.head_dim - 1);
-    int r3 = min(row0 + 3, p.head_dim - 1);
-    int hk = hv % p.n_k_heads;
-    int q_dim = p.n_k_heads * p.head_dim;
+    int nk = (p.n_k_heads < 0) ? -p.n_k_heads : p.n_k_heads;
+    int hk = (p.n_k_heads < 0) ? (hv / (p.n_v_heads / nk)) : (hv % nk);
+    int q_dim = nk * p.head_dim;
     int v_dim = p.n_v_heads * p.head_dim;
     int conv_dim = q_dim * 2 + v_dim;
     float sa = ssm_a[hv];
     float dt_b = ssm_dt[hv];
     ulong h_off = ulong(hv) * ulong(p.head_dim) * ulong(p.head_dim);
-    device float4* sp0 = reinterpret_cast<device float4*>(ssm_state + h_off + ulong(row0) * ulong(p.head_dim));
-    device float4* sp1 = reinterpret_cast<device float4*>(ssm_state + h_off + ulong(r1) * ulong(p.head_dim));
-    device float4* sp2 = reinterpret_cast<device float4*>(ssm_state + h_off + ulong(r2) * ulong(p.head_dim));
-    device float4* sp3 = reinterpret_cast<device float4*>(ssm_state + h_off + ulong(r3) * ulong(p.head_dim));
-    float4 sr0 = sp0[lane], sr1 = sp1[lane], sr2 = sp2[lane], sr3 = sp3[lane];
+    float4 sr[8];
+    #pragma unroll
+    for (int i = 0; i < 8; ++i) {
+        int ri = min(row0 + i, p.head_dim - 1);
+        sr[i] = reinterpret_cast<device float4*>(ssm_state + h_off + ulong(ri) * ulong(p.head_dim))[lane];
+    }
     for (int k = 0; k < p.b_cnt; ++k) {
         int t = d_path[k];
         const device float* qt = qkv_conv + ulong(t) * ulong(conv_dim);
@@ -385,28 +534,25 @@ kernel void mtl_llm_gdn_commit_ssm(
         const device float* vh = qt + ulong(q_dim * 2) + ulong(hv) * ulong(p.head_dim);
         float4 kv = kh4[lane];
         float kk = simd_sum(dot(kv, kv));
-        kv *= rsqrt(kk + p.eps);
+        kv *= rsqrt(kk + fabs(p.eps));
         float a_in = alpha[ulong(t) * ulong(p.n_v_heads) + ulong(hv)] + dt_b;
         float sp = (a_in > 20.0f) ? a_in : log(1.0f + exp(a_in));
         float decay = exp(sa * sp);
         float bv = 1.0f / (1.0f + exp(-beta[ulong(t) * ulong(p.n_v_heads) + ulong(hv)]));
-        sr0 *= decay; sr1 *= decay; sr2 *= decay; sr3 *= decay;
-        float km0 = simd_sum(dot(sr0, kv));
-        float km1 = simd_sum(dot(sr1, kv));
-        float km2 = simd_sum(dot(sr2, kv));
-        float km3 = simd_sum(dot(sr3, kv));
-        float4 v4 = (row0 + 3 < p.head_dim)
-            ? *reinterpret_cast<const device float4*>(vh + row0)
-            : float4(vh[row0], vh[r1], vh[r2], vh[r3]);
-        sr0 = fma(kv, (v4.x - km0) * bv, sr0);
-        sr1 = fma(kv, (v4.y - km1) * bv, sr1);
-        sr2 = fma(kv, (v4.z - km2) * bv, sr2);
-        sr3 = fma(kv, (v4.w - km3) * bv, sr3);
+        #pragma unroll
+        for (int i = 0; i < 8; ++i) {
+            int ri = min(row0 + i, p.head_dim - 1);
+            sr[i] *= decay;
+            float km = simd_sum(dot(sr[i], kv));
+            sr[i] = fma(kv, float4((vh[ri] - km) * bv), sr[i]);
+        }
     }
-    sp0[lane] = sr0;
-    if (row0 + 1 < p.head_dim) sp1[lane] = sr1;
-    if (row0 + 2 < p.head_dim) sp2[lane] = sr2;
-    if (row0 + 3 < p.head_dim) sp3[lane] = sr3;
+    #pragma unroll
+    for (int i = 0; i < 8; ++i) {
+        if (row0 + i < p.head_dim) {
+            reinterpret_cast<device float4*>(ssm_state + h_off + ulong(row0 + i) * ulong(p.head_dim))[lane] = sr[i];
+        }
+    }
 }
 
 struct UbtTopkParams {

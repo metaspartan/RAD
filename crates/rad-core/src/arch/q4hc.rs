@@ -11,6 +11,8 @@ pub struct HcSubLayer {
     pub down: GpuLinear,
     pub up: GpuLinear,
     pub inject: Option<DevBuf>,
+    pub low_rank: usize,
+    pub fused_inject: bool,
 }
 
 pub struct HcLayerPair {
@@ -30,6 +32,8 @@ pub struct HcState {
     pub streams: DevBuf,
     pub norm_buf: DevBuf,
     pub low_buf: DevBuf,
+    pub low_act_buf: DevBuf,
+    pub inject_g_buf: DevBuf,
     pub mix_buf: DevBuf,
 }
 
@@ -52,52 +56,103 @@ impl HcState {
         l_end: usize,
         load_out_hc: bool,
     ) -> Result<Option<Self>> {
-        if cfg.hc_mult <= 1 || !src.has_tensor("blk.0.hc_attn_norm.weight") {
+        let lp = &cfg.layer_prefix;
+        let wp = &cfg.weight_prefix;
+        let is_gguf_hc = src.has_tensor("blk.0.hc_attn_norm.weight");
+        let is_hf_hc = !is_gguf_hc && src.has_tensor(&format!("{lp}0.attn_hyper_connection.hc_norm.weight"));
+        if cfg.hc_mult <= 1 || (!is_gguf_hc && !is_hf_hc) {
             return Ok(None);
         }
         let hc_mult = cfg.hc_mult;
         let n_embd = cfg.n_embd;
         let hc_dim = hc_mult * n_embd;
-        let low_rank = cfg.hc_low_rank.max(320);
+        let actual_low_rank = if cfg.hc_low_rank > 0 { cfg.hc_low_rank } else { 256 };
+        let low_rank = actual_low_rank.max(320);
+        let load_norm_plus = |name: &str, add_one: bool| -> Result<DevBuf> {
+            if add_one {
+                let mut v = src.load_f32(name)?;
+                for x in &mut v {
+                    *x += 1.0f32;
+                }
+                crate::weights::upload_f32(&v)
+            } else {
+                src.load_f32_dev(name)
+            }
+        };
         let mut layers = Vec::with_capacity(l_end.saturating_sub(l_start));
         for i in l_start..l_end {
-            let p = format!("blk.{i}");
-            let attn = HcSubLayer {
-                norm: src.load_f32_dev(&format!("{p}.hc_attn_norm.weight"))?,
-                down: src.load_linear_gpu(&format!("{p}.hc_attn_down.weight"), None, lin_fmt)?,
-                up: src.load_linear_gpu(&format!("{p}.hc_attn_up.weight"), None, lin_fmt)?,
-                inject: if src.has_tensor(&format!("{p}.hc_attn_inject.weight")) {
-                    Some(src.load_f32_dev(&format!("{p}.hc_attn_inject.weight"))?)
-                } else {
-                    None
-                },
-            };
-            let ffn = HcSubLayer {
-                norm: src.load_f32_dev(&format!("{p}.hc_ffn_norm.weight"))?,
-                down: src.load_linear_gpu(&format!("{p}.hc_ffn_down.weight"), None, lin_fmt)?,
-                up: src.load_linear_gpu(&format!("{p}.hc_ffn_up.weight"), None, lin_fmt)?,
-                inject: if src.has_tensor(&format!("{p}.hc_ffn_inject.weight")) {
-                    Some(src.load_f32_dev(&format!("{p}.hc_ffn_inject.weight"))?)
-                } else {
-                    None
-                },
-            };
-            layers.push(HcLayerPair { attn, ffn });
+            if is_gguf_hc {
+                let p = format!("blk.{i}");
+                let load_sub = |kind: &str| -> Result<HcSubLayer> {
+                    let norm = src.load_f32_dev(&format!("{p}.hc_{kind}_norm.weight"))?;
+                    let up = src.load_linear_gpu(&format!("{p}.hc_{kind}_up.weight"), None, lin_fmt)?;
+                    let merged = format!("{p}.hc_{kind}_down_inject.weight");
+                    let (down, inject, lr, fused) = if src.has_tensor(&merged) {
+                        let sh = src.tensor_shape(&merged)?;
+                        let n_lo = sh[0].saturating_sub(hc_mult);
+                        let d = src.load_linear_gpu_concat_padded(&[&merged], lin_fmt, 32)?;
+                        (d, None, n_lo, true)
+                    } else {
+                        let dn_n = format!("{p}.hc_{kind}_down.weight");
+                        let inj_n = format!("{p}.hc_{kind}_inject.weight");
+                        if src.has_tensor(&inj_n) {
+                            let n_lo = src.tensor_shape(&dn_n)?[0];
+                            let d = src.load_linear_gpu_concat_padded(&[&dn_n, &inj_n], lin_fmt, 32)?;
+                            (d, None, n_lo, true)
+                        } else {
+                            let d = src.load_linear_gpu(&dn_n, None, lin_fmt)?;
+                            let n_lo = d.n_out;
+                            (d, None, n_lo, false)
+                        }
+                    };
+                    Ok(HcSubLayer { norm, down, up, inject, low_rank: lr, fused_inject: fused })
+                };
+                layers.push(HcLayerPair {
+                    attn: load_sub("attn")?,
+                    ffn: load_sub("ffn")?,
+                });
+            } else {
+                let p = format!("{lp}{i}");
+                let load_hf_sub = |kind: &str| -> Result<HcSubLayer> {
+                    let hp = format!("{p}.{kind}_hyper_connection");
+                    let norm = load_norm_plus(&format!("{hp}.hc_norm.weight"), true)?;
+                    let up = src.load_linear_gpu(&format!("{hp}.input_mix_weight_up.weight"), None, lin_fmt)?;
+                    let dn_n = format!("{hp}.input_mix_weight_down.weight");
+                    let inj_n = format!("{hp}.block_inject_weight.weight");
+                    let (down, inject, lr, fused) = if src.has_tensor(&inj_n) {
+                        let n_lo = src.tensor_shape(&dn_n)?[0];
+                        let d = src.load_linear_gpu_concat_padded(&[&dn_n, &inj_n], lin_fmt, 32)?;
+                        (d, None, n_lo, true)
+                    } else {
+                        let d = src.load_linear_gpu(&dn_n, None, lin_fmt)?;
+                        let n_lo = d.n_out;
+                        (d, None, n_lo, false)
+                    };
+                    Ok(HcSubLayer { norm, down, up, inject, low_rank: lr, fused_inject: fused })
+                };
+                layers.push(HcLayerPair {
+                    attn: load_hf_sub("attn")?,
+                    ffn: load_hf_sub("mlp")?,
+                });
+            }
         }
-        let out_norm = if load_out_hc && src.has_tensor("output_hc_norm.weight") {
-            Some(src.load_f32_dev("output_hc_norm.weight")?)
+        let (out_norm, out_down, out_up) = if load_out_hc && is_gguf_hc {
+            (
+                if src.has_tensor("output_hc_norm.weight") { Some(src.load_f32_dev("output_hc_norm.weight")?) } else { None },
+                if src.has_tensor("output_hc_down.weight") { Some(src.load_linear_gpu("output_hc_down.weight", None, lin_fmt)?) } else { None },
+                if src.has_tensor("output_hc_up.weight") { Some(src.load_linear_gpu("output_hc_up.weight", None, lin_fmt)?) } else { None },
+            )
+        } else if load_out_hc && is_hf_hc {
+            let mp = format!("{wp}hyper_connection_mixer");
+            let mp_alt = "model.hyper_connection_mixer".to_string();
+            let base = if src.has_tensor(&format!("{mp}.hc_norm.weight")) { mp } else { mp_alt };
+            (
+                if src.has_tensor(&format!("{base}.hc_norm.weight")) { Some(load_norm_plus(&format!("{base}.hc_norm.weight"), true)?) } else { None },
+                if src.has_tensor(&format!("{base}.input_mix_weight_down.weight")) { Some(src.load_linear_gpu(&format!("{base}.input_mix_weight_down.weight"), None, lin_fmt)?) } else { None },
+                if src.has_tensor(&format!("{base}.input_mix_weight_up.weight")) { Some(src.load_linear_gpu(&format!("{base}.input_mix_weight_up.weight"), None, lin_fmt)?) } else { None },
+            )
         } else {
-            None
-        };
-        let out_down = if load_out_hc && src.has_tensor("output_hc_down.weight") {
-            Some(src.load_linear_gpu("output_hc_down.weight", None, lin_fmt)?)
-        } else {
-            None
-        };
-        let out_up = if load_out_hc && src.has_tensor("output_hc_up.weight") {
-            Some(src.load_linear_gpu("output_hc_up.weight", None, lin_fmt)?)
-        } else {
-            None
+            (None, None, None)
         };
         Ok(Some(Self {
             hc_mult,
@@ -111,11 +166,168 @@ impl HcState {
             streams: dev_alloc(max_batch * hc_dim * 4)?,
             norm_buf: dev_alloc(max_batch * hc_dim * 4)?,
             low_buf: dev_alloc(max_batch * low_rank * 4)?,
+            low_act_buf: dev_alloc(max_batch * low_rank * 4)?,
+            inject_g_buf: dev_alloc(max_batch * hc_mult * 4)?,
             mix_buf: dev_alloc(max_batch * hc_dim * 4)?,
         }))
     }
 
-    pub fn init_from_embd(&mut self, s: HipStream, cur: &DevBuf, b: usize) -> Result<()> {
+    pub fn try_load_mtp(
+        src: &WeightSource,
+        cfg: &LlmConfig,
+        lin_fmt: LinearFormat,
+        max_batch: usize,
+    ) -> Result<Option<Self>> {
+        if cfg.hc_mult <= 1 {
+            return Ok(None);
+        }
+        let hc_mult = cfg.hc_mult;
+        let n_embd = cfg.n_embd;
+        let hc_dim = hc_mult * n_embd;
+        let actual_low_rank = if cfg.hc_low_rank > 0 { cfg.hc_low_rank } else { 256 };
+        let low_rank = actual_low_rank.max(320);
+        let p_gguf = format!("blk.{}", cfg.n_layer);
+        let is_gguf_hc = src.has_tensor(&format!("{p_gguf}.hc_attn_norm.weight"));
+        let is_hf_hc = !is_gguf_hc
+            && (src.has_tensor("mtp.layers.0.attn_hyper_connection.hc_norm.weight")
+                || src.has_tensor("layers.0.attn_hyper_connection.hc_norm.weight"));
+        if !is_gguf_hc && !is_hf_hc {
+            return Ok(None);
+        }
+        let load_norm_plus = |name: &str, add_one: bool| -> Result<DevBuf> {
+            if add_one {
+                let mut v = src.load_f32(name)?;
+                for x in &mut v {
+                    *x += 1.0f32;
+                }
+                crate::weights::upload_f32(&v)
+            } else {
+                src.load_f32_dev(name)
+            }
+        };
+        let (layer_pair, out_norm, out_down, out_up) = if is_gguf_hc {
+            let load_sub = |kind: &str| -> Result<HcSubLayer> {
+                let norm = src.load_f32_dev(&format!("{p_gguf}.hc_{kind}_norm.weight"))?;
+                let up = src.load_linear_gpu(&format!("{p_gguf}.hc_{kind}_up.weight"), None, lin_fmt)?;
+                let merged = format!("{p_gguf}.hc_{kind}_down_inject.weight");
+                let (down, inject, lr, fused) = if src.has_tensor(&merged) {
+                    let sh = src.tensor_shape(&merged)?;
+                    let n_lo = sh[0].saturating_sub(hc_mult);
+                    let d = src.load_linear_gpu_concat_padded(&[&merged], lin_fmt, 32)?;
+                    (d, None, n_lo, true)
+                } else {
+                    let dn_n = format!("{p_gguf}.hc_{kind}_down.weight");
+                    let inj_n = format!("{p_gguf}.hc_{kind}_inject.weight");
+                    if src.has_tensor(&inj_n) {
+                        let n_lo = src.tensor_shape(&dn_n)?[0];
+                        let d = src.load_linear_gpu_concat_padded(&[&dn_n, &inj_n], lin_fmt, 32)?;
+                        (d, None, n_lo, true)
+                    } else {
+                        let d = src.load_linear_gpu(&dn_n, None, lin_fmt)?;
+                        let n_lo = d.n_out;
+                        (d, None, n_lo, false)
+                    }
+                };
+                Ok(HcSubLayer { norm, down, up, inject, low_rank: lr, fused_inject: fused })
+            };
+            let lp = HcLayerPair {
+                attn: load_sub("attn")?,
+                ffn: load_sub("ffn")?,
+            };
+            let on = if src.has_tensor(&format!("{p_gguf}.nextn.hc_head_norm.weight")) {
+                Some(src.load_f32_dev(&format!("{p_gguf}.nextn.hc_head_norm.weight"))?)
+            } else {
+                None
+            };
+            let od = if src.has_tensor(&format!("{p_gguf}.nextn.hc_head_down.weight")) {
+                Some(src.load_linear_gpu(&format!("{p_gguf}.nextn.hc_head_down.weight"), None, lin_fmt)?)
+            } else {
+                None
+            };
+            let ou = if src.has_tensor(&format!("{p_gguf}.nextn.hc_head_up.weight")) {
+                Some(src.load_linear_gpu(&format!("{p_gguf}.nextn.hc_head_up.weight"), None, lin_fmt)?)
+            } else {
+                None
+            };
+            (lp, on, od, ou)
+        } else {
+            let pref = if src.has_tensor("mtp.layers.0.attn_hyper_connection.hc_norm.weight") {
+                "mtp."
+            } else {
+                ""
+            };
+            let load_hf_sub = |kind: &str| -> Result<HcSubLayer> {
+                let hp = format!("{pref}layers.0.{kind}_hyper_connection");
+                let norm = load_norm_plus(&format!("{hp}.hc_norm.weight"), true)?;
+                let up = src.load_linear_gpu(&format!("{hp}.input_mix_weight_up.weight"), None, lin_fmt)?;
+                let dn_n = format!("{hp}.input_mix_weight_down.weight");
+                let inj_n = format!("{hp}.block_inject_weight.weight");
+                let (down, inject, lr, fused) = if src.has_tensor(&inj_n) {
+                    let n_lo = src.tensor_shape(&dn_n)?[0];
+                    let d = src.load_linear_gpu_concat_padded(&[&dn_n, &inj_n], lin_fmt, 32)?;
+                    (d, None, n_lo, true)
+                } else {
+                    let d = src.load_linear_gpu(&dn_n, None, lin_fmt)?;
+                    let n_lo = d.n_out;
+                    (d, None, n_lo, false)
+                };
+                Ok(HcSubLayer { norm, down, up, inject, low_rank: lr, fused_inject: fused })
+            };
+            let lp = HcLayerPair {
+                attn: load_hf_sub("attn")?,
+                ffn: load_hf_sub("mlp")?,
+            };
+            let mp = format!("{pref}hyper_connection_mixer");
+            let on = if src.has_tensor(&format!("{mp}.hc_norm.weight")) {
+                Some(load_norm_plus(&format!("{mp}.hc_norm.weight"), true)?)
+            } else {
+                None
+            };
+            let od = if src.has_tensor(&format!("{mp}.input_mix_weight_down.weight")) {
+                Some(src.load_linear_gpu(&format!("{mp}.input_mix_weight_down.weight"), None, lin_fmt)?)
+            } else {
+                None
+            };
+            let ou = if src.has_tensor(&format!("{mp}.input_mix_weight_up.weight")) {
+                Some(src.load_linear_gpu(&format!("{mp}.input_mix_weight_up.weight"), None, lin_fmt)?)
+            } else {
+                None
+            };
+            (lp, on, od, ou)
+        };
+        Ok(Some(Self {
+            hc_mult,
+            n_embd,
+            hc_dim,
+            low_rank,
+            layers: vec![layer_pair],
+            out_norm,
+            out_down,
+            out_up,
+            streams: dev_alloc(max_batch * hc_dim * 4)?,
+            norm_buf: dev_alloc(max_batch * hc_dim * 4)?,
+            low_buf: dev_alloc(max_batch * low_rank * 4)?,
+            low_act_buf: dev_alloc(max_batch * low_rank * 4)?,
+            inject_g_buf: dev_alloc(max_batch * hc_mult * 4)?,
+            mix_buf: dev_alloc(max_batch * hc_dim * 4)?,
+        }))
+    }
+
+    pub fn mean_collapse_to(&self, s: HipStream, dst: *mut f32, b: usize) {
+        unsafe {
+            ops_ext::rad_llm_hc_mean_collapse(
+                s,
+                self.streams.ptr as *const f32,
+                std::ptr::null(),
+                dst,
+                self.n_embd as i32,
+                self.hc_mult as i32,
+                b as i32,
+            );
+        }
+    }
+
+    pub fn init_from_embd(&self, s: HipStream, cur: &DevBuf, b: usize) -> Result<()> {
         unsafe {
             ops_ext::rad_llm_hc_init(
                 s,
@@ -134,52 +346,78 @@ impl HcState {
         s: HipStream,
         li: usize,
         is_ffn: bool,
-        norm_out: &mut DevBuf,
+        norm_out: &DevBuf,
         xq_ptr: *mut std::ffi::c_void,
         b: usize,
         rms_eps: f32,
         _norm_offset: f32,
-    ) -> Result<()> {
+        write_q8_out: bool,
+    ) -> Result<bool> {
         let sub = if is_ffn { &self.layers[li].ffn } else { &self.layers[li].attn };
+        let dn_q = matches!(sub.down.fmt, LinearFormat::Q4_0 | LinearFormat::Q8_0) && (self.n_embd & 31) == 0;
+        let up_q = matches!(sub.up.fmt, LinearFormat::Q4_0 | LinearFormat::Q8_0) && (sub.low_rank & 31) == 0;
+        let out_q = write_q8_out && (self.n_embd & 31) == 0;
         unsafe {
-            ops_ext::rad_llm_hc_group_rmsnorm(
+            ops_ext::rad_llm_hc_group_rmsnorm_q8(
                 s,
                 self.streams.ptr as *const f32,
                 sub.norm.ptr as *const f32,
                 self.norm_buf.ptr as *mut f32,
+                xq_ptr,
                 self.n_embd as i32,
                 self.hc_mult as i32,
                 b as i32,
                 rms_eps,
+                if dn_q { 1 } else { 0 },
             );
         }
-        sub.down.matmul(s, self.norm_buf.ptr as *const f32, xq_ptr, self.low_buf.ptr as *mut f32, b)?;
-        let inv_hc = 1.0f32 / (self.hc_mult as f32);
+        if dn_q {
+            sub.down.matmul_prequant(s, xq_ptr, self.norm_buf.ptr as *const f32, self.low_buf.ptr as *mut f32, b)?;
+        } else {
+            sub.down.matmul(s, self.norm_buf.ptr as *const f32, xq_ptr, self.low_buf.ptr as *mut f32, b)?;
+        }
+        let inj_g_ptr = if sub.fused_inject {
+            self.inject_g_buf.ptr as *mut f32
+        } else {
+            std::ptr::null_mut()
+        };
         unsafe {
-            ops_ext::rad_llm_hc_scale_silu(
+            ops_ext::rad_llm_hc_scale_silu_inject_q8(
                 s,
-                self.low_buf.ptr as *mut f32,
-                inv_hc,
-                (b * sub.down.n_out) as i32,
+                self.low_buf.ptr as *const f32,
+                self.low_act_buf.ptr as *mut f32,
+                inj_g_ptr,
+                xq_ptr,
+                sub.down.n_out as i32,
+                sub.low_rank as i32,
+                self.hc_mult as i32,
+                b as i32,
+                if up_q { 1 } else { 0 },
             );
         }
-        sub.up.matmul(s, self.low_buf.ptr as *const f32, xq_ptr, self.mix_buf.ptr as *mut f32, b)?;
+        if up_q {
+            sub.up.matmul_prequant(s, xq_ptr, self.low_act_buf.ptr as *const f32, self.mix_buf.ptr as *mut f32, b)?;
+        } else {
+            sub.up.matmul(s, self.low_act_buf.ptr as *const f32, xq_ptr, self.mix_buf.ptr as *mut f32, b)?;
+        }
         unsafe {
-            ops_ext::rad_llm_hc_mean_collapse(
+            ops_ext::rad_llm_hc_mean_collapse_q8(
                 s,
                 self.norm_buf.ptr as *const f32,
                 self.mix_buf.ptr as *const f32,
                 norm_out.ptr as *mut f32,
+                xq_ptr,
                 self.n_embd as i32,
                 self.hc_mult as i32,
                 b as i32,
+                if out_q { 1 } else { 0 },
             );
         }
-        Ok(())
+        Ok(out_q)
     }
 
     pub fn post_sublayer(
-        &mut self,
+        &self,
         s: HipStream,
         li: usize,
         is_ffn: bool,
@@ -187,6 +425,20 @@ impl HcState {
         b: usize,
     ) -> Result<()> {
         let sub = if is_ffn { &self.layers[li].ffn } else { &self.layers[li].attn };
+        if sub.fused_inject {
+            unsafe {
+                ops_ext::rad_llm_hc_inject_scalars(
+                    s,
+                    self.streams.ptr as *mut f32,
+                    delta.ptr as *const f32,
+                    self.inject_g_buf.ptr as *const f32,
+                    self.n_embd as i32,
+                    self.hc_mult as i32,
+                    b as i32,
+                );
+            }
+            return Ok(());
+        }
         let inj_ptr = sub.inject.as_ref().map(|d| d.ptr as *const f32).unwrap_or(std::ptr::null());
         unsafe {
             ops_ext::rad_llm_hc_inject(
@@ -206,61 +458,84 @@ impl HcState {
     pub fn collapse_to_out(
         &self,
         s: HipStream,
-        cur_out: &mut DevBuf,
+        cur_out: &DevBuf,
         xq_ptr: *mut std::ffi::c_void,
         b: usize,
         rms_eps: f32,
         _norm_offset: f32,
-    ) -> Result<()> {
+        write_q8_out: bool,
+    ) -> Result<bool> {
+        let out_q = write_q8_out && (self.n_embd & 31) == 0;
         if let (Some(on), Some(od), Some(ou)) = (&self.out_norm, &self.out_down, &self.out_up) {
+            let dn_q = matches!(od.fmt, LinearFormat::Q4_0 | LinearFormat::Q8_0) && (self.n_embd & 31) == 0;
+            let up_q = matches!(ou.fmt, LinearFormat::Q4_0 | LinearFormat::Q8_0) && (od.n_out & 31) == 0;
             unsafe {
-                ops_ext::rad_llm_hc_group_rmsnorm(
+                ops_ext::rad_llm_hc_group_rmsnorm_q8(
                     s,
                     self.streams.ptr as *const f32,
                     on.ptr as *const f32,
                     self.norm_buf.ptr as *mut f32,
+                    xq_ptr,
                     self.n_embd as i32,
                     self.hc_mult as i32,
                     b as i32,
                     rms_eps,
+                    if dn_q { 1 } else { 0 },
                 );
             }
-            od.matmul(s, self.norm_buf.ptr as *const f32, xq_ptr, self.low_buf.ptr as *mut f32, b)?;
-            let inv_hc = 1.0f32 / (self.hc_mult as f32);
+            if dn_q {
+                od.matmul_prequant(s, xq_ptr, self.norm_buf.ptr as *const f32, self.low_buf.ptr as *mut f32, b)?;
+            } else {
+                od.matmul(s, self.norm_buf.ptr as *const f32, xq_ptr, self.low_buf.ptr as *mut f32, b)?;
+            }
             unsafe {
-                ops_ext::rad_llm_hc_scale_silu(
+                ops_ext::rad_llm_hc_scale_silu_inject_q8(
                     s,
-                    self.low_buf.ptr as *mut f32,
-                    inv_hc,
-                    (b * od.n_out) as i32,
+                    self.low_buf.ptr as *const f32,
+                    self.low_act_buf.ptr as *mut f32,
+                    std::ptr::null_mut(),
+                    xq_ptr,
+                    od.n_out as i32,
+                    od.n_out as i32,
+                    self.hc_mult as i32,
+                    b as i32,
+                    if up_q { 1 } else { 0 },
                 );
             }
-            ou.matmul(s, self.low_buf.ptr as *const f32, xq_ptr, self.mix_buf.ptr as *mut f32, b)?;
+            if up_q {
+                ou.matmul_prequant(s, xq_ptr, self.low_act_buf.ptr as *const f32, self.mix_buf.ptr as *mut f32, b)?;
+            } else {
+                ou.matmul(s, self.low_act_buf.ptr as *const f32, xq_ptr, self.mix_buf.ptr as *mut f32, b)?;
+            }
             unsafe {
-                ops_ext::rad_llm_hc_mean_collapse(
+                ops_ext::rad_llm_hc_mean_collapse_q8(
                     s,
                     self.norm_buf.ptr as *const f32,
                     self.mix_buf.ptr as *const f32,
                     cur_out.ptr as *mut f32,
+                    xq_ptr,
                     self.n_embd as i32,
                     self.hc_mult as i32,
                     b as i32,
+                    if out_q { 1 } else { 0 },
                 );
             }
         } else {
             unsafe {
-                ops_ext::rad_llm_hc_mean_collapse(
+                ops_ext::rad_llm_hc_mean_collapse_q8(
                     s,
                     self.streams.ptr as *const f32,
                     std::ptr::null(),
                     cur_out.ptr as *mut f32,
+                    xq_ptr,
                     self.n_embd as i32,
                     self.hc_mult as i32,
                     b as i32,
+                    if out_q { 1 } else { 0 },
                 );
             }
         }
-        Ok(())
+        Ok(out_q)
     }
 }
 
@@ -357,6 +632,65 @@ pub fn load_stacked_moe_gguf(
     })
 }
 
+pub fn load_stacked_moe_hf(
+    src: &WeightSource,
+    p: &str,
+    lin_fmt: LinearFormat,
+) -> Result<StackedMoeFfn> {
+    let router = src.load_linear_first_of(
+        &[&format!("{p}.mlp.gate.weight"), &format!("{p}.mlp.router.weight")],
+        &[&format!("{p}.mlp.gate.bias")],
+        LinearFormat::F32,
+    )?;
+    let router_bias = src
+        .first_existing(&[
+            &format!("{p}.mlp.gate.e_score_correction_bias"),
+            &format!("{p}.mlp.router.e_score_correction_bias"),
+        ])
+        .and_then(|n| src.load_f32_dev(n).ok());
+    let (w_gate_exps, w_up_exps, w_down_exps, n_expert, n_ff_exp, _) =
+        if src.has_tensor(&format!("{p}.mlp.switch_mlp.gate_proj.weight")) {
+            src.load_safetensors_mlx_switch_moe_q4(
+                &format!("{p}.mlp.switch_mlp.gate_proj"),
+                &format!("{p}.mlp.switch_mlp.up_proj"),
+                &format!("{p}.mlp.switch_mlp.down_proj"),
+            )?
+        } else {
+            src.load_safetensors_experts_stacked_q4(
+                &format!("{p}.mlp.experts.gate_up_proj"),
+                &format!("{p}.mlp.experts.down_proj"),
+            )?
+        };
+    let shared = if src.has_tensor(&format!("{p}.mlp.shared_expert.gate_proj.weight")) {
+        Some(DenseMlp {
+            w_gate: src.load_linear_gpu(&format!("{p}.mlp.shared_expert.gate_proj.weight"), None, lin_fmt)?,
+            w_up: src.load_linear_gpu(&format!("{p}.mlp.shared_expert.up_proj.weight"), None, lin_fmt)?,
+            w_down: src.load_linear_gpu(&format!("{p}.mlp.shared_expert.down_proj.weight"), None, lin_fmt)?,
+            rot_in: false,
+            rot_down: false,
+        })
+    } else {
+        None
+    };
+    let shared_gate = src
+        .first_existing(&[
+            &format!("{p}.mlp.shared_expert_gate.weight"),
+            &format!("{p}.mlp.shared_experts_gate.weight"),
+        ])
+        .and_then(|n| src.load_f32_dev(n).ok());
+    Ok(StackedMoeFfn {
+        router,
+        router_bias,
+        w_gate_exps,
+        w_up_exps,
+        w_down_exps,
+        n_expert,
+        n_ff_exp,
+        shared,
+        shared_gate,
+    })
+}
+
 pub fn run_stacked_moe_routed(
     s: HipStream,
     moe: &StackedMoeFfn,
@@ -368,9 +702,11 @@ pub fn run_stacked_moe_routed(
     out_buf: &DevBuf,
     b: usize,
     act_i: i32,
+    xq_ready: bool,
 ) -> Result<()> {
     let n_embd = cfg.n_embd as i32;
     let topk = cfg.n_expert_used.min(moe.n_expert).max(1) as i32;
+    let router_clobbers_xq = matches!(moe.router.fmt, LinearFormat::Q4_0 | LinearFormat::Q8_0);
     moe.router.matmul(
         s,
         norm_buf.ptr as *const f32,
@@ -379,6 +715,10 @@ pub fn run_stacked_moe_routed(
         b,
     )?;
     let bias_ptr = moe.router_bias.as_ref().map(|d| d.ptr as *const f32).unwrap_or(std::ptr::null());
+    let group_min_b: usize = std::env::var("RAD_MOE_GROUP_MIN_B")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(8);
     unsafe {
         ops_ext::rad_llm_moe_route_topk(
             s,
@@ -393,8 +733,10 @@ pub fn run_stacked_moe_routed(
             if cfg.moe_norm_topk { 1 } else { 0 },
             cfg.moe_router_scale,
         );
-        ops::rad_quantize_q8_1(s, norm_buf.ptr as *const f32, xq_buf.ptr, n_embd, b as i32);
-        if b >= 8 && moe.n_expert <= 1024 {
+        if !xq_ready || router_clobbers_xq {
+            ops::rad_quantize_q8_1(s, norm_buf.ptr as *const f32, xq_buf.ptr, n_embd, b as i32);
+        }
+        if b >= group_min_b && moe.n_expert <= 1024 {
             let total_pairs = (b as i32) * topk;
             ops_ext::rad_llm_moe_group_experts(
                 s,

@@ -38,6 +38,7 @@ pub(crate) struct CliOpts {
     pub(crate) image: Option<String>,
     pub(crate) mask: Option<String>,
     pub(crate) model: String,
+    pub(crate) model_name: Option<String>,
     pub(crate) model_explicit: bool,
     pub(crate) tokenizer: Option<String>,
     pub(crate) dflash2: Option<String>,
@@ -154,6 +155,22 @@ pub(crate) fn print_usage() {
     println!("  -h, --help                     Show this help message");
 }
 
+fn strip_shard_suffix(name: &str) -> String {
+    if let Some(of_pos) = name.rfind("-of-") {
+        let after = &name[of_pos + 4..];
+        let before = &name[..of_pos];
+        if !after.is_empty() && after.bytes().all(|b| b.is_ascii_digit()) {
+            if let Some(dash) = before.rfind('-') {
+                let idx = &before[dash + 1..];
+                if !idx.is_empty() && idx.bytes().all(|b| b.is_ascii_digit()) {
+                    return before[..dash].to_string();
+                }
+            }
+        }
+    }
+    name.to_string()
+}
+
 pub(crate) fn resolve_sibling(model_path: &str, candidates: &[&str]) -> Option<String> {
     let mp = Path::new(model_path);
     let base = if mp.is_dir() { mp } else { mp.parent()? };
@@ -189,6 +206,7 @@ pub(crate) fn parse_cli() -> anyhow::Result<CliOpts> {
     let env_model = std::env::var("RAD_MODEL").ok();
     let mut model_explicit = env_model.is_some();
     let mut model = env_model.unwrap_or_else(|| "./models/Inkling-2-Mini-UD-Q4_K_XL-v2.gguf".into());
+    let mut model_name = std::env::var("RAD_MODEL_NAME").ok().filter(|s| !s.trim().is_empty());
     let mut tokenizer = std::env::var("RAD_TOKENIZER").ok();
     let mut dflash2 = std::env::var("RAD_DFLASH2").ok();
     let mut dspark = std::env::var("RAD_DSPARK").ok();
@@ -438,6 +456,10 @@ pub(crate) fn parse_cli() -> anyhow::Result<CliOpts> {
             "--no-vision" => {
                 use_vision = false;
             }
+            "--model-name" | "--name" => {
+                idx += 1;
+                model_name = Some(args.get(idx).cloned().ok_or_else(|| anyhow::anyhow!("missing --model-name value"))?);
+            }
             "--thinking" => {
                 thinking = true;
             }
@@ -517,7 +539,12 @@ pub(crate) fn parse_cli() -> anyhow::Result<CliOpts> {
     }
 
     if tokenizer.is_none() {
-        tokenizer = resolve_sibling(&model, &["tokenizer.json", "../inkling2-src/tokenizer.json"]);
+        let is_ink = model.to_ascii_lowercase().contains("inkling");
+        tokenizer = if is_ink {
+            resolve_sibling(&model, &["tokenizer.json", "../inkling2-src/tokenizer.json"])
+        } else {
+            resolve_sibling(&model, &["tokenizer.json", "tokenizer-compat/tokenizer.json", "tiktoken.model"])
+        };
         if tokenizer.is_none() && model.ends_with(".gguf") {
             tokenizer = Some(model.clone());
         }
@@ -533,7 +560,12 @@ pub(crate) fn parse_cli() -> anyhow::Result<CliOpts> {
         ubtree = resolve_sibling(&model, &["ubtree/model.safetensors", "ubtree"]);
     }
     if dflash2.is_none() {
-        dflash2 = resolve_sibling(&model, &["../inkling2-dflash2/model.safetensors", "dflash2/model.safetensors"]);
+        let is_ink = model.to_ascii_lowercase().contains("inkling");
+        dflash2 = if is_ink {
+            resolve_sibling(&model, &["../inkling2-dflash2/model.safetensors", "dflash2/model.safetensors"])
+        } else {
+            resolve_sibling(&model, &["dflash2/model.safetensors"])
+        };
     }
     if dspark.is_none() {
         dspark = resolve_sibling(&model, &["dspark-Inkling-2-Mini-Q8_0.gguf", "dspark.gguf"]);
@@ -548,6 +580,7 @@ pub(crate) fn parse_cli() -> anyhow::Result<CliOpts> {
         image,
         mask,
         model,
+        model_name,
         model_explicit,
         tokenizer,
         dflash2,
@@ -679,6 +712,8 @@ fn resolve_gpu_ids(gpus_arg: &str) -> anyhow::Result<(Vec<i32>, usize)> {
 pub(crate) fn load_tokenizer_auto(path: &str) -> anyhow::Result<Tokenizer> {
     let mut tok = if path.ends_with(".gguf") {
         rad_image::load_tokenizer_from_gguf(Path::new(path))?
+    } else if path.ends_with(".model") || path.ends_with(".tiktoken") {
+        rad_image::load_tokenizer_from_tiktoken(Path::new(path))?
     } else {
         Tokenizer::from_file(path).map_err(|e| anyhow::anyhow!("tokenizer {path}: {e}"))?
     };
@@ -803,8 +838,9 @@ async fn main() -> anyhow::Result<()> {
         let arch = detect_arch(&opts.model);
         if arch != ArchKind::Inkling2 {
             let mut engine = StandardLlm::load(Path::new(&opts.model), opts.ctx, opts.prefer_q4)?;
+            let ubt_path = opts.ubtree.as_deref().or(opts.dflash2.as_deref());
             let mut ubt = if opts.use_spec {
-                if let Some(ref up) = opts.ubtree {
+                if let Some(up) = ubt_path {
                     if Path::new(up).exists() {
                         Some(UBTreeDrafter::load(Path::new(up), opts.ctx, opts.prefer_q4)?)
                     } else {
@@ -816,10 +852,12 @@ async fn main() -> anyhow::Result<()> {
             } else {
                 None
             };
+            let auto_mtp = engine.cfg.n_nextn_layers > 0 && std::env::var("RAD_AUTO_MTP").map(|v| v != "0").unwrap_or(true);
+            let mtp_path = opts.mtp.as_deref().or(if auto_mtp { Some(opts.model.as_str()) } else { None });
             let mut mtp = if opts.use_spec && ubt.is_none() {
-                if let Some(ref mp) = opts.mtp {
+                if let Some(mp) = mtp_path {
                     if Path::new(mp).exists() {
-                        Some(QwenMtpDrafter::load(Path::new(mp), &engine, opts.prefer_q4)?)
+                        QwenMtpDrafter::load(Path::new(mp), &engine, opts.prefer_q4).ok()
                     } else {
                         None
                     }
@@ -833,7 +871,13 @@ async fn main() -> anyhow::Result<()> {
                 "rad loaded {} ({:?}, spec={}) in {:.2}s",
                 engine.cfg.arch_name,
                 arch,
-                if ubt.is_some() { "ubtree" } else if mtp.is_some() { "mtp" } else { "none" },
+                if let Some(ref dr) = ubt {
+                    if dr.is_pure_dflash { "dflash" } else { "ubtree" }
+                } else if mtp.is_some() {
+                    "mtp"
+                } else {
+                    "none"
+                },
                 t0.elapsed().as_secs_f64()
             );
             let formatted = format_prompt_for_arch(
@@ -1175,11 +1219,18 @@ async fn main() -> anyhow::Result<()> {
     let mut spec_mode: &'static str = "none";
     let mut vision_enabled = false;
     let mut arch_kind = ArchKind::Inkling2;
-    let mut model_name = Path::new(&opts.model)
+    let raw_stem = Path::new(&opts.model)
         .file_stem()
         .and_then(|s| s.to_str())
-        .unwrap_or("rad")
-        .to_string();
+        .unwrap_or("rad");
+    let clean_stem = strip_shard_suffix(raw_stem);
+    let mut model_name = opts
+        .model_name
+        .as_deref()
+        .map(|s| s.trim())
+        .filter(|s| !s.is_empty())
+        .map(|s| s.to_string())
+        .unwrap_or(clean_stem);
 
     if load_llm {
         arch_kind = detect_arch(&opts.model);
@@ -1211,8 +1262,9 @@ async fn main() -> anyhow::Result<()> {
                 });
             } else {
                 let engine = StandardLlm::load(Path::new(&opts.model), opts.ctx, opts.prefer_q4)?;
+                let ubt_path = opts.ubtree.as_deref().or(opts.dflash2.as_deref());
                 let ubt = if opts.use_spec {
-                    if let Some(ref up) = opts.ubtree {
+                    if let Some(up) = ubt_path {
                         if Path::new(up).exists() {
                             Some(UBTreeDrafter::load(Path::new(up), opts.ctx, opts.prefer_q4)?)
                         } else {
@@ -1224,10 +1276,12 @@ async fn main() -> anyhow::Result<()> {
                 } else {
                     None
                 };
+                let auto_mtp = engine.cfg.n_nextn_layers > 0 && std::env::var("RAD_AUTO_MTP").map(|v| v != "0").unwrap_or(true);
+                let mtp_path = opts.mtp.as_deref().or(if auto_mtp { Some(opts.model.as_str()) } else { None });
                 let mtp = if opts.use_spec && ubt.is_none() {
-                    if let Some(ref mp) = opts.mtp {
+                    if let Some(mp) = mtp_path {
                         if Path::new(mp).exists() {
-                            Some(QwenMtpDrafter::load(Path::new(mp), &engine, opts.prefer_q4)?)
+                            QwenMtpDrafter::load(Path::new(mp), &engine, opts.prefer_q4).ok()
                         } else {
                             None
                         }
@@ -1237,9 +1291,9 @@ async fn main() -> anyhow::Result<()> {
                 } else {
                     None
                 };
-                if ubt.is_some() {
+                if let Some(ref dr) = ubt {
                     spec_enabled = true;
-                    spec_mode = "ubtree";
+                    spec_mode = if dr.is_pure_dflash { "dflash" } else { "ubtree" };
                 } else if mtp.is_some() {
                     spec_enabled = true;
                     spec_mode = "mtp";

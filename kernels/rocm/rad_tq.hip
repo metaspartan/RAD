@@ -1,3 +1,4 @@
+#include "rad_wmma_common.cuh"
 #include <hip/hip_runtime.h>
 #include <hip/hip_fp16.h>
 #include <stdint.h>
@@ -529,12 +530,286 @@ int rad_llm_gqa_decode_tq(
     return 0;
 }
 
+}
+
+template <int BITS>
+__global__ void rad_llm_gqa_batch_tq_wmma_dh256_k(
+    const float* __restrict__ q,
+    const uint32_t* __restrict__ k_tq,
+    const uint32_t* __restrict__ v_tq,
+    float* __restrict__ out,
+    int pos0, int b_cnt, int n_head, int n_head_kv,
+    int swa_window, float softcap
+) {
+    int kh = blockIdx.x;
+    int q_blk = blockIdx.y * 16;
+    int gqa = n_head / n_head_kv;
+    int g_grp = blockIdx.z * 4;
+    if (kh >= n_head_kv || q_blk >= b_cnt || g_grp >= gqa) return;
+    int tid = threadIdx.x;
+    int wid = tid >> 5;
+    int lane = tid & 31;
+    int col = lane & 15;
+    int half = lane >> 4;
+    int g_loc = g_grp + wid;
+    bool vh = (g_loc < gqa);
+    int h = kh * gqa + min(g_loc, gqa - 1);
+    int stride_q = n_head * 256;
+    int q_idx = q_blk + col;
+    bool vq = vh && (q_idx < b_cnt);
+    int q_pos = pos0 + q_idx;
+    int win_lo_q = (swa_window > 0 && q_pos + 1 > swa_window) ? (q_pos + 1 - swa_window) : 0;
+
+    int min_q_pos = pos0 + q_blk;
+    int max_q_pos = pos0 + min(q_blk + 15, b_cnt - 1);
+    int k_start = (swa_window > 0 && min_q_pos + 1 > swa_window) ? ((min_q_pos + 1 - swa_window) & ~15) : 0;
+    int k_end = max_q_pos + 1;
+
+    float inv_sqrt_d = rsqrtf(256.0f);
+    float q_scale = inv_sqrt_d * (softcap > 0.0f ? 1.0f : LOG2E);
+    uint32_t lmask = 1u << lane;
+
+    __shared__ _Float16 sm_q2[64][264];
+    __shared__ _Float16 sm_k[16][264];
+    __shared__ _Float16 sm_vt[256][24];
+
+    for (int qi = 0; qi < 16; ++qi) {
+        int t = q_blk + qi;
+        if (vh && t < b_cnt) {
+            const float* qh = q + (size_t)t * stride_q + (size_t)h * 256u;
+            float q1[8];
+#pragma unroll
+            for (int i = 0; i < 8; ++i) {
+                int d = lane * 8 + i;
+                q1[i] = qh[d] * q_scale * tq_sign(d, 0x51a7c3d9u);
+            }
+            tq_fwht_warp<8>(q1, lane, inv_sqrt_d);
+#pragma unroll
+            for (int i = 0; i < 8; ++i) {
+                sm_q2[wid * 16 + qi][lane * 8 + i] = (_Float16)q1[i];
+            }
+        } else {
+#pragma unroll
+            for (int i = 0; i < 8; ++i) sm_q2[wid * 16 + qi][lane * 8 + i] = (_Float16)0.0f;
+        }
+    }
+    __syncthreads();
+
+    wmma_h8_v q1_reg[16];
+#pragma unroll
+    for (int db = 0; db < 16; ++db) {
+        int dbase = db * 16 + half * 8;
+#pragma unroll
+        for (int j = 0; j < 8; ++j) q1_reg[db][j] = sm_q2[wid * 16 + col][dbase + j];
+    }
+    __syncthreads();
+
+    for (int qi = 0; qi < 16; ++qi) {
+        int t = q_blk + qi;
+        if (vh && t < b_cnt) {
+            float q2[8];
+#pragma unroll
+            for (int i = 0; i < 8; ++i) {
+                int d = lane * 8 + i;
+                q2[i] = (float)sm_q2[wid * 16 + qi][d] * tq_sign(d, 0xa3f19b27u);
+            }
+            tq_fwht_warp<8>(q2, lane, inv_sqrt_d);
+#pragma unroll
+            for (int i = 0; i < 8; ++i) {
+                sm_q2[wid * 16 + qi][lane * 8 + i] = (_Float16)q2[i];
+            }
+        }
+    }
+    __syncthreads();
+
+    int kw = tq_k_words(256, BITS);
+    int vw = tq_v_words(256, BITS);
+    float m_q = -1e30f;
+    float l_q = 0.0f;
+    wmma_f8_v o_acc[16];
+#pragma unroll
+    for (int db = 0; db < 16; ++db) o_acc[db] = {0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
+
+    for (int k_base = k_start; k_base < k_end; k_base += 16) {
+        int n_kv = min(16, k_end - k_base);
+        for (int sub = 0; sub < 4; ++sub) {
+            int tk = wid + sub * 4;
+            if (tk < n_kv) {
+                int ks = k_base + tk;
+                const uint32_t* kp = k_tq + ((size_t)ks * n_head_kv + kh) * kw;
+                uint32_t kh_u = kp[0];
+                float sk = __half2float(__low2half(*reinterpret_cast<const __half2*>(&kh_u)));
+                const uint32_t* vp = v_tq + ((size_t)ks * n_head_kv + kh) * vw;
+                uint32_t vh_u = vp[0];
+                float sv = __half2float(__low2half(*reinterpret_cast<const __half2*>(&vh_u)));
+#pragma unroll
+                for (int i = 0; i < 8; ++i) {
+                    int q_i = ((kp[1 + i * BITS + 0] & lmask) ? 1 : 0)
+                            | ((kp[1 + i * BITS + 1] & lmask) ? 2 : 0)
+                            | ((kp[1 + i * BITS + 2] & lmask) ? 4 : 0);
+                    if (BITS == 4) q_i |= ((kp[1 + i * BITS + 3] & lmask) ? 8 : 0);
+                    float ck = (BITS == 3) ? TQ3_C[q_i] : TQ4_C[q_i];
+                    sm_k[tk][lane * 8 + i] = (_Float16)(sk * ck);
+                    int v_i = ((vp[1 + i * BITS + 0] & lmask) ? 1 : 0)
+                            | ((vp[1 + i * BITS + 1] & lmask) ? 2 : 0)
+                            | ((vp[1 + i * BITS + 2] & lmask) ? 4 : 0);
+                    if (BITS == 4) v_i |= ((vp[1 + i * BITS + 3] & lmask) ? 8 : 0);
+                    float cv = (BITS == 3) ? TQ3_C[v_i] : TQ4_C[v_i];
+                    sm_vt[lane * 8 + i][tk] = (_Float16)(sv * cv);
+                }
+            } else {
+#pragma unroll
+                for (int i = 0; i < 8; ++i) {
+                    sm_k[tk][lane * 8 + i] = (_Float16)0.0f;
+                    sm_vt[lane * 8 + i][tk] = (_Float16)0.0f;
+                }
+            }
+        }
+        __syncthreads();
+
+        wmma_f8_v s_v = {0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
+#pragma unroll
+        for (int db = 0; db < 16; ++db) {
+            wmma_h8_v kv_v;
+            int dbase = db * 16 + half * 8;
+#pragma unroll
+            for (int j = 0; j < 8; ++j) kv_v[j] = sm_k[col][dbase + j];
+            s_v = rad_wmma_f32_16x16x16_f16(kv_v, q1_reg[db], s_v);
+        }
+        __syncthreads();
+
+        for (int sub = 0; sub < 4; ++sub) {
+            int tk = wid + sub * 4;
+            if (tk < n_kv) {
+                int ks = k_base + tk;
+                const uint32_t* kp = k_tq + ((size_t)ks * n_head_kv + kh) * kw;
+                uint32_t kh_u = kp[0];
+                float sr = __half2float(__high2half(*reinterpret_cast<const __half2*>(&kh_u)));
+                _Float16 sr_p = (_Float16)sr;
+                _Float16 sr_n = (_Float16)(-sr);
+#pragma unroll
+                for (int i = 0; i < 8; ++i) {
+                    uint32_t qs = kp[1 + 8 * BITS + i];
+                    sm_k[tk][lane * 8 + i] = (qs & lmask) ? sr_p : sr_n;
+                }
+            } else {
+#pragma unroll
+                for (int i = 0; i < 8; ++i) sm_k[tk][lane * 8 + i] = (_Float16)0.0f;
+            }
+        }
+        __syncthreads();
+
+#pragma unroll
+        for (int db = 0; db < 16; ++db) {
+            wmma_h8_v kv_v;
+            wmma_h8_v q2_v;
+            int dbase = db * 16 + half * 8;
+#pragma unroll
+            for (int j = 0; j < 8; ++j) {
+                kv_v[j] = sm_k[col][dbase + j];
+                q2_v[j] = sm_q2[wid * 16 + col][dbase + j];
+            }
+            s_v = rad_wmma_f32_16x16x16_f16(kv_v, q2_v, s_v);
+        }
+
+        float local_max = -1e30f;
+        float sc_arr[8];
+#pragma unroll
+        for (int i = 0; i < 8; ++i) {
+            int tk = half * 8 + i;
+            int ks = k_base + tk;
+            bool ok = vq && (tk < n_kv) && (ks <= q_pos) && (ks >= win_lo_q);
+            if (ok) {
+                float sc = s_v[i];
+                if (softcap > 0.0f) sc = softcap * tanhf(sc / softcap) * LOG2E;
+                sc_arr[i] = sc;
+                local_max = fmaxf(local_max, sc);
+            } else {
+                sc_arr[i] = -1e30f;
+            }
+        }
+        float tile_max = fmaxf(local_max, __shfl_xor(local_max, 16, 32));
+        float m_new = fmaxf(m_q, tile_max);
+        bool need_rescale = (m_q > -1e29f && m_new > m_q);
+        float alpha = (m_q > -1e29f) ? (need_rescale ? exp2f(m_q - m_new) : 1.0f) : 0.0f;
+
+        wmma_h8_v p_reg;
+        float local_sum = 0.0f;
+#pragma unroll
+        for (int i = 0; i < 8; ++i) {
+            float p = (sc_arr[i] > -1e20f) ? exp2f(sc_arr[i] - m_new) : 0.0f;
+            p_reg[i] = (_Float16)p;
+            local_sum += p;
+        }
+        l_q = l_q * alpha + local_sum + __shfl_xor(local_sum, 16, 32);
+        m_q = m_new;
+        if (alpha != 1.0f) {
+#pragma unroll
+            for (int db = 0; db < 16; ++db) o_acc[db] *= alpha;
+        }
+#pragma unroll
+        for (int db = 0; db < 16; ++db) {
+            wmma_h8_v vt_v;
+            int d_row = db * 16 + col;
+#pragma unroll
+            for (int j = 0; j < 8; ++j) vt_v[j] = sm_vt[d_row][half * 8 + j];
+            o_acc[db] = rad_wmma_f32_16x16x16_f16(vt_v, p_reg, o_acc[db]);
+        }
+        __syncthreads();
+    }
+
+    float* sm_of = reinterpret_cast<float*>(&sm_q2[0][0]);
+    for (int w = 0; w < 4; ++w) {
+        if (wid == w && vq) {
+            float inv_l = l_q > 0.0f ? (1.0f / l_q) : 0.0f;
+            float* dst = sm_of + col * 256;
+#pragma unroll
+            for (int db = 0; db < 16; ++db) {
+#pragma unroll
+                for (int i = 0; i < 8; ++i) {
+                    dst[db * 16 + half * 8 + i] = o_acc[db][i] * inv_l;
+                }
+            }
+        }
+        __syncthreads();
+        if (wid == w && vh) {
+            for (int qi = 0; qi < 16; ++qi) {
+                int t = q_blk + qi;
+                if (t >= b_cnt) break;
+                const float* src = sm_of + qi * 256;
+                float o_rot[8];
+#pragma unroll
+                for (int i = 0; i < 8; ++i) o_rot[i] = src[lane * 8 + i];
+                tq_fwht_warp<8>(o_rot, lane, inv_sqrt_d);
+                float* oh = out + (size_t)t * stride_q + (size_t)h * 256u;
+#pragma unroll
+                for (int i = 0; i < 8; ++i) {
+                    int d = lane * 8 + i;
+                    oh[d] = o_rot[i] * tq_sign(d, 0x51a7c3d9u);
+                }
+            }
+        }
+        __syncthreads();
+    }
+}
+
+extern "C" {
+
 int rad_llm_gqa_batch_tq(
     hipStream_t s, const float* q, const uint32_t* k_tq, const uint32_t* v_tq,
     const uint64_t* d_tree_anc, float* out, int pos0, int b,
     int n_head, int n_head_kv, int dh, int swa_window, float softcap, int bits, int is_tree
 ) {
     int gqa = n_head / n_head_kv;
+    if (is_tree == 0 && dh == 256 && b >= 16) {
+        dim3 gw(n_head_kv, (b + 15) / 16, (gqa + 3) / 4);
+        if (bits == 3) {
+            rad_llm_gqa_batch_tq_wmma_dh256_k<3><<<gw, 128, 0, s>>>(q, k_tq, v_tq, out, pos0, b, n_head, n_head_kv, swa_window, softcap);
+        } else {
+            rad_llm_gqa_batch_tq_wmma_dh256_k<4><<<gw, 128, 0, s>>>(q, k_tq, v_tq, out, pos0, b, n_head, n_head_kv, swa_window, softcap);
+        }
+        return 0;
+    }
     dim3 g(n_head_kv, (gqa * b + 3) / 4);
     if (bits == 3) {
         if (dh == 64) rad_llm_gqa_batch_tq_k<2, 3><<<g, 128, 0, s>>>(q, k_tq, v_tq, d_tree_anc, out, pos0, b, n_head, n_head_kv, dh, swa_window, softcap, is_tree);

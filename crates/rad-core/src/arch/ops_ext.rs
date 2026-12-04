@@ -493,6 +493,29 @@ extern "C" {
         n_b: i32,
         k: i32,
     ) -> i32;
+    pub fn rad_llm_gemv_f16_pair_b4(
+        s: HipStream,
+        wa: *const f32,
+        wb: *const f32,
+        x: *const f32,
+        ya: *mut f32,
+        yb: *mut f32,
+        n_a: i32,
+        n_b: i32,
+        k: i32,
+        b: i32,
+    ) -> i32;
+    pub fn rad_llm_gu_act_q4_b4(
+        s: HipStream,
+        w_gate: *const u8,
+        w_up: *const u8,
+        xq: *const core::ffi::c_void,
+        act_q8: *mut core::ffi::c_void,
+        n_ff: i32,
+        k_dim: i32,
+        b: i32,
+        act_kind: i32,
+    ) -> i32;
     pub fn rad_llm_act_mul_fwht(
         s: HipStream,
         gate: *const f32,
@@ -875,5 +898,120 @@ extern "C" {
         topk: i32,
         n_exp: i32,
         total_pairs: i32,
+    ) -> i32;
+    pub fn rad_llm_ple_gate_val(
+        s: HipStream,
+        key_normed: *const f32,
+        q_normed: *const f32,
+        val: *const f32,
+        gv_out: *mut f32,
+        n_embd: i32,
+        hc_mult: i32,
+        b: i32,
+    ) -> i32;
+    pub fn rad_llm_ple_conv_add(
+        s: HipStream,
+        gv: *const f32,
+        gv_normed: *const f32,
+        conv_w: *const f32,
+        conv_state: *mut f32,
+        streams: *mut f32,
+        hc_dim: i32,
+        kern: i32,
+        dil: i32,
+        b: i32,
+    ) -> i32;
+    pub fn rad_llm_ple_conv_add_tree(
+        s: HipStream,
+        gv: *const f32,
+        gv_normed: *const f32,
+        conv_w: *const f32,
+        conv_state: *const f32,
+        d_parent: *const i32,
+        streams: *mut f32,
+        hc_dim: i32,
+        kern: i32,
+        dil: i32,
+        b: i32,
+    ) -> i32;
+    pub fn rad_llm_hc_group_rmsnorm_q8(
+        s: HipStream,
+        streams: *const f32,
+        w_norm: *const f32,
+        norm_buf: *mut f32,
+        q8_out: *mut core::ffi::c_void,
+        n_embd: i32,
+        hc_mult: i32,
+        b: i32,
+        eps: f32,
+        write_q8: i32,
+    ) -> i32;
+    pub fn rad_llm_hc_scale_silu_inject_q8(
+        s: HipStream,
+        low_in: *const f32,
+        low_out: *mut f32,
+        inject_g: *mut f32,
+        q8_out: *mut core::ffi::c_void,
+        low_stride: i32,
+        low_rank: i32,
+        hc_mult: i32,
+        b: i32,
+        write_q8: i32,
+    ) -> i32;
+    pub fn rad_llm_hc_mean_collapse_q8(
+        s: HipStream,
+        src: *const f32,
+        gate: *const f32,
+        dst: *mut f32,
+        q8_out: *mut core::ffi::c_void,
+        n_embd: i32,
+        hc_mult: i32,
+        b: i32,
+        write_q8: i32,
+    ) -> i32;
+    pub fn rad_llm_hc_inject_scalars(
+        s: HipStream,
+        streams: *mut f32,
+        delta: *const f32,
+        inject_g: *const f32,
+        n_embd: i32,
+        hc_mult: i32,
+        b: i32,
+    ) -> i32;
+    pub fn rad_llm_gdn_conv_silu_multi(
+        s: HipStream,
+        qkv: *const f32,
+        conv_w: *const f32,
+        conv_ptrs: *const *mut f32,
+        qkv_out: *mut f32,
+        conv_dim: i32,
+        d_conv: i32,
+        b: i32,
+    ) -> i32;
+    pub fn rad_llm_gdn_recur_norm_gate_multi(
+        s: HipStream,
+        qkv_conv: *const f32,
+        z: *const f32,
+        alpha: *const f32,
+        beta: *const f32,
+        ssm_a: *const f32,
+        ssm_dt: *const f32,
+        ssm_norm: *const f32,
+        ssm_ptrs: *const *mut f32,
+        out: *mut f32,
+        n_k_heads: i32,
+        n_v_heads: i32,
+        head_dim: i32,
+        b: i32,
+        eps: f32,
+    ) -> i32;
+    pub fn rad_llm_ple_conv_commit(
+        s: HipStream,
+        gv_normed: *const f32,
+        d_path: *const i32,
+        conv_state: *mut f32,
+        hc_dim: i32,
+        hist: i32,
+        n_acc: i32,
     ) -> i32;
 }

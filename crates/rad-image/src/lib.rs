@@ -13,6 +13,6 @@ pub use dit::Flux3DiT;
 pub use pipeline::{decode_b64_or_path, encode_rgb, Flux3Pipeline, ImageFormat, ImageGenRequest, ImageGenResult};
 pub use qwen21::Qwen21DiT;
 pub use qwen21_vae::Qwen21Vae;
-pub use text_enc::{load_tokenizer_from_gguf, Flux3TextEncoder};
+pub use text_enc::{load_tokenizer_from_gguf, load_tokenizer_from_tiktoken, Flux3TextEncoder};
 pub use vae::Flux2Vae;
 pub use zimage::ZImageDiT;

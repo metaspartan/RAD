@@ -352,7 +352,7 @@ impl Dsv41Engine {
             mtp_head_graph: None,
             last_draft_len: 1,
             last_acc: 0,
-            dspark_blocks: 1,
+            dspark_blocks: 2,
             pos: 0,
             kv_slot_base: 0,
             kv_slot_ctx: max_ctx,
@@ -1093,7 +1093,7 @@ impl Dsv41Engine {
         let start_pos = self.pos as i32;
         self.d_start_pos.copy_from(&start_pos.to_le_bytes(), Some(stream)).map_err(CudaFail)?;
         let rdma_ptrs = comm.rdma_ptrs();
-        let branch_dst = rdma_ptrs.map(|(s, _)| s).unwrap_or(self.d_branch_out.ptr);
+        let (branch_dst0, branch_dst1) = (rdma_ptrs.map(|(s, _)| s).unwrap_or(self.d_branch_out.ptr), comm.rdma_ptrs_slot(1).map(|(s, _)| s).unwrap_or(self.d_branch_out.ptr));
         let is_full_slot = self.kv_slot_base == 0 && self.kv_slot_ctx == self.max_ctx;
         let use_graph = is_full_slot && matches!(m, 1 | 2 | 3 | 4 | 5 | 6 | 8 | 11 | 12 | 16 | 24 | 32 | 64 | 128 | 256) && rdma_ptrs.is_some();
         let d_sp_ptr = self.d_start_pos.ptr as *const i32;
@@ -1188,7 +1188,7 @@ impl Dsv41Engine {
                     };
                     let g = unsafe {
                         CudaCapturedGraph::capture(|gs| {
-                            self.enqueue_attn_half(l, m, start_pos, d_sp_ptr, prev_mix, branch_dst, use_dsa, n_comp_grid, gs);
+                            self.enqueue_attn_half(l, m, start_pos, d_sp_ptr, prev_mix, branch_dst0, use_dsa, n_comp_grid, gs);
                         })
                     }
                     .map_err(CudaFail)?;
@@ -1197,7 +1197,7 @@ impl Dsv41Engine {
                 self.attn_graphs.get(&gkey).unwrap().launch_on(stream).map_err(CudaFail)?;
             } else {
                 unsafe {
-                    self.enqueue_attn_half(l, m, start_pos, std::ptr::null(), None, branch_dst, use_dsa, n_comp_grid, stream);
+                    self.enqueue_attn_half(l, m, start_pos, std::ptr::null(), None, branch_dst0, use_dsa, n_comp_grid, stream);
                 }
             }
             if let Some(t0) = tp0 {
@@ -1216,7 +1216,7 @@ impl Dsv41Engine {
                 if !self.ffn_graphs.contains_key(&gkey) {
                     let g = unsafe {
                         CudaCapturedGraph::capture(|gs| {
-                            self.enqueue_ffn_half(l, mi, b_self, b_peer, branch_dst, gs);
+                            self.enqueue_ffn_half(l, mi, b_self, b_peer, branch_dst1, gs);
                         })
                     }
                     .map_err(CudaFail)?;
@@ -1225,7 +1225,7 @@ impl Dsv41Engine {
                 self.ffn_graphs.get(&gkey).unwrap().launch_on(stream).map_err(CudaFail)?;
             } else {
                 unsafe {
-                    self.enqueue_ffn_half(l, mi, b_self, b_peer, branch_dst, stream);
+                    self.enqueue_ffn_half(l, mi, b_self, b_peer, branch_dst1, stream);
                 }
             }
             if let Some(t2) = tp2 {
@@ -1502,7 +1502,7 @@ impl Dsv41Engine {
         let n_heads_local = tc.num_attention_heads / self.world;
         let stream: CudaStream = std::ptr::null_mut();
         let attn_scale = 1.0f32 / (tc.head_dim as f32).sqrt();
-        let branch_dst = comm.rdma_ptrs().map(|(s, _)| s).unwrap_or(self.d_branch_out.ptr);
+        let (branch_dst0, branch_dst1) = (comm.rdma_ptrs_slot(0).map(|(s, _)| s).unwrap_or(self.d_branch_out.ptr), comm.rdma_ptrs_slot(1).map(|(s, _)| s).unwrap_or(self.d_branch_out.ptr));
         let sync_t = || -> f64 {
             let _ = rad_cuda::sync_device();
             0.0
@@ -1546,7 +1546,7 @@ impl Dsv41Engine {
 
         let t3 = std::time::Instant::now();
         unsafe {
-            self.enqueue_wo_proj(0, m, branch_dst, stream);
+            self.enqueue_wo_proj(0, m, branch_dst0, stream);
         }
         let _ = sync_t();
         let t_wo = t3.elapsed().as_secs_f64() * 1e6;
@@ -1585,7 +1585,7 @@ impl Dsv41Engine {
             cuda_ops::rad_cuda_exl3_moe_mma_f16(self.d_normed.ptr, lw.d_w3_trel.ptr as *const *const c_void, lw.d_w3_suh.ptr as *const *const c_void, lw.d_w3_svh.ptr as *const *const c_void, lw.d_w2_suh.ptr as *const *const c_void, self.d_topk_ids.ptr as *const i32, self.d_z_scratch.ptr, self.d_moe_gate.ptr, self.d_moe_act.ptr, self.d_moe_outs.ptr, tk, mi, d as i32, inter, bits, self.wht_scale, tc.swiglu_limit, 0, exp_start, n_local, 1, stream);
             let w2_suh_ptr = std::ptr::null();
             cuda_ops::rad_cuda_exl3_moe_mma_f16(self.d_moe_act.ptr, lw.d_w2_trel.ptr as *const *const c_void, w2_suh_ptr, lw.d_w2_svh.ptr as *const *const c_void, std::ptr::null(), self.d_topk_ids.ptr as *const i32, self.d_z_scratch.ptr, std::ptr::null(), self.d_moe_outs.ptr, self.d_moe_act.ptr, tk, mi, inter, d as i32, bits, self.wht_scale, tc.swiglu_limit, 1, exp_start, n_local, 1, stream);
-            cuda_ops::rad_cuda_moe_weighted_sum_f16(self.d_moe_outs.ptr, self.d_topk_weights.ptr as *const f32, self.d_topk_ids.ptr as *const i32, self.d_shared_out.ptr, branch_dst, mi, tk, d as i32, exp_start, n_local, stream);
+            cuda_ops::rad_cuda_moe_weighted_sum_f16(self.d_moe_outs.ptr, self.d_topk_weights.ptr as *const f32, self.d_topk_ids.ptr as *const i32, self.d_shared_out.ptr, branch_dst1, mi, tk, d as i32, exp_start, n_local, stream);
         }
         let _ = sync_t();
         let t_moe = t7.elapsed().as_secs_f64() * 1e6;
@@ -1644,7 +1644,7 @@ impl Dsv41Engine {
         let stream: CudaStream = std::ptr::null_mut();
         let attn_scale = 1.0f32 / (tc.head_dim as f32).sqrt();
         let rdma_ptrs = comm.rdma_ptrs();
-        let branch_dst = rdma_ptrs.map(|(s, _)| s).unwrap_or(self.d_branch_out.ptr);
+        let (branch_dst0, branch_dst1) = (rdma_ptrs.map(|(s, _)| s).unwrap_or(self.d_branch_out.ptr), comm.rdma_ptrs_slot(1).map(|(s, _)| s).unwrap_or(self.d_branch_out.ptr));
         let use_mtp_graph = rdma_ptrs.is_some();
         let d_sp_ptr = self.d_start_pos.ptr as *const i32;
         let v_local = self.head.n;
@@ -1726,7 +1726,7 @@ impl Dsv41Engine {
                                     self.wht_scale,
                                     gs,
                                 );
-                                self.exl3_proj(self.d_wo_mid.ptr, &lw.wo_b, branch_dst, mi, 0, gs);
+                                self.exl3_proj(self.d_wo_mid.ptr, &lw.wo_b, branch_dst0, mi, 0, gs);
                             })
                         }
                         .map_err(CudaFail)?;
@@ -1767,7 +1767,7 @@ impl Dsv41Engine {
                             self.wht_scale,
                             stream,
                         );
-                        self.exl3_proj(self.d_wo_mid.ptr, &lw.wo_b, branch_dst, mi, 0, stream);
+                        self.exl3_proj(self.d_wo_mid.ptr, &lw.wo_b, branch_dst0, mi, 0, stream);
                     }
                 }
                 let (b_self, b_peer) = self.exchange_branch_slot(blk, 0, comm)?;
@@ -1792,7 +1792,7 @@ impl Dsv41Engine {
                                 cuda_ops::rad_cuda_exl3_moe_mma_f16(self.d_normed.ptr, lw.d_w3_trel.ptr as *const *const c_void, lw.d_w3_suh.ptr as *const *const c_void, lw.d_w3_svh.ptr as *const *const c_void, lw.d_w2_suh.ptr as *const *const c_void, self.d_topk_ids.ptr as *const i32, self.d_z_scratch.ptr, self.d_moe_gate.ptr, self.d_moe_act.ptr, self.d_moe_outs.ptr, tk, mi, d as i32, inter, bits, self.wht_scale, tc.swiglu_limit, 0, exp_start, n_local, 1, gs);
                                 cuda_ops::rad_cuda_exl3_moe_mma_f16(self.d_moe_act.ptr, lw.d_w2_trel.ptr as *const *const c_void, std::ptr::null(), lw.d_w2_svh.ptr as *const *const c_void, std::ptr::null(), self.d_topk_ids.ptr as *const i32, self.d_z_scratch.ptr, std::ptr::null(), self.d_moe_outs.ptr, self.d_moe_act.ptr, tk, mi, inter, d as i32, bits, self.wht_scale, tc.swiglu_limit, 1, exp_start, n_local, 1, gs);
                                 self.aux_stream.join(gs);
-                                cuda_ops::rad_cuda_moe_weighted_sum_f16(self.d_moe_outs.ptr, self.d_topk_weights.ptr as *const f32, self.d_topk_ids.ptr as *const i32, self.d_shared_out.ptr, branch_dst, mi, tk, d as i32, exp_start, n_local, gs);
+                                cuda_ops::rad_cuda_moe_weighted_sum_f16(self.d_moe_outs.ptr, self.d_topk_weights.ptr as *const f32, self.d_topk_ids.ptr as *const i32, self.d_shared_out.ptr, branch_dst1, mi, tk, d as i32, exp_start, n_local, gs);
                             })
                         }
                         .map_err(CudaFail)?;
@@ -1816,7 +1816,7 @@ impl Dsv41Engine {
                         cuda_ops::rad_cuda_exl3_moe_mma_f16(self.d_normed.ptr, lw.d_w1_trel.ptr as *const *const c_void, lw.d_w1_suh.ptr as *const *const c_void, lw.d_w1_svh.ptr as *const *const c_void, std::ptr::null(), self.d_topk_ids.ptr as *const i32, self.d_z_scratch.ptr, std::ptr::null(), self.d_moe_gate.ptr, self.d_moe_outs.ptr, tk, mi, d as i32, inter, bits, self.wht_scale, tc.swiglu_limit, 0, exp_start, n_local, 0, stream);
                         cuda_ops::rad_cuda_exl3_moe_mma_f16(self.d_normed.ptr, lw.d_w3_trel.ptr as *const *const c_void, lw.d_w3_suh.ptr as *const *const c_void, lw.d_w3_svh.ptr as *const *const c_void, lw.d_w2_suh.ptr as *const *const c_void, self.d_topk_ids.ptr as *const i32, self.d_z_scratch.ptr, self.d_moe_gate.ptr, self.d_moe_act.ptr, self.d_moe_outs.ptr, tk, mi, d as i32, inter, bits, self.wht_scale, tc.swiglu_limit, 0, exp_start, n_local, 1, stream);
                         cuda_ops::rad_cuda_exl3_moe_mma_f16(self.d_moe_act.ptr, lw.d_w2_trel.ptr as *const *const c_void, std::ptr::null(), lw.d_w2_svh.ptr as *const *const c_void, std::ptr::null(), self.d_topk_ids.ptr as *const i32, self.d_z_scratch.ptr, std::ptr::null(), self.d_moe_outs.ptr, self.d_moe_act.ptr, tk, mi, inter, d as i32, bits, self.wht_scale, tc.swiglu_limit, 1, exp_start, n_local, 1, stream);
-                        cuda_ops::rad_cuda_moe_weighted_sum_f16(self.d_moe_outs.ptr, self.d_topk_weights.ptr as *const f32, self.d_topk_ids.ptr as *const i32, self.d_shared_out.ptr, branch_dst, mi, tk, d as i32, exp_start, n_local, stream);
+                        cuda_ops::rad_cuda_moe_weighted_sum_f16(self.d_moe_outs.ptr, self.d_topk_weights.ptr as *const f32, self.d_topk_ids.ptr as *const i32, self.d_shared_out.ptr, branch_dst1, mi, tk, d as i32, exp_start, n_local, stream);
                     }
                 }
                 let (b_self2, b_peer2) = self.exchange_branch_slot(blk, 1, comm)?;

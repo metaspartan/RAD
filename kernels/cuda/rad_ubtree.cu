@@ -213,8 +213,9 @@ extern "C" __global__ void rad_llm_gdn_recur_tree_k(
     int r1 = min(row0 + 1, head_dim - 1);
     int r2 = min(row0 + 2, head_dim - 1);
     int r3 = min(row0 + 3, head_dim - 1);
-    int hk = hv % n_k_heads;
-    int q_dim = n_k_heads * head_dim;
+    int nk = n_k_heads < 0 ? -n_k_heads : n_k_heads;
+    int hk = n_k_heads < 0 ? hv / (n_v_heads / nk) : hv % nk;
+    int q_dim = nk * head_dim;
     int v_dim = n_v_heads * head_dim;
     int conv_dim = q_dim * 2 + v_dim;
     float q_scale = rsqrtf((float)head_dim);
@@ -252,8 +253,9 @@ extern "C" __global__ void rad_llm_gdn_recur_tree_k(
         float4 kv = kh4[lane];
         float qq = ubt_warp_sum(qv.x * qv.x + qv.y * qv.y + qv.z * qv.z + qv.w * qv.w);
         float kk = ubt_warp_sum(kv.x * kv.x + kv.y * kv.y + kv.z * kv.z + kv.w * kv.w);
-        float inv_q = rsqrtf(qq + eps) * q_scale;
-        float inv_k = rsqrtf(kk + eps);
+        float aeps = fabsf(eps);
+        float inv_q = rsqrtf(qq + aeps) * q_scale;
+        float inv_k = rsqrtf(kk + aeps);
         qv.x *= inv_q; qv.y *= inv_q; qv.z *= inv_q; qv.w *= inv_q;
         kv.x *= inv_k; kv.y *= inv_k; kv.z *= inv_k; kv.w *= inv_k;
         float a_in = alpha[(size_t)t * n_v_heads + hv] + dt_b;
@@ -316,14 +318,19 @@ extern "C" __global__ void rad_llm_gdn_norm_gate_tree_k(
     const float4* w4 = reinterpret_cast<const float4*>(ssm_norm);
     float4 yv = o4[lane];
     float ss = ubt_warp_sum(yv.x * yv.x + yv.y * yv.y + yv.z * yv.z + yv.w * yv.w);
-    float inv = rsqrtf(ss / (float)head_dim + eps);
+    int use_sig = (eps < 0.0f) ? 1 : 0;
+    float inv = rsqrtf(ss / (float)head_dim + fabsf(eps));
     float4 zv = z4[lane];
     float4 wv = w4[lane];
+    float gx = use_sig ? (1.0f / (1.0f + expf(-zv.x))) : (zv.x / (1.0f + expf(-zv.x)));
+    float gy = use_sig ? (1.0f / (1.0f + expf(-zv.y))) : (zv.y / (1.0f + expf(-zv.y)));
+    float gz = use_sig ? (1.0f / (1.0f + expf(-zv.z))) : (zv.z / (1.0f + expf(-zv.z)));
+    float gw = use_sig ? (1.0f / (1.0f + expf(-zv.w))) : (zv.w / (1.0f + expf(-zv.w)));
     o4[lane] = make_float4(
-        yv.x * inv * wv.x * (zv.x / (1.0f + expf(-zv.x))),
-        yv.y * inv * wv.y * (zv.y / (1.0f + expf(-zv.y))),
-        yv.z * inv * wv.z * (zv.z / (1.0f + expf(-zv.z))),
-        yv.w * inv * wv.w * (zv.w / (1.0f + expf(-zv.w))));
+        yv.x * inv * wv.x * gx,
+        yv.y * inv * wv.y * gy,
+        yv.z * inv * wv.z * gz,
+        yv.w * inv * wv.w * gw);
 }
 
 extern "C" __global__ void rad_llm_gdn_commit_conv_k(
@@ -368,8 +375,9 @@ extern "C" __global__ void rad_llm_gdn_commit_ssm_k(
     int r1 = min(row0 + 1, head_dim - 1);
     int r2 = min(row0 + 2, head_dim - 1);
     int r3 = min(row0 + 3, head_dim - 1);
-    int hk = hv % n_k_heads;
-    int q_dim = n_k_heads * head_dim;
+    int nk = n_k_heads < 0 ? -n_k_heads : n_k_heads;
+    int hk = n_k_heads < 0 ? hv / (n_v_heads / nk) : hv % nk;
+    int q_dim = nk * head_dim;
     int v_dim = n_v_heads * head_dim;
     int conv_dim = q_dim * 2 + v_dim;
     float sa = ssm_a[hv];
@@ -387,7 +395,7 @@ extern "C" __global__ void rad_llm_gdn_commit_ssm_k(
         const float* vh = qt + (size_t)(q_dim * 2) + (size_t)hv * head_dim;
         float4 kv = kh4[lane];
         float kk = ubt_warp_sum(kv.x * kv.x + kv.y * kv.y + kv.z * kv.z + kv.w * kv.w);
-        float inv_k = rsqrtf(kk + eps);
+        float inv_k = rsqrtf(kk + fabsf(eps));
         kv.x *= inv_k; kv.y *= inv_k; kv.z *= inv_k; kv.w *= inv_k;
         float a_in = alpha[(size_t)t * n_v_heads + hv] + dt_b;
         float sp = (a_in > 20.0f) ? a_in : logf(1.0f + expf(a_in));

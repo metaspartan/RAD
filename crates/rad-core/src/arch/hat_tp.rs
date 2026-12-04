@@ -598,6 +598,7 @@ impl StandardLlm {
             lm_head,
             hadamard,
             hc,
+            ple: None,
             inv_embd,
             rot_lm_head,
             layers,
@@ -904,6 +905,9 @@ impl StandardLlm {
             dev_copy_from(&mut self.d_toks, tb, Some(self.stream))?;
             dev_copy_from(&mut self.d_pos, pb, Some(self.stream))?;
             dev_copy_from(&mut self.d_kv_pos, pb, Some(self.stream))?;
+            if let Some(ref mut ple) = self.ple {
+                ple.prepare_seq(self.stream, &[tok], false)?;
+            }
             unsafe { rad_hip::hipStreamSynchronize(self.stream) };
             let orig_s = self.stream;
             let mut cap_ok = false;
@@ -936,6 +940,9 @@ impl StandardLlm {
             dev_copy_from(&mut self.d_toks, tb, Some(self.stream))?;
             dev_copy_from(&mut self.d_pos, pb, Some(self.stream))?;
             dev_copy_from(&mut self.d_kv_pos, pb, Some(self.stream))?;
+            if let Some(ref mut ple) = self.ple {
+                ple.prepare_seq(self.stream, &[tok], true)?;
+            }
             if let Some(ref g) = self.decode_graph {
                 g.launch_on(self.stream).map_err(rad_hip::HipFail)?;
             }

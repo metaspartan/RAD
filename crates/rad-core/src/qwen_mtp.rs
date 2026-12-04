@@ -4,7 +4,7 @@ use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use crate::arch::config::LlmConfig;
 use crate::arch::ops_ext;
-use crate::arch::q4hc::{self, StackedMoeFfn, StackedMoeScratch};
+use crate::arch::q4hc::{self, HcState, StackedMoeFfn, StackedMoeScratch};
 use crate::arch::standard::{DenseMlp, StandardLlm};
 use crate::ops;
 use crate::weights::{dev_alloc, dev_copy_from, dev_copy_to_host, GpuLinear, LinearFormat, WeightSource};
@@ -132,8 +132,15 @@ impl SuffixIndex {
     }
 }
 
+pub struct MtpPrefixSnap {
+    pub mtp_pos: usize,
+    pub k_bytes: Vec<u8>,
+    pub v_bytes: Vec<u8>,
+}
+
 pub struct QwenMtpDrafter {
     pub n_embd: usize,
+    pub hid_dim: usize,
     pub n_head: usize,
     pub n_head_kv: usize,
     pub dh: usize,
@@ -144,15 +151,19 @@ pub struct QwenMtpDrafter {
     pub eps: f32,
     pub norm_offset: f32,
     pub q_has_gate: bool,
+    pub kv_tq_bits: i32,
     pub max_ctx: usize,
     pub max_batch: usize,
     pub default_depth: usize,
     pub mtp_pos: usize,
     pre_fc_norm_emb: DevBuf,
     pre_fc_norm_hid: DevBuf,
-    fc: GpuLinear,
-    input_norm: DevBuf,
-    post_attn_norm: DevBuf,
+    fc: Option<GpuLinear>,
+    fc_emb: Option<GpuLinear>,
+    fc_hid: Option<GpuLinear>,
+    hc: Option<HcState>,
+    input_norm: Option<DevBuf>,
+    post_attn_norm: Option<DevBuf>,
     q_norm: Option<DevBuf>,
     k_norm: Option<DevBuf>,
     wq: GpuLinear,
@@ -160,7 +171,7 @@ pub struct QwenMtpDrafter {
     wv: GpuLinear,
     wo: GpuLinear,
     mlp: MtpMlp,
-    out_norm: DevBuf,
+    out_norm: Option<DevBuf>,
     draft_lm_q4: Option<GpuLinear>,
     k_cache: DevBuf,
     v_cache: DevBuf,
@@ -207,79 +218,196 @@ impl QwenMtpDrafter {
         let is_gguf = src.is_gguf();
         let lin_fmt = if prefer_q4 { LinearFormat::Q4_0 } else { LinearFormat::Q8_0 };
         let norm_offset = if is_gguf { target.cfg.norm_weight_offset } else { 1.0f32 };
-
-        let pre_fc_norm_emb = src.load_f32_dev_first(&[
-            "mtp.pre_fc_norm_embedding.weight",
-            "pre_fc_norm_embedding.weight",
-        ])?;
-        let pre_fc_norm_hid = src.load_f32_dev_first(&[
-            "mtp.pre_fc_norm_hidden.weight",
-            "pre_fc_norm_hidden.weight",
-        ])?;
-        let fc_name = src
-            .first_existing(&["mtp.fc.weight", "fc.weight"])
-            .ok_or_else(|| anyhow::anyhow!("missing mtp.fc.weight in {}", resolved.display()))?;
-        let fc = src.load_linear_gpu(fc_name, None, lin_fmt)?;
-        let input_norm = src.load_f32_dev_first(&[
-            "mtp.layers.0.input_layernorm.weight",
-            "layers.0.input_layernorm.weight",
-        ])?;
-        let post_attn_norm = src.load_f32_dev_first(&[
-            "mtp.layers.0.post_attention_layernorm.weight",
-            "layers.0.post_attention_layernorm.weight",
-        ])?;
-        let q_norm = src
-            .load_f32_dev_first(&[
-                "mtp.layers.0.self_attn.q_norm.weight",
-                "layers.0.self_attn.q_norm.weight",
-            ])
-            .ok();
-        let k_norm = src
-            .load_f32_dev_first(&[
-                "mtp.layers.0.self_attn.k_norm.weight",
-                "layers.0.self_attn.k_norm.weight",
-            ])
-            .ok();
-        let wq_name = src
-            .first_existing(&["mtp.layers.0.self_attn.q_proj.weight", "layers.0.self_attn.q_proj.weight"])
-            .ok_or_else(|| anyhow::anyhow!("missing mtp q_proj"))?;
-        let wk_name = src
-            .first_existing(&["mtp.layers.0.self_attn.k_proj.weight", "layers.0.self_attn.k_proj.weight"])
-            .ok_or_else(|| anyhow::anyhow!("missing mtp k_proj"))?;
-        let wv_name = src
-            .first_existing(&["mtp.layers.0.self_attn.v_proj.weight", "layers.0.self_attn.v_proj.weight"])
-            .ok_or_else(|| anyhow::anyhow!("missing mtp v_proj"))?;
-        let wo_name = src
-            .first_existing(&["mtp.layers.0.self_attn.o_proj.weight", "layers.0.self_attn.o_proj.weight"])
-            .ok_or_else(|| anyhow::anyhow!("missing mtp o_proj"))?;
-        let wq = src.load_linear_gpu(wq_name, None, lin_fmt)?;
-        let wk = src.load_linear_gpu(wk_name, None, lin_fmt)?;
-        let wv = src.load_linear_gpu(wv_name, None, lin_fmt)?;
-        let wo = src.load_linear_gpu(wo_name, None, lin_fmt)?;
-
+        let gguf_blk = target.cfg.n_layer;
+        let p_gguf = format!("blk.{gguf_blk}");
+        let is_gguf_nextn = is_gguf && src.has_tensor(&format!("{p_gguf}.nextn.eh_proj.weight"));
         let n_embd = target.cfg.n_embd;
         let n_head = target.cfg.n_head;
         let n_head_kv = target.cfg.n_head_kv;
         let dh = target.cfg.head_dim;
         let q_dim = n_head * dh;
         let kv_dim = n_head_kv * dh;
-        let q_has_gate = wq.n_out == q_dim * 2;
         let max_ctx = target.max_ctx;
         let max_batch = target.max_batch.min(512).max(64);
+        let hc = HcState::try_load_mtp(&src, &target.cfg, lin_fmt, max_batch)?;
+        let hid_dim = hc.as_ref().map(|h| h.hc_dim).unwrap_or(n_embd);
 
-        let (mlp, n_ff) = if let Some(gu_name) = src.first_existing(&[
+        let (pre_fc_norm_emb, pre_fc_norm_hid, fc, fc_emb, fc_hid, input_norm, post_attn_norm, q_norm, k_norm, wq, wk, wv, wo, out_norm) = if is_gguf_nextn {
+            let pre_fc_norm_emb = src.load_f32_dev(&format!("{p_gguf}.nextn.enorm.weight"))?;
+            let pre_fc_norm_hid = src.load_f32_dev(&format!("{p_gguf}.nextn.hnorm.weight"))?;
+            let (fc, fc_emb, fc_hid) = if hc.is_some() {
+                let eh_name = format!("{p_gguf}.nextn.eh_proj.weight");
+                let fe = src.load_linear_gpu_sliced(&eh_name, None, lin_fmt, None, Some(0..n_embd), false)?;
+                let fh = src.load_linear_gpu_sliced(&eh_name, None, lin_fmt, None, Some(n_embd..2 * n_embd), false)?;
+                (None, Some(fe), Some(fh))
+            } else {
+                (Some(src.load_linear_gpu(&format!("{p_gguf}.nextn.eh_proj.weight"), None, lin_fmt)?), None, None)
+            };
+            let input_norm = if hc.is_some() {
+                None
+            } else {
+                Some(src.load_f32_dev(&format!("{p_gguf}.attn_norm.weight"))?)
+            };
+            let post_attn_norm = if hc.is_some() {
+                None
+            } else {
+                Some(src.load_f32_dev_first(&[
+                    &format!("{p_gguf}.post_attention_norm.weight"),
+                    &format!("{p_gguf}.ffn_norm.weight"),
+                ])?)
+            };
+            let q_norm = src.load_f32_dev(&format!("{p_gguf}.attn_q_norm.weight")).ok();
+            let k_norm = src.load_f32_dev(&format!("{p_gguf}.attn_k_norm.weight")).ok();
+            let wq = src.load_linear_gpu(&format!("{p_gguf}.attn_q.weight"), Some(&format!("{p_gguf}.attn_q.bias")), lin_fmt)?;
+            let wk = src.load_linear_gpu(&format!("{p_gguf}.attn_k.weight"), Some(&format!("{p_gguf}.attn_k.bias")), lin_fmt)?;
+            let wv = src.load_linear_gpu(&format!("{p_gguf}.attn_v.weight"), Some(&format!("{p_gguf}.attn_v.bias")), lin_fmt)?;
+            let wo = src.load_linear_gpu(&format!("{p_gguf}.attn_output.weight"), Some(&format!("{p_gguf}.attn_output.bias")), lin_fmt)?;
+            let out_norm = if hc.is_some() {
+                None
+            } else {
+                Some(src.load_f32_dev_first(&[
+                    &format!("{p_gguf}.nextn.shared_head_norm.weight"),
+                    "output_norm.weight",
+                ])?)
+            };
+            (pre_fc_norm_emb, pre_fc_norm_hid, fc, fc_emb, fc_hid, input_norm, post_attn_norm, q_norm, k_norm, wq, wk, wv, wo, out_norm)
+        } else {
+            let pre_fc_norm_emb = src.load_f32_dev_first(&[
+                "mtp.pre_fc_norm_embedding.weight",
+                "pre_fc_norm_embedding.weight",
+            ])?;
+            let pre_fc_norm_hid = if hc.is_some() {
+                let hn_name = src
+                    .first_existing(&["mtp.pre_fc_norm_hidden.weight", "pre_fc_norm_hidden.weight"])
+                    .ok_or_else(|| anyhow::anyhow!("missing mtp.pre_fc_norm_hidden.weight"))?;
+                let mut v = src.load_f32(hn_name)?;
+                for x in &mut v {
+                    *x += norm_offset;
+                }
+                crate::weights::upload_f32(&v)?
+            } else {
+                src.load_f32_dev_first(&[
+                    "mtp.pre_fc_norm_hidden.weight",
+                    "pre_fc_norm_hidden.weight",
+                ])?
+            };
+            let (fc, fc_emb, fc_hid) = if hc.is_some() {
+                let fe_n = src
+                    .first_existing(&["mtp.fc_embedding.weight", "fc_embedding.weight"])
+                    .ok_or_else(|| anyhow::anyhow!("missing mtp.fc_embedding.weight"))?;
+                let fh_n = src
+                    .first_existing(&["mtp.fc_hidden.weight", "fc_hidden.weight"])
+                    .ok_or_else(|| anyhow::anyhow!("missing mtp.fc_hidden.weight"))?;
+                (
+                    None,
+                    Some(src.load_linear_gpu(fe_n, None, lin_fmt)?),
+                    Some(src.load_linear_gpu(fh_n, None, lin_fmt)?),
+                )
+            } else {
+                let fc_name = src
+                    .first_existing(&["mtp.fc.weight", "fc.weight"])
+                    .ok_or_else(|| anyhow::anyhow!("missing mtp.fc.weight in {}", resolved.display()))?;
+                (Some(src.load_linear_gpu(fc_name, None, lin_fmt)?), None, None)
+            };
+            let input_norm = if hc.is_some() {
+                None
+            } else {
+                Some(src.load_f32_dev_first(&[
+                    "mtp.layers.0.input_layernorm.weight",
+                    "layers.0.input_layernorm.weight",
+                ])?)
+            };
+            let post_attn_norm = if hc.is_some() {
+                None
+            } else {
+                Some(src.load_f32_dev_first(&[
+                    "mtp.layers.0.post_attention_layernorm.weight",
+                    "layers.0.post_attention_layernorm.weight",
+                ])?)
+            };
+            let q_norm = src
+                .load_f32_dev_first(&[
+                    "mtp.layers.0.self_attn.q_norm.weight",
+                    "layers.0.self_attn.q_norm.weight",
+                ])
+                .ok();
+            let k_norm = src
+                .load_f32_dev_first(&[
+                    "mtp.layers.0.self_attn.k_norm.weight",
+                    "layers.0.self_attn.k_norm.weight",
+                ])
+                .ok();
+            let wq_name = src
+                .first_existing(&["mtp.layers.0.self_attn.q_proj.weight", "layers.0.self_attn.q_proj.weight"])
+                .ok_or_else(|| anyhow::anyhow!("missing mtp q_proj"))?;
+            let wk_name = src
+                .first_existing(&["mtp.layers.0.self_attn.k_proj.weight", "layers.0.self_attn.k_proj.weight"])
+                .ok_or_else(|| anyhow::anyhow!("missing mtp k_proj"))?;
+            let wv_name = src
+                .first_existing(&["mtp.layers.0.self_attn.v_proj.weight", "layers.0.self_attn.v_proj.weight"])
+                .ok_or_else(|| anyhow::anyhow!("missing mtp v_proj"))?;
+            let wo_name = src
+                .first_existing(&["mtp.layers.0.self_attn.o_proj.weight", "layers.0.self_attn.o_proj.weight"])
+                .ok_or_else(|| anyhow::anyhow!("missing mtp o_proj"))?;
+            let wq = src.load_linear_gpu(wq_name, None, lin_fmt)?;
+            let wk = src.load_linear_gpu(wk_name, None, lin_fmt)?;
+            let wv = src.load_linear_gpu(wv_name, None, lin_fmt)?;
+            let wo = src.load_linear_gpu(wo_name, None, lin_fmt)?;
+            let out_norm = if hc.is_some() {
+                None
+            } else {
+                Some(src.load_f32_dev_first(&["mtp.norm.weight", "norm.weight"])?)
+            };
+            (pre_fc_norm_emb, pre_fc_norm_hid, fc, fc_emb, fc_hid, input_norm, post_attn_norm, q_norm, k_norm, wq, wk, wv, wo, out_norm)
+        };
+
+        let q_has_gate = wq.n_out == q_dim * 2;
+
+        let (mlp, n_ff) = if is_gguf_nextn && src.has_tensor(&format!("{p_gguf}.ffn_gate_exps.weight")) {
+            let ffn = q4hc::load_stacked_moe_gguf(&src, gguf_blk, lin_fmt)?;
+            let n_expert = ffn.n_expert;
+            let n_ff_exp = ffn.n_ff_exp;
+            let sh_ff = ffn.shared.as_ref().map(|m| m.w_gate.n_out).unwrap_or(n_ff_exp);
+            let mut moe_cfg = target.cfg.clone();
+            moe_cfg.n_expert = n_expert;
+            moe_cfg.n_expert_used = target.cfg.n_expert_used.max(8).min(n_expert);
+            moe_cfg.n_ff_exp = n_ff_exp;
+            let scratch = StackedMoeScratch::new(max_batch, moe_cfg.n_expert_used, n_ff_exp)?;
+            let router_logits = dev_alloc(max_batch * n_expert * 4)?;
+            let moe_accum = dev_alloc(max_batch * n_embd * 4)?;
+            (
+                MtpMlp::Moe { ffn, scratch, router_logits, moe_accum, moe_cfg },
+                n_ff_exp.max(sh_ff),
+            )
+        } else if is_gguf_nextn {
+            let w_gate = src.load_linear_gpu(&format!("{p_gguf}.ffn_gate.weight"), None, lin_fmt)?;
+            let w_up = src.load_linear_gpu(&format!("{p_gguf}.ffn_up.weight"), None, lin_fmt)?;
+            let w_down = src.load_linear_gpu(&format!("{p_gguf}.ffn_down.weight"), None, lin_fmt)?;
+            let ff = w_gate.n_out;
+            (MtpMlp::Dense { w_gate, w_up, w_down }, ff)
+        } else if let Some(gu_name) = src.first_existing(&[
+            "mtp.layers.0.mlp.switch_mlp.gate_proj.weight",
+            "layers.0.mlp.switch_mlp.gate_proj.weight",
             "mtp.layers.0.mlp.experts.gate_up_proj",
             "layers.0.mlp.experts.gate_up_proj",
         ]) {
-            let dn_name = src
-                .first_existing(&["mtp.layers.0.mlp.experts.down_proj", "layers.0.mlp.experts.down_proj"])
-                .ok_or_else(|| anyhow::anyhow!("missing mtp experts.down_proj"))?;
             let r_name = src
                 .first_existing(&["mtp.layers.0.mlp.gate.weight", "layers.0.mlp.gate.weight"])
                 .ok_or_else(|| anyhow::anyhow!("missing mtp mlp.gate.weight"))?;
             let router = src.load_linear_gpu(r_name, None, LinearFormat::F32)?;
-            let (w_gate_exps, w_up_exps, w_down_exps, n_expert, n_ff_exp, _) =
-                src.load_safetensors_experts_stacked_q4(gu_name, dn_name)?;
+            let (w_gate_exps, w_up_exps, w_down_exps, n_expert, n_ff_exp, _) = if gu_name.contains("switch_mlp") {
+                let sw_base = gu_name.strip_suffix(".gate_proj.weight").unwrap();
+                src.load_safetensors_mlx_switch_moe_q4(
+                    &format!("{sw_base}.gate_proj"),
+                    &format!("{sw_base}.up_proj"),
+                    &format!("{sw_base}.down_proj"),
+                )?
+            } else {
+                let dn_name = src
+                    .first_existing(&["mtp.layers.0.mlp.experts.down_proj", "layers.0.mlp.experts.down_proj"])
+                    .ok_or_else(|| anyhow::anyhow!("missing mtp experts.down_proj"))?;
+                src.load_safetensors_experts_stacked_q4(gu_name, dn_name)?
+            };
             let shared = if let (Some(sg), Some(su), Some(sd)) = (
                 src.first_existing(&["mtp.layers.0.mlp.shared_expert.gate_proj.weight", "layers.0.mlp.shared_expert.gate_proj.weight"]),
                 src.first_existing(&["mtp.layers.0.mlp.shared_expert.up_proj.weight", "layers.0.mlp.shared_expert.up_proj.weight"]),
@@ -340,19 +468,19 @@ impl QwenMtpDrafter {
             let ff = w_gate.n_out;
             (MtpMlp::Dense { w_gate, w_up, w_down }, ff)
         };
-        let out_norm = src.load_f32_dev_first(&["mtp.norm.weight", "norm.weight"])?;
-        let kv_bytes = max_ctx * kv_dim * 2;
-        let mut k_cache = dev_alloc(kv_bytes)?;
-        let mut v_cache = dev_alloc(kv_bytes)?;
+        let kv_tq_bits = target.kv_tq_bits;
+        let (k_bytes, v_bytes) = StandardLlm::kv_layer_bytes(max_ctx, n_head_kv, dh, kv_tq_bits);
+        let mut k_cache = dev_alloc(k_bytes)?;
+        let mut v_cache = dev_alloc(v_bytes)?;
         let _ = k_cache.zero();
         let _ = v_cache.zero();
 
-        let max_k = (2 * n_embd).max(n_ff).max(q_dim);
+        let max_k = (2 * n_embd).max(n_ff).max(q_dim).max(hid_dim);
         let xq_bytes = max_batch * (max_k / 32 + 1) * 40;
         let default_depth = std::env::var("RAD_MTP_DEPTH")
             .ok()
             .and_then(|s| s.parse::<usize>().ok())
-            .unwrap_or(4)
+            .unwrap_or(if hc.is_some() { 2 } else { 4 })
             .clamp(1, 12);
         let use_q4_lm = prefer_q4 && std::env::var("RAD_MTP_LM_Q8").map(|v| v != "1").unwrap_or(true);
         let draft_lm_q4 = if use_q4_lm {
@@ -363,6 +491,7 @@ impl QwenMtpDrafter {
 
         Ok(Self {
             n_embd,
+            hid_dim,
             n_head,
             n_head_kv,
             dh,
@@ -373,6 +502,7 @@ impl QwenMtpDrafter {
             eps: target.cfg.rms_eps,
             norm_offset,
             q_has_gate,
+            kv_tq_bits,
             max_ctx,
             max_batch,
             default_depth,
@@ -380,6 +510,9 @@ impl QwenMtpDrafter {
             pre_fc_norm_emb,
             pre_fc_norm_hid,
             fc,
+            fc_emb,
+            fc_hid,
+            hc,
             input_norm,
             post_attn_norm,
             q_norm,
@@ -398,7 +531,7 @@ impl QwenMtpDrafter {
             d_kv_pos: dev_alloc(max_batch * 4)?,
             emb_buf: dev_alloc(max_batch * n_embd * 4)?,
             concat_buf: dev_alloc(max_batch * 2 * n_embd * 4)?,
-            h_buf: dev_alloc(max_batch * n_embd * 4)?,
+            h_buf: dev_alloc(max_batch * hid_dim * 4)?,
             norm_buf: dev_alloc(max_batch * n_embd * 4)?,
             q_full_buf: dev_alloc(max_batch * q_dim * 2 * 4)?,
             q_buf: dev_alloc(max_batch * q_dim * 4)?,
@@ -411,7 +544,7 @@ impl QwenMtpDrafter {
             up_buf: dev_alloc(max_batch * n_ff * 4)?,
             act_buf: dev_alloc(max_batch * n_ff * 4)?,
             xq_buf: dev_alloc(xq_bytes)?,
-            h_chain: dev_alloc(n_embd * 4)?,
+            h_chain: dev_alloc(hid_dim * 4)?,
             suffix: SuffixIndex::new(),
             stream: target.stream_handle(),
         })
@@ -473,43 +606,93 @@ impl QwenMtpDrafter {
         b: usize,
     ) -> Result<()> {
         let s = self.stream;
-        target.embed_tokens_into_dev_on(s, d_tok_ptr, self.emb_buf.ptr as *mut f32, b)?;
-        unsafe {
-            ops_ext::rad_llm_mtp_pre_fc(
-                s,
-                self.emb_buf.ptr as *const f32,
-                hid_ptr,
-                self.pre_fc_norm_emb.ptr as *const f32,
-                self.pre_fc_norm_hid.ptr as *const f32,
-                self.concat_buf.ptr as *mut f32,
-                self.n_embd as i32,
-                b as i32,
-                self.eps,
-                self.norm_offset,
-            );
-        }
-        self.fc.matmul(s, self.concat_buf.ptr as *const f32, self.xq_buf.ptr, self.h_buf.ptr as *mut f32, b)?;
-
         let n_embd_i = self.n_embd as i32;
+        target.embed_tokens_into_dev_on(s, d_tok_ptr, self.emb_buf.ptr as *mut f32, b)?;
         let can_fuse_q8 = (!cfg!(target_os = "macos") || b == 1) && self.n_embd <= 8192 && (self.n_embd & 31) == 0;
-        let fuse_q8 = if can_fuse_q8 { 1 } else { 0 };
-        unsafe {
-            ops_ext::rad_llm_post_res_rmsnorm_q8(
-                s,
-                self.h_buf.ptr as *mut f32,
-                std::ptr::null(),
-                std::ptr::null(),
-                self.input_norm.ptr as *const f32,
-                self.norm_buf.ptr as *mut f32,
-                self.xq_buf.ptr,
-                n_embd_i,
-                b as i32,
-                self.eps,
-                self.norm_offset,
-                fuse_q8,
-            );
-            if fuse_q8 == 0 {
-                ops::rad_quantize_q8_1(s, self.norm_buf.ptr as *const f32, self.xq_buf.ptr, n_embd_i, b as i32);
+        if let Some(ref hc) = self.hc {
+            let fe = self.fc_emb.as_ref().ok_or_else(|| anyhow::anyhow!("missing mtp fc_emb"))?;
+            let fh = self.fc_hid.as_ref().ok_or_else(|| anyhow::anyhow!("missing mtp fc_hid"))?;
+            unsafe {
+                ops_ext::rad_llm_rmsnorm(
+                    s,
+                    self.emb_buf.ptr as *const f32,
+                    self.pre_fc_norm_emb.ptr as *const f32,
+                    self.norm_buf.ptr as *mut f32,
+                    n_embd_i,
+                    b as i32,
+                    self.eps,
+                    self.norm_offset,
+                );
+            }
+            fe.matmul(s, self.norm_buf.ptr as *const f32, self.xq_buf.ptr, self.proj_out.ptr as *mut f32, b)?;
+            unsafe {
+                ops_ext::rad_llm_hc_group_rmsnorm(
+                    s,
+                    hid_ptr,
+                    self.pre_fc_norm_hid.ptr as *const f32,
+                    hc.norm_buf.ptr as *mut f32,
+                    n_embd_i,
+                    hc.hc_mult as i32,
+                    b as i32,
+                    self.eps,
+                );
+            }
+            fh.matmul(s, hc.norm_buf.ptr as *const f32, self.xq_buf.ptr, hc.streams.ptr as *mut f32, b * hc.hc_mult)?;
+            unsafe {
+                ops_ext::rad_llm_hc_inject(
+                    s,
+                    hc.streams.ptr as *mut f32,
+                    hc.norm_buf.ptr as *const f32,
+                    self.proj_out.ptr as *const f32,
+                    std::ptr::null(),
+                    n_embd_i,
+                    hc.hc_mult as i32,
+                    b as i32,
+                );
+            }
+            let attn_q8 = hc.pre_sublayer(s, 0, false, &self.norm_buf, self.xq_buf.ptr, b, self.eps, 0.0, true)?;
+            if !attn_q8 {
+                unsafe {
+                    ops::rad_quantize_q8_1(s, self.norm_buf.ptr as *const f32, self.xq_buf.ptr, n_embd_i, b as i32);
+                }
+            }
+        } else {
+            let fc = self.fc.as_ref().ok_or_else(|| anyhow::anyhow!("missing mtp fc"))?;
+            let in_norm = self.input_norm.as_ref().ok_or_else(|| anyhow::anyhow!("missing mtp input_norm"))?;
+            unsafe {
+                ops_ext::rad_llm_mtp_pre_fc(
+                    s,
+                    self.emb_buf.ptr as *const f32,
+                    hid_ptr,
+                    self.pre_fc_norm_emb.ptr as *const f32,
+                    self.pre_fc_norm_hid.ptr as *const f32,
+                    self.concat_buf.ptr as *mut f32,
+                    n_embd_i,
+                    b as i32,
+                    self.eps,
+                    self.norm_offset,
+                );
+            }
+            fc.matmul(s, self.concat_buf.ptr as *const f32, self.xq_buf.ptr, self.h_buf.ptr as *mut f32, b)?;
+            let fuse_q8 = if can_fuse_q8 { 1 } else { 0 };
+            unsafe {
+                ops_ext::rad_llm_post_res_rmsnorm_q8(
+                    s,
+                    self.h_buf.ptr as *mut f32,
+                    std::ptr::null(),
+                    std::ptr::null(),
+                    in_norm.ptr as *const f32,
+                    self.norm_buf.ptr as *mut f32,
+                    self.xq_buf.ptr,
+                    n_embd_i,
+                    b as i32,
+                    self.eps,
+                    self.norm_offset,
+                    fuse_q8,
+                );
+                if fuse_q8 == 0 {
+                    ops::rad_quantize_q8_1(s, self.norm_buf.ptr as *const f32, self.xq_buf.ptr, n_embd_i, b as i32);
+                }
             }
         }
         let q_dst = if self.q_has_gate { self.q_full_buf.ptr as *mut f32 } else { self.q_buf.ptr as *mut f32 };
@@ -531,6 +714,7 @@ impl QwenMtpDrafter {
         }
         let qn_ptr = self.q_norm.as_ref().map(|d| d.ptr as *const f32).unwrap_or(std::ptr::null());
         let kn_ptr = self.k_norm.as_ref().map(|d| d.ptr as *const f32).unwrap_or(std::ptr::null());
+        let use_tq = self.kv_tq_bits > 0;
         unsafe {
             ops_ext::rad_llm_qk_norm_rope_kv(
                 s,
@@ -553,9 +737,56 @@ impl QwenMtpDrafter {
                 self.eps,
                 self.rope_neox,
                 self.norm_offset,
-                1,
+                if use_tq { 0 } else { 1 },
             );
-            if b == 1 {
+            if use_tq {
+                ops_ext::rad_llm_tq_store_kv(
+                    s,
+                    self.k_buf.ptr as *const f32,
+                    self.v_buf.ptr as *const f32,
+                    self.k_cache.ptr as *mut u32,
+                    self.v_cache.ptr as *mut u32,
+                    d_kv_pos_ptr,
+                    b as i32,
+                    self.n_head_kv as i32,
+                    self.dh as i32,
+                    self.kv_tq_bits,
+                );
+                if b == 1 {
+                    ops_ext::rad_llm_gqa_decode_tq(
+                        s,
+                        self.q_buf.ptr as *const f32,
+                        self.k_cache.ptr as *const u32,
+                        self.v_cache.ptr as *const u32,
+                        self.attn_out.ptr as *mut f32,
+                        (pos0 + 1) as i32,
+                        self.n_head as i32,
+                        self.n_head_kv as i32,
+                        self.dh as i32,
+                        0,
+                        0.0,
+                        self.kv_tq_bits,
+                    );
+                } else {
+                    ops_ext::rad_llm_gqa_batch_tq(
+                        s,
+                        self.q_buf.ptr as *const f32,
+                        self.k_cache.ptr as *const u32,
+                        self.v_cache.ptr as *const u32,
+                        std::ptr::null(),
+                        self.attn_out.ptr as *mut f32,
+                        pos0 as i32,
+                        b as i32,
+                        self.n_head as i32,
+                        self.n_head_kv as i32,
+                        self.dh as i32,
+                        0,
+                        0.0,
+                        self.kv_tq_bits,
+                        0,
+                    );
+                }
+            } else if b == 1 {
                 ops_ext::rad_llm_gqa_decode(
                     s,
                     self.q_buf.ptr as *const f32,
@@ -601,24 +832,36 @@ impl QwenMtpDrafter {
         }
         self.wo.matmul(s, self.attn_out.ptr as *const f32, self.xq_buf.ptr, self.proj_out.ptr as *mut f32, b)?;
         let mlp_is_dense = matches!(self.mlp, MtpMlp::Dense { .. });
-        let ffn_fuse_q8 = if mlp_is_dense && can_fuse_q8 { 1 } else { 0 };
-        unsafe {
-            ops_ext::rad_llm_post_res_rmsnorm_q8(
-                s,
-                self.h_buf.ptr as *mut f32,
-                self.proj_out.ptr as *const f32,
-                std::ptr::null(),
-                self.post_attn_norm.ptr as *const f32,
-                self.norm_buf.ptr as *mut f32,
-                self.xq_buf.ptr,
-                n_embd_i,
-                b as i32,
-                self.eps,
-                self.norm_offset,
-                ffn_fuse_q8,
-            );
-            if mlp_is_dense && ffn_fuse_q8 == 0 {
-                ops::rad_quantize_q8_1(s, self.norm_buf.ptr as *const f32, self.xq_buf.ptr, n_embd_i, b as i32);
+        let mut hc_ffn_q8_ready = false;
+        if let Some(ref hc) = self.hc {
+            hc.post_sublayer(s, 0, false, &self.proj_out, b)?;
+            hc_ffn_q8_ready = hc.pre_sublayer(s, 0, true, &self.norm_buf, self.xq_buf.ptr, b, self.eps, 0.0, true)?;
+            if mlp_is_dense && !hc_ffn_q8_ready {
+                unsafe {
+                    ops::rad_quantize_q8_1(s, self.norm_buf.ptr as *const f32, self.xq_buf.ptr, n_embd_i, b as i32);
+                }
+            }
+        } else {
+            let pan = self.post_attn_norm.as_ref().ok_or_else(|| anyhow::anyhow!("missing mtp post_attn_norm"))?;
+            let ffn_fuse_q8 = if mlp_is_dense && can_fuse_q8 { 1 } else { 0 };
+            unsafe {
+                ops_ext::rad_llm_post_res_rmsnorm_q8(
+                    s,
+                    self.h_buf.ptr as *mut f32,
+                    self.proj_out.ptr as *const f32,
+                    std::ptr::null(),
+                    pan.ptr as *const f32,
+                    self.norm_buf.ptr as *mut f32,
+                    self.xq_buf.ptr,
+                    n_embd_i,
+                    b as i32,
+                    self.eps,
+                    self.norm_offset,
+                    ffn_fuse_q8,
+                );
+                if mlp_is_dense && ffn_fuse_q8 == 0 {
+                    ops::rad_quantize_q8_1(s, self.norm_buf.ptr as *const f32, self.xq_buf.ptr, n_embd_i, b as i32);
+                }
             }
         }
         match &self.mlp {
@@ -648,7 +891,7 @@ impl QwenMtpDrafter {
             MtpMlp::Moe { ffn, scratch, router_logits, moe_accum, moe_cfg } => {
                 let dst_routed = if ffn.shared.is_some() { moe_accum } else { &self.proj_out };
                 q4hc::run_stacked_moe_routed(
-                    s, ffn, scratch, moe_cfg, &self.norm_buf, &self.xq_buf, router_logits, dst_routed, b, 0,
+                    s, ffn, scratch, moe_cfg, &self.norm_buf, &self.xq_buf, router_logits, dst_routed, b, 0, hc_ffn_q8_ready,
                 )?;
                 if let Some(ref sh) = ffn.shared {
                     let sh_ff = sh.w_gate.n_out as i32;
@@ -682,8 +925,21 @@ impl QwenMtpDrafter {
                 }
             }
         }
-        unsafe {
-            ops_ext::rad_llm_res_add_batch(s, self.h_buf.ptr as *mut f32, self.proj_out.ptr as *const f32, n_embd_i, b as i32);
+        if let Some(ref hc) = self.hc {
+            hc.post_sublayer(s, 0, true, &self.proj_out, b)?;
+            unsafe {
+                rad_hip::hipMemcpyAsync(
+                    self.h_buf.ptr,
+                    hc.streams.ptr,
+                    b * self.hid_dim * 4,
+                    rad_hip::HIP_MEMCPY_DEVICE_TO_DEVICE,
+                    s,
+                );
+            }
+        } else {
+            unsafe {
+                ops_ext::rad_llm_res_add_batch(s, self.h_buf.ptr as *mut f32, self.proj_out.ptr as *const f32, n_embd_i, b as i32);
+            }
         }
         Ok(())
     }
@@ -708,16 +964,87 @@ impl QwenMtpDrafter {
         let mut off = 0usize;
         while off < p {
             let chunk = (p - off).min(self.max_batch);
-            let h_ptr = unsafe { (d_hiddens.ptr as *const f32).add(off * self.n_embd) };
+            let h_ptr = unsafe { (d_hiddens.ptr as *const f32).add(off * self.hid_dim) };
             self.forward_batch_dev(target, &shifted[off..off + chunk], h_ptr, off)?;
             off += chunk;
         }
         let last_chunk = ((p - 1) % self.max_batch) + 1;
         unsafe {
-            let last_h = (self.h_buf.ptr as *const f32).add((last_chunk - 1) * self.n_embd) as *const core::ffi::c_void;
-            rad_hip::hipMemcpyAsync(self.h_chain.ptr, last_h, self.n_embd * 4, rad_hip::HIP_MEMCPY_DEVICE_TO_DEVICE, self.stream);
+            let last_h = (self.h_buf.ptr as *const f32).add((last_chunk - 1) * self.hid_dim) as *const core::ffi::c_void;
+            rad_hip::hipMemcpyAsync(self.h_chain.ptr, last_h, self.hid_dim * 4, rad_hip::HIP_MEMCPY_DEVICE_TO_DEVICE, self.stream);
         }
         self.mtp_pos = p;
+        Ok(())
+    }
+
+    pub fn index_suffix_prompt(&mut self, prompt: &[i32], first_tok: i32) {
+        self.suffix.reset();
+        self.suffix.index_prompt(prompt);
+        self.suffix.push(first_tok);
+    }
+
+    pub fn prefill_chunk_from_target(
+        &mut self,
+        target: &StandardLlm,
+        shifted: &[i32],
+        hid_ptr: *const f32,
+        pos0: usize,
+        update_chain: bool,
+    ) -> Result<()> {
+        let mut off = 0usize;
+        let total = shifted.len();
+        while off < total {
+            let chunk = (total - off).min(self.max_batch);
+            let hp = unsafe { hid_ptr.add(off * self.hid_dim) };
+            self.forward_batch_dev(target, &shifted[off..off + chunk], hp, pos0 + off)?;
+            off += chunk;
+        }
+        if update_chain && total > 0 {
+            let last_chunk = ((total - 1) % self.max_batch) + 1;
+            unsafe {
+                let last_h = (self.h_buf.ptr as *const f32).add((last_chunk - 1) * self.hid_dim) as *const core::ffi::c_void;
+                rad_hip::hipMemcpyAsync(self.h_chain.ptr, last_h, self.hid_dim * 4, rad_hip::HIP_MEMCPY_DEVICE_TO_DEVICE, self.stream);
+            }
+        }
+        self.mtp_pos = pos0 + total;
+        Ok(())
+    }
+
+    pub fn save_prefix_snapshot(&self, prefix_len: usize) -> Result<MtpPrefixSnap> {
+        let n = prefix_len.min(self.mtp_pos);
+        let (kb, vb) = StandardLlm::kv_layer_bytes(n, self.n_head_kv, self.dh, self.kv_tq_bits);
+        let mut k_bytes = vec![0u8; kb];
+        let mut v_bytes = vec![0u8; vb];
+        if kb > 0 {
+            unsafe {
+                rad_hip::hipStreamSynchronize(self.stream);
+                rad_hip::hipMemcpy(k_bytes.as_mut_ptr() as *mut core::ffi::c_void, self.k_cache.ptr, kb, rad_hip::HIP_MEMCPY_DEVICE_TO_HOST);
+                rad_hip::hipMemcpy(v_bytes.as_mut_ptr() as *mut core::ffi::c_void, self.v_cache.ptr, vb, rad_hip::HIP_MEMCPY_DEVICE_TO_HOST);
+            }
+        }
+        Ok(MtpPrefixSnap { mtp_pos: n, k_bytes, v_bytes })
+    }
+
+    pub fn restore_prefix_snapshot(&mut self, snap: &MtpPrefixSnap) -> Result<()> {
+        if !snap.k_bytes.is_empty() {
+            unsafe {
+                rad_hip::hipMemcpyAsync(
+                    self.k_cache.ptr,
+                    snap.k_bytes.as_ptr() as *const core::ffi::c_void,
+                    snap.k_bytes.len(),
+                    rad_hip::HIP_MEMCPY_HOST_TO_DEVICE,
+                    self.stream,
+                );
+                rad_hip::hipMemcpyAsync(
+                    self.v_cache.ptr,
+                    snap.v_bytes.as_ptr() as *const core::ffi::c_void,
+                    snap.v_bytes.len(),
+                    rad_hip::HIP_MEMCPY_HOST_TO_DEVICE,
+                    self.stream,
+                );
+            }
+        }
+        self.mtp_pos = snap.mtp_pos;
         Ok(())
     }
 
@@ -731,14 +1058,14 @@ impl QwenMtpDrafter {
         sample_cfg: Option<(f32, i32, f32, f32, u64)>,
     ) -> Result<Vec<i32>> {
         let s = self.stream;
-        let n_embd = self.n_embd;
-        let n_embd_i = n_embd as i32;
+        let hid_dim = self.hid_dim;
+        let n_embd_i = self.n_embd as i32;
         if !accepted_next_toks.is_empty() {
             self.forward_batch_dev(target, accepted_next_toks, d_accepted_hiddens, pos_start)?;
             let last_idx = accepted_next_toks.len() - 1;
             unsafe {
-                let src = (self.h_buf.ptr as *const f32).add(last_idx * n_embd) as *const core::ffi::c_void;
-                rad_hip::hipMemcpyAsync(self.h_chain.ptr, src, n_embd * 4, rad_hip::HIP_MEMCPY_DEVICE_TO_DEVICE, s);
+                let src = (self.h_buf.ptr as *const f32).add(last_idx * hid_dim) as *const core::ffi::c_void;
+                rad_hip::hipMemcpyAsync(self.h_chain.ptr, src, hid_dim * 4, rad_hip::HIP_MEMCPY_DEVICE_TO_DEVICE, s);
             }
             self.mtp_pos = pos_start + accepted_next_toks.len();
         }
@@ -756,23 +1083,43 @@ impl QwenMtpDrafter {
         let d_pos_base = self.d_pos.ptr as *const i32;
         for d in 0..steps {
             let h_in = if d == 0 { self.h_chain.ptr as *mut f32 } else { self.h_buf.ptr as *mut f32 };
-            unsafe {
-                ops_ext::rad_llm_post_res_rmsnorm_q8(
-                    s,
-                    h_in,
-                    std::ptr::null(),
-                    std::ptr::null(),
-                    self.out_norm.ptr as *const f32,
-                    self.norm_buf.ptr as *mut f32,
-                    self.xq_buf.ptr,
-                    n_embd_i,
-                    1,
-                    self.eps,
-                    self.norm_offset,
-                    fuse_q8,
-                );
-            }
-            let prequant = if fuse_q8 != 0 { Some(self.xq_buf.ptr as *const std::ffi::c_void) } else { None };
+            let prequant = if let Some(ref hc) = self.hc {
+                unsafe {
+                    rad_hip::hipMemcpyAsync(
+                        hc.streams.ptr,
+                        h_in as *const core::ffi::c_void,
+                        hid_dim * 4,
+                        rad_hip::HIP_MEMCPY_DEVICE_TO_DEVICE,
+                        s,
+                    );
+                }
+                let q8_ok = hc.collapse_to_out(s, &self.norm_buf, self.xq_buf.ptr, 1, self.eps, 0.0, true)?;
+                if !q8_ok {
+                    unsafe {
+                        ops::rad_quantize_q8_1(s, self.norm_buf.ptr as *const f32, self.xq_buf.ptr, n_embd_i, 1);
+                    }
+                }
+                Some(self.xq_buf.ptr as *const std::ffi::c_void)
+            } else {
+                let on = self.out_norm.as_ref().ok_or_else(|| anyhow::anyhow!("missing mtp out_norm"))?;
+                unsafe {
+                    ops_ext::rad_llm_post_res_rmsnorm_q8(
+                        s,
+                        h_in,
+                        std::ptr::null(),
+                        std::ptr::null(),
+                        on.ptr as *const f32,
+                        self.norm_buf.ptr as *mut f32,
+                        self.xq_buf.ptr,
+                        n_embd_i,
+                        1,
+                        self.eps,
+                        self.norm_offset,
+                        fuse_q8,
+                    );
+                }
+                if fuse_q8 != 0 { Some(self.xq_buf.ptr as *const std::ffi::c_void) } else { None }
+            };
             let step_cfg = sample_cfg.map(|(t, k, p, mp, sd)| (t, k, p, mp, sd.wrapping_add(d as u64 + 1)));
             let d_tok_dst = unsafe { d_toks_base.add(d) };
             target.lm_head_sample_into_dev(

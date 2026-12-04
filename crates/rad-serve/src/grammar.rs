@@ -745,8 +745,82 @@ pub enum StreamMode {
     ToolText,
 }
 
+fn parse_qwen_xml_tool_call(body: &str, allowed_tools: &[String], cid: String) -> Option<ParsedToolCall> {
+    let trimmed = body.trim();
+    if let Some(fn_pos) = trimmed.find("<function=") {
+        let rest = &trimmed[fn_pos + "<function=".len()..];
+        let name_end = rest.find('>')?;
+        let raw_name = rest[..name_end].trim().trim_matches('"').trim_matches('\'').to_string();
+        if raw_name.is_empty() {
+            return None;
+        }
+        let name = if !allowed_tools.is_empty() && !allowed_tools.iter().any(|a| a == &raw_name) {
+            allowed_tools
+                .iter()
+                .find(|a| a.eq_ignore_ascii_case(&raw_name))
+                .cloned()
+                .unwrap_or(raw_name)
+        } else {
+            raw_name
+        };
+        let mut body_slice = &rest[name_end + 1..];
+        if let Some(fn_end) = body_slice.find("</function>") {
+            body_slice = &body_slice[..fn_end];
+        }
+        let mut map = serde_json::Map::new();
+        let mut cursor = body_slice;
+        while let Some(p_pos) = cursor.find("<parameter=") {
+            let p_rest = &cursor[p_pos + "<parameter=".len()..];
+            let Some(p_name_end) = p_rest.find('>') else { break };
+            let key = p_rest[..p_name_end].trim().trim_matches('"').trim_matches('\'').to_string();
+            let val_start = &p_rest[p_name_end + 1..];
+            let (raw_val, next_cursor) = if let Some(p_end) = val_start.find("</parameter>") {
+                (&val_start[..p_end], &val_start[p_end + "</parameter>".len()..])
+            } else {
+                (val_start, "")
+            };
+            let v_str = raw_val
+                .strip_prefix('\n')
+                .unwrap_or(raw_val)
+                .strip_suffix('\n')
+                .unwrap_or(raw_val.strip_prefix('\n').unwrap_or(raw_val));
+            let v_trim = v_str.trim();
+            let jval = if v_trim == "true" {
+                Value::Bool(true)
+            } else if v_trim == "false" {
+                Value::Bool(false)
+            } else if v_trim == "null" {
+                Value::Null
+            } else if (v_trim.starts_with('{') && v_trim.ends_with('}'))
+                || (v_trim.starts_with('[') && v_trim.ends_with(']'))
+            {
+                serde_json::from_str::<Value>(v_trim).unwrap_or_else(|_| Value::String(v_str.to_string()))
+            } else if !v_trim.is_empty()
+                && v_trim.bytes().all(|b| b.is_ascii_digit() || b == b'-' || b == b'.' || b == b'e' || b == b'E' || b == b'+')
+                && !(v_trim.len() > 1 && v_trim.starts_with('0') && v_trim.as_bytes()[1].is_ascii_digit())
+            {
+                serde_json::from_str::<Value>(v_trim).unwrap_or_else(|_| Value::String(v_str.to_string()))
+            } else {
+                Value::String(v_str.to_string())
+            };
+            if !key.is_empty() {
+                map.insert(key, jval);
+            }
+            cursor = next_cursor;
+        }
+        let args = serde_json::to_string(&Value::Object(map)).unwrap_or_else(|_| "{}".to_string());
+        return Some(ParsedToolCall { id: cid, name, arguments: args });
+    }
+    parse_single_tool_call(trimmed, "", allowed_tools, cid)
+}
+
 pub struct InklingStreamParser {
     pub mode: StreamMode,
+    xml_mode: bool,
+    tok_think_open: Option<u32>,
+    tok_think_close: Option<u32>,
+    tok_tc_open: Option<u32>,
+    tok_tc_close: Option<u32>,
     thinking_ids: Vec<u32>,
     thinking_win: usize,
     thinking_prefix_len: usize,
@@ -793,6 +867,11 @@ impl InklingStreamParser {
     pub fn new(initial_thinking: bool, call_prefix: String, allowed_tools: Vec<String>) -> Self {
         Self {
             mode: if initial_thinking { StreamMode::Thinking } else { StreamMode::Text },
+            xml_mode: false,
+            tok_think_open: None,
+            tok_think_close: None,
+            tok_tc_open: None,
+            tok_tc_close: None,
             thinking_ids: Vec::new(),
             thinking_win: 0,
             thinking_prefix_len: 0,
@@ -810,6 +889,24 @@ impl InklingStreamParser {
         }
     }
 
+    pub fn new_for_arch(
+        arch: rad_core::ArchKind,
+        tok: &Tokenizer,
+        initial_thinking: bool,
+        call_prefix: String,
+        allowed_tools: Vec<String>,
+    ) -> Self {
+        let mut s = Self::new(initial_thinking, call_prefix, allowed_tools);
+        if arch != rad_core::ArchKind::Inkling2 {
+            s.xml_mode = true;
+            s.tok_think_open = tok.token_to_id("<think>");
+            s.tok_think_close = tok.token_to_id("</think>");
+            s.tok_tc_open = tok.token_to_id("<tool_call>");
+            s.tok_tc_close = tok.token_to_id("</tool_call>");
+        }
+        s
+    }
+
     fn flush_tool(&mut self, tok: &Tokenizer) -> Option<ParsedToolCall> {
         if self.tool_ids.is_empty() {
             return None;
@@ -822,7 +919,12 @@ impl InklingStreamParser {
         let inline_after_text = self.tool_inline_after_text;
         let raw_prefix_text = std::mem::take(&mut self.tool_inline_prefix);
         self.tool_inline_after_text = false;
-        if let Some(tc) = parse_single_tool_call(&payload, &hint, &self.allowed_tools, cid) {
+        let parsed = if self.xml_mode {
+            parse_qwen_xml_tool_call(&payload, &self.allowed_tools, cid)
+        } else {
+            parse_single_tool_call(&payload, &hint, &self.allowed_tools, cid)
+        };
+        if let Some(tc) = parsed {
             remember_raw_tool_call(
                 &tc.id,
                 RawToolCall {
@@ -839,6 +941,48 @@ impl InklingStreamParser {
 
     pub fn push_token(&mut self, t: u32, tok: &Tokenizer) -> Vec<StreamDelta> {
         let mut out = Vec::new();
+        if self.xml_mode {
+            if self.tok_think_open == Some(t) {
+                self.mode = StreamMode::Thinking;
+                return out;
+            }
+            if self.tok_think_close == Some(t) {
+                self.mode = StreamMode::Text;
+                return out;
+            }
+            if self.tok_tc_open == Some(t) {
+                self.tool_ids.clear();
+                self.mode = StreamMode::ToolText;
+                return out;
+            }
+            if self.tok_tc_close == Some(t) {
+                if matches!(self.mode, StreamMode::ToolText | StreamMode::ToolJson) {
+                    if let Some(tc) = self.flush_tool(tok) {
+                        out.push(StreamDelta::ToolCall(tc));
+                    }
+                }
+                self.mode = StreamMode::Text;
+                return out;
+            }
+            match self.mode {
+                StreamMode::Thinking => {
+                    self.thinking_ids.push(t);
+                    if let Some(s) = decode_incremental_delta(&self.thinking_ids, &mut self.thinking_win, &mut self.thinking_prefix_len, tok) {
+                        out.push(StreamDelta::Reasoning(s));
+                    }
+                }
+                StreamMode::Text | StreamMode::PendingHeader => {
+                    self.text_ids.push(t);
+                    if let Some(s) = decode_incremental_delta(&self.text_ids, &mut self.text_win, &mut self.text_prefix_len, tok) {
+                        out.push(StreamDelta::Text(s));
+                    }
+                }
+                StreamMode::ToolJson | StreamMode::ToolText => {
+                    self.tool_ids.push(t);
+                }
+            }
+            return out;
+        }
         match t {
             TOK_END_SAMPLING | TOK_ENDOFTEXT => {
                 if matches!(self.mode, StreamMode::ToolJson | StreamMode::ToolText) {
@@ -957,14 +1101,15 @@ impl InklingStreamParser {
     }
 }
 
-pub fn parse_inkling_tokens(
+pub fn parse_tokens_for_arch(
+    arch: rad_core::ArchKind,
     tokens: &[u32],
     tok: &Tokenizer,
     initial_thinking: bool,
     allowed_tools: &[String],
     call_prefix: &str,
 ) -> ParsedTurn {
-    let mut p = InklingStreamParser::new(initial_thinking, call_prefix.to_string(), allowed_tools.to_vec());
+    let mut p = InklingStreamParser::new_for_arch(arch, tok, initial_thinking, call_prefix.to_string(), allowed_tools.to_vec());
     for &t in tokens {
         let _ = p.push_token(t, tok);
     }
@@ -973,7 +1118,26 @@ pub fn parse_inkling_tokens(
     let reasoning = p.full_reasoning(tok);
     let mut tool_calls = p.emitted_calls;
     if tool_calls.is_empty() && !allowed_tools.is_empty() {
-        if let Some(vals) = parse_tool_calls(&content, allowed_tools) {
+        let mut cursor = content.as_str();
+        let mut stripped = String::new();
+        while let Some(s_pos) = cursor.find("<tool_call>") {
+            stripped.push_str(&cursor[..s_pos]);
+            let rest = &cursor[s_pos + "<tool_call>".len()..];
+            let (inner, after) = if let Some(e_pos) = rest.find("</tool_call>") {
+                (&rest[..e_pos], &rest[e_pos + "</tool_call>".len()..])
+            } else {
+                (rest, "")
+            };
+            let cid = format!("{call_prefix}_{}", tool_calls.len());
+            if let Some(tc) = parse_qwen_xml_tool_call(inner, allowed_tools, cid) {
+                tool_calls.push(tc);
+            }
+            cursor = after;
+        }
+        if !tool_calls.is_empty() {
+            stripped.push_str(cursor);
+            content = stripped.trim().to_string();
+        } else if let Some(vals) = parse_tool_calls(&content, allowed_tools) {
             for (idx, v) in vals.into_iter().enumerate() {
                 if let (Some(name), Some(args)) = (
                     v.get("function").and_then(|f| f.get("name")).and_then(|x| x.as_str()),
@@ -996,6 +1160,17 @@ pub fn parse_inkling_tokens(
         content,
         tool_calls,
     }
+}
+
+#[allow(dead_code)]
+pub fn parse_inkling_tokens(
+    tokens: &[u32],
+    tok: &Tokenizer,
+    initial_thinking: bool,
+    allowed_tools: &[String],
+    call_prefix: &str,
+) -> ParsedTurn {
+    parse_tokens_for_arch(rad_core::ArchKind::Inkling2, tokens, tok, initial_thinking, allowed_tools, call_prefix)
 }
 
 #[cfg(test)]

@@ -1280,7 +1280,7 @@ extern "C" int rad_gemm_q8_0_sudot4(hipStream_t s, const uint8_t* W, const void*
 
 extern "C" int rad_gemm_q4_0_sudot4(hipStream_t s, const uint8_t* W, const void* Xq, float* Y, int n, int k, int B) {
     if (B == 1) return rad_gemv_q4_b1(s, W, Xq, Y, n, k);
-    bool use8 = ((k & 31) == 0);
+    bool use8 = ((k & 31) == 0) && (n >= 2048 || k <= 1024);
     if (B == 16 && use8) {
         gemm_q4_0_sudot4_nt8_k<16><<<dim3((n + 63) / 64, 1), dim3(256), 0, s>>>(W, (const q8_1_blk*)Xq, Y, n, k);
         return 0;

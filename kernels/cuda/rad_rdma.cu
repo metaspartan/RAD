@@ -30,7 +30,8 @@ typedef struct {
     uint64_t remote_addr;
     uint8_t gid_index;
     uint64_t seq;
-    int pending_send;
+    uint64_t completed_seq;
+    uint64_t slot_seq[4];
 } RadRdmaCtx;
 
 static int find_roce_v2_gid(struct ibv_context* ctx, uint8_t port, union ibv_gid* out_gid) {
@@ -92,20 +93,20 @@ void* rad_rdma_init(const char* dev_name, size_t buf_bytes, RadRdmaInfo* local_i
     r->scq = ibv_create_cq(r->ctx, 64, NULL, NULL, 0);
     r->rcq = ibv_create_cq(r->ctx, 64, NULL, NULL, 0);
     r->buf_bytes = buf_bytes;
-    size_t recv_total = buf_bytes * 2 + 131072;
-    if (cudaHostAlloc((void**)&r->send_buf, buf_bytes, cudaHostAllocMapped) != cudaSuccess ||
-        cudaHostAlloc((void**)&r->recv_buf, recv_total, cudaHostAllocMapped) != cudaSuccess) {
+    size_t total_bytes = buf_bytes * 2 + 131072;
+    if (cudaHostAlloc((void**)&r->send_buf, total_bytes, cudaHostAllocMapped) != cudaSuccess ||
+        cudaHostAlloc((void**)&r->recv_buf, total_bytes, cudaHostAllocMapped) != cudaSuccess) {
         free(r);
         return NULL;
     }
     cudaHostGetDevicePointer(&r->send_dptr, r->send_buf, 0);
     cudaHostGetDevicePointer(&r->recv_dptr, r->recv_buf, 0);
-    memset(r->send_buf, 0, buf_bytes);
-    memset(r->recv_buf, 0, recv_total);
+    memset(r->send_buf, 0, total_bytes);
+    memset(r->recv_buf, 0, total_bytes);
 
     int access = IBV_ACCESS_LOCAL_WRITE | IBV_ACCESS_REMOTE_WRITE | IBV_ACCESS_REMOTE_READ;
-    r->send_mr = ibv_reg_mr(r->pd, r->send_buf, buf_bytes, access);
-    r->recv_mr = ibv_reg_mr(r->pd, r->recv_buf, recv_total, access);
+    r->send_mr = ibv_reg_mr(r->pd, r->send_buf, total_bytes, access);
+    r->recv_mr = ibv_reg_mr(r->pd, r->recv_buf, total_bytes, access);
 
     struct ibv_qp_init_attr qia;
     memset(&qia, 0, sizeof(qia));
@@ -196,9 +197,36 @@ static inline size_t rdma_slot_offset(const RadRdmaCtx* r, int slot) {
     return 0;
 }
 
+static int rdma_drain_nonblock(RadRdmaCtx* r) {
+    struct ibv_wc swc;
+    int n;
+    while ((n = ibv_poll_cq(r->scq, 1, &swc)) > 0) {
+        if (swc.status != IBV_WC_SUCCESS) return -3;
+        if (swc.wr_id > r->completed_seq) r->completed_seq = swc.wr_id;
+    }
+    return n < 0 ? -3 : 0;
+}
+
+static int rdma_drain_until(RadRdmaCtx* r, uint64_t target_seq) {
+    while (r->completed_seq < target_seq) {
+        struct ibv_wc swc;
+        int n = ibv_poll_cq(r->scq, 1, &swc);
+        if (n < 0) return -3;
+        if (n == 0) continue;
+        if (swc.status != IBV_WC_SUCCESS) return -3;
+        if (swc.wr_id > r->completed_seq) r->completed_seq = swc.wr_id;
+    }
+    return 0;
+}
+
 void* rad_rdma_send_dptr(void* handle) {
     RadRdmaCtx* r = (RadRdmaCtx*)handle;
     return r ? r->send_dptr : NULL;
+}
+
+void* rad_rdma_send_dptr_slot(void* handle, int slot) {
+    RadRdmaCtx* r = (RadRdmaCtx*)handle;
+    return r ? (void*)((uint8_t*)r->send_dptr + rdma_slot_offset(r, slot)) : NULL;
 }
 
 void* rad_rdma_recv_dptr(void* handle) {
@@ -213,28 +241,31 @@ void* rad_rdma_recv_dptr_slot(void* handle, int slot) {
 
 int rad_rdma_drain_send(void* handle) {
     RadRdmaCtx* r = (RadRdmaCtx*)handle;
-    if (!r || !r->pending_send) return 0;
-    struct ibv_wc wc;
-    while (ibv_poll_cq(r->scq, 1, &wc) == 0) {}
-    r->pending_send = 0;
-    if (wc.status != IBV_WC_SUCCESS) return -3;
-    return 0;
+    if (!r) return 0;
+    return rdma_drain_until(r, r->seq);
+}
+
+int rad_rdma_drain_slot(void* handle, int slot) {
+    RadRdmaCtx* r = (RadRdmaCtx*)handle;
+    if (!r || slot < 0 || slot >= 4) return 0;
+    return rdma_drain_until(r, r->slot_seq[slot]);
 }
 
 int rad_rdma_exchange_mapped_slot(void* handle, int n_bytes, int slot) {
     RadRdmaCtx* r = (RadRdmaCtx*)handle;
     size_t max_bytes = (slot >= 2) ? 65536 : r->buf_bytes;
-    if (!r || n_bytes < 0 || (size_t)n_bytes > max_bytes) return -1;
+    if (!r || slot < 0 || slot >= 4 || n_bytes < 0 || (size_t)n_bytes > max_bytes) return -1;
 
-    if (r->pending_send) {
-        struct ibv_wc swc;
-        while (ibv_poll_cq(r->scq, 1, &swc) == 0) {}
-        r->pending_send = 0;
-        if (swc.status != IBV_WC_SUCCESS) return -3;
+    int rc = rdma_drain_nonblock(r);
+    if (rc != 0) return rc;
+    if (r->slot_seq[slot] > r->completed_seq) {
+        rc = rdma_drain_until(r, r->slot_seq[slot]);
+        if (rc != 0) return rc;
     }
 
+    size_t off = rdma_slot_offset(r, slot);
     struct ibv_sge sge;
-    sge.addr = (uint64_t)(uintptr_t)r->send_buf;
+    sge.addr = (uint64_t)(uintptr_t)(r->send_buf + off);
     sge.length = (uint32_t)n_bytes;
     sge.lkey = r->send_mr->lkey;
 
@@ -248,10 +279,10 @@ int rad_rdma_exchange_mapped_slot(void* handle, int n_bytes, int slot) {
     wr.opcode = IBV_WR_RDMA_WRITE_WITH_IMM;
     wr.send_flags = IBV_SEND_SIGNALED | ((n_bytes <= 512) ? IBV_SEND_INLINE : 0);
     wr.imm_data = (uint32_t)seq;
-    wr.wr.rdma.remote_addr = r->remote_addr + rdma_slot_offset(r, slot);
+    wr.wr.rdma.remote_addr = r->remote_addr + off;
     wr.wr.rdma.rkey = r->remote_rkey;
     if (ibv_post_send(r->qp, &wr, &bad_wr) != 0) return -2;
-    r->pending_send = 1;
+    r->slot_seq[slot] = seq;
 
     struct ibv_wc wc;
     while (ibv_poll_cq(r->rcq, 1, &wc) == 0) {}
@@ -261,11 +292,15 @@ int rad_rdma_exchange_mapped_slot(void* handle, int n_bytes, int slot) {
     memset(&rwr, 0, sizeof(rwr));
     rwr.wr_id = wc.wr_id;
     ibv_post_recv(r->qp, &rwr, &bad_rwr);
-    if (r->pending_send) {
-        struct ibv_wc swc;
-        while (ibv_poll_cq(r->scq, 1, &swc) == 0) {}
-        r->pending_send = 0;
-        if (swc.status != IBV_WC_SUCCESS) return -3;
+
+    rc = rdma_drain_nonblock(r);
+    if (rc != 0) return rc;
+    if (slot == 0 || slot == 1) {
+        int other = slot ^ 1;
+        if (r->slot_seq[other] > r->completed_seq) {
+            rc = rdma_drain_until(r, r->slot_seq[other]);
+            if (rc != 0) return rc;
+        }
     }
     __sync_synchronize();
     return 0;
@@ -278,6 +313,11 @@ int rad_rdma_exchange_mapped(void* handle, int n_bytes) {
 void* rad_rdma_send_hptr(void* handle) {
     RadRdmaCtx* r = (RadRdmaCtx*)handle;
     return r ? (void*)r->send_buf : NULL;
+}
+
+void* rad_rdma_send_hptr_slot(void* handle, int slot) {
+    RadRdmaCtx* r = (RadRdmaCtx*)handle;
+    return r ? (void*)(r->send_buf + rdma_slot_offset(r, slot)) : NULL;
 }
 
 void* rad_rdma_recv_hptr(void* handle) {

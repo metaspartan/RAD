@@ -33,6 +33,7 @@ pub struct TensorInfo {
 
 pub struct GgufFile {
     mmaps: Vec<Mmap>,
+    shard_paths: Vec<std::path::PathBuf>,
     pub kv: HashMap<String, Value>,
     pub tensors: HashMap<String, TensorInfo>,
     pub version: u32,
@@ -164,11 +165,33 @@ impl GgufFile {
             let (m, _) = parse_single_shard(sp, idx, &mut kv, &mut tensors, false)?;
             mmaps.push(m);
         }
-        Ok(Self { mmaps, kv, tensors, version })
+        Ok(Self { mmaps, shard_paths: shards, kv, tensors, version })
     }
 
     pub fn shard_count(&self) -> usize {
         self.mmaps.len()
+    }
+
+    pub fn tensor_shard_path(&self, name: &str) -> Option<&Path> {
+        let t = self.tensors.get(name)?;
+        self.shard_paths.get(t.shard_idx).map(|p| p.as_path())
+    }
+
+    pub fn kv_u64_arr(&self, k: &str) -> Option<Vec<u64>> {
+        match self.kv.get(k)? {
+            Value::Arr(a) => Some(
+                a.iter()
+                    .filter_map(|v| match v {
+                        Value::U64(x) => Some(*x),
+                        Value::I64(x) => Some(*x as u64),
+                        Value::U32(x) => Some(*x as u64),
+                        Value::I32(x) => Some(*x as u64),
+                        _ => None,
+                    })
+                    .collect(),
+            ),
+            _ => None,
+        }
     }
 
     pub fn tensor_bytes(&self, name: &str) -> Option<&[u8]> {

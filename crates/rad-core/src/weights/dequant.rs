@@ -887,6 +887,52 @@ pub fn convert_ternary_to_q2_0(ggml_type: u32, src: &[u8]) -> Vec<u8> {
     out
 }
 
+pub fn dequant_mlx_affine_to_f32(
+    w_bytes: &[u8],
+    scales_f32: &[f32],
+    biases_f32: &[f32],
+    rows: usize,
+    cols: usize,
+    bits: usize,
+    group_size: usize,
+) -> Vec<f32> {
+    let mask = ((1u32 << bits) - 1) as u32;
+    let words_per_row = (cols * bits) / 32;
+    let groups_per_row = cols / group_size.max(1);
+    let mut out = vec![0.0f32; rows * cols];
+    for r in 0..rows {
+        let w_row = &w_bytes[r * words_per_row * 4..(r + 1) * words_per_row * 4];
+        let s_row = &scales_f32[r * groups_per_row..(r + 1) * groups_per_row];
+        let b_row = &biases_f32[r * groups_per_row..(r + 1) * groups_per_row];
+        let dst = &mut out[r * cols..(r + 1) * cols];
+        for c in 0..cols {
+            let bit_pos = c * bits;
+            let wi = bit_pos / 32;
+            let bo = bit_pos % 32;
+            let w0 = u32::from_le_bytes([
+                w_row[wi * 4],
+                w_row[wi * 4 + 1],
+                w_row[wi * 4 + 2],
+                w_row[wi * 4 + 3],
+            ]);
+            let q = if bo + bits <= 32 {
+                (w0 >> bo) & mask
+            } else {
+                let w1 = u32::from_le_bytes([
+                    w_row[(wi + 1) * 4],
+                    w_row[(wi + 1) * 4 + 1],
+                    w_row[(wi + 1) * 4 + 2],
+                    w_row[(wi + 1) * 4 + 3],
+                ]);
+                ((w0 >> bo) | (w1 << (32 - bo))) & mask
+            };
+            let g = c / group_size.max(1);
+            dst[c] = (q as f32) * s_row[g] + b_row[g];
+        }
+    }
+    out
+}
+
 pub fn dequant_mlx_affine_to_q(
     w_bytes: &[u8],
     scales_f32: &[f32],

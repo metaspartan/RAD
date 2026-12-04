@@ -65,6 +65,7 @@ pub struct GdnAttn {
     pub d_conv: usize,
     pub rot_in: bool,
     pub rot_o: bool,
+    pub v_grouped: bool,
 }
 
 pub fn load_hadamard(
@@ -131,25 +132,55 @@ pub fn load_gdn_gguf(
     has_hdmd: bool,
     hdmd_weights: &HashSet<String>,
 ) -> Result<GdnAttn> {
+    let n_k_heads = cfg.ssm_n_group.max(1);
+    let n_v_heads = cfg.ssm_dt_rank.max(1);
+    let head_dim = cfg.ssm_state_size.max(128);
+    let d_conv = cfg.ssm_d_conv.max(4);
+    let conv_dim = n_k_heads * head_dim * 2 + n_v_heads * head_dim;
+    let v_dim = n_v_heads * head_dim;
+    let qkv_gate_n = format!("{p}.attn_qkv_gate.weight");
     let qkv_n = format!("{p}.attn_qkv.weight");
     let gate_n = format!("{p}.attn_gate.weight");
     let out_n = format!("{p}.ssm_out.weight");
+    let (wqkv, wgate, rot_in) = if src.has_tensor(&qkv_gate_n) {
+        let wqkv = src.load_linear_gpu_sliced(&qkv_gate_n, None, lin_fmt, Some(&[0..conv_dim]), None, false)?;
+        let wgate = src.load_linear_gpu_sliced(&qkv_gate_n, None, lin_fmt, Some(&[conv_dim..conv_dim + v_dim]), None, false)?;
+        (wqkv, wgate, has_hdmd && hdmd_weights.contains(&qkv_gate_n))
+    } else {
+        (
+            src.load_linear_gpu(&qkv_n, None, lin_fmt)?,
+            src.load_linear_gpu(&gate_n, None, lin_fmt)?,
+            has_hdmd && hdmd_weights.contains(&qkv_n),
+        )
+    };
+    let ba_n = format!("{p}.ssm_beta_alpha.weight");
+    let (walpha, wbeta) = if src.has_tensor(&ba_n) {
+        let wbeta = src.load_linear_gpu_sliced(&ba_n, None, LinearFormat::F32, Some(&[0..n_v_heads]), None, false)?;
+        let walpha = src.load_linear_gpu_sliced(&ba_n, None, LinearFormat::F32, Some(&[n_v_heads..2 * n_v_heads]), None, false)?;
+        (walpha, wbeta)
+    } else {
+        (
+            src.load_linear_gpu(&format!("{p}.ssm_alpha.weight"), None, LinearFormat::F32)?,
+            src.load_linear_gpu(&format!("{p}.ssm_beta.weight"), None, LinearFormat::F32)?,
+        )
+    };
     Ok(GdnAttn {
-        wqkv: src.load_linear_gpu(&qkv_n, None, lin_fmt)?,
-        wgate: src.load_linear_gpu(&gate_n, None, lin_fmt)?,
-        walpha: src.load_linear_gpu(&format!("{p}.ssm_alpha.weight"), None, LinearFormat::F32)?,
-        wbeta: src.load_linear_gpu(&format!("{p}.ssm_beta.weight"), None, LinearFormat::F32)?,
+        wqkv,
+        wgate,
+        walpha,
+        wbeta,
         conv_w: src.load_f32_dev(&format!("{p}.ssm_conv1d.weight"))?,
         ssm_a: src.load_f32_dev(&format!("{p}.ssm_a"))?,
         ssm_dt: src.load_f32_dev(&format!("{p}.ssm_dt.bias"))?,
         ssm_norm: src.load_f32_dev(&format!("{p}.ssm_norm.weight"))?,
         wo: src.load_linear_gpu(&out_n, None, lin_fmt)?,
-        n_k_heads: cfg.ssm_n_group.max(1),
-        n_v_heads: cfg.ssm_dt_rank.max(1),
-        head_dim: cfg.ssm_state_size.max(128),
-        d_conv: cfg.ssm_d_conv.max(4),
-        rot_in: has_hdmd && hdmd_weights.contains(&qkv_n),
+        n_k_heads,
+        n_v_heads,
+        head_dim,
+        d_conv,
+        rot_in,
         rot_o: has_hdmd && hdmd_weights.contains(&out_n),
+        v_grouped: false,
     })
 }
 
@@ -179,5 +210,6 @@ pub fn load_gdn_hf(
         d_conv: cfg.ssm_d_conv.max(4),
         rot_in: false,
         rot_o: false,
+        v_grouped: true,
     })
 }

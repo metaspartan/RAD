@@ -1,0 +1,196 @@
+use anyhow::Result;
+use rad_hip::DevBuf;
+use crate::arch::standard::{StandardLlm, StdAttn};
+use crate::qwen_mtp::{MtpPrefixSnap, QwenMtpDrafter};
+use crate::weights::{dev_alloc, dev_copy_to_host};
+
+pub struct StdPrefixSnap {
+    pub tokens: Vec<i32>,
+    pub kv_k: Vec<Vec<u8>>,
+    pub kv_v: Vec<Vec<u8>>,
+    pub conv_states: Vec<Option<Vec<u8>>>,
+    pub gdn_ssm_states: Vec<Option<Vec<u8>>>,
+    pub ple_prev_tokens: Vec<i32>,
+    pub ple_conv_states: Vec<Vec<u8>>,
+    pub last_hid_host: Vec<u8>,
+}
+
+impl StandardLlm {
+    pub fn save_prefix_snapshot(&self, tokens: &[i32], d_last_hid: *const f32) -> Result<StdPrefixSnap> {
+        let n = tokens.len();
+        let (kb, vb) = Self::kv_layer_bytes(n, self.cfg.n_head_kv, self.cfg.head_dim, self.kv_tq_bits);
+        unsafe {
+            rad_hip::hipStreamSynchronize(self.stream);
+        }
+        let mut kv_k = Vec::with_capacity(self.kv.len());
+        let mut kv_v = Vec::with_capacity(self.kv.len());
+        for (i, layer_kv) in self.kv.iter().enumerate() {
+            let is_rec = self.layers.get(i).map(|l| matches!(l.attn, StdAttn::ShortConv(_) | StdAttn::Gdn(_))).unwrap_or(false);
+            if is_rec || kb == 0 {
+                kv_k.push(Vec::new());
+                kv_v.push(Vec::new());
+            } else {
+                let mut k_buf = vec![0u8; kb];
+                let mut v_buf = vec![0u8; vb];
+                unsafe {
+                    rad_hip::hipMemcpy(k_buf.as_mut_ptr() as *mut core::ffi::c_void, layer_kv.k.ptr, kb, rad_hip::HIP_MEMCPY_DEVICE_TO_HOST);
+                    rad_hip::hipMemcpy(v_buf.as_mut_ptr() as *mut core::ffi::c_void, layer_kv.v.ptr, vb, rad_hip::HIP_MEMCPY_DEVICE_TO_HOST);
+                }
+                kv_k.push(k_buf);
+                kv_v.push(v_buf);
+            }
+        }
+        let mut conv_states = Vec::with_capacity(self.conv_states.len());
+        for c in &self.conv_states {
+            if let Some(buf) = c {
+                let mut h = vec![0u8; buf.len];
+                dev_copy_to_host(buf, &mut h)?;
+                conv_states.push(Some(h));
+            } else {
+                conv_states.push(None);
+            }
+        }
+        let mut gdn_ssm_states = Vec::with_capacity(self.gdn_ssm_states.len());
+        for g in &self.gdn_ssm_states {
+            if let Some(buf) = g {
+                let mut h = vec![0u8; buf.len];
+                dev_copy_to_host(buf, &mut h)?;
+                gdn_ssm_states.push(Some(h));
+            } else {
+                gdn_ssm_states.push(None);
+            }
+        }
+        let (ple_prev_tokens, ple_conv_states) = if let Some(ref ple) = self.ple {
+            ple.save_host_state()?
+        } else {
+            (Vec::new(), Vec::new())
+        };
+        let hid_dim = self.hc.as_ref().map(|h| h.hc_dim).unwrap_or(self.cfg.n_embd);
+        let hid_bytes = hid_dim * 4;
+        let mut last_hid_host = vec![0u8; hid_bytes];
+        if !d_last_hid.is_null() {
+            unsafe {
+                rad_hip::hipMemcpy(
+                    last_hid_host.as_mut_ptr() as *mut core::ffi::c_void,
+                    d_last_hid as *const core::ffi::c_void,
+                    hid_bytes,
+                    rad_hip::HIP_MEMCPY_DEVICE_TO_HOST,
+                );
+            }
+        }
+        Ok(StdPrefixSnap {
+            tokens: tokens.to_vec(),
+            kv_k,
+            kv_v,
+            conv_states,
+            gdn_ssm_states,
+            ple_prev_tokens,
+            ple_conv_states,
+            last_hid_host,
+        })
+    }
+
+    pub fn restore_prefix_snapshot(&mut self, snap: &StdPrefixSnap) -> Result<()> {
+        let s = self.stream;
+        for (layer_kv, (k_src, v_src)) in self.kv.iter().zip(snap.kv_k.iter().zip(snap.kv_v.iter())) {
+            if !k_src.is_empty() {
+                unsafe {
+                    rad_hip::hipMemcpyAsync(layer_kv.k.ptr, k_src.as_ptr() as *const core::ffi::c_void, k_src.len(), rad_hip::HIP_MEMCPY_HOST_TO_DEVICE, s);
+                    rad_hip::hipMemcpyAsync(layer_kv.v.ptr, v_src.as_ptr() as *const core::ffi::c_void, v_src.len(), rad_hip::HIP_MEMCPY_HOST_TO_DEVICE, s);
+                }
+            }
+        }
+        for (dst, src) in self.conv_states.iter().zip(snap.conv_states.iter()) {
+            if let (Some(d), Some(h)) = (dst, src) {
+                unsafe {
+                    rad_hip::hipMemcpyAsync(d.ptr, h.as_ptr() as *const core::ffi::c_void, h.len(), rad_hip::HIP_MEMCPY_HOST_TO_DEVICE, s);
+                }
+            }
+        }
+        for (dst, src) in self.gdn_ssm_states.iter().zip(snap.gdn_ssm_states.iter()) {
+            if let (Some(d), Some(h)) = (dst, src) {
+                unsafe {
+                    rad_hip::hipMemcpyAsync(d.ptr, h.as_ptr() as *const core::ffi::c_void, h.len(), rad_hip::HIP_MEMCPY_HOST_TO_DEVICE, s);
+                }
+            }
+        }
+        if let Some(ref mut ple) = self.ple {
+            ple.restore_host_state(&snap.ple_prev_tokens, &snap.ple_conv_states)?;
+        }
+        self.pos = snap.tokens.len();
+        Ok(())
+    }
+
+    pub fn prefill_from_pos_with_mtp(
+        &mut self,
+        mut mtp: Option<&mut QwenMtpDrafter>,
+        tokens: &[i32],
+        start_pos: usize,
+        prev_hid_host: Option<&[u8]>,
+        checkpoint_pos: Option<usize>,
+    ) -> Result<(i32, DevBuf, Option<(StdPrefixSnap, Option<MtpPrefixSnap>)>)> {
+        let total = tokens.len();
+        if total == 0 || start_pos >= total {
+            anyhow::bail!("invalid prefill range start_pos={start_pos} total={total}");
+        }
+        if start_pos == 0 {
+            self.reset();
+            if let Some(md) = mtp.as_deref_mut() {
+                md.reset();
+            }
+        }
+        let hid_dim = self.hc.as_ref().map(|h| h.hc_dim).unwrap_or(self.cfg.n_embd);
+        let hid_bytes = hid_dim * 4;
+        let d_prev_hid = dev_alloc(hid_bytes)?;
+        let s = self.stream;
+        if start_pos > 0 {
+            if let Some(ph) = prev_hid_host {
+                if ph.len() == hid_bytes {
+                    unsafe {
+                        rad_hip::hipMemcpyAsync(d_prev_hid.ptr, ph.as_ptr() as *const core::ffi::c_void, hid_bytes, rad_hip::HIP_MEMCPY_HOST_TO_DEVICE, s);
+                    }
+                }
+            }
+        }
+        let mut saved_cp: Option<(StdPrefixSnap, Option<MtpPrefixSnap>)> = None;
+        let mut off = start_pos;
+        let mut last_chunk_len = 1usize;
+        while off < total {
+            let mut chunk = (total - off).min(self.max_batch);
+            if let Some(cp) = checkpoint_pos {
+                if off < cp && off + chunk > cp {
+                    chunk = cp - off;
+                }
+            }
+            let pos_ids: Vec<i32> = (off..off + chunk).map(|i| i as i32).collect();
+            self.forward_chunk_ext(Some(&tokens[off..off + chunk]), None, &pos_ids, off, None, None, None)?;
+            let src_ptr = self.hc.as_ref().map(|h| h.streams.ptr).unwrap_or(self.cur.ptr) as *const f32;
+            if let Some(md) = mtp.as_deref_mut() {
+                if off > 0 {
+                    md.prefill_chunk_from_target(self, &tokens[off..off + 1], d_prev_hid.ptr as *const f32, off - 1, false)?;
+                }
+                if chunk > 1 {
+                    md.prefill_chunk_from_target(self, &tokens[off + 1..off + chunk], src_ptr, off, false)?;
+                }
+            }
+            unsafe {
+                let last_h = src_ptr.add((chunk - 1) * hid_dim) as *const core::ffi::c_void;
+                rad_hip::hipMemcpyAsync(d_prev_hid.ptr, last_h, hid_bytes, rad_hip::HIP_MEMCPY_DEVICE_TO_DEVICE, s);
+            }
+            off += chunk;
+            self.pos = off;
+            last_chunk_len = chunk;
+            if checkpoint_pos == Some(off) && off < total {
+                let t_snap = self.save_prefix_snapshot(&tokens[..off], d_prev_hid.ptr as *const f32)?;
+                let m_snap = if let Some(md) = mtp.as_deref() {
+                    Some(md.save_prefix_snapshot(off.saturating_sub(1))?)
+                } else {
+                    None
+                };
+                saved_cp = Some((t_snap, m_snap));
+            }
+        }
+        let first_tok = self.compute_last_logits_and_argmax(last_chunk_len - 1)?;
+        Ok((first_tok, d_prev_hid, saved_cp))
+    }
+}

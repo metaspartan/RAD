@@ -1454,8 +1454,9 @@ kernel void mtl_rad_llm_gdn_recur_fast(
     int hv = int(tgid.y);
     int row0 = (int(tgid.x) * 4 + int(sg)) * 8;
     if (hv >= p.n_v_heads || row0 >= 128) return;
-    int hk = hv % p.n_k_heads;
-    int q_dim = p.n_k_heads * 128;
+    int nk = (p.n_k_heads < 0) ? -p.n_k_heads : p.n_k_heads;
+    int hk = (p.n_k_heads < 0) ? (hv / (p.n_v_heads / nk)) : (hv % nk);
+    int q_dim = nk * 128;
     int v_dim = p.n_v_heads * 128;
     int conv_dim = q_dim * 2 + v_dim;
     ulong h_off = ulong(hv) * 16384ul;

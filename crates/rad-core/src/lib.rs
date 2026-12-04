@@ -16,14 +16,14 @@ pub mod ubtree;
 pub mod vision;
 pub mod weights;
 
-pub use arch::{ArchKind, LlmConfig, StandardLlm, StandardShardSpec};
+pub use arch::{ArchKind, LlmConfig, StandardLlm, StandardShardSpec, StdPrefixSnap};
 pub use comm::{GpuDeviceInfo, GpuTopology, MultiGpuComm};
 pub use dflash2::DFlash2Drafter;
 pub use dspark::DsparkDrafter;
 pub use lora::{LoraGpuAdapter, LoraMetadata, LoraWeights};
 pub use model::{InklingConfig, InklingEngine};
 pub use paged_kv::{PagedKvManager, PagedKvStats};
-pub use qwen_mtp::{QwenMtpDrafter, SuffixIndex};
+pub use qwen_mtp::{MtpPrefixSnap, QwenMtpDrafter, SuffixIndex};
 pub use tokenizers::Tokenizer;
 pub use tp::{TpConfig, TpShardPlan};
 pub use ubtree::{UBTreeDrafter, UBTreeProposal};

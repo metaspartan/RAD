@@ -684,8 +684,8 @@ static size_t g_gemv_split_part_cap = 0;
 
 int rad_mtl_nax_gemv_q4_tp_b1(hipStream_t s, const uint8_t* w, const void* xq, float* y, int n, int k) {
     int nblk = k >> 5;
-    if ((n & 3) == 0 && n <= 1024 && nblk >= 192) {
-        int n_splits = 4;
+    if ((n & 3) == 0 && n >= 256 && n <= 1024 && nblk >= 192) {
+        int n_splits = (n <= 320) ? 5 : 4;
         size_t need = (size_t)n_splits * (size_t)n * 4u;
         void* part = grow_vae_buf(g_gemv_split_part, g_gemv_split_part_cap, need);
         RadNaxGemvSplitParamsExt sp{n, k, n_splits};
@@ -1652,13 +1652,15 @@ static void* g_gdn_wy_buf = nullptr;
 static size_t g_gdn_wy_cap = 0;
 
 int rad_llm_gdn_recur_norm_gate(hipStream_t s, const float* qkv_conv, const float* z, const float* alpha, const float* beta, const float* ssm_a, const float* ssm_dt, const float* ssm_norm, float* ssm_state, float* out, int n_k_heads, int n_v_heads, int head_dim, int b, float eps) {
+    int nk = (n_k_heads < 0) ? -n_k_heads : n_k_heads;
+    RadLlmGdnRecurParamsExt pr_qk{nk, n_v_heads, head_dim, b, fabsf(eps)};
     RadLlmGdnRecurParamsExt pr{n_k_heads, n_v_heads, head_dim, b, fabsf(eps)};
-    RadLlmGdnRecurParamsExt p{n_k_heads, n_v_heads, head_dim, b, eps};
+    RadLlmGdnRecurParamsExt p{nk, n_v_heads, head_dim, b, eps};
     if (b >= 16 && head_dim == 128) {
         size_t need = (size_t)b * (size_t)n_v_heads * 8u;
         void* dec_bv = grow_vae_buf(g_gdn_wy_buf, g_gdn_wy_cap, need);
         const void* bqk[1] = {qkv_conv};
-        rad_mtl_dispatch(s, "mtl_rad_llm_gdn_prep_qk", (uint32_t)b, (uint32_t)n_k_heads, 1, 32, 1, 1, bqk, 1, &pr, sizeof(pr));
+        rad_mtl_dispatch(s, "mtl_rad_llm_gdn_prep_qk", (uint32_t)b, (uint32_t)nk, 1, 32, 1, 1, bqk, 1, &pr_qk, sizeof(pr_qk));
         const void* bab[5] = {alpha, beta, ssm_a, ssm_dt, dec_bv};
         uint32_t tot_ab = (uint32_t)((size_t)b * (size_t)n_v_heads);
         rad_mtl_dispatch(s, "mtl_rad_llm_gdn_prep_ab", (tot_ab + 255u) / 256u, 1, 1, 256, 1, 1, bab, 5, &pr, sizeof(pr));

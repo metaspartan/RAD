@@ -174,6 +174,116 @@ extern "C" __global__ void rad_llm_hc_mean_collapse_k(
     dst[(size_t)t * n_embd + j] = acc / (float)hc_mult;
 }
 
+extern "C" __global__ void rad_llm_hc_group_rmsnorm_q8_k(
+    const float* __restrict__ streams,
+    const float* __restrict__ w_norm,
+    float* __restrict__ norm_buf,
+    q8_1_blk_qm* __restrict__ q8_out,
+    int n_embd, int hc_mult, int b_cnt, float eps, int write_q8)
+{
+    int m = blockIdx.x;
+    int t = blockIdx.y;
+    if (m >= hc_mult || t >= b_cnt) return;
+    int tid = threadIdx.x;
+    int lane = tid & 31;
+    size_t off = ((size_t)t * (size_t)hc_mult + (size_t)m) * (size_t)n_embd;
+    const float* x = streams + off;
+    const float* w = w_norm + (size_t)m * (size_t)n_embd;
+    float* y = norm_buf + off;
+    __shared__ float sm[8];
+    float ss = 0.0f;
+    for (int i = tid; i < n_embd; i += 256) {
+        float v = x[i];
+        ss = fmaf(v, v, ss);
+    }
+    float inv = rsqrtf(qm_block_sum256(ss, sm) / (float)n_embd + eps);
+    q8_1_blk_qm* qb = write_q8 ? (q8_out + ((size_t)t * (size_t)hc_mult + (size_t)m) * (size_t)(n_embd >> 5)) : nullptr;
+    for (int i = tid; i < n_embd; i += 256) {
+        float v = x[i] * inv * w[i];
+        y[i] = v;
+        if (qb != nullptr) {
+            qm_store_q8_1_warp(qb + (i >> 5), v, lane);
+        }
+    }
+}
+
+extern "C" __global__ void rad_llm_hc_scale_silu_inject_q8_k(
+    const float* __restrict__ low_in,
+    float* __restrict__ low_out,
+    float* __restrict__ inject_g,
+    q8_1_blk_qm* __restrict__ q8_out,
+    int low_stride, int low_rank, int hc_mult, int b_cnt, int write_q8)
+{
+    int t = blockIdx.x;
+    if (t >= b_cnt) return;
+    int tid = threadIdx.x;
+    int lane = tid & 31;
+    float inv_hc = 1.0f / (float)hc_mult;
+    const float* inp = low_in + (size_t)t * (size_t)low_stride;
+    float* outp = low_out + (size_t)t * (size_t)low_rank;
+    q8_1_blk_qm* qb = write_q8 ? (q8_out + (size_t)t * (size_t)(low_rank >> 5)) : nullptr;
+    for (int i = tid; i < low_rank; i += 256) {
+        float v = inp[i] * inv_hc;
+        v = v / (1.0f + expf(-v));
+        outp[i] = v;
+        if (qb != nullptr) {
+            qm_store_q8_1_warp(qb + (i >> 5), v, lane);
+        }
+    }
+    if (inject_g != nullptr && tid < hc_mult) {
+        float d = inp[low_rank + tid] * inv_hc;
+        inject_g[(size_t)t * (size_t)hc_mult + tid] = 2.0f / (1.0f + expf(-d));
+    }
+}
+
+extern "C" __global__ void rad_llm_hc_mean_collapse_q8_k(
+    const float* __restrict__ src,
+    const float* __restrict__ gate,
+    float* __restrict__ dst,
+    q8_1_blk_qm* __restrict__ q8_out,
+    int n_embd, int hc_mult, int b_cnt, int write_q8)
+{
+    int t = blockIdx.y;
+    int j = blockIdx.x * 256 + threadIdx.x;
+    if (t >= b_cnt || j >= n_embd) return;
+    int lane = threadIdx.x & 31;
+    size_t base = (size_t)t * (size_t)(hc_mult * n_embd);
+    float acc = 0.0f;
+    if (gate != nullptr) {
+        for (int m = 0; m < hc_mult; ++m) {
+            size_t idx = base + (size_t)m * n_embd + j;
+            float g = 1.0f / (1.0f + expf(-gate[idx]));
+            acc = fmaf(src[idx], g, acc);
+        }
+    } else {
+        for (int m = 0; m < hc_mult; ++m) {
+            acc += src[base + (size_t)m * n_embd + j];
+        }
+    }
+    float val = acc / (float)hc_mult;
+    dst[(size_t)t * n_embd + j] = val;
+    if (write_q8 && q8_out != nullptr) {
+        qm_store_q8_1_warp(q8_out + (size_t)t * (size_t)(n_embd >> 5) + (j >> 5), val, lane);
+    }
+}
+
+extern "C" __global__ void rad_llm_hc_inject_scalars_k(
+    float* __restrict__ streams,
+    const float* __restrict__ delta,
+    const float* __restrict__ inject_g,
+    int n_embd, int hc_mult, int b_cnt)
+{
+    int t = blockIdx.y;
+    int j = blockIdx.x * 256 + threadIdx.x;
+    if (t >= b_cnt || j >= n_embd) return;
+    float dv = delta[(size_t)t * (size_t)n_embd + j];
+    float* st = streams + (size_t)t * (size_t)(hc_mult * n_embd);
+    const float* gs = inject_g + (size_t)t * (size_t)hc_mult;
+    for (int m = 0; m < hc_mult; ++m) {
+        st[(size_t)m * (size_t)n_embd + j] = fmaf(gs[m], dv, st[(size_t)m * (size_t)n_embd + j]);
+    }
+}
+
 extern "C" __global__ void rad_llm_hc_inject_k(
     float* __restrict__ streams,
     const float* __restrict__ norm_buf,
@@ -995,6 +1105,129 @@ __global__ void rad_llm_sample_topk_topp_k(
     }
 }
 
+extern "C" __global__ void rad_llm_ple_gate_val_k(
+    const float* __restrict__ key_normed,
+    const float* __restrict__ q_normed,
+    const float* __restrict__ val,
+    float* __restrict__ gv_out,
+    int n_embd, int hc_mult, int b_cnt)
+{
+    int m = blockIdx.x;
+    int t = blockIdx.y;
+    if (m >= hc_mult || t >= b_cnt) return;
+    int tid = threadIdx.x;
+    size_t off = ((size_t)t * (size_t)hc_mult + (size_t)m) * (size_t)n_embd;
+    const float* kp = key_normed + off;
+    const float* qp = q_normed + off;
+    const float* vp = val + (size_t)t * (size_t)n_embd;
+    float* gp = gv_out + off;
+    __shared__ float sm[8];
+    float acc = 0.0f;
+    for (int i = tid; i < n_embd; i += 256) acc = fmaf(kp[i], qp[i], acc);
+    float dot = qm_block_sum256(acc, sm) * rsqrtf((float)n_embd);
+    float mag = sqrtf(fmaxf(fabsf(dot), 1e-6f));
+    float sgn = (dot > 0.0f) ? 1.0f : ((dot < 0.0f) ? -1.0f : 0.0f);
+    float g = 1.0f / (1.0f + expf(-(sgn * mag)));
+    for (int i = tid; i < n_embd; i += 256) gp[i] = g * vp[i];
+}
+
+extern "C" __global__ void rad_llm_ple_conv_add_k(
+    const float* __restrict__ gv,
+    const float* __restrict__ gv_normed,
+    const float* __restrict__ conv_w,
+    float* __restrict__ conv_state,
+    float* __restrict__ streams,
+    int hc_dim, int kern, int dil, int b_cnt)
+{
+    int c = blockIdx.x * blockDim.x + threadIdx.x;
+    if (c >= hc_dim) return;
+    int hist = (kern - 1) * dil;
+    float w[8];
+    const float* cw = conv_w + (size_t)c * (size_t)kern;
+    for (int k = 0; k < kern; ++k) w[k] = cw[k];
+    for (int t = 0; t < b_cnt; ++t) {
+        float acc = 0.0f;
+        for (int k = 0; k < kern; ++k) {
+            int lag = (kern - 1 - k) * dil;
+            int st = t - lag;
+            float v = (st >= 0) ? gv_normed[(size_t)st * hc_dim + c]
+                                : conv_state[(size_t)(hist + st) * hc_dim + c];
+            acc = fmaf(v, w[k], acc);
+        }
+        float co = acc / (1.0f + expf(-acc));
+        size_t idx = (size_t)t * hc_dim + c;
+        streams[idx] += gv[idx] + co;
+    }
+    float ns[16];
+    for (int h = 0; h < hist; ++h) {
+        int pos = b_cnt + h - hist;
+        ns[h] = (pos >= 0) ? gv_normed[(size_t)pos * hc_dim + c]
+                           : conv_state[(size_t)(hist + pos) * hc_dim + c];
+    }
+    for (int h = 0; h < hist; ++h) {
+        conv_state[(size_t)h * hc_dim + c] = ns[h];
+    }
+}
+
+extern "C" __global__ void rad_llm_ple_conv_add_tree_k(
+    const float* __restrict__ gv,
+    const float* __restrict__ gv_normed,
+    const float* __restrict__ conv_w,
+    const float* __restrict__ conv_state,
+    const int* __restrict__ d_parent,
+    float* __restrict__ streams,
+    int hc_dim, int kern, int dil, int b_cnt)
+{
+    int c = blockIdx.x * blockDim.x + threadIdx.x;
+    int t = blockIdx.y;
+    if (c >= hc_dim || t >= b_cnt) return;
+    int hist = (kern - 1) * dil;
+    int taps[8];
+    int cur = t;
+    taps[kern - 1] = cur;
+    for (int step = 1; step <= hist; ++step) {
+        cur = (cur >= 0) ? d_parent[cur] : (cur - 1);
+        if ((step % dil) == 0) {
+            taps[kern - 1 - (step / dil)] = cur;
+        }
+    }
+    const float* cw = conv_w + (size_t)c * (size_t)kern;
+    float acc = 0.0f;
+    for (int k = 0; k < kern; ++k) {
+        int nid = taps[k];
+        float v;
+        if (nid >= 0) {
+            v = gv_normed[(size_t)nid * hc_dim + c];
+        } else {
+            int hs = hist + nid;
+            v = (hs >= 0 && hs < hist) ? conv_state[(size_t)hs * hc_dim + c] : 0.0f;
+        }
+        acc = fmaf(v, cw[k], acc);
+    }
+    float co = acc / (1.0f + expf(-acc));
+    size_t idx = (size_t)t * hc_dim + c;
+    streams[idx] += gv[idx] + co;
+}
+
+extern "C" __global__ void rad_llm_ple_conv_commit_k(
+    const float* __restrict__ gv_normed,
+    const int* __restrict__ d_path,
+    float* __restrict__ conv_state,
+    int hc_dim, int hist, int n_acc)
+{
+    int c = blockIdx.x * blockDim.x + threadIdx.x;
+    if (c >= hc_dim) return;
+    float ns[16];
+    for (int h = 0; h < hist; ++h) {
+        int pos = n_acc + h - hist;
+        ns[h] = (pos >= 0) ? gv_normed[(size_t)d_path[pos] * hc_dim + c]
+                           : conv_state[(size_t)(hist + pos) * hc_dim + c];
+    }
+    for (int h = 0; h < hist; ++h) {
+        conv_state[(size_t)h * hc_dim + c] = ns[h];
+    }
+}
+
 extern "C" {
 
 int rad_llm_hc_init(void* s_v, const float* x_in, float* streams, int n_embd, int hc_mult, int b) {
@@ -1017,6 +1250,33 @@ int rad_llm_hc_scale_silu(void* s_v, float* x, float scale, int n) {
 int rad_llm_hc_mean_collapse(void* s_v, const float* src, const float* gate, float* dst, int n_embd, int hc_mult, int b) {
     rad_llm_hc_mean_collapse_k<<<dim3((n_embd + 255) / 256, b), dim3(256), 0, (cudaStream_t)s_v>>>(
         src, gate, dst, n_embd, hc_mult, b);
+    return 0;
+}
+
+int rad_llm_hc_group_rmsnorm_q8(void* s_v, const float* streams, const float* w_norm, float* norm_buf, void* q8_out, int n_embd, int hc_mult, int b, float eps, int write_q8) {
+    int do_q8 = (write_q8 != 0 && q8_out != nullptr && (n_embd & 31) == 0) ? 1 : 0;
+    rad_llm_hc_group_rmsnorm_q8_k<<<dim3(hc_mult, b), dim3(256), 0, (cudaStream_t)s_v>>>(
+        streams, w_norm, norm_buf, reinterpret_cast<q8_1_blk_qm*>(q8_out), n_embd, hc_mult, b, eps, do_q8);
+    return 0;
+}
+
+int rad_llm_hc_scale_silu_inject_q8(void* s_v, const float* low_in, float* low_out, float* inject_g, void* q8_out, int low_stride, int low_rank, int hc_mult, int b, int write_q8) {
+    int do_q8 = (write_q8 != 0 && q8_out != nullptr && (low_rank & 31) == 0) ? 1 : 0;
+    rad_llm_hc_scale_silu_inject_q8_k<<<dim3(b), dim3(256), 0, (cudaStream_t)s_v>>>(
+        low_in, low_out, inject_g, reinterpret_cast<q8_1_blk_qm*>(q8_out), low_stride, low_rank, hc_mult, b, do_q8);
+    return 0;
+}
+
+int rad_llm_hc_mean_collapse_q8(void* s_v, const float* src, const float* gate, float* dst, void* q8_out, int n_embd, int hc_mult, int b, int write_q8) {
+    int do_q8 = (write_q8 != 0 && q8_out != nullptr && (n_embd & 31) == 0) ? 1 : 0;
+    rad_llm_hc_mean_collapse_q8_k<<<dim3((n_embd + 255) / 256, b), dim3(256), 0, (cudaStream_t)s_v>>>(
+        src, gate, dst, reinterpret_cast<q8_1_blk_qm*>(q8_out), n_embd, hc_mult, b, do_q8);
+    return 0;
+}
+
+int rad_llm_hc_inject_scalars(void* s_v, float* streams, const float* delta, const float* inject_g, int n_embd, int hc_mult, int b) {
+    rad_llm_hc_inject_scalars_k<<<dim3((n_embd + 255) / 256, b), dim3(256), 0, (cudaStream_t)s_v>>>(
+        streams, delta, inject_g, n_embd, hc_mult, b);
     return 0;
 }
 
@@ -1097,6 +1357,206 @@ int rad_llm_moe_dn_grouped_q4_0(void* s_v, const uint8_t* w_down_exps, const voi
     rad_llm_moe_dn_grouped_q4_0_k<<<dim3((n_embd + rows_per_blk - 1) / rows_per_blk, gy), dim3(256), 0, (cudaStream_t)s_v>>>(
         w_down_exps, reinterpret_cast<const q8_1_blk_qm*>(act_q8), d_wtop,
         d_act_exps, d_exp_offsets, d_exp_pairs, d_n_act, out_f32, n_embd, n_ff, topk);
+    return 0;
+}
+
+int rad_llm_ple_gate_val(void* s_v, const float* key_normed, const float* q_normed, const float* val, float* gv_out, int n_embd, int hc_mult, int b) {
+    rad_llm_ple_gate_val_k<<<dim3(hc_mult, b), dim3(256), 0, (cudaStream_t)s_v>>>(
+        key_normed, q_normed, val, gv_out, n_embd, hc_mult, b);
+    return 0;
+}
+
+int rad_llm_ple_conv_add(void* s_v, const float* gv, const float* gv_normed, const float* conv_w, float* conv_state, float* streams, int hc_dim, int kern, int dil, int b) {
+    rad_llm_ple_conv_add_k<<<dim3((hc_dim + 255) / 256), dim3(256), 0, (cudaStream_t)s_v>>>(
+        gv, gv_normed, conv_w, conv_state, streams, hc_dim, kern, dil, b);
+    return 0;
+}
+
+int rad_llm_ple_conv_add_tree(void* s_v, const float* gv, const float* gv_normed, const float* conv_w, const float* conv_state, const int* d_parent, float* streams, int hc_dim, int kern, int dil, int b) {
+    rad_llm_ple_conv_add_tree_k<<<dim3((hc_dim + 255) / 256, b), dim3(256), 0, (cudaStream_t)s_v>>>(
+        gv, gv_normed, conv_w, conv_state, d_parent, streams, hc_dim, kern, dil, b);
+    return 0;
+}
+
+struct GdnMultiPtrs16 {
+    float* p[16];
+};
+
+__global__ void rad_llm_gdn_conv_silu_multi_k(
+    const float* __restrict__ qkv,
+    const float* __restrict__ conv_w,
+    GdnMultiPtrs16 conv_states,
+    float* __restrict__ qkv_out,
+    int conv_dim, int d_conv, int b_cnt)
+{
+    int u = blockIdx.y;
+    int c = blockIdx.x * 256 + threadIdx.x;
+    if (u >= b_cnt || c >= conv_dim) return;
+    int hist = d_conv - 1;
+    const float* cw = conv_w + (size_t)c * d_conv;
+    float* st = conv_states.p[u];
+    float xcur = qkv[(size_t)u * conv_dim + c];
+    float acc = 0.0f;
+    for (int k = 0; k < hist; ++k) {
+        acc = fmaf(st[(size_t)k * conv_dim + c], cw[k], acc);
+    }
+    acc = fmaf(xcur, cw[hist], acc);
+    for (int k = 0; k + 1 < hist; ++k) {
+        st[(size_t)k * conv_dim + c] = st[(size_t)(k + 1) * conv_dim + c];
+    }
+    if (hist > 0) st[(size_t)(hist - 1) * conv_dim + c] = xcur;
+    qkv_out[(size_t)u * conv_dim + c] = acc / (1.0f + expf(-acc));
+}
+
+__global__ void rad_llm_gdn_recur_multi_k(
+    const float* __restrict__ qkv_conv,
+    const float* __restrict__ alpha,
+    const float* __restrict__ beta,
+    const float* __restrict__ ssm_a,
+    const float* __restrict__ ssm_dt,
+    GdnMultiPtrs16 ssm_states,
+    float* __restrict__ out,
+    int n_k_heads, int n_v_heads, int head_dim, int b_cnt, float eps)
+{
+    int u = blockIdx.z;
+    int hv = blockIdx.y;
+    int sg = threadIdx.x >> 5;
+    int lane = threadIdx.x & 31;
+    int row0 = (blockIdx.x * 4 + sg) * 4;
+    if (u >= b_cnt || hv >= n_v_heads || row0 >= head_dim) return;
+    int r1 = min(row0 + 1, head_dim - 1);
+    int r2 = min(row0 + 2, head_dim - 1);
+    int r3 = min(row0 + 3, head_dim - 1);
+    int nk = n_k_heads < 0 ? -n_k_heads : n_k_heads;
+    int hk = n_k_heads < 0 ? hv / (n_v_heads / nk) : hv % nk;
+    int q_dim = nk * head_dim;
+    int v_dim = n_v_heads * head_dim;
+    int conv_dim = q_dim * 2 + v_dim;
+    float q_scale = rsqrtf((float)head_dim);
+    float sa = ssm_a[hv];
+    float dt_b = ssm_dt[hv];
+    float* ssm_state = ssm_states.p[u];
+    size_t h_off = (size_t)hv * (size_t)head_dim * (size_t)head_dim;
+    float4* sp0 = reinterpret_cast<float4*>(ssm_state + h_off + (size_t)row0 * head_dim);
+    float4* sp1 = reinterpret_cast<float4*>(ssm_state + h_off + (size_t)r1 * head_dim);
+    float4* sp2 = reinterpret_cast<float4*>(ssm_state + h_off + (size_t)r2 * head_dim);
+    float4* sp3 = reinterpret_cast<float4*>(ssm_state + h_off + (size_t)r3 * head_dim);
+    float4 sr0 = sp0[lane], sr1 = sp1[lane], sr2 = sp2[lane], sr3 = sp3[lane];
+    const float* qt = qkv_conv + (size_t)u * conv_dim;
+    const float4* qh4 = reinterpret_cast<const float4*>(qt + (size_t)hk * head_dim);
+    const float4* kh4 = reinterpret_cast<const float4*>(qt + (size_t)q_dim + (size_t)hk * head_dim);
+    const float* vh = qt + (size_t)(q_dim * 2) + (size_t)hv * head_dim;
+    float4 qv = qh4[lane];
+    float4 kv = kh4[lane];
+    float qq = qm_warp_sum(qv.x * qv.x + qv.y * qv.y + qv.z * qv.z + qv.w * qv.w);
+    float kk = qm_warp_sum(kv.x * kv.x + kv.y * kv.y + kv.z * kv.z + kv.w * kv.w);
+    float inv_q = rsqrtf(qq + eps) * q_scale;
+    float inv_k = rsqrtf(kk + eps);
+    qv.x *= inv_q; qv.y *= inv_q; qv.z *= inv_q; qv.w *= inv_q;
+    kv.x *= inv_k; kv.y *= inv_k; kv.z *= inv_k; kv.w *= inv_k;
+    float a_in = alpha[(size_t)u * n_v_heads + hv] + dt_b;
+    float sp = (a_in > 20.0f) ? a_in : logf(1.0f + expf(a_in));
+    float decay = expf(sa * sp);
+    float bv = 1.0f / (1.0f + expf(-beta[(size_t)u * n_v_heads + hv]));
+    sr0.x *= decay; sr0.y *= decay; sr0.z *= decay; sr0.w *= decay;
+    sr1.x *= decay; sr1.y *= decay; sr1.z *= decay; sr1.w *= decay;
+    sr2.x *= decay; sr2.y *= decay; sr2.z *= decay; sr2.w *= decay;
+    sr3.x *= decay; sr3.y *= decay; sr3.z *= decay; sr3.w *= decay;
+    float km0 = qm_warp_sum(sr0.x * kv.x + sr0.y * kv.y + sr0.z * kv.z + sr0.w * kv.w);
+    float km1 = qm_warp_sum(sr1.x * kv.x + sr1.y * kv.y + sr1.z * kv.z + sr1.w * kv.w);
+    float km2 = qm_warp_sum(sr2.x * kv.x + sr2.y * kv.y + sr2.z * kv.z + sr2.w * kv.w);
+    float km3 = qm_warp_sum(sr3.x * kv.x + sr3.y * kv.y + sr3.z * kv.z + sr3.w * kv.w);
+    float4 v4 = (row0 + 3 < head_dim) ? *reinterpret_cast<const float4*>(vh + row0) : make_float4(vh[row0], vh[r1], vh[r2], vh[r3]);
+    float d0 = (v4.x - km0) * bv, d1 = (v4.y - km1) * bv;
+    float d2 = (v4.z - km2) * bv, d3 = (v4.w - km3) * bv;
+    sr0.x = fmaf(kv.x, d0, sr0.x); sr0.y = fmaf(kv.y, d0, sr0.y); sr0.z = fmaf(kv.z, d0, sr0.z); sr0.w = fmaf(kv.w, d0, sr0.w);
+    sr1.x = fmaf(kv.x, d1, sr1.x); sr1.y = fmaf(kv.y, d1, sr1.y); sr1.z = fmaf(kv.z, d1, sr1.z); sr1.w = fmaf(kv.w, d1, sr1.w);
+    sr2.x = fmaf(kv.x, d2, sr2.x); sr2.y = fmaf(kv.y, d2, sr2.y); sr2.z = fmaf(kv.z, d2, sr2.z); sr2.w = fmaf(kv.w, d2, sr2.w);
+    sr3.x = fmaf(kv.x, d3, sr3.x); sr3.y = fmaf(kv.y, d3, sr3.y); sr3.z = fmaf(kv.z, d3, sr3.z); sr3.w = fmaf(kv.w, d3, sr3.w);
+    float y0 = qm_warp_sum(sr0.x * qv.x + sr0.y * qv.y + sr0.z * qv.z + sr0.w * qv.w);
+    float y1 = qm_warp_sum(sr1.x * qv.x + sr1.y * qv.y + sr1.z * qv.z + sr1.w * qv.w);
+    float y2 = qm_warp_sum(sr2.x * qv.x + sr2.y * qv.y + sr2.z * qv.z + sr2.w * qv.w);
+    float y3 = qm_warp_sum(sr3.x * qv.x + sr3.y * qv.y + sr3.z * qv.z + sr3.w * qv.w);
+    if (lane == 0) {
+        size_t ob = ((size_t)u * n_v_heads + hv) * head_dim + row0;
+        if (row0 + 3 < head_dim) *reinterpret_cast<float4*>(out + ob) = make_float4(y0, y1, y2, y3);
+        else {
+            out[ob] = y0;
+            if (row0 + 1 < head_dim) out[ob + 1] = y1;
+            if (row0 + 2 < head_dim) out[ob + 2] = y2;
+        }
+    }
+    sp0[lane] = sr0;
+    if (row0 + 1 < head_dim) sp1[lane] = sr1;
+    if (row0 + 2 < head_dim) sp2[lane] = sr2;
+    if (row0 + 3 < head_dim) sp3[lane] = sr3;
+}
+
+__global__ void rad_llm_gdn_norm_gate_multi_k(
+    float* __restrict__ out, const float* __restrict__ z, const float* __restrict__ ssm_norm,
+    int n_v_heads, int head_dim, int b_cnt, float eps)
+{
+    int hv = blockIdx.x;
+    int t = blockIdx.y;
+    int lane = threadIdx.x;
+    if (hv >= n_v_heads || t >= b_cnt) return;
+    size_t base = ((size_t)t * n_v_heads + hv) * head_dim;
+    float4* o4 = reinterpret_cast<float4*>(out + base);
+    const float4* z4 = reinterpret_cast<const float4*>(z + base);
+    const float4* w4 = reinterpret_cast<const float4*>(ssm_norm);
+    float4 yv = o4[lane];
+    float ss = qm_warp_sum(yv.x * yv.x + yv.y * yv.y + yv.z * yv.z + yv.w * yv.w);
+    float inv = rsqrtf(ss / (float)head_dim + fabsf(eps));
+    float4 zv = z4[lane];
+    float4 wv = w4[lane];
+    float m0 = (eps < 0.0f) ? 1.0f : zv.x;
+    float m1 = (eps < 0.0f) ? 1.0f : zv.y;
+    float m2 = (eps < 0.0f) ? 1.0f : zv.z;
+    float m3 = (eps < 0.0f) ? 1.0f : zv.w;
+    o4[lane] = make_float4(
+        yv.x * inv * wv.x * (m0 / (1.0f + expf(-zv.x))),
+        yv.y * inv * wv.y * (m1 / (1.0f + expf(-zv.y))),
+        yv.z * inv * wv.z * (m2 / (1.0f + expf(-zv.z))),
+        yv.w * inv * wv.w * (m3 / (1.0f + expf(-zv.w))));
+}
+
+int rad_llm_gdn_conv_silu_multi(void* s_v, const float* qkv, const float* conv_w, float* const* conv_ptrs, float* qkv_out, int conv_dim, int d_conv, int b) {
+    cudaStream_t s = (cudaStream_t)s_v;
+    int off = 0;
+    while (off < b) {
+        int cnt = (b - off > 16) ? 16 : (b - off);
+        GdnMultiPtrs16 mp{};
+        for (int i = 0; i < cnt; ++i) mp.p[i] = conv_ptrs[off + i];
+        rad_llm_gdn_conv_silu_multi_k<<<dim3((conv_dim + 255) / 256, cnt), dim3(256), 0, s>>>(
+            qkv + (size_t)off * conv_dim, conv_w, mp, qkv_out + (size_t)off * conv_dim, conv_dim, d_conv, cnt);
+        off += cnt;
+    }
+    return 0;
+}
+
+int rad_llm_gdn_recur_norm_gate_multi(void* s_v, const float* qkv_conv, const float* z, const float* alpha, const float* beta, const float* ssm_a, const float* ssm_dt, const float* ssm_norm, float* const* ssm_ptrs, float* out, int n_k_heads, int n_v_heads, int head_dim, int b, float eps) {
+    cudaStream_t s = (cudaStream_t)s_v;
+    int nk = n_k_heads < 0 ? -n_k_heads : n_k_heads;
+    int conv_dim = nk * head_dim * 2 + n_v_heads * head_dim;
+    int v_dim = n_v_heads * head_dim;
+    int off = 0;
+    while (off < b) {
+        int cnt = (b - off > 16) ? 16 : (b - off);
+        GdnMultiPtrs16 mp{};
+        for (int i = 0; i < cnt; ++i) mp.p[i] = ssm_ptrs[off + i];
+        rad_llm_gdn_recur_multi_k<<<dim3((head_dim + 15) / 16, n_v_heads, cnt), dim3(128), 0, s>>>(
+            qkv_conv + (size_t)off * conv_dim, alpha + (size_t)off * n_v_heads, beta + (size_t)off * n_v_heads,
+            ssm_a, ssm_dt, mp, out + (size_t)off * v_dim, n_k_heads, n_v_heads, head_dim, cnt, fabsf(eps));
+        off += cnt;
+    }
+    rad_llm_gdn_norm_gate_multi_k<<<dim3(n_v_heads, b), dim3(32), 0, s>>>(
+        out, z, ssm_norm, n_v_heads, head_dim, b, eps);
+    return 0;
+}
+
+int rad_llm_ple_conv_commit(void* s_v, const float* gv_normed, const int* d_path, float* conv_state, int hc_dim, int hist, int n_acc) {
+    rad_llm_ple_conv_commit_k<<<dim3((hc_dim + 255) / 256), dim3(256), 0, (cudaStream_t)s_v>>>(
+        gv_normed, d_path, conv_state, hc_dim, hist, n_acc);
     return 0;
 }
 

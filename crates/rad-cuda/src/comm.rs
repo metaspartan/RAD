@@ -16,11 +16,11 @@ struct RadRdmaInfo {
 extern "C" {
     fn rad_rdma_init(dev_name: *const c_char, buf_bytes: usize, local_info: *mut RadRdmaInfo) -> *mut c_void;
     fn rad_rdma_connect(handle: *mut c_void, remote_info: *const RadRdmaInfo) -> i32;
-    fn rad_rdma_send_dptr(handle: *mut c_void) -> *mut c_void;
+    fn rad_rdma_send_dptr_slot(handle: *mut c_void, slot: i32) -> *mut c_void;
     fn rad_rdma_recv_dptr_slot(handle: *mut c_void, slot: i32) -> *mut c_void;
-    fn rad_rdma_send_hptr(handle: *mut c_void) -> *mut c_void;
+    fn rad_rdma_send_hptr_slot(handle: *mut c_void, slot: i32) -> *mut c_void;
     fn rad_rdma_recv_hptr_slot(handle: *mut c_void, slot: i32) -> *mut c_void;
-    fn rad_rdma_drain_send(handle: *mut c_void) -> i32;
+    fn rad_rdma_drain_slot(handle: *mut c_void, slot: i32) -> i32;
     fn rad_rdma_exchange_mapped_slot(handle: *mut c_void, n_bytes: i32, slot: i32) -> i32;
     fn rad_rdma_close(handle: *mut c_void);
 }
@@ -193,7 +193,7 @@ impl Tp2Comm {
         if self.rdma.is_null() {
             return None;
         }
-        let s = unsafe { rad_rdma_send_dptr(self.rdma) };
+        let s = unsafe { rad_rdma_send_dptr_slot(self.rdma, slot as i32) };
         let r = unsafe { rad_rdma_recv_dptr_slot(self.rdma, slot as i32) };
         if s.is_null() || r.is_null() {
             None
@@ -252,11 +252,11 @@ impl Tp2Comm {
         if !self.rdma.is_null() && n_bytes > 0 {
             let slot = 2 + (self.arg_seq & 1);
             self.arg_seq = self.arg_seq.wrapping_add(1);
-            let sh = unsafe { rad_rdma_send_hptr(self.rdma) } as *mut u8;
+            let sh = unsafe { rad_rdma_send_hptr_slot(self.rdma, slot as i32) } as *mut u8;
             let rh = unsafe { rad_rdma_recv_hptr_slot(self.rdma, slot as i32) } as *const u8;
             if !sh.is_null() && !rh.is_null() {
                 unsafe {
-                    rad_rdma_drain_send(self.rdma);
+                    rad_rdma_drain_slot(self.rdma, slot as i32);
                     let sbuf = std::slice::from_raw_parts_mut(sh, n_bytes);
                     for i in 0..m {
                         sbuf[i * 8..i * 8 + 4].copy_from_slice(&vals[i].to_le_bytes());
@@ -312,11 +312,11 @@ impl Tp2Comm {
         let (peer_v, peer_i, peer_s) = if !self.rdma.is_null() {
             let slot = 2 + (self.arg_seq & 1);
             self.arg_seq = self.arg_seq.wrapping_add(1);
-            let sh = unsafe { rad_rdma_send_hptr(self.rdma) } as *mut u8;
+            let sh = unsafe { rad_rdma_send_hptr_slot(self.rdma, slot as i32) } as *mut u8;
             let rh = unsafe { rad_rdma_recv_hptr_slot(self.rdma, slot as i32) } as *const u8;
             if !sh.is_null() && !rh.is_null() {
                 unsafe {
-                    rad_rdma_drain_send(self.rdma);
+                    rad_rdma_drain_slot(self.rdma, slot as i32);
                     let sbuf = std::slice::from_raw_parts_mut(sh, 12);
                     sbuf[0..4].copy_from_slice(&val.to_le_bytes());
                     sbuf[4..8].copy_from_slice(&id.to_le_bytes());

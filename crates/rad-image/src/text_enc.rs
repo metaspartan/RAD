@@ -67,6 +67,134 @@ pub fn load_tokenizer_from_gguf(gguf_path: &Path) -> Result<Tokenizer> {
     Ok(tok)
 }
 
+fn decode_b64(s: &str) -> Vec<u8> {
+    let mut out = Vec::with_capacity(s.len() * 3 / 4);
+    let mut buf = 0u32;
+    let mut bits = 0u32;
+    for b in s.bytes() {
+        let v = match b {
+            b'A'..=b'Z' => (b - b'A') as u32,
+            b'a'..=b'z' => (b - b'a' + 26) as u32,
+            b'0'..=b'9' => (b - b'0' + 52) as u32,
+            b'+' => 62,
+            b'/' => 63,
+            b'=' => break,
+            _ => continue,
+        };
+        buf = (buf << 6) | v;
+        bits += 6;
+        if bits >= 8 {
+            bits -= 8;
+            out.push(((buf >> bits) & 0xff) as u8);
+        }
+    }
+    out
+}
+
+fn byte_level_table() -> [char; 256] {
+    let mut used = [false; 256];
+    let mut tbl = ['\0'; 256];
+    for b in 33u16..=126 {
+        used[b as usize] = true;
+        tbl[b as usize] = char::from_u32(b as u32).unwrap();
+    }
+    for b in 161u16..=172 {
+        used[b as usize] = true;
+        tbl[b as usize] = char::from_u32(b as u32).unwrap();
+    }
+    for b in 174u16..=255 {
+        used[b as usize] = true;
+        tbl[b as usize] = char::from_u32(b as u32).unwrap();
+    }
+    let mut n = 0u32;
+    for b in 0..256 {
+        if !used[b] {
+            tbl[b] = char::from_u32(256 + n).unwrap();
+            n += 1;
+        }
+    }
+    tbl
+}
+
+pub fn load_tokenizer_from_tiktoken(tiktoken_path: &Path) -> Result<Tokenizer> {
+    let raw = std::fs::read_to_string(tiktoken_path)
+        .map_err(|e| anyhow::anyhow!("read tiktoken {}: {e}", tiktoken_path.display()))?;
+    let tbl = byte_level_table();
+    let mut entries: Vec<(Vec<u8>, u32)> = Vec::new();
+    let mut bytes_to_rank: std::collections::HashMap<Vec<u8>, u32> = std::collections::HashMap::new();
+    for line in raw.lines() {
+        let mut it = line.split_whitespace();
+        let Some(b64) = it.next() else { continue };
+        let Some(rk_s) = it.next() else { continue };
+        let Ok(rk) = rk_s.parse::<u32>() else { continue };
+        let bytes = decode_b64(b64);
+        bytes_to_rank.insert(bytes.clone(), rk);
+        entries.push((bytes, rk));
+    }
+    entries.sort_by_key(|(_, rk)| *rk);
+    let to_bl = |bs: &[u8]| -> String {
+        let mut s = String::with_capacity(bs.len() * 2);
+        for &b in bs {
+            s.push(tbl[b as usize]);
+        }
+        s
+    };
+    let mut vocab = Vocab::with_capacity(entries.len() + 64);
+    let mut merges: Vec<(String, String)> = Vec::with_capacity(entries.len());
+    for (bytes, rk) in &entries {
+        vocab.insert(to_bl(bytes), *rk);
+        if bytes.len() > 1 {
+            let mut best_split: Option<(usize, u32)> = None;
+            for sp in 1..bytes.len() {
+                if let (Some(&r1), Some(&r2)) = (bytes_to_rank.get(&bytes[..sp]), bytes_to_rank.get(&bytes[sp..])) {
+                    let score = r1.max(r2);
+                    if score < *rk && best_split.map(|(_, bs)| score < bs).unwrap_or(true) {
+                        best_split = Some((sp, score));
+                    }
+                }
+            }
+            if let Some((sp, _)) = best_split {
+                merges.push((to_bl(&bytes[..sp]), to_bl(&bytes[sp..])));
+            }
+        }
+    }
+    let mut special: Vec<tokenizers::AddedToken> = Vec::new();
+    if let Some(dir) = tiktoken_path.parent() {
+        let cfg_p = dir.join("tokenizer_config.json");
+        if cfg_p.is_file() {
+            if let Ok(txt) = std::fs::read_to_string(&cfg_p) {
+                if let Ok(val) = serde_json::from_str::<serde_json::Value>(&txt) {
+                    if let Some(dec) = val.get("added_tokens_decoder").and_then(|v| v.as_object()) {
+                        let mut added: Vec<(u32, String, bool)> = Vec::new();
+                        for (id_s, obj) in dec {
+                            if let (Ok(id), Some(content)) = (id_s.parse::<u32>(), obj.get("content").and_then(|v| v.as_str())) {
+                                let is_sp = obj.get("special").and_then(|v| v.as_bool()).unwrap_or(true);
+                                added.push((id, content.to_string(), is_sp));
+                            }
+                        }
+                        added.sort_by_key(|(id, _, _)| *id);
+                        for (id, content, is_sp) in added {
+                            vocab.entry(content.clone()).or_insert(id);
+                            special.push(tokenizers::AddedToken::from(content, is_sp));
+                        }
+                    }
+                }
+            }
+        }
+    }
+    let bpe = BPE::builder()
+        .vocab_and_merges(vocab, merges)
+        .build()
+        .map_err(|e| anyhow::anyhow!("tiktoken bpe build failed: {e}"))?;
+    let mut tok = Tokenizer::new(bpe);
+    tok.with_pre_tokenizer(Some(ByteLevel::new(false, true, true)));
+    tok.with_decoder(Some(ByteLevelDecoder::new(false, true, true)));
+    if !special.is_empty() {
+        tok.add_special_tokens(&special);
+    }
+    Ok(tok)
+}
+
 pub struct Flux3TextEncoder {
     llm: StandardLlm,
     tokenizer: Tokenizer,

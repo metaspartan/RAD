@@ -378,7 +378,7 @@ impl Dsv41Engine {
         }
 
         let rdma_ptrs = comm.rdma_ptrs();
-        let branch_dst = rdma_ptrs.map(|(s, _)| s).unwrap_or(self.d_branch_out.ptr);
+        let (branch_dst0, branch_dst1) = (rdma_ptrs.map(|(s, _)| s).unwrap_or(self.d_branch_out.ptr), comm.rdma_ptrs_slot(1).map(|(s, _)| s).unwrap_or(self.d_branch_out.ptr));
         let graph_ok = use_graph && self.engram_layers.is_empty() && rdma_ptrs.is_some();
 
         for l in 0..self.layers.len() {
@@ -392,7 +392,7 @@ impl Dsv41Engine {
                     };
                     let g = unsafe {
                         CudaCapturedGraph::capture(|gs| {
-                            self.enqueue_attn_half_multi(l, m, slot_ctx, prev_mix, branch_dst, gs);
+                            self.enqueue_attn_half_multi(l, m, slot_ctx, prev_mix, branch_dst0, gs);
                         })
                     }
                     .map_err(CudaFail)?;
@@ -401,7 +401,7 @@ impl Dsv41Engine {
                 self.attn_multi_graphs.get(&gkey).unwrap().launch_on(stream).map_err(CudaFail)?;
             } else {
                 unsafe {
-                    self.enqueue_attn_half_multi(l, m, slot_ctx, None, branch_dst, stream);
+                    self.enqueue_attn_half_multi(l, m, slot_ctx, None, branch_dst0, stream);
                 }
             }
             let (b_self, b_peer) = self.exchange_branch_slot(m, 0, comm)?;
@@ -410,7 +410,7 @@ impl Dsv41Engine {
                 if !self.ffn_graphs.contains_key(&gkey) {
                     let g = unsafe {
                         CudaCapturedGraph::capture(|gs| {
-                            self.enqueue_ffn_half(l, mi, b_self, b_peer, branch_dst, gs);
+                            self.enqueue_ffn_half(l, mi, b_self, b_peer, branch_dst1, gs);
                         })
                     }
                     .map_err(CudaFail)?;
@@ -419,7 +419,7 @@ impl Dsv41Engine {
                 self.ffn_graphs.get(&gkey).unwrap().launch_on(stream).map_err(CudaFail)?;
             } else {
                 unsafe {
-                    self.enqueue_ffn_half(l, mi, b_self, b_peer, branch_dst, stream);
+                    self.enqueue_ffn_half(l, mi, b_self, b_peer, branch_dst1, stream);
                 }
             }
             let (b_self2, b_peer2) = self.exchange_branch_slot(m, 1, comm)?;
@@ -619,7 +619,7 @@ impl Dsv41Engine {
         let stream: CudaStream = std::ptr::null_mut();
         let attn_scale = 1.0f32 / (tc.head_dim as f32).sqrt();
         let rdma_ptrs = comm.rdma_ptrs();
-        let branch_dst = rdma_ptrs.map(|(s, _)| s).unwrap_or(self.d_branch_out.ptr);
+        let (branch_dst0, branch_dst1) = (rdma_ptrs.map(|(s, _)| s).unwrap_or(self.d_branch_out.ptr), comm.rdma_ptrs_slot(1).map(|(s, _)| s).unwrap_or(self.d_branch_out.ptr));
         static NO_MULTI_GRAPH: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
         let no_graph = *NO_MULTI_GRAPH.get_or_init(|| std::env::var("RAD_NO_MULTI_GRAPH").map(|v| v == "1").unwrap_or(false));
         let use_graph = !no_graph && rdma_ptrs.is_some();
@@ -721,7 +721,7 @@ impl Dsv41Engine {
                                 self.wht_scale,
                                 gs,
                             );
-                            self.exl3_proj(self.d_wo_mid.ptr, &lw.wo_b, branch_dst, mi, 0, gs);
+                            self.exl3_proj(self.d_wo_mid.ptr, &lw.wo_b, branch_dst0, mi, 0, gs);
                         })
                     }
                     .map_err(CudaFail)?;
@@ -775,7 +775,7 @@ impl Dsv41Engine {
                         self.wht_scale,
                         stream,
                     );
-                    self.exl3_proj(self.d_wo_mid.ptr, &lw.wo_b, branch_dst, mi, 0, stream);
+                    self.exl3_proj(self.d_wo_mid.ptr, &lw.wo_b, branch_dst0, mi, 0, stream);
                 }
             }
             let (b_self, b_peer) = self.exchange_branch_slot(m_tot, 0, comm)?;
@@ -801,7 +801,7 @@ impl Dsv41Engine {
                             cuda_ops::rad_cuda_exl3_moe_mma_f16(self.d_normed.ptr, lw.d_w3_trel.ptr as *const *const c_void, lw.d_w3_suh.ptr as *const *const c_void, lw.d_w3_svh.ptr as *const *const c_void, lw.d_w2_suh.ptr as *const *const c_void, self.d_topk_ids.ptr as *const i32, self.d_z_scratch.ptr, self.d_moe_gate.ptr, self.d_moe_act.ptr, self.d_moe_outs.ptr, tk, mi, d as i32, inter, bits, self.wht_scale, tc.swiglu_limit, 0, exp_start, n_local, 1, gs);
                             cuda_ops::rad_cuda_exl3_moe_mma_f16(self.d_moe_act.ptr, lw.d_w2_trel.ptr as *const *const c_void, std::ptr::null(), lw.d_w2_svh.ptr as *const *const c_void, std::ptr::null(), self.d_topk_ids.ptr as *const i32, self.d_z_scratch.ptr, std::ptr::null(), self.d_moe_outs.ptr, self.d_moe_act.ptr, tk, mi, inter, d as i32, bits, self.wht_scale, tc.swiglu_limit, 1, exp_start, n_local, 1, gs);
                             self.aux_stream.join(gs);
-                            cuda_ops::rad_cuda_moe_weighted_sum_f16(self.d_moe_outs.ptr, self.d_topk_weights.ptr as *const f32, self.d_topk_ids.ptr as *const i32, self.d_shared_out.ptr, branch_dst, mi, tk, d as i32, exp_start, n_local, gs);
+                            cuda_ops::rad_cuda_moe_weighted_sum_f16(self.d_moe_outs.ptr, self.d_topk_weights.ptr as *const f32, self.d_topk_ids.ptr as *const i32, self.d_shared_out.ptr, branch_dst1, mi, tk, d as i32, exp_start, n_local, gs);
                         })
                     }
                     .map_err(CudaFail)?;
@@ -825,7 +825,7 @@ impl Dsv41Engine {
                     cuda_ops::rad_cuda_exl3_moe_mma_f16(self.d_normed.ptr, lw.d_w1_trel.ptr as *const *const c_void, lw.d_w1_suh.ptr as *const *const c_void, lw.d_w1_svh.ptr as *const *const c_void, std::ptr::null(), self.d_topk_ids.ptr as *const i32, self.d_z_scratch.ptr, std::ptr::null(), self.d_moe_gate.ptr, self.d_moe_outs.ptr, tk, mi, d as i32, inter, bits, self.wht_scale, tc.swiglu_limit, 0, exp_start, n_local, 0, stream);
                     cuda_ops::rad_cuda_exl3_moe_mma_f16(self.d_normed.ptr, lw.d_w3_trel.ptr as *const *const c_void, lw.d_w3_suh.ptr as *const *const c_void, lw.d_w3_svh.ptr as *const *const c_void, lw.d_w2_suh.ptr as *const *const c_void, self.d_topk_ids.ptr as *const i32, self.d_z_scratch.ptr, self.d_moe_gate.ptr, self.d_moe_act.ptr, self.d_moe_outs.ptr, tk, mi, d as i32, inter, bits, self.wht_scale, tc.swiglu_limit, 0, exp_start, n_local, 1, stream);
                     cuda_ops::rad_cuda_exl3_moe_mma_f16(self.d_moe_act.ptr, lw.d_w2_trel.ptr as *const *const c_void, std::ptr::null(), lw.d_w2_svh.ptr as *const *const c_void, std::ptr::null(), self.d_topk_ids.ptr as *const i32, self.d_z_scratch.ptr, std::ptr::null(), self.d_moe_outs.ptr, self.d_moe_act.ptr, tk, mi, inter, d as i32, bits, self.wht_scale, tc.swiglu_limit, 1, exp_start, n_local, 1, stream);
-                    cuda_ops::rad_cuda_moe_weighted_sum_f16(self.d_moe_outs.ptr, self.d_topk_weights.ptr as *const f32, self.d_topk_ids.ptr as *const i32, self.d_shared_out.ptr, branch_dst, mi, tk, d as i32, exp_start, n_local, stream);
+                    cuda_ops::rad_cuda_moe_weighted_sum_f16(self.d_moe_outs.ptr, self.d_topk_weights.ptr as *const f32, self.d_topk_ids.ptr as *const i32, self.d_shared_out.ptr, branch_dst1, mi, tk, d as i32, exp_start, n_local, stream);
                 }
             }
             let (b_self2, b_peer2) = self.exchange_branch_slot(m_tot, 1, comm)?;
