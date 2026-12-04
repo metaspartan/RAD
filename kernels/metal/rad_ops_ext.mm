@@ -688,7 +688,7 @@ int rad_mtl_nax_gemv_q4_tp_b1(hipStream_t s, const uint8_t* w, const void* xq, f
     }
     const void* bufs[3] = {w, xq, y};
     GemmParamsExt gp{n, k, 1, 1.0f};
-    if (n <= 2560 && nblk >= 64) {
+    if (n <= 6144 && nblk >= 64) {
         rad_mtl_dispatch(s, "mtl_nax_gemv_q4_0_tp_b1_8sg", cdiv(n, 32), 1, 1, 256, 1, 1, bufs, 3, &gp, sizeof(gp));
         return 0;
     }

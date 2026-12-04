@@ -16,7 +16,8 @@
 | Platform | Workload | RAD Speed |
 | --- | --- | ---: |
 | **Apple M5 Max** | Inkling-2-Mini (DFlash 2 / `B=8` / `B=16` / Hybrid `B=16`) | **`302.3`** / **`1,292`** / **`1,646`** / **`3,608 tok/s`** (`5,335` 4K PP) |
-| **Apple M5 Max** | LFM3-1.7B (`B=1` / `B=16` Live SSE / `pp2048`) | **`327.6`** / **`1,810`** / **`17,701 tok/s`** |
+| **Apple M5 Max** | **Qwen3.8-27B** (UBTree NAX Tree-FA + MTP) & **Qwen3.6-35B-A3B** (NAX `Q4_0_TP` MoE MTP) | **`155.7 tok/s`** Q3.8 UBTree 2K (`4.93x`, `150.3` Code, **`224.3`** MTP Rewrite) \| **`224.4 tok/s`** Q3.6 Sampled (`218.7` Code, **`575.9`** Rewrite `4.19x`, `4,995` `pp2048`) |
+| **Apple M5 Max** | LFM3-1.7B (`B=1` / `B=16` Live SSE / `pp2048`) | **`327.6`** / **`1,810`** / **`22,705 tok/s`** (`6.4 ms` TTFT) |
 | **Apple M5 Max** | Ternary-Bonsai-1.7B / 2.5-27B (`B=1` -> `B=16` Live) | **`513 -> 1,030`** / **`61.3 -> 166.1 tok/s`** |
 | **Apple M5 Max** | FLUX.3 Klein 5.6B (`512` / `1K` / `2K` / `4K`, 4-step) | **`0.53 s`** / **`2.06 s`** / **`13.43 s`** / **`49.54 s`** (`1K` 16-step `7.57 s`) |
 | **Apple M5 Max / R9700 / Spark** | MiniMax H3 & H3 Turbo (`dh=64` 3D VAE FlashAttn v2 + INT8 Q8_0) | **`0.149 s`** / **`0.135 s`** (`36.7 TFLOPS`, `cos=0.9999`) / **`0.097 s`** (`50.9 TFLOPS`, `409x`) |

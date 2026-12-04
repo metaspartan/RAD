@@ -701,7 +701,7 @@ impl Glm5NextEngine {
                             self.d_z.ptr,
                             std::ptr::null(),
                             self.d_moe_g.ptr,
-                            self.d_xrot.ptr,
+                            self.d_moe_o.ptr,
                             topk, mi, di, inter, 4, self.wht_scale, self.cfg.swiglu_limit,
                             0, *exp_start as i32, *n_local as i32, 0, s,
                         );
@@ -715,7 +715,7 @@ impl Glm5NextEngine {
                             self.d_z.ptr,
                             self.d_moe_g.ptr,
                             self.d_moe_a.ptr,
-                            self.d_xrot.ptr,
+                            self.d_moe_o.ptr,
                             topk, mi, di, inter, 4, self.wht_scale, self.cfg.swiglu_limit,
                             0, *exp_start as i32, *n_local as i32, 1, s,
                         );

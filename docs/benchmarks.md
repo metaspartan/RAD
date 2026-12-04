@@ -111,7 +111,7 @@ Measured end-to-end across **AMD Radeon AI PRO R9700** (32 GB, ROCm 10.2 `gfx120
 | **Z-Image-Turbo** | **RAD `Q4_0`** | **AMD R9700 (ROCm)** | **`1.45 s`** | **`6.81 s`** | `lat_cos = 0.9236` (`5.69 s` GGUF `Q4_K_M` load) |
 | Z-Image-Turbo | HuggingFace `diffusers` `BF16` *(reference)* | AMD R9700 (ROCm) | `1.57 s` | `6.71 s` (`7.46 s` @ 9-step) | `1.0000` reference |
 | **Z-Image-Turbo** | **RAD `Q8_0` / `Q4_0` (`cp.async` FA2 v2 + 1-Pass RMSNorm)** | **NVIDIA DGX Spark (GB10 CUDA)** | **`1.94 s`** / **`1.93 s`** | **`8.93 s`** / **`8.92 s`** | Visual pixel clone across ROCm/CUDA/Metal |
-| **Z-Image-Turbo** | **RAD `Q8_0` (MPS GEMM/VAE + Q-Cached `exp2` FA)** | **Apple M4 Pro (Metal)** | **`15.85 s`** | **`76.95 s`** | **`2.88x` faster** (`221.6 s -> 76.95 s`, `14x` MPS mid-attn) |
+| **Z-Image-Turbo** | **RAD `Q8_0` (MPS GEMM/VAE + Coalesced `sm[16][17]` VAE + Shared-KV Reg-`o_acc` `exp2` FA)** | **Apple M4 Pro (Metal)** | **`15.85 s`** (`16.33 s` cold Q4) | **`76.95 s`** (`87.34 s` cold Q8 / `87.44 s` Q4, `-4.30 s`) | **`2.88x` faster** (`221.6 s -> 76.95 s`, `14x` MPS mid-attn) |
 | **Qwen-Image-2.1-Turbo** | **RAD `Q8_0` (L2-Swizzled G256 WMMA + Fused AdaLN-Q8 + FA2 v2)** | **AMD R9700 (ROCm)** | **`1.19 s`** (**`10.44x`**) | **`5.29 s`** (**`4.84x`** vs Diffusers, `-11.4%` vs v0.48) | `lat_cos = 0.9858`, `MAE = 6.72/255` (`<=5: 84.2%` w/ ref PE; `0.9665` Q8 TE) |
 | **Qwen-Image-2.1-Turbo** | **RAD `Q4_0`** | **AMD R9700 (ROCm)** | **`2.05 s`** | **`9.27 s`** | Fully resident on 32 GB (no CPU offload) |
 | Qwen-Image-2.1-Turbo | HuggingFace `diffusers` `BF16` *(CPU offload req.)* | AMD R9700 (ROCm) | `12.42 s` (`43.35 s` cold) | `25.63 s` (`27.89 s` cold) | `1.0000` reference |
@@ -155,10 +155,23 @@ Tri-hybrid architecture (13 causal gated `ShortConv` layers with `L=7` and zero 
 
 | Platform / Config | Short Decode (`28 tok`) | `PP512` Decode (`530 tok`) | `PP2048` Decode (`2,194 tok`) | Prefill (`PP512` / `PP2048`) | Cold Load |
 | --- | ---: | ---: | ---: | ---: | ---: |
-| **Apple M5 Max (RAD Metal 4.1 + `Q8_TP` + `float4` Quad-Q8 RMSNorm + 8-SG FFN + `direct64` FA + `I8`)** | **`327.6 tok/s`** *(`319.5` Metal 4.1 CLI, **`6.8 ms`** warm / **`19.7-23.0 ms`** cold TTFT)* | **`288.5 tok/s`** *(**`36.8-37.2 ms` TTFT**, `2.06x`)* | **`278.8 tok/s`** *(**`124.0 ms` TTFT**)* | **`14,252-14,415`** / **`17,701 tok/s`** | **`0.48 s`** |
+| **Apple M5 Max (RAD Metal 4.1 + `Q8_TP` + `float4` Quad-Q8 RMSNorm + 8-SG FFN + `direct64` FA + 48GB `I8`)** | **`327.6 tok/s`** *(`319.5` Metal 4.1 CLI, **`6.4 ms`** short / **`19.7-23.0 ms`** cold TTFT)* | **`288.5 tok/s`** *(**`36.8-37.2 ms` TTFT**, `2.06x`)* | **`278.8 tok/s`** *(**`124.0 ms` TTFT**)* | **`14,252-14,415`** / **`22,704.9 tok/s`** | **`0.48 s`** |
 | Apple M5 Max (RAD Pre-Optimization) | `199.5 tok/s` | `140.2 tok/s` | `78.2 tok/s` | `6,724` / `12,274 tok/s` | `0.49 s` |
-| **Optimization Gain (M5 Max)** | **`+61.0%`** *(`2.1x` TTFT)* | **`2.06x`** | **`3.56x`** | **`2.14x`** / **`+44.2%`** | - |
+| **Optimization Gain (M5 Max)** | **`+61.0%`** *(`2.1x` TTFT)* | **`2.06x`** | **`3.56x`** | **`2.14x`** / **`+85.0%`** | - |
 | **Apple M4 Pro (Apple9 `simd16` FA + GPU+ANE FFN + `short4` `Q8_0_SOA`)** | **`156.2 tok/s`** *(**`25.6 ms` TTFT**, `2.62x` faster)* | **`155.4 tok/s`** *(**`213.7 ms` TTFT**, `2.20x` faster)* | **`152.1 tok/s`** *(**`843-851 ms` TTFT**, **`3.41x` faster**)* | **`2,480`** / **`2,579-2,602 tok/s`** *(`2.20x` / `3.41x`)* | `2.41 s` |
+
+### Qwen3.8-27B (UBTree + Native MTP) & Qwen3.6-35B-A3B (Native MoE MTP) on Apple M5 Max (Metal 4.1 NAX)
+
+Measured on Apple M5 Max (128 GB, `ctx=4096`) with native Metal 4.1 NAX `Q4_0_TP` stacked MoE kernels (`mtl_nax_llm_moe_gu_act_q4_tp`, 8-SG `mtl_nax_llm_moe_dn_q4_tp`, and grouped prefill), single-simdgroup 32-thread parallel top-k MoE routing (`mtl_llm_moe_route_topk_sg`, `7x` faster), 4-SG K-split `cdiv(n, 32)` NAX `b <= 16` verification (`mtl_nax_gemm_q4_0_tp_f16_b16`), 4-SG FP16 `mtl_gemm_f16_b16_1row` for GDN `alpha`/`beta` (`10x+` faster), and native Metal 4.1 NAX `matmul2d(32, 64, 128)` FlashAttention tree verification (`mtl_nax_llm_gqa_tree_d256`, **`2.65x`** speedup at 2K context; **`64/64`** exact greedy parity across all modes):
+
+| Model / Workload (`ctx=4096`, Apple M5 Max Metal 4.1 NAX) | AR Baseline | Native MTP (`K=4`) / UBTree (`N=16`) | Native MTP (`K=6`) / UBTree (`N=32`) | Speedup & Details |
+| --- | ---: | ---: | ---: | --- |
+| **Qwen3.6-35B-A3B Prefill (`pp512` / `pp2048`)** | `3,411.7` / `4,805.3` *(prev)* | **`3,559.8`** / **`4,995.1 tok/s`** | - | **`23.4 ms`** short TTFT (`26.5 -> 23.4 ms`) |
+| **Qwen3.6-35B-A3B No-Spec Decode (`tg128`)** | `96.2 tok/s` *(prev)* | **`137.5 tok/s`** | - | **`+42.9%`** via NAX `Q4_0_TP` MoE + 32-thread parallel top-k |
+| **Qwen3.6-35B-A3B Code / Math / Prose (MoE MTP)** | `137.5 tok/s` | **`218.7`** / **`215.4`** / **`182.1 tok/s`** | - | **`+38.9%`** Code (verify **`17.50 -> 11.95 ms`**, **`64/64` exact**) |
+| **Qwen3.6-35B-A3B Sampled (`T=1.0`) / Code Rewrite** | `137.5 tok/s` | **`224.4 tok/s`** (`K=4` Sampled) | **`575.9 tok/s`** (`K=6` Rewrite) | **`4.19x`** over AR (`+36.0%` vs prev `423.4 tok/s`) |
+| **Qwen3.8-27B Native MTP (`K=4` / `K=6` Code & Rewrite)** | `31.6 tok/s` (`1,663` `pp2048`) | **`79.0`** Code / **`74.0`** Math / **`56.0`** Prose / **`83.7`** Sampled | **`80.4`** Code / **`224.3 tok/s`** Rewrite | **`7.37x`** Rewrite, verify **`52.1 -> 38.3-40.1 ms`** (**`64/64` exact**) |
+| **Qwen3.8-27B UBTree Code / 2K Ctx / Math / Prose** | `31.6 tok/s` | **`150.3`** Code / **`155.7`** 2K / **`95.8`** Math / **`67.2`** Prose (`N=16`) | **`119.1 tok/s`** 2K Ctx (`N=32`, `+102.6%`) | **`4.93x`** at 2K ctx (**`2.65x`** vs prev `58.8`, `8.80ms` draft, `44.08ms` ver) |
 
 ### Apple M4 Pro (20-Core Apple9 Non-NAX + ANE), General LLMs & Native Low-Bit Kernels
 

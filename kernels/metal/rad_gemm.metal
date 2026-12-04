@@ -1097,54 +1097,59 @@ kernel void mtl_qkvrg_bf16_tail_b16(
     }
 }
 
-kernel void mtl_gemm_f32_b16(
-    const device float* W [[buffer(0)]],
+kernel void mtl_gemm_f16_b16_1row(
+    const device half* W [[buffer(0)]],
     const device float* X [[buffer(1)]],
     device float* Y [[buffer(2)]],
     constant GemmParams& p [[buffer(3)]],
     uint2 tgid [[threadgroup_position_in_grid]],
-    uint lane [[thread_index_in_threadgroup]]
+    uint tid [[thread_index_in_threadgroup]],
+    uint sg [[simdgroup_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]]
 ) {
-    int r0 = int(tgid.x) * 2;
-    int r1 = r0 + 1;
+    int row = int(tgid.x);
     int t0 = int(tgid.y) * 8;
     int nt = min(8, p.B - t0);
-    if (r0 >= p.n || nt <= 0) return;
-    bool has1 = (r1 < p.n);
+    if (row >= p.n || nt <= 0) return;
     int k4 = p.k >> 2;
-    const device float4* w0 = reinterpret_cast<const device float4*>(W + ulong(r0) * ulong(p.k));
-    const device float4* w1 = reinterpret_cast<const device float4*>(W + ulong(has1 ? r1 : r0) * ulong(p.k));
+    const device half4* w0 = reinterpret_cast<const device half4*>(W + ulong(row) * ulong(p.k));
     const device float4* x0 = reinterpret_cast<const device float4*>(X + ulong(t0 + 0) * ulong(p.k));
     const device float4* x1 = reinterpret_cast<const device float4*>(X + ulong(t0 + min(1, nt - 1)) * ulong(p.k));
     const device float4* x2 = reinterpret_cast<const device float4*>(X + ulong(t0 + min(2, nt - 1)) * ulong(p.k));
     const device float4* x3 = reinterpret_cast<const device float4*>(X + ulong(t0 + min(3, nt - 1)) * ulong(p.k));
-    const device float4* x4p = reinterpret_cast<const device float4*>(X + ulong(t0 + min(4, nt - 1)) * ulong(p.k));
+    const device float4* x4 = reinterpret_cast<const device float4*>(X + ulong(t0 + min(4, nt - 1)) * ulong(p.k));
     const device float4* x5 = reinterpret_cast<const device float4*>(X + ulong(t0 + min(5, nt - 1)) * ulong(p.k));
     const device float4* x6 = reinterpret_cast<const device float4*>(X + ulong(t0 + min(6, nt - 1)) * ulong(p.k));
     const device float4* x7 = reinterpret_cast<const device float4*>(X + ulong(t0 + min(7, nt - 1)) * ulong(p.k));
     float a0 = 0, a1 = 0, a2 = 0, a3 = 0, a4 = 0, a5 = 0, a6 = 0, a7 = 0;
-    float b0 = 0, b1 = 0, b2 = 0, b3 = 0, b4 = 0, b5 = 0, b6 = 0, b7 = 0;
-    for (int j = int(lane); j < k4; j += 32) {
-        float4 wa = w0[j];
-        float4 wb = w1[j];
-        float4 v0 = x0[j]; a0 += dot(wa, v0); b0 += dot(wb, v0);
-        if (nt > 1) { float4 v = x1[j]; a1 += dot(wa, v); b1 += dot(wb, v); }
-        if (nt > 2) { float4 v = x2[j]; a2 += dot(wa, v); b2 += dot(wb, v); }
-        if (nt > 3) { float4 v = x3[j]; a3 += dot(wa, v); b3 += dot(wb, v); }
-        if (nt > 4) { float4 v = x4p[j]; a4 += dot(wa, v); b4 += dot(wb, v); }
-        if (nt > 5) { float4 v = x5[j]; a5 += dot(wa, v); b5 += dot(wb, v); }
-        if (nt > 6) { float4 v = x6[j]; a6 += dot(wa, v); b6 += dot(wb, v); }
-        if (nt > 7) { float4 v = x7[j]; a7 += dot(wa, v); b7 += dot(wb, v); }
+    for (int j = int(tid); j < k4; j += 128) {
+        float4 wa = float4(w0[j]);
+        a0 += dot(wa, x0[j]);
+        if (nt > 1) a1 += dot(wa, x1[j]);
+        if (nt > 2) a2 += dot(wa, x2[j]);
+        if (nt > 3) a3 += dot(wa, x3[j]);
+        if (nt > 4) a4 += dot(wa, x4[j]);
+        if (nt > 5) a5 += dot(wa, x5[j]);
+        if (nt > 6) a6 += dot(wa, x6[j]);
+        if (nt > 7) a7 += dot(wa, x7[j]);
     }
-    float s0 = simd_sum(a0), t_0 = simd_sum(b0);
-    if (lane == 0u) { Y[ulong(t0 + 0) * ulong(p.n) + ulong(r0)] = s0; if (has1) Y[ulong(t0 + 0) * ulong(p.n) + ulong(r1)] = t_0; }
-    if (nt > 1) { float s = simd_sum(a1), tb = simd_sum(b1); if (lane == 0u) { Y[ulong(t0 + 1) * ulong(p.n) + ulong(r0)] = s; if (has1) Y[ulong(t0 + 1) * ulong(p.n) + ulong(r1)] = tb; } }
-    if (nt > 2) { float s = simd_sum(a2), tb = simd_sum(b2); if (lane == 0u) { Y[ulong(t0 + 2) * ulong(p.n) + ulong(r0)] = s; if (has1) Y[ulong(t0 + 2) * ulong(p.n) + ulong(r1)] = tb; } }
-    if (nt > 3) { float s = simd_sum(a3), tb = simd_sum(b3); if (lane == 0u) { Y[ulong(t0 + 3) * ulong(p.n) + ulong(r0)] = s; if (has1) Y[ulong(t0 + 3) * ulong(p.n) + ulong(r1)] = tb; } }
-    if (nt > 4) { float s = simd_sum(a4), tb = simd_sum(b4); if (lane == 0u) { Y[ulong(t0 + 4) * ulong(p.n) + ulong(r0)] = s; if (has1) Y[ulong(t0 + 4) * ulong(p.n) + ulong(r1)] = tb; } }
-    if (nt > 5) { float s = simd_sum(a5), tb = simd_sum(b5); if (lane == 0u) { Y[ulong(t0 + 5) * ulong(p.n) + ulong(r0)] = s; if (has1) Y[ulong(t0 + 5) * ulong(p.n) + ulong(r1)] = tb; } }
-    if (nt > 6) { float s = simd_sum(a6), tb = simd_sum(b6); if (lane == 0u) { Y[ulong(t0 + 6) * ulong(p.n) + ulong(r0)] = s; if (has1) Y[ulong(t0 + 6) * ulong(p.n) + ulong(r1)] = tb; } }
-    if (nt > 7) { float s = simd_sum(a7), tb = simd_sum(b7); if (lane == 0u) { Y[ulong(t0 + 7) * ulong(p.n) + ulong(r0)] = s; if (has1) Y[ulong(t0 + 7) * ulong(p.n) + ulong(r1)] = tb; } }
+    threadgroup float sm[4][8];
+    a0 = simd_sum(a0);
+    if (nt > 1) a1 = simd_sum(a1);
+    if (nt > 2) a2 = simd_sum(a2);
+    if (nt > 3) a3 = simd_sum(a3);
+    if (nt > 4) a4 = simd_sum(a4);
+    if (nt > 5) a5 = simd_sum(a5);
+    if (nt > 6) a6 = simd_sum(a6);
+    if (nt > 7) a7 = simd_sum(a7);
+    if (lane == 0u) {
+        sm[sg][0] = a0; sm[sg][1] = a1; sm[sg][2] = a2; sm[sg][3] = a3;
+        sm[sg][4] = a4; sm[sg][5] = a5; sm[sg][6] = a6; sm[sg][7] = a7;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (int(tid) < nt) {
+        Y[ulong(t0 + int(tid)) * ulong(p.n) + ulong(row)] = sm[0][tid] + sm[1][tid] + sm[2][tid] + sm[3][tid];
+    }
 }
 
 kernel void mtl_qkvrg_gemm_q4_b8_sg(

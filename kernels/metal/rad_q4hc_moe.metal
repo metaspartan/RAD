@@ -228,6 +228,108 @@ kernel void mtl_llm_shared_gate(
     for (int i = int(tid); i < p.n_embd; i += 256) pr[i] *= g;
 }
 
+kernel void mtl_llm_moe_route_topk_sg(
+    const device float* logits [[buffer(0)]],
+    const device float* bias [[buffer(1)]],
+    device int* d_itop [[buffer(2)]],
+    device float* d_wtop [[buffer(3)]],
+    constant MoeRouteParams& p [[buffer(4)]],
+    uint tgid [[threadgroup_position_in_grid]],
+    uint lane [[thread_index_in_simdgroup]]
+) {
+    int t = int(tgid);
+    if (t >= p.b_cnt) return;
+    const device float* lr = logits + ulong(t) * ulong(p.n_exp);
+    int n_slots = (p.n_exp + 31) >> 5;
+    float sp[16];
+    float ss[16];
+    if (p.use_sigmoid != 0) {
+        for (int j = 0; j < n_slots; ++j) {
+            int idx = int(lane) + (j << 5);
+            if (idx < p.n_exp) {
+                float pr = 1.0f / (1.0f + exp(-lr[idx]));
+                sp[j] = pr;
+                ss[j] = (p.has_bias != 0) ? (pr + bias[idx]) : pr;
+            } else {
+                sp[j] = 0.0f;
+                ss[j] = -1e30f;
+            }
+        }
+    } else {
+        float mx = -1e30f;
+        for (int j = 0; j < n_slots; ++j) {
+            int idx = int(lane) + (j << 5);
+            if (idx < p.n_exp) {
+                float v = lr[idx];
+                sp[j] = v;
+                mx = max(mx, v);
+            } else {
+                sp[j] = -1e30f;
+            }
+        }
+        float gmax = simd_max(mx);
+        float lsum = 0.0f;
+        for (int j = 0; j < n_slots; ++j) {
+            int idx = int(lane) + (j << 5);
+            if (idx < p.n_exp) {
+                float e = exp(sp[j] - gmax);
+                sp[j] = e;
+                lsum += e;
+            } else {
+                sp[j] = 0.0f;
+            }
+        }
+        float tot = simd_sum(lsum);
+        float inv = (tot > 0.0f) ? (1.0f / tot) : 0.0f;
+        for (int j = 0; j < n_slots; ++j) {
+            int idx = int(lane) + (j << 5);
+            if (idx < p.n_exp) {
+                float pr = sp[j] * inv;
+                sp[j] = pr;
+                ss[j] = (p.has_bias != 0) ? (pr + bias[idx]) : pr;
+            } else {
+                ss[j] = -1e30f;
+            }
+        }
+    }
+    int sel_i[16];
+    float sel_w[16];
+    for (int k = 0; k < p.topk; ++k) {
+        float lv = -1e30f;
+        int li = 0x7fffffff;
+        for (int j = 0; j < n_slots; ++j) {
+            if (ss[j] > lv) {
+                lv = ss[j];
+                li = int(lane) + (j << 5);
+            }
+        }
+        float gm = simd_max(lv);
+        int win = simd_min((lv == gm) ? li : 0x7fffffff);
+        int wlane = win & 31;
+        int wj = win >> 5;
+        float my_p = (int(lane) == wlane && wj < n_slots) ? sp[wj] : 0.0f;
+        float wp = simd_sum(my_p);
+        if (int(lane) == wlane && wj < n_slots) ss[wj] = -1e30f;
+        if (lane == 0u) {
+            sel_i[k] = win;
+            sel_w[k] = wp;
+        }
+    }
+    if (lane == 0u) {
+        float ssum = 0.0f;
+        if (p.norm_topk != 0) {
+            for (int k = 0; k < p.topk; ++k) ssum += sel_w[k];
+        }
+        float inv = (p.norm_topk != 0 && ssum > 0.0f) ? (p.scale / ssum) : p.scale;
+        device int* ito = d_itop + ulong(t) * ulong(p.topk);
+        device float* wto = d_wtop + ulong(t) * ulong(p.topk);
+        for (int k = 0; k < p.topk; ++k) {
+            ito[k] = sel_i[k];
+            wto[k] = sel_w[k] * inv;
+        }
+    }
+}
+
 kernel void mtl_llm_moe_route_topk(
     const device float* logits [[buffer(0)]],
     const device float* bias [[buffer(1)]],

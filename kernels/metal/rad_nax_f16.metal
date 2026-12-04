@@ -1524,9 +1524,8 @@ kernel void mtl_nax_gemm_q4_0_tp_f16_b16(
     int m_base = int(tgid.y) * 16;
     if (m_base >= p.B) return;
     int m_cnt = min(16, p.B - m_base);
-    int n_sub = int(sg >> 1);
-    int ks = int(sg & 1);
-    int n_tile = int(tgid.x) * 2 + n_sub;
+    int ks = int(sg);
+    int n_tile = int(tgid.x);
     int row_base = n_tile * 32;
     int nblk = p.k >> 5;
     ulong tile_bytes = ulong(nblk) * 576ul;
@@ -1542,18 +1541,20 @@ kernel void mtl_nax_gemm_q4_0_tp_f16_b16(
         auto acc = op.template get_destination_cooperative_tensor<nax_unqual_t<decltype(tA)>, nax_unqual_t<decltype(ct_b)>, float>();
         for (ushort e = 0; e < acc.get_capacity(); ++e) acc[e] = 0.0f;
 
-        int b = ks;
-        if (b < nblk) {
-            const device uchar* bp = tbase + ulong(b) * 576ul;
+        int chunk = (nblk + 3) >> 2;
+        int b0 = ks * chunk;
+        int b1 = min(nblk, b0 + chunk);
+        if (b0 < b1) {
+            const device uchar* bp = tbase + ulong(b0) * 576ul;
             uint4 wv = reinterpret_cast<const device uint4*>(bp)[lane];
             half4 dw = reinterpret_cast<const device half4*>(bp + 512ul)[cy];
-            for (; b < nblk; b += 2) {
+            for (int b = b0; b < b1; ++b) {
                 uint w[4] = {wv.x, wv.y, wv.z, wv.w};
                 half d[4] = {dw.x, dw.y, dw.z, dw.w};
                 uint4 wv_next;
                 half4 dw_next;
-                if (b + 2 < nblk) {
-                    const device uchar* bp_next = tbase + ulong(b + 2) * 576ul;
+                if (b + 1 < b1) {
+                    const device uchar* bp_next = tbase + ulong(b + 1) * 576ul;
                     wv_next = reinterpret_cast<const device uint4*>(bp_next)[lane];
                     dw_next = reinterpret_cast<const device half4*>(bp_next + 512ul)[cy];
                 }
@@ -1578,9 +1579,9 @@ kernel void mtl_nax_gemm_q4_0_tp_f16_b16(
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
     if (row_base + int(lane) < p.n) {
-        int b0 = n_sub * 2;
-        for (int lm = ks; lm < m_cnt; lm += 2) {
-            Y[ulong(m_base + lm) * ulong(p.n) + ulong(row_base + int(lane))] = sm_p[b0][lm * 32 + int(lane)] + sm_p[b0 + 1][lm * 32 + int(lane)];
+        for (int lm = ks; lm < m_cnt; lm += 4) {
+            int off = lm * 32 + int(lane);
+            Y[ulong(m_base + lm) * ulong(p.n) + ulong(row_base + int(lane))] = (sm_p[0][off] + sm_p[1][off]) + (sm_p[2][off] + sm_p[3][off]);
         }
     }
 }
