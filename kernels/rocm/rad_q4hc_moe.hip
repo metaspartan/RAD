@@ -1059,8 +1059,12 @@ int rad_llm_moe_dn_q4_0(hipStream_t s, const uint8_t* w_down_exps, const void* a
     return 0;
 }
 
+extern "C" void rad_rocm_invalidate_xi8(const void* xq);
+extern "C" int rad_rocm_flux_adaln_m2_try(hipStream_t s, const float* x, const float* mod_vec, void* q8_out, int dim, int seq_len, float eps);
 int rad_flux_adaln_mod_q8(hipStream_t s, const float* x, const float* mod_vec, float* y, void* q8_out, int dim, int seq_len, float eps, int mode, int write_q8) {
     int do_q8 = (write_q8 != 0 && q8_out != nullptr && (dim & 31) == 0 && dim <= 8192) ? 1 : 0;
+    if (do_q8 && mode == 2 && rad_rocm_flux_adaln_m2_try(s, x, mod_vec, q8_out, dim, seq_len, eps)) return 0;
+    if (do_q8) rad_rocm_invalidate_xi8(q8_out);
     rad_flux_adaln_mod_q8_k<<<dim3(seq_len), dim3(256), 0, s>>>(
         x, mod_vec, y, reinterpret_cast<q8_1_blk_qm*>(q8_out), dim, seq_len, eps, mode, do_q8);
     return 0;

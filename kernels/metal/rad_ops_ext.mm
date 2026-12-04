@@ -1236,7 +1236,7 @@ int rad_flux_bidir_attn(hipStream_t s, const float* q, const float* k, const flo
         struct RadFluxAttnH16Params { int q_len; int kv_len; int q_pad; int kv_pad; int n_head; int dh; int is_causal; };
         RadFluxAttnH16Params ap{seq_len, seq_len, seq_pad, seq_pad, n_head, 128, 0};
         const void* abufs[4] = {qh, kh, vh, out};
-        rad_mtl_dispatch(s, "mtl_rad_flux_bidir_attn_h16_32x32", (uint32_t)n_head, cdiv(seq_len, 32), 1, 128, 1, 1, abufs, 4, &ap, sizeof(ap));
+        rad_mtl_dispatch(s, "mtl_rad_flux_bidir_attn_h16_32x32", (uint32_t)n_head, cdiv(seq_len, 64), 1, 256, 1, 1, abufs, 4, &ap, sizeof(ap));
         return 0;
     }
     const void* bufs[4] = {q, k, v, out};
@@ -1267,7 +1267,7 @@ int rad_flux_cross_attn(hipStream_t s, const float* q, const float* k, const flo
         struct RadFluxAttnH16Params { int q_len; int kv_len; int q_pad; int kv_pad; int n_head; int dh; int is_causal; };
         RadFluxAttnH16Params ap{q_len, kv_len, q_pad, kv_pad, n_head, 128, is_causal};
         const void* abufs[4] = {qh, kh, vh, out};
-        rad_mtl_dispatch(s, "mtl_rad_flux_bidir_attn_h16_32x32", (uint32_t)n_head, cdiv(q_len, 32), 1, 128, 1, 1, abufs, 4, &ap, sizeof(ap));
+        rad_mtl_dispatch(s, "mtl_rad_flux_bidir_attn_h16_32x32", (uint32_t)n_head, cdiv(q_len, 64), 1, 256, 1, 1, abufs, 4, &ap, sizeof(ap));
         return 0;
     }
     const void* bufs[4] = {q, k, v, out};

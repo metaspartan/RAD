@@ -1237,7 +1237,11 @@ int rad_flux_gated_res_add(void* s_v, float* x, const float* a, const float* b_i
     rad_flux_gated_res_add_k<<<dim3((d4 + 255) / 256, seq_len), dim3(256), 0, s>>>(x, a, b_in, gate, d, seq_len, use_tanh);
     return 0;
 }
+extern "C" void rad_cu_set_flux_mode(int v);
+extern "C" int rad_cu_alloc_xi8(const void* xq, int k, int b, int8_t** out_xi8, float** out_sx);
+extern "C" int rad_cu_consume_i32_tag(const void* ptr, const float** out_sw, const float** out_sx);
 int rad_flux_qk_norm_rope(void* s_v, float* q, float* k, const float* norm_q, const float* norm_k, const float* cos_tbl, const float* sin_tbl, int seq_len, int n_head, int dh, float eps) {
+    rad_cu_set_flux_mode(1);
     cudaStream_t s = (cudaStream_t)s_v;
     bool force_inplace = (eps < 0.0f);
     if (force_inplace) eps = -eps;
@@ -1549,9 +1553,84 @@ static CuVaeW8Entry get_cu_vae_wi8(cudaStream_t s, const float* w, int cout, int
     return ent;
 }
 
+__global__ void rad_flux_swiglu_to_i8_cu_k(
+    const void* __restrict__ x_in,
+    const float* __restrict__ sw,
+    const float* __restrict__ sx_in,
+    int8_t* __restrict__ xi8,
+    float* __restrict__ sx_out,
+    float* __restrict__ out_f32,
+    int inner_dim,
+    int seq_len,
+    int write_i8,
+    int is_i32)
+{
+    int row = blockIdx.x;
+    if (row >= seq_len) return;
+    int tid = threadIdx.x, lane = tid & 31, wid = tid >> 5;
+    __shared__ half sm_act[16384];
+    __shared__ float sm_red[8];
+    float sx_r = is_i32 ? sx_in[row] : 1.0f;
+    size_t base = (size_t)row * (size_t)(inner_dim * 2);
+    float mx = 0.0f;
+    for (int c = tid; c < inner_dim; c += 256) {
+        float g, u;
+        if (is_i32) {
+            const int32_t* xi = reinterpret_cast<const int32_t*>(x_in);
+            g = (float)xi[base + c] * (sw[c] * sx_r);
+            u = (float)xi[base + inner_dim + c] * (sw[inner_dim + c] * sx_r);
+        } else {
+            const float* xf = reinterpret_cast<const float*>(x_in);
+            g = xf[base + c];
+            u = xf[base + inner_dim + c];
+        }
+        float act = (g / (1.0f + expf(-g))) * u;
+        if (!write_i8) {
+            out_f32[(size_t)row * inner_dim + c] = act;
+        } else {
+            if (act > 65000.0f) act = 65000.0f;
+            else if (act < -65000.0f) act = -65000.0f;
+            sm_act[c] = __float2half(act);
+            mx = fmaxf(mx, fabsf(act));
+        }
+    }
+    if (!write_i8) return;
+    for (int off = 16; off > 0; off >>= 1) mx = fmaxf(mx, __shfl_xor_sync(0xffffffffu, mx, off));
+    if (lane == 0) sm_red[wid] = mx;
+    __syncthreads();
+    if (wid == 0) {
+        float m = (lane < 8) ? sm_red[lane] : 0.0f;
+        for (int off = 4; off > 0; off >>= 1) m = fmaxf(m, __shfl_xor_sync(0xffffffffu, m, off));
+        if (lane == 0) {
+            sm_red[0] = (m > 1e-8f) ? (127.0f / m) : 0.0f;
+            sx_out[row] = (m > 1e-8f) ? (m * (1.0f / 127.0f)) : 0.0f;
+        }
+    }
+    __syncthreads();
+    float inv = sm_red[0];
+    int8_t* dst = xi8 + (size_t)row * inner_dim;
+    for (int c = tid; c < inner_dim; c += 256) {
+        int q = __float2int_rn(__half2float(sm_act[c]) * inv);
+        if (q > 127) q = 127; else if (q < -127) q = -127;
+        dst[c] = (int8_t)q;
+    }
+}
+
 int rad_flux_swiglu_split(void* s_v, const float* x, float* out_f32, void* out_q8, int inner_dim, int seq_len, int write_q8) {
-    if (write_q8 != 0) rad_cu_invalidate_xi8(out_q8);
     cudaStream_t s = (cudaStream_t)s_v;
+    const float* sw = nullptr;
+    const float* sx_in = nullptr;
+    int is_i32 = rad_cu_consume_i32_tag(x, &sw, &sx_in);
+    if ((is_i32 || (write_q8 != 0 && seq_len >= 64)) && inner_dim <= 16384 && (inner_dim & 31) == 0) {
+        int do_i8 = (write_q8 != 0 && seq_len >= 64) ? 1 : 0;
+        int8_t* xi8 = nullptr;
+        float* sx_out = nullptr;
+        if (do_i8) rad_cu_alloc_xi8(out_q8, inner_dim, seq_len, &xi8, &sx_out);
+        else if (write_q8 != 0) rad_cu_invalidate_xi8(out_q8);
+        rad_flux_swiglu_to_i8_cu_k<<<dim3(seq_len), dim3(256), 0, s>>>(x, sw, sx_in, xi8, sx_out, out_f32, inner_dim, seq_len, do_i8, is_i32);
+        return 0;
+    }
+    if (write_q8 != 0) rad_cu_invalidate_xi8(out_q8);
     int nblk = inner_dim >> 5;
     rad_flux_swiglu_split_k<<<dim3((nblk + 3) / 4, seq_len), dim3(128), 0, s>>>(x, out_f32, reinterpret_cast<q8_1_blk_cu*>(out_q8), inner_dim, seq_len, write_q8);
     return 0;
@@ -1582,6 +1661,7 @@ int rad_vae_groupnorm_silu(void* s_v, const float* x, const float* w, const floa
     return 0;
 }
 int rad_vae_conv2d(void* s_v, const float* x, const float* weight, const float* bias, float* y, int cin, int cout, int hin, int win, int hout, int wout, int kh, int kw, int stride, int pad) {
+    rad_cu_set_flux_mode(0);
     cudaStream_t s = (cudaStream_t)s_v;
     int k_raw = cin * kh * kw;
     if (cout >= 64 && (cout & 3) == 0 && (hout * wout) >= 256 && k_raw >= 128) {

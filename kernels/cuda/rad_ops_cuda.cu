@@ -1626,12 +1626,22 @@ int rad_bf16_to_f32(void* s_v, const uint16_t* src, float* dst, size_t n) {
 static const void* g_cu_xi8_tag = nullptr;
 static int g_cu_xi8_k = 0;
 static int g_cu_xi8_b = 0;
+static int g_cu_flux_mode = 0;
+static const void* g_cu_i32_tag = nullptr;
+static const float* g_cu_i32_sw = nullptr;
+static const float* g_cu_i32_sx = nullptr;
 
-extern "C" void rad_cu_invalidate_xi8(const void* xq) {
-    if (xq == nullptr || xq == g_cu_xi8_tag) {
-        g_cu_xi8_tag = nullptr;
-    }
+extern "C" void rad_cu_set_flux_mode(int v) { g_cu_flux_mode = v; if (v == 0) g_cu_i32_tag = nullptr; }
+extern "C" int rad_cu_alloc_xi8(const void* xq, int k, int b, int8_t** out_xi8, float** out_sx) {
+    *out_xi8 = grow_typed(g_cu_tmp_xi8, g_cu_tmp_xi8_cap, (size_t)b * k);
+    *out_sx = grow_typed(g_cu_tmp_sx, g_cu_tmp_sx_cap, (size_t)b);
+    g_cu_xi8_tag = xq; g_cu_xi8_k = k; g_cu_xi8_b = b; return 1;
 }
+extern "C" int rad_cu_consume_i32_tag(const void* ptr, const float** out_sw, const float** out_sx) {
+    if (g_cu_i32_tag != nullptr && g_cu_i32_tag == ptr) { *out_sw = g_cu_i32_sw; *out_sx = g_cu_i32_sx; g_cu_i32_tag = nullptr; return 1; }
+    return 0;
+}
+extern "C" void rad_cu_invalidate_xi8(const void* xq) { if (xq == nullptr || xq == g_cu_xi8_tag) g_cu_xi8_tag = nullptr; }
 
 extern "C" void rad_cu_vae_i8_cache_clear();
 
@@ -1706,6 +1716,10 @@ int rad_gemm_q4_0_wmma(void* s_v, const uint8_t* w, const void* xq, float* y, in
                 &beta_i,
                 yi32, CUDA_R_32I, n,
                 CUBLAS_COMPUTE_32I, CUBLAS_GEMM_DEFAULT_TENSOR_OP);
+            if (g_cu_flux_mode != 0 && n >= 16384 && n <= 32768 && b >= 64) {
+                g_cu_i32_tag = y; g_cu_i32_sw = we.sw; g_cu_i32_sx = sx;
+                return 0;
+            }
             int n4 = n >> 2;
             cu_dequant_i32_to_f32_k<<<dim3((n4 + 255) / 256, b), dim3(256), 0, s>>>(yi32, we.sw, sx, y, n, b);
             return 0;
@@ -1777,6 +1791,10 @@ int rad_gemm_q8_0_sudot4(void* s_v, const uint8_t* w, const void* xq, float* y, 
                 &beta_i,
                 yi32, CUDA_R_32I, n,
                 CUBLAS_COMPUTE_32I, CUBLAS_GEMM_DEFAULT_TENSOR_OP);
+            if (g_cu_flux_mode != 0 && n >= 16384 && n <= 32768 && b >= 64) {
+                g_cu_i32_tag = y; g_cu_i32_sw = we.sw; g_cu_i32_sx = sx;
+                return 0;
+            }
             int n4 = n >> 2;
             cu_dequant_i32_to_f32_k<<<dim3((n4 + 255) / 256, b), dim3(256), 0, s>>>(yi32, we.sw, sx, y, n, b);
             return 0;
@@ -1962,6 +1980,8 @@ int rad_cache_clear() {
     g_cu_q4_i8_cache.clear();
     g_cu_q4_i8_bytes = 0;
     g_cu_xi8_tag = nullptr;
+    g_cu_flux_mode = 0;
+    g_cu_i32_tag = nullptr;
     rad_cu_vae_i8_cache_clear();
     return 0;
 }

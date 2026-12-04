@@ -45,22 +45,25 @@ kernel void mtl_nax_moe_gu_grouped_tp_f16_fast(
     if (nt == 1) {
         const device half4* x0 = reinterpret_cast<const device half4*>(x_sorted + ulong(m0) * ulong(p.k));
         float a0[4] = {0.0f, 0.0f, 0.0f, 0.0f};
-        int b = ks;
-        if (b < nblk_k) {
+        int chunk = (nblk_k + 1) >> 1;
+        int b0 = ks * chunk;
+        int b1 = min(nblk_k, b0 + chunk);
+        int b = b0;
+        if (b < b1) {
             const device uchar* bp = tbase + ulong(b) * 576ul;
             uint4 wv = reinterpret_cast<const device uint4*>(bp)[lane];
             half4 dw = reinterpret_cast<const device half4*>(bp + 512ul)[cy];
             half4 xl0 = x0[b * 8 + cx];
             half4 xh0 = x0[b * 8 + 4 + cx];
-            for (; b < nblk_k; b += 2) {
+            for (; b < b1; ++b) {
                 uint4 wv_next;
                 half4 dw_next, xl0_next, xh0_next;
-                if (b + 2 < nblk_k) {
-                    const device uchar* bpn = tbase + ulong(b + 2) * 576ul;
+                if (b + 1 < b1) {
+                    const device uchar* bpn = tbase + ulong(b + 1) * 576ul;
                     wv_next = reinterpret_cast<const device uint4*>(bpn)[lane];
                     dw_next = reinterpret_cast<const device half4*>(bpn + 512ul)[cy];
-                    xl0_next = x0[(b + 2) * 8 + cx];
-                    xh0_next = x0[(b + 2) * 8 + 4 + cx];
+                    xl0_next = x0[(b + 1) * 8 + cx];
+                    xh0_next = x0[(b + 1) * 8 + 4 + cx];
                 }
                 half2 h0 = (xl0.xy + xl0.zw) + (xh0.xy + xh0.zw);
                 half sx0 = half(-8.0h) * (h0.x + h0.y);
@@ -97,22 +100,25 @@ kernel void mtl_nax_moe_gu_grouped_tp_f16_fast(
         const device half4* x1 = reinterpret_cast<const device half4*>(x_sorted + ulong(m0 + 1) * ulong(p.k));
         float a0[4] = {0.0f, 0.0f, 0.0f, 0.0f};
         float a1[4] = {0.0f, 0.0f, 0.0f, 0.0f};
-        int b = ks;
-        if (b < nblk_k) {
+        int chunk = (nblk_k + 1) >> 1;
+        int b0 = ks * chunk;
+        int b1 = min(nblk_k, b0 + chunk);
+        int b = b0;
+        if (b < b1) {
             const device uchar* bp = tbase + ulong(b) * 576ul;
             uint4 wv = reinterpret_cast<const device uint4*>(bp)[lane];
             half4 dw = reinterpret_cast<const device half4*>(bp + 512ul)[cy];
             half4 xl0 = x0[b * 8 + cx], xh0 = x0[b * 8 + 4 + cx];
             half4 xl1 = x1[b * 8 + cx], xh1 = x1[b * 8 + 4 + cx];
-            for (; b < nblk_k; b += 2) {
+            for (; b < b1; ++b) {
                 uint4 wv_next;
                 half4 dw_next, xl0_next, xh0_next, xl1_next, xh1_next;
-                if (b + 2 < nblk_k) {
-                    const device uchar* bpn = tbase + ulong(b + 2) * 576ul;
+                if (b + 1 < b1) {
+                    const device uchar* bpn = tbase + ulong(b + 1) * 576ul;
                     wv_next = reinterpret_cast<const device uint4*>(bpn)[lane];
                     dw_next = reinterpret_cast<const device half4*>(bpn + 512ul)[cy];
-                    xl0_next = x0[(b + 2) * 8 + cx]; xh0_next = x0[(b + 2) * 8 + 4 + cx];
-                    xl1_next = x1[(b + 2) * 8 + cx]; xh1_next = x1[(b + 2) * 8 + 4 + cx];
+                    xl0_next = x0[(b + 1) * 8 + cx]; xh0_next = x0[(b + 1) * 8 + 4 + cx];
+                    xl1_next = x1[(b + 1) * 8 + cx]; xh1_next = x1[(b + 1) * 8 + 4 + cx];
                 }
                 half2 h0 = (xl0.xy + xl0.zw) + (xh0.xy + xh0.zw);
                 half2 h1 = (xl1.xy + xl1.zw) + (xh1.xy + xh1.zw);
@@ -168,8 +174,11 @@ kernel void mtl_nax_moe_gu_grouped_tp_f16_fast(
         float a1[4] = {0.0f, 0.0f, 0.0f, 0.0f};
         float a2[4] = {0.0f, 0.0f, 0.0f, 0.0f};
         float a3[4] = {0.0f, 0.0f, 0.0f, 0.0f};
-        int b = ks;
-        if (b < nblk_k) {
+        int chunk = (nblk_k + 1) >> 1;
+        int b0 = ks * chunk;
+        int b1 = min(nblk_k, b0 + chunk);
+        int b = b0;
+        if (b < b1) {
             const device uchar* bp = tbase + ulong(b) * 576ul;
             uint4 wv = reinterpret_cast<const device uint4*>(bp)[lane];
             half4 dw = reinterpret_cast<const device half4*>(bp + 512ul)[cy];
@@ -177,14 +186,14 @@ kernel void mtl_nax_moe_gu_grouped_tp_f16_fast(
             half4 xl1 = x1[b * 8 + cx], xh1 = x1[b * 8 + 4 + cx];
             half4 xl2 = x2[b * 8 + cx], xh2 = x2[b * 8 + 4 + cx];
             half4 xl3 = x3[b * 8 + cx], xh3 = x3[b * 8 + 4 + cx];
-            for (; b < nblk_k; b += 2) {
+            for (; b < b1; ++b) {
                 uint4 wv_next;
                 half4 dw_next, xl0_n, xh0_n, xl1_n, xh1_n, xl2_n, xh2_n, xl3_n, xh3_n;
-                if (b + 2 < nblk_k) {
-                    const device uchar* bpn = tbase + ulong(b + 2) * 576ul;
+                if (b + 1 < b1) {
+                    const device uchar* bpn = tbase + ulong(b + 1) * 576ul;
                     wv_next = reinterpret_cast<const device uint4*>(bpn)[lane];
                     dw_next = reinterpret_cast<const device half4*>(bpn + 512ul)[cy];
-                    int nb = (b + 2) * 8 + cx;
+                    int nb = (b + 1) * 8 + cx;
                     xl0_n = x0[nb]; xh0_n = x0[nb + 4];
                     xl1_n = x1[nb]; xh1_n = x1[nb + 4];
                     xl2_n = x2[nb]; xh2_n = x2[nb + 4];
@@ -251,18 +260,21 @@ kernel void mtl_nax_moe_gu_grouped_tp_f16_fast(
         m0 = exp_offsets[exp_id] + t0;
         for (ushort e = 0; e < acc.get_capacity(); ++e) acc[e] = 0.0f;
 
-        int b = ks;
-        if (b < nblk_k) {
+        int chunk = (nblk_k + 1) >> 1;
+        int b0 = ks * chunk;
+        int b1 = min(nblk_k, b0 + chunk);
+        int b = b0;
+        if (b < b1) {
             const device uchar* bp = tbase + ulong(b) * 576ul;
             uint4 wv = reinterpret_cast<const device uint4*>(bp)[lane];
             half4 dw = reinterpret_cast<const device half4*>(bp + 512ul)[cy];
-            for (; b < nblk_k; b += 2) {
+            for (; b < b1; ++b) {
                 uint w[4] = {wv.x, wv.y, wv.z, wv.w};
                 half d[4] = {dw.x, dw.y, dw.z, dw.w};
                 uint4 wv_next;
                 half4 dw_next;
-                if (b + 2 < nblk_k) {
-                    const device uchar* bp_next = tbase + ulong(b + 2) * 576ul;
+                if (b + 1 < b1) {
+                    const device uchar* bp_next = tbase + ulong(b + 1) * 576ul;
                     wv_next = reinterpret_cast<const device uint4*>(bp_next)[lane];
                     dw_next = reinterpret_cast<const device half4*>(bp_next + 512ul)[cy];
                 }
@@ -336,20 +348,23 @@ kernel void mtl_nax_moe_dn_grouped_tp_f16_fast(
     if (nt == 1) {
         const device half4* x0 = reinterpret_cast<const device half4*>(act_sorted + ulong(m0) * ulong(p.n_ff));
         float a0[4] = {0.0f, 0.0f, 0.0f, 0.0f};
-        int b = int(sg);
-        if (b < nblk_ff) {
+        int chunk = (nblk_ff + 3) >> 2;
+        int b0 = int(sg) * chunk;
+        int b1 = min(nblk_ff, b0 + chunk);
+        int b = b0;
+        if (b < b1) {
             const device uchar* bp = tbase + ulong(b) * 576ul;
             uint4 wv = reinterpret_cast<const device uint4*>(bp)[lane];
             half4 dw = reinterpret_cast<const device half4*>(bp + 512ul)[cy];
             half4 xl0 = x0[b * 8 + cx], xh0 = x0[b * 8 + 4 + cx];
-            for (; b < nblk_ff; b += 4) {
+            for (; b < b1; ++b) {
                 uint4 wv_next;
                 half4 dw_next, xl0_next, xh0_next;
-                if (b + 4 < nblk_ff) {
-                    const device uchar* bpn = tbase + ulong(b + 4) * 576ul;
+                if (b + 1 < b1) {
+                    const device uchar* bpn = tbase + ulong(b + 1) * 576ul;
                     wv_next = reinterpret_cast<const device uint4*>(bpn)[lane];
                     dw_next = reinterpret_cast<const device half4*>(bpn + 512ul)[cy];
-                    xl0_next = x0[(b + 4) * 8 + cx]; xh0_next = x0[(b + 4) * 8 + 4 + cx];
+                    xl0_next = x0[(b + 1) * 8 + cx]; xh0_next = x0[(b + 1) * 8 + 4 + cx];
                 }
                 half2 h0 = (xl0.xy + xl0.zw) + (xh0.xy + xh0.zw);
                 half sx0 = half(-8.0h) * (h0.x + h0.y);
@@ -389,22 +404,25 @@ kernel void mtl_nax_moe_dn_grouped_tp_f16_fast(
         const device half4* x1 = reinterpret_cast<const device half4*>(act_sorted + ulong(m0 + 1) * ulong(p.n_ff));
         float a0[4] = {0.0f, 0.0f, 0.0f, 0.0f};
         float a1[4] = {0.0f, 0.0f, 0.0f, 0.0f};
-        int b = int(sg);
-        if (b < nblk_ff) {
+        int chunk = (nblk_ff + 3) >> 2;
+        int b0 = int(sg) * chunk;
+        int b1 = min(nblk_ff, b0 + chunk);
+        int b = b0;
+        if (b < b1) {
             const device uchar* bp = tbase + ulong(b) * 576ul;
             uint4 wv = reinterpret_cast<const device uint4*>(bp)[lane];
             half4 dw = reinterpret_cast<const device half4*>(bp + 512ul)[cy];
             half4 xl0 = x0[b * 8 + cx], xh0 = x0[b * 8 + 4 + cx];
             half4 xl1 = x1[b * 8 + cx], xh1 = x1[b * 8 + 4 + cx];
-            for (; b < nblk_ff; b += 4) {
+            for (; b < b1; ++b) {
                 uint4 wv_next;
                 half4 dw_next, xl0_next, xh0_next, xl1_next, xh1_next;
-                if (b + 4 < nblk_ff) {
-                    const device uchar* bpn = tbase + ulong(b + 4) * 576ul;
+                if (b + 1 < b1) {
+                    const device uchar* bpn = tbase + ulong(b + 1) * 576ul;
                     wv_next = reinterpret_cast<const device uint4*>(bpn)[lane];
                     dw_next = reinterpret_cast<const device half4*>(bpn + 512ul)[cy];
-                    xl0_next = x0[(b + 4) * 8 + cx]; xh0_next = x0[(b + 4) * 8 + 4 + cx];
-                    xl1_next = x1[(b + 4) * 8 + cx]; xh1_next = x1[(b + 4) * 8 + 4 + cx];
+                    xl0_next = x0[(b + 1) * 8 + cx]; xh0_next = x0[(b + 1) * 8 + 4 + cx];
+                    xl1_next = x1[(b + 1) * 8 + cx]; xh1_next = x1[(b + 1) * 8 + 4 + cx];
                 }
                 half2 h0 = (xl0.xy + xl0.zw) + (xh0.xy + xh0.zw);
                 half2 h1 = (xl1.xy + xl1.zw) + (xh1.xy + xh1.zw);
@@ -466,8 +484,11 @@ kernel void mtl_nax_moe_dn_grouped_tp_f16_fast(
         float a1[4] = {0.0f, 0.0f, 0.0f, 0.0f};
         float a2[4] = {0.0f, 0.0f, 0.0f, 0.0f};
         float a3[4] = {0.0f, 0.0f, 0.0f, 0.0f};
-        int b = int(sg);
-        if (b < nblk_ff) {
+        int chunk = (nblk_ff + 3) >> 2;
+        int b0 = int(sg) * chunk;
+        int b1 = min(nblk_ff, b0 + chunk);
+        int b = b0;
+        if (b < b1) {
             const device uchar* bp = tbase + ulong(b) * 576ul;
             uint4 wv = reinterpret_cast<const device uint4*>(bp)[lane];
             half4 dw = reinterpret_cast<const device half4*>(bp + 512ul)[cy];
@@ -475,14 +496,14 @@ kernel void mtl_nax_moe_dn_grouped_tp_f16_fast(
             half4 xl1 = x1[b * 8 + cx], xh1 = x1[b * 8 + 4 + cx];
             half4 xl2 = x2[b * 8 + cx], xh2 = x2[b * 8 + 4 + cx];
             half4 xl3 = x3[b * 8 + cx], xh3 = x3[b * 8 + 4 + cx];
-            for (; b < nblk_ff; b += 4) {
+            for (; b < b1; ++b) {
                 uint4 wv_next;
                 half4 dw_next, xl0_n, xh0_n, xl1_n, xh1_n, xl2_n, xh2_n, xl3_n, xh3_n;
-                if (b + 4 < nblk_ff) {
-                    const device uchar* bpn = tbase + ulong(b + 4) * 576ul;
+                if (b + 1 < b1) {
+                    const device uchar* bpn = tbase + ulong(b + 1) * 576ul;
                     wv_next = reinterpret_cast<const device uint4*>(bpn)[lane];
                     dw_next = reinterpret_cast<const device half4*>(bpn + 512ul)[cy];
-                    int nb = (b + 4) * 8 + cx;
+                    int nb = (b + 1) * 8 + cx;
                     xl0_n = x0[nb]; xh0_n = x0[nb + 4];
                     xl1_n = x1[nb]; xh1_n = x1[nb + 4];
                     xl2_n = x2[nb]; xh2_n = x2[nb + 4];
@@ -553,18 +574,21 @@ kernel void mtl_nax_moe_dn_grouped_tp_f16_fast(
         m0 = exp_offsets[exp_id] + t0;
         for (ushort e = 0; e < acc.get_capacity(); ++e) acc[e] = 0.0f;
 
-        int b = int(sg);
-        if (b < nblk_ff) {
+        int chunk = (nblk_ff + 3) >> 2;
+        int b0 = int(sg) * chunk;
+        int b1 = min(nblk_ff, b0 + chunk);
+        int b = b0;
+        if (b < b1) {
             const device uchar* bp = tbase + ulong(b) * 576ul;
             uint4 wv = reinterpret_cast<const device uint4*>(bp)[lane];
             half4 dw = reinterpret_cast<const device half4*>(bp + 512ul)[cy];
-            for (; b < nblk_ff; b += 4) {
+            for (; b < b1; ++b) {
                 uint w[4] = {wv.x, wv.y, wv.z, wv.w};
                 half d[4] = {dw.x, dw.y, dw.z, dw.w};
                 uint4 wv_next;
                 half4 dw_next;
-                if (b + 4 < nblk_ff) {
-                    const device uchar* bpn = tbase + ulong(b + 4) * 576ul;
+                if (b + 1 < b1) {
+                    const device uchar* bpn = tbase + ulong(b + 1) * 576ul;
                     wv_next = reinterpret_cast<const device uint4*>(bpn)[lane];
                     dw_next = reinterpret_cast<const device half4*>(bpn + 512ul)[cy];
                 }

@@ -1247,7 +1247,10 @@ int rad_flux_gated_res_add(hipStream_t s, float* x, const float* a, const float*
     rad_flux_gated_res_add_k<<<dim3((d4 + 255) / 256, seq_len), dim3(256), 0, s>>>(x, a, b_in, gate, d, seq_len, use_tanh);
     return 0;
 }
+extern "C" void rad_rocm_set_flux_mode(int v);
+extern "C" int rad_rocm_flux_swiglu_try(hipStream_t s, const float* x, float* out_f32, void* out_q8, int inner_dim, int seq_len, int write_q8);
 int rad_flux_qk_norm_rope(hipStream_t s, float* q, float* k, const float* norm_q, const float* norm_k, const float* cos_tbl, const float* sin_tbl, int seq_len, int n_head, int dh, float eps) {
+    rad_rocm_set_flux_mode(1);
     bool force_inplace = (eps < 0.0f);
     if (force_inplace) eps = -eps;
     if (!force_inplace && (dh == 128 || dh == 64)) {
@@ -1324,6 +1327,7 @@ extern "C" void rad_rocm_invalidate_xi8(const void* xq);
 extern "C" int rad_rocm_vae_conv2d_w8a8(hipStream_t s, const float* x, const float* weight, const float* bias, float* y, int cin, int cout, int hin, int win, int hout, int wout, int kh, int kw, int stride, int pad);
 
 int rad_flux_swiglu_split(hipStream_t s, const float* x, float* out_f32, void* out_q8, int inner_dim, int seq_len, int write_q8) {
+    if (rad_rocm_flux_swiglu_try(s, x, out_f32, out_q8, inner_dim, seq_len, write_q8)) return 0;
     if (write_q8 != 0) rad_rocm_invalidate_xi8(out_q8);
     int nblk = inner_dim >> 5;
     rad_flux_swiglu_split_k<<<dim3((nblk + 3) / 4, seq_len), dim3(128), 0, s>>>(x, out_f32, reinterpret_cast<q8_1_blk_flux*>(out_q8), inner_dim, seq_len, write_q8);
@@ -1352,6 +1356,7 @@ int rad_vae_groupnorm_silu(hipStream_t s, const float* x, const float* w, const 
     return 0;
 }
 int rad_vae_conv2d(hipStream_t s, const float* x, const float* weight, const float* bias, float* y, int cin, int cout, int hin, int win, int hout, int wout, int kh, int kw, int stride, int pad) {
+    rad_rocm_set_flux_mode(0);
     if (rad_rocm_vae_conv2d_w8a8(s, x, weight, bias, y, cin, cout, hin, win, hout, wout, kh, kw, stride, pad)) return 0;
     if (cout >= 1 && (hout * wout) >= 64) {
         int k_raw = cin * kh * kw;
