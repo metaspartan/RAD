@@ -67,7 +67,7 @@ pub(crate) fn canonical_tool_sig(name: &str, raw_args: &str) -> String {
 }
 
 pub(crate) fn detect_repeated_tool_loop(messages: &[ChatMessage]) -> (usize, Vec<String>) {
-    let mut recent_sigs: Vec<String> = Vec::new();
+    let mut turn_sigs: Vec<Vec<String>> = Vec::new();
     for m in messages.iter().rev() {
         match m.role.as_str() {
             "tool" => continue,
@@ -86,11 +86,16 @@ pub(crate) fn detect_repeated_tool_loop(messages: &[ChatMessage]) -> (usize, Vec
                                     other => serde_json::to_string(other).unwrap_or_default(),
                                 })
                                 .unwrap_or_default();
-                            parts.push(canonical_tool_sig(name, &args));
+                            let sig = canonical_tool_sig(name, &args);
+                            if !parts.iter().any(|p| p == &sig) {
+                                parts.push(sig);
+                            }
                         }
-                        recent_sigs.push(parts.join("|"));
-                        if recent_sigs.len() >= 10 {
-                            break;
+                        if !parts.is_empty() {
+                            turn_sigs.push(parts);
+                            if turn_sigs.len() >= 8 {
+                                break;
+                            }
                         }
                         continue;
                     }
@@ -101,25 +106,48 @@ pub(crate) fn detect_repeated_tool_loop(messages: &[ChatMessage]) -> (usize, Vec
             _ => continue,
         }
     }
-    if recent_sigs.len() < 2 {
+    if turn_sigs.len() < 2 {
         return (0, Vec::new());
     }
-    let mut counts: std::collections::HashMap<&str, usize> = std::collections::HashMap::new();
-    for sig in &recent_sigs {
-        *counts.entry(sig.as_str()).or_insert(0) += 1;
-    }
-    let mut max_repeats = 0usize;
-    let mut blocked = Vec::new();
-    for (sig, cnt) in counts {
-        if cnt >= 2 {
-            let reps = cnt - 1;
-            if reps > max_repeats {
-                max_repeats = reps;
-            }
-            blocked.push(sig.to_string());
+    let mut sig_turns: std::collections::HashMap<String, usize> = std::collections::HashMap::new();
+    for turn in &turn_sigs {
+        for sig in turn {
+            *sig_turns.entry(sig.clone()).or_insert(0) += 1;
         }
     }
-    (max_repeats, blocked)
+    let mut blocked: Vec<String> = Vec::new();
+    let mut max_sig_repeats = 0usize;
+    for (sig, cnt) in &sig_turns {
+        if *cnt >= 2 {
+            let reps = *cnt - 1;
+            if reps > max_sig_repeats {
+                max_sig_repeats = reps;
+            }
+            blocked.push(sig.clone());
+        }
+    }
+    if blocked.is_empty() {
+        return (0, Vec::new());
+    }
+    let latest = &turn_sigs[0];
+    let latest_overlap = latest.iter().filter(|s| sig_turns.get(*s).copied().unwrap_or(0) >= 2).count();
+    let repeated_turns = turn_sigs
+        .iter()
+        .take_while(|turn| {
+            let ov = turn.iter().filter(|s| sig_turns.get(*s).copied().unwrap_or(0) >= 2).count();
+            ov >= 3 || (ov * 2 >= turn.len() && ov > 0)
+        })
+        .count();
+    let effective_repeats = if latest_overlap == 0 {
+        0
+    } else if repeated_turns >= 2 {
+        (repeated_turns - 1).max(max_sig_repeats)
+    } else if latest_overlap >= 3 || latest_overlap * 2 >= latest.len() {
+        max_sig_repeats.max(1)
+    } else {
+        0
+    };
+    (effective_repeats, blocked)
 }
 
 pub(crate) fn apply_tool_loop_guard(
@@ -131,13 +159,20 @@ pub(crate) fn apply_tool_loop_guard(
         return;
     }
     let msg = if repeat_count == 1 {
-        sampling.temperature = sampling.temperature.max(0.5);
-        sampling.repetition_penalty = sampling.repetition_penalty.max(1.08);
-        "You already ran that exact tool call and received its output above. Do NOT repeat the same command again. Take a different action or answer the user directly."
-    } else {
         sampling.temperature = sampling.temperature.max(0.6);
-        sampling.repetition_penalty = sampling.repetition_penalty.max(1.12);
-        "STOP: You have repeated the exact same tool call multiple times in a row. That identical tool call is now blocked. Do NOT run it again. Either run a completely different command to make progress or reply directly to the user in plain text now."
+        sampling.top_p = sampling.top_p.min(0.9);
+        if sampling.top_k == 0 {
+            sampling.top_k = 20;
+        }
+        "You already ran those tool calls and received their outputs above. Do NOT repeat the same searches or commands again. Synthesize what you have or take one distinct next step."
+    } else {
+        sampling.temperature = sampling.temperature.max(0.7);
+        sampling.top_p = sampling.top_p.min(0.9);
+        if sampling.top_k == 0 {
+            sampling.top_k = 20;
+        }
+        sampling.repetition_penalty = sampling.repetition_penalty.max(1.08);
+        "STOP: You have repeated the same tool calls multiple turns in a row. Those repeated tool calls are now blocked. Do NOT emit more searches or directory scans. Answer the user directly in plain text now using the information already gathered."
     };
     if let Some(pos) = prompt.rfind("<|message_model|>") {
         let nudge = format!("<|message_system|><|content_text|>{msg}<|end_message|>");

@@ -17,6 +17,45 @@ use crate::prompt::{apply_tool_loop_guard, canonical_tool_sig, convert_anthropic
 use crate::scheduler::collect_job;
 use crate::types::*;
 
+fn max_tool_calls_per_turn() -> usize {
+    std::env::var("RAD_MAX_TOOL_CALLS_PER_TURN")
+        .ok()
+        .and_then(|s| s.parse::<usize>().ok())
+        .unwrap_or(12)
+}
+
+fn max_same_tool_per_turn() -> usize {
+    std::env::var("RAD_MAX_SAME_TOOL_PER_TURN")
+        .ok()
+        .and_then(|s| s.parse::<usize>().ok())
+        .unwrap_or(8)
+}
+
+fn filter_turn_tool_calls(
+    calls: &mut Vec<grammar::ParsedToolCall>,
+    blocked_sigs: &[String],
+) {
+    let max_tot = max_tool_calls_per_turn();
+    let max_same = max_same_tool_per_turn();
+    let mut seen: Vec<String> = Vec::new();
+    let mut per_name: std::collections::HashMap<String, usize> = std::collections::HashMap::new();
+    let mut kept = Vec::with_capacity(calls.len());
+    for tc in calls.drain(..) {
+        let sig = canonical_tool_sig(&tc.name, &tc.arguments);
+        if blocked_sigs.iter().any(|b| b == &sig) || seen.iter().any(|s| s == &sig) {
+            continue;
+        }
+        let n_cnt = per_name.get(&tc.name).copied().unwrap_or(0);
+        if (max_same > 0 && n_cnt >= max_same) || (max_tot > 0 && kept.len() >= max_tot) {
+            continue;
+        }
+        seen.push(sig);
+        per_name.insert(tc.name.clone(), n_cnt + 1);
+        kept.push(tc);
+    }
+    *calls = kept;
+}
+
 pub(crate) async fn health(State(st): State<Arc<AppState>>) -> Json<Health> {
     Json(Health {
         status: "ok",
@@ -351,6 +390,10 @@ pub(crate) async fn chat_completions(
             let mut sent_role = false;
             let mut tc_index = 0usize;
             let mut tool_names: Vec<String> = Vec::new();
+            let mut seen_sigs: Vec<String> = Vec::new();
+            let mut per_name: std::collections::HashMap<String, usize> = std::collections::HashMap::new();
+            let max_tot_tc = max_tool_calls_per_turn();
+            let max_same_tc = max_same_tool_per_turn();
             let mut prompt_n_sse = 0usize;
             let mut cached_n_sse = 0usize;
             let mut text_acc = String::new();
@@ -368,6 +411,7 @@ pub(crate) async fn chat_completions(
                         pred_n_sse += 1;
                         let deltas = parser.push_token(t, &tok);
                         let mut hit_stop = false;
+                        let mut hit_tc_cap = false;
                         for d in deltas {
                             let d_obj = match d {
                                 grammar::StreamDelta::Text(mut s) => {
@@ -403,9 +447,16 @@ pub(crate) async fn chat_completions(
                                 }
                                 grammar::StreamDelta::ToolCall(tc) => {
                                     let sig = canonical_tool_sig(&tc.name, &tc.arguments);
-                                    if blocked_sigs.iter().any(|b| b == &sig) {
+                                    if blocked_sigs.iter().any(|b| b == &sig) || seen_sigs.iter().any(|s| s == &sig) {
                                         continue;
                                     }
+                                    let n_cnt = per_name.get(&tc.name).copied().unwrap_or(0);
+                                    if (max_same_tc > 0 && n_cnt >= max_same_tc) || (max_tot_tc > 0 && tc_index >= max_tot_tc) {
+                                        hit_tc_cap = true;
+                                        break;
+                                    }
+                                    seen_sigs.push(sig);
+                                    per_name.insert(tc.name.clone(), n_cnt + 1);
                                     if !tool_names.iter().any(|n| n == &tc.name) {
                                         tool_names.push(tc.name.clone());
                                     }
@@ -443,13 +494,17 @@ pub(crate) async fn chat_completions(
                                 break;
                             }
                         }
-                        if hit_stop {
+                        if hit_stop || hit_tc_cap {
+                            let fr = if hit_tc_cap && tc_index > 0 { "tool_calls" } else { "stop" };
+                            if hit_tc_cap && !tool_names.is_empty() {
+                                ui.on_request_tool_calls(req_uid, &tool_names);
+                            }
                             let done_chunk = json!({
                                 "id": req_id,
                                 "object": "chat.completion.chunk",
                                 "created": created,
                                 "model": model_id,
-                                "choices": [{"index": 0, "delta": {}, "finish_reason": "stop"}]
+                                "choices": [{"index": 0, "delta": {}, "finish_reason": fr}]
                             });
                             let _ = sse_tx.send(Ok(Event::default().data(done_chunk.to_string())));
                             if include_usage {
@@ -476,9 +531,15 @@ pub(crate) async fn chat_completions(
                         for d in parser.finish(&tok) {
                             if let grammar::StreamDelta::ToolCall(tc) = d {
                                 let sig = canonical_tool_sig(&tc.name, &tc.arguments);
-                                if blocked_sigs.iter().any(|b| b == &sig) {
+                                if blocked_sigs.iter().any(|b| b == &sig) || seen_sigs.iter().any(|s| s == &sig) {
                                     continue;
                                 }
+                                let n_cnt = per_name.get(&tc.name).copied().unwrap_or(0);
+                                if (max_same_tc > 0 && n_cnt >= max_same_tc) || (max_tot_tc > 0 && tc_index >= max_tot_tc) {
+                                    break;
+                                }
+                                seen_sigs.push(sig);
+                                per_name.insert(tc.name.clone(), n_cnt + 1);
                                 if !tool_names.iter().any(|n| n == &tc.name) {
                                     tool_names.push(tc.name.clone());
                                 }
@@ -565,12 +626,7 @@ pub(crate) async fn chat_completions(
     st.metrics.requests_ok.fetch_add(1, Ordering::Relaxed);
     let pred_n = out_ids.len();
     let mut parsed = grammar::parse_tokens_for_arch(st.arch_kind, &out_ids, &st.tokenizer, initial_thinking, &allowed_tools, &call_prefix);
-    if !blocked_sigs.is_empty() {
-        parsed.tool_calls.retain(|tc| {
-            let sig = canonical_tool_sig(&tc.name, &tc.arguments);
-            !blocked_sigs.iter().any(|b| b == &sig)
-        });
-    }
+    filter_turn_tool_calls(&mut parsed.tool_calls, &blocked_sigs);
     if !parsed.tool_calls.is_empty() {
         let mut tnames: Vec<String> = Vec::new();
         for tc in &parsed.tool_calls {
@@ -891,7 +947,12 @@ pub(crate) async fn anthropic_messages(
             let mut text_open = false;
             let mut think_open = false;
             let mut saw_tool = false;
+            let mut tc_count = 0usize;
             let mut tool_names: Vec<String> = Vec::new();
+            let mut seen_sigs: Vec<String> = Vec::new();
+            let mut per_name: std::collections::HashMap<String, usize> = std::collections::HashMap::new();
+            let max_tot_tc = max_tool_calls_per_turn();
+            let max_same_tc = max_same_tool_per_turn();
             let mut started_msg = false;
             let mut text_acc = String::new();
             let mut pred_n_anth = 0usize;
@@ -934,6 +995,7 @@ pub(crate) async fn anthropic_messages(
                             }
                         }
                         let mut hit_stop_seq: Option<String> = None;
+                        let mut hit_tc_cap = false;
                         for d in parser.push_token(t, &tok) {
                             match d {
                                 grammar::StreamDelta::Reasoning(delta) => {
@@ -982,9 +1044,17 @@ pub(crate) async fn anthropic_messages(
                                 }
                                 grammar::StreamDelta::ToolCall(tc) => {
                                     let sig = canonical_tool_sig(&tc.name, &tc.arguments);
-                                    if blocked_sigs.iter().any(|b| b == &sig) {
+                                    if blocked_sigs.iter().any(|b| b == &sig) || seen_sigs.iter().any(|s| s == &sig) {
                                         continue;
                                     }
+                                    let n_cnt = per_name.get(&tc.name).copied().unwrap_or(0);
+                                    if (max_same_tc > 0 && n_cnt >= max_same_tc) || (max_tot_tc > 0 && tc_count >= max_tot_tc) {
+                                        hit_tc_cap = true;
+                                        break;
+                                    }
+                                    seen_sigs.push(sig);
+                                    per_name.insert(tc.name.clone(), n_cnt + 1);
+                                    tc_count += 1;
                                     if think_open {
                                         let _ = sse_tx.send(Ok(Event::default().event("content_block_stop").data(json!({"type": "content_block_stop", "index": block_idx}).to_string())));
                                         block_idx += 1;
@@ -1013,6 +1083,21 @@ pub(crate) async fn anthropic_messages(
                                 }
                             }
                         }
+                        if hit_tc_cap {
+                            if think_open || text_open {
+                                let _ = sse_tx.send(Ok(Event::default().event("content_block_stop").data(json!({"type": "content_block_stop", "index": block_idx}).to_string())));
+                            }
+                            if !tool_names.is_empty() {
+                                ui.on_request_tool_calls(req_uid, &tool_names);
+                            }
+                            let _ = sse_tx.send(Ok(Event::default().event("message_delta").data(json!({
+                                "type": "message_delta",
+                                "delta": {"stop_reason": "tool_use", "stop_sequence": serde_json::Value::Null},
+                                "usage": {"output_tokens": pred_n_anth}
+                            }).to_string())));
+                            let _ = sse_tx.send(Ok(Event::default().event("message_stop").data(json!({"type": "message_stop"}).to_string())));
+                            break;
+                        }
                         if let Some(matched) = hit_stop_seq {
                             if think_open || text_open {
                                 let _ = sse_tx.send(Ok(Event::default().event("content_block_stop").data(json!({"type": "content_block_stop", "index": block_idx}).to_string())));
@@ -1030,9 +1115,16 @@ pub(crate) async fn anthropic_messages(
                         for d in parser.finish(&tok) {
                             if let grammar::StreamDelta::ToolCall(tc) = d {
                                 let sig = canonical_tool_sig(&tc.name, &tc.arguments);
-                                if blocked_sigs.iter().any(|b| b == &sig) {
+                                if blocked_sigs.iter().any(|b| b == &sig) || seen_sigs.iter().any(|s| s == &sig) {
                                     continue;
                                 }
+                                let n_cnt = per_name.get(&tc.name).copied().unwrap_or(0);
+                                if (max_same_tc > 0 && n_cnt >= max_same_tc) || (max_tot_tc > 0 && tc_count >= max_tot_tc) {
+                                    break;
+                                }
+                                seen_sigs.push(sig);
+                                per_name.insert(tc.name.clone(), n_cnt + 1);
+                                tc_count += 1;
                                 if think_open {
                                     let _ = sse_tx.send(Ok(Event::default().event("content_block_stop").data(json!({"type": "content_block_stop", "index": block_idx}).to_string())));
                                     block_idx += 1;
@@ -1099,12 +1191,7 @@ pub(crate) async fn anthropic_messages(
     st.metrics.requests_ok.fetch_add(1, Ordering::Relaxed);
     let pred_n = out_ids.len();
     let mut parsed = grammar::parse_tokens_for_arch(st.arch_kind, &out_ids, &st.tokenizer, enable_thinking, &allowed_tools, &call_prefix);
-    if !blocked_sigs.is_empty() {
-        parsed.tool_calls.retain(|tc| {
-            let sig = canonical_tool_sig(&tc.name, &tc.arguments);
-            !blocked_sigs.iter().any(|b| b == &sig)
-        });
-    }
+    filter_turn_tool_calls(&mut parsed.tool_calls, &blocked_sigs);
     if !parsed.tool_calls.is_empty() {
         let mut tnames: Vec<String> = Vec::new();
         for tc in &parsed.tool_calls {
