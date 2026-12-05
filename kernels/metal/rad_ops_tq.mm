@@ -222,6 +222,16 @@ int rad_llm_gqa_batch_tq_dpos(
     return rad_llm_gqa_batch_tq(s, q, k_tq, v_tq, d_tree_anc, out, pos0, b, n_head, n_head_kv, dh, swa_window, softcap, bits, is_tree);
 }
 
+struct TqDecodeMultiParams {
+    int b_cnt;
+    int n_head;
+    int n_head_kv;
+    int dh;
+    int swa_window;
+    float softcap;
+    int bits;
+};
+
 int rad_llm_tq_compact_tree(
     hipStream_t s, uint32_t* k_tq, uint32_t* v_tq, const int* d_path,
     int pos0, int n_head_kv, int dh, int bits, int n_acc
@@ -231,6 +241,79 @@ int rad_llm_tq_compact_tree(
     TqCompactParams p{pos0, n_head_kv, kw, vw, n_acc};
     const void* bufs[3] = {k_tq, v_tq, d_path};
     rad_mtl_dispatch(s, "mtl_llm_tq_compact_tree", (uint32_t)n_head_kv, 1, 1, 128, 1, 1, bufs, 3, &p, sizeof(p));
+    return 0;
+}
+
+int rad_llm_tq_store_kv_multi(
+    hipStream_t s, const float* k_in, const float* v_in,
+    uint32_t* const* k_ptrs, uint32_t* const* v_ptrs, const int* d_kv_pos,
+    int b, int n_head_kv, int dh, int bits
+) {
+    if (b <= 0 || b > 16 || (dh != 64 && dh != 128 && dh != 256)) return -1;
+    size_t kv_stride = (size_t)n_head_kv * (size_t)dh;
+    for (int off = 0; off < b; off += 8) {
+        int nb = (b - off > 8) ? 8 : (b - off);
+        const void* bufs[19] = {
+            k_in + (size_t)off * kv_stride,
+            v_in + (size_t)off * kv_stride,
+            d_kv_pos + off,
+            k_ptrs[off + 0],
+            k_ptrs[off + (nb > 1 ? 1 : 0)],
+            k_ptrs[off + (nb > 2 ? 2 : 0)],
+            k_ptrs[off + (nb > 3 ? 3 : 0)],
+            k_ptrs[off + (nb > 4 ? 4 : 0)],
+            k_ptrs[off + (nb > 5 ? 5 : 0)],
+            k_ptrs[off + (nb > 6 ? 6 : 0)],
+            k_ptrs[off + (nb > 7 ? 7 : 0)],
+            v_ptrs[off + 0],
+            v_ptrs[off + (nb > 1 ? 1 : 0)],
+            v_ptrs[off + (nb > 2 ? 2 : 0)],
+            v_ptrs[off + (nb > 3 ? 3 : 0)],
+            v_ptrs[off + (nb > 4 ? 4 : 0)],
+            v_ptrs[off + (nb > 5 ? 5 : 0)],
+            v_ptrs[off + (nb > 6 ? 6 : 0)],
+            v_ptrs[off + (nb > 7 ? 7 : 0)],
+        };
+        TqStoreParams p{nb, n_head_kv, dh, bits};
+        rad_mtl_dispatch(s, "mtl_llm_tq_store_kv_multi8", (uint32_t)n_head_kv, (uint32_t)nb, 1, 32, 1, 1, bufs, 19, &p, sizeof(p));
+    }
+    return 0;
+}
+
+int rad_llm_gqa_decode_tq_multi(
+    hipStream_t s, const float* q,
+    const uint32_t* const* k_ptrs, const uint32_t* const* v_ptrs,
+    float* out, const int* d_kv_pos, int b,
+    int n_head, int n_head_kv, int dh, int swa_window, float softcap, int bits
+) {
+    if (b <= 0 || b > 16 || (dh != 64 && dh != 128 && dh != 256)) return -1;
+    size_t q_stride = (size_t)n_head * (size_t)dh;
+    for (int off = 0; off < b; off += 8) {
+        int nb = (b - off > 8) ? 8 : (b - off);
+        const void* bufs[19] = {
+            q + (size_t)off * q_stride,
+            out + (size_t)off * q_stride,
+            d_kv_pos + off,
+            k_ptrs[off + 0],
+            k_ptrs[off + (nb > 1 ? 1 : 0)],
+            k_ptrs[off + (nb > 2 ? 2 : 0)],
+            k_ptrs[off + (nb > 3 ? 3 : 0)],
+            k_ptrs[off + (nb > 4 ? 4 : 0)],
+            k_ptrs[off + (nb > 5 ? 5 : 0)],
+            k_ptrs[off + (nb > 6 ? 6 : 0)],
+            k_ptrs[off + (nb > 7 ? 7 : 0)],
+            v_ptrs[off + 0],
+            v_ptrs[off + (nb > 1 ? 1 : 0)],
+            v_ptrs[off + (nb > 2 ? 2 : 0)],
+            v_ptrs[off + (nb > 3 ? 3 : 0)],
+            v_ptrs[off + (nb > 4 ? 4 : 0)],
+            v_ptrs[off + (nb > 5 ? 5 : 0)],
+            v_ptrs[off + (nb > 6 ? 6 : 0)],
+            v_ptrs[off + (nb > 7 ? 7 : 0)],
+        };
+        TqDecodeMultiParams p{nb, n_head, n_head_kv, dh, swa_window, softcap, bits};
+        rad_mtl_dispatch(s, "mtl_llm_gqa_decode_tq_multi8", (uint32_t)n_head, (uint32_t)nb, 1, 128, 1, 1, bufs, 19, &p, sizeof(p));
+    }
     return 0;
 }
 

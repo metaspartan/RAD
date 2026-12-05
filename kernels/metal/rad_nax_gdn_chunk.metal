@@ -214,6 +214,7 @@ kernel void mtl_nax_gdn_chunk32_state(
 
     threadgroup half sm_Sh[16 * 128];
     threadgroup half sm_Ut[16 * 32];
+    threadgroup half sm_Uc[32 * 16];
     threadgroup float sm_tmp[16 * 32];
     threadgroup float sm_tmp2[16 * 32];
     threadgroup float sm_dS[16 * 128];
@@ -250,6 +251,8 @@ kernel void mtl_nax_gdn_chunk32_state(
     matmul2d<desc_su, execution_simdgroups<4>> op_su;
 
     int tk = int(lane);
+    int ut = int(tid >> 2);
+    int uc4 = int(tid & 3u) * 4;
     for (int c = 0; c < p.n_chunks; ++c) {
         ulong ch_idx = ulong(hv) * ulong(p.n_chunks) + ulong(c);
         device half* Wc = W_buf + ch_idx * 4096ul;
@@ -261,6 +264,8 @@ kernel void mtl_nax_gdn_chunk32_state(
         int t0 = c * 32;
         int ct = min(32, p.b_cnt - t0);
 
+        *reinterpret_cast<threadgroup half4*>(&sm_Uc[ut * 16 + uc4]) = *reinterpret_cast<const device half4*>(Uc + ut * 128 + row0 + uc4);
+
         tensor<device half, dextents<int, 2>, tensor_inline> dWc(Wc, dextents<int, 2>(128, 32));
         auto acc_ws = op_ws.template get_destination_cooperative_tensor<nax_unqual_t<decltype(tSh)>, nax_unqual_t<decltype(dWc)>, float>();
         op_ws.run(tSh, dWc, acc_ws);
@@ -268,7 +273,7 @@ kernel void mtl_nax_gdn_chunk32_state(
         threadgroup_barrier(mem_flags::mem_threadgroup);
 
         for (int r = int(sg); r < 16; r += 4) {
-            sm_Ut[r * 32 + tk] = half(float(Uc[tk * 128 + row0 + r]) - sm_tmp[r * 32 + tk]);
+            sm_Ut[r * 32 + tk] = half(float(sm_Uc[tk * 16 + r]) - sm_tmp[r * 32 + tk]);
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
 
@@ -283,12 +288,15 @@ kernel void mtl_nax_gdn_chunk32_state(
         acc_um.store(tTmp2);
         threadgroup_barrier(mem_flags::mem_threadgroup);
 
-        if (tk < ct) {
-            ulong ob = (ulong(t0 + tk) * ulong(nv) + ulong(hv)) * 128ul + ulong(row0);
-            for (int r = int(sg); r < 16; r += 4) {
-                out[ob + ulong(r)] = sm_tmp[r * 32 + tk] + sm_tmp2[r * 32 + tk];
-            }
+        for (int r = int(sg); r < 16; r += 4) {
+            sm_dS[tk * 16 + r] = sm_tmp[r * 32 + tk] + sm_tmp2[r * 32 + tk];
         }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (ut < ct) {
+            ulong ob = (ulong(t0 + ut) * ulong(nv) + ulong(hv)) * 128ul + ulong(row0 + uc4);
+            *reinterpret_cast<device float4*>(out + ob) = *reinterpret_cast<const threadgroup float4*>(&sm_dS[ut * 16 + uc4]);
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
 
         tensor<device half, dextents<int, 2>, tensor_inline> dKc(Kc, dextents<int, 2>(128, 32));
         auto acc_su = op_su.template get_destination_cooperative_tensor<nax_unqual_t<decltype(tUt)>, nax_unqual_t<decltype(dKc)>, float>();

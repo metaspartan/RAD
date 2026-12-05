@@ -1155,4 +1155,31 @@ extern "C" {
         d_tok_out: *mut i32,
         d_conf_out: *mut f32,
     ) -> i32;
+    pub fn rad_llm_tq_store_kv_multi(
+        s: HipStream,
+        k_in: *const f32,
+        v_in: *const f32,
+        k_ptrs: *const *mut u32,
+        v_ptrs: *const *mut u32,
+        d_kv_pos: *const i32,
+        b: i32,
+        n_head_kv: i32,
+        dh: i32,
+        bits: i32,
+    ) -> i32;
+    pub fn rad_llm_gqa_decode_tq_multi(
+        s: HipStream,
+        q: *const f32,
+        k_ptrs: *const *const u32,
+        v_ptrs: *const *const u32,
+        out: *mut f32,
+        d_kv_pos: *const i32,
+        b: i32,
+        n_head: i32,
+        n_head_kv: i32,
+        dh: i32,
+        swa_window: i32,
+        softcap: f32,
+        bits: i32,
+    ) -> i32;
 }

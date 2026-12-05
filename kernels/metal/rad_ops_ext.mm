@@ -1642,7 +1642,11 @@ int rad_llm_gdn_conv_silu(hipStream_t s, const float* qkv, const float* conv_w, 
         rad_mtl_dispatch(s, "mtl_rad_llm_gdn_conv_silu_b1", cdiv(conv_dim, 256), 1, 1, 256, 1, 1, b1, 4, &p, sizeof(p));
         return 0;
     }
-    rad_mtl_dispatch(s, "mtl_rad_llm_gdn_conv_silu", cdiv(conv_dim, 256), (uint32_t)b, 1, 256, 1, 1, b1, 4, &p, sizeof(p));
+    if (d_conv == 4 && b >= 32) {
+        rad_mtl_dispatch(s, "mtl_rad_llm_gdn_conv_silu_d4_tile16", cdiv(conv_dim, 256), cdiv(b, 16), 1, 256, 1, 1, b1, 4, &p, sizeof(p));
+    } else {
+        rad_mtl_dispatch(s, "mtl_rad_llm_gdn_conv_silu", cdiv(conv_dim, 256), (uint32_t)b, 1, 256, 1, 1, b1, 4, &p, sizeof(p));
+    }
     const void* b2[2] = {qkv, conv_state};
     rad_mtl_dispatch(s, "mtl_rad_llm_gdn_conv_state_upd", cdiv(conv_dim, 256), 1, 1, 256, 1, 1, b2, 2, &p, sizeof(p));
     return 0;

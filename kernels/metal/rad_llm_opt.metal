@@ -493,6 +493,32 @@ kernel void mtl_rad_llm_gdn_conv_silu(
     qkv_out[ulong(t) * ulong(p.conv_dim) + ulong(c)] = acc / (1.0f + exp(-acc));
 }
 
+kernel void mtl_rad_llm_gdn_conv_silu_d4_tile16(
+    const device float* qkv [[buffer(0)]],
+    const device float* conv_w [[buffer(1)]],
+    const device float* conv_state [[buffer(2)]],
+    device float* qkv_out [[buffer(3)]],
+    constant RadLlmGdnConvParams& p [[buffer(4)]],
+    uint2 gid [[thread_position_in_grid]])
+{
+    int c = int(gid.x);
+    int t0 = int(gid.y) * 16;
+    if (c >= p.conv_dim || t0 >= p.B) return;
+    float4 w4 = reinterpret_cast<const device float4*>(conv_w)[c];
+    ulong cd = ulong(p.conv_dim);
+    ulong cu = ulong(c);
+    float v0 = (t0 >= 3) ? qkv[ulong(t0 - 3) * cd + cu] : conv_state[ulong(t0) * cd + cu];
+    float v1 = (t0 >= 2) ? qkv[ulong(t0 - 2) * cd + cu] : conv_state[ulong(t0 + 1) * cd + cu];
+    float v2 = (t0 >= 1) ? qkv[ulong(t0 - 1) * cd + cu] : conv_state[ulong(t0 + 2) * cd + cu];
+    int tend = min(t0 + 16, p.B);
+    for (int t = t0; t < tend; ++t) {
+        float v3 = qkv[ulong(t) * cd + cu];
+        float acc = fma(v0, w4.x, fma(v1, w4.y, fma(v2, w4.z, v3 * w4.w)));
+        qkv_out[ulong(t) * cd + cu] = acc / (1.0f + exp(-acc));
+        v0 = v1; v1 = v2; v2 = v3;
+    }
+}
+
 kernel void mtl_rad_llm_gdn_conv_state_upd(
     const device float* qkv [[buffer(0)]],
     device float* conv_state [[buffer(1)]],

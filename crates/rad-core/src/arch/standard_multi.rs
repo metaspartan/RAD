@@ -23,6 +23,9 @@ pub(super) struct StdMultiState {
     pub(super) d_args_multi: DevBuf,
     pub(super) last_b: usize,
     pub(super) logits_screened: bool,
+    pub(super) multi_graphs: Vec<(Vec<usize>, bool, rad_hip::CapturedGraph)>,
+    pub(super) multi_graph_warmed: Vec<Vec<usize>>,
+    pub(super) multi_graph_failed: Vec<Vec<usize>>,
 }
 
 impl StandardLlm {
@@ -134,6 +137,9 @@ impl StandardLlm {
             d_args_multi,
             last_b: 0,
             logits_screened: false,
+            multi_graphs: Vec::new(),
+            multi_graph_warmed: Vec::new(),
+            multi_graph_failed: Vec::new(),
         });
         Ok(cap)
     }
@@ -272,6 +278,109 @@ impl StandardLlm {
         dev_copy_from(&mut self.d_pos, pos_bytes, Some(s))?;
         dev_copy_from(&mut self.d_kv_pos, pos_bytes, Some(s))?;
 
+        if let Some(ref mut ple) = self.ple {
+            for (u, (&sq, &tk)) in seqs.iter().zip(toks.iter()).enumerate() {
+                if sq == 0 {
+                    ple.fill_multi_slot(u, tk, None);
+                } else if let Some(ref mut m) = self.multi {
+                    ple.fill_multi_slot(u, tk, Some(&mut m.extra[sq - 1].ple_prev_tokens));
+                }
+            }
+            ple.upload_multi_emb(s, b)?;
+        }
+
+        let (logits_ptr, args_ptr) = {
+            let m = self.multi.as_mut().unwrap();
+            m.last_b = b;
+            m.logits_screened = false;
+            (m.logits_multi.ptr as *mut f32, m.d_args_multi.ptr as *mut i32)
+        };
+
+        let no_graph = std::env::var("RAD_NO_GRAPH").map(|v| v == "1").unwrap_or(false);
+        let can_graph = !cfg!(target_os = "macos")
+            && !no_graph
+            && b >= 2
+            && b <= 16
+            && self.kv_tq_bits > 0
+            && !self.layers.iter().any(|l| matches!(l.attn, StdAttn::ShortConv(_)) || matches!(l.ffn, StdFfn::Moe(_)));
+
+        let mut ran_graph = false;
+        let mut screened_ok = false;
+        if can_graph {
+            let seq_key = seqs.to_vec();
+            let have_graph = self.multi.as_ref().map(|m| m.multi_graphs.iter().any(|(k, _, _)| *k == seq_key)).unwrap_or(false);
+            let failed = self.multi.as_ref().map(|m| m.multi_graph_failed.iter().any(|k| *k == seq_key)).unwrap_or(false);
+            let warmed = self.multi.as_ref().map(|m| m.multi_graph_warmed.iter().any(|k| *k == seq_key)).unwrap_or(false);
+            if !have_graph && !failed {
+                if !warmed {
+                    self.multi.as_mut().unwrap().multi_graph_warmed.push(seq_key);
+                    screened_ok = self.enqueue_multi_body(s, seqs, &positions, logits_ptr, args_ptr)?;
+                    ran_graph = true;
+                } else {
+                    unsafe { rad_hip::hipStreamSynchronize(s) };
+                    let mut cap_res: Option<bool> = None;
+                    let cap = unsafe {
+                        rad_hip::CapturedGraph::capture(|gs| {
+                            if let Ok(scr) = self.enqueue_multi_body(gs, seqs, &positions, logits_ptr, args_ptr) {
+                                cap_res = Some(scr);
+                            }
+                        })
+                    };
+                    let m = self.multi.as_mut().unwrap();
+                    if let (Some(scr), Ok(g)) = (cap_res, cap) {
+                        if m.multi_graphs.len() >= 12 {
+                            m.multi_graphs.remove(0);
+                        }
+                        m.multi_graphs.push((seq_key.clone(), scr, g));
+                    } else {
+                        m.multi_graph_failed.push(seq_key);
+                    }
+                }
+            }
+            if !ran_graph {
+                if let Some((_, scr, ref g)) = self.multi.as_ref().unwrap().multi_graphs.iter().find(|(k, _, _)| k.as_slice() == seqs) {
+                    g.launch_on(s).map_err(rad_hip::HipFail)?;
+                    screened_ok = *scr;
+                    ran_graph = true;
+                }
+            }
+        }
+        if !ran_graph {
+            screened_ok = self.enqueue_multi_body(s, seqs, &positions, logits_ptr, args_ptr)?;
+        }
+        if screened_ok {
+            if let Some(ref mut m) = self.multi {
+                m.logits_screened = true;
+            }
+        }
+        unsafe {
+            rad_hip::hipStreamSynchronize(s);
+        }
+        let mut out_toks = vec![0i32; b];
+        let raw = unsafe { std::slice::from_raw_parts_mut(out_toks.as_mut_ptr() as *mut u8, b * 4) };
+        let rc = unsafe { rad_hip::hipMemcpy(raw.as_mut_ptr() as *mut core::ffi::c_void, args_ptr as *const core::ffi::c_void, b * 4, rad_hip::HIP_MEMCPY_DEVICE_TO_HOST) };
+        if rc != rad_hip::HIP_SUCCESS {
+            anyhow::bail!("hipMemcpy d_args_multi failed rc={rc}");
+        }
+        for &sq in seqs {
+            if sq == 0 {
+                self.pos += 1;
+            } else if let Some(ref mut m) = self.multi {
+                m.extra[sq - 1].pos += 1;
+            }
+        }
+        Ok(out_toks)
+    }
+
+    fn enqueue_multi_body(
+        &self,
+        s: rad_hip::HipStream,
+        seqs: &[usize],
+        positions: &[i32],
+        logits_ptr: *mut f32,
+        args_ptr: *mut i32,
+    ) -> Result<bool> {
+        let b = seqs.len();
         let n_embd = self.cfg.n_embd as i32;
         let neox = if self.cfg.rope_neox { 1 } else { 0 };
         let act_i = self.cfg.act_kind as i32;
@@ -297,16 +406,6 @@ impl StandardLlm {
             }
         }
 
-        if let Some(ref mut ple) = self.ple {
-            for (u, (&sq, &tk)) in seqs.iter().zip(toks.iter()).enumerate() {
-                if sq == 0 {
-                    ple.fill_multi_slot(u, tk, None);
-                } else if let Some(ref mut m) = self.multi {
-                    ple.fill_multi_slot(u, tk, Some(&mut m.extra[sq - 1].ple_prev_tokens));
-                }
-            }
-            ple.upload_multi_emb(s, b)?;
-        }
         if let Some(ref hc) = self.hc {
             hc.init_from_embd(s, &self.cur, b)?;
         }
@@ -584,23 +683,32 @@ impl StandardLlm {
                         }
                         let qn_ptr = layer.q_norm.as_ref().map(|d| d.ptr as *const f32).unwrap_or(std::ptr::null());
                         let kn_ptr = layer.k_norm.as_ref().map(|d| d.ptr as *const f32).unwrap_or(std::ptr::null());
-                        for (u, &sq) in seqs.iter().enumerate() {
-                            let (kc, vc) = self.slot_kv_ptrs(sq, kv_idx);
-                            let p_u = positions[u];
+                        if self.kv_tq_bits > 0 && b <= 16 {
+                            let (kc0, vc0) = self.slot_kv_ptrs(seqs[0], kv_idx);
+                            let mut k_ptrs: Vec<*mut u32> = Vec::with_capacity(b);
+                            let mut v_ptrs: Vec<*mut u32> = Vec::with_capacity(b);
+                            let mut kc_ptrs: Vec<*const u32> = Vec::with_capacity(b);
+                            let mut vc_ptrs: Vec<*const u32> = Vec::with_capacity(b);
+                            for &sq in seqs {
+                                let (kc, vc) = self.slot_kv_ptrs(sq, kv_idx);
+                                k_ptrs.push(kc as *mut u32);
+                                v_ptrs.push(vc as *mut u32);
+                                kc_ptrs.push(kc as *const u32);
+                                vc_ptrs.push(vc as *const u32);
+                            }
                             unsafe {
-                                let store_f16 = if self.kv_tq_bits > 0 { 0 } else { 1 };
                                 ops_ext::rad_llm_qk_norm_rope_kv(
                                     s,
-                                    (self.q_buf.ptr as *mut f32).add(u * q_stride),
-                                    (self.k_buf.ptr as *mut f32).add(u * kv_stride),
-                                    (self.v_buf.ptr as *const f32).add(u * kv_stride),
+                                    self.q_buf.ptr as *mut f32,
+                                    self.k_buf.ptr as *mut f32,
+                                    self.v_buf.ptr as *const f32,
                                     qn_ptr,
                                     kn_ptr,
-                                    kc,
-                                    vc,
-                                    (self.d_pos.ptr as *const i32).add(u),
-                                    (self.d_kv_pos.ptr as *const i32).add(u),
-                                    1,
+                                    kc0,
+                                    vc0,
+                                    self.d_pos.ptr as *const i32,
+                                    self.d_kv_pos.ptr as *const i32,
+                                    b as i32,
                                     self.cfg.n_head as i32,
                                     self.cfg.n_head_kv as i32,
                                     self.cfg.head_dim as i32,
@@ -610,50 +718,108 @@ impl StandardLlm {
                                     self.cfg.rms_eps,
                                     layer_neox,
                                     self.cfg.norm_weight_offset,
-                                    store_f16,
+                                    0,
                                 );
-                                if self.kv_tq_bits > 0 {
-                                    ops_ext::rad_llm_tq_store_kv(
+                                ops_ext::rad_llm_tq_store_kv_multi(
+                                    s,
+                                    self.k_buf.ptr as *const f32,
+                                    self.v_buf.ptr as *const f32,
+                                    k_ptrs.as_ptr(),
+                                    v_ptrs.as_ptr(),
+                                    self.d_kv_pos.ptr as *const i32,
+                                    b as i32,
+                                    self.cfg.n_head_kv as i32,
+                                    self.cfg.head_dim as i32,
+                                    self.kv_tq_bits,
+                                );
+                                ops_ext::rad_llm_gqa_decode_tq_multi(
+                                    s,
+                                    self.q_buf.ptr as *const f32,
+                                    kc_ptrs.as_ptr(),
+                                    vc_ptrs.as_ptr(),
+                                    self.attn_out.ptr as *mut f32,
+                                    self.d_kv_pos.ptr as *const i32,
+                                    b as i32,
+                                    self.cfg.n_head as i32,
+                                    self.cfg.n_head_kv as i32,
+                                    self.cfg.head_dim as i32,
+                                    layer_swa,
+                                    self.cfg.attn_logit_softcap,
+                                    self.kv_tq_bits,
+                                );
+                            }
+                        } else {
+                            for (u, &sq) in seqs.iter().enumerate() {
+                                let (kc, vc) = self.slot_kv_ptrs(sq, kv_idx);
+                                let p_u = positions[u];
+                                unsafe {
+                                    let store_f16 = if self.kv_tq_bits > 0 { 0 } else { 1 };
+                                    ops_ext::rad_llm_qk_norm_rope_kv(
                                         s,
-                                        (self.k_buf.ptr as *const f32).add(u * kv_stride),
+                                        (self.q_buf.ptr as *mut f32).add(u * q_stride),
+                                        (self.k_buf.ptr as *mut f32).add(u * kv_stride),
                                         (self.v_buf.ptr as *const f32).add(u * kv_stride),
-                                        kc as *mut u32,
-                                        vc as *mut u32,
+                                        qn_ptr,
+                                        kn_ptr,
+                                        kc,
+                                        vc,
+                                        (self.d_pos.ptr as *const i32).add(u),
                                         (self.d_kv_pos.ptr as *const i32).add(u),
                                         1,
-                                        self.cfg.n_head_kv as i32,
-                                        self.cfg.head_dim as i32,
-                                        self.kv_tq_bits,
-                                    );
-                                    ops_ext::rad_llm_gqa_decode_tq(
-                                        s,
-                                        (self.q_buf.ptr as *const f32).add(u * q_stride),
-                                        kc as *const u32,
-                                        vc as *const u32,
-                                        (self.attn_out.ptr as *mut f32).add(u * q_stride),
-                                        p_u + 1,
                                         self.cfg.n_head as i32,
                                         self.cfg.n_head_kv as i32,
                                         self.cfg.head_dim as i32,
-                                        layer_swa,
-                                        self.cfg.attn_logit_softcap,
-                                        self.kv_tq_bits,
-                                    );
-                                } else {
-                                    ops_ext::rad_llm_gqa_decode(
-                                        s,
-                                        (self.q_buf.ptr as *const f32).add(u * q_stride),
-                                        kc as *const u16,
-                                        vc as *const u16,
-                                        (self.attn_out.ptr as *mut f32).add(u * q_stride),
-                                        p_u + 1,
-                                        self.cfg.n_head as i32,
-                                        self.cfg.n_head_kv as i32,
-                                        self.cfg.head_dim as i32,
+                                        layer_rope_dim,
                                         self.max_ctx as i32,
-                                        layer_swa,
-                                        self.cfg.attn_logit_softcap,
+                                        layer_theta,
+                                        self.cfg.rms_eps,
+                                        layer_neox,
+                                        self.cfg.norm_weight_offset,
+                                        store_f16,
                                     );
+                                    if self.kv_tq_bits > 0 {
+                                        ops_ext::rad_llm_tq_store_kv(
+                                            s,
+                                            (self.k_buf.ptr as *const f32).add(u * kv_stride),
+                                            (self.v_buf.ptr as *const f32).add(u * kv_stride),
+                                            kc as *mut u32,
+                                            vc as *mut u32,
+                                            (self.d_kv_pos.ptr as *const i32).add(u),
+                                            1,
+                                            self.cfg.n_head_kv as i32,
+                                            self.cfg.head_dim as i32,
+                                            self.kv_tq_bits,
+                                        );
+                                        ops_ext::rad_llm_gqa_decode_tq(
+                                            s,
+                                            (self.q_buf.ptr as *const f32).add(u * q_stride),
+                                            kc as *const u32,
+                                            vc as *const u32,
+                                            (self.attn_out.ptr as *mut f32).add(u * q_stride),
+                                            p_u + 1,
+                                            self.cfg.n_head as i32,
+                                            self.cfg.n_head_kv as i32,
+                                            self.cfg.head_dim as i32,
+                                            layer_swa,
+                                            self.cfg.attn_logit_softcap,
+                                            self.kv_tq_bits,
+                                        );
+                                    } else {
+                                        ops_ext::rad_llm_gqa_decode(
+                                            s,
+                                            (self.q_buf.ptr as *const f32).add(u * q_stride),
+                                            kc as *const u16,
+                                            vc as *const u16,
+                                            (self.attn_out.ptr as *mut f32).add(u * q_stride),
+                                            p_u + 1,
+                                            self.cfg.n_head as i32,
+                                            self.cfg.n_head_kv as i32,
+                                            self.cfg.head_dim as i32,
+                                            self.max_ctx as i32,
+                                            layer_swa,
+                                            self.cfg.attn_logit_softcap,
+                                        );
+                                    }
                                 }
                             }
                         }
@@ -692,23 +858,32 @@ impl StandardLlm {
                         mla::mla_project_qkv(s, mla_a, self.norm_buf.ptr as *const f32, self.xq_buf.ptr, self.q_buf.ptr as *mut f32, self.k_buf.ptr as *mut f32, self.v_buf.ptr as *mut f32, b, self.cfg.n_head, self.cfg.rms_eps)?;
                         let qn_ptr = layer.q_norm.as_ref().map(|d| d.ptr as *const f32).unwrap_or(std::ptr::null());
                         let kn_ptr = layer.k_norm.as_ref().map(|d| d.ptr as *const f32).unwrap_or(std::ptr::null());
-                        for (u, &sq) in seqs.iter().enumerate() {
-                            let (kc, vc) = self.slot_kv_ptrs(sq, kv_idx);
-                            let p_u = positions[u];
+                        if self.kv_tq_bits > 0 && b <= 16 {
+                            let (kc0, vc0) = self.slot_kv_ptrs(seqs[0], kv_idx);
+                            let mut k_ptrs: Vec<*mut u32> = Vec::with_capacity(b);
+                            let mut v_ptrs: Vec<*mut u32> = Vec::with_capacity(b);
+                            let mut kc_ptrs: Vec<*const u32> = Vec::with_capacity(b);
+                            let mut vc_ptrs: Vec<*const u32> = Vec::with_capacity(b);
+                            for &sq in seqs {
+                                let (kc, vc) = self.slot_kv_ptrs(sq, kv_idx);
+                                k_ptrs.push(kc as *mut u32);
+                                v_ptrs.push(vc as *mut u32);
+                                kc_ptrs.push(kc as *const u32);
+                                vc_ptrs.push(vc as *const u32);
+                            }
                             unsafe {
-                                let store_f16 = if self.kv_tq_bits > 0 { 0 } else { 1 };
                                 ops_ext::rad_llm_qk_norm_rope_kv(
                                     s,
-                                    (self.q_buf.ptr as *mut f32).add(u * q_stride),
-                                    (self.k_buf.ptr as *mut f32).add(u * kv_stride),
-                                    (self.v_buf.ptr as *const f32).add(u * kv_stride),
+                                    self.q_buf.ptr as *mut f32,
+                                    self.k_buf.ptr as *mut f32,
+                                    self.v_buf.ptr as *const f32,
                                     qn_ptr,
                                     kn_ptr,
-                                    kc,
-                                    vc,
-                                    (self.d_pos.ptr as *const i32).add(u),
-                                    (self.d_kv_pos.ptr as *const i32).add(u),
-                                    1,
+                                    kc0,
+                                    vc0,
+                                    self.d_pos.ptr as *const i32,
+                                    self.d_kv_pos.ptr as *const i32,
+                                    b as i32,
                                     self.cfg.n_head as i32,
                                     self.cfg.n_head_kv as i32,
                                     self.cfg.head_dim as i32,
@@ -718,50 +893,108 @@ impl StandardLlm {
                                     self.cfg.rms_eps,
                                     layer_neox,
                                     self.cfg.norm_weight_offset,
-                                    store_f16,
+                                    0,
                                 );
-                                if self.kv_tq_bits > 0 {
-                                    ops_ext::rad_llm_tq_store_kv(
+                                ops_ext::rad_llm_tq_store_kv_multi(
+                                    s,
+                                    self.k_buf.ptr as *const f32,
+                                    self.v_buf.ptr as *const f32,
+                                    k_ptrs.as_ptr(),
+                                    v_ptrs.as_ptr(),
+                                    self.d_kv_pos.ptr as *const i32,
+                                    b as i32,
+                                    self.cfg.n_head_kv as i32,
+                                    self.cfg.head_dim as i32,
+                                    self.kv_tq_bits,
+                                );
+                                ops_ext::rad_llm_gqa_decode_tq_multi(
+                                    s,
+                                    self.q_buf.ptr as *const f32,
+                                    kc_ptrs.as_ptr(),
+                                    vc_ptrs.as_ptr(),
+                                    self.attn_out.ptr as *mut f32,
+                                    self.d_kv_pos.ptr as *const i32,
+                                    b as i32,
+                                    self.cfg.n_head as i32,
+                                    self.cfg.n_head_kv as i32,
+                                    self.cfg.head_dim as i32,
+                                    layer_swa,
+                                    self.cfg.attn_logit_softcap,
+                                    self.kv_tq_bits,
+                                );
+                            }
+                        } else {
+                            for (u, &sq) in seqs.iter().enumerate() {
+                                let (kc, vc) = self.slot_kv_ptrs(sq, kv_idx);
+                                let p_u = positions[u];
+                                unsafe {
+                                    let store_f16 = if self.kv_tq_bits > 0 { 0 } else { 1 };
+                                    ops_ext::rad_llm_qk_norm_rope_kv(
                                         s,
-                                        (self.k_buf.ptr as *const f32).add(u * kv_stride),
+                                        (self.q_buf.ptr as *mut f32).add(u * q_stride),
+                                        (self.k_buf.ptr as *mut f32).add(u * kv_stride),
                                         (self.v_buf.ptr as *const f32).add(u * kv_stride),
-                                        kc as *mut u32,
-                                        vc as *mut u32,
+                                        qn_ptr,
+                                        kn_ptr,
+                                        kc,
+                                        vc,
+                                        (self.d_pos.ptr as *const i32).add(u),
                                         (self.d_kv_pos.ptr as *const i32).add(u),
                                         1,
-                                        self.cfg.n_head_kv as i32,
-                                        self.cfg.head_dim as i32,
-                                        self.kv_tq_bits,
-                                    );
-                                    ops_ext::rad_llm_gqa_decode_tq(
-                                        s,
-                                        (self.q_buf.ptr as *const f32).add(u * q_stride),
-                                        kc as *const u32,
-                                        vc as *const u32,
-                                        (self.attn_out.ptr as *mut f32).add(u * q_stride),
-                                        p_u + 1,
                                         self.cfg.n_head as i32,
                                         self.cfg.n_head_kv as i32,
                                         self.cfg.head_dim as i32,
-                                        layer_swa,
-                                        self.cfg.attn_logit_softcap,
-                                        self.kv_tq_bits,
-                                    );
-                                } else {
-                                    ops_ext::rad_llm_gqa_decode(
-                                        s,
-                                        (self.q_buf.ptr as *const f32).add(u * q_stride),
-                                        kc as *const u16,
-                                        vc as *const u16,
-                                        (self.attn_out.ptr as *mut f32).add(u * q_stride),
-                                        p_u + 1,
-                                        self.cfg.n_head as i32,
-                                        self.cfg.n_head_kv as i32,
-                                        self.cfg.head_dim as i32,
+                                        layer_rope_dim,
                                         self.max_ctx as i32,
-                                        layer_swa,
-                                        self.cfg.attn_logit_softcap,
+                                        layer_theta,
+                                        self.cfg.rms_eps,
+                                        layer_neox,
+                                        self.cfg.norm_weight_offset,
+                                        store_f16,
                                     );
+                                    if self.kv_tq_bits > 0 {
+                                        ops_ext::rad_llm_tq_store_kv(
+                                            s,
+                                            (self.k_buf.ptr as *const f32).add(u * kv_stride),
+                                            (self.v_buf.ptr as *const f32).add(u * kv_stride),
+                                            kc as *mut u32,
+                                            vc as *mut u32,
+                                            (self.d_kv_pos.ptr as *const i32).add(u),
+                                            1,
+                                            self.cfg.n_head_kv as i32,
+                                            self.cfg.head_dim as i32,
+                                            self.kv_tq_bits,
+                                        );
+                                        ops_ext::rad_llm_gqa_decode_tq(
+                                            s,
+                                            (self.q_buf.ptr as *const f32).add(u * q_stride),
+                                            kc as *const u32,
+                                            vc as *const u32,
+                                            (self.attn_out.ptr as *mut f32).add(u * q_stride),
+                                            p_u + 1,
+                                            self.cfg.n_head as i32,
+                                            self.cfg.n_head_kv as i32,
+                                            self.cfg.head_dim as i32,
+                                            layer_swa,
+                                            self.cfg.attn_logit_softcap,
+                                            self.kv_tq_bits,
+                                        );
+                                    } else {
+                                        ops_ext::rad_llm_gqa_decode(
+                                            s,
+                                            (self.q_buf.ptr as *const f32).add(u * q_stride),
+                                            kc as *const u16,
+                                            vc as *const u16,
+                                            (self.attn_out.ptr as *mut f32).add(u * q_stride),
+                                            p_u + 1,
+                                            self.cfg.n_head as i32,
+                                            self.cfg.n_head_kv as i32,
+                                            self.cfg.head_dim as i32,
+                                            self.max_ctx as i32,
+                                            layer_swa,
+                                            self.cfg.attn_logit_softcap,
+                                        );
+                                    }
                                 }
                             }
                         }
@@ -851,7 +1084,7 @@ impl StandardLlm {
                         unsafe { ops::rad_quantize_q8_1(s, self.norm_buf.ptr as *const f32, self.xq_buf.ptr, n_embd, b as i32); }
                         Self::run_dense_mlp_on(s, sh, self.hadamard.as_ref(), self.xq_buf.ptr, self.norm_buf.ptr as *const f32, self.rot_buf.ptr as *mut f32, self.gate_buf.ptr as *mut f32, self.up_buf.ptr as *mut f32, self.act_buf.ptr as *mut f32, self.xq_buf.ptr, self.proj_out.ptr as *mut f32, b, act_i)?;
                         if let Some(ref sg) = moe.shared_gate {
-                            q4hc::apply_shared_expert_gate(s, &self.norm_buf, sg, &mut self.proj_out, self.cfg.n_embd, b)?;
+                            q4hc::apply_shared_expert_gate(s, &self.norm_buf, sg, &self.proj_out, self.cfg.n_embd, b)?;
                         }
                         unsafe { ops_ext::rad_llm_res_add_batch(s, self.moe_accum.ptr as *mut f32, self.proj_out.ptr as *const f32, n_embd, b as i32); }
                     }
@@ -876,7 +1109,7 @@ impl StandardLlm {
                         }
                         if !hc_post_ffn_done {
                             if let Some(ref sg) = moe.shared_gate {
-                                q4hc::apply_shared_expert_gate_dev(s, &self.norm_buf, sg, &mut self.proj_out, self.cfg.n_embd, b)?;
+                                q4hc::apply_shared_expert_gate_dev(s, &self.norm_buf, sg, &self.proj_out, self.cfg.n_embd, b)?;
                             }
                             unsafe { ops_ext::rad_llm_res_add_batch(s, self.proj_out.ptr as *mut f32, self.moe_accum.ptr as *const f32, n_embd, b as i32); }
                         }
@@ -929,12 +1162,6 @@ impl StandardLlm {
             base_head_ptr
         };
 
-        let (logits_ptr, args_ptr) = {
-            let m = self.multi.as_mut().unwrap();
-            m.last_b = b;
-            m.logits_screened = false;
-            (m.logits_multi.ptr as *mut f32, m.d_args_multi.ptr as *mut i32)
-        };
         let mut screened_ok = false;
         if self.can_screen_lm_head(b) {
             if let Some(ref head) = self.lm_head {
@@ -965,9 +1192,6 @@ impl StandardLlm {
                 };
                 if rc == 0 {
                     screened_ok = true;
-                    if let Some(ref mut m) = self.multi {
-                        m.logits_screened = true;
-                    }
                 }
             }
         }
@@ -997,22 +1221,6 @@ impl StandardLlm {
                 ops::rad_softcap_argmax_batch(s, logits_ptr, self.cfg.final_logit_softcap, self.cfg.vocab_size as i32, self.cfg.vocab_size as i32, args_ptr, b as i32);
             }
         }
-        unsafe {
-            rad_hip::hipStreamSynchronize(s);
-        }
-        let mut out_toks = vec![0i32; b];
-        let raw = unsafe { std::slice::from_raw_parts_mut(out_toks.as_mut_ptr() as *mut u8, b * 4) };
-        let rc = unsafe { rad_hip::hipMemcpy(raw.as_mut_ptr() as *mut core::ffi::c_void, args_ptr as *const core::ffi::c_void, b * 4, rad_hip::HIP_MEMCPY_DEVICE_TO_HOST) };
-        if rc != rad_hip::HIP_SUCCESS {
-            anyhow::bail!("hipMemcpy d_args_multi failed rc={rc}");
-        }
-        for &sq in seqs {
-            if sq == 0 {
-                self.pos += 1;
-            } else if let Some(ref mut m) = self.multi {
-                m.extra[sq - 1].pos += 1;
-            }
-        }
-        Ok(out_toks)
+        Ok(screened_ok)
     }
 }

@@ -377,9 +377,14 @@ int rad_llm_moe_gu_act_grouped_q4_0(hipStream_t s, const uint8_t* w_gate_exps, c
         rad_mtl_dispatch(s, kname, qm_cdiv(n_ff, 32), (uint32_t)gy, 1, 128, 1, 1, bufs, 8, &np, sizeof(np));
         return 0;
     }
+    int b_tok = (topk > 0) ? (total_pairs / topk) : total_pairs;
     const void* bufs[8] = {w_gate_exps, w_up_exps, xq, d_act_exps, d_exp_offsets, d_exp_pairs, d_n_act, act_q8};
     MoeGuGroupedParamsHost p{n_ff, k_dim, topk, act_kind};
-    rad_mtl_dispatch(s, "mtl_llm_moe_gu_act_grouped_q4_0", qm_cdiv(n_ff, 32), (uint32_t)gy, 1, 256, 1, 1, bufs, 8, &p, sizeof(p));
+    if (b_tok >= 3 && (n_ff & 31) == 0 && (k_dim & 31) == 0) {
+        rad_mtl_dispatch(s, "mtl_llm_moe_gu_act_grouped_sg_q4_0", qm_cdiv(n_ff, 32), (uint32_t)gy, 1, 128, 1, 1, bufs, 8, &p, sizeof(p));
+    } else {
+        rad_mtl_dispatch(s, "mtl_llm_moe_gu_act_grouped_q4_0", qm_cdiv(n_ff, 32), (uint32_t)gy, 1, 256, 1, 1, bufs, 8, &p, sizeof(p));
+    }
     return 0;
 }
 
@@ -391,32 +396,31 @@ struct MoeSlotRedHost { int n_embd; int n_used; int B; int add_mode; };
 int rad_llm_moe_dn_grouped_q4_0(hipStream_t s, const uint8_t* w_down_exps, const void* act_q8, const float* d_wtop, const int* d_act_exps, const int* d_exp_offsets, const int* d_exp_pairs, const int* d_n_act, float* out_f32, int n_embd, int n_ff, int topk, int n_exp, int total_pairs) {
     MoeDnGroupedParamsHost p{n_embd, n_ff, topk};
     int gy = (n_exp < total_pairs) ? n_exp : total_pairs;
+    int b_tok = (topk > 0) ? (total_pairs / topk) : total_pairs;
+    size_t need = (size_t)total_pairs * (size_t)n_embd * 2u;
+    if (need > g_q4hc_moe_slots_cap) {
+        if (g_q4hc_moe_slots) hipFree(g_q4hc_moe_slots);
+        size_t alloc = need < (1024ULL * 1024ULL) ? (1024ULL * 1024ULL) : need;
+        hipMalloc(&g_q4hc_moe_slots, alloc);
+        g_q4hc_moe_slots_cap = alloc;
+    }
+    const void* bufs[8] = {w_down_exps, act_q8, d_wtop, d_act_exps, d_exp_offsets, d_exp_pairs, d_n_act, g_q4hc_moe_slots};
     if (rad_mtl_has_nax() && rad_mtl_is_tp_q4(w_down_exps) && (n_embd & 31) == 0 && (n_ff & 255) == 0) {
-        int b_tok = (topk > 0) ? (total_pairs / topk) : total_pairs;
-        size_t need = (size_t)total_pairs * (size_t)n_embd * 2u;
-        if (need > g_q4hc_moe_slots_cap) {
-            if (g_q4hc_moe_slots) hipFree(g_q4hc_moe_slots);
-            size_t alloc = need < (1024ULL * 1024ULL) ? (1024ULL * 1024ULL) : need;
-            hipMalloc(&g_q4hc_moe_slots, alloc);
-            g_q4hc_moe_slots_cap = alloc;
-        }
-        const void* bufs[8] = {w_down_exps, act_q8, d_wtop, d_act_exps, d_exp_offsets, d_exp_pairs, d_n_act, g_q4hc_moe_slots};
         if (b_tok >= 128 && (n_embd & 127) == 0) {
             rad_mtl_dispatch(s, "mtl_nax_llm_moe_dn_prefill_n128_q4_tp", qm_cdiv(n_embd, 128), (uint32_t)gy, 1, 128, 1, 1, bufs, 8, &p, sizeof(p));
         } else {
             const char* kname = (b_tok <= 4) ? "mtl_nax_llm_moe_dn_grp4_q4_tp" : "mtl_nax_llm_moe_dn_grouped_q4_tp";
             rad_mtl_dispatch(s, kname, qm_cdiv(n_embd, 32), (uint32_t)gy, 1, 128, 1, 1, bufs, 8, &p, sizeof(p));
         }
-        const void* rbufs[2] = {g_q4hc_moe_slots, out_f32};
-        MoeSlotRedHost rp{n_embd, topk, b_tok, 0};
-        rad_mtl_dispatch(s, "mtl_moe_slot_reduce_f16", qm_cdiv(n_embd >> 2, 128), (uint32_t)b_tok, 1, 128, 1, 1, rbufs, 2, &rp, sizeof(rp));
-        return 0;
+    } else if (b_tok >= 3 && (n_embd & 31) == 0 && (n_ff & 31) == 0) {
+        rad_mtl_dispatch(s, "mtl_llm_moe_dn_grouped_sg_slots_q4_0", qm_cdiv(n_embd, 64), (uint32_t)gy, 1, 128, 1, 1, bufs, 8, &p, sizeof(p));
+    } else {
+        int rows_per_blk = ((n_ff >> 5) <= 16) ? 16 : 8;
+        rad_mtl_dispatch(s, "mtl_llm_moe_dn_grouped_slots_q4_0", qm_cdiv(n_embd, rows_per_blk), (uint32_t)gy, 1, 256, 1, 1, bufs, 8, &p, sizeof(p));
     }
-    int b_tok = (topk > 0) ? (total_pairs / topk) : total_pairs;
-    rad_zero_f32(s, out_f32, b_tok * n_embd);
-    const void* bufs[8] = {w_down_exps, act_q8, d_wtop, d_act_exps, d_exp_offsets, d_exp_pairs, d_n_act, out_f32};
-    int rows_per_blk = ((n_ff >> 5) <= 16) ? 16 : 8;
-    rad_mtl_dispatch(s, "mtl_llm_moe_dn_grouped_q4_0", qm_cdiv(n_embd, rows_per_blk), (uint32_t)gy, 1, 256, 1, 1, bufs, 8, &p, sizeof(p));
+    const void* rbufs[2] = {g_q4hc_moe_slots, out_f32};
+    MoeSlotRedHost rp{n_embd, topk, b_tok, 0};
+    rad_mtl_dispatch(s, "mtl_moe_slot_reduce_f16", qm_cdiv(n_embd >> 2, 128), (uint32_t)b_tok, 1, 128, 1, 1, rbufs, 2, &rp, sizeof(rp));
     return 0;
 }
 

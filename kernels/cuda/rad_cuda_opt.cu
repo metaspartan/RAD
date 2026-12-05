@@ -507,8 +507,8 @@ __global__ void cu_gdn_chunk32_prep_wmma_k(
     int t0 = c * 32;
     int ct = min(32, b_cnt - t0);
 
-    __shared__ __half sm_q[32][128];
-    __shared__ __half sm_k[32][128];
+    __shared__ __align__(16) __half sm_q[32][128];
+    __shared__ __align__(16) __half sm_k[32][128];
     __shared__ float sm_A[32][32];
     __shared__ float sm_T[32][32];
     __shared__ __half sm_Th[32][32];
@@ -537,9 +537,9 @@ __global__ void cu_gdn_chunk32_prep_wmma_k(
             kp[2] = __float2half(kv.z * inv_k); kp[3] = __float2half(kv.w * inv_k);
             if (lane == 0) {
                 float a_in = alpha[(size_t)(t0 + i) * n_v_heads + hv] + dt_b;
-                float sp = (a_in > 20.0f) ? a_in : logf(1.0f + expf(a_in));
+                float sp = (a_in > 20.0f) ? a_in : logf(1.0f + __expf(a_in));
                 sm_g[i] = sa * sp;
-                sm_beta[i] = 1.0f / (1.0f + expf(-beta[(size_t)(t0 + i) * n_v_heads + hv]));
+                sm_beta[i] = 1.0f / (1.0f + __expf(-beta[(size_t)(t0 + i) * n_v_heads + hv]));
             }
         } else {
             __half* qp = sm_q[i] + lane * 4;
@@ -553,20 +553,20 @@ __global__ void cu_gdn_chunk32_prep_wmma_k(
     }
     __syncthreads();
 
-    if (tid == 0) {
-        float acc = 0.0f;
-        for (int i = 0; i < 32; ++i) {
-            acc += sm_g[i];
-            sm_G[i] = acc;
+    if (wid == 0) {
+        float acc = sm_g[lane];
+#pragma unroll
+        for (int off = 1; off < 32; off <<= 1) {
+            float up = __shfl_up_sync(0xffffffffu, acc, off);
+            if (lane >= off) acc += up;
         }
-        float G_end = sm_G[ct - 1];
-        decay_buf[(size_t)hv * n_chunks + c] = expf(G_end);
-        for (int i = 0; i < 32; ++i) {
-            float eg = (i < ct) ? expf(sm_G[i]) : 0.0f;
-            sm_eg[i] = eg;
-            sm_beg[i] = sm_beta[i] * eg;
-            sm_eg_k[i] = (i < ct) ? expf(G_end - sm_G[i]) : 0.0f;
-        }
+        sm_G[lane] = acc;
+        float G_end = __shfl_sync(0xffffffffu, acc, ct - 1);
+        if (lane == 0) decay_buf[(size_t)hv * n_chunks + c] = __expf(G_end);
+        float eg = (lane < ct) ? __expf(acc) : 0.0f;
+        sm_eg[lane] = eg;
+        sm_beg[lane] = sm_beta[lane] * eg;
+        sm_eg_k[lane] = (lane < ct) ? __expf(G_end - acc) : 0.0f;
     }
     __syncthreads();
 
@@ -593,7 +593,7 @@ __global__ void cu_gdn_chunk32_prep_wmma_k(
         int i = m0 + (idx >> 4);
         int j = n0 + (idx & 15);
         if (j < i && i < ct) {
-            float eg = expf(sm_G[i] - sm_G[j]);
+            float eg = __expf(sm_G[i] - sm_G[j]);
             sm_A[i][j] = sm_beta[i] * eg * sm_tile[wid][idx];
         } else {
             sm_A[i][j] = 0.0f;
@@ -605,7 +605,7 @@ __global__ void cu_gdn_chunk32_prep_wmma_k(
         int i = m0 + (idx >> 4);
         int j = n0 + (idx & 15);
         if (j <= i && i < ct) {
-            float eg = expf(sm_G[i] - sm_G[j]);
+            float eg = __expf(sm_G[i] - sm_G[j]);
             M_out[i * 32 + j] = __float2half(eg * sm_tile[wid][idx]);
         } else {
             M_out[i * 32 + j] = __float2half(0.0f);
@@ -634,10 +634,25 @@ __global__ void cu_gdn_chunk32_prep_wmma_k(
     __half* Q_out = Q_buf + ch_idx * 4096u;
     __half* K_out = K_buf + ch_idx * 4096u;
 
-    for (int i = 0; i < 32; ++i) {
-        Q_out[i * 128 + tid] = __float2half(__half2float(sm_q[i][tid]) * sm_eg[i]);
-        K_out[i * 128 + tid] = __float2half(__half2float(sm_k[i][tid]) * sm_eg_k[i]);
-        sm_k[i][tid] = __float2half(__half2float(sm_k[i][tid]) * sm_beg[i]);
+#pragma unroll
+    for (int k = 0; k < 4; ++k) {
+        int idx = k * 128 + tid;
+        int r = idx >> 4;
+        int c8 = (idx & 15) << 3;
+        float egi = sm_eg[r];
+        float egki = sm_eg_k[r];
+        float begi = sm_beg[r];
+        __half q8[8], k8[8], bk8[8];
+#pragma unroll
+        for (int j = 0; j < 8; ++j) {
+            q8[j] = __float2half(__half2float(sm_q[r][c8 + j]) * egi);
+            float kv_f = __half2float(sm_k[r][c8 + j]);
+            k8[j] = __float2half(kv_f * egki);
+            bk8[j] = __float2half(kv_f * begi);
+        }
+        reinterpret_cast<uint4*>(Q_out)[idx] = *reinterpret_cast<const uint4*>(q8);
+        reinterpret_cast<uint4*>(K_out)[idx] = *reinterpret_cast<const uint4*>(k8);
+        *reinterpret_cast<uint4*>(&sm_k[r][c8]) = *reinterpret_cast<const uint4*>(bk8);
     }
     __syncthreads();
 
@@ -714,9 +729,9 @@ __global__ void cu_gdn_chunk32_state_wmma_k(
 
     __shared__ float sm_S[32][128];
     __shared__ __half sm_Sh[32][128];
-    __shared__ __half sm_X[32][128];
+    __shared__ __align__(16) __half sm_X[32][128];
     __shared__ __half sm_Ut[32][32];
-    __shared__ __half sm_M[32][32];
+    __shared__ __align__(16) __half sm_M[32][32];
     __shared__ float sm_tile[4][256];
 
     size_t h_off = (size_t)hv * 16384u;
@@ -738,6 +753,9 @@ __global__ void cu_gdn_chunk32_state_wmma_k(
 
     int m0 = wm * 16;
     int n0 = wn * 16;
+    int ut = tid >> 2;
+    int uc8 = (tid & 3) << 3;
+    float (*sm_O)[32] = reinterpret_cast<float (*)[32]>(sm_X);
 
     for (int c = 0; c < n_chunks; ++c) {
         size_t ch_idx = (size_t)hv * n_chunks + c;
@@ -750,7 +768,11 @@ __global__ void cu_gdn_chunk32_state_wmma_k(
         int t0 = c * 32;
         int ct = min(32, b_cnt - t0);
 
-        for (int i = 0; i < 32; ++i) sm_X[i][tid] = Wc[i * 128 + tid];
+#pragma unroll
+        for (int k = 0; k < 4; ++k) {
+            int idx = k * 128 + tid;
+            *reinterpret_cast<uint4*>(&sm_X[idx >> 4][(idx & 15) << 3]) = reinterpret_cast<const uint4*>(Wc)[idx];
+        }
         __syncthreads();
 
         wmma::fragment<wmma::accumulator, 16, 16, 16, float> ws_acc;
@@ -763,18 +785,23 @@ __global__ void cu_gdn_chunk32_state_wmma_k(
             wmma::mma_sync(ws_acc, a, b, ws_acc);
         }
         wmma::store_matrix_sync(sm_tile[wid], ws_acc, 16, wmma::mem_row_major);
+        __syncthreads();
+        *reinterpret_cast<uint4*>(&sm_X[ut][uc8]) = *reinterpret_cast<const uint4*>(Uc + ut * 128 + row0 + uc8);
+        __syncthreads();
         for (int idx = lane; idx < 256; idx += 32) {
             int r = m0 + (idx >> 4);
             int tk = n0 + (idx & 15);
-            float uval = __half2float(Uc[tk * 128 + (row0 + r)]) - sm_tile[wid][idx];
+            float uval = __half2float(sm_X[tk][r]) - sm_tile[wid][idx];
             sm_Ut[r][tk] = __float2half(uval);
         }
         __syncthreads();
 
-        for (int i = 0; i < 32; ++i) sm_X[i][tid] = Qc[i * 128 + tid];
-        for (int idx = tid; idx < 1024; idx += 128) {
-            sm_M[idx >> 5][idx & 31] = Mc[idx];
+#pragma unroll
+        for (int k = 0; k < 4; ++k) {
+            int idx = k * 128 + tid;
+            *reinterpret_cast<uint4*>(&sm_X[idx >> 4][(idx & 15) << 3]) = reinterpret_cast<const uint4*>(Qc)[idx];
         }
+        *reinterpret_cast<uint4*>(&sm_M[ut][uc8]) = reinterpret_cast<const uint4*>(Mc)[tid];
         __syncthreads();
 
         wmma::fragment<wmma::accumulator, 16, 16, 16, float> o_acc;
@@ -794,16 +821,23 @@ __global__ void cu_gdn_chunk32_state_wmma_k(
             wmma::mma_sync(o_acc, a, b, o_acc);
         }
         wmma::store_matrix_sync(sm_tile[wid], o_acc, 16, wmma::mem_row_major);
+        __syncthreads();
         for (int idx = lane; idx < 256; idx += 32) {
-            int r = m0 + (idx >> 4);
-            int tk = n0 + (idx & 15);
-            if (tk < ct) {
-                out[((size_t)(t0 + tk) * n_v_heads + hv) * 128u + row0 + r] = sm_tile[wid][idx];
-            }
+            sm_O[n0 + (idx & 15)][m0 + (idx >> 4)] = sm_tile[wid][idx];
+        }
+        __syncthreads();
+        if (ut < ct) {
+            float* od = out + ((size_t)(t0 + ut) * n_v_heads + hv) * 128u + row0 + uc8;
+            reinterpret_cast<float4*>(od)[0] = *reinterpret_cast<const float4*>(&sm_O[ut][uc8]);
+            reinterpret_cast<float4*>(od)[1] = *reinterpret_cast<const float4*>(&sm_O[ut][uc8 + 4]);
         }
         __syncthreads();
 
-        for (int i = 0; i < 32; ++i) sm_X[i][tid] = Kc[i * 128 + tid];
+#pragma unroll
+        for (int k = 0; k < 4; ++k) {
+            int idx = k * 128 + tid;
+            *reinterpret_cast<uint4*>(&sm_X[idx >> 4][(idx & 15) << 3]) = reinterpret_cast<const uint4*>(Kc)[idx];
+        }
         __syncthreads();
 
         int d_off = wn * 64;
@@ -1893,6 +1927,33 @@ extern "C" int rad_dflash2_select_path(void* s_v, const int* cand_ids, const flo
 extern "C" int rad_dflash2_select_tree(void* s_v, const int* cand_ids, const float* cand_vals, const float* h_proj, const uint16_t* pred_cb, const uint16_t* succ_cb, int* d_tree_toks, int* d_tree_parent, int* d_tree_depth, uint32_t* d_tree_anc, int* d_best_b, int k_len, int tree_b, int rank, float softcap, float evict_alpha) {
     cu_dflash2_select_tree_k<<<dim3(1), dim3(256), 0, (cudaStream_t)s_v>>>(
         cand_ids, cand_vals, h_proj, pred_cb, succ_cb, d_tree_toks, d_tree_parent, d_tree_depth, d_tree_anc, d_best_b, k_len, tree_b, rank, softcap, evict_alpha);
+    return 0;
+}
+
+__global__ void cu_gdn_conv_silu_d4_tile16_k(
+    const float* __restrict__ qkv, const float* __restrict__ conv_w, const float* __restrict__ conv_state,
+    float* __restrict__ qkv_out, int conv_dim, int b_cnt)
+{
+    int c = blockIdx.x * blockDim.x + threadIdx.x;
+    int t0 = blockIdx.y * 16;
+    if (c >= conv_dim || t0 >= b_cnt) return;
+    float4 w4 = reinterpret_cast<const float4*>(conv_w)[c];
+    size_t cd = (size_t)conv_dim;
+    size_t cu = (size_t)c;
+    float v0 = (t0 >= 3) ? qkv[(size_t)(t0 - 3) * cd + cu] : conv_state[(size_t)t0 * cd + cu];
+    float v1 = (t0 >= 2) ? qkv[(size_t)(t0 - 2) * cd + cu] : conv_state[(size_t)(t0 + 1) * cd + cu];
+    float v2 = (t0 >= 1) ? qkv[(size_t)(t0 - 1) * cd + cu] : conv_state[(size_t)(t0 + 2) * cd + cu];
+    int tend = min(t0 + 16, b_cnt);
+    for (int t = t0; t < tend; ++t) {
+        float v3 = qkv[(size_t)t * cd + cu];
+        float acc = fmaf(v0, w4.x, fmaf(v1, w4.y, fmaf(v2, w4.z, v3 * w4.w)));
+        qkv_out[(size_t)t * cd + cu] = acc / (1.0f + __expf(-acc));
+        v0 = v1; v1 = v2; v2 = v3;
+    }
+}
+
+extern "C" int rad_cuda_gdn_conv_silu_d4_tile16(void* s_v, const float* qkv, const float* conv_w, const float* conv_state, float* qkv_out, int conv_dim, int b) {
+    cu_gdn_conv_silu_d4_tile16_k<<<dim3((conv_dim + 255) / 256, (b + 15) / 16), dim3(256), 0, (cudaStream_t)s_v>>>(qkv, conv_w, conv_state, qkv_out, conv_dim, b);
     return 0;
 }
 

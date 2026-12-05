@@ -8,7 +8,7 @@ use crate::arch::q4hc::{self, HcState, StackedMoeFfn, StackedMoeScratch};
 use crate::arch::standard::{DenseMlp, StandardLlm};
 use crate::mtp_policy::{AdaptiveMtpPolicy, MtpDraftVocab};
 use crate::ops;
-use crate::weights::{dev_alloc, dev_copy_from, dev_copy_to_host, GpuLinear, LinearFormat, WeightSource};
+use crate::weights::{dev_alloc, dev_copy_from, GpuLinear, LinearFormat, WeightSource};
 
 enum MtpMlp {
     Dense {
@@ -181,7 +181,6 @@ pub struct QwenMtpDrafter {
     v_cache: DevBuf,
     d_toks: DevBuf,
     d_pos: DevBuf,
-    d_kv_pos: DevBuf,
     emb_buf: DevBuf,
     concat_buf: DevBuf,
     h_buf: DevBuf,
@@ -203,6 +202,12 @@ pub struct QwenMtpDrafter {
     policy: AdaptiveMtpPolicy,
     suffix: SuffixIndex,
     stream: HipStream,
+    step_b1_graph: Option<rad_hip::CapturedGraph>,
+    step_b1_warmed: bool,
+    step_b1_failed: bool,
+    sync_graphs: Vec<(usize, usize, rad_hip::CapturedGraph)>,
+    sync_warmed: Vec<(usize, usize)>,
+    sync_failed: Vec<(usize, usize)>,
 }
 
 unsafe impl Send for QwenMtpDrafter {}
@@ -552,7 +557,6 @@ impl QwenMtpDrafter {
             v_cache,
             d_toks: dev_alloc(max_batch * 4)?,
             d_pos: dev_alloc(max_batch * 4)?,
-            d_kv_pos: dev_alloc(max_batch * 4)?,
             emb_buf: dev_alloc(max_batch * n_embd * 4)?,
             concat_buf: dev_alloc(max_batch * 2 * n_embd * 4)?,
             h_buf: dev_alloc(max_batch * hid_dim * 4)?,
@@ -574,6 +578,12 @@ impl QwenMtpDrafter {
             policy,
             suffix: SuffixIndex::new(),
             stream: target.stream_handle(),
+            step_b1_graph: None,
+            step_b1_warmed: false,
+            step_b1_failed: false,
+            sync_graphs: Vec::new(),
+            sync_warmed: Vec::new(),
+            sync_failed: Vec::new(),
         })
     }
 
@@ -632,6 +642,7 @@ impl QwenMtpDrafter {
         hid_ptr: *const f32,
         pos0: usize,
         tail_mode: u8,
+        copy_hc_to_hbuf: bool,
     ) -> Result<()> {
         let b = toks.len();
         if b == 0 || b > self.max_batch || pos0 + b > self.max_ctx {
@@ -643,21 +654,23 @@ impl QwenMtpDrafter {
         let pb = unsafe { std::slice::from_raw_parts(pos_ids.as_ptr() as *const u8, b * 4) };
         dev_copy_from(&mut self.d_toks, tb, Some(s))?;
         dev_copy_from(&mut self.d_pos, pb, Some(s))?;
-        dev_copy_from(&mut self.d_kv_pos, pb, Some(s))?;
         self.forward_dev_inner(
+            s,
             target,
             self.d_toks.ptr as *const i32,
             self.d_pos.ptr as *const i32,
-            self.d_kv_pos.ptr as *const i32,
+            self.d_pos.ptr as *const i32,
             hid_ptr,
             pos0,
             b,
             tail_mode,
+            copy_hc_to_hbuf,
         )
     }
 
     fn forward_dev_inner(
-        &mut self,
+        &self,
+        s: HipStream,
         target: &StandardLlm,
         d_tok_ptr: *const i32,
         d_pos_ptr: *const i32,
@@ -666,8 +679,8 @@ impl QwenMtpDrafter {
         pos0: usize,
         b: usize,
         tail_mode: u8,
+        copy_hc_to_hbuf: bool,
     ) -> Result<()> {
-        let s = self.stream;
         let n_embd_i = self.n_embd as i32;
         target.embed_tokens_into_dev_on(s, d_tok_ptr, self.emb_buf.ptr as *mut f32, b)?;
         let can_fuse_q8 = (!cfg!(target_os = "macos") || b == 1) && self.n_embd <= 8192 && (self.n_embd & 31) == 0;
@@ -910,20 +923,42 @@ impl QwenMtpDrafter {
                     0,
                 );
                 if use_tq {
-                    ops_ext::rad_llm_gqa_decode_tq(
-                        s,
-                        self.q_buf.ptr as *const f32,
-                        self.k_cache.ptr as *const u32,
-                        self.v_cache.ptr as *const u32,
-                        self.attn_out.ptr as *mut f32,
-                        (eff_pos0 + 1) as i32,
-                        self.n_head as i32,
-                        self.n_head_kv as i32,
-                        self.dh as i32,
-                        0,
-                        0.0,
-                        self.kv_tq_bits,
-                    );
+                    let mut dpos_ok = false;
+                    if !cfg!(target_os = "macos") {
+                        dpos_ok = ops_ext::rad_llm_gqa_batch_tq_dpos(
+                            s,
+                            self.q_buf.ptr as *const f32,
+                            self.k_cache.ptr as *const u32,
+                            self.v_cache.ptr as *const u32,
+                            std::ptr::null(),
+                            self.attn_out.ptr as *mut f32,
+                            dk_last,
+                            1,
+                            self.n_head as i32,
+                            self.n_head_kv as i32,
+                            self.dh as i32,
+                            0,
+                            0.0,
+                            self.kv_tq_bits,
+                            0,
+                        ) == 0;
+                    }
+                    if !dpos_ok {
+                        ops_ext::rad_llm_gqa_decode_tq(
+                            s,
+                            self.q_buf.ptr as *const f32,
+                            self.k_cache.ptr as *const u32,
+                            self.v_cache.ptr as *const u32,
+                            self.attn_out.ptr as *mut f32,
+                            (eff_pos0 + 1) as i32,
+                            self.n_head as i32,
+                            self.n_head_kv as i32,
+                            self.dh as i32,
+                            0,
+                            0.0,
+                            self.kv_tq_bits,
+                        );
+                    }
                 } else {
                     ops_ext::rad_llm_gqa_decode(
                         s,
@@ -1050,20 +1085,42 @@ impl QwenMtpDrafter {
                         self.kv_tq_bits,
                     );
                     if b == 1 {
-                        ops_ext::rad_llm_gqa_decode_tq(
-                            s,
-                            self.q_buf.ptr as *const f32,
-                            self.k_cache.ptr as *const u32,
-                            self.v_cache.ptr as *const u32,
-                            self.attn_out.ptr as *mut f32,
-                            (pos0 + 1) as i32,
-                            self.n_head as i32,
-                            self.n_head_kv as i32,
-                            self.dh as i32,
-                            0,
-                            0.0,
-                            self.kv_tq_bits,
-                        );
+                        let mut dpos_ok = false;
+                        if !cfg!(target_os = "macos") {
+                            dpos_ok = ops_ext::rad_llm_gqa_batch_tq_dpos(
+                                s,
+                                self.q_buf.ptr as *const f32,
+                                self.k_cache.ptr as *const u32,
+                                self.v_cache.ptr as *const u32,
+                                std::ptr::null(),
+                                self.attn_out.ptr as *mut f32,
+                                d_kv_pos_ptr,
+                                1,
+                                self.n_head as i32,
+                                self.n_head_kv as i32,
+                                self.dh as i32,
+                                0,
+                                0.0,
+                                self.kv_tq_bits,
+                                0,
+                            ) == 0;
+                        }
+                        if !dpos_ok {
+                            ops_ext::rad_llm_gqa_decode_tq(
+                                s,
+                                self.q_buf.ptr as *const f32,
+                                self.k_cache.ptr as *const u32,
+                                self.v_cache.ptr as *const u32,
+                                self.attn_out.ptr as *mut f32,
+                                (pos0 + 1) as i32,
+                                self.n_head as i32,
+                                self.n_head_kv as i32,
+                                self.dh as i32,
+                                0,
+                                0.0,
+                                self.kv_tq_bits,
+                            );
+                        }
                     } else {
                         ops_ext::rad_llm_gqa_batch_tq(
                             s,
@@ -1134,7 +1191,7 @@ impl QwenMtpDrafter {
         let mlp_is_dense = matches!(self.mlp, MtpMlp::Dense { .. });
         let mut hc_ffn_q8_ready = false;
         if let Some(ref hc) = self.hc {
-            hc_ffn_q8_ready = hc.post_attn_pre_ffn(s, 0, &self.proj_out, &mut self.norm_buf, self.xq_buf.ptr, b, self.eps, 0.0, true)?;
+            hc_ffn_q8_ready = hc.post_attn_pre_ffn(s, 0, &self.proj_out, &self.norm_buf, self.xq_buf.ptr, b, self.eps, 0.0, true)?;
             if mlp_is_dense && !hc_ffn_q8_ready {
                 unsafe {
                     ops::rad_quantize_q8_1(s, self.norm_buf.ptr as *const f32, self.xq_buf.ptr, n_embd_i, b as i32);
@@ -1263,7 +1320,7 @@ impl QwenMtpDrafter {
                             }
                         }
                         if !hc_post_done {
-                            q4hc::apply_shared_expert_gate_dev(s, &self.norm_buf, sg, &mut self.proj_out, self.n_embd, b)?;
+                            q4hc::apply_shared_expert_gate_dev(s, &self.norm_buf, sg, &self.proj_out, self.n_embd, b)?;
                             unsafe {
                                 ops_ext::rad_llm_res_add_batch(s, self.proj_out.ptr as *mut f32, moe_accum.ptr as *const f32, n_embd_i, b as i32);
                             }
@@ -1280,14 +1337,16 @@ impl QwenMtpDrafter {
             if !hc_post_done {
                 hc.post_sublayer(s, 0, true, &self.proj_out, b)?;
             }
-            unsafe {
-                rad_hip::hipMemcpyAsync(
-                    self.h_buf.ptr,
-                    hc.streams.ptr,
-                    b * self.hid_dim * 4,
-                    rad_hip::HIP_MEMCPY_DEVICE_TO_DEVICE,
-                    s,
-                );
+            if copy_hc_to_hbuf {
+                unsafe {
+                    rad_hip::hipMemcpyAsync(
+                        self.h_buf.ptr,
+                        hc.streams.ptr,
+                        b * self.hid_dim * 4,
+                        rad_hip::HIP_MEMCPY_DEVICE_TO_DEVICE,
+                        s,
+                    );
+                }
             }
         } else {
             unsafe {
@@ -1321,11 +1380,12 @@ impl QwenMtpDrafter {
             let chunk = (p - off).min(self.max_batch);
             let h_ptr = unsafe { (d_hiddens.ptr as *const f32).add(off * self.hid_dim) };
             let tm = if off + chunk >= p { 2 } else { 1 };
-            self.forward_batch_dev(target, &shifted[off..off + chunk], h_ptr, off, tm)?;
+            self.forward_batch_dev(target, &shifted[off..off + chunk], h_ptr, off, tm, false)?;
             off += chunk;
         }
+        let h_src = self.hc.as_ref().map(|h| h.streams.ptr).unwrap_or(self.h_buf.ptr);
         unsafe {
-            rad_hip::hipMemcpyAsync(self.h_chain.ptr, self.h_buf.ptr, self.hid_dim * 4, rad_hip::HIP_MEMCPY_DEVICE_TO_DEVICE, self.stream);
+            rad_hip::hipMemcpyAsync(self.h_chain.ptr, h_src, self.hid_dim * 4, rad_hip::HIP_MEMCPY_DEVICE_TO_DEVICE, self.stream);
         }
         self.mtp_pos = p;
         Ok(())
@@ -1353,12 +1413,13 @@ impl QwenMtpDrafter {
             let chunk = (total - off).min(self.max_batch);
             let hp = unsafe { hid_ptr.add(off * self.hid_dim) };
             let tm = if update_chain && off + chunk >= total { 2 } else { 1 };
-            self.forward_batch_dev(target, &shifted[off..off + chunk], hp, pos0 + off, tm)?;
+            self.forward_batch_dev(target, &shifted[off..off + chunk], hp, pos0 + off, tm, false)?;
             off += chunk;
         }
         if update_chain && total > 0 {
+            let h_src = self.hc.as_ref().map(|h| h.streams.ptr).unwrap_or(self.h_buf.ptr);
             unsafe {
-                rad_hip::hipMemcpyAsync(self.h_chain.ptr, self.h_buf.ptr, self.hid_dim * 4, rad_hip::HIP_MEMCPY_DEVICE_TO_DEVICE, self.stream);
+                rad_hip::hipMemcpyAsync(self.h_chain.ptr, h_src, self.hid_dim * 4, rad_hip::HIP_MEMCPY_DEVICE_TO_DEVICE, self.stream);
             }
         }
         self.mtp_pos = pos0 + total;
@@ -1407,6 +1468,7 @@ impl QwenMtpDrafter {
         &self,
         target: &mut StandardLlm,
         d: usize,
+        fresh_hc: bool,
         h_in: *mut f32,
         d_tok_dst: *mut i32,
         d_conf_dst: *mut f32,
@@ -1420,7 +1482,7 @@ impl QwenMtpDrafter {
         let hid_dim = self.hid_dim;
         let n_embd_i = self.n_embd as i32;
         let prequant = if let Some(ref hc) = self.hc {
-            if d == 0 {
+            if d == 0 && !fresh_hc {
                 unsafe {
                     rad_hip::hipMemcpyAsync(
                         hc.streams.ptr,
@@ -1492,13 +1554,87 @@ impl QwenMtpDrafter {
     ) -> Result<Vec<i32>> {
         let s = self.stream;
         let hid_dim = self.hid_dim;
+        let no_graph = std::env::var("RAD_NO_GRAPH").map(|v| v == "1").unwrap_or(false);
+        let can_graph = !cfg!(target_os = "macos") && !no_graph && self.kv_tq_bits > 0;
+        let mut fresh_hc = false;
         if !accepted_next_toks.is_empty() {
             self.policy.observe_outcome(accepted_next_toks.len());
             self.note_vocab_tokens(accepted_next_toks);
-            self.forward_batch_dev(target, accepted_next_toks, d_accepted_hiddens, pos_start, 2)?;
-            unsafe {
-                rad_hip::hipMemcpyAsync(self.h_chain.ptr, self.h_buf.ptr, hid_dim * 4, rad_hip::HIP_MEMCPY_DEVICE_TO_DEVICE, s);
+            let b = accepted_next_toks.len();
+            let h_src = self.hc.as_ref().map(|h| h.streams.ptr).unwrap_or(self.h_buf.ptr);
+            let mut ran_sync_graph = false;
+            if can_graph && b <= 4 && pos_start + b <= self.max_ctx {
+                let pos_ids: Vec<i32> = (0..b).map(|i| (pos_start + i) as i32).collect();
+                let tb = unsafe { std::slice::from_raw_parts(accepted_next_toks.as_ptr() as *const u8, b * 4) };
+                let pb = unsafe { std::slice::from_raw_parts(pos_ids.as_ptr() as *const u8, b * 4) };
+                dev_copy_from(&mut self.d_toks, tb, Some(s))?;
+                dev_copy_from(&mut self.d_pos, pb, Some(s))?;
+                let key = (b, d_accepted_hiddens as usize);
+                let have_g = self.sync_graphs.iter().any(|(kb, kp, _)| *kb == key.0 && *kp == key.1);
+                let failed_g = self.sync_failed.contains(&key);
+                let warmed_g = self.sync_warmed.contains(&key);
+                if !have_g && !failed_g {
+                    if !warmed_g {
+                        self.sync_warmed.push(key);
+                        self.forward_dev_inner(
+                            s, target, self.d_toks.ptr as *const i32, self.d_pos.ptr as *const i32,
+                            self.d_pos.ptr as *const i32, d_accepted_hiddens, pos_start, b, 2, false,
+                        )?;
+                        unsafe {
+                            rad_hip::hipMemcpyAsync(self.h_chain.ptr, h_src, hid_dim * 4, rad_hip::HIP_MEMCPY_DEVICE_TO_DEVICE, s);
+                        }
+                        ran_sync_graph = true;
+                    } else {
+                        unsafe { rad_hip::hipStreamSynchronize(s) };
+                        let mut ok_cap = false;
+                        let cap = unsafe {
+                            rad_hip::CapturedGraph::capture(|gs| {
+                                if self.forward_dev_inner(
+                                    gs, target, self.d_toks.ptr as *const i32, self.d_pos.ptr as *const i32,
+                                    self.d_pos.ptr as *const i32, d_accepted_hiddens, pos_start, b, 2, false,
+                                ).is_ok() {
+                                    rad_hip::hipMemcpyAsync(self.h_chain.ptr, h_src, hid_dim * 4, rad_hip::HIP_MEMCPY_DEVICE_TO_DEVICE, gs);
+                                    ok_cap = true;
+                                }
+                            })
+                        };
+                        if ok_cap {
+                            if let Ok(g) = cap {
+                                if self.sync_graphs.len() >= 8 {
+                                    self.sync_graphs.remove(0);
+                                }
+                                self.sync_graphs.push((key.0, key.1, g));
+                            } else {
+                                self.sync_failed.push(key);
+                            }
+                        } else {
+                            self.sync_failed.push(key);
+                        }
+                    }
+                }
+                if !ran_sync_graph {
+                    if let Some((_, _, ref g)) = self.sync_graphs.iter().find(|(kb, kp, _)| *kb == key.0 && *kp == key.1) {
+                        g.launch_on(s).map_err(rad_hip::HipFail)?;
+                        ran_sync_graph = true;
+                    } else {
+                        self.forward_dev_inner(
+                            s, target, self.d_toks.ptr as *const i32, self.d_pos.ptr as *const i32,
+                            self.d_pos.ptr as *const i32, d_accepted_hiddens, pos_start, b, 2, false,
+                        )?;
+                        unsafe {
+                            rad_hip::hipMemcpyAsync(self.h_chain.ptr, h_src, hid_dim * 4, rad_hip::HIP_MEMCPY_DEVICE_TO_DEVICE, s);
+                        }
+                        ran_sync_graph = true;
+                    }
+                }
             }
+            if !ran_sync_graph {
+                self.forward_batch_dev(target, accepted_next_toks, d_accepted_hiddens, pos_start, 2, false)?;
+                unsafe {
+                    rad_hip::hipMemcpyAsync(self.h_chain.ptr, h_src, hid_dim * 4, rad_hip::HIP_MEMCPY_DEVICE_TO_DEVICE, s);
+                }
+            }
+            fresh_hc = self.hc.is_some();
             self.mtp_pos = pos_start + accepted_next_toks.len();
         }
         if depth == 0 || self.mtp_pos >= self.max_ctx {
@@ -1541,68 +1677,129 @@ impl QwenMtpDrafter {
             let step_cfg = sample_cfg.map(|(t, k, p, mp, sd)| (t, k, p, mp, sd ^ ((d as u64).wrapping_mul(0x9e3779b97f4a7c15u64))));
             let d_tok_dst = unsafe { d_toks_base.add(d) };
             let d_conf_dst = if use_adaptive { unsafe { d_confs_base.add(d) } } else { std::ptr::null_mut() };
-            self.sample_draft_step(target, d, h_in, d_tok_dst, d_conf_dst, step_cfg, use_subset, n_sub, vlim, fuse_q8)?;
+            self.sample_draft_step(target, d, fresh_hc, h_in, d_tok_dst, d_conf_dst, step_cfg, use_subset, n_sub, vlim, fuse_q8)?;
             if d + 1 < k0 {
                 let d_pos_p = unsafe { d_pos_base.add(d) };
-                self.forward_dev_inner(
-                    target,
-                    d_tok_dst as *const i32,
-                    d_pos_p,
-                    d_pos_p,
-                    h_in as *const f32,
-                    step_pos0 + d,
-                    1,
-                    0,
-                )?;
+                let need_hbuf = (d + 2 < k0) || (use_adaptive && max_extra > 0);
+                if d == 0 && can_graph {
+                    let mut ran_step = false;
+                    if self.step_b1_graph.is_none() && !self.step_b1_failed {
+                        if !self.step_b1_warmed {
+                            self.step_b1_warmed = true;
+                            self.forward_dev_inner(
+                                s, target, d_tok_dst as *const i32, d_pos_p, d_pos_p,
+                                h_in as *const f32, step_pos0, 1, 0, true,
+                            )?;
+                            ran_step = true;
+                        } else {
+                            unsafe { rad_hip::hipStreamSynchronize(s) };
+                            let mut ok_cap = false;
+                            let cap = unsafe {
+                                rad_hip::CapturedGraph::capture(|gs| {
+                                    if self.forward_dev_inner(
+                                        gs, target, d_toks_base as *const i32, d_pos_base, d_pos_base,
+                                        self.h_chain.ptr as *const f32, step_pos0, 1, 0, true,
+                                    ).is_ok() {
+                                        ok_cap = true;
+                                    }
+                                })
+                            };
+                            if ok_cap {
+                                if let Ok(g) = cap {
+                                    self.step_b1_graph = Some(g);
+                                } else {
+                                    self.step_b1_failed = true;
+                                }
+                            } else {
+                                self.step_b1_failed = true;
+                            }
+                        }
+                    }
+                    if !ran_step {
+                        if let Some(ref g) = self.step_b1_graph {
+                            g.launch_on(s).map_err(rad_hip::HipFail)?;
+                        } else {
+                            self.forward_dev_inner(
+                                s, target, d_tok_dst as *const i32, d_pos_p, d_pos_p,
+                                h_in as *const f32, step_pos0, 1, 0, need_hbuf,
+                            )?;
+                        }
+                    }
+                } else {
+                    self.forward_dev_inner(
+                        s, target, d_tok_dst as *const i32, d_pos_p, d_pos_p,
+                        h_in as *const f32, step_pos0 + d, 1, 0, need_hbuf,
+                    )?;
+                }
             }
         }
-        unsafe { rad_hip::hipStreamSynchronize(s) };
         let mut drafts = vec![0i32; k0];
-        let raw = unsafe { std::slice::from_raw_parts_mut(drafts.as_mut_ptr() as *mut u8, k0 * 4) };
-        dev_copy_to_host(&self.d_toks, raw)?;
+        let mut confs = if use_adaptive && max_extra > 0 { vec![0.0f32; k0] } else { Vec::new() };
+        unsafe {
+            rad_hip::hipMemcpyAsync(
+                drafts.as_mut_ptr() as *mut core::ffi::c_void,
+                self.d_toks.ptr,
+                k0 * 4,
+                rad_hip::HIP_MEMCPY_DEVICE_TO_HOST,
+                s,
+            );
+            if !confs.is_empty() {
+                rad_hip::hipMemcpyAsync(
+                    confs.as_mut_ptr() as *mut core::ffi::c_void,
+                    self.d_confs.ptr,
+                    k0 * 4,
+                    rad_hip::HIP_MEMCPY_DEVICE_TO_HOST,
+                    s,
+                );
+            }
+            rad_hip::hipStreamSynchronize(s);
+        }
         if let Some(eos_i) = drafts.iter().position(|&t| target.is_eos(t)) {
             drafts.truncate(eos_i + 1);
             return Ok(drafts);
         }
         if use_adaptive && max_extra > 0 {
-            let mut confs = vec![0.0f32; k0];
-            let craw = unsafe { std::slice::from_raw_parts_mut(confs.as_mut_ptr() as *mut u8, k0 * 4) };
-            dev_copy_to_host(&self.d_confs, craw)?;
             let extra = self.policy.extra_depth(&confs, k0, max_extra);
             if extra > 0 {
                 let prev_d = k0 - 1;
                 let prev_h = if prev_d == 0 { self.h_chain.ptr as *const f32 } else { self.h_buf.ptr as *const f32 };
                 let prev_tok_p = unsafe { d_toks_base.add(prev_d) as *const i32 };
                 let prev_pos_p = unsafe { d_pos_base.add(prev_d) };
-                self.forward_dev_inner(target, prev_tok_p, prev_pos_p, prev_pos_p, prev_h, step_pos0 + prev_d, 1, 0)?;
+                self.forward_dev_inner(s, target, prev_tok_p, prev_pos_p, prev_pos_p, prev_h, step_pos0 + prev_d, 1, 0, true)?;
                 let total = k0 + extra;
                 for d in k0..total {
                     let h_in = self.h_buf.ptr as *mut f32;
                     let step_cfg = sample_cfg.map(|(t, k, p, mp, sd)| (t, k, p, mp, sd ^ ((d as u64).wrapping_mul(0x9e3779b97f4a7c15u64))));
                     let d_tok_dst = unsafe { d_toks_base.add(d) };
                     let d_conf_dst = unsafe { d_confs_base.add(d) };
-                    self.sample_draft_step(target, d, h_in, d_tok_dst, d_conf_dst, step_cfg, use_subset, n_sub, vlim, fuse_q8)?;
+                    self.sample_draft_step(target, d, false, h_in, d_tok_dst, d_conf_dst, step_cfg, use_subset, n_sub, vlim, fuse_q8)?;
                     if d + 1 < total {
                         let d_pos_p = unsafe { d_pos_base.add(d) };
                         self.forward_dev_inner(
-                            target,
-                            d_tok_dst as *const i32,
-                            d_pos_p,
-                            d_pos_p,
-                            h_in as *const f32,
-                            step_pos0 + d,
-                            1,
-                            0,
+                            s, target, d_tok_dst as *const i32, d_pos_p, d_pos_p,
+                            h_in as *const f32, step_pos0 + d, 1, 0, true,
                         )?;
                     }
                 }
-                unsafe { rad_hip::hipStreamSynchronize(s) };
                 let mut all_drafts = vec![0i32; total];
-                let araw = unsafe { std::slice::from_raw_parts_mut(all_drafts.as_mut_ptr() as *mut u8, total * 4) };
-                dev_copy_to_host(&self.d_toks, araw)?;
                 let mut all_confs = vec![0.0f32; total];
-                let acraw = unsafe { std::slice::from_raw_parts_mut(all_confs.as_mut_ptr() as *mut u8, total * 4) };
-                dev_copy_to_host(&self.d_confs, acraw)?;
+                unsafe {
+                    rad_hip::hipMemcpyAsync(
+                        all_drafts.as_mut_ptr() as *mut core::ffi::c_void,
+                        self.d_toks.ptr,
+                        total * 4,
+                        rad_hip::HIP_MEMCPY_DEVICE_TO_HOST,
+                        s,
+                    );
+                    rad_hip::hipMemcpyAsync(
+                        all_confs.as_mut_ptr() as *mut core::ffi::c_void,
+                        self.d_confs.ptr,
+                        total * 4,
+                        rad_hip::HIP_MEMCPY_DEVICE_TO_HOST,
+                        s,
+                    );
+                    rad_hip::hipStreamSynchronize(s);
+                }
                 drafts = all_drafts;
                 confs = all_confs;
             }

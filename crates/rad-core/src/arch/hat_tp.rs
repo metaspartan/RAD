@@ -944,7 +944,7 @@ impl StandardLlm {
                 ple.prepare_seq(self.stream, &[tok], false)?;
             }
             if self.kv_tq_bits > 0 {
-                if let Some(kv0) = self.kv.first() {
+                if let Some(kv0) = self.kv.iter().max_by_key(|kv| kv.k.len) {
                     unsafe {
                         ops_ext::rad_llm_gqa_batch_tq_dpos(
                             self.stream,

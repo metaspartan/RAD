@@ -1963,9 +1963,11 @@ int rad_llm_q_gate_split(hipStream_t s, const float* q_full, float* q_out, float
 int rad_llm_elem_gate_mul(hipStream_t s, float* attn_out, const float* gate, int n, int b) {
     rad_llm_elem_gate_mul_k<<<dim3((n + 1023) / 1024, b), dim3(256), 0, s>>>(attn_out, gate, n, b); return 0;
 }
+extern "C" int rad_rocm_gdn_conv_silu_d4_tile16(hipStream_t s, const float* qkv, const float* conv_w, const float* conv_state, float* qkv_out, int conv_dim, int b);
 int rad_llm_gdn_conv_silu(hipStream_t s, const float* qkv, const float* conv_w, float* conv_state, float* qkv_out, int conv_dim, int d_conv, int b) {
     if (b == 1) { rad_llm_gdn_conv_silu_b1_k<<<dim3((conv_dim + 255) / 256), dim3(256), 0, s>>>(qkv, conv_w, conv_state, qkv_out, conv_dim, d_conv); return 0; }
-    rad_llm_gdn_conv_silu_k<<<dim3((conv_dim + 255) / 256, b), dim3(256), 0, s>>>(qkv, conv_w, conv_state, qkv_out, conv_dim, d_conv, b);
+    if (d_conv == 4 && b >= 32) rad_rocm_gdn_conv_silu_d4_tile16(s, qkv, conv_w, conv_state, qkv_out, conv_dim, b);
+    else rad_llm_gdn_conv_silu_k<<<dim3((conv_dim + 255) / 256, b), dim3(256), 0, s>>>(qkv, conv_w, conv_state, qkv_out, conv_dim, d_conv, b);
     rad_llm_gdn_conv_state_upd_k<<<dim3((conv_dim + 255) / 256), dim3(256), 0, s>>>(qkv, conv_state, conv_dim, d_conv, b); return 0;
 }
 extern "C" int rad_rocm_gdn_recur_chunk32(hipStream_t s, const float* qkv_conv, const float* alpha, const float* beta, const float* ssm_a, const float* ssm_dt, float* ssm_state, float* out, int n_k_heads, int n_v_heads, int head_dim, int b, float eps);

@@ -242,49 +242,60 @@ kernel void mtl_llm_gqa_decode_tq(
 
     for (int pos = start + wid; pos < p.seq_len; pos += 4) {
         const device uint* kp = k_tq + (ulong(pos) * ulong(p.n_head_kv) + ulong(kh)) * ulong(kw);
-        half2 kh2 = as_type<half2>(kp[0]);
+        uint raw0 = (lane < kw) ? kp[lane] : 0u;
+        uint raw1 = (lane + 32 < kw) ? kp[lane + 32] : 0u;
+        uint kh_u = simd_shuffle(raw0, ushort(0));
+        half2 kh2 = as_type<half2>(kh_u);
         float sk = float(kh2.x);
         float sr = float(kh2.y);
         float dm = 0.0f;
         float dr = 0.0f;
         for (int i = 0; i < dl; ++i) {
-            int q_idx = ((kp[1 + i * p.bits + 0] & lmask) ? 1 : 0)
-                      | ((kp[1 + i * p.bits + 1] & lmask) ? 2 : 0)
-                      | ((kp[1 + i * p.bits + 2] & lmask) ? 4 : 0);
-            if (p.bits == 4) q_idx |= ((kp[1 + i * p.bits + 3] & lmask) ? 8 : 0);
+            int b0 = 1 + i * p.bits;
+            uint w0 = (b0 < 32) ? simd_shuffle(raw0, ushort(b0)) : simd_shuffle(raw1, ushort(b0 - 32));
+            uint w1 = (b0 + 1 < 32) ? simd_shuffle(raw0, ushort(b0 + 1)) : simd_shuffle(raw1, ushort(b0 - 31));
+            uint w2 = (b0 + 2 < 32) ? simd_shuffle(raw0, ushort(b0 + 2)) : simd_shuffle(raw1, ushort(b0 - 30));
+            int q_idx = ((w0 & lmask) ? 1 : 0) | ((w1 & lmask) ? 2 : 0) | ((w2 & lmask) ? 4 : 0);
+            if (p.bits == 4) {
+                uint w3 = (b0 + 3 < 32) ? simd_shuffle(raw0, ushort(b0 + 3)) : simd_shuffle(raw1, ushort(b0 - 29));
+                q_idx |= ((w3 & lmask) ? 8 : 0);
+            }
             float cv = (p.bits == 3) ? TQ3_C[q_idx] : TQ4_C[q_idx];
             dm = fma(q1[i], cv, dm);
-            uint qs = kp[1 + dl * p.bits + i];
+            int ridx = 1 + dl * p.bits + i;
+            uint qs = (ridx < 32) ? simd_shuffle(raw0, ushort(ridx)) : simd_shuffle(raw1, ushort(ridx - 32));
             dr += (qs & lmask) ? q2[i] : -q2[i];
         }
         float dot = simd_sum(fma(sk, dm, sr * dr));
         if (p.softcap > 0.0f) dot = p.softcap * tanh(dot / p.softcap) * LOG2E;
+        if (dot < m_w - 18.0f) continue;
         const device uint* vp = v_tq + (ulong(pos) * ulong(p.n_head_kv) + ulong(kh)) * ulong(vw);
-        float sv = float(as_type<half2>(vp[0]).x);
+        uint vr0 = (lane < vw) ? vp[lane] : 0u;
+        uint vr1 = (lane + 32 < vw) ? vp[lane + 32] : 0u;
+        uint vh_u = simd_shuffle(vr0, ushort(0));
+        float sv = float(as_type<half2>(vh_u).x);
+        float eo = 1.0f, ec = 1.0f;
         if (dot > m_w) {
-            float eo = exp2(m_w - dot);
+            eo = (m_w > -1e29f) ? exp2(m_w - dot) : 0.0f;
             l_w = fma(l_w, eo, 1.0f);
             m_w = dot;
-            for (int i = 0; i < dl; ++i) {
-                int v_idx = ((vp[1 + i * p.bits + 0] & lmask) ? 1 : 0)
-                          | ((vp[1 + i * p.bits + 1] & lmask) ? 2 : 0)
-                          | ((vp[1 + i * p.bits + 2] & lmask) ? 4 : 0);
-                if (p.bits == 4) v_idx |= ((vp[1 + i * p.bits + 3] & lmask) ? 8 : 0);
-                float cv = (p.bits == 3) ? TQ3_C[v_idx] : TQ4_C[v_idx];
-                o_w[i] = fma(o_w[i], eo, sv * cv);
-            }
         } else {
-            float ec = exp2(dot - m_w);
+            ec = exp2(dot - m_w);
             l_w += ec;
-            float esv = ec * sv;
-            for (int i = 0; i < dl; ++i) {
-                int v_idx = ((vp[1 + i * p.bits + 0] & lmask) ? 1 : 0)
-                          | ((vp[1 + i * p.bits + 1] & lmask) ? 2 : 0)
-                          | ((vp[1 + i * p.bits + 2] & lmask) ? 4 : 0);
-                if (p.bits == 4) v_idx |= ((vp[1 + i * p.bits + 3] & lmask) ? 8 : 0);
-                float cv = (p.bits == 3) ? TQ3_C[v_idx] : TQ4_C[v_idx];
-                o_w[i] = fma(esv, cv, o_w[i]);
+        }
+        float esv = ec * sv;
+        for (int i = 0; i < dl; ++i) {
+            int b0 = 1 + i * p.bits;
+            uint w0 = (b0 < 32) ? simd_shuffle(vr0, ushort(b0)) : simd_shuffle(vr1, ushort(b0 - 32));
+            uint w1 = (b0 + 1 < 32) ? simd_shuffle(vr0, ushort(b0 + 1)) : simd_shuffle(vr1, ushort(b0 - 31));
+            uint w2 = (b0 + 2 < 32) ? simd_shuffle(vr0, ushort(b0 + 2)) : simd_shuffle(vr1, ushort(b0 - 30));
+            int v_idx = ((w0 & lmask) ? 1 : 0) | ((w1 & lmask) ? 2 : 0) | ((w2 & lmask) ? 4 : 0);
+            if (p.bits == 4) {
+                uint w3 = (b0 + 3 < 32) ? simd_shuffle(vr0, ushort(b0 + 3)) : simd_shuffle(vr1, ushort(b0 - 29));
+                v_idx |= ((w3 & lmask) ? 8 : 0);
             }
+            float cv = (p.bits == 3) ? TQ3_C[v_idx] : TQ4_C[v_idx];
+            o_w[i] = fma(o_w[i], eo, esv * cv);
         }
     }
 
@@ -1014,5 +1025,286 @@ kernel void mtl_llm_tq_compact_tree(
         ulong vs = (ulong(p.pos0 + src) * ulong(p.n_head_kv) + ulong(h)) * ulong(p.vw);
         ulong vd = (ulong(p.pos0 + step) * ulong(p.n_head_kv) + ulong(h)) * ulong(p.vw);
         for (int w = int(tid); w < p.vw; w += int(tg_sz)) v_tq[vd + ulong(w)] = v_tq[vs + ulong(w)];
+    }
+}
+
+kernel void mtl_llm_tq_store_kv_multi8(
+    const device float* k_in [[buffer(0)]],
+    const device float* v_in [[buffer(1)]],
+    const device int* d_kv_pos [[buffer(2)]],
+    device uint* k0 [[buffer(3)]],
+    device uint* k1 [[buffer(4)]],
+    device uint* k2 [[buffer(5)]],
+    device uint* k3 [[buffer(6)]],
+    device uint* k4 [[buffer(7)]],
+    device uint* k5 [[buffer(8)]],
+    device uint* k6 [[buffer(9)]],
+    device uint* k7 [[buffer(10)]],
+    device uint* v0 [[buffer(11)]],
+    device uint* v1 [[buffer(12)]],
+    device uint* v2 [[buffer(13)]],
+    device uint* v3 [[buffer(14)]],
+    device uint* v4 [[buffer(15)]],
+    device uint* v5 [[buffer(16)]],
+    device uint* v6 [[buffer(17)]],
+    device uint* v7 [[buffer(18)]],
+    constant TqStoreParams& p [[buffer(19)]],
+    uint2 tgid [[threadgroup_position_in_grid]],
+    uint tid [[thread_index_in_threadgroup]]
+) {
+    int kh = int(tgid.x);
+    int t = int(tgid.y);
+    int lane = int(tid);
+    if (kh >= p.n_head_kv || t >= p.b_cnt) return;
+    int pos = d_kv_pos[t];
+    if (pos < 0) return;
+    device uint* k_tq = (t == 0) ? k0 : (t == 1) ? k1 : (t == 2) ? k2 : (t == 3) ? k3 : (t == 4) ? k4 : (t == 5) ? k5 : (t == 6) ? k6 : k7;
+    device uint* v_tq = (t == 0) ? v0 : (t == 1) ? v1 : (t == 2) ? v2 : (t == 3) ? v3 : (t == 4) ? v4 : (t == 5) ? v5 : (t == 6) ? v6 : v7;
+    int dl = p.dh >> 5;
+    float inv_sqrt_d = rsqrt(float(p.dh));
+    ulong in_off = (ulong(t) * ulong(p.n_head_kv) + ulong(kh)) * ulong(p.dh);
+    int kw = 1 + dl * (p.bits + 1);
+    int vw = 1 + dl * p.bits;
+    device uint* kdst = k_tq + (ulong(pos) * ulong(p.n_head_kv) + ulong(kh)) * ulong(kw);
+    device uint* vdst = v_tq + (ulong(pos) * ulong(p.n_head_kv) + ulong(kh)) * ulong(vw);
+
+    float kv[8];
+    float ss_k = 0.0f;
+    for (int i = 0; i < dl; ++i) {
+        int d = lane * dl + i;
+        float x = k_in[in_off + ulong(d)];
+        ss_k = fma(x, x, ss_k);
+        kv[i] = x * tq_sign(d, 0x51a7c3d9u);
+    }
+    float sig_k = sqrt(simd_sum(ss_k)) * inv_sqrt_d;
+    float inv_sig_k = (sig_k > 1e-8f) ? (1.0f / sig_k) : 0.0f;
+    tq_fwht_warp(kv, dl, lane, inv_sqrt_d);
+
+    float rv[8];
+    float ss_r = 0.0f;
+    for (int i = 0; i < dl; ++i) {
+        int d = lane * dl + i;
+        int q = (p.bits == 3) ? tq3_quant(kv[i] * inv_sig_k) : tq4_quant(kv[i] * inv_sig_k);
+        uint p0 = tq_ballot32((q & 1) != 0);
+        uint p1 = tq_ballot32((q & 2) != 0);
+        uint p2 = tq_ballot32((q & 4) != 0);
+        if (lane == 0) {
+            kdst[1 + i * p.bits + 0] = p0;
+            kdst[1 + i * p.bits + 1] = p1;
+            kdst[1 + i * p.bits + 2] = p2;
+        }
+        if (p.bits == 4) {
+            uint p3 = tq_ballot32((q & 8) != 0);
+            if (lane == 0) kdst[1 + i * p.bits + 3] = p3;
+        }
+        float c = (p.bits == 3) ? TQ3_C[q] : TQ4_C[q];
+        float r = kv[i] - sig_k * c;
+        ss_r = fma(r, r, ss_r);
+        rv[i] = r * tq_sign(d, 0xa3f19b27u);
+    }
+    float norm_r = sqrt(simd_sum(ss_r));
+    tq_fwht_warp(rv, dl, lane, inv_sqrt_d);
+    for (int i = 0; i < dl; ++i) {
+        uint ps = tq_ballot32(rv[i] >= 0.0f);
+        if (lane == 0) kdst[1 + dl * p.bits + i] = ps;
+    }
+    if (lane == 0) {
+        half2 hdr = half2(half(sig_k), half(norm_r * 1.2533141373f * inv_sqrt_d));
+        kdst[0] = as_type<uint>(hdr);
+    }
+
+    float vv[8];
+    float ss_v = 0.0f;
+    for (int i = 0; i < dl; ++i) {
+        int d = lane * dl + i;
+        float x = v_in[in_off + ulong(d)];
+        ss_v = fma(x, x, ss_v);
+        vv[i] = x * tq_sign(d, 0x51a7c3d9u);
+    }
+    float sig_v = sqrt(simd_sum(ss_v)) * inv_sqrt_d;
+    float inv_sig_v = (sig_v > 1e-8f) ? (1.0f / sig_v) : 0.0f;
+    tq_fwht_warp(vv, dl, lane, inv_sqrt_d);
+    for (int i = 0; i < dl; ++i) {
+        int q = (p.bits == 3) ? tq3_quant(vv[i] * inv_sig_v) : tq4_quant(vv[i] * inv_sig_v);
+        uint p0 = tq_ballot32((q & 1) != 0);
+        uint p1 = tq_ballot32((q & 2) != 0);
+        uint p2 = tq_ballot32((q & 4) != 0);
+        if (lane == 0) {
+            vdst[1 + i * p.bits + 0] = p0;
+            vdst[1 + i * p.bits + 1] = p1;
+            vdst[1 + i * p.bits + 2] = p2;
+        }
+        if (p.bits == 4) {
+            uint p3 = tq_ballot32((q & 8) != 0);
+            if (lane == 0) vdst[1 + i * p.bits + 3] = p3;
+        }
+    }
+    if (lane == 0) {
+        half2 hdr = half2(half(sig_v), half(0.0f));
+        vdst[0] = as_type<uint>(hdr);
+    }
+}
+
+struct TqDecodeMultiParams {
+    int b_cnt;
+    int n_head;
+    int n_head_kv;
+    int dh;
+    int swa_window;
+    float softcap;
+    int bits;
+};
+
+kernel void mtl_llm_gqa_decode_tq_multi8(
+    const device float* q [[buffer(0)]],
+    device float* out [[buffer(1)]],
+    const device int* d_kv_pos [[buffer(2)]],
+    const device uint* k0 [[buffer(3)]],
+    const device uint* k1 [[buffer(4)]],
+    const device uint* k2 [[buffer(5)]],
+    const device uint* k3 [[buffer(6)]],
+    const device uint* k4 [[buffer(7)]],
+    const device uint* k5 [[buffer(8)]],
+    const device uint* k6 [[buffer(9)]],
+    const device uint* k7 [[buffer(10)]],
+    const device uint* v0 [[buffer(11)]],
+    const device uint* v1 [[buffer(12)]],
+    const device uint* v2 [[buffer(13)]],
+    const device uint* v3 [[buffer(14)]],
+    const device uint* v4 [[buffer(15)]],
+    const device uint* v5 [[buffer(16)]],
+    const device uint* v6 [[buffer(17)]],
+    const device uint* v7 [[buffer(18)]],
+    constant TqDecodeMultiParams& p [[buffer(19)]],
+    uint2 tgid [[threadgroup_position_in_grid]],
+    uint tid [[thread_index_in_threadgroup]]
+) {
+    int h = int(tgid.x);
+    int u = int(tgid.y);
+    if (h >= p.n_head || u >= p.b_cnt) return;
+    int seq_len = d_kv_pos[u] + 1;
+    const device uint* k_tq = (u == 0) ? k0 : (u == 1) ? k1 : (u == 2) ? k2 : (u == 3) ? k3 : (u == 4) ? k4 : (u == 5) ? k5 : (u == 6) ? k6 : k7;
+    const device uint* v_tq = (u == 0) ? v0 : (u == 1) ? v1 : (u == 2) ? v2 : (u == 3) ? v3 : (u == 4) ? v4 : (u == 5) ? v5 : (u == 6) ? v6 : v7;
+    int dl = p.dh >> 5;
+    int wid = int(tid >> 5);
+    int lane = int(tid & 31u);
+    int kh = h / (p.n_head / p.n_head_kv);
+    int start = (p.swa_window > 0 && seq_len > p.swa_window) ? (seq_len - p.swa_window) : 0;
+    float inv_sqrt_d = rsqrt(float(p.dh));
+    const float LOG2E = 1.4426950408889634f;
+    float q_scale = inv_sqrt_d * (p.softcap > 0.0f ? 1.0f : LOG2E);
+    uint lmask = 1u << uint(lane);
+
+    const device float* qh = q + (ulong(u) * ulong(p.n_head) + ulong(h)) * ulong(p.dh);
+    float q1[8];
+    float q2[8];
+    for (int i = 0; i < dl; ++i) {
+        int d = lane * dl + i;
+        q1[i] = qh[d] * q_scale * tq_sign(d, 0x51a7c3d9u);
+    }
+    tq_fwht_warp(q1, dl, lane, inv_sqrt_d);
+    for (int i = 0; i < dl; ++i) {
+        int d = lane * dl + i;
+        q2[i] = q1[i] * tq_sign(d, 0xa3f19b27u);
+    }
+    tq_fwht_warp(q2, dl, lane, inv_sqrt_d);
+
+    int kw = 1 + dl * (p.bits + 1);
+    int vw = 1 + dl * p.bits;
+    float m_w = -1e30f;
+    float l_w = 0.0f;
+    float o_w[8];
+    for (int i = 0; i < dl; ++i) o_w[i] = 0.0f;
+
+    for (int pos = start + wid; pos < seq_len; pos += 4) {
+        const device uint* kp = k_tq + (ulong(pos) * ulong(p.n_head_kv) + ulong(kh)) * ulong(kw);
+        uint raw0 = (lane < kw) ? kp[lane] : 0u;
+        uint raw1 = (lane + 32 < kw) ? kp[lane + 32] : 0u;
+        uint kh_u = simd_shuffle(raw0, ushort(0));
+        half2 kh2 = as_type<half2>(kh_u);
+        float sk = float(kh2.x);
+        float sr = float(kh2.y);
+        float dm = 0.0f;
+        float dr = 0.0f;
+        for (int i = 0; i < dl; ++i) {
+            int b0 = 1 + i * p.bits;
+            uint w0 = (b0 < 32) ? simd_shuffle(raw0, ushort(b0)) : simd_shuffle(raw1, ushort(b0 - 32));
+            uint w1 = (b0 + 1 < 32) ? simd_shuffle(raw0, ushort(b0 + 1)) : simd_shuffle(raw1, ushort(b0 - 31));
+            uint w2 = (b0 + 2 < 32) ? simd_shuffle(raw0, ushort(b0 + 2)) : simd_shuffle(raw1, ushort(b0 - 30));
+            float cv;
+            if (p.bits == 3) {
+                cv = tq3_decode_bits(w0, w1, w2, lmask);
+            } else {
+                uint w3 = (b0 + 3 < 32) ? simd_shuffle(raw0, ushort(b0 + 3)) : simd_shuffle(raw1, ushort(b0 - 29));
+                cv = tq4_decode_bits(w0, w1, w2, w3, lmask);
+            }
+            dm = fma(q1[i], cv, dm);
+            int ridx = 1 + dl * p.bits + i;
+            uint qs = (ridx < 32) ? simd_shuffle(raw0, ushort(ridx)) : simd_shuffle(raw1, ushort(ridx - 32));
+            dr += (qs & lmask) ? q2[i] : -q2[i];
+        }
+        float dot = simd_sum(fma(sk, dm, sr * dr));
+        if (p.softcap > 0.0f) dot = p.softcap * tanh(dot / p.softcap) * LOG2E;
+        if (dot < m_w - 18.0f) continue;
+        const device uint* vp = v_tq + (ulong(pos) * ulong(p.n_head_kv) + ulong(kh)) * ulong(vw);
+        uint vr0 = (lane < vw) ? vp[lane] : 0u;
+        uint vr1 = (lane + 32 < vw) ? vp[lane + 32] : 0u;
+        uint vh_u = simd_shuffle(vr0, ushort(0));
+        float sv = float(as_type<half2>(vh_u).x);
+        float eo = 1.0f, ec = 1.0f;
+        if (dot > m_w) {
+            eo = (m_w > -1e29f) ? exp2(m_w - dot) : 0.0f;
+            l_w = fma(l_w, eo, 1.0f);
+            m_w = dot;
+        } else {
+            ec = exp2(dot - m_w);
+            l_w += ec;
+        }
+        float esv = ec * sv;
+        for (int i = 0; i < dl; ++i) {
+            int b0 = 1 + i * p.bits;
+            uint w0 = (b0 < 32) ? simd_shuffle(vr0, ushort(b0)) : simd_shuffle(vr1, ushort(b0 - 32));
+            uint w1 = (b0 + 1 < 32) ? simd_shuffle(vr0, ushort(b0 + 1)) : simd_shuffle(vr1, ushort(b0 - 31));
+            uint w2 = (b0 + 2 < 32) ? simd_shuffle(vr0, ushort(b0 + 2)) : simd_shuffle(vr1, ushort(b0 - 30));
+            float cv;
+            if (p.bits == 3) {
+                cv = tq3_decode_bits(w0, w1, w2, lmask);
+            } else {
+                uint w3 = (b0 + 3 < 32) ? simd_shuffle(vr0, ushort(b0 + 3)) : simd_shuffle(vr1, ushort(b0 - 29));
+                cv = tq4_decode_bits(w0, w1, w2, w3, lmask);
+            }
+            o_w[i] = fma(o_w[i], eo, esv * cv);
+        }
+    }
+
+    threadgroup float sm_m[4];
+    threadgroup float sm_l[4];
+    threadgroup float sm_o[4 * 256];
+    if (lane == 0) {
+        sm_m[wid] = m_w;
+        sm_l[wid] = l_w;
+    }
+    for (int i = 0; i < dl; ++i) sm_o[wid * 256 + lane * dl + i] = o_w[i];
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    if (wid == 0) {
+        float mg = fmax(fmax(sm_m[0], sm_m[1]), fmax(sm_m[2], sm_m[3]));
+        float w0 = exp2(sm_m[0] - mg);
+        float w1 = exp2(sm_m[1] - mg);
+        float w2 = exp2(sm_m[2] - mg);
+        float w3 = exp2(sm_m[3] - mg);
+        float denom = sm_l[0] * w0 + sm_l[1] * w1 + sm_l[2] * w2 + sm_l[3] * w3;
+        float inv = (denom > 0.0f) ? (1.0f / denom) : 0.0f;
+        float fin[8];
+        for (int i = 0; i < dl; ++i) {
+            int d = lane * dl + i;
+            fin[i] = (sm_o[0 * 256 + d] * w0 + sm_o[1 * 256 + d] * w1 + sm_o[2 * 256 + d] * w2 + sm_o[3 * 256 + d] * w3) * inv;
+        }
+        tq_fwht_warp(fin, dl, lane, inv_sqrt_d);
+        device float* oh = out + (ulong(u) * ulong(p.n_head) + ulong(h)) * ulong(p.dh);
+        for (int i = 0; i < dl; ++i) {
+            int d = lane * dl + i;
+            oh[d] = fin[i] * tq_sign(d, 0x51a7c3d9u);
+        }
     }
 }

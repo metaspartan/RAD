@@ -1025,7 +1025,7 @@ pub fn apply_shared_expert_gate(
     s: HipStream,
     x_norm: &DevBuf,
     gate_w: &[f32],
-    sh_out: &mut DevBuf,
+    sh_out: &DevBuf,
     n_embd: usize,
     b: usize,
 ) -> Result<()> {
