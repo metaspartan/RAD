@@ -323,6 +323,8 @@ pub(crate) struct AppState {
     pub(crate) p2p_links: usize,
     pub(crate) tokenizer: Arc<Tokenizer>,
     pub(crate) metrics: Arc<metrics::Metrics>,
+    pub(crate) ui: Arc<crate::ui_state::UiTelemetry>,
+    pub(crate) ui_no_auth: bool,
     pub(crate) api_keys: Vec<String>,
     pub(crate) metrics_auth: bool,
     pub(crate) spec_enabled: bool,

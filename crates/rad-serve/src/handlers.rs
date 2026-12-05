@@ -223,9 +223,12 @@ pub(crate) async fn chat_completions(
     if !check_auth_keys(&headers, &st.api_keys) {
         return (StatusCode::UNAUTHORIZED, Json(json!({"error":"unauthorized"}))).into_response();
     }
-    let model_id = req.model.unwrap_or_else(|| "inkling-2-mini".into());
-    let max_tokens = req.max_tokens.or(req.max_completion_tokens).unwrap_or(4096).min(16384);
-    let enable_thinking = req.chat_template_kwargs.and_then(|k| k.enable_thinking).unwrap_or(false);
+    let ui_cfg = st.ui.get_settings();
+    let model_id = req.model.unwrap_or_else(|| st.model_name.clone());
+    let def_max = if ui_cfg.override_sampling { ui_cfg.default_max_tokens } else { 4096 };
+    let max_tokens = req.max_tokens.or(req.max_completion_tokens).unwrap_or(def_max).min(16384);
+    let def_think = if ui_cfg.override_sampling { ui_cfg.default_thinking } else { false };
+    let enable_thinking = req.chat_template_kwargs.and_then(|k| k.enable_thinking).unwrap_or(def_think);
     let stream = req.stream.unwrap_or(false);
     let mut force_tool_json = false;
     let mut disable_tools = false;
@@ -250,9 +253,9 @@ pub(crate) async fn chat_completions(
     let eff_rep = req.repetition_penalty.unwrap_or_else(|| if extra_pen > 1e-4 { 1.0 + 0.15 * extra_pen } else { 1.0 });
     let (loop_repeats, blocked_sigs) = detect_repeated_tool_loop(&req.messages);
     let mut sampling = grammar::SamplingParams {
-        temperature: req.temperature.unwrap_or(0.0).max(0.0),
-        top_p: req.top_p.unwrap_or(0.95).clamp(0.0, 1.0),
-        top_k: req.top_k.unwrap_or(0),
+        temperature: req.temperature.unwrap_or(if ui_cfg.override_sampling { ui_cfg.default_temperature } else { 0.0 }).max(0.0),
+        top_p: req.top_p.unwrap_or(if ui_cfg.override_sampling { ui_cfg.default_top_p } else { 0.95 }).clamp(0.0, 1.0),
+        top_k: req.top_k.unwrap_or(if ui_cfg.override_sampling { ui_cfg.default_top_k } else { 0 }),
         min_p: req.min_p.unwrap_or(0.0).clamp(0.0, 1.0),
         repetition_penalty: eff_rep,
         seed: base_seed,

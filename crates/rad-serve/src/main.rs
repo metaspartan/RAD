@@ -11,6 +11,8 @@ mod std_worker;
 mod train_eval_cmd;
 mod transformers_worker;
 mod types;
+mod ui;
+mod ui_state;
 mod video_cluster;
 
 use std::path::Path;
@@ -85,6 +87,11 @@ pub(crate) struct CliOpts {
     pub(crate) use_spec: bool,
     pub(crate) use_vision: bool,
     pub(crate) thinking: bool,
+    pub(crate) ui_enabled: bool,
+    pub(crate) ui_port: u16,
+    pub(crate) ui_host: String,
+    pub(crate) ui_no_auth: bool,
+    pub(crate) models_dir: Option<String>,
 }
 
 pub(crate) fn print_usage() {
@@ -152,6 +159,11 @@ pub(crate) fn print_usage() {
     println!("      --no-spec                  Disable speculative decoding (DFlash 2 / DSpark)");
     println!("      --no-vision                Disable vision encoder loading");
     println!("      --thinking                 Enable thinking tokens for `rad run`");
+    println!("      --ui                       Enable optional Web UI console (OFF by default) [env: RAD_UI=1]");
+    println!("      --ui-port <PORT>           Web UI console port [default: 3342] (implies --ui) [env: RAD_UI_PORT]");
+    println!("      --ui-host <HOST>           Web UI bind address [default: 0.0.0.0] [env: RAD_UI_HOST]");
+    println!("      --ui-no-auth               Allow unauthenticated Web UI access when --api-key is set");
+    println!("      --models-dir <DIR>         Directory scanned for local models in Web UI [env: RAD_MODELS_DIR]");
     println!("  -h, --help                     Show this help message");
 }
 
@@ -257,6 +269,11 @@ pub(crate) fn parse_cli() -> anyhow::Result<CliOpts> {
     let mut use_spec = std::env::var("RAD_SPEC").map(|v| v != "0").unwrap_or(true);
     let mut use_vision = std::env::var("RAD_VISION").map(|v| v != "0").unwrap_or(true);
     let mut thinking = false;
+    let mut ui_enabled = std::env::var("RAD_UI").map(|v| v == "1" || v.eq_ignore_ascii_case("true")).unwrap_or(false);
+    let mut ui_port: u16 = std::env::var("RAD_UI_PORT").ok().and_then(|s| s.parse().ok()).unwrap_or(3342);
+    let mut ui_host = std::env::var("RAD_UI_HOST").unwrap_or_else(|_| "0.0.0.0".to_string());
+    let mut ui_no_auth = std::env::var("RAD_UI_NO_AUTH").map(|v| v == "1" || v.eq_ignore_ascii_case("true")).unwrap_or(false);
+    let mut models_dir = std::env::var("RAD_MODELS_DIR").ok().filter(|s| !s.trim().is_empty());
 
     while idx < args.len() {
         match args[idx].as_str() {
@@ -463,6 +480,25 @@ pub(crate) fn parse_cli() -> anyhow::Result<CliOpts> {
             "--thinking" => {
                 thinking = true;
             }
+            "--ui" => {
+                ui_enabled = true;
+            }
+            "--ui-port" => {
+                idx += 1;
+                ui_port = args.get(idx).ok_or_else(|| anyhow::anyhow!("missing --ui-port value"))?.parse()?;
+                ui_enabled = true;
+            }
+            "--ui-host" => {
+                idx += 1;
+                ui_host = args.get(idx).cloned().ok_or_else(|| anyhow::anyhow!("missing --ui-host value"))?;
+            }
+            "--ui-no-auth" => {
+                ui_no_auth = true;
+            }
+            "--models-dir" => {
+                idx += 1;
+                models_dir = Some(args.get(idx).cloned().ok_or_else(|| anyhow::anyhow!("missing --models-dir value"))?);
+            }
             other if !other.starts_with('-') && cmd == "serve" && positional_model.is_none() => {
                 positional_model = Some(other.to_string());
             }
@@ -627,6 +663,11 @@ pub(crate) fn parse_cli() -> anyhow::Result<CliOpts> {
         use_spec,
         use_vision,
         thinking,
+        ui_enabled,
+        ui_port,
+        ui_host,
+        ui_no_auth,
+        models_dir,
     })
 }
 
@@ -728,6 +769,76 @@ pub(crate) fn detect_arch(path: &str) -> ArchKind {
         }
     }
     ArchKind::Inkling2
+}
+
+fn detect_arch_meta(path: &str) -> ui_state::ModelArchMeta {
+    if let Ok(src) = WeightSource::open(Path::new(path)) {
+        if let Ok(cfg) = LlmConfig::detect(&src) {
+            let mut layer_kinds = Vec::with_capacity(cfg.n_layer);
+            let mut n_linear = 0usize;
+            let mut n_attn = 0usize;
+            for l in 0..cfg.n_layer {
+                let is_lin = cfg.layer_is_linear.get(l).copied().unwrap_or(false);
+                let is_ple = cfg.ple_layers.contains(&l);
+                if is_lin {
+                    n_linear += 1;
+                    layer_kinds.push(if is_ple { 3 } else { 1 });
+                } else {
+                    n_attn += 1;
+                    layer_kinds.push(if is_ple { 4 } else { 2 });
+                }
+            }
+            return ui_state::ModelArchMeta {
+                arch_name: cfg.arch_name,
+                n_layer: cfg.n_layer,
+                n_embd: cfg.n_embd,
+                n_head: cfg.n_head,
+                n_head_kv: cfg.n_head_kv,
+                vocab_size: cfg.vocab_size,
+                n_expert: cfg.n_expert,
+                n_expert_used: cfg.n_expert_used,
+                hc_mult: cfg.hc_mult,
+                n_linear_layers: n_linear,
+                n_attn_layers: n_attn,
+                n_ple_layers: cfg.ple_layers.len(),
+                n_mtp_layers: cfg.n_nextn_layers,
+                layer_kinds,
+            };
+        }
+    }
+    ui_state::ModelArchMeta::default()
+}
+
+fn infer_models_dir(explicit: Option<&str>, model_path: &str, image_model: Option<&str>) -> Option<std::path::PathBuf> {
+    if let Some(d) = explicit {
+        return Some(std::path::PathBuf::from(d));
+    }
+    let mp = Path::new(model_path);
+    if mp.exists() {
+        if mp.is_file() {
+            if let Some(parent) = mp.parent() {
+                if let Some(grand) = parent.parent() {
+                    let subdirs = std::fs::read_dir(grand)
+                        .ok()
+                        .map(|rd| rd.flatten().filter(|e| e.path().is_dir()).count())
+                        .unwrap_or(0);
+                    if subdirs >= 2 {
+                        return Some(grand.to_path_buf());
+                    }
+                }
+                return Some(parent.to_path_buf());
+            }
+        } else if let Some(parent) = mp.parent() {
+            return Some(parent.to_path_buf());
+        }
+    }
+    if let Some(im) = image_model {
+        let ip = Path::new(im);
+        if let Some(parent) = ip.parent() {
+            return Some(parent.to_path_buf());
+        }
+    }
+    None
 }
 
 #[tokio::main]
@@ -1230,6 +1341,39 @@ async fn main() -> anyhow::Result<()> {
         .filter(|s| !s.is_empty())
         .map(|s| s.to_string())
         .unwrap_or(clean_stem);
+    if !load_llm {
+        if let Some(ref iw) = image_worker {
+            model_name = iw.model_id.clone();
+        }
+    }
+
+    let kv_cache_mode = std::env::var("RAD_KV_CACHE").unwrap_or_else(|_| "f16".to_string());
+    let arch_meta = if load_llm {
+        detect_arch_meta(&opts.model)
+    } else {
+        ui_state::ModelArchMeta::default()
+    };
+    let models_dir = infer_models_dir(opts.models_dir.as_deref(), &opts.model, opts.image_model.as_deref());
+    let init_ui_settings = ui_state::UiRuntimeSettings {
+        spec_enabled: opts.use_spec,
+        mtp_depth: if opts.mtp_depth >= 1 { opts.mtp_depth } else { 4 },
+        prefix_cache_enabled: std::env::var("RAD_PREFIX_CACHE").map(|v| v != "0").unwrap_or(true),
+        ..ui_state::UiRuntimeSettings::default()
+    };
+    let ui = Arc::new(ui_state::UiTelemetry::new(
+        opts.model.clone(),
+        opts.image_model.clone(),
+        image_worker.as_ref().map(|w| w.model_id.clone()),
+        models_dir,
+        kv_cache_mode,
+        arch_meta,
+        opts.ctx,
+        opts.max_seqs,
+        "none",
+        init_ui_settings,
+        opts.ui_port,
+        opts.ui_enabled,
+    ));
 
     if load_llm {
         arch_kind = detect_arch(&opts.model);
@@ -1239,6 +1383,8 @@ async fn main() -> anyhow::Result<()> {
             let _ = rad_hip::set_device_spin();
             let (job_tx, job_rx) = mpsc::unbounded_channel();
             let sched_metrics = metrics.clone();
+            let worker_ui = ui.clone();
+            let worker_model_name = model_name.clone();
             if arch_kind == ArchKind::Inkling2 {
                 let mut engine = InklingEngine::load_multi(Path::new(&opts.model), opts.ctx, opts.max_seqs)?;
                 if let Some(ref lp) = opts.lora {
@@ -1304,7 +1450,7 @@ async fn main() -> anyhow::Result<()> {
                     .clone();
                 std::thread::spawn(move || {
                     let _ = rad_hip::set_device(dev_id);
-                    run_standard_worker(engine, ubt, ubt_nodes, mtp, mtp_d, vg, sched_metrics, job_rx);
+                    run_standard_worker(engine, ubt, ubt_nodes, mtp, mtp_d, vg, sched_metrics, worker_ui, worker_model_name, job_rx);
                 });
             }
             workers.push(WorkerHandle {
@@ -1314,11 +1460,22 @@ async fn main() -> anyhow::Result<()> {
                 last_prefix_hash: Arc::new(AtomicU64::new(0)),
             });
         }
-    } else if let Some(ref iw) = image_worker {
-        model_name = iw.model_id.clone();
     }
 
     let parallel_mode = if gpu_ids.len() > 1 { "data-parallel" } else { "single" };
+    ui.push_log(
+        "info",
+        "server",
+        format!(
+            "Ready in {:.2}s · model={} · image={} · spec={} · ctx={} · api=:{}",
+            t0.elapsed().as_secs_f64(),
+            model_name,
+            image_worker.as_ref().map(|w| w.model_id.as_str()).unwrap_or("none"),
+            spec_mode,
+            opts.ctx,
+            opts.port
+        ),
+    );
     eprintln!(
         "rad serve ready in {:.2}s (arch={:?}, llm={}, image={}, gpus={:?}, spec={}, vision={}, port={})",
         t0.elapsed().as_secs_f64(),
@@ -1343,6 +1500,8 @@ async fn main() -> anyhow::Result<()> {
         p2p_links,
         tokenizer,
         metrics,
+        ui,
+        ui_no_auth: opts.ui_no_auth,
         api_keys,
         metrics_auth: opts.metrics_auth,
         spec_enabled,
@@ -1354,6 +1513,18 @@ async fn main() -> anyhow::Result<()> {
         max_ctx: opts.ctx,
         port: opts.port,
     });
+    if opts.ui_enabled {
+        let ui_state = state.clone();
+        ui::spawn_ui_sampler(ui_state.clone());
+        let ui_router = ui::build_ui_router(ui_state);
+        let ui_bind = format!("{}:{}", opts.ui_host, opts.ui_port);
+        let ui_listener = tokio::net::TcpListener::bind(&ui_bind).await?;
+        eprintln!("rad web ui listening on http://{ui_bind}");
+        state.ui.push_log("info", "ui", format!("Web UI console bound on http://{ui_bind}"));
+        tokio::spawn(async move {
+            let _ = axum::serve(ui_listener, ui_router).await;
+        });
+    }
     let app = Router::new()
         .route("/health", get(health))
         .route("/ping", get(ping_endpoint))

@@ -62,7 +62,8 @@ bash kernels/metal/build.sh && cargo build --release
 
 # Or serve any local GGUF / Safetensors path directly (OpenAI, Anthropic, fal.ai & ComfyUI APIs on :6733)
 # Optional TurboQuant KV cache compression: --kv-cache tq4 (3.46x KV) or --kv-cache tq3 (4.41x KV)
-./target/release/rad serve -m /path/to/Qwen3.8-27B-Q4_K_M.gguf --ubtree /path/to/Qwen3.8-27B-UBTree --kv-cache tq4 --port 6733
+# Optional zero-dependency Web UI console (OFF by default): --ui --ui-port 3342
+./target/release/rad serve -m /path/to/Qwen4-35B-A3B-UD-Q4_K_M-00001-of-00002.gguf --kv-cache tq3 --port 6733 --ui --ui-port 3342
 
 # Generate or edit images (FLUX.3 Klein, FLUX.2, Z-Image-Turbo, Qwen-Image-2.1) or videos (MiniMax H3 Turbo)
 ./target/release/rad imagine z-image-turbo "A neon sign reading Z IMAGE RAD" -o out.png

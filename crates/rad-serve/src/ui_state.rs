@@ -1,0 +1,1199 @@
+use serde::{Deserialize, Serialize};
+use std::collections::VecDeque;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Mutex, OnceLock, RwLock};
+use std::time::{Instant, SystemTime, UNIX_EPOCH};
+
+const MAX_HISTORY_POINTS: usize = 120;
+const MAX_RECENT_REQUESTS: usize = 60;
+const MAX_LOG_ENTRIES: usize = 200;
+
+pub(crate) fn now_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_millis() as u64
+}
+
+pub(crate) fn now_secs() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs()
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub(crate) struct ModelArchMeta {
+    pub(crate) arch_name: String,
+    pub(crate) n_layer: usize,
+    pub(crate) n_embd: usize,
+    pub(crate) n_head: usize,
+    pub(crate) n_head_kv: usize,
+    pub(crate) vocab_size: usize,
+    pub(crate) n_expert: usize,
+    pub(crate) n_expert_used: usize,
+    pub(crate) hc_mult: usize,
+    pub(crate) n_linear_layers: usize,
+    pub(crate) n_attn_layers: usize,
+    pub(crate) n_ple_layers: usize,
+    pub(crate) n_mtp_layers: usize,
+    pub(crate) layer_kinds: Vec<u8>,
+}
+
+impl Default for ModelArchMeta {
+    fn default() -> Self {
+        Self {
+            arch_name: "rad".to_string(),
+            n_layer: 0,
+            n_embd: 0,
+            n_head: 0,
+            n_head_kv: 0,
+            vocab_size: 0,
+            n_expert: 0,
+            n_expert_used: 0,
+            hc_mult: 0,
+            n_linear_layers: 0,
+            n_attn_layers: 0,
+            n_ple_layers: 0,
+            n_mtp_layers: 0,
+            layer_kinds: Vec::new(),
+        }
+    }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub(crate) struct UiRuntimeSettings {
+    pub(crate) override_sampling: bool,
+    pub(crate) default_temperature: f32,
+    pub(crate) default_top_p: f32,
+    pub(crate) default_top_k: usize,
+    pub(crate) default_max_tokens: usize,
+    pub(crate) default_thinking: bool,
+    pub(crate) spec_enabled: bool,
+    pub(crate) mtp_depth: usize,
+    pub(crate) prefix_cache_enabled: bool,
+    pub(crate) flux_default_steps: usize,
+    pub(crate) flux_default_width: usize,
+    pub(crate) flux_default_height: usize,
+}
+
+impl Default for UiRuntimeSettings {
+    fn default() -> Self {
+        Self {
+            override_sampling: false,
+            default_temperature: 0.0,
+            default_top_p: 0.95,
+            default_top_k: 0,
+            default_max_tokens: 4096,
+            default_thinking: false,
+            spec_enabled: true,
+            mtp_depth: 4,
+            prefix_cache_enabled: true,
+            flux_default_steps: 16,
+            flux_default_width: 1024,
+            flux_default_height: 1024,
+        }
+    }
+}
+
+#[derive(Clone, Debug, Serialize)]
+pub(crate) struct SlotLive {
+    pub(crate) id: usize,
+    pub(crate) status: String,
+    pub(crate) prompt_tokens: usize,
+    pub(crate) cached_tokens: usize,
+    pub(crate) generated_tokens: usize,
+    pub(crate) max_tokens: usize,
+    pub(crate) ctx_used: usize,
+    pub(crate) ctx_limit: usize,
+    pub(crate) live_decode_tps: f64,
+    pub(crate) last_prefill_tps: f64,
+    pub(crate) last_decode_tps: f64,
+    pub(crate) spec_mode: String,
+    pub(crate) spec_rounds: u64,
+    pub(crate) spec_accepted: u64,
+    pub(crate) updated_ms: u64,
+}
+
+impl SlotLive {
+    fn idle(id: usize, ctx_limit: usize, spec_mode: &str) -> Self {
+        Self {
+            id,
+            status: "idle".to_string(),
+            prompt_tokens: 0,
+            cached_tokens: 0,
+            generated_tokens: 0,
+            max_tokens: 0,
+            ctx_used: 0,
+            ctx_limit,
+            live_decode_tps: 0.0,
+            last_prefill_tps: 0.0,
+            last_decode_tps: 0.0,
+            spec_mode: spec_mode.to_string(),
+            spec_rounds: 0,
+            spec_accepted: 0,
+            updated_ms: now_ms(),
+        }
+    }
+}
+
+#[derive(Clone, Debug, Serialize)]
+pub(crate) struct ImageLive {
+    pub(crate) loaded: bool,
+    pub(crate) model_id: String,
+    pub(crate) status: String,
+    pub(crate) prompt_preview: String,
+    pub(crate) width: usize,
+    pub(crate) height: usize,
+    pub(crate) steps: usize,
+    pub(crate) images_generated: u64,
+    pub(crate) last_total_ms: f64,
+    pub(crate) last_text_ms: f64,
+    pub(crate) last_denoise_ms: f64,
+    pub(crate) last_vae_ms: f64,
+    pub(crate) last_seed: u64,
+    pub(crate) last_url: Option<String>,
+}
+
+impl Default for ImageLive {
+    fn default() -> Self {
+        Self {
+            loaded: false,
+            model_id: String::new(),
+            status: "idle".to_string(),
+            prompt_preview: String::new(),
+            width: 1024,
+            height: 1024,
+            steps: 16,
+            images_generated: 0,
+            last_total_ms: 0.0,
+            last_text_ms: 0.0,
+            last_denoise_ms: 0.0,
+            last_vae_ms: 0.0,
+            last_seed: 0,
+            last_url: None,
+        }
+    }
+}
+
+#[derive(Clone, Debug, Serialize)]
+pub(crate) struct HistoryPoint {
+    pub(crate) ts_ms: u64,
+    pub(crate) decode_tps: f64,
+    pub(crate) prefill_tps: f64,
+    pub(crate) active_reqs: i64,
+    pub(crate) vram_used_gb: f64,
+    pub(crate) gpu_util_pct: f32,
+}
+
+#[derive(Clone, Debug, Serialize)]
+pub(crate) struct RequestRecord {
+    pub(crate) id: String,
+    pub(crate) ts_unix: u64,
+    pub(crate) kind: String,
+    pub(crate) model: String,
+    pub(crate) prompt_tokens: usize,
+    pub(crate) cached_tokens: usize,
+    pub(crate) output_tokens: usize,
+    pub(crate) ttft_ms: f64,
+    pub(crate) prefill_tps: f64,
+    pub(crate) decode_tps: f64,
+    pub(crate) duration_ms: f64,
+    pub(crate) spec_avg_emit: f64,
+    pub(crate) finish_reason: String,
+    pub(crate) extra: Option<String>,
+}
+
+#[derive(Clone, Debug, Serialize)]
+pub(crate) struct LogEntry {
+    pub(crate) seq: u64,
+    pub(crate) ts_unix: u64,
+    pub(crate) level: String,
+    pub(crate) subsystem: String,
+    pub(crate) message: String,
+}
+
+#[derive(Clone, Debug, Serialize)]
+pub(crate) struct GpuHwInfo {
+    pub(crate) id: usize,
+    pub(crate) card: String,
+    pub(crate) name: String,
+    pub(crate) vendor: String,
+    pub(crate) vram_used_bytes: u64,
+    pub(crate) vram_total_bytes: u64,
+    pub(crate) gpu_util_pct: f32,
+    pub(crate) temp_c: Option<f32>,
+    pub(crate) junction_temp_c: Option<f32>,
+    pub(crate) power_w: Option<f32>,
+    pub(crate) sclk_mhz: Option<u32>,
+    pub(crate) mclk_mhz: Option<u32>,
+}
+
+#[derive(Clone, Debug, Serialize)]
+pub(crate) struct HardwareSnapshot {
+    pub(crate) backend: String,
+    pub(crate) os_arch: String,
+    pub(crate) cpu_model: String,
+    pub(crate) cpu_cores: usize,
+    pub(crate) cpu_util_pct: f32,
+    pub(crate) ram_used_bytes: u64,
+    pub(crate) ram_total_bytes: u64,
+    pub(crate) gpus: Vec<GpuHwInfo>,
+}
+
+#[derive(Clone, Debug, Serialize)]
+pub(crate) struct LocalModelEntry {
+    pub(crate) name: String,
+    pub(crate) path: String,
+    pub(crate) kind: String,
+    pub(crate) modality: String,
+    pub(crate) size_bytes: u64,
+    pub(crate) active: bool,
+}
+
+#[derive(Default)]
+struct TelemetryInner {
+    history: VecDeque<HistoryPoint>,
+    requests: VecDeque<RequestRecord>,
+    logs: VecDeque<LogEntry>,
+    best_decode_tps: f64,
+    best_prefill_tps: f64,
+    last_decode_tps: f64,
+    last_prefill_tps: f64,
+    last_prompt_tokens: usize,
+    last_cached_tokens: usize,
+    last_prefill_ms: f64,
+    prefix_cache_entries: usize,
+    prefix_cache_tokens_held: usize,
+}
+
+#[derive(Default)]
+#[allow(dead_code)]
+struct CpuPrev {
+    total: u64,
+    idle: u64,
+    last_pct: f32,
+}
+
+pub(crate) struct UiTelemetry {
+    pub(crate) started_at: Instant,
+    pub(crate) started_unix: u64,
+    pub(crate) model_path: String,
+    pub(crate) image_model_path: Option<String>,
+    pub(crate) models_dir: Option<PathBuf>,
+    pub(crate) kv_cache_mode: String,
+    pub(crate) arch_meta: ModelArchMeta,
+    pub(crate) max_seqs: usize,
+    pub(crate) ui_port: u16,
+    #[allow(dead_code)]
+    pub(crate) ui_enabled: bool,
+    pub(crate) settings: RwLock<UiRuntimeSettings>,
+    slots: Mutex<Vec<SlotLive>>,
+    image: Mutex<ImageLive>,
+    inner: Mutex<TelemetryInner>,
+    #[allow(dead_code)]
+    cpu_prev: Mutex<CpuPrev>,
+    log_seq: AtomicU64,
+    req_counter: AtomicU64,
+    clear_cache_flag: AtomicBool,
+}
+
+impl UiTelemetry {
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn new(
+        model_path: String,
+        image_model_path: Option<String>,
+        image_model_id: Option<String>,
+        models_dir: Option<PathBuf>,
+        kv_cache_mode: String,
+        arch_meta: ModelArchMeta,
+        max_ctx: usize,
+        max_seqs: usize,
+        spec_mode: &str,
+        settings: UiRuntimeSettings,
+        ui_port: u16,
+        ui_enabled: bool,
+    ) -> Self {
+        let slot_count = max_seqs.max(1).min(32);
+        let slots = (0..slot_count)
+            .map(|i| SlotLive::idle(i, max_ctx, spec_mode))
+            .collect();
+        let mut img = ImageLive::default();
+        if let Some(id) = image_model_id {
+            img.loaded = true;
+            img.model_id = id;
+        }
+        let me = Self {
+            started_at: Instant::now(),
+            started_unix: now_secs(),
+            model_path,
+            image_model_path,
+            models_dir,
+            kv_cache_mode,
+            arch_meta,
+            max_seqs: slot_count,
+            ui_port,
+            ui_enabled,
+            settings: RwLock::new(settings),
+            slots: Mutex::new(slots),
+            image: Mutex::new(img),
+            inner: Mutex::new(TelemetryInner::default()),
+            cpu_prev: Mutex::new(CpuPrev::default()),
+            log_seq: AtomicU64::new(1),
+            req_counter: AtomicU64::new(1),
+            clear_cache_flag: AtomicBool::new(false),
+        };
+        me.push_log("info", "engine", "RAD runtime initialized");
+        me
+    }
+
+    pub(crate) fn get_settings(&self) -> UiRuntimeSettings {
+        self.settings.read().map(|g| g.clone()).unwrap_or_default()
+    }
+
+    pub(crate) fn update_settings(&self, next: UiRuntimeSettings) -> UiRuntimeSettings {
+        let mut clamped = next;
+        clamped.default_temperature = clamped.default_temperature.clamp(0.0, 2.0);
+        clamped.default_top_p = clamped.default_top_p.clamp(0.05, 1.0);
+        clamped.default_top_k = clamped.default_top_k.min(2048);
+        clamped.default_max_tokens = clamped.default_max_tokens.clamp(16, 131072);
+        clamped.mtp_depth = clamped.mtp_depth.min(12);
+        clamped.flux_default_steps = clamped.flux_default_steps.clamp(1, 64);
+        clamped.flux_default_width = clamped.flux_default_width.clamp(256, 4096);
+        clamped.flux_default_height = clamped.flux_default_height.clamp(256, 4096);
+        if let Ok(mut g) = self.settings.write() {
+            *g = clamped.clone();
+        }
+        self.push_log(
+            "info",
+            "settings",
+            format!(
+                "Runtime settings updated (temp={:.2}, top_p={:.2}, spec={}, cache={}, flux={}x{}@{}st)",
+                clamped.default_temperature,
+                clamped.default_top_p,
+                clamped.spec_enabled,
+                clamped.prefix_cache_enabled,
+                clamped.flux_default_width,
+                clamped.flux_default_height,
+                clamped.flux_default_steps
+            ),
+        );
+        clamped
+    }
+
+    pub(crate) fn request_clear_cache(&self) {
+        self.clear_cache_flag.store(true, Ordering::Relaxed);
+        if let Ok(mut g) = self.inner.lock() {
+            g.prefix_cache_entries = 0;
+            g.prefix_cache_tokens_held = 0;
+        }
+        self.push_log("warn", "cache", "Prefix cache flush requested");
+    }
+
+    pub(crate) fn take_clear_cache(&self) -> bool {
+        self.clear_cache_flag.swap(false, Ordering::Relaxed)
+    }
+
+    pub(crate) fn set_prefix_cache_stats(&self, entries: usize, tokens_held: usize) {
+        if let Ok(mut g) = self.inner.lock() {
+            g.prefix_cache_entries = entries;
+            g.prefix_cache_tokens_held = tokens_held;
+        }
+    }
+
+    pub(crate) fn push_log(&self, level: &str, subsystem: &str, message: impl Into<String>) {
+        let seq = self.log_seq.fetch_add(1, Ordering::Relaxed);
+        if let Ok(mut g) = self.inner.lock() {
+            if g.logs.len() >= MAX_LOG_ENTRIES {
+                g.logs.pop_front();
+            }
+            g.logs.push_back(LogEntry {
+                seq,
+                ts_unix: now_secs(),
+                level: level.to_string(),
+                subsystem: subsystem.to_string(),
+                message: message.into(),
+            });
+        }
+    }
+
+    pub(crate) fn on_slot_prefill_start(&self, seq: usize, prompt_tokens: usize, max_tokens: usize) {
+        if let Ok(mut g) = self.slots.lock() {
+            if let Some(s) = g.get_mut(seq) {
+                s.status = "prefilling".to_string();
+                s.prompt_tokens = prompt_tokens;
+                s.cached_tokens = 0;
+                s.generated_tokens = 0;
+                s.max_tokens = max_tokens;
+                s.ctx_used = prompt_tokens;
+                s.live_decode_tps = 0.0;
+                s.spec_rounds = 0;
+                s.spec_accepted = 0;
+                s.updated_ms = now_ms();
+            }
+        }
+    }
+
+    pub(crate) fn on_slot_prefill_done(
+        &self,
+        seq: usize,
+        prompt_tokens: usize,
+        cached_tokens: usize,
+        pp_ms: f64,
+        spec_mode: &str,
+    ) {
+        let pp_tps = if pp_ms > 0.05 {
+            prompt_tokens as f64 / (pp_ms / 1000.0)
+        } else {
+            0.0
+        };
+        if let Ok(mut g) = self.slots.lock() {
+            if let Some(s) = g.get_mut(seq) {
+                s.status = "generating".to_string();
+                s.prompt_tokens = prompt_tokens;
+                s.cached_tokens = cached_tokens;
+                s.ctx_used = prompt_tokens;
+                s.last_prefill_tps = pp_tps;
+                s.spec_mode = spec_mode.to_string();
+                s.updated_ms = now_ms();
+            }
+        }
+        if let Ok(mut g) = self.inner.lock() {
+            g.last_prefill_tps = pp_tps;
+            g.last_prompt_tokens = prompt_tokens;
+            g.last_cached_tokens = cached_tokens;
+            g.last_prefill_ms = pp_ms;
+            if pp_tps > g.best_prefill_tps {
+                g.best_prefill_tps = pp_tps;
+            }
+            let (last_dec, last_vram, last_util) = g
+                .history
+                .back()
+                .map(|p| (p.decode_tps, p.vram_used_gb, p.gpu_util_pct))
+                .unwrap_or((0.0, 0.0, 0.0));
+            if g.history.len() >= MAX_HISTORY_POINTS {
+                g.history.pop_front();
+            }
+            g.history.push_back(HistoryPoint {
+                ts_ms: now_ms(),
+                decode_tps: last_dec,
+                prefill_tps: pp_tps,
+                active_reqs: 1,
+                vram_used_gb: last_vram,
+                gpu_util_pct: last_util,
+            });
+        }
+    }
+
+    pub(crate) fn on_slot_decode_progress(
+        &self,
+        seq: usize,
+        emitted: usize,
+        ctx_used: usize,
+        dec_ms: f64,
+        spec_rounds_delta: u64,
+        spec_accepted_delta: u64,
+    ) {
+        let live_tps = if dec_ms > 1.0 {
+            emitted as f64 / (dec_ms / 1000.0)
+        } else {
+            0.0
+        };
+        if let Ok(mut g) = self.slots.lock() {
+            if let Some(s) = g.get_mut(seq) {
+                s.status = "generating".to_string();
+                s.generated_tokens = emitted;
+                s.ctx_used = ctx_used;
+                s.live_decode_tps = live_tps;
+                s.spec_rounds += spec_rounds_delta;
+                s.spec_accepted += spec_accepted_delta;
+                s.updated_ms = now_ms();
+            }
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn on_slot_finish(
+        &self,
+        seq: usize,
+        model: &str,
+        prompt_tokens: usize,
+        cached_tokens: usize,
+        output_tokens: usize,
+        pp_ms: f64,
+        dec_ms: f64,
+        finish_reason: &str,
+    ) {
+        let pp_tps = if pp_ms > 0.05 {
+            prompt_tokens as f64 / (pp_ms / 1000.0)
+        } else {
+            0.0
+        };
+        let dec_tps = if dec_ms > 0.5 && output_tokens > 0 {
+            output_tokens as f64 / (dec_ms / 1000.0)
+        } else {
+            0.0
+        };
+        let mut spec_avg = 0.0;
+        if let Ok(mut g) = self.slots.lock() {
+            if let Some(s) = g.get_mut(seq) {
+                if s.spec_rounds > 0 {
+                    spec_avg = s.spec_accepted as f64 / s.spec_rounds as f64;
+                }
+                s.status = "idle".to_string();
+                s.generated_tokens = output_tokens;
+                s.live_decode_tps = 0.0;
+                if dec_tps > 0.0 {
+                    s.last_decode_tps = dec_tps;
+                }
+                if pp_tps > 0.0 {
+                    s.last_prefill_tps = pp_tps;
+                }
+                s.updated_ms = now_ms();
+            }
+        }
+        let n = self.req_counter.fetch_add(1, Ordering::Relaxed);
+        let rec = RequestRecord {
+            id: format!("req-{n:04}"),
+            ts_unix: now_secs(),
+            kind: "llm".to_string(),
+            model: model.to_string(),
+            prompt_tokens,
+            cached_tokens,
+            output_tokens,
+            ttft_ms: pp_ms,
+            prefill_tps: pp_tps,
+            decode_tps: dec_tps,
+            duration_ms: pp_ms + dec_ms,
+            spec_avg_emit: spec_avg,
+            finish_reason: finish_reason.to_string(),
+            extra: None,
+        };
+        if let Ok(mut g) = self.inner.lock() {
+            if dec_tps > 0.0 {
+                g.last_decode_tps = dec_tps;
+                if dec_tps > g.best_decode_tps {
+                    g.best_decode_tps = dec_tps;
+                }
+            }
+            if pp_tps > 0.0 {
+                g.last_prefill_tps = pp_tps;
+                if pp_tps > g.best_prefill_tps {
+                    g.best_prefill_tps = pp_tps;
+                }
+            }
+            let (last_vram, last_util) = g
+                .history
+                .back()
+                .map(|p| (p.vram_used_gb, p.gpu_util_pct))
+                .unwrap_or((0.0, 0.0));
+            if g.history.len() >= MAX_HISTORY_POINTS {
+                g.history.pop_front();
+            }
+            g.history.push_back(HistoryPoint {
+                ts_ms: now_ms(),
+                decode_tps: dec_tps,
+                prefill_tps: pp_tps,
+                active_reqs: 1,
+                vram_used_gb: last_vram,
+                gpu_util_pct: last_util,
+            });
+            if g.requests.len() >= MAX_RECENT_REQUESTS {
+                g.requests.pop_back();
+            }
+            g.requests.push_front(rec);
+        }
+        let cache_pct = if prompt_tokens > 0 {
+            (cached_tokens as f64 * 100.0) / prompt_tokens as f64
+        } else {
+            0.0
+        };
+        self.push_log(
+            "info",
+            "llm",
+            format!(
+                "slot {seq} done ({finish_reason}): {prompt_tokens} in ({cache_pct:.0}% cached) / {output_tokens} out · {:.1} tok/s decode · {:.0}ms TTFT",
+                dec_tps, pp_ms
+            ),
+        );
+    }
+
+    pub(crate) fn on_image_start(&self, prompt: &str, width: usize, height: usize, steps: usize) {
+        let preview: String = prompt.chars().take(96).collect();
+        if let Ok(mut g) = self.image.lock() {
+            g.status = "generating".to_string();
+            g.prompt_preview = preview.clone();
+            g.width = width;
+            g.height = height;
+            g.steps = steps;
+        }
+        self.push_log(
+            "info",
+            "image",
+            format!("FLUX.3 generating {width}x{height} ({steps} steps): {preview}"),
+        );
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn on_image_finish(
+        &self,
+        model_id: &str,
+        width: usize,
+        height: usize,
+        steps: usize,
+        text_ms: f64,
+        denoise_ms: f64,
+        vae_ms: f64,
+        total_ms: f64,
+        seed: u64,
+        url: Option<String>,
+    ) {
+        if let Ok(mut g) = self.image.lock() {
+            g.status = "idle".to_string();
+            g.width = width;
+            g.height = height;
+            g.steps = steps;
+            g.images_generated += 1;
+            g.last_text_ms = text_ms;
+            g.last_denoise_ms = denoise_ms;
+            g.last_vae_ms = vae_ms;
+            g.last_total_ms = total_ms;
+            g.last_seed = seed;
+            if url.is_some() {
+                g.last_url = url;
+            }
+        }
+        let n = self.req_counter.fetch_add(1, Ordering::Relaxed);
+        let rec = RequestRecord {
+            id: format!("img-{n:04}"),
+            ts_unix: now_secs(),
+            kind: "image".to_string(),
+            model: model_id.to_string(),
+            prompt_tokens: 0,
+            cached_tokens: 0,
+            output_tokens: 1,
+            ttft_ms: text_ms,
+            prefill_tps: 0.0,
+            decode_tps: 0.0,
+            duration_ms: total_ms,
+            spec_avg_emit: 0.0,
+            finish_reason: "image".to_string(),
+            extra: Some(format!("{width}x{height} · {steps}st · {:.2}s", total_ms / 1000.0)),
+        };
+        if let Ok(mut g) = self.inner.lock() {
+            if g.requests.len() >= MAX_RECENT_REQUESTS {
+                g.requests.pop_back();
+            }
+            g.requests.push_front(rec);
+        }
+        self.push_log(
+            "info",
+            "image",
+            format!(
+                "FLUX.3 done {width}x{height} seed={seed} in {:.2}s (te={:.0}ms, dit={:.0}ms, vae={:.0}ms)",
+                total_ms / 1000.0,
+                text_ms,
+                denoise_ms,
+                vae_ms
+            ),
+        );
+    }
+
+    pub(crate) fn on_image_error(&self, err: &str) {
+        if let Ok(mut g) = self.image.lock() {
+            g.status = "idle".to_string();
+        }
+        self.push_log("error", "image", format!("FLUX.3 error: {err}"));
+    }
+
+    pub(crate) fn reset_stats(&self) {
+        if let Ok(mut g) = self.inner.lock() {
+            g.history.clear();
+            g.requests.clear();
+            g.best_decode_tps = 0.0;
+            g.best_prefill_tps = 0.0;
+            g.last_decode_tps = 0.0;
+            g.last_prefill_tps = 0.0;
+            g.last_prompt_tokens = 0;
+            g.last_cached_tokens = 0;
+            g.last_prefill_ms = 0.0;
+        }
+        self.push_log("info", "ui", "Session telemetry history reset");
+    }
+
+    pub(crate) fn sample_tick(&self, active_reqs: i64) -> HardwareSnapshot {
+        let hw = self.collect_hardware();
+        let (vram_gb, gpu_util) = hw
+            .gpus
+            .first()
+            .map(|g| (g.vram_used_bytes as f64 / (1024.0 * 1024.0 * 1024.0), g.gpu_util_pct))
+            .unwrap_or((0.0, 0.0));
+        let active_dec_tps: f64 = self
+            .slots
+            .lock()
+            .map(|sl| {
+                sl.iter()
+                    .filter(|s| s.status == "generating")
+                    .map(|s| s.live_decode_tps)
+                    .sum()
+            })
+            .unwrap_or(0.0);
+        if let Ok(mut g) = self.inner.lock() {
+            let dec_val = if active_dec_tps > 0.0 { active_dec_tps } else { 0.0 };
+            let pp_val = g.last_prefill_tps;
+            if active_dec_tps > g.best_decode_tps {
+                g.best_decode_tps = active_dec_tps;
+            }
+            if g.history.len() >= MAX_HISTORY_POINTS {
+                g.history.pop_front();
+            }
+            g.history.push_back(HistoryPoint {
+                ts_ms: now_ms(),
+                decode_tps: dec_val,
+                prefill_tps: if active_reqs > 0 { pp_val } else { 0.0 },
+                active_reqs,
+                vram_used_gb: (vram_gb * 100.0).round() / 100.0,
+                gpu_util_pct: gpu_util,
+            });
+        }
+        hw
+    }
+
+    pub(crate) fn snapshot_parts(
+        &self,
+    ) -> (
+        Vec<SlotLive>,
+        ImageLive,
+        Vec<HistoryPoint>,
+        Vec<RequestRecord>,
+        Vec<LogEntry>,
+        serde_json::Value,
+    ) {
+        let slots = self.slots.lock().map(|g| g.clone()).unwrap_or_default();
+        let image = self.image.lock().map(|g| g.clone()).unwrap_or_default();
+        let (hist, reqs, logs, summary) = if let Ok(g) = self.inner.lock() {
+            let active_dec: f64 = slots
+                .iter()
+                .filter(|s| s.status == "generating")
+                .map(|s| s.live_decode_tps)
+                .sum();
+            let display_dec = if active_dec > 0.0 {
+                active_dec
+            } else {
+                g.last_decode_tps
+            };
+            let phase = if image.status == "generating" {
+                "imaging"
+            } else if slots.iter().any(|s| s.status == "prefilling") {
+                "prefilling"
+            } else if slots.iter().any(|s| s.status == "generating") {
+                "generating"
+            } else {
+                "idle"
+            };
+            let sum = serde_json::json!({
+                "phase": phase,
+                "live_decode_tps": active_dec,
+                "display_decode_tps": display_dec,
+                "last_decode_tps": g.last_decode_tps,
+                "best_decode_tps": g.best_decode_tps,
+                "last_prefill_tps": g.last_prefill_tps,
+                "best_prefill_tps": g.best_prefill_tps,
+                "last_prompt_tokens": g.last_prompt_tokens,
+                "last_cached_tokens": g.last_cached_tokens,
+                "last_prefill_ms": g.last_prefill_ms,
+                "prefix_cache_entries": g.prefix_cache_entries,
+                "prefix_cache_tokens_held": g.prefix_cache_tokens_held,
+                "uptime_secs": self.started_at.elapsed().as_secs(),
+                "started_unix": self.started_unix,
+            });
+            (
+                g.history.iter().cloned().collect(),
+                g.requests.iter().cloned().collect(),
+                g.logs.iter().cloned().collect(),
+                sum,
+            )
+        } else {
+            (Vec::new(), Vec::new(), Vec::new(), serde_json::json!({}))
+        };
+        (slots, image, hist, reqs, logs, summary)
+    }
+
+    pub(crate) fn scan_local_models(&self) -> Vec<LocalModelEntry> {
+        let mut out = Vec::new();
+        let Some(ref dir) = self.models_dir else {
+            return out;
+        };
+        let Ok(rd) = std::fs::read_dir(dir) else {
+            return out;
+        };
+        let active_llm = Path::new(&self.model_path);
+        let active_img = self.image_model_path.as_deref().map(Path::new);
+        let mut entries: Vec<PathBuf> = rd.flatten().map(|e| e.path()).collect();
+        entries.sort();
+        for p in entries {
+            let name = p
+                .file_name()
+                .and_then(|s| s.to_str())
+                .unwrap_or("")
+                .to_string();
+            if name.is_empty() || name.starts_with('.') {
+                continue;
+            }
+            let lower = name.to_ascii_lowercase();
+            let (kind, modality, size_bytes) = if p.is_dir() {
+                let sz = dir_weight_size(&p);
+                if sz == 0 {
+                    continue;
+                }
+                let mod_str = if lower.contains("flux")
+                    || lower.contains("z-image")
+                    || lower.contains("qwen-image")
+                    || p.join("transformer").is_dir()
+                {
+                    "image"
+                } else if lower.contains("dflash") || lower.contains("ubtree") || lower.contains("draft") {
+                    "drafter"
+                } else if lower.contains("video") || lower.contains("minimax-h3") {
+                    "video"
+                } else {
+                    "llm"
+                };
+                let kind_str = if p.join("transformer").is_dir() || p.join("vae").is_dir() {
+                    "diffusers"
+                } else if has_ext_in_dir(&p, "gguf") {
+                    "gguf"
+                } else if has_ext_in_dir(&p, "safetensors") {
+                    "safetensors"
+                } else {
+                    "dir"
+                };
+                (kind_str.to_string(), mod_str.to_string(), sz)
+            } else if let Some(ext) = p.extension().and_then(|s| s.to_str()) {
+                let ext_l = ext.to_ascii_lowercase();
+                if ext_l != "gguf" && ext_l != "safetensors" {
+                    continue;
+                }
+                let sz = std::fs::metadata(&p).map(|m| m.len()).unwrap_or(0);
+                let mod_str = if lower.contains("flux") || lower.contains("z-image") {
+                    "image"
+                } else if lower.contains("dflash") || lower.contains("dspark") {
+                    "drafter"
+                } else {
+                    "llm"
+                };
+                (ext_l, mod_str.to_string(), sz)
+            } else {
+                continue;
+            };
+            let is_active = active_llm.starts_with(&p)
+                || p.starts_with(active_llm)
+                || active_img.map(|ip| ip.starts_with(&p) || p.starts_with(ip)).unwrap_or(false);
+            out.push(LocalModelEntry {
+                name,
+                path: p.to_string_lossy().into_owned(),
+                kind,
+                modality,
+                size_bytes,
+                active: is_active,
+            });
+        }
+        out
+    }
+
+    pub(crate) fn collect_hardware(&self) -> HardwareSnapshot {
+        let backend = detect_backend_name();
+        let os_arch = format!("{}/{}", std::env::consts::OS, std::env::consts::ARCH);
+        let cpu_cores = std::thread::available_parallelism()
+            .map(|n| n.get())
+            .unwrap_or(1);
+        let cpu_model = cached_cpu_model().to_string();
+        let cpu_util_pct = self.read_cpu_util();
+        let (ram_used_bytes, ram_total_bytes) = read_host_mem();
+        let gpus = read_gpus();
+        HardwareSnapshot {
+            backend: backend.to_string(),
+            os_arch,
+            cpu_model,
+            cpu_cores,
+            cpu_util_pct,
+            ram_used_bytes,
+            ram_total_bytes,
+            gpus,
+        }
+    }
+
+    fn read_cpu_util(&self) -> f32 {
+        #[cfg(target_os = "linux")]
+        {
+            if let Ok(txt) = std::fs::read_to_string("/proc/stat") {
+                if let Some(line) = txt.lines().next() {
+                    let vals: Vec<u64> = line
+                        .split_whitespace()
+                        .skip(1)
+                        .filter_map(|s| s.parse::<u64>().ok())
+                        .collect();
+                    if vals.len() >= 4 {
+                        let idle = vals[3] + vals.get(4).copied().unwrap_or(0);
+                        let total: u64 = vals.iter().sum();
+                        if let Ok(mut prev) = self.cpu_prev.lock() {
+                            let dt = total.saturating_sub(prev.total);
+                            let di = idle.saturating_sub(prev.idle);
+                            prev.total = total;
+                            prev.idle = idle;
+                            if dt > 0 {
+                                let busy = dt.saturating_sub(di) as f32 * 100.0 / dt as f32;
+                                prev.last_pct = (busy * 10.0).round() / 10.0;
+                            }
+                            return prev.last_pct;
+                        }
+                    }
+                }
+            }
+        }
+        0.0
+    }
+}
+
+fn dir_weight_size(dir: &Path) -> u64 {
+    let mut sum = 0u64;
+    let Ok(rd) = std::fs::read_dir(dir) else {
+        return 0;
+    };
+    for e in rd.flatten() {
+        let p = e.path();
+        if p.is_file() {
+            sum += e.metadata().map(|m| m.len()).unwrap_or(0);
+        } else if p.is_dir() {
+            let sub = p.file_name().and_then(|s| s.to_str()).unwrap_or("");
+            if matches!(sub, "transformer" | "vae" | "text_encoder" | "tokenizer" | "dflash2" | "ubtree") {
+                if let Ok(srd) = std::fs::read_dir(&p) {
+                    for se in srd.flatten() {
+                        if se.path().is_file() {
+                            sum += se.metadata().map(|m| m.len()).unwrap_or(0);
+                        }
+                    }
+                }
+            }
+        }
+    }
+    sum
+}
+
+fn has_ext_in_dir(dir: &Path, ext: &str) -> bool {
+    let Ok(rd) = std::fs::read_dir(dir) else {
+        return false;
+    };
+    rd.flatten().any(|e| {
+        e.path()
+            .extension()
+            .and_then(|s| s.to_str())
+            .map(|s| s.eq_ignore_ascii_case(ext))
+            .unwrap_or(false)
+    })
+}
+
+fn detect_backend_name() -> &'static str {
+    if cfg!(target_os = "macos") {
+        "Metal"
+    } else if Path::new("/opt/rocm").exists() || Path::new("/sys/class/kfd").exists() {
+        "ROCm"
+    } else if Path::new("/proc/driver/nvidia").exists() || Path::new("/dev/nvidia0").exists() {
+        "CUDA"
+    } else {
+        "Native"
+    }
+}
+
+fn cached_cpu_model() -> &'static str {
+    static CPU: OnceLock<String> = OnceLock::new();
+    CPU.get_or_init(|| {
+        #[cfg(target_os = "linux")]
+        {
+            if let Ok(txt) = std::fs::read_to_string("/proc/cpuinfo") {
+                for line in txt.lines() {
+                    if let Some(rest) = line.strip_prefix("model name") {
+                        if let Some((_, val)) = rest.split_once(':') {
+                            let s = val.trim();
+                            if !s.is_empty() {
+                                return s.to_string();
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        format!("{} CPU", std::env::consts::ARCH)
+    })
+}
+
+fn read_host_mem() -> (u64, u64) {
+    #[cfg(target_os = "linux")]
+    {
+        if let Ok(txt) = std::fs::read_to_string("/proc/meminfo") {
+            let mut total_kb = 0u64;
+            let mut avail_kb = 0u64;
+            for line in txt.lines() {
+                if let Some(rest) = line.strip_prefix("MemTotal:") {
+                    total_kb = rest.split_whitespace().next().and_then(|s| s.parse().ok()).unwrap_or(0);
+                } else if let Some(rest) = line.strip_prefix("MemAvailable:") {
+                    avail_kb = rest.split_whitespace().next().and_then(|s| s.parse().ok()).unwrap_or(0);
+                }
+            }
+            if total_kb > 0 {
+                let total = total_kb * 1024;
+                let used = total_kb.saturating_sub(avail_kb) * 1024;
+                return (used, total);
+            }
+        }
+    }
+    (0, 0)
+}
+
+#[cfg(target_os = "linux")]
+fn parse_active_dpm_mhz(path: &Path) -> Option<u32> {
+    let txt = std::fs::read_to_string(path).ok()?;
+    for line in txt.lines() {
+        if line.contains('*') {
+            for tok in line.split_whitespace() {
+                if let Some(num) = tok.strip_suffix("Mhz").or_else(|| tok.strip_suffix("MHz")) {
+                    if let Ok(v) = num.parse::<u32>() {
+                        return Some(v);
+                    }
+                }
+            }
+        }
+    }
+    None
+}
+
+#[cfg(target_os = "linux")]
+fn cached_amd_gpu_names() -> &'static std::collections::HashMap<String, String> {
+    static NAMES: OnceLock<std::collections::HashMap<String, String>> = OnceLock::new();
+    NAMES.get_or_init(|| {
+        let mut map = std::collections::HashMap::new();
+        if let Ok(out) = std::process::Command::new("rocminfo").output() {
+            if out.status.success() {
+                let s = String::from_utf8_lossy(&out.stdout);
+                let mut idx = 0usize;
+                let mut mkt = String::new();
+                for line in s.lines() {
+                    let t = line.trim();
+                    if let Some(rest) = t.strip_prefix("Marketing Name:") {
+                        mkt = rest.trim().to_string();
+                    } else if t.starts_with("Device Type:") && t.contains("GPU") {
+                        if !mkt.is_empty() {
+                            map.insert(format!("gpu{idx}"), mkt.clone());
+                        }
+                        idx += 1;
+                    }
+                }
+            }
+        }
+        map
+    })
+}
+
+fn read_gpus() -> Vec<GpuHwInfo> {
+    let mut gpus: Vec<GpuHwInfo> = Vec::new();
+    #[cfg(target_os = "linux")]
+    {
+        if let Ok(rd) = std::fs::read_dir("/sys/class/drm") {
+            let mut cards: Vec<PathBuf> = rd
+                .flatten()
+                .map(|e| e.path())
+                .filter(|p| {
+                    let n = p.file_name().and_then(|s| s.to_str()).unwrap_or("");
+                    n.starts_with("card") && !n.contains('-') && p.join("device/mem_info_vram_total").is_file()
+                })
+                .collect();
+            cards.sort();
+            let amd_names = cached_amd_gpu_names();
+            for (i, cpath) in cards.into_iter().enumerate() {
+                let card = cpath.file_name().and_then(|s| s.to_str()).unwrap_or("card").to_string();
+                let dev = cpath.join("device");
+                let vram_total = std::fs::read_to_string(dev.join("mem_info_vram_total"))
+                    .ok()
+                    .and_then(|s| s.trim().parse::<u64>().ok())
+                    .unwrap_or(0);
+                let vram_used = std::fs::read_to_string(dev.join("mem_info_vram_used"))
+                    .ok()
+                    .and_then(|s| s.trim().parse::<u64>().ok())
+                    .unwrap_or(0);
+                let util = std::fs::read_to_string(dev.join("gpu_busy_percent"))
+                    .ok()
+                    .and_then(|s| s.trim().parse::<f32>().ok())
+                    .unwrap_or(0.0);
+                let mut temp_c = None;
+                let mut junction_temp_c = None;
+                let mut power_w = None;
+                if let Ok(hrd) = std::fs::read_dir(dev.join("hwmon")) {
+                    if let Some(hp) = hrd.flatten().next().map(|e| e.path()) {
+                        temp_c = std::fs::read_to_string(hp.join("temp1_input"))
+                            .ok()
+                            .and_then(|s| s.trim().parse::<f32>().ok())
+                            .map(|v| (v / 100.0).round() / 10.0);
+                        junction_temp_c = std::fs::read_to_string(hp.join("temp2_input"))
+                            .ok()
+                            .and_then(|s| s.trim().parse::<f32>().ok())
+                            .map(|v| (v / 100.0).round() / 10.0);
+                        power_w = std::fs::read_to_string(hp.join("power1_average"))
+                            .or_else(|_| std::fs::read_to_string(hp.join("power1_input")))
+                            .ok()
+                            .and_then(|s| s.trim().parse::<f32>().ok())
+                            .map(|v| (v / 100_000.0).round() / 10.0);
+                    }
+                }
+                let sclk_mhz = parse_active_dpm_mhz(&dev.join("pp_dpm_sclk"));
+                let mclk_mhz = parse_active_dpm_mhz(&dev.join("pp_dpm_mclk"));
+                let raw_name = std::fs::read_to_string(dev.join("product_name"))
+                    .ok()
+                    .map(|s| s.trim().to_string())
+                    .filter(|s| !s.is_empty())
+                    .or_else(|| amd_names.get(&format!("gpu{i}")).cloned())
+                    .unwrap_or_else(|| {
+                        let gb = vram_total as f64 / (1024.0 * 1024.0 * 1024.0);
+                        format!("AMD Radeon GPU ({gb:.0} GB)")
+                    });
+                gpus.push(GpuHwInfo {
+                    id: i,
+                    card,
+                    name: raw_name,
+                    vendor: "AMD".to_string(),
+                    vram_used_bytes: vram_used,
+                    vram_total_bytes: vram_total,
+                    gpu_util_pct: util,
+                    temp_c,
+                    junction_temp_c,
+                    power_w,
+                    sclk_mhz,
+                    mclk_mhz,
+                });
+            }
+            gpus.sort_by(|a, b| b.vram_total_bytes.cmp(&a.vram_total_bytes));
+            for (idx, g) in gpus.iter_mut().enumerate() {
+                g.id = idx;
+            }
+        }
+    }
+    if gpus.is_empty() {
+        if let Ok((free_b, total_b)) = rad_hip::mem_info(0) {
+            gpus.push(GpuHwInfo {
+                id: 0,
+                card: "gpu0".to_string(),
+                name: format!("{} Accelerator", detect_backend_name()),
+                vendor: detect_backend_name().to_string(),
+                vram_used_bytes: total_b.saturating_sub(free_b) as u64,
+                vram_total_bytes: total_b as u64,
+                gpu_util_pct: 0.0,
+                temp_c: None,
+                junction_temp_c: None,
+                power_w: None,
+                sclk_mhz: None,
+                mclk_mhz: None,
+            });
+        }
+    }
+    gpus
+}

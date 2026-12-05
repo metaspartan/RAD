@@ -254,13 +254,16 @@ pub(crate) async fn openai_images_generations(
         )
             .into_response();
     };
-    let (sw, sh) = req.size.as_deref().map(parse_size_str).unwrap_or((1024, 1024));
+    let ui_cfg = st.ui.get_settings();
+    let default_wh = (ui_cfg.flux_default_width, ui_cfg.flux_default_height);
+    let (sw, sh) = req.size.as_deref().map(parse_size_str).unwrap_or(default_wh);
     let width = req.width.unwrap_or(sw);
     let height = req.height.unwrap_or(sh);
     let fmt = ImageFormat::from_str_opt(req.output_format.as_deref());
     let resp_fmt = req.response_format.as_deref().unwrap_or("b64_json");
     let count = req.n.unwrap_or(1).clamp(1, 8);
-    let steps = req.steps.or(req.num_inference_steps);
+    let steps = req.steps.or(req.num_inference_steps).or(Some(ui_cfg.flux_default_steps));
+    let eff_steps = steps.unwrap_or(16);
 
     let mut refs = Vec::new();
     if let Some(ref single) = req.image {
@@ -281,6 +284,7 @@ pub(crate) async fn openai_images_generations(
     let mut data = Vec::with_capacity(count);
     let mut last_timings = json!({});
     for idx in 0..count {
+        st.ui.on_image_start(&req.prompt, width, height, eff_steps);
         let gen_req = ImageGenRequest {
             prompt: req.prompt.clone(),
             negative_prompt: req.negative_prompt.clone(),
@@ -304,21 +308,36 @@ pub(crate) async fn openai_images_generations(
                     "width": res.width,
                     "height": res.height,
                 });
+                let saved_fname = worker.save_image(res.encoded.clone(), res.format);
+                let view_url = format!("/view?filename={saved_fname}");
+                st.ui.on_image_finish(
+                    &worker.model_id,
+                    res.width,
+                    res.height,
+                    eff_steps,
+                    res.text_ms,
+                    res.denoise_ms,
+                    res.vae_ms,
+                    res.total_ms,
+                    res.seed,
+                    Some(view_url.clone()),
+                );
                 if resp_fmt == "url" {
-                    let fname = worker.save_image(res.encoded, res.format);
                     data.push(json!({
-                        "url": format!("/view?filename={fname}"),
+                        "url": view_url,
                         "revised_prompt": req.prompt,
                     }));
                 } else {
                     let b64 = base64::engine::general_purpose::STANDARD.encode(&res.encoded);
                     data.push(json!({
                         "b64_json": b64,
+                        "url": view_url,
                         "revised_prompt": req.prompt,
                     }));
                 }
             }
             Err(e) => {
+                st.ui.on_image_error(&format!("{e}"));
                 return (
                     StatusCode::INTERNAL_SERVER_ERROR,
                     Json(json!({"error": {"message": format!("{e}")}})),
@@ -382,11 +401,13 @@ pub(crate) async fn fal_flux3_generate(
         )
             .into_response();
     };
+    let ui_cfg = st.ui.get_settings();
     let (width, height) = match req.image_size {
         Some(FalImageSize::Preset(ref s)) => parse_size_str(s),
         Some(FalImageSize::Custom { width, height }) => (width, height),
-        None => (1024, 1024),
+        None => (ui_cfg.flux_default_width, ui_cfg.flux_default_height),
     };
+    let eff_steps = req.num_inference_steps.unwrap_or(ui_cfg.flux_default_steps);
     let fmt = ImageFormat::from_str_opt(req.output_format.as_deref());
     let count = req.num_images.unwrap_or(1).clamp(1, 4);
     let inline_data = req.sync_mode.unwrap_or(false);
@@ -406,12 +427,13 @@ pub(crate) async fn fal_flux3_generate(
     let mut den_s = 0.0f64;
     let mut vae_s = 0.0f64;
     for idx in 0..count {
+        st.ui.on_image_start(&req.prompt, width, height, eff_steps);
         let gen_req = ImageGenRequest {
             prompt: req.prompt.clone(),
             negative_prompt: req.negative_prompt.clone(),
             width,
             height,
-            steps: req.num_inference_steps,
+            steps: req.num_inference_steps.or(Some(ui_cfg.flux_default_steps)),
             guidance_scale: req.guidance_scale,
             seed: req.seed.map(|s| s.wrapping_add(idx as u64)),
             format: fmt,
@@ -425,12 +447,25 @@ pub(crate) async fn fal_flux3_generate(
                 te_s += res.text_ms / 1000.0;
                 den_s += res.denoise_ms / 1000.0;
                 vae_s += res.vae_ms / 1000.0;
+                let saved_fname = worker.save_image(res.encoded.clone(), res.format);
+                let view_url = format!("/view?filename={saved_fname}");
+                st.ui.on_image_finish(
+                    &worker.model_id,
+                    res.width,
+                    res.height,
+                    eff_steps,
+                    res.text_ms,
+                    res.denoise_ms,
+                    res.vae_ms,
+                    res.total_ms,
+                    res.seed,
+                    Some(view_url.clone()),
+                );
                 let url = if inline_data {
                     let b64 = base64::engine::general_purpose::STANDARD.encode(&res.encoded);
                     format!("data:{};base64,{b64}", res.format.content_type())
                 } else {
-                    let fname = worker.save_image(res.encoded, res.format);
-                    format!("/view?filename={fname}")
+                    view_url
                 };
                 images_out.push(json!({
                     "url": url,

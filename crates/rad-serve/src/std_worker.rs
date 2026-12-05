@@ -6,6 +6,7 @@ use tokio::sync::mpsc;
 use crate::grammar::{sample_from_logits, JsonGrammarState, VocabGrammarTable};
 use crate::metrics::Metrics;
 use crate::types::{ChatMessage, GenEvent, GenJob};
+use crate::ui_state::UiTelemetry;
 
 pub(crate) fn format_prompt_for_arch(
     arch: ArchKind,
@@ -309,6 +310,9 @@ struct StdActiveSlot {
     job: GenJob,
     cur_tok: i32,
     emitted: usize,
+    prompt_n: usize,
+    cached_n: usize,
+    pp_ms: f64,
     greedy: bool,
     ubtree_synced: bool,
     mtp_synced: bool,
@@ -394,6 +398,8 @@ pub(crate) fn run_standard_worker(
     mtp_depth: usize,
     vocab_grammar: Arc<VocabGrammarTable>,
     metrics: Arc<Metrics>,
+    ui: Arc<UiTelemetry>,
+    model_name: String,
     mut rx: mpsc::UnboundedReceiver<GenJob>,
 ) {
     let want_seqs = std::env::var("RAD_STD_MAX_SEQS")
@@ -405,7 +411,6 @@ pub(crate) fn run_standard_worker(
         && mtp.is_none()
         && engine.supports_suffix_spec()
         && std::env::var("RAD_SUFFIX_SPEC").map(|v| v != "0").unwrap_or(true);
-    let prefix_cache_enabled = std::env::var("RAD_PREFIX_CACHE").map(|v| v != "0").unwrap_or(true);
     let max_seqs = engine.enable_multi(want_seqs).unwrap_or(1);
     let mut free_seqs: Vec<usize> = (0..max_seqs).rev().collect();
     let mut active: Vec<StdActiveSlot> = Vec::new();
@@ -414,7 +419,15 @@ pub(crate) fn run_standard_worker(
     let mut last_snap: Option<PrefixEntry> = None;
 
     loop {
+        if ui.take_clear_cache() {
+            sys_snaps.clear();
+            last_snap = None;
+            ui.set_prefix_cache_stats(0, 0);
+        }
+        metrics.requests_active.store(active.len() as i64, Ordering::Relaxed);
+        metrics.requests_queued.store(pending.len() as i64, Ordering::Relaxed);
         if active.is_empty() && pending.is_empty() {
+            metrics.requests_prefilling.store(0, Ordering::Relaxed);
             match rx.blocking_recv() {
                 Some(job) => pending.push(job),
                 None => break,
@@ -423,6 +436,11 @@ pub(crate) fn run_standard_worker(
         while let Ok(job) = rx.try_recv() {
             pending.push(job);
         }
+        metrics.requests_queued.store(pending.len() as i64, Ordering::Relaxed);
+
+        let rt_cfg = ui.get_settings();
+        let prefix_cache_enabled = rt_cfg.prefix_cache_enabled;
+        let runtime_spec_enabled = rt_cfg.spec_enabled;
 
         while !pending.is_empty() && !free_seqs.is_empty() {
             let mut job = pending.remove(0);
@@ -435,6 +453,8 @@ pub(crate) fn run_standard_worker(
                 continue;
             }
             let seq = free_seqs.pop().unwrap();
+            metrics.requests_prefilling.store(1, Ordering::Relaxed);
+            ui.on_slot_prefill_start(seq, prompt_n, job.max_tokens);
             let tp = Instant::now();
             let greedy = job.sampling.is_greedy() && !job.json_grammar;
             let mut grammar = if job.json_grammar {
@@ -445,7 +465,7 @@ pub(crate) fn run_standard_worker(
             let mut ubtree_synced = false;
             let mut mtp_synced = false;
             let mut cached_n = 0usize;
-            let mut cur_tok = if seq == 0 && greedy && active.is_empty() && ubtree.is_some() {
+            let mut cur_tok = if seq == 0 && greedy && active.is_empty() && runtime_spec_enabled && ubtree.is_some() {
                 let dr = ubtree.as_mut().unwrap();
                 dr.reset();
                 match engine.prefill_with_capture(&job.prompt_ids, &dr.target_layer_ids) {
@@ -463,7 +483,7 @@ pub(crate) fn run_standard_worker(
                         continue;
                     }
                 }
-            } else if seq == 0 && !job.json_grammar && active.is_empty() && mtp.is_some() {
+            } else if seq == 0 && !job.json_grammar && active.is_empty() && runtime_spec_enabled && mtp.is_some() {
                 let md = mtp.as_mut().unwrap();
                 let mut start_pos = 0usize;
                 let mut prev_hid: Option<Vec<u8>> = None;
@@ -604,10 +624,28 @@ pub(crate) fn run_standard_worker(
                     }
                 }
             }
-            let pp_ms = tp.elapsed().as_secs_f64() * 1000.0;
+            let pp_s = tp.elapsed().as_secs_f64();
+            let pp_ms = pp_s * 1000.0;
             let _ = job.tx.send(GenEvent::Prefill { prompt_n, cached_n, pp_ms });
+            metrics.requests_prefilling.store(0, Ordering::Relaxed);
             metrics.prompt_tokens_total.fetch_add(prompt_n as u64, Ordering::Relaxed);
-            let suffix = if suffix_enabled && grammar.is_none() {
+            metrics.prefill_us_total.fetch_add((pp_s * 1e6) as u64, Ordering::Relaxed);
+            metrics.observe_ttft(pp_s);
+            let pc_entries = sys_snaps.len() + usize::from(last_snap.is_some());
+            let pc_toks: usize = sys_snaps.iter().map(|e| e.target.tokens.len()).sum::<usize>()
+                + last_snap.as_ref().map(|e| e.target.tokens.len()).unwrap_or(0);
+            ui.set_prefix_cache_stats(pc_entries, pc_toks);
+            let slot_spec = if ubtree_synced {
+                "dflash"
+            } else if mtp_synced {
+                "mtp"
+            } else if suffix_enabled {
+                "suffix"
+            } else {
+                "none"
+            };
+            ui.on_slot_prefill_done(seq, prompt_n, cached_n, pp_ms, slot_spec);
+            let suffix = if suffix_enabled && runtime_spec_enabled && grammar.is_none() {
                 let mut si = SuffixIndex::new();
                 si.index_prompt(&job.prompt_ids);
                 si.push(cur_tok);
@@ -620,6 +658,9 @@ pub(crate) fn run_standard_worker(
                 job,
                 cur_tok,
                 emitted: 0,
+                prompt_n,
+                cached_n,
+                pp_ms,
                 greedy,
                 ubtree_synced,
                 mtp_synced,
@@ -628,9 +669,11 @@ pub(crate) fn run_standard_worker(
                 recent: Vec::new(),
                 started_at: Instant::now(),
             });
+            metrics.requests_active.store(active.len() as i64, Ordering::Relaxed);
         }
 
         if active.is_empty() {
+            metrics.requests_active.store(0, Ordering::Relaxed);
             continue;
         }
 
@@ -638,6 +681,8 @@ pub(crate) fn run_standard_worker(
         for mut slot in active.drain(..) {
             if engine.is_eos(slot.cur_tok) {
                 let dec_ms = slot.started_at.elapsed().as_secs_f64() * 1000.0;
+                metrics.decode_us_total.fetch_add((dec_ms * 1000.0) as u64, Ordering::Relaxed);
+                ui.on_slot_finish(slot.seq, &model_name, slot.prompt_n, slot.cached_n, slot.emitted, slot.pp_ms, dec_ms, "stop");
                 let _ = slot.job.tx.send(GenEvent::Done { finish_reason: "stop", pred_n: slot.emitted, dec_ms });
                 engine.reset_seq(slot.seq);
                 free_seqs.push(slot.seq);
@@ -645,6 +690,8 @@ pub(crate) fn run_standard_worker(
             }
             if slot.job.tx.send(GenEvent::Token(slot.cur_tok as u32)).is_err() {
                 let dec_ms = slot.started_at.elapsed().as_secs_f64() * 1000.0;
+                metrics.decode_us_total.fetch_add((dec_ms * 1000.0) as u64, Ordering::Relaxed);
+                ui.on_slot_finish(slot.seq, &model_name, slot.prompt_n, slot.cached_n, slot.emitted, slot.pp_ms, dec_ms, "cancelled");
                 let _ = slot.job.tx.send(GenEvent::Done { finish_reason: "cancelled", pred_n: slot.emitted, dec_ms });
                 engine.reset_seq(slot.seq);
                 free_seqs.push(slot.seq);
@@ -653,8 +700,14 @@ pub(crate) fn run_standard_worker(
             slot.recent.push(slot.cur_tok);
             slot.emitted += 1;
             metrics.generated_tokens_total.fetch_add(1, Ordering::Relaxed);
+            if slot.emitted % 4 == 0 || slot.emitted == 1 {
+                let dec_ms = slot.started_at.elapsed().as_secs_f64() * 1000.0;
+                ui.on_slot_decode_progress(slot.seq, slot.emitted, engine.seq_pos(slot.seq), dec_ms, 0, 0);
+            }
             if slot.grammar.as_ref().map(|g| g.is_complete()).unwrap_or(false) {
                 let dec_ms = slot.started_at.elapsed().as_secs_f64() * 1000.0;
+                metrics.decode_us_total.fetch_add((dec_ms * 1000.0) as u64, Ordering::Relaxed);
+                ui.on_slot_finish(slot.seq, &model_name, slot.prompt_n, slot.cached_n, slot.emitted, slot.pp_ms, dec_ms, "stop");
                 let _ = slot.job.tx.send(GenEvent::Done { finish_reason: "stop", pred_n: slot.emitted, dec_ms });
                 engine.reset_seq(slot.seq);
                 free_seqs.push(slot.seq);
@@ -662,6 +715,8 @@ pub(crate) fn run_standard_worker(
             }
             if slot.emitted >= slot.job.max_tokens || engine.seq_pos(slot.seq) >= engine.max_ctx - 1 {
                 let dec_ms = slot.started_at.elapsed().as_secs_f64() * 1000.0;
+                metrics.decode_us_total.fetch_add((dec_ms * 1000.0) as u64, Ordering::Relaxed);
+                ui.on_slot_finish(slot.seq, &model_name, slot.prompt_n, slot.cached_n, slot.emitted, slot.pp_ms, dec_ms, "length");
                 let _ = slot.job.tx.send(GenEvent::Done { finish_reason: "length", pred_n: slot.emitted, dec_ms });
                 engine.reset_seq(slot.seq);
                 free_seqs.push(slot.seq);
@@ -670,6 +725,7 @@ pub(crate) fn run_standard_worker(
             keep.push(slot);
         }
         active = keep;
+        metrics.requests_active.store(active.len() as i64, Ordering::Relaxed);
 
         if active.is_empty() {
             continue;
@@ -731,6 +787,9 @@ pub(crate) fn run_standard_worker(
                 })();
                 match step_res {
                     Ok((_, extra, last_pred)) => {
+                        let round_acc = (extra.len() + 1) as u64;
+                        metrics.spec_rounds_total.fetch_add(1, Ordering::Relaxed);
+                        metrics.spec_accepted_tokens_total.fetch_add(round_acc, Ordering::Relaxed);
                         let mut cancelled = false;
                         for tok in extra {
                             if slot.job.tx.send(GenEvent::Token(tok as u32)).is_err() {
@@ -741,19 +800,23 @@ pub(crate) fn run_standard_worker(
                             slot.emitted += 1;
                             metrics.generated_tokens_total.fetch_add(1, Ordering::Relaxed);
                         }
+                        let dec_ms = slot.started_at.elapsed().as_secs_f64() * 1000.0;
                         if cancelled {
-                            let dec_ms = slot.started_at.elapsed().as_secs_f64() * 1000.0;
+                            metrics.decode_us_total.fetch_add((dec_ms * 1000.0) as u64, Ordering::Relaxed);
+                            ui.on_slot_finish(slot.seq, &model_name, slot.prompt_n, slot.cached_n, slot.emitted, slot.pp_ms, dec_ms, "cancelled");
                             let _ = slot.job.tx.send(GenEvent::Done { finish_reason: "cancelled", pred_n: slot.emitted, dec_ms });
                             engine.reset_seq(slot.seq);
                             free_seqs.push(slot.seq);
                             active.clear();
                         } else {
+                            ui.on_slot_decode_progress(slot.seq, slot.emitted, engine.seq_pos(slot.seq), dec_ms, 1, round_acc);
                             slot.cur_tok = last_pred;
                         }
                     }
                     Err(e) => {
                         let _ = slot.job.tx.send(GenEvent::Error(format!("ubtree decode error: {e}")));
                         let dec_ms = slot.started_at.elapsed().as_secs_f64() * 1000.0;
+                        ui.on_slot_finish(slot.seq, &model_name, slot.prompt_n, slot.cached_n, slot.emitted, slot.pp_ms, dec_ms, "error");
                         let _ = slot.job.tx.send(GenEvent::Done { finish_reason: "error", pred_n: slot.emitted, dec_ms });
                         engine.reset_seq(slot.seq);
                         free_seqs.push(slot.seq);
@@ -769,7 +832,13 @@ pub(crate) fn run_standard_worker(
         if active.len() == 1 && active[0].seq == 0 && active[0].mtp_synced && mtp.is_some() && pending.is_empty() {
             let md = mtp.as_mut().unwrap();
             let slot = &mut active[0];
-            let depth = if mtp_depth >= 1 { mtp_depth } else { md.default_depth };
+            let depth = if rt_cfg.mtp_depth >= 1 {
+                rt_cfg.mtp_depth
+            } else if mtp_depth >= 1 {
+                mtp_depth
+            } else {
+                md.default_depth
+            };
             let avail_ctx = engine.max_ctx.saturating_sub(engine.pos + 2);
             let rem_tok = slot.job.max_tokens.saturating_sub(slot.emitted);
             if avail_ctx >= 4 && rem_tok >= 2 {
@@ -828,6 +897,9 @@ pub(crate) fn run_standard_worker(
                 })();
                 match step_res {
                     Ok((extra, last_pred)) => {
+                        let round_acc = (extra.len() + 1) as u64;
+                        metrics.spec_rounds_total.fetch_add(1, Ordering::Relaxed);
+                        metrics.spec_accepted_tokens_total.fetch_add(round_acc, Ordering::Relaxed);
                         let mut cancelled = false;
                         for tok in extra {
                             if slot.job.tx.send(GenEvent::Token(tok as u32)).is_err() {
@@ -838,19 +910,23 @@ pub(crate) fn run_standard_worker(
                             slot.emitted += 1;
                             metrics.generated_tokens_total.fetch_add(1, Ordering::Relaxed);
                         }
+                        let dec_ms = slot.started_at.elapsed().as_secs_f64() * 1000.0;
                         if cancelled {
-                            let dec_ms = slot.started_at.elapsed().as_secs_f64() * 1000.0;
+                            metrics.decode_us_total.fetch_add((dec_ms * 1000.0) as u64, Ordering::Relaxed);
+                            ui.on_slot_finish(slot.seq, &model_name, slot.prompt_n, slot.cached_n, slot.emitted, slot.pp_ms, dec_ms, "cancelled");
                             let _ = slot.job.tx.send(GenEvent::Done { finish_reason: "cancelled", pred_n: slot.emitted, dec_ms });
                             engine.reset_seq(slot.seq);
                             free_seqs.push(slot.seq);
                             active.clear();
                         } else {
+                            ui.on_slot_decode_progress(slot.seq, slot.emitted, engine.seq_pos(slot.seq), dec_ms, 1, round_acc);
                             slot.cur_tok = last_pred;
                         }
                     }
                     Err(e) => {
                         let _ = slot.job.tx.send(GenEvent::Error(format!("mtp decode error: {e}")));
                         let dec_ms = slot.started_at.elapsed().as_secs_f64() * 1000.0;
+                        ui.on_slot_finish(slot.seq, &model_name, slot.prompt_n, slot.cached_n, slot.emitted, slot.pp_ms, dec_ms, "error");
                         let _ = slot.job.tx.send(GenEvent::Done { finish_reason: "error", pred_n: slot.emitted, dec_ms });
                         engine.reset_seq(slot.seq);
                         free_seqs.push(slot.seq);
