@@ -1308,3 +1308,159 @@ kernel void mtl_llm_gqa_decode_tq_multi8(
         }
     }
 }
+
+
+struct F16StoreMultiParams {
+    int b_cnt;
+    int n_head_kv;
+    int dh;
+    int max_ctx;
+};
+
+kernel void mtl_llm_kv_store_f16_multi8(
+    const device float* k_in [[buffer(0)]],
+    const device float* v_in [[buffer(1)]],
+    const device int* d_kv_pos [[buffer(2)]],
+    device half* k0 [[buffer(3)]],
+    device half* k1 [[buffer(4)]],
+    device half* k2 [[buffer(5)]],
+    device half* k3 [[buffer(6)]],
+    device half* k4 [[buffer(7)]],
+    device half* k5 [[buffer(8)]],
+    device half* k6 [[buffer(9)]],
+    device half* k7 [[buffer(10)]],
+    device half* v0 [[buffer(11)]],
+    device half* v1 [[buffer(12)]],
+    device half* v2 [[buffer(13)]],
+    device half* v3 [[buffer(14)]],
+    device half* v4 [[buffer(15)]],
+    device half* v5 [[buffer(16)]],
+    device half* v6 [[buffer(17)]],
+    device half* v7 [[buffer(18)]],
+    constant F16StoreMultiParams& p [[buffer(19)]],
+    uint2 tgid [[threadgroup_position_in_grid]],
+    uint tid [[thread_index_in_threadgroup]]
+) {
+    int kh = int(tgid.x);
+    int u = int(tgid.y);
+    if (kh >= p.n_head_kv || u >= p.b_cnt) return;
+    int pos = d_kv_pos[u];
+    if (pos < 0 || pos >= p.max_ctx) return;
+    device half* kc = (u == 0) ? k0 : (u == 1) ? k1 : (u == 2) ? k2 : (u == 3) ? k3 : (u == 4) ? k4 : (u == 5) ? k5 : (u == 6) ? k6 : k7;
+    device half* vc = (u == 0) ? v0 : (u == 1) ? v1 : (u == 2) ? v2 : (u == 3) ? v3 : (u == 4) ? v4 : (u == 5) ? v5 : (u == 6) ? v6 : v7;
+    ulong in_off = (ulong(u) * ulong(p.n_head_kv) + ulong(kh)) * ulong(p.dh);
+    ulong dst_off = (ulong(pos) * ulong(p.n_head_kv) + ulong(kh)) * ulong(p.dh);
+    for (int d = int(tid); d < p.dh; d += 32) {
+        kc[dst_off + ulong(d)] = half(k_in[in_off + ulong(d)]);
+        vc[dst_off + ulong(d)] = half(v_in[in_off + ulong(d)]);
+    }
+}
+
+struct F16DecodeMultiParams {
+    int b_cnt;
+    int n_head;
+    int n_head_kv;
+    int dh;
+    int max_ctx;
+    int swa_window;
+    float softcap;
+};
+
+kernel void mtl_llm_gqa_decode_f16_multi8(
+    const device float* q [[buffer(0)]],
+    device float* out [[buffer(1)]],
+    const device int* d_kv_pos [[buffer(2)]],
+    const device half* k0 [[buffer(3)]],
+    const device half* k1 [[buffer(4)]],
+    const device half* k2 [[buffer(5)]],
+    const device half* k3 [[buffer(6)]],
+    const device half* k4 [[buffer(7)]],
+    const device half* k5 [[buffer(8)]],
+    const device half* k6 [[buffer(9)]],
+    const device half* k7 [[buffer(10)]],
+    const device half* v0 [[buffer(11)]],
+    const device half* v1 [[buffer(12)]],
+    const device half* v2 [[buffer(13)]],
+    const device half* v3 [[buffer(14)]],
+    const device half* v4 [[buffer(15)]],
+    const device half* v5 [[buffer(16)]],
+    const device half* v6 [[buffer(17)]],
+    const device half* v7 [[buffer(18)]],
+    constant F16DecodeMultiParams& p [[buffer(19)]],
+    uint2 tgid [[threadgroup_position_in_grid]],
+    uint tid [[thread_index_in_threadgroup]]
+) {
+    int h = int(tgid.x);
+    int u = int(tgid.y);
+    if (h >= p.n_head || u >= p.b_cnt) return;
+    int seq_len = d_kv_pos[u] + 1;
+    if (seq_len > p.max_ctx) seq_len = p.max_ctx;
+    const device half* kc = (u == 0) ? k0 : (u == 1) ? k1 : (u == 2) ? k2 : (u == 3) ? k3 : (u == 4) ? k4 : (u == 5) ? k5 : (u == 6) ? k6 : k7;
+    const device half* vc = (u == 0) ? v0 : (u == 1) ? v1 : (u == 2) ? v2 : (u == 3) ? v3 : (u == 4) ? v4 : (u == 5) ? v5 : (u == 6) ? v6 : v7;
+    int dl = p.dh >> 5;
+    int wid = int(tid >> 5);
+    int lane = int(tid & 31u);
+    int kh = h * p.n_head_kv / p.n_head;
+    int start = (p.swa_window > 0 && seq_len > p.swa_window) ? (seq_len - p.swa_window) : 0;
+    const float LOG2E = 1.4426950408889634f;
+    float q_sc = rsqrt(float(p.dh)) * (p.softcap > 0.0f ? 1.0f : LOG2E);
+    const device float* qh = q + (ulong(u) * ulong(p.n_head) + ulong(h)) * ulong(p.dh);
+    float qv[8];
+    float ov[8];
+    for (int i = 0; i < dl; ++i) {
+        qv[i] = qh[lane * dl + i] * q_sc;
+        ov[i] = 0.0f;
+    }
+    float m_w = -1e30f;
+    float l_w = 0.0f;
+    for (int pos = start + wid; pos < seq_len; pos += 4) {
+        ulong off = (ulong(pos) * ulong(p.n_head_kv) + ulong(kh)) * ulong(p.dh) + ulong(lane * dl);
+        const device half2* kp2 = reinterpret_cast<const device half2*>(kc + off);
+        float dot = 0.0f;
+        for (int i = 0; i < dl; i += 2) {
+            float2 kf = float2(kp2[i >> 1]);
+            dot = fma(qv[i], kf.x, fma(qv[i + 1], kf.y, dot));
+        }
+        dot = simd_sum(dot);
+        if (p.softcap > 0.0f) dot = p.softcap * tanh(dot / p.softcap) * LOG2E;
+        float eo = 1.0f;
+        float ec = 1.0f;
+        if (dot > m_w) {
+            eo = (m_w > -1e29f) ? exp2(m_w - dot) : 0.0f;
+            l_w = fma(l_w, eo, 1.0f);
+            m_w = dot;
+        } else {
+            ec = exp2(dot - m_w);
+            l_w += ec;
+        }
+        const device half2* vp2 = reinterpret_cast<const device half2*>(vc + off);
+        for (int i = 0; i < dl; i += 2) {
+            float2 vf = float2(vp2[i >> 1]);
+            ov[i] = fma(ov[i], eo, ec * vf.x);
+            ov[i + 1] = fma(ov[i + 1], eo, ec * vf.y);
+        }
+    }
+    threadgroup float sm_m[4];
+    threadgroup float sm_l[4];
+    threadgroup float sm_o[4 * 256];
+    if (lane == 0) {
+        sm_m[wid] = m_w;
+        sm_l[wid] = l_w;
+    }
+    for (int i = 0; i < dl; ++i) sm_o[wid * 256 + lane * dl + i] = ov[i];
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (wid == 0) {
+        float mg = fmax(fmax(sm_m[0], sm_m[1]), fmax(sm_m[2], sm_m[3]));
+        float w0 = exp2(sm_m[0] - mg);
+        float w1 = exp2(sm_m[1] - mg);
+        float w2 = exp2(sm_m[2] - mg);
+        float w3 = exp2(sm_m[3] - mg);
+        float denom = sm_l[0] * w0 + sm_l[1] * w1 + sm_l[2] * w2 + sm_l[3] * w3;
+        float inv = (denom > 0.0f) ? (1.0f / denom) : 0.0f;
+        device float* oh = out + (ulong(u) * ulong(p.n_head) + ulong(h)) * ulong(p.dh);
+        for (int i = 0; i < dl; ++i) {
+            int d = lane * dl + i;
+            oh[d] = (sm_o[0 * 256 + d] * w0 + sm_o[1 * 256 + d] * w1 + sm_o[2 * 256 + d] * w2 + sm_o[3 * 256 + d] * w3) * inv;
+        }
+    }
+}

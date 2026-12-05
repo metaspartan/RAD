@@ -796,39 +796,44 @@ int rad_mtl_nonnax_f16_gemm(hipStream_t s, const uint8_t* w, const void* xq, flo
 }
 
 int rad_mtl_ane_q4_linear_try(hipStream_t s, const uint8_t* w, const void* xq, const float* xf32, float* y, int n, int k, int b) {
-    if (rad_mtl_nonnax_f16_gemm(s, w, xq, y, n, k, b, 0)) return 1;
-    if (!xf32 || b < 256 || (k & 31) != 0) return 0;
-    int b_ane = rad_ane_linear_split(n, k, b);
-    if (b_ane <= 0 || b_ane > b) return 0;
-    hipStreamSynchronize(s);
-    int b_gpu = b - b_ane;
-    if (b_gpu > 0) {
-        int nblk = k >> 5;
-        const uint8_t* xq_gpu = reinterpret_cast<const uint8_t*>(xq) + (size_t)b_ane * (size_t)nblk * 40u;
-        float* y_gpu = y + (size_t)b_ane * (size_t)n;
-        GemmParamsExt gp{n, k, b_gpu, 1.0f};
-        const void* gbufs[3] = {w, xq_gpu, y_gpu};
-        if (b_gpu >= 32) {
-            rad_mtl_dispatch(s, "mtl_gemm_q4_0_simdgroup_32x64", cdiv(n, 64), cdiv(b_gpu, 32), 1, 128, 1, 1, gbufs, 3, &gp, sizeof(gp));
-        } else if (b_gpu >= 17) {
-            rad_mtl_dispatch(s, "mtl_gemm_q4_0_simdgroup", cdiv(n, 32), cdiv(b_gpu, 32), 1, 128, 1, 1, gbufs, 3, &gp, sizeof(gp));
-        } else if (b_gpu >= 9) {
-            rad_mtl_dispatch(s, "mtl_gemm_q4_0_b16_sg", cdiv(n, 32), cdiv(b_gpu, 16), 1, 128, 1, 1, gbufs, 3, &gp, sizeof(gp));
-        } else {
-            rad_mtl_dispatch(s, "mtl_gemm_q4_0_b8_sg", cdiv(n, 16), cdiv(b_gpu, 8), 1, 128, 1, 1, gbufs, 3, &gp, sizeof(gp));
+    if (xf32 && b >= 256 && (k & 31) == 0) {
+        int b_ane = rad_ane_linear_split(n, k, b);
+        if (b_ane > 0 && b_ane <= b) {
+            hipStreamSynchronize(s);
+            int b_gpu = b - b_ane;
+            if (b_gpu > 0) {
+                int nblk = k >> 5;
+                const uint8_t* xq_gpu = reinterpret_cast<const uint8_t*>(xq) + (size_t)b_ane * (size_t)nblk * 40u;
+                float* y_gpu = y + (size_t)b_ane * (size_t)n;
+                if (!rad_mtl_nonnax_f16_gemm(s, w, xq_gpu, y_gpu, n, k, b_gpu, 0)) {
+                    GemmParamsExt gp{n, k, b_gpu, 1.0f};
+                    const void* gbufs[3] = {w, xq_gpu, y_gpu};
+                    if (b_gpu >= 32) {
+                        rad_mtl_dispatch(s, "mtl_gemm_q4_0_simdgroup_32x64", cdiv(n, 64), cdiv(b_gpu, 32), 1, 128, 1, 1, gbufs, 3, &gp, sizeof(gp));
+                    } else if (b_gpu >= 17) {
+                        rad_mtl_dispatch(s, "mtl_gemm_q4_0_simdgroup", cdiv(n, 32), cdiv(b_gpu, 32), 1, 128, 1, 1, gbufs, 3, &gp, sizeof(gp));
+                    } else if (b_gpu >= 9) {
+                        rad_mtl_dispatch(s, "mtl_gemm_q4_0_b16_sg", cdiv(n, 32), cdiv(b_gpu, 16), 1, 128, 1, 1, gbufs, 3, &gp, sizeof(gp));
+                    } else {
+                        rad_mtl_dispatch(s, "mtl_gemm_q4_0_b8_sg", cdiv(n, 16), cdiv(b_gpu, 8), 1, 128, 1, 1, gbufs, 3, &gp, sizeof(gp));
+                    }
+                }
+                rad_mtl_flush_async(s);
+            }
+            if (rad_ane_gemm_q4_i8(s, w, xf32, y, n, k, b_ane, 0)) {
+                return 1;
+            }
+            if (b_gpu > 0) {
+                GemmParamsExt gp{n, k, b_ane, 1.0f};
+                const void* gbufs[3] = {w, xq, y};
+                if (!rad_mtl_nonnax_f16_gemm(s, w, xq, y, n, k, b_ane, 0)) {
+                    rad_mtl_dispatch(s, "mtl_gemm_q4_0_simdgroup_32x64", cdiv(n, 64), cdiv(b_ane, 32), 1, 128, 1, 1, gbufs, 3, &gp, sizeof(gp));
+                }
+                return 1;
+            }
         }
-        rad_mtl_flush_async(s);
     }
-    if (rad_ane_gemm_q4_i8(s, w, xf32, y, n, k, b_ane, 0)) {
-        return 1;
-    }
-    if (b_gpu > 0) {
-        GemmParamsExt gp{n, k, b_ane, 1.0f};
-        const void* gbufs[3] = {w, xq, y};
-        rad_mtl_dispatch(s, "mtl_gemm_q4_0_simdgroup_32x64", cdiv(n, 64), cdiv(b_ane, 32), 1, 128, 1, 1, gbufs, 3, &gp, sizeof(gp));
-        return 1;
-    }
-    return 0;
+    return rad_mtl_nonnax_f16_gemm(s, w, xq, y, n, k, b, 0);
 }
 
 int rad_llm_lfm_shortconv(hipStream_t s, const float* bcx, const float* conv_w, float* state, float* out, void* out_q8, int d_dim, int l_cache, int b, int write_q8) {

@@ -269,58 +269,29 @@ kernel void mtl_q2u_screen_topk_t(
     int nblk = p.nblk;
     ulong rbytes = mtl_q2u_row_bytes(nblk);
 
-    const device uint2* wq[4];
-    const device half* wd[4];
-    #pragma unroll
+    threadgroup float sm_sc[NT][32];
     for (int j = 0; j < 4; ++j) {
         int r = min(row_base + wid * 4 + j, p.n_eff - 1);
         const device uchar* rp = q2w + ulong(r) * rbytes;
-        wq[j] = reinterpret_cast<const device uint2*>(rp);
-        wd[j] = reinterpret_cast<const device half*>(rp + ulong(nblk) * 8ul);
-    }
-
-    float a0[NT], a1[NT], a2[NT], a3[NT];
-    #pragma unroll
-    for (int m = 0; m < NT; ++m) {
-        a0[m] = 0.0f; a1[m] = 0.0f; a2[m] = 0.0f; a3[m] = 0.0f;
-    }
-
-    threadgroup q8_1_blk smx[NT][32];
-    for (int b0 = 0; b0 < nblk; b0 += 32) {
-        int bi = b0 + lane;
-        for (int m = wid; m < NT; m += 8) {
-            if (bi < nblk) smx[m][lane] = xq[ulong(m) * ulong(nblk) + ulong(bi)];
-        }
-        threadgroup_barrier(mem_flags::mem_threadgroup);
-        if (bi < nblk) {
-            uint2 q0 = wq[0][bi], q1 = wq[1][bi], q2 = wq[2][bi], q3 = wq[3][bi];
-            float d0 = float(wd[0][bi]), d1 = float(wd[1][bi]);
-            float d2 = float(wd[2][bi]), d3 = float(wd[3][bi]);
+        const device uint2* wq = reinterpret_cast<const device uint2*>(rp);
+        const device half* wd = reinterpret_cast<const device half*>(rp + ulong(nblk) * 8ul);
+        float a[NT];
+        #pragma unroll
+        for (int m = 0; m < NT; ++m) a[m] = 0.0f;
+        for (int bi = lane; bi < nblk; bi += 32) {
+            uint2 qw = wq[bi];
+            float dw = float(wd[bi]);
             #pragma unroll
             for (int m = 0; m < NT; ++m) {
-                q8_1_blk xb = smx[m][lane];
-                a0[m] += mtl_q2u_dot_blk(q0, d0, xb);
-                a1[m] += mtl_q2u_dot_blk(q1, d1, xb);
-                a2[m] += mtl_q2u_dot_blk(q2, d2, xb);
-                a3[m] += mtl_q2u_dot_blk(q3, d3, xb);
+                q8_1_blk xb = xq[ulong(m) * ulong(nblk) + ulong(bi)];
+                a[m] += mtl_q2u_dot_blk(qw, dw, xb);
             }
         }
-        threadgroup_barrier(mem_flags::mem_threadgroup);
-    }
-
-    threadgroup float sm_sc[NT][32];
-    #pragma unroll
-    for (int m = 0; m < NT; ++m) {
-        float v0 = simd_sum(a0[m]);
-        float v1 = simd_sum(a1[m]);
-        float v2 = simd_sum(a2[m]);
-        float v3 = simd_sum(a3[m]);
-        if (lane == 0) {
-            int o = wid * 4;
-            sm_sc[m][o + 0] = v0;
-            sm_sc[m][o + 1] = v1;
-            sm_sc[m][o + 2] = v2;
-            sm_sc[m][o + 3] = v3;
+        int o = wid * 4 + j;
+        #pragma unroll
+        for (int m = 0; m < NT; ++m) {
+            float v = simd_sum(a[m]);
+            if (lane == 0) sm_sc[m][o] = v;
         }
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);

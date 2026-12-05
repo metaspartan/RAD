@@ -1182,4 +1182,31 @@ extern "C" {
         softcap: f32,
         bits: i32,
     ) -> i32;
+    pub fn rad_llm_kv_store_f16_multi(
+        s: HipStream,
+        k_in: *const f32,
+        v_in: *const f32,
+        k_ptrs: *const *mut u16,
+        v_ptrs: *const *mut u16,
+        d_kv_pos: *const i32,
+        b: i32,
+        n_head_kv: i32,
+        dh: i32,
+        max_ctx: i32,
+    ) -> i32;
+    pub fn rad_llm_gqa_decode_f16_multi(
+        s: HipStream,
+        q: *const f32,
+        k_ptrs: *const *const u16,
+        v_ptrs: *const *const u16,
+        out: *mut f32,
+        d_kv_pos: *const i32,
+        b: i32,
+        n_head: i32,
+        n_head_kv: i32,
+        dh: i32,
+        max_ctx: i32,
+        swa_window: i32,
+        softcap: f32,
+    ) -> i32;
 }

@@ -38,7 +38,7 @@ pub struct StdTreeState {
     pub sc_saved: Vec<ShortConvTreeSaved>,
     pub last_pos0: usize,
     pub last_tree_tokens: Vec<i32>,
-    pub verify_graphs: Vec<(usize, Vec<usize>, rad_hip::CapturedGraph)>,
+    pub verify_graphs: Vec<(usize, bool, Vec<usize>, rad_hip::CapturedGraph)>,
     pub verify_graph_failed_mask: u64,
     pub verify_graph_warmed_mask: u64,
     pub commit_graphs: Vec<(usize, rad_hip::CapturedGraph)>,
@@ -479,12 +479,14 @@ impl StandardLlm {
             anyhow::bail!("ShortConv verify only supports linear chains");
         }
         let all_moe_gpu = self.layers.iter().all(|l| !matches!(l.ffn, StdFfn::Moe(_)));
+        let screen_in_body = sample_cfg.is_none() && self.can_screen_lm_head(b);
         let can_graph = !cfg!(target_os = "macos")
-            && b <= (if self.kv_tq_bits > 0 { 7 } else { 32 })
+            && b <= 32
             && !has_shortconv
             && all_moe_gpu
             && std::env::var("RAD_STD_NO_GRAPH").map(|v| v != "1").unwrap_or(true);
         let mut ran_graph = false;
+        let mut screened_done = false;
         if can_graph {
             let b_bit = 1u64 << (b.min(63) as u32);
             let have_graph = self
@@ -493,7 +495,7 @@ impl StandardLlm {
                 .map(|st| {
                     st.verify_graphs
                         .iter()
-                        .any(|(gb, gids, _)| *gb == b && gids.as_slice() == target_layer_ids)
+                        .any(|(gb, gsc, gids, _)| *gb == b && *gsc == screen_in_body && gids.as_slice() == target_layer_ids)
                 })
                 .unwrap_or(false);
             let failed = self.tree_state.as_ref().map(|st| (st.verify_graph_failed_mask & b_bit) != 0).unwrap_or(false);
@@ -501,23 +503,27 @@ impl StandardLlm {
             if !have_graph && !failed {
                 if !warmed {
                     self.tree_state.as_mut().unwrap().verify_graph_warmed_mask |= b_bit;
-                    self.enqueue_verify_body(s, b, pos0, target_layer_ids, true)?;
+                    screened_done = self.enqueue_verify_body(s, b, pos0, target_layer_ids, true, screen_in_body)?;
                     ran_graph = true;
                 } else {
                     unsafe { rad_hip::hipStreamSynchronize(s) };
                     let mut cap_ok = false;
+                    let mut cap_screened = false;
                     let cap = unsafe {
                         rad_hip::CapturedGraph::capture(|gs| {
-                            cap_ok = self.enqueue_verify_body(gs, b, pos0, target_layer_ids, true).is_ok();
+                            if let Ok(sc_ok) = self.enqueue_verify_body(gs, b, pos0, target_layer_ids, true, screen_in_body) {
+                                cap_ok = true;
+                                cap_screened = sc_ok;
+                            }
                         })
                     };
                     let st = self.tree_state.as_mut().unwrap();
-                    if cap_ok {
+                    if cap_ok && (!screen_in_body || cap_screened) {
                         if let Ok(g) = cap {
                             if st.verify_graphs.len() >= 12 {
                                 st.verify_graphs.remove(0);
                             }
-                            st.verify_graphs.push((b, target_layer_ids.to_vec(), g));
+                            st.verify_graphs.push((b, screen_in_body, target_layer_ids.to_vec(), g));
                         } else {
                             st.verify_graph_failed_mask |= b_bit;
                         }
@@ -527,26 +533,27 @@ impl StandardLlm {
                 }
             }
             if !ran_graph {
-                if let Some((_, _, ref g)) = self
+                if let Some((_, gsc, _, ref g)) = self
                     .tree_state
                     .as_ref()
                     .unwrap()
                     .verify_graphs
                     .iter()
-                    .find(|(gb, gids, _)| *gb == b && gids.as_slice() == target_layer_ids)
+                    .find(|(gb, gsc, gids, _)| *gb == b && *gsc == screen_in_body && gids.as_slice() == target_layer_ids)
                 {
                     g.launch_on(s).map_err(rad_hip::HipFail)?;
                     ran_graph = true;
+                    screened_done = *gsc;
                 }
             }
         }
         if !ran_graph {
-            self.enqueue_verify_body(s, b, pos0, target_layer_ids, false)?;
+            screened_done = self.enqueue_verify_body(s, b, pos0, target_layer_ids, false, screen_in_body)?;
         }
         let vocab = self.cfg.vocab_size;
         let st = self.tree_state.as_ref().unwrap();
         let logits_ptr = st.d_tree_logits.ptr as *mut f32;
-        if !self.try_screen_verify_sample(s, b, sample_cfg, st.d_out_toks.ptr as *mut i32) {
+        if !screened_done && !self.try_screen_verify_sample(s, b, sample_cfg, st.d_out_toks.ptr as *mut i32) {
             if self.can_screen_lm_head(b) {
                 if let Some(ref head) = self.lm_head {
                     let head_x_ptr = self.verify_head_x_ptr();
@@ -579,7 +586,8 @@ impl StandardLlm {
         pos0: usize,
         target_layer_ids: &[usize],
         use_dpos: bool,
-    ) -> Result<()> {
+        screen_greedy: bool,
+    ) -> Result<bool> {
         let n_embd = self.cfg.n_embd;
         let n_embd_i = n_embd as i32;
         let d_parent_ptr = self.tree_state.as_ref().unwrap().d_parent.ptr as *const i32;
@@ -1414,7 +1422,11 @@ impl StandardLlm {
             if head_fuse_q8 == 0 && !cfg!(target_os = "macos") {
                 unsafe { ops::rad_quantize_q8_1(s, head_x_ptr, self.xq_buf.ptr, n_embd_i, b as i32); }
             }
-            return Ok(());
+            if screen_greedy {
+                let d_out = self.tree_state.as_ref().unwrap().d_out_toks.ptr as *mut i32;
+                return Ok(self.try_screen_verify_sample(s, b, None, d_out));
+            }
+            return Ok(false);
         }
         let logits_ptr = self.tree_state.as_ref().unwrap().d_tree_logits.ptr as *mut f32;
         if let Some(ref head) = self.lm_head {
@@ -1451,7 +1463,7 @@ impl StandardLlm {
                 },
             }
         }
-        Ok(())
+        Ok(false)
     }
 
     pub fn gather_tree_cap_feats_to_dev(

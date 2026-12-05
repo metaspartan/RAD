@@ -5,6 +5,10 @@ use crate::ops;
 use crate::weights::{dev_copy_to_host, LinearFormat};
 
 impl StandardLlm {
+    pub fn tok_embd_ptr(&self) -> usize {
+        self.tok_embd.ptr as usize
+    }
+
     pub fn lm_head_topk64_dev(
         &mut self,
         hidden_f32: *const f32,
@@ -100,6 +104,61 @@ impl StandardLlm {
                 d_vals_out,
             ) == 0
         }
+    }
+
+    pub fn try_lm_head_screen_sample_rows(
+        &mut self,
+        hidden_f32: *const f32,
+        n_rows: usize,
+        sample_cfg: Option<(f32, i32, f32, f32, u64)>,
+    ) -> Result<Option<Vec<i32>>> {
+        if !self.can_screen_lm_head(n_rows) {
+            return Ok(None);
+        }
+        self.ensure_tree_state(n_rows.max(16))?;
+        let head = match self.lm_head.as_ref() {
+            Some(h) => h,
+            None => return Ok(None),
+        };
+        let s = self.stream;
+        let xq_p = if cfg!(target_os = "macos") {
+            std::ptr::null()
+        } else {
+            unsafe { ops::rad_quantize_q8_1(s, hidden_f32, self.xq_buf.ptr, self.cfg.n_embd as i32, n_rows as i32); }
+            self.xq_buf.ptr as *const std::ffi::c_void
+        };
+        let (temp, top_k, top_p, min_p, seed) = sample_cfg.unwrap_or((0.0, 0, 1.0, 0.0, 0));
+        let st = self.tree_state.as_ref().unwrap();
+        let ok = unsafe {
+            ops_ext::rad_llm_lm_head_screen_sample(
+                s,
+                head.w.ptr as *const u8,
+                8,
+                xq_p,
+                hidden_f32,
+                self.cfg.vocab_size as i32,
+                self.cfg.n_embd as i32,
+                n_rows as i32,
+                0,
+                0,
+                self.cfg.final_logit_softcap,
+                temp,
+                top_k,
+                top_p,
+                min_p,
+                seed,
+                st.d_out_toks.ptr as *mut i32,
+                std::ptr::null_mut(),
+            ) == 0
+        };
+        if !ok {
+            return Ok(None);
+        }
+        unsafe { rad_hip::hipStreamSynchronize(s); }
+        let mut toks = vec![0i32; n_rows];
+        let raw = unsafe { std::slice::from_raw_parts_mut(toks.as_mut_ptr() as *mut u8, n_rows * 4) };
+        dev_copy_to_host(&st.d_out_toks, raw)?;
+        Ok(Some(toks))
     }
 
     pub(super) fn prewarm_q2u_lm_head(&self) {

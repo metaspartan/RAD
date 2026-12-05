@@ -1107,7 +1107,7 @@ int rad_ane_llm_ffn_split(int n_embd, int n_ff, int B, int fmt, int act_kind) {
     if (has_nax && !forced_nax) return 0;
     if (fmt < 0 || fmt > 4 || (act_kind != 0 && act_kind != 1)) return 0;
     int min_b = (n_ff >= 9000) ? 64 : 256;
-    if (B < min_b || n_embd < 512 || n_embd > 8192 || n_ff < 1024 || n_ff > 16384) return 0;
+    if (B < min_b || n_embd < 512 || n_embd > 8192 || n_ff < 512 || n_ff > 16384) return 0;
     if ((n_embd & 31) != 0 || (n_ff & 31) != 0) return 0;
     if (fmt == 2 && ((n_embd & 63) != 0 || (n_ff & 63) != 0)) return 0;
     if (g_ane_swi_bytes.load() >= kAneSwiMaxBytes) return 0;

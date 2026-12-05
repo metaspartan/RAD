@@ -23,6 +23,7 @@ files = [
     "rad_tq.metal",
     "rad_q4hc_moe.metal",
     "rad_q2u_lm.metal",
+    "rad_sg_gdn_chunk.metal",
 ]
 parts = []
 for f in files:

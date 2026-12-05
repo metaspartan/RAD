@@ -317,4 +317,79 @@ int rad_llm_gqa_decode_tq_multi(
     return 0;
 }
 
+int rad_llm_kv_store_f16_multi(
+    hipStream_t s, const float* k_in, const float* v_in,
+    uint16_t* const* k_ptrs, uint16_t* const* v_ptrs, const int* d_kv_pos,
+    int b, int n_head_kv, int dh, int max_ctx
+) {
+    if (b <= 0 || b > 16) return -1;
+    size_t kv_stride = (size_t)n_head_kv * (size_t)dh;
+    struct { int b_cnt; int n_head_kv; int dh; int max_ctx; } p{0, n_head_kv, dh, max_ctx};
+    for (int off = 0; off < b; off += 8) {
+        int nb = (b - off > 8) ? 8 : (b - off);
+        const void* bufs[19] = {
+            k_in + (size_t)off * kv_stride,
+            v_in + (size_t)off * kv_stride,
+            d_kv_pos + off,
+            k_ptrs[off + 0],
+            k_ptrs[off + (nb > 1 ? 1 : 0)],
+            k_ptrs[off + (nb > 2 ? 2 : 0)],
+            k_ptrs[off + (nb > 3 ? 3 : 0)],
+            k_ptrs[off + (nb > 4 ? 4 : 0)],
+            k_ptrs[off + (nb > 5 ? 5 : 0)],
+            k_ptrs[off + (nb > 6 ? 6 : 0)],
+            k_ptrs[off + (nb > 7 ? 7 : 0)],
+            v_ptrs[off + 0],
+            v_ptrs[off + (nb > 1 ? 1 : 0)],
+            v_ptrs[off + (nb > 2 ? 2 : 0)],
+            v_ptrs[off + (nb > 3 ? 3 : 0)],
+            v_ptrs[off + (nb > 4 ? 4 : 0)],
+            v_ptrs[off + (nb > 5 ? 5 : 0)],
+            v_ptrs[off + (nb > 6 ? 6 : 0)],
+            v_ptrs[off + (nb > 7 ? 7 : 0)],
+        };
+        p.b_cnt = nb;
+        rad_mtl_dispatch(s, "mtl_llm_kv_store_f16_multi8", (uint32_t)n_head_kv, (uint32_t)nb, 1, 32, 1, 1, bufs, 19, &p, sizeof(p));
+    }
+    return 0;
+}
+
+int rad_llm_gqa_decode_f16_multi(
+    hipStream_t s, const float* q,
+    const uint16_t* const* k_ptrs, const uint16_t* const* v_ptrs,
+    float* out, const int* d_kv_pos, int b,
+    int n_head, int n_head_kv, int dh, int max_ctx, int swa_window, float softcap
+) {
+    if (b <= 0 || b > 16 || (dh != 64 && dh != 128 && dh != 256)) return -1;
+    size_t q_stride = (size_t)n_head * (size_t)dh;
+    struct { int b_cnt; int n_head; int n_head_kv; int dh; int max_ctx; int swa_window; float softcap; } p{0, n_head, n_head_kv, dh, max_ctx, swa_window, softcap};
+    for (int off = 0; off < b; off += 8) {
+        int nb = (b - off > 8) ? 8 : (b - off);
+        const void* bufs[19] = {
+            q + (size_t)off * q_stride,
+            out + (size_t)off * q_stride,
+            d_kv_pos + off,
+            k_ptrs[off + 0],
+            k_ptrs[off + (nb > 1 ? 1 : 0)],
+            k_ptrs[off + (nb > 2 ? 2 : 0)],
+            k_ptrs[off + (nb > 3 ? 3 : 0)],
+            k_ptrs[off + (nb > 4 ? 4 : 0)],
+            k_ptrs[off + (nb > 5 ? 5 : 0)],
+            k_ptrs[off + (nb > 6 ? 6 : 0)],
+            k_ptrs[off + (nb > 7 ? 7 : 0)],
+            v_ptrs[off + 0],
+            v_ptrs[off + (nb > 1 ? 1 : 0)],
+            v_ptrs[off + (nb > 2 ? 2 : 0)],
+            v_ptrs[off + (nb > 3 ? 3 : 0)],
+            v_ptrs[off + (nb > 4 ? 4 : 0)],
+            v_ptrs[off + (nb > 5 ? 5 : 0)],
+            v_ptrs[off + (nb > 6 ? 6 : 0)],
+            v_ptrs[off + (nb > 7 ? 7 : 0)],
+        };
+        p.b_cnt = nb;
+        rad_mtl_dispatch(s, "mtl_llm_gqa_decode_f16_multi8", (uint32_t)n_head, (uint32_t)nb, 1, 128, 1, 1, bufs, 19, &p, sizeof(p));
+    }
+    return 0;
+}
+
 }

@@ -1561,7 +1561,7 @@ int rad_llm_moe_gu_act_grouped_q4_0(hipStream_t s, const uint8_t* w_gate_exps, c
         return rad_rocm_moe_gu_act_grouped_wmma(s, w_gate_exps, w_up_exps, xq, d_act_exps, d_exp_offsets, d_exp_pairs, d_n_act, act_q8, n_ff, k_dim, topk, n_exp, total_pairs, act_kind);
     }
     int gy = (n_exp < total_pairs) ? n_exp : total_pairs;
-    if (b_tok <= 6) {
+    if (b_tok <= 8) {
         rad_llm_moe_gu_act_grouped_smallb_q4_0_k<<<dim3((n_ff + 31) / 32, gy), dim3(256), 0, s>>>(
             w_gate_exps, w_up_exps, reinterpret_cast<const q8_1_blk_qm*>(xq),
             d_act_exps, d_exp_offsets, d_exp_pairs, d_n_act,

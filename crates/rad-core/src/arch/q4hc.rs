@@ -669,42 +669,89 @@ impl HcState {
                     if dn_q { 1 } else { 0 },
                 );
             }
-            if dn_q {
-                od.matmul_prequant(s, xq_ptr, self.norm_buf.ptr as *const f32, self.low_buf.ptr as *mut f32, b)?;
+            let low_q_ptr = self.mix_buf.ptr;
+            let mut dn_fused = false;
+            if dn_q && up_q && b >= 1 && b <= 16 && self.hc_mult <= 4 && od.fmt == LinearFormat::Q4_0 && ou.fmt == LinearFormat::Q4_0 && od.bias.is_none() && ou.bias.is_none() {
+                dn_fused = unsafe {
+                    ops_ext::rad_llm_hc_down_silu_inject_q4(
+                        s,
+                        od.w.ptr as *const u8,
+                        xq_ptr,
+                        low_q_ptr,
+                        std::ptr::null_mut(),
+                        od.n_out as i32,
+                        od.n_out as i32,
+                        od.n_in as i32,
+                        self.hc_mult as i32,
+                        b as i32,
+                        0,
+                    ) == 0
+                };
+            }
+            let mut up_in_q = xq_ptr;
+            if dn_fused {
+                up_in_q = low_q_ptr;
             } else {
-                od.matmul(s, self.norm_buf.ptr as *const f32, xq_ptr, self.low_buf.ptr as *mut f32, b)?;
+                if dn_q {
+                    od.matmul_prequant(s, xq_ptr, self.norm_buf.ptr as *const f32, self.low_buf.ptr as *mut f32, b)?;
+                } else {
+                    od.matmul(s, self.norm_buf.ptr as *const f32, xq_ptr, self.low_buf.ptr as *mut f32, b)?;
+                }
+                if up_q && b >= 1 && b <= 16 && self.hc_mult <= 4 && ou.fmt == LinearFormat::Q4_0 && ou.bias.is_none() {
+                    up_in_q = low_q_ptr;
+                }
+                unsafe {
+                    ops_ext::rad_llm_hc_scale_silu_inject_q8(
+                        s,
+                        self.low_buf.ptr as *const f32,
+                        self.low_act_buf.ptr as *mut f32,
+                        std::ptr::null_mut(),
+                        up_in_q,
+                        od.n_out as i32,
+                        od.n_out as i32,
+                        self.hc_mult as i32,
+                        b as i32,
+                        if up_q { 1 } else { 0 },
+                    );
+                }
             }
-            unsafe {
-                ops_ext::rad_llm_hc_scale_silu_inject_q8(
-                    s,
-                    self.low_buf.ptr as *const f32,
-                    self.low_act_buf.ptr as *mut f32,
-                    std::ptr::null_mut(),
-                    xq_ptr,
-                    od.n_out as i32,
-                    od.n_out as i32,
-                    self.hc_mult as i32,
-                    b as i32,
-                    if up_q { 1 } else { 0 },
-                );
+            let mut up_fused = false;
+            if up_q && b >= 1 && b <= 16 && self.hc_mult <= 4 && ou.fmt == LinearFormat::Q4_0 && ou.bias.is_none() {
+                up_fused = unsafe {
+                    ops_ext::rad_llm_hc_up_collapse_q4(
+                        s,
+                        ou.w.ptr as *const u8,
+                        up_in_q,
+                        self.norm_buf.ptr as *const f32,
+                        cur_out.ptr as *mut f32,
+                        xq_ptr,
+                        self.n_embd as i32,
+                        od.n_out as i32,
+                        self.hc_mult as i32,
+                        b as i32,
+                        if out_q { 1 } else { 0 },
+                    ) == 0
+                };
             }
-            if up_q {
-                ou.matmul_prequant(s, xq_ptr, self.low_act_buf.ptr as *const f32, self.mix_buf.ptr as *mut f32, b)?;
-            } else {
-                ou.matmul(s, self.low_act_buf.ptr as *const f32, xq_ptr, self.mix_buf.ptr as *mut f32, b)?;
-            }
-            unsafe {
-                ops_ext::rad_llm_hc_mean_collapse_q8(
-                    s,
-                    self.norm_buf.ptr as *const f32,
-                    self.mix_buf.ptr as *const f32,
-                    cur_out.ptr as *mut f32,
-                    xq_ptr,
-                    self.n_embd as i32,
-                    self.hc_mult as i32,
-                    b as i32,
-                    if out_q { 1 } else { 0 },
-                );
+            if !up_fused {
+                if up_q {
+                    ou.matmul_prequant(s, up_in_q, self.low_act_buf.ptr as *const f32, self.mix_buf.ptr as *mut f32, b)?;
+                } else {
+                    ou.matmul(s, self.low_act_buf.ptr as *const f32, xq_ptr, self.mix_buf.ptr as *mut f32, b)?;
+                }
+                unsafe {
+                    ops_ext::rad_llm_hc_mean_collapse_q8(
+                        s,
+                        self.norm_buf.ptr as *const f32,
+                        self.mix_buf.ptr as *const f32,
+                        cur_out.ptr as *mut f32,
+                        xq_ptr,
+                        self.n_embd as i32,
+                        self.hc_mult as i32,
+                        b as i32,
+                        if out_q { 1 } else { 0 },
+                    );
+                }
             }
         } else {
             unsafe {
@@ -1078,4 +1125,92 @@ pub fn apply_shared_expert_gate(
     apply_shared_expert_gate_dev(s, x_norm, &gw, sh_out, n_embd, b)?;
     unsafe { rad_hip::hipStreamSynchronize(s) };
     Ok(())
+}
+
+#[cfg(target_os = "macos")]
+pub fn try_ane_moe_shared_overlap(
+    s: HipStream,
+    moe: &StackedMoeFfn,
+    sc: &StackedMoeScratch,
+    cfg: &LlmConfig,
+    norm_buf: &DevBuf,
+    xq_buf: &DevBuf,
+    router_logits: &DevBuf,
+    moe_accum: &DevBuf,
+    proj_out: &DevBuf,
+    b: usize,
+    act_i: i32,
+    xq_ready: bool,
+    has_hadamard: bool,
+) -> Result<(bool, bool)> {
+    static ANE_MOE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    let en = *ANE_MOE.get_or_init(|| std::env::var("RAD_ANE_MOE").map(|v| v == "1").unwrap_or(false));
+    if !en || b < 256 || has_hadamard || act_i != 0 {
+        return Ok((false, false));
+    }
+    let Some(ref sh) = moe.shared else {
+        return Ok((false, false));
+    };
+    if sh.w_gate.bias.is_some()
+        || sh.w_up.bias.is_some()
+        || sh.w_down.bias.is_some()
+        || sh.w_gate.fmt != sh.w_up.fmt
+        || sh.w_gate.fmt != sh.w_down.fmt
+    {
+        return Ok((false, false));
+    }
+    let fc = match sh.w_gate.fmt {
+        LinearFormat::Q4_0 => 0,
+        LinearFormat::Q8_0 => 1,
+        LinearFormat::Q2_0 => 2,
+        LinearFormat::Bf16 => 3,
+        LinearFormat::F32 => 4,
+        _ => return Ok((false, false)),
+    };
+    let n_embd = cfg.n_embd as i32;
+    let n_ff_sh = sh.w_gate.n_out as i32;
+    let b_ane = unsafe { ops_ext::rad_ane_llm_ffn_split(n_embd, n_ff_sh, b as i32, fc, act_i) };
+    if b_ane <= 0 {
+        return Ok((false, false));
+    }
+    unsafe { rad_hip::hipStreamSynchronize(s) };
+    run_stacked_moe_routed(s, moe, sc, cfg, norm_buf, xq_buf, router_logits, moe_accum, b, act_i, xq_ready)?;
+    unsafe { ops_ext::rad_mtl_flush_async(s) };
+    let ok = unsafe {
+        ops_ext::rad_ane_llm_swiglu_ffn(
+            s,
+            sh.w_gate.w.ptr as *const u8,
+            sh.w_up.w.ptr as *const u8,
+            sh.w_down.w.ptr as *const u8,
+            fc,
+            norm_buf.ptr as *const f32,
+            proj_out.ptr as *mut f32,
+            n_embd,
+            n_ff_sh,
+            b as i32,
+            act_i,
+            0,
+        ) != 0
+    };
+    Ok((true, ok))
+}
+
+#[cfg(not(target_os = "macos"))]
+#[allow(clippy::too_many_arguments)]
+pub fn try_ane_moe_shared_overlap(
+    _s: HipStream,
+    _moe: &StackedMoeFfn,
+    _sc: &StackedMoeScratch,
+    _cfg: &LlmConfig,
+    _norm_buf: &DevBuf,
+    _xq_buf: &DevBuf,
+    _router_logits: &DevBuf,
+    _moe_accum: &DevBuf,
+    _proj_out: &DevBuf,
+    _b: usize,
+    _act_i: i32,
+    _xq_ready: bool,
+    _has_hadamard: bool,
+) -> Result<(bool, bool)> {
+    Ok((false, false))
 }

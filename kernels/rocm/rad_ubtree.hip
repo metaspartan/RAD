@@ -1702,3 +1702,173 @@ int rad_llm_silu(hipStream_t s, float* x, int n) {
 }
 
 }
+
+struct F16MultiPtrs16 {
+    __half* p[16];
+};
+
+struct F16MultiConstPtrs16 {
+    const __half* p[16];
+};
+
+__global__ void rad_llm_kv_store_f16_multi_k(
+    const float* __restrict__ k_in,
+    const float* __restrict__ v_in,
+    F16MultiPtrs16 k_ptrs,
+    F16MultiPtrs16 v_ptrs,
+    const int* __restrict__ d_kv_pos,
+    int b_cnt, int n_head_kv, int dh, int max_ctx
+) {
+    int kh = blockIdx.x;
+    int t = blockIdx.y;
+    if (kh >= n_head_kv || t >= b_cnt) return;
+    int pos = d_kv_pos[t];
+    if (pos < 0 || pos >= max_ctx) return;
+    size_t in_off = ((size_t)t * (size_t)n_head_kv + (size_t)kh) * (size_t)dh;
+    size_t dst_off = ((size_t)pos * (size_t)n_head_kv + (size_t)kh) * (size_t)dh;
+    __half* kdst = k_ptrs.p[t] + dst_off;
+    __half* vdst = v_ptrs.p[t] + dst_off;
+    const float* ksrc = k_in + in_off;
+    const float* vsrc = v_in + in_off;
+    for (int d = threadIdx.x; d < dh; d += 32) {
+        kdst[d] = __float2half(ksrc[d]);
+        vdst[d] = __float2half(vsrc[d]);
+    }
+}
+
+template <int DL>
+__global__ void rad_llm_gqa_decode_f16_multi_k(
+    const float* __restrict__ q,
+    F16MultiConstPtrs16 k_ptrs,
+    F16MultiConstPtrs16 v_ptrs,
+    float* __restrict__ out,
+    const int* __restrict__ d_kv_pos,
+    int b_cnt, int n_head, int n_head_kv, int dh, int max_ctx,
+    int swa_window, float softcap
+) {
+    int h = blockIdx.x;
+    int u = blockIdx.y;
+    if (h >= n_head || u >= b_cnt) return;
+    int seq_len = d_kv_pos[u] + 1;
+    if (seq_len > max_ctx) seq_len = max_ctx;
+    int tid = threadIdx.x;
+    int wid = tid >> 5;
+    int lane = tid & 31;
+    int kh = h * n_head_kv / n_head;
+    int start = (swa_window > 0 && seq_len > swa_window) ? (seq_len - swa_window) : 0;
+    const float LOG2E = 1.4426950408889634f;
+    float q_sc = rsqrtf((float)dh) * (softcap > 0.0f ? 1.0f : LOG2E);
+    const float* qh = q + ((size_t)u * (size_t)n_head + (size_t)h) * (size_t)dh;
+    float qv[DL];
+    float ov[DL];
+#pragma unroll
+    for (int i = 0; i < DL; ++i) {
+        int d = lane * DL + i;
+        qv[i] = (d < dh) ? (qh[d] * q_sc) : 0.0f;
+        ov[i] = 0.0f;
+    }
+    const __half* kc = k_ptrs.p[u];
+    const __half* vc = v_ptrs.p[u];
+    float m_w = -1e30f;
+    float l_w = 0.0f;
+    for (int pos = start + wid; pos < seq_len; pos += 4) {
+        size_t off = ((size_t)pos * (size_t)n_head_kv + (size_t)kh) * (size_t)dh + (size_t)(lane * DL);
+        const __half2* kp2 = reinterpret_cast<const __half2*>(kc + off);
+        float dot = 0.0f;
+#pragma unroll
+        for (int i = 0; i < DL; i += 2) {
+            float2 kf = __half22float2(kp2[i >> 1]);
+            dot = fmaf(qv[i], kf.x, fmaf(qv[i + 1], kf.y, dot));
+        }
+        dot = ubt_warp_sum(dot);
+        if (softcap > 0.0f) dot = softcap * tanhf(dot / softcap) * LOG2E;
+        float eo = 1.0f;
+        float ec = 1.0f;
+        if (dot > m_w) {
+            eo = (m_w > -1e29f) ? exp2f(m_w - dot) : 0.0f;
+            l_w = fmaf(l_w, eo, 1.0f);
+            m_w = dot;
+        } else {
+            ec = exp2f(dot - m_w);
+            l_w += ec;
+        }
+        const __half2* vp2 = reinterpret_cast<const __half2*>(vc + off);
+#pragma unroll
+        for (int i = 0; i < DL; i += 2) {
+            float2 vf = __half22float2(vp2[i >> 1]);
+            ov[i] = fmaf(ov[i], eo, ec * vf.x);
+            ov[i + 1] = fmaf(ov[i + 1], eo, ec * vf.y);
+        }
+    }
+    __shared__ float sm_m[4];
+    __shared__ float sm_l[4];
+    __shared__ float sm_o[4][DL * 32];
+    if (lane == 0) {
+        sm_m[wid] = m_w;
+        sm_l[wid] = l_w;
+    }
+#pragma unroll
+    for (int i = 0; i < DL; ++i) sm_o[wid][lane * DL + i] = ov[i];
+    __syncthreads();
+    if (wid == 0) {
+        float mg = fmaxf(fmaxf(sm_m[0], sm_m[1]), fmaxf(sm_m[2], sm_m[3]));
+        float w0 = exp2f(sm_m[0] - mg);
+        float w1 = exp2f(sm_m[1] - mg);
+        float w2 = exp2f(sm_m[2] - mg);
+        float w3 = exp2f(sm_m[3] - mg);
+        float denom = sm_l[0] * w0 + sm_l[1] * w1 + sm_l[2] * w2 + sm_l[3] * w3;
+        float inv = (denom > 0.0f) ? (1.0f / denom) : 0.0f;
+        float* oh = out + ((size_t)u * (size_t)n_head + (size_t)h) * (size_t)dh;
+#pragma unroll
+        for (int i = 0; i < DL; ++i) {
+            int d = lane * DL + i;
+            if (d < dh) {
+                oh[d] = (sm_o[0][d] * w0 + sm_o[1][d] * w1 + sm_o[2][d] * w2 + sm_o[3][d] * w3) * inv;
+            }
+        }
+    }
+}
+
+extern "C" {
+
+int rad_llm_kv_store_f16_multi(
+    hipStream_t s, const float* k_in, const float* v_in,
+    uint16_t* const* k_ptrs, uint16_t* const* v_ptrs, const int* d_kv_pos,
+    int b, int n_head_kv, int dh, int max_ctx
+) {
+    if (b <= 0 || b > 16) return -1;
+    F16MultiPtrs16 kp{}, vp{};
+    for (int i = 0; i < b; ++i) {
+        kp.p[i] = reinterpret_cast<__half*>(k_ptrs[i]);
+        vp.p[i] = reinterpret_cast<__half*>(v_ptrs[i]);
+    }
+    rad_llm_kv_store_f16_multi_k<<<dim3(n_head_kv, b), 32, 0, s>>>(
+        k_in, v_in, kp, vp, d_kv_pos, b, n_head_kv, dh, max_ctx
+    );
+    return 0;
+}
+
+int rad_llm_gqa_decode_f16_multi(
+    hipStream_t s, const float* q,
+    const uint16_t* const* k_ptrs, const uint16_t* const* v_ptrs,
+    float* out, const int* d_kv_pos, int b,
+    int n_head, int n_head_kv, int dh, int max_ctx, int swa_window, float softcap
+) {
+    if (b <= 0 || b > 16 || (dh != 64 && dh != 128 && dh != 256)) return -1;
+    F16MultiConstPtrs16 kp{}, vp{};
+    for (int i = 0; i < b; ++i) {
+        kp.p[i] = reinterpret_cast<const __half*>(k_ptrs[i]);
+        vp.p[i] = reinterpret_cast<const __half*>(v_ptrs[i]);
+    }
+    dim3 g(n_head, b);
+    if (dh == 64) {
+        rad_llm_gqa_decode_f16_multi_k<2><<<g, 128, 0, s>>>(q, kp, vp, out, d_kv_pos, b, n_head, n_head_kv, dh, max_ctx, swa_window, softcap);
+    } else if (dh == 128) {
+        rad_llm_gqa_decode_f16_multi_k<4><<<g, 128, 0, s>>>(q, kp, vp, out, d_kv_pos, b, n_head, n_head_kv, dh, max_ctx, swa_window, softcap);
+    } else {
+        rad_llm_gqa_decode_f16_multi_k<8><<<g, 128, 0, s>>>(q, kp, vp, out, d_kv_pos, b, n_head, n_head_kv, dh, max_ctx, swa_window, softcap);
+    }
+    return 0;
+}
+
+}

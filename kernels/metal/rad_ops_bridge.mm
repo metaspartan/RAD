@@ -720,6 +720,14 @@ int rad_gemm_q4_0_sudot4(hipStream_t s, const uint8_t* w, const void* xq, float*
     }
     if (b == 1 && (k >> 5) <= 72) {
         rad_mtl_dispatch(s, "mtl_gemv_q4_0_b1", cdiv(n, 32), 1, 1, 128, 1, 1, bufs, 3, &p, sizeof(p));
+    } else if (b == 1 && !rad_mtl_has_nax() && n <= 512 && (k >> 5) >= 128) {
+        int n_splits = (n <= 320) ? 4 : 2;
+        void* part = grow_buf(g_tmp_sw, g_tmp_sw_cap, (size_t)n_splits * (size_t)n * 4u);
+        struct { int n; int k; int n_splits; int pad; } sp{n, k, n_splits, 0};
+        const void* b1[3] = {w, xq, part};
+        rad_mtl_dispatch(s, "mtl_gemv_q4_0_b1_splitk", cdiv(n, 32), (uint32_t)n_splits, 1, 128, 1, 1, b1, 3, &sp, sizeof(sp));
+        const void* b2[2] = {part, y};
+        rad_mtl_dispatch(s, "mtl_gemv_q4_0_b1_splitk_reduce", cdiv(n, 128), 1, 1, 128, 1, 1, b2, 2, &sp, sizeof(sp));
     } else if (b == 1) {
         rad_mtl_dispatch(s, "mtl_gemv_q4_0_b1_anyk", cdiv(n, 32), 1, 1, 128, 1, 1, bufs, 3, &p, sizeof(p));
     } else if (b >= 32 && rad_mtl_has_nax() && (k & 31) == 0 && find_xf16_slot(xq) != nullptr) {

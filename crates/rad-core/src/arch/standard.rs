@@ -1112,8 +1112,9 @@ impl StandardLlm {
             let mut wds: Vec<*const u8> = Vec::new();
             let mut fmts: Vec<i32> = Vec::new();
             let mut nffs: Vec<i32> = Vec::new();
+            let ane_moe = std::env::var("RAD_ANE_MOE").map(|v| v == "1").unwrap_or(false);
             for l in &self.layers {
-                if let StdFfn::Dense(mlp) = &l.ffn {
+                if let Some(mlp) = match &l.ffn { StdFfn::Dense(m) => Some(m), StdFfn::MoeStacked(m) if ane_moe => m.shared.as_ref(), _ => None } {
                     if mlp.w_gate.bias.is_none()
                         && mlp.w_up.bias.is_none()
                         && mlp.w_down.bias.is_none()
@@ -1846,35 +1847,14 @@ impl StandardLlm {
                 StdFfn::MoeStacked(moe) => {
                     let sc = self.stacked_moe_scratch.as_ref().ok_or_else(|| anyhow::anyhow!("missing stacked moe scratch"))?;
                     let dst_routed = if moe.shared.is_some() { &self.moe_accum } else { &self.proj_out };
-                    q4hc::run_stacked_moe_routed(
-                        s,
-                        moe,
-                        sc,
-                        &self.cfg,
-                        &self.norm_buf,
-                        &self.xq_buf,
-                        &self.router_logits,
-                        dst_routed,
-                        b,
-                        act_i,
-                        ffn_q8_ready,
-                    )?;
+                    let (routed_done, sh_done) = q4hc::try_ane_moe_shared_overlap(s, moe, sc, &self.cfg, &self.norm_buf, &self.xq_buf, &self.router_logits, &self.moe_accum, &self.proj_out, b, act_i, ffn_q8_ready, self.hadamard.is_some())?;
+                    if !routed_done {
+                        q4hc::run_stacked_moe_routed(s, moe, sc, &self.cfg, &self.norm_buf, &self.xq_buf, &self.router_logits, dst_routed, b, act_i, ffn_q8_ready)?;
+                    }
                     if let Some(ref sh) = moe.shared {
-                        Self::run_dense_mlp_on(
-                            s,
-                            sh,
-                            self.hadamard.as_ref(),
-                            self.xq_buf.ptr,
-                            self.norm_buf.ptr as *const f32,
-                            self.rot_buf.ptr as *mut f32,
-                            self.gate_buf.ptr as *mut f32,
-                            self.up_buf.ptr as *mut f32,
-                            self.act_buf.ptr as *mut f32,
-                            self.xq_buf.ptr,
-                            self.proj_out.ptr as *mut f32,
-                            b,
-                            act_i,
-                        )?;
+                        if !sh_done {
+                            Self::run_dense_mlp_on(s, sh, self.hadamard.as_ref(), self.xq_buf.ptr, self.norm_buf.ptr as *const f32, self.rot_buf.ptr as *mut f32, self.gate_buf.ptr as *mut f32, self.up_buf.ptr as *mut f32, self.act_buf.ptr as *mut f32, self.xq_buf.ptr, self.proj_out.ptr as *mut f32, b, act_i)?;
+                        }
                         if let (Some(ref sg), Some(ref hc)) = (&moe.shared_gate, &self.hc) {
                             if allreduce.is_none() && self.layers[li].post_ffn_norm.is_none() {
                                 let can_fuse_next = self.looped.is_none() && li + 1 < self.layers.len() && capture_layers.is_none() && self.ple.as_ref().map_or(true, |p| p.layer_slot_idx(global_li + 1).is_none());

@@ -1547,7 +1547,7 @@ int rad_llm_moe_gu_act_grouped_q4_0(void* s_v, const uint8_t* w_gate_exps, const
     if (total_pairs >= n_exp * 2 && (n_ff & 63) == 0 && (k_dim & 31) == 0) {
         return rad_cuda_moe_gu_act_wmma_q4_0(s_v, w_gate_exps, w_up_exps, xq, d_act_exps, d_exp_offsets, d_exp_pairs, d_n_act, act_q8, n_ff, k_dim, topk, gy, act_kind);
     }
-    if (total_pairs <= 40) {
+    if (total_pairs <= 64) {
         rad_llm_moe_gu_act_grouped_smallb_q4_0_k<<<dim3((n_ff + 31) / 32, gy), dim3(256), 0, (cudaStream_t)s_v>>>(
             w_gate_exps, w_up_exps, reinterpret_cast<const q8_1_blk_qm*>(xq),
             d_act_exps, d_exp_offsets, d_exp_pairs, d_n_act,

@@ -640,7 +640,16 @@ int rad_llm_hc_up_collapse_q4(hipStream_t s, const uint8_t* w_up, const void* xq
 }
 
 int rad_llm_pair_q4_b14(hipStream_t s, const uint8_t* wa, const uint8_t* wb, const void* xq, float* ya, float* yb, int n_a, int n_b, int k, int b) {
-    if (!rad_mtl_has_nax() || b < 1 || b > 16 || !rad_mtl_is_tp_q4(wa) || !rad_mtl_is_tp_q4(wb) || (k & 31) != 0) return 1;
+    if (b < 1 || b > 16 || (k & 31) != 0) return 1;
+    if (!rad_mtl_has_nax()) {
+        if (b != 1) return 1;
+        NaxPairQ4Host p{n_a, n_b, k, 1};
+        uint32_t gx = qm_cdiv(n_a, 32) + qm_cdiv(n_b, 32);
+        const void* bufs[5] = {wa, wb, xq, ya, yb};
+        rad_mtl_dispatch(s, "mtl_sg_pair_q4_b1", gx, 1, 1, 128, 1, 1, bufs, 5, &p, sizeof(p));
+        return 0;
+    }
+    if (!rad_mtl_is_tp_q4(wa) || !rad_mtl_is_tp_q4(wb)) return 1;
     NaxPairQ4Host p{n_a, n_b, k, b};
     if (b == 1) {
         uint32_t gx = qm_cdiv(n_a, 64) + qm_cdiv(n_b, 64);
@@ -767,7 +776,9 @@ int rad_mtl_try_gdn_chunk32(
         const char* ev = getenv("RAD_GDN_CHUNK");
         enabled = (ev && ev[0] == '0') ? 0 : 1;
     }
-    if (!enabled || !rad_mtl_has_nax() || head_dim != 128 || b < 256) return 0;
+    if (!enabled || head_dim != 128) return 0;
+    bool use_nax = (rad_mtl_has_nax() != 0);
+    if (use_nax ? (b < 256) : (b < 128)) return 0;
     int n_chunks = (b + 31) >> 5;
     size_t nhc = (size_t)n_v_heads * (size_t)n_chunks;
     size_t sz_mat = ((nhc * 4096u * 2u) + 255u) & ~255u;
@@ -792,10 +803,10 @@ int rad_mtl_try_gdn_chunk32(
     void* dec_buf = base + sz_mat * 4u + sz_m;
     NaxGdnChunkHost p{n_k_heads, n_v_heads, b, n_chunks, eps < 0.0f ? -eps : eps};
     const void* b1[11] = {qkv_conv, alpha, beta, ssm_a, ssm_dt, w_buf, u_buf, q_buf, k_buf, m_buf, dec_buf};
-    rad_mtl_dispatch(s, "mtl_nax_gdn_chunk32_prep", (uint32_t)n_chunks, (uint32_t)n_v_heads, 1, 128, 1, 1, b1, 11, &p, sizeof(p));
+    rad_mtl_dispatch(s, use_nax ? "mtl_nax_gdn_chunk32_prep" : "mtl_sg_gdn_chunk32_prep", (uint32_t)n_chunks, (uint32_t)n_v_heads, 1, 128, 1, 1, b1, 11, &p, sizeof(p));
     NaxGdnChunkHost ps{n_k_heads, qm_mtl_gdn_state_f16() ? -n_v_heads : n_v_heads, b, n_chunks, eps < 0.0f ? -eps : eps};
     const void* b2[8] = {w_buf, u_buf, q_buf, k_buf, m_buf, dec_buf, ssm_state, out};
-    rad_mtl_dispatch(s, "mtl_nax_gdn_chunk32_state", 8, (uint32_t)n_v_heads, 1, 128, 1, 1, b2, 8, &ps, sizeof(ps));
+    rad_mtl_dispatch(s, use_nax ? "mtl_nax_gdn_chunk32_state" : "mtl_sg_gdn_chunk32_state", 8, (uint32_t)n_v_heads, 1, 128, 1, 1, b2, 8, &ps, sizeof(ps));
     return 1;
 }
 

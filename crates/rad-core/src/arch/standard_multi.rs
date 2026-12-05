@@ -297,11 +297,12 @@ impl StandardLlm {
         };
 
         let no_graph = std::env::var("RAD_NO_GRAPH").map(|v| v == "1").unwrap_or(false);
+        let dh_multi_ok = matches!(self.cfg.head_dim, 64 | 128 | 256);
         let can_graph = !cfg!(target_os = "macos")
             && !no_graph
             && b >= 2
             && b <= 16
-            && self.kv_tq_bits > 0
+            && (self.kv_tq_bits > 0 || dh_multi_ok)
             && !self.layers.iter().any(|l| matches!(l.attn, StdAttn::ShortConv(_)) || matches!(l.ffn, StdFfn::Moe(_)));
 
         let mut ran_graph = false;
@@ -748,6 +749,71 @@ impl StandardLlm {
                                     self.kv_tq_bits,
                                 );
                             }
+                        } else if self.kv_tq_bits == 0 && b <= 16 && matches!(self.cfg.head_dim, 64 | 128 | 256) {
+                            let (kc0, vc0) = self.slot_kv_ptrs(seqs[0], kv_idx);
+                            let mut k_ptrs: Vec<*mut u16> = Vec::with_capacity(b);
+                            let mut v_ptrs: Vec<*mut u16> = Vec::with_capacity(b);
+                            let mut kc_ptrs: Vec<*const u16> = Vec::with_capacity(b);
+                            let mut vc_ptrs: Vec<*const u16> = Vec::with_capacity(b);
+                            for &sq in seqs {
+                                let (kc, vc) = self.slot_kv_ptrs(sq, kv_idx);
+                                k_ptrs.push(kc);
+                                v_ptrs.push(vc);
+                                kc_ptrs.push(kc as *const u16);
+                                vc_ptrs.push(vc as *const u16);
+                            }
+                            unsafe {
+                                ops_ext::rad_llm_qk_norm_rope_kv(
+                                    s,
+                                    self.q_buf.ptr as *mut f32,
+                                    self.k_buf.ptr as *mut f32,
+                                    self.v_buf.ptr as *const f32,
+                                    qn_ptr,
+                                    kn_ptr,
+                                    kc0,
+                                    vc0,
+                                    self.d_pos.ptr as *const i32,
+                                    self.d_kv_pos.ptr as *const i32,
+                                    b as i32,
+                                    self.cfg.n_head as i32,
+                                    self.cfg.n_head_kv as i32,
+                                    self.cfg.head_dim as i32,
+                                    layer_rope_dim,
+                                    self.max_ctx as i32,
+                                    layer_theta,
+                                    self.cfg.rms_eps,
+                                    layer_neox,
+                                    self.cfg.norm_weight_offset,
+                                    0,
+                                );
+                                ops_ext::rad_llm_kv_store_f16_multi(
+                                    s,
+                                    self.k_buf.ptr as *const f32,
+                                    self.v_buf.ptr as *const f32,
+                                    k_ptrs.as_ptr(),
+                                    v_ptrs.as_ptr(),
+                                    self.d_kv_pos.ptr as *const i32,
+                                    b as i32,
+                                    self.cfg.n_head_kv as i32,
+                                    self.cfg.head_dim as i32,
+                                    self.max_ctx as i32,
+                                );
+                                ops_ext::rad_llm_gqa_decode_f16_multi(
+                                    s,
+                                    self.q_buf.ptr as *const f32,
+                                    kc_ptrs.as_ptr(),
+                                    vc_ptrs.as_ptr(),
+                                    self.attn_out.ptr as *mut f32,
+                                    self.d_kv_pos.ptr as *const i32,
+                                    b as i32,
+                                    self.cfg.n_head as i32,
+                                    self.cfg.n_head_kv as i32,
+                                    self.cfg.head_dim as i32,
+                                    self.max_ctx as i32,
+                                    layer_swa,
+                                    self.cfg.attn_logit_softcap,
+                                );
+                            }
                         } else {
                             for (u, &sq) in seqs.iter().enumerate() {
                                 let (kc, vc) = self.slot_kv_ptrs(sq, kv_idx);
@@ -921,6 +987,71 @@ impl StandardLlm {
                                     layer_swa,
                                     self.cfg.attn_logit_softcap,
                                     self.kv_tq_bits,
+                                );
+                            }
+                        } else if self.kv_tq_bits == 0 && b <= 16 && matches!(self.cfg.head_dim, 64 | 128 | 256) {
+                            let (kc0, vc0) = self.slot_kv_ptrs(seqs[0], kv_idx);
+                            let mut k_ptrs: Vec<*mut u16> = Vec::with_capacity(b);
+                            let mut v_ptrs: Vec<*mut u16> = Vec::with_capacity(b);
+                            let mut kc_ptrs: Vec<*const u16> = Vec::with_capacity(b);
+                            let mut vc_ptrs: Vec<*const u16> = Vec::with_capacity(b);
+                            for &sq in seqs {
+                                let (kc, vc) = self.slot_kv_ptrs(sq, kv_idx);
+                                k_ptrs.push(kc);
+                                v_ptrs.push(vc);
+                                kc_ptrs.push(kc as *const u16);
+                                vc_ptrs.push(vc as *const u16);
+                            }
+                            unsafe {
+                                ops_ext::rad_llm_qk_norm_rope_kv(
+                                    s,
+                                    self.q_buf.ptr as *mut f32,
+                                    self.k_buf.ptr as *mut f32,
+                                    self.v_buf.ptr as *const f32,
+                                    qn_ptr,
+                                    kn_ptr,
+                                    kc0,
+                                    vc0,
+                                    self.d_pos.ptr as *const i32,
+                                    self.d_kv_pos.ptr as *const i32,
+                                    b as i32,
+                                    self.cfg.n_head as i32,
+                                    self.cfg.n_head_kv as i32,
+                                    self.cfg.head_dim as i32,
+                                    layer_rope_dim,
+                                    self.max_ctx as i32,
+                                    layer_theta,
+                                    self.cfg.rms_eps,
+                                    layer_neox,
+                                    self.cfg.norm_weight_offset,
+                                    0,
+                                );
+                                ops_ext::rad_llm_kv_store_f16_multi(
+                                    s,
+                                    self.k_buf.ptr as *const f32,
+                                    self.v_buf.ptr as *const f32,
+                                    k_ptrs.as_ptr(),
+                                    v_ptrs.as_ptr(),
+                                    self.d_kv_pos.ptr as *const i32,
+                                    b as i32,
+                                    self.cfg.n_head_kv as i32,
+                                    self.cfg.head_dim as i32,
+                                    self.max_ctx as i32,
+                                );
+                                ops_ext::rad_llm_gqa_decode_f16_multi(
+                                    s,
+                                    self.q_buf.ptr as *const f32,
+                                    kc_ptrs.as_ptr(),
+                                    vc_ptrs.as_ptr(),
+                                    self.attn_out.ptr as *mut f32,
+                                    self.d_kv_pos.ptr as *const i32,
+                                    b as i32,
+                                    self.cfg.n_head as i32,
+                                    self.cfg.n_head_kv as i32,
+                                    self.cfg.head_dim as i32,
+                                    self.max_ctx as i32,
+                                    layer_swa,
+                                    self.cfg.attn_logit_softcap,
                                 );
                             }
                         } else {
