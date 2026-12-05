@@ -1530,14 +1530,61 @@ extern "C" int rad_rocm_try_gemm_q6_lm_head(hipStream_t s, const uint8_t* W, con
     }
 }
 
+template <int NB>
+__global__ void rad_llm_gemv_f32_pair_batched_k(
+    const float* __restrict__ wa, const float* __restrict__ wb,
+    const float* __restrict__ x, float* __restrict__ ya, float* __restrict__ yb,
+    int n_a, int n_b, int k)
+{
+    int wid = threadIdx.x >> 5;
+    int lane = threadIdx.x & 31;
+    int g_row = blockIdx.x * 4 + wid;
+    if (g_row >= n_a + n_b) return;
+    bool is_b = (g_row >= n_a);
+    int row = is_b ? (g_row - n_a) : g_row;
+    const float4* wr = reinterpret_cast<const float4*>((is_b ? wb : wa) + (size_t)row * k);
+    int k4 = k >> 2;
+    float acc[NB];
+#pragma unroll
+    for (int t = 0; t < NB; ++t) acc[t] = 0.0f;
+    for (int i = lane; i < k4; i += 32) {
+        float4 wv = wr[i];
+#pragma unroll
+        for (int t = 0; t < NB; ++t) {
+            float4 xv = reinterpret_cast<const float4*>(x + (size_t)t * k)[i];
+            acc[t] = fmaf(wv.x, xv.x, fmaf(wv.y, xv.y, fmaf(wv.z, xv.z, fmaf(wv.w, xv.w, acc[t]))));
+        }
+    }
+#pragma unroll
+    for (int t = 0; t < NB; ++t) {
+        float v = warp_sum32(acc[t]);
+        if (lane == 0) {
+            if (is_b) yb[(size_t)t * n_b + row] = v;
+            else ya[(size_t)t * n_a + row] = v;
+        }
+    }
+}
+
 extern "C" int rad_llm_gemv_f16_pair_b1(hipStream_t s, const float* wa, const float* wb, const float* x, float* ya, float* yb, int n_a, int n_b, int k) {
     if ((k & 3) != 0) return 1;
-    rad_llm_gemv_f32_pair_k<<<dim3((n_a + n_b + 7) / 8, 1), dim3(256), 0, s>>>(wa, wb, x, ya, yb, n_a, n_b, k, 1);
+    rad_llm_gemv_f32_pair_batched_k<1><<<dim3((n_a + n_b + 3) / 4, 1), dim3(128), 0, s>>>(wa, wb, x, ya, yb, n_a, n_b, k);
     return 0;
 }
 
 extern "C" int rad_llm_gemv_f16_pair_b4(hipStream_t s, const float* wa, const float* wb, const float* x, float* ya, float* yb, int n_a, int n_b, int k, int b) {
     if ((k & 3) != 0 || b < 1 || b > 16) return 1;
+    dim3 g((n_a + n_b + 3) / 4, 1), bk(128);
+    switch (b) {
+        case 1: rad_llm_gemv_f32_pair_batched_k<1><<<g, bk, 0, s>>>(wa, wb, x, ya, yb, n_a, n_b, k); return 0;
+        case 2: rad_llm_gemv_f32_pair_batched_k<2><<<g, bk, 0, s>>>(wa, wb, x, ya, yb, n_a, n_b, k); return 0;
+        case 3: rad_llm_gemv_f32_pair_batched_k<3><<<g, bk, 0, s>>>(wa, wb, x, ya, yb, n_a, n_b, k); return 0;
+        case 4: rad_llm_gemv_f32_pair_batched_k<4><<<g, bk, 0, s>>>(wa, wb, x, ya, yb, n_a, n_b, k); return 0;
+        case 5: rad_llm_gemv_f32_pair_batched_k<5><<<g, bk, 0, s>>>(wa, wb, x, ya, yb, n_a, n_b, k); return 0;
+        case 6: rad_llm_gemv_f32_pair_batched_k<6><<<g, bk, 0, s>>>(wa, wb, x, ya, yb, n_a, n_b, k); return 0;
+        case 7: rad_llm_gemv_f32_pair_batched_k<7><<<g, bk, 0, s>>>(wa, wb, x, ya, yb, n_a, n_b, k); return 0;
+        case 8: rad_llm_gemv_f32_pair_batched_k<8><<<g, bk, 0, s>>>(wa, wb, x, ya, yb, n_a, n_b, k); return 0;
+        default: break;
+    }
     rad_llm_gemv_f32_pair_k<<<dim3((n_a + n_b + 7) / 8, b), dim3(256), 0, s>>>(wa, wb, x, ya, yb, n_a, n_b, k, b);
     return 0;
 }

@@ -106,6 +106,9 @@ pub struct ZImageDiT {
     buf_xq: DevBuf,
     buf_cap_cache: DevBuf,
     cap_cache_key: Option<(usize, usize)>,
+    step_graph: Option<((usize, usize, usize, usize, usize, usize, usize, usize), rad_hip::CapturedGraph)>,
+    step_graph_warmed: Option<(usize, usize, usize, usize, usize, usize, usize, usize)>,
+    step_graph_failed: bool,
 }
 
 impl ZImageDiT {
@@ -191,6 +194,9 @@ impl ZImageDiT {
             buf_xq: dev_alloc(init_cap * (max_q8_dim / 32) * 40)?,
             buf_cap_cache: dev_alloc(544 * dim * 4)?,
             cap_cache_key: None,
+            step_graph: None,
+            step_graph_warmed: None,
+            step_graph_failed: false,
             cfg,
         })
     }
@@ -201,12 +207,16 @@ impl ZImageDiT {
 
     pub fn reset_txt_cache(&mut self) {
         self.cap_cache_key = None;
+        self.step_graph = None;
+        self.step_graph_warmed = None;
     }
 
     fn ensure_scratch(&mut self, seq_len: usize) -> Result<()> {
         if seq_len <= self.scratch_cap {
             return Ok(());
         }
+        self.step_graph = None;
+        self.step_graph_warmed = None;
         let dim = self.cfg.inner_dim();
         let mlp_dim = self.cfg.mlp_inner_dim();
         let max_q8_dim = dim.max(mlp_dim).max(self.cfg.joint_attention_dim);
@@ -345,6 +355,98 @@ impl ZImageDiT {
         Ok(())
     }
 
+    fn enqueue_step_cached(
+        &self,
+        s: HipStream,
+        d_img_in: &DevBuf,
+        img_ori_len: usize,
+        img_pad_len: usize,
+        cap_pad_len: usize,
+        d_img_cos: &DevBuf,
+        d_img_sin: &DevBuf,
+        d_uni_cos: &DevBuf,
+        d_uni_sin: &DevBuf,
+        d_out_ptr: *mut f32,
+    ) -> Result<()> {
+        let total_len = img_pad_len + cap_pad_len;
+        let dim = self.cfg.inner_dim();
+        let mlp_dim = self.cfg.mlp_inner_dim();
+        let n_head = self.cfg.num_attention_heads;
+        let dh = self.cfg.attention_head_dim;
+        let eps = self.cfg.eps;
+
+        self.t_lin1.matmul(s, self.buf_tsin.ptr as *const f32, self.buf_xq.ptr, self.buf_th.ptr as *mut f32, 1)?;
+        unsafe {
+            ops_ext::rad_flux_silu(s, self.buf_th.ptr as *const f32, self.buf_th.ptr as *mut f32, self.t_lin1.n_out as i32);
+        }
+        self.t_lin2.matmul(s, self.buf_th.ptr as *const f32, self.buf_xq.ptr, self.buf_temb.ptr as *mut f32, 1)?;
+
+        let x_ptr = self.buf_states.ptr as *mut f32;
+        let cap_ptr = unsafe { x_ptr.add(img_pad_len * dim) };
+
+        self.x_emb.matmul(s, d_img_in.ptr as *const f32, self.buf_xq.ptr, x_ptr, img_ori_len)?;
+        for p in img_ori_len..img_pad_len {
+            unsafe {
+                rad_hip::hipMemcpyAsync(
+                    x_ptr.add(p * dim) as *mut core::ffi::c_void,
+                    self.x_pad_token.ptr,
+                    dim * 4,
+                    rad_hip::HIP_MEMCPY_DEVICE_TO_DEVICE,
+                    s,
+                );
+            }
+        }
+        for blk in &self.noise_refiner {
+            Self::run_block(
+                s, blk, x_ptr, img_pad_len, dim, mlp_dim, n_head, dh, eps,
+                d_img_cos.ptr as *const f32, d_img_sin.ptr as *const f32,
+                self.buf_temb.ptr as *const f32, self.buf_mod.ptr as *mut f32, self.buf_eff_w.ptr as *mut f32,
+                self.buf_norm.ptr as *mut f32, self.buf_q.ptr as *mut f32, self.buf_k.ptr as *mut f32,
+                self.buf_v.ptr as *mut f32, self.buf_attn.ptr as *mut f32,
+                self.buf_ff_in.ptr as *mut f32, self.buf_ff_act.ptr as *mut f32,
+                self.buf_xq.ptr,
+            )?;
+        }
+        unsafe {
+            rad_hip::hipMemcpyAsync(
+                cap_ptr as *mut core::ffi::c_void,
+                self.buf_cap_cache.ptr,
+                cap_pad_len * dim * 4,
+                rad_hip::HIP_MEMCPY_DEVICE_TO_DEVICE,
+                s,
+            );
+        }
+        for blk in &self.layers {
+            Self::run_block(
+                s, blk, x_ptr, total_len, dim, mlp_dim, n_head, dh, eps,
+                d_uni_cos.ptr as *const f32, d_uni_sin.ptr as *const f32,
+                self.buf_temb.ptr as *const f32, self.buf_mod.ptr as *mut f32, self.buf_eff_w.ptr as *mut f32,
+                self.buf_norm.ptr as *mut f32, self.buf_q.ptr as *mut f32, self.buf_k.ptr as *mut f32,
+                self.buf_v.ptr as *mut f32, self.buf_attn.ptr as *mut f32,
+                self.buf_ff_in.ptr as *mut f32, self.buf_ff_act.ptr as *mut f32,
+                self.buf_xq.ptr,
+            )?;
+        }
+        unsafe {
+            ops_ext::rad_flux_silu(s, self.buf_temb.ptr as *const f32, self.buf_temb_silu.ptr as *mut f32, self.cfg.adaln_dim as i32);
+        }
+        self.final_mod.matmul(s, self.buf_temb_silu.ptr as *const f32, self.buf_xq.ptr, self.buf_final_scale.ptr as *mut f32, 1)?;
+        unsafe {
+            ops_ext::rad_flux_adaln_mod(
+                s,
+                x_ptr,
+                self.buf_final_scale.ptr as *const f32,
+                self.buf_norm.ptr as *mut f32,
+                dim as i32,
+                img_ori_len as i32,
+                1e-6,
+                2,
+            );
+        }
+        self.final_lin.matmul(s, self.buf_norm.ptr as *const f32, self.buf_xq.ptr, d_out_ptr, img_ori_len)?;
+        Ok(())
+    }
+
     pub fn forward(
         &mut self,
         d_img_in: &DevBuf,
@@ -376,6 +478,50 @@ impl ZImageDiT {
         let sin_emb = sinusoidal_timestep_embed(t_scaled, self.cfg.timestep_channels);
         let raw_sin = unsafe { std::slice::from_raw_parts(sin_emb.as_ptr() as *const u8, sin_emb.len() * 4) };
         dev_copy_from(&mut self.buf_tsin, raw_sin, Some(s))?;
+
+        let cap_key = (d_cap_in.ptr as usize, cap_ori_len);
+        let no_graph = std::env::var("RAD_NO_GRAPH").map(|v| v == "1").unwrap_or(false);
+        if !cfg!(target_os = "macos") && !no_graph && !self.step_graph_failed && self.cap_cache_key == Some(cap_key) {
+            let gkey = (
+                d_img_in.ptr as usize, img_ori_len, cap_pad_len,
+                d_img_cos.ptr as usize, d_img_sin.ptr as usize,
+                d_uni_cos.ptr as usize, d_uni_sin.ptr as usize,
+                d_out.ptr as usize,
+            );
+            if self.step_graph.as_ref().map(|(k, _)| *k != gkey).unwrap_or(false) {
+                self.step_graph = None;
+            }
+            if self.step_graph.is_none() {
+                if self.step_graph_warmed != Some(gkey) {
+                    self.step_graph_warmed = Some(gkey);
+                    self.enqueue_step_cached(s, d_img_in, img_ori_len, img_pad_len, cap_pad_len, d_img_cos, d_img_sin, d_uni_cos, d_uni_sin, d_out.ptr as *mut f32)?;
+                    return Ok(());
+                }
+                unsafe { rad_hip::hipStreamSynchronize(s) };
+                let out_ptr = d_out.ptr as *mut f32;
+                let mut cap_ok = false;
+                let cap = unsafe {
+                    rad_hip::CapturedGraph::capture(|gs| {
+                        if self.enqueue_step_cached(gs, d_img_in, img_ori_len, img_pad_len, cap_pad_len, d_img_cos, d_img_sin, d_uni_cos, d_uni_sin, out_ptr).is_ok() {
+                            cap_ok = true;
+                        }
+                    })
+                };
+                if let (true, Ok(g)) = (cap_ok, cap) {
+                    self.step_graph = Some((gkey, g));
+                } else {
+                    self.step_graph_failed = true;
+                }
+            }
+            if let Some((_, ref g)) = self.step_graph {
+                g.launch_on(s).map_err(rad_hip::HipFail)?;
+                return Ok(());
+            }
+        }
+        if self.cap_cache_key == Some(cap_key) {
+            return self.enqueue_step_cached(s, d_img_in, img_ori_len, img_pad_len, cap_pad_len, d_img_cos, d_img_sin, d_uni_cos, d_uni_sin, d_out.ptr as *mut f32);
+        }
+
         self.t_lin1.matmul(s, self.buf_tsin.ptr as *const f32, self.buf_xq.ptr, self.buf_th.ptr as *mut f32, 1)?;
         unsafe {
             ops_ext::rad_flux_silu(s, self.buf_th.ptr as *const f32, self.buf_th.ptr as *mut f32, self.t_lin1.n_out as i32);
@@ -409,7 +555,6 @@ impl ZImageDiT {
             )?;
         }
 
-        let cap_key = (d_cap_in.ptr as usize, cap_ori_len);
         if self.cap_cache_key == Some(cap_key) {
             unsafe {
                 rad_hip::hipMemcpyAsync(
@@ -499,6 +644,12 @@ impl ZImageDiT {
             );
         }
         self.final_lin.matmul(s, self.buf_norm.ptr as *const f32, self.buf_xq.ptr, d_out.ptr as *mut f32, img_ori_len)?;
+        self.step_graph_warmed = Some((
+            d_img_in.ptr as usize, img_ori_len, cap_pad_len,
+            d_img_cos.ptr as usize, d_img_sin.ptr as usize,
+            d_uni_cos.ptr as usize, d_uni_sin.ptr as usize,
+            d_out.ptr as usize,
+        ));
         Ok(())
     }
 }

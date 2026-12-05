@@ -96,6 +96,9 @@ pub struct Flux3DiT {
     txt_ctx_cache_key: Option<(usize, usize)>,
     buf_txt_blk_cache: DevBuf,
     txt_blk_cache_key: Option<(usize, usize)>,
+    step_graph: Option<((usize, usize, usize, usize, usize, usize, usize, usize, usize, usize, usize, bool), rad_hip::CapturedGraph)>,
+    step_graph_warmed: Option<(usize, usize, usize, usize, usize, usize, usize, usize, usize, usize, usize, bool)>,
+    step_graph_failed: bool,
 }
 
 fn load_block(src: &WeightSource, dif_p: &str, bfl_p: &str, fmt: LinearFormat) -> Result<Flux3Block> {
@@ -495,6 +498,9 @@ impl Flux3DiT {
             txt_ctx_cache_key: None,
             buf_txt_blk_cache: dev_alloc(512 * dim * 4)?,
             txt_blk_cache_key: None,
+            step_graph: None,
+            step_graph_warmed: None,
+            step_graph_failed: false,
             cfg,
         })
     }
@@ -503,6 +509,8 @@ impl Flux3DiT {
         if seq_len <= self.scratch_cap {
             return Ok(());
         }
+        self.step_graph = None;
+        self.step_graph_warmed = None;
         let dim = self.cfg.inner_dim();
         let mlp_dim = self.cfg.mlp_inner_dim();
         let max_q8_dim = dim.max(mlp_dim).max(self.cfg.joint_attention_dim);
@@ -612,6 +620,216 @@ impl Flux3DiT {
         Ok(())
     }
 
+    fn enqueue_flux3_cached(
+        &self,
+        s: HipStream,
+        d_img_in: &DevBuf,
+        img_len: usize,
+        txt_len: usize,
+        d_cond_in: Option<(&DevBuf, usize)>,
+        static_txt_blocks: bool,
+        d_txt_cos: &DevBuf,
+        d_txt_sin: &DevBuf,
+        d_img_cos: &DevBuf,
+        d_img_sin: &DevBuf,
+        d_cond_cos: Option<&DevBuf>,
+        d_cond_sin: Option<&DevBuf>,
+        d_joint_cos: &DevBuf,
+        d_joint_sin: &DevBuf,
+        d_out_ptr: *mut f32,
+    ) -> Result<()> {
+        let cond_len = d_cond_in.map(|(_, l)| l).unwrap_or(0);
+        let total_len = txt_len + img_len + cond_len;
+        let dim = self.cfg.inner_dim();
+        let mlp_dim = self.cfg.mlp_inner_dim();
+        let n_head = self.cfg.num_attention_heads;
+        let dh = self.cfg.attention_head_dim;
+        let eps = self.cfg.eps;
+
+        self.early_mod_img.matmul(s, self.buf_img_temb_act.ptr as *const f32, self.buf_xq.ptr, self.buf_mod_img_e.ptr as *mut f32, 1)?;
+        self.single_mod_img.matmul(s, self.buf_img_temb_act.ptr as *const f32, self.buf_xq.ptr, self.buf_mod_img_s.ptr as *mut f32, 1)?;
+        self.early_mod_txt.matmul(s, self.buf_zero_temb_act.ptr as *const f32, self.buf_xq.ptr, self.buf_mod_txt_e.ptr as *mut f32, 1)?;
+        if let Some(ref sm_t) = self.single_mod_txt {
+            sm_t.matmul(s, self.buf_zero_temb_act.ptr as *const f32, self.buf_xq.ptr, self.buf_mod_txt_s.ptr as *mut f32, 1)?;
+        }
+        if cond_len > 0 {
+            if let Some(ref em) = self.early_mod_cond {
+                em.matmul(s, self.buf_zero_temb_act.ptr as *const f32, self.buf_xq.ptr, self.buf_mod_cond_e.ptr as *mut f32, 1)?;
+            }
+            if let Some(ref sm) = self.single_mod_cond {
+                sm.matmul(s, self.buf_zero_temb_act.ptr as *const f32, self.buf_xq.ptr, self.buf_mod_cond_s.ptr as *mut f32, 1)?;
+            }
+        }
+        self.norm_out_lin.matmul(s, self.buf_img_temb_act.ptr as *const f32, self.buf_xq.ptr, self.buf_norm_out_mod.ptr as *mut f32, 1)?;
+
+        let txt_ptr = self.buf_states.ptr as *mut f32;
+        let img_ptr = unsafe { txt_ptr.add(txt_len * dim) };
+        let cond_ptr = unsafe { img_ptr.add(img_len * dim) };
+        let fused_q8 = !cfg!(target_os = "macos") && (dim & 31) == 0 && dim <= 8192;
+
+        if static_txt_blocks {
+            let rc = unsafe {
+                rad_hip::hipMemcpyAsync(
+                    txt_ptr as *mut core::ffi::c_void,
+                    self.buf_txt_blk_cache.ptr,
+                    txt_len * dim * 4,
+                    rad_hip::HIP_MEMCPY_DEVICE_TO_DEVICE,
+                    s,
+                )
+            };
+            if rc != rad_hip::HIP_SUCCESS {
+                anyhow::bail!("hipMemcpyAsync txt_blk_cache failed rc={rc}");
+            }
+        } else {
+            let rc = unsafe {
+                rad_hip::hipMemcpyAsync(
+                    txt_ptr as *mut core::ffi::c_void,
+                    self.buf_txt_ctx_cache.ptr,
+                    txt_len * dim * 4,
+                    rad_hip::HIP_MEMCPY_DEVICE_TO_DEVICE,
+                    s,
+                )
+            };
+            if rc != rad_hip::HIP_SUCCESS {
+                anyhow::bail!("hipMemcpyAsync txt_ctx_cache failed rc={rc}");
+            }
+            let txt_gate_e = unsafe { (self.buf_mod_txt_e.ptr as *const f32).add(2 * dim) };
+            for blk in &self.txt_blocks {
+                unsafe {
+                    if fused_q8 {
+                        ops_ext::rad_flux_adaln_mod_q8(s, txt_ptr, self.buf_mod_txt_e.ptr as *const f32, self.buf_norm.ptr as *mut f32, self.buf_xq.ptr, dim as i32, txt_len as i32, eps, 0, 1);
+                    } else {
+                        ops_ext::rad_flux_adaln_mod(s, txt_ptr, self.buf_mod_txt_e.ptr as *const f32, self.buf_norm.ptr as *mut f32, dim as i32, txt_len as i32, eps, 0);
+                    }
+                }
+                Self::run_block_body(
+                    s, blk, self.buf_norm.ptr as *const f32,
+                    d_txt_cos.ptr as *const f32, d_txt_sin.ptr as *const f32,
+                    txt_len, dim, mlp_dim, n_head, dh, eps,
+                    self.buf_q.ptr as *mut f32, self.buf_k.ptr as *mut f32, self.buf_v.ptr as *mut f32,
+                    self.buf_attn.ptr as *mut f32, self.buf_q.ptr as *mut f32,
+                    self.buf_ff_in.ptr as *mut f32, self.buf_ff_act.ptr as *mut f32, self.buf_k.ptr as *mut f32,
+                    self.buf_xq.ptr, fused_q8,
+                )?;
+                unsafe {
+                    ops_ext::rad_flux_gated_res_add(s, txt_ptr, self.buf_q.ptr as *const f32, self.buf_k.ptr as *const f32, txt_gate_e, dim as i32, txt_len as i32);
+                }
+            }
+        }
+
+        self.x_emb_img.matmul(s, d_img_in.ptr as *const f32, self.buf_xq.ptr, img_ptr, img_len)?;
+        if let (Some((c_in, c_len)), Some(ref x_cond)) = (d_cond_in, &self.x_emb_cond) {
+            x_cond.matmul(s, c_in.ptr as *const f32, self.buf_xq.ptr, cond_ptr, c_len)?;
+        }
+
+        let q8_row_b = (dim / 32) * 40;
+        let img_gate_e = unsafe { (self.buf_mod_img_e.ptr as *const f32).add(2 * dim) };
+        for blk in &self.img_blocks {
+            unsafe {
+                if fused_q8 {
+                    ops_ext::rad_flux_adaln_mod_q8(s, img_ptr, self.buf_mod_img_e.ptr as *const f32, self.buf_norm.ptr as *mut f32, self.buf_xq.ptr, dim as i32, img_len as i32, eps, 0, 1);
+                } else {
+                    ops_ext::rad_flux_adaln_mod(s, img_ptr, self.buf_mod_img_e.ptr as *const f32, self.buf_norm.ptr as *mut f32, dim as i32, img_len as i32, eps, 0);
+                }
+            }
+            Self::run_block_body(
+                s, blk, self.buf_norm.ptr as *const f32,
+                d_img_cos.ptr as *const f32, d_img_sin.ptr as *const f32,
+                img_len, dim, mlp_dim, n_head, dh, eps,
+                self.buf_q.ptr as *mut f32, self.buf_k.ptr as *mut f32, self.buf_v.ptr as *mut f32,
+                self.buf_attn.ptr as *mut f32, self.buf_q.ptr as *mut f32,
+                self.buf_ff_in.ptr as *mut f32, self.buf_ff_act.ptr as *mut f32, self.buf_k.ptr as *mut f32,
+                self.buf_xq.ptr, fused_q8,
+            )?;
+            unsafe {
+                ops_ext::rad_flux_gated_res_add(s, img_ptr, self.buf_q.ptr as *const f32, self.buf_k.ptr as *const f32, img_gate_e, dim as i32, img_len as i32);
+            }
+        }
+
+        if cond_len > 0 {
+            if let (Some(c_cos), Some(c_sin)) = (d_cond_cos, d_cond_sin) {
+                let cond_gate_e = unsafe { (self.buf_mod_cond_e.ptr as *const f32).add(2 * dim) };
+                for blk in &self.cond_blocks {
+                    unsafe {
+                        if fused_q8 {
+                            ops_ext::rad_flux_adaln_mod_q8(s, cond_ptr, self.buf_mod_cond_e.ptr as *const f32, self.buf_norm.ptr as *mut f32, self.buf_xq.ptr, dim as i32, cond_len as i32, eps, 0, 1);
+                        } else {
+                            ops_ext::rad_flux_adaln_mod(s, cond_ptr, self.buf_mod_cond_e.ptr as *const f32, self.buf_norm.ptr as *mut f32, dim as i32, cond_len as i32, eps, 0);
+                        }
+                    }
+                    Self::run_block_body(
+                        s, blk, self.buf_norm.ptr as *const f32,
+                        c_cos.ptr as *const f32, c_sin.ptr as *const f32,
+                        cond_len, dim, mlp_dim, n_head, dh, eps,
+                        self.buf_q.ptr as *mut f32, self.buf_k.ptr as *mut f32, self.buf_v.ptr as *mut f32,
+                        self.buf_attn.ptr as *mut f32, self.buf_q.ptr as *mut f32,
+                        self.buf_ff_in.ptr as *mut f32, self.buf_ff_act.ptr as *mut f32, self.buf_k.ptr as *mut f32,
+                        self.buf_xq.ptr, fused_q8,
+                    )?;
+                    unsafe {
+                        ops_ext::rad_flux_gated_res_add(s, cond_ptr, self.buf_q.ptr as *const f32, self.buf_k.ptr as *const f32, cond_gate_e, dim as i32, cond_len as i32);
+                    }
+                }
+            }
+        }
+
+        let txt_gate_s = unsafe { (self.buf_mod_txt_s.ptr as *const f32).add(2 * dim) };
+        let img_gate_s = unsafe { (self.buf_mod_img_s.ptr as *const f32).add(2 * dim) };
+        let cond_gate_s = unsafe { (self.buf_mod_cond_s.ptr as *const f32).add(2 * dim) };
+        let norm_txt_ptr = self.buf_norm.ptr as *mut f32;
+        let norm_img_ptr = unsafe { norm_txt_ptr.add(txt_len * dim) };
+        let norm_cond_ptr = unsafe { norm_img_ptr.add(img_len * dim) };
+        let xq_txt_ptr = self.buf_xq.ptr;
+        let xq_img_ptr = unsafe { (self.buf_xq.ptr as *mut u8).add(txt_len * q8_row_b) as *mut core::ffi::c_void };
+        let xq_cond_ptr = unsafe { (self.buf_xq.ptr as *mut u8).add((txt_len + img_len) * q8_row_b) as *mut core::ffi::c_void };
+        let attn_txt_ptr = self.buf_q.ptr as *const f32;
+        let attn_img_ptr = unsafe { attn_txt_ptr.add(txt_len * dim) };
+        let attn_cond_ptr = unsafe { attn_img_ptr.add(img_len * dim) };
+        let ff_txt_ptr = self.buf_k.ptr as *const f32;
+        let ff_img_ptr = unsafe { ff_txt_ptr.add(txt_len * dim) };
+        let ff_cond_ptr = unsafe { ff_img_ptr.add(img_len * dim) };
+
+        for blk in &self.single_blocks {
+            unsafe {
+                if fused_q8 {
+                    ops_ext::rad_flux_adaln_mod_q8(s, txt_ptr, self.buf_mod_txt_s.ptr as *const f32, norm_txt_ptr, xq_txt_ptr, dim as i32, txt_len as i32, eps, 0, 2);
+                    ops_ext::rad_flux_adaln_mod_q8(s, img_ptr, self.buf_mod_img_s.ptr as *const f32, norm_img_ptr, xq_img_ptr, dim as i32, img_len as i32, eps, 0, 2);
+                    if cond_len > 0 {
+                        ops_ext::rad_flux_adaln_mod_q8(s, cond_ptr, self.buf_mod_cond_s.ptr as *const f32, norm_cond_ptr, xq_cond_ptr, dim as i32, cond_len as i32, eps, 0, 2);
+                    }
+                } else {
+                    ops_ext::rad_flux_adaln_mod(s, txt_ptr, self.buf_mod_txt_s.ptr as *const f32, norm_txt_ptr, dim as i32, txt_len as i32, eps, 0);
+                    ops_ext::rad_flux_adaln_mod(s, img_ptr, self.buf_mod_img_s.ptr as *const f32, norm_img_ptr, dim as i32, img_len as i32, eps, 0);
+                    if cond_len > 0 {
+                        ops_ext::rad_flux_adaln_mod(s, cond_ptr, self.buf_mod_cond_s.ptr as *const f32, norm_cond_ptr, dim as i32, cond_len as i32, eps, 0);
+                    }
+                }
+            }
+            Self::run_block_body(
+                s, blk, self.buf_norm.ptr as *const f32,
+                d_joint_cos.ptr as *const f32, d_joint_sin.ptr as *const f32,
+                total_len, dim, mlp_dim, n_head, dh, eps,
+                self.buf_q.ptr as *mut f32, self.buf_k.ptr as *mut f32, self.buf_v.ptr as *mut f32,
+                self.buf_attn.ptr as *mut f32, self.buf_q.ptr as *mut f32,
+                self.buf_ff_in.ptr as *mut f32, self.buf_ff_act.ptr as *mut f32, self.buf_k.ptr as *mut f32,
+                self.buf_xq.ptr, fused_q8,
+            )?;
+            unsafe {
+                ops_ext::rad_flux_gated_res_add(s, txt_ptr, attn_txt_ptr, ff_txt_ptr, txt_gate_s, dim as i32, txt_len as i32);
+                ops_ext::rad_flux_gated_res_add(s, img_ptr, attn_img_ptr, ff_img_ptr, img_gate_s, dim as i32, img_len as i32);
+                if cond_len > 0 {
+                    ops_ext::rad_flux_gated_res_add(s, cond_ptr, attn_cond_ptr, ff_cond_ptr, cond_gate_s, dim as i32, cond_len as i32);
+                }
+            }
+        }
+
+        unsafe {
+            ops_ext::rad_flux_adaln_mod(s, img_ptr, self.buf_norm_out_mod.ptr as *const f32, self.buf_norm.ptr as *mut f32, dim as i32, img_len as i32, eps, 1);
+        }
+        self.proj_out.matmul(s, self.buf_norm.ptr as *const f32, self.buf_xq.ptr, d_out_ptr, img_len)?;
+        Ok(())
+    }
+
     pub fn forward(
         &mut self,
         d_img_in: &DevBuf,
@@ -693,6 +911,68 @@ impl Flux3DiT {
             ops_ext::rad_flux_silu(s, zero_src, self.buf_zero_temb_act.ptr as *mut f32, dim as i32);
         }
 
+        let txt_key = (d_txt_in.ptr as usize, txt_len);
+        let static_txt_blocks = target_timestep.is_none();
+        let cache_ready = if static_txt_blocks {
+            self.txt_blk_cache_key == Some(txt_key)
+        } else {
+            self.txt_ctx_cache_key == Some(txt_key)
+        };
+        let gkey = (
+            d_img_in.ptr as usize, img_len, txt_len,
+            d_cond_in.map(|(b, _)| b.ptr as usize).unwrap_or(0), cond_len,
+            d_txt_cos.ptr as usize, d_txt_sin.ptr as usize,
+            d_img_cos.ptr as usize, d_img_sin.ptr as usize,
+            d_joint_cos.ptr as usize, d_out.ptr as usize,
+            static_txt_blocks,
+        );
+        let no_graph = std::env::var("RAD_NO_GRAPH").map(|v| v == "1").unwrap_or(false);
+        if !cfg!(target_os = "macos") && !no_graph && !self.step_graph_failed && cache_ready {
+            if self.step_graph.as_ref().map(|(k, _)| *k != gkey).unwrap_or(false) {
+                self.step_graph = None;
+            }
+            if self.step_graph.is_none() {
+                if self.step_graph_warmed != Some(gkey) {
+                    self.step_graph_warmed = Some(gkey);
+                    return self.enqueue_flux3_cached(
+                        s, d_img_in, img_len, txt_len, d_cond_in, static_txt_blocks,
+                        d_txt_cos, d_txt_sin, d_img_cos, d_img_sin, d_cond_cos, d_cond_sin,
+                        d_joint_cos, d_joint_sin, d_out.ptr as *mut f32,
+                    );
+                }
+                unsafe { rad_hip::hipStreamSynchronize(s) };
+                let out_ptr = d_out.ptr as *mut f32;
+                let mut cap_ok = false;
+                let cap = unsafe {
+                    rad_hip::CapturedGraph::capture(|gs| {
+                        if self.enqueue_flux3_cached(
+                            gs, d_img_in, img_len, txt_len, d_cond_in, static_txt_blocks,
+                            d_txt_cos, d_txt_sin, d_img_cos, d_img_sin, d_cond_cos, d_cond_sin,
+                            d_joint_cos, d_joint_sin, out_ptr,
+                        ).is_ok() {
+                            cap_ok = true;
+                        }
+                    })
+                };
+                if let (true, Ok(g)) = (cap_ok, cap) {
+                    self.step_graph = Some((gkey, g));
+                } else {
+                    self.step_graph_failed = true;
+                }
+            }
+            if let Some((_, ref g)) = self.step_graph {
+                g.launch_on(s).map_err(rad_hip::HipFail)?;
+                return Ok(());
+            }
+        }
+        if cache_ready {
+            return self.enqueue_flux3_cached(
+                s, d_img_in, img_len, txt_len, d_cond_in, static_txt_blocks,
+                d_txt_cos, d_txt_sin, d_img_cos, d_img_sin, d_cond_cos, d_cond_sin,
+                d_joint_cos, d_joint_sin, d_out.ptr as *mut f32,
+            );
+        }
+
         self.early_mod_img.matmul(s, self.buf_img_temb_act.ptr as *const f32, self.buf_xq.ptr, self.buf_mod_img_e.ptr as *mut f32, 1)?;
         self.single_mod_img.matmul(s, self.buf_img_temb_act.ptr as *const f32, self.buf_xq.ptr, self.buf_mod_img_s.ptr as *mut f32, 1)?;
         self.early_mod_txt.matmul(s, self.buf_zero_temb_act.ptr as *const f32, self.buf_xq.ptr, self.buf_mod_txt_e.ptr as *mut f32, 1)?;
@@ -712,9 +992,6 @@ impl Flux3DiT {
         let txt_ptr = self.buf_states.ptr as *mut f32;
         let img_ptr = unsafe { txt_ptr.add(txt_len * dim) };
         let cond_ptr = unsafe { img_ptr.add(img_len * dim) };
-
-        let txt_key = (d_txt_in.ptr as usize, txt_len);
-        let static_txt_blocks = target_timestep.is_none();
         if static_txt_blocks && self.txt_blk_cache_key == Some(txt_key) {
             let rc = unsafe {
                 rad_hip::hipMemcpyAsync(
@@ -871,10 +1148,10 @@ impl Flux3DiT {
         for blk in &self.single_blocks {
             unsafe {
                 if fused_q8 {
-                    ops_ext::rad_flux_adaln_mod_q8(s, txt_ptr, self.buf_mod_txt_s.ptr as *const f32, norm_txt_ptr, xq_txt_ptr, dim as i32, txt_len as i32, eps, 0, 1);
-                    ops_ext::rad_flux_adaln_mod_q8(s, img_ptr, self.buf_mod_img_s.ptr as *const f32, norm_img_ptr, xq_img_ptr, dim as i32, img_len as i32, eps, 0, 1);
+                    ops_ext::rad_flux_adaln_mod_q8(s, txt_ptr, self.buf_mod_txt_s.ptr as *const f32, norm_txt_ptr, xq_txt_ptr, dim as i32, txt_len as i32, eps, 0, 2);
+                    ops_ext::rad_flux_adaln_mod_q8(s, img_ptr, self.buf_mod_img_s.ptr as *const f32, norm_img_ptr, xq_img_ptr, dim as i32, img_len as i32, eps, 0, 2);
                     if cond_len > 0 {
-                        ops_ext::rad_flux_adaln_mod_q8(s, cond_ptr, self.buf_mod_cond_s.ptr as *const f32, norm_cond_ptr, xq_cond_ptr, dim as i32, cond_len as i32, eps, 0, 1);
+                        ops_ext::rad_flux_adaln_mod_q8(s, cond_ptr, self.buf_mod_cond_s.ptr as *const f32, norm_cond_ptr, xq_cond_ptr, dim as i32, cond_len as i32, eps, 0, 2);
                     }
                 } else {
                     ops_ext::rad_flux_adaln_mod(s, txt_ptr, self.buf_mod_txt_s.ptr as *const f32, norm_txt_ptr, dim as i32, txt_len as i32, eps, 0);
@@ -906,6 +1183,7 @@ impl Flux3DiT {
             ops_ext::rad_flux_adaln_mod(s, img_ptr, self.buf_norm_out_mod.ptr as *const f32, self.buf_norm.ptr as *mut f32, dim as i32, img_len as i32, eps, 1);
         }
         self.proj_out.matmul(s, self.buf_norm.ptr as *const f32, self.buf_xq.ptr, d_out.ptr as *mut f32, img_len)?;
+        self.step_graph_warmed = Some(gkey);
         let _ = upload_f32;
         Ok(())
     }
@@ -913,6 +1191,8 @@ impl Flux3DiT {
     pub fn reset_txt_cache(&mut self) {
         self.txt_ctx_cache_key = None;
         self.txt_blk_cache_key = None;
+        self.step_graph = None;
+        self.step_graph_warmed = None;
     }
 
     pub fn stream(&self) -> HipStream {

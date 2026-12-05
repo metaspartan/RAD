@@ -1080,7 +1080,7 @@ int rad_flux_adaln_mod(hipStream_t s, const float* x, const float* mod_vec, floa
     rad_mtl_set_flux_i8(use_i8);
     bool is_cont = (g_adaln_base != nullptr && y == g_adaln_base + (size_t)g_adaln_rows * (size_t)dim && dim == g_adaln_dim && g_adaln_rows >= 128);
     bool is_f32_cont = (!is_cont && g_adaln_f32_base != nullptr && y == g_adaln_f32_base + (size_t)g_adaln_f32_rows * (size_t)dim && dim == g_adaln_f32_dim && g_adaln_f32_rows > 0);
-    if (mode == 0 && rad_mtl_has_nax() && use_i8 && rad_mtl_has_tp_q4() && (dim & 63) == 0 && (seq_len >= 128 || is_cont)) {
+    if ((mode == 0 || mode == 2) && rad_mtl_has_nax() && use_i8 && rad_mtl_has_tp_q4() && (dim & 63) == 0 && (seq_len >= 128 || is_cont)) {
         int row_off = 0;
         const float* promote_src = nullptr;
         int promote_rows = 0;
@@ -1130,7 +1130,7 @@ int rad_flux_adaln_mod(hipStream_t s, const float* x, const float* mod_vec, floa
             rad_mtl_dispatch(s, "mtl_nax_f32_to_i8_row", (uint32_t)promote_rows, 1, 1, 256, 1, 1, qbufs, 3, &qp, sizeof(qp));
         }
         const void* ibufs[4] = {x, mod_vec, g_adaln_xi8, g_adaln_sx};
-        RadFluxModI8Params ip{dim, seq_len, row_off, eps};
+        RadFluxModI8Params ip{dim, seq_len, row_off, mode == 2 ? -eps : eps};
         rad_mtl_dispatch(s, "mtl_rad_flux_adaln_mod_to_i8", (uint32_t)seq_len, 1, 1, 256, 1, 1, ibufs, 4, &ip, sizeof(ip));
         return 0;
     }
@@ -1387,12 +1387,12 @@ int rad_vae_groupnorm_silu(hipStream_t s, const float* x, const float* w, const 
 }
 
 int rad_vae_conv2d(hipStream_t s, const float* x, const float* weight, const float* bias, float* y, int cin, int cout, int hin, int win, int hout, int wout, int kh, int kw, int stride, int pad) {
-    static int use_ane_vae = (getenv("RAD_ANE_VAE") != nullptr && strcmp(getenv("RAD_ANE_VAE"), "1") == 0) ? 1 : 0;
+    static int use_ane_vae = ((getenv("RAD_ANE_VAE") != nullptr && strcmp(getenv("RAD_ANE_VAE"), "1") == 0) || (getenv("RAD_VAE_ANE") != nullptr && strcmp(getenv("RAD_VAE_ANE"), "1") == 0)) ? 1 : 0;
     if (use_ane_vae && rad_ane_conv2d_f32(s, x, weight, bias, y, cin, cout, hin, win, hout, wout, kh, kw, stride, pad)) {
         return 0;
     }
     static int vae_use_i8 = (getenv("RAD_VAE_FP16") == nullptr) ? 1 : 0;
-    if (rad_mtl_has_nax() && vae_use_i8 && cout >= 64 && (cout & 63) == 0 && (hout * wout) >= 128) {
+    if (rad_mtl_has_nax() && vae_use_i8 && cout >= 64 && (cout & 31) == 0 && (hout * wout) >= 128) {
         int k_raw = cin * kh * kw;
         int k_pad = (k_raw + 63) & ~63;
         VaeWI8Entry we = get_cached_vae_wi8(weight, cout, k_raw, k_pad);

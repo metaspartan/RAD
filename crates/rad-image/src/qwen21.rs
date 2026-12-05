@@ -74,6 +74,9 @@ pub struct Qwen21DiT {
     prefix_v: Vec<DevBuf>,
     prefix_cap: usize,
     prefix_key: Option<(usize, usize)>,
+    step_graph: Option<((usize, usize, usize, usize, usize, usize), rad_hip::CapturedGraph)>,
+    step_graph_warmed: Option<(usize, usize, usize, usize, usize, usize)>,
+    step_graph_failed: bool,
 }
 
 impl Qwen21DiT {
@@ -176,6 +179,9 @@ impl Qwen21DiT {
             prefix_v,
             prefix_cap,
             prefix_key: None,
+            step_graph: None,
+            step_graph_warmed: None,
+            step_graph_failed: false,
             cfg,
         })
     }
@@ -186,12 +192,16 @@ impl Qwen21DiT {
 
     pub fn reset_txt_cache(&mut self) {
         self.prefix_key = None;
+        self.step_graph = None;
+        self.step_graph_warmed = None;
     }
 
     fn ensure_scratch(&mut self, seq_len: usize) -> Result<()> {
         if seq_len <= self.scratch_cap {
             return Ok(());
         }
+        self.step_graph = None;
+        self.step_graph_warmed = None;
         let dim = self.cfg.inner_dim();
         let mlp_dim = self.cfg.mlp_inner_dim();
         let max_q8_dim = dim.max(mlp_dim);
@@ -360,36 +370,23 @@ impl Qwen21DiT {
         Ok(())
     }
 
-    pub fn forward(
-        &mut self,
+    fn enqueue_step_body(
+        &self,
+        s: HipStream,
         d_img_in: &DevBuf,
         img_len: usize,
-        d_txt_in: &DevBuf,
         txt_len: usize,
-        sigma: f32,
-        d_txt_cos: &DevBuf,
-        d_txt_sin: &DevBuf,
         d_img_cos: &DevBuf,
         d_img_sin: &DevBuf,
-        d_out: &mut DevBuf,
+        d_out_ptr: *mut f32,
     ) -> Result<()> {
         let total_kv = txt_len + img_len;
-        self.ensure_scratch(total_kv)?;
-
-        if self.prefix_key != Some((d_txt_in.ptr as usize, txt_len)) {
-            self.prefill_prefix(d_txt_in, txt_len, d_txt_cos, d_txt_sin)?;
-        }
-
-        let s = self.stream;
         let dim = self.cfg.inner_dim();
         let mlp_dim = self.cfg.mlp_inner_dim();
         let n_head = self.cfg.num_attention_heads;
         let dh = self.cfg.attention_head_dim;
         let eps = self.cfg.eps;
 
-        let sin_emb = sinusoidal_timestep_embed(sigma * 1000.0, self.cfg.timestep_channels);
-        let raw_sin = unsafe { std::slice::from_raw_parts(sin_emb.as_ptr() as *const u8, sin_emb.len() * 4) };
-        dev_copy_from(&mut self.buf_tsin, raw_sin, Some(s))?;
         self.t_lin1.matmul(s, self.buf_tsin.ptr as *const f32, self.buf_xq.ptr, self.buf_th.ptr as *mut f32, 1)?;
         unsafe {
             ops_ext::rad_flux_silu(s, self.buf_th.ptr as *const f32, self.buf_th.ptr as *mut f32, dim as i32);
@@ -489,7 +486,72 @@ impl Qwen21DiT {
                 2,
             );
         }
-        self.proj_out.matmul(s, norm_ptr, self.buf_xq.ptr, d_out.ptr as *mut f32, img_len)?;
+        self.proj_out.matmul(s, norm_ptr, self.buf_xq.ptr, d_out_ptr, img_len)?;
         Ok(())
+    }
+
+    pub fn forward(
+        &mut self,
+        d_img_in: &DevBuf,
+        img_len: usize,
+        d_txt_in: &DevBuf,
+        txt_len: usize,
+        sigma: f32,
+        d_txt_cos: &DevBuf,
+        d_txt_sin: &DevBuf,
+        d_img_cos: &DevBuf,
+        d_img_sin: &DevBuf,
+        d_out: &mut DevBuf,
+    ) -> Result<()> {
+        let total_kv = txt_len + img_len;
+        self.ensure_scratch(total_kv)?;
+
+        if self.prefix_key != Some((d_txt_in.ptr as usize, txt_len)) {
+            self.step_graph = None;
+            self.step_graph_warmed = None;
+            self.prefill_prefix(d_txt_in, txt_len, d_txt_cos, d_txt_sin)?;
+        }
+
+        let s = self.stream;
+        let sin_emb = sinusoidal_timestep_embed(sigma * 1000.0, self.cfg.timestep_channels);
+        let raw_sin = unsafe { std::slice::from_raw_parts(sin_emb.as_ptr() as *const u8, sin_emb.len() * 4) };
+        dev_copy_from(&mut self.buf_tsin, raw_sin, Some(s))?;
+
+        let no_graph = std::env::var("RAD_NO_GRAPH").map(|v| v == "1").unwrap_or(false);
+        if !cfg!(target_os = "macos") && !no_graph && !self.step_graph_failed {
+            let gkey = (
+                d_img_in.ptr as usize, img_len, txt_len,
+                d_img_cos.ptr as usize, d_img_sin.ptr as usize, d_out.ptr as usize,
+            );
+            if self.step_graph.as_ref().map(|(k, _)| *k != gkey).unwrap_or(false) {
+                self.step_graph = None;
+            }
+            if self.step_graph.is_none() {
+                if self.step_graph_warmed != Some(gkey) {
+                    self.step_graph_warmed = Some(gkey);
+                    return self.enqueue_step_body(s, d_img_in, img_len, txt_len, d_img_cos, d_img_sin, d_out.ptr as *mut f32);
+                }
+                unsafe { rad_hip::hipStreamSynchronize(s) };
+                let out_ptr = d_out.ptr as *mut f32;
+                let mut cap_ok = false;
+                let cap = unsafe {
+                    rad_hip::CapturedGraph::capture(|gs| {
+                        if self.enqueue_step_body(gs, d_img_in, img_len, txt_len, d_img_cos, d_img_sin, out_ptr).is_ok() {
+                            cap_ok = true;
+                        }
+                    })
+                };
+                if let (true, Ok(g)) = (cap_ok, cap) {
+                    self.step_graph = Some((gkey, g));
+                } else {
+                    self.step_graph_failed = true;
+                }
+            }
+            if let Some((_, ref g)) = self.step_graph {
+                g.launch_on(s).map_err(rad_hip::HipFail)?;
+                return Ok(());
+            }
+        }
+        self.enqueue_step_body(s, d_img_in, img_len, txt_len, d_img_cos, d_img_sin, d_out.ptr as *mut f32)
     }
 }

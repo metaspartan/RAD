@@ -702,7 +702,8 @@ extern "C" __global__ void rad_vae_mid_attn_wmma_k(
                 wmma_h8_v q_v;
                 int dbase = db * 16 + half * 8;
                 if (vq) {
-                    const _Float16* qp = qh + (size_t)q_idx * c + ch0 + dbase;
+                    const uint4 qraw = *reinterpret_cast<const uint4*>(qh + (size_t)q_idx * c + ch0 + dbase);
+                    const _Float16* qp = reinterpret_cast<const _Float16*>(&qraw);
 #pragma unroll
                     for (int j = 0; j < 8; ++j) q_v[j] = (_Float16)((float)qp[j] * scale);
                 } else {
@@ -1355,8 +1356,58 @@ int rad_vae_groupnorm_silu(hipStream_t s, const float* x, const float* w, const 
     rad_vae_groupnorm_silu_k<<<dim3(groups), dim3(256), 0, s>>>(x, w, b, y, c, h, w_sp, groups, eps, do_silu);
     return 0;
 }
+__global__ void rocm_vae_conv3x3_small_cout_k(
+    const float* __restrict__ x, const float* __restrict__ w, const float* __restrict__ bias,
+    float* __restrict__ y, int cin, int cout, int h, int wp)
+{
+    int tx = threadIdx.x, ty = threadIdx.y;
+    int ox = blockIdx.x * 16 + tx;
+    int oy = blockIdx.y * 16 + ty;
+    int tid = ty * 16 + tx;
+    __shared__ float sm_x[18][18];
+    float acc[8];
+#pragma unroll
+    for (int o = 0; o < 8; ++o) acc[o] = (bias && o < cout) ? bias[o] : 0.0f;
+    size_t hw = (size_t)h * (size_t)wp;
+    int bx0 = blockIdx.x * 16 - 1;
+    int by0 = blockIdx.y * 16 - 1;
+    for (int ci = 0; ci < cin; ++ci) {
+        const float* xc = x + (size_t)ci * hw;
+        for (int idx = tid; idx < 324; idx += 256) {
+            int sy = idx / 18;
+            int sx = idx - sy * 18;
+            int iy = by0 + sy;
+            int ix = bx0 + sx;
+            sm_x[sy][sx] = (iy >= 0 && iy < h && ix >= 0 && ix < wp) ? xc[(size_t)iy * wp + ix] : 0.0f;
+        }
+        __syncthreads();
+        if (ox < wp && oy < h) {
+            float p00 = sm_x[ty][tx], p01 = sm_x[ty][tx + 1], p02 = sm_x[ty][tx + 2];
+            float p10 = sm_x[ty + 1][tx], p11 = sm_x[ty + 1][tx + 1], p12 = sm_x[ty + 1][tx + 2];
+            float p20 = sm_x[ty + 2][tx], p21 = sm_x[ty + 2][tx + 1], p22 = sm_x[ty + 2][tx + 2];
+            for (int o = 0; o < cout; ++o) {
+                const float* wo = w + ((size_t)o * cin + ci) * 9u;
+                float s = acc[o];
+                s = fmaf(p00, wo[0], s); s = fmaf(p01, wo[1], s); s = fmaf(p02, wo[2], s);
+                s = fmaf(p10, wo[3], s); s = fmaf(p11, wo[4], s); s = fmaf(p12, wo[5], s);
+                s = fmaf(p20, wo[6], s); s = fmaf(p21, wo[7], s); s = fmaf(p22, wo[8], s);
+                acc[o] = s;
+            }
+        }
+        __syncthreads();
+    }
+    if (ox < wp && oy < h) {
+        size_t pos = (size_t)oy * wp + ox;
+        for (int o = 0; o < cout; ++o) y[(size_t)o * hw + pos] = acc[o];
+    }
+}
+
 int rad_vae_conv2d(hipStream_t s, const float* x, const float* weight, const float* bias, float* y, int cin, int cout, int hin, int win, int hout, int wout, int kh, int kw, int stride, int pad) {
     rad_rocm_set_flux_mode(0);
+    if (cout >= 1 && cout <= 8 && kh == 3 && kw == 3 && stride == 1 && pad == 1 && hin == hout && win == wout) {
+        rocm_vae_conv3x3_small_cout_k<<<dim3((wout + 15) / 16, (hout + 15) / 16), dim3(16, 16), 0, s>>>(x, weight, bias, y, cin, cout, hout, wout);
+        return 0;
+    }
     if (rad_rocm_vae_conv2d_w8a8(s, x, weight, bias, y, cin, cout, hin, win, hout, wout, kh, kw, stride, pad)) return 0;
     if (cout >= 1 && (hout * wout) >= 64) {
         int k_raw = cin * kh * kw;

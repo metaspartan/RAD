@@ -1043,8 +1043,6 @@ pub fn run_stacked_moe_routed(
                 total_pairs,
                 act_i,
             );
-            #[cfg(not(target_os = "macos"))]
-            ops::rad_zero_f32(s, out_buf.ptr as *mut f32, (b as i32) * n_embd);
             ops_ext::rad_llm_moe_dn_grouped_q4_0(
                 s,
                 moe.w_down_exps.ptr as *const u8,

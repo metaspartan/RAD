@@ -1502,8 +1502,10 @@ int rad_llm_moe_dn_q4_0(void* s_v, const uint8_t* w_down_exps, const void* act_q
     return 0;
 }
 
+extern "C" void rad_cu_invalidate_xi8(const void* xq);
 int rad_flux_adaln_mod_q8(void* s_v, const float* x, const float* mod_vec, float* y, void* q8_out, int dim, int seq_len, float eps, int mode, int write_q8) {
     int do_q8 = (write_q8 != 0 && q8_out != nullptr && (dim & 31) == 0 && dim <= 8192) ? 1 : 0;
+    if (do_q8) rad_cu_invalidate_xi8(q8_out);
     rad_flux_adaln_mod_q8_k<<<dim3(seq_len), dim3(256), 0, (cudaStream_t)s_v>>>(
         x, mod_vec, y, reinterpret_cast<q8_1_blk_qm*>(q8_out), dim, seq_len, eps, mode, do_q8);
     return 0;
@@ -1562,6 +1564,8 @@ int rad_llm_moe_gu_act_grouped_q4_0(void* s_v, const uint8_t* w_gate_exps, const
 }
 
 int rad_llm_moe_dn_grouped_q4_0(void* s_v, const uint8_t* w_down_exps, const void* act_q8, const float* d_wtop, const int* d_act_exps, const int* d_exp_offsets, const int* d_exp_pairs, const int* d_n_act, float* out_f32, int n_embd, int n_ff, int topk, int n_exp, int total_pairs) {
+    int b_tok = (topk > 0) ? (total_pairs / topk) : total_pairs;
+    cudaMemsetAsync(out_f32, 0, (size_t)b_tok * (size_t)n_embd * sizeof(float), (cudaStream_t)s_v);
     int gy = (n_exp < total_pairs) ? n_exp : total_pairs;
     if (total_pairs >= n_exp * 2 && (n_embd & 63) == 0 && (n_ff & 31) == 0) {
         return rad_cuda_moe_dn_wmma_q4_0(s_v, w_down_exps, act_q8, d_wtop, d_act_exps, d_exp_offsets, d_exp_pairs, d_n_act, out_f32, n_embd, n_ff, topk, gy, total_pairs);

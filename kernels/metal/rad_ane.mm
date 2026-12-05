@@ -445,7 +445,8 @@ int rad_ane_conv2d_f32(
 ) {
     if (!rad_ane_enabled()) return 0;
     const char* env = getenv("RAD_VAE_ANE");
-    bool forced = (env && strcmp(env, "1") == 0);
+    const char* env2 = getenv("RAD_ANE_VAE");
+    bool forced = ((env && strcmp(env, "1") == 0) || (env2 && strcmp(env2, "1") == 0));
     if (!forced && rad_mtl_has_nax()) return 0;
     if (stride != 1) return 0;
     if (!((kh == 3 && kw == 3 && pad == 1) || (kh == 1 && kw == 1 && pad == 0))) return 0;

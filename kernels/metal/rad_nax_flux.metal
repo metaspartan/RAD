@@ -1776,9 +1776,10 @@ kernel void mtl_rad_flux_adaln_mod_to_i8(
     int row = int(gid);
     if (row >= p.seq_len) return;
     int d4 = p.dim >> 2;
+    bool is_m2 = (p.eps < 0.0f);
     const device float4* x4 = reinterpret_cast<const device float4*>(x + ulong(row) * ulong(p.dim));
-    const device float4* sh4 = reinterpret_cast<const device float4*>(mod_vec);
-    const device float4* sc4 = reinterpret_cast<const device float4*>(mod_vec + p.dim);
+    const device float4* sh4 = is_m2 ? nullptr : reinterpret_cast<const device float4*>(mod_vec);
+    const device float4* sc4 = reinterpret_cast<const device float4*>(is_m2 ? mod_vec : (mod_vec + p.dim));
     device char4* d4_out = reinterpret_cast<device char4*>(dst_i8 + ulong(p.row_off + row) * ulong(p.dim));
     float4 cache[4];
     int n_iter = (d4 + 255) >> 8;
@@ -1813,7 +1814,7 @@ kernel void mtl_rad_flux_adaln_mod_to_i8(
         float mn = t1 / float(p.dim);
         float var = fmax(0.0f, t2 / float(p.dim) - mn * mn);
         sm1[0] = mn;
-        sm2[0] = rsqrt(var + p.eps);
+        sm2[0] = rsqrt(var + fabs(p.eps));
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
     float4 mn4(sm1[0]);
@@ -1824,7 +1825,7 @@ kernel void mtl_rad_flux_adaln_mod_to_i8(
             int i = it * 256 + int(tid);
             if (i < d4) {
                 float4 nh = (cache[it] - mn4) * iv4;
-                float4 yv = fma(nh, float4(1.0f) + sc4[i], sh4[i]);
+                float4 yv = is_m2 ? (nh * (float4(1.0f) + sc4[i])) : fma(nh, float4(1.0f) + sc4[i], sh4[i]);
                 cache[it] = yv;
                 float4 av = fabs(yv);
                 mx = fmax(mx, fmax(fmax(av.x, av.y), fmax(av.z, av.w)));
@@ -1833,7 +1834,7 @@ kernel void mtl_rad_flux_adaln_mod_to_i8(
     } else {
         for (int i = int(tid); i < d4; i += 256) {
             float4 nh = (x4[i] - mn4) * iv4;
-            float4 yv = fma(nh, float4(1.0f) + sc4[i], sh4[i]);
+            float4 yv = is_m2 ? (nh * (float4(1.0f) + sc4[i])) : fma(nh, float4(1.0f) + sc4[i], sh4[i]);
             float4 av = fabs(yv);
             mx = fmax(mx, fmax(fmax(av.x, av.y), fmax(av.z, av.w)));
         }

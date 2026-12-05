@@ -747,11 +747,11 @@ __global__ void rocm_gdn_chunk32_state_wmma_k(
     int wm = warp >> 1;
     int wn = warp & 1;
 
-    __shared__ float sm_S[32][128];
-    __shared__ _Float16 sm_Sh[32][128];
-    __shared__ __align__(16) _Float16 sm_X[32][128];
-    __shared__ _Float16 sm_Ut[32][32];
-    __shared__ __align__(16) _Float16 sm_M[32][32];
+    __shared__ float sm_S[32][129];
+    __shared__ _Float16 sm_Sh[32][136];
+    __shared__ __align__(16) _Float16 sm_X[32][136];
+    __shared__ _Float16 sm_Ut[32][40];
+    __shared__ __align__(16) _Float16 sm_M[32][40];
 
     size_t h_off = (size_t)hv * 16384u;
     if (state_f16) {

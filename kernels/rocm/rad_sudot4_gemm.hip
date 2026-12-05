@@ -133,15 +133,15 @@ extern "C" __global__ void gemm_q8_0_sudot4_k(const uint8_t* __restrict__ W,
 }
 
 
-template <int NT>
-__global__ __launch_bounds__(256) void gemm_q4_0_sudot4_nt8_k(const uint8_t* __restrict__ W,
+template <int NT, int NGRP = 32>
+__global__ __launch_bounds__(NGRP * 8) void gemm_q4_0_sudot4_nt8_k(const uint8_t* __restrict__ W,
                                        const q8_1_blk* __restrict__ Xq,
                                        float* __restrict__ Y,
                                        int n, int k) {
     int tid = threadIdx.x;
     int grp = tid >> 3;
     int lane8 = tid & 7;
-    int row0 = (blockIdx.x * 32 + grp) * 2;
+    int row0 = (blockIdx.x * NGRP + grp) * 2;
     int row1 = row0 + 1;
     int t0 = blockIdx.y * NT;
     int nblk = k >> 5;
@@ -1285,46 +1285,56 @@ extern "C" int rad_gemm_q8_0_sudot4(hipStream_t s, const uint8_t* W, const void*
 extern "C" int rad_gemm_q4_0_sudot4(hipStream_t s, const uint8_t* W, const void* Xq, float* Y, int n, int k, int B) {
     if (B == 1) return rad_gemv_q4_b1(s, W, Xq, Y, n, k);
     bool use8 = ((k & 31) == 0) && (n >= 2048 || k <= 1024);
+    bool half_blk = use8 && (n <= 2048);
     if (B == 16 && use8) {
-        gemm_q4_0_sudot4_nt8_k<16><<<dim3((n + 63) / 64, 1), dim3(256), 0, s>>>(W, (const q8_1_blk*)Xq, Y, n, k);
+        if (half_blk) gemm_q4_0_sudot4_nt8_k<16, 16><<<dim3((n + 31) / 32, 1), dim3(128), 0, s>>>(W, (const q8_1_blk*)Xq, Y, n, k);
+        else gemm_q4_0_sudot4_nt8_k<16><<<dim3((n + 63) / 64, 1), dim3(256), 0, s>>>(W, (const q8_1_blk*)Xq, Y, n, k);
         return 0;
     }
     if (B == 15 && use8) {
-        gemm_q4_0_sudot4_nt8_k<15><<<dim3((n + 63) / 64, 1), dim3(256), 0, s>>>(W, (const q8_1_blk*)Xq, Y, n, k);
+        if (half_blk) gemm_q4_0_sudot4_nt8_k<15, 16><<<dim3((n + 31) / 32, 1), dim3(128), 0, s>>>(W, (const q8_1_blk*)Xq, Y, n, k);
+        else gemm_q4_0_sudot4_nt8_k<15><<<dim3((n + 63) / 64, 1), dim3(256), 0, s>>>(W, (const q8_1_blk*)Xq, Y, n, k);
         return 0;
     }
     if (B == 8) {
-        if (use8) gemm_q4_0_sudot4_nt8_k<8><<<dim3((n + 63) / 64, 1), dim3(256), 0, s>>>(W, (const q8_1_blk*)Xq, Y, n, k);
+        if (half_blk) gemm_q4_0_sudot4_nt8_k<8, 16><<<dim3((n + 31) / 32, 1), dim3(128), 0, s>>>(W, (const q8_1_blk*)Xq, Y, n, k);
+        else if (use8) gemm_q4_0_sudot4_nt8_k<8><<<dim3((n + 63) / 64, 1), dim3(256), 0, s>>>(W, (const q8_1_blk*)Xq, Y, n, k);
         else gemm_q4_0_sudot4_nt_k<8><<<dim3((n + 7) / 8, 1), dim3(256), 0, s>>>(W, (const q8_1_blk*)Xq, Y, n, k);
         return 0;
     }
     if (B == 7) {
-        if (use8) gemm_q4_0_sudot4_nt8_k<7><<<dim3((n + 63) / 64, 1), dim3(256), 0, s>>>(W, (const q8_1_blk*)Xq, Y, n, k);
+        if (half_blk) gemm_q4_0_sudot4_nt8_k<7, 16><<<dim3((n + 31) / 32, 1), dim3(128), 0, s>>>(W, (const q8_1_blk*)Xq, Y, n, k);
+        else if (use8) gemm_q4_0_sudot4_nt8_k<7><<<dim3((n + 63) / 64, 1), dim3(256), 0, s>>>(W, (const q8_1_blk*)Xq, Y, n, k);
         else gemm_q4_0_sudot4_nt_k<7><<<dim3((n + 7) / 8, 1), dim3(256), 0, s>>>(W, (const q8_1_blk*)Xq, Y, n, k);
         return 0;
     }
     if (B == 6) {
-        if (use8) gemm_q4_0_sudot4_nt8_k<6><<<dim3((n + 63) / 64, 1), dim3(256), 0, s>>>(W, (const q8_1_blk*)Xq, Y, n, k);
+        if (half_blk) gemm_q4_0_sudot4_nt8_k<6, 16><<<dim3((n + 31) / 32, 1), dim3(128), 0, s>>>(W, (const q8_1_blk*)Xq, Y, n, k);
+        else if (use8) gemm_q4_0_sudot4_nt8_k<6><<<dim3((n + 63) / 64, 1), dim3(256), 0, s>>>(W, (const q8_1_blk*)Xq, Y, n, k);
         else gemm_q4_0_sudot4_nt_k<6><<<dim3((n + 7) / 8, 1), dim3(256), 0, s>>>(W, (const q8_1_blk*)Xq, Y, n, k);
         return 0;
     }
     if (B == 5) {
-        if (use8) gemm_q4_0_sudot4_nt8_k<5><<<dim3((n + 63) / 64, 1), dim3(256), 0, s>>>(W, (const q8_1_blk*)Xq, Y, n, k);
+        if (half_blk) gemm_q4_0_sudot4_nt8_k<5, 16><<<dim3((n + 31) / 32, 1), dim3(128), 0, s>>>(W, (const q8_1_blk*)Xq, Y, n, k);
+        else if (use8) gemm_q4_0_sudot4_nt8_k<5><<<dim3((n + 63) / 64, 1), dim3(256), 0, s>>>(W, (const q8_1_blk*)Xq, Y, n, k);
         else gemm_q4_0_sudot4_nt_k<5><<<dim3((n + 7) / 8, 1), dim3(256), 0, s>>>(W, (const q8_1_blk*)Xq, Y, n, k);
         return 0;
     }
     if (B == 4) {
-        if (use8) gemm_q4_0_sudot4_nt8_k<4><<<dim3((n + 63) / 64, 1), dim3(256), 0, s>>>(W, (const q8_1_blk*)Xq, Y, n, k);
+        if (half_blk) gemm_q4_0_sudot4_nt8_k<4, 16><<<dim3((n + 31) / 32, 1), dim3(128), 0, s>>>(W, (const q8_1_blk*)Xq, Y, n, k);
+        else if (use8) gemm_q4_0_sudot4_nt8_k<4><<<dim3((n + 63) / 64, 1), dim3(256), 0, s>>>(W, (const q8_1_blk*)Xq, Y, n, k);
         else gemm_q4_0_sudot4_nt_k<4><<<dim3((n + 7) / 8, 1), dim3(256), 0, s>>>(W, (const q8_1_blk*)Xq, Y, n, k);
         return 0;
     }
     if (B == 3) {
-        if (use8) gemm_q4_0_sudot4_nt8_k<3><<<dim3((n + 63) / 64, 1), dim3(256), 0, s>>>(W, (const q8_1_blk*)Xq, Y, n, k);
+        if (half_blk) gemm_q4_0_sudot4_nt8_k<3, 16><<<dim3((n + 31) / 32, 1), dim3(128), 0, s>>>(W, (const q8_1_blk*)Xq, Y, n, k);
+        else if (use8) gemm_q4_0_sudot4_nt8_k<3><<<dim3((n + 63) / 64, 1), dim3(256), 0, s>>>(W, (const q8_1_blk*)Xq, Y, n, k);
         else gemm_q4_0_sudot4_nt_k<3><<<dim3((n + 7) / 8, 1), dim3(256), 0, s>>>(W, (const q8_1_blk*)Xq, Y, n, k);
         return 0;
     }
     if (B == 2) {
-        if (use8) gemm_q4_0_sudot4_nt8_k<2><<<dim3((n + 63) / 64, 1), dim3(256), 0, s>>>(W, (const q8_1_blk*)Xq, Y, n, k);
+        if (half_blk) gemm_q4_0_sudot4_nt8_k<2, 16><<<dim3((n + 31) / 32, 1), dim3(128), 0, s>>>(W, (const q8_1_blk*)Xq, Y, n, k);
+        else if (use8) gemm_q4_0_sudot4_nt8_k<2><<<dim3((n + 63) / 64, 1), dim3(256), 0, s>>>(W, (const q8_1_blk*)Xq, Y, n, k);
         else gemm_q4_0_sudot4_nt_k<2><<<dim3((n + 7) / 8, 1), dim3(256), 0, s>>>(W, (const q8_1_blk*)Xq, Y, n, k);
         return 0;
     }

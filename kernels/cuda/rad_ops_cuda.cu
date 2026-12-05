@@ -1684,7 +1684,8 @@ int rad_gemm_q4_0_wmma(void* s_v, const uint8_t* w, const void* xq, float* y, in
     }
     cudaStreamCaptureStatus cstat = cudaStreamCaptureStatusNone;
     bool capturing = (cudaStreamIsCapturing(s, &cstat) == cudaSuccess && cstat != cudaStreamCaptureStatusNone);
-    if (b < 64 || capturing) {
+    bool cap_w8_ok = capturing && (b >= 64) && ((k & 31) == 0) && ((n & 3) == 0) && (g_cu_q4_i8_cache.find(w) != g_cu_q4_i8_cache.end()) && (g_cu_tmp_xi8_cap >= (size_t)b * k) && (g_cu_tmp_sx_cap >= (size_t)b);
+    if (b < 64 || (capturing && !cap_w8_ok)) {
         if (b <= 8) {
             cu_gemm_q4_0_mma_k<1><<<dim3((n + 63) / 64, 1), dim3(128), 0, s>>>(w, reinterpret_cast<const q8_1_blk_ops*>(xq), y, n, k, b);
         } else if (b <= 16) {
@@ -1705,13 +1706,10 @@ int rad_gemm_q4_0_wmma(void* s_v, const uint8_t* w, const void* xq, float* y, in
             float* sx = grow_typed(g_cu_tmp_sx, g_cu_tmp_sx_cap, (size_t)b);
             if (g_cu_xi8_tag != xq || g_cu_xi8_k != k || g_cu_xi8_b != b) {
                 cu_q8_1_to_i8_row_k<<<b, 128, 0, s>>>(reinterpret_cast<const q8_1_blk_ops*>(xq), xi8, sx, k, b);
-                g_cu_xi8_tag = xq;
-                g_cu_xi8_k = k;
-                g_cu_xi8_b = b;
+                g_cu_xi8_tag = xq; g_cu_xi8_k = k; g_cu_xi8_b = b;
             }
             cublasHandle_t h = rad_cuda_cublas_handle(s);
-            int32_t alpha_i = 1;
-            int32_t beta_i = 0;
+            int32_t alpha_i = 1, beta_i = 0;
             int32_t* yi32 = reinterpret_cast<int32_t*>(y);
             cublasGemmEx(
                 h, CUBLAS_OP_T, CUBLAS_OP_N,
@@ -1773,7 +1771,8 @@ int rad_gemm_q8_0_sudot4(void* s_v, const uint8_t* w, const void* xq, float* y, 
     }
     cudaStreamCaptureStatus cstat = cudaStreamCaptureStatusNone;
     bool capturing = (cudaStreamIsCapturing(s, &cstat) == cudaSuccess && cstat != cudaStreamCaptureStatusNone);
-    if (b >= 64 && !capturing && (k & 31) == 0 && (n & 3) == 0) {
+    bool cap_w8_ok = capturing && (b >= 64) && ((k & 31) == 0) && ((n & 3) == 0) && (g_cu_q4_i8_cache.find(w) != g_cu_q4_i8_cache.end()) && (g_cu_tmp_xi8_cap >= (size_t)b * k) && (g_cu_tmp_sx_cap >= (size_t)b);
+    if (b >= 64 && (!capturing || cap_w8_ok) && (k & 31) == 0 && (n & 3) == 0) {
         CuW8Entry we;
         if (get_q8_as_i8(s, w, n, k, we)) {
             int8_t* xi8 = grow_typed(g_cu_tmp_xi8, g_cu_tmp_xi8_cap, (size_t)b * k);
