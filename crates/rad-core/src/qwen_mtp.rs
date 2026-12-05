@@ -4,6 +4,7 @@ use std::path::{Path, PathBuf};
 use crate::arch::config::LlmConfig;
 use crate::arch::ops_ext;
 use crate::arch::q4hc::{self, HcState, StackedMoeFfn, StackedMoeScratch};
+use crate::arch::qsa::QsaState;
 use crate::arch::standard::{DenseMlp, StandardLlm};
 use crate::mtp_policy::{AdaptiveMtpPolicy, MtpDraftVocab};
 use crate::ops;
@@ -30,6 +31,8 @@ pub struct MtpPrefixSnap {
     pub mtp_pos: usize,
     pub k_bytes: Vec<u8>,
     pub v_bytes: Vec<u8>,
+    pub qsa_k_raw: Vec<u8>,
+    pub qsa_k_pool: Vec<u8>,
 }
 
 pub struct QwenMtpDrafter {
@@ -59,6 +62,7 @@ pub struct QwenMtpDrafter {
     fc_emb: Option<GpuLinear>,
     fc_hid: Option<GpuLinear>,
     hc: Option<HcState>,
+    qsa: Option<QsaState>,
     input_norm: Option<DevBuf>,
     post_attn_norm: Option<DevBuf>,
     q_norm: Option<DevBuf>,
@@ -135,6 +139,8 @@ impl QwenMtpDrafter {
         let max_ctx = target.max_ctx;
         let max_batch = target.max_batch.min(512).max(64);
         let hc = HcState::try_load_mtp(&src, &target.cfg, lin_fmt, max_batch)?;
+        let qsa_prefix = if is_gguf_nextn { p_gguf.clone() } else { "mtp.layers.0".to_string() };
+        let qsa = QsaState::try_new_single(&src, &target.cfg, is_gguf_nextn, &qsa_prefix, max_ctx, max_batch)?;
         let hid_dim = hc.as_ref().map(|h| h.hc_dim).unwrap_or(n_embd);
 
         let (pre_fc_norm_emb, pre_fc_norm_hid, fc, fc_emb, fc_hid, input_norm, post_attn_norm, q_norm, k_norm, wq, wk, wv, wo, out_norm) = if is_gguf_nextn {
@@ -464,6 +470,7 @@ impl QwenMtpDrafter {
             fc_emb,
             fc_hid,
             hc,
+            qsa,
             input_norm,
             post_attn_norm,
             q_norm,
@@ -789,6 +796,9 @@ impl QwenMtpDrafter {
                     );
                 }
             }
+            if let Some(ref qsa) = self.qsa {
+                qsa.run_prep_k_only(s, 0, 0, self.xq_buf.ptr, self.norm_buf.ptr as *const f32, d_pos_ptr, d_kv_pos_ptr, b, self.rope_dim as i32, self.rope_theta, self.eps, self.rope_neox, self.norm_offset)?;
+            }
             if tail_mode == 1 {
                 return Ok(());
             }
@@ -840,6 +850,14 @@ impl QwenMtpDrafter {
                     );
                 }
             }
+            let qsa_tail_ready = if let Some(ref qsa) = self.qsa {
+                unsafe {
+                    let dp_last = d_pos_ptr.add(last);
+                    let dk_last = d_kv_pos_ptr.add(last);
+                    let d_p0 = if !cfg!(target_os = "macos") { dk_last } else { std::ptr::null() };
+                    qsa.run_prep_and_select(s, 0, 0, self.xq_buf.ptr, self.norm_buf.ptr as *const f32, dp_last, dk_last, d_p0, eff_pos0 as i32, 1, self.rope_dim as i32, self.rope_theta, self.eps, self.rope_neox, self.norm_offset, false)?
+                }
+            } else { false };
             unsafe {
                 let dp_last = d_pos_ptr.add(last);
                 let dk_last = d_kv_pos_ptr.add(last);
@@ -866,9 +884,16 @@ impl QwenMtpDrafter {
                     self.norm_offset,
                     0,
                 );
+                let d_p0_t = if !cfg!(target_os = "macos") { dk_last } else { std::ptr::null() };
                 if use_tq {
-                    let mut dpos_ok = false;
-                    if !cfg!(target_os = "macos") {
+                    let mut qsa_ok = false;
+                    if qsa_tail_ready {
+                        if let Some(ref qsa) = self.qsa {
+                            qsa_ok = qsa.run_sparse_tq(s, self.q_buf.ptr as *const f32, self.k_cache.ptr as *const u32, self.v_cache.ptr as *const u32, std::ptr::null(), self.attn_out.ptr as *mut f32, d_p0_t, eff_pos0 as i32, 1, self.n_head as i32, self.n_head_kv as i32, self.dh as i32, 0.0, self.kv_tq_bits, false);
+                        }
+                    }
+                    let mut dpos_ok = qsa_ok;
+                    if !dpos_ok && !cfg!(target_os = "macos") {
                         dpos_ok = ops_ext::rad_llm_gqa_batch_tq_dpos(
                             s,
                             self.q_buf.ptr as *const f32,
@@ -903,6 +928,7 @@ impl QwenMtpDrafter {
                             self.kv_tq_bits,
                         );
                     }
+                } else if qsa_tail_ready && self.qsa.as_ref().map(|qsa| qsa.run_sparse_f16(s, self.q_buf.ptr as *const f32, self.k_cache.ptr as *const u16, self.v_cache.ptr as *const u16, std::ptr::null(), self.attn_out.ptr as *mut f32, d_p0_t, eff_pos0 as i32, 1, self.n_head as i32, self.n_head_kv as i32, self.dh as i32, 0.0, false)).unwrap_or(false) {
                 } else if !cfg!(target_os = "macos") {
                     ops_ext::rad_llm_gqa_decode_dpos(
                         s,
@@ -1006,6 +1032,11 @@ impl QwenMtpDrafter {
                     );
                 }
             }
+            let qsa_step_ready = if let Some(ref qsa) = self.qsa {
+                let d_p0 = if b == 1 && !cfg!(target_os = "macos") && !d_kv_pos_ptr.is_null() { d_kv_pos_ptr } else { std::ptr::null() };
+                qsa.run_prep_and_select(s, 0, 0, self.xq_buf.ptr, self.norm_buf.ptr as *const f32, d_pos_ptr, d_kv_pos_ptr, d_p0, pos0 as i32, b, self.rope_dim as i32, self.rope_theta, self.eps, self.rope_neox, self.norm_offset, false)?
+            } else { false };
+            let d_p0_step = if b == 1 && !cfg!(target_os = "macos") && !d_kv_pos_ptr.is_null() { d_kv_pos_ptr } else { std::ptr::null() };
             unsafe {
                 ops_ext::rad_llm_qk_norm_rope_kv(
                     s,
@@ -1043,7 +1074,8 @@ impl QwenMtpDrafter {
                         self.dh as i32,
                         self.kv_tq_bits,
                     );
-                    if b == 1 {
+                    if qsa_step_ready && self.qsa.as_ref().map(|qsa| qsa.run_sparse_tq(s, self.q_buf.ptr as *const f32, self.k_cache.ptr as *const u32, self.v_cache.ptr as *const u32, std::ptr::null(), self.attn_out.ptr as *mut f32, d_p0_step, pos0 as i32, b, self.n_head as i32, self.n_head_kv as i32, self.dh as i32, 0.0, self.kv_tq_bits, false)).unwrap_or(false) {
+                    } else if b == 1 {
                         let mut dpos_ok = false;
                         if !cfg!(target_os = "macos") {
                             dpos_ok = ops_ext::rad_llm_gqa_batch_tq_dpos(
@@ -1099,6 +1131,7 @@ impl QwenMtpDrafter {
                             0,
                         );
                     }
+                } else if qsa_step_ready && self.qsa.as_ref().map(|qsa| qsa.run_sparse_f16(s, self.q_buf.ptr as *const f32, self.k_cache.ptr as *const u16, self.v_cache.ptr as *const u16, std::ptr::null(), self.attn_out.ptr as *mut f32, d_p0_step, pos0 as i32, b, self.n_head as i32, self.n_head_kv as i32, self.dh as i32, 0.0, false)).unwrap_or(false) {
                 } else if b == 1 {
                     if !cfg!(target_os = "macos") && !d_kv_pos_ptr.is_null() {
                         ops_ext::rad_llm_gqa_decode_dpos(
@@ -1414,7 +1447,25 @@ impl QwenMtpDrafter {
                 rad_hip::hipMemcpy(v_bytes.as_mut_ptr() as *mut core::ffi::c_void, self.v_cache.ptr, vb, rad_hip::HIP_MEMCPY_DEVICE_TO_HOST);
             }
         }
-        Ok(MtpPrefixSnap { mtp_pos: n, k_bytes, v_bytes })
+        let mut qsa_k_raw = Vec::new();
+        let mut qsa_k_pool = Vec::new();
+        if let Some(ref qsa) = self.qsa {
+            if let Some(Some(ref kvl)) = qsa.kv.first() {
+                let raw_b = n * qsa.idx_dim * 2;
+                let pool_b = (n / qsa.kpool) * qsa.idx_dim * 2;
+                qsa_k_raw = vec![0u8; raw_b];
+                qsa_k_pool = vec![0u8; pool_b];
+                unsafe {
+                    if raw_b > 0 {
+                        rad_hip::hipMemcpy(qsa_k_raw.as_mut_ptr() as *mut core::ffi::c_void, kvl.k_raw.ptr, raw_b, rad_hip::HIP_MEMCPY_DEVICE_TO_HOST);
+                    }
+                    if pool_b > 0 {
+                        rad_hip::hipMemcpy(qsa_k_pool.as_mut_ptr() as *mut core::ffi::c_void, kvl.k_pool.ptr, pool_b, rad_hip::HIP_MEMCPY_DEVICE_TO_HOST);
+                    }
+                }
+            }
+        }
+        Ok(MtpPrefixSnap { mtp_pos: n, k_bytes, v_bytes, qsa_k_raw, qsa_k_pool })
     }
 
     pub fn restore_prefix_snapshot(&mut self, snap: &MtpPrefixSnap) -> Result<()> {
@@ -1434,6 +1485,18 @@ impl QwenMtpDrafter {
                     rad_hip::HIP_MEMCPY_HOST_TO_DEVICE,
                     self.stream,
                 );
+            }
+        }
+        if let Some(ref qsa) = self.qsa {
+            if let Some(Some(ref kvl)) = qsa.kv.first() {
+                unsafe {
+                    if !snap.qsa_k_raw.is_empty() {
+                        rad_hip::hipMemcpyAsync(kvl.k_raw.ptr, snap.qsa_k_raw.as_ptr() as *const core::ffi::c_void, snap.qsa_k_raw.len(), rad_hip::HIP_MEMCPY_HOST_TO_DEVICE, self.stream);
+                    }
+                    if !snap.qsa_k_pool.is_empty() {
+                        rad_hip::hipMemcpyAsync(kvl.k_pool.ptr, snap.qsa_k_pool.as_ptr() as *const core::ffi::c_void, snap.qsa_k_pool.len(), rad_hip::HIP_MEMCPY_HOST_TO_DEVICE, self.stream);
+                    }
+                }
             }
         }
         self.mtp_pos = snap.mtp_pos;

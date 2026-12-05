@@ -523,6 +523,14 @@ impl UBTreeDrafter {
         Ok(())
     }
 
+    pub fn swa_keep_tail(&self) -> Option<usize> {
+        if !self.swa_windows.is_empty() && self.swa_windows.iter().all(|&w| w > 0) {
+            self.swa_windows.iter().copied().max().map(|w| w as usize)
+        } else {
+            None
+        }
+    }
+
     pub fn inject_context(&mut self, concat_feats: &[f32], pos0: usize, n_tok: usize) -> Result<()> {
         if n_tok == 0 {
             return Ok(());

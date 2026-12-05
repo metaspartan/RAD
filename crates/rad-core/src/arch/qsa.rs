@@ -1,0 +1,403 @@
+use anyhow::Result;
+use rad_hip::{DevBuf, HipStream};
+use crate::arch::config::LlmConfig;
+use crate::arch::ops_ext;
+use crate::weights::{dev_alloc, GpuLinear, LinearFormat, WeightSource};
+
+pub struct QsaLayerWeights {
+    pub wq: GpuLinear,
+    pub wk: GpuLinear,
+    pub q_norm: DevBuf,
+    pub k_norm: DevBuf,
+}
+
+pub struct QsaKvLayer {
+    pub k_raw: DevBuf,
+    pub k_pool: DevBuf,
+}
+
+pub struct QsaState {
+    pub n_idx_h: usize,
+    pub idx_dim: usize,
+    pub kpool: usize,
+    pub top_k_blocks: usize,
+    pub max_ctx: usize,
+    pub layers: Vec<Option<QsaLayerWeights>>,
+    pub kv: Vec<Option<QsaKvLayer>>,
+    pub q_f32: DevBuf,
+    pub k_f32: DevBuf,
+    pub q_f16: DevBuf,
+    pub top_blocks: DevBuf,
+    pub n_sel: DevBuf,
+}
+
+impl QsaLayerWeights {
+    pub fn try_load_gguf(src: &WeightSource, prefix: &str, cfg: &LlmConfig) -> Result<Option<Self>> {
+        let qn = format!("{prefix}.indexer.q_proj.weight");
+        let kn = format!("{prefix}.indexer.k_proj.weight");
+        let qnw = format!("{prefix}.indexer.q_norm.weight");
+        let knw = format!("{prefix}.indexer.k_norm.weight");
+        if !src.has_tensor(&qn) || !src.has_tensor(&kn) || !src.has_tensor(&qnw) || !src.has_tensor(&knw) {
+            return Ok(None);
+        }
+        let wq = src.load_linear_gpu(&qn, None, LinearFormat::Q8_0)?;
+        let wk = src.load_linear_gpu(&kn, None, LinearFormat::Q8_0)?;
+        let q_norm = src.load_f32_dev(&qnw)?;
+        let k_norm = src.load_f32_dev(&knw)?;
+        let _ = cfg;
+        Ok(Some(Self { wq, wk, q_norm, k_norm }))
+    }
+
+    pub fn try_load_hf(src: &WeightSource, prefix: &str, cfg: &LlmConfig) -> Result<Option<Self>> {
+        let qn = format!("{prefix}.self_attn.indexer.q_proj.weight");
+        let kn = format!("{prefix}.self_attn.indexer.k_proj.weight");
+        let qnw = format!("{prefix}.self_attn.indexer.q_norm.weight");
+        let knw = format!("{prefix}.self_attn.indexer.k_norm.weight");
+        if !src.has_tensor(&qn) || !src.has_tensor(&kn) || !src.has_tensor(&qnw) || !src.has_tensor(&knw) {
+            return Ok(None);
+        }
+        let wq = src.load_linear_gpu(&qn, None, LinearFormat::Q8_0)?;
+        let wk = src.load_linear_gpu(&kn, None, LinearFormat::Q8_0)?;
+        let q_norm = src.load_f32_dev(&qnw)?;
+        let k_norm = src.load_f32_dev(&knw)?;
+        let _ = cfg;
+        Ok(Some(Self { wq, wk, q_norm, k_norm }))
+    }
+}
+
+impl QsaState {
+    pub fn try_new(
+        src: &WeightSource,
+        cfg: &LlmConfig,
+        is_gguf: bool,
+        lp: &str,
+        layer_offset: usize,
+        n_layers: usize,
+        kv_layer_map: &[usize],
+        n_kv_layers: usize,
+        max_ctx: usize,
+        max_batch: usize,
+    ) -> Result<Option<Self>> {
+        if std::env::var("RAD_NO_QSA").ok().as_deref() == Some("1") {
+            return Ok(None);
+        }
+        let n_idx_h = cfg.indexer_n_head;
+        let idx_dim = cfg.indexer_head_size;
+        let kpool = cfg.indexer_kpool;
+        let top_k = cfg.indexer_top_k;
+        if n_idx_h != 4 || idx_dim != 128 || kpool < 2 || top_k < kpool || (top_k % kpool) != 0 {
+            return Ok(None);
+        }
+        let top_k_blocks = top_k / kpool;
+        let mut layers = Vec::with_capacity(n_layers);
+        let mut any = false;
+        for local_i in 0..n_layers {
+            let gi = layer_offset + local_i;
+            let w = if is_gguf {
+                QsaLayerWeights::try_load_gguf(src, &format!("blk.{gi}"), cfg)?
+            } else {
+                QsaLayerWeights::try_load_hf(src, &format!("{lp}{gi}"), cfg)?
+            };
+            if w.is_some() {
+                any = true;
+            }
+            layers.push(w);
+        }
+        if !any {
+            return Ok(None);
+        }
+        let mut kv: Vec<Option<QsaKvLayer>> = (0..n_kv_layers).map(|_| None).collect();
+        let n_pools = (max_ctx + kpool - 1) / kpool + 4;
+        for local_i in 0..n_layers {
+            if layers[local_i].is_some() {
+                let kv_idx = kv_layer_map[local_i];
+                if kv_idx < kv.len() && kv[kv_idx].is_none() {
+                    kv[kv_idx] = Some(QsaKvLayer {
+                        k_raw: dev_alloc(max_ctx * idx_dim * 2)?,
+                        k_pool: dev_alloc(n_pools * idx_dim * 2)?,
+                    });
+                }
+            }
+        }
+        let q_f32 = dev_alloc(max_batch * n_idx_h * idx_dim * 4)?;
+        let k_f32 = dev_alloc(max_batch * idx_dim * 4)?;
+        let q_f16 = dev_alloc(max_batch * n_idx_h * idx_dim * 2)?;
+        let top_blocks = dev_alloc(max_batch * top_k_blocks * 4)?;
+        let n_sel = dev_alloc(max_batch * 4)?;
+        Ok(Some(Self {
+            n_idx_h,
+            idx_dim,
+            kpool,
+            top_k_blocks,
+            max_ctx,
+            layers,
+            kv,
+            q_f32,
+            k_f32,
+            q_f16,
+            top_blocks,
+            n_sel,
+        }))
+    }
+
+    pub fn try_new_single(
+        src: &WeightSource,
+        cfg: &LlmConfig,
+        is_gguf: bool,
+        prefix: &str,
+        max_ctx: usize,
+        max_batch: usize,
+    ) -> Result<Option<Self>> {
+        if std::env::var("RAD_NO_QSA").ok().as_deref() == Some("1") {
+            return Ok(None);
+        }
+        let n_idx_h = cfg.indexer_n_head;
+        let idx_dim = cfg.indexer_head_size;
+        let kpool = cfg.indexer_kpool;
+        let top_k = cfg.indexer_top_k;
+        if n_idx_h != 4 || idx_dim != 128 || kpool < 2 || top_k < kpool || (top_k % kpool) != 0 {
+            return Ok(None);
+        }
+        let w = if is_gguf {
+            QsaLayerWeights::try_load_gguf(src, prefix, cfg)?
+        } else {
+            QsaLayerWeights::try_load_hf(src, prefix, cfg)?
+        };
+        let Some(w) = w else { return Ok(None) };
+        let top_k_blocks = top_k / kpool;
+        let n_pools = (max_ctx + kpool - 1) / kpool + 4;
+        let kvl = QsaKvLayer {
+            k_raw: dev_alloc(max_ctx * idx_dim * 2)?,
+            k_pool: dev_alloc(n_pools * idx_dim * 2)?,
+        };
+        Ok(Some(Self {
+            n_idx_h,
+            idx_dim,
+            kpool,
+            top_k_blocks,
+            max_ctx,
+            layers: vec![Some(w)],
+            kv: vec![Some(kvl)],
+            q_f32: dev_alloc(max_batch * n_idx_h * idx_dim * 4)?,
+            k_f32: dev_alloc(max_batch * idx_dim * 4)?,
+            q_f16: dev_alloc(max_batch * n_idx_h * idx_dim * 2)?,
+            top_blocks: dev_alloc(max_batch * top_k_blocks * 4)?,
+            n_sel: dev_alloc(max_batch * 4)?,
+        }))
+    }
+
+    pub fn run_prep_k_only(
+        &self,
+        s: HipStream,
+        li: usize,
+        kv_idx: usize,
+        xq_ptr: *const core::ffi::c_void,
+        x_f32_ptr: *const f32,
+        d_pos: *const i32,
+        d_kv_pos: *const i32,
+        b: usize,
+        rope_dim: i32,
+        rope_theta: f32,
+        eps: f32,
+        neox: i32,
+        norm_offset: f32,
+    ) -> Result<()> {
+        let Some(lw) = self.layers.get(li).and_then(|o| o.as_ref()) else { return Ok(()) };
+        let Some(kvl) = self.kv.get(kv_idx).and_then(|o| o.as_ref()) else { return Ok(()) };
+        lw.wk.matmul_prequant(s, xq_ptr, x_f32_ptr, self.k_f32.ptr as *mut f32, b)?;
+        unsafe {
+            ops_ext::rad_llm_qsa_prep(
+                s,
+                self.q_f32.ptr as *const f32,
+                self.k_f32.ptr as *const f32,
+                lw.q_norm.ptr as *const f32,
+                lw.k_norm.ptr as *const f32,
+                kvl.k_raw.ptr as *mut u16,
+                kvl.k_pool.ptr as *mut u16,
+                self.q_f16.ptr as *mut u16,
+                d_pos,
+                d_kv_pos,
+                b as i32,
+                self.n_idx_h as i32,
+                self.idx_dim as i32,
+                self.kpool as i32,
+                rope_dim,
+                self.max_ctx as i32,
+                rope_theta,
+                eps,
+                neox,
+                norm_offset,
+            );
+        }
+        Ok(())
+    }
+
+    pub fn has_layer(&self, li: usize, kv_idx: usize) -> bool {
+        self.layers.get(li).and_then(|o| o.as_ref()).is_some()
+            && self.kv.get(kv_idx).and_then(|o| o.as_ref()).is_some()
+    }
+
+    pub fn run_prep_and_select(
+        &self,
+        s: HipStream,
+        li: usize,
+        kv_idx: usize,
+        xq_ptr: *const core::ffi::c_void,
+        x_f32_ptr: *const f32,
+        d_pos: *const i32,
+        d_kv_pos: *const i32,
+        d_pos0_opt: *const i32,
+        pos0_imm: i32,
+        b: usize,
+        rope_dim: i32,
+        rope_theta: f32,
+        eps: f32,
+        neox: i32,
+        norm_offset: f32,
+        is_tree: bool,
+    ) -> Result<bool> {
+        let lw = match self.layers.get(li).and_then(|o| o.as_ref()) {
+            Some(w) => w,
+            None => return Ok(false),
+        };
+        let kvl = match self.kv.get(kv_idx).and_then(|o| o.as_ref()) {
+            Some(k) => k,
+            None => return Ok(false),
+        };
+        lw.wq.matmul_prequant(s, xq_ptr, x_f32_ptr, self.q_f32.ptr as *mut f32, b)?;
+        lw.wk.matmul_prequant(s, xq_ptr, x_f32_ptr, self.k_f32.ptr as *mut f32, b)?;
+        let rc1 = unsafe {
+            ops_ext::rad_llm_qsa_prep(
+                s,
+                self.q_f32.ptr as *const f32,
+                self.k_f32.ptr as *const f32,
+                lw.q_norm.ptr as *const f32,
+                lw.k_norm.ptr as *const f32,
+                kvl.k_raw.ptr as *mut u16,
+                kvl.k_pool.ptr as *mut u16,
+                self.q_f16.ptr as *mut u16,
+                d_pos,
+                d_kv_pos,
+                b as i32,
+                self.n_idx_h as i32,
+                self.idx_dim as i32,
+                self.kpool as i32,
+                rope_dim,
+                self.max_ctx as i32,
+                rope_theta,
+                eps,
+                neox,
+                norm_offset,
+            )
+        };
+        if rc1 != 0 {
+            return Ok(false);
+        }
+        let rc2 = unsafe {
+            ops_ext::rad_llm_qsa_select_top(
+                s,
+                self.q_f16.ptr as *const u16,
+                kvl.k_pool.ptr as *const u16,
+                d_pos0_opt,
+                pos0_imm,
+                b as i32,
+                self.n_idx_h as i32,
+                self.idx_dim as i32,
+                self.kpool as i32,
+                self.top_k_blocks as i32,
+                self.max_ctx as i32,
+                if is_tree { 1 } else { 0 },
+                self.top_blocks.ptr as *mut i32,
+                self.n_sel.ptr as *mut i32,
+            )
+        };
+        Ok(rc2 == 0)
+    }
+
+    pub fn run_sparse_f16(
+        &self,
+        s: HipStream,
+        q: *const f32,
+        kc: *const u16,
+        vc: *const u16,
+        d_tree_anc: *const u64,
+        out: *mut f32,
+        d_pos0_opt: *const i32,
+        pos0_imm: i32,
+        b: usize,
+        n_head: i32,
+        n_head_kv: i32,
+        dh: i32,
+        softcap: f32,
+        is_tree: bool,
+    ) -> bool {
+        let rc = unsafe {
+            ops_ext::rad_llm_gqa_qsa_f16(
+                s,
+                q,
+                kc,
+                vc,
+                d_tree_anc,
+                self.top_blocks.ptr as *const i32,
+                self.n_sel.ptr as *const i32,
+                out,
+                d_pos0_opt,
+                pos0_imm,
+                b as i32,
+                n_head,
+                n_head_kv,
+                dh,
+                self.max_ctx as i32,
+                self.kpool as i32,
+                self.top_k_blocks as i32,
+                softcap,
+                if is_tree { 1 } else { 0 },
+            )
+        };
+        rc == 0
+    }
+
+    pub fn run_sparse_tq(
+        &self,
+        s: HipStream,
+        q: *const f32,
+        k_tq: *const u32,
+        v_tq: *const u32,
+        d_tree_anc: *const u64,
+        out: *mut f32,
+        d_pos0_opt: *const i32,
+        pos0_imm: i32,
+        b: usize,
+        n_head: i32,
+        n_head_kv: i32,
+        dh: i32,
+        softcap: f32,
+        bits: i32,
+        is_tree: bool,
+    ) -> bool {
+        let rc = unsafe {
+            ops_ext::rad_llm_gqa_qsa_tq(
+                s,
+                q,
+                k_tq,
+                v_tq,
+                d_tree_anc,
+                self.top_blocks.ptr as *const i32,
+                self.n_sel.ptr as *const i32,
+                out,
+                d_pos0_opt,
+                pos0_imm,
+                b as i32,
+                n_head,
+                n_head_kv,
+                dh,
+                self.kpool as i32,
+                self.top_k_blocks as i32,
+                softcap,
+                bits,
+                if is_tree { 1 } else { 0 },
+            )
+        };
+        rc == 0
+    }
+}

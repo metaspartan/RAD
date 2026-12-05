@@ -18,6 +18,8 @@ pub struct StdPrefixSnap {
     pub loop_kv_v: Vec<Vec<u8>>,
     pub loop_conv: Vec<Option<Vec<u8>>>,
     pub loop_gdn: Vec<Option<Vec<u8>>>,
+    pub qsa_k_raw: Vec<Vec<u8>>,
+    pub qsa_k_pool: Vec<Vec<u8>>,
 }
 
 impl StandardLlm {
@@ -122,6 +124,32 @@ impl StandardLlm {
                 }
             }
         }
+        let mut qsa_k_raw = Vec::new();
+        let mut qsa_k_pool = Vec::new();
+        if let Some(ref qsa) = self.qsa {
+            let raw_b = n * qsa.idx_dim * 2;
+            let n_pools = n / qsa.kpool;
+            let pool_b = n_pools * qsa.idx_dim * 2;
+            for kvl_opt in &qsa.kv {
+                if let Some(ref kvl) = kvl_opt {
+                    let mut rb = vec![0u8; raw_b];
+                    let mut pb = vec![0u8; pool_b];
+                    unsafe {
+                        if raw_b > 0 {
+                            rad_hip::hipMemcpy(rb.as_mut_ptr() as *mut core::ffi::c_void, kvl.k_raw.ptr, raw_b, rad_hip::HIP_MEMCPY_DEVICE_TO_HOST);
+                        }
+                        if pool_b > 0 {
+                            rad_hip::hipMemcpy(pb.as_mut_ptr() as *mut core::ffi::c_void, kvl.k_pool.ptr, pool_b, rad_hip::HIP_MEMCPY_DEVICE_TO_HOST);
+                        }
+                    }
+                    qsa_k_raw.push(rb);
+                    qsa_k_pool.push(pb);
+                } else {
+                    qsa_k_raw.push(Vec::new());
+                    qsa_k_pool.push(Vec::new());
+                }
+            }
+        }
         Ok(StdPrefixSnap {
             tokens: tokens.to_vec(),
             kv_k,
@@ -135,6 +163,8 @@ impl StandardLlm {
             loop_kv_v,
             loop_conv,
             loop_gdn,
+            qsa_k_raw,
+            qsa_k_pool,
         })
     }
 
@@ -182,6 +212,20 @@ impl StandardLlm {
                 if let (Some(d), Some(h)) = (dst, src) {
                     unsafe {
                         rad_hip::hipMemcpyAsync(d.ptr, h.as_ptr() as *const core::ffi::c_void, h.len(), rad_hip::HIP_MEMCPY_HOST_TO_DEVICE, s);
+                    }
+                }
+            }
+        }
+        if let Some(ref qsa) = self.qsa {
+            for (kvl_opt, (rb, pb)) in qsa.kv.iter().zip(snap.qsa_k_raw.iter().zip(snap.qsa_k_pool.iter())) {
+                if let Some(ref kvl) = kvl_opt {
+                    unsafe {
+                        if !rb.is_empty() {
+                            rad_hip::hipMemcpyAsync(kvl.k_raw.ptr, rb.as_ptr() as *const core::ffi::c_void, rb.len(), rad_hip::HIP_MEMCPY_HOST_TO_DEVICE, s);
+                        }
+                        if !pb.is_empty() {
+                            rad_hip::hipMemcpyAsync(kvl.k_pool.ptr, pb.as_ptr() as *const core::ffi::c_void, pb.len(), rad_hip::HIP_MEMCPY_HOST_TO_DEVICE, s);
+                        }
                     }
                 }
             }
@@ -302,6 +346,7 @@ impl StandardLlm {
         let mut saved_turn: Option<(StdPrefixSnap, UbtPrefixSnap)> = None;
         let mut off = start_pos;
         let mut last_chunk_len = 1usize;
+        let swa_tail = dr.swa_keep_tail();
         while off < total {
             let mut chunk = (total - off).min(self.max_batch);
             for cp_opt in [checkpoint_pos, turn_checkpoint_pos] {
@@ -312,21 +357,40 @@ impl StandardLlm {
                 }
             }
             let pos_ids: Vec<i32> = (off..off + chunk).map(|i| i as i32).collect();
-            let mut cap: Vec<(usize, Vec<f32>)> = target_layer_ids
-                .iter()
-                .map(|&lid| (lid + 1, Vec::new()))
-                .collect();
-            self.forward_chunk_ext(Some(&tokens[off..off + chunk]), None, &pos_ids, off, None, Some(&mut cap), None)?;
-            let mut concat_feats = vec![0.0f32; chunk * n_cap * n_embd];
-            for t in 0..chunk {
-                let dst_tok = t * n_cap * n_embd;
-                for (ci, (_, buf)) in cap.iter().enumerate() {
-                    let src_off = t * n_embd;
-                    let dst_off = dst_tok + ci * n_embd;
-                    concat_feats[dst_off..dst_off + n_embd].copy_from_slice(&buf[src_off..src_off + n_embd]);
+            let need_ubt = match swa_tail {
+                Some(w) => {
+                    let mut needed = off + chunk + w > total;
+                    for cp_opt in [checkpoint_pos, turn_checkpoint_pos] {
+                        if let Some(cp) = cp_opt {
+                            if off < cp && off + chunk + w > cp {
+                                needed = true;
+                            }
+                        }
+                    }
+                    needed
                 }
+                None => true,
+            };
+            if need_ubt {
+                let mut cap: Vec<(usize, Vec<f32>)> = target_layer_ids
+                    .iter()
+                    .map(|&lid| (lid + 1, Vec::new()))
+                    .collect();
+                self.forward_chunk_ext(Some(&tokens[off..off + chunk]), None, &pos_ids, off, None, Some(&mut cap), None)?;
+                let mut concat_feats = vec![0.0f32; chunk * n_cap * n_embd];
+                for t in 0..chunk {
+                    let dst_tok = t * n_cap * n_embd;
+                    for (ci, (_, buf)) in cap.iter().enumerate() {
+                        let src_off = t * n_embd;
+                        let dst_off = dst_tok + ci * n_embd;
+                        concat_feats[dst_off..dst_off + n_embd].copy_from_slice(&buf[src_off..src_off + n_embd]);
+                    }
+                }
+                dr.inject_context(&concat_feats, off, chunk)?;
+            } else {
+                self.forward_chunk_ext(Some(&tokens[off..off + chunk]), None, &pos_ids, off, None, None, None)?;
+                dr.ctx_len = off + chunk;
             }
-            dr.inject_context(&concat_feats, off, chunk)?;
             off += chunk;
             self.pos = off;
             last_chunk_len = chunk;

@@ -602,6 +602,7 @@ impl StandardLlm {
             hadamard,
             hc,
             ple: None,
+            qsa: None,
             inv_embd,
             rot_lm_head,
             layers,

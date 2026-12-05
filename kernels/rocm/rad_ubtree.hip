@@ -1497,6 +1497,17 @@ extern "C" int rad_rocm_gqa_prefill_dh256_wmma256(
     const int* d_mask, float* out, int pos0, int b_cnt, int n_head, int n_head_kv,
     int swa_window, float softcap, int use_mask
 );
+extern "C" int rad_rocm_gqa_prefill_dh256_fast(
+    hipStream_t s, const float* q, const __half* kc, const __half* vc,
+    const int* d_mask, float* out, int pos0, int b_cnt, int n_head, int n_head_kv,
+    int swa_window, float softcap, int use_mask
+);
+extern "C" int rad_rocm_gqa_tree_splitk_dh256_fast(
+    hipStream_t s, const float* q, const __half* kc, const __half* vc,
+    const uint64_t* d_tree_anc, float* sk_m, float* sk_l, float* sk_o, float* out,
+    const int* d_pos0, int pos0_imm, int b_cnt, int n_head, int n_head_kv,
+    int swa_window, float softcap, int n_splits
+);
 
 extern "C" int rad_llm_gqa_prefill_dh256(
     hipStream_t s, const float* q, const uint16_t* kc, const uint16_t* vc,
@@ -1508,6 +1519,13 @@ extern "C" int rad_llm_gqa_prefill_dh256(
         ensure_ubt_splitk(65536u, 65536u * 256u);
     }
     if (b >= 16 && n_head_kv > 0 && (n_head % n_head_kv) == 0) {
+        int gqa = n_head / n_head_kv;
+        if (gqa == 2 || gqa == 4 || gqa == 8) {
+            return rad_rocm_gqa_prefill_dh256_fast(
+                s, q, reinterpret_cast<const __half*>(kc), reinterpret_cast<const __half*>(vc),
+                d_attn_mask, out, pos0, b, n_head, n_head_kv, swa_window, softcap, use_mask
+            );
+        }
         return rad_rocm_gqa_prefill_dh256_wmma256(
             s, q, reinterpret_cast<const __half*>(kc), reinterpret_cast<const __half*>(vc),
             d_attn_mask, out, pos0, b, n_head, n_head_kv, swa_window, softcap, use_mask
@@ -1541,17 +1559,17 @@ int rad_llm_gqa_tree(
     int span = pos0 + b;
     if (swa_window > 0 && span > swa_window) span = swa_window;
     if (dh == 256 && b >= 2 && span >= 256 && (n_head % n_head_kv) == 0) {
-        int n_qblk = (gqa * b + 127) / 128;
-        int n_splits = (span >= 8192 && n_head_kv * n_qblk <= 16) ? 64 : ((span >= 2048 && n_head_kv * n_qblk <= 16) ? 32 : ((span >= 512 && n_head_kv * n_qblk <= 16) ? 16 : 8));
+        int n_qblk = (gqa * b + 63) / 64;
+        int n_splits = (span >= 32768 && b <= 8 && n_head_kv * n_qblk <= 16) ? 256
+            : ((span >= 8192 && n_head_kv * n_qblk <= 16) ? 128
+            : ((span >= 2048 && n_head_kv * n_qblk <= 16) ? 64
+            : ((span >= 512 && n_head_kv * n_qblk <= 16) ? 16 : 8)));
         size_t need_ml = (size_t)b * (size_t)n_head * (size_t)n_splits;
         ensure_ubt_splitk(need_ml, need_ml * 256u);
-        rad_rocm_gqa_tree_splitk_dh256_wmma(
+        rad_rocm_gqa_tree_splitk_dh256_fast(
             s, q, (const __half*)kc, (const __half*)vc, d_tree_anc,
-            g_ubt_sk_m, g_ubt_sk_l, g_ubt_sk_o, nullptr, pos0, b, n_head, n_head_kv,
+            g_ubt_sk_m, g_ubt_sk_l, g_ubt_sk_o, out, nullptr, pos0, b, n_head, n_head_kv,
             swa_window, softcap, n_splits
-        );
-        rad_llm_gqa_tree_splitk_reduce_k<<<dim3(n_head, b), dim3(256), 0, s>>>(
-            g_ubt_sk_m, g_ubt_sk_l, g_ubt_sk_o, out, n_head, 256, n_splits
         );
         return 0;
     }
@@ -1609,8 +1627,11 @@ int rad_llm_gqa_tree_dpos(
     int ny = (gqa * b + 7) / 8;
     int max_span = (swa_window > 0 && max_ctx > swa_window) ? swa_window : max_ctx;
     if (dh == 256 && b >= 2 && max_span >= 256 && (n_head % n_head_kv) == 0) {
-        int n_qblk = (gqa * b + 127) / 128;
-        int n_splits = (max_span >= 8192 && n_head_kv * n_qblk <= 16) ? 64 : ((max_span >= 2048 && n_head_kv * n_qblk <= 16) ? 32 : ((n_head_kv * n_qblk <= 16) ? 16 : 8));
+        int n_qblk = (gqa * b + 63) / 64;
+        int n_splits = (max_span >= 32768 && b <= 8 && n_head_kv * n_qblk <= 16) ? 256
+            : ((max_span >= 8192 && n_head_kv * n_qblk <= 16) ? 128
+            : ((max_span >= 2048 && n_head_kv * n_qblk <= 16) ? 64
+            : ((n_head_kv * n_qblk <= 16) ? 16 : 8)));
         size_t need_ml = (size_t)b * (size_t)n_head * (size_t)n_splits;
         size_t need_o = need_ml * 256u;
         hipStreamCaptureStatus cap_st = hipStreamCaptureStatusNone;
@@ -1619,13 +1640,10 @@ int rad_llm_gqa_tree_dpos(
             ensure_ubt_splitk(need_ml, need_o);
         }
         if (g_ubt_sk_cap_ml >= need_ml && g_ubt_sk_cap_o >= need_o && g_ubt_sk_m && g_ubt_sk_l && g_ubt_sk_o) {
-            rad_rocm_gqa_tree_splitk_dh256_wmma(
+            rad_rocm_gqa_tree_splitk_dh256_fast(
                 s, q, (const __half*)kc, (const __half*)vc, d_tree_anc,
-                g_ubt_sk_m, g_ubt_sk_l, g_ubt_sk_o, d_pos0, 0, b, n_head, n_head_kv,
+                g_ubt_sk_m, g_ubt_sk_l, g_ubt_sk_o, out, d_pos0, 0, b, n_head, n_head_kv,
                 swa_window, softcap, n_splits
-            );
-            rad_llm_gqa_tree_splitk_reduce_k<<<dim3(n_head, b), dim3(256), 0, s>>>(
-                g_ubt_sk_m, g_ubt_sk_l, g_ubt_sk_o, out, n_head, 256, n_splits
             );
             return 0;
         }

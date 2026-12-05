@@ -114,8 +114,10 @@ impl StandardLlm {
         layer_swa: i32,
         use_mask: i32,
         is_decode: bool,
+        qsa_ready: bool,
     ) {
         let use_tq = self.kv_tq_bits > 0 && use_mask == 0;
+        let d_p0 = if is_decode && self.graph_capturing { self.d_kv_pos.ptr as *const i32 } else { std::ptr::null() };
         unsafe {
             ops_ext::rad_llm_qk_norm_rope_kv(
                 s,
@@ -153,6 +155,13 @@ impl StandardLlm {
                     self.cfg.head_dim as i32,
                     self.kv_tq_bits,
                 );
+                if qsa_ready {
+                    if let Some(ref qsa) = self.qsa {
+                        if qsa.run_sparse_tq(s, self.q_buf.ptr as *const f32, self.kv[kv_idx].k.ptr as *const u32, self.kv[kv_idx].v.ptr as *const u32, std::ptr::null(), self.attn_out.ptr as *mut f32, d_p0, kv_pos0 as i32, b, self.cfg.n_head as i32, self.cfg.n_head_kv as i32, self.cfg.head_dim as i32, self.cfg.attn_logit_softcap, self.kv_tq_bits, false) {
+                            return;
+                        }
+                    }
+                }
                 if is_decode && self.graph_capturing {
                     ops_ext::rad_llm_gqa_batch_tq_dpos(
                         s,
@@ -205,6 +214,7 @@ impl StandardLlm {
                         0,
                     );
                 }
+            } else if qsa_ready && self.qsa.as_ref().map(|qsa| qsa.run_sparse_f16(s, self.q_buf.ptr as *const f32, self.kv[kv_idx].k.ptr as *const u16, self.kv[kv_idx].v.ptr as *const u16, std::ptr::null(), self.attn_out.ptr as *mut f32, d_p0, kv_pos0 as i32, b, self.cfg.n_head as i32, self.cfg.n_head_kv as i32, self.cfg.head_dim as i32, self.cfg.attn_logit_softcap, false)).unwrap_or(false) {
             } else if is_decode && self.graph_capturing {
                 ops_ext::rad_llm_gqa_decode_dpos(
                     s,
@@ -986,6 +996,13 @@ impl StandardLlm {
                     }
                     let qn_ptr = layer.q_norm.as_ref().map(|d| d.ptr as *const f32).unwrap_or(std::ptr::null());
                     let kn_ptr = layer.k_norm.as_ref().map(|d| d.ptr as *const f32).unwrap_or(std::ptr::null());
+                    let qsa_tree_ready = if layer_swa == 0 {
+                        if let Some(ref qsa) = self.qsa {
+                            let d_p0 = if use_dpos { self.d_kv_pos.ptr as *const i32 } else { std::ptr::null() };
+                            qsa.run_prep_and_select(s, li, kv_idx, self.xq_buf.ptr, attn_x_ptr, self.d_pos.ptr as *const i32, self.d_kv_pos.ptr as *const i32, d_p0, pos0 as i32, b, layer_rope_dim, layer_theta, self.cfg.rms_eps, layer_neox, self.cfg.norm_weight_offset, true)?
+                        } else { false }
+                    } else { false };
+                    let d_p0_tree = if use_dpos { self.d_kv_pos.ptr as *const i32 } else { std::ptr::null() };
                     unsafe {
                         let use_tq = self.kv_tq_bits > 0;
                         ops_ext::rad_llm_qk_norm_rope_kv(
@@ -1024,7 +1041,8 @@ impl StandardLlm {
                                 self.cfg.head_dim as i32,
                                 self.kv_tq_bits,
                             );
-                            if use_dpos {
+                            if qsa_tree_ready && self.qsa.as_ref().map(|qsa| qsa.run_sparse_tq(s, self.q_buf.ptr as *const f32, self.kv[kv_idx].k.ptr as *const u32, self.kv[kv_idx].v.ptr as *const u32, d_anc_ptr, self.attn_out.ptr as *mut f32, d_p0_tree, pos0 as i32, b, self.cfg.n_head as i32, self.cfg.n_head_kv as i32, self.cfg.head_dim as i32, self.cfg.attn_logit_softcap, self.kv_tq_bits, true)).unwrap_or(false) {
+                            } else if use_dpos {
                                 ops_ext::rad_llm_gqa_batch_tq_dpos(
                                     s,
                                     self.q_buf.ptr as *const f32,
@@ -1061,6 +1079,7 @@ impl StandardLlm {
                                     1,
                                 );
                             }
+                        } else if qsa_tree_ready && self.qsa.as_ref().map(|qsa| qsa.run_sparse_f16(s, self.q_buf.ptr as *const f32, self.kv[kv_idx].k.ptr as *const u16, self.kv[kv_idx].v.ptr as *const u16, d_anc_ptr, self.attn_out.ptr as *mut f32, d_p0_tree, pos0 as i32, b, self.cfg.n_head as i32, self.cfg.n_head_kv as i32, self.cfg.head_dim as i32, self.cfg.attn_logit_softcap, true)).unwrap_or(false) {
                         } else if use_dpos {
                             ops_ext::rad_llm_gqa_tree_dpos(
                                 s,

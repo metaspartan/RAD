@@ -346,7 +346,17 @@ impl LlmConfig {
         let indexer_n_head = g.kv_u64(&format!("{p}.attention.indexer.head_count")).unwrap_or(0) as usize;
         let indexer_head_size = g.kv_u64(&format!("{p}.attention.indexer.key_length")).unwrap_or(0) as usize;
         let indexer_top_k = g.kv_u64(&format!("{p}.attention.indexer.top_k")).unwrap_or(0) as usize;
-        let indexer_kpool = g.kv_u64(&format!("{p}.attention.indexer.kpool")).unwrap_or(1) as usize;
+        let mut indexer_kpool = g.kv_u64(&format!("{p}.attention.indexer.kpool")).unwrap_or(0) as usize;
+        if indexer_kpool == 0 {
+            if let Some(cr) = g.kv_u32_arr(&format!("{p}.attention.compress_ratios")) {
+                if let Some(&v) = cr.iter().find(|&&x| x > 0) {
+                    indexer_kpool = v as usize;
+                }
+            }
+        }
+        if indexer_kpool == 0 {
+            indexer_kpool = 1;
+        }
         let swiglu_clamp = g.kv_f32(&format!("{p}.swiglu_clamp_exp")).unwrap_or(0.0);
         let swiglu_alpha = g.kv_f32(&format!("{p}.swiglu_alpha")).unwrap_or(1.0);
         let norm_weight_offset = if arch == ArchKind::Gemma || g.kv_bool(&format!("{p}.use_gemma_norm")).unwrap_or(false) { 1.0 } else { norm_weight_offset };
@@ -701,10 +711,29 @@ impl LlmConfig {
                 layer_is_linear[li] = full_int > 0 && ((li + 1) % full_int) != 0;
             }
         }
-        let indexer_n_head = tc.get("index_n_heads").or_else(|| tc.get("indexer_n_head")).and_then(|v| v.as_u64()).unwrap_or(0) as usize;
-        let indexer_head_size = tc.get("index_head_dim").or_else(|| tc.get("indexer_head_size")).and_then(|v| v.as_u64()).unwrap_or(0) as usize;
-        let indexer_top_k = tc.get("index_topk").or_else(|| tc.get("indexer_top_k")).and_then(|v| v.as_u64()).unwrap_or(0) as usize;
-        let indexer_kpool = tc.get("indexer_kpool").and_then(|v| v.as_u64()).unwrap_or(1) as usize;
+        let indexer_n_head = tc
+            .get("index_n_heads")
+            .or_else(|| tc.get("indexer_n_heads"))
+            .or_else(|| tc.get("indexer_n_head"))
+            .and_then(|v| v.as_u64())
+            .unwrap_or(0) as usize;
+        let indexer_head_size = tc
+            .get("index_head_dim")
+            .or_else(|| tc.get("indexer_head_dim"))
+            .or_else(|| tc.get("indexer_head_size"))
+            .and_then(|v| v.as_u64())
+            .unwrap_or(0) as usize;
+        let indexer_top_k = tc
+            .get("index_topk")
+            .or_else(|| tc.get("indexer_budget"))
+            .or_else(|| tc.get("indexer_top_k"))
+            .and_then(|v| v.as_u64())
+            .unwrap_or(0) as usize;
+        let indexer_kpool = tc
+            .get("indexer_kpool")
+            .or_else(|| tc.get("indexer_compress_ratio"))
+            .and_then(|v| v.as_u64())
+            .unwrap_or(1) as usize;
         let swiglu_clamp = tc
             .get("swiglu_clamp")
             .or_else(|| tc.get("swiglu_limit"))

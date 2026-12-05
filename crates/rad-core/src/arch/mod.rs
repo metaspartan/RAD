@@ -8,6 +8,7 @@ pub mod ops_ext;
 pub mod ple;
 pub mod prefix_cache;
 pub mod q4hc;
+pub mod qsa;
 pub mod standard;
 pub mod standard_multi;
 pub mod standard_tree;

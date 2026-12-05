@@ -1223,36 +1223,37 @@ __global__ void rocm_gqa_decode_dpos_splitk_reduce_k(
     O[(size_t)h * 256u + tid] = acc * sm_inv;
 }
 
+extern "C" int rad_rocm_gqa_decode_fp16_fast_dh256(
+    hipStream_t s, const float* q, const __half* kc, const __half* vc,
+    const int* d_pos, int seq_len_arg,
+    float* sk_m, float* sk_l, float* sk_o, float* out,
+    int n_head, int n_head_kv, int max_ctx, int swa_window, float softcap, int n_splits
+);
+
 extern "C" int rad_rocm_gqa_decode_splitk_dh256(hipStream_t s, const float* q, const uint16_t* kc, const uint16_t* vc, float* out, int seq_len, int n_head, int n_head_kv, int max_ctx, int swa_window, float softcap) {
     int gqa = (n_head_kv > 0) ? (n_head / n_head_kv) : 99;
     int eff = (swa_window > 0 && seq_len > swa_window) ? swa_window : seq_len;
-    if (gqa < 1 || gqa > 8 || eff < 512) return 1;
-    int n_splits = (eff >= 16384) ? 64 : ((eff >= 4096) ? 32 : 16);
+    if (gqa < 1 || gqa > 16 || eff < 256) return 1;
+    int n_splits = (eff >= 32768) ? 256 : ((eff >= 8192) ? 128 : ((eff >= 2048) ? 64 : 16));
     size_t need_ml = (size_t)n_head * (size_t)n_splits;
     if (!rocm_ensure_dpos_splitk(s, need_ml, need_ml * 256u)) return 1;
-    rocm_gqa_decode_dpos_splitk_dh256_k<<<dim3(n_head_kv, n_splits), dim3(gqa * 32), 0, s>>>(
-        q, reinterpret_cast<const __half*>(kc), reinterpret_cast<const __half*>(vc),
-        nullptr, seq_len, g_dpos_sk_m, g_dpos_sk_l, g_dpos_sk_o,
+    return rad_rocm_gqa_decode_fp16_fast_dh256(
+        s, q, reinterpret_cast<const __half*>(kc), reinterpret_cast<const __half*>(vc),
+        nullptr, seq_len, g_dpos_sk_m, g_dpos_sk_l, g_dpos_sk_o, out,
         n_head, n_head_kv, max_ctx, swa_window, softcap, n_splits);
-    rocm_gqa_decode_dpos_splitk_reduce_k<<<dim3(n_head), dim3(256), 0, s>>>(
-        g_dpos_sk_m, g_dpos_sk_l, g_dpos_sk_o, out, n_head, n_splits);
-    return 0;
 }
 
 extern "C" int rad_llm_gqa_decode_dpos(hipStream_t s, const float* q, const uint16_t* kc, const uint16_t* vc, float* out, const int* d_pos, int n_head, int n_head_kv, int dh, int max_ctx, int swa_window, float softcap) {
     int gqa = (n_head_kv > 0) ? (n_head / n_head_kv) : 99;
     int eff_max = (swa_window > 0 && max_ctx > swa_window) ? swa_window : max_ctx;
-    if (dh == 256 && gqa >= 1 && gqa <= 8 && eff_max >= 512) {
-        int n_splits = (eff_max >= 16384) ? 64 : ((eff_max >= 4096) ? 32 : 16);
+    if (dh == 256 && gqa >= 1 && gqa <= 16 && eff_max >= 256) {
+        int n_splits = (eff_max >= 32768) ? 256 : ((eff_max >= 8192) ? 128 : ((eff_max >= 2048) ? 64 : 16));
         size_t need_ml = (size_t)n_head * (size_t)n_splits;
         if (rocm_ensure_dpos_splitk(s, need_ml, need_ml * 256u)) {
-            rocm_gqa_decode_dpos_splitk_dh256_k<<<dim3(n_head_kv, n_splits), dim3(gqa * 32), 0, s>>>(
-                q, reinterpret_cast<const __half*>(kc), reinterpret_cast<const __half*>(vc),
-                d_pos, 0, g_dpos_sk_m, g_dpos_sk_l, g_dpos_sk_o,
+            return rad_rocm_gqa_decode_fp16_fast_dh256(
+                s, q, reinterpret_cast<const __half*>(kc), reinterpret_cast<const __half*>(vc),
+                d_pos, 0, g_dpos_sk_m, g_dpos_sk_l, g_dpos_sk_o, out,
                 n_head, n_head_kv, max_ctx, swa_window, softcap, n_splits);
-            rocm_gqa_decode_dpos_splitk_reduce_k<<<dim3(n_head), dim3(256), 0, s>>>(
-                g_dpos_sk_m, g_dpos_sk_l, g_dpos_sk_o, out, n_head, n_splits);
-            return 0;
         }
     }
     rocm_gqa_decode_dpos_k<<<dim3(n_head), dim3(256), 0, s>>>(

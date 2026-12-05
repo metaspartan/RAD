@@ -7,6 +7,7 @@ use crate::arch::mla::{self, MlaAttn};
 use crate::arch::ops_ext;
 use crate::arch::ple::PleState;
 use crate::arch::q4hc::{self, HcState};
+use crate::arch::qsa::QsaState;
 use crate::ops;
 use crate::weights::{dev_alloc, dev_copy_from, dev_copy_to_host, GpuLinear, LinearFormat, WeightSource};
 
@@ -90,6 +91,7 @@ pub struct StandardLlm {
     pub(super) hadamard: Option<HadamardCtx>,
     pub(super) hc: Option<HcState>,
     pub(super) ple: Option<PleState>,
+    pub(super) qsa: Option<QsaState>,
     pub(super) inv_embd: bool,
     pub(super) rot_lm_head: bool,
     pub(super) layers: Vec<StdLayer>,
@@ -657,6 +659,8 @@ impl StandardLlm {
         let xq_bytes = max_batch * (max_q8_dim / 32) * 40;
         let hc = HcState::try_load(&src, &cfg, lin_fmt, max_batch)?;
         let ple = PleState::try_load(&src, &cfg, lin_fmt, max_batch)?;
+        let kv_map: Vec<usize> = (0..layers.len()).map(|i| if load_lm_head { i } else { 0 }).collect();
+        let qsa = QsaState::try_new(&src, &cfg, is_gguf, &lp, 0, layers.len(), &kv_map, kv.len(), max_ctx, max_batch)?;
         let has_stacked_moe = layers.iter().any(|l| matches!(l.ffn, StdFfn::MoeStacked(_)));
         let stacked_moe_scratch = if has_stacked_moe {
             Some(q4hc::StackedMoeScratch::new(max_batch, cfg.n_expert_used.max(1), cfg.n_ff_exp.max(32))?)
@@ -725,6 +729,7 @@ impl StandardLlm {
             hadamard,
             hc,
             ple,
+            qsa,
             inv_embd,
             rot_lm_head,
             layers,
@@ -1487,6 +1492,12 @@ impl StandardLlm {
                         }
                         let qn_ptr = layer.q_norm.as_ref().map(|d| d.ptr as *const f32).unwrap_or(std::ptr::null());
                         let kn_ptr = layer.k_norm.as_ref().map(|d| d.ptr as *const f32).unwrap_or(std::ptr::null());
+                        let qsa_ready = if use_mask == 0 && layer_swa == 0 {
+                            if let Some(ref qsa) = self.qsa {
+                                let d_p0 = if is_decode && self.graph_capturing { self.d_kv_pos.ptr as *const i32 } else { std::ptr::null() };
+                                qsa.run_prep_and_select(s, li, kv_idx, self.xq_buf.ptr, attn_x_ptr, self.d_pos.ptr as *const i32, self.d_kv_pos.ptr as *const i32, d_p0, kv_pos0 as i32, b, layer_rope_dim, layer_theta, self.cfg.rms_eps, layer_neox, self.cfg.norm_weight_offset, false)?
+                            } else { false }
+                        } else { false };
                         let mut wo_q8_ready = false;
                         self.run_kv_store_and_attn(
                             s,
@@ -1501,6 +1512,7 @@ impl StandardLlm {
                             layer_swa,
                             use_mask,
                             is_decode,
+                            qsa_ready,
                         );
                         unsafe {
                             #[cfg_attr(not(target_os = "macos"), allow(unused_mut))]
@@ -1584,6 +1596,7 @@ impl StandardLlm {
                             layer_swa,
                             use_mask,
                             is_decode,
+                            false,
                         );
                         mla_a.wo.matmul(s, self.attn_out.ptr as *const f32, self.xq_buf.ptr, self.proj_out.ptr as *mut f32, b)?;
                     }

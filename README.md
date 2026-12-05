@@ -6,11 +6,11 @@
 
 ![Qwen4-35B-A3B Single-Card AMD R9700 Context-Length Scaling (0.6K to 124K Tokens)](assets/rad_qwen4_r9700_scaling.png)
 
-## Highlights (`v0.60.0`)
+## Highlights (`v0.61.0`)
 
 | Hardware | Model / Workload | Single-User | Multi-User / Long-Context / Prefill |
 | --- | --- | --- | --- |
-| **AMD R9700** | **Qwen4-35B-A3B** (DFlash 2 + Suffix + 4-Warp WMMA128 TQ3 + Zero-Atomic MoE + Multi-Token `hc_down`) | **`394.3`** Code Edit (**`396.2`** `--suffix` 0-VRAM) / **`347.8`** Math / **`156.8`** AR (`+6.6%`) | **`485.4 tok/s`** `B=4` TQ3 (`+65.8%`, `8.2 ms` ITL) · **`684.1`** `B=8` TQ3 / **`744.6`** FP16 · **`6,644`** `pp2048` (`+9.0%`) |
+| **AMD R9700** | **Qwen4-35B-A3B** (Native QSA Block-Union Sparse + DFlash 2 + Suffix + 4-Warp WMMA128 TQ3 + Zero-Atomic MoE) | **`394.3`** Code Edit (**`396.2`** `--suffix` 0-VRAM) / **`347.8`** Math / **`156.8`** AR (`138.7` @ `124K`, `-7.9%`) | **`124K` Flat Scaling:** **`195.3`** DFlash 2 TQ3 / **`183.5`** FP16 / **`169.5`** MTP-3 / **`4.49K`** PP (`27.9s` TTFT, `2.15x`) · **`485.4`** `B=4` / **`744.6`** `B=8` · **`6,644`** `pp2048` |
 | **Apple M5 Max** | **Qwen4-35B-A3B** (Metal 4.1 NAX + DFlash 2 + HC-MTP) | **`283.4`** Code / **`290.5`** Math / **`349.3 tok/s`** Rewrite (`133.9` AR) | **`604.6 tok/s`** `B=8` (`365.4` `B=4`, **`4,479`** `pp2048`, `31.5 ms` TTFT) |
 | **Apple M4 Pro** | **Qwen4-35B-A3B** / **LFM3-1.7B** (Metal 4 + 6G-FLOPs MPS Gate + Non-NAX FP16 GEMV) | **`162.8`** AR / **`571.8 tok/s`** Suffix Rewrite (`LFM3`) · **`155.9`** Rewrite (`Qwen4`) | **`1,748`** `pp512` (`+57%`) / **`2,787`** `pp2048` / **`712.1`** `B=8` (`LFM3`) |
 | **NVIDIA DGX Spark** | **Qwen4-35B-A3B** (CUDA `sm_121` WMMA + Multi-Token `hc_down` + DFlash 2 + CUDA Graphs) | **`201.2`** Code (`4.86x` vs TensorFold) / **`217.1 tok/s`** Rewrite | **`338.5 tok/s`** `B=8` (`223.6` `B=4`, **`1,773`** `pp2048`) |
