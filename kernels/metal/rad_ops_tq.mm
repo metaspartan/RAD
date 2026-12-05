@@ -41,6 +41,46 @@ struct TqBatchParams {
     int has_anc;
 };
 
+extern "C" int hipMalloc(void** ptr, size_t size);
+extern "C" int hipFree(void* ptr);
+
+struct TqBatchSplitParams {
+    int pos0;
+    int b_cnt;
+    int n_head;
+    int n_head_kv;
+    int dh;
+    int swa_window;
+    float softcap;
+    int bits;
+    int is_tree;
+    int has_anc;
+    int n_splits;
+};
+
+static void* g_mtl_tq_sk_m = nullptr;
+static void* g_mtl_tq_sk_l = nullptr;
+static void* g_mtl_tq_sk_o = nullptr;
+static size_t g_mtl_tq_sk_cap_ml = 0;
+static size_t g_mtl_tq_sk_cap_o = 0;
+
+static void ensure_mtl_tq_splitk(size_t need_ml, size_t need_o) {
+    if (need_ml > g_mtl_tq_sk_cap_ml) {
+        if (g_mtl_tq_sk_m) hipFree(g_mtl_tq_sk_m);
+        if (g_mtl_tq_sk_l) hipFree(g_mtl_tq_sk_l);
+        size_t alloc_ml = need_ml < (4ULL * 16ULL * 64ULL) ? (4ULL * 16ULL * 64ULL) : need_ml;
+        hipMalloc(&g_mtl_tq_sk_m, alloc_ml * sizeof(float));
+        hipMalloc(&g_mtl_tq_sk_l, alloc_ml * sizeof(float));
+        g_mtl_tq_sk_cap_ml = alloc_ml;
+    }
+    if (need_o > g_mtl_tq_sk_cap_o) {
+        if (g_mtl_tq_sk_o) hipFree(g_mtl_tq_sk_o);
+        size_t alloc_o = need_o < (4ULL * 16ULL * 64ULL * 256ULL) ? (4ULL * 16ULL * 64ULL * 256ULL) : need_o;
+        hipMalloc(&g_mtl_tq_sk_o, alloc_o * sizeof(float));
+        g_mtl_tq_sk_cap_o = alloc_o;
+    }
+}
+
 struct TqCompactParams {
     int pos0;
     int n_head_kv;
@@ -62,11 +102,21 @@ int rad_llm_tq_store_kv(
     return 0;
 }
 
+int rad_llm_gqa_batch_tq(
+    hipStream_t s, const float* q, const uint32_t* k_tq, const uint32_t* v_tq,
+    const uint64_t* d_tree_anc, float* out, int pos0, int b,
+    int n_head, int n_head_kv, int dh, int swa_window, float softcap, int bits, int is_tree
+);
+
 int rad_llm_gqa_decode_tq(
     hipStream_t s, const float* q, const uint32_t* k_tq, const uint32_t* v_tq,
     float* out, int seq_len, int n_head, int n_head_kv, int dh,
     int swa_window, float softcap, int bits
 ) {
+    int eff_len = (swa_window > 0 && seq_len > swa_window) ? swa_window : seq_len;
+    if (eff_len >= 256 && n_head >= n_head_kv && (n_head % n_head_kv) == 0 && (dh == 64 || dh == 128 || dh == 256)) {
+        return rad_llm_gqa_batch_tq(s, q, k_tq, v_tq, nullptr, out, seq_len - 1, 1, n_head, n_head_kv, dh, swa_window, softcap, bits, 0);
+    }
     TqDecodeParams p{seq_len, n_head, n_head_kv, dh, swa_window, softcap, bits};
     const void* bufs[4] = {q, k_tq, v_tq, out};
     rad_mtl_dispatch(s, "mtl_llm_gqa_decode_tq", (uint32_t)n_head, 1, 1, 128, 1, 1, bufs, 4, &p, sizeof(p));
@@ -79,6 +129,20 @@ int rad_llm_gqa_batch_tq(
     int n_head, int n_head_kv, int dh, int swa_window, float softcap, int bits, int is_tree
 ) {
     int gqa = n_head / n_head_kv;
+    int span = pos0 + b;
+    if (swa_window > 0 && span > swa_window) span = swa_window;
+    if (span >= 256 && b <= 32 && (dh == 64 || dh == 128 || dh == 256)) {
+        int n_splits = (span >= 16384 && b <= 8) ? 128 : (span >= 8192 ? 64 : (span >= 2048 ? 32 : (span >= 512 ? 16 : 8)));
+        size_t need_ml = (size_t)b * (size_t)n_head * (size_t)n_splits;
+        ensure_mtl_tq_splitk(need_ml, need_ml * (size_t)dh);
+        uint32_t ny_s = (uint32_t)((gqa * b + 7) / 8);
+        TqBatchSplitParams p{pos0, b, n_head, n_head_kv, dh, swa_window, softcap, bits, is_tree, d_tree_anc != nullptr ? 1 : 0, n_splits};
+        const void* b1[7] = {q, k_tq, v_tq, d_tree_anc ? (const void*)d_tree_anc : (const void*)q, g_mtl_tq_sk_m, g_mtl_tq_sk_l, g_mtl_tq_sk_o};
+        rad_mtl_dispatch(s, "mtl_llm_gqa_batch_tq_splitk", (uint32_t)n_head_kv, ny_s, (uint32_t)n_splits, 256, 1, 1, b1, 7, &p, sizeof(p));
+        const void* b2[4] = {g_mtl_tq_sk_m, g_mtl_tq_sk_l, g_mtl_tq_sk_o, out};
+        rad_mtl_dispatch(s, "mtl_llm_gqa_tq_splitk_reduce", (uint32_t)n_head, (uint32_t)b, 1, 32, 1, 1, b2, 4, &p, sizeof(p));
+        return 0;
+    }
     uint32_t ny = (uint32_t)((gqa * b + 3) / 4);
     TqBatchParams p{pos0, b, n_head, n_head_kv, dh, swa_window, softcap, bits, is_tree, d_tree_anc != nullptr ? 1 : 0};
     const void* bufs[5] = {q, k_tq, v_tq, d_tree_anc ? (const void*)d_tree_anc : (const void*)q, out};

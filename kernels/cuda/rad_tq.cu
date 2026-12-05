@@ -488,7 +488,243 @@ extern "C" __global__ void rad_llm_tq_compact_tree_k(
     }
 }
 
+static __device__ __forceinline__ float tq3_decode_bits(uint32_t w0, uint32_t w1, uint32_t w2, uint32_t lmask) {
+    bool neg = (w2 & lmask) == 0u;
+    bool x0 = ((w0 & lmask) != 0u) ^ neg;
+    bool x1 = ((w1 & lmask) != 0u) ^ neg;
+    float mag = x1 ? (x0 ? 2.15194f : 1.34391f) : (x0 ? 0.75601f : 0.24509f);
+    return neg ? -mag : mag;
+}
+
+static __device__ __forceinline__ float tq4_decode_bits(uint32_t w0, uint32_t w1, uint32_t w2, uint32_t w3, uint32_t lmask) {
+    bool neg = (w3 & lmask) == 0u;
+    bool x0 = ((w0 & lmask) != 0u) ^ neg;
+    bool x1 = ((w1 & lmask) != 0u) ^ neg;
+    bool x2 = ((w2 & lmask) != 0u) ^ neg;
+    float lo = x1 ? (x0 ? 0.94234f : 0.65676f) : (x0 ? 0.38805f : 0.12840f);
+    float hi = x1 ? (x0 ? 2.73259f : 2.06902f) : (x0 ? 1.61805f : 1.25615f);
+    float mag = x2 ? hi : lo;
+    return neg ? -mag : mag;
+}
+
+template <int DL, int BITS>
+__global__ void rad_llm_gqa_batch_tq_splitk_k(
+    const float* __restrict__ q,
+    const uint32_t* __restrict__ k_tq,
+    const uint32_t* __restrict__ v_tq,
+    const uint64_t* __restrict__ d_tree_anc,
+    float* __restrict__ sk_m,
+    float* __restrict__ sk_l,
+    float* __restrict__ sk_o,
+    int pos0, int b_cnt, int n_head, int n_head_kv, int dh,
+    int swa_window, float softcap, int is_tree, int n_splits
+) {
+    int kh = blockIdx.x;
+    int sp = blockIdx.z;
+    int gqa = n_head / n_head_kv;
+    int total_q = gqa * b_cnt;
+    int tid = threadIdx.x;
+    int wid = tid >> 5;
+    int lane = tid & 31;
+    int qi = blockIdx.y * 8 + wid;
+    bool active = (kh < n_head_kv && qi < total_q);
+    int t = active ? (qi / gqa) : 0;
+    int h = active ? (kh * gqa + (qi % gqa)) : 0;
+    int end_all = pos0 + b_cnt;
+    int start_all = (swa_window > 0 && end_all > swa_window) ? (end_all - swa_window) : 0;
+    int span = end_all - start_all;
+    int chunk = (span + n_splits - 1) / n_splits;
+    int s_beg = start_all + sp * chunk;
+    int s_end = min(end_all, s_beg + chunk);
+    int q_end = is_tree ? end_all : (pos0 + t + 1);
+    int q_start = (swa_window > 0 && q_end > swa_window) ? (q_end - swa_window) : 0;
+    float inv_sqrt_d = rsqrtf((float)dh);
+    const float LOG2E = 1.4426950408889634f;
+    float q_scale = inv_sqrt_d * (softcap > 0.0f ? 1.0f : LOG2E);
+    uint64_t anc = (active && is_tree && d_tree_anc != nullptr) ? d_tree_anc[t] : ~0ULL;
+    uint32_t lmask = 1u << lane;
+
+    float q1[DL];
+    float q2[DL];
+    float o_reg[DL];
+    if (active) {
+        const float* qh = q + ((size_t)t * n_head + h) * dh;
+#pragma unroll
+        for (int i = 0; i < DL; ++i) {
+            int d = lane * DL + i;
+            q1[i] = qh[d] * q_scale * tq_sign(d, 0x51a7c3d9u);
+            o_reg[i] = 0.0f;
+        }
+        tq_fwht_warp<DL>(q1, lane, inv_sqrt_d);
+#pragma unroll
+        for (int i = 0; i < DL; ++i) {
+            int d = lane * DL + i;
+            q2[i] = q1[i] * tq_sign(d, 0xa3f19b27u);
+        }
+        tq_fwht_warp<DL>(q2, lane, inv_sqrt_d);
+    } else {
+#pragma unroll
+        for (int i = 0; i < DL; ++i) { q1[i] = 0.0f; q2[i] = 0.0f; o_reg[i] = 0.0f; }
+    }
+
+    int kw = tq_k_words(dh, BITS);
+    int vw = tq_v_words(dh, BITS);
+    __shared__ uint32_t sm_k[8][42];
+
+    float m_loc = -1e30f;
+    float l_loc = 0.0f;
+    for (int s0 = s_beg; s0 < s_end; s0 += 8) {
+        int s_load = s0 + wid;
+        if (s_load < s_end) {
+            const uint32_t* kp = k_tq + ((size_t)s_load * n_head_kv + kh) * kw;
+            for (int w = lane; w < kw; w += 32) sm_k[wid][w] = kp[w];
+        }
+        __syncthreads();
+        if (active) {
+            int tile_n = min(8, s_end - s0);
+            for (int k = 0; k < tile_n; ++k) {
+                int s = s0 + k;
+                if (s < q_start || s >= q_end) continue;
+                if (is_tree && s >= pos0) {
+                    int j = s - pos0;
+                    if (((anc >> (uint32_t)j) & 1ULL) == 0ULL) continue;
+                }
+                const uint32_t* kp = sm_k[k];
+                uint32_t kh_u = kp[0];
+                __half2 kh2 = *reinterpret_cast<const __half2*>(&kh_u);
+                float sk = __half2float(__low2half(kh2));
+                float sr = __half2float(__high2half(kh2));
+                float dm = 0.0f;
+                float dr = 0.0f;
+#pragma unroll
+                for (int i = 0; i < DL; ++i) {
+                    float cv = (BITS == 3)
+                        ? tq3_decode_bits(kp[1 + i * 3 + 0], kp[1 + i * 3 + 1], kp[1 + i * 3 + 2], lmask)
+                        : tq4_decode_bits(kp[1 + i * 4 + 0], kp[1 + i * 4 + 1], kp[1 + i * 4 + 2], kp[1 + i * 4 + 3], lmask);
+                    dm = fmaf(q1[i], cv, dm);
+                    uint32_t qs = kp[1 + DL * BITS + i];
+                    dr += (qs & lmask) ? q2[i] : -q2[i];
+                }
+                float dot = tq_warp_sum(fmaf(sk, dm, sr * dr));
+                if (softcap > 0.0f) dot = softcap * tanhf(dot / softcap) * LOG2E;
+                if (dot > m_loc) {
+                    float eo = exp2f(m_loc - dot);
+                    l_loc = fmaf(l_loc, eo, 1.0f);
+                    m_loc = dot;
+                    const uint32_t* vp = v_tq + ((size_t)s * n_head_kv + kh) * vw;
+                    uint32_t vh_u = vp[0];
+                    float sv = __half2float(__low2half(*reinterpret_cast<const __half2*>(&vh_u)));
+#pragma unroll
+                    for (int i = 0; i < DL; ++i) {
+                        float cv = (BITS == 3)
+                            ? tq3_decode_bits(vp[1 + i * 3 + 0], vp[1 + i * 3 + 1], vp[1 + i * 3 + 2], lmask)
+                            : tq4_decode_bits(vp[1 + i * 4 + 0], vp[1 + i * 4 + 1], vp[1 + i * 4 + 2], vp[1 + i * 4 + 3], lmask);
+                        o_reg[i] = fmaf(o_reg[i], eo, sv * cv);
+                    }
+                } else if (dot >= m_loc - 24.0f) {
+                    float ec = exp2f(dot - m_loc);
+                    l_loc += ec;
+                    const uint32_t* vp = v_tq + ((size_t)s * n_head_kv + kh) * vw;
+                    uint32_t vh_u = vp[0];
+                    float sv = __half2float(__low2half(*reinterpret_cast<const __half2*>(&vh_u)));
+                    float esv = ec * sv;
+#pragma unroll
+                    for (int i = 0; i < DL; ++i) {
+                        float cv = (BITS == 3)
+                            ? tq3_decode_bits(vp[1 + i * 3 + 0], vp[1 + i * 3 + 1], vp[1 + i * 3 + 2], lmask)
+                            : tq4_decode_bits(vp[1 + i * 4 + 0], vp[1 + i * 4 + 1], vp[1 + i * 4 + 2], vp[1 + i * 4 + 3], lmask);
+                        o_reg[i] = fmaf(esv, cv, o_reg[i]);
+                    }
+                }
+            }
+        }
+        __syncthreads();
+    }
+    if (active) {
+        size_t sidx = ((size_t)t * n_head + h) * (size_t)n_splits + (size_t)sp;
+        if (lane == 0) {
+            sk_m[sidx] = m_loc;
+            sk_l[sidx] = l_loc;
+        }
+        float* op = sk_o + sidx * (size_t)dh;
+#pragma unroll
+        for (int i = 0; i < DL; ++i) op[lane * DL + i] = o_reg[i];
+    }
+}
+
+template <int DL>
+__global__ void rad_llm_gqa_tq_splitk_reduce_k(
+    const float* __restrict__ sk_m,
+    const float* __restrict__ sk_l,
+    const float* __restrict__ sk_o,
+    float* __restrict__ out,
+    int n_head, int dh, int n_splits
+) {
+    int h = blockIdx.x;
+    int t = blockIdx.y;
+    int lane = threadIdx.x;
+    size_t base = ((size_t)t * n_head + h) * (size_t)n_splits;
+    float m_max = -1e30f;
+    for (int sp = 0; sp < n_splits; ++sp) {
+        float ms = sk_m[base + sp];
+        if (ms > m_max) m_max = ms;
+    }
+    float l_sum = 0.0f;
+    float fin[DL];
+#pragma unroll
+    for (int i = 0; i < DL; ++i) fin[i] = 0.0f;
+    for (int sp = 0; sp < n_splits; ++sp) {
+        float ls = sk_l[base + sp];
+        if (ls > 0.0f) {
+            float w = exp2f(sk_m[base + sp] - m_max);
+            l_sum += ls * w;
+            const float* op = sk_o + (base + sp) * (size_t)dh;
+#pragma unroll
+            for (int i = 0; i < DL; ++i) fin[i] = fmaf(w, op[lane * DL + i], fin[i]);
+        }
+    }
+    float inv = (l_sum > 0.0f) ? (1.0f / l_sum) : 0.0f;
+#pragma unroll
+    for (int i = 0; i < DL; ++i) fin[i] *= inv;
+    tq_fwht_warp<DL>(fin, lane, rsqrtf((float)dh));
+    float* oh = out + ((size_t)t * n_head + h) * (size_t)dh;
+#pragma unroll
+    for (int i = 0; i < DL; ++i) {
+        int d = lane * DL + i;
+        oh[d] = fin[i] * tq_sign(d, 0x51a7c3d9u);
+    }
+}
+
+static float* g_cu_tq_sk_m = nullptr;
+static float* g_cu_tq_sk_l = nullptr;
+static float* g_cu_tq_sk_o = nullptr;
+static size_t g_cu_tq_sk_cap_ml = 0;
+static size_t g_cu_tq_sk_cap_o = 0;
+
+static void ensure_cu_tq_splitk(size_t need_ml, size_t need_o) {
+    if (need_ml > g_cu_tq_sk_cap_ml) {
+        if (g_cu_tq_sk_m) (void)cudaFree(g_cu_tq_sk_m);
+        if (g_cu_tq_sk_l) (void)cudaFree(g_cu_tq_sk_l);
+        size_t alloc_ml = need_ml < (4ULL * 16ULL * 64ULL) ? (4ULL * 16ULL * 64ULL) : need_ml;
+        (void)cudaMalloc(&g_cu_tq_sk_m, alloc_ml * sizeof(float));
+        (void)cudaMalloc(&g_cu_tq_sk_l, alloc_ml * sizeof(float));
+        g_cu_tq_sk_cap_ml = alloc_ml;
+    }
+    if (need_o > g_cu_tq_sk_cap_o) {
+        if (g_cu_tq_sk_o) (void)cudaFree(g_cu_tq_sk_o);
+        size_t alloc_o = need_o < (4ULL * 16ULL * 64ULL * 256ULL) ? (4ULL * 16ULL * 64ULL * 256ULL) : need_o;
+        (void)cudaMalloc(&g_cu_tq_sk_o, alloc_o * sizeof(float));
+        g_cu_tq_sk_cap_o = alloc_o;
+    }
+}
+
 extern "C" {
+
+int rad_llm_gqa_batch_tq(
+    void* s_v, const float* q, const uint32_t* k_tq, const uint32_t* v_tq,
+    const uint64_t* d_tree_anc, float* out, int pos0, int b,
+    int n_head, int n_head_kv, int dh, int swa_window, float softcap, int bits, int is_tree
+);
 
 int rad_llm_tq_store_kv(
     void* s_v, const float* k_in, const float* v_in,
@@ -516,6 +752,10 @@ int rad_llm_gqa_decode_tq(
     float* out, int seq_len, int n_head, int n_head_kv, int dh,
     int swa_window, float softcap, int bits
 ) {
+    int eff_len = (swa_window > 0 && seq_len > swa_window) ? swa_window : seq_len;
+    if (eff_len >= 256 && n_head >= n_head_kv && (n_head % n_head_kv) == 0 && (dh == 64 || dh == 128 || dh == 256)) {
+        return rad_llm_gqa_batch_tq(s_v, q, k_tq, v_tq, nullptr, out, seq_len - 1, 1, n_head, n_head_kv, dh, swa_window, softcap, bits, 0);
+    }
     cudaStream_t s = (cudaStream_t)s_v;
     if (bits == 3) {
         if (dh == 64) rad_llm_gqa_decode_tq_k<2, 3><<<n_head, 128, 0, s>>>(q, k_tq, v_tq, out, seq_len, n_head, n_head_kv, dh, swa_window, softcap);
@@ -538,6 +778,30 @@ int rad_llm_gqa_batch_tq(
 ) {
     cudaStream_t s = (cudaStream_t)s_v;
     int gqa = n_head / n_head_kv;
+    int span = pos0 + b;
+    if (swa_window > 0 && span > swa_window) span = swa_window;
+    if (span >= 256 && b <= 32 && (dh == 64 || dh == 128 || dh == 256)) {
+        int n_splits = (span >= 16384 && b <= 8) ? 128 : (span >= 8192 ? 64 : (span >= 2048 ? 32 : (span >= 512 ? 16 : 8)));
+        size_t need_ml = (size_t)b * (size_t)n_head * (size_t)n_splits;
+        size_t need_o = need_ml * (size_t)dh;
+        cudaStreamCaptureStatus cap_st = cudaStreamCaptureStatusNone;
+        bool capturing = (cudaStreamIsCapturing(s, &cap_st) == cudaSuccess && cap_st != cudaStreamCaptureStatusNone);
+        if (!capturing) ensure_cu_tq_splitk(need_ml, need_o);
+        if (g_cu_tq_sk_cap_ml >= need_ml && g_cu_tq_sk_cap_o >= need_o && g_cu_tq_sk_m && g_cu_tq_sk_l && g_cu_tq_sk_o) {
+            int ny = (gqa * b + 7) / 8;
+            dim3 gs(n_head_kv, ny, n_splits);
+            if (bits == 3) {
+                if (dh == 64) { rad_llm_gqa_batch_tq_splitk_k<2, 3><<<gs, 256, 0, s>>>(q, k_tq, v_tq, d_tree_anc, g_cu_tq_sk_m, g_cu_tq_sk_l, g_cu_tq_sk_o, pos0, b, n_head, n_head_kv, dh, swa_window, softcap, is_tree, n_splits); rad_llm_gqa_tq_splitk_reduce_k<2><<<dim3(n_head, b), 32, 0, s>>>(g_cu_tq_sk_m, g_cu_tq_sk_l, g_cu_tq_sk_o, out, n_head, dh, n_splits); }
+                else if (dh == 128) { rad_llm_gqa_batch_tq_splitk_k<4, 3><<<gs, 256, 0, s>>>(q, k_tq, v_tq, d_tree_anc, g_cu_tq_sk_m, g_cu_tq_sk_l, g_cu_tq_sk_o, pos0, b, n_head, n_head_kv, dh, swa_window, softcap, is_tree, n_splits); rad_llm_gqa_tq_splitk_reduce_k<4><<<dim3(n_head, b), 32, 0, s>>>(g_cu_tq_sk_m, g_cu_tq_sk_l, g_cu_tq_sk_o, out, n_head, dh, n_splits); }
+                else { rad_llm_gqa_batch_tq_splitk_k<8, 3><<<gs, 256, 0, s>>>(q, k_tq, v_tq, d_tree_anc, g_cu_tq_sk_m, g_cu_tq_sk_l, g_cu_tq_sk_o, pos0, b, n_head, n_head_kv, dh, swa_window, softcap, is_tree, n_splits); rad_llm_gqa_tq_splitk_reduce_k<8><<<dim3(n_head, b), 32, 0, s>>>(g_cu_tq_sk_m, g_cu_tq_sk_l, g_cu_tq_sk_o, out, n_head, dh, n_splits); }
+            } else {
+                if (dh == 64) { rad_llm_gqa_batch_tq_splitk_k<2, 4><<<gs, 256, 0, s>>>(q, k_tq, v_tq, d_tree_anc, g_cu_tq_sk_m, g_cu_tq_sk_l, g_cu_tq_sk_o, pos0, b, n_head, n_head_kv, dh, swa_window, softcap, is_tree, n_splits); rad_llm_gqa_tq_splitk_reduce_k<2><<<dim3(n_head, b), 32, 0, s>>>(g_cu_tq_sk_m, g_cu_tq_sk_l, g_cu_tq_sk_o, out, n_head, dh, n_splits); }
+                else if (dh == 128) { rad_llm_gqa_batch_tq_splitk_k<4, 4><<<gs, 256, 0, s>>>(q, k_tq, v_tq, d_tree_anc, g_cu_tq_sk_m, g_cu_tq_sk_l, g_cu_tq_sk_o, pos0, b, n_head, n_head_kv, dh, swa_window, softcap, is_tree, n_splits); rad_llm_gqa_tq_splitk_reduce_k<4><<<dim3(n_head, b), 32, 0, s>>>(g_cu_tq_sk_m, g_cu_tq_sk_l, g_cu_tq_sk_o, out, n_head, dh, n_splits); }
+                else { rad_llm_gqa_batch_tq_splitk_k<8, 4><<<gs, 256, 0, s>>>(q, k_tq, v_tq, d_tree_anc, g_cu_tq_sk_m, g_cu_tq_sk_l, g_cu_tq_sk_o, pos0, b, n_head, n_head_kv, dh, swa_window, softcap, is_tree, n_splits); rad_llm_gqa_tq_splitk_reduce_k<8><<<dim3(n_head, b), 32, 0, s>>>(g_cu_tq_sk_m, g_cu_tq_sk_l, g_cu_tq_sk_o, out, n_head, dh, n_splits); }
+            }
+            return 0;
+        }
+    }
     dim3 g(n_head_kv, (gqa * b + 3) / 4);
     if (bits == 3) {
         if (dh == 64) rad_llm_gqa_batch_tq_k<2, 3><<<g, 128, 0, s>>>(q, k_tq, v_tq, d_tree_anc, out, pos0, b, n_head, n_head_kv, dh, swa_window, softcap, is_tree);
