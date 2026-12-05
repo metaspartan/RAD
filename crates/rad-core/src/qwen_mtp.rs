@@ -1538,7 +1538,7 @@ impl QwenMtpDrafter {
         let vlim = if self.active_draft_vocab > 0 { Some(self.active_draft_vocab) } else { None };
         for d in 0..k0 {
             let h_in = if d == 0 { self.h_chain.ptr as *mut f32 } else { self.h_buf.ptr as *mut f32 };
-            let step_cfg = sample_cfg.map(|(t, k, p, mp, sd)| (t, k, p, mp, sd.wrapping_add(d as u64 + 1)));
+            let step_cfg = sample_cfg.map(|(t, k, p, mp, sd)| (t, k, p, mp, sd ^ ((d as u64).wrapping_mul(0x9e3779b97f4a7c15u64))));
             let d_tok_dst = unsafe { d_toks_base.add(d) };
             let d_conf_dst = if use_adaptive { unsafe { d_confs_base.add(d) } } else { std::ptr::null_mut() };
             self.sample_draft_step(target, d, h_in, d_tok_dst, d_conf_dst, step_cfg, use_subset, n_sub, vlim, fuse_q8)?;
@@ -1578,7 +1578,7 @@ impl QwenMtpDrafter {
                 let total = k0 + extra;
                 for d in k0..total {
                     let h_in = self.h_buf.ptr as *mut f32;
-                    let step_cfg = sample_cfg.map(|(t, k, p, mp, sd)| (t, k, p, mp, sd.wrapping_add(d as u64 + 1)));
+                    let step_cfg = sample_cfg.map(|(t, k, p, mp, sd)| (t, k, p, mp, sd ^ ((d as u64).wrapping_mul(0x9e3779b97f4a7c15u64))));
                     let d_tok_dst = unsafe { d_toks_base.add(d) };
                     let d_conf_dst = unsafe { d_confs_base.add(d) };
                     self.sample_draft_step(target, d, h_in, d_tok_dst, d_conf_dst, step_cfg, use_subset, n_sub, vlim, fuse_q8)?;

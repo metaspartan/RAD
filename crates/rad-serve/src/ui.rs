@@ -250,6 +250,8 @@ async fn ui_models(
                     "max_ctx": st.max_ctx,
                     "kv_cache": st.ui.kv_cache_mode,
                     "spec_mode": st.spec_mode,
+                    "resident": st.ui.is_llm_resident(),
+                    "loading": st.ui.is_llm_loading(),
                 }))
             } else {
                 None
@@ -257,12 +259,63 @@ async fn ui_models(
             "image": st.image_worker.as_ref().map(|w| json!({
                 "name": w.model_id,
                 "path": st.ui.image_model_path,
+                "resident": st.ui.is_image_resident(),
+                "loading": st.ui.is_image_loading(),
             })),
         },
         "local": local,
         "catalog": catalog,
     }))
     .into_response()
+}
+
+#[derive(Deserialize)]
+struct ModelTargetReq {
+    target: String,
+}
+
+async fn ui_model_unload(
+    State(st): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Query(q): Query<UiAuthQuery>,
+    Json(req): Json<ModelTargetReq>,
+) -> Response {
+    if !check_ui_auth(&headers, q.api_key.as_deref(), &st) {
+        return (StatusCode::UNAUTHORIZED, Json(json!({"error": "unauthorized"}))).into_response();
+    }
+    match req.target.as_str() {
+        "llm" => {
+            st.ui.request_llm_unload();
+            Json(json!({"ok": true, "target": "llm", "action": "unload"})).into_response()
+        }
+        "image" => {
+            st.ui.request_image_unload();
+            Json(json!({"ok": true, "target": "image", "action": "unload"})).into_response()
+        }
+        _ => (StatusCode::BAD_REQUEST, Json(json!({"error": "invalid target"}))).into_response(),
+    }
+}
+
+async fn ui_model_load(
+    State(st): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Query(q): Query<UiAuthQuery>,
+    Json(req): Json<ModelTargetReq>,
+) -> Response {
+    if !check_ui_auth(&headers, q.api_key.as_deref(), &st) {
+        return (StatusCode::UNAUTHORIZED, Json(json!({"error": "unauthorized"}))).into_response();
+    }
+    match req.target.as_str() {
+        "llm" => {
+            st.ui.request_llm_load();
+            Json(json!({"ok": true, "target": "llm", "action": "load"})).into_response()
+        }
+        "image" => {
+            st.ui.request_image_load();
+            Json(json!({"ok": true, "target": "image", "action": "load"})).into_response()
+        }
+        _ => (StatusCode::BAD_REQUEST, Json(json!({"error": "invalid target"}))).into_response(),
+    }
 }
 
 async fn ui_get_settings(
@@ -352,6 +405,8 @@ pub(crate) fn build_ui_router(state: Arc<AppState>) -> Router {
         .route("/api/ui/snapshot", get(ui_snapshot))
         .route("/api/ui/events", get(ui_events))
         .route("/api/ui/models", get(ui_models))
+        .route("/api/ui/models/unload", post(ui_model_unload))
+        .route("/api/ui/models/load", post(ui_model_load))
         .route("/api/ui/settings", get(ui_get_settings).post(ui_post_settings))
         .route("/api/ui/cache/clear", post(ui_clear_cache))
         .route("/api/ui/stats/reset", post(ui_reset_stats))

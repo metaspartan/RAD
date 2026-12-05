@@ -533,16 +533,19 @@ __global__ void cu_q2u_rescore_exact_k(
             keep = k + 1;
             if (top_p > 0.0f && top_p < 1.0f && cum >= top_p) break;
         }
-        float u = cu_q2u_prng_u01(seed ^ ((uint64_t)m * 0x9e3779b97f4a7c15ULL)) * cum;
-        float run = 0.0f;
+        uint64_t row_seed = seed ^ ((uint64_t)m * 0x9e3779b97f4a7c15ULL);
+        float best_score = -1.0f;
         int chosen = top_i[0];
         float chosen_v = top_v[0];
         for (int k = 0; k < keep; ++k) {
-            run += probs[k];
-            if (u <= run || k == keep - 1) {
+            if (probs[k] <= 0.0f) continue;
+            float u = cu_q2u_prng_u01(row_seed ^ ((uint64_t)(uint32_t)top_i[k] * 0xbf58476d1ce4e5b9ULL));
+            u = fminf(fmaxf(u, 1e-7f), 1.0f - 1e-7f);
+            float sc = probs[k] / (-logf(u));
+            if (sc > best_score) {
+                best_score = sc;
                 chosen = top_i[k];
                 chosen_v = top_v[k];
-                break;
             }
         }
         tok_out[m] = chosen;

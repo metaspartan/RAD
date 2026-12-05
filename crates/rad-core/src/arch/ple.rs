@@ -719,14 +719,17 @@ impl PleState {
         Ok(())
     }
 
-    pub fn ensure_tree_bufs(&mut self, max_nodes: usize) -> Result<()> {
-        let need = max_nodes * self.hc_dim * 4;
+    pub fn ensure_tree_bufs(&mut self, max_nodes: usize) -> Result<bool> {
+        let cap = max_nodes.max(64);
+        let need = cap * self.hc_dim * 4;
+        let mut realloc = false;
         for l in &mut self.layers {
             if l.tree_gv_norm.as_ref().map(|b| b.len < need).unwrap_or(true) {
                 l.tree_gv_norm = Some(dev_alloc(need)?);
+                realloc = true;
             }
         }
-        Ok(())
+        Ok(realloc)
     }
 
     fn fill_row_into(

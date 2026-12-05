@@ -859,16 +859,19 @@ kernel void mtl_nax_q2u_rescore_exact_f16(
             keep = k + 1;
             if (p.top_p > 0.0f && p.top_p < 1.0f && cum >= p.top_p) break;
         }
-        float u = nax_q2u_prng_u01(p.seed ^ (ulong(m) * 0x9e3779b97f4a7c15ul)) * cum;
-        float run = 0.0f;
+        ulong row_seed = p.seed ^ (ulong(m) * 0x9e3779b97f4a7c15ul);
+        float best_score = -1.0f;
         int chosen = top_i[0];
         float chosen_v = top_v[0];
         for (int k = 0; k < keep; ++k) {
-            run += probs[k];
-            if (u <= run || k == keep - 1) {
+            if (probs[k] <= 0.0f) continue;
+            float u = nax_q2u_prng_u01(row_seed ^ (ulong(uint(top_i[k])) * 0xbf58476d1ce4e5b9ul));
+            u = clamp(u, 1e-7f, 1.0f - 1e-7f);
+            float sc = probs[k] / (-log(u));
+            if (sc > best_score) {
+                best_score = sc;
                 chosen = top_i[k];
                 chosen_v = top_v[k];
-                break;
             }
         }
         tok_out[m] = chosen;

@@ -10,8 +10,10 @@ use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, RwLock};
+use std::time::{Duration, Instant};
 use tokio::sync::{mpsc, oneshot};
 use crate::types::{check_auth_keys, next_id, now_unix, AppState};
+use crate::ui_state::UiTelemetry;
 
 pub(crate) struct StoredImage {
     pub(crate) bytes: Vec<u8>,
@@ -38,28 +40,85 @@ impl ImageWorker {
         te_path: PathBuf,
         tok_path: PathBuf,
         prefer_q4: bool,
+        ui: Arc<UiTelemetry>,
     ) -> anyhow::Result<Arc<Self>> {
         let model_id = dit_path
             .file_stem()
             .and_then(|s| s.to_str())
             .unwrap_or("flux-3-klein")
             .to_string();
+        let worker_id = model_id.clone();
         let (job_tx, mut job_rx) = mpsc::unbounded_channel::<ImageJob>();
         let (init_tx, init_rx) = std::sync::mpsc::channel::<anyhow::Result<()>>();
         std::thread::spawn(move || {
-            let mut pipe = match Flux3Pipeline::load(&dit_path, &vae_path, &te_path, &tok_path, prefer_q4) {
+            let mut pipe: Option<Flux3Pipeline> = match Flux3Pipeline::load(&dit_path, &vae_path, &te_path, &tok_path, prefer_q4) {
                 Ok(p) => {
+                    ui.set_image_model_id(worker_id.clone());
                     let _ = init_tx.send(Ok(()));
-                    p
+                    Some(p)
                 }
                 Err(e) => {
                     let _ = init_tx.send(Err(e));
                     return;
                 }
             };
-            while let Some(job) = job_rx.blocking_recv() {
-                let res = pipe.generate(&job.req);
-                let _ = job.resp_tx.send(res);
+            let mut last_active = Instant::now();
+            loop {
+                let job = match job_rx.try_recv() {
+                    Ok(j) => Some(j),
+                    Err(tokio::sync::mpsc::error::TryRecvError::Disconnected) => break,
+                    Err(tokio::sync::mpsc::error::TryRecvError::Empty) => None,
+                };
+                if let Some(job) = job {
+                    if pipe.is_none() {
+                        ui.set_image_loading(true);
+                        let t0 = Instant::now();
+                        match Flux3Pipeline::load(&dit_path, &vae_path, &te_path, &tok_path, prefer_q4) {
+                            Ok(p) => {
+                                pipe = Some(p);
+                                ui.set_image_resident(true);
+                                ui.push_log("info", "memory", format!("{worker_id} reloaded on demand in {:.2}s", t0.elapsed().as_secs_f64()));
+                            }
+                            Err(e) => {
+                                ui.set_image_loading(false);
+                                ui.push_log("error", "memory", format!("{worker_id} reload failed: {e}"));
+                                let _ = job.resp_tx.send(Err(e));
+                                continue;
+                            }
+                        }
+                    }
+                    let res = pipe.as_mut().unwrap().generate(&job.req);
+                    last_active = Instant::now();
+                    let _ = job.resp_tx.send(res);
+                    continue;
+                }
+                let rt = ui.get_settings();
+                let should_unload = ui.take_image_unload()
+                    || (pipe.is_some()
+                        && rt.smart_unload_enabled
+                        && last_active.elapsed().as_secs() >= rt.idle_unload_secs.max(15));
+                if should_unload && pipe.take().is_some() {
+                    ui.set_image_resident(false);
+                    ui.push_log("info", "memory", format!("{worker_id} unloaded to standby"));
+                }
+                if ui.take_image_load() && pipe.is_none() {
+                    ui.set_image_loading(true);
+                    let t0 = Instant::now();
+                    match Flux3Pipeline::load(&dit_path, &vae_path, &te_path, &tok_path, prefer_q4) {
+                        Ok(p) => {
+                            pipe = Some(p);
+                            last_active = Instant::now();
+                            ui.set_image_resident(true);
+                            ui.push_log("info", "memory", format!("{worker_id} loaded in {:.2}s", t0.elapsed().as_secs_f64()));
+                        }
+                        Err(e) => {
+                            ui.set_image_loading(false);
+                            ui.push_log("error", "memory", format!("{worker_id} load failed: {e}"));
+                        }
+                    }
+                }
+                let sleep_ms = if pipe.is_some() { 25 } else { 200 };
+                std::thread::sleep(Duration::from_millis(sleep_ms));
             }
         });
         init_rx.recv().map_err(|_| anyhow::anyhow!("image worker init channel dropped"))??;

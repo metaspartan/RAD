@@ -431,6 +431,8 @@ impl StandardLlm {
             if st.d_cap_feats.is_none() || st.cap_n_layers < n_cap {
                 st.d_cap_feats = Some(dev_alloc(need_cap_bytes.max(16))?);
                 st.cap_n_layers = n_cap;
+                st.verify_graphs.clear();
+                st.verify_graph_warmed_mask = 0;
             }
             st.cap_b = b;
             st.last_pos0 = pos0;
@@ -440,7 +442,12 @@ impl StandardLlm {
             dev_copy_from(&mut st.d_anc, ancb, Some(s))?;
         }
         if let Some(ref mut ple) = self.ple {
-            ple.ensure_tree_bufs(b)?;
+            if ple.ensure_tree_bufs(b)? {
+                if let Some(st) = self.tree_state.as_mut() {
+                    st.verify_graphs.clear();
+                    st.verify_graph_warmed_mask = 0;
+                }
+            }
             ple.prepare_tree(s, tree_tokens, tree_parents)?;
         }
         let has_shortconv = self.layers.iter().any(|l| matches!(l.attn, StdAttn::ShortConv(_)));
@@ -1504,6 +1511,7 @@ impl StandardLlm {
                         let conv_dim = (gdn.n_k_heads * gdn.head_dim * 2 + gdn.n_v_heads * gdn.head_dim) as i32;
                         let c_st = self.conv_states[li].as_ref().unwrap().ptr as *mut f32;
                         let s_st = self.gdn_ssm_states[li].as_ref().unwrap().ptr as *mut f32;
+                        let gdn_eps = if self.cfg.arch_name.contains("qwen4") { -self.cfg.rms_eps } else { self.cfg.rms_eps };
                         unsafe {
                             ops_ext::rad_llm_gdn_commit_path(
                                 s,
@@ -1522,7 +1530,7 @@ impl StandardLlm {
                                 gdn.n_v_heads as i32,
                                 gdn.head_dim as i32,
                                 n_acc as i32,
-                                self.cfg.rms_eps,
+                                gdn_eps,
                             );
                         }
                     }

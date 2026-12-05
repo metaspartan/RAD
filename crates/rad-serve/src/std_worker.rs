@@ -390,12 +390,70 @@ fn push_sys_snap(sys_snaps: &mut Vec<PrefixEntry>, entry: PrefixEntry) {
     sys_snaps.push(entry);
 }
 
+pub(crate) struct StdReloadSpec {
+    pub(crate) model_path: String,
+    pub(crate) ctx: usize,
+    pub(crate) prefer_q4: bool,
+    pub(crate) use_spec: bool,
+    pub(crate) ubt_path: Option<String>,
+    pub(crate) mtp_path: Option<String>,
+    pub(crate) dev_id: i32,
+}
+
+struct LoadedStdEngine {
+    engine: StandardLlm,
+    ubtree: Option<UBTreeDrafter>,
+    mtp: Option<QwenMtpDrafter>,
+    max_seqs: usize,
+    suffix_enabled: bool,
+}
+
+fn load_std_engine_bundle(spec: &StdReloadSpec, want_seqs: usize) -> anyhow::Result<LoadedStdEngine> {
+    let _ = rad_hip::set_device(spec.dev_id);
+    let _ = rad_hip::set_device_spin();
+    let mut engine = StandardLlm::load(std::path::Path::new(&spec.model_path), spec.ctx, spec.prefer_q4)?;
+    let ubtree = if spec.use_spec {
+        if let Some(ref up) = spec.ubt_path {
+            if std::path::Path::new(up).exists() {
+                Some(UBTreeDrafter::load(std::path::Path::new(up), spec.ctx, spec.prefer_q4)?)
+            } else {
+                None
+            }
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+    let mtp = if spec.use_spec && ubtree.is_none() {
+        if let Some(ref mp) = spec.mtp_path {
+            if std::path::Path::new(mp).exists() {
+                QwenMtpDrafter::load(std::path::Path::new(mp), &engine, spec.prefer_q4).ok()
+            } else {
+                None
+            }
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+    let suffix_enabled = ubtree.is_none()
+        && mtp.is_none()
+        && engine.supports_suffix_spec()
+        && std::env::var("RAD_SUFFIX_SPEC").map(|v| v != "0").unwrap_or(true);
+    let max_seqs = engine.enable_multi(want_seqs).unwrap_or(1);
+    Ok(LoadedStdEngine { engine, ubtree, mtp, max_seqs, suffix_enabled })
+}
+
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn run_standard_worker(
     mut engine: StandardLlm,
-    mut ubtree: Option<UBTreeDrafter>,
+    ubtree: Option<UBTreeDrafter>,
     ubtree_nodes: usize,
-    mut mtp: Option<QwenMtpDrafter>,
+    mtp: Option<QwenMtpDrafter>,
     mtp_depth: usize,
+    reload_spec: StdReloadSpec,
     vocab_grammar: Arc<VocabGrammarTable>,
     metrics: Arc<Metrics>,
     ui: Arc<UiTelemetry>,
@@ -412,11 +470,19 @@ pub(crate) fn run_standard_worker(
         && engine.supports_suffix_spec()
         && std::env::var("RAD_SUFFIX_SPEC").map(|v| v != "0").unwrap_or(true);
     let max_seqs = engine.enable_multi(want_seqs).unwrap_or(1);
+    let mut loaded: Option<LoadedStdEngine> = Some(LoadedStdEngine {
+        engine,
+        ubtree,
+        mtp,
+        max_seqs,
+        suffix_enabled,
+    });
     let mut free_seqs: Vec<usize> = (0..max_seqs).rev().collect();
     let mut active: Vec<StdActiveSlot> = Vec::new();
     let mut pending: Vec<GenJob> = Vec::new();
     let mut sys_snaps: Vec<PrefixEntry> = Vec::new();
     let mut last_snap: Option<PrefixEntry> = None;
+    let mut last_active = Instant::now();
 
     loop {
         if ui.take_clear_cache() {
@@ -428,15 +494,88 @@ pub(crate) fn run_standard_worker(
         metrics.requests_queued.store(pending.len() as i64, Ordering::Relaxed);
         if active.is_empty() && pending.is_empty() {
             metrics.requests_prefilling.store(0, Ordering::Relaxed);
-            match rx.blocking_recv() {
-                Some(job) => pending.push(job),
-                None => break,
+            loop {
+                match rx.try_recv() {
+                    Ok(job) => {
+                        pending.push(job);
+                        break;
+                    }
+                    Err(tokio::sync::mpsc::error::TryRecvError::Disconnected) => return,
+                    Err(tokio::sync::mpsc::error::TryRecvError::Empty) => {}
+                }
+                if ui.take_clear_cache() {
+                    sys_snaps.clear();
+                    last_snap = None;
+                    ui.set_prefix_cache_stats(0, 0);
+                }
+                let rt = ui.get_settings();
+                let should_unload = ui.take_llm_unload()
+                    || (loaded.is_some()
+                        && rt.smart_unload_enabled
+                        && last_active.elapsed().as_secs() >= rt.idle_unload_secs.max(15));
+                if should_unload && loaded.take().is_some() {
+                    sys_snaps.clear();
+                    last_snap = None;
+                    ui.set_prefix_cache_stats(0, 0);
+                    ui.set_llm_resident(false);
+                    ui.push_log("info", "memory", format!("{model_name} unloaded to standby"));
+                }
+                if ui.take_llm_load() && loaded.is_none() {
+                    ui.set_llm_loading(true);
+                    let t0 = Instant::now();
+                    match load_std_engine_bundle(&reload_spec, want_seqs) {
+                        Ok(b) => {
+                            free_seqs = (0..b.max_seqs).rev().collect();
+                            loaded = Some(b);
+                            last_active = Instant::now();
+                            ui.set_llm_resident(true);
+                            ui.push_log("info", "memory", format!("{model_name} loaded in {:.2}s", t0.elapsed().as_secs_f64()));
+                        }
+                        Err(e) => {
+                            ui.set_llm_loading(false);
+                            ui.push_log("error", "memory", format!("{model_name} load failed: {e}"));
+                        }
+                    }
+                }
+                let sleep_ms = if loaded.is_some() { 25 } else { 200 };
+                std::thread::sleep(std::time::Duration::from_millis(sleep_ms));
             }
         }
         while let Ok(job) = rx.try_recv() {
             pending.push(job);
         }
         metrics.requests_queued.store(pending.len() as i64, Ordering::Relaxed);
+
+        if loaded.is_none() && !pending.is_empty() {
+            ui.set_llm_loading(true);
+            let t0 = Instant::now();
+            match load_std_engine_bundle(&reload_spec, want_seqs) {
+                Ok(b) => {
+                    free_seqs = (0..b.max_seqs).rev().collect();
+                    loaded = Some(b);
+                    ui.set_llm_resident(true);
+                    ui.push_log("info", "memory", format!("{model_name} reloaded on demand in {:.2}s", t0.elapsed().as_secs_f64()));
+                }
+                Err(e) => {
+                    ui.set_llm_loading(false);
+                    let msg = format!("{model_name} reload failed: {e}");
+                    ui.push_log("error", "memory", msg.clone());
+                    for job in pending.drain(..) {
+                        let _ = job.tx.send(GenEvent::Error(msg.clone()));
+                    }
+                    continue;
+                }
+            }
+        }
+        last_active = Instant::now();
+        let le = match loaded.as_mut() {
+            Some(l) => l,
+            None => continue,
+        };
+        let mut engine = &mut le.engine;
+        let ubtree = &mut le.ubtree;
+        let mtp = &mut le.mtp;
+        let suffix_enabled = le.suffix_enabled;
 
         let rt_cfg = ui.get_settings();
         let prefix_cache_enabled = rt_cfg.prefix_cache_enabled;
@@ -445,6 +584,9 @@ pub(crate) fn run_standard_worker(
         while !pending.is_empty() && !free_seqs.is_empty() {
             let mut job = pending.remove(0);
             let prompt_n = job.prompt_ids.len();
+            if rt_cfg.smart_unload_enabled && prompt_n >= 65536 && ui.is_image_resident() {
+                ui.request_image_unload();
+            }
             if prompt_n == 0 || prompt_n >= engine.max_ctx {
                 let _ = job.tx.send(GenEvent::Error(format!(
                     "prompt length {prompt_n} out of range (max_ctx={})",
@@ -517,7 +659,7 @@ pub(crate) fn run_standard_worker(
                         if let Some((ts, ms)) = saved_cp {
                             push_sys_snap(&mut sys_snaps, PrefixEntry { target: ts, mtp: ms });
                         }
-                        if prefix_cache_enabled && prompt_n >= 128 && prompt_n <= 131072 {
+                        if prefix_cache_enabled && prompt_n >= 128 && prompt_n <= 262144 {
                             let keep_last = last_snap
                                 .as_ref()
                                 .map(|l| prompt_n >= 1024 || l.target.tokens.len() < 4096)

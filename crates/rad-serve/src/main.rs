@@ -31,7 +31,7 @@ use crate::handlers::*;
 use crate::image_api::*;
 use crate::prompt::format_prompt;
 use crate::scheduler::{prefill_with_drafter, run_scheduler};
-use crate::std_worker::{format_prompt_for_arch, run_standard_worker};
+use crate::std_worker::{format_prompt_for_arch, run_standard_worker, StdReloadSpec};
 use crate::types::{AppState, ChatMessage, Drafter, WorkerHandle};
 
 pub(crate) struct CliOpts {
@@ -91,6 +91,8 @@ pub(crate) struct CliOpts {
     pub(crate) ui_port: u16,
     pub(crate) ui_host: String,
     pub(crate) ui_no_auth: bool,
+    pub(crate) smart_unload: bool,
+    pub(crate) idle_unload_secs: u64,
     pub(crate) models_dir: Option<String>,
 }
 
@@ -163,6 +165,8 @@ pub(crate) fn print_usage() {
     println!("      --ui-port <PORT>           Web UI console port [default: 3342] (implies --ui) [env: RAD_UI_PORT]");
     println!("      --ui-host <HOST>           Web UI bind address [default: 0.0.0.0] [env: RAD_UI_HOST]");
     println!("      --ui-no-auth               Allow unauthenticated Web UI access when --api-key is set");
+    println!("      --smart-unload             Auto-unload idle models to standby and reload on demand [env: RAD_SMART_UNLOAD=1]");
+    println!("      --idle-unload-secs <N>     Idle timeout in seconds for smart unload [default: 300] [env: RAD_IDLE_UNLOAD_SECS]");
     println!("      --models-dir <DIR>         Directory scanned for local models in Web UI [env: RAD_MODELS_DIR]");
     println!("  -h, --help                     Show this help message");
 }
@@ -273,6 +277,8 @@ pub(crate) fn parse_cli() -> anyhow::Result<CliOpts> {
     let mut ui_port: u16 = std::env::var("RAD_UI_PORT").ok().and_then(|s| s.parse().ok()).unwrap_or(3342);
     let mut ui_host = std::env::var("RAD_UI_HOST").unwrap_or_else(|_| "0.0.0.0".to_string());
     let mut ui_no_auth = std::env::var("RAD_UI_NO_AUTH").map(|v| v == "1" || v.eq_ignore_ascii_case("true")).unwrap_or(false);
+    let mut smart_unload = std::env::var("RAD_SMART_UNLOAD").map(|v| v == "1" || v.eq_ignore_ascii_case("true")).unwrap_or(false);
+    let mut idle_unload_secs: u64 = std::env::var("RAD_IDLE_UNLOAD_SECS").ok().and_then(|s| s.parse().ok()).unwrap_or(300);
     let mut models_dir = std::env::var("RAD_MODELS_DIR").ok().filter(|s| !s.trim().is_empty());
 
     while idx < args.len() {
@@ -495,6 +501,14 @@ pub(crate) fn parse_cli() -> anyhow::Result<CliOpts> {
             "--ui-no-auth" => {
                 ui_no_auth = true;
             }
+            "--smart-unload" => {
+                smart_unload = true;
+            }
+            "--idle-unload-secs" => {
+                idx += 1;
+                idle_unload_secs = args.get(idx).ok_or_else(|| anyhow::anyhow!("missing --idle-unload-secs value"))?.parse()?;
+                smart_unload = true;
+            }
             "--models-dir" => {
                 idx += 1;
                 models_dir = Some(args.get(idx).cloned().ok_or_else(|| anyhow::anyhow!("missing --models-dir value"))?);
@@ -667,6 +681,8 @@ pub(crate) fn parse_cli() -> anyhow::Result<CliOpts> {
         ui_port,
         ui_host,
         ui_no_auth,
+        smart_unload,
+        idle_unload_secs,
         models_dir,
     })
 }
@@ -1291,6 +1307,36 @@ async fn main() -> anyhow::Result<()> {
     } else {
         None
     };
+    let kv_cache_mode = std::env::var("RAD_KV_CACHE").unwrap_or_else(|_| "f16".to_string());
+    let arch_meta = if load_llm {
+        detect_arch_meta(&opts.model)
+    } else {
+        ui_state::ModelArchMeta::default()
+    };
+    let models_dir = infer_models_dir(opts.models_dir.as_deref(), &opts.model, opts.image_model.as_deref());
+    let init_ui_settings = ui_state::UiRuntimeSettings {
+        spec_enabled: opts.use_spec,
+        mtp_depth: opts.mtp_depth,
+        prefix_cache_enabled: std::env::var("RAD_PREFIX_CACHE").map(|v| v != "0").unwrap_or(true),
+        smart_unload_enabled: opts.smart_unload,
+        idle_unload_secs: opts.idle_unload_secs.clamp(15, 86400),
+        ..ui_state::UiRuntimeSettings::default()
+    };
+    let ui = Arc::new(ui_state::UiTelemetry::new(
+        if load_llm { opts.model.clone() } else { String::new() },
+        opts.image_model.clone(),
+        None,
+        models_dir,
+        kv_cache_mode,
+        arch_meta,
+        opts.ctx,
+        opts.max_seqs,
+        "none",
+        init_ui_settings,
+        opts.ui_port,
+        opts.ui_enabled,
+    ));
+
     let mut image_worker: Option<Arc<ImageWorker>> = None;
     let mut fallback_tok_path: Option<String> = None;
     if let Some(ref img_m) = opts.image_model {
@@ -1301,7 +1347,7 @@ async fn main() -> anyhow::Result<()> {
             opts.te_tokenizer.as_deref(),
         )?;
         fallback_tok_path = Some(te_tok_p.to_string_lossy().into_owned());
-        image_worker = Some(ImageWorker::spawn(dit_p, vae_p, te_p, te_tok_p, opts.prefer_q4)?);
+        image_worker = Some(ImageWorker::spawn(dit_p, vae_p, te_p, te_tok_p, opts.prefer_q4, ui.clone())?);
     }
 
     let eff_tok_path = if load_llm {
@@ -1346,34 +1392,6 @@ async fn main() -> anyhow::Result<()> {
             model_name = iw.model_id.clone();
         }
     }
-
-    let kv_cache_mode = std::env::var("RAD_KV_CACHE").unwrap_or_else(|_| "f16".to_string());
-    let arch_meta = if load_llm {
-        detect_arch_meta(&opts.model)
-    } else {
-        ui_state::ModelArchMeta::default()
-    };
-    let models_dir = infer_models_dir(opts.models_dir.as_deref(), &opts.model, opts.image_model.as_deref());
-    let init_ui_settings = ui_state::UiRuntimeSettings {
-        spec_enabled: opts.use_spec,
-        mtp_depth: opts.mtp_depth,
-        prefix_cache_enabled: std::env::var("RAD_PREFIX_CACHE").map(|v| v != "0").unwrap_or(true),
-        ..ui_state::UiRuntimeSettings::default()
-    };
-    let ui = Arc::new(ui_state::UiTelemetry::new(
-        opts.model.clone(),
-        opts.image_model.clone(),
-        image_worker.as_ref().map(|w| w.model_id.clone()),
-        models_dir,
-        kv_cache_mode,
-        arch_meta,
-        opts.ctx,
-        opts.max_seqs,
-        "none",
-        init_ui_settings,
-        opts.ui_port,
-        opts.ui_enabled,
-    ));
 
     if load_llm {
         arch_kind = detect_arch(&opts.model);
@@ -1445,12 +1463,21 @@ async fn main() -> anyhow::Result<()> {
                 }
                 let ubt_nodes = opts.ubtree_nodes;
                 let mtp_d = opts.mtp_depth;
+                let reload_spec = StdReloadSpec {
+                    model_path: opts.model.clone(),
+                    ctx: opts.ctx,
+                    prefer_q4: opts.prefer_q4,
+                    use_spec: opts.use_spec,
+                    ubt_path: ubt_path.map(|s| s.to_string()),
+                    mtp_path: mtp_path.map(|s| s.to_string()),
+                    dev_id,
+                };
                 let vg = vocab_grammar
                     .get_or_insert_with(|| Arc::new(grammar::VocabGrammarTable::build(&tokenizer, engine.cfg.vocab_size)))
                     .clone();
                 std::thread::spawn(move || {
                     let _ = rad_hip::set_device(dev_id);
-                    run_standard_worker(engine, ubt, ubt_nodes, mtp, mtp_d, vg, sched_metrics, worker_ui, worker_model_name, job_rx);
+                    run_standard_worker(engine, ubt, ubt_nodes, mtp, mtp_d, reload_spec, vg, sched_metrics, worker_ui, worker_model_name, job_rx);
                 });
             }
             workers.push(WorkerHandle {

@@ -151,6 +151,9 @@ html, body {
 
 .status-idle { color: var(--ink-2); }
 .status-idle::before { opacity: 0.35; }
+.status-standby { color: var(--ink-3); }
+.status-standby::before { opacity: 0.25; }
+.status-loading { color: var(--ochre); }
 .status-generating { color: var(--mint); }
 .status-prefilling { color: var(--slate); }
 .status-tool_wait { color: var(--ochre); }
@@ -159,6 +162,7 @@ html, body {
 .status-generating::before,
 .status-prefilling::before,
 .status-tool_wait::before,
+.status-loading::before,
 .status-imaging::before {
   animation: radPulse 1.4s ease-in-out infinite;
 }
@@ -692,13 +696,98 @@ html, body {
   flex-wrap: wrap;
 }
 
-.chk, .lbl-num {
+.lbl-num {
   display: inline-flex;
   align-items: center;
   gap: 5px;
   font-family: var(--mono);
   font-size: 11px;
   color: var(--ink-2);
+}
+
+.toggle {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  cursor: pointer;
+  user-select: none;
+  flex-shrink: 0;
+}
+
+.toggle input[type="checkbox"] {
+  position: absolute;
+  opacity: 0;
+  width: 1px;
+  height: 1px;
+  margin: 0;
+  pointer-events: none;
+}
+
+.toggle-track {
+  position: relative;
+  width: 34px;
+  height: 18px;
+  border-radius: 999px;
+  background: var(--bg-3);
+  border: 1px solid var(--line-hi);
+  display: inline-block;
+  flex-shrink: 0;
+  transition: background 0.14s ease, border-color 0.14s ease, box-shadow 0.14s ease;
+}
+
+.toggle-thumb {
+  position: absolute;
+  top: 2px;
+  left: 2px;
+  width: 12px;
+  height: 12px;
+  border-radius: 50%;
+  background: var(--ink-2);
+  transition: transform 0.14s ease, background 0.14s ease;
+}
+
+.toggle:hover .toggle-track {
+  border-color: var(--ink-3);
+}
+
+.toggle input:checked + .toggle-track {
+  background: rgba(46, 230, 166, 0.18);
+  border-color: var(--mint);
+}
+
+.toggle input:checked + .toggle-track .toggle-thumb {
+  transform: translateX(16px);
+  background: var(--mint);
+}
+
+.toggle input:focus-visible + .toggle-track {
+  box-shadow: 0 0 0 2px rgba(46, 230, 166, 0.28);
+}
+
+.toggle-sm .toggle-track {
+  width: 28px;
+  height: 16px;
+}
+
+.toggle-sm .toggle-thumb {
+  width: 10px;
+  height: 10px;
+}
+
+.toggle-sm input:checked + .toggle-track .toggle-thumb {
+  transform: translateX(12px);
+}
+
+.toggle-lbl {
+  font-family: var(--mono);
+  font-size: 11px;
+  color: var(--ink-2);
+  transition: color 0.14s ease;
+}
+
+.toggle input:checked ~ .toggle-lbl {
+  color: var(--ink);
 }
 
 .inp-num, .inp-sel, .inp-search, .inp-wide, textarea, input[type="number"] {
@@ -935,13 +1024,24 @@ textarea:focus, input:focus, select:focus { border-color: var(--mint); }
   gap: 12px;
 }
 
-.chk-row {
+.toggle-row {
   display: flex;
   align-items: center;
-  gap: 9px;
+  justify-content: space-between;
+  gap: 14px;
+  padding: 6px 0;
   font-size: 12.5px;
   color: var(--ink-2);
   cursor: pointer;
+  transition: color 0.12s ease;
+}
+
+.toggle-row:hover {
+  color: var(--ink);
+}
+
+.toggle-copy {
+  line-height: 1.35;
 }
 
 .field-grid {

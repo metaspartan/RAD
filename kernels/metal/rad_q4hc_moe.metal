@@ -1216,20 +1216,20 @@ kernel void mtl_llm_sample_topk_topp(
                 }
             }
         }
-        float tot = 0.0f;
-        for (int r = 0; r < keep; ++r) tot += probs[r];
-        ulong z = p.seed + ulong(row + 1) * 0x9e3779b97f4a7c15ul;
-        z = (z ^ (z >> 30)) * 0xbf58476d1ce4e5b9ul;
-        z = (z ^ (z >> 27)) * 0x94d049bb133111ebul;
-        z = z ^ (z >> 31);
-        float u = float(z >> 40) * (1.0f / 16777216.0f) * tot;
-        float acc = 0.0f;
+        ulong row_seed = p.seed ^ (ulong(row) * 0x9e3779b97f4a7c15ul);
+        float best_score = -1.0f;
         int chosen = top_i[0];
         for (int r = 0; r < keep; ++r) {
-            acc += probs[r];
-            if (acc >= u) {
+            if (probs[r] <= 0.0f) continue;
+            ulong z = (row_seed ^ (ulong(uint(top_i[r])) * 0xbf58476d1ce4e5b9ul)) + 0x9e3779b97f4a7c15ul;
+            z = (z ^ (z >> 30)) * 0xbf58476d1ce4e5b9ul;
+            z = (z ^ (z >> 27)) * 0x94d049bb133111ebul;
+            z = z ^ (z >> 31);
+            float u = clamp(float(z >> 40) * (1.0f / 16777216.0f), 1e-7f, 1.0f - 1e-7f);
+            float sc = probs[r] / (-log(u));
+            if (sc > best_score) {
+                best_score = sc;
                 chosen = top_i[r];
-                break;
             }
         }
         d_out_tok[row] = chosen;

@@ -1216,20 +1216,20 @@ __global__ void rad_llm_sample_topk_topp_k(
                 }
             }
         }
-        float tot = 0.0f;
-        for (int r = 0; r < keep; ++r) tot += probs[r];
-        uint64_t z = seed + (uint64_t)(row + 1) * 0x9e3779b97f4a7c15ULL;
-        z = (z ^ (z >> 30)) * 0xbf58476d1ce4e5b9ULL;
-        z = (z ^ (z >> 27)) * 0x94d049bb133111ebULL;
-        z = z ^ (z >> 31);
-        float u = (float)(z >> 40) * (1.0f / 16777216.0f) * tot;
-        float acc = 0.0f;
+        uint64_t row_seed = seed ^ ((uint64_t)row * 0x9e3779b97f4a7c15ULL);
+        float best_score = -1.0f;
         int chosen = top_i[0];
         for (int r = 0; r < keep; ++r) {
-            acc += probs[r];
-            if (acc >= u) {
+            if (probs[r] <= 0.0f) continue;
+            uint64_t z = (row_seed ^ ((uint64_t)(uint32_t)top_i[r] * 0xbf58476d1ce4e5b9ULL)) + 0x9e3779b97f4a7c15ULL;
+            z = (z ^ (z >> 30)) * 0xbf58476d1ce4e5b9ULL;
+            z = (z ^ (z >> 27)) * 0x94d049bb133111ebULL;
+            z = z ^ (z >> 31);
+            float u = fminf(fmaxf((float)(z >> 40) * (1.0f / 16777216.0f), 1e-7f), 1.0f - 1e-7f);
+            float sc = probs[r] / (-logf(u));
+            if (sc > best_score) {
+                best_score = sc;
                 chosen = top_i[r];
-                break;
             }
         }
         d_out_tok[row] = chosen;

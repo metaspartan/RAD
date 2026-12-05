@@ -238,12 +238,20 @@ __global__ void rad_q2u_screen_topk_k(
         float tsum = s_warp_sum32(valid ? expf(v - tmax) : 0.0f);
 
         float v1 = tmax;
+#if defined(__AMDGCN_WAVEFRONT_SIZE) && __AMDGCN_WAVEFRONT_SIZE == 64
         uint64_t m1 = (__ballot(valid && v == v1) >> (tid & 32)) & 0xFFFFFFFFULL;
+#else
+        uint64_t m1 = (uint64_t)__ballot(valid && v == v1) & 0xFFFFFFFFULL;
+#endif
         int i1 = (m1 != 0ULL) ? (__ffsll((long long)m1) - 1) : 0;
 
         float v_rem = (valid && lane != i1) ? v : -1e30f;
         float v2 = q2u_warp_max32(v_rem);
+#if defined(__AMDGCN_WAVEFRONT_SIZE) && __AMDGCN_WAVEFRONT_SIZE == 64
         uint64_t m2 = (__ballot(valid && lane != i1 && v_rem == v2) >> (tid & 32)) & 0xFFFFFFFFULL;
+#else
+        uint64_t m2 = (uint64_t)__ballot(valid && lane != i1 && v_rem == v2) & 0xFFFFFFFFULL;
+#endif
         int i2 = (m2 != 0ULL) ? (__ffsll((long long)m2) - 1) : i1;
 
         if (lane == 0) {
@@ -534,16 +542,19 @@ __global__ void rad_q2u_rescore_exact_k(
             keep = k + 1;
             if (top_p > 0.0f && top_p < 1.0f && cum >= top_p) break;
         }
-        float u = q2u_prng_u01(seed ^ ((uint64_t)m * 0x9e3779b97f4a7c15ULL)) * cum;
-        float run = 0.0f;
+        uint64_t row_seed = seed ^ ((uint64_t)m * 0x9e3779b97f4a7c15ULL);
+        float best_score = -1.0f;
         int chosen = top_i[0];
         float chosen_v = top_v[0];
         for (int k = 0; k < keep; ++k) {
-            run += probs[k];
-            if (u <= run || k == keep - 1) {
+            if (probs[k] <= 0.0f) continue;
+            float u = q2u_prng_u01(row_seed ^ ((uint64_t)(uint32_t)top_i[k] * 0xbf58476d1ce4e5b9ULL));
+            u = fminf(fmaxf(u, 1e-7f), 1.0f - 1e-7f);
+            float sc = probs[k] / (-logf(u));
+            if (sc > best_score) {
+                best_score = sc;
                 chosen = top_i[k];
                 chosen_v = top_v[k];
-                break;
             }
         }
         tok_out[m] = chosen;

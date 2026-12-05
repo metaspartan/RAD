@@ -72,6 +72,10 @@ impl Default for ModelArchMeta {
     }
 }
 
+fn default_idle_unload_secs() -> u64 {
+    300
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub(crate) struct UiRuntimeSettings {
     pub(crate) override_sampling: bool,
@@ -83,6 +87,10 @@ pub(crate) struct UiRuntimeSettings {
     pub(crate) spec_enabled: bool,
     pub(crate) mtp_depth: usize,
     pub(crate) prefix_cache_enabled: bool,
+    #[serde(default)]
+    pub(crate) smart_unload_enabled: bool,
+    #[serde(default = "default_idle_unload_secs")]
+    pub(crate) idle_unload_secs: u64,
     pub(crate) flux_default_steps: usize,
     pub(crate) flux_default_width: usize,
     pub(crate) flux_default_height: usize,
@@ -100,6 +108,8 @@ impl Default for UiRuntimeSettings {
             spec_enabled: true,
             mtp_depth: 0,
             prefix_cache_enabled: true,
+            smart_unload_enabled: false,
+            idle_unload_secs: 300,
             flux_default_steps: 16,
             flux_default_width: 1024,
             flux_default_height: 1024,
@@ -323,6 +333,14 @@ pub(crate) struct UiTelemetry {
     log_seq: AtomicU64,
     req_counter: AtomicU64,
     clear_cache_flag: AtomicBool,
+    llm_resident: AtomicBool,
+    llm_loading: AtomicBool,
+    image_resident: AtomicBool,
+    image_loading: AtomicBool,
+    llm_unload_flag: AtomicBool,
+    llm_load_flag: AtomicBool,
+    image_unload_flag: AtomicBool,
+    image_load_flag: AtomicBool,
     notify: Notify,
 }
 
@@ -347,10 +365,12 @@ impl UiTelemetry {
             .map(|i| SlotLive::idle(i, max_ctx, spec_mode))
             .collect();
         let mut img = ImageLive::default();
+        let has_img = image_model_id.is_some();
         if let Some(id) = image_model_id {
             img.loaded = true;
             img.model_id = id;
         }
+        let has_llm = !model_path.is_empty();
         let me = Self {
             started_at: Instant::now(),
             started_unix: now_secs(),
@@ -370,10 +390,120 @@ impl UiTelemetry {
             log_seq: AtomicU64::new(1),
             req_counter: AtomicU64::new(1),
             clear_cache_flag: AtomicBool::new(false),
+            llm_resident: AtomicBool::new(has_llm),
+            llm_loading: AtomicBool::new(false),
+            image_resident: AtomicBool::new(has_img),
+            image_loading: AtomicBool::new(false),
+            llm_unload_flag: AtomicBool::new(false),
+            llm_load_flag: AtomicBool::new(false),
+            image_unload_flag: AtomicBool::new(false),
+            image_load_flag: AtomicBool::new(false),
             notify: Notify::new(),
         };
         me.push_log("info", "engine", "RAD runtime initialized");
         me
+    }
+
+    pub(crate) fn set_image_model_id(&self, id: String) {
+        if let Ok(mut g) = self.image.lock() {
+            g.loaded = true;
+            g.model_id = id;
+            g.status = "idle".to_string();
+        }
+        self.image_resident.store(true, Ordering::Relaxed);
+        self.wake();
+    }
+
+    pub(crate) fn is_llm_resident(&self) -> bool {
+        self.llm_resident.load(Ordering::Relaxed)
+    }
+
+    pub(crate) fn is_llm_loading(&self) -> bool {
+        self.llm_loading.load(Ordering::Relaxed)
+    }
+
+    pub(crate) fn set_llm_resident(&self, v: bool) {
+        self.llm_resident.store(v, Ordering::Relaxed);
+        if v {
+            self.llm_loading.store(false, Ordering::Relaxed);
+        }
+        self.wake();
+    }
+
+    pub(crate) fn set_llm_loading(&self, v: bool) {
+        self.llm_loading.store(v, Ordering::Relaxed);
+        self.wake();
+    }
+
+    pub(crate) fn is_image_resident(&self) -> bool {
+        self.image_resident.load(Ordering::Relaxed)
+    }
+
+    pub(crate) fn is_image_loading(&self) -> bool {
+        self.image_loading.load(Ordering::Relaxed)
+    }
+
+    pub(crate) fn set_image_resident(&self, v: bool) {
+        self.image_resident.store(v, Ordering::Relaxed);
+        if v {
+            self.image_loading.store(false, Ordering::Relaxed);
+        }
+        if let Ok(mut g) = self.image.lock() {
+            if g.loaded {
+                g.status = if v { "idle".to_string() } else { "standby".to_string() };
+            }
+        }
+        self.wake();
+    }
+
+    pub(crate) fn set_image_loading(&self, v: bool) {
+        self.image_loading.store(v, Ordering::Relaxed);
+        if let Ok(mut g) = self.image.lock() {
+            if g.loaded && v {
+                g.status = "loading".to_string();
+            }
+        }
+        self.wake();
+    }
+
+    pub(crate) fn request_llm_unload(&self) {
+        self.llm_load_flag.store(false, Ordering::Relaxed);
+        self.llm_unload_flag.store(true, Ordering::Relaxed);
+        self.wake();
+    }
+
+    pub(crate) fn take_llm_unload(&self) -> bool {
+        self.llm_unload_flag.swap(false, Ordering::Relaxed)
+    }
+
+    pub(crate) fn request_llm_load(&self) {
+        self.llm_unload_flag.store(false, Ordering::Relaxed);
+        self.llm_load_flag.store(true, Ordering::Relaxed);
+        self.wake();
+    }
+
+    pub(crate) fn take_llm_load(&self) -> bool {
+        self.llm_load_flag.swap(false, Ordering::Relaxed)
+    }
+
+    pub(crate) fn request_image_unload(&self) {
+        self.image_load_flag.store(false, Ordering::Relaxed);
+        self.image_unload_flag.store(true, Ordering::Relaxed);
+        self.wake();
+    }
+
+    pub(crate) fn take_image_unload(&self) -> bool {
+        self.image_unload_flag.swap(false, Ordering::Relaxed)
+    }
+
+    pub(crate) fn request_image_load(&self) {
+        self.image_unload_flag.store(false, Ordering::Relaxed);
+        self.image_load_flag.store(true, Ordering::Relaxed);
+        self.wake();
+    }
+
+    pub(crate) fn take_image_load(&self) -> bool {
+        self.image_load_flag.swap(false, Ordering::Relaxed)
     }
 
     pub(crate) fn notified(&self) -> tokio::sync::futures::Notified<'_> {
@@ -414,6 +544,7 @@ impl UiTelemetry {
         clamped.default_top_k = clamped.default_top_k.min(2048);
         clamped.default_max_tokens = clamped.default_max_tokens.clamp(16, 131072);
         clamped.mtp_depth = clamped.mtp_depth.min(12);
+        clamped.idle_unload_secs = clamped.idle_unload_secs.clamp(15, 86400);
         clamped.flux_default_steps = clamped.flux_default_steps.clamp(1, 64);
         clamped.flux_default_width = clamped.flux_default_width.clamp(256, 4096);
         clamped.flux_default_height = clamped.flux_default_height.clamp(256, 4096);
@@ -1062,7 +1193,13 @@ impl UiTelemetry {
                 clean_f64(g.last_decode_tps)
             };
             let tool_waiting = g.tool_wait_until_ms > now && !g.tool_wait_names.is_empty();
-            let phase = if image.status == "generating" {
+            let llm_res = self.is_llm_resident();
+            let llm_load = self.is_llm_loading();
+            let img_res = self.is_image_resident();
+            let img_load = self.is_image_loading();
+            let phase = if llm_load || img_load {
+                "loading"
+            } else if image.status == "generating" {
                 "imaging"
             } else if slots.iter().any(|s| s.status == "prefilling") {
                 "prefilling"
@@ -1070,6 +1207,8 @@ impl UiTelemetry {
                 "generating"
             } else if tool_waiting {
                 "tool_wait"
+            } else if !llm_res && !self.model_path.is_empty() {
+                "standby"
             } else {
                 "idle"
             };
@@ -1114,6 +1253,10 @@ impl UiTelemetry {
                 "tool_wait_secs": tool_wait_secs,
                 "prefix_cache_entries": g.prefix_cache_entries,
                 "prefix_cache_tokens_held": g.prefix_cache_tokens_held,
+                "llm_resident": llm_res,
+                "llm_loading": llm_load,
+                "image_resident": img_res,
+                "image_loading": img_load,
                 "uptime_secs": self.started_at.elapsed().as_secs(),
                 "started_unix": self.started_unix,
             });

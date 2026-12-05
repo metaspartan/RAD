@@ -343,7 +343,8 @@
     const img = snap.image || {};
     if (state.hoverCol >= 0 && state.hoverCol < kinds.length) {
       const k = kinds[state.hoverCol];
-      const kindTxt = k === 4 ? 'QSA + PLE' : k === 3 ? 'GDN + PLE' : k === 2 ? 'QSA Attention · TQ3 KV' : 'GDN Recurrent';
+      const kvMode = ((snap.model && snap.model.kv_cache_mode) || 'f16').toUpperCase();
+      const kindTxt = k === 4 ? 'QSA + PLE' : k === 3 ? 'GDN + PLE' : k === 2 ? 'QSA Attention · ' + kvMode + ' KV' : 'GDN Recurrent';
       const moeTxt = arch.n_expert ? ' · ' + arch.n_expert + 'x' + arch.n_expert_used + ' MoE' : '';
       $('topoLeft').textContent = 'L' + String(state.hoverCol).padStart(2, '0') + ' · ' + kindTxt + moeTxt;
       $('topoRight').textContent = arch.hc_mult > 1 ? arch.hc_mult + '-stream HC' : (arch.arch_name || 'native');
@@ -449,6 +450,12 @@
         ? 'Prefilling · ' + fmtNum(sum.live_prompt_tokens)
         : 'Prefilling';
       stEl.title = '';
+    } else if (phase === 'loading') {
+      stEl.textContent = 'Loading...';
+      stEl.title = 'Loading model weights into GPU memory';
+    } else if (phase === 'standby') {
+      stEl.textContent = 'Standby';
+      stEl.title = 'Weights unloaded to free VRAM (reloads on next request)';
     } else if (phase === 'imaging') {
       stEl.textContent = 'FLUX.3';
       stEl.title = '';
@@ -668,7 +675,9 @@
     $('pcSaved').textContent = fmtNum(cnt.prefix_cache_tokens_saved_total || 0) + ' tok';
     $('pfChunk').textContent = String(m.prefill_chunk_size || 512);
 
-    $('imgPipeStatus').textContent = img.loaded ? (img.status === 'generating' ? 'Generating' : 'Ready') : 'Disabled';
+    $('imgPipeStatus').textContent = img.loaded
+      ? (img.status === 'generating' ? 'Generating' : img.status === 'loading' ? 'Loading...' : img.status === 'standby' ? 'Standby' : 'Ready')
+      : 'Disabled';
     $('fpModel').textContent = img.loaded ? img.model_id : 'Not loaded';
     $('fpCount').textContent = String(img.images_generated || 0);
     $('fpSize').textContent = img.images_generated > 0 ? img.width + 'x' + img.height + ' · ' + img.steps + 'st' : '--';
@@ -750,6 +759,8 @@
       $('setThinking').checked = !!s.default_thinking;
       $('setSpec').checked = !!s.spec_enabled;
       $('setPrefixCache').checked = !!s.prefix_cache_enabled;
+      $('setSmartUnload').checked = !!s.smart_unload_enabled;
+      $('setIdleUnloadSecs').value = s.idle_unload_secs || 300;
       $('setMtpDepth').value = s.mtp_depth;
       $('setFluxSteps').value = s.flux_default_steps;
       $('setFluxW').value = s.flux_default_width;
@@ -812,31 +823,52 @@
     } catch (_) {}
   }
 
-  function renderModels(data) {
+  function renderLoadedPipelines(data) {
     if (!data) return;
-    const local = data.local || [];
-    const catalog = data.catalog || [];
-    $('cntModels').textContent = String(local.length);
-    $('modelsDirPath').textContent = data.models_dir || '--';
-
     const loaded = [];
+    const sum = (state.snap && state.snap.summary) || {};
     if (data.loaded && data.loaded.llm) {
       const l = data.loaded.llm;
+      const isRes = sum.llm_resident !== undefined ? !!sum.llm_resident : (l.resident !== false);
+      const isLd = sum.llm_loading !== undefined ? !!sum.llm_loading : !!l.loading;
+      const stTxt = isLd ? 'llm loading...' : (isRes ? 'llm resident' : 'llm standby');
+      const stCls = isLd ? 'c-ochre' : (isRes ? 'c-mint' : 'c-dim');
+      const btnAct = isRes ? 'unload' : 'load';
+      const btnLbl = isLd ? 'Loading...' : (isRes ? 'Unload' : 'Load');
       loaded.push('<div class="active-item">'
-        + '<div class="active-top"><span class="c-ink">' + esc(l.name) + '</span><span class="c-mint">llm active</span></div>'
+        + '<div class="active-top"><span class="c-ink">' + esc(l.name) + '</span>'
+        + '<span class="inline-ctrls"><span class="' + stCls + '">' + stTxt + '</span>'
+        + '<button class="btn-line model-ctl" data-target="llm" data-act="' + btnAct + '"' + (isLd ? ' disabled' : '') + '>' + btnLbl + '</button></span></div>'
         + '<div class="active-path">' + esc(l.path) + '</div>'
         + '<div class="sec-sub">' + esc(l.arch || 'native') + ' · ' + fmtNum(l.max_ctx) + ' ctx · ' + esc((l.kv_cache || 'f16').toUpperCase()) + ' · ' + esc((l.spec_mode || 'none').toUpperCase()) + '</div>'
         + '</div>');
     }
     if (data.loaded && data.loaded.image) {
       const im = data.loaded.image;
+      const isRes = sum.image_resident !== undefined ? !!sum.image_resident : (im.resident !== false);
+      const isLd = sum.image_loading !== undefined ? !!sum.image_loading : !!im.loading;
+      const stTxt = isLd ? 'image loading...' : (isRes ? 'image resident' : 'image standby');
+      const stCls = isLd ? 'c-ochre' : (isRes ? 'c-slate' : 'c-dim');
+      const btnAct = isRes ? 'unload' : 'load';
+      const btnLbl = isLd ? 'Loading...' : (isRes ? 'Unload' : 'Load');
       loaded.push('<div class="active-item">'
-        + '<div class="active-top"><span class="c-ink">' + esc(im.name) + '</span><span class="c-slate">image active</span></div>'
+        + '<div class="active-top"><span class="c-ink">' + esc(im.name) + '</span>'
+        + '<span class="inline-ctrls"><span class="' + stCls + '">' + stTxt + '</span>'
+        + '<button class="btn-line model-ctl" data-target="image" data-act="' + btnAct + '"' + (isLd ? ' disabled' : '') + '>' + btnLbl + '</button></span></div>'
         + '<div class="active-path">' + esc(im.path || '') + '</div>'
         + '<div class="sec-sub">OpenAI /v1/images/generations · fal.ai · ComfyUI</div>'
         + '</div>');
     }
     $('loadedModelsGrid').innerHTML = loaded.join('') || '<div class="empty">No active pipelines.</div>';
+  }
+
+  function renderModels(data) {
+    if (!data) return;
+    const local = data.local || [];
+    const catalog = data.catalog || [];
+    $('cntModels').textContent = String(local.length);
+    $('modelsDirPath').textContent = data.models_dir || '--';
+    renderLoadedPipelines(data);
 
     $('localModelsTbody').innerHTML = local.length ? local.map((m) => {
       const cls = m.modality === 'image' ? 'c-slate' : m.modality === 'drafter' ? 'c-ochre' : 'c-ink';
@@ -883,6 +915,7 @@
     renderHardware(snap);
     renderSettings(snap);
     renderLogs(snap);
+    if (state.modelsData) renderLoadedPipelines(state.modelsData);
     drawAllCharts(snap);
     ensureMatrixLoop(snap);
   }
@@ -1015,7 +1048,12 @@
                 bodyEl.textContent = fullText;
               }
               const s = Math.max(0.01, (performance.now() - (firstTokAt || t0)) / 1000);
-              metaEl.textContent = tokCount + ' chunks · ' + (tokCount / s).toFixed(1) + ' tok/s';
+              const liveTps = state.snap && state.snap.summary && state.snap.summary.phase === 'generating'
+                ? (state.snap.summary.live_decode_tps || state.snap.summary.live_avg_decode_tps || 0)
+                : 0;
+              metaEl.textContent = liveTps > 0
+                ? (tokCount + ' chunks · ' + liveTps.toFixed(1) + ' tok/s')
+                : (tokCount + ' chunks · ' + (tokCount / s).toFixed(1) + ' ch/s');
               feed.scrollTop = feed.scrollHeight;
             }
           } catch (_) {}
@@ -1168,10 +1206,12 @@
       if (state.snap) renderLogs(state.snap);
     });
 
-    $('settingsForm').addEventListener('input', () => {
+    const markSettingsDirty = () => {
       state.settingsDirty = true;
       $('settingsSavedMsg').textContent = 'unsaved';
-    });
+    };
+    $('settingsForm').addEventListener('input', markSettingsDirty);
+    $('settingsForm').addEventListener('change', markSettingsDirty);
     $('settingsForm').addEventListener('submit', async (e) => {
       e.preventDefault();
       const body = {
@@ -1184,6 +1224,8 @@
         spec_enabled: $('setSpec').checked,
         mtp_depth: parseInt($('setMtpDepth').value, 10) || 0,
         prefix_cache_enabled: $('setPrefixCache').checked,
+        smart_unload_enabled: $('setSmartUnload').checked,
+        idle_unload_secs: parseInt($('setIdleUnloadSecs').value, 10) || 300,
         flux_default_steps: parseInt($('setFluxSteps').value, 10) || 16,
         flux_default_width: parseInt($('setFluxW').value, 10) || 1024,
         flux_default_height: parseInt($('setFluxH').value, 10) || 1024,
@@ -1212,6 +1254,18 @@
           btn.textContent = 'Copied';
           setTimeout(() => { btn.textContent = 'Copy'; }, 1200);
         }
+        return;
+      }
+      const mbtn = e.target.closest('.model-ctl');
+      if (mbtn) {
+        const target = mbtn.dataset.target;
+        const act = mbtn.dataset.act;
+        mbtn.disabled = true;
+        apiFetch('/api/ui/models/' + act, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ target }),
+        }).then(() => setTimeout(loadModels, 400)).catch(() => { mbtn.disabled = false; });
         return;
       }
       const cbtn = e.target.closest('.copy-cmd');
