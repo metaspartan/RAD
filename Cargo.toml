@@ -20,7 +20,7 @@ exclude = [
 ]
 
 [workspace.package]
-version = "0.54.1"
+version = "0.54.2"
 edition = "2021"
 license = "MIT"
 

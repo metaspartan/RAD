@@ -450,8 +450,7 @@ impl StandardLlm {
         }
         let all_moe_gpu = self.layers.iter().all(|l| !matches!(l.ffn, StdFfn::Moe(_)));
         let can_graph = !cfg!(target_os = "macos")
-            && b <= 32
-            && self.kv_tq_bits == 0
+            && b <= (if self.kv_tq_bits > 0 { 7 } else { 32 })
             && !has_shortconv
             && all_moe_gpu
             && std::env::var("RAD_STD_NO_GRAPH").map(|v| v != "1").unwrap_or(true);
@@ -969,23 +968,43 @@ impl StandardLlm {
                                 self.cfg.head_dim as i32,
                                 self.kv_tq_bits,
                             );
-                            ops_ext::rad_llm_gqa_batch_tq(
-                                s,
-                                self.q_buf.ptr as *const f32,
-                                self.kv[kv_idx].k.ptr as *const u32,
-                                self.kv[kv_idx].v.ptr as *const u32,
-                                d_anc_ptr,
-                                self.attn_out.ptr as *mut f32,
-                                pos0 as i32,
-                                b as i32,
-                                self.cfg.n_head as i32,
-                                self.cfg.n_head_kv as i32,
-                                self.cfg.head_dim as i32,
-                                layer_swa,
-                                self.cfg.attn_logit_softcap,
-                                self.kv_tq_bits,
-                                1,
-                            );
+                            if use_dpos {
+                                ops_ext::rad_llm_gqa_batch_tq_dpos(
+                                    s,
+                                    self.q_buf.ptr as *const f32,
+                                    self.kv[kv_idx].k.ptr as *const u32,
+                                    self.kv[kv_idx].v.ptr as *const u32,
+                                    d_anc_ptr,
+                                    self.attn_out.ptr as *mut f32,
+                                    self.d_kv_pos.ptr as *const i32,
+                                    b as i32,
+                                    self.cfg.n_head as i32,
+                                    self.cfg.n_head_kv as i32,
+                                    self.cfg.head_dim as i32,
+                                    layer_swa,
+                                    self.cfg.attn_logit_softcap,
+                                    self.kv_tq_bits,
+                                    1,
+                                );
+                            } else {
+                                ops_ext::rad_llm_gqa_batch_tq(
+                                    s,
+                                    self.q_buf.ptr as *const f32,
+                                    self.kv[kv_idx].k.ptr as *const u32,
+                                    self.kv[kv_idx].v.ptr as *const u32,
+                                    d_anc_ptr,
+                                    self.attn_out.ptr as *mut f32,
+                                    pos0 as i32,
+                                    b as i32,
+                                    self.cfg.n_head as i32,
+                                    self.cfg.n_head_kv as i32,
+                                    self.cfg.head_dim as i32,
+                                    layer_swa,
+                                    self.cfg.attn_logit_softcap,
+                                    self.kv_tq_bits,
+                                    1,
+                                );
+                            }
                         } else if use_dpos {
                             ops_ext::rad_llm_gqa_tree_dpos(
                                 s,

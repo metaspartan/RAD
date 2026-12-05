@@ -516,9 +516,10 @@ __global__ void rad_llm_gqa_batch_tq_splitk_k(
     float* __restrict__ sk_m,
     float* __restrict__ sk_l,
     float* __restrict__ sk_o,
-    int pos0, int b_cnt, int n_head, int n_head_kv, int dh,
+    int pos0, const int* __restrict__ d_pos0, int b_cnt, int n_head, int n_head_kv, int dh,
     int swa_window, float softcap, int is_tree, int n_splits
 ) {
+    if (d_pos0 != nullptr) pos0 = d_pos0[0];
     int kh = blockIdx.x;
     int sp = blockIdx.z;
     int gqa = n_head / n_head_kv;
@@ -570,24 +571,29 @@ __global__ void rad_llm_gqa_batch_tq_splitk_k(
     int kw = tq_k_words(dh, BITS);
     int vw = tq_v_words(dh, BITS);
     __shared__ uint32_t sm_k[8][42];
+    __shared__ uint32_t sm_v[8][34];
+    __shared__ uint32_t sm_vneed;
 
     float m_loc = -1e30f;
     float l_loc = 0.0f;
     for (int s0 = s_beg; s0 < s_end; s0 += 8) {
+        if (tid == 0) sm_vneed = 0u;
         int s_load = s0 + wid;
         if (s_load < s_end) {
             const uint32_t* kp = k_tq + ((size_t)s_load * n_head_kv + kh) * kw;
             for (int w = lane; w < kw; w += 32) sm_k[wid][w] = kp[w];
         }
         __syncthreads();
+        int tile_n = min(8, s_end - s0);
+        float dots[8];
+        uint32_t w_mask = 0u;
+        float m_tile = m_loc;
         if (active) {
-            int tile_n = min(8, s_end - s0);
             for (int k = 0; k < tile_n; ++k) {
                 int s = s0 + k;
-                if (s < q_start || s >= q_end) continue;
-                if (is_tree && s >= pos0) {
-                    int j = s - pos0;
-                    if (((anc >> (uint32_t)j) & 1ULL) == 0ULL) continue;
+                if (s < q_start || s >= q_end || (is_tree && s >= pos0 && (((anc >> (uint32_t)(s - pos0)) & 1ULL) == 0ULL))) {
+                    dots[k] = -1e30f;
+                    continue;
                 }
                 const uint32_t* kp = sm_k[k];
                 uint32_t kh_u = kp[0];
@@ -607,24 +613,38 @@ __global__ void rad_llm_gqa_batch_tq_splitk_k(
                 }
                 float dot = tq_warp_sum(fmaf(sk, dm, sr * dr));
                 if (softcap > 0.0f) dot = softcap * tanhf(dot / softcap) * LOG2E;
-                if (dot > m_loc) {
-                    float eo = exp2f(m_loc - dot);
-                    l_loc = fmaf(l_loc, eo, 1.0f);
-                    m_loc = dot;
-                    const uint32_t* vp = v_tq + ((size_t)s * n_head_kv + kh) * vw;
-                    uint32_t vh_u = vp[0];
-                    float sv = __half2float(__low2half(*reinterpret_cast<const __half2*>(&vh_u)));
+                dots[k] = dot;
+                if (dot > m_tile) m_tile = dot;
+            }
+            if (m_tile > -1e29f) {
+                float thresh = m_tile - 18.0f;
+                for (int k = 0; k < tile_n; ++k) {
+                    if (dots[k] >= thresh) w_mask |= (1u << k);
+                }
+            }
+            if (lane == 0 && w_mask) atomicOr(&sm_vneed, w_mask);
+        }
+        __syncthreads();
+        uint32_t vneed = sm_vneed;
+        if (vneed != 0u) {
+            if (wid < tile_n && ((vneed >> wid) & 1u)) {
+                const uint32_t* vp = v_tq + ((size_t)(s0 + wid) * n_head_kv + kh) * vw;
+                for (int w = lane; w < vw; w += 32) sm_v[wid][w] = vp[w];
+            }
+            __syncthreads();
+            if (active && w_mask != 0u) {
+                if (m_tile > m_loc) {
+                    float eo = (m_loc > -1e29f) ? exp2f(m_loc - m_tile) : 0.0f;
+                    l_loc *= eo;
 #pragma unroll
-                    for (int i = 0; i < DL; ++i) {
-                        float cv = (BITS == 3)
-                            ? tq3_decode_bits(vp[1 + i * 3 + 0], vp[1 + i * 3 + 1], vp[1 + i * 3 + 2], lmask)
-                            : tq4_decode_bits(vp[1 + i * 4 + 0], vp[1 + i * 4 + 1], vp[1 + i * 4 + 2], vp[1 + i * 4 + 3], lmask);
-                        o_reg[i] = fmaf(o_reg[i], eo, sv * cv);
-                    }
-                } else if (dot >= m_loc - 24.0f) {
-                    float ec = exp2f(dot - m_loc);
+                    for (int i = 0; i < DL; ++i) o_reg[i] *= eo;
+                    m_loc = m_tile;
+                }
+                for (int k = 0; k < tile_n; ++k) {
+                    if (((w_mask >> k) & 1u) == 0u) continue;
+                    float ec = exp2f(dots[k] - m_loc);
                     l_loc += ec;
-                    const uint32_t* vp = v_tq + ((size_t)s * n_head_kv + kh) * vw;
+                    const uint32_t* vp = sm_v[k];
                     uint32_t vh_u = vp[0];
                     float sv = __half2float(__low2half(*reinterpret_cast<const __half2*>(&vh_u)));
                     float esv = ec * sv;
@@ -637,8 +657,8 @@ __global__ void rad_llm_gqa_batch_tq_splitk_k(
                     }
                 }
             }
+            __syncthreads();
         }
-        __syncthreads();
     }
     if (active) {
         size_t sidx = ((size_t)t * n_head + h) * (size_t)n_splits + (size_t)sp;
@@ -791,13 +811,13 @@ int rad_llm_gqa_batch_tq(
             int ny = (gqa * b + 7) / 8;
             dim3 gs(n_head_kv, ny, n_splits);
             if (bits == 3) {
-                if (dh == 64) { rad_llm_gqa_batch_tq_splitk_k<2, 3><<<gs, 256, 0, s>>>(q, k_tq, v_tq, d_tree_anc, g_cu_tq_sk_m, g_cu_tq_sk_l, g_cu_tq_sk_o, pos0, b, n_head, n_head_kv, dh, swa_window, softcap, is_tree, n_splits); rad_llm_gqa_tq_splitk_reduce_k<2><<<dim3(n_head, b), 32, 0, s>>>(g_cu_tq_sk_m, g_cu_tq_sk_l, g_cu_tq_sk_o, out, n_head, dh, n_splits); }
-                else if (dh == 128) { rad_llm_gqa_batch_tq_splitk_k<4, 3><<<gs, 256, 0, s>>>(q, k_tq, v_tq, d_tree_anc, g_cu_tq_sk_m, g_cu_tq_sk_l, g_cu_tq_sk_o, pos0, b, n_head, n_head_kv, dh, swa_window, softcap, is_tree, n_splits); rad_llm_gqa_tq_splitk_reduce_k<4><<<dim3(n_head, b), 32, 0, s>>>(g_cu_tq_sk_m, g_cu_tq_sk_l, g_cu_tq_sk_o, out, n_head, dh, n_splits); }
-                else { rad_llm_gqa_batch_tq_splitk_k<8, 3><<<gs, 256, 0, s>>>(q, k_tq, v_tq, d_tree_anc, g_cu_tq_sk_m, g_cu_tq_sk_l, g_cu_tq_sk_o, pos0, b, n_head, n_head_kv, dh, swa_window, softcap, is_tree, n_splits); rad_llm_gqa_tq_splitk_reduce_k<8><<<dim3(n_head, b), 32, 0, s>>>(g_cu_tq_sk_m, g_cu_tq_sk_l, g_cu_tq_sk_o, out, n_head, dh, n_splits); }
+                if (dh == 64) { rad_llm_gqa_batch_tq_splitk_k<2, 3><<<gs, 256, 0, s>>>(q, k_tq, v_tq, d_tree_anc, g_cu_tq_sk_m, g_cu_tq_sk_l, g_cu_tq_sk_o, pos0, nullptr, b, n_head, n_head_kv, dh, swa_window, softcap, is_tree, n_splits); rad_llm_gqa_tq_splitk_reduce_k<2><<<dim3(n_head, b), 32, 0, s>>>(g_cu_tq_sk_m, g_cu_tq_sk_l, g_cu_tq_sk_o, out, n_head, dh, n_splits); }
+                else if (dh == 128) { rad_llm_gqa_batch_tq_splitk_k<4, 3><<<gs, 256, 0, s>>>(q, k_tq, v_tq, d_tree_anc, g_cu_tq_sk_m, g_cu_tq_sk_l, g_cu_tq_sk_o, pos0, nullptr, b, n_head, n_head_kv, dh, swa_window, softcap, is_tree, n_splits); rad_llm_gqa_tq_splitk_reduce_k<4><<<dim3(n_head, b), 32, 0, s>>>(g_cu_tq_sk_m, g_cu_tq_sk_l, g_cu_tq_sk_o, out, n_head, dh, n_splits); }
+                else { rad_llm_gqa_batch_tq_splitk_k<8, 3><<<gs, 256, 0, s>>>(q, k_tq, v_tq, d_tree_anc, g_cu_tq_sk_m, g_cu_tq_sk_l, g_cu_tq_sk_o, pos0, nullptr, b, n_head, n_head_kv, dh, swa_window, softcap, is_tree, n_splits); rad_llm_gqa_tq_splitk_reduce_k<8><<<dim3(n_head, b), 32, 0, s>>>(g_cu_tq_sk_m, g_cu_tq_sk_l, g_cu_tq_sk_o, out, n_head, dh, n_splits); }
             } else {
-                if (dh == 64) { rad_llm_gqa_batch_tq_splitk_k<2, 4><<<gs, 256, 0, s>>>(q, k_tq, v_tq, d_tree_anc, g_cu_tq_sk_m, g_cu_tq_sk_l, g_cu_tq_sk_o, pos0, b, n_head, n_head_kv, dh, swa_window, softcap, is_tree, n_splits); rad_llm_gqa_tq_splitk_reduce_k<2><<<dim3(n_head, b), 32, 0, s>>>(g_cu_tq_sk_m, g_cu_tq_sk_l, g_cu_tq_sk_o, out, n_head, dh, n_splits); }
-                else if (dh == 128) { rad_llm_gqa_batch_tq_splitk_k<4, 4><<<gs, 256, 0, s>>>(q, k_tq, v_tq, d_tree_anc, g_cu_tq_sk_m, g_cu_tq_sk_l, g_cu_tq_sk_o, pos0, b, n_head, n_head_kv, dh, swa_window, softcap, is_tree, n_splits); rad_llm_gqa_tq_splitk_reduce_k<4><<<dim3(n_head, b), 32, 0, s>>>(g_cu_tq_sk_m, g_cu_tq_sk_l, g_cu_tq_sk_o, out, n_head, dh, n_splits); }
-                else { rad_llm_gqa_batch_tq_splitk_k<8, 4><<<gs, 256, 0, s>>>(q, k_tq, v_tq, d_tree_anc, g_cu_tq_sk_m, g_cu_tq_sk_l, g_cu_tq_sk_o, pos0, b, n_head, n_head_kv, dh, swa_window, softcap, is_tree, n_splits); rad_llm_gqa_tq_splitk_reduce_k<8><<<dim3(n_head, b), 32, 0, s>>>(g_cu_tq_sk_m, g_cu_tq_sk_l, g_cu_tq_sk_o, out, n_head, dh, n_splits); }
+                if (dh == 64) { rad_llm_gqa_batch_tq_splitk_k<2, 4><<<gs, 256, 0, s>>>(q, k_tq, v_tq, d_tree_anc, g_cu_tq_sk_m, g_cu_tq_sk_l, g_cu_tq_sk_o, pos0, nullptr, b, n_head, n_head_kv, dh, swa_window, softcap, is_tree, n_splits); rad_llm_gqa_tq_splitk_reduce_k<2><<<dim3(n_head, b), 32, 0, s>>>(g_cu_tq_sk_m, g_cu_tq_sk_l, g_cu_tq_sk_o, out, n_head, dh, n_splits); }
+                else if (dh == 128) { rad_llm_gqa_batch_tq_splitk_k<4, 4><<<gs, 256, 0, s>>>(q, k_tq, v_tq, d_tree_anc, g_cu_tq_sk_m, g_cu_tq_sk_l, g_cu_tq_sk_o, pos0, nullptr, b, n_head, n_head_kv, dh, swa_window, softcap, is_tree, n_splits); rad_llm_gqa_tq_splitk_reduce_k<4><<<dim3(n_head, b), 32, 0, s>>>(g_cu_tq_sk_m, g_cu_tq_sk_l, g_cu_tq_sk_o, out, n_head, dh, n_splits); }
+                else { rad_llm_gqa_batch_tq_splitk_k<8, 4><<<gs, 256, 0, s>>>(q, k_tq, v_tq, d_tree_anc, g_cu_tq_sk_m, g_cu_tq_sk_l, g_cu_tq_sk_o, pos0, nullptr, b, n_head, n_head_kv, dh, swa_window, softcap, is_tree, n_splits); rad_llm_gqa_tq_splitk_reduce_k<8><<<dim3(n_head, b), 32, 0, s>>>(g_cu_tq_sk_m, g_cu_tq_sk_l, g_cu_tq_sk_o, out, n_head, dh, n_splits); }
             }
             return 0;
         }
@@ -813,6 +833,39 @@ int rad_llm_gqa_batch_tq(
         else if (dh == 128) rad_llm_gqa_batch_tq_k<4, 4><<<g, 128, 0, s>>>(q, k_tq, v_tq, d_tree_anc, out, pos0, b, n_head, n_head_kv, dh, swa_window, softcap, is_tree);
         else if (dh == 256) rad_llm_gqa_batch_tq_k<8, 4><<<g, 128, 0, s>>>(q, k_tq, v_tq, d_tree_anc, out, pos0, b, n_head, n_head_kv, dh, swa_window, softcap, is_tree);
         else return -1;
+    }
+    return 0;
+}
+
+int rad_llm_gqa_batch_tq_dpos(
+    void* s_v, const float* q, const uint32_t* k_tq, const uint32_t* v_tq,
+    const uint64_t* d_tree_anc, float* out, const int* d_pos0, int b,
+    int n_head, int n_head_kv, int dh, int swa_window, float softcap, int bits, int is_tree
+) {
+    cudaStream_t s = (cudaStream_t)s_v;
+    if (b <= 0 || b > 32 || (dh != 64 && dh != 128 && dh != 256)) return -1;
+    int gqa = n_head / n_head_kv;
+    int n_splits = (b <= 8) ? 128 : ((b <= 16) ? 64 : 32);
+    size_t max_ml = (size_t)1024 * (size_t)n_head;
+    size_t need_ml = (size_t)b * (size_t)n_head * (size_t)n_splits;
+    size_t alloc_ml = (need_ml > max_ml) ? need_ml : max_ml;
+    size_t alloc_o = alloc_ml * (size_t)dh;
+    cudaStreamCaptureStatus cap_st = cudaStreamCaptureStatusNone;
+    bool capturing = (cudaStreamIsCapturing(s, &cap_st) == cudaSuccess && cap_st != cudaStreamCaptureStatusNone);
+    if (!capturing) ensure_cu_tq_splitk(alloc_ml, alloc_o);
+    if (g_cu_tq_sk_cap_ml < need_ml || g_cu_tq_sk_cap_o < need_ml * (size_t)dh || !g_cu_tq_sk_m || !g_cu_tq_sk_l || !g_cu_tq_sk_o) {
+        return -1;
+    }
+    int ny = (gqa * b + 7) / 8;
+    dim3 gs(n_head_kv, ny, n_splits);
+    if (bits == 3) {
+        if (dh == 64) { rad_llm_gqa_batch_tq_splitk_k<2, 3><<<gs, 256, 0, s>>>(q, k_tq, v_tq, d_tree_anc, g_cu_tq_sk_m, g_cu_tq_sk_l, g_cu_tq_sk_o, 0, d_pos0, b, n_head, n_head_kv, dh, swa_window, softcap, is_tree, n_splits); rad_llm_gqa_tq_splitk_reduce_k<2><<<dim3(n_head, b), 32, 0, s>>>(g_cu_tq_sk_m, g_cu_tq_sk_l, g_cu_tq_sk_o, out, n_head, dh, n_splits); }
+        else if (dh == 128) { rad_llm_gqa_batch_tq_splitk_k<4, 3><<<gs, 256, 0, s>>>(q, k_tq, v_tq, d_tree_anc, g_cu_tq_sk_m, g_cu_tq_sk_l, g_cu_tq_sk_o, 0, d_pos0, b, n_head, n_head_kv, dh, swa_window, softcap, is_tree, n_splits); rad_llm_gqa_tq_splitk_reduce_k<4><<<dim3(n_head, b), 32, 0, s>>>(g_cu_tq_sk_m, g_cu_tq_sk_l, g_cu_tq_sk_o, out, n_head, dh, n_splits); }
+        else { rad_llm_gqa_batch_tq_splitk_k<8, 3><<<gs, 256, 0, s>>>(q, k_tq, v_tq, d_tree_anc, g_cu_tq_sk_m, g_cu_tq_sk_l, g_cu_tq_sk_o, 0, d_pos0, b, n_head, n_head_kv, dh, swa_window, softcap, is_tree, n_splits); rad_llm_gqa_tq_splitk_reduce_k<8><<<dim3(n_head, b), 32, 0, s>>>(g_cu_tq_sk_m, g_cu_tq_sk_l, g_cu_tq_sk_o, out, n_head, dh, n_splits); }
+    } else {
+        if (dh == 64) { rad_llm_gqa_batch_tq_splitk_k<2, 4><<<gs, 256, 0, s>>>(q, k_tq, v_tq, d_tree_anc, g_cu_tq_sk_m, g_cu_tq_sk_l, g_cu_tq_sk_o, 0, d_pos0, b, n_head, n_head_kv, dh, swa_window, softcap, is_tree, n_splits); rad_llm_gqa_tq_splitk_reduce_k<2><<<dim3(n_head, b), 32, 0, s>>>(g_cu_tq_sk_m, g_cu_tq_sk_l, g_cu_tq_sk_o, out, n_head, dh, n_splits); }
+        else if (dh == 128) { rad_llm_gqa_batch_tq_splitk_k<4, 4><<<gs, 256, 0, s>>>(q, k_tq, v_tq, d_tree_anc, g_cu_tq_sk_m, g_cu_tq_sk_l, g_cu_tq_sk_o, 0, d_pos0, b, n_head, n_head_kv, dh, swa_window, softcap, is_tree, n_splits); rad_llm_gqa_tq_splitk_reduce_k<4><<<dim3(n_head, b), 32, 0, s>>>(g_cu_tq_sk_m, g_cu_tq_sk_l, g_cu_tq_sk_o, out, n_head, dh, n_splits); }
+        else { rad_llm_gqa_batch_tq_splitk_k<8, 4><<<gs, 256, 0, s>>>(q, k_tq, v_tq, d_tree_anc, g_cu_tq_sk_m, g_cu_tq_sk_l, g_cu_tq_sk_o, 0, d_pos0, b, n_head, n_head_kv, dh, swa_window, softcap, is_tree, n_splits); rad_llm_gqa_tq_splitk_reduce_k<8><<<dim3(n_head, b), 32, 0, s>>>(g_cu_tq_sk_m, g_cu_tq_sk_l, g_cu_tq_sk_o, out, n_head, dh, n_splits); }
     }
     return 0;
 }

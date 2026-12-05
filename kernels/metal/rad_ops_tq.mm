@@ -150,6 +150,15 @@ int rad_llm_gqa_batch_tq(
     return 0;
 }
 
+int rad_llm_gqa_batch_tq_dpos(
+    hipStream_t s, const float* q, const uint32_t* k_tq, const uint32_t* v_tq,
+    const uint64_t* d_tree_anc, float* out, const int* d_pos0, int b,
+    int n_head, int n_head_kv, int dh, int swa_window, float softcap, int bits, int is_tree
+) {
+    int pos0 = d_pos0 ? d_pos0[0] : 0;
+    return rad_llm_gqa_batch_tq(s, q, k_tq, v_tq, d_tree_anc, out, pos0, b, n_head, n_head_kv, dh, swa_window, softcap, bits, is_tree);
+}
+
 int rad_llm_tq_compact_tree(
     hipStream_t s, uint32_t* k_tq, uint32_t* v_tq, const int* d_path,
     int pos0, int n_head_kv, int dh, int bits, int n_acc

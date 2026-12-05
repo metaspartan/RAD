@@ -88,7 +88,7 @@ impl Default for UiRuntimeSettings {
             default_max_tokens: 4096,
             default_thinking: false,
             spec_enabled: true,
-            mtp_depth: 4,
+            mtp_depth: 0,
             prefix_cache_enabled: true,
             flux_default_steps: 16,
             flux_default_width: 1024,

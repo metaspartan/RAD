@@ -412,11 +412,16 @@ __global__ void rad_rocm_moe_slot_reduce_f16_k(
 static __half* g_rocm_moe_slots = nullptr;
 static size_t g_rocm_moe_slots_cap = 0;
 
-static __half* rocm_ensure_moe_slots(int total_pairs, int n_embd) {
+static __half* rocm_ensure_moe_slots(hipStream_t s, int total_pairs, int n_embd) {
     size_t need = (size_t)total_pairs * (size_t)n_embd * sizeof(__half);
     if (need > g_rocm_moe_slots_cap) {
+        hipStreamCaptureStatus cap_st = hipStreamCaptureStatusNone;
+        if (hipStreamIsCapturing(s, &cap_st) == hipSuccess && cap_st != hipStreamCaptureStatusNone) {
+            return nullptr;
+        }
         if (g_rocm_moe_slots) (void)hipFree(g_rocm_moe_slots);
-        size_t alloc = need < (4ULL * 1024ULL * 1024ULL) ? (4ULL * 1024ULL * 1024ULL) : need;
+        size_t min_alloc = 16ULL * 1024ULL * 1024ULL;
+        size_t alloc = need < min_alloc ? min_alloc : need;
         if (hipMalloc(&g_rocm_moe_slots, alloc) != hipSuccess) {
             g_rocm_moe_slots = nullptr;
             g_rocm_moe_slots_cap = 0;
@@ -445,7 +450,7 @@ extern "C" int rad_rocm_moe_dn_grouped_wmma(
     const int* d_act_exps, const int* d_exp_offsets, const int* d_exp_pairs, const int* d_n_act,
     float* out_f32, int n_embd, int n_ff, int topk, int n_exp, int total_pairs, int use_wmma)
 {
-    __half* slots = rocm_ensure_moe_slots(total_pairs, n_embd);
+    __half* slots = rocm_ensure_moe_slots(s, total_pairs, n_embd);
     if (!slots) return 1;
     int gy = (n_exp < total_pairs) ? n_exp : total_pairs;
     int b_tok = (topk > 0) ? (total_pairs / topk) : total_pairs;

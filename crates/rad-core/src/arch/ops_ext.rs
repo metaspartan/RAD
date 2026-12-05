@@ -678,6 +678,23 @@ extern "C" {
         bits: i32,
         is_tree: i32,
     ) -> i32;
+    pub fn rad_llm_gqa_batch_tq_dpos(
+        s: HipStream,
+        q: *const f32,
+        k_tq: *const u32,
+        v_tq: *const u32,
+        d_tree_anc: *const u64,
+        out: *mut f32,
+        d_pos0: *const i32,
+        b: i32,
+        n_head: i32,
+        n_head_kv: i32,
+        dh: i32,
+        swa_window: i32,
+        softcap: f32,
+        bits: i32,
+        is_tree: i32,
+    ) -> i32;
     pub fn rad_llm_tq_compact_tree(
         s: HipStream,
         k_tq: *mut u32,

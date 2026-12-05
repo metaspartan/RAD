@@ -1356,7 +1356,7 @@ async fn main() -> anyhow::Result<()> {
     let models_dir = infer_models_dir(opts.models_dir.as_deref(), &opts.model, opts.image_model.as_deref());
     let init_ui_settings = ui_state::UiRuntimeSettings {
         spec_enabled: opts.use_spec,
-        mtp_depth: if opts.mtp_depth >= 1 { opts.mtp_depth } else { 4 },
+        mtp_depth: opts.mtp_depth,
         prefix_cache_enabled: std::env::var("RAD_PREFIX_CACHE").map(|v| v != "0").unwrap_or(true),
         ..ui_state::UiRuntimeSettings::default()
     };
