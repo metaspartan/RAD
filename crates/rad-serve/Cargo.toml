@@ -12,6 +12,7 @@ path = "src/main.rs"
 rad-core = { path = "../rad-core" }
 rad-image = { path = "../rad-image" }
 rad-video = { path = "../rad-video" }
+rad-audio = { path = "../rad-audio" }
 rad-cluster = { path = "../rad-cluster" }
 rad-train = { path = "../rad-train" }
 rad-eval = { path = "../rad-eval" }

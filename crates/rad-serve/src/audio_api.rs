@@ -1,0 +1,467 @@
+use std::path::Path;
+use std::sync::Arc;
+use axum::extract::State;
+use axum::http::{header, HeaderMap, HeaderValue, StatusCode};
+use axum::response::{IntoResponse, Response};
+use axum::Json;
+use base64::Engine;
+use rad_audio::wav::{decode_wav_f32, resample_linear};
+use rad_audio::{AudioArch, AudioConfig, AudioFormat, AudioPipeline, AudioRequest, AudioResult};
+use serde::Deserialize;
+use tokio::sync::{mpsc, oneshot};
+use crate::types::{check_auth_keys, AppState};
+use crate::CliOpts;
+
+pub(crate) struct AudioJob {
+    pub(crate) req: AudioRequest,
+    pub(crate) tx: oneshot::Sender<Result<AudioResult, String>>,
+}
+
+#[derive(Clone)]
+pub(crate) struct AudioWorkerHandle {
+    pub(crate) tx: mpsc::UnboundedSender<AudioJob>,
+    pub(crate) model_id: String,
+    pub(crate) arch: AudioArch,
+    pub(crate) cfg: AudioConfig,
+}
+
+fn decode_ref_audio(input: &str, target_sr: u32) -> Option<Vec<f32>> {
+    let trimmed = input.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let bytes = if Path::new(trimmed).is_file() {
+        std::fs::read(trimmed).ok()?
+    } else {
+        let stripped = trimmed
+            .split_once(",")
+            .map(|(_, b)| b)
+            .unwrap_or(trimmed);
+        base64::engine::general_purpose::STANDARD.decode(stripped).ok()?
+    };
+    let (pcm, sr, ch) = decode_wav_f32(&bytes).ok()?;
+    let mono = if ch <= 1 {
+        pcm
+    } else {
+        let c = ch as usize;
+        let frames = pcm.len() / c;
+        let mut m = Vec::with_capacity(frames);
+        for f in 0..frames {
+            let mut sum = 0.0f32;
+            for k in 0..c {
+                sum += pcm[f * c + k];
+            }
+            m.push(sum / c as f32);
+        }
+        m
+    };
+    if sr == target_sr || sr == 0 {
+        Some(mono)
+    } else {
+        Some(resample_linear(&mono, 1, sr, target_sr))
+    }
+}
+
+pub(crate) fn spawn_audio_worker(opts: &CliOpts) -> anyhow::Result<Option<AudioWorkerHandle>> {
+    let Some(ref apath) = opts.audio_model else {
+        return Ok(None);
+    };
+    let p = Path::new(apath);
+    let pipe = AudioPipeline::load(p)?;
+    let arch = pipe.cfg.arch;
+    let cfg = pipe.cfg.clone();
+    let model_id = arch.id().to_string();
+    let (tx, mut rx) = mpsc::unbounded_channel::<AudioJob>();
+    std::thread::spawn(move || {
+        while let Some(job) = rx.blocking_recv() {
+            let res = pipe.generate(&job.req).map_err(|e| format!("{e:#}"));
+            let _ = job.tx.send(res);
+        }
+    });
+    Ok(Some(AudioWorkerHandle {
+        tx,
+        model_id,
+        arch,
+        cfg,
+    }))
+}
+
+pub(crate) fn run_audio_cli(opts: &CliOpts) -> anyhow::Result<()> {
+    let input = opts
+        .prompt
+        .as_deref()
+        .ok_or_else(|| anyhow::anyhow!("rad {} requires text or prompt input", opts.cmd))?;
+    let apath = opts
+        .audio_model
+        .as_deref()
+        .ok_or_else(|| anyhow::anyhow!("rad {} requires --audio-model <PATH|ALIAS>", opts.cmd))?;
+    let pipe = AudioPipeline::load(Path::new(apath))?;
+    let out_path = if opts.out_path == "out.png" {
+        "out.wav".to_string()
+    } else {
+        opts.out_path.clone()
+    };
+    let fmt = AudioFormat::from_str_opt(Path::new(&out_path).extension().and_then(|s| s.to_str()));
+    let reference_audio = opts
+        .audio_ref
+        .as_deref()
+        .and_then(|r| decode_ref_audio(r, pipe.cfg.sample_rate));
+    let req = AudioRequest {
+        input: input.to_string(),
+        voice: opts.audio_voice.clone(),
+        language: opts.audio_language.clone(),
+        instructions: opts.audio_instructions.clone(),
+        lyrics: opts.audio_lyrics.clone(),
+        reference_audio,
+        reference_text: None,
+        duration_seconds: opts.audio_duration,
+        steps: opts.steps,
+        guidance_scale: opts.guidance,
+        speed: opts.audio_speed,
+        bpm: opts.audio_bpm,
+        temperature: None,
+        top_k: None,
+        repetition_penalty: None,
+        seed: opts.seed,
+        format: fmt,
+        midi_pitches: None,
+    };
+    let res = pipe.generate(&req)?;
+    std::fs::write(&out_path, &res.encoded)?;
+    println!(
+        "wrote {} ({:?}, {}Hz, {}ch, {:.2}s audio, {} frames, {:.0}ms, RTF={:.3})",
+        out_path,
+        res.arch,
+        res.sample_rate,
+        res.channels,
+        res.duration_seconds,
+        res.frames,
+        res.elapsed_ms,
+        res.rtf
+    );
+    Ok(())
+}
+
+#[derive(Debug, Deserialize)]
+pub(crate) struct SpeechHttpReq {
+    #[serde(default)]
+    pub model: Option<String>,
+    pub input: String,
+    #[serde(default)]
+    pub voice: Option<String>,
+    #[serde(default)]
+    pub language: Option<String>,
+    #[serde(default)]
+    pub instructions: Option<String>,
+    #[serde(default)]
+    pub response_format: Option<String>,
+    #[serde(default)]
+    pub speed: Option<f32>,
+    #[serde(default)]
+    pub temperature: Option<f32>,
+    #[serde(default)]
+    pub top_k: Option<usize>,
+    #[serde(default)]
+    pub repetition_penalty: Option<f32>,
+    #[serde(default)]
+    pub seed: Option<u64>,
+    #[serde(default)]
+    pub reference_audio: Option<String>,
+    #[serde(default)]
+    pub reference_text: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+pub(crate) struct AudioGenHttpReq {
+    #[serde(default)]
+    pub model: Option<String>,
+    #[serde(default)]
+    pub prompt: Option<String>,
+    #[serde(default)]
+    pub input: Option<String>,
+    #[serde(default)]
+    pub text: Option<String>,
+    #[serde(default)]
+    pub lyrics: Option<String>,
+    #[serde(default)]
+    pub voice: Option<String>,
+    #[serde(default)]
+    pub language: Option<String>,
+    #[serde(default)]
+    pub instructions: Option<String>,
+    #[serde(default)]
+    pub duration_seconds: Option<f32>,
+    #[serde(default)]
+    pub duration: Option<f32>,
+    #[serde(default)]
+    pub steps: Option<usize>,
+    #[serde(default)]
+    pub num_inference_steps: Option<usize>,
+    #[serde(default)]
+    pub guidance_scale: Option<f32>,
+    #[serde(default)]
+    pub bpm: Option<f32>,
+    #[serde(default)]
+    pub speed: Option<f32>,
+    #[serde(default)]
+    pub temperature: Option<f32>,
+    #[serde(default)]
+    pub top_k: Option<usize>,
+    #[serde(default)]
+    pub repetition_penalty: Option<f32>,
+    #[serde(default)]
+    pub seed: Option<u64>,
+    #[serde(default)]
+    pub response_format: Option<String>,
+    #[serde(default)]
+    pub reference_audio: Option<String>,
+    #[serde(default)]
+    pub reference_text: Option<String>,
+    #[serde(default)]
+    pub midi_pitches: Option<Vec<u8>>,
+}
+
+fn attach_audio_headers(headers: &mut HeaderMap, res: &AudioResult, model_id: &str) {
+    if let Ok(v) = HeaderValue::from_str(res.format.content_type()) {
+        headers.insert(header::CONTENT_TYPE, v);
+    }
+    if let Ok(v) = HeaderValue::from_str(model_id) {
+        headers.insert("x-rad-audio-model", v);
+    }
+    if let Ok(v) = HeaderValue::from_str(&res.sample_rate.to_string()) {
+        headers.insert("x-rad-audio-sample-rate", v);
+    }
+    if let Ok(v) = HeaderValue::from_str(&format!("{:.3}", res.duration_seconds)) {
+        headers.insert("x-rad-audio-duration", v);
+    }
+    if let Ok(v) = HeaderValue::from_str(&format!("{:.1}", res.elapsed_ms)) {
+        headers.insert("x-rad-audio-elapsed-ms", v);
+    }
+    if let Ok(v) = HeaderValue::from_str(&format!("{:.3}", res.rtf)) {
+        headers.insert("x-rad-audio-rtf", v);
+    }
+}
+
+pub(crate) async fn openai_audio_speech(
+    State(st): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Json(body): Json<SpeechHttpReq>,
+) -> Response {
+    if !check_auth_keys(&headers, &st.api_keys) {
+        return (StatusCode::UNAUTHORIZED, Json(serde_json::json!({"error": "unauthorized"}))).into_response();
+    }
+    let Some(ref aw) = st.audio_worker else {
+        return (
+            StatusCode::SERVICE_UNAVAILABLE,
+            Json(serde_json::json!({"error": "no audio model loaded (pass --audio-model <PATH|ALIAS>)"})),
+        )
+            .into_response();
+    };
+    let _ = &body.model;
+    let want_json = body
+        .response_format
+        .as_deref()
+        .map(|s| s.eq_ignore_ascii_case("b64_json") || s.eq_ignore_ascii_case("json"))
+        .unwrap_or(false);
+    let fmt = AudioFormat::from_str_opt(body.response_format.as_deref());
+    let reference_audio = body
+        .reference_audio
+        .as_deref()
+        .and_then(|r| decode_ref_audio(r, aw.cfg.sample_rate));
+    let req = AudioRequest {
+        input: body.input,
+        voice: body.voice,
+        language: body.language,
+        instructions: body.instructions,
+        lyrics: None,
+        reference_audio,
+        reference_text: body.reference_text,
+        duration_seconds: None,
+        steps: None,
+        guidance_scale: None,
+        speed: body.speed,
+        bpm: None,
+        temperature: body.temperature,
+        top_k: body.top_k,
+        repetition_penalty: body.repetition_penalty,
+        seed: body.seed,
+        format: fmt,
+        midi_pitches: None,
+    };
+    let (tx, rx) = oneshot::channel();
+    if aw.tx.send(AudioJob { req, tx }).is_err() {
+        return (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(serde_json::json!({"error": "audio worker closed"})),
+        )
+            .into_response();
+    }
+    match rx.await {
+        Ok(Ok(res)) => {
+            if want_json {
+                let b64 = base64::engine::general_purpose::STANDARD.encode(&res.encoded);
+                return (
+                    StatusCode::OK,
+                    Json(serde_json::json!({
+                        "model": aw.model_id,
+                        "arch": res.arch.id(),
+                        "sample_rate": res.sample_rate,
+                        "channels": res.channels,
+                        "duration_seconds": res.duration_seconds,
+                        "frames": res.frames,
+                        "elapsed_ms": res.elapsed_ms,
+                        "rtf": res.rtf,
+                        "content_type": res.format.content_type(),
+                        "data": [{ "b64_json": b64 }]
+                    })),
+                )
+                    .into_response();
+            }
+            let mut resp = (StatusCode::OK, res.encoded.clone()).into_response();
+            attach_audio_headers(resp.headers_mut(), &res, &aw.model_id);
+            resp
+        }
+        Ok(Err(e)) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(serde_json::json!({"error": e})),
+        )
+            .into_response(),
+        Err(_) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(serde_json::json!({"error": "audio worker cancelled"})),
+        )
+            .into_response(),
+    }
+}
+
+pub(crate) async fn openai_audio_generations(
+    State(st): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Json(body): Json<AudioGenHttpReq>,
+) -> Response {
+    if !check_auth_keys(&headers, &st.api_keys) {
+        return (StatusCode::UNAUTHORIZED, Json(serde_json::json!({"error": "unauthorized"}))).into_response();
+    }
+    let Some(ref aw) = st.audio_worker else {
+        return (
+            StatusCode::SERVICE_UNAVAILABLE,
+            Json(serde_json::json!({"error": "no audio model loaded (pass --audio-model <PATH|ALIAS>)"})),
+        )
+            .into_response();
+    };
+    let _ = &body.model;
+    let prompt_text = body
+        .prompt
+        .or(body.input)
+        .or(body.text)
+        .unwrap_or_default();
+    let want_raw = body
+        .response_format
+        .as_deref()
+        .map(|s| s.eq_ignore_ascii_case("wav") || s.eq_ignore_ascii_case("pcm") || s.eq_ignore_ascii_case("raw"))
+        .unwrap_or(false);
+    let fmt = AudioFormat::from_str_opt(body.response_format.as_deref());
+    let reference_audio = body
+        .reference_audio
+        .as_deref()
+        .and_then(|r| decode_ref_audio(r, aw.cfg.sample_rate));
+    let req = AudioRequest {
+        input: prompt_text,
+        voice: body.voice,
+        language: body.language,
+        instructions: body.instructions,
+        lyrics: body.lyrics,
+        reference_audio,
+        reference_text: body.reference_text,
+        duration_seconds: body.duration_seconds.or(body.duration),
+        steps: body.steps.or(body.num_inference_steps),
+        guidance_scale: body.guidance_scale,
+        speed: body.speed,
+        bpm: body.bpm,
+        temperature: body.temperature,
+        top_k: body.top_k,
+        repetition_penalty: body.repetition_penalty,
+        seed: body.seed,
+        format: fmt,
+        midi_pitches: body.midi_pitches,
+    };
+    let (tx, rx) = oneshot::channel();
+    if aw.tx.send(AudioJob { req, tx }).is_err() {
+        return (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(serde_json::json!({"error": "audio worker closed"})),
+        )
+            .into_response();
+    }
+    match rx.await {
+        Ok(Ok(res)) => {
+            if want_raw {
+                let mut resp = (StatusCode::OK, res.encoded.clone()).into_response();
+                attach_audio_headers(resp.headers_mut(), &res, &aw.model_id);
+                return resp;
+            }
+            let b64 = base64::engine::general_purpose::STANDARD.encode(&res.encoded);
+            (
+                StatusCode::OK,
+                Json(serde_json::json!({
+                    "model": aw.model_id,
+                    "arch": res.arch.id(),
+                    "sample_rate": res.sample_rate,
+                    "channels": res.channels,
+                    "duration_seconds": res.duration_seconds,
+                    "frames": res.frames,
+                    "elapsed_ms": res.elapsed_ms,
+                    "rtf": res.rtf,
+                    "content_type": res.format.content_type(),
+                    "audio": {
+                        "url": format!("data:{};base64,{}", res.format.content_type(), b64),
+                        "content_type": res.format.content_type(),
+                        "sample_rate": res.sample_rate,
+                        "channels": res.channels,
+                        "duration_seconds": res.duration_seconds
+                    },
+                    "data": [{ "b64_json": b64 }]
+                })),
+            )
+                .into_response()
+        }
+        Ok(Err(e)) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(serde_json::json!({"error": e})),
+        )
+            .into_response(),
+        Err(_) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(serde_json::json!({"error": "audio worker cancelled"})),
+        )
+            .into_response(),
+    }
+}
+
+pub(crate) async fn audio_voices_endpoint(
+    State(st): State<Arc<AppState>>,
+    headers: HeaderMap,
+) -> Response {
+    if !check_auth_keys(&headers, &st.api_keys) {
+        return (StatusCode::UNAUTHORIZED, Json(serde_json::json!({"error": "unauthorized"}))).into_response();
+    }
+    let Some(ref aw) = st.audio_worker else {
+        return (
+            StatusCode::SERVICE_UNAVAILABLE,
+            Json(serde_json::json!({"error": "no audio model loaded"})),
+        )
+            .into_response();
+    };
+    Json(serde_json::json!({
+        "model": aw.model_id,
+        "arch": aw.arch.id(),
+        "modality": format!("{:?}", aw.cfg.modality).to_ascii_lowercase(),
+        "sample_rate": aw.cfg.sample_rate,
+        "channels": aw.cfg.channels,
+        "frame_rate": aw.cfg.frame_rate,
+        "voices": aw.cfg.voices,
+        "languages": aw.cfg.languages,
+        "styles": aw.cfg.styles
+    }))
+    .into_response()
+}

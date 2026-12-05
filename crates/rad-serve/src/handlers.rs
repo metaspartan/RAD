@@ -68,6 +68,7 @@ pub(crate) async fn health(State(st): State<Arc<AppState>>) -> Json<Health> {
         spec_mode: st.spec_mode,
         vision_enabled: st.vision_enabled,
         image_generation: st.image_worker.is_some(),
+        audio_generation: st.audio_worker.is_some(),
         mmproj_detected: st.mmproj_path.is_some(),
         paged_kv: true,
         kv_block_size: st.kv_block_size,
@@ -244,6 +245,22 @@ pub(crate) async fn models(State(st): State<Arc<AppState>>, headers: HeaderMap) 
             "capabilities": {
                 "image_generation": true,
                 "image_editing": true
+            }
+        }));
+    }
+    if let Some(ref aw) = st.audio_worker {
+        list.push(json!({
+            "id": aw.model_id,
+            "object": "model",
+            "created": now,
+            "owned_by": "rad",
+            "capabilities": {
+                "audio_generation": true,
+                "text_to_speech": aw.cfg.modality == rad_audio::AudioModality::Speech,
+                "music_generation": aw.cfg.modality == rad_audio::AudioModality::Music,
+                "sample_rate": aw.cfg.sample_rate,
+                "channels": aw.cfg.channels,
+                "voices": aw.cfg.voices
             }
         }));
     }

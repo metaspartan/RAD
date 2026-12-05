@@ -1,0 +1,257 @@
+use crate::config::{AudioArch, AudioConfig, AudioFormat, AudioModality};
+use crate::music::{MusicEngine, MusicParams};
+use crate::tts::{GenericTtsEngine, LibraTtsEngine, TtsParams};
+use crate::wav::{encode_audio, resample_linear};
+use anyhow::Result;
+use rad_hip::HipStream;
+use std::path::{Path, PathBuf};
+use std::time::Instant;
+
+#[derive(Debug, Clone)]
+pub struct AudioRequest {
+    pub input: String,
+    pub voice: Option<String>,
+    pub language: Option<String>,
+    pub instructions: Option<String>,
+    pub lyrics: Option<String>,
+    pub reference_audio: Option<Vec<f32>>,
+    pub reference_text: Option<String>,
+    pub duration_seconds: Option<f32>,
+    pub steps: Option<usize>,
+    pub guidance_scale: Option<f32>,
+    pub speed: Option<f32>,
+    pub bpm: Option<f32>,
+    pub temperature: Option<f32>,
+    pub top_k: Option<usize>,
+    pub repetition_penalty: Option<f32>,
+    pub seed: Option<u64>,
+    pub format: AudioFormat,
+    pub midi_pitches: Option<Vec<u8>>,
+}
+
+impl Default for AudioRequest {
+    fn default() -> Self {
+        Self {
+            input: String::new(),
+            voice: None,
+            language: None,
+            instructions: None,
+            lyrics: None,
+            reference_audio: None,
+            reference_text: None,
+            duration_seconds: None,
+            steps: None,
+            guidance_scale: None,
+            speed: None,
+            bpm: None,
+            temperature: None,
+            top_k: None,
+            repetition_penalty: None,
+            seed: None,
+            format: AudioFormat::Wav,
+            midi_pitches: None,
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct AudioResult {
+    pub encoded: Vec<u8>,
+    pub sample_rate: u32,
+    pub channels: u16,
+    pub duration_seconds: f64,
+    pub frames: usize,
+    pub elapsed_ms: f64,
+    pub rtf: f64,
+    pub format: AudioFormat,
+    pub arch: AudioArch,
+}
+
+enum LoadedAudioBackend {
+    Libra(LibraTtsEngine),
+    Tts(GenericTtsEngine),
+    Music(MusicEngine),
+}
+
+pub struct AudioPipeline {
+    pub cfg: AudioConfig,
+    pub model_dir: PathBuf,
+    backend: LoadedAudioBackend,
+}
+
+unsafe impl Send for AudioPipeline {}
+
+impl AudioPipeline {
+    pub fn load(model_path: &Path) -> Result<Self> {
+        let t0 = Instant::now();
+        let cfg = AudioConfig::detect_from_dir(model_path)?;
+        let base = if model_path.is_file() {
+            model_path.parent().unwrap_or(model_path).to_path_buf()
+        } else {
+            model_path.to_path_buf()
+        };
+        extern "C" {
+            fn hipStreamCreate(s: *mut HipStream) -> i32;
+        }
+        let mut stream: HipStream = std::ptr::null_mut();
+        unsafe { hipStreamCreate(&mut stream) };
+
+        let backend = match cfg.arch {
+            AudioArch::LibraTts if base.join("model.safetensors").is_file() && base.join("codec.safetensors").is_file() => {
+                LoadedAudioBackend::Libra(LibraTtsEngine::load(&base, cfg.clone(), stream)?)
+            }
+            _ if cfg.modality == AudioModality::Speech => {
+                LoadedAudioBackend::Tts(GenericTtsEngine::load(model_path, cfg.clone(), stream)?)
+            }
+            _ => LoadedAudioBackend::Music(MusicEngine::load(model_path, cfg.clone(), stream)?),
+        };
+        eprintln!(
+            "rad-audio {:?} pipeline ready in {:.2}s (sr={}Hz, ch={}, frame_rate={:.2}Hz, voices={})",
+            cfg.arch,
+            t0.elapsed().as_secs_f64(),
+            cfg.sample_rate,
+            cfg.channels,
+            cfg.frame_rate,
+            cfg.voices.len()
+        );
+        Ok(Self { cfg, model_dir: base, backend })
+    }
+
+    pub fn generate(&self, req: &AudioRequest) -> Result<AudioResult> {
+        let t0 = Instant::now();
+        let seed = req.seed.unwrap_or(42);
+        let (mut samples, frames) = match &self.backend {
+            LoadedAudioBackend::Libra(eng) => {
+                let p = TtsParams {
+                    text: &req.input,
+                    voice: req.voice.as_deref(),
+                    language: req.language.as_deref(),
+                    instructions: req.instructions.as_deref(),
+                    reference_audio: req.reference_audio.as_deref(),
+                    reference_text: req.reference_text.as_deref(),
+                    speed: req.speed.unwrap_or(1.0),
+                    temperature: req.temperature.unwrap_or(0.5),
+                    top_k: req.top_k.unwrap_or(50),
+                    repetition_penalty: req.repetition_penalty.unwrap_or(1.05),
+                    max_frames: self.cfg.max_frames,
+                    seed,
+                };
+                eng.synthesize(&p)?
+            }
+            LoadedAudioBackend::Tts(eng) => {
+                let p = TtsParams {
+                    text: &req.input,
+                    voice: req.voice.as_deref(),
+                    language: req.language.as_deref(),
+                    instructions: req.instructions.as_deref(),
+                    reference_audio: req.reference_audio.as_deref(),
+                    reference_text: req.reference_text.as_deref(),
+                    speed: req.speed.unwrap_or(1.0),
+                    temperature: req.temperature.unwrap_or(0.5),
+                    top_k: req.top_k.unwrap_or(50),
+                    repetition_penalty: req.repetition_penalty.unwrap_or(1.05),
+                    max_frames: self.cfg.max_frames,
+                    seed,
+                };
+                eng.synthesize(&p)?
+            }
+            LoadedAudioBackend::Music(eng) => {
+                let p = MusicParams {
+                    prompt: &req.input,
+                    lyrics: req.lyrics.as_deref(),
+                    duration_seconds: req.duration_seconds.unwrap_or(10.0),
+                    steps: req.steps.unwrap_or(self.cfg.default_steps),
+                    guidance_scale: req.guidance_scale.unwrap_or(self.cfg.default_guidance),
+                    bpm: req.bpm,
+                    seed,
+                    midi_pitches: req.midi_pitches.as_deref(),
+                };
+                eng.generate(&p)?
+            }
+        };
+        let speed = req.speed.unwrap_or(1.0).clamp(0.5, 2.0);
+        if (speed - 1.0).abs() > 1e-3 && self.cfg.modality == AudioModality::Speech {
+            let eff_sr = ((self.cfg.sample_rate as f32) * speed).round().max(8000.0) as u32;
+            samples = resample_linear(&samples, self.cfg.channels, eff_sr, self.cfg.sample_rate);
+        }
+        let ch = self.cfg.channels.max(1) as usize;
+        let duration_seconds = (samples.len() / ch) as f64 / (self.cfg.sample_rate as f64);
+        let encoded = encode_audio(&samples, self.cfg.sample_rate, self.cfg.channels, req.format);
+        let elapsed_ms = t0.elapsed().as_secs_f64() * 1000.0;
+        let rtf = if duration_seconds > 1e-6 {
+            (elapsed_ms / 1000.0) / duration_seconds
+        } else {
+            0.0
+        };
+        Ok(AudioResult {
+            encoded,
+            sample_rate: self.cfg.sample_rate,
+            channels: self.cfg.channels,
+            duration_seconds,
+            frames,
+            elapsed_ms,
+            rtf,
+            format: req.format,
+            arch: self.cfg.arch,
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::codec::{apply_snake_beta, fold_weight_norm};
+    use crate::music::{pingpong_step, rectified_flow_sigmas};
+    use crate::tts::split_cjk_chars;
+    use crate::wav::{decode_wav_f32, encode_wav_pcm16, stitch_chunks_hann};
+
+    #[test]
+    fn wav_roundtrip_and_hann_stitch() {
+        let samples: Vec<f32> = (0..480).map(|i| (i as f32 * 0.05).sin() * 0.5).collect();
+        let wav = encode_wav_pcm16(&samples, 24000, 1);
+        assert_eq!(&wav[0..4], b"RIFF");
+        assert_eq!(&wav[8..12], b"WAVE");
+        let (dec, sr, ch) = decode_wav_f32(&wav).unwrap();
+        assert_eq!(sr, 24000);
+        assert_eq!(ch, 1);
+        assert_eq!(dec.len(), samples.len());
+        for (a, b) in samples.iter().zip(dec.iter()) {
+            assert!((a - b).abs() < 2e-4);
+        }
+        let stitched = stitch_chunks_hann(&[vec![1.0; 100], vec![1.0; 100]], 20, 1);
+        assert_eq!(stitched.len(), 180);
+        assert!((stitched[90] - 1.0).abs() < 1e-5);
+    }
+
+    #[test]
+    fn snake_weight_norm_pingpong_and_cjk() {
+        let mut x = vec![0.5f32, -0.5f32];
+        apply_snake_beta(&mut x, 1, 2, &[1.0, 2.0], &[1.0, 0.5]);
+        assert!(x[0] > 0.5 && x[1] > -0.5);
+        let folded = fold_weight_norm(&[2.0], &[3.0, 4.0], 1);
+        assert!((folded[0] - 1.2).abs() < 1e-5 && (folded[1] - 1.6).abs() < 1e-5);
+        let sigs = rectified_flow_sigmas(8, 3.0);
+        assert_eq!(sigs.len(), 9);
+        assert!((sigs[0] - 1.0).abs() < 1e-6 && sigs[8] == 0.0);
+        let mut lat = vec![1.0f32; 8];
+        pingpong_step(&mut lat, &[0.25; 8], 0.5, 0.0, 7);
+        assert!((lat[0] - 0.25).abs() < 1e-6);
+        let parts = split_cjk_chars("Hello世界!");
+        assert_eq!(parts, vec!["Hello", "世", "界", "!"]);
+    }
+
+    #[test]
+    fn arch_configs_cover_all_15_models() {
+        let all = [
+            AudioArch::LibraTts, AudioArch::Qwen3Tts, AudioArch::VoxCpm2, AudioArch::FishDrama3,
+            AudioArch::Kokoro82M, AudioArch::OmniVoice, AudioArch::Chatterbox, AudioArch::VibeVoice,
+            AudioArch::YuE2, AudioArch::MiniMaxMusic3, AudioArch::StableAudio3, AudioArch::MagentaRealtime2,
+            AudioArch::AceStep15, AudioArch::HeartMuLa, AudioArch::DiffRhythm2,
+        ];
+        for a in all {
+            let c = AudioConfig::for_arch(a);
+            assert!(c.sample_rate >= 24000);
+            assert!(!c.arch_name().is_empty());
+        }
+    }
+}

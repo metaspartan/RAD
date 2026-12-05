@@ -7,6 +7,7 @@ pub(crate) enum ModelModality {
     Llm,
     Image,
     Video,
+    Audio,
 }
 
 impl ModelModality {
@@ -15,6 +16,7 @@ impl ModelModality {
             ModelModality::Llm => "llm",
             ModelModality::Image => "image",
             ModelModality::Video => "video",
+            ModelModality::Audio => "audio",
         }
     }
 }
@@ -433,6 +435,210 @@ pub(crate) const MODEL_REGISTRY: &[ModelAliasEntry] = &[
         prefer_q8: false,
         description: "LTX-2.5 dual-stream 48L Audio+Video DiT generator",
     },
+    ModelAliasEntry {
+        name: "voxcpm2",
+        aliases: &["vox-cpm-2", "voxcpm-2", "openbmb-voxcpm2"],
+        modality: ModelModality::Audio,
+        repo: "openbmb/VoxCPM2",
+        files: &[],
+        primary_file: None,
+        companion_repo: None,
+        companion_dir: None,
+        prefer_q8: false,
+        description: "OpenBMB VoxCPM2 2B tokenizer-free 48kHz multilingual TTS & voice cloning (LocDiT + AudioVAE)",
+    },
+    ModelAliasEntry {
+        name: "qwen3-tts",
+        aliases: &["qwen3-tts-1.7b", "qwen3-tts-customvoice", "qwen3-tts-12hz"],
+        modality: ModelModality::Audio,
+        repo: "Qwen/Qwen3-TTS-12Hz-1.7B-CustomVoice",
+        files: &[],
+        primary_file: None,
+        companion_repo: None,
+        companion_dir: None,
+        prefer_q8: false,
+        description: "Qwen3-TTS 12Hz 1.7B CustomVoice (24kHz 16-RVQ dual-track TTS, 9 voices, 10 languages)",
+    },
+    ModelAliasEntry {
+        name: "qwen3-tts-base",
+        aliases: &["qwen3-tts-12hz-base"],
+        modality: ModelModality::Audio,
+        repo: "Qwen/Qwen3-TTS-12Hz-1.7B-Base",
+        files: &[],
+        primary_file: None,
+        companion_repo: None,
+        companion_dir: None,
+        prefer_q8: false,
+        description: "Qwen3-TTS 12Hz 1.7B Base zero-shot voice cloning TTS (24kHz)",
+    },
+    ModelAliasEntry {
+        name: "qwen3-tts-voicedesign",
+        aliases: &["qwen3-tts-design"],
+        modality: ModelModality::Audio,
+        repo: "Qwen/Qwen3-TTS-12Hz-1.7B-VoiceDesign",
+        files: &[],
+        primary_file: None,
+        companion_repo: None,
+        companion_dir: None,
+        prefer_q8: false,
+        description: "Qwen3-TTS 12Hz 1.7B VoiceDesign instruction-steered voice synthesis (24kHz)",
+    },
+    ModelAliasEntry {
+        name: "fish-drama-3",
+        aliases: &["drama-3", "fishaudio-drama-3", "drama3"],
+        modality: ModelModality::Audio,
+        repo: "fishaudio/drama-3",
+        files: &[],
+        primary_file: None,
+        companion_repo: None,
+        companion_dir: None,
+        prefer_q8: false,
+        description: "Fish Audio Drama-3 4B Dual-AR expressive speech & voice cloning TTS (44.1kHz DAC)",
+    },
+    ModelAliasEntry {
+        name: "libra-tts",
+        aliases: &["libra", "ekam-libra-tts"],
+        modality: ModelModality::Audio,
+        repo: "Ekam/Libra-TTS",
+        files: &[],
+        primary_file: None,
+        companion_repo: None,
+        companion_dir: None,
+        prefer_q8: false,
+        description: "Ekam Libra-TTS 307M SVD-compressed 24kHz 16-RVQ TTS (compact 840 MB)",
+    },
+    ModelAliasEntry {
+        name: "kokoro-82m",
+        aliases: &["kokoro", "kokoro82m"],
+        modality: ModelModality::Audio,
+        repo: "hexgrad/Kokoro-82M",
+        files: &[],
+        primary_file: None,
+        companion_repo: None,
+        companion_dir: None,
+        prefer_q8: false,
+        description: "Hexgrad Kokoro-82M ultra-fast 24kHz iSTFTNet TTS (54 voices)",
+    },
+    ModelAliasEntry {
+        name: "omnivoice",
+        aliases: &["omni-voice", "k2-omnivoice"],
+        modality: ModelModality::Audio,
+        repo: "k2-fsa/OmniVoice",
+        files: &[],
+        primary_file: None,
+        companion_repo: None,
+        companion_dir: None,
+        prefer_q8: false,
+        description: "k2-fsa OmniVoice 600+ language zero-shot NAR diffusion TTS (24kHz Higgs Audio V2)",
+    },
+    ModelAliasEntry {
+        name: "chatterbox",
+        aliases: &["chatterbox-tts", "resemble-chatterbox"],
+        modality: ModelModality::Audio,
+        repo: "ResembleAI/chatterbox",
+        files: &[],
+        primary_file: None,
+        companion_repo: None,
+        companion_dir: None,
+        prefer_q8: false,
+        description: "ResembleAI Chatterbox 0.5B Llama + S3Gen flow-matching expressive TTS (24kHz)",
+    },
+    ModelAliasEntry {
+        name: "vibevoice-1.5b",
+        aliases: &["vibevoice", "vibe-voice"],
+        modality: ModelModality::Audio,
+        repo: "microsoft/VibeVoice-1.5B",
+        files: &[],
+        primary_file: None,
+        companion_repo: None,
+        companion_dir: None,
+        prefer_q8: false,
+        description: "Microsoft VibeVoice-1.5B multi-speaker 7.5Hz long-form podcast TTS (24kHz)",
+    },
+    ModelAliasEntry {
+        name: "yue2-3b",
+        aliases: &["yue2", "yue-2-3b", "yue-2"],
+        modality: ModelModality::Audio,
+        repo: "m-a-p/YuE2-3B",
+        files: &[],
+        primary_file: None,
+        companion_repo: None,
+        companion_dir: None,
+        prefer_q8: false,
+        description: "M-A-P YuE2-3B Stage-1/2 lyric-conditioned full-song stereo music generator (44.1kHz)",
+    },
+    ModelAliasEntry {
+        name: "minimax-music3",
+        aliases: &["music3", "minimax-music-3", "minimax-music"],
+        modality: ModelModality::Audio,
+        repo: "MiniMaxAI/MiniMax-Music3",
+        files: &[],
+        primary_file: None,
+        companion_repo: None,
+        companion_dir: None,
+        prefer_q8: false,
+        description: "MiniMax Music3 stereo 44.1kHz full-song vocal & instrumental music generator",
+    },
+    ModelAliasEntry {
+        name: "stable-audio-3-medium",
+        aliases: &["stable-audio-3", "sa3", "stable-audio"],
+        modality: ModelModality::Audio,
+        repo: "stabilityai/stable-audio-3-medium",
+        files: &[],
+        primary_file: None,
+        companion_repo: None,
+        companion_dir: None,
+        prefer_q8: false,
+        description: "Stability AI Stable Audio 3 Medium 8-step ping-pong MMDiT 44.1kHz stereo audio & SFX",
+    },
+    ModelAliasEntry {
+        name: "magenta-realtime-2",
+        aliases: &["magenta-rt-2", "magenta-rt", "magenta2"],
+        modality: ModelModality::Audio,
+        repo: "google/magenta-realtime-2",
+        files: &[],
+        primary_file: None,
+        companion_repo: None,
+        companion_dir: None,
+        prefer_q8: false,
+        description: "Google Magenta Realtime 2 1.2B live 2s chunked 48kHz stereo music + MIDI steering",
+    },
+    ModelAliasEntry {
+        name: "ace-step-1.5",
+        aliases: &["acestep-1.5", "acestep", "ace-step"],
+        modality: ModelModality::Audio,
+        repo: "ACE-Step/acestep-v15-turbo",
+        files: &[],
+        primary_file: None,
+        companion_repo: None,
+        companion_dir: None,
+        prefer_q8: false,
+        description: "ACE-Step v1.5 Turbo 8-step hybrid LM + DiT stereo 48kHz music generator",
+    },
+    ModelAliasEntry {
+        name: "heartmula-3b",
+        aliases: &["heartmula", "heart-mula"],
+        modality: ModelModality::Audio,
+        repo: "HeartMuLa/HeartMuLa-oss-3B",
+        files: &[],
+        primary_file: None,
+        companion_repo: None,
+        companion_dir: None,
+        prefer_q8: false,
+        description: "HeartMuLa-oss-3B multilingual dual-AR 8-RVQ 48kHz HeartCodec music generator",
+    },
+    ModelAliasEntry {
+        name: "diffrhythm2",
+        aliases: &["diff-rhythm-2", "diffrhythm"],
+        modality: ModelModality::Audio,
+        repo: "ASLP-lab/DiffRhythm2",
+        files: &[],
+        primary_file: None,
+        companion_repo: None,
+        companion_dir: None,
+        prefer_q8: false,
+        description: "ASLP-lab DiffRhythm2 1.2B non-autoregressive MuQ-MuLan 44.1kHz stereo song generator",
+    },
 ];
 
 pub(crate) struct ResolvedModel {
@@ -656,6 +862,33 @@ fn detect_dir_modality(dir: &Path, fallback: ModelModality) -> ModelModality {
             return ModelModality::Video;
         }
         return ModelModality::Image;
+    }
+    if dir.join("codec.safetensors").is_file()
+        || dir.join("audiovae.pth").is_file()
+        || dir.join("codec.pth").is_file()
+        || dir.join("speech_tokenizer").is_dir()
+    {
+        return ModelModality::Audio;
+    }
+    if let Ok(txt) = std::fs::read_to_string(dir.join("config.json")) {
+        let low = txt.to_ascii_lowercase();
+        if low.contains("qwen3_tts")
+            || low.contains("voxcpm")
+            || low.contains("dual_ar")
+            || low.contains("omnivoice")
+            || low.contains("vibevoice")
+            || low.contains("istftnet")
+            || low.contains("talker_config")
+            || low.contains("stable_audio")
+            || low.contains("acestep")
+            || low.contains("heartmula")
+            || low.contains("diffrhythm")
+            || low.contains("magenta")
+            || low.contains("yue2")
+            || low.contains("music3")
+        {
+            return ModelModality::Audio;
+        }
     }
     if dir.join("transformer").is_dir() && dir.join("vae").is_dir() {
         return ModelModality::Image;

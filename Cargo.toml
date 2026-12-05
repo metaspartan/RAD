@@ -8,6 +8,7 @@ members = [
     "crates/rad-core",
     "crates/rad-image",
     "crates/rad-video",
+    "crates/rad-audio",
     "crates/rad-cluster",
     "crates/rad-train",
     "crates/rad-eval",
@@ -20,7 +21,7 @@ exclude = [
 ]
 
 [workspace.package]
-version = "0.58.0"
+version = "0.59.0"
 edition = "2021"
 license = "MIT"
 

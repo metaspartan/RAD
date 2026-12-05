@@ -1,3 +1,4 @@
+mod audio_api;
 mod bench;
 mod cluster_run;
 mod grammar;
@@ -59,6 +60,15 @@ pub(crate) struct CliOpts {
     pub(crate) loopcd_ref: Option<String>,
     pub(crate) image_model: Option<String>,
     pub(crate) video_model: Option<String>,
+    pub(crate) audio_model: Option<String>,
+    pub(crate) audio_voice: Option<String>,
+    pub(crate) audio_language: Option<String>,
+    pub(crate) audio_instructions: Option<String>,
+    pub(crate) audio_lyrics: Option<String>,
+    pub(crate) audio_duration: Option<f32>,
+    pub(crate) audio_speed: Option<f32>,
+    pub(crate) audio_bpm: Option<f32>,
+    pub(crate) audio_ref: Option<String>,
     pub(crate) video_turbo: bool,
     pub(crate) video_frames: usize,
     pub(crate) video_fps: usize,
@@ -109,7 +119,10 @@ pub(crate) fn print_usage() {
     println!("  rad list                       List built-in Ollama-style model aliases and local cache status");
     println!("  rad run [ALIAS] <PROMPT>       Run one-shot local LLM generation");
     println!("  rad imagine [ALIAS] <PROMPT>   Generate an image (FLUX.3 Klein, FLUX.2, Z-Image-Turbo, Qwen-Image-2.1)");
-    println!("  rad video [ALIAS] <PROMPT>     Generate a video with MiniMax H3 / H3 Turbo");
+    println!("  rad video [ALIAS] <PROMPT>     Generate a video with MiniMax H3 / Wan2.2 / LTX-2.5");
+    println!("  rad audio [ALIAS] <TEXT>       Synthesize speech, music, or SFX (VoxCPM2, Qwen3-TTS, Drama-3, Libra-TTS, YuE2, Music3, SA3, Magenta RT 2)");
+    println!("  rad speak [ALIAS] <TEXT>       Alias for `rad audio` (text-to-speech)");
+    println!("  rad music [ALIAS] <PROMPT>     Alias for `rad audio` (music & audio generation)");
     println!("  rad cluster [serve|run|bench]  Optional HAT-TP/HAT-PP multi-device auto-discovery, live generation & benchmark");
     println!("  rad bench [OPTIONS]            Run built-in decode, prefill, and multi-user benchmarks");
     println!("  rad distill [OPTIONS]          Distill teacher traces (DeepSeek-1017, Opus, Fable, etc.) to JSONL");
@@ -137,7 +150,16 @@ pub(crate) fn print_usage() {
     println!("      --loopcd-omega <F>         Optional LoopCD-Hidden contrastive weight [env: RAD_LOOPCD_OMEGA]");
     println!("      --loopcd-ref <first|prev>  LoopCD-Hidden reference pass [env: RAD_LOOPCD_REF]");
     println!("      --image-model <PATH>       FLUX.3 Klein DiT path (GGUF or diffusers dir) [env: RAD_IMAGE_MODEL]");
-    println!("      --video-model <PATH>       MiniMax H3 / H3 Turbo DiT path (GGUF or diffusers dir) [env: RAD_VIDEO_MODEL]");
+    println!("      --video-model <PATH>       MiniMax H3 / Wan2.2 / LTX-2.5 DiT path (GGUF or diffusers dir) [env: RAD_VIDEO_MODEL]");
+    println!("      --audio-model <PATH>       Audio/TTS/Music model path or alias [env: RAD_AUDIO_MODEL]");
+    println!("      --voice <NAME>             Speaker voice name for TTS models (e.g. vivian, nina, af_heart)");
+    println!("      --language <LANG>          Target language for multilingual TTS models");
+    println!("      --instructions <TEXT>      Voice style or prosody instruction for TTS");
+    println!("      --lyrics <TEXT>            Song lyrics for YuE2 / MiniMax-Music3 / ACE-Step / HeartMuLa / DiffRhythm2");
+    println!("      --duration <SECS>          Target audio/music duration in seconds");
+    println!("      --speed <F>                Speech playback speed multiplier [default: 1.0]");
+    println!("      --bpm <F>                  Target tempo in BPM for music models");
+    println!("      --ref-audio <PATH>         Reference WAV path for zero-shot voice cloning");
     println!("      --turbo / --no-turbo       Enable/disable MiniMax H3 Turbo 4/6/8-step mode [default: turbo]");
     println!("      --frames <N>               Video frame count for `rad video` [default: 49]");
     println!("      --fps <N>                  Video FPS for `rad video` [default: 24]");
@@ -214,7 +236,7 @@ pub(crate) fn parse_cli() -> anyhow::Result<CliOpts> {
     let mut idx = 0usize;
     if let Some(first) = args.first() {
         match first.as_str() {
-            "serve" | "run" | "imagine" | "video" | "cluster" | "bench" | "info" => {
+            "serve" | "run" | "imagine" | "video" | "audio" | "speak" | "music" | "cluster" | "bench" | "info" => {
                 cmd = first.clone();
                 idx = 1;
             }
@@ -245,6 +267,15 @@ pub(crate) fn parse_cli() -> anyhow::Result<CliOpts> {
     let mut lora = std::env::var("RAD_LORA").ok();
     let mut image_model = std::env::var("RAD_IMAGE_MODEL").ok();
     let mut video_model = std::env::var("RAD_VIDEO_MODEL").ok();
+    let mut audio_model = std::env::var("RAD_AUDIO_MODEL").ok();
+    let mut audio_voice: Option<String> = None;
+    let mut audio_language: Option<String> = None;
+    let mut audio_instructions: Option<String> = None;
+    let mut audio_lyrics: Option<String> = None;
+    let mut audio_duration: Option<f32> = None;
+    let mut audio_speed: Option<f32> = None;
+    let mut audio_bpm: Option<f32> = None;
+    let mut audio_ref: Option<String> = None;
     let mut video_turbo = true;
     let mut video_frames = 49usize;
     let mut video_fps = 24usize;
@@ -375,6 +406,42 @@ pub(crate) fn parse_cli() -> anyhow::Result<CliOpts> {
             "--video-model" => {
                 idx += 1;
                 video_model = Some(args.get(idx).cloned().ok_or_else(|| anyhow::anyhow!("missing --video-model value"))?);
+            }
+            "--audio-model" => {
+                idx += 1;
+                audio_model = Some(args.get(idx).cloned().ok_or_else(|| anyhow::anyhow!("missing --audio-model value"))?);
+            }
+            "--voice" => {
+                idx += 1;
+                audio_voice = Some(args.get(idx).cloned().ok_or_else(|| anyhow::anyhow!("missing --voice value"))?);
+            }
+            "--language" | "--lang" => {
+                idx += 1;
+                audio_language = Some(args.get(idx).cloned().ok_or_else(|| anyhow::anyhow!("missing --language value"))?);
+            }
+            "--instructions" | "--style" => {
+                idx += 1;
+                audio_instructions = Some(args.get(idx).cloned().ok_or_else(|| anyhow::anyhow!("missing --instructions value"))?);
+            }
+            "--lyrics" => {
+                idx += 1;
+                audio_lyrics = Some(args.get(idx).cloned().ok_or_else(|| anyhow::anyhow!("missing --lyrics value"))?);
+            }
+            "--duration" => {
+                idx += 1;
+                audio_duration = Some(args.get(idx).ok_or_else(|| anyhow::anyhow!("missing --duration value"))?.parse()?);
+            }
+            "--speed" => {
+                idx += 1;
+                audio_speed = Some(args.get(idx).ok_or_else(|| anyhow::anyhow!("missing --speed value"))?.parse()?);
+            }
+            "--bpm" => {
+                idx += 1;
+                audio_bpm = Some(args.get(idx).ok_or_else(|| anyhow::anyhow!("missing --bpm value"))?.parse()?);
+            }
+            "--ref-audio" => {
+                idx += 1;
+                audio_ref = Some(args.get(idx).cloned().ok_or_else(|| anyhow::anyhow!("missing --ref-audio value"))?);
             }
             "--turbo" => {
                 video_turbo = true;
@@ -553,10 +620,10 @@ pub(crate) fn parse_cli() -> anyhow::Result<CliOpts> {
             other if !other.starts_with('-') && cmd == "serve" && positional_model.is_none() => {
                 positional_model = Some(other.to_string());
             }
-            other if !other.starts_with('-') && (cmd == "run" || cmd == "imagine" || cmd == "video") && positional_model.is_none() && prompt.is_none() && models_hub::looks_like_model_spec(other) && args.get(idx + 1).map(|s| !s.starts_with('-')).unwrap_or(false) => {
+            other if !other.starts_with('-') && (cmd == "run" || cmd == "imagine" || cmd == "video" || cmd == "audio" || cmd == "speak" || cmd == "music") && positional_model.is_none() && prompt.is_none() && models_hub::looks_like_model_spec(other) && args.get(idx + 1).map(|s| !s.starts_with('-')).unwrap_or(false) => {
                 positional_model = Some(other.to_string());
             }
-            other if !other.starts_with('-') && (cmd == "run" || cmd == "imagine" || cmd == "video" || cmd == "cluster") && prompt.is_none() => {
+            other if !other.starts_with('-') && (cmd == "run" || cmd == "imagine" || cmd == "video" || cmd == "audio" || cmd == "speak" || cmd == "music" || cmd == "cluster") && prompt.is_none() => {
                 prompt = Some(other.to_string());
             }
             other if !other.starts_with('-') && cmd == "cluster" && cluster_prompt.is_none() => {
@@ -573,6 +640,7 @@ pub(crate) fn parse_cli() -> anyhow::Result<CliOpts> {
         let expected = match cmd.as_str() {
             "imagine" => Some(models_hub::ModelModality::Image),
             "video" => Some(models_hub::ModelModality::Video),
+            "audio" | "speak" | "music" => Some(models_hub::ModelModality::Audio),
             "run" => Some(models_hub::ModelModality::Llm),
             _ => None,
         };
@@ -589,6 +657,9 @@ pub(crate) fn parse_cli() -> anyhow::Result<CliOpts> {
             }
             models_hub::ModelModality::Video => {
                 video_model = Some(resolved.path);
+            }
+            models_hub::ModelModality::Audio => {
+                audio_model = Some(resolved.path);
             }
             models_hub::ModelModality::Llm => {
                 model = resolved.path;
@@ -622,6 +693,13 @@ pub(crate) fn parse_cli() -> anyhow::Result<CliOpts> {
         if !Path::new(vm).exists() && models_hub::looks_like_model_spec(vm) {
             let resolved = models_hub::resolve_or_download(vm, Some(models_hub::ModelModality::Video))?;
             video_model = Some(resolved.path);
+        }
+    }
+
+    if let Some(ref am) = audio_model.clone() {
+        if !Path::new(am).exists() && models_hub::looks_like_model_spec(am) {
+            let resolved = models_hub::resolve_or_download(am, Some(models_hub::ModelModality::Audio))?;
+            audio_model = Some(resolved.path);
         }
     }
 
@@ -737,6 +815,15 @@ pub(crate) fn parse_cli() -> anyhow::Result<CliOpts> {
         loopcd_ref,
         image_model,
         video_model,
+        audio_model,
+        audio_voice,
+        audio_language,
+        audio_instructions,
+        audio_lyrics,
+        audio_duration,
+        audio_speed,
+        audio_bpm,
+        audio_ref,
         video_turbo,
         video_frames,
         video_fps,
@@ -997,6 +1084,10 @@ async fn main() -> anyhow::Result<()> {
         return video_cluster::run_video_cli(&opts);
     }
 
+    if opts.cmd == "audio" || opts.cmd == "speak" || opts.cmd == "music" {
+        return audio_api::run_audio_cli(&opts);
+    }
+
     if opts.cmd == "cluster" {
         return video_cluster::run_cluster_cli(&opts, &tok_path);
     }
@@ -1053,6 +1144,8 @@ async fn main() -> anyhow::Result<()> {
         println!("  model:       {} (exists={})", opts.model, Path::new(&opts.model).exists());
         println!("  tokenizer:   {} (exists={})", tok_path, Path::new(&tok_path).exists());
         println!("  image_model: {:?}", opts.image_model);
+        println!("  video_model: {:?}", opts.video_model);
+        println!("  audio_model: {:?}", opts.audio_model);
         println!("  dflash2:     {:?}", opts.dflash2);
         println!("  dspark:      {:?}", opts.dspark);
         println!("  ubtree:      {:?} (nodes={})", opts.ubtree, opts.ubtree_nodes);
@@ -1070,7 +1163,7 @@ async fn main() -> anyhow::Result<()> {
                 println!("    GPU {}: {:.2} / {:.2} GB free", d.id, free_gb, tot_gb);
             }
         }
-        println!("  endpoints:   /v1/chat/completions, /v1/completions, /v1/responses, /v1/messages, /v1/images/generations, /v1/images/edits, /fal-ai/flux-3-klein, /prompt, /history, /view");
+        println!("  endpoints:   /v1/chat/completions, /v1/completions, /v1/responses, /v1/messages, /v1/images/generations, /v1/images/edits, /v1/videos/generations, /v1/audio/speech, /v1/audio/generations, /v1/audio/music, /v1/audio/voices, /fal-ai/*, /prompt");
         return Ok(());
     }
 
@@ -1406,8 +1499,9 @@ async fn main() -> anyhow::Result<()> {
         );
     }
 
-    let load_llm = opts.model_explicit || (opts.image_model.is_none() && opts.video_model.is_none());
+    let load_llm = opts.model_explicit || (opts.image_model.is_none() && opts.video_model.is_none() && opts.audio_model.is_none());
     let video_worker = video_cluster::spawn_video_worker(&opts)?;
+    let audio_worker = audio_api::spawn_audio_worker(&opts)?;
     let cluster = if opts.cluster_enabled {
         let joins: Vec<String> = opts
             .cluster_join
@@ -1467,6 +1561,14 @@ async fn main() -> anyhow::Result<()> {
         image_worker = Some(ImageWorker::spawn(dit_p, vae_p, te_p, te_tok_p, opts.prefer_q4, opts.lora.clone(), ui.clone())?);
     }
 
+    if fallback_tok_path.is_none() {
+        if let Some(ref am) = opts.audio_model {
+            if let Some(tp) = resolve_sibling(am, &["tokenizer.json"]) {
+                fallback_tok_path = Some(tp);
+            }
+        }
+    }
+
     let eff_tok_path = if load_llm {
         tok_path.clone()
     } else {
@@ -1474,6 +1576,11 @@ async fn main() -> anyhow::Result<()> {
     };
     let tokenizer = Arc::new(if eff_tok_path.ends_with(".gguf") {
         rad_image::load_tokenizer_from_gguf(Path::new(&eff_tok_path))?
+    } else if Path::new(&eff_tok_path).is_file() {
+        Tokenizer::from_file(&eff_tok_path).map_err(|e| anyhow::anyhow!("tokenizer {eff_tok_path}: {e}"))?
+    } else if !load_llm {
+        Tokenizer::from_bytes(br#"{"version":"1.0","truncation":null,"padding":null,"added_tokens":[],"normalizer":null,"pre_tokenizer":null,"post_processor":null,"decoder":null,"model":{"type":"WordLevel","vocab":{"<unk>":0},"unk_token":"<unk>"}}"#)
+            .map_err(|e| anyhow::anyhow!("fallback tokenizer: {e}"))?
     } else {
         Tokenizer::from_file(&eff_tok_path).map_err(|e| anyhow::anyhow!("tokenizer {eff_tok_path}: {e}"))?
     });
@@ -1507,6 +1614,10 @@ async fn main() -> anyhow::Result<()> {
     if !load_llm {
         if let Some(ref iw) = image_worker {
             model_name = iw.model_id.clone();
+        } else if let Some(ref aw) = audio_worker {
+            model_name = aw.model_id.clone();
+        } else if let Some(ref vw) = video_worker {
+            model_name = vw.model_id.clone();
         }
     }
 
@@ -1627,11 +1738,13 @@ async fn main() -> anyhow::Result<()> {
         ),
     );
     eprintln!(
-        "rad serve ready in {:.2}s (arch={:?}, llm={}, image={}, gpus={:?}, spec={}, vision={}, port={})",
+        "rad serve ready in {:.2}s (arch={:?}, llm={}, image={}, video={}, audio={}, gpus={:?}, spec={}, vision={}, port={})",
         t0.elapsed().as_secs_f64(),
         arch_kind,
         load_llm,
         image_worker.is_some(),
+        video_worker.is_some(),
+        audio_worker.is_some(),
         gpu_ids,
         spec_mode,
         vision_enabled,
@@ -1642,6 +1755,7 @@ async fn main() -> anyhow::Result<()> {
         workers,
         image_worker,
         video_worker,
+        audio_worker,
         cluster,
         arch_kind,
         model_name,
@@ -1699,7 +1813,26 @@ async fn main() -> anyhow::Result<()> {
         .route("/v1/images/generations", post(openai_images_generations))
         .route("/v1/images/edits", post(openai_images_generations))
         .route("/v1/videos/generations", post(video_cluster::openai_videos_generations))
+        .route("/v1/audio/speech", post(audio_api::openai_audio_speech))
+        .route("/v1/audio/generations", post(audio_api::openai_audio_generations))
+        .route("/v1/audio/music", post(audio_api::openai_audio_generations))
+        .route("/v1/audio/voices", get(audio_api::audio_voices_endpoint))
         .route("/fal-ai/minimax-h3", post(video_cluster::openai_videos_generations))
+        .route("/fal-ai/voxcpm2", post(audio_api::openai_audio_generations))
+        .route("/fal-ai/qwen3-tts", post(audio_api::openai_audio_generations))
+        .route("/fal-ai/fish-drama-3", post(audio_api::openai_audio_generations))
+        .route("/fal-ai/libra-tts", post(audio_api::openai_audio_generations))
+        .route("/fal-ai/kokoro-82m", post(audio_api::openai_audio_generations))
+        .route("/fal-ai/omnivoice", post(audio_api::openai_audio_generations))
+        .route("/fal-ai/chatterbox", post(audio_api::openai_audio_generations))
+        .route("/fal-ai/vibevoice", post(audio_api::openai_audio_generations))
+        .route("/fal-ai/yue2-3b", post(audio_api::openai_audio_generations))
+        .route("/fal-ai/minimax-music3", post(audio_api::openai_audio_generations))
+        .route("/fal-ai/stable-audio-3", post(audio_api::openai_audio_generations))
+        .route("/fal-ai/magenta-realtime-2", post(audio_api::openai_audio_generations))
+        .route("/fal-ai/ace-step-1.5", post(audio_api::openai_audio_generations))
+        .route("/fal-ai/heartmula", post(audio_api::openai_audio_generations))
+        .route("/fal-ai/diffrhythm2", post(audio_api::openai_audio_generations))
         .route("/v1/cluster", get(video_cluster::cluster_status_endpoint))
         .route("/fal-ai/flux-3-klein", post(fal_flux3_generate))
         .route("/fal-ai/flux-2-dev", post(fal_flux3_generate))

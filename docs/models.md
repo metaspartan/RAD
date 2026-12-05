@@ -117,6 +117,28 @@ rad imagine qwen-image-2.1-turbo "A neon sign reading QWEN 2.1 RAD" -o out.png
 | --- | --- | --- | --- |
 | **MiniMax H3 Turbo (3D DiT + 3D VAE)** | `minimax-h3-turbo` | [udero/minimax-h3-turbo-gguf](https://huggingface.co/udero/minimax-h3-turbo-gguf) | `rad video minimax-h3-turbo "Drone flight over Alps" -o out.mp4` |
 
+### Audio Generation Models (TTS, Voice Cloning, Music & SFX)
+
+| Model | RAD Alias | Direct HuggingFace Link | Recommended Command |
+| --- | --- | --- | --- |
+| **OpenBMB VoxCPM2 (2B 48 kHz LocDiT + AudioVAE)** | `voxcpm2` | [openbmb/VoxCPM2](https://huggingface.co/openbmb/VoxCPM2) | `rad speak voxcpm2 "Hello from RAD." -o out.wav` |
+| **Qwen3-TTS-12Hz-1.7B-CustomVoice (24 kHz 16-RVQ)** | `qwen3-tts` | [Qwen/Qwen3-TTS-12Hz-1.7B-CustomVoice](https://huggingface.co/Qwen/Qwen3-TTS-12Hz-1.7B-CustomVoice) | `rad speak qwen3-tts "Hello from RAD." --voice vivian -o out.wav` |
+| **Qwen3-TTS-12Hz-1.7B-Base (Zero-Shot Cloning)** | `qwen3-tts-base` | [Qwen/Qwen3-TTS-12Hz-1.7B-Base](https://huggingface.co/Qwen/Qwen3-TTS-12Hz-1.7B-Base) | `rad speak qwen3-tts-base "Hello." --ref-audio ref.wav -o out.wav` |
+| **Qwen3-TTS-12Hz-1.7B-VoiceDesign** | `qwen3-tts-voicedesign` | [Qwen/Qwen3-TTS-12Hz-1.7B-VoiceDesign](https://huggingface.co/Qwen/Qwen3-TTS-12Hz-1.7B-VoiceDesign) | `rad speak qwen3-tts-voicedesign "Hello." --instructions "Warm narrator" -o out.wav` |
+| **Fish Audio Drama-3 (4B Dual-AR 44.1 kHz DAC)** | `fish-drama-3` | [fishaudio/drama-3](https://huggingface.co/fishaudio/drama-3) | `rad speak fish-drama-3 "Welcome to the show." -o out.wav` |
+| **Ekam Libra-TTS (307M SVD 24 kHz 16-RVQ)** | `libra-tts` | [Ekam/Libra-TTS](https://huggingface.co/Ekam/Libra-TTS) | `rad speak libra-tts "Welcome to RAD." --voice nina -o out.wav` |
+| **Hexgrad Kokoro-82M (24 kHz iSTFTNet, 54 voices)** | `kokoro-82m` | [hexgrad/Kokoro-82M](https://huggingface.co/hexgrad/Kokoro-82M) | `rad speak kokoro-82m "Fast local speech." --voice af_heart -o out.wav` |
+| **k2-fsa OmniVoice (600+ langs NAR Diffusion)** | `omnivoice` | [k2-fsa/OmniVoice](https://huggingface.co/k2-fsa/OmniVoice) | `rad speak omnivoice "Multilingual TTS." -o out.wav` |
+| **ResembleAI Chatterbox (0.5B S3Gen Flow TTS)** | `chatterbox` | [ResembleAI/chatterbox](https://huggingface.co/ResembleAI/chatterbox) | `rad speak chatterbox "Expressive speech." -o out.wav` |
+| **Microsoft VibeVoice-1.5B (7.5 Hz Podcast TTS)** | `vibevoice-1.5b` | [microsoft/VibeVoice-1.5B](https://huggingface.co/microsoft/VibeVoice-1.5B) | `rad speak vibevoice-1.5b "Welcome to the podcast." -o out.wav` |
+| **M-A-P YuE2-3B (44.1 kHz Stereo Full-Song)** | `yue2-3b` | [m-a-p/YuE2-3B](https://huggingface.co/m-a-p/YuE2-3B) | `rad music yue2-3b "Indie rock ballad" --lyrics "[verse]..." -o song.wav` |
+| **MiniMax-Music3 (44.1 kHz Stereo Vocal & Inst.)** | `minimax-music3` | [MiniMaxAI/MiniMax-Music3](https://huggingface.co/MiniMaxAI/MiniMax-Music3) | `rad music minimax-music3 "Upbeat synthwave" --duration 30 -o song.wav` |
+| **Stable Audio 3 Medium (8-step Ping-Pong MMDiT)** | `stable-audio-3-medium` | [stabilityai/stable-audio-3-medium](https://huggingface.co/stabilityai/stable-audio-3-medium) | `rad music stable-audio-3-medium "Cinematic ambient pads" --duration 15 -o sfx.wav` |
+| **Google Magenta Realtime 2 (48 kHz + MIDI)** | `magenta-realtime-2` | [google/magenta-realtime-2](https://huggingface.co/google/magenta-realtime-2) | `rad music magenta-realtime-2 "Acid house bassline" --bpm 124 -o live.wav` |
+| **ACE-Step v1.5 Turbo (8-step Hybrid LM + DiT)** | `ace-step-1.5` | [ACE-Step/acestep-v15-turbo](https://huggingface.co/ACE-Step/acestep-v15-turbo) | `rad music ace-step-1.5 "Lo-fi jazz piano" --duration 20 -o lofi.wav` |
+| **HeartMuLa-oss-3B (48 kHz 8-RVQ HeartCodec)** | `heartmula-3b` | [HeartMuLa/HeartMuLa-oss-3B](https://huggingface.co/HeartMuLa/HeartMuLa-oss-3B) | `rad music heartmula-3b "Acoustic folk" --lyrics "[chorus]..." -o folk.wav` |
+| **ASLP-lab DiffRhythm2 (1.2B NAR 44.1 kHz)** | `diffrhythm2` | [ASLP-lab/DiffRhythm2](https://huggingface.co/ASLP-lab/DiffRhythm2) | `rad music diffrhythm2 "Dream pop chorus" --duration 30 -o pop.wav` |
+
 ## Fastest Speculative & Runtime Setup by Model & Hardware
 
 Every supported model automatically selects or supports a dedicated lossless speculative decoding method with exact target parity:

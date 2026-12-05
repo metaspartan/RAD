@@ -1,12 +1,12 @@
 # RAD
 
-**RAD** is a native multimodal LLM, VLM, image, video, LoRA fine-tuning, and benchmarking engine written in **Rust**, **Metal 3/4/4.1 + ANE**, **ROCm/HIP**, and **CUDA**, with zero external inference framework dependencies.
+**RAD** is a native multimodal LLM, VLM, image, video, audio (TTS & music), LoRA fine-tuning, and benchmarking engine written in **Rust**, **Metal 3/4/4.1 + ANE**, **ROCm/HIP**, and **CUDA**, with zero external inference framework dependencies.
 
 ![Qwen4-35B-A3B: RAD vs oMLX, llama.cpp & TensorFold](assets/rad_qwen4_35b_a3b.svg)
 
 ![Qwen4-35B-A3B Single-Card AMD R9700 Context-Length Scaling (0.6K to 124K Tokens)](assets/rad_qwen4_r9700_scaling.png)
 
-## Highlights (`v0.58.0`)
+## Highlights (`v0.59.0`)
 
 | Hardware | Model / Workload | Single-User | Multi-User / Long-Context / Prefill |
 | --- | --- | --- | --- |
@@ -15,9 +15,10 @@
 | **Apple M4 Pro** | **Qwen4-35B-A3B** (`JANGHT2.3` + DFlash 2 + Chunk32 GDN) | **`78.7`** live / **`63.4`** Code / **`155.9 tok/s`** Rewrite (`64.5` AR) | **`142.7 tok/s`** `B=8` (`101.8` `B=4`, **`707.8`** `pp2048`) |
 | **NVIDIA DGX Spark** | **Qwen4-35B-A3B** (CUDA `sm_121` WMMA + DFlash 2 + CUDA Graphs) | **`201.2`** Code (`4.86x` vs TensorFold) / **`217.1 tok/s`** Rewrite | **`338.5 tok/s`** `B=8` (`223.6` `B=4`, **`1,773`** `pp2048`) |
 | **AMD R9700 / M5 Max** | **Inkling-2-Mini** (DFlash 2 / Continuous Batching / Hybrid) | **`283.6 - 302.3 tok/s`** | **`1,508 - 1,646 tok/s`** `B=16` (**`4,274 tok/s`** Hybrid) |
-| **AMD R9700 / M5 Max** | **FLUX.3 Klein 5.6B** (4-step + DiT Graphs + Fast VAE) | **`0.43 s`** (`512px`) / **`1.88 s`** (`1024px`, `390 ms` VAE) R9700 | **`0.53 s`** (`512px`) / **`2.06 s`** (`1024px`) M5 Max |
+| **AMD R9700 / M5 Max** | **FLUX.3 Klein 5.6B** (16-step Diffusers-exact Flow Map + HIP/Metal Graphs + Fast VAE) | **`6.25 s`** (`1024px`, 16-step, `2.63x` vs `mflux`) / **`1.88 s`** (`4-step`) R9700 | **`0.53 s`** (`512px`) / **`2.06 s`** (`1024px`) M5 Max |
 | **AMD R9700 / M5 Max** | **Z-Image-Turbo** & **Qwen-Image-2.1-Turbo** (8-step + DiT Graphs) | **`0.93 s`** / **`4.30 s`** Z-Image (`3.91 s` DiT, `390 ms` VAE) | **`1.09 s`** / **`5.09 s`** Qwen-2.1 (`455 ms` VAE, `11.4x` vs Diffusers) |
 | **R9700 / Spark / M5** | **MiniMax H3 Turbo** (3D VAE + FlashAttn v2) | **`0.097 s`** Spark / **`0.135 s`** R9700 | **`0.149 s`** M5 Max |
+| **Metal / ROCm / CUDA** | **Native Audio (TTS & Music)** (`Libra-TTS`, `VoxCPM2`, `Qwen3-TTS`, `Drama-3`, `YuE2`, `Music3`, `SA3`, `Magenta RT 2`) | **`0.55 s`** load (`Libra-TTS` 24 kHz GPU 16-RVQ + SnakeBeta decoder) | OpenAI `/v1/audio/speech`, `/v1/audio/generations`, `/v1/audio/music`, `/v1/audio/voices` & `/fal-ai/*` |
 
 Full cross-engine comparisons and scaling curves: [docs/benchmarks.md](docs/benchmarks.md).
 
@@ -26,6 +27,7 @@ Full cross-engine comparisons and scaling curves: [docs/benchmarks.md](docs/benc
 - **Hardware:** Apple Silicon **M1-M6** (Metal 3 / 4.0 / 4.1 NAX + CoreML ANE), **AMD** RDNA 3/3.5/4 & CDNA 1-4 (Linux & Windows), **NVIDIA** Ampere-Blackwell (`sm_80`-`sm_121`, Linux `amd64`/`arm64` & Windows), plus optional **HAT-TP / HAT-PP** multi-device clustering over LAN/RDMA.
 - **Image Engines:** **FLUX.3 Klein**, **FLUX.2**, **Z-Image-Turbo**, **Qwen-Image-2.1-Turbo**, **Krea-2-Turbo**, **MiniMax-H3-Image**, **MOSS-Image-SFT**, and **SenseNova-U1.6-8B-MoT** (VAE-free pixel-space MoT), all with stacked `.safetensors`/`.gguf` `--lora` (`path:scale`) and uncensored variant support.
 - **Video Engines:** **MiniMax H3 Turbo**, **Wan2.2-TI2V-5B** (native GPU UMT5-XXL + 3D DiT + 48ch 3D VAE, T2V & `--image` I2V), and **LTX-2.5** (dual-stream 48L Audio+Video DiT + 3D VAE + 48 kHz stereo MP4 muxing), with Turbo/Distilled/Uncensored checkpoints & LoRAs.
+- **Audio Engines (TTS, Music & SFX):** **VoxCPM2** (48 kHz LocDiT + AudioVAE), **Qwen3-TTS-12Hz-1.7B** (CustomVoice / Base / VoiceDesign), **Fish Audio Drama-3** (4B Dual-AR 44.1 kHz DAC), **Libra-TTS** (307M SVD-compressed 24 kHz 16-RVQ), **Kokoro-82M**, **OmniVoice** (600+ langs), **Chatterbox**, **VibeVoice-1.5B**, **YuE2-3B**, **MiniMax-Music3**, **Stable Audio 3 Medium** (8-step ping-pong MMDiT), **Magenta Realtime 2** (live 2s stereo + MIDI), **ACE-Step v1.5 Turbo**, **HeartMuLa-3B**, and **DiffRhythm2** (`rad speak` / `rad music` + OpenAI `/v1/audio/*` & `/fal-ai/*`).
 - **Weight Formats:** GGUF (all K-quants & I-quants), HuggingFace Safetensors (FP16/BF16/FP8/INT8-scaled), **TensorFold `TFQ`** (`.tffp6` pure-ALU `IH-4` + `FWHT-128`, Metal/ROCm/CUDA), universal **MLX** (`2-8 bit` affine, `mxfp4`, `nvfp4` across Metal/ROCm/CUDA), **JANGHT** (`JANGHT2.3`/`3.0`/`JANG_4M`), **QTIP** trellis (`trymirai`), **NVFP4**, **Looped-Qwen4** (`--loop`), and **LoRA** (`.radlora`, `.safetensors`, `.gguf`).
 - **Inference Features:** **DFlash 2** (greedy & sampled + prefix cache), **UBTree**, **Native MTP**, **Adaptive Suffix Speculator** (`--suffix` zero-VRAM + cross-request corpus + Hybrid `DFlash 2/MTP + Suffix`), **Multi-Turn Turn-Checkpoint Prefix Cache**, **TurboQuant KV** (`--kv-cache tq4` `3.46x` / `tq3` `4.41x`), **1M context**, **Smart Unload**, OpenAI / Anthropic / fal.ai / ComfyUI APIs, and an optional zero-dependency **Web UI** (`--ui`).
 
@@ -46,12 +48,15 @@ bash kernels/metal/build.sh && cargo build --release
 ./target/release/rad serve -m /path/to/model --dflash2 /path/to/dflash2 --kv-cache tq3 --ui --ui-port 3342
 ./target/release/rad serve qwen4-35b-a3b-tfq-micro --suffix --kv-cache tq3
 
-# One-shot text, image (with optional stacked --lora), and T2V/I2V/AV video generation
+# One-shot text, image (with optional stacked --lora), video, and audio (TTS / music) generation
 ./target/release/rad run -m /path/to/model "Explain FlashAttention in 3 bullets"
-./target/release/rad imagine flux3-klein "Misty dawn in the Lofoten Islands, Norway, red fisherman cabins on granite shore, Hasselblad 500C film" --steps 4 -o out.png
+./target/release/rad imagine flux3-klein "Misty dawn in the Lofoten Islands, Norway, red fisherman cabins on granite shore, Hasselblad 500C film" --steps 16 -o out.png
 ./target/release/rad imagine krea-2-turbo "Misty dawn in the Lofoten Islands, Norway" --lora style.safetensors:0.8 -o out.png
 ./target/release/rad video wan2.2-ti2v-5b "Drone flight over snow-capped fjords" --image start.png -o out.mp4
 ./target/release/rad video ltx-2.5 "Ocean waves crashing on basalt cliffs with thunder" --steps 8 -o out.mp4
+./target/release/rad speak libra-tts "Welcome to RAD audio synthesis running natively on GPU." --voice nina -o speech.wav
+./target/release/rad music stable-audio-3-medium "Warm analog synth pad with soft rain" --duration 12 -o track.wav
+./target/release/rad serve --audio-model libra-tts --port 6733
 
 # Native GPU LoRA training, distillation, evals, and built-in benchmarks
 ./target/release/rad bench -m /path/to/model

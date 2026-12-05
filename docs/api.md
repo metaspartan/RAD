@@ -24,6 +24,15 @@ All endpoints are served on `--port` (default `6733`). When `--api-key` or `RAD_
 | `GET` | `/history/{prompt_id}` | ComfyUI | Poll generation status & output filename |
 | `GET` | `/view` | ComfyUI | Download generated PNG (`?filename=...`) |
 
+## Audio Generation Endpoints (TTS, Music & SFX)
+
+| Method | Endpoint | Style | Description |
+| --- | --- | --- | --- |
+| `POST` | `/v1/audio/speech` | OpenAI | Text-to-speech (`model`, `input`, `voice`, `language`, `instructions`, `speed`, `temperature`, `top_k`, `seed`, `reference_audio`, `response_format`: `wav` / `pcm` / `b64_json`); returns `audio/wav` or `audio/pcm` with `X-Rad-Audio-*` headers |
+| `POST` | `/v1/audio/generations`, `/v1/audio/music` | OpenAI / RAD | Music, SFX, or speech generation (`prompt`/`input`, `lyrics`, `duration_seconds`, `steps`, `guidance_scale`, `bpm`, `voice`, `midi_pitches`, `seed`, `response_format`); returns JSON (`audio.url`, `data[0].b64_json`, timing/RTF) or raw `audio/wav` |
+| `GET` | `/v1/audio/voices` | RAD | Lists loaded audio architecture, sample rate, channels, frame rate, speakers/voices, languages, and styles |
+| `POST` | `/fal-ai/voxcpm2`, `/fal-ai/qwen3-tts`, `/fal-ai/fish-drama-3`, `/fal-ai/libra-tts`, `/fal-ai/kokoro-82m`, `/fal-ai/omnivoice`, `/fal-ai/chatterbox`, `/fal-ai/vibevoice`, `/fal-ai/yue2-3b`, `/fal-ai/minimax-music3`, `/fal-ai/stable-audio-3`, `/fal-ai/magenta-realtime-2`, `/fal-ai/ace-step-1.5`, `/fal-ai/heartmula`, `/fal-ai/diffrhythm2` | fal.ai | Synchronous JSON response with `audio.url` (`data:audio/wav;base64,...`), `sample_rate`, `duration_seconds`, `elapsed_ms`, and `rtf` |
+
 ## Tokenization, Models & Introspection
 
 | Method | Endpoint | Compatibility | Description |
@@ -41,7 +50,9 @@ All endpoints are served on `--port` (default `6733`). When `--api-key` or `RAD_
 | Environment Variable | Default | Description |
 | --- | --- | --- |
 | `RAD_MODEL` | *(none)* | Target LLM GGUF or Safetensors directory |
-| `RAD_IMAGE_MODEL` | *(none)* | FLUX.3 Klein, FLUX.2 (`dev` / `klein`), Z-Image-Turbo, or Qwen-Image-2.1 model directory or GGUF path (enables image generation & editing endpoints) |
+| `RAD_IMAGE_MODEL` | *(none)* | FLUX.3 Klein, FLUX.2 (`dev` / `klein`), Z-Image-Turbo, Qwen-Image-2.1, Krea-2-Turbo, MiniMax-H3-Image, MOSS-Image-SFT, or SenseNova-U1.6 model path/alias |
+| `RAD_VIDEO_MODEL` | *(none)* | MiniMax H3 Turbo, Wan2.2-TI2V-5B, or LTX-2.5 model path/alias |
+| `RAD_AUDIO_MODEL` | *(none)* | Audio TTS / Music / SFX model path or alias (`voxcpm2`, `qwen3-tts`, `fish-drama-3`, `libra-tts`, `yue2-3b`, `minimax-music3`, `stable-audio-3-medium`, `magenta-realtime-2`, `ace-step-1.5`, etc.) |
 | `RAD_TOKENIZER` | *(auto-detected)* | HuggingFace `tokenizer.json` path |
 | `RAD_DFLASH2` | *(auto-detected)* | DFlash 2 safetensors dir/file |
 | `RAD_DSPARK` | *(auto-detected)* | DSpark drafter GGUF path |
