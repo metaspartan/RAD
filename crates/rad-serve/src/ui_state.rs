@@ -5,7 +5,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Mutex, OnceLock, RwLock};
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
-const MAX_HISTORY_POINTS: usize = 120;
+const MAX_HISTORY_POINTS: usize = 180;
 const MAX_RECENT_REQUESTS: usize = 60;
 const MAX_LOG_ENTRIES: usize = 200;
 

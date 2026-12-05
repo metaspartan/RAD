@@ -313,7 +313,25 @@ pub(crate) fn spawn_ui_sampler(st: Arc<AppState>) {
     });
 }
 
+async fn ui_no_auth_mw(
+    State(st): State<Arc<AppState>>,
+    mut req: axum::extract::Request,
+    next: axum::middleware::Next,
+) -> Response {
+    if st.ui_no_auth {
+        if let Some(first_key) = st.api_keys.first() {
+            if !req.headers().contains_key("x-api-key") && !req.headers().contains_key("authorization") {
+                if let Ok(val) = HeaderValue::from_str(first_key) {
+                    req.headers_mut().insert("x-api-key", val);
+                }
+            }
+        }
+    }
+    next.run(req).await
+}
+
 pub(crate) fn build_ui_router(state: Arc<AppState>) -> Router {
+    let mw_state = state.clone();
     Router::new()
         .route("/", get(ui_index))
         .route("/app.css", get(ui_css))
@@ -331,6 +349,7 @@ pub(crate) fn build_ui_router(state: Arc<AppState>) -> Router {
         .route("/v1/images/generations", post(openai_images_generations))
         .route("/view", get(comfy_view))
         .layer(axum::extract::DefaultBodyLimit::max(64 * 1024 * 1024))
+        .layer(middleware::from_fn_with_state(mw_state, ui_no_auth_mw))
         .layer(middleware::from_fn(cors_and_req_id))
         .with_state(state)
 }

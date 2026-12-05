@@ -17,7 +17,9 @@
     fluxBusy: false,
     settingsDirty: false,
     matrixPhase: 0,
+    hoverCol: -1,
     rafId: 0,
+    cellSeeds: null,
   };
 
   function grabUrlKey() {
@@ -56,7 +58,7 @@
 
   function fmtNum(n) {
     if (n == null || isNaN(n)) return '0';
-    if (n >= 1e6) return (n / 1e6).toFixed(2) + 'M';
+    if (n >= 1e6) return (n / 1e6).toFixed(2).replace(/\.00$/, '') + 'M';
     if (n >= 1e4) return (n / 1e3).toFixed(1) + 'K';
     return Math.round(n).toLocaleString();
   }
@@ -65,8 +67,7 @@
     if (!b || b <= 0) return '0 B';
     const gb = b / (1024 ** 3);
     if (gb >= 1) return gb.toFixed(gb >= 10 ? 1 : 2) + ' GB';
-    const mb = b / (1024 ** 2);
-    return mb.toFixed(0) + ' MB';
+    return (b / (1024 ** 2)).toFixed(0) + ' MB';
   }
 
   function fmtMs(ms) {
@@ -77,8 +78,7 @@
 
   function fmtTime(unixSec) {
     if (!unixSec) return '--:--:--';
-    const d = new Date(unixSec * 1000);
-    return d.toTimeString().slice(0, 8);
+    return new Date(unixSec * 1000).toTimeString().slice(0, 8);
   }
 
   function fmtUptime(sec) {
@@ -87,6 +87,13 @@
     const m = Math.floor((s % 3600) / 60);
     const r = s % 60;
     return [h, m, r].map((v) => String(v).padStart(2, '0')).join(':');
+  }
+
+  function hashSeed(n) {
+    let x = (n + 0x9e3779b9) >>> 0;
+    x = Math.imul(x ^ (x >>> 16), 0x85ebca6b) >>> 0;
+    x = Math.imul(x ^ (x >>> 13), 0xc2b2ae35) >>> 0;
+    return ((x ^ (x >>> 16)) >>> 0) / 4294967296;
   }
 
   async function apiFetch(path, opts) {
@@ -146,77 +153,77 @@
     return { ctx, w, h };
   }
 
-  function drawSparkline(canvasId, values, color, fillTop, unit) {
+  function niceCeiling(v) {
+    if (v <= 0) return 100;
+    const mag = Math.pow(10, Math.floor(Math.log10(v)));
+    const norm = v / mag;
+    if (norm <= 1.2) return 1.5 * mag;
+    if (norm <= 2) return 2.5 * mag;
+    if (norm <= 4) return 5 * mag;
+    if (norm <= 8) return 10 * mag;
+    return 12 * mag;
+  }
+
+  function drawSparkline(canvasId, values, activeColor, idleColor, fillRgba, isActive) {
     const canvas = $(canvasId);
     if (!canvas) return;
     const { ctx, w, h } = setupCanvas(canvas);
     ctx.clearRect(0, 0, w, h);
 
-    const padR = 40;
-    const padT = 8;
-    const padB = 8;
-    const plotW = Math.max(20, w - padR);
-    const plotH = Math.max(12, h - padT - padB);
+    const padT = 18;
+    const padB = 4;
+    const plotW = w;
+    const plotH = Math.max(16, h - padT - padB);
+    const baseY = padT + plotH;
 
     const maxRaw = values.reduce((m, v) => Math.max(m, v || 0), 0);
-    const maxY = maxRaw > 0 ? maxRaw * 1.18 : 10;
+    const maxY = niceCeiling(maxRaw);
 
-    ctx.strokeStyle = 'rgba(30, 38, 51, 0.7)';
+    ctx.strokeStyle = '#1c2026';
     ctx.lineWidth = 1;
-    ctx.font = '10px ui-monospace, SFMono-Regular, Menlo, monospace';
-    ctx.fillStyle = '#616f82';
-    ctx.textAlign = 'right';
-    ctx.textBaseline = 'middle';
+    ctx.beginPath();
+    ctx.moveTo(0, Math.round(baseY) + 0.5);
+    ctx.lineTo(plotW, Math.round(baseY) + 0.5);
+    ctx.stroke();
 
-    [0, 0.5, 1].forEach((f) => {
-      const y = padT + plotH * (1 - f);
-      ctx.beginPath();
-      ctx.moveTo(0, Math.round(y) + 0.5);
-      ctx.lineTo(plotW, Math.round(y) + 0.5);
-      ctx.stroke();
-      const lblVal = maxY * f;
-      const lbl = lblVal >= 1000 ? (lblVal / 1000).toFixed(1) + 'k' : lblVal >= 10 ? Math.round(lblVal) : lblVal.toFixed(1);
-      ctx.fillText(String(lbl), w - 2, y);
-    });
+    const lbl = maxY >= 1000 ? (maxY / 1000).toFixed(maxY >= 10000 ? 0 : 1) + 'k' : String(Math.round(maxY));
+    ctx.font = '10px ui-monospace, SFMono-Regular, Menlo, monospace';
+    ctx.fillStyle = '#525965';
+    ctx.textAlign = 'right';
+    ctx.textBaseline = 'top';
+    ctx.fillText(lbl, plotW, 2);
 
     if (!values.length) return;
-    const n = values.length;
-    const step = n > 1 ? plotW / (n - 1) : plotW;
+    const pts = values.slice(-180);
+    const slots = Math.max(pts.length, 60);
+    const step = plotW / (slots - 1);
+    const offset = slots - pts.length;
+    const stroke = isActive ? activeColor : idleColor;
 
     ctx.beginPath();
-    for (let i = 0; i < n; i++) {
-      const x = i * step;
-      const y = padT + plotH * (1 - Math.min(1, (values[i] || 0) / maxY));
+    for (let i = 0; i < pts.length; i++) {
+      const x = (offset + i) * step;
+      const v = Math.max(0, pts[i] || 0);
+      const y = baseY - Math.min(1, v / maxY) * plotH;
       if (i === 0) ctx.moveTo(x, y);
       else ctx.lineTo(x, y);
     }
-
-    const grad = ctx.createLinearGradient(0, padT, 0, padT + plotH);
-    grad.addColorStop(0, fillTop);
-    grad.addColorStop(1, 'rgba(0,0,0,0)');
-
-    ctx.strokeStyle = color;
-    ctx.lineWidth = 1.8;
+    ctx.strokeStyle = stroke;
+    ctx.lineWidth = 1.4;
+    ctx.lineJoin = 'round';
     ctx.stroke();
 
-    ctx.lineTo((n - 1) * step, padT + plotH);
-    ctx.lineTo(0, padT + plotH);
+    ctx.lineTo((offset + pts.length - 1) * step, baseY);
+    ctx.lineTo(offset * step, baseY);
     ctx.closePath();
+    const grad = ctx.createLinearGradient(0, padT, 0, baseY);
+    grad.addColorStop(0, fillRgba);
+    grad.addColorStop(1, 'rgba(0,0,0,0)');
     ctx.fillStyle = grad;
     ctx.fill();
-
-    const lastV = values[n - 1] || 0;
-    if (lastV > 0) {
-      const lx = (n - 1) * step;
-      const ly = padT + plotH * (1 - Math.min(1, lastV / maxY));
-      ctx.beginPath();
-      ctx.arc(lx, ly, 3, 0, Math.PI * 2);
-      ctx.fillStyle = color;
-      ctx.fill();
-    }
   }
 
-  function drawEngineMatrix(snap) {
+  function drawTopology(snap) {
     const canvas = $('matrixCanvas');
     if (!canvas || !snap) return;
     const { ctx, w, h } = setupCanvas(canvas);
@@ -224,98 +231,120 @@
 
     const arch = (snap.model && snap.model.arch) || {};
     const kinds = Array.isArray(arch.layer_kinds) && arch.layer_kinds.length ? arch.layer_kinds : new Array(32).fill(1);
-    const hasImg = !!(snap.image && snap.image.loaded);
+    const cols = kinds.length;
+    const rows = 14;
     const phase = (snap.summary && snap.summary.phase) || 'idle';
     const busy = phase !== 'idle';
     const gpu0 = (snap.hardware && snap.hardware.gpus && snap.hardware.gpus[0]) || null;
-    const util = gpu0 ? (gpu0.gpu_util_pct || 0) / 100 : 0;
+    const vramFrac = gpu0 && gpu0.vram_total_bytes > 0 ? Math.min(1, gpu0.vram_used_bytes / gpu0.vram_total_bytes) : 0;
 
-    const imgStripH = hasImg ? 18 : 0;
-    const gridH = h - imgStripH - (hasImg ? 6 : 0);
-    const total = kinds.length;
-    const cols = total >= 40 ? 10 : total >= 24 ? 8 : Math.max(4, total);
-    const rows = Math.ceil(total / cols);
-    const gap = 4;
-    const cellW = Math.max(8, (w - gap * (cols - 1)) / cols);
-    const cellH = Math.max(8, (gridH - gap * (rows - 1)) / rows);
+    const topRail = 5;
+    const barGap = 8;
+    const barH = 3;
+    const gridH = Math.max(36, h - topRail - barGap - barH - 2);
+    const gapX = cols >= 36 ? 2 : 3;
+    const gapY = 2;
+    const cellW = Math.max(3, (w - gapX * (cols - 1)) / cols);
+    const cellH = Math.max(3, (gridH - gapY * (rows - 1)) / rows);
+
+    if (!state.cellSeeds || state.cellSeeds.length !== cols * rows) {
+      state.cellSeeds = new Float32Array(cols * rows);
+      for (let i = 0; i < cols * rows; i++) {
+        state.cellSeeds[i] = hashSeed(i * 13 + 7);
+      }
+    }
 
     const t = state.matrixPhase;
+    const activeWaveCol = busy ? ((t * 0.45) % cols) : -10;
 
-    for (let i = 0; i < total; i++) {
-      const c = i % cols;
-      const r = Math.floor(i / cols);
-      const x = c * (cellW + gap);
-      const y = r * (cellH + gap);
-      const k = kinds[i];
+    for (let c = 0; c < cols; c++) {
+      const k = kinds[c];
       const isAttn = k === 2 || k === 4;
       const isPle = k === 3 || k === 4;
-
-      const wave = busy
-        ? 0.45 + 0.55 * Math.pow(0.5 + 0.5 * Math.sin(t * 0.14 - i * 0.35), 2)
-        : 0.22 + util * 0.45;
-
-      const fill = isAttn
-        ? 'rgba(56, 189, 248, ' + (0.16 + 0.52 * wave).toFixed(3) + ')'
-        : 'rgba(52, 211, 153, ' + (0.14 + 0.48 * wave).toFixed(3) + ')';
-      const stroke = isAttn
-        ? 'rgba(56, 189, 248, ' + (0.35 + 0.4 * wave).toFixed(3) + ')'
-        : 'rgba(52, 211, 153, ' + (0.28 + 0.35 * wave).toFixed(3) + ')';
-
-      ctx.fillStyle = fill;
-      ctx.strokeStyle = stroke;
-      ctx.lineWidth = 1;
-      roundRect(ctx, x + 0.5, y + 0.5, cellW - 1, cellH - 1, 3);
-      ctx.fill();
-      ctx.stroke();
+      const x = c * (cellW + gapX);
+      const isHover = c === state.hoverCol;
 
       if (isPle) {
-        ctx.fillStyle = '#fbbf24';
-        ctx.beginPath();
-        ctx.arc(x + cellW - 4.5, y + 4.5, 1.8, 0, Math.PI * 2);
-        ctx.fill();
+        ctx.fillStyle = '#e5a44d';
+        ctx.fillRect(x, 0, cellW, 2.5);
+      } else if (isAttn) {
+        ctx.fillStyle = isHover ? '#a8c6e5' : '#4a6684';
+        ctx.fillRect(x, 1, cellW, 1.5);
+      } else if (isHover) {
+        ctx.fillStyle = '#2ee6a6';
+        ctx.fillRect(x, 0.5, cellW, 2);
+      }
+
+      const distWave = Math.abs(c - activeWaveCol);
+      const colPulse = busy ? Math.max(0, 1 - distWave / 5.5) : 0;
+
+      for (let r = 0; r < rows; r++) {
+        const y = topRail + r * (cellH + gapY);
+        const seed = state.cellSeeds[c * rows + r];
+        const routed = busy
+          ? ((Math.sin(t * 0.16 + seed * 18 + c * 0.7) > 0.72) ? 1 : 0)
+          : (seed > 0.82 ? 0.55 : 0);
+
+        let color;
+        if (isHover) {
+          color = isAttn ? 'rgba(130, 178, 224, 0.78)' : 'rgba(46, 230, 166, 0.68)';
+        } else if (busy && routed > 0.5 && colPulse > 0.25) {
+          color = isAttn ? '#9ac4eb' : '#2ee6a6';
+        } else if (isAttn) {
+          const lum = 0.24 + seed * 0.34 + colPulse * 0.28;
+          color = 'rgba(111, 148, 184, ' + lum.toFixed(2) + ')';
+        } else {
+          if (seed > 0.88) {
+            color = 'rgba(46, 230, 166, ' + (0.28 + colPulse * 0.45).toFixed(2) + ')';
+          } else if (seed > 0.52) {
+            color = 'rgba(140, 152, 168, ' + (0.22 + seed * 0.2 + colPulse * 0.25).toFixed(2) + ')';
+          } else {
+            color = 'rgba(42, 48, 58, ' + (0.55 + seed * 0.35).toFixed(2) + ')';
+          }
+        }
+        ctx.fillStyle = color;
+        ctx.fillRect(x, y, cellW, cellH);
       }
     }
 
-    if (hasImg) {
-      const sy = gridH + 6;
-      const imgBusy = phase === 'imaging';
-      const labelW = 112;
-      ctx.fillStyle = 'rgba(167, 139, 250, 0.14)';
-      ctx.strokeStyle = 'rgba(167, 139, 250, 0.42)';
-      ctx.lineWidth = 1;
-      roundRect(ctx, 0.5, sy + 0.5, labelW - 1, imgStripH - 1, 3);
-      ctx.fill();
-      ctx.stroke();
-      ctx.font = '9.5px ui-monospace, SFMono-Regular, Menlo, monospace';
-      ctx.fillStyle = '#ddd6fe';
-      ctx.textAlign = 'center';
-      ctx.textBaseline = 'middle';
-      ctx.fillText('FLUX.3 DiT + VAE', labelW / 2, sy + imgStripH / 2 + 0.5);
-
-      const segs = 8;
-      const startX = labelW + gap;
-      const remW = Math.max(20, w - startX);
-      const segW = (remW - gap * (segs - 1)) / segs;
-      for (let i = 0; i < segs; i++) {
-        const sx = startX + i * (segW + gap);
-        const wv = imgBusy ? 0.45 + 0.55 * (0.5 + 0.5 * Math.sin(t * 0.18 - i * 0.5)) : 0.22;
-        ctx.fillStyle = 'rgba(167, 139, 250, ' + (0.14 + 0.58 * wv).toFixed(3) + ')';
-        ctx.strokeStyle = 'rgba(167, 139, 250, ' + (0.35 + 0.45 * wv).toFixed(3) + ')';
-        roundRect(ctx, sx + 0.5, sy + 0.5, segW - 1, imgStripH - 1, 3);
-        ctx.fill();
-        ctx.stroke();
-      }
+    const barY = topRail + gridH + barGap;
+    ctx.fillStyle = '#181c22';
+    ctx.fillRect(0, barY, w, barH);
+    const hasImg = !!(snap.image && snap.image.loaded);
+    const llmW = Math.max(0, w * vramFrac * (hasImg ? 0.87 : 1.0));
+    const imgW = hasImg ? Math.max(0, w * vramFrac * 0.13) : 0;
+    ctx.fillStyle = '#2ee6a6';
+    ctx.fillRect(0, barY, llmW, barH);
+    if (imgW > 1) {
+      ctx.fillStyle = '#6f94b8';
+      ctx.fillRect(llmW + 1, barY, Math.max(0, imgW - 1), barH);
     }
+
+    updateTopoFooter(snap);
   }
 
-  function roundRect(ctx, x, y, w, h, r) {
-    ctx.beginPath();
-    ctx.moveTo(x + r, y);
-    ctx.arcTo(x + w, y, x + w, y + h, r);
-    ctx.arcTo(x + w, y + h, x, y + h, r);
-    ctx.arcTo(x, y + h, x, y, r);
-    ctx.arcTo(x, y, x + w, y, r);
-    ctx.closePath();
+  function updateTopoFooter(snap) {
+    const arch = (snap.model && snap.model.arch) || {};
+    const kinds = Array.isArray(arch.layer_kinds) ? arch.layer_kinds : [];
+    const img = snap.image || {};
+    if (state.hoverCol >= 0 && state.hoverCol < kinds.length) {
+      const k = kinds[state.hoverCol];
+      const kindTxt = k === 4 ? 'QSA + PLE' : k === 3 ? 'GDN + PLE' : k === 2 ? 'QSA Attention · TQ3 KV' : 'GDN Recurrent';
+      const moeTxt = arch.n_expert ? ' · ' + arch.n_expert + 'x' + arch.n_expert_used + ' MoE' : '';
+      $('topoLeft').textContent = 'L' + String(state.hoverCol).padStart(2, '0') + ' · ' + kindTxt + moeTxt;
+      $('topoRight').textContent = arch.hc_mult > 1 ? arch.hc_mult + '-stream HC' : (arch.arch_name || 'native');
+      return;
+    }
+    if (arch.n_layer) {
+      const hyb = arch.n_linear_layers ? arch.n_linear_layers + ' GDN · ' + arch.n_attn_layers + ' QSA' : arch.n_layer + ' layers';
+      const moe = arch.n_expert ? ' · ' + arch.n_expert + 'x' + arch.n_expert_used + ' MoE' : '';
+      $('topoLeft').textContent = hyb + moe;
+    } else {
+      $('topoLeft').textContent = 'Hybrid Runtime';
+    }
+    $('topoRight').textContent = img.loaded
+      ? 'FLUX.3 ' + (img.status === 'generating' ? 'busy' : 'resident')
+      : ((snap.model && snap.model.kv_cache_mode) || 'f16').toUpperCase() + ' KV';
   }
 
   function drawTokenBars(reqs) {
@@ -324,43 +353,50 @@
     const { ctx, w, h } = setupCanvas(canvas);
     ctx.clearRect(0, 0, w, h);
 
-    const llmReqs = (reqs || []).filter((r) => r.kind !== 'image').slice(0, 20).reverse();
-    if (!llmReqs.length) {
+    const list = (reqs || []).filter((r) => r.kind !== 'image').slice(0, 22).reverse();
+    ctx.strokeStyle = '#1c2026';
+    ctx.lineWidth = 1;
+    ctx.beginPath();
+    ctx.moveTo(0, h - 1.5);
+    ctx.lineTo(w, h - 1.5);
+    ctx.stroke();
+
+    if (!list.length) {
       ctx.font = '11px -apple-system, BlinkMacSystemFont, sans-serif';
-      ctx.fillStyle = '#616f82';
+      ctx.fillStyle = '#525965';
       ctx.textAlign = 'center';
       ctx.textBaseline = 'middle';
-      ctx.fillText('Waiting for completed LLM requests', w / 2, h / 2);
+      ctx.fillText('No requests yet', w / 2, h / 2);
       return;
     }
-    const maxTot = llmReqs.reduce((m, r) => Math.max(m, (r.prompt_tokens || 0) + (r.output_tokens || 0)), 1);
-    const padB = 12;
-    const padT = 8;
-    const plotH = h - padB - padT;
-    const gap = 4;
-    const barW = Math.max(6, Math.min(22, (w - gap * (llmReqs.length - 1)) / llmReqs.length));
-    const startX = Math.max(0, w - (barW + gap) * llmReqs.length + gap);
 
-    llmReqs.forEach((r, i) => {
+    const maxTot = list.reduce((m, r) => Math.max(m, (r.prompt_tokens || 0) + (r.output_tokens || 0)), 1);
+    const padT = 8;
+    const plotH = h - padT - 3;
+    const gap = 3;
+    const barW = Math.max(5, Math.min(18, (w - gap * (list.length - 1)) / list.length));
+    const startX = Math.max(0, w - (barW + gap) * list.length + gap);
+
+    list.forEach((r, i) => {
       const x = startX + i * (barW + gap);
       const pH = ((r.prompt_tokens || 0) / maxTot) * plotH;
       const oH = ((r.output_tokens || 0) / maxTot) * plotH;
-      const baseY = padT + plotH;
-
-      ctx.fillStyle = 'rgba(56, 189, 248, 0.72)';
+      const baseY = h - 2;
+      ctx.fillStyle = '#506f8e';
       ctx.fillRect(x, baseY - pH, barW, pH);
-      ctx.fillStyle = 'rgba(52, 211, 153, 0.9)';
+      ctx.fillStyle = '#2ee6a6';
       ctx.fillRect(x, baseY - pH - oH, barW, Math.max(oH > 0 ? 2 : 0, oH));
     });
   }
 
   function drawAllCharts(snap) {
     const hist = snap.history || [];
+    const phase = (snap.summary && snap.summary.phase) || 'idle';
     const decVals = hist.map((p) => p.decode_tps || 0);
     const ppVals = hist.map((p) => p.prefill_tps || 0);
-    drawSparkline('decChart', decVals, '#34d399', 'rgba(52, 211, 153, 0.28)', 'tok/s');
-    drawSparkline('ppChart', ppVals, '#38bdf8', 'rgba(56, 189, 248, 0.25)', 'tok/s');
-    drawEngineMatrix(snap);
+    drawSparkline('decChart', decVals, '#2ee6a6', '#d8dee6', 'rgba(46, 230, 166, 0.14)', phase === 'generating');
+    drawSparkline('ppChart', ppVals, '#6f94b8', '#7d8896', 'rgba(111, 148, 184, 0.16)', phase === 'prefilling');
+    drawTopology(snap);
     drawTokenBars(snap.requests || []);
   }
 
@@ -373,9 +409,8 @@
 
     $('verPill').textContent = 'v' + (snap.version || '0.54');
     $('llmName').textContent = m.name || 'No LLM';
-    $('kvPill').textContent = (m.kv_cache_mode || 'f16').toUpperCase() + ' · ' + fmtNum(m.max_ctx || 0);
-    $('specPill').textContent = (m.spec_mode || 'none').toUpperCase();
-    $('addrPill').textContent = ':' + (snap.api_port || 8088);
+    $('topMeta').textContent = (m.kv_cache_mode || 'f16').toUpperCase() + ' · ' + fmtNum(m.max_ctx || 0) + ' · ' + (m.spec_mode || 'none').toUpperCase();
+    $('addrPill').textContent = (window.location.hostname || '127.0.0.1') + ':' + (snap.api_port || 8088);
 
     if (m.image_model) {
       $('imgPill').classList.remove('hidden');
@@ -385,100 +420,105 @@
     }
 
     const phase = sum.phase || 'idle';
-    const sp = $('statusPill');
-    sp.className = 'status-pill status-' + phase;
-    $('statusText').textContent = phase.charAt(0).toUpperCase() + phase.slice(1);
+    const stEl = $('statusText');
+    stEl.className = 'top-status status-' + phase;
+    stEl.textContent = phase.charAt(0).toUpperCase() + phase.slice(1);
 
     const decDisp = sum.display_decode_tps || 0;
-    $('decVal').textContent = decDisp.toFixed(1);
-    $('decPeak').textContent = 'PEAK ' + (sum.best_decode_tps || 0).toFixed(1);
+    const decEl = $('decVal');
+    decEl.textContent = decDisp.toFixed(1);
+    decEl.classList.toggle('live', phase === 'generating');
+    $('decMode').textContent = phase === 'generating' ? 'live decode' : ('peak ' + (sum.best_decode_tps || 0).toFixed(1));
+
     const actN = cnt.requests_active || 0;
+    const maxSlots = (snap.slots && snap.slots.length) || m.max_seqs || 1;
     const specAvg = cnt.spec_avg_emit || 0;
     const specTxt = specAvg > 0 ? ' · ' + (m.spec_mode || 'spec').toUpperCase() + ' ' + specAvg.toFixed(2) + 'x' : '';
-    $('decSub').textContent = actN > 0
-      ? actN + ' active slot · live decode' + specTxt
-      : (sum.last_decode_tps > 0 ? 'last request · ' + (m.max_seqs || 1) + ' slot ready' + specTxt : 'idle · ' + (m.max_seqs || 1) + ' slot ready');
+    $('decSub').textContent = maxSlots + (maxSlots === 1 ? ' slot' : ' slots') + ' · ' + (actN > 0 ? actN + ' busy' : 'idle') + specTxt;
 
     const ppDisp = sum.last_prefill_tps || 0;
-    $('ppVal').textContent = Math.round(ppDisp).toLocaleString();
-    $('ppPeak').textContent = 'PEAK ' + Math.round(sum.best_prefill_tps || 0).toLocaleString();
+    const ppEl = $('ppVal');
+    ppEl.textContent = Math.round(ppDisp).toLocaleString();
+    ppEl.classList.toggle('live', phase === 'prefilling');
+    $('ppMode').textContent = phase === 'prefilling' ? 'reading prompt' : ('peak ' + Math.round(sum.best_prefill_tps || 0).toLocaleString());
+
     if ((sum.last_prompt_tokens || 0) > 0) {
       const pct = Math.round(((sum.last_cached_tokens || 0) * 100) / sum.last_prompt_tokens);
-      $('ppSub').textContent = fmtNum(sum.last_prompt_tokens) + ' tok in ' + fmtMs(sum.last_prefill_ms) + ' · ' + pct + '% cached';
+      $('ppSub').textContent = 'last prompt ' + fmtNum(sum.last_prompt_tokens) + ' tok in ' + fmtMs(sum.last_prefill_ms) + ' · ' + pct + '% cached';
     } else {
       $('ppSub').textContent = 'no prompts processed yet';
-    }
-
-    const arch = m.arch || {};
-    if (arch.n_layer) {
-      const moe = arch.n_expert ? ' · ' + arch.n_expert + 'x' + arch.n_expert_used + ' MoE' : '';
-      const hyb = arch.n_linear_layers ? arch.n_linear_layers + ' GDN + ' + arch.n_attn_layers + ' QSA' : arch.n_layer + 'L';
-      $('archSummary').textContent = hyb + moe;
-    } else {
-      $('archSummary').textContent = m.name || 'RAD Runtime';
     }
 
     if (gpu0) {
       $('gpuShortName').textContent = gpu0.name;
       const usedGb = gpu0.vram_used_bytes / (1024 ** 3);
       const totGb = gpu0.vram_total_bytes / (1024 ** 3);
-      const pct = totGb > 0 ? Math.round((usedGb / totGb) * 100) : 0;
       $('vramSummary').textContent = usedGb.toFixed(1) + ' / ' + totGb.toFixed(1) + ' GB';
-      $('msVram').textContent = pct + '%';
       $('msGpu').textContent = Math.round(gpu0.gpu_util_pct || 0) + '%';
-      $('msTemp').textContent = gpu0.temp_c != null ? Math.round(gpu0.temp_c) + 'C' : '--';
-      $('msPwr').textContent = gpu0.power_w != null ? Math.round(gpu0.power_w) + 'W' : '--';
+      const tStr = gpu0.temp_c != null ? Math.round(gpu0.temp_c) + 'C' : '--';
+      const pStr = gpu0.power_w != null ? Math.round(gpu0.power_w) + 'W' : '--';
+      $('msThermal').textContent = tStr + ' · ' + pStr;
     }
 
     $('cntReqs').textContent = String((snap.requests || []).length);
-    $('cntSlots').textContent = String((snap.slots || []).length);
+    $('cntSlots').textContent = actN + '/' + maxSlots;
+    $('cntGpus').textContent = ((hw.gpus && hw.gpus.length) || 0) + ' GPU' + (((hw.gpus && hw.gpus.length) || 0) === 1 ? '' : 's');
     $('cntLogs').textContent = String((snap.logs || []).length);
 
-    $('sumUptime').textContent = 'UP ' + fmtUptime(sum.uptime_secs);
+    $('sumUptime').textContent = fmtUptime(sum.uptime_secs);
     $('kvBestDec').textContent = (sum.best_decode_tps || 0).toFixed(1) + ' tok/s';
     $('kvBestPp').textContent = Math.round(sum.best_prefill_tps || 0).toLocaleString() + ' tok/s';
-    $('kvReqOk').textContent = fmtNum(cnt.requests_ok || 0);
-    $('kvReqErr').textContent = fmtNum(cnt.requests_err || 0);
+    $('kvSpecAvg').textContent = specAvg > 0 ? specAvg.toFixed(2) + 'x' : '--';
+    $('kvReqOkErr').textContent = fmtNum(cnt.requests_ok || 0) + ' / ' + fmtNum(cnt.requests_err || 0);
     $('kvPromptTot').textContent = fmtNum(cnt.prompt_tokens_total || 0);
     $('kvGenTot').textContent = fmtNum(cnt.generated_tokens_total || 0);
     $('kvCacheSaved').textContent = fmtNum(cnt.prefix_cache_tokens_saved_total || 0) + ' tok';
-    $('kvSpecAvg').textContent = specAvg > 0 ? specAvg.toFixed(2) + 'x' : '--';
 
     const logs = snap.logs || [];
     const lastLog = logs.length ? logs[logs.length - 1] : null;
     if (lastLog) {
-      $('sbTicker').textContent = '[' + lastLog.subsystem + '] ' + lastLog.message;
-      $('sbDot').className = 'dot ' + (lastLog.level === 'error' ? 'dot-rose' : lastLog.level === 'warn' ? 'dot-amber' : 'dot-emerald');
+      $('sbTs').textContent = fmtTime(lastLog.ts_unix);
+      $('sbSub').textContent = lastLog.subsystem;
+      $('sbTicker').textContent = lastLog.message;
     }
-    $('sbReqs').textContent = 'REQ ' + fmtNum((cnt.requests_ok || 0) + ((snap.image && snap.image.images_generated) || 0));
-    $('sbGen').textContent = 'GEN ' + fmtNum(cnt.generated_tokens_total || 0);
-    $('sbImg').textContent = 'IMG ' + fmtNum((snap.image && snap.image.images_generated) || 0);
-    $('sbUp').textContent = 'UP ' + fmtUptime(sum.uptime_secs);
+    const totReqs = (cnt.requests_ok || 0) + ((snap.image && snap.image.images_generated) || 0);
+    $('sbReqs').textContent = fmtNum(totReqs) + ' requests served';
+    $('sbGen').textContent = fmtNum(cnt.generated_tokens_total || 0) + ' tokens written';
+    $('sbUp').textContent = fmtUptime(sum.uptime_secs);
   }
 
   function renderRequests(snap) {
     const reqs = snap.requests || [];
     const tb = $('reqTbody');
     if (!reqs.length) {
-      tb.innerHTML = '<tr><td colspan="10" class="empty-cell">No completed requests yet. Use Playground &amp; FLUX.3 or send a request to :' + esc(snap.api_port || 8088) + '.</td></tr>';
+      tb.innerHTML = '<tr><td colspan="10" class="empty">No completed requests yet. Open Studio or send traffic to :' + esc(snap.api_port || 8088) + '.</td></tr>';
       return;
     }
     tb.innerHTML = reqs.map((r) => {
       const isImg = r.kind === 'image';
       const cachePct = r.prompt_tokens > 0 ? Math.round((r.cached_tokens * 100) / r.prompt_tokens) + '%' : '--';
       return '<tr>'
-        + '<td>' + esc(fmtTime(r.ts_unix)) + '</td>'
-        + '<td class="val-hi">' + esc(r.id) + '</td>'
-        + '<td><span class="tag ' + (isImg ? 'tag-image' : 'tag-llm') + '">' + (isImg ? 'FLUX.3' : 'LLM') + '</span></td>'
+        + '<td class="c-dim">' + esc(fmtTime(r.ts_unix)) + '</td>'
+        + '<td class="c-ink">' + esc(r.id) + '</td>'
+        + '<td class="' + (isImg ? 'c-ochre' : 'c-slate') + '">' + (isImg ? 'flux3' : 'llm') + '</td>'
         + '<td class="num">' + (isImg ? '--' : fmtNum(r.prompt_tokens)) + '</td>'
         + '<td class="num">' + (isImg ? '--' : esc(cachePct)) + '</td>'
         + '<td class="num">' + (isImg ? esc(r.extra || '1 img') : fmtNum(r.output_tokens)) + '</td>'
         + '<td class="num">' + esc(fmtMs(r.ttft_ms)) + '</td>'
-        + '<td class="num val-cy">' + (isImg ? '--' : Math.round(r.prefill_tps || 0).toLocaleString()) + '</td>'
-        + '<td class="num val-em">' + (isImg ? '--' : (r.decode_tps || 0).toFixed(1)) + '</td>'
+        + '<td class="num c-slate">' + (isImg ? '--' : Math.round(r.prefill_tps || 0).toLocaleString()) + '</td>'
+        + '<td class="num c-mint">' + (isImg ? '--' : (r.decode_tps || 0).toFixed(1)) + '</td>'
         + '<td class="num">' + esc(fmtMs(r.duration_ms)) + '</td>'
         + '</tr>';
     }).join('');
+  }
+
+  function segHtml(frac, cls) {
+    const lit = Math.round(Math.max(0, Math.min(1, frac)) * 10);
+    let out = '<div class="seg-bar">';
+    for (let i = 0; i < 10; i++) {
+      out += '<i class="seg' + (i < lit ? ' ' + cls : '') + '"></i>';
+    }
+    return out + '</div>';
   }
 
   function renderSlots(snap) {
@@ -488,26 +528,49 @@
     const sum = snap.summary || {};
     const img = snap.image || {};
 
-    $('slotsMeta').textContent = fmtNum(m.max_ctx || 0) + ' max ctx · ' + (m.kv_cache_mode || 'f16').toUpperCase();
     $('slotsGrid').innerHTML = slots.map((s) => {
-      const pct = s.ctx_limit > 0 ? Math.min(100, (s.ctx_used * 100) / s.ctx_limit) : 0;
       const busy = s.status !== 'idle';
       const tps = busy ? s.live_decode_tps : s.last_decode_tps;
+      const ctxFrac = s.ctx_limit > 0 ? s.ctx_used / s.ctx_limit : 0;
       const cachePct = s.prompt_tokens > 0 ? Math.round((s.cached_tokens * 100) / s.prompt_tokens) : 0;
-      const specAvg = s.spec_rounds > 0 ? (s.spec_accepted / s.spec_rounds).toFixed(2) + 'x' : '--';
-      return '<div class="slot-card ' + (busy ? 'busy' : '') + '">'
-        + '<div class="slot-top">'
-        + '<strong>Slot ' + s.id + '</strong>'
-        + '<span class="tag ' + (busy ? 'tag-active' : 'tag-idle') + '">' + esc(s.status) + '</span>'
+      const specAvg = s.spec_rounds > 0 ? (s.spec_accepted / s.spec_rounds) : 0;
+      const specFrac = Math.min(1, specAvg / 4.0);
+      return '<div class="slot-row">'
+        + '<div class="slot-head">'
+        + '<span class="slot-title">Slot ' + (s.id + 1) + '</span>'
+        + '<span class="c-dim">·</span>'
+        + '<span class="slot-state ' + (busy ? 'busy' : '') + '">' + esc(s.status) + '</span>'
+        + '<span class="c-dim">· ' + esc((m.kv_cache_mode || 'f16').toUpperCase()) + '</span>'
         + '</div>'
-        + '<div class="kv-grid">'
-        + '<div class="kv-item"><span>Decode Speed</span><strong class="val-em">' + (tps || 0).toFixed(1) + ' tok/s</strong></div>'
-        + '<div class="kv-item"><span>Last Prefill</span><strong class="val-cy">' + Math.round(s.last_prefill_tps || 0).toLocaleString() + ' tok/s</strong></div>'
-        + '<div class="kv-item"><span>Prompt / Cache</span><strong>' + fmtNum(s.prompt_tokens) + ' (' + cachePct + '%)</strong></div>'
-        + '<div class="kv-item"><span>Spec (' + esc(s.spec_mode) + ')</span><strong>' + specAvg + '</strong></div>'
+        + '<div class="slot-cols">'
+        + '<div class="scol">'
+        + '<span class="scol-k">' + (busy ? 'CURRENT REQUEST' : 'LAST REQUEST') + '</span>'
+        + '<span class="scol-big ' + (busy ? 'c-mint' : '') + '">' + (tps || 0).toFixed(1) + ' tok/s</span>'
+        + '<div class="scol-kv"><span>Output</span><b>' + fmtNum(s.generated_tokens) + ' tok</b></div>'
+        + '<div class="scol-kv"><span>Prompt</span><b>' + fmtNum(s.prompt_tokens) + ' tok</b></div>'
         + '</div>'
-        + '<div class="panel-sub">Context: ' + fmtNum(s.ctx_used) + ' / ' + fmtNum(s.ctx_limit) + ' (' + pct.toFixed(1) + '%)</div>'
-        + '<div class="prog-track"><div class="prog-fill" style="width:' + Math.max(pct, s.ctx_used > 0 ? 1 : 0).toFixed(2) + '%"></div></div>'
+        + '<div class="scol">'
+        + '<span class="scol-k">CONTEXT</span>'
+        + '<span class="scol-big">' + fmtNum(s.ctx_used) + ' <span class="c-dim">/ ' + fmtNum(s.ctx_limit) + ' · ' + (ctxFrac * 100).toFixed(1) + '%</span></span>'
+        + '<div class="hair-bar"><div class="hair-fill slate" style="width:' + Math.min(100, Math.max(ctxFrac * 100, s.ctx_used > 0 ? 1 : 0)).toFixed(2) + '%"></div></div>'
+        + '<div class="scol-kv"><span>Cache hit</span><b>' + cachePct + '%</b></div>'
+        + '<div class="scol-kv"><span>Cached prefix</span><b>' + fmtNum(s.cached_tokens) + '</b></div>'
+        + '</div>'
+        + '<div class="scol">'
+        + '<span class="scol-k">SPECULATION</span>'
+        + '<span class="scol-big">' + (specAvg > 0 ? specAvg.toFixed(2) + 'x emit' : 'standby') + '</span>'
+        + segHtml(specFrac, 'on-mint')
+        + '<div class="scol-kv"><span>Mode</span><b>' + esc((s.spec_mode || 'none').toUpperCase()) + '</b></div>'
+        + '<div class="scol-kv"><span>Accepted</span><b>' + fmtNum(s.spec_accepted) + ' / ' + fmtNum(s.spec_rounds) + 'r</b></div>'
+        + '</div>'
+        + '<div class="scol">'
+        + '<span class="scol-k">PREFILL</span>'
+        + '<span class="scol-big">' + Math.round(s.last_prefill_tps || 0).toLocaleString() + ' tok/s</span>'
+        + segHtml(cachePct / 100, 'on-slate')
+        + '<div class="scol-kv"><span>Chunk size</span><b>' + (m.prefill_chunk_size || 512) + '</b></div>'
+        + '<div class="scol-kv"><span>KV mode</span><b>' + esc((m.kv_cache_mode || 'f16').toUpperCase()) + '</b></div>'
+        + '</div>'
+        + '</div>'
         + '</div>';
     }).join('');
 
@@ -521,7 +584,7 @@
     $('imgPipeStatus').textContent = img.loaded ? (img.status === 'generating' ? 'Generating' : 'Ready') : 'Disabled';
     $('fpModel').textContent = img.loaded ? img.model_id : 'Not loaded';
     $('fpCount').textContent = String(img.images_generated || 0);
-    $('fpSize').textContent = img.images_generated > 0 ? img.width + 'x' + img.height + ' (' + img.steps + 'st)' : '--';
+    $('fpSize').textContent = img.images_generated > 0 ? img.width + 'x' + img.height + ' · ' + img.steps + 'st' : '--';
     $('fpTotal').textContent = img.last_total_ms > 0 ? (img.last_total_ms / 1000).toFixed(2) + 's' : '--';
     $('fpSplit').textContent = img.last_total_ms > 0
       ? Math.round(img.last_text_ms) + ' / ' + Math.round(img.last_denoise_ms) + ' / ' + Math.round(img.last_vae_ms) + ' ms'
@@ -545,7 +608,7 @@
 
     $('hwBackend').textContent = hw.backend || 'Native';
     $('hwCpu').textContent = hw.cpu_model || '--';
-    $('hwCpuUtil').textContent = (hw.cpu_cores || 0) + ' cores · ' + (hw.cpu_util_pct || 0).toFixed(1) + '%';
+    $('hwCpuUtil').textContent = (hw.cpu_cores || 0) + ' threads · ' + (hw.cpu_util_pct || 0).toFixed(1) + '%';
     $('hwRam').textContent = fmtBytes(hw.ram_used_bytes) + ' / ' + fmtBytes(hw.ram_total_bytes);
     $('hwOs').textContent = hw.os_arch || '--';
     $('hwArchName').textContent = arch.arch_name || m.name || '--';
@@ -553,39 +616,40 @@
     const gpus = hw.gpus || [];
     $('gpuGrid').innerHTML = gpus.length ? gpus.map((g) => {
       const pct = g.vram_total_bytes > 0 ? (g.vram_used_bytes * 100) / g.vram_total_bytes : 0;
-      return '<div class="card">'
-        + '<div class="gpu-card-head">'
+      return '<div class="gpu-item">'
+        + '<div class="gpu-top">'
         + '<span class="gpu-name">' + esc(g.name) + '</span>'
-        + '<span class="ver-pill">' + esc(g.card) + ' · ' + esc(g.vendor) + '</span>'
+        + '<span class="sec-sub">' + esc(g.card) + ' · ' + esc(g.vendor) + '</span>'
         + '</div>'
-        + '<div class="panel-sub" style="margin-bottom:6px">VRAM: ' + fmtBytes(g.vram_used_bytes) + ' / ' + fmtBytes(g.vram_total_bytes) + ' (' + pct.toFixed(1) + '%)</div>'
-        + '<div class="prog-track"><div class="prog-fill vram" style="width:' + Math.min(100, pct).toFixed(1) + '%"></div></div>'
-        + '<div class="gpu-metrics">'
-        + '<div class="kv-item"><span>Utilization</span><strong>' + Math.round(g.gpu_util_pct || 0) + '%</strong></div>'
-        + '<div class="kv-item"><span>Edge Temp</span><strong>' + (g.temp_c != null ? g.temp_c.toFixed(1) + ' C' : '--') + '</strong></div>'
-        + '<div class="kv-item"><span>Junction</span><strong>' + (g.junction_temp_c != null ? g.junction_temp_c.toFixed(1) + ' C' : '--') + '</strong></div>'
-        + '<div class="kv-item"><span>Power</span><strong>' + (g.power_w != null ? g.power_w.toFixed(1) + ' W' : '--') + '</strong></div>'
-        + '<div class="kv-item"><span>Core Clock</span><strong>' + (g.sclk_mhz != null ? g.sclk_mhz + ' MHz' : '--') + '</strong></div>'
-        + '<div class="kv-item"><span>Mem Clock</span><strong>' + (g.mclk_mhz != null ? g.mclk_mhz + ' MHz' : '--') + '</strong></div>'
+        + '<div class="scol-kv"><span>VRAM</span><b>' + fmtBytes(g.vram_used_bytes) + ' / ' + fmtBytes(g.vram_total_bytes) + ' (' + pct.toFixed(1) + '%)</b></div>'
+        + '<div class="hair-bar"><div class="hair-fill" style="width:' + Math.min(100, pct).toFixed(1) + '%"></div></div>'
+        + '<div class="gpu-grid">'
+        + '<div class="gstat"><span>Utilization</span><strong>' + Math.round(g.gpu_util_pct || 0) + '%</strong></div>'
+        + '<div class="gstat"><span>Edge temp</span><strong>' + (g.temp_c != null ? g.temp_c.toFixed(1) + ' C' : '--') + '</strong></div>'
+        + '<div class="gstat"><span>Junction</span><strong>' + (g.junction_temp_c != null ? g.junction_temp_c.toFixed(1) + ' C' : '--') + '</strong></div>'
+        + '<div class="gstat"><span>Power</span><strong>' + (g.power_w != null ? g.power_w.toFixed(1) + ' W' : '--') + '</strong></div>'
+        + '<div class="gstat"><span>Core clock</span><strong>' + (g.sclk_mhz != null ? g.sclk_mhz + ' MHz' : '--') + '</strong></div>'
+        + '<div class="gstat"><span>Mem clock</span><strong>' + (g.mclk_mhz != null ? g.mclk_mhz + ' MHz' : '--') + '</strong></div>'
         + '</div>'
         + '</div>';
-    }).join('') : '<div class="card"><span class="panel-sub">No GPU hardware telemetry detected on this host.</span></div>';
+    }).join('') : '<div class="empty">No GPU telemetry detected on this host.</div>';
 
-    const chips = [
-      'Backend: ' + (hw.backend || 'Native'),
-      'KV Cache: ' + (m.kv_cache_mode || 'f16').toUpperCase(),
-      'Max Ctx: ' + fmtNum(m.max_ctx || 0),
-      'Speculative: ' + (m.spec_mode || 'none').toUpperCase(),
-      'Prefix Cache: Active',
+    const caps = [
+      ['Backend', hw.backend || 'Native'],
+      ['KV Cache', (m.kv_cache_mode || 'f16').toUpperCase()],
+      ['Max Context', fmtNum(m.max_ctx || 0)],
+      ['Speculative', (m.spec_mode || 'none').toUpperCase()],
     ];
-    if (arch.n_linear_layers) chips.push('GDN Linear: ' + arch.n_linear_layers + 'L');
-    if (arch.n_attn_layers) chips.push('QSA Attention: ' + arch.n_attn_layers + 'L');
-    if (arch.n_expert) chips.push('MoE: ' + arch.n_expert + 'x' + arch.n_expert_used);
-    if (arch.hc_mult > 1) chips.push('Hyper-Conn: ' + arch.hc_mult + '-stream');
-    if (arch.n_ple_layers) chips.push('PLE: ' + arch.n_ple_layers + 'L');
-    if (arch.n_mtp_layers) chips.push('MTP Heads: ' + arch.n_mtp_layers);
-    if (m.image_model) chips.push('Image: ' + m.image_model);
-    $('featureChips').innerHTML = chips.map((c) => '<span class="fchip">' + esc(c) + '</span>').join('');
+    if (arch.n_linear_layers) caps.push(['GDN Layers', String(arch.n_linear_layers)]);
+    if (arch.n_attn_layers) caps.push(['QSA Layers', String(arch.n_attn_layers)]);
+    if (arch.n_expert) caps.push(['MoE', arch.n_expert + 'x' + arch.n_expert_used]);
+    if (arch.hc_mult > 1) caps.push(['Hyper-Conn', arch.hc_mult + '-stream']);
+    if (arch.n_ple_layers) caps.push(['PLE', arch.n_ple_layers + 'L']);
+    if (arch.n_mtp_layers) caps.push(['MTP Heads', String(arch.n_mtp_layers)]);
+    if (m.image_model) caps.push(['Image', m.image_model]);
+    $('featureChips').innerHTML = caps.map(([k, v]) =>
+      '<span class="cap-item"><span class="c-dim">' + esc(k) + '</span><span class="c-ink">' + esc(v) + '</span></span>'
+    ).join('');
   }
 
   function renderSettings(snap) {
@@ -609,23 +673,23 @@
     const port = snap.api_port || 8088;
     const base = 'http://' + host + ':' + port;
     const model = (snap.model && snap.model.name) || 'qwen4-35b-a3b';
-    const authLine = state.authRequired ? '  -H "Authorization: Bearer $RAD_API_KEY" \\\n' : '';
+    const authLine = '  -H "Authorization: Bearer $RAD_API_KEY" \\\n';
     $('snippetPort').textContent = base;
 
     $('snipChat').textContent = 'curl ' + base + '/v1/chat/completions \\\n'
       + '  -H "Content-Type: application/json" \\\n'
-      + authLine
+      + (state.authRequired ? authLine : '')
       + '  -d \'{"model":"' + model + '","messages":[{"role":"user","content":"Explain GDN vs QSA."}],"stream":true}\'';
 
     $('snipAnthropic').textContent = 'curl ' + base + '/v1/messages \\\n'
       + '  -H "Content-Type: application/json" \\\n'
       + (state.authRequired ? '  -H "x-api-key: $RAD_API_KEY" \\\n' : '')
-      + '  -d \'{"model":"' + model + '","max_tokens":1024,"messages":[{"role":"user","content":"Hello RAD!"}]}\'';
+      + '  -d \'{"model":"' + model + '","max_tokens":1024,"messages":[{"role":"user","content":"Hello RAD"}]}\'';
 
     $('snipFlux').textContent = 'curl ' + base + '/v1/images/generations \\\n'
       + '  -H "Content-Type: application/json" \\\n'
-      + authLine
-      + '  -d \'{"prompt":"Obsidian glass datacenter at dusk, architectural lighting","size":"1024x1024","steps":16}\'';
+      + (state.authRequired ? authLine : '')
+      + '  -d \'{"prompt":"Brutalist concrete observatory at twilight","size":"1024x1024","steps":16}\'';
   }
 
   function renderLogs(snap) {
@@ -638,14 +702,14 @@
     });
     const el = $('logList');
     if (!filtered.length) {
-      el.innerHTML = '<div class="empty-cell">No log events match the current filter.</div>';
+      el.innerHTML = '<div class="empty">No events match the current filter.</div>';
       return;
     }
     el.innerHTML = filtered.map((l) => {
       const cls = l.level === 'error' ? 'log-error' : l.level === 'warn' ? 'log-warn' : 'log-info';
       return '<div class="log-row">'
         + '<span class="log-ts">' + esc(fmtTime(l.ts_unix)) + '</span>'
-        + '<span class="' + cls + '">' + esc(l.level.toUpperCase()) + '</span>'
+        + '<span class="' + cls + '">' + esc(l.level) + '</span>'
         + '<span class="log-sub">' + esc(l.subsystem) + '</span>'
         + '<span class="log-msg">' + esc(l.message) + '</span>'
         + '</div>';
@@ -666,41 +730,41 @@
     const local = data.local || [];
     const catalog = data.catalog || [];
     $('cntModels').textContent = String(local.length);
-    $('modelsDirPath').textContent = data.models_dir || 'Auto-detect unavailable';
+    $('modelsDirPath').textContent = data.models_dir || '--';
 
     const loaded = [];
     if (data.loaded && data.loaded.llm) {
       const l = data.loaded.llm;
-      loaded.push('<div class="loaded-card">'
-        + '<div class="slot-top"><h4>' + esc(l.name) + '</h4><span class="tag tag-active">LLM ACTIVE</span></div>'
-        + '<div class="path">' + esc(l.path) + '</div>'
-        + '<div class="panel-sub">Arch: ' + esc(l.arch || 'native') + ' · Ctx: ' + fmtNum(l.max_ctx) + ' · KV: ' + esc((l.kv_cache || 'f16').toUpperCase()) + ' · Spec: ' + esc((l.spec_mode || 'none').toUpperCase()) + '</div>'
+      loaded.push('<div class="active-item">'
+        + '<div class="active-top"><span class="c-ink">' + esc(l.name) + '</span><span class="c-mint">llm active</span></div>'
+        + '<div class="active-path">' + esc(l.path) + '</div>'
+        + '<div class="sec-sub">' + esc(l.arch || 'native') + ' · ' + fmtNum(l.max_ctx) + ' ctx · ' + esc((l.kv_cache || 'f16').toUpperCase()) + ' · ' + esc((l.spec_mode || 'none').toUpperCase()) + '</div>'
         + '</div>');
     }
     if (data.loaded && data.loaded.image) {
       const im = data.loaded.image;
-      loaded.push('<div class="loaded-card">'
-        + '<div class="slot-top"><h4>' + esc(im.name) + '</h4><span class="tag tag-image">IMAGE ACTIVE</span></div>'
-        + '<div class="path">' + esc(im.path || '') + '</div>'
-        + '<div class="panel-sub">OpenAI /v1/images/generations · fal.ai · ComfyUI compatible</div>'
+      loaded.push('<div class="active-item">'
+        + '<div class="active-top"><span class="c-ink">' + esc(im.name) + '</span><span class="c-slate">image active</span></div>'
+        + '<div class="active-path">' + esc(im.path || '') + '</div>'
+        + '<div class="sec-sub">OpenAI /v1/images/generations · fal.ai · ComfyUI</div>'
         + '</div>');
     }
-    $('loadedModelsGrid').innerHTML = loaded.join('') || '<div class="panel-sub">No active models loaded.</div>';
+    $('loadedModelsGrid').innerHTML = loaded.join('') || '<div class="empty">No active pipelines.</div>';
 
     $('localModelsTbody').innerHTML = local.length ? local.map((m) => {
-      const tagCls = m.modality === 'image' ? 'tag-image' : m.modality === 'drafter' ? 'tag-drafter' : m.modality === 'video' ? 'tag-video' : 'tag-llm';
+      const cls = m.modality === 'image' ? 'c-slate' : m.modality === 'drafter' ? 'c-ochre' : 'c-ink';
       const cmd = m.modality === 'image'
         ? 'rad serve --image-model "' + m.path + '" --ui'
         : 'rad serve -m "' + m.path + '" --ui';
       return '<tr>'
-        + '<td class="val-hi">' + esc(m.name) + '</td>'
-        + '<td><span class="tag ' + tagCls + '">' + esc(m.modality) + '</span></td>'
-        + '<td>' + esc(m.kind.toUpperCase()) + '</td>'
+        + '<td class="c-ink">' + esc(m.name) + '</td>'
+        + '<td class="' + cls + '">' + esc(m.modality) + '</td>'
+        + '<td>' + esc(m.kind) + '</td>'
         + '<td class="num">' + esc(fmtBytes(m.size_bytes)) + '</td>'
-        + '<td><span class="tag ' + (m.active ? 'tag-active' : 'tag-idle') + '">' + (m.active ? 'Loaded' : 'On Disk') + '</span></td>'
-        + '<td><button class="btn-xs copy-cmd" data-cmd="' + esc(cmd) + '">Copy CLI</button></td>'
+        + '<td class="' + (m.active ? 'c-mint' : 'c-dim') + '">' + (m.active ? 'loaded' : 'on disk') + '</td>'
+        + '<td class="num"><button class="btn-line copy-cmd" data-cmd="' + esc(cmd) + '">Copy</button></td>'
         + '</tr>';
-    }).join('') : '<tr><td colspan="6" class="empty-cell">No local models found in directory.</td></tr>';
+    }).join('') : '<tr><td colspan="6" class="empty">No local models found.</td></tr>';
 
     renderCatalogTable(catalog);
   }
@@ -713,16 +777,15 @@
         || c.repo.toLowerCase().includes(q)
         || c.description.toLowerCase().includes(q);
     });
-    $('catalogTbody').innerHTML = list.map((c) => {
-      const tagCls = c.modality === 'image' ? 'tag-image' : c.modality === 'video' ? 'tag-video' : 'tag-llm';
-      return '<tr>'
-        + '<td class="val-hi">' + esc(c.name) + '</td>'
-        + '<td><span class="tag ' + tagCls + '">' + esc(c.modality) + '</span></td>'
-        + '<td>' + esc(c.repo) + '</td>'
-        + '<td style="white-space:normal;max-width:420px">' + esc(c.description) + '</td>'
-        + '<td><button class="btn-xs copy-cmd" data-cmd="rad pull ' + esc(c.name) + '">Copy pull</button></td>'
-        + '</tr>';
-    }).join('');
+    $('catalogTbody').innerHTML = list.map((c) =>
+      '<tr>'
+      + '<td class="c-ink">' + esc(c.name) + '</td>'
+      + '<td class="' + (c.modality === 'image' ? 'c-slate' : 'c-dim') + '">' + esc(c.modality) + '</td>'
+      + '<td>' + esc(c.repo) + '</td>'
+      + '<td style="white-space:normal;max-width:440px">' + esc(c.description) + '</td>'
+      + '<td class="num"><button class="btn-line copy-cmd" data-cmd="rad pull ' + esc(c.name) + '">Pull</button></td>'
+      + '</tr>'
+    ).join('');
   }
 
   function applySnapshot(snap) {
@@ -742,7 +805,7 @@
     if (busy && !state.rafId) {
       const step = () => {
         state.matrixPhase += 1;
-        if (state.snap) drawEngineMatrix(state.snap);
+        if (state.snap) drawTopology(state.snap);
         const stillBusy = state.snap && state.snap.summary && state.snap.summary.phase !== 'idle';
         if (stillBusy) {
           state.rafId = requestAnimationFrame(step);
@@ -759,20 +822,18 @@
       state.es.close();
       state.es = null;
     }
-    const url = withKey('/api/ui/events');
-    const es = new EventSource(url);
+    const es = new EventSource(withKey('/api/ui/events'));
     state.es = es;
-    $('sbConn').textContent = 'SSE LIVE';
-    $('sbConn').style.color = 'var(--emerald)';
+    $('sbConn').textContent = 'live';
+    $('sbConn').style.color = 'var(--mint)';
     es.addEventListener('telemetry', (ev) => {
       try {
-        const snap = JSON.parse(ev.data);
-        applySnapshot(snap);
+        applySnapshot(JSON.parse(ev.data));
       } catch (_) {}
     });
     es.onerror = () => {
-      $('sbConn').textContent = 'RECONNECTING';
-      $('sbConn').style.color = 'var(--amber)';
+      $('sbConn').textContent = 'reconnecting';
+      $('sbConn').style.color = 'var(--ochre)';
     };
   }
 
@@ -786,7 +847,7 @@
     $('btnSendChat').disabled = true;
 
     const feed = $('chatFeed');
-    const empty = feed.querySelector('.chat-empty');
+    const empty = feed.querySelector('.empty');
     if (empty) empty.remove();
 
     state.chatHistory.push({ role: 'user', content: text });
@@ -802,7 +863,7 @@
     const bodyEl = document.createElement('div');
     const metaEl = document.createElement('div');
     metaEl.className = 'msg-meta';
-    metaEl.textContent = 'Prefilling...';
+    metaEl.textContent = 'prefilling...';
     aDiv.appendChild(thinkEl);
     aDiv.appendChild(bodyEl);
     aDiv.appendChild(metaEl);
@@ -831,8 +892,7 @@
         }),
       });
       if (!res.ok) {
-        const err = await res.text();
-        throw new Error(err || ('HTTP ' + res.status));
+        throw new Error((await res.text()) || ('HTTP ' + res.status));
       }
       const reader = res.body.getReader();
       const dec = new TextDecoder();
@@ -852,8 +912,7 @@
           try {
             const obj = JSON.parse(payload);
             if (obj.usage) usage = obj.usage;
-            const ch = obj.choices && obj.choices[0];
-            const d = ch && ch.delta;
+            const d = obj.choices && obj.choices[0] && obj.choices[0].delta;
             if (d) {
               if (d.reasoning_content) {
                 if (!firstTokAt) firstTokAt = performance.now();
@@ -868,8 +927,8 @@
                 fullText += d.content;
                 bodyEl.textContent = fullText;
               }
-              const elapsedS = Math.max(0.01, (performance.now() - (firstTokAt || t0)) / 1000);
-              metaEl.textContent = tokCount + ' chunks · ' + (tokCount / elapsedS).toFixed(1) + ' tok/s';
+              const s = Math.max(0.01, (performance.now() - (firstTokAt || t0)) / 1000);
+              metaEl.textContent = tokCount + ' chunks · ' + (tokCount / s).toFixed(1) + ' tok/s';
               feed.scrollTop = feed.scrollHeight;
             }
           } catch (_) {}
@@ -879,11 +938,11 @@
       const ttft = firstTokAt ? firstTokAt - t0 : totalMs;
       const outTok = (usage && usage.completion_tokens) || tokCount;
       const genS = Math.max(0.005, (performance.now() - (firstTokAt || t0)) / 1000);
-      metaEl.textContent = outTok + ' tok · ' + (outTok / genS).toFixed(1) + ' tok/s · TTFT ' + Math.round(ttft) + 'ms';
+      metaEl.textContent = outTok + ' tok · ' + (outTok / genS).toFixed(1) + ' tok/s · ttft ' + Math.round(ttft) + 'ms';
       state.chatHistory.push({ role: 'assistant', content: fullText });
     } catch (e) {
       bodyEl.textContent = 'Error: ' + e.message;
-      metaEl.textContent = 'Failed';
+      metaEl.textContent = 'failed';
       metaEl.style.color = 'var(--rose)';
     } finally {
       state.chatBusy = false;
@@ -897,7 +956,7 @@
     if (!prompt) return;
     state.fluxBusy = true;
     $('btnGenFlux').disabled = true;
-    $('fluxStudioMeta').textContent = 'Generating...';
+    $('fluxStudioMeta').textContent = 'generating...';
     $('fluxTimingLine').textContent = 'Running FLUX.3 Klein pipeline...';
     try {
       const seedRaw = $('fluxSeed').value.trim();
@@ -926,9 +985,9 @@
         $('fluxDownload').classList.remove('hidden');
       }
       $('fluxStudioMeta').textContent = (tm.width || 1024) + 'x' + (tm.height || 1024) + ' · seed ' + (tm.seed || '--');
-      $('fluxTimingLine').textContent = 'Total ' + ((tm.total_ms || 0) / 1000).toFixed(2) + 's (TE ' + Math.round(tm.text_ms || 0) + 'ms · DiT ' + Math.round(tm.denoise_ms || 0) + 'ms · VAE ' + Math.round(tm.vae_ms || 0) + 'ms)';
+      $('fluxTimingLine').textContent = ((tm.total_ms || 0) / 1000).toFixed(2) + 's total · TE ' + Math.round(tm.text_ms || 0) + 'ms · DiT ' + Math.round(tm.denoise_ms || 0) + 'ms · VAE ' + Math.round(tm.vae_ms || 0) + 'ms';
     } catch (e) {
-      $('fluxStudioMeta').textContent = 'Error';
+      $('fluxStudioMeta').textContent = 'error';
       $('fluxTimingLine').textContent = e.message;
     } finally {
       state.fluxBusy = false;
@@ -938,18 +997,14 @@
 
   function wireControls() {
     const flushFn = async () => {
-      try {
-        await apiFetch('/api/ui/cache/clear', { method: 'POST' });
-      } catch (_) {}
+      try { await apiFetch('/api/ui/cache/clear', { method: 'POST' }); } catch (_) {}
     };
     $('btnFlushCache').addEventListener('click', flushFn);
     $('btnFlushCache2').addEventListener('click', flushFn);
     $('btnSettingsFlush').addEventListener('click', flushFn);
 
     $('btnResetStats').addEventListener('click', async () => {
-      try {
-        await apiFetch('/api/ui/stats/reset', { method: 'POST' });
-      } catch (_) {}
+      try { await apiFetch('/api/ui/stats/reset', { method: 'POST' }); } catch (_) {}
     });
 
     $('btnAuthKey').addEventListener('click', () => openAuthModal());
@@ -968,12 +1023,30 @@
         }
         localStorage.setItem(KEY_STORAGE, k);
         closeAuthModal();
-        const snap = await res.json();
-        applySnapshot(snap);
+        applySnapshot(await res.json());
         loadModels();
         connectSse();
       } catch (_) {
         openAuthModal('Connection error.');
+      }
+    });
+
+    $('matrixCanvas').addEventListener('mousemove', (e) => {
+      if (!state.snap) return;
+      const arch = (state.snap.model && state.snap.model.arch) || {};
+      const cols = (Array.isArray(arch.layer_kinds) && arch.layer_kinds.length) || 32;
+      const rect = e.currentTarget.getBoundingClientRect();
+      const rel = Math.max(0, Math.min(0.9999, (e.clientX - rect.left) / Math.max(1, rect.width)));
+      const col = Math.floor(rel * cols);
+      if (col !== state.hoverCol) {
+        state.hoverCol = col;
+        drawTopology(state.snap);
+      }
+    });
+    $('matrixCanvas').addEventListener('mouseleave', () => {
+      if (state.hoverCol !== -1) {
+        state.hoverCol = -1;
+        if (state.snap) drawTopology(state.snap);
       }
     });
 
@@ -986,7 +1059,7 @@
     });
     $('btnClearChat').addEventListener('click', () => {
       state.chatHistory = [];
-      $('chatFeed').innerHTML = '<div class="chat-empty">Conversation cleared.</div>';
+      $('chatFeed').innerHTML = '<div class="empty">Conversation cleared.</div>';
     });
 
     $('btnGenFlux').addEventListener('click', generateFlux);
@@ -996,11 +1069,11 @@
       if (state.modelsData) renderCatalogTable(state.modelsData.catalog);
     });
 
-    document.querySelector('.log-filters').addEventListener('click', (e) => {
-      const chip = e.target.closest('.chip');
-      if (!chip) return;
-      state.logLevel = chip.dataset.lvl;
-      document.querySelectorAll('.log-filters .chip').forEach((c) => c.classList.toggle('active', c === chip));
+    document.querySelector('.log-tabs').addEventListener('click', (e) => {
+      const btn = e.target.closest('.f-btn');
+      if (!btn) return;
+      state.logLevel = btn.dataset.lvl;
+      document.querySelectorAll('.log-tabs .f-btn').forEach((b) => b.classList.toggle('active', b === btn));
       if (state.snap) renderLogs(state.snap);
     });
     $('logSearch').addEventListener('input', (e) => {
@@ -1010,7 +1083,7 @@
 
     $('settingsForm').addEventListener('input', () => {
       state.settingsDirty = true;
-      $('settingsSavedMsg').textContent = 'Unsaved changes';
+      $('settingsSavedMsg').textContent = 'unsaved';
     });
     $('settingsForm').addEventListener('submit', async (e) => {
       e.preventDefault();
@@ -1036,10 +1109,10 @@
         });
         if (res.ok) {
           state.settingsDirty = false;
-          $('settingsSavedMsg').textContent = 'Saved live';
+          $('settingsSavedMsg').textContent = 'saved';
         }
       } catch (_) {
-        $('settingsSavedMsg').textContent = 'Save failed';
+        $('settingsSavedMsg').textContent = 'failed';
       }
     });
 
@@ -1079,9 +1152,8 @@
       state.authRequired = !!boot.auth_required;
       $('verPill').textContent = 'v' + (boot.version || '0.54');
       $('llmName').textContent = boot.model_name || 'No LLM';
-      $('kvPill').textContent = (boot.kv_cache_mode || 'f16').toUpperCase() + ' · ' + fmtNum(boot.max_ctx || 0);
-      $('specPill').textContent = (boot.spec_mode || 'none').toUpperCase();
-      $('addrPill').textContent = ':' + (boot.api_port || 8088);
+      $('topMeta').textContent = (boot.kv_cache_mode || 'f16').toUpperCase() + ' · ' + fmtNum(boot.max_ctx || 0) + ' · ' + (boot.spec_mode || 'none').toUpperCase();
+      $('addrPill').textContent = (window.location.hostname || '127.0.0.1') + ':' + (boot.api_port || 8088);
       if (boot.image_model) {
         $('imgPill').classList.remove('hidden');
         $('imgName').textContent = boot.image_model;
@@ -1094,12 +1166,11 @@
         openAuthModal();
         return;
       }
-      const snap = await sres.json();
-      applySnapshot(snap);
+      applySnapshot(await sres.json());
       loadModels();
       connectSse();
     } catch (e) {
-      $('sbTicker').textContent = 'Failed to connect: ' + e.message;
+      $('sbTicker').textContent = 'connection error: ' + e.message;
     }
   }
 

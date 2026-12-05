@@ -3,7 +3,7 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>RAD Console</title>
+<title>RAD</title>
 <link rel="stylesheet" href="/app.css">
 </head>
 <body>
@@ -11,116 +11,104 @@
   <header class="topbar">
     <div class="topbar-left">
       <div class="brand">
-        <svg class="brand-mark" viewBox="0 0 28 28" width="24" height="24" aria-hidden="true">
-          <rect x="1.5" y="1.5" width="25" height="25" rx="6" fill="#0f151d" stroke="#34d399" stroke-width="1.5"/>
-          <path d="M7.5 20V8h6.2c2.5 0 4.1 1.4 4.1 3.6 0 1.6-.9 2.8-2.3 3.3L18.4 20h-2.9l-2.5-4.6h-2.7V20H7.5zm2.8-6.8h3.1c1.1 0 1.8-.6 1.8-1.6s-.7-1.5-1.8-1.5h-3.1v3.1z" fill="#e6edf3"/>
-          <circle cx="21" cy="20" r="2.1" fill="#34d399"/>
+        <svg class="brand-mark" viewBox="0 0 24 24" width="18" height="18" aria-hidden="true">
+          <path d="M12 2L21 7v10l-9 5-9-5V7l9-5z" fill="none" stroke="#2ee6a6" stroke-width="1.6"/>
+          <path d="M12 6.5L17 9.4v5.2L12 17.5 7 14.6V9.4L12 6.5z" fill="#2ee6a6" fill-opacity="0.22" stroke="#eef1f4" stroke-width="1.2"/>
+          <circle cx="12" cy="12" r="1.7" fill="#2ee6a6"/>
         </svg>
         <span class="brand-name">RAD</span>
-        <span class="ver-pill" id="verPill">v0.54</span>
+        <span class="brand-ver" id="verPill">0.54</span>
       </div>
-      <div class="model-pills">
-        <span class="pill pill-llm" id="llmPill">
-          <span class="dot dot-emerald"></span>
-          <span id="llmName">Loading...</span>
-        </span>
-        <span class="pill pill-meta" id="kvPill">TQ3</span>
-        <span class="pill pill-meta" id="specPill">MTP</span>
-        <span class="pill pill-img hidden" id="imgPill">
-          <span class="dot dot-violet"></span>
-          <span id="imgName">flux3-klein</span>
-        </span>
-      </div>
+      <span class="top-sep">/</span>
+      <span class="top-model" id="llmName">Loading...</span>
+      <span class="top-spec" id="topMeta">TQ3 · 1M · MTP</span>
+      <span class="top-img hidden" id="imgPill">+ <span id="imgName">flux3-klein</span></span>
+      <button class="top-action" id="btnFlushCache">Flush cache</button>
+      <button class="top-action" id="btnResetStats">Reset</button>
+      <button class="top-action hidden" id="btnAuthKey">API key</button>
     </div>
     <div class="topbar-right">
-      <button class="btn-ghost" id="btnFlushCache" title="Clear Prefix Cache">Flush Cache</button>
-      <button class="btn-ghost" id="btnResetStats" title="Reset Session History">Reset</button>
-      <button class="btn-ghost hidden" id="btnAuthKey" title="Configure API Key">API Key</button>
-      <span class="status-pill status-idle" id="statusPill">
-        <span class="pulse-dot" id="statusDot"></span>
-        <span id="statusText">Idle</span>
-      </span>
-      <span class="addr-pill" id="addrPill">:8088</span>
+      <span class="top-status status-idle" id="statusText">Idle</span>
+      <span class="top-addr" id="addrPill">:8088</span>
     </div>
   </header>
 
   <main class="main">
-    <section class="hero-grid">
-      <div class="card hero-card">
-        <div class="card-head">
-          <span class="kicker kicker-emerald">DECODE</span>
-          <span class="peak-badge" id="decPeak">PEAK 0.0</span>
+    <section class="hero">
+      <div class="hero-col hero-decode">
+        <div class="hero-kicker">
+          <span class="k-title">DECODE</span>
+          <span class="k-note" id="decMode">last request</span>
         </div>
-        <div class="hero-metric">
-          <span class="big-num num-emerald" id="decVal">0.0</span>
-          <span class="big-unit">tok/s</span>
+        <div class="hero-readout">
+          <span class="num-hero" id="decVal">0.0</span>
+          <span class="unit-hero">tok/s</span>
         </div>
-        <div class="hero-sub" id="decSub">0 active · waiting for request</div>
-        <div class="spark-wrap">
+        <div class="hero-meta" id="decSub">1 slot · idle</div>
+        <div class="chart-box">
           <canvas id="decChart"></canvas>
         </div>
       </div>
 
-      <div class="card hero-card">
-        <div class="card-head">
-          <span class="kicker kicker-cyan">PREFILL</span>
-          <span class="peak-badge" id="ppPeak">PEAK 0</span>
+      <div class="hero-col hero-prefill">
+        <div class="hero-kicker">
+          <span class="k-title">PREFILL</span>
+          <span class="k-note" id="ppMode">last prompt</span>
         </div>
-        <div class="hero-metric">
-          <span class="big-num num-cyan" id="ppVal">0</span>
-          <span class="big-unit">tok/s</span>
+        <div class="hero-readout hero-readout-sec">
+          <span class="num-sec" id="ppVal">0</span>
+          <span class="unit-sec">tok/s</span>
         </div>
-        <div class="hero-sub" id="ppSub">no prompts processed yet</div>
-        <div class="spark-wrap">
+        <div class="hero-meta" id="ppSub">no prompts yet</div>
+        <div class="chart-box">
           <canvas id="ppChart"></canvas>
         </div>
       </div>
 
-      <div class="card hero-card matrix-card">
-        <div class="card-head">
-          <span class="kicker kicker-amber">ENGINE MATRIX</span>
-          <span class="peak-badge" id="gpuShortName">GPU</span>
+      <div class="hero-col hero-topo">
+        <div class="hero-kicker">
+          <span class="k-title">TOPOLOGY</span>
+          <span class="k-note" id="gpuShortName">GPU</span>
         </div>
-        <div class="matrix-meta">
-          <span class="matrix-arch" id="archSummary">Hybrid Runtime</span>
-          <span class="matrix-legend">
-            <span class="ml-i"><i class="ml-d ml-em"></i>GDN</span>
-            <span class="ml-i"><i class="ml-d ml-cy"></i>QSA</span>
-            <span class="ml-i"><i class="ml-d ml-am"></i>PLE</span>
-          </span>
-          <span class="matrix-vram" id="vramSummary">0.0 / 0.0 GB</span>
+        <div class="topo-stats">
+          <div class="tstat">
+            <span class="tstat-lbl"><i class="sw sw-mint"></i>VRAM</span>
+            <span class="tstat-val" id="vramSummary">0.0 / 0.0 GB</span>
+          </div>
+          <div class="tstat">
+            <span class="tstat-lbl"><i class="sw sw-slate"></i>GPU</span>
+            <span class="tstat-val" id="msGpu">0%</span>
+          </div>
+          <div class="tstat">
+            <span class="tstat-lbl"><i class="sw sw-ochre"></i>THERMAL</span>
+            <span class="tstat-val" id="msThermal">-- · --</span>
+          </div>
         </div>
-        <div class="matrix-wrap">
+        <div class="matrix-box">
           <canvas id="matrixCanvas"></canvas>
         </div>
-        <div class="matrix-stats">
-          <div class="mini-stat"><span class="ms-lbl">VRAM</span><span class="ms-val" id="msVram">0%</span></div>
-          <div class="mini-stat"><span class="ms-lbl">GPU</span><span class="ms-val" id="msGpu">0%</span></div>
-          <div class="mini-stat"><span class="ms-lbl">TEMP</span><span class="ms-val" id="msTemp">--</span></div>
-          <div class="mini-stat"><span class="ms-lbl">PWR</span><span class="ms-val" id="msPwr">--</span></div>
+        <div class="topo-foot">
+          <span id="topoLeft">40 layers</span>
+          <span id="topoRight">GDN · QSA · PLE</span>
         </div>
       </div>
     </section>
 
     <nav class="tabs" id="tabBar">
-      <button class="tab active" data-tab="requests">Requests <span class="tab-cnt" id="cntReqs">0</span></button>
-      <button class="tab" data-tab="slots">Slots &amp; Cache <span class="tab-cnt" id="cntSlots">1</span></button>
-      <button class="tab" data-tab="studio">Playground &amp; FLUX.3</button>
-      <button class="tab" data-tab="models">Models <span class="tab-cnt" id="cntModels">0</span></button>
-      <button class="tab" data-tab="hardware">Hardware</button>
+      <button class="tab active" data-tab="requests">Requests <span class="t-cnt" id="cntReqs">0</span></button>
+      <button class="tab" data-tab="slots">Slots <span class="t-cnt" id="cntSlots">0/1</span></button>
+      <button class="tab" data-tab="studio">Studio</button>
+      <button class="tab" data-tab="models">Models <span class="t-cnt" id="cntModels">0</span></button>
+      <button class="tab" data-tab="hardware">Hardware <span class="t-cnt" id="cntGpus">1 GPU</span></button>
       <button class="tab" data-tab="settings">Settings</button>
-      <button class="tab" data-tab="logs">Logs <span class="tab-cnt" id="cntLogs">0</span></button>
+      <button class="tab" data-tab="logs">Logs <span class="t-cnt" id="cntLogs">0</span></button>
     </nav>
 
     <section class="panel active" id="tab-requests">
-      <div class="deck-split">
-        <div class="card table-card">
-          <div class="panel-head">
-            <span class="panel-title">Recent Requests</span>
-            <span class="panel-sub" id="reqTableSub">Live stream</span>
-          </div>
+      <div class="req-grid">
+        <div class="req-main">
           <div class="table-wrap">
-            <table class="data-table">
+            <table class="tbl">
               <thead>
                 <tr>
                   <th>Time</th>
@@ -136,124 +124,111 @@
                 </tr>
               </thead>
               <tbody id="reqTbody">
-                <tr><td colspan="10" class="empty-cell">No completed requests yet. Open Playground &amp; FLUX.3 or send a request to the API port.</td></tr>
+                <tr><td colspan="10" class="empty">No completed requests yet. Open Studio or send traffic to the API port.</td></tr>
               </tbody>
             </table>
           </div>
         </div>
 
-        <div class="side-stack">
-          <div class="card">
-            <div class="panel-head">
-              <span class="panel-title">Tokens / Request</span>
-              <span class="legend">
-                <span class="lg-item"><i class="lg-sw sw-cyan"></i>Prompt</span>
-                <span class="lg-item"><i class="lg-sw sw-emerald"></i>Out</span>
+        <aside class="req-side">
+          <div class="side-sec">
+            <div class="sec-head">
+              <span class="sec-title">TOKENS / REQUEST</span>
+              <span class="sec-legend">
+                <span><i class="sw sw-slate"></i>Prompt</span>
+                <span><i class="sw sw-mint"></i>Out</span>
               </span>
             </div>
-            <div class="bar-wrap">
+            <div class="bar-box">
               <canvas id="tokBarChart"></canvas>
             </div>
           </div>
 
-          <div class="card">
-            <div class="panel-head">
-              <span class="panel-title">Session Summary</span>
-              <span class="panel-sub" id="sumUptime">0s</span>
+          <div class="side-sec">
+            <div class="sec-head">
+              <span class="sec-title">BEST SINCE START</span>
+              <span class="sec-sub" id="sumUptime">00:00:00</span>
             </div>
-            <div class="kv-grid" id="summaryKv">
-              <div class="kv-item"><span>Peak Decode</span><strong id="kvBestDec">0.0 tok/s</strong></div>
-              <div class="kv-item"><span>Peak Prefill</span><strong id="kvBestPp">0 tok/s</strong></div>
-              <div class="kv-item"><span>Requests OK</span><strong id="kvReqOk">0</strong></div>
-              <div class="kv-item"><span>Requests Err</span><strong id="kvReqErr">0</strong></div>
-              <div class="kv-item"><span>Prompt Tokens</span><strong id="kvPromptTot">0</strong></div>
-              <div class="kv-item"><span>Generated Tokens</span><strong id="kvGenTot">0</strong></div>
-              <div class="kv-item"><span>Cache Saved</span><strong id="kvCacheSaved">0 tok</strong></div>
-              <div class="kv-item"><span>Spec Avg Emit</span><strong id="kvSpecAvg">0.00x</strong></div>
+            <div class="kv-list">
+              <div class="kv-row"><span>Peak decode</span><strong id="kvBestDec">0.0 tok/s</strong></div>
+              <div class="kv-row"><span>Peak prefill</span><strong id="kvBestPp">0 tok/s</strong></div>
+              <div class="kv-row"><span>Spec avg emit</span><strong id="kvSpecAvg">--</strong></div>
+              <div class="kv-row"><span>Requests ok / err</span><strong id="kvReqOkErr">0 / 0</strong></div>
+              <div class="kv-row"><span>Prompt tokens</span><strong id="kvPromptTot">0</strong></div>
+              <div class="kv-row"><span>Generated tokens</span><strong id="kvGenTot">0</strong></div>
+              <div class="kv-row"><span>Prefix cache saved</span><strong id="kvCacheSaved">0 tok</strong></div>
             </div>
           </div>
-        </div>
+        </aside>
       </div>
     </section>
 
     <section class="panel" id="tab-slots">
-      <div class="slots-layout">
-        <div class="card">
-          <div class="panel-head">
-            <span class="panel-title">LLM Inference Slots</span>
-            <span class="panel-sub" id="slotsMeta">Max context</span>
+      <div class="slots-wrap" id="slotsGrid"></div>
+      <div class="sub-split">
+        <div class="sub-col">
+          <div class="sec-head">
+            <span class="sec-title">PREFIX CACHE &amp; KV</span>
+            <button class="btn-line" id="btnFlushCache2">Flush cache</button>
           </div>
-          <div class="slots-grid" id="slotsGrid"></div>
+          <div class="kv-list">
+            <div class="kv-row"><span>KV quantization</span><strong id="kvFmtVal">TQ3</strong></div>
+            <div class="kv-row"><span>Snapshots resident</span><strong id="pcEntries">0</strong></div>
+            <div class="kv-row"><span>Cached tokens held</span><strong id="pcHeld">0</strong></div>
+            <div class="kv-row"><span>Cache hits</span><strong id="pcHits">0</strong></div>
+            <div class="kv-row"><span>Prompt tokens saved</span><strong id="pcSaved">0</strong></div>
+            <div class="kv-row"><span>Prefill chunk size</span><strong id="pfChunk">512</strong></div>
+          </div>
         </div>
-
-        <div class="dual-cards">
-          <div class="card">
-            <div class="panel-head">
-              <span class="panel-title">Prefix Cache &amp; KV Compression</span>
-              <button class="btn-xs" id="btnFlushCache2">Flush</button>
-            </div>
-            <div class="kv-grid">
-              <div class="kv-item"><span>KV Format</span><strong id="kvFmtVal">TQ3</strong></div>
-              <div class="kv-item"><span>Prefix Entries</span><strong id="pcEntries">0</strong></div>
-              <div class="kv-item"><span>Tokens Held</span><strong id="pcHeld">0</strong></div>
-              <div class="kv-item"><span>Cache Hits</span><strong id="pcHits">0</strong></div>
-              <div class="kv-item"><span>Tokens Saved</span><strong id="pcSaved">0</strong></div>
-              <div class="kv-item"><span>Prefill Chunk</span><strong id="pfChunk">512</strong></div>
-            </div>
+        <div class="sub-col">
+          <div class="sec-head">
+            <span class="sec-title">IMAGE PIPELINE</span>
+            <span class="sec-sub" id="imgPipeStatus">Idle</span>
           </div>
-
-          <div class="card">
-            <div class="panel-head">
-              <span class="panel-title">FLUX.3 Image Pipeline</span>
-              <span class="badge-violet" id="imgPipeStatus">Idle</span>
-            </div>
-            <div class="flux-pipe-body" id="fluxPipeBody">
-              <div class="kv-grid">
-                <div class="kv-item"><span>Pipeline</span><strong id="fpModel">--</strong></div>
-                <div class="kv-item"><span>Images Served</span><strong id="fpCount">0</strong></div>
-                <div class="kv-item"><span>Last Size</span><strong id="fpSize">--</strong></div>
-                <div class="kv-item"><span>Last Total</span><strong id="fpTotal">--</strong></div>
-                <div class="kv-item"><span>Text / DiT / VAE</span><strong id="fpSplit">--</strong></div>
-                <div class="kv-item"><span>Last Seed</span><strong id="fpSeed">--</strong></div>
-              </div>
-              <div class="fp-thumb-wrap hidden" id="fpThumbWrap">
-                <img id="fpThumb" alt="Latest generated image">
-              </div>
-            </div>
+          <div class="kv-list">
+            <div class="kv-row"><span>Checkpoint</span><strong id="fpModel">--</strong></div>
+            <div class="kv-row"><span>Images generated</span><strong id="fpCount">0</strong></div>
+            <div class="kv-row"><span>Last resolution</span><strong id="fpSize">--</strong></div>
+            <div class="kv-row"><span>Last total time</span><strong id="fpTotal">--</strong></div>
+            <div class="kv-row"><span>TE / DiT / VAE</span><strong id="fpSplit">--</strong></div>
+            <div class="kv-row"><span>Last seed</span><strong id="fpSeed">--</strong></div>
+          </div>
+          <div class="fp-thumb hidden" id="fpThumbWrap">
+            <img id="fpThumb" alt="Latest generated image">
           </div>
         </div>
       </div>
     </section>
 
     <section class="panel" id="tab-studio">
-      <div class="studio-grid">
-        <div class="card studio-card">
-          <div class="panel-head">
-            <span class="panel-title">Live LLM Playground</span>
-            <div class="studio-ctrls">
-              <label class="chk-inline"><input type="checkbox" id="chatThink"> Think</label>
-              <input class="inp-sm" id="chatTemp" type="number" step="0.1" min="0" max="2" value="0.0" title="Temperature">
-              <input class="inp-sm" id="chatMaxTok" type="number" step="64" min="16" max="8192" value="512" title="Max tokens">
-              <button class="btn-xs" id="btnClearChat">Clear</button>
+      <div class="studio-split">
+        <div class="studio-pane">
+          <div class="sec-head">
+            <span class="sec-title">CHAT PLAYGROUND</span>
+            <div class="inline-ctrls">
+              <label class="chk"><input type="checkbox" id="chatThink"> Think</label>
+              <label class="lbl-num">Temp <input class="inp-num" id="chatTemp" type="number" step="0.1" min="0" max="2" value="0.0"></label>
+              <label class="lbl-num">Max <input class="inp-num" id="chatMaxTok" type="number" step="64" min="16" max="8192" value="512"></label>
+              <button class="btn-line" id="btnClearChat">Clear</button>
             </div>
           </div>
           <div class="chat-feed" id="chatFeed">
-            <div class="chat-empty">Send a prompt to test live streaming decode, prefix caching, and real-time telemetry charts.</div>
+            <div class="empty">Send a message to stream tokens live from the loaded LLM while watching decode and topology respond above.</div>
           </div>
-          <div class="chat-compose">
-            <textarea id="chatInput" rows="2" placeholder="Ask Qwen4 anything... (Ctrl+Enter to send)"></textarea>
-            <button class="btn-primary" id="btnSendChat">Send</button>
+          <div class="compose">
+            <textarea id="chatInput" rows="2" placeholder="Message model... (Ctrl+Enter to send)"></textarea>
+            <button class="btn-solid" id="btnSendChat">Send</button>
           </div>
         </div>
 
-        <div class="card studio-card">
-          <div class="panel-head">
-            <span class="panel-title">FLUX.3 Image Studio</span>
-            <span class="panel-sub" id="fluxStudioMeta">Ready</span>
+        <div class="studio-pane">
+          <div class="sec-head">
+            <span class="sec-title">FLUX.3 STUDIO</span>
+            <span class="sec-sub" id="fluxStudioMeta">Ready</span>
           </div>
-          <div class="flux-controls">
+          <div class="flux-bar">
             <textarea id="fluxPrompt" rows="2" placeholder="Describe an image for FLUX.3 Klein..."></textarea>
-            <div class="flux-row">
+            <div class="flux-opts">
               <select id="fluxSize" class="inp-sel">
                 <option value="1024x1024" selected>1024 x 1024</option>
                 <option value="1024x768">1024 x 768</option>
@@ -261,164 +236,148 @@
                 <option value="1024x576">1024 x 576</option>
                 <option value="512x512">512 x 512</option>
               </select>
-              <label class="field-inline">Steps <input id="fluxSteps" class="inp-sm" type="number" min="1" max="50" value="16"></label>
-              <label class="field-inline">Seed <input id="fluxSeed" class="inp-sm" type="number" placeholder="rand"></label>
-              <button class="btn-violet" id="btnGenFlux">Generate</button>
+              <label class="lbl-num">Steps <input id="fluxSteps" class="inp-num" type="number" min="1" max="50" value="16"></label>
+              <label class="lbl-num">Seed <input id="fluxSeed" class="inp-num" type="number" placeholder="auto"></label>
+              <button class="btn-solid" id="btnGenFlux">Generate</button>
             </div>
           </div>
-          <div class="flux-stage" id="fluxStage">
-            <div class="flux-placeholder" id="fluxPlaceholder">Generated FLUX.3 image will appear here with TE / DiT / VAE timings.</div>
+          <div class="flux-canvas" id="fluxStage">
+            <div class="empty" id="fluxPlaceholder">Generated image and TE / DiT / VAE stage breakdown appear here.</div>
             <img id="fluxPreview" class="hidden" alt="FLUX.3 output">
           </div>
-          <div class="flux-footer">
+          <div class="flux-foot">
             <span id="fluxTimingLine">Idle</span>
-            <a id="fluxDownload" class="btn-xs hidden" download="rad_flux3.png">Download PNG</a>
+            <a id="fluxDownload" class="btn-line hidden" download="rad_flux3.png">Download PNG</a>
           </div>
         </div>
       </div>
     </section>
 
     <section class="panel" id="tab-models">
-      <div class="models-stack">
-        <div class="card">
-          <div class="panel-head">
-            <span class="panel-title">Active Loaded Pipelines</span>
-            <button class="btn-xs" id="btnRefreshModels">Refresh</button>
-          </div>
-          <div class="loaded-grid" id="loadedModelsGrid"></div>
+      <div class="sec-block">
+        <div class="sec-head">
+          <span class="sec-title">ACTIVE PIPELINES</span>
+          <button class="btn-line" id="btnRefreshModels">Refresh</button>
         </div>
+        <div class="active-list" id="loadedModelsGrid"></div>
+      </div>
 
-        <div class="card table-card">
-          <div class="panel-head">
-            <span class="panel-title">Local Models Directory</span>
-            <span class="panel-sub" id="modelsDirPath">--</span>
-          </div>
-          <div class="table-wrap">
-            <table class="data-table">
-              <thead>
-                <tr>
-                  <th>Name</th>
-                  <th>Modality</th>
-                  <th>Format</th>
-                  <th class="num">Size</th>
-                  <th>Status</th>
-                  <th>Launch Command</th>
-                </tr>
-              </thead>
-              <tbody id="localModelsTbody"></tbody>
-            </table>
-          </div>
+      <div class="sec-block">
+        <div class="sec-head">
+          <span class="sec-title">LOCAL MODELS DIRECTORY</span>
+          <span class="sec-sub" id="modelsDirPath">--</span>
         </div>
+        <div class="table-wrap">
+          <table class="tbl">
+            <thead>
+              <tr>
+                <th>Name</th>
+                <th>Modality</th>
+                <th>Format</th>
+                <th class="num">Size</th>
+                <th>State</th>
+                <th class="num">CLI</th>
+              </tr>
+            </thead>
+            <tbody id="localModelsTbody"></tbody>
+          </table>
+        </div>
+      </div>
 
-        <div class="card table-card">
-          <div class="panel-head">
-            <span class="panel-title">Built-in RAD Model Hub Aliases</span>
-            <input id="catalogFilter" class="inp-search" type="search" placeholder="Filter aliases...">
-          </div>
-          <div class="table-wrap">
-            <table class="data-table">
-              <thead>
-                <tr>
-                  <th>Alias</th>
-                  <th>Modality</th>
-                  <th>Repository</th>
-                  <th>Description</th>
-                  <th>Pull</th>
-                </tr>
-              </thead>
-              <tbody id="catalogTbody"></tbody>
-            </table>
-          </div>
+      <div class="sec-block">
+        <div class="sec-head">
+          <span class="sec-title">RAD MODEL HUB ALIASES</span>
+          <input id="catalogFilter" class="inp-search" type="search" placeholder="Filter aliases...">
+        </div>
+        <div class="table-wrap">
+          <table class="tbl">
+            <thead>
+              <tr>
+                <th>Alias</th>
+                <th>Type</th>
+                <th>Repository</th>
+                <th>Notes</th>
+                <th class="num">Pull</th>
+              </tr>
+            </thead>
+            <tbody id="catalogTbody"></tbody>
+          </table>
         </div>
       </div>
     </section>
 
     <section class="panel" id="tab-hardware">
-      <div class="hw-layout">
-        <div class="hw-gpu-grid" id="gpuGrid"></div>
-        <div class="dual-cards">
-          <div class="card">
-            <div class="panel-head">
-              <span class="panel-title">Host System</span>
-              <span class="panel-sub" id="hwBackend">Native</span>
-            </div>
-            <div class="kv-grid">
-              <div class="kv-item"><span>CPU</span><strong id="hwCpu">--</strong></div>
-              <div class="kv-item"><span>Cores / Util</span><strong id="hwCpuUtil">--</strong></div>
-              <div class="kv-item"><span>Host RAM</span><strong id="hwRam">--</strong></div>
-              <div class="kv-item"><span>OS / Arch</span><strong id="hwOs">--</strong></div>
-            </div>
+      <div class="hw-gpus" id="gpuGrid"></div>
+      <div class="sub-split">
+        <div class="sub-col">
+          <div class="sec-head">
+            <span class="sec-title">HOST SYSTEM</span>
+            <span class="sec-sub" id="hwBackend">Native</span>
           </div>
-          <div class="card">
-            <div class="panel-head">
-              <span class="panel-title">Active RAD Engine Features</span>
-              <span class="panel-sub" id="hwArchName">--</span>
-            </div>
-            <div class="feature-chips" id="featureChips"></div>
+          <div class="kv-list">
+            <div class="kv-row"><span>Processor</span><strong id="hwCpu">--</strong></div>
+            <div class="kv-row"><span>Cores / load</span><strong id="hwCpuUtil">--</strong></div>
+            <div class="kv-row"><span>System RAM</span><strong id="hwRam">--</strong></div>
+            <div class="kv-row"><span>Platform</span><strong id="hwOs">--</strong></div>
           </div>
+        </div>
+        <div class="sub-col">
+          <div class="sec-head">
+            <span class="sec-title">ENGINE CAPABILITIES</span>
+            <span class="sec-sub" id="hwArchName">--</span>
+          </div>
+          <div class="cap-list" id="featureChips"></div>
         </div>
       </div>
     </section>
 
     <section class="panel" id="tab-settings">
-      <div class="settings-grid">
-        <div class="card">
-          <div class="panel-head">
-            <span class="panel-title">Live Runtime Settings</span>
-            <span class="panel-sub" id="settingsSavedMsg">Live</span>
+      <div class="sub-split">
+        <div class="sub-col">
+          <div class="sec-head">
+            <span class="sec-title">RUNTIME DEFAULTS</span>
+            <span class="sec-sub" id="settingsSavedMsg">Synced</span>
           </div>
-          <form id="settingsForm" class="form-grid">
-            <label class="form-toggle">
-              <input type="checkbox" id="setOverrideSampling">
-              <span>Override API default sampling when omitted by client</span>
-            </label>
-            <div class="form-row-2">
-              <label>Default Temperature<input type="number" step="0.05" min="0" max="2" id="setTemp"></label>
-              <label>Default Top-P<input type="number" step="0.01" min="0.05" max="1" id="setTopP"></label>
-              <label>Default Top-K<input type="number" step="1" min="0" max="2048" id="setTopK"></label>
-              <label>Default Max Tokens<input type="number" step="64" min="16" max="131072" id="setMaxTok"></label>
+          <form id="settingsForm" class="set-form">
+            <label class="chk-row"><input type="checkbox" id="setOverrideSampling"><span>Override default sampling when omitted by client</span></label>
+            <div class="field-grid">
+              <label>Temperature<input type="number" step="0.05" min="0" max="2" id="setTemp"></label>
+              <label>Top-P<input type="number" step="0.01" min="0.05" max="1" id="setTopP"></label>
+              <label>Top-K<input type="number" step="1" min="0" max="2048" id="setTopK"></label>
+              <label>Max tokens<input type="number" step="64" min="16" max="131072" id="setMaxTok"></label>
             </div>
-            <label class="form-toggle">
-              <input type="checkbox" id="setThinking">
-              <span>Enable thinking mode by default (when override enabled)</span>
-            </label>
-            <div class="form-divider"></div>
-            <label class="form-toggle">
-              <input type="checkbox" id="setSpec">
-              <span>Speculative decoding enabled (MTP / DFlash 2 / UBTree / Suffix)</span>
-            </label>
-            <label class="form-toggle">
-              <input type="checkbox" id="setPrefixCache">
-              <span>Prefix KV + GDN state caching enabled</span>
-            </label>
-            <div class="form-row-2">
-              <label>MTP Draft Depth (0 = auto)<input type="number" min="0" max="12" id="setMtpDepth"></label>
-              <label>FLUX.3 Default Steps<input type="number" min="1" max="64" id="setFluxSteps"></label>
-              <label>FLUX.3 Default Width<input type="number" step="64" min="256" max="4096" id="setFluxW"></label>
-              <label>FLUX.3 Default Height<input type="number" step="64" min="256" max="4096" id="setFluxH"></label>
+            <label class="chk-row"><input type="checkbox" id="setThinking"><span>Default thinking mode enabled (with override)</span></label>
+            <div class="rule"></div>
+            <label class="chk-row"><input type="checkbox" id="setSpec"><span>Speculative decoding enabled (MTP / DFlash 2 / UBTree)</span></label>
+            <label class="chk-row"><input type="checkbox" id="setPrefixCache"><span>Prefix KV + recurrent state caching enabled</span></label>
+            <div class="field-grid">
+              <label>MTP draft depth (0 = auto)<input type="number" min="0" max="12" id="setMtpDepth"></label>
+              <label>FLUX.3 default steps<input type="number" min="1" max="64" id="setFluxSteps"></label>
+              <label>FLUX.3 width<input type="number" step="64" min="256" max="4096" id="setFluxW"></label>
+              <label>FLUX.3 height<input type="number" step="64" min="256" max="4096" id="setFluxH"></label>
             </div>
-            <div class="form-actions">
-              <button type="submit" class="btn-primary">Save Settings</button>
-              <button type="button" class="btn-ghost" id="btnSettingsFlush">Flush Prefix Cache</button>
+            <div class="form-btns">
+              <button type="submit" class="btn-solid">Save settings</button>
+              <button type="button" class="btn-line" id="btnSettingsFlush">Flush prefix cache</button>
             </div>
           </form>
         </div>
 
-        <div class="card">
-          <div class="panel-head">
-            <span class="panel-title">API Quick Snippets</span>
-            <span class="panel-sub" id="snippetPort">:8088</span>
+        <div class="sub-col">
+          <div class="sec-head">
+            <span class="sec-title">API ENDPOINTS</span>
+            <span class="sec-sub" id="snippetPort">:8088</span>
           </div>
-          <div class="snippet-block">
-            <div class="snippet-head"><span>OpenAI Chat Completions</span><button class="btn-xs copy-btn" data-copy="snipChat">Copy</button></div>
+          <div class="snip">
+            <div class="snip-head"><span>OpenAI Chat Completions</span><button class="btn-line copy-btn" data-copy="snipChat">Copy</button></div>
             <pre id="snipChat"></pre>
           </div>
-          <div class="snippet-block">
-            <div class="snippet-head"><span>Anthropic Messages (Cybara / Claude)</span><button class="btn-xs copy-btn" data-copy="snipAnthropic">Copy</button></div>
+          <div class="snip">
+            <div class="snip-head"><span>Anthropic Messages</span><button class="btn-line copy-btn" data-copy="snipAnthropic">Copy</button></div>
             <pre id="snipAnthropic"></pre>
           </div>
-          <div class="snippet-block">
-            <div class="snippet-head"><span>FLUX.3 Image Generation</span><button class="btn-xs copy-btn" data-copy="snipFlux">Copy</button></div>
+          <div class="snip">
+            <div class="snip-head"><span>FLUX.3 Image Generations</span><button class="btn-line copy-btn" data-copy="snipFlux">Copy</button></div>
             <pre id="snipFlux"></pre>
           </div>
         </div>
@@ -426,53 +385,49 @@
     </section>
 
     <section class="panel" id="tab-logs">
-      <div class="card logs-card">
-        <div class="panel-head">
-          <span class="panel-title">Engine Event Stream</span>
-          <div class="log-filters">
-            <button class="chip active" data-lvl="all">All</button>
-            <button class="chip" data-lvl="info">Info</button>
-            <button class="chip" data-lvl="warn">Warn</button>
-            <button class="chip" data-lvl="error">Error</button>
-            <input id="logSearch" class="inp-search" type="search" placeholder="Filter logs...">
-          </div>
+      <div class="sec-head">
+        <div class="log-tabs">
+          <button class="f-btn active" data-lvl="all">All</button>
+          <button class="f-btn" data-lvl="info">Info</button>
+          <button class="f-btn" data-lvl="warn">Warn</button>
+          <button class="f-btn" data-lvl="error">Error</button>
         </div>
-        <div class="log-list" id="logList"></div>
+        <input id="logSearch" class="inp-search" type="search" placeholder="Filter events...">
       </div>
+      <div class="log-stream" id="logList"></div>
     </section>
   </main>
 
   <footer class="statusbar">
     <div class="sb-left">
-      <span class="dot dot-emerald" id="sbDot"></span>
-      <span class="sb-msg" id="sbTicker">Connecting to RAD telemetry...</span>
+      <span class="sb-ts" id="sbTs">--:--:--</span>
+      <span class="sb-sub" id="sbSub">rad</span>
+      <span class="sb-msg" id="sbTicker">connecting...</span>
     </div>
     <div class="sb-right">
-      <span id="sbReqs">REQ 0</span>
+      <span id="sbReqs">0 requests served</span>
       <span class="sb-sep">·</span>
-      <span id="sbGen">GEN 0</span>
+      <span id="sbGen">0 tokens written</span>
       <span class="sb-sep">·</span>
-      <span id="sbImg">IMG 0</span>
+      <span id="sbUp">00:00:00</span>
       <span class="sb-sep">·</span>
-      <span id="sbUp">UP 00:00:00</span>
-      <span class="sb-sep">·</span>
-      <span class="sb-conn" id="sbConn">SSE</span>
+      <span class="sb-live" id="sbConn">live</span>
     </div>
   </footer>
 </div>
 
-<div class="modal-backdrop hidden" id="authModal">
-  <div class="modal-card">
-    <div class="modal-head">
-      <span class="brand-name">RAD Console Access</span>
-      <span class="ver-pill">API Key Required</span>
+<div class="modal-bg hidden" id="authModal">
+  <div class="modal">
+    <div class="sec-head">
+      <span class="sec-title">RAD CONSOLE AUTH</span>
+      <span class="sec-sub">--api-key</span>
     </div>
-    <p class="modal-desc">This RAD server is protected with <code>--api-key</code>. Enter your API key to unlock live telemetry, settings, and studio endpoints.</p>
+    <p class="modal-copy">Enter your RAD API key to unlock live telemetry, runtime settings, and playground endpoints.</p>
     <form id="authForm">
-      <input type="password" id="authKeyInput" class="inp-full" placeholder="Enter RAD API key..." autocomplete="off">
+      <input type="password" id="authKeyInput" class="inp-wide" placeholder="API key" autocomplete="off">
       <div class="modal-err hidden" id="authErr">Invalid API key.</div>
-      <div class="modal-actions">
-        <button type="submit" class="btn-primary">Unlock Console</button>
+      <div class="modal-btns">
+        <button type="submit" class="btn-solid">Unlock</button>
       </div>
     </form>
   </div>
