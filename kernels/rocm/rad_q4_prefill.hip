@@ -1297,11 +1297,145 @@ __global__ void rad_llm_hc_up_collapse_q4_k(
     }
 }
 
+template<int B>
+__global__ void rocm_hc_down_fast_q4_k(
+    const uint8_t* __restrict__ w_down, const w_q8_1_blk* __restrict__ xq,
+    w_q8_1_blk* __restrict__ q8_out, float* __restrict__ inject_g,
+    int n_out, int low_rank, int k_dim, int hc_mult, int fused_inject)
+{
+    int n_tile = blockIdx.x;
+    int row_base = n_tile * 32;
+    if (row_base >= n_out) return;
+    int tid = threadIdx.x, wid = tid >> 5, lane = tid & 31;
+    int nblk = k_dim >> 5;
+    size_t rbytes = w_q4_soa_row_bytes(nblk);
+    int r0 = min(row_base + wid * 2, n_out - 1);
+    int r1 = min(row_base + wid * 2 + 1, n_out - 1);
+    const uint8_t* rp0 = w_down + (size_t)r0 * rbytes;
+    const uint8_t* rp1 = w_down + (size_t)r1 * rbytes;
+    const uint4* wq0 = reinterpret_cast<const uint4*>(rp0);
+    const __half* wd0 = reinterpret_cast<const __half*>(rp0 + (size_t)nblk * 16u);
+    const uint4* wq1 = reinterpret_cast<const uint4*>(rp1);
+    const __half* wd1 = reinterpret_cast<const __half*>(rp1 + (size_t)nblk * 16u);
+    float acc0[B], acc1[B];
+#pragma unroll
+    for (int t = 0; t < B; ++t) { acc0[t] = 0.0f; acc1[t] = 0.0f; }
+    for (int bi = lane; bi < nblk; bi += 32) {
+        uint4 q0 = wq0[bi], q1 = wq1[bi];
+        float d0 = __half2float(wd0[bi]), d1 = __half2float(wd1[bi]);
+#pragma unroll
+        for (int t = 0; t < B; ++t) {
+            w_q8_1_blk xb = xq[(size_t)t * nblk + bi];
+            acc0[t] += q4p_dot_q4_soa_q8_1(q0, d0, xb);
+            acc1[t] += q4p_dot_q4_soa_q8_1(q1, d1, xb);
+        }
+    }
+    __shared__ float sm[B][32];
+#pragma unroll
+    for (int t = 0; t < B; ++t) {
+        float s0 = w_warp_sum32(acc0[t]);
+        float s1 = w_warp_sum32(acc1[t]);
+        if (lane == 0) {
+            sm[t][wid * 2] = s0;
+            sm[t][wid * 2 + 1] = s1;
+        }
+    }
+    __syncthreads();
+    if (wid < B) {
+        int t = wid;
+        int row = row_base + lane;
+        float val = sm[t][lane] / (float)hc_mult;
+        if (row_base < low_rank) {
+            float v = (row < low_rank) ? (val / (1.0f + __expf(-val))) : 0.0f;
+            q4p_store_q8_1_warp(q8_out + (size_t)t * (size_t)(low_rank >> 5) + n_tile, v, lane);
+        }
+        if (fused_inject && inject_g && row >= low_rank && row < low_rank + hc_mult) {
+            inject_g[(size_t)t * hc_mult + (row - low_rank)] = 2.0f / (1.0f + __expf(-val));
+        }
+    }
+}
+
+static float* g_rocm_hcd_part = nullptr;
+static size_t g_rocm_hcd_part_cap = 0;
+
+__global__ void rocm_hc_down_splitk_q4_k(
+    const uint8_t* __restrict__ w_down, const w_q8_1_blk* __restrict__ xq,
+    float* __restrict__ part, int n_out, int k_dim, int n_splits)
+{
+    int n_tile = blockIdx.x, sp = blockIdx.y;
+    int row_base = n_tile * 32;
+    if (row_base >= n_out || sp >= n_splits) return;
+    int tid = threadIdx.x, wid = tid >> 5, lane = tid & 31;
+    int nblk = k_dim >> 5;
+    int chunk = (nblk + n_splits - 1) / n_splits;
+    int b0 = sp * chunk;
+    int b1 = min(nblk, b0 + chunk);
+    size_t rbytes = w_q4_soa_row_bytes(nblk);
+    int r0 = min(row_base + wid * 2, n_out - 1);
+    int r1 = min(row_base + wid * 2 + 1, n_out - 1);
+    const uint8_t* rp0 = w_down + (size_t)r0 * rbytes;
+    const uint8_t* rp1 = w_down + (size_t)r1 * rbytes;
+    const uint4* wq0 = reinterpret_cast<const uint4*>(rp0);
+    const __half* wd0 = reinterpret_cast<const __half*>(rp0 + (size_t)nblk * 16u);
+    const uint4* wq1 = reinterpret_cast<const uint4*>(rp1);
+    const __half* wd1 = reinterpret_cast<const __half*>(rp1 + (size_t)nblk * 16u);
+    float acc0 = 0.0f, acc1 = 0.0f;
+    for (int bi = b0 + lane; bi < b1; bi += 32) {
+        w_q8_1_blk xb = xq[bi];
+        acc0 += q4p_dot_q4_soa_q8_1(wq0[bi], __half2float(wd0[bi]), xb);
+        acc1 += q4p_dot_q4_soa_q8_1(wq1[bi], __half2float(wd1[bi]), xb);
+    }
+    float s0 = w_warp_sum32(acc0);
+    float s1 = w_warp_sum32(acc1);
+    if (lane == 0) {
+        part[(size_t)sp * (size_t)n_out + (size_t)r0] = s0;
+        if (row_base + wid * 2 + 1 < n_out) part[(size_t)sp * (size_t)n_out + (size_t)r1] = s1;
+    }
+}
+
+__global__ void rocm_hc_down_splitk_reduce_k(
+    const float* __restrict__ part, w_q8_1_blk* __restrict__ q8_out, float* __restrict__ inject_g,
+    int n_out, int low_rank, int hc_mult, int fused_inject, int n_splits)
+{
+    int n_tile = blockIdx.x;
+    int lane = threadIdx.x;
+    int row_base = n_tile * 32;
+    int row = row_base + lane;
+    float sum = 0.0f;
+    if (row < n_out) {
+        for (int sp = 0; sp < n_splits; ++sp) sum += part[(size_t)sp * (size_t)n_out + (size_t)row];
+    }
+    float val = sum / (float)hc_mult;
+    if (row_base < low_rank) {
+        float v = (row < low_rank) ? (val / (1.0f + __expf(-val))) : 0.0f;
+        q4p_store_q8_1_warp(q8_out + n_tile, v, lane);
+    }
+    if (fused_inject && inject_g && row >= low_rank && row < low_rank + hc_mult) {
+        inject_g[row - low_rank] = 2.0f / (1.0f + __expf(-val));
+    }
+}
+
 extern "C" int rad_llm_hc_down_silu_inject_q4(hipStream_t s, const uint8_t* w_down, const void* xq, void* q8_out, float* inject_g, int n_out, int low_rank, int k_dim, int hc_mult, int b, int fused_inject) {
     if (b < 1 || b > 16 || hc_mult < 1 || hc_mult > 4 || (low_rank & 31) != 0 || (k_dim & 31) != 0 || !q8_out) return 1;
     int n_act = fused_inject ? (low_rank + hc_mult) : low_rank;
     if (n_act > n_out) n_act = n_out;
-    rad_llm_hc_down_silu_inject_q4_k<<<dim3((n_act + 31) / 32, b), dim3(512), 0, s>>>(w_down, reinterpret_cast<const w_q8_1_blk*>(xq), reinterpret_cast<w_q8_1_blk*>(q8_out), inject_g, n_out, low_rank, k_dim, hc_mult, b, fused_inject);
+    const w_q8_1_blk* xqp = reinterpret_cast<const w_q8_1_blk*>(xq);
+    w_q8_1_blk* q8p = reinterpret_cast<w_q8_1_blk*>(q8_out);
+    int n_tiles = (n_act + 31) / 32;
+    if (b >= 2 && b <= 8) {
+        dim3 g(n_tiles), bk(512);
+        switch (b) {
+            case 2: rocm_hc_down_fast_q4_k<2><<<g, bk, 0, s>>>(w_down, xqp, q8p, inject_g, n_out, low_rank, k_dim, hc_mult, fused_inject); return 0;
+            case 3: rocm_hc_down_fast_q4_k<3><<<g, bk, 0, s>>>(w_down, xqp, q8p, inject_g, n_out, low_rank, k_dim, hc_mult, fused_inject); return 0;
+            case 4: rocm_hc_down_fast_q4_k<4><<<g, bk, 0, s>>>(w_down, xqp, q8p, inject_g, n_out, low_rank, k_dim, hc_mult, fused_inject); return 0;
+            case 5: rocm_hc_down_fast_q4_k<5><<<g, bk, 0, s>>>(w_down, xqp, q8p, inject_g, n_out, low_rank, k_dim, hc_mult, fused_inject); return 0;
+            case 6: rocm_hc_down_fast_q4_k<6><<<g, bk, 0, s>>>(w_down, xqp, q8p, inject_g, n_out, low_rank, k_dim, hc_mult, fused_inject); return 0;
+            case 7: rocm_hc_down_fast_q4_k<7><<<g, bk, 0, s>>>(w_down, xqp, q8p, inject_g, n_out, low_rank, k_dim, hc_mult, fused_inject); return 0;
+            case 8: rocm_hc_down_fast_q4_k<8><<<g, bk, 0, s>>>(w_down, xqp, q8p, inject_g, n_out, low_rank, k_dim, hc_mult, fused_inject); return 0;
+            default: break;
+        }
+    }
+    rad_llm_hc_down_silu_inject_q4_k<<<dim3(n_tiles, b), dim3(512), 0, s>>>(w_down, xqp, q8p, inject_g, n_out, low_rank, k_dim, hc_mult, b, fused_inject);
     return 0;
 }
 

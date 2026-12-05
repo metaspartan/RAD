@@ -465,12 +465,11 @@ static int dispatch_lowbit_f16(hipStream_t s, const char* deq_k, const uint8_t* 
 }
 
 int rad_llm_gemm_q1_0(hipStream_t s, const uint8_t* w, const float* x, float* y, int n, int k, int b) {
-    if (b >= (rad_mtl_has_nax() ? 4 : 16) && (k & 127) == 0 && (n & 63) == 0 && (size_t)n * (size_t)k <= 160000000ULL) {
-        return dispatch_lowbit_f16(s, "mtl_rad_llm_q1_0_dequant_f16", w, x, y, n, k, b);
-    }
+    if (b >= (rad_mtl_has_nax() ? 4 : 16) && (k & 127) == 0 && (n & 63) == 0 && (size_t)n * (size_t)k <= 160000000ULL) return dispatch_lowbit_f16(s, "mtl_rad_llm_q1_0_dequant_f16", w, x, y, n, k, b);
     const void* bufs[3] = {w, x, y};
     RadLlmLowBitParams p{n, k, b};
-    rad_mtl_dispatch(s, "mtl_rad_llm_gemm_q1_0", cdiv(n, 4), (uint32_t)b, 1, 128, 1, 1, bufs, 3, &p, sizeof(p));
+    if (b >= 2) rad_mtl_dispatch(s, "mtl_rad_llm_gemm_q1_0_multi", cdiv(n, 4), cdiv(b, 8), 1, 128, 1, 1, bufs, 3, &p, sizeof(p));
+    else rad_mtl_dispatch(s, "mtl_rad_llm_gemm_q1_0", cdiv(n, 4), (uint32_t)b, 1, 128, 1, 1, bufs, 3, &p, sizeof(p));
     return 0;
 }
 

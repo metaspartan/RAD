@@ -1523,10 +1523,10 @@ int rad_llm_moe_dn_q4_0(hipStream_t s, const uint8_t* w_down_exps, const void* a
 }
 
 extern "C" void rad_rocm_invalidate_xi8(const void* xq);
-extern "C" int rad_rocm_flux_adaln_m2_try(hipStream_t s, const float* x, const float* mod_vec, void* q8_out, int dim, int seq_len, float eps, int mode);
+extern "C" int rad_rocm_flux_adaln_m2_try(hipStream_t s, const float* x, const float* mod_vec, void* q8_out, int dim, int seq_len, float eps, int mode, int write_q8);
 int rad_flux_adaln_mod_q8(hipStream_t s, const float* x, const float* mod_vec, float* y, void* q8_out, int dim, int seq_len, float eps, int mode, int write_q8) {
     int do_q8 = (write_q8 != 0 && q8_out != nullptr && (dim & 31) == 0 && dim <= 8192) ? 1 : 0;
-    if (write_q8 == 1 && do_q8 && (mode == 0 || mode == 2) && rad_rocm_flux_adaln_m2_try(s, x, mod_vec, q8_out, dim, seq_len, eps, mode)) return 0;
+    if ((write_q8 == 1 || write_q8 == 2) && do_q8 && (mode == 0 || mode == 2) && rad_rocm_flux_adaln_m2_try(s, x, mod_vec, q8_out, dim, seq_len, eps, mode, write_q8)) return 0;
     if (do_q8) rad_rocm_invalidate_xi8(q8_out);
     rad_flux_adaln_mod_q8_k<<<dim3(seq_len), dim3(256), 0, s>>>(
         x, mod_vec, y, reinterpret_cast<q8_1_blk_qm*>(q8_out), dim, seq_len, eps, mode, do_q8);
@@ -1584,7 +1584,7 @@ int rad_llm_moe_dn_grouped_q4_0(hipStream_t s, const uint8_t* w_down_exps, const
     if (b_tok >= 128 && (n_embd & 63) == 0 && (n_ff & 31) == 0) {
         if (rad_rocm_moe_dn_grouped_wmma(s, w_down_exps, act_q8, d_wtop, d_act_exps, d_exp_offsets, d_exp_pairs, d_n_act, out_f32, n_embd, n_ff, topk, n_exp, total_pairs, 1) == 0) return 0;
     }
-    if (b_tok >= 8 && (n_embd & 3) == 0 && (n_ff >> 5) <= 16) {
+    if (b_tok >= 2 && (n_embd & 3) == 0 && (n_ff >> 5) <= 16) {
         if (rad_rocm_moe_dn_grouped_wmma(s, w_down_exps, act_q8, d_wtop, d_act_exps, d_exp_offsets, d_exp_pairs, d_n_act, out_f32, n_embd, n_ff, topk, n_exp, total_pairs, 0) == 0) return 0;
     }
     (void)hipMemsetAsync(out_f32, 0, (size_t)b_tok * (size_t)n_embd * sizeof(float), s);

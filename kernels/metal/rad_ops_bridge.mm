@@ -497,7 +497,7 @@ int rad_gemm_f32(hipStream_t s, const float* w, const float* x, float* y, int n,
         rad_mtl_dispatch(s, "mtl_gemv_f16_b1_1row", (uint32_t)n, 1, 1, 128, 1, 1, hbufs, 3, &p, sizeof(p));
         return 0;
     }
-    if (b == 1 && rad_mtl_has_nax() && (k & 3) == 0 && n <= 16384) {
+    if (b == 1 && (k & 3) == 0 && n <= 16384) {
         void* wh = get_cached_w_f16(w, (size_t)n * (size_t)k);
         const void* hbufs[3] = {wh, x, y};
         rad_mtl_dispatch(s, "mtl_gemv_f16_b1", cdiv(n, 4), 1, 1, 128, 1, 1, hbufs, 3, &p, sizeof(p));

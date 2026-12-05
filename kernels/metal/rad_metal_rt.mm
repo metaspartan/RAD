@@ -747,7 +747,7 @@ static std::unordered_map<uint64_t, MPSMatrixMultiplication*> g_mps_gemm_cache;
 
 int rad_mtl_mps_f16_gemm(hipStream_t stream, const void* w_f16, const void* x_f16, float* y_f32, int n, int k, int b) {
     static int no_mps = (getenv("RAD_NO_MPS_GEMM") != nullptr && strcmp(getenv("RAD_NO_MPS_GEMM"), "1") == 0) ? 1 : 0;
-    if (no_mps || b < 64 || n < 64 || k < 64 || (k & 7) != 0 || (n & 3) != 0) return 0;
+    if (no_mps || b < 64 || n < 64 || k < 64 || (k & 7) != 0 || (n & 3) != 0 || (uint64_t)n * (uint64_t)k * (uint64_t)b < 6000000000ULL) return 0;
     rad_mtl_init();
     RadMtlStream* st = get_stream(stream);
     if (st->capturing) return 0;

@@ -1250,10 +1250,18 @@ int rad_flux_gated_res_add(hipStream_t s, float* x, const float* a, const float*
 }
 extern "C" void rad_rocm_set_flux_mode(int v);
 extern "C" int rad_rocm_flux_swiglu_try(hipStream_t s, const float* x, float* out_f32, void* out_q8, int inner_dim, int seq_len, int write_q8);
+extern "C" int rad_rocm_flux_qk_norm_rope_sage(hipStream_t s, float* q, float* k, const float* norm_q, const float* norm_k, const float* cos_tbl, const float* sin_tbl, int seq_len, int n_head, int dh, float eps);
+extern "C" int rad_rocm_flux_bidir_attn_sage(hipStream_t s, const float* q, const float* k, const _Float16* vh_t, float* out, int seq_len, int seq_pad, int n_head, int dh);
+extern "C" void rad_rocm_flux_sage_invalidate();
 int rad_flux_qk_norm_rope(hipStream_t s, float* q, float* k, const float* norm_q, const float* norm_k, const float* cos_tbl, const float* sin_tbl, int seq_len, int n_head, int dh, float eps) {
     rad_rocm_set_flux_mode(1);
     bool force_inplace = (eps < 0.0f);
     if (force_inplace) eps = -eps;
+    if (!force_inplace && rad_rocm_flux_qk_norm_rope_sage(s, q, k, norm_q, norm_k, cos_tbl, sin_tbl, seq_len, n_head, dh, eps)) {
+        g_rocm_fa_qk_tag = nullptr;
+        return 0;
+    }
+    rad_rocm_flux_sage_invalidate();
     if (!force_inplace && (dh == 128 || dh == 64)) {
         int seq_pad = (seq_len + 31) & ~31;
         size_t one = (size_t)n_head * (size_t)seq_pad * (size_t)dh * sizeof(_Float16);
@@ -1275,16 +1283,21 @@ int rad_flux_bidir_attn(hipStream_t s, const float* q, const float* k, const flo
         _Float16* qh = reinterpret_cast<_Float16*>(base);
         _Float16* kh = reinterpret_cast<_Float16*>(base + one);
         _Float16* vh = reinterpret_cast<_Float16*>(base + one * 2u);
+        rad_flux_v_to_h16_t32_rocm_k<<<dim3(seq_pad >> 5, n_head), dim3(256), 0, s>>>(v, vh, seq_len, seq_pad, n_head, dh);
+        if (rad_rocm_flux_bidir_attn_sage(s, q, k, vh, out, seq_len, seq_pad, n_head, dh)) {
+            g_rocm_fa_qk_tag = nullptr;
+            return 0;
+        }
         bool qk_ready = (g_rocm_fa_qk_tag == q && g_rocm_fa_seq == seq_len && g_rocm_fa_heads == n_head && g_rocm_fa_dh == dh);
         g_rocm_fa_qk_tag = nullptr;
         if (!qk_ready) {
             rad_flux_qkv_to_h16_rocm_k<<<dim3(seq_pad, n_head, 2), dim3(32), 0, s>>>(q, k, v, qh, kh, vh, seq_len, seq_pad, n_head, dh);
         }
-        rad_flux_v_to_h16_t32_rocm_k<<<dim3(seq_pad >> 5, n_head), dim3(256), 0, s>>>(v, vh, seq_len, seq_pad, n_head, dh);
         if (dh == 128) rad_flux_bidir_attn_wmma_h16_t<128><<<dim3(n_head, (seq_len + 127) / 128), dim3(256), 0, s>>>(qh, kh, vh, out, seq_len, seq_pad, seq_len, seq_pad, n_head, 0);
         else rad_flux_bidir_attn_wmma_h16_t<64><<<dim3(n_head, (seq_len + 127) / 128), dim3(256), 0, s>>>(qh, kh, vh, out, seq_len, seq_pad, seq_len, seq_pad, n_head, 0);
         return 0;
     }
+    rad_rocm_flux_sage_invalidate();
     g_rocm_fa_qk_tag = nullptr;
     rad_flux_bidir_attn_scalar_k<<<dim3(n_head, seq_len), dim3(128), 0, s>>>(q, k, v, out, seq_len, n_head, dh);
     return 0;
@@ -1326,6 +1339,8 @@ int rad_vae_dup_up2x_add(hipStream_t s, const float* x, float* y, int c_in, int 
 }
 extern "C" void rad_rocm_invalidate_xi8(const void* xq);
 extern "C" int rad_rocm_vae_conv2d_w8a8(hipStream_t s, const float* x, const float* weight, const float* bias, float* y, int cin, int cout, int hin, int win, int hout, int wout, int kh, int kw, int stride, int pad);
+extern "C" int rad_rocm_vae_gn_apply_amax_try(hipStream_t s, const float* x, const float* w, const float* b, const float2* stats, float* y, int c, int hw, int groups, float eps, int do_silu);
+extern "C" void rad_rocm_vae_invalidate_amax(const void* ptr);
 
 int rad_flux_swiglu_split(hipStream_t s, const float* x, float* out_f32, void* out_q8, int inner_dim, int seq_len, int write_q8) {
     if (rad_rocm_flux_swiglu_try(s, x, out_f32, out_q8, inner_dim, seq_len, write_q8)) return 0;
@@ -1350,9 +1365,12 @@ int rad_vae_groupnorm_silu(hipStream_t s, const float* x, const float* w, const 
         float2* stats = reinterpret_cast<float2*>(grow_rocm_buf(g_rocm_gn_stat, g_rocm_gn_stat_cap, (size_t)groups * sizeof(float2)));
         rad_vae_gn_stats_p1_k<<<dim3(chunks, groups), dim3(256), 0, s>>>(x, partial, c, hw, groups, chunks);
         rad_vae_gn_stats_reduce_k<<<dim3(groups), dim3(32), 0, s>>>(partial, stats, c, hw, groups, chunks);
+        if (rad_rocm_vae_gn_apply_amax_try(s, x, w, b, stats, y, c, hw, groups, eps, do_silu)) return 0;
+        rad_rocm_vae_invalidate_amax(y);
         rad_vae_gn_apply_p2_k<<<dim3(((hw >> 2) + 15) / 16, (c + 15) / 16), dim3(16, 16), 0, s>>>(x, w, b, stats, y, c, hw, groups, eps, do_silu);
         return 0;
     }
+    rad_rocm_vae_invalidate_amax(y);
     rad_vae_groupnorm_silu_k<<<dim3(groups), dim3(256), 0, s>>>(x, w, b, y, c, h, w_sp, groups, eps, do_silu);
     return 0;
 }
@@ -1405,10 +1423,12 @@ __global__ void rocm_vae_conv3x3_small_cout_k(
 int rad_vae_conv2d(hipStream_t s, const float* x, const float* weight, const float* bias, float* y, int cin, int cout, int hin, int win, int hout, int wout, int kh, int kw, int stride, int pad) {
     rad_rocm_set_flux_mode(0);
     if (cout >= 1 && cout <= 8 && kh == 3 && kw == 3 && stride == 1 && pad == 1 && hin == hout && win == wout) {
+        rad_rocm_vae_invalidate_amax(y);
         rocm_vae_conv3x3_small_cout_k<<<dim3((wout + 15) / 16, (hout + 15) / 16), dim3(16, 16), 0, s>>>(x, weight, bias, y, cin, cout, hout, wout);
         return 0;
     }
     if (rad_rocm_vae_conv2d_w8a8(s, x, weight, bias, y, cin, cout, hin, win, hout, wout, kh, kw, stride, pad)) return 0;
+    rad_rocm_vae_invalidate_amax(y);
     if (cout >= 1 && (hout * wout) >= 64) {
         int k_raw = cin * kh * kw;
         int k_pad = (k_raw + 31) & ~31;
@@ -1433,6 +1453,7 @@ int rad_vae_conv2d(hipStream_t s, const float* x, const float* weight, const flo
     return 0;
 }
 int rad_vae_upsample2x(hipStream_t s, const float* x, float* y, int c, int h, int w) {
+    rad_rocm_vae_invalidate_amax(y);
     rad_vae_upsample2x_k<<<dim3((w * 2 + 15) / 16, (h * 2 + 15) / 16, c), dim3(16, 16), 0, s>>>(x, y, c, h, w);
     return 0;
 }

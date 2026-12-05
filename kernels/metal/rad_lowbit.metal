@@ -98,6 +98,49 @@ kernel void mtl_rad_llm_gemm_q1_0(
     if (lane == 0u) Y[ulong(bt) * ulong(p.n) + ulong(row)] = acc;
 }
 
+kernel void mtl_rad_llm_gemm_q1_0_multi(
+    const device uchar* W [[buffer(0)]],
+    const device float* X [[buffer(1)]],
+    device float* Y [[buffer(2)]],
+    constant RadLlmLowBitParams& p [[buffer(3)]],
+    uint2 tgid [[threadgroup_position_in_grid]],
+    uint tid [[thread_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]],
+    uint sg [[simdgroup_index_in_threadgroup]])
+{
+    int row = int(tgid.x) * 4 + int(sg);
+    int bt0 = int(tgid.y) * 8;
+    if (row >= p.n || bt0 >= p.B) return;
+    int cnt = min(8, p.B - bt0);
+    int nblk = p.k >> 7;
+    const device uchar* wrow = W + ulong(row) * ulong(nblk) * 18ul;
+    int sub = int(lane & 7u);
+    int bi0 = int(lane >> 3u);
+    float acc[8] = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
+    ulong k4 = ulong(p.k >> 2);
+    const device float4* xbase = reinterpret_cast<const device float4*>(X) + ulong(bt0) * k4;
+    for (int bi = bi0; bi < nblk; bi += 4) {
+        const device ushort* bp = reinterpret_cast<const device ushort*>(wrow + ulong(bi) * 18ul);
+        float d = float(as_type<half>(bp[0]));
+        uint nw = ~uint(bp[1 + sub]);
+        uint4 m0 = uint4(nw << 31, nw << 30, nw << 29, nw << 28) & 0x80000000u;
+        uint4 m1 = uint4(nw << 27, nw << 26, nw << 25, nw << 24) & 0x80000000u;
+        uint4 m2 = uint4(nw << 23, nw << 22, nw << 21, nw << 20) & 0x80000000u;
+        uint4 m3 = uint4(nw << 19, nw << 18, nw << 17, nw << 16) & 0x80000000u;
+        ulong boff = ulong(bi) * 32ul + ulong(sub) * 4ul;
+        for (int t = 0; t < cnt; ++t) {
+            const device float4* xb = xbase + ulong(t) * k4 + boff;
+            float4 s = (as_type<float4>(as_type<uint4>(xb[0]) ^ m0) + as_type<float4>(as_type<uint4>(xb[1]) ^ m1))
+                     + (as_type<float4>(as_type<uint4>(xb[2]) ^ m2) + as_type<float4>(as_type<uint4>(xb[3]) ^ m3));
+            acc[t] = fma((s.x + s.y) + (s.z + s.w), d, acc[t]);
+        }
+    }
+    for (int t = 0; t < cnt; ++t) {
+        float v = simd_sum(acc[t]);
+        if (lane == 0u) Y[ulong(bt0 + t) * ulong(p.n) + ulong(row)] = v;
+    }
+}
+
 inline float mtl_q2_sub_dot_h(const device ushort* bp, int sub, half4 x0, half4 x1, half4 x2, half4 x3, float xsum) {
     float d = float(as_type<half>(bp[0]));
     uint w0 = uint(bp[1 + sub * 2]);

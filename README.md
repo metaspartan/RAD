@@ -6,19 +6,19 @@
 
 ![Qwen4-35B-A3B Single-Card AMD R9700 Context-Length Scaling (0.6K to 124K Tokens)](assets/rad_qwen4_r9700_scaling.png)
 
-## Highlights (`v0.59.0`)
+## Highlights (`v0.60.0`)
 
 | Hardware | Model / Workload | Single-User | Multi-User / Long-Context / Prefill |
 | --- | --- | --- | --- |
-| **AMD R9700** | **Qwen4-35B-A3B** (DFlash 2 + Adaptive Suffix + TQ3/FP16 WMMA + HIP Graphs) | **`394.3`** Code Edit (**`396.2`** `--suffix` 0-VRAM) / **`304.9` avg (`381.3` pk)** 25K Agentic Build (`156.2` AR) | **`744.6 tok/s`** `B=8` (`292.8` `B=4` TQ3) · **`130.4`** FP16 / **`102.9 tok/s`** TQ3 @ **124K** (`0.73 s` warm Turn-2 TTFT, `55.6x`) |
+| **AMD R9700** | **Qwen4-35B-A3B** (DFlash 2 + Suffix + 4-Warp WMMA128 TQ3 + Zero-Atomic MoE + Multi-Token `hc_down`) | **`394.3`** Code Edit (**`396.2`** `--suffix` 0-VRAM) / **`347.8`** Math / **`156.8`** AR (`+6.6%`) | **`485.4 tok/s`** `B=4` TQ3 (`+65.8%`, `8.2 ms` ITL) · **`684.1`** `B=8` TQ3 / **`744.6`** FP16 · **`6,644`** `pp2048` (`+9.0%`) |
 | **Apple M5 Max** | **Qwen4-35B-A3B** (Metal 4.1 NAX + DFlash 2 + HC-MTP) | **`283.4`** Code / **`290.5`** Math / **`349.3 tok/s`** Rewrite (`133.9` AR) | **`604.6 tok/s`** `B=8` (`365.4` `B=4`, **`4,479`** `pp2048`, `31.5 ms` TTFT) |
-| **Apple M4 Pro** | **Qwen4-35B-A3B** (`JANGHT2.3` + DFlash 2 + Chunk32 GDN) | **`78.7`** live / **`63.4`** Code / **`155.9 tok/s`** Rewrite (`64.5` AR) | **`142.7 tok/s`** `B=8` (`101.8` `B=4`, **`707.8`** `pp2048`) |
-| **NVIDIA DGX Spark** | **Qwen4-35B-A3B** (CUDA `sm_121` WMMA + DFlash 2 + CUDA Graphs) | **`201.2`** Code (`4.86x` vs TensorFold) / **`217.1 tok/s`** Rewrite | **`338.5 tok/s`** `B=8` (`223.6` `B=4`, **`1,773`** `pp2048`) |
+| **Apple M4 Pro** | **Qwen4-35B-A3B** / **LFM3-1.7B** (Metal 4 + 6G-FLOPs MPS Gate + Non-NAX FP16 GEMV) | **`162.8`** AR / **`571.8 tok/s`** Suffix Rewrite (`LFM3`) · **`155.9`** Rewrite (`Qwen4`) | **`1,748`** `pp512` (`+57%`) / **`2,787`** `pp2048` / **`712.1`** `B=8` (`LFM3`) |
+| **NVIDIA DGX Spark** | **Qwen4-35B-A3B** (CUDA `sm_121` WMMA + Multi-Token `hc_down` + DFlash 2 + CUDA Graphs) | **`201.2`** Code (`4.86x` vs TensorFold) / **`217.1 tok/s`** Rewrite | **`338.5 tok/s`** `B=8` (`223.6` `B=4`, **`1,773`** `pp2048`) |
 | **AMD R9700 / M5 Max** | **Inkling-2-Mini** (DFlash 2 / Continuous Batching / Hybrid) | **`283.6 - 302.3 tok/s`** | **`1,508 - 1,646 tok/s`** `B=16` (**`4,274 tok/s`** Hybrid) |
-| **AMD R9700 / M5 Max** | **FLUX.3 Klein 5.6B** (16-step Diffusers-exact Flow Map + HIP/Metal Graphs + Fast VAE) | **`6.25 s`** (`1024px`, 16-step, `2.63x` vs `mflux`) / **`1.88 s`** (`4-step`) R9700 | **`0.53 s`** (`512px`) / **`2.06 s`** (`1024px`) M5 Max |
-| **AMD R9700 / M5 Max** | **Z-Image-Turbo** & **Qwen-Image-2.1-Turbo** (8-step + DiT Graphs) | **`0.93 s`** / **`4.30 s`** Z-Image (`3.91 s` DiT, `390 ms` VAE) | **`1.09 s`** / **`5.09 s`** Qwen-2.1 (`455 ms` VAE, `11.4x` vs Diffusers) |
+| **AMD R9700 / M5 Max** | **FLUX.3 Klein 5.6B** (16-step Diffusers-exact + INT8 WMMA SageAttention + Segmented `write_q8` + Fused VAE) | **`6.03 s`** (`1024px`, 16-step, `5.58 s` DiT, `410 ms` VAE, `2.73x` vs `mflux`) / **`1.88 s`** (`4-step`) R9700 | **`0.53 s`** (`512px`) / **`2.06 s`** (`1024px`) M5 Max |
+| **AMD R9700 / M5 Max** | **Z-Image-Turbo** & **Qwen-Image-2.1-Turbo** (8-step + DiT Graphs + Fused VAE) | **`0.93 s`** / **`4.30 s`** Z-Image (`3.91 s` DiT, `391 ms` VAE) | **`1.09 s`** / **`5.09 s`** Qwen-2.1 (`11.4x` vs Diffusers) |
 | **R9700 / Spark / M5** | **MiniMax H3 Turbo** (3D VAE + FlashAttn v2) | **`0.097 s`** Spark / **`0.135 s`** R9700 | **`0.149 s`** M5 Max |
-| **Metal / ROCm / CUDA** | **Native Audio (TTS & Music)** (`Libra-TTS`, `VoxCPM2`, `Qwen3-TTS`, `Drama-3`, `YuE2`, `Music3`, `SA3`, `Magenta RT 2`) | **`0.55 s`** load (`Libra-TTS` 24 kHz GPU 16-RVQ + SnakeBeta decoder) | OpenAI `/v1/audio/speech`, `/v1/audio/generations`, `/v1/audio/music`, `/v1/audio/voices` & `/fal-ai/*` |
+| **Metal / ROCm / CUDA** | **Native Audio (TTS & Music)** (100% GPU-Resident Talker+CodePredictor + Multi-Threaded Codec) | **`RTF 0.321 - 0.322`** (**`3.1x` faster than real-time**, **`6.9x` speedup** on M4 Pro & R9700 `Libra-TTS`, `1.48 s` for `4.6 s` 24 kHz audio) | OpenAI `/v1/audio/speech`, `/v1/audio/generations`, `/v1/audio/music`, `/v1/audio/voices` & `/fal-ai/*` |
 
 Full cross-engine comparisons and scaling curves: [docs/benchmarks.md](docs/benchmarks.md).
 

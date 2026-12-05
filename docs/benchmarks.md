@@ -22,6 +22,20 @@ Measured on a single AMD Radeon AI PRO R9700 (`32 GB`), `RAD v0.57.0`, `max_toke
 | `71K` (`70,851`) | `2,926 tok/s` | `24.22 s` | `71.5 tok/s` | `131.2 tok/s` | **`136.6 tok/s`** | `105.2 tok/s` |
 | **`124K` (`124,090`)** | `2,086 tok/s` | `59.49 s` | **`54.6 tok/s`** (`5.5x` vs prev) | **`111.0 tok/s`** (`2.29x` vs prev) | **`130.4 tok/s`** (`2.27x` vs prev) | `84.4 tok/s` -> **`102.9 tok/s`** (`v0.58.0`) |
 
+### `v0.60.0`: 4-Warp WMMA128 TQ3, Zero-Atomic MoE, Multi-Token `hc_down`, INT8 WMMA SageAttention, Fused VAE & `6.9x` GPU-Resident Audio
+
+Measured end-to-end across **AMD Radeon AI PRO R9700** (`gfx1201`, ROCm), **Apple M4 Pro** (`Apple9`, Metal 4.0), and **NVIDIA DGX Spark** (`sm_121`, CUDA) with real production weights:
+
+| Hardware & Workload | Baseline (`v0.59.0`) | `v0.60.0` Result | Gain / Details |
+| --- | ---: | ---: | --- |
+| **R9700 `Qwen4-35B-A3B` Multi-User `B=4` (`TQ3 KV`)** | `292.8 agg tok/s` (`79.8/u`) | **`485.4 agg tok/s`** (`121.3/u`, `8.2 ms` ITL) | **`+65.8%`** (4-warp WMMA128 single-launch multi-user TQ3 + `hc_down_fast_q4_k<B>` + zero-atomic MoE `dn`) |
+| **R9700 `Qwen4-35B-A3B` Multi-User `B=8` (`TQ3 KV`)** | `~450 agg tok/s` | **`684.1 agg tok/s`** (`85.5/u`, `11.7 ms` ITL) | **`+52%`** (single-launch 4-warp WMMA128 TQ3 + zero-atomic MoE `dn`) |
+| **R9700 `Qwen4-35B-A3B` `tg128` AR / `pp2048` (`TQ3 KV`)** | `147.1` / `6,097 tok/s` | **`156.8`** / **`6,644.2 tok/s`** | **`+6.6%` AR / `+9.0%` Prefill** (`64/64` exact parity; DFlash 2 Math **`347.8`**, Rewrite **`331.3`**, Code 2K **`305.6 tok/s`**) |
+| **R9700 `FLUX.3 Klein` (`1024x1024`, 16-step Diffusers-exact)** | `6.25 s` (`5,810 ms` DiT, `435 ms` VAE) | **`6.03 s`** (`5,582 ms` DiT, `410 ms` VAE) | **`-220 ms`** (INT8 WMMA `383 TOPS` QK^T SageAttention + segmented `write_q8 == 2` + fused GN/amax + 4-strip VAE, `PSNR = 33.44 dB`) |
+| **Apple M4 Pro `Libra-TTS` (Native 24 kHz GPU 16-RVQ)** | `9,962 ms` (`RTF 2.224`) | **`1,481 - 1,495 ms`** (**`RTF 0.322`**) | **`6.9x` faster (`3.1x` faster than real-time)**, 100% GPU-resident Talker + CodePredictor + non-NAX FP16 GEMV + multi-threaded codec (`rms=0.15, clip=0.00%`) |
+| **AMD R9700 `Libra-TTS` (Native 24 kHz GPU 16-RVQ)** | — | **`1,531 ms`** (`4.72 s` audio, **`RTF 0.321 - 0.324`**) | **`3.1x` faster than real-time** on ROCm (`0.84 s` load, `rms=0.16, clip=0.00%`) |
+| **Apple M4 Pro `LFM3-1.7B` `pp512` / `pp2048` / `tg128`** | `1,114.0` / `2,600` / `156 tok/s` | **`1,748.4`** / **`2,786.8`** / **`162.8 tok/s`** | **`+57.0%` `pp512`** (`6e9`-FLOPs MPS gate keeps medium GEMMs in-encoder), **`571.8 tok/s`** Suffix Rewrite (`3.54x`, `64/64`), **`712.1`** `B=8` |
+
 ### `v0.58.0`: Adaptive Suffix Speculator, Cross-Request Corpus, TQ3 Split-KV WMMA & Multi-Turn Agentic Build
 
 Measured across AMD Radeon AI PRO R9700 (`Qwen4-35B-A3B UD-Q4_K_M`, `--kv-cache tq3`) and Apple M4 Pro (`Inkling-2-Mini UD-Q4_K_XL`, Metal), pairing vLLM `#60339`-style variable-length suffix matching (`max_depth=64`), a worker-wide `262K`-token cross-request suffix corpus with exact-fraction voting, online Laplace-smoothed adaptive survival trimming, coalesced warp-load TQ3 Split-KV WMMA, and multi-turn turn-checkpoint prefix caching (saving snapshots right before `<|im_start|>assistant` so multi-turn conversations reuse 94%-99% of prior context even with DFlash 2 and non-greedy sampling):

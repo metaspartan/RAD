@@ -5,6 +5,28 @@ use rad_core::ops;
 use rad_core::weights::{dev_alloc, dev_copy_from, dev_copy_to_host, WeightSource};
 use rad_hip::{DevBuf, HipStream};
 use std::path::Path;
+use std::sync::{Mutex, OnceLock};
+
+struct CodecGpuScratch {
+    d_x: Option<DevBuf>,
+    d_y: Option<DevBuf>,
+}
+
+unsafe impl Send for CodecGpuScratch {}
+
+fn codec_scratch() -> &'static Mutex<CodecGpuScratch> {
+    static SC: OnceLock<Mutex<CodecGpuScratch>> = OnceLock::new();
+    SC.get_or_init(|| Mutex::new(CodecGpuScratch { d_x: None, d_y: None }))
+}
+
+fn ensure_buf(slot: &mut Option<DevBuf>, bytes: usize) -> Result<&mut DevBuf> {
+    let need = bytes.max(4);
+    let realloc = slot.as_ref().map(|b| b.len < need).unwrap_or(true);
+    if realloc {
+        *slot = Some(dev_alloc(need)?);
+    }
+    Ok(slot.as_mut().unwrap())
+}
 
 fn upload_f32(s: HipStream, v: &[f32]) -> Result<DevBuf> {
     let mut b = dev_alloc((v.len() * 4).max(4))?;
@@ -38,34 +60,84 @@ fn gpu_matmul(
     if b == 0 {
         return Ok(Vec::new());
     }
-    let d_x = upload_f32(s, x_bk)?;
-    let d_y = dev_alloc((b * n * 4).max(4))?;
+    let mut sc = codec_scratch().lock().map_err(|_| anyhow!("codec scratch poisoned"))?;
+    let x_bytes = x_bk.len() * 4;
+    let y_bytes = b * n * 4;
+    let x_ptr = {
+        let dx = ensure_buf(&mut sc.d_x, x_bytes)?;
+        let raw_x = unsafe { std::slice::from_raw_parts(x_bk.as_ptr() as *const u8, x_bytes) };
+        dev_copy_from(dx, raw_x, Some(s))?;
+        dx.ptr as *const f32
+    };
+    let y_ptr = ensure_buf(&mut sc.d_y, y_bytes)?.ptr as *mut f32;
     unsafe {
-        ops::rad_gemm_f32(s, d_w_nk.ptr as *const f32, d_x.ptr as *const f32, d_y.ptr as *mut f32, n as i32, k as i32, b as i32);
+        ops::rad_gemm_f32(s, d_w_nk.ptr as *const f32, x_ptr, y_ptr, n as i32, k as i32, b as i32);
         rad_hip::hipStreamSynchronize(s);
     }
     let mut y = vec![0.0f32; b * n];
-    let raw = unsafe { std::slice::from_raw_parts_mut(y.as_mut_ptr() as *mut u8, y.len() * 4) };
-    dev_copy_to_host(&d_y, raw)?;
+    let raw = unsafe { std::slice::from_raw_parts_mut(y.as_mut_ptr() as *mut u8, y_bytes) };
+    dev_copy_to_host(sc.d_y.as_ref().unwrap(), raw)?;
+    drop(sc);
     if let Some(bi) = bias {
-        for r in 0..b {
-            let row = &mut y[r * n..(r + 1) * n];
-            for c in 0..n {
-                row[c] += bi[c];
+        let nt = codec_threads();
+        if nt <= 1 || b * n < 65536 {
+            for r in 0..b {
+                let row = &mut y[r * n..(r + 1) * n];
+                for c in 0..n {
+                    row[c] += bi[c];
+                }
             }
+        } else {
+            let rows_per = (b + nt - 1) / nt;
+            std::thread::scope(|scp| {
+                for chunk in y.chunks_mut(rows_per * n) {
+                    scp.spawn(move || {
+                        let nr = chunk.len() / n;
+                        for r in 0..nr {
+                            let row = &mut chunk[r * n..(r + 1) * n];
+                            for c in 0..n {
+                                row[c] += bi[c];
+                            }
+                        }
+                    });
+                }
+            });
         }
     }
     Ok(y)
 }
 
+fn codec_threads() -> usize {
+    std::thread::available_parallelism().map(|n| n.get().clamp(1, 16)).unwrap_or(4)
+}
+
 pub fn apply_snake_beta(x: &mut [f32], t: usize, c: usize, a: &[f32], ib: &[f32]) {
-    for ti in 0..t {
-        let row = &mut x[ti * c..(ti + 1) * c];
-        for ci in 0..c {
-            let s = (a[ci] * row[ci]).sin();
-            row[ci] += ib[ci] * s * s;
+    let nt = codec_threads();
+    if nt <= 1 || t * c < 16384 {
+        for ti in 0..t {
+            let row = &mut x[ti * c..(ti + 1) * c];
+            for ci in 0..c {
+                let s = (a[ci] * row[ci]).sin();
+                row[ci] += ib[ci] * s * s;
+            }
         }
+        return;
     }
+    let rows_per = (t + nt - 1) / nt;
+    std::thread::scope(|sc| {
+        for chunk in x.chunks_mut(rows_per * c) {
+            sc.spawn(move || {
+                let n_rows = chunk.len() / c;
+                for ti in 0..n_rows {
+                    let row = &mut chunk[ti * c..(ti + 1) * c];
+                    for ci in 0..c {
+                        let s = (a[ci] * row[ci]).sin();
+                        row[ci] += ib[ci] * s * s;
+                    }
+                }
+            });
+        }
+    });
 }
 
 pub fn apply_snake_1d(x: &mut [f32], t: usize, c: usize, alpha: &[f32]) {
@@ -175,15 +247,40 @@ fn causal_conv1d_gpu(
 ) -> Result<Vec<f32>> {
     let kcin = k * c_in;
     let mut col = vec![0.0f32; t * kcin];
-    for ti in 0..t {
-        let dst_t = ti * kcin;
-        for ki in 0..k {
-            let back = (k - 1 - ki) * dilation;
-            if ti >= back {
-                let src_t = (ti - back) * c_in;
-                col[dst_t + ki * c_in..dst_t + (ki + 1) * c_in].copy_from_slice(&x[src_t..src_t + c_in]);
+    let nt = codec_threads();
+    if nt <= 1 || t * kcin < 65536 {
+        for ti in 0..t {
+            let dst_t = ti * kcin;
+            for ki in 0..k {
+                let back = (k - 1 - ki) * dilation;
+                if ti >= back {
+                    let src_t = (ti - back) * c_in;
+                    col[dst_t + ki * c_in..dst_t + (ki + 1) * c_in].copy_from_slice(&x[src_t..src_t + c_in]);
+                }
             }
         }
+    } else {
+        let rows_per = (t + nt - 1) / nt;
+        std::thread::scope(|sc| {
+            for (ci_blk, chunk) in col.chunks_mut(rows_per * kcin).enumerate() {
+                let t0 = ci_blk * rows_per;
+                sc.spawn(move || {
+                    let n_rows = chunk.len() / kcin;
+                    for r in 0..n_rows {
+                        let ti = t0 + r;
+                        let dst_t = r * kcin;
+                        for ki in 0..k {
+                            let back = (k - 1 - ki) * dilation;
+                            if ti >= back {
+                                let src_t = (ti - back) * c_in;
+                                chunk[dst_t + ki * c_in..dst_t + (ki + 1) * c_in]
+                                    .copy_from_slice(&x[src_t..src_t + c_in]);
+                            }
+                        }
+                    }
+                });
+            }
+        });
     }
     gpu_matmul(s, d_w_out_kcin, &col, c_out, kcin, t, Some(bias))
 }
@@ -575,19 +672,32 @@ impl LibraCodecDecoder {
 
         apply_snake_beta(&mut x, cur_t, cur_c, &self.snake_out_a, &self.snake_out_ib);
         let mut wav = vec![0.0f32; cur_t];
-        for ti in 0..cur_t {
-            let mut acc = self.conv_out_b;
-            for ki in 0..7 {
-                let back = 6 - ki;
-                if ti >= back {
-                    let src = &x[(ti - back) * 96..(ti - back + 1) * 96];
-                    for ci in 0..96 {
-                        acc += src[ci] * self.conv_out_w[ci * 7 + ki];
+        let x_ref = &x;
+        let w_ref = &self.conv_out_w;
+        let b_val = self.conv_out_b;
+        let nt = codec_threads();
+        let rows_per = (cur_t + nt - 1) / nt;
+        std::thread::scope(|sc| {
+            for (ci_blk, chunk) in wav.chunks_mut(rows_per).enumerate() {
+                let t0 = ci_blk * rows_per;
+                sc.spawn(move || {
+                    for (r, out_v) in chunk.iter_mut().enumerate() {
+                        let ti = t0 + r;
+                        let mut acc = b_val;
+                        for ki in 0..7 {
+                            let back = 6 - ki;
+                            if ti >= back {
+                                let src = &x_ref[(ti - back) * 96..(ti - back + 1) * 96];
+                                for ci in 0..96 {
+                                    acc += src[ci] * w_ref[ci * 7 + ki];
+                                }
+                            }
+                        }
+                        *out_v = acc.tanh();
                     }
-                }
+                });
             }
-            wav[ti] = acc.tanh();
-        }
+        });
         Ok(wav)
     }
 }

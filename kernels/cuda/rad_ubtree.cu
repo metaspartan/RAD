@@ -1613,14 +1613,80 @@ __global__ void cuda_hc_up_collapse_q4_k(
     }
 }
 
+template <int B>
+__global__ void cuda_hc_down_fast_q4_k(
+    const uint8_t* __restrict__ w_down, const ubt_q8_1_blk* __restrict__ xq,
+    ubt_q8_1_blk* __restrict__ q8_out, float* __restrict__ inject_g,
+    int n_out, int low_rank, int k_dim, int hc_mult, int fused_inject)
+{
+    int n_tile = blockIdx.x;
+    int row_base = n_tile * 32;
+    if (row_base >= n_out) return;
+    int tid = threadIdx.x, wid = tid >> 5, lane = tid & 31;
+    int nblk = k_dim >> 5;
+    size_t rbytes = ubt_q4_soa_row_bytes(nblk);
+    int r0 = min(row_base + wid * 2, n_out - 1);
+    int r1 = min(row_base + wid * 2 + 1, n_out - 1);
+    const uint8_t* rp0 = w_down + (size_t)r0 * rbytes;
+    const uint8_t* rp1 = w_down + (size_t)r1 * rbytes;
+    const uint4* wq0 = reinterpret_cast<const uint4*>(rp0);
+    const __half* wd0 = reinterpret_cast<const __half*>(rp0 + (size_t)nblk * 16u);
+    const uint4* wq1 = reinterpret_cast<const uint4*>(rp1);
+    const __half* wd1 = reinterpret_cast<const __half*>(rp1 + (size_t)nblk * 16u);
+    float acc0[B], acc1[B];
+#pragma unroll
+    for (int t = 0; t < B; ++t) { acc0[t] = 0.0f; acc1[t] = 0.0f; }
+    for (int bi = lane; bi < nblk; bi += 32) {
+        uint4 q0 = wq0[bi], q1 = wq1[bi];
+        float d0 = __half2float(wd0[bi]), d1 = __half2float(wd1[bi]);
+#pragma unroll
+        for (int t = 0; t < B; ++t) {
+            ubt_q8_1_blk xb = xq[(size_t)t * nblk + bi];
+            acc0[t] += ubt_dot_q4_soa_q8_1(q0, d0, xb);
+            acc1[t] += ubt_dot_q4_soa_q8_1(q1, d1, xb);
+        }
+    }
+    __shared__ float sm[B][32];
+#pragma unroll
+    for (int t = 0; t < B; ++t) {
+        float s0 = ubt_warp_sum(acc0[t]);
+        float s1 = ubt_warp_sum(acc1[t]);
+        if (lane == 0) { sm[t][wid * 2] = s0; sm[t][wid * 2 + 1] = s1; }
+    }
+    __syncthreads();
+    if (wid < B) {
+        int t = wid;
+        int row = row_base + lane;
+        float val = sm[t][lane] / (float)hc_mult;
+        if (row_base < low_rank) {
+            float v = (row < low_rank) ? (val / (1.0f + __expf(-val))) : 0.0f;
+            ubt_store_q8_1_warp(q8_out + (size_t)t * (size_t)(low_rank >> 5) + n_tile, v, lane);
+        }
+        if (fused_inject && inject_g && row >= low_rank && row < low_rank + hc_mult) {
+            inject_g[(size_t)t * hc_mult + (row - low_rank)] = 2.0f / (1.0f + __expf(-val));
+        }
+    }
+}
+
 extern "C" {
 
 int rad_llm_hc_down_silu_inject_q4(void* s_v, const uint8_t* w_down, const void* xq, void* q8_out, float* inject_g, int n_out, int low_rank, int k_dim, int hc_mult, int b, int fused_inject) {
     if (b < 1 || b > 16 || hc_mult < 1 || hc_mult > 4 || (low_rank & 31) != 0 || (k_dim & 31) != 0 || !q8_out) return 1;
     int n_act = fused_inject ? (low_rank + hc_mult) : low_rank;
     if (n_act > n_out) n_act = n_out;
-    cuda_hc_down_silu_inject_q4_k<<<dim3((n_act + 31) / 32, b), dim3(512), 0, (cudaStream_t)s_v>>>(
-        w_down, reinterpret_cast<const ubt_q8_1_blk*>(xq), reinterpret_cast<ubt_q8_1_blk*>(q8_out), inject_g, n_out, low_rank, k_dim, hc_mult, b, fused_inject);
+    dim3 g1((n_act + 31) / 32);
+    auto* xqb = reinterpret_cast<const ubt_q8_1_blk*>(xq);
+    auto* q8b = reinterpret_cast<ubt_q8_1_blk*>(q8_out);
+    cudaStream_t cs = (cudaStream_t)s_v;
+    if (b == 2) { cuda_hc_down_fast_q4_k<2><<<g1, dim3(512), 0, cs>>>(w_down, xqb, q8b, inject_g, n_out, low_rank, k_dim, hc_mult, fused_inject); return 0; }
+    if (b == 3) { cuda_hc_down_fast_q4_k<3><<<g1, dim3(512), 0, cs>>>(w_down, xqb, q8b, inject_g, n_out, low_rank, k_dim, hc_mult, fused_inject); return 0; }
+    if (b == 4) { cuda_hc_down_fast_q4_k<4><<<g1, dim3(512), 0, cs>>>(w_down, xqb, q8b, inject_g, n_out, low_rank, k_dim, hc_mult, fused_inject); return 0; }
+    if (b == 5) { cuda_hc_down_fast_q4_k<5><<<g1, dim3(512), 0, cs>>>(w_down, xqb, q8b, inject_g, n_out, low_rank, k_dim, hc_mult, fused_inject); return 0; }
+    if (b == 6) { cuda_hc_down_fast_q4_k<6><<<g1, dim3(512), 0, cs>>>(w_down, xqb, q8b, inject_g, n_out, low_rank, k_dim, hc_mult, fused_inject); return 0; }
+    if (b == 7) { cuda_hc_down_fast_q4_k<7><<<g1, dim3(512), 0, cs>>>(w_down, xqb, q8b, inject_g, n_out, low_rank, k_dim, hc_mult, fused_inject); return 0; }
+    if (b == 8) { cuda_hc_down_fast_q4_k<8><<<g1, dim3(512), 0, cs>>>(w_down, xqb, q8b, inject_g, n_out, low_rank, k_dim, hc_mult, fused_inject); return 0; }
+    cuda_hc_down_silu_inject_q4_k<<<dim3((n_act + 31) / 32, b), dim3(512), 0, cs>>>(
+        w_down, xqb, q8b, inject_g, n_out, low_rank, k_dim, hc_mult, b, fused_inject);
     return 0;
 }
 

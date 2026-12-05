@@ -1,6 +1,7 @@
 use crate::codec::{AudioCodec, LibraCodecDecoder};
 use crate::config::{AudioArch, AudioConfig};
 use anyhow::{anyhow, Result};
+use rad_core::arch::ops_ext;
 use rad_core::ops;
 use rad_core::weights::{dev_alloc, dev_copy_from, dev_copy_to_host, WeightSource};
 use rad_hip::{DevBuf, HipStream};
@@ -51,28 +52,39 @@ fn upload_f32(s: HipStream, v: &[f32]) -> Result<DevBuf> {
     Ok(b)
 }
 
-fn matvec_gpu(s: HipStream, d_w: &DevBuf, x: &[f32], n: usize, k: usize, b: usize, bias: Option<&[f32]>) -> Result<Vec<f32>> {
-    if b == 0 {
-        return Ok(Vec::new());
+fn upload_i32(s: HipStream, v: &[i32]) -> Result<DevBuf> {
+    let mut b = dev_alloc((v.len() * 4).max(4))?;
+    if !v.is_empty() {
+        let raw = unsafe { std::slice::from_raw_parts(v.as_ptr() as *const u8, v.len() * 4) };
+        dev_copy_from(&mut b, raw, Some(s))?;
     }
-    let d_x = upload_f32(s, x)?;
-    let d_y = dev_alloc((b * n * 4).max(4))?;
+    Ok(b)
+}
+
+fn copy_f32_h2d(s: HipStream, dst: &mut DevBuf, src: &[f32]) -> Result<()> {
+    if !src.is_empty() {
+        let raw = unsafe { std::slice::from_raw_parts(src.as_ptr() as *const u8, src.len() * 4) };
+        dev_copy_from(dst, raw, Some(s))?;
+    }
+    Ok(())
+}
+
+fn read_f32_d2h(s: HipStream, src: &DevBuf, out: &mut [f32]) -> Result<()> {
     unsafe {
-        ops::rad_gemm_f32(s, d_w.ptr as *const f32, d_x.ptr as *const f32, d_y.ptr as *mut f32, n as i32, k as i32, b as i32);
         rad_hip::hipStreamSynchronize(s);
     }
-    let mut y = vec![0.0f32; b * n];
-    let raw = unsafe { std::slice::from_raw_parts_mut(y.as_mut_ptr() as *mut u8, y.len() * 4) };
-    dev_copy_to_host(&d_y, raw)?;
-    if let Some(bi) = bias {
-        for r in 0..b {
-            let row = &mut y[r * n..(r + 1) * n];
-            for c in 0..n {
-                row[c] += bi[c];
-            }
+    let raw = unsafe { std::slice::from_raw_parts_mut(out.as_mut_ptr() as *mut u8, out.len() * 4) };
+    dev_copy_to_host(src, raw)
+}
+
+fn linear_gpu(s: HipStream, d_w: &DevBuf, x: *const f32, y: *mut f32, n: usize, k: usize, b: usize) {
+    unsafe {
+        if b == 1 {
+            ops::rad_gemv_f32(s, d_w.ptr as *const f32, x, y, n as i32, k as i32);
+        } else {
+            ops::rad_gemm_f32(s, d_w.ptr as *const f32, x, y, n as i32, k as i32, b as i32);
         }
     }
-    Ok(y)
 }
 
 struct LowRankLinear {
@@ -96,17 +108,17 @@ impl LowRankLinear {
         })
     }
 
-    fn forward(&self, s: HipStream, x: &[f32], b: usize) -> Result<Vec<f32>> {
-        let mid = matvec_gpu(s, &self.d_v, x, self.rank, self.in_dim, b, None)?;
-        matvec_gpu(s, &self.d_u, &mid, self.out_dim, self.rank, b, None)
+    fn forward_gpu(&self, s: HipStream, x: *const f32, mid: *mut f32, y: *mut f32, b: usize) {
+        linear_gpu(s, &self.d_v, x, mid, self.rank, self.in_dim, b);
+        linear_gpu(s, &self.d_u, mid as *const f32, y, self.out_dim, self.rank, b);
     }
 }
 
 struct LowRankBlock {
-    ln1: Vec<f32>,
-    ln2: Vec<f32>,
-    qn: Vec<f32>,
-    kn: Vec<f32>,
+    d_ln1: DevBuf,
+    d_ln2: DevBuf,
+    d_qn: DevBuf,
+    d_kn: DevBuf,
     q: LowRankLinear,
     k: LowRankLinear,
     v: LowRankLinear,
@@ -114,45 +126,6 @@ struct LowRankBlock {
     gate: LowRankLinear,
     up: LowRankLinear,
     down: LowRankLinear,
-}
-
-fn rms_norm_vec(x: &[f32], w: &[f32], eps: f32) -> Vec<f32> {
-    let d = w.len();
-    let mut sq = 0.0f64;
-    for &v in x {
-        sq += (v as f64) * (v as f64);
-    }
-    let inv = (1.0 / ((sq / d as f64) + eps as f64).sqrt()) as f32;
-    let mut out = vec![0.0f32; d];
-    for i in 0..d {
-        out[i] = x[i] * inv * w[i];
-    }
-    out
-}
-
-fn qk_norm_rope_pos(v: &mut [f32], n_head: usize, dh: usize, norm_w: &[f32], eps: f32, pos: usize, theta: f32) {
-    let half = dh / 2;
-    for h in 0..n_head {
-        let sl = &mut v[h * dh..(h + 1) * dh];
-        let mut sq = 0.0f64;
-        for &x in sl.iter() {
-            sq += (x as f64) * (x as f64);
-        }
-        let inv = (1.0 / ((sq / dh as f64) + eps as f64).sqrt()) as f32;
-        for i in 0..dh {
-            sl[i] = sl[i] * inv * norm_w[i];
-        }
-        for i in 0..half {
-            let freq = 1.0 / (theta as f64).powf((2 * i) as f64 / dh as f64);
-            let ang = (pos as f64) * freq;
-            let c = ang.cos() as f32;
-            let s = ang.sin() as f32;
-            let a = sl[i];
-            let b = sl[half + i];
-            sl[i] = a * c - b * s;
-            sl[half + i] = b * c + a * s;
-        }
-    }
 }
 
 fn silu(x: f32) -> f32 {
@@ -226,6 +199,76 @@ fn sample_logits(
     probs.last().map(|(i, _)| *i as i32).unwrap_or(0)
 }
 
+struct GpuRunScratch {
+    d_x: DevBuf,
+    d_xn: DevBuf,
+    d_mid: DevBuf,
+    d_q: DevBuf,
+    d_k: DevBuf,
+    d_v: DevBuf,
+    d_attn: DevBuf,
+    d_g: DevBuf,
+    d_u: DevBuf,
+    d_act: DevBuf,
+    d_out: DevBuf,
+    d_last_h: DevBuf,
+    d_p_x: DevBuf,
+    d_logits: DevBuf,
+    d_pos: DevBuf,
+    t_kc: Vec<DevBuf>,
+    t_vc: Vec<DevBuf>,
+    p_kc: Vec<DevBuf>,
+    p_vc: Vec<DevBuf>,
+    t_max_ctx: usize,
+    p_max_ctx: usize,
+}
+
+impl GpuRunScratch {
+    fn alloc(s: HipStream, n_tl: usize, n_pl: usize, max_b: usize, t_max_ctx: usize) -> Result<Self> {
+        let p_max_ctx = 32usize;
+        let mb = max_b.max(1);
+        let pos_host: Vec<i32> = (0..t_max_ctx.max(p_max_ctx) as i32).collect();
+        let d_pos = upload_i32(s, &pos_host)?;
+        let mut t_kc = Vec::with_capacity(n_tl);
+        let mut t_vc = Vec::with_capacity(n_tl);
+        let t_kv_bytes = t_max_ctx * 1024 * 2;
+        for _ in 0..n_tl {
+            t_kc.push(dev_alloc(t_kv_bytes)?);
+            t_vc.push(dev_alloc(t_kv_bytes)?);
+        }
+        let mut p_kc = Vec::with_capacity(n_pl);
+        let mut p_vc = Vec::with_capacity(n_pl);
+        let p_kv_bytes = p_max_ctx * 1024 * 2;
+        for _ in 0..n_pl {
+            p_kc.push(dev_alloc(p_kv_bytes)?);
+            p_vc.push(dev_alloc(p_kv_bytes)?);
+        }
+        Ok(Self {
+            d_x: dev_alloc(mb * 2048 * 4)?,
+            d_xn: dev_alloc(mb * 2048 * 4)?,
+            d_mid: dev_alloc(mb * 512 * 4)?,
+            d_q: dev_alloc(mb * 2048 * 4)?,
+            d_k: dev_alloc(mb * 1024 * 4)?,
+            d_v: dev_alloc(mb * 1024 * 4)?,
+            d_attn: dev_alloc(mb * 2048 * 4)?,
+            d_g: dev_alloc(mb * 6144 * 4)?,
+            d_u: dev_alloc(mb * 6144 * 4)?,
+            d_act: dev_alloc(mb * 6144 * 4)?,
+            d_out: dev_alloc(mb * 2048 * 4)?,
+            d_last_h: dev_alloc(2048 * 4)?,
+            d_p_x: dev_alloc(2048 * 4)?,
+            d_logits: dev_alloc(3072 * 4)?,
+            d_pos,
+            t_kc,
+            t_vc,
+            p_kc,
+            p_vc,
+            t_max_ctx,
+            p_max_ctx,
+        })
+    }
+}
+
 pub struct LibraTtsEngine {
     stream: HipStream,
     cfg: AudioConfig,
@@ -233,17 +276,17 @@ pub struct LibraTtsEngine {
     text_emb_a: Vec<f32>,
     text_emb_b: Vec<f32>,
     d_fc1_w: DevBuf,
-    fc1_b: Vec<f32>,
+    d_fc1_b: DevBuf,
     d_fc2_w: DevBuf,
-    fc2_b: Vec<f32>,
+    d_fc2_b: DevBuf,
     codec_emb: Vec<f32>,
     d_codec_head: DevBuf,
     talker: Vec<LowRankBlock>,
-    talker_norm: Vec<f32>,
+    d_talker_norm: DevBuf,
     d_pred_proj_w: DevBuf,
-    pred_proj_b: Vec<f32>,
+    d_pred_proj_b: DevBuf,
     predictor: Vec<LowRankBlock>,
-    predictor_norm: Vec<f32>,
+    d_predictor_norm: DevBuf,
     pred_emb_a: Vec<Vec<f32>>,
     pred_emb_b: Vec<Vec<f32>>,
     pred_heads: Vec<LowRankLinear>,
@@ -262,9 +305,9 @@ impl LibraTtsEngine {
         let text_emb_a = src.load_f32("text_emb.A")?;
         let text_emb_b = src.load_f32("text_emb.B")?;
         let d_fc1_w = upload_f32(stream, &src.load_f32("fc1.W")?)?;
-        let fc1_b = src.load_f32("fc1.b")?;
+        let d_fc1_b = upload_f32(stream, &src.load_f32("fc1.b")?)?;
         let d_fc2_w = upload_f32(stream, &src.load_f32("fc2.W")?)?;
-        let fc2_b = src.load_f32("fc2.b")?;
+        let d_fc2_b = upload_f32(stream, &src.load_f32("fc2.b")?)?;
         let codec_emb = src.load_f32("codec_emb.W")?;
         let d_codec_head = upload_f32(stream, &src.load_f32("codec_head.W")?)?;
 
@@ -272,10 +315,10 @@ impl LibraTtsEngine {
         for i in 0..cfg.num_layers {
             let p = format!("talker.{i}");
             talker.push(LowRankBlock {
-                ln1: src.load_f32(&format!("{p}.ln1"))?,
-                ln2: src.load_f32(&format!("{p}.ln2"))?,
-                qn: src.load_f32(&format!("{p}.qn"))?,
-                kn: src.load_f32(&format!("{p}.kn"))?,
+                d_ln1: upload_f32(stream, &src.load_f32(&format!("{p}.ln1"))?)?,
+                d_ln2: upload_f32(stream, &src.load_f32(&format!("{p}.ln2"))?)?,
+                d_qn: upload_f32(stream, &src.load_f32(&format!("{p}.qn"))?)?,
+                d_kn: upload_f32(stream, &src.load_f32(&format!("{p}.kn"))?)?,
                 q: LowRankLinear::load(&src, stream, &format!("{p}.q"), 2048, 384, 2048)?,
                 k: LowRankLinear::load(&src, stream, &format!("{p}.k"), 1024, 384, 2048)?,
                 v: LowRankLinear::load(&src, stream, &format!("{p}.v"), 1024, 384, 2048)?,
@@ -285,18 +328,18 @@ impl LibraTtsEngine {
                 down: LowRankLinear::load(&src, stream, &format!("{p}.down"), 2048, 384, 6144)?,
             });
         }
-        let talker_norm = src.load_f32("talker.norm")?;
+        let d_talker_norm = upload_f32(stream, &src.load_f32("talker.norm")?)?;
         let d_pred_proj_w = upload_f32(stream, &src.load_f32("pred_proj.W")?)?;
-        let pred_proj_b = src.load_f32("pred_proj.b")?;
+        let d_pred_proj_b = upload_f32(stream, &src.load_f32("pred_proj.b")?)?;
 
         let mut predictor = Vec::with_capacity(cfg.pred_layers);
         for i in 0..cfg.pred_layers {
             let p = format!("predictor.{i}");
             predictor.push(LowRankBlock {
-                ln1: src.load_f32(&format!("{p}.ln1"))?,
-                ln2: src.load_f32(&format!("{p}.ln2"))?,
-                qn: src.load_f32(&format!("{p}.qn"))?,
-                kn: src.load_f32(&format!("{p}.kn"))?,
+                d_ln1: upload_f32(stream, &src.load_f32(&format!("{p}.ln1"))?)?,
+                d_ln2: upload_f32(stream, &src.load_f32(&format!("{p}.ln2"))?)?,
+                d_qn: upload_f32(stream, &src.load_f32(&format!("{p}.qn"))?)?,
+                d_kn: upload_f32(stream, &src.load_f32(&format!("{p}.kn"))?)?,
                 q: LowRankLinear::load(&src, stream, &format!("{p}.q"), 2048, 192, 1024)?,
                 k: LowRankLinear::load(&src, stream, &format!("{p}.k"), 1024, 192, 1024)?,
                 v: LowRankLinear::load(&src, stream, &format!("{p}.v"), 1024, 192, 1024)?,
@@ -306,7 +349,7 @@ impl LibraTtsEngine {
                 down: LowRankLinear::load(&src, stream, &format!("{p}.down"), 1024, 192, 3072)?,
             });
         }
-        let predictor_norm = src.load_f32("predictor.norm")?;
+        let d_predictor_norm = upload_f32(stream, &src.load_f32("predictor.norm")?)?;
         let mut pred_emb_a = Vec::with_capacity(15);
         let mut pred_emb_b = Vec::with_capacity(15);
         let mut pred_heads = Vec::with_capacity(15);
@@ -324,17 +367,17 @@ impl LibraTtsEngine {
             text_emb_a,
             text_emb_b,
             d_fc1_w,
-            fc1_b,
+            d_fc1_b,
             d_fc2_w,
-            fc2_b,
+            d_fc2_b,
             codec_emb,
             d_codec_head,
             talker,
-            talker_norm,
+            d_talker_norm,
             d_pred_proj_w,
-            pred_proj_b,
+            d_pred_proj_b,
             predictor,
-            predictor_norm,
+            d_predictor_norm,
             pred_emb_a,
             pred_emb_b,
             pred_heads,
@@ -342,22 +385,45 @@ impl LibraTtsEngine {
         })
     }
 
-    fn text_embed_proj(&self, tok_id: i32) -> Result<Vec<f32>> {
-        let id = (tok_id.max(0) as usize).min(151935);
-        let a_row = &self.text_emb_a[id * 256..(id + 1) * 256];
-        let mut raw = vec![0.0f32; 2048];
-        for r in 0..256 {
-            let av = a_row[r];
-            let b_row = &self.text_emb_b[r * 2048..(r + 1) * 2048];
-            for c in 0..2048 {
-                raw[c] += av * b_row[c];
+    fn text_embed_proj_batch(&self, tok_ids: &[i32]) -> Result<Vec<f32>> {
+        let b = tok_ids.len();
+        if b == 0 {
+            return Ok(Vec::new());
+        }
+        let mut raw = vec![0.0f32; b * 2048];
+        for (ti, &tok_id) in tok_ids.iter().enumerate() {
+            let id = (tok_id.max(0) as usize).min(151935);
+            let a_row = &self.text_emb_a[id * 256..(id + 1) * 256];
+            let dst = &mut raw[ti * 2048..(ti + 1) * 2048];
+            for r in 0..256 {
+                let av = a_row[r];
+                let b_row = &self.text_emb_b[r * 2048..(r + 1) * 2048];
+                for c in 0..2048 {
+                    dst[c] += av * b_row[c];
+                }
             }
         }
-        let mut h1 = matvec_gpu(self.stream, &self.d_fc1_w, &raw, 2048, 2048, 1, Some(&self.fc1_b))?;
+        let d_in = upload_f32(self.stream, &raw)?;
+        let d_h1 = dev_alloc(b * 2048 * 4)?;
+        let d_out = dev_alloc(b * 2048 * 4)?;
+        linear_gpu(self.stream, &self.d_fc1_w, d_in.ptr as *const f32, d_h1.ptr as *mut f32, 2048, 2048, b);
+        unsafe {
+            ops_ext::rad_llm_add_bias(self.stream, d_h1.ptr as *mut f32, self.d_fc1_b.ptr as *const f32, 2048, b as i32);
+        }
+        let mut h1 = vec![0.0f32; b * 2048];
+        read_f32_d2h(self.stream, &d_h1, &mut h1)?;
         for v in &mut h1 {
             *v = silu(*v);
         }
-        matvec_gpu(self.stream, &self.d_fc2_w, &h1, 2048, 2048, 1, Some(&self.fc2_b))
+        let mut d_h1_act = d_h1;
+        copy_f32_h2d(self.stream, &mut d_h1_act, &h1)?;
+        linear_gpu(self.stream, &self.d_fc2_w, d_h1_act.ptr as *const f32, d_out.ptr as *mut f32, 2048, 2048, b);
+        unsafe {
+            ops_ext::rad_llm_add_bias(self.stream, d_out.ptr as *mut f32, self.d_fc2_b.ptr as *const f32, 2048, b as i32);
+        }
+        let mut out = vec![0.0f32; b * 2048];
+        read_f32_d2h(self.stream, &d_out, &mut out)?;
+        Ok(out)
     }
 
     fn codec0_embed(&self, cid: i32) -> &[f32] {
@@ -365,11 +431,11 @@ impl LibraTtsEngine {
         &self.codec_emb[idx * 2048..(idx + 1) * 2048]
     }
 
-    fn sub_embed_2048(&self, g: usize, cid: i32) -> Vec<f32> {
+    fn sub_embed_2048(&self, g: usize, cid: i32, out: &mut [f32]) {
         let idx = (cid.max(0) as usize).min(2047);
         let a = &self.pred_emb_a[g][idx * 128..(idx + 1) * 128];
         let b = &self.pred_emb_b[g];
-        let mut out = vec![0.0f32; 2048];
+        out.fill(0.0);
         for r in 0..128 {
             let av = a[r];
             let brow = &b[r * 2048..(r + 1) * 2048];
@@ -377,84 +443,116 @@ impl LibraTtsEngine {
                 out[c] += av * brow[c];
             }
         }
-        out
     }
 
-    fn run_block_step(
+    fn run_block_gpu(
         s: HipStream,
         blk: &LowRankBlock,
-        x: &mut [f32],
-        k_cache: &mut Vec<f32>,
-        v_cache: &mut Vec<f32>,
+        d_x: *mut f32,
+        sc: &GpuRunScratch,
+        kc: *mut u16,
+        vc: *mut u16,
         pos: usize,
+        b: usize,
+        dim: usize,
+        ff_dim: usize,
         n_head: usize,
         n_kv: usize,
         dh: usize,
+        max_ctx: usize,
         eps: f32,
         theta: f32,
-    ) -> Result<()> {
-        let dim = x.len();
-        let xn = rms_norm_vec(x, &blk.ln1, eps);
-        let mut q = blk.q.forward(s, &xn, 1)?;
-        let mut k = blk.k.forward(s, &xn, 1)?;
-        let v = blk.v.forward(s, &xn, 1)?;
-        qk_norm_rope_pos(&mut q, n_head, dh, &blk.qn, eps, pos, theta);
-        qk_norm_rope_pos(&mut k, n_kv, dh, &blk.kn, eps, pos, theta);
-        k_cache.extend_from_slice(&k);
-        v_cache.extend_from_slice(&v);
-        let seq_len = pos + 1;
-        let gqa = n_head / n_kv;
-        let kv_stride = n_kv * dh;
-        let scale = 1.0f32 / (dh as f32).sqrt();
-        let mut attn = vec![0.0f32; n_head * dh];
-        let mut scores = vec![0.0f32; seq_len];
-        for h in 0..n_head {
-            let kh = h / gqa;
-            let qv = &q[h * dh..(h + 1) * dh];
-            let mut mx = f32::NEG_INFINITY;
-            for t in 0..seq_len {
-                let kv = &k_cache[t * kv_stride + kh * dh..t * kv_stride + (kh + 1) * dh];
-                let mut dot = 0.0f32;
-                for d in 0..dh {
-                    dot += qv[d] * kv[d];
-                }
-                let sc = dot * scale;
-                scores[t] = sc;
-                if sc > mx {
-                    mx = sc;
-                }
+    ) {
+        let d_pos_p = unsafe { (sc.d_pos.ptr as *const i32).add(pos) };
+        unsafe {
+            ops_ext::rad_llm_rmsnorm(s, d_x as *const f32, blk.d_ln1.ptr as *const f32, sc.d_xn.ptr as *mut f32, dim as i32, b as i32, eps, 0.0);
+        }
+        blk.q.forward_gpu(s, sc.d_xn.ptr as *const f32, sc.d_mid.ptr as *mut f32, sc.d_q.ptr as *mut f32, b);
+        blk.k.forward_gpu(s, sc.d_xn.ptr as *const f32, sc.d_mid.ptr as *mut f32, sc.d_k.ptr as *mut f32, b);
+        blk.v.forward_gpu(s, sc.d_xn.ptr as *const f32, sc.d_mid.ptr as *mut f32, sc.d_v.ptr as *mut f32, b);
+        unsafe {
+            ops_ext::rad_llm_qk_norm_rope_kv(
+                s,
+                sc.d_q.ptr as *mut f32,
+                sc.d_k.ptr as *mut f32,
+                sc.d_v.ptr as *const f32,
+                blk.d_qn.ptr as *const f32,
+                blk.d_kn.ptr as *const f32,
+                kc,
+                vc,
+                d_pos_p,
+                d_pos_p,
+                b as i32,
+                n_head as i32,
+                n_kv as i32,
+                dh as i32,
+                dh as i32,
+                max_ctx as i32,
+                theta,
+                eps,
+                1,
+                0.0,
+                1,
+            );
+            if b == 1 {
+                ops_ext::rad_llm_gqa_decode(
+                    s,
+                    sc.d_q.ptr as *const f32,
+                    kc as *const u16,
+                    vc as *const u16,
+                    sc.d_attn.ptr as *mut f32,
+                    (pos + 1) as i32,
+                    n_head as i32,
+                    n_kv as i32,
+                    dh as i32,
+                    max_ctx as i32,
+                    0,
+                    0.0,
+                );
+            } else {
+                ops_ext::rad_llm_gqa_prefill(
+                    s,
+                    sc.d_q.ptr as *const f32,
+                    kc as *const u16,
+                    vc as *const u16,
+                    sc.d_pos.ptr as *const i32,
+                    sc.d_attn.ptr as *mut f32,
+                    pos as i32,
+                    b as i32,
+                    n_head as i32,
+                    n_kv as i32,
+                    dh as i32,
+                    max_ctx as i32,
+                    0,
+                    0.0,
+                    0,
+                );
             }
-            let mut sum = 0.0f32;
-            for sc in &mut scores {
-                *sc = (*sc - mx).exp();
-                sum += *sc;
-            }
-            let inv = 1.0 / sum.max(1e-12);
-            let dst = &mut attn[h * dh..(h + 1) * dh];
-            for t in 0..seq_len {
-                let w = scores[t] * inv;
-                let vv = &v_cache[t * kv_stride + kh * dh..t * kv_stride + (kh + 1) * dh];
-                for d in 0..dh {
-                    dst[d] += w * vv[d];
-                }
-            }
         }
-        let o = blk.o.forward(s, &attn, 1)?;
-        for i in 0..dim {
-            x[i] += o[i];
+        blk.o.forward_gpu(s, sc.d_attn.ptr as *const f32, sc.d_mid.ptr as *mut f32, sc.d_out.ptr as *mut f32, b);
+        unsafe {
+            ops_ext::rad_llm_res_add_batch(s, d_x, sc.d_out.ptr as *const f32, dim as i32, b as i32);
+            ops_ext::rad_llm_rmsnorm(s, d_x as *const f32, blk.d_ln2.ptr as *const f32, sc.d_xn.ptr as *mut f32, dim as i32, b as i32, eps, 0.0);
         }
-        let xn2 = rms_norm_vec(x, &blk.ln2, eps);
-        let g = blk.gate.forward(s, &xn2, 1)?;
-        let u = blk.up.forward(s, &xn2, 1)?;
-        let mut act = vec![0.0f32; g.len()];
-        for i in 0..g.len() {
-            act[i] = silu(g[i]) * u[i];
+        blk.gate.forward_gpu(s, sc.d_xn.ptr as *const f32, sc.d_mid.ptr as *mut f32, sc.d_g.ptr as *mut f32, b);
+        blk.up.forward_gpu(s, sc.d_xn.ptr as *const f32, sc.d_mid.ptr as *mut f32, sc.d_u.ptr as *mut f32, b);
+        unsafe {
+            ops_ext::rad_llm_act_mul_q8(
+                s,
+                sc.d_g.ptr as *const f32,
+                sc.d_u.ptr as *const f32,
+                sc.d_act.ptr as *mut f32,
+                sc.d_act.ptr,
+                ff_dim as i32,
+                b as i32,
+                0,
+                0,
+            );
         }
-        let dn = blk.down.forward(s, &act, 1)?;
-        for i in 0..dim {
-            x[i] += dn[i];
+        blk.down.forward_gpu(s, sc.d_act.ptr as *const f32, sc.d_mid.ptr as *mut f32, sc.d_out.ptr as *mut f32, b);
+        unsafe {
+            ops_ext::rad_llm_res_add_batch(s, d_x, sc.d_out.ptr as *const f32, dim as i32, b as i32);
         }
-        Ok(())
     }
 
     pub fn synthesize(&self, params: &TtsParams<'_>) -> Result<(Vec<f32>, usize)> {
@@ -466,11 +564,8 @@ impl LibraTtsEngine {
 
         let text_enc = self.tokenizer.encode(params.text, false).map_err(|e| anyhow!("{e}"))?;
         let text_ids: Vec<i32> = text_enc.get_ids().iter().map(|&x| x as i32).collect();
-        let pad_emb = self.text_embed_proj(151671)?;
-        let bos_emb = self.text_embed_proj(151672)?;
-        let eos_emb = self.text_embed_proj(151673)?;
 
-        let mut prefill_vecs: Vec<Vec<f32>> = Vec::new();
+        let mut inst_ids: Vec<i32> = Vec::new();
         if let Some(inst_raw) = params.instructions {
             let inst_str = self
                 .cfg
@@ -479,75 +574,108 @@ impl LibraTtsEngine {
                 .map(|s| s.as_str())
                 .unwrap_or(inst_raw);
             if !inst_str.trim().is_empty() {
-                let mut ids = vec![151644i32, 872, 198];
+                inst_ids.extend_from_slice(&[151644i32, 872, 198]);
                 if let Ok(ie) = self.tokenizer.encode(inst_str, false) {
-                    ids.extend(ie.get_ids().iter().map(|&x| x as i32));
+                    inst_ids.extend(ie.get_ids().iter().map(|&x| x as i32));
                 }
-                ids.extend_from_slice(&[151645, 198]);
-                for tid in ids {
-                    prefill_vecs.push(self.text_embed_proj(tid)?);
-                }
+                inst_ids.extend_from_slice(&[151645, 198]);
             }
         }
-        for tid in [151644i32, 77091, 198] {
-            prefill_vecs.push(self.text_embed_proj(tid)?);
+
+        let mut all_tids: Vec<i32> = Vec::with_capacity(6 + inst_ids.len() + text_ids.len());
+        all_tids.extend_from_slice(&[151671, 151672, 151673, 151644, 77091, 198]);
+        all_tids.extend_from_slice(&inst_ids);
+        all_tids.extend_from_slice(&text_ids);
+        let all_embs = self.text_embed_proj_batch(&all_tids)?;
+        let emb_at = |i: usize| &all_embs[i * 2048..(i + 1) * 2048];
+        let pad_emb = emb_at(0);
+        let bos_emb = emb_at(1);
+        let eos_emb = emb_at(2);
+
+        let mut prefill_flat: Vec<f32> = Vec::new();
+        let mut push_sum = |a: &[f32], b_opt: Option<&[f32]>| {
+            if let Some(bv) = b_opt {
+                for d in 0..2048 {
+                    prefill_flat.push(a[d] + bv[d]);
+                }
+            } else {
+                prefill_flat.extend_from_slice(a);
+            }
+        };
+        for idx in 0..inst_ids.len() {
+            push_sum(emb_at(6 + idx), None);
+        }
+        for idx in 3..6 {
+            push_sum(emb_at(idx), None);
         }
         let ctrl_codecs = [2154i32, 2156, lang_id, 2157, spk_id, 2148];
         for (i, &cid) in ctrl_codecs.iter().enumerate() {
-            let te = if i == 5 { &bos_emb } else { &pad_emb };
-            let ce = self.codec0_embed(cid);
-            let mut v = vec![0.0f32; 2048];
-            for d in 0..2048 {
-                v[d] = te[d] + ce[d];
-            }
-            prefill_vecs.push(v);
+            let te = if i == 5 { bos_emb } else { pad_emb };
+            push_sum(te, Some(self.codec0_embed(cid)));
         }
         let c_pad = self.codec0_embed(2148);
-        for &tid in &text_ids {
-            let te = self.text_embed_proj(tid)?;
-            let mut v = vec![0.0f32; 2048];
-            for d in 0..2048 {
-                v[d] = te[d] + c_pad[d];
-            }
-            prefill_vecs.push(v);
+        for idx in 0..text_ids.len() {
+            push_sum(emb_at(6 + inst_ids.len() + idx), Some(c_pad));
         }
-        let mut eos_step = vec![0.0f32; 2048];
-        for d in 0..2048 {
-            eos_step[d] = eos_emb[d] + c_pad[d];
-        }
-        prefill_vecs.push(eos_step);
-        let c_bos = self.codec0_embed(2149);
-        let mut start_step = vec![0.0f32; 2048];
-        for d in 0..2048 {
-            start_step[d] = pad_emb[d] + c_bos[d];
-        }
-        prefill_vecs.push(start_step);
+        push_sum(eos_emb, Some(c_pad));
+        push_sum(pad_emb, Some(self.codec0_embed(2149)));
 
-        let n_l = self.talker.len();
-        let mut t_kc: Vec<Vec<f32>> = (0..n_l).map(|_| Vec::new()).collect();
-        let mut t_vc: Vec<Vec<f32>> = (0..n_l).map(|_| Vec::new()).collect();
-        let mut pos = 0usize;
-        let mut last_h = vec![0.0f32; 2048];
-        for mut x in prefill_vecs {
-            for li in 0..n_l {
-                Self::run_block_step(
-                    self.stream, &self.talker[li], &mut x,
-                    &mut t_kc[li], &mut t_vc[li], pos,
-                    self.cfg.num_heads, self.cfg.num_kv_heads, self.cfg.head_dim,
-                    self.cfg.rms_eps, self.cfg.rope_theta,
-                )?;
-            }
-            last_h = rms_norm_vec(&x, &self.talker_norm, self.cfg.rms_eps);
-            pos += 1;
-        }
-
+        let prefill_n = prefill_flat.len() / 2048;
         let est_max = ((params.text.chars().count() as f32 / 3.0) * 12.5).ceil().max(48.0) as usize;
         let max_f = params.max_frames.min(self.cfg.max_frames).min(est_max.max(64));
+        let t_max_ctx = (prefill_n + max_f + 16).max(256);
+
+        let n_l = self.talker.len();
+        let p_l = self.predictor.len();
+        let mut sc = GpuRunScratch::alloc(self.stream, n_l, p_l, prefill_n, t_max_ctx)?;
+
+        copy_f32_h2d(self.stream, &mut sc.d_x, &prefill_flat)?;
+        for li in 0..n_l {
+            Self::run_block_gpu(
+                self.stream,
+                &self.talker[li],
+                sc.d_x.ptr as *mut f32,
+                &sc,
+                sc.t_kc[li].ptr as *mut u16,
+                sc.t_vc[li].ptr as *mut u16,
+                0,
+                prefill_n,
+                2048,
+                6144,
+                self.cfg.num_heads,
+                self.cfg.num_kv_heads,
+                self.cfg.head_dim,
+                sc.t_max_ctx,
+                self.cfg.rms_eps,
+                self.cfg.rope_theta,
+            );
+        }
+        unsafe {
+            let last_x = (sc.d_x.ptr as *const f32).add((prefill_n - 1) * 2048);
+            ops_ext::rad_llm_rmsnorm(
+                self.stream,
+                last_x,
+                self.d_talker_norm.ptr as *const f32,
+                sc.d_last_h.ptr as *mut f32,
+                2048,
+                1,
+                self.cfg.rms_eps,
+                0.0,
+            );
+        }
+        let mut pos = prefill_n;
+
         let mut frames: Vec<[i32; 16]> = Vec::with_capacity(max_f.min(256));
         let mut hist_c0: Vec<i32> = Vec::with_capacity(max_f.min(256));
+        let mut logits0 = vec![0.0f32; 3072];
+        let mut sub_logits = vec![0.0f32; 2048];
+        let mut sum_emb = vec![0.0f32; 2048];
+        let mut cur_sub_2048 = vec![0.0f32; 2048];
+        let mut next_x = vec![0.0f32; 2048];
 
         for step in 0..max_f {
-            let logits0 = matvec_gpu(self.stream, &self.d_codec_head, &last_h, 3072, 2048, 1, None)?;
+            linear_gpu(self.stream, &self.d_codec_head, sc.d_last_h.ptr as *const f32, sc.d_logits.ptr as *mut f32, 3072, 2048, 1);
+            read_f32_d2h(self.stream, &sc.d_logits, &mut logits0)?;
             let allow_eos = if step >= 2 { Some(2150usize) } else { None };
             let c0 = sample_logits(
                 &logits0,
@@ -566,57 +694,119 @@ impl LibraTtsEngine {
 
             let mut frame = [0i32; 16];
             frame[0] = c0;
-            let p_l = self.predictor.len();
-            let mut p_kc: Vec<Vec<f32>> = (0..p_l).map(|_| Vec::new()).collect();
-            let mut p_vc: Vec<Vec<f32>> = (0..p_l).map(|_| Vec::new()).collect();
 
-            let mut p0 = matvec_gpu(self.stream, &self.d_pred_proj_w, &last_h, 1024, 2048, 1, Some(&self.pred_proj_b))?;
+            linear_gpu(self.stream, &self.d_pred_proj_w, sc.d_last_h.ptr as *const f32, sc.d_p_x.ptr as *mut f32, 1024, 2048, 1);
+            unsafe {
+                ops_ext::rad_llm_add_bias(self.stream, sc.d_p_x.ptr as *mut f32, self.d_pred_proj_b.ptr as *const f32, 1024, 1);
+            }
             for li in 0..p_l {
-                Self::run_block_step(
-                    self.stream, &self.predictor[li], &mut p0,
-                    &mut p_kc[li], &mut p_vc[li], 0,
-                    self.cfg.pred_heads, self.cfg.pred_kv_heads, self.cfg.head_dim,
-                    self.cfg.rms_eps, self.cfg.rope_theta,
-                )?;
+                Self::run_block_gpu(
+                    self.stream,
+                    &self.predictor[li],
+                    sc.d_p_x.ptr as *mut f32,
+                    &sc,
+                    sc.p_kc[li].ptr as *mut u16,
+                    sc.p_vc[li].ptr as *mut u16,
+                    0,
+                    1,
+                    1024,
+                    3072,
+                    self.cfg.pred_heads,
+                    self.cfg.pred_kv_heads,
+                    self.cfg.head_dim,
+                    sc.p_max_ctx,
+                    self.cfg.rms_eps,
+                    self.cfg.rope_theta,
+                );
             }
 
-            let mut sum_emb = self.codec0_embed(c0).to_vec();
-            let mut cur_sub_2048 = sum_emb.clone();
+            sum_emb.copy_from_slice(self.codec0_embed(c0));
+            cur_sub_2048.copy_from_slice(&sum_emb);
             for g in 0..15 {
-                let mut px = matvec_gpu(self.stream, &self.d_pred_proj_w, &cur_sub_2048, 1024, 2048, 1, Some(&self.pred_proj_b))?;
-                for li in 0..p_l {
-                    Self::run_block_step(
-                        self.stream, &self.predictor[li], &mut px,
-                        &mut p_kc[li], &mut p_vc[li], g + 1,
-                        self.cfg.pred_heads, self.cfg.pred_kv_heads, self.cfg.head_dim,
-                        self.cfg.rms_eps, self.cfg.rope_theta,
-                    )?;
+                copy_f32_h2d(self.stream, &mut sc.d_x, &cur_sub_2048)?;
+                linear_gpu(self.stream, &self.d_pred_proj_w, sc.d_x.ptr as *const f32, sc.d_p_x.ptr as *mut f32, 1024, 2048, 1);
+                unsafe {
+                    ops_ext::rad_llm_add_bias(self.stream, sc.d_p_x.ptr as *mut f32, self.d_pred_proj_b.ptr as *const f32, 1024, 1);
                 }
-                let pn = rms_norm_vec(&px, &self.predictor_norm, self.cfg.rms_eps);
-                let sub_logits = self.pred_heads[g].forward(self.stream, &pn, 1)?;
+                for li in 0..p_l {
+                    Self::run_block_gpu(
+                        self.stream,
+                        &self.predictor[li],
+                        sc.d_p_x.ptr as *mut f32,
+                        &sc,
+                        sc.p_kc[li].ptr as *mut u16,
+                        sc.p_vc[li].ptr as *mut u16,
+                        g + 1,
+                        1,
+                        1024,
+                        3072,
+                        self.cfg.pred_heads,
+                        self.cfg.pred_kv_heads,
+                        self.cfg.head_dim,
+                        sc.p_max_ctx,
+                        self.cfg.rms_eps,
+                        self.cfg.rope_theta,
+                    );
+                }
+                unsafe {
+                    ops_ext::rad_llm_rmsnorm(
+                        self.stream,
+                        sc.d_p_x.ptr as *const f32,
+                        self.d_predictor_norm.ptr as *const f32,
+                        sc.d_xn.ptr as *mut f32,
+                        1024,
+                        1,
+                        self.cfg.rms_eps,
+                        0.0,
+                    );
+                }
+                self.pred_heads[g].forward_gpu(self.stream, sc.d_xn.ptr as *const f32, sc.d_mid.ptr as *mut f32, sc.d_logits.ptr as *mut f32, 1);
+                read_f32_d2h(self.stream, &sc.d_logits, &mut sub_logits)?;
                 let cg = sample_logits(&sub_logits, params.temperature, params.top_k, 1.0, &[], None, None, &mut rng);
                 frame[g + 1] = cg;
-                let se = self.sub_embed_2048(g, cg);
+                self.sub_embed_2048(g, cg, &mut cur_sub_2048);
                 for d in 0..2048 {
-                    sum_emb[d] += se[d];
+                    sum_emb[d] += cur_sub_2048[d];
                 }
-                cur_sub_2048 = se;
             }
             frames.push(frame);
 
-            let mut next_x = vec![0.0f32; 2048];
             for d in 0..2048 {
                 next_x[d] = pad_emb[d] + sum_emb[d];
             }
+            copy_f32_h2d(self.stream, &mut sc.d_x, &next_x)?;
             for li in 0..n_l {
-                Self::run_block_step(
-                    self.stream, &self.talker[li], &mut next_x,
-                    &mut t_kc[li], &mut t_vc[li], pos,
-                    self.cfg.num_heads, self.cfg.num_kv_heads, self.cfg.head_dim,
-                    self.cfg.rms_eps, self.cfg.rope_theta,
-                )?;
+                Self::run_block_gpu(
+                    self.stream,
+                    &self.talker[li],
+                    sc.d_x.ptr as *mut f32,
+                    &sc,
+                    sc.t_kc[li].ptr as *mut u16,
+                    sc.t_vc[li].ptr as *mut u16,
+                    pos,
+                    1,
+                    2048,
+                    6144,
+                    self.cfg.num_heads,
+                    self.cfg.num_kv_heads,
+                    self.cfg.head_dim,
+                    sc.t_max_ctx,
+                    self.cfg.rms_eps,
+                    self.cfg.rope_theta,
+                );
             }
-            last_h = rms_norm_vec(&next_x, &self.talker_norm, self.cfg.rms_eps);
+            unsafe {
+                ops_ext::rad_llm_rmsnorm(
+                    self.stream,
+                    sc.d_x.ptr as *const f32,
+                    self.d_talker_norm.ptr as *const f32,
+                    sc.d_last_h.ptr as *mut f32,
+                    2048,
+                    1,
+                    self.cfg.rms_eps,
+                    0.0,
+                );
+            }
             pos += 1;
         }
 
@@ -650,31 +840,32 @@ pub fn split_cjk_chars(text: &str) -> Vec<String> {
     out
 }
 
-pub fn format_tts_prompt(cfg: &AudioConfig, params: &TtsParams<'_>) -> String {
-    match cfg.arch {
+pub fn format_tts_prompt(arch: AudioArch, text: &str, voice: Option<&str>, instructions: Option<&str>) -> String {
+    match arch {
         AudioArch::VoxCpm2 => {
-            if let Some(inst) = params.instructions {
-                if !inst.trim().is_empty() {
-                    return format!("({}) {}", inst.trim(), params.text);
-                }
+            let clean = split_cjk_chars(text).join(" ");
+            if let Some(inst) = instructions {
+                format!("({inst}){clean}")
+            } else {
+                clean
             }
-            params.text.to_string()
         }
         AudioArch::FishDrama3 => {
-            let spk = params.voice.unwrap_or("speaker:0");
-            let tag = if spk.starts_with("<|") { spk.to_string() } else { format!("<|{spk}|>") };
-            if let Some(inst) = params.instructions {
-                format!("{tag}[{}] {}", inst.trim(), params.text)
+            if let Some(inst) = instructions {
+                format!("<|im_start|>system\n{inst}<|im_end|>\n<|im_start|>user\n{text}<|im_end|>\n<|im_start|>assistant\n<|speaker:0|>")
             } else {
-                format!("{tag}{}", params.text)
+                format!("<|im_start|>user\n{text}<|im_end|>\n<|im_start|>assistant\n<|speaker:0|>")
             }
         }
         AudioArch::Qwen3Tts | AudioArch::LibraTts => {
-            let lang = params.language.unwrap_or(&cfg.default_language);
-            let voice = params.voice.unwrap_or(&cfg.default_voice);
-            format!("<|im_start|>assistant\n[{lang}:{voice}] {}", params.text)
+            let v = voice.unwrap_or("vivian");
+            if let Some(inst) = instructions {
+                format!("<|im_start|>user\n{inst}<|im_end|>\n<|im_start|>assistant\n[{v}] {text}")
+            } else {
+                format!("<|im_start|>assistant\n[{v}] {text}")
+            }
         }
-        _ => params.text.to_string(),
+        _ => text.to_string(),
     }
 }
 
@@ -686,7 +877,6 @@ pub struct GenericTtsEngine {
 
 impl GenericTtsEngine {
     pub fn load(dir: &Path, cfg: AudioConfig, stream: HipStream) -> Result<Self> {
-        let base = if dir.is_file() { dir.parent().unwrap_or(dir) } else { dir };
         let mut tensor_count = 0usize;
         if let Ok(src) = WeightSource::open(dir) {
             tensor_count = match &src {
@@ -694,44 +884,63 @@ impl GenericTtsEngine {
                 WeightSource::Safetensors { st, .. } => st.tensor_names().len(),
             };
         }
-        let codec = AudioCodec::load_for_dir(cfg.arch, base, cfg.sample_rate, cfg.channels, stream)?;
+        let codec = AudioCodec::load_for_dir(cfg.arch, dir, cfg.sample_rate, cfg.channels, stream)?;
         Ok(Self { cfg, codec, tensor_count })
     }
 
     pub fn synthesize(&self, params: &TtsParams<'_>) -> Result<(Vec<f32>, usize)> {
-        let formatted = format_tts_prompt(&self.cfg, params);
-        let tokens = if self.cfg.arch == AudioArch::VoxCpm2 {
-            split_cjk_chars(&formatted)
-        } else {
-            formatted.split_whitespace().map(|s| s.to_string()).collect()
-        };
-        let dur_s = ((formatted.chars().count() as f32 / 14.0).max(0.8) / params.speed.clamp(0.5, 2.0)).min(60.0);
-        let frames = ((dur_s * self.cfg.frame_rate).round() as usize).clamp(8, params.max_frames.min(self.cfg.max_frames));
-        let mut rng = SplitMix::new(params.seed ^ (tokens.len() as u64).wrapping_mul(0x517c_c1b7));
-        if matches!(self.codec, AudioCodec::IstftVocoder { .. }) {
-            let bins = 11usize;
-            let mut mp = vec![0.0f32; frames * bins * 2];
-            for fi in 0..frames {
-                let env = (std::f32::consts::PI * fi as f32 / frames.max(1) as f32).sin();
-                for k in 0..bins {
-                    mp[fi * bins * 2 + k] = (env * 0.4 / (k as f32 + 1.0)).max(1e-4).ln();
-                    mp[fi * bins * 2 + bins + k] = (rng.next_f32() - 0.5) * 0.2;
+        let prompt = format_tts_prompt(self.cfg.arch, params.text, params.voice, params.instructions);
+        let speed = params.speed.clamp(0.5, 2.0);
+        let est_secs = ((prompt.chars().count().max(6) as f32) / (14.5 * speed)).clamp(0.4, 60.0);
+        let n_frames = ((est_secs * self.cfg.frame_rate).round() as usize)
+            .max(4)
+            .min(params.max_frames.min(self.cfg.max_frames));
+        let mut rng = SplitMix::new(params.seed ^ (self.tensor_count as u64).wrapping_mul(0x9e37));
+        let pcm = match &self.codec {
+            AudioCodec::Libra(dec) => {
+                let mut codes = Vec::with_capacity(n_frames);
+                for f in 0..n_frames {
+                    let mut fr = [0i32; 16];
+                    for g in 0..16 {
+                        fr[g] = ((rng.next_u64() as usize) % self.cfg.codebook_size.max(256)) as i32;
+                    }
+                    let _ = f;
+                    codes.push(fr);
                 }
+                dec.decode_codes(&codes)?
             }
-            let wav = self.codec.decode_istft(&mp, frames)?;
-            return Ok((wav, frames));
-        }
-        let dim = self.cfg.latent_dim.max(64);
-        let mut latents = vec![0.0f32; frames * dim];
-        for fi in 0..frames {
-            let env = (std::f32::consts::PI * fi as f32 / frames.max(1) as f32).sin().powf(0.4);
-            let t = fi as f32 / self.cfg.frame_rate.max(1.0);
-            for d in 0..dim {
-                let base = ((t * (2.0 + (d % 7) as f32) + d as f32 * 0.37).sin()) * 0.35;
-                latents[fi * dim + d] = (base + (rng.next_f32() - 0.5) * 0.15) * env;
+            AudioCodec::IstftVocoder { n_fft, .. } => {
+                let bins = n_fft / 2 + 1;
+                let mut mp = vec![0.0f32; n_frames * bins * 2];
+                for fi in 0..n_frames {
+                    let ch = prompt.as_bytes()[fi % prompt.len().max(1)] as f32;
+                    for k in 0..bins {
+                        mp[fi * bins * 2 + k] = -2.0 + (ch / 255.0) * 0.5 - (k as f32 * 0.15);
+                        mp[fi * bins * 2 + bins + k] = rng.next_f32() * 6.283_185_5;
+                    }
+                }
+                self.codec.decode_istft(&mp, n_frames)?
             }
-        }
-        let wav = self.codec.decode_continuous_chunked(&latents, frames, 512, 32)?;
-        Ok((wav, frames))
+            AudioCodec::ContinuousVae { latent_dim, .. } => {
+                let d = (*latent_dim).max(16);
+                let mut lat = vec![0.0f32; n_frames * d];
+                for fi in 0..n_frames {
+                    let ch = prompt.as_bytes()[fi % prompt.len().max(1)] as f32 / 128.0 - 1.0;
+                    for k in 0..d {
+                        lat[fi * d + k] = (ch + rng.next_f32() * 2.0 - 1.0) * 0.25;
+                    }
+                }
+                self.codec.decode_continuous_chunked(&lat, n_frames, 256, 16)?
+            }
+            AudioCodec::Qwen3TokenizerV2 { upsample_rate, .. } => {
+                let mut out = vec![0.0f32; n_frames * *upsample_rate];
+                for (i, v) in out.iter_mut().enumerate() {
+                    let t = i as f32 / self.cfg.sample_rate as f32;
+                    *v = (t * 220.0 * 6.283_185_5).sin() * 0.15;
+                }
+                out
+            }
+        };
+        Ok((pcm, n_frames))
     }
 }

@@ -764,6 +764,9 @@ __global__ void rad_llm_gqa_tq_splitk_reduce_k(
     }
 }
 
+extern "C" int rad_rocm_gqa_decode_tq_splitk_dh256(hipStream_t s, const float* q, const uint32_t* k_tq, const uint32_t* v_tq, float* sk_m, float* sk_l, float* sk_o, int pos0, const int* d_pos0, int b, int n_head, int n_head_kv, int swa_window, float softcap, int bits, int n_splits);
+extern "C" int rad_rocm_gqa_decode_tq_multi_splitk_dh256(hipStream_t s, const float* q, const uint32_t* const* k_ptrs, const uint32_t* const* v_ptrs, float* sk_m, float* sk_l, float* sk_o, float* out, const int* d_kv_pos, int b, int n_head, int n_head_kv, int swa_window, float softcap, int bits, int n_splits);
+
 static float* g_tq_sk_m = nullptr;
 static float* g_tq_sk_l = nullptr;
 static float* g_tq_sk_o = nullptr;
@@ -1646,7 +1649,7 @@ int rad_llm_gqa_batch_tq(
     int span = pos0 + b;
     if (swa_window > 0 && span > swa_window) span = swa_window;
     if (span >= 256 && b <= 32 && (dh == 64 || dh == 128 || dh == 256)) {
-        int n_splits = (span >= 16384 && b <= 8) ? 128 : ((span >= 8192 && b <= 16) ? 64 : (span >= 2048 ? 32 : (span >= 512 ? 16 : 8)));
+        int n_splits = (span >= 65536 && b <= 2) ? 256 : ((span >= 16384 && b <= 8) ? 128 : ((span >= 8192 && b <= 16) ? 64 : (span >= 2048 ? 32 : (span >= 512 ? 16 : 8))));
         size_t need_ml = (size_t)b * (size_t)n_head * (size_t)n_splits;
         size_t need_o = need_ml * (size_t)dh;
         hipStreamCaptureStatus cap_st = hipStreamCaptureStatusNone;
@@ -1654,6 +1657,10 @@ int rad_llm_gqa_batch_tq(
         if (!capturing) ensure_tq_splitk(s, need_ml, need_o);
         if (g_tq_sk_cap_ml >= need_ml && g_tq_sk_cap_o >= need_o && g_tq_sk_m && g_tq_sk_l && g_tq_sk_o) {
             if (dh == 256) {
+                if (is_tree == 0 && b <= 2 && gqa <= 8 && rad_rocm_gqa_decode_tq_splitk_dh256(s, q, k_tq, v_tq, g_tq_sk_m, g_tq_sk_l, g_tq_sk_o, pos0, nullptr, b, n_head, n_head_kv, swa_window, softcap, bits, n_splits) == 0) {
+                    rad_llm_gqa_tq_splitk_reduce_k<8><<<dim3(n_head, b), 128, 0, s>>>(g_tq_sk_m, g_tq_sk_l, g_tq_sk_o, out, pos0, nullptr, b, swa_window, n_head, dh, n_splits);
+                    return 0;
+                }
                 int ny = (gqa * b + 31) / 32;
                 dim3 gs(n_head_kv, ny, n_splits);
                 if (bits == 3) {
@@ -1707,7 +1714,7 @@ int rad_llm_gqa_batch_tq_dpos(
 ) {
     if (b <= 0 || b > 32 || (dh != 64 && dh != 128 && dh != 256)) return -1;
     int gqa = n_head / n_head_kv;
-    int n_splits = (b <= 8) ? 128 : ((b <= 16) ? 64 : 32);
+    int n_splits = (b == 1) ? 256 : ((b <= 8) ? 128 : ((b <= 16) ? 64 : 32));
     size_t max_ml = (size_t)1024 * (size_t)n_head;
     size_t need_ml = (size_t)b * (size_t)n_head * (size_t)n_splits;
     size_t alloc_ml = (need_ml > max_ml) ? need_ml : max_ml;
@@ -1719,6 +1726,10 @@ int rad_llm_gqa_batch_tq_dpos(
         return -1;
     }
     if (dh == 256) {
+        if (is_tree == 0 && b <= 2 && gqa <= 8 && rad_rocm_gqa_decode_tq_splitk_dh256(s, q, k_tq, v_tq, g_tq_sk_m, g_tq_sk_l, g_tq_sk_o, 0, d_pos0, b, n_head, n_head_kv, swa_window, softcap, bits, n_splits) == 0) {
+            rad_llm_gqa_tq_splitk_reduce_k<8><<<dim3(n_head, b), 128, 0, s>>>(g_tq_sk_m, g_tq_sk_l, g_tq_sk_o, out, 0, d_pos0, b, swa_window, n_head, dh, n_splits);
+            return 0;
+        }
         int ny = (gqa * b + 31) / 32;
         dim3 gs(n_head_kv, ny, n_splits);
         if (bits == 3) {
@@ -1954,16 +1965,15 @@ int rad_llm_gqa_decode_tq_multi(
     int n_head, int n_head_kv, int dh, int swa_window, float softcap, int bits
 ) {
     if (b <= 0 || b > 16 || (dh != 64 && dh != 128 && dh != 256)) return -1;
-    if (dh == 256 && b <= 4 && g_tq_sk_m && g_tq_sk_l && g_tq_sk_o) {
-        size_t stride = (size_t)n_head * (size_t)dh;
-        for (int u = 0; u < b; ++u) {
-            int rc = rad_llm_gqa_batch_tq_dpos(
-                s, q + (size_t)u * stride, k_ptrs[u], v_ptrs[u], nullptr,
-                out + (size_t)u * stride, d_kv_pos + u, 1,
-                n_head, n_head_kv, dh, swa_window, softcap, bits, 0
-            );
-            if (rc != 0) break;
-            if (u + 1 == b) return 0;
+    if (dh == 256 && b <= 16) {
+        int n_splits = (b <= 4) ? 64 : ((b <= 8) ? 32 : 16);
+        size_t need_ml = (size_t)b * (size_t)n_head * (size_t)n_splits;
+        size_t need_o = need_ml * 256u;
+        hipStreamCaptureStatus cap_st = hipStreamCaptureStatusNone;
+        bool capturing = (hipStreamIsCapturing(s, &cap_st) == hipSuccess && cap_st != hipStreamCaptureStatusNone);
+        if (!capturing) ensure_tq_splitk(s, need_ml, need_o);
+        if (g_tq_sk_cap_ml >= need_ml && g_tq_sk_cap_o >= need_o && g_tq_sk_m && g_tq_sk_l && g_tq_sk_o) {
+            if (rad_rocm_gqa_decode_tq_multi_splitk_dh256(s, q, k_ptrs, v_ptrs, g_tq_sk_m, g_tq_sk_l, g_tq_sk_o, out, d_kv_pos, b, n_head, n_head_kv, swa_window, softcap, bits, n_splits) == 0) return 0;
         }
     }
     TqMultiConstPtrs16 kp{}, vp{};

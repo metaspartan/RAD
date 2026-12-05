@@ -576,11 +576,24 @@ impl Flux2Vae {
         let mut rgb = vec![0u8; hw * 3];
         let (r_p, rest) = host.split_at(hw);
         let (g_p, b_p) = rest.split_at(hw);
-        for (dst, ((&r, &g), &b)) in rgb.chunks_exact_mut(3).zip(r_p.iter().zip(g_p.iter()).zip(b_p.iter())) {
-            dst[0] = ((r * 0.5 + 0.5).clamp(0.0, 1.0) * 255.0 + 0.5) as u8;
-            dst[1] = ((g * 0.5 + 0.5).clamp(0.0, 1.0) * 255.0 + 0.5) as u8;
-            dst[2] = ((b * 0.5 + 0.5).clamp(0.0, 1.0) * 255.0 + 0.5) as u8;
-        }
+        let nt = std::thread::available_parallelism().map(|v| v.get()).unwrap_or(4).min(8).max(1);
+        let chunk_px = (hw + nt - 1) / nt;
+        std::thread::scope(|sc| {
+            for (ti, dst_chunk) in rgb.chunks_mut(chunk_px * 3).enumerate() {
+                let p0 = ti * chunk_px;
+                let p1 = (p0 + dst_chunk.len() / 3).min(hw);
+                let rs = &r_p[p0..p1];
+                let gs = &g_p[p0..p1];
+                let bs = &b_p[p0..p1];
+                sc.spawn(move || {
+                    for (dst, ((&r, &g), &b)) in dst_chunk.chunks_exact_mut(3).zip(rs.iter().zip(gs.iter()).zip(bs.iter())) {
+                        dst[0] = ((r * 0.5 + 0.5).clamp(0.0, 1.0) * 255.0 + 0.5) as u8;
+                        dst[1] = ((g * 0.5 + 0.5).clamp(0.0, 1.0) * 255.0 + 0.5) as u8;
+                        dst[2] = ((b * 0.5 + 0.5).clamp(0.0, 1.0) * 255.0 + 0.5) as u8;
+                    }
+                });
+            }
+        });
         Ok((rgb, out_w, out_h))
     }
 
