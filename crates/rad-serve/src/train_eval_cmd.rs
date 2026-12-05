@@ -118,7 +118,7 @@ pub(crate) fn run_train_cmd(args: &[String]) -> Result<()> {
         return Err(anyhow!("usage: rad train --model <GGUF> --dataset <JSONL> --out <ADAPTER.radlora>"));
     }
     let tok_p = tokenizer_path
-        .or_else(|| resolve_sibling(&model, &["tokenizer.json"]))
+        .or_else(|| resolve_sibling(&model, &["tokenizer.json", "tokenizer-compat/tokenizer.json"]))
         .ok_or_else(|| anyhow!("tokenizer.json not found; pass --tokenizer"))?;
     cfg.base_model_name = Path::new(&model)
         .file_stem()
@@ -214,7 +214,7 @@ pub(crate) fn run_eval_cmd(args: &[String]) -> Result<()> {
         return Err(anyhow!("pass --model <GGUF> or --endpoint <URL>"));
     }
     let tok_p = tokenizer_path
-        .or_else(|| resolve_sibling(&model, &["tokenizer.json"]))
+        .or_else(|| resolve_sibling(&model, &["tokenizer.json", "tokenizer-compat/tokenizer.json"]))
         .ok_or_else(|| anyhow!("tokenizer.json not found; pass --tokenizer"))?;
     let tokenizer = Tokenizer::from_file(&tok_p).map_err(|e| anyhow!("{e}"))?;
     let mut engine = InklingEngine::load_multi(Path::new(&model), ctx, 1)?;

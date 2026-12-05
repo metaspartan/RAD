@@ -18,6 +18,7 @@ pub mod vision;
 pub mod weights;
 
 pub use arch::{ArchKind, LlmConfig, StandardLlm, StandardShardSpec, StdPrefixSnap};
+pub use arch::looped::LoopAdapterOpts;
 pub use comm::{GpuDeviceInfo, GpuTopology, MultiGpuComm};
 pub use dflash2::DFlash2Drafter;
 pub use dspark::DsparkDrafter;

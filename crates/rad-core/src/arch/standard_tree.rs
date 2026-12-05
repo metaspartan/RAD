@@ -547,6 +547,12 @@ impl StandardLlm {
         let st = self.tree_state.as_ref().unwrap();
         let logits_ptr = st.d_tree_logits.ptr as *mut f32;
         if !self.try_screen_verify_sample(s, b, sample_cfg, st.d_out_toks.ptr as *mut i32) {
+            if self.can_screen_lm_head(b) {
+                if let Some(ref head) = self.lm_head {
+                    let head_x_ptr = self.verify_head_x_ptr();
+                    head.matmul(s, head_x_ptr, self.xq_buf.ptr, logits_ptr, b)?;
+                }
+            }
             unsafe {
                 if let Some((temp, top_k, top_p, min_p, seed)) = sample_cfg {
                     if temp > 1e-5 {

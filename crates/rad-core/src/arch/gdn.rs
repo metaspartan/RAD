@@ -74,7 +74,7 @@ pub fn load_hadamard(
 ) -> Result<(Option<HadamardCtx>, HashSet<String>, HashSet<String>)> {
     let mut hdmd_weights: HashSet<String> = HashSet::new();
     let mut hdmd_inv_weights: HashSet<String> = HashSet::new();
-    let hadamard = if let WeightSource::Gguf(g, _) = src {
+    let hadamard = if let WeightSource::Gguf(g, _, _) = src {
         let bs = cfg.hadamard_block_size;
         if bs > 0 {
             if let Some(wn) = g.kv_str_arr("prism.hadamard.weight_names") {

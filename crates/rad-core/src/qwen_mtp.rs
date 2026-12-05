@@ -229,7 +229,7 @@ impl QwenMtpDrafter {
         let src = WeightSource::open_filtered(&resolved, Some("mtp."))?;
         let is_gguf = src.is_gguf();
         let lin_fmt = if prefer_q4 { LinearFormat::Q4_0 } else { LinearFormat::Q8_0 };
-        let norm_offset = if is_gguf { target.cfg.norm_weight_offset } else { 1.0f32 };
+        let norm_offset = target.cfg.norm_weight_offset;
         let gguf_blk = target.cfg.n_layer;
         let p_gguf = format!("blk.{gguf_blk}");
         let is_gguf_nextn = is_gguf && src.has_tensor(&format!("{p_gguf}.nextn.eh_proj.weight"));
@@ -284,17 +284,40 @@ impl QwenMtpDrafter {
             };
             (pre_fc_norm_emb, pre_fc_norm_hid, fc, fc_emb, fc_hid, input_norm, post_attn_norm, q_norm, k_norm, wq, wk, wv, wo, out_norm)
         } else {
-            let pre_fc_norm_emb = src.load_f32_dev_first(&[
-                "mtp.pre_fc_norm_embedding.weight",
-                "pre_fc_norm_embedding.weight",
-            ])?;
+            let is_qwen4_zero_offset = norm_offset == 0.0
+                && matches!(target.cfg.arch, crate::arch::ArchKind::Qwen4 | crate::arch::ArchKind::Qwen4Moe);
+            let en_name = src
+                .first_existing(&["mtp.pre_fc_norm_embedding.weight", "pre_fc_norm_embedding.weight"])
+                .ok_or_else(|| anyhow::anyhow!("missing mtp.pre_fc_norm_embedding.weight"))?;
+            let pre_fc_norm_emb = if is_qwen4_zero_offset {
+                let mut v = src.load_f32(en_name)?;
+                let mean = if v.is_empty() { 0.0f32 } else { v.iter().copied().sum::<f32>() / (v.len() as f32) };
+                if mean < 0.0 {
+                    for x in &mut v {
+                        *x += 1.0f32;
+                    }
+                }
+                crate::weights::upload_f32(&v)?
+            } else {
+                src.load_f32_dev(en_name)?
+            };
             let pre_fc_norm_hid = if hc.is_some() {
                 let hn_name = src
                     .first_existing(&["mtp.pre_fc_norm_hidden.weight", "pre_fc_norm_hidden.weight"])
                     .ok_or_else(|| anyhow::anyhow!("missing mtp.pre_fc_norm_hidden.weight"))?;
                 let mut v = src.load_f32(hn_name)?;
-                for x in &mut v {
-                    *x += norm_offset;
+                let add = if norm_offset != 0.0 {
+                    norm_offset
+                } else if is_qwen4_zero_offset {
+                    let mean = if v.is_empty() { 0.0f32 } else { v.iter().copied().sum::<f32>() / (v.len() as f32) };
+                    if mean < 0.0 { 1.0f32 } else { 0.0f32 }
+                } else {
+                    0.0f32
+                };
+                if add != 0.0 {
+                    for x in &mut v {
+                        *x += add;
+                    }
                 }
                 crate::weights::upload_f32(&v)?
             } else {
@@ -402,6 +425,8 @@ impl QwenMtpDrafter {
             "layers.0.mlp.switch_mlp.gate_proj.weight",
             "mtp.layers.0.mlp.experts.gate_up_proj",
             "layers.0.mlp.experts.gate_up_proj",
+            "mtp.layers.0.mlp.experts.0.gate_proj.weight",
+            "layers.0.mlp.experts.0.gate_proj.weight",
         ]) {
             let r_name = src
                 .first_existing(&["mtp.layers.0.mlp.gate.weight", "layers.0.mlp.gate.weight"])
@@ -414,6 +439,10 @@ impl QwenMtpDrafter {
                     &format!("{sw_base}.up_proj"),
                     &format!("{sw_base}.down_proj"),
                 )?
+            } else if gu_name.ends_with(".0.gate_proj.weight") {
+                let exp_base = gu_name.strip_suffix(".0.gate_proj.weight").unwrap();
+                let n_exp = if target.cfg.n_expert > 0 { target.cfg.n_expert } else { router.n_out };
+                src.load_safetensors_experts_unfused_q4(exp_base, n_exp)?
             } else {
                 let dn_name = src
                     .first_existing(&["mtp.layers.0.mlp.experts.down_proj", "layers.0.mlp.experts.down_proj"])

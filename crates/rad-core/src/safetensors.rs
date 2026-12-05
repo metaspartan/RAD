@@ -16,6 +16,7 @@ pub struct SafetensorsFile {
     data_offset: usize,
     pub path: PathBuf,
     pub tensors: HashMap<String, StTensor>,
+    pub metadata: HashMap<String, String>,
 }
 
 impl SafetensorsFile {
@@ -33,8 +34,16 @@ impl SafetensorsFile {
         let val: serde_json::Value = serde_json::from_slice(&mmap[8..data_offset])?;
         let obj = val.as_object().ok_or_else(|| anyhow!("header not object"))?;
         let mut tensors = HashMap::new();
+        let mut metadata = HashMap::new();
         for (k, v) in obj {
             if k == "__metadata__" {
+                if let Some(mobj) = v.as_object() {
+                    for (mk, mv) in mobj {
+                        if let Some(ms) = mv.as_str() {
+                            metadata.insert(mk.clone(), ms.to_string());
+                        }
+                    }
+                }
                 continue;
             }
             let dtype = v["dtype"].as_str().unwrap_or("").to_string();
@@ -51,7 +60,7 @@ impl SafetensorsFile {
             let end = offs[1].as_u64().unwrap_or(0) as usize;
             tensors.insert(k.clone(), StTensor { dtype, shape, start, end });
         }
-        Ok(Self { mmap, data_offset, path: path.to_path_buf(), tensors })
+        Ok(Self { mmap, data_offset, path: path.to_path_buf(), tensors, metadata })
     }
 
     pub fn tensor_file_loc(&self, name: &str) -> Result<(&Path, usize, &StTensor)> {
@@ -115,6 +124,26 @@ impl ShardedSafetensors {
                 break;
             }
         }
+        let trellis_idx = path.join("trellis.safetensors.index.json");
+        if trellis_idx.is_file() {
+            let raw = std::fs::read_to_string(&trellis_idx)?;
+            let val: serde_json::Value = serde_json::from_str(&raw)?;
+            if let Some(wm) = val.get("weight_map").and_then(|v| v.as_object()) {
+                let mut uniq: Vec<String> = wm
+                    .iter()
+                    .filter(|(k, _)| key_substr.map(|sub| k.contains(sub) || k.starts_with("rotation.")).unwrap_or(true))
+                    .filter_map(|(_, v)| v.as_str().map(|s| s.to_string()))
+                    .collect();
+                uniq.sort();
+                uniq.dedup();
+                for u in uniq {
+                    let cand = path.join(&u);
+                    if (cand.is_file() || key_substr.is_none()) && !shard_paths.contains(&cand) {
+                        shard_paths.push(cand);
+                    }
+                }
+            }
+        }
         if shard_paths.is_empty() {
             for single in &["model.safetensors", "diffusion_pytorch_model.safetensors", "ae.safetensors"] {
                 let p = path.join(single);
@@ -164,5 +193,12 @@ impl ShardedSafetensors {
 
     pub fn tensor_names(&self) -> Vec<&str> {
         self.index.keys().map(|s| s.as_str()).collect()
+    }
+
+    pub fn metadata_values(&self, key: &str) -> Vec<&str> {
+        self.shards
+            .iter()
+            .filter_map(|s| s.metadata.get(key).map(|v| v.as_str()))
+            .collect()
     }
 }

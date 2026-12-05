@@ -115,11 +115,19 @@ impl LocalEngineBuilder {
     pub fn build(self) -> Result<LocalClient> {
         let tok_path = match self.tokenizer_path {
             Some(p) => p,
-            None => self
-                .model_path
-                .parent()
-                .unwrap_or_else(|| Path::new("."))
-                .join("tokenizer.json"),
+            None => {
+                let base = if self.model_path.is_dir() {
+                    self.model_path.as_path()
+                } else {
+                    self.model_path.parent().unwrap_or_else(|| Path::new("."))
+                };
+                let direct = base.join("tokenizer.json");
+                if direct.is_file() {
+                    direct
+                } else {
+                    base.join("tokenizer-compat").join("tokenizer.json")
+                }
+            }
         };
         let tokenizer = Tokenizer::from_file(&tok_path)
             .map_err(|e| anyhow!("tokenizer load failed ({}): {e}", tok_path.display()))?;

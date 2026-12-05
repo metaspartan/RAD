@@ -128,6 +128,7 @@ impl StandardLlm {
                     std::ptr::null_mut(),
                     std::ptr::null_mut(),
                 );
+                rad_hip::hipStreamSynchronize(self.stream);
             }
         }
     }

@@ -22,7 +22,7 @@ use std::time::Instant;
 use axum::middleware;
 use axum::routing::{get, post};
 use axum::Router;
-use rad_core::{ArchKind, DFlash2Drafter, DsparkDrafter, GpuTopology, InklingEngine, LlmConfig, QwenMtpDrafter, StandardLlm, Tokenizer, UBTreeDrafter, VisionEncoder};
+use rad_core::{ArchKind, DFlash2Drafter, DsparkDrafter, GpuTopology, InklingEngine, LlmConfig, LoopAdapterOpts, QwenMtpDrafter, StandardLlm, Tokenizer, UBTreeDrafter, VisionEncoder};
 use rad_core::weights::WeightSource;
 use rad_image::{decode_b64_or_path, Flux3Pipeline, ImageFormat, ImageGenRequest};
 use tokio::sync::mpsc;
@@ -53,6 +53,10 @@ pub(crate) struct CliOpts {
     pub(crate) trust_remote_code: bool,
     pub(crate) mmproj: Option<String>,
     pub(crate) lora: Option<String>,
+    pub(crate) loop_adapter: Option<String>,
+    pub(crate) loop_depth: Option<usize>,
+    pub(crate) loopcd_omega: Option<f32>,
+    pub(crate) loopcd_ref: Option<String>,
     pub(crate) image_model: Option<String>,
     pub(crate) video_model: Option<String>,
     pub(crate) video_turbo: bool,
@@ -126,7 +130,11 @@ pub(crate) fn print_usage() {
     println!("      --trust-remote-code        Allow trust_remote_code when using --engine transformers");
     println!("      --mask <PATH>              Optional mask image (white=edit, black=lock) for `rad imagine` masked editing");
     println!("      --mmproj <PATH>            Vision mmproj GGUF (auto-detected, enabled by default)");
-    println!("      --lora <PATH>              Optional .radlora adapter to hot-load onto the LLM");
+    println!("      --lora <PATH>              Optional .radlora or GGUF LoRA adapter to apply onto the LLM");
+    println!("      --loop <PATH>              Optional Looped-Qwen4 adapter dir/safetensors (auto-detects loop/) [env: RAD_LOOP_ADAPTER]");
+    println!("      --loop-depth <N>           Recurrent core loop passes (e.g. 2 or 3) [env: RAD_LOOP_DEPTH]");
+    println!("      --loopcd-omega <F>         Optional LoopCD-Hidden contrastive weight [env: RAD_LOOPCD_OMEGA]");
+    println!("      --loopcd-ref <first|prev>  LoopCD-Hidden reference pass [env: RAD_LOOPCD_REF]");
     println!("      --image-model <PATH>       FLUX.3 Klein DiT path (GGUF or diffusers dir) [env: RAD_IMAGE_MODEL]");
     println!("      --video-model <PATH>       MiniMax H3 / H3 Turbo DiT path (GGUF or diffusers dir) [env: RAD_VIDEO_MODEL]");
     println!("      --turbo / --no-turbo       Enable/disable MiniMax H3 Turbo 4/6/8-step mode [default: turbo]");
@@ -280,6 +288,10 @@ pub(crate) fn parse_cli() -> anyhow::Result<CliOpts> {
     let mut smart_unload = std::env::var("RAD_SMART_UNLOAD").map(|v| v == "1" || v.eq_ignore_ascii_case("true")).unwrap_or(false);
     let mut idle_unload_secs: u64 = std::env::var("RAD_IDLE_UNLOAD_SECS").ok().and_then(|s| s.parse().ok()).unwrap_or(300);
     let mut models_dir = std::env::var("RAD_MODELS_DIR").ok().filter(|s| !s.trim().is_empty());
+    let mut loop_adapter = std::env::var("RAD_LOOP_ADAPTER").ok().filter(|s| !s.trim().is_empty());
+    let mut loop_depth: Option<usize> = std::env::var("RAD_LOOP_DEPTH").ok().and_then(|s| s.parse().ok());
+    let mut loopcd_omega: Option<f32> = std::env::var("RAD_LOOPCD_OMEGA").ok().and_then(|s| s.parse().ok());
+    let mut loopcd_ref = std::env::var("RAD_LOOPCD_REF").ok().filter(|s| !s.trim().is_empty());
 
     while idx < args.len() {
         match args[idx].as_str() {
@@ -338,6 +350,22 @@ pub(crate) fn parse_cli() -> anyhow::Result<CliOpts> {
             "--lora" => {
                 idx += 1;
                 lora = Some(args.get(idx).cloned().ok_or_else(|| anyhow::anyhow!("missing --lora value"))?);
+            }
+            "--loop" | "--loop-adapter" => {
+                idx += 1;
+                loop_adapter = Some(args.get(idx).cloned().ok_or_else(|| anyhow::anyhow!("missing --loop value"))?);
+            }
+            "--loop-depth" => {
+                idx += 1;
+                loop_depth = Some(args.get(idx).ok_or_else(|| anyhow::anyhow!("missing --loop-depth value"))?.parse()?);
+            }
+            "--loopcd-omega" => {
+                idx += 1;
+                loopcd_omega = Some(args.get(idx).ok_or_else(|| anyhow::anyhow!("missing --loopcd-omega value"))?.parse()?);
+            }
+            "--loopcd-ref" => {
+                idx += 1;
+                loopcd_ref = Some(args.get(idx).cloned().ok_or_else(|| anyhow::anyhow!("missing --loopcd-ref value"))?);
             }
             "--image-model" => {
                 idx += 1;
@@ -597,6 +625,29 @@ pub(crate) fn parse_cli() -> anyhow::Result<CliOpts> {
         };
         if tokenizer.is_none() && model.ends_with(".gguf") {
             tokenizer = Some(model.clone());
+        } else if tokenizer.is_none() && Path::new(&model).is_dir() {
+            if let Ok(rd) = std::fs::read_dir(&model) {
+                let mut ggufs: Vec<std::path::PathBuf> = rd
+                    .flatten()
+                    .map(|e| e.path())
+                    .filter(|p| {
+                        p.is_file()
+                            && p.extension().and_then(|s| s.to_str()) == Some("gguf")
+                            && !p
+                                .file_name()
+                                .and_then(|s| s.to_str())
+                                .map(|n| {
+                                    let l = n.to_ascii_lowercase();
+                                    l.contains("mmproj") || l.contains("lora")
+                                })
+                                .unwrap_or(false)
+                    })
+                    .collect();
+                ggufs.sort();
+                if let Some(first) = ggufs.first() {
+                    tokenizer = Some(first.to_string_lossy().into_owned());
+                }
+            }
         }
     }
     if ubtree.is_none() {
@@ -622,6 +673,34 @@ pub(crate) fn parse_cli() -> anyhow::Result<CliOpts> {
     }
     if mmproj.is_none() {
         mmproj = resolve_sibling(&model, &["mmproj-F16.gguf", "mmproj.gguf"]);
+        if mmproj.is_none() {
+            let p = Path::new(&model);
+            let dir = if p.is_dir() { p } else { p.parent().unwrap_or(Path::new(".")) };
+            if let Ok(rd) = std::fs::read_dir(dir) {
+                let mut cands: Vec<String> = rd
+                    .flatten()
+                    .map(|e| e.path())
+                    .filter(|f| {
+                        f.is_file()
+                            && f.file_name()
+                                .and_then(|s| s.to_str())
+                                .map(|n| {
+                                    let lo = n.to_ascii_lowercase();
+                                    lo.starts_with("mmproj") && lo.ends_with(".gguf")
+                                })
+                                .unwrap_or(false)
+                    })
+                    .filter_map(|f| f.to_str().map(|s| s.to_string()))
+                    .collect();
+                cands.sort();
+                mmproj = cands.into_iter().next();
+            }
+        }
+    }
+    if loop_adapter.is_none() {
+        if let Some(lp) = resolve_sibling(&model, &["loop/loop_adapter_mlx.safetensors"]) {
+            loop_adapter = Some(lp);
+        }
     }
 
     Ok(CliOpts {
@@ -643,6 +722,10 @@ pub(crate) fn parse_cli() -> anyhow::Result<CliOpts> {
         trust_remote_code,
         mmproj,
         lora,
+        loop_adapter,
+        loop_depth,
+        loopcd_omega,
+        loopcd_ref,
         image_model,
         video_model,
         video_turbo,
@@ -685,6 +768,30 @@ pub(crate) fn parse_cli() -> anyhow::Result<CliOpts> {
         idle_unload_secs,
         models_dir,
     })
+}
+
+pub(crate) fn build_loop_opts(opts: &CliOpts) -> Option<LoopAdapterOpts> {
+    opts.loop_adapter.as_ref().map(|p| LoopAdapterOpts {
+        path: std::path::PathBuf::from(p),
+        depth: opts.loop_depth,
+        cd_omega: opts.loopcd_omega,
+        cd_ref: opts.loopcd_ref.clone(),
+    })
+}
+
+pub(crate) fn load_standard_with_adapters(
+    model_path: &str,
+    ctx: usize,
+    prefer_q4: bool,
+    lora: Option<&str>,
+    loop_opts: Option<&LoopAdapterOpts>,
+) -> anyhow::Result<StandardLlm> {
+    let gguf_lora = lora.filter(|p| p.to_ascii_lowercase().ends_with(".gguf")).map(Path::new);
+    let mut engine = StandardLlm::load_with_lora(Path::new(model_path), ctx, prefer_q4, gguf_lora)?;
+    if let Some(lo) = loop_opts {
+        engine.attach_loop_adapter(lo)?;
+    }
+    Ok(engine)
 }
 
 pub(crate) fn load_drafter(opts: &CliOpts, engine: &mut InklingEngine, max_seqs: usize) -> anyhow::Result<Option<Drafter>> {
@@ -964,9 +1071,10 @@ async fn main() -> anyhow::Result<()> {
         let tokenizer = load_tokenizer_auto(&tok_path)?;
         let arch = detect_arch(&opts.model);
         if arch != ArchKind::Inkling2 {
-            let mut engine = StandardLlm::load(Path::new(&opts.model), opts.ctx, opts.prefer_q4)?;
+            let loop_opts = build_loop_opts(&opts);
+            let mut engine = load_standard_with_adapters(&opts.model, opts.ctx, opts.prefer_q4, opts.lora.as_deref(), loop_opts.as_ref())?;
             let ubt_path = opts.ubtree.as_deref().or(opts.dflash2.as_deref());
-            let mut ubt = if opts.use_spec {
+            let mut ubt = if opts.use_spec && loop_opts.is_none() {
                 if let Some(up) = ubt_path {
                     if Path::new(up).exists() {
                         Some(UBTreeDrafter::load(Path::new(up), opts.ctx, opts.prefer_q4)?)
@@ -979,7 +1087,7 @@ async fn main() -> anyhow::Result<()> {
             } else {
                 None
             };
-            let auto_mtp = engine.cfg.n_nextn_layers > 0 && std::env::var("RAD_AUTO_MTP").map(|v| v != "0").unwrap_or(true);
+            let auto_mtp = loop_opts.is_none() && engine.cfg.n_nextn_layers > 0 && std::env::var("RAD_AUTO_MTP").map(|v| v != "0").unwrap_or(true);
             let mtp_path = opts.mtp.as_deref().or(if auto_mtp { Some(opts.model.as_str()) } else { None });
             let mut mtp = if opts.use_spec && ubt.is_none() {
                 if let Some(mp) = mtp_path {
@@ -1424,9 +1532,10 @@ async fn main() -> anyhow::Result<()> {
                     run_scheduler(engine, drafter, vision, image_tok_id, vg, sched_metrics, prefill_chunk, job_rx);
                 });
             } else {
-                let engine = StandardLlm::load(Path::new(&opts.model), opts.ctx, opts.prefer_q4)?;
+                let loop_opts = build_loop_opts(&opts);
+                let engine = load_standard_with_adapters(&opts.model, opts.ctx, opts.prefer_q4, opts.lora.as_deref(), loop_opts.as_ref())?;
                 let ubt_path = opts.ubtree.as_deref().or(opts.dflash2.as_deref());
-                let ubt = if opts.use_spec {
+                let ubt = if opts.use_spec && loop_opts.is_none() {
                     if let Some(up) = ubt_path {
                         if Path::new(up).exists() {
                             Some(UBTreeDrafter::load(Path::new(up), opts.ctx, opts.prefer_q4)?)
@@ -1439,7 +1548,7 @@ async fn main() -> anyhow::Result<()> {
                 } else {
                     None
                 };
-                let auto_mtp = engine.cfg.n_nextn_layers > 0 && std::env::var("RAD_AUTO_MTP").map(|v| v != "0").unwrap_or(true);
+                let auto_mtp = loop_opts.is_none() && engine.cfg.n_nextn_layers > 0 && std::env::var("RAD_AUTO_MTP").map(|v| v != "0").unwrap_or(true);
                 let mtp_path = opts.mtp.as_deref().or(if auto_mtp { Some(opts.model.as_str()) } else { None });
                 let mtp = if opts.use_spec && ubt.is_none() {
                     if let Some(mp) = mtp_path {
@@ -1470,6 +1579,8 @@ async fn main() -> anyhow::Result<()> {
                     use_spec: opts.use_spec,
                     ubt_path: ubt_path.map(|s| s.to_string()),
                     mtp_path: mtp_path.map(|s| s.to_string()),
+                    lora_path: opts.lora.clone(),
+                    loop_opts: loop_opts.clone(),
                     dev_id,
                 };
                 let vg = vocab_grammar

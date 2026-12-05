@@ -1,12 +1,12 @@
 use std::path::Path;
 use std::time::Instant;
-use rad_core::{ArchKind, InklingEngine, QwenMtpDrafter, StandardLlm, SuffixIndex, UBTreeDrafter};
+use rad_core::{ArchKind, InklingEngine, QwenMtpDrafter, SuffixIndex, UBTreeDrafter};
 use serde_json::json;
 use crate::prompt::format_prompt;
 use crate::scheduler::{ngram_bucket_len, ngram_lookup_draft, prefill_with_drafter};
 use crate::std_worker::format_prompt_for_arch;
 use crate::types::ChatMessage;
-use crate::{detect_arch, load_drafter, load_tokenizer_auto, CliOpts};
+use crate::{build_loop_opts, detect_arch, load_drafter, load_standard_with_adapters, load_tokenizer_auto, CliOpts};
 
 pub(crate) fn mean_std(vals: &[f64]) -> (f64, f64) {
     let n = vals.len().max(1) as f64;
@@ -19,9 +19,10 @@ fn run_bench_standard(opts: &CliOpts, tok_path: &str, arch: ArchKind) -> anyhow:
     println!("RAD StandardLlm Benchmark Suite (v{}, arch={:?})", env!("CARGO_PKG_VERSION"), arch);
     let t0 = Instant::now();
     let tokenizer = load_tokenizer_auto(tok_path)?;
-    let mut engine = StandardLlm::load(Path::new(&opts.model), opts.ctx.max(4096), opts.prefer_q4)?;
+    let loop_opts = build_loop_opts(opts);
+    let mut engine = load_standard_with_adapters(&opts.model, opts.ctx.max(4096), opts.prefer_q4, opts.lora.as_deref(), loop_opts.as_ref())?;
     let ubt_path = opts.ubtree.as_deref().or(opts.dflash2.as_deref());
-    let mut ubt = if opts.use_spec {
+    let mut ubt = if opts.use_spec && loop_opts.is_none() {
         if let Some(up) = ubt_path {
             if Path::new(up).exists() {
                 Some(UBTreeDrafter::load(Path::new(up), opts.ctx.max(4096), opts.prefer_q4)?)
@@ -34,7 +35,7 @@ fn run_bench_standard(opts: &CliOpts, tok_path: &str, arch: ArchKind) -> anyhow:
     } else {
         None
     };
-    let auto_mtp = engine.cfg.n_nextn_layers > 0 && std::env::var("RAD_AUTO_MTP").map(|v| v != "0").unwrap_or(true);
+    let auto_mtp = loop_opts.is_none() && engine.cfg.n_nextn_layers > 0 && std::env::var("RAD_AUTO_MTP").map(|v| v != "0").unwrap_or(true);
     let mtp_path = opts.mtp.as_deref().or(if auto_mtp { Some(opts.model.as_str()) } else { None });
     let mut mtp = if opts.use_spec && ubt.is_none() {
         if let Some(mp) = mtp_path {

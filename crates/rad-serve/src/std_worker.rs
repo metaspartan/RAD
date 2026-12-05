@@ -397,6 +397,8 @@ pub(crate) struct StdReloadSpec {
     pub(crate) use_spec: bool,
     pub(crate) ubt_path: Option<String>,
     pub(crate) mtp_path: Option<String>,
+    pub(crate) lora_path: Option<String>,
+    pub(crate) loop_opts: Option<rad_core::LoopAdapterOpts>,
     pub(crate) dev_id: i32,
 }
 
@@ -411,7 +413,13 @@ struct LoadedStdEngine {
 fn load_std_engine_bundle(spec: &StdReloadSpec, want_seqs: usize) -> anyhow::Result<LoadedStdEngine> {
     let _ = rad_hip::set_device(spec.dev_id);
     let _ = rad_hip::set_device_spin();
-    let mut engine = StandardLlm::load(std::path::Path::new(&spec.model_path), spec.ctx, spec.prefer_q4)?;
+    let mut engine = crate::load_standard_with_adapters(
+        &spec.model_path,
+        spec.ctx,
+        spec.prefer_q4,
+        spec.lora_path.as_deref(),
+        spec.loop_opts.as_ref(),
+    )?;
     let ubtree = if spec.use_spec {
         if let Some(ref up) = spec.ubt_path {
             if std::path::Path::new(up).exists() {

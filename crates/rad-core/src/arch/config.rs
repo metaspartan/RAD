@@ -117,8 +117,8 @@ pub struct LlmConfig {
 impl LlmConfig {
     pub fn detect(src: &WeightSource) -> Result<Self> {
         match src {
-            WeightSource::Gguf(g, _) => Self::from_gguf(g),
-            WeightSource::Safetensors { st, config, .. } => Self::from_hf(st, config),
+            WeightSource::Gguf(g, _, _) => Self::from_gguf(g),
+            WeightSource::Safetensors { st, config, .. } => Self::from_hf(src, st, config),
         }
     }
 
@@ -148,7 +148,7 @@ impl LlmConfig {
     fn map_arch(name: &str) -> ArchKind {
         match name {
             "inkling2_loop" | "inkling2" => ArchKind::Inkling2,
-            "qwen4_moe" | "qwen4moe" | "qwen4_next" | "qwen4_vl_moe" | "qwen4exp" | "qwen4_exp" | "qwen4_moe_text" => ArchKind::Qwen4Moe,
+            "qwen4_moe" | "qwen4moe" | "qwen4_next" | "qwen4_vl_moe" | "qwen4exp" | "qwen4_exp" | "qwen4_exp_text" | "qwen4_moe_text" => ArchKind::Qwen4Moe,
             "qwen4" | "qwen4_text" | "qwen4_vl" | "qwen4vl" | "qwen4_dense" => ArchKind::Qwen4,
             "qwen3moe" | "qwen3_moe" | "qwen3_5_moe" | "qwen3_5_moe_text" | "qwen35moe" | "qwen3_8_moe" | "qwen3_8_next" | "qwen3_8_flash_next" | "ornith" | "ornith_moe" => ArchKind::Qwen3Moe,
             "qwen3" | "qwen3vl" | "qwen3_vl" | "qwen3_vl_text" | "qwen35" | "qwen3_5" | "qwen3_5_text" | "qwen3_8" | "qwen3_8_text" | "qwen38" | "prism_hadamard_qwen35" => ArchKind::Qwen3,
@@ -183,6 +183,13 @@ impl LlmConfig {
         while n_layer > 1 && g.has_tensor(&format!("blk.{}.nextn.eh_proj.weight", n_layer - 1)) {
             n_layer -= 1;
             n_nextn_layers += 1;
+        }
+        while n_layer > 1 {
+            let prefix = format!("blk.{}.", n_layer - 1);
+            if g.tensors.keys().any(|k| k.starts_with(&prefix)) {
+                break;
+            }
+            n_layer -= 1;
         }
         while g.has_tensor(&format!("blk.{}.nextn.eh_proj.weight", n_layer + n_nextn_layers)) {
             n_nextn_layers += 1;
@@ -435,7 +442,7 @@ impl LlmConfig {
         })
     }
 
-    fn from_hf(st: &crate::safetensors::ShardedSafetensors, root_cfg: &serde_json::Value) -> Result<Self> {
+    fn from_hf(src: &WeightSource, st: &crate::safetensors::ShardedSafetensors, root_cfg: &serde_json::Value) -> Result<Self> {
         let tc = root_cfg.get("text_config").unwrap_or(root_cfg);
         let mt = tc
             .get("model_type")
@@ -497,11 +504,13 @@ impl LlmConfig {
             .map(|v| v as usize)
             .unwrap_or(if mt == "lfm3" { 7 } else if arch == ArchKind::Lfm { 3 } else { 0 });
         let vocab_size = tc["vocab_size"].as_u64().unwrap_or(151936) as usize;
-        let weight_prefix = if st.has_tensor("model.language_model.embed_tokens.weight") {
+        let weight_prefix = if src.has_tensor("model.language_model.embed_tokens.weight") {
             "model.language_model.".to_string()
-        } else if st.has_tensor("language_model.model.embed_tokens.weight") {
+        } else if src.has_tensor("language_model.model.embed_tokens.weight") {
             "language_model.model.".to_string()
-        } else if st.has_tensor("model.embed_tokens.weight") {
+        } else if src.has_tensor("language_model.embed_tokens.weight") {
+            "language_model.".to_string()
+        } else if src.has_tensor("model.embed_tokens.weight") {
             "model.".to_string()
         } else {
             String::new()
@@ -514,8 +523,10 @@ impl LlmConfig {
             .get("tie_word_embeddings")
             .or_else(|| root_cfg.get("tie_word_embeddings"))
             .and_then(|v| v.as_bool())
-            .unwrap_or_else(|| !st.has_tensor("lm_head.weight") && !st.has_tensor("language_model.lm_head.weight"));
-        let norm_weight_offset = if matches!(arch, ArchKind::Gemma | ArchKind::Qwen4 | ArchKind::Qwen4Moe)
+            .unwrap_or_else(|| !src.has_tensor("lm_head.weight") && !src.has_tensor("language_model.lm_head.weight"));
+        let norm_weight_offset = if src.jang_norm_plus1_applied() {
+            0.0
+        } else if matches!(arch, ArchKind::Gemma | ArchKind::Qwen4 | ArchKind::Qwen4Moe)
             || tc.get("use_gemma_norm").and_then(|v| v.as_bool()).unwrap_or(false)
         {
             1.0

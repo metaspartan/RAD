@@ -260,14 +260,14 @@ extern "C" int rad_llm_lm_head_screen_sample(
         const char* ev = getenv("RAD_SCREEN_LM_HEAD");
         enabled = (ev && ev[0] == '0') ? 0 : 1;
     }
-    int has_nax = rad_mtl_has_nax() ? 1 : 0;
-    int max_b = has_nax ? 16 : 8;
-    if (!enabled || w_fmt != 8 || n_vocab < 65536 || (k_dim & 31) != 0 || b < 1 || b > max_b) {
+    int max_b = 16;
+    if (!enabled || w_fmt != 8 || n_vocab < 65536 || (k_dim & 31) != 0 || b < 0 || b > max_b) {
         return 1;
     }
     int nblk = k_dim >> 5;
     MtlQ2uEntry* e = mtl_q2u_get(s, w_exact, n_vocab, k_dim);
     if (!e || !e->q2_full) return 1;
+    if (b == 0) return 0;
 
     const void* w_use = e->q2_full;
     const void* sub_ids = nullptr;
@@ -343,22 +343,6 @@ extern "C" int rad_llm_lm_head_screen_sample(
         return 0;
     }
 
-    const void* xq_use = xq;
-    if (b >= 2 || !xq_use) {
-        if (!x_f32) return 1;
-        size_t need_xq = (size_t)b * (size_t)nblk * 40u;
-        if (need_xq > g_mtl_q2u_xq_cap) {
-            if (g_mtl_q2u_xq) hipFree(g_mtl_q2u_xq);
-            g_mtl_q2u_xq = nullptr;
-            g_mtl_q2u_xq_cap = 0;
-            if (hipMalloc(&g_mtl_q2u_xq, need_xq) != 0 || !g_mtl_q2u_xq) return 1;
-            g_mtl_q2u_xq_cap = need_xq;
-        }
-        QuantQ8Host qp{k_dim, b};
-        const void* qbufs[2] = {x_f32, g_mtl_q2u_xq};
-        rad_mtl_dispatch(s, "mtl_quantize_q8_1", (uint32_t)((nblk + 3) / 4), (uint32_t)b, 1, 128, 1, 1, qbufs, 2, &qp, sizeof(qp));
-        xq_use = g_mtl_q2u_xq;
-    }
     static const char* const kScreenNames[9] = {
         nullptr,
         "mtl_q2u_screen_topk_b1",
@@ -370,20 +354,72 @@ extern "C" int rad_llm_lm_head_screen_sample(
         "mtl_q2u_screen_topk_b7",
         "mtl_q2u_screen_topk_b8"
     };
-    Q2uScreenHost sp{n_eff, nblk, n_tiles, b};
-    const void* sbufs[6] = {w_use, xq_use, g_mtl_cand_scores, g_mtl_cand_ids, g_mtl_tile_max, g_mtl_tile_sum};
-    rad_mtl_dispatch(s, kScreenNames[b], (uint32_t)n_tiles, 1, 1, 256, 1, 1, sbufs, 6, &sp, sizeof(sp));
-
-    Q2uRescoreHost rp{
-        n_tiles, nblk, target_m, sub_ids ? 1 : 0, d_conf_out ? 1 : 0,
-        softcap, temp, top_k, top_p, min_p, seed
-    };
-    const void* rbufs[9] = {
-        w_exact, xq_use, g_mtl_cand_scores, g_mtl_cand_ids, g_mtl_tile_max, g_mtl_tile_sum,
-        sub_ids ? sub_ids : (const void*)d_tok_out,
-        d_tok_out,
-        d_conf_out ? (void*)d_conf_out : (void*)d_tok_out
-    };
-    rad_mtl_dispatch(s, "mtl_q2u_rescore_exact", (uint32_t)b, 1, 1, 256, 1, 1, rbufs, 9, &rp, sizeof(rp));
+    if (b == 1) {
+        const void* xq_use = xq;
+        if (!xq_use) {
+            if (!x_f32) return 1;
+            size_t need_xq = (size_t)nblk * 40u;
+            if (need_xq > g_mtl_q2u_xq_cap) {
+                if (g_mtl_q2u_xq) hipFree(g_mtl_q2u_xq);
+                g_mtl_q2u_xq = nullptr;
+                g_mtl_q2u_xq_cap = 0;
+                if (hipMalloc(&g_mtl_q2u_xq, need_xq) != 0 || !g_mtl_q2u_xq) return 1;
+                g_mtl_q2u_xq_cap = need_xq;
+            }
+            QuantQ8Host qp{k_dim, 1};
+            const void* qbufs[2] = {x_f32, g_mtl_q2u_xq};
+            rad_mtl_dispatch(s, "mtl_quantize_q8_1", (uint32_t)((nblk + 3) / 4), 1, 1, 128, 1, 1, qbufs, 2, &qp, sizeof(qp));
+            xq_use = g_mtl_q2u_xq;
+        }
+        Q2uScreenHost sp{n_eff, nblk, n_tiles, 1};
+        const void* sbufs[6] = {w_use, xq_use, g_mtl_cand_scores, g_mtl_cand_ids, g_mtl_tile_max, g_mtl_tile_sum};
+        rad_mtl_dispatch(s, kScreenNames[1], (uint32_t)n_tiles, 1, 1, 256, 1, 1, sbufs, 6, &sp, sizeof(sp));
+        Q2uRescoreHost rp{
+            n_tiles, nblk, target_m, sub_ids ? 1 : 0, d_conf_out ? 1 : 0,
+            softcap, temp, top_k, top_p, min_p, seed
+        };
+        const void* rbufs[9] = {
+            w_exact, xq_use, g_mtl_cand_scores, g_mtl_cand_ids, g_mtl_tile_max, g_mtl_tile_sum,
+            sub_ids ? sub_ids : (const void*)d_tok_out,
+            d_tok_out,
+            d_conf_out ? (void*)d_conf_out : (void*)d_tok_out
+        };
+        rad_mtl_dispatch(s, "mtl_q2u_rescore_exact", 1, 1, 1, 256, 1, 1, rbufs, 9, &rp, sizeof(rp));
+        return 0;
+    }
+    if (!x_f32) return 1;
+    size_t need_xq = (size_t)b * (size_t)nblk * 40u;
+    if (need_xq > g_mtl_q2u_xq_cap) {
+        if (g_mtl_q2u_xq) hipFree(g_mtl_q2u_xq);
+        g_mtl_q2u_xq = nullptr;
+        g_mtl_q2u_xq_cap = 0;
+        if (hipMalloc(&g_mtl_q2u_xq, need_xq) != 0 || !g_mtl_q2u_xq) return 1;
+        g_mtl_q2u_xq_cap = need_xq;
+    }
+    QuantQ8Host qp{k_dim, b};
+    const void* qbufs[2] = {x_f32, g_mtl_q2u_xq};
+    rad_mtl_dispatch(s, "mtl_quantize_q8_1", (uint32_t)((nblk + 3) / 4), (uint32_t)b, 1, 128, 1, 1, qbufs, 2, &qp, sizeof(qp));
+    int out_stride = (top_k == -16) ? 16 : 1;
+    for (int off = 0; off < b; off += 8) {
+        int cb = (b - off > 8) ? 8 : (b - off);
+        const void* xq_chunk = (const uint8_t*)g_mtl_q2u_xq + (size_t)off * (size_t)nblk * 40u;
+        int* tok_chunk = d_tok_out + off * out_stride;
+        float* conf_chunk = d_conf_out ? (d_conf_out + off * out_stride) : nullptr;
+        Q2uScreenHost sp{n_eff, nblk, n_tiles, cb};
+        const void* sbufs[6] = {w_use, xq_chunk, g_mtl_cand_scores, g_mtl_cand_ids, g_mtl_tile_max, g_mtl_tile_sum};
+        rad_mtl_dispatch(s, kScreenNames[cb], (uint32_t)n_tiles, 1, 1, 256, 1, 1, sbufs, 6, &sp, sizeof(sp));
+        Q2uRescoreHost rp{
+            n_tiles, nblk, target_m, sub_ids ? 1 : 0, conf_chunk ? 1 : 0,
+            softcap, temp, top_k, top_p, min_p,
+            seed ^ ((uint64_t)off * 0x9e3779b97f4a7c15ULL)
+        };
+        const void* rbufs[9] = {
+            w_exact, xq_chunk, g_mtl_cand_scores, g_mtl_cand_ids, g_mtl_tile_max, g_mtl_tile_sum,
+            sub_ids ? sub_ids : (const void*)tok_chunk,
+            tok_chunk,
+            conf_chunk ? (void*)conf_chunk : (void*)tok_chunk
+        };
+        rad_mtl_dispatch(s, "mtl_q2u_rescore_exact", (uint32_t)cb, 1, 1, 256, 1, 1, rbufs, 9, &rp, sizeof(rp));
+    }
     return 0;
 }

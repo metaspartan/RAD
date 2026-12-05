@@ -13,6 +13,10 @@ pub struct StdPrefixSnap {
     pub ple_prev_tokens: Vec<i32>,
     pub ple_conv_states: Vec<Vec<u8>>,
     pub last_hid_host: Vec<u8>,
+    pub loop_kv_k: Vec<Vec<u8>>,
+    pub loop_kv_v: Vec<Vec<u8>>,
+    pub loop_conv: Vec<Option<Vec<u8>>>,
+    pub loop_gdn: Vec<Option<Vec<u8>>>,
 }
 
 impl StandardLlm {
@@ -78,6 +82,45 @@ impl StandardLlm {
                 );
             }
         }
+        let (mut loop_kv_k, mut loop_kv_v, mut loop_conv, mut loop_gdn) = (Vec::new(), Vec::new(), Vec::new(), Vec::new());
+        if let Some(ref lp) = self.looped {
+            let cl = lp.core_len();
+            for (slot, lkv) in lp.extra_kv.iter().enumerate() {
+                let li = lp.core_start + (slot % cl);
+                let is_rec = self.layers.get(li).map(|l| matches!(l.attn, StdAttn::ShortConv(_) | StdAttn::Gdn(_))).unwrap_or(false);
+                if is_rec || kb == 0 {
+                    loop_kv_k.push(Vec::new());
+                    loop_kv_v.push(Vec::new());
+                } else {
+                    let mut k_buf = vec![0u8; kb];
+                    let mut v_buf = vec![0u8; vb];
+                    unsafe {
+                        rad_hip::hipMemcpy(k_buf.as_mut_ptr() as *mut core::ffi::c_void, lkv.k.ptr, kb, rad_hip::HIP_MEMCPY_DEVICE_TO_HOST);
+                        rad_hip::hipMemcpy(v_buf.as_mut_ptr() as *mut core::ffi::c_void, lkv.v.ptr, vb, rad_hip::HIP_MEMCPY_DEVICE_TO_HOST);
+                    }
+                    loop_kv_k.push(k_buf);
+                    loop_kv_v.push(v_buf);
+                }
+            }
+            for c in &lp.extra_conv {
+                if let Some(buf) = c {
+                    let mut h = vec![0u8; buf.len];
+                    dev_copy_to_host(buf, &mut h)?;
+                    loop_conv.push(Some(h));
+                } else {
+                    loop_conv.push(None);
+                }
+            }
+            for g in &lp.extra_gdn {
+                if let Some(buf) = g {
+                    let mut h = vec![0u8; buf.len];
+                    dev_copy_to_host(buf, &mut h)?;
+                    loop_gdn.push(Some(h));
+                } else {
+                    loop_gdn.push(None);
+                }
+            }
+        }
         Ok(StdPrefixSnap {
             tokens: tokens.to_vec(),
             kv_k,
@@ -87,6 +130,10 @@ impl StandardLlm {
             ple_prev_tokens,
             ple_conv_states,
             last_hid_host,
+            loop_kv_k,
+            loop_kv_v,
+            loop_conv,
+            loop_gdn,
         })
     }
 
@@ -111,6 +158,30 @@ impl StandardLlm {
             if let (Some(d), Some(h)) = (dst, src) {
                 unsafe {
                     rad_hip::hipMemcpyAsync(d.ptr, h.as_ptr() as *const core::ffi::c_void, h.len(), rad_hip::HIP_MEMCPY_HOST_TO_DEVICE, s);
+                }
+            }
+        }
+        if let Some(ref mut lp) = self.looped {
+            for (lkv, (ks, vs)) in lp.extra_kv.iter().zip(snap.loop_kv_k.iter().zip(snap.loop_kv_v.iter())) {
+                if !ks.is_empty() {
+                    unsafe {
+                        rad_hip::hipMemcpyAsync(lkv.k.ptr, ks.as_ptr() as *const core::ffi::c_void, ks.len(), rad_hip::HIP_MEMCPY_HOST_TO_DEVICE, s);
+                        rad_hip::hipMemcpyAsync(lkv.v.ptr, vs.as_ptr() as *const core::ffi::c_void, vs.len(), rad_hip::HIP_MEMCPY_HOST_TO_DEVICE, s);
+                    }
+                }
+            }
+            for (dst, src) in lp.extra_conv.iter().zip(snap.loop_conv.iter()) {
+                if let (Some(d), Some(h)) = (dst, src) {
+                    unsafe {
+                        rad_hip::hipMemcpyAsync(d.ptr, h.as_ptr() as *const core::ffi::c_void, h.len(), rad_hip::HIP_MEMCPY_HOST_TO_DEVICE, s);
+                    }
+                }
+            }
+            for (dst, src) in lp.extra_gdn.iter().zip(snap.loop_gdn.iter()) {
+                if let (Some(d), Some(h)) = (dst, src) {
+                    unsafe {
+                        rad_hip::hipMemcpyAsync(d.ptr, h.as_ptr() as *const core::ffi::c_void, h.len(), rad_hip::HIP_MEMCPY_HOST_TO_DEVICE, s);
+                    }
                 }
             }
         }

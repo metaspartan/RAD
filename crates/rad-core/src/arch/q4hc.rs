@@ -113,9 +113,10 @@ impl HcState {
                 });
             } else {
                 let p = format!("{lp}{i}");
+                let add_one = cfg.norm_weight_offset != 0.0;
                 let load_hf_sub = |kind: &str| -> Result<HcSubLayer> {
                     let hp = format!("{p}.{kind}_hyper_connection");
-                    let norm = load_norm_plus(&format!("{hp}.hc_norm.weight"), true)?;
+                    let norm = load_norm_plus(&format!("{hp}.hc_norm.weight"), add_one)?;
                     let up = src.load_linear_gpu(&format!("{hp}.input_mix_weight_up.weight"), None, lin_fmt)?;
                     let dn_n = format!("{hp}.input_mix_weight_down.weight");
                     let inj_n = format!("{hp}.block_inject_weight.weight");
@@ -143,11 +144,12 @@ impl HcState {
                 if src.has_tensor("output_hc_up.weight") { Some(src.load_linear_gpu("output_hc_up.weight", None, lin_fmt)?) } else { None },
             )
         } else if load_out_hc && is_hf_hc {
+            let add_one = cfg.norm_weight_offset != 0.0;
             let mp = format!("{wp}hyper_connection_mixer");
             let mp_alt = "model.hyper_connection_mixer".to_string();
             let base = if src.has_tensor(&format!("{mp}.hc_norm.weight")) { mp } else { mp_alt };
             (
-                if src.has_tensor(&format!("{base}.hc_norm.weight")) { Some(load_norm_plus(&format!("{base}.hc_norm.weight"), true)?) } else { None },
+                if src.has_tensor(&format!("{base}.hc_norm.weight")) { Some(load_norm_plus(&format!("{base}.hc_norm.weight"), add_one)?) } else { None },
                 if src.has_tensor(&format!("{base}.input_mix_weight_down.weight")) { Some(src.load_linear_gpu(&format!("{base}.input_mix_weight_down.weight"), None, lin_fmt)?) } else { None },
                 if src.has_tensor(&format!("{base}.input_mix_weight_up.weight")) { Some(src.load_linear_gpu(&format!("{base}.input_mix_weight_up.weight"), None, lin_fmt)?) } else { None },
             )
@@ -251,6 +253,7 @@ impl HcState {
             };
             (lp, on, od, ou)
         } else {
+            let add_one = cfg.norm_weight_offset != 0.0;
             let pref = if src.has_tensor("mtp.layers.0.attn_hyper_connection.hc_norm.weight") {
                 "mtp."
             } else {
@@ -258,7 +261,7 @@ impl HcState {
             };
             let load_hf_sub = |kind: &str| -> Result<HcSubLayer> {
                 let hp = format!("{pref}layers.0.{kind}_hyper_connection");
-                let norm = load_norm_plus(&format!("{hp}.hc_norm.weight"), true)?;
+                let norm = load_norm_plus(&format!("{hp}.hc_norm.weight"), add_one)?;
                 let up = src.load_linear_gpu(&format!("{hp}.input_mix_weight_up.weight"), None, lin_fmt)?;
                 let dn_n = format!("{hp}.input_mix_weight_down.weight");
                 let inj_n = format!("{hp}.block_inject_weight.weight");
@@ -279,7 +282,7 @@ impl HcState {
             };
             let mp = format!("{pref}hyper_connection_mixer");
             let on = if src.has_tensor(&format!("{mp}.hc_norm.weight")) {
-                Some(load_norm_plus(&format!("{mp}.hc_norm.weight"), true)?)
+                Some(load_norm_plus(&format!("{mp}.hc_norm.weight"), add_one)?)
             } else {
                 None
             };
@@ -815,9 +818,41 @@ pub fn load_stacked_moe_gguf(
     })
 }
 
+fn find_switch_mlp_prefix(src: &WeightSource, p: &str, li: usize) -> Option<String> {
+    for base in [
+        format!("{p}.mlp.switch_mlp"),
+        format!("model.layers.{li}.mlp.switch_mlp"),
+        format!("language_model.layers.{li}.mlp.switch_mlp"),
+    ] {
+        if src.has_tensor(&format!("{base}.gate_proj.jt_packed"))
+            || src.has_tensor(&format!("{base}.gate_proj.tq2_packed"))
+            || src.has_tensor(&format!("{base}.gate_proj.weight"))
+        {
+            return Some(base);
+        }
+    }
+    None
+}
+
+pub fn has_stacked_moe_hf(src: &WeightSource, cfg: &LlmConfig, p: &str, li: usize) -> bool {
+    if src.has_tensor(&format!("{p}.mlp.experts.gate_up_proj")) {
+        return true;
+    }
+    if find_switch_mlp_prefix(src, p, li).is_some() {
+        return true;
+    }
+    cfg.n_expert > 0
+        && cfg.n_expert <= 1024
+        && (cfg.n_embd & 31) == 0
+        && (cfg.n_ff_exp & 31) == 0
+        && src.has_tensor(&format!("{p}.mlp.experts.0.gate_proj.weight"))
+}
+
 pub fn load_stacked_moe_hf(
     src: &WeightSource,
+    cfg: &LlmConfig,
     p: &str,
+    li: usize,
     lin_fmt: LinearFormat,
 ) -> Result<StackedMoeFfn> {
     let router = src.load_linear_first_of(
@@ -832,17 +867,27 @@ pub fn load_stacked_moe_hf(
         ])
         .and_then(|n| src.load_f32_dev(n).ok());
     let (w_gate_exps, w_up_exps, w_down_exps, n_expert, n_ff_exp, _) =
-        if src.has_tensor(&format!("{p}.mlp.switch_mlp.gate_proj.weight")) {
-            src.load_safetensors_mlx_switch_moe_q4(
-                &format!("{p}.mlp.switch_mlp.gate_proj"),
-                &format!("{p}.mlp.switch_mlp.up_proj"),
-                &format!("{p}.mlp.switch_mlp.down_proj"),
-            )?
-        } else {
+        if let Some(sw) = find_switch_mlp_prefix(src, p, li) {
+            let gp = format!("{sw}.gate_proj");
+            let up = format!("{sw}.up_proj");
+            let dp = format!("{sw}.down_proj");
+            if src.has_tensor(&format!("{gp}.jt_packed"))
+                || src.has_tensor(&format!("{gp}.tq2_packed"))
+                || src.has_tensor(&format!("{dp}.jt_packed"))
+                || src.has_tensor(&format!("{dp}.tq2_packed"))
+            {
+                crate::weights::jang::load_janght_switch_moe_q4(src, &gp, &up, &dp)?
+            } else {
+                src.load_safetensors_mlx_switch_moe_q4(&gp, &up, &dp)?
+            }
+        } else if src.has_tensor(&format!("{p}.mlp.experts.gate_up_proj")) {
             src.load_safetensors_experts_stacked_q4(
                 &format!("{p}.mlp.experts.gate_up_proj"),
                 &format!("{p}.mlp.experts.down_proj"),
             )?
+        } else {
+            let n_exp = if cfg.n_expert > 0 { cfg.n_expert } else { router.n_out };
+            src.load_safetensors_experts_unfused_q4(&format!("{p}.mlp.experts"), n_exp)?
         };
     let shared = if src.has_tensor(&format!("{p}.mlp.shared_expert.gate_proj.weight")) {
         Some(DenseMlp {

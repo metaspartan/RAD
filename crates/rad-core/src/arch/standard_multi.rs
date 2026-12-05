@@ -105,7 +105,7 @@ impl StandardLlm {
     }
 
     pub fn enable_multi(&mut self, want_seqs: usize) -> Result<usize> {
-        if !self.has_lm_head || want_seqs <= 1 {
+        if !self.has_lm_head || want_seqs <= 1 || self.looped.is_some() {
             return Ok(1);
         }
         if let Some(ref m) = self.multi {

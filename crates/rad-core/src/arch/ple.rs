@@ -116,7 +116,12 @@ fn dequant_ple_row(ggml_type: u32, row_bytes: &[u8], out: &mut [f32]) {
             }
         }
         _ => {
-            out.fill(0.0);
+            let vals = crate::weights::dequant::dequant_gguf_to_f32(ggml_type, row_bytes, out.len());
+            let n = vals.len().min(out.len());
+            out[..n].copy_from_slice(&vals[..n]);
+            if n < out.len() {
+                out[n..].fill(0.0);
+            }
         }
     }
 }
@@ -148,6 +153,7 @@ struct MlxPleShard {
     s_dtype: u8,
     bits: usize,
     group_size: usize,
+    fp8_scale: f32,
 }
 
 enum PleTable {
@@ -209,7 +215,7 @@ impl PleTable {
                         let _ = wm.advise_range(memmap2::Advice::WillNeed, sh.w_off, w_end - sh.w_off);
                         Self::touch_slice(&wm[sh.w_off..w_end]);
                     }
-                    if sh.bits > 0 {
+                    if sh.s_row_bytes > 0 {
                         let s_len = sh.row_count.saturating_mul(sh.s_row_bytes);
                         let sm = &mmaps[sh.s_mmap];
                         let s_end = sh.s_off.saturating_add(s_len).min(sm.len());
@@ -218,6 +224,8 @@ impl PleTable {
                             let _ = sm.advise_range(memmap2::Advice::WillNeed, sh.s_off, s_end - sh.s_off);
                             Self::touch_slice(&sm[sh.s_off..s_end]);
                         }
+                    }
+                    if sh.b_row_bytes > 0 {
                         let b_len = sh.row_count.saturating_mul(sh.b_row_bytes);
                         let bm = &mmaps[sh.b_mmap];
                         let b_end = sh.b_off.saturating_add(b_len).min(bm.len());
@@ -265,6 +273,20 @@ impl PleTable {
                     } else if sh.s_dtype == 2 {
                         for (i, d) in dst.iter_mut().enumerate() {
                             *d = f16_to_f32(u16::from_le_bytes([wb[i * 2], wb[i * 2 + 1]]));
+                        }
+                    } else if sh.s_dtype == 3 {
+                        let sc = sh.fp8_scale;
+                        for (i, d) in dst.iter_mut().enumerate() {
+                            *d = crate::weights::dequant::fp8_e4m3_to_f32(wb[i]) * sc;
+                        }
+                    } else if sh.s_dtype == 4 {
+                        let sb = &mmaps[sh.s_mmap][sh.s_off + lr * sh.s_row_bytes..sh.s_off + (lr + 1) * sh.s_row_bytes];
+                        let sc = bf16_to_f32(u16::from_le_bytes([sb[0], sb[1]]));
+                        let pairs = cols / 2;
+                        for j in 0..pairs {
+                            let byte = wb[j];
+                            dst[j * 2] = sc * (((byte & 0x0f) as f32) - 7.5f32);
+                            dst[j * 2 + 1] = sc * (((byte >> 4) as f32) - 7.5f32);
                         }
                     } else {
                         for (i, d) in dst.iter_mut().enumerate() {
@@ -379,7 +401,7 @@ impl PleState {
             return Ok(None);
         }
         match src {
-            WeightSource::Gguf(g, _) => Self::try_load_gguf(src, g, cfg, lin_fmt, max_batch),
+            WeightSource::Gguf(g, _, _) => Self::try_load_gguf(src, g, cfg, lin_fmt, max_batch),
             WeightSource::Safetensors { st, config, .. } => Self::try_load_st(src, st, config, cfg, lin_fmt, max_batch),
         }
     }
@@ -506,10 +528,22 @@ impl PleState {
             None => return Ok(None),
         };
         let p0 = format!("{lp}{first_li}.ple");
-        let mult_key = format!("{p0}.ple_embedding.layer_multipliers");
-        if !st.has_tensor(&mult_key) {
+        let pe_pref = if st.has_tensor(&format!("{p0}.ple_embedding.layer_multipliers")) {
+            format!("{p0}.ple_embedding")
+        } else if st.has_tensor(&format!("{p0}.layer_multipliers")) {
+            p0.clone()
+        } else {
             return Ok(None);
-        }
+        };
+        let mult_key = format!("{pe_pref}.layer_multipliers");
+        let fp8_ple_scale = {
+            let sk = format!("{pe_pref}.ngram_embedding.weight_scale");
+            if st.has_tensor(&sk) {
+                src.load_f32(&sk).ok().and_then(|v| v.first().copied()).unwrap_or(1.0f32)
+            } else {
+                1.0f32
+            }
+        };
         let tc = root_cfg.get("text_config").unwrap_or(root_cfg);
         let n_parts = tc.get("split_ngram_parts").and_then(|v| v.as_u64()).unwrap_or(128) as usize;
         let mut path_to_mmap: std::collections::HashMap<std::path::PathBuf, usize> = std::collections::HashMap::new();
@@ -529,8 +563,8 @@ impl PleState {
         let mut total_rows = 0usize;
         let mut head_dim = 0usize;
         for si in 0..n_parts {
-            let mlx_pref = format!("{p0}.ple_embedding.ngram_embedding.shards.{si}");
-            let hf_name = format!("{p0}.ple_embedding.ngram_embedding.shard_{si}.weight");
+            let mlx_pref = format!("{pe_pref}.ngram_embedding.shards.{si}");
+            let hf_name = format!("{pe_pref}.ngram_embedding.shard_{si}.weight");
             let w_key = if st.has_tensor(&format!("{mlx_pref}.weight")) {
                 format!("{mlx_pref}.weight")
             } else if st.has_tensor(&hf_name) {
@@ -577,15 +611,21 @@ impl PleState {
                     s_dtype,
                     bits,
                     group_size: gs,
+                    fp8_scale: 1.0,
                 });
             } else {
                 let cols = wt.shape[1];
                 let s_dtype = match wt.dtype.as_str() {
                     "BF16" => 1u8,
                     "F16" => 2u8,
+                    "F8_E4M3" => 3u8,
                     _ => 0u8,
                 };
-                let elem_b = if s_dtype == 0 { 4usize } else { 2usize };
+                let elem_b = match s_dtype {
+                    3 => 1usize,
+                    1 | 2 => 2usize,
+                    _ => 4usize,
+                };
                 if head_dim == 0 {
                     head_dim = cols;
                 }
@@ -604,9 +644,56 @@ impl PleState {
                     s_dtype,
                     bits: 0,
                     group_size: 1,
+                    fp8_scale: fp8_ple_scale,
                 });
             }
             total_rows += row_count;
+        }
+        if shards.is_empty() {
+            let mirai_dir = st.dir.join("ngram-int4");
+            if mirai_dir.is_dir() {
+                let mut files: Vec<std::path::PathBuf> = std::fs::read_dir(&mirai_dir)?
+                    .filter_map(|e| e.ok().map(|e| e.path()))
+                    .filter(|p| {
+                        p.file_name()
+                            .and_then(|s| s.to_str())
+                            .map(|s| s.starts_with("shard_") && s.ends_with(".safetensors"))
+                            .unwrap_or(false)
+                    })
+                    .collect();
+                files.sort();
+                for fp in files {
+                    let sf = crate::safetensors::SafetensorsFile::open(&fp)?;
+                    let (_, c_off, ct) = sf.tensor_file_loc("codes")?;
+                    let (_, s_off, st_t) = sf.tensor_file_loc("scales")?;
+                    let row_count = ct.shape[0];
+                    let packed_cols = ct.shape[1];
+                    let cols = packed_cols * 2;
+                    let w_mmap = get_mmap(&fp)?;
+                    if head_dim == 0 {
+                        head_dim = cols;
+                    }
+                    let _ = st_t;
+                    shards.push(MlxPleShard {
+                        row_start: total_rows,
+                        row_count,
+                        w_mmap,
+                        w_off: c_off,
+                        w_row_bytes: packed_cols,
+                        s_mmap: w_mmap,
+                        s_off,
+                        s_row_bytes: 2,
+                        b_mmap: w_mmap,
+                        b_off: s_off,
+                        b_row_bytes: 0,
+                        s_dtype: 4,
+                        bits: 0,
+                        group_size: 1,
+                        fp8_scale: 1.0,
+                    });
+                    total_rows += row_count;
+                }
+            }
         }
         if shards.is_empty() || head_dim == 0 {
             return Ok(None);
@@ -615,12 +702,12 @@ impl PleState {
         table.prefault();
         let multipliers: Vec<u64> = src.load_i64(&mult_key)?.into_iter().map(|v| v as u64).collect();
         let head_offsets: Vec<u64> = src
-            .load_i64(&format!("{p0}.ple_embedding.ngram_heads_offsets"))?
+            .load_i64(&format!("{pe_pref}.ngram_heads_offsets"))?
             .into_iter()
             .map(|v| v as u64)
             .collect();
         let head_vocab_sizes: Vec<u64> = src
-            .load_i64(&format!("{p0}.ple_embedding.ngram_heads_vocab_sizes"))?
+            .load_i64(&format!("{pe_pref}.ngram_heads_vocab_sizes"))?
             .into_iter()
             .map(|v| v as u64)
             .collect();
@@ -637,10 +724,14 @@ impl PleState {
             .and_then(|v| v.as_i64().or_else(|| v.as_array().and_then(|a| a.last()).and_then(|x| x.as_i64())))
             .map(|v| v as i32)
             .unwrap_or_else(|| cfg.eos_token_ids.first().copied().unwrap_or(248044));
+        let norm_off = cfg.norm_weight_offset;
         let load_norm_plus = |name: &str| -> Result<DevBuf> {
+            if norm_off == 0.0 {
+                return src.load_f32_dev(name);
+            }
             let mut v = src.load_f32(name)?;
             for x in &mut v {
-                *x += 1.0f32;
+                *x += norm_off;
             }
             crate::weights::upload_f32(&v)
         };
@@ -656,6 +747,11 @@ impl PleState {
             let st_bytes = conv_hist * hc_dim * 4;
             let mut conv_state = dev_alloc(st_bytes)?;
             dev_copy_from(&mut conv_state, &vec![0u8; st_bytes], None)?;
+            let conv_w_name = if src.has_tensor(&format!("{pl}.conv1d.weight")) {
+                format!("{pl}.conv1d.weight")
+            } else {
+                format!("{pl}.conv1d_weight")
+            };
             layers.push(PleLayer {
                 layer_idx: li,
                 key_proj: src.load_linear_gpu(&format!("{pl}.key_proj.weight"), None, lin_fmt)?,
@@ -663,7 +759,7 @@ impl PleState {
                 norm_key: load_norm_plus(&format!("{pl}.norm_key.weight"))?,
                 norm_query: load_norm_plus(&format!("{pl}.norm_query.weight"))?,
                 norm_conv: load_norm_plus(&format!("{pl}.norm_conv.weight"))?,
-                conv_w: src.load_f32_dev(&format!("{pl}.conv1d.weight"))?,
+                conv_w: src.load_f32_dev(&conv_w_name)?,
                 conv_state,
                 tree_gv_norm: None,
             });

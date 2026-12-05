@@ -135,6 +135,7 @@ pub struct StandardLlm {
     pub(super) multi: Option<crate::arch::standard_multi::StdMultiState>,
     pub(super) tree_state: Option<crate::arch::standard_tree::StdTreeState>,
     pub(super) stacked_moe_scratch: Option<q4hc::StackedMoeScratch>,
+    pub(super) looped: Option<crate::arch::looped::LoopedQwen4State>,
 }
 
 unsafe impl Send for StandardLlm {}
@@ -254,11 +255,15 @@ pub(super) fn load_moe_ffn(
 
 impl StandardLlm {
     pub fn load(path: &Path, max_ctx: usize, prefer_q4: bool) -> Result<Self> {
-        Self::load_with_layers(path, max_ctx, prefer_q4, None, true)
+        Self::load_with_layers(path, max_ctx, prefer_q4, None, true, None)
+    }
+
+    pub fn load_with_lora(path: &Path, max_ctx: usize, prefer_q4: bool, gguf_lora: Option<&Path>) -> Result<Self> {
+        Self::load_with_layers(path, max_ctx, prefer_q4, None, true, gguf_lora)
     }
 
     pub fn load_encoder(path: &Path, max_ctx: usize, max_layers: usize, prefer_q4: bool) -> Result<Self> {
-        Self::load_with_layers(path, max_ctx, prefer_q4, Some(max_layers), false)
+        Self::load_with_layers(path, max_ctx, prefer_q4, Some(max_layers), false, None)
     }
 
     fn load_with_layers(
@@ -267,8 +272,9 @@ impl StandardLlm {
         prefer_q4: bool,
         layer_limit: Option<usize>,
         load_lm_head: bool,
+        gguf_lora: Option<&Path>,
     ) -> Result<Self> {
-        let src = WeightSource::open(path)?;
+        let src = WeightSource::open_with_lora(path, gguf_lora)?;
         let mut cfg = LlmConfig::detect(&src)?;
         if let Some(lim) = layer_limit {
             cfg.n_layer = cfg.n_layer.min(lim);
@@ -460,11 +466,8 @@ impl StandardLlm {
                 } else {
                     None
                 };
-                let ffn = if is_moe
-                    && (src.has_tensor(&format!("{p}.mlp.experts.gate_up_proj"))
-                        || src.has_tensor(&format!("{p}.mlp.switch_mlp.gate_proj.weight")))
-                {
-                    StdFfn::MoeStacked(q4hc::load_stacked_moe_hf(&src, &p, lin_fmt)?)
+                let ffn = if is_moe && q4hc::has_stacked_moe_hf(&src, &cfg, &p, i) {
+                    StdFfn::MoeStacked(q4hc::load_stacked_moe_hf(&src, &cfg, &p, i, lin_fmt)?)
                 } else if is_moe
                     && (src.has_tensor(&format!("{p}.mlp.gate.weight"))
                         || src.has_tensor(&format!("{p}.block_sparse_moe.gate.weight"))
@@ -738,6 +741,7 @@ impl StandardLlm {
             multi: None,
             tree_state: None,
             stacked_moe_scratch,
+            looped: None,
         };
         #[cfg(target_os = "macos")]
         model.prepack_q2_weights();
@@ -769,6 +773,7 @@ impl StandardLlm {
         if let Some(ref mut ple) = self.ple {
             let _ = ple.reset(s);
         }
+        self.reset_looped();
     }
 
     pub fn is_eos(&self, tok: i32) -> bool {
@@ -1165,11 +1170,15 @@ impl StandardLlm {
         let mut hc_next_norm_done = false;
         let use_block_input_tap = self.use_hc_block_input_tap();
 
-        for li in 0..self.layers.len() {
+        let visits = self.build_visit_schedule();
+        for &(li, pass) in &visits {
             let global_li = self.layer_offset + li;
-            if let Some(ref hc) = self.hc {
-                if let Some(ref ple) = self.ple {
-                    ple.apply_seq(s, global_li, &hc.streams, self.xq_buf.ptr, b, self.cfg.rms_eps)?;
+            self.loop_before_visit(li, pass, b)?;
+            if pass == 0 {
+                if let Some(ref hc) = self.hc {
+                    if let Some(ref ple) = self.ple {
+                        ple.apply_seq(s, global_li, &hc.streams, self.xq_buf.ptr, b, self.cfg.rms_eps)?;
+                    }
                 }
             }
             let kv_idx = if self.kv.len() == 1 { 0 } else { li };
@@ -1868,7 +1877,7 @@ impl StandardLlm {
                         )?;
                         if let (Some(ref sg), Some(ref hc)) = (&moe.shared_gate, &self.hc) {
                             if allreduce.is_none() && self.layers[li].post_ffn_norm.is_none() {
-                                let can_fuse_next = li + 1 < self.layers.len() && capture_layers.is_none() && self.ple.as_ref().map_or(true, |p| p.layer_slot_idx(global_li + 1).is_none());
+                                let can_fuse_next = self.looped.is_none() && li + 1 < self.layers.len() && capture_layers.is_none() && self.ple.as_ref().map_or(true, |p| p.layer_slot_idx(global_li + 1).is_none());
                                 if can_fuse_next && hc.try_post_ffn_shared_moe_next_norm(s, li, &self.norm_buf, sg, &self.proj_out, &self.moe_accum, self.xq_buf.ptr, b, self.cfg.rms_eps) {
                                     hc_post_ffn_done = true;
                                     hc_next_norm_done = true;
@@ -1944,6 +1953,7 @@ impl StandardLlm {
                     }
                 }
             }
+            self.loop_after_visit(li, pass, b)?;
         }
         if self.has_lm_head {
             if let Some(ref hc) = self.hc {
