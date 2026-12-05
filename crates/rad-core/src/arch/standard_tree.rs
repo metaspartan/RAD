@@ -41,6 +41,8 @@ pub struct StdTreeState {
     pub verify_graphs: Vec<(usize, Vec<usize>, rad_hip::CapturedGraph)>,
     pub verify_graph_failed_mask: u64,
     pub verify_graph_warmed_mask: u64,
+    pub commit_graphs: Vec<(usize, rad_hip::CapturedGraph)>,
+    pub commit_graph_failed_mask: u64,
 }
 
 impl StandardLlm {
@@ -151,7 +153,25 @@ impl StandardLlm {
                     self.cfg.head_dim as i32,
                     self.kv_tq_bits,
                 );
-                if is_decode {
+                if is_decode && self.graph_capturing {
+                    ops_ext::rad_llm_gqa_batch_tq_dpos(
+                        s,
+                        self.q_buf.ptr as *const f32,
+                        self.kv[kv_idx].k.ptr as *const u32,
+                        self.kv[kv_idx].v.ptr as *const u32,
+                        std::ptr::null(),
+                        self.attn_out.ptr as *mut f32,
+                        self.d_kv_pos.ptr as *const i32,
+                        1,
+                        self.cfg.n_head as i32,
+                        self.cfg.n_head_kv as i32,
+                        self.cfg.head_dim as i32,
+                        layer_swa,
+                        self.cfg.attn_logit_softcap,
+                        self.kv_tq_bits,
+                        0,
+                    );
+                } else if is_decode {
                     ops_ext::rad_llm_gqa_decode_tq(
                         s,
                         self.q_buf.ptr as *const f32,
@@ -306,6 +326,8 @@ impl StandardLlm {
             verify_graphs: Vec::new(),
             verify_graph_failed_mask: 0,
             verify_graph_warmed_mask: 0,
+            commit_graphs: Vec::new(),
+            commit_graph_failed_mask: 0,
         });
         Ok(())
     }
@@ -446,6 +468,7 @@ impl StandardLlm {
                 if let Some(st) = self.tree_state.as_mut() {
                     st.verify_graphs.clear();
                     st.verify_graph_warmed_mask = 0;
+                    st.commit_graphs.clear();
                 }
             }
             ple.prepare_tree(s, tree_tokens, tree_parents)?;
@@ -1449,133 +1472,6 @@ impl StandardLlm {
                 }
             }
         }
-        Ok(())
-    }
-
-    pub fn commit_ubtree(&mut self, path: &[i32]) -> Result<()> {
-        self.commit_ubtree_async(path)?;
-        unsafe { rad_hip::hipStreamSynchronize(self.stream) };
-        Ok(())
-    }
-
-    pub fn commit_ubtree_async(&mut self, path: &[i32]) -> Result<()> {
-        let n_acc = path.len();
-        if n_acc == 0 {
-            return Ok(());
-        }
-        let s = self.stream;
-        let (pos0, d_path_ptr) = {
-            let st = self.tree_state.as_mut().ok_or_else(|| anyhow::anyhow!("missing tree state"))?;
-            let pb = unsafe { std::slice::from_raw_parts(path.as_ptr() as *const u8, n_acc * 4) };
-            dev_copy_from(&mut st.d_path, pb, Some(s))?;
-            (st.last_pos0, st.d_path.ptr as *const i32)
-        };
-        let needs_compact = path.iter().enumerate().any(|(d, &n)| n as usize != d);
-        for (li, l) in self.layers.iter().enumerate() {
-            match &l.attn {
-                StdAttn::Gqa(_) => {
-                    if needs_compact {
-                        let kv_idx = if self.kv.len() == 1 { 0 } else { li };
-                        unsafe {
-                            if self.kv_tq_bits > 0 {
-                                ops_ext::rad_llm_tq_compact_tree(
-                                    s,
-                                    self.kv[kv_idx].k.ptr as *mut u32,
-                                    self.kv[kv_idx].v.ptr as *mut u32,
-                                    d_path_ptr,
-                                    pos0 as i32,
-                                    self.cfg.n_head_kv as i32,
-                                    self.cfg.head_dim as i32,
-                                    self.kv_tq_bits,
-                                    n_acc as i32,
-                                );
-                            } else {
-                                ops_ext::rad_llm_kv_compact_tree(
-                                    s,
-                                    self.kv[kv_idx].k.ptr as *mut u16,
-                                    self.kv[kv_idx].v.ptr as *mut u16,
-                                    d_path_ptr,
-                                    pos0 as i32,
-                                    self.max_ctx as i32,
-                                    self.cfg.n_head_kv as i32,
-                                    self.cfg.head_dim as i32,
-                                    n_acc as i32,
-                                );
-                            }
-                        }
-                    }
-                }
-                StdAttn::Gdn(gdn) => {
-                    let st = self.tree_state.as_ref().unwrap();
-                    if let Some(gs) = st.gdn_saved.iter().find(|x| x.layer_idx == li) {
-                        let conv_dim = (gdn.n_k_heads * gdn.head_dim * 2 + gdn.n_v_heads * gdn.head_dim) as i32;
-                        let c_st = self.conv_states[li].as_ref().unwrap().ptr as *mut f32;
-                        let s_st = self.gdn_ssm_states[li].as_ref().unwrap().ptr as *mut f32;
-                        let gdn_eps = if self.cfg.arch_name.contains("qwen4") { -self.cfg.rms_eps } else { self.cfg.rms_eps };
-                        unsafe {
-                            ops_ext::rad_llm_gdn_commit_path(
-                                s,
-                                gs.qkv_raw.ptr as *const f32,
-                                gs.qkv_conv.ptr as *const f32,
-                                gs.alpha.ptr as *const f32,
-                                gs.beta.ptr as *const f32,
-                                gdn.ssm_a.ptr as *const f32,
-                                gdn.ssm_dt.ptr as *const f32,
-                                d_path_ptr,
-                                c_st,
-                                s_st,
-                                conv_dim,
-                                gdn.d_conv as i32,
-                                if gdn.v_grouped { -(gdn.n_k_heads as i32) } else { gdn.n_k_heads as i32 },
-                                gdn.n_v_heads as i32,
-                                gdn.head_dim as i32,
-                                n_acc as i32,
-                                gdn_eps,
-                            );
-                        }
-                    }
-                }
-                StdAttn::ShortConv(sc) => {
-                    let st = self.tree_state.as_ref().unwrap();
-                    if n_acc < st.cap_b {
-                        if let Some(scs) = st.sc_saved.iter().find(|x| x.layer_idx == li) {
-                            let st_ptr = self.conv_states[li].as_ref().unwrap().ptr as *mut f32;
-                            let st_bytes = (scs.l_cache.saturating_sub(1)).max(1) * scs.sc_dim * 4;
-                            unsafe {
-                                rad_hip::hipMemcpyAsync(
-                                    st_ptr as *mut core::ffi::c_void,
-                                    scs.saved_state.ptr,
-                                    st_bytes,
-                                    rad_hip::HIP_MEMCPY_DEVICE_TO_DEVICE,
-                                    s,
-                                );
-                                ops_ext::rad_llm_lfm_shortconv(
-                                    s,
-                                    scs.bcx_saved.ptr as *const f32,
-                                    sc.conv_w.ptr as *const f32,
-                                    st_ptr,
-                                    self.attn_out.ptr as *mut f32,
-                                    self.xq_buf.ptr,
-                                    scs.sc_dim as i32,
-                                    scs.l_cache as i32,
-                                    n_acc as i32,
-                                    0,
-                                );
-                            }
-                        }
-                    }
-                }
-                _ => {}
-            }
-        }
-        if let Some(ref mut ple) = self.ple {
-            let acc_toks: Vec<i32> = {
-                let st = self.tree_state.as_ref().unwrap();
-                path.iter().map(|&nid| st.last_tree_tokens.get(nid as usize).copied().unwrap_or(ple.eos_token_id)).collect()
-            };
-            ple.commit_tree(s, d_path_ptr, &acc_toks);
-        }
-        self.pos = pos0 + n_acc;
         Ok(())
     }
 

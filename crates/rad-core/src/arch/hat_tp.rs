@@ -4,6 +4,7 @@ use std::path::Path;
 use crate::arch::config::LlmConfig;
 use crate::arch::gdn;
 use crate::arch::mla;
+use crate::arch::ops_ext;
 use crate::arch::q4hc::{self, HcState};
 use crate::arch::standard::{DenseMlp, GqaAttn, ShortConvBlock, StandardLlm, StdAttn, StdFfn, StdKvLayer, StdLayer};
 use crate::weights::{dev_alloc, dev_copy_from, dev_copy_to_host, LinearFormat, WeightSource};
@@ -922,7 +923,6 @@ impl StandardLlm {
         if self.graph_state == 0 {
             let all_moe_gpu = self.layers.iter().all(|l| !matches!(l.ffn, StdFfn::Moe(_)));
             let can_graph = !cfg!(target_os = "macos")
-                && self.kv_tq_bits == 0
                 && all_moe_gpu
                 && self.has_lm_head
                 && self.cfg.head_dim <= 256
@@ -942,6 +942,29 @@ impl StandardLlm {
             dev_copy_from(&mut self.d_kv_pos, pb, Some(self.stream))?;
             if let Some(ref mut ple) = self.ple {
                 ple.prepare_seq(self.stream, &[tok], false)?;
+            }
+            if self.kv_tq_bits > 0 {
+                if let Some(kv0) = self.kv.first() {
+                    unsafe {
+                        ops_ext::rad_llm_gqa_batch_tq_dpos(
+                            self.stream,
+                            self.q_buf.ptr as *const f32,
+                            kv0.k.ptr as *const u32,
+                            kv0.v.ptr as *const u32,
+                            std::ptr::null(),
+                            self.attn_out.ptr as *mut f32,
+                            self.d_kv_pos.ptr as *const i32,
+                            1,
+                            self.cfg.n_head as i32,
+                            self.cfg.n_head_kv as i32,
+                            self.cfg.head_dim as i32,
+                            0,
+                            self.cfg.attn_logit_softcap,
+                            self.kv_tq_bits,
+                            0,
+                        );
+                    }
+                }
             }
             unsafe { rad_hip::hipStreamSynchronize(self.stream) };
             let orig_s = self.stream;
@@ -1020,6 +1043,179 @@ impl StandardLlm {
             }
         }
         Ok(stacked)
+    }
+
+    fn enqueue_commit_linear(&self, s: rad_hip::HipStream, d_path_ptr: *const i32, n_acc: usize) {
+        let st = self.tree_state.as_ref().unwrap();
+        let gdn_eps = if self.cfg.arch_name.contains("qwen4") { -self.cfg.rms_eps } else { self.cfg.rms_eps };
+        for (li, l) in self.layers.iter().enumerate() {
+            if let StdAttn::Gdn(gdn) = &l.attn {
+                if let Some(gs) = st.gdn_saved.iter().find(|x| x.layer_idx == li) {
+                    let conv_dim = (gdn.n_k_heads * gdn.head_dim * 2 + gdn.n_v_heads * gdn.head_dim) as i32;
+                    let c_st = self.conv_states[li].as_ref().unwrap().ptr as *mut f32;
+                    let s_st = self.gdn_ssm_states[li].as_ref().unwrap().ptr as *mut f32;
+                    unsafe {
+                        ops_ext::rad_llm_gdn_commit_path(
+                            s,
+                            gs.qkv_raw.ptr as *const f32,
+                            gs.qkv_conv.ptr as *const f32,
+                            gs.alpha.ptr as *const f32,
+                            gs.beta.ptr as *const f32,
+                            gdn.ssm_a.ptr as *const f32,
+                            gdn.ssm_dt.ptr as *const f32,
+                            d_path_ptr,
+                            c_st,
+                            s_st,
+                            conv_dim,
+                            gdn.d_conv as i32,
+                            if gdn.v_grouped { -(gdn.n_k_heads as i32) } else { gdn.n_k_heads as i32 },
+                            gdn.n_v_heads as i32,
+                            gdn.head_dim as i32,
+                            n_acc as i32,
+                            gdn_eps,
+                        );
+                    }
+                }
+            }
+        }
+        if let Some(ref ple) = self.ple {
+            ple.commit_tree_gpu(s, d_path_ptr, n_acc);
+        }
+    }
+
+    pub fn commit_ubtree(&mut self, path: &[i32]) -> Result<()> {
+        self.commit_ubtree_async(path)?;
+        unsafe { rad_hip::hipStreamSynchronize(self.stream) };
+        Ok(())
+    }
+
+    pub fn commit_ubtree_async(&mut self, path: &[i32]) -> Result<()> {
+        let n_acc = path.len();
+        if n_acc == 0 {
+            return Ok(());
+        }
+        let s = self.stream;
+        let (pos0, d_path_ptr) = {
+            let st = self.tree_state.as_mut().ok_or_else(|| anyhow::anyhow!("missing tree state"))?;
+            let pb = unsafe { std::slice::from_raw_parts(path.as_ptr() as *const u8, n_acc * 4) };
+            dev_copy_from(&mut st.d_path, pb, Some(s))?;
+            (st.last_pos0, st.d_path.ptr as *const i32)
+        };
+        let needs_compact = path.iter().enumerate().any(|(d, &n)| n as usize != d);
+        let has_shortconv = self.layers.iter().any(|l| matches!(l.attn, StdAttn::ShortConv(_)));
+        let has_linear_work = self.layers.iter().any(|l| matches!(l.attn, StdAttn::Gdn(_))) || self.ple.is_some();
+        let can_graph = !cfg!(target_os = "macos")
+            && !needs_compact
+            && !has_shortconv
+            && has_linear_work
+            && n_acc <= 16
+            && std::env::var("RAD_STD_NO_GRAPH").map(|v| v != "1").unwrap_or(true);
+        let mut ran_graph = false;
+        if can_graph {
+            let bit = 1u64 << (n_acc as u32);
+            let have = self.tree_state.as_ref().map(|st| st.commit_graphs.iter().any(|(k, _)| *k == n_acc)).unwrap_or(false);
+            let failed = self.tree_state.as_ref().map(|st| (st.commit_graph_failed_mask & bit) != 0).unwrap_or(false);
+            if !have && !failed {
+                unsafe { rad_hip::hipStreamSynchronize(s) };
+                let cap = unsafe {
+                    rad_hip::CapturedGraph::capture(|gs| {
+                        self.enqueue_commit_linear(gs, d_path_ptr, n_acc);
+                    })
+                };
+                let st = self.tree_state.as_mut().unwrap();
+                if let Ok(g) = cap {
+                    if st.commit_graphs.len() >= 12 {
+                        st.commit_graphs.remove(0);
+                    }
+                    st.commit_graphs.push((n_acc, g));
+                } else {
+                    st.commit_graph_failed_mask |= bit;
+                }
+            }
+            if let Some((_, ref g)) = self.tree_state.as_ref().unwrap().commit_graphs.iter().find(|(k, _)| *k == n_acc) {
+                g.launch_on(s).map_err(rad_hip::HipFail)?;
+                ran_graph = true;
+            }
+        }
+        if !ran_graph {
+            for (li, l) in self.layers.iter().enumerate() {
+                match &l.attn {
+                    StdAttn::Gqa(_) => {
+                        if needs_compact {
+                            let kv_idx = if self.kv.len() == 1 { 0 } else { li };
+                            unsafe {
+                                if self.kv_tq_bits > 0 {
+                                    ops_ext::rad_llm_tq_compact_tree(
+                                        s,
+                                        self.kv[kv_idx].k.ptr as *mut u32,
+                                        self.kv[kv_idx].v.ptr as *mut u32,
+                                        d_path_ptr,
+                                        pos0 as i32,
+                                        self.cfg.n_head_kv as i32,
+                                        self.cfg.head_dim as i32,
+                                        self.kv_tq_bits,
+                                        n_acc as i32,
+                                    );
+                                } else {
+                                    ops_ext::rad_llm_kv_compact_tree(
+                                        s,
+                                        self.kv[kv_idx].k.ptr as *mut u16,
+                                        self.kv[kv_idx].v.ptr as *mut u16,
+                                        d_path_ptr,
+                                        pos0 as i32,
+                                        self.max_ctx as i32,
+                                        self.cfg.n_head_kv as i32,
+                                        self.cfg.head_dim as i32,
+                                        n_acc as i32,
+                                    );
+                                }
+                            }
+                        }
+                    }
+                    StdAttn::ShortConv(sc) => {
+                        let st = self.tree_state.as_ref().unwrap();
+                        if n_acc < st.cap_b {
+                            if let Some(scs) = st.sc_saved.iter().find(|x| x.layer_idx == li) {
+                                let st_ptr = self.conv_states[li].as_ref().unwrap().ptr as *mut f32;
+                                let st_bytes = (scs.l_cache.saturating_sub(1)).max(1) * scs.sc_dim * 4;
+                                unsafe {
+                                    rad_hip::hipMemcpyAsync(
+                                        st_ptr as *mut core::ffi::c_void,
+                                        scs.saved_state.ptr,
+                                        st_bytes,
+                                        rad_hip::HIP_MEMCPY_DEVICE_TO_DEVICE,
+                                        s,
+                                    );
+                                    ops_ext::rad_llm_lfm_shortconv(
+                                        s,
+                                        scs.bcx_saved.ptr as *const f32,
+                                        sc.conv_w.ptr as *const f32,
+                                        st_ptr,
+                                        self.attn_out.ptr as *mut f32,
+                                        self.xq_buf.ptr,
+                                        scs.sc_dim as i32,
+                                        scs.l_cache as i32,
+                                        n_acc as i32,
+                                        0,
+                                    );
+                                }
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            self.enqueue_commit_linear(s, d_path_ptr, n_acc);
+        }
+        if let Some(ref mut ple) = self.ple {
+            let acc_toks: Vec<i32> = {
+                let st = self.tree_state.as_ref().unwrap();
+                path.iter().map(|&nid| st.last_tree_tokens.get(nid as usize).copied().unwrap_or(ple.eos_token_id)).collect()
+            };
+            ple.commit_tree_cpu(&acc_toks);
+        }
+        self.pos = pos0 + n_acc;
+        Ok(())
     }
 }
 

@@ -1144,7 +1144,7 @@ async fn main() -> anyhow::Result<()> {
                     let h_ptr = engine.last_hidden_dev_ptr();
                     md.sync_and_draft_chain(&mut engine, &next_toks, h_ptr, pos0, 0, None)?;
                     let txt = tokenizer.decode(&emitted, true).unwrap_or_default();
-                    if txt.len() > prev_len {
+                    if txt.len() > prev_len && txt.is_char_boundary(prev_len) && !txt.ends_with('\u{FFFD}') {
                         print!("{}", &txt[prev_len..]);
                         let _ = std::io::Write::flush(&mut std::io::stdout());
                         prev_len = txt.len();
@@ -1161,7 +1161,7 @@ async fn main() -> anyhow::Result<()> {
                     }
                     emitted.push(cur_tok as u32);
                     let txt = tokenizer.decode(&emitted, true).unwrap_or_default();
-                    if txt.len() > prev_len {
+                    if txt.len() > prev_len && txt.is_char_boundary(prev_len) && !txt.ends_with('\u{FFFD}') {
                         print!("{}", &txt[prev_len..]);
                         let _ = std::io::Write::flush(&mut std::io::stdout());
                         prev_len = txt.len();

@@ -1021,6 +1021,82 @@ extern "C" __global__ void rad_llm_gdn_commit_ssm_k(
     }
 }
 
+extern "C" __global__ void rad_llm_gdn_commit_ssm_128_k(
+    const float* __restrict__ qkv_conv,
+    const float* __restrict__ alpha,
+    const float* __restrict__ beta,
+    const float* __restrict__ ssm_a,
+    const float* __restrict__ ssm_dt,
+    const int* __restrict__ d_path,
+    float* __restrict__ ssm_state,
+    int n_k_heads, int n_v_heads, int n_acc, float eps, int state_f16
+) {
+    int hv = blockIdx.x;
+    if (hv >= n_v_heads) return;
+    int tid = threadIdx.x;
+    int sg = tid >> 5;
+    int lane = tid & 31;
+    int row0 = sg * 8;
+    int nk = n_k_heads < 0 ? -n_k_heads : n_k_heads;
+    int hk = n_k_heads < 0 ? hv / (n_v_heads / nk) : hv % nk;
+    int q_dim = nk * 128;
+    int v_dim = n_v_heads * 128;
+    int conv_dim = q_dim * 2 + v_dim;
+    float aeps = fabsf(eps);
+    float sa = ssm_a[hv];
+    float dt_b = ssm_dt[hv];
+    size_t h_off = (size_t)hv * 16384u;
+    __shared__ float4 sm_k[32];
+    __shared__ float sm_sc[2];
+    float4 sr[8];
+#pragma unroll
+    for (int i = 0; i < 8; ++i) {
+        size_t off = h_off + (size_t)(row0 + i) * 128u;
+        sr[i] = state_f16 ? ubt_load4_f16(ssm_state, off, lane) : reinterpret_cast<float4*>(ssm_state + off)[lane];
+    }
+    for (int k = 0; k < n_acc; ++k) {
+        int t = d_path[k];
+        const float* qt = qkv_conv + (size_t)t * conv_dim;
+        if (sg == 0) {
+            float4 kv = reinterpret_cast<const float4*>(qt + (size_t)q_dim + (size_t)hk * 128u)[lane];
+            float kk = ubt_warp_sum(kv.x * kv.x + kv.y * kv.y + kv.z * kv.z + kv.w * kv.w);
+            float inv_k = rsqrtf(kk + aeps);
+            sm_k[lane] = make_float4(kv.x * inv_k, kv.y * inv_k, kv.z * inv_k, kv.w * inv_k);
+            if (lane == 0) {
+                float a_in = alpha[(size_t)t * n_v_heads + hv] + dt_b;
+                float sp = (a_in > 20.0f) ? a_in : logf(1.0f + expf(a_in));
+                sm_sc[0] = expf(sa * sp);
+                sm_sc[1] = 1.0f / (1.0f + expf(-beta[(size_t)t * n_v_heads + hv]));
+            }
+        }
+        __syncthreads();
+        float4 kv = sm_k[lane];
+        float decay = sm_sc[0];
+        float bv = sm_sc[1];
+        const float* vh = qt + (size_t)(q_dim * 2) + (size_t)hv * 128u + row0;
+        float4 vh0 = reinterpret_cast<const float4*>(vh)[0];
+        float4 vh1 = reinterpret_cast<const float4*>(vh)[1];
+        float v_arr[8] = {vh0.x, vh0.y, vh0.z, vh0.w, vh1.x, vh1.y, vh1.z, vh1.w};
+#pragma unroll
+        for (int i = 0; i < 8; ++i) {
+            sr[i].x *= decay; sr[i].y *= decay; sr[i].z *= decay; sr[i].w *= decay;
+            float km = ubt_warp_sum(sr[i].x * kv.x + sr[i].y * kv.y + sr[i].z * kv.z + sr[i].w * kv.w);
+            float di = (v_arr[i] - km) * bv;
+            sr[i].x = fmaf(kv.x, di, sr[i].x);
+            sr[i].y = fmaf(kv.y, di, sr[i].y);
+            sr[i].z = fmaf(kv.z, di, sr[i].z);
+            sr[i].w = fmaf(kv.w, di, sr[i].w);
+        }
+        if (k + 1 < n_acc) __syncthreads();
+    }
+#pragma unroll
+    for (int i = 0; i < 8; ++i) {
+        size_t off = h_off + (size_t)(row0 + i) * 128u;
+        if (state_f16) ubt_store4_f16(ssm_state, off, lane, sr[i]);
+        else reinterpret_cast<float4*>(ssm_state + off)[lane] = sr[i];
+    }
+}
+
 extern "C" __global__ void rad_llm_topk64_rows_k(
     const float* __restrict__ logits,
     float* __restrict__ out_vals,
@@ -1595,6 +1671,14 @@ int rad_llm_gdn_commit_path(
     rad_llm_gdn_commit_conv_k<<<dim3((conv_dim + 255) / 256), dim3(256), 0, s>>>(
         qkv_raw, d_path, conv_state, conv_dim, d_conv, n_acc
     );
+    if (head_dim == 128) {
+        int sf16 = rocm_gdn_state_f16_enabled();
+        rad_llm_gdn_commit_ssm_128_k<<<dim3(n_v_heads), dim3(512), 0, s>>>(
+            qkv_conv, alpha, beta, ssm_a, ssm_dt, d_path, ssm_state,
+            n_k_heads, n_v_heads, n_acc, eps, sf16
+        );
+        return 0;
+    }
     int hd_arg = (head_dim == 128 && rocm_gdn_state_f16_enabled()) ? -128 : head_dim;
     rad_llm_gdn_commit_ssm_k<<<dim3((head_dim + 15) / 16, n_v_heads), dim3(128), 0, s>>>(
         qkv_conv, alpha, beta, ssm_a, ssm_dt, d_path, ssm_state,

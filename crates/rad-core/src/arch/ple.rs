@@ -1110,17 +1110,11 @@ impl PleState {
         Ok(())
     }
 
-    pub fn commit_tree(
-        &mut self,
-        s: HipStream,
-        d_path: *const i32,
-        acc_tokens: &[i32],
-    ) {
-        let n_acc = acc_tokens.len();
+    pub fn commit_tree_gpu(&self, s: HipStream, d_path: *const i32, n_acc: usize) {
         if n_acc == 0 {
             return;
         }
-        for l in &mut self.layers {
+        for l in &self.layers {
             if let Some(ref saved) = l.tree_gv_norm {
                 unsafe {
                     ops_ext::rad_llm_ple_conv_commit(
@@ -1135,6 +1129,13 @@ impl PleState {
                 }
             }
         }
+    }
+
+    pub fn commit_tree_cpu(&mut self, acc_tokens: &[i32]) {
+        let n_acc = acc_tokens.len();
+        if n_acc == 0 {
+            return;
+        }
         let n_prev = self.prev_tokens.len();
         if n_acc >= n_prev {
             self.prev_tokens.copy_from_slice(&acc_tokens[n_acc - n_prev..n_acc]);
@@ -1143,6 +1144,11 @@ impl PleState {
             let keep = n_prev - n_acc;
             self.prev_tokens[keep..].copy_from_slice(acc_tokens);
         }
+    }
+
+    pub fn commit_tree(&mut self, s: HipStream, d_path: *const i32, acc_tokens: &[i32]) {
+        self.commit_tree_gpu(s, d_path, acc_tokens.len());
+        self.commit_tree_cpu(acc_tokens);
     }
 
     pub fn slot_bytes(&self) -> usize {

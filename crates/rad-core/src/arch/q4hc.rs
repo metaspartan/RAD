@@ -903,7 +903,7 @@ pub fn run_stacked_moe_routed(
         std::env::var("RAD_MOE_GROUP_MIN_B")
             .ok()
             .and_then(|v| v.parse().ok())
-            .unwrap_or(8)
+            .unwrap_or(3)
     });
     unsafe {
         ops_ext::rad_llm_moe_route_topk(

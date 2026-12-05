@@ -189,6 +189,10 @@ int rad_llm_gdn_commit_path(
     int hd_arg = (head_dim == 128 && ubt_mtl_gdn_state_f16()) ? -128 : head_dim;
     UbtGdnRecurParams pr{n_k_heads, n_v_heads, hd_arg, n_acc, eps};
     const void* b2[7] = {qkv_conv, alpha, beta, ssm_a, ssm_dt, d_path, ssm_state};
+    if (head_dim == 128) {
+        rad_mtl_dispatch(s, "mtl_llm_gdn_commit_ssm_128", (uint32_t)n_v_heads, 1, 1, 512, 1, 1, b2, 7, &pr, sizeof(pr));
+        return 0;
+    }
     rad_mtl_dispatch(s, "mtl_llm_gdn_commit_ssm", ubt_cdiv(head_dim, 32), (uint32_t)n_v_heads, 1, 128, 1, 1, b2, 7, &pr, sizeof(pr));
     return 0;
 }

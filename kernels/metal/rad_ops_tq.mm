@@ -203,7 +203,7 @@ int rad_llm_gqa_batch_tq(
         const void* b1[7] = {q, k_tq, v_tq, d_tree_anc ? (const void*)d_tree_anc : (const void*)q, g_mtl_tq_sk_m, g_mtl_tq_sk_l, g_mtl_tq_sk_o};
         rad_mtl_dispatch(s, "mtl_llm_gqa_batch_tq_splitk", (uint32_t)n_head_kv, ny_s, (uint32_t)n_splits, 256, 1, 1, b1, 7, &p, sizeof(p));
         const void* b2[4] = {g_mtl_tq_sk_m, g_mtl_tq_sk_l, g_mtl_tq_sk_o, out};
-        rad_mtl_dispatch(s, "mtl_llm_gqa_tq_splitk_reduce", (uint32_t)n_head, (uint32_t)b, 1, 32, 1, 1, b2, 4, &p, sizeof(p));
+        rad_mtl_dispatch(s, "mtl_llm_gqa_tq_splitk_reduce", (uint32_t)n_head, (uint32_t)b, 1, 128, 1, 1, b2, 4, &p, sizeof(p));
         return 0;
     }
     uint32_t ny = (uint32_t)((gqa * b + 7) / 8);

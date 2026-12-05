@@ -843,33 +843,53 @@ kernel void mtl_llm_gqa_tq_splitk_reduce(
 ) {
     int h = int(tgid.x);
     int t = int(tgid.y);
-    int lane = int(tid);
+    int wid = int(tid >> 5);
+    int lane = int(tid & 31u);
     int dl = p.dh >> 5;
-    ulong base = (ulong(t) * ulong(p.n_head) + ulong(h)) * ulong(p.n_splits);
+    int n_splits = p.n_splits;
+    ulong base = (ulong(t) * ulong(p.n_head) + ulong(h)) * ulong(n_splits);
+    threadgroup float sm_m[128];
+    threadgroup float sm_l[128];
+    if (int(tid) < n_splits) {
+        sm_m[tid] = sk_m[base + ulong(tid)];
+        sm_l[tid] = sk_l[base + ulong(tid)];
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
     float m_max = -1e30f;
-    for (int sp = 0; sp < p.n_splits; ++sp) {
-        float ms = sk_m[base + ulong(sp)];
+    for (int sp = 0; sp < n_splits; ++sp) {
+        float ms = sm_m[sp];
         if (ms > m_max) m_max = ms;
     }
-    float l_sum = 0.0f;
+    float l_part = 0.0f;
     float fin[8];
     for (int i = 0; i < dl; ++i) fin[i] = 0.0f;
-    for (int sp = 0; sp < p.n_splits; ++sp) {
-        float ls = sk_l[base + ulong(sp)];
+    for (int sp = wid; sp < n_splits; sp += 4) {
+        float ls = sm_l[sp];
         if (ls > 0.0f) {
-            float w = exp2(sk_m[base + ulong(sp)] - m_max);
-            l_sum += ls * w;
+            float w = exp2(sm_m[sp] - m_max);
+            l_part += ls * w;
             const device float* op = sk_o + (base + ulong(sp)) * ulong(p.dh);
             for (int i = 0; i < dl; ++i) fin[i] = fma(w, op[lane * dl + i], fin[i]);
         }
     }
-    float inv = (l_sum > 0.0f) ? (1.0f / l_sum) : 0.0f;
-    for (int i = 0; i < dl; ++i) fin[i] *= inv;
-    tq_fwht_warp(fin, dl, lane, rsqrt(float(p.dh)));
-    device float* oh = out + (ulong(t) * ulong(p.n_head) + ulong(h)) * ulong(p.dh);
-    for (int i = 0; i < dl; ++i) {
-        int d = lane * dl + i;
-        oh[d] = fin[i] * tq_sign(d, 0x51a7c3d9u);
+    threadgroup float sm_ls[4];
+    threadgroup float sm_o[4][256];
+    if (lane == 0) sm_ls[wid] = l_part;
+    for (int i = 0; i < dl; ++i) sm_o[wid][lane * dl + i] = fin[i];
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (wid == 0) {
+        float l_sum = sm_ls[0] + sm_ls[1] + sm_ls[2] + sm_ls[3];
+        float inv = (l_sum > 0.0f) ? (1.0f / l_sum) : 0.0f;
+        for (int i = 0; i < dl; ++i) {
+            int d = lane * dl + i;
+            fin[i] = (sm_o[0][d] + sm_o[1][d] + sm_o[2][d] + sm_o[3][d]) * inv;
+        }
+        tq_fwht_warp(fin, dl, lane, rsqrt(float(p.dh)));
+        device float* oh = out + (ulong(t) * ulong(p.n_head) + ulong(h)) * ulong(p.dh);
+        for (int i = 0; i < dl; ++i) {
+            int d = lane * dl + i;
+            oh[d] = fin[i] * tq_sign(d, 0x51a7c3d9u);
+        }
     }
 }
 

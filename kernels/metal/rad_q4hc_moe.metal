@@ -193,6 +193,36 @@ kernel void mtl_llm_hc_group_rmsnorm_q8(
     device float* y = norm_buf + off;
     threadgroup float sm[8];
     float ss = 0.0f;
+    float vr[8];
+    if (p.n_embd <= 2048) {
+        for (int k = 0, i = int(tid); i < p.n_embd; ++k, i += 256) {
+            float v = x[i];
+            vr[k] = v;
+            ss = fma(v, v, ss);
+        }
+        ss = simd_sum(ss);
+        if (lane == 0) sm[sg] = ss;
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (tid == 0) {
+            float tot = 0.0f;
+            for (int k = 0; k < 8; ++k) tot += sm[k];
+            sm[0] = rsqrt(tot / float(p.n_embd) + p.eps);
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        float inv = sm[0];
+        ulong qbase = (ulong(t) * ulong(p.hc_mult) + ulong(m)) * ulong(p.n_embd >> 5);
+        device half* h_out = reinterpret_cast<device half*>(q8_out);
+        for (int k = 0, i = int(tid); i < p.n_embd; ++k, i += 256) {
+            float v = vr[k] * inv * w[i];
+            y[i] = v;
+            if (p.write_q8 == 2) {
+                h_out[off + ulong(i)] = half(v);
+            } else if (p.write_q8 != 0) {
+                qm_mtl_store_q8_1_sg(q8_out + qbase + ulong(i >> 5), v, lane);
+            }
+        }
+        return;
+    }
     for (int i = int(tid); i < p.n_embd; i += 256) {
         float v = x[i];
         ss = fma(v, v, ss);
@@ -269,19 +299,31 @@ kernel void mtl_llm_hc_mean_collapse_q8(
     int j = int(tgid.x) * 256 + int(tid);
     if (t >= p.b_cnt || j >= p.n_embd) return;
     ulong base = ulong(t) * ulong(p.hc_mult * p.n_embd);
-    float acc = 0.0f;
-    if (p.flag != 0) {
-        for (int m = 0; m < p.hc_mult; ++m) {
-            ulong idx = base + ulong(m) * ulong(p.n_embd) + ulong(j);
-            float g = 1.0f / (1.0f + exp(-gate[idx]));
-            acc = fma(src[idx], g, acc);
-        }
+    float val;
+    if (p.flag != 0 && p.hc_mult == 4) {
+        ulong i0 = base + ulong(j);
+        ulong i1 = i0 + ulong(p.n_embd);
+        ulong i2 = i1 + ulong(p.n_embd);
+        ulong i3 = i2 + ulong(p.n_embd);
+        float acc = src[i0] / (1.0f + exp(-gate[i0]))
+                  + src[i1] / (1.0f + exp(-gate[i1]))
+                  + src[i2] / (1.0f + exp(-gate[i2]))
+                  + src[i3] / (1.0f + exp(-gate[i3]));
+        val = acc * 0.25f;
     } else {
-        for (int m = 0; m < p.hc_mult; ++m) {
-            acc += src[base + ulong(m) * ulong(p.n_embd) + ulong(j)];
+        float acc = 0.0f;
+        if (p.flag != 0) {
+            for (int m = 0; m < p.hc_mult; ++m) {
+                ulong idx = base + ulong(m) * ulong(p.n_embd) + ulong(j);
+                acc = fma(src[idx], 1.0f / (1.0f + exp(-gate[idx])), acc);
+            }
+        } else {
+            for (int m = 0; m < p.hc_mult; ++m) {
+                acc += src[base + ulong(m) * ulong(p.n_embd) + ulong(j)];
+            }
         }
+        val = acc / float(p.hc_mult);
     }
-    float val = acc / float(p.hc_mult);
     ulong out_i = ulong(t) * ulong(p.n_embd) + ulong(j);
     dst[out_i] = val;
     if (p.write_q8 == 2) {
@@ -1276,7 +1318,36 @@ kernel void mtl_llm_moe_group_experts(
         }
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
-    if (tid == 0) {
+    if (p.n_exp <= 256) {
+        uint wid = tid >> 5;
+        uint lane = tid & 31u;
+        int c = (int(tid) < p.n_exp) ? atomic_load_explicit(&s_cnt[tid], memory_order_relaxed) : 0;
+        int act = (c > 0) ? 1 : 0;
+        int p_act = simd_prefix_inclusive_sum(act);
+        int p_off = simd_prefix_inclusive_sum(c);
+        threadgroup int sm_wa[8];
+        threadgroup int sm_wo[8];
+        if (lane == 31u) { sm_wa[wid] = p_act; sm_wo[wid] = p_off; }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (tid == 0) {
+            int sa = 0, so = 0;
+            for (int w = 0; w < 8; ++w) {
+                int ta = sm_wa[w], to = sm_wo[w];
+                sm_wa[w] = sa; sm_wo[w] = so;
+                sa += ta; so += to;
+            }
+            d_exp_offsets[sa] = so;
+            d_n_act[0] = sa;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (act != 0) {
+            int na_i = sm_wa[wid] + p_act - 1;
+            int of_i = sm_wo[wid] + p_off - c;
+            d_act_exps[na_i] = int(tid);
+            d_exp_offsets[na_i] = of_i;
+            atomic_store_explicit(&s_pos[tid], of_i, memory_order_relaxed);
+        }
+    } else if (tid == 0) {
         int na = 0;
         int off = 0;
         for (int e = 0; e < p.n_exp; ++e) {
