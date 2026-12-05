@@ -4,10 +4,20 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Mutex, OnceLock, RwLock};
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
+use tokio::sync::Notify;
 
 const MAX_HISTORY_POINTS: usize = 180;
 const MAX_RECENT_REQUESTS: usize = 60;
 const MAX_LOG_ENTRIES: usize = 200;
+const TOOL_WAIT_TTL_MS: u64 = 45_000;
+
+fn clean_f64(v: f64) -> f64 {
+    if v.is_finite() && v > 0.0 {
+        v
+    } else {
+        0.0
+    }
+}
 
 pub(crate) fn now_ms() -> u64 {
     SystemTime::now()
@@ -101,6 +111,7 @@ impl Default for UiRuntimeSettings {
 pub(crate) struct SlotLive {
     pub(crate) id: usize,
     pub(crate) status: String,
+    pub(crate) endpoint: String,
     pub(crate) prompt_tokens: usize,
     pub(crate) cached_tokens: usize,
     pub(crate) generated_tokens: usize,
@@ -108,12 +119,15 @@ pub(crate) struct SlotLive {
     pub(crate) ctx_used: usize,
     pub(crate) ctx_limit: usize,
     pub(crate) live_decode_tps: f64,
+    pub(crate) live_avg_tps: f64,
     pub(crate) last_prefill_tps: f64,
     pub(crate) last_decode_tps: f64,
     pub(crate) spec_mode: String,
     pub(crate) spec_rounds: u64,
     pub(crate) spec_accepted: u64,
     pub(crate) updated_ms: u64,
+    #[serde(skip)]
+    window: VecDeque<(f64, usize)>,
 }
 
 impl SlotLive {
@@ -121,6 +135,7 @@ impl SlotLive {
         Self {
             id,
             status: "idle".to_string(),
+            endpoint: String::new(),
             prompt_tokens: 0,
             cached_tokens: 0,
             generated_tokens: 0,
@@ -128,12 +143,14 @@ impl SlotLive {
             ctx_used: 0,
             ctx_limit,
             live_decode_tps: 0.0,
+            live_avg_tps: 0.0,
             last_prefill_tps: 0.0,
             last_decode_tps: 0.0,
             spec_mode: spec_mode.to_string(),
             spec_rounds: 0,
             spec_accepted: 0,
             updated_ms: now_ms(),
+            window: VecDeque::with_capacity(24),
         }
     }
 }
@@ -264,8 +281,17 @@ struct TelemetryInner {
     last_prompt_tokens: usize,
     last_cached_tokens: usize,
     last_prefill_ms: f64,
+    session_decode_tokens: u64,
+    session_decode_ms: f64,
+    session_prefill_tokens: u64,
+    session_prefill_ms: f64,
     prefix_cache_entries: usize,
     prefix_cache_tokens_held: usize,
+    pending_tools: VecDeque<(u64, Vec<String>)>,
+    tool_wait_started_ms: u64,
+    tool_wait_until_ms: u64,
+    tool_wait_names: Vec<String>,
+    tool_wait_req_id: String,
 }
 
 #[derive(Default)]
@@ -297,6 +323,7 @@ pub(crate) struct UiTelemetry {
     log_seq: AtomicU64,
     req_counter: AtomicU64,
     clear_cache_flag: AtomicBool,
+    notify: Notify,
 }
 
 impl UiTelemetry {
@@ -343,9 +370,37 @@ impl UiTelemetry {
             log_seq: AtomicU64::new(1),
             req_counter: AtomicU64::new(1),
             clear_cache_flag: AtomicBool::new(false),
+            notify: Notify::new(),
         };
         me.push_log("info", "engine", "RAD runtime initialized");
         me
+    }
+
+    pub(crate) fn notified(&self) -> tokio::sync::futures::Notified<'_> {
+        self.notify.notified()
+    }
+
+    fn wake(&self) {
+        self.notify.notify_waiters();
+    }
+
+    pub(crate) fn next_req_uid(&self) -> u64 {
+        self.req_counter.fetch_add(1, Ordering::Relaxed)
+    }
+
+    pub(crate) fn is_busy(&self) -> bool {
+        let slot_busy = self
+            .slots
+            .lock()
+            .map(|sl| sl.iter().any(|s| s.status != "idle"))
+            .unwrap_or(false);
+        if slot_busy {
+            return true;
+        }
+        self.image
+            .lock()
+            .map(|im| im.status == "generating")
+            .unwrap_or(false)
     }
 
     pub(crate) fn get_settings(&self) -> UiRuntimeSettings {
@@ -379,6 +434,7 @@ impl UiTelemetry {
                 clamped.flux_default_steps
             ),
         );
+        self.wake();
         clamped
     }
 
@@ -389,6 +445,7 @@ impl UiTelemetry {
             g.prefix_cache_tokens_held = 0;
         }
         self.push_log("warn", "cache", "Prefix cache flush requested");
+        self.wake();
     }
 
     pub(crate) fn take_clear_cache(&self) -> bool {
@@ -418,21 +475,35 @@ impl UiTelemetry {
         }
     }
 
-    pub(crate) fn on_slot_prefill_start(&self, seq: usize, prompt_tokens: usize, max_tokens: usize) {
+    pub(crate) fn on_slot_prefill_start(
+        &self,
+        seq: usize,
+        endpoint: &str,
+        prompt_tokens: usize,
+        max_tokens: usize,
+    ) {
+        if let Ok(mut g) = self.inner.lock() {
+            g.tool_wait_until_ms = 0;
+            g.tool_wait_names.clear();
+        }
         if let Ok(mut g) = self.slots.lock() {
             if let Some(s) = g.get_mut(seq) {
                 s.status = "prefilling".to_string();
+                s.endpoint = endpoint.to_string();
                 s.prompt_tokens = prompt_tokens;
                 s.cached_tokens = 0;
                 s.generated_tokens = 0;
                 s.max_tokens = max_tokens;
                 s.ctx_used = prompt_tokens;
                 s.live_decode_tps = 0.0;
+                s.live_avg_tps = 0.0;
                 s.spec_rounds = 0;
                 s.spec_accepted = 0;
+                s.window.clear();
                 s.updated_ms = now_ms();
             }
         }
+        self.wake();
     }
 
     pub(crate) fn on_slot_prefill_done(
@@ -444,7 +515,7 @@ impl UiTelemetry {
         spec_mode: &str,
     ) {
         let pp_tps = if pp_ms > 0.05 {
-            prompt_tokens as f64 / (pp_ms / 1000.0)
+            clean_f64(prompt_tokens as f64 / (pp_ms / 1000.0))
         } else {
             0.0
         };
@@ -456,6 +527,7 @@ impl UiTelemetry {
                 s.ctx_used = prompt_tokens;
                 s.last_prefill_tps = pp_tps;
                 s.spec_mode = spec_mode.to_string();
+                s.window.clear();
                 s.updated_ms = now_ms();
             }
         }
@@ -484,6 +556,7 @@ impl UiTelemetry {
                 gpu_util_pct: last_util,
             });
         }
+        self.wake();
     }
 
     pub(crate) fn on_slot_decode_progress(
@@ -495,28 +568,145 @@ impl UiTelemetry {
         spec_rounds_delta: u64,
         spec_accepted_delta: u64,
     ) {
-        let live_tps = if dec_ms > 1.0 {
-            emitted as f64 / (dec_ms / 1000.0)
+        let avg_tps = if dec_ms > 2.0 && emitted > 0 {
+            clean_f64(emitted as f64 / (dec_ms / 1000.0))
         } else {
             0.0
         };
+        let mut live_tps = avg_tps;
         if let Ok(mut g) = self.slots.lock() {
             if let Some(s) = g.get_mut(seq) {
                 s.status = "generating".to_string();
                 s.generated_tokens = emitted;
                 s.ctx_used = ctx_used;
+                s.window.push_back((dec_ms, emitted));
+                while s.window.len() > 2 {
+                    if let Some(&(t0, _)) = s.window.front() {
+                        if dec_ms - t0 > 550.0 {
+                            s.window.pop_front();
+                            continue;
+                        }
+                    }
+                    break;
+                }
+                while s.window.len() > 24 {
+                    s.window.pop_front();
+                }
+                let raw_inst = if let (Some(&(t0, e0)), Some(&(t1, e1))) =
+                    (s.window.front(), s.window.back())
+                {
+                    let dt = t1 - t0;
+                    let de = e1.saturating_sub(e0);
+                    if dt >= 25.0 && de >= 2 {
+                        clean_f64(de as f64 / (dt / 1000.0))
+                    } else {
+                        avg_tps
+                    }
+                } else {
+                    avg_tps
+                };
+                live_tps = if s.live_decode_tps > 0.0 && raw_inst > 0.0 {
+                    clean_f64(0.45 * raw_inst + 0.55 * s.live_decode_tps)
+                } else {
+                    raw_inst
+                };
+                s.live_avg_tps = avg_tps;
                 s.live_decode_tps = live_tps;
                 s.spec_rounds += spec_rounds_delta;
                 s.spec_accepted += spec_accepted_delta;
                 s.updated_ms = now_ms();
             }
         }
+        if emitted >= 8 && dec_ms >= 35.0 && live_tps > 0.0 {
+            if let Ok(mut g) = self.inner.lock() {
+                if live_tps > g.best_decode_tps {
+                    g.best_decode_tps = live_tps;
+                }
+            }
+        }
+    }
+
+    pub(crate) fn on_slot_error(&self, seq: usize, err: &str) {
+        if let Ok(mut g) = self.slots.lock() {
+            if let Some(s) = g.get_mut(seq) {
+                s.status = "idle".to_string();
+                s.live_decode_tps = 0.0;
+                s.live_avg_tps = 0.0;
+                s.window.clear();
+                s.updated_ms = now_ms();
+            }
+        }
+        self.push_log("error", "llm", format!("slot {seq} error: {err}"));
+        self.wake();
+    }
+
+    pub(crate) fn on_tool_call_detected(&self, req_uid: u64, tool_name: &str) {
+        let name = tool_name.trim();
+        if name.is_empty() {
+            return;
+        }
+        let target_id = format!("req-{req_uid:04}");
+        let now = now_ms();
+        let mut woke = false;
+        if let Ok(mut g) = self.inner.lock() {
+            if let Some(entry) = g.pending_tools.iter_mut().find(|(id, _)| *id == req_uid) {
+                if !entry.1.iter().any(|n| n == name) {
+                    entry.1.push(name.to_string());
+                }
+            } else {
+                if g.pending_tools.len() >= 16 {
+                    g.pending_tools.pop_front();
+                }
+                g.pending_tools.push_back((req_uid, vec![name.to_string()]));
+            }
+            if let Some(rec) = g.requests.iter_mut().find(|r| r.id == target_id) {
+                rec.finish_reason = "tool_calls".to_string();
+                let mut names: Vec<String> = rec
+                    .extra
+                    .as_deref()
+                    .map(|s| s.split(", ").filter(|v| !v.is_empty()).map(|v| v.to_string()).collect())
+                    .unwrap_or_default();
+                if !names.iter().any(|n| n == name) {
+                    names.push(name.to_string());
+                }
+                rec.extra = Some(names.join(", "));
+                g.tool_wait_started_ms = if g.tool_wait_req_id == target_id && g.tool_wait_started_ms > 0 {
+                    g.tool_wait_started_ms
+                } else {
+                    now
+                };
+                g.tool_wait_until_ms = now + TOOL_WAIT_TTL_MS;
+                g.tool_wait_names = names;
+                g.tool_wait_req_id = target_id;
+                woke = true;
+            }
+        }
+        if woke {
+            self.wake();
+        }
+    }
+
+    pub(crate) fn on_request_tool_calls(&self, req_uid: u64, tool_names: &[String]) {
+        if tool_names.is_empty() {
+            return;
+        }
+        for name in tool_names {
+            self.on_tool_call_detected(req_uid, name);
+        }
+        self.push_log(
+            "info",
+            "tool",
+            format!("tool call emitted ({}): awaiting client tool execution", tool_names.join(", ")),
+        );
+        self.wake();
     }
 
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn on_slot_finish(
         &self,
         seq: usize,
+        req_uid: u64,
+        endpoint: &str,
         model: &str,
         prompt_tokens: usize,
         cached_tokens: usize,
@@ -526,12 +716,12 @@ impl UiTelemetry {
         finish_reason: &str,
     ) {
         let pp_tps = if pp_ms > 0.05 {
-            prompt_tokens as f64 / (pp_ms / 1000.0)
+            clean_f64(prompt_tokens as f64 / (pp_ms / 1000.0))
         } else {
             0.0
         };
         let dec_tps = if dec_ms > 0.5 && output_tokens > 0 {
-            output_tokens as f64 / (dec_ms / 1000.0)
+            clean_f64(output_tokens as f64 / (dec_ms / 1000.0))
         } else {
             0.0
         };
@@ -544,6 +734,8 @@ impl UiTelemetry {
                 s.status = "idle".to_string();
                 s.generated_tokens = output_tokens;
                 s.live_decode_tps = 0.0;
+                s.live_avg_tps = 0.0;
+                s.window.clear();
                 if dec_tps > 0.0 {
                     s.last_decode_tps = dec_tps;
                 }
@@ -553,27 +745,33 @@ impl UiTelemetry {
                 s.updated_ms = now_ms();
             }
         }
-        let n = self.req_counter.fetch_add(1, Ordering::Relaxed);
-        let rec = RequestRecord {
-            id: format!("req-{n:04}"),
-            ts_unix: now_secs(),
-            kind: "llm".to_string(),
-            model: model.to_string(),
-            prompt_tokens,
-            cached_tokens,
-            output_tokens,
-            ttft_ms: pp_ms,
-            prefill_tps: pp_tps,
-            decode_tps: dec_tps,
-            duration_ms: pp_ms + dec_ms,
-            spec_avg_emit: spec_avg,
-            finish_reason: finish_reason.to_string(),
-            extra: None,
-        };
+        let rec_id = format!("req-{req_uid:04}");
+        let mut eff_fr = finish_reason.to_string();
+        let mut eff_extra: Option<String> = None;
         if let Ok(mut g) = self.inner.lock() {
+            let mut found_tools: Option<Vec<String>> = None;
+            if let Some(pos) = g.pending_tools.iter().position(|(id, _)| *id == req_uid) {
+                if let Some((_, names)) = g.pending_tools.remove(pos) {
+                    if !names.is_empty() {
+                        found_tools = Some(names);
+                    }
+                }
+            }
+            if let Some(names) = found_tools {
+                let now = now_ms();
+                eff_fr = "tool_calls".to_string();
+                eff_extra = Some(names.join(", "));
+                g.tool_wait_started_ms = now;
+                g.tool_wait_until_ms = now + TOOL_WAIT_TTL_MS;
+                g.tool_wait_names = names;
+                g.tool_wait_req_id = rec_id.clone();
+            } else {
+                g.tool_wait_until_ms = 0;
+                g.tool_wait_names.clear();
+            }
             if dec_tps > 0.0 {
                 g.last_decode_tps = dec_tps;
-                if dec_tps > g.best_decode_tps {
+                if output_tokens >= 4 && dec_ms >= 15.0 && dec_tps > g.best_decode_tps {
                     g.best_decode_tps = dec_tps;
                 }
             }
@@ -582,6 +780,14 @@ impl UiTelemetry {
                 if pp_tps > g.best_prefill_tps {
                     g.best_prefill_tps = pp_tps;
                 }
+            }
+            if output_tokens > 0 && dec_ms > 0.5 {
+                g.session_decode_tokens += output_tokens as u64;
+                g.session_decode_ms += dec_ms;
+            }
+            if prompt_tokens > 0 && pp_ms > 0.05 {
+                g.session_prefill_tokens += prompt_tokens as u64;
+                g.session_prefill_ms += pp_ms;
             }
             let (last_vram, last_util) = g
                 .history
@@ -599,6 +805,22 @@ impl UiTelemetry {
                 vram_used_gb: last_vram,
                 gpu_util_pct: last_util,
             });
+            let rec = RequestRecord {
+                id: rec_id,
+                ts_unix: now_secs(),
+                kind: endpoint.to_string(),
+                model: model.to_string(),
+                prompt_tokens,
+                cached_tokens,
+                output_tokens,
+                ttft_ms: pp_ms,
+                prefill_tps: pp_tps,
+                decode_tps: dec_tps,
+                duration_ms: pp_ms + dec_ms,
+                spec_avg_emit: spec_avg,
+                finish_reason: eff_fr.clone(),
+                extra: eff_extra.clone(),
+            };
             if g.requests.len() >= MAX_RECENT_REQUESTS {
                 g.requests.pop_back();
             }
@@ -609,14 +831,19 @@ impl UiTelemetry {
         } else {
             0.0
         };
+        let tool_suffix = eff_extra
+            .as_deref()
+            .map(|t| format!(" · tool[{t}]"))
+            .unwrap_or_default();
         self.push_log(
             "info",
             "llm",
             format!(
-                "slot {seq} done ({finish_reason}): {prompt_tokens} in ({cache_pct:.0}% cached) / {output_tokens} out · {:.1} tok/s decode · {:.0}ms TTFT",
+                "slot {seq} done ({eff_fr}{tool_suffix}): {prompt_tokens} in ({cache_pct:.0}% cached) / {output_tokens} out · {:.1} tok/s decode · {:.0}ms TTFT",
                 dec_tps, pp_ms
             ),
         );
+        self.wake();
     }
 
     pub(crate) fn on_image_start(&self, prompt: &str, width: usize, height: usize, steps: usize) {
@@ -633,6 +860,7 @@ impl UiTelemetry {
             "image",
             format!("FLUX.3 generating {width}x{height} ({steps} steps): {preview}"),
         );
+        self.wake();
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -698,6 +926,7 @@ impl UiTelemetry {
                 vae_ms
             ),
         );
+        self.wake();
     }
 
     pub(crate) fn on_image_error(&self, err: &str) {
@@ -705,6 +934,7 @@ impl UiTelemetry {
             g.status = "idle".to_string();
         }
         self.push_log("error", "image", format!("FLUX.3 error: {err}"));
+        self.wake();
     }
 
     pub(crate) fn reset_stats(&self) {
@@ -718,8 +948,16 @@ impl UiTelemetry {
             g.last_prompt_tokens = 0;
             g.last_cached_tokens = 0;
             g.last_prefill_ms = 0.0;
+            g.session_decode_tokens = 0;
+            g.session_decode_ms = 0.0;
+            g.session_prefill_tokens = 0;
+            g.session_prefill_ms = 0.0;
+            g.pending_tools.clear();
+            g.tool_wait_until_ms = 0;
+            g.tool_wait_names.clear();
         }
         self.push_log("info", "ui", "Session telemetry history reset");
+        self.wake();
     }
 
     pub(crate) fn sample_tick(&self, active_reqs: i64) -> HardwareSnapshot {
@@ -729,20 +967,37 @@ impl UiTelemetry {
             .first()
             .map(|g| (g.vram_used_bytes as f64 / (1024.0 * 1024.0 * 1024.0), g.gpu_util_pct))
             .unwrap_or((0.0, 0.0));
-        let active_dec_tps: f64 = self
+        let (active_dec_tps, any_prefilling, any_generating, has_stable_dec) = self
             .slots
             .lock()
             .map(|sl| {
-                sl.iter()
-                    .filter(|s| s.status == "generating")
-                    .map(|s| s.live_decode_tps)
-                    .sum()
+                let mut sum = 0.0f64;
+                let mut pf = false;
+                let mut gn = false;
+                let mut stable = false;
+                for s in sl.iter() {
+                    if s.status == "prefilling" {
+                        pf = true;
+                    } else if s.status == "generating" {
+                        gn = true;
+                        sum += clean_f64(s.live_decode_tps);
+                        if s.generated_tokens >= 8 {
+                            stable = true;
+                        }
+                    }
+                }
+                (clean_f64(sum), pf, gn, stable)
             })
-            .unwrap_or(0.0);
+            .unwrap_or((0.0, false, false, false));
+        let eff_active = if any_prefilling || any_generating {
+            active_reqs.max(1)
+        } else {
+            active_reqs
+        };
         if let Ok(mut g) = self.inner.lock() {
-            let dec_val = if active_dec_tps > 0.0 { active_dec_tps } else { 0.0 };
+            let dec_val = active_dec_tps;
             let pp_val = g.last_prefill_tps;
-            if active_dec_tps > g.best_decode_tps {
+            if has_stable_dec && active_dec_tps > g.best_decode_tps {
                 g.best_decode_tps = active_dec_tps;
             }
             if g.history.len() >= MAX_HISTORY_POINTS {
@@ -751,8 +1006,8 @@ impl UiTelemetry {
             g.history.push_back(HistoryPoint {
                 ts_ms: now_ms(),
                 decode_tps: dec_val,
-                prefill_tps: if active_reqs > 0 { pp_val } else { 0.0 },
-                active_reqs,
+                prefill_tps: if any_prefilling || eff_active > 0 { pp_val } else { 0.0 },
+                active_reqs: eff_active,
                 vram_used_gb: (vram_gb * 100.0).round() / 100.0,
                 gpu_util_pct: gpu_util,
             });
@@ -772,37 +1027,91 @@ impl UiTelemetry {
     ) {
         let slots = self.slots.lock().map(|g| g.clone()).unwrap_or_default();
         let image = self.image.lock().map(|g| g.clone()).unwrap_or_default();
+        let now = now_ms();
         let (hist, reqs, logs, summary) = if let Ok(g) = self.inner.lock() {
-            let active_dec: f64 = slots
-                .iter()
-                .filter(|s| s.status == "generating")
-                .map(|s| s.live_decode_tps)
-                .sum();
+            let mut active_dec = 0.0f64;
+            let mut active_avg_dec = 0.0f64;
+            let mut active_tokens = 0usize;
+            let mut active_prompt = 0usize;
+            let mut active_spec_r = 0u64;
+            let mut active_spec_a = 0u64;
+            for s in &slots {
+                if s.status == "generating" {
+                    active_dec += clean_f64(s.live_decode_tps);
+                    active_avg_dec += clean_f64(s.live_avg_tps);
+                    active_tokens += s.generated_tokens;
+                    active_prompt += s.prompt_tokens;
+                    active_spec_r += s.spec_rounds;
+                    active_spec_a += s.spec_accepted;
+                } else if s.status == "prefilling" {
+                    active_prompt += s.prompt_tokens;
+                }
+            }
+            active_dec = clean_f64(active_dec);
+            active_avg_dec = clean_f64(active_avg_dec);
+            let active_spec_emit = if active_spec_r > 0 {
+                clean_f64(active_spec_a as f64 / active_spec_r as f64)
+            } else {
+                0.0
+            };
             let display_dec = if active_dec > 0.0 {
                 active_dec
+            } else if active_avg_dec > 0.0 {
+                active_avg_dec
             } else {
-                g.last_decode_tps
+                clean_f64(g.last_decode_tps)
             };
+            let tool_waiting = g.tool_wait_until_ms > now && !g.tool_wait_names.is_empty();
             let phase = if image.status == "generating" {
                 "imaging"
             } else if slots.iter().any(|s| s.status == "prefilling") {
                 "prefilling"
             } else if slots.iter().any(|s| s.status == "generating") {
                 "generating"
+            } else if tool_waiting {
+                "tool_wait"
             } else {
                 "idle"
+            };
+            let session_avg_dec = if g.session_decode_ms > 1.0 && g.session_decode_tokens > 0 {
+                clean_f64(g.session_decode_tokens as f64 / (g.session_decode_ms / 1000.0))
+            } else {
+                0.0
+            };
+            let session_avg_pp = if g.session_prefill_ms > 0.5 && g.session_prefill_tokens > 0 {
+                clean_f64(g.session_prefill_tokens as f64 / (g.session_prefill_ms / 1000.0))
+            } else {
+                0.0
+            };
+            let active_tools: Vec<String> = if phase == "tool_wait" {
+                g.tool_wait_names.clone()
+            } else {
+                Vec::new()
+            };
+            let tool_wait_secs = if phase == "tool_wait" {
+                now.saturating_sub(g.tool_wait_started_ms) / 1000
+            } else {
+                0
             };
             let sum = serde_json::json!({
                 "phase": phase,
                 "live_decode_tps": active_dec,
+                "live_avg_decode_tps": active_avg_dec,
+                "live_tokens": active_tokens,
+                "live_prompt_tokens": active_prompt,
+                "live_spec_emit": active_spec_emit,
                 "display_decode_tps": display_dec,
-                "last_decode_tps": g.last_decode_tps,
-                "best_decode_tps": g.best_decode_tps,
-                "last_prefill_tps": g.last_prefill_tps,
-                "best_prefill_tps": g.best_prefill_tps,
+                "last_decode_tps": clean_f64(g.last_decode_tps),
+                "best_decode_tps": clean_f64(g.best_decode_tps),
+                "session_avg_decode_tps": session_avg_dec,
+                "session_avg_prefill_tps": session_avg_pp,
+                "last_prefill_tps": clean_f64(g.last_prefill_tps),
+                "best_prefill_tps": clean_f64(g.best_prefill_tps),
                 "last_prompt_tokens": g.last_prompt_tokens,
                 "last_cached_tokens": g.last_cached_tokens,
-                "last_prefill_ms": g.last_prefill_ms,
+                "last_prefill_ms": clean_f64(g.last_prefill_ms),
+                "active_tools": active_tools,
+                "tool_wait_secs": tool_wait_secs,
                 "prefix_cache_entries": g.prefix_cache_entries,
                 "prefix_cache_tokens_held": g.prefix_cache_tokens_held,
                 "uptime_secs": self.started_at.elapsed().as_secs(),

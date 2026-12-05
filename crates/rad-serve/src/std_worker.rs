@@ -454,7 +454,7 @@ pub(crate) fn run_standard_worker(
             }
             let seq = free_seqs.pop().unwrap();
             metrics.requests_prefilling.store(1, Ordering::Relaxed);
-            ui.on_slot_prefill_start(seq, prompt_n, job.max_tokens);
+            ui.on_slot_prefill_start(seq, job.endpoint, prompt_n, job.max_tokens);
             let tp = Instant::now();
             let greedy = job.sampling.is_greedy() && !job.json_grammar;
             let mut grammar = if job.json_grammar {
@@ -477,7 +477,10 @@ pub(crate) fn run_standard_worker(
                         t
                     }
                     Err(e) => {
-                        let _ = job.tx.send(GenEvent::Error(format!("prefill error: {e}")));
+                        let msg = format!("prefill error: {e}");
+                        metrics.requests_prefilling.store(0, Ordering::Relaxed);
+                        ui.on_slot_error(seq, &msg);
+                        let _ = job.tx.send(GenEvent::Error(msg));
                         engine.reset_seq(seq);
                         free_seqs.push(seq);
                         continue;
@@ -554,7 +557,10 @@ pub(crate) fn run_standard_worker(
                         first
                     }
                     Err(e) => {
-                        let _ = job.tx.send(GenEvent::Error(format!("prefill error: {e}")));
+                        let msg = format!("prefill error: {e}");
+                        metrics.requests_prefilling.store(0, Ordering::Relaxed);
+                        ui.on_slot_error(seq, &msg);
+                        let _ = job.tx.send(GenEvent::Error(msg));
                         engine.reset_seq(seq);
                         free_seqs.push(seq);
                         continue;
@@ -586,7 +592,10 @@ pub(crate) fn run_standard_worker(
                         t
                     }
                     Err(e) => {
-                        let _ = job.tx.send(GenEvent::Error(format!("prefill error: {e}")));
+                        let msg = format!("prefill error: {e}");
+                        metrics.requests_prefilling.store(0, Ordering::Relaxed);
+                        ui.on_slot_error(seq, &msg);
+                        let _ = job.tx.send(GenEvent::Error(msg));
                         engine.reset_seq(seq);
                         free_seqs.push(seq);
                         continue;
@@ -596,7 +605,10 @@ pub(crate) fn run_standard_worker(
                 match engine.prefill_seq(seq, &job.prompt_ids) {
                     Ok(t) => t,
                     Err(e) => {
-                        let _ = job.tx.send(GenEvent::Error(format!("prefill error: {e}")));
+                        let msg = format!("prefill error: {e}");
+                        metrics.requests_prefilling.store(0, Ordering::Relaxed);
+                        ui.on_slot_error(seq, &msg);
+                        let _ = job.tx.send(GenEvent::Error(msg));
                         engine.reset_seq(seq);
                         free_seqs.push(seq);
                         continue;
@@ -682,7 +694,7 @@ pub(crate) fn run_standard_worker(
             if engine.is_eos(slot.cur_tok) {
                 let dec_ms = slot.started_at.elapsed().as_secs_f64() * 1000.0;
                 metrics.decode_us_total.fetch_add((dec_ms * 1000.0) as u64, Ordering::Relaxed);
-                ui.on_slot_finish(slot.seq, &model_name, slot.prompt_n, slot.cached_n, slot.emitted, slot.pp_ms, dec_ms, "stop");
+                ui.on_slot_finish(slot.seq, slot.job.req_uid, slot.job.endpoint, &model_name, slot.prompt_n, slot.cached_n, slot.emitted, slot.pp_ms, dec_ms, "stop");
                 let _ = slot.job.tx.send(GenEvent::Done { finish_reason: "stop", pred_n: slot.emitted, dec_ms });
                 engine.reset_seq(slot.seq);
                 free_seqs.push(slot.seq);
@@ -691,7 +703,7 @@ pub(crate) fn run_standard_worker(
             if slot.job.tx.send(GenEvent::Token(slot.cur_tok as u32)).is_err() {
                 let dec_ms = slot.started_at.elapsed().as_secs_f64() * 1000.0;
                 metrics.decode_us_total.fetch_add((dec_ms * 1000.0) as u64, Ordering::Relaxed);
-                ui.on_slot_finish(slot.seq, &model_name, slot.prompt_n, slot.cached_n, slot.emitted, slot.pp_ms, dec_ms, "cancelled");
+                ui.on_slot_finish(slot.seq, slot.job.req_uid, slot.job.endpoint, &model_name, slot.prompt_n, slot.cached_n, slot.emitted, slot.pp_ms, dec_ms, "cancelled");
                 let _ = slot.job.tx.send(GenEvent::Done { finish_reason: "cancelled", pred_n: slot.emitted, dec_ms });
                 engine.reset_seq(slot.seq);
                 free_seqs.push(slot.seq);
@@ -700,14 +712,14 @@ pub(crate) fn run_standard_worker(
             slot.recent.push(slot.cur_tok);
             slot.emitted += 1;
             metrics.generated_tokens_total.fetch_add(1, Ordering::Relaxed);
-            if slot.emitted % 4 == 0 || slot.emitted == 1 {
+            if slot.emitted % 2 == 0 || slot.emitted == 1 {
                 let dec_ms = slot.started_at.elapsed().as_secs_f64() * 1000.0;
                 ui.on_slot_decode_progress(slot.seq, slot.emitted, engine.seq_pos(slot.seq), dec_ms, 0, 0);
             }
             if slot.grammar.as_ref().map(|g| g.is_complete()).unwrap_or(false) {
                 let dec_ms = slot.started_at.elapsed().as_secs_f64() * 1000.0;
                 metrics.decode_us_total.fetch_add((dec_ms * 1000.0) as u64, Ordering::Relaxed);
-                ui.on_slot_finish(slot.seq, &model_name, slot.prompt_n, slot.cached_n, slot.emitted, slot.pp_ms, dec_ms, "stop");
+                ui.on_slot_finish(slot.seq, slot.job.req_uid, slot.job.endpoint, &model_name, slot.prompt_n, slot.cached_n, slot.emitted, slot.pp_ms, dec_ms, "stop");
                 let _ = slot.job.tx.send(GenEvent::Done { finish_reason: "stop", pred_n: slot.emitted, dec_ms });
                 engine.reset_seq(slot.seq);
                 free_seqs.push(slot.seq);
@@ -716,7 +728,7 @@ pub(crate) fn run_standard_worker(
             if slot.emitted >= slot.job.max_tokens || engine.seq_pos(slot.seq) >= engine.max_ctx - 1 {
                 let dec_ms = slot.started_at.elapsed().as_secs_f64() * 1000.0;
                 metrics.decode_us_total.fetch_add((dec_ms * 1000.0) as u64, Ordering::Relaxed);
-                ui.on_slot_finish(slot.seq, &model_name, slot.prompt_n, slot.cached_n, slot.emitted, slot.pp_ms, dec_ms, "length");
+                ui.on_slot_finish(slot.seq, slot.job.req_uid, slot.job.endpoint, &model_name, slot.prompt_n, slot.cached_n, slot.emitted, slot.pp_ms, dec_ms, "length");
                 let _ = slot.job.tx.send(GenEvent::Done { finish_reason: "length", pred_n: slot.emitted, dec_ms });
                 engine.reset_seq(slot.seq);
                 free_seqs.push(slot.seq);
@@ -803,7 +815,7 @@ pub(crate) fn run_standard_worker(
                         let dec_ms = slot.started_at.elapsed().as_secs_f64() * 1000.0;
                         if cancelled {
                             metrics.decode_us_total.fetch_add((dec_ms * 1000.0) as u64, Ordering::Relaxed);
-                            ui.on_slot_finish(slot.seq, &model_name, slot.prompt_n, slot.cached_n, slot.emitted, slot.pp_ms, dec_ms, "cancelled");
+                            ui.on_slot_finish(slot.seq, slot.job.req_uid, slot.job.endpoint, &model_name, slot.prompt_n, slot.cached_n, slot.emitted, slot.pp_ms, dec_ms, "cancelled");
                             let _ = slot.job.tx.send(GenEvent::Done { finish_reason: "cancelled", pred_n: slot.emitted, dec_ms });
                             engine.reset_seq(slot.seq);
                             free_seqs.push(slot.seq);
@@ -816,7 +828,7 @@ pub(crate) fn run_standard_worker(
                     Err(e) => {
                         let _ = slot.job.tx.send(GenEvent::Error(format!("ubtree decode error: {e}")));
                         let dec_ms = slot.started_at.elapsed().as_secs_f64() * 1000.0;
-                        ui.on_slot_finish(slot.seq, &model_name, slot.prompt_n, slot.cached_n, slot.emitted, slot.pp_ms, dec_ms, "error");
+                        ui.on_slot_finish(slot.seq, slot.job.req_uid, slot.job.endpoint, &model_name, slot.prompt_n, slot.cached_n, slot.emitted, slot.pp_ms, dec_ms, "error");
                         let _ = slot.job.tx.send(GenEvent::Done { finish_reason: "error", pred_n: slot.emitted, dec_ms });
                         engine.reset_seq(slot.seq);
                         free_seqs.push(slot.seq);
@@ -913,7 +925,7 @@ pub(crate) fn run_standard_worker(
                         let dec_ms = slot.started_at.elapsed().as_secs_f64() * 1000.0;
                         if cancelled {
                             metrics.decode_us_total.fetch_add((dec_ms * 1000.0) as u64, Ordering::Relaxed);
-                            ui.on_slot_finish(slot.seq, &model_name, slot.prompt_n, slot.cached_n, slot.emitted, slot.pp_ms, dec_ms, "cancelled");
+                            ui.on_slot_finish(slot.seq, slot.job.req_uid, slot.job.endpoint, &model_name, slot.prompt_n, slot.cached_n, slot.emitted, slot.pp_ms, dec_ms, "cancelled");
                             let _ = slot.job.tx.send(GenEvent::Done { finish_reason: "cancelled", pred_n: slot.emitted, dec_ms });
                             engine.reset_seq(slot.seq);
                             free_seqs.push(slot.seq);
@@ -926,7 +938,7 @@ pub(crate) fn run_standard_worker(
                     Err(e) => {
                         let _ = slot.job.tx.send(GenEvent::Error(format!("mtp decode error: {e}")));
                         let dec_ms = slot.started_at.elapsed().as_secs_f64() * 1000.0;
-                        ui.on_slot_finish(slot.seq, &model_name, slot.prompt_n, slot.cached_n, slot.emitted, slot.pp_ms, dec_ms, "error");
+                        ui.on_slot_finish(slot.seq, slot.job.req_uid, slot.job.endpoint, &model_name, slot.prompt_n, slot.cached_n, slot.emitted, slot.pp_ms, dec_ms, "error");
                         let _ = slot.job.tx.send(GenEvent::Done { finish_reason: "error", pred_n: slot.emitted, dec_ms });
                         engine.reset_seq(slot.seq);
                         free_seqs.push(slot.seq);
@@ -991,6 +1003,7 @@ pub(crate) fn run_standard_worker(
                             if let Err(e) = engine.commit_ubtree_async(&path) {
                                 let _ = slot.job.tx.send(GenEvent::Error(format!("suffix commit error: {e}")));
                                 let dec_ms = slot.started_at.elapsed().as_secs_f64() * 1000.0;
+                                ui.on_slot_finish(slot.seq, slot.job.req_uid, slot.job.endpoint, &model_name, slot.prompt_n, slot.cached_n, slot.emitted, slot.pp_ms, dec_ms, "error");
                                 let _ = slot.job.tx.send(GenEvent::Done { finish_reason: "error", pred_n: slot.emitted, dec_ms });
                                 engine.reset_seq(slot.seq);
                                 free_seqs.push(slot.seq);
@@ -998,6 +1011,9 @@ pub(crate) fn run_standard_worker(
                                 continue;
                             }
                             engine.sync_stream();
+                            let round_acc = (extra.len() + 1) as u64;
+                            metrics.spec_rounds_total.fetch_add(1, Ordering::Relaxed);
+                            metrics.spec_accepted_tokens_total.fetch_add(round_acc, Ordering::Relaxed);
                             if let Some(ref mut si) = slot.suffix {
                                 si.extend(&extra);
                                 si.push(last_pred);
@@ -1012,13 +1028,16 @@ pub(crate) fn run_standard_worker(
                                 slot.emitted += 1;
                                 metrics.generated_tokens_total.fetch_add(1, Ordering::Relaxed);
                             }
+                            let dec_ms = slot.started_at.elapsed().as_secs_f64() * 1000.0;
                             if cancelled {
-                                let dec_ms = slot.started_at.elapsed().as_secs_f64() * 1000.0;
+                                metrics.decode_us_total.fetch_add((dec_ms * 1000.0) as u64, Ordering::Relaxed);
+                                ui.on_slot_finish(slot.seq, slot.job.req_uid, slot.job.endpoint, &model_name, slot.prompt_n, slot.cached_n, slot.emitted, slot.pp_ms, dec_ms, "cancelled");
                                 let _ = slot.job.tx.send(GenEvent::Done { finish_reason: "cancelled", pred_n: slot.emitted, dec_ms });
                                 engine.reset_seq(slot.seq);
                                 free_seqs.push(slot.seq);
                                 active.clear();
                             } else {
+                                ui.on_slot_decode_progress(slot.seq, slot.emitted, engine.seq_pos(slot.seq), dec_ms, 1, round_acc);
                                 slot.cur_tok = last_pred;
                             }
                             continue;
@@ -1080,6 +1099,7 @@ pub(crate) fn run_standard_worker(
                 Err(e) => {
                     let _ = slot.job.tx.send(GenEvent::Error(format!("decode error: {e}")));
                     let dec_ms = slot.started_at.elapsed().as_secs_f64() * 1000.0;
+                    ui.on_slot_finish(slot.seq, slot.job.req_uid, slot.job.endpoint, &model_name, slot.prompt_n, slot.cached_n, slot.emitted, slot.pp_ms, dec_ms, "error");
                     let _ = slot.job.tx.send(GenEvent::Done { finish_reason: "error", pred_n: slot.emitted, dec_ms });
                     engine.reset_seq(slot.seq);
                     free_seqs.push(slot.seq);
@@ -1129,6 +1149,7 @@ pub(crate) fn run_standard_worker(
                     for slot in active.drain(..) {
                         let _ = slot.job.tx.send(GenEvent::Error(format!("decode error: {e}")));
                         let dec_ms = slot.started_at.elapsed().as_secs_f64() * 1000.0;
+                        ui.on_slot_finish(slot.seq, slot.job.req_uid, slot.job.endpoint, &model_name, slot.prompt_n, slot.cached_n, slot.emitted, slot.pp_ms, dec_ms, "error");
                         let _ = slot.job.tx.send(GenEvent::Done { finish_reason: "error", pred_n: slot.emitted, dec_ms });
                         engine.reset_seq(slot.seq);
                         free_seqs.push(slot.seq);

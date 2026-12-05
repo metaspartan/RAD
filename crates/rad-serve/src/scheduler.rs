@@ -1587,6 +1587,8 @@ pub(crate) fn run_scheduler(
 
 pub(crate) async fn collect_job(
     st: &AppState,
+    req_uid: u64,
+    endpoint: &'static str,
     prompt_ids: Vec<i32>,
     images: Vec<String>,
     max_tokens: usize,
@@ -1597,7 +1599,7 @@ pub(crate) async fn collect_job(
 ) -> Result<(Vec<u32>, usize, usize, f64, f64, &'static str), String> {
     let (tx, mut rx) = mpsc::unbounded_channel();
     let in_flight = st
-        .dispatch(GenJob { prompt_ids, images, max_tokens, enable_thinking, json_grammar, sampling, tx })
+        .dispatch(GenJob { req_uid, endpoint, prompt_ids, images, max_tokens, enable_thinking, json_grammar, sampling, tx })
         .map_err(|_| "scheduler closed".to_string())?;
     let mut out_ids = Vec::with_capacity(max_tokens.min(4096));
     let mut prompt_n = 0usize;

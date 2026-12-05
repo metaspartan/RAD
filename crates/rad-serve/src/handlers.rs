@@ -331,8 +331,9 @@ pub(crate) async fn chat_completions(
     let call_prefix = next_id("call");
 
     if stream {
+        let req_uid = st.ui.next_req_uid();
         let (tx, mut rx) = mpsc::unbounded_channel();
-        let in_flight = match st.dispatch(GenJob { prompt_ids, images, max_tokens, enable_thinking: initial_thinking, json_grammar, sampling, tx }) {
+        let in_flight = match st.dispatch(GenJob { req_uid, endpoint: "chat", prompt_ids, images, max_tokens, enable_thinking: initial_thinking, json_grammar, sampling, tx }) {
             Ok(g) => InFlightGuard(g),
             Err(_) => {
                 st.metrics.requests_err.fetch_add(1, Ordering::Relaxed);
@@ -342,12 +343,14 @@ pub(crate) async fn chat_completions(
         st.metrics.requests_ok.fetch_add(1, Ordering::Relaxed);
         let (sse_tx, sse_rx) = mpsc::unbounded_channel::<Result<Event, Infallible>>();
         let tok = st.tokenizer.clone();
+        let ui = st.ui.clone();
         let arch_kind = st.arch_kind;
         tokio::spawn(async move {
             let _guard = in_flight;
             let mut parser = grammar::InklingStreamParser::new_for_arch(arch_kind, &tok, initial_thinking, call_prefix, allowed_tools);
             let mut sent_role = false;
             let mut tc_index = 0usize;
+            let mut tool_names: Vec<String> = Vec::new();
             let mut prompt_n_sse = 0usize;
             let mut cached_n_sse = 0usize;
             let mut text_acc = String::new();
@@ -403,6 +406,10 @@ pub(crate) async fn chat_completions(
                                     if blocked_sigs.iter().any(|b| b == &sig) {
                                         continue;
                                     }
+                                    if !tool_names.iter().any(|n| n == &tc.name) {
+                                        tool_names.push(tc.name.clone());
+                                    }
+                                    ui.on_tool_call_detected(req_uid, &tc.name);
                                     let idx = tc_index;
                                     tc_index += 1;
                                     let tc_delta = json!([{
@@ -472,6 +479,10 @@ pub(crate) async fn chat_completions(
                                 if blocked_sigs.iter().any(|b| b == &sig) {
                                     continue;
                                 }
+                                if !tool_names.iter().any(|n| n == &tc.name) {
+                                    tool_names.push(tc.name.clone());
+                                }
+                                ui.on_tool_call_detected(req_uid, &tc.name);
                                 let idx = tc_index;
                                 tc_index += 1;
                                 let tc_delta = json!([{
@@ -498,6 +509,9 @@ pub(crate) async fn chat_completions(
                                 });
                                 let _ = sse_tx.send(Ok(Event::default().data(chunk.to_string())));
                             }
+                        }
+                        if !tool_names.is_empty() {
+                            ui.on_request_tool_calls(req_uid, &tool_names);
                         }
                         let final_fr = if tc_index > 0 { "tool_calls" } else { finish_reason };
                         let done_chunk = json!({
@@ -539,8 +553,9 @@ pub(crate) async fn chat_completions(
             .into_response();
     }
 
+    let req_uid = st.ui.next_req_uid();
     let (out_ids, prompt_n, cached_n, pp_ms, dec_ms, mut finish_reason) =
-        match collect_job(&st, prompt_ids, images, max_tokens, initial_thinking, json_grammar, sampling).await {
+        match collect_job(&st, req_uid, "chat", prompt_ids, images, max_tokens, initial_thinking, json_grammar, sampling).await {
             Ok(v) => v,
             Err(e) => {
                 st.metrics.requests_err.fetch_add(1, Ordering::Relaxed);
@@ -555,6 +570,15 @@ pub(crate) async fn chat_completions(
             let sig = canonical_tool_sig(&tc.name, &tc.arguments);
             !blocked_sigs.iter().any(|b| b == &sig)
         });
+    }
+    if !parsed.tool_calls.is_empty() {
+        let mut tnames: Vec<String> = Vec::new();
+        for tc in &parsed.tool_calls {
+            if !tnames.iter().any(|n| n == &tc.name) {
+                tnames.push(tc.name.clone());
+            }
+        }
+        st.ui.on_request_tool_calls(req_uid, &tnames);
     }
     if !stop_seqs.is_empty() && parsed.tool_calls.is_empty() {
         let mut earliest: Option<usize> = None;
@@ -650,11 +674,16 @@ pub(crate) async fn completions(
             return (StatusCode::BAD_REQUEST, Json(json!({"error": format!("prompt has {} tokens which exceeds max_ctx {}", prompt_ids.len(), st.max_ctx)}))).into_response();
         }
         let max_tokens = max_tokens.min(st.max_ctx.saturating_sub(prompt_ids.len() + 1).max(1));
+        let req_uid = st.ui.next_req_uid();
         let (tx, mut rx) = mpsc::unbounded_channel();
-        let in_flight = match st.dispatch(GenJob { prompt_ids, images: Vec::new(), max_tokens, enable_thinking: false, json_grammar: false, sampling, tx }) {
+        let in_flight = match st.dispatch(GenJob { req_uid, endpoint: "cmpl", prompt_ids, images: Vec::new(), max_tokens, enable_thinking: false, json_grammar: false, sampling, tx }) {
             Ok(g) => InFlightGuard(g),
-            Err(_) => return (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({"error":"scheduler closed"}))).into_response(),
+            Err(_) => {
+                st.metrics.requests_err.fetch_add(1, Ordering::Relaxed);
+                return (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({"error":"scheduler closed"}))).into_response();
+            }
         };
+        st.metrics.requests_ok.fetch_add(1, Ordering::Relaxed);
         let (sse_tx, sse_rx) = mpsc::unbounded_channel::<Result<Event, Infallible>>();
         let tok = st.tokenizer.clone();
         tokio::spawn(async move {
@@ -732,8 +761,9 @@ pub(crate) async fn completions(
         };
         let prompt_ids: Vec<i32> = enc.get_ids().iter().map(|&x| x as i32).collect();
         let st_c = st.clone();
+        let req_uid = st.ui.next_req_uid();
         handles.push(tokio::spawn(async move {
-            collect_job(&st_c, prompt_ids, Vec::new(), max_tokens, false, false, sampling).await
+            collect_job(&st_c, req_uid, "cmpl", prompt_ids, Vec::new(), max_tokens, false, false, sampling).await
         }));
     }
 
@@ -744,9 +774,16 @@ pub(crate) async fn completions(
     for (idx, h) in handles.into_iter().enumerate() {
         let res = match h.await {
             Ok(Ok(v)) => v,
-            Ok(Err(e)) => return (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({"error": e}))).into_response(),
-            Err(e) => return (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({"error": format!("{e}")}))).into_response(),
+            Ok(Err(e)) => {
+                st.metrics.requests_err.fetch_add(1, Ordering::Relaxed);
+                return (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({"error": e}))).into_response();
+            }
+            Err(e) => {
+                st.metrics.requests_err.fetch_add(1, Ordering::Relaxed);
+                return (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({"error": format!("{e}")}))).into_response();
+            }
         };
+        st.metrics.requests_ok.fetch_add(1, Ordering::Relaxed);
         let (out_ids, pn, _, _, dm, fr) = res;
         total_prompt += pn;
         total_pred += out_ids.len();
@@ -833,13 +870,19 @@ pub(crate) async fn anthropic_messages(
     let call_prefix = next_id("toolu");
 
     if stream {
+        let req_uid = st.ui.next_req_uid();
         let (tx, mut rx) = mpsc::unbounded_channel();
-        let in_flight = match st.dispatch(GenJob { prompt_ids, images, max_tokens, enable_thinking, json_grammar: false, sampling, tx }) {
+        let in_flight = match st.dispatch(GenJob { req_uid, endpoint: "messages", prompt_ids, images, max_tokens, enable_thinking, json_grammar: false, sampling, tx }) {
             Ok(g) => InFlightGuard(g),
-            Err(_) => return (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({"type":"error","error":{"type":"api_error","message":"scheduler closed"}}))).into_response(),
+            Err(_) => {
+                st.metrics.requests_err.fetch_add(1, Ordering::Relaxed);
+                return (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({"type":"error","error":{"type":"api_error","message":"scheduler closed"}}))).into_response();
+            }
         };
+        st.metrics.requests_ok.fetch_add(1, Ordering::Relaxed);
         let (sse_tx, sse_rx) = mpsc::unbounded_channel::<Result<Event, Infallible>>();
         let tok = st.tokenizer.clone();
+        let ui = st.ui.clone();
         let arch_kind = st.arch_kind;
         tokio::spawn(async move {
             let _guard = in_flight;
@@ -848,6 +891,7 @@ pub(crate) async fn anthropic_messages(
             let mut text_open = false;
             let mut think_open = false;
             let mut saw_tool = false;
+            let mut tool_names: Vec<String> = Vec::new();
             let mut started_msg = false;
             let mut text_acc = String::new();
             let mut pred_n_anth = 0usize;
@@ -952,6 +996,10 @@ pub(crate) async fn anthropic_messages(
                                         text_open = false;
                                     }
                                     saw_tool = true;
+                                    if !tool_names.iter().any(|n| n == &tc.name) {
+                                        tool_names.push(tc.name.clone());
+                                    }
+                                    ui.on_tool_call_detected(req_uid, &tc.name);
                                     let _ = sse_tx.send(Ok(Event::default().event("content_block_start").data(json!({
                                         "type": "content_block_start", "index": block_idx,
                                         "content_block": {"type": "tool_use", "id": tc.id, "name": tc.name, "input": {}}
@@ -996,6 +1044,10 @@ pub(crate) async fn anthropic_messages(
                                     text_open = false;
                                 }
                                 saw_tool = true;
+                                if !tool_names.iter().any(|n| n == &tc.name) {
+                                    tool_names.push(tc.name.clone());
+                                }
+                                ui.on_tool_call_detected(req_uid, &tc.name);
                                 let _ = sse_tx.send(Ok(Event::default().event("content_block_start").data(json!({
                                     "type": "content_block_start", "index": block_idx,
                                     "content_block": {"type": "tool_use", "id": tc.id, "name": tc.name, "input": {}}
@@ -1007,6 +1059,9 @@ pub(crate) async fn anthropic_messages(
                                 let _ = sse_tx.send(Ok(Event::default().event("content_block_stop").data(json!({"type": "content_block_stop", "index": block_idx}).to_string())));
                                 block_idx += 1;
                             }
+                        }
+                        if !tool_names.is_empty() {
+                            ui.on_request_tool_calls(req_uid, &tool_names);
                         }
                         if think_open || text_open {
                             let _ = sse_tx.send(Ok(Event::default().event("content_block_stop").data(json!({"type": "content_block_stop", "index": block_idx}).to_string())));
@@ -1032,11 +1087,16 @@ pub(crate) async fn anthropic_messages(
             .into_response();
     }
 
+    let req_uid = st.ui.next_req_uid();
     let (out_ids, prompt_n, cached_n, _pp_ms, _dec_ms, finish_reason) =
-        match collect_job(&st, prompt_ids, images, max_tokens, enable_thinking, false, sampling).await {
+        match collect_job(&st, req_uid, "messages", prompt_ids, images, max_tokens, enable_thinking, false, sampling).await {
             Ok(v) => v,
-            Err(e) => return (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({"type":"error","error":{"type":"api_error","message":e}}))).into_response(),
+            Err(e) => {
+                st.metrics.requests_err.fetch_add(1, Ordering::Relaxed);
+                return (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({"type":"error","error":{"type":"api_error","message":e}}))).into_response();
+            }
         };
+    st.metrics.requests_ok.fetch_add(1, Ordering::Relaxed);
     let pred_n = out_ids.len();
     let mut parsed = grammar::parse_tokens_for_arch(st.arch_kind, &out_ids, &st.tokenizer, enable_thinking, &allowed_tools, &call_prefix);
     if !blocked_sigs.is_empty() {
@@ -1044,6 +1104,15 @@ pub(crate) async fn anthropic_messages(
             let sig = canonical_tool_sig(&tc.name, &tc.arguments);
             !blocked_sigs.iter().any(|b| b == &sig)
         });
+    }
+    if !parsed.tool_calls.is_empty() {
+        let mut tnames: Vec<String> = Vec::new();
+        for tc in &parsed.tool_calls {
+            if !tnames.iter().any(|n| n == &tc.name) {
+                tnames.push(tc.name.clone());
+            }
+        }
+        st.ui.on_request_tool_calls(req_uid, &tnames);
     }
     if !stop_seqs.is_empty() && parsed.tool_calls.is_empty() {
         for ss in &stop_seqs {
@@ -1123,15 +1192,19 @@ pub(crate) async fn responses_http(
     let created = now_unix();
 
     if stream {
+        let req_uid = st.ui.next_req_uid();
         let (tx, mut rx) = mpsc::unbounded_channel();
-        let in_flight = match st.dispatch(GenJob { prompt_ids, images, max_tokens, enable_thinking, json_grammar: false, sampling: grammar::SamplingParams::greedy(), tx }) {
+        let in_flight = match st.dispatch(GenJob { req_uid, endpoint: "responses", prompt_ids, images, max_tokens, enable_thinking, json_grammar: false, sampling: grammar::SamplingParams::greedy(), tx }) {
             Ok(g) => InFlightGuard(g),
             Err(_) => {
+                st.metrics.requests_err.fetch_add(1, Ordering::Relaxed);
                 return (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({"error":"scheduler closed"}))).into_response();
             }
         };
+        st.metrics.requests_ok.fetch_add(1, Ordering::Relaxed);
         let (sse_tx, sse_rx) = mpsc::unbounded_channel::<Result<Event, Infallible>>();
         let tok = st.tokenizer.clone();
+        let ui = st.ui.clone();
         let arch_kind = st.arch_kind;
         tokio::spawn(async move {
             let _guard = in_flight;
@@ -1141,6 +1214,7 @@ pub(crate) async fn responses_http(
             let mut out_index = 0usize;
             let mut prompt_n = 0usize;
             let mut cached_n = 0usize;
+            let mut tool_names: Vec<String> = Vec::new();
             let _ = sse_tx.send(Ok(Event::default().event("response.created").data(
                 json!({"type":"response.created","response":{"id":resp_id,"object":"response","status":"in_progress","model":model_id,"created_at":created,"output":[]}}).to_string()
             )));
@@ -1173,6 +1247,10 @@ pub(crate) async fn responses_http(
                                 }
                                 grammar::StreamDelta::Reasoning(_) => {}
                                 grammar::StreamDelta::ToolCall(tc) => {
+                                    if !tool_names.iter().any(|n| n == &tc.name) {
+                                        tool_names.push(tc.name.clone());
+                                    }
+                                    ui.on_tool_call_detected(req_uid, &tc.name);
                                     if msg_started {
                                         let full_txt = parser.full_text(&tok);
                                         let msg_item = json!({
@@ -1230,6 +1308,10 @@ pub(crate) async fn responses_http(
                     GenEvent::Done { pred_n, dec_ms, .. } => {
                         for d in parser.finish(&tok) {
                             if let grammar::StreamDelta::ToolCall(tc) = d {
+                                if !tool_names.iter().any(|n| n == &tc.name) {
+                                    tool_names.push(tc.name.clone());
+                                }
+                                ui.on_tool_call_detected(req_uid, &tc.name);
                                 if msg_started {
                                     let full_txt = parser.full_text(&tok);
                                     let msg_item = json!({
@@ -1270,6 +1352,9 @@ pub(crate) async fn responses_http(
                                 output_items.push(fc_done);
                                 out_index += 1;
                             }
+                        }
+                        if !tool_names.is_empty() {
+                            ui.on_request_tool_calls(req_uid, &tool_names);
                         }
                         let full = parser.full_text(&tok);
                         if msg_started {
@@ -1322,13 +1407,27 @@ pub(crate) async fn responses_http(
             .into_response();
     }
 
+    let req_uid = st.ui.next_req_uid();
     let (out_ids, prompt_n, cached_n, pp_ms, dec_ms, _) =
-        match collect_job(&st, prompt_ids, images, max_tokens, enable_thinking, false, grammar::SamplingParams::greedy()).await {
+        match collect_job(&st, req_uid, "responses", prompt_ids, images, max_tokens, enable_thinking, false, grammar::SamplingParams::greedy()).await {
             Ok(v) => v,
-            Err(e) => return (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({"error": e}))).into_response(),
+            Err(e) => {
+                st.metrics.requests_err.fetch_add(1, Ordering::Relaxed);
+                return (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({"error": e}))).into_response();
+            }
         };
+    st.metrics.requests_ok.fetch_add(1, Ordering::Relaxed);
     let pred_n = out_ids.len();
     let parsed = grammar::parse_tokens_for_arch(st.arch_kind, &out_ids, &st.tokenizer, enable_thinking, &allowed_tools, &call_prefix);
+    if !parsed.tool_calls.is_empty() {
+        let mut tnames: Vec<String> = Vec::new();
+        for tc in &parsed.tool_calls {
+            if !tnames.iter().any(|n| n == &tc.name) {
+                tnames.push(tc.name.clone());
+            }
+        }
+        st.ui.on_request_tool_calls(req_uid, &tnames);
+    }
     let mut output_items: Vec<serde_json::Value> = Vec::new();
     if !parsed.content.is_empty() || parsed.tool_calls.is_empty() {
         output_items.push(json!({
@@ -1422,14 +1521,17 @@ pub(crate) async fn handle_ws(mut socket: WebSocket, st: Arc<AppState>) {
         let resp_id = next_id("resp");
         let call_prefix = next_id("call");
         let msg_id = next_id("msg");
+        let req_uid = st.ui.next_req_uid();
         let (tx, mut rx) = mpsc::unbounded_channel();
-        let _guard = match st.dispatch(GenJob { prompt_ids, images, max_tokens, enable_thinking: false, json_grammar: false, sampling: grammar::SamplingParams::greedy(), tx }) {
+        let _guard = match st.dispatch(GenJob { req_uid, endpoint: "responses", prompt_ids, images, max_tokens, enable_thinking: false, json_grammar: false, sampling: grammar::SamplingParams::greedy(), tx }) {
             Ok(g) => InFlightGuard(g),
             Err(_) => {
+                st.metrics.requests_err.fetch_add(1, Ordering::Relaxed);
                 let _ = socket.send(Message::Text(json!({"type":"error","error":"scheduler closed"}).to_string())).await;
                 break;
             }
         };
+        st.metrics.requests_ok.fetch_add(1, Ordering::Relaxed);
         let _ = socket.send(Message::Text(json!({
             "type": "response.created",
             "response": {"id": resp_id, "object": "response", "status": "in_progress", "model": model_id, "output": []}
@@ -1437,6 +1539,7 @@ pub(crate) async fn handle_ws(mut socket: WebSocket, st: Arc<AppState>) {
 
         let mut parser = grammar::InklingStreamParser::new_for_arch(st.arch_kind, &st.tokenizer, false, call_prefix, allowed_tools);
         let mut output_items: Vec<serde_json::Value> = Vec::new();
+        let mut tool_names: Vec<String> = Vec::new();
         let mut msg_started = false;
         let mut out_index = 0usize;
         let mut prompt_n = 0usize;
@@ -1466,6 +1569,10 @@ pub(crate) async fn handle_ws(mut socket: WebSocket, st: Arc<AppState>) {
                             }
                             grammar::StreamDelta::Reasoning(_) => {}
                             grammar::StreamDelta::ToolCall(tc) => {
+                                if !tool_names.iter().any(|n| n == &tc.name) {
+                                    tool_names.push(tc.name.clone());
+                                }
+                                st.ui.on_tool_call_detected(req_uid, &tc.name);
                                 if msg_started {
                                     let full_txt = parser.full_text(&st.tokenizer);
                                     output_items.push(json!({
@@ -1501,6 +1608,10 @@ pub(crate) async fn handle_ws(mut socket: WebSocket, st: Arc<AppState>) {
                 GenEvent::Done { pred_n, dec_ms, .. } => {
                     for d in parser.finish(&st.tokenizer) {
                         if let grammar::StreamDelta::ToolCall(tc) = d {
+                            if !tool_names.iter().any(|n| n == &tc.name) {
+                                tool_names.push(tc.name.clone());
+                            }
+                            st.ui.on_tool_call_detected(req_uid, &tc.name);
                             let fc_id = next_id("fc");
                             let fc_done = json!({
                                 "id": fc_id,
@@ -1518,6 +1629,9 @@ pub(crate) async fn handle_ws(mut socket: WebSocket, st: Arc<AppState>) {
                             output_items.push(fc_done);
                             out_index += 1;
                         }
+                    }
+                    if !tool_names.is_empty() {
+                        st.ui.on_request_tool_calls(req_uid, &tool_names);
                     }
                     let full = parser.full_text(&st.tokenizer).trim().to_string();
                     if msg_started || output_items.is_empty() {

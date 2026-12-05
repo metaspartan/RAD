@@ -135,12 +135,42 @@ html, body {
   font-weight: 600;
   letter-spacing: 0.02em;
   white-space: nowrap;
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+}
+
+.top-status::before {
+  content: "";
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: currentColor;
+  flex-shrink: 0;
 }
 
 .status-idle { color: var(--ink-2); }
+.status-idle::before { opacity: 0.35; }
 .status-generating { color: var(--mint); }
 .status-prefilling { color: var(--slate); }
+.status-tool_wait { color: var(--ochre); }
 .status-imaging { color: var(--ochre); }
+
+.status-generating::before,
+.status-prefilling::before,
+.status-tool_wait::before,
+.status-imaging::before {
+  animation: radPulse 1.4s ease-in-out infinite;
+}
+
+@keyframes radPulse {
+  0%, 100% { opacity: 1; }
+  50% { opacity: 0.32; }
+}
+
+.k-note.k-ochre { color: var(--ochre); }
+.k-note.k-mint { color: var(--mint); }
+.k-note.k-slate { color: var(--slate); }
 
 .top-addr {
   font-family: var(--mono);

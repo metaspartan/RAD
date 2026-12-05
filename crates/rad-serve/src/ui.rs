@@ -191,16 +191,26 @@ async fn ui_events(
             if tx.is_closed() {
                 break;
             }
+            let notified = st.ui.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
             let payload = build_snapshot_json(&st, false);
-            let active = payload["summary"]["phase"].as_str().unwrap_or("idle") != "idle";
+            let phase = payload["summary"]["phase"].as_str().unwrap_or("idle");
             if tx
                 .send(Ok(Event::default().event("telemetry").data(payload.to_string())))
                 .is_err()
             {
                 break;
             }
-            let sleep_ms = if active { 350 } else { 1000 };
-            tokio::time::sleep(Duration::from_millis(sleep_ms)).await;
+            let sleep_ms = match phase {
+                "prefilling" | "generating" | "imaging" => 120,
+                "tool_wait" => 400,
+                _ => 1000,
+            };
+            tokio::select! {
+                _ = notified => {}
+                _ = tokio::time::sleep(Duration::from_millis(sleep_ms)) => {}
+            }
         }
     });
     Sse::new(UnboundedReceiverStream::new(rx))
@@ -307,8 +317,10 @@ pub(crate) fn spawn_ui_sampler(st: Arc<AppState>) {
     tokio::spawn(async move {
         loop {
             let active = st.metrics.requests_active.load(Ordering::Relaxed);
+            let busy = active > 0 || st.ui.is_busy();
             let _ = st.ui.sample_tick(active);
-            tokio::time::sleep(Duration::from_secs(1)).await;
+            let sleep_ms = if busy { 250 } else { 1000 };
+            tokio::time::sleep(Duration::from_millis(sleep_ms)).await;
         }
     });
 }

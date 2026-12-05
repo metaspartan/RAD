@@ -221,6 +221,16 @@
     grad.addColorStop(1, 'rgba(0,0,0,0)');
     ctx.fillStyle = grad;
     ctx.fill();
+
+    if (isActive && pts.length > 0) {
+      const lx = (offset + pts.length - 1) * step;
+      const lv = Math.max(0, pts[pts.length - 1] || 0);
+      const ly = baseY - Math.min(1, lv / maxY) * plotH;
+      ctx.beginPath();
+      ctx.arc(lx, ly, 2.6, 0, Math.PI * 2);
+      ctx.fillStyle = activeColor;
+      ctx.fill();
+    }
   }
 
   function drawTopology(snap) {
@@ -234,7 +244,8 @@
     const cols = kinds.length;
     const rows = 14;
     const phase = (snap.summary && snap.summary.phase) || 'idle';
-    const busy = phase !== 'idle';
+    const isToolWait = phase === 'tool_wait';
+    const busy = phase !== 'idle' && !isToolWait;
     const gpu0 = (snap.hardware && snap.hardware.gpus && snap.hardware.gpus[0]) || null;
     const vramFrac = gpu0 && gpu0.vram_total_bytes > 0 ? Math.min(1, gpu0.vram_used_bytes / gpu0.vram_total_bytes) : 0;
 
@@ -255,7 +266,7 @@
     }
 
     const t = state.matrixPhase;
-    const activeWaveCol = busy ? ((t * 0.45) % cols) : -10;
+    const activeWaveCol = busy ? ((t * 0.45) % cols) : isToolWait ? ((t * 0.18) % cols) : -10;
 
     for (let c = 0; c < cols; c++) {
       const k = kinds[c];
@@ -277,6 +288,7 @@
 
       const distWave = Math.abs(c - activeWaveCol);
       const colPulse = busy ? Math.max(0, 1 - distWave / 5.5) : 0;
+      const toolPulse = isToolWait ? Math.max(0, 1 - distWave / 4.0) : 0;
 
       for (let r = 0; r < rows; r++) {
         const y = topRail + r * (cellH + gapY);
@@ -290,8 +302,10 @@
           color = isAttn ? 'rgba(130, 178, 224, 0.78)' : 'rgba(46, 230, 166, 0.68)';
         } else if (busy && routed > 0.5 && colPulse > 0.25) {
           color = isAttn ? '#9ac4eb' : '#2ee6a6';
+        } else if (isToolWait && seed > 0.84 && toolPulse > 0.35) {
+          color = 'rgba(229, 164, 77, ' + (0.35 + toolPulse * 0.5).toFixed(2) + ')';
         } else if (isAttn) {
-          const lum = 0.24 + seed * 0.34 + colPulse * 0.28;
+          const lum = 0.24 + seed * 0.34 + colPulse * 0.28 + toolPulse * 0.1;
           color = 'rgba(111, 148, 184, ' + lum.toFixed(2) + ')';
         } else {
           if (seed > 0.88) {
@@ -420,33 +434,88 @@
     }
 
     const phase = sum.phase || 'idle';
+    const activeTools = Array.isArray(sum.active_tools) ? sum.active_tools : [];
+    const waitSecs = sum.tool_wait_secs || 0;
+    const toolsShort = activeTools.length > 1
+      ? activeTools[0] + ' +' + (activeTools.length - 1)
+      : (activeTools[0] || 'tool');
     const stEl = $('statusText');
     stEl.className = 'top-status status-' + phase;
-    stEl.textContent = phase.charAt(0).toUpperCase() + phase.slice(1);
+    if (phase === 'tool_wait') {
+      stEl.textContent = 'Tool · ' + toolsShort + (waitSecs > 0 ? ' · ' + waitSecs + 's' : '');
+      stEl.title = 'Client executing tool: ' + activeTools.join(', ');
+    } else if (phase === 'prefilling') {
+      stEl.textContent = sum.live_prompt_tokens > 0
+        ? 'Prefilling · ' + fmtNum(sum.live_prompt_tokens)
+        : 'Prefilling';
+      stEl.title = '';
+    } else if (phase === 'imaging') {
+      stEl.textContent = 'FLUX.3';
+      stEl.title = '';
+    } else {
+      stEl.textContent = phase.charAt(0).toUpperCase() + phase.slice(1);
+      stEl.title = '';
+    }
 
-    const decDisp = sum.display_decode_tps || 0;
+    const decDisp = phase === 'generating'
+      ? (sum.live_decode_tps || sum.live_avg_decode_tps || sum.display_decode_tps || 0)
+      : (sum.display_decode_tps || 0);
     const decEl = $('decVal');
     decEl.textContent = decDisp.toFixed(1);
     decEl.classList.toggle('live', phase === 'generating');
-    $('decMode').textContent = phase === 'generating' ? 'live decode' : ('peak ' + (sum.best_decode_tps || 0).toFixed(1));
 
+    const decModeEl = $('decMode');
+    const sessAvgDec = sum.session_avg_decode_tps || 0;
     const actN = cnt.requests_active || 0;
     const maxSlots = (snap.slots && snap.slots.length) || m.max_seqs || 1;
     const specAvg = cnt.spec_avg_emit || 0;
+    const liveSpec = sum.live_spec_emit || 0;
     const specTxt = specAvg > 0 ? ' · ' + (m.spec_mode || 'spec').toUpperCase() + ' ' + specAvg.toFixed(2) + 'x' : '';
-    $('decSub').textContent = maxSlots + (maxSlots === 1 ? ' slot' : ' slots') + ' · ' + (actN > 0 ? actN + ' busy' : 'idle') + specTxt;
+
+    if (phase === 'generating') {
+      const liveAvg = sum.live_avg_decode_tps || 0;
+      decModeEl.className = 'k-note k-mint';
+      decModeEl.textContent = liveAvg > 0 ? ('live · req avg ' + liveAvg.toFixed(1)) : 'live decode';
+      const lSpecTxt = liveSpec > 0
+        ? ' · ' + (m.spec_mode || 'spec').toUpperCase() + ' ' + liveSpec.toFixed(2) + 'x'
+        : specTxt;
+      $('decSub').textContent = fmtNum(sum.live_tokens || 0) + ' tok' + lSpecTxt + ' · ' + Math.max(1, actN) + '/' + maxSlots + ' busy';
+    } else if (phase === 'tool_wait') {
+      decModeEl.className = 'k-note k-ochre';
+      decModeEl.textContent = 'tool · ' + toolsShort + (waitSecs > 0 ? ' (' + waitSecs + 's)' : '');
+      $('decSub').textContent = 'awaiting tool result' + (sessAvgDec > 0 ? ' · avg ' + sessAvgDec.toFixed(1) : '') + specTxt;
+    } else if (phase === 'prefilling') {
+      decModeEl.className = 'k-note k-slate';
+      decModeEl.textContent = 'prefilling prompt';
+      $('decSub').textContent = 'reading ' + fmtNum(sum.live_prompt_tokens || 0) + ' tok · ' + maxSlots + (maxSlots === 1 ? ' slot' : ' slots') + specTxt;
+    } else {
+      decModeEl.className = 'k-note';
+      decModeEl.textContent = (sessAvgDec > 0 ? ('avg ' + sessAvgDec.toFixed(1) + ' · ') : '') + 'peak ' + (sum.best_decode_tps || 0).toFixed(1);
+      $('decSub').textContent = maxSlots + (maxSlots === 1 ? ' slot' : ' slots') + ' · idle' + specTxt;
+    }
 
     const ppDisp = sum.last_prefill_tps || 0;
     const ppEl = $('ppVal');
     ppEl.textContent = Math.round(ppDisp).toLocaleString();
     ppEl.classList.toggle('live', phase === 'prefilling');
-    $('ppMode').textContent = phase === 'prefilling' ? 'reading prompt' : ('peak ' + Math.round(sum.best_prefill_tps || 0).toLocaleString());
-
-    if ((sum.last_prompt_tokens || 0) > 0) {
-      const pct = Math.round(((sum.last_cached_tokens || 0) * 100) / sum.last_prompt_tokens);
-      $('ppSub').textContent = 'last prompt ' + fmtNum(sum.last_prompt_tokens) + ' tok in ' + fmtMs(sum.last_prefill_ms) + ' · ' + pct + '% cached';
+    const ppModeEl = $('ppMode');
+    if (phase === 'prefilling') {
+      ppModeEl.className = 'k-note k-slate';
+      ppModeEl.textContent = 'reading ' + fmtNum(sum.live_prompt_tokens || 0) + ' tok';
+      $('ppSub').textContent = 'prefilling active prompt...';
     } else {
-      $('ppSub').textContent = 'no prompts processed yet';
+      ppModeEl.className = 'k-note';
+      ppModeEl.textContent = 'peak ' + Math.round(sum.best_prefill_tps || 0).toLocaleString();
+      if ((sum.last_prompt_tokens || 0) > 0) {
+        const cached = sum.last_cached_tokens || 0;
+        const newTok = Math.max(0, sum.last_prompt_tokens - cached);
+        const pct = Math.round((cached * 100) / sum.last_prompt_tokens);
+        $('ppSub').textContent = cached > 0
+          ? fmtNum(sum.last_prompt_tokens) + ' tok (' + fmtNum(newTok) + ' new · ' + pct + '% cached) · ' + fmtMs(sum.last_prefill_ms)
+          : fmtNum(sum.last_prompt_tokens) + ' tok in ' + fmtMs(sum.last_prefill_ms) + ' · cold';
+      } else {
+        $('ppSub').textContent = 'no prompts processed yet';
+      }
     }
 
     if (gpu0) {
@@ -467,6 +536,7 @@
 
     $('sumUptime').textContent = fmtUptime(sum.uptime_secs);
     $('kvBestDec').textContent = (sum.best_decode_tps || 0).toFixed(1) + ' tok/s';
+    $('kvAvgDec').textContent = sessAvgDec > 0 ? sessAvgDec.toFixed(1) + ' tok/s' : '--';
     $('kvBestPp').textContent = Math.round(sum.best_prefill_tps || 0).toLocaleString() + ' tok/s';
     $('kvSpecAvg').textContent = specAvg > 0 ? specAvg.toFixed(2) + 'x' : '--';
     $('kvReqOkErr').textContent = fmtNum(cnt.requests_ok || 0) + ' / ' + fmtNum(cnt.requests_err || 0);
@@ -496,17 +566,33 @@
     }
     tb.innerHTML = reqs.map((r) => {
       const isImg = r.kind === 'image';
+      const isTool = !isImg && (r.finish_reason === 'tool_calls' || r.finish_reason === 'tool_use' || !!r.extra);
+      const epShort = r.kind === 'messages' ? 'msg' : r.kind === 'responses' ? 'resp' : (r.kind || 'llm');
+      let typeLabel = isImg ? 'flux3' : epShort;
+      let typeTitle = r.kind || 'llm';
+      if (isTool && r.extra) {
+        const parts = String(r.extra).split(', ').filter(Boolean);
+        const firstTool = parts[0] || 'tool';
+        const shortTool = firstTool.length > 14 ? firstTool.slice(0, 13) + '…' : firstTool;
+        typeLabel = epShort + ' · ' + shortTool + (parts.length > 1 ? ' +' + (parts.length - 1) : '');
+        typeTitle = 'Tool call: ' + r.extra;
+      } else if (isTool) {
+        typeLabel = epShort + ' · tool';
+        typeTitle = 'Tool call';
+      }
+      const typeCls = isImg || isTool ? 'c-ochre' : 'c-slate';
       const cachePct = r.prompt_tokens > 0 ? Math.round((r.cached_tokens * 100) / r.prompt_tokens) + '%' : '--';
+      const decTitle = r.spec_avg_emit > 0 ? ('Spec emit ' + r.spec_avg_emit.toFixed(2) + 'x') : '';
       return '<tr>'
         + '<td class="c-dim">' + esc(fmtTime(r.ts_unix)) + '</td>'
         + '<td class="c-ink">' + esc(r.id) + '</td>'
-        + '<td class="' + (isImg ? 'c-ochre' : 'c-slate') + '">' + (isImg ? 'flux3' : 'llm') + '</td>'
+        + '<td class="' + typeCls + '" title="' + esc(typeTitle) + '">' + esc(typeLabel) + '</td>'
         + '<td class="num">' + (isImg ? '--' : fmtNum(r.prompt_tokens)) + '</td>'
         + '<td class="num">' + (isImg ? '--' : esc(cachePct)) + '</td>'
         + '<td class="num">' + (isImg ? esc(r.extra || '1 img') : fmtNum(r.output_tokens)) + '</td>'
         + '<td class="num">' + esc(fmtMs(r.ttft_ms)) + '</td>'
         + '<td class="num c-slate">' + (isImg ? '--' : Math.round(r.prefill_tps || 0).toLocaleString()) + '</td>'
-        + '<td class="num c-mint">' + (isImg ? '--' : (r.decode_tps || 0).toFixed(1)) + '</td>'
+        + '<td class="num c-mint" title="' + esc(decTitle) + '">' + (isImg ? '--' : (r.decode_tps || 0).toFixed(1)) + '</td>'
         + '<td class="num">' + esc(fmtMs(r.duration_ms)) + '</td>'
         + '</tr>';
     }).join('');
@@ -530,24 +616,25 @@
 
     $('slotsGrid').innerHTML = slots.map((s) => {
       const busy = s.status !== 'idle';
-      const tps = busy ? s.live_decode_tps : s.last_decode_tps;
+      const tps = busy ? (s.live_decode_tps || s.live_avg_tps) : s.last_decode_tps;
       const ctxFrac = s.ctx_limit > 0 ? s.ctx_used / s.ctx_limit : 0;
       const cachePct = s.prompt_tokens > 0 ? Math.round((s.cached_tokens * 100) / s.prompt_tokens) : 0;
       const specAvg = s.spec_rounds > 0 ? (s.spec_accepted / s.spec_rounds) : 0;
       const specFrac = Math.min(1, specAvg / 4.0);
+      const epTag = s.endpoint ? ' · ' + esc(s.endpoint) : '';
       return '<div class="slot-row">'
         + '<div class="slot-head">'
         + '<span class="slot-title">Slot ' + (s.id + 1) + '</span>'
         + '<span class="c-dim">·</span>'
         + '<span class="slot-state ' + (busy ? 'busy' : '') + '">' + esc(s.status) + '</span>'
-        + '<span class="c-dim">· ' + esc((m.kv_cache_mode || 'f16').toUpperCase()) + '</span>'
+        + '<span class="c-dim">' + epTag + ' · ' + esc((m.kv_cache_mode || 'f16').toUpperCase()) + '</span>'
         + '</div>'
         + '<div class="slot-cols">'
         + '<div class="scol">'
         + '<span class="scol-k">' + (busy ? 'CURRENT REQUEST' : 'LAST REQUEST') + '</span>'
         + '<span class="scol-big ' + (busy ? 'c-mint' : '') + '">' + (tps || 0).toFixed(1) + ' tok/s</span>'
-        + '<div class="scol-kv"><span>Output</span><b>' + fmtNum(s.generated_tokens) + ' tok</b></div>'
-        + '<div class="scol-kv"><span>Prompt</span><b>' + fmtNum(s.prompt_tokens) + ' tok</b></div>'
+        + '<div class="scol-kv"><span>' + (busy ? 'Req avg' : 'Output') + '</span><b>' + (busy ? (s.live_avg_tps || 0).toFixed(1) + ' tok/s' : fmtNum(s.generated_tokens) + ' tok') + '</b></div>'
+        + '<div class="scol-kv"><span>' + (busy ? 'Output' : 'Prompt') + '</span><b>' + fmtNum(busy ? s.generated_tokens : s.prompt_tokens) + ' tok</b></div>'
         + '</div>'
         + '<div class="scol">'
         + '<span class="scol-k">CONTEXT</span>'

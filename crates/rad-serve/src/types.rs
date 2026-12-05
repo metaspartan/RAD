@@ -17,6 +17,8 @@ pub(crate) enum GenEvent {
 }
 
 pub(crate) struct GenJob {
+    pub(crate) req_uid: u64,
+    pub(crate) endpoint: &'static str,
     pub(crate) prompt_ids: Vec<i32>,
     pub(crate) images: Vec<String>,
     pub(crate) max_tokens: usize,
