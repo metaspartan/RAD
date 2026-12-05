@@ -9,6 +9,10 @@ pub enum FluxArch {
     Flux2,
     ZImage,
     QwenImage21,
+    Krea2,
+    MiniMaxH3Image,
+    MossImage,
+    SenseNovaMot,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -16,6 +20,7 @@ pub enum PromptTemplate {
     Qwen3,
     Mistral,
     QwenImage21,
+    Krea2,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -92,6 +97,262 @@ impl Flux3Config {
 
     pub fn from_source(src: &WeightSource) -> Result<Self> {
         let mut cfg = Self::default();
+        let is_sensenova = src.has_tensor("language_model.model.layers.0.self_attn.q_proj_mot_gen.weight")
+            || src.has_tensor("model.layers.0.self_attn.q_proj_mot_gen.weight")
+            || src.has_tensor("fm_modules.fm_head.conv1.weight");
+        if is_sensenova {
+            cfg.arch = FluxArch::SenseNovaMot;
+            cfg.prompt_template = PromptTemplate::Qwen3;
+            cfg.unpadded_text = true;
+            cfg.flow_map = false;
+            cfg.has_guidance_embed = false;
+            cfg.in_channels = 3;
+            cfg.cond_in_channels = 3;
+            cfg.num_attention_heads = 32;
+            cfg.attention_head_dim = 128;
+            cfg.joint_attention_dim = 4096;
+            cfg.timestep_channels = 256;
+            cfg.mlp_ratio = 3.0;
+            cfg.axes_dims_rope = [32, 48, 48, 0];
+            cfg.rope_theta = 1000000.0;
+            cfg.eps = 1e-6;
+            cfg.shift = 3.0;
+            cfg.default_steps = 50;
+            cfg.default_guidance = 4.0;
+            cfg.image_rope_scale = 1.0;
+            cfg.pad_multiple = 1;
+            cfg.text_out_layers = vec![35];
+            cfg.num_single_layers = 0;
+            let lpfx = if src.has_tensor("language_model.model.layers.0.self_attn.q_proj_mot_gen.weight") {
+                "language_model.model."
+            } else {
+                "model."
+            };
+            let mut nl = 0usize;
+            while src.has_tensor(&format!("{lpfx}layers.{nl}.self_attn.q_proj_mot_gen.weight")) {
+                nl += 1;
+            }
+            cfg.num_layers = nl.max(1);
+            if let Ok(sh) = src.tensor_shape(&format!("{lpfx}layers.0.self_attn.q_proj_mot_gen.weight")) {
+                if sh.len() >= 2 {
+                    cfg.num_attention_heads = (sh[0] / 128).max(1);
+                    cfg.joint_attention_dim = sh[1];
+                }
+            }
+            if let Ok(sh) = src.tensor_shape(&format!("{lpfx}layers.0.mlp.gate_proj_mot_gen.weight")) {
+                if sh.len() >= 2 && sh[1] > 0 {
+                    cfg.mlp_ratio = (sh[0] as f32) / (sh[1] as f32);
+                }
+            }
+            return Ok(cfg);
+        }
+        let is_krea2 = src.has_tensor("txtfusion.layerwise.0.attn.wq.weight")
+            || src.has_tensor("text_fusion.layerwise.0.attn.to_q.weight")
+            || src.has_tensor("model.diffusion_model.txtfusion.layerwise.0.attn.wq.weight")
+            || src.has_tensor("model.diffusion_model.text_fusion.layerwise.0.attn.to_q.weight")
+            || src.has_tensor("diffusion_model.txtfusion.layerwise.0.attn.wq.weight")
+            || src.has_tensor("blocks.0.mod.table");
+        if is_krea2 {
+            cfg.arch = FluxArch::Krea2;
+            cfg.prompt_template = PromptTemplate::Krea2;
+            cfg.unpadded_text = true;
+            cfg.flow_map = false;
+            cfg.has_guidance_embed = false;
+            cfg.in_channels = 16;
+            cfg.cond_in_channels = 16;
+            cfg.num_attention_heads = 48;
+            cfg.attention_head_dim = 128;
+            cfg.joint_attention_dim = 2560;
+            cfg.timestep_channels = 256;
+            cfg.mlp_ratio = 8.0 / 3.0;
+            cfg.axes_dims_rope = [32, 48, 48, 0];
+            cfg.rope_theta = 10000.0;
+            cfg.eps = 1e-6;
+            cfg.shift = 3.158;
+            cfg.default_steps = 8;
+            cfg.default_guidance = 1.0;
+            cfg.image_rope_scale = 1.0;
+            cfg.pad_multiple = 1;
+            cfg.text_out_layers = vec![1, 4, 7, 10, 13, 16, 19, 22, 25, 28, 31, 34];
+            cfg.num_single_layers = 0;
+            let pfx = if src.has_tensor("model.diffusion_model.txtfusion.layerwise.0.attn.wq.weight")
+                || src.has_tensor("model.diffusion_model.text_fusion.layerwise.0.attn.to_q.weight")
+            {
+                "model.diffusion_model."
+            } else if src.has_tensor("diffusion_model.txtfusion.layerwise.0.attn.wq.weight")
+                || src.has_tensor("diffusion_model.text_fusion.layerwise.0.attn.to_q.weight")
+            {
+                "diffusion_model."
+            } else {
+                ""
+            };
+            if let Ok(sh) = src.tensor_shape(&format!("{pfx}img_in.weight"))
+                .or_else(|_| src.tensor_shape(&format!("{pfx}x_embedder.weight")))
+            {
+                if sh.len() >= 2 {
+                    cfg.num_attention_heads = (sh[0] / 128).max(1);
+                    cfg.in_channels = sh[1];
+                    cfg.cond_in_channels = sh[1];
+                }
+            }
+            if let Ok(sh) = src.tensor_shape(&format!("{pfx}txtfusion.layerwise.0.attn.wq.weight"))
+                .or_else(|_| src.tensor_shape(&format!("{pfx}text_fusion.layerwise.0.attn.to_q.weight")))
+            {
+                if sh.len() >= 2 {
+                    cfg.joint_attention_dim = sh[1];
+                }
+            }
+            let mut nl = 0usize;
+            while src.has_tensor(&format!("{pfx}blocks.{nl}.attn.wq.weight"))
+                || src.has_tensor(&format!("{pfx}transformer_blocks.{nl}.attn.to_q.weight"))
+            {
+                nl += 1;
+            }
+            cfg.num_layers = nl.max(1);
+            if let Ok(sh) = src.tensor_shape(&format!("{pfx}blocks.0.mlp.gate.weight"))
+                .or_else(|_| src.tensor_shape(&format!("{pfx}transformer_blocks.0.ff.gate.weight")))
+            {
+                if sh.len() >= 2 && sh[1] > 0 {
+                    cfg.mlp_ratio = (sh[0] as f32) / (sh[1] as f32);
+                }
+            }
+            let p_low = src.base_dir().to_string_lossy().to_ascii_lowercase();
+            if !p_low.contains("turbo") {
+                cfg.default_steps = 28;
+                cfg.default_guidance = 3.5;
+            }
+            return Ok(cfg);
+        }
+        let is_minimax_h3 = src.has_tensor("adaln_t_table")
+            || src.has_tensor("model.diffusion_model.adaln_t_table")
+            || src.has_tensor("diffusion_model.adaln_t_table")
+            || src.has_tensor("pdd_proj_out.0.weight")
+            || (src.has_tensor("blocks.0.attn.qkv_proj.weight") && src.has_tensor("video_patch_proj.weight"))
+            || (src.has_tensor("model.diffusion_model.blocks.0.attn.qkv_proj.weight") && src.has_tensor("model.diffusion_model.video_patch_proj.weight"));
+        if is_minimax_h3 {
+            cfg.arch = FluxArch::MiniMaxH3Image;
+            cfg.prompt_template = PromptTemplate::Qwen3;
+            cfg.unpadded_text = true;
+            cfg.flow_map = false;
+            cfg.has_guidance_embed = false;
+            cfg.in_channels = 64;
+            cfg.cond_in_channels = 64;
+            cfg.num_attention_heads = 56;
+            cfg.attention_head_dim = 128;
+            cfg.joint_attention_dim = 2560;
+            cfg.timestep_channels = 256;
+            cfg.mlp_ratio = 2.6666667;
+            cfg.axes_dims_rope = [16, 56, 56, 0];
+            cfg.rope_theta = 10000.0;
+            cfg.eps = 1e-6;
+            cfg.shift = 1.0;
+            cfg.default_steps = 6;
+            cfg.default_guidance = 1.0;
+            cfg.image_rope_scale = 1.0;
+            cfg.pad_multiple = 1;
+            cfg.text_out_layers = vec![35];
+            cfg.num_single_layers = 0;
+            cfg.sample_sigmas = Some(vec![1.0, 0.9467, 0.8693, 0.7478, 0.5313, 0.25, 0.0]);
+            let pfx = if src.has_tensor("model.diffusion_model.blocks.0.attn.qkv_proj.weight")
+                || src.has_tensor("model.diffusion_model.adaln_t_table")
+            {
+                "model.diffusion_model."
+            } else if src.has_tensor("diffusion_model.blocks.0.attn.qkv_proj.weight")
+                || src.has_tensor("diffusion_model.adaln_t_table")
+            {
+                "diffusion_model."
+            } else {
+                ""
+            };
+            if let Ok(sh) = src.tensor_shape(&format!("{pfx}video_patch_proj.weight"))
+                .or_else(|_| src.tensor_shape(&format!("{pfx}proj_in.weight")))
+            {
+                if sh.len() >= 2 {
+                    cfg.in_channels = sh[1];
+                    cfg.cond_in_channels = sh[1];
+                }
+            }
+            if let Ok(sh) = src.tensor_shape(&format!("{pfx}condition_proj.weight"))
+                .or_else(|_| src.tensor_shape(&format!("{pfx}context_embedder.weight")))
+            {
+                if sh.len() >= 2 {
+                    cfg.joint_attention_dim = sh[1];
+                }
+            }
+            if let Ok(sh) = src.tensor_shape(&format!("{pfx}blocks.0.attn.out_proj.weight"))
+                .or_else(|_| src.tensor_shape(&format!("{pfx}transformer_blocks.0.attn.to_out.0.weight")))
+            {
+                if sh.len() >= 2 {
+                    cfg.num_attention_heads = (sh[1] / 128).max(1);
+                }
+            }
+            let mut nl = 0usize;
+            while src.has_tensor(&format!("{pfx}blocks.{nl}.attn.qkv_proj.weight"))
+                || src.has_tensor(&format!("{pfx}transformer_blocks.{nl}.attn.to_q.weight"))
+                || src.has_tensor(&format!("{pfx}transformer_blocks.{nl}.attn.qkv_proj.weight"))
+            {
+                nl += 1;
+            }
+            cfg.num_layers = nl.max(1);
+            return Ok(cfg);
+        }
+        let is_moss = (src.has_tensor("video_embedder.weight") && src.has_tensor("shared_block_modulation.weight"))
+            || (src.has_tensor("model.diffusion_model.video_embedder.weight") && src.has_tensor("model.diffusion_model.shared_block_modulation.weight"))
+            || (src.has_tensor("diffusion_model.video_embedder.weight") && src.has_tensor("diffusion_model.shared_block_modulation.weight"));
+        if is_moss {
+            cfg.arch = FluxArch::MossImage;
+            cfg.prompt_template = PromptTemplate::Qwen3;
+            cfg.unpadded_text = true;
+            cfg.flow_map = false;
+            cfg.has_guidance_embed = false;
+            cfg.in_channels = 128;
+            cfg.cond_in_channels = 128;
+            cfg.num_attention_heads = 24;
+            cfg.attention_head_dim = 128;
+            cfg.joint_attention_dim = 3584;
+            cfg.timestep_channels = 256;
+            cfg.mlp_ratio = 3.0;
+            cfg.axes_dims_rope = [16, 56, 56, 0];
+            cfg.rope_theta = 10000.0;
+            cfg.eps = 1e-6;
+            cfg.shift = 5.0;
+            cfg.default_steps = 50;
+            cfg.default_guidance = 5.0;
+            cfg.image_rope_scale = 1.0;
+            cfg.pad_multiple = 1;
+            cfg.text_out_layers = vec![35];
+            cfg.num_single_layers = 0;
+            let pfx = if src.has_tensor("model.diffusion_model.video_embedder.weight") {
+                "model.diffusion_model."
+            } else if src.has_tensor("diffusion_model.video_embedder.weight") {
+                "diffusion_model."
+            } else {
+                ""
+            };
+            if let Ok(sh) = src.tensor_shape(&format!("{pfx}video_embedder.weight")) {
+                if sh.len() >= 2 {
+                    cfg.num_attention_heads = (sh[0] / 128).max(1);
+                    cfg.in_channels = sh[1];
+                    cfg.cond_in_channels = sh[1];
+                }
+            }
+            if let Ok(sh) = src.tensor_shape(&format!("{pfx}text_embedder.proj.weight")) {
+                if sh.len() >= 2 {
+                    cfg.joint_attention_dim = sh[1];
+                }
+            }
+            if let Ok(sh) = src.tensor_shape(&format!("{pfx}layers.0.ffn_video.up_gate_proj.weight")) {
+                if sh.len() >= 2 && sh[1] > 0 {
+                    cfg.mlp_ratio = (sh[0] as f32) / (2.0 * sh[1] as f32);
+                }
+            }
+            let mut nl = 0usize;
+            while src.has_tensor(&format!("{pfx}layers.{nl}.attn.q_video.weight")) {
+                nl += 1;
+            }
+            cfg.num_layers = nl.max(1);
+            return Ok(cfg);
+        }
         let is_zimage = src.has_tensor("noise_refiner.0.attention.to_q.weight")
             || src.has_tensor("noise_refiner.0.attention.qkv.weight")
             || src.has_tensor("cap_embedder.0.weight");
@@ -451,7 +712,7 @@ impl VaeConfig {
                 if let Some(x) = v["batch_norm_eps"].as_f64() { cfg.batch_norm_eps = x as f32; }
                 if let Some(x) = v["scaling_factor"].as_f64() { cfg.scaling_factor = x as f32; }
                 if let Some(x) = v["shift_factor"].as_f64() { cfg.shift_factor = x as f32; }
-                if let Some(arr) = v["block_out_channels"].as_array() {
+                if let Some(arr) = v["decoder_block_out_channels"].as_array().or_else(|| v["block_out_channels"].as_array()) {
                     let chs: Vec<usize> = arr.iter().filter_map(|x| x.as_u64().map(|n| n as usize)).collect();
                     if !chs.is_empty() {
                         cfg.block_out_channels = chs;

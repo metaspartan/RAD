@@ -9,6 +9,9 @@ use std::path::{Path, PathBuf};
 use std::time::Instant;
 use crate::config::{Flux3Config, FluxArch};
 use crate::dit::Flux3DiT;
+use crate::krea2::Krea2DiT;
+use crate::minimax_h3_img::{MiniMaxH3ImageDiT, MiniMaxH3ImageVae};
+use crate::moss::MossImageDiT;
 use crate::qwen21::Qwen21DiT;
 use crate::qwen21_vae::Qwen21Vae;
 use crate::scheduler::{
@@ -16,9 +19,11 @@ use crate::scheduler::{
     make_qwen21_txt_ids, make_text_ids, make_zimage_cap_ids, make_zimage_img_ids,
     FlowMatchEulerScheduler, SplitMixRng,
 };
-use crate::text_enc::Flux3TextEncoder;
+use crate::sensenova_mot::SenseNovaMotDiT;
+use crate::text_enc::{load_tokenizer_any, Flux3TextEncoder};
 use crate::vae::Flux2Vae;
 use crate::zimage::ZImageDiT;
+use tokenizers::Tokenizer;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ImageFormat {
@@ -93,6 +98,10 @@ pub enum DiTModel {
     Flux(Flux3DiT),
     ZImage(ZImageDiT),
     Qwen21(Qwen21DiT),
+    Krea2(Krea2DiT),
+    MiniMaxH3Image(MiniMaxH3ImageDiT),
+    MossImage(MossImageDiT),
+    SenseNovaMot(SenseNovaMotDiT),
 }
 
 impl DiTModel {
@@ -101,6 +110,10 @@ impl DiTModel {
             Self::Flux(m) => &m.cfg,
             Self::ZImage(m) => &m.cfg,
             Self::Qwen21(m) => &m.cfg,
+            Self::Krea2(m) => &m.cfg,
+            Self::MiniMaxH3Image(m) => &m.cfg,
+            Self::MossImage(m) => &m.cfg,
+            Self::SenseNovaMot(m) => &m.cfg,
         }
     }
 
@@ -109,6 +122,10 @@ impl DiTModel {
             Self::Flux(m) => m.stream(),
             Self::ZImage(m) => m.stream(),
             Self::Qwen21(m) => m.stream(),
+            Self::Krea2(m) => m.stream(),
+            Self::MiniMaxH3Image(m) => m.stream(),
+            Self::MossImage(m) => m.stream(),
+            Self::SenseNovaMot(m) => m.stream(),
         }
     }
 
@@ -117,6 +134,10 @@ impl DiTModel {
             Self::Flux(m) => m.reset_txt_cache(),
             Self::ZImage(m) => m.reset_txt_cache(),
             Self::Qwen21(m) => m.reset_txt_cache(),
+            Self::Krea2(m) => m.reset_txt_cache(),
+            Self::MiniMaxH3Image(m) => m.reset_txt_cache(),
+            Self::MossImage(m) => m.reset_txt_cache(),
+            Self::SenseNovaMot(m) => m.reset_txt_cache(),
         }
     }
 }
@@ -124,6 +145,8 @@ impl DiTModel {
 pub enum VaeModel {
     Flux(Flux2Vae),
     Qwen21(Qwen21Vae),
+    MiniMaxH3Image(MiniMaxH3ImageVae),
+    PixelSpace,
 }
 
 impl VaeModel {
@@ -131,6 +154,8 @@ impl VaeModel {
         match self {
             Self::Flux(v) => v.decode_to_rgb(d_latents_seq, lat_h, lat_w),
             Self::Qwen21(v) => v.decode_to_rgb(d_latents_seq, lat_h, lat_w),
+            Self::MiniMaxH3Image(v) => v.decode_to_rgb(d_latents_seq, lat_h, lat_w),
+            Self::PixelSpace => anyhow::bail!("PixelSpace model decodes RGB directly"),
         }
     }
 }
@@ -139,6 +164,7 @@ pub struct Flux3Pipeline {
     pub dit: DiTModel,
     pub vae: VaeModel,
     pub text_enc: Option<Flux3TextEncoder>,
+    pub raw_tokenizer: Option<Tokenizer>,
     te_path: PathBuf,
     tok_path: PathBuf,
     prefer_q4: bool,
@@ -212,18 +238,35 @@ impl Flux3Pipeline {
         tokenizer_path: &Path,
         prefer_q4: bool,
     ) -> Result<Self> {
+        Self::load_with_lora(dit_path, vae_path, text_encoder_path, tokenizer_path, prefer_q4, None)
+    }
+
+    pub fn load_with_lora(
+        dit_path: &Path,
+        vae_path: &Path,
+        text_encoder_path: &Path,
+        tokenizer_path: &Path,
+        prefer_q4: bool,
+        lora_spec: Option<&str>,
+    ) -> Result<Self> {
         let t0 = Instant::now();
         let arch = {
             let src = WeightSource::open(dit_path)?;
             Flux3Config::from_source(&src)?.arch
         };
         let dit = match arch {
-            FluxArch::ZImage => DiTModel::ZImage(ZImageDiT::load(dit_path, prefer_q4)?),
-            FluxArch::QwenImage21 => DiTModel::Qwen21(Qwen21DiT::load(dit_path, prefer_q4)?),
-            FluxArch::Flux2 | FluxArch::Flux3 => DiTModel::Flux(Flux3DiT::load(dit_path, prefer_q4)?),
+            FluxArch::ZImage => DiTModel::ZImage(ZImageDiT::load_with_lora(dit_path, prefer_q4, lora_spec)?),
+            FluxArch::QwenImage21 => DiTModel::Qwen21(Qwen21DiT::load_with_lora(dit_path, prefer_q4, lora_spec)?),
+            FluxArch::Krea2 => DiTModel::Krea2(Krea2DiT::load(dit_path, prefer_q4, lora_spec)?),
+            FluxArch::MiniMaxH3Image => DiTModel::MiniMaxH3Image(MiniMaxH3ImageDiT::load(dit_path, prefer_q4, lora_spec)?),
+            FluxArch::MossImage => DiTModel::MossImage(MossImageDiT::load(dit_path, prefer_q4, lora_spec)?),
+            FluxArch::SenseNovaMot => DiTModel::SenseNovaMot(SenseNovaMotDiT::load(dit_path, prefer_q4, lora_spec)?),
+            FluxArch::Flux2 | FluxArch::Flux3 => DiTModel::Flux(Flux3DiT::load_with_lora(dit_path, prefer_q4, lora_spec)?),
         };
         let vae = match arch {
-            FluxArch::QwenImage21 => VaeModel::Qwen21(Qwen21Vae::load(vae_path)?),
+            FluxArch::QwenImage21 | FluxArch::Krea2 => VaeModel::Qwen21(Qwen21Vae::load(vae_path)?),
+            FluxArch::MiniMaxH3Image => VaeModel::MiniMaxH3Image(MiniMaxH3ImageVae::load(vae_path)?),
+            FluxArch::SenseNovaMot => VaeModel::PixelSpace,
             _ => VaeModel::Flux(Flux2Vae::load(vae_path)?),
         };
         let cfg = dit.cfg().clone();
@@ -231,13 +274,19 @@ impl Flux3Pipeline {
         let mut tot_b: usize = 0;
         let has_mem_info = unsafe { rad_hip::hipMemGetInfo(&mut free_b, &mut tot_b) } == rad_hip::HIP_SUCCESS;
         let force_offload = std::env::var("RAD_FLUX_OFFLOAD_TE").map(|v| v == "1").unwrap_or(false);
-        let offload_te = force_offload
+        let offload_te = cfg.arch == FluxArch::SenseNovaMot
+            || force_offload
             || (has_mem_info && match cfg.arch {
                 FluxArch::Flux2 if cfg.joint_attention_dim >= 15360 => free_b < 16 * 1024 * 1024 * 1024,
-                FluxArch::QwenImage21 => free_b < 10 * 1024 * 1024 * 1024,
-                FluxArch::ZImage => free_b < 6 * 1024 * 1024 * 1024,
+                FluxArch::QwenImage21 | FluxArch::Krea2 | FluxArch::MiniMaxH3Image => free_b < 10 * 1024 * 1024 * 1024,
+                FluxArch::ZImage | FluxArch::MossImage => free_b < 6 * 1024 * 1024 * 1024,
                 _ => false,
             });
+        let raw_tokenizer = if cfg.arch == FluxArch::SenseNovaMot {
+            Some(load_tokenizer_any(tokenizer_path, dit_path)?)
+        } else {
+            None
+        };
         let text_enc = if offload_te {
             None
         } else {
@@ -252,19 +301,21 @@ impl Flux3Pipeline {
             )?)
         };
         eprintln!(
-            "rad-image {:?} pipeline ready in {:.2}s (flow_map={}, guidance_embed={}, offload_te={}, steps={}, q4={})",
+            "rad-image {:?} pipeline ready in {:.2}s (flow_map={}, guidance_embed={}, offload_te={}, steps={}, q4={}, lora={})",
             cfg.arch,
             t0.elapsed().as_secs_f64(),
             cfg.flow_map,
             cfg.has_guidance_embed,
             offload_te,
             cfg.default_steps,
-            prefer_q4
+            prefer_q4,
+            lora_spec.unwrap_or("none")
         );
         Ok(Self {
             dit,
             vae,
             text_enc,
+            raw_tokenizer,
             te_path: text_encoder_path.to_path_buf(),
             tok_path: tokenizer_path.to_path_buf(),
             prefer_q4,
@@ -613,10 +664,367 @@ impl Flux3Pipeline {
         Ok(ImageGenResult { encoded, width: out_w, height: out_h, seed, format: req.format, text_ms, denoise_ms, vae_ms, total_ms })
     }
 
+    fn generate_krea2(&mut self, req: &ImageGenRequest) -> Result<ImageGenResult> {
+        let t_all = Instant::now();
+        let cfg = self.dit.cfg().clone();
+        let width = ((req.width.max(64) + 15) / 16) * 16;
+        let height = ((req.height.max(64) + 15) / 16) * 16;
+        let lat_w = width / 8;
+        let lat_h = height / 8;
+        let img_len = lat_h * lat_w;
+        let in_ch = cfg.in_channels;
+        let steps = req.steps.unwrap_or(cfg.default_steps).max(1);
+        let guidance = req.guidance_scale.unwrap_or(cfg.default_guidance);
+        let seed = req.seed.unwrap_or_else(|| {
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos() as u64
+        });
+        let t_te = Instant::now();
+        let (txt_embeds, txt_len) = self.encode_prompt(&req.prompt)?;
+        let d_txt = upload_f32(&txt_embeds)?;
+        let use_cfg = guidance > 1.0 + 1e-4;
+        let neg_pack = if use_cfg {
+            let neg_p = req.negative_prompt.as_deref().unwrap_or("");
+            let (ne, nl) = self.encode_prompt(neg_p)?;
+            Some((upload_f32(&ne)?, nl))
+        } else {
+            None
+        };
+        let text_ms = t_te.elapsed().as_secs_f64() * 1000.0;
+
+        let mut joint_ids = make_qwen21_txt_ids(txt_len);
+        joint_ids.extend_from_slice(&make_qwen21_img_ids(txt_len, lat_h, lat_w));
+        let (jc, js) = build_4d_rope_tables(&joint_ids, cfg.axes_dims_rope, cfg.rope_theta);
+        let d_jc = upload_f32(&jc)?;
+        let d_js = upload_f32(&js)?;
+        let neg_rope = if let Some((_, nl)) = &neg_pack {
+            let mut nids = make_qwen21_txt_ids(*nl);
+            nids.extend_from_slice(&make_qwen21_img_ids(*nl, lat_h, lat_w));
+            let (njc, njs) = build_4d_rope_tables(&nids, cfg.axes_dims_rope, cfg.rope_theta);
+            Some((upload_f32(&njc)?, upload_f32(&njs)?))
+        } else {
+            None
+        };
+
+        let lat_elems = img_len * in_ch;
+        let noise = load_noise_f32(FluxArch::Krea2, lat_h, lat_w, in_ch, seed)?;
+        self.ensure_latents(lat_elems)?;
+        let stream = self.dit.stream();
+        let noise_bytes = unsafe { std::slice::from_raw_parts(noise.as_ptr() as *const u8, lat_elems * 4) };
+        dev_copy_from(self.d_latents.as_mut().unwrap(), noise_bytes, Some(stream))?;
+        let mut d_uncond = if use_cfg { Some(dev_alloc(lat_elems * 4)?) } else { None };
+        let sched = FlowMatchEulerScheduler::new(cfg.shift, steps);
+        self.dit.reset_txt_cache();
+        let t_den = Instant::now();
+        let d_latents = self.d_latents.as_mut().unwrap();
+        let d_pred = self.d_pred.as_mut().unwrap();
+        let DiTModel::Krea2(ref mut kdit) = self.dit else { unreachable!() };
+        for i in 0..steps {
+            let (sigma, _, dt) = sched.step_info(i);
+            kdit.forward(d_latents, img_len, &d_txt, txt_len, sigma, &d_jc, &d_js, d_pred)?;
+            if use_cfg {
+                if let (Some((ref d_ntxt, nl)), Some((ref njc, ref njs)), Some(ref mut d_u)) = (&neg_pack, &neg_rope, &mut d_uncond) {
+                    kdit.forward(d_latents, img_len, d_ntxt, *nl, sigma, njc, njs, d_u)?;
+                    unsafe {
+                        ops_ext::rad_flux_euler_step(stream, d_latents.ptr as *mut f32, d_u.ptr as *const f32, dt * (1.0 - guidance), lat_elems as i32);
+                        ops_ext::rad_flux_euler_step(stream, d_latents.ptr as *mut f32, d_pred.ptr as *const f32, dt * guidance, lat_elems as i32);
+                    }
+                }
+            } else {
+                unsafe {
+                    ops_ext::rad_flux_euler_step(stream, d_latents.ptr as *mut f32, d_pred.ptr as *const f32, dt, lat_elems as i32);
+                }
+            }
+        }
+        unsafe { rad_hip::hipStreamSynchronize(stream) };
+        let denoise_ms = t_den.elapsed().as_secs_f64() * 1000.0;
+        let t_vae = Instant::now();
+        let (mut rgb, out_w, out_h) = self.vae.decode_to_rgb(d_latents, lat_h, lat_w)?;
+        if let (Some(ref mask_bytes), Some(ref base_bytes)) = (&req.mask_image, req.reference_images.first()) {
+            apply_mask_composite_rgb(&mut rgb, out_w, out_h, base_bytes, mask_bytes)?;
+        }
+        let encoded = encode_rgb(&rgb, out_w, out_h, req.format)?;
+        let vae_ms = t_vae.elapsed().as_secs_f64() * 1000.0;
+        let total_ms = t_all.elapsed().as_secs_f64() * 1000.0;
+        Ok(ImageGenResult { encoded, width: out_w, height: out_h, seed, format: req.format, text_ms, denoise_ms, vae_ms, total_ms })
+    }
+
+    fn generate_minimax_h3_img(&mut self, req: &ImageGenRequest) -> Result<ImageGenResult> {
+        let t_all = Instant::now();
+        let cfg = self.dit.cfg().clone();
+        let width = ((req.width.max(64) + 15) / 16) * 16;
+        let height = ((req.height.max(64) + 15) / 16) * 16;
+        let lat_w = width / 16;
+        let lat_h = height / 16;
+        let img_len = lat_h * lat_w;
+        let in_ch = cfg.in_channels;
+        let steps = req.steps.unwrap_or(cfg.default_steps).max(1);
+        let seed = req.seed.unwrap_or_else(|| {
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos() as u64
+        });
+        let t_te = Instant::now();
+        let (txt_embeds, txt_len) = self.encode_prompt(&req.prompt)?;
+        let d_txt = upload_f32(&txt_embeds)?;
+        let text_ms = t_te.elapsed().as_secs_f64() * 1000.0;
+
+        let mut joint_ids = make_qwen21_txt_ids(txt_len);
+        joint_ids.extend_from_slice(&make_qwen21_img_ids(txt_len, lat_h, lat_w));
+        let (jc, js) = build_4d_rope_tables(&joint_ids, cfg.axes_dims_rope, cfg.rope_theta);
+        let d_jc = upload_f32(&jc)?;
+        let d_js = upload_f32(&js)?;
+
+        let lat_elems = img_len * in_ch;
+        let noise = load_noise_f32(FluxArch::MiniMaxH3Image, lat_h, lat_w, in_ch, seed)?;
+        self.ensure_latents(lat_elems)?;
+        let stream = self.dit.stream();
+        let noise_bytes = unsafe { std::slice::from_raw_parts(noise.as_ptr() as *const u8, lat_elems * 4) };
+        dev_copy_from(self.d_latents.as_mut().unwrap(), noise_bytes, Some(stream))?;
+
+        let sched = if let Some(ref sigs) = cfg.sample_sigmas {
+            if req.steps.is_none() || steps == sigs.len().saturating_sub(1) {
+                FlowMatchEulerScheduler::from_sigmas(sigs)
+            } else {
+                FlowMatchEulerScheduler::new(cfg.shift, steps)
+            }
+        } else {
+            FlowMatchEulerScheduler::new(cfg.shift, steps)
+        };
+        let actual_steps = sched.sigmas.len().saturating_sub(1);
+        self.dit.reset_txt_cache();
+        let t_den = Instant::now();
+        let d_latents = self.d_latents.as_mut().unwrap();
+        let d_pred = self.d_pred.as_mut().unwrap();
+        let DiTModel::MiniMaxH3Image(ref mut h3dit) = self.dit else { unreachable!() };
+        for i in 0..actual_steps {
+            let (sigma, _, dt) = sched.step_info(i);
+            h3dit.forward(d_latents, img_len, &d_txt, txt_len, sigma, i, &d_jc, &d_js, d_pred)?;
+            unsafe {
+                ops_ext::rad_flux_euler_step(stream, d_latents.ptr as *mut f32, d_pred.ptr as *const f32, dt, lat_elems as i32);
+            }
+        }
+        unsafe { rad_hip::hipStreamSynchronize(stream) };
+        let denoise_ms = t_den.elapsed().as_secs_f64() * 1000.0;
+        let t_vae = Instant::now();
+        let (mut rgb, out_w, out_h) = self.vae.decode_to_rgb(d_latents, lat_h, lat_w)?;
+        if let (Some(ref mask_bytes), Some(ref base_bytes)) = (&req.mask_image, req.reference_images.first()) {
+            apply_mask_composite_rgb(&mut rgb, out_w, out_h, base_bytes, mask_bytes)?;
+        }
+        let encoded = encode_rgb(&rgb, out_w, out_h, req.format)?;
+        let vae_ms = t_vae.elapsed().as_secs_f64() * 1000.0;
+        let total_ms = t_all.elapsed().as_secs_f64() * 1000.0;
+        Ok(ImageGenResult { encoded, width: out_w, height: out_h, seed, format: req.format, text_ms, denoise_ms, vae_ms, total_ms })
+    }
+
+    fn generate_moss(&mut self, req: &ImageGenRequest) -> Result<ImageGenResult> {
+        let t_all = Instant::now();
+        let cfg = self.dit.cfg().clone();
+        let width = ((req.width.max(64) + 15) / 16) * 16;
+        let height = ((req.height.max(64) + 15) / 16) * 16;
+        let lat_w = width / 16;
+        let lat_h = height / 16;
+        let img_len = lat_h * lat_w;
+        let in_ch = cfg.in_channels;
+        let steps = req.steps.unwrap_or(cfg.default_steps).max(1);
+        let guidance = req.guidance_scale.unwrap_or(cfg.default_guidance);
+        let seed = req.seed.unwrap_or_else(|| {
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos() as u64
+        });
+        let t_te = Instant::now();
+        let (txt_embeds, txt_len) = self.encode_prompt(&req.prompt)?;
+        let d_txt = upload_f32(&txt_embeds)?;
+        let use_cfg = guidance > 1.0 + 1e-4;
+        let neg_pack = if use_cfg {
+            let neg_p = req.negative_prompt.as_deref().unwrap_or("");
+            let (ne, nl) = self.encode_prompt(neg_p)?;
+            Some((upload_f32(&ne)?, nl))
+        } else {
+            None
+        };
+        let text_ms = t_te.elapsed().as_secs_f64() * 1000.0;
+
+        let txt_ids = make_qwen21_txt_ids(txt_len);
+        let img_ids = make_qwen21_img_ids(txt_len, lat_h, lat_w);
+        let mut joint_ids = Vec::with_capacity(img_len + txt_len);
+        joint_ids.extend_from_slice(&img_ids);
+        joint_ids.extend_from_slice(&txt_ids);
+        let (tc, ts) = build_4d_rope_tables(&txt_ids, cfg.axes_dims_rope, cfg.rope_theta);
+        let (jc, js) = build_4d_rope_tables(&joint_ids, cfg.axes_dims_rope, cfg.rope_theta);
+        let (d_tc, d_ts, d_jc, d_js) = (upload_f32(&tc)?, upload_f32(&ts)?, upload_f32(&jc)?, upload_f32(&js)?);
+        let neg_rope = if let Some((_, nl)) = &neg_pack {
+            let ntids = make_qwen21_txt_ids(*nl);
+            let niids = make_qwen21_img_ids(*nl, lat_h, lat_w);
+            let mut njids = Vec::with_capacity(img_len + *nl);
+            njids.extend_from_slice(&niids);
+            njids.extend_from_slice(&ntids);
+            let (ntc, nts) = build_4d_rope_tables(&ntids, cfg.axes_dims_rope, cfg.rope_theta);
+            let (njc, njs) = build_4d_rope_tables(&njids, cfg.axes_dims_rope, cfg.rope_theta);
+            Some((upload_f32(&ntc)?, upload_f32(&nts)?, upload_f32(&njc)?, upload_f32(&njs)?))
+        } else {
+            None
+        };
+
+        let lat_elems = img_len * in_ch;
+        let noise = load_noise_f32(FluxArch::MossImage, lat_h, lat_w, in_ch, seed)?;
+        self.ensure_latents(lat_elems)?;
+        let stream = self.dit.stream();
+        let noise_bytes = unsafe { std::slice::from_raw_parts(noise.as_ptr() as *const u8, lat_elems * 4) };
+        dev_copy_from(self.d_latents.as_mut().unwrap(), noise_bytes, Some(stream))?;
+        let mut d_uncond = if use_cfg { Some(dev_alloc(lat_elems * 4)?) } else { None };
+        let sched = FlowMatchEulerScheduler::new(cfg.shift, steps);
+        self.dit.reset_txt_cache();
+        let t_den = Instant::now();
+        let d_latents = self.d_latents.as_mut().unwrap();
+        let d_pred = self.d_pred.as_mut().unwrap();
+        let DiTModel::MossImage(ref mut mdit) = self.dit else { unreachable!() };
+        for i in 0..steps {
+            let (sigma, _, dt) = sched.step_info(i);
+            mdit.forward(d_latents, img_len, &d_txt, txt_len, sigma, &d_tc, &d_ts, &d_jc, &d_js, d_pred, false)?;
+            if use_cfg {
+                if let (Some((ref d_ntxt, nl)), Some((ref ntc, ref nts, ref njc, ref njs)), Some(ref mut d_u)) = (&neg_pack, &neg_rope, &mut d_uncond) {
+                    mdit.forward(d_latents, img_len, d_ntxt, *nl, sigma, ntc, nts, njc, njs, d_u, true)?;
+                    unsafe {
+                        ops_ext::rad_flux_euler_step(stream, d_latents.ptr as *mut f32, d_u.ptr as *const f32, dt * (1.0 - guidance), lat_elems as i32);
+                        ops_ext::rad_flux_euler_step(stream, d_latents.ptr as *mut f32, d_pred.ptr as *const f32, dt * guidance, lat_elems as i32);
+                    }
+                }
+            } else {
+                unsafe {
+                    ops_ext::rad_flux_euler_step(stream, d_latents.ptr as *mut f32, d_pred.ptr as *const f32, dt, lat_elems as i32);
+                }
+            }
+        }
+        unsafe { rad_hip::hipStreamSynchronize(stream) };
+        let denoise_ms = t_den.elapsed().as_secs_f64() * 1000.0;
+        let t_vae = Instant::now();
+        let (mut rgb, out_w, out_h) = self.vae.decode_to_rgb(d_latents, lat_h, lat_w)?;
+        if let (Some(ref mask_bytes), Some(ref base_bytes)) = (&req.mask_image, req.reference_images.first()) {
+            apply_mask_composite_rgb(&mut rgb, out_w, out_h, base_bytes, mask_bytes)?;
+        }
+        let encoded = encode_rgb(&rgb, out_w, out_h, req.format)?;
+        let vae_ms = t_vae.elapsed().as_secs_f64() * 1000.0;
+        let total_ms = t_all.elapsed().as_secs_f64() * 1000.0;
+        Ok(ImageGenResult { encoded, width: out_w, height: out_h, seed, format: req.format, text_ms, denoise_ms, vae_ms, total_ms })
+    }
+
+    fn generate_sensenova_mot(&mut self, req: &ImageGenRequest) -> Result<ImageGenResult> {
+        let t_all = Instant::now();
+        let cfg = self.dit.cfg().clone();
+        let width = ((req.width.max(64) + 31) / 32) * 32;
+        let height = ((req.height.max(64) + 31) / 32) * 32;
+        let th = height / 32;
+        let tw = width / 32;
+        let steps = req.steps.unwrap_or(cfg.default_steps).max(1);
+        let guidance = req.guidance_scale.unwrap_or(cfg.default_guidance);
+        let seed = req.seed.unwrap_or_else(|| {
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos() as u64
+        });
+        let t_te = Instant::now();
+        let tok = self.raw_tokenizer.as_ref().ok_or_else(|| anyhow::anyhow!("SenseNova tokenizer not loaded"))?;
+        let formatted = format!("<|im_start|>user\n{}<|im_end|>\n<|im_start|>assistant\n", req.prompt);
+        let enc = tok.encode(formatted, false).map_err(|e| anyhow::anyhow!("sensenova encode: {e}"))?;
+        let pos_ids: Vec<i32> = enc.get_ids().iter().map(|&x| x as i32).collect();
+        let txt_len = pos_ids.len().max(1);
+        let txt_rope_ids = make_qwen21_txt_ids(txt_len);
+        let img_rope_ids = make_qwen21_img_ids(txt_len, th, tw);
+        let (tc, ts) = build_4d_rope_tables(&txt_rope_ids, cfg.axes_dims_rope, cfg.rope_theta);
+        let (ic, is) = build_4d_rope_tables(&img_rope_ids, cfg.axes_dims_rope, cfg.rope_theta);
+        let (d_tc, d_ts, d_ic, d_is) = (upload_f32(&tc)?, upload_f32(&ts)?, upload_f32(&ic)?, upload_f32(&is)?);
+        let use_cfg = guidance > 1.0 + 1e-4;
+        let neg_ids = if use_cfg {
+            let nf = format!("<|im_start|>user\n{}<|im_end|>\n<|im_start|>assistant\n", req.negative_prompt.as_deref().unwrap_or(""));
+            let ne = tok.encode(nf, false).map_err(|e| anyhow::anyhow!("sensenova neg encode: {e}"))?;
+            let ids: Vec<i32> = ne.get_ids().iter().map(|&x| x as i32).collect();
+            let nl = ids.len().max(1);
+            let nt_ids = make_qwen21_txt_ids(nl);
+            let ni_ids = make_qwen21_img_ids(nl, th, tw);
+            let (ntc, nts) = build_4d_rope_tables(&nt_ids, cfg.axes_dims_rope, cfg.rope_theta);
+            let (nic, nis) = build_4d_rope_tables(&ni_ids, cfg.axes_dims_rope, cfg.rope_theta);
+            Some((ids, nl, upload_f32(&ntc)?, upload_f32(&nts)?, upload_f32(&nic)?, upload_f32(&nis)?))
+        } else {
+            None
+        };
+        let text_ms = t_te.elapsed().as_secs_f64() * 1000.0;
+
+        let pix_elems = 3 * height * width;
+        let mut rng = SplitMixRng::new(seed);
+        let mut noise = vec![0.0f32; pix_elems];
+        rng.fill_randn(&mut noise);
+        self.ensure_latents(pix_elems)?;
+        let stream = self.dit.stream();
+        let noise_bytes = unsafe { std::slice::from_raw_parts(noise.as_ptr() as *const u8, pix_elems * 4) };
+        dev_copy_from(self.d_latents.as_mut().unwrap(), noise_bytes, Some(stream))?;
+        let mut d_uncond = if use_cfg { Some(dev_alloc(pix_elems * 4)?) } else { None };
+        let sched = FlowMatchEulerScheduler::new(cfg.shift, steps);
+        self.dit.reset_txt_cache();
+        let t_den = Instant::now();
+        let d_latents = self.d_latents.as_mut().unwrap();
+        let d_pred = self.d_pred.as_mut().unwrap();
+        let DiTModel::SenseNovaMot(ref mut sdit) = self.dit else { unreachable!() };
+        if !use_cfg {
+            sdit.prefill_prompt_tokens(&pos_ids, &d_tc, &d_ts)?;
+        }
+        for i in 0..steps {
+            let (sigma, _, dt) = sched.step_info(i);
+            if use_cfg {
+                sdit.prefill_prompt_tokens(&pos_ids, &d_tc, &d_ts)?;
+            }
+            sdit.forward_pixel_step(d_latents, height, width, txt_len, sigma, &d_ic, &d_is, d_pred)?;
+            if use_cfg {
+                if let (Some((ref nids, nl, ref ntc, ref nts, ref nic, ref nis)), Some(ref mut d_u)) = (&neg_ids, &mut d_uncond) {
+                    sdit.prefill_prompt_tokens(nids, ntc, nts)?;
+                    sdit.forward_pixel_step(d_latents, height, width, *nl, sigma, nic, nis, d_u)?;
+                    unsafe {
+                        ops_ext::rad_flux_euler_step(stream, d_latents.ptr as *mut f32, d_u.ptr as *const f32, dt * (1.0 - guidance), pix_elems as i32);
+                        ops_ext::rad_flux_euler_step(stream, d_latents.ptr as *mut f32, d_pred.ptr as *const f32, dt * guidance, pix_elems as i32);
+                    }
+                }
+            } else {
+                unsafe {
+                    ops_ext::rad_flux_euler_step(stream, d_latents.ptr as *mut f32, d_pred.ptr as *const f32, dt, pix_elems as i32);
+                }
+            }
+        }
+        unsafe { rad_hip::hipStreamSynchronize(stream) };
+        let denoise_ms = t_den.elapsed().as_secs_f64() * 1000.0;
+        let t_vae = Instant::now();
+        let mut chw = vec![0.0f32; pix_elems];
+        dev_copy_to_host(d_latents, unsafe { std::slice::from_raw_parts_mut(chw.as_mut_ptr() as *mut u8, pix_elems * 4) })?;
+        let hw = height * width;
+        let mut rgb = vec![0u8; pix_elems];
+        for p in 0..hw {
+            for c in 0..3 {
+                let v = ((chw[c * hw + p] * 0.5 + 0.5).clamp(0.0, 1.0) * 255.0).round() as u8;
+                rgb[p * 3 + c] = v;
+            }
+        }
+        if let (Some(ref mask_bytes), Some(ref base_bytes)) = (&req.mask_image, req.reference_images.first()) {
+            apply_mask_composite_rgb(&mut rgb, width, height, base_bytes, mask_bytes)?;
+        }
+        let encoded = encode_rgb(&rgb, width, height, req.format)?;
+        let vae_ms = t_vae.elapsed().as_secs_f64() * 1000.0;
+        let total_ms = t_all.elapsed().as_secs_f64() * 1000.0;
+        Ok(ImageGenResult { encoded, width, height, seed, format: req.format, text_ms, denoise_ms, vae_ms, total_ms })
+    }
+
     pub fn generate(&mut self, req: &ImageGenRequest) -> Result<ImageGenResult> {
         match self.dit {
             DiTModel::ZImage(_) => return self.generate_zimage(req),
             DiTModel::Qwen21(_) => return self.generate_qwen21(req),
+            DiTModel::Krea2(_) => return self.generate_krea2(req),
+            DiTModel::MiniMaxH3Image(_) => return self.generate_minimax_h3_img(req),
+            DiTModel::MossImage(_) => return self.generate_moss(req),
+            DiTModel::SenseNovaMot(_) => return self.generate_sensenova_mot(req),
             DiTModel::Flux(_) => {}
         }
         let t_all = Instant::now();

@@ -1,20 +1,39 @@
 pub mod config;
 pub mod dit;
+pub mod ltx25;
+pub mod ltx25_vae;
 pub mod mux;
+pub mod umt5;
 pub mod vae;
+pub mod wan22;
+pub mod wan22_vae;
 
 use anyhow::Result;
+use rad_core::weights::WeightSource;
 use rad_core::{StandardLlm, Tokenizer};
 use std::path::Path;
 use std::time::Instant;
 pub use config::{H3Scheduler, H3TransformerConfig, H3VaeConfig, H3Variant};
 pub use dit::H3DiT;
-pub use mux::{encode_uncompressed_avi, encode_video, VideoFormat};
+pub use ltx25::{Ltx25Config, Ltx25DiT, LTX25_DISTILLED_SIGMAS};
+pub use ltx25_vae::{decode_ltx25_audio_pcm, Ltx25VideoVae};
+pub use mux::{encode_uncompressed_avi, encode_video, encode_video_with_audio, encode_wav_pcm16, VideoFormat};
+pub use umt5::Umt5Encoder;
 pub use vae::H3Vae3D;
+pub use wan22::{Wan22Config, Wan22DiT};
+pub use wan22_vae::Wan22Vae3D;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum VideoArch {
+    MiniMaxH3,
+    Wan22,
+    Ltx25,
+}
 
 #[derive(Debug, Clone)]
 pub struct VideoGenRequest {
     pub prompt: String,
+    pub negative_prompt: Option<String>,
     pub width: usize,
     pub height: usize,
     pub num_frames: usize,
@@ -24,12 +43,14 @@ pub struct VideoGenRequest {
     pub seed: Option<u64>,
     pub turbo: Option<bool>,
     pub format: VideoFormat,
+    pub ref_image: Option<Vec<u8>>,
 }
 
 impl Default for VideoGenRequest {
     fn default() -> Self {
         Self {
             prompt: String::new(),
+            negative_prompt: None,
             width: 768,
             height: 448,
             num_frames: 49,
@@ -39,6 +60,7 @@ impl Default for VideoGenRequest {
             seed: None,
             turbo: Some(true),
             format: VideoFormat::Mp4,
+            ref_image: None,
         }
     }
 }
@@ -58,14 +80,32 @@ pub struct VideoGenResult {
     pub vae_secs: f64,
 }
 
+enum VideoBackend {
+    MiniMaxH3 {
+        dit: H3DiT,
+        vae: H3Vae3D,
+    },
+    Wan22 {
+        dit: Wan22DiT,
+        vae: Wan22Vae3D,
+        umt5: Option<(Umt5Encoder, Tokenizer)>,
+    },
+    Ltx25 {
+        dit: Ltx25DiT,
+        vae: Ltx25VideoVae,
+    },
+}
+
 pub struct H3VideoPipeline {
+    pub arch: VideoArch,
     pub variant: H3Variant,
-    pub dit: H3DiT,
-    pub vae: H3Vae3D,
+    backend: VideoBackend,
     pub scheduler: H3Scheduler,
     text_enc: Option<(StandardLlm, Tokenizer)>,
     prompt_cache: Option<(String, Vec<f32>, usize)>,
 }
+
+unsafe impl Send for H3VideoPipeline {}
 
 fn randn_vec(n: usize, seed: u64) -> Vec<f32> {
     let mut state = seed.wrapping_add(0x9E3779B97F4A7C15);
@@ -90,6 +130,24 @@ fn randn_vec(n: usize, seed: u64) -> Vec<f32> {
     out
 }
 
+pub fn detect_video_arch(dit_path: &Path) -> Result<VideoArch> {
+    let src = WeightSource::open(dit_path)?;
+    if src.has_tensor("patchify_proj.weight")
+        || src.has_tensor("model.diffusion_model.patchify_proj.weight")
+        || src.has_tensor("diffusion_model.patchify_proj.weight")
+        || src.has_tensor("audio_patchify_proj.weight")
+    {
+        return Ok(VideoArch::Ltx25);
+    }
+    if src.has_tensor("patch_embedding.weight")
+        || src.has_tensor("model.diffusion_model.patch_embedding.weight")
+        || src.has_tensor("diffusion_model.patch_embedding.weight")
+    {
+        return Ok(VideoArch::Wan22);
+    }
+    Ok(VideoArch::MiniMaxH3)
+}
+
 impl H3VideoPipeline {
     pub fn load(
         dit_path: &Path,
@@ -100,33 +158,95 @@ impl H3VideoPipeline {
         turbo: Option<bool>,
         steps: Option<usize>,
     ) -> Result<Self> {
-        let variant = H3Variant::detect_from_path(dit_path, turbo, steps);
-        let dit = H3DiT::load(dit_path, prefer_q4)?;
-        let vae = H3Vae3D::load(vae_path, prefer_q4)?;
-        let text_enc = match (text_enc_path, tokenizer_path) {
-            (Some(tp), Some(tokp)) => {
-                let llm = StandardLlm::load_encoder(tp, 512, 36, prefer_q4)?;
-                let tok = Tokenizer::from_file(tokp)
-                    .map_err(|e| anyhow::anyhow!("h3 tokenizer {}: {e}", tokp.display()))?;
-                Some((llm, tok))
-            }
-            _ => None,
-        };
-        let scheduler = H3Scheduler::new(variant, 12.0);
-        Ok(Self { variant, dit, vae, scheduler, text_enc, prompt_cache: None })
+        Self::load_with_lora(dit_path, vae_path, text_enc_path, tokenizer_path, prefer_q4, turbo, steps, None)
     }
 
-    fn encode_prompt(&mut self, prompt: &str) -> Result<(Vec<f32>, usize)> {
+    pub fn load_with_lora(
+        dit_path: &Path,
+        vae_path: &Path,
+        text_enc_path: Option<&Path>,
+        tokenizer_path: Option<&Path>,
+        prefer_q4: bool,
+        turbo: Option<bool>,
+        steps: Option<usize>,
+        lora_spec: Option<&str>,
+    ) -> Result<Self> {
+        let arch = detect_video_arch(dit_path)?;
+        let variant = H3Variant::detect_from_path(dit_path, turbo, steps);
+        let (backend, text_enc) = match arch {
+            VideoArch::Wan22 => {
+                let dit = Wan22DiT::load(dit_path, prefer_q4, lora_spec)?;
+                let vae = Wan22Vae3D::load(vae_path)?;
+                let umt5 = match (text_enc_path, tokenizer_path) {
+                    (Some(tp), Some(tokp)) if tp.exists() && tokp.exists() => {
+                        let enc = Umt5Encoder::load(tp, prefer_q4)?;
+                        let tok = Tokenizer::from_file(tokp)
+                            .map_err(|e| anyhow::anyhow!("wan22 tokenizer {}: {e}", tokp.display()))?;
+                        Some((enc, tok))
+                    }
+                    _ => None,
+                };
+                (VideoBackend::Wan22 { dit, vae, umt5 }, None)
+            }
+            VideoArch::Ltx25 => {
+                let dit = Ltx25DiT::load(dit_path, prefer_q4, lora_spec)?;
+                let vae = Ltx25VideoVae::load(vae_path)?;
+                let text_enc = match (text_enc_path, tokenizer_path) {
+                    (Some(tp), Some(tokp)) if tp.exists() && tokp.exists() => {
+                        let llm = StandardLlm::load_encoder(tp, 512, 48, prefer_q4)?;
+                        let tok = Tokenizer::from_file(tokp)
+                            .map_err(|e| anyhow::anyhow!("ltx25 tokenizer {}: {e}", tokp.display()))?;
+                        Some((llm, tok))
+                    }
+                    _ => None,
+                };
+                (VideoBackend::Ltx25 { dit, vae }, text_enc)
+            }
+            VideoArch::MiniMaxH3 => {
+                let dit = H3DiT::load(dit_path, prefer_q4)?;
+                let vae = H3Vae3D::load(vae_path, prefer_q4)?;
+                let text_enc = match (text_enc_path, tokenizer_path) {
+                    (Some(tp), Some(tokp)) => {
+                        let llm = StandardLlm::load_encoder(tp, 512, 36, prefer_q4)?;
+                        let tok = Tokenizer::from_file(tokp)
+                            .map_err(|e| anyhow::anyhow!("h3 tokenizer {}: {e}", tokp.display()))?;
+                        Some((llm, tok))
+                    }
+                    _ => None,
+                };
+                (VideoBackend::MiniMaxH3 { dit, vae }, text_enc)
+            }
+        };
+        let scheduler = H3Scheduler::new(variant, match arch {
+            VideoArch::Wan22 => 5.0,
+            VideoArch::Ltx25 => 2.05,
+            VideoArch::MiniMaxH3 => 12.0,
+        });
+        Ok(Self { arch, variant, backend, scheduler, text_enc, prompt_cache: None })
+    }
+
+    fn encode_prompt_dim(&mut self, prompt: &str, text_dim: usize) -> Result<(Vec<f32>, usize)> {
         if let Some((ref cached_p, ref cached_e, cached_n)) = self.prompt_cache {
-            if cached_p == prompt {
+            if cached_p == prompt && cached_e.len() == cached_n * text_dim {
                 return Ok((cached_e.clone(), cached_n));
             }
         }
-        let text_dim = self.dit.cfg.text_dim;
+        if let VideoBackend::Wan22 { ref umt5, .. } = self.backend {
+            if let Some((ref enc, ref tok)) = umt5 {
+                let e = tok.encode(prompt, true).map_err(|err| anyhow::anyhow!("umt5 encode: {err}"))?;
+                let mut ids: Vec<i32> = e.get_ids().iter().map(|&x| x as i32).collect();
+                if ids.is_empty() { ids.push(1); }
+                if ids.len() > 512 { ids.truncate(512); }
+                let seq = ids.len();
+                let hs = enc.encode_ids(&ids)?;
+                self.prompt_cache = Some((prompt.to_string(), hs.clone(), seq));
+                return Ok((hs, seq));
+            }
+        }
         if let Some((ref mut llm, ref tok)) = self.text_enc {
             let enc = tok
                 .encode(prompt, false)
-                .map_err(|e| anyhow::anyhow!("h3 encode failed: {e}"))?;
+                .map_err(|e| anyhow::anyhow!("video encode failed: {e}"))?;
             let mut ids: Vec<i32> = enc.get_ids().iter().map(|&x| x as i32).collect();
             if ids.is_empty() {
                 ids.push(llm.cfg.pad_token_id);
@@ -163,66 +283,154 @@ impl H3VideoPipeline {
 
     pub fn generate(&mut self, req: &VideoGenRequest) -> Result<VideoGenResult> {
         let t0 = Instant::now();
-        let sd = self.vae.cfg.spatial_downsample.max(16);
-        let td = self.vae.cfg.temporal_downsample.max(4);
-        let p_h = self.dit.cfg.patch_size[1].max(2);
-        let p_w = self.dit.cfg.patch_size[2].max(2);
-        let align = sd * p_h.max(p_w);
-        let width = ((req.width.max(align) + align / 2) / align) * align;
-        let height = ((req.height.max(align) + align / 2) / align) * align;
-        let f_lat = (req.num_frames.max(td) + td - 1) / td;
-        let h_lat = height / sd;
-        let w_lat = width / sd;
-        let c = self.dit.cfg.in_channels;
-
-        let active_variant = match req.turbo {
-            Some(true) if matches!(self.variant, H3Variant::Base) => match req.steps {
-                Some(s) if s <= 4 => H3Variant::Turbo4Step,
-                Some(s) if s <= 6 => H3Variant::Turbo6Step,
-                _ => H3Variant::Turbo8Step,
-            },
-            _ => self.variant,
-        };
-        let steps = req.steps.unwrap_or_else(|| active_variant.default_steps());
-        let guidance = req.guidance.unwrap_or_else(|| active_variant.default_guidance());
-        let sched = H3Scheduler::new(active_variant, self.scheduler.shift);
-        let sigmas = sched.build_sigmas(steps);
         let seed = req.seed.unwrap_or(42);
-        let latents = randn_vec(c * f_lat * h_lat * w_lat, seed);
-        let (txt_emb, txt_len) = self.encode_prompt(&req.prompt)?;
-        let uncond = if guidance > 1.01 { Some(vec![0.0f32; txt_len * self.dit.cfg.text_dim]) } else { None };
+        match self.arch {
+            VideoArch::Wan22 => {
+                let text_dim = match self.backend {
+                    VideoBackend::Wan22 { ref dit, .. } => dit.cfg.text_dim,
+                    _ => unreachable!(),
+                };
+                let (txt_emb, txt_len) = self.encode_prompt_dim(&req.prompt, text_dim)?;
+                let neg_emb = if let Some(ref np) = req.negative_prompt {
+                    Some(self.encode_prompt_dim(np, text_dim)?.0)
+                } else {
+                    None
+                };
+                let VideoBackend::Wan22 { ref mut dit, ref vae, .. } = self.backend else { unreachable!() };
+                let sd = vae.spatial_downsample;
+                let td = vae.temporal_downsample;
+                let align = sd * dit.cfg.patch_size[1].max(dit.cfg.patch_size[2]);
+                let width = ((req.width.max(align) + align / 2) / align) * align;
+                let height = ((req.height.max(align) + align / 2) / align) * align;
+                let f_lat = ((req.num_frames.max(1) - 1) / td) + 1;
+                let h_lat = height / sd;
+                let w_lat = width / sd;
+                let steps = req.steps.unwrap_or(dit.cfg.default_steps).max(1);
+                let guidance = req.guidance.unwrap_or(dit.cfg.default_guidance);
+                let sched = H3Scheduler::new(self.variant, dit.cfg.shift);
+                let sigmas = sched.build_sigmas(steps);
+                let init_lat = randn_vec(dit.cfg.in_dim * f_lat * h_lat * w_lat, seed);
+                let first_frame_lat = if let Some(ref ref_bytes) = req.ref_image {
+                    let img = image::load_from_memory(ref_bytes)?
+                        .resize_exact(width as u32, height as u32, image::imageops::FilterType::Lanczos3)
+                        .to_rgb8();
+                    Some(vae.encode_first_frame_rgb(img.as_raw(), width, height, h_lat, w_lat))
+                } else {
+                    None
+                };
+                let uncond = if guidance > 1.01 {
+                    Some(neg_emb.unwrap_or_else(|| vec![0.0f32; txt_len * text_dim]))
+                } else {
+                    None
+                };
+                let t_dit0 = Instant::now();
+                let latents = dit.denoise_latents(
+                    &init_lat, first_frame_lat.as_deref(), f_lat, h_lat, w_lat,
+                    &txt_emb, uncond.as_deref(), txt_len, &sigmas, guidance,
+                )?;
+                let dit_secs = t_dit0.elapsed().as_secs_f64();
+                let t_vae0 = Instant::now();
+                let (frames, out_w, out_h) = vae.decode_frames(&latents, f_lat, h_lat, w_lat)?;
+                let vae_secs = t_vae0.elapsed().as_secs_f64();
+                let (bytes, actual_fmt) = encode_video(&frames, out_w, out_h, req.fps, req.format)?;
+                Ok(VideoGenResult {
+                    bytes, format: actual_fmt, width: out_w, height: out_h,
+                    num_frames: frames.len(), fps: req.fps, steps, variant: self.variant,
+                    elapsed_secs: t0.elapsed().as_secs_f64(), dit_secs, vae_secs,
+                })
+            }
+            VideoArch::Ltx25 => {
+                let text_dim = match self.backend {
+                    VideoBackend::Ltx25 { ref dit, .. } => dit.cfg.caption_dim,
+                    _ => unreachable!(),
+                };
+                let (txt_emb, txt_len) = self.encode_prompt_dim(&req.prompt, text_dim)?;
+                let VideoBackend::Ltx25 { ref mut dit, ref vae } = self.backend else { unreachable!() };
+                let sd = vae.spatial_downsample;
+                let td = vae.temporal_downsample;
+                let width = ((req.width.max(sd) + sd / 2) / sd) * sd;
+                let height = ((req.height.max(sd) + sd / 2) / sd) * sd;
+                let f_lat = ((req.num_frames.max(1) - 1) / td) + 1;
+                let h_lat = height / sd;
+                let w_lat = width / sd;
+                let steps = req.steps.unwrap_or(dit.cfg.default_steps).max(1);
+                let sigmas = if dit.cfg.is_distilled && steps == 8 {
+                    LTX25_DISTILLED_SIGMAS.to_vec()
+                } else {
+                    H3Scheduler::new(self.variant, 2.05).build_sigmas(steps)
+                };
+                let v_init = randn_vec(f_lat * h_lat * w_lat * dit.cfg.v_in_ch, seed);
+                let duration_s = (req.num_frames.max(1) as f32) / (req.fps.max(1) as f32);
+                let a_len = if dit.has_audio() { ((duration_s * 25.0).round() as usize).max(1) } else { 0 };
+                let a_init = if a_len > 0 { Some(randn_vec(a_len * dit.cfg.a_in_ch, seed.wrapping_add(1))) } else { None };
+                let t_dit0 = Instant::now();
+                let (v_lat, a_lat) = dit.denoise_av(
+                    &v_init, a_init.as_deref(), f_lat, h_lat, w_lat, a_len, &txt_emb, txt_len, &sigmas,
+                )?;
+                let dit_secs = t_dit0.elapsed().as_secs_f64();
+                let t_vae0 = Instant::now();
+                let (frames, out_w, out_h) = vae.decode_frames(&v_lat, f_lat, h_lat, w_lat)?;
+                let audio_pcm = a_lat.as_ref().map(|al| decode_ltx25_audio_pcm(al, a_len, dit.cfg.a_in_ch, 48000));
+                let vae_secs = t_vae0.elapsed().as_secs_f64();
+                let audio_ref = audio_pcm.as_deref().map(|s| (s, 48000u32, 2usize));
+                let (bytes, actual_fmt) = encode_video_with_audio(&frames, out_w, out_h, req.fps, req.format, audio_ref)?;
+                Ok(VideoGenResult {
+                    bytes, format: actual_fmt, width: out_w, height: out_h,
+                    num_frames: frames.len(), fps: req.fps, steps, variant: self.variant,
+                    elapsed_secs: t0.elapsed().as_secs_f64(), dit_secs, vae_secs,
+                })
+            }
+            VideoArch::MiniMaxH3 => {
+                let text_dim = match self.backend {
+                    VideoBackend::MiniMaxH3 { ref dit, .. } => dit.cfg.text_dim,
+                    _ => unreachable!(),
+                };
+                let (txt_emb, txt_len) = self.encode_prompt_dim(&req.prompt, text_dim)?;
+                let VideoBackend::MiniMaxH3 { ref mut dit, ref mut vae } = self.backend else { unreachable!() };
+                let sd = vae.cfg.spatial_downsample.max(16);
+                let td = vae.cfg.temporal_downsample.max(4);
+                let p_h = dit.cfg.patch_size[1].max(2);
+                let p_w = dit.cfg.patch_size[2].max(2);
+                let align = sd * p_h.max(p_w);
+                let width = ((req.width.max(align) + align / 2) / align) * align;
+                let height = ((req.height.max(align) + align / 2) / align) * align;
+                let f_lat = (req.num_frames.max(td) + td - 1) / td;
+                let h_lat = height / sd;
+                let w_lat = width / sd;
+                let c = dit.cfg.in_channels;
 
-        let t_dit0 = Instant::now();
-        let latents = self.dit.denoise_latents(
-            &latents,
-            f_lat,
-            h_lat,
-            w_lat,
-            &txt_emb,
-            uncond.as_deref(),
-            txt_len,
-            &sigmas,
-            guidance,
-        )?;
-        let dit_secs = t_dit0.elapsed().as_secs_f64();
+                let active_variant = match req.turbo {
+                    Some(true) if matches!(self.variant, H3Variant::Base) => match req.steps {
+                        Some(s) if s <= 4 => H3Variant::Turbo4Step,
+                        Some(s) if s <= 6 => H3Variant::Turbo6Step,
+                        _ => H3Variant::Turbo8Step,
+                    },
+                    _ => self.variant,
+                };
+                let steps = req.steps.unwrap_or_else(|| active_variant.default_steps());
+                let guidance = req.guidance.unwrap_or_else(|| active_variant.default_guidance());
+                let sched = H3Scheduler::new(active_variant, self.scheduler.shift);
+                let sigmas = sched.build_sigmas(steps);
+                let latents = randn_vec(c * f_lat * h_lat * w_lat, seed);
+                let uncond = if guidance > 1.01 { Some(vec![0.0f32; txt_len * text_dim]) } else { None };
 
-        let t_vae0 = Instant::now();
-        let (frames, out_w, out_h) = self.vae.decode_frames(&latents, f_lat, h_lat, w_lat)?;
-        let vae_secs = t_vae0.elapsed().as_secs_f64();
-        let (bytes, actual_fmt) = encode_video(&frames, out_w, out_h, req.fps, req.format)?;
-        Ok(VideoGenResult {
-            bytes,
-            format: actual_fmt,
-            width: out_w,
-            height: out_h,
-            num_frames: frames.len(),
-            fps: req.fps,
-            steps,
-            variant: active_variant,
-            elapsed_secs: t0.elapsed().as_secs_f64(),
-            dit_secs,
-            vae_secs,
-        })
+                let t_dit0 = Instant::now();
+                let latents = dit.denoise_latents(
+                    &latents, f_lat, h_lat, w_lat, &txt_emb, uncond.as_deref(), txt_len, &sigmas, guidance,
+                )?;
+                let dit_secs = t_dit0.elapsed().as_secs_f64();
+
+                let t_vae0 = Instant::now();
+                let (frames, out_w, out_h) = vae.decode_frames(&latents, f_lat, h_lat, w_lat)?;
+                let vae_secs = t_vae0.elapsed().as_secs_f64();
+                let (bytes, actual_fmt) = encode_video(&frames, out_w, out_h, req.fps, req.format)?;
+                Ok(VideoGenResult {
+                    bytes, format: actual_fmt, width: out_w, height: out_h,
+                    num_frames: frames.len(), fps: req.fps, steps, variant: active_variant,
+                    elapsed_secs: t0.elapsed().as_secs_f64(), dit_secs, vae_secs,
+                })
+            }
+        }
     }
 }
 
@@ -251,5 +459,17 @@ mod tests {
         let p = dit::patchify_3d(&lat, 24, 2, 4, 4, 1, 2, 2);
         let u = dit::unpatchify_3d(&p, 24, 2, 4, 4, 1, 2, 2);
         assert_eq!(lat, u);
+    }
+
+    #[test]
+    fn ltx25_and_wav_pcm16_sanity() {
+        assert_eq!(LTX25_DISTILLED_SIGMAS.len(), 9);
+        assert!((LTX25_DISTILLED_SIGMAS[0] - 1.0).abs() < 1e-6);
+        assert!(LTX25_DISTILLED_SIGMAS[8].abs() < 1e-6);
+        let pcm = decode_ltx25_audio_pcm(&vec![0.1f32; 5 * 128], 5, 128, 48000);
+        assert_eq!(pcm.len(), 5 * (48000 / 25) * 2);
+        let wav = encode_wav_pcm16(&pcm[..64], 48000, 2);
+        assert_eq!(&wav[0..4], b"RIFF");
+        assert_eq!(&wav[8..12], b"WAVE");
     }
 }

@@ -256,6 +256,26 @@ impl Qwen21Vae {
             }
         }
         let post_quant_conv = Q21Conv::load(&src, "post_quant_conv")?;
+        if post_quant_conv.cin != z_dim {
+            z_dim = post_quant_conv.cin;
+        }
+        if latents_mean.len() != z_dim {
+            const WAN16_MEAN: [f32; 16] = [
+                -0.7571, -0.7089, -0.9113, 0.1075, -0.1745, 0.9653, -0.1517, 1.5508,
+                0.4134, -0.0715, 0.5517, -0.3632, -0.1922, -0.9497, 0.2503, -0.2921,
+            ];
+            const WAN16_STD: [f32; 16] = [
+                2.8184, 1.4541, 2.3275, 2.6558, 1.2196, 1.7708, 2.6052, 2.0743,
+                3.2687, 2.1526, 2.8652, 1.5579, 1.6382, 1.1253, 2.8251, 1.9160,
+            ];
+            if z_dim == 16 {
+                latents_mean = WAN16_MEAN.to_vec();
+                latents_std = WAN16_STD.to_vec();
+            } else {
+                latents_mean.resize(z_dim, 0.0);
+                latents_std.resize(z_dim, 1.0);
+            }
+        }
         let dec_conv_in = Q21Conv::load(&src, "decoder.conv_in")?;
         let dec_mid_res0 = Q21ResBlock::load(&src, "decoder.mid_block.resnets.0")?;
         let dec_mid_attn = Q21MidAttn::load(&src, "decoder.mid_block.attentions.0")?;

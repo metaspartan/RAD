@@ -2,6 +2,26 @@
 
 ![Inkling-2-Mini + DFlash 2: RAD vs. Other Engines Across Hardware](../assets/rad_hardware_overview.svg)
 
+## AMD Radeon AI PRO R9700 (Single Card, 32 GB, ROCm `gfx1201`)
+
+### Qwen4-35B-A3B Context-Length Scaling (`0.6K` to `124K` Tokens, Zero Prefix Cache)
+
+![Qwen4-35B-A3B Single-Card AMD R9700 Context-Length Scaling](../assets/rad_qwen4_r9700_scaling.png)
+
+Measured on a single AMD Radeon AI PRO R9700 (`32 GB`), `RAD v0.57.0`, `max_tokens=192`, `temperature=0.0`, live SSE streaming with zero prefix cache, `--ctx 131072`, `--prefill-chunk-size 2048`. Uses Split-D zero-spill WMMA GQA + lossless V-skip (`rocm_gqa_decode_dpos_splitk_dh256_k` & `rad_rocm_gqa_tree_splitk_dh256_wmma_k`) pre-allocated before HIP Graph capture.
+
+| Prompt Length | Prefill (`DFlash 2 FP16`) | TTFT | No-Spec (`FP16 KV`) | MTP-3 (`FP16 KV`) | DFlash 2 (`FP16 KV`) | DFlash 2 (`TQ3 KV`) |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| `0.6K` (`551`) | `3,880 tok/s` | `0.14 s` | `154.2 tok/s` | `185.1 tok/s` | **`207.9 tok/s`** | `201.7 tok/s` |
+| `1.2K` (`1,140`) | `5,099 tok/s` | `0.22 s` | `153.6 tok/s` | `199.2 tok/s` | `192.3 tok/s` | **`217.8 tok/s`** |
+| `2.2K` (`2,130`) | `4,971 tok/s` | `0.43 s` | `152.0 tok/s` | `195.2 tok/s` | **`230.5 tok/s`** | **`242.0 tok/s`** |
+| `4.4K` (`4,308`) | **`5,437 tok/s`** | `0.79 s` | `147.4 tok/s` | **`205.0 tok/s`** | `200.8 tok/s` | `181.8 tok/s` |
+| `8.8K` (`8,664`) | `5,362 tok/s` | `1.62 s` | `137.8 tok/s` | `183.9 tok/s` | **`185.2 tok/s`** | `174.9 tok/s` |
+| `18K` (`17,851`) | `4,811 tok/s` | `3.71 s` | `122.6 tok/s` | `166.2 tok/s` | **`174.8 tok/s`** | `161.3 tok/s` |
+| `35K` (`34,851`) | `3,981 tok/s` | `8.75 s` | `102.0 tok/s` | **`166.1 tok/s`** | `148.2 tok/s` | `129.2 tok/s` |
+| `71K` (`70,851`) | `2,926 tok/s` | `24.22 s` | `71.5 tok/s` | `131.2 tok/s` | **`136.6 tok/s`** | `105.2 tok/s` |
+| **`124K` (`124,090`)** | `2,086 tok/s` | `59.49 s` | **`54.6 tok/s`** (`5.5x` vs prev) | **`111.0 tok/s`** (`2.29x` vs prev) | **`130.4 tok/s`** (`2.27x` vs prev) | `84.4 tok/s` |
+
 ## Apple M5 Max (40-Core, Metal 4 / 4.1 NAX)
 
 ### Inkling-2-Mini (`UD-Q4_K_M` + DFlash 2, 4-Engine Comparison)

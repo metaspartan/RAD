@@ -971,6 +971,8 @@ extern "C" __global__ void rocm_gemm_w8a8_wmma128_vae_chw_k(
     }
 }
 
+static bool g_rocm_q4_i8_full = false;
+
 static bool rocm_get_w_as_i8(hipStream_t s, const uint8_t* w, int n, int k, bool is_q8, RocmW8Entry& out) {
     auto it = g_rocm_q4_i8_cache.find(w);
     if (it != g_rocm_q4_i8_cache.end()) { out = it->second; return true; }
@@ -978,9 +980,19 @@ static bool rocm_get_w_as_i8(hipStream_t s, const uint8_t* w, int n, int k, bool
     size_t w_bytes = (size_t)n * (size_t)k;
     size_t s_elems = (size_t)n * (size_t)n_grp;
     size_t s_bytes = s_elems * sizeof(float);
-    size_t free_b = 0, tot_b = 0;
-    bool can_cache = (g_rocm_q4_i8_bytes + w_bytes + s_bytes <= kMaxRocmQ4I8Cache) &&
-                     (hipMemGetInfo(&free_b, &tot_b) == hipSuccess && free_b >= w_bytes + s_bytes + (2048ULL << 20));
+    bool can_cache = false;
+    if (!g_rocm_q4_i8_full && g_rocm_q4_i8_bytes + w_bytes + s_bytes <= kMaxRocmQ4I8Cache) {
+        size_t free_b = 0, tot_b = 0;
+        if (hipMemGetInfo(&free_b, &tot_b) == hipSuccess) {
+            size_t cap = (g_rocm_flux_mode == 0 && tot_b <= (40ULL << 30)) ? (4ULL << 30) : kMaxRocmQ4I8Cache;
+            size_t reserve = (g_rocm_flux_mode == 0 && tot_b <= (40ULL << 30)) ? (4096ULL << 20) : (1536ULL << 20);
+            if (g_rocm_q4_i8_bytes + w_bytes + s_bytes <= cap && free_b >= w_bytes + s_bytes + reserve) {
+                can_cache = true;
+            } else if (g_rocm_flux_mode == 0) {
+                g_rocm_q4_i8_full = true;
+            }
+        }
+    }
     if (can_cache) {
         int8_t* wi8 = nullptr;
         float* sw = nullptr;
@@ -1258,8 +1270,17 @@ int rad_rocm_gemm_q4_w8a8(hipStream_t s, const uint8_t* W, const void* Xq, float
     RocmW8Entry we;
     if (cap) {
         auto it = g_rocm_q4_i8_cache.find(W);
-        if (it == g_rocm_q4_i8_cache.end()) return 0;
-        we = it->second;
+        if (it != g_rocm_q4_i8_cache.end()) {
+            we = it->second;
+        } else {
+            int n_grp = ((k & 255) == 0) ? (k >> 8) : 1;
+            size_t w_bytes = (size_t)n * (size_t)k;
+            size_t s_elems = (size_t)n * (size_t)n_grp;
+            if (w_bytes > g_rocm_tmp_wi8_cap || s_elems > g_rocm_tmp_sw_cap || !g_rocm_tmp_wi8 || !g_rocm_tmp_sw) return 0;
+            if (n_grp > 1) rocm_dequant_q4_soa_to_i8_g256_k<<<n, 128, 0, s>>>(W, g_rocm_tmp_wi8, g_rocm_tmp_sw, n, k);
+            else rocm_dequant_q4_soa_to_i8_k<<<n, 128, 0, s>>>(W, g_rocm_tmp_wi8, g_rocm_tmp_sw, n, k);
+            we = RocmW8Entry{g_rocm_tmp_wi8, g_rocm_tmp_sw, n_grp};
+        }
         if ((size_t)B * (size_t)k > g_rocm_tmp_xi8_cap || (size_t)B * (size_t)we.n_grp > g_rocm_tmp_sx_cap) return 0;
         return rad_rocm_gemm_w8a8_exec(s, we, Xq, Y, n, k, B);
     }
@@ -1274,8 +1295,17 @@ int rad_rocm_gemm_q8_w8a8(hipStream_t s, const uint8_t* W, const void* Xq, float
     RocmW8Entry we;
     if (cap) {
         auto it = g_rocm_q4_i8_cache.find(W);
-        if (it == g_rocm_q4_i8_cache.end()) return 0;
-        we = it->second;
+        if (it != g_rocm_q4_i8_cache.end()) {
+            we = it->second;
+        } else {
+            int n_grp = ((k & 255) == 0) ? (k >> 8) : 1;
+            size_t w_bytes = (size_t)n * (size_t)k;
+            size_t s_elems = (size_t)n * (size_t)n_grp;
+            if (w_bytes > g_rocm_tmp_wi8_cap || s_elems > g_rocm_tmp_sw_cap || !g_rocm_tmp_wi8 || !g_rocm_tmp_sw) return 0;
+            if (n_grp > 1) rocm_dequant_q8_0_to_i8_g256_k<<<n, 128, 0, s>>>(W, g_rocm_tmp_wi8, g_rocm_tmp_sw, n, k);
+            else rocm_dequant_q8_0_to_i8_k<<<n, 128, 0, s>>>(W, g_rocm_tmp_wi8, g_rocm_tmp_sw, n, k);
+            we = RocmW8Entry{g_rocm_tmp_wi8, g_rocm_tmp_sw, n_grp};
+        }
         if ((size_t)B * (size_t)k > g_rocm_tmp_xi8_cap || (size_t)B * (size_t)we.n_grp > g_rocm_tmp_sx_cap) return 0;
         return rad_rocm_gemm_w8a8_exec(s, we, Xq, Y, n, k, B);
     }
@@ -1297,6 +1327,7 @@ int rad_cache_clear() {
     }
     g_rocm_q4_i8_cache.clear();
     g_rocm_q4_i8_bytes = 0;
+    g_rocm_q4_i8_full = false;
     g_rocm_xi8_tag = nullptr;
     g_rocm_flux_mode = 0;
     g_rocm_f16_tag = nullptr;

@@ -1,4 +1,5 @@
 pub mod dequant;
+pub mod dit_lora;
 pub mod gguf_lora;
 pub mod gpu_linear;
 pub mod iq_grids;
@@ -10,11 +11,12 @@ use rad_gguf::GgufFile;
 use rad_hip::{DevBuf, HipFail};
 use std::path::{Path, PathBuf};
 use crate::safetensors::ShardedSafetensors;
+pub use dit_lora::LoraStack;
 pub use gguf_lora::GgufLora;
 pub use gpu_linear::{GpuLinear, LinearFormat};
 
 pub enum WeightSource {
-    Gguf(GgufFile, PathBuf, Option<GgufLora>),
+    Gguf(GgufFile, PathBuf, Option<LoraStack>),
     Safetensors {
         st: ShardedSafetensors,
         config: serde_json::Value,
@@ -22,6 +24,7 @@ pub enum WeightSource {
         mirai: Option<mirai::MiraiTrellisIndex>,
         mlx_bits: usize,
         mlx_group_size: usize,
+        lora: Option<LoraStack>,
     },
 }
 
@@ -30,8 +33,16 @@ impl WeightSource {
         Self::open_filtered_with_lora(path, None, None)
     }
 
-    pub fn open_with_lora(path: &Path, gguf_lora: Option<&Path>) -> Result<Self> {
-        Self::open_filtered_with_lora(path, None, gguf_lora)
+    pub fn open_with_lora(path: &Path, lora: Option<&Path>) -> Result<Self> {
+        Self::open_filtered_with_lora(path, None, lora)
+    }
+
+    pub fn open_with_lora_spec(path: &Path, lora_spec: Option<&str>) -> Result<Self> {
+        let lora_opt = match lora_spec {
+            Some(s) if !s.trim().is_empty() => Some(LoraStack::open_spec(s)?),
+            _ => None,
+        };
+        Self::open_filtered_with_stack(path, None, lora_opt)
     }
 
     pub fn open_filtered(path: &Path, key_substr: Option<&str>) -> Result<Self> {
@@ -40,9 +51,13 @@ impl WeightSource {
 
     pub fn open_filtered_with_lora(path: &Path, key_substr: Option<&str>, gguf_lora: Option<&Path>) -> Result<Self> {
         let lora_opt = match gguf_lora {
-            Some(lp) if lp.is_file() => Some(GgufLora::open(lp)?),
+            Some(lp) if !lp.as_os_str().is_empty() => Some(LoraStack::open_path(lp)?),
             _ => None,
         };
+        Self::open_filtered_with_stack(path, key_substr, lora_opt)
+    }
+
+    fn open_filtered_with_stack(path: &Path, key_substr: Option<&str>, lora_opt: Option<LoraStack>) -> Result<Self> {
         if path.is_file() {
             let ext = path.extension().and_then(|s| s.to_str()).unwrap_or("");
             if ext.eq_ignore_ascii_case("gguf") {
@@ -103,7 +118,7 @@ impl WeightSource {
             .and_then(|q| q.get("group_size"))
             .and_then(|v| v.as_u64())
             .unwrap_or(64) as usize;
-        Ok(Self::Safetensors { st, config, jang_config, mirai, mlx_bits, mlx_group_size })
+        Ok(Self::Safetensors { st, config, jang_config, mirai, mlx_bits, mlx_group_size, lora: lora_opt })
     }
 
     pub fn is_gguf(&self) -> bool {
@@ -222,13 +237,15 @@ impl WeightSource {
                 let n_elems: usize = t.dims[..t.n_dims as usize].iter().map(|&x| x as usize).product();
                 let mut out = dequant::dequant_gguf_to_f32(t.ggml_type, bytes, n_elems);
                 if let Some(lr) = lora {
-                    if t.n_dims == 2 && lr.has_pair(name) {
+                    if t.n_dims == 2 && lr.has_match(name) {
                         lr.apply_2d(name, &mut out, t.dims[1] as usize, t.dims[0] as usize)?;
+                    } else if t.n_dims == 1 {
+                        lr.apply_1d(name, &mut out)?;
                     }
                 }
                 Ok(out)
             }
-            Self::Safetensors { st, mirai, .. } => {
+            Self::Safetensors { st, mirai, lora, .. } => {
                 if !st.has_tensor(name) {
                     if let Some(m) = mirai {
                         if m.has_matrix(name) {
@@ -240,7 +257,7 @@ impl WeightSource {
                 let prefix = name.strip_suffix(".weight").unwrap_or(name);
                 let scales_key = format!("{prefix}.scales");
                 let biases_key = format!("{prefix}.biases");
-                if t.dtype == "U32" && t.shape.len() == 2 && st.has_tensor(&scales_key) && st.has_tensor(&biases_key) {
+                let mut out = if t.dtype == "U32" && t.shape.len() == 2 && st.has_tensor(&scales_key) && st.has_tensor(&biases_key) {
                     let (st_sc, sc_b) = st.tensor_bytes(&scales_key)?;
                     let (st_bi, bi_b) = st.tensor_bytes(&biases_key)?;
                     let scales = dequant::decode_st_to_f32(&st_sc.dtype, sc_b);
@@ -250,17 +267,49 @@ impl WeightSource {
                     let cols = (t.shape[1] * 32) / bits.max(1);
                     let s_cols = st_sc.shape.last().copied().unwrap_or(0);
                     let gs = if s_cols > 0 { cols / s_cols } else { def_gs };
-                    return Ok(dequant::dequant_mlx_affine_to_f32(bytes, &scales, &biases, rows, cols, bits, gs));
-                }
-                let nv_s1 = format!("{prefix}.weight_scale");
-                let nv_s2 = format!("{prefix}.weight_scale_2");
-                if t.dtype == "U8" && t.shape.len() == 2 && st.has_tensor(&nv_s1) && st.has_tensor(&nv_s2) {
-                    let (_, s1_b) = st.tensor_bytes(&nv_s1)?;
-                    let (s2_t, s2_b) = st.tensor_bytes(&nv_s2)?;
+                    dequant::dequant_mlx_affine_to_f32(bytes, &scales, &biases, rows, cols, bits, gs)
+                } else if t.dtype == "U8" && t.shape.len() == 2 && st.has_tensor(&format!("{prefix}.weight_scale")) && st.has_tensor(&format!("{prefix}.weight_scale_2")) {
+                    let (_, s1_b) = st.tensor_bytes(&format!("{prefix}.weight_scale"))?;
+                    let (s2_t, s2_b) = st.tensor_bytes(&format!("{prefix}.weight_scale_2"))?;
                     let s2 = dequant::decode_st_to_f32(&s2_t.dtype, s2_b).first().copied().unwrap_or(1.0);
-                    return Ok(dequant::dequant_nvfp4_st_to_f32(bytes, s1_b, s2, t.shape[0], t.shape[1] * 2));
+                    dequant::dequant_nvfp4_st_to_f32(bytes, s1_b, s2, t.shape[0], t.shape[1] * 2)
+                } else if (t.dtype == "I8" || t.dtype == "F8_E4M3") && t.shape.len() == 2 && st.has_tensor(&format!("{prefix}.weight_scale")) {
+                    let (sc_t, sc_b) = st.tensor_bytes(&format!("{prefix}.weight_scale"))?;
+                    let sc = dequant::decode_st_to_f32(&sc_t.dtype, sc_b);
+                    let n_out = t.shape[0];
+                    let n_in = t.shape[1];
+                    let mut raw = dequant::decode_st_to_f32(&t.dtype, bytes);
+                    if sc.len() == 1 {
+                        let s0 = sc[0];
+                        for v in &mut raw { *v *= s0; }
+                    } else if sc.len() == n_out {
+                        for r in 0..n_out {
+                            let sr = sc[r];
+                            let row = &mut raw[r * n_in..(r + 1) * n_in];
+                            for v in row { *v *= sr; }
+                        }
+                    } else if sc.len() == n_in {
+                        for r in 0..n_out {
+                            let row = &mut raw[r * n_in..(r + 1) * n_in];
+                            for c in 0..n_in { row[c] *= sc[c]; }
+                        }
+                    }
+                    raw
+                } else {
+                    dequant::decode_st_to_f32(&t.dtype, bytes)
+                };
+                if let Some(lr) = lora {
+                    if t.shape.len() >= 2 && lr.has_match(name) {
+                        let n_out = t.shape[0];
+                        let n_in: usize = t.shape[1..].iter().product();
+                        if n_out * n_in == out.len() {
+                            lr.apply_2d(name, &mut out, n_out, n_in)?;
+                        }
+                    } else if t.shape.len() == 1 {
+                        lr.apply_1d(name, &mut out)?;
+                    }
                 }
-                Ok(dequant::decode_st_to_f32(&t.dtype, bytes))
+                Ok(out)
             }
         }
     }
@@ -369,7 +418,7 @@ impl WeightSource {
                 let bytes = g
                     .tensor_bytes(weight_name)
                     .ok_or_else(|| anyhow!("missing gguf bytes {weight_name}"))?;
-                let has_lora = lora.as_ref().map(|l| l.has_pair(weight_name)).unwrap_or(false);
+                let has_lora = lora.as_ref().map(|l| l.has_match(weight_name)).unwrap_or(false);
                 if has_lora || !can_q32 || target_fmt == LinearFormat::F32 {
                     let mut full = dequant::dequant_gguf_to_f32(t.ggml_type, bytes, full_in * full_out);
                     if let Some(lr) = lora {
@@ -472,7 +521,7 @@ impl WeightSource {
                 let n_out = t.dims[1] as usize;
                 let can_q = (n_in % 32) == 0;
                 if let Some(lr) = lora {
-                    if lr.has_pair(weight_name) {
+                    if lr.has_match(weight_name) {
                         let mut f = dequant::dequant_gguf_to_f32(t.ggml_type, bytes, n_in * n_out);
                         lr.apply_2d(weight_name, &mut f, n_out, n_in)?;
                         if !can_q || target_fmt == LinearFormat::F32 {
@@ -507,7 +556,7 @@ impl WeightSource {
                 };
                 Ok(GpuLinear { w: buf, bias, fmt, n_out, n_in })
             }
-            Self::Safetensors { st, mirai, .. } => {
+            Self::Safetensors { st, mirai, lora, .. } => {
                 if !st.has_tensor(weight_name) {
                     if let Some(m) = mirai {
                         if m.has_matrix(weight_name) {
@@ -515,8 +564,29 @@ impl WeightSource {
                         }
                     }
                 }
+                let has_lora = lora.as_ref().map(|l| l.has_match(weight_name)).unwrap_or(false);
                 let (t, bytes) = st.tensor_bytes(weight_name)?;
                 let prefix = weight_name.strip_suffix(".weight").unwrap_or(weight_name);
+                if has_lora || ((t.dtype == "I8" || t.dtype == "F8_E4M3") && t.shape.len() == 2 && st.has_tensor(&format!("{prefix}.weight_scale")) && !st.has_tensor(&format!("{prefix}.weight_scale_2"))) {
+                    let sh = self.tensor_shape(weight_name)?;
+                    let n_out = sh[0];
+                    let n_in: usize = sh[1..].iter().product();
+                    let vals = self.load_f32(weight_name)?;
+                    let can_q = (n_in % 32) == 0;
+                    if target_fmt == LinearFormat::F32 || !can_q {
+                        return Ok(GpuLinear { w: upload_f32(&vals)?, bias, fmt: LinearFormat::F32, n_out, n_in });
+                    }
+                    if target_fmt == LinearFormat::Bf16 {
+                        let bf: Vec<u16> = vals.iter().map(|&v| dequant::f32_to_bf16(v)).collect();
+                        let raw = unsafe { std::slice::from_raw_parts(bf.as_ptr() as *const u8, bf.len() * 2) };
+                        return Ok(GpuLinear { w: upload_bytes(raw)?, bias, fmt: LinearFormat::Bf16, n_out, n_in });
+                    }
+                    let q8 = dequant::quantize_f32_rows_to_q(&vals, false);
+                    if target_fmt == LinearFormat::Q4_0 {
+                        return Ok(GpuLinear { w: convert_q8_host_to_gpu_q4(&q8, n_out, n_in)?, bias, fmt: LinearFormat::Q4_0, n_out, n_in });
+                    }
+                    return Ok(GpuLinear { w: upload_bytes(&q8)?, bias, fmt: LinearFormat::Q8_0, n_out, n_in });
+                }
                 let scales_key = format!("{prefix}.scales");
                 let biases_key = format!("{prefix}.biases");
                 let fp8_scale_key = if st.has_tensor(&format!("{prefix}.weight_scale_inv")) {
@@ -682,7 +752,7 @@ impl WeightSource {
         let can_q = (n_in % 32) == 0;
         match self {
             Self::Gguf(g, _, lora) => {
-                let any_lora = lora.as_ref().map(|l| weight_names.iter().any(|&wn| l.has_pair(wn))).unwrap_or(false);
+                let any_lora = lora.as_ref().map(|l| weight_names.iter().any(|&wn| l.has_match(wn))).unwrap_or(false);
                 if any_lora || !can_q || target_fmt == LinearFormat::F32 {
                     let mut all = Vec::with_capacity(n_pad * n_in);
                     for &wn in weight_names {
@@ -770,7 +840,7 @@ impl WeightSource {
         let can_q = (n_in % 32) == 0;
         match self {
             Self::Gguf(g, _, lora) => {
-                let any_lora = lora.as_ref().map(|l| weight_names.iter().any(|&wn| l.has_pair(wn))).unwrap_or(false);
+                let any_lora = lora.as_ref().map(|l| weight_names.iter().any(|&wn| l.has_match(wn))).unwrap_or(false);
                 if any_lora || !can_q || target_fmt == LinearFormat::F32 {
                     let mut all = Vec::with_capacity(n_out * n_in);
                     for &wn in weight_names {
@@ -870,14 +940,15 @@ impl WeightSource {
                 let n_exp = t.dims[2] as usize;
                 let (blk_e, blk_b) = rad_gguf::ggml_type_block(t.ggml_type);
                 let exp_bytes = (n_in * n_out / blk_e as usize) * blk_b as usize;
-                let lora_meta = match lora {
+                let gg_lora = lora.as_ref().and_then(|l| l.first_gguf());
+                let lora_meta = match gg_lora {
                     Some(lr) => lr.expert_slice_meta(weight_name, n_exp, n_out, n_in)?,
                     None => None,
                 };
                 let mut out = Vec::with_capacity(n_exp);
                 for e in 0..n_exp {
                     let slice = &bytes[e * exp_bytes..(e + 1) * exp_bytes];
-                    let (fmt, w) = if let (Some(lr), Some(ref lm)) = (lora.as_ref(), &lora_meta) {
+                    let (fmt, w) = if let (Some(lr), Some(ref lm)) = (gg_lora, &lora_meta) {
                         let mut f = dequant::dequant_gguf_to_f32(t.ggml_type, slice, n_in * n_out);
                         lr.apply_expert_3d(lm, e, &mut f, n_out, n_in);
                         let q8 = dequant::quantize_f32_rows_to_q(&f, false);
@@ -924,7 +995,8 @@ impl WeightSource {
                 if (n_in & 31) != 0 {
                     anyhow::bail!("stacked expert weight {weight_name} n_in={n_in} not divisible by 32");
                 }
-                let lora_meta = match lora {
+                let gg_lora = lora.as_ref().and_then(|l| l.first_gguf());
+                let lora_meta = match gg_lora {
                     Some(lr) => lr.expert_slice_meta(weight_name, n_exp, n_out, n_in)?,
                     None => None,
                 };
@@ -944,7 +1016,7 @@ impl WeightSource {
                     let active_host = &mut host_q8[..cnt * exp_q8_bytes];
                     let n_thr = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(4).min(8).min(cnt);
                     let per = (cnt + n_thr - 1) / n_thr;
-                    let lr_ref = lora.as_ref();
+                    let lr_ref = gg_lora;
                     let lm_ref = lora_meta.as_ref();
                     std::thread::scope(|sc| {
                         let mut rem = active_host;

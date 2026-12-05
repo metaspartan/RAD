@@ -637,7 +637,7 @@ impl StandardLlm {
         let mut free_b: usize = 0;
         let mut total_b: usize = 0;
         if unsafe { rad_hip::hipMemGetInfo(&mut free_b, &mut total_b) } == rad_hip::HIP_SUCCESS {
-            if total_b >= 48 * 1024 * 1024 * 1024 {
+            if total_b >= 28 * 1024 * 1024 * 1024 {
                 default_batch = 2048;
             } else if total_b >= 20 * 1024 * 1024 * 1024 {
                 default_batch = 1024;

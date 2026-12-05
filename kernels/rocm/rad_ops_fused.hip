@@ -1036,12 +1036,225 @@ extern "C" __global__ void rocm_gqa_decode_dpos_k(
     }
 }
 
+extern "C" __global__ void rad_llm_ple_conv_add_tile_k(
+    const float* __restrict__ gv, const float* __restrict__ gv_normed, const float* __restrict__ conv_w,
+    const float* __restrict__ conv_state, float* __restrict__ streams, int hc_dim, int kern, int dil, int b_cnt)
+{
+    int c = blockIdx.x * blockDim.x + threadIdx.x;
+    int t0 = blockIdx.y * 16;
+    if (c >= hc_dim || t0 >= b_cnt) return;
+    int hist = (kern - 1) * dil;
+    float w[8];
+    const float* cw = conv_w + (size_t)c * (size_t)kern;
+    for (int k = 0; k < kern; ++k) w[k] = cw[k];
+    int tend = (t0 + 16 < b_cnt) ? (t0 + 16) : b_cnt;
+    for (int t = t0; t < tend; ++t) {
+        float acc = 0.0f;
+        for (int k = 0; k < kern; ++k) {
+            int st = t - (kern - 1 - k) * dil;
+            float v = (st >= 0) ? gv_normed[(size_t)st * hc_dim + c] : conv_state[(size_t)(hist + st) * hc_dim + c];
+            acc = fmaf(v, w[k], acc);
+        }
+        size_t idx = (size_t)t * hc_dim + c;
+        streams[idx] += gv[idx] + acc / (1.0f + __expf(-acc));
+    }
+}
+
+extern "C" __global__ void rad_llm_ple_conv_state_k(
+    const float* __restrict__ gv_normed, float* __restrict__ conv_state, int hc_dim, int hist, int b_cnt)
+{
+    int c = blockIdx.x * blockDim.x + threadIdx.x;
+    if (c >= hc_dim) return;
+    float ns[16];
+    for (int h = 0; h < hist; ++h) {
+        int pos = b_cnt + h - hist;
+        ns[h] = (pos >= 0) ? gv_normed[(size_t)pos * hc_dim + c] : conv_state[(size_t)(hist + pos) * hc_dim + c];
+    }
+    for (int h = 0; h < hist; ++h) conv_state[(size_t)h * hc_dim + c] = ns[h];
+}
+
+extern "C" void rad_rocm_ple_conv_add_fast(hipStream_t s, const float* gv, const float* gv_normed, const float* conv_w, float* conv_state, float* streams, int hc_dim, int kern, int dil, int b) {
+    int hist = (kern - 1) * dil;
+    rad_llm_ple_conv_add_tile_k<<<dim3((hc_dim + 255) / 256, (b + 15) / 16), dim3(256), 0, s>>>(gv, gv_normed, conv_w, conv_state, streams, hc_dim, kern, dil, b);
+    if (hist > 0) rad_llm_ple_conv_state_k<<<dim3((hc_dim + 255) / 256), dim3(256), 0, s>>>(gv_normed, conv_state, hc_dim, hist, b);
+}
+
 extern "C" int rad_llm_prepack_q2_0(hipStream_t s, const uint8_t* w, int n, int k) {
     (void)s; (void)w; (void)n; (void)k;
     return 0;
 }
 
+static float* g_dpos_sk_m = nullptr;
+static float* g_dpos_sk_l = nullptr;
+static float* g_dpos_sk_o = nullptr;
+static size_t g_dpos_sk_cap_ml = 0;
+static size_t g_dpos_sk_cap_o = 0;
+
+static bool rocm_ensure_dpos_splitk(hipStream_t s, size_t need_ml, size_t need_o) {
+    if (g_dpos_sk_cap_ml >= need_ml && g_dpos_sk_cap_o >= need_o && g_dpos_sk_m && g_dpos_sk_l && g_dpos_sk_o) return true;
+    hipStreamCaptureStatus cap_st = hipStreamCaptureStatusNone;
+    if (hipStreamIsCapturing(s, &cap_st) == hipSuccess && cap_st != hipStreamCaptureStatusNone) return false;
+    if (need_ml > g_dpos_sk_cap_ml) {
+        if (g_dpos_sk_m) (void)hipFree(g_dpos_sk_m);
+        if (g_dpos_sk_l) (void)hipFree(g_dpos_sk_l);
+        size_t alloc_ml = need_ml < 4096u ? 4096u : need_ml;
+        if (hipMalloc(&g_dpos_sk_m, alloc_ml * sizeof(float)) != hipSuccess) { g_dpos_sk_m = nullptr; g_dpos_sk_cap_ml = 0; return false; }
+        if (hipMalloc(&g_dpos_sk_l, alloc_ml * sizeof(float)) != hipSuccess) { g_dpos_sk_l = nullptr; g_dpos_sk_cap_ml = 0; return false; }
+        g_dpos_sk_cap_ml = alloc_ml;
+    }
+    if (need_o > g_dpos_sk_cap_o) {
+        if (g_dpos_sk_o) (void)hipFree(g_dpos_sk_o);
+        size_t alloc_o = need_o < (4096u * 256u) ? (4096u * 256u) : need_o;
+        if (hipMalloc(&g_dpos_sk_o, alloc_o * sizeof(float)) != hipSuccess) { g_dpos_sk_o = nullptr; g_dpos_sk_cap_o = 0; return false; }
+        g_dpos_sk_cap_o = alloc_o;
+    }
+    return true;
+}
+
+extern "C" void rad_rocm_prealloc_dpos_splitk(hipStream_t s) {
+    (void)rocm_ensure_dpos_splitk(s, 4096u, 4096u * 256u);
+}
+
+__global__ void rocm_gqa_decode_dpos_splitk_dh256_k(
+    const float* __restrict__ Q, const __half* __restrict__ K_cache, const __half* __restrict__ V_cache,
+    const int* __restrict__ d_pos, int seq_len_arg,
+    float* __restrict__ sk_m, float* __restrict__ sk_l, float* __restrict__ sk_o,
+    int n_head, int n_head_kv, int max_ctx, int swa_window, float softcap, int n_splits)
+{
+    int kv_h = blockIdx.x;
+    int sp = blockIdx.y;
+    int wid = threadIdx.x >> 5;
+    int lane = threadIdx.x & 31;
+    int gqa = n_head / n_head_kv;
+    if (kv_h >= n_head_kv || sp >= n_splits || wid >= gqa) return;
+    int h = kv_h * gqa + wid;
+    int seq_len = d_pos ? (d_pos[0] + 1) : seq_len_arg;
+    if (seq_len < 1) seq_len = 1;
+    if (seq_len > max_ctx) seq_len = max_ctx;
+    int k_start = (swa_window > 0 && seq_len > swa_window) ? (seq_len - swa_window) : 0;
+    int span = seq_len - k_start;
+    int chunk = (span + n_splits - 1) / n_splits;
+    int p0 = k_start + sp * chunk;
+    int p1 = p0 + chunk;
+    if (p1 > seq_len) p1 = seq_len;
+    size_t sidx = (size_t)h * (size_t)n_splits + (size_t)sp;
+    if (p0 >= p1) {
+        if (lane == 0) { sk_m[sidx] = -1e30f; sk_l[sidx] = 0.0f; }
+        return;
+    }
+    const float scale = 0.0625f;
+    const float4* q4 = reinterpret_cast<const float4*>(Q + (size_t)h * 256u + lane * 8);
+    float4 qa = q4[0], qb = q4[1];
+    float qr0 = qa.x * scale, qr1 = qa.y * scale, qr2 = qa.z * scale, qr3 = qa.w * scale;
+    float qr4 = qb.x * scale, qr5 = qb.y * scale, qr6 = qb.z * scale, qr7 = qb.w * scale;
+    float m_w = -1e30f, l_w = 0.0f;
+    float a0 = 0.f, a1 = 0.f, a2 = 0.f, a3 = 0.f, a4 = 0.f, a5 = 0.f, a6 = 0.f, a7 = 0.f;
+    for (int pos = p0; pos < p1; ++pos) {
+        size_t off = ((size_t)pos * n_head_kv + kv_h) * 256u + (size_t)lane * 8u;
+        uint4 kv = *reinterpret_cast<const uint4*>(K_cache + off);
+        const __half2* kh2 = reinterpret_cast<const __half2*>(&kv);
+        float2 k0 = __half22float2(kh2[0]), k1 = __half22float2(kh2[1]);
+        float2 k2 = __half22float2(kh2[2]), k3 = __half22float2(kh2[3]);
+        float dot = fmaf(qr0, k0.x, fmaf(qr1, k0.y, fmaf(qr2, k1.x, fmaf(qr3, k1.y,
+                    fmaf(qr4, k2.x, fmaf(qr5, k2.y, fmaf(qr6, k3.x, qr7 * k3.y)))))));
+#pragma unroll
+        for (int sft = 16; sft > 0; sft >>= 1) dot += __shfl_xor(dot, sft, 32);
+        if (softcap > 0.0f) dot = softcap * tanhf(dot / softcap);
+        float d2 = dot * 1.4426950408889634f;
+        if (d2 < m_w - 26.0f) continue;
+        uint4 vv = *reinterpret_cast<const uint4*>(V_cache + off);
+        const __half2* vh2 = reinterpret_cast<const __half2*>(&vv);
+        float2 v0 = __half22float2(vh2[0]), v1 = __half22float2(vh2[1]);
+        float2 v2 = __half22float2(vh2[2]), v3 = __half22float2(vh2[3]);
+        if (d2 > m_w) {
+            float eo = exp2f(m_w - d2);
+            l_w = fmaf(l_w, eo, 1.0f);
+            m_w = d2;
+            a0 = fmaf(a0, eo, v0.x); a1 = fmaf(a1, eo, v0.y);
+            a2 = fmaf(a2, eo, v1.x); a3 = fmaf(a3, eo, v1.y);
+            a4 = fmaf(a4, eo, v2.x); a5 = fmaf(a5, eo, v2.y);
+            a6 = fmaf(a6, eo, v3.x); a7 = fmaf(a7, eo, v3.y);
+        } else {
+            float ec = exp2f(d2 - m_w);
+            l_w += ec;
+            a0 = fmaf(ec, v0.x, a0); a1 = fmaf(ec, v0.y, a1);
+            a2 = fmaf(ec, v1.x, a2); a3 = fmaf(ec, v1.y, a3);
+            a4 = fmaf(ec, v2.x, a4); a5 = fmaf(ec, v2.y, a5);
+            a6 = fmaf(ec, v3.x, a6); a7 = fmaf(ec, v3.y, a7);
+        }
+    }
+    if (lane == 0) { sk_m[sidx] = m_w; sk_l[sidx] = l_w; }
+    float4* op = reinterpret_cast<float4*>(sk_o + sidx * 256u + lane * 8);
+    op[0] = make_float4(a0, a1, a2, a3);
+    op[1] = make_float4(a4, a5, a6, a7);
+}
+
+__global__ void rocm_gqa_decode_dpos_splitk_reduce_k(
+    const float* __restrict__ sk_m, const float* __restrict__ sk_l, const float* __restrict__ sk_o,
+    float* __restrict__ O, int n_head, int n_splits)
+{
+    int h = blockIdx.x;
+    int tid = threadIdx.x;
+    if (h >= n_head || tid >= 256) return;
+    __shared__ float sm_w[128];
+    __shared__ float sm_inv;
+    size_t base = (size_t)h * (size_t)n_splits;
+    if (tid == 0) {
+        float mg = -1e30f;
+        for (int sp = 0; sp < n_splits; ++sp) {
+            float ms = sk_m[base + sp];
+            if (ms > mg) mg = ms;
+        }
+        float lsum = 0.0f;
+        for (int sp = 0; sp < n_splits; ++sp) {
+            float ls = sk_l[base + sp];
+            float w = (ls > 0.0f) ? exp2f(sk_m[base + sp] - mg) : 0.0f;
+            sm_w[sp] = w;
+            lsum += ls * w;
+        }
+        sm_inv = (lsum > 0.0f) ? (1.0f / lsum) : 0.0f;
+    }
+    __syncthreads();
+    float acc = 0.0f;
+    for (int sp = 0; sp < n_splits; ++sp) {
+        float w = sm_w[sp];
+        if (w > 0.0f) acc = fmaf(w, sk_o[(base + sp) * 256u + tid], acc);
+    }
+    O[(size_t)h * 256u + tid] = acc * sm_inv;
+}
+
+extern "C" int rad_rocm_gqa_decode_splitk_dh256(hipStream_t s, const float* q, const uint16_t* kc, const uint16_t* vc, float* out, int seq_len, int n_head, int n_head_kv, int max_ctx, int swa_window, float softcap) {
+    int gqa = (n_head_kv > 0) ? (n_head / n_head_kv) : 99;
+    int eff = (swa_window > 0 && seq_len > swa_window) ? swa_window : seq_len;
+    if (gqa < 1 || gqa > 8 || eff < 512) return 1;
+    int n_splits = (eff >= 16384) ? 64 : ((eff >= 4096) ? 32 : 16);
+    size_t need_ml = (size_t)n_head * (size_t)n_splits;
+    if (!rocm_ensure_dpos_splitk(s, need_ml, need_ml * 256u)) return 1;
+    rocm_gqa_decode_dpos_splitk_dh256_k<<<dim3(n_head_kv, n_splits), dim3(gqa * 32), 0, s>>>(
+        q, reinterpret_cast<const __half*>(kc), reinterpret_cast<const __half*>(vc),
+        nullptr, seq_len, g_dpos_sk_m, g_dpos_sk_l, g_dpos_sk_o,
+        n_head, n_head_kv, max_ctx, swa_window, softcap, n_splits);
+    rocm_gqa_decode_dpos_splitk_reduce_k<<<dim3(n_head), dim3(256), 0, s>>>(
+        g_dpos_sk_m, g_dpos_sk_l, g_dpos_sk_o, out, n_head, n_splits);
+    return 0;
+}
+
 extern "C" int rad_llm_gqa_decode_dpos(hipStream_t s, const float* q, const uint16_t* kc, const uint16_t* vc, float* out, const int* d_pos, int n_head, int n_head_kv, int dh, int max_ctx, int swa_window, float softcap) {
+    int gqa = (n_head_kv > 0) ? (n_head / n_head_kv) : 99;
+    int eff_max = (swa_window > 0 && max_ctx > swa_window) ? swa_window : max_ctx;
+    if (dh == 256 && gqa >= 1 && gqa <= 8 && eff_max >= 512) {
+        int n_splits = (eff_max >= 16384) ? 64 : ((eff_max >= 4096) ? 32 : 16);
+        size_t need_ml = (size_t)n_head * (size_t)n_splits;
+        if (rocm_ensure_dpos_splitk(s, need_ml, need_ml * 256u)) {
+            rocm_gqa_decode_dpos_splitk_dh256_k<<<dim3(n_head_kv, n_splits), dim3(gqa * 32), 0, s>>>(
+                q, reinterpret_cast<const __half*>(kc), reinterpret_cast<const __half*>(vc),
+                d_pos, 0, g_dpos_sk_m, g_dpos_sk_l, g_dpos_sk_o,
+                n_head, n_head_kv, max_ctx, swa_window, softcap, n_splits);
+            rocm_gqa_decode_dpos_splitk_reduce_k<<<dim3(n_head), dim3(256), 0, s>>>(
+                g_dpos_sk_m, g_dpos_sk_l, g_dpos_sk_o, out, n_head, n_splits);
+            return 0;
+        }
+    }
     rocm_gqa_decode_dpos_k<<<dim3(n_head), dim3(256), 0, s>>>(
         q, reinterpret_cast<const __half*>(kc), reinterpret_cast<const __half*>(vc),
         d_pos, out, n_head, n_head_kv, dh, max_ctx, swa_window, softcap);

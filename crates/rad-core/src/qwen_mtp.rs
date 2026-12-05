@@ -988,6 +988,21 @@ impl QwenMtpDrafter {
                             self.kv_tq_bits,
                         );
                     }
+                } else if !cfg!(target_os = "macos") {
+                    ops_ext::rad_llm_gqa_decode_dpos(
+                        s,
+                        self.q_buf.ptr as *const f32,
+                        self.k_cache.ptr as *const u16,
+                        self.v_cache.ptr as *const u16,
+                        self.attn_out.ptr as *mut f32,
+                        dk_last,
+                        self.n_head as i32,
+                        self.n_head_kv as i32,
+                        self.dh as i32,
+                        self.max_ctx as i32,
+                        0,
+                        0.0,
+                    );
                 } else {
                     ops_ext::rad_llm_gqa_decode(
                         s,
@@ -1170,20 +1185,37 @@ impl QwenMtpDrafter {
                         );
                     }
                 } else if b == 1 {
-                    ops_ext::rad_llm_gqa_decode(
-                        s,
-                        self.q_buf.ptr as *const f32,
-                        self.k_cache.ptr as *const u16,
-                        self.v_cache.ptr as *const u16,
-                        self.attn_out.ptr as *mut f32,
-                        (pos0 + 1) as i32,
-                        self.n_head as i32,
-                        self.n_head_kv as i32,
-                        self.dh as i32,
-                        self.max_ctx as i32,
-                        0,
-                        0.0,
-                    );
+                    if !cfg!(target_os = "macos") && !d_kv_pos_ptr.is_null() {
+                        ops_ext::rad_llm_gqa_decode_dpos(
+                            s,
+                            self.q_buf.ptr as *const f32,
+                            self.k_cache.ptr as *const u16,
+                            self.v_cache.ptr as *const u16,
+                            self.attn_out.ptr as *mut f32,
+                            d_kv_pos_ptr,
+                            self.n_head as i32,
+                            self.n_head_kv as i32,
+                            self.dh as i32,
+                            self.max_ctx as i32,
+                            0,
+                            0.0,
+                        );
+                    } else {
+                        ops_ext::rad_llm_gqa_decode(
+                            s,
+                            self.q_buf.ptr as *const f32,
+                            self.k_cache.ptr as *const u16,
+                            self.v_cache.ptr as *const u16,
+                            self.attn_out.ptr as *mut f32,
+                            (pos0 + 1) as i32,
+                            self.n_head as i32,
+                            self.n_head_kv as i32,
+                            self.dh as i32,
+                            self.max_ctx as i32,
+                            0,
+                            0.0,
+                        );
+                    }
                 } else {
                     ops_ext::rad_llm_gqa_prefill(
                         s,
@@ -1584,7 +1616,8 @@ impl QwenMtpDrafter {
         let s = self.stream;
         let hid_dim = self.hid_dim;
         let no_graph = std::env::var("RAD_NO_GRAPH").map(|v| v == "1").unwrap_or(false);
-        let can_graph = !cfg!(target_os = "macos") && !no_graph && self.kv_tq_bits > 0;
+        let can_graph = !cfg!(target_os = "macos") && !no_graph;
+        let can_sync_graph = can_graph && (self.kv_tq_bits > 0 || accepted_next_toks.len() == 1);
         let mut fresh_hc = false;
         if !accepted_next_toks.is_empty() {
             self.policy.observe_outcome(accepted_next_toks.len());
@@ -1592,7 +1625,7 @@ impl QwenMtpDrafter {
             let b = accepted_next_toks.len();
             let h_src = self.hc.as_ref().map(|h| h.streams.ptr).unwrap_or(self.h_buf.ptr);
             let mut ran_sync_graph = false;
-            if can_graph && b <= 4 && pos_start + b <= self.max_ctx {
+            if can_sync_graph && b <= 4 && pos_start + b <= self.max_ctx {
                 let pos_ids: Vec<i32> = (0..b).map(|i| (pos_start + i) as i32).collect();
                 let tb = unsafe { std::slice::from_raw_parts(accepted_next_toks.as_ptr() as *const u8, b * 4) };
                 let pb = unsafe { std::slice::from_raw_parts(pos_ids.as_ptr() as *const u8, b * 4) };

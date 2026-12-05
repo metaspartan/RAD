@@ -1602,7 +1602,12 @@ int rad_llm_ple_gate_val(hipStream_t s, const float* key_normed, const float* q_
     return 0;
 }
 
+extern "C" void rad_rocm_ple_conv_add_fast(hipStream_t s, const float* gv, const float* gv_normed, const float* conv_w, float* conv_state, float* streams, int hc_dim, int kern, int dil, int b);
 int rad_llm_ple_conv_add(hipStream_t s, const float* gv, const float* gv_normed, const float* conv_w, float* conv_state, float* streams, int hc_dim, int kern, int dil, int b) {
+    if (b >= 32) {
+        rad_rocm_ple_conv_add_fast(s, gv, gv_normed, conv_w, conv_state, streams, hc_dim, kern, dil, b);
+        return 0;
+    }
     rad_llm_ple_conv_add_k<<<dim3((hc_dim + 255) / 256), dim3(256), 0, s>>>(
         gv, gv_normed, conv_w, conv_state, streams, hc_dim, kern, dil, b);
     return 0;

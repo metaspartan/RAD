@@ -291,26 +291,32 @@ __global__ void rad_llm_gqa_tree_splitk_reduce_k(
     int h = blockIdx.x;
     int t = blockIdx.y;
     int tid = threadIdx.x;
+    __shared__ float w_sp[128];
+    __shared__ float sm_inv_l;
     size_t base = ((size_t)t * n_head + h) * (size_t)n_splits;
-    float m_max = -1e30f;
-    for (int sp = 0; sp < n_splits; ++sp) {
-        float ms = sk_m[base + sp];
-        if (ms > m_max) m_max = ms;
+    if (tid == 0) {
+        float m_max = -1e30f;
+        for (int sp = 0; sp < n_splits; ++sp) {
+            float ms = sk_m[base + sp];
+            if (ms > m_max) m_max = ms;
+        }
+        float l_sum = 0.0f;
+        for (int sp = 0; sp < n_splits; ++sp) {
+            float ls = sk_l[base + sp];
+            float w = (ls > 0.0f) ? exp2f(sk_m[base + sp] - m_max) : 0.0f;
+            w_sp[sp] = w;
+            l_sum += ls * w;
+        }
+        sm_inv_l = (l_sum > 0.0f) ? (1.0f / l_sum) : 0.0f;
     }
-    float l_sum = 0.0f;
-    float w_sp[16];
-    for (int sp = 0; sp < n_splits; ++sp) {
-        float ls = sk_l[base + sp];
-        float w = (ls > 0.0f) ? exp2f(sk_m[base + sp] - m_max) : 0.0f;
-        w_sp[sp] = w;
-        l_sum += ls * w;
-    }
-    float inv_l = (l_sum > 0.0f) ? (1.0f / l_sum) : 0.0f;
+    __syncthreads();
+    float inv_l = sm_inv_l;
     float* oh = out + ((size_t)t * n_head + h) * (size_t)dh;
     for (int d = tid; d < dh; d += blockDim.x) {
         float acc = 0.0f;
         for (int sp = 0; sp < n_splits; ++sp) {
-            acc = fmaf(w_sp[sp], sk_o[(base + sp) * (size_t)dh + d], acc);
+            float w = w_sp[sp];
+            if (w > 0.0f) acc = fmaf(w, sk_o[(base + sp) * (size_t)dh + d], acc);
         }
         oh[d] = acc * inv_l;
     }
@@ -1479,11 +1485,34 @@ extern "C" __global__ void rad_llm_gqa_prefill_dh256_wmma_k(
     }
 }
 
+extern "C" void rad_rocm_prealloc_dpos_splitk(hipStream_t s);
+extern "C" int rad_rocm_gqa_tree_splitk_dh256_wmma(
+    hipStream_t s, const float* q, const __half* kc, const __half* vc,
+    const uint64_t* d_tree_anc, float* sk_m, float* sk_l, float* sk_o,
+    const int* d_pos0, int pos0_imm, int b_cnt, int n_head, int n_head_kv,
+    int swa_window, float softcap, int n_splits
+);
+extern "C" int rad_rocm_gqa_prefill_dh256_wmma256(
+    hipStream_t s, const float* q, const __half* kc, const __half* vc,
+    const int* d_mask, float* out, int pos0, int b_cnt, int n_head, int n_head_kv,
+    int swa_window, float softcap, int use_mask
+);
+
 extern "C" int rad_llm_gqa_prefill_dh256(
     hipStream_t s, const float* q, const uint16_t* kc, const uint16_t* vc,
     const int* d_attn_mask, float* out, int pos0, int b, int n_head, int n_head_kv,
     int swa_window, float softcap, int use_mask
 ) {
+    rad_rocm_prealloc_dpos_splitk(s);
+    if (g_ubt_sk_cap_ml < 65536u || !g_ubt_sk_m) {
+        ensure_ubt_splitk(65536u, 65536u * 256u);
+    }
+    if (b >= 16 && n_head_kv > 0 && (n_head % n_head_kv) == 0) {
+        return rad_rocm_gqa_prefill_dh256_wmma256(
+            s, q, reinterpret_cast<const __half*>(kc), reinterpret_cast<const __half*>(vc),
+            d_attn_mask, out, pos0, b, n_head, n_head_kv, swa_window, softcap, use_mask
+        );
+    }
     if (b >= 16) {
         rad_llm_gqa_prefill_dh256_wmma_k<<<dim3(n_head, (b + 63) / 64), dim3(128), 0, s>>>(
             q, reinterpret_cast<const __half*>(kc), reinterpret_cast<const __half*>(vc),
@@ -1511,8 +1540,23 @@ int rad_llm_gqa_tree(
     int ny = (gqa * b + 7) / 8;
     int span = pos0 + b;
     if (swa_window > 0 && span > swa_window) span = swa_window;
+    if (dh == 256 && b >= 2 && span >= 256 && (n_head % n_head_kv) == 0) {
+        int n_qblk = (gqa * b + 127) / 128;
+        int n_splits = (span >= 8192 && n_head_kv * n_qblk <= 16) ? 64 : ((span >= 2048 && n_head_kv * n_qblk <= 16) ? 32 : ((span >= 512 && n_head_kv * n_qblk <= 16) ? 16 : 8));
+        size_t need_ml = (size_t)b * (size_t)n_head * (size_t)n_splits;
+        ensure_ubt_splitk(need_ml, need_ml * 256u);
+        rad_rocm_gqa_tree_splitk_dh256_wmma(
+            s, q, (const __half*)kc, (const __half*)vc, d_tree_anc,
+            g_ubt_sk_m, g_ubt_sk_l, g_ubt_sk_o, nullptr, pos0, b, n_head, n_head_kv,
+            swa_window, softcap, n_splits
+        );
+        rad_llm_gqa_tree_splitk_reduce_k<<<dim3(n_head, b), dim3(256), 0, s>>>(
+            g_ubt_sk_m, g_ubt_sk_l, g_ubt_sk_o, out, n_head, 256, n_splits
+        );
+        return 0;
+    }
     if (span >= 256 && n_head_kv * ny < 96 && dh <= 256) {
-        int n_splits = (span >= 1024 && n_head_kv * ny <= 32) ? 16 : 8;
+        int n_splits = (span >= 16384 && n_head_kv * ny <= 32) ? 64 : ((span >= 4096 && n_head_kv * ny <= 32) ? 32 : ((span >= 1024 && n_head_kv * ny <= 32) ? 16 : 8));
         size_t need_ml = (size_t)b * (size_t)n_head * (size_t)n_splits;
         ensure_ubt_splitk(need_ml, need_ml * (size_t)dh);
         if (dh <= 64) {
@@ -1564,8 +1608,30 @@ int rad_llm_gqa_tree_dpos(
     int gqa = n_head / n_head_kv;
     int ny = (gqa * b + 7) / 8;
     int max_span = (swa_window > 0 && max_ctx > swa_window) ? swa_window : max_ctx;
+    if (dh == 256 && b >= 2 && max_span >= 256 && (n_head % n_head_kv) == 0) {
+        int n_qblk = (gqa * b + 127) / 128;
+        int n_splits = (max_span >= 8192 && n_head_kv * n_qblk <= 16) ? 64 : ((max_span >= 2048 && n_head_kv * n_qblk <= 16) ? 32 : ((n_head_kv * n_qblk <= 16) ? 16 : 8));
+        size_t need_ml = (size_t)b * (size_t)n_head * (size_t)n_splits;
+        size_t need_o = need_ml * 256u;
+        hipStreamCaptureStatus cap_st = hipStreamCaptureStatusNone;
+        bool capturing = (hipStreamIsCapturing(s, &cap_st) == hipSuccess && cap_st != hipStreamCaptureStatusNone);
+        if (!capturing) {
+            ensure_ubt_splitk(need_ml, need_o);
+        }
+        if (g_ubt_sk_cap_ml >= need_ml && g_ubt_sk_cap_o >= need_o && g_ubt_sk_m && g_ubt_sk_l && g_ubt_sk_o) {
+            rad_rocm_gqa_tree_splitk_dh256_wmma(
+                s, q, (const __half*)kc, (const __half*)vc, d_tree_anc,
+                g_ubt_sk_m, g_ubt_sk_l, g_ubt_sk_o, d_pos0, 0, b, n_head, n_head_kv,
+                swa_window, softcap, n_splits
+            );
+            rad_llm_gqa_tree_splitk_reduce_k<<<dim3(n_head, b), dim3(256), 0, s>>>(
+                g_ubt_sk_m, g_ubt_sk_l, g_ubt_sk_o, out, n_head, 256, n_splits
+            );
+            return 0;
+        }
+    }
     if (max_span >= 256 && n_head_kv * ny < 96 && dh <= 256) {
-        int n_splits = (n_head_kv * ny <= 32) ? 16 : 8;
+        int n_splits = (max_span >= 16384 && n_head_kv * ny <= 32) ? 64 : ((max_span >= 4096 && n_head_kv * ny <= 32) ? 32 : ((n_head_kv * ny <= 32) ? 16 : 8));
         size_t need_ml = (size_t)b * (size_t)n_head * (size_t)n_splits;
         size_t need_o = need_ml * (size_t)dh;
         hipStreamCaptureStatus cap_st = hipStreamCaptureStatusNone;
@@ -1782,6 +1848,7 @@ __global__ void rad_llm_gqa_decode_f16_multi_k(
         }
         dot = ubt_warp_sum(dot);
         if (softcap > 0.0f) dot = softcap * tanhf(dot / softcap) * LOG2E;
+        if (dot < m_w - 26.0f) continue;
         float eo = 1.0f;
         float ec = 1.0f;
         if (dot > m_w) {
@@ -1848,6 +1915,12 @@ int rad_llm_kv_store_f16_multi(
     return 0;
 }
 
+int rad_llm_gqa_decode_dpos(
+    hipStream_t s, const float* q, const uint16_t* kc, const uint16_t* vc,
+    float* out, const int* d_pos, int n_head, int n_head_kv, int dh,
+    int max_ctx, int swa_window, float softcap
+);
+
 int rad_llm_gqa_decode_f16_multi(
     hipStream_t s, const float* q,
     const uint16_t* const* k_ptrs, const uint16_t* const* v_ptrs,
@@ -1855,6 +1928,9 @@ int rad_llm_gqa_decode_f16_multi(
     int n_head, int n_head_kv, int dh, int max_ctx, int swa_window, float softcap
 ) {
     if (b <= 0 || b > 16 || (dh != 64 && dh != 128 && dh != 256)) return -1;
+    if (b == 1 && dh == 256) {
+        return rad_llm_gqa_decode_dpos(s, q, k_ptrs[0], v_ptrs[0], out, d_kv_pos, n_head, n_head_kv, dh, max_ctx, swa_window, softcap);
+    }
     F16MultiConstPtrs16 kp{}, vp{};
     for (int i = 0; i < b; ++i) {
         kp.p[i] = reinterpret_cast<const __half*>(k_ptrs[i]);

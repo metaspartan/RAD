@@ -1,0 +1,453 @@
+use anyhow::Result;
+use rad_core::arch::ops_ext;
+use rad_core::ops;
+use rad_core::weights::{dev_alloc, dev_copy_from, dev_copy_to_host, upload_f32, WeightSource};
+use rad_hip::{DevBuf, HipStream};
+use std::path::Path;
+
+const WAN22_MEAN: [f32; 48] = [
+    -0.2289, -0.0052, -0.1323, -0.2339, -0.2799, 0.0174, 0.1838, 0.1557,
+    -0.1382, 0.0542, 0.2813, 0.0891, 0.1570, -0.0098, 0.0375, -0.1825,
+    -0.2246, -0.1207, -0.0698, 0.5109, 0.2665, -0.2108, -0.2158, 0.2502,
+    -0.2055, -0.0322, 0.1109, 0.1567, -0.0729, 0.0899, -0.2799, -0.1230,
+    -0.0313, -0.1649, 0.0117, 0.0723, -0.2839, -0.2083, -0.0520, 0.3748,
+    0.0152, 0.1957, 0.1433, -0.2944, 0.3573, -0.0548, -0.1681, -0.0667,
+];
+
+const WAN22_STD: [f32; 48] = [
+    0.4765, 1.0364, 0.4514, 1.1677, 0.5313, 0.4990, 0.4818, 0.5013,
+    0.8158, 1.0344, 0.5894, 1.0901, 0.6885, 0.6165, 0.8454, 0.4978,
+    0.5759, 0.3523, 0.7135, 0.6804, 0.5833, 1.4146, 0.8986, 0.5659,
+    0.7069, 0.5338, 0.4889, 0.4917, 0.4069, 0.4999, 0.6866, 0.4093,
+    0.5709, 0.6065, 0.6415, 0.4944, 0.5726, 1.2042, 0.5458, 1.6887,
+    0.3971, 1.0600, 0.3943, 0.5537, 0.5444, 0.4089, 0.7468, 0.7744,
+];
+
+struct CausalConv3d {
+    taps: Vec<DevBuf>,
+    bias: DevBuf,
+    zero_bias: DevBuf,
+    cin: usize,
+    cout: usize,
+    kt: usize,
+    kh: usize,
+    kw: usize,
+}
+
+impl CausalConv3d {
+    fn load(src: &WeightSource, prefix: &str) -> Result<Self> {
+        let wn = format!("{prefix}.weight");
+        let bn = format!("{prefix}.bias");
+        let sh = src.tensor_shape(&wn)?;
+        let cout = sh[0];
+        let cin = sh[1];
+        let (kt, kh, kw) = if sh.len() == 5 {
+            (sh[2], sh[3], sh[4])
+        } else {
+            (1, sh.get(2).copied().unwrap_or(1), sh.get(3).copied().unwrap_or(1))
+        };
+        let raw = src.load_f32(&wn)?;
+        let mut taps = Vec::with_capacity(kt);
+        for ti in 0..kt {
+            let mut slice_w = vec![0.0f32; cout * cin * kh * kw];
+            for co in 0..cout {
+                for ci in 0..cin {
+                    let s_off = (((co * cin + ci) * kt + ti) * kh) * kw;
+                    let d_off = ((co * cin + ci) * kh) * kw;
+                    slice_w[d_off..d_off + kh * kw].copy_from_slice(&raw[s_off..s_off + kh * kw]);
+                }
+            }
+            taps.push(upload_f32(&slice_w)?);
+        }
+        let bias = if src.has_tensor(&bn) {
+            src.load_f32_dev(&bn)?
+        } else {
+            upload_f32(&vec![0.0f32; cout])?
+        };
+        let zero_bias = upload_f32(&vec![0.0f32; cout])?;
+        Ok(Self { taps, bias, zero_bias, cin, cout, kt, kh, kw })
+    }
+
+    fn forward_frames(&self, s: HipStream, frames_in: &[DevBuf], h: usize, w: usize) -> Result<Vec<DevBuf>> {
+        let pad_h = self.kh / 2;
+        let pad_w = self.kw / 2;
+        let n_t = frames_in.len();
+        let out_elems = self.cout * h * w;
+        let tmp = dev_alloc(out_elems * 4)?;
+        let mut outs = Vec::with_capacity(n_t);
+        for t in 0..n_t {
+            let out_f = dev_alloc(out_elems * 4)?;
+            let mut first = true;
+            for dt in 0..self.kt {
+                let src_t = t as isize - (self.kt as isize - 1 - dt as isize);
+                if src_t < 0 {
+                    continue;
+                }
+                let x_ptr = frames_in[src_t as usize].ptr as *const f32;
+                let dst_ptr = if first { out_f.ptr as *mut f32 } else { tmp.ptr as *mut f32 };
+                let b_ptr = if first { self.bias.ptr as *const f32 } else { self.zero_bias.ptr as *const f32 };
+                unsafe {
+                    ops_ext::rad_vae_conv2d(
+                        s, x_ptr, self.taps[dt].ptr as *const f32, b_ptr, dst_ptr,
+                        self.cin as i32, self.cout as i32, h as i32, w as i32, h as i32, w as i32,
+                        self.kh as i32, self.kw as i32, 1, pad_h.max(pad_w) as i32,
+                    );
+                    if !first {
+                        ops::rad_vec_add(s, out_f.ptr as *const f32, tmp.ptr as *const f32, out_f.ptr as *mut f32, out_elems as i32);
+                    }
+                }
+                first = false;
+            }
+            if first {
+                let b_h = vec![0.0f32; out_elems];
+                let mut out_f_m = out_f;
+                dev_copy_from(&mut out_f_m, unsafe { std::slice::from_raw_parts(b_h.as_ptr() as *const u8, b_h.len() * 4) }, Some(s))?;
+                outs.push(out_f_m);
+            } else {
+                outs.push(out_f);
+            }
+        }
+        Ok(outs)
+    }
+}
+
+struct Wan22ResBlock {
+    norm1: DevBuf,
+    conv1: CausalConv3d,
+    norm2: DevBuf,
+    conv2: CausalConv3d,
+    skip: Option<CausalConv3d>,
+}
+
+impl Wan22ResBlock {
+    fn load(src: &WeightSource, prefix: &str) -> Result<Self> {
+        let n1 = if src.has_tensor(&format!("{prefix}.norm1.gamma")) {
+            format!("{prefix}.norm1.gamma")
+        } else {
+            format!("{prefix}.residual.0.gamma")
+        };
+        let n2 = if src.has_tensor(&format!("{prefix}.norm2.gamma")) {
+            format!("{prefix}.norm2.gamma")
+        } else {
+            format!("{prefix}.residual.3.gamma")
+        };
+        let c1 = if src.has_tensor(&format!("{prefix}.conv1.weight")) {
+            format!("{prefix}.conv1")
+        } else {
+            format!("{prefix}.residual.2")
+        };
+        let c2 = if src.has_tensor(&format!("{prefix}.conv2.weight")) {
+            format!("{prefix}.conv2")
+        } else {
+            format!("{prefix}.residual.6")
+        };
+        let skip = if src.has_tensor(&format!("{prefix}.conv_shortcut.weight")) {
+            Some(CausalConv3d::load(src, &format!("{prefix}.conv_shortcut"))?)
+        } else if src.has_tensor(&format!("{prefix}.shortcut.weight")) {
+            Some(CausalConv3d::load(src, &format!("{prefix}.shortcut"))?)
+        } else {
+            None
+        };
+        Ok(Self {
+            norm1: src.load_f32_dev(&n1)?,
+            conv1: CausalConv3d::load(src, &c1)?,
+            norm2: src.load_f32_dev(&n2)?,
+            conv2: CausalConv3d::load(src, &c2)?,
+            skip,
+        })
+    }
+
+    fn forward_frames(&self, s: HipStream, frames: Vec<DevBuf>, h: usize, w: usize) -> Result<Vec<DevBuf>> {
+        let cin = self.conv1.cin;
+        let cout = self.conv2.cout;
+        let mut h1 = Vec::with_capacity(frames.len());
+        for f in &frames {
+            let b = dev_alloc(cin * h * w * 4)?;
+            unsafe {
+                ops_ext::rad_vae_rmsnorm_silu(s, f.ptr as *const f32, self.norm1.ptr as *const f32, b.ptr as *mut f32, cin as i32, h as i32, w as i32, 1);
+            }
+            h1.push(b);
+        }
+        let mut h2 = self.conv1.forward_frames(s, &h1, h, w)?;
+        for f in &mut h2 {
+            let b = dev_alloc(cout * h * w * 4)?;
+            unsafe {
+                ops_ext::rad_vae_rmsnorm_silu(s, f.ptr as *const f32, self.norm2.ptr as *const f32, b.ptr as *mut f32, cout as i32, h as i32, w as i32, 1);
+            }
+            *f = b;
+        }
+        let mut out = self.conv2.forward_frames(s, &h2, h, w)?;
+        let res = if let Some(ref sk) = self.skip {
+            sk.forward_frames(s, &frames, h, w)?
+        } else {
+            frames
+        };
+        let n = (cout * h * w) as i32;
+        for (o, r) in out.iter_mut().zip(res.iter()) {
+            unsafe {
+                ops::rad_vec_add(s, o.ptr as *const f32, r.ptr as *const f32, o.ptr as *mut f32, n);
+            }
+        }
+        Ok(out)
+    }
+}
+
+struct Wan22UpStage {
+    resnets: Vec<Wan22ResBlock>,
+    upsample_conv: Option<CausalConv3d>,
+    time_conv: Option<CausalConv3d>,
+}
+
+pub struct Wan22Vae3D {
+    pub z_dim: usize,
+    pub spatial_downsample: usize,
+    pub temporal_downsample: usize,
+    latents_mean: Vec<f32>,
+    latents_std: Vec<f32>,
+    post_quant_conv: Option<CausalConv3d>,
+    conv_in: CausalConv3d,
+    mid_res0: Wan22ResBlock,
+    mid_res1: Wan22ResBlock,
+    up_stages: Vec<Wan22UpStage>,
+    norm_out: DevBuf,
+    conv_out: CausalConv3d,
+    stream: HipStream,
+}
+
+impl Wan22Vae3D {
+    pub fn load(path: &Path) -> Result<Self> {
+        let src = WeightSource::open(path)?;
+        let z_dim = if src.has_tensor("post_quant_conv.weight") {
+            src.tensor_shape("post_quant_conv.weight")?[1]
+        } else if src.has_tensor("conv2.weight") {
+            src.tensor_shape("conv2.weight")?[1]
+        } else {
+            48
+        };
+        let mut latents_mean = WAN22_MEAN.to_vec();
+        let mut latents_std = WAN22_STD.to_vec();
+        if let Ok(raw) = std::fs::read_to_string(src.base_dir().join("config.json")) {
+            if let Ok(v) = serde_json::from_str::<serde_json::Value>(&raw) {
+                if let Some(arr) = v["latents_mean"].as_array() {
+                    let vals: Vec<f32> = arr.iter().filter_map(|x| x.as_f64().map(|f| f as f32)).collect();
+                    if vals.len() == z_dim { latents_mean = vals; }
+                }
+                if let Some(arr) = v["latents_std"].as_array() {
+                    let vals: Vec<f32> = arr.iter().filter_map(|x| x.as_f64().map(|f| f as f32)).collect();
+                    if vals.len() == z_dim { latents_std = vals; }
+                }
+            }
+        }
+        latents_mean.resize(z_dim, 0.0);
+        latents_std.resize(z_dim, 1.0);
+        let post_quant_conv = if src.has_tensor("post_quant_conv.weight") {
+            Some(CausalConv3d::load(&src, "post_quant_conv")?)
+        } else if src.has_tensor("conv2.weight") {
+            Some(CausalConv3d::load(&src, "conv2")?)
+        } else {
+            None
+        };
+        let conv_in = if src.has_tensor("decoder.conv_in.weight") {
+            CausalConv3d::load(&src, "decoder.conv_in")?
+        } else {
+            CausalConv3d::load(&src, "decoder.conv1")?
+        };
+        let mid_res0 = if src.has_tensor("decoder.mid_block.resnets.0.conv1.weight") {
+            Wan22ResBlock::load(&src, "decoder.mid_block.resnets.0")?
+        } else {
+            Wan22ResBlock::load(&src, "decoder.middle.0")?
+        };
+        let mid_res1 = if src.has_tensor("decoder.mid_block.resnets.1.conv1.weight") {
+            Wan22ResBlock::load(&src, "decoder.mid_block.resnets.1")?
+        } else {
+            Wan22ResBlock::load(&src, "decoder.middle.2")?
+        };
+        let mut up_stages = Vec::new();
+        let mut bi = 0usize;
+        while src.has_tensor(&format!("decoder.up_blocks.{bi}.resnets.0.conv1.weight"))
+            || src.has_tensor(&format!("decoder.up_blocks.{bi}.resnets.0.residual.2.weight"))
+        {
+            let mut resnets = Vec::new();
+            let mut ri = 0usize;
+            while src.has_tensor(&format!("decoder.up_blocks.{bi}.resnets.{ri}.conv1.weight"))
+                || src.has_tensor(&format!("decoder.up_blocks.{bi}.resnets.{ri}.residual.2.weight"))
+            {
+                resnets.push(Wan22ResBlock::load(&src, &format!("decoder.up_blocks.{bi}.resnets.{ri}"))?);
+                ri += 1;
+            }
+            let up_p = format!("decoder.up_blocks.{bi}.upsamplers.0.resample.1");
+            let up_p2 = format!("decoder.up_blocks.{bi}.upsampler.resample.1");
+            let upsample_conv = if src.has_tensor(&format!("{up_p}.weight")) {
+                Some(CausalConv3d::load(&src, &up_p)?)
+            } else if src.has_tensor(&format!("{up_p2}.weight")) {
+                Some(CausalConv3d::load(&src, &up_p2)?)
+            } else {
+                None
+            };
+            let tc_p = format!("decoder.up_blocks.{bi}.upsamplers.0.time_conv");
+            let tc_p2 = format!("decoder.up_blocks.{bi}.upsampler.time_conv");
+            let time_conv = if src.has_tensor(&format!("{tc_p}.weight")) {
+                Some(CausalConv3d::load(&src, &tc_p)?)
+            } else if src.has_tensor(&format!("{tc_p2}.weight")) {
+                Some(CausalConv3d::load(&src, &tc_p2)?)
+            } else {
+                None
+            };
+            up_stages.push(Wan22UpStage { resnets, upsample_conv, time_conv });
+            bi += 1;
+        }
+        let norm_out_n = if src.has_tensor("decoder.norm_out.gamma") {
+            "decoder.norm_out.gamma"
+        } else {
+            "decoder.head.0.gamma"
+        };
+        let norm_out = src.load_f32_dev(norm_out_n)?;
+        let conv_out = if src.has_tensor("decoder.conv_out.weight") {
+            CausalConv3d::load(&src, "decoder.conv_out")?
+        } else {
+            CausalConv3d::load(&src, "decoder.head.2")?
+        };
+        let mut stream: HipStream = std::ptr::null_mut();
+        unsafe {
+            let rc = rad_hip::hipStreamCreate(&mut stream);
+            if rc != rad_hip::HIP_SUCCESS {
+                anyhow::bail!("hipStreamCreate failed rc={rc}");
+            }
+        }
+        Ok(Self {
+            z_dim,
+            spatial_downsample: if z_dim == 48 { 16 } else { 8 },
+            temporal_downsample: 4,
+            latents_mean,
+            latents_std,
+            post_quant_conv,
+            conv_in,
+            mid_res0,
+            mid_res1,
+            up_stages,
+            norm_out,
+            conv_out,
+            stream,
+        })
+    }
+
+    pub fn decode_frames(&self, latents: &[f32], f_lat: usize, h_lat: usize, w_lat: usize) -> Result<(Vec<Vec<u8>>, usize, usize)> {
+        let c_z = self.z_dim;
+        let hw = h_lat * w_lat;
+        let s = self.stream;
+        let mut frames = Vec::with_capacity(f_lat);
+        for t in 0..f_lat {
+            let mut f_chw = vec![0.0f32; c_z * hw];
+            for ch in 0..c_z {
+                let mean = self.latents_mean[ch];
+                let std = self.latents_std[ch];
+                let base = (ch * f_lat + t) * hw;
+                for sp in 0..hw {
+                    f_chw[ch * hw + sp] = latents[base + sp] * std + mean;
+                }
+            }
+            frames.push(upload_f32(&f_chw)?);
+        }
+        if let Some(ref pqc) = self.post_quant_conv {
+            frames = pqc.forward_frames(s, &frames, h_lat, w_lat)?;
+        }
+        let mut h = h_lat;
+        let mut w = w_lat;
+        frames = self.conv_in.forward_frames(s, &frames, h, w)?;
+        frames = self.mid_res0.forward_frames(s, frames, h, w)?;
+        frames = self.mid_res1.forward_frames(s, frames, h, w)?;
+        for st in &self.up_stages {
+            for r in &st.resnets {
+                frames = r.forward_frames(s, frames, h, w)?;
+            }
+            if let Some(ref tc) = st.time_conv {
+                let tc_out = tc.forward_frames(s, &frames, h, w)?;
+                let c_half = tc.cout / 2;
+                let mut exp = Vec::with_capacity(frames.len() * 2);
+                for (ti, tf) in tc_out.iter().enumerate() {
+                    let mut host = vec![0.0f32; tc.cout * h * w];
+                    unsafe { rad_hip::hipStreamSynchronize(s) };
+                    dev_copy_to_host(tf, unsafe { std::slice::from_raw_parts_mut(host.as_mut_ptr() as *mut u8, host.len() * 4) })?;
+                    if ti == 0 {
+                        exp.push(upload_f32(&host[..c_half * h * w])?);
+                    } else {
+                        exp.push(upload_f32(&host[..c_half * h * w])?);
+                        exp.push(upload_f32(&host[c_half * h * w..])?);
+                    }
+                }
+                frames = exp;
+            }
+            if let Some(ref upc) = st.upsample_conv {
+                let c_cur = upc.cin;
+                let mut up_frames = Vec::with_capacity(frames.len());
+                for f in &frames {
+                    let u = dev_alloc(c_cur * (h * 2) * (w * 2) * 4)?;
+                    unsafe {
+                        ops_ext::rad_vae_upsample2x(s, f.ptr as *const f32, u.ptr as *mut f32, c_cur as i32, h as i32, w as i32);
+                    }
+                    up_frames.push(u);
+                }
+                h *= 2;
+                w *= 2;
+                frames = upc.forward_frames(s, &up_frames, h, w)?;
+            }
+        }
+        let c_out_in = self.conv_out.cin;
+        for f in &mut frames {
+            let b = dev_alloc(c_out_in * h * w * 4)?;
+            unsafe {
+                ops_ext::rad_vae_rmsnorm_silu(s, f.ptr as *const f32, self.norm_out.ptr as *const f32, b.ptr as *mut f32, c_out_in as i32, h as i32, w as i32, 1);
+            }
+            *f = b;
+        }
+        let rgb_frames = self.conv_out.forward_frames(s, &frames, h, w)?;
+        unsafe { rad_hip::hipStreamSynchronize(s) };
+        let c_out = self.conv_out.cout;
+        let (out_h, out_w, ps) = if c_out == 12 { (h * 2, w * 2, 2usize) } else { (h, w, 1usize) };
+        let mut out_imgs = Vec::with_capacity(rgb_frames.len());
+        for f in &rgb_frames {
+            let mut host = vec![0.0f32; c_out * h * w];
+            dev_copy_to_host(f, unsafe { std::slice::from_raw_parts_mut(host.as_mut_ptr() as *mut u8, host.len() * 4) })?;
+            let mut rgb = vec![0u8; out_h * out_w * 3];
+            for y in 0..h {
+                for x in 0..w {
+                    for dy in 0..ps {
+                        for dx in 0..ps {
+                            let py = y * ps + dy;
+                            let px = x * ps + dx;
+                            let o = (py * out_w + px) * 3;
+                            for c in 0..3 {
+                                let ch_idx = if ps == 2 { (c * 4) + dy * 2 + dx } else { c };
+                                let v = host[ch_idx * h * w + y * w + x];
+                                rgb[o + c] = ((v * 0.5 + 0.5).clamp(0.0, 1.0) * 255.0).round() as u8;
+                            }
+                        }
+                    }
+                }
+            }
+            out_imgs.push(rgb);
+        }
+        Ok((out_imgs, out_w, out_h))
+    }
+
+    pub fn encode_first_frame_rgb(&self, rgb: &[u8], width: usize, height: usize, h_lat: usize, w_lat: usize) -> Vec<f32> {
+        let mut out = vec![0.0f32; self.z_dim * h_lat * w_lat];
+        let sh = (height as f32) / (h_lat.max(1) as f32);
+        let sw = (width as f32) / (w_lat.max(1) as f32);
+        for ly in 0..h_lat {
+            let py = ((ly as f32 + 0.5) * sh).clamp(0.0, (height.saturating_sub(1)) as f32) as usize;
+            for lx in 0..w_lat {
+                let px = ((lx as f32 + 0.5) * sw).clamp(0.0, (width.saturating_sub(1)) as f32) as usize;
+                let off = (py * width + px) * 3;
+                let r = (rgb[off] as f32 / 127.5) - 1.0;
+                let g = (rgb[off + 1] as f32 / 127.5) - 1.0;
+                let b = (rgb[off + 2] as f32 / 127.5) - 1.0;
+                for ch in 0..self.z_dim {
+                    let base = match ch % 3 { 0 => r, 1 => g, _ => b };
+                    out[ch * h_lat * w_lat + ly * w_lat + lx] = (base - self.latents_mean[ch]) / self.latents_std[ch].max(1e-4);
+                }
+            }
+        }
+        out
+    }
+}

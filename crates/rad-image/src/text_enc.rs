@@ -235,7 +235,7 @@ impl Flux3TextEncoder {
                 .or_else(|| tokenizer.token_to_id("</s>"))
                 .map(|x| x as i32)
                 .unwrap_or(11),
-            PromptTemplate::Qwen3 | PromptTemplate::QwenImage21 => tokenizer
+            PromptTemplate::Qwen3 | PromptTemplate::QwenImage21 | PromptTemplate::Krea2 => tokenizer
                 .token_to_id("<|endoftext|>")
                 .map(|x| x as i32)
                 .unwrap_or(llm.cfg.pad_token_id),
@@ -245,7 +245,7 @@ impl Flux3TextEncoder {
                 .token_to_id("<s>")
                 .map(|x| x as i32)
                 .or(Some(1)),
-            PromptTemplate::Qwen3 | PromptTemplate::QwenImage21 => None,
+            PromptTemplate::Qwen3 | PromptTemplate::QwenImage21 | PromptTemplate::Krea2 => None,
         };
         let drop_idx = if prompt_template == PromptTemplate::QwenImage21 {
             let sys_str = format!("<|im_start|>system\n{QWEN21_SYS_PROMPT}<|im_end|>\n");
@@ -278,7 +278,7 @@ impl Flux3TextEncoder {
             return Ok(out);
         }
         let formatted = match self.prompt_template {
-            PromptTemplate::Qwen3 => format!(
+            PromptTemplate::Qwen3 | PromptTemplate::Krea2 => format!(
                 "<|im_start|>user\n{prompt}<|im_end|>\n<|im_start|>assistant\n"
             ),
             PromptTemplate::Mistral => format!(
@@ -339,5 +339,17 @@ impl Flux3TextEncoder {
         }
         self.cache.push((prompt.to_string(), embeds.clone(), out_len));
         Ok((embeds, out_len))
+    }
+}
+
+pub fn load_tokenizer_any(tokenizer_path: &Path, fallback_model: &Path) -> Result<Tokenizer> {
+    if tokenizer_path.is_file()
+        && tokenizer_path.extension().and_then(|s| s.to_str()) != Some("gguf")
+    {
+        Tokenizer::from_file(tokenizer_path)
+            .map_err(|e| anyhow::anyhow!("tokenizer {}: {e}", tokenizer_path.display()))
+    } else {
+        let src_gguf = if tokenizer_path.is_file() { tokenizer_path } else { fallback_model };
+        load_tokenizer_from_gguf(src_gguf)
     }
 }

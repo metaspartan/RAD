@@ -4,11 +4,13 @@
 
 ![Qwen4-35B-A3B: RAD vs oMLX, llama.cpp & TensorFold](assets/rad_qwen4_35b_a3b.svg)
 
-## Highlights (`v0.56.0`)
+![Qwen4-35B-A3B Single-Card AMD R9700 Context-Length Scaling (0.6K to 124K Tokens)](assets/rad_qwen4_r9700_scaling.png)
 
-| Hardware | Model / Workload | Single-User | Multi-User / Prefill |
+## Highlights (`v0.57.0`)
+
+| Hardware | Model / Workload | Single-User | Multi-User / Long-Context / Prefill |
 | --- | --- | --- | --- |
-| **AMD R9700** | **Qwen4-35B-A3B** (DFlash 2 + HIP Graphs + `Q2_U` LM Head) | **`332.2`** Code 2K / **`351.9`** Math / **`379.0 tok/s`** Rewrite (`156.2` AR) | **`744.6 tok/s`** `B=8` (`481.5` `B=4`, **`6,532`** `pp2048`, **`31.6 ms`** TTFT) |
+| **AMD R9700** | **Qwen4-35B-A3B** (DFlash 2 + Split-D WMMA GQA + V-Skip + HIP Graphs) | **`332.2`** Code / **`351.9`** Math / **`379.0 tok/s`** Rewrite (`156.2` AR) | **`744.6 tok/s`** `B=8` · **`130.4 tok/s`** DFlash 2 @ **124K** (`111.0` MTP-3) · **`6,703`** `pp2048` · **`31.6 ms`** TTFT |
 | **Apple M5 Max** | **Qwen4-35B-A3B** (Metal 4.1 NAX + DFlash 2 + HC-MTP) | **`283.4`** Code / **`290.5`** Math / **`349.3 tok/s`** Rewrite (`133.9` AR) | **`604.6 tok/s`** `B=8` (`365.4` `B=4`, **`4,479`** `pp2048`, `31.5 ms` TTFT) |
 | **Apple M4 Pro** | **Qwen4-35B-A3B** (`JANGHT2.3` + DFlash 2 + Chunk32 GDN) | **`78.7`** live / **`63.4`** Code / **`155.9 tok/s`** Rewrite (`64.5` AR) | **`142.7 tok/s`** `B=8` (`101.8` `B=4`, **`707.8`** `pp2048`) |
 | **NVIDIA DGX Spark** | **Qwen4-35B-A3B** (CUDA `sm_121` WMMA + DFlash 2 + CUDA Graphs) | **`201.2`** Code (`4.86x` vs TensorFold) / **`217.1 tok/s`** Rewrite | **`338.5 tok/s`** `B=8` (`223.6` `B=4`, **`1,773`** `pp2048`) |
@@ -22,7 +24,9 @@ Full cross-engine comparisons and scaling curves: [docs/benchmarks.md](docs/benc
 ## Hardware & Format Support
 
 - **Hardware:** Apple Silicon **M1-M6** (Metal 3 / 4.0 / 4.1 NAX + CoreML ANE), **AMD** RDNA 3/3.5/4 & CDNA 1-4 (Linux & Windows), **NVIDIA** Ampere-Blackwell (`sm_80`-`sm_121`, Linux `amd64`/`arm64` & Windows), plus optional **HAT-TP / HAT-PP** multi-device clustering over LAN/RDMA.
-- **Weight Formats:** GGUF (all K-quants & I-quants), HuggingFace Safetensors, MLX 4/8-bit, **JANGHT** (`JANGHT2.3`/`3.0`/`JANG_4M`), **QTIP** trellis (`trymirai`), **NVFP4**, **Looped-Qwen4** (`--loop`), and **LoRA** (`.radlora` & GGUF).
+- **Image Engines:** **FLUX.3 Klein**, **FLUX.2**, **Z-Image-Turbo**, **Qwen-Image-2.1-Turbo**, **Krea-2-Turbo**, **MiniMax-H3-Image**, **MOSS-Image-SFT**, and **SenseNova-U1.6-8B-MoT** (VAE-free pixel-space MoT), all with stacked `.safetensors`/`.gguf` `--lora` (`path:scale`) and uncensored variant support.
+- **Video Engines:** **MiniMax H3 Turbo**, **Wan2.2-TI2V-5B** (native GPU UMT5-XXL + 3D DiT + 48ch 3D VAE, T2V & `--image` I2V), and **LTX-2.5** (dual-stream 48L Audio+Video DiT + 3D VAE + 48 kHz stereo MP4 muxing), with Turbo/Distilled/Uncensored checkpoints & LoRAs.
+- **Weight Formats:** GGUF (all K-quants & I-quants), HuggingFace Safetensors (FP16/BF16/FP8/INT8-scaled), MLX 4/8-bit, **JANGHT** (`JANGHT2.3`/`3.0`/`JANG_4M`), **QTIP** trellis (`trymirai`), **NVFP4**, **Looped-Qwen4** (`--loop`), and **LoRA** (`.radlora`, `.safetensors`, `.gguf`).
 - **Inference Features:** **DFlash 2**, **UBTree**, **Native MTP**, **SuffixSpec**, **TurboQuant KV** (`--kv-cache tq4` `3.46x` / `tq3` `4.41x`), **1M context**, **Smart Unload**, OpenAI / Anthropic / fal.ai / ComfyUI APIs, and an optional zero-dependency **Web UI** (`--ui`).
 
 ## Quickstart
@@ -41,10 +45,12 @@ bash kernels/metal/build.sh && cargo build --release
 # Serve any local GGUF / Safetensors / JANGHT / QTIP / NVFP4 model with DFlash 2, TurboQuant KV & Web UI
 ./target/release/rad serve -m /path/to/model --dflash2 /path/to/dflash2 --kv-cache tq3 --ui --ui-port 3342
 
-# One-shot text, image, and video generation
+# One-shot text, image (with optional stacked --lora), and T2V/I2V/AV video generation
 ./target/release/rad run -m /path/to/model "Explain FlashAttention in 3 bullets"
 ./target/release/rad imagine flux3-klein "Misty dawn in the Lofoten Islands, Norway, red fisherman cabins on granite shore, Hasselblad 500C film" --steps 4 -o out.png
-./target/release/rad video minimax-h3-turbo "Drone flight over snow-capped Alps" --turbo --steps 4 -o out.mp4
+./target/release/rad imagine krea-2-turbo "Misty dawn in the Lofoten Islands, Norway" --lora style.safetensors:0.8 -o out.png
+./target/release/rad video wan2.2-ti2v-5b "Drone flight over snow-capped fjords" --image start.png -o out.mp4
+./target/release/rad video ltx-2.5 "Ocean waves crashing on basalt cliffs with thunder" --steps 8 -o out.mp4
 
 # Native GPU LoRA training, distillation, evals, and built-in benchmarks
 ./target/release/rad bench -m /path/to/model
@@ -55,7 +61,7 @@ bash kernels/metal/build.sh && cargo build --release
 ## Showcase Videos
 
 - [Multi-User `tok/s` Visualizer (`744.6 agg tok/s`, Dark Studio)](assets/rad_multiuser_dark.mp4)
-- [Native Image Generation (`FLUX.3 Klein`, `Z-Image-Turbo`, `Qwen-Image-2.1`, Dark Studio)](assets/rad_image_gen_dark.mp4)
+- [Same-Prompt Model Comparison (`FLUX.3 Klein`, `Z-Image-Turbo`, `Qwen-Image-2.1`, Dark Studio)](assets/rad_image_gen_dark.mp4)
 - [RAD Chat CLI](assets/rad_chat_cli.mp4) | [RAD Chat TUI](assets/rad_chat_tui.mp4)
 
 ## Documentation

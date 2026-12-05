@@ -1001,7 +1001,7 @@ async fn main() -> anyhow::Result<()> {
             opts.text_encoder.as_deref(),
             opts.te_tokenizer.as_deref(),
         )?;
-        let mut pipe = Flux3Pipeline::load(&dit_p, &vae_p, &te_p, &te_tok_p, opts.prefer_q4)?;
+        let mut pipe = Flux3Pipeline::load_with_lora(&dit_p, &vae_p, &te_p, &te_tok_p, opts.prefer_q4, opts.lora.as_deref())?;
         let mut refs = Vec::new();
         if let Some(ref rp) = opts.image {
             refs.push(decode_b64_or_path(rp)?);
@@ -1455,7 +1455,7 @@ async fn main() -> anyhow::Result<()> {
             opts.te_tokenizer.as_deref(),
         )?;
         fallback_tok_path = Some(te_tok_p.to_string_lossy().into_owned());
-        image_worker = Some(ImageWorker::spawn(dit_p, vae_p, te_p, te_tok_p, opts.prefer_q4, ui.clone())?);
+        image_worker = Some(ImageWorker::spawn(dit_p, vae_p, te_p, te_tok_p, opts.prefer_q4, opts.lora.clone(), ui.clone())?);
     }
 
     let eff_tok_path = if load_llm {

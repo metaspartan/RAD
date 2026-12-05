@@ -23,33 +23,73 @@ pub(crate) struct VideoWorkerHandle {
     pub(crate) model_id: String,
 }
 
+fn resolve_video_aux_paths(dit_p: &Path, opts: &CliOpts) -> (std::path::PathBuf, Option<std::path::PathBuf>, Option<std::path::PathBuf>) {
+    let base = if dit_p.is_dir() { dit_p } else { dit_p.parent().unwrap_or(Path::new(".")) };
+    let vae_p = if let Some(ref v) = opts.vae {
+        std::path::PathBuf::from(v)
+    } else if base.join("vae").is_dir() {
+        base.join("vae")
+    } else if base.join("Wan2.2_VAE.pth").is_file() {
+        base.join("Wan2.2_VAE.pth")
+    } else if let Some(found) = std::fs::read_dir(base).ok().and_then(|rd| {
+        rd.flatten().map(|e| e.path()).find(|p| {
+            let n = p.file_name().and_then(|s| s.to_str()).unwrap_or("").to_ascii_lowercase();
+            p.is_file() && n.ends_with(".safetensors") && n.contains("vae")
+        })
+    }) {
+        found
+    } else {
+        dit_p.to_path_buf()
+    };
+    let te_p = opts.text_encoder.as_deref().map(std::path::PathBuf::from).or_else(|| {
+        if base.join("text_encoder").is_dir() {
+            Some(base.join("text_encoder"))
+        } else {
+            std::fs::read_dir(base).ok().and_then(|rd| {
+                rd.flatten().map(|e| e.path()).find(|p| {
+                    let n = p.file_name().and_then(|s| s.to_str()).unwrap_or("").to_ascii_lowercase();
+                    p.is_file() && (n.ends_with(".gguf") || n.ends_with(".safetensors"))
+                        && (n.contains("umt5") || n.contains("t5") || n.contains("gemma") || n.contains("qwen"))
+                })
+            })
+        }
+    });
+    let tok_p = opts.te_tokenizer.as_deref().map(std::path::PathBuf::from).or_else(|| {
+        let cands = [
+            base.join("tokenizer/tokenizer.json"),
+            base.join("text_encoder/tokenizer.json"),
+            base.join("tokenizer.json"),
+        ];
+        cands.into_iter().find(|p| p.is_file())
+    });
+    (vae_p, te_p, tok_p)
+}
+
 pub(crate) fn spawn_video_worker(opts: &CliOpts) -> anyhow::Result<Option<VideoWorkerHandle>> {
     let Some(ref vpath) = opts.video_model else {
         return Ok(None);
     };
     let dit_p = Path::new(vpath);
-    let vae_str = opts.vae.clone().unwrap_or_else(|| {
-        let base = if dit_p.is_dir() { dit_p } else { dit_p.parent().unwrap_or(Path::new(".")) };
-        base.join("vae").to_string_lossy().into_owned()
-    });
-    let te_p = opts.text_encoder.as_deref().map(Path::new);
-    let tok_p = opts.te_tokenizer.as_deref().map(Path::new);
+    let (vae_p, te_p, tok_p) = resolve_video_aux_paths(dit_p, opts);
     let t0 = std::time::Instant::now();
-    let mut pipe = H3VideoPipeline::load(
+    let mut pipe = H3VideoPipeline::load_with_lora(
         dit_p,
-        Path::new(&vae_str),
-        te_p,
-        tok_p,
+        &vae_p,
+        te_p.as_deref(),
+        tok_p.as_deref(),
         opts.prefer_q4,
         Some(opts.video_turbo),
         opts.steps,
+        opts.lora.as_deref(),
     )?;
-    let variant_name = pipe.variant.name().to_string();
+    let variant_name = format!("{:?}/{}", pipe.arch, pipe.variant.name());
     eprintln!(
-        "rad-video H3VideoPipeline ready in {:.2}s (variant={}, q4={})",
+        "rad-video {:?} pipeline ready in {:.2}s (variant={}, q4={}, lora={})",
+        pipe.arch,
         t0.elapsed().as_secs_f64(),
         variant_name,
-        opts.prefer_q4
+        opts.prefer_q4,
+        opts.lora.as_deref().unwrap_or("none")
     );
     let (tx, mut rx) = mpsc::unbounded_channel::<VideoJob>();
     std::thread::spawn(move || {
@@ -74,26 +114,30 @@ pub(crate) fn run_video_cli(opts: &CliOpts) -> anyhow::Result<()> {
         .as_deref()
         .ok_or_else(|| anyhow::anyhow!("rad video requires --video-model <PATH>"))?;
     let dit_p = Path::new(vpath);
-    let vae_str = opts.vae.clone().unwrap_or_else(|| {
-        let base = if dit_p.is_dir() { dit_p } else { dit_p.parent().unwrap_or(Path::new(".")) };
-        base.join("vae").to_string_lossy().into_owned()
-    });
-    let mut pipe = H3VideoPipeline::load(
+    let (vae_p, te_p, tok_p) = resolve_video_aux_paths(dit_p, opts);
+    let mut pipe = H3VideoPipeline::load_with_lora(
         dit_p,
-        Path::new(&vae_str),
-        opts.text_encoder.as_deref().map(Path::new),
-        opts.te_tokenizer.as_deref().map(Path::new),
+        &vae_p,
+        te_p.as_deref(),
+        tok_p.as_deref(),
         opts.prefer_q4,
         Some(opts.video_turbo),
         opts.steps,
+        opts.lora.as_deref(),
     )?;
     let out_path = if opts.out_path == "out.png" {
         "out.mp4".to_string()
     } else {
         opts.out_path.clone()
     };
+    let ref_image = if let Some(ref ip) = opts.image {
+        Some(std::fs::read(ip)?)
+    } else {
+        None
+    };
     let req = VideoGenRequest {
         prompt: prompt.to_string(),
+        negative_prompt: None,
         width: opts.width,
         height: opts.height,
         num_frames: opts.video_frames,
@@ -103,16 +147,18 @@ pub(crate) fn run_video_cli(opts: &CliOpts) -> anyhow::Result<()> {
         seed: opts.seed,
         turbo: Some(opts.video_turbo),
         format: VideoFormat::from_ext(&out_path),
+        ref_image,
     };
     let res = pipe.generate(&req)?;
     std::fs::write(&out_path, &res.bytes)?;
     println!(
-        "wrote {} ({}x{}, {} frames @ {}fps, variant={}, steps={}, total={:.2}s, dit={:.2}s, vae={:.2}s)",
+        "wrote {} ({}x{}, {} frames @ {}fps, arch={:?}, variant={}, steps={}, total={:.2}s, dit={:.2}s, vae={:.2}s)",
         out_path,
         res.width,
         res.height,
         res.num_frames,
         res.fps,
+        pipe.arch,
         res.variant.name(),
         res.steps,
         res.elapsed_secs,
@@ -125,6 +171,7 @@ pub(crate) fn run_video_cli(opts: &CliOpts) -> anyhow::Result<()> {
 #[derive(Debug, Deserialize)]
 pub(crate) struct VideoGenHttpReq {
     pub prompt: String,
+    pub negative_prompt: Option<String>,
     pub width: Option<usize>,
     pub height: Option<usize>,
     pub num_frames: Option<usize>,
@@ -134,6 +181,7 @@ pub(crate) struct VideoGenHttpReq {
     pub seed: Option<u64>,
     pub turbo: Option<bool>,
     pub output_format: Option<String>,
+    pub image: Option<String>,
 }
 
 pub(crate) async fn openai_videos_generations(
@@ -148,8 +196,10 @@ pub(crate) async fn openai_videos_generations(
             .into_response();
     };
     let fmt = VideoFormat::from_ext(body.output_format.as_deref().unwrap_or("mp4"));
+    let ref_image = body.image.as_deref().and_then(|s| rad_image::decode_b64_or_path(s).ok());
     let req = VideoGenRequest {
         prompt: body.prompt,
+        negative_prompt: body.negative_prompt,
         width: body.width.unwrap_or(768),
         height: body.height.unwrap_or(448),
         num_frames: body.num_frames.unwrap_or(49),
@@ -159,6 +209,7 @@ pub(crate) async fn openai_videos_generations(
         seed: body.seed,
         turbo: body.turbo.or(Some(true)),
         format: fmt,
+        ref_image,
     };
     let (tx, rx) = oneshot::channel();
     if vw.tx.send(VideoJob { req, tx }).is_err() {

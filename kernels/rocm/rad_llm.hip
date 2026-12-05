@@ -864,9 +864,10 @@ int rad_llm_qk_norm_rope_kv(
 static float* g_hip_gqa_split_part = nullptr;
 static size_t g_hip_gqa_split_part_cap = 0;
 
+extern "C" int rad_rocm_gqa_decode_splitk_dh256(hipStream_t s, const float* q, const uint16_t* kc, const uint16_t* vc, float* out, int seq_len, int n_head, int n_head_kv, int max_ctx, int swa_window, float softcap);
 int rad_llm_gqa_decode(hipStream_t s, const float* q, const uint16_t* kc, const uint16_t* vc, float* out, int seq_len, int n_head, int n_head_kv, int dh, int max_ctx, int swa_window, float softcap) {
-    (void)max_ctx;
     int eff_len = (swa_window > 0 && seq_len > swa_window) ? swa_window : seq_len;
+    if (dh == 256 && eff_len >= 512 && rad_rocm_gqa_decode_splitk_dh256(s, q, kc, vc, out, seq_len, n_head, n_head_kv, max_ctx, swa_window, softcap) == 0) return 0;
     if (dh == 128 && eff_len >= 192) {
         int n_splits = (eff_len >= 512) ? 16 : ((eff_len >= 192) ? 8 : 4);
         size_t need = (size_t)n_head * (size_t)n_splits * 132u * sizeof(float);

@@ -151,42 +151,115 @@ pub fn encode_video(
     fps: usize,
     fmt: VideoFormat,
 ) -> Result<(Vec<u8>, VideoFormat)> {
+    encode_video_with_audio(frames_rgb, width, height, fps, fmt, None)
+}
+
+pub fn encode_wav_pcm16(samples: &[f32], sample_rate: u32, channels: usize) -> Vec<u8> {
+    let ch = channels.max(1) as u16;
+    let byte_rate = sample_rate * (ch as u32) * 2;
+    let block_align = ch * 2;
+    let data_bytes = (samples.len() * 2) as u32;
+    let mut out = Vec::with_capacity(44 + data_bytes as usize);
+    out.extend_from_slice(b"RIFF");
+    out.extend_from_slice(&(36u32 + data_bytes).to_le_bytes());
+    out.extend_from_slice(b"WAVE");
+    out.extend_from_slice(b"fmt ");
+    out.extend_from_slice(&16u32.to_le_bytes());
+    out.extend_from_slice(&1u16.to_le_bytes());
+    out.extend_from_slice(&ch.to_le_bytes());
+    out.extend_from_slice(&sample_rate.to_le_bytes());
+    out.extend_from_slice(&byte_rate.to_le_bytes());
+    out.extend_from_slice(&block_align.to_le_bytes());
+    out.extend_from_slice(&16u16.to_le_bytes());
+    out.extend_from_slice(b"data");
+    out.extend_from_slice(&data_bytes.to_le_bytes());
+    for &s in samples {
+        let v = (s.clamp(-1.0, 1.0) * 32767.0).round() as i16;
+        out.extend_from_slice(&v.to_le_bytes());
+    }
+    out
+}
+
+pub fn encode_video_with_audio(
+    frames_rgb: &[Vec<u8>],
+    width: usize,
+    height: usize,
+    fps: usize,
+    fmt: VideoFormat,
+    audio_pcm: Option<(&[f32], u32, usize)>,
+) -> Result<(Vec<u8>, VideoFormat)> {
     if frames_rgb.is_empty() {
         return Err(anyhow!("cannot encode empty video frame list"));
     }
     if fmt == VideoFormat::Mp4 {
-        if let Ok(mp4) = try_encode_mp4_ffmpeg(frames_rgb, width, height, fps) {
+        if let Ok(mp4) = try_encode_mp4_ffmpeg(frames_rgb, width, height, fps, audio_pcm) {
             return Ok((mp4, VideoFormat::Mp4));
         }
     }
     Ok((encode_uncompressed_avi(frames_rgb, width, height, fps), VideoFormat::Avi))
 }
 
-fn try_encode_mp4_ffmpeg(frames_rgb: &[Vec<u8>], width: usize, height: usize, fps: usize) -> Result<Vec<u8>> {
-    let tmp = std::env::temp_dir().join(format!("rad_h3_{}.mp4", std::process::id()));
+fn try_encode_mp4_ffmpeg(
+    frames_rgb: &[Vec<u8>],
+    width: usize,
+    height: usize,
+    fps: usize,
+    audio_pcm: Option<(&[f32], u32, usize)>,
+) -> Result<Vec<u8>> {
+    let pid = std::process::id();
+    let tmp = std::env::temp_dir().join(format!("rad_vid_{pid}.mp4"));
+    let tmp_wav = if let Some((samples, sr, ch)) = audio_pcm {
+        if !samples.is_empty() {
+            let wp = std::env::temp_dir().join(format!("rad_vid_{pid}.wav"));
+            std::fs::write(&wp, encode_wav_pcm16(samples, sr, ch))?;
+            Some(wp)
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+    let mut args = vec![
+        "-y".to_string(),
+        "-loglevel".to_string(),
+        "error".to_string(),
+        "-f".to_string(),
+        "rawvideo".to_string(),
+        "-pix_fmt".to_string(),
+        "rgb24".to_string(),
+        "-s".to_string(),
+        format!("{width}x{height}"),
+        "-r".to_string(),
+        fps.max(1).to_string(),
+        "-i".to_string(),
+        "-".to_string(),
+    ];
+    if let Some(ref wp) = tmp_wav {
+        args.push("-i".to_string());
+        args.push(wp.to_string_lossy().to_string());
+    }
+    args.extend([
+        "-c:v".to_string(),
+        "libx264".to_string(),
+        "-pix_fmt".to_string(),
+        "yuv420p".to_string(),
+    ]);
+    if tmp_wav.is_some() {
+        args.extend([
+            "-c:a".to_string(),
+            "aac".to_string(),
+            "-b:a".to_string(),
+            "192k".to_string(),
+            "-shortest".to_string(),
+        ]);
+    }
+    args.extend([
+        "-movflags".to_string(),
+        "+faststart".to_string(),
+        tmp.to_string_lossy().to_string(),
+    ]);
     let mut child = Command::new("ffmpeg")
-        .args([
-            "-y",
-            "-loglevel",
-            "error",
-            "-f",
-            "rawvideo",
-            "-pix_fmt",
-            "rgb24",
-            "-s",
-            &format!("{width}x{height}"),
-            "-r",
-            &fps.max(1).to_string(),
-            "-i",
-            "-",
-            "-c:v",
-            "libx264",
-            "-pix_fmt",
-            "yuv420p",
-            "-movflags",
-            "+faststart",
-            tmp.to_str().unwrap_or("out.mp4"),
-        ])
+        .args(&args)
         .stdin(Stdio::piped())
         .stdout(Stdio::null())
         .stderr(Stdio::null())
@@ -197,6 +270,9 @@ fn try_encode_mp4_ffmpeg(frames_rgb: &[Vec<u8>], width: usize, height: usize, fp
         }
     }
     let status = child.wait()?;
+    if let Some(ref wp) = tmp_wav {
+        let _ = std::fs::remove_file(wp);
+    }
     if !status.success() {
         let _ = std::fs::remove_file(&tmp);
         return Err(anyhow!("ffmpeg exited with {status}"));

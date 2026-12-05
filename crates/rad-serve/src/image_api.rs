@@ -40,6 +40,7 @@ impl ImageWorker {
         te_path: PathBuf,
         tok_path: PathBuf,
         prefer_q4: bool,
+        lora_spec: Option<String>,
         ui: Arc<UiTelemetry>,
     ) -> anyhow::Result<Arc<Self>> {
         let model_id = dit_path
@@ -51,7 +52,7 @@ impl ImageWorker {
         let (job_tx, mut job_rx) = mpsc::unbounded_channel::<ImageJob>();
         let (init_tx, init_rx) = std::sync::mpsc::channel::<anyhow::Result<()>>();
         std::thread::spawn(move || {
-            let mut pipe: Option<Flux3Pipeline> = match Flux3Pipeline::load(&dit_path, &vae_path, &te_path, &tok_path, prefer_q4) {
+            let mut pipe: Option<Flux3Pipeline> = match Flux3Pipeline::load_with_lora(&dit_path, &vae_path, &te_path, &tok_path, prefer_q4, lora_spec.as_deref()) {
                 Ok(p) => {
                     ui.set_image_model_id(worker_id.clone());
                     let _ = init_tx.send(Ok(()));
@@ -73,7 +74,7 @@ impl ImageWorker {
                     if pipe.is_none() {
                         ui.set_image_loading(true);
                         let t0 = Instant::now();
-                        match Flux3Pipeline::load(&dit_path, &vae_path, &te_path, &tok_path, prefer_q4) {
+                        match Flux3Pipeline::load_with_lora(&dit_path, &vae_path, &te_path, &tok_path, prefer_q4, lora_spec.as_deref()) {
                             Ok(p) => {
                                 pipe = Some(p);
                                 ui.set_image_resident(true);
@@ -104,7 +105,7 @@ impl ImageWorker {
                 if ui.take_image_load() && pipe.is_none() {
                     ui.set_image_loading(true);
                     let t0 = Instant::now();
-                    match Flux3Pipeline::load(&dit_path, &vae_path, &te_path, &tok_path, prefer_q4) {
+                    match Flux3Pipeline::load_with_lora(&dit_path, &vae_path, &te_path, &tok_path, prefer_q4, lora_spec.as_deref()) {
                         Ok(p) => {
                             pipe = Some(p);
                             last_active = Instant::now();
@@ -185,12 +186,16 @@ pub(crate) fn resolve_flux3_paths(
         mp.to_path_buf()
     } else if mp.join("transformer").is_dir() {
         mp.join("transformer")
-    } else if let Some(p) = find_by_hint(mp, &["flux2", "flux-2", "flux-3", "flux3", "z-image", "z_image", "qwen-image", "qwen_image"], "gguf")
-        .or_else(|| find_by_hint(mp, &["flux2", "flux-2", "flux-3", "flux3", "z-image", "z_image", "qwen-image", "qwen_image"], "safetensors"))
+    } else if let Some(p) = find_by_hint(mp, &["flux2", "flux-2", "flux-3", "flux3", "z-image", "z_image", "qwen-image", "qwen_image", "krea", "minimax", "moss", "sensenova", "mot"], "gguf")
+        .or_else(|| find_by_hint(mp, &["flux2", "flux-2", "flux-3", "flux3", "z-image", "z_image", "qwen-image", "qwen_image", "krea", "minimax", "moss", "sensenova", "mot"], "safetensors"))
     {
         p
     } else {
         mp.to_path_buf()
+    };
+    let is_all_in_one = {
+        let low = image_model.to_ascii_lowercase();
+        low.contains("sensenova") || low.contains("mot")
     };
     let vae_path = if let Some(v) = vae {
         PathBuf::from(v)
@@ -204,6 +209,8 @@ pub(crate) fn resolve_flux3_paths(
         root.join("vae.safetensors")
     } else if let Some(p) = find_by_hint(root, &["vae", "ae"], "safetensors") {
         p
+    } else if is_all_in_one {
+        dit_path.clone()
     } else {
         anyhow::bail!("missing --vae path (could not auto-detect vae/ or flux2-vae.safetensors near {image_model})");
     };
@@ -211,8 +218,10 @@ pub(crate) fn resolve_flux3_paths(
         PathBuf::from(te)
     } else if root.join("text_encoder").is_dir() {
         root.join("text_encoder")
-    } else if let Some(p) = find_by_hint(root, &["mistral", "qwen", "t5"], "gguf") {
+    } else if let Some(p) = find_by_hint(root, &["mistral", "qwen", "t5", "gemma"], "gguf") {
         p
+    } else if is_all_in_one {
+        dit_path.clone()
     } else {
         anyhow::bail!("missing --text-encoder path (could not auto-detect text_encoder/ or text encoder gguf near {image_model})");
     };
