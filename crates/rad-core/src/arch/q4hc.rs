@@ -882,6 +882,9 @@ fn find_switch_mlp_prefix(src: &WeightSource, p: &str, li: usize) -> Option<Stri
 }
 
 pub fn has_stacked_moe_hf(src: &WeightSource, cfg: &LlmConfig, p: &str, li: usize) -> bool {
+    if src.tfq_index().map(|t| t.has_layer(li)).unwrap_or(false) {
+        return true;
+    }
     if src.has_tensor(&format!("{p}.mlp.experts.gate_up_proj")) {
         return true;
     }
@@ -913,8 +916,16 @@ pub fn load_stacked_moe_hf(
             &format!("{p}.mlp.router.e_score_correction_bias"),
         ])
         .and_then(|n| src.load_f32_dev(n).ok());
+    let mut tfq_shared: Option<DenseMlp> = None;
     let (w_gate_exps, w_up_exps, w_down_exps, n_expert, n_ff_exp, _) =
-        if let Some(sw) = find_switch_mlp_prefix(src, p, li) {
+        if let Some(tfq) = src.tfq_index().filter(|t| t.has_layer(li)) {
+            let n_exp = if cfg.n_expert > 0 { cfg.n_expert } else { router.n_out };
+            let (wg, wu, wd, ne, nff, nemb, sh) = tfq.load_layer_moe_q4(li, n_exp, lin_fmt)?;
+            if let Some((w_gate, w_up, w_down)) = sh {
+                tfq_shared = Some(DenseMlp { w_gate, w_up, w_down, rot_in: false, rot_down: false });
+            }
+            (wg, wu, wd, ne, nff, nemb)
+        } else if let Some(sw) = find_switch_mlp_prefix(src, p, li) {
             let gp = format!("{sw}.gate_proj");
             let up = format!("{sw}.up_proj");
             let dp = format!("{sw}.down_proj");
@@ -936,7 +947,9 @@ pub fn load_stacked_moe_hf(
             let n_exp = if cfg.n_expert > 0 { cfg.n_expert } else { router.n_out };
             src.load_safetensors_experts_unfused_q4(&format!("{p}.mlp.experts"), n_exp)?
         };
-    let shared = if src.has_tensor(&format!("{p}.mlp.shared_expert.gate_proj.weight")) {
+    let shared = if let Some(sh) = tfq_shared {
+        Some(sh)
+    } else if src.has_tensor(&format!("{p}.mlp.shared_expert.gate_proj.weight")) {
         Some(DenseMlp {
             w_gate: src.load_linear_gpu(&format!("{p}.mlp.shared_expert.gate_proj.weight"), None, lin_fmt)?,
             w_up: src.load_linear_gpu(&format!("{p}.mlp.shared_expert.up_proj.weight"), None, lin_fmt)?,

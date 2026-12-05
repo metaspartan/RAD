@@ -37,9 +37,11 @@ RAD natively supports dense, MoE, hybrid SSM/DeltaNet/ShortConv, vision-language
 - **K-Quants & I-Quants:** `Q2_K`, `Q3_K`, `IQ2_XXS`, `IQ2_XS`, `IQ2_S`, `IQ3_XXS`, `IQ3_S`, `Q4_0`, `Q4_K_M`, `Q4_K_XL`, `Q5_K`, `Q6_K`, `Q8_0`, `IQ4_NL`, `IQ4_XS`
 - **Floating-Point & Microscaling:** `MXFP4`, `NVFP4`, `FP8`, `BF16`, `F16`, `F32`
 
-### Safetensors & EXL3
+### Safetensors, TensorFold (`TFQ`), MLX & EXL3
 
-- **Safetensors:** `BF16`, `F16`, `F32`, block-scaled `FP8`, `MXFP4`, `NVFP4`, `MLX 2/3/4/5/6/8-bit`
+- **Safetensors:** `BF16`, `F16`, `F32`, block-scaled `FP8`, `MXFP4`, `NVFP4`, `JANGHT` (`JANGHT2.3`/`3.0`/`JANG_4M`), `QTIP` trellis (`trymirai`)
+- **Universal MLX (All Platforms: Metal, ROCm, CUDA):** `2/3/4/5/6/8-bit` affine (unrolled 4-bit/8-bit fast paths), plus `mxfp4` and `nvfp4` across both 2D linears and 3D `switch_mlp` MoE experts
+- **TensorFold `TFQ` (`.tffp6`, All Platforms: Metal, ROCm, CUDA):** Normative `TFP6` v6 shard parser (`XXH64` verification, pure-ALU `IH-4` SWAR 32-lane decoder across all 10 bitrates `1.5-6.0 bpw`, `FLAG_PER_ROWBLK_RATE`, 2D Sylvester `FWHT-128`, `su`/`sv` scaling, multi-threaded Q4_0 SoA GPU packing for `moe_L*.tffp6` + CPU-mmap PLE)
 - **EXL3:** 2/3/4/5/6-bit `mul1` Tensor Core MMA (`sm_121`)
 
 ## Ollama-Style Model Aliases & Auto-Download (`rad pull` / `rad serve <alias>`)
@@ -98,6 +100,7 @@ rad imagine qwen-image-2.1-turbo "A neon sign reading QWEN 2.1 RAD" -o out.png
 | **Inkling-2-Mini DFlash 2 Drafter** | *(auto-pulled with `inkling-2-mini`)* | [incoai/Inkling-2-Mini-DFlash2](https://huggingface.co/incoai/Inkling-2-Mini-DFlash2) | `rad pull incoai/Inkling-2-Mini-DFlash2` |
 | **DeepSeek-V4.1-Flash-1017 EXL3 (`2.9 bpw`)** | *(EXL3 `rad-dsv41`)* | [LibertAIDAI/DeepSeek-V4.1-Flash-1017-EXL3-2.9bpw](https://huggingface.co/LibertAIDAI/DeepSeek-V4.1-Flash-1017-EXL3-2.9bpw) | `hf download LibertAIDAI/DeepSeek-V4.1-Flash-1017-EXL3-2.9bpw` |
 | **Qwen4-35B-A3B (`qwen4_moe`, GGUF & MLX `oQ4e-mtp`)** | `qwen4-35b-a3b` / `qwen4-35b-a3b-oq4e-mtp` | [unsloth/Qwen4-35B-A3B-GGUF](https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF) & [mlx-community/Qwen4-35B-A3B-oQ4e-mtp](https://huggingface.co/mlx-community/Qwen4-35B-A3B-oQ4e-mtp) | `rad serve qwen4-35b-a3b --ctx 1048576 --kv-cache tq3` |
+| **Qwen4-35B-A3B TensorFold `TFQ` (`2.00bpw` / `3.00bpw`)** | `qwen4-35b-a3b-tfq-micro` / `qwen4-35b-a3b-tfq-balanced` | [TensorFold/Qwen4-35B-A3B-TFQ-Micro-2.00bpw](https://huggingface.co/TensorFold/Qwen4-35B-A3B-TFQ-Micro-2.00bpw) | `rad serve qwen4-35b-a3b-tfq-micro --suffix --kv-cache tq3` |
 | **Qwen3.8-Flash-Next (125B-A6B, `qwen4exp` GGUF)** | `qwen3.8-flash-next` | [unsloth/Qwen3.8-Flash-Next-GGUF](https://huggingface.co/unsloth/Qwen3.8-Flash-Next-GGUF) | `rad serve qwen3.8-flash-next` |
 | **Qwen3.8-27B + UBTree / Native MTP** | `qwen3.8-27b` | [unsloth/Qwen3.8-27B-GGUF](https://huggingface.co/unsloth/Qwen3.8-27B-GGUF) + [inclusionAI/Qwen3.8-27B-UBTree](https://huggingface.co/inclusionAI/Qwen3.8-27B-UBTree) | `rad serve qwen3.8-27b` |
 | **Qwen3.6-35B-A3B (256x8 MoE + DFlash/MTP)** | `qwen3.6-35b-a3b` | [unsloth/Qwen3.6-35B-A3B-GGUF](https://huggingface.co/unsloth/Qwen3.6-35B-A3B-GGUF) + [z-lab/Qwen3.6-35B-A3B-DFlash](https://huggingface.co/z-lab/Qwen3.6-35B-A3B-DFlash) | `rad serve qwen3.6-35b-a3b` |

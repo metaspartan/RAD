@@ -20,7 +20,21 @@ Measured on a single AMD Radeon AI PRO R9700 (`32 GB`), `RAD v0.57.0`, `max_toke
 | `18K` (`17,851`) | `4,811 tok/s` | `3.71 s` | `122.6 tok/s` | `166.2 tok/s` | **`174.8 tok/s`** | `161.3 tok/s` |
 | `35K` (`34,851`) | `3,981 tok/s` | `8.75 s` | `102.0 tok/s` | **`166.1 tok/s`** | `148.2 tok/s` | `129.2 tok/s` |
 | `71K` (`70,851`) | `2,926 tok/s` | `24.22 s` | `71.5 tok/s` | `131.2 tok/s` | **`136.6 tok/s`** | `105.2 tok/s` |
-| **`124K` (`124,090`)** | `2,086 tok/s` | `59.49 s` | **`54.6 tok/s`** (`5.5x` vs prev) | **`111.0 tok/s`** (`2.29x` vs prev) | **`130.4 tok/s`** (`2.27x` vs prev) | `84.4 tok/s` |
+| **`124K` (`124,090`)** | `2,086 tok/s` | `59.49 s` | **`54.6 tok/s`** (`5.5x` vs prev) | **`111.0 tok/s`** (`2.29x` vs prev) | **`130.4 tok/s`** (`2.27x` vs prev) | `84.4 tok/s` -> **`102.9 tok/s`** (`v0.58.0`) |
+
+### `v0.58.0`: Adaptive Suffix Speculator, Cross-Request Corpus, TQ3 Split-KV WMMA & Multi-Turn Agentic Build
+
+Measured across AMD Radeon AI PRO R9700 (`Qwen4-35B-A3B UD-Q4_K_M`, `--kv-cache tq3`) and Apple M4 Pro (`Inkling-2-Mini UD-Q4_K_XL`, Metal), pairing vLLM `#60339`-style variable-length suffix matching (`max_depth=64`), a worker-wide `262K`-token cross-request suffix corpus with exact-fraction voting, online Laplace-smoothed adaptive survival trimming, coalesced warp-load TQ3 Split-KV WMMA, and multi-turn turn-checkpoint prefix caching (saving snapshots right before `<|im_start|>assistant` so multi-turn conversations reuse 94%-99% of prior context even with DFlash 2 and non-greedy sampling):
+
+| Hardware & Workload | Baseline (`--no-spec` / `v0.57.0`) | `v0.58.0` Result | Gain |
+| --- | ---: | ---: | ---: |
+| **R9700 `Qwen4-35B-A3B` Standalone `--suffix` (0-VRAM) Edit #1 / #2** | `154.3` / `156.0 tok/s` | **`196.1`** / **`396.2 tok/s`** | **`+27.0%` / `2.54x`** (`0 MB` extra VRAM) |
+| **R9700 `Qwen4-35B-A3B` Hybrid `DFlash 2 + Suffix` Code Edit #1 / #2** | `154.3` / `156.0 tok/s` | **`394.3`** / **`394.1 tok/s`** | **`2.56x`** (`121 ms` TTFT) |
+| **R9700 `Qwen4-35B-A3B` Sampled (`temp=0.6`) DFlash 2 `2K` + Turn-CP Hit** | `~115 tok/s` / `394 ms` | **`209.6 tok/s`** / **`49.8 ms` TTFT** | **`+82%` decode / `7.6x` TTFT** |
+| **R9700 `Qwen4-35B-A3B` TQ3 DFlash 2 `35K` / `124K` + Turn-2 Prefix Hit** | `129.2` / `84.4 tok/s` (`40.7 s` TTFT) | **`149.8`** / **`102.9 tok/s`** (**`0.73 s`** Turn-2 TTFT) | **`+21.9%` @ 124K / `55.6x` Turn-2 TTFT** |
+| **R9700 `Qwen4-35B-A3B` Multi-User `B=2` / `B=4` (`TQ3 KV`)** | `B=1` single-slot | **`195.9`** (`104.7/u`) / **`292.8 tok/s`** (`79.8/u`) | Split-KV WMMA multi-user TQ3 |
+| **R9700 `Qwen4-35B-A3B` Live 7-Turn Agentic Website Build (`25.1K` ctx, `19.2K` gen)** | - | **`304.9 tok/s` avg** (**`381.3 tok/s` pk**, **`308.0`** @ `23.6K`) | **`94.1%-99.1%`** prefix hits (`80-459 ms` TTFT) |
+| **Apple M4 Pro `Inkling-2-Mini` Metal `--suffix` (0-VRAM) Edit #1 / #2** | `51.8` / `51.6 tok/s` | **`86.1`** / **`90.4 tok/s`** (`89.3-90.0` DFlash2+Suffix) | **`+66.2%` / `+75.2%`** (`0 MB` extra VRAM) |
 
 ## Apple M5 Max (40-Core, Metal 4 / 4.1 NAX)
 

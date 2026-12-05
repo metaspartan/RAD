@@ -967,29 +967,61 @@ pub fn dequant_mlx_affine_to_q(
                     let w_row = &w_bytes[r * words_per_row * 4..(r + 1) * words_per_row * 4];
                     let s_row = &scales_f32[r * groups_per_row..(r + 1) * groups_per_row];
                     let b_row = &biases_f32[r * groups_per_row..(r + 1) * groups_per_row];
-                    for c in 0..cols {
-                        let bit_pos = c * bits;
-                        let wi = bit_pos >> 5;
-                        let bo = bit_pos & 31;
-                        let w0 = u32::from_le_bytes([
-                            w_row[wi * 4],
-                            w_row[wi * 4 + 1],
-                            w_row[wi * 4 + 2],
-                            w_row[wi * 4 + 3],
-                        ]);
-                        let q_bits = if bo + bits <= 32 {
-                            (w0 >> bo) & mask
-                        } else {
-                            let w1 = u32::from_le_bytes([
-                                w_row[(wi + 1) * 4],
-                                w_row[(wi + 1) * 4 + 1],
-                                w_row[(wi + 1) * 4 + 2],
-                                w_row[(wi + 1) * 4 + 3],
+                    if bits == 4 && (group_size & 7) == 0 {
+                        let wpg = group_size / 8;
+                        for g in 0..groups_per_row {
+                            let sc_v = s_row[g];
+                            let bi_v = b_row[g];
+                            let c0 = g * group_size;
+                            let w0_idx = g * wpg;
+                            for wj in 0..wpg {
+                                let bo = (w0_idx + wj) * 4;
+                                let w = u32::from_le_bytes([w_row[bo], w_row[bo + 1], w_row[bo + 2], w_row[bo + 3]]);
+                                let dc = c0 + wj * 8;
+                                row_vals[dc] = ((w & 0x0f) as f32) * sc_v + bi_v;
+                                row_vals[dc + 1] = (((w >> 4) & 0x0f) as f32) * sc_v + bi_v;
+                                row_vals[dc + 2] = (((w >> 8) & 0x0f) as f32) * sc_v + bi_v;
+                                row_vals[dc + 3] = (((w >> 12) & 0x0f) as f32) * sc_v + bi_v;
+                                row_vals[dc + 4] = (((w >> 16) & 0x0f) as f32) * sc_v + bi_v;
+                                row_vals[dc + 5] = (((w >> 20) & 0x0f) as f32) * sc_v + bi_v;
+                                row_vals[dc + 6] = (((w >> 24) & 0x0f) as f32) * sc_v + bi_v;
+                                row_vals[dc + 7] = (((w >> 28) & 0x0f) as f32) * sc_v + bi_v;
+                            }
+                        }
+                    } else if bits == 8 && (group_size & 3) == 0 {
+                        for g in 0..groups_per_row {
+                            let sc_v = s_row[g];
+                            let bi_v = b_row[g];
+                            let c0 = g * group_size;
+                            for j in 0..group_size {
+                                row_vals[c0 + j] = (w_row[c0 + j] as f32) * sc_v + bi_v;
+                            }
+                        }
+                    } else {
+                        for c in 0..cols {
+                            let bit_pos = c * bits;
+                            let wi = bit_pos >> 5;
+                            let bo = bit_pos & 31;
+                            let w0 = u32::from_le_bytes([
+                                w_row[wi * 4],
+                                w_row[wi * 4 + 1],
+                                w_row[wi * 4 + 2],
+                                w_row[wi * 4 + 3],
                             ]);
-                            ((w0 >> bo) | (w1 << (32 - bo))) & mask
-                        };
-                        let g = c / group_size;
-                        row_vals[c] = (q_bits as f32) * s_row[g] + b_row[g];
+                            let q_bits = if bo + bits <= 32 {
+                                (w0 >> bo) & mask
+                            } else {
+                                let w1 = u32::from_le_bytes([
+                                    w_row[(wi + 1) * 4],
+                                    w_row[(wi + 1) * 4 + 1],
+                                    w_row[(wi + 1) * 4 + 2],
+                                    w_row[(wi + 1) * 4 + 3],
+                                ]);
+                                ((w0 >> bo) | (w1 << (32 - bo))) & mask
+                            };
+                            let g = c / group_size;
+                            row_vals[c] = (q_bits as f32) * s_row[g] + b_row[g];
+                        }
                     }
                     let d_row = &mut dst_chunk[lr * row_out_bytes..(lr + 1) * row_out_bytes];
                     for b in 0..nblk_row {

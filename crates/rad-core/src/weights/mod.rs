@@ -5,6 +5,7 @@ pub mod gpu_linear;
 pub mod iq_grids;
 pub mod jang;
 pub mod mirai;
+pub mod tfq;
 
 use anyhow::{anyhow, Result};
 use rad_gguf::GgufFile;
@@ -22,6 +23,7 @@ pub enum WeightSource {
         config: serde_json::Value,
         jang_config: serde_json::Value,
         mirai: Option<mirai::MiraiTrellisIndex>,
+        tfq: Option<tfq::TfqIndex>,
         mlx_bits: usize,
         mlx_group_size: usize,
         lora: Option<LoraStack>,
@@ -107,9 +109,11 @@ impl WeightSource {
                 .unwrap_or(serde_json::Value::Null)
         };
         let mirai = mirai::MiraiTrellisIndex::try_load(&st)?;
+        let tfq = tfq::TfqIndex::try_load(&st.dir)?;
         let q_obj = config
             .get("quantization")
-            .or_else(|| config.get("quantization_config"));
+            .or_else(|| config.get("quantization_config"))
+            .or_else(|| config.get("text_config").and_then(|tc| tc.get("quantization").or_else(|| tc.get("quantization_config"))));
         let mlx_bits = q_obj
             .and_then(|q| q.get("bits"))
             .and_then(|v| v.as_u64())
@@ -118,7 +122,14 @@ impl WeightSource {
             .and_then(|q| q.get("group_size"))
             .and_then(|v| v.as_u64())
             .unwrap_or(64) as usize;
-        Ok(Self::Safetensors { st, config, jang_config, mirai, mlx_bits, mlx_group_size, lora: lora_opt })
+        Ok(Self::Safetensors { st, config, jang_config, mirai, tfq, mlx_bits, mlx_group_size, lora: lora_opt })
+    }
+
+    pub fn tfq_index(&self) -> Option<&tfq::TfqIndex> {
+        match self {
+            Self::Safetensors { tfq, .. } => tfq.as_ref(),
+            Self::Gguf(_, _, _) => None,
+        }
     }
 
     pub fn is_gguf(&self) -> bool {
@@ -162,7 +173,8 @@ impl WeightSource {
                 let prefix = weight_name.strip_suffix(".weight").unwrap_or(weight_name);
                 let q_obj = config
                     .get("quantization")
-                    .or_else(|| config.get("quantization_config"));
+                    .or_else(|| config.get("quantization_config"))
+                    .or_else(|| config.get("text_config").and_then(|tc| tc.get("quantization").or_else(|| tc.get("quantization_config"))));
                 let try_key = |k: &str| -> Option<(usize, usize)> {
                     let sub = q_obj?.get(k)?.as_object()?;
                     let b = sub.get("bits").and_then(|v| v.as_u64()).map(|v| v as usize).unwrap_or(*mlx_bits);
@@ -633,10 +645,14 @@ impl WeightSource {
                     return Ok(GpuLinear { w: upload_bytes(&q8)?, bias, fmt: LinearFormat::Q8_0, n_out, n_in });
                 }
                 if t.dtype == "U8" && st.has_tensor(&scales_key) && !st.has_tensor(&biases_key) {
-                    let (_, sc_b) = st.tensor_bytes(&scales_key)?;
+                    let (st_sc, sc_b) = st.tensor_bytes(&scales_key)?;
                     let n_out = t.shape[0];
                     let n_in = t.shape[1] * 2;
-                    let vals = dequant::dequant_mxfp4_st_to_f32(bytes, sc_b, n_out, n_in);
+                    let vals = if st_sc.dtype == "F8_E4M3" {
+                        dequant::dequant_nvfp4_st_to_f32(bytes, sc_b, 1.0, n_out, n_in)
+                    } else {
+                        dequant::dequant_mxfp4_st_to_f32(bytes, sc_b, n_out, n_in)
+                    };
                     let q8 = dequant::quantize_f32_rows_to_q(&vals, false);
                     if target_fmt == LinearFormat::Q4_0 {
                         return Ok(GpuLinear { w: convert_q8_host_to_gpu_q4(&q8, n_out, n_in)?, bias, fmt: LinearFormat::Q4_0, n_out, n_in });
@@ -1076,8 +1092,73 @@ impl WeightSource {
         let bn = format!("{prefix}.biases");
         let (tw, bw) = st.tensor_bytes(&wn)?;
         let (ts, bs) = st.tensor_bytes(&sn)?;
+        if tw.shape.len() != 3 {
+            anyhow::bail!("expected 3D MLX switch weight for {wn}, got {:?} {}", tw.shape, tw.dtype);
+        }
+        if tw.dtype == "U8" && !st.has_tensor(&bn) {
+            let n_exp = tw.shape[0];
+            let n_out = tw.shape[1];
+            let n_in = tw.shape[2] * 2;
+            if (n_in & 31) != 0 {
+                anyhow::bail!("MLX FP4 switch MoE {wn} n_in={n_in} not divisible by 32");
+            }
+            let is_nv = ts.dtype == "F8_E4M3";
+            let exp_w_bytes = n_out * tw.shape[2];
+            let exp_s_bytes = n_out * ts.shape[2];
+            let nblk = n_in / 32;
+            let exp_q8_bytes = n_out * nblk * 34;
+            let exp_q4_bytes = n_out * q4_soa_row_bytes(nblk);
+            let dst = dev_alloc((n_exp * exp_q4_bytes).max(16))?;
+            let chunk = 32usize.min(n_exp.max(1));
+            let mut tmp_q8 = dev_alloc((chunk * exp_q8_bytes).max(16))?;
+            let mut host_q8 = vec![0u8; chunk * exp_q8_bytes];
+            let mut e0 = 0usize;
+            while e0 < n_exp {
+                let cnt = (n_exp - e0).min(chunk);
+                let active = &mut host_q8[..cnt * exp_q8_bytes];
+                let n_thr = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(4).min(8).min(cnt).max(1);
+                let per = (cnt + n_thr - 1) / n_thr;
+                std::thread::scope(|sc| {
+                    let mut rem = active;
+                    let mut cur_e = e0;
+                    let end_e = e0 + cnt;
+                    while cur_e < end_e {
+                        let take = (end_e - cur_e).min(per);
+                        let (part, rest) = rem.split_at_mut(take * exp_q8_bytes);
+                        rem = rest;
+                        let start = cur_e;
+                        cur_e += take;
+                        sc.spawn(move || {
+                            for i in 0..take {
+                                let ei = start + i;
+                                let w_sl = &bw[ei * exp_w_bytes..(ei + 1) * exp_w_bytes];
+                                let s_sl = &bs[ei * exp_s_bytes..(ei + 1) * exp_s_bytes];
+                                let f = if is_nv {
+                                    dequant::dequant_nvfp4_st_to_f32(w_sl, s_sl, 1.0, n_out, n_in)
+                                } else {
+                                    dequant::dequant_mxfp4_st_to_f32(w_sl, s_sl, n_out, n_in)
+                                };
+                                let q8 = dequant::quantize_f32_rows_to_q(&f, false);
+                                part[i * exp_q8_bytes..(i + 1) * exp_q8_bytes].copy_from_slice(&q8);
+                            }
+                        });
+                    }
+                });
+                dev_copy_from(&mut tmp_q8, &host_q8[..cnt * exp_q8_bytes], None)?;
+                unsafe {
+                    let dp = (dst.ptr as *mut u8).add(e0 * exp_q4_bytes);
+                    let rc = crate::ops::rad_q8_0_to_q4_0(std::ptr::null_mut(), tmp_q8.ptr as *const u8, dp, cnt * n_out, nblk as i32);
+                    if rc != 0 {
+                        anyhow::bail!("rad_q8_0_to_q4_0 failed for {wn} rc={rc}");
+                    }
+                    rad_hip::hipStreamSynchronize(std::ptr::null_mut());
+                }
+                e0 += cnt;
+            }
+            return Ok((dst, n_exp, n_out, n_in));
+        }
         let (tb, bb) = st.tensor_bytes(&bn)?;
-        if tw.shape.len() != 3 || tw.dtype != "U32" {
+        if tw.dtype != "U32" {
             anyhow::bail!("expected 3D U32 MLX switch weight for {wn}, got {:?} {}", tw.shape, tw.dtype);
         }
         let n_exp = tw.shape[0];

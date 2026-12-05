@@ -2,6 +2,7 @@ use anyhow::Result;
 use rad_hip::DevBuf;
 use crate::arch::standard::{StandardLlm, StdAttn};
 use crate::qwen_mtp::{MtpPrefixSnap, QwenMtpDrafter};
+use crate::ubtree::{UBTreeDrafter, UbtPrefixSnap};
 use crate::weights::{dev_alloc, dev_copy_to_host};
 
 pub struct StdPrefixSnap {
@@ -199,7 +200,8 @@ impl StandardLlm {
         start_pos: usize,
         prev_hid_host: Option<&[u8]>,
         checkpoint_pos: Option<usize>,
-    ) -> Result<(i32, DevBuf, Option<(StdPrefixSnap, Option<MtpPrefixSnap>)>)> {
+        turn_checkpoint_pos: Option<usize>,
+    ) -> Result<(i32, DevBuf, Option<(StdPrefixSnap, Option<MtpPrefixSnap>)>, Option<(StdPrefixSnap, Option<MtpPrefixSnap>)>)> {
         let total = tokens.len();
         if total == 0 || start_pos >= total {
             anyhow::bail!("invalid prefill range start_pos={start_pos} total={total}");
@@ -224,13 +226,16 @@ impl StandardLlm {
             }
         }
         let mut saved_cp: Option<(StdPrefixSnap, Option<MtpPrefixSnap>)> = None;
+        let mut saved_turn: Option<(StdPrefixSnap, Option<MtpPrefixSnap>)> = None;
         let mut off = start_pos;
         let mut last_chunk_len = 1usize;
         while off < total {
             let mut chunk = (total - off).min(self.max_batch);
-            if let Some(cp) = checkpoint_pos {
-                if off < cp && off + chunk > cp {
-                    chunk = cp - off;
+            for cp_opt in [checkpoint_pos, turn_checkpoint_pos] {
+                if let Some(cp) = cp_opt {
+                    if off < cp && off + chunk > cp {
+                        chunk = cp - off;
+                    }
                 }
             }
             let pos_ids: Vec<i32> = (off..off + chunk).map(|i| i as i32).collect();
@@ -260,8 +265,83 @@ impl StandardLlm {
                 };
                 saved_cp = Some((t_snap, m_snap));
             }
+            if turn_checkpoint_pos == Some(off) && off < total && checkpoint_pos != Some(off) {
+                let t_snap = self.save_prefix_snapshot(&tokens[..off], d_prev_hid.ptr as *const f32)?;
+                let m_snap = if let Some(md) = mtp.as_deref() {
+                    Some(md.save_prefix_snapshot(off.saturating_sub(1))?)
+                } else {
+                    None
+                };
+                saved_turn = Some((t_snap, m_snap));
+            }
         }
         let first_tok = self.compute_last_logits_and_argmax(last_chunk_len - 1)?;
-        Ok((first_tok, d_prev_hid, saved_cp))
+        Ok((first_tok, d_prev_hid, saved_cp, saved_turn))
+    }
+
+    pub fn prefill_from_pos_with_ubtree(
+        &mut self,
+        dr: &mut UBTreeDrafter,
+        tokens: &[i32],
+        start_pos: usize,
+        checkpoint_pos: Option<usize>,
+        turn_checkpoint_pos: Option<usize>,
+    ) -> Result<(i32, Option<(StdPrefixSnap, UbtPrefixSnap)>, Option<(StdPrefixSnap, UbtPrefixSnap)>)> {
+        let total = tokens.len();
+        if total == 0 || start_pos >= total {
+            anyhow::bail!("invalid prefill range start_pos={start_pos} total={total}");
+        }
+        if start_pos == 0 {
+            self.reset();
+            dr.reset();
+        }
+        let n_embd = self.cfg.n_embd;
+        let target_layer_ids = dr.target_layer_ids.clone();
+        let n_cap = target_layer_ids.len();
+        let mut saved_cp: Option<(StdPrefixSnap, UbtPrefixSnap)> = None;
+        let mut saved_turn: Option<(StdPrefixSnap, UbtPrefixSnap)> = None;
+        let mut off = start_pos;
+        let mut last_chunk_len = 1usize;
+        while off < total {
+            let mut chunk = (total - off).min(self.max_batch);
+            for cp_opt in [checkpoint_pos, turn_checkpoint_pos] {
+                if let Some(cp) = cp_opt {
+                    if off < cp && off + chunk > cp {
+                        chunk = cp - off;
+                    }
+                }
+            }
+            let pos_ids: Vec<i32> = (off..off + chunk).map(|i| i as i32).collect();
+            let mut cap: Vec<(usize, Vec<f32>)> = target_layer_ids
+                .iter()
+                .map(|&lid| (lid + 1, Vec::new()))
+                .collect();
+            self.forward_chunk_ext(Some(&tokens[off..off + chunk]), None, &pos_ids, off, None, Some(&mut cap), None)?;
+            let mut concat_feats = vec![0.0f32; chunk * n_cap * n_embd];
+            for t in 0..chunk {
+                let dst_tok = t * n_cap * n_embd;
+                for (ci, (_, buf)) in cap.iter().enumerate() {
+                    let src_off = t * n_embd;
+                    let dst_off = dst_tok + ci * n_embd;
+                    concat_feats[dst_off..dst_off + n_embd].copy_from_slice(&buf[src_off..src_off + n_embd]);
+                }
+            }
+            dr.inject_context(&concat_feats, off, chunk)?;
+            off += chunk;
+            self.pos = off;
+            last_chunk_len = chunk;
+            if checkpoint_pos == Some(off) && off < total {
+                let t_snap = self.save_prefix_snapshot(&tokens[..off], std::ptr::null())?;
+                let u_snap = dr.save_prefix_snapshot(off)?;
+                saved_cp = Some((t_snap, u_snap));
+            }
+            if turn_checkpoint_pos == Some(off) && off < total && checkpoint_pos != Some(off) {
+                let t_snap = self.save_prefix_snapshot(&tokens[..off], std::ptr::null())?;
+                let u_snap = dr.save_prefix_snapshot(off)?;
+                saved_turn = Some((t_snap, u_snap));
+            }
+        }
+        let first_tok = self.compute_last_logits_and_argmax(last_chunk_len - 1)?;
+        Ok((first_tok, saved_cp, saved_turn))
     }
 }

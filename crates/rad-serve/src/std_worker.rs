@@ -1,4 +1,7 @@
-use rad_core::{ArchKind, MtpPrefixSnap, QwenMtpDrafter, StandardLlm, StdPrefixSnap, SuffixIndex, UBTreeDrafter};
+use rad_core::{
+    AdaptiveSuffixStats, ArchKind, MtpPrefixSnap, QwenMtpDrafter, StandardLlm, StdPrefixSnap,
+    SuffixCorpus, SuffixIndex, UBTreeDrafter, UbtPrefixSnap,
+};
 use std::sync::atomic::Ordering;
 use std::sync::Arc;
 use std::time::Instant;
@@ -325,6 +328,7 @@ struct StdActiveSlot {
 struct PrefixEntry {
     target: StdPrefixSnap,
     mtp: Option<MtpPrefixSnap>,
+    ubt: Option<UbtPrefixSnap>,
 }
 
 fn find_system_checkpoint(prompt_ids: &[i32], stop_ids: &[i32]) -> Option<usize> {
@@ -355,17 +359,38 @@ fn find_system_checkpoint(prompt_ids: &[i32], stop_ids: &[i32]) -> Option<usize>
     best
 }
 
+fn find_turn_checkpoint(prompt_ids: &[i32], stop_ids: &[i32]) -> Option<usize> {
+    let n = prompt_ids.len();
+    if n < 72 || stop_ids.is_empty() {
+        return None;
+    }
+    let mut i = n.saturating_sub(2);
+    while i >= 64 {
+        if stop_ids.contains(&prompt_ids[i]) && i + 1 < n {
+            return Some(i + 1);
+        }
+        i -= 1;
+    }
+    None
+}
+
 fn pick_prefix_entry<'a>(
     sys_snaps: &'a [PrefixEntry],
     last_snap: &'a Option<PrefixEntry>,
     prompt_ids: &[i32],
     need_mtp: bool,
+    need_ubt: bool,
 ) -> Option<&'a PrefixEntry> {
     let n = prompt_ids.len();
     let mut best: Option<&PrefixEntry> = None;
     for cand in last_snap.iter().chain(sys_snaps.iter()) {
         let len = cand.target.tokens.len();
-        if len >= 64 && len < n && (!need_mtp || cand.mtp.is_some()) && prompt_ids.starts_with(&cand.target.tokens) {
+        if len >= 64
+            && len < n
+            && (!need_mtp || cand.mtp.is_some())
+            && (!need_ubt || cand.ubt.is_some())
+            && prompt_ids.starts_with(&cand.target.tokens)
+        {
             if best.map(|b| len > b.target.tokens.len()).unwrap_or(true) {
                 best = Some(cand);
             }
@@ -446,9 +471,11 @@ fn load_std_engine_bundle(spec: &StdReloadSpec, want_seqs: usize) -> anyhow::Res
     } else {
         None
     };
+    let force_suffix = std::env::var("RAD_SUFFIX_SPEC").map(|v| v == "1").unwrap_or(false);
     let suffix_enabled = ubtree.is_none()
         && mtp.is_none()
         && engine.supports_suffix_spec()
+        && (spec.use_spec || force_suffix)
         && std::env::var("RAD_SUFFIX_SPEC").map(|v| v != "0").unwrap_or(true);
     let max_seqs = engine.enable_multi(want_seqs).unwrap_or(1);
     Ok(LoadedStdEngine { engine, ubtree, mtp, max_seqs, suffix_enabled })
@@ -473,9 +500,11 @@ pub(crate) fn run_standard_worker(
         .and_then(|s| s.parse::<usize>().ok())
         .unwrap_or(16)
         .clamp(1, 16);
+    let force_suffix = std::env::var("RAD_SUFFIX_SPEC").map(|v| v == "1").unwrap_or(false);
     let suffix_enabled = ubtree.is_none()
         && mtp.is_none()
         && engine.supports_suffix_spec()
+        && (reload_spec.use_spec || force_suffix)
         && std::env::var("RAD_SUFFIX_SPEC").map(|v| v != "0").unwrap_or(true);
     let max_seqs = engine.enable_multi(want_seqs).unwrap_or(1);
     let mut loaded: Option<LoadedStdEngine> = Some(LoadedStdEngine {
@@ -490,12 +519,18 @@ pub(crate) fn run_standard_worker(
     let mut pending: Vec<GenJob> = Vec::new();
     let mut sys_snaps: Vec<PrefixEntry> = Vec::new();
     let mut last_snap: Option<PrefixEntry> = None;
+    let mut suffix_corpus: Option<SuffixCorpus> = SuffixCorpus::from_env();
+    let mut suffix_stats = AdaptiveSuffixStats::new();
     let mut last_active = Instant::now();
 
     loop {
         if ui.take_clear_cache() {
             sys_snaps.clear();
             last_snap = None;
+            if let Some(ref mut c) = suffix_corpus {
+                c.reset();
+            }
+            suffix_stats.reset();
             ui.set_prefix_cache_stats(0, 0);
         }
         metrics.requests_active.store(active.len() as i64, Ordering::Relaxed);
@@ -615,16 +650,90 @@ pub(crate) fn run_standard_worker(
             let mut ubtree_synced = false;
             let mut mtp_synced = false;
             let mut cached_n = 0usize;
-            let mut cur_tok = if seq == 0 && greedy && active.is_empty() && runtime_spec_enabled && ubtree.is_some() {
+            let mut cur_tok = if seq == 0
+                && !job.json_grammar
+                && active.is_empty()
+                && runtime_spec_enabled
+                && ubtree.as_ref().map(|dr| prompt_n + 64 < dr.max_ctx).unwrap_or(false)
+            {
                 let dr = ubtree.as_mut().unwrap();
-                dr.reset();
-                match engine.prefill_with_capture(&job.prompt_ids, &dr.target_layer_ids) {
-                    Ok((t, feats)) => {
-                        if dr.inject_context(&feats, 0, prompt_n).is_ok() {
-                            dr.index_prompt(&job.prompt_ids, t);
-                            ubtree_synced = true;
+                let mut start_pos = 0usize;
+                if prefix_cache_enabled {
+                    if let Some(hit) = pick_prefix_entry(&sys_snaps, &last_snap, &job.prompt_ids, false, true) {
+                        if engine.restore_prefix_snapshot(&hit.target).is_ok() {
+                            if let Some(ref us) = hit.ubt {
+                                if dr.restore_prefix_snapshot(us).is_ok() {
+                                    start_pos = hit.target.tokens.len();
+                                    cached_n = start_pos;
+                                    metrics.prefix_cache_hits_total.fetch_add(1, Ordering::Relaxed);
+                                    metrics.prefix_cache_tokens_saved_total.fetch_add(start_pos as u64, Ordering::Relaxed);
+                                }
+                            }
                         }
-                        t
+                    }
+                }
+                let mut stop_cand = engine.cfg.eos_token_ids.clone();
+                stop_cand.extend_from_slice(&[248046, 151645, 128009]);
+                let cp_pos = if prefix_cache_enabled {
+                    find_system_checkpoint(&job.prompt_ids, &stop_cand).filter(|&cp| cp > start_pos)
+                } else {
+                    None
+                };
+                let turn_cp_raw = if prefix_cache_enabled && prompt_n <= 262144 {
+                    find_turn_checkpoint(&job.prompt_ids, &stop_cand)
+                } else {
+                    None
+                };
+                let turn_cp = turn_cp_raw.filter(|&cp| cp > start_pos && Some(cp) != cp_pos);
+                match engine.prefill_from_pos_with_ubtree(dr, &job.prompt_ids, start_pos, cp_pos, turn_cp) {
+                    Ok((t_arg, saved_cp, saved_turn)) => {
+                        if let Some((ts, us)) = saved_cp {
+                            push_sys_snap(&mut sys_snaps, PrefixEntry { target: ts, mtp: None, ubt: Some(us) });
+                        }
+                        if let Some((ts, us)) = saved_turn {
+                            let keep_last = last_snap
+                                .as_ref()
+                                .map(|l| ts.tokens.len() >= 1024 || l.target.tokens.len() < 4096)
+                                .unwrap_or(true);
+                            if keep_last {
+                                last_snap = Some(PrefixEntry { target: ts, mtp: None, ubt: Some(us) });
+                            }
+                        } else if prefix_cache_enabled && turn_cp_raw.is_none() && prompt_n >= 128 && prompt_n <= 262144 {
+                            let keep_last = last_snap
+                                .as_ref()
+                                .map(|l| prompt_n >= 1024 || l.target.tokens.len() < 4096)
+                                .unwrap_or(true);
+                            if keep_last {
+                                if let (Ok(ts), Ok(us)) = (
+                                    engine.save_prefix_snapshot(&job.prompt_ids, std::ptr::null()),
+                                    dr.save_prefix_snapshot(prompt_n),
+                                ) {
+                                    last_snap = Some(PrefixEntry { target: ts, mtp: None, ubt: Some(us) });
+                                }
+                            }
+                        }
+                        let first = if greedy {
+                            t_arg
+                        } else if (job.sampling.repetition_penalty - 1.0).abs() < 1e-4 {
+                            let sd = job.sampling.seed;
+                            job.sampling.seed = sd.wrapping_add(1);
+                            engine
+                                .sample_last_logits_gpu(
+                                    job.sampling.temperature,
+                                    job.sampling.top_k as i32,
+                                    job.sampling.top_p,
+                                    job.sampling.min_p,
+                                    sd,
+                                )
+                                .unwrap_or(t_arg)
+                        } else if let Ok(logits) = engine.copy_logits() {
+                            sample_from_logits(&logits, &[], &mut job.sampling)
+                        } else {
+                            t_arg
+                        };
+                        dr.index_prompt(&job.prompt_ids, first);
+                        ubtree_synced = true;
+                        first
                     }
                     Err(e) => {
                         let msg = format!("prefill error: {e}");
@@ -641,7 +750,7 @@ pub(crate) fn run_standard_worker(
                 let mut start_pos = 0usize;
                 let mut prev_hid: Option<Vec<u8>> = None;
                 if prefix_cache_enabled {
-                    if let Some(hit) = pick_prefix_entry(&sys_snaps, &last_snap, &job.prompt_ids, true) {
+                    if let Some(hit) = pick_prefix_entry(&sys_snaps, &last_snap, &job.prompt_ids, true, false) {
                         if engine.restore_prefix_snapshot(&hit.target).is_ok() {
                             if let Some(ref ms) = hit.mtp {
                                 if md.restore_prefix_snapshot(ms).is_ok() {
@@ -662,12 +771,26 @@ pub(crate) fn run_standard_worker(
                 } else {
                     None
                 };
-                match engine.prefill_from_pos_with_mtp(Some(md), &job.prompt_ids, start_pos, prev_hid.as_deref(), cp_pos) {
-                    Ok((t_arg, d_last_hid, saved_cp)) => {
+                let turn_cp_raw = if prefix_cache_enabled && prompt_n <= 262144 {
+                    find_turn_checkpoint(&job.prompt_ids, &stop_cand)
+                } else {
+                    None
+                };
+                let turn_cp = turn_cp_raw.filter(|&cp| cp > start_pos && Some(cp) != cp_pos);
+                match engine.prefill_from_pos_with_mtp(Some(md), &job.prompt_ids, start_pos, prev_hid.as_deref(), cp_pos, turn_cp) {
+                    Ok((t_arg, d_last_hid, saved_cp, saved_turn)) => {
                         if let Some((ts, ms)) = saved_cp {
-                            push_sys_snap(&mut sys_snaps, PrefixEntry { target: ts, mtp: ms });
+                            push_sys_snap(&mut sys_snaps, PrefixEntry { target: ts, mtp: ms, ubt: None });
                         }
-                        if prefix_cache_enabled && prompt_n >= 128 && prompt_n <= 262144 {
+                        if let Some((ts, ms)) = saved_turn {
+                            let keep_last = last_snap
+                                .as_ref()
+                                .map(|l| ts.tokens.len() >= 1024 || l.target.tokens.len() < 4096)
+                                .unwrap_or(true);
+                            if keep_last {
+                                last_snap = Some(PrefixEntry { target: ts, mtp: ms, ubt: None });
+                            }
+                        } else if prefix_cache_enabled && turn_cp_raw.is_none() && prompt_n >= 128 && prompt_n <= 262144 {
                             let keep_last = last_snap
                                 .as_ref()
                                 .map(|l| prompt_n >= 1024 || l.target.tokens.len() < 4096)
@@ -677,7 +800,7 @@ pub(crate) fn run_standard_worker(
                                     engine.save_prefix_snapshot(&job.prompt_ids, d_last_hid.ptr as *const f32),
                                     md.save_prefix_snapshot(prompt_n.saturating_sub(1)),
                                 ) {
-                                    last_snap = Some(PrefixEntry { target: ts, mtp: Some(ms) });
+                                    last_snap = Some(PrefixEntry { target: ts, mtp: Some(ms), ubt: None });
                                 }
                             }
                         }
@@ -718,7 +841,7 @@ pub(crate) fn run_standard_worker(
                 }
             } else if seq == 0 && active.is_empty() && prefix_cache_enabled {
                 let mut start_pos = 0usize;
-                if let Some(hit) = pick_prefix_entry(&sys_snaps, &last_snap, &job.prompt_ids, false) {
+                if let Some(hit) = pick_prefix_entry(&sys_snaps, &last_snap, &job.prompt_ids, false, false) {
                     if engine.restore_prefix_snapshot(&hit.target).is_ok() {
                         start_pos = hit.target.tokens.len();
                         cached_n = start_pos;
@@ -729,14 +852,22 @@ pub(crate) fn run_standard_worker(
                 let mut stop_cand = engine.cfg.eos_token_ids.clone();
                 stop_cand.extend_from_slice(&[248046, 151645, 128009]);
                 let cp_pos = find_system_checkpoint(&job.prompt_ids, &stop_cand).filter(|&cp| cp > start_pos);
-                match engine.prefill_from_pos_with_mtp(None, &job.prompt_ids, start_pos, None, cp_pos) {
-                    Ok((t, d_last_hid, saved_cp)) => {
+                let turn_cp_raw = if prompt_n <= 131072 {
+                    find_turn_checkpoint(&job.prompt_ids, &stop_cand)
+                } else {
+                    None
+                };
+                let turn_cp = turn_cp_raw.filter(|&cp| cp > start_pos && Some(cp) != cp_pos);
+                match engine.prefill_from_pos_with_mtp(None, &job.prompt_ids, start_pos, None, cp_pos, turn_cp) {
+                    Ok((t, d_last_hid, saved_cp, saved_turn)) => {
                         if let Some((ts, ms)) = saved_cp {
-                            push_sys_snap(&mut sys_snaps, PrefixEntry { target: ts, mtp: ms });
+                            push_sys_snap(&mut sys_snaps, PrefixEntry { target: ts, mtp: ms, ubt: None });
                         }
-                        if prompt_n >= 128 && prompt_n <= 131072 {
+                        if let Some((ts, _)) = saved_turn {
+                            last_snap = Some(PrefixEntry { target: ts, mtp: None, ubt: None });
+                        } else if turn_cp_raw.is_none() && prompt_n >= 128 && prompt_n <= 131072 {
                             if let Ok(ts) = engine.save_prefix_snapshot(&job.prompt_ids, d_last_hid.ptr as *const f32) {
-                                last_snap = Some(PrefixEntry { target: ts, mtp: None });
+                                last_snap = Some(PrefixEntry { target: ts, mtp: None, ubt: None });
                             }
                         }
                         t
@@ -752,7 +883,20 @@ pub(crate) fn run_standard_worker(
                     }
                 }
             } else {
-                match engine.prefill_seq(seq, &job.prompt_ids) {
+                let mut res_opt: Option<anyhow::Result<i32>> = None;
+                if prefix_cache_enabled {
+                    if let Some(hit) = pick_prefix_entry(&sys_snaps, &last_snap, &job.prompt_ids, false, false) {
+                        let c_len = hit.target.tokens.len();
+                        let r = engine.prefill_seq_with_prefix(seq, &job.prompt_ids, &hit.target);
+                        if r.is_ok() {
+                            cached_n = c_len;
+                            metrics.prefix_cache_hits_total.fetch_add(1, Ordering::Relaxed);
+                            metrics.prefix_cache_tokens_saved_total.fetch_add(c_len as u64, Ordering::Relaxed);
+                        }
+                        res_opt = Some(r);
+                    }
+                }
+                match res_opt.unwrap_or_else(|| engine.prefill_seq(seq, &job.prompt_ids)) {
                     Ok(t) => t,
                     Err(e) => {
                         let msg = format!("prefill error: {e}");
@@ -765,7 +909,7 @@ pub(crate) fn run_standard_worker(
                     }
                 }
             };
-            if !greedy && !mtp_synced {
+            if !greedy && !mtp_synced && !ubtree_synced {
                 if grammar.is_none() && (job.sampling.repetition_penalty - 1.0).abs() < 1e-4 && seq == 0 {
                     let sd = job.sampling.seed;
                     job.sampling.seed = sd.wrapping_add(1);
@@ -842,6 +986,11 @@ pub(crate) fn run_standard_worker(
         let mut keep: Vec<StdActiveSlot> = Vec::with_capacity(active.len());
         for mut slot in active.drain(..) {
             if engine.is_eos(slot.cur_tok) {
+                if let Some(ref mut c) = suffix_corpus {
+                    if slot.recent.len() >= 4 {
+                        c.ingest_document(&slot.job.prompt_ids, &slot.recent);
+                    }
+                }
                 let dec_ms = slot.started_at.elapsed().as_secs_f64() * 1000.0;
                 metrics.decode_us_total.fetch_add((dec_ms * 1000.0) as u64, Ordering::Relaxed);
                 ui.on_slot_finish(slot.seq, slot.job.req_uid, slot.job.endpoint, &model_name, slot.prompt_n, slot.cached_n, slot.emitted, slot.pp_ms, dec_ms, "stop");
@@ -867,6 +1016,11 @@ pub(crate) fn run_standard_worker(
                 ui.on_slot_decode_progress(slot.seq, slot.emitted, engine.seq_pos(slot.seq), dec_ms, 0, 0);
             }
             if slot.grammar.as_ref().map(|g| g.is_complete()).unwrap_or(false) {
+                if let Some(ref mut c) = suffix_corpus {
+                    if slot.recent.len() >= 4 {
+                        c.ingest_document(&slot.job.prompt_ids, &slot.recent);
+                    }
+                }
                 let dec_ms = slot.started_at.elapsed().as_secs_f64() * 1000.0;
                 metrics.decode_us_total.fetch_add((dec_ms * 1000.0) as u64, Ordering::Relaxed);
                 ui.on_slot_finish(slot.seq, slot.job.req_uid, slot.job.endpoint, &model_name, slot.prompt_n, slot.cached_n, slot.emitted, slot.pp_ms, dec_ms, "stop");
@@ -876,6 +1030,11 @@ pub(crate) fn run_standard_worker(
                 continue;
             }
             if slot.emitted >= slot.job.max_tokens || engine.seq_pos(slot.seq) >= engine.max_ctx - 1 {
+                if let Some(ref mut c) = suffix_corpus {
+                    if slot.recent.len() >= 4 {
+                        c.ingest_document(&slot.job.prompt_ids, &slot.recent);
+                    }
+                }
                 let dec_ms = slot.started_at.elapsed().as_secs_f64() * 1000.0;
                 metrics.decode_us_total.fetch_add((dec_ms * 1000.0) as u64, Ordering::Relaxed);
                 ui.on_slot_finish(slot.seq, slot.job.req_uid, slot.job.endpoint, &model_name, slot.prompt_n, slot.cached_n, slot.emitted, slot.pp_ms, dec_ms, "length");
@@ -897,22 +1056,43 @@ pub(crate) fn run_standard_worker(
             let dr = ubtree.as_mut().unwrap();
             let slot = &mut active[0];
             let n_nodes = if ubtree_nodes >= 2 { ubtree_nodes } else { dr.default_tree_nodes };
-            let avail_ctx = engine.max_ctx.saturating_sub(engine.pos + 2);
+            let avail_ctx = engine.max_ctx.min(dr.max_ctx).saturating_sub(engine.pos + 2);
             if avail_ctx >= 4 && slot.emitted + 1 < slot.job.max_tokens {
                 let eff_nodes = n_nodes.min(avail_ctx);
+                let sample_cfg = if slot.greedy {
+                    None
+                } else {
+                    let sd = slot.job.sampling.seed;
+                    slot.job.sampling.seed = sd.wrapping_add(eff_nodes as u64 + 8);
+                    Some((
+                        slot.job.sampling.temperature,
+                        slot.job.sampling.top_k as i32,
+                        slot.job.sampling.top_p,
+                        slot.job.sampling.min_p,
+                        sd,
+                    ))
+                };
                 let step_res = (|| -> anyhow::Result<(Vec<i32>, Vec<i32>, i32)> {
-                    let prop = if let Some(sp) = dr.propose_suffix(slot.cur_tok, eff_nodes.max(17) - 1) {
+                    let mut used_suffix = false;
+                    let prop = if let Some(sp) = dr.propose_suffix_adaptive(
+                        slot.cur_tok,
+                        suffix_corpus.as_ref(),
+                        &suffix_stats,
+                        eff_nodes.max(17) - 1,
+                    ) {
+                        used_suffix = true;
                         sp
                     } else {
                         dr.draft_tree(slot.cur_tok, &mut engine, eff_nodes)?
                     };
                     let pos0 = engine.pos;
-                    let preds = engine.verify_ubtree(
+                    let preds = engine.verify_ubtree_sampled(
                         &prop.tokens,
                         &prop.parents,
                         &prop.depths,
                         &prop.anc,
                         &dr.target_layer_ids,
+                        sample_cfg,
                     )?;
                     let mut path: Vec<i32> = Vec::with_capacity(dr.block_size.max(prop.tokens.len()));
                     let mut extra: Vec<i32> = Vec::with_capacity(dr.block_size.max(prop.tokens.len()));
@@ -939,6 +1119,9 @@ pub(crate) fn run_standard_worker(
                             last_pred = pred;
                             break;
                         }
+                    }
+                    if used_suffix {
+                        dr.observe_suffix_verdict(&mut suffix_stats, extra.len());
                     }
                     engine.commit_ubtree_async(&path)?;
                     dr.inject_accepted_path_dev(&engine, &path, pos0)?;
@@ -1019,7 +1202,13 @@ pub(crate) fn run_standard_worker(
                     ))
                 };
                 let step_res = (|| -> anyhow::Result<(Vec<i32>, i32)> {
-                    let drafts = if let Some(suf) = md.propose_suffix(eff_d.max(16).min(avail_ctx - 1).min(rem_tok)) {
+                    let mut used_suffix = false;
+                    let drafts = if let Some(suf) = md.propose_suffix_adaptive(
+                        suffix_corpus.as_ref(),
+                        &suffix_stats,
+                        eff_d.max(16).min(avail_ctx - 1).min(rem_tok),
+                    ) {
+                        used_suffix = true;
                         suf
                     } else {
                         md.sync_and_draft_chain(&mut engine, &[], std::ptr::null(), md.mtp_pos, eff_d, sample_cfg)?
@@ -1043,6 +1232,9 @@ pub(crate) fn run_standard_worker(
                         } else {
                             break;
                         }
+                    }
+                    if used_suffix {
+                        md.observe_suffix_verdict(&mut suffix_stats, extra.len());
                     }
                     let last_pred = preds[n_acc - 1];
                     let path: Vec<i32> = (0..n_acc as i32).collect();
@@ -1113,7 +1305,11 @@ pub(crate) fn run_standard_worker(
             let rem_tok = slot.job.max_tokens.saturating_sub(slot.emitted);
             if avail_ctx >= 4 && rem_tok >= 2 {
                 let max_draft = 15usize.min(avail_ctx - 1).min(rem_tok);
-                if let Some(drafts) = slot.suffix.as_ref().and_then(|si| si.propose(max_draft)) {
+                let draft_opt = slot.suffix.as_mut().and_then(|si| {
+                    si.propose_adaptive(suffix_corpus.as_ref(), &suffix_stats, max_draft, 2, 0.12, 0.0)
+                });
+                if let Some(draft) = draft_opt {
+                    let drafts = draft.tokens;
                     let sample_cfg = if slot.greedy {
                         None
                     } else {
@@ -1165,6 +1361,7 @@ pub(crate) fn run_standard_worker(
                             metrics.spec_rounds_total.fetch_add(1, Ordering::Relaxed);
                             metrics.spec_accepted_tokens_total.fetch_add(round_acc, Ordering::Relaxed);
                             if let Some(ref mut si) = slot.suffix {
+                                si.observe_verdict(&mut suffix_stats, extra.len());
                                 si.extend(&extra);
                                 si.push(last_pred);
                             }

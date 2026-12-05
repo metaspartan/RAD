@@ -771,9 +771,23 @@ fn parse_qwen_xml_tool_call(body: &str, allowed_tools: &[String], cid: String) -
         let mut cursor = body_slice;
         while let Some(p_pos) = cursor.find("<parameter=") {
             let p_rest = &cursor[p_pos + "<parameter=".len()..];
-            let Some(p_name_end) = p_rest.find('>') else { break };
-            let key = p_rest[..p_name_end].trim().trim_matches('"').trim_matches('\'').to_string();
-            let val_start = &p_rest[p_name_end + 1..];
+            let p_nl = p_rest.find('\n');
+            let p_gt = p_rest.find('>');
+            let (key, val_start) = match (p_nl, p_gt) {
+                (Some(nl), Some(gt)) if nl < gt => (
+                    p_rest[..nl].trim().trim_matches('"').trim_matches('\'').to_string(),
+                    &p_rest[nl + 1..],
+                ),
+                (_, Some(gt)) => (
+                    p_rest[..gt].trim().trim_matches('"').trim_matches('\'').to_string(),
+                    &p_rest[gt + 1..],
+                ),
+                (Some(nl), None) => (
+                    p_rest[..nl].trim().trim_matches('"').trim_matches('\'').to_string(),
+                    &p_rest[nl + 1..],
+                ),
+                (None, None) => break,
+            };
             let (raw_val, next_cursor) = if let Some(p_end) = val_start.find("</parameter>") {
                 (&val_start[..p_end], &val_start[p_end + "</parameter>".len()..])
             } else {

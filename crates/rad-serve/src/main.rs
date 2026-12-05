@@ -126,6 +126,7 @@ pub(crate) fn print_usage() {
     println!("      --ubtree-nodes <N>         UBTree verification node budget (2..64, 0=checkpoint default) [env: RAD_UBTREE_NODES]");
     println!("      --mtp <PATH>               Native Qwen3.8/3.5/3.6 MTP weights (model_mtp.safetensors or dir) [env: RAD_MTP]");
     println!("      --mtp-depth <N>            MTP speculative draft depth (1..12, default 4) [env: RAD_MTP_DEPTH]");
+    println!("      --suffix                   Enable standalone adaptive Suffix Decoding speculator (zero draft VRAM)");
     println!("      --engine <MODE>            Runtime backend: native (default), transformers (Day-0 HF PyTorch), or auto [env: RAD_ENGINE]");
     println!("      --trust-remote-code        Allow trust_remote_code when using --engine transformers");
     println!("      --mask <PATH>              Optional mask image (white=edit, black=lock) for `rad imagine` masked editing");
@@ -503,6 +504,14 @@ pub(crate) fn parse_cli() -> anyhow::Result<CliOpts> {
             }
             "--no-spec" => {
                 use_spec = false;
+            }
+            "--suffix" => {
+                use_spec = true;
+                std::env::set_var("RAD_SUFFIX_SPEC", "1");
+                std::env::set_var("RAD_AUTO_MTP", "0");
+                dflash2 = None;
+                ubtree = None;
+                mtp = None;
             }
             "--no-vision" => {
                 use_vision = false;
@@ -1565,10 +1574,13 @@ async fn main() -> anyhow::Result<()> {
                 };
                 if let Some(ref dr) = ubt {
                     spec_enabled = true;
-                    spec_mode = if dr.is_pure_dflash { "dflash" } else { "ubtree" };
+                    spec_mode = if dr.is_pure_dflash { "dflash+suffix" } else { "ubtree+suffix" };
                 } else if mtp.is_some() {
                     spec_enabled = true;
-                    spec_mode = "mtp";
+                    spec_mode = "mtp+suffix";
+                } else if opts.use_spec && engine.supports_suffix_spec() && std::env::var("RAD_SUFFIX_SPEC").map(|v| v != "0").unwrap_or(true) {
+                    spec_enabled = true;
+                    spec_mode = "suffix";
                 }
                 let ubt_nodes = opts.ubtree_nodes;
                 let mtp_d = opts.mtp_depth;

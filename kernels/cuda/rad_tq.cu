@@ -1056,9 +1056,10 @@ __global__ void rad_llm_tq_dequant_kv_f16_k(
     __half* __restrict__ v_f16,
     int k_start, int k_end, int n_head_kv, int dh
 ) {
-    int pos = k_start + blockIdx.x;
+    int wid = threadIdx.x >> 5;
+    int lane = threadIdx.x & 31;
+    int pos = k_start + blockIdx.x * 4 + wid;
     int kh = blockIdx.y;
-    int lane = threadIdx.x;
     if (kh >= n_head_kv || pos >= k_end) return;
     float inv_sqrt_d = rsqrtf((float)dh);
     uint32_t lmask = 1u << lane;
@@ -1099,12 +1100,13 @@ __global__ void rad_llm_tq_dequant_kv_f16_k(
     }
     tq_fwht_warp<DL>(km, lane, inv_sqrt_d);
     size_t out_off = ((size_t)pos * n_head_kv + kh) * (size_t)dh;
-    __half* kdst = k_f16 + out_off;
+    __half* kdst = k_f16 + out_off + lane * DL;
+    __half kh_out[DL];
 #pragma unroll
-    for (int i = 0; i < DL; ++i) {
-        int d = lane * DL + i;
-        kdst[d] = __float2half(km[i] * tq_sign(d, 0x51a7c3d9u));
-    }
+    for (int i = 0; i < DL; ++i) kh_out[i] = __float2half(km[i] * tq_sign(lane * DL + i, 0x51a7c3d9u));
+    if constexpr (DL == 8) *reinterpret_cast<uint4*>(kdst) = *reinterpret_cast<const uint4*>(kh_out);
+    else if constexpr (DL == 4) *reinterpret_cast<uint2*>(kdst) = *reinterpret_cast<const uint2*>(kh_out);
+    else *reinterpret_cast<uint32_t*>(kdst) = *reinterpret_cast<const uint32_t*>(kh_out);
 
     const uint32_t* vp = v_tq + ((size_t)pos * n_head_kv + kh) * vw;
     uint32_t vraw0 = (lane < vw) ? vp[lane] : 0u;
@@ -1128,12 +1130,13 @@ __global__ void rad_llm_tq_dequant_kv_f16_k(
         vm[i] = sv * cv;
     }
     tq_fwht_warp<DL>(vm, lane, inv_sqrt_d);
-    __half* vdst = v_f16 + out_off;
+    __half* vdst = v_f16 + out_off + lane * DL;
+    __half vh_out[DL];
 #pragma unroll
-    for (int i = 0; i < DL; ++i) {
-        int d = lane * DL + i;
-        vdst[d] = __float2half(vm[i] * tq_sign(d, 0x51a7c3d9u));
-    }
+    for (int i = 0; i < DL; ++i) vh_out[i] = __float2half(vm[i] * tq_sign(lane * DL + i, 0x51a7c3d9u));
+    if constexpr (DL == 8) *reinterpret_cast<uint4*>(vdst) = *reinterpret_cast<const uint4*>(vh_out);
+    else if constexpr (DL == 4) *reinterpret_cast<uint2*>(vdst) = *reinterpret_cast<const uint2*>(vh_out);
+    else *reinterpret_cast<uint32_t*>(vdst) = *reinterpret_cast<const uint32_t*>(vh_out);
 }
 
 static uint16_t* g_cu_tq_dq_k = nullptr;
@@ -1233,6 +1236,14 @@ int rad_llm_gqa_batch_tq(
     cudaStream_t s = (cudaStream_t)s_v;
     int gqa = n_head / n_head_kv;
     int end_all = pos0 + b;
+    {
+        cudaStreamCaptureStatus cap_pre = cudaStreamCaptureStatusNone;
+        if (!(cudaStreamIsCapturing(s, &cap_pre) == cudaSuccess && cap_pre != cudaStreamCaptureStatusNone)) {
+            if (g_cu_tq_sk_cap_ml < 32768u || g_cu_tq_sk_cap_o < 32768u * 256u) {
+                ensure_cu_tq_splitk(s, 32768u, 32768u * 256u);
+            }
+        }
+    }
     if (is_tree == 0 && b >= 64 && end_all <= 131072 && (dh == 64 || dh == 128 || dh == 256)) {
         size_t need_elems = (size_t)end_all * (size_t)n_head_kv * (size_t)dh;
         cudaStreamCaptureStatus cap_st = cudaStreamCaptureStatusNone;
@@ -1240,15 +1251,15 @@ int rad_llm_gqa_batch_tq(
         if (!capturing && ensure_cu_tq_dequant_f16(s, need_elems)) {
             int k_start = (swa_window > 0 && pos0 + 1 > swa_window) ? ((pos0 + 1 - swa_window) & ~15) : 0;
             int n_tok = end_all - k_start;
-            dim3 gd(n_tok, n_head_kv);
+            dim3 gd((n_tok + 3) / 4, n_head_kv);
             if (bits == 3) {
-                if (dh == 64) rad_llm_tq_dequant_kv_f16_k<2, 3><<<gd, 32, 0, s>>>(k_tq, v_tq, reinterpret_cast<__half*>(g_cu_tq_dq_k), reinterpret_cast<__half*>(g_cu_tq_dq_v), k_start, end_all, n_head_kv, dh);
-                else if (dh == 128) rad_llm_tq_dequant_kv_f16_k<4, 3><<<gd, 32, 0, s>>>(k_tq, v_tq, reinterpret_cast<__half*>(g_cu_tq_dq_k), reinterpret_cast<__half*>(g_cu_tq_dq_v), k_start, end_all, n_head_kv, dh);
-                else rad_llm_tq_dequant_kv_f16_k<8, 3><<<gd, 32, 0, s>>>(k_tq, v_tq, reinterpret_cast<__half*>(g_cu_tq_dq_k), reinterpret_cast<__half*>(g_cu_tq_dq_v), k_start, end_all, n_head_kv, dh);
+                if (dh == 64) rad_llm_tq_dequant_kv_f16_k<2, 3><<<gd, 128, 0, s>>>(k_tq, v_tq, reinterpret_cast<__half*>(g_cu_tq_dq_k), reinterpret_cast<__half*>(g_cu_tq_dq_v), k_start, end_all, n_head_kv, dh);
+                else if (dh == 128) rad_llm_tq_dequant_kv_f16_k<4, 3><<<gd, 128, 0, s>>>(k_tq, v_tq, reinterpret_cast<__half*>(g_cu_tq_dq_k), reinterpret_cast<__half*>(g_cu_tq_dq_v), k_start, end_all, n_head_kv, dh);
+                else rad_llm_tq_dequant_kv_f16_k<8, 3><<<gd, 128, 0, s>>>(k_tq, v_tq, reinterpret_cast<__half*>(g_cu_tq_dq_k), reinterpret_cast<__half*>(g_cu_tq_dq_v), k_start, end_all, n_head_kv, dh);
             } else {
-                if (dh == 64) rad_llm_tq_dequant_kv_f16_k<2, 4><<<gd, 32, 0, s>>>(k_tq, v_tq, reinterpret_cast<__half*>(g_cu_tq_dq_k), reinterpret_cast<__half*>(g_cu_tq_dq_v), k_start, end_all, n_head_kv, dh);
-                else if (dh == 128) rad_llm_tq_dequant_kv_f16_k<4, 4><<<gd, 32, 0, s>>>(k_tq, v_tq, reinterpret_cast<__half*>(g_cu_tq_dq_k), reinterpret_cast<__half*>(g_cu_tq_dq_v), k_start, end_all, n_head_kv, dh);
-                else rad_llm_tq_dequant_kv_f16_k<8, 4><<<gd, 32, 0, s>>>(k_tq, v_tq, reinterpret_cast<__half*>(g_cu_tq_dq_k), reinterpret_cast<__half*>(g_cu_tq_dq_v), k_start, end_all, n_head_kv, dh);
+                if (dh == 64) rad_llm_tq_dequant_kv_f16_k<2, 4><<<gd, 128, 0, s>>>(k_tq, v_tq, reinterpret_cast<__half*>(g_cu_tq_dq_k), reinterpret_cast<__half*>(g_cu_tq_dq_v), k_start, end_all, n_head_kv, dh);
+                else if (dh == 128) rad_llm_tq_dequant_kv_f16_k<4, 4><<<gd, 128, 0, s>>>(k_tq, v_tq, reinterpret_cast<__half*>(g_cu_tq_dq_k), reinterpret_cast<__half*>(g_cu_tq_dq_v), k_start, end_all, n_head_kv, dh);
+                else rad_llm_tq_dequant_kv_f16_k<8, 4><<<gd, 128, 0, s>>>(k_tq, v_tq, reinterpret_cast<__half*>(g_cu_tq_dq_k), reinterpret_cast<__half*>(g_cu_tq_dq_v), k_start, end_all, n_head_kv, dh);
             }
             return rad_llm_gqa_prefill(s_v, q, g_cu_tq_dq_k, g_cu_tq_dq_v, nullptr, out, pos0, b, n_head, n_head_kv, dh, end_all, swa_window, softcap, 0);
         }
@@ -1624,6 +1635,18 @@ int rad_llm_gqa_decode_tq_multi(
 ) {
     if (b <= 0 || b > 16 || (dh != 64 && dh != 128 && dh != 256)) return -1;
     cudaStream_t s = (cudaStream_t)s_v;
+    if (dh == 256 && b <= 4 && g_cu_tq_sk_m && g_cu_tq_sk_l && g_cu_tq_sk_o) {
+        size_t stride = (size_t)n_head * (size_t)dh;
+        for (int u = 0; u < b; ++u) {
+            int rc = rad_llm_gqa_batch_tq_dpos(
+                s_v, q + (size_t)u * stride, k_ptrs[u], v_ptrs[u], nullptr,
+                out + (size_t)u * stride, d_kv_pos + u, 1,
+                n_head, n_head_kv, dh, swa_window, softcap, bits, 0
+            );
+            if (rc != 0) break;
+            if (u + 1 == b) return 0;
+        }
+    }
     TqMultiConstPtrs16 kp{}, vp{};
     for (int i = 0; i < b; ++i) { kp.p[i] = k_ptrs[i]; vp.p[i] = v_ptrs[i]; }
     dim3 g(n_head, b);

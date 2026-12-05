@@ -1928,8 +1928,16 @@ int rad_llm_gqa_decode_f16_multi(
     int n_head, int n_head_kv, int dh, int max_ctx, int swa_window, float softcap
 ) {
     if (b <= 0 || b > 16 || (dh != 64 && dh != 128 && dh != 256)) return -1;
-    if (b == 1 && dh == 256) {
-        return rad_llm_gqa_decode_dpos(s, q, k_ptrs[0], v_ptrs[0], out, d_kv_pos, n_head, n_head_kv, dh, max_ctx, swa_window, softcap);
+    if (b <= 4 && dh == 256) {
+        size_t stride = (size_t)n_head * (size_t)dh;
+        for (int u = 0; u < b; ++u) {
+            rad_llm_gqa_decode_dpos(
+                s, q + (size_t)u * stride, k_ptrs[u], v_ptrs[u],
+                out + (size_t)u * stride, d_kv_pos + u,
+                n_head, n_head_kv, dh, max_ctx, swa_window, softcap
+            );
+        }
+        return 0;
     }
     F16MultiConstPtrs16 kp{}, vp{};
     for (int i = 0; i < b; ++i) {

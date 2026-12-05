@@ -189,6 +189,22 @@ impl StandardLlm {
         res
     }
 
+    pub fn prefill_seq_with_prefix(&mut self, seq: usize, tokens: &[i32], snap: &crate::StdPrefixSnap) -> Result<i32> {
+        if seq == 0 {
+            self.restore_prefix_snapshot(snap)?;
+            let (t, _, _, _) = self.prefill_from_pos_with_mtp(None, tokens, snap.tokens.len(), None, None, None)?;
+            return Ok(t);
+        }
+        self.swap_slot_with_zero(seq);
+        let res = (|| -> Result<i32> {
+            self.restore_prefix_snapshot(snap)?;
+            let (t, _, _, _) = self.prefill_from_pos_with_mtp(None, tokens, snap.tokens.len(), None, None, None)?;
+            Ok(t)
+        })();
+        self.swap_slot_with_zero(seq);
+        res
+    }
+
     pub fn step_seq(&mut self, seq: usize, tok: i32) -> Result<i32> {
         if seq == 0 {
             return self.step(tok);

@@ -416,6 +416,18 @@ impl StandardLlm {
         self.verify_ubtree_ext(tree_tokens, tree_parents, tree_depths, tree_anc, target_layer_ids, None)
     }
 
+    pub fn verify_ubtree_sampled(
+        &mut self,
+        tree_tokens: &[i32],
+        tree_parents: &[i32],
+        tree_depths: &[i32],
+        tree_anc: &[u64],
+        target_layer_ids: &[usize],
+        sample_cfg: Option<(f32, i32, f32, f32, u64)>,
+    ) -> Result<Vec<i32>> {
+        self.verify_ubtree_ext(tree_tokens, tree_parents, tree_depths, tree_anc, target_layer_ids, sample_cfg)
+    }
+
     fn verify_ubtree_ext(
         &mut self,
         tree_tokens: &[i32],

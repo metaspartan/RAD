@@ -5,8 +5,13 @@ use std::path::Path;
 use crate::arch::ops_ext;
 use crate::arch::standard::StandardLlm;
 use crate::ops;
-use crate::qwen_mtp::SuffixIndex;
+use crate::suffix_spec::{AdaptiveSuffixStats, SuffixCorpus, SuffixIndex};
 use crate::weights::{dev_alloc, dev_copy_from, dev_copy_to_host, GpuLinear, LinearFormat, WeightSource};
+
+pub struct UbtPrefixSnap {
+    pub ctx_len: usize,
+    pub kv_layers: Vec<(Vec<u8>, Vec<u8>)>,
+}
 
 pub struct UBTreeProposal {
     pub tokens: Vec<i32>,
@@ -299,7 +304,14 @@ impl UBTreeDrafter {
             None
         };
 
-        let kv_cap = max_ctx + block_size + 64;
+        let env_cap = std::env::var("RAD_DFLASH_MAX_CTX").ok().and_then(|s| s.parse::<usize>().ok());
+        let per_tok_bytes = (n_layers * n_head_kv * dh * 4).max(1);
+        let auto_cap = (2684354560usize / per_tok_bytes).max(8192);
+        let eff_ctx = match env_cap {
+            Some(c) if c > 0 => max_ctx.min(c),
+            _ => max_ctx.min(auto_cap),
+        };
+        let kv_cap = eff_ctx + block_size + 64;
         let kv_bytes = kv_cap * n_head_kv * dh * 2;
         let mut layers = Vec::with_capacity(n_layers);
         for i in 0..n_layers {
@@ -449,6 +461,66 @@ impl UBTreeDrafter {
         let depths: Vec<i32> = (0..n).map(|i| i as i32).collect();
         let anc: Vec<u64> = (0..n).map(|i| (1u64 << (i + 1)) - 1).collect();
         Some(UBTreeProposal { tokens, parents, depths, anc })
+    }
+
+    pub fn propose_suffix_adaptive(
+        &mut self,
+        anchor_tok: i32,
+        corpus: Option<&SuffixCorpus>,
+        stats: &AdaptiveSuffixStats,
+        max_len: usize,
+    ) -> Option<UBTreeProposal> {
+        let cap = max_len.clamp(1, 15);
+        let draft = self.suffix.propose_adaptive(corpus, stats, cap, 4, 0.20, 2.2)?;
+        let n = 1 + draft.tokens.len();
+        let mut tokens = Vec::with_capacity(n);
+        tokens.push(anchor_tok);
+        tokens.extend_from_slice(&draft.tokens);
+        let parents: Vec<i32> = (0..n).map(|i| i as i32 - 1).collect();
+        let depths: Vec<i32> = (0..n).map(|i| i as i32).collect();
+        let anc: Vec<u64> = (0..n).map(|i| (1u64 << (i + 1)) - 1).collect();
+        Some(UBTreeProposal { tokens, parents, depths, anc })
+    }
+
+    pub fn observe_suffix_verdict(&mut self, stats: &mut AdaptiveSuffixStats, num_accepted: usize) {
+        self.suffix.observe_verdict(stats, num_accepted);
+    }
+
+    pub fn save_prefix_snapshot(&self, n_tok: usize) -> Result<UbtPrefixSnap> {
+        let used = n_tok.min(self.ctx_len);
+        let bytes = used * self.n_head_kv * self.dh * 2;
+        unsafe { rad_hip::hipStreamSynchronize(self.stream) };
+        let mut kv_layers = Vec::with_capacity(self.layers.len());
+        for l in &self.layers {
+            let mut kb = vec![0u8; bytes];
+            let mut vb = vec![0u8; bytes];
+            if bytes > 0 {
+                unsafe {
+                    rad_hip::hipMemcpy(kb.as_mut_ptr() as *mut core::ffi::c_void, l.k_cache.ptr, bytes, rad_hip::HIP_MEMCPY_DEVICE_TO_HOST);
+                    rad_hip::hipMemcpy(vb.as_mut_ptr() as *mut core::ffi::c_void, l.v_cache.ptr, bytes, rad_hip::HIP_MEMCPY_DEVICE_TO_HOST);
+                }
+            }
+            kv_layers.push((kb, vb));
+        }
+        Ok(UbtPrefixSnap { ctx_len: used, kv_layers })
+    }
+
+    pub fn restore_prefix_snapshot(&mut self, snap: &UbtPrefixSnap) -> Result<()> {
+        if snap.kv_layers.len() != self.layers.len() {
+            anyhow::bail!("ubtree snapshot layer mismatch");
+        }
+        let s = self.stream;
+        for (l, (kb, vb)) in self.layers.iter().zip(snap.kv_layers.iter()) {
+            if !kb.is_empty() {
+                unsafe {
+                    rad_hip::hipMemcpyAsync(l.k_cache.ptr, kb.as_ptr() as *const core::ffi::c_void, kb.len(), rad_hip::HIP_MEMCPY_HOST_TO_DEVICE, s);
+                    rad_hip::hipMemcpyAsync(l.v_cache.ptr, vb.as_ptr() as *const core::ffi::c_void, vb.len(), rad_hip::HIP_MEMCPY_HOST_TO_DEVICE, s);
+                }
+            }
+        }
+        self.ctx_len = snap.ctx_len;
+        self.suffix.reset();
+        Ok(())
     }
 
     pub fn inject_context(&mut self, concat_feats: &[f32], pos0: usize, n_tok: usize) -> Result<()> {
