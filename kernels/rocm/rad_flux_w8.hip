@@ -1035,10 +1035,10 @@ static bool rocm_get_w_as_i8(hipStream_t s, const uint8_t* w, int n, int k, bool
         size_t free_b = 0, tot_b = 0;
         if (hipMemGetInfo(&free_b, &tot_b) == hipSuccess) {
             size_t cap = (g_rocm_flux_mode == 0 && tot_b <= (40ULL << 30)) ? (5ULL << 30) : kMaxRocmQ4I8Cache;
-            size_t reserve = (g_rocm_flux_mode == 0 && tot_b <= (40ULL << 30)) ? (1024ULL << 20) : (1536ULL << 20);
+            size_t reserve = (g_rocm_flux_mode == 0 && tot_b <= (40ULL << 30)) ? (384ULL << 20) : (1536ULL << 20);
             if (g_rocm_q4_i8_bytes + w_bytes + s_bytes <= cap && free_b >= w_bytes + s_bytes + reserve) {
                 can_cache = true;
-            } else if (g_rocm_flux_mode == 0) {
+            } else if (g_rocm_flux_mode == 0 && free_b < reserve + (64ULL << 20)) {
                 g_rocm_q4_i8_full = true;
             }
         }

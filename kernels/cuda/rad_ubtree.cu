@@ -1899,27 +1899,4 @@ int rad_llm_gqa_decode_f16_multi(
     return 0;
 }
 
-int rad_llm_qsa_prep(
-    void*, const float*, const float*, const float*, const float*,
-    uint16_t*, uint16_t*, uint16_t*, const int*, const int*,
-    int, int, int, int, int, int, float, float, int, float
-) { return 1; }
-
-int rad_llm_qsa_select_top(
-    void*, const uint16_t*, const uint16_t*, const int*, int,
-    int, int, int, int, int, int, int, int*, int*
-) { return 1; }
-
-int rad_llm_gqa_qsa_f16(
-    void*, const float*, const uint16_t*, const uint16_t*,
-    const uint64_t*, const int*, const int*, float*,
-    const int*, int, int, int, int, int, int, int, int, float, int
-) { return 1; }
-
-int rad_llm_gqa_qsa_tq(
-    void*, const float*, const uint32_t*, const uint32_t*,
-    const uint64_t*, const int*, const int*, float*,
-    const int*, int, int, int, int, int, int, int, float, int, int
-) { return 1; }
-
 }

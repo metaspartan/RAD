@@ -4,16 +4,18 @@
 
 ![Qwen4-35B-A3B: RAD vs oMLX, llama.cpp & TensorFold](assets/rad_qwen4_35b_a3b.svg)
 
-![Qwen4-35B-A3B Single-Card AMD R9700 Context-Length Scaling (0.6K to 124K Tokens)](assets/rad_qwen4_r9700_scaling.png)
+![Qwen4-35B-A3B Single-Card AMD R9700 Context-Length Scaling (0.6K to 1M Tokens)](assets/rad_qwen4_r9700_scaling.png)
 
-## Highlights (`v0.61.0`)
+![Qwen4-35B-A3B Fleet 1M-Context & Multi-User Scaling](assets/rad_qwen4_1m_fleet.png)
 
-| Hardware | Model / Workload | Single-User | Multi-User / Long-Context / Prefill |
+## Highlights (`v0.62.0`)
+
+| Hardware | Model / Workload | Single-User (Short -> `1M` Context) | Multi-User (`32K/u` Long-Ctx) & Prefill |
 | --- | --- | --- | --- |
-| **AMD R9700** | **Qwen4-35B-A3B** (Native QSA Block-Union Sparse + DFlash 2 + Suffix + 4-Warp WMMA128 TQ3 + Zero-Atomic MoE) | **`394.3`** Code Edit (**`396.2`** `--suffix` 0-VRAM) / **`347.8`** Math / **`156.8`** AR (`138.7` @ `124K`, `-7.9%`) | **`124K` Flat Scaling:** **`195.3`** DFlash 2 TQ3 / **`183.5`** FP16 / **`169.5`** MTP-3 / **`4.49K`** PP (`27.9s` TTFT, `2.15x`) · **`485.4`** `B=4` / **`744.6`** `B=8` · **`6,644`** `pp2048` |
-| **Apple M5 Max** | **Qwen4-35B-A3B** (Metal 4.1 NAX + DFlash 2 + HC-MTP) | **`283.4`** Code / **`290.5`** Math / **`349.3 tok/s`** Rewrite (`133.9` AR) | **`604.6 tok/s`** `B=8` (`365.4` `B=4`, **`4,479`** `pp2048`, `31.5 ms` TTFT) |
-| **Apple M4 Pro** | **Qwen4-35B-A3B** / **LFM3-1.7B** (Metal 4 + 6G-FLOPs MPS Gate + Non-NAX FP16 GEMV) | **`162.8`** AR / **`571.8 tok/s`** Suffix Rewrite (`LFM3`) · **`155.9`** Rewrite (`Qwen4`) | **`1,748`** `pp512` (`+57%`) / **`2,787`** `pp2048` / **`712.1`** `B=8` (`LFM3`) |
-| **NVIDIA DGX Spark** | **Qwen4-35B-A3B** (CUDA `sm_121` WMMA + Multi-Token `hc_down` + DFlash 2 + CUDA Graphs) | **`201.2`** Code (`4.86x` vs TensorFold) / **`217.1 tok/s`** Rewrite | **`338.5 tok/s`** `B=8` (`223.6` `B=4`, **`1,773`** `pp2048`) |
+| **AMD R9700** (`32 GB`, ROCm) | **Qwen4-35B-A3B** (INT8 QSA WMMA + `4096` Ring `k_raw` + 4-Warp WMMA128 TQ3 + DFlash 2) | **`150.7` -> `142.0`** (`124K`, `-5.8%`) -> **`122.1 tok/s` @ `1M`** (`1,030K` TQ3, **1M NIAH PASS**) · **`227.6`** DFlash 2 / **`218.6`** MTP-3 / **`396.2`** Suffix | **`313.6`** `B=4` (`128K` KV) / **`397.8`** `B=8` (`256K` KV on `32 GB`!) · **`517.1`** `B=8` Short · **`4.59K`** `124K` / **`2.47K`** `1M` PP (`6,644` `pp2048`) |
+| **Apple M5 Max** (`128 GB`, Metal 4.1 NAX) | **Qwen4-35B-A3B** (Metal `simdgroup_half8x8` MMA INT8 QSA + Fixed NAX `n>=4096` Dispatch + FP16 KV) | **`119.3` -> `109.6`** (`124K`, `-8.1%`, **`2.37x`** vs dense) -> **`90.8 tok/s` @ `1M`** (`1,030K` FP16, **1M NIAH PASS**) · **`163.9`** DFlash 2 / **`349.3`** Rewrite | **`240.3`** `B=4` (`128K` KV, `-7.0%`) / **`351.8`** `B=8` (`256K` KV, `-8.4%`) · **`2,787`** `18K` / **`2,012`** `124K` / **`1,011`** `1M` PP |
+| **NVIDIA DGX Spark** (`128 GB`, CUDA `sm_121`) | **Qwen4-35B-A3B** (CUDA `nvcuda::wmma` INT8 QSA + FP16 Sparse Prefill + DFlash 2 + CUDA Graphs) | **`91.1` -> `83.3`** (`124K`, `-8.6%`) / **`124.9` -> `93.6`** (`256K`) -> **`67.8 tok/s` @ `1M`** (`1,030K` FP16, **1M NIAH PASS**) · **`217.1`** Rewrite | **`178.3`** `B=4` (`128K` KV, `-6.1%`) / **`220.3`** `B=8` (`256K` KV) · **`264.4`** `B=8` Short · **`1,148`** `18K` / **`1,033`** `124K` / **`763`** `1M` PP |
+| **Apple M4 Pro** (`64 GB`, Metal 4.0 Apple9) | **Qwen4-35B-A3B** / **LFM3-1.7B** (Metal 4.0 MMA INT8 QSA + TQ3 KV + 6G-FLOPs MPS Gate) | **`58.2` -> `55.5`** (`124K`, `-4.6%`) -> **`52.4 tok/s` @ `256K`** (`-10.0%`, **256K NIAH PASS**) · **`571.8`** Suffix Rewrite (`LFM3`) | **`86.0`** `B=4` (`32K/u`, `128K` KV) · **`317`** `124K` / **`295`** `256K` PP (`Qwen4`) · **`2,787`** `pp2048` / **`712.1`** `B=8` (`LFM3`) |
 | **AMD R9700 / M5 Max** | **Inkling-2-Mini** (DFlash 2 / Continuous Batching / Hybrid) | **`283.6 - 302.3 tok/s`** | **`1,508 - 1,646 tok/s`** `B=16` (**`4,274 tok/s`** Hybrid) |
 | **AMD R9700 / M5 Max** | **FLUX.3 Klein 5.6B** (16-step Diffusers-exact + INT8 WMMA SageAttention + Segmented `write_q8` + Fused VAE) | **`5.98 s`** (`1024px`, 16-step, `5.56 s` DiT, `378 ms` VAE, `2.75x` vs `mflux`) / **`1.88 s`** (`4-step`) R9700 | **`0.53 s`** (`512px`) / **`2.06 s`** (`1024px`) M5 Max |
 | **AMD R9700 / M5 Max** | **Z-Image-Turbo** & **Qwen-Image-2.1-Turbo** (8-step + DiT Graphs + Fused VAE) | **`0.93 s`** / **`4.30 s`** Z-Image (`3.91 s` DiT, `391 ms` VAE) | **`1.09 s`** / **`5.09 s`** Qwen-2.1 (`11.4x` vs Diffusers) |

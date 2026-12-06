@@ -3,6 +3,7 @@ use rad_hip::DevBuf;
 use crate::arch::mla;
 use crate::arch::ops_ext;
 use crate::arch::q4hc;
+use crate::arch::qsa::QsaKvLayer;
 use crate::arch::standard::{StandardLlm, StdAttn, StdFfn, StdKvLayer};
 use crate::ops;
 use crate::weights::{dev_alloc, dev_copy_from, dev_copy_to_host, LinearFormat};
@@ -10,6 +11,7 @@ use crate::weights::{dev_alloc, dev_copy_from, dev_copy_to_host, LinearFormat};
 pub(super) struct StdSeqSlot {
     pub(super) pos: usize,
     pub(super) kv: Vec<StdKvLayer>,
+    pub(super) qsa_kv: Vec<Option<QsaKvLayer>>,
     pub(super) conv_states: Vec<Option<DevBuf>>,
     pub(super) gdn_ssm_states: Vec<Option<DevBuf>>,
     pub(super) ple_prev_tokens: Vec<i32>,
@@ -23,9 +25,9 @@ pub(super) struct StdMultiState {
     pub(super) d_args_multi: DevBuf,
     pub(super) last_b: usize,
     pub(super) logits_screened: bool,
-    pub(super) multi_graphs: Vec<(Vec<usize>, bool, rad_hip::CapturedGraph)>,
-    pub(super) multi_graph_warmed: Vec<Vec<usize>>,
-    pub(super) multi_graph_failed: Vec<Vec<usize>>,
+    pub(super) multi_graphs: Vec<(Vec<usize>, bool, bool, rad_hip::CapturedGraph)>,
+    pub(super) multi_graph_warmed: Vec<(Vec<usize>, bool)>,
+    pub(super) multi_graph_failed: Vec<(Vec<usize>, bool)>,
 }
 
 impl StandardLlm {
@@ -77,7 +79,12 @@ impl StandardLlm {
         } else {
             (Vec::new(), Vec::new())
         };
-        Ok(StdSeqSlot { pos: 0, kv, conv_states, gdn_ssm_states, ple_prev_tokens, ple_conv_states })
+        let qsa_kv = if let Some(ref qsa) = self.qsa {
+            qsa.alloc_kv_slot()?
+        } else {
+            Vec::new()
+        };
+        Ok(StdSeqSlot { pos: 0, kv, qsa_kv, conv_states, gdn_ssm_states, ple_prev_tokens, ple_conv_states })
     }
 
     fn slot_bytes_estimate(&self) -> usize {
@@ -100,6 +107,9 @@ impl StandardLlm {
         }
         if let Some(ref ple) = self.ple {
             tot += ple.slot_bytes();
+        }
+        if let Some(ref qsa) = self.qsa {
+            tot += qsa.slot_bytes();
         }
         tot.max(1)
     }
@@ -162,6 +172,9 @@ impl StandardLlm {
                 std::mem::swap(&mut self.kv, &mut slot.kv);
                 std::mem::swap(&mut self.conv_states, &mut slot.conv_states);
                 std::mem::swap(&mut self.gdn_ssm_states, &mut slot.gdn_ssm_states);
+                if let Some(ref mut qsa) = self.qsa {
+                    std::mem::swap(&mut qsa.kv, &mut slot.qsa_kv);
+                }
                 if let Some(ref mut ple) = self.ple {
                     ple.swap_slot(&mut slot.ple_prev_tokens, &mut slot.ple_conv_states);
                 }
@@ -254,6 +267,15 @@ impl StandardLlm {
         (kv_l.k.ptr as *mut u16, kv_l.v.ptr as *mut u16)
     }
 
+    fn slot_qsa_ptrs(&self, seq: usize, kv_idx: usize) -> Option<(*mut u16, *mut u16)> {
+        let qkv_opt = if seq == 0 {
+            self.qsa.as_ref()?.kv.get(kv_idx)?
+        } else {
+            self.multi.as_ref()?.extra.get(seq - 1)?.qsa_kv.get(kv_idx)?
+        };
+        qkv_opt.as_ref().map(|k| (k.k_raw.ptr as *mut u16, k.k_pool.ptr as *mut u16))
+    }
+
     fn slot_conv_ptr(&self, seq: usize, li: usize) -> Option<*mut f32> {
         let opt = if seq == 0 {
             &self.conv_states[li]
@@ -321,24 +343,29 @@ impl StandardLlm {
             && (self.kv_tq_bits > 0 || dh_multi_ok)
             && !self.layers.iter().any(|l| matches!(l.attn, StdAttn::ShortConv(_)) || matches!(l.ffn, StdFfn::Moe(_)));
 
+        let use_qsa_sparse = self
+            .qsa
+            .as_ref()
+            .map(|q| positions.iter().any(|&p| (p as usize) >= q.top_k_blocks * q.kpool))
+            .unwrap_or(false);
         let mut ran_graph = false;
         let mut screened_ok = false;
         if can_graph {
-            let seq_key = seqs.to_vec();
-            let have_graph = self.multi.as_ref().map(|m| m.multi_graphs.iter().any(|(k, _, _)| *k == seq_key)).unwrap_or(false);
+            let seq_key = (seqs.to_vec(), use_qsa_sparse);
+            let have_graph = self.multi.as_ref().map(|m| m.multi_graphs.iter().any(|(k, qs, _, _)| *k == seq_key.0 && *qs == seq_key.1)).unwrap_or(false);
             let failed = self.multi.as_ref().map(|m| m.multi_graph_failed.iter().any(|k| *k == seq_key)).unwrap_or(false);
             let warmed = self.multi.as_ref().map(|m| m.multi_graph_warmed.iter().any(|k| *k == seq_key)).unwrap_or(false);
             if !have_graph && !failed {
                 if !warmed {
-                    self.multi.as_mut().unwrap().multi_graph_warmed.push(seq_key);
-                    screened_ok = self.enqueue_multi_body(s, seqs, &positions, logits_ptr, args_ptr)?;
+                    self.multi.as_mut().unwrap().multi_graph_warmed.push(seq_key.clone());
+                    screened_ok = self.enqueue_multi_body(s, seqs, &positions, use_qsa_sparse, logits_ptr, args_ptr)?;
                     ran_graph = true;
                 } else {
                     unsafe { rad_hip::hipStreamSynchronize(s) };
                     let mut cap_res: Option<bool> = None;
                     let cap = unsafe {
                         rad_hip::CapturedGraph::capture(|gs| {
-                            if let Ok(scr) = self.enqueue_multi_body(gs, seqs, &positions, logits_ptr, args_ptr) {
+                            if let Ok(scr) = self.enqueue_multi_body(gs, seqs, &positions, use_qsa_sparse, logits_ptr, args_ptr) {
                                 cap_res = Some(scr);
                             }
                         })
@@ -348,14 +375,14 @@ impl StandardLlm {
                         if m.multi_graphs.len() >= 12 {
                             m.multi_graphs.remove(0);
                         }
-                        m.multi_graphs.push((seq_key.clone(), scr, g));
+                        m.multi_graphs.push((seq_key.0.clone(), seq_key.1, scr, g));
                     } else {
                         m.multi_graph_failed.push(seq_key);
                     }
                 }
             }
             if !ran_graph {
-                if let Some((_, scr, ref g)) = self.multi.as_ref().unwrap().multi_graphs.iter().find(|(k, _, _)| k.as_slice() == seqs) {
+                if let Some((_, _, scr, ref g)) = self.multi.as_ref().unwrap().multi_graphs.iter().find(|(k, qs, _, _)| k.as_slice() == seqs && *qs == use_qsa_sparse) {
                     g.launch_on(s).map_err(rad_hip::HipFail)?;
                     screened_ok = *scr;
                     ran_graph = true;
@@ -363,7 +390,7 @@ impl StandardLlm {
             }
         }
         if !ran_graph {
-            screened_ok = self.enqueue_multi_body(s, seqs, &positions, logits_ptr, args_ptr)?;
+            screened_ok = self.enqueue_multi_body(s, seqs, &positions, use_qsa_sparse, logits_ptr, args_ptr)?;
         }
         if screened_ok {
             if let Some(ref mut m) = self.multi {
@@ -394,6 +421,7 @@ impl StandardLlm {
         s: rad_hip::HipStream,
         seqs: &[usize],
         positions: &[i32],
+        use_qsa_sparse: bool,
         logits_ptr: *mut f32,
         args_ptr: *mut i32,
     ) -> Result<bool> {
@@ -700,6 +728,13 @@ impl StandardLlm {
                         }
                         let qn_ptr = layer.q_norm.as_ref().map(|d| d.ptr as *const f32).unwrap_or(std::ptr::null());
                         let kn_ptr = layer.k_norm.as_ref().map(|d| d.ptr as *const f32).unwrap_or(std::ptr::null());
+                        let qsa_layer_ok = layer_swa == 0
+                            && self.qsa.as_ref().map(|q| q.has_layer(li, kv_idx)).unwrap_or(false);
+                        let mut qsa_ran = false;
+                        if qsa_layer_ok {
+                            let qsa = self.qsa.as_ref().unwrap();
+                            qsa.run_multi_proj(s, li, self.xq_buf.ptr, attn_x_ptr, b, use_qsa_sparse)?;
+                        }
                         if self.kv_tq_bits > 0 && b <= 16 {
                             let (kc0, vc0) = self.slot_kv_ptrs(seqs[0], kv_idx);
                             let mut k_ptrs: Vec<*mut u32> = Vec::with_capacity(b);
@@ -749,21 +784,72 @@ impl StandardLlm {
                                     self.cfg.head_dim as i32,
                                     self.kv_tq_bits,
                                 );
-                                ops_ext::rad_llm_gqa_decode_tq_multi(
-                                    s,
-                                    self.q_buf.ptr as *const f32,
-                                    kc_ptrs.as_ptr(),
-                                    vc_ptrs.as_ptr(),
-                                    self.attn_out.ptr as *mut f32,
-                                    self.d_kv_pos.ptr as *const i32,
-                                    b as i32,
-                                    self.cfg.n_head as i32,
-                                    self.cfg.n_head_kv as i32,
-                                    self.cfg.head_dim as i32,
-                                    layer_swa,
-                                    self.cfg.attn_logit_softcap,
-                                    self.kv_tq_bits,
-                                );
+                            }
+                            if qsa_layer_ok && use_qsa_sparse {
+                                let qsa = self.qsa.as_ref().unwrap();
+                                let mut all_ok = true;
+                                for (u, &sq) in seqs.iter().enumerate() {
+                                    if let Some((kr, kp)) = self.slot_qsa_ptrs(sq, kv_idx) {
+                                        if qsa.run_multi_slot_select(
+                                            s, li, kr, kp, u,
+                                            self.d_pos.ptr as *const i32, self.d_kv_pos.ptr as *const i32,
+                                            layer_rope_dim, layer_theta, self.cfg.rms_eps, layer_neox, self.cfg.norm_weight_offset,
+                                        ) && unsafe {
+                                            qsa.run_sparse_tq(
+                                                s,
+                                                (self.q_buf.ptr as *const f32).add(u * q_stride),
+                                                kc_ptrs[u],
+                                                vc_ptrs[u],
+                                                std::ptr::null(),
+                                                (self.attn_out.ptr as *mut f32).add(u * q_stride),
+                                                (self.d_kv_pos.ptr as *const i32).add(u),
+                                                0,
+                                                1,
+                                                self.cfg.n_head as i32,
+                                                self.cfg.n_head_kv as i32,
+                                                self.cfg.head_dim as i32,
+                                                self.cfg.attn_logit_softcap,
+                                                self.kv_tq_bits,
+                                                false,
+                                            )
+                                        } {
+                                            continue;
+                                        }
+                                    }
+                                    all_ok = false;
+                                    break;
+                                }
+                                qsa_ran = all_ok;
+                            } else if qsa_layer_ok {
+                                let qsa = self.qsa.as_ref().unwrap();
+                                for (u, &sq) in seqs.iter().enumerate() {
+                                    if let Some((kr, kp)) = self.slot_qsa_ptrs(sq, kv_idx) {
+                                        let _ = qsa.run_multi_slot_prep_only(
+                                            s, li, kr, kp, u,
+                                            self.d_pos.ptr as *const i32, self.d_kv_pos.ptr as *const i32,
+                                            layer_rope_dim, layer_theta, self.cfg.rms_eps, layer_neox, self.cfg.norm_weight_offset,
+                                        );
+                                    }
+                                }
+                            }
+                            if !qsa_ran {
+                                unsafe {
+                                    ops_ext::rad_llm_gqa_decode_tq_multi(
+                                        s,
+                                        self.q_buf.ptr as *const f32,
+                                        kc_ptrs.as_ptr(),
+                                        vc_ptrs.as_ptr(),
+                                        self.attn_out.ptr as *mut f32,
+                                        self.d_kv_pos.ptr as *const i32,
+                                        b as i32,
+                                        self.cfg.n_head as i32,
+                                        self.cfg.n_head_kv as i32,
+                                        self.cfg.head_dim as i32,
+                                        layer_swa,
+                                        self.cfg.attn_logit_softcap,
+                                        self.kv_tq_bits,
+                                    );
+                                }
                             }
                         } else if self.kv_tq_bits == 0 && b <= 16 && matches!(self.cfg.head_dim, 64 | 128 | 256) {
                             let (kc0, vc0) = self.slot_kv_ptrs(seqs[0], kv_idx);
@@ -814,21 +900,71 @@ impl StandardLlm {
                                     self.cfg.head_dim as i32,
                                     self.max_ctx as i32,
                                 );
-                                ops_ext::rad_llm_gqa_decode_f16_multi(
-                                    s,
-                                    self.q_buf.ptr as *const f32,
-                                    kc_ptrs.as_ptr(),
-                                    vc_ptrs.as_ptr(),
-                                    self.attn_out.ptr as *mut f32,
-                                    self.d_kv_pos.ptr as *const i32,
-                                    b as i32,
-                                    self.cfg.n_head as i32,
-                                    self.cfg.n_head_kv as i32,
-                                    self.cfg.head_dim as i32,
-                                    self.max_ctx as i32,
-                                    layer_swa,
-                                    self.cfg.attn_logit_softcap,
-                                );
+                            }
+                            if qsa_layer_ok && use_qsa_sparse {
+                                let qsa = self.qsa.as_ref().unwrap();
+                                let mut all_ok = true;
+                                for (u, &sq) in seqs.iter().enumerate() {
+                                    if let Some((kr, kp)) = self.slot_qsa_ptrs(sq, kv_idx) {
+                                        if qsa.run_multi_slot_select(
+                                            s, li, kr, kp, u,
+                                            self.d_pos.ptr as *const i32, self.d_kv_pos.ptr as *const i32,
+                                            layer_rope_dim, layer_theta, self.cfg.rms_eps, layer_neox, self.cfg.norm_weight_offset,
+                                        ) && unsafe {
+                                            qsa.run_sparse_f16(
+                                                s,
+                                                (self.q_buf.ptr as *const f32).add(u * q_stride),
+                                                kc_ptrs[u],
+                                                vc_ptrs[u],
+                                                std::ptr::null(),
+                                                (self.attn_out.ptr as *mut f32).add(u * q_stride),
+                                                (self.d_kv_pos.ptr as *const i32).add(u),
+                                                0,
+                                                1,
+                                                self.cfg.n_head as i32,
+                                                self.cfg.n_head_kv as i32,
+                                                self.cfg.head_dim as i32,
+                                                self.cfg.attn_logit_softcap,
+                                                false,
+                                            )
+                                        } {
+                                            continue;
+                                        }
+                                    }
+                                    all_ok = false;
+                                    break;
+                                }
+                                qsa_ran = all_ok;
+                            } else if qsa_layer_ok {
+                                let qsa = self.qsa.as_ref().unwrap();
+                                for (u, &sq) in seqs.iter().enumerate() {
+                                    if let Some((kr, kp)) = self.slot_qsa_ptrs(sq, kv_idx) {
+                                        let _ = qsa.run_multi_slot_prep_only(
+                                            s, li, kr, kp, u,
+                                            self.d_pos.ptr as *const i32, self.d_kv_pos.ptr as *const i32,
+                                            layer_rope_dim, layer_theta, self.cfg.rms_eps, layer_neox, self.cfg.norm_weight_offset,
+                                        );
+                                    }
+                                }
+                            }
+                            if !qsa_ran {
+                                unsafe {
+                                    ops_ext::rad_llm_gqa_decode_f16_multi(
+                                        s,
+                                        self.q_buf.ptr as *const f32,
+                                        kc_ptrs.as_ptr(),
+                                        vc_ptrs.as_ptr(),
+                                        self.attn_out.ptr as *mut f32,
+                                        self.d_kv_pos.ptr as *const i32,
+                                        b as i32,
+                                        self.cfg.n_head as i32,
+                                        self.cfg.n_head_kv as i32,
+                                        self.cfg.head_dim as i32,
+                                        self.max_ctx as i32,
+                                        layer_swa,
+                                        self.cfg.attn_logit_softcap,
+                                    );
+                                }
                             }
                         } else {
                             for (u, &sq) in seqs.iter().enumerate() {
@@ -940,6 +1076,8 @@ impl StandardLlm {
                         mla::mla_project_qkv(s, mla_a, self.norm_buf.ptr as *const f32, self.xq_buf.ptr, self.q_buf.ptr as *mut f32, self.k_buf.ptr as *mut f32, self.v_buf.ptr as *mut f32, b, self.cfg.n_head, self.cfg.rms_eps)?;
                         let qn_ptr = layer.q_norm.as_ref().map(|d| d.ptr as *const f32).unwrap_or(std::ptr::null());
                         let kn_ptr = layer.k_norm.as_ref().map(|d| d.ptr as *const f32).unwrap_or(std::ptr::null());
+                        let qsa_layer_ok = false;
+                        let mut qsa_ran = false;
                         if self.kv_tq_bits > 0 && b <= 16 {
                             let (kc0, vc0) = self.slot_kv_ptrs(seqs[0], kv_idx);
                             let mut k_ptrs: Vec<*mut u32> = Vec::with_capacity(b);
@@ -989,21 +1127,72 @@ impl StandardLlm {
                                     self.cfg.head_dim as i32,
                                     self.kv_tq_bits,
                                 );
-                                ops_ext::rad_llm_gqa_decode_tq_multi(
-                                    s,
-                                    self.q_buf.ptr as *const f32,
-                                    kc_ptrs.as_ptr(),
-                                    vc_ptrs.as_ptr(),
-                                    self.attn_out.ptr as *mut f32,
-                                    self.d_kv_pos.ptr as *const i32,
-                                    b as i32,
-                                    self.cfg.n_head as i32,
-                                    self.cfg.n_head_kv as i32,
-                                    self.cfg.head_dim as i32,
-                                    layer_swa,
-                                    self.cfg.attn_logit_softcap,
-                                    self.kv_tq_bits,
-                                );
+                            }
+                            if qsa_layer_ok && use_qsa_sparse {
+                                let qsa = self.qsa.as_ref().unwrap();
+                                let mut all_ok = true;
+                                for (u, &sq) in seqs.iter().enumerate() {
+                                    if let Some((kr, kp)) = self.slot_qsa_ptrs(sq, kv_idx) {
+                                        if qsa.run_multi_slot_select(
+                                            s, li, kr, kp, u,
+                                            self.d_pos.ptr as *const i32, self.d_kv_pos.ptr as *const i32,
+                                            layer_rope_dim, layer_theta, self.cfg.rms_eps, layer_neox, self.cfg.norm_weight_offset,
+                                        ) && unsafe {
+                                            qsa.run_sparse_tq(
+                                                s,
+                                                (self.q_buf.ptr as *const f32).add(u * q_stride),
+                                                kc_ptrs[u],
+                                                vc_ptrs[u],
+                                                std::ptr::null(),
+                                                (self.attn_out.ptr as *mut f32).add(u * q_stride),
+                                                (self.d_kv_pos.ptr as *const i32).add(u),
+                                                0,
+                                                1,
+                                                self.cfg.n_head as i32,
+                                                self.cfg.n_head_kv as i32,
+                                                self.cfg.head_dim as i32,
+                                                self.cfg.attn_logit_softcap,
+                                                self.kv_tq_bits,
+                                                false,
+                                            )
+                                        } {
+                                            continue;
+                                        }
+                                    }
+                                    all_ok = false;
+                                    break;
+                                }
+                                qsa_ran = all_ok;
+                            } else if qsa_layer_ok {
+                                let qsa = self.qsa.as_ref().unwrap();
+                                for (u, &sq) in seqs.iter().enumerate() {
+                                    if let Some((kr, kp)) = self.slot_qsa_ptrs(sq, kv_idx) {
+                                        let _ = qsa.run_multi_slot_prep_only(
+                                            s, li, kr, kp, u,
+                                            self.d_pos.ptr as *const i32, self.d_kv_pos.ptr as *const i32,
+                                            layer_rope_dim, layer_theta, self.cfg.rms_eps, layer_neox, self.cfg.norm_weight_offset,
+                                        );
+                                    }
+                                }
+                            }
+                            if !qsa_ran {
+                                unsafe {
+                                    ops_ext::rad_llm_gqa_decode_tq_multi(
+                                        s,
+                                        self.q_buf.ptr as *const f32,
+                                        kc_ptrs.as_ptr(),
+                                        vc_ptrs.as_ptr(),
+                                        self.attn_out.ptr as *mut f32,
+                                        self.d_kv_pos.ptr as *const i32,
+                                        b as i32,
+                                        self.cfg.n_head as i32,
+                                        self.cfg.n_head_kv as i32,
+                                        self.cfg.head_dim as i32,
+                                        layer_swa,
+                                        self.cfg.attn_logit_softcap,
+                                        self.kv_tq_bits,
+                                    );
+                                }
                             }
                         } else if self.kv_tq_bits == 0 && b <= 16 && matches!(self.cfg.head_dim, 64 | 128 | 256) {
                             let (kc0, vc0) = self.slot_kv_ptrs(seqs[0], kv_idx);
@@ -1054,21 +1243,71 @@ impl StandardLlm {
                                     self.cfg.head_dim as i32,
                                     self.max_ctx as i32,
                                 );
-                                ops_ext::rad_llm_gqa_decode_f16_multi(
-                                    s,
-                                    self.q_buf.ptr as *const f32,
-                                    kc_ptrs.as_ptr(),
-                                    vc_ptrs.as_ptr(),
-                                    self.attn_out.ptr as *mut f32,
-                                    self.d_kv_pos.ptr as *const i32,
-                                    b as i32,
-                                    self.cfg.n_head as i32,
-                                    self.cfg.n_head_kv as i32,
-                                    self.cfg.head_dim as i32,
-                                    self.max_ctx as i32,
-                                    layer_swa,
-                                    self.cfg.attn_logit_softcap,
-                                );
+                            }
+                            if qsa_layer_ok && use_qsa_sparse {
+                                let qsa = self.qsa.as_ref().unwrap();
+                                let mut all_ok = true;
+                                for (u, &sq) in seqs.iter().enumerate() {
+                                    if let Some((kr, kp)) = self.slot_qsa_ptrs(sq, kv_idx) {
+                                        if qsa.run_multi_slot_select(
+                                            s, li, kr, kp, u,
+                                            self.d_pos.ptr as *const i32, self.d_kv_pos.ptr as *const i32,
+                                            layer_rope_dim, layer_theta, self.cfg.rms_eps, layer_neox, self.cfg.norm_weight_offset,
+                                        ) && unsafe {
+                                            qsa.run_sparse_f16(
+                                                s,
+                                                (self.q_buf.ptr as *const f32).add(u * q_stride),
+                                                kc_ptrs[u],
+                                                vc_ptrs[u],
+                                                std::ptr::null(),
+                                                (self.attn_out.ptr as *mut f32).add(u * q_stride),
+                                                (self.d_kv_pos.ptr as *const i32).add(u),
+                                                0,
+                                                1,
+                                                self.cfg.n_head as i32,
+                                                self.cfg.n_head_kv as i32,
+                                                self.cfg.head_dim as i32,
+                                                self.cfg.attn_logit_softcap,
+                                                false,
+                                            )
+                                        } {
+                                            continue;
+                                        }
+                                    }
+                                    all_ok = false;
+                                    break;
+                                }
+                                qsa_ran = all_ok;
+                            } else if qsa_layer_ok {
+                                let qsa = self.qsa.as_ref().unwrap();
+                                for (u, &sq) in seqs.iter().enumerate() {
+                                    if let Some((kr, kp)) = self.slot_qsa_ptrs(sq, kv_idx) {
+                                        let _ = qsa.run_multi_slot_prep_only(
+                                            s, li, kr, kp, u,
+                                            self.d_pos.ptr as *const i32, self.d_kv_pos.ptr as *const i32,
+                                            layer_rope_dim, layer_theta, self.cfg.rms_eps, layer_neox, self.cfg.norm_weight_offset,
+                                        );
+                                    }
+                                }
+                            }
+                            if !qsa_ran {
+                                unsafe {
+                                    ops_ext::rad_llm_gqa_decode_f16_multi(
+                                        s,
+                                        self.q_buf.ptr as *const f32,
+                                        kc_ptrs.as_ptr(),
+                                        vc_ptrs.as_ptr(),
+                                        self.attn_out.ptr as *mut f32,
+                                        self.d_kv_pos.ptr as *const i32,
+                                        b as i32,
+                                        self.cfg.n_head as i32,
+                                        self.cfg.n_head_kv as i32,
+                                        self.cfg.head_dim as i32,
+                                        self.max_ctx as i32,
+                                        layer_swa,
+                                        self.cfg.attn_logit_softcap,
+                                    );
+                                }
                             }
                         } else {
                             for (u, &sq) in seqs.iter().enumerate() {

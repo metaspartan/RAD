@@ -254,8 +254,8 @@ int rad_mtl_q8_tp_i8_prefill(hipStream_t s, const void* wtp, void* xi8, void* sx
     } else if ((n & 127) == 0 && (k & 127) == 0 && b >= 2048) {
         rad_mtl_dispatch(s, "mtl_nax_gemm_i8_128x128_8sg_dyn", 16, cdiv((int)(cdiv(n, 128) * cdiv(b, 128)), 16), 1, 256, 1, 1, ibufs, 5, &p, sizeof(p));
     } else if ((n & 127) == 0 && b >= 256) {
-        uint32_t gx = cdiv(n, 128);
-        uint32_t gy = cdiv(b, 64);
+        uint32_t gx = (n >= 4096) ? cdiv(n, 128) : cdiv(b, 64);
+        uint32_t gy = (n >= 4096) ? cdiv(b, 64) : cdiv(n, 128);
         rad_mtl_dispatch(s, "mtl_nax_gemm_i8_64x128_4sg_dyn", gx, gy, 1, 128, 1, 1, ibufs, 5, &p, sizeof(p));
     } else {
         uint32_t gx = cdiv(n, 64);

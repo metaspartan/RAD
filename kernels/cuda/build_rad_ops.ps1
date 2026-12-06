@@ -41,7 +41,9 @@ try {
         "rad_q4hc_moe.cu",
         "rad_q2u_lm.cu",
         "rad_cuda_opt.cu",
-        "rad_flux.cu"
+        "rad_flux.cu",
+        "rad_qsa.cu",
+        "rad_qsa_tq.cu"
     )
     $Objs = @()
     $Procs = @()

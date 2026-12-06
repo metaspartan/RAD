@@ -33,6 +33,7 @@ pub struct MtpPrefixSnap {
     pub v_bytes: Vec<u8>,
     pub qsa_k_raw: Vec<u8>,
     pub qsa_k_pool: Vec<u8>,
+    pub qsa_k_pool_s: Vec<u8>,
 }
 
 pub struct QwenMtpDrafter {
@@ -1449,23 +1450,42 @@ impl QwenMtpDrafter {
         }
         let mut qsa_k_raw = Vec::new();
         let mut qsa_k_pool = Vec::new();
+        let mut qsa_k_pool_s = Vec::new();
         if let Some(ref qsa) = self.qsa {
             if let Some(Some(ref kvl)) = qsa.kv.first() {
-                let raw_b = n * qsa.idx_dim * 2;
-                let pool_b = (n / qsa.kpool) * qsa.idx_dim * 2;
-                qsa_k_raw = vec![0u8; raw_b];
-                qsa_k_pool = vec![0u8; pool_b];
+                let n_pools = n / qsa.kpool;
+                let tail_start = n_pools * qsa.kpool;
+                let tail_n = n - tail_start;
+                let tok_b = qsa.idx_dim * 2;
+                let pool_q_b = n_pools * qsa.idx_dim;
+                let pool_s_b = n_pools * 4;
+                let s_off = qsa.pool_cap * qsa.idx_dim;
+                qsa_k_raw = vec![0u8; tail_n * tok_b];
+                qsa_k_pool = vec![0u8; pool_q_b];
+                qsa_k_pool_s = vec![0u8; pool_s_b];
                 unsafe {
-                    if raw_b > 0 {
-                        rad_hip::hipMemcpy(qsa_k_raw.as_mut_ptr() as *mut core::ffi::c_void, kvl.k_raw.ptr, raw_b, rad_hip::HIP_MEMCPY_DEVICE_TO_HOST);
+                    for ti in 0..tail_n {
+                        let rpos = (tail_start + ti) & (crate::arch::qsa::QSA_RAW_RING - 1);
+                        rad_hip::hipMemcpy(
+                            qsa_k_raw.as_mut_ptr().add(ti * tok_b) as *mut core::ffi::c_void,
+                            (kvl.k_raw.ptr as *const u8).add(rpos * tok_b) as *const core::ffi::c_void,
+                            tok_b,
+                            rad_hip::HIP_MEMCPY_DEVICE_TO_HOST,
+                        );
                     }
-                    if pool_b > 0 {
-                        rad_hip::hipMemcpy(qsa_k_pool.as_mut_ptr() as *mut core::ffi::c_void, kvl.k_pool.ptr, pool_b, rad_hip::HIP_MEMCPY_DEVICE_TO_HOST);
+                    if pool_q_b > 0 {
+                        rad_hip::hipMemcpy(qsa_k_pool.as_mut_ptr() as *mut core::ffi::c_void, kvl.k_pool.ptr, pool_q_b, rad_hip::HIP_MEMCPY_DEVICE_TO_HOST);
+                        rad_hip::hipMemcpy(
+                            qsa_k_pool_s.as_mut_ptr() as *mut core::ffi::c_void,
+                            (kvl.k_pool.ptr as *const u8).add(s_off) as *const core::ffi::c_void,
+                            pool_s_b,
+                            rad_hip::HIP_MEMCPY_DEVICE_TO_HOST,
+                        );
                     }
                 }
             }
         }
-        Ok(MtpPrefixSnap { mtp_pos: n, k_bytes, v_bytes, qsa_k_raw, qsa_k_pool })
+        Ok(MtpPrefixSnap { mtp_pos: n, k_bytes, v_bytes, qsa_k_raw, qsa_k_pool, qsa_k_pool_s })
     }
 
     pub fn restore_prefix_snapshot(&mut self, snap: &MtpPrefixSnap) -> Result<()> {
@@ -1489,12 +1509,32 @@ impl QwenMtpDrafter {
         }
         if let Some(ref qsa) = self.qsa {
             if let Some(Some(ref kvl)) = qsa.kv.first() {
+                let tail_start = (snap.mtp_pos / qsa.kpool) * qsa.kpool;
+                let tok_b = qsa.idx_dim * 2;
+                let s_off = qsa.pool_cap * qsa.idx_dim;
                 unsafe {
-                    if !snap.qsa_k_raw.is_empty() {
-                        rad_hip::hipMemcpyAsync(kvl.k_raw.ptr, snap.qsa_k_raw.as_ptr() as *const core::ffi::c_void, snap.qsa_k_raw.len(), rad_hip::HIP_MEMCPY_HOST_TO_DEVICE, self.stream);
+                    let tail_n = snap.qsa_k_raw.len() / tok_b.max(1);
+                    for ti in 0..tail_n {
+                        let rpos = (tail_start + ti) & (crate::arch::qsa::QSA_RAW_RING - 1);
+                        rad_hip::hipMemcpyAsync(
+                            (kvl.k_raw.ptr as *mut u8).add(rpos * tok_b) as *mut core::ffi::c_void,
+                            snap.qsa_k_raw.as_ptr().add(ti * tok_b) as *const core::ffi::c_void,
+                            tok_b,
+                            rad_hip::HIP_MEMCPY_HOST_TO_DEVICE,
+                            self.stream,
+                        );
                     }
                     if !snap.qsa_k_pool.is_empty() {
                         rad_hip::hipMemcpyAsync(kvl.k_pool.ptr, snap.qsa_k_pool.as_ptr() as *const core::ffi::c_void, snap.qsa_k_pool.len(), rad_hip::HIP_MEMCPY_HOST_TO_DEVICE, self.stream);
+                    }
+                    if !snap.qsa_k_pool_s.is_empty() {
+                        rad_hip::hipMemcpyAsync(
+                            (kvl.k_pool.ptr as *mut u8).add(s_off) as *mut core::ffi::c_void,
+                            snap.qsa_k_pool_s.as_ptr() as *const core::ffi::c_void,
+                            snap.qsa_k_pool_s.len(),
+                            rad_hip::HIP_MEMCPY_HOST_TO_DEVICE,
+                            self.stream,
+                        );
                     }
                 }
             }

@@ -20,6 +20,7 @@ pub struct StdPrefixSnap {
     pub loop_gdn: Vec<Option<Vec<u8>>>,
     pub qsa_k_raw: Vec<Vec<u8>>,
     pub qsa_k_pool: Vec<Vec<u8>>,
+    pub qsa_k_pool_s: Vec<Vec<u8>>,
 }
 
 impl StandardLlm {
@@ -126,27 +127,47 @@ impl StandardLlm {
         }
         let mut qsa_k_raw = Vec::new();
         let mut qsa_k_pool = Vec::new();
+        let mut qsa_k_pool_s = Vec::new();
         if let Some(ref qsa) = self.qsa {
-            let raw_b = n * qsa.idx_dim * 2;
             let n_pools = n / qsa.kpool;
-            let pool_b = n_pools * qsa.idx_dim * 2;
+            let tail_start = n_pools * qsa.kpool;
+            let tail_n = n - tail_start;
+            let tok_b = qsa.idx_dim * 2;
+            let pool_q_b = n_pools * qsa.idx_dim;
+            let pool_s_b = n_pools * 4;
+            let s_off = qsa.pool_cap * qsa.idx_dim;
             for kvl_opt in &qsa.kv {
                 if let Some(ref kvl) = kvl_opt {
-                    let mut rb = vec![0u8; raw_b];
-                    let mut pb = vec![0u8; pool_b];
+                    let mut rb = vec![0u8; tail_n * tok_b];
+                    let mut pb = vec![0u8; pool_q_b];
+                    let mut psb = vec![0u8; pool_s_b];
                     unsafe {
-                        if raw_b > 0 {
-                            rad_hip::hipMemcpy(rb.as_mut_ptr() as *mut core::ffi::c_void, kvl.k_raw.ptr, raw_b, rad_hip::HIP_MEMCPY_DEVICE_TO_HOST);
+                        for ti in 0..tail_n {
+                            let rpos = (tail_start + ti) & (crate::arch::qsa::QSA_RAW_RING - 1);
+                            rad_hip::hipMemcpy(
+                                rb.as_mut_ptr().add(ti * tok_b) as *mut core::ffi::c_void,
+                                (kvl.k_raw.ptr as *const u8).add(rpos * tok_b) as *const core::ffi::c_void,
+                                tok_b,
+                                rad_hip::HIP_MEMCPY_DEVICE_TO_HOST,
+                            );
                         }
-                        if pool_b > 0 {
-                            rad_hip::hipMemcpy(pb.as_mut_ptr() as *mut core::ffi::c_void, kvl.k_pool.ptr, pool_b, rad_hip::HIP_MEMCPY_DEVICE_TO_HOST);
+                        if pool_q_b > 0 {
+                            rad_hip::hipMemcpy(pb.as_mut_ptr() as *mut core::ffi::c_void, kvl.k_pool.ptr, pool_q_b, rad_hip::HIP_MEMCPY_DEVICE_TO_HOST);
+                            rad_hip::hipMemcpy(
+                                psb.as_mut_ptr() as *mut core::ffi::c_void,
+                                (kvl.k_pool.ptr as *const u8).add(s_off) as *const core::ffi::c_void,
+                                pool_s_b,
+                                rad_hip::HIP_MEMCPY_DEVICE_TO_HOST,
+                            );
                         }
                     }
                     qsa_k_raw.push(rb);
                     qsa_k_pool.push(pb);
+                    qsa_k_pool_s.push(psb);
                 } else {
                     qsa_k_raw.push(Vec::new());
                     qsa_k_pool.push(Vec::new());
+                    qsa_k_pool_s.push(Vec::new());
                 }
             }
         }
@@ -165,6 +186,7 @@ impl StandardLlm {
             loop_gdn,
             qsa_k_raw,
             qsa_k_pool,
+            qsa_k_pool_s,
         })
     }
 
@@ -217,14 +239,38 @@ impl StandardLlm {
             }
         }
         if let Some(ref qsa) = self.qsa {
-            for (kvl_opt, (rb, pb)) in qsa.kv.iter().zip(snap.qsa_k_raw.iter().zip(snap.qsa_k_pool.iter())) {
+            let n = snap.tokens.len();
+            let tail_start = (n / qsa.kpool) * qsa.kpool;
+            let tok_b = qsa.idx_dim * 2;
+            let s_off = qsa.pool_cap * qsa.idx_dim;
+            for (idx, kvl_opt) in qsa.kv.iter().enumerate() {
                 if let Some(ref kvl) = kvl_opt {
+                    let rb = snap.qsa_k_raw.get(idx).map(|v| v.as_slice()).unwrap_or(&[]);
+                    let pb = snap.qsa_k_pool.get(idx).map(|v| v.as_slice()).unwrap_or(&[]);
+                    let psb = snap.qsa_k_pool_s.get(idx).map(|v| v.as_slice()).unwrap_or(&[]);
                     unsafe {
-                        if !rb.is_empty() {
-                            rad_hip::hipMemcpyAsync(kvl.k_raw.ptr, rb.as_ptr() as *const core::ffi::c_void, rb.len(), rad_hip::HIP_MEMCPY_HOST_TO_DEVICE, s);
+                        let tail_n = rb.len() / tok_b.max(1);
+                        for ti in 0..tail_n {
+                            let rpos = (tail_start + ti) & (crate::arch::qsa::QSA_RAW_RING - 1);
+                            rad_hip::hipMemcpyAsync(
+                                (kvl.k_raw.ptr as *mut u8).add(rpos * tok_b) as *mut core::ffi::c_void,
+                                rb.as_ptr().add(ti * tok_b) as *const core::ffi::c_void,
+                                tok_b,
+                                rad_hip::HIP_MEMCPY_HOST_TO_DEVICE,
+                                s,
+                            );
                         }
                         if !pb.is_empty() {
                             rad_hip::hipMemcpyAsync(kvl.k_pool.ptr, pb.as_ptr() as *const core::ffi::c_void, pb.len(), rad_hip::HIP_MEMCPY_HOST_TO_DEVICE, s);
+                        }
+                        if !psb.is_empty() {
+                            rad_hip::hipMemcpyAsync(
+                                (kvl.k_pool.ptr as *mut u8).add(s_off) as *mut core::ffi::c_void,
+                                psb.as_ptr() as *const core::ffi::c_void,
+                                psb.len(),
+                                rad_hip::HIP_MEMCPY_HOST_TO_DEVICE,
+                                s,
+                            );
                         }
                     }
                 }

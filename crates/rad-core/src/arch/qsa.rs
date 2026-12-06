@@ -4,6 +4,8 @@ use crate::arch::config::LlmConfig;
 use crate::arch::ops_ext;
 use crate::weights::{dev_alloc, GpuLinear, LinearFormat, WeightSource};
 
+pub const QSA_RAW_RING: usize = 4096;
+
 pub struct QsaLayerWeights {
     pub wq: GpuLinear,
     pub wk: GpuLinear,
@@ -22,6 +24,7 @@ pub struct QsaState {
     pub kpool: usize,
     pub top_k_blocks: usize,
     pub max_ctx: usize,
+    pub pool_cap: usize,
     pub layers: Vec<Option<QsaLayerWeights>>,
     pub kv: Vec<Option<QsaKvLayer>>,
     pub q_f32: DevBuf,
@@ -66,6 +69,18 @@ impl QsaLayerWeights {
 }
 
 impl QsaState {
+    pub fn pool_capacity(max_ctx: usize, kpool: usize) -> usize {
+        (max_ctx + kpool - 1) / kpool + 16
+    }
+
+    pub fn pool_bytes(pool_cap: usize, idx_dim: usize) -> usize {
+        pool_cap * (idx_dim + 4)
+    }
+
+    pub fn raw_ring_bytes(idx_dim: usize) -> usize {
+        QSA_RAW_RING * idx_dim * 2
+    }
+
     pub fn try_new(
         src: &WeightSource,
         cfg: &LlmConfig,
@@ -106,22 +121,24 @@ impl QsaState {
         if !any {
             return Ok(None);
         }
+        let pool_cap = Self::pool_capacity(max_ctx, kpool);
+        let raw_b = Self::raw_ring_bytes(idx_dim);
+        let pool_b = Self::pool_bytes(pool_cap, idx_dim);
         let mut kv: Vec<Option<QsaKvLayer>> = (0..n_kv_layers).map(|_| None).collect();
-        let n_pools = (max_ctx + kpool - 1) / kpool + 4;
         for local_i in 0..n_layers {
             if layers[local_i].is_some() {
                 let kv_idx = kv_layer_map[local_i];
                 if kv_idx < kv.len() && kv[kv_idx].is_none() {
                     kv[kv_idx] = Some(QsaKvLayer {
-                        k_raw: dev_alloc(max_ctx * idx_dim * 2)?,
-                        k_pool: dev_alloc(n_pools * idx_dim * 2)?,
+                        k_raw: dev_alloc(raw_b)?,
+                        k_pool: dev_alloc(pool_b)?,
                     });
                 }
             }
         }
         let q_f32 = dev_alloc(max_batch * n_idx_h * idx_dim * 4)?;
         let k_f32 = dev_alloc(max_batch * idx_dim * 4)?;
-        let q_f16 = dev_alloc(max_batch * n_idx_h * idx_dim * 2)?;
+        let q_f16 = dev_alloc(max_batch * n_idx_h * (idx_dim + 4))?;
         let top_blocks = dev_alloc(max_batch * top_k_blocks * 4)?;
         let n_sel = dev_alloc(max_batch * 4)?;
         Ok(Some(Self {
@@ -130,6 +147,7 @@ impl QsaState {
             kpool,
             top_k_blocks,
             max_ctx,
+            pool_cap,
             layers,
             kv,
             q_f32,
@@ -165,10 +183,10 @@ impl QsaState {
         };
         let Some(w) = w else { return Ok(None) };
         let top_k_blocks = top_k / kpool;
-        let n_pools = (max_ctx + kpool - 1) / kpool + 4;
+        let pool_cap = Self::pool_capacity(max_ctx, kpool);
         let kvl = QsaKvLayer {
-            k_raw: dev_alloc(max_ctx * idx_dim * 2)?,
-            k_pool: dev_alloc(n_pools * idx_dim * 2)?,
+            k_raw: dev_alloc(Self::raw_ring_bytes(idx_dim))?,
+            k_pool: dev_alloc(Self::pool_bytes(pool_cap, idx_dim))?,
         };
         Ok(Some(Self {
             n_idx_h,
@@ -176,14 +194,38 @@ impl QsaState {
             kpool,
             top_k_blocks,
             max_ctx,
+            pool_cap,
             layers: vec![Some(w)],
             kv: vec![Some(kvl)],
             q_f32: dev_alloc(max_batch * n_idx_h * idx_dim * 4)?,
             k_f32: dev_alloc(max_batch * idx_dim * 4)?,
-            q_f16: dev_alloc(max_batch * n_idx_h * idx_dim * 2)?,
+            q_f16: dev_alloc(max_batch * n_idx_h * (idx_dim + 4))?,
             top_blocks: dev_alloc(max_batch * top_k_blocks * 4)?,
             n_sel: dev_alloc(max_batch * 4)?,
         }))
+    }
+
+    pub fn alloc_kv_slot(&self) -> Result<Vec<Option<QsaKvLayer>>> {
+        let raw_b = Self::raw_ring_bytes(self.idx_dim);
+        let pool_b = Self::pool_bytes(self.pool_cap, self.idx_dim);
+        let mut out = Vec::with_capacity(self.kv.len());
+        for opt in &self.kv {
+            if opt.is_some() {
+                out.push(Some(QsaKvLayer {
+                    k_raw: dev_alloc(raw_b)?,
+                    k_pool: dev_alloc(pool_b)?,
+                }));
+            } else {
+                out.push(None);
+            }
+        }
+        Ok(out)
+    }
+
+    pub fn slot_bytes(&self) -> usize {
+        let per = Self::raw_ring_bytes(self.idx_dim) + Self::pool_bytes(self.pool_cap, self.idx_dim);
+        let n_active = self.kv.iter().filter(|o| o.is_some()).count();
+        n_active * per
     }
 
     pub fn run_prep_k_only(
@@ -312,6 +354,107 @@ impl QsaState {
             )
         };
         Ok(rc2 == 0)
+    }
+
+    pub fn run_multi_proj(
+        &self,
+        s: HipStream,
+        li: usize,
+        xq_ptr: *const core::ffi::c_void,
+        x_f32_ptr: *const f32,
+        b: usize,
+        need_q: bool,
+    ) -> Result<bool> {
+        let Some(lw) = self.layers.get(li).and_then(|o| o.as_ref()) else { return Ok(false) };
+        if need_q {
+            lw.wq.matmul_prequant(s, xq_ptr, x_f32_ptr, self.q_f32.ptr as *mut f32, b)?;
+        }
+        lw.wk.matmul_prequant(s, xq_ptr, x_f32_ptr, self.k_f32.ptr as *mut f32, b)?;
+        Ok(true)
+    }
+
+    pub fn run_multi_slot_prep_only(
+        &self,
+        s: HipStream,
+        li: usize,
+        k_raw: *mut u16,
+        k_pool: *mut u16,
+        slot_j: usize,
+        d_pos: *const i32,
+        d_kv_pos: *const i32,
+        rope_dim: i32,
+        rope_theta: f32,
+        eps: f32,
+        neox: i32,
+        norm_offset: f32,
+    ) -> bool {
+        let Some(lw) = self.layers.get(li).and_then(|o| o.as_ref()) else { return false };
+        let q_ptr = unsafe { (self.q_f32.ptr as *const f32).add(slot_j * self.n_idx_h * self.idx_dim) };
+        let k_ptr = unsafe { (self.k_f32.ptr as *const f32).add(slot_j * self.idx_dim) };
+        let rc = unsafe {
+            ops_ext::rad_llm_qsa_prep(
+                s,
+                q_ptr,
+                k_ptr,
+                lw.q_norm.ptr as *const f32,
+                lw.k_norm.ptr as *const f32,
+                k_raw,
+                k_pool,
+                self.q_f16.ptr as *mut u16,
+                d_pos.add(slot_j),
+                d_kv_pos.add(slot_j),
+                1,
+                self.n_idx_h as i32,
+                self.idx_dim as i32,
+                self.kpool as i32,
+                rope_dim,
+                self.max_ctx as i32,
+                rope_theta,
+                eps,
+                neox,
+                norm_offset,
+            )
+        };
+        rc == 0
+    }
+
+    pub fn run_multi_slot_select(
+        &self,
+        s: HipStream,
+        li: usize,
+        k_raw: *mut u16,
+        k_pool: *mut u16,
+        slot_j: usize,
+        d_pos: *const i32,
+        d_kv_pos: *const i32,
+        rope_dim: i32,
+        rope_theta: f32,
+        eps: f32,
+        neox: i32,
+        norm_offset: f32,
+    ) -> bool {
+        if !self.run_multi_slot_prep_only(s, li, k_raw, k_pool, slot_j, d_pos, d_kv_pos, rope_dim, rope_theta, eps, neox, norm_offset) {
+            return false;
+        }
+        let rc2 = unsafe {
+            ops_ext::rad_llm_qsa_select_top(
+                s,
+                self.q_f16.ptr as *const u16,
+                k_pool as *const u16,
+                d_kv_pos.add(slot_j),
+                0,
+                1,
+                self.n_idx_h as i32,
+                self.idx_dim as i32,
+                self.kpool as i32,
+                self.top_k_blocks as i32,
+                self.max_ctx as i32,
+                0,
+                self.top_blocks.ptr as *mut i32,
+                self.n_sel.ptr as *mut i32,
+            )
+        };
+        rc2 == 0
     }
 
     pub fn run_sparse_f16(

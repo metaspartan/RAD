@@ -2,25 +2,63 @@
 
 ![Inkling-2-Mini + DFlash 2: RAD vs. Other Engines Across Hardware](../assets/rad_hardware_overview.svg)
 
+## Cross-Platform `1M`-Context & Long-Context Multi-User Scaling (`v0.62.0`)
+
+### Qwen4-35B-A3B Across All 4 Hardware Platforms (`0.6K` to `1,030K` Tokens, Zero Prefix Cache)
+
+![Qwen4-35B-A3B Fleet 1M-Context & Multi-User Scaling](../assets/rad_qwen4_1m_fleet.png)
+
+`RAD v0.62.0` brings **1M-context (`--ctx 1048576`)** and **long-context multi-user continuous batching** to Qwen4-35B-A3B across ROCm, CUDA, and Metal via five unified architectural upgrades:
+1. **Symmetric INT8 QSA Index (`k_pool` & `q_idx`)**: `1.94x` lower QSA memory & HBM bandwidth, accelerated with native hardware matrix cores on every backend (`rad_sudot4` / `rad_wmma_i32_16x16x16_iu8` on ROCm, `nvcuda::wmma` INT8 + FP16 sparse prefill on CUDA `sm_75+`, and `simdgroup_half8x8` MMA INT8 + FP16 sparse prefill on Metal 4 / 4.1).
+2. **`4096`-Token Ring-Buffer `k_raw`**: Replaces `O(max_ctx)` full-length unpooled indexer keys with a constant `4096`-token ring buffer, saving **`2.67 GB` VRAM** at `1M` context so a full **`1,048,576`-token** Qwen4 window fits comfortably on a single `32 GB` AMD R9700 (`TQ3 KV`)!
+3. **Per-Slot Multi-User QSA Isolation**: Per-sequence QSA KV buffers + `(seqs, use_qsa_sparse)` graph keying keep `B=4` and `B=8` simultaneous `32K/user` (`128K-256K` total active KV) decode throughput within `6%-19%` of short-context speed across all 4 GPUs.
+4. **32 GB W8A8 Prefill Headroom Tuning (ROCm)**: Lowered `<= 40 GB` LLM W8A8 reserve from `1024 MB -> 384 MB` and eliminated premature cache-full latching (`+16%` 124K TQ3 prefill under `--ctx 1048576`).
+5. **Metal 4.1 NAX `n >= 4096` Dispatch Fix**: Fixed non-2048-aligned NAX GEMM grid-axis transposition when `n < 4096` (`rad_mtl_q8_tp_i8_prefill`), restoring 100% verbatim Needle-in-a-Haystack retrieval up to `1,030,016` tokens on Apple M5 Max.
+
+#### Fleet `0.6K -> 1M` Single-Stream Scaling (`UD-Q4_K_M`, Zero Prefix Cache, Verbatim NIAH Verified)
+
+| Platform (`Backend`, `KV Mode`) | `0.6K` Decode | `18K` (`PP / Dec`) | `124K` (`PP / Dec`) | `256K` (`PP / Dec`) | `512K` (`PP / Dec`) | **`1M` (`1,030K` `PP / Dec`)** | 1M / Max NIAH |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | --- |
+| **AMD R9700 `32 GB`** (`ROCm`, `FP16 -> TQ3 1M`, `No-Spec`) | `150.7 tok/s` | `5,208` / `145.1` | **`4,589`** / **`142.0`** (`-5.8%`) | — | `2,962` / **`132.0`** | **`2,475 tok/s`** (`416s`) / **`122.1 tok/s`** (`-18.9%`) | **PASS** (`94.37 in`) |
+| **AMD R9700 `32 GB`** (`ROCm`, `TQ3 1M`, `DFlash 2`) | `177.8` (`211.6` @ `2.2K`) | `4,558` / `188.6` | `3,833` / `166.6` | `3,401` / **`164.4`** | `2,958` / `129.8` | **`2,474 tok/s`** (`416s`) / **`121.0 tok/s`** | **PASS** (`94.37 in`) |
+| **Apple M5 Max `128 GB`** (`Metal 4.1 NAX`, `FP16`, `No-Spec / DFlash 2`) | `119.3` (`163.9` DF2) | `2,787` / `116.0` (`131.1` DF2) | **`2,012`** / **`109.6`** (`-8.1%`, **`2.37x`** vs dense) | `1,704` / **`105.7`** | `1,342` / `99.6` (`101.6` DF2) | **`1,011 tok/s`** / **`90.8 tok/s`** | **PASS** (`94.37 in`) |
+| **NVIDIA DGX Spark `128 GB`** (`CUDA sm_121`, `FP16`, `No-Spec`) | `91.1 tok/s` | `1,148` / `87.2` | `1,032` / **`83.3`** (`-8.6%`) | `954` / **`80.6`** | `859` / `74.9` | — | **PASS** (`81.19 in` @ 512K) |
+| **NVIDIA DGX Spark `128 GB`** (`CUDA sm_121`, `FP16`, `DFlash 2`) | **`124.9 tok/s`** | `1,139` / **`109.1`** | `1,033` / **`92.8`** | `954` / **`93.6`** | `861` / `75.5` | **`763 tok/s`** / **`67.8 tok/s`** | **PASS** (`94.37 in`) |
+| **Apple M4 Pro `64 GB`** (`Metal 4.0 Apple9`, `TQ3`, `No-Spec`) | `58.2 tok/s` | `399` (`DF2`) | `317` / **`55.5`** (`-4.6%`) | **`295`** / **`52.4`** (`-10.0%`) | — | — | **PASS** (`63.45 in` @ 256K) |
+
+#### Fleet Simultaneous Multi-User Decode (`No-Spec`, Live SSE Overlap, Short `0.6K/u` vs Long `32K/u`)
+
+| Platform (`KV Mode`) | `B=4` Short (`0.6K/u`) | **`B=4` Long (`32K/u`, `128K` Active KV)** | `B=8` Short (`0.6K/u`) | **`B=8` Long (`32K/u`, `256K` Active KV)** |
+| --- | ---: | ---: | ---: | ---: |
+| **AMD R9700 `32 GB`** (`ROCm`, `FP16` / `TQ3`) | **`374.9 tok/s`** (`93.7/u`) | **`313.6 tok/s`** (`78.4/u`, `TQ3`) | **`517.1 tok/s`** (`64.6/u`) | **`397.8 tok/s`** (`49.7/u`, `TQ3` on `32 GB`!) |
+| **Apple M5 Max `128 GB`** (`Metal 4.1 NAX`, `FP16`) | **`258.3 tok/s`** (`64.6/u`) | **`240.3 tok/s`** (`60.1/u`, **`-7.0%`**) | **`384.2 tok/s`** (`48.0/u`) | **`351.8 tok/s`** (`44.0/u`, **`-8.4%`**) |
+| **NVIDIA DGX Spark `128 GB`** (`CUDA sm_121`, `FP16` / `TQ3`) | **`189.9 tok/s`** (`47.5/u`) | **`178.3 tok/s`** (`44.6/u`, **`-6.1%`**) | **`264.4 tok/s`** (`33.1/u`) | **`220.3 tok/s`** (`27.5/u`, `TQ3`) |
+| **Apple M4 Pro `64 GB`** (`Metal 4.0 Apple9`, `TQ3`) | `76.2 tok/s` (`19.0/u`) | **`86.0 tok/s`** (`21.5/u`, `TQ3`) | — | — |
+
+---
+
 ## AMD Radeon AI PRO R9700 (Single Card, 32 GB, ROCm `gfx1201`)
 
-### Qwen4-35B-A3B Context-Length Scaling (`0.6K` to `124K` Tokens, Zero Prefix Cache)
+### Qwen4-35B-A3B Context-Length Scaling (`0.6K` to `1M` Tokens, Zero Prefix Cache)
 
 ![Qwen4-35B-A3B Single-Card AMD R9700 Context-Length Scaling](../assets/rad_qwen4_r9700_scaling.png)
 
-Measured on a single AMD Radeon AI PRO R9700 (`32 GB`), `RAD v0.61.0`, `max_tokens=192`, `temperature=0.0`, live SSE streaming with zero prefix cache (`RAD_PREFIX_CACHE=0`), `--ctx 131072`, `--prefill-chunk-size 2048`. Uses native **Qwen Sparse Attention (QSA)** (`n_idx_h=4, idx_dim=128, kpool=4, top_k=2048 -> 512 blocks`) across all 10 full-attention layers + MTP layer 40, with 64-CU parallel FP16 radix top-512 (zero-contention per-CTA LDS batching), exact `G=8` block-union WMMA sparse attention (`FP16` & `TQ3`), `sliding_window=2048` DFlash 2 prompt-capture skipping, and `1024 MB` W8A8 reserve headroom. All 4 modes pass 124K Needle-in-a-Haystack retrieval verbatim.
+Measured on a single AMD Radeon AI PRO R9700 (`32 GB`), `RAD v0.62.0`, `max_tokens=192` (`0.6K-124K`) / `128` (`256K-1M`), `temperature=0.0`, zero prefix cache, `--prefill-chunk-size 2048`. Uses native **INT8 Qwen Sparse Attention (QSA)** (`n_idx_h=4, idx_dim=128, kpool=4, top_k=2048 -> 512 blocks`, `4096`-token `k_raw` ring buffer, `rad_sudot4` / `rad_wmma_i32_16x16x16_iu8`), exact `G=8` block-union WMMA sparse attention (`FP16` & `TQ3`), `sliding_window=2048` DFlash 2 prompt-capture skipping, and `384 MB` W8A8 reserve headroom. All modes pass verbatim Needle-in-a-Haystack retrieval up to `1,030,016` tokens (`94.37 inches` at 515K depth).
 
-| Prompt Length | Prefill (`No-Spec` / `DFlash 2 FP16`) | TTFT (`DFlash 2 FP16`) | No-Spec (`FP16 KV`) | MTP-3 (`FP16 KV`) | DFlash 2 (`FP16 KV`) | DFlash 2 (`TQ3 KV`) |
+| Prompt Length | Prefill (`No-Spec` / `DFlash 2 FP16`) | TTFT (`No-Spec` / `TQ3`) | No-Spec (`FP16` / `TQ3`) | MTP-3 (`FP16 KV`) | DFlash 2 (`FP16 KV`) | DFlash 2 (`TQ3 KV`) |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: |
-| `0.6K` (`557`) | `4,156` / `3,757 tok/s` | `0.15 s` | `150.6 tok/s` | `185.3 tok/s` | `210.4 tok/s` | **`232.5 tok/s`** |
-| `1.2K` (`1,152`) | `5,674` / `4,674 tok/s` | `0.25 s` | `149.9 tok/s` | `205.2 tok/s` | **`229.2 tok/s`** | `227.5 tok/s` |
-| `2.2K` (`2,152`) | `5,433` / `4,873 tok/s` | `0.44 s` | `147.6 tok/s` | `200.4 tok/s` | **`210.0 tok/s`** | `205.3 tok/s` |
-| `4.4K` (`4,352`) | **`5,713`** / **`5,441 tok/s`** | `0.80 s` | `147.3 tok/s` | `194.6 tok/s` | **`197.1 tok/s`** | `173.1 tok/s` |
-| `8.8K` (`8,752`) | `5,571` / `5,417 tok/s` | `1.62 s` | `146.3 tok/s` | `184.6 tok/s` | **`185.2 tok/s`** | `183.6 tok/s` |
-| `18K` (`18,031`) | `5,301` / `5,201 tok/s` | `3.47 s` | `145.8 tok/s` | `177.2 tok/s` | **`186.8 tok/s`** | `178.0 tok/s` |
-| `35K` (`35,201`) | `4,972` / `4,921 tok/s` | `7.15 s` | `144.7 tok/s` | `185.0 tok/s` | `174.7 tok/s` | **`190.6 tok/s`** |
-| `71K` (`71,561`) | `4,702` / `4,676 tok/s` | `15.30 s` | `142.5 tok/s` | `182.6 tok/s` | **`195.3 tok/s`** | `179.9 tok/s` |
-| **`124K` (`125,330`)** | **`4,492`** / **`4,482 tok/s`** (`2.15x`) | **`27.97 s`** (`-53%`) | **`138.7 tok/s`** (`2.54x`, `-7.9%`) | **`169.5 tok/s`** (`+52.7%`) | **`183.5 tok/s`** (`+40.7%`) | **`195.3 tok/s`** (`+89.8%`, `3.64K` PP) |
+| `0.6K` (`540`) | `3,783` / `3,563 tok/s` | `0.14 s` / `0.15 s` | `150.7 tok/s` | **`218.6 tok/s`** | `181.5 tok/s` | `177.8 tok/s` |
+| `1.2K` (`1,126`) | `5,145` / `4,278 tok/s` | `0.22 s` / `0.26 s` | `150.5 tok/s` | `208.9 tok/s` | **`227.6 tok/s`** | `200.1 tok/s` |
+| `2.2K` (`2,080`) | `5,492` / `4,924 tok/s` | `0.38 s` / `0.43 s` | `146.7 tok/s` | `183.7 tok/s` | `186.6 tok/s` | **`211.6 tok/s`** |
+| `4.4K` (`4,241`) | **`5,512`** / `5,241 tok/s` | `0.77 s` / `0.86 s` | `147.3 tok/s` | `183.4 tok/s` | `184.0 tok/s` | **`184.7 tok/s`** |
+| `8.8K` (`8,693`) | `5,454` / `5,297 tok/s` | `1.59 s` / `1.80 s` | `145.0 tok/s` | **`201.1 tok/s`** | `177.9 tok/s` | `188.0 tok/s` |
+| `18K` (`17,756`) | `5,208` / `5,085 tok/s` | `3.41 s` / `3.90 s` | `145.1 tok/s` | `195.2 tok/s` | **`200.4 tok/s`** | `188.6 tok/s` |
+| `35K` (`35,028`) | `4,984` / `4,908 tok/s` | `7.03 s` / `8.16 s` | `144.2 tok/s` | `186.8 tok/s` | `172.8 tok/s` | **`191.1 tok/s`** |
+| `71K` (`71,764`) | `4,731` / `4,687 tok/s` | `15.17 s` / `17.88 s` | `143.2 tok/s` | `174.3 tok/s` | `183.4 tok/s` | **`192.0 tok/s`** |
+| **`124K` (`126,868`)** | **`4,589`** / **`4,522 tok/s`** | **`27.65 s`** / `33.10 s` | **`142.0`** (`-5.8%`) / `135.1` | **`182.2 tok/s`** | **`176.6 tok/s`** | `166.6 tok/s` (`3.83K` PP) |
+| **`256K` (`264,656`)** | `3,401 tok/s` (`TQ3`) | `77.82 s` (`TQ3`) | — | — | — | **`164.4 tok/s`** (`TQ3`) |
+| **`512K` (`536,536`)** | `2,962` / `2,958 tok/s` (`TQ3`) | `181.1 s` (`TQ3`) | **`132.0 tok/s`** (`TQ3`) | — | — | `129.8 tok/s` (`TQ3`) |
+| **`1M` (`1,030,016`)** | **`2,475`** / **`2,474 tok/s`** (`TQ3`) | **`416.2 s`** (`TQ3`) | **`122.1 tok/s`** (`-18.9%`) | — | — | **`121.0 tok/s`** (`1M NIAH PASS`) |
 
 ### `v0.60.0`: 4-Warp WMMA128 TQ3, Zero-Atomic MoE, Multi-Token `hc_down`, INT8 WMMA SageAttention, Fused VAE & `6.9x` GPU-Resident Audio
 
