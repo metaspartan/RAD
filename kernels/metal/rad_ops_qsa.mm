@@ -9,10 +9,10 @@ static constexpr int MQSA_SCORE_BATCH = 512;
 static constexpr int MQSA_MAX_PAR_B = 16;
 
 static int mqsa_score_batch_for(int max_pools) {
-    if (max_pools <= 32784) return MQSA_SCORE_BATCH;
-    int sb = (int)(16777216u / (size_t)max_pools);
-    sb = (sb / 16) * 16;
-    if (sb < 32) sb = 32;
+    if (max_pools <= 65552) return MQSA_SCORE_BATCH;
+    int sb = (int)(33554432u / (size_t)max_pools);
+    sb = (sb / 64) * 64;
+    if (sb < 64) sb = 64;
     if (sb > MQSA_SCORE_BATCH) sb = MQSA_SCORE_BATCH;
     return sb;
 }
@@ -224,19 +224,21 @@ int rad_llm_qsa_select_top(
 
     if (b <= MQSA_MAX_PAR_B) {
         if (b == 1) {
-            MqsaScoreParams sp{pos0_imm, has_dpos, 1, 0, 1, kpool, top_k_blocks, is_tree, max_pools, 64, pool_cap, 1};
+            int b1_sp = (max_pools > 32768) ? 160 : 64;
+            MqsaScoreParams sp{pos0_imm, has_dpos, 1, 0, 1, kpool, top_k_blocks, is_tree, max_pools, b1_sp, pool_cap, 1};
             const void* bufs[6] = {q_idx_f16, k_pool_cache, g_mqsa_scores, g_mqsa_hist, out_n_sel, dp_buf};
-            rad_mtl_dispatch(s, "mtl_qsa_score_b1_hist", 64, 1, 1, 128, 1, 1, bufs, 6, &sp, sizeof(sp));
+            rad_mtl_dispatch(s, "mtl_qsa_score_b1_hist", (uint32_t)b1_sp, 1, 1, 128, 1, 1, bufs, 6, &sp, sizeof(sp));
         } else {
-            MqsaScoreParams sp{pos0_imm, has_dpos, b, 0, b, kpool, top_k_blocks, is_tree, max_pools, 32, pool_cap, 1};
+            int bm_sp = (max_pools > 32768) ? 128 : 40;
+            MqsaScoreParams sp{pos0_imm, has_dpos, b, 0, b, kpool, top_k_blocks, is_tree, max_pools, bm_sp, pool_cap, 1};
             const void* bufs[5] = {q_idx_f16, k_pool_cache, g_mqsa_scores, g_mqsa_hist, dp_buf};
-            rad_mtl_dispatch(s, "mtl_qsa_score_i8_mma", 1, 32, 1, 128, 1, 1, bufs, 5, &sp, sizeof(sp));
+            rad_mtl_dispatch(s, "mtl_qsa_score_i8_mma_hist", 1, (uint32_t)bm_sp, 1, 128, 1, 1, bufs, 5, &sp, sizeof(sp));
         }
         MqsaTopParams tp{pos0_imm, has_dpos, b, 0, kpool, top_k_blocks, is_tree, max_pools, 1};
         const void* hbufs[4] = {g_mqsa_hist, g_mqsa_meta, out_n_sel, dp_buf};
         rad_mtl_dispatch(s, "mtl_qsa_hist_thr", (uint32_t)b, 1, 1, 32, 1, 1, hbufs, 4, &tp, sizeof(tp));
 
-        int f_sp = (b == 1) ? 32 : ((b <= 4) ? 16 : 8);
+        int f_sp = (b == 1) ? ((max_pools > 32768) ? 64 : 32) : ((b <= 4) ? 16 : 8);
         tp.n_splits = f_sp;
         const void* fbufs[5] = {g_mqsa_scores, g_mqsa_meta, g_mqsa_cand, out_top_blocks, dp_buf};
         rad_mtl_dispatch(s, "mtl_qsa_filter_par", (uint32_t)b, (uint32_t)f_sp, 1, 256, 1, 1, fbufs, 5, &tp, sizeof(tp));
@@ -246,12 +248,12 @@ int rad_llm_qsa_select_top(
         return 0;
     }
 
-    int sp_n = (max_pools > 65536) ? 16 : 4;
+    int sp_n = (max_pools > 131072) ? 64 : ((max_pools > 32768) ? 32 : ((max_pools > 8192) ? 16 : 4));
     for (int t_off = 0; t_off < b; t_off += sb_lim) {
         int sb_cur = (b - t_off < sb_lim) ? (b - t_off) : sb_lim;
         MqsaScoreParams sp{pos0_imm, has_dpos, b, t_off, sb_cur, kpool, top_k_blocks, is_tree, max_pools, sp_n, pool_cap, 0};
         const void* sbufs[5] = {q_idx_f16, k_pool_cache, g_mqsa_scores, g_mqsa_hist, dp_buf};
-        rad_mtl_dispatch(s, "mtl_qsa_score_i8_mma", (uint32_t)((sb_cur + 15) / 16), (uint32_t)sp_n, 1, 128, 1, 1, sbufs, 5, &sp, sizeof(sp));
+        rad_mtl_dispatch(s, "mtl_qsa_score_i8_mma", (uint32_t)((sb_cur + 31) / 32), (uint32_t)sp_n, 1, 128, 1, 1, sbufs, 5, &sp, sizeof(sp));
 
         MqsaTopParams tp{pos0_imm, has_dpos, sb_cur, t_off, kpool, top_k_blocks, is_tree, max_pools, 1};
         const void* rbufs[4] = {g_mqsa_scores, out_top_blocks, out_n_sel, dp_buf};

@@ -17,10 +17,11 @@ jobs:
         run: |
           cargo check -p rad-gguf -p rad-http -p rad-chat -p rad-hip
           cargo test -p rad-gguf -p rad-http -p rad-chat
-      - name: Build and verify universal Linux binary
+      - name: Build and verify universal Linux binary + CPU backend
         env:
           RAD_BACKEND: universal
         run: |
+          RAD_CPU_PORTABLE=1 bash kernels/cpu/build_rad_ops.sh
           cargo build --release --bin rad
           ldd target/release/rad
           if ldd target/release/rad | grep -E 'amdhip|hipblas|rocblas|cudart|cublas'; then
@@ -152,11 +153,13 @@ jobs:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
-      - name: Verify Windows export generator
+      - uses: ilammy/msvc-dev-cmd@v1
+      - name: Verify Windows export generator and CPU backend
         shell: pwsh
         run: |
           python kernels/gen_win_def.py cuda $env:TEMP\rad_cuda.def
           python kernels/gen_win_def.py rocm $env:TEMP\rad_rocm.def
+          pwsh -NoProfile -File kernels/cpu/build_rad_ops.ps1
       - name: Build universal Windows rad.exe
         shell: pwsh
         run: |

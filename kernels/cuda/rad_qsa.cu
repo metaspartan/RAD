@@ -10,10 +10,10 @@ static constexpr int QSA_MAX_PAR_B = 16;
 static constexpr int QSA_RAW_RING_MASK = 4095;
 
 static int qsa_score_batch_for(int max_pools) {
-    if (max_pools <= 32784) return QSA_SCORE_BATCH;
-    int sb = (int)(16777216u / (size_t)max_pools);
-    sb = (sb / 16) * 16;
-    if (sb < 32) sb = 32;
+    if (max_pools <= 65552) return QSA_SCORE_BATCH;
+    int sb = (int)(33554432u / (size_t)max_pools);
+    sb = (sb / 64) * 64;
+    if (sb < 64) sb = 64;
     if (sb > QSA_SCORE_BATCH) sb = QSA_SCORE_BATCH;
     return sb;
 }
@@ -463,6 +463,111 @@ __global__ void rad_cuda_qsa_score_i8_k(
     }
 }
 
+__global__ void rad_cuda_qsa_score_wmma_i8_q64_k(
+    const int8_t* __restrict__ q_q,
+    const float* __restrict__ q_s,
+    const int8_t* __restrict__ kp_q,
+    const float* __restrict__ kp_s,
+    uint16_t* __restrict__ scores,
+    const int* __restrict__ d_pos0,
+    int pos0_imm, int b_total, int t_off, int sb_cur,
+    int kpool, int top_k_blocks, int is_tree, int score_stride, int n_splits
+) {
+#if __CUDA_ARCH__ >= 750
+    using namespace nvcuda;
+    int pos0 = (d_pos0 != nullptr) ? d_pos0[0] : pos0_imm;
+    int nv_max = (is_tree ? pos0 : (pos0 + b_total)) / kpool;
+    if (nv_max <= top_k_blocks) return;
+
+    int qblk = blockIdx.x * 64;
+    int sp = blockIdx.y;
+    int tid = threadIdx.x;
+    int wid = tid >> 5;
+    int h_w = wid & 3;
+    int qp_w = wid >> 2;
+    int chunk = (nv_max + n_splits - 1) / n_splits;
+    int s_beg = sp * chunk;
+    int s_end = min(nv_max, s_beg + chunk);
+    if (s_beg >= s_end) return;
+
+    __shared__ signed char sm_q[4][64][128];
+    __shared__ signed char sm_k[16][128];
+    __shared__ int sm_sc[4][32][16];
+    __shared__ float sm_qs[4][64];
+    __shared__ float sm_ks[16];
+
+    for (int idx = tid; idx < 4 * 64 * 8; idx += 256) {
+        int hq = idx >> 9;
+        int mq = (idx >> 3) & 63;
+        int d16 = (idx & 7) * 16;
+        int t_sub = qblk + mq;
+        int t_glob = t_off + t_sub;
+        *reinterpret_cast<int4*>(&sm_q[hq][mq][d16]) = (t_sub < sb_cur && t_glob < b_total)
+            ? *reinterpret_cast<const int4*>(q_q + ((size_t)t_glob * 4u + (size_t)hq) * 128u + d16)
+            : make_int4(0, 0, 0, 0);
+    }
+    if (tid < 256) {
+        int hq = tid >> 6;
+        int mq = tid & 63;
+        int t_sub = qblk + mq;
+        int t_glob = t_off + t_sub;
+        sm_qs[hq][mq] = (t_sub < sb_cur && t_glob < b_total) ? q_s[(size_t)t_glob * 4u + (size_t)hq] : 0.0f;
+    }
+    __syncthreads();
+
+    int load_tk = tid >> 3;
+    int load_d16 = (tid & 7) * 16;
+
+    for (int k_base = s_beg; k_base < s_end; k_base += 16) {
+        int n_kv = min(16, s_end - k_base);
+        if (load_tk < 16) {
+            *reinterpret_cast<int4*>(&sm_k[load_tk][load_d16]) = (load_tk < n_kv)
+                ? *reinterpret_cast<const int4*>(kp_q + (size_t)(k_base + load_tk) * 128u + load_d16)
+                : make_int4(0, 0, 0, 0);
+        }
+        if (tid < 16) sm_ks[tid] = (tid < n_kv) ? kp_s[k_base + tid] : 0.0f;
+        __syncthreads();
+
+        for (int pass = 0; pass < 2; ++pass) {
+            int q_row_base = pass * 32 + qp_w * 16;
+            wmma::fragment<wmma::accumulator, 16, 16, 16, int> acc;
+            wmma::fill_fragment(acc, 0);
+#pragma unroll
+            for (int kk = 0; kk < 128; kk += 16) {
+                wmma::fragment<wmma::matrix_a, 16, 16, 16, signed char, wmma::row_major> qa;
+                wmma::fragment<wmma::matrix_b, 16, 16, 16, signed char, wmma::col_major> kb;
+                wmma::load_matrix_sync(qa, &sm_q[h_w][q_row_base][kk], 128);
+                wmma::load_matrix_sync(kb, &sm_k[0][kk], 128);
+                wmma::mma_sync(acc, qa, kb, acc);
+            }
+            wmma::store_matrix_sync(&sm_sc[h_w][qp_w * 16][0], acc, 16, wmma::mem_row_major);
+            __syncthreads();
+
+            for (int idx = tid; idx < 512; idx += 256) {
+                int lm = idx >> 4;
+                int tk = idx & 15;
+                int mq = pass * 32 + lm;
+                int t_sub = qblk + mq;
+                int t_glob = t_off + t_sub;
+                int blk = k_base + tk;
+                if (tk < n_kv && t_sub < sb_cur && t_glob < b_total) {
+                    int nv_t = (is_tree ? pos0 : (pos0 + t_glob + 1)) / kpool;
+                    if (blk < nv_t) {
+                        float sc = sm_ks[tk] * (
+                            fmaxf(0.0f, (float)sm_sc[0][lm][tk] * sm_qs[0][mq]) +
+                            fmaxf(0.0f, (float)sm_sc[1][lm][tk] * sm_qs[1][mq]) +
+                            fmaxf(0.0f, (float)sm_sc[2][lm][tk] * sm_qs[2][mq]) +
+                            fmaxf(0.0f, (float)sm_sc[3][lm][tk] * sm_qs[3][mq]));
+                        scores[(size_t)t_sub * (size_t)score_stride + (size_t)blk] = cqsa_f32_to_u16_nonneg(sc);
+                    }
+                }
+            }
+            __syncthreads();
+        }
+    }
+#endif
+}
+
 template <bool FUSE_HIST>
 __global__ void rad_cuda_qsa_score_wmma_i8_k(
     const int8_t* __restrict__ q_q,
@@ -642,30 +747,28 @@ __global__ void rad_cuda_qsa_filter_par_k(
     int* dst = out_top_blocks + (size_t)t * (size_t)top_k_blocks;
     uint32_t* cdst = g_cand + (size_t)t * (size_t)score_stride;
 
-    __shared__ uint32_t sm_gt, sm_eq, sm_gt_base, sm_eq_base;
-    for (int blk_base = s_beg; blk_base < s_end; blk_base += 256) {
-        if (tid == 0) { sm_gt = 0u; sm_eq = 0u; }
-        __syncthreads();
-        int blk = blk_base + tid;
-        uint16_t u16 = (blk < s_end) ? sc[blk] : 0u;
-        uint32_t k1 = u16 >> 7;
-        bool is_gt = (blk < s_end) && (k1 > thr1);
-        bool is_eq = (blk < s_end) && (k1 == thr1);
-        uint32_t my_off = is_gt ? atomicAdd(&sm_gt, 1u) : (is_eq ? atomicAdd(&sm_eq, 1u) : 0u);
-        __syncthreads();
-        if (tid == 0) {
-            if (sm_gt) sm_gt_base = atomicAdd(&g_meta[t * 8 + 2], sm_gt);
-            if (sm_eq) sm_eq_base = atomicAdd(&g_meta[t * 8 + 3], sm_eq);
+    int v_beg = (s_beg + 7) & ~7;
+    int head_end = min(v_beg, s_end);
+    for (int blk = s_beg + tid; blk < head_end; blk += 256) {
+        uint16_t u16 = sc[blk]; uint32_t k1 = u16 >> 7;
+        if (k1 > thr1) { uint32_t p = atomicAdd(&g_meta[t * 8 + 2], 1u); if (p < (uint32_t)top_k_blocks) dst[p] = blk; }
+        else if (k1 == thr1) { uint32_t cp = atomicAdd(&g_meta[t * 8 + 3], 1u); if (cp < (uint32_t)score_stride) cdst[cp] = (((uint32_t)(u16 & 127u)) << 24) | (uint32_t)blk; }
+    }
+    int v_end = s_end & ~7;
+    for (int blk = v_beg + tid * 8; blk < v_end; blk += 256 * 8) {
+        uint4 v = *reinterpret_cast<const uint4*>(sc + blk);
+        const uint16_t* u = reinterpret_cast<const uint16_t*>(&v);
+#pragma unroll
+        for (int j = 0; j < 8; ++j) {
+            uint16_t u16 = u[j]; uint32_t k1 = u16 >> 7;
+            if (k1 > thr1) { uint32_t p = atomicAdd(&g_meta[t * 8 + 2], 1u); if (p < (uint32_t)top_k_blocks) dst[p] = blk + j; }
+            else if (k1 == thr1) { uint32_t cp = atomicAdd(&g_meta[t * 8 + 3], 1u); if (cp < (uint32_t)score_stride) cdst[cp] = (((uint32_t)(u16 & 127u)) << 24) | (uint32_t)(blk + j); }
         }
-        __syncthreads();
-        if (is_gt) {
-            uint32_t p = sm_gt_base + my_off;
-            if (p < (uint32_t)top_k_blocks) dst[p] = blk;
-        } else if (is_eq) {
-            uint32_t cp = sm_eq_base + my_off;
-            if (cp < (uint32_t)score_stride) cdst[cp] = (((uint32_t)(u16 & 127u)) << 24) | (uint32_t)blk;
-        }
-        __syncthreads();
+    }
+    for (int blk = max(v_beg, v_end) + tid; blk < s_end; blk += 256) {
+        uint16_t u16 = sc[blk]; uint32_t k1 = u16 >> 7;
+        if (k1 > thr1) { uint32_t p = atomicAdd(&g_meta[t * 8 + 2], 1u); if (p < (uint32_t)top_k_blocks) dst[p] = blk; }
+        else if (k1 == thr1) { uint32_t cp = atomicAdd(&g_meta[t * 8 + 3], 1u); if (cp < (uint32_t)score_stride) cdst[cp] = (((uint32_t)(u16 & 127u)) << 24) | (uint32_t)blk; }
     }
 }
 
@@ -758,9 +861,10 @@ __global__ void rad_cuda_qsa_radix_top_k(
     int* dst = out_top_blocks + (size_t)t_glob * (size_t)top_k_blocks;
 
     __shared__ uint32_t sm_h[256];
-    __shared__ uint32_t sm_meta[4];
+    __shared__ uint32_t sm_meta[5];
+    __shared__ uint32_t sm_cand[2048];
     sm_h[tid] = 0u;
-    if (tid < 4) sm_meta[tid] = 0u;
+    if (tid < 5) sm_meta[tid] = 0u;
     __syncthreads();
 
     int nv8 = nv & ~7;
@@ -775,14 +879,8 @@ __global__ void rad_cuda_qsa_radix_top_k(
 
     if (tid == 0) {
         uint32_t acc = 0u, thr = 0u;
-        for (int k = 255; k >= 0; --k) {
-            uint32_t c = sm_h[k];
-            if (acc + c >= (uint32_t)top_k_blocks) { thr = (uint32_t)k; break; }
-            acc += c;
-        }
-        sm_meta[0] = thr;
-        sm_meta[1] = acc;
-        sm_meta[2] = 0u;
+        for (int k = 255; k >= 0; --k) { uint32_t c = sm_h[k]; if (acc + c >= (uint32_t)top_k_blocks) { thr = (uint32_t)k; break; } acc += c; }
+        sm_meta[0] = thr; sm_meta[1] = acc; sm_meta[2] = 0u; sm_meta[4] = 0u;
     }
     __syncthreads();
 
@@ -796,83 +894,51 @@ __global__ void rad_cuda_qsa_radix_top_k(
         const uint16_t* u = reinterpret_cast<const uint16_t*>(&v);
 #pragma unroll
         for (int j = 0; j < 8; ++j) {
-            uint16_t u16 = u[j];
-            uint32_t k1 = u16 >> 7;
-            if (k1 > thr1) {
-                uint32_t p = atomicAdd(&sm_meta[2], 1u);
-                if (p < (uint32_t)top_k_blocks) dst[p] = b + j;
-            } else if (k1 == thr1) {
-                atomicAdd(&sm_h[u16 & 127u], 1u);
-            }
+            uint16_t u16 = u[j]; uint32_t k1 = u16 >> 7;
+            if (k1 > thr1) { uint32_t p = atomicAdd(&sm_meta[2], 1u); if (p < (uint32_t)top_k_blocks) dst[p] = b + j; }
+            else if (k1 == thr1) { uint32_t k2 = u16 & 127u; atomicAdd(&sm_h[k2], 1u); uint32_t ci = atomicAdd(&sm_meta[4], 1u); if (ci < 2048u) sm_cand[ci] = (k2 << 24) | (uint32_t)(b + j); }
         }
     }
     for (int b = nv8 + tid; b < nv; b += 256) {
-        uint16_t u16 = sc[b];
-        uint32_t k1 = u16 >> 7;
-        if (k1 > thr1) {
-            uint32_t p = atomicAdd(&sm_meta[2], 1u);
-            if (p < (uint32_t)top_k_blocks) dst[p] = b;
-        } else if (k1 == thr1) {
-            atomicAdd(&sm_h[u16 & 127u], 1u);
-        }
+        uint16_t u16 = sc[b]; uint32_t k1 = u16 >> 7;
+        if (k1 > thr1) { uint32_t p = atomicAdd(&sm_meta[2], 1u); if (p < (uint32_t)top_k_blocks) dst[p] = b; }
+        else if (k1 == thr1) { uint32_t k2 = u16 & 127u; atomicAdd(&sm_h[k2], 1u); uint32_t ci = atomicAdd(&sm_meta[4], 1u); if (ci < 2048u) sm_cand[ci] = (k2 << 24) | (uint32_t)b; }
     }
     __syncthreads();
 
     if (tid == 0) {
-        uint32_t rem = (uint32_t)top_k_blocks - gt1;
-        uint32_t acc = 0u, thr2 = 0u;
-        for (int k = 127; k >= 0; --k) {
-            uint32_t c = sm_h[k];
-            if (acc + c >= rem) { thr2 = (uint32_t)k; break; }
-            acc += c;
-        }
+        uint32_t rem = (uint32_t)top_k_blocks - gt1, acc = 0u, thr2 = 0u;
+        for (int k = 127; k >= 0; --k) { uint32_t c = sm_h[k]; if (acc + c >= rem) { thr2 = (uint32_t)k; break; } acc += c; }
         sm_meta[3] = thr2;
     }
     __syncthreads();
 
     uint32_t thr2 = sm_meta[3];
-    for (int b = tid * 8; b < nv8; b += 256 * 8) {
-        uint4 v = *reinterpret_cast<const uint4*>(sc + b);
-        const uint16_t* u = reinterpret_cast<const uint16_t*>(&v);
-#pragma unroll
-        for (int j = 0; j < 8; ++j) {
-            uint16_t u16 = u[j];
-            if ((u16 >> 7) == thr1 && (u16 & 127u) > thr2) {
-                uint32_t p = atomicAdd(&sm_meta[2], 1u);
-                if (p < (uint32_t)top_k_blocks) dst[p] = b + j;
+    uint32_t n_cand = sm_meta[4];
+    if (n_cand <= 2048u) {
+        for (uint32_t i = tid; i < n_cand; i += 256u) {
+            uint32_t pack = sm_cand[i];
+            if ((pack >> 24) > thr2) { uint32_t p = atomicAdd(&sm_meta[2], 1u); if (p < (uint32_t)top_k_blocks) dst[p] = (int)(pack & 0xFFFFFFu); }
+        }
+        __syncthreads();
+        if (sm_meta[2] < (uint32_t)top_k_blocks) {
+            for (uint32_t i = tid; i < n_cand; i += 256u) {
+                if (sm_meta[2] >= (uint32_t)top_k_blocks) break;
+                uint32_t pack = sm_cand[i];
+                if ((pack >> 24) == thr2) { uint32_t p = atomicAdd(&sm_meta[2], 1u); if (p < (uint32_t)top_k_blocks) dst[p] = (int)(pack & 0xFFFFFFu); }
             }
         }
-    }
-    for (int b = nv8 + tid; b < nv; b += 256) {
-        uint16_t u16 = sc[b];
-        if ((u16 >> 7) == thr1 && (u16 & 127u) > thr2) {
-            uint32_t p = atomicAdd(&sm_meta[2], 1u);
-            if (p < (uint32_t)top_k_blocks) dst[p] = b;
-        }
-    }
-    __syncthreads();
-
-    if (sm_meta[2] < (uint32_t)top_k_blocks) {
+    } else {
         for (int b = tid * 8; b < nv8; b += 256 * 8) {
-            if (sm_meta[2] >= (uint32_t)top_k_blocks) break;
             uint4 v = *reinterpret_cast<const uint4*>(sc + b);
             const uint16_t* u = reinterpret_cast<const uint16_t*>(&v);
 #pragma unroll
-            for (int j = 0; j < 8; ++j) {
-                uint16_t u16 = u[j];
-                if ((u16 >> 7) == thr1 && (u16 & 127u) == thr2) {
-                    uint32_t p = atomicAdd(&sm_meta[2], 1u);
-                    if (p < (uint32_t)top_k_blocks) dst[p] = b + j;
-                }
-            }
+            for (int j = 0; j < 8; ++j) { if ((u[j] >> 7) == thr1 && (u[j] & 127u) > thr2) { uint32_t p = atomicAdd(&sm_meta[2], 1u); if (p < (uint32_t)top_k_blocks) dst[p] = b + j; } }
         }
-        for (int b = nv8 + tid; b < nv; b += 256) {
-            if (sm_meta[2] >= (uint32_t)top_k_blocks) break;
-            uint16_t u16 = sc[b];
-            if ((u16 >> 7) == thr1 && (u16 & 127u) == thr2) {
-                uint32_t p = atomicAdd(&sm_meta[2], 1u);
-                if (p < (uint32_t)top_k_blocks) dst[p] = b;
-            }
+        for (int b = nv8 + tid; b < nv; b += 256) { if ((sc[b] >> 7) == thr1 && (sc[b] & 127u) > thr2) { uint32_t p = atomicAdd(&sm_meta[2], 1u); if (p < (uint32_t)top_k_blocks) dst[p] = b; } }
+        __syncthreads();
+        if (sm_meta[2] < (uint32_t)top_k_blocks) {
+            for (int b = tid; b < nv; b += 256) { if (sm_meta[2] >= (uint32_t)top_k_blocks) break; if ((sc[b] >> 7) == thr1 && (sc[b] & 127u) == thr2) { uint32_t p = atomicAdd(&sm_meta[2], 1u); if (p < (uint32_t)top_k_blocks) dst[p] = b; } }
         }
     }
     __syncthreads();
@@ -1715,18 +1781,20 @@ int rad_llm_qsa_select_top(
 
     if (b <= QSA_MAX_PAR_B) {
         if (b == 1) {
-            rad_cuda_qsa_score_b1_hist_k<<<dim3(64), dim3(128), 0, s>>>(
+            int b1_sp = (max_pools > 32768) ? 160 : 64;
+            rad_cuda_qsa_score_b1_hist_k<<<dim3(b1_sp), dim3(128), 0, s>>>(
                 q_q, q_s, kp_q, kp_s,
-                g_cqsa_scores, g_cqsa_hist, out_n_sel, d_pos0, pos0_imm, kpool, top_k_blocks, is_tree, 64);
+                g_cqsa_scores, g_cqsa_hist, out_n_sel, d_pos0, pos0_imm, kpool, top_k_blocks, is_tree, b1_sp);
         } else {
-            rad_cuda_qsa_score_wmma_i8_k<true><<<dim3(1, 32), dim3(128), 0, s>>>(
+            int bm_sp = (max_pools > 32768) ? 96 : 32;
+            rad_cuda_qsa_score_wmma_i8_k<true><<<dim3(1, bm_sp), dim3(128), 0, s>>>(
                 q_q, q_s, kp_q, kp_s,
                 g_cqsa_scores, g_cqsa_hist, d_pos0, pos0_imm, b, 0, b,
-                kpool, top_k_blocks, is_tree, max_pools, 32);
+                kpool, top_k_blocks, is_tree, max_pools, bm_sp);
         }
         rad_cuda_qsa_hist_thr_k<<<dim3(b), dim3(32), 0, s>>>(
             g_cqsa_hist, g_cqsa_meta, out_n_sel, d_pos0, pos0_imm, b, kpool, top_k_blocks, is_tree);
-        int f_sp = (b == 1) ? 32 : ((b <= 4) ? 16 : 8);
+        int f_sp = (b == 1) ? ((max_pools > 32768) ? 64 : 32) : ((b <= 4) ? 16 : 8);
         rad_cuda_qsa_filter_par_k<<<dim3(b, f_sp), dim3(256), 0, s>>>(
             g_cqsa_scores, g_cqsa_meta, g_cqsa_cand, out_top_blocks,
             d_pos0, pos0_imm, kpool, top_k_blocks, is_tree, max_pools, f_sp);
@@ -1735,13 +1803,20 @@ int rad_llm_qsa_select_top(
         return 0;
     }
 
-    int sp_n = (max_pools > 65536) ? 16 : 4;
+    int sp_n = (max_pools > 131072) ? 64 : ((max_pools > 32768) ? 32 : ((max_pools > 8192) ? 16 : 4));
     for (int t_off = 0; t_off < b; t_off += sb_lim) {
         int sb_cur = (b - t_off < sb_lim) ? (b - t_off) : sb_lim;
-        rad_cuda_qsa_score_wmma_i8_k<false><<<dim3((sb_cur + 15) / 16, sp_n), dim3(128), 0, s>>>(
-            q_q, q_s, kp_q, kp_s,
-            g_cqsa_scores, nullptr, d_pos0, pos0_imm, b, t_off, sb_cur,
-            kpool, top_k_blocks, is_tree, max_pools, sp_n);
+        if (sb_cur >= 32) {
+            rad_cuda_qsa_score_wmma_i8_q64_k<<<dim3((sb_cur + 63) / 64, sp_n), dim3(256), 0, s>>>(
+                q_q, q_s, kp_q, kp_s,
+                g_cqsa_scores, d_pos0, pos0_imm, b, t_off, sb_cur,
+                kpool, top_k_blocks, is_tree, max_pools, sp_n);
+        } else {
+            rad_cuda_qsa_score_wmma_i8_k<false><<<dim3((sb_cur + 15) / 16, sp_n), dim3(128), 0, s>>>(
+                q_q, q_s, kp_q, kp_s,
+                g_cqsa_scores, nullptr, d_pos0, pos0_imm, b, t_off, sb_cur,
+                kpool, top_k_blocks, is_tree, max_pools, sp_n);
+        }
         rad_cuda_qsa_radix_top_k<<<dim3(sb_cur), dim3(256), 0, s>>>(
             g_cqsa_scores, out_top_blocks, out_n_sel, d_pos0, pos0_imm, t_off, sb_cur,
             kpool, top_k_blocks, is_tree, max_pools);

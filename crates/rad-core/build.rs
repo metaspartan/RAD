@@ -346,9 +346,13 @@ static void rad_universal_do_init(void) {
         snprintf(chosen, sizeof(chosen), "%s", explicit_lib);
     } else {
         const char* forced = getenv("RAD_BACKEND");
-        const char* order[2] = { "cuda", "rocm" };
-        int n_try = 2;
-        if (forced && (strcasecmp(forced, "cuda") == 0)) {
+        const char* forced_dev = getenv("RAD_DEVICE");
+        const char* order[3] = { "cuda", "rocm", "cpu" };
+        int n_try = 3;
+        if ((forced && strcasecmp(forced, "cpu") == 0) || (forced_dev && strcasecmp(forced_dev, "cpu") == 0)) {
+            order[0] = "cpu";
+            n_try = 1;
+        } else if (forced && (strcasecmp(forced, "cuda") == 0)) {
             order[0] = "cuda";
             n_try = 1;
         } else if (forced && (strcasecmp(forced, "rocm") == 0 || strcasecmp(forced, "hip") == 0)) {
@@ -357,9 +361,15 @@ static void rad_universal_do_init(void) {
         } else if (access("/dev/nvidiactl", F_OK) == 0) {
             order[0] = "cuda";
             order[1] = "rocm";
+            order[2] = "cpu";
         } else if (access("/dev/kfd", F_OK) == 0) {
             order[0] = "rocm";
             order[1] = "cuda";
+            order[2] = "cpu";
+        } else {
+            order[0] = "cuda";
+            order[1] = "rocm";
+            order[2] = "cpu";
         }
         for (int i = 0; i < n_try && !handle; ++i) {
             handle = try_open_backend(order[i], exe_dir, chosen, sizeof(chosen));
@@ -369,8 +379,8 @@ static void rad_universal_do_init(void) {
 
     if (!handle) {
         fprintf(stderr,
-            "[rad] error: no compatible GPU backend library found under %s/lib/{cuda,rocm}/librad_ops.so.\n"
-            "[rad] install CUDA or ROCm runtime, or set RAD_BACKEND=cuda|rocm or RAD_OPS_LIB=/path/to/librad_ops.so\n",
+            "[rad] error: no compatible compute backend library found under %s/lib/{cuda,rocm,cpu}/librad_ops.so.\n"
+            "[rad] install CUDA, ROCm, or build kernels/cpu, or set RAD_BACKEND=cuda|rocm|cpu or RAD_OPS_LIB=/path/to/librad_ops.so\n",
             exe_dir);
         exit(1);
     }
@@ -643,14 +653,17 @@ fn build_universal_shim_windows(manifest_dir: &Path) {
 
             if handle.is_null() {{
                 let forced = std::env::var("RAD_BACKEND").unwrap_or_default();
-                let order: Vec<&str> = if forced.eq_ignore_ascii_case("cuda") {{
+                let forced_dev = std::env::var("RAD_DEVICE").unwrap_or_default();
+                let order: Vec<&str> = if forced.eq_ignore_ascii_case("cpu") || forced_dev.eq_ignore_ascii_case("cpu") {{
+                    vec!["cpu"]
+                }} else if forced.eq_ignore_ascii_case("cuda") {{
                     vec!["cuda"]
                 }} else if forced.eq_ignore_ascii_case("rocm") || forced.eq_ignore_ascii_case("hip") {{
                     vec!["rocm"]
                 }} else if !load_dll_name("nvcuda.dll").is_null() {{
-                    vec!["cuda", "rocm"]
+                    vec!["cuda", "rocm", "cpu"]
                 }} else {{
-                    vec!["rocm", "cuda"]
+                    vec!["rocm", "cuda", "cpu"]
                 }};
                 for b in order {{
                     if let Some((h, p)) = try_open_backend(b, &exe_dir) {{
@@ -664,8 +677,8 @@ fn build_universal_shim_windows(manifest_dir: &Path) {
 
             if handle.is_null() {{
                 eprintln!(
-                    "[rad] error: no compatible GPU backend DLL found under {{}}\\lib\\(cuda|rocm)\\rad_ops.dll.\n\
-                     [rad] install NVIDIA CUDA or AMD HIP runtime, or set RAD_BACKEND=cuda|rocm or RAD_OPS_LIB=C:\\path\\to\\rad_ops.dll",
+                    "[rad] error: no compatible compute backend DLL found under {{}}\\lib\\(cuda|rocm|cpu)\\rad_ops.dll.\n\
+                     [rad] install NVIDIA CUDA or AMD HIP runtime, or build kernels\\cpu, or set RAD_BACKEND=cuda|rocm|cpu or RAD_OPS_LIB=C:\\path\\to\\rad_ops.dll",
                     exe_dir.display()
                 );
                 std::process::exit(1);
@@ -720,6 +733,11 @@ fn main() {
             println!("cargo:rustc-link-search=native={}", kernels_dir.display());
             println!("cargo:rustc-link-lib=dylib=rad_ops");
             println!("cargo:rerun-if-changed={}", kernels_dir.join("rad_ops.dll").display());
+        } else if forced.eq_ignore_ascii_case("cpu") {
+            let kernels_dir = manifest_dir.parent().unwrap().parent().unwrap().join("kernels").join("cpu");
+            println!("cargo:rustc-link-search=native={}", kernels_dir.display());
+            println!("cargo:rustc-link-lib=dylib=rad_ops");
+            println!("cargo:rerun-if-changed={}", kernels_dir.join("rad_ops.dll").display());
         } else {
             let kernels_dir = manifest_dir.parent().unwrap().parent().unwrap().join("kernels").join("rocm");
             println!("cargo:rustc-link-search=native={}", kernels_dir.display());
@@ -736,6 +754,13 @@ fn main() {
         println!("cargo:rerun-if-changed={}", kernels_dir.join("librad_ops.dylib").display());
     } else if is_universal_backend() {
         build_universal_shim(&manifest_dir);
+    } else if env::var("RAD_BACKEND").ok().map(|s| s.eq_ignore_ascii_case("cpu")).unwrap_or(false) {
+        let kernels_dir = manifest_dir.parent().unwrap().parent().unwrap().join("kernels").join("cpu");
+        println!("cargo:rustc-link-search=native={}", kernels_dir.display());
+        println!("cargo:rustc-link-arg=-Wl,-rpath,$ORIGIN/lib/cpu");
+        println!("cargo:rustc-link-arg=-Wl,-rpath,{}", kernels_dir.display());
+        println!("cargo:rustc-link-lib=dylib=rad_ops");
+        println!("cargo:rerun-if-changed={}", kernels_dir.join("librad_ops.so").display());
     } else if is_cuda_backend() {
         let kernels_dir = manifest_dir.parent().unwrap().parent().unwrap().join("kernels").join("cuda");
         println!("cargo:rustc-link-search=native={}", kernels_dir.display());

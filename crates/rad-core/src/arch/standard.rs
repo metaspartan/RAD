@@ -749,7 +749,7 @@ impl StandardLlm {
             max_batch,
             stream,
             decode_graph: None,
-            graph_state: 0,
+            graph_state: if crate::weights::ssd_stream::ssd_stream_enabled() || std::env::var("RAD_NO_GRAPH").ok().as_deref() == Some("1") { 3 } else { 0 },
             graph_capturing: false,
             #[cfg(target_os = "macos")]
             ane_prewarmed: false,

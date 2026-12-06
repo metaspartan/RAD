@@ -387,6 +387,7 @@ impl QwenMtpDrafter {
                 w_gate_s2: None,
                 w_up_s2: None,
                 w_down_s2: None,
+                ssd_stream: None,
                 n_expert,
                 n_ff_exp,
                 shared,

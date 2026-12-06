@@ -186,8 +186,9 @@ jobs:
         with:
           name: cuda-dist
           path: artifacts/cuda
-      - name: Build universal auto-detecting Linux binary
+      - name: Build universal auto-detecting Linux binary + CPU backend
         run: |
+          RAD_CPU_PORTABLE=1 bash kernels/cpu/build_rad_ops.sh
           cargo build --release --bin rad
           ldd target/release/rad
           ./target/release/rad --help
@@ -195,10 +196,11 @@ jobs:
         run: |
           VER="${{ needs.build-linux-rocm.outputs.version }}"
           DIR="dist/rad-${VER}-linux-x86_64-universal"
-          mkdir -p "${DIR}/lib/rocm" "${DIR}/lib/cuda"
+          mkdir -p "${DIR}/lib/rocm" "${DIR}/lib/cuda" "${DIR}/lib/cpu"
           cp target/release/rad "${DIR}/rad"
           cp artifacts/rocm/rocm-lib/librad_ops.so "${DIR}/lib/rocm/librad_ops.so"
           cp artifacts/cuda/cuda-lib/librad_ops.so "${DIR}/lib/cuda/librad_ops.so"
+          cp kernels/cpu/librad_ops.so "${DIR}/lib/cpu/librad_ops.so"
           cp LICENSE README.md "${DIR}/"
           "${DIR}/rad" --help
           tar -C dist -czf "dist/rad-${VER}-linux-x86_64-universal.tar.gz" "rad-${VER}-linux-x86_64-universal"
@@ -345,6 +347,7 @@ jobs:
     needs: [build-linux-rocm, build-windows-cuda, build-windows-rocm]
     steps:
       - uses: actions/checkout@v4
+      - uses: ilammy/msvc-dev-cmd@v1
       - uses: actions/download-artifact@v4
         with:
           name: win-cuda-dist
@@ -356,13 +359,15 @@ jobs:
       - name: Create Windows ROCm zip, Universal zip, and Inno Setup installer
         shell: pwsh
         run: |
+          pwsh -NoProfile -File kernels/cpu/build_rad_ops.ps1
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           $ver = "${{ needs.build-linux-rocm.outputs.version }}"
           $rocmDir = "dist\rad-$ver-windows-x86_64-rocm"
           $uniDir = "dist\rad-$ver-windows-x86_64-universal"
           $winExe = (Get-ChildItem artifacts\win-cuda -Recurse -Filter rad.exe | Select-Object -First 1).FullName
           $cudaDll = (Get-ChildItem artifacts\win-cuda -Recurse -Filter rad_ops.dll | Select-Object -First 1).FullName
           $rocmDll = (Get-ChildItem artifacts\win-rocm -Recurse -Filter rad_ops.dll | Select-Object -First 1).FullName
-          New-Item -ItemType Directory -Force -Path "$rocmDir\lib\rocm", "$uniDir\lib\cuda", "$uniDir\lib\rocm" | Out-Null
+          New-Item -ItemType Directory -Force -Path "$rocmDir\lib\rocm", "$uniDir\lib\cuda", "$uniDir\lib\rocm", "$uniDir\lib\cpu" | Out-Null
           Copy-Item $winExe "$rocmDir\rad.exe"
           Copy-Item $rocmDll "$rocmDir\lib\rocm\rad_ops.dll"
           Copy-Item LICENSE, README.md "$rocmDir\"
@@ -371,6 +376,7 @@ jobs:
           Copy-Item $winExe "$uniDir\rad.exe"
           Copy-Item $cudaDll "$uniDir\lib\cuda\rad_ops.dll"
           Copy-Item $rocmDll "$uniDir\lib\rocm\rad_ops.dll"
+          Copy-Item kernels\cpu\rad_ops.dll "$uniDir\lib\cpu\rad_ops.dll"
           Copy-Item LICENSE, README.md "$uniDir\"
           & "$uniDir\rad.exe" --help
           Compress-Archive -Path $uniDir -DestinationPath "dist\rad-$ver-windows-x86_64-universal.zip" -Force

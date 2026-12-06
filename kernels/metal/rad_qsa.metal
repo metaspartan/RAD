@@ -349,7 +349,7 @@ kernel void mtl_qsa_score_b1_hist(
     if (c1) atomic_fetch_add_explicit(&g_hist[tid + 128], c1, memory_order_relaxed);
 }
 
-kernel void mtl_qsa_score_i8(
+kernel void mtl_qsa_score_i8_mma_hist(
     device const char* q_idx_buf [[buffer(0)]],
     device const char* k_pool_buf [[buffer(1)]],
     device uint16_t* scores [[buffer(2)]],
@@ -357,97 +357,118 @@ kernel void mtl_qsa_score_i8(
     device const int* d_pos0 [[buffer(4)]],
     constant MqsaScoreParams& p [[buffer(5)]],
     uint2 tgid [[threadgroup_position_in_grid]],
-    uint tid [[thread_index_in_threadgroup]]
+    uint tid [[thread_index_in_threadgroup]],
+    uint sg [[simdgroup_index_in_threadgroup]]
 ) {
     int pos0 = p.has_dpos ? d_pos0[0] : p.pos0_imm;
     int nv_max = (p.is_tree ? pos0 : (pos0 + p.b_total)) / p.kpool;
     if (nv_max <= p.top_k_blocks) return;
 
-    int qblk = int(tgid.x) * 16;
     int sp = int(tgid.y);
-    uint wid = tid >> 5;
-    uint lane = tid & 31;
-    uint sub = lane & 7;
-    uint grp4 = lane >> 3;
-    uint d16 = sub * 16;
-
     int chunk = (nv_max + p.n_splits - 1) / p.n_splits;
     int s_beg = sp * chunk;
     int s_end = min(nv_max, s_beg + chunk);
     if (s_beg >= s_end) return;
 
-    int t_sub = qblk + int(wid) * 4 + int(grp4);
-    int t_glob = p.t_off + t_sub;
-    bool vq = (t_sub < p.sb_cur) && (t_glob < p.b_total);
-    int nv_t = vq ? ((p.is_tree ? pos0 : (pos0 + t_glob + 1)) / p.kpool) : 0;
-
     device const float* q_s = reinterpret_cast<device const float*>(q_idx_buf + size_t(p.b_total) * 512ul);
     device const float* kp_s = reinterpret_cast<device const float*>(k_pool_buf + size_t(p.pool_cap) * 128ul);
 
-    char4 q0a = char4(0), q0b = char4(0), q0c = char4(0), q0d = char4(0);
-    char4 q1a = char4(0), q1b = char4(0), q1c = char4(0), q1d = char4(0);
-    char4 q2a = char4(0), q2b = char4(0), q2c = char4(0), q2d = char4(0);
-    char4 q3a = char4(0), q3b = char4(0), q3c = char4(0), q3d = char4(0);
-    float qs0 = 0.0f, qs1 = 0.0f, qs2 = 0.0f, qs3 = 0.0f;
-    if (vq) {
-        size_t qbase = size_t(t_glob) * 4ul;
-        device const char4* p0 = reinterpret_cast<device const char4*>(q_idx_buf + (qbase + 0ul) * 128ul + d16);
-        device const char4* p1 = reinterpret_cast<device const char4*>(q_idx_buf + (qbase + 1ul) * 128ul + d16);
-        device const char4* p2 = reinterpret_cast<device const char4*>(q_idx_buf + (qbase + 2ul) * 128ul + d16);
-        device const char4* p3 = reinterpret_cast<device const char4*>(q_idx_buf + (qbase + 3ul) * 128ul + d16);
-        q0a = p0[0]; q0b = p0[1]; q0c = p0[2]; q0d = p0[3];
-        q1a = p1[0]; q1b = p1[1]; q1c = p1[2]; q1d = p1[3];
-        q2a = p2[0]; q2b = p2[1]; q2c = p2[2]; q2d = p2[3];
-        q3a = p3[0]; q3b = p3[1]; q3c = p3[2]; q3d = p3[3];
-        qs0 = q_s[qbase + 0ul]; qs1 = q_s[qbase + 1ul]; qs2 = q_s[qbase + 2ul]; qs3 = q_s[qbase + 3ul];
-    }
-
-    threadgroup char4 sm_k[16][32];
+    threadgroup char sm_qi[4][16][128];
+    threadgroup half sm_qt[4][16][16];
+    threadgroup half sm_kt[16][16];
+    threadgroup float sm_sc[4][16][16];
+    threadgroup float sm_qs[4][16];
     threadgroup float sm_ks[16];
-    uint load_tk = tid >> 3;
-    uint load_c4 = (tid & 7) * 4;
+    threadgroup atomic_uint sm_h[16 * 256];
+
+    for (int idx = int(tid); idx < 16 * 256; idx += 128) {
+        atomic_store_explicit(&sm_h[idx], 0u, memory_order_relaxed);
+    }
+    int qblk = int(tgid.x) * 16;
+    uint lane = tid & 31u;
+    for (int idx = int(tid); idx < 4 * 16 * 32; idx += 128) {
+        int hq = idx >> 9;
+        int mq = (idx >> 5) & 15;
+        int c4 = idx & 31;
+        int t_sub = qblk + mq;
+        int t_glob = p.t_off + t_sub;
+        *reinterpret_cast<threadgroup char4*>(&sm_qi[hq][mq][c4 * 4]) = (t_sub < p.sb_cur && t_glob < p.b_total)
+            ? reinterpret_cast<device const char4*>(q_idx_buf + (size_t(t_glob) * 4ul + size_t(hq)) * 128ul)[c4]
+            : char4(0);
+    }
+    if (tid < 64u) {
+        int hq = int(tid) >> 4;
+        int mq = int(tid) & 15;
+        int t_sub = qblk + mq;
+        int t_glob = p.t_off + t_sub;
+        sm_qs[hq][mq] = (t_sub < p.sb_cur && t_glob < p.b_total) ? q_s[size_t(t_glob) * 4ul + size_t(hq)] : 0.0f;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
 
     for (int k_base = s_beg; k_base < s_end; k_base += 16) {
         int n_kv = min(16, s_end - k_base);
-        if (int(load_tk) < n_kv) {
-            device const char4* kp = reinterpret_cast<device const char4*>(k_pool_buf + size_t(k_base + int(load_tk)) * 128ul + load_c4 * 4);
-            sm_k[load_tk][load_c4 + 0] = kp[0];
-            sm_k[load_tk][load_c4 + 1] = kp[1];
-            sm_k[load_tk][load_c4 + 2] = kp[2];
-            sm_k[load_tk][load_c4 + 3] = kp[3];
+        if (tid < 16u) sm_ks[tid] = (int(tid) < n_kv) ? kp_s[k_base + int(tid)] : 0.0f;
+        simdgroup_float8x8 c00(0.0f), c01(0.0f), c10(0.0f), c11(0.0f);
+        for (int kk = 0; kk < 128; kk += 16) {
+            if (tid < 64u) {
+                int tk = int(tid) >> 2;
+                int c4 = int(tid) & 3;
+                *reinterpret_cast<threadgroup half4*>(&sm_kt[tk][c4 * 4]) = (tk < n_kv)
+                    ? half4(reinterpret_cast<device const char4*>(k_pool_buf + size_t(k_base + tk) * 128ul + size_t(kk))[c4])
+                    : half4(0.0h);
+            }
+            for (int j = 0; j < 2; ++j) {
+                int idx = j * 32 + int(lane);
+                int lm = idx >> 2;
+                int c4 = idx & 3;
+                *reinterpret_cast<threadgroup half4*>(&sm_qt[sg][lm][c4 * 4]) =
+                    half4(*reinterpret_cast<threadgroup char4*>(&sm_qi[sg][lm][kk + c4 * 4]));
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            for (int sk = 0; sk < 16; sk += 8) {
+                simdgroup_half8x8 qa0, qa1, kb0, kb1;
+                simdgroup_load(qa0, &sm_qt[sg][0][sk], 16);
+                simdgroup_load(qa1, &sm_qt[sg][8][sk], 16);
+                simdgroup_load(kb0, &sm_kt[0][sk], 16, ulong2(0), true);
+                simdgroup_load(kb1, &sm_kt[8][sk], 16, ulong2(0), true);
+                simdgroup_multiply_accumulate(c00, qa0, kb0, c00);
+                simdgroup_multiply_accumulate(c01, qa0, kb1, c01);
+                simdgroup_multiply_accumulate(c10, qa1, kb0, c10);
+                simdgroup_multiply_accumulate(c11, qa1, kb1, c11);
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
         }
-        if (tid < 16) sm_ks[tid] = (int(tid) < n_kv) ? kp_s[k_base + int(tid)] : 0.0f;
+        simdgroup_store(c00, &sm_sc[sg][0][0], 16);
+        simdgroup_store(c01, &sm_sc[sg][0][8], 16);
+        simdgroup_store(c10, &sm_sc[sg][8][0], 16);
+        simdgroup_store(c11, &sm_sc[sg][8][8], 16);
         threadgroup_barrier(mem_flags::mem_threadgroup);
 
-        if (vq) {
-            uint c4 = sub * 4;
-            for (int tk = 0; tk < n_kv; ++tk) {
-                char4 ka = sm_k[tk][c4 + 0], kb = sm_k[tk][c4 + 1], kc = sm_k[tk][c4 + 2], kd = sm_k[tk][c4 + 3];
-                int a0 = mqsa_dot4(q0a, ka) + mqsa_dot4(q0b, kb) + mqsa_dot4(q0c, kc) + mqsa_dot4(q0d, kd);
-                int a1 = mqsa_dot4(q1a, ka) + mqsa_dot4(q1b, kb) + mqsa_dot4(q1c, kc) + mqsa_dot4(q1d, kd);
-                int a2 = mqsa_dot4(q2a, ka) + mqsa_dot4(q2b, kb) + mqsa_dot4(q2c, kc) + mqsa_dot4(q2d, kd);
-                int a3 = mqsa_dot4(q3a, ka) + mqsa_dot4(q3b, kb) + mqsa_dot4(q3c, kc) + mqsa_dot4(q3d, kd);
-                for (ushort off = 4; off > 0; off >>= 1) {
-                    a0 += simd_shuffle_xor(a0, off);
-                    a1 += simd_shuffle_xor(a1, off);
-                    a2 += simd_shuffle_xor(a2, off);
-                    a3 += simd_shuffle_xor(a3, off);
-                }
-                if (sub == 0) {
-                    int blk = k_base + tk;
-                    if (blk < nv_t) {
-                        float sc = sm_ks[tk] * (max(0.0f, float(a0) * qs0) + max(0.0f, float(a1) * qs1)
-                                              + max(0.0f, float(a2) * qs2) + max(0.0f, float(a3) * qs3));
-                        uint16_t u16 = mqsa_f32_to_u16_nonneg(sc);
-                        scores[size_t(t_sub) * size_t(p.score_stride) + size_t(blk)] = u16;
-                        if (p.fuse_hist) {
-                            atomic_fetch_add_explicit(&g_hist[size_t(t_sub) * 256ul + size_t(u16 >> 7)], 1u, memory_order_relaxed);
-                        }
-                    }
+        for (int idx = int(tid); idx < 256; idx += 128) {
+            int lm = idx >> 4;
+            int tk = idx & 15;
+            int t_sub = qblk + lm;
+            int t_glob = p.t_off + t_sub;
+            int blk = k_base + tk;
+            if (tk < n_kv && t_sub < p.sb_cur && t_glob < p.b_total) {
+                int nv_t = (p.is_tree ? pos0 : (pos0 + t_glob + 1)) / p.kpool;
+                if (blk < nv_t) {
+                    float sc = sm_ks[tk] * (
+                        max(0.0f, sm_sc[0][lm][tk] * sm_qs[0][lm]) +
+                        max(0.0f, sm_sc[1][lm][tk] * sm_qs[1][lm]) +
+                        max(0.0f, sm_sc[2][lm][tk] * sm_qs[2][lm]) +
+                        max(0.0f, sm_sc[3][lm][tk] * sm_qs[3][lm]));
+                    uint16_t u16 = mqsa_f32_to_u16_nonneg(sc);
+                    scores[size_t(t_sub) * size_t(p.score_stride) + size_t(blk)] = u16;
+                    atomic_fetch_add_explicit(&sm_h[(t_sub << 8) + int(u16 >> 7)], 1u, memory_order_relaxed);
                 }
             }
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+    for (int idx = int(tid); idx < p.sb_cur * 256; idx += 128) {
+        uint c = atomic_load_explicit(&sm_h[idx], memory_order_relaxed);
+        if (c) atomic_fetch_add_explicit(&g_hist[idx], c, memory_order_relaxed);
     }
 }
 
@@ -466,7 +487,6 @@ kernel void mtl_qsa_score_i8_mma(
     int nv_max = (p.is_tree ? pos0 : (pos0 + p.b_total)) / p.kpool;
     if (nv_max <= p.top_k_blocks) return;
 
-    int qblk = int(tgid.x) * 16;
     int sp = int(tgid.y);
     int chunk = (nv_max + p.n_splits - 1) / p.n_splits;
     int s_beg = sp * chunk;
@@ -476,92 +496,107 @@ kernel void mtl_qsa_score_i8_mma(
     device const float* q_s = reinterpret_cast<device const float*>(q_idx_buf + size_t(p.b_total) * 512ul);
     device const float* kp_s = reinterpret_cast<device const float*>(k_pool_buf + size_t(p.pool_cap) * 128ul);
 
-    threadgroup half sm_q[4][16][128];
+    threadgroup char sm_qi[4][32][128];
+    threadgroup half sm_qt[4][16][16];
     threadgroup half sm_k[16][128];
     threadgroup float sm_sc[4][16][16];
-    threadgroup float sm_qs[4][16];
+    threadgroup float sm_qs[4][32];
     threadgroup float sm_ks[16];
 
-    for (int idx = int(tid); idx < 4 * 16 * 32; idx += 128) {
-        int hq = idx >> 9;
-        int mq = (idx >> 5) & 15;
-        int c4 = idx & 31;
+    int q_tile = p.fuse_hist ? 16 : 32;
+    int qblk = int(tgid.x) * q_tile;
+    uint lane = tid & 31u;
+    for (int idx = int(tid); idx < 4 * q_tile * 32; idx += 128) {
+        int hq = idx / (q_tile * 32);
+        int rem = idx - hq * (q_tile * 32);
+        int mq = rem >> 5;
+        int c4 = rem & 31;
         int t_sub = qblk + mq;
         int t_glob = p.t_off + t_sub;
-        threadgroup half4* dq = reinterpret_cast<threadgroup half4*>(&sm_q[hq][mq][c4 * 4]);
-        if (t_sub < p.sb_cur && t_glob < p.b_total) {
-            char4 v = reinterpret_cast<device const char4*>(q_idx_buf + (size_t(t_glob) * 4ul + size_t(hq)) * 128ul)[c4];
-            dq[0] = half4(v);
-        } else {
-            dq[0] = half4(0.0h);
-        }
+        threadgroup char4* dq = reinterpret_cast<threadgroup char4*>(&sm_qi[hq][mq][c4 * 4]);
+        dq[0] = (t_sub < p.sb_cur && t_glob < p.b_total)
+            ? reinterpret_cast<device const char4*>(q_idx_buf + (size_t(t_glob) * 4ul + size_t(hq)) * 128ul)[c4]
+            : char4(0);
     }
-    if (tid < 64u) {
-        int hq = int(tid >> 4);
-        int mq = int(tid & 15u);
+    if (int(tid) < 4 * q_tile) {
+        int hq = int(tid) / q_tile;
+        int mq = int(tid) - hq * q_tile;
         int t_sub = qblk + mq;
         int t_glob = p.t_off + t_sub;
         sm_qs[hq][mq] = (t_sub < p.sb_cur && t_glob < p.b_total) ? q_s[size_t(t_glob) * 4ul + size_t(hq)] : 0.0f;
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
 
+    int n_pass = p.fuse_hist ? 1 : 2;
     for (int k_base = s_beg; k_base < s_end; k_base += 16) {
         int n_kv = min(16, s_end - k_base);
         for (int idx = int(tid); idx < 16 * 32; idx += 128) {
             int tk = idx >> 5;
             int c4 = idx & 31;
             threadgroup half4* dk = reinterpret_cast<threadgroup half4*>(&sm_k[tk][c4 * 4]);
-            if (tk < n_kv) {
-                char4 v = reinterpret_cast<device const char4*>(k_pool_buf + size_t(k_base + tk) * 128ul)[c4];
-                dk[0] = half4(v);
-            } else {
-                dk[0] = half4(0.0h);
-            }
+            dk[0] = (tk < n_kv)
+                ? half4(reinterpret_cast<device const char4*>(k_pool_buf + size_t(k_base + tk) * 128ul)[c4])
+                : half4(0.0h);
         }
         if (tid < 16u) sm_ks[tid] = (int(tid) < n_kv) ? kp_s[k_base + int(tid)] : 0.0f;
         threadgroup_barrier(mem_flags::mem_threadgroup);
 
-        simdgroup_float8x8 c00(0.0f), c01(0.0f), c10(0.0f), c11(0.0f);
-        for (int kk = 0; kk < 128; kk += 8) {
-            simdgroup_half8x8 qa0, qa1, kb0, kb1;
-            simdgroup_load(qa0, &sm_q[sg][0][kk], 128);
-            simdgroup_load(qa1, &sm_q[sg][8][kk], 128);
-            simdgroup_load(kb0, &sm_k[0][kk], 128, ulong2(0), true);
-            simdgroup_load(kb1, &sm_k[8][kk], 128, ulong2(0), true);
-            simdgroup_multiply_accumulate(c00, qa0, kb0, c00);
-            simdgroup_multiply_accumulate(c01, qa0, kb1, c01);
-            simdgroup_multiply_accumulate(c10, qa1, kb0, c10);
-            simdgroup_multiply_accumulate(c11, qa1, kb1, c11);
-        }
-        simdgroup_store(c00, &sm_sc[sg][0][0], 16);
-        simdgroup_store(c01, &sm_sc[sg][0][8], 16);
-        simdgroup_store(c10, &sm_sc[sg][8][0], 16);
-        simdgroup_store(c11, &sm_sc[sg][8][8], 16);
-        threadgroup_barrier(mem_flags::mem_threadgroup);
+        for (int pass = 0; pass < n_pass; ++pass) {
+            int q_off = pass * 16;
+            simdgroup_float8x8 c00(0.0f), c01(0.0f), c10(0.0f), c11(0.0f);
+            for (int kk = 0; kk < 128; kk += 16) {
+                for (int j = 0; j < 2; ++j) {
+                    int idx = j * 32 + int(lane);
+                    int lm = idx >> 2;
+                    int c4 = idx & 3;
+                    *reinterpret_cast<threadgroup half4*>(&sm_qt[sg][lm][c4 * 4]) =
+                        half4(*reinterpret_cast<threadgroup char4*>(&sm_qi[sg][q_off + lm][kk + c4 * 4]));
+                }
+                simdgroup_barrier(mem_flags::mem_threadgroup);
+                for (int sk = 0; sk < 16; sk += 8) {
+                    simdgroup_half8x8 qa0, qa1, kb0, kb1;
+                    simdgroup_load(qa0, &sm_qt[sg][0][sk], 16);
+                    simdgroup_load(qa1, &sm_qt[sg][8][sk], 16);
+                    simdgroup_load(kb0, &sm_k[0][kk + sk], 128, ulong2(0), true);
+                    simdgroup_load(kb1, &sm_k[8][kk + sk], 128, ulong2(0), true);
+                    simdgroup_multiply_accumulate(c00, qa0, kb0, c00);
+                    simdgroup_multiply_accumulate(c01, qa0, kb1, c01);
+                    simdgroup_multiply_accumulate(c10, qa1, kb0, c10);
+                    simdgroup_multiply_accumulate(c11, qa1, kb1, c11);
+                }
+                simdgroup_barrier(mem_flags::mem_threadgroup);
+            }
+            simdgroup_store(c00, &sm_sc[sg][0][0], 16);
+            simdgroup_store(c01, &sm_sc[sg][0][8], 16);
+            simdgroup_store(c10, &sm_sc[sg][8][0], 16);
+            simdgroup_store(c11, &sm_sc[sg][8][8], 16);
+            threadgroup_barrier(mem_flags::mem_threadgroup);
 
-        for (int idx = int(tid); idx < 256; idx += 128) {
-            int mq = idx >> 4;
-            int tk = idx & 15;
-            int t_sub = qblk + mq;
-            int t_glob = p.t_off + t_sub;
-            int blk = k_base + tk;
-            if (tk < n_kv && t_sub < p.sb_cur && t_glob < p.b_total) {
-                int nv_t = (p.is_tree ? pos0 : (pos0 + t_glob + 1)) / p.kpool;
-                if (blk < nv_t) {
-                    float sc = sm_ks[tk] * (
-                        max(0.0f, sm_sc[0][mq][tk] * sm_qs[0][mq]) +
-                        max(0.0f, sm_sc[1][mq][tk] * sm_qs[1][mq]) +
-                        max(0.0f, sm_sc[2][mq][tk] * sm_qs[2][mq]) +
-                        max(0.0f, sm_sc[3][mq][tk] * sm_qs[3][mq]));
-                    uint16_t u16 = mqsa_f32_to_u16_nonneg(sc);
-                    scores[size_t(t_sub) * size_t(p.score_stride) + size_t(blk)] = u16;
-                    if (p.fuse_hist) {
-                        atomic_fetch_add_explicit(&g_hist[size_t(t_sub) * 256ul + size_t(u16 >> 7)], 1u, memory_order_relaxed);
+            for (int idx = int(tid); idx < 256; idx += 128) {
+                int lm = idx >> 4;
+                int tk = idx & 15;
+                int mq = q_off + lm;
+                int t_sub = qblk + mq;
+                int t_glob = p.t_off + t_sub;
+                int blk = k_base + tk;
+                if (tk < n_kv && t_sub < p.sb_cur && t_glob < p.b_total) {
+                    int nv_t = (p.is_tree ? pos0 : (pos0 + t_glob + 1)) / p.kpool;
+                    if (blk < nv_t) {
+                        float sc = sm_ks[tk] * (
+                            max(0.0f, sm_sc[0][lm][tk] * sm_qs[0][mq]) +
+                            max(0.0f, sm_sc[1][lm][tk] * sm_qs[1][mq]) +
+                            max(0.0f, sm_sc[2][lm][tk] * sm_qs[2][mq]) +
+                            max(0.0f, sm_sc[3][lm][tk] * sm_qs[3][mq]));
+                        uint16_t u16 = mqsa_f32_to_u16_nonneg(sc);
+                        scores[size_t(t_sub) * size_t(p.score_stride) + size_t(blk)] = u16;
+                        if (p.fuse_hist) {
+                            atomic_fetch_add_explicit(&g_hist[size_t(t_sub) * 256ul + size_t(u16 >> 7)], 1u, memory_order_relaxed);
+                        }
                     }
                 }
             }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
         }
-        threadgroup_barrier(mem_flags::mem_threadgroup);
     }
 }
 
@@ -626,37 +661,27 @@ kernel void mtl_qsa_filter_par(
     device int* dst = out_top_blocks + size_t(t) * size_t(p.top_k_blocks);
     device uint* cdst = g_cand + size_t(t) * size_t(p.score_stride);
 
-    threadgroup atomic_uint sm_gt, sm_eq;
-    threadgroup uint sm_gt_base, sm_eq_base;
-    for (int blk_base = s_beg; blk_base < s_end; blk_base += 256) {
-        if (tid == 0) {
-            atomic_store_explicit(&sm_gt, 0u, memory_order_relaxed);
-            atomic_store_explicit(&sm_eq, 0u, memory_order_relaxed);
+    int v_beg = (s_beg + 3) & ~3;
+    int head_end = min(v_beg, s_end);
+    for (int blk = s_beg + int(tid); blk < head_end; blk += 256) {
+        uint16_t u16 = sc[blk]; uint k1 = uint(u16) >> 7;
+        if (k1 > thr1) { uint pos = atomic_fetch_add_explicit(&g_meta[t * 8 + 2], 1u, memory_order_relaxed); if (pos < uint(p.top_k_blocks)) dst[pos] = blk; }
+        else if (k1 == thr1) { uint cp = atomic_fetch_add_explicit(&g_meta[t * 8 + 3], 1u, memory_order_relaxed); if (cp < uint(p.score_stride)) cdst[cp] = ((uint(u16) & 127u) << 24) | uint(blk); }
+    }
+    int v_end = s_end & ~3;
+    for (int blk = v_beg + int(tid) * 4; blk < v_end; blk += 256 * 4) {
+        ushort4 v = *reinterpret_cast<device const ushort4*>(sc + blk);
+        ushort u[4] = {v.x, v.y, v.z, v.w};
+        for (int j = 0; j < 4; ++j) {
+            uint k1 = uint(u[j]) >> 7;
+            if (k1 > thr1) { uint pos = atomic_fetch_add_explicit(&g_meta[t * 8 + 2], 1u, memory_order_relaxed); if (pos < uint(p.top_k_blocks)) dst[pos] = blk + j; }
+            else if (k1 == thr1) { uint cp = atomic_fetch_add_explicit(&g_meta[t * 8 + 3], 1u, memory_order_relaxed); if (cp < uint(p.score_stride)) cdst[cp] = ((uint(u[j]) & 127u) << 24) | uint(blk + j); }
         }
-        threadgroup_barrier(mem_flags::mem_threadgroup);
-        int blk = blk_base + int(tid);
-        uint16_t u16 = (blk < s_end) ? sc[blk] : 0u;
-        uint k1 = uint(u16) >> 7;
-        bool is_gt = (blk < s_end) && (k1 > thr1);
-        bool is_eq = (blk < s_end) && (k1 == thr1);
-        uint my_off = is_gt ? atomic_fetch_add_explicit(&sm_gt, 1u, memory_order_relaxed)
-                    : (is_eq ? atomic_fetch_add_explicit(&sm_eq, 1u, memory_order_relaxed) : 0u);
-        threadgroup_barrier(mem_flags::mem_threadgroup);
-        if (tid == 0) {
-            uint ngt = atomic_load_explicit(&sm_gt, memory_order_relaxed);
-            uint neq = atomic_load_explicit(&sm_eq, memory_order_relaxed);
-            if (ngt) sm_gt_base = atomic_fetch_add_explicit(&g_meta[t * 8 + 2], ngt, memory_order_relaxed);
-            if (neq) sm_eq_base = atomic_fetch_add_explicit(&g_meta[t * 8 + 3], neq, memory_order_relaxed);
-        }
-        threadgroup_barrier(mem_flags::mem_threadgroup);
-        if (is_gt) {
-            uint pos = sm_gt_base + my_off;
-            if (pos < uint(p.top_k_blocks)) dst[pos] = blk;
-        } else if (is_eq) {
-            uint cp = sm_eq_base + my_off;
-            if (cp < uint(p.score_stride)) cdst[cp] = ((uint(u16) & 127u) << 24) | uint(blk);
-        }
-        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+    for (int blk = max(v_beg, v_end) + int(tid); blk < s_end; blk += 256) {
+        uint16_t u16 = sc[blk]; uint k1 = uint(u16) >> 7;
+        if (k1 > thr1) { uint pos = atomic_fetch_add_explicit(&g_meta[t * 8 + 2], 1u, memory_order_relaxed); if (pos < uint(p.top_k_blocks)) dst[pos] = blk; }
+        else if (k1 == thr1) { uint cp = atomic_fetch_add_explicit(&g_meta[t * 8 + 3], 1u, memory_order_relaxed); if (cp < uint(p.score_stride)) cdst[cp] = ((uint(u16) & 127u) << 24) | uint(blk); }
     }
 }
 
@@ -749,76 +774,81 @@ kernel void mtl_qsa_radix_top(
     device int* dst = out_top_blocks + size_t(t_glob) * size_t(p.top_k_blocks);
 
     threadgroup atomic_uint sm_h[256];
-    threadgroup atomic_uint sm_pos;
+    threadgroup atomic_uint sm_pos, sm_ncand;
     threadgroup uint sm_thr1, sm_gt1, sm_thr2;
+    threadgroup uint sm_cand[2048];
     atomic_store_explicit(&sm_h[tid], 0u, memory_order_relaxed);
-    if (tid == 0) atomic_store_explicit(&sm_pos, 0u, memory_order_relaxed);
+    if (tid == 0) {
+        atomic_store_explicit(&sm_pos, 0u, memory_order_relaxed);
+        atomic_store_explicit(&sm_ncand, 0u, memory_order_relaxed);
+    }
     threadgroup_barrier(mem_flags::mem_threadgroup);
 
-    for (int b = int(tid); b < nv; b += 256) {
-        atomic_fetch_add_explicit(&sm_h[sc[b] >> 7], 1u, memory_order_relaxed);
+    int nv4 = nv & ~3;
+    for (int b = int(tid) * 4; b < nv4; b += 256 * 4) {
+        ushort4 v = *reinterpret_cast<device const ushort4*>(sc + b);
+        atomic_fetch_add_explicit(&sm_h[v.x >> 7], 1u, memory_order_relaxed);
+        atomic_fetch_add_explicit(&sm_h[v.y >> 7], 1u, memory_order_relaxed);
+        atomic_fetch_add_explicit(&sm_h[v.z >> 7], 1u, memory_order_relaxed);
+        atomic_fetch_add_explicit(&sm_h[v.w >> 7], 1u, memory_order_relaxed);
     }
+    for (int b = nv4 + int(tid); b < nv; b += 256) atomic_fetch_add_explicit(&sm_h[sc[b] >> 7], 1u, memory_order_relaxed);
     threadgroup_barrier(mem_flags::mem_threadgroup);
 
     if (tid == 0) {
         uint acc = 0u, thr = 0u;
-        for (int k = 255; k >= 0; --k) {
-            uint c = atomic_load_explicit(&sm_h[k], memory_order_relaxed);
-            if (acc + c >= uint(p.top_k_blocks)) { thr = uint(k); break; }
-            acc += c;
-        }
-        sm_thr1 = thr;
-        sm_gt1 = acc;
+        for (int k = 255; k >= 0; --k) { uint c = atomic_load_explicit(&sm_h[k], memory_order_relaxed); if (acc + c >= uint(p.top_k_blocks)) { thr = uint(k); break; } acc += c; }
+        sm_thr1 = thr; sm_gt1 = acc;
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
 
-    uint thr1 = sm_thr1;
-    uint gt1 = sm_gt1;
+    uint thr1 = sm_thr1, gt1 = sm_gt1;
     atomic_store_explicit(&sm_h[tid], 0u, memory_order_relaxed);
     threadgroup_barrier(mem_flags::mem_threadgroup);
 
-    for (int b = int(tid); b < nv; b += 256) {
-        uint16_t u16 = sc[b];
-        uint k1 = uint(u16) >> 7;
-        if (k1 > thr1) {
-            uint pos = atomic_fetch_add_explicit(&sm_pos, 1u, memory_order_relaxed);
-            if (pos < uint(p.top_k_blocks)) dst[pos] = b;
-        } else if (k1 == thr1) {
-            atomic_fetch_add_explicit(&sm_h[u16 & 127u], 1u, memory_order_relaxed);
+    for (int b = int(tid) * 4; b < nv4; b += 256 * 4) {
+        ushort4 v = *reinterpret_cast<device const ushort4*>(sc + b);
+        ushort u[4] = {v.x, v.y, v.z, v.w};
+        for (int j = 0; j < 4; ++j) {
+            uint k1 = uint(u[j]) >> 7;
+            if (k1 > thr1) { uint pos = atomic_fetch_add_explicit(&sm_pos, 1u, memory_order_relaxed); if (pos < uint(p.top_k_blocks)) dst[pos] = b + j; }
+            else if (k1 == thr1) { uint k2 = uint(u[j]) & 127u; atomic_fetch_add_explicit(&sm_h[k2], 1u, memory_order_relaxed); uint ci = atomic_fetch_add_explicit(&sm_ncand, 1u, memory_order_relaxed); if (ci < 2048u) sm_cand[ci] = (k2 << 24) | uint(b + j); }
         }
+    }
+    for (int b = nv4 + int(tid); b < nv; b += 256) {
+        uint16_t u16 = sc[b]; uint k1 = uint(u16) >> 7;
+        if (k1 > thr1) { uint pos = atomic_fetch_add_explicit(&sm_pos, 1u, memory_order_relaxed); if (pos < uint(p.top_k_blocks)) dst[pos] = b; }
+        else if (k1 == thr1) { uint k2 = uint(u16) & 127u; atomic_fetch_add_explicit(&sm_h[k2], 1u, memory_order_relaxed); uint ci = atomic_fetch_add_explicit(&sm_ncand, 1u, memory_order_relaxed); if (ci < 2048u) sm_cand[ci] = (k2 << 24) | uint(b); }
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
 
     if (tid == 0) {
-        uint rem = uint(p.top_k_blocks) - gt1;
-        uint acc = 0u, thr2 = 0u;
-        for (int k = 127; k >= 0; --k) {
-            uint c = atomic_load_explicit(&sm_h[k], memory_order_relaxed);
-            if (acc + c >= rem) { thr2 = uint(k); break; }
-            acc += c;
-        }
+        uint rem = uint(p.top_k_blocks) - gt1, acc = 0u, thr2 = 0u;
+        for (int k = 127; k >= 0; --k) { uint c = atomic_load_explicit(&sm_h[k], memory_order_relaxed); if (acc + c >= rem) { thr2 = uint(k); break; } acc += c; }
         sm_thr2 = thr2;
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
 
     uint thr2 = sm_thr2;
-    for (int b = int(tid); b < nv; b += 256) {
-        uint16_t u16 = sc[b];
-        if ((uint(u16) >> 7) == thr1 && (uint(u16) & 127u) > thr2) {
-            uint pos = atomic_fetch_add_explicit(&sm_pos, 1u, memory_order_relaxed);
-            if (pos < uint(p.top_k_blocks)) dst[pos] = b;
+    uint n_cand = atomic_load_explicit(&sm_ncand, memory_order_relaxed);
+    if (n_cand <= 2048u) {
+        for (uint i = tid; i < n_cand; i += 256u) {
+            uint pack = sm_cand[i];
+            if ((pack >> 24) > thr2) { uint pos = atomic_fetch_add_explicit(&sm_pos, 1u, memory_order_relaxed); if (pos < uint(p.top_k_blocks)) dst[pos] = int(pack & 0xFFFFFFu); }
         }
-    }
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-
-    if (atomic_load_explicit(&sm_pos, memory_order_relaxed) < uint(p.top_k_blocks)) {
-        for (int b = int(tid); b < nv; b += 256) {
-            if (atomic_load_explicit(&sm_pos, memory_order_relaxed) >= uint(p.top_k_blocks)) break;
-            uint16_t u16 = sc[b];
-            if ((uint(u16) >> 7) == thr1 && (uint(u16) & 127u) == thr2) {
-                uint pos = atomic_fetch_add_explicit(&sm_pos, 1u, memory_order_relaxed);
-                if (pos < uint(p.top_k_blocks)) dst[pos] = b;
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (atomic_load_explicit(&sm_pos, memory_order_relaxed) < uint(p.top_k_blocks)) {
+            for (uint i = tid; i < n_cand; i += 256u) {
+                if (atomic_load_explicit(&sm_pos, memory_order_relaxed) >= uint(p.top_k_blocks)) break;
+                uint pack = sm_cand[i];
+                if ((pack >> 24) == thr2) { uint pos = atomic_fetch_add_explicit(&sm_pos, 1u, memory_order_relaxed); if (pos < uint(p.top_k_blocks)) dst[pos] = int(pack & 0xFFFFFFu); }
             }
+        }
+    } else {
+        for (int b = int(tid); b < nv; b += 256) { uint16_t u16 = sc[b]; if ((uint(u16) >> 7) == thr1 && (uint(u16) & 127u) > thr2) { uint pos = atomic_fetch_add_explicit(&sm_pos, 1u, memory_order_relaxed); if (pos < uint(p.top_k_blocks)) dst[pos] = b; } }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (atomic_load_explicit(&sm_pos, memory_order_relaxed) < uint(p.top_k_blocks)) {
+            for (int b = int(tid); b < nv; b += 256) { if (atomic_load_explicit(&sm_pos, memory_order_relaxed) >= uint(p.top_k_blocks)) break; uint16_t u16 = sc[b]; if ((uint(u16) >> 7) == thr1 && (uint(u16) & 127u) == thr2) { uint pos = atomic_fetch_add_explicit(&sm_pos, 1u, memory_order_relaxed); if (pos < uint(p.top_k_blocks)) dst[pos] = b; } }
         }
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);

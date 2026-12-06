@@ -1,3 +1,4 @@
+use super::iq1_grid::IQ1S_GRID_U16;
 use super::iq_grids::{
     IQ2S_GRID, IQ2XS_GRID, IQ2XXS_GRID, IQ3S_GRID, IQ3XXS_GRID, KMASK_IQ2XS, KSIGNS_IQ2XS,
 };
@@ -200,6 +201,12 @@ pub fn dequant_block_to_f32(ggml_type: u32, blk: &[u8], out: &mut [f32]) {
                 out[j] = d * (blk[2 + j] as i8) as f32;
             }
         }
+        9 => {
+            let d = f16_to_f32(u16::from_le_bytes([blk[0], blk[1]]));
+            for j in 0..32 {
+                out[j] = d * (blk[4 + j] as i8) as f32;
+            }
+        }
         10 => {
             let sc = &blk[0..16];
             let qs = &blk[16..80];
@@ -346,6 +353,13 @@ pub fn dequant_block_to_f32(ggml_type: u32, blk: &[u8], out: &mut [f32]) {
                 }
             }
         }
+        15 => {
+            let d = f32::from_le_bytes([blk[0], blk[1], blk[2], blk[3]]);
+            let qs = &blk[4..260];
+            for j in 0..256 {
+                out[j] = d * (qs[j] as i8 as f32);
+            }
+        }
         16 => {
             let d = f16_to_f32(u16::from_le_bytes([blk[0], blk[1]]));
             let mut oi = 0usize;
@@ -404,6 +418,26 @@ pub fn dequant_block_to_f32(ggml_type: u32, blk: &[u8], out: &mut [f32]) {
                         let s1 = if (signs & KMASK_IQ2XS[j + 4]) != 0 { -1.0f32 } else { 1.0f32 };
                         out[oi + j] = db * (g1[j] as f32) * s0;
                         out[oi + j + 4] = db * (g2[j] as f32) * s1;
+                    }
+                    oi += 8;
+                }
+            }
+        }
+        19 => {
+            let d = f16_to_f32(u16::from_le_bytes([blk[0], blk[1]]));
+            let qs = &blk[2..34];
+            let qh = &blk[34..50];
+            let mut oi = 0usize;
+            for ib in 0..8 {
+                let qhi = u16::from_le_bytes([qh[ib * 2], qh[ib * 2 + 1]]);
+                let dl = d * (2 * ((qhi >> 12) & 7) + 1) as f32;
+                let delta = if (qhi & 0x8000) != 0 { -0.125f32 } else { 0.125f32 };
+                for l in 0..4 {
+                    let idx = (qs[ib * 4 + l] as usize) | ((((qhi >> (3 * l)) & 7) as usize) << 8);
+                    let p = IQ1S_GRID_U16[idx];
+                    for j in 0..8 {
+                        let g = (((p >> (2 * j)) & 3) as i32 - 1) as f32;
+                        out[oi + j] = dl * (g + delta);
                     }
                     oi += 8;
                 }
@@ -486,6 +520,53 @@ pub fn dequant_block_to_f32(ggml_type: u32, blk: &[u8], out: &mut [f32]) {
                 for j in 0..16 {
                     out[base + j] = dl * KVALUES_IQ4NL[(q[j] & 0x0f) as usize] as f32;
                     out[base + 16 + j] = dl * KVALUES_IQ4NL[(q[j] >> 4) as usize] as f32;
+                }
+            }
+        }
+        29 => {
+            let qs = &blk[0..32];
+            let qh = &blk[32..48];
+            let sc_b = &blk[48..56];
+            let sc = [
+                u16::from_le_bytes([sc_b[0], sc_b[1]]),
+                u16::from_le_bytes([sc_b[2], sc_b[3]]),
+                u16::from_le_bytes([sc_b[4], sc_b[5]]),
+                u16::from_le_bytes([sc_b[6], sc_b[7]]),
+            ];
+            let scale_u16 = (sc[0] >> 12)
+                | ((sc[1] >> 8) & 0x00f0)
+                | ((sc[2] >> 4) & 0x0f00)
+                | (sc[3] & 0xf000);
+            let d = f16_to_f32(scale_u16);
+            let mut oi = 0usize;
+            for ib in 0..8 {
+                let s_word = sc[ib / 2];
+                let sh = 6 * (ib & 1);
+                let dl1 = d * (2 * ((s_word >> sh) & 7) + 1) as f32;
+                let dl2 = d * (2 * ((s_word >> (sh + 3)) & 7) + 1) as f32;
+                let h0 = qh[ib * 2] as usize;
+                let h1 = qh[ib * 2 + 1] as usize;
+                let idxs = [
+                    (qs[ib * 4] as usize) | ((h0 << 8) & 0x700),
+                    (qs[ib * 4 + 1] as usize) | ((h0 << 4) & 0x700),
+                    (qs[ib * 4 + 2] as usize) | ((h1 << 8) & 0x700),
+                    (qs[ib * 4 + 3] as usize) | ((h1 << 4) & 0x700),
+                ];
+                let deltas = [
+                    if (h0 & 0x08) != 0 { -0.125f32 } else { 0.125f32 },
+                    if (h0 & 0x80) != 0 { -0.125f32 } else { 0.125f32 },
+                    if (h1 & 0x08) != 0 { -0.125f32 } else { 0.125f32 },
+                    if (h1 & 0x80) != 0 { -0.125f32 } else { 0.125f32 },
+                ];
+                for l in 0..4 {
+                    let dl = if l < 2 { dl1 } else { dl2 };
+                    let delta = deltas[l];
+                    let p = IQ1S_GRID_U16[idxs[l]];
+                    for j in 0..8 {
+                        let g = (((p >> (2 * j)) & 3) as i32 - 1) as f32;
+                        out[oi + j] = dl * (g + delta);
+                    }
+                    oi += 8;
                 }
             }
         }
@@ -1157,4 +1238,113 @@ pub fn quantize_f32_rows_to_q(vals: &[f32], to_q4: bool) -> Vec<u8> {
         }
     });
     out
+}
+
+pub fn quantize_row_f32_to_q4_soa(vals: &[f32], dst_row: &mut [u8]) {
+    let nblk = vals.len() / 32;
+    let scales_off = nblk * 16;
+    for b in 0..nblk {
+        let slice = &vals[b * 32..(b + 1) * 32];
+        let mut amax = 0.0f32;
+        let mut max_v = 0.0f32;
+        for &v in slice {
+            let a = v.abs();
+            if a > amax {
+                amax = a;
+                max_v = v;
+            }
+        }
+        let d4 = max_v / -8.0f32;
+        let inv = if d4 != 0.0f32 { 1.0f32 / d4 } else { 0.0f32 };
+        let dh = f32_to_f16(d4).to_le_bytes();
+        dst_row[scales_off + b * 2] = dh[0];
+        dst_row[scales_off + b * 2 + 1] = dh[1];
+        let dq = &mut dst_row[b * 16..(b + 1) * 16];
+        for j in 0..16 {
+            let q0 = ((slice[j] * inv + 8.5f32) as i32).clamp(0, 15) as u8;
+            let q1 = ((slice[j + 16] * inv + 8.5f32) as i32).clamp(0, 15) as u8;
+            dq[j] = q0 | (q1 << 4);
+        }
+    }
+}
+
+pub fn convert_gguf_to_q4_soa(ggml_type: u32, src: &[u8], n_out: usize, n_in: usize) -> Vec<u8> {
+    let nblk = n_in / 32;
+    let rbytes = nblk * 16 + ((nblk * 2 + 15) & !15);
+    let (blk_elems, blk_bytes) = rad_gguf::ggml_type_block(ggml_type);
+    let blk_elems = blk_elems as usize;
+    let blk_bytes = blk_bytes as usize;
+    let src_row_bytes = (n_in / blk_elems) * blk_bytes;
+    let mut out = vec![0u8; n_out * rbytes];
+    let n_threads = std::thread::available_parallelism()
+        .map(|n| n.get())
+        .unwrap_or(4)
+        .min(16)
+        .min(n_out.max(1));
+    let rows_per_t = (n_out + n_threads - 1) / n_threads;
+    std::thread::scope(|sc| {
+        for (ti, dst_chunk) in out.chunks_mut(rows_per_t * rbytes).enumerate() {
+            let r0 = ti * rows_per_t;
+            let cnt = dst_chunk.len() / rbytes;
+            let src_chunk = &src[r0 * src_row_bytes..(r0 + cnt) * src_row_bytes];
+            sc.spawn(move || {
+                let mut row_f = vec![0.0f32; n_in];
+                let blks_per_row = n_in / blk_elems;
+                for ri in 0..cnt {
+                    let srow = &src_chunk[ri * src_row_bytes..(ri + 1) * src_row_bytes];
+                    for b in 0..blks_per_row {
+                        dequant_block_to_f32(
+                            ggml_type,
+                            &srow[b * blk_bytes..(b + 1) * blk_bytes],
+                            &mut row_f[b * blk_elems..(b + 1) * blk_elems],
+                        );
+                    }
+                    quantize_row_f32_to_q4_soa(&row_f, &mut dst_chunk[ri * rbytes..(ri + 1) * rbytes]);
+                }
+            });
+        }
+    });
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn iq1_s_and_iq1_m_dequant_exact() {
+        let mut blk_s = [0u8; 50];
+        let d_bits = f32_to_f16(1.0f32).to_le_bytes();
+        blk_s[0] = d_bits[0];
+        blk_s[1] = d_bits[1];
+        blk_s[34] = 0x00;
+        blk_s[35] = 0x80;
+        let mut out_s = [0.0f32; 256];
+        dequant_block_to_f32(19, &blk_s, &mut out_s);
+        for j in 0..8 {
+            assert!((out_s[j] - (-1.125f32)).abs() < 1e-5, "iq1_s[{j}]={}", out_s[j]);
+        }
+        assert!((out_s[32] - (-0.875f32)).abs() < 1e-5, "iq1_s[32]={}", out_s[32]);
+
+        let mut blk_m = [0u8; 56];
+        let one_h = f32_to_f16(1.0f32);
+        let sc0 = ((one_h & 0x000f) << 12) | 0;
+        let sc1 = ((one_h & 0x00f0) << 8) | 0;
+        let sc2 = ((one_h & 0x0f00) << 4) | 0;
+        let sc3 = (one_h & 0xf000) | 0;
+        for (k, w) in [sc0, sc1, sc2, sc3].iter().enumerate() {
+            let b = w.to_le_bytes();
+            blk_m[48 + k * 2] = b[0];
+            blk_m[48 + k * 2 + 1] = b[1];
+        }
+        blk_m[32] = 0x08;
+        let mut out_m = [0.0f32; 256];
+        dequant_block_to_f32(29, &blk_m, &mut out_m);
+        for j in 0..8 {
+            assert!((out_m[j] - (-1.125f32)).abs() < 1e-5, "iq1_m[{j}]={}", out_m[j]);
+        }
+        for j in 8..16 {
+            assert!((out_m[j] - (-0.875f32)).abs() < 1e-5, "iq1_m[{j}]={}", out_m[j]);
+        }
+    }
 }

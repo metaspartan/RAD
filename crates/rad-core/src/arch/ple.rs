@@ -164,6 +164,7 @@ enum PleTable {
         table_ggml_type: u32,
         row_bytes: usize,
     },
+    GgufStream(crate::weights::ssd_stream::SsdPleReader),
     MlxShards {
         mmaps: Vec<Mmap>,
         shards: Vec<MlxPleShard>,
@@ -198,6 +199,20 @@ impl PleTable {
         match self {
             Self::Gguf { mmap, table_off, table_rows, row_bytes, .. } => {
                 let len = (*table_rows).saturating_mul(*row_bytes);
+                let ram = crate::weights::ssd_stream::detect_system_ram_bytes() as usize;
+                let skip = crate::weights::ssd_stream::ssd_stream_enabled()
+                    || std::env::var("RAD_PLE_NO_PREFAULT").ok().as_deref() == Some("1")
+                    || len > (ram / 2);
+                if skip {
+                    #[cfg(unix)]
+                    {
+                        let end = (*table_off).saturating_add(len).min(mmap.len());
+                        if *table_off < end {
+                            let _ = mmap.advise_range(memmap2::Advice::Random, *table_off, end - *table_off);
+                        }
+                    }
+                    return;
+                }
                 let end = (*table_off).saturating_add(len).min(mmap.len());
                 if *table_off < end {
                     #[cfg(unix)]
@@ -205,6 +220,7 @@ impl PleTable {
                     Self::touch_slice(&mmap[*table_off..end]);
                 }
             }
+            Self::GgufStream(_) => {}
             Self::MlxShards { mmaps, shards, .. } => {
                 for sh in shards {
                     let w_len = sh.row_count.saturating_mul(sh.w_row_bytes);
@@ -250,6 +266,9 @@ impl PleTable {
                 } else {
                     dst.fill(0.0);
                 }
+            }
+            Self::GgufStream(reader) => {
+                reader.read_row(row, dst, dequant_ple_row);
             }
             Self::MlxShards { mmaps, shards, total_rows } => {
                 if row >= *total_rows || shards.is_empty() {
@@ -424,16 +443,37 @@ impl PleState {
         let shard_path = g
             .tensor_shard_path("per_layer_token_embd.weight")
             .ok_or_else(|| anyhow!("missing shard path for per_layer_token_embd.weight"))?;
-        let f = File::open(shard_path)?;
-        let mmap = unsafe { Mmap::map(&f)? };
         let head_dim = t.dims[0] as usize;
         let table_rows = t.dims[1] as usize;
         let table_off = t.offset as usize;
         let table_ggml_type = t.ggml_type;
         let (blk_elems, blk_bytes) = rad_gguf::ggml_type_block(table_ggml_type);
         let row_bytes = ((head_dim as u64).div_ceil(blk_elems) * blk_bytes) as usize;
-        let table = PleTable::Gguf { mmap, table_off, table_rows, table_ggml_type, row_bytes };
-        table.prefault();
+        let table_bytes = (table_rows as u64).saturating_mul(row_bytes as u64);
+        let sys_ram = crate::weights::ssd_stream::detect_system_ram_bytes();
+        let use_ssd_ple = crate::weights::ssd_stream::ssd_stream_enabled()
+            || table_bytes > (sys_ram * 40 / 100);
+        let table = if use_ssd_ple {
+            eprintln!(
+                "rad: PLE n-gram table streaming directly from SSD ({:.2} GB on disk, {:.1} GB RAM, bounded LRU row cache)",
+                table_bytes as f64 / (1024.0 * 1024.0 * 1024.0),
+                sys_ram as f64 / (1024.0 * 1024.0 * 1024.0),
+            );
+            PleTable::GgufStream(crate::weights::ssd_stream::SsdPleReader::open(
+                shard_path,
+                t.offset,
+                table_rows,
+                table_ggml_type,
+                row_bytes,
+                head_dim,
+            )?)
+        } else {
+            let f = File::open(shard_path)?;
+            let mmap = unsafe { Mmap::map(&f)? };
+            let t_mm = PleTable::Gguf { mmap, table_off, table_rows, table_ggml_type, row_bytes };
+            t_mm.prefault();
+            t_mm
+        };
 
         let ngram_size = cfg.ple_ngram_size.max(3);
         let heads_per_ngram = g.kv_u64(&format!("{p}.ple.heads_per_ngram")).unwrap_or(8) as usize;

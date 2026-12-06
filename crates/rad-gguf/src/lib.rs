@@ -105,6 +105,43 @@ fn parse_single_shard(
     Ok((mmap, version))
 }
 
+fn discover_ngram_companion(first_path: &Path) -> Option<std::path::PathBuf> {
+    if let Ok(env_p) = std::env::var("RAD_NGRAM_PATH") {
+        let p = std::path::PathBuf::from(env_p.trim());
+        if p.is_file() {
+            return Some(p);
+        }
+    }
+    let parent = first_path.parent().unwrap_or_else(|| Path::new("."));
+    let mut cands: Vec<std::path::PathBuf> = Vec::new();
+    for dir in [parent.join("ngram"), parent.to_path_buf(), parent.parent().map(|p| p.join("ngram")).unwrap_or_default()] {
+        if dir.as_os_str().is_empty() || !dir.is_dir() {
+            continue;
+        }
+        if let Ok(rd) = std::fs::read_dir(&dir) {
+            for ent in rd.flatten() {
+                let p = ent.path();
+                if !p.is_file() || p == first_path {
+                    continue;
+                }
+                let fname = p.file_name().and_then(|s| s.to_str()).unwrap_or("").to_ascii_lowercase();
+                if fname.ends_with(".gguf") && (fname.contains("ngram") || fname.contains("ple")) {
+                    cands.push(p);
+                }
+            }
+        }
+    }
+    if cands.is_empty() {
+        return None;
+    }
+    cands.sort_by_key(|p| {
+        let s = p.file_name().and_then(|n| n.to_str()).unwrap_or("").to_ascii_lowercase();
+        let rank = if s.contains("bf16") { 0usize } else if s.contains("q8_0") { 1usize } else { 2usize };
+        (rank, s)
+    });
+    cands.into_iter().next()
+}
+
 fn discover_split_shards(p: &Path, split_count: usize) -> Vec<std::path::PathBuf> {
     let fname = match p.file_name().and_then(|s| s.to_str()) {
         Some(s) => s,
@@ -134,7 +171,18 @@ fn discover_split_shards(p: &Path, split_count: usize) -> Vec<std::path::PathBuf
                 if paths.len() == count {
                     return paths;
                 }
+                if count == 2 && paths.len() == 1 {
+                    if let Some(ng) = discover_ngram_companion(&paths[0]) {
+                        paths.push(ng);
+                        return paths;
+                    }
+                }
             }
+        }
+    }
+    if split_count == 2 {
+        if let Some(ng) = discover_ngram_companion(p) {
+            return vec![p.to_path_buf(), ng];
         }
     }
     vec![p.to_path_buf()]
@@ -172,9 +220,19 @@ impl GgufFile {
         self.mmaps.len()
     }
 
+    pub fn shard_paths(&self) -> &[std::path::PathBuf] {
+        &self.shard_paths
+    }
+
     pub fn tensor_shard_path(&self, name: &str) -> Option<&Path> {
         let t = self.tensors.get(name)?;
         self.shard_paths.get(t.shard_idx).map(|p| p.as_path())
+    }
+
+    pub fn tensor_file_loc(&self, name: &str) -> Option<(&Path, u64, u64, u32)> {
+        let t = self.tensors.get(name)?;
+        let p = self.shard_paths.get(t.shard_idx)?.as_path();
+        Some((p, t.offset, t.size, t.ggml_type))
     }
 
     pub fn kv_u64_arr(&self, k: &str) -> Option<Vec<u64>> {

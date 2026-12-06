@@ -314,6 +314,14 @@ extern "C" void* rad_mtl_ensure_xf16_for_xq(hipStream_t s, const void* xq, int k
     rad_mtl_set_xf16_from_f32(s, xf32, xq, k, b);
     return find_xf16_slot(xq);
 }
+extern "C" void rad_mtl_ensure_q8_for_xq(hipStream_t s, const void* xq, int k, int b) {
+    if (!rad_mtl_has_nax() || b < 2 || (k & 31) != 0) return;
+    const float* xf32 = find_xf32_slot(xq);
+    if (xf32 == nullptr) return;
+    const void* bufs[2] = {xf32, xq};
+    QuantQ8Params p{k, b};
+    rad_mtl_dispatch(s, "mtl_quantize_q8_1", cdiv(k >> 5, 4), (uint32_t)b, 1, 128, 1, 1, bufs, 2, &p, sizeof(p));
+}
 static void invalidate_xf16_slot(const void* xq) { rad_mtl_invalidate_xf16(xq); }
 
 static float* get_loop_h3() {

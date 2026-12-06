@@ -1,0 +1,1245 @@
+#include <algorithm>
+#include <cmath>
+#include <cstdint>
+#include <cstring>
+#include <functional>
+#include <numeric>
+#include <vector>
+
+#if defined(_WIN32)
+#define RAD_API __declspec(dllexport)
+#else
+#define RAD_API __attribute__((visibility("default")))
+#endif
+
+namespace rad_cpu {
+struct Q8_1Blk {
+    float d;
+    int32_t qsum;
+    int8_t qs[32];
+};
+void parallel_for(int total, const std::function<void(int, int)>& fn);
+float dot_q4_soa_q8_1(const uint8_t* w_row, const Q8_1Blk* x_row, int nblk);
+void quantize_row_q8_1(const float* x, Q8_1Blk* out, int k);
+
+static inline float f16_to_f32(uint16_t h) {
+    uint32_t sign = ((uint32_t)(h >> 15)) << 31;
+    uint32_t exp = (h >> 10) & 0x1fu;
+    uint32_t frac = h & 0x3ffu;
+    uint32_t bits;
+    if (exp == 0) {
+        if (frac == 0) bits = sign;
+        else {
+            int e = -14;
+            while ((frac & 0x400u) == 0) { frac <<= 1; --e; }
+            frac &= 0x3ffu;
+            bits = sign | ((uint32_t)(e + 127) << 23) | (frac << 13);
+        }
+    } else if (exp == 31) bits = sign | 0x7f800000u | (frac << 13);
+    else bits = sign | ((exp + 112u) << 23) | (frac << 13);
+    float f;
+    std::memcpy(&f, &bits, 4);
+    return f;
+}
+
+static inline uint16_t f32_to_f16(float x) {
+    uint32_t bits;
+    std::memcpy(&bits, &x, 4);
+    uint16_t sign = (uint16_t)((bits >> 16) & 0x8000u);
+    int exp = (int)((bits >> 23) & 0xffu) - 127;
+    uint32_t frac = bits & 0x007fffffu;
+    if (exp > 15) return (uint16_t)(sign | 0x7c00u);
+    if (exp < -24) return sign;
+    if (exp < -14) {
+        uint32_t shift = (uint32_t)(-14 - exp);
+        return (uint16_t)(sign | (uint16_t)((frac | 0x00800000u) >> (shift + 13)));
+    }
+    return (uint16_t)(sign | (uint16_t)(((exp + 15) << 10) + ((frac + 0x1000u) >> 13)));
+}
+
+static inline float bf16_to_f32(uint16_t b) {
+    uint32_t bits = ((uint32_t)b) << 16;
+    float f;
+    std::memcpy(&f, &bits, 4);
+    return f;
+}
+
+static inline size_t q4_soa_row_bytes(int nblk) {
+    return (size_t)nblk * 16u + (((size_t)nblk * 2u + 15u) & ~15u);
+}
+
+static inline float silu_f(float x) { return x / (1.0f + std::exp(-x)); }
+static inline float gelu_f(float x) {
+    return 0.5f * x * (1.0f + std::tanh(0.7978845608f * (x + 0.044715f * x * x * x)));
+}
+static inline float softplus_f(float x) {
+    return x > 20.0f ? x : std::log1pf(std::exp(x));
+}
+static inline float sigmoid_f(float x) { return 1.0f / (1.0f + std::exp(-x)); }
+
+static void rmsnorm_row(const float* x, const float* w, float* y, int n, float eps, float offset) {
+    double ss = 0.0;
+    for (int i = 0; i < n; ++i) ss += (double)x[i] * (double)x[i];
+    float inv = 1.0f / std::sqrt((float)(ss / (double)n) + eps);
+    if (w) {
+        for (int i = 0; i < n; ++i) y[i] = x[i] * inv * (w[i] + offset);
+    } else {
+        for (int i = 0; i < n; ++i) y[i] = x[i] * inv;
+    }
+}
+
+static void rope_head(float* vec, int pos, int rope_dim, float theta, int neox) {
+    int half = rope_dim / 2;
+    if (neox) {
+        for (int i = 0; i < half; ++i) {
+            float freq = (float)pos * std::pow(theta, -2.0f * (float)i / (float)rope_dim);
+            float c = std::cos(freq), s = std::sin(freq);
+            float x0 = vec[i], x1 = vec[i + half];
+            vec[i] = x0 * c - x1 * s;
+            vec[i + half] = x0 * s + x1 * c;
+        }
+    } else {
+        for (int i = 0; i < half; ++i) {
+            float freq = (float)pos * std::pow(theta, -2.0f * (float)i / (float)rope_dim);
+            float c = std::cos(freq), s = std::sin(freq);
+            float x0 = vec[2 * i], x1 = vec[2 * i + 1];
+            vec[2 * i] = x0 * c - x1 * s;
+            vec[2 * i + 1] = x0 * s + x1 * c;
+        }
+    }
+}
+
+}
+
+extern "C" {
+
+int rad_quantize_q8_1(void*, const float*, void*, int, int);
+int rad_gemm_q4_0_sudot4(void*, const uint8_t*, const void*, float*, int, int, int);
+int rad_gemm_q8_0_sudot4(void*, const uint8_t*, const void*, float*, int, int, int);
+int rad_gemm_f32(void*, const float*, const float*, float*, int, int, int);
+
+RAD_API int rad_llm_embed_lookup(void*, const uint8_t* embd, const int* d_toks, float* out, int n_embd, int b, int fmt, float scale) {
+    for (int t = 0; t < b; ++t) {
+        int tok = d_toks[t];
+        float* dst = out + (size_t)t * (size_t)n_embd;
+        if (fmt == 8) {
+            int nblk = n_embd >> 5;
+            const uint8_t* row = embd + (size_t)tok * (size_t)nblk * 34u;
+            for (int bi = 0; bi < nblk; ++bi) {
+                const uint8_t* blk = row + (size_t)bi * 34u;
+                float d = rad_cpu::f16_to_f32((uint16_t)blk[0] | ((uint16_t)blk[1] << 8)) * scale;
+                for (int j = 0; j < 32; ++j) dst[bi * 32 + j] = d * (float)((int8_t)blk[2 + j]);
+            }
+        } else if (fmt == 41) {
+            int nblk = n_embd >> 7;
+            const uint8_t* row = embd + (size_t)tok * (size_t)nblk * 18u;
+            for (int bi = 0; bi < nblk; ++bi) {
+                const uint8_t* blk = row + (size_t)bi * 18u;
+                float d = rad_cpu::f16_to_f32((uint16_t)blk[0] | ((uint16_t)blk[1] << 8)) * scale;
+                for (int j = 0; j < 128; ++j) dst[bi * 128 + j] = (((blk[2 + (j >> 3)] >> (j & 7)) & 1u) ? d : -d);
+            }
+        } else if (fmt == 42) {
+            int nblk = n_embd >> 6;
+            const uint8_t* row = embd + (size_t)tok * (size_t)nblk * 18u;
+            for (int bi = 0; bi < nblk; ++bi) {
+                const uint8_t* blk = row + (size_t)bi * 18u;
+                float d = rad_cpu::f16_to_f32((uint16_t)blk[0] | ((uint16_t)blk[1] << 8)) * scale;
+                for (int j = 0; j < 64; ++j) {
+                    int q = (int)((blk[2 + (j >> 2)] >> ((j & 3) * 2)) & 3u) - 1;
+                    dst[bi * 64 + j] = d * (float)q;
+                }
+            }
+        } else if (fmt == 30) {
+            const uint16_t* row = reinterpret_cast<const uint16_t*>(embd) + (size_t)tok * (size_t)n_embd;
+            for (int i = 0; i < n_embd; ++i) dst[i] = rad_cpu::bf16_to_f32(row[i]) * scale;
+        } else {
+            const float* row = reinterpret_cast<const float*>(embd) + (size_t)tok * (size_t)n_embd;
+            for (int i = 0; i < n_embd; ++i) dst[i] = row[i] * scale;
+        }
+    }
+    return 0;
+}
+
+RAD_API int rad_llm_rmsnorm(void*, const float* x, const float* w, float* y, int n, int b, float eps, float offset) {
+    rad_cpu::parallel_for(b, [&](int t0, int t1) {
+        for (int t = t0; t < t1; ++t) {
+            rad_cpu::rmsnorm_row(x + (size_t)t * n, w, y + (size_t)t * n, n, eps, offset);
+        }
+    });
+    return 0;
+}
+
+RAD_API int rad_llm_add_bias(void*, float* y, const float* bias, int n, int b) {
+    for (int t = 0; t < b; ++t) {
+        float* yt = y + (size_t)t * n;
+        for (int i = 0; i < n; ++i) yt[i] += bias[i];
+    }
+    return 0;
+}
+
+RAD_API int rad_llm_res_add_batch(void*, float* x, const float* delta, int n, int b) {
+    size_t tot = (size_t)n * (size_t)b;
+    for (size_t i = 0; i < tot; ++i) x[i] += delta[i];
+    return 0;
+}
+
+RAD_API int rad_llm_scale_add(void*, float* dst, const float* src, float scale, int n, int b) {
+    size_t tot = (size_t)n * (size_t)b;
+    for (size_t i = 0; i < tot; ++i) dst[i] += src[i] * scale;
+    return 0;
+}
+
+RAD_API int rad_llm_post_res_rmsnorm_q8(void* s, float* cur, const float* delta, const float* post_w, const float* norm_w, float* norm_out, void* q8_out, int n, int b, float eps, float offset, int write_q8) {
+    std::vector<float> tmp((size_t)n);
+    std::vector<float> out_scratch(norm_out ? 0 : (size_t)n * (size_t)b);
+    float* out_base = norm_out ? norm_out : out_scratch.data();
+    for (int t = 0; t < b; ++t) {
+        float* c = cur + (size_t)t * n;
+        if (delta) {
+            const float* d = delta + (size_t)t * n;
+            if (post_w) {
+                rad_cpu::rmsnorm_row(d, post_w, tmp.data(), n, eps, offset);
+                for (int i = 0; i < n; ++i) c[i] += tmp[i];
+            } else {
+                for (int i = 0; i < n; ++i) c[i] += d[i];
+            }
+        }
+        rad_cpu::rmsnorm_row(c, norm_w, out_base + (size_t)t * n, n, eps, offset);
+    }
+    if (write_q8 && q8_out) rad_quantize_q8_1(s, out_base, q8_out, n, b);
+    return 0;
+}
+
+RAD_API int rad_llm_act_mul_q8(void* s, const float* gate, const float* up, float* out_f32, void* out_q8, int n, int b, int act_kind, int write_q8) {
+    size_t tot = (size_t)n * (size_t)b;
+    for (size_t i = 0; i < tot; ++i) {
+        float g = gate[i];
+        float a = (act_kind == 1) ? rad_cpu::gelu_f(g) : rad_cpu::silu_f(g);
+        out_f32[i] = a * up[i];
+    }
+    if (write_q8 && out_q8) rad_quantize_q8_1(s, out_f32, out_q8, n, b);
+    return 0;
+}
+
+RAD_API int rad_llm_qk_norm_rope_kv(void*, float* q, float* k, const float* v, const float* q_norm_w, const float* k_norm_w, uint16_t* kc, uint16_t* vc, const int* d_pos, const int* d_kv_pos, int b, int n_head, int n_head_kv, int dh, int rope_dim, int max_ctx, float rope_theta, float eps, int neox, float norm_offset, int store_kv) {
+    for (int t = 0; t < b; ++t) {
+        int pos = d_pos[t];
+        int kvp = d_kv_pos ? d_kv_pos[t] : pos;
+        for (int h = 0; h < n_head; ++h) {
+            float* qh = q + ((size_t)t * n_head + h) * dh;
+            if (q_norm_w) rad_cpu::rmsnorm_row(qh, q_norm_w, qh, dh, eps, norm_offset);
+            if (rope_dim > 0) rad_cpu::rope_head(qh, pos, rope_dim, rope_theta, neox);
+        }
+        for (int h = 0; h < n_head_kv; ++h) {
+            float* kh = k + ((size_t)t * n_head_kv + h) * dh;
+            if (k_norm_w) rad_cpu::rmsnorm_row(kh, k_norm_w, kh, dh, eps, norm_offset);
+            if (rope_dim > 0) rad_cpu::rope_head(kh, pos, rope_dim, rope_theta, neox);
+            if (store_kv && kc && vc && kvp >= 0 && kvp < max_ctx) {
+                const float* vh = v + ((size_t)t * n_head_kv + h) * dh;
+                uint16_t* kdst = kc + ((size_t)h * max_ctx + kvp) * dh;
+                uint16_t* vdst = vc + ((size_t)h * max_ctx + kvp) * dh;
+                for (int d = 0; d < dh; ++d) {
+                    kdst[d] = rad_cpu::f32_to_f16(kh[d]);
+                    vdst[d] = rad_cpu::f32_to_f16(vh[d]);
+                }
+            }
+        }
+    }
+    return 0;
+}
+
+static void gqa_token_f16(const float* q_t, const uint16_t* kc, const uint16_t* vc, float* out_t, int p_start, int p_end, int n_head, int n_head_kv, int dh, int max_ctx, float softcap) {
+    int group = n_head / n_head_kv;
+    float scale = 1.0f / std::sqrt((float)dh);
+    int len = p_end - p_start;
+    if (len <= 0) {
+        std::memset(out_t, 0, (size_t)n_head * dh * sizeof(float));
+        return;
+    }
+    rad_cpu::parallel_for(n_head, [&](int h0, int h1) {
+        std::vector<float> scores((size_t)len);
+        for (int h = h0; h < h1; ++h) {
+            int kv_h = h / group;
+            const float* qh = q_t + (size_t)h * dh;
+            float* oh = out_t + (size_t)h * dh;
+            float max_s = -1e30f;
+            for (int i = 0; i < len; ++i) {
+                const uint16_t* kp = kc + ((size_t)kv_h * max_ctx + (p_start + i)) * dh;
+                float s = 0.0f;
+                for (int d = 0; d < dh; ++d) s += qh[d] * rad_cpu::f16_to_f32(kp[d]);
+                s *= scale;
+                if (softcap > 0.0f) s = softcap * std::tanh(s / softcap);
+                scores[i] = s;
+                if (s > max_s) max_s = s;
+            }
+            float sum_e = 0.0f;
+            for (int i = 0; i < len; ++i) {
+                scores[i] = std::exp(scores[i] - max_s);
+                sum_e += scores[i];
+            }
+            float inv = sum_e > 0.0f ? (1.0f / sum_e) : 0.0f;
+            std::memset(oh, 0, (size_t)dh * sizeof(float));
+            for (int i = 0; i < len; ++i) {
+                float w = scores[i] * inv;
+                const uint16_t* vp = vc + ((size_t)kv_h * max_ctx + (p_start + i)) * dh;
+                for (int d = 0; d < dh; ++d) oh[d] += w * rad_cpu::f16_to_f32(vp[d]);
+            }
+        }
+    });
+}
+
+RAD_API int rad_llm_gqa_decode(void*, const float* q, const uint16_t* kc, const uint16_t* vc, float* out, int seq_len, int n_head, int n_head_kv, int dh, int max_ctx, int swa_window, float softcap) {
+    int p_start = (swa_window > 0 && seq_len > swa_window) ? (seq_len - swa_window) : 0;
+    gqa_token_f16(q, kc, vc, out, p_start, seq_len, n_head, n_head_kv, dh, max_ctx, softcap);
+    return 0;
+}
+
+RAD_API int rad_llm_gqa_decode_dpos(void* s, const float* q, const uint16_t* kc, const uint16_t* vc, float* out, const int* d_pos, int n_head, int n_head_kv, int dh, int max_ctx, int swa_window, float softcap) {
+    return rad_llm_gqa_decode(s, q, kc, vc, out, d_pos[0] + 1, n_head, n_head_kv, dh, max_ctx, swa_window, softcap);
+}
+
+RAD_API int rad_llm_gqa_prefill(void*, const float* q, const uint16_t* kc, const uint16_t* vc, const int*, float* out, int pos0, int b, int n_head, int n_head_kv, int dh, int max_ctx, int swa_window, float softcap, int) {
+    for (int t = 0; t < b; ++t) {
+        int seq_len = pos0 + t + 1;
+        int p_start = (swa_window > 0 && seq_len > swa_window) ? (seq_len - swa_window) : 0;
+        gqa_token_f16(q + (size_t)t * n_head * dh, kc, vc, out + (size_t)t * n_head * dh, p_start, seq_len, n_head, n_head_kv, dh, max_ctx, softcap);
+    }
+    return 0;
+}
+
+RAD_API int rad_llm_qkv_b1(void* s, const uint8_t* wq, const uint8_t* wk, const uint8_t* wv, const void* xq, float* q, float* k, float* v, int n_q, int n_kv, int k_dim) {
+    rad_gemm_q4_0_sudot4(s, wq, xq, q, n_q, k_dim, 1);
+    rad_gemm_q4_0_sudot4(s, wk, xq, k, n_kv, k_dim, 1);
+    rad_gemm_q4_0_sudot4(s, wv, xq, v, n_kv, k_dim, 1);
+    return 0;
+}
+
+RAD_API int rad_llm_qkv_q4_b4(void* s, const uint8_t* wq, const uint8_t* wk, const uint8_t* wv, const void* xq, float* q, float* k, float* v, int n_q, int n_kv, int k_dim, int b) {
+    rad_gemm_q4_0_sudot4(s, wq, xq, q, n_q, k_dim, b);
+    rad_gemm_q4_0_sudot4(s, wk, xq, k, n_kv, k_dim, b);
+    rad_gemm_q4_0_sudot4(s, wv, xq, v, n_kv, k_dim, b);
+    return 0;
+}
+
+RAD_API int rad_llm_pair_q4_b14(void* s, const uint8_t* wa, const uint8_t* wb, const void* xq, float* ya, float* yb, int n_a, int n_b, int k, int b) {
+    rad_gemm_q4_0_sudot4(s, wa, xq, ya, n_a, k, b);
+    rad_gemm_q4_0_sudot4(s, wb, xq, yb, n_b, k, b);
+    return 0;
+}
+
+RAD_API int rad_llm_gu_act_q4_b4(void* s, const uint8_t* w_gate, const uint8_t* w_up, const void* xq, void* act_q8, int n_ff, int k_dim, int b, int act_kind) {
+    std::vector<float> g((size_t)b * n_ff), u((size_t)b * n_ff), a((size_t)b * n_ff);
+    rad_gemm_q4_0_sudot4(s, w_gate, xq, g.data(), n_ff, k_dim, b);
+    rad_gemm_q4_0_sudot4(s, w_up, xq, u.data(), n_ff, k_dim, b);
+    return rad_llm_act_mul_q8(s, g.data(), u.data(), a.data(), act_q8, n_ff, b, act_kind, 1);
+}
+
+RAD_API int rad_llm_gemv_f16_pair_b1(void* s, const float* wa, const float* wb, const float* x, float* ya, float* yb, int n_a, int n_b, int k) {
+    rad_gemm_f32(s, wa, x, ya, n_a, k, 1);
+    rad_gemm_f32(s, wb, x, yb, n_b, k, 1);
+    return 0;
+}
+
+RAD_API int rad_llm_gemv_f16_pair_b4(void* s, const float* wa, const float* wb, const float* x, float* ya, float* yb, int n_a, int n_b, int k, int b) {
+    rad_gemm_f32(s, wa, x, ya, n_a, k, b);
+    rad_gemm_f32(s, wb, x, yb, n_b, k, b);
+    return 0;
+}
+
+RAD_API int rad_llm_gdn_conv_silu(void*, const float* qkv, const float* conv_w, float* conv_state, float* qkv_out, int conv_dim, int d_conv, int b) {
+    int hist = d_conv - 1;
+    for (int t = 0; t < b; ++t) {
+        const float* xt = qkv + (size_t)t * conv_dim;
+        float* yt = qkv_out + (size_t)t * conv_dim;
+        for (int c = 0; c < conv_dim; ++c) {
+            const float* wc = conv_w + (size_t)c * d_conv;
+            float* st = conv_state + (size_t)c * hist;
+            float acc = 0.0f;
+            for (int k = 0; k < hist; ++k) acc += st[k] * wc[k];
+            acc += xt[c] * wc[hist];
+            for (int k = 0; k + 1 < hist; ++k) st[k] = st[k + 1];
+            if (hist > 0) st[hist - 1] = xt[c];
+            yt[c] = rad_cpu::silu_f(acc);
+        }
+    }
+    return 0;
+}
+
+RAD_API int rad_llm_gdn_recur_norm_gate(void*, const float* qkv_conv, const float* z, const float* alpha, const float* beta, const float* ssm_a, const float* ssm_dt, const float* ssm_norm, float* ssm_state, float* out, int n_k_heads, int n_v_heads, int head_dim, int b, float eps) {
+    int k_dim = n_k_heads * head_dim;
+    int v_dim = n_v_heads * head_dim;
+    int qkv_dim = k_dim * 2 + v_dim;
+    int rep = n_v_heads / std::max(n_k_heads, 1);
+    float q_scale = 1.0f / std::sqrt((float)head_dim);
+    for (int t = 0; t < b; ++t) {
+        const float* row = qkv_conv + (size_t)t * qkv_dim;
+        const float* q_all = row;
+        const float* k_all = row + k_dim;
+        const float* v_all = row + k_dim * 2;
+        const float* z_t = z + (size_t)t * v_dim;
+        const float* a_t = alpha + (size_t)t * n_v_heads;
+        const float* b_t = beta + (size_t)t * n_v_heads;
+        float* out_t = out + (size_t)t * v_dim;
+        rad_cpu::parallel_for(n_v_heads, [&](int h0, int h1) {
+            std::vector<float> qn(head_dim), kn(head_dim), yv(head_dim);
+            for (int vh = h0; vh < h1; ++vh) {
+                int kh = vh / rep;
+                const float* qh = q_all + (size_t)kh * head_dim;
+                const float* khp = k_all + (size_t)kh * head_dim;
+                const float* vhp = v_all + (size_t)vh * head_dim;
+                double qss = 0.0, kss = 0.0;
+                for (int d = 0; d < head_dim; ++d) {
+                    qss += (double)qh[d] * qh[d];
+                    kss += (double)khp[d] * khp[d];
+                }
+                float qinv = q_scale / std::sqrt((float)qss + 1e-6f);
+                float kinv = 1.0f / std::sqrt((float)kss + 1e-6f);
+                for (int d = 0; d < head_dim; ++d) {
+                    qn[d] = qh[d] * qinv;
+                    kn[d] = khp[d] * kinv;
+                }
+                float g = std::exp(ssm_a[vh] * rad_cpu::softplus_f(a_t[vh] + ssm_dt[vh]));
+                float bet = rad_cpu::sigmoid_f(b_t[vh]);
+                float* S = ssm_state + (size_t)vh * head_dim * head_dim;
+                for (int i = 0; i < head_dim; ++i) {
+                    float* Sr = S + (size_t)i * head_dim;
+                    float pred = 0.0f;
+                    for (int j = 0; j < head_dim; ++j) {
+                        Sr[j] *= g;
+                        pred += Sr[j] * kn[j];
+                    }
+                    float delta = bet * (vhp[i] - pred);
+                    float y = 0.0f;
+                    for (int j = 0; j < head_dim; ++j) {
+                        Sr[j] += delta * kn[j];
+                        y += Sr[j] * qn[j];
+                    }
+                    yv[i] = y;
+                }
+                float* oh = out_t + (size_t)vh * head_dim;
+                rad_cpu::rmsnorm_row(yv.data(), ssm_norm, oh, head_dim, eps, 0.0f);
+                const float* zh = z_t + (size_t)vh * head_dim;
+                for (int d = 0; d < head_dim; ++d) oh[d] *= rad_cpu::silu_f(zh[d]);
+            }
+        });
+    }
+    return 0;
+}
+
+RAD_API int rad_llm_hc_init(void*, const float* x_in, float* streams, int n_embd, int hc_mult, int b) {
+    for (int t = 0; t < b; ++t) {
+        const float* x = x_in + (size_t)t * n_embd;
+        for (int m = 0; m < hc_mult; ++m) {
+            std::memcpy(streams + ((size_t)t * hc_mult + m) * n_embd, x, (size_t)n_embd * sizeof(float));
+        }
+    }
+    return 0;
+}
+
+RAD_API int rad_llm_hc_group_rmsnorm(void*, const float* streams, const float* w_norm, float* norm_buf, int n_embd, int hc_mult, int b, float eps) {
+    int hc_dim = n_embd * hc_mult;
+    for (int t = 0; t < b; ++t) {
+        for (int m = 0; m < hc_mult; ++m) {
+            const float* sr = streams + ((size_t)t * hc_mult + m) * n_embd;
+            const float* wr = w_norm + (size_t)m * n_embd;
+            float* nr = norm_buf + (size_t)t * hc_dim + (size_t)m * n_embd;
+            rad_cpu::rmsnorm_row(sr, wr, nr, n_embd, eps, 0.0f);
+        }
+    }
+    return 0;
+}
+
+RAD_API int rad_llm_hc_group_rmsnorm_q8(void* s, const float* streams, const float* w_norm, float* norm_buf, void* q8_out, int n_embd, int hc_mult, int b, float eps, int write_q8) {
+    rad_llm_hc_group_rmsnorm(s, streams, w_norm, norm_buf, n_embd, hc_mult, b, eps);
+    if (write_q8 && q8_out) rad_quantize_q8_1(s, norm_buf, q8_out, n_embd * hc_mult, b);
+    return 0;
+}
+
+RAD_API int rad_llm_hc_scale_silu(void*, float* x, float scale, int n) {
+    for (int i = 0; i < n; ++i) x[i] = rad_cpu::silu_f(x[i] * scale);
+    return 0;
+}
+
+RAD_API int rad_llm_hc_scale_silu_inject_q8(void* s, const float* low_in, float* low_out, float* inject_g, void* q8_out, int low_stride, int low_rank, int hc_mult, int b, int write_q8) {
+    float inv_sqrt = 1.0f / std::sqrt((float)low_rank);
+    for (int t = 0; t < b; ++t) {
+        const float* li = low_in + (size_t)t * low_stride;
+        float* lo = low_out + (size_t)t * low_rank;
+        for (int i = 0; i < low_rank; ++i) lo[i] = rad_cpu::silu_f(li[i] * inv_sqrt);
+        if (inject_g) {
+            float* ig = inject_g + (size_t)t * hc_mult;
+            for (int m = 0; m < hc_mult; ++m) ig[m] = li[low_rank + m];
+        }
+    }
+    if (write_q8 && q8_out) rad_quantize_q8_1(s, low_out, q8_out, low_rank, b);
+    return 0;
+}
+
+RAD_API int rad_llm_hc_mean_collapse(void*, const float* src, const float* gate, float* dst, int n_embd, int hc_mult, int b) {
+    float inv_m = 1.0f / (float)hc_mult;
+    int hc_dim = n_embd * hc_mult;
+    for (int t = 0; t < b; ++t) {
+        const float* st = src + (size_t)t * hc_dim;
+        const float* gt = gate ? (gate + (size_t)t * hc_dim) : nullptr;
+        float* dt = dst + (size_t)t * n_embd;
+        for (int i = 0; i < n_embd; ++i) {
+            float acc = 0.0f;
+            for (int m = 0; m < hc_mult; ++m) {
+                float v = st[m * n_embd + i];
+                if (gt) v *= gt[m * n_embd + i];
+                acc += v;
+            }
+            dt[i] = acc * inv_m;
+        }
+    }
+    return 0;
+}
+
+RAD_API int rad_llm_hc_mean_collapse_q8(void* s, const float* src, const float* gate, float* dst, void* q8_out, int n_embd, int hc_mult, int b, int write_q8) {
+    rad_llm_hc_mean_collapse(s, src, gate, dst, n_embd, hc_mult, b);
+    if (write_q8 && q8_out) rad_quantize_q8_1(s, dst, q8_out, n_embd, b);
+    return 0;
+}
+
+RAD_API int rad_llm_hc_inject_scalars(void*, float* streams, const float* delta, const float* inject_g, int n_embd, int hc_mult, int b) {
+    for (int t = 0; t < b; ++t) {
+        const float* dt = delta + (size_t)t * n_embd;
+        const float* ig = inject_g + (size_t)t * hc_mult;
+        for (int m = 0; m < hc_mult; ++m) {
+            float g = ig[m];
+            float* sr = streams + ((size_t)t * hc_mult + m) * n_embd;
+            for (int i = 0; i < n_embd; ++i) sr[i] += g * dt[i];
+        }
+    }
+    return 0;
+}
+
+RAD_API int rad_llm_hc_inject(void* s, float* streams, const float* norm_buf, const float* delta, const float* inject_w, int n_embd, int hc_mult, int b) {
+    std::vector<float> ig((size_t)b * hc_mult);
+    rad_gemm_f32(s, inject_w, norm_buf, ig.data(), hc_mult, n_embd * hc_mult, b);
+    return rad_llm_hc_inject_scalars(s, streams, delta, ig.data(), n_embd, hc_mult, b);
+}
+
+RAD_API int rad_llm_hc_inject_group_rmsnorm_q8(void* s, float* streams, const float* delta, const float* inject_g, const float* w_norm, float* norm_buf, void* q8_out, int n_embd, int hc_mult, int b, float eps, int write_q8) {
+    rad_llm_hc_inject_scalars(s, streams, delta, inject_g, n_embd, hc_mult, b);
+    return rad_llm_hc_group_rmsnorm_q8(s, streams, w_norm, norm_buf, q8_out, n_embd, hc_mult, b, eps, write_q8);
+}
+
+RAD_API int rad_llm_shared_gate(void*, const float* norm_buf, const float* gate_w, float* proj_out, int n_embd, int b) {
+    for (int t = 0; t < b; ++t) {
+        const float* nt = norm_buf + (size_t)t * n_embd;
+        float dot = 0.0f;
+        for (int i = 0; i < n_embd; ++i) dot += nt[i] * gate_w[i];
+        float g = rad_cpu::sigmoid_f(dot);
+        float* po = proj_out + (size_t)t * n_embd;
+        for (int i = 0; i < n_embd; ++i) po[i] *= g;
+    }
+    return 0;
+}
+
+RAD_API int rad_llm_shared_gate_res_hc_inject(void* s, const float* norm_buf, const float* gate_w, const float* sh_out, const float* moe_accum, float* streams, const float* inject_g, int n_embd, int hc_mult, int b) {
+    std::vector<float> delta((size_t)b * n_embd);
+    for (int t = 0; t < b; ++t) {
+        const float* nt = norm_buf + (size_t)t * n_embd;
+        float dot = 0.0f;
+        if (gate_w) {
+            for (int i = 0; i < n_embd; ++i) dot += nt[i] * gate_w[i];
+        }
+        float g = gate_w ? rad_cpu::sigmoid_f(dot) : 1.0f;
+        for (int i = 0; i < n_embd; ++i) {
+            delta[(size_t)t * n_embd + i] = moe_accum[(size_t)t * n_embd + i] + g * sh_out[(size_t)t * n_embd + i];
+        }
+    }
+    return rad_llm_hc_inject_scalars(s, streams, delta.data(), inject_g, n_embd, hc_mult, b);
+}
+
+RAD_API int rad_llm_shared_gate_res_hc_inject_group_rmsnorm_q8(void* s, const float* norm_in, const float* gate_w, const float* sh_out, const float* moe_accum, float* streams, const float* inject_g, const float* w_next, float* next_norm_buf, void* q8_out, int n_embd, int hc_mult, int b, float eps, int write_q8) {
+    rad_llm_shared_gate_res_hc_inject(s, norm_in, gate_w, sh_out, moe_accum, streams, inject_g, n_embd, hc_mult, b);
+    return rad_llm_hc_group_rmsnorm_q8(s, streams, w_next, next_norm_buf, q8_out, n_embd, hc_mult, b, eps, write_q8);
+}
+
+RAD_API int rad_llm_hc_down_silu_inject_q4(void* s, const uint8_t* w_down, const void* xq, void* q8_out, float* inject_g, int n_out, int low_rank, int k_dim, int hc_mult, int b, int fused_inject) {
+    std::vector<float> low_raw((size_t)b * n_out);
+    rad_gemm_q4_0_sudot4(s, w_down, xq, low_raw.data(), n_out, k_dim, b);
+    std::vector<float> low_act((size_t)b * low_rank);
+    return rad_llm_hc_scale_silu_inject_q8(s, low_raw.data(), low_act.data(), fused_inject ? inject_g : nullptr, q8_out, n_out, low_rank, hc_mult, b, 1);
+}
+
+RAD_API int rad_llm_hc_up_collapse_q4(void* s, const uint8_t* w_up, const void* xq, const float* norm_buf, float* dst, void* q8_out, int n_embd, int low_rank, int hc_mult, int b, int write_q8) {
+    int hc_dim = n_embd * hc_mult;
+    std::vector<float> mix((size_t)b * hc_dim);
+    rad_gemm_q4_0_sudot4(s, w_up, xq, mix.data(), hc_dim, low_rank, b);
+    return rad_llm_hc_mean_collapse_q8(s, norm_buf, mix.data(), dst, q8_out, n_embd, hc_mult, b, write_q8);
+}
+
+RAD_API int rad_llm_hc_streams_bf16(void*, float*, int, int) { return 0; }
+
+RAD_API int rad_llm_moe_route_topk(void*, const float* logits, const float* bias, int* d_itop, float* d_wtop, int n_exp, int topk, int b, int use_sigmoid, int norm_topk, float scale) {
+    std::vector<float> probs(n_exp);
+    std::vector<int> idx(n_exp);
+    for (int t = 0; t < b; ++t) {
+        const float* lt = logits + (size_t)t * n_exp;
+        if (use_sigmoid) {
+            for (int e = 0; e < n_exp; ++e) probs[e] = rad_cpu::sigmoid_f(lt[e]);
+        } else {
+            float mx = lt[0];
+            for (int e = 1; e < n_exp; ++e) if (lt[e] > mx) mx = lt[e];
+            float se = 0.0f;
+            for (int e = 0; e < n_exp; ++e) { probs[e] = std::exp(lt[e] - mx); se += probs[e]; }
+            float inv = se > 0.0f ? (1.0f / se) : 0.0f;
+            for (int e = 0; e < n_exp; ++e) probs[e] *= inv;
+        }
+        std::iota(idx.begin(), idx.end(), 0);
+        std::partial_sort(idx.begin(), idx.begin() + topk, idx.end(), [&](int a, int c) {
+            float va = probs[a] + (bias ? bias[a] : 0.0f);
+            float vc = probs[c] + (bias ? bias[c] : 0.0f);
+            return va > vc;
+        });
+        float wsum = 0.0f;
+        for (int k = 0; k < topk; ++k) {
+            d_itop[t * topk + k] = idx[k];
+            d_wtop[t * topk + k] = probs[idx[k]];
+            wsum += probs[idx[k]];
+        }
+        if (norm_topk && wsum > 0.0f) {
+            for (int k = 0; k < topk; ++k) d_wtop[t * topk + k] = (d_wtop[t * topk + k] / wsum) * scale;
+        } else if (scale != 1.0f) {
+            for (int k = 0; k < topk; ++k) d_wtop[t * topk + k] *= scale;
+        }
+    }
+    return 0;
+}
+
+RAD_API int rad_llm_moe_nvfp4_supported() { return 0; }
+
+RAD_API int rad_llm_moe_gu_act_q4_0(void*, const uint8_t* w_gate_exps, const uint8_t* w_up_exps, const void* xq, const int* d_itop, void* act_q8, int n_ff, int k_dim, int topk, int b, int act_kind) {
+    int nblk_in = k_dim >> 5;
+    int nblk_ff = n_ff >> 5;
+    size_t rbytes = rad_cpu::q4_soa_row_bytes(nblk_in);
+    size_t ebytes = (size_t)n_ff * rbytes;
+    const auto* xqp = reinterpret_cast<const rad_cpu::Q8_1Blk*>(xq);
+    auto* outp = reinterpret_cast<rad_cpu::Q8_1Blk*>(act_q8);
+    int total_pairs = b * topk;
+    rad_cpu::parallel_for(total_pairs, [&](int p0, int p1) {
+        std::vector<float> act(n_ff);
+        for (int p = p0; p < p1; ++p) {
+            int t = p / topk;
+            int e = d_itop[p];
+            const uint8_t* wg = w_gate_exps + (size_t)e * ebytes;
+            const uint8_t* wu = w_up_exps + (size_t)e * ebytes;
+            const rad_cpu::Q8_1Blk* xt = xqp + (size_t)t * nblk_in;
+            for (int r = 0; r < n_ff; ++r) {
+                float gv = rad_cpu::dot_q4_soa_q8_1(wg + (size_t)r * rbytes, xt, nblk_in);
+                float uv = rad_cpu::dot_q4_soa_q8_1(wu + (size_t)r * rbytes, xt, nblk_in);
+                act[r] = ((act_kind == 1) ? rad_cpu::gelu_f(gv) : rad_cpu::silu_f(gv)) * uv;
+            }
+            rad_cpu::quantize_row_q8_1(act.data(), outp + (size_t)p * nblk_ff, n_ff);
+        }
+    });
+    return 0;
+}
+
+RAD_API int rad_llm_moe_dn_q4_0(void*, const uint8_t* w_down_exps, const void* act_q8, const int* d_itop, const float* d_wtop, float* out_f32, int n_embd, int n_ff, int topk, int b) {
+    int nblk_ff = n_ff >> 5;
+    size_t rbytes = rad_cpu::q4_soa_row_bytes(nblk_ff);
+    size_t ebytes = (size_t)n_embd * rbytes;
+    const auto* aq = reinterpret_cast<const rad_cpu::Q8_1Blk*>(act_q8);
+    rad_cpu::parallel_for(n_embd, [&](int r0, int r1) {
+        for (int t = 0; t < b; ++t) {
+            float* ot = out_f32 + (size_t)t * n_embd;
+            for (int r = r0; r < r1; ++r) {
+                float acc = 0.0f;
+                for (int k = 0; k < topk; ++k) {
+                    int p = t * topk + k;
+                    int e = d_itop[p];
+                    const uint8_t* wd = w_down_exps + (size_t)e * ebytes + (size_t)r * rbytes;
+                    acc += d_wtop[p] * rad_cpu::dot_q4_soa_q8_1(wd, aq + (size_t)p * nblk_ff, nblk_ff);
+                }
+                ot[r] = acc;
+            }
+        }
+    });
+    return 0;
+}
+
+RAD_API int rad_llm_moe_group_experts(void*, const int* d_itop, int* d_act_exps, int* d_exp_offsets, int* d_exp_pairs, int* d_n_act, int n_exp, int total_pairs) {
+    std::vector<int> counts(n_exp, 0);
+    for (int p = 0; p < total_pairs; ++p) {
+        int e = d_itop[p];
+        if (e >= 0 && e < n_exp) ++counts[e];
+    }
+    int n_act = 0;
+    std::vector<int> e_to_slot(n_exp, -1);
+    d_exp_offsets[0] = 0;
+    for (int e = 0; e < n_exp; ++e) {
+        if (counts[e] > 0) {
+            e_to_slot[e] = n_act;
+            d_act_exps[n_act] = e;
+            d_exp_offsets[n_act + 1] = d_exp_offsets[n_act] + counts[e];
+            ++n_act;
+        }
+    }
+    std::vector<int> cur(n_act);
+    for (int a = 0; a < n_act; ++a) cur[a] = d_exp_offsets[a];
+    for (int p = 0; p < total_pairs; ++p) {
+        int e = d_itop[p];
+        if (e >= 0 && e < n_exp && e_to_slot[e] >= 0) {
+            d_exp_pairs[cur[e_to_slot[e]]++] = p;
+        }
+    }
+    *d_n_act = n_act;
+    return 0;
+}
+
+RAD_API int rad_llm_moe_gu_act_grouped_q4_0(void*, const uint8_t* w_gate_exps, const uint8_t* w_up_exps, const void* xq, const int* d_act_exps, const int* d_exp_offsets, const int* d_exp_pairs, const int* d_n_act, void* act_q8, int n_ff, int k_dim, int topk, int, int, int act_kind) {
+    int n_act = *d_n_act;
+    int nblk_in = k_dim >> 5;
+    int nblk_ff = n_ff >> 5;
+    size_t rbytes = rad_cpu::q4_soa_row_bytes(nblk_in);
+    size_t ebytes = (size_t)n_ff * rbytes;
+    const auto* xqp = reinterpret_cast<const rad_cpu::Q8_1Blk*>(xq);
+    auto* outp = reinterpret_cast<rad_cpu::Q8_1Blk*>(act_q8);
+    rad_cpu::parallel_for(n_act, [&](int a0, int a1) {
+        std::vector<float> act(n_ff);
+        for (int a = a0; a < a1; ++a) {
+            int e = d_act_exps[a];
+            const uint8_t* wg = w_gate_exps + (size_t)e * ebytes;
+            const uint8_t* wu = w_up_exps + (size_t)e * ebytes;
+            for (int oi = d_exp_offsets[a]; oi < d_exp_offsets[a + 1]; ++oi) {
+                int p = d_exp_pairs[oi];
+                int t = p / topk;
+                const rad_cpu::Q8_1Blk* xt = xqp + (size_t)t * nblk_in;
+                for (int r = 0; r < n_ff; ++r) {
+                    float gv = rad_cpu::dot_q4_soa_q8_1(wg + (size_t)r * rbytes, xt, nblk_in);
+                    float uv = rad_cpu::dot_q4_soa_q8_1(wu + (size_t)r * rbytes, xt, nblk_in);
+                    act[r] = ((act_kind == 1) ? rad_cpu::gelu_f(gv) : rad_cpu::silu_f(gv)) * uv;
+                }
+                rad_cpu::quantize_row_q8_1(act.data(), outp + (size_t)p * nblk_ff, n_ff);
+            }
+        }
+    });
+    return 0;
+}
+
+RAD_API int rad_llm_moe_dn_grouped_q4_0(void*, const uint8_t* w_down_exps, const void* act_q8, const float* d_wtop, const int* d_act_exps, const int* d_exp_offsets, const int* d_exp_pairs, const int* d_n_act, float* out_f32, int n_embd, int n_ff, int topk, int, int total_pairs) {
+    int b = total_pairs / std::max(topk, 1);
+    std::memset(out_f32, 0, (size_t)b * n_embd * sizeof(float));
+    int n_act = *d_n_act;
+    int nblk_ff = n_ff >> 5;
+    size_t rbytes = rad_cpu::q4_soa_row_bytes(nblk_ff);
+    size_t ebytes = (size_t)n_embd * rbytes;
+    const auto* aq = reinterpret_cast<const rad_cpu::Q8_1Blk*>(act_q8);
+    for (int a = 0; a < n_act; ++a) {
+        int e = d_act_exps[a];
+        const uint8_t* wd = w_down_exps + (size_t)e * ebytes;
+        for (int oi = d_exp_offsets[a]; oi < d_exp_offsets[a + 1]; ++oi) {
+            int p = d_exp_pairs[oi];
+            int t = p / topk;
+            float wt = d_wtop[p];
+            float* ot = out_f32 + (size_t)t * n_embd;
+            const rad_cpu::Q8_1Blk* ap = aq + (size_t)p * nblk_ff;
+            rad_cpu::parallel_for(n_embd, [&](int r0, int r1) {
+                for (int r = r0; r < r1; ++r) {
+                    ot[r] += wt * rad_cpu::dot_q4_soa_q8_1(wd + (size_t)r * rbytes, ap, nblk_ff);
+                }
+            });
+        }
+    }
+    return 0;
+}
+
+RAD_API int rad_llm_ple_gate_val(void*, const float* key_normed, const float* q_normed, const float* val, float* gv_out, int n_embd, int hc_mult, int b) {
+    int hc_dim = n_embd * hc_mult;
+    for (int t = 0; t < b; ++t) {
+        const float* kn = key_normed + (size_t)t * hc_dim;
+        const float* qn = q_normed + (size_t)t * hc_dim;
+        const float* vt = val + (size_t)t * n_embd;
+        float* go = gv_out + (size_t)t * hc_dim;
+        for (int m = 0; m < hc_mult; ++m) {
+            float dot = 0.0f;
+            for (int i = 0; i < n_embd; ++i) dot += kn[m * n_embd + i] * qn[m * n_embd + i];
+            float g = rad_cpu::sigmoid_f(dot / std::sqrt((float)n_embd));
+            for (int i = 0; i < n_embd; ++i) go[m * n_embd + i] = g * vt[i];
+        }
+    }
+    return 0;
+}
+
+RAD_API int rad_llm_ple_conv_add(void*, const float*, const float* gv_normed, const float* conv_w, float* conv_state, float* streams, int hc_dim, int kern, int dil, int b) {
+    int hist = (kern - 1) * dil;
+    for (int t = 0; t < b; ++t) {
+        const float* xt = gv_normed + (size_t)t * hc_dim;
+        float* st_out = streams + (size_t)t * hc_dim;
+        for (int c = 0; c < hc_dim; ++c) {
+            const float* wc = conv_w + (size_t)c * kern;
+            float* cs = conv_state + (size_t)c * hist;
+            float acc = xt[c] * wc[kern - 1];
+            for (int k = 0; k < kern - 1; ++k) {
+                int idx = k * dil;
+                if (idx < hist) acc += cs[idx] * wc[k];
+            }
+            for (int i = 0; i + 1 < hist; ++i) cs[i] = cs[i + 1];
+            if (hist > 0) cs[hist - 1] = xt[c];
+            st_out[c] += acc;
+        }
+    }
+    return 0;
+}
+
+RAD_API int rad_llm_qsa_prep(void*, const float* q_idx, const float* k_raw_in, const float* q_norm_w, const float* k_norm_w, uint16_t* k_raw_cache, uint16_t* k_pool_cache, uint16_t* q_idx_f16, const int* d_pos, const int* d_kv_pos, int b, int n_idx_h, int idx_dim, int kpool, int rope_dim, int max_ctx, float rope_theta, float eps, int neox, float norm_offset) {
+    for (int t = 0; t < b; ++t) {
+        int pos = d_pos[t];
+        int kvp = d_kv_pos ? d_kv_pos[t] : pos;
+        for (int h = 0; h < n_idx_h; ++h) {
+            std::vector<float> qv(idx_dim);
+            std::memcpy(qv.data(), q_idx + ((size_t)t * n_idx_h + h) * idx_dim, (size_t)idx_dim * sizeof(float));
+            if (q_norm_w) rad_cpu::rmsnorm_row(qv.data(), q_norm_w, qv.data(), idx_dim, eps, norm_offset);
+            if (rope_dim > 0) rad_cpu::rope_head(qv.data(), pos, rope_dim, rope_theta, neox);
+            uint16_t* qdst = q_idx_f16 + ((size_t)t * n_idx_h + h) * idx_dim;
+            for (int d = 0; d < idx_dim; ++d) qdst[d] = rad_cpu::f32_to_f16(qv[d]);
+        }
+        if (k_raw_in && kvp >= 0 && kvp < max_ctx) {
+            std::vector<float> kv(idx_dim);
+            std::memcpy(kv.data(), k_raw_in + (size_t)t * idx_dim, (size_t)idx_dim * sizeof(float));
+            if (k_norm_w) rad_cpu::rmsnorm_row(kv.data(), k_norm_w, kv.data(), idx_dim, eps, norm_offset);
+            if (rope_dim > 0) rad_cpu::rope_head(kv.data(), pos, rope_dim, rope_theta, neox);
+            int ring_pos = kvp & 4095;
+            uint16_t* krd = k_raw_cache + (size_t)ring_pos * idx_dim;
+            for (int d = 0; d < idx_dim; ++d) krd[d] = rad_cpu::f32_to_f16(kv[d]);
+            int blk = kvp / kpool;
+            int off = kvp % kpool;
+            uint16_t* kpd = k_pool_cache + (size_t)blk * idx_dim;
+            if (off == 0) {
+                for (int d = 0; d < idx_dim; ++d) kpd[d] = krd[d];
+            } else {
+                float inv = 1.0f / (float)(off + 1);
+                float prev_w = (float)off * inv;
+                for (int d = 0; d < idx_dim; ++d) {
+                    float m = rad_cpu::f16_to_f32(kpd[d]) * prev_w + kv[d] * inv;
+                    kpd[d] = rad_cpu::f32_to_f16(m);
+                }
+            }
+        }
+    }
+    return 0;
+}
+
+RAD_API int rad_llm_qsa_select_top(void*, const uint16_t* q_idx_f16, const uint16_t* k_pool_cache, const int* d_pos0, int pos0_imm, int b, int n_idx_h, int idx_dim, int kpool, int top_k_blocks, int, int, int* out_top_blocks, int* out_n_sel) {
+    int pos0 = d_pos0 ? d_pos0[0] : pos0_imm;
+    for (int t = 0; t < b; ++t) {
+        int cur_pos = pos0 + t;
+        int n_pools = (cur_pos / kpool) + 1;
+        int take = std::min(n_pools, top_k_blocks);
+        out_n_sel[t] = take;
+        int* dst = out_top_blocks + (size_t)t * top_k_blocks;
+        if (n_pools <= top_k_blocks) {
+            for (int p = 0; p < n_pools; ++p) dst[p] = p;
+            continue;
+        }
+        std::vector<std::pair<float, int>> sc(n_pools);
+        for (int p = 0; p < n_pools; ++p) {
+            const uint16_t* kp = k_pool_cache + (size_t)p * idx_dim;
+            float tot = 0.0f;
+            for (int h = 0; h < n_idx_h; ++h) {
+                const uint16_t* qh = q_idx_f16 + ((size_t)t * n_idx_h + h) * idx_dim;
+                float dot = 0.0f;
+                for (int d = 0; d < idx_dim; ++d) dot += rad_cpu::f16_to_f32(qh[d]) * rad_cpu::f16_to_f32(kp[d]);
+                if (dot > 0.0f) tot += dot;
+            }
+            sc[p] = {tot, p};
+        }
+        std::partial_sort(sc.begin(), sc.begin() + take, sc.end(), [](const auto& a, const auto& c) { return a.first > c.first; });
+        for (int i = 0; i < take; ++i) dst[i] = sc[i].second;
+        std::sort(dst, dst + take);
+    }
+    return 0;
+}
+
+RAD_API int rad_llm_gqa_qsa_f16(void*, const float* q, const uint16_t* kc, const uint16_t* vc, const uint64_t*, const int* top_blocks, const int* n_sel, float* out, const int* d_pos0, int pos0_imm, int b, int n_head, int n_head_kv, int dh, int max_ctx, int kpool, int top_k_blocks, float softcap, int) {
+    int pos0 = d_pos0 ? d_pos0[0] : pos0_imm;
+    int group = n_head / n_head_kv;
+    float scale = 1.0f / std::sqrt((float)dh);
+    for (int t = 0; t < b; ++t) {
+        int cur_pos = pos0 + t;
+        int ns = n_sel[t];
+        const int* blks = top_blocks + (size_t)t * top_k_blocks;
+        std::vector<int> kv_pos;
+        kv_pos.reserve((size_t)ns * kpool);
+        for (int bi = 0; bi < ns; ++bi) {
+            int p0 = blks[bi] * kpool;
+            int p1 = std::min(cur_pos + 1, p0 + kpool);
+            for (int p = p0; p < p1; ++p) kv_pos.push_back(p);
+        }
+        int len = (int)kv_pos.size();
+        const float* qt = q + (size_t)t * n_head * dh;
+        float* ot = out + (size_t)t * n_head * dh;
+        rad_cpu::parallel_for(n_head, [&](int h0, int h1) {
+            std::vector<float> scores((size_t)len);
+            for (int h = h0; h < h1; ++h) {
+                int kv_h = h / group;
+                const float* qh = qt + (size_t)h * dh;
+                float* oh = ot + (size_t)h * dh;
+                float mx = -1e30f;
+                for (int i = 0; i < len; ++i) {
+                    const uint16_t* kp = kc + ((size_t)kv_h * max_ctx + kv_pos[i]) * dh;
+                    float s = 0.0f;
+                    for (int d = 0; d < dh; ++d) s += qh[d] * rad_cpu::f16_to_f32(kp[d]);
+                    s *= scale;
+                    if (softcap > 0.0f) s = softcap * std::tanh(s / softcap);
+                    scores[i] = s;
+                    if (s > mx) mx = s;
+                }
+                float se = 0.0f;
+                for (int i = 0; i < len; ++i) { scores[i] = std::exp(scores[i] - mx); se += scores[i]; }
+                float inv = se > 0.0f ? (1.0f / se) : 0.0f;
+                std::memset(oh, 0, (size_t)dh * sizeof(float));
+                for (int i = 0; i < len; ++i) {
+                    float w = scores[i] * inv;
+                    const uint16_t* vp = vc + ((size_t)kv_h * max_ctx + kv_pos[i]) * dh;
+                    for (int d = 0; d < dh; ++d) oh[d] += w * rad_cpu::f16_to_f32(vp[d]);
+                }
+            }
+        });
+    }
+    return 0;
+}
+
+RAD_API int rad_llm_sample_topk_topp(void*, const float* logits, int* d_out_tok, int vocab, int b, float temp, int top_k, float top_p, float min_p, uint64_t seed) {
+    for (int t = 0; t < b; ++t) {
+        const float* lt = logits + (size_t)t * vocab;
+        if (temp <= 1e-6f) {
+            int best = 0;
+            float bv = lt[0];
+            for (int i = 1; i < vocab; ++i) {
+                if (lt[i] > bv) { bv = lt[i]; best = i; }
+            }
+            d_out_tok[t] = best;
+            continue;
+        }
+        int k = (top_k > 0 && top_k < vocab) ? top_k : vocab;
+        std::vector<int> idx(vocab);
+        std::iota(idx.begin(), idx.end(), 0);
+        std::partial_sort(idx.begin(), idx.begin() + k, idx.end(), [&](int a, int c) { return lt[a] > lt[c]; });
+        float mx = lt[idx[0]];
+        std::vector<float> p(k);
+        float sum = 0.0f;
+        for (int i = 0; i < k; ++i) { p[i] = std::exp((lt[idx[i]] - mx) / temp); sum += p[i]; }
+        if (sum <= 0.0f) { d_out_tok[t] = idx[0]; continue; }
+        for (int i = 0; i < k; ++i) p[i] /= sum;
+        float cut = min_p > 0.0f ? (p[0] * min_p) : 0.0f;
+        float cum = 0.0f;
+        int keep = 0;
+        for (int i = 0; i < k; ++i) {
+            if (i > 0 && (p[i] < cut || (top_p > 0.0f && cum >= top_p))) break;
+            cum += p[i];
+            keep = i + 1;
+        }
+        uint64_t x = seed ^ ((uint64_t)t * 0x9e3779b97f4a7c15ull) ^ 0xbf58476d1ce4e5b9ull;
+        x ^= x >> 30; x *= 0xbf58476d1ce4e5b9ull;
+        x ^= x >> 27; x *= 0x94d049bb133111ebull;
+        x ^= x >> 31;
+        float r = ((float)(x >> 40) / (float)(1u << 24)) * cum;
+        float acc = 0.0f;
+        int chosen = idx[0];
+        for (int i = 0; i < keep; ++i) {
+            acc += p[i];
+            if (acc >= r) { chosen = idx[i]; break; }
+        }
+        d_out_tok[t] = chosen;
+    }
+    return 0;
+}
+
+RAD_API int rad_llm_fwht(void*, const float* x, const float* signs, float* y, int dim, int b, int block_size, int inverse, int, int, int) {
+    float scale = 1.0f / std::sqrt((float)block_size);
+    for (int t = 0; t < b; ++t) {
+        const float* xt = x + (size_t)t * dim;
+        float* yt = y + (size_t)t * dim;
+        for (int i = 0; i < dim; ++i) yt[i] = (!inverse && signs) ? (xt[i] * signs[i]) : xt[i];
+        for (int base = 0; base < dim; base += block_size) {
+            for (int h = 1; h < block_size; h <<= 1) {
+                for (int i = base; i < base + block_size; i += h * 2) {
+                    for (int j = i; j < i + h; ++j) {
+                        float u = yt[j], v = yt[j + h];
+                        yt[j] = u + v;
+                        yt[j + h] = u - v;
+                    }
+                }
+            }
+            for (int i = base; i < base + block_size; ++i) yt[i] *= scale;
+        }
+        if (inverse && signs) {
+            for (int i = 0; i < dim; ++i) yt[i] *= signs[i];
+        }
+    }
+    return 0;
+}
+
+RAD_API int rad_llm_lfm_shortconv(void* s, const float* bcx, const float* conv_w, float* state, float* out, void* out_q8, int d_dim, int l_cache, int b, int write_q8) {
+    int hist = l_cache - 1;
+    for (int t = 0; t < b; ++t) {
+        const float* row = bcx + (size_t)t * d_dim * 3;
+        const float* B = row;
+        const float* C = row + d_dim;
+        const float* X = row + d_dim * 2;
+        float* ot = out + (size_t)t * d_dim;
+        for (int c = 0; c < d_dim; ++c) {
+            float bx = B[c] * X[c];
+            float* st = state + (size_t)c * hist;
+            const float* wc = conv_w + (size_t)c * l_cache;
+            float acc = bx * wc[hist];
+            for (int k = 0; k < hist; ++k) acc += st[k] * wc[k];
+            for (int k = 0; k + 1 < hist; ++k) st[k] = st[k + 1];
+            if (hist > 0) st[hist - 1] = bx;
+            ot[c] = acc * C[c];
+        }
+    }
+    if (write_q8 && out_q8) rad_quantize_q8_1(s, out, out_q8, d_dim, b);
+    return 0;
+}
+
+RAD_API int rad_llm_q2u_subset_pack(void*, const uint8_t*, int, int, const int*, int, int) { return -1; }
+RAD_API int rad_llm_lm_head_screen_sample(void*, const uint8_t*, int, const void*, const float*, int, int, int, int, int, float, float, int, float, float, uint64_t, int*, float*) { return -1; }
+
+RAD_API int rad_rmsnorm(void*, const float* x, const float* w, float* y, int n, float eps) {
+    rad_cpu::rmsnorm_row(x, w, y, n, eps, 0.0f);
+    return 0;
+}
+
+RAD_API int rad_rmsnorm_batch(void*, const float* x, const float* w, float* y, int n, int b, float eps) {
+    for (int t = 0; t < b; ++t) rad_cpu::rmsnorm_row(x + (size_t)t * n, w, y + (size_t)t * n, n, eps, 0.0f);
+    return 0;
+}
+
+RAD_API int rad_vec_add(void*, const float* a, const float* b, float* y, int n) {
+    for (int i = 0; i < n; ++i) y[i] = a[i] + b[i];
+    return 0;
+}
+
+RAD_API int rad_copy_f32(void*, const float* src, float* dst, int n) {
+    std::memcpy(dst, src, (size_t)n * sizeof(float));
+    return 0;
+}
+
+RAD_API int rad_zero_f32(void*, float* ptr, int n) {
+    std::memset(ptr, 0, (size_t)n * sizeof(float));
+    return 0;
+}
+
+RAD_API int rad_layernorm_f32(void*, const float* x, const float* w, const float* bias, float* y, int n, int rows, float eps) {
+    for (int r = 0; r < rows; ++r) {
+        const float* xr = x + (size_t)r * n;
+        float* yr = y + (size_t)r * n;
+        float mu = 0.0f;
+        for (int i = 0; i < n; ++i) mu += xr[i];
+        mu /= (float)n;
+        float var = 0.0f;
+        for (int i = 0; i < n; ++i) { float d = xr[i] - mu; var += d * d; }
+        float inv = 1.0f / std::sqrt(var / (float)n + eps);
+        for (int i = 0; i < n; ++i) {
+            float v = (xr[i] - mu) * inv;
+            if (w) v *= w[i];
+            if (bias) v += bias[i];
+            yr[i] = v;
+        }
+    }
+    return 0;
+}
+
+RAD_API int rad_gelu_f32(void*, float* x, size_t n) {
+    const float k = 0.7978845608028654f;
+    for (size_t i = 0; i < n; ++i) {
+        float v = x[i];
+        x[i] = 0.5f * v * (1.0f + std::tanh(k * (v + 0.044715f * v * v * v)));
+    }
+    return 0;
+}
+
+RAD_API int rad_ls_res_add_f32(void*, float* x, const float* delta, const float* ls_w, int n, int rows) {
+    for (int r = 0; r < rows; ++r) {
+        float* xr = x + (size_t)r * n;
+        const float* dr = delta + (size_t)r * n;
+        for (int i = 0; i < n; ++i) xr[i] += dr[i] * ls_w[i];
+    }
+    return 0;
+}
+
+RAD_API int rad_llm_head_gate_mul(void* s, float* attn_out, const float* gate_logits, void* out_q8, int n_head, int dh, int b, int write_q8) {
+    for (int t = 0; t < b; ++t) {
+        for (int h = 0; h < n_head; ++h) {
+            float g = rad_cpu::sigmoid_f(gate_logits[(size_t)t * n_head + h]);
+            float* dst = attn_out + ((size_t)t * n_head + h) * dh;
+            for (int d = 0; d < dh; ++d) dst[d] *= g;
+        }
+    }
+    if (write_q8 && out_q8) rad_quantize_q8_1(s, attn_out, out_q8, n_head * dh, b);
+    return 0;
+}
+
+RAD_API int rad_llm_q_gate_split(void*, const float* q_full, float* q_out, float* gate_out, int n_head, int dh, int b) {
+    for (int t = 0; t < b; ++t) {
+        for (int h = 0; h < n_head; ++h) {
+            const float* src = q_full + ((size_t)t * n_head + h) * (size_t)(2 * dh);
+            std::memcpy(q_out + ((size_t)t * n_head + h) * dh, src, (size_t)dh * sizeof(float));
+            std::memcpy(gate_out + ((size_t)t * n_head + h) * dh, src + dh, (size_t)dh * sizeof(float));
+        }
+    }
+    return 0;
+}
+
+RAD_API int rad_llm_elem_gate_mul(void*, float* attn_out, const float* gate, int n, int b) {
+    size_t tot = (size_t)n * (size_t)b;
+    for (size_t i = 0; i < tot; ++i) attn_out[i] *= rad_cpu::sigmoid_f(gate[i]);
+    return 0;
+}
+
+RAD_API int rad_cache_clear() { return 0; }
+
+RAD_API int rad_llm_topk64_rows(void*, const float* logits, float* out_vals, int* out_ids, int vocab_size, int n_rows) {
+    int k = std::min(64, vocab_size);
+    for (int r = 0; r < n_rows; ++r) {
+        const float* row = logits + (size_t)r * vocab_size;
+        std::vector<std::pair<float, int>> items((size_t)vocab_size);
+        for (int i = 0; i < vocab_size; ++i) items[i] = {row[i], i};
+        std::partial_sort(items.begin(), items.begin() + k, items.end(), [](const auto& a, const auto& c) { return a.first > c.first; });
+        for (int i = 0; i < 64; ++i) {
+            out_vals[(size_t)r * 64 + i] = i < k ? items[i].first : -1e30f;
+            out_ids[(size_t)r * 64 + i] = i < k ? items[i].second : 0;
+        }
+    }
+    return 0;
+}
+
+RAD_API int rad_llm_silu(void*, float* x, int n) {
+    for (int i = 0; i < n; ++i) x[i] = rad_cpu::silu_f(x[i]);
+    return 0;
+}
+
+RAD_API int rad_llm_situ_mul(void*, const float* gate, const float* up, float* out, int n, float beta) {
+    for (int i = 0; i < n; ++i) {
+        float g = gate[i];
+        out[i] = (g * rad_cpu::sigmoid_f(beta * g)) * up[i];
+    }
+    return 0;
+}
+
+RAD_API int rad_llm_mtp_pre_fc(void*, const float* emb, const float* hid, const float* w_emb, const float* w_hid, float* out_concat, int n_embd, int b, float eps, float offset) {
+    for (int t = 0; t < b; ++t) {
+        float* dst = out_concat + (size_t)t * (size_t)(2 * n_embd);
+        rad_cpu::rmsnorm_row(emb + (size_t)t * n_embd, w_emb, dst, n_embd, eps, offset);
+        rad_cpu::rmsnorm_row(hid + (size_t)t * n_embd, w_hid, dst + n_embd, n_embd, eps, offset);
+    }
+    return 0;
+}
+
+RAD_API int rad_llm_ple_conv_commit(void*, const float* gv_normed, const int* d_path, float* conv_state, int hc_dim, int hist, int n_acc) {
+    for (int step = 0; step < n_acc; ++step) {
+        int idx = d_path[step];
+        const float* xt = gv_normed + (size_t)idx * hc_dim;
+        for (int c = 0; c < hc_dim; ++c) {
+            float* cs = conv_state + (size_t)c * hist;
+            for (int i = 0; i + 1 < hist; ++i) cs[i] = cs[i + 1];
+            if (hist > 0) cs[hist - 1] = xt[c];
+        }
+    }
+    return 0;
+}
+
+RAD_API int rad_llm_gdn_conv_silu_multi(void* s, const float* qkv, const float* conv_w, float* const* conv_ptrs, float* qkv_out, int conv_dim, int d_conv, int b) {
+    for (int t = 0; t < b; ++t) {
+        rad_llm_gdn_conv_silu(s, qkv + (size_t)t * conv_dim, conv_w, conv_ptrs[t], qkv_out + (size_t)t * conv_dim, conv_dim, d_conv, 1);
+    }
+    return 0;
+}
+
+RAD_API int rad_llm_gdn_recur_norm_gate_multi(void* s, const float* qkv_conv, const float* z, const float* alpha, const float* beta, const float* ssm_a, const float* ssm_dt, const float* ssm_norm, float* const* ssm_ptrs, float* out, int n_k_heads, int n_v_heads, int head_dim, int b, float eps) {
+    int qkv_dim = (2 * n_k_heads + n_v_heads) * head_dim;
+    int v_dim = n_v_heads * head_dim;
+    for (int t = 0; t < b; ++t) {
+        rad_llm_gdn_recur_norm_gate(s, qkv_conv + (size_t)t * qkv_dim, z + (size_t)t * v_dim, alpha + (size_t)t * n_v_heads, beta + (size_t)t * n_v_heads, ssm_a, ssm_dt, ssm_norm, ssm_ptrs[t], out + (size_t)t * v_dim, n_k_heads, n_v_heads, head_dim, 1, eps);
+    }
+    return 0;
+}
+
+RAD_API int rad_llm_kv_store_f16_multi(void*, const float* k_in, const float* v_in, uint16_t* const* k_ptrs, uint16_t* const* v_ptrs, const int* d_kv_pos, int b, int n_head_kv, int dh, int max_ctx) {
+    int kv_dim = n_head_kv * dh;
+    for (int t = 0; t < b; ++t) {
+        int pos = d_kv_pos[t];
+        if (pos < 0 || pos >= max_ctx) continue;
+        const float* kt = k_in + (size_t)t * kv_dim;
+        const float* vt = v_in + (size_t)t * kv_dim;
+        for (int h = 0; h < n_head_kv; ++h) {
+            uint16_t* kd = k_ptrs[t] + ((size_t)h * max_ctx + pos) * dh;
+            uint16_t* vd = v_ptrs[t] + ((size_t)h * max_ctx + pos) * dh;
+            for (int d = 0; d < dh; ++d) {
+                kd[d] = rad_cpu::f32_to_f16(kt[(size_t)h * dh + d]);
+                vd[d] = rad_cpu::f32_to_f16(vt[(size_t)h * dh + d]);
+            }
+        }
+    }
+    return 0;
+}
+
+RAD_API int rad_llm_gqa_decode_f16_multi(void* s, const float* q, const uint16_t* const* k_ptrs, const uint16_t* const* v_ptrs, float* out, const int* d_kv_pos, int b, int n_head, int n_head_kv, int dh, int max_ctx, int swa_window, float softcap) {
+    int q_dim = n_head * dh;
+    for (int t = 0; t < b; ++t) {
+        rad_llm_gqa_decode(s, q + (size_t)t * q_dim, k_ptrs[t], v_ptrs[t], out + (size_t)t * q_dim, d_kv_pos[t] + 1, n_head, n_head_kv, dh, max_ctx, swa_window, softcap);
+    }
+    return 0;
+}
+
+RAD_API int rad_llm_gu_act_q8_b1(void* s, const uint8_t* w_gate, const uint8_t* w_up, const void* xq, void* out_q8, int n_ff, int k_dim, int act_kind) {
+    std::vector<float> g((size_t)n_ff);
+    std::vector<float> u((size_t)n_ff);
+    rad_gemm_q4_0_sudot4(s, w_gate, xq, g.data(), n_ff, k_dim, 1);
+    rad_gemm_q4_0_sudot4(s, w_up, xq, u.data(), n_ff, k_dim, 1);
+    std::vector<float> act((size_t)n_ff);
+    for (int i = 0; i < n_ff; ++i) {
+        float a = (act_kind == 1) ? rad_cpu::gelu_f(g[i]) : rad_cpu::silu_f(g[i]);
+        act[i] = a * u[i];
+    }
+    rad_quantize_q8_1(s, act.data(), out_q8, n_ff, 1);
+    return 0;
+}
+
+RAD_API int rad_softcap_argmax(void*, float* logits, float cap, int n_unpadded, int* out_tok) {
+    int best = 0;
+    float bv = -1e30f;
+    for (int i = 0; i < n_unpadded; ++i) {
+        float v = logits[i];
+        if (cap > 0.0f) {
+            v = cap * std::tanh(v / cap);
+            logits[i] = v;
+        }
+        if (v > bv) {
+            bv = v;
+            best = i;
+        }
+    }
+    if (out_tok) *out_tok = best;
+    return 0;
+}
+
+RAD_API int rad_softcap_argmax_batch(void* s, float* logits, float cap, int vocab_padded, int n_unpadded, int* out_toks, int b) {
+    for (int t = 0; t < b; ++t) {
+        rad_softcap_argmax(s, logits + (size_t)t * (size_t)vocab_padded, cap, n_unpadded, out_toks ? (out_toks + t) : nullptr);
+    }
+    return 0;
+}
+
+RAD_API int rad_logits_topk64_batch(void*, const float* logits, int vocab_padded, int n_unpadded, float* out_vals, int* out_ids, int b) {
+    int k = std::min(64, n_unpadded);
+    for (int t = 0; t < b; ++t) {
+        const float* row = logits + (size_t)t * (size_t)vocab_padded;
+        std::vector<std::pair<float, int>> items((size_t)n_unpadded);
+        for (int i = 0; i < n_unpadded; ++i) items[i] = {row[i], i};
+        std::partial_sort(items.begin(), items.begin() + k, items.end(), [](const auto& a, const auto& c) { return a.first > c.first; });
+        for (int i = 0; i < 64; ++i) {
+            out_vals[(size_t)t * 64 + i] = i < k ? items[i].first : -1e30f;
+            out_ids[(size_t)t * 64 + i] = i < k ? items[i].second : 0;
+        }
+    }
+    return 0;
+}
+
+}

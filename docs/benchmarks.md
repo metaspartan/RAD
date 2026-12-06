@@ -27,29 +27,29 @@ Full zero-env-var 7-lane [SparkModelBench](https://enntity.github.io/sparkmodelb
 
 ---
 
-## Cross-Platform `1M`-Context & Long-Context Multi-User Scaling (`v0.62.0` - `v0.63.0`)
+## Cross-Platform `1M`-Context & Long-Context Multi-User Scaling (`v0.62.0` - `v0.64.0`)
 
 ### Qwen4-35B-A3B Across All 4 Hardware Platforms (`0.6K` to `1,030K` Tokens, Zero Prefix Cache)
 
 ![Qwen4-35B-A3B Fleet 1M-Context & Multi-User Scaling](../assets/rad_qwen4_1m_fleet.png)
 
-`RAD v0.62.0` brings **1M-context (`--ctx 1048576`)** and **long-context multi-user continuous batching** to Qwen4-35B-A3B across ROCm, CUDA, and Metal via five unified architectural upgrades:
-1. **Symmetric INT8 QSA Index (`k_pool` & `q_idx`)**: `1.94x` lower QSA memory & HBM bandwidth, accelerated with native hardware matrix cores on every backend (`rad_sudot4` / `rad_wmma_i32_16x16x16_iu8` on ROCm, `nvcuda::wmma` INT8 + FP16 sparse prefill on CUDA `sm_75+`, and `simdgroup_half8x8` MMA INT8 + FP16 sparse prefill on Metal 4 / 4.1).
-2. **`4096`-Token Ring-Buffer `k_raw`**: Replaces `O(max_ctx)` full-length unpooled indexer keys with a constant `4096`-token ring buffer, saving **`2.67 GB` VRAM** at `1M` context so a full **`1,048,576`-token** Qwen4 window fits comfortably on a single `32 GB` AMD R9700 (`TQ3 KV`)!
-3. **Per-Slot Multi-User QSA Isolation**: Per-sequence QSA KV buffers + `(seqs, use_qsa_sparse)` graph keying keep `B=4` and `B=8` simultaneous `32K/user` (`128K-256K` total active KV) decode throughput within `6%-19%` of short-context speed across all 4 GPUs.
-4. **32 GB W8A8 Prefill Headroom Tuning (ROCm)**: Lowered `<= 40 GB` LLM W8A8 reserve from `1024 MB -> 384 MB` and eliminated premature cache-full latching (`+16%` 124K TQ3 prefill under `--ctx 1048576`).
-5. **Metal 4.1 NAX `n >= 4096` Dispatch Fix**: Fixed non-2048-aligned NAX GEMM grid-axis transposition when `n < 4096` (`rad_mtl_q8_tp_i8_prefill`), restoring 100% verbatim Needle-in-a-Haystack retrieval up to `1,030,016` tokens on Apple M5 Max.
+`RAD v0.64.0` pushes **1M-context (`--ctx 1048576`)** prefill and decode speeds dramatically further across ROCm, CUDA, and Metal while adding **GSQ-RCO-GGUF (`IQ1_S`/`IQ1_M` + companion n-gram)**, **tiered NVMe SSD weight streaming (`--ssd-stream`)**, and a **portable SIMD CPU backend (`--device cpu`)**:
+1. **`Q64`/`Q32` Full-Occupancy INT8 QSA Scoring (`sb_lim=128`, `sp_n=64`)**: Cuts `k_pool_cache` HBM traffic by `4x` on ROCm/CUDA (`64` queries/block) and `2x` on Metal (`32` queries/threadgroup with simdgroup-local `sm_qt` casts and zero inner threadgroup barriers), while scaling 1M-context launch occupancy from `16` blocks -> `128+` concurrent blocks across all CUs/SMs/GPU cores.
+2. **2-Pass SRAM-Cached `radix_top` & Zero-Barrier Vectorized `filter_par`**: Eliminates Passes 3 & 4 of global score-buffer scans during prefill (`2x` lower `radix_top` memory bandwidth via an `8 KB` `sm_cand[2048]` SRAM cache) and removes `512` barriers/split from decode `filter_par` with coalesced `uint4`/`ushort4` loads.
+3. **Metal Threadgroup Histogram Fusion (`mtl_qsa_score_i8_mma_hist`)**: Replaces `41.9M` global L2 atomics/step on `b=2..16` (DFlash 2 / MTP / batch decode at `1M`) with a per-threadgroup `16 KB` `sm_h` histogram (`+12.9%` to `+46%` 1M decode on Apple M5 Max).
+4. **Cross-Platform `ISTA-DASLab/Qwen4-35B-A3B-GSQ-RCO-GGUF` & Tiered SSD Streaming**: Bit-exact `IQ1_S` / `IQ1_M` dequantization, automatic companion `ngram/*.gguf` discovery, and Strata-style `VRAM LRU -> RAM -> NVMe` direct `pread`/`seek_read` streaming (`--ssd-stream --ssd-cache-mb 2048`, `2.19s` cold start on M4 Pro, `9.89s` on DGX Spark).
+5. **Portable Multi-Threaded SIMD CPU Backend (`--device cpu`)**: Native AVX2 / ARMv8.2 NEON DotProd CPU engine bundled into universal Linux & Windows releases as an automatic GPU -> CPU fallback (`44.9` tok/s prefill / `10.6` tok/s decode on `LFM3-1.7B` ARM64).
 
-#### Fleet `0.6K -> 1M` Single-Stream Scaling (`UD-Q4_K_M`, Zero Prefix Cache, Verbatim NIAH Verified)
+#### Fleet `0.6K -> 1M` Single-Stream Scaling (`v0.64.0`, `UD-Q4_K_M`, Zero Prefix Cache, Verbatim NIAH Verified)
 
 | Platform (`Backend`, `KV Mode`) | `0.6K` Decode | `18K` (`PP / Dec`) | `124K` (`PP / Dec`) | `256K` (`PP / Dec`) | `512K` (`PP / Dec`) | **`1M` (`1,030K` `PP / Dec`)** | 1M / Max NIAH |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: | --- |
-| **AMD R9700 `32 GB`** (`ROCm`, `FP16 -> TQ3 1M`, `No-Spec`) | `150.7 tok/s` | `5,208` / `145.1` | **`4,589`** / **`142.0`** (`-5.8%`) | — | `2,962` / **`132.0`** | **`2,475 tok/s`** (`416s`) / **`122.1 tok/s`** (`-18.9%`) | **PASS** (`94.37 in`) |
-| **AMD R9700 `32 GB`** (`ROCm`, `TQ3 1M`, `DFlash 2`) | `177.8` (`211.6` @ `2.2K`) | `4,558` / `188.6` | `3,833` / `166.6` | `3,401` / **`164.4`** | `2,958` / `129.8` | **`2,474 tok/s`** (`416s`) / **`121.0 tok/s`** | **PASS** (`94.37 in`) |
-| **Apple M5 Max `128 GB`** (`Metal 4.1 NAX`, `FP16`, `No-Spec / DFlash 2`) | `119.3` (`163.9` DF2) | `2,787` / `116.0` (`131.1` DF2) | **`2,012`** / **`109.6`** (`-8.1%`, **`2.37x`** vs dense) | `1,704` / **`105.7`** | `1,342` / `99.6` (`101.6` DF2) | **`1,011 tok/s`** / **`90.8 tok/s`** | **PASS** (`94.37 in`) |
-| **NVIDIA DGX Spark `128 GB`** (`CUDA sm_121`, `FP16`, `No-Spec`) | `91.1 tok/s` | `1,148` / `87.2` | `1,032` / **`83.3`** (`-8.6%`) | `954` / **`80.6`** | `859` / `74.9` | — | **PASS** (`81.19 in` @ 512K) |
-| **NVIDIA DGX Spark `128 GB`** (`CUDA sm_121`, `FP16`, `DFlash 2`) | **`124.9 tok/s`** | `1,139` / **`109.1`** | `1,033` / **`92.8`** | `954` / **`93.6`** | `861` / `75.5` | **`763 tok/s`** / **`67.8 tok/s`** | **PASS** (`94.37 in`) |
-| **Apple M4 Pro `64 GB`** (`Metal 4.0 Apple9`, `TQ3`, `No-Spec`) | `58.2 tok/s` | `399` (`DF2`) | `317` / **`55.5`** (`-4.6%`) | **`295`** / **`52.4`** (`-10.0%`) | — | — | **PASS** (`63.45 in` @ 256K) |
+| **AMD R9700 `32 GB`** (`ROCm`, `FP16 -> TQ3 1M`, `No-Spec`) | `150.7 tok/s` | `5,208` / `145.1` | **`4,589`** (`3,894` TQ3) / **`142.0`** | — | **`3,308`** / **`137.1`** | **`2,985 tok/s`** (`345s`, **`+20.6%`**) / **`131.9 tok/s`** (`-12.5%`) | **PASS** (`94.37 in`) |
+| **AMD R9700 `32 GB`** (`ROCm`, `TQ3 1M`, `DFlash 2`) | `177.8` (`211.6` @ `2.2K`) | `4,558` / `188.6` | **`3,886`** / **`163.6`** (`175.0` r1) | **`3,607`** / **`171.6`** | **`3,312`** / **`137.3`** | **`2,980 tok/s`** (`346s`) / **`131.0 tok/s`** | **PASS** (`94.37 in`) |
+| **NVIDIA DGX Spark `128 GB`** (`CUDA sm_121`, `FP16`, `No-Spec`) | `91.1 tok/s` | `1,148` / `87.2` | **`3,673`** / **`81.6`** | — | **`3,026`** / **`73.7`** | **`2,502 tok/s`** (`412s`) / **`71.0 tok/s`** | **PASS** (`94.37 in`) |
+| **NVIDIA DGX Spark `128 GB`** (`CUDA sm_121`, `FP16`, `DFlash 2`) | **`124.9 tok/s`** | `1,139` / **`109.1`** | **`3,348`** / **`97.5`** | **`3,412`** / **`95.8`** (`106.7` r1) | **`3,014`** / **`74.2`** | **`2,503 tok/s`** (`412s`, **`3.28x`** vs `v0.62`!) / **`70.1-73.0 tok/s`** | **PASS** (`94.37 in`) |
+| **Apple M5 Max `128 GB`** (`Metal 4.1 NAX`, `FP16`, `DFlash 2`) | `119.3` (`163.9` DF2) | `2,787` / `116.0` (`131.1` DF2) | **`1,958`** / **`106.7`** | **`1,844`** / **`104.7`** | **`1,593`** / **`106.5`** | **`1,342 tok/s`** (`768s`, **`+32.7%`**) / **`99.2-102.5 tok/s`** | **PASS** (`94.37 in`) |
+| **Apple M4 Pro `64 GB`** (`Metal 4.0 Apple9`, `TQ3`, `DFlash 2`) | `58.2 tok/s` | `399` (`DF2`) | **`317`** / `55.5` (`30.1` DF2) | **`296`** / `52.4` (`35.2` DF2) | **`276`** / **`30.7`** (`480K`) | — | **PASS** (`81.19 in` @ 480K) |
 
 #### Fleet Simultaneous Multi-User Decode (`No-Spec`, Live SSE Overlap, Short `0.6K/u` vs Long `32K/u`)
 

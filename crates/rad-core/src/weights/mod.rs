@@ -2,9 +2,11 @@ pub mod dequant;
 pub mod dit_lora;
 pub mod gguf_lora;
 pub mod gpu_linear;
+pub mod iq1_grid;
 pub mod iq_grids;
 pub mod jang;
 pub mod mirai;
+pub mod ssd_stream;
 pub mod tfq;
 
 use anyhow::{anyhow, Result};

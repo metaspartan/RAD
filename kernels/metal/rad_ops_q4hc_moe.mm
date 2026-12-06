@@ -5,6 +5,7 @@ extern "C" int rad_mtl_is_tp_q4(const void* w);
 extern "C" void rad_mtl_set_xf16_from_f32(hipStream_t s, const float* x, const void* xq, int k, int b);
 extern "C" void* rad_mtl_alloc_xf16_for_f32(const void* xq, const float* x, int k, int b);
 extern "C" void* rad_mtl_ensure_xf16_for_xq(hipStream_t s, const void* xq, int k, int b);
+extern "C" void rad_mtl_ensure_q8_for_xq(hipStream_t s, const void* xq, int k, int b);
 extern "C" void* rad_mtl_cached_w_f16(const float* w, size_t n_elems);
 extern "C" int rad_zero_f32(hipStream_t s, float* y, int n);
 extern "C" int hipMalloc(void** ptr, size_t size);
@@ -305,6 +306,7 @@ int rad_llm_moe_gu_act_q4_0(hipStream_t s, const uint8_t* w_gate_exps, const uin
         rad_mtl_dispatch(s, "mtl_nax_llm_moe_gu_act_q4_tp", qm_cdiv(n_ff, 32), (uint32_t)(b * topk), 1, 128, 1, 1, bufs, 5, &np, sizeof(np));
         return 0;
     }
+    rad_mtl_ensure_q8_for_xq(s, xq, k_dim, b);
     const void* bufs[5] = {w_gate_exps, w_up_exps, xq, d_itop, act_q8};
     MoeGuParamsHost p{n_ff, k_dim, topk, b, act_kind};
     rad_mtl_dispatch(s, "mtl_llm_moe_gu_act_q4_0", qm_cdiv(n_ff, 32), (uint32_t)(b * topk), 1, 256, 1, 1, bufs, 5, &p, sizeof(p));
