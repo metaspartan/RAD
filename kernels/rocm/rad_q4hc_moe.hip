@@ -1971,4 +1971,10 @@ int rad_llm_shared_gate_res_hc_inject_group_rmsnorm_q8(hipStream_t s, const floa
     return 0;
 }
 
+int rad_llm_moe_nvfp4_supported() { return 0; }
+int rad_llm_moe_gu_act_nvfp4(hipStream_t, const uint8_t*, const uint8_t*, const float*, const float*, const float*, const int*, void*, int, int, int, int, int) { return 1; }
+int rad_llm_moe_dn_nvfp4(hipStream_t, const uint8_t*, const float*, const void*, const int*, const float*, float*, int, int, int, int) { return 1; }
+int rad_llm_moe_gu_act_grouped_nvfp4(hipStream_t, const uint8_t*, const uint8_t*, const float*, const float*, const float*, const int*, const int*, const int*, const int*, void*, int, int, int, int, int, int) { return 1; }
+int rad_llm_moe_dn_grouped_nvfp4(hipStream_t, const uint8_t*, const float*, const void*, const float*, const int*, const int*, const int*, const int*, float*, int, int, int, int, int) { return 1; }
+
 }

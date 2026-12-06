@@ -52,18 +52,50 @@ impl QsaLayerWeights {
     }
 
     pub fn try_load_hf(src: &WeightSource, prefix: &str, cfg: &LlmConfig) -> Result<Option<Self>> {
+        let qnw = if src.has_tensor(&format!("{prefix}.self_attn.indexer.q_norm.weight")) {
+            format!("{prefix}.self_attn.indexer.q_norm.weight")
+        } else if src.has_tensor(&format!("{prefix}.self_attn.indexer.q_layernorm.weight")) {
+            format!("{prefix}.self_attn.indexer.q_layernorm.weight")
+        } else {
+            return Ok(None);
+        };
+        let knw = if src.has_tensor(&format!("{prefix}.self_attn.indexer.k_norm.weight")) {
+            format!("{prefix}.self_attn.indexer.k_norm.weight")
+        } else if src.has_tensor(&format!("{prefix}.self_attn.indexer.k_layernorm.weight")) {
+            format!("{prefix}.self_attn.indexer.k_layernorm.weight")
+        } else {
+            return Ok(None);
+        };
         let qn = format!("{prefix}.self_attn.indexer.q_proj.weight");
         let kn = format!("{prefix}.self_attn.indexer.k_proj.weight");
-        let qnw = format!("{prefix}.self_attn.indexer.q_norm.weight");
-        let knw = format!("{prefix}.self_attn.indexer.k_norm.weight");
-        if !src.has_tensor(&qn) || !src.has_tensor(&kn) || !src.has_tensor(&qnw) || !src.has_tensor(&knw) {
+        let qkn = format!("{prefix}.self_attn.indexer.index_qk_proj.weight");
+        let (wq, wk) = if src.has_tensor(&qn) && src.has_tensor(&kn) {
+            (
+                src.load_linear_gpu(&qn, None, LinearFormat::Q8_0)?,
+                src.load_linear_gpu(&kn, None, LinearFormat::Q8_0)?,
+            )
+        } else if src.has_tensor(&qkn) {
+            let sh = src.tensor_shape(&qkn)?;
+            let n_in = sh[1];
+            let q_rows = cfg.indexer_n_head * cfg.indexer_head_size;
+            let k_rows = cfg.indexer_head_size;
+            if sh.len() != 2 || sh[0] < q_rows + k_rows || (n_in & 31) != 0 {
+                return Ok(None);
+            }
+            let vals = src.load_f32(&qkn)?;
+            let q_vals = &vals[..q_rows * n_in];
+            let k_vals = &vals[q_rows * n_in..(q_rows + k_rows) * n_in];
+            let q_q8 = crate::weights::dequant::quantize_f32_rows_to_q(q_vals, false);
+            let k_q8 = crate::weights::dequant::quantize_f32_rows_to_q(k_vals, false);
+            (
+                GpuLinear { w: crate::weights::upload_bytes(&q_q8)?, bias: None, fmt: LinearFormat::Q8_0, n_out: q_rows, n_in },
+                GpuLinear { w: crate::weights::upload_bytes(&k_q8)?, bias: None, fmt: LinearFormat::Q8_0, n_out: k_rows, n_in },
+            )
+        } else {
             return Ok(None);
-        }
-        let wq = src.load_linear_gpu(&qn, None, LinearFormat::Q8_0)?;
-        let wk = src.load_linear_gpu(&kn, None, LinearFormat::Q8_0)?;
+        };
         let q_norm = src.load_f32_dev(&qnw)?;
         let k_norm = src.load_f32_dev(&knw)?;
-        let _ = cfg;
         Ok(Some(Self { wq, wk, q_norm, k_norm }))
     }
 }
@@ -450,6 +482,79 @@ impl QsaState {
                 self.top_k_blocks as i32,
                 self.max_ctx as i32,
                 0,
+                self.top_blocks.ptr as *mut i32,
+                self.n_sel.ptr as *mut i32,
+            )
+        };
+        rc2 == 0
+    }
+
+    pub fn run_multi_slot_select_slice(
+        &self,
+        s: HipStream,
+        li: usize,
+        k_raw: *mut u16,
+        k_pool: *mut u16,
+        off: usize,
+        len: usize,
+        d_pos: *const i32,
+        d_kv_pos: *const i32,
+        d_pos0_opt: *const i32,
+        pos0_imm: i32,
+        rope_dim: i32,
+        rope_theta: f32,
+        eps: f32,
+        neox: i32,
+        norm_offset: f32,
+        need_select: bool,
+    ) -> bool {
+        let Some(lw) = self.layers.get(li).and_then(|o| o.as_ref()) else { return false };
+        let q_ptr = unsafe { (self.q_f32.ptr as *const f32).add(off * self.n_idx_h * self.idx_dim) };
+        let k_ptr = unsafe { (self.k_f32.ptr as *const f32).add(off * self.idx_dim) };
+        let rc1 = unsafe {
+            ops_ext::rad_llm_qsa_prep(
+                s,
+                q_ptr,
+                k_ptr,
+                lw.q_norm.ptr as *const f32,
+                lw.k_norm.ptr as *const f32,
+                k_raw,
+                k_pool,
+                self.q_f16.ptr as *mut u16,
+                d_pos.add(off),
+                d_kv_pos.add(off),
+                len as i32,
+                self.n_idx_h as i32,
+                self.idx_dim as i32,
+                self.kpool as i32,
+                rope_dim,
+                self.max_ctx as i32,
+                rope_theta,
+                eps,
+                neox,
+                norm_offset,
+            )
+        };
+        if rc1 != 0 {
+            return false;
+        }
+        if !need_select {
+            return true;
+        }
+        let rc2 = unsafe {
+            ops_ext::rad_llm_qsa_select_top(
+                s,
+                self.q_f16.ptr as *const u16,
+                k_pool as *const u16,
+                d_pos0_opt,
+                pos0_imm,
+                len as i32,
+                self.n_idx_h as i32,
+                self.idx_dim as i32,
+                self.kpool as i32,
+                self.top_k_blocks as i32,
+                self.max_ctx as i32,
+                1,
                 self.top_blocks.ptr as *mut i32,
                 self.n_sel.ptr as *mut i32,
             )

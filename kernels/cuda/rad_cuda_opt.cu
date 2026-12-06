@@ -706,7 +706,7 @@ __global__ void cu_gdn_chunk32_prep_wmma_k(
     }
 }
 
-__global__ void cu_gdn_chunk32_state_wmma_k(
+__global__ __launch_bounds__(256, 2) void cu_gdn_chunk32_state_wmma_k(
     const __half* __restrict__ W_buf,
     const __half* __restrict__ U_buf,
     const __half* __restrict__ Q_buf,
@@ -719,7 +719,7 @@ __global__ void cu_gdn_chunk32_state_wmma_k(
 {
     int r_blk = blockIdx.x;
     int hv = blockIdx.y;
-    int row0 = r_blk * 32;
+    int row0 = r_blk * 64;
     if (hv >= n_v_heads || row0 >= 128) return;
     int tid = threadIdx.x;
     int wid = tid >> 5;
@@ -727,35 +727,53 @@ __global__ void cu_gdn_chunk32_state_wmma_k(
     int wm = wid >> 1;
     int wn = wid & 1;
 
-    __shared__ float sm_S[32][128];
-    __shared__ __half sm_Sh[32][128];
-    __shared__ __align__(16) __half sm_X[32][128];
-    __shared__ __half sm_Ut[32][32];
-    __shared__ __align__(16) __half sm_M[32][32];
-    __shared__ float sm_tile[4][256];
+    extern __shared__ char dyn_sm[];
+    __half (*sm_Sh)[128] = reinterpret_cast<__half (*)[128]>(dyn_sm);
+    __half (*sm_X)[128] = reinterpret_cast<__half (*)[128]>(dyn_sm + 16384u);
+    __half (*sm_Ut)[32] = reinterpret_cast<__half (*)[32]>(dyn_sm + 24576u);
+    __half (*sm_M)[32] = reinterpret_cast<__half (*)[32]>(dyn_sm + 28672u);
+    float (*sm_tile)[256] = reinterpret_cast<float (*)[256]>(dyn_sm + 30720u);
 
     size_t h_off = (size_t)hv * 16384u;
+    int m0 = wm * 16;
+    int n0 = wn * 16;
+    int d_off = wn * 64;
+    float r_S[4][8];
     if (state_f16) {
         const __half* ssm_h = reinterpret_cast<const __half*>(ssm_state);
-        for (int r = 0; r < 32; ++r) {
-            __half sh = ssm_h[h_off + (size_t)(row0 + r) * 128u + tid];
-            sm_S[r][tid] = __half2float(sh);
-            sm_Sh[r][tid] = sh;
+#pragma unroll
+        for (int ds_i = 0; ds_i < 4; ++ds_i) {
+            int d0 = d_off + ds_i * 16;
+#pragma unroll
+            for (int ki = 0; ki < 8; ++ki) {
+                int idx = lane + ki * 32;
+                int r = m0 + (idx >> 4);
+                int dc = d0 + (idx & 15);
+                __half sh = ssm_h[h_off + (size_t)(row0 + r) * 128u + dc];
+                r_S[ds_i][ki] = __half2float(sh);
+                sm_Sh[r][dc] = sh;
+            }
         }
     } else {
-        for (int r = 0; r < 32; ++r) {
-            float sv = ssm_state[h_off + (size_t)(row0 + r) * 128u + tid];
-            sm_S[r][tid] = sv;
-            sm_Sh[r][tid] = __float2half(sv);
+#pragma unroll
+        for (int ds_i = 0; ds_i < 4; ++ds_i) {
+            int d0 = d_off + ds_i * 16;
+#pragma unroll
+            for (int ki = 0; ki < 8; ++ki) {
+                int idx = lane + ki * 32;
+                int r = m0 + (idx >> 4);
+                int dc = d0 + (idx & 15);
+                float sv = ssm_state[h_off + (size_t)(row0 + r) * 128u + dc];
+                r_S[ds_i][ki] = sv;
+                sm_Sh[r][dc] = __float2half(sv);
+            }
         }
     }
     __syncthreads();
 
-    int m0 = wm * 16;
-    int n0 = wn * 16;
-    int ut = tid >> 2;
-    int uc8 = (tid & 3) << 3;
-    float (*sm_O)[32] = reinterpret_cast<float (*)[32]>(sm_X);
+    int ut = tid >> 3;
+    int uc8 = (tid & 7) << 3;
+    float (*sm_O)[64] = reinterpret_cast<float (*)[64]>(sm_X);
 
     for (int c = 0; c < n_chunks; ++c) {
         size_t ch_idx = (size_t)hv * n_chunks + c;
@@ -769,8 +787,8 @@ __global__ void cu_gdn_chunk32_state_wmma_k(
         int ct = min(32, b_cnt - t0);
 
 #pragma unroll
-        for (int k = 0; k < 4; ++k) {
-            int idx = k * 128 + tid;
+        for (int k = 0; k < 2; ++k) {
+            int idx = k * 256 + tid;
             *reinterpret_cast<uint4*>(&sm_X[idx >> 4][(idx & 15) << 3]) = reinterpret_cast<const uint4*>(Wc)[idx];
         }
         __syncthreads();
@@ -797,11 +815,13 @@ __global__ void cu_gdn_chunk32_state_wmma_k(
         __syncthreads();
 
 #pragma unroll
-        for (int k = 0; k < 4; ++k) {
-            int idx = k * 128 + tid;
+        for (int k = 0; k < 2; ++k) {
+            int idx = k * 256 + tid;
             *reinterpret_cast<uint4*>(&sm_X[idx >> 4][(idx & 15) << 3]) = reinterpret_cast<const uint4*>(Qc)[idx];
         }
-        *reinterpret_cast<uint4*>(&sm_M[ut][uc8]) = reinterpret_cast<const uint4*>(Mc)[tid];
+        if (tid < 128) {
+            *reinterpret_cast<uint4*>(&sm_M[tid >> 2][(tid & 3) << 3]) = reinterpret_cast<const uint4*>(Mc)[tid];
+        }
         __syncthreads();
 
         wmma::fragment<wmma::accumulator, 16, 16, 16, float> o_acc;
@@ -834,15 +854,14 @@ __global__ void cu_gdn_chunk32_state_wmma_k(
         __syncthreads();
 
 #pragma unroll
-        for (int k = 0; k < 4; ++k) {
-            int idx = k * 128 + tid;
+        for (int k = 0; k < 2; ++k) {
+            int idx = k * 256 + tid;
             *reinterpret_cast<uint4*>(&sm_X[idx >> 4][(idx & 15) << 3]) = reinterpret_cast<const uint4*>(Kc)[idx];
         }
         __syncthreads();
 
-        int d_off = wn * 64;
-        for (int ds = 0; ds < 64; ds += 16) {
-            int d0 = d_off + ds;
+        for (int ds_i = 0; ds_i < 4; ++ds_i) {
+            int d0 = d_off + ds_i * 16;
             wmma::fragment<wmma::accumulator, 16, 16, 16, float> su;
             wmma::fill_fragment(su, 0.0f);
             for (int kk = 0; kk < 32; kk += 16) {
@@ -853,11 +872,13 @@ __global__ void cu_gdn_chunk32_state_wmma_k(
                 wmma::mma_sync(su, a, b, su);
             }
             wmma::store_matrix_sync(sm_tile[wid], su, 16, wmma::mem_row_major);
-            for (int idx = lane; idx < 256; idx += 32) {
+#pragma unroll
+            for (int ki = 0; ki < 8; ++ki) {
+                int idx = lane + ki * 32;
                 int r = m0 + (idx >> 4);
                 int dc = d0 + (idx & 15);
-                float nv = fmaf(sm_S[r][dc], dec, sm_tile[wid][idx]);
-                sm_S[r][dc] = nv;
+                float nv = fmaf(r_S[ds_i][ki], dec, sm_tile[wid][idx]);
+                r_S[ds_i][ki] = nv;
                 sm_Sh[r][dc] = __float2half(nv);
             }
         }
@@ -866,12 +887,28 @@ __global__ void cu_gdn_chunk32_state_wmma_k(
 
     if (state_f16) {
         __half* ssm_h = reinterpret_cast<__half*>(ssm_state);
-        for (int r = 0; r < 32; ++r) {
-            ssm_h[h_off + (size_t)(row0 + r) * 128u + tid] = __float2half(sm_S[r][tid]);
+#pragma unroll
+        for (int ds_i = 0; ds_i < 4; ++ds_i) {
+            int d0 = d_off + ds_i * 16;
+#pragma unroll
+            for (int ki = 0; ki < 8; ++ki) {
+                int idx = lane + ki * 32;
+                int r = m0 + (idx >> 4);
+                int dc = d0 + (idx & 15);
+                ssm_h[h_off + (size_t)(row0 + r) * 128u + dc] = __float2half(r_S[ds_i][ki]);
+            }
         }
     } else {
-        for (int r = 0; r < 32; ++r) {
-            ssm_state[h_off + (size_t)(row0 + r) * 128u + tid] = sm_S[r][tid];
+#pragma unroll
+        for (int ds_i = 0; ds_i < 4; ++ds_i) {
+            int d0 = d_off + ds_i * 16;
+#pragma unroll
+            for (int ki = 0; ki < 8; ++ki) {
+                int idx = lane + ki * 32;
+                int r = m0 + (idx >> 4);
+                int dc = d0 + (idx & 15);
+                ssm_state[h_off + (size_t)(row0 + r) * 128u + dc] = r_S[ds_i][ki];
+            }
         }
     }
 }
@@ -1000,7 +1037,7 @@ extern "C" int rad_cuda_gdn_recur_chunk32(
         qkv_conv, alpha, beta, ssm_a, ssm_dt,
         g_cu_gdn_w, g_cu_gdn_u, g_cu_gdn_q, g_cu_gdn_k, g_cu_gdn_m, g_cu_gdn_dec,
         n_k_heads, n_v_heads, b, n_chunks, fabsf(eps));
-    cu_gdn_chunk32_state_wmma_k<<<dim3(4, n_v_heads), dim3(128), 0, s>>>(
+    cu_gdn_chunk32_state_wmma_k<<<dim3(2, n_v_heads), dim3(256), 38912, s>>>(
         g_cu_gdn_w, g_cu_gdn_u, g_cu_gdn_q, g_cu_gdn_k, g_cu_gdn_m, g_cu_gdn_dec,
         ssm_state, out, n_v_heads, b, n_chunks, sf16);
     return 0;
@@ -1156,8 +1193,9 @@ __global__ void cu_dflash2_select_path_k(
                 int chosen = cids[(slot - 1) * 16 + bi];
                 out_toks[slot] = chosen;
                 prev_tok = chosen;
-                if (d_best_b && u == 0 && evict_alpha > 0.0f) {
-                    float p_slot = fminf(1.0f, (1.0f / fmaxf(se, 1.0f)) * evict_alpha);
+                if (d_best_b && evict_alpha > 0.0f) {
+                    float eff_a = (evict_alpha > 1.0f) ? (evict_alpha - 1.0f) : evict_alpha;
+                    float p_slot = fminf(1.0f, (1.0f / fmaxf(se, 1.0f)) * eff_a);
                     p_cum *= p_slot;
                     e_emit += p_cum;
                     if (slot == 1) e2 = e_emit;
@@ -1170,14 +1208,20 @@ __global__ void cu_dflash2_select_path_k(
         __syncthreads();
     }
 
-    if (tid == 0 && d_best_b && u == 0) {
+    if (tid == 0 && d_best_b) {
         int best_b = K_len;
         if (evict_alpha > 0.0f && K_len == 8) {
-            float r2 = e2 / 12.6f;
-            float r3 = e3 / 14.0f;
-            float r4 = e4 / 15.2f;
-            float r6 = e6 / 18.0f;
-            float r8 = e_emit / 20.4f;
+            bool moe_c = (evict_alpha > 1.0f);
+            float c2 = moe_c ? 14.5f : 12.6f;
+            float c3 = moe_c ? 18.8f : 14.0f;
+            float c4 = moe_c ? 23.0f : 15.2f;
+            float c6 = moe_c ? 31.0f : 18.0f;
+            float c8 = moe_c ? 38.5f : 20.4f;
+            float r2 = e2 / c2;
+            float r3 = e3 / c3;
+            float r4 = e4 / c4;
+            float r6 = e6 / c6;
+            float r8 = e_emit / c8;
             float br = r2;
             best_b = 2;
             if (r3 > br) { br = r3; best_b = 3; }
@@ -1185,7 +1229,7 @@ __global__ void cu_dflash2_select_path_k(
             if (r6 > br) { br = r6; best_b = 6; }
             if (r8 > br) { best_b = 8; }
         }
-        d_best_b[0] = best_b;
+        d_best_b[u] = best_b;
     }
 }
 
@@ -1365,307 +1409,11 @@ __global__ void cu_dflash2_select_tree_k(
     }
 }
 
-struct q8_1_blk_opt {
-    float d;
-    int s;
-    int32_t q[8];
-};
-
-static __device__ __forceinline__ size_t opt_q4_soa_row_bytes(int nblk) {
-    return (size_t)nblk * 16u + (((size_t)nblk * 2u + 15u) & ~15u);
-}
-
 static __device__ __forceinline__ float opt_warp_max(float v) {
 #pragma unroll
     for (int off = 16; off > 0; off >>= 1) v = fmaxf(v, __shfl_xor_sync(0xffffffffu, v, off));
     return v;
 }
-
-static __device__ __forceinline__ int opt_warp_isum(int v) {
-#pragma unroll
-    for (int off = 16; off > 0; off >>= 1) v += __shfl_xor_sync(0xffffffffu, v, off);
-    return v;
-}
-
-static __device__ __forceinline__ void opt_store_q8_1_warp(q8_1_blk_opt* dst, float v, int lane) {
-    float amax = opt_warp_max(fabsf(v));
-    float d = amax / 127.0f;
-    float inv_q = (amax > 0.0f) ? (127.0f / amax) : 0.0f;
-    int qi = __float2int_rn(v * inv_q);
-    if (qi > 127) qi = 127;
-    if (qi < -127) qi = -127;
-    int qsum = opt_warp_isum(qi);
-    reinterpret_cast<int8_t*>(dst->q)[lane] = (int8_t)qi;
-    if (lane == 0) {
-        dst->d = d;
-        dst->s = qsum;
-    }
-}
-
-__global__ void cu_moe_gu_act_wmma_q4_0_k(
-    const uint8_t* __restrict__ w_gate_exps,
-    const uint8_t* __restrict__ w_up_exps,
-    const q8_1_blk_opt* __restrict__ xq,
-    const int* __restrict__ d_act_exps,
-    const int* __restrict__ d_exp_offsets,
-    const int* __restrict__ d_exp_pairs,
-    const int* __restrict__ d_n_act,
-    q8_1_blk_opt* __restrict__ act_q8,
-    int n_ff, int k_dim, int topk, int act_kind)
-{
-    int n_tile = blockIdx.x;
-    int ai = blockIdx.y;
-    int row_base = n_tile * 64;
-    if (row_base >= n_ff || ai >= d_n_act[0]) return;
-    int eid = d_act_exps[ai];
-    int p0 = d_exp_offsets[ai];
-    int p1 = d_exp_offsets[ai + 1];
-    if (p0 >= p1) return;
-    int tid = threadIdx.x;
-    int wid = tid >> 5;
-    int lane = tid & 31;
-    int r_ld = tid >> 2;
-    int c_ld = tid & 3;
-    int nblk = k_dim >> 5;
-    int ff_nblk = n_ff >> 5;
-    size_t rbytes = opt_q4_soa_row_bytes(nblk);
-    size_t ebytes = (size_t)n_ff * rbytes;
-    const uint8_t* wg_e = w_gate_exps + (size_t)eid * ebytes;
-    const uint8_t* wu_e = w_up_exps + (size_t)eid * ebytes;
-    const uint8_t* wg_r0 = wg_e + (size_t)(row_base + r_ld) * rbytes;
-    const uint8_t* wu_r0 = wu_e + (size_t)(row_base + r_ld) * rbytes;
-    const uint8_t* wg_r1 = wg_e + (size_t)(row_base + r_ld + 32) * rbytes;
-    const uint8_t* wu_r1 = wu_e + (size_t)(row_base + r_ld + 32) * rbytes;
-    const __half* gd_r0 = reinterpret_cast<const __half*>(wg_r0 + (size_t)nblk * 16u);
-    const __half* ud_r0 = reinterpret_cast<const __half*>(wu_r0 + (size_t)nblk * 16u);
-    const __half* gd_r1 = reinterpret_cast<const __half*>(wg_r1 + (size_t)nblk * 16u);
-    const __half* ud_r1 = reinterpret_cast<const __half*>(wu_r1 + (size_t)nblk * 16u);
-
-    __shared__ __half sm_x[16][40];
-    __shared__ __half sm_wg[64][40];
-    __shared__ __half sm_wu[64][40];
-    __shared__ float sm_g[16][64];
-    __shared__ float sm_u[16][64];
-    __shared__ int sm_pairs[16];
-
-    for (int cur = p0; cur < p1; cur += 16) {
-        int cnt = min(16, p1 - cur);
-        if (tid < 16) sm_pairs[tid] = (tid < cnt) ? d_exp_pairs[cur + tid] : 0;
-        __syncthreads();
-        wmma::fragment<wmma::accumulator, 16, 16, 16, float> acc_g;
-        wmma::fragment<wmma::accumulator, 16, 16, 16, float> acc_u;
-        wmma::fill_fragment(acc_g, 0.0f);
-        wmma::fill_fragment(acc_u, 0.0f);
-        int tok_ld = (r_ld < cnt) ? (sm_pairs[r_ld] / topk) : 0;
-
-        for (int bi = 0; bi < nblk; ++bi) {
-            uint32_t pg0 = reinterpret_cast<const uint32_t*>(wg_r0 + (size_t)bi * 16u)[c_ld];
-            uint32_t pu0 = reinterpret_cast<const uint32_t*>(wu_r0 + (size_t)bi * 16u)[c_ld];
-            float dg0 = __half2float(gd_r0[bi]), du0 = __half2float(ud_r0[bi]);
-            uint32_t pg1 = reinterpret_cast<const uint32_t*>(wg_r1 + (size_t)bi * 16u)[c_ld];
-            uint32_t pu1 = reinterpret_cast<const uint32_t*>(wu_r1 + (size_t)bi * 16u)[c_ld];
-            float dg1 = __half2float(gd_r1[bi]), du1 = __half2float(ud_r1[bi]);
-#pragma unroll
-            for (int j = 0; j < 4; ++j) {
-                uint8_t bg0 = (uint8_t)((pg0 >> (j * 8)) & 0xFFu);
-                uint8_t bu0 = (uint8_t)((pu0 >> (j * 8)) & 0xFFu);
-                sm_wg[r_ld][c_ld * 4 + j] = __float2half((float)((int)(bg0 & 0xFu) - 8) * dg0);
-                sm_wg[r_ld][16 + c_ld * 4 + j] = __float2half((float)((int)(bg0 >> 4) - 8) * dg0);
-                sm_wu[r_ld][c_ld * 4 + j] = __float2half((float)((int)(bu0 & 0xFu) - 8) * du0);
-                sm_wu[r_ld][16 + c_ld * 4 + j] = __float2half((float)((int)(bu0 >> 4) - 8) * du0);
-                uint8_t bg1 = (uint8_t)((pg1 >> (j * 8)) & 0xFFu);
-                uint8_t bu1 = (uint8_t)((pu1 >> (j * 8)) & 0xFFu);
-                sm_wg[r_ld + 32][c_ld * 4 + j] = __float2half((float)((int)(bg1 & 0xFu) - 8) * dg1);
-                sm_wg[r_ld + 32][16 + c_ld * 4 + j] = __float2half((float)((int)(bg1 >> 4) - 8) * dg1);
-                sm_wu[r_ld + 32][c_ld * 4 + j] = __float2half((float)((int)(bu1 & 0xFu) - 8) * du1);
-                sm_wu[r_ld + 32][16 + c_ld * 4 + j] = __float2half((float)((int)(bu1 >> 4) - 8) * du1);
-            }
-            if (r_ld < 16) {
-                if (r_ld < cnt) {
-                    const q8_1_blk_opt& xb = xq[(size_t)tok_ld * nblk + bi];
-                    float xd = xb.d;
-                    int32_t qlo = xb.q[c_ld];
-                    int32_t qhi = xb.q[4 + c_ld];
-#pragma unroll
-                    for (int j = 0; j < 4; ++j) {
-                        sm_x[r_ld][c_ld * 4 + j] = __float2half(xd * (float)(int8_t)((qlo >> (j * 8)) & 0xFF));
-                        sm_x[r_ld][16 + c_ld * 4 + j] = __float2half(xd * (float)(int8_t)((qhi >> (j * 8)) & 0xFF));
-                    }
-                } else {
-#pragma unroll
-                    for (int j = 0; j < 4; ++j) {
-                        sm_x[r_ld][c_ld * 4 + j] = __float2half(0.0f);
-                        sm_x[r_ld][16 + c_ld * 4 + j] = __float2half(0.0f);
-                    }
-                }
-            }
-            __syncthreads();
-            wmma::fragment<wmma::matrix_a, 16, 16, 16, __half, wmma::row_major> fa;
-            wmma::fragment<wmma::matrix_b, 16, 16, 16, __half, wmma::col_major> fbg;
-            wmma::fragment<wmma::matrix_b, 16, 16, 16, __half, wmma::col_major> fbu;
-#pragma unroll
-            for (int kk = 0; kk < 32; kk += 16) {
-                wmma::load_matrix_sync(fa, &sm_x[0][kk], 40);
-                wmma::load_matrix_sync(fbg, &sm_wg[wid * 16][kk], 40);
-                wmma::load_matrix_sync(fbu, &sm_wu[wid * 16][kk], 40);
-                wmma::mma_sync(acc_g, fa, fbg, acc_g);
-                wmma::mma_sync(acc_u, fa, fbu, acc_u);
-            }
-            __syncthreads();
-        }
-        wmma::store_matrix_sync(&sm_g[0][wid * 16], acc_g, 64, wmma::mem_row_major);
-        wmma::store_matrix_sync(&sm_u[0][wid * 16], acc_u, 64, wmma::mem_row_major);
-        __syncthreads();
-        for (int m = wid; m < cnt; m += 4) {
-            int pr = sm_pairs[m];
-#pragma unroll
-            for (int h = 0; h < 2; ++h) {
-                int col = h * 32 + lane;
-                float g = sm_g[m][col];
-                float u = sm_u[m][col];
-                float act = (act_kind == 1)
-                    ? (0.5f * g * (1.0f + tanhf(0.7978845608f * (g + 0.044715f * g * g * g))))
-                    : (g / (1.0f + expf(-g)));
-                opt_store_q8_1_warp(act_q8 + (size_t)pr * ff_nblk + (size_t)n_tile * 2u + h, act * u, lane);
-            }
-        }
-        __syncthreads();
-    }
-}
-
-__global__ void cu_moe_dn_wmma_q4_0_k(
-    const uint8_t* __restrict__ w_down_exps,
-    const q8_1_blk_opt* __restrict__ act_q8,
-    const float* __restrict__ d_wtop,
-    const int* __restrict__ d_act_exps,
-    const int* __restrict__ d_exp_offsets,
-    const int* __restrict__ d_exp_pairs,
-    const int* __restrict__ d_n_act,
-    __half* __restrict__ slots_f16,
-    float* __restrict__ out_f32,
-    int n_embd, int n_ff, int topk)
-{
-    int n_tile = blockIdx.x;
-    int ai = blockIdx.y;
-    int row_base = n_tile * 64;
-    if (row_base >= n_embd || ai >= d_n_act[0]) return;
-    int eid = d_act_exps[ai];
-    int p0 = d_exp_offsets[ai];
-    int p1 = d_exp_offsets[ai + 1];
-    if (p0 >= p1) return;
-    int tid = threadIdx.x;
-    int wid = tid >> 5;
-    int lane = tid & 31;
-    int r_ld = tid >> 2;
-    int c_ld = tid & 3;
-    int nblk = n_ff >> 5;
-    size_t rbytes = opt_q4_soa_row_bytes(nblk);
-    size_t ebytes = (size_t)n_embd * rbytes;
-    const uint8_t* wd_e = w_down_exps + (size_t)eid * ebytes;
-    const uint8_t* wd_r0 = wd_e + (size_t)(row_base + r_ld) * rbytes;
-    const uint8_t* wd_r1 = wd_e + (size_t)(row_base + r_ld + 32) * rbytes;
-    const __half* dd_r0 = reinterpret_cast<const __half*>(wd_r0 + (size_t)nblk * 16u);
-    const __half* dd_r1 = reinterpret_cast<const __half*>(wd_r1 + (size_t)nblk * 16u);
-
-    __shared__ __half sm_x[16][40];
-    __shared__ __half sm_w[64][40];
-    __shared__ float sm_out[16][64];
-    __shared__ int sm_pairs[16];
-
-    for (int cur = p0; cur < p1; cur += 16) {
-        int cnt = min(16, p1 - cur);
-        if (tid < 16) sm_pairs[tid] = (tid < cnt) ? d_exp_pairs[cur + tid] : 0;
-        __syncthreads();
-        wmma::fragment<wmma::accumulator, 16, 16, 16, float> acc;
-        wmma::fill_fragment(acc, 0.0f);
-        int pr_ld = (r_ld < cnt) ? sm_pairs[r_ld] : 0;
-
-        for (int bi = 0; bi < nblk; ++bi) {
-            uint32_t pw0 = reinterpret_cast<const uint32_t*>(wd_r0 + (size_t)bi * 16u)[c_ld];
-            float dw0 = __half2float(dd_r0[bi]);
-            uint32_t pw1 = reinterpret_cast<const uint32_t*>(wd_r1 + (size_t)bi * 16u)[c_ld];
-            float dw1 = __half2float(dd_r1[bi]);
-#pragma unroll
-            for (int j = 0; j < 4; ++j) {
-                uint8_t bw0 = (uint8_t)((pw0 >> (j * 8)) & 0xFFu);
-                sm_w[r_ld][c_ld * 4 + j] = __float2half((float)((int)(bw0 & 0xFu) - 8) * dw0);
-                sm_w[r_ld][16 + c_ld * 4 + j] = __float2half((float)((int)(bw0 >> 4) - 8) * dw0);
-                uint8_t bw1 = (uint8_t)((pw1 >> (j * 8)) & 0xFFu);
-                sm_w[r_ld + 32][c_ld * 4 + j] = __float2half((float)((int)(bw1 & 0xFu) - 8) * dw1);
-                sm_w[r_ld + 32][16 + c_ld * 4 + j] = __float2half((float)((int)(bw1 >> 4) - 8) * dw1);
-            }
-            if (r_ld < 16) {
-                if (r_ld < cnt) {
-                    const q8_1_blk_opt& xb = act_q8[(size_t)pr_ld * nblk + bi];
-                    float xd = xb.d;
-                    int32_t qlo = xb.q[c_ld];
-                    int32_t qhi = xb.q[4 + c_ld];
-#pragma unroll
-                    for (int j = 0; j < 4; ++j) {
-                        sm_x[r_ld][c_ld * 4 + j] = __float2half(xd * (float)(int8_t)((qlo >> (j * 8)) & 0xFF));
-                        sm_x[r_ld][16 + c_ld * 4 + j] = __float2half(xd * (float)(int8_t)((qhi >> (j * 8)) & 0xFF));
-                    }
-                } else {
-#pragma unroll
-                    for (int j = 0; j < 4; ++j) {
-                        sm_x[r_ld][c_ld * 4 + j] = __float2half(0.0f);
-                        sm_x[r_ld][16 + c_ld * 4 + j] = __float2half(0.0f);
-                    }
-                }
-            }
-            __syncthreads();
-            wmma::fragment<wmma::matrix_a, 16, 16, 16, __half, wmma::row_major> fa;
-            wmma::fragment<wmma::matrix_b, 16, 16, 16, __half, wmma::col_major> fb;
-#pragma unroll
-            for (int kk = 0; kk < 32; kk += 16) {
-                wmma::load_matrix_sync(fa, &sm_x[0][kk], 40);
-                wmma::load_matrix_sync(fb, &sm_w[wid * 16][kk], 40);
-                wmma::mma_sync(acc, fa, fb, acc);
-            }
-            __syncthreads();
-        }
-        wmma::store_matrix_sync(&sm_out[0][wid * 16], acc, 64, wmma::mem_row_major);
-        __syncthreads();
-        for (int m = wid; m < cnt; m += 4) {
-            int pr = sm_pairs[m];
-            float wt = d_wtop[pr];
-            if (slots_f16 != nullptr) {
-                __half* dst = slots_f16 + (size_t)pr * n_embd + row_base;
-                dst[lane] = __float2half(wt * sm_out[m][lane]);
-                dst[lane + 32] = __float2half(wt * sm_out[m][lane + 32]);
-            } else {
-                float* dst = out_f32 + (size_t)(pr / topk) * n_embd + row_base;
-                atomicAdd(&dst[lane], wt * sm_out[m][lane]);
-                atomicAdd(&dst[lane + 32], wt * sm_out[m][lane + 32]);
-            }
-        }
-        __syncthreads();
-    }
-}
-
-__global__ void cu_moe_slot_reduce_f16_k(
-    const __half* __restrict__ slots_f16,
-    float* __restrict__ out_f32,
-    int n_embd, int topk, int b_cnt)
-{
-    int idx4 = blockIdx.x * 256 + threadIdx.x;
-    int tok = blockIdx.y;
-    int n4 = n_embd >> 2;
-    if (idx4 >= n4 || tok >= b_cnt) return;
-    float s0 = 0.0f, s1 = 0.0f, s2 = 0.0f, s3 = 0.0f;
-    size_t base_p = (size_t)tok * (size_t)topk;
-    for (int k = 0; k < topk; ++k) {
-        uint2 v = reinterpret_cast<const uint2*>(slots_f16 + (base_p + (size_t)k) * (size_t)n_embd)[idx4];
-        const __half2* h = reinterpret_cast<const __half2*>(&v);
-        float2 f0 = __half22float2(h[0]);
-        float2 f1 = __half22float2(h[1]);
-        s0 += f0.x; s1 += f0.y; s2 += f1.x; s3 += f1.y;
-    }
-    reinterpret_cast<float4*>(out_f32 + (size_t)tok * (size_t)n_embd)[idx4] = make_float4(s0, s1, s2, s3);
-}
-
-static __half* g_cu_moe_slots_f16 = nullptr;
-static size_t g_cu_moe_slots_cap = 0;
 
 static __device__ __forceinline__ float opt_warp_sum_fa(float v) {
 #pragma unroll
@@ -1866,46 +1614,6 @@ extern "C" int rad_cuda_gqa_prefill_tc_dh256(
     return 0;
 }
 
-extern "C" int rad_cuda_moe_gu_act_wmma_q4_0(
-    void* s_v, const uint8_t* w_gate_exps, const uint8_t* w_up_exps, const void* xq,
-    const int* d_act_exps, const int* d_exp_offsets, const int* d_exp_pairs, const int* d_n_act,
-    void* act_q8, int n_ff, int k_dim, int topk, int gy, int act_kind)
-{
-    cu_moe_gu_act_wmma_q4_0_k<<<dim3((n_ff + 63) / 64, gy), dim3(128), 0, (cudaStream_t)s_v>>>(
-        w_gate_exps, w_up_exps, reinterpret_cast<const q8_1_blk_opt*>(xq),
-        d_act_exps, d_exp_offsets, d_exp_pairs, d_n_act,
-        reinterpret_cast<q8_1_blk_opt*>(act_q8), n_ff, k_dim, topk, act_kind);
-    return 0;
-}
-
-extern "C" int rad_cuda_moe_dn_wmma_q4_0(
-    void* s_v, const uint8_t* w_down_exps, const void* act_q8, const float* d_wtop,
-    const int* d_act_exps, const int* d_exp_offsets, const int* d_exp_pairs, const int* d_n_act,
-    float* out_f32, int n_embd, int n_ff, int topk, int gy, int total_pairs)
-{
-    cudaStream_t s = (cudaStream_t)s_v;
-    size_t need = (size_t)total_pairs * (size_t)n_embd;
-    cudaStreamCaptureStatus cap_st = cudaStreamCaptureStatusNone;
-    bool capturing = (cudaStreamIsCapturing(s, &cap_st) == cudaSuccess && cap_st != cudaStreamCaptureStatusNone);
-    if (!capturing && need > g_cu_moe_slots_cap) {
-        if (g_cu_moe_slots_f16) (void)cudaFree(g_cu_moe_slots_f16);
-        size_t alloc_n = need < (4096ULL * 2048ULL) ? (4096ULL * 2048ULL) : need;
-        (void)cudaMalloc(&g_cu_moe_slots_f16, alloc_n * sizeof(__half));
-        g_cu_moe_slots_cap = alloc_n;
-    }
-    __half* slots_ptr = ((n_embd & 3) == 0 && topk > 0 && (total_pairs % topk) == 0 && g_cu_moe_slots_cap >= need) ? g_cu_moe_slots_f16 : nullptr;
-    cu_moe_dn_wmma_q4_0_k<<<dim3((n_embd + 63) / 64, gy), dim3(128), 0, s>>>(
-        w_down_exps, reinterpret_cast<const q8_1_blk_opt*>(act_q8), d_wtop,
-        d_act_exps, d_exp_offsets, d_exp_pairs, d_n_act, slots_ptr, out_f32, n_embd, n_ff, topk);
-    if (slots_ptr != nullptr) {
-        int b_cnt = total_pairs / topk;
-        int n4 = n_embd >> 2;
-        cu_moe_slot_reduce_f16_k<<<dim3((n4 + 255) / 256, b_cnt), dim3(256), 0, s>>>(
-            slots_ptr, out_f32, n_embd, topk, b_cnt);
-    }
-    return 0;
-}
-
 extern "C" int rad_dflash2_conv(void* s_v, const float* hidden, const float* dynamic, const float* base_kernel, float* out, int n_embd, int block_size, int group_size, int side, int b_total) {
     cu_dflash2_conv_k<<<dim3((n_embd + 255) / 256, b_total), dim3(256), 0, (cudaStream_t)s_v>>>(
         hidden, dynamic, base_kernel, out, n_embd, block_size, group_size, side);
@@ -1959,4 +1667,319 @@ extern "C" int rad_cuda_gdn_conv_silu_d4_tile16(void* s_v, const float* qkv, con
 
 extern "C" int rad_cuda_gdn_state_f16_flag() {
     return cu_gdn_state_f16_enabled();
+}
+
+namespace {
+
+struct CuGdnChainArgs16 {
+    float* conv[16];
+    float* ssm[16];
+    int off[16];
+    int len[16];
+};
+
+__global__ void cu_gdn_conv_silu_chain_multi_k(
+    const float* __restrict__ qkv_raw,
+    const float* __restrict__ conv_w,
+    CuGdnChainArgs16 args,
+    float* __restrict__ qkv_out,
+    int conv_dim, int d_conv, int n_users)
+{
+    int c = blockIdx.x * blockDim.x + threadIdx.x;
+    int u = blockIdx.y;
+    if (c >= conv_dim || u >= n_users) return;
+    int ku = args.len[u];
+    if (ku <= 0) return;
+    int off = args.off[u];
+    const float* cs = args.conv[u];
+    const float* qr = qkv_raw + (size_t)off * (size_t)conv_dim;
+    float* qo = qkv_out + (size_t)off * (size_t)conv_dim;
+    int hist = d_conv - 1;
+    const float* wc = conv_w + (size_t)c * (size_t)d_conv;
+    float h0 = (hist >= 1) ? cs[(size_t)0 * conv_dim + c] : 0.0f;
+    float h1 = (hist >= 2) ? cs[(size_t)1 * conv_dim + c] : 0.0f;
+    float h2 = (hist >= 3) ? cs[(size_t)2 * conv_dim + c] : 0.0f;
+    float w0 = wc[0], w1 = (d_conv > 1) ? wc[1] : 0.0f, w2 = (d_conv > 2) ? wc[2] : 0.0f, w3 = (d_conv > 3) ? wc[3] : 0.0f;
+    for (int t = 0; t < ku; ++t) {
+        float x = qr[(size_t)t * conv_dim + c];
+        float acc = (d_conv == 4) ? fmaf(h0, w0, fmaf(h1, w1, fmaf(h2, w2, x * w3))) : (x * w0);
+        qo[(size_t)t * conv_dim + c] = acc / (1.0f + __expf(-acc));
+        h0 = h1; h1 = h2; h2 = x;
+    }
+}
+
+__global__ void cu_gdn_recur_chain_multi_128_k(
+    const float* __restrict__ qkv_conv,
+    const float* __restrict__ z,
+    const float* __restrict__ alpha,
+    const float* __restrict__ beta,
+    const float* __restrict__ ssm_a,
+    const float* __restrict__ ssm_dt,
+    const float* __restrict__ ssm_norm,
+    CuGdnChainArgs16 args,
+    float* __restrict__ out,
+    int n_k_heads, int n_v_heads, int n_users, float eps, int state_f16)
+{
+    int hv = blockIdx.x;
+    int u = blockIdx.y;
+    if (hv >= n_v_heads || u >= n_users) return;
+    int ku = args.len[u];
+    if (ku <= 0) return;
+    int off = args.off[u];
+    const float* ssm_state = args.ssm[u];
+    int tid = threadIdx.x;
+    int sg = tid >> 5;
+    int lane = tid & 31;
+    int row0 = sg * 8;
+    int nk = n_k_heads < 0 ? -n_k_heads : n_k_heads;
+    int hk = n_k_heads < 0 ? hv / (n_v_heads / nk) : hv % nk;
+    int q_dim = nk * 128;
+    int v_dim = n_v_heads * 128;
+    int conv_dim = q_dim * 2 + v_dim;
+    float aeps = fabsf(eps);
+    int use_sig = (eps < 0.0f) ? 1 : 0;
+    float sa = ssm_a[hv];
+    float dt_b = ssm_dt[hv];
+    size_t h_off = (size_t)hv * 16384u;
+
+    __shared__ float4 sm_q[32];
+    __shared__ float4 sm_k[32];
+    __shared__ float sm_y[128];
+    __shared__ float sm_sc[2];
+
+    float4 wv_norm = (sg == 0) ? reinterpret_cast<const float4*>(ssm_norm)[lane] : make_float4(0.f, 0.f, 0.f, 0.f);
+    float4 sr[8];
+    if (state_f16) {
+#pragma unroll
+        for (int i = 0; i < 8; ++i) sr[i] = opt_load4_f16(ssm_state, h_off + (size_t)(row0 + i) * 128u, lane);
+    } else {
+#pragma unroll
+        for (int i = 0; i < 8; ++i) sr[i] = reinterpret_cast<const float4*>(ssm_state + h_off + (size_t)(row0 + i) * 128u)[lane];
+    }
+
+    const float* qkv_u = qkv_conv + (size_t)off * (size_t)conv_dim;
+    const float* z_u = z + (size_t)off * (size_t)v_dim;
+    const float* a_u = alpha + (size_t)off * (size_t)n_v_heads;
+    const float* b_u = beta + (size_t)off * (size_t)n_v_heads;
+    float* out_u = out + (size_t)off * (size_t)v_dim;
+
+    for (int t = 0; t < ku; ++t) {
+        const float* qt = qkv_u + (size_t)t * (size_t)conv_dim;
+        if (sg == 0) {
+            float4 qv = reinterpret_cast<const float4*>(qt + (size_t)hk * 128u)[lane];
+            float qq = opt_warp_sum(qv.x * qv.x + qv.y * qv.y + qv.z * qv.z + qv.w * qv.w);
+            float inv_q = rsqrtf(qq + aeps) * 0.08838834764831845f;
+            sm_q[lane] = make_float4(qv.x * inv_q, qv.y * inv_q, qv.z * inv_q, qv.w * inv_q);
+            if (lane == 0) {
+                float a_in = a_u[(size_t)t * n_v_heads + hv] + dt_b;
+                float sp = (a_in > 20.0f) ? a_in : logf(1.0f + expf(a_in));
+                sm_sc[0] = expf(sa * sp);
+                sm_sc[1] = 1.0f / (1.0f + expf(-b_u[(size_t)t * n_v_heads + hv]));
+            }
+        } else if (sg == 1) {
+            float4 kv = reinterpret_cast<const float4*>(qt + (size_t)q_dim + (size_t)hk * 128u)[lane];
+            float kk = opt_warp_sum(kv.x * kv.x + kv.y * kv.y + kv.z * kv.z + kv.w * kv.w);
+            float inv_k = rsqrtf(kk + aeps);
+            sm_k[lane] = make_float4(kv.x * inv_k, kv.y * inv_k, kv.z * inv_k, kv.w * inv_k);
+        }
+        __syncthreads();
+        float4 qv = sm_q[lane];
+        float4 kv = sm_k[lane];
+        float decay = sm_sc[0];
+        float bv = sm_sc[1];
+        const float* vh = qt + (size_t)(q_dim * 2) + (size_t)hv * 128u + row0;
+        float4 vh0 = reinterpret_cast<const float4*>(vh)[0];
+        float4 vh1 = reinterpret_cast<const float4*>(vh)[1];
+        float v_arr[8] = {vh0.x, vh0.y, vh0.z, vh0.w, vh1.x, vh1.y, vh1.z, vh1.w};
+        float yv[8];
+#pragma unroll
+        for (int i = 0; i < 8; ++i) {
+            sr[i].x *= decay; sr[i].y *= decay; sr[i].z *= decay; sr[i].w *= decay;
+            float km = opt_warp_sum(sr[i].x * kv.x + sr[i].y * kv.y + sr[i].z * kv.z + sr[i].w * kv.w);
+            float di = (v_arr[i] - km) * bv;
+            sr[i].x = fmaf(kv.x, di, sr[i].x);
+            sr[i].y = fmaf(kv.y, di, sr[i].y);
+            sr[i].z = fmaf(kv.z, di, sr[i].z);
+            sr[i].w = fmaf(kv.w, di, sr[i].w);
+            yv[i] = opt_warp_sum(sr[i].x * qv.x + sr[i].y * qv.y + sr[i].z * qv.z + sr[i].w * qv.w);
+        }
+        if (lane == 0) {
+            reinterpret_cast<float4*>(sm_y + row0)[0] = make_float4(yv[0], yv[1], yv[2], yv[3]);
+            reinterpret_cast<float4*>(sm_y + row0)[1] = make_float4(yv[4], yv[5], yv[6], yv[7]);
+        }
+        __syncthreads();
+        if (sg == 0) {
+            size_t base = ((size_t)t * n_v_heads + hv) * 128u;
+            float4 yo = reinterpret_cast<const float4*>(sm_y)[lane];
+            float ss = opt_warp_sum(yo.x * yo.x + yo.y * yo.y + yo.z * yo.z + yo.w * yo.w);
+            float inv = rsqrtf(ss * (1.0f / 128.0f) + aeps);
+            float4 zv = reinterpret_cast<const float4*>(z_u + base)[lane];
+            float gx = use_sig ? (1.0f / (1.0f + expf(-zv.x))) : (zv.x / (1.0f + expf(-zv.x)));
+            float gy = use_sig ? (1.0f / (1.0f + expf(-zv.y))) : (zv.y / (1.0f + expf(-zv.y)));
+            float gz = use_sig ? (1.0f / (1.0f + expf(-zv.z))) : (zv.z / (1.0f + expf(-zv.z)));
+            float gw = use_sig ? (1.0f / (1.0f + expf(-zv.w))) : (zv.w / (1.0f + expf(-zv.w)));
+            reinterpret_cast<float4*>(out_u + base)[lane] = make_float4(
+                yo.x * inv * wv_norm.x * gx,
+                yo.y * inv * wv_norm.y * gy,
+                yo.z * inv * wv_norm.z * gz,
+                yo.w * inv * wv_norm.w * gw);
+        }
+        if (t + 1 < ku) __syncthreads();
+    }
+}
+
+__global__ void cu_gdn_commit_conv_multi_k(
+    const float* __restrict__ qkv_raw,
+    CuGdnChainArgs16 args,
+    int conv_dim, int d_conv, int n_users)
+{
+    int c = blockIdx.x * blockDim.x + threadIdx.x;
+    int u = blockIdx.y;
+    if (c >= conv_dim || u >= n_users) return;
+    int n_acc = args.len[u];
+    if (n_acc <= 0) return;
+    const float* qr = qkv_raw + (size_t)args.off[u] * (size_t)conv_dim;
+    float* cs = args.conv[u];
+    int hist = d_conv - 1;
+    float tmp[8];
+    for (int tap = 0; tap < hist; ++tap) {
+        int idx = n_acc - hist + tap;
+        tmp[tap] = (idx < 0) ? cs[(size_t)(idx + hist) * conv_dim + c] : qr[(size_t)idx * conv_dim + c];
+    }
+    for (int tap = 0; tap < hist; ++tap) cs[(size_t)tap * conv_dim + c] = tmp[tap];
+}
+
+__global__ void cu_gdn_commit_ssm_multi_128_k(
+    const float* __restrict__ qkv_conv,
+    const float* __restrict__ alpha,
+    const float* __restrict__ beta,
+    const float* __restrict__ ssm_a,
+    const float* __restrict__ ssm_dt,
+    CuGdnChainArgs16 args,
+    int n_k_heads, int n_v_heads, int n_users, float eps, int state_f16)
+{
+    int hv = blockIdx.x;
+    int u = blockIdx.y;
+    if (hv >= n_v_heads || u >= n_users) return;
+    int n_acc = args.len[u];
+    if (n_acc <= 0) return;
+    int off = args.off[u];
+    float* ssm_state = args.ssm[u];
+    int tid = threadIdx.x;
+    int sg = tid >> 5;
+    int lane = tid & 31;
+    int row0 = sg * 8;
+    int nk = n_k_heads < 0 ? -n_k_heads : n_k_heads;
+    int hk = n_k_heads < 0 ? hv / (n_v_heads / nk) : hv % nk;
+    int q_dim = nk * 128;
+    int v_dim = n_v_heads * 128;
+    int conv_dim = q_dim * 2 + v_dim;
+    float aeps = fabsf(eps);
+    float sa = ssm_a[hv];
+    float dt_b = ssm_dt[hv];
+    size_t h_off = (size_t)hv * 16384u;
+
+    __shared__ float4 sm_k[32];
+    __shared__ float sm_sc[2];
+    float4 sr[8];
+    if (state_f16) {
+#pragma unroll
+        for (int i = 0; i < 8; ++i) sr[i] = opt_load4_f16(ssm_state, h_off + (size_t)(row0 + i) * 128u, lane);
+    } else {
+#pragma unroll
+        for (int i = 0; i < 8; ++i) sr[i] = reinterpret_cast<const float4*>(ssm_state + h_off + (size_t)(row0 + i) * 128u)[lane];
+    }
+    const float* qkv_u = qkv_conv + (size_t)off * (size_t)conv_dim;
+    const float* a_u = alpha + (size_t)off * (size_t)n_v_heads;
+    const float* b_u = beta + (size_t)off * (size_t)n_v_heads;
+    for (int t = 0; t < n_acc; ++t) {
+        const float* qt = qkv_u + (size_t)t * (size_t)conv_dim;
+        if (sg == 0) {
+            float4 kv = reinterpret_cast<const float4*>(qt + (size_t)q_dim + (size_t)hk * 128u)[lane];
+            float kk = opt_warp_sum(kv.x * kv.x + kv.y * kv.y + kv.z * kv.z + kv.w * kv.w);
+            float inv_k = rsqrtf(kk + aeps);
+            sm_k[lane] = make_float4(kv.x * inv_k, kv.y * inv_k, kv.z * inv_k, kv.w * inv_k);
+            if (lane == 0) {
+                float a_in = a_u[(size_t)t * n_v_heads + hv] + dt_b;
+                float sp = (a_in > 20.0f) ? a_in : logf(1.0f + expf(a_in));
+                sm_sc[0] = expf(sa * sp);
+                sm_sc[1] = 1.0f / (1.0f + expf(-b_u[(size_t)t * n_v_heads + hv]));
+            }
+        }
+        __syncthreads();
+        float4 kv = sm_k[lane];
+        float decay = sm_sc[0];
+        float bv = sm_sc[1];
+        const float* vh = qt + (size_t)(q_dim * 2) + (size_t)hv * 128u + row0;
+        float4 vh0 = reinterpret_cast<const float4*>(vh)[0];
+        float4 vh1 = reinterpret_cast<const float4*>(vh)[1];
+        float v_arr[8] = {vh0.x, vh0.y, vh0.z, vh0.w, vh1.x, vh1.y, vh1.z, vh1.w};
+#pragma unroll
+        for (int i = 0; i < 8; ++i) {
+            sr[i].x *= decay; sr[i].y *= decay; sr[i].z *= decay; sr[i].w *= decay;
+            float km = opt_warp_sum(sr[i].x * kv.x + sr[i].y * kv.y + sr[i].z * kv.z + sr[i].w * kv.w);
+            float di = (v_arr[i] - km) * bv;
+            sr[i].x = fmaf(kv.x, di, sr[i].x);
+            sr[i].y = fmaf(kv.y, di, sr[i].y);
+            sr[i].z = fmaf(kv.z, di, sr[i].z);
+            sr[i].w = fmaf(kv.w, di, sr[i].w);
+        }
+        if (t + 1 < n_acc) __syncthreads();
+    }
+    if (state_f16) {
+#pragma unroll
+        for (int i = 0; i < 8; ++i) opt_store4_f16(ssm_state, h_off + (size_t)(row0 + i) * 128u, lane, sr[i]);
+    } else {
+#pragma unroll
+        for (int i = 0; i < 8; ++i) reinterpret_cast<float4*>(ssm_state + h_off + (size_t)(row0 + i) * 128u)[lane] = sr[i];
+    }
+}
+
+}
+
+extern "C" int rad_llm_gdn_recur_chain_multi(
+    void* s_v, const float* qkv_raw, const float* conv_w, float* qkv_conv,
+    const float* z, const float* alpha, const float* beta,
+    const float* ssm_a, const float* ssm_dt, const float* ssm_norm,
+    float* const* conv_ptrs, float* const* ssm_ptrs, const int* offsets, const int* lengths,
+    float* out, int conv_dim, int d_conv, int n_k_heads, int n_v_heads, int head_dim, int n_users, float eps)
+{
+    if (head_dim != 128 || d_conv != 4 || n_users <= 0 || n_users > 16) return 1;
+    CuGdnChainArgs16 args{};
+    for (int u = 0; u < n_users; ++u) {
+        args.conv[u] = conv_ptrs[u];
+        args.ssm[u] = ssm_ptrs[u];
+        args.off[u] = offsets[u];
+        args.len[u] = lengths[u];
+    }
+    cudaStream_t s = (cudaStream_t)s_v;
+    int sf16 = cu_gdn_state_f16_enabled();
+    cu_gdn_conv_silu_chain_multi_k<<<dim3((conv_dim + 255) / 256, n_users), dim3(256), 0, s>>>(
+        qkv_raw, conv_w, args, qkv_conv, conv_dim, d_conv, n_users);
+    cu_gdn_recur_chain_multi_128_k<<<dim3(n_v_heads, n_users), dim3(512), 0, s>>>(
+        qkv_conv, z, alpha, beta, ssm_a, ssm_dt, ssm_norm, args, out, n_k_heads, n_v_heads, n_users, eps, sf16);
+    return 0;
+}
+
+extern "C" int rad_llm_gdn_commit_path_multi(
+    void* s_v, const float* qkv_raw, const float* qkv_conv, const float* alpha, const float* beta,
+    const float* ssm_a, const float* ssm_dt,
+    float* const* conv_ptrs, float* const* ssm_ptrs, const int* offsets, const int* acc_lens,
+    int conv_dim, int d_conv, int n_k_heads, int n_v_heads, int head_dim, int n_users, float eps)
+{
+    if (head_dim != 128 || d_conv > 8 || n_users <= 0 || n_users > 16) return 1;
+    CuGdnChainArgs16 args{};
+    for (int u = 0; u < n_users; ++u) {
+        args.conv[u] = conv_ptrs[u];
+        args.ssm[u] = ssm_ptrs[u];
+        args.off[u] = offsets[u];
+        args.len[u] = acc_lens[u];
+    }
+    cudaStream_t s = (cudaStream_t)s_v;
+    int sf16 = cu_gdn_state_f16_enabled();
+    cu_gdn_commit_conv_multi_k<<<dim3((conv_dim + 255) / 256, n_users), dim3(256), 0, s>>>(
+        qkv_raw, args, conv_dim, d_conv, n_users);
+    cu_gdn_commit_ssm_multi_128_k<<<dim3(n_v_heads, n_users), dim3(512), 0, s>>>(
+        qkv_conv, alpha, beta, ssm_a, ssm_dt, args, n_k_heads, n_v_heads, n_users, eps, sf16);
+    return 0;
 }

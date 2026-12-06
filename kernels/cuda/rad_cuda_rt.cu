@@ -1,4 +1,5 @@
 #include <cuda_runtime.h>
+#include <cuda_bf16.h>
 #include <cublas_v2.h>
 #include <stdint.h>
 #include <stddef.h>
@@ -70,10 +71,14 @@ int hipMemsetD32Async(void* dst, int value, size_t count, void* stream) {
     rad_memset_d32_k<<<(unsigned int)blk, 256, 0, (cudaStream_t)stream>>>((uint32_t*)dst, (uint32_t)value, count);
     return 0;
 }
+extern "C" void rad_cu_invalidate_xi8(const void* xq);
+
 int hipStreamBeginCapture(void* s, int mode) {
+    rad_cu_invalidate_xi8(nullptr);
     return (int)cudaStreamBeginCapture((cudaStream_t)s, (cudaStreamCaptureMode)mode);
 }
 int hipStreamEndCapture(void* s, void** g) {
+    rad_cu_invalidate_xi8(nullptr);
     return (int)cudaStreamEndCapture((cudaStream_t)s, (cudaGraph_t*)g);
 }
 int hipGraphInstantiate(void** e, void* g, uint64_t flags) {
@@ -112,6 +117,67 @@ int hipHostFree(void* ptr) {
 int hipMemGetInfo(size_t* free_b, size_t* total_b) {
     return (int)cudaMemGetInfo(free_b, total_b);
 }
+
+}
+
+__global__ void cu_hc_f32_to_bf16_k(const float* __restrict__ src, __nv_bfloat16* __restrict__ dst, size_t n4) {
+    size_t i = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= n4) return;
+    float4 v = reinterpret_cast<const float4*>(src)[i];
+    uint2 u;
+    __nv_bfloat162* b2 = reinterpret_cast<__nv_bfloat162*>(&u);
+    b2[0] = __float22bfloat162_rn(make_float2(v.x, v.y));
+    b2[1] = __float22bfloat162_rn(make_float2(v.z, v.w));
+    reinterpret_cast<uint2*>(dst)[i] = u;
+}
+
+__global__ void cu_hc_bf16_to_f32_k(const __nv_bfloat16* __restrict__ src, float* __restrict__ dst, size_t n4) {
+    size_t i = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= n4) return;
+    uint2 u = reinterpret_cast<const uint2*>(src)[i];
+    const __nv_bfloat162* b2 = reinterpret_cast<const __nv_bfloat162*>(&u);
+    float2 a = __bfloat1622float2(b2[0]);
+    float2 b = __bfloat1622float2(b2[1]);
+    reinterpret_cast<float4*>(dst)[i] = make_float4(a.x, a.y, b.x, b.y);
+}
+
+static const float* g_hc_bf16_src = nullptr;
+static __nv_bfloat16* g_hc_bf16_buf = nullptr;
+static size_t g_hc_bf16_cap = 0;
+
+extern "C" {
+
+void* rad_cu_get_hc_streams_bf16(const float* p) {
+    return (p != nullptr && p == g_hc_bf16_src) ? (void*)g_hc_bf16_buf : nullptr;
+}
+
+int rad_llm_hc_streams_bf16(void* s_v, float* streams, int n_elems, int enable) {
+    cudaStream_t s = (cudaStream_t)s_v;
+    if (!enable) {
+        if (streams && streams == g_hc_bf16_src && g_hc_bf16_buf && n_elems > 0 && (n_elems & 3) == 0) {
+            size_t n4 = (size_t)(n_elems >> 2);
+            cu_hc_bf16_to_f32_k<<<(unsigned)((n4 + 255u) / 256u), 256, 0, s>>>(g_hc_bf16_buf, streams, n4);
+        }
+        g_hc_bf16_src = nullptr;
+        return 0;
+    }
+    if (!streams || n_elems <= 0 || (n_elems & 3) != 0) return 1;
+    cudaStreamCaptureStatus cstat = cudaStreamCaptureStatusNone;
+    if (cudaStreamIsCapturing(s, &cstat) == cudaSuccess && cstat != cudaStreamCaptureStatusNone) return 1;
+    size_t need = (size_t)n_elems;
+    if (need > g_hc_bf16_cap) {
+        if (g_hc_bf16_buf) cudaFree(g_hc_bf16_buf);
+        if (cudaMalloc(&g_hc_bf16_buf, need * sizeof(__nv_bfloat16)) != cudaSuccess) {
+            g_hc_bf16_buf = nullptr; g_hc_bf16_cap = 0; return 1;
+        }
+        g_hc_bf16_cap = need;
+    }
+    size_t n4 = need >> 2;
+    cu_hc_f32_to_bf16_k<<<(unsigned)((n4 + 255u) / 256u), 256, 0, s>>>(streams, g_hc_bf16_buf, n4);
+    g_hc_bf16_src = streams;
+    return 0;
+}
+
 int hipGetLastError(void) {
     return (int)cudaGetLastError();
 }

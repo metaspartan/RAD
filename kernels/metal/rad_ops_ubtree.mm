@@ -213,4 +213,19 @@ int rad_llm_silu(hipStream_t s, float* x, int n) {
     return 0;
 }
 
+int rad_llm_gdn_recur_chain_multi(hipStream_t s, const float* qkv_raw, const float* conv_w, float* qkv_conv, const float* z, const float* alpha, const float* beta, const float* ssm_a, const float* ssm_dt, const float* ssm_norm, float* const* conv_ptrs, float* const* ssm_ptrs, const int* offsets, const int* lengths, float* out, int conv_dim, int d_conv, int n_k_heads, int n_v_heads, int head_dim, int n_users, float eps) {
+    (void)s; (void)qkv_raw; (void)conv_w; (void)qkv_conv; (void)z; (void)alpha; (void)beta; (void)ssm_a; (void)ssm_dt; (void)ssm_norm; (void)conv_ptrs; (void)ssm_ptrs; (void)offsets; (void)lengths; (void)out; (void)conv_dim; (void)d_conv; (void)n_k_heads; (void)n_v_heads; (void)head_dim; (void)n_users; (void)eps;
+    return 1;
+}
+
+int rad_llm_gdn_commit_path_multi(hipStream_t s, const float* qkv_raw, const float* qkv_conv, const float* alpha, const float* beta, const float* ssm_a, const float* ssm_dt, float* const* conv_ptrs, float* const* ssm_ptrs, const int* offsets, const int* acc_lens, int conv_dim, int d_conv, int n_k_heads, int n_v_heads, int head_dim, int n_users, float eps) {
+    (void)s; (void)qkv_raw; (void)qkv_conv; (void)alpha; (void)beta; (void)ssm_a; (void)ssm_dt; (void)conv_ptrs; (void)ssm_ptrs; (void)offsets; (void)acc_lens; (void)conv_dim; (void)d_conv; (void)n_k_heads; (void)n_v_heads; (void)head_dim; (void)n_users; (void)eps;
+    return 1;
+}
+
+int rad_llm_hc_streams_bf16(hipStream_t s, float* streams, int n_elems, int enable) {
+    (void)s; (void)streams; (void)n_elems; (void)enable;
+    return 1;
+}
+
 }

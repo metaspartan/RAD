@@ -1421,4 +1421,183 @@ impl PleState {
         }
         Ok(())
     }
+
+    pub fn fill_multi_chain_slot(&mut self, base_off: usize, chain: &[i32], prev: Option<&[i32]>) {
+        let need = (base_off + chain.len()) * self.ple_embed_dim;
+        if self.host_emb.len() < need {
+            self.host_emb.resize(need, 0.0);
+        }
+        let n_prev = self.ngram_size - 1;
+        let mut ctx = vec![self.eos_token_id; self.ngram_size];
+        for j in 0..chain.len() {
+            ctx[0] = chain[j];
+            let p_slice: &[i32] = match prev {
+                Some(v) => v,
+                None => &self.prev_tokens,
+            };
+            let mut cut = false;
+            for shift in 1..self.ngram_size {
+                let t = if cut {
+                    -1
+                } else if shift <= j {
+                    chain[j - shift]
+                } else {
+                    let rem = shift - j;
+                    if rem > n_prev { -1 } else { p_slice[n_prev - rem] }
+                };
+                if t < 0 || t == self.eos_token_id {
+                    cut = true;
+                    ctx[shift] = self.eos_token_id;
+                } else {
+                    ctx[shift] = t;
+                }
+            }
+            self.fill_row_for_ctx(base_off + j, &ctx);
+        }
+    }
+
+    pub fn apply_multi_chains(
+        &self,
+        s: HipStream,
+        li: usize,
+        streams: &DevBuf,
+        xq_ptr: *mut core::ffi::c_void,
+        conv_ptrs: &[*mut f32],
+        offsets: &[usize],
+        lengths: &[usize],
+        d_parent: *const i32,
+        b: usize,
+        eps: f32,
+    ) -> Result<()> {
+        let layer = match self.layers.iter().find(|l| l.layer_idx == li) {
+            Some(l) => l,
+            None => return Ok(()),
+        };
+        let gv_norm_dst = layer
+            .tree_gv_norm
+            .as_ref()
+            .map(|buf| buf.ptr as *mut f32)
+            .unwrap_or(self.d_gv_norm.ptr as *mut f32);
+        let can_pq = matches!(layer.key_proj.fmt, LinearFormat::Q4_0 | LinearFormat::Q8_0)
+            && matches!(layer.value_proj.fmt, LinearFormat::Q4_0 | LinearFormat::Q8_0);
+        if can_pq {
+            unsafe {
+                crate::ops::rad_quantize_q8_1(s, self.d_ple_emb.ptr as *const f32, xq_ptr, self.ple_embed_dim as i32, b as i32);
+            }
+            layer.key_proj.matmul_prequant(s, xq_ptr, self.d_ple_emb.ptr as *const f32, self.d_key.ptr as *mut f32, b)?;
+            layer.value_proj.matmul_prequant(s, xq_ptr, self.d_ple_emb.ptr as *const f32, self.d_val.ptr as *mut f32, b)?;
+        } else {
+            layer.key_proj.matmul(s, self.d_ple_emb.ptr as *const f32, xq_ptr, self.d_key.ptr as *mut f32, b)?;
+            layer.value_proj.matmul(s, self.d_ple_emb.ptr as *const f32, xq_ptr, self.d_val.ptr as *mut f32, b)?;
+        }
+        unsafe {
+            ops_ext::rad_llm_hc_group_rmsnorm(s, self.d_key.ptr as *const f32, layer.norm_key.ptr as *const f32, self.d_key_norm.ptr as *mut f32, self.n_embd as i32, self.hc_mult as i32, b as i32, eps);
+            ops_ext::rad_llm_hc_group_rmsnorm(s, streams.ptr as *const f32, layer.norm_query.ptr as *const f32, self.d_q_norm.ptr as *mut f32, self.n_embd as i32, self.hc_mult as i32, b as i32, eps);
+            ops_ext::rad_llm_ple_gate_val(s, self.d_key_norm.ptr as *const f32, self.d_q_norm.ptr as *const f32, self.d_val.ptr as *const f32, self.d_gv.ptr as *mut f32, self.n_embd as i32, self.hc_mult as i32, b as i32);
+            ops_ext::rad_llm_hc_group_rmsnorm(s, self.d_gv.ptr as *const f32, layer.norm_conv.ptr as *const f32, gv_norm_dst, self.n_embd as i32, self.hc_mult as i32, b as i32, eps);
+            for u in 0..conv_ptrs.len() {
+                let off_e = offsets[u] * self.hc_dim;
+                ops_ext::rad_llm_ple_conv_add_tree(
+                    s,
+                    (self.d_gv.ptr as *const f32).add(off_e),
+                    (gv_norm_dst as *const f32).add(off_e),
+                    layer.conv_w.ptr as *const f32,
+                    conv_ptrs[u] as *const f32,
+                    d_parent,
+                    (streams.ptr as *mut f32).add(off_e),
+                    self.hc_dim as i32,
+                    self.conv_kernel as i32,
+                    self.conv_dilation as i32,
+                    lengths[u] as i32,
+                );
+            }
+        }
+        Ok(())
+    }
+
+    pub fn commit_multi_chain_gpu(&self, s: HipStream, pidx: usize, d_path: *const i32, conv_ptr: *mut f32, off: usize, n_acc: usize) {
+        if n_acc == 0 {
+            return;
+        }
+        if let Some(ref saved) = self.layers[pidx].tree_gv_norm {
+            unsafe {
+                ops_ext::rad_llm_ple_conv_commit(
+                    s,
+                    (saved.ptr as *const f32).add(off * self.hc_dim),
+                    d_path,
+                    conv_ptr,
+                    self.hc_dim as i32,
+                    self.conv_hist as i32,
+                    n_acc as i32,
+                );
+            }
+        }
+    }
+
+    pub fn commit_prev_slice(prev: &mut Vec<i32>, acc_tokens: &[i32]) {
+        let n_acc = acc_tokens.len();
+        if n_acc == 0 {
+            return;
+        }
+        let n_prev = prev.len();
+        if n_acc >= n_prev {
+            prev.copy_from_slice(&acc_tokens[n_acc - n_prev..n_acc]);
+        } else {
+            prev.rotate_left(n_acc);
+            let keep = n_prev - n_acc;
+            prev[keep..].copy_from_slice(acc_tokens);
+        }
+    }
+
+    pub fn apply_multi_prefill(
+        &self,
+        s: HipStream,
+        li: usize,
+        streams: &DevBuf,
+        xq_ptr: *mut core::ffi::c_void,
+        conv_ptrs: &[*mut f32],
+        offsets: &[usize],
+        lengths: &[usize],
+        b: usize,
+        eps: f32,
+    ) -> Result<()> {
+        let layer = match self.layers.iter().find(|l| l.layer_idx == li) {
+            Some(l) => l,
+            None => return Ok(()),
+        };
+        let can_pq = matches!(layer.key_proj.fmt, LinearFormat::Q4_0 | LinearFormat::Q8_0)
+            && matches!(layer.value_proj.fmt, LinearFormat::Q4_0 | LinearFormat::Q8_0);
+        if can_pq {
+            unsafe {
+                crate::ops::rad_quantize_q8_1(s, self.d_ple_emb.ptr as *const f32, xq_ptr, self.ple_embed_dim as i32, b as i32);
+            }
+            layer.key_proj.matmul_prequant(s, xq_ptr, self.d_ple_emb.ptr as *const f32, self.d_key.ptr as *mut f32, b)?;
+            layer.value_proj.matmul_prequant(s, xq_ptr, self.d_ple_emb.ptr as *const f32, self.d_val.ptr as *mut f32, b)?;
+        } else {
+            layer.key_proj.matmul(s, self.d_ple_emb.ptr as *const f32, xq_ptr, self.d_key.ptr as *mut f32, b)?;
+            layer.value_proj.matmul(s, self.d_ple_emb.ptr as *const f32, xq_ptr, self.d_val.ptr as *mut f32, b)?;
+        }
+        unsafe {
+            ops_ext::rad_llm_hc_group_rmsnorm(s, self.d_key.ptr as *const f32, layer.norm_key.ptr as *const f32, self.d_key_norm.ptr as *mut f32, self.n_embd as i32, self.hc_mult as i32, b as i32, eps);
+            ops_ext::rad_llm_hc_group_rmsnorm(s, streams.ptr as *const f32, layer.norm_query.ptr as *const f32, self.d_q_norm.ptr as *mut f32, self.n_embd as i32, self.hc_mult as i32, b as i32, eps);
+            ops_ext::rad_llm_ple_gate_val(s, self.d_key_norm.ptr as *const f32, self.d_q_norm.ptr as *const f32, self.d_val.ptr as *const f32, self.d_gv.ptr as *mut f32, self.n_embd as i32, self.hc_mult as i32, b as i32);
+            ops_ext::rad_llm_hc_group_rmsnorm(s, self.d_gv.ptr as *const f32, layer.norm_conv.ptr as *const f32, self.d_gv_norm.ptr as *mut f32, self.n_embd as i32, self.hc_mult as i32, b as i32, eps);
+            for u in 0..conv_ptrs.len() {
+                let off_e = offsets[u] * self.hc_dim;
+                ops_ext::rad_llm_ple_conv_add(
+                    s,
+                    (self.d_gv.ptr as *const f32).add(off_e),
+                    (self.d_gv_norm.ptr as *const f32).add(off_e),
+                    layer.conv_w.ptr as *const f32,
+                    conv_ptrs[u],
+                    (streams.ptr as *mut f32).add(off_e),
+                    self.hc_dim as i32,
+                    self.conv_kernel as i32,
+                    self.conv_dilation as i32,
+                    lengths[u] as i32,
+                );
+            }
+        }
+        Ok(())
+    }
 }

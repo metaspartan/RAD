@@ -1597,9 +1597,45 @@ pub(crate) async fn collect_job(
     json_grammar: bool,
     sampling: grammar::SamplingParams,
 ) -> Result<(Vec<u32>, usize, usize, f64, f64, &'static str), String> {
+    let (ids, pn, cn, pm, dm, fr, _) = collect_job_ext(
+        st, req_uid, endpoint, prompt_ids, images, max_tokens, enable_thinking, json_grammar, false, 0, false, sampling,
+    )
+    .await?;
+    Ok((ids, pn, cn, pm, dm, fr))
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn collect_job_ext(
+    st: &AppState,
+    req_uid: u64,
+    endpoint: &'static str,
+    prompt_ids: Vec<i32>,
+    images: Vec<String>,
+    max_tokens: usize,
+    #[allow(dead_code)]
+    enable_thinking: bool,
+    json_grammar: bool,
+    ignore_eos: bool,
+    cache_salt: u64,
+    echo_logprobs: bool,
+    sampling: grammar::SamplingParams,
+) -> Result<(Vec<u32>, usize, usize, f64, f64, &'static str, Option<Vec<f32>>), String> {
     let (tx, mut rx) = mpsc::unbounded_channel();
     let in_flight = st
-        .dispatch(GenJob { req_uid, endpoint, prompt_ids, images, max_tokens, enable_thinking, json_grammar, sampling, tx })
+        .dispatch(GenJob {
+            req_uid,
+            endpoint,
+            prompt_ids,
+            images,
+            max_tokens,
+            enable_thinking,
+            json_grammar,
+            ignore_eos,
+            cache_salt,
+            echo_logprobs,
+            sampling,
+            tx,
+        })
         .map_err(|_| "scheduler closed".to_string())?;
     let mut out_ids = Vec::with_capacity(max_tokens.min(4096));
     let mut prompt_n = 0usize;
@@ -1607,6 +1643,7 @@ pub(crate) async fn collect_job(
     let mut pp_ms = 0.0f64;
     let mut dec_ms = 0.0f64;
     let mut finish_reason = "stop";
+    let mut prompt_lps: Option<Vec<f32>> = None;
     while let Some(ev) = rx.recv().await {
         match ev {
             GenEvent::Prefill { prompt_n: pn, cached_n: cn, pp_ms: pm } => {
@@ -1614,6 +1651,7 @@ pub(crate) async fn collect_job(
                 cached_n = cn;
                 pp_ms = pm;
             }
+            GenEvent::PromptLogprobs(lps) => prompt_lps = Some(lps),
             GenEvent::Token(t) => out_ids.push(t),
             GenEvent::Done { finish_reason: fr, dec_ms: dm, .. } => {
                 finish_reason = fr;
@@ -1627,7 +1665,7 @@ pub(crate) async fn collect_job(
         }
     }
     in_flight.fetch_sub(1, Ordering::Relaxed);
-    Ok((out_ids, prompt_n, cached_n, pp_ms, dec_ms, finish_reason))
+    Ok((out_ids, prompt_n, cached_n, pp_ms, dec_ms, finish_reason, prompt_lps))
 }
 
 #[cfg(test)]

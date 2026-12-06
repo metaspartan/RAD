@@ -49,6 +49,15 @@ detect_arch_spec() {
 
 ARCH_SPEC="$(detect_arch_spec)"
 
+arch_gencode_name() {
+    local a="$1"
+    if [[ "${a}" == "120" || "${a}" == "121" ]]; then
+        echo "${a}a"
+    else
+        echo "${a}"
+    fi
+}
+
 ARCH_FLAGS=()
 BUILT_ARCHS=()
 if [[ "${ARCH_SPEC}" == *","* || "${ARCH_SPEC}" == *";"* ]]; then
@@ -57,10 +66,12 @@ if [[ "${ARCH_SPEC}" == *","* || "${ARCH_SPEC}" == *";"* ]]; then
     for raw in "${ARCH_LIST[@]}"; do
         a="${raw#sm_}"
         a="${a#compute_}"
-        if [[ -n "${a}" ]] && arch_supported "${a}"; then
-            ARCH_FLAGS+=(-gencode "arch=compute_${a},code=sm_${a}")
-            BUILT_ARCHS+=("${a}")
-            LAST_NUM="${a}"
+        a_base="${a%a}"
+        if [[ -n "${a_base}" ]] && arch_supported "${a_base}"; then
+            ga="$(arch_gencode_name "${a_base}")"
+            ARCH_FLAGS+=(-gencode "arch=compute_${ga},code=sm_${ga}")
+            BUILT_ARCHS+=("${ga}")
+            LAST_NUM="${ga}"
         fi
     done
     if [[ -n "${LAST_NUM}" ]]; then
@@ -69,9 +80,11 @@ if [[ "${ARCH_SPEC}" == *","* || "${ARCH_SPEC}" == *";"* ]]; then
 else
     a="${ARCH_SPEC#sm_}"
     a="${a#compute_}"
-    if arch_supported "${a}"; then
-        ARCH_FLAGS=(-gencode "arch=compute_${a},code=sm_${a}" -gencode "arch=compute_${a},code=compute_${a}")
-        BUILT_ARCHS+=("${a}")
+    a_base="${a%a}"
+    if arch_supported "${a_base}"; then
+        ga="$(arch_gencode_name "${a_base}")"
+        ARCH_FLAGS=(-gencode "arch=compute_${ga},code=sm_${ga}" -gencode "arch=compute_${ga},code=compute_${ga}")
+        BUILT_ARCHS+=("${ga}")
     fi
 fi
 if (( ${#ARCH_FLAGS[@]} == 0 )); then
@@ -90,6 +103,8 @@ SRCS=(
     rad_q4hc_moe.cu
     rad_q2u_lm.cu
     rad_cuda_opt.cu
+    rad_cuda_moe_mma.cu
+    rad_cuda_nvfp4_moe.cu
     rad_flux.cu
     rad_qsa.cu
     rad_qsa_tq.cu

@@ -236,13 +236,6 @@ extern "C" __global__ void cu_bf16_to_f16_k(const uint16_t* __restrict__ src, ha
     if (i < n) dst[i] = __float2half(ops_bf16_to_f32(src[i]));
 }
 
-static __device__ __forceinline__ float ops_warp_sum8(float v) {
-    v += __shfl_xor_sync(0xffffffffu, v, 4);
-    v += __shfl_xor_sync(0xffffffffu, v, 2);
-    v += __shfl_xor_sync(0xffffffffu, v, 1);
-    return v;
-}
-
 static __device__ __forceinline__ float cu_dot_q4_u4_q8(uint4 u, float dw, const q8_1_blk_ops& xb) {
     int acc = 0;
     acc = __dp4a((int)(u.x & 0x0f0f0f0fu), xb.q[0], acc);
@@ -1380,15 +1373,14 @@ extern "C" __global__ void cu_q8_1_to_i8_row_k(const q8_1_blk_ops* __restrict__ 
     int nblk = k >> 5;
     const q8_1_blk_ops* xr = Xq + (size_t)t * nblk;
     float amax = 0.0f;
-    for (int b = tid; b < nblk; b += 128) {
-        amax = fmaxf(amax, fabsf(xr[b].d) * 127.0f);
-    }
+    for (int b = tid; b < nblk; b += 256) amax = fmaxf(amax, fabsf(xr[b].d) * 127.0f);
     amax = ops_warp_max(amax);
-    __shared__ float sm[4];
+    __shared__ float sm[8];
     if (lane == 0) sm[wid] = amax;
     __syncthreads();
     if (wid == 0) {
-        float g = (lane < 4) ? sm[lane] : 0.0f;
+        float g = (lane < 8) ? sm[lane] : 0.0f;
+        g = fmaxf(g, __shfl_xor_sync(0xffffffffu, g, 4));
         g = fmaxf(g, __shfl_xor_sync(0xffffffffu, g, 2));
         g = fmaxf(g, __shfl_xor_sync(0xffffffffu, g, 1));
         if (lane == 0) {
@@ -1398,13 +1390,23 @@ extern "C" __global__ void cu_q8_1_to_i8_row_k(const q8_1_blk_ops* __restrict__ 
     }
     __syncthreads();
     float inv = sm[0];
-    int8_t* dst = Xi8 + (size_t)t * k;
-    for (int b = wid; b < nblk; b += 4) {
+    uint32_t* dst4 = reinterpret_cast<uint32_t*>(Xi8 + (size_t)t * k);
+    int tot4 = nblk * 8;
+    for (int idx = tid; idx < tot4; idx += 256) {
+        int b = idx >> 3;
+        int sub = idx & 7;
         const q8_1_blk_ops& blk = xr[b];
         float ratio = blk.d * inv;
-        const int8_t* qb = reinterpret_cast<const int8_t*>(blk.q);
-        int q = __float2int_rn(ratio * (float)qb[lane]);
-        dst[(size_t)b * 32u + lane] = (int8_t)(q > 127 ? 127 : (q < -127 ? -127 : q));
+        uint32_t w = reinterpret_cast<const uint32_t*>(blk.q)[sub];
+        int q0 = __float2int_rn(ratio * (float)(int8_t)(w & 0xffu));
+        int q1 = __float2int_rn(ratio * (float)(int8_t)((w >> 8) & 0xffu));
+        int q2 = __float2int_rn(ratio * (float)(int8_t)((w >> 16) & 0xffu));
+        int q3 = __float2int_rn(ratio * (float)(int8_t)((w >> 24) & 0xffu));
+        uint32_t o0 = (uint32_t)(uint8_t)(q0 > 127 ? 127 : (q0 < -127 ? -127 : q0));
+        uint32_t o1 = (uint32_t)(uint8_t)(q1 > 127 ? 127 : (q1 < -127 ? -127 : q1));
+        uint32_t o2 = (uint32_t)(uint8_t)(q2 > 127 ? 127 : (q2 < -127 ? -127 : q2));
+        uint32_t o3 = (uint32_t)(uint8_t)(q3 > 127 ? 127 : (q3 < -127 ? -127 : q3));
+        dst4[idx] = o0 | (o1 << 8) | (o2 << 16) | (o3 << 24);
     }
 }
 
@@ -1470,14 +1472,24 @@ extern "C" __global__ void cu_dequant_q8_0_to_i8_k(const uint8_t* __restrict__ W
     }
 }
 
+static bool cu_is_integrated_gpu() {
+    static int cached = -1;
+    if (cached < 0) {
+        int dev = 0, v = 0;
+        if (cudaGetDevice(&dev) == cudaSuccess && cudaDeviceGetAttribute(&v, cudaDevAttrIntegrated, dev) == cudaSuccess) cached = v ? 1 : 0;
+        else cached = 0;
+    }
+    return cached != 0;
+}
+
 static size_t cu_i8_cache_limit(size_t tot_b) {
-    size_t lim = tot_b / 2u;
-    if (lim > (48ULL << 30)) lim = (48ULL << 30);
-    if (lim < (8ULL << 30)) lim = (8ULL << 30);
+    size_t lim = tot_b / 4u;
+    if (lim > (12ULL << 30)) lim = (12ULL << 30);
+    if (lim < (4ULL << 30)) lim = (4ULL << 30);
     return lim;
 }
 
-static bool get_q8_as_i8(cudaStream_t s, const uint8_t* w, int n, int k, CuW8Entry& out) {
+static bool get_q8_as_i8(cudaStream_t s, const uint8_t* w, int n, int k, CuW8Entry& out, bool cache_only = false) {
     auto it = g_cu_q4_i8_cache.find(w);
     if (it != g_cu_q4_i8_cache.end()) {
         out = it->second;
@@ -1488,7 +1500,8 @@ static bool get_q8_as_i8(cudaStream_t s, const uint8_t* w, int n, int k, CuW8Ent
     size_t free_b = 0, tot_b = 0;
     bool mem_ok = (cudaMemGetInfo(&free_b, &tot_b) == cudaSuccess);
     size_t cap = mem_ok ? cu_i8_cache_limit(tot_b) : (16ULL << 30);
-    if (g_cu_q4_i8_bytes + w_bytes + s_bytes <= cap && (!mem_ok || free_b >= w_bytes + s_bytes + (2048ULL << 20))) {
+    bool room_ok = cu_is_integrated_gpu() || !mem_ok || free_b >= w_bytes + s_bytes + (2048ULL << 20);
+    if (g_cu_q4_i8_bytes + w_bytes + s_bytes <= cap && room_ok) {
         int8_t* wi8 = nullptr;
         float* sw = nullptr;
         if (cudaMalloc(&wi8, w_bytes) == cudaSuccess) {
@@ -1502,6 +1515,7 @@ static bool get_q8_as_i8(cudaStream_t s, const uint8_t* w, int n, int k, CuW8Ent
             cudaFree(wi8);
         }
     }
+    if (cache_only) return false;
     if (w_bytes > g_cu_tmp_wi8_cap) {
         if (g_cu_tmp_wi8) cudaFree(g_cu_tmp_wi8);
         if (cudaMalloc(&g_cu_tmp_wi8, w_bytes) != cudaSuccess) { g_cu_tmp_wi8 = nullptr; g_cu_tmp_wi8_cap = 0; return false; }
@@ -1528,7 +1542,8 @@ static bool get_q4_as_i8(cudaStream_t s, const uint8_t* w, int n, int k, CuW8Ent
     size_t free_b = 0, tot_b = 0;
     bool mem_ok = (cudaMemGetInfo(&free_b, &tot_b) == cudaSuccess);
     size_t cap = mem_ok ? cu_i8_cache_limit(tot_b) : (16ULL << 30);
-    if (g_cu_q4_i8_bytes + w_bytes + s_bytes <= cap && (!mem_ok || free_b >= w_bytes + s_bytes + (2048ULL << 20))) {
+    bool room_ok = cu_is_integrated_gpu() || !mem_ok || free_b >= w_bytes + s_bytes + (2048ULL << 20);
+    if (g_cu_q4_i8_bytes + w_bytes + s_bytes <= cap && room_ok) {
         int8_t* wi8 = nullptr;
         float* sw = nullptr;
         if (cudaMalloc(&wi8, w_bytes) == cudaSuccess) {
@@ -1558,20 +1573,22 @@ static bool get_q4_as_i8(cudaStream_t s, const uint8_t* w, int n, int k, CuW8Ent
 }
 
 template <typename T>
-static T* grow_typed(T*& ptr, size_t& cap, size_t need) {
+static T* grow_typed(T*& ptr, size_t& cap, size_t need, size_t min_cap = 0) {
     if (need > cap) {
+        size_t alloc = need > min_cap ? need : min_cap;
         if (ptr) cudaFree(ptr);
-        cudaMalloc(&ptr, need * sizeof(T));
-        cap = need;
+        cudaMalloc(&ptr, alloc * sizeof(T));
+        cap = alloc;
     }
     return ptr;
 }
 
-static half* grow_h16(half*& ptr, size_t& cap, size_t need_elems) {
+static half* grow_h16(half*& ptr, size_t& cap, size_t need_elems, size_t min_cap = 0) {
     if (need_elems > cap) {
+        size_t alloc = need_elems > min_cap ? need_elems : min_cap;
         if (ptr) cudaFree(ptr);
-        cudaMalloc(&ptr, need_elems * sizeof(half));
-        cap = need_elems;
+        cudaMalloc(&ptr, alloc * sizeof(half));
+        cap = alloc;
     }
     return ptr;
 }
@@ -1630,11 +1647,18 @@ static int g_cu_flux_mode = 0;
 static const void* g_cu_i32_tag = nullptr;
 static const float* g_cu_i32_sw = nullptr;
 static const float* g_cu_i32_sx = nullptr;
+static const void* g_cu_hc_norm_f16 = nullptr;
+
+extern "C" void rad_cu_set_hc_norm_f16(const void* p) { g_cu_hc_norm_f16 = p; }
+extern "C" int rad_cu_consume_hc_norm_f16(const void* p) {
+    if (g_cu_hc_norm_f16 != nullptr && g_cu_hc_norm_f16 == p) { g_cu_hc_norm_f16 = nullptr; return 1; }
+    return 0;
+}
 
 extern "C" void rad_cu_set_flux_mode(int v) { g_cu_flux_mode = v; if (v == 0) g_cu_i32_tag = nullptr; }
 extern "C" int rad_cu_alloc_xi8(const void* xq, int k, int b, int8_t** out_xi8, float** out_sx) {
-    *out_xi8 = grow_typed(g_cu_tmp_xi8, g_cu_tmp_xi8_cap, (size_t)b * k);
-    *out_sx = grow_typed(g_cu_tmp_sx, g_cu_tmp_sx_cap, (size_t)b);
+    *out_xi8 = grow_typed(g_cu_tmp_xi8, g_cu_tmp_xi8_cap, (size_t)b * k, 4096ULL * 8192ULL);
+    *out_sx = grow_typed(g_cu_tmp_sx, g_cu_tmp_sx_cap, (size_t)b, 4096ULL);
     g_cu_xi8_tag = xq; g_cu_xi8_k = k; g_cu_xi8_b = b; return 1;
 }
 extern "C" int rad_cu_consume_i32_tag(const void* ptr, const float** out_sw, const float** out_sx) {
@@ -1645,6 +1669,46 @@ extern "C" void rad_cu_invalidate_xi8(const void* xq) { if (xq == nullptr || xq 
 
 extern "C" void rad_cu_vae_i8_cache_clear();
 extern "C" int rad_cu_f32_to_i8_row_launch(void* s_v, const float* x, int8_t* xi8, float* sx, int k, int b);
+extern "C" int rad_cuda_gemm_i8_scaled(void* s_v, const int8_t* W, const float* sw, const int8_t* X, const float* sx, float* Y, int n, int k, int b);
+extern "C" int rad_cuda_gemm_i8_smallb(void* s_v, const int8_t* W, const float* sw, const void* xq, float* Y, int n, int k, int b);
+extern "C" int rad_cuda_hc_up_collapse_i8(void* s_v, const int8_t* W, const float* sw, const int8_t* X, const float* sx, const float* norm_buf, float* dst, void* q8_out, int n_embd, int low_rank, int b, int write_q8, int norm_is_f16);
+
+extern "C" int rad_cu_get_q8_i8_cached(void* s_v, const uint8_t* w, int n, int k, const int8_t** out_w, const float** out_sw) {
+    if ((k & 31) != 0 || (size_t)n * (size_t)k > (64ULL << 20)) return 0;
+    auto it = g_cu_q4_i8_cache.find(w);
+    if (it != g_cu_q4_i8_cache.end()) { *out_w = it->second.w; *out_sw = it->second.sw; return 1; }
+    cudaStream_t s = (cudaStream_t)s_v;
+    cudaStreamCaptureStatus cstat = cudaStreamCaptureStatusNone;
+    if (cudaStreamIsCapturing(s, &cstat) == cudaSuccess && cstat != cudaStreamCaptureStatusNone) return 0;
+    CuW8Entry we;
+    if (get_q8_as_i8(s, w, n, k, we, true)) { *out_w = we.w; *out_sw = we.sw; return 1; }
+    return 0;
+}
+
+extern "C" int rad_cuda_try_hc_up_collapse_prefill(
+    void* s_v, const uint8_t* w_up, int is_q8, const void* xq,
+    const float* norm_buf, float* dst, void* q8_out,
+    int n_embd, int low_rank, int hc_mult, int b, int write_q8)
+{
+    if (hc_mult != 4 || b < 64 || (n_embd & 63) != 0 || (low_rank & 63) != 0) return 1;
+    cudaStream_t s = (cudaStream_t)s_v;
+    cudaStreamCaptureStatus cstat = cudaStreamCaptureStatusNone;
+    bool capturing = (cudaStreamIsCapturing(s, &cstat) == cudaSuccess && cstat != cudaStreamCaptureStatusNone);
+    if (capturing) {
+        if (g_cu_q4_i8_cache.find(w_up) == g_cu_q4_i8_cache.end() ||
+            g_cu_tmp_xi8_cap < (size_t)b * low_rank || g_cu_tmp_sx_cap < (size_t)b) return 1;
+    }
+    CuW8Entry we;
+    bool ok = is_q8 ? get_q8_as_i8(s, w_up, n_embd * 4, low_rank, we)
+                    : get_q4_as_i8(s, w_up, n_embd * 4, low_rank, we);
+    if (!ok) return 1;
+    int8_t* xi8 = grow_typed(g_cu_tmp_xi8, g_cu_tmp_xi8_cap, (size_t)b * low_rank);
+    float* sx = grow_typed(g_cu_tmp_sx, g_cu_tmp_sx_cap, (size_t)b);
+    cu_q8_1_to_i8_row_k<<<b, 256, 0, s>>>(reinterpret_cast<const q8_1_blk_ops*>(xq), xi8, sx, low_rank, b);
+    g_cu_xi8_tag = nullptr;
+    int norm_f16 = rad_cu_consume_hc_norm_f16(norm_buf);
+    return rad_cuda_hc_up_collapse_i8(s_v, we.w, we.sw, xi8, sx, norm_buf, dst, q8_out, n_embd, low_rank, b, write_q8, norm_f16);
+}
 
 int rad_quantize_q8_1(void* s_v, const float* x, void* y, int k, int b) {
     if (g_cu_flux_mode != 0 && b >= 64 && (k & 31) == 0) {
@@ -1702,11 +1766,15 @@ int rad_gemm_q4_0_wmma(void* s_v, const uint8_t* w, const void* xq, float* y, in
     if (b >= 64 && (k & 31) == 0 && (n & 3) == 0) {
         CuW8Entry we;
         if (get_q4_as_i8(s, w, n, k, we)) {
-            int8_t* xi8 = grow_typed(g_cu_tmp_xi8, g_cu_tmp_xi8_cap, (size_t)b * k);
-            float* sx = grow_typed(g_cu_tmp_sx, g_cu_tmp_sx_cap, (size_t)b);
+            int8_t* xi8 = grow_typed(g_cu_tmp_xi8, g_cu_tmp_xi8_cap, (size_t)b * k, 4096ULL * 8192ULL);
+            float* sx = grow_typed(g_cu_tmp_sx, g_cu_tmp_sx_cap, (size_t)b, 4096ULL);
             if (g_cu_xi8_tag != xq || g_cu_xi8_k != k || g_cu_xi8_b != b) {
-                cu_q8_1_to_i8_row_k<<<b, 128, 0, s>>>(reinterpret_cast<const q8_1_blk_ops*>(xq), xi8, sx, k, b);
+                cu_q8_1_to_i8_row_k<<<b, 256, 0, s>>>(reinterpret_cast<const q8_1_blk_ops*>(xq), xi8, sx, k, b);
                 g_cu_xi8_tag = xq; g_cu_xi8_k = k; g_cu_xi8_b = b;
+            }
+            if (!(g_cu_flux_mode != 0 && n >= 16384 && n <= 32768 && b >= 64) &&
+                rad_cuda_gemm_i8_scaled(s_v, we.w, we.sw, xi8, sx, y, n, k, b) == 0) {
+                return 0;
             }
             cublasHandle_t h = rad_cuda_cublas_handle(s);
             int32_t alpha_i = 1, beta_i = 0;
@@ -1752,6 +1820,12 @@ int rad_gemm_q4_0_sudot4(void* s_v, const uint8_t* w, const void* xq, float* y, 
 }
 int rad_gemm_q8_0_sudot4(void* s_v, const uint8_t* w, const void* xq, float* y, int n, int k, int b) {
     cudaStream_t s = (cudaStream_t)s_v;
+    cudaStreamCaptureStatus cstat = cudaStreamCaptureStatusNone;
+    bool capturing = (cudaStreamIsCapturing(s, &cstat) == cudaSuccess && cstat != cudaStreamCaptureStatusNone);
+    if (b >= 1 && b <= 16 && (k & 31) == 0) {
+        const int8_t* wi = nullptr; const float* sw = nullptr;
+        if (rad_cu_get_q8_i8_cached(s_v, w, n, k, &wi, &sw) && rad_cuda_gemm_i8_smallb(s_v, wi, sw, xq, y, n, k, b) == 0) return 0;
+    }
     if (b == 1) {
         cu_gemm_q8_0_dp4a_b1_k<<<dim3((n + 7) / 8), dim3(128), 0, s>>>(w, reinterpret_cast<const q8_1_blk_ops*>(xq), y, n, k);
         return 0;
@@ -1769,19 +1843,21 @@ int rad_gemm_q8_0_sudot4(void* s_v, const uint8_t* w, const void* xq, float* y, 
             default: cu_gemm_q8_0_dp4a_smallb_k<8><<<gr, dim3(128), 0, s>>>(w, xqp, y, n, k); return 0;
         }
     }
-    cudaStreamCaptureStatus cstat = cudaStreamCaptureStatusNone;
-    bool capturing = (cudaStreamIsCapturing(s, &cstat) == cudaSuccess && cstat != cudaStreamCaptureStatusNone);
-    bool cap_w8_ok = capturing && (b >= 64) && ((k & 31) == 0) && ((n & 3) == 0) && (g_cu_q4_i8_cache.find(w) != g_cu_q4_i8_cache.end()) && (g_cu_tmp_xi8_cap >= (size_t)b * k) && (g_cu_tmp_sx_cap >= (size_t)b);
-    if (b >= 64 && (!capturing || cap_w8_ok) && (k & 31) == 0 && (n & 3) == 0) {
+    bool cap_w8_ok = capturing && (b >= 17) && ((k & 31) == 0) && ((n & 3) == 0) && (g_cu_q4_i8_cache.find(w) != g_cu_q4_i8_cache.end()) && (g_cu_tmp_xi8_cap >= (size_t)b * k) && (g_cu_tmp_sx_cap >= (size_t)b);
+    if (b >= 17 && (!capturing || cap_w8_ok) && (k & 31) == 0 && (n & 3) == 0) {
         CuW8Entry we;
         if (get_q8_as_i8(s, w, n, k, we)) {
-            int8_t* xi8 = grow_typed(g_cu_tmp_xi8, g_cu_tmp_xi8_cap, (size_t)b * k);
-            float* sx = grow_typed(g_cu_tmp_sx, g_cu_tmp_sx_cap, (size_t)b);
+            int8_t* xi8 = grow_typed(g_cu_tmp_xi8, g_cu_tmp_xi8_cap, (size_t)b * k, 4096ULL * 8192ULL);
+            float* sx = grow_typed(g_cu_tmp_sx, g_cu_tmp_sx_cap, (size_t)b, 4096ULL);
             if (g_cu_xi8_tag != xq || g_cu_xi8_k != k || g_cu_xi8_b != b) {
-                cu_q8_1_to_i8_row_k<<<b, 128, 0, s>>>(reinterpret_cast<const q8_1_blk_ops*>(xq), xi8, sx, k, b);
+                cu_q8_1_to_i8_row_k<<<b, 256, 0, s>>>(reinterpret_cast<const q8_1_blk_ops*>(xq), xi8, sx, k, b);
                 g_cu_xi8_tag = xq;
                 g_cu_xi8_k = k;
                 g_cu_xi8_b = b;
+            }
+            if (!(g_cu_flux_mode != 0 && n >= 16384 && n <= 32768 && b >= 64) &&
+                rad_cuda_gemm_i8_scaled(s_v, we.w, we.sw, xi8, sx, y, n, k, b) == 0) {
+                return 0;
             }
             cublasHandle_t h = rad_cuda_cublas_handle(s);
             int32_t alpha_i = 1;
@@ -1858,64 +1934,33 @@ int rad_gemm_bf16(void* s_v, const uint16_t* w, const float* x, float* y, int n,
     cu_bf16_to_f16_k<<<(unsigned int)((nw + 255u) / 256u), 256, 0, s>>>(w, wh, nw);
     cu_f32_to_f16_k<<<(unsigned int)((nx + 255u) / 256u), 256, 0, s>>>(x, xh, nx);
     cublasHandle_t h = rad_cuda_cublas_handle(s);
-    float alpha = 1.0f;
-    float beta = 0.0f;
-    cublasGemmEx(
-        h, CUBLAS_OP_T, CUBLAS_OP_N,
-        n, b, k,
-        &alpha,
-        wh, CUDA_R_16F, k,
-        xh, CUDA_R_16F, k,
-        &beta,
-        y, CUDA_R_32F, n,
-        CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP);
+    float alpha = 1.0f, beta = 0.0f;
+    cublasGemmEx(h, CUBLAS_OP_T, CUBLAS_OP_N, n, b, k, &alpha, wh, CUDA_R_16F, k, xh, CUDA_R_16F, k, &beta, y, CUDA_R_32F, n, CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP);
     return 0;
 }
 int rad_cuda_try_gemm_f32_w16(void* s_v, const float* w, const float* x, float* y, int n, int k, int b);
 int rad_gemm_f32(void* s_v, const float* w, const float* x, float* y, int n, int k, int b) {
     cudaStream_t s = (cudaStream_t)s_v;
-    if (b <= 16 && rad_cuda_try_gemm_f32_w16(s_v, w, x, y, n, k, b) == 0) {
-        return 0;
-    }
-    if (b <= 64 || n <= 64) {
+    if (b <= 16 && rad_cuda_try_gemm_f32_w16(s_v, w, x, y, n, k, b) == 0) return 0;
+    if (b <= 64) {
         cu_gemm_f32_small_k<<<dim3((n + 3) / 4, b), dim3(128), 0, s>>>(w, x, y, n, k, b);
         return 0;
     }
     cublasHandle_t h = rad_cuda_cublas_handle(s);
-    float alpha = 1.0f;
-    float beta = 0.0f;
-    cublasGemmEx(
-        h, CUBLAS_OP_T, CUBLAS_OP_N,
-        n, b, k,
-        &alpha,
-        w, CUDA_R_32F, k,
-        x, CUDA_R_32F, k,
-        &beta,
-        y, CUDA_R_32F, n,
-        CUBLAS_COMPUTE_32F_FAST_TF32, CUBLAS_GEMM_DEFAULT_TENSOR_OP);
+    float alpha = 1.0f, beta = 0.0f;
+    cublasGemmEx(h, CUBLAS_OP_T, CUBLAS_OP_N, n, b, k, &alpha, w, CUDA_R_32F, k, x, CUDA_R_32F, k, &beta, y, CUDA_R_32F, n, CUBLAS_COMPUTE_32F_FAST_TF32, CUBLAS_GEMM_DEFAULT_TENSOR_OP);
     return 0;
 }
 int rad_gemm_q8_0(void* s_v, const uint8_t* w, const float* x, float* y, int n, int k, int b) {
     cudaStream_t s = (cudaStream_t)s_v;
-    size_t nblk = (size_t)(k >> 5);
-    size_t tot = (size_t)n * nblk;
+    size_t nblk = (size_t)(k >> 5), tot = (size_t)n * nblk, nx = (size_t)b * k;
     half* wh = grow_h16(g_cu_tmp_w, g_cu_tmp_w_cap, (size_t)n * k);
-    half* xh = grow_h16(g_cu_tmp_x, g_cu_tmp_x_cap, (size_t)b * k);
+    half* xh = grow_h16(g_cu_tmp_x, g_cu_tmp_x_cap, nx);
     cu_dequant_q8_0_to_f16_k<<<(unsigned int)((tot + 255u) / 256u), 256, 0, s>>>(w, wh, n, k);
-    size_t nx = (size_t)b * k;
     cu_f32_to_f16_k<<<(unsigned int)((nx + 255u) / 256u), 256, 0, s>>>(x, xh, nx);
     cublasHandle_t h = rad_cuda_cublas_handle(s);
-    float alpha = 1.0f;
-    float beta = 0.0f;
-    cublasGemmEx(
-        h, CUBLAS_OP_T, CUBLAS_OP_N,
-        n, b, k,
-        &alpha,
-        wh, CUDA_R_16F, k,
-        xh, CUDA_R_16F, k,
-        &beta,
-        y, CUDA_R_32F, n,
-        CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP);
+    float alpha = 1.0f, beta = 0.0f;
+    cublasGemmEx(h, CUBLAS_OP_T, CUBLAS_OP_N, n, b, k, &alpha, wh, CUDA_R_16F, k, xh, CUDA_R_16F, k, &beta, y, CUDA_R_32F, n, CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP);
     return 0;
 }
 int rad_gemm_f16_bias(void* s_v, const uint16_t* w, const float* bias, const float* x, float* y, int n, int k, int b) {
@@ -1924,73 +1969,27 @@ int rad_gemm_f16_bias(void* s_v, const uint16_t* w, const float* bias, const flo
     half* xh = grow_h16(g_cu_tmp_x, g_cu_tmp_x_cap, nx);
     cu_f32_to_f16_k<<<(unsigned int)((nx + 255u) / 256u), 256, 0, s>>>(x, xh, nx);
     cublasHandle_t h = rad_cuda_cublas_handle(s);
-    float alpha = 1.0f;
-    float beta = 0.0f;
-    cublasGemmEx(
-        h, CUBLAS_OP_T, CUBLAS_OP_N,
-        n, b, k,
-        &alpha,
-        w, CUDA_R_16F, k,
-        xh, CUDA_R_16F, k,
-        &beta,
-        y, CUDA_R_32F, n,
-        CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP);
-    if (bias) {
-        cu_add_bias_rows_k<<<dim3((n + 255) / 256, b), dim3(256), 0, s>>>(y, bias, n, b);
-    }
+    float alpha = 1.0f, beta = 0.0f;
+    cublasGemmEx(h, CUBLAS_OP_T, CUBLAS_OP_N, n, b, k, &alpha, w, CUDA_R_16F, k, xh, CUDA_R_16F, k, &beta, y, CUDA_R_32F, n, CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP);
+    if (bias) cu_add_bias_rows_k<<<dim3((n + 255) / 256, b), dim3(256), 0, s>>>(y, bias, n, b);
     return 0;
 }
-int rad_zero_f32(void* s_v, float* ptr, int n) {
-    cu_zero_f32_k<<<dim3((n + 255) / 256), dim3(256), 0, (cudaStream_t)s_v>>>(ptr, n);
-    return 0;
-}
-int rad_vec_add(void* s_v, const float* a, const float* b, float* y, int n) {
-    cu_vec_add_k<<<dim3((n + 255) / 256), dim3(256), 0, (cudaStream_t)s_v>>>(a, b, y, n);
-    return 0;
-}
-int rad_copy_f32(void* s_v, const float* src, float* dst, int n) {
-    cu_copy_f32_k<<<dim3((n + 255) / 256), dim3(256), 0, (cudaStream_t)s_v>>>(src, dst, n);
-    return 0;
-}
-int rad_softcap_argmax(void* s_v, float* logits, float cap, int n_unpadded, int* out_tok) {
-    cu_softcap_argmax_k<<<dim3(1), dim3(256), 0, (cudaStream_t)s_v>>>(logits, cap, n_unpadded, out_tok);
-    return 0;
-}
-int rad_layernorm_f32(void* s_v, const float* x, const float* w, const float* b, float* y, int n, int rows, float eps) {
-    cu_layernorm_f32_k<<<dim3(rows), dim3(256), 0, (cudaStream_t)s_v>>>(x, w, b, y, n, rows, eps);
-    return 0;
-}
-int rad_gelu_f32(void* s_v, float* x, size_t n) {
-    cu_gelu_f32_k<<<(unsigned int)((n + 255u) / 256u), 256, 0, (cudaStream_t)s_v>>>(x, n);
-    return 0;
-}
-int rad_ls_res_add_f32(void* s_v, float* x, const float* delta, const float* ls_w, int n, int rows) {
-    cu_ls_res_add_f32_k<<<dim3((n + 255) / 256, rows), dim3(256), 0, (cudaStream_t)s_v>>>(x, delta, ls_w, n, rows);
-    return 0;
-}
-int rad_vit_attn_f32(void* s_v, const float* q, const float* k, const float* v, float* o, int seq_len, int n_head, int dh) {
-    return rad_flux_bidir_attn(s_v, q, k, v, o, seq_len, n_head, dh);
-}
-int rad_vit_merge_2x2(void* s_v, const float* x, float* y, int grid_h, int grid_w, int c) {
-    cu_vit_merge_2x2_k<<<dim3(grid_w >> 1, grid_h >> 1), dim3(256), 0, (cudaStream_t)s_v>>>(x, y, grid_h, grid_w, c);
-    return 0;
-}
+int rad_zero_f32(void* s_v, float* ptr, int n) { cu_zero_f32_k<<<dim3((n + 255) / 256), dim3(256), 0, (cudaStream_t)s_v>>>(ptr, n); return 0; }
+int rad_vec_add(void* s_v, const float* a, const float* b, float* y, int n) { cu_vec_add_k<<<dim3((n + 255) / 256), dim3(256), 0, (cudaStream_t)s_v>>>(a, b, y, n); return 0; }
+int rad_copy_f32(void* s_v, const float* src, float* dst, int n) { cu_copy_f32_k<<<dim3((n + 255) / 256), dim3(256), 0, (cudaStream_t)s_v>>>(src, dst, n); return 0; }
+int rad_softcap_argmax(void* s_v, float* logits, float cap, int n_unpadded, int* out_tok) { cu_softcap_argmax_k<<<dim3(1), dim3(256), 0, (cudaStream_t)s_v>>>(logits, cap, n_unpadded, out_tok); return 0; }
+int rad_layernorm_f32(void* s_v, const float* x, const float* w, const float* b, float* y, int n, int rows, float eps) { cu_layernorm_f32_k<<<dim3(rows), dim3(256), 0, (cudaStream_t)s_v>>>(x, w, b, y, n, rows, eps); return 0; }
+int rad_gelu_f32(void* s_v, float* x, size_t n) { cu_gelu_f32_k<<<(unsigned int)((n + 255u) / 256u), 256, 0, (cudaStream_t)s_v>>>(x, n); return 0; }
+int rad_ls_res_add_f32(void* s_v, float* x, const float* delta, const float* ls_w, int n, int rows) { cu_ls_res_add_f32_k<<<dim3((n + 255) / 256, rows), dim3(256), 0, (cudaStream_t)s_v>>>(x, delta, ls_w, n, rows); return 0; }
+int rad_vit_attn_f32(void* s_v, const float* q, const float* k, const float* v, float* o, int seq_len, int n_head, int dh) { return rad_flux_bidir_attn(s_v, q, k, v, o, seq_len, n_head, dh); }
+int rad_vit_merge_2x2(void* s_v, const float* x, float* y, int grid_h, int grid_w, int c) { cu_vit_merge_2x2_k<<<dim3(grid_w >> 1, grid_h >> 1), dim3(256), 0, (cudaStream_t)s_v>>>(x, y, grid_h, grid_w, c); return 0; }
 int rad_cache_clear() {
     cudaDeviceSynchronize();
-    for (auto& kv : g_cu_q4_f16_cache) {
-        if (kv.second) cudaFree(kv.second);
-    }
-    g_cu_q4_f16_cache.clear();
-    g_cu_q4_f16_bytes = 0;
-    for (auto& kv : g_cu_q4_i8_cache) {
-        if (kv.second.w) cudaFree(kv.second.w);
-        if (kv.second.sw) cudaFree(kv.second.sw);
-    }
-    g_cu_q4_i8_cache.clear();
-    g_cu_q4_i8_bytes = 0;
-    g_cu_xi8_tag = nullptr;
-    g_cu_flux_mode = 0;
-    g_cu_i32_tag = nullptr;
+    for (auto& kv : g_cu_q4_f16_cache) if (kv.second) cudaFree(kv.second);
+    g_cu_q4_f16_cache.clear(); g_cu_q4_f16_bytes = 0;
+    for (auto& kv : g_cu_q4_i8_cache) { if (kv.second.w) cudaFree(kv.second.w); if (kv.second.sw) cudaFree(kv.second.sw); }
+    g_cu_q4_i8_cache.clear(); g_cu_q4_i8_bytes = 0;
+    g_cu_xi8_tag = nullptr; g_cu_flux_mode = 0; g_cu_i32_tag = nullptr;
     rad_cu_vae_i8_cache_clear();
     return 0;
 }

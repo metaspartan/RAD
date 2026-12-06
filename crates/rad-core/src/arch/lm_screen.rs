@@ -195,7 +195,7 @@ impl StandardLlm {
     pub fn can_screen_lm_head(&self, b: usize) -> bool {
         static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
         let en = *ENABLED.get_or_init(|| std::env::var("RAD_SCREEN_LM_HEAD").map(|v| v != "0").unwrap_or(true));
-        if !en || b == 0 || b > 16 || self.cfg.vocab_size < 65536 || (self.cfg.n_embd & 31) != 0 {
+        if !en || b == 0 || b > 32 || self.cfg.vocab_size < 65536 || (self.cfg.n_embd & 31) != 0 {
             return false;
         }
         matches!(self.lm_head.as_ref(), Some(h) if h.fmt == LinearFormat::Q8_0 && h.bias.is_none())

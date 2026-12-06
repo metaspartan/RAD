@@ -14,7 +14,7 @@ use tokio::sync::mpsc;
 use tokio_stream::wrappers::UnboundedReceiverStream;
 use crate::grammar;
 use crate::prompt::{apply_tool_loop_guard, canonical_tool_sig, convert_anthropic_request, detect_repeated_tool_loop, format_responses_input_with_tools};
-use crate::scheduler::collect_job;
+use crate::scheduler::{collect_job, collect_job_ext};
 use crate::types::*;
 
 fn max_tool_calls_per_turn() -> usize {
@@ -237,16 +237,18 @@ pub(crate) async fn models(State(st): State<Arc<AppState>>, headers: HeaderMap) 
         }));
     }
     if let Some(ref iw) = st.image_worker {
-        list.push(json!({
-            "id": iw.model_id,
-            "object": "model",
-            "created": now,
-            "owned_by": "rad",
-            "capabilities": {
-                "image_generation": true,
-                "image_editing": true
-            }
-        }));
+        for id in iw.model_ids() {
+            list.push(json!({
+                "id": id,
+                "object": "model",
+                "created": now,
+                "owned_by": "rad",
+                "capabilities": {
+                    "image_generation": true,
+                    "image_editing": true
+                }
+            }));
+        }
     }
     if let Some(ref aw) = st.audio_worker {
         list.push(json!({
@@ -284,7 +286,20 @@ pub(crate) async fn chat_completions(
     let def_max = if ui_cfg.override_sampling { ui_cfg.default_max_tokens } else { 4096 };
     let max_tokens = req.max_tokens.or(req.max_completion_tokens).unwrap_or(def_max).min(16384);
     let def_think = if ui_cfg.override_sampling { ui_cfg.default_thinking } else { false };
-    let enable_thinking = req.chat_template_kwargs.and_then(|k| k.enable_thinking).unwrap_or(def_think);
+    let effort_opt = req
+        .reasoning_effort
+        .as_deref()
+        .or_else(|| req.chat_template_kwargs.as_ref().and_then(|k| k.reasoning_effort.as_deref()));
+    let effort_enables_think = effort_opt
+        .map(|s| !matches!(s.trim().to_ascii_lowercase().as_str(), "off" | "none"))
+        .unwrap_or(false);
+    let enable_thinking = req
+        .chat_template_kwargs
+        .as_ref()
+        .and_then(|k| k.enable_thinking)
+        .unwrap_or(def_think || effort_enables_think);
+    let ignore_eos = req.ignore_eos.unwrap_or(false);
+    let cache_salt = hash_cache_salt(req.cache_salt.as_deref());
     let stream = req.stream.unwrap_or(false);
     let mut force_tool_json = false;
     let mut disable_tools = false;
@@ -307,7 +322,11 @@ pub(crate) async fn chat_completions(
     let base_seed = req.seed.unwrap_or_else(|| now_unix() ^ REQ_SEQ.load(Ordering::Relaxed));
     let extra_pen = req.presence_penalty.unwrap_or(0.0).max(req.frequency_penalty.unwrap_or(0.0)).clamp(0.0, 2.0);
     let eff_rep = req.repetition_penalty.unwrap_or_else(|| if extra_pen > 1e-4 { 1.0 + 0.15 * extra_pen } else { 1.0 });
-    let (loop_repeats, blocked_sigs) = detect_repeated_tool_loop(&req.messages);
+    let (loop_repeats, blocked_sigs) = if st.arch_kind == rad_core::ArchKind::Inkling2 {
+        detect_repeated_tool_loop(&req.messages)
+    } else {
+        (0, Vec::new())
+    };
     let mut sampling = grammar::SamplingParams {
         temperature: req.temperature.unwrap_or(if ui_cfg.override_sampling { ui_cfg.default_temperature } else { 0.0 }).max(0.0),
         top_p: req.top_p.unwrap_or(if ui_cfg.override_sampling { ui_cfg.default_top_p } else { 0.95 }).clamp(0.0, 1.0),
@@ -319,8 +338,10 @@ pub(crate) async fn chat_completions(
 
     let eff_tools = if disable_tools { None } else { req.tools.as_deref() };
     let (mut prompt, images, allowed_tools) =
-        crate::std_worker::format_prompt_for_arch_with_tools(st.arch_kind, &req.messages, eff_tools, initial_thinking);
-    apply_tool_loop_guard(&mut prompt, &mut sampling, loop_repeats);
+        crate::std_worker::format_prompt_for_arch_with_tools_effort(st.arch_kind, &req.messages, eff_tools, initial_thinking, effort_opt);
+    if st.arch_kind == rad_core::ArchKind::Inkling2 {
+        apply_tool_loop_guard(&mut prompt, &mut sampling, loop_repeats);
+    }
     if force_tool_json {
         let extra_text = if let Some(ref fn_name) = forced_tool_name {
             format!("You MUST invoke the `{fn_name}` tool now to complete the request.")
@@ -389,7 +410,7 @@ pub(crate) async fn chat_completions(
     if stream {
         let req_uid = st.ui.next_req_uid();
         let (tx, mut rx) = mpsc::unbounded_channel();
-        let in_flight = match st.dispatch(GenJob { req_uid, endpoint: "chat", prompt_ids, images, max_tokens, enable_thinking: initial_thinking, json_grammar, sampling, tx }) {
+        let in_flight = match st.dispatch(GenJob { req_uid, endpoint: "chat", prompt_ids, images, max_tokens, enable_thinking: initial_thinking, json_grammar, ignore_eos, cache_salt, echo_logprobs: false, sampling, tx }) {
             Ok(g) => InFlightGuard(g),
             Err(_) => {
                 st.metrics.requests_err.fetch_add(1, Ordering::Relaxed);
@@ -424,6 +445,7 @@ pub(crate) async fn chat_completions(
                         prompt_n_sse = prompt_n;
                         cached_n_sse = cached_n;
                     }
+                    GenEvent::PromptLogprobs(_) => {}
                     GenEvent::Token(t) => {
                         pred_n_sse += 1;
                         let deltas = parser.push_token(t, &tok);
@@ -632,8 +654,8 @@ pub(crate) async fn chat_completions(
     }
 
     let req_uid = st.ui.next_req_uid();
-    let (out_ids, prompt_n, cached_n, pp_ms, dec_ms, mut finish_reason) =
-        match collect_job(&st, req_uid, "chat", prompt_ids, images, max_tokens, initial_thinking, json_grammar, sampling).await {
+    let (out_ids, prompt_n, cached_n, pp_ms, dec_ms, mut finish_reason, _) =
+        match collect_job_ext(&st, req_uid, "chat", prompt_ids, images, max_tokens, initial_thinking, json_grammar, ignore_eos, cache_salt, false, sampling).await {
             Ok(v) => v,
             Err(e) => {
                 st.metrics.requests_err.fetch_add(1, Ordering::Relaxed);
@@ -720,36 +742,59 @@ pub(crate) async fn completions(
     if !check_auth_keys(&headers, &st.api_keys) {
         return (StatusCode::UNAUTHORIZED, Json(json!({"error":"unauthorized"}))).into_response();
     }
-    let model_id = req.model.unwrap_or_else(|| "inkling-2-mini".into());
+    let model_id = req.model.unwrap_or_else(|| st.model_name.clone());
     let max_tokens = req.max_tokens.unwrap_or(256).min(16384);
     let stream = req.stream.unwrap_or(false);
     let include_usage = req.stream_options.and_then(|s| s.include_usage).unwrap_or(false);
     let stop_seqs = req.stop.map(|s| s.into_vec()).unwrap_or_default();
+    let ignore_eos = req.ignore_eos.unwrap_or(false);
+    let cache_salt = hash_cache_salt(req.cache_salt.as_deref());
+    let want_echo = req.echo.unwrap_or(false);
+    let want_lp = req.logprobs.as_ref().map(|v| !v.is_null() && v.as_bool() != Some(false)).unwrap_or(false)
+        || req.prompt_logprobs.as_ref().map(|v| !v.is_null() && v.as_bool() != Some(false)).unwrap_or(false);
+    let echo_logprobs = want_echo && want_lp;
     let mut sampling = grammar::SamplingParams::greedy();
     if let Some(t) = req.temperature { sampling.temperature = t.max(0.0); }
     if let Some(p) = req.top_p { sampling.top_p = p.clamp(0.0, 1.0); }
     if let Some(k) = req.top_k { sampling.top_k = k; }
     if let Some(mp) = req.min_p { sampling.min_p = mp.clamp(0.0, 1.0); }
-    let prompts: Vec<String> = match req.prompt {
-        PromptInput::Single(s) => vec![s],
-        PromptInput::Batch(v) => v,
-    };
+    let mut prompt_id_batches: Vec<Vec<i32>> = Vec::new();
+    match req.prompt {
+        PromptInput::Single(s) => {
+            let enc = match st.tokenizer.encode(s, false) {
+                Ok(e) => e,
+                Err(e) => return (StatusCode::BAD_REQUEST, Json(json!({"error": format!("{e}")}))).into_response(),
+            };
+            prompt_id_batches.push(enc.get_ids().iter().map(|&x| x as i32).collect());
+        }
+        PromptInput::TokenIds(ids) => {
+            prompt_id_batches.push(ids);
+        }
+        PromptInput::Batch(v) => {
+            for s in v {
+                let enc = match st.tokenizer.encode(s, false) {
+                    Ok(e) => e,
+                    Err(e) => return (StatusCode::BAD_REQUEST, Json(json!({"error": format!("{e}")}))).into_response(),
+                };
+                prompt_id_batches.push(enc.get_ids().iter().map(|&x| x as i32).collect());
+            }
+        }
+        PromptInput::BatchTokenIds(vv) => {
+            prompt_id_batches = vv;
+        }
+    }
     let created = now_unix();
     let req_id = next_id("cmpl");
 
-    if stream && prompts.len() == 1 {
-        let enc = match st.tokenizer.encode(prompts[0].clone(), false) {
-            Ok(e) => e,
-            Err(e) => return (StatusCode::BAD_REQUEST, Json(json!({"error": format!("{e}")}))).into_response(),
-        };
-        let prompt_ids: Vec<i32> = enc.get_ids().iter().map(|&x| x as i32).collect();
+    if stream && prompt_id_batches.len() == 1 && !echo_logprobs {
+        let prompt_ids = prompt_id_batches.pop().unwrap();
         if prompt_ids.len() >= st.max_ctx {
             return (StatusCode::BAD_REQUEST, Json(json!({"error": format!("prompt has {} tokens which exceeds max_ctx {}", prompt_ids.len(), st.max_ctx)}))).into_response();
         }
         let max_tokens = max_tokens.min(st.max_ctx.saturating_sub(prompt_ids.len() + 1).max(1));
         let req_uid = st.ui.next_req_uid();
         let (tx, mut rx) = mpsc::unbounded_channel();
-        let in_flight = match st.dispatch(GenJob { req_uid, endpoint: "cmpl", prompt_ids, images: Vec::new(), max_tokens, enable_thinking: false, json_grammar: false, sampling, tx }) {
+        let in_flight = match st.dispatch(GenJob { req_uid, endpoint: "cmpl", prompt_ids, images: Vec::new(), max_tokens, enable_thinking: false, json_grammar: false, ignore_eos, cache_salt, echo_logprobs: false, sampling, tx }) {
             Ok(g) => InFlightGuard(g),
             Err(_) => {
                 st.metrics.requests_err.fetch_add(1, Ordering::Relaxed);
@@ -774,6 +819,7 @@ pub(crate) async fn completions(
                         prompt_n = pn;
                         cached_n = cn;
                     }
+                    GenEvent::PromptLogprobs(_) => {}
                     GenEvent::Token(t) => {
                         out_ids.push(t);
                         let cur = tok.decode(&out_ids, true).unwrap_or_default();
@@ -826,28 +872,30 @@ pub(crate) async fn completions(
             .into_response();
     }
 
-    let mut handles = Vec::with_capacity(prompts.len());
-    for pr in prompts {
-        let enc = match st.tokenizer.encode(pr, false) {
-            Ok(e) => e,
-            Err(e) => return (StatusCode::BAD_REQUEST, Json(json!({"error": format!("{e}")}))).into_response(),
-        };
-        let prompt_ids: Vec<i32> = enc.get_ids().iter().map(|&x| x as i32).collect();
+    let mut handles = Vec::with_capacity(prompt_id_batches.len());
+    for prompt_ids in prompt_id_batches {
+        if prompt_ids.len() >= st.max_ctx {
+            return (StatusCode::BAD_REQUEST, Json(json!({"error": format!("prompt has {} tokens which exceeds max_ctx {}", prompt_ids.len(), st.max_ctx)}))).into_response();
+        }
+        let eff_max = max_tokens.min(st.max_ctx.saturating_sub(prompt_ids.len() + 1).max(1));
         let st_c = st.clone();
         let req_uid = st.ui.next_req_uid();
+        let pids_copy = if echo_logprobs { prompt_ids.clone() } else { Vec::new() };
         handles.push(tokio::spawn(async move {
-            collect_job(&st_c, req_uid, "cmpl", prompt_ids, Vec::new(), max_tokens, false, false, sampling).await
+            let r = collect_job_ext(&st_c, req_uid, "cmpl", prompt_ids, Vec::new(), eff_max, false, false, ignore_eos, cache_salt, echo_logprobs, sampling).await;
+            (r, pids_copy)
         }));
     }
 
     let mut choices = Vec::with_capacity(handles.len());
     let mut total_prompt = 0usize;
+    let mut total_cached = 0usize;
     let mut total_pred = 0usize;
     let mut max_dec_ms = 0.0f64;
     for (idx, h) in handles.into_iter().enumerate() {
-        let res = match h.await {
-            Ok(Ok(v)) => v,
-            Ok(Err(e)) => {
+        let (res, pids_copy) = match h.await {
+            Ok((Ok(v), pc)) => (v, pc),
+            Ok((Err(e), _)) => {
                 st.metrics.requests_err.fetch_add(1, Ordering::Relaxed);
                 return (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({"error": e}))).into_response();
             }
@@ -857,18 +905,43 @@ pub(crate) async fn completions(
             }
         };
         st.metrics.requests_ok.fetch_add(1, Ordering::Relaxed);
-        let (out_ids, pn, _, _, dm, fr) = res;
+        let (out_ids, pn, cn, _, dm, fr, prompt_lps) = res;
         total_prompt += pn;
+        total_cached += cn;
         total_pred += out_ids.len();
         if dm > max_dec_ms {
             max_dec_ms = dm;
         }
-        let txt = st.tokenizer.decode(&out_ids, true).unwrap_or_default();
-        choices.push(json!({
-            "index": idx,
-            "text": txt,
-            "finish_reason": fr
-        }));
+        let mut txt = st.tokenizer.decode(&out_ids, true).unwrap_or_default();
+        if let Some(lps) = prompt_lps {
+            let p_u32: Vec<u32> = pids_copy.iter().map(|&x| x as u32).collect();
+            let p_txt = st.tokenizer.decode(&p_u32, false).unwrap_or_default();
+            txt = format!("{p_txt}{txt}");
+            let mut toks_out: Vec<String> = Vec::with_capacity(p_u32.len());
+            for &tid in &p_u32 {
+                toks_out.push(st.tokenizer.decode(&[tid], false).unwrap_or_default());
+            }
+            let mut lp_vals: Vec<serde_json::Value> = Vec::with_capacity(p_u32.len());
+            lp_vals.push(serde_json::Value::Null);
+            for lp in lps {
+                lp_vals.push(json!(lp));
+            }
+            choices.push(json!({
+                "index": idx,
+                "text": txt,
+                "logprobs": {
+                    "tokens": toks_out,
+                    "token_logprobs": lp_vals
+                },
+                "finish_reason": fr
+            }));
+        } else {
+            choices.push(json!({
+                "index": idx,
+                "text": txt,
+                "finish_reason": fr
+            }));
+        }
     }
 
     Json(json!({
@@ -880,7 +953,10 @@ pub(crate) async fn completions(
         "usage": {
             "prompt_tokens": total_prompt,
             "completion_tokens": total_pred,
-            "total_tokens": total_prompt + total_pred
+            "total_tokens": total_prompt + total_pred,
+            "prompt_tokens_details": {
+                "cached_tokens": total_cached
+            }
         },
         "timings": {
             "batch_size": choices.len(),
@@ -945,7 +1021,7 @@ pub(crate) async fn anthropic_messages(
     if stream {
         let req_uid = st.ui.next_req_uid();
         let (tx, mut rx) = mpsc::unbounded_channel();
-        let in_flight = match st.dispatch(GenJob { req_uid, endpoint: "messages", prompt_ids, images, max_tokens, enable_thinking, json_grammar: false, sampling, tx }) {
+        let in_flight = match st.dispatch(GenJob { req_uid, endpoint: "messages", prompt_ids, images, max_tokens, enable_thinking, json_grammar: false, ignore_eos: false, cache_salt: 0, echo_logprobs: false, sampling, tx }) {
             Ok(g) => InFlightGuard(g),
             Err(_) => {
                 st.metrics.requests_err.fetch_add(1, Ordering::Relaxed);
@@ -1000,6 +1076,7 @@ pub(crate) async fn anthropic_messages(
                             break;
                         }
                     }
+                    GenEvent::PromptLogprobs(_) => {}
                     GenEvent::Token(t) => {
                         pred_n_anth += 1;
                         if !started_msg {
@@ -1298,7 +1375,7 @@ pub(crate) async fn responses_http(
     if stream {
         let req_uid = st.ui.next_req_uid();
         let (tx, mut rx) = mpsc::unbounded_channel();
-        let in_flight = match st.dispatch(GenJob { req_uid, endpoint: "responses", prompt_ids, images, max_tokens, enable_thinking, json_grammar: false, sampling: grammar::SamplingParams::greedy(), tx }) {
+        let in_flight = match st.dispatch(GenJob { req_uid, endpoint: "responses", prompt_ids, images, max_tokens, enable_thinking, json_grammar: false, ignore_eos: false, cache_salt: 0, echo_logprobs: false, sampling: grammar::SamplingParams::greedy(), tx }) {
             Ok(g) => InFlightGuard(g),
             Err(_) => {
                 st.metrics.requests_err.fetch_add(1, Ordering::Relaxed);
@@ -1331,6 +1408,7 @@ pub(crate) async fn responses_http(
                         prompt_n = pn;
                         cached_n = cn;
                     }
+                    GenEvent::PromptLogprobs(_) => {}
                     GenEvent::Token(t) => {
                         for d in parser.push_token(t, &tok) {
                             match d {
@@ -1627,7 +1705,7 @@ pub(crate) async fn handle_ws(mut socket: WebSocket, st: Arc<AppState>) {
         let msg_id = next_id("msg");
         let req_uid = st.ui.next_req_uid();
         let (tx, mut rx) = mpsc::unbounded_channel();
-        let _guard = match st.dispatch(GenJob { req_uid, endpoint: "responses", prompt_ids, images, max_tokens, enable_thinking: false, json_grammar: false, sampling: grammar::SamplingParams::greedy(), tx }) {
+        let _guard = match st.dispatch(GenJob { req_uid, endpoint: "responses", prompt_ids, images, max_tokens, enable_thinking: false, json_grammar: false, ignore_eos: false, cache_salt: 0, echo_logprobs: false, sampling: grammar::SamplingParams::greedy(), tx }) {
             Ok(g) => InFlightGuard(g),
             Err(_) => {
                 st.metrics.requests_err.fetch_add(1, Ordering::Relaxed);
@@ -1656,6 +1734,7 @@ pub(crate) async fn handle_ws(mut socket: WebSocket, st: Arc<AppState>) {
                     cached_n = cn;
                     pp_ms = pm;
                 }
+                GenEvent::PromptLogprobs(_) => {}
                 GenEvent::Token(t) => {
                     for d in parser.push_token(t, &st.tokenizer) {
                         match d {

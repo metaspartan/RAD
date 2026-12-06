@@ -96,6 +96,7 @@ pub(crate) struct CliOpts {
     pub(crate) max_seqs: usize,
     pub(crate) max_tokens: usize,
     pub(crate) port: u16,
+    pub(crate) image_port: Option<u16>,
     pub(crate) gpus: String,
     pub(crate) tp: usize,
     pub(crate) use_spec: bool,
@@ -198,6 +199,7 @@ pub(crate) fn print_usage() {
     println!("      --ui-no-auth               Allow unauthenticated Web UI access when --api-key is set");
     println!("      --smart-unload             Auto-unload idle models to standby and reload on demand [env: RAD_SMART_UNLOAD=1]");
     println!("      --idle-unload-secs <N>     Idle timeout in seconds for smart unload [default: 300] [env: RAD_IDLE_UNLOAD_SECS]");
+    println!("      --image-port <PORT>        Optional secondary HTTP port for RAD image API [env: RAD_IMAGE_PORT]");
     println!("      --models-dir <DIR>         Directory scanned for local models in Web UI [env: RAD_MODELS_DIR]");
     println!("  -h, --help                     Show this help message");
 }
@@ -308,6 +310,7 @@ pub(crate) fn parse_cli() -> anyhow::Result<CliOpts> {
     let mut max_seqs: usize = std::env::var("RAD_MAX_SEQS").ok().and_then(|s| s.parse().ok()).unwrap_or(32);
     let mut max_tokens: usize = 256;
     let mut port: u16 = std::env::var("RAD_PORT").ok().and_then(|s| s.parse().ok()).unwrap_or(6733);
+    let mut image_port: Option<u16> = std::env::var("RAD_IMAGE_PORT").ok().and_then(|s| s.parse().ok());
     let mut gpus = std::env::var("RAD_GPUS").unwrap_or_default();
     let mut tp: usize = std::env::var("RAD_TP").ok().and_then(|s| s.parse().ok()).unwrap_or(1);
     let mut use_spec = std::env::var("RAD_SPEC").map(|v| v != "0").unwrap_or(true);
@@ -613,6 +616,10 @@ pub(crate) fn parse_cli() -> anyhow::Result<CliOpts> {
                 idle_unload_secs = args.get(idx).ok_or_else(|| anyhow::anyhow!("missing --idle-unload-secs value"))?.parse()?;
                 smart_unload = true;
             }
+            "--image-port" => {
+                idx += 1;
+                image_port = Some(args.get(idx).ok_or_else(|| anyhow::anyhow!("missing --image-port value"))?.parse()?);
+            }
             "--models-dir" => {
                 idx += 1;
                 models_dir = Some(args.get(idx).cloned().ok_or_else(|| anyhow::anyhow!("missing --models-dir value"))?);
@@ -851,6 +858,7 @@ pub(crate) fn parse_cli() -> anyhow::Result<CliOpts> {
         max_seqs,
         max_tokens,
         port,
+        image_port,
         gpus,
         tp,
         use_spec,
@@ -1533,6 +1541,8 @@ async fn main() -> anyhow::Result<()> {
         idle_unload_secs: opts.idle_unload_secs.clamp(15, 86400),
         ..ui_state::UiRuntimeSettings::default()
     };
+    let vram_swap = opts.smart_unload || (load_llm && opts.image_model.is_some());
+    let models_dir_for_img = models_dir.clone();
     let ui = Arc::new(ui_state::UiTelemetry::new(
         if load_llm { opts.model.clone() } else { String::new() },
         opts.image_model.clone(),
@@ -1547,6 +1557,7 @@ async fn main() -> anyhow::Result<()> {
         opts.ui_port,
         opts.ui_enabled,
     ));
+    ui.set_vram_swap(vram_swap);
 
     let mut image_worker: Option<Arc<ImageWorker>> = None;
     let mut fallback_tok_path: Option<String> = None;
@@ -1558,7 +1569,18 @@ async fn main() -> anyhow::Result<()> {
             opts.te_tokenizer.as_deref(),
         )?;
         fallback_tok_path = Some(te_tok_p.to_string_lossy().into_owned());
-        image_worker = Some(ImageWorker::spawn(dit_p, vae_p, te_p, te_tok_p, opts.prefer_q4, opts.lora.clone(), ui.clone())?);
+        let start_standby = load_llm && vram_swap;
+        image_worker = Some(ImageWorker::spawn(
+            dit_p,
+            vae_p,
+            te_p,
+            te_tok_p,
+            opts.prefer_q4,
+            opts.lora.clone(),
+            start_standby,
+            models_dir_for_img,
+            ui.clone(),
+        )?);
     }
 
     if fallback_tok_path.is_none() {
@@ -1653,7 +1675,7 @@ async fn main() -> anyhow::Result<()> {
                 });
             } else {
                 let loop_opts = build_loop_opts(&opts);
-                let engine = load_standard_with_adapters(&opts.model, opts.ctx, opts.prefer_q4, opts.lora.as_deref(), loop_opts.as_ref())?;
+                let mut engine = load_standard_with_adapters(&opts.model, opts.ctx, opts.prefer_q4, opts.lora.as_deref(), loop_opts.as_ref())?;
                 let ubt_path = opts.ubtree.as_deref().or(opts.dflash2.as_deref());
                 let ubt = if opts.use_spec && loop_opts.is_none() {
                     if let Some(up) = ubt_path {
@@ -1709,10 +1731,19 @@ async fn main() -> anyhow::Result<()> {
                 let vg = vocab_grammar
                     .get_or_insert_with(|| Arc::new(grammar::VocabGrammarTable::build(&tokenizer, engine.cfg.vocab_size)))
                     .clone();
+                if engine.max_batch >= 256 && engine.max_ctx > 280 && !cfg!(target_os = "macos") {
+                    let warm_toks = vec![1i32; 256];
+                    if let Ok(t0) = engine.prefill(&warm_toks) {
+                        let _ = engine.step(t0);
+                        engine.reset();
+                    }
+                }
+                let (ready_tx, ready_rx) = std::sync::mpsc::sync_channel::<()>(1);
                 std::thread::spawn(move || {
                     let _ = rad_hip::set_device(dev_id);
-                    run_standard_worker(engine, ubt, ubt_nodes, mtp, mtp_d, reload_spec, vg, sched_metrics, worker_ui, worker_model_name, job_rx);
+                    run_standard_worker(engine, ubt, ubt_nodes, mtp, mtp_d, reload_spec, vg, sched_metrics, worker_ui, worker_model_name, job_rx, ready_tx);
                 });
+                let _ = ready_rx.recv();
             }
             workers.push(WorkerHandle {
                 dev_id,
@@ -1856,6 +1887,16 @@ async fn main() -> anyhow::Result<()> {
         .layer(middleware::from_fn(cors_and_req_id))
         .with_state(state);
 
+    if let Some(img_port) = opts.image_port {
+        if img_port != opts.port {
+            let img_app = app.clone();
+            let img_listener = tokio::net::TcpListener::bind(("0.0.0.0", img_port)).await?;
+            eprintln!("rad image api listening on http://0.0.0.0:{img_port}");
+            tokio::spawn(async move {
+                let _ = axum::serve(img_listener, img_app).await;
+            });
+        }
+    }
     let listener = tokio::net::TcpListener::bind(("0.0.0.0", opts.port)).await?;
     axum::serve(listener, app).await?;
     Ok(())

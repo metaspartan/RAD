@@ -879,8 +879,8 @@ static size_t g_rocm_mid_qkv_cap = 0;
 
 static void* grow_rocm_buf(void*& ptr, size_t& cap, size_t need) {
     if (need > cap) {
-        if (ptr) (void)hipFree(ptr);
-        (void)hipMalloc(&ptr, need);
+        if (ptr) { (void)hipFree(ptr); ptr = nullptr; cap = 0; }
+        if (hipMalloc(&ptr, need) != hipSuccess) { ptr = nullptr; cap = 0; return nullptr; }
         cap = need;
     }
     return ptr;
@@ -1483,10 +1483,18 @@ int rad_vae_patchify_bn(hipStream_t s, const float* latents, const float* bn_mea
 }
 
 
+extern "C" void rad_rocm_flux_sage_clear();
 extern "C" void rad_rocm_flux_clear_f16_caches() {
     g_rocm_fa_qk_tag = nullptr;
+    rad_rocm_flux_sage_clear();
     for (auto& kv : g_rocm_vae_wf16) {
         if (kv.second) (void)hipFree(kv.second);
     }
     g_rocm_vae_wf16.clear();
+    if (g_rocm_im2col) { (void)hipFree(g_rocm_im2col); g_rocm_im2col = nullptr; g_rocm_im2col_cap = 0; }
+    if (g_rocm_y_hwc) { (void)hipFree(g_rocm_y_hwc); g_rocm_y_hwc = nullptr; g_rocm_y_hwc_cap = 0; }
+    if (g_rocm_gn_part) { (void)hipFree(g_rocm_gn_part); g_rocm_gn_part = nullptr; g_rocm_gn_part_cap = 0; }
+    if (g_rocm_gn_stat) { (void)hipFree(g_rocm_gn_stat); g_rocm_gn_stat = nullptr; g_rocm_gn_stat_cap = 0; }
+    if (g_rocm_mid_qkv) { (void)hipFree(g_rocm_mid_qkv); g_rocm_mid_qkv = nullptr; g_rocm_mid_qkv_cap = 0; }
+    if (g_rocm_fa_qkv) { (void)hipFree(g_rocm_fa_qkv); g_rocm_fa_qkv = nullptr; g_rocm_fa_qkv_cap = 0; }
 }

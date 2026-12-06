@@ -358,8 +358,9 @@ impl HcState {
         let low_q_ptr = self.mix_buf.ptr;
         let max_hc_b = 16;
         let mut dn_fused_done = false;
-        if dn_q && up_q && b >= 1 && b <= max_hc_b && self.hc_mult <= 4 && sub.down.fmt == LinearFormat::Q4_0 && sub.up.fmt == LinearFormat::Q4_0 && sub.down.bias.is_none() && sub.up.bias.is_none() {
+        if dn_q && up_q && b >= 1 && b <= max_hc_b && self.hc_mult <= 4 && matches!(sub.down.fmt, LinearFormat::Q4_0 | LinearFormat::Q8_0) && matches!(sub.up.fmt, LinearFormat::Q4_0 | LinearFormat::Q8_0) && sub.down.bias.is_none() && sub.up.bias.is_none() {
             let inj_g_ptr = if sub.fused_inject { self.inject_g_buf.ptr as *mut f32 } else { std::ptr::null_mut() };
+            let hm_arg = if sub.down.fmt == LinearFormat::Q8_0 { -(self.hc_mult as i32) } else { self.hc_mult as i32 };
             dn_fused_done = unsafe {
                 ops_ext::rad_llm_hc_down_silu_inject_q4(
                     s,
@@ -370,7 +371,7 @@ impl HcState {
                     sub.down.n_out as i32,
                     sub.low_rank as i32,
                     sub.down.n_in as i32,
-                    self.hc_mult as i32,
+                    hm_arg,
                     b as i32,
                     if sub.fused_inject { 1 } else { 0 },
                 ) == 0
@@ -386,7 +387,9 @@ impl HcState {
                 sub.down.matmul(s, self.norm_buf.ptr as *const f32, xq_ptr, self.low_buf.ptr as *mut f32, b)?;
             }
             let inj_g_ptr = if sub.fused_inject { self.inject_g_buf.ptr as *mut f32 } else { std::ptr::null_mut() };
-            let use_sep_q = up_q && b >= 1 && b <= max_hc_b && self.hc_mult <= 4 && sub.up.fmt == LinearFormat::Q4_0 && sub.up.bias.is_none();
+            let use_sep_q = up_q && self.hc_mult <= 4 && sub.up.bias.is_none()
+                && ((b >= 1 && b <= max_hc_b && matches!(sub.up.fmt, LinearFormat::Q4_0 | LinearFormat::Q8_0))
+                    || (b >= 64 && self.hc_mult == 4 && matches!(sub.up.fmt, LinearFormat::Q4_0 | LinearFormat::Q8_0) && (self.n_embd & 63) == 0 && (sub.low_rank & 63) == 0));
             if use_sep_q {
                 up_in_q_ptr = low_q_ptr;
             }
@@ -406,7 +409,11 @@ impl HcState {
             }
         }
         let mut up_col_done = false;
-        if up_q && b >= 1 && b <= max_hc_b && self.hc_mult <= 4 && sub.up.fmt == LinearFormat::Q4_0 && sub.up.bias.is_none() {
+        let can_up_col = up_q && self.hc_mult <= 4 && sub.up.bias.is_none()
+            && ((b >= 1 && b <= max_hc_b && matches!(sub.up.fmt, LinearFormat::Q4_0 | LinearFormat::Q8_0))
+                || (b >= 64 && self.hc_mult == 4 && matches!(sub.up.fmt, LinearFormat::Q4_0 | LinearFormat::Q8_0) && (self.n_embd & 63) == 0 && (sub.low_rank & 63) == 0));
+        if can_up_col {
+            let hm_arg = if sub.up.fmt == LinearFormat::Q8_0 { -(self.hc_mult as i32) } else { self.hc_mult as i32 };
             up_col_done = unsafe {
                 ops_ext::rad_llm_hc_up_collapse_q4(
                     s,
@@ -417,7 +424,7 @@ impl HcState {
                     xq_ptr,
                     self.n_embd as i32,
                     sub.low_rank as i32,
-                    self.hc_mult as i32,
+                    hm_arg,
                     b as i32,
                     if out_q { 1 } else { 0 },
                 ) == 0
@@ -444,6 +451,22 @@ impl HcState {
             }
         }
         Ok(out_q)
+    }
+
+    pub fn sync_prefill_bf16(&self, s: HipStream, b: usize, li: usize, n_layers: usize, allow: bool, active: &mut bool) {
+        let want = allow && b >= 64 && self.hc_mult == 4 && n_layers > 2 && li >= 1 && li + 1 < n_layers;
+        if want && !*active {
+            if unsafe { ops_ext::rad_llm_hc_streams_bf16(s, self.streams.ptr as *mut f32, (b * self.hc_mult * self.n_embd) as i32, 1) } == 0 {
+                *active = true;
+            }
+        } else if !want && *active {
+            unsafe { ops_ext::rad_llm_hc_streams_bf16(s, self.streams.ptr as *mut f32, (b * self.hc_mult * self.n_embd) as i32, 0); }
+            *active = false;
+        }
+    }
+
+    pub fn clear_prefill_bf16(&self, s: HipStream) {
+        unsafe { ops_ext::rad_llm_hc_streams_bf16(s, std::ptr::null_mut(), 0, 0); }
     }
 
     pub fn pre_sublayer(
@@ -778,6 +801,9 @@ pub struct StackedMoeFfn {
     pub w_gate_exps: DevBuf,
     pub w_up_exps: DevBuf,
     pub w_down_exps: DevBuf,
+    pub w_gate_s2: Option<DevBuf>,
+    pub w_up_s2: Option<DevBuf>,
+    pub w_down_s2: Option<DevBuf>,
     pub n_expert: usize,
     pub n_ff_exp: usize,
     pub shared: Option<DenseMlp>,
@@ -798,10 +824,11 @@ impl StackedMoeScratch {
     pub fn new(max_batch: usize, topk: usize, n_ff_exp: usize) -> Result<Self> {
         let pairs = max_batch.max(1) * topk.max(1);
         let nblk = (n_ff_exp / 32).max(1);
+        let act_bytes = (pairs * nblk * 40).max(pairs * n_ff_exp.max(32) * 2);
         Ok(Self {
             d_itop: dev_alloc(pairs * 4)?,
             d_wtop: dev_alloc(pairs * 4)?,
-            d_act_q8: dev_alloc(pairs * nblk * 40)?,
+            d_act_q8: dev_alloc(act_bytes)?,
             d_act_exps: dev_alloc(1024 * 4)?,
             d_exp_offsets: dev_alloc(1025 * 4)?,
             d_exp_pairs: dev_alloc(pairs * 4)?,
@@ -858,6 +885,9 @@ pub fn load_stacked_moe_gguf(
         w_gate_exps,
         w_up_exps,
         w_down_exps,
+        w_gate_s2: None,
+        w_up_s2: None,
+        w_down_s2: None,
         n_expert,
         n_ff_exp,
         shared,
@@ -917,6 +947,7 @@ pub fn load_stacked_moe_hf(
         ])
         .and_then(|n| src.load_f32_dev(n).ok());
     let mut tfq_shared: Option<DenseMlp> = None;
+    let mut nvfp4_s2: Option<(DevBuf, DevBuf, DevBuf)> = None;
     let (w_gate_exps, w_up_exps, w_down_exps, n_expert, n_ff_exp, _) =
         if let Some(tfq) = src.tfq_index().filter(|t| t.has_layer(li)) {
             let n_exp = if cfg.n_expert > 0 { cfg.n_expert } else { router.n_out };
@@ -945,8 +976,22 @@ pub fn load_stacked_moe_hf(
             )?
         } else {
             let n_exp = if cfg.n_expert > 0 { cfg.n_expert } else { router.n_out };
-            src.load_safetensors_experts_unfused_q4(&format!("{p}.mlp.experts"), n_exp)?
+            let exp_pref = format!("{p}.mlp.experts");
+            let is_nv = unsafe { ops_ext::rad_llm_moe_nvfp4_supported() != 0 }
+                && src.has_tensor(&format!("{exp_pref}.0.gate_proj.weight_scale"))
+                && src.has_tensor(&format!("{exp_pref}.0.gate_proj.weight_scale_2"));
+            if is_nv {
+                let (wg, wu, wd, sg, su, sd, ne, nff, nemb) = src.load_safetensors_experts_unfused_nvfp4(&exp_pref, n_exp)?;
+                nvfp4_s2 = Some((sg, su, sd));
+                (wg, wu, wd, ne, nff, nemb)
+            } else {
+                src.load_safetensors_experts_unfused_q4(&exp_pref, n_exp)?
+            }
         };
+    let (w_gate_s2, w_up_s2, w_down_s2) = match nvfp4_s2 {
+        Some((sg, su, sd)) => (Some(sg), Some(su), Some(sd)),
+        None => (None, None, None),
+    };
     let shared = if let Some(sh) = tfq_shared {
         Some(sh)
     } else if src.has_tensor(&format!("{p}.mlp.shared_expert.gate_proj.weight")) {
@@ -972,6 +1017,9 @@ pub fn load_stacked_moe_hf(
         w_gate_exps,
         w_up_exps,
         w_down_exps,
+        w_gate_s2,
+        w_up_s2,
+        w_down_s2,
         n_expert,
         n_ff_exp,
         shared,
@@ -1024,6 +1072,87 @@ pub fn run_stacked_moe_routed(
             if cfg.moe_norm_topk { 1 } else { 0 },
             cfg.moe_router_scale,
         );
+        if let (Some(sg), Some(su), Some(sd)) = (&moe.w_gate_s2, &moe.w_up_s2, &moe.w_down_s2) {
+            if b >= group_min_b && moe.n_expert <= 1024 {
+                let total_pairs = (b as i32) * topk;
+                ops_ext::rad_llm_moe_group_experts(
+                    s,
+                    sc.d_itop.ptr as *const i32,
+                    sc.d_act_exps.ptr as *mut i32,
+                    sc.d_exp_offsets.ptr as *mut i32,
+                    sc.d_exp_pairs.ptr as *mut i32,
+                    sc.d_n_act.ptr as *mut i32,
+                    moe.n_expert as i32,
+                    total_pairs,
+                );
+                ops_ext::rad_llm_moe_gu_act_grouped_nvfp4(
+                    s,
+                    moe.w_gate_exps.ptr as *const u8,
+                    moe.w_up_exps.ptr as *const u8,
+                    sg.ptr as *const f32,
+                    su.ptr as *const f32,
+                    norm_buf.ptr as *const f32,
+                    sc.d_act_exps.ptr as *const i32,
+                    sc.d_exp_offsets.ptr as *const i32,
+                    sc.d_exp_pairs.ptr as *const i32,
+                    sc.d_n_act.ptr as *const i32,
+                    sc.d_act_q8.ptr,
+                    moe.n_ff_exp as i32,
+                    n_embd,
+                    topk,
+                    moe.n_expert as i32,
+                    total_pairs,
+                    act_i,
+                );
+                ops_ext::rad_llm_moe_dn_grouped_nvfp4(
+                    s,
+                    moe.w_down_exps.ptr as *const u8,
+                    sd.ptr as *const f32,
+                    sc.d_act_q8.ptr,
+                    sc.d_wtop.ptr as *const f32,
+                    sc.d_act_exps.ptr as *const i32,
+                    sc.d_exp_offsets.ptr as *const i32,
+                    sc.d_exp_pairs.ptr as *const i32,
+                    sc.d_n_act.ptr as *const i32,
+                    out_buf.ptr as *mut f32,
+                    n_embd,
+                    moe.n_ff_exp as i32,
+                    topk,
+                    moe.n_expert as i32,
+                    total_pairs,
+                );
+            } else {
+                ops_ext::rad_llm_moe_gu_act_nvfp4(
+                    s,
+                    moe.w_gate_exps.ptr as *const u8,
+                    moe.w_up_exps.ptr as *const u8,
+                    sg.ptr as *const f32,
+                    su.ptr as *const f32,
+                    norm_buf.ptr as *const f32,
+                    sc.d_itop.ptr as *const i32,
+                    sc.d_act_q8.ptr,
+                    moe.n_ff_exp as i32,
+                    n_embd,
+                    topk,
+                    b as i32,
+                    act_i,
+                );
+                ops_ext::rad_llm_moe_dn_nvfp4(
+                    s,
+                    moe.w_down_exps.ptr as *const u8,
+                    sd.ptr as *const f32,
+                    sc.d_act_q8.ptr,
+                    sc.d_itop.ptr as *const i32,
+                    sc.d_wtop.ptr as *const f32,
+                    out_buf.ptr as *mut f32,
+                    n_embd,
+                    moe.n_ff_exp as i32,
+                    topk,
+                    b as i32,
+                );
+            }
+            return Ok(());
+        }
         if !xq_ready || router_clobbers_xq {
             ops::rad_quantize_q8_1(s, norm_buf.ptr as *const f32, xq_buf.ptr, n_embd, b as i32);
         }

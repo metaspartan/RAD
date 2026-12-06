@@ -2,7 +2,32 @@
 
 ![Inkling-2-Mini + DFlash 2: RAD vs. Other Engines Across Hardware](../assets/rad_hardware_overview.svg)
 
-## Cross-Platform `1M`-Context & Long-Context Multi-User Scaling (`v0.62.0`)
+## NVIDIA DGX Spark (`sm_121a` Blackwell): `v0.63.0` SparkModelBench (`Qwen4-35B-A3B`)
+
+Full zero-env-var 7-lane [SparkModelBench](https://enntity.github.io/sparkmodelbench/?model=Qwen4-35B-A3B) run ([PR #8](https://github.com/Enntity/sparkmodelbench/pull/8)) on a single **NVIDIA DGX Spark (`GB10`, 128 GB, TP=1)** using `rad serve --model qwen4-35b-a3b-nvfp4 --dflash2 qwen4-35b-a3b-dflash2 --ctx 262144`:
+
+- **SparkIndex `87.3`** (**#2 overall** out of 25 entries, **#1 native zero-dependency engine** ahead of SparkQwen 0.9.0 `86.6`, Atlas PR #483 `83.7`, SGLang 0.5.24 `81.2`, Basalt `69.9`, TensorFold `63.2`, and llama.cpp `54.2`).
+- **Key `v0.63.0` Blackwell CUDA optimizations**:
+  1. **Native Blackwell `mxf4nvf4` Tensor Core MoE (`ldmatrix.x4`)** with `WMMA_THR=80` keeping single-stream `K=8` DFlash 2 verify on exact FP32-activation grouped kernels while `C2`/`C4`/`C8`/prefill execute on hardware FP4 Tensor Cores.
+  2. **BF16 Hyper-Connection `streams` Fast Path**: Halves `hc.streams` DRAM bandwidth across prefill layers `1..38` with dedicated scratch buffers (`+200 tok/s` across all depths, zero NLL drift).
+  3. **Register-Only 2-Block/SM Chunk-32 GDN State WMMA**: Cuts shared memory from `71.7 KB -> 38.9 KB` (`0` spills, `128` regs) for 2 blocks/SM occupancy.
+  4. **INT8 QSA + `ldmatrix.x4` Sparse Attention**: Scoped `QG=16` (`8192` union stride) to pure-dense pools while keeping 2-block/SM `QG=8 + ldmatrix.x4` for sparse `> 2K` pools.
+  5. **Single-Pass Register-Only Q2U LM-Head Screening (`b=17..32`) + Exact Q8_0 Control-Token Rescoring**: Reads the `127 MB` Q2U LM head once instead of twice for `C4`/`C8` (`0` spills, `0 B` stack frame) and unconditionally rescores clustered Qwen4 control tokens in exact `Q8_0`.
+  6. **Pre-Warmed Startup Barrier**: Binds HTTP `/health` only after single-stream and multi-stream UBTree/DFlash 2 CUDA graphs finish warming, eliminating cold first-request latency spikes.
+
+| SparkModelBench Pillar / Lane | `RAD v0.63.0` (Zero-Env-Var) | Details |
+| --- | ---: | --- |
+| **SparkIndex Composite** | **`87.3 / 100`** | **#2 overall / #1 native engine** (beats SparkQwen `86.6`, SGLang `81.2`, Basalt `69.9`, TensorFold `63.2`, llama.cpp `54.2`) |
+| **Quality & Output Gates** | **`21.3 / 25.0`** | **`10/12`** RigMark Quality (`4/4` coding incl. both Go `gofmt` tasks + `long-context-retrieval`) · `14/15` decode gates |
+| **Long-Context Recall & Fidelity** | **`19.9 / 20.0`** | **`24/24`** 2-hop needles (`16K-128K`) · `short = 1.33355`, **`32K = 0.61971`** nats/tok (`0` non-finite) |
+| **Interactive Decode** | **`11.1 / 12.0`** | **`155.62`** code / **`98.68`** prose / **`248.77`** structured tok/s (**`156.3` GM**, beats SparkQwen `9.3` & vLLM `10.9`) |
+| **Multi-Stream Concurrency** | **`6.1 / 8.0`** | **`110.75`** C1 / **`175.69`** C2 / **`240.54`** C4 / **`312.25`** C8 agg tok/s (peak **`337.4`**) |
+| **Long-Context Prefill & Replay** | **`12.0 / 15.0`** | **`4,403`** (`8K`) / **`4,477`** (`32K`) / **`4,356`** (`64K`) / **`4,192`** (`128K`) tok/s cold · **`0.04 s`** replay (**`2.90M tok/s`** @ 128K) |
+| **Staggered C4** | **`16.8 / 20.0`** | **`26.94 s`** median wall · **`1.16 s`** max visible gap · `100%` complete |
+
+---
+
+## Cross-Platform `1M`-Context & Long-Context Multi-User Scaling (`v0.62.0` - `v0.63.0`)
 
 ### Qwen4-35B-A3B Across All 4 Hardware Platforms (`0.6K` to `1,030K` Tokens, Zero Prefix Cache)
 

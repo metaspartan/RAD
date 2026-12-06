@@ -11,6 +11,7 @@ pub mod q4hc;
 pub mod qsa;
 pub mod standard;
 pub mod standard_multi;
+pub mod standard_multi_spec;
 pub mod standard_tree;
 
 pub use config::{ActKind, ArchKind, LlmConfig};

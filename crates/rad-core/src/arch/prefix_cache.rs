@@ -7,6 +7,7 @@ use crate::weights::{dev_alloc, dev_copy_to_host};
 
 pub struct StdPrefixSnap {
     pub tokens: Vec<i32>,
+    pub kv_in_place: bool,
     pub kv_k: Vec<Vec<u8>>,
     pub kv_v: Vec<Vec<u8>>,
     pub conv_states: Vec<Option<Vec<u8>>>,
@@ -25,8 +26,12 @@ pub struct StdPrefixSnap {
 
 impl StandardLlm {
     pub fn save_prefix_snapshot(&self, tokens: &[i32], d_last_hid: *const f32) -> Result<StdPrefixSnap> {
+        self.save_prefix_snapshot_ext(tokens, d_last_hid, false)
+    }
+
+    pub fn save_prefix_snapshot_ext(&self, tokens: &[i32], d_last_hid: *const f32, kv_in_place: bool) -> Result<StdPrefixSnap> {
         let n = tokens.len();
-        let (kb, vb) = Self::kv_layer_bytes(n, self.cfg.n_head_kv, self.cfg.head_dim, self.kv_tq_bits);
+        let (kb, vb) = if kv_in_place { (0, 0) } else { Self::kv_layer_bytes(n, self.cfg.n_head_kv, self.cfg.head_dim, self.kv_tq_bits) };
         unsafe {
             rad_hip::hipStreamSynchronize(self.stream);
         }
@@ -133,8 +138,8 @@ impl StandardLlm {
             let tail_start = n_pools * qsa.kpool;
             let tail_n = n - tail_start;
             let tok_b = qsa.idx_dim * 2;
-            let pool_q_b = n_pools * qsa.idx_dim;
-            let pool_s_b = n_pools * 4;
+            let pool_q_b = if kv_in_place { 0 } else { n_pools * qsa.idx_dim };
+            let pool_s_b = if kv_in_place { 0 } else { n_pools * 4 };
             let s_off = qsa.pool_cap * qsa.idx_dim;
             for kvl_opt in &qsa.kv {
                 if let Some(ref kvl) = kvl_opt {
@@ -173,6 +178,7 @@ impl StandardLlm {
         }
         Ok(StdPrefixSnap {
             tokens: tokens.to_vec(),
+            kv_in_place,
             kv_k,
             kv_v,
             conv_states,
@@ -356,7 +362,7 @@ impl StandardLlm {
                 saved_cp = Some((t_snap, m_snap));
             }
             if turn_checkpoint_pos == Some(off) && off < total && checkpoint_pos != Some(off) {
-                let t_snap = self.save_prefix_snapshot(&tokens[..off], d_prev_hid.ptr as *const f32)?;
+                let t_snap = self.save_prefix_snapshot_ext(&tokens[..off], d_prev_hid.ptr as *const f32, true)?;
                 let m_snap = if let Some(md) = mtp.as_deref() {
                     Some(md.save_prefix_snapshot(off.saturating_sub(1))?)
                 } else {
@@ -446,8 +452,8 @@ impl StandardLlm {
                 saved_cp = Some((t_snap, u_snap));
             }
             if turn_checkpoint_pos == Some(off) && off < total && checkpoint_pos != Some(off) {
-                let t_snap = self.save_prefix_snapshot(&tokens[..off], std::ptr::null())?;
-                let u_snap = dr.save_prefix_snapshot(off)?;
+                let t_snap = self.save_prefix_snapshot_ext(&tokens[..off], std::ptr::null(), true)?;
+                let u_snap = dr.save_prefix_snapshot_in_place(off);
                 saved_turn = Some((t_snap, u_snap));
             }
         }

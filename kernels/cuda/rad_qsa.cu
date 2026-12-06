@@ -74,8 +74,8 @@ static bool cqsa_ensure_union(cudaStream_t s, size_t n_grps) {
     if (cqsa_is_capturing(s)) return false;
     if (g_cqsa_union) (void)cudaFree(g_cqsa_union);
     if (g_cqsa_union_cnt) (void)cudaFree(g_cqsa_union_cnt);
-    size_t ag = n_grps < 256u ? 256u : n_grps;
-    if (cudaMalloc(&g_cqsa_union, ag * 4096u * sizeof(uint32_t)) != cudaSuccess) {
+    size_t ag = n_grps < 1024u ? 1024u : n_grps;
+    if (cudaMalloc(&g_cqsa_union, ag * 8192u * sizeof(uint32_t)) != cudaSuccess) {
         g_cqsa_union = nullptr; g_cqsa_union_cnt = nullptr; g_cqsa_union_grps = 0; return false;
     }
     if (cudaMalloc(&g_cqsa_union_cnt, ag * sizeof(int)) != cudaSuccess) {
@@ -946,6 +946,74 @@ __global__ void rad_cuda_qsa_group_union8_k(
     if (tid == 0) grp_union_cnt[grp] = (int)(sm_cnt < 4096u ? sm_cnt : 4096u);
 }
 
+__global__ void rad_cuda_qsa_group_union16_k(
+    const int* __restrict__ top_blocks,
+    const int* __restrict__ n_sel,
+    uint32_t* __restrict__ grp_union,
+    int* __restrict__ grp_union_cnt,
+    int b_cnt, int top_k_blocks
+) {
+    int grp = blockIdx.x;
+    int t0 = grp * 16;
+    int tid = threadIdx.x;
+    if (t0 >= b_cnt) return;
+    int ng = min(16, b_cnt - t0);
+    __shared__ int sm_dense;
+    if (tid == 0) {
+        int d = 0;
+        for (int g = 0; g < ng; ++g) if (n_sel[t0 + g] <= 0) { d = 1; break; }
+        sm_dense = d;
+    }
+    __syncthreads();
+    if (sm_dense) {
+        if (tid == 0) grp_union_cnt[grp] = -1;
+        return;
+    }
+    __shared__ uint32_t sm_ht[8192];
+    __shared__ uint32_t sm_cnt;
+    __shared__ int sm_ovf;
+    for (int i = tid; i < 8192; i += 256) sm_ht[i] = 0xFFFFFFFFu;
+    if (tid == 0) { sm_cnt = 0u; sm_ovf = 0; }
+    __syncthreads();
+    for (int g = 0; g < ng; ++g) {
+        int ns = n_sel[t0 + g];
+        const int* src = top_blocks + (size_t)(t0 + g) * (size_t)top_k_blocks;
+        uint32_t bit = 1u << (uint32_t)g;
+        for (int i = tid; i < ns; i += 256) {
+            uint32_t blk = (uint32_t)src[i];
+            uint32_t key = blk << 16;
+            uint32_t h = (blk * 2654435761u) & 8191u;
+            bool ok = false;
+            for (int step = 0; step < 8192; ++step) {
+                uint32_t slot = (h + (uint32_t)step) & 8191u;
+                uint32_t cur = sm_ht[slot];
+                if ((cur & 0xFFFF0000u) == key) { atomicOr(&sm_ht[slot], bit); ok = true; break; }
+                if (cur == 0xFFFFFFFFu) {
+                    uint32_t old = atomicCAS(&sm_ht[slot], 0xFFFFFFFFu, key | bit);
+                    if (old == 0xFFFFFFFFu) { ok = true; break; }
+                    if ((old & 0xFFFF0000u) == key) { atomicOr(&sm_ht[slot], bit); ok = true; break; }
+                }
+            }
+            if (!ok) atomicExch(&sm_ovf, 1);
+        }
+    }
+    __syncthreads();
+    if (sm_ovf) {
+        if (tid == 0) grp_union_cnt[grp] = -1;
+        return;
+    }
+    uint32_t* out_u = grp_union + (size_t)grp * 8192u;
+    for (int i = tid; i < 8192; i += 256) {
+        uint32_t v = sm_ht[i];
+        if (v != 0xFFFFFFFFu) {
+            uint32_t idx = atomicAdd(&sm_cnt, 1u);
+            if (idx < 8192u) out_u[idx] = v;
+        }
+    }
+    __syncthreads();
+    if (tid == 0) grp_union_cnt[grp] = (sm_cnt <= 8192u) ? (int)sm_cnt : -1;
+}
+
 __global__ void rad_cuda_qsa_gqa_f16_b1_dh256_k(
     const float* __restrict__ Q,
     const __half* __restrict__ K_cache,
@@ -1587,6 +1655,12 @@ __global__ void rad_cuda_qsa_reduce_f16_k(
 
 extern "C" {
 
+int rad_cuda_qsa_gqa8_mma_dh256(
+    void* s_v, const float* q, const __half* kc, const __half* vc,
+    const uint64_t* d_tree_anc, const uint32_t* grp_union, const int* grp_union_cnt,
+    float* out, const int* d_pos0, int pos0_imm, int b, int n_head, int n_head_kv,
+    int max_ctx, int kpool, float softcap, int is_tree);
+
 int rad_llm_qsa_prep(
     void* s_v, const float* q_idx, const float* k_raw_in,
     const float* q_norm_w, const float* k_norm_w,
@@ -1601,7 +1675,7 @@ int rad_llm_qsa_prep(
     int max_pools = (pool_cap + 7) & ~7;
     int sb_lim = qsa_score_batch_for(max_pools);
     (void)cqsa_ensure_scores(s, (size_t)sb_lim * (size_t)max_pools, (size_t)max_pools);
-    (void)cqsa_ensure_union(s, 256u);
+    (void)cqsa_ensure_union(s, 1024u);
     (void)cqsa_ensure_splitk(s, 16384u, 16384u * 256u);
     int8_t* kp_q = reinterpret_cast<int8_t*>(k_pool_cache);
     float* kp_s = reinterpret_cast<float*>(kp_q + (size_t)pool_cap * 128u);
@@ -1697,7 +1771,30 @@ int rad_llm_gqa_qsa_f16(
             g_cqsa_sk_m, g_cqsa_sk_l, g_cqsa_sk_o, out, n_head, n_splits);
         return 0;
     }
-    if (!d_pos0 && b > 16 && ((is_tree ? pos0_imm : (pos0_imm + b)) / kpool) <= top_k_blocks) return 1;
+    if (!d_pos0 && b > 16 && ((is_tree ? pos0_imm : (pos0_imm + b)) / kpool) <= top_k_blocks) {
+        if (gqa == 8 && b >= 32 && (32 % kpool) == 0 &&
+            rad_cuda_qsa_gqa8_mma_dh256(
+                s_v, q, reinterpret_cast<const __half*>(kc), reinterpret_cast<const __half*>(vc),
+                d_tree_anc, nullptr, nullptr, out,
+                d_pos0, pos0_imm, b, n_head, n_head_kv, max_ctx, -kpool, softcap, is_tree) == 0) {
+            return 0;
+        }
+        return 1;
+    }
+    int cur_pools = ((is_tree ? pos0_imm : (pos0_imm + b)) / kpool);
+    if (!d_pos0 && gqa == 8 && b >= 32 && (32 % kpool) == 0 && top_k_blocks <= 512 && cur_pools <= top_k_blocks) {
+        int n_grps16 = (b + 15) / 16;
+        if (cqsa_ensure_union(s, (size_t)n_grps16)) {
+            rad_cuda_qsa_group_union16_k<<<dim3(n_grps16), dim3(256), 0, s>>>(
+                top_blocks, n_sel, g_cqsa_union, g_cqsa_union_cnt, b, top_k_blocks);
+            if (rad_cuda_qsa_gqa8_mma_dh256(
+                    s_v, q, reinterpret_cast<const __half*>(kc), reinterpret_cast<const __half*>(vc),
+                    d_tree_anc, g_cqsa_union, g_cqsa_union_cnt, out,
+                    d_pos0, pos0_imm, b, n_head, n_head_kv, max_ctx, -kpool, softcap, is_tree) == 0) {
+                return 0;
+            }
+        }
+    }
     int n_grps = (b + 7) / 8;
     if (top_k_blocks <= 512 && cqsa_ensure_union(s, (size_t)n_grps)) {
         rad_cuda_qsa_group_union8_k<<<dim3(n_grps), dim3(256), 0, s>>>(
@@ -1716,6 +1813,13 @@ int rad_llm_gqa_qsa_f16(
             return 0;
         }
         if ((32 % kpool) == 0) {
+            if (gqa == 8 && b >= 32 &&
+                rad_cuda_qsa_gqa8_mma_dh256(
+                    s_v, q, reinterpret_cast<const __half*>(kc), reinterpret_cast<const __half*>(vc),
+                    d_tree_anc, g_cqsa_union, g_cqsa_union_cnt, out,
+                    d_pos0, pos0_imm, b, n_head, n_head_kv, max_ctx, kpool, softcap, is_tree) == 0) {
+                return 0;
+            }
             rad_cuda_qsa_gqa_f16_union8_wmma_dh256_k<<<dim3(n_head, n_grps, 1), dim3(128), 0, s>>>(
                 q, reinterpret_cast<const __half*>(kc), reinterpret_cast<const __half*>(vc),
                 d_tree_anc, g_cqsa_union, g_cqsa_union_cnt, out,

@@ -444,6 +444,119 @@ pub(crate) fn format_responses_input_with_tools(
     crate::std_worker::format_prompt_for_arch_with_tools(arch, &msgs, tools, enable_thinking)
 }
 
+pub(crate) fn render_qwen4_tool_calls(tool_calls: &[serde_json::Value]) -> String {
+    let mut s = String::new();
+    for tc in tool_calls {
+        let fn_obj = tc.get("function").unwrap_or(tc);
+        let name = fn_obj.get("name").and_then(|v| v.as_str()).unwrap_or("");
+        let args_val = fn_obj
+            .get("arguments")
+            .or_else(|| fn_obj.get("args"))
+            .cloned()
+            .unwrap_or(serde_json::Value::Null);
+        let args_obj = match args_val {
+            serde_json::Value::String(ref st) => serde_json::from_str::<serde_json::Value>(st).unwrap_or(serde_json::Value::Null),
+            other => other,
+        };
+        s.push_str("<tool_call>\n<function=");
+        s.push_str(name);
+        s.push_str(">\n");
+        if let Some(map) = args_obj.as_object() {
+            for (k, v) in map {
+                s.push_str("<parameter=");
+                s.push_str(k);
+                s.push_str(">\n");
+                match v {
+                    serde_json::Value::String(vs) => s.push_str(vs),
+                    other => s.push_str(&serde_json::to_string(other).unwrap_or_default()),
+                }
+                s.push_str("\n</parameter>\n");
+            }
+        }
+        s.push_str("</function>\n</tool_call>");
+    }
+    s
+}
+
+pub(crate) fn render_qwen3_tool_calls(tool_calls: &[serde_json::Value]) -> String {
+    let mut s = String::new();
+    for tc in tool_calls {
+        let fn_obj = tc.get("function").unwrap_or(tc);
+        let name = fn_obj.get("name").and_then(|v| v.as_str()).unwrap_or("");
+        let args_val = fn_obj
+            .get("arguments")
+            .or_else(|| fn_obj.get("args"))
+            .cloned()
+            .unwrap_or_else(|| serde_json::json!({}));
+        let args_obj = match args_val {
+            serde_json::Value::String(ref st) => serde_json::from_str::<serde_json::Value>(st).unwrap_or_else(|_| serde_json::json!({})),
+            other => other,
+        };
+        s.push_str("<tool_call>\n");
+        s.push_str(&serde_json::json!({"name": name, "arguments": args_obj}).to_string());
+        s.push_str("\n</tool_call>\n");
+    }
+    s
+}
+
+fn push_py_json(val: &serde_json::Value, out: &mut String) {
+    match val {
+        serde_json::Value::Object(map) => {
+            out.push('{');
+            for (i, (k, v)) in map.iter().enumerate() {
+                if i > 0 {
+                    out.push_str(", ");
+                }
+                out.push_str(&serde_json::to_string(k).unwrap_or_default());
+                out.push_str(": ");
+                push_py_json(v, out);
+            }
+            out.push('}');
+        }
+        serde_json::Value::Array(arr) => {
+            out.push('[');
+            for (i, v) in arr.iter().enumerate() {
+                if i > 0 {
+                    out.push_str(", ");
+                }
+                push_py_json(v, out);
+            }
+            out.push(']');
+        }
+        other => out.push_str(&serde_json::to_string(other).unwrap_or_default()),
+    }
+}
+
+pub(crate) fn render_tool_defs_block(tools: &[serde_json::Value], qwen4_xml: bool) -> (String, Vec<String>) {
+    let mut names = Vec::new();
+    let mut s = String::from("# Tools\n\nYou may call one or more functions to assist with the user query.\n\nYou are provided with function signatures within <tools></tools> XML tags:\n<tools>\n");
+    for t in tools {
+        let fn_obj = t.get("function").unwrap_or(t);
+        if let Some(n) = fn_obj.get("name").and_then(|v| v.as_str()) {
+            names.push(n.to_string());
+        }
+        let norm = if t.get("type").and_then(|v| v.as_str()) == Some("function") && t.get("function").is_some() {
+            t.clone()
+        } else if let Some(f) = t.get("function") {
+            serde_json::json!({"type": "function", "function": f})
+        } else {
+            serde_json::json!({"type": "function", "function": t})
+        };
+        if qwen4_xml {
+            push_py_json(&norm, &mut s);
+        } else {
+            s.push_str(&norm.to_string());
+        }
+        s.push('\n');
+    }
+    if qwen4_xml {
+        s.push_str("</tools>\n\nIf you choose to call a function, use exactly this format:\n<tool_call>\n<function={function-name}>\n<parameter={parameter-name}>\n{parameter-value}\n</parameter>\n</function>\n</tool_call>");
+    } else {
+        s.push_str("</tools>\n\nFor each function call, return a json object with function name and arguments within <tool_call></tool_call> XML tags:\n<tool_call>\n{\"name\": <function-name>, \"arguments\": <args-json-object>}\n</tool_call>");
+    }
+    (s, names)
+}
+
 #[allow(dead_code)]
 pub(crate) fn split_thinking(raw: &str, enable_thinking: bool) -> (Option<String>, String) {
     let cleaned = raw

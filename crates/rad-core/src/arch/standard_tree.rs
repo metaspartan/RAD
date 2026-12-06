@@ -43,6 +43,9 @@ pub struct StdTreeState {
     pub verify_graph_warmed_mask: u64,
     pub commit_graphs: Vec<(usize, rad_hip::CapturedGraph)>,
     pub commit_graph_failed_mask: u64,
+    pub multi_verify_graphs: Vec<(Vec<usize>, Vec<usize>, u64, bool, Vec<usize>, rad_hip::CapturedGraph)>,
+    pub multi_verify_warmed: Vec<(Vec<usize>, Vec<usize>, u64, bool)>,
+    pub multi_verify_failed: Vec<(Vec<usize>, Vec<usize>, u64, bool)>,
 }
 
 impl StandardLlm {
@@ -338,6 +341,9 @@ impl StandardLlm {
             verify_graph_warmed_mask: 0,
             commit_graphs: Vec::new(),
             commit_graph_failed_mask: 0,
+            multi_verify_graphs: Vec::new(),
+            multi_verify_warmed: Vec::new(),
+            multi_verify_failed: Vec::new(),
         });
         Ok(())
     }
@@ -477,6 +483,8 @@ impl StandardLlm {
                 st.cap_n_layers = n_cap;
                 st.verify_graphs.clear();
                 st.verify_graph_warmed_mask = 0;
+                st.multi_verify_graphs.clear();
+                st.multi_verify_warmed.clear();
             }
             st.cap_b = b;
             st.last_pos0 = pos0;
@@ -491,6 +499,8 @@ impl StandardLlm {
                     st.verify_graphs.clear();
                     st.verify_graph_warmed_mask = 0;
                     st.commit_graphs.clear();
+                    st.multi_verify_graphs.clear();
+                    st.multi_verify_warmed.clear();
                 }
             }
             ple.prepare_tree(s, tree_tokens, tree_parents)?;
@@ -880,10 +890,11 @@ impl StandardLlm {
                         self.gdn_alpha_buf.ptr as *mut f32,
                         self.gdn_beta_buf.ptr as *mut f32,
                     ));
-                    let max_pair_b = if cfg!(target_os = "macos") { 16 } else { 8 };
+                    let max_pair_b = if cfg!(target_os = "macos") || gdn.wqkv.fmt == LinearFormat::Q8_0 { 16 } else { 8 };
                     let mut gdn_pair_done = false;
-                    if b >= 1 && b <= max_pair_b && gdn.wqkv.fmt == LinearFormat::Q4_0 && gdn.wgate.fmt == LinearFormat::Q4_0 && gdn.wqkv.bias.is_none() && gdn.wgate.bias.is_none() {
-                        gdn_pair_done = unsafe { ops_ext::rad_llm_pair_q4_b14(s, gdn.wqkv.w.ptr as *const u8, gdn.wgate.w.ptr as *const u8, self.xq_buf.ptr, qkv_raw_ptr, self.gdn_z_buf.ptr as *mut f32, gdn.wqkv.n_out as i32, gdn.wgate.n_out as i32, gdn.wqkv.n_in as i32, b as i32) == 0 };
+                    if b >= 1 && b <= max_pair_b && matches!(gdn.wqkv.fmt, LinearFormat::Q4_0 | LinearFormat::Q8_0) && gdn.wqkv.fmt == gdn.wgate.fmt && gdn.wqkv.bias.is_none() && gdn.wgate.bias.is_none() {
+                        let k_arg = if gdn.wqkv.fmt == LinearFormat::Q8_0 { -(gdn.wqkv.n_in as i32) } else { gdn.wqkv.n_in as i32 };
+                        gdn_pair_done = unsafe { ops_ext::rad_llm_pair_q4_b14(s, gdn.wqkv.w.ptr as *const u8, gdn.wgate.w.ptr as *const u8, self.xq_buf.ptr, qkv_raw_ptr, self.gdn_z_buf.ptr as *mut f32, gdn.wqkv.n_out as i32, gdn.wgate.n_out as i32, k_arg, b as i32) == 0 };
                     }
                     if !gdn_pair_done {
                         gdn.wqkv.matmul_prequant(s, self.xq_buf.ptr, attn_x_ptr, qkv_raw_ptr, b)?;
@@ -969,10 +980,12 @@ impl StandardLlm {
                     } else {
                         self.q_buf.ptr as *mut f32
                     };
-                    let max_qkv_b = if cfg!(target_os = "macos") { 16 } else { 8 };
+                    let max_qkv_b = if cfg!(target_os = "macos") || gqa.wq.fmt == LinearFormat::Q8_0 { 16 } else { 8 };
+                    let min_qkv_b = if gqa.wq.fmt == LinearFormat::Q8_0 { 1 } else { 2 };
                     let mut qkv_done = false;
-                    if b >= 2 && b <= max_qkv_b && gqa.wq.fmt == LinearFormat::Q4_0 && gqa.wk.fmt == LinearFormat::Q4_0 && gqa.wv.fmt == LinearFormat::Q4_0 && gqa.wq.bias.is_none() && gqa.wk.bias.is_none() && gqa.wv.bias.is_none() {
-                        qkv_done = unsafe { ops_ext::rad_llm_qkv_q4_b4(s, gqa.wq.w.ptr as *const u8, gqa.wk.w.ptr as *const u8, gqa.wv.w.ptr as *const u8, self.xq_buf.ptr, q_proj_dst, self.k_buf.ptr as *mut f32, self.v_buf.ptr as *mut f32, gqa.wq.n_out as i32, gqa.wk.n_out as i32, gqa.wq.n_in as i32, b as i32) == 0 };
+                    if b >= min_qkv_b && b <= max_qkv_b && matches!(gqa.wq.fmt, LinearFormat::Q4_0 | LinearFormat::Q8_0) && gqa.wq.fmt == gqa.wk.fmt && gqa.wq.fmt == gqa.wv.fmt && gqa.wq.bias.is_none() && gqa.wk.bias.is_none() && gqa.wv.bias.is_none() {
+                        let k_arg = if gqa.wq.fmt == LinearFormat::Q8_0 { -(gqa.wq.n_in as i32) } else { gqa.wq.n_in as i32 };
+                        qkv_done = unsafe { ops_ext::rad_llm_qkv_q4_b4(s, gqa.wq.w.ptr as *const u8, gqa.wk.w.ptr as *const u8, gqa.wv.w.ptr as *const u8, self.xq_buf.ptr, q_proj_dst, self.k_buf.ptr as *mut f32, self.v_buf.ptr as *mut f32, gqa.wq.n_out as i32, gqa.wk.n_out as i32, k_arg, b as i32) == 0 };
                     }
                     if !qkv_done {
                         gqa.wq.matmul_prequant(s, self.xq_buf.ptr, attn_x_ptr, q_proj_dst, b)?;

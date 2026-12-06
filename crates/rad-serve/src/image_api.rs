@@ -20,20 +20,151 @@ pub(crate) struct StoredImage {
     pub(crate) content_type: &'static str,
 }
 
+#[derive(Clone)]
+pub(crate) struct ImageModelSpec {
+    pub(crate) id: String,
+    pub(crate) aliases: Vec<String>,
+    pub(crate) dit_path: PathBuf,
+    pub(crate) vae_path: PathBuf,
+    pub(crate) te_path: PathBuf,
+    pub(crate) tok_path: PathBuf,
+}
+
 pub(crate) struct ImageJob {
+    pub(crate) model: Option<String>,
     pub(crate) req: ImageGenRequest,
     pub(crate) resp_tx: oneshot::Sender<anyhow::Result<ImageGenResult>>,
 }
 
 pub(crate) struct ImageWorker {
     pub(crate) model_id: String,
+    pub(crate) catalog_ids: Vec<String>,
     pub(crate) job_tx: mpsc::UnboundedSender<ImageJob>,
     pub(crate) store: Arc<RwLock<HashMap<String, StoredImage>>>,
     pub(crate) history: Arc<RwLock<HashMap<String, serde_json::Value>>>,
     pub(crate) prompt_num: AtomicU64,
 }
 
+fn image_spec_id(dit_path: &Path, dir_name: Option<&str>) -> String {
+    if dit_path.is_file() {
+        dit_path
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .unwrap_or("flux-3-klein")
+            .to_string()
+    } else if let Some(d) = dir_name {
+        d.to_string()
+    } else {
+        dit_path
+            .parent()
+            .and_then(|p| p.file_name())
+            .and_then(|s| s.to_str())
+            .unwrap_or("flux-3-klein")
+            .to_string()
+    }
+}
+
+fn find_preferred_dit_in_dir(dir: &Path, prefer_q4: bool) -> Option<PathBuf> {
+    if !prefer_q4 {
+        return None;
+    }
+    let rd = std::fs::read_dir(dir).ok()?;
+    let mut ggufs: Vec<PathBuf> = rd
+        .flatten()
+        .map(|e| e.path())
+        .filter(|p| {
+            p.is_file()
+                && p.extension().and_then(|s| s.to_str()).map(|s| s.eq_ignore_ascii_case("gguf")).unwrap_or(false)
+                && {
+                    let n = p.file_name().and_then(|s| s.to_str()).unwrap_or("").to_ascii_lowercase();
+                    ["flux2", "flux-2", "flux-3", "flux3", "z-image", "z_image", "qwen-image", "qwen_image", "krea", "minimax", "moss", "sensenova"]
+                        .iter()
+                        .any(|h| n.contains(h))
+                }
+        })
+        .collect();
+    ggufs.sort();
+    ggufs.into_iter().next()
+}
+
+fn build_image_catalog(
+    primary: ImageModelSpec,
+    models_dir: Option<&Path>,
+    prefer_q4: bool,
+) -> Vec<ImageModelSpec> {
+    let mut out = vec![primary];
+    let Some(root) = models_dir else {
+        return out;
+    };
+    let Ok(rd) = std::fs::read_dir(root) else {
+        return out;
+    };
+    let mut dirs: Vec<PathBuf> = rd.flatten().map(|e| e.path()).filter(|p| p.is_dir()).collect();
+    dirs.sort();
+    for dir in dirs {
+        let dname = dir.file_name().and_then(|s| s.to_str()).unwrap_or("").to_string();
+        let low = dname.to_ascii_lowercase();
+        let looks_image = ["flux", "z-image", "z_image", "qwen-image", "qwen_image", "krea", "moss-image", "sensenova"]
+            .iter()
+            .any(|h| low.contains(h));
+        if !looks_image {
+            continue;
+        }
+        let target_arg = find_preferred_dit_in_dir(&dir, prefer_q4).unwrap_or_else(|| dir.clone());
+        let Some(target_str) = target_arg.to_str() else {
+            continue;
+        };
+        let Ok((dit_p, vae_p, te_p, tok_p)) = resolve_flux3_paths(target_str, None, None, None) else {
+            continue;
+        };
+        if out.iter().any(|s| s.dit_path == dit_p) {
+            continue;
+        }
+        let id = image_spec_id(&dit_p, Some(&dname));
+        let mut aliases = vec![id.to_ascii_lowercase(), low];
+        if let Some(stem) = dit_p.file_stem().and_then(|s| s.to_str()) {
+            aliases.push(stem.to_ascii_lowercase());
+        }
+        out.push(ImageModelSpec {
+            id,
+            aliases,
+            dit_path: dit_p,
+            vae_path: vae_p,
+            te_path: te_p,
+            tok_path: tok_p,
+        });
+    }
+    out
+}
+
+fn match_image_spec(catalog: &[ImageModelSpec], req_model: Option<&str>, current_idx: usize) -> usize {
+    let Some(raw) = req_model.map(|s| s.trim()).filter(|s| !s.is_empty()) else {
+        return current_idx;
+    };
+    let needle = raw.to_ascii_lowercase();
+    if let Some(pos) = catalog.iter().position(|s| s.id.eq_ignore_ascii_case(&needle)) {
+        return pos;
+    }
+    if let Some(pos) = catalog.iter().position(|s| s.aliases.iter().any(|a| a == &needle)) {
+        return pos;
+    }
+    if let Some(pos) = catalog.iter().position(|s| {
+        s.id.to_ascii_lowercase().contains(&needle)
+            || needle.contains(&s.id.to_ascii_lowercase())
+            || s.aliases.iter().any(|a| a.contains(&needle) || needle.contains(a.as_str()))
+    }) {
+        return pos;
+    }
+    current_idx
+}
+
+fn is_vram_oom_err(err: &anyhow::Error) -> bool {
+    let msg = format!("{err}").to_ascii_lowercase();
+    msg.contains("rc=2") || msg.contains("out of memory") || msg.contains("oom") || msg.contains("alloc")
+}
+
 impl ImageWorker {
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn spawn(
         dit_path: PathBuf,
         vae_path: PathBuf,
@@ -41,26 +172,56 @@ impl ImageWorker {
         tok_path: PathBuf,
         prefer_q4: bool,
         lora_spec: Option<String>,
+        start_standby: bool,
+        models_dir: Option<PathBuf>,
         ui: Arc<UiTelemetry>,
     ) -> anyhow::Result<Arc<Self>> {
-        let model_id = dit_path
-            .file_stem()
+        let primary_dir_name = dit_path
+            .parent()
+            .and_then(|p| p.file_name())
             .and_then(|s| s.to_str())
-            .unwrap_or("flux-3-klein")
-            .to_string();
-        let worker_id = model_id.clone();
+            .map(|s| s.to_string());
+        let model_id = image_spec_id(&dit_path, primary_dir_name.as_deref());
+        let mut primary_aliases = vec![model_id.to_ascii_lowercase()];
+        if let Some(ref dn) = primary_dir_name {
+            primary_aliases.push(dn.to_ascii_lowercase());
+        }
+        let primary = ImageModelSpec {
+            id: model_id.clone(),
+            aliases: primary_aliases,
+            dit_path,
+            vae_path,
+            te_path,
+            tok_path,
+        };
+        let catalog = build_image_catalog(primary, models_dir.as_deref(), prefer_q4);
+        let catalog_ids: Vec<String> = catalog.iter().map(|s| s.id.clone()).collect();
         let (job_tx, mut job_rx) = mpsc::unbounded_channel::<ImageJob>();
         let (init_tx, init_rx) = std::sync::mpsc::channel::<anyhow::Result<()>>();
         std::thread::spawn(move || {
-            let mut pipe: Option<Flux3Pipeline> = match Flux3Pipeline::load_with_lora(&dit_path, &vae_path, &te_path, &tok_path, prefer_q4, lora_spec.as_deref()) {
-                Ok(p) => {
-                    ui.set_image_model_id(worker_id.clone());
-                    let _ = init_tx.send(Ok(()));
-                    Some(p)
-                }
-                Err(e) => {
-                    let _ = init_tx.send(Err(e));
-                    return;
+            let mut active_idx = 0usize;
+            let mut pipe: Option<Flux3Pipeline> = if start_standby {
+                ui.set_image_model_id(catalog[0].id.clone());
+                ui.set_image_resident(false);
+                ui.push_log(
+                    "info",
+                    "memory",
+                    format!("Image models ready in standby (smart VRAM swap): {}", catalog.iter().map(|s| s.id.as_str()).collect::<Vec<_>>().join(", ")),
+                );
+                let _ = init_tx.send(Ok(()));
+                None
+            } else {
+                let s0 = &catalog[0];
+                match Flux3Pipeline::load_with_lora(&s0.dit_path, &s0.vae_path, &s0.te_path, &s0.tok_path, prefer_q4, lora_spec.as_deref()) {
+                    Ok(p) => {
+                        ui.set_image_model_id(s0.id.clone());
+                        let _ = init_tx.send(Ok(()));
+                        Some(p)
+                    }
+                    Err(e) => {
+                        let _ = init_tx.send(Err(e));
+                        return;
+                    }
                 }
             };
             let mut last_active = Instant::now();
@@ -71,26 +232,77 @@ impl ImageWorker {
                     Err(tokio::sync::mpsc::error::TryRecvError::Empty) => None,
                 };
                 if let Some(job) = job {
+                    let target_idx = match_image_spec(&catalog, job.model.as_deref(), active_idx);
+                    if pipe.is_some() && target_idx != active_idx {
+                        let prev_id = catalog[active_idx].id.clone();
+                        pipe = None;
+                        rad_core::clear_gpu_caches();
+                        ui.set_image_resident(false);
+                        ui.push_log("info", "memory", format!("{prev_id} unloaded to switch to {}", catalog[target_idx].id));
+                    }
+                    active_idx = target_idx;
+                    let spec = &catalog[active_idx];
                     if pipe.is_none() {
                         ui.set_image_loading(true);
+                        let was_llm = ui.is_llm_resident();
+                        if !ui.acquire_vram_owner(2, 180_000) {
+                            ui.set_image_loading(false);
+                            let _ = job.resp_tx.send(Err(anyhow::anyhow!("timed out waiting for LLM to release GPU VRAM")));
+                            continue;
+                        }
+                        if was_llm {
+                            std::thread::sleep(Duration::from_millis(150));
+                        }
                         let t0 = Instant::now();
-                        match Flux3Pipeline::load_with_lora(&dit_path, &vae_path, &te_path, &tok_path, prefer_q4, lora_spec.as_deref()) {
+                        match Flux3Pipeline::load_with_lora(&spec.dit_path, &spec.vae_path, &spec.te_path, &spec.tok_path, prefer_q4, lora_spec.as_deref()) {
                             Ok(p) => {
                                 pipe = Some(p);
+                                ui.set_image_model_id(spec.id.clone());
                                 ui.set_image_resident(true);
-                                ui.push_log("info", "memory", format!("{worker_id} reloaded on demand in {:.2}s", t0.elapsed().as_secs_f64()));
+                                ui.push_log("info", "memory", format!("{} loaded on demand in {:.2}s", spec.id, t0.elapsed().as_secs_f64()));
                             }
                             Err(e) => {
                                 ui.set_image_loading(false);
-                                ui.push_log("error", "memory", format!("{worker_id} reload failed: {e}"));
+                                ui.release_vram_owner(2);
+                                ui.push_log("error", "memory", format!("{} load failed: {e}", spec.id));
                                 let _ = job.resp_tx.send(Err(e));
                                 continue;
                             }
                         }
                     }
-                    let res = pipe.as_mut().unwrap().generate(&job.req);
+                    let mut res = pipe.as_mut().unwrap().generate(&job.req);
+                    if let Err(ref e) = res {
+                        if is_vram_oom_err(e) && ui.is_llm_resident() {
+                            ui.set_vram_swap(true);
+                            pipe = None;
+                            ui.set_image_resident(false);
+                            ui.push_log("warn", "memory", format!("VRAM pressure during {}; unloading LLM and retrying", spec.id));
+                            if ui.acquire_vram_owner(2, 180_000) {
+                                std::thread::sleep(Duration::from_millis(150));
+                                match Flux3Pipeline::load_with_lora(&spec.dit_path, &spec.vae_path, &spec.te_path, &spec.tok_path, prefer_q4, lora_spec.as_deref()) {
+                                    Ok(p) => {
+                                        pipe = Some(p);
+                                        ui.set_image_model_id(spec.id.clone());
+                                        ui.set_image_resident(true);
+                                        res = pipe.as_mut().unwrap().generate(&job.req);
+                                    }
+                                    Err(le) => {
+                                        ui.release_vram_owner(2);
+                                        res = Err(le);
+                                    }
+                                }
+                            }
+                        }
+                    }
                     last_active = Instant::now();
                     let _ = job.resp_tx.send(res);
+                    if ui.has_image_unload_pending() && pipe.take().is_some() {
+                        let _ = ui.take_image_unload();
+                        rad_core::clear_gpu_caches();
+                        ui.set_image_resident(false);
+                        ui.release_vram_owner(2);
+                        ui.push_log("info", "memory", format!("{} yielded VRAM to LLM", spec.id));
+                    }
                     continue;
                 }
                 let rt = ui.get_settings();
@@ -99,23 +311,33 @@ impl ImageWorker {
                         && rt.smart_unload_enabled
                         && last_active.elapsed().as_secs() >= rt.idle_unload_secs.max(15));
                 if should_unload && pipe.take().is_some() {
+                    let cur_id = catalog[active_idx].id.clone();
+                    rad_core::clear_gpu_caches();
                     ui.set_image_resident(false);
-                    ui.push_log("info", "memory", format!("{worker_id} unloaded to standby"));
+                    ui.release_vram_owner(2);
+                    ui.push_log("info", "memory", format!("{cur_id} unloaded to standby"));
                 }
                 if ui.take_image_load() && pipe.is_none() {
+                    let spec = &catalog[active_idx];
                     ui.set_image_loading(true);
-                    let t0 = Instant::now();
-                    match Flux3Pipeline::load_with_lora(&dit_path, &vae_path, &te_path, &tok_path, prefer_q4, lora_spec.as_deref()) {
-                        Ok(p) => {
-                            pipe = Some(p);
-                            last_active = Instant::now();
-                            ui.set_image_resident(true);
-                            ui.push_log("info", "memory", format!("{worker_id} loaded in {:.2}s", t0.elapsed().as_secs_f64()));
+                    if ui.acquire_vram_owner(2, 180_000) {
+                        let t0 = Instant::now();
+                        match Flux3Pipeline::load_with_lora(&spec.dit_path, &spec.vae_path, &spec.te_path, &spec.tok_path, prefer_q4, lora_spec.as_deref()) {
+                            Ok(p) => {
+                                pipe = Some(p);
+                                last_active = Instant::now();
+                                ui.set_image_model_id(spec.id.clone());
+                                ui.set_image_resident(true);
+                                ui.push_log("info", "memory", format!("{} loaded in {:.2}s", spec.id, t0.elapsed().as_secs_f64()));
+                            }
+                            Err(e) => {
+                                ui.set_image_loading(false);
+                                ui.release_vram_owner(2);
+                                ui.push_log("error", "memory", format!("{} load failed: {e}", spec.id));
+                            }
                         }
-                        Err(e) => {
-                            ui.set_image_loading(false);
-                            ui.push_log("error", "memory", format!("{worker_id} load failed: {e}"));
-                        }
+                    } else {
+                        ui.set_image_loading(false);
                     }
                 }
                 let sleep_ms = if pipe.is_some() { 25 } else { 200 };
@@ -125,6 +347,7 @@ impl ImageWorker {
         init_rx.recv().map_err(|_| anyhow::anyhow!("image worker init channel dropped"))??;
         Ok(Arc::new(Self {
             model_id,
+            catalog_ids,
             job_tx,
             store: Arc::new(RwLock::new(HashMap::new())),
             history: Arc::new(RwLock::new(HashMap::new())),
@@ -132,10 +355,18 @@ impl ImageWorker {
         }))
     }
 
+    pub(crate) fn model_ids(&self) -> Vec<String> {
+        self.catalog_ids.clone()
+    }
+
     pub(crate) async fn submit(&self, req: ImageGenRequest) -> anyhow::Result<ImageGenResult> {
+        self.submit_for(None, req).await
+    }
+
+    pub(crate) async fn submit_for(&self, model: Option<String>, req: ImageGenRequest) -> anyhow::Result<ImageGenResult> {
         let (tx, rx) = oneshot::channel();
         self.job_tx
-            .send(ImageJob { req, resp_tx: tx })
+            .send(ImageJob { model, req, resp_tx: tx })
             .map_err(|_| anyhow::anyhow!("image worker channel closed"))?;
         rx.await.map_err(|_| anyhow::anyhow!("image worker dropped response"))?
     }
@@ -276,6 +507,8 @@ fn parse_size_str(s: &str) -> (usize, usize) {
 #[derive(Deserialize)]
 pub(crate) struct OpenAiImageReq {
     #[serde(default)]
+    pub(crate) model: Option<String>,
+    #[serde(default)]
     pub(crate) prompt: String,
     #[serde(default)]
     pub(crate) negative_prompt: Option<String>,
@@ -365,7 +598,7 @@ pub(crate) async fn openai_images_generations(
             reference_images: refs.clone(),
             mask_image: mask_image.clone(),
         };
-        match worker.submit(gen_req).await {
+        match worker.submit_for(req.model.clone(), gen_req).await {
             Ok(res) => {
                 last_timings = json!({
                     "text_ms": res.text_ms,
@@ -431,6 +664,8 @@ pub(crate) enum FalImageSize {
 
 #[derive(Deserialize)]
 pub(crate) struct FalRequest {
+    #[serde(default)]
+    pub(crate) model: Option<String>,
     pub(crate) prompt: String,
     #[serde(default)]
     pub(crate) negative_prompt: Option<String>,
@@ -508,7 +743,7 @@ pub(crate) async fn fal_flux3_generate(
             reference_images: refs.clone(),
             mask_image: mask_image.clone(),
         };
-        match worker.submit(gen_req).await {
+        match worker.submit_for(req.model.clone(), gen_req).await {
             Ok(res) => {
                 last_seed = res.seed;
                 total_s += res.total_ms / 1000.0;

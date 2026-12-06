@@ -1804,7 +1804,7 @@ extern "C" int rad_llm_gemv_f16_pair_b4(hipStream_t s, const float* wa, const fl
 }
 
 extern "C" int rad_llm_gu_act_q4_b4(hipStream_t s, const uint8_t* w_gate, const uint8_t* w_up, const void* xq, void* act_q8, int n_ff, int k_dim, int b, int act_kind) {
-    if ((n_ff & 31) != 0 || (k_dim & 31) != 0) return 1;
+    if (k_dim <= 0 || (n_ff & 31) != 0 || (k_dim & 31) != 0) return 1;
     dim3 g((n_ff + 31) / 32, 1), th(256);
     const q8_1_blk* xqb = reinterpret_cast<const q8_1_blk*>(xq);
     q8_1_blk* oqb = reinterpret_cast<q8_1_blk*>(act_q8);
@@ -1821,7 +1821,7 @@ extern "C" int rad_llm_gu_act_q4_b4(hipStream_t s, const uint8_t* w_gate, const 
 }
 
 extern "C" int rad_llm_pair_q4_b14(hipStream_t s, const uint8_t* wa, const uint8_t* wb, const void* xq, float* ya, float* yb, int n_a, int n_b, int k, int b) {
-    if ((k & 31) != 0) return 1;
+    if (k <= 0 || (k & 31) != 0) return 1;
     dim3 g((n_a + 31) / 32 + (n_b + 31) / 32, 1), th(256);
     const q8_1_blk* xqb = reinterpret_cast<const q8_1_blk*>(xq);
     switch (b) {
@@ -1838,7 +1838,7 @@ extern "C" int rad_llm_pair_q4_b14(hipStream_t s, const uint8_t* wa, const uint8
 }
 
 extern "C" int rad_llm_qkv_q4_b4(hipStream_t s, const uint8_t* wq, const uint8_t* wk, const uint8_t* wv, const void* xq, float* q, float* k, float* v, int n_q, int n_kv, int k_dim, int b) {
-    if ((k_dim & 31) != 0) return 1;
+    if (k_dim <= 0 || (k_dim & 31) != 0) return 1;
     dim3 g((n_q + 31) / 32 + 2 * ((n_kv + 31) / 32), 1), th(256);
     const q8_1_blk* xqb = reinterpret_cast<const q8_1_blk*>(xq);
     switch (b) {

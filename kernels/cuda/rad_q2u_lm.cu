@@ -282,6 +282,131 @@ __global__ void cu_q2u_screen_topk_k(
     }
 }
 
+__global__ void cu_q2u_screen_topk_big_k(
+    const uint8_t* __restrict__ q2w,
+    const q8_1_blk_q2u* __restrict__ xq,
+    float* __restrict__ cand_scores,
+    int* __restrict__ cand_ids,
+    float* __restrict__ tile_max,
+    float* __restrict__ tile_sum,
+    int n_eff, int nblk, int n_tiles, int b_act)
+{
+    int tile = blockIdx.x;
+    int row_base = tile * 16;
+    if (row_base >= n_eff) return;
+    int tid = threadIdx.x;
+    int wid = tid >> 5;
+    int lane = tid & 31;
+    size_t rbytes = cu_q2u_row_bytes(nblk);
+
+    const uint2* wq[2];
+    const __half* wd[2];
+#pragma unroll
+    for (int j = 0; j < 2; ++j) {
+        int r = min(row_base + wid * 2 + j, n_eff - 1);
+        const uint8_t* rp = q2w + (size_t)r * rbytes;
+        wq[j] = reinterpret_cast<const uint2*>(rp);
+        wd[j] = reinterpret_cast<const __half*>(rp + (size_t)nblk * 8u);
+    }
+
+    float a0_lo[16], a1_lo[16], a0_hi[16], a1_hi[16];
+#pragma unroll
+    for (int m = 0; m < 16; ++m) { a0_lo[m] = 0.0f; a1_lo[m] = 0.0f; a0_hi[m] = 0.0f; a1_hi[m] = 0.0f; }
+
+    __shared__ q8_1_blk_q2u smx[16][32];
+    int hi_cnt = b_act - 16;
+    for (int b0 = 0; b0 < nblk; b0 += 32) {
+        int bi = b0 + lane;
+        uint2 q0 = (bi < nblk) ? wq[0][bi] : make_uint2(0u, 0u);
+        uint2 q1 = (bi < nblk) ? wq[1][bi] : make_uint2(0u, 0u);
+        float d0 = (bi < nblk) ? __half2float(wd[0][bi]) : 0.0f;
+        float d1 = (bi < nblk) ? __half2float(wd[1][bi]) : 0.0f;
+        for (int lm = wid; lm < 16; lm += 8) {
+            if (bi < nblk) smx[lm][lane] = xq[(size_t)lm * nblk + bi];
+        }
+        __syncthreads();
+        if (bi < nblk) {
+#pragma unroll
+            for (int lm = 0; lm < 16; ++lm) {
+                const q8_1_blk_q2u& xb = smx[lm][lane];
+                a0_lo[lm] += cu_q2u_dot_blk(q0, d0, xb);
+                a1_lo[lm] += cu_q2u_dot_blk(q1, d1, xb);
+            }
+        }
+        __syncthreads();
+        for (int lm = wid; lm < hi_cnt; lm += 8) {
+            if (bi < nblk) smx[lm][lane] = xq[(size_t)(16 + lm) * nblk + bi];
+        }
+        __syncthreads();
+        if (bi < nblk) {
+#pragma unroll
+            for (int lm = 0; lm < 16; ++lm) {
+                if (lm < hi_cnt) {
+                    const q8_1_blk_q2u& xb = smx[lm][lane];
+                    a0_hi[lm] += cu_q2u_dot_blk(q0, d0, xb);
+                    a1_hi[lm] += cu_q2u_dot_blk(q1, d1, xb);
+                }
+            }
+        }
+        __syncthreads();
+    }
+
+    __shared__ float sm_sc[32][16];
+#pragma unroll
+    for (int m = 0; m < 16; ++m) {
+        float v0 = cu_q2u_warp_sum(a0_lo[m]);
+        float v1 = cu_q2u_warp_sum(a1_lo[m]);
+        if (lane == 0) {
+            sm_sc[m][wid * 2 + 0] = v0;
+            sm_sc[m][wid * 2 + 1] = v1;
+        }
+    }
+#pragma unroll
+    for (int m = 0; m < 16; ++m) {
+        if (m < hi_cnt) {
+            float v0 = cu_q2u_warp_sum(a0_hi[m]);
+            float v1 = cu_q2u_warp_sum(a1_hi[m]);
+            if (lane == 0) {
+                sm_sc[16 + m][wid * 2 + 0] = v0;
+                sm_sc[16 + m][wid * 2 + 1] = v1;
+            }
+        }
+    }
+    __syncthreads();
+
+    for (int m = wid; m < b_act; m += 8) {
+        int r = row_base + lane;
+        bool valid = (lane < 16) && (r < n_eff);
+        float v = valid ? sm_sc[m][lane] : -1e30f;
+        float b1 = v;
+        int i1 = lane;
+#pragma unroll
+        for (int off = 16; off > 0; off >>= 1) {
+            float ov = __shfl_xor_sync(0xffffffffu, b1, off);
+            int oi = __shfl_xor_sync(0xffffffffu, i1, off);
+            if (ov > b1 || (ov == b1 && oi < i1)) { b1 = ov; i1 = oi; }
+        }
+        float tsum = cu_q2u_warp_sum(valid ? expf(v - b1) : 0.0f);
+        float b2 = (valid && lane != i1) ? v : -1e30f;
+        int i2 = (valid && lane != i1) ? lane : i1;
+#pragma unroll
+        for (int off = 16; off > 0; off >>= 1) {
+            float ov = __shfl_xor_sync(0xffffffffu, b2, off);
+            int oi = __shfl_xor_sync(0xffffffffu, i2, off);
+            if (ov > b2 || (ov == b2 && oi < i2)) { b2 = ov; i2 = oi; }
+        }
+        if (lane == 0) {
+            size_t base = ((size_t)m * (size_t)n_tiles + (size_t)tile) * 2u;
+            cand_scores[base + 0] = b1;
+            cand_ids[base + 0] = row_base + i1;
+            cand_scores[base + 1] = b2;
+            cand_ids[base + 1] = row_base + i2;
+            tile_max[(size_t)m * (size_t)n_tiles + (size_t)tile] = b1;
+            tile_sum[(size_t)m * (size_t)n_tiles + (size_t)tile] = tsum;
+        }
+    }
+}
+
 __global__ void cu_q2u_rescore_exact_k(
     const uint8_t* __restrict__ w_exact_q8,
     const q8_1_blk_q2u* __restrict__ xq,
@@ -292,7 +417,7 @@ __global__ void cu_q2u_rescore_exact_k(
     const int* __restrict__ sub_ids,
     int* __restrict__ tok_out,
     float* __restrict__ conf_out,
-    int n_tiles, int nblk, int target_m,
+    int n_tiles, int n_vocab, int nblk, int target_m,
     float softcap, float temp, int top_k, float top_p, float min_p, uint64_t seed)
 {
     int m = blockIdx.x;
@@ -400,7 +525,23 @@ __global__ void cu_q2u_rescore_exact_k(
     __syncthreads();
 
     int n_cand = (int)sm_cnt;
-    if (n_cand > 512) n_cand = 512;
+    if (n_cand > 504) n_cand = 504;
+    if (n_vocab == 248320 && sub_ids == nullptr) {
+        if (tid == 0) {
+            const int ctrl[7] = {248044, 248045, 248046, 248058, 248059, 248068, 248069};
+            for (int k = 0; k < 7; ++k) {
+                int c = ctrl[k];
+                bool seen = false;
+                for (int j = 0; j < n_cand; ++j) {
+                    if (sm_cands[j] == c) { seen = true; break; }
+                }
+                if (!seen && n_cand < 512) sm_cands[n_cand++] = c;
+            }
+            sm_cnt = (uint32_t)n_cand;
+        }
+        __syncthreads();
+        n_cand = (int)sm_cnt;
+    }
     if (n_cand <= 0) {
         if (tid == 0) {
             tok_out[m] = 0;
@@ -674,14 +815,14 @@ extern "C" int rad_llm_lm_head_screen_sample(
         const char* ev = getenv("RAD_SCREEN_LM_HEAD");
         enabled = (ev && ev[0] == '0') ? 0 : 1;
     }
-    if (!enabled || w_fmt != 8 || n_vocab < 65536 || (k_dim & 31) != 0 || b < 0 || b > 16) {
+    if (!enabled || w_fmt != 8 || n_vocab < 65536 || (k_dim & 31) != 0 || b < 0 || b > 32) {
         return 1;
     }
     if (b == 0) {
         CudaQ2uEntry* e = cu_q2u_get(s, w_exact, n_vocab, k_dim);
         if (!e || !e->q2_full) return 1;
-        size_t full_tiles = (size_t)((n_vocab + 31) / 32);
-        return cu_q2u_ensure_scratch(s, (size_t)16u * full_tiles) ? 0 : 1;
+        size_t big_tiles = (size_t)((n_vocab + 15) / 16);
+        return cu_q2u_ensure_scratch(s, (size_t)32u * big_tiles) ? 0 : 1;
     }
     if (!xq) return 1;
     CudaQ2uEntry* e = cu_q2u_get(s, w_exact, n_vocab, k_dim);
@@ -698,9 +839,9 @@ extern "C" int rad_llm_lm_head_screen_sample(
             n_eff = n_sub;
         }
     }
-    int n_tiles = (n_eff + 31) / 32;
-    size_t full_tiles = (size_t)((n_vocab + 31) / 32);
-    size_t need_tiles = (size_t)16u * full_tiles;
+    int n_tiles = (b > 16) ? ((n_eff + 15) / 16) : ((n_eff + 31) / 32);
+    size_t big_tiles = (size_t)((n_vocab + 15) / 16);
+    size_t need_tiles = (size_t)32u * big_tiles;
     if ((size_t)b * (size_t)n_tiles > need_tiles) need_tiles = (size_t)b * (size_t)n_tiles;
     CudaQ2uScratch* sc = cu_q2u_ensure_scratch(s, need_tiles);
     if (!sc) return 1;
@@ -708,7 +849,9 @@ extern "C" int rad_llm_lm_head_screen_sample(
     const q8_1_blk_q2u* xqb = reinterpret_cast<const q8_1_blk_q2u*>(xq);
     dim3 g(n_tiles, 1);
     dim3 th(256);
-    switch (b) {
+    if (b > 16) {
+        cu_q2u_screen_topk_big_k<<<g, th, 0, s>>>(w_use, xqb, sc->cand_scores, sc->cand_ids, sc->tile_max, sc->tile_sum, n_eff, nblk, n_tiles, b);
+    } else switch (b) {
         case 1: cu_q2u_screen_topk_k<1><<<g, th, 0, s>>>(w_use, xqb, sc->cand_scores, sc->cand_ids, sc->tile_max, sc->tile_sum, n_eff, nblk, n_tiles); break;
         case 2: cu_q2u_screen_topk_k<2><<<g, th, 0, s>>>(w_use, xqb, sc->cand_scores, sc->cand_ids, sc->tile_max, sc->tile_sum, n_eff, nblk, n_tiles); break;
         case 3: cu_q2u_screen_topk_k<3><<<g, th, 0, s>>>(w_use, xqb, sc->cand_scores, sc->cand_ids, sc->tile_max, sc->tile_sum, n_eff, nblk, n_tiles); break;
@@ -727,10 +870,10 @@ extern "C" int rad_llm_lm_head_screen_sample(
         case 16: cu_q2u_screen_topk_k<16><<<g, th, 0, s>>>(w_use, xqb, sc->cand_scores, sc->cand_ids, sc->tile_max, sc->tile_sum, n_eff, nblk, n_tiles); break;
         default: return 1;
     }
-    int target_m = (top_k == -16) ? 256 : ((temp > 1e-5f) ? ((top_k > 0 && top_k * 8 > 256) ? (top_k * 8 > 512 ? 512 : top_k * 8) : 256) : 128);
+    int target_m = (top_k == -16) ? 256 : ((temp > 1e-5f) ? ((top_k > 0 && top_k * 8 > 256) ? (top_k * 8 > 512 ? 512 : top_k * 8) : 256) : 192);
     cu_q2u_rescore_exact_k<<<dim3(b), dim3(256), 0, s>>>(
         w_exact, xqb, sc->cand_scores, sc->cand_ids, sc->tile_max, sc->tile_sum,
-        sub_ids, d_tok_out, d_conf_out, n_tiles, nblk, target_m,
+        sub_ids, d_tok_out, d_conf_out, n_tiles, n_vocab, nblk, target_m,
         softcap, temp, top_k, top_p, min_p, seed);
     return 0;
 }

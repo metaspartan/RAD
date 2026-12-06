@@ -1061,6 +1061,29 @@ pub fn dequant_fp8_block_to_f32(
     out
 }
 
+pub fn dequant_mxfp8_st_to_f32(w_bytes: &[u8], scales: &[u8], rows: usize, cols: usize) -> Vec<f32> {
+    let nblk_row = cols / 32;
+    let mut out = vec![0.0f32; rows * cols];
+    for r in 0..rows {
+        let w_row = &w_bytes[r * cols..(r + 1) * cols];
+        let o_row = &mut out[r * cols..(r + 1) * cols];
+        let s_row = &scales[r * nblk_row..(r + 1) * nblk_row];
+        for b in 0..nblk_row {
+            let e = s_row[b];
+            let sc = if e == 0 {
+                f32::from_bits(0x0040_0000)
+            } else {
+                f32::from_bits((e as u32) << 23)
+            };
+            let base = b * 32;
+            for j in 0..32 {
+                o_row[base + j] = fp8_e4m3_to_f32(w_row[base + j]) * sc;
+            }
+        }
+    }
+    out
+}
+
 pub fn dequant_mxfp4_st_to_f32(blocks: &[u8], scales: &[u8], rows: usize, cols: usize) -> Vec<f32> {
     let nblk_row = cols / 32;
     let mut out = vec![0.0f32; rows * cols];

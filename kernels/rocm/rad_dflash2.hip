@@ -328,8 +328,9 @@ extern "C" __global__ void dflash2_select_path_k(const int* __restrict__ cand_id
                 int chosen = cids[(slot - 1) * 16 + bi];
                 out_toks[slot] = chosen;
                 prev_tok = chosen;
-                if (d_best_b && u == 0 && evict_alpha > 0.0f) {
-                    float p_slot = fminf(1.0f, (1.0f / fmaxf(se, 1.0f)) * evict_alpha);
+                if (d_best_b && evict_alpha > 0.0f) {
+                    float eff_a = (evict_alpha > 1.0f) ? (evict_alpha - 1.0f) : evict_alpha;
+                    float p_slot = fminf(1.0f, (1.0f / fmaxf(se, 1.0f)) * eff_a);
                     p_cum *= p_slot;
                     e_emit += p_cum;
                     if (slot == 1) e2 = e_emit;
@@ -342,14 +343,15 @@ extern "C" __global__ void dflash2_select_path_k(const int* __restrict__ cand_id
         __syncthreads();
     }
 
-    if (tid == 0 && d_best_b && u == 0) {
+    if (tid == 0 && d_best_b) {
         int best_b = K_len;
         if (evict_alpha > 0.0f && K_len == 8) {
-            float r2 = e2 / 12.6f;
-            float r3 = e3 / 14.0f;
-            float r4 = e4 / 15.2f;
-            float r6 = e6 / 18.0f;
-            float r8 = e_emit / 20.4f;
+            bool moe_c = (evict_alpha > 1.0f);
+            float r2 = e2 / (moe_c ? 14.5f : 12.6f);
+            float r3 = e3 / (moe_c ? 18.8f : 14.0f);
+            float r4 = e4 / (moe_c ? 23.0f : 15.2f);
+            float r6 = e6 / (moe_c ? 31.0f : 18.0f);
+            float r8 = e_emit / (moe_c ? 38.5f : 20.4f);
             float br = r2;
             best_b = 2;
             if (r3 > br) { br = r3; best_b = 3; }
@@ -357,7 +359,7 @@ extern "C" __global__ void dflash2_select_path_k(const int* __restrict__ cand_id
             if (r6 > br) { br = r6; best_b = 6; }
             if (r8 > br) { best_b = 8; }
         }
-        d_best_b[0] = best_b;
+        d_best_b[u] = best_b;
     }
 }
 

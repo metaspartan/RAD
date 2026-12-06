@@ -1071,8 +1071,9 @@ kernel void mtl_dflash2_select_path(
             int chosen = cids[(slot - 1) * 16 + bi];
             out_toks[slot] = chosen;
             prev_tok = chosen;
-            if (p.has_best_b && u == 0 && p.evict_alpha > 0.0f) {
-                float p_slot = fmin(1.0f, (1.0f / fmax(se, 1.0f)) * p.evict_alpha);
+            if (p.has_best_b && p.evict_alpha > 0.0f) {
+                float eff_a = (p.evict_alpha > 1.0f) ? (p.evict_alpha - 1.0f) : p.evict_alpha;
+                float p_slot = fmin(1.0f, (1.0f / fmax(se, 1.0f)) * eff_a);
                 p_cum *= p_slot;
                 e_emit += p_cum;
                 if (slot == 1) e2 = e_emit;
@@ -1084,17 +1085,18 @@ kernel void mtl_dflash2_select_path(
         threadgroup_barrier(mem_flags::mem_threadgroup);
     }
 
-    if (tid == 0 && p.has_best_b && u == 0) {
+    if (tid == 0 && p.has_best_b) {
         int best_b = p.K_len;
         if (p.evict_alpha > 0.0f && p.K_len == 8) {
-            float r2 = e2 / 25.0f, r3 = e3 / 32.0f, r4 = e4 / 38.0f, r6 = e6 / 50.0f, r8 = e_emit / 61.0f;
+            bool moe_c = (p.evict_alpha > 1.0f);
+            float r2 = e2 / (moe_c ? 18.0f : 25.0f), r3 = e3 / (moe_c ? 24.0f : 32.0f), r4 = e4 / (moe_c ? 30.0f : 38.0f), r6 = e6 / (moe_c ? 42.0f : 50.0f), r8 = e_emit / (moe_c ? 54.0f : 61.0f);
             float br = r2; best_b = 2;
             if (r3 > br) { br = r3; best_b = 3; }
             if (r4 > br) { br = r4; best_b = 4; }
             if (r6 > br) { br = r6; best_b = 6; }
             if (r8 > br) { best_b = 8; }
         }
-        d_best_b[0] = best_b;
+        d_best_b[u] = best_b;
     }
 }
 

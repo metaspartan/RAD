@@ -1034,8 +1034,8 @@ static bool rocm_get_w_as_i8(hipStream_t s, const uint8_t* w, int n, int k, bool
     if (!g_rocm_q4_i8_full && g_rocm_q4_i8_bytes + w_bytes + s_bytes <= kMaxRocmQ4I8Cache) {
         size_t free_b = 0, tot_b = 0;
         if (hipMemGetInfo(&free_b, &tot_b) == hipSuccess) {
-            size_t cap = (g_rocm_flux_mode == 0 && tot_b <= (40ULL << 30)) ? (5ULL << 30) : kMaxRocmQ4I8Cache;
-            size_t reserve = (g_rocm_flux_mode == 0 && tot_b <= (40ULL << 30)) ? (384ULL << 20) : (1536ULL << 20);
+            size_t cap = (g_rocm_flux_mode == 0 && tot_b <= (40ULL << 30)) ? (4ULL << 30) : kMaxRocmQ4I8Cache;
+            size_t reserve = (g_rocm_flux_mode == 0 && tot_b <= (40ULL << 30)) ? (1024ULL << 20) : (1536ULL << 20);
             if (g_rocm_q4_i8_bytes + w_bytes + s_bytes <= cap && free_b >= w_bytes + s_bytes + reserve) {
                 can_cache = true;
             } else if (g_rocm_flux_mode == 0 && free_b < reserve + (64ULL << 20)) {
@@ -1089,13 +1089,13 @@ static int rad_rocm_gemm_w8a8_exec(hipStream_t s, const RocmW8Entry& we, const v
     size_t need_x = (size_t)B * (size_t)k;
     size_t need_sx = (size_t)B * (size_t)n_grp;
     if (need_x > g_rocm_tmp_xi8_cap) {
-        if (g_rocm_tmp_xi8) (void)hipFree(g_rocm_tmp_xi8);
-        (void)hipMalloc(&g_rocm_tmp_xi8, need_x);
+        if (g_rocm_tmp_xi8) { (void)hipFree(g_rocm_tmp_xi8); g_rocm_tmp_xi8 = nullptr; g_rocm_tmp_xi8_cap = 0; }
+        if (hipMalloc(&g_rocm_tmp_xi8, need_x) != hipSuccess) { g_rocm_tmp_xi8 = nullptr; g_rocm_tmp_xi8_cap = 0; return 0; }
         g_rocm_tmp_xi8_cap = need_x;
     }
     if (need_sx > g_rocm_tmp_sx_cap) {
-        if (g_rocm_tmp_sx) (void)hipFree(g_rocm_tmp_sx);
-        (void)hipMalloc(&g_rocm_tmp_sx, need_sx * sizeof(float));
+        if (g_rocm_tmp_sx) { (void)hipFree(g_rocm_tmp_sx); g_rocm_tmp_sx = nullptr; g_rocm_tmp_sx_cap = 0; }
+        if (hipMalloc(&g_rocm_tmp_sx, need_sx * sizeof(float)) != hipSuccess) { g_rocm_tmp_sx = nullptr; g_rocm_tmp_sx_cap = 0; return 0; }
         g_rocm_tmp_sx_cap = need_sx;
     }
     if (g_rocm_xi8_tag != Xq || g_rocm_xi8_k != k || g_rocm_xi8_b != B || g_rocm_xi8_g != n_grp) {
@@ -1444,6 +1444,13 @@ int rad_cache_clear() {
         if (kv.second.sw) (void)hipFree(kv.second.sw);
     }
     g_rocm_vae_wi8_cache.clear();
+    if (g_rocm_tmp_wi8) { (void)hipFree(g_rocm_tmp_wi8); g_rocm_tmp_wi8 = nullptr; g_rocm_tmp_wi8_cap = 0; }
+    if (g_rocm_tmp_sw) { (void)hipFree(g_rocm_tmp_sw); g_rocm_tmp_sw = nullptr; g_rocm_tmp_sw_cap = 0; }
+    if (g_rocm_tmp_xi8) { (void)hipFree(g_rocm_tmp_xi8); g_rocm_tmp_xi8 = nullptr; g_rocm_tmp_xi8_cap = 0; }
+    if (g_rocm_tmp_sx) { (void)hipFree(g_rocm_tmp_sx); g_rocm_tmp_sx = nullptr; g_rocm_tmp_sx_cap = 0; }
+    if (g_rocm_vae_xi8) { (void)hipFree(g_rocm_vae_xi8); g_rocm_vae_xi8 = nullptr; g_rocm_vae_xi8_cap = 0; }
+    if (g_rocm_vae_sx) { (void)hipFree(g_rocm_vae_sx); g_rocm_vae_sx = nullptr; g_rocm_vae_sx_cap = 0; }
+    if (g_rocm_vae_amax) { (void)hipFree(g_rocm_vae_amax); g_rocm_vae_amax = nullptr; g_rocm_vae_amax_cap = 0; g_rocm_vae_amax_tag = nullptr; g_rocm_vae_amax_hw = 0; }
     return 0;
 }
 

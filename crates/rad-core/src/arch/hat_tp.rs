@@ -917,6 +917,149 @@ impl StandardLlm {
         Ok(tok)
     }
 
+    pub fn eval_prompt_logprobs(&mut self, tokens: &[i32]) -> Result<(Vec<f32>, i32)> {
+        if tokens.is_empty() {
+            anyhow::bail!("empty prompt");
+        }
+        self.reset();
+        let n_tok = tokens.len();
+        let vocab = self.cfg.vocab_size;
+        let n_embd = self.cfg.n_embd;
+        let n_embd_i = n_embd as i32;
+        let sc = self.cfg.final_logit_softcap;
+        let sub_b = 32usize.min(self.max_batch).max(1);
+        let tmp_logits = crate::weights::dev_alloc(sub_b * vocab * 4)?;
+        let mut host_logits = vec![0.0f32; sub_b * vocab];
+        let mut out_lps = Vec::with_capacity(n_tok.saturating_sub(1));
+        let mut last_arg = 0i32;
+        let mut off = 0usize;
+        while off < n_tok {
+            let chunk = (n_tok - off).min(self.max_batch);
+            let pos_ids: Vec<i32> = (off..off + chunk).map(|i| i as i32).collect();
+            self.forward_chunk_ext(Some(&tokens[off..off + chunk]), None, &pos_ids, off, None, None, None)?;
+            self.pos = off + chunk;
+            let s = self.stream;
+            let hc_normed = self.hc.as_ref().map(|h| h.out_norm.is_some()).unwrap_or(false);
+            let mut r0 = 0usize;
+            while r0 < chunk {
+                let cnt = (chunk - r0).min(sub_b);
+                let src_ptr = unsafe { (self.cur.ptr as *const f32).add(r0 * n_embd) };
+                let base_norm_ptr = if hc_normed {
+                    src_ptr
+                } else {
+                    unsafe {
+                        crate::arch::ops_ext::rad_llm_rmsnorm(
+                            s,
+                            src_ptr,
+                            self.out_norm.ptr as *const f32,
+                            self.norm_buf.ptr as *mut f32,
+                            n_embd_i,
+                            cnt as i32,
+                            self.cfg.rms_eps,
+                            self.cfg.norm_weight_offset,
+                        );
+                    }
+                    self.norm_buf.ptr as *const f32
+                };
+                let head_x_ptr = if self.rot_lm_head {
+                    if let Some(ref h) = self.hadamard {
+                        unsafe {
+                            crate::arch::ops_ext::rad_llm_fwht(
+                                s,
+                                base_norm_ptr,
+                                h.signs_ptr(n_embd),
+                                self.rot_buf.ptr as *mut f32,
+                                n_embd_i,
+                                cnt as i32,
+                                h.block_size as i32,
+                                0,
+                                0,
+                                0,
+                                0,
+                            );
+                        }
+                        self.rot_buf.ptr as *const f32
+                    } else {
+                        base_norm_ptr
+                    }
+                } else {
+                    base_norm_ptr
+                };
+                if let Some(ref head) = self.lm_head {
+                    head.matmul(s, head_x_ptr, self.xq_buf.ptr, tmp_logits.ptr as *mut f32, cnt)?;
+                } else {
+                    unsafe {
+                        if self.tok_embd_fmt == 41 {
+                            crate::arch::ops_ext::rad_llm_gemm_q1_0(s, self.tok_embd.ptr as *const u8, head_x_ptr, tmp_logits.ptr as *mut f32, vocab as i32, n_embd_i, cnt as i32);
+                        } else if self.tok_embd_fmt == 42 {
+                            crate::arch::ops_ext::rad_llm_gemm_q2_0(s, self.tok_embd.ptr as *const u8, head_x_ptr, tmp_logits.ptr as *mut f32, vocab as i32, n_embd_i, cnt as i32);
+                        } else if self.tok_embd_fmt == 2 {
+                            crate::ops::rad_quantize_q8_1(s, head_x_ptr, self.xq_buf.ptr, n_embd_i, cnt as i32);
+                            crate::ops::rad_gemm_q4_0_sudot4(s, self.tok_embd.ptr as *const u8, self.xq_buf.ptr, tmp_logits.ptr as *mut f32, vocab as i32, n_embd_i, cnt as i32);
+                        } else {
+                            crate::ops::rad_quantize_q8_1(s, head_x_ptr, self.xq_buf.ptr, n_embd_i, cnt as i32);
+                            crate::ops::rad_gemm_q8_0_sudot4(s, self.tok_embd.ptr as *const u8, self.xq_buf.ptr, tmp_logits.ptr as *mut f32, vocab as i32, n_embd_i, cnt as i32);
+                        }
+                    }
+                }
+                unsafe { rad_hip::hipStreamSynchronize(s) };
+                let bytes = cnt * vocab * 4;
+                let raw = unsafe { std::slice::from_raw_parts_mut(host_logits.as_mut_ptr() as *mut u8, bytes) };
+                unsafe {
+                    rad_hip::hipMemcpy(raw.as_mut_ptr() as *mut core::ffi::c_void, tmp_logits.ptr, bytes, rad_hip::HIP_MEMCPY_DEVICE_TO_HOST);
+                }
+                for i in 0..cnt {
+                    let gpos = off + r0 + i;
+                    let row = &host_logits[i * vocab..(i + 1) * vocab];
+                    let mut mx = f32::NEG_INFINITY;
+                    let mut best_id = 0usize;
+                    if sc > 0.0 {
+                        for (vid, &raw_v) in row.iter().enumerate() {
+                            let v = sc * (raw_v / sc).tanh();
+                            if v > mx {
+                                mx = v;
+                                best_id = vid;
+                            }
+                        }
+                        if gpos + 1 < n_tok {
+                            let tgt = tokens[gpos + 1] as usize;
+                            let mut se = 0.0f64;
+                            for &raw_v in row {
+                                let v = sc * (raw_v / sc).tanh();
+                                se += ((v - mx) as f64).exp();
+                            }
+                            let tv = if tgt < vocab { sc * (row[tgt] / sc).tanh() } else { mx - 50.0 };
+                            out_lps.push((tv as f64 - mx as f64 - se.ln()) as f32);
+                        } else {
+                            last_arg = best_id as i32;
+                        }
+                    } else {
+                        for (vid, &v) in row.iter().enumerate() {
+                            if v > mx {
+                                mx = v;
+                                best_id = vid;
+                            }
+                        }
+                        if gpos + 1 < n_tok {
+                            let tgt = tokens[gpos + 1] as usize;
+                            let mut se = 0.0f64;
+                            for &v in row {
+                                se += ((v - mx) as f64).exp();
+                            }
+                            let tv = if tgt < vocab { row[tgt] } else { mx - 50.0 };
+                            out_lps.push((tv as f64 - mx as f64 - se.ln()) as f32);
+                        } else {
+                            last_arg = best_id as i32;
+                        }
+                    }
+                }
+                r0 += cnt;
+            }
+            off += chunk;
+        }
+        Ok((out_lps, last_arg))
+    }
+
     pub(super) fn step_fast(&mut self, tok: i32) -> Result<i32> {
         if self.pos >= self.max_ctx {
             anyhow::bail!("context limit reached ({})", self.max_ctx);

@@ -1,7 +1,7 @@
 use serde::{Deserialize, Serialize};
 use std::collections::VecDeque;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, Ordering};
 use std::sync::{Mutex, OnceLock, RwLock};
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 use tokio::sync::Notify;
@@ -341,6 +341,8 @@ pub(crate) struct UiTelemetry {
     llm_load_flag: AtomicBool,
     image_unload_flag: AtomicBool,
     image_load_flag: AtomicBool,
+    vram_swap: AtomicBool,
+    vram_owner: AtomicU8,
     notify: Notify,
 }
 
@@ -398,6 +400,8 @@ impl UiTelemetry {
             llm_load_flag: AtomicBool::new(false),
             image_unload_flag: AtomicBool::new(false),
             image_load_flag: AtomicBool::new(false),
+            vram_swap: AtomicBool::new(false),
+            vram_owner: AtomicU8::new(if has_llm { 1 } else if has_img { 2 } else { 0 }),
             notify: Notify::new(),
         };
         me.push_log("info", "engine", "RAD runtime initialized");
@@ -504,6 +508,62 @@ impl UiTelemetry {
 
     pub(crate) fn take_image_load(&self) -> bool {
         self.image_load_flag.swap(false, Ordering::Relaxed)
+    }
+
+    pub(crate) fn set_vram_swap(&self, enabled: bool) {
+        self.vram_swap.store(enabled, Ordering::Relaxed);
+    }
+
+    #[allow(dead_code)]
+    pub(crate) fn vram_swap_active(&self) -> bool {
+        self.vram_swap.load(Ordering::Relaxed)
+    }
+
+    pub(crate) fn has_llm_unload_pending(&self) -> bool {
+        self.llm_unload_flag.load(Ordering::Relaxed)
+    }
+
+    pub(crate) fn has_image_unload_pending(&self) -> bool {
+        self.image_unload_flag.load(Ordering::Relaxed)
+    }
+
+    pub(crate) fn acquire_vram_owner(&self, target: u8, timeout_ms: u64) -> bool {
+        if !self.vram_swap.load(Ordering::Relaxed) {
+            return true;
+        }
+        let deadline = Instant::now() + std::time::Duration::from_millis(timeout_ms);
+        loop {
+            let cur = self.vram_owner.load(Ordering::Acquire);
+            if cur == target {
+                return true;
+            }
+            if cur == 0 {
+                if self
+                    .vram_owner
+                    .compare_exchange(0, target, Ordering::AcqRel, Ordering::Acquire)
+                    .is_ok()
+                {
+                    return true;
+                }
+                continue;
+            }
+            if cur == 1 && target == 2 {
+                self.request_llm_unload();
+            } else if cur == 2 && target == 1 {
+                self.request_image_unload();
+            }
+            if Instant::now() >= deadline {
+                return false;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(25));
+        }
+    }
+
+    pub(crate) fn release_vram_owner(&self, owner: u8) {
+        let _ = self
+            .vram_owner
+            .compare_exchange(owner, 0, Ordering::AcqRel, Ordering::Acquire);
+        self.wake();
     }
 
     pub(crate) fn notified(&self) -> tokio::sync::futures::Notified<'_> {

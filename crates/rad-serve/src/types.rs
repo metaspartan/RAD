@@ -11,6 +11,7 @@ pub(crate) static REQ_SEQ: AtomicU64 = AtomicU64::new(1);
 
 pub(crate) enum GenEvent {
     Prefill { prompt_n: usize, cached_n: usize, pp_ms: f64 },
+    PromptLogprobs(Vec<f32>),
     Token(u32),
     Done { finish_reason: &'static str, pred_n: usize, dec_ms: f64 },
     Error(String),
@@ -25,8 +26,22 @@ pub(crate) struct GenJob {
     #[allow(dead_code)]
     pub(crate) enable_thinking: bool,
     pub(crate) json_grammar: bool,
+    pub(crate) ignore_eos: bool,
+    pub(crate) cache_salt: u64,
+    pub(crate) echo_logprobs: bool,
     pub(crate) sampling: grammar::SamplingParams,
     pub(crate) tx: mpsc::UnboundedSender<GenEvent>,
+}
+
+pub(crate) fn hash_cache_salt(salt: Option<&str>) -> u64 {
+    let Some(s) = salt else { return 0; };
+    if s.is_empty() { return 0; }
+    let mut h: u64 = 0xcbf29ce484222325;
+    for &b in s.as_bytes() {
+        h ^= b as u64;
+        h = h.wrapping_mul(0x100000001b3);
+    }
+    if h == 0 { 1 } else { h }
 }
 
 pub(crate) enum Drafter {
@@ -422,6 +437,8 @@ pub(crate) struct ChatMessage {
 pub(crate) struct ChatTemplateKwargs {
     #[serde(default)]
     pub(crate) enable_thinking: Option<bool>,
+    #[serde(default)]
+    pub(crate) reasoning_effort: Option<String>,
 }
 
 #[derive(Deserialize, Default)]
@@ -501,13 +518,21 @@ pub(crate) struct ChatRequest {
     pub(crate) response_format: Option<serde_json::Value>,
     #[serde(default)]
     pub(crate) chat_template_kwargs: Option<ChatTemplateKwargs>,
+    #[serde(default)]
+    pub(crate) reasoning_effort: Option<String>,
+    #[serde(default)]
+    pub(crate) ignore_eos: Option<bool>,
+    #[serde(default)]
+    pub(crate) cache_salt: Option<String>,
 }
 
 #[derive(Deserialize)]
 #[serde(untagged)]
 pub(crate) enum PromptInput {
     Single(String),
+    TokenIds(Vec<i32>),
     Batch(Vec<String>),
+    BatchTokenIds(Vec<Vec<i32>>),
 }
 
 #[derive(Deserialize)]
@@ -531,6 +556,16 @@ pub(crate) struct CompletionRequest {
     pub(crate) min_p: Option<f32>,
     #[serde(default)]
     pub(crate) stop: Option<StopInput>,
+    #[serde(default)]
+    pub(crate) echo: Option<bool>,
+    #[serde(default)]
+    pub(crate) logprobs: Option<serde_json::Value>,
+    #[serde(default)]
+    pub(crate) prompt_logprobs: Option<serde_json::Value>,
+    #[serde(default)]
+    pub(crate) ignore_eos: Option<bool>,
+    #[serde(default)]
+    pub(crate) cache_salt: Option<String>,
 }
 
 #[derive(Deserialize)]

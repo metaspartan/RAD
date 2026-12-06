@@ -32,3 +32,9 @@ pub use tokenizers::Tokenizer;
 pub use tp::{TpConfig, TpShardPlan};
 pub use ubtree::{UBTreeDrafter, UBTreeProposal, UbtPrefixSnap};
 pub use vision::VisionEncoder;
+
+pub fn clear_gpu_caches() {
+    unsafe {
+        let _ = crate::arch::ops_ext::rad_cache_clear();
+    }
+}

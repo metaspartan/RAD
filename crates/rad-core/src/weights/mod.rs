@@ -287,26 +287,36 @@ impl WeightSource {
                     dequant::dequant_nvfp4_st_to_f32(bytes, s1_b, s2, t.shape[0], t.shape[1] * 2)
                 } else if (t.dtype == "I8" || t.dtype == "F8_E4M3") && t.shape.len() == 2 && st.has_tensor(&format!("{prefix}.weight_scale")) {
                     let (sc_t, sc_b) = st.tensor_bytes(&format!("{prefix}.weight_scale"))?;
-                    let sc = dequant::decode_st_to_f32(&sc_t.dtype, sc_b);
                     let n_out = t.shape[0];
                     let n_in = t.shape[1];
-                    let mut raw = dequant::decode_st_to_f32(&t.dtype, bytes);
-                    if sc.len() == 1 {
-                        let s0 = sc[0];
-                        for v in &mut raw { *v *= s0; }
-                    } else if sc.len() == n_out {
-                        for r in 0..n_out {
-                            let sr = sc[r];
-                            let row = &mut raw[r * n_in..(r + 1) * n_in];
-                            for v in row { *v *= sr; }
-                        }
-                    } else if sc.len() == n_in {
-                        for r in 0..n_out {
-                            let row = &mut raw[r * n_in..(r + 1) * n_in];
-                            for c in 0..n_in { row[c] *= sc[c]; }
+                    if t.dtype == "F8_E4M3" && (sc_t.dtype == "U8" || sc_t.dtype == "F8_E8M0") && (n_in % 32) == 0 && sc_b.len() == n_out * (n_in / 32) {
+                        dequant::dequant_mxfp8_st_to_f32(bytes, sc_b, n_out, n_in)
+                    } else {
+                        let sc = dequant::decode_st_to_f32(&sc_t.dtype, sc_b);
+                        if t.dtype == "F8_E4M3" && sc_t.shape.len() == 2 && sc_t.shape[0] > 0 && sc_t.shape[1] > 0 && sc.len() > 1 && sc.len() != n_out && sc.len() != n_in {
+                            let blk_r = (n_out + sc_t.shape[0] - 1) / sc_t.shape[0];
+                            let blk_c = (n_in + sc_t.shape[1] - 1) / sc_t.shape[1];
+                            dequant::dequant_fp8_block_to_f32(bytes, &sc, n_out, n_in, blk_r, blk_c)
+                        } else {
+                            let mut raw = dequant::decode_st_to_f32(&t.dtype, bytes);
+                            if sc.len() == 1 {
+                                let s0 = sc[0];
+                                for v in &mut raw { *v *= s0; }
+                            } else if sc.len() == n_out {
+                                for r in 0..n_out {
+                                    let sr = sc[r];
+                                    let row = &mut raw[r * n_in..(r + 1) * n_in];
+                                    for v in row { *v *= sr; }
+                                }
+                            } else if sc.len() == n_in {
+                                for r in 0..n_out {
+                                    let row = &mut raw[r * n_in..(r + 1) * n_in];
+                                    for c in 0..n_in { row[c] *= sc[c]; }
+                                }
+                            }
+                            raw
                         }
                     }
-                    raw
                 } else {
                     dequant::decode_st_to_f32(&t.dtype, bytes)
                 };
@@ -1346,6 +1356,70 @@ impl WeightSource {
         let (dst_u, _, _) = load_proj("up_proj")?;
         let (dst_d, _, _) = load_proj("down_proj")?;
         Ok((dst_g, dst_u, dst_d, n_exp, n_ff, n_embd))
+    }
+
+    pub fn load_safetensors_experts_unfused_nvfp4(
+        &self,
+        experts_prefix: &str,
+        n_exp: usize,
+    ) -> Result<(DevBuf, DevBuf, DevBuf, DevBuf, DevBuf, DevBuf, usize, usize, usize)> {
+        let st = match self {
+            Self::Safetensors { st, .. } => st,
+            _ => anyhow::bail!("load_safetensors_experts_unfused_nvfp4 requires safetensors"),
+        };
+        let load_proj = |proj: &str| -> Result<(DevBuf, DevBuf, usize, usize)> {
+            let p0 = format!("{experts_prefix}.0.{proj}");
+            let (t0, _) = st.tensor_bytes(&format!("{p0}.weight"))?;
+            let n_out = t0.shape[0];
+            let n_in = t0.shape[1] * 2;
+            let q_row = n_in / 2;
+            let s_row = n_in / 16;
+            let rbytes = q_row + ((s_row + 15) & !15);
+            let ebytes = n_out * rbytes;
+            let mut host_w = vec![0u8; n_exp * ebytes];
+            let mut host_s2 = vec![1.0f32; n_exp];
+            let n_thr = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(4).min(8).min(n_exp).max(1);
+            let per = (n_exp + n_thr - 1) / n_thr;
+            std::thread::scope(|sc| {
+                let mut rem_w = host_w.as_mut_slice();
+                let mut rem_s2 = host_s2.as_mut_slice();
+                let mut cur = 0usize;
+                while cur < n_exp {
+                    let take = (n_exp - cur).min(per);
+                    let (pw, rw) = rem_w.split_at_mut(take * ebytes);
+                    let (ps, rs) = rem_s2.split_at_mut(take);
+                    rem_w = rw;
+                    rem_s2 = rs;
+                    let start = cur;
+                    cur += take;
+                    sc.spawn(move || -> Result<()> {
+                        for i in 0..take {
+                            let ei = start + i;
+                            let pref = format!("{experts_prefix}.{ei}.{proj}");
+                            let (_, wb) = st.tensor_bytes(&format!("{pref}.weight"))?;
+                            let (_, s1b) = st.tensor_bytes(&format!("{pref}.weight_scale"))?;
+                            let (s2t, s2b) = st.tensor_bytes(&format!("{pref}.weight_scale_2"))?;
+                            ps[i] = dequant::decode_st_to_f32(&s2t.dtype, s2b).first().copied().unwrap_or(1.0);
+                            let dst_e = &mut pw[i * ebytes..(i + 1) * ebytes];
+                            for r in 0..n_out {
+                                let dr = &mut dst_e[r * rbytes..(r + 1) * rbytes];
+                                dr[..q_row].copy_from_slice(&wb[r * q_row..(r + 1) * q_row]);
+                                dr[q_row..q_row + s_row].copy_from_slice(&s1b[r * s_row..(r + 1) * s_row]);
+                            }
+                        }
+                        Ok(())
+                    });
+                }
+            });
+            let mut dst = dev_alloc((n_exp * ebytes).max(16))?;
+            dev_copy_from(&mut dst, &host_w, None)?;
+            let dst_s2 = upload_f32(&host_s2)?;
+            Ok((dst, dst_s2, n_out, n_in))
+        };
+        let (dg, sg, n_ff, n_embd) = load_proj("gate_proj")?;
+        let (du, su, _, _) = load_proj("up_proj")?;
+        let (dd, sd, _, _) = load_proj("down_proj")?;
+        Ok((dg, du, dd, sg, su, sd, n_exp, n_ff, n_embd))
     }
 
     pub fn load_safetensors_experts_stacked_q4(

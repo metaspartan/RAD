@@ -1371,7 +1371,20 @@ int rad_llm_gemv_f16_pair_b4(void* s_v, const float* wa, const float* wb, const 
     return 0;
 }
 
+extern "C" int rad_cu_get_q8_i8_cached(void* s_v, const uint8_t* w, int n, int k, const int8_t** out_w, const float** out_sw);
+extern "C" int rad_cuda_pair_i8_smallb(void* s_v, const int8_t* wa, const float* swa, const int8_t* wb, const float* swb, const void* xq, float* ya, float* yb, int n_a, int n_b, int k, int b);
+extern "C" int rad_cuda_qkv_i8_smallb(void* s_v, const int8_t* wq, const float* swq, const int8_t* wk, const float* swk, const int8_t* wv, const float* swv, const void* xq, float* q, float* k_out, float* v, int n_q, int n_kv, int k_dim, int b);
+extern "C" int rad_cuda_gu_act_i8_smallb(void* s_v, const int8_t* wg, const float* swg, const int8_t* wu, const float* swu, const void* xq, void* act_q8, int n_ff, int k_dim, int b, int act_kind);
+extern "C" int rad_cuda_hc_down_silu_inject_i8(void* s_v, const int8_t* w, const float* sw, const void* xq, void* q8_out, float* inject_g, int n_out, int low_rank, int k_dim, int hc_mult, int b, int fused_inject);
+extern "C" int rad_cuda_hc_up_collapse_i8_smallb(void* s_v, const int8_t* w, const float* sw, const void* xq, const float* norm_buf, float* dst, void* q8_out, int n_embd, int low_rank, int hc_mult, int b, int write_q8);
+
 int rad_llm_gu_act_q4_b4(void* s_v, const uint8_t* w_gate, const uint8_t* w_up, const void* xq, void* act_q8, int n_ff, int k_dim, int b, int act_kind) {
+    if (k_dim < 0) {
+        int ka = -k_dim; const int8_t *wg, *wu; const float *sg, *su;
+        if (rad_cu_get_q8_i8_cached(s_v, w_gate, n_ff, ka, &wg, &sg) && rad_cu_get_q8_i8_cached(s_v, w_up, n_ff, ka, &wu, &su))
+            return rad_cuda_gu_act_i8_smallb(s_v, wg, sg, wu, su, xq, act_q8, n_ff, ka, b, act_kind);
+        return 1;
+    }
     if ((n_ff & 31) != 0 || (k_dim & 31) != 0) return 1;
     cudaStream_t s = (cudaStream_t)s_v;
     dim3 g((n_ff + 31) / 32, 1), th(256);
@@ -1390,24 +1403,33 @@ int rad_llm_gu_act_q4_b4(void* s_v, const uint8_t* w_gate, const uint8_t* w_up, 
 }
 
 int rad_llm_pair_q4_b14(void* s_v, const uint8_t* wa, const uint8_t* wb, const void* xq, float* ya, float* yb, int n_a, int n_b, int k, int b) {
-    if ((k & 31) != 0) return 1;
-    cudaStream_t s = (cudaStream_t)s_v;
-    dim3 g((n_a + 31) / 32 + (n_b + 31) / 32, 1), th(256);
-    const ubt_q8_1_blk* xqb = reinterpret_cast<const ubt_q8_1_blk*>(xq);
-    switch (b) {
-        case 1: ubt_pair_q4_nt_k<1><<<g, th, 0, s>>>(wa, wb, xqb, ya, yb, n_a, n_b, k); return 0;
-        case 2: ubt_pair_q4_nt_k<2><<<g, th, 0, s>>>(wa, wb, xqb, ya, yb, n_a, n_b, k); return 0;
-        case 3: ubt_pair_q4_nt_k<3><<<g, th, 0, s>>>(wa, wb, xqb, ya, yb, n_a, n_b, k); return 0;
-        case 4: ubt_pair_q4_nt_k<4><<<g, th, 0, s>>>(wa, wb, xqb, ya, yb, n_a, n_b, k); return 0;
-        case 5: ubt_pair_q4_nt_k<5><<<g, th, 0, s>>>(wa, wb, xqb, ya, yb, n_a, n_b, k); return 0;
-        case 6: ubt_pair_q4_nt_k<6><<<g, th, 0, s>>>(wa, wb, xqb, ya, yb, n_a, n_b, k); return 0;
-        case 7: ubt_pair_q4_nt_k<7><<<g, th, 0, s>>>(wa, wb, xqb, ya, yb, n_a, n_b, k); return 0;
-        case 8: ubt_pair_q4_nt_k<8><<<g, th, 0, s>>>(wa, wb, xqb, ya, yb, n_a, n_b, k); return 0;
-        default: return 1;
+    if (k < 0) {
+        int ka = -k; const int8_t *ia, *ib; const float *sa, *sb;
+        if (rad_cu_get_q8_i8_cached(s_v, wa, n_a, ka, &ia, &sa) && rad_cu_get_q8_i8_cached(s_v, wb, n_b, ka, &ib, &sb))
+            return rad_cuda_pair_i8_smallb(s_v, ia, sa, ib, sb, xq, ya, yb, n_a, n_b, ka, b);
+        return 1;
     }
+    if ((k & 31) != 0) return 1;
+    cudaStream_t s = (cudaStream_t)s_v; dim3 g((n_a + 31) / 32 + (n_b + 31) / 32, 1), th(256);
+    const ubt_q8_1_blk* xqb = reinterpret_cast<const ubt_q8_1_blk*>(xq);
+    if (b == 1) { ubt_pair_q4_nt_k<1><<<g, th, 0, s>>>(wa, wb, xqb, ya, yb, n_a, n_b, k); return 0; }
+    if (b == 2) { ubt_pair_q4_nt_k<2><<<g, th, 0, s>>>(wa, wb, xqb, ya, yb, n_a, n_b, k); return 0; }
+    if (b == 3) { ubt_pair_q4_nt_k<3><<<g, th, 0, s>>>(wa, wb, xqb, ya, yb, n_a, n_b, k); return 0; }
+    if (b == 4) { ubt_pair_q4_nt_k<4><<<g, th, 0, s>>>(wa, wb, xqb, ya, yb, n_a, n_b, k); return 0; }
+    if (b == 5) { ubt_pair_q4_nt_k<5><<<g, th, 0, s>>>(wa, wb, xqb, ya, yb, n_a, n_b, k); return 0; }
+    if (b == 6) { ubt_pair_q4_nt_k<6><<<g, th, 0, s>>>(wa, wb, xqb, ya, yb, n_a, n_b, k); return 0; }
+    if (b == 7) { ubt_pair_q4_nt_k<7><<<g, th, 0, s>>>(wa, wb, xqb, ya, yb, n_a, n_b, k); return 0; }
+    if (b == 8) { ubt_pair_q4_nt_k<8><<<g, th, 0, s>>>(wa, wb, xqb, ya, yb, n_a, n_b, k); return 0; }
+    return 1;
 }
 
 int rad_llm_qkv_q4_b4(void* s_v, const uint8_t* wq, const uint8_t* wk, const uint8_t* wv, const void* xq, float* q, float* k, float* v, int n_q, int n_kv, int k_dim, int b) {
+    if (k_dim < 0) {
+        int ka = -k_dim; const int8_t *iq, *ik, *iv; const float *sq, *sk, *sv;
+        if (rad_cu_get_q8_i8_cached(s_v, wq, n_q, ka, &iq, &sq) && rad_cu_get_q8_i8_cached(s_v, wk, n_kv, ka, &ik, &sk) && rad_cu_get_q8_i8_cached(s_v, wv, n_kv, ka, &iv, &sv))
+            return rad_cuda_qkv_i8_smallb(s_v, iq, sq, ik, sk, iv, sv, xq, q, k, v, n_q, n_kv, ka, b);
+        return 1;
+    }
     if ((k_dim & 31) != 0) return 1;
     cudaStream_t s = (cudaStream_t)s_v;
     dim3 g((n_q + 31) / 32 + 2 * ((n_kv + 31) / 32), 1), th(256);
@@ -1671,57 +1693,57 @@ __global__ void cuda_hc_down_fast_q4_k(
 extern "C" {
 
 int rad_llm_hc_down_silu_inject_q4(void* s_v, const uint8_t* w_down, const void* xq, void* q8_out, float* inject_g, int n_out, int low_rank, int k_dim, int hc_mult, int b, int fused_inject) {
-    if (b < 1 || b > 16 || hc_mult < 1 || hc_mult > 4 || (low_rank & 31) != 0 || (k_dim & 31) != 0 || !q8_out) return 1;
-    int n_act = fused_inject ? (low_rank + hc_mult) : low_rank;
-    if (n_act > n_out) n_act = n_out;
-    dim3 g1((n_act + 31) / 32);
-    auto* xqb = reinterpret_cast<const ubt_q8_1_blk*>(xq);
-    auto* q8b = reinterpret_cast<ubt_q8_1_blk*>(q8_out);
-    cudaStream_t cs = (cudaStream_t)s_v;
-    if (b == 2) { cuda_hc_down_fast_q4_k<2><<<g1, dim3(512), 0, cs>>>(w_down, xqb, q8b, inject_g, n_out, low_rank, k_dim, hc_mult, fused_inject); return 0; }
-    if (b == 3) { cuda_hc_down_fast_q4_k<3><<<g1, dim3(512), 0, cs>>>(w_down, xqb, q8b, inject_g, n_out, low_rank, k_dim, hc_mult, fused_inject); return 0; }
-    if (b == 4) { cuda_hc_down_fast_q4_k<4><<<g1, dim3(512), 0, cs>>>(w_down, xqb, q8b, inject_g, n_out, low_rank, k_dim, hc_mult, fused_inject); return 0; }
-    if (b == 5) { cuda_hc_down_fast_q4_k<5><<<g1, dim3(512), 0, cs>>>(w_down, xqb, q8b, inject_g, n_out, low_rank, k_dim, hc_mult, fused_inject); return 0; }
-    if (b == 6) { cuda_hc_down_fast_q4_k<6><<<g1, dim3(512), 0, cs>>>(w_down, xqb, q8b, inject_g, n_out, low_rank, k_dim, hc_mult, fused_inject); return 0; }
-    if (b == 7) { cuda_hc_down_fast_q4_k<7><<<g1, dim3(512), 0, cs>>>(w_down, xqb, q8b, inject_g, n_out, low_rank, k_dim, hc_mult, fused_inject); return 0; }
-    if (b == 8) { cuda_hc_down_fast_q4_k<8><<<g1, dim3(512), 0, cs>>>(w_down, xqb, q8b, inject_g, n_out, low_rank, k_dim, hc_mult, fused_inject); return 0; }
-    cuda_hc_down_silu_inject_q4_k<<<dim3((n_act + 31) / 32, b), dim3(512), 0, cs>>>(
-        w_down, xqb, q8b, inject_g, n_out, low_rank, k_dim, hc_mult, b, fused_inject);
+    int is_q8 = (hc_mult < 0) ? 1 : 0; int hm = is_q8 ? -hc_mult : hc_mult;
+    if (b < 1 || b > 16 || hm < 1 || hm > 4 || (low_rank & 31) != 0 || (k_dim & 31) != 0 || !q8_out) return 1;
+    if (is_q8) {
+        const int8_t* wi; const float* sw;
+        return rad_cu_get_q8_i8_cached(s_v, w_down, n_out, k_dim, &wi, &sw) ? rad_cuda_hc_down_silu_inject_i8(s_v, wi, sw, xq, q8_out, inject_g, n_out, low_rank, k_dim, hm, b, fused_inject) : 1;
+    }
+    int n_act = fused_inject ? (low_rank + hm) : low_rank; if (n_act > n_out) n_act = n_out;
+    dim3 g1((n_act + 31) / 32); auto* xqb = reinterpret_cast<const ubt_q8_1_blk*>(xq); auto* q8b = reinterpret_cast<ubt_q8_1_blk*>(q8_out); cudaStream_t cs = (cudaStream_t)s_v;
+    if (b == 2) { cuda_hc_down_fast_q4_k<2><<<g1, dim3(512), 0, cs>>>(w_down, xqb, q8b, inject_g, n_out, low_rank, k_dim, hm, fused_inject); return 0; }
+    if (b == 3) { cuda_hc_down_fast_q4_k<3><<<g1, dim3(512), 0, cs>>>(w_down, xqb, q8b, inject_g, n_out, low_rank, k_dim, hm, fused_inject); return 0; }
+    if (b == 4) { cuda_hc_down_fast_q4_k<4><<<g1, dim3(512), 0, cs>>>(w_down, xqb, q8b, inject_g, n_out, low_rank, k_dim, hm, fused_inject); return 0; }
+    if (b == 5) { cuda_hc_down_fast_q4_k<5><<<g1, dim3(512), 0, cs>>>(w_down, xqb, q8b, inject_g, n_out, low_rank, k_dim, hm, fused_inject); return 0; }
+    if (b == 6) { cuda_hc_down_fast_q4_k<6><<<g1, dim3(512), 0, cs>>>(w_down, xqb, q8b, inject_g, n_out, low_rank, k_dim, hm, fused_inject); return 0; }
+    if (b == 7) { cuda_hc_down_fast_q4_k<7><<<g1, dim3(512), 0, cs>>>(w_down, xqb, q8b, inject_g, n_out, low_rank, k_dim, hm, fused_inject); return 0; }
+    if (b == 8) { cuda_hc_down_fast_q4_k<8><<<g1, dim3(512), 0, cs>>>(w_down, xqb, q8b, inject_g, n_out, low_rank, k_dim, hm, fused_inject); return 0; }
+    cuda_hc_down_silu_inject_q4_k<<<dim3((n_act + 31) / 32, b), dim3(512), 0, cs>>>(w_down, xqb, q8b, inject_g, n_out, low_rank, k_dim, hm, b, fused_inject);
     return 0;
 }
 
+extern "C" int rad_cuda_try_hc_up_collapse_prefill(void* s_v, const uint8_t* w_up, int is_q8, const void* xq, const float* norm_buf, float* dst, void* q8_out, int n_embd, int low_rank, int hc_mult, int b, int write_q8);
+
 int rad_llm_hc_up_collapse_q4(void* s_v, const uint8_t* w_up, const void* xq, const float* norm_buf, float* dst, void* q8_out, int n_embd, int low_rank, int hc_mult, int b, int write_q8) {
-    if (b < 1 || b > 16 || hc_mult < 1 || hc_mult > 4 || (n_embd & 31) != 0 || (low_rank & 31) != 0) return 1;
-    cudaStream_t s = (cudaStream_t)s_v;
-    const ubt_q8_1_blk* xqp = reinterpret_cast<const ubt_q8_1_blk*>(xq);
-    ubt_q8_1_blk* q8p = reinterpret_cast<ubt_q8_1_blk*>(q8_out);
+    int is_q8 = (hc_mult < 0) ? 1 : 0; int hm = is_q8 ? -hc_mult : hc_mult;
+    if (b >= 64 && hm == 4) return rad_cuda_try_hc_up_collapse_prefill(s_v, w_up, is_q8, xq, norm_buf, dst, q8_out, n_embd, low_rank, hm, b, write_q8);
+    if (b < 1 || b > 16 || hm < 1 || hm > 4 || (n_embd & 31) != 0 || (low_rank & 31) != 0) return 1;
+    if (is_q8) {
+        const int8_t* wi; const float* sw;
+        return rad_cu_get_q8_i8_cached(s_v, w_up, n_embd * hm, low_rank, &wi, &sw) ? rad_cuda_hc_up_collapse_i8_smallb(s_v, wi, sw, xq, norm_buf, dst, q8_out, n_embd, low_rank, hm, b, write_q8) : 1;
+    }
+    hc_mult = hm; cudaStream_t s = (cudaStream_t)s_v; const ubt_q8_1_blk* xqp = reinterpret_cast<const ubt_q8_1_blk*>(xq); ubt_q8_1_blk* q8p = reinterpret_cast<ubt_q8_1_blk*>(q8_out);
     if (b <= 8 && hc_mult == 4 && low_rank == 256) {
         dim3 g((unsigned)(n_embd >> 5)), bk(256);
-        switch (b) {
-            case 1: cuda_hc_up_fast256_q4_k<1><<<g, bk, 0, s>>>(w_up, xqp, norm_buf, dst, q8p, n_embd, write_q8); return 0;
-            case 2: cuda_hc_up_fast256_q4_k<2><<<g, bk, 0, s>>>(w_up, xqp, norm_buf, dst, q8p, n_embd, write_q8); return 0;
-            case 3: cuda_hc_up_fast256_q4_k<3><<<g, bk, 0, s>>>(w_up, xqp, norm_buf, dst, q8p, n_embd, write_q8); return 0;
-            case 4: cuda_hc_up_fast256_q4_k<4><<<g, bk, 0, s>>>(w_up, xqp, norm_buf, dst, q8p, n_embd, write_q8); return 0;
-            case 5: cuda_hc_up_fast256_q4_k<5><<<g, bk, 0, s>>>(w_up, xqp, norm_buf, dst, q8p, n_embd, write_q8); return 0;
-            case 6: cuda_hc_up_fast256_q4_k<6><<<g, bk, 0, s>>>(w_up, xqp, norm_buf, dst, q8p, n_embd, write_q8); return 0;
-            case 7: cuda_hc_up_fast256_q4_k<7><<<g, bk, 0, s>>>(w_up, xqp, norm_buf, dst, q8p, n_embd, write_q8); return 0;
-            case 8: cuda_hc_up_fast256_q4_k<8><<<g, bk, 0, s>>>(w_up, xqp, norm_buf, dst, q8p, n_embd, write_q8); return 0;
-            default: break;
-        }
+        if (b == 1) { cuda_hc_up_fast256_q4_k<1><<<g, bk, 0, s>>>(w_up, xqp, norm_buf, dst, q8p, n_embd, write_q8); return 0; }
+        if (b == 2) { cuda_hc_up_fast256_q4_k<2><<<g, bk, 0, s>>>(w_up, xqp, norm_buf, dst, q8p, n_embd, write_q8); return 0; }
+        if (b == 3) { cuda_hc_up_fast256_q4_k<3><<<g, bk, 0, s>>>(w_up, xqp, norm_buf, dst, q8p, n_embd, write_q8); return 0; }
+        if (b == 4) { cuda_hc_up_fast256_q4_k<4><<<g, bk, 0, s>>>(w_up, xqp, norm_buf, dst, q8p, n_embd, write_q8); return 0; }
+        if (b == 5) { cuda_hc_up_fast256_q4_k<5><<<g, bk, 0, s>>>(w_up, xqp, norm_buf, dst, q8p, n_embd, write_q8); return 0; }
+        if (b == 6) { cuda_hc_up_fast256_q4_k<6><<<g, bk, 0, s>>>(w_up, xqp, norm_buf, dst, q8p, n_embd, write_q8); return 0; }
+        if (b == 7) { cuda_hc_up_fast256_q4_k<7><<<g, bk, 0, s>>>(w_up, xqp, norm_buf, dst, q8p, n_embd, write_q8); return 0; }
+        cuda_hc_up_fast256_q4_k<8><<<g, bk, 0, s>>>(w_up, xqp, norm_buf, dst, q8p, n_embd, write_q8); return 0;
     }
     if (b <= 8 && hc_mult == 4 && low_rank == 64) {
         dim3 g((unsigned)(n_embd >> 5)), bk(256);
-        switch (b) {
-            case 1: cuda_hc_up_fast64_q4_k<1><<<g, bk, 0, s>>>(w_up, xqp, norm_buf, dst, q8p, n_embd, write_q8); return 0;
-            case 2: cuda_hc_up_fast64_q4_k<2><<<g, bk, 0, s>>>(w_up, xqp, norm_buf, dst, q8p, n_embd, write_q8); return 0;
-            case 3: cuda_hc_up_fast64_q4_k<3><<<g, bk, 0, s>>>(w_up, xqp, norm_buf, dst, q8p, n_embd, write_q8); return 0;
-            case 4: cuda_hc_up_fast64_q4_k<4><<<g, bk, 0, s>>>(w_up, xqp, norm_buf, dst, q8p, n_embd, write_q8); return 0;
-            case 5: cuda_hc_up_fast64_q4_k<5><<<g, bk, 0, s>>>(w_up, xqp, norm_buf, dst, q8p, n_embd, write_q8); return 0;
-            case 6: cuda_hc_up_fast64_q4_k<6><<<g, bk, 0, s>>>(w_up, xqp, norm_buf, dst, q8p, n_embd, write_q8); return 0;
-            case 7: cuda_hc_up_fast64_q4_k<7><<<g, bk, 0, s>>>(w_up, xqp, norm_buf, dst, q8p, n_embd, write_q8); return 0;
-            case 8: cuda_hc_up_fast64_q4_k<8><<<g, bk, 0, s>>>(w_up, xqp, norm_buf, dst, q8p, n_embd, write_q8); return 0;
-            default: break;
-        }
+        if (b == 1) { cuda_hc_up_fast64_q4_k<1><<<g, bk, 0, s>>>(w_up, xqp, norm_buf, dst, q8p, n_embd, write_q8); return 0; }
+        if (b == 2) { cuda_hc_up_fast64_q4_k<2><<<g, bk, 0, s>>>(w_up, xqp, norm_buf, dst, q8p, n_embd, write_q8); return 0; }
+        if (b == 3) { cuda_hc_up_fast64_q4_k<3><<<g, bk, 0, s>>>(w_up, xqp, norm_buf, dst, q8p, n_embd, write_q8); return 0; }
+        if (b == 4) { cuda_hc_up_fast64_q4_k<4><<<g, bk, 0, s>>>(w_up, xqp, norm_buf, dst, q8p, n_embd, write_q8); return 0; }
+        if (b == 5) { cuda_hc_up_fast64_q4_k<5><<<g, bk, 0, s>>>(w_up, xqp, norm_buf, dst, q8p, n_embd, write_q8); return 0; }
+        if (b == 6) { cuda_hc_up_fast64_q4_k<6><<<g, bk, 0, s>>>(w_up, xqp, norm_buf, dst, q8p, n_embd, write_q8); return 0; }
+        if (b == 7) { cuda_hc_up_fast64_q4_k<7><<<g, bk, 0, s>>>(w_up, xqp, norm_buf, dst, q8p, n_embd, write_q8); return 0; }
+        cuda_hc_up_fast64_q4_k<8><<<g, bk, 0, s>>>(w_up, xqp, norm_buf, dst, q8p, n_embd, write_q8); return 0;
     }
     cuda_hc_up_collapse_q4_k<<<dim3((n_embd + 31) / 32, b), dim3(256), 0, s>>>(w_up, xqp, norm_buf, dst, q8p, n_embd, low_rank, hc_mult, b, write_q8);
     return 0;
@@ -1855,47 +1877,115 @@ __global__ void rad_llm_gqa_decode_f16_multi_k(
     }
 }
 
+__global__ void rad_llm_gqa_decode_f16_multi_gqa8_k(
+    const float* __restrict__ q,
+    F16MultiConstPtrs16 k_ptrs,
+    F16MultiConstPtrs16 v_ptrs,
+    float* __restrict__ out,
+    const int* __restrict__ d_kv_pos,
+    int b_cnt, int n_head, int n_head_kv, int max_ctx,
+    int swa_window, float softcap
+) {
+    int kh = blockIdx.x;
+    int u = blockIdx.y;
+    int gqa = n_head / n_head_kv;
+    if (kh >= n_head_kv || u >= b_cnt) return;
+    int seq_len = d_kv_pos[u] + 1;
+    if (seq_len > max_ctx) seq_len = max_ctx;
+    int tid = threadIdx.x;
+    int wid = tid >> 5;
+    int lane = tid & 31;
+    int h = kh * gqa + wid;
+    int start = (swa_window > 0 && seq_len > swa_window) ? (seq_len - swa_window) : 0;
+    const float LOG2E = 1.4426950408889634f;
+    float q_sc = 0.0625f * (softcap > 0.0f ? 1.0f : LOG2E);
+    float qv[8], ov[8];
+    const float* qh = q + ((size_t)u * (size_t)n_head + (size_t)h) * 256u;
+#pragma unroll
+    for (int i = 0; i < 8; ++i) {
+        qv[i] = (wid < gqa) ? (qh[lane * 8 + i] * q_sc) : 0.0f;
+        ov[i] = 0.0f;
+    }
+    const __half* kc = k_ptrs.p[u];
+    const __half* vc = v_ptrs.p[u];
+    float m_w = -1e30f;
+    float l_w = 0.0f;
+    __shared__ __half sm_k[4][256];
+    __shared__ __half sm_v[4][256];
+    for (int p0 = start; p0 < seq_len; p0 += 4) {
+        int np = min(4, seq_len - p0);
+        int pi = tid >> 6;
+        int d4 = (tid & 63) * 4;
+        if (pi < np) {
+            size_t off = ((size_t)(p0 + pi) * (size_t)n_head_kv + (size_t)kh) * 256u + (size_t)d4;
+            *reinterpret_cast<uint2*>(&sm_k[pi][d4]) = *reinterpret_cast<const uint2*>(kc + off);
+            *reinterpret_cast<uint2*>(&sm_v[pi][d4]) = *reinterpret_cast<const uint2*>(vc + off);
+        }
+        __syncthreads();
+        if (wid < gqa) {
+            for (int j = 0; j < np; ++j) {
+                const __half2* kp2 = reinterpret_cast<const __half2*>(&sm_k[j][lane * 8]);
+                float dot = 0.0f;
+#pragma unroll
+                for (int i = 0; i < 8; i += 2) {
+                    float2 kf = __half22float2(kp2[i >> 1]);
+                    dot = fmaf(qv[i], kf.x, fmaf(qv[i + 1], kf.y, dot));
+                }
+                dot = ubt_warp_sum(dot);
+                if (softcap > 0.0f) dot = softcap * tanhf(dot / softcap) * LOG2E;
+                float eo = 1.0f, ec = 1.0f;
+                if (dot > m_w) {
+                    eo = (m_w > -1e29f) ? exp2f(m_w - dot) : 0.0f;
+                    l_w = fmaf(l_w, eo, 1.0f);
+                    m_w = dot;
+                } else {
+                    ec = exp2f(dot - m_w);
+                    l_w += ec;
+                }
+                const __half2* vp2 = reinterpret_cast<const __half2*>(&sm_v[j][lane * 8]);
+#pragma unroll
+                for (int i = 0; i < 8; i += 2) {
+                    float2 vf = __half22float2(vp2[i >> 1]);
+                    ov[i] = fmaf(ov[i], eo, ec * vf.x);
+                    ov[i + 1] = fmaf(ov[i + 1], eo, ec * vf.y);
+                }
+            }
+        }
+        __syncthreads();
+    }
+    if (wid < gqa) {
+        float inv = (l_w > 0.0f) ? (1.0f / l_w) : 0.0f;
+        float* oh = out + ((size_t)u * (size_t)n_head + (size_t)h) * 256u;
+#pragma unroll
+        for (int i = 0; i < 8; ++i) oh[lane * 8 + i] = ov[i] * inv;
+    }
+}
+
 extern "C" {
 
-int rad_llm_kv_store_f16_multi(
-    void* s_v, const float* k_in, const float* v_in,
-    uint16_t* const* k_ptrs, uint16_t* const* v_ptrs, const int* d_kv_pos,
-    int b, int n_head_kv, int dh, int max_ctx
-) {
+int rad_llm_kv_store_f16_multi(void* s_v, const float* k_in, const float* v_in, uint16_t* const* k_ptrs, uint16_t* const* v_ptrs, const int* d_kv_pos, int b, int n_head_kv, int dh, int max_ctx) {
     if (b <= 0 || b > 16) return -1;
     cudaStream_t s = (cudaStream_t)s_v;
     F16MultiPtrs16 kp{}, vp{};
-    for (int i = 0; i < b; ++i) {
-        kp.p[i] = reinterpret_cast<__half*>(k_ptrs[i]);
-        vp.p[i] = reinterpret_cast<__half*>(v_ptrs[i]);
-    }
-    rad_llm_kv_store_f16_multi_k<<<dim3(n_head_kv, b), 32, 0, s>>>(
-        k_in, v_in, kp, vp, d_kv_pos, b, n_head_kv, dh, max_ctx
-    );
+    for (int i = 0; i < b; ++i) { kp.p[i] = reinterpret_cast<__half*>(k_ptrs[i]); vp.p[i] = reinterpret_cast<__half*>(v_ptrs[i]); }
+    rad_llm_kv_store_f16_multi_k<<<dim3(n_head_kv, b), 32, 0, s>>>(k_in, v_in, kp, vp, d_kv_pos, b, n_head_kv, dh, max_ctx);
     return 0;
 }
 
-int rad_llm_gqa_decode_f16_multi(
-    void* s_v, const float* q,
-    const uint16_t* const* k_ptrs, const uint16_t* const* v_ptrs,
-    float* out, const int* d_kv_pos, int b,
-    int n_head, int n_head_kv, int dh, int max_ctx, int swa_window, float softcap
-) {
+int rad_llm_gqa_decode_f16_multi(void* s_v, const float* q, const uint16_t* const* k_ptrs, const uint16_t* const* v_ptrs, float* out, const int* d_kv_pos, int b, int n_head, int n_head_kv, int dh, int max_ctx, int swa_window, float softcap) {
     if (b <= 0 || b > 16 || (dh != 64 && dh != 128 && dh != 256)) return -1;
     cudaStream_t s = (cudaStream_t)s_v;
     F16MultiConstPtrs16 kp{}, vp{};
-    for (int i = 0; i < b; ++i) {
-        kp.p[i] = reinterpret_cast<const __half*>(k_ptrs[i]);
-        vp.p[i] = reinterpret_cast<const __half*>(v_ptrs[i]);
+    for (int i = 0; i < b; ++i) { kp.p[i] = reinterpret_cast<const __half*>(k_ptrs[i]); vp.p[i] = reinterpret_cast<const __half*>(v_ptrs[i]); }
+    int gqa = (n_head_kv > 0) ? (n_head / n_head_kv) : 1;
+    if (dh == 256 && gqa >= 2 && gqa <= 8 && gqa * n_head_kv == n_head) {
+        rad_llm_gqa_decode_f16_multi_gqa8_k<<<dim3(n_head_kv, b), 256, 0, s>>>(q, kp, vp, out, d_kv_pos, b, n_head, n_head_kv, max_ctx, swa_window, softcap);
+        return 0;
     }
     dim3 g(n_head, b);
-    if (dh == 64) {
-        rad_llm_gqa_decode_f16_multi_k<2><<<g, 128, 0, s>>>(q, kp, vp, out, d_kv_pos, b, n_head, n_head_kv, dh, max_ctx, swa_window, softcap);
-    } else if (dh == 128) {
-        rad_llm_gqa_decode_f16_multi_k<4><<<g, 128, 0, s>>>(q, kp, vp, out, d_kv_pos, b, n_head, n_head_kv, dh, max_ctx, swa_window, softcap);
-    } else {
-        rad_llm_gqa_decode_f16_multi_k<8><<<g, 128, 0, s>>>(q, kp, vp, out, d_kv_pos, b, n_head, n_head_kv, dh, max_ctx, swa_window, softcap);
-    }
+    if (dh == 64) rad_llm_gqa_decode_f16_multi_k<2><<<g, 128, 0, s>>>(q, kp, vp, out, d_kv_pos, b, n_head, n_head_kv, dh, max_ctx, swa_window, softcap);
+    else if (dh == 128) rad_llm_gqa_decode_f16_multi_k<4><<<g, 128, 0, s>>>(q, kp, vp, out, d_kv_pos, b, n_head, n_head_kv, dh, max_ctx, swa_window, softcap);
+    else rad_llm_gqa_decode_f16_multi_k<8><<<g, 128, 0, s>>>(q, kp, vp, out, d_kv_pos, b, n_head, n_head_kv, dh, max_ctx, swa_window, softcap);
     return 0;
 }
 

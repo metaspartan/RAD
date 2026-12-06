@@ -125,11 +125,29 @@ impl StandardLlm {
         let mut free_b: usize = 0;
         let mut total_b: usize = 0;
         if unsafe { rad_hip::hipMemGetInfo(&mut free_b, &mut total_b) } == rad_hip::HIP_SUCCESS && free_b > 0 {
+            let mut avail_b = free_b;
+            let mut reserve_b: usize = 2 * 1024 * 1024 * 1024;
+            if total_b >= 60 * 1024 * 1024 * 1024 {
+                if let Ok(mi) = std::fs::read_to_string("/proc/meminfo") {
+                    for line in mi.lines() {
+                        if let Some(rest) = line.strip_prefix("MemAvailable:") {
+                            if let Some(kb) = rest.split_whitespace().next().and_then(|s| s.parse::<usize>().ok()) {
+                                avail_b = avail_b.max(kb.saturating_mul(1024));
+                            }
+                            break;
+                        }
+                    }
+                }
+                reserve_b = 16 * 1024 * 1024 * 1024;
+            }
             let per_slot = self.slot_bytes_estimate();
             let logits_per = self.cfg.vocab_size * 4;
-            let budget = free_b.saturating_sub(2 * 1024 * 1024 * 1024);
+            let budget = avail_b.saturating_sub(reserve_b);
             let fit = budget / (per_slot + logits_per).max(1);
             cap = cap.min(fit + 1);
+            if per_slot >= 4 * 1024 * 1024 * 1024 {
+                cap = cap.min(10);
+            }
         }
         if cap <= 1 {
             return Ok(1);
@@ -162,7 +180,7 @@ impl StandardLlm {
         }
     }
 
-    fn swap_slot_with_zero(&mut self, seq: usize) {
+    pub(super) fn swap_slot_with_zero(&mut self, seq: usize) {
         if seq == 0 {
             return;
         }
@@ -199,6 +217,43 @@ impl StandardLlm {
         self.swap_slot_with_zero(seq);
         let res = self.prefill(tokens);
         self.swap_slot_with_zero(seq);
+        res
+    }
+
+    pub fn restore_prefix_seq(&mut self, seq: usize, snap: &crate::StdPrefixSnap) -> Result<()> {
+        if seq == 0 {
+            return self.restore_prefix_snapshot(snap);
+        }
+        self.swap_slot_with_zero(seq);
+        let res = self.restore_prefix_snapshot(snap);
+        self.swap_slot_with_zero(seq);
+        res
+    }
+
+    pub fn prefill_seq_chunk(&mut self, seq: usize, chunk_toks: &[i32], start_pos: usize, is_last: bool) -> Result<Option<i32>> {
+        if chunk_toks.is_empty() {
+            anyhow::bail!("empty prefill chunk");
+        }
+        if seq != 0 {
+            self.swap_slot_with_zero(seq);
+        }
+        let res = (|| -> Result<Option<i32>> {
+            if start_pos == 0 {
+                self.reset();
+            }
+            let pos_ids: Vec<i32> = (start_pos..start_pos + chunk_toks.len()).map(|i| i as i32).collect();
+            self.forward_chunk_ext(Some(chunk_toks), None, &pos_ids, start_pos, None, None, None)?;
+            self.pos = start_pos + chunk_toks.len();
+            if is_last {
+                let tok = self.compute_last_logits_and_argmax(chunk_toks.len() - 1)?;
+                Ok(Some(tok))
+            } else {
+                Ok(None)
+            }
+        })();
+        if seq != 0 {
+            self.swap_slot_with_zero(seq);
+        }
         res
     }
 
@@ -258,7 +313,7 @@ impl StandardLlm {
         Ok(out)
     }
 
-    fn slot_kv_ptrs(&self, seq: usize, kv_idx: usize) -> (*mut u16, *mut u16) {
+    pub(super) fn slot_kv_ptrs(&self, seq: usize, kv_idx: usize) -> (*mut u16, *mut u16) {
         let kv_l = if seq == 0 {
             &self.kv[kv_idx]
         } else {
@@ -267,7 +322,7 @@ impl StandardLlm {
         (kv_l.k.ptr as *mut u16, kv_l.v.ptr as *mut u16)
     }
 
-    fn slot_qsa_ptrs(&self, seq: usize, kv_idx: usize) -> Option<(*mut u16, *mut u16)> {
+    pub(super) fn slot_qsa_ptrs(&self, seq: usize, kv_idx: usize) -> Option<(*mut u16, *mut u16)> {
         let qkv_opt = if seq == 0 {
             self.qsa.as_ref()?.kv.get(kv_idx)?
         } else {
@@ -276,7 +331,7 @@ impl StandardLlm {
         qkv_opt.as_ref().map(|k| (k.k_raw.ptr as *mut u16, k.k_pool.ptr as *mut u16))
     }
 
-    fn slot_conv_ptr(&self, seq: usize, li: usize) -> Option<*mut f32> {
+    pub(super) fn slot_conv_ptr(&self, seq: usize, li: usize) -> Option<*mut f32> {
         let opt = if seq == 0 {
             &self.conv_states[li]
         } else {
@@ -285,7 +340,7 @@ impl StandardLlm {
         opt.as_ref().map(|b| b.ptr as *mut f32)
     }
 
-    fn slot_gdn_ssm_ptr(&self, seq: usize, li: usize) -> Option<*mut f32> {
+    pub(super) fn slot_gdn_ssm_ptr(&self, seq: usize, li: usize) -> Option<*mut f32> {
         let opt = if seq == 0 {
             &self.gdn_ssm_states[li]
         } else {
@@ -336,10 +391,10 @@ impl StandardLlm {
 
         let no_graph = std::env::var("RAD_NO_GRAPH").map(|v| v == "1").unwrap_or(false);
         let dh_multi_ok = matches!(self.cfg.head_dim, 64 | 128 | 256);
+        let canonical_graph = seqs.iter().enumerate().all(|(i, &sq)| sq == i) && matches!(b, 2 | 4 | 8 | 16);
         let can_graph = !cfg!(target_os = "macos")
             && !no_graph
-            && b >= 2
-            && b <= 16
+            && canonical_graph
             && (self.kv_tq_bits > 0 || dh_multi_ok)
             && !self.layers.iter().any(|l| matches!(l.attn, StdAttn::ShortConv(_)) || matches!(l.ffn, StdFfn::Moe(_)));
 
@@ -414,6 +469,28 @@ impl StandardLlm {
             }
         }
         Ok(out_toks)
+    }
+
+    pub fn warm_multi_graphs(&mut self, sizes: &[usize]) {
+        if cfg!(target_os = "macos") || std::env::var("RAD_NO_GRAPH").map(|v| v == "1").unwrap_or(false) {
+            return;
+        }
+        let max_s = self.multi.as_ref().map(|m| m.max_seqs).unwrap_or(1);
+        for &sz in sizes {
+            if sz < 2 || sz > max_s || sz > 16 {
+                continue;
+            }
+            let seqs: Vec<usize> = (0..sz).collect();
+            let toks = vec![1i32; sz];
+            for &sq in &seqs {
+                self.reset_seq(sq);
+            }
+            let _ = self.step_multi(&seqs, &toks);
+            let _ = self.step_multi(&seqs, &toks);
+            for &sq in &seqs {
+                self.reset_seq(sq);
+            }
+        }
     }
 
     fn enqueue_multi_body(
@@ -583,10 +660,11 @@ impl StandardLlm {
                         }
                     }
                     StdAttn::Gdn(gdn) => {
-                        let max_pair_b = if cfg!(target_os = "macos") { 16 } else { 8 };
+                        let max_pair_b = if cfg!(target_os = "macos") || gdn.wqkv.fmt == LinearFormat::Q8_0 { 16 } else { 8 };
                         let mut gdn_pair_done = false;
-                        if b >= 1 && b <= max_pair_b && gdn.wqkv.fmt == LinearFormat::Q4_0 && gdn.wgate.fmt == LinearFormat::Q4_0 && gdn.wqkv.bias.is_none() && gdn.wgate.bias.is_none() {
-                            gdn_pair_done = unsafe { ops_ext::rad_llm_pair_q4_b14(s, gdn.wqkv.w.ptr as *const u8, gdn.wgate.w.ptr as *const u8, self.xq_buf.ptr, self.bcx_buf.ptr as *mut f32, self.gdn_z_buf.ptr as *mut f32, gdn.wqkv.n_out as i32, gdn.wgate.n_out as i32, gdn.wqkv.n_in as i32, b as i32) == 0 };
+                        if b >= 1 && b <= max_pair_b && matches!(gdn.wqkv.fmt, LinearFormat::Q4_0 | LinearFormat::Q8_0) && gdn.wqkv.fmt == gdn.wgate.fmt && gdn.wqkv.bias.is_none() && gdn.wgate.bias.is_none() {
+                            let k_arg = if gdn.wqkv.fmt == LinearFormat::Q8_0 { -(gdn.wqkv.n_in as i32) } else { gdn.wqkv.n_in as i32 };
+                            gdn_pair_done = unsafe { ops_ext::rad_llm_pair_q4_b14(s, gdn.wqkv.w.ptr as *const u8, gdn.wgate.w.ptr as *const u8, self.xq_buf.ptr, self.bcx_buf.ptr as *mut f32, self.gdn_z_buf.ptr as *mut f32, gdn.wqkv.n_out as i32, gdn.wgate.n_out as i32, k_arg, b as i32) == 0 };
                         }
                         if !gdn_pair_done {
                             gdn.wqkv.matmul_prequant(s, self.xq_buf.ptr, attn_x_ptr, self.bcx_buf.ptr as *mut f32, b)?;
@@ -710,10 +788,12 @@ impl StandardLlm {
                     }
                     StdAttn::Gqa(gqa) => {
                         let q_proj_dst = if gqa.q_has_gate { self.q_full_buf.ptr as *mut f32 } else { self.q_buf.ptr as *mut f32 };
-                        let max_qkv_b = if cfg!(target_os = "macos") { 16 } else { 8 };
+                        let max_qkv_b = if cfg!(target_os = "macos") || gqa.wq.fmt == LinearFormat::Q8_0 { 16 } else { 8 };
+                        let min_qkv_b = if gqa.wq.fmt == LinearFormat::Q8_0 { 1 } else { 2 };
                         let mut qkv_done = false;
-                        if b >= 2 && b <= max_qkv_b && gqa.wq.fmt == LinearFormat::Q4_0 && gqa.wk.fmt == LinearFormat::Q4_0 && gqa.wv.fmt == LinearFormat::Q4_0 && gqa.wq.bias.is_none() && gqa.wk.bias.is_none() && gqa.wv.bias.is_none() {
-                            qkv_done = unsafe { ops_ext::rad_llm_qkv_q4_b4(s, gqa.wq.w.ptr as *const u8, gqa.wk.w.ptr as *const u8, gqa.wv.w.ptr as *const u8, self.xq_buf.ptr, q_proj_dst, self.k_buf.ptr as *mut f32, self.v_buf.ptr as *mut f32, gqa.wq.n_out as i32, gqa.wk.n_out as i32, gqa.wq.n_in as i32, b as i32) == 0 };
+                        if b >= min_qkv_b && b <= max_qkv_b && matches!(gqa.wq.fmt, LinearFormat::Q4_0 | LinearFormat::Q8_0) && gqa.wq.fmt == gqa.wk.fmt && gqa.wq.fmt == gqa.wv.fmt && gqa.wq.bias.is_none() && gqa.wk.bias.is_none() && gqa.wv.bias.is_none() {
+                            let k_arg = if gqa.wq.fmt == LinearFormat::Q8_0 { -(gqa.wq.n_in as i32) } else { gqa.wq.n_in as i32 };
+                            qkv_done = unsafe { ops_ext::rad_llm_qkv_q4_b4(s, gqa.wq.w.ptr as *const u8, gqa.wk.w.ptr as *const u8, gqa.wv.w.ptr as *const u8, self.xq_buf.ptr, q_proj_dst, self.k_buf.ptr as *mut f32, self.v_buf.ptr as *mut f32, gqa.wq.n_out as i32, gqa.wk.n_out as i32, k_arg, b as i32) == 0 };
                         }
                         if !qkv_done {
                             gqa.wq.matmul_prequant(s, self.xq_buf.ptr, attn_x_ptr, q_proj_dst, b)?;

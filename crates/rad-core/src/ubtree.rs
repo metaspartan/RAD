@@ -8,8 +8,12 @@ use crate::ops;
 use crate::suffix_spec::{AdaptiveSuffixStats, SuffixCorpus, SuffixIndex};
 use crate::weights::{dev_alloc, dev_copy_from, dev_copy_to_host, GpuLinear, LinearFormat, WeightSource};
 
+#[path = "ubtree_multi.rs"]
+mod ubtree_multi;
+
 pub struct UbtPrefixSnap {
     pub ctx_len: usize,
+    pub kv_in_place: bool,
     pub kv_layers: Vec<(Vec<u8>, Vec<u8>)>,
 }
 
@@ -74,6 +78,11 @@ struct UBTreeSelector {
     succ_f_dev: DevBuf,
 }
 
+struct UbtSeqSlot {
+    ctx_len: usize,
+    kv: Vec<(DevBuf, DevBuf)>,
+}
+
 pub struct UBTreeDrafter {
     pub n_layers: usize,
     pub n_embd: usize,
@@ -135,6 +144,13 @@ pub struct UBTreeDrafter {
     draft_graph: Option<(usize, rad_hip::CapturedGraph)>,
     draft_graph_warmed: bool,
     draft_graph_failed: bool,
+    extra_slots: Vec<UbtSeqSlot>,
+    extra_max_ctx: usize,
+    multi_cap_users: usize,
+    h_pred_multi: Option<DevBuf>,
+    multi_draft_graphs: Vec<(Vec<usize>, usize, usize, rad_hip::CapturedGraph)>,
+    multi_draft_warmed: Vec<(Vec<usize>, usize, usize)>,
+    multi_draft_failed: Vec<(Vec<usize>, usize, usize)>,
 }
 
 unsafe impl Send for UBTreeDrafter {}
@@ -243,7 +259,7 @@ impl UBTreeDrafter {
         };
         let max_uniq = if has_selector { (block_size * candidate_k + 4).max(1024) } else { 0 };
         let df2_selector = if has_df2_selector {
-            let hidden_proj = src.load_linear_gpu("candidate_selector.hidden_projection.weight", None, LinearFormat::F32)?;
+            let hidden_proj = src.load_linear_gpu("candidate_selector.hidden_projection.weight", None, LinearFormat::Q8_0)?;
             let pred_cb = src.load_linear_gpu("candidate_selector.predecessor_codebook", None, LinearFormat::Bf16)?.w;
             let succ_cb = src.load_linear_gpu("candidate_selector.successor_codebook", None, LinearFormat::Bf16)?.w;
             let evict_alpha = std::env::var("RAD_EVICT_ALPHA")
@@ -433,7 +449,206 @@ impl UBTreeDrafter {
             draft_graph: None,
             draft_graph_warmed: false,
             draft_graph_failed: false,
+            extra_slots: Vec::new(),
+            extra_max_ctx: 0,
+            multi_cap_users: 1,
+            h_pred_multi: None,
+            multi_draft_graphs: Vec::new(),
+            multi_draft_warmed: Vec::new(),
+            multi_draft_failed: Vec::new(),
         })
+    }
+
+    pub fn enable_multi(&mut self, want_seqs: usize) -> Result<usize> {
+        if want_seqs <= 1 || self.df2_selector.is_none() {
+            return Ok(1);
+        }
+        if self.multi_cap_users > 1 {
+            return Ok(self.multi_cap_users);
+        }
+        let mut cap = want_seqs.min(16);
+        let slot_ctx = self.max_ctx.min(32768 + self.block_size + 64);
+        let kv_bytes_per_layer = slot_ctx * self.n_head_kv * self.dh * 2;
+        let per_slot = self.n_layers * kv_bytes_per_layer * 2;
+        let mut free_b: usize = 0;
+        let mut total_b: usize = 0;
+        if unsafe { rad_hip::hipMemGetInfo(&mut free_b, &mut total_b) } == rad_hip::HIP_SUCCESS && free_b > 0 {
+            let mut avail_b = free_b;
+            let mut reserve_b: usize = 2 * 1024 * 1024 * 1024;
+            if total_b >= 60 * 1024 * 1024 * 1024 {
+                if let Ok(mi) = std::fs::read_to_string("/proc/meminfo") {
+                    for line in mi.lines() {
+                        if let Some(rest) = line.strip_prefix("MemAvailable:") {
+                            if let Some(kb) = rest.split_whitespace().next().and_then(|s| s.parse::<usize>().ok()) {
+                                avail_b = avail_b.max(kb.saturating_mul(1024));
+                            }
+                            break;
+                        }
+                    }
+                }
+                reserve_b = 12 * 1024 * 1024 * 1024;
+            }
+            let budget = avail_b.saturating_sub(reserve_b);
+            let fit = budget / per_slot.max(1);
+            cap = cap.min(fit + 1);
+        }
+        if cap <= 1 {
+            return Ok(1);
+        }
+        let mut slots = Vec::with_capacity(cap - 1);
+        for _ in 1..cap {
+            let mut kv = Vec::with_capacity(self.n_layers);
+            for _ in 0..self.n_layers {
+                let mut kc = dev_alloc(kv_bytes_per_layer)?;
+                let mut vc = dev_alloc(kv_bytes_per_layer)?;
+                let _ = kc.zero();
+                let _ = vc.zero();
+                kv.push((kc, vc));
+            }
+            slots.push(UbtSeqSlot { ctx_len: 0, kv });
+        }
+        let max_b = cap * self.block_size;
+        let max_pred = cap * (self.block_size.saturating_sub(1).max(1));
+        let q_dim = self.n_head * self.dh;
+        let kv_dim = self.n_head_kv * self.dh;
+        let dyn_dim = 4 * (self.n_embd / self.conv_group_size.max(1)).max(1);
+        self.d_toks = dev_alloc(max_b.max(256) * 4)?;
+        self.d_pos = dev_alloc(max_b.max(256) * 4)?;
+        self.d_kv_pos = dev_alloc(max_b.max(256) * 4)?;
+        self.x = dev_alloc(max_b * self.n_embd * 4)?;
+        self.x_norm = dev_alloc(max_b * self.n_embd * 4)?;
+        self.x_conv = dev_alloc(max_b * self.n_embd * 4)?;
+        self.dyn_buf = dev_alloc(max_b * dyn_dim * 4)?;
+        self.q_buf = dev_alloc(max_b * q_dim * 4)?;
+        self.k_buf = dev_alloc(max_b * kv_dim * 4)?;
+        self.v_buf = dev_alloc(max_b * kv_dim * 4)?;
+        self.attn_out = dev_alloc(max_b * q_dim * 4)?;
+        self.proj_out = dev_alloc(max_b * self.n_embd * 4)?;
+        self.gate_buf = dev_alloc(max_b * self.n_ff * 4)?;
+        self.up_buf = dev_alloc(max_b * self.n_ff * 4)?;
+        self.act_buf = dev_alloc(max_b * self.n_ff * 4)?;
+        self.h_out = dev_alloc(max_b * self.n_embd * 4)?;
+        self.h_pred_multi = Some(dev_alloc(max_pred * self.n_embd * 4)?);
+        if let Some(ref mut df2) = self.df2_selector {
+            df2.h_proj = dev_alloc(max_pred * self.rank * 4)?;
+            df2.d_cand_ids = dev_alloc(max_pred * 16 * 4)?;
+            df2.d_cand_vals = dev_alloc(max_pred * 16 * 4)?;
+            df2.d_draft_toks = dev_alloc(max_b.max(64) * 4)?;
+            df2.d_best_b = dev_alloc(cap.max(16) * 4)?;
+        }
+        self.extra_slots = slots;
+        self.extra_max_ctx = slot_ctx;
+        self.multi_cap_users = cap;
+        self.draft_graph = None;
+        self.draft_graph_warmed = false;
+        Ok(cap)
+    }
+
+    pub fn multi_max_seqs(&self) -> usize {
+        self.multi_cap_users
+    }
+
+    pub fn slot_max_ctx(&self, seq: usize) -> usize {
+        if seq == 0 { self.max_ctx } else { self.extra_max_ctx }
+    }
+
+    pub fn slot_ctx_len(&self, seq: usize) -> usize {
+        if seq == 0 {
+            self.ctx_len
+        } else {
+            self.extra_slots.get(seq - 1).map(|s| s.ctx_len).unwrap_or(0)
+        }
+    }
+
+    pub fn set_ctx_len_seq(&mut self, seq: usize, len: usize) {
+        if seq == 0 {
+            self.ctx_len = len;
+        } else if let Some(slot) = self.extra_slots.get_mut(seq - 1) {
+            slot.ctx_len = len;
+        }
+    }
+
+    pub fn reset_seq(&mut self, seq: usize) {
+        if seq == 0 {
+            self.reset();
+        } else if let Some(slot) = self.extra_slots.get_mut(seq - 1) {
+            slot.ctx_len = 0;
+        }
+    }
+
+    fn slot_kv_ptrs(&self, seq: usize, li: usize) -> (*mut u16, *mut u16, usize) {
+        if seq == 0 {
+            (self.layers[li].k_cache.ptr as *mut u16, self.layers[li].v_cache.ptr as *mut u16, self.max_ctx)
+        } else {
+            let kv = &self.extra_slots[seq - 1].kv[li];
+            (kv.0.ptr as *mut u16, kv.1.ptr as *mut u16, self.extra_max_ctx)
+        }
+    }
+
+    pub fn inject_context_seq(&mut self, seq: usize, concat_feats: &[f32], pos0: usize, n_tok: usize) -> Result<()> {
+        if seq == 0 {
+            return self.inject_context(concat_feats, pos0, n_tok);
+        }
+        if n_tok == 0 {
+            return Ok(());
+        }
+        if seq - 1 >= self.extra_slots.len() || pos0 + n_tok > self.extra_max_ctx {
+            anyhow::bail!("ubtree seq {seq} overflow");
+        }
+        let s = self.stream;
+        let feat_dim = self.target_layer_ids.len() * self.n_embd;
+        let n_embd_i = self.n_embd as i32;
+        let mut off = 0usize;
+        while off < n_tok {
+            let chunk = (n_tok - off).min(256);
+            let slice = &concat_feats[off * feat_dim..(off + chunk) * feat_dim];
+            let raw = unsafe { std::slice::from_raw_parts(slice.as_ptr() as *const u8, slice.len() * 4) };
+            dev_copy_from(&mut self.inj_feats, raw, Some(s))?;
+            let pos_ids: Vec<i32> = (0..chunk).map(|i| (pos0 + off + i) as i32).collect();
+            let pb = unsafe { std::slice::from_raw_parts(pos_ids.as_ptr() as *const u8, chunk * 4) };
+            dev_copy_from(&mut self.d_pos, pb, Some(s))?;
+            dev_copy_from(&mut self.d_kv_pos, pb, Some(s))?;
+            self.fc.matmul(s, self.inj_feats.ptr as *const f32, self.xq_buf.ptr, self.inj_proj.ptr as *mut f32, chunk)?;
+            unsafe {
+                ops_ext::rad_llm_rmsnorm(s, self.inj_proj.ptr as *const f32, self.hidden_norm.ptr as *const f32, self.inj_norm.ptr as *mut f32, n_embd_i, chunk as i32, self.eps, 0.0);
+            }
+            for (li, l) in self.layers.iter().enumerate() {
+                l.wk.matmul(s, self.inj_norm.ptr as *const f32, self.xq_buf.ptr, self.inj_k.ptr as *mut f32, chunk)?;
+                l.wv.matmul(s, self.inj_norm.ptr as *const f32, self.xq_buf.ptr, self.inj_v.ptr as *mut f32, chunk)?;
+                let qn_ptr = l.q_norm.as_ref().map(|d| d.ptr as *const f32).unwrap_or(std::ptr::null());
+                let kn_ptr = l.k_norm.as_ref().map(|d| d.ptr as *const f32).unwrap_or(std::ptr::null());
+                let (kc, vc, cap_ctx) = self.slot_kv_ptrs(seq, li);
+                unsafe {
+                    ops_ext::rad_llm_qk_norm_rope_kv(
+                        s,
+                        self.inj_q_dummy.ptr as *mut f32,
+                        self.inj_k.ptr as *mut f32,
+                        self.inj_v.ptr as *const f32,
+                        qn_ptr,
+                        kn_ptr,
+                        kc,
+                        vc,
+                        self.d_pos.ptr as *const i32,
+                        self.d_kv_pos.ptr as *const i32,
+                        chunk as i32,
+                        self.n_head as i32,
+                        self.n_head_kv as i32,
+                        self.dh as i32,
+                        self.dh as i32,
+                        cap_ctx as i32,
+                        self.rope_theta,
+                        self.eps,
+                        1,
+                        0.0,
+                        1,
+                    );
+                }
+            }
+            off += chunk;
+        }
+        unsafe { rad_hip::hipStreamSynchronize(s) };
+        self.set_ctx_len_seq(seq, pos0 + n_tok);
+        Ok(())
     }
 
     pub fn reset(&mut self) {
@@ -502,10 +717,19 @@ impl UBTreeDrafter {
             }
             kv_layers.push((kb, vb));
         }
-        Ok(UbtPrefixSnap { ctx_len: used, kv_layers })
+        Ok(UbtPrefixSnap { ctx_len: used, kv_in_place: false, kv_layers })
+    }
+
+    pub fn save_prefix_snapshot_in_place(&self, n_tok: usize) -> UbtPrefixSnap {
+        UbtPrefixSnap { ctx_len: n_tok.min(self.ctx_len), kv_in_place: true, kv_layers: Vec::new() }
     }
 
     pub fn restore_prefix_snapshot(&mut self, snap: &UbtPrefixSnap) -> Result<()> {
+        if snap.kv_in_place {
+            self.ctx_len = snap.ctx_len;
+            self.suffix.reset();
+            return Ok(());
+        }
         if snap.kv_layers.len() != self.layers.len() {
             anyhow::bail!("ubtree snapshot layer mismatch");
         }
@@ -520,6 +744,33 @@ impl UBTreeDrafter {
         }
         self.ctx_len = snap.ctx_len;
         self.suffix.reset();
+        Ok(())
+    }
+
+    pub fn restore_prefix_snapshot_seq(&mut self, seq: usize, snap: &UbtPrefixSnap) -> Result<()> {
+        if seq == 0 {
+            return self.restore_prefix_snapshot(snap);
+        }
+        if snap.kv_in_place {
+            anyhow::bail!("in-place ubtree snapshot only valid for seq 0");
+        }
+        if snap.kv_layers.len() != self.layers.len() {
+            anyhow::bail!("ubtree snapshot layer mismatch");
+        }
+        if seq - 1 >= self.extra_slots.len() || snap.ctx_len > self.extra_max_ctx {
+            anyhow::bail!("ubtree seq {seq} snapshot overflow");
+        }
+        let s = self.stream;
+        for (li, (kb, vb)) in snap.kv_layers.iter().enumerate() {
+            let (kc, vc, _) = self.slot_kv_ptrs(seq, li);
+            if !kb.is_empty() {
+                unsafe {
+                    rad_hip::hipMemcpyAsync(kc as *mut core::ffi::c_void, kb.as_ptr() as *const core::ffi::c_void, kb.len(), rad_hip::HIP_MEMCPY_HOST_TO_DEVICE, s);
+                    rad_hip::hipMemcpyAsync(vc as *mut core::ffi::c_void, vb.as_ptr() as *const core::ffi::c_void, vb.len(), rad_hip::HIP_MEMCPY_HOST_TO_DEVICE, s);
+                }
+            }
+        }
+        self.extra_slots[seq - 1].ctx_len = snap.ctx_len;
         Ok(())
     }
 
@@ -722,9 +973,11 @@ impl UBTreeDrafter {
                 }
                 self.x_norm.ptr as *const f32
             };
-            let max_qkv_b = if cfg!(target_os = "macos") { 16 } else { 8 };
+            let max_qkv_b = if cfg!(target_os = "macos") || l.wq.fmt == LinearFormat::Q8_0 { 16 } else { 8 };
+            let min_qkv_b = if l.wq.fmt == LinearFormat::Q8_0 { 1 } else { 2 };
             let mut qkv_done = false;
-            if b >= 2 && b <= max_qkv_b && l.wq.fmt == LinearFormat::Q4_0 && l.wk.fmt == LinearFormat::Q4_0 && l.wv.fmt == LinearFormat::Q4_0 && l.wq.bias.is_none() && l.wk.bias.is_none() && l.wv.bias.is_none() {
+            if b >= min_qkv_b && b <= max_qkv_b && matches!(l.wq.fmt, LinearFormat::Q4_0 | LinearFormat::Q8_0) && l.wq.fmt == l.wk.fmt && l.wq.fmt == l.wv.fmt && l.wq.bias.is_none() && l.wk.bias.is_none() && l.wv.bias.is_none() {
+                let k_arg = if l.wq.fmt == LinearFormat::Q8_0 { -(l.wq.n_in as i32) } else { l.wq.n_in as i32 };
                 qkv_done = unsafe {
                     ops_ext::rad_llm_qkv_q4_b4(
                         s,
@@ -737,7 +990,7 @@ impl UBTreeDrafter {
                         self.v_buf.ptr as *mut f32,
                         l.wq.n_out as i32,
                         l.wk.n_out as i32,
-                        l.wq.n_in as i32,
+                        k_arg,
                         b as i32,
                     ) == 0
                 };
@@ -839,9 +1092,11 @@ impl UBTreeDrafter {
                 }
                 self.x_norm.ptr as *const f32
             };
-            let max_gu_b = if cfg!(target_os = "macos") { 16 } else { 8 };
+            let max_gu_b = if cfg!(target_os = "macos") || l.w_gate.fmt == LinearFormat::Q8_0 { 16 } else { 8 };
+            let min_gu_b = if l.w_gate.fmt == LinearFormat::Q8_0 { 1 } else { 2 };
             let mut gu_fused = false;
-            if b >= 2 && b <= max_gu_b && l.w_gate.fmt == LinearFormat::Q4_0 && l.w_up.fmt == LinearFormat::Q4_0 && l.w_down.fmt == LinearFormat::Q4_0 && l.w_gate.bias.is_none() && l.w_up.bias.is_none() {
+            if b >= min_gu_b && b <= max_gu_b && matches!(l.w_gate.fmt, LinearFormat::Q4_0 | LinearFormat::Q8_0) && l.w_gate.fmt == l.w_up.fmt && matches!(l.w_down.fmt, LinearFormat::Q4_0 | LinearFormat::Q8_0) && l.w_gate.bias.is_none() && l.w_up.bias.is_none() {
+                let k_arg = if l.w_gate.fmt == LinearFormat::Q8_0 { -(l.w_gate.n_in as i32) } else { l.w_gate.n_in as i32 };
                 gu_fused = unsafe {
                     ops_ext::rad_llm_gu_act_q4_b4(
                         s,
@@ -850,7 +1105,7 @@ impl UBTreeDrafter {
                         self.xq_buf.ptr,
                         self.act_buf.ptr as *mut core::ffi::c_void,
                         self.n_ff as i32,
-                        l.w_gate.n_in as i32,
+                        k_arg,
                         b as i32,
                         0,
                     ) == 0
@@ -923,25 +1178,62 @@ impl UBTreeDrafter {
         dev_copy_from(&mut self.d_pos, pb, Some(s))?;
         dev_copy_from(&mut self.d_kv_pos, pb, Some(s))?;
 
+        let ab = unsafe { std::slice::from_raw_parts(&anchor_tok as *const i32 as *const u8, 4) };
+        let df2_graph_mode: usize = if let Some(ref mut df2) = self.df2_selector {
+            dev_copy_from(&mut df2.d_draft_toks, ab, Some(s))?;
+            if target.can_screen_lm_head(depth_count) {
+                let use_tree = df2.tree_b > 0 || tree_nodes > b;
+                if use_tree { (if df2.tree_b > 0 { df2.tree_b } else { tree_nodes }).clamp(b, 32) } else { 1 }
+            } else {
+                0
+            }
+        } else {
+            0
+        };
+        let mut ran_full_df2_graph = false;
         let mut ran_graph = false;
         let no_graph = std::env::var("RAD_NO_GRAPH").map(|v| v == "1").unwrap_or(false);
         if !cfg!(target_os = "macos") && !no_graph && !self.draft_graph_failed {
-            let tkey = target.tok_embd_ptr();
+            let tkey = target.tok_embd_ptr() ^ (df2_graph_mode << 48);
             if self.draft_graph.as_ref().map(|(tk, _)| *tk != tkey).unwrap_or(false) {
                 self.draft_graph = None;
                 self.draft_graph_warmed = false;
             }
+            let run_body_and_df2 = |this: &Self, gs: HipStream| -> Result<()> {
+                this.enqueue_draft_body(gs, target, pos0, true)?;
+                if df2_graph_mode > 0 {
+                    let df2 = this.df2_selector.as_ref().unwrap();
+                    let hp = unsafe { (this.h_out.ptr as *const f32).add(n_embd) };
+                    df2.hidden_proj.matmul(gs, hp, this.xq_buf.ptr, df2.h_proj.ptr as *mut f32, depth_count)?;
+                    if !target.try_lm_head_screen_topk16_on(gs, hp, this.xq_buf.ptr, depth_count, df2.d_cand_ids.ptr as *mut i32, df2.d_cand_vals.ptr as *mut f32) {
+                        anyhow::bail!("screen failed");
+                    }
+                    if df2_graph_mode > 1 {
+                        unsafe {
+                            ops::rad_dflash2_select_tree(gs, df2.d_cand_ids.ptr as *const i32, df2.d_cand_vals.ptr as *const f32, df2.h_proj.ptr as *const f32, df2.pred_cb.ptr as *const u16, df2.succ_cb.ptr as *const u16, df2.d_draft_toks.ptr as *mut i32, df2.d_tree_parent.ptr as *mut i32, df2.d_tree_depth.ptr as *mut i32, df2.d_tree_anc32.ptr as *mut u32, df2.d_best_b.ptr as *mut i32, b as i32, df2_graph_mode as i32, rank as i32, df2.softcap, df2.evict_alpha);
+                        }
+                    } else {
+                        let eff_evict_alpha = if df2.evict_alpha > 0.0 && target.cfg.n_expert >= 128 { 1.0 + df2.evict_alpha } else { df2.evict_alpha };
+                        unsafe {
+                            ops::rad_dflash2_select_path(gs, df2.d_cand_ids.ptr as *const i32, df2.d_cand_vals.ptr as *const f32, df2.h_proj.ptr as *const f32, df2.pred_cb.ptr as *const u16, df2.succ_cb.ptr as *const u16, df2.d_draft_toks.ptr as *mut i32, df2.d_best_b.ptr as *mut i32, 1, b as i32, rank as i32, df2.softcap, eff_evict_alpha);
+                        }
+                    }
+                }
+                Ok(())
+            };
             if self.draft_graph.is_none() {
                 if !self.draft_graph_warmed {
                     self.draft_graph_warmed = true;
-                    self.enqueue_draft_body(s, target, pos0, true)?;
-                    ran_graph = true;
+                    if run_body_and_df2(self, s).is_ok() {
+                        ran_graph = true;
+                        ran_full_df2_graph = df2_graph_mode > 0;
+                    }
                 } else {
                     unsafe { rad_hip::hipStreamSynchronize(s) };
                     let mut cap_ok = false;
                     let cap = unsafe {
                         rad_hip::CapturedGraph::capture(|gs| {
-                            if self.enqueue_draft_body(gs, target, pos0, true).is_ok() {
+                            if run_body_and_df2(self, gs).is_ok() {
                                 cap_ok = true;
                             }
                         })
@@ -957,6 +1249,7 @@ impl UBTreeDrafter {
                 if let Some((_, ref g)) = self.draft_graph {
                     g.launch_on(s).map_err(rad_hip::HipFail)?;
                     ran_graph = true;
+                    ran_full_df2_graph = df2_graph_mode > 0;
                 }
             }
         }
@@ -965,8 +1258,39 @@ impl UBTreeDrafter {
         }
         let h_pred_ptr = unsafe { (self.h_out.ptr as *const f32).add(n_embd) };
         if let Some(ref mut df2) = self.df2_selector {
+            let use_tree = df2.tree_b > 0 || tree_nodes > b;
+            if ran_full_df2_graph {
+                unsafe { rad_hip::hipStreamSynchronize(s); }
+                if use_tree {
+                    let tb_n = (if df2.tree_b > 0 { df2.tree_b } else { tree_nodes }).clamp(b, 32);
+                    let mut best_b_i = tb_n as i32;
+                    let bb_raw = unsafe { std::slice::from_raw_parts_mut(&mut best_b_i as *mut i32 as *mut u8, 4) };
+                    dev_copy_to_host(&df2.d_best_b, bb_raw)?;
+                    let n = (best_b_i as usize).clamp(2, tb_n);
+                    let mut tokens = vec![0i32; n];
+                    let mut parents = vec![0i32; n];
+                    let mut depths = vec![0i32; n];
+                    let mut anc32 = vec![0u32; n];
+                    dev_copy_to_host(&df2.d_draft_toks, unsafe { std::slice::from_raw_parts_mut(tokens.as_mut_ptr() as *mut u8, n * 4) })?;
+                    dev_copy_to_host(&df2.d_tree_parent, unsafe { std::slice::from_raw_parts_mut(parents.as_mut_ptr() as *mut u8, n * 4) })?;
+                    dev_copy_to_host(&df2.d_tree_depth, unsafe { std::slice::from_raw_parts_mut(depths.as_mut_ptr() as *mut u8, n * 4) })?;
+                    dev_copy_to_host(&df2.d_tree_anc32, unsafe { std::slice::from_raw_parts_mut(anc32.as_mut_ptr() as *mut u8, n * 4) })?;
+                    let anc: Vec<u64> = anc32.into_iter().map(|m| m as u64).collect();
+                    return Ok(UBTreeProposal { tokens, parents, depths, anc });
+                } else {
+                    let mut best_b_i = b as i32;
+                    let bb_raw = unsafe { std::slice::from_raw_parts_mut(&mut best_b_i as *mut i32 as *mut u8, 4) };
+                    dev_copy_to_host(&df2.d_best_b, bb_raw)?;
+                    let n = (best_b_i as usize).clamp(2, b);
+                    let mut tokens = vec![0i32; n];
+                    dev_copy_to_host(&df2.d_draft_toks, unsafe { std::slice::from_raw_parts_mut(tokens.as_mut_ptr() as *mut u8, n * 4) })?;
+                    let parents: Vec<i32> = (0..n).map(|i| i as i32 - 1).collect();
+                    let depths: Vec<i32> = (0..n).map(|i| i as i32).collect();
+                    let anc: Vec<u64> = (0..n).map(|i| (1u64 << (i + 1)) - 1).collect();
+                    return Ok(UBTreeProposal { tokens, parents, depths, anc });
+                }
+            }
             df2.hidden_proj.matmul(s, h_pred_ptr, self.xq_buf.ptr, df2.h_proj.ptr as *mut f32, depth_count)?;
-            let ab = unsafe { std::slice::from_raw_parts(&anchor_tok as *const i32 as *const u8, 4) };
             let screened = target.try_lm_head_screen_topk16_on(
                 s,
                 h_pred_ptr,
@@ -989,8 +1313,6 @@ impl UBTreeDrafter {
                 dev_copy_from(&mut df2.d_cand_ids, ib, Some(s))?;
                 dev_copy_from(&mut df2.d_cand_vals, vb, Some(s))?;
             }
-            dev_copy_from(&mut df2.d_draft_toks, ab, Some(s))?;
-            let use_tree = df2.tree_b > 0 || tree_nodes > b;
             if use_tree {
                 let tb_n = (if df2.tree_b > 0 { df2.tree_b } else { tree_nodes }).clamp(b, 32);
                 unsafe {
@@ -1029,6 +1351,11 @@ impl UBTreeDrafter {
                 let anc: Vec<u64> = anc32.into_iter().map(|m| m as u64).collect();
                 return Ok(UBTreeProposal { tokens, parents, depths, anc });
             } else {
+                let eff_evict_alpha = if df2.evict_alpha > 0.0 && target.cfg.n_expert >= 128 {
+                    1.0 + df2.evict_alpha
+                } else {
+                    df2.evict_alpha
+                };
                 unsafe {
                     ops::rad_dflash2_select_path(
                         s,
@@ -1043,7 +1370,7 @@ impl UBTreeDrafter {
                         b as i32,
                         rank as i32,
                         df2.softcap,
-                        df2.evict_alpha,
+                        eff_evict_alpha,
                     );
                     rad_hip::hipStreamSynchronize(s);
                 }

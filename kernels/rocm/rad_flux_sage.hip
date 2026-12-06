@@ -37,11 +37,16 @@ static int g_rocm_sage_dh = 0;
 
 static void* grow_sage_buf(size_t need) {
     if (need > g_rocm_sage_cap) {
-        if (g_rocm_sage_buf) (void)hipFree(g_rocm_sage_buf);
-        (void)hipMalloc(&g_rocm_sage_buf, need);
+        if (g_rocm_sage_buf) { (void)hipFree(g_rocm_sage_buf); g_rocm_sage_buf = nullptr; g_rocm_sage_cap = 0; }
+        if (hipMalloc(&g_rocm_sage_buf, need) != hipSuccess) { g_rocm_sage_buf = nullptr; g_rocm_sage_cap = 0; return nullptr; }
         g_rocm_sage_cap = need;
     }
     return g_rocm_sage_buf;
+}
+
+extern "C" void rad_rocm_flux_sage_clear() {
+    g_rocm_sage_qk_tag = nullptr;
+    if (g_rocm_sage_buf) { (void)hipFree(g_rocm_sage_buf); g_rocm_sage_buf = nullptr; g_rocm_sage_cap = 0; }
 }
 
 __global__ void rad_flux_qk_norm_rope_to_i8_rocm_k(
