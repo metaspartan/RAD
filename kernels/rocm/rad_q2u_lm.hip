@@ -758,3 +758,81 @@ extern "C" int rad_llm_lm_head_screen_sample(
         softcap, temp, top_k, top_p, min_p, seed);
     return 0;
 }
+
+__global__ void hip_cap_pack_f32_k(
+    const float* __restrict__ src, float* __restrict__ dst,
+    int n_embd, int n_cap, int ci, int skip, int keep)
+{
+    int t = blockIdx.y;
+    if (t >= keep) return;
+    int idx4 = blockIdx.x * blockDim.x + threadIdx.x;
+    int n4 = n_embd >> 2;
+    if (idx4 < n4) {
+        const float4* sp = reinterpret_cast<const float4*>(src + (size_t)(skip + t) * (size_t)n_embd);
+        float4* dp = reinterpret_cast<float4*>(dst + ((size_t)t * (size_t)n_cap + (size_t)ci) * (size_t)n_embd);
+        dp[idx4] = sp[idx4];
+    }
+}
+
+extern "C" int rad_llm_cap_pack_f32(
+    void* s_v, const float* src, float* dst,
+    int n_embd, int n_cap, int ci, int skip, int keep)
+{
+    if (!src || !dst || n_embd <= 0 || (n_embd & 3) != 0 || n_cap <= 0 || ci < 0 || ci >= n_cap || keep <= 0) return 1;
+    int n4 = n_embd >> 2;
+    hip_cap_pack_f32_k<<<dim3((n4 + 255) / 256, keep), dim3(256), 0, (hipStream_t)s_v>>>(
+        src, dst, n_embd, n_cap, ci, skip, keep);
+    return 0;
+}
+
+struct HipCapPath64 { int idx[64]; };
+
+__global__ void hip_cap_gather_f32_k(
+    const float* __restrict__ src, float* __restrict__ dst,
+    HipCapPath64 path, int cap_b, int n_embd, int n_cap, int n_tok)
+{
+    int ci = blockIdx.y;
+    int i = blockIdx.z;
+    if (ci >= n_cap || i >= n_tok) return;
+    int t = path.idx[i];
+    if (t < 0 || t >= cap_b) return;
+    int idx4 = blockIdx.x * blockDim.x + threadIdx.x;
+    int n4 = n_embd >> 2;
+    if (idx4 < n4) {
+        const float4* sp = reinterpret_cast<const float4*>(src + ((size_t)ci * (size_t)cap_b + (size_t)t) * (size_t)n_embd);
+        float4* dp = reinterpret_cast<float4*>(dst + ((size_t)i * (size_t)n_cap + (size_t)ci) * (size_t)n_embd);
+        dp[idx4] = sp[idx4];
+    }
+}
+
+extern "C" int rad_llm_cap_gather_f32(
+    void* s_v, const float* src, float* dst,
+    const int* path_host, int cap_b, int n_embd, int n_cap, int n_tok)
+{
+    if (!src || !dst || !path_host || n_embd <= 0 || (n_embd & 3) != 0 || n_cap <= 0 || n_tok <= 0 || n_tok > 64) return 1;
+    HipCapPath64 p{};
+    for (int i = 0; i < n_tok; ++i) p.idx[i] = path_host[i];
+    int n4 = n_embd >> 2;
+    hip_cap_gather_f32_k<<<dim3((n4 + 255) / 256, n_cap, n_tok), dim3(256), 0, (hipStream_t)s_v>>>(
+        src, dst, p, cap_b, n_embd, n_cap, n_tok);
+    return 0;
+}
+
+extern "C" int rad_llm_qk_norm_rope_kv_multi(
+    void*, float*, float*, const float*, const float*, const float*,
+    uint16_t* const*, uint16_t* const*, const int*, const int*, const int*,
+    const int*, const int*, int, int, int, int, int, int, float, float, int, float, int) { return 1; }
+
+extern "C" int rad_llm_gdn_recur_chain_multi_roll(
+    void*, const float*, const float*, const float*, const float*, const int*, const int*,
+    const float*, const float*, float*, const float*, const float*, const float*,
+    const float*, const float*, const float*, float* const*, float* const*, const int*, const int*,
+    float*, int, int, int, int, int, int, float) { return 1; }
+
+extern "C" int rad_llm_bf16_suppress(int) { return 0; }
+extern "C" int rad_llm_moe_iq_supported() { return 0; }
+extern "C" int rad_llm_moe_iq_init_tables(const uint64_t*, const uint64_t*, const uint64_t*, const uint32_t*, const uint32_t*, const uint16_t*, const uint8_t*, const int8_t*) { return 1; }
+extern "C" int rad_llm_moe_gu_act_iq(void*, const uint8_t*, const uint8_t*, const float*, const int*, void*, int, int, int, int, int, int, int) { return 1; }
+extern "C" int rad_llm_moe_dn_iq(void*, const uint8_t*, const void*, const int*, const float*, float*, int, int, int, int, int) { return 1; }
+extern "C" int rad_llm_moe_gu_act_grouped_iq(void*, const uint8_t*, const uint8_t*, const float*, const int*, const int*, const int*, const int*, void*, int, int, int, int, int, int, int, int) { return 1; }
+extern "C" int rad_llm_moe_dn_grouped_iq(void*, const uint8_t*, const void*, const float*, const int*, const int*, const int*, const int*, float*, int, int, int, int, int, int) { return 1; }

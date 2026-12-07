@@ -1365,7 +1365,9 @@ int rad_llm_gemv_f16_pair_b1(void* s_v, const float* wa, const float* wb, const 
     return 0;
 }
 
+extern "C" int rad_cuda_try_gemm_f16w_f32x_prefill(void*, const float*, const float*, const float*, float*, float*, int, int, int, int);
 int rad_llm_gemv_f16_pair_b4(void* s_v, const float* wa, const float* wb, const float* x, float* ya, float* yb, int n_a, int n_b, int k, int b) {
+    if (b >= 65 && rad_cuda_try_gemm_f16w_f32x_prefill(s_v, wa, wb, x, ya, yb, n_a, n_b, k, b) == 0) return 0;
     if ((k & 3) != 0 || b < 1 || b > 16) return 1;
     ubt_gemv_f32_pair_k<<<dim3((n_a + n_b + 7) / 8, b), dim3(256), 0, (cudaStream_t)s_v>>>(wa, wb, x, ya, yb, n_a, n_b, k, b);
     return 0;

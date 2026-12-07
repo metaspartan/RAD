@@ -2,6 +2,7 @@
 #include <cuda_fp16.h>
 #include <cuda_bf16.h>
 #include <stdint.h>
+#include <stdlib.h>
 #include <math.h>
 
 struct q8_1_blk_qm {
@@ -1455,12 +1456,13 @@ int rad_llm_hc_scale_silu(void* s_v, float* x, float scale, int n) { rad_llm_hc_
 int rad_llm_hc_mean_collapse(void* s_v, const float* src, const float* gate, float* dst, int n_embd, int hc_mult, int b) { rad_llm_hc_mean_collapse_k<<<dim3((n_embd + 255) / 256, b), dim3(256), 0, (cudaStream_t)s_v>>>(src, gate, dst, n_embd, hc_mult, b); return 0; }
 int rad_cu_alloc_xi8(const void* xq, int k, int b, int8_t** out_xi8, float** out_sx);
 void rad_cu_invalidate_xi8(const void* xq);
-void rad_cu_set_hc_norm_f16(const void* p);
+void rad_cu_set_hc_norm_f16(const void* p); void rad_cu_set_hc_norm_i8(const void* p);
+static int qm_hc_norm_i8_en() { static int c = -1; if (c < 0) { const char* e = getenv("RAD_HC_NORM_I8"); c = (e && e[0] == '0') ? 0 : 1; } return c; }
 void* rad_cu_get_hc_streams_bf16(const float* p);
 int rad_llm_hc_group_rmsnorm_q8(void* s_v, const float* streams, const float* w_norm, float* norm_buf, void* q8_out, int n_embd, int hc_mult, int b, float eps, int write_q8) { rad_cu_invalidate_xi8(q8_out); rad_cu_set_hc_norm_f16(nullptr); int do_q8 = (write_q8 != 0 && q8_out != nullptr && (n_embd & 31) == 0) ? 1 : 0; rad_llm_hc_group_rmsnorm_q8_k<<<dim3(hc_mult, b), dim3(256), 0, (cudaStream_t)s_v>>>(streams, w_norm, norm_buf, reinterpret_cast<q8_1_blk_qm*>(q8_out), n_embd, hc_mult, b, eps, do_q8); return 0; }
-int rad_llm_hc_scale_silu_inject_q8(void* s_v, const float* low_in, float* low_out, float* inject_g, void* q8_out, int low_stride, int low_rank, int hc_mult, int b, int write_q8) { int do_q8 = (write_q8 != 0 && q8_out != nullptr && (low_rank & 31) == 0) ? 1 : 0; rad_llm_hc_scale_silu_inject_q8_k<<<dim3(b), dim3(256), 0, (cudaStream_t)s_v>>>(low_in, low_out, inject_g, reinterpret_cast<q8_1_blk_qm*>(q8_out), low_stride, low_rank, hc_mult, b, do_q8); return 0; }
+int rad_llm_hc_scale_silu_inject_q8(void* s_v, const float* low_in, float* low_out, float* inject_g, void* q8_out, int low_stride, int low_rank, int hc_mult, int b, int write_q8) { int do_q8 = (write_q8 != 0 && q8_out != nullptr && (low_rank & 31) == 0) ? 1 : 0; if (do_q8) rad_cu_invalidate_xi8(q8_out); rad_llm_hc_scale_silu_inject_q8_k<<<dim3(b), dim3(256), 0, (cudaStream_t)s_v>>>(low_in, low_out, inject_g, reinterpret_cast<q8_1_blk_qm*>(q8_out), low_stride, low_rank, hc_mult, b, do_q8); return 0; }
 int rad_llm_hc_mean_collapse_q8(void* s_v, const float* src, const float* gate, float* dst, void* q8_out, int n_embd, int hc_mult, int b, int write_q8) {
-    int do_q8 = (write_q8 != 0 && q8_out != nullptr && (n_embd & 31) == 0) ? 1 : 0;
+    int do_q8 = (write_q8 != 0 && q8_out != nullptr && (n_embd & 31) == 0) ? 1 : 0; if (do_q8) rad_cu_invalidate_xi8(q8_out);
     if (hc_mult == 4 && gate != nullptr && (n_embd & 31) == 0) { rad_llm_hc_mean_collapse_q8_f4_k<<<dim3(((n_embd >> 2) + 255) / 256, b), dim3(256), 0, (cudaStream_t)s_v>>>(src, gate, dst, reinterpret_cast<q8_1_blk_qm*>(q8_out), n_embd, b, do_q8); return 0; }
     rad_llm_hc_mean_collapse_q8_k<<<dim3((n_embd + 255) / 256, b), dim3(256), 0, (cudaStream_t)s_v>>>(src, gate, dst, reinterpret_cast<q8_1_blk_qm*>(q8_out), n_embd, hc_mult, b, do_q8);
     return 0;
@@ -1930,69 +1932,66 @@ __global__ void rad_llm_shared_gate_res_hc_inject_group_rmsnorm_q8_tok_k(
 }
 
 extern "C" {
+void rad_cu_bf16_allow(const void* p); int rad_cu_bf16_consume(const void* p); void rad_cu_moe_slots_allow(const void* dst); const void* rad_cu_moe_slots_consume(const void* dst, int* topk_out);
+int rad_cuda_hc_inject_norm_fast2048(void*, float*, void*, const void*, int, const float*, const float*, void*, int8_t*, float*, int, float);
+int rad_cuda_shared_gate_hc_inject_norm_fast2048(void*, const float*, const float*, const void*, int, const float*, const void*, int, float*, void*, const float*, const float*, void*, int8_t*, float*, int, float);
+int rad_cuda_shared_gate_hc_inject_only_fast(void*, const float*, const float*, const void*, int, const float*, const void*, int, float*, const float*, int, int, int);
 
 __global__ void rad_llm_shared_gate_res_hc_inject_group_rmsnorm_q8_k(const float* __restrict__ norm_in, const float* __restrict__ gate_w, const float* __restrict__ sh_out, const float* __restrict__ moe_accum, float* __restrict__ streams, const float* __restrict__ inject_g, const float* __restrict__ w_next, float* __restrict__ next_norm_buf, q8_1_blk_qm* __restrict__ q8_out, int n_embd, int hc_mult, int b_cnt, float eps, int write_q8) {
-    int m = blockIdx.x, t = blockIdx.y;
-    if (m >= hc_mult || t >= b_cnt) return;
+    int m = blockIdx.x, t = blockIdx.y; if (m >= hc_mult || t >= b_cnt) return;
     int tid = threadIdx.x, lane = tid & 31, n4 = n_embd >> 2;
     const float4 *nr4 = reinterpret_cast<const float4*>(norm_in + (size_t)t * n_embd), *gw4 = reinterpret_cast<const float4*>(gate_w);
-    __shared__ float sm[8];
-    float gacc = 0.0f;
+    __shared__ float sm[8]; float gacc = 0.0f;
     for (int i = tid; i < n4; i += 256) { float4 a = nr4[i], b = gw4[i]; gacc = fmaf(a.x, b.x, fmaf(a.y, b.y, fmaf(a.z, b.z, fmaf(a.w, b.w, gacc)))); }
     float g = 1.0f / (1.0f + __expf(-qm_block_sum256(gacc, sm))), ig = inject_g[(size_t)t * hc_mult + m], ss = 0.0f;
-    size_t off = ((size_t)t * hc_mult + m) * n_embd;
-    float *x = streams + off, *y = next_norm_buf + off;
+    size_t off = ((size_t)t * hc_mult + m) * n_embd; float *x = streams + off, *y = next_norm_buf + off;
     const float *sh = sh_out + (size_t)t * n_embd, *ma = moe_accum + (size_t)t * n_embd, *w = w_next + (size_t)m * n_embd;
     for (int i = tid; i < n_embd; i += 256) { float v = fmaf(ig, fmaf(g, sh[i], ma[i]), x[i]); x[i] = v; ss = fmaf(v, v, ss); }
-    float inv = rsqrtf(qm_block_sum256(ss, sm) / (float)n_embd + eps);
-    size_t qbase = ((size_t)t * hc_mult + m) * (size_t)(n_embd >> 5);
+    float inv = rsqrtf(qm_block_sum256(ss, sm) / (float)n_embd + eps); size_t qbase = ((size_t)t * hc_mult + m) * (size_t)(n_embd >> 5);
     for (int i = tid; i < n_embd; i += 256) { float v = x[i] * inv * w[i]; y[i] = v; if (write_q8 && q8_out) qm_store_q8_1_warp(q8_out + qbase + (i >> 5), v, lane); }
 }
 int rad_llm_shared_gate_res_hc_inject(void* s_v, const float* norm_buf, const float* gate_w, const float* sh_out, const float* moe_accum, float* streams, const float* inject_g, int n_embd, int hc_mult, int b) {
     if ((n_embd & 3) != 0 || hc_mult > 4) return 1;
-    rad_llm_shared_gate_res_hc_inject_k<<<dim3(b), dim3(256), 0, (cudaStream_t)s_v>>>(norm_buf, gate_w, sh_out, moe_accum, streams, inject_g, n_embd, hc_mult, b);
-    return 0;
+    int sh_bf = rad_cu_bf16_consume(sh_out), topk = 0; const void* sl = rad_cu_moe_slots_consume(moe_accum, &topk);
+    if (sh_bf || sl != nullptr) return rad_cuda_shared_gate_hc_inject_only_fast(s_v, norm_buf, gate_w, sh_out, sh_bf, moe_accum, sl, topk, streams, inject_g, n_embd, hc_mult, b);
+    rad_llm_shared_gate_res_hc_inject_k<<<dim3(b), dim3(256), 0, (cudaStream_t)s_v>>>(norm_buf, gate_w, sh_out, moe_accum, streams, inject_g, n_embd, hc_mult, b); return 0;
 }
-
 int rad_llm_hc_inject_group_rmsnorm_q8(void* s_v, float* streams, const float* delta, const float* inject_g, const float* w_norm, float* norm_buf, void* q8_out, int n_embd, int hc_mult, int b, float eps, int write_q8) {
-    cudaStream_t s = (cudaStream_t)s_v;
+    cudaStream_t s = (cudaStream_t)s_v; int d_bf = rad_cu_bf16_consume(delta);
     if (b >= 32 && hc_mult <= 4 && (n_embd & 31) == 0 && n_embd <= 4096) {
-        int8_t* xi8 = nullptr; float* sx = nullptr; int nf16 = 0;
-        cudaStreamCaptureStatus cstat = cudaStreamCaptureStatusNone;
+        int8_t* xi8 = nullptr; float* sx = nullptr; int nf16 = 0; cudaStreamCaptureStatus cstat = cudaStreamCaptureStatusNone;
         bool cap = (cudaStreamIsCapturing(s, &cstat) == cudaSuccess && cstat != cudaStreamCaptureStatusNone);
         if (b >= 64 && write_q8 && q8_out != nullptr && !cap) {
             rad_cu_alloc_xi8(q8_out, hc_mult * n_embd, b, &xi8, &sx);
             if (hc_mult == 4 && n_embd <= 2048 && (n_embd & 63) == 0) { nf16 = 1; rad_cu_set_hc_norm_f16(norm_buf); } else rad_cu_set_hc_norm_f16(nullptr);
         } else { rad_cu_invalidate_xi8(q8_out); rad_cu_set_hc_norm_f16(nullptr); }
         uint2* sb16 = reinterpret_cast<uint2*>(rad_cu_get_hc_streams_bf16(streams));
+        if (n_embd == 2048 && hc_mult == 4 && nf16 && xi8 != nullptr) { void* nb = norm_buf; if (b >= 128) { rad_cu_bf16_allow(delta); if (qm_hc_norm_i8_en()) { rad_cu_set_hc_norm_i8(norm_buf); nb = nullptr; } } return rad_cuda_hc_inject_norm_fast2048(s_v, streams, sb16, delta, d_bf, inject_g, w_norm, nb, xi8, sx, b, eps); }
         if (n_embd <= 2048) rad_llm_hc_inject_group_rmsnorm_q8_tok_k<2><<<dim3(b), dim3(256), 0, s>>>(streams, sb16, delta, inject_g, w_norm, norm_buf, reinterpret_cast<q8_1_blk_qm*>(q8_out), xi8, sx, n_embd, hc_mult, b, eps, write_q8, nf16);
         else rad_llm_hc_inject_group_rmsnorm_q8_tok_k<4><<<dim3(b), dim3(256), 0, s>>>(streams, sb16, delta, inject_g, w_norm, norm_buf, reinterpret_cast<q8_1_blk_qm*>(q8_out), xi8, sx, n_embd, hc_mult, b, eps, write_q8, nf16);
         return 0;
     }
     rad_cu_invalidate_xi8(q8_out); rad_cu_set_hc_norm_f16(nullptr);
-    rad_llm_hc_inject_group_rmsnorm_q8_k<<<dim3(hc_mult, b), dim3(256), 0, s>>>(streams, delta, inject_g, w_norm, norm_buf, reinterpret_cast<q8_1_blk_qm*>(q8_out), n_embd, hc_mult, b, eps, write_q8);
-    return 0;
+    rad_llm_hc_inject_group_rmsnorm_q8_k<<<dim3(hc_mult, b), dim3(256), 0, s>>>(streams, delta, inject_g, w_norm, norm_buf, reinterpret_cast<q8_1_blk_qm*>(q8_out), n_embd, hc_mult, b, eps, write_q8); return 0;
 }
-
 int rad_llm_shared_gate_res_hc_inject_group_rmsnorm_q8(void* s_v, const float* norm_in, const float* gate_w, const float* sh_out, const float* moe_accum, float* streams, const float* inject_g, const float* w_next, float* next_norm_buf, void* q8_out, int n_embd, int hc_mult, int b, float eps, int write_q8) {
     if ((n_embd & 3) != 0 || hc_mult > 4) return 1;
-    cudaStream_t s = (cudaStream_t)s_v;
+    cudaStream_t s = (cudaStream_t)s_v; int sh_bf = rad_cu_bf16_consume(sh_out), topk = 0; const void* sl = rad_cu_moe_slots_consume(moe_accum, &topk);
     if (b >= 32 && (n_embd & 31) == 0 && n_embd <= 4096) {
-        int8_t* xi8 = nullptr; float* sx = nullptr; int nf16 = 0;
-        cudaStreamCaptureStatus cstat = cudaStreamCaptureStatusNone;
+        int8_t* xi8 = nullptr; float* sx = nullptr; int nf16 = 0; cudaStreamCaptureStatus cstat = cudaStreamCaptureStatusNone;
         bool cap = (cudaStreamIsCapturing(s, &cstat) == cudaSuccess && cstat != cudaStreamCaptureStatusNone);
         if (b >= 64 && write_q8 && q8_out != nullptr && !cap) {
             rad_cu_alloc_xi8(q8_out, hc_mult * n_embd, b, &xi8, &sx);
             if (hc_mult == 4 && n_embd <= 2048 && (n_embd & 63) == 0) { nf16 = 1; rad_cu_set_hc_norm_f16(next_norm_buf); } else rad_cu_set_hc_norm_f16(nullptr);
         } else { rad_cu_invalidate_xi8(q8_out); rad_cu_set_hc_norm_f16(nullptr); }
         uint2* sb16 = reinterpret_cast<uint2*>(rad_cu_get_hc_streams_bf16(streams));
+        if (n_embd == 2048 && hc_mult == 4 && nf16 && xi8 != nullptr) { void* nb = next_norm_buf; if (b >= 128) { rad_cu_bf16_allow(sh_out); rad_cu_moe_slots_allow(moe_accum); if (qm_hc_norm_i8_en()) { rad_cu_set_hc_norm_i8(next_norm_buf); nb = nullptr; } } return rad_cuda_shared_gate_hc_inject_norm_fast2048(s_v, norm_in, gate_w, sh_out, sh_bf, moe_accum, sl, topk, streams, sb16, inject_g, w_next, nb, xi8, sx, b, eps); }
         if (n_embd <= 2048) rad_llm_shared_gate_res_hc_inject_group_rmsnorm_q8_tok_k<2><<<dim3(b), dim3(256), 0, s>>>(norm_in, gate_w, sh_out, moe_accum, streams, sb16, inject_g, w_next, next_norm_buf, reinterpret_cast<q8_1_blk_qm*>(q8_out), xi8, sx, n_embd, hc_mult, b, eps, write_q8, nf16);
         else rad_llm_shared_gate_res_hc_inject_group_rmsnorm_q8_tok_k<4><<<dim3(b), dim3(256), 0, s>>>(norm_in, gate_w, sh_out, moe_accum, streams, sb16, inject_g, w_next, next_norm_buf, reinterpret_cast<q8_1_blk_qm*>(q8_out), xi8, sx, n_embd, hc_mult, b, eps, write_q8, nf16);
         return 0;
     }
     rad_cu_invalidate_xi8(q8_out); rad_cu_set_hc_norm_f16(nullptr);
-    rad_llm_shared_gate_res_hc_inject_group_rmsnorm_q8_k<<<dim3(hc_mult, b), dim3(256), 0, s>>>(norm_in, gate_w, sh_out, moe_accum, streams, inject_g, w_next, next_norm_buf, reinterpret_cast<q8_1_blk_qm*>(q8_out), n_embd, hc_mult, b, eps, write_q8);
-    return 0;
+    rad_llm_shared_gate_res_hc_inject_group_rmsnorm_q8_k<<<dim3(hc_mult, b), dim3(256), 0, s>>>(norm_in, gate_w, sh_out, moe_accum, streams, inject_g, w_next, next_norm_buf, reinterpret_cast<q8_1_blk_qm*>(q8_out), n_embd, hc_mult, b, eps, write_q8); return 0;
 }
 
 }

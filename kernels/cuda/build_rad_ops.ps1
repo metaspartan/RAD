@@ -2,8 +2,8 @@ $ErrorActionPreference = "Stop"
 $ScriptDir = Split-Path -Parent $MyInvocation.MyCommand.Path
 $RepoRoot = Split-Path -Parent (Split-Path -Parent $ScriptDir)
 $CudaPath = $env:CUDA_PATH
-if (-not $CudaPath) {
-    $Found = Get-ChildItem "C:\Program Files\NVIDIA GPU Computing Toolkit\CUDA\v*" -Directory -ErrorAction SilentlyContinue | Sort-Object Name -Descending | Select-Object -First 1
+if (-not $CudaPath -or -not (Test-Path (Join-Path $CudaPath "bin\nvcc.exe"))) {
+    $Found = Get-ChildItem "C:\Program Files\NVIDIA GPU Computing Toolkit\CUDA\v*" -Directory -ErrorAction SilentlyContinue | Where-Object { Test-Path (Join-Path $_.FullName "bin\nvcc.exe") } | Sort-Object Name -Descending | Select-Object -First 1
     $CudaPath = if ($Found) { $Found.FullName } else { "C:\Program Files\NVIDIA GPU Computing Toolkit\CUDA\v12.8" }
 }
 $ArchSpec = if ($env:RAD_CUDA_ARCH) { $env:RAD_CUDA_ARCH } else { "80,86,89,90,100,120" }
@@ -44,6 +44,8 @@ try {
         "rad_cuda_opt.cu",
         "rad_cuda_moe_mma.cu",
         "rad_cuda_nvfp4_moe.cu",
+        "rad_cuda_iq_moe.cu",
+        "rad_cuda_mxfp8.cu",
         "rad_flux.cu",
         "rad_qsa.cu",
         "rad_qsa_tq.cu"
@@ -54,7 +56,9 @@ try {
         $obj = Join-Path $ObjDir ($src -replace '\.cu$', '.obj')
         $Objs += $obj
         $args = @("-O3") + $ArchFlags + @("--use_fast_math", "-Xcompiler", "/MD", "-I$ScriptDir", "-c", (Join-Path $ScriptDir $src), "-o", $obj)
-        $Procs += Start-Process -FilePath $Nvcc -ArgumentList $args -NoNewWindow -PassThru
+        $p = Start-Process -FilePath $Nvcc -ArgumentList $args -NoNewWindow -PassThru
+        $null = $p.Handle
+        $Procs += $p
     }
     foreach ($p in $Procs) {
         $p.WaitForExit()
@@ -62,9 +66,11 @@ try {
     }
 
     $CublasLib = Join-Path $CudaPath "lib\x64\cublas.lib"
+    $CublasLtLib = Join-Path $CudaPath "lib\x64\cublasLt.lib"
     $CudartLib = Join-Path $CudaPath "lib\x64\cudart.lib"
     $LinkArgs = @("-O3") + $ArchFlags + @("--shared", "-Xcompiler", "/MD") + $Objs + @(
         $CublasLib,
+        $CublasLtLib,
         $CudartLib,
         "-Xlinker", "/DEF:$DefFile",
         "-o", $OutDll

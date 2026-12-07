@@ -138,6 +138,7 @@ pub struct StandardLlm {
     pub(super) tree_state: Option<crate::arch::standard_tree::StdTreeState>,
     pub(super) stacked_moe_scratch: Option<q4hc::StackedMoeScratch>,
     pub(super) looped: Option<crate::arch::looped::LoopedQwen4State>,
+    pub(super) prefill_cap: Option<crate::arch::prefix_cache::PrefillDevCap>,
 }
 
 unsafe impl Send for StandardLlm {}
@@ -297,7 +298,14 @@ impl StandardLlm {
                 "embed_tokens.weight",
             ])
             .ok_or_else(|| anyhow::anyhow!("missing token embedding weight"))?;
-        let emb_lin = src.load_linear_gpu(emb_name, None, LinearFormat::Q8_0)?;
+        let mut free_vram_emb: usize = 0;
+        let mut total_vram_emb: usize = 0;
+        let tight_vram_moe = src.is_gguf()
+            && cfg.n_expert >= 128
+            && unsafe { rad_hip::hipMemGetInfo(&mut free_vram_emb, &mut total_vram_emb) } == rad_hip::HIP_SUCCESS
+            && total_vram_emb <= (18usize << 30);
+        let emb_fmt = if tight_vram_moe && prefer_q4 && unsafe { ops_ext::rad_llm_moe_iq_supported() != 0 } { LinearFormat::Q4_0 } else { LinearFormat::Q8_0 };
+        let emb_lin = src.load_linear_gpu(emb_name, None, emb_fmt)?;
         let tok_embd_fmt = match emb_lin.fmt {
             LinearFormat::Q1_0 => 41,
             LinearFormat::Q2_0 => 42,
@@ -653,6 +661,8 @@ impl StandardLlm {
                 default_batch = 2048;
             } else if total_b >= 20 * 1024 * 1024 * 1024 {
                 default_batch = 1024;
+            } else if free_b < 2 * 1024 * 1024 * 1024 {
+                default_batch = 256;
             }
         }
         let env_batch = std::env::var("RAD_PREFILL_CHUNK")
@@ -757,6 +767,7 @@ impl StandardLlm {
             tree_state: None,
             stacked_moe_scratch,
             looped: None,
+            prefill_cap: None,
         };
         #[cfg(target_os = "macos")]
         model.prepack_q2_weights();
@@ -765,6 +776,7 @@ impl StandardLlm {
     }
 
     pub fn reset(&mut self) {
+        self.flush_pending_multi_gdn_commit();
         self.pos = 0;
         let s = self.stream;
         for (li, st) in self.conv_states.iter_mut().enumerate() {
@@ -1035,6 +1047,9 @@ impl StandardLlm {
         mut allreduce: Option<&mut dyn FnMut(&mut [f32], u32) -> Result<()>>,
     ) -> Result<()> {
         let b = pos_ids.len();
+        if !self.graph_capturing {
+            self.flush_pending_multi_gdn_commit();
+        }
         if b == 0 || b > self.max_batch {
             anyhow::bail!("invalid chunk size {b} (max {})", self.max_batch);
         }
@@ -1100,14 +1115,7 @@ impl StandardLlm {
             anyhow::bail!("forward_chunk_ext requires tokens or hidden_in");
         }
 
-        if let Some(ref mut cap) = capture_layers {
-            if let Some((_, dst)) = cap.iter_mut().find(|(li, _)| *li == 0) {
-                unsafe { rad_hip::hipStreamSynchronize(s) };
-                dst.resize(b * self.cfg.n_embd, 0.0);
-                let raw = unsafe { std::slice::from_raw_parts_mut(dst.as_mut_ptr() as *mut u8, dst.len() * 4) };
-                dev_copy_to_host(&self.cur, raw)?;
-            }
-        }
+        self.maybe_capture_layer(0, b, true, &mut capture_layers)?;
 
         let neox = if self.cfg.rope_neox { 1 } else { 0 };
         let act_i = self.cfg.act_kind as i32;
@@ -1177,9 +1185,9 @@ impl StandardLlm {
         let mut pending_post_ffn: *const f32 = std::ptr::null();
         let mut hc_next_norm_done = false;
         let mut hc_bf16_on = false;
-        let allow_hc_bf16 = b >= 64 && self.looped.is_none() && capture_layers.is_none() && allreduce.is_none() && (2..self.layers.len()).all(|k| self.ple.as_ref().map_or(true, |p| p.layer_slot_idx(self.layer_offset + k).is_none()));
-        if let Some(ref hc) = self.hc { hc.clear_prefill_bf16(s); }
         let use_block_input_tap = self.use_hc_block_input_tap();
+        let allow_hc_bf16 = b >= 64 && self.looped.is_none() && (use_block_input_tap || (capture_layers.is_none() && self.prefill_cap.is_none())) && allreduce.is_none() && (2..self.layers.len()).all(|k| self.ple.as_ref().map_or(true, |p| p.layer_slot_idx(self.layer_offset + k).is_none()));
+        if let Some(ref hc) = self.hc { hc.clear_prefill_bf16(s); }
         let visits = self.build_visit_schedule();
         for &(li, pass) in &visits {
             let global_li = self.layer_offset + li;
@@ -1246,14 +1254,7 @@ impl StandardLlm {
                     }
                     hc.sync_prefill_bf16(s, b, li, self.layers.len(), allow_hc_bf16, &mut hc_bf16_on);
                     if use_block_input_tap {
-                        if let Some(ref mut cap) = capture_layers {
-                            if let Some((_, dst)) = cap.iter_mut().find(|(idx, _)| *idx == global_li) {
-                                unsafe { rad_hip::hipStreamSynchronize(s) };
-                                dst.resize(b * self.cfg.n_embd, 0.0);
-                                let raw = unsafe { std::slice::from_raw_parts_mut(dst.as_mut_ptr() as *mut u8, dst.len() * 4) };
-                                dev_copy_to_host(&self.norm_buf, raw)?;
-                            }
-                        }
+                        self.maybe_capture_layer(global_li, b, true, &mut capture_layers)?;
                     }
                 } else if !attn_rot_done {
                     unsafe { ops_ext::rad_llm_post_res_rmsnorm_q8(s, self.cur.ptr as *mut f32, delta_ptr, post_ptr, layer.attn_norm.ptr as *const f32, self.norm_buf.ptr as *mut f32, self.xq_buf.ptr, n_embd, b as i32, self.cfg.rms_eps, self.cfg.norm_weight_offset, attn_fuse_q8); }
@@ -1371,8 +1372,12 @@ impl StandardLlm {
                                 gdn.wgate.matmul_prequant(s, self.xq_buf.ptr, attn_x_ptr, self.gdn_z_buf.ptr as *mut f32, b)?;
                             }
                         }
-                        let pair_done = if b == 1 && gdn.walpha.fmt == LinearFormat::F32 && gdn.wbeta.fmt == LinearFormat::F32 && gdn.walpha.bias.is_none() && gdn.wbeta.bias.is_none() && (gdn.walpha.n_in & 3) == 0 {
-                            unsafe { ops_ext::rad_llm_gemv_f16_pair_b1(s, gdn.walpha.w.ptr as *const f32, gdn.wbeta.w.ptr as *const f32, self.norm_buf.ptr as *const f32, self.gdn_alpha_buf.ptr as *mut f32, self.gdn_beta_buf.ptr as *mut f32, gdn.walpha.n_out as i32, gdn.wbeta.n_out as i32, gdn.walpha.n_in as i32) == 0 }
+                        let pair_done = if gdn.walpha.fmt == LinearFormat::F32 && gdn.wbeta.fmt == LinearFormat::F32 && gdn.walpha.bias.is_none() && gdn.wbeta.bias.is_none() && (gdn.walpha.n_in & 3) == 0 {
+                            if b == 1 {
+                                unsafe { ops_ext::rad_llm_gemv_f16_pair_b1(s, gdn.walpha.w.ptr as *const f32, gdn.wbeta.w.ptr as *const f32, self.norm_buf.ptr as *const f32, self.gdn_alpha_buf.ptr as *mut f32, self.gdn_beta_buf.ptr as *mut f32, gdn.walpha.n_out as i32, gdn.wbeta.n_out as i32, gdn.walpha.n_in as i32) == 0 }
+                            } else if b >= 65 {
+                                unsafe { ops_ext::rad_llm_gemv_f16_pair_b4(s, gdn.walpha.w.ptr as *const f32, gdn.wbeta.w.ptr as *const f32, self.norm_buf.ptr as *const f32, self.gdn_alpha_buf.ptr as *mut f32, self.gdn_beta_buf.ptr as *mut f32, gdn.walpha.n_out as i32, gdn.wbeta.n_out as i32, gdn.walpha.n_in as i32, b as i32) == 0 }
+                            } else { false }
                         } else { false };
                         if !pair_done {
                             gdn.walpha.matmul(s, self.norm_buf.ptr as *const f32, self.xq_buf.ptr, self.gdn_alpha_buf.ptr as *mut f32, b)?;
@@ -1885,7 +1890,7 @@ impl StandardLlm {
                         }
                         if let (Some(ref sg), Some(ref hc)) = (&moe.shared_gate, &self.hc) {
                             if allreduce.is_none() && self.layers[li].post_ffn_norm.is_none() {
-                                let need_cap_here = capture_layers.as_ref().map_or(false, |c| c.iter().any(|(idx, _)| *idx == global_li + 1));
+                                let need_cap_here = !use_block_input_tap && (capture_layers.as_ref().map_or(false, |c| c.iter().any(|(idx, _)| *idx == global_li + 1)) || self.prefill_cap.as_ref().map_or(false, |c| c.active && c.layer_ids.contains(&(global_li + 1))));
                                 let can_fuse_next = self.looped.is_none() && li + 1 < self.layers.len() && !need_cap_here && self.ple.as_ref().map_or(true, |p| p.layer_slot_idx(global_li + 1).is_none());
                                 if can_fuse_next && hc.try_post_ffn_shared_moe_next_norm(s, li, &self.norm_buf, sg, &self.proj_out, &self.moe_accum, self.xq_buf.ptr, b, self.cfg.rms_eps) {
                                     hc_post_ffn_done = true;
@@ -1943,24 +1948,8 @@ impl StandardLlm {
                 }
             }
 
-            if let Some(ref mut cap) = capture_layers {
-                let state_idx = global_li + 1;
-                if let Some((_, dst)) = cap.iter_mut().find(|(idx, _)| *idx == state_idx) {
-                    if let Some(ref hc) = self.hc {
-                        if !use_block_input_tap {
-                            hc.mean_collapse_to(s, self.norm_buf.ptr as *mut f32, b);
-                            unsafe { rad_hip::hipStreamSynchronize(s) };
-                            dst.resize(b * self.cfg.n_embd, 0.0);
-                            let raw = unsafe { std::slice::from_raw_parts_mut(dst.as_mut_ptr() as *mut u8, dst.len() * 4) };
-                            dev_copy_to_host(&self.norm_buf, raw)?;
-                        }
-                    } else {
-                        unsafe { rad_hip::hipStreamSynchronize(s) };
-                        dst.resize(b * self.cfg.n_embd, 0.0);
-                        let raw = unsafe { std::slice::from_raw_parts_mut(dst.as_mut_ptr() as *mut u8, dst.len() * 4) };
-                        dev_copy_to_host(&self.cur, raw)?;
-                    }
-                }
+            if self.hc.is_none() || !use_block_input_tap {
+                self.maybe_capture_layer(global_li + 1, b, false, &mut capture_layers)?;
             }
             self.loop_after_visit(li, pass, b)?;
         }

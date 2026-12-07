@@ -21,6 +21,13 @@ pub struct ShortConvTreeSaved {
     pub sc_dim: usize,
 }
 
+pub struct PendingMultiGdn {
+    pub bank: usize,
+    pub seqs: Vec<usize>,
+    pub offsets: Vec<usize>,
+    pub acc_lens: Vec<usize>,
+}
+
 pub struct StdTreeState {
     pub max_nodes: usize,
     pub d_parent: DevBuf,
@@ -35,6 +42,11 @@ pub struct StdTreeState {
     pub cap_b: usize,
     pub tree_ssm: Option<DevBuf>,
     pub gdn_saved: Vec<GdnTreeLayerSaved>,
+    pub gdn_saved_alt: Vec<GdnTreeLayerSaved>,
+    pub gdn_cur_bank: usize,
+    pub gdn_pending: Option<PendingMultiGdn>,
+    pub d_prev_offs: DevBuf,
+    pub d_prev_accs: DevBuf,
     pub sc_saved: Vec<ShortConvTreeSaved>,
     pub last_pos0: usize,
     pub last_tree_tokens: Vec<i32>,
@@ -43,9 +55,9 @@ pub struct StdTreeState {
     pub verify_graph_warmed_mask: u64,
     pub commit_graphs: Vec<(usize, rad_hip::CapturedGraph)>,
     pub commit_graph_failed_mask: u64,
-    pub multi_verify_graphs: Vec<(Vec<usize>, Vec<usize>, u64, bool, Vec<usize>, rad_hip::CapturedGraph)>,
-    pub multi_verify_warmed: Vec<(Vec<usize>, Vec<usize>, u64, bool)>,
-    pub multi_verify_failed: Vec<(Vec<usize>, Vec<usize>, u64, bool)>,
+    pub multi_verify_graphs: Vec<(Vec<usize>, Vec<usize>, u64, bool, usize, Vec<usize>, rad_hip::CapturedGraph)>,
+    pub multi_verify_warmed: Vec<(Vec<usize>, Vec<usize>, u64, bool, usize)>,
+    pub multi_verify_failed: Vec<(Vec<usize>, Vec<usize>, u64, bool, usize)>,
 }
 
 impl StandardLlm {
@@ -333,6 +345,11 @@ impl StandardLlm {
             cap_b: 0,
             tree_ssm,
             gdn_saved,
+            gdn_saved_alt: Vec::new(),
+            gdn_cur_bank: 0,
+            gdn_pending: None,
+            d_prev_offs: dev_alloc(16 * 4)?,
+            d_prev_accs: dev_alloc(16 * 4)?,
             sc_saved,
             last_pos0: 0,
             last_tree_tokens: Vec::new(),
@@ -467,6 +484,7 @@ impl StandardLlm {
         let n_cap = target_layer_ids.len();
         let pos_ids: Vec<i32> = tree_depths.iter().map(|&d| (pos0 as i32) + d).collect();
         let kv_pos: Vec<i32> = (0..b).map(|i| (pos0 + i) as i32).collect();
+        self.flush_pending_multi_gdn_commit();
         {
             let tb = unsafe { std::slice::from_raw_parts(tree_tokens.as_ptr() as *const u8, b * 4) };
             let pb = unsafe { std::slice::from_raw_parts(pos_ids.as_ptr() as *const u8, b * 4) };
@@ -1522,6 +1540,23 @@ impl StandardLlm {
         let b = st.cap_b;
         let n_embd = self.cfg.n_embd;
         let base_src = cap_buf.ptr as *const f32;
+        if !path.is_empty() && path.len() <= 64 && (n_embd & 3) == 0 {
+            let rc = unsafe {
+                ops_ext::rad_llm_cap_gather_f32(
+                    stream,
+                    base_src,
+                    dst_f32,
+                    path.as_ptr(),
+                    b as i32,
+                    n_embd as i32,
+                    n_cap as i32,
+                    path.len() as i32,
+                )
+            };
+            if rc == 0 {
+                return Ok(());
+            }
+        }
         let row_bytes = n_embd * 4;
         for (i, &nid) in path.iter().enumerate() {
             let t = nid as usize;

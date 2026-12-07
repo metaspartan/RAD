@@ -189,6 +189,33 @@ extern "C" void rad_mtl_q2u_lm_clear() {
     g_mtl_scratch_tiles = 0;
 }
 
+extern "C" int rad_llm_cap_pack_f32(
+    hipStream_t s, const float* src, float* dst,
+    int n_embd, int n_cap, int ci, int skip, int keep)
+{
+    (void)s; (void)src; (void)dst; (void)n_embd; (void)n_cap; (void)ci; (void)skip; (void)keep;
+    return -1;
+}
+
+extern "C" int rad_llm_cap_gather_f32(
+    hipStream_t s, const float* src, float* dst,
+    const int* path_host, int cap_b, int n_embd, int n_cap, int n_tok)
+{
+    (void)s; (void)src; (void)dst; (void)path_host; (void)cap_b; (void)n_embd; (void)n_cap; (void)n_tok;
+    return -1;
+}
+
+extern "C" int rad_llm_qk_norm_rope_kv_multi(
+    hipStream_t, float*, float*, const float*, const float*, const float*,
+    uint16_t* const*, uint16_t* const*, const int*, const int*, const int*,
+    const int*, const int*, int, int, int, int, int, int, float, float, int, float, int) { return 1; }
+
+extern "C" int rad_llm_gdn_recur_chain_multi_roll(
+    hipStream_t, const float*, const float*, const float*, const float*, const int*, const int*,
+    const float*, const float*, float*, const float*, const float*, const float*,
+    const float*, const float*, const float*, float* const*, float* const*, const int*, const int*,
+    float*, int, int, int, int, int, int, float) { return 1; }
+
 extern "C" int rad_llm_q2u_subset_pack(
     hipStream_t s, const uint8_t* w_exact, int n_vocab, int k_dim,
     const int* d_sub_ids, int n_sub, int start_idx)
@@ -423,3 +450,5 @@ extern "C" int rad_llm_lm_head_screen_sample(
     }
     return 0;
 }
+
+extern "C" int rad_llm_bf16_suppress(int) { return 0; }

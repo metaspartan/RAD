@@ -69,6 +69,20 @@ impl StandardLlm {
         d_ids_out: *mut i32,
         d_vals_out: *mut f32,
     ) -> bool {
+        self.try_lm_head_screen_topk16_sub_on(s, hidden_f32, xq_scratch, n_rows, 0, 0, d_ids_out, d_vals_out)
+    }
+
+    pub fn try_lm_head_screen_topk16_sub_on(
+        &self,
+        s: rad_hip::HipStream,
+        hidden_f32: *const f32,
+        xq_scratch: *mut std::ffi::c_void,
+        n_rows: usize,
+        use_subset: i32,
+        n_sub: usize,
+        d_ids_out: *mut i32,
+        d_vals_out: *mut f32,
+    ) -> bool {
         if !self.can_screen_lm_head(n_rows) {
             return false;
         }
@@ -92,8 +106,8 @@ impl StandardLlm {
                 self.cfg.vocab_size as i32,
                 self.cfg.n_embd as i32,
                 n_rows as i32,
-                0,
-                0,
+                use_subset,
+                n_sub as i32,
                 0.0,
                 0.0,
                 -16,

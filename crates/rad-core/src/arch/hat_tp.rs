@@ -620,6 +620,7 @@ impl StandardLlm {
             tree_state: None,
             stacked_moe_scratch,
             looped: None,
+            prefill_cap: None,
         })
     }
 

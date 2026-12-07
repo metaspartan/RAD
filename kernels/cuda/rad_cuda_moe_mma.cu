@@ -743,7 +743,7 @@ __global__ void cu_qsa_gqa8_mma_dh256_k(
     constexpr int Q_SH = (QG == 16) ? 4 : 3;
     constexpr int Q_MASK = QG - 1;
     int kh = blockIdx.x;
-    int grp = blockIdx.y;
+    int grp = (!is_tree && grp_union == nullptr) ? ((gridDim.y - 1) - blockIdx.y) : blockIdx.y;
     int t_blk = grp * QG;
     if (kh >= n_head_kv || t_blk >= b_cnt) return;
 
@@ -766,7 +766,7 @@ __global__ void cu_qsa_gqa8_mma_dh256_k(
     extern __shared__ char dyn_sm[];
     constexpr size_t off_kv = (size_t)QR * 264u * sizeof(__half);
     constexpr size_t sz_s0 = (size_t)QR * 32u * sizeof(float);
-    constexpr size_t sz_kv = 32u * 136u * sizeof(__half);
+    constexpr size_t sz_kv = (QG == 16 ? 2u : 1u) * 32u * 136u * sizeof(__half);
     constexpr size_t off_p = off_kv + (sz_s0 > sz_kv ? sz_s0 : sz_kv);
     constexpr size_t off_m = off_p + (size_t)QR * 36u * sizeof(__half);
     constexpr size_t off_l = off_m + (size_t)QR * sizeof(float);
@@ -870,45 +870,59 @@ __global__ void cu_qsa_gqa8_mma_dh256_k(
 
             float s0[4] = {0.0f, 0.0f, 0.0f, 0.0f};
             float s1[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+            if constexpr (QG == 16) {
 #pragma unroll
-            for (int hd = 0; hd < 2; ++hd) {
-                int d_off = hd * 128;
+                for (int hd = 0; hd < 2; ++hd) {
+                    int d_off = hd * 128;
+                    __half (*sm_k)[136] = sm_kv + hd * 32;
 #pragma unroll
-                for (int li = tid; li < 32 * 16; li += NTH) {
-                    int j = li >> 4;
-                    int d8 = (li & 15) * 8;
-                    int ks = (j < n_kv) ? sm_tpos[j] : -1;
-                    *reinterpret_cast<uint4*>(&sm_kv[j][d8]) = (ks >= 0)
-                        ? *reinterpret_cast<const uint4*>(K_cache + (size_t)ks * stride_kv + (size_t)kh * 256u + d_off + d8)
-                        : make_uint4(0u, 0u, 0u, 0u);
+                    for (int li = tid; li < 32 * 16; li += NTH) {
+                        int j = li >> 4, d8 = (li & 15) * 8, ks = (j < n_kv) ? sm_tpos[j] : -1;
+                        uint32_t da = static_cast<uint32_t>(__cvta_generic_to_shared(&sm_k[j][d8]));
+                        if (ks >= 0) { const void* sp = K_cache + (size_t)ks * stride_kv + (size_t)kh * 256u + d_off + d8; asm volatile("cp.async.cg.shared.global [%0], [%1], 16;\n" :: "r"(da), "l"(sp)); }
+                        else *reinterpret_cast<uint4*>(&sm_k[j][d8]) = make_uint4(0u, 0u, 0u, 0u);
+                    }
+                    asm volatile("cp.async.commit_group;\n");
+                }
+#pragma unroll
+                for (int hd = 0; hd < 2; ++hd) {
+                    int d_off = hd * 128; __half (*sm_k)[136] = sm_kv + hd * 32;
+                    if (hd == 0) asm volatile("cp.async.wait_group 1;\n"); else asm volatile("cp.async.wait_group 0;\n");
+                    __syncthreads();
+#pragma unroll
+                    for (int kk = 0; kk < 128; kk += 16) {
+                        uint32_t qa_addr = static_cast<uint32_t>(__cvta_generic_to_shared(&smQ[wm * 16 + (lane & 15)][d_off + kk + ((lane >> 4) * 8)])), a0, a1, a2, a3;
+                        asm volatile("ldmatrix.sync.aligned.x4.m8n8.shared.b16 {%0, %1, %2, %3}, [%4];\n" : "=r"(a0), "=r"(a1), "=r"(a2), "=r"(a3) : "r"(qa_addr));
+                        uint32_t kb_addr = static_cast<uint32_t>(__cvta_generic_to_shared(&sm_k[wd * 16 + ((lane >> 4) * 8) + (lane & 7)][kk + (((lane >> 3) & 1) * 8)])), b0_0, b1_0, b0_1, b1_1;
+                        asm volatile("ldmatrix.sync.aligned.x4.m8n8.shared.b16 {%0, %1, %2, %3}, [%4];\n" : "=r"(b0_0), "=r"(b1_0), "=r"(b0_1), "=r"(b1_1) : "r"(kb_addr));
+                        asm volatile("mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 {%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, {%10, %11, %12, %13};\n" : "=f"(s0[0]), "=f"(s0[1]), "=f"(s0[2]), "=f"(s0[3]) : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0_0), "r"(b1_0), "f"(s0[0]), "f"(s0[1]), "f"(s0[2]), "f"(s0[3]));
+                        asm volatile("mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 {%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, {%10, %11, %12, %13};\n" : "=f"(s1[0]), "=f"(s1[1]), "=f"(s1[2]), "=f"(s1[3]) : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0_1), "r"(b1_1), "f"(s1[0]), "f"(s1[1]), "f"(s1[2]), "f"(s1[3]));
+                    }
                 }
                 __syncthreads();
+            } else {
 #pragma unroll
-                for (int kk = 0; kk < 128; kk += 16) {
-                    uint32_t qa_addr = static_cast<uint32_t>(__cvta_generic_to_shared(&smQ[wm * 16 + (lane & 15)][d_off + kk + ((lane >> 4) * 8)]));
-                    uint32_t a0, a1, a2, a3;
-                    asm volatile(
-                        "ldmatrix.sync.aligned.x4.m8n8.shared.b16 {%0, %1, %2, %3}, [%4];\n"
-                        : "=r"(a0), "=r"(a1), "=r"(a2), "=r"(a3) : "r"(qa_addr));
-                    uint32_t kb_addr = static_cast<uint32_t>(__cvta_generic_to_shared(&sm_kv[wd * 16 + ((lane >> 4) * 8) + (lane & 7)][kk + (((lane >> 3) & 1) * 8)]));
-                    uint32_t b0_0, b1_0, b0_1, b1_1;
-                    asm volatile(
-                        "ldmatrix.sync.aligned.x4.m8n8.shared.b16 {%0, %1, %2, %3}, [%4];\n"
-                        : "=r"(b0_0), "=r"(b1_0), "=r"(b0_1), "=r"(b1_1) : "r"(kb_addr));
-                    asm volatile(
-                        "mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 "
-                        "{%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, {%10, %11, %12, %13};\n"
-                        : "=f"(s0[0]), "=f"(s0[1]), "=f"(s0[2]), "=f"(s0[3])
-                        : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0_0), "r"(b1_0),
-                          "f"(s0[0]), "f"(s0[1]), "f"(s0[2]), "f"(s0[3]));
-                    asm volatile(
-                        "mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 "
-                        "{%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, {%10, %11, %12, %13};\n"
-                        : "=f"(s1[0]), "=f"(s1[1]), "=f"(s1[2]), "=f"(s1[3])
-                        : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0_1), "r"(b1_1),
-                          "f"(s1[0]), "f"(s1[1]), "f"(s1[2]), "f"(s1[3]));
+                for (int hd = 0; hd < 2; ++hd) {
+                    int d_off = hd * 128;
+#pragma unroll
+                    for (int li = tid; li < 32 * 16; li += NTH) {
+                        int j = li >> 4, d8 = (li & 15) * 8, ks = (j < n_kv) ? sm_tpos[j] : -1;
+                        uint32_t da = static_cast<uint32_t>(__cvta_generic_to_shared(&sm_kv[j][d8]));
+                        if (ks >= 0) { const void* sp = K_cache + (size_t)ks * stride_kv + (size_t)kh * 256u + d_off + d8; asm volatile("cp.async.cg.shared.global [%0], [%1], 16;\n" :: "r"(da), "l"(sp)); }
+                        else *reinterpret_cast<uint4*>(&sm_kv[j][d8]) = make_uint4(0u, 0u, 0u, 0u);
+                    }
+                    asm volatile("cp.async.commit_group;\ncp.async.wait_group 0;\n"); __syncthreads();
+#pragma unroll
+                    for (int kk = 0; kk < 128; kk += 16) {
+                        uint32_t qa_addr = static_cast<uint32_t>(__cvta_generic_to_shared(&smQ[wm * 16 + (lane & 15)][d_off + kk + ((lane >> 4) * 8)])), a0, a1, a2, a3;
+                        asm volatile("ldmatrix.sync.aligned.x4.m8n8.shared.b16 {%0, %1, %2, %3}, [%4];\n" : "=r"(a0), "=r"(a1), "=r"(a2), "=r"(a3) : "r"(qa_addr));
+                        uint32_t kb_addr = static_cast<uint32_t>(__cvta_generic_to_shared(&sm_kv[wd * 16 + ((lane >> 4) * 8) + (lane & 7)][kk + (((lane >> 3) & 1) * 8)])), b0_0, b1_0, b0_1, b1_1;
+                        asm volatile("ldmatrix.sync.aligned.x4.m8n8.shared.b16 {%0, %1, %2, %3}, [%4];\n" : "=r"(b0_0), "=r"(b1_0), "=r"(b0_1), "=r"(b1_1) : "r"(kb_addr));
+                        asm volatile("mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 {%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, {%10, %11, %12, %13};\n" : "=f"(s0[0]), "=f"(s0[1]), "=f"(s0[2]), "=f"(s0[3]) : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0_0), "r"(b1_0), "f"(s0[0]), "f"(s0[1]), "f"(s0[2]), "f"(s0[3]));
+                        asm volatile("mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 {%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, {%10, %11, %12, %13};\n" : "=f"(s1[0]), "=f"(s1[1]), "=f"(s1[2]), "=f"(s1[3]) : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0_1), "r"(b1_1), "f"(s1[0]), "f"(s1[1]), "f"(s1[2]), "f"(s1[3]));
+                    }
+                    __syncthreads();
                 }
-                __syncthreads();
             }
 
             sm_s0[r0][wd * 16 + tid4 * 2] = s0[0];
@@ -983,43 +997,64 @@ __global__ void cu_qsa_gqa8_mma_dh256_k(
                 for (int j = 0; j < 16; ++j) { o[j][2] *= al1; o[j][3] *= al1; }
             }
 
+            if (vneed != 0u) {
+                if constexpr (QG == 16) {
 #pragma unroll
-            for (int hd = 0; hd < 2; ++hd) {
-                int d_off = hd * 128;
+                    for (int hd = 0; hd < 2; ++hd) {
+                        int d_off = hd * 128; __half (*sm_v)[136] = sm_kv + hd * 32;
 #pragma unroll
-                for (int li = tid; li < 32 * 16; li += NTH) {
-                    int j = li >> 4;
-                    int d8 = (li & 15) * 8;
-                    int ks_v = (j < n_kv && ((vneed >> j) & 1u)) ? sm_tpos[j] : -1;
-                    *reinterpret_cast<uint4*>(&sm_kv[j][d8]) = (ks_v >= 0)
-                        ? *reinterpret_cast<const uint4*>(V_cache + (size_t)ks_v * stride_kv + (size_t)kh * 256u + d_off + d8)
-                        : make_uint4(0u, 0u, 0u, 0u);
-                }
-                __syncthreads();
+                        for (int li = tid; li < 32 * 16; li += NTH) {
+                            int j = li >> 4, d8 = (li & 15) * 8, ks_v = (j < n_kv && ((vneed >> j) & 1u)) ? sm_tpos[j] : -1;
+                            uint32_t da = static_cast<uint32_t>(__cvta_generic_to_shared(&sm_v[j][d8]));
+                            if (ks_v >= 0) { const void* sp = V_cache + (size_t)ks_v * stride_kv + (size_t)kh * 256u + d_off + d8; asm volatile("cp.async.cg.shared.global [%0], [%1], 16;\n" :: "r"(da), "l"(sp)); }
+                            else *reinterpret_cast<uint4*>(&sm_v[j][d8]) = make_uint4(0u, 0u, 0u, 0u);
+                        }
+                        asm volatile("cp.async.commit_group;\n");
+                    }
 #pragma unroll
-                for (int kk = 0; kk < 32; kk += 16) {
-                    uint32_t pa0 = *reinterpret_cast<const uint32_t*>(&smP[r0][kk + tid4 * 2]);
-                    uint32_t pa1 = *reinterpret_cast<const uint32_t*>(&smP[r1][kk + tid4 * 2]);
-                    uint32_t pa2 = *reinterpret_cast<const uint32_t*>(&smP[r0][kk + 8 + tid4 * 2]);
-                    uint32_t pa3 = *reinterpret_cast<const uint32_t*>(&smP[r1][kk + 8 + tid4 * 2]);
+                    for (int hd = 0; hd < 2; ++hd) {
+                        __half (*sm_v)[136] = sm_kv + hd * 32;
+                        if (hd == 0) asm volatile("cp.async.wait_group 1;\n"); else asm volatile("cp.async.wait_group 0;\n");
+                        __syncthreads();
 #pragma unroll
-                    for (int j = 0; j < 8; ++j) {
-                        int d_tile = wd * 64 + j * 8;
-                        uint32_t sm_addr = static_cast<uint32_t>(__cvta_generic_to_shared(&sm_kv[kk + (lane & 15)][d_tile]));
-                        uint32_t vb0, vb1;
-                        asm volatile(
-                            "ldmatrix.sync.aligned.x2.trans.m8n8.shared.b16 {%0, %1}, [%2];\n"
-                            : "=r"(vb0), "=r"(vb1) : "r"(sm_addr));
-                        int oi = hd * 8 + j;
-                        asm volatile(
-                            "mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 "
-                            "{%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, {%10, %11, %12, %13};\n"
-                            : "=f"(o[oi][0]), "=f"(o[oi][1]), "=f"(o[oi][2]), "=f"(o[oi][3])
-                            : "r"(pa0), "r"(pa1), "r"(pa2), "r"(pa3), "r"(vb0), "r"(vb1),
-                              "f"(o[oi][0]), "f"(o[oi][1]), "f"(o[oi][2]), "f"(o[oi][3]));
+                        for (int kk = 0; kk < 32; kk += 16) {
+                            uint32_t pa0 = *reinterpret_cast<const uint32_t*>(&smP[r0][kk + tid4 * 2]), pa1 = *reinterpret_cast<const uint32_t*>(&smP[r1][kk + tid4 * 2]), pa2 = *reinterpret_cast<const uint32_t*>(&smP[r0][kk + 8 + tid4 * 2]), pa3 = *reinterpret_cast<const uint32_t*>(&smP[r1][kk + 8 + tid4 * 2]);
+#pragma unroll
+                            for (int j = 0; j < 8; ++j) {
+                                uint32_t sm_addr = static_cast<uint32_t>(__cvta_generic_to_shared(&sm_v[kk + (lane & 15)][wd * 64 + j * 8])), vb0, vb1;
+                                asm volatile("ldmatrix.sync.aligned.x2.trans.m8n8.shared.b16 {%0, %1}, [%2];\n" : "=r"(vb0), "=r"(vb1) : "r"(sm_addr));
+                                int oi = hd * 8 + j;
+                                asm volatile("mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 {%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, {%10, %11, %12, %13};\n" : "=f"(o[oi][0]), "=f"(o[oi][1]), "=f"(o[oi][2]), "=f"(o[oi][3]) : "r"(pa0), "r"(pa1), "r"(pa2), "r"(pa3), "r"(vb0), "r"(vb1), "f"(o[oi][0]), "f"(o[oi][1]), "f"(o[oi][2]), "f"(o[oi][3]));
+                            }
+                        }
+                    }
+                    __syncthreads();
+                } else {
+#pragma unroll
+                    for (int hd = 0; hd < 2; ++hd) {
+                        int d_off = hd * 128;
+#pragma unroll
+                        for (int li = tid; li < 32 * 16; li += NTH) {
+                            int j = li >> 4, d8 = (li & 15) * 8, ks_v = (j < n_kv && ((vneed >> j) & 1u)) ? sm_tpos[j] : -1;
+                            uint32_t da = static_cast<uint32_t>(__cvta_generic_to_shared(&sm_kv[j][d8]));
+                            if (ks_v >= 0) { const void* sp = V_cache + (size_t)ks_v * stride_kv + (size_t)kh * 256u + d_off + d8; asm volatile("cp.async.cg.shared.global [%0], [%1], 16;\n" :: "r"(da), "l"(sp)); }
+                            else *reinterpret_cast<uint4*>(&sm_kv[j][d8]) = make_uint4(0u, 0u, 0u, 0u);
+                        }
+                        asm volatile("cp.async.commit_group;\ncp.async.wait_group 0;\n"); __syncthreads();
+#pragma unroll
+                        for (int kk = 0; kk < 32; kk += 16) {
+                            uint32_t pa0 = *reinterpret_cast<const uint32_t*>(&smP[r0][kk + tid4 * 2]), pa1 = *reinterpret_cast<const uint32_t*>(&smP[r1][kk + tid4 * 2]), pa2 = *reinterpret_cast<const uint32_t*>(&smP[r0][kk + 8 + tid4 * 2]), pa3 = *reinterpret_cast<const uint32_t*>(&smP[r1][kk + 8 + tid4 * 2]);
+#pragma unroll
+                            for (int j = 0; j < 8; ++j) {
+                                uint32_t sm_addr = static_cast<uint32_t>(__cvta_generic_to_shared(&sm_kv[kk + (lane & 15)][wd * 64 + j * 8])), vb0, vb1;
+                                asm volatile("ldmatrix.sync.aligned.x2.trans.m8n8.shared.b16 {%0, %1}, [%2];\n" : "=r"(vb0), "=r"(vb1) : "r"(sm_addr));
+                                int oi = hd * 8 + j;
+                                asm volatile("mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 {%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, {%10, %11, %12, %13};\n" : "=f"(o[oi][0]), "=f"(o[oi][1]), "=f"(o[oi][2]), "=f"(o[oi][3]) : "r"(pa0), "r"(pa1), "r"(pa2), "r"(pa3), "r"(vb0), "r"(vb1), "f"(o[oi][0]), "f"(o[oi][1]), "f"(o[oi][2]), "f"(o[oi][3]));
+                            }
+                        }
+                        __syncthreads();
                     }
                 }
-                __syncthreads();
             }
         }
     }
@@ -1209,7 +1244,7 @@ __global__ void cu_gemm_i8_dp4a_b9_16_k(
 __global__ void cu_hc_up_collapse_i8_k(
     const int8_t* __restrict__ W, const float* __restrict__ sw,
     const int8_t* __restrict__ X, const float* __restrict__ sx,
-    const float* __restrict__ norm_buf, float* __restrict__ dst,
+    const float* __restrict__ norm_buf, const float* __restrict__ norm_sx, float* __restrict__ dst,
     q8_1_blk_mm* __restrict__ q8_out,
     int n_embd, int k_dim, int b_cnt, int write_q8, int norm_is_f16)
 {
@@ -1231,16 +1266,25 @@ __global__ void cu_hc_up_collapse_i8_k(
     int wr1 = wr0 + 8;
 
     __shared__ uint32_t sm_w[64][17];
-    __shared__ uint32_t sm_x[64][17];
+    __shared__ uint32_t sm_x[64][65];
     __shared__ __half sm_n16[64][72];
     __shared__ float sm_acc[64][65];
 
     for (int idx = tid; idx < 64 * 64; idx += 256) sm_acc[idx >> 6][idx & 63] = 0.0f;
-    __syncthreads();
 
     bool x_ok = (tok_base + r_l < b_cnt);
     const uint4* xp_base = reinterpret_cast<const uint4*>(X + (size_t)(tok_base + r_l) * (size_t)k_dim);
     int k16 = k_dim >> 4;
+    bool preload_x = (k16 == 16);
+    if (preload_x) {
+#pragma unroll
+        for (int k0 = 0; k0 < 16; k0 += 4) {
+            uint4 xv = x_ok ? xp_base[k0 + c_l] : make_uint4(0u, 0u, 0u, 0u);
+            uint32_t* dxp = &sm_x[r_l][(k0 + c_l) * 4];
+            dxp[0] = xv.x; dxp[1] = xv.y; dxp[2] = xv.z; dxp[3] = xv.w;
+        }
+    }
+    __syncthreads();
     bool active_w = (wn == 0 || cnt_b > 32);
     const __half* nh_base = reinterpret_cast<const __half*>(norm_buf);
     int lt = tid >> 3;
@@ -1252,13 +1296,16 @@ __global__ void cu_hc_up_collapse_i8_k(
         int32_t c0[4] = {0, 0, 0, 0}, c1[4] = {0, 0, 0, 0}, c2[4] = {0, 0, 0, 0}, c3[4] = {0, 0, 0, 0};
         for (int k0 = 0; k0 < k16; k0 += 4) {
             uint4 wv = wp_base[k0 + c_l];
-            uint4 xv = x_ok ? xp_base[k0 + c_l] : make_uint4(0u, 0u, 0u, 0u);
             uint32_t* dwp = &sm_w[r_l][c_l * 4];
-            uint32_t* dxp = &sm_x[r_l][c_l * 4];
             dwp[0] = wv.x; dwp[1] = wv.y; dwp[2] = wv.z; dwp[3] = wv.w;
-            dxp[0] = xv.x; dxp[1] = xv.y; dxp[2] = xv.z; dxp[3] = xv.w;
+            if (!preload_x) {
+                uint4 xv = x_ok ? xp_base[k0 + c_l] : make_uint4(0u, 0u, 0u, 0u);
+                uint32_t* dxp = &sm_x[r_l][c_l * 4];
+                dxp[0] = xv.x; dxp[1] = xv.y; dxp[2] = xv.z; dxp[3] = xv.w;
+            }
             __syncthreads();
             if (active_w) {
+                int x_base = preload_x ? (k0 * 4) : 0;
 #pragma unroll
                 for (int ks = 0; ks < 2; ++ks) {
                     int uo = ks * 8;
@@ -1269,8 +1316,8 @@ __global__ void cu_hc_up_collapse_i8_k(
 #pragma unroll
                     for (int ti = 0; ti < 4; ++ti) {
                         int tb = wn * 32 + ti * 8;
-                        uint32_t b0 = sm_x[tb + gid][uo + tid4];
-                        uint32_t b1 = sm_x[tb + gid][uo + 4 + tid4];
+                        uint32_t b0 = sm_x[tb + gid][x_base + uo + tid4];
+                        uint32_t b1 = sm_x[tb + gid][x_base + uo + 4 + tid4];
                         asm volatile(
                             "mma.sync.aligned.m16n8k32.row.col.s32.s8.s8.s32 "
                             "{%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, {%10, %11, %12, %13};\n"
@@ -1282,7 +1329,14 @@ __global__ void cu_hc_up_collapse_i8_k(
             }
             __syncthreads();
         }
-        if (norm_is_f16) {
+        if (norm_is_f16 == 2) {
+            const int8_t* ni8_base = reinterpret_cast<const int8_t*>(norm_buf);
+            if (r_l < cnt_b) {
+                size_t nb = ((size_t)(tok_base + r_l) * 4u + (size_t)m) * (size_t)n_embd + j_base + c_l * 16;
+                *reinterpret_cast<uint4*>(reinterpret_cast<int8_t*>(&sm_n16[r_l][0]) + c_l * 16) = *reinterpret_cast<const uint4*>(ni8_base + nb);
+            }
+            __syncthreads();
+        } else if (norm_is_f16 == 1) {
 #pragma unroll
             for (int p = 0; p < 2; ++p) {
                 int t_loc = p * 32 + lt;
@@ -1304,7 +1358,12 @@ __global__ void cu_hc_up_collapse_i8_k(
                     int tg0 = tok_base + t0;
                     float sx0 = sx[tg0];
                     float nv0, nv1;
-                    if (norm_is_f16) {
+                    if (norm_is_f16 == 2) {
+                        float ns0 = norm_sx[tg0];
+                        const int8_t* nr0 = reinterpret_cast<const int8_t*>(&sm_n16[t0][0]);
+                        nv0 = (float)nr0[wr0] * ns0;
+                        nv1 = (float)nr0[wr1] * ns0;
+                    } else if (norm_is_f16 == 1) {
                         nv0 = __half2float(sm_n16[t0][wr0]);
                         nv1 = __half2float(sm_n16[t0][wr1]);
                     } else {
@@ -1319,7 +1378,12 @@ __global__ void cu_hc_up_collapse_i8_k(
                     int tg1 = tok_base + t1;
                     float sx1 = sx[tg1];
                     float nv0, nv1;
-                    if (norm_is_f16) {
+                    if (norm_is_f16 == 2) {
+                        float ns1 = norm_sx[tg1];
+                        const int8_t* nr1 = reinterpret_cast<const int8_t*>(&sm_n16[t1][0]);
+                        nv0 = (float)nr1[wr0] * ns1;
+                        nv1 = (float)nr1[wr1] * ns1;
+                    } else if (norm_is_f16 == 1) {
                         nv0 = __half2float(sm_n16[t1][wr0]);
                         nv1 = __half2float(sm_n16[t1][wr1]);
                     } else {
@@ -1846,11 +1910,11 @@ int rad_cuda_gemm_i8_smallb(
 
 int rad_cuda_hc_up_collapse_i8(
     void* s_v, const int8_t* W, const float* sw, const int8_t* X, const float* sx,
-    const float* norm_buf, float* dst, void* q8_out, int n_embd, int low_rank, int b, int write_q8, int norm_is_f16)
+    const float* norm_buf, const float* norm_sx, float* dst, void* q8_out, int n_embd, int low_rank, int b, int write_q8, int norm_is_f16)
 {
     if (!mm_has_sm80() || (n_embd & 63) != 0 || (low_rank & 63) != 0 || b < 64) return 1;
     cu_hc_up_collapse_i8_k<<<dim3((n_embd + 63) / 64, (b + 63) / 64), dim3(256), 0, (cudaStream_t)s_v>>>(
-        W, sw, X, sx, norm_buf, dst, reinterpret_cast<q8_1_blk_mm*>(q8_out), n_embd, low_rank, b, write_q8, norm_is_f16);
+        W, sw, X, sx, norm_buf, norm_sx, dst, reinterpret_cast<q8_1_blk_mm*>(q8_out), n_embd, low_rank, b, write_q8, norm_is_f16);
     return 0;
 }
 
@@ -1869,8 +1933,8 @@ int rad_cuda_qsa_gqa8_mma_dh256(
             int dev = 0, mx = 0;
             if (cudaGetDevice(&dev) == cudaSuccess &&
                 cudaDeviceGetAttribute(&mx, cudaDevAttrMaxSharedMemoryPerBlockOptin, dev) == cudaSuccess &&
-                mx >= 95232 &&
-                cudaFuncSetAttribute(cu_qsa_gqa8_mma_dh256_k<16>, cudaFuncAttributeMaxDynamicSharedMemorySize, 95232) == cudaSuccess) {
+                mx >= 96256 &&
+                cudaFuncSetAttribute(cu_qsa_gqa8_mma_dh256_k<16>, cudaFuncAttributeMaxDynamicSharedMemorySize, 96256) == cudaSuccess) {
                 sm16_ok = 1;
             } else {
                 sm16_ok = 0;
@@ -1878,7 +1942,7 @@ int rad_cuda_qsa_gqa8_mma_dh256(
         }
         if (sm16_ok) {
             int n_grps = (b + 15) / 16;
-            cu_qsa_gqa8_mma_dh256_k<16><<<dim3(n_head_kv, n_grps), dim3(512), 95232, (cudaStream_t)s_v>>>(
+            cu_qsa_gqa8_mma_dh256_k<16><<<dim3(n_head_kv, n_grps), dim3(512), 96256, (cudaStream_t)s_v>>>(
                 q, kc, vc, d_tree_anc, grp_union, grp_union_cnt, out,
                 d_pos0, pos0_imm, b, n_head, n_head_kv, max_ctx, kp, softcap, is_tree);
             return 0;

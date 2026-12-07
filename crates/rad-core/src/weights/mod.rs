@@ -1095,6 +1095,59 @@ impl WeightSource {
         }
     }
 
+    pub fn try_load_gguf_experts_raw(&self, weight_name: &str) -> Result<Option<(DevBuf, usize, usize, usize, u32)>> {
+        match self {
+            Self::Gguf(g, _, lora) => {
+                if lora.is_some() {
+                    return Ok(None);
+                }
+                let t = match g.tensors.get(weight_name) {
+                    Some(v) => v,
+                    None => return Ok(None),
+                };
+                if t.n_dims < 3 {
+                    return Ok(None);
+                }
+                let ok_ty = matches!(t.ggml_type, 10 | 11 | 12 | 13 | 14 | 16 | 17 | 18 | 19 | 21 | 22 | 23 | 29);
+                if !ok_ty {
+                    return Ok(None);
+                }
+                let n_in = t.dims[0] as usize;
+                let n_out = t.dims[1] as usize;
+                let n_exp = t.dims[2] as usize;
+                if (n_in & 255) != 0 || n_in > 4096 {
+                    return Ok(None);
+                }
+                let (blk_e, blk_b) = rad_gguf::ggml_type_block(t.ggml_type);
+                let total_bytes = (n_in * n_out / blk_e as usize) * blk_b as usize * n_exp;
+                let bytes = match g.tensor_bytes(weight_name) {
+                    Some(b) if b.len() >= total_bytes => b,
+                    _ => return Ok(None),
+                };
+                let dst = dev_alloc(total_bytes.max(16))?;
+                let chunk = 64usize << 20;
+                let mut off = 0usize;
+                while off < total_bytes {
+                    let take = (total_bytes - off).min(chunk);
+                    unsafe {
+                        let rc = rad_hip::hipMemcpy(
+                            (dst.ptr as *mut u8).add(off) as *mut core::ffi::c_void,
+                            bytes[off..].as_ptr() as *const core::ffi::c_void,
+                            take,
+                            rad_hip::HIP_MEMCPY_HOST_TO_DEVICE,
+                        );
+                        if rc != rad_hip::HIP_SUCCESS {
+                            anyhow::bail!("raw gguf expert upload failed rc={rc}");
+                        }
+                    }
+                    off += take;
+                }
+                Ok(Some((dst, n_exp, n_out, n_in, t.ggml_type)))
+            }
+            Self::Safetensors { .. } => Ok(None),
+        }
+    }
+
     pub fn load_safetensors_mlx_switch_one_q4(&self, prefix: &str) -> Result<(DevBuf, usize, usize, usize)> {
         let Self::Safetensors { st, .. } = self else {
             anyhow::bail!("load_safetensors_mlx_switch_one_q4 requires safetensors");

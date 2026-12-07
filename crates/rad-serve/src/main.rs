@@ -111,6 +111,65 @@ pub(crate) struct CliOpts {
     pub(crate) models_dir: Option<String>,
 }
 
+#[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+fn pin_to_performance_cores() {
+    if std::env::var("RAD_NO_PCORE_PIN").map(|v| v == "1").unwrap_or(false) {
+        return;
+    }
+    let mut freqs: Vec<(usize, u64)> = Vec::new();
+    for cpu in 0..128usize {
+        let p = format!("/sys/devices/system/cpu/cpu{cpu}/cpufreq/cpuinfo_max_freq");
+        if let Ok(s) = std::fs::read_to_string(&p) {
+            if let Ok(f) = s.trim().parse::<u64>() {
+                freqs.push((cpu, f));
+            }
+        }
+    }
+    if freqs.len() < 8 {
+        return;
+    }
+    let max_f = freqs.iter().map(|&(_, f)| f).max().unwrap_or(0);
+    let min_f = freqs.iter().map(|&(_, f)| f).min().unwrap_or(0);
+    if max_f == 0 || max_f <= min_f + min_f / 10 {
+        return;
+    }
+    let thr = max_f - max_f / 20;
+    let pcores: Vec<usize> = freqs.iter().filter(|&&(_, f)| f >= thr).map(|&(c, _)| c).collect();
+    if pcores.len() < 4 || pcores.len() == freqs.len() {
+        return;
+    }
+    extern "C" {
+        fn sched_getaffinity(pid: i32, cpusetsize: usize, mask: *mut u64) -> i32;
+        fn sched_setaffinity(pid: i32, cpusetsize: usize, mask: *const u64) -> i32;
+    }
+    let mut cur = [0u64; 16];
+    if unsafe { sched_getaffinity(0, std::mem::size_of_val(&cur), cur.as_mut_ptr()) } != 0 {
+        return;
+    }
+    let mut has_ecore = false;
+    for &(c, f) in &freqs {
+        if f < thr && (cur[c / 64] & (1u64 << (c % 64))) != 0 {
+            has_ecore = true;
+            break;
+        }
+    }
+    if !has_ecore {
+        return;
+    }
+    let mut mask = [0u64; 16];
+    for &c in &pcores {
+        if c < 1024 {
+            mask[c / 64] |= 1u64 << (c % 64);
+        }
+    }
+    unsafe {
+        let _ = sched_setaffinity(0, std::mem::size_of_val(&mask), mask.as_ptr());
+    }
+}
+
+#[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
+fn pin_to_performance_cores() {}
+
 pub(crate) fn print_usage() {
     println!("RAD - High-performance Rust + Metal/ROCm/CUDA LLM & Image Generation engine");
     println!();
@@ -1097,8 +1156,12 @@ fn infer_models_dir(explicit: Option<&str>, model_path: &str, image_model: Optio
     None
 }
 
-#[tokio::main]
-async fn main() -> anyhow::Result<()> {
+fn main() -> anyhow::Result<()> {
+    pin_to_performance_cores();
+    tokio::runtime::Builder::new_multi_thread().enable_all().build()?.block_on(async_main())
+}
+
+async fn async_main() -> anyhow::Result<()> {
     let raw_args: Vec<String> = std::env::args().skip(1).collect();
     if let Some(first) = raw_args.first().map(|s| s.as_str()) {
         match first {
@@ -1760,8 +1823,9 @@ async fn main() -> anyhow::Result<()> {
                 let vg = vocab_grammar
                     .get_or_insert_with(|| Arc::new(grammar::VocabGrammarTable::build(&tokenizer, engine.cfg.vocab_size)))
                     .clone();
-                if engine.max_batch >= 256 && engine.max_ctx > 280 && !cfg!(target_os = "macos") {
-                    let warm_toks = vec![1i32; 256];
+                let warm_n = if engine.max_batch >= 4096 && engine.max_ctx > 4100 { 4096usize } else { 256usize };
+                if engine.max_batch >= 256 && engine.max_ctx > warm_n + 24 && !cfg!(target_os = "macos") {
+                    let warm_toks = vec![1i32; warm_n];
                     if let Ok(t0) = engine.prefill(&warm_toks) {
                         let _ = engine.step(t0);
                         engine.reset();

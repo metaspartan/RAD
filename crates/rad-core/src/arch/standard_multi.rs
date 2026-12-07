@@ -181,6 +181,7 @@ impl StandardLlm {
     }
 
     pub(super) fn swap_slot_with_zero(&mut self, seq: usize) {
+        self.flush_pending_multi_gdn_commit();
         if seq == 0 {
             return;
         }
@@ -350,6 +351,7 @@ impl StandardLlm {
     }
 
     pub fn step_multi(&mut self, seqs: &[usize], toks: &[i32]) -> Result<Vec<i32>> {
+        self.flush_pending_multi_gdn_commit();
         let b = seqs.len();
         if b == 0 || b != toks.len() {
             anyhow::bail!("invalid step_multi batch {b}");
@@ -503,6 +505,7 @@ impl StandardLlm {
         args_ptr: *mut i32,
     ) -> Result<bool> {
         let b = seqs.len();
+        let _bf16_guard = if b >= 128 { Some(crate::arch::standard_multi_spec::Bf16SuppressGuard::enter()) } else { None };
         let n_embd = self.cfg.n_embd as i32;
         let neox = if self.cfg.rope_neox { 1 } else { 0 };
         let act_i = self.cfg.act_kind as i32;

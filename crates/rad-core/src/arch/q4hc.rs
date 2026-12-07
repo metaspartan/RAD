@@ -804,6 +804,7 @@ pub struct StackedMoeFfn {
     pub w_gate_s2: Option<DevBuf>,
     pub w_up_s2: Option<DevBuf>,
     pub w_down_s2: Option<DevBuf>,
+    pub gguf_iq_types: Option<(u32, u32, u32)>,
     pub ssd_stream: Option<crate::weights::ssd_stream::SsdMoeLayer>,
     pub n_expert: usize,
     pub n_ff_exp: usize,
@@ -871,6 +872,28 @@ fn shared_ssd_moe_pool(n_ff_exp: usize, n_embd: usize) -> Result<std::sync::Arc<
     Ok(arc)
 }
 
+fn ensure_gpu_iq_tables() -> bool {
+    static INIT: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *INIT.get_or_init(|| {
+        if unsafe { ops_ext::rad_llm_moe_iq_supported() } == 0 {
+            return false;
+        }
+        let rc = unsafe {
+            ops_ext::rad_llm_moe_iq_init_tables(
+                crate::weights::iq_grids::IQ2XXS_GRID.as_ptr(),
+                crate::weights::iq_grids::IQ2XS_GRID.as_ptr(),
+                crate::weights::iq_grids::IQ2S_GRID.as_ptr(),
+                crate::weights::iq_grids::IQ3XXS_GRID.as_ptr(),
+                crate::weights::iq_grids::IQ3S_GRID.as_ptr(),
+                crate::weights::iq1_grid::IQ1S_GRID_U16.as_ptr(),
+                crate::weights::iq_grids::KSIGNS_IQ2XS.as_ptr(),
+                crate::weights::dequant::KVALUES_IQ4NL.as_ptr(),
+            )
+        };
+        rc == 0
+    })
+}
+
 pub fn load_stacked_moe_gguf(
     src: &WeightSource,
     li: usize,
@@ -885,7 +908,10 @@ pub fn load_stacked_moe_gguf(
     };
     let use_ssd = crate::weights::ssd_stream::ssd_stream_enabled()
         || crate::weights::ssd_stream::ssd_cache_mb_env().is_some();
-    let (w_gate_exps, w_up_exps, w_down_exps, ssd_stream, n_expert, n_ff_exp) = if use_ssd {
+    let allow_iq = !use_ssd
+        && std::env::var("RAD_NO_IQ_MOE").map(|v| v != "1").unwrap_or(true)
+        && ensure_gpu_iq_tables();
+    let (w_gate_exps, w_up_exps, w_down_exps, gguf_iq_types, ssd_stream, n_expert, n_ff_exp) = if use_ssd {
         if let WeightSource::Gguf(g, _, _) = src {
             let (gd, n_exp, n_ff, n_embd) = crate::weights::ssd_stream::build_ssd_gguf_desc(g, &format!("{p}.ffn_gate_exps.weight"))?;
             let (ud, _, _, _) = crate::weights::ssd_stream::build_ssd_gguf_desc(g, &format!("{p}.ffn_up_exps.weight"))?;
@@ -895,6 +921,7 @@ pub fn load_stacked_moe_gguf(
                 dev_alloc(16)?,
                 dev_alloc(16)?,
                 dev_alloc(16)?,
+                None,
                 Some(crate::weights::ssd_stream::SsdMoeLayer { layer_idx: li, pool, gate: gd, up: ud, down: dd }),
                 n_exp,
                 n_ff,
@@ -903,13 +930,28 @@ pub fn load_stacked_moe_gguf(
             let (wg, n_exp, n_ff, _) = src.load_gguf_experts_stacked(&format!("{p}.ffn_gate_exps.weight"))?;
             let (wu, _, _, _) = src.load_gguf_experts_stacked(&format!("{p}.ffn_up_exps.weight"))?;
             let (wd, _, _, _) = src.load_gguf_experts_stacked(&format!("{p}.ffn_down_exps.weight"))?;
-            (wg, wu, wd, None, n_exp, n_ff)
+            (wg, wu, wd, None, None, n_exp, n_ff)
+        }
+    } else if allow_iq {
+        let g_raw = src.try_load_gguf_experts_raw(&format!("{p}.ffn_gate_exps.weight"))?;
+        let u_raw = if g_raw.is_some() { src.try_load_gguf_experts_raw(&format!("{p}.ffn_up_exps.weight"))? } else { None };
+        let d_raw = if u_raw.is_some() { src.try_load_gguf_experts_raw(&format!("{p}.ffn_down_exps.weight"))? } else { None };
+        if let (Some((wg, n_exp, n_ff, _, gt)), Some((wu, _, _, _, ut)), Some((wd, _, _, _, dt))) = (g_raw, u_raw, d_raw) {
+            if li == 0 {
+                eprintln!("rad: native GPU GGUF IQ/K MoE enabled (zero requantization, types={gt}/{ut}/{dt})");
+            }
+            (wg, wu, wd, Some((gt, ut, dt)), None, n_exp, n_ff)
+        } else {
+            let (wg, n_exp, n_ff, _) = src.load_gguf_experts_stacked(&format!("{p}.ffn_gate_exps.weight"))?;
+            let (wu, _, _, _) = src.load_gguf_experts_stacked(&format!("{p}.ffn_up_exps.weight"))?;
+            let (wd, _, _, _) = src.load_gguf_experts_stacked(&format!("{p}.ffn_down_exps.weight"))?;
+            (wg, wu, wd, None, None, n_exp, n_ff)
         }
     } else {
         let (wg, n_exp, n_ff, _) = src.load_gguf_experts_stacked(&format!("{p}.ffn_gate_exps.weight"))?;
         let (wu, _, _, _) = src.load_gguf_experts_stacked(&format!("{p}.ffn_up_exps.weight"))?;
         let (wd, _, _, _) = src.load_gguf_experts_stacked(&format!("{p}.ffn_down_exps.weight"))?;
-        (wg, wu, wd, None, n_exp, n_ff)
+        (wg, wu, wd, None, None, n_exp, n_ff)
     };
     let shared = if src.has_tensor(&format!("{p}.ffn_gate_shexp.weight")) {
         Some(DenseMlp {
@@ -936,6 +978,7 @@ pub fn load_stacked_moe_gguf(
         w_gate_s2: None,
         w_up_s2: None,
         w_down_s2: None,
+        gguf_iq_types,
         ssd_stream,
         n_expert,
         n_ff_exp,
@@ -1069,6 +1112,7 @@ pub fn load_stacked_moe_hf(
         w_gate_s2,
         w_up_s2,
         w_down_s2,
+        gguf_iq_types: None,
         ssd_stream: None,
         n_expert,
         n_ff_exp,
@@ -1199,6 +1243,87 @@ pub fn run_stacked_moe_routed(
                     moe.n_ff_exp as i32,
                     topk,
                     b as i32,
+                );
+            }
+            return Ok(());
+        }
+        if let Some((gt, ut, dt)) = moe.gguf_iq_types {
+            if b >= group_min_b && moe.n_expert <= 1024 && n_embd <= 3072 {
+                let total_pairs = (b as i32) * topk;
+                ops_ext::rad_llm_moe_group_experts(
+                    s,
+                    sc.d_itop.ptr as *const i32,
+                    sc.d_act_exps.ptr as *mut i32,
+                    sc.d_exp_offsets.ptr as *mut i32,
+                    sc.d_exp_pairs.ptr as *mut i32,
+                    sc.d_n_act.ptr as *mut i32,
+                    moe.n_expert as i32,
+                    total_pairs,
+                );
+                ops_ext::rad_llm_moe_gu_act_grouped_iq(
+                    s,
+                    moe.w_gate_exps.ptr as *const u8,
+                    moe.w_up_exps.ptr as *const u8,
+                    norm_buf.ptr as *const f32,
+                    sc.d_act_exps.ptr as *const i32,
+                    sc.d_exp_offsets.ptr as *const i32,
+                    sc.d_exp_pairs.ptr as *const i32,
+                    sc.d_n_act.ptr as *const i32,
+                    sc.d_act_q8.ptr,
+                    moe.n_ff_exp as i32,
+                    n_embd,
+                    topk,
+                    moe.n_expert as i32,
+                    total_pairs,
+                    gt as i32,
+                    ut as i32,
+                    act_i,
+                );
+                ops_ext::rad_llm_moe_dn_grouped_iq(
+                    s,
+                    moe.w_down_exps.ptr as *const u8,
+                    sc.d_act_q8.ptr,
+                    sc.d_wtop.ptr as *const f32,
+                    sc.d_act_exps.ptr as *const i32,
+                    sc.d_exp_offsets.ptr as *const i32,
+                    sc.d_exp_pairs.ptr as *const i32,
+                    sc.d_n_act.ptr as *const i32,
+                    out_buf.ptr as *mut f32,
+                    n_embd,
+                    moe.n_ff_exp as i32,
+                    topk,
+                    moe.n_expert as i32,
+                    total_pairs,
+                    dt as i32,
+                );
+            } else {
+                ops_ext::rad_llm_moe_gu_act_iq(
+                    s,
+                    moe.w_gate_exps.ptr as *const u8,
+                    moe.w_up_exps.ptr as *const u8,
+                    norm_buf.ptr as *const f32,
+                    sc.d_itop.ptr as *const i32,
+                    sc.d_act_q8.ptr,
+                    moe.n_ff_exp as i32,
+                    n_embd,
+                    topk,
+                    b as i32,
+                    gt as i32,
+                    ut as i32,
+                    act_i,
+                );
+                ops_ext::rad_llm_moe_dn_iq(
+                    s,
+                    moe.w_down_exps.ptr as *const u8,
+                    sc.d_act_q8.ptr,
+                    sc.d_itop.ptr as *const i32,
+                    sc.d_wtop.ptr as *const f32,
+                    out_buf.ptr as *mut f32,
+                    n_embd,
+                    moe.n_ff_exp as i32,
+                    topk,
+                    b as i32,
+                    dt as i32,
                 );
             }
             return Ok(());

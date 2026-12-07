@@ -611,6 +611,12 @@ RAD_API int rad_llm_moe_route_topk(void*, const float* logits, const float* bias
 }
 
 RAD_API int rad_llm_moe_nvfp4_supported() { return 0; }
+RAD_API int rad_llm_moe_iq_supported() { return 0; }
+RAD_API int rad_llm_moe_iq_init_tables(const uint64_t*, const uint64_t*, const uint64_t*, const uint32_t*, const uint32_t*, const uint16_t*, const uint8_t*, const int8_t*) { return 1; }
+RAD_API int rad_llm_moe_gu_act_iq(void*, const uint8_t*, const uint8_t*, const float*, const int*, void*, int, int, int, int, int, int, int) { return 1; }
+RAD_API int rad_llm_moe_dn_iq(void*, const uint8_t*, const void*, const int*, const float*, float*, int, int, int, int, int) { return 1; }
+RAD_API int rad_llm_moe_gu_act_grouped_iq(void*, const uint8_t*, const uint8_t*, const float*, const int*, const int*, const int*, const int*, void*, int, int, int, int, int, int, int, int) { return 1; }
+RAD_API int rad_llm_moe_dn_grouped_iq(void*, const uint8_t*, const void*, const float*, const int*, const int*, const int*, const int*, float*, int, int, int, int, int, int) { return 1; }
 
 RAD_API int rad_llm_moe_gu_act_q4_0(void*, const uint8_t* w_gate_exps, const uint8_t* w_up_exps, const void* xq, const int* d_itop, void* act_q8, int n_ff, int k_dim, int topk, int b, int act_kind) {
     int nblk_in = k_dim >> 5;
@@ -998,6 +1004,10 @@ RAD_API int rad_llm_lfm_shortconv(void* s, const float* bcx, const float* conv_w
     return 0;
 }
 
+RAD_API int rad_llm_cap_pack_f32(void*, const float*, float*, int, int, int, int, int) { return -1; }
+RAD_API int rad_llm_cap_gather_f32(void*, const float*, float*, const int*, int, int, int, int) { return -1; }
+RAD_API int rad_llm_qk_norm_rope_kv_multi(void*, float*, float*, const float*, const float*, const float*, uint16_t* const*, uint16_t* const*, const int*, const int*, const int*, const int*, const int*, int, int, int, int, int, int, float, float, int, float, int) { return 1; }
+RAD_API int rad_llm_gdn_recur_chain_multi_roll(void*, const float*, const float*, const float*, const float*, const int*, const int*, const float*, const float*, float*, const float*, const float*, const float*, const float*, const float*, const float*, float* const*, float* const*, const int*, const int*, float*, int, int, int, int, int, int, float) { return 1; }
 RAD_API int rad_llm_q2u_subset_pack(void*, const uint8_t*, int, int, const int*, int, int) { return -1; }
 RAD_API int rad_llm_lm_head_screen_sample(void*, const uint8_t*, int, const void*, const float*, int, int, int, int, int, float, float, int, float, float, uint64_t, int*, float*) { return -1; }
 
@@ -1241,5 +1251,7 @@ RAD_API int rad_logits_topk64_batch(void*, const float* logits, int vocab_padded
     }
     return 0;
 }
+
+RAD_API int rad_llm_bf16_suppress(int) { return 0; }
 
 }

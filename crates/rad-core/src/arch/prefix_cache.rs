@@ -1,9 +1,19 @@
 use anyhow::Result;
 use rad_hip::DevBuf;
+use crate::arch::ops_ext;
 use crate::arch::standard::{StandardLlm, StdAttn};
 use crate::qwen_mtp::{MtpPrefixSnap, QwenMtpDrafter};
 use crate::ubtree::{UBTreeDrafter, UbtPrefixSnap};
 use crate::weights::{dev_alloc, dev_copy_to_host};
+
+pub(super) struct PrefillDevCap {
+    pub layer_ids: Vec<usize>,
+    pub buf: DevBuf,
+    pub cap_elems: usize,
+    pub skip: usize,
+    pub keep: usize,
+    pub active: bool,
+}
 
 pub struct StdPrefixSnap {
     pub tokens: Vec<i32>,
@@ -197,6 +207,7 @@ impl StandardLlm {
     }
 
     pub fn restore_prefix_snapshot(&mut self, snap: &StdPrefixSnap) -> Result<()> {
+        self.flush_pending_multi_gdn_commit();
         let s = self.stream;
         for (layer_kv, (k_src, v_src)) in self.kv.iter().zip(snap.kv_k.iter().zip(snap.kv_v.iter())) {
             if !k_src.is_empty() {
@@ -375,6 +386,122 @@ impl StandardLlm {
         Ok((first_tok, d_prev_hid, saved_cp, saved_turn))
     }
 
+    pub(super) fn supports_dev_cap_pack(&self) -> bool {
+        (self.cfg.n_embd & 3) == 0
+            && unsafe {
+                ops_ext::rad_llm_cap_pack_f32(
+                    std::ptr::null_mut(),
+                    std::ptr::null(),
+                    std::ptr::null_mut(),
+                    0,
+                    0,
+                    0,
+                    0,
+                    0,
+                ) != -1
+            }
+    }
+
+    pub(super) fn begin_prefill_dev_cap(&mut self, layer_ids: &[usize], skip: usize, keep: usize) -> Result<bool> {
+        if keep == 0 || !self.supports_dev_cap_pack() {
+            return Ok(false);
+        }
+        let need_elems = keep * layer_ids.len() * self.cfg.n_embd;
+        let need_alloc = match self.prefill_cap.as_ref() {
+            Some(c) if c.cap_elems >= need_elems => false,
+            _ => true,
+        };
+        if need_alloc {
+            let alloc_elems = need_elems.max(1024 * layer_ids.len().max(1) * self.cfg.n_embd);
+            let buf = dev_alloc(alloc_elems * 4)?;
+            self.prefill_cap = Some(PrefillDevCap {
+                layer_ids: layer_ids.to_vec(),
+                buf,
+                cap_elems: alloc_elems,
+                skip,
+                keep,
+                active: true,
+            });
+        } else if let Some(ref mut c) = self.prefill_cap {
+            c.layer_ids.clear();
+            c.layer_ids.extend_from_slice(layer_ids);
+            c.skip = skip;
+            c.keep = keep;
+            c.active = true;
+        }
+        Ok(true)
+    }
+
+    pub(super) fn end_prefill_dev_cap(&mut self) -> *const f32 {
+        if let Some(ref mut c) = self.prefill_cap {
+            c.active = false;
+            c.buf.ptr as *const f32
+        } else {
+            std::ptr::null()
+        }
+    }
+
+    pub(super) fn maybe_capture_layer(
+        &self,
+        tap_idx: usize,
+        b: usize,
+        is_block_input: bool,
+        capture_layers: &mut Option<&mut Vec<(usize, Vec<f32>)>>,
+    ) -> Result<()> {
+        let s = self.stream;
+        if let Some(ref dc) = self.prefill_cap {
+            if dc.active {
+                if let Some(ci) = dc.layer_ids.iter().position(|&idx| idx == tap_idx) {
+                    let src_ptr = if is_block_input {
+                        if tap_idx == 0 {
+                            self.cur.ptr as *const f32
+                        } else {
+                            self.norm_buf.ptr as *const f32
+                        }
+                    } else if let Some(ref hc) = self.hc {
+                        hc.mean_collapse_to(s, self.norm_buf.ptr as *mut f32, b);
+                        self.norm_buf.ptr as *const f32
+                    } else {
+                        self.cur.ptr as *const f32
+                    };
+                    let rc = unsafe {
+                        ops_ext::rad_llm_cap_pack_f32(
+                            s,
+                            src_ptr,
+                            dc.buf.ptr as *mut f32,
+                            self.cfg.n_embd as i32,
+                            dc.layer_ids.len() as i32,
+                            ci as i32,
+                            dc.skip as i32,
+                            dc.keep as i32,
+                        )
+                    };
+                    if rc != 0 {
+                        anyhow::bail!("rad_llm_cap_pack_f32 failed rc={rc}");
+                    }
+                }
+                return Ok(());
+            }
+        }
+        if let Some(ref mut cap) = capture_layers {
+            if let Some((_, dst)) = cap.iter_mut().find(|(idx, _)| *idx == tap_idx) {
+                let src_buf = if is_block_input {
+                    if tap_idx == 0 { &self.cur } else { &self.norm_buf }
+                } else if let Some(ref hc) = self.hc {
+                    hc.mean_collapse_to(s, self.norm_buf.ptr as *mut f32, b);
+                    &self.norm_buf
+                } else {
+                    &self.cur
+                };
+                unsafe { rad_hip::hipStreamSynchronize(s) };
+                dst.resize(b * self.cfg.n_embd, 0.0);
+                let raw = unsafe { std::slice::from_raw_parts_mut(dst.as_mut_ptr() as *mut u8, dst.len() * 4) };
+                dev_copy_to_host(src_buf, raw)?;
+            }
+        }
+        Ok(())
+    }
+
     pub fn prefill_from_pos_with_ubtree(
         &mut self,
         dr: &mut UBTreeDrafter,
@@ -393,6 +520,7 @@ impl StandardLlm {
         }
         let n_embd = self.cfg.n_embd;
         let target_layer_ids = dr.target_layer_ids.clone();
+        let cap_layer_ids: Vec<usize> = target_layer_ids.iter().map(|&lid| lid + 1).collect();
         let n_cap = target_layer_ids.len();
         let mut saved_cp: Option<(StdPrefixSnap, UbtPrefixSnap)> = None;
         let mut saved_turn: Option<(StdPrefixSnap, UbtPrefixSnap)> = None;
@@ -409,36 +537,55 @@ impl StandardLlm {
                 }
             }
             let pos_ids: Vec<i32> = (off..off + chunk).map(|i| i as i32).collect();
-            let need_ubt = match swa_tail {
+            let (skip, keep) = match swa_tail {
                 Some(w) => {
-                    let mut needed = off + chunk + w > total;
+                    let mut earliest = total.saturating_sub(w);
                     for cp_opt in [checkpoint_pos, turn_checkpoint_pos] {
                         if let Some(cp) = cp_opt {
-                            if off < cp && off + chunk + w > cp {
-                                needed = true;
+                            if cp > off {
+                                earliest = earliest.min(cp.saturating_sub(w));
                             }
                         }
                     }
-                    needed
-                }
-                None => true,
-            };
-            if need_ubt {
-                let mut cap: Vec<(usize, Vec<f32>)> = target_layer_ids
-                    .iter()
-                    .map(|&lid| (lid + 1, Vec::new()))
-                    .collect();
-                self.forward_chunk_ext(Some(&tokens[off..off + chunk]), None, &pos_ids, off, None, Some(&mut cap), None)?;
-                let mut concat_feats = vec![0.0f32; chunk * n_cap * n_embd];
-                for t in 0..chunk {
-                    let dst_tok = t * n_cap * n_embd;
-                    for (ci, (_, buf)) in cap.iter().enumerate() {
-                        let src_off = t * n_embd;
-                        let dst_off = dst_tok + ci * n_embd;
-                        concat_feats[dst_off..dst_off + n_embd].copy_from_slice(&buf[src_off..src_off + n_embd]);
+                    if earliest >= off + chunk {
+                        (chunk, 0)
+                    } else {
+                        let sk = earliest.saturating_sub(off).min(chunk);
+                        (sk, chunk - sk)
                     }
                 }
-                dr.inject_context(&concat_feats, off, chunk)?;
+                None => (0, chunk),
+            };
+            if keep > 0 {
+                if self.begin_prefill_dev_cap(&cap_layer_ids, skip, keep)? {
+                    let run_res = self.forward_chunk_ext(Some(&tokens[off..off + chunk]), None, &pos_ids, off, None, None, None);
+                    let cap_ptr = self.end_prefill_dev_cap();
+                    run_res?;
+                    if skip > 0 {
+                        dr.ctx_len = off + skip;
+                    }
+                    dr.inject_context_dev_seq(0, self.stream, cap_ptr, off + skip, keep)?;
+                } else {
+                    let mut cap: Vec<(usize, Vec<f32>)> = cap_layer_ids
+                        .iter()
+                        .map(|&lid| (lid, Vec::new()))
+                        .collect();
+                    self.forward_chunk_ext(Some(&tokens[off..off + chunk]), None, &pos_ids, off, None, Some(&mut cap), None)?;
+                    if skip > 0 {
+                        dr.ctx_len = off + skip;
+                    }
+                    let mut concat_feats = vec![0.0f32; keep * n_cap * n_embd];
+                    for t in 0..keep {
+                        let src_t = skip + t;
+                        let dst_tok = t * n_cap * n_embd;
+                        for (ci, (_, buf)) in cap.iter().enumerate() {
+                            let src_off = src_t * n_embd;
+                            let dst_off = dst_tok + ci * n_embd;
+                            concat_feats[dst_off..dst_off + n_embd].copy_from_slice(&buf[src_off..src_off + n_embd]);
+                        }
+                    }
+                    dr.inject_context(&concat_feats, off + skip, keep)?;
+                }
             } else {
                 self.forward_chunk_ext(Some(&tokens[off..off + chunk]), None, &pos_ids, off, None, None, None)?;
                 dr.ctx_len = off + chunk;

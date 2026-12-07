@@ -56,33 +56,61 @@ impl UBTreeDrafter {
             let qn_ptr = l.q_norm.as_ref().map(|d| d.ptr as *const f32).unwrap_or(std::ptr::null());
             let kn_ptr = l.k_norm.as_ref().map(|d| d.ptr as *const f32).unwrap_or(std::ptr::null());
             let swa_w = self.swa_windows.get(li).copied().unwrap_or(0);
+            let mut qk_batched = false;
+            if n_users >= 2 && n_users <= 16 && self.dh <= 256 {
+                let mut kc_ptrs = [std::ptr::null_mut::<u16>(); 16];
+                let mut vc_ptrs = [std::ptr::null_mut::<u16>(); 16];
+                let mut offs_i = [0i32; 16];
+                let mut lens_i = [0i32; 16];
+                let mut caps_i = [0i32; 16];
+                for u in 0..n_users {
+                    let (kc, vc, cap_ctx) = self.slot_kv_ptrs(seqs[u], li);
+                    kc_ptrs[u] = kc;
+                    vc_ptrs[u] = vc;
+                    offs_i[u] = (u * bs) as i32;
+                    lens_i[u] = bs as i32;
+                    caps_i[u] = cap_ctx as i32;
+                }
+                qk_batched = unsafe {
+                    ops_ext::rad_llm_qk_norm_rope_kv_multi(
+                        s, self.q_buf.ptr as *mut f32, self.k_buf.ptr as *mut f32, self.v_buf.ptr as *const f32,
+                        qn_ptr, kn_ptr, kc_ptrs.as_ptr(), vc_ptrs.as_ptr(),
+                        offs_i.as_ptr(), lens_i.as_ptr(), caps_i.as_ptr(),
+                        self.d_pos.ptr as *const i32, self.d_kv_pos.ptr as *const i32,
+                        n_users as i32, bs as i32, self.n_head as i32, self.n_head_kv as i32,
+                        self.dh as i32, self.dh as i32, self.rope_theta, self.eps, 1, 0.0, 1,
+                    ) == 0
+                };
+            }
             for u in 0..n_users {
                 let (kc, vc, cap_ctx) = self.slot_kv_ptrs(seqs[u], li);
                 let u_off = u * bs;
                 unsafe {
-                    ops_ext::rad_llm_qk_norm_rope_kv(
-                        s,
-                        (self.q_buf.ptr as *mut f32).add(u_off * q_dim),
-                        (self.k_buf.ptr as *mut f32).add(u_off * kv_dim),
-                        (self.v_buf.ptr as *const f32).add(u_off * kv_dim),
-                        qn_ptr,
-                        kn_ptr,
-                        kc,
-                        vc,
-                        (self.d_pos.ptr as *const i32).add(u_off),
-                        (self.d_kv_pos.ptr as *const i32).add(u_off),
-                        bs as i32,
-                        self.n_head as i32,
-                        self.n_head_kv as i32,
-                        self.dh as i32,
-                        self.dh as i32,
-                        cap_ctx as i32,
-                        self.rope_theta,
-                        self.eps,
-                        1,
-                        0.0,
-                        1,
-                    );
+                    if !qk_batched {
+                        ops_ext::rad_llm_qk_norm_rope_kv(
+                            s,
+                            (self.q_buf.ptr as *mut f32).add(u_off * q_dim),
+                            (self.k_buf.ptr as *mut f32).add(u_off * kv_dim),
+                            (self.v_buf.ptr as *const f32).add(u_off * kv_dim),
+                            qn_ptr,
+                            kn_ptr,
+                            kc,
+                            vc,
+                            (self.d_pos.ptr as *const i32).add(u_off),
+                            (self.d_kv_pos.ptr as *const i32).add(u_off),
+                            bs as i32,
+                            self.n_head as i32,
+                            self.n_head_kv as i32,
+                            self.dh as i32,
+                            self.dh as i32,
+                            cap_ctx as i32,
+                            self.rope_theta,
+                            self.eps,
+                            1,
+                            0.0,
+                            1,
+                        );
+                    }
                     if use_dpos {
                         ops_ext::rad_llm_gqa_tree_dpos(
                             s,
@@ -190,17 +218,23 @@ impl UBTreeDrafter {
         if !run_screen_select {
             return Ok(false);
         }
+        let (df2_sub_mode, df2_sub_n) = match self.draft_vocab.as_ref() {
+            Some(dv) => (2i32, dv.packed_len()),
+            None => (0i32, 0usize),
+        };
         let max_ch = if unsafe { ops_ext::rad_llm_moe_nvfp4_supported() != 0 } { 32usize } else { 16usize };
         let chunk_rows = (max_ch / depth_count.max(1)).max(1) * depth_count;
         let mut r_off = 0usize;
         while r_off < n_pred {
             let take = (n_pred - r_off).min(chunk_rows).min(max_ch);
             let ok = unsafe {
-                target.try_lm_head_screen_topk16_on(
+                target.try_lm_head_screen_topk16_sub_on(
                     s,
                     (h_pred_buf as *const f32).add(r_off * n_embd),
                     self.xq_buf.ptr,
                     take,
+                    df2_sub_mode,
+                    df2_sub_n,
                     (df2.d_cand_ids.ptr as *mut i32).add(r_off * 16),
                     (df2.d_cand_vals.ptr as *mut f32).add(r_off * 16),
                 )
@@ -275,10 +309,9 @@ impl UBTreeDrafter {
             dev_copy_from(&mut df2.d_draft_toks, tb, Some(s))?;
         }
 
-        let canon_shape = seqs.iter().enumerate().all(|(i, &sq)| sq == i);
+        let _ = self.ensure_draft_vocab(target);
         let can_screen = target.can_screen_lm_head(1);
         let can_graph = !cfg!(target_os = "macos")
-            && canon_shape
             && can_screen
             && std::env::var("RAD_MULTI_GRAPH").map(|v| v != "0").unwrap_or(true)
             && std::env::var("RAD_NO_GRAPH").map(|v| v != "1").unwrap_or(true);
@@ -434,39 +467,73 @@ impl UBTreeDrafter {
             l.wv.matmul_prequant(s, self.xq_buf.ptr, self.inj_norm.ptr as *const f32, self.inj_v.ptr as *mut f32, tot_acc)?;
             let qn_ptr = l.q_norm.as_ref().map(|d| d.ptr as *const f32).unwrap_or(std::ptr::null());
             let kn_ptr = l.k_norm.as_ref().map(|d| d.ptr as *const f32).unwrap_or(std::ptr::null());
-            let mut cur_off = 0usize;
-            for u in 0..n_users {
-                let len = acc_lens[u];
-                if len == 0 {
-                    continue;
+            let mut inj_batched = false;
+            if n_users >= 2 && n_users <= 16 && self.dh <= 256 {
+                let mut kc_ptrs = [std::ptr::null_mut::<u16>(); 16];
+                let mut vc_ptrs = [std::ptr::null_mut::<u16>(); 16];
+                let mut offs_i = [0i32; 16];
+                let mut lens_i = [0i32; 16];
+                let mut caps_i = [0i32; 16];
+                let mut cur_off = 0usize;
+                let mut max_len = 0usize;
+                for u in 0..n_users {
+                    let (kc, vc, cap_ctx) = self.slot_kv_ptrs(seqs[u], li);
+                    kc_ptrs[u] = kc;
+                    vc_ptrs[u] = vc;
+                    offs_i[u] = cur_off as i32;
+                    lens_i[u] = acc_lens[u] as i32;
+                    caps_i[u] = cap_ctx as i32;
+                    cur_off += acc_lens[u];
+                    max_len = max_len.max(acc_lens[u]);
                 }
-                let (kc, vc, cap_ctx) = self.slot_kv_ptrs(seqs[u], li);
-                unsafe {
-                    ops_ext::rad_llm_qk_norm_rope_kv(
-                        s,
-                        self.inj_q_dummy.ptr as *mut f32,
-                        (self.inj_k.ptr as *mut f32).add(cur_off * kv_dim),
-                        (self.inj_v.ptr as *const f32).add(cur_off * kv_dim),
-                        qn_ptr,
-                        kn_ptr,
-                        kc,
-                        vc,
-                        (self.d_inj_pos.ptr as *const i32).add(cur_off),
-                        (self.d_inj_kv_pos.ptr as *const i32).add(cur_off),
-                        len as i32,
-                        self.n_head as i32,
-                        self.n_head_kv as i32,
-                        self.dh as i32,
-                        self.dh as i32,
-                        cap_ctx as i32,
-                        self.rope_theta,
-                        self.eps,
-                        1,
-                        0.0,
-                        1,
-                    );
+                if max_len > 0 {
+                    inj_batched = unsafe {
+                        ops_ext::rad_llm_qk_norm_rope_kv_multi(
+                            s, self.inj_q_dummy.ptr as *mut f32, self.inj_k.ptr as *mut f32, self.inj_v.ptr as *const f32,
+                            qn_ptr, kn_ptr, kc_ptrs.as_ptr(), vc_ptrs.as_ptr(),
+                            offs_i.as_ptr(), lens_i.as_ptr(), caps_i.as_ptr(),
+                            self.d_inj_pos.ptr as *const i32, self.d_inj_kv_pos.ptr as *const i32,
+                            n_users as i32, max_len as i32, 0, self.n_head_kv as i32,
+                            self.dh as i32, self.dh as i32, self.rope_theta, self.eps, 1, 0.0, 1,
+                        ) == 0
+                    };
                 }
-                cur_off += len;
+            }
+            if !inj_batched {
+                let mut cur_off = 0usize;
+                for u in 0..n_users {
+                    let len = acc_lens[u];
+                    if len == 0 {
+                        continue;
+                    }
+                    let (kc, vc, cap_ctx) = self.slot_kv_ptrs(seqs[u], li);
+                    unsafe {
+                        ops_ext::rad_llm_qk_norm_rope_kv(
+                            s,
+                            self.inj_q_dummy.ptr as *mut f32,
+                            (self.inj_k.ptr as *mut f32).add(cur_off * kv_dim),
+                            (self.inj_v.ptr as *const f32).add(cur_off * kv_dim),
+                            qn_ptr,
+                            kn_ptr,
+                            kc,
+                            vc,
+                            (self.d_inj_pos.ptr as *const i32).add(cur_off),
+                            (self.d_inj_kv_pos.ptr as *const i32).add(cur_off),
+                            len as i32,
+                            self.n_head as i32,
+                            self.n_head_kv as i32,
+                            self.dh as i32,
+                            self.dh as i32,
+                            cap_ctx as i32,
+                            self.rope_theta,
+                            self.eps,
+                            1,
+                            0.0,
+                            1,
+                        );
+                    }
+                    cur_off += len;
+                }
             }
         }
         for u in 0..n_users {

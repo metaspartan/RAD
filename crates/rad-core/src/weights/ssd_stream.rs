@@ -238,6 +238,12 @@ struct MoeCacheState {
     free: Vec<usize>,
 }
 
+struct MoeRamCache {
+    max_entries: usize,
+    tick: u64,
+    map: HashMap<(usize, usize), (u64, Arc<Vec<u8>>)>,
+}
+
 pub struct SsdMoePool {
     pub pool_gate: DevBuf,
     pub pool_up: DevBuf,
@@ -248,6 +254,7 @@ pub struct SsdMoePool {
     pub n_ff_exp: usize,
     pub n_embd: usize,
     state: Mutex<MoeCacheState>,
+    ram: Mutex<MoeRamCache>,
     hits: AtomicU64,
     misses: AtomicU64,
 }
@@ -260,13 +267,21 @@ impl SsdMoePool {
         let exp_q4_dn_bytes = n_embd * q4_soa_row_bytes(nblk_ff);
         let slot_bytes = exp_q4_gu_bytes * 2 + exp_q4_dn_bytes;
         let max_slots = (budget_bytes / slot_bytes.max(1)).clamp(32, 16384);
+        let ram_budget = std::env::var("RAD_SSD_RAM_CACHE_MB")
+            .ok()
+            .and_then(|v| v.parse::<usize>().ok())
+            .map(|mb| mb << 20)
+            .unwrap_or_else(|| ((detect_system_ram_bytes() as usize * 38) / 100).min(14usize << 30));
+        let ram_max = ram_budget / slot_bytes.max(1);
         let pool_gate = dev_alloc(max_slots * exp_q4_gu_bytes)?;
         let pool_up = dev_alloc(max_slots * exp_q4_gu_bytes)?;
         let pool_down = dev_alloc(max_slots * exp_q4_dn_bytes)?;
         eprintln!(
-            "rad: SSD MoE expert LRU cache initialized ({} slots, {:.1} MB VRAM, {:.2} MB/expert)",
+            "rad: SSD MoE expert LRU cache initialized ({} VRAM slots [{:.1} MB] + {} RAM slots [{:.1} MB], {:.2} MB/expert)",
             max_slots,
             (max_slots * slot_bytes) as f64 / (1024.0 * 1024.0),
+            ram_max,
+            (ram_max * slot_bytes) as f64 / (1024.0 * 1024.0),
             slot_bytes as f64 / (1024.0 * 1024.0),
         );
         let free: Vec<usize> = (0..max_slots).rev().collect();
@@ -286,6 +301,11 @@ impl SsdMoePool {
                 slot_owner: vec![None; max_slots],
                 slot_tick: vec![0u64; max_slots],
                 free,
+            }),
+            ram: Mutex::new(MoeRamCache {
+                max_entries: ram_max,
+                tick: 0,
+                map: HashMap::with_capacity(ram_max.min(8192)),
             }),
             hits: AtomicU64::new(0),
             misses: AtomicU64::new(0),
@@ -371,94 +391,96 @@ impl SsdMoePool {
         }
         if !misses.is_empty() {
             let n_miss = misses.len();
-            let mut host_g = vec![0u8; n_miss * self.exp_q4_gu_bytes];
-            let mut host_u = vec![0u8; n_miss * self.exp_q4_gu_bytes];
-            let mut host_d = vec![0u8; n_miss * self.exp_q4_dn_bytes];
             let gu_b = self.exp_q4_gu_bytes;
             let dn_b = self.exp_q4_dn_bytes;
+            let slot_b = gu_b * 2 + dn_b;
             let n_ff = self.n_ff_exp;
             let n_embd = self.n_embd;
-            let err_slot: Mutex<Option<anyhow::Error>> = Mutex::new(None);
-            std::thread::scope(|sc| {
-                let mut rem_g = host_g.as_mut_slice();
-                let mut rem_u = host_u.as_mut_slice();
-                let mut rem_d = host_d.as_mut_slice();
-                for &(e, _) in &misses {
-                    let (dg, rg) = rem_g.split_at_mut(gu_b);
-                    let (du, ru) = rem_u.split_at_mut(gu_b);
-                    let (dd, rd) = rem_d.split_at_mut(dn_b);
-                    rem_g = rg;
-                    rem_u = ru;
-                    rem_d = rd;
-                    let err_ref = &err_slot;
-                    sc.spawn(move || {
-                        let res = (|| -> Result<()> {
-                            let mut raw_g = vec![0u8; gate_desc.exp_src_bytes];
-                            read_exact_at(
-                                &gate_desc.file,
-                                gate_desc.offset + (e as u64) * (gate_desc.exp_src_bytes as u64),
-                                &mut raw_g,
-                            )?;
-                            let qg = dequant::convert_gguf_to_q4_soa(gate_desc.ggml_type, &raw_g, n_ff, n_embd);
-                            dg.copy_from_slice(&qg);
+            let mut packed: Vec<Option<Arc<Vec<u8>>>> = vec![None; n_miss];
+            let mut disk_misses: Vec<(usize, usize)> = Vec::new();
+            {
+                let mut rc = self.ram.lock().unwrap();
+                if rc.max_entries > 0 {
+                    rc.tick += 1;
+                    let t = rc.tick;
+                    for (mi, &(e, _)) in misses.iter().enumerate() {
+                        if let Some(ent) = rc.map.get_mut(&(layer_idx, e)) {
+                            ent.0 = t;
+                            packed[mi] = Some(Arc::clone(&ent.1));
+                        } else {
+                            disk_misses.push((mi, e));
+                        }
+                    }
+                } else {
+                    for (mi, &(e, _)) in misses.iter().enumerate() {
+                        disk_misses.push((mi, e));
+                    }
+                }
+            }
+            if !disk_misses.is_empty() {
+                let mut loaded: Vec<(usize, usize, Vec<u8>)> = disk_misses
+                    .iter()
+                    .map(|&(mi, e)| (mi, e, vec![0u8; slot_b]))
+                    .collect();
+                let err_slot: Mutex<Option<anyhow::Error>> = Mutex::new(None);
+                std::thread::scope(|sc| {
+                    for &mut (_, e, ref mut dst) in &mut loaded {
+                        let err_ref = &err_slot;
+                        sc.spawn(move || {
+                            let res = (|| -> Result<()> {
+                                let mut raw_g = vec![0u8; gate_desc.exp_src_bytes];
+                                read_exact_at(&gate_desc.file, gate_desc.offset + (e as u64) * (gate_desc.exp_src_bytes as u64), &mut raw_g)?;
+                                let qg = dequant::convert_gguf_to_q4_soa(gate_desc.ggml_type, &raw_g, n_ff, n_embd);
+                                dst[..gu_b].copy_from_slice(&qg);
 
-                            let mut raw_u = vec![0u8; up_desc.exp_src_bytes];
-                            read_exact_at(
-                                &up_desc.file,
-                                up_desc.offset + (e as u64) * (up_desc.exp_src_bytes as u64),
-                                &mut raw_u,
-                            )?;
-                            let qu = dequant::convert_gguf_to_q4_soa(up_desc.ggml_type, &raw_u, n_ff, n_embd);
-                            du.copy_from_slice(&qu);
+                                let mut raw_u = vec![0u8; up_desc.exp_src_bytes];
+                                read_exact_at(&up_desc.file, up_desc.offset + (e as u64) * (up_desc.exp_src_bytes as u64), &mut raw_u)?;
+                                let qu = dequant::convert_gguf_to_q4_soa(up_desc.ggml_type, &raw_u, n_ff, n_embd);
+                                dst[gu_b..gu_b * 2].copy_from_slice(&qu);
 
-                            let mut raw_d = vec![0u8; down_desc.exp_src_bytes];
-                            read_exact_at(
-                                &down_desc.file,
-                                down_desc.offset + (e as u64) * (down_desc.exp_src_bytes as u64),
-                                &mut raw_d,
-                            )?;
-                            let qd = dequant::convert_gguf_to_q4_soa(down_desc.ggml_type, &raw_d, n_embd, n_ff);
-                            dd.copy_from_slice(&qd);
-                            Ok(())
-                        })();
-                        if let Err(err) = res {
-                            let mut g = err_ref.lock().unwrap();
-                            if g.is_none() {
-                                *g = Some(err);
+                                let mut raw_d = vec![0u8; down_desc.exp_src_bytes];
+                                read_exact_at(&down_desc.file, down_desc.offset + (e as u64) * (down_desc.exp_src_bytes as u64), &mut raw_d)?;
+                                let qd = dequant::convert_gguf_to_q4_soa(down_desc.ggml_type, &raw_d, n_embd, n_ff);
+                                dst[gu_b * 2..].copy_from_slice(&qd);
+                                Ok(())
+                            })();
+                            if let Err(err) = res {
+                                let mut g = err_ref.lock().unwrap();
+                                if g.is_none() {
+                                    *g = Some(err);
+                                }
+                            }
+                        });
+                    }
+                });
+                if let Some(err) = err_slot.into_inner().unwrap() {
+                    return Err(err);
+                }
+                let mut rc = self.ram.lock().unwrap();
+                for (mi, e, buf) in loaded {
+                    let arc = Arc::new(buf);
+                    if rc.max_entries > 0 {
+                        rc.tick += 1;
+                        let t = rc.tick;
+                        if rc.map.len() >= rc.max_entries && !rc.map.contains_key(&(layer_idx, e)) {
+                            if let Some((&ev_k, _)) = rc.map.iter().min_by_key(|(_, (tk, _))| *tk) {
+                                rc.map.remove(&ev_k);
                             }
                         }
-                    });
+                        rc.map.insert((layer_idx, e), (t, Arc::clone(&arc)));
+                    }
+                    packed[mi] = Some(arc);
                 }
-            });
-            if let Some(err) = err_slot.into_inner().unwrap() {
-                return Err(err);
             }
             for (mi, &(_, slot)) in misses.iter().enumerate() {
+                let buf = packed[mi].as_ref().unwrap();
                 unsafe {
                     let dst_g = (self.pool_gate.ptr as *mut u8).add(slot * gu_b);
                     let dst_u = (self.pool_up.ptr as *mut u8).add(slot * gu_b);
                     let dst_d = (self.pool_down.ptr as *mut u8).add(slot * dn_b);
-                    let rc1 = rad_hip::hipMemcpyAsync(
-                        dst_g as *mut core::ffi::c_void,
-                        host_g[mi * gu_b..].as_ptr() as *const core::ffi::c_void,
-                        gu_b,
-                        rad_hip::HIP_MEMCPY_HOST_TO_DEVICE,
-                        stream,
-                    );
-                    let rc2 = rad_hip::hipMemcpyAsync(
-                        dst_u as *mut core::ffi::c_void,
-                        host_u[mi * gu_b..].as_ptr() as *const core::ffi::c_void,
-                        gu_b,
-                        rad_hip::HIP_MEMCPY_HOST_TO_DEVICE,
-                        stream,
-                    );
-                    let rc3 = rad_hip::hipMemcpyAsync(
-                        dst_d as *mut core::ffi::c_void,
-                        host_d[mi * dn_b..].as_ptr() as *const core::ffi::c_void,
-                        dn_b,
-                        rad_hip::HIP_MEMCPY_HOST_TO_DEVICE,
-                        stream,
-                    );
+                    let rc1 = rad_hip::hipMemcpyAsync(dst_g as *mut core::ffi::c_void, buf.as_ptr() as *const core::ffi::c_void, gu_b, rad_hip::HIP_MEMCPY_HOST_TO_DEVICE, stream);
+                    let rc2 = rad_hip::hipMemcpyAsync(dst_u as *mut core::ffi::c_void, buf[gu_b..].as_ptr() as *const core::ffi::c_void, gu_b, rad_hip::HIP_MEMCPY_HOST_TO_DEVICE, stream);
+                    let rc3 = rad_hip::hipMemcpyAsync(dst_d as *mut core::ffi::c_void, buf[gu_b * 2..].as_ptr() as *const core::ffi::c_void, dn_b, rad_hip::HIP_MEMCPY_HOST_TO_DEVICE, stream);
                     if rc1 != rad_hip::HIP_SUCCESS || rc2 != rad_hip::HIP_SUCCESS || rc3 != rad_hip::HIP_SUCCESS {
                         anyhow::bail!("SSD MoE H2D upload failed rc={rc1}/{rc2}/{rc3}");
                     }

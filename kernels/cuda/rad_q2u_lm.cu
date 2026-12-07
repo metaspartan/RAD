@@ -870,10 +870,69 @@ extern "C" int rad_llm_lm_head_screen_sample(
         case 16: cu_q2u_screen_topk_k<16><<<g, th, 0, s>>>(w_use, xqb, sc->cand_scores, sc->cand_ids, sc->tile_max, sc->tile_sum, n_eff, nblk, n_tiles); break;
         default: return 1;
     }
-    int target_m = (top_k == -16) ? 256 : ((temp > 1e-5f) ? ((top_k > 0 && top_k * 8 > 256) ? (top_k * 8 > 512 ? 512 : top_k * 8) : 256) : 192);
+    int target_m = (top_k == -16) ? (sub_ids ? 128 : 256) : ((temp > 1e-5f) ? ((top_k > 0 && top_k * 8 > 256) ? (top_k * 8 > 512 ? 512 : top_k * 8) : 256) : 192);
     cu_q2u_rescore_exact_k<<<dim3(b), dim3(256), 0, s>>>(
         w_exact, xqb, sc->cand_scores, sc->cand_ids, sc->tile_max, sc->tile_sum,
         sub_ids, d_tok_out, d_conf_out, n_tiles, n_vocab, nblk, target_m,
         softcap, temp, top_k, top_p, min_p, seed);
+    return 0;
+}
+
+__global__ void cu_cap_pack_f32_k(
+    const float* __restrict__ src, float* __restrict__ dst,
+    int n_embd, int n_cap, int ci, int skip, int keep)
+{
+    int t = blockIdx.y;
+    if (t >= keep) return;
+    int idx4 = blockIdx.x * blockDim.x + threadIdx.x;
+    int n4 = n_embd >> 2;
+    if (idx4 < n4) {
+        const float4* sp = reinterpret_cast<const float4*>(src + (size_t)(skip + t) * (size_t)n_embd);
+        float4* dp = reinterpret_cast<float4*>(dst + ((size_t)t * (size_t)n_cap + (size_t)ci) * (size_t)n_embd);
+        dp[idx4] = sp[idx4];
+    }
+}
+
+extern "C" int rad_llm_cap_pack_f32(
+    void* s_v, const float* src, float* dst,
+    int n_embd, int n_cap, int ci, int skip, int keep)
+{
+    if (!src || !dst || n_embd <= 0 || (n_embd & 3) != 0 || n_cap <= 0 || ci < 0 || ci >= n_cap || keep <= 0) return 1;
+    int n4 = n_embd >> 2;
+    cu_cap_pack_f32_k<<<dim3((n4 + 255) / 256, keep), dim3(256), 0, (cudaStream_t)s_v>>>(
+        src, dst, n_embd, n_cap, ci, skip, keep);
+    return 0;
+}
+
+struct CuCapPath64 { int idx[64]; };
+
+__global__ void cu_cap_gather_f32_k(
+    const float* __restrict__ src, float* __restrict__ dst,
+    CuCapPath64 path, int cap_b, int n_embd, int n_cap, int n_tok)
+{
+    int ci = blockIdx.y;
+    int i = blockIdx.z;
+    if (ci >= n_cap || i >= n_tok) return;
+    int t = path.idx[i];
+    if (t < 0 || t >= cap_b) return;
+    int idx4 = blockIdx.x * blockDim.x + threadIdx.x;
+    int n4 = n_embd >> 2;
+    if (idx4 < n4) {
+        const float4* sp = reinterpret_cast<const float4*>(src + ((size_t)ci * (size_t)cap_b + (size_t)t) * (size_t)n_embd);
+        float4* dp = reinterpret_cast<float4*>(dst + ((size_t)i * (size_t)n_cap + (size_t)ci) * (size_t)n_embd);
+        dp[idx4] = sp[idx4];
+    }
+}
+
+extern "C" int rad_llm_cap_gather_f32(
+    void* s_v, const float* src, float* dst,
+    const int* path_host, int cap_b, int n_embd, int n_cap, int n_tok)
+{
+    if (!src || !dst || !path_host || n_embd <= 0 || (n_embd & 3) != 0 || n_cap <= 0 || n_tok <= 0 || n_tok > 64) return 1;
+    CuCapPath64 p{};
+    for (int i = 0; i < n_tok; ++i) p.idx[i] = path_host[i];
+    int n4 = n_embd >> 2;
+    cu_cap_gather_f32_k<<<dim3((n4 + 255) / 256, n_cap, n_tok), dim3(256), 0, (cudaStream_t)s_v>>>(
+        src, dst, p, cap_b, n_embd, n_cap, n_tok);
     return 0;
 }

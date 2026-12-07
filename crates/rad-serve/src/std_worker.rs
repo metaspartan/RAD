@@ -446,8 +446,9 @@ fn load_std_engine_bundle(spec: &StdReloadSpec, want_seqs: usize) -> anyhow::Res
             engine.warm_multi_verify_graphs(dr, &[(2, 6), (4, 5), (4, 4), (8, 4)]);
         }
     }
-    if engine.max_batch >= 128 && engine.max_ctx > 130 && !cfg!(target_os = "macos") {
-        let warm_toks = vec![1i32; 128];
+    let warm_n = if engine.max_batch >= 4096 && engine.max_ctx > 4100 { 4096usize } else { 128usize };
+    if engine.max_batch >= 128 && engine.max_ctx > warm_n + 2 && !cfg!(target_os = "macos") {
+        let warm_toks = vec![1i32; warm_n];
         if let Ok(t0) = engine.prefill_seq(0, &warm_toks) {
             let _ = engine.step_seq(0, t0);
             engine.reset_seq(0);
@@ -1048,7 +1049,7 @@ pub(crate) fn run_standard_worker(
                     last_snap = None;
                 }
                 let rem = prompt_n.saturating_sub(start_pos);
-                let chunk_lim = if engine.max_batch >= 4096 { 3072usize } else { 2048usize.min(engine.max_batch) };
+                let chunk_lim = if engine.max_batch >= 4096 { 4096usize } else { 2048usize.min(engine.max_batch) };
                 let can_ubt_seq = want_ubt_seq
                     && (start_pos == 0
                         || ubt_restored
@@ -1210,7 +1211,7 @@ pub(crate) fn run_standard_worker(
         if !prefilling.is_empty() {
             let mut pf = prefilling.remove(0);
             let prompt_n = pf.job.prompt_ids.len();
-            let chunk_lim = if active.is_empty() { engine.max_batch } else if engine.max_batch >= 4096 { 3072usize } else { 2048usize.min(engine.max_batch) };
+            let chunk_lim = if active.is_empty() { engine.max_batch } else if engine.max_batch >= 4096 { 4096usize } else { 2048usize.min(engine.max_batch) };
             let end = (pf.next_pos + chunk_lim).min(prompt_n);
             let is_last = end == prompt_n;
             metrics.requests_prefilling.store(1, Ordering::Relaxed);
@@ -1446,7 +1447,6 @@ pub(crate) fn run_standard_worker(
                     dr.inject_accepted_path_dev(&engine, &path, pos0)?;
                     dr.observe_tokens(&extra);
                     dr.observe_tokens(&[last_pred]);
-                    engine.sync_stream();
                     Ok((path, extra, last_pred))
                 })();
                 match step_res {
@@ -1751,7 +1751,7 @@ pub(crate) fn run_standard_worker(
             } else {
                 env_k.unwrap_or(match n_u {
                     1..=2 => 6,
-                    3..=4 => env_k_c4.unwrap_or(5),
+                    3..=4 => env_k_c4.unwrap_or(4),
                     5..=8 => env_k_c8.unwrap_or(4),
                     _ => 3,
                 })
@@ -1820,7 +1820,6 @@ pub(crate) fn run_standard_worker(
                 }
                 engine.commit_multi_chains_async(&seqs, &offsets, &acc_lens, &acc_tokens)?;
                 dr.inject_accepted_multi_dev(&engine, &seqs, &offsets, &acc_lens, &pos0s)?;
-                engine.sync_stream();
                 Ok((extras, last_preds))
             })();
             match mres {

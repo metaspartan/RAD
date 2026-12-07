@@ -151,6 +151,8 @@ pub struct UBTreeDrafter {
     multi_draft_graphs: Vec<(Vec<usize>, usize, usize, rad_hip::CapturedGraph)>,
     multi_draft_warmed: Vec<(Vec<usize>, usize, usize)>,
     multi_draft_failed: Vec<(Vec<usize>, usize, usize)>,
+    draft_vocab: Option<crate::mtp_policy::MtpDraftVocab>,
+    draft_vocab_init: bool,
 }
 
 unsafe impl Send for UBTreeDrafter {}
@@ -456,6 +458,8 @@ impl UBTreeDrafter {
             multi_draft_graphs: Vec::new(),
             multi_draft_warmed: Vec::new(),
             multi_draft_failed: Vec::new(),
+            draft_vocab: None,
+            draft_vocab_init: false,
         })
     }
 
@@ -583,6 +587,78 @@ impl UBTreeDrafter {
             let kv = &self.extra_slots[seq - 1].kv[li];
             (kv.0.ptr as *mut u16, kv.1.ptr as *mut u16, self.extra_max_ctx)
         }
+    }
+
+    pub fn inject_context_dev_seq(
+        &mut self,
+        seq: usize,
+        s: HipStream,
+        cap_dev: *const f32,
+        pos0: usize,
+        n_tok: usize,
+    ) -> Result<()> {
+        if n_tok == 0 {
+            return Ok(());
+        }
+        let max_c = self.slot_max_ctx(seq);
+        if (seq > 0 && seq - 1 >= self.extra_slots.len()) || pos0 + n_tok > max_c {
+            anyhow::bail!("ubtree seq {seq} overflow");
+        }
+        let feat_dim = self.target_layer_ids.len() * self.n_embd;
+        let n_embd_i = self.n_embd as i32;
+        let inj_q8 = matches!(self.layers[0].wk.fmt, LinearFormat::Q4_0 | LinearFormat::Q8_0);
+        let mut off = 0usize;
+        while off < n_tok {
+            let chunk = (n_tok - off).min(256);
+            let src_ptr = unsafe { cap_dev.add(off * feat_dim) };
+            let pos_ids: Vec<i32> = (0..chunk).map(|i| (pos0 + off + i) as i32).collect();
+            let pb = unsafe { std::slice::from_raw_parts(pos_ids.as_ptr() as *const u8, chunk * 4) };
+            dev_copy_from(&mut self.d_pos, pb, Some(s))?;
+            dev_copy_from(&mut self.d_kv_pos, pb, Some(s))?;
+            self.fc.matmul(s, src_ptr, self.xq_buf.ptr, self.inj_proj.ptr as *mut f32, chunk)?;
+            let inj_fuse_q8 = if inj_q8 && (!cfg!(target_os = "macos") || chunk == 1) && self.n_embd <= 8192 && (self.n_embd & 31) == 0 { 1 } else { 0 };
+            unsafe {
+                ops_ext::rad_llm_post_res_rmsnorm_q8(s, self.inj_proj.ptr as *mut f32, std::ptr::null(), std::ptr::null(), self.hidden_norm.ptr as *const f32, self.inj_norm.ptr as *mut f32, self.xq_buf.ptr, n_embd_i, chunk as i32, self.eps, 0.0, inj_fuse_q8);
+                if inj_q8 && inj_fuse_q8 == 0 {
+                    ops::rad_quantize_q8_1(s, self.inj_norm.ptr as *const f32, self.xq_buf.ptr, n_embd_i, chunk as i32);
+                }
+            }
+            for (li, l) in self.layers.iter().enumerate() {
+                l.wk.matmul_prequant(s, self.xq_buf.ptr, self.inj_norm.ptr as *const f32, self.inj_k.ptr as *mut f32, chunk)?;
+                l.wv.matmul_prequant(s, self.xq_buf.ptr, self.inj_norm.ptr as *const f32, self.inj_v.ptr as *mut f32, chunk)?;
+                let qn_ptr = l.q_norm.as_ref().map(|d| d.ptr as *const f32).unwrap_or(std::ptr::null());
+                let kn_ptr = l.k_norm.as_ref().map(|d| d.ptr as *const f32).unwrap_or(std::ptr::null());
+                let (kc, vc, cap_ctx) = self.slot_kv_ptrs(seq, li);
+                unsafe {
+                    ops_ext::rad_llm_qk_norm_rope_kv(
+                        s,
+                        self.inj_q_dummy.ptr as *mut f32,
+                        self.inj_k.ptr as *mut f32,
+                        self.inj_v.ptr as *mut f32,
+                        qn_ptr,
+                        kn_ptr,
+                        kc,
+                        vc,
+                        self.d_pos.ptr as *const i32,
+                        self.d_kv_pos.ptr as *const i32,
+                        chunk as i32,
+                        self.n_head as i32,
+                        self.n_head_kv as i32,
+                        self.dh as i32,
+                        self.dh as i32,
+                        cap_ctx as i32,
+                        self.rope_theta,
+                        self.eps,
+                        1,
+                        0.0,
+                        1,
+                    );
+                }
+            }
+            off += chunk;
+        }
+        self.set_ctx_len_seq(seq, pos0 + n_tok);
+        Ok(())
     }
 
     pub fn inject_context_seq(&mut self, seq: usize, concat_feats: &[f32], pos0: usize, n_tok: usize) -> Result<()> {
@@ -1154,6 +1230,26 @@ impl UBTreeDrafter {
         Ok(())
     }
 
+    pub(crate) fn ensure_draft_vocab(&mut self, target: &StandardLlm) -> (i32, usize) {
+        if !self.draft_vocab_init {
+            self.draft_vocab_init = true;
+            let pref = std::env::var("RAD_DFLASH_HOT_VOCAB")
+                .ok()
+                .and_then(|s| s.parse::<usize>().ok())
+                .unwrap_or(0);
+            if pref > 0 {
+                self.draft_vocab = crate::mtp_policy::MtpDraftVocab::try_new_with_prefix(target, pref).ok().flatten();
+                if self.draft_vocab.is_some() {
+                    unsafe { rad_hip::hipStreamSynchronize(target.stream_handle()); }
+                }
+            }
+        }
+        match self.draft_vocab.as_ref() {
+            Some(dv) => (2, dv.packed_len()),
+            None => (0, 0),
+        }
+    }
+
     pub fn draft_tree(
         &mut self,
         anchor_tok: i32,
@@ -1178,6 +1274,7 @@ impl UBTreeDrafter {
         dev_copy_from(&mut self.d_pos, pb, Some(s))?;
         dev_copy_from(&mut self.d_kv_pos, pb, Some(s))?;
 
+        let (df2_sub_mode, df2_sub_n) = self.ensure_draft_vocab(target);
         let ab = unsafe { std::slice::from_raw_parts(&anchor_tok as *const i32 as *const u8, 4) };
         let df2_graph_mode: usize = if let Some(ref mut df2) = self.df2_selector {
             dev_copy_from(&mut df2.d_draft_toks, ab, Some(s))?;
@@ -1205,7 +1302,7 @@ impl UBTreeDrafter {
                     let df2 = this.df2_selector.as_ref().unwrap();
                     let hp = unsafe { (this.h_out.ptr as *const f32).add(n_embd) };
                     df2.hidden_proj.matmul(gs, hp, this.xq_buf.ptr, df2.h_proj.ptr as *mut f32, depth_count)?;
-                    if !target.try_lm_head_screen_topk16_on(gs, hp, this.xq_buf.ptr, depth_count, df2.d_cand_ids.ptr as *mut i32, df2.d_cand_vals.ptr as *mut f32) {
+                    if !target.try_lm_head_screen_topk16_sub_on(gs, hp, this.xq_buf.ptr, depth_count, df2_sub_mode, df2_sub_n, df2.d_cand_ids.ptr as *mut i32, df2.d_cand_vals.ptr as *mut f32) {
                         anyhow::bail!("screen failed");
                     }
                     if df2_graph_mode > 1 {

@@ -485,7 +485,7 @@ __global__ void cu_gdn_chunk32_prep_wmma_k(
     __half* __restrict__ K_buf,
     __half* __restrict__ M_buf,
     float* __restrict__ decay_buf,
-    int n_k_heads, int n_v_heads, int b_cnt, int n_chunks, float eps)
+    int n_k_heads, int n_v_heads, int b_cnt, int n_chunks, float eps, int qkv_bf16)
 {
     int c = blockIdx.x;
     int hv = blockIdx.y;
@@ -522,9 +522,13 @@ __global__ void cu_gdn_chunk32_prep_wmma_k(
 
     for (int i = wid; i < 32; i += 4) {
         if (i < ct) {
-            const float* qt = qkv_conv + (size_t)(t0 + i) * conv_dim;
-            float4 qv = reinterpret_cast<const float4*>(qt + (size_t)hk * 128u)[lane];
-            float4 kv = reinterpret_cast<const float4*>(qt + (size_t)q_dim + (size_t)hk * 128u)[lane];
+            float4 qv, kv;
+            if (qkv_bf16) {
+                const uint16_t* qb = reinterpret_cast<const uint16_t*>(qkv_conv) + (size_t)(t0 + i) * conv_dim;
+                uint2 q2 = reinterpret_cast<const uint2*>(qb + (size_t)hk * 128u)[lane], k2 = reinterpret_cast<const uint2*>(qb + (size_t)q_dim + (size_t)hk * 128u)[lane];
+                qv = make_float4(opt_bf16_f32((uint16_t)(q2.x & 0xffffu)), opt_bf16_f32((uint16_t)(q2.x >> 16)), opt_bf16_f32((uint16_t)(q2.y & 0xffffu)), opt_bf16_f32((uint16_t)(q2.y >> 16)));
+                kv = make_float4(opt_bf16_f32((uint16_t)(k2.x & 0xffffu)), opt_bf16_f32((uint16_t)(k2.x >> 16)), opt_bf16_f32((uint16_t)(k2.y & 0xffffu)), opt_bf16_f32((uint16_t)(k2.y >> 16)));
+            } else { const float* qt = qkv_conv + (size_t)(t0 + i) * conv_dim; qv = reinterpret_cast<const float4*>(qt + (size_t)hk * 128u)[lane]; kv = reinterpret_cast<const float4*>(qt + (size_t)q_dim + (size_t)hk * 128u)[lane]; }
             float qq = opt_warp_sum(qv.x * qv.x + qv.y * qv.y + qv.z * qv.z + qv.w * qv.w);
             float kk = opt_warp_sum(kv.x * kv.x + kv.y * kv.y + kv.z * kv.z + kv.w * kv.w);
             float inv_q = rsqrtf(qq + eps) * q_scale;
@@ -667,16 +671,20 @@ __global__ void cu_gdn_chunk32_prep_wmma_k(
             wmma::mma_sync(wa, a, b, wa);
         }
         wmma::store_matrix_sync(sm_tile[wid], wa, 16, wmma::mem_row_major);
-        for (int idx = lane; idx < 256; idx += 32) {
-            W_out[(m0 + (idx >> 4)) * 128 + d0 + (idx & 15)] = __float2half(sm_tile[wid][idx]);
+        {
+            int rr = lane >> 1, cc = (lane & 1) << 3; __half h8[8];
+#pragma unroll
+            for (int j = 0; j < 8; ++j) h8[j] = __float2half(sm_tile[wid][rr * 16 + cc + j]);
+            *reinterpret_cast<uint4*>(W_out + (m0 + rr) * 128 + d0 + cc) = *reinterpret_cast<const uint4*>(h8);
         }
     }
     __syncthreads();
 
     for (int i = wid; i < 32; i += 4) {
         if (i < ct) {
-            const float* vh = qkv_conv + (size_t)(t0 + i) * conv_dim + (size_t)(q_dim * 2) + (size_t)hv * 128u;
-            float4 vv = reinterpret_cast<const float4*>(vh)[lane];
+            float4 vv;
+            if (qkv_bf16) { uint2 v2 = reinterpret_cast<const uint2*>(reinterpret_cast<const uint16_t*>(qkv_conv) + (size_t)(t0 + i) * conv_dim + (size_t)(q_dim * 2) + (size_t)hv * 128u)[lane]; vv = make_float4(opt_bf16_f32((uint16_t)(v2.x & 0xffffu)), opt_bf16_f32((uint16_t)(v2.x >> 16)), opt_bf16_f32((uint16_t)(v2.y & 0xffffu)), opt_bf16_f32((uint16_t)(v2.y >> 16))); }
+            else { vv = reinterpret_cast<const float4*>(qkv_conv + (size_t)(t0 + i) * conv_dim + (size_t)(q_dim * 2) + (size_t)hv * 128u)[lane]; }
             float bi = sm_beta[i];
             __half* vp = sm_q[i] + lane * 4;
             vp[0] = __float2half(vv.x * bi); vp[1] = __float2half(vv.y * bi);
@@ -700,8 +708,11 @@ __global__ void cu_gdn_chunk32_prep_wmma_k(
             wmma::mma_sync(ua, a, b, ua);
         }
         wmma::store_matrix_sync(sm_tile[wid], ua, 16, wmma::mem_row_major);
-        for (int idx = lane; idx < 256; idx += 32) {
-            U_out[(m0 + (idx >> 4)) * 128 + d0 + (idx & 15)] = __float2half(sm_tile[wid][idx]);
+        {
+            int rr = lane >> 1, cc = (lane & 1) << 3; __half h8[8];
+#pragma unroll
+            for (int j = 0; j < 8; ++j) h8[j] = __float2half(sm_tile[wid][rr * 16 + cc + j]);
+            *reinterpret_cast<uint4*>(U_out + (m0 + rr) * 128 + d0 + cc) = *reinterpret_cast<const uint4*>(h8);
         }
     }
 }
@@ -923,15 +934,10 @@ static size_t g_cu_gdn_cap = 0;
 
 static bool cu_ensure_gdn_scratch(size_t n_hv_chunks) {
     if (n_hv_chunks <= g_cu_gdn_cap) return true;
-    if (g_cu_gdn_w) cudaFree(g_cu_gdn_w);
-    if (g_cu_gdn_u) cudaFree(g_cu_gdn_u);
-    if (g_cu_gdn_q) cudaFree(g_cu_gdn_q);
-    if (g_cu_gdn_k) cudaFree(g_cu_gdn_k);
-    if (g_cu_gdn_m) cudaFree(g_cu_gdn_m);
-    if (g_cu_gdn_dec) cudaFree(g_cu_gdn_dec);
-    g_cu_gdn_w = g_cu_gdn_u = g_cu_gdn_q = g_cu_gdn_k = g_cu_gdn_m = nullptr;
-    g_cu_gdn_dec = nullptr;
-    g_cu_gdn_cap = 0;
+    if (g_cu_gdn_w) cudaFree(g_cu_gdn_w); if (g_cu_gdn_u) cudaFree(g_cu_gdn_u);
+    if (g_cu_gdn_q) cudaFree(g_cu_gdn_q); if (g_cu_gdn_k) cudaFree(g_cu_gdn_k);
+    if (g_cu_gdn_m) cudaFree(g_cu_gdn_m); if (g_cu_gdn_dec) cudaFree(g_cu_gdn_dec);
+    g_cu_gdn_w = g_cu_gdn_u = g_cu_gdn_q = g_cu_gdn_k = g_cu_gdn_m = nullptr; g_cu_gdn_dec = nullptr; g_cu_gdn_cap = 0;
     if (cudaMalloc(&g_cu_gdn_w, n_hv_chunks * 4096u * sizeof(__half)) != cudaSuccess) return false;
     if (cudaMalloc(&g_cu_gdn_u, n_hv_chunks * 4096u * sizeof(__half)) != cudaSuccess) return false;
     if (cudaMalloc(&g_cu_gdn_q, n_hv_chunks * 4096u * sizeof(__half)) != cudaSuccess) return false;
@@ -945,31 +951,37 @@ static bool cu_ensure_gdn_scratch(size_t n_hv_chunks) {
 }
 
 extern "C" int rad_cuda_try_gemm_f32_w16(void* s_v, const float* w, const float* x, float* y, int n, int k, int b) {
-    if (b < 1 || b > 16 || (k & 7) != 0 || (size_t)n * (size_t)k < 32768u) return 1;
+    if (b < 1 || b > 64 || (k & 7) != 0 || (size_t)n * (size_t)k < 32768u) return 1;
     cudaStream_t s = (cudaStream_t)s_v;
     __half* wh = cu_f16w_get(s, w, n, k);
     if (!wh) return 1;
     dim3 g((n + 7) / 8);
     dim3 th(256);
-    switch (b) {
-        case 1: cu_opt_gemm_f16w_f32x_nt_k<1><<<g, th, 0, s>>>(wh, x, y, n, k); return 0;
-        case 2: cu_opt_gemm_f16w_f32x_nt_k<2><<<g, th, 0, s>>>(wh, x, y, n, k); return 0;
-        case 3: cu_opt_gemm_f16w_f32x_nt_k<3><<<g, th, 0, s>>>(wh, x, y, n, k); return 0;
-        case 4: cu_opt_gemm_f16w_f32x_nt_k<4><<<g, th, 0, s>>>(wh, x, y, n, k); return 0;
-        case 5: cu_opt_gemm_f16w_f32x_nt_k<5><<<g, th, 0, s>>>(wh, x, y, n, k); return 0;
-        case 6: cu_opt_gemm_f16w_f32x_nt_k<6><<<g, th, 0, s>>>(wh, x, y, n, k); return 0;
-        case 7: cu_opt_gemm_f16w_f32x_nt_k<7><<<g, th, 0, s>>>(wh, x, y, n, k); return 0;
-        case 8: cu_opt_gemm_f16w_f32x_nt_k<8><<<g, th, 0, s>>>(wh, x, y, n, k); return 0;
-        case 9: cu_opt_gemm_f16w_f32x_nt_k<9><<<g, th, 0, s>>>(wh, x, y, n, k); return 0;
-        case 10: cu_opt_gemm_f16w_f32x_nt_k<10><<<g, th, 0, s>>>(wh, x, y, n, k); return 0;
-        case 11: cu_opt_gemm_f16w_f32x_nt_k<11><<<g, th, 0, s>>>(wh, x, y, n, k); return 0;
-        case 12: cu_opt_gemm_f16w_f32x_nt_k<12><<<g, th, 0, s>>>(wh, x, y, n, k); return 0;
-        case 13: cu_opt_gemm_f16w_f32x_nt_k<13><<<g, th, 0, s>>>(wh, x, y, n, k); return 0;
-        case 14: cu_opt_gemm_f16w_f32x_nt_k<14><<<g, th, 0, s>>>(wh, x, y, n, k); return 0;
-        case 15: cu_opt_gemm_f16w_f32x_nt_k<15><<<g, th, 0, s>>>(wh, x, y, n, k); return 0;
-        case 16: cu_opt_gemm_f16w_f32x_nt_k<16><<<g, th, 0, s>>>(wh, x, y, n, k); return 0;
-        default: return 1;
+    for (int off = 0; off < b; off += 16) {
+        int cur = b - off;
+        if (cur > 16) cur = 16;
+        const float* xp = x + (size_t)off * (size_t)k;
+        float* yp = y + (size_t)off * (size_t)n;
+        switch (cur) {
+            case 1: cu_opt_gemm_f16w_f32x_nt_k<1><<<g, th, 0, s>>>(wh, xp, yp, n, k); break;
+            case 2: cu_opt_gemm_f16w_f32x_nt_k<2><<<g, th, 0, s>>>(wh, xp, yp, n, k); break;
+            case 3: cu_opt_gemm_f16w_f32x_nt_k<3><<<g, th, 0, s>>>(wh, xp, yp, n, k); break;
+            case 4: cu_opt_gemm_f16w_f32x_nt_k<4><<<g, th, 0, s>>>(wh, xp, yp, n, k); break;
+            case 5: cu_opt_gemm_f16w_f32x_nt_k<5><<<g, th, 0, s>>>(wh, xp, yp, n, k); break;
+            case 6: cu_opt_gemm_f16w_f32x_nt_k<6><<<g, th, 0, s>>>(wh, xp, yp, n, k); break;
+            case 7: cu_opt_gemm_f16w_f32x_nt_k<7><<<g, th, 0, s>>>(wh, xp, yp, n, k); break;
+            case 8: cu_opt_gemm_f16w_f32x_nt_k<8><<<g, th, 0, s>>>(wh, xp, yp, n, k); break;
+            case 9: cu_opt_gemm_f16w_f32x_nt_k<9><<<g, th, 0, s>>>(wh, xp, yp, n, k); break;
+            case 10: cu_opt_gemm_f16w_f32x_nt_k<10><<<g, th, 0, s>>>(wh, xp, yp, n, k); break;
+            case 11: cu_opt_gemm_f16w_f32x_nt_k<11><<<g, th, 0, s>>>(wh, xp, yp, n, k); break;
+            case 12: cu_opt_gemm_f16w_f32x_nt_k<12><<<g, th, 0, s>>>(wh, xp, yp, n, k); break;
+            case 13: cu_opt_gemm_f16w_f32x_nt_k<13><<<g, th, 0, s>>>(wh, xp, yp, n, k); break;
+            case 14: cu_opt_gemm_f16w_f32x_nt_k<14><<<g, th, 0, s>>>(wh, xp, yp, n, k); break;
+            case 15: cu_opt_gemm_f16w_f32x_nt_k<15><<<g, th, 0, s>>>(wh, xp, yp, n, k); break;
+            default: cu_opt_gemm_f16w_f32x_nt_k<16><<<g, th, 0, s>>>(wh, xp, yp, n, k); break;
+        }
     }
+    return 0;
 }
 
 extern "C" int rad_cuda_gdn_recur_norm_gate_b1_128(
@@ -1021,25 +1033,23 @@ extern "C" int rad_cuda_gdn_recur_norm_gate_multi_128(
     return 0;
 }
 
-extern "C" int rad_cuda_gdn_recur_chunk32(
-    void* s_v, const float* qkv_conv, const float* alpha, const float* beta,
-    const float* ssm_a, const float* ssm_dt, float* ssm_state, float* out,
-    int n_k_heads, int n_v_heads, int head_dim, int b, float eps)
-{
+extern "C" void rad_cu_bf16_allow(const void* p); extern "C" int rad_cu_bf16_consume(const void* p);
+extern "C" int rad_cuda_gdn_recur_chunk32(void* s_v, const float* qkv_conv, const float* alpha, const float* beta, const float* ssm_a, const float* ssm_dt, float* ssm_state, float* out, int n_k_heads, int n_v_heads, int head_dim, int b, float eps) {
     if (head_dim != 128 || b < 32) return 1;
-    cudaStream_t s = (cudaStream_t)s_v;
-    cudaStreamCaptureStatus cstat = cudaStreamCaptureStatusNone;
+    cudaStream_t s = (cudaStream_t)s_v; cudaStreamCaptureStatus cstat = cudaStreamCaptureStatusNone;
     if (cudaStreamIsCapturing(s, &cstat) == cudaSuccess && cstat != cudaStreamCaptureStatusNone) return 1;
-    int n_chunks = (b + 31) / 32;
-    if (!cu_ensure_gdn_scratch((size_t)n_v_heads * (size_t)n_chunks)) return 1;
-    int sf16 = cu_gdn_state_f16_enabled();
-    cu_gdn_chunk32_prep_wmma_k<<<dim3(n_chunks, n_v_heads), dim3(128), 0, s>>>(
-        qkv_conv, alpha, beta, ssm_a, ssm_dt,
-        g_cu_gdn_w, g_cu_gdn_u, g_cu_gdn_q, g_cu_gdn_k, g_cu_gdn_m, g_cu_gdn_dec,
-        n_k_heads, n_v_heads, b, n_chunks, fabsf(eps));
-    cu_gdn_chunk32_state_wmma_k<<<dim3(2, n_v_heads), dim3(256), 38912, s>>>(
-        g_cu_gdn_w, g_cu_gdn_u, g_cu_gdn_q, g_cu_gdn_k, g_cu_gdn_m, g_cu_gdn_dec,
-        ssm_state, out, n_v_heads, b, n_chunks, sf16);
+    if (b >= 128) rad_cu_bf16_allow(qkv_conv); int qkv_bf16 = rad_cu_bf16_consume(qkv_conv);
+    static int l2_tile = -1;
+    if (l2_tile < 0) { const char* e = getenv("RAD_GDN_L2_TILE"); int v = (e && e[0]) ? atoi(e) : 384; l2_tile = (v >= 64) ? (v & ~31) : 4096; }
+    int step_b = (b > l2_tile) ? l2_tile : b;
+    int max_nc = (step_b + 31) / 32; if (!cu_ensure_gdn_scratch((size_t)n_v_heads * (size_t)max_nc)) return 1;
+    int sf16 = cu_gdn_state_f16_enabled(); int nk_abs = (n_k_heads < 0) ? -n_k_heads : n_k_heads; size_t cdim = (size_t)(nk_abs * 2 + n_v_heads) * 128u;
+    for (int off = 0; off < b; off += step_b) {
+        int cur = (b - off < step_b) ? (b - off) : step_b; int nc = (cur + 31) / 32;
+        const float* qp = qkv_bf16 ? reinterpret_cast<const float*>(reinterpret_cast<const uint16_t*>(qkv_conv) + (size_t)off * cdim) : (qkv_conv + (size_t)off * cdim);
+        cu_gdn_chunk32_prep_wmma_k<<<dim3(nc, n_v_heads), dim3(128), 0, s>>>(qp, alpha + (size_t)off * n_v_heads, beta + (size_t)off * n_v_heads, ssm_a, ssm_dt, g_cu_gdn_w, g_cu_gdn_u, g_cu_gdn_q, g_cu_gdn_k, g_cu_gdn_m, g_cu_gdn_dec, n_k_heads, n_v_heads, cur, nc, fabsf(eps), qkv_bf16);
+        cu_gdn_chunk32_state_wmma_k<<<dim3(2, n_v_heads), dim3(256), 38912, s>>>(g_cu_gdn_w, g_cu_gdn_u, g_cu_gdn_q, g_cu_gdn_k, g_cu_gdn_m, g_cu_gdn_dec, ssm_state, out + (size_t)off * (size_t)(n_v_heads * 128), n_v_heads, cur, nc, sf16);
+    }
     return 0;
 }
 

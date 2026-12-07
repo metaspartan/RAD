@@ -17,15 +17,22 @@ pub struct MtpDraftVocab {
 impl MtpDraftVocab {
     pub fn try_new(target: &StandardLlm) -> Result<Option<Self>> {
         let disabled = std::env::var("RAD_MTP_DRAFT_SUBSET").map(|v| v == "0").unwrap_or(false);
-        let vocab_size = target.cfg.vocab_size;
-        if disabled || vocab_size != 248_320 || !target.can_screen_lm_head(1) {
+        if disabled {
             return Ok(None);
         }
         let prefix_len = std::env::var("RAD_MTP_DRAFT_PREFIX")
             .ok()
             .and_then(|s| s.parse::<usize>().ok())
-            .unwrap_or(65_536)
-            .min(vocab_size);
+            .unwrap_or(65_536);
+        Self::try_new_with_prefix(target, prefix_len)
+    }
+
+    pub fn try_new_with_prefix(target: &StandardLlm, prefix_req: usize) -> Result<Option<Self>> {
+        let vocab_size = target.cfg.vocab_size;
+        if vocab_size != 248_320 || !target.can_screen_lm_head(1) {
+            return Ok(None);
+        }
+        let prefix_len = prefix_req.min(vocab_size);
         let mut in_subset = vec![0u8; vocab_size];
         let mut ids = Vec::with_capacity(prefix_len + 4096);
         for tid in 0..prefix_len {
@@ -104,6 +111,10 @@ impl MtpDraftVocab {
                 }
             }
         }
+    }
+
+    pub fn packed_len(&self) -> usize {
+        self.packed_len
     }
 
     pub fn sync_to_gpu(&mut self, target: &StandardLlm, stream: HipStream) -> Result<usize> {

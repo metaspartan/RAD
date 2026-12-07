@@ -105,6 +105,8 @@ SRCS=(
     rad_cuda_opt.cu
     rad_cuda_moe_mma.cu
     rad_cuda_nvfp4_moe.cu
+    rad_cuda_iq_moe.cu
+    rad_cuda_mxfp8.cu
     rad_flux.cu
     rad_qsa.cu
     rad_qsa_tq.cu
@@ -124,7 +126,7 @@ for pid in "${PIDS[@]}"; do
     wait "${pid}"
 done
 
-"${NVCC}" -O3 "${ARCH_FLAGS[@]}" --shared "${OBJS[@]}" -lcublas -lcudart \
+"${NVCC}" -O3 "${ARCH_FLAGS[@]}" --shared "${OBJS[@]}" -lcublas -lcublasLt -lcudart \
     -Xlinker -rpath,"${CUDA_PATH}/lib64" \
     -Xlinker -rpath,"${CUDA_PATH}/targets/x86_64-linux/lib" \
     -Xlinker -rpath,"${CUDA_PATH}/targets/sbsa-linux/lib" \
