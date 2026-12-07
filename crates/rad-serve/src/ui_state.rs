@@ -205,6 +205,33 @@ impl Default for ImageLive {
 }
 
 #[derive(Clone, Debug, Serialize)]
+pub(crate) struct AudioLive {
+    pub(crate) loaded: bool,
+    pub(crate) model_id: String,
+    pub(crate) status: String,
+    pub(crate) sample_rate: u32,
+    pub(crate) clips_generated: u64,
+    pub(crate) last_duration_secs: f64,
+    pub(crate) last_elapsed_ms: f64,
+    pub(crate) last_rtf: f64,
+}
+
+impl Default for AudioLive {
+    fn default() -> Self {
+        Self {
+            loaded: false,
+            model_id: String::new(),
+            status: "idle".to_string(),
+            sample_rate: 48000,
+            clips_generated: 0,
+            last_duration_secs: 0.0,
+            last_elapsed_ms: 0.0,
+            last_rtf: 0.0,
+        }
+    }
+}
+
+#[derive(Clone, Debug, Serialize)]
 pub(crate) struct HistoryPoint {
     pub(crate) ts_ms: u64,
     pub(crate) decode_tps: f64,
@@ -317,6 +344,7 @@ pub(crate) struct UiTelemetry {
     pub(crate) started_unix: u64,
     pub(crate) model_path: String,
     pub(crate) image_model_path: Option<String>,
+    pub(crate) audio_model_path: Option<String>,
     pub(crate) models_dir: Option<PathBuf>,
     pub(crate) kv_cache_mode: String,
     pub(crate) arch_meta: ModelArchMeta,
@@ -327,6 +355,7 @@ pub(crate) struct UiTelemetry {
     pub(crate) settings: RwLock<UiRuntimeSettings>,
     slots: Mutex<Vec<SlotLive>>,
     image: Mutex<ImageLive>,
+    audio: Mutex<AudioLive>,
     inner: Mutex<TelemetryInner>,
     #[allow(dead_code)]
     cpu_prev: Mutex<CpuPrev>,
@@ -337,10 +366,14 @@ pub(crate) struct UiTelemetry {
     llm_loading: AtomicBool,
     image_resident: AtomicBool,
     image_loading: AtomicBool,
+    audio_resident: AtomicBool,
+    audio_loading: AtomicBool,
     llm_unload_flag: AtomicBool,
     llm_load_flag: AtomicBool,
     image_unload_flag: AtomicBool,
     image_load_flag: AtomicBool,
+    audio_unload_flag: AtomicBool,
+    audio_load_flag: AtomicBool,
     vram_swap: AtomicBool,
     vram_owner: AtomicU8,
     notify: Notify,
@@ -352,6 +385,7 @@ impl UiTelemetry {
         model_path: String,
         image_model_path: Option<String>,
         image_model_id: Option<String>,
+        audio_model_path: Option<String>,
         models_dir: Option<PathBuf>,
         kv_cache_mode: String,
         arch_meta: ModelArchMeta,
@@ -378,6 +412,7 @@ impl UiTelemetry {
             started_unix: now_secs(),
             model_path,
             image_model_path,
+            audio_model_path,
             models_dir,
             kv_cache_mode,
             arch_meta,
@@ -387,6 +422,7 @@ impl UiTelemetry {
             settings: RwLock::new(settings),
             slots: Mutex::new(slots),
             image: Mutex::new(img),
+            audio: Mutex::new(AudioLive::default()),
             inner: Mutex::new(TelemetryInner::default()),
             cpu_prev: Mutex::new(CpuPrev::default()),
             log_seq: AtomicU64::new(1),
@@ -396,16 +432,143 @@ impl UiTelemetry {
             llm_loading: AtomicBool::new(false),
             image_resident: AtomicBool::new(has_img),
             image_loading: AtomicBool::new(false),
+            audio_resident: AtomicBool::new(false),
+            audio_loading: AtomicBool::new(false),
             llm_unload_flag: AtomicBool::new(false),
             llm_load_flag: AtomicBool::new(false),
             image_unload_flag: AtomicBool::new(false),
             image_load_flag: AtomicBool::new(false),
+            audio_unload_flag: AtomicBool::new(false),
+            audio_load_flag: AtomicBool::new(false),
             vram_swap: AtomicBool::new(false),
             vram_owner: AtomicU8::new(if has_llm { 1 } else if has_img { 2 } else { 0 }),
             notify: Notify::new(),
         };
         me.push_log("info", "engine", "RAD runtime initialized");
         me
+    }
+
+    pub(crate) fn set_audio_model_id(&self, id: String, sample_rate: u32) {
+        if let Ok(mut g) = self.audio.lock() {
+            g.loaded = true;
+            g.model_id = id;
+            g.sample_rate = sample_rate;
+            g.status = "idle".to_string();
+        }
+        self.audio_resident.store(true, Ordering::Relaxed);
+        self.wake();
+    }
+
+    pub(crate) fn is_audio_resident(&self) -> bool {
+        self.audio_resident.load(Ordering::Relaxed)
+    }
+
+    pub(crate) fn is_audio_loading(&self) -> bool {
+        self.audio_loading.load(Ordering::Relaxed)
+    }
+
+    pub(crate) fn set_audio_resident(&self, v: bool) {
+        self.audio_resident.store(v, Ordering::Relaxed);
+        if v {
+            self.audio_loading.store(false, Ordering::Relaxed);
+        }
+        if let Ok(mut g) = self.audio.lock() {
+            if g.loaded {
+                g.status = if v { "idle".to_string() } else { "standby".to_string() };
+            }
+        }
+        self.wake();
+    }
+
+    pub(crate) fn set_audio_loading(&self, v: bool) {
+        self.audio_loading.store(v, Ordering::Relaxed);
+        if let Ok(mut g) = self.audio.lock() {
+            if g.loaded && v {
+                g.status = "loading".to_string();
+            }
+        }
+        self.wake();
+    }
+
+    pub(crate) fn request_audio_unload(&self) {
+        self.audio_load_flag.store(false, Ordering::Relaxed);
+        self.audio_unload_flag.store(true, Ordering::Relaxed);
+        self.wake();
+    }
+
+    pub(crate) fn take_audio_unload(&self) -> bool {
+        self.audio_unload_flag.swap(false, Ordering::Relaxed)
+    }
+
+    pub(crate) fn has_audio_unload_pending(&self) -> bool {
+        self.audio_unload_flag.load(Ordering::Relaxed)
+    }
+
+    pub(crate) fn request_audio_load(&self) {
+        self.audio_unload_flag.store(false, Ordering::Relaxed);
+        self.audio_load_flag.store(true, Ordering::Relaxed);
+        self.wake();
+    }
+
+    pub(crate) fn take_audio_load(&self) -> bool {
+        self.audio_load_flag.swap(false, Ordering::Relaxed)
+    }
+
+    pub(crate) fn on_audio_start(&self, text: &str) {
+        let preview: String = text.chars().take(96).collect();
+        if let Ok(mut g) = self.audio.lock() {
+            g.status = "generating".to_string();
+        }
+        self.push_log("info", "audio", format!("Synthesizing audio: {preview}"));
+        self.wake();
+    }
+
+    pub(crate) fn on_audio_finish(&self, model_id: &str, sample_rate: u32, dur_s: f64, elapsed_ms: f64, rtf: f64) {
+        if let Ok(mut g) = self.audio.lock() {
+            g.status = "idle".to_string();
+            g.sample_rate = sample_rate;
+            g.clips_generated += 1;
+            g.last_duration_secs = dur_s;
+            g.last_elapsed_ms = elapsed_ms;
+            g.last_rtf = rtf;
+        }
+        let n = self.req_counter.fetch_add(1, Ordering::Relaxed);
+        let rec = RequestRecord {
+            id: format!("aud-{n:04}"),
+            ts_unix: now_secs(),
+            kind: "audio".to_string(),
+            model: model_id.to_string(),
+            prompt_tokens: 0,
+            cached_tokens: 0,
+            output_tokens: 1,
+            ttft_ms: elapsed_ms,
+            prefill_tps: 0.0,
+            decode_tps: 0.0,
+            duration_ms: elapsed_ms,
+            spec_avg_emit: 0.0,
+            finish_reason: "audio".to_string(),
+            extra: Some(format!("{sample_rate}Hz · {dur_s:.2}s · RTF={rtf:.3}")),
+        };
+        if let Ok(mut g) = self.inner.lock() {
+            if g.requests.len() >= MAX_RECENT_REQUESTS {
+                g.requests.pop_back();
+            }
+            g.requests.push_front(rec);
+        }
+        self.push_log(
+            "info",
+            "audio",
+            format!("{model_id} done: {dur_s:.2}s @ {sample_rate}Hz in {:.2}s (RTF={rtf:.3})", elapsed_ms / 1000.0),
+        );
+        self.wake();
+    }
+
+    pub(crate) fn on_audio_error(&self, err: &str) {
+        if let Ok(mut g) = self.audio.lock() {
+            g.status = "idle".to_string();
+        }
+        self.push_log("error", "audio", format!("Audio error: {err}"));
+        self.wake();
     }
 
     pub(crate) fn set_image_model_id(&self, id: String) {
@@ -547,10 +710,12 @@ impl UiTelemetry {
                 }
                 continue;
             }
-            if cur == 1 && target == 2 {
+            if cur == 1 && target != 1 {
                 self.request_llm_unload();
-            } else if cur == 2 && target == 1 {
+            } else if cur == 2 && target != 2 {
                 self.request_image_unload();
+            } else if cur == 3 && target != 3 {
+                self.request_audio_unload();
             }
             if Instant::now() >= deadline {
                 return false;
@@ -587,9 +752,17 @@ impl UiTelemetry {
         if slot_busy {
             return true;
         }
-        self.image
+        let img_busy = self
+            .image
             .lock()
             .map(|im| im.status == "generating")
+            .unwrap_or(false);
+        if img_busy {
+            return true;
+        }
+        self.audio
+            .lock()
+            .map(|au| au.status == "generating")
             .unwrap_or(false)
     }
 
@@ -1257,10 +1430,15 @@ impl UiTelemetry {
             let llm_load = self.is_llm_loading();
             let img_res = self.is_image_resident();
             let img_load = self.is_image_loading();
-            let phase = if llm_load || img_load {
+            let aud_res = self.is_audio_resident();
+            let aud_load = self.is_audio_loading();
+            let aud_gen = self.audio.lock().map(|a| a.status == "generating").unwrap_or(false);
+            let phase = if llm_load || img_load || aud_load {
                 "loading"
             } else if image.status == "generating" {
                 "imaging"
+            } else if aud_gen {
+                "audio"
             } else if slots.iter().any(|s| s.status == "prefilling") {
                 "prefilling"
             } else if slots.iter().any(|s| s.status == "generating") {
@@ -1317,6 +1495,8 @@ impl UiTelemetry {
                 "llm_loading": llm_load,
                 "image_resident": img_res,
                 "image_loading": img_load,
+                "audio_resident": aud_res,
+                "audio_loading": aud_load,
                 "uptime_secs": self.started_at.elapsed().as_secs(),
                 "started_unix": self.started_unix,
             });
@@ -1342,6 +1522,7 @@ impl UiTelemetry {
         };
         let active_llm = Path::new(&self.model_path);
         let active_img = self.image_model_path.as_deref().map(Path::new);
+        let active_aud = self.audio_model_path.as_deref().map(Path::new);
         let mut entries: Vec<PathBuf> = rd.flatten().map(|e| e.path()).collect();
         entries.sort();
         for p in entries {
@@ -1369,6 +1550,8 @@ impl UiTelemetry {
                     "drafter"
                 } else if lower.contains("video") || lower.contains("minimax-h3") {
                     "video"
+                } else if lower.contains("voxcpm") || lower.contains("tts") || p.join("audiovae.pth").is_file() {
+                    "audio"
                 } else {
                     "llm"
                 };
@@ -1401,7 +1584,8 @@ impl UiTelemetry {
             };
             let is_active = active_llm.starts_with(&p)
                 || p.starts_with(active_llm)
-                || active_img.map(|ip| ip.starts_with(&p) || p.starts_with(ip)).unwrap_or(false);
+                || active_img.map(|ip| ip.starts_with(&p) || p.starts_with(ip)).unwrap_or(false)
+                || active_aud.map(|ap| ap.starts_with(&p) || p.starts_with(ap)).unwrap_or(false);
             out.push(LocalModelEntry {
                 name,
                 path: p.to_string_lossy().into_owned(),

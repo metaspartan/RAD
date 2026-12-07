@@ -3,6 +3,8 @@ pub mod config;
 pub mod music;
 pub mod pipeline;
 pub mod tts;
+pub mod voxcpm2;
+pub mod voxcpm2_vae;
 pub mod wav;
 
 pub use config::{AudioArch, AudioConfig, AudioFormat, AudioModality};

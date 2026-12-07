@@ -244,13 +244,13 @@ impl ImageWorker {
                     let spec = &catalog[active_idx];
                     if pipe.is_none() {
                         ui.set_image_loading(true);
-                        let was_llm = ui.is_llm_resident();
+                        let was_other = ui.is_llm_resident() || ui.is_audio_resident();
                         if !ui.acquire_vram_owner(2, 180_000) {
                             ui.set_image_loading(false);
-                            let _ = job.resp_tx.send(Err(anyhow::anyhow!("timed out waiting for LLM to release GPU VRAM")));
+                            let _ = job.resp_tx.send(Err(anyhow::anyhow!("timed out waiting for GPU VRAM")));
                             continue;
                         }
-                        if was_llm {
+                        if was_other {
                             std::thread::sleep(Duration::from_millis(150));
                         }
                         let t0 = Instant::now();

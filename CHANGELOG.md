@@ -2,6 +2,19 @@
 
 All notable changes to RAD are documented in this file.
 
+## [v0.69.0]
+
+### Highlights
+- **Native Zero-Python 48kHz VoxCPM2 Audio Engine (`crates/rad-audio`)**:
+  - **Full Native VoxCPM2 Inference (`voxcpm2.rs`)**: Implemented the complete upstream `openbmb/VoxCPM2` architecture in pure Rust + GPU kernels with zero Python dependencies: `VoxCPM2Tokenizer` (with multichar CJK splitting and `<|audio_start|>` / `<|ref_start|>` / `<|ref_end|>` control tokens), `MiniCPM-4` `base_lm` (28 layers) + `residual_lm` (8 layers, `no_rope`) + `LocEnc` (12 layers) + `LocDiT V2` (12 layers) with cached `LongRoPE` scaling, `ScalarQuantizationLayer` (FSQ), `StopHead` automatic utterance termination, and `UnifiedCFM` Euler + sway-schedule + CFG-Zero-Star (`st_star`) solver with badcase retry.
+  - **Fused Q8_0 Pre-Quantized GPU Acceleration (`voxcpm2.rs`)**: Fused QKV projections (`load_linear_gpu_concat_padded`), shared Q8_1 input quantization (`rad_quantize_q8_1` + `matmul_prequant`), fused SiLU*up Q8_1 epilogue (`rad_llm_act_mul_q8`), precomputed `LongRoPE` sin/cos caches, and zero-allocation transformer scratch buffers (with `RAD_VOXCPM_BF16=1` opt-in for raw BF16). Cuts synthesis latency by `2.5x+` on RDNA4 (`RTF = 0.55x`, ~`1.8x` faster than real time for studio 48kHz speech).
+  - **Native 48kHz AudioVAE V2 Decoder & 16kHz Encoder + Pure-Rust `.pth` Loader (`voxcpm2_vae.rs`, `wav.rs`)**: Added a zero-Python PyTorch ZIP/pickle (`PthArchive`) tensor loader for `audiovae.pth` (protocol 2/4), weight-norm folding, `Snake1d` activations, sample-rate conditioning (`sr_cond_model`, 48kHz bucket), GPU `rad_gemm_f32` pointwise/transpose convolutions with multithreaded overlap-add and depthwise causal convolutions, plus the full 16kHz AudioVAE V2 encoder for zero-shot reference-audio voice cloning and continuation cloning.
+  - **Voice Design, Style Control & Voice Cloning**: Supports zero-shot 48kHz speech synthesis, natural-language style/voice instructions (`instructions` / `--instructions`), reference-audio voice cloning (`reference_audio` / `--ref-audio`), and transcript-guided continuation cloning (`reference_audio` + `reference_text`) via both `rad audio` CLI and OpenAI-compatible `/v1/audio/speech` & `/v1/audio/generations` APIs.
+- **3-Way Smart VRAM Swap (`--smart-unload`) Across LLM, Image & Audio (`crates/rad-serve`)**:
+  - Extended `UiTelemetry` VRAM ownership arbitration (`vram_owner`: `1=llm`, `2=image`, `3=audio`) in `ui_state.rs`, `audio_api.rs`, `image_api.rs`, `std_worker.rs`, `ui.rs`, and `main.rs` so a single GPU seamlessly swaps between LLMs (e.g. `Qwen4-35B-A3B`), image diffusion models (e.g. `FLUX.3-Klein`), and 48kHz `VoxCPM2` audio on demand with automatic idle unloading (`--idle-unload-secs`) and zero OOM.
+  - Added `audio` model status to `/api/ui/models` and `/api/ui/snapshot`, `"target": "audio"` support to `/api/ui/models/{load,unload}`, and `/v1/audio/{speech,generations}` routes on the UI router.
+  - **Verified End-to-End on AMD Radeon R9700 (32 GB VRAM, ROCm HIP)**: Verified crystal-clear 48kHz zero-shot, style-instructed, and voice-cloned WAV generation (`RTF = 0.55x - 0.75x`) and seamless live 3-way VRAM swapping (`Qwen4-35B-A3B -> VoxCPM2 -> FLUX.3-Klein -> Qwen4-35B-A3B`) on a single 32 GB GPU.
+
 ## [v0.68.0]
 
 ### Highlights

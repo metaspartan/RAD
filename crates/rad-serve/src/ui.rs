@@ -13,6 +13,7 @@ use serde::Deserialize;
 use serde_json::json;
 use tokio::sync::mpsc;
 use tokio_stream::wrappers::UnboundedReceiverStream;
+use crate::audio_api::{openai_audio_generations, openai_audio_speech};
 use crate::handlers::{chat_completions, cors_and_req_id, health, models};
 use crate::image_api::{comfy_view, openai_images_generations};
 use crate::models_hub::MODEL_REGISTRY;
@@ -79,6 +80,7 @@ async fn ui_bootstrap(State(st): State<Arc<AppState>>) -> impl IntoResponse {
         "model_name": st.model_name,
         "llm_loaded": !st.workers.is_empty(),
         "image_model": st.image_worker.as_ref().map(|w| w.model_id.clone()),
+        "audio_model": st.audio_worker.as_ref().map(|w| w.model_id.clone()),
         "video_loaded": st.video_worker.is_some(),
         "vision_enabled": st.vision_enabled,
         "spec_enabled": st.spec_enabled,
@@ -126,6 +128,8 @@ fn build_snapshot_json(st: &AppState, do_tick: bool) -> serde_json::Value {
             "llm_loaded": !st.workers.is_empty(),
             "image_model": st.image_worker.as_ref().map(|w| w.model_id.clone()),
             "image_model_path": st.ui.image_model_path,
+            "audio_model": st.audio_worker.as_ref().map(|w| w.model_id.clone()),
+            "audio_model_path": st.ui.audio_model_path,
             "spec_enabled": st.spec_enabled,
             "spec_mode": st.spec_mode,
             "vision_enabled": st.vision_enabled,
@@ -262,6 +266,13 @@ async fn ui_models(
                 "resident": st.ui.is_image_resident(),
                 "loading": st.ui.is_image_loading(),
             })),
+            "audio": st.audio_worker.as_ref().map(|w| json!({
+                "name": w.model_id,
+                "path": st.ui.audio_model_path,
+                "sample_rate": w.cfg.sample_rate,
+                "resident": st.ui.is_audio_resident(),
+                "loading": st.ui.is_audio_loading(),
+            })),
         },
         "local": local,
         "catalog": catalog,
@@ -292,6 +303,10 @@ async fn ui_model_unload(
             st.ui.request_image_unload();
             Json(json!({"ok": true, "target": "image", "action": "unload"})).into_response()
         }
+        "audio" => {
+            st.ui.request_audio_unload();
+            Json(json!({"ok": true, "target": "audio", "action": "unload"})).into_response()
+        }
         _ => (StatusCode::BAD_REQUEST, Json(json!({"error": "invalid target"}))).into_response(),
     }
 }
@@ -313,6 +328,10 @@ async fn ui_model_load(
         "image" => {
             st.ui.request_image_load();
             Json(json!({"ok": true, "target": "image", "action": "load"})).into_response()
+        }
+        "audio" => {
+            st.ui.request_audio_load();
+            Json(json!({"ok": true, "target": "audio", "action": "load"})).into_response()
         }
         _ => (StatusCode::BAD_REQUEST, Json(json!({"error": "invalid target"}))).into_response(),
     }
@@ -414,6 +433,8 @@ pub(crate) fn build_ui_router(state: Arc<AppState>) -> Router {
         .route("/v1/models", get(models))
         .route("/v1/chat/completions", post(chat_completions))
         .route("/v1/images/generations", post(openai_images_generations))
+        .route("/v1/audio/speech", post(openai_audio_speech))
+        .route("/v1/audio/generations", post(openai_audio_generations))
         .route("/view", get(comfy_view))
         .layer(axum::extract::DefaultBodyLimit::max(64 * 1024 * 1024))
         .layer(middleware::from_fn_with_state(mw_state, ui_no_auth_mw))

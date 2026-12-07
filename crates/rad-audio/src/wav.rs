@@ -196,6 +196,429 @@ impl PthArchive {
         }
         Some(out)
     }
+
+    pub fn parse_state_dict(&self) -> Result<HashMap<String, PthTensorMeta>> {
+        let pkl_name = self
+            .entries
+            .keys()
+            .find(|k| k.ends_with("/data.pkl") || k.as_str() == "data.pkl")
+            .ok_or_else(|| anyhow!("pth archive missing data.pkl"))?;
+        let pkl = self
+            .get_bytes(pkl_name)
+            .ok_or_else(|| anyhow!("pth archive cannot read {pkl_name}"))?;
+        parse_pth_pickle_state_dict(pkl)
+    }
+
+    pub fn get_tensor_f32(&self, meta: &PthTensorMeta) -> Result<Vec<f32>> {
+        let suffix = format!("/data/{}", meta.storage_key);
+        let name = self
+            .entries
+            .keys()
+            .find(|k| k.ends_with(&suffix) || k.as_str() == meta.storage_key.as_str())
+            .ok_or_else(|| anyhow!("pth missing storage {}", meta.storage_key))?;
+        let raw = self
+            .get_bytes(name)
+            .ok_or_else(|| anyhow!("pth cannot read storage {}", meta.storage_key))?;
+        let count: usize = meta.shape.iter().product::<usize>().max(1);
+        let off = meta.offset;
+        match meta.dtype.as_str() {
+            "FloatStorage" => {
+                let start = off * 4;
+                let end = start + count * 4;
+                if end > raw.len() {
+                    return Err(anyhow!("pth storage {} out of bounds", meta.storage_key));
+                }
+                let mut out = Vec::with_capacity(count);
+                for ch in raw[start..end].chunks_exact(4) {
+                    out.push(f32::from_le_bytes([ch[0], ch[1], ch[2], ch[3]]));
+                }
+                Ok(out)
+            }
+            "BFloat16Storage" => {
+                let start = off * 2;
+                let end = start + count * 2;
+                if end > raw.len() {
+                    return Err(anyhow!("pth storage {} out of bounds", meta.storage_key));
+                }
+                let mut out = Vec::with_capacity(count);
+                for ch in raw[start..end].chunks_exact(2) {
+                    let bits = (u16::from_le_bytes([ch[0], ch[1]]) as u32) << 16;
+                    out.push(f32::from_bits(bits));
+                }
+                Ok(out)
+            }
+            "HalfStorage" => {
+                let start = off * 2;
+                let end = start + count * 2;
+                if end > raw.len() {
+                    return Err(anyhow!("pth storage {} out of bounds", meta.storage_key));
+                }
+                let mut out = Vec::with_capacity(count);
+                for ch in raw[start..end].chunks_exact(2) {
+                    out.push(f16_bits_to_f32(u16::from_le_bytes([ch[0], ch[1]])));
+                }
+                Ok(out)
+            }
+            "IntStorage" => {
+                let start = off * 4;
+                let end = start + count * 4;
+                if end > raw.len() {
+                    return Err(anyhow!("pth storage {} out of bounds", meta.storage_key));
+                }
+                let mut out = Vec::with_capacity(count);
+                for ch in raw[start..end].chunks_exact(4) {
+                    out.push(i32::from_le_bytes([ch[0], ch[1], ch[2], ch[3]]) as f32);
+                }
+                Ok(out)
+            }
+            other => Err(anyhow!("unsupported pth storage dtype {other}")),
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct PthTensorMeta {
+    pub storage_key: String,
+    pub dtype: String,
+    pub offset: usize,
+    pub shape: Vec<usize>,
+}
+
+fn f16_bits_to_f32(h: u16) -> f32 {
+    let sign = ((h >> 15) as u32) << 31;
+    let exp = ((h >> 10) & 0x1f) as u32;
+    let mant = (h & 0x3ff) as u32;
+    if exp == 0 {
+        if mant == 0 {
+            return f32::from_bits(sign);
+        }
+        let mut e = -14i32;
+        let mut m = mant;
+        while (m & 0x400) == 0 {
+            m <<= 1;
+            e -= 1;
+        }
+        m &= 0x3ff;
+        let bits = sign | (((e + 127) as u32) << 23) | (m << 13);
+        f32::from_bits(bits)
+    } else if exp == 31 {
+        f32::from_bits(sign | (0xff << 23) | (mant << 13))
+    } else {
+        f32::from_bits(sign | ((exp + 112) << 23) | (mant << 13))
+    }
+}
+
+#[derive(Clone, Debug)]
+#[allow(dead_code)]
+enum PklVal {
+    Mark,
+    None,
+    Bool(bool),
+    Int(i64),
+    Str(String),
+    Global(String, String),
+    Tuple(Vec<PklVal>),
+    Dict(Vec<(String, PklVal)>),
+    Storage { dtype: String, key: String },
+    Tensor(PthTensorMeta),
+}
+
+fn parse_pth_pickle_state_dict(data: &[u8]) -> Result<HashMap<String, PthTensorMeta>> {
+    let mut stack: Vec<PklVal> = Vec::with_capacity(64);
+    let mut memo: HashMap<u32, PklVal> = HashMap::new();
+    let mut p = 0usize;
+
+    while p < data.len() {
+        let op = data[p];
+        p += 1;
+        match op {
+            0x80 => {
+                p += 1;
+            }
+            0x95 => {
+                p += 8;
+            }
+            b'.' => break,
+            b'(' => stack.push(PklVal::Mark),
+            b'N' => stack.push(PklVal::None),
+            0x88 => stack.push(PklVal::Bool(true)),
+            0x89 => stack.push(PklVal::Bool(false)),
+            b'}' => stack.push(PklVal::Dict(Vec::new())),
+            b']' => stack.push(PklVal::Tuple(Vec::new())),
+            b')' => stack.push(PklVal::Tuple(Vec::new())),
+            b'K' => {
+                if p >= data.len() {
+                    break;
+                }
+                stack.push(PklVal::Int(data[p] as i64));
+                p += 1;
+            }
+            b'M' => {
+                if p + 2 > data.len() {
+                    break;
+                }
+                stack.push(PklVal::Int(u16::from_le_bytes([data[p], data[p + 1]]) as i64));
+                p += 2;
+            }
+            b'J' => {
+                if p + 4 > data.len() {
+                    break;
+                }
+                stack.push(PklVal::Int(
+                    i32::from_le_bytes([data[p], data[p + 1], data[p + 2], data[p + 3]]) as i64,
+                ));
+                p += 4;
+            }
+            0x8a => {
+                if p >= data.len() {
+                    break;
+                }
+                let n = data[p] as usize;
+                p += 1;
+                let mut v = 0i64;
+                for i in 0..n.min(8) {
+                    if p + i < data.len() {
+                        v |= (data[p + i] as i64) << (i * 8);
+                    }
+                }
+                p += n;
+                stack.push(PklVal::Int(v));
+            }
+            b'X' => {
+                if p + 4 > data.len() {
+                    break;
+                }
+                let len = u32::from_le_bytes([data[p], data[p + 1], data[p + 2], data[p + 3]]) as usize;
+                p += 4;
+                let s = String::from_utf8_lossy(&data[p..(p + len).min(data.len())]).to_string();
+                p += len;
+                stack.push(PklVal::Str(s));
+            }
+            0x8c => {
+                if p >= data.len() {
+                    break;
+                }
+                let len = data[p] as usize;
+                p += 1;
+                let s = String::from_utf8_lossy(&data[p..(p + len).min(data.len())]).to_string();
+                p += len;
+                stack.push(PklVal::Str(s));
+            }
+            b'c' => {
+                let nl1 = data[p..].iter().position(|&b| b == b'\n').unwrap_or(0);
+                let m = String::from_utf8_lossy(&data[p..p + nl1]).to_string();
+                p += nl1 + 1;
+                let nl2 = data[p..].iter().position(|&b| b == b'\n').unwrap_or(0);
+                let n = String::from_utf8_lossy(&data[p..p + nl2]).to_string();
+                p += nl2 + 1;
+                stack.push(PklVal::Global(m, n));
+            }
+            0x93 => {
+                let name = match stack.pop() {
+                    Some(PklVal::Str(s)) => s,
+                    _ => String::new(),
+                };
+                let modu = match stack.pop() {
+                    Some(PklVal::Str(s)) => s,
+                    _ => String::new(),
+                };
+                stack.push(PklVal::Global(modu, name));
+            }
+            b'q' => {
+                if p >= data.len() {
+                    break;
+                }
+                let idx = data[p] as u32;
+                p += 1;
+                if let Some(top) = stack.last() {
+                    memo.insert(idx, top.clone());
+                }
+            }
+            b'r' => {
+                if p + 4 > data.len() {
+                    break;
+                }
+                let idx = u32::from_le_bytes([data[p], data[p + 1], data[p + 2], data[p + 3]]);
+                p += 4;
+                if let Some(top) = stack.last() {
+                    memo.insert(idx, top.clone());
+                }
+            }
+            0x94 => {
+                let idx = memo.len() as u32;
+                if let Some(top) = stack.last() {
+                    memo.insert(idx, top.clone());
+                }
+            }
+            b'h' => {
+                if p >= data.len() {
+                    break;
+                }
+                let idx = data[p] as u32;
+                p += 1;
+                stack.push(memo.get(&idx).cloned().unwrap_or(PklVal::None));
+            }
+            b'j' => {
+                if p + 4 > data.len() {
+                    break;
+                }
+                let idx = u32::from_le_bytes([data[p], data[p + 1], data[p + 2], data[p + 3]]);
+                p += 4;
+                stack.push(memo.get(&idx).cloned().unwrap_or(PklVal::None));
+            }
+            0x85 => {
+                let a = stack.pop().unwrap_or(PklVal::None);
+                stack.push(PklVal::Tuple(vec![a]));
+            }
+            0x86 => {
+                let b = stack.pop().unwrap_or(PklVal::None);
+                let a = stack.pop().unwrap_or(PklVal::None);
+                stack.push(PklVal::Tuple(vec![a, b]));
+            }
+            0x87 => {
+                let c = stack.pop().unwrap_or(PklVal::None);
+                let b = stack.pop().unwrap_or(PklVal::None);
+                let a = stack.pop().unwrap_or(PklVal::None);
+                stack.push(PklVal::Tuple(vec![a, b, c]));
+            }
+            b't' => {
+                let mut items = Vec::new();
+                while let Some(v) = stack.pop() {
+                    if matches!(v, PklVal::Mark) {
+                        break;
+                    }
+                    items.push(v);
+                }
+                items.reverse();
+                stack.push(PklVal::Tuple(items));
+            }
+            b'Q' => {
+                let pid = stack.pop().unwrap_or(PklVal::None);
+                if let PklVal::Tuple(items) = pid {
+                    let dtype = match items.get(1) {
+                        Some(PklVal::Global(_, n)) => n.clone(),
+                        Some(PklVal::Str(s)) => s.clone(),
+                        _ => "FloatStorage".to_string(),
+                    };
+                    let key = match items.get(2) {
+                        Some(PklVal::Str(s)) => s.clone(),
+                        Some(PklVal::Int(i)) => i.to_string(),
+                        _ => String::new(),
+                    };
+                    stack.push(PklVal::Storage { dtype, key });
+                } else {
+                    stack.push(PklVal::None);
+                }
+            }
+            b'R' => {
+                let args = stack.pop().unwrap_or(PklVal::None);
+                let func = stack.pop().unwrap_or(PklVal::None);
+                match (&func, args) {
+                    (PklVal::Global(_, name), PklVal::Tuple(items)) if name == "_rebuild_tensor_v2" => {
+                        let (dtype, storage_key) = match items.first() {
+                            Some(PklVal::Storage { dtype, key }) => (dtype.clone(), key.clone()),
+                            _ => (String::new(), String::new()),
+                        };
+                        let offset = match items.get(1) {
+                            Some(PklVal::Int(i)) if *i >= 0 => *i as usize,
+                            _ => 0,
+                        };
+                        let shape = match items.get(2) {
+                            Some(PklVal::Tuple(dims)) => dims
+                                .iter()
+                                .filter_map(|d| match d {
+                                    PklVal::Int(i) if *i >= 0 => Some(*i as usize),
+                                    _ => None,
+                                })
+                                .collect(),
+                            _ => Vec::new(),
+                        };
+                        stack.push(PklVal::Tensor(PthTensorMeta {
+                            storage_key,
+                            dtype,
+                            offset,
+                            shape,
+                        }));
+                    }
+                    (PklVal::Global(_, name), _) if name == "OrderedDict" => {
+                        stack.push(PklVal::Dict(Vec::new()));
+                    }
+                    _ => stack.push(PklVal::None),
+                }
+            }
+            b's' => {
+                let val = stack.pop().unwrap_or(PklVal::None);
+                let key = stack.pop().unwrap_or(PklVal::None);
+                if let (Some(PklVal::Dict(d)), PklVal::Str(k)) = (stack.last_mut(), key) {
+                    d.push((k, val));
+                }
+            }
+            b'u' => {
+                let mut pairs = Vec::new();
+                while let Some(v) = stack.pop() {
+                    if matches!(v, PklVal::Mark) {
+                        break;
+                    }
+                    pairs.push(v);
+                }
+                pairs.reverse();
+                if let Some(PklVal::Dict(d)) = stack.last_mut() {
+                    for kv in pairs.chunks_exact(2) {
+                        if let PklVal::Str(k) = &kv[0] {
+                            d.push((k.clone(), kv[1].clone()));
+                        }
+                    }
+                }
+            }
+            b'b' => {
+                let _state = stack.pop();
+            }
+            b'a' => {
+                let val = stack.pop().unwrap_or(PklVal::None);
+                if let Some(PklVal::Tuple(v)) = stack.last_mut() {
+                    v.push(val);
+                }
+            }
+            b'e' => {
+                let mut items = Vec::new();
+                while let Some(v) = stack.pop() {
+                    if matches!(v, PklVal::Mark) {
+                        break;
+                    }
+                    items.push(v);
+                }
+                items.reverse();
+                if let Some(PklVal::Tuple(v)) = stack.last_mut() {
+                    v.extend(items);
+                }
+            }
+            b'0' => {
+                let _ = stack.pop();
+            }
+            _ => {
+                return Err(anyhow!("unsupported pickle opcode 0x{op:02x} at {p}"));
+            }
+        }
+    }
+
+    let root = stack.pop().ok_or_else(|| anyhow!("empty pickle root"))?;
+    let entries = match root {
+        PklVal::Dict(top) => {
+            if let Some((_, PklVal::Dict(sd))) = top.iter().find(|(k, _)| k == "state_dict") {
+                sd.clone()
+            } else {
+                top
+            }
+        }
+        _ => return Err(anyhow!("pickle root is not dict")),
+    };
+    let mut out = HashMap::new();
+    for (k, v) in entries {
+        if let PklVal::Tensor(meta) = v {
+            out.insert(k, meta);
+        }
+    }
+    Ok(out)
 }
 
 fn parse_zip_stored_entries(data: &[u8]) -> Result<HashMap<String, (usize, usize)>> {

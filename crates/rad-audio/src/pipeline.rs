@@ -1,6 +1,7 @@
 use crate::config::{AudioArch, AudioConfig, AudioFormat, AudioModality};
 use crate::music::{MusicEngine, MusicParams};
 use crate::tts::{GenericTtsEngine, LibraTtsEngine, TtsParams};
+use crate::voxcpm2::{VoxCpm2Engine, VoxCpm2Params};
 use crate::wav::{encode_audio, resample_linear};
 use anyhow::Result;
 use rad_hip::HipStream;
@@ -69,6 +70,7 @@ pub struct AudioResult {
 
 enum LoadedAudioBackend {
     Libra(LibraTtsEngine),
+    VoxCpm2(VoxCpm2Engine),
     Tts(GenericTtsEngine),
     Music(MusicEngine),
 }
@@ -76,15 +78,32 @@ enum LoadedAudioBackend {
 pub struct AudioPipeline {
     pub cfg: AudioConfig,
     pub model_dir: PathBuf,
+    stream: HipStream,
     backend: LoadedAudioBackend,
 }
 
 unsafe impl Send for AudioPipeline {}
 
+impl Drop for AudioPipeline {
+    fn drop(&mut self) {
+        if !self.stream.is_null() {
+            extern "C" {
+                fn hipStreamSynchronize(s: HipStream) -> i32;
+                fn hipStreamDestroy(s: HipStream) -> i32;
+            }
+            unsafe {
+                hipStreamSynchronize(self.stream);
+                hipStreamDestroy(self.stream);
+            }
+            self.stream = std::ptr::null_mut();
+        }
+    }
+}
+
 impl AudioPipeline {
     pub fn load(model_path: &Path) -> Result<Self> {
         let t0 = Instant::now();
-        let cfg = AudioConfig::detect_from_dir(model_path)?;
+        let mut cfg = AudioConfig::detect_from_dir(model_path)?;
         let base = if model_path.is_file() {
             model_path.parent().unwrap_or(model_path).to_path_buf()
         } else {
@@ -100,6 +119,11 @@ impl AudioPipeline {
             AudioArch::LibraTts if base.join("model.safetensors").is_file() && base.join("codec.safetensors").is_file() => {
                 LoadedAudioBackend::Libra(LibraTtsEngine::load(&base, cfg.clone(), stream)?)
             }
+            AudioArch::VoxCpm2 if base.join("model.safetensors").is_file() && (base.join("audiovae.pth").is_file() || base.join("audiovae.safetensors").is_file()) => {
+                let eng = VoxCpm2Engine::load(&base, cfg.clone(), stream)?;
+                cfg = eng.cfg.clone();
+                LoadedAudioBackend::VoxCpm2(eng)
+            }
             _ if cfg.modality == AudioModality::Speech => {
                 LoadedAudioBackend::Tts(GenericTtsEngine::load(model_path, cfg.clone(), stream)?)
             }
@@ -114,7 +138,7 @@ impl AudioPipeline {
             cfg.frame_rate,
             cfg.voices.len()
         );
-        Ok(Self { cfg, model_dir: base, backend })
+        Ok(Self { cfg, model_dir: base, stream, backend })
     }
 
     pub fn generate(&self, req: &AudioRequest) -> Result<AudioResult> {
@@ -134,6 +158,26 @@ impl AudioPipeline {
                     top_k: req.top_k.unwrap_or(50),
                     repetition_penalty: req.repetition_penalty.unwrap_or(1.05),
                     max_frames: self.cfg.max_frames,
+                    seed,
+                };
+                eng.synthesize(&p)?
+            }
+            LoadedAudioBackend::VoxCpm2(eng) => {
+                let ref_16k = req.reference_audio.as_deref().map(|a| {
+                    if self.cfg.sample_rate != 16000 {
+                        resample_linear(a, 1, self.cfg.sample_rate, 16000)
+                    } else {
+                        a.to_vec()
+                    }
+                });
+                let p = VoxCpm2Params {
+                    text: &req.input,
+                    instructions: req.instructions.as_deref(),
+                    reference_audio_16k: ref_16k.as_deref(),
+                    reference_text: req.reference_text.as_deref(),
+                    steps: req.steps.unwrap_or(self.cfg.default_steps),
+                    cfg_value: req.guidance_scale.unwrap_or(self.cfg.default_guidance),
+                    max_patches: self.cfg.max_frames,
                     seed,
                 };
                 eng.synthesize(&p)?
@@ -253,5 +297,10 @@ mod tests {
             assert!(c.sample_rate >= 24000);
             assert!(!c.arch_name().is_empty());
         }
+        let vox = AudioConfig::for_arch(AudioArch::VoxCpm2);
+        assert_eq!(vox.sample_rate, 48000);
+        assert_eq!(vox.patch_size, 4);
+        assert_eq!(vox.latent_dim, 64);
+        assert_eq!(vox.default_steps, 10);
     }
 }

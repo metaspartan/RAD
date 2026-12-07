@@ -725,8 +725,9 @@ pub(crate) fn run_standard_worker(
         while !pending.is_empty() && !free_seqs.is_empty() {
             let mut job = pending.remove(0);
             let prompt_n = job.prompt_ids.len();
-            if rt_cfg.smart_unload_enabled && prompt_n >= 65536 && ui.is_image_resident() {
-                ui.request_image_unload();
+            if rt_cfg.smart_unload_enabled && prompt_n >= 65536 {
+                if ui.is_image_resident() { ui.request_image_unload(); }
+                if ui.is_audio_resident() { ui.request_audio_unload(); }
             }
             if prompt_n == 0 || prompt_n >= engine.max_ctx {
                 let _ = job.tx.send(GenEvent::Error(format!(

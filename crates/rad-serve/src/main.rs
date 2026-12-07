@@ -1602,7 +1602,6 @@ async fn async_main() -> anyhow::Result<()> {
 
     let load_llm = opts.model_explicit || (opts.image_model.is_none() && opts.video_model.is_none() && opts.audio_model.is_none());
     let video_worker = video_cluster::spawn_video_worker(&opts)?;
-    let audio_worker = audio_api::spawn_audio_worker(&opts)?;
     let cluster = if opts.cluster_enabled {
         let joins: Vec<String> = opts
             .cluster_join
@@ -1634,23 +1633,16 @@ async fn async_main() -> anyhow::Result<()> {
         idle_unload_secs: opts.idle_unload_secs.clamp(15, 86400),
         ..ui_state::UiRuntimeSettings::default()
     };
-    let vram_swap = opts.smart_unload || (load_llm && opts.image_model.is_some());
+    let vram_swap = opts.smart_unload || (load_llm && (opts.image_model.is_some() || opts.audio_model.is_some()));
     let models_dir_for_img = models_dir.clone();
     let ui = Arc::new(ui_state::UiTelemetry::new(
         if load_llm { opts.model.clone() } else { String::new() },
-        opts.image_model.clone(),
-        None,
-        models_dir,
-        kv_cache_mode,
-        arch_meta,
-        opts.ctx,
-        opts.max_seqs,
-        "none",
-        init_ui_settings,
-        opts.ui_port,
-        opts.ui_enabled,
+        opts.image_model.clone(), None, opts.audio_model.clone(),
+        models_dir, kv_cache_mode, arch_meta, opts.ctx, opts.max_seqs, "none", init_ui_settings, opts.ui_port, opts.ui_enabled,
     ));
     ui.set_vram_swap(vram_swap);
+    let audio_standby = (load_llm || opts.image_model.is_some()) && vram_swap;
+    let audio_worker = audio_api::spawn_audio_worker(&opts, ui.clone(), audio_standby)?;
 
     let mut image_worker: Option<Arc<ImageWorker>> = None;
     let mut fallback_tok_path: Option<String> = None;

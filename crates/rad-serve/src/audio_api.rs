@@ -1,5 +1,6 @@
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 use axum::extract::State;
 use axum::http::{header, HeaderMap, HeaderValue, StatusCode};
 use axum::response::{IntoResponse, Response};
@@ -10,6 +11,7 @@ use rad_audio::{AudioArch, AudioConfig, AudioFormat, AudioPipeline, AudioRequest
 use serde::Deserialize;
 use tokio::sync::{mpsc, oneshot};
 use crate::types::{check_auth_keys, AppState};
+use crate::ui_state::UiTelemetry;
 use crate::CliOpts;
 
 pub(crate) struct AudioJob {
@@ -62,22 +64,154 @@ fn decode_ref_audio(input: &str, target_sr: u32) -> Option<Vec<f32>> {
     }
 }
 
-pub(crate) fn spawn_audio_worker(opts: &CliOpts) -> anyhow::Result<Option<AudioWorkerHandle>> {
+pub(crate) fn spawn_audio_worker(
+    opts: &CliOpts,
+    ui: Arc<UiTelemetry>,
+    start_standby: bool,
+) -> anyhow::Result<Option<AudioWorkerHandle>> {
     let Some(ref apath) = opts.audio_model else {
         return Ok(None);
     };
-    let p = Path::new(apath);
-    let pipe = AudioPipeline::load(p)?;
-    let arch = pipe.cfg.arch;
-    let cfg = pipe.cfg.clone();
+    let model_path = PathBuf::from(apath);
+    let cfg = AudioConfig::detect_from_dir(&model_path)?;
+    let arch = cfg.arch;
     let model_id = arch.id().to_string();
+    let sample_rate = cfg.sample_rate;
     let (tx, mut rx) = mpsc::unbounded_channel::<AudioJob>();
+    let (init_tx, init_rx) = std::sync::mpsc::channel::<anyhow::Result<()>>();
+    let worker_model_id = model_id.clone();
     std::thread::spawn(move || {
-        while let Some(job) = rx.blocking_recv() {
-            let res = pipe.generate(&job.req).map_err(|e| format!("{e:#}"));
-            let _ = job.tx.send(res);
+        let mut pipe: Option<AudioPipeline> = if start_standby {
+            ui.set_audio_model_id(worker_model_id.clone(), sample_rate);
+            ui.set_audio_resident(false);
+            ui.push_log(
+                "info",
+                "memory",
+                format!("Audio model ready in standby (smart VRAM swap): {worker_model_id}"),
+            );
+            let _ = init_tx.send(Ok(()));
+            None
+        } else {
+            ui.set_audio_loading(true);
+            let _ = ui.acquire_vram_owner(3, 180_000);
+            match AudioPipeline::load(&model_path) {
+                Ok(p) => {
+                    ui.set_audio_model_id(worker_model_id.clone(), p.cfg.sample_rate);
+                    ui.set_audio_resident(true);
+                    let _ = init_tx.send(Ok(()));
+                    Some(p)
+                }
+                Err(e) => {
+                    ui.set_audio_loading(false);
+                    ui.release_vram_owner(3);
+                    let _ = init_tx.send(Err(e));
+                    return;
+                }
+            }
+        };
+        let mut last_active = Instant::now();
+        loop {
+            let job = match rx.try_recv() {
+                Ok(j) => Some(j),
+                Err(tokio::sync::mpsc::error::TryRecvError::Disconnected) => break,
+                Err(tokio::sync::mpsc::error::TryRecvError::Empty) => None,
+            };
+            if let Some(job) = job {
+                if pipe.is_none() {
+                    ui.set_audio_loading(true);
+                    let was_other = ui.is_llm_resident() || ui.is_image_resident();
+                    if !ui.acquire_vram_owner(3, 180_000) {
+                        ui.set_audio_loading(false);
+                        let _ = job.tx.send(Err("timed out waiting for GPU VRAM".to_string()));
+                        continue;
+                    }
+                    if was_other {
+                        std::thread::sleep(Duration::from_millis(150));
+                    }
+                    let t0 = Instant::now();
+                    match AudioPipeline::load(&model_path) {
+                        Ok(p) => {
+                            ui.set_audio_model_id(worker_model_id.clone(), p.cfg.sample_rate);
+                            ui.set_audio_resident(true);
+                            ui.push_log(
+                                "info",
+                                "memory",
+                                format!("{worker_model_id} loaded on demand in {:.2}s", t0.elapsed().as_secs_f64()),
+                            );
+                            pipe = Some(p);
+                        }
+                        Err(e) => {
+                            ui.set_audio_loading(false);
+                            ui.release_vram_owner(3);
+                            ui.push_log("error", "memory", format!("{worker_model_id} load failed: {e:#}"));
+                            let _ = job.tx.send(Err(format!("{e:#}")));
+                            continue;
+                        }
+                    }
+                }
+                ui.on_audio_start(&job.req.input);
+                let res = pipe.as_ref().unwrap().generate(&job.req).map_err(|e| format!("{e:#}"));
+                match &res {
+                    Ok(r) => ui.on_audio_finish(&worker_model_id, r.sample_rate, r.duration_seconds, r.elapsed_ms, r.rtf),
+                    Err(e) => ui.on_audio_error(e),
+                }
+                last_active = Instant::now();
+                let _ = job.tx.send(res);
+                if ui.has_audio_unload_pending() && pipe.take().is_some() {
+                    let _ = ui.take_audio_unload();
+                    rad_core::clear_gpu_caches();
+                    ui.set_audio_resident(false);
+                    ui.release_vram_owner(3);
+                    ui.push_log("info", "memory", format!("{worker_model_id} yielded VRAM"));
+                }
+                continue;
+            }
+            let rt = ui.get_settings();
+            let should_unload = ui.take_audio_unload()
+                || (pipe.is_some()
+                    && rt.smart_unload_enabled
+                    && last_active.elapsed().as_secs() >= rt.idle_unload_secs.max(15));
+            if should_unload && pipe.take().is_some() {
+                rad_core::clear_gpu_caches();
+                ui.set_audio_resident(false);
+                ui.release_vram_owner(3);
+                ui.push_log("info", "memory", format!("{worker_model_id} unloaded to standby"));
+            }
+            if ui.take_audio_load() && pipe.is_none() {
+                ui.set_audio_loading(true);
+                let was_other = ui.is_llm_resident() || ui.is_image_resident();
+                if ui.acquire_vram_owner(3, 180_000) {
+                    if was_other {
+                        std::thread::sleep(Duration::from_millis(150));
+                    }
+                    let t0 = Instant::now();
+                    match AudioPipeline::load(&model_path) {
+                        Ok(p) => {
+                            pipe = Some(p);
+                            last_active = Instant::now();
+                            ui.set_audio_model_id(worker_model_id.clone(), sample_rate);
+                            ui.set_audio_resident(true);
+                            ui.push_log(
+                                "info",
+                                "memory",
+                                format!("{worker_model_id} loaded in {:.2}s", t0.elapsed().as_secs_f64()),
+                            );
+                        }
+                        Err(e) => {
+                            ui.set_audio_loading(false);
+                            ui.release_vram_owner(3);
+                            ui.push_log("error", "memory", format!("{worker_model_id} load failed: {e:#}"));
+                        }
+                    }
+                } else {
+                    ui.set_audio_loading(false);
+                }
+            }
+            let sleep_ms = if pipe.is_some() { 25 } else { 200 };
+            std::thread::sleep(Duration::from_millis(sleep_ms));
         }
     });
+    init_rx.recv().map_err(|_| anyhow::anyhow!("audio worker init channel dropped"))??;
     Ok(Some(AudioWorkerHandle {
         tx,
         model_id,
