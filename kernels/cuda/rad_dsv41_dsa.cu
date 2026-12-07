@@ -212,7 +212,7 @@ void idx_score_mma_f16_k(
     int score_stride
 ) {
     int c0 = blockIdx.x * 64;
-    int mr0 = blockIdx.y * 4;
+    int mr0 = blockIdx.y * 8;
     int t = threadIdx.x;
     int warp = t >> 5;
     int lane = t & 31;
@@ -222,7 +222,7 @@ void idx_score_mma_f16_k(
     int hg = warp & 1;
 
     int start_pos = d_start_pos ? *d_start_pos : start_pos_val;
-    int mr_max = mr0 + 3;
+    int mr_max = mr0 + 7;
     if (mr_max >= n_rows) mr_max = n_rows - 1;
     int sl_max = start_pos + row_off + mr_max + 1;
     if (sl_max > max_ctx) sl_max = max_ctx;
@@ -248,7 +248,7 @@ void idx_score_mma_f16_k(
     int h_base = hg * 16;
     int k_base = wg * 16;
 
-    for (int sub = 0; sub < 4; ++sub) {
+    for (int sub = 0; sub < 8; ++sub) {
         int local_r = mr0 + sub;
         if (local_r >= n_rows) break;
         int global_r = row_off + local_r;
@@ -1021,7 +1021,7 @@ void rad_cuda_idx_score_topk512_f16(
     for (int r0 = 0; r0 < M; r0 += row_blk) {
         int nr = M - r0;
         if (nr > row_blk) nr = row_blk;
-        dim3 sgrid(c_blks, (nr + 3) / 4);
+        dim3 sgrid(c_blks, (nr + 7) / 8);
         idx_score_mma_f16_k<<<sgrid, 256, 0, stream>>>(
             q_idx, k_cache, w_idx, scores_scratch, r0, nr, start_pos, d_start_pos, max_ctx, comp_ratio, score_stride
         );
@@ -1600,6 +1600,12 @@ extern "C" void rad_cuda_mqa_attn_sink_causal_multi_f16(
     int slot_ctx, int sliding_window, int comp_ratio, float scale,
     int rope_dim, float rope_theta, int rope_orig, cudaStream_t stream
 ) {
+    if ((n_heads % 4) == 0 && (n_heads / 8) * M < 48) {
+        mqa_attn_sink_causal_multi_f16_k<4><<<dim3(n_heads / 4, M), 256, 0, stream>>>(
+            q, k_cache, comp_kv, attn_sink, out, n_heads, d_slot_base, d_pos, slot_ctx, sliding_window, comp_ratio, scale, rope_dim, rope_theta, rope_orig
+        );
+        return;
+    }
     if ((n_heads % 8) == 0) {
         mqa_attn_sink_causal_multi_f16_k<8><<<dim3(n_heads / 8, M), 256, 0, stream>>>(
             q, k_cache, comp_kv, attn_sink, out, n_heads, d_slot_base, d_pos, slot_ctx, sliding_window, comp_ratio, scale, rope_dim, rope_theta, rope_orig
@@ -1671,11 +1677,16 @@ __global__ void mqa_attn_sink_dspark_multi_f16_k(
     __shared__ float s_score[4][HB];
 
     int p = p_start;
+    bool no_wrap = (q0 <= slot_ctx);
     for (; p + 3 < q0; p += 4) {
-        float2 kv0 = __half22float2(__ldg(reinterpret_cast<const half2*>(kc + (size_t)((p + 0) % slot_ctx) * 512) + t));
-        float2 kv1 = __half22float2(__ldg(reinterpret_cast<const half2*>(kc + (size_t)((p + 1) % slot_ctx) * 512) + t));
-        float2 kv2 = __half22float2(__ldg(reinterpret_cast<const half2*>(kc + (size_t)((p + 2) % slot_ctx) * 512) + t));
-        float2 kv3 = __half22float2(__ldg(reinterpret_cast<const half2*>(kc + (size_t)((p + 3) % slot_ctx) * 512) + t));
+        int s0 = no_wrap ? (p + 0) : ((p + 0) % slot_ctx);
+        int s1 = no_wrap ? (p + 1) : ((p + 1) % slot_ctx);
+        int s2 = no_wrap ? (p + 2) : ((p + 2) % slot_ctx);
+        int s3 = no_wrap ? (p + 3) : ((p + 3) % slot_ctx);
+        float2 kv0 = __half22float2(__ldg(reinterpret_cast<const half2*>(kc + (size_t)s0 * 512) + t));
+        float2 kv1 = __half22float2(__ldg(reinterpret_cast<const half2*>(kc + (size_t)s1 * 512) + t));
+        float2 kv2 = __half22float2(__ldg(reinterpret_cast<const half2*>(kc + (size_t)s2 * 512) + t));
+        float2 kv3 = __half22float2(__ldg(reinterpret_cast<const half2*>(kc + (size_t)s3 * 512) + t));
         #pragma unroll
         for (int j = 0; j < HB; ++j) {
             float d0 = fmaf(qx[j], kv0.x, qy[j] * kv0.y);
@@ -1804,6 +1815,12 @@ extern "C" void rad_cuda_mqa_attn_sink_dspark_multi_f16(
     int slot_ctx, int sliding_window, float scale, int rope_dim, float rope_theta, cudaStream_t stream
 ) {
     int total_m = n_users * blk;
+    if ((n_heads % 4) == 0 && (n_heads / 8) * total_m < 48) {
+        mqa_attn_sink_dspark_multi_f16_k<4><<<dim3(n_heads / 4, total_m), 256, 0, stream>>>(
+            q, k_cache, kv_blk, attn_sink, out, n_heads, blk, d_slot_base, d_pos0, slot_ctx, sliding_window, scale, rope_dim, rope_theta
+        );
+        return;
+    }
     if ((n_heads % 8) == 0) {
         mqa_attn_sink_dspark_multi_f16_k<8><<<dim3(n_heads / 8, total_m), 256, 0, stream>>>(
             q, k_cache, kv_blk, attn_sink, out, n_heads, blk, d_slot_base, d_pos0, slot_ctx, sliding_window, scale, rope_dim, rope_theta
@@ -1939,36 +1956,20 @@ void markov_argmax_multi_stage2_k(
     int warp = tid >> 5;
     #pragma unroll
     for (int m = 16; m > 0; m >>= 1) {
-        float ov = __shfl_xor_sync(0xFFFFFFFFu, bv, m);
-        int oi = __shfl_xor_sync(0xFFFFFFFFu, bi, m);
-        if (ov > bv || (ov == bv && oi < bi)) {
-            bv = ov;
-            bi = oi;
-        }
+        float ov = __shfl_xor_sync(0xFFFFFFFFu, bv, m); int oi = __shfl_xor_sync(0xFFFFFFFFu, bi, m);
+        if (ov > bv || (ov == bv && oi < bi)) { bv = ov; bi = oi; }
     }
-    __shared__ float sv[8];
-    __shared__ int si[8];
-    if (lane == 0) {
-        sv[warp] = bv;
-        si[warp] = bi;
-    }
+    __shared__ float sv[8]; __shared__ int si[8];
+    if (lane == 0) { sv[warp] = bv; si[warp] = bi; }
     __syncthreads();
     if (warp == 0) {
-        float gm = (lane < 8) ? sv[lane] : -1e30f;
-        int gi = (lane < 8) ? si[lane] : 0;
+        float gm = (lane < 8) ? sv[lane] : -1e30f; int gi = (lane < 8) ? si[lane] : 0;
         #pragma unroll
         for (int m = 4; m > 0; m >>= 1) {
-            float ov = __shfl_xor_sync(0xFFFFFFFFu, gm, m);
-            int oi = __shfl_xor_sync(0xFFFFFFFFu, gi, m);
-            if (ov > gm || (ov == gm && oi < gi)) {
-                gm = ov;
-                gi = oi;
-            }
+            float ov = __shfl_xor_sync(0xFFFFFFFFu, gm, m); int oi = __shfl_xor_sync(0xFFFFFFFFu, gi, m);
+            if (ov > gm || (ov == gm && oi < gi)) { gm = ov; gi = oi; }
         }
-        if (lane == 0) {
-            out_vals[u] = gm;
-            out_ids[u] = gi;
-        }
+        if (lane == 0) { out_vals[u] = gm; out_ids[u] = gi; }
     }
 }
 
@@ -1980,10 +1981,6 @@ extern "C" void rad_cuda_markov_argmax_multi_f16(
     int n_blks = (vocab_local + 255) / 256;
     if (n_blks > 256) n_blks = 256;
     if (n_blks < 1) n_blks = 1;
-    markov_argmax_multi_stage1_f16_k<<<dim3(n_blks, n_users), 256, 0, stream>>>(
-        logits, markov_head, markov_embed, d_prev_toks, blk_vals, blk_ids, blk, step_j, vocab_local, rank, n_blks
-    );
-    markov_argmax_multi_stage2_k<<<n_users, 256, 0, stream>>>(
-        blk_vals, blk_ids, out_vals, out_ids, n_blks
-    );
+    markov_argmax_multi_stage1_f16_k<<<dim3(n_blks, n_users), 256, 0, stream>>>(logits, markov_head, markov_embed, d_prev_toks, blk_vals, blk_ids, blk, step_j, vocab_local, rank, n_blks);
+    markov_argmax_multi_stage2_k<<<n_users, 256, 0, stream>>>(blk_vals, blk_ids, out_vals, out_ids, n_blks);
 }

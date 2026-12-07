@@ -401,33 +401,11 @@ impl Dsv41Engine {
     }
 
     pub(crate) unsafe fn exl3_proj_swiglu(
-        &self,
-        x: *const c_void,
-        w: &Exl3Linear,
-        gate_in: *const c_void,
-        next_suh: *const c_void,
-        y: *mut c_void,
-        m: i32,
-        swiglu_limit: f32,
-        stream: CudaStream,
+        &self, x: *const c_void, w: &Exl3Linear, gate_in: *const c_void, next_suh: *const c_void,
+        y: *mut c_void, m: i32, swiglu_limit: f32, stream: CudaStream,
     ) {
         cuda_ops::rad_cuda_wht128_pre_mul_f16(x, w.suh.ptr, self.d_xrot.ptr, m, w.k as i32, self.wht_scale, stream);
-        cuda_ops::rad_cuda_exl3_mma_swiglu_f16(
-            self.d_xrot.ptr,
-            w.trellis.ptr,
-            w.svh.ptr,
-            self.d_z_scratch.ptr,
-            gate_in,
-            next_suh,
-            y,
-            m,
-            w.k as i32,
-            w.n as i32,
-            w.bits as i32,
-            self.wht_scale,
-            swiglu_limit,
-            stream,
-        );
+        cuda_ops::rad_cuda_exl3_mma_swiglu_f16(self.d_xrot.ptr, w.trellis.ptr, w.svh.ptr, self.d_z_scratch.ptr, gate_in, next_suh, y, m, w.k as i32, w.n as i32, w.bits as i32, self.wht_scale, swiglu_limit, stream);
     }
 
     pub(crate) unsafe fn exl3_proj_aux(&self, x: *const c_void, w: &Exl3Linear, y: *mut c_void, m: i32, add_to_y: i32, stream: CudaStream) {
@@ -439,33 +417,11 @@ impl Dsv41Engine {
     }
 
     pub(crate) unsafe fn exl3_proj_swiglu_aux(
-        &self,
-        x: *const c_void,
-        w: &Exl3Linear,
-        gate_in: *const c_void,
-        next_suh: *const c_void,
-        y: *mut c_void,
-        m: i32,
-        swiglu_limit: f32,
-        stream: CudaStream,
+        &self, x: *const c_void, w: &Exl3Linear, gate_in: *const c_void, next_suh: *const c_void,
+        y: *mut c_void, m: i32, swiglu_limit: f32, stream: CudaStream,
     ) {
         cuda_ops::rad_cuda_wht128_pre_mul_f16(x, w.suh.ptr, self.d_xrot_aux.ptr, m, w.k as i32, self.wht_scale, stream);
-        cuda_ops::rad_cuda_exl3_mma_swiglu_f16(
-            self.d_xrot_aux.ptr,
-            w.trellis.ptr,
-            w.svh.ptr,
-            self.d_z_aux.ptr,
-            gate_in,
-            next_suh,
-            y,
-            m,
-            w.k as i32,
-            w.n as i32,
-            w.bits as i32,
-            self.wht_scale,
-            swiglu_limit,
-            stream,
-        );
+        cuda_ops::rad_cuda_exl3_mma_swiglu_f16(self.d_xrot_aux.ptr, w.trellis.ptr, w.svh.ptr, self.d_z_aux.ptr, gate_in, next_suh, y, m, w.k as i32, w.n as i32, w.bits as i32, self.wht_scale, swiglu_limit, stream);
     }
 
     unsafe fn enqueue_qkv_proj(
@@ -1040,7 +996,7 @@ impl Dsv41Engine {
         }
         let d = self.cfg.text_config.hidden_size;
         let elems = m * d;
-        rad_cuda::sync_device().map_err(CudaFail)?;
+        rad_cuda::sync_stream(std::ptr::null_mut()).map_err(CudaFail)?;
         if let Some((p, nb)) = pf {
             unsafe { cuda_ops::rad_cuda_l2_prefetch(p, nb, self.aux_stream.stream) };
         }
@@ -1866,7 +1822,7 @@ impl Dsv41Engine {
                         stream,
                     );
                 }
-                rad_cuda::sync_device().map_err(CudaFail)?;
+                rad_cuda::sync_stream(stream).map_err(CudaFail)?;
                 let bvs = self.d_best_val.as_f32_slice();
                 let mut bval = bvs[0];
                 let sum_exp = bvs[1];
@@ -1927,7 +1883,7 @@ impl Dsv41Engine {
             if let Some(ng) = ngram_draft_cfg(history, anchor, max_k, in_edit) {
                 (ng, "ngram")
             } else if self.mtp.is_some() {
-                let n_blk = 3usize;
+                let n_blk = self.dspark_blocks.clamp(1, 3);
                 let mut dcmd = 5u32;
                 comm.broadcast_u32(&mut dcmd)?;
                 let mut dargs = [anchor as u32, n_blk as u32];

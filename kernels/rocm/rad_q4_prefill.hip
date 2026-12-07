@@ -537,11 +537,11 @@ __global__ void rocm_gdn_chunk32_prep_k(
     float sa = ssm_a[hv];
     float dt_b = ssm_dt[hv];
 
-    __shared__ __align__(16) _Float16 sm_k[32][128];
-    __shared__ __align__(16) _Float16 sm_q[32][128];
-    __shared__ _Float16 sm_Th[32][32];
-    __shared__ float sm_A[32][32];
-    __shared__ float sm_T[32][32];
+    __shared__ __align__(16) _Float16 sm_k[32][136];
+    __shared__ __align__(16) _Float16 sm_q[32][136];
+    __shared__ __align__(16) _Float16 sm_Th[32][40];
+    __shared__ float sm_A[32][33];
+    __shared__ float sm_T[32][33];
     __shared__ float sm_g[32];
     __shared__ float sm_G[32];
     __shared__ float sm_beta[32];
@@ -608,12 +608,9 @@ __global__ void rocm_gdn_chunk32_prep_k(
     wmma_f8_v mq = {0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
     for (int kk = 0; kk < 128; kk += 16) {
         wmma_h8_v ak_a, ak_b, mq_a;
-#pragma unroll
-        for (int j = 0; j < 8; ++j) {
-            ak_a[j] = sm_k[m0 + col][kk + half * 8 + j];
-            ak_b[j] = sm_k[n0 + col][kk + half * 8 + j];
-            mq_a[j] = sm_q[m0 + col][kk + half * 8 + j];
-        }
+        *reinterpret_cast<uint4*>(&ak_a) = *reinterpret_cast<const uint4*>(&sm_k[m0 + col][kk + half * 8]);
+        *reinterpret_cast<uint4*>(&ak_b) = *reinterpret_cast<const uint4*>(&sm_k[n0 + col][kk + half * 8]);
+        *reinterpret_cast<uint4*>(&mq_a) = *reinterpret_cast<const uint4*>(&sm_q[m0 + col][kk + half * 8]);
         ak = rad_wmma_f32_16x16x16_f16(ak_a, ak_b, ak);
         mq = rad_wmma_f32_16x16x16_f16(mq_a, ak_b, mq);
     }
@@ -801,11 +798,8 @@ __global__ void rocm_gdn_chunk32_state_wmma_k(
         wmma_f8_v ws_acc = {0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
         for (int kk = 0; kk < 128; kk += 16) {
             wmma_h8_v a, b;
-#pragma unroll
-            for (int j = 0; j < 8; ++j) {
-                a[j] = sm_Sh[m0 + col][kk + half * 8 + j];
-                b[j] = sm_X[n0 + col][kk + half * 8 + j];
-            }
+            *reinterpret_cast<uint4*>(&a) = *reinterpret_cast<const uint4*>(&sm_Sh[m0 + col][kk + half * 8]);
+            *reinterpret_cast<uint4*>(&b) = *reinterpret_cast<const uint4*>(&sm_X[n0 + col][kk + half * 8]);
             ws_acc = rad_wmma_f32_16x16x16_f16(a, b, ws_acc);
         }
         __syncthreads();
@@ -917,7 +911,7 @@ extern "C" int rad_rocm_gdn_recur_chunk32(
         const char* ev = getenv("RAD_GDN_CHUNK");
         enabled = (ev && ev[0] == '0') ? 0 : 1;
     }
-    if (!enabled || head_dim != 128 || b < 64) return 0;
+    if (!enabled || head_dim != 128 || b < 32) return 0;
     int n_chunks = (b + 31) >> 5;
     size_t nhc = (size_t)n_v_heads * (size_t)n_chunks;
     size_t sz_mat = nhc * 4096u * sizeof(_Float16);
@@ -925,13 +919,18 @@ extern "C" int rad_rocm_gdn_recur_chunk32(
     size_t sz_dec = nhc * sizeof(float);
     size_t need = sz_mat * 4u + sz_m + sz_dec + 256u;
     if (need > g_rocm_gdn_scratch_cap) {
+        hipStreamCaptureStatus cst = hipStreamCaptureStatusNone;
+        if (hipStreamIsCapturing(s, &cst) == hipSuccess && cst != hipStreamCaptureStatusNone) return 0;
+        size_t alloc_nhc = (size_t)n_v_heads * (size_t)((n_chunks > 128) ? n_chunks : 128);
+        size_t alloc_need = alloc_nhc * (4096u * 4u + 1024u) * sizeof(_Float16) + alloc_nhc * sizeof(float) + 256u;
+        if (alloc_need < need) alloc_need = need;
         if (g_rocm_gdn_scratch) (void)hipFree(g_rocm_gdn_scratch);
-        if (hipMalloc(&g_rocm_gdn_scratch, need) != hipSuccess) {
+        if (hipMalloc(&g_rocm_gdn_scratch, alloc_need) != hipSuccess) {
             g_rocm_gdn_scratch = nullptr;
             g_rocm_gdn_scratch_cap = 0;
             return 0;
         }
-        g_rocm_gdn_scratch_cap = need;
+        g_rocm_gdn_scratch_cap = alloc_need;
     }
     uint8_t* base = reinterpret_cast<uint8_t*>(g_rocm_gdn_scratch);
     _Float16* W_buf = reinterpret_cast<_Float16*>(base);
@@ -1422,6 +1421,24 @@ extern "C" int rad_llm_hc_down_silu_inject_q4(hipStream_t s, const uint8_t* w_do
     const w_q8_1_blk* xqp = reinterpret_cast<const w_q8_1_blk*>(xq);
     w_q8_1_blk* q8p = reinterpret_cast<w_q8_1_blk*>(q8_out);
     int n_tiles = (n_act + 31) / 32;
+    if (b == 1 && n_tiles < 32 && k_dim >= 2048) {
+        int n_splits = (k_dim >= 4096) ? 8 : 4;
+        size_t need_p = (size_t)n_splits * (size_t)n_act * sizeof(float);
+        if (need_p > g_rocm_hcd_part_cap) {
+            hipStreamCaptureStatus cst = hipStreamCaptureStatusNone;
+            if (!(hipStreamIsCapturing(s, &cst) == hipSuccess && cst != hipStreamCaptureStatusNone)) {
+                size_t alloc_p = need_p > (65536u * sizeof(float)) ? need_p : (65536u * sizeof(float));
+                if (g_rocm_hcd_part) (void)hipFree(g_rocm_hcd_part);
+                if (hipMalloc(&g_rocm_hcd_part, alloc_p) == hipSuccess) g_rocm_hcd_part_cap = alloc_p;
+                else { g_rocm_hcd_part = nullptr; g_rocm_hcd_part_cap = 0; }
+            }
+        }
+        if (g_rocm_hcd_part && need_p <= g_rocm_hcd_part_cap) {
+            rocm_hc_down_splitk_q4_k<<<dim3(n_tiles, n_splits), dim3(512), 0, s>>>(w_down, xqp, g_rocm_hcd_part, n_act, k_dim, n_splits);
+            rocm_hc_down_splitk_reduce_k<<<dim3(n_tiles), dim3(32), 0, s>>>(g_rocm_hcd_part, q8p, inject_g, n_act, low_rank, hc_mult, fused_inject, n_splits);
+            return 0;
+        }
+    }
     if (b >= 2 && b <= 8) {
         dim3 g(n_tiles), bk(512);
         switch (b) {

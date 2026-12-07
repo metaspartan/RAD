@@ -711,38 +711,48 @@ pub fn run_scheduler_loop(
             && active.iter().all(|r| r.mtp_synced && r.pos + 8 < r.ctx_limit);
         if can_multi_mtp {
             let blk = eng.cfg.text_config.dspark_block_size.max(2).min(8);
-            let default_k = if m <= 2 {
-                blk + 1
-            } else if m <= 4 {
-                (blk + 1).min(5)
+            let default_k = if m <= 4 {
+                (blk + 1).min(6)
             } else {
                 (blk + 1).min(4)
             };
             let k_ver = env_multi_k.unwrap_or(default_k).clamp(2, blk + 1);
-            let anchors: Vec<i32> = active.iter().map(|r| r.next_tok).collect();
             let bases: Vec<i32> = active.iter().map(|r| r.base as i32).collect();
             let poss: Vec<i32> = active.iter().map(|r| r.pos as i32).collect();
-            let draft_res = eng.draft_dspark_multi_synced(&anchors, &bases, &poss, step_ctx, k_ver - 1, &mut comm);
-            let mut drafts = match draft_res {
-                Ok(d) => d,
-                Err(e) => {
-                    let msg = format!("{e}");
-                    for req in active.drain(..) {
-                        let _ = req.job.tx.send(ServeEvent::Error(msg.clone()));
-                        metrics.requests_active.fetch_sub(1, Ordering::Relaxed);
-                    }
-                    continue;
+            let mut pre_ngrams: Vec<Option<Vec<i32>>> = Vec::with_capacity(m);
+            let mut all_ng = true;
+            for r in active.iter() {
+                let ng = ngram_draft_cfg(&r.history, r.next_tok, k_ver, false).filter(|v| v.len() >= k_ver);
+                if ng.is_none() {
+                    all_ng = false;
                 }
-            };
-            for (u, r) in active.iter().enumerate() {
-                if let Some(ng) = ngram_draft_cfg(&r.history, r.next_tok, k_ver, false) {
-                    if ng.len() >= k_ver {
-                        drafts[u] = ng[..k_ver].to_vec();
+                pre_ngrams.push(ng);
+            }
+            let drafts = if all_ng {
+                pre_ngrams.into_iter().map(|ng| ng.unwrap()[..k_ver].to_vec()).collect()
+            } else {
+                let anchors: Vec<i32> = active.iter().map(|r| r.next_tok).collect();
+                let draft_res = eng.draft_dspark_multi_synced(&anchors, &bases, &poss, step_ctx, k_ver - 1, &mut comm);
+                let mut d = match draft_res {
+                    Ok(d) => d,
+                    Err(e) => {
+                        let msg = format!("{e}");
+                        for req in active.drain(..) {
+                            let _ = req.job.tx.send(ServeEvent::Error(msg.clone()));
+                            metrics.requests_active.fetch_sub(1, Ordering::Relaxed);
+                        }
                         continue;
                     }
+                };
+                for (u, ng) in pre_ngrams.into_iter().enumerate() {
+                    if let Some(v) = ng {
+                        d[u] = v[..k_ver].to_vec();
+                    } else {
+                        d[u].truncate(k_ver);
+                    }
                 }
-                drafts[u].truncate(k_ver);
-            }
+                d
+            };
             let mut ver_toks = Vec::with_capacity(m * k_ver);
             let mut ver_bases = Vec::with_capacity(m * k_ver);
             let mut ver_pos = Vec::with_capacity(m * k_ver);

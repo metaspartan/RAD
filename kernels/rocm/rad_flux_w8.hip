@@ -1373,7 +1373,7 @@ int rad_rocm_vae_conv2d_w8a8(hipStream_t s, const float* x, const float* weight,
 
 int rad_rocm_gemm_q4_w8a8(hipStream_t s, const uint8_t* W, const void* Xq, float* Y, int n, int k, int B) {
     static int no_w8 = getenv("RAD_NO_W8A8") ? 1 : 0;
-    if (no_w8 || B < 128 || (k & 31) != 0 || (n & 31) != 0) return 0;
+    if (no_w8 || B < 24 || (k & 31) != 0 || (n & 31) != 0) return 0;
     bool cap = rocm_is_capturing(s);
     RocmW8Entry we;
     if (cap) {
@@ -1398,7 +1398,7 @@ int rad_rocm_gemm_q4_w8a8(hipStream_t s, const uint8_t* W, const void* Xq, float
 
 int rad_rocm_gemm_q8_w8a8(hipStream_t s, const uint8_t* W, const void* Xq, float* Y, int n, int k, int B) {
     static int no_w8 = getenv("RAD_NO_W8A8") ? 1 : 0;
-    if (no_w8 || B < 128 || (k & 31) != 0 || (n & 31) != 0) return 0;
+    if (no_w8 || B < 24 || (k & 31) != 0 || (n & 31) != 0) return 0;
     bool cap = rocm_is_capturing(s);
     RocmW8Entry we;
     if (cap) {

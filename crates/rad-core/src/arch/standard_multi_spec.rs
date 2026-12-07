@@ -376,7 +376,7 @@ impl StandardLlm {
             if self.can_screen_lm_head(1) {
                 if let Some(ref head) = self.lm_head {
                     let n_embd_i = n_embd as i32;
-                    let max_ch = if b >= 17 && unsafe { ops_ext::rad_llm_moe_nvfp4_supported() != 0 } { 48usize } else { 16usize };
+                    let max_ch = if b >= 17 && !cfg!(target_os = "macos") { 64usize } else { 16usize };
                     let skip_out_norm = self.hc.as_ref().map(|h| h.out_norm.is_some()).unwrap_or(false);
                     let head_q8_ready = !cfg!(target_os = "macos") && skip_out_norm && !self.rot_lm_head && matches!(head.fmt, LinearFormat::Q4_0 | LinearFormat::Q8_0);
                     let same_params = |a: Option<(f32, i32, f32, f32, u64)>, c: Option<(f32, i32, f32, f32, u64)>| -> bool {
@@ -1051,7 +1051,7 @@ impl StandardLlm {
         if screen_in_body {
             if let Some(ref head) = self.lm_head {
                 let mut ok = true;
-                let max_ch = if b >= 17 && unsafe { ops_ext::rad_llm_moe_nvfp4_supported() != 0 } { 48usize } else { 16usize };
+                let max_ch = if b >= 17 && !cfg!(target_os = "macos") { 64usize } else { 16usize };
                 let mut r_off = 0usize;
                 while r_off < b {
                     let take = (b - r_off).min(max_ch);

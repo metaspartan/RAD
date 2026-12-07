@@ -911,7 +911,7 @@ impl Dsv41Engine {
                     stream,
                 );
             }
-            rad_cuda::sync_device().map_err(CudaFail)?;
+            rad_cuda::sync_stream(stream).map_err(CudaFail)?;
             let mut bvals = self.d_best_val.as_f32_slice()[..n_users].to_vec();
             let mut bids: Vec<i32> = unsafe { std::slice::from_raw_parts(self.d_best_id.ptr as *const i32, n_users) }.to_vec();
             for id in &mut bids {

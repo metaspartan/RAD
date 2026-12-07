@@ -69,13 +69,14 @@ static bool qsa_ensure_union(hipStream_t s, size_t n_grps) {
     if (g_qsa_union && g_qsa_union_cnt && g_qsa_union_grps >= n_grps) return true;
     hipStreamCaptureStatus cap_st = hipStreamCaptureStatusNone;
     if (hipStreamIsCapturing(s, &cap_st) == hipSuccess && cap_st != hipStreamCaptureStatusNone) return false;
+    (void)hipStreamSynchronize(s);
     if (g_qsa_union) (void)hipFree(g_qsa_union);
     if (g_qsa_union_cnt) (void)hipFree(g_qsa_union_cnt);
     size_t ag = n_grps < 256u ? 256u : n_grps;
     if (hipMalloc(&g_qsa_union, ag * 4096u * sizeof(uint32_t)) != hipSuccess) {
         g_qsa_union = nullptr; g_qsa_union_cnt = nullptr; g_qsa_union_grps = 0; return false;
     }
-    if (hipMalloc(&g_qsa_union_cnt, ag * sizeof(int)) != hipSuccess) {
+    if (hipMalloc(&g_qsa_union_cnt, ag * 4u * sizeof(int)) != hipSuccess) {
         (void)hipFree(g_qsa_union);
         g_qsa_union = nullptr; g_qsa_union_cnt = nullptr; g_qsa_union_grps = 0; return false;
     }
@@ -1609,6 +1610,78 @@ __global__ void rad_qsa_gqa_reduce_dh256_k(
 }
 
 
+__global__ void rad_qsa_group_union2_k(
+    const int* __restrict__ top_blocks,
+    const int* __restrict__ n_sel,
+    uint32_t* __restrict__ out_union,
+    int* __restrict__ out_union_cnt,
+    int b_cnt, int top_k_blocks
+) {
+    int grp = blockIdx.x;
+    int t0 = grp * 2;
+    if (t0 >= b_cnt) return;
+    int ng = min(2, b_cnt - t0);
+    int tid = threadIdx.x;
+
+    __shared__ uint32_t sm_ht[2048];
+    __shared__ uint32_t sm_cnt;
+    __shared__ int sm_any_dense;
+
+    if (tid == 0) {
+        sm_cnt = 0u;
+        sm_any_dense = 0;
+        for (int g = 0; g < ng; ++g) {
+            if (n_sel[t0 + g] <= 0) sm_any_dense = 1;
+        }
+    }
+    __syncthreads();
+    if (sm_any_dense) {
+        if (tid == 0) out_union_cnt[grp] = -1;
+        return;
+    }
+
+    for (int i = tid; i < 2048; i += 256) sm_ht[i] = 0xFFFFFFFFu;
+    __syncthreads();
+
+    int total = ng * top_k_blocks;
+    for (int idx = tid; idx < total; idx += 256) {
+        int g = idx / top_k_blocks;
+        int k = idx - g * top_k_blocks;
+        uint32_t blk = (uint32_t)top_blocks[(size_t)(t0 + g) * (size_t)top_k_blocks + (size_t)k];
+        uint32_t key_hi = blk << 8;
+        uint32_t bit = 1u << (uint32_t)g;
+        uint32_t slot = (blk * 2654435761u) & 2047u;
+        for (int step = 0; step < 2048; ++step) {
+            uint32_t cur = sm_ht[slot];
+            if ((cur & 0xFFFFFF00u) == key_hi) {
+                atomicOr(&sm_ht[slot], bit);
+                break;
+            }
+            if (cur == 0xFFFFFFFFu) {
+                uint32_t prev = atomicCAS(&sm_ht[slot], 0xFFFFFFFFu, key_hi | bit);
+                if (prev == 0xFFFFFFFFu) break;
+                if ((prev & 0xFFFFFF00u) == key_hi) {
+                    atomicOr(&sm_ht[slot], bit);
+                    break;
+                }
+            }
+            slot = (slot + 1u) & 2047u;
+        }
+    }
+    __syncthreads();
+
+    uint32_t* dst = out_union + (size_t)grp * 1024u;
+    for (int i = tid; i < 2048; i += 256) {
+        uint32_t v = sm_ht[i];
+        if (v != 0xFFFFFFFFu) {
+            uint32_t p = atomicAdd(&sm_cnt, 1u);
+            if (p < 1024u) dst[p] = v;
+        }
+    }
+    __syncthreads();
+    if (tid == 0) out_union_cnt[grp] = (int)(sm_cnt < 1024u ? sm_cnt : 1024u);
+}
+
 extern "C" int rad_qsa_build_union8(
     hipStream_t s, const int* top_blocks, const int* n_sel,
     int b, int top_k_blocks, const uint32_t** out_u, const int** out_ucnt
@@ -1616,6 +1689,20 @@ extern "C" int rad_qsa_build_union8(
     int n_grps = (b + 7) / 8;
     if (n_grps <= 0 || top_k_blocks > 512 || !qsa_ensure_union(s, (size_t)n_grps)) return 1;
     rad_qsa_group_union8_k<<<dim3(n_grps), dim3(256), 0, s>>>(
+        top_blocks, n_sel, g_qsa_union, g_qsa_union_cnt, b, top_k_blocks);
+    *out_u = g_qsa_union;
+    *out_ucnt = g_qsa_union_cnt;
+    return 0;
+}
+
+extern "C" int rad_qsa_build_union2(
+    hipStream_t s, const int* top_blocks, const int* n_sel,
+    int b, int top_k_blocks, const uint32_t** out_u, const int** out_ucnt
+) {
+    int n_grps = (b + 1) / 2;
+    int need_u8 = (n_grps + 3) / 4;
+    if (n_grps <= 0 || top_k_blocks > 512 || !qsa_ensure_union(s, (size_t)need_u8)) return 1;
+    rad_qsa_group_union2_k<<<dim3(n_grps), dim3(256), 0, s>>>(
         top_blocks, n_sel, g_qsa_union, g_qsa_union_cnt, b, top_k_blocks);
     *out_u = g_qsa_union;
     *out_ucnt = g_qsa_union_cnt;
@@ -1743,8 +1830,8 @@ extern "C" int rad_llm_gqa_qsa_f16(
     if (gqa == 8 && top_k_blocks <= 512 && qsa_ensure_union(s, (size_t)n_grps)) {
         rad_qsa_group_union8_k<<<dim3(n_grps), dim3(256), 0, s>>>(
             top_blocks, n_sel, g_qsa_union, g_qsa_union_cnt, b, top_k_blocks);
-        if (b <= 16) {
-            int n_splits = 32;
+        if (b <= 128) {
+            int n_splits = (b <= 16) ? 32 : ((b <= 32) ? 16 : 8);
             size_t need_ml = (size_t)b * (size_t)n_head * (size_t)n_splits;
             if (!qsa_ensure_splitk(s, need_ml, need_ml * 256u)) return 1;
             rad_qsa_gqa_f16_union8_dh256_k<true><<<dim3(n_head_kv, n_grps, n_splits), dim3(256), 0, s>>>(

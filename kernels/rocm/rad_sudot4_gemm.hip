@@ -1254,7 +1254,7 @@ extern "C" int rad_rocm_gemm_q8_w8a8(hipStream_t s, const uint8_t* W, const void
 extern "C" int rad_rocm_try_gemm_q6_lm_head(hipStream_t s, const uint8_t* W, const void* Xq, float* Y, int n, int k, int B);
 
 extern "C" int rad_gemm_q8_0_sudot4(hipStream_t s, const uint8_t* W, const void* Xq, float* Y, int n, int k, int B) {
-    if (B >= 128 && (k & 31) == 0 && (n & 31) == 0 && rad_rocm_gemm_q8_w8a8(s, W, Xq, Y, n, k, B)) {
+    if (B >= 24 && (k & 31) == 0 && (n & 31) == 0 && rad_rocm_gemm_q8_w8a8(s, W, Xq, Y, n, k, B)) {
         return 0;
     }
     if (rad_rocm_try_gemm_q6_lm_head(s, W, Xq, Y, n, k, B)) {

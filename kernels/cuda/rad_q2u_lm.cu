@@ -282,101 +282,103 @@ __global__ void cu_q2u_screen_topk_k(
     }
 }
 
-__global__ void cu_q2u_screen_topk_chunk32_k(
-    const uint8_t* __restrict__ q2w,
-    const q8_1_blk_q2u* __restrict__ xq,
-    float* __restrict__ cand_scores,
-    int* __restrict__ cand_ids,
-    float* __restrict__ tile_max,
-    float* __restrict__ tile_sum,
+__global__ void cu_q2u_screen_topk_mma_k(
+    const uint8_t* __restrict__ q2w, const q8_1_blk_q2u* __restrict__ xq,
+    float* __restrict__ cand_scores, int* __restrict__ cand_ids,
+    float* __restrict__ tile_max, float* __restrict__ tile_sum,
     int n_eff, int nblk, int n_tiles, int b_act)
 {
-    int m_base = (int)blockIdx.x * 32;
-    int tile = (int)blockIdx.y;
-    int row_base = tile * 32;
-    if (m_base >= b_act || row_base >= n_eff) return;
-    int m_cnt = min(32, b_act - m_base);
-    int tid = threadIdx.x;
-    int wid = tid >> 5;
-    int lane = tid & 31;
+    int tile = (int)blockIdx.x, row_base = tile * 32;
+    if (row_base >= n_eff) return;
+    int tid = threadIdx.x, wid = tid >> 5, lane = tid & 31, rw = wid & 1, mw = wid >> 1;
+    int group = lane >> 2, t4 = lane & 3, n_mg_tot = (b_act + 7) >> 3;
+    int n_mg = (mw < n_mg_tot ? 1 : 0) + (mw + 4 < n_mg_tot ? 1 : 0);
     size_t rbytes = cu_q2u_row_bytes(nblk);
-
-    int r0 = min(row_base + wid * 2 + 0, n_eff - 1);
-    int r1 = min(row_base + wid * 2 + 1, n_eff - 1);
-    const uint8_t* rp0 = q2w + (size_t)r0 * rbytes;
-    const uint8_t* rp1 = q2w + (size_t)r1 * rbytes;
-    const uint2* wq0 = reinterpret_cast<const uint2*>(rp0);
-    const uint2* wq1 = reinterpret_cast<const uint2*>(rp1);
-    const __half* wd0 = reinterpret_cast<const __half*>(rp0 + (size_t)nblk * 8u);
-    const __half* wd1 = reinterpret_cast<const __half*>(rp1 + (size_t)nblk * 8u);
-
-    float a0[32] = {}, a1[32] = {};
+    float acc[2][4] = {{0}};
     __shared__ union {
-        q8_1_blk_q2u smx[32][32];
-        float sm_sc[32][33];
+        struct { uint2 wq[32][17]; __half wd[32][18]; int32_t xq[4][64][8]; float xd[4][64]; float x15s[4][64]; } blk;
+        float sm_sc[64][33];
     } sm;
-    for (int b0 = 0; b0 < nblk; b0 += 32) {
-        int bi = b0 + lane;
-        for (int lm = wid; lm < m_cnt; lm += 16) {
-            if (bi < nblk) sm.smx[lm][lane] = xq[(size_t)(m_base + lm) * nblk + bi];
+    int w_col = tid & 15, w_row0 = tid >> 4, lane_w = tid & 7, slot0 = tid >> 3, sh = t4 * 2;
+    int gr0 = min(row_base + w_row0, n_eff - 1), gr1 = min(row_base + w_row0 + 16, n_eff - 1);
+    const uint8_t *rp_l0 = q2w + (size_t)gr0 * rbytes, *rp_l1 = q2w + (size_t)gr1 * rbytes;
+    int r0_loc = rw * 16 + group, r1_loc = r0_loc + 8;
+    for (int b16 = 0; b16 < nblk; b16 += 16) {
+        int nb16 = min(16, nblk - b16);
+        if (w_col < nb16) {
+            sm.blk.wq[w_row0][w_col] = reinterpret_cast<const uint2*>(rp_l0)[b16 + w_col];
+            sm.blk.wd[w_row0][w_col] = reinterpret_cast<const __half*>(rp_l0 + (size_t)nblk * 8u)[b16 + w_col];
+            sm.blk.wq[w_row0 + 16][w_col] = reinterpret_cast<const uint2*>(rp_l1)[b16 + w_col];
+            sm.blk.wd[w_row0 + 16][w_col] = reinterpret_cast<const __half*>(rp_l1 + (size_t)nblk * 8u)[b16 + w_col];
         }
-        __syncthreads();
-        if (bi < nblk) {
-            uint2 q0 = wq0[bi], q1 = wq1[bi];
-            float d0 = __half2float(wd0[bi]), d1 = __half2float(wd1[bi]);
-#pragma unroll
-            for (int lm = 0; lm < 32; ++lm) {
-                if (lm < m_cnt) {
-                    const q8_1_blk_q2u& xb = sm.smx[lm][lane];
-                    a0[lm] += cu_q2u_dot_blk(q0, d0, xb);
-                    a1[lm] += cu_q2u_dot_blk(q1, d1, xb);
+        for (int sub = 0; sub < nb16; sub += 4) {
+            int nb = min(4, nb16 - sub), tot = nb * b_act;
+            for (int s = slot0; s < tot; s += 32) {
+                int bb = s / b_act, m = s - bb * b_act;
+                const q8_1_blk_q2u& xb = xq[(size_t)m * nblk + (b16 + sub + bb)];
+                sm.blk.xq[bb][m][lane_w] = reinterpret_cast<const int32_t*>(xb.q)[lane_w];
+                if (lane_w == 0) { float d = xb.d; sm.blk.xd[bb][m] = d; sm.blk.x15s[bb][m] = -1.5f * d * (float)xb.s; }
+            }
+            __syncthreads();
+            if (n_mg > 0) {
+                for (int bb = 0; bb < nb; ++bb) {
+                    uint2 qw0 = sm.blk.wq[r0_loc][sub + bb], qw1 = sm.blk.wq[r1_loc][sub + bb];
+                    float dw0 = __half2float(sm.blk.wd[r0_loc][sub + bb]), dw1 = __half2float(sm.blk.wd[r1_loc][sub + bb]);
+                    uint32_t a0 = (qw0.x >> sh) & 0x03030303u, a2 = (qw0.y >> sh) & 0x03030303u;
+                    uint32_t a1 = (qw1.x >> sh) & 0x03030303u, a3 = (qw1.y >> sh) & 0x03030303u;
+                    for (int mg = 0; mg < n_mg; ++mg) {
+                        int gm = (mw + mg * 4) * 8, tm = gm + group;
+                        uint32_t b0_r = (tm < b_act) ? (uint32_t)sm.blk.xq[bb][tm][t4] : 0u;
+                        uint32_t b1_r = (tm < b_act) ? (uint32_t)sm.blk.xq[bb][tm][4 + t4] : 0u;
+                        int c0 = 0, c1 = 0, c2 = 0, c3 = 0;
+#if __CUDA_ARCH__ >= 800
+                        asm volatile("mma.sync.aligned.m16n8k32.row.col.s32.s8.s8.s32 {%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};"
+                            : "+r"(c0), "+r"(c1), "+r"(c2), "+r"(c3) : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0_r), "r"(b1_r));
+#else
+                        int om0_f = gm + t4 * 2;
+                        for (int k4 = 0; k4 < 4; ++k4) {
+                            uint32_t w0l = (qw0.x >> (k4 * 2)) & 0x03030303u, w0h = (qw0.y >> (k4 * 2)) & 0x03030303u;
+                            uint32_t w1l = (qw1.x >> (k4 * 2)) & 0x03030303u, w1h = (qw1.y >> (k4 * 2)) & 0x03030303u;
+                            if (om0_f < b_act) { c0 = __dp4a((int32_t)w0l, sm.blk.xq[bb][om0_f][k4], c0); c0 = __dp4a((int32_t)w0h, sm.blk.xq[bb][om0_f][4 + k4], c0); c2 = __dp4a((int32_t)w1l, sm.blk.xq[bb][om0_f][k4], c2); c2 = __dp4a((int32_t)w1h, sm.blk.xq[bb][om0_f][4 + k4], c2); }
+                            if (om0_f + 1 < b_act) { c1 = __dp4a((int32_t)w0l, sm.blk.xq[bb][om0_f + 1][k4], c1); c1 = __dp4a((int32_t)w0h, sm.blk.xq[bb][om0_f + 1][4 + k4], c1); c3 = __dp4a((int32_t)w1l, sm.blk.xq[bb][om0_f + 1][k4], c3); c3 = __dp4a((int32_t)w1h, sm.blk.xq[bb][om0_f + 1][4 + k4], c3); }
+                        }
+#endif
+                        int om0 = gm + t4 * 2;
+                        float xd0 = (om0 < b_act) ? sm.blk.xd[bb][om0] : 0.0f, xs0 = (om0 < b_act) ? sm.blk.x15s[bb][om0] : 0.0f;
+                        float xd1 = (om0 + 1 < b_act) ? sm.blk.xd[bb][om0 + 1] : 0.0f, xs1 = (om0 + 1 < b_act) ? sm.blk.x15s[bb][om0 + 1] : 0.0f;
+                        acc[mg][0] = fmaf(dw0, fmaf((float)c0, xd0, xs0), acc[mg][0]); acc[mg][1] = fmaf(dw0, fmaf((float)c1, xd1, xs1), acc[mg][1]);
+                        acc[mg][2] = fmaf(dw1, fmaf((float)c2, xd0, xs0), acc[mg][2]); acc[mg][3] = fmaf(dw1, fmaf((float)c3, xd1, xs1), acc[mg][3]);
+                    }
                 }
             }
+            __syncthreads();
         }
-        __syncthreads();
     }
-
-#pragma unroll
-    for (int lm = 0; lm < 32; ++lm) {
-        if (lm < m_cnt) {
-            float v0 = cu_q2u_warp_sum(a0[lm]);
-            float v1 = cu_q2u_warp_sum(a1[lm]);
-            if (lane == 0) {
-                sm.sm_sc[lm][wid * 2 + 0] = v0;
-                sm.sm_sc[lm][wid * 2 + 1] = v1;
-            }
-        }
+    for (int mg = 0; mg < n_mg; ++mg) {
+        int om0 = (mw + mg * 4) * 8 + t4 * 2;
+        if (om0 < b_act) { sm.sm_sc[om0][r0_loc] = acc[mg][0]; sm.sm_sc[om0][r1_loc] = acc[mg][2]; }
+        if (om0 + 1 < b_act) { sm.sm_sc[om0 + 1][r0_loc] = acc[mg][1]; sm.sm_sc[om0 + 1][r1_loc] = acc[mg][3]; }
     }
     __syncthreads();
-
-    for (int lm = wid; lm < m_cnt; lm += 16) {
-        int m = m_base + lm;
-        int r = row_base + lane;
-        bool valid = (r < n_eff);
-        float v = valid ? sm.sm_sc[lm][lane] : -1e30f;
-        float b1 = v;
-        int i1 = lane;
+    for (int m = wid; m < b_act; m += 8) {
+        int r = row_base + lane; bool valid = (r < n_eff);
+        float v = valid ? sm.sm_sc[m][lane] : -1e30f; float b1 = v; int i1 = lane;
 #pragma unroll
         for (int off = 16; off > 0; off >>= 1) {
-            float ov = __shfl_xor_sync(0xffffffffu, b1, off);
-            int oi = __shfl_xor_sync(0xffffffffu, i1, off);
+            float ov = __shfl_xor_sync(0xffffffffu, b1, off); int oi = __shfl_xor_sync(0xffffffffu, i1, off);
             if (ov > b1 || (ov == b1 && oi < i1)) { b1 = ov; i1 = oi; }
         }
         float tsum = cu_q2u_warp_sum(valid ? expf(v - b1) : 0.0f);
-        float b2 = (valid && lane != i1) ? v : -1e30f;
-        int i2 = (valid && lane != i1) ? lane : i1;
+        float b2 = (valid && lane != i1) ? v : -1e30f; int i2 = (valid && lane != i1) ? lane : i1;
 #pragma unroll
         for (int off = 16; off > 0; off >>= 1) {
-            float ov = __shfl_xor_sync(0xffffffffu, b2, off);
-            int oi = __shfl_xor_sync(0xffffffffu, i2, off);
+            float ov = __shfl_xor_sync(0xffffffffu, b2, off); int oi = __shfl_xor_sync(0xffffffffu, i2, off);
             if (ov > b2 || (ov == b2 && oi < i2)) { b2 = ov; i2 = oi; }
         }
         if (lane == 0) {
             size_t base = ((size_t)m * (size_t)n_tiles + (size_t)tile) * 2u;
-            cand_scores[base + 0] = b1;
-            cand_ids[base + 0] = row_base + i1;
-            cand_scores[base + 1] = b2;
-            cand_ids[base + 1] = row_base + i2;
+            cand_scores[base + 0] = b1; cand_ids[base + 0] = row_base + i1;
+            cand_scores[base + 1] = b2; cand_ids[base + 1] = row_base + i2;
             tile_max[(size_t)m * (size_t)n_tiles + (size_t)tile] = b1;
             tile_sum[(size_t)m * (size_t)n_tiles + (size_t)tile] = tsum;
         }
@@ -791,14 +793,14 @@ extern "C" int rad_llm_lm_head_screen_sample(
         const char* ev = getenv("RAD_SCREEN_LM_HEAD");
         enabled = (ev && ev[0] == '0') ? 0 : 1;
     }
-    if (!enabled || w_fmt != 8 || n_vocab < 65536 || (k_dim & 31) != 0 || b < 0 || b > 48) {
+    if (!enabled || w_fmt != 8 || n_vocab < 65536 || (k_dim & 31) != 0 || b < 0 || b > 64) {
         return 1;
     }
     if (b == 0) {
         CudaQ2uEntry* e = cu_q2u_get(s, w_exact, n_vocab, k_dim);
         if (!e || !e->q2_full) return 1;
-        size_t big_tiles = (size_t)((n_vocab + 15) / 16);
-        return cu_q2u_ensure_scratch(s, (size_t)48u * big_tiles) ? 0 : 1;
+        size_t big_tiles = (size_t)((n_vocab + 31) / 32);
+        return cu_q2u_ensure_scratch(s, (size_t)64u * big_tiles) ? 0 : 1;
     }
     if (!xq) return 1;
     CudaQ2uEntry* e = cu_q2u_get(s, w_exact, n_vocab, k_dim);
@@ -817,7 +819,7 @@ extern "C" int rad_llm_lm_head_screen_sample(
     }
     int n_tiles = (n_eff + 31) / 32;
     size_t big_tiles = (size_t)((n_vocab + 31) / 32);
-    size_t need_tiles = (size_t)48u * big_tiles;
+    size_t need_tiles = (size_t)64u * big_tiles;
     if ((size_t)b * (size_t)n_tiles > need_tiles) need_tiles = (size_t)b * (size_t)n_tiles;
     CudaQ2uScratch* sc = cu_q2u_ensure_scratch(s, need_tiles);
     if (!sc) return 1;
@@ -826,7 +828,7 @@ extern "C" int rad_llm_lm_head_screen_sample(
     dim3 g(n_tiles, 1);
     dim3 th(256);
     if (b > 16) {
-        cu_q2u_screen_topk_chunk32_k<<<dim3((b + 31) / 32, n_tiles), dim3(512), 0, s>>>(w_use, xqb, sc->cand_scores, sc->cand_ids, sc->tile_max, sc->tile_sum, n_eff, nblk, n_tiles, b);
+        cu_q2u_screen_topk_mma_k<<<dim3(n_tiles), dim3(256), 0, s>>>(w_use, xqb, sc->cand_scores, sc->cand_ids, sc->tile_max, sc->tile_sum, n_eff, nblk, n_tiles, b);
     } else switch (b) {
         case 1: cu_q2u_screen_topk_k<1><<<g, th, 0, s>>>(w_use, xqb, sc->cand_scores, sc->cand_ids, sc->tile_max, sc->tile_sum, n_eff, nblk, n_tiles); break;
         case 2: cu_q2u_screen_topk_k<2><<<g, th, 0, s>>>(w_use, xqb, sc->cand_scores, sc->cand_ids, sc->tile_max, sc->tile_sum, n_eff, nblk, n_tiles); break;

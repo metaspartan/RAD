@@ -2,6 +2,22 @@
 
 All notable changes to RAD are documented in this file.
 
+## [v0.67.0]
+
+### Highlights
+- **AMD RDNA4 (`gfx1201`) ROCm HIP Qwen4-35B-A3B Prefill, Decode & Multi-User Speedups**:
+  - **2-Token Group TQ3 Sparse QSA Attention (`rad_qsa_tq.hip`, `rad_qsa.hip`)**: Added `rad_qsa_gqa_tq_qg2_dh256_k` (`128` threads, `QG=2`) with `rad_qsa_group_union2_k`, coalesced wave-loads + `__shfl` for `k_tq`/`v_tq`, eliminated 32-way LDS bank conflicts on `sm_u.vt[288][16]`, and extended Split-K FP16 & TQ3 QSA up to `b <= 128`.
+  - **Single-Pass Chunk-32 Q2U Screening & Fused Multi-User ROCm Kernels (`rad_q2u_lm.hip`, `rad_ubtree.hip`)**: Extended single-pass `rad_q2u_screen_topk_chunk32_k` up to `b <= 64`, added fused multi-user `rad_llm_qk_norm_rope_kv_multi`, `rad_llm_gdn_recur_chain_multi_roll`, `rad_llm_gdn_recur_chain_multi`, and `rad_llm_gdn_commit_path_multi`.
+  - **Vectorized HC Collapse, Fused HC4 Prefill & Lowered RDNA4 WMMA Thresholds (`rad_q4hc_moe.hip`, `rad_q4_prefill.hip`, `rad_sudot4_gemm.hip`, `rad_flux_w8.hip`)**: Vectorized `rad_llm_hc_mean_collapse_q8_k` (`float4` + `qm_store_q8_1_quad`), added single-block `hc_mult==4` `rad_llm_hc4_inject_rmsnorm_q8_k` for prefill (`b >= 64`), padded LDS in `rocm_gdn_chunk32_prep_k` with `uint4` loads and `hipStreamIsCapturing` safety, wired `rocm_hc_down_splitk_q4_k` at `b == 1`, and lowered W8A8 WMMA thresholds from `128` to `24`.
+  - **Verified R9700 (`gfx1201`, `--ctx 262144 --kv-cache tq3`, DFlash2) Gains**: Single-user code decode up to `314.5` peak / `235.1` avg pred tok/s (vs `198.1` baseline, `+19%` avg / `+59%` peak), `32K` cold prefill `4,349.5 tok/s` (`+6.0%` over `4,103.9`), `C4` aggregate `329.9-355.4 tok/s` (`+40% to +51%` over `235.8`), and `C8` aggregate `358.2-370.6 tok/s`.
+- **Dual-Node DeepSeek (`rad-dsv41`) RDMA, DSA & DSpark MTP Speedups**:
+  - **Adaptive DSpark Block Count (`crates/rad-dsv41/src/engine.rs`)**: Replaced hardcoded `n_blk = 3` with adaptive `self.dspark_blocks.clamp(1, 3)` during single-user MTP drafting, driving single-user decode from `25.6 tok/s` to `43.0-48.6 tok/s` (`+68% to +90%`).
+  - **Stream-Scoped RDMA Synchronization & Multi-User Scheduling (`engine.rs`, `multi.rs`, `sched.rs`)**: Replaced full-device `sync_device()` barriers with `sync_stream(stream)` in branch exchanges and DSpark argmax so RoCE v2 RDMA exchanges no longer stall on `aux_stream` L2 prefetches; added n-gram pre-check to skip GPU draft + RDMA argmax when all active users match n-grams; tuned multi-user `default_k` (`m <= 4 -> 6`, `m > 4 -> 4`).
+  - **DSA & MQA Attention Kernels (`rad_dsv41_dsa.cu`)**: Widened `idx_score_mma_f16_k` from `4` to `8` queries/CTA (`2x` less `k_cache` DRAM traffic, lifting `5.6K` prefill from `1,203.2` to `1,233.7 tok/s`), eliminated runtime `% slot_ctx` modulo divisions when `q0 <= slot_ctx`, and added `HB = 4` CTA dispatch when `(n_heads / 8) * M < 48` for low-CTA multi-user batches.
+- **Blackwell (`sm_121a`) Coalesced INT8 Tensor Core Q2U LM-Head Screening (`rad_q2u_lm.cu`, `ubtree_multi.rs`, `standard_multi_spec.rs`)**:
+  - Replaced DP4A `cu_q2u_screen_topk_chunk32_k` with 256-thread 8-warp hardware INT8 Tensor Core `cu_q2u_screen_topk_mma_k` (`mma.sync.aligned.m16n8k32.row.col.s32.s8.s8.s32` with 128-byte coalesced shared-memory `q2w` tile loads) and raised single-pass screening cap from `48` to `64` tokens.
+  - **Verified DGX Spark (`GB10`, Zero Env Vars) Results**: `C8` aggregate jumped from `320.50` to `344.62` median / `372.7` peak tok/s (`+24.1 tok/s`), `C2` `178.40` tok/s, staggered `C4` improved to `21.23s` median / `21.00s` best (`0.69s` max gap), and cold prefill reached `6,450 / 6,213 / 6,069 / 5,758 / 5,212 tok/s` across `8K`-`262K` (`7.00M tok/s` warm replay at `262K`) with `24/24` 2-hop needles, `15/15` decode gates, and `20.0/20.0` fidelity.
+
 ## [v0.66.0]
 
 ### Highlights
