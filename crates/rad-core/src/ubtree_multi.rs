@@ -222,7 +222,7 @@ impl UBTreeDrafter {
             Some(dv) => (2i32, dv.packed_len()),
             None => (0i32, 0usize),
         };
-        let max_ch = if unsafe { ops_ext::rad_llm_moe_nvfp4_supported() != 0 } { 32usize } else { 16usize };
+        let max_ch = if unsafe { ops_ext::rad_llm_moe_nvfp4_supported() != 0 } { 48usize } else { 16usize };
         let chunk_rows = (max_ch / depth_count.max(1)).max(1) * depth_count;
         let mut r_off = 0usize;
         while r_off < n_pred {
@@ -311,7 +311,9 @@ impl UBTreeDrafter {
 
         let _ = self.ensure_draft_vocab(target);
         let can_screen = target.can_screen_lm_head(1);
+        let is_contig = seqs.iter().enumerate().all(|(i, &sq)| sq == i);
         let can_graph = !cfg!(target_os = "macos")
+            && is_contig
             && can_screen
             && std::env::var("RAD_MULTI_GRAPH").map(|v| v != "0").unwrap_or(true)
             && std::env::var("RAD_NO_GRAPH").map(|v| v != "1").unwrap_or(true);

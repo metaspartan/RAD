@@ -277,11 +277,11 @@ struct StdPrefillSlot {
     grammar: Option<JsonGrammarState>,
 }
 
-struct PrefixEntry {
-    salt: u64,
-    target: StdPrefixSnap,
-    mtp: Option<MtpPrefixSnap>,
-    ubt: Option<UbtPrefixSnap>,
+pub(crate) struct PrefixEntry {
+    pub(crate) salt: u64,
+    pub(crate) target: StdPrefixSnap,
+    pub(crate) mtp: Option<MtpPrefixSnap>,
+    pub(crate) ubt: Option<UbtPrefixSnap>,
 }
 
 fn find_system_checkpoint(prompt_ids: &[i32], stop_ids: &[i32]) -> Option<usize> {
@@ -356,7 +356,8 @@ fn pick_prefix_entry<'a>(
     best
 }
 
-fn push_sys_snap(sys_snaps: &mut Vec<PrefixEntry>, entry: PrefixEntry) {
+fn push_sys_snap(sys_snaps: &mut Vec<PrefixEntry>, entry: PrefixEntry, mf: Option<&rad_core::SharedMFlashKv>) {
+    crate::mflash_hook::mflash_store_entry(mf, &entry);
     if let Some(pos) = sys_snaps.iter().position(|e| e.salt == entry.salt && e.target.tokens == entry.target.tokens) {
         sys_snaps[pos] = entry;
         return;
@@ -443,7 +444,7 @@ fn load_std_engine_bundle(spec: &StdReloadSpec, want_seqs: usize) -> anyhow::Res
     if max_seqs >= 4 && engine.cfg.n_expert >= 64 {
         engine.warm_multi_graphs(&[4, 8]);
         if let Some(ref mut dr) = ubtree {
-            engine.warm_multi_verify_graphs(dr, &[(2, 6), (4, 5), (4, 4), (8, 4)]);
+            engine.warm_multi_verify_graphs(dr, &[(2, 6), (4, 2), (4, 4), (4, 5), (4, 6), (8, 4), (8, 5), (8, 6)]);
         }
     }
     let warm_n = if engine.max_batch >= 4096 && engine.max_ctx > 4100 { 4096usize } else { 128usize };
@@ -492,8 +493,12 @@ pub(crate) fn run_standard_worker(
     if max_seqs >= 4 && engine.cfg.n_expert >= 64 {
         engine.warm_multi_graphs(&[4, 8]);
         if let Some(ref mut dr) = ubtree {
-            engine.warm_multi_verify_graphs(dr, &[(2, 6), (4, 5), (4, 4), (8, 4)]);
+            engine.warm_multi_verify_graphs(dr, &[(2, 6), (4, 2), (4, 4), (4, 5), (4, 6), (8, 4), (8, 5), (8, 6)]);
         }
+    }
+    if engine.max_batch >= 128 && engine.max_ctx > 130 && !cfg!(target_os = "macos") {
+        let warm_toks = vec![1i32; engine.max_batch.min(4096).min(engine.max_ctx.saturating_sub(2))];
+        if let Ok(t0) = engine.prefill_seq(0, &warm_toks) { let _ = engine.step_seq(0, t0); engine.reset_seq(0); }
     }
     let _ = ready_tx.send(());
     let mut loaded: Option<LoadedStdEngine> = Some(LoadedStdEngine {
@@ -509,6 +514,7 @@ pub(crate) fn run_standard_worker(
     let mut pending: Vec<GenJob> = Vec::new();
     let mut sys_snaps: Vec<PrefixEntry> = Vec::new();
     let mut last_snap: Option<PrefixEntry> = None;
+    let mflash = loaded.as_ref().and_then(|b| crate::mflash_hook::open_mflash_for_std(&reload_spec.model_path, &b.engine, b.ubtree.is_some(), b.mtp.is_some()));
     let mut suffix_corpus: Option<SuffixCorpus> = SuffixCorpus::from_env();
     let mut suffix_stats = AdaptiveSuffixStats::new();
     let mut last_active = Instant::now();
@@ -517,6 +523,7 @@ pub(crate) fn run_standard_worker(
         if ui.take_clear_cache() {
             sys_snaps.clear();
             last_snap = None;
+            if let Some(ref mf) = mflash { mf.clear(); }
             if let Some(ref mut c) = suffix_corpus {
                 c.reset();
             }
@@ -640,6 +647,7 @@ pub(crate) fn run_standard_worker(
 
         let rt_cfg = ui.get_settings();
         let prefix_cache_enabled = rt_cfg.prefix_cache_enabled;
+        if prefix_cache_enabled && !pending.is_empty() { crate::mflash_hook::mflash_prefetch_pending(mflash.as_ref(), &pending, mtp.is_some(), ubtree.is_some()); }
         let runtime_spec_enabled = rt_cfg.spec_enabled;
         let max_multi_spec_users = std::env::var("RAD_MULTI_SPEC_MAX_USERS")
             .ok()
@@ -648,12 +656,12 @@ pub(crate) fn run_standard_worker(
 
         if active.is_empty() && prefilling.is_empty() && !pending.is_empty() && free_seqs.len() >= 2 && engine.supports_multi_spec() {
             if pending[0].prompt_ids.len() <= 512 && !pending[0].echo_logprobs && !pending[0].json_grammar {
-                for _ in 0..6 {
+                let mut quiet = 0u8;
+                for _ in 0..10 {
                     let before = pending.len();
-                    let wait_ms = if before == 1 { 8 } else { 4 };
-                    std::thread::sleep(std::time::Duration::from_millis(wait_ms));
+                    std::thread::sleep(std::time::Duration::from_millis(if before == 1 { 3 } else { 4 }));
                     while let Ok(job) = rx.try_recv() { pending.push(job); }
-                    if pending.len() == before { break; }
+                    if pending.len() == before { quiet += 1; if before == 1 || quiet >= 2 { break; } } else { quiet = 0; }
                 }
             }
             metrics.requests_queued.store(pending.len() as i64, Ordering::Relaxed);
@@ -780,6 +788,9 @@ pub(crate) fn run_standard_worker(
                 let dr = ubtree.as_mut().unwrap();
                 let mut start_pos = 0usize;
                 if prefix_cache_enabled {
+                    if pick_prefix_entry(&sys_snaps, &last_snap, &job.prompt_ids, false, true, job.cache_salt, true).is_none() {
+                        crate::mflash_hook::mflash_try_promote(mflash.as_ref(), &mut sys_snaps, job.cache_salt, &job.prompt_ids, false, true);
+                    }
                     if let Some(hit) = pick_prefix_entry(&sys_snaps, &last_snap, &job.prompt_ids, false, true, job.cache_salt, true) {
                         if engine.restore_prefix_snapshot(&hit.target).is_ok() {
                             if let Some(ref us) = hit.ubt {
@@ -813,9 +824,10 @@ pub(crate) fn run_standard_worker(
                 match engine.prefill_from_pos_with_ubtree(dr, &job.prompt_ids, start_pos, cp_pos, turn_cp) {
                     Ok((t_arg, saved_cp, saved_turn)) => {
                         if let Some((ts, us)) = saved_cp {
-                            push_sys_snap(&mut sys_snaps, PrefixEntry { salt: job.cache_salt, target: ts, mtp: None, ubt: Some(us) });
+                            push_sys_snap(&mut sys_snaps, PrefixEntry { salt: job.cache_salt, target: ts, mtp: None, ubt: Some(us) }, mflash.as_ref());
                         }
                         if let Some((ts, us)) = saved_turn {
+                            crate::mflash_hook::mflash_store_raw(mflash.as_ref(), job.cache_salt, &ts, Some(&us), None);
                             let keep_last = last_snap
                                 .as_ref()
                                 .map(|l| job.cache_salt != 0 || ts.tokens.len() >= 1024 || l.target.tokens.len() < 4096)
@@ -873,6 +885,9 @@ pub(crate) fn run_standard_worker(
                 let mut start_pos = 0usize;
                 let mut prev_hid: Option<Vec<u8>> = None;
                 if prefix_cache_enabled {
+                    if pick_prefix_entry(&sys_snaps, &last_snap, &job.prompt_ids, true, false, job.cache_salt, true).is_none() {
+                        crate::mflash_hook::mflash_try_promote(mflash.as_ref(), &mut sys_snaps, job.cache_salt, &job.prompt_ids, true, false);
+                    }
                     if let Some(hit) = pick_prefix_entry(&sys_snaps, &last_snap, &job.prompt_ids, true, false, job.cache_salt, true) {
                         if engine.restore_prefix_snapshot(&hit.target).is_ok() {
                             if let Some(ref ms) = hit.mtp {
@@ -907,9 +922,10 @@ pub(crate) fn run_standard_worker(
                 match engine.prefill_from_pos_with_mtp(Some(md), &job.prompt_ids, start_pos, prev_hid.as_deref(), cp_pos, turn_cp) {
                     Ok((t_arg, d_last_hid, saved_cp, saved_turn)) => {
                         if let Some((ts, ms)) = saved_cp {
-                            push_sys_snap(&mut sys_snaps, PrefixEntry { salt: job.cache_salt, target: ts, mtp: ms, ubt: None });
+                            push_sys_snap(&mut sys_snaps, PrefixEntry { salt: job.cache_salt, target: ts, mtp: ms, ubt: None }, mflash.as_ref());
                         }
                         if let Some((ts, ms)) = saved_turn {
+                            crate::mflash_hook::mflash_store_raw(mflash.as_ref(), job.cache_salt, &ts, None, ms.as_ref());
                             let keep_last = last_snap
                                 .as_ref()
                                 .map(|l| job.cache_salt != 0 || ts.tokens.len() >= 1024 || l.target.tokens.len() < 4096)
@@ -968,6 +984,9 @@ pub(crate) fn run_standard_worker(
                 }
             } else if seq == 0 && active.is_empty() && prefix_cache_enabled {
                 let mut start_pos = 0usize;
+                if pick_prefix_entry(&sys_snaps, &last_snap, &job.prompt_ids, false, false, job.cache_salt, true).is_none() {
+                    crate::mflash_hook::mflash_try_promote(mflash.as_ref(), &mut sys_snaps, job.cache_salt, &job.prompt_ids, false, false);
+                }
                 if let Some(hit) = pick_prefix_entry(&sys_snaps, &last_snap, &job.prompt_ids, false, false, job.cache_salt, true) {
                     if engine.restore_prefix_snapshot(&hit.target).is_ok() {
                         start_pos = hit.target.tokens.len();
@@ -992,9 +1011,10 @@ pub(crate) fn run_standard_worker(
                 match engine.prefill_from_pos_with_mtp(None, &job.prompt_ids, start_pos, None, cp_pos, turn_cp) {
                     Ok((t, d_last_hid, saved_cp, saved_turn)) => {
                         if let Some((ts, ms)) = saved_cp {
-                            push_sys_snap(&mut sys_snaps, PrefixEntry { salt: job.cache_salt, target: ts, mtp: ms, ubt: None });
+                            push_sys_snap(&mut sys_snaps, PrefixEntry { salt: job.cache_salt, target: ts, mtp: ms, ubt: None }, mflash.as_ref());
                         }
                         if let Some((ts, _)) = saved_turn {
+                            crate::mflash_hook::mflash_store_raw(mflash.as_ref(), job.cache_salt, &ts, None, None);
                             last_snap = Some(PrefixEntry { salt: job.cache_salt, target: ts, mtp: None, ubt: None });
                         } else if turn_cp_raw.is_none() && prompt_n >= 128 && prompt_n <= 262144 {
                             if let Ok(ts) = engine.save_prefix_snapshot_ext(&job.prompt_ids, d_last_hid.ptr as *const f32, true) {
@@ -1026,6 +1046,9 @@ pub(crate) fn run_standard_worker(
                         .map(|dr| seq < dr.multi_max_seqs() && prompt_n + 64 < dr.slot_max_ctx(seq))
                         .unwrap_or(false);
                 if prefix_cache_enabled {
+                    if pick_prefix_entry(&sys_snaps, &last_snap, &job.prompt_ids, false, want_ubt_seq, job.cache_salt, false).is_none() {
+                        crate::mflash_hook::mflash_try_promote(mflash.as_ref(), &mut sys_snaps, job.cache_salt, &job.prompt_ids, false, want_ubt_seq);
+                    }
                     if let Some(hit) = pick_prefix_entry(&sys_snaps, &last_snap, &job.prompt_ids, false, want_ubt_seq, job.cache_salt, false) {
                         let ubt_ok = if want_ubt_seq {
                             if let (Some(dr), Some(us)) = (ubtree.as_mut(), hit.ubt.as_ref()) {
@@ -1716,7 +1739,7 @@ pub(crate) fn run_standard_worker(
             }
         }
 
-        let long_k = std::env::var("RAD_MULTI_SPEC_LONG_K").ok().and_then(|v| v.parse::<usize>().ok()).unwrap_or(4);
+        let long_k = std::env::var("RAD_MULTI_SPEC_LONG_K").ok().and_then(|v| v.parse::<usize>().ok()).unwrap_or(2);
         let is_long_multi = active.len() >= 3 && active.iter().any(|slot| engine.seq_pos(slot.seq) >= 4096);
         let want_multi_ubt = runtime_spec_enabled
             && engine.supports_multi_spec()
@@ -1782,9 +1805,8 @@ pub(crate) fn run_standard_worker(
                 let mut offsets = Vec::with_capacity(n_u);
                 let mut cur_off = 0usize;
                 for u in 0..n_u {
-                    let rem = active[u].job.max_tokens.saturating_sub(active[u].emitted).max(1);
                     let avail = engine.max_ctx.saturating_sub(pos0s[u] + 2).max(1);
-                    let lim = rem.min(avail).min(chains[u].len()).max(1);
+                    let lim = avail.min(chains[u].len()).max(1);
                     chains[u].truncate(lim);
                     offsets.push(cur_off);
                     cur_off += chains[u].len();

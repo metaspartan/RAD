@@ -738,6 +738,176 @@ __global__ void cu_moe_dn_grouped_iq_k(
     }
 }
 
+template<int TY>
+__global__ void cu_moe_gu_act_grouped_iq_same_k(
+    const uint8_t* __restrict__ w_gate_exps,
+    const uint8_t* __restrict__ w_up_exps,
+    const float* __restrict__ x_f32,
+    const int* __restrict__ d_act_exps,
+    const int* __restrict__ d_exp_offsets,
+    const int* __restrict__ d_exp_pairs,
+    const int* __restrict__ d_n_act,
+    __half* __restrict__ act_f16,
+    int n_ff, int k_dim, int topk, int act_kind)
+{
+    int ai = blockIdx.y;
+    if (ai >= d_n_act[0]) return;
+    int eid = d_act_exps[ai];
+    int p0 = d_exp_offsets[ai];
+    int p1 = d_exp_offsets[ai + 1];
+    if (p0 >= p1) return;
+
+    int tid = threadIdx.x;
+    int wid = tid >> 5;
+    int lane = tid & 31;
+    int row = blockIdx.x * 8 + wid;
+
+    int n_sb = k_dim >> 8;
+    constexpr int bb = (TY == 10) ? 84 : (TY == 11) ? 110 : (TY == 12) ? 144 : (TY == 13) ? 176
+        : (TY == 14) ? 210 : (TY == 16) ? 66 : (TY == 17) ? 74 : (TY == 18) ? 98
+        : (TY == 19) ? 50 : (TY == 21) ? 110 : (TY == 22) ? 82 : (TY == 23) ? 136 : 56;
+    size_t rb = (size_t)n_sb * (size_t)bb;
+    const uint8_t* gp = w_gate_exps + ((size_t)eid * (size_t)n_ff + (size_t)row) * rb;
+    const uint8_t* up = w_up_exps + ((size_t)eid * (size_t)n_ff + (size_t)row) * rb;
+
+    extern __shared__ __half sm_xh4[];
+    for (int p = p0; p < p1; p += 4) {
+        int cnt = (p1 - p < 4) ? (p1 - p) : 4;
+        int pairs[4];
+        for (int m = 0; m < cnt; ++m) {
+            pairs[m] = d_exp_pairs[p + m];
+            int t = pairs[m] / topk;
+            const float2* xr2 = reinterpret_cast<const float2*>(x_f32 + (size_t)t * (size_t)k_dim);
+            __half2* xd2 = reinterpret_cast<__half2*>(sm_xh4 + (size_t)m * (size_t)k_dim);
+            for (int i = tid; i < (k_dim >> 1); i += blockDim.x) {
+                xd2[i] = __float22half2_rn(xr2[i]);
+            }
+        }
+        __syncthreads();
+        if (row < n_ff) {
+            float g_acc[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+            float u_acc[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+            for (int sb = 0; sb < n_sb; ++sb) {
+                int xoff = (sb << 8) + (lane << 3);
+                float wg[8], wu[8];
+                iq_decode8_t<TY>(gp + (size_t)sb * (size_t)bb, lane, wg);
+                iq_decode8_t<TY>(up + (size_t)sb * (size_t)bb, lane, wu);
+#pragma unroll
+                for (int m = 0; m < 4; ++m) {
+                    if (m < cnt) {
+                        const __half2* xh2 = reinterpret_cast<const __half2*>(sm_xh4 + (size_t)m * (size_t)k_dim + xoff);
+                        float2 f0 = __half22float2(xh2[0]);
+                        float2 f1 = __half22float2(xh2[1]);
+                        float2 f2 = __half22float2(xh2[2]);
+                        float2 f3 = __half22float2(xh2[3]);
+                        g_acc[m] += wg[0] * f0.x + wg[1] * f0.y + wg[2] * f1.x + wg[3] * f1.y
+                                  + wg[4] * f2.x + wg[5] * f2.y + wg[6] * f3.x + wg[7] * f3.y;
+                        u_acc[m] += wu[0] * f0.x + wu[1] * f0.y + wu[2] * f1.x + wu[3] * f1.y
+                                  + wu[4] * f2.x + wu[5] * f2.y + wu[6] * f3.x + wu[7] * f3.y;
+                    }
+                }
+            }
+#pragma unroll
+            for (int m = 0; m < 4; ++m) {
+                if (m < cnt) {
+                    float gv = iq_warp_sum(g_acc[m]);
+                    float uv = iq_warp_sum(u_acc[m]);
+                    if (lane == 0) {
+                        act_f16[(size_t)pairs[m] * (size_t)n_ff + (size_t)row] = __float2half(iq_act(gv, act_kind) * uv);
+                    }
+                }
+            }
+        }
+        __syncthreads();
+    }
+}
+
+template<int TY>
+__global__ void cu_moe_dn_grouped_iq_t_k(
+    const uint8_t* __restrict__ w_down_exps,
+    const __half* __restrict__ act_f16,
+    const float* __restrict__ d_wtop,
+    const int* __restrict__ d_act_exps,
+    const int* __restrict__ d_exp_offsets,
+    const int* __restrict__ d_exp_pairs,
+    const int* __restrict__ d_n_act,
+    __half* __restrict__ slots_f16,
+    float* __restrict__ out_f32,
+    int n_embd, int n_ff, int topk)
+{
+    int ai = blockIdx.y;
+    if (ai >= d_n_act[0]) return;
+    int eid = d_act_exps[ai];
+    int p0 = d_exp_offsets[ai];
+    int p1 = d_exp_offsets[ai + 1];
+    if (p0 >= p1) return;
+
+    int tid = threadIdx.x;
+    int wid = tid >> 5;
+    int lane = tid & 31;
+    int row = blockIdx.x * 8 + wid;
+
+    int n_sb = n_ff >> 8;
+    constexpr int bb = (TY == 10) ? 84 : (TY == 11) ? 110 : (TY == 12) ? 144 : (TY == 13) ? 176
+        : (TY == 14) ? 210 : (TY == 16) ? 66 : (TY == 17) ? 74 : (TY == 18) ? 98
+        : (TY == 19) ? 50 : (TY == 21) ? 110 : (TY == 22) ? 82 : (TY == 23) ? 136 : 56;
+    size_t d_rb = (size_t)n_sb * (size_t)bb;
+    const uint8_t* dp = w_down_exps + ((size_t)eid * (size_t)n_embd + (size_t)row) * d_rb;
+
+    extern __shared__ __half sm_ah4[];
+    for (int p = p0; p < p1; p += 4) {
+        int cnt = (p1 - p < 4) ? (p1 - p) : 4;
+        int pairs[4];
+        float wts[4];
+        for (int m = 0; m < cnt; ++m) {
+            pairs[m] = d_exp_pairs[p + m];
+            wts[m] = d_wtop[pairs[m]];
+            const uint32_t* ar2 = reinterpret_cast<const uint32_t*>(act_f16 + (size_t)pairs[m] * (size_t)n_ff);
+            uint32_t* ad2 = reinterpret_cast<uint32_t*>(sm_ah4 + (size_t)m * (size_t)n_ff);
+            for (int i = tid; i < (n_ff >> 1); i += blockDim.x) {
+                ad2[i] = ar2[i];
+            }
+        }
+        __syncthreads();
+        if (row < n_embd) {
+            float acc[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+            for (int sb = 0; sb < n_sb; ++sb) {
+                int aoff = (sb << 8) + (lane << 3);
+                float wd[8];
+                iq_decode8_t<TY>(dp + (size_t)sb * (size_t)bb, lane, wd);
+#pragma unroll
+                for (int m = 0; m < 4; ++m) {
+                    if (m < cnt) {
+                        const __half2* ah2 = reinterpret_cast<const __half2*>(sm_ah4 + (size_t)m * (size_t)n_ff + aoff);
+                        float2 f0 = __half22float2(ah2[0]);
+                        float2 f1 = __half22float2(ah2[1]);
+                        float2 f2 = __half22float2(ah2[2]);
+                        float2 f3 = __half22float2(ah2[3]);
+                        acc[m] += wd[0] * f0.x + wd[1] * f0.y + wd[2] * f1.x + wd[3] * f1.y
+                                + wd[4] * f2.x + wd[5] * f2.y + wd[6] * f3.x + wd[7] * f3.y;
+                    }
+                }
+            }
+#pragma unroll
+            for (int m = 0; m < 4; ++m) {
+                if (m < cnt) {
+                    float v = iq_warp_sum(acc[m]);
+                    if (lane == 0) {
+                        float y = v * wts[m];
+                        if (slots_f16 != nullptr) {
+                            slots_f16[(size_t)pairs[m] * (size_t)n_embd + (size_t)row] = __float2half(y);
+                        } else {
+                            int t = pairs[m] / topk;
+                            atomicAdd(out_f32 + (size_t)t * (size_t)n_embd + (size_t)row, y);
+                        }
+                    }
+                }
+            }
+        }
+        __syncthreads();
+    }
+}
+
 }
 
 extern "C" {
@@ -834,12 +1004,29 @@ int rad_llm_moe_gu_act_grouped_iq(
     int gate_ty, int up_ty, int act_kind)
 {
     if (!g_iq_tables_ready || (k_dim & 255) != 0 || iq_block_bytes(gate_ty) == 0 || iq_block_bytes(up_ty) == 0) return 1;
-    size_t smem = (size_t)k_dim * 4u * sizeof(float);
-    if (smem > 49152) return 1;
+    size_t smem_h = (size_t)k_dim * 4u * sizeof(__half);
+    size_t smem_f = (size_t)k_dim * 4u * sizeof(float);
+    if (smem_h > 49152) return 1;
     int gy = (n_exp < total_pairs) ? n_exp : total_pairs;
-    cu_moe_gu_act_grouped_iq_k<<<dim3((n_ff + 7) / 8, gy), dim3(256), smem, (cudaStream_t)s_v>>>(
+    dim3 g((n_ff + 7) / 8, gy), th(256);
+    cudaStream_t s = (cudaStream_t)s_v;
+    __half* ah = reinterpret_cast<__half*>(act_f16);
+    if (gate_ty == up_ty) {
+        switch (gate_ty) {
+            case 21: cu_moe_gu_act_grouped_iq_same_k<21><<<g, th, smem_h, s>>>(w_gate_exps, w_up_exps, x_f32, d_act_exps, d_exp_offsets, d_exp_pairs, d_n_act, ah, n_ff, k_dim, topk, act_kind); return 0;
+            case 22: cu_moe_gu_act_grouped_iq_same_k<22><<<g, th, smem_h, s>>>(w_gate_exps, w_up_exps, x_f32, d_act_exps, d_exp_offsets, d_exp_pairs, d_n_act, ah, n_ff, k_dim, topk, act_kind); return 0;
+            case 18: cu_moe_gu_act_grouped_iq_same_k<18><<<g, th, smem_h, s>>>(w_gate_exps, w_up_exps, x_f32, d_act_exps, d_exp_offsets, d_exp_pairs, d_n_act, ah, n_ff, k_dim, topk, act_kind); return 0;
+            case 16: cu_moe_gu_act_grouped_iq_same_k<16><<<g, th, smem_h, s>>>(w_gate_exps, w_up_exps, x_f32, d_act_exps, d_exp_offsets, d_exp_pairs, d_n_act, ah, n_ff, k_dim, topk, act_kind); return 0;
+            case 17: cu_moe_gu_act_grouped_iq_same_k<17><<<g, th, smem_h, s>>>(w_gate_exps, w_up_exps, x_f32, d_act_exps, d_exp_offsets, d_exp_pairs, d_n_act, ah, n_ff, k_dim, topk, act_kind); return 0;
+            case 12: cu_moe_gu_act_grouped_iq_same_k<12><<<g, th, smem_h, s>>>(w_gate_exps, w_up_exps, x_f32, d_act_exps, d_exp_offsets, d_exp_pairs, d_n_act, ah, n_ff, k_dim, topk, act_kind); return 0;
+            case 29: cu_moe_gu_act_grouped_iq_same_k<29><<<g, th, smem_h, s>>>(w_gate_exps, w_up_exps, x_f32, d_act_exps, d_exp_offsets, d_exp_pairs, d_n_act, ah, n_ff, k_dim, topk, act_kind); return 0;
+            default: break;
+        }
+    }
+    if (smem_f > 49152) return 1;
+    cu_moe_gu_act_grouped_iq_k<<<g, th, smem_f, s>>>(
         w_gate_exps, w_up_exps, x_f32, d_act_exps, d_exp_offsets, d_exp_pairs, d_n_act,
-        reinterpret_cast<__half*>(act_f16), n_ff, k_dim, topk, gate_ty, up_ty, act_kind);
+        ah, n_ff, k_dim, topk, gate_ty, up_ty, act_kind);
     return 0;
 }
 
@@ -849,8 +1036,9 @@ int rad_llm_moe_dn_grouped_iq(
     float* out_f32, int n_embd, int n_ff, int topk, int n_exp, int total_pairs, int dn_ty)
 {
     if (!g_iq_tables_ready || (n_ff & 255) != 0 || iq_block_bytes(dn_ty) == 0) return 1;
-    size_t smem = (size_t)n_ff * 4u * sizeof(float);
-    if (smem > 49152) return 1;
+    size_t smem_h = (size_t)n_ff * 4u * sizeof(__half);
+    size_t smem_f = (size_t)n_ff * 4u * sizeof(float);
+    if (smem_h > 49152) return 1;
     cudaStream_t s = (cudaStream_t)s_v;
     int gy = (n_exp < total_pairs) ? n_exp : total_pairs;
     __half* slots_ptr = rad_cuda_moe_get_slots_f16(s_v, total_pairs, n_embd, topk);
@@ -858,10 +1046,26 @@ int rad_llm_moe_dn_grouped_iq(
         int b_tok = (topk > 0) ? (total_pairs / topk) : total_pairs;
         cudaMemsetAsync(out_f32, 0, (size_t)b_tok * (size_t)n_embd * sizeof(float), s);
     }
-    cu_moe_dn_grouped_iq_k<<<dim3((n_embd + 7) / 8, gy), dim3(256), smem, s>>>(
-        w_down_exps, reinterpret_cast<const __half*>(act_f16), d_wtop,
-        d_act_exps, d_exp_offsets, d_exp_pairs, d_n_act, slots_ptr, out_f32,
-        n_embd, n_ff, topk, dn_ty);
+    dim3 g((n_embd + 7) / 8, gy), th(256);
+    const __half* ah = reinterpret_cast<const __half*>(act_f16);
+    bool launched = true;
+    switch (dn_ty) {
+        case 21: cu_moe_dn_grouped_iq_t_k<21><<<g, th, smem_h, s>>>(w_down_exps, ah, d_wtop, d_act_exps, d_exp_offsets, d_exp_pairs, d_n_act, slots_ptr, out_f32, n_embd, n_ff, topk); break;
+        case 22: cu_moe_dn_grouped_iq_t_k<22><<<g, th, smem_h, s>>>(w_down_exps, ah, d_wtop, d_act_exps, d_exp_offsets, d_exp_pairs, d_n_act, slots_ptr, out_f32, n_embd, n_ff, topk); break;
+        case 18: cu_moe_dn_grouped_iq_t_k<18><<<g, th, smem_h, s>>>(w_down_exps, ah, d_wtop, d_act_exps, d_exp_offsets, d_exp_pairs, d_n_act, slots_ptr, out_f32, n_embd, n_ff, topk); break;
+        case 16: cu_moe_dn_grouped_iq_t_k<16><<<g, th, smem_h, s>>>(w_down_exps, ah, d_wtop, d_act_exps, d_exp_offsets, d_exp_pairs, d_n_act, slots_ptr, out_f32, n_embd, n_ff, topk); break;
+        case 17: cu_moe_dn_grouped_iq_t_k<17><<<g, th, smem_h, s>>>(w_down_exps, ah, d_wtop, d_act_exps, d_exp_offsets, d_exp_pairs, d_n_act, slots_ptr, out_f32, n_embd, n_ff, topk); break;
+        case 12: cu_moe_dn_grouped_iq_t_k<12><<<g, th, smem_h, s>>>(w_down_exps, ah, d_wtop, d_act_exps, d_exp_offsets, d_exp_pairs, d_n_act, slots_ptr, out_f32, n_embd, n_ff, topk); break;
+        case 29: cu_moe_dn_grouped_iq_t_k<29><<<g, th, smem_h, s>>>(w_down_exps, ah, d_wtop, d_act_exps, d_exp_offsets, d_exp_pairs, d_n_act, slots_ptr, out_f32, n_embd, n_ff, topk); break;
+        default: launched = false; break;
+    }
+    if (!launched) {
+        if (smem_f > 49152) return 1;
+        cu_moe_dn_grouped_iq_k<<<g, th, smem_f, s>>>(
+            w_down_exps, ah, d_wtop,
+            d_act_exps, d_exp_offsets, d_exp_pairs, d_n_act, slots_ptr, out_f32,
+            n_embd, n_ff, topk, dn_ty);
+    }
     if (slots_ptr != nullptr) {
         int b_tok = total_pairs / topk;
         rad_cuda_moe_slot_reduce_f16(s_v, slots_ptr, out_f32, n_embd, topk, b_tok);

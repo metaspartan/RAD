@@ -222,10 +222,11 @@ impl StandardLlm {
         }
 
         let lengths: Vec<usize> = chains.iter().map(|c| c.len()).collect();
+        let lazy_env = std::env::var("RAD_MULTI_LAZY_GDN").ok();
         let can_lazy_gdn = n_users >= 2
             && n_users <= 16
-            && (n_users >= 5 || pos0s.iter().any(|&p| p >= 2048))
-            && std::env::var("RAD_MULTI_LAZY_GDN").map(|v| v != "0").unwrap_or(true)
+            && (lazy_env.as_deref() == Some("2") || n_users >= 5 || pos0s.iter().any(|&p| p >= 2048))
+            && lazy_env.as_deref() != Some("0")
             && self.layers.iter().all(|l| match &l.attn {
                 StdAttn::Gdn(g) => g.head_dim == 128 && g.d_conv == 4,
                 _ => true,
@@ -291,8 +292,10 @@ impl StandardLlm {
         let screen_in_body = all_greedy && b <= 128 && self.can_screen_lm_head(1);
         let bank_tag = if use_roll { cur_bank + 1 } else { 0usize };
         let uniform_len = lengths.iter().all(|&l| l == lengths[0]);
+        let is_contig = seqs.iter().enumerate().all(|(i, &sq)| sq == i);
         let can_graph = !cfg!(target_os = "macos")
             && uniform_len
+            && is_contig
             && b <= 128
             && self.kv_tq_bits == 0
             && std::env::var("RAD_MULTI_GRAPH").map(|v| v != "0").unwrap_or(true)
@@ -373,7 +376,7 @@ impl StandardLlm {
             if self.can_screen_lm_head(1) {
                 if let Some(ref head) = self.lm_head {
                     let n_embd_i = n_embd as i32;
-                    let max_ch = if b > 20 && unsafe { ops_ext::rad_llm_moe_nvfp4_supported() != 0 } { 32usize } else { 16usize };
+                    let max_ch = if b >= 17 && unsafe { ops_ext::rad_llm_moe_nvfp4_supported() != 0 } { 48usize } else { 16usize };
                     let skip_out_norm = self.hc.as_ref().map(|h| h.out_norm.is_some()).unwrap_or(false);
                     let head_q8_ready = !cfg!(target_os = "macos") && skip_out_norm && !self.rot_lm_head && matches!(head.fmt, LinearFormat::Q4_0 | LinearFormat::Q8_0);
                     let same_params = |a: Option<(f32, i32, f32, f32, u64)>, c: Option<(f32, i32, f32, f32, u64)>| -> bool {
@@ -642,7 +645,7 @@ impl StandardLlm {
                         gs_cur.alpha.ptr as *mut f32,
                         gs_cur.beta.ptr as *mut f32,
                     );
-                    let max_pair_b = if cfg!(target_os = "macos") || gdn.wqkv.fmt == LinearFormat::Q8_0 { 16 } else { 8 };
+                    let max_pair_b = if cfg!(target_os = "macos") { 16 } else if gdn.wqkv.fmt == LinearFormat::Q8_0 { 64 } else { 8 };
                     let mut gdn_pair_done = false;
                     if b >= 1 && b <= max_pair_b && matches!(gdn.wqkv.fmt, LinearFormat::Q4_0 | LinearFormat::Q8_0) && gdn.wqkv.fmt == gdn.wgate.fmt && gdn.wqkv.bias.is_none() && gdn.wgate.bias.is_none() {
                         let k_arg = if gdn.wqkv.fmt == LinearFormat::Q8_0 { -(gdn.wqkv.n_in as i32) } else { gdn.wqkv.n_in as i32 };
@@ -653,7 +656,7 @@ impl StandardLlm {
                         gdn.wgate.matmul_prequant(s, self.xq_buf.ptr, attn_x_ptr, self.gdn_z_buf.ptr as *mut f32, b)?;
                     }
                     let mut ab_done = false;
-                    if b >= 2 && b <= 16 && gdn.walpha.fmt == LinearFormat::F32 && gdn.wbeta.fmt == LinearFormat::F32 && gdn.walpha.bias.is_none() && gdn.wbeta.bias.is_none() {
+                    if b >= 2 && b <= 64 && gdn.walpha.fmt == LinearFormat::F32 && gdn.wbeta.fmt == LinearFormat::F32 && gdn.walpha.bias.is_none() && gdn.wbeta.bias.is_none() {
                         ab_done = unsafe {
                             ops_ext::rad_llm_gemv_f16_pair_b4(s, gdn.walpha.w.ptr as *const f32, gdn.wbeta.w.ptr as *const f32, self.norm_buf.ptr as *const f32, alpha_ptr, beta_ptr, gdn.walpha.n_out as i32, gdn.wbeta.n_out as i32, gdn.walpha.n_in as i32, b as i32) == 0
                         };
@@ -776,7 +779,7 @@ impl StandardLlm {
                 }
                 StdAttn::Gqa(gqa) => {
                     let q_proj_dst = if gqa.q_has_gate { self.q_full_buf.ptr as *mut f32 } else { self.q_buf.ptr as *mut f32 };
-                    let max_qkv_b = if cfg!(target_os = "macos") || gqa.wq.fmt == LinearFormat::Q8_0 { 16 } else { 8 };
+                    let max_qkv_b = if cfg!(target_os = "macos") { 16 } else if gqa.wq.fmt == LinearFormat::Q8_0 { 64 } else { 8 };
                     let min_qkv_b = if gqa.wq.fmt == LinearFormat::Q8_0 { 1 } else { 2 };
                     let mut qkv_done = false;
                     if b >= min_qkv_b && b <= max_qkv_b && matches!(gqa.wq.fmt, LinearFormat::Q4_0 | LinearFormat::Q8_0) && gqa.wq.fmt == gqa.wk.fmt && gqa.wq.fmt == gqa.wv.fmt && gqa.wq.bias.is_none() && gqa.wk.bias.is_none() && gqa.wv.bias.is_none() {
@@ -1048,7 +1051,7 @@ impl StandardLlm {
         if screen_in_body {
             if let Some(ref head) = self.lm_head {
                 let mut ok = true;
-                let max_ch = if b > 20 && unsafe { ops_ext::rad_llm_moe_nvfp4_supported() != 0 } { 32usize } else { 16usize };
+                let max_ch = if b >= 17 && unsafe { ops_ext::rad_llm_moe_nvfp4_supported() != 0 } { 48usize } else { 16usize };
                 let mut r_off = 0usize;
                 while r_off < b {
                     let take = (b - r_off).min(max_ch);

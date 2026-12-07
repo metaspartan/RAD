@@ -189,6 +189,7 @@ pub fn load_gdn_hf(
     cfg: &LlmConfig,
     p: &str,
     lin_fmt: LinearFormat,
+    wo_fmt: LinearFormat,
 ) -> Result<GdnAttn> {
     let lp = format!("{p}.linear_attn");
     let a_log = src.load_f32(&format!("{lp}.A_log"))?;
@@ -203,7 +204,7 @@ pub fn load_gdn_hf(
         ssm_a,
         ssm_dt: src.load_f32_dev(&format!("{lp}.dt_bias"))?,
         ssm_norm: src.load_f32_dev(&format!("{lp}.norm.weight"))?,
-        wo: src.load_linear_gpu(&format!("{lp}.out_proj.weight"), None, lin_fmt)?,
+        wo: src.load_linear_gpu(&format!("{lp}.out_proj.weight"), None, wo_fmt)?,
         n_k_heads: cfg.ssm_n_group.max(1),
         n_v_heads: cfg.ssm_dt_rank.max(1),
         head_dim: cfg.ssm_state_size.max(128),

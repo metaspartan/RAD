@@ -1659,15 +1659,23 @@ extern "C" int rad_cu_consume_i32_tag(const void* ptr, const float** out_sw, con
     if (g_cu_i32_tag != nullptr && g_cu_i32_tag == ptr) { *out_sw = g_cu_i32_sw; *out_sx = g_cu_i32_sx; g_cu_i32_tag = nullptr; return 1; }
     return 0;
 }
-extern "C" void rad_cuda_mxfp8_invalidate_x(const void* xq); extern "C" void rad_cuda_mxfp8_clear_cache(); extern "C" int rad_cuda_try_gemm_q8_mxfp8(void* s_v, const uint8_t* w, const void* xq, float* y, int n, int k, int b, int is_q8); extern "C" int rad_cuda_try_quantize_f32_to_mxfp8(void* s_v, const float* x, void* y_tag, int k, int b); extern "C" const float* rad_cuda_mxfp8_take_lazy_f32(const void* xq, int k, int b);
+extern "C" void rad_cuda_mxfp8_invalidate_x(const void* xq); extern "C" void rad_cuda_mxfp8_clear_cache(); extern "C" int rad_cuda_try_gemm_q8_mxfp8(void* s_v, const uint8_t* w, const void* xq, float* y, int n, int k, int b, int is_q8); extern "C" int rad_cuda_try_quantize_f32_to_mxfp8(void* s_v, const float* x, void* y_tag, int k, int b); extern "C" const float* rad_cuda_mxfp8_take_lazy_f32(const void* xq, int k, int b); extern "C" int rad_cuda_mxfp8_prepare_x8(void*, const void*, const float*, int, int, uint8_t**, uint8_t**, int*);
 extern "C" void rad_cu_invalidate_xi8(const void* xq) { if (xq == nullptr || xq == g_cu_xi8_tag) g_cu_xi8_tag = nullptr; rad_cuda_mxfp8_invalidate_x(xq); }
 
 extern "C" void rad_cu_vae_i8_cache_clear();
 extern "C" int rad_cu_f32_to_i8_row_launch(void* s_v, const float* x, int8_t* xi8, float* sx, int k, int b);
 extern "C" int rad_cuda_gemm_i8_scaled(void* s_v, const int8_t* W, const float* sw, const int8_t* X, const float* sx, float* Y, int n, int k, int b);
 extern "C" int rad_cuda_gemm_i8_smallb(void* s_v, const int8_t* W, const float* sw, const void* xq, float* Y, int n, int k, int b);
-extern "C" int rad_cuda_hc_up_collapse_i8(void* s_v, const int8_t* W, const float* sw, const int8_t* X, const float* sx, const float* norm_buf, const float* norm_sx, float* dst, void* q8_out, int n_embd, int low_rank, int b, int write_q8, int norm_is_f16);
+extern "C" int rad_cuda_hc_up_collapse_i8(void* s_v, const int8_t* W, const float* sw, const int8_t* X, const float* sx, const float* norm_buf, const float* norm_sx, float* dst, void* q8_out, uint8_t* mx_x8, uint8_t* mx_sx8, int k_sf_pad, int n_embd, int low_rank, int b, int write_q8, int norm_is_f16);
 
+extern "C" int rad_cu_prepare_xi8_from_q8(void* s_v, const void* xq, int k, int b, const int8_t** out_x, const float** out_sx) {
+    cudaStream_t s = (cudaStream_t)s_v; cudaStreamCaptureStatus cstat = cudaStreamCaptureStatusNone;
+    bool cap = (cudaStreamIsCapturing(s, &cstat) == cudaSuccess && cstat != cudaStreamCaptureStatusNone);
+    if (cap && (g_cu_tmp_xi8_cap < (size_t)b * k || g_cu_tmp_sx_cap < (size_t)b)) return 0;
+    int8_t* xi8 = grow_typed(g_cu_tmp_xi8, g_cu_tmp_xi8_cap, (size_t)b * k, 4096ULL * 8192ULL); float* sx = grow_typed(g_cu_tmp_sx, g_cu_tmp_sx_cap, (size_t)b, 4096ULL);
+    if (!xi8 || !sx) return 0;
+    if (g_cu_xi8_tag != xq || g_cu_xi8_k != k || g_cu_xi8_b != b) { cu_q8_1_to_i8_row_k<<<b, 256, 0, s>>>(reinterpret_cast<const q8_1_blk_ops*>(xq), xi8, sx, k, b); g_cu_xi8_tag = xq; g_cu_xi8_k = k; g_cu_xi8_b = b; }
+    *out_x = xi8; *out_sx = sx; return 1; }
 extern "C" int rad_cu_get_q8_i8_cached(void* s_v, const uint8_t* w, int n, int k, const int8_t** out_w, const float** out_sw) {
     if ((k & 31) != 0 || (size_t)n * (size_t)k > (64ULL << 20)) return 0;
     auto it = g_cu_q4_i8_cache.find(w);
@@ -1704,7 +1712,9 @@ extern "C" int rad_cuda_try_hc_up_collapse_prefill(
     const float* nb_arg = (norm_f16 == 2 && g_cu_tmp_xi8 && g_cu_tmp_sx) ? reinterpret_cast<const float*>(g_cu_tmp_xi8) : norm_buf;
     const float* nsx_arg = (norm_f16 == 2 && g_cu_tmp_xi8 && g_cu_tmp_sx) ? g_cu_tmp_sx : nullptr;
     g_cu_xi8_tag = nullptr; rad_cuda_mxfp8_invalidate_x(nullptr);
-    return rad_cuda_hc_up_collapse_i8(s_v, we.w, we.sw, xi8, sx, nb_arg, nsx_arg, dst, q8_out, n_embd, low_rank, b, write_q8, norm_f16);
+    uint8_t* mx_x8 = nullptr; uint8_t* mx_sx8 = nullptr; int mx_ksf = 0;
+    if (write_q8 && q8_out != nullptr && g_cu_flux_mode == 0 && b >= 128) (void)rad_cuda_mxfp8_prepare_x8(s_v, q8_out, dst, n_embd, b, &mx_x8, &mx_sx8, &mx_ksf);
+    return rad_cuda_hc_up_collapse_i8(s_v, we.w, we.sw, xi8, sx, nb_arg, nsx_arg, dst, q8_out, mx_x8, mx_sx8, mx_ksf, n_embd, low_rank, b, write_q8, norm_f16);
 }
 
 int rad_quantize_q8_1(void* s_v, const float* x, void* y, int k, int b) {
@@ -1756,6 +1766,8 @@ int rad_gemm_q4_0_wmma(void* s_v, const uint8_t* w, const void* xq, float* y, in
             cu_gemm_q4_0_mma_k<3><<<dim3((n + 63) / 64, 1), dim3(128), 0, s>>>(w, reinterpret_cast<const q8_1_blk_ops*>(xq), y, n, k, b);
         } else if (b <= 32) {
             cu_gemm_q4_0_mma_k<4><<<dim3((n + 63) / 64, 1), dim3(128), 0, s>>>(w, reinterpret_cast<const q8_1_blk_ops*>(xq), y, n, k, b);
+        } else if (b <= 40) { cu_gemm_q4_0_mma_k<5><<<dim3((n + 63) / 64, 1), dim3(128), 0, s>>>(w, reinterpret_cast<const q8_1_blk_ops*>(xq), y, n, k, b);
+        } else if (b <= 48) { cu_gemm_q4_0_mma_k<6><<<dim3((n + 63) / 64, 1), dim3(128), 0, s>>>(w, reinterpret_cast<const q8_1_blk_ops*>(xq), y, n, k, b);
         } else {
             cu_gemm_q4_0_mma_k<4><<<dim3((n + 63) / 64, (b + 31) / 32), dim3(128), 0, s>>>(w, reinterpret_cast<const q8_1_blk_ops*>(xq), y, n, k, b);
         }
@@ -1820,7 +1832,7 @@ int rad_gemm_q8_0_sudot4(void* s_v, const uint8_t* w, const void* xq, float* y, 
     cudaStream_t s = (cudaStream_t)s_v;
     cudaStreamCaptureStatus cstat = cudaStreamCaptureStatusNone;
     bool capturing = (cudaStreamIsCapturing(s, &cstat) == cudaSuccess && cstat != cudaStreamCaptureStatusNone);
-    if (b >= 1 && b <= 16 && (k & 31) == 0) {
+    if (b >= 1 && b <= 15 && (k & 31) == 0) {
         const int8_t* wi = nullptr; const float* sw = nullptr;
         if (rad_cu_get_q8_i8_cached(s_v, w, n, k, &wi, &sw) && rad_cuda_gemm_i8_smallb(s_v, wi, sw, xq, y, n, k, b) == 0) return 0;
     }
@@ -1843,22 +1855,14 @@ int rad_gemm_q8_0_sudot4(void* s_v, const uint8_t* w, const void* xq, float* y, 
     }
     if (b >= 128 && g_cu_flux_mode == 0 && !(g_cu_xi8_tag == xq && g_cu_xi8_k == k && g_cu_xi8_b == b) && rad_cuda_try_gemm_q8_mxfp8(s_v, w, xq, y, n, k, b, 1) == 0) return 0;
     if (const float* lf = rad_cuda_mxfp8_take_lazy_f32(xq, k, b)) cu_quantize_q8_1_k<<<dim3(((k >> 5) + 3) / 4, b), dim3(128), 0, s>>>(lf, reinterpret_cast<q8_1_blk_ops*>(const_cast<void*>(xq)), k);
-    bool cap_w8_ok = capturing && (b >= 17) && ((k & 31) == 0) && ((n & 3) == 0) && (g_cu_q4_i8_cache.find(w) != g_cu_q4_i8_cache.end()) && (g_cu_tmp_xi8_cap >= (size_t)b * k) && (g_cu_tmp_sx_cap >= (size_t)b);
-    if (b >= 17 && (!capturing || cap_w8_ok) && (k & 31) == 0 && (n & 3) == 0) {
+    bool cap_w8_ok = capturing && (b >= 16) && ((k & 31) == 0) && ((n & 3) == 0) && (g_cu_q4_i8_cache.find(w) != g_cu_q4_i8_cache.end()) && (g_cu_tmp_xi8_cap >= (size_t)b * k) && (g_cu_tmp_sx_cap >= (size_t)b);
+    if (b >= 16 && (!capturing || cap_w8_ok) && (k & 31) == 0 && (n & 3) == 0) {
         CuW8Entry we;
         if (get_q8_as_i8(s, w, n, k, we)) {
-            int8_t* xi8 = grow_typed(g_cu_tmp_xi8, g_cu_tmp_xi8_cap, (size_t)b * k, 4096ULL * 8192ULL);
-            float* sx = grow_typed(g_cu_tmp_sx, g_cu_tmp_sx_cap, (size_t)b, 4096ULL);
-            if (g_cu_xi8_tag != xq || g_cu_xi8_k != k || g_cu_xi8_b != b) {
-                cu_q8_1_to_i8_row_k<<<b, 256, 0, s>>>(reinterpret_cast<const q8_1_blk_ops*>(xq), xi8, sx, k, b);
-                g_cu_xi8_tag = xq;
-                g_cu_xi8_k = k;
-                g_cu_xi8_b = b;
-            }
+            const int8_t* xi8 = nullptr; const float* sx = nullptr;
+            if (!rad_cu_prepare_xi8_from_q8(s_v, xq, k, b, &xi8, &sx)) return 1;
             if (!(g_cu_flux_mode != 0 && n >= 16384 && n <= 32768 && b >= 64) &&
-                rad_cuda_gemm_i8_scaled(s_v, we.w, we.sw, xi8, sx, y, n, k, b) == 0) {
-                return 0;
-            }
+                rad_cuda_gemm_i8_scaled(s_v, we.w, we.sw, xi8, sx, y, n, k, b) == 0) return 0;
             cublasHandle_t h = rad_cuda_cublas_handle(s);
             int32_t alpha_i = 1;
             int32_t beta_i = 0;
@@ -1941,9 +1945,9 @@ int rad_gemm_bf16(void* s_v, const uint16_t* w, const float* x, float* y, int n,
 int rad_cuda_try_gemm_f32_w16(void* s_v, const float* w, const float* x, float* y, int n, int k, int b); int rad_cuda_try_gemm_f16w_f32x_prefill(void*, const float*, const float*, const float*, float*, float*, int, int, int, int);
 int rad_gemm_f32(void* s_v, const float* w, const float* x, float* y, int n, int k, int b) {
     cudaStream_t s = (cudaStream_t)s_v;
+    if (b >= 17 && rad_cuda_try_gemm_f16w_f32x_prefill(s_v, w, nullptr, x, y, nullptr, n, 0, k, b) == 0) return 0;
     if (b <= 64 && rad_cuda_try_gemm_f32_w16(s_v, w, x, y, n, k, b) == 0) return 0;
     if (b <= 64) { cu_gemm_f32_small_k<<<dim3((n + 3) / 4, b), dim3(128), 0, s>>>(w, x, y, n, k, b); return 0; }
-    if (rad_cuda_try_gemm_f16w_f32x_prefill(s_v, w, nullptr, x, y, nullptr, n, 0, k, b) == 0) return 0;
     cublasHandle_t h = rad_cuda_cublas_handle(s);
     float alpha = 1.0f, beta = 0.0f;
     cublasGemmEx(h, CUBLAS_OP_T, CUBLAS_OP_N, n, b, k, &alpha, w, CUDA_R_32F, k, x, CUDA_R_32F, k, &beta, y, CUDA_R_32F, n, CUBLAS_COMPUTE_32F_FAST_TF32, CUBLAS_GEMM_DEFAULT_TENSOR_OP);

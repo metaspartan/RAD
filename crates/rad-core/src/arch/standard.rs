@@ -286,7 +286,7 @@ impl StandardLlm {
             && src.has_tensor(&format!("{}0.mlp.experts.0.gate_proj.weight_scale_2", cfg.layer_prefix))
             && unsafe { ops_ext::rad_llm_moe_nvfp4_supported() != 0 };
         let lin_fmt = if prefer_q4 && !is_nvfp4_hf { LinearFormat::Q4_0 } else { LinearFormat::Q8_0 };
-        let nv_dq4 = if is_nvfp4_hf { std::env::var("RAD_NVFP4_DENSE_Q4").ok().and_then(|s| s.parse::<u8>().ok()).unwrap_or(6) } else { 0 };
+        let nv_dq4 = if is_nvfp4_hf { std::env::var("RAD_NVFP4_DENSE_Q4").ok().and_then(|s| s.parse::<u8>().ok()).unwrap_or(0) } else { 0 };
         let gqa_fmt = if nv_dq4 == 3 { LinearFormat::Q4_0 } else { lin_fmt };
         let wp = &cfg.weight_prefix;
         let emb_pref = format!("{wp}embed_tokens.weight");
@@ -481,7 +481,7 @@ impl StandardLlm {
                 } else {
                     None
                 };
-                let mid_l = if nv_dq4 == 6 { i >= 6 && i + 6 < cfg.n_layer } else { i >= 4 && i + 4 < cfg.n_layer };
+                let mid_l = if nv_dq4 == 7 { i >= 8 && i + 8 < cfg.n_layer } else if nv_dq4 == 6 { i >= 6 && i + 6 < cfg.n_layer } else { i >= 4 && i + 4 < cfg.n_layer };
                 let sh_f = if nv_dq4 == 2 || nv_dq4 == 3 || ((nv_dq4 == 5 || nv_dq4 == 6) && mid_l) { LinearFormat::Q4_0 } else { lin_fmt };
                 let ffn = if is_moe && q4hc::has_stacked_moe_hf(&src, &cfg, &p, i) {
                     StdFfn::MoeStacked(q4hc::load_stacked_moe_hf(&src, &cfg, &p, i, sh_f)?)
@@ -523,8 +523,9 @@ impl StandardLlm {
                         rot_o: false,
                     })
                 } else if src.has_tensor(&format!("{p}.linear_attn.in_proj_qkv.weight")) {
-                    let gdn_f = if (nv_dq4 >= 1 && nv_dq4 <= 3) || (nv_dq4 >= 4 && nv_dq4 <= 6 && mid_l) { LinearFormat::Q4_0 } else { lin_fmt };
-                    StdAttn::Gdn(gdn::load_gdn_hf(&src, &cfg, &p, gdn_f)?)
+                    let gdn_f = if (nv_dq4 >= 1 && nv_dq4 <= 3) || (nv_dq4 >= 4 && nv_dq4 <= 8 && mid_l) { LinearFormat::Q4_0 } else { lin_fmt };
+                    let gdn_wo_f = if nv_dq4 == 8 { lin_fmt } else { gdn_f };
+                    StdAttn::Gdn(gdn::load_gdn_hf(&src, &cfg, &p, gdn_f, gdn_wo_f)?)
                 } else if mla::has_mla_tensors(&src, &cfg, i, false) {
                     StdAttn::Mla(mla::load_mla_attn(&src, &cfg, i, false, lin_fmt)?)
                 } else {
@@ -919,8 +920,14 @@ impl StandardLlm {
             mlp.w_down.matmul_prequant(s, xq_scratch, dn_in, out_f32, 1)?;
             return Ok(());
         }
-        mlp.w_gate.matmul_prequant(s, x_q8, x_f32, gate_buf, b)?;
-        mlp.w_up.matmul_prequant(s, x_q8, x_f32, up_buf, b)?;
+        let mut gu_pair_done = false;
+        if !cfg!(target_os = "macos") && b >= 17 && b <= 64 && mlp.w_gate.fmt == LinearFormat::Q8_0 && mlp.w_up.fmt == LinearFormat::Q8_0 && mlp.w_gate.bias.is_none() && mlp.w_up.bias.is_none() && (mlp.w_gate.n_out & 63) == 0 && (mlp.w_gate.n_in & 63) == 0 {
+            gu_pair_done = unsafe { ops_ext::rad_llm_pair_q4_b14(s, mlp.w_gate.w.ptr as *const u8, mlp.w_up.w.ptr as *const u8, x_q8, gate_buf, up_buf, n_ff, n_ff, -(mlp.w_gate.n_in as i32), b as i32) == 0 };
+        }
+        if !gu_pair_done {
+            mlp.w_gate.matmul_prequant(s, x_q8, x_f32, gate_buf, b)?;
+            mlp.w_up.matmul_prequant(s, x_q8, x_f32, up_buf, b)?;
+        }
         #[cfg(target_os = "macos")]
         if mlp.rot_down && (n_ff & 1023) == 0 {
             if let Some(h) = hadamard {

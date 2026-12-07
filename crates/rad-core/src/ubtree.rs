@@ -231,7 +231,7 @@ impl UBTreeDrafter {
             Some("f32") => LinearFormat::F32,
             Some("q8") => LinearFormat::Q8_0,
             Some("q4") => LinearFormat::Q4_0,
-            _ => if prefer_q4 { LinearFormat::Q4_0 } else { LinearFormat::Q8_0 },
+            _ => if prefer_q4 || n_embd <= 4096 { LinearFormat::Q4_0 } else { LinearFormat::Q8_0 },
         };
         let fc_fmt = match std::env::var("RAD_UBTREE_FC_FMT").ok().as_deref() {
             Some("bf16") => LinearFormat::Bf16,
@@ -267,7 +267,7 @@ impl UBTreeDrafter {
             let evict_alpha = std::env::var("RAD_EVICT_ALPHA")
                 .ok()
                 .and_then(|v| v.parse::<f32>().ok())
-                .unwrap_or_else(|| if block_size == 8 { 0.95f32 } else { 0.0f32 });
+                .unwrap_or_else(|| if block_size == 8 { 1.20f32 } else { 0.0f32 });
             Some(DFlash2CodebookSelector {
                 hidden_proj,
                 pred_cb,
@@ -1233,10 +1233,11 @@ impl UBTreeDrafter {
     pub(crate) fn ensure_draft_vocab(&mut self, target: &StandardLlm) -> (i32, usize) {
         if !self.draft_vocab_init {
             self.draft_vocab_init = true;
+            let def_pref = if target.cfg.vocab_size == 248_320 { 49152 } else { 0 };
             let pref = std::env::var("RAD_DFLASH_HOT_VOCAB")
                 .ok()
                 .and_then(|s| s.parse::<usize>().ok())
-                .unwrap_or(0);
+                .unwrap_or(def_pref);
             if pref > 0 {
                 self.draft_vocab = crate::mtp_policy::MtpDraftVocab::try_new_with_prefix(target, pref).ok().flatten();
                 if self.draft_vocab.is_some() {

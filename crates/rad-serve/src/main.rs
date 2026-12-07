@@ -5,6 +5,7 @@ mod grammar;
 mod handlers;
 mod image_api;
 mod metrics;
+mod mflash_hook;
 mod models_hub;
 mod prompt;
 mod scheduler;
@@ -244,6 +245,7 @@ pub(crate) fn print_usage() {
     println!("      --prefill-chunk-size <N>   Chunked prefill tokens per tick [default: 512] (env: RAD_PREFILL_CHUNK_SIZE)");
     println!("      --kv-block-size <N>        Paged KV cache block size [default: 16] (env: RAD_KV_BLOCK_SIZE)");
     println!("      --kv-cache <MODE>          KV cache format: f16, tq4 (TurboQuant 4-bit), tq3 (TurboQuant 3-bit) [env: RAD_KV_CACHE]");
+    mflash_hook::mflash_help_lines();
     println!("  -n, --max-tokens <N>           Max tokens for `rad run` [default: 256]");
     println!("      --api-key <KEY[,KEY2]>     Optional Bearer/X-API-Key auth (env: RAD_API_KEY)");
     println!("      --metrics-auth             Require API key for GET /metrics");
@@ -724,9 +726,8 @@ pub(crate) fn parse_cli() -> anyhow::Result<CliOpts> {
             other if !other.starts_with('-') && cmd == "cluster" && cluster_prompt.is_none() => {
                 cluster_prompt = Some(other.to_string());
             }
-            other => {
-                anyhow::bail!("unknown argument: {other} (run `rad --help`)");
-            }
+            other if !mflash_hook::parse_mflash_cli_flag(&args, &mut idx)? => anyhow::bail!("unknown argument: {other} (run `rad --help`)"),
+            _ => {}
         }
         idx += 1;
     }
