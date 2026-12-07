@@ -87,13 +87,8 @@ unsafe impl Send for AudioPipeline {}
 impl Drop for AudioPipeline {
     fn drop(&mut self) {
         if !self.stream.is_null() {
-            extern "C" {
-                fn hipStreamSynchronize(s: HipStream) -> i32;
-                fn hipStreamDestroy(s: HipStream) -> i32;
-            }
             unsafe {
-                hipStreamSynchronize(self.stream);
-                hipStreamDestroy(self.stream);
+                rad_hip::hipStreamSynchronize(self.stream);
             }
             self.stream = std::ptr::null_mut();
         }
