@@ -663,7 +663,7 @@ impl StandardLlm {
                         }
                     }
                     StdAttn::Gdn(gdn) => {
-                        let max_pair_b = if cfg!(target_os = "macos") || gdn.wqkv.fmt == LinearFormat::Q8_0 { 16 } else { 8 };
+                        let max_pair_b = if cfg!(target_os = "macos") { 64 } else if gdn.wqkv.fmt == LinearFormat::Q8_0 { 16 } else { 8 };
                         let mut gdn_pair_done = false;
                         if b >= 1 && b <= max_pair_b && matches!(gdn.wqkv.fmt, LinearFormat::Q4_0 | LinearFormat::Q8_0) && gdn.wqkv.fmt == gdn.wgate.fmt && gdn.wqkv.bias.is_none() && gdn.wgate.bias.is_none() {
                             let k_arg = if gdn.wqkv.fmt == LinearFormat::Q8_0 { -(gdn.wqkv.n_in as i32) } else { gdn.wqkv.n_in as i32 };
@@ -791,7 +791,7 @@ impl StandardLlm {
                     }
                     StdAttn::Gqa(gqa) => {
                         let q_proj_dst = if gqa.q_has_gate { self.q_full_buf.ptr as *mut f32 } else { self.q_buf.ptr as *mut f32 };
-                        let max_qkv_b = if cfg!(target_os = "macos") || gqa.wq.fmt == LinearFormat::Q8_0 { 16 } else { 8 };
+                        let max_qkv_b = if cfg!(target_os = "macos") { 64 } else if gqa.wq.fmt == LinearFormat::Q8_0 { 16 } else { 8 };
                         let min_qkv_b = if gqa.wq.fmt == LinearFormat::Q8_0 { 1 } else { 2 };
                         let mut qkv_done = false;
                         if b >= min_qkv_b && b <= max_qkv_b && matches!(gqa.wq.fmt, LinearFormat::Q4_0 | LinearFormat::Q8_0) && gqa.wq.fmt == gqa.wk.fmt && gqa.wq.fmt == gqa.wv.fmt && gqa.wq.bias.is_none() && gqa.wk.bias.is_none() && gqa.wv.bias.is_none() {
@@ -1634,15 +1634,20 @@ impl StandardLlm {
         let mut screened_ok = false;
         if self.can_screen_lm_head(b) {
             if let Some(ref head) = self.lm_head {
-                if !head_q8_ready && !cfg!(target_os = "macos") {
-                    unsafe { ops::rad_quantize_q8_1(s, head_x_ptr, self.xq_buf.ptr, n_embd, b as i32); }
-                }
+                let xq_p = if cfg!(target_os = "macos") {
+                    std::ptr::null()
+                } else {
+                    if !head_q8_ready {
+                        unsafe { ops::rad_quantize_q8_1(s, head_x_ptr, self.xq_buf.ptr, n_embd, b as i32); }
+                    }
+                    self.xq_buf.ptr as *const core::ffi::c_void
+                };
                 let rc = unsafe {
                     ops_ext::rad_llm_lm_head_screen_sample(
                         s,
                         head.w.ptr as *const u8,
                         8,
-                        self.xq_buf.ptr,
+                        xq_p,
                         head_x_ptr,
                         self.cfg.vocab_size as i32,
                         n_embd,

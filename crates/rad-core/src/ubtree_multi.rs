@@ -222,7 +222,7 @@ impl UBTreeDrafter {
             Some(dv) => (2i32, dv.packed_len()),
             None => (0i32, 0usize),
         };
-        let max_ch = if !cfg!(target_os = "macos") { 64usize } else { 16usize };
+        let max_ch = 64usize;
         let chunk_rows = (max_ch / depth_count.max(1)).max(1) * depth_count;
         let mut r_off = 0usize;
         while r_off < n_pred {

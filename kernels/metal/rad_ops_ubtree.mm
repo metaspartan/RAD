@@ -213,14 +213,67 @@ int rad_llm_silu(hipStream_t s, float* x, int n) {
     return 0;
 }
 
+struct UbtGdnMulti8Host {
+    int off[8];
+    int len[8];
+    int nb;
+    int u_base;
+    int conv_dim;
+    int d_conv;
+    int n_k_heads;
+    int n_v_heads;
+    int has_prev;
+    int state_f16;
+    float eps;
+};
+
+int rad_llm_gdn_recur_chain_multi_roll(
+    hipStream_t, const float*, const float*, const float*, const float*, const int*, const int*,
+    const float*, const float*, float*, const float*, const float*, const float*,
+    const float*, const float*, const float*, float* const*, float* const*, const int*, const int*,
+    float*, int, int, int, int, int, int, float);
+
 int rad_llm_gdn_recur_chain_multi(hipStream_t s, const float* qkv_raw, const float* conv_w, float* qkv_conv, const float* z, const float* alpha, const float* beta, const float* ssm_a, const float* ssm_dt, const float* ssm_norm, float* const* conv_ptrs, float* const* ssm_ptrs, const int* offsets, const int* lengths, float* out, int conv_dim, int d_conv, int n_k_heads, int n_v_heads, int head_dim, int n_users, float eps) {
-    (void)s; (void)qkv_raw; (void)conv_w; (void)qkv_conv; (void)z; (void)alpha; (void)beta; (void)ssm_a; (void)ssm_dt; (void)ssm_norm; (void)conv_ptrs; (void)ssm_ptrs; (void)offsets; (void)lengths; (void)out; (void)conv_dim; (void)d_conv; (void)n_k_heads; (void)n_v_heads; (void)head_dim; (void)n_users; (void)eps;
-    return 1;
+    return rad_llm_gdn_recur_chain_multi_roll(
+        s, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr,
+        qkv_raw, conv_w, qkv_conv, z, alpha, beta, ssm_a, ssm_dt, ssm_norm,
+        conv_ptrs, ssm_ptrs, offsets, lengths, out, conv_dim, d_conv, n_k_heads, n_v_heads, head_dim, n_users, eps);
 }
 
 int rad_llm_gdn_commit_path_multi(hipStream_t s, const float* qkv_raw, const float* qkv_conv, const float* alpha, const float* beta, const float* ssm_a, const float* ssm_dt, float* const* conv_ptrs, float* const* ssm_ptrs, const int* offsets, const int* acc_lens, int conv_dim, int d_conv, int n_k_heads, int n_v_heads, int head_dim, int n_users, float eps) {
-    (void)s; (void)qkv_raw; (void)qkv_conv; (void)alpha; (void)beta; (void)ssm_a; (void)ssm_dt; (void)conv_ptrs; (void)ssm_ptrs; (void)offsets; (void)acc_lens; (void)conv_dim; (void)d_conv; (void)n_k_heads; (void)n_v_heads; (void)head_dim; (void)n_users; (void)eps;
-    return 1;
+    if (head_dim != 128 || d_conv > 8 || n_users <= 0 || n_users > 16) return 1;
+    int sf16 = ubt_mtl_gdn_state_f16();
+    for (int u0 = 0; u0 < n_users; u0 += 8) {
+        int nb = (n_users - u0 > 8) ? 8 : (n_users - u0);
+        UbtGdnMulti8Host p{};
+        p.nb = nb;
+        p.u_base = u0;
+        p.conv_dim = conv_dim;
+        p.d_conv = d_conv;
+        p.n_k_heads = n_k_heads;
+        p.n_v_heads = n_v_heads;
+        p.has_prev = 0;
+        p.state_f16 = sf16;
+        p.eps = eps;
+        const void* cbufs[9];
+        cbufs[0] = qkv_raw;
+        const void* sbufs[13];
+        sbufs[0] = qkv_conv;
+        sbufs[1] = alpha;
+        sbufs[2] = beta;
+        sbufs[3] = ssm_a;
+        sbufs[4] = ssm_dt;
+        for (int i = 0; i < 8; ++i) {
+            int ui = u0 + ((i < nb) ? i : 0);
+            p.off[i] = (i < nb) ? offsets[ui] : 0;
+            p.len[i] = (i < nb) ? acc_lens[ui] : 0;
+            cbufs[1 + i] = conv_ptrs[ui];
+            sbufs[5 + i] = ssm_ptrs[ui];
+        }
+        rad_mtl_dispatch(s, "mtl_llm_gdn_commit_conv_multi8", ubt_cdiv(conv_dim, 256), (uint32_t)nb, 1, 256, 1, 1, cbufs, 9, &p, sizeof(p));
+        rad_mtl_dispatch(s, "mtl_llm_gdn_commit_ssm_multi8_128", (uint32_t)n_v_heads, (uint32_t)nb, 1, 512, 1, 1, sbufs, 13, &p, sizeof(p));
+    }
+    return 0;
 }
 
 int rad_llm_hc_streams_bf16(hipStream_t s, float* streams, int n_elems, int enable) {

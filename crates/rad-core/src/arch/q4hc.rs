@@ -356,7 +356,7 @@ impl HcState {
         out_q: bool,
     ) -> Result<bool> {
         let low_q_ptr = self.mix_buf.ptr;
-        let max_hc_b = 16;
+        let max_hc_b = if cfg!(target_os = "macos") { 64 } else { 16 };
         let mut dn_fused_done = false;
         if dn_q && up_q && b >= 1 && b <= max_hc_b && self.hc_mult <= 4 && matches!(sub.down.fmt, LinearFormat::Q4_0 | LinearFormat::Q8_0) && matches!(sub.up.fmt, LinearFormat::Q4_0 | LinearFormat::Q8_0) && sub.down.bias.is_none() && sub.up.bias.is_none() {
             let inj_g_ptr = if sub.fused_inject { self.inject_g_buf.ptr as *mut f32 } else { std::ptr::null_mut() };
@@ -693,8 +693,9 @@ impl HcState {
                 );
             }
             let low_q_ptr = self.mix_buf.ptr;
+            let max_hc_b = if cfg!(target_os = "macos") { 64 } else { 16 };
             let mut dn_fused = false;
-            if dn_q && up_q && b >= 1 && b <= 16 && self.hc_mult <= 4 && od.fmt == LinearFormat::Q4_0 && ou.fmt == LinearFormat::Q4_0 && od.bias.is_none() && ou.bias.is_none() {
+            if dn_q && up_q && b >= 1 && b <= max_hc_b && self.hc_mult <= 4 && od.fmt == LinearFormat::Q4_0 && ou.fmt == LinearFormat::Q4_0 && od.bias.is_none() && ou.bias.is_none() {
                 dn_fused = unsafe {
                     ops_ext::rad_llm_hc_down_silu_inject_q4(
                         s,
@@ -720,7 +721,7 @@ impl HcState {
                 } else {
                     od.matmul(s, self.norm_buf.ptr as *const f32, xq_ptr, self.low_buf.ptr as *mut f32, b)?;
                 }
-                if up_q && b >= 1 && b <= 16 && self.hc_mult <= 4 && ou.fmt == LinearFormat::Q4_0 && ou.bias.is_none() {
+                if up_q && b >= 1 && b <= max_hc_b && self.hc_mult <= 4 && ou.fmt == LinearFormat::Q4_0 && ou.bias.is_none() {
                     up_in_q = low_q_ptr;
                 }
                 unsafe {
@@ -739,7 +740,7 @@ impl HcState {
                 }
             }
             let mut up_fused = false;
-            if up_q && b >= 1 && b <= 16 && self.hc_mult <= 4 && ou.fmt == LinearFormat::Q4_0 && ou.bias.is_none() {
+            if up_q && b >= 1 && b <= max_hc_b && self.hc_mult <= 4 && ou.fmt == LinearFormat::Q4_0 && ou.bias.is_none() {
                 up_fused = unsafe {
                     ops_ext::rad_llm_hc_up_collapse_q4(
                         s,

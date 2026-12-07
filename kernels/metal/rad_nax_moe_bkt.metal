@@ -338,8 +338,10 @@ kernel void mtl_nax_llm_moe_gu_act_grouped_q4_tp(
     int cx = int((lane & 1u) | ((lane >> 2u) & 2u));
     int cy = int(((lane >> 1u) & 3u) | ((lane >> 2u) & 4u));
 
-    threadgroup float sm_g[4][16 * 32];
-    threadgroup half sm_x[2][32 * 32];
+    threadgroup union {
+        float g[4][16 * 32];
+        half x[2][32 * 32];
+    } sm;
     threadgroup int sm_pair[32];
     threadgroup int sm_tok[32];
 
@@ -384,17 +386,17 @@ kernel void mtl_nax_llm_moe_gu_act_grouped_q4_tp(
         }
         if (cx == 0) {
             for (int q = 0; q < 4; ++q) {
-                sm_g[sg][cy + q * 8] = a0[q];
-                if (cnt > 1) sm_g[sg][32 + cy + q * 8] = a1[q];
-                if (cnt > 2) sm_g[sg][64 + cy + q * 8] = a2[q];
-                if (cnt > 3) sm_g[sg][96 + cy + q * 8] = a3[q];
+                sm.g[sg][cy + q * 8] = a0[q];
+                if (cnt > 1) sm.g[sg][32 + cy + q * 8] = a1[q];
+                if (cnt > 2) sm.g[sg][64 + cy + q * 8] = a2[q];
+                if (cnt > 3) sm.g[sg][96 + cy + q * 8] = a3[q];
             }
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
         if (int(sg) < cnt) {
             int off = int(sg) * 32 + int(lane);
-            float g = sm_g[0][off] + sm_g[1][off];
-            float u = sm_g[2][off] + sm_g[3][off];
+            float g = sm.g[0][off] + sm.g[1][off];
+            float u = sm.g[2][off] + sm.g[3][off];
             float y = (row_base + int(lane) < p.n_ff) ? nax_q4hc_act(g, u, p.act_kind) : 0.0f;
             nax_store_q8_1_from_simd(y, lane, act_q8 + ulong(pr[sg]) * ulong(n_tiles_ff) + ulong(n_tile));
         }
@@ -404,10 +406,10 @@ kernel void mtl_nax_llm_moe_gu_act_grouped_q4_tp(
     constexpr auto desc = matmul2d_descriptor(16, 32, 32, false, true, false, matmul2d_descriptor::mode::multiply_accumulate);
     matmul2d<desc, execution_simdgroup> op;
     auto ct_b = op.template get_right_input_cooperative_tensor<half, half, float>();
-    tensor<threadgroup half, dextents<int, 2>, tensor_inline> tA0(&sm_x[0][0], dextents<int, 2>(32, 16));
-    tensor<threadgroup half, dextents<int, 2>, tensor_inline> tA1(&sm_x[1][0], dextents<int, 2>(32, 16));
-    tensor<threadgroup half, dextents<int, 2>, tensor_inline> tA0_hi(&sm_x[0][16 * 32], dextents<int, 2>(32, 16));
-    tensor<threadgroup half, dextents<int, 2>, tensor_inline> tA1_hi(&sm_x[1][16 * 32], dextents<int, 2>(32, 16));
+    tensor<threadgroup half, dextents<int, 2>, tensor_inline> tA0(&sm.x[0][0], dextents<int, 2>(32, 16));
+    tensor<threadgroup half, dextents<int, 2>, tensor_inline> tA1(&sm.x[1][0], dextents<int, 2>(32, 16));
+    tensor<threadgroup half, dextents<int, 2>, tensor_inline> tA0_hi(&sm.x[0][16 * 32], dextents<int, 2>(32, 16));
+    tensor<threadgroup half, dextents<int, 2>, tensor_inline> tA1_hi(&sm.x[1][16 * 32], dextents<int, 2>(32, 16));
     auto acc0 = op.template get_destination_cooperative_tensor<nax_unqual_t<decltype(tA0)>, nax_unqual_t<decltype(ct_b)>, float>();
     auto acc1 = op.template get_destination_cooperative_tensor<nax_unqual_t<decltype(tA0_hi)>, nax_unqual_t<decltype(ct_b)>, float>();
 
@@ -429,21 +431,21 @@ kernel void mtl_nax_llm_moe_gu_act_grouped_q4_tp(
         for (int b0 = 0; b0 < nblk; b0 += 2) {
             if (tm < nt) {
                 int tok_m = sm_tok[tm];
-                *reinterpret_cast<threadgroup half4*>(&sm_x[0][tm * 32 + c4 * 4]) = nax_q4hc_load_x4(x_raw, tok_m, nblk, b0, c4, p.x_is_f16);
-                *reinterpret_cast<threadgroup half4*>(&sm_x[1][tm * 32 + c4 * 4]) = (b0 + 1 < nblk) ? nax_q4hc_load_x4(x_raw, tok_m, nblk, b0 + 1, c4, p.x_is_f16) : half4(0.0h);
+                *reinterpret_cast<threadgroup half4*>(&sm.x[0][tm * 32 + c4 * 4]) = nax_q4hc_load_x4(x_raw, tok_m, nblk, b0, c4, p.x_is_f16);
+                *reinterpret_cast<threadgroup half4*>(&sm.x[1][tm * 32 + c4 * 4]) = (b0 + 1 < nblk) ? nax_q4hc_load_x4(x_raw, tok_m, nblk, b0 + 1, c4, p.x_is_f16) : half4(0.0h);
             } else {
-                *reinterpret_cast<threadgroup half4*>(&sm_x[0][tm * 32 + c4 * 4]) = half4(0.0h);
-                *reinterpret_cast<threadgroup half4*>(&sm_x[1][tm * 32 + c4 * 4]) = half4(0.0h);
+                *reinterpret_cast<threadgroup half4*>(&sm.x[0][tm * 32 + c4 * 4]) = half4(0.0h);
+                *reinterpret_cast<threadgroup half4*>(&sm.x[1][tm * 32 + c4 * 4]) = half4(0.0h);
             }
             if (nt > 16) {
                 int tm2 = tm + 16;
                 if (tm2 < nt) {
                     int tok_m2 = sm_tok[tm2];
-                    *reinterpret_cast<threadgroup half4*>(&sm_x[0][tm2 * 32 + c4 * 4]) = nax_q4hc_load_x4(x_raw, tok_m2, nblk, b0, c4, p.x_is_f16);
-                    *reinterpret_cast<threadgroup half4*>(&sm_x[1][tm2 * 32 + c4 * 4]) = (b0 + 1 < nblk) ? nax_q4hc_load_x4(x_raw, tok_m2, nblk, b0 + 1, c4, p.x_is_f16) : half4(0.0h);
+                    *reinterpret_cast<threadgroup half4*>(&sm.x[0][tm2 * 32 + c4 * 4]) = nax_q4hc_load_x4(x_raw, tok_m2, nblk, b0, c4, p.x_is_f16);
+                    *reinterpret_cast<threadgroup half4*>(&sm.x[1][tm2 * 32 + c4 * 4]) = (b0 + 1 < nblk) ? nax_q4hc_load_x4(x_raw, tok_m2, nblk, b0 + 1, c4, p.x_is_f16) : half4(0.0h);
                 } else {
-                    *reinterpret_cast<threadgroup half4*>(&sm_x[0][tm2 * 32 + c4 * 4]) = half4(0.0h);
-                    *reinterpret_cast<threadgroup half4*>(&sm_x[1][tm2 * 32 + c4 * 4]) = half4(0.0h);
+                    *reinterpret_cast<threadgroup half4*>(&sm.x[0][tm2 * 32 + c4 * 4]) = half4(0.0h);
+                    *reinterpret_cast<threadgroup half4*>(&sm.x[1][tm2 * 32 + c4 * 4]) = half4(0.0h);
                 }
             }
             threadgroup_barrier(mem_flags::mem_threadgroup);
@@ -474,14 +476,14 @@ kernel void mtl_nax_llm_moe_gu_act_grouped_q4_tp(
             }
             threadgroup_barrier(mem_flags::mem_threadgroup);
         }
-        tensor<threadgroup float, dextents<int, 2>, tensor_inline> tS(&sm_g[sg][0], dextents<int, 2>(32, 16));
+        tensor<threadgroup float, dextents<int, 2>, tensor_inline> tS(&sm.g[sg][0], dextents<int, 2>(32, 16));
         acc0.store(tS);
         threadgroup_barrier(mem_flags::mem_threadgroup);
         int nt0 = min(16, nt);
         for (int lm = int(sg); lm < nt0; lm += 4) {
             int off = lm * 32 + int(lane);
-            float g = sm_g[0][off] + sm_g[1][off];
-            float u = sm_g[2][off] + sm_g[3][off];
+            float g = sm.g[0][off] + sm.g[1][off];
+            float u = sm.g[2][off] + sm.g[3][off];
             float y = (row_base + int(lane) < p.n_ff) ? nax_q4hc_act(g, u, p.act_kind) : 0.0f;
             nax_store_q8_1_from_simd(y, lane, act_q8 + ulong(sm_pair[lm]) * ulong(n_tiles_ff) + ulong(n_tile));
         }
@@ -492,8 +494,8 @@ kernel void mtl_nax_llm_moe_gu_act_grouped_q4_tp(
             int nt1 = nt - 16;
             for (int lm = int(sg); lm < nt1; lm += 4) {
                 int off = lm * 32 + int(lane);
-                float g = sm_g[0][off] + sm_g[1][off];
-                float u = sm_g[2][off] + sm_g[3][off];
+                float g = sm.g[0][off] + sm.g[1][off];
+                float u = sm.g[2][off] + sm.g[3][off];
                 float y = (row_base + int(lane) < p.n_ff) ? nax_q4hc_act(g, u, p.act_kind) : 0.0f;
                 nax_store_q8_1_from_simd(y, lane, act_q8 + ulong(sm_pair[16 + lm]) * ulong(n_tiles_ff) + ulong(n_tile));
             }
@@ -534,8 +536,10 @@ kernel void mtl_nax_llm_moe_dn_grouped_q4_tp(
     int cx = int((lane & 1u) | ((lane >> 2u) & 2u));
     int cy = int(((lane >> 1u) & 3u) | ((lane >> 2u) & 4u));
 
-    threadgroup float sm_g[4][16 * 32];
-    threadgroup half sm_x[4][32 * 32];
+    threadgroup union {
+        float g[4][16 * 32];
+        half x[4][32 * 32];
+    } sm;
     threadgroup int sm_pair[32];
     threadgroup float sm_wt[32];
 
@@ -581,16 +585,16 @@ kernel void mtl_nax_llm_moe_dn_grouped_q4_tp(
         }
         if (cx == 0) {
             for (int q = 0; q < 4; ++q) {
-                sm_g[sg][cy + q * 8] = a0[q];
-                if (cnt > 1) sm_g[sg][32 + cy + q * 8] = a1[q];
-                if (cnt > 2) sm_g[sg][64 + cy + q * 8] = a2[q];
-                if (cnt > 3) sm_g[sg][96 + cy + q * 8] = a3[q];
+                sm.g[sg][cy + q * 8] = a0[q];
+                if (cnt > 1) sm.g[sg][32 + cy + q * 8] = a1[q];
+                if (cnt > 2) sm.g[sg][64 + cy + q * 8] = a2[q];
+                if (cnt > 3) sm.g[sg][96 + cy + q * 8] = a3[q];
             }
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
         if (int(sg) < cnt && row_base + int(lane) < p.n_embd) {
             int off = int(sg) * 32 + int(lane);
-            float v = (sm_g[0][off] + sm_g[1][off]) + (sm_g[2][off] + sm_g[3][off]);
+            float v = (sm.g[0][off] + sm.g[1][off]) + (sm.g[2][off] + sm.g[3][off]);
             slots_f16[ulong(pr[sg]) * ulong(p.n_embd) + ulong(row_base + int(lane))] = half(wt[sg] * v);
         }
         return;
@@ -599,14 +603,14 @@ kernel void mtl_nax_llm_moe_dn_grouped_q4_tp(
     constexpr auto desc = matmul2d_descriptor(16, 32, 32, false, true, false, matmul2d_descriptor::mode::multiply_accumulate);
     matmul2d<desc, execution_simdgroup> op;
     auto ct_b = op.template get_right_input_cooperative_tensor<half, half, float>();
-    tensor<threadgroup half, dextents<int, 2>, tensor_inline> tA0(&sm_x[0][0], dextents<int, 2>(32, 16));
-    tensor<threadgroup half, dextents<int, 2>, tensor_inline> tA1(&sm_x[1][0], dextents<int, 2>(32, 16));
-    tensor<threadgroup half, dextents<int, 2>, tensor_inline> tA2(&sm_x[2][0], dextents<int, 2>(32, 16));
-    tensor<threadgroup half, dextents<int, 2>, tensor_inline> tA3(&sm_x[3][0], dextents<int, 2>(32, 16));
-    tensor<threadgroup half, dextents<int, 2>, tensor_inline> tA0_hi(&sm_x[0][16 * 32], dextents<int, 2>(32, 16));
-    tensor<threadgroup half, dextents<int, 2>, tensor_inline> tA1_hi(&sm_x[1][16 * 32], dextents<int, 2>(32, 16));
-    tensor<threadgroup half, dextents<int, 2>, tensor_inline> tA2_hi(&sm_x[2][16 * 32], dextents<int, 2>(32, 16));
-    tensor<threadgroup half, dextents<int, 2>, tensor_inline> tA3_hi(&sm_x[3][16 * 32], dextents<int, 2>(32, 16));
+    tensor<threadgroup half, dextents<int, 2>, tensor_inline> tA0(&sm.x[0][0], dextents<int, 2>(32, 16));
+    tensor<threadgroup half, dextents<int, 2>, tensor_inline> tA1(&sm.x[1][0], dextents<int, 2>(32, 16));
+    tensor<threadgroup half, dextents<int, 2>, tensor_inline> tA2(&sm.x[2][0], dextents<int, 2>(32, 16));
+    tensor<threadgroup half, dextents<int, 2>, tensor_inline> tA3(&sm.x[3][0], dextents<int, 2>(32, 16));
+    tensor<threadgroup half, dextents<int, 2>, tensor_inline> tA0_hi(&sm.x[0][16 * 32], dextents<int, 2>(32, 16));
+    tensor<threadgroup half, dextents<int, 2>, tensor_inline> tA1_hi(&sm.x[1][16 * 32], dextents<int, 2>(32, 16));
+    tensor<threadgroup half, dextents<int, 2>, tensor_inline> tA2_hi(&sm.x[2][16 * 32], dextents<int, 2>(32, 16));
+    tensor<threadgroup half, dextents<int, 2>, tensor_inline> tA3_hi(&sm.x[3][16 * 32], dextents<int, 2>(32, 16));
     auto acc0 = op.template get_destination_cooperative_tensor<nax_unqual_t<decltype(tA0)>, nax_unqual_t<decltype(ct_b)>, float>();
     auto acc1 = op.template get_destination_cooperative_tensor<nax_unqual_t<decltype(tA0_hi)>, nax_unqual_t<decltype(ct_b)>, float>();
 
@@ -629,17 +633,17 @@ kernel void mtl_nax_llm_moe_dn_grouped_q4_tp(
             for (int ksub = 0; ksub < 4; ++ksub) {
                 if (tm < nt && b0 + ksub < nblk) {
                     q8_1_blk xb = act_q8[ulong(sm_pair[tm]) * ulong(nblk) + ulong(b0 + ksub)];
-                    *reinterpret_cast<threadgroup half4*>(&sm_x[ksub][tm * 32 + c4 * 4]) = half4(xb.q[c4]) * half(xb.d);
+                    *reinterpret_cast<threadgroup half4*>(&sm.x[ksub][tm * 32 + c4 * 4]) = half4(xb.q[c4]) * half(xb.d);
                 } else {
-                    *reinterpret_cast<threadgroup half4*>(&sm_x[ksub][tm * 32 + c4 * 4]) = half4(0.0h);
+                    *reinterpret_cast<threadgroup half4*>(&sm.x[ksub][tm * 32 + c4 * 4]) = half4(0.0h);
                 }
                 if (nt > 16) {
                     int tm2 = tm + 16;
                     if (tm2 < nt && b0 + ksub < nblk) {
                         q8_1_blk xb2 = act_q8[ulong(sm_pair[tm2]) * ulong(nblk) + ulong(b0 + ksub)];
-                        *reinterpret_cast<threadgroup half4*>(&sm_x[ksub][tm2 * 32 + c4 * 4]) = half4(xb2.q[c4]) * half(xb2.d);
+                        *reinterpret_cast<threadgroup half4*>(&sm.x[ksub][tm2 * 32 + c4 * 4]) = half4(xb2.q[c4]) * half(xb2.d);
                     } else {
-                        *reinterpret_cast<threadgroup half4*>(&sm_x[ksub][tm2 * 32 + c4 * 4]) = half4(0.0h);
+                        *reinterpret_cast<threadgroup half4*>(&sm.x[ksub][tm2 * 32 + c4 * 4]) = half4(0.0h);
                     }
                 }
             }
@@ -668,14 +672,14 @@ kernel void mtl_nax_llm_moe_dn_grouped_q4_tp(
             }
             threadgroup_barrier(mem_flags::mem_threadgroup);
         }
-        tensor<threadgroup float, dextents<int, 2>, tensor_inline> tS(&sm_g[sg][0], dextents<int, 2>(32, 16));
+        tensor<threadgroup float, dextents<int, 2>, tensor_inline> tS(&sm.g[sg][0], dextents<int, 2>(32, 16));
         acc0.store(tS);
         threadgroup_barrier(mem_flags::mem_threadgroup);
         int nt0 = min(16, nt);
         if (row_base + int(lane) < p.n_embd) {
             for (int lm = int(sg); lm < nt0; lm += 4) {
                 int off = lm * 32 + int(lane);
-                float v = (sm_g[0][off] + sm_g[1][off]) + (sm_g[2][off] + sm_g[3][off]);
+                float v = (sm.g[0][off] + sm.g[1][off]) + (sm.g[2][off] + sm.g[3][off]);
                 slots_f16[ulong(sm_pair[lm]) * ulong(p.n_embd) + ulong(row_base + int(lane))] = half(sm_wt[lm] * v);
             }
         }
@@ -687,7 +691,7 @@ kernel void mtl_nax_llm_moe_dn_grouped_q4_tp(
             if (row_base + int(lane) < p.n_embd) {
                 for (int lm = int(sg); lm < nt1; lm += 4) {
                     int off = lm * 32 + int(lane);
-                    float v = (sm_g[0][off] + sm_g[1][off]) + (sm_g[2][off] + sm_g[3][off]);
+                    float v = (sm.g[0][off] + sm.g[1][off]) + (sm.g[2][off] + sm.g[3][off]);
                     slots_f16[ulong(sm_pair[16 + lm]) * ulong(p.n_embd) + ulong(row_base + int(lane))] = half(sm_wt[16 + lm] * v);
                 }
             }

@@ -32,7 +32,7 @@ struct MtlOp {
     int n_bufs;
     id<MTLBuffer> bufs[24];
     NSUInteger offs[24];
-    uint8_t params[256];
+    uint8_t params[512];
     size_t params_size;
     size_t tg_mem_bytes;
     id<MTLBuffer> blit_src;

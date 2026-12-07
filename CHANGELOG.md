@@ -2,6 +2,22 @@
 
 All notable changes to RAD are documented in this file.
 
+## [v0.68.0]
+
+### Highlights
+- **Apple Silicon Metal 4 NAX (`Apple10` / M5 Max) Qwen4-35B-A3B Prefill & Multi-User Speedups**:
+  - **Metal 4 NAX GQA-8 Sparse QSA Attention (`rad_nax_qsa.metal`, `rad_ops_qsa.mm`)**: Added `mtl_nax_qsa_group_union2` and `mtl_nax_qsa_gqa8_dh256_qg2` using hardware Metal 4 `matmul2d` (`16x32x128` / `16x128x32`), 128-bit `uint4` coalesced K/V loads, and first-tile rescale skipping, accelerating 32K sparse QSA attention by `3.5x`.
+  - **W8A8 INT8 Metal 4 NAX MoE Prefill (`rad_nax_qsa.metal`, `rad_ops_q4hc_moe.mm`)**: Added INT8 dequant-cached MoE prefill (`mtl_nax_q4hc_moe_gather_i8`, `mtl_nax_q4hc_moe_build_tiles`, `mtl_nax_q4hc_moe_gu_w8a8_32x64`, `mtl_nax_q4hc_moe_gu_w8a8_64x64`, `mtl_nax_q4hc_moe_dn_w8a8_32x128`, `mtl_nax_q4hc_moe_dn_w8a8_64x128`) with indirect dispatch and automatic memory-budgeted caching, accelerating Qwen4 MoE prefill by `4.2x+`.
+  - **INT8 NAX Non-Multiple-of-64 Prefill & Vectorized HC4 Prefill (`rad_ops_bridge.mm`, `rad_q2u_lm.metal`, `rad_ops_q4hc_moe.mm`)**: Unlocked `mtl_nax_gemm_i8_128x64` for LLM prefill projections like Qwen4 `hc_down` (`n = 260`), added vectorized `float4` `mtl_llm_hc_mean_collapse_q8_v4` and single-threadgroup `hc_mult == 4` inject-rmsnorm prefill kernels, and lowered the NAX GDN `chunk32` threshold from `256` to `32`.
+  - **Multi-User `b <= 64` Fused NAX & Batched Metal Kernels (`rad_nax_gdn_chunk.metal`, `rad_nax_q2u_lm.metal`, `rad_q2u_lm.metal`, `rad_ops_q2u_lm.mm`, `rad_ops_ubtree.mm`, `rad_nax_moe_bkt.metal`)**: Added `b <= 64` Metal 4 NAX kernels (`hc_down`, `hc_up_collapse`, `gu_act`, `pair`, `qkv`, `q2u_tp_screen_b64`), batched 8-user Metal kernels (`qk_norm_rope_kv_multi8`, `gdn_conv_silu_chain_multi8_roll`, `gdn_recur_chain_multi8_roll_128`, `gdn_commit_conv_multi8`, `gdn_commit_ssm_multi8_128`), `cap_pack_f32`/`cap_gather_f32`, raised multi-user chunk limits to `64` on macOS, and unioned threadgroup memory in `mtl_nax_llm_moe_{gu_act,dn}_grouped_q4_tp` (`16.5 KB -> 8.2 KB`) for higher GPU occupancy.
+  - **macOS Multi-User Stale-Slot & Stream-Safe Scratch Fixes (`standard_multi.rs`, `standard_multi_spec.rs`, `rad_ops_q2u_lm.mm`, `rad_metal_rt.mm`)**: Fixed a macOS multi-user token-0 corruption bug where `rad_llm_lm_head_screen_sample` could read a stale `xf16` shadow slot when Q8 quantization was skipped; synchronized Metal streams before scratch reallocations; expanded `MtlOp::params` to `512` bytes for profiling/capture safety.
+  - **Verified Apple M5 Max (40-core GPU, 128 GB, Metal 4.1 NAX, `Qwen4-35B-A3B-UD-Q4_K_M` + DFlash2) Gains**:
+    - `32K` Prefill: `2,420.6` -> **`5,187.8 tok/s`** (`2.14x`, `13.47s -> 6.29s`).
+    - `8K` Prefill: `2,993.1` -> **`4,796.9 tok/s`** warm (`+60.3%`) / **`4,146.6 tok/s`** cold (`+38.5%`).
+    - `C2` (2-user concurrent): `247.3` -> **`300.9 agg tok/s`** (`+21.7%`, `150.5 tok/s` per user).
+    - `C4` (4-user concurrent): `354.6` -> **`406.1 agg tok/s`** (`+14.5%`, `101.5 tok/s` per user).
+    - `C8` (8-user concurrent): `306.8` -> **`526.0 - 539.2 agg tok/s`** (`+71.4% to +75.7%`, `65.8 - 67.4 tok/s` per user).
+
 ## [v0.67.0]
 
 ### Highlights

@@ -376,7 +376,7 @@ impl StandardLlm {
             if self.can_screen_lm_head(1) {
                 if let Some(ref head) = self.lm_head {
                     let n_embd_i = n_embd as i32;
-                    let max_ch = if b >= 17 && !cfg!(target_os = "macos") { 64usize } else { 16usize };
+                    let max_ch = if b >= 17 { 64usize } else { 16usize };
                     let skip_out_norm = self.hc.as_ref().map(|h| h.out_norm.is_some()).unwrap_or(false);
                     let head_q8_ready = !cfg!(target_os = "macos") && skip_out_norm && !self.rot_lm_head && matches!(head.fmt, LinearFormat::Q4_0 | LinearFormat::Q8_0);
                     let same_params = |a: Option<(f32, i32, f32, f32, u64)>, c: Option<(f32, i32, f32, f32, u64)>| -> bool {
@@ -645,7 +645,7 @@ impl StandardLlm {
                         gs_cur.alpha.ptr as *mut f32,
                         gs_cur.beta.ptr as *mut f32,
                     );
-                    let max_pair_b = if cfg!(target_os = "macos") { 16 } else if gdn.wqkv.fmt == LinearFormat::Q8_0 { 64 } else { 8 };
+                    let max_pair_b = if cfg!(target_os = "macos") { 64 } else if gdn.wqkv.fmt == LinearFormat::Q8_0 { 64 } else { 8 };
                     let mut gdn_pair_done = false;
                     if b >= 1 && b <= max_pair_b && matches!(gdn.wqkv.fmt, LinearFormat::Q4_0 | LinearFormat::Q8_0) && gdn.wqkv.fmt == gdn.wgate.fmt && gdn.wqkv.bias.is_none() && gdn.wgate.bias.is_none() {
                         let k_arg = if gdn.wqkv.fmt == LinearFormat::Q8_0 { -(gdn.wqkv.n_in as i32) } else { gdn.wqkv.n_in as i32 };
@@ -779,7 +779,7 @@ impl StandardLlm {
                 }
                 StdAttn::Gqa(gqa) => {
                     let q_proj_dst = if gqa.q_has_gate { self.q_full_buf.ptr as *mut f32 } else { self.q_buf.ptr as *mut f32 };
-                    let max_qkv_b = if cfg!(target_os = "macos") { 16 } else if gqa.wq.fmt == LinearFormat::Q8_0 { 64 } else { 8 };
+                    let max_qkv_b = if cfg!(target_os = "macos") { 64 } else if gqa.wq.fmt == LinearFormat::Q8_0 { 64 } else { 8 };
                     let min_qkv_b = if gqa.wq.fmt == LinearFormat::Q8_0 { 1 } else { 2 };
                     let mut qkv_done = false;
                     if b >= min_qkv_b && b <= max_qkv_b && matches!(gqa.wq.fmt, LinearFormat::Q4_0 | LinearFormat::Q8_0) && gqa.wq.fmt == gqa.wk.fmt && gqa.wq.fmt == gqa.wv.fmt && gqa.wq.bias.is_none() && gqa.wk.bias.is_none() && gqa.wv.bias.is_none() {
@@ -1051,7 +1051,7 @@ impl StandardLlm {
         if screen_in_body {
             if let Some(ref head) = self.lm_head {
                 let mut ok = true;
-                let max_ch = if b >= 17 && !cfg!(target_os = "macos") { 64usize } else { 16usize };
+                let max_ch = if b >= 17 { 64usize } else { 16usize };
                 let mut r_off = 0usize;
                 while r_off < b {
                     let take = (b - r_off).min(max_ch);
@@ -1662,10 +1662,13 @@ impl StandardLlm {
         let mut screened_ok = false;
         if self.can_screen_lm_head(n_users) {
             if let Some(ref head) = self.lm_head {
-                if !cfg!(target_os = "macos") {
+                let xq_p = if cfg!(target_os = "macos") {
+                    std::ptr::null()
+                } else {
                     unsafe { ops::rad_quantize_q8_1(s, head_x_ptr, self.xq_buf.ptr, n_embd_i, n_users as i32); }
-                }
-                let rc = unsafe { ops_ext::rad_llm_lm_head_screen_sample(s, head.w.ptr as *const u8, 8, self.xq_buf.ptr, head_x_ptr, self.cfg.vocab_size as i32, n_embd_i, n_users as i32, 0, 0, self.cfg.final_logit_softcap, 0.0, 0, 1.0, 0.0, 0, args_ptr, std::ptr::null_mut()) };
+                    self.xq_buf.ptr as *const core::ffi::c_void
+                };
+                let rc = unsafe { ops_ext::rad_llm_lm_head_screen_sample(s, head.w.ptr as *const u8, 8, xq_p, head_x_ptr, self.cfg.vocab_size as i32, n_embd_i, n_users as i32, 0, 0, self.cfg.final_logit_softcap, 0.0, 0, 1.0, 0.0, 0, args_ptr, std::ptr::null_mut()) };
                 if rc == 0 {
                     screened_ok = true;
                 }

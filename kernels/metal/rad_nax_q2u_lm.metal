@@ -570,6 +570,152 @@ kernel void mtl_nax_q2u_tp_screen_b16(
     }
 }
 
+kernel void mtl_nax_q2u_tp_screen_b64(
+    const device uchar* W [[buffer(0)]],
+    device half* Xh [[buffer(1)]],
+    device float* cand_scores [[buffer(2)]],
+    device int* cand_ids [[buffer(3)]],
+    device float* tile_max [[buffer(4)]],
+    device float* tile_sum [[buffer(5)]],
+    constant Q2uTpScreenParams& p [[buffer(6)]],
+    uint tgid [[threadgroup_position_in_grid]],
+    ushort lane [[thread_index_in_simdgroup]],
+    ushort sg [[simdgroup_index_in_threadgroup]]
+) {
+    int n_tile = int(tgid) * 4 + int(sg);
+    int row_base = n_tile * 32;
+    if (row_base >= p.n_eff) return;
+    int nblk = p.k >> 5;
+    ulong tile_bytes = ulong(nblk) * 320ul;
+    const device uchar* tbase = W + ulong(n_tile) * tile_bytes;
+    int cy = int(((lane >> 1u) & 3u) | ((lane >> 2u) & 4u));
+    threadgroup float sm_p[4][16 * 32];
+
+    tensor<device half, dextents<int, 2>, tensor_inline> tA(Xh, dextents<int, 2>(p.k, p.b + 64));
+    constexpr auto desc = matmul2d_descriptor(16, 32, 32, false, true, false, matmul2d_descriptor::mode::multiply_accumulate);
+    matmul2d<desc, execution_simdgroup> op;
+    auto ct_b = op.template get_right_input_cooperative_tensor<half, half, float>();
+    auto acc0 = op.template get_destination_cooperative_tensor<nax_unqual_t<decltype(tA)>, nax_unqual_t<decltype(ct_b)>, float>();
+    auto acc1 = op.template get_destination_cooperative_tensor<nax_unqual_t<decltype(tA)>, nax_unqual_t<decltype(ct_b)>, float>();
+    tensor<threadgroup float, dextents<int, 2>, tensor_inline> tS(&sm_p[sg][0], dextents<int, 2>(32, 16));
+    int r = row_base + int(lane);
+    bool valid = (r < p.n_eff);
+
+    for (int m0 = 0; m0 < p.b; m0 += 32) {
+        int nb = min(32, p.b - m0);
+        for (ushort e = 0; e < acc0.get_capacity(); ++e) {
+            acc0[e] = 0.0f;
+            acc1[e] = 0.0f;
+        }
+        if (nblk > 0) {
+            uint2 wq = reinterpret_cast<const device uint2*>(tbase)[lane];
+            half4 dw = reinterpret_cast<const device half4*>(tbase + 256ul)[cy];
+            for (int b = 0; b < nblk; ++b) {
+                uint2 wq_n;
+                half4 dw_n;
+                if (b + 1 < nblk) {
+                    const device uchar* bpn = tbase + ulong(b + 1) * 320ul;
+                    wq_n = reinterpret_cast<const device uint2*>(bpn)[lane];
+                    dw_n = reinterpret_cast<const device half4*>(bpn + 256ul)[cy];
+                }
+                uint ws[2] = {wq.x, wq.y};
+                half d[4] = {dw.x, dw.y, dw.z, dw.w};
+                #pragma unroll
+                for (int q = 0; q < 4; ++q) {
+                    uint ww = ws[q >> 1] >> ((q & 1) * 4u);
+                    half4 dv = half4(d[q]);
+                    half4 md = dv * half(-1.5h);
+                    half4 lo = fma(half4(as_type<uchar4>(ww & 0x03030303u)), dv, md);
+                    half4 hi = fma(half4(as_type<uchar4>((ww >> 2u) & 0x03030303u)), dv, md);
+                    int pb = q * 4;
+                    ct_b[pb + 0] = lo.x; ct_b[pb + 1] = lo.y; ct_b[pb + 2] = lo.z; ct_b[pb + 3] = lo.w;
+                    ct_b[16 + pb + 0] = hi.x; ct_b[16 + pb + 1] = hi.y; ct_b[16 + pb + 2] = hi.z; ct_b[16 + pb + 3] = hi.w;
+                }
+                auto sA0 = tA.slice(b * 32, m0);
+                op.run(sA0, ct_b, acc0);
+                if (nb > 16) {
+                    auto sA1 = tA.slice(b * 32, m0 + 16);
+                    op.run(sA1, ct_b, acc1);
+                }
+                wq = wq_n;
+                dw = dw_n;
+            }
+        }
+        int nb0 = min(16, nb);
+        acc0.store(tS);
+        simdgroup_barrier(mem_flags::mem_threadgroup);
+        for (int lm = 0; lm < nb0; ++lm) {
+            int m = m0 + lm;
+            float v = valid ? sm_p[sg][lm * 32 + int(lane)] : -1e30f;
+            float b1 = v;
+            int i1 = int(lane);
+            #pragma unroll
+            for (ushort off = 16; off > 0; off >>= 1) {
+                float ov = simd_shuffle_xor(b1, off);
+                int oi = simd_shuffle_xor(i1, off);
+                if (ov > b1 || (ov == b1 && oi < i1)) { b1 = ov; i1 = oi; }
+            }
+            float tsum = simd_sum(valid ? exp(v - b1) : 0.0f);
+            float b2 = (valid && int(lane) != i1) ? v : -1e30f;
+            int i2 = (valid && int(lane) != i1) ? int(lane) : i1;
+            #pragma unroll
+            for (ushort off = 16; off > 0; off >>= 1) {
+                float ov = simd_shuffle_xor(b2, off);
+                int oi = simd_shuffle_xor(i2, off);
+                if (ov > b2 || (ov == b2 && oi < i2)) { b2 = ov; i2 = oi; }
+            }
+            if (lane == 0u) {
+                ulong base = (ulong(m) * ulong(p.n_tiles) + ulong(n_tile)) * 2ul;
+                cand_scores[base + 0] = b1;
+                cand_ids[base + 0] = row_base + i1;
+                cand_scores[base + 1] = b2;
+                cand_ids[base + 1] = row_base + i2;
+                ulong toff = ulong(m) * ulong(p.n_tiles) + ulong(n_tile);
+                tile_max[toff] = b1;
+                tile_sum[toff] = tsum;
+            }
+        }
+        if (nb > 16) {
+            simdgroup_barrier(mem_flags::mem_threadgroup);
+            acc1.store(tS);
+            simdgroup_barrier(mem_flags::mem_threadgroup);
+            int nb1 = nb - 16;
+            for (int lm = 0; lm < nb1; ++lm) {
+                int m = m0 + 16 + lm;
+                float v = valid ? sm_p[sg][lm * 32 + int(lane)] : -1e30f;
+                float b1 = v;
+                int i1 = int(lane);
+                #pragma unroll
+                for (ushort off = 16; off > 0; off >>= 1) {
+                    float ov = simd_shuffle_xor(b1, off);
+                    int oi = simd_shuffle_xor(i1, off);
+                    if (ov > b1 || (ov == b1 && oi < i1)) { b1 = ov; i1 = oi; }
+                }
+                float tsum = simd_sum(valid ? exp(v - b1) : 0.0f);
+                float b2 = (valid && int(lane) != i1) ? v : -1e30f;
+                int i2 = (valid && int(lane) != i1) ? int(lane) : i1;
+                #pragma unroll
+                for (ushort off = 16; off > 0; off >>= 1) {
+                    float ov = simd_shuffle_xor(b2, off);
+                    int oi = simd_shuffle_xor(i2, off);
+                    if (ov > b2 || (ov == b2 && oi < i2)) { b2 = ov; i2 = oi; }
+                }
+                if (lane == 0u) {
+                    ulong base = (ulong(m) * ulong(p.n_tiles) + ulong(n_tile)) * 2ul;
+                    cand_scores[base + 0] = b1;
+                    cand_ids[base + 0] = row_base + i1;
+                    cand_scores[base + 1] = b2;
+                    cand_ids[base + 1] = row_base + i2;
+                    ulong toff = ulong(m) * ulong(p.n_tiles) + ulong(n_tile);
+                    tile_max[toff] = b1;
+                    tile_sum[toff] = tsum;
+                }
+            }
+        }
+        if (m0 + 32 < p.b) simdgroup_barrier(mem_flags::mem_threadgroup);
+    }
+}
+
 inline float nax_q2u_prng_u01(ulong x) {
     x += 0x9e3779b97f4a7c15ul;
     x = (x ^ (x >> 30)) * 0xbf58476d1ce4e5b9ul;

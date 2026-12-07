@@ -655,7 +655,7 @@ int rad_gemm_q4_0_sudot4(hipStream_t s, const uint8_t* w, const void* xq, float*
         Xf16Slot* slot = find_xf16_slot_entry(xq);
         void* xh = slot ? slot->xh : nullptr;
         if (xh != nullptr) {
-            bool want_i8 = ((g_flux_i8_mode != 0 && b >= 64) || (prefill_i8_enabled() && (b >= 512 || (b >= 256 && n >= 1024 && n <= 32768 && k >= 1024)))) && (k & 63) == 0 && (n & 63) == 0;
+            bool want_i8 = ((g_flux_i8_mode != 0 && b >= 64) || (prefill_i8_enabled() && (b >= 512 || (b >= 256 && n >= 1024 && n <= 32768 && k >= 1024)))) && (k & 63) == 0 && ((n & 63) == 0 || (g_flux_i8_mode == 0 && b >= 512 && n >= 128 && (n & 3) == 0));
             if (!want_i8 && slot->i8_valid) {
                 void* ensured = rad_mtl_ensure_xf16_for_xq(s, xq, k, b);
                 if (ensured != nullptr) xh = ensured;
