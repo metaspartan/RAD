@@ -3,10 +3,125 @@
 #include <cublas_v2.h>
 #include <stdint.h>
 #include <stddef.h>
+#include <stdlib.h>
 #include <mutex>
+#if defined(__aarch64__) && defined(__linux__)
+#include <dlfcn.h>
+#include <sys/auxv.h>
+#include <atomic>
+#endif
 
 static std::mutex g_cublas_mtx;
 static cublasHandle_t g_cublas_handle = nullptr;
+
+#if defined(__aarch64__) && defined(__linux__)
+namespace {
+using CuWriteVal32Fn = int (*)(void*, uint64_t, uint32_t, unsigned int);
+using CuStreamQueryFn = int (*)(void*);
+using CuStreamCapFn = int (*)(void*, int*);
+using CuMemHostAllocFn = int (*)(void**, size_t, unsigned int);
+using CuMemHostGetDevFn = int (*)(uint64_t*, void*, unsigned int);
+
+struct WfetApi {
+    CuWriteVal32Fn write_val = nullptr;
+    CuStreamQueryFn query = nullptr;
+    CuStreamCapFn is_cap = nullptr;
+    CuMemHostAllocFn host_alloc = nullptr;
+    CuMemHostGetDevFn get_dev = nullptr;
+    uint64_t ticks_100us = 100000;
+    std::atomic<bool> disabled{false};
+    bool ready = false;
+};
+
+static WfetApi& wfet_api() {
+    static WfetApi api;
+    static std::once_flag once;
+    std::call_once(once, []() {
+        const char* ev = getenv("RAD_CUDA_WFET");
+        if (ev && ev[0] == '0') return;
+        unsigned long hw2 = getauxval(AT_HWCAP2);
+        if ((hw2 & (1UL << 31)) == 0) return;
+        void* lib = dlopen("libcuda.so.1", RTLD_LAZY);
+        if (!lib) return;
+        api.write_val = reinterpret_cast<CuWriteVal32Fn>(dlsym(lib, "cuStreamWriteValue32_v2"));
+        if (!api.write_val) api.write_val = reinterpret_cast<CuWriteVal32Fn>(dlsym(lib, "cuStreamWriteValue32"));
+        api.query = reinterpret_cast<CuStreamQueryFn>(dlsym(lib, "cuStreamQuery"));
+        api.is_cap = reinterpret_cast<CuStreamCapFn>(dlsym(lib, "cuStreamIsCapturing"));
+        api.host_alloc = reinterpret_cast<CuMemHostAllocFn>(dlsym(lib, "cuMemHostAlloc"));
+        api.get_dev = reinterpret_cast<CuMemHostGetDevFn>(dlsym(lib, "cuMemHostGetDevicePointer_v2"));
+        if (!api.get_dev) api.get_dev = reinterpret_cast<CuMemHostGetDevFn>(dlsym(lib, "cuMemHostGetDevicePointer"));
+        if (api.write_val && api.query && api.is_cap && api.host_alloc && api.get_dev) {
+            uint64_t freq = 0;
+            asm volatile("mrs %0, cntfrq_el0" : "=r"(freq));
+            api.ticks_100us = (freq / 10000ULL > 1000ULL) ? (freq / 10000ULL) : 1000ULL;
+            api.ready = true;
+        }
+    });
+    return api;
+}
+
+struct WfetSlot {
+    volatile uint32_t* host_ptr = nullptr;
+    uint64_t dev_ptr = 0;
+    uint32_t seq = 0;
+    bool init = false;
+};
+
+static thread_local WfetSlot tls_wfet_slot;
+
+static bool wfet_park_stream(void* s) {
+    WfetApi& a = wfet_api();
+    if (!a.ready || a.disabled.load(std::memory_order_relaxed)) return false;
+    int cap = 0;
+    if (a.is_cap(s, &cap) != 0 || cap != 0) return false;
+    if (!tls_wfet_slot.init) {
+        tls_wfet_slot.init = true;
+        void* p = nullptr;
+        uint64_t dp = 0;
+        if (a.host_alloc(&p, 64, 2) == 0 && p && a.get_dev(&dp, p, 0) == 0 && dp != 0) {
+            *reinterpret_cast<uint32_t*>(p) = 0;
+            tls_wfet_slot.host_ptr = reinterpret_cast<volatile uint32_t*>(p);
+            tls_wfet_slot.dev_ptr = dp;
+        }
+    }
+    if (!tls_wfet_slot.host_ptr) return false;
+    uint32_t next = tls_wfet_slot.seq + 1u;
+    if (next == 0u) next = 1u;
+    tls_wfet_slot.seq = next;
+    int rc = a.write_val(s, tls_wfet_slot.dev_ptr, next, 0);
+    if (rc != 0) {
+        if (rc == 801) a.disabled.store(true, std::memory_order_relaxed);
+        return false;
+    }
+    const uint32_t* hp = const_cast<const uint32_t*>(tls_wfet_slot.host_ptr);
+    for (int iter = 0; iter < 5000; ++iter) {
+        if (__atomic_load_n(hp, __ATOMIC_ACQUIRE) == next) return true;
+        uint64_t now = 0;
+        asm volatile("mrs %0, cntvct_el0" : "=r"(now));
+        uint64_t dl = now + a.ticks_100us;
+        uint32_t val = 0;
+        asm volatile(
+            ".arch armv8.7-a\n"
+            "sevl\n"
+            "wfe\n"
+            "ldxr %w0, [%1]\n"
+            "cmp %w0, %w2\n"
+            "b.eq 2f\n"
+            "wfet %3\n"
+            "2:\n"
+            "clrex\n"
+            ".arch armv8-a\n"
+            : "=&r"(val)
+            : "r"(hp), "r"(next), "r"(dl)
+            : "cc", "memory"
+        );
+        if (val == next || __atomic_load_n(hp, __ATOMIC_ACQUIRE) == next) return true;
+        if (a.query(s) != 600) break;
+    }
+    return true;
+}
+}
+#endif
 
 extern "C" cublasHandle_t rad_cuda_cublas_handle(cudaStream_t s) {
     std::lock_guard<std::mutex> lk(g_cublas_mtx);
@@ -48,6 +163,9 @@ int hipStreamCreate(void** s) {
     return (int)cudaStreamCreate((cudaStream_t*)s);
 }
 int hipStreamSynchronize(void* s) {
+#if defined(__aarch64__) && defined(__linux__)
+    (void)wfet_park_stream(s);
+#endif
     return (int)cudaStreamSynchronize((cudaStream_t)s);
 }
 int hipEventCreateWithFlags(void** ev, unsigned int flags) {
@@ -91,6 +209,11 @@ int hipSetDevice(int d) {
     return (int)cudaSetDevice(d);
 }
 int hipSetDeviceFlags(unsigned int flags) {
+#if defined(__aarch64__) && defined(__linux__)
+    if (flags == 1 && wfet_api().ready) {
+        return (int)cudaSetDeviceFlags(cudaDeviceScheduleYield | cudaDeviceMapHost);
+    }
+#endif
     return (int)cudaSetDeviceFlags(flags);
 }
 int hipGetDevice(int* d) {

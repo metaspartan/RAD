@@ -1715,6 +1715,8 @@ extern "C" {
 
 int rad_cuda_qsa_gqa8_mma_dh256_qg1(void*, const float*, const __half*, const __half*, const uint64_t*, const int*, const int*, float*, const int*, int, int, int, int, int, int, int, float, int);
 int rad_cuda_qsa_gqa8_mma_dh256_smallq(void*, const float*, const __half*, const __half*, const uint64_t*, const uint32_t*, const int*, float*, const int*, int, int, int, int, int, int, float, int, int);
+int rad_cuda_qsa_gqa8_fp8_dh256(void*, const float*, const __half*, const __half*, const uint64_t*, const int*, const int*, uint32_t*, int*, float*, const int*, int, int, int, int, int, int, int, float, int);
+int rad_cuda_qsa_gqa8_fp8_qg2_dh256(void*, const float*, const __half*, const __half*, const uint64_t*, const uint32_t*, const int*, float*, const int*, int, int, int, int, int, int, float, int);
 
 int rad_cuda_qsa_gqa8_mma_dh256(
     void* s_v, const float* q, const __half* kc, const __half* vc,
@@ -1843,6 +1845,13 @@ int rad_llm_gqa_qsa_f16(
     }
     if (!d_pos0 && b > 16 && ((is_tree ? pos0_imm : (pos0_imm + b)) / kpool) <= top_k_blocks) {
         if (gqa == 8 && b >= 32 && (32 % kpool) == 0 &&
+            rad_cuda_qsa_gqa8_fp8_dh256(
+                s_v, q, reinterpret_cast<const __half*>(kc), reinterpret_cast<const __half*>(vc),
+                d_tree_anc, nullptr, nullptr, nullptr, nullptr, out,
+                d_pos0, pos0_imm, b, n_head, n_head_kv, max_ctx, kpool, top_k_blocks, softcap, is_tree) == 0) {
+            return 0;
+        }
+        if (gqa == 8 && b >= 32 && (32 % kpool) == 0 &&
             rad_cuda_qsa_gqa8_mma_dh256(
                 s_v, q, reinterpret_cast<const __half*>(kc), reinterpret_cast<const __half*>(vc),
                 d_tree_anc, nullptr, nullptr, out,
@@ -1854,6 +1863,22 @@ int rad_llm_gqa_qsa_f16(
     int cur_pools = ((is_tree ? pos0_imm : (pos0_imm + b)) / kpool);
     static int qsa_qg_env = -1;
     if (qsa_qg_env < 0) { const char* ev = getenv("RAD_QSA_QG"); qsa_qg_env = (ev && ev[0]) ? atoi(ev) : 0; }
+    if (qsa_qg_env == 0 && gqa == 8 && b >= 32 && (32 % kpool) == 0 && top_k_blocks <= 512) {
+        int end_ctx = is_tree ? pos0_imm : (pos0_imm + b);
+        static int fp8_qg2_thr = -1;
+        if (fp8_qg2_thr < 0) { const char* ev = getenv("RAD_QSA_FP8_QG2_CTX"); fp8_qg2_thr = (ev && ev[0]) ? atoi(ev) : 16384; }
+        if (end_ctx > fp8_qg2_thr) {
+            int n_grps2 = (b + 1) / 2;
+            if (cqsa_ensure_union(s, (size_t)n_grps2)) {
+                rad_cuda_qsa_group_union_small_k<2, 2048, 1024><<<dim3(n_grps2), dim3(256), 0, s>>>(top_blocks, n_sel, g_cqsa_union, g_cqsa_union_cnt, b, top_k_blocks);
+                if (rad_cuda_qsa_gqa8_fp8_qg2_dh256(s_v, q, reinterpret_cast<const __half*>(kc), reinterpret_cast<const __half*>(vc), d_tree_anc, g_cqsa_union, g_cqsa_union_cnt, out, d_pos0, pos0_imm, b, n_head, n_head_kv, max_ctx, kpool, softcap, is_tree) == 0) return 0;
+            }
+        } else {
+            int n_grps_fp8 = (b + 7) / 8;
+            if (cqsa_ensure_union(s, (size_t)n_grps_fp8) &&
+                rad_cuda_qsa_gqa8_fp8_dh256(s_v, q, reinterpret_cast<const __half*>(kc), reinterpret_cast<const __half*>(vc), d_tree_anc, top_blocks, n_sel, g_cqsa_union, g_cqsa_union_cnt, out, d_pos0, pos0_imm, b, n_head, n_head_kv, max_ctx, kpool, top_k_blocks, softcap, is_tree) == 0) return 0;
+        }
+    }
     int eff_qg = (qsa_qg_env > 0) ? qsa_qg_env : (((is_tree ? pos0_imm : (pos0_imm + b)) <= 32768) ? 1 : 2);
     if (gqa == 8 && b >= 32 && (32 % kpool) == 0 && top_k_blocks <= 512 && eff_qg == 1) {
         if (rad_cuda_qsa_gqa8_mma_dh256_qg1(s_v, q, reinterpret_cast<const __half*>(kc), reinterpret_cast<const __half*>(vc), d_tree_anc, top_blocks, n_sel, out, d_pos0, pos0_imm, b, n_head, n_head_kv, max_ctx, kpool, top_k_blocks, softcap, is_tree) == 0) return 0;

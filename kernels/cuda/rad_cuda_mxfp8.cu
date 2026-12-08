@@ -1518,12 +1518,12 @@ __global__ void cu_gdn_recur_chain_multi_roll_128_k(
     float dt_b = ssm_dt[hv];
     size_t h_off = (size_t)hv * 16384u;
 
-    __shared__ float4 sm_q[32];
-    __shared__ float4 sm_k[32];
-    __shared__ float sm_y[128];
-    __shared__ float sm_sc[2];
+    __shared__ float4 sm_q[16][32];
+    __shared__ float4 sm_k[16][32];
+    __shared__ float sm_y[16][128];
+    __shared__ float sm_sc[16][2];
 
-    float4 wv_norm = (sg == 0) ? reinterpret_cast<const float4*>(ssm_norm)[lane] : make_float4(0.f, 0.f, 0.f, 0.f);
+    float4 wv_norm = reinterpret_cast<const float4*>(ssm_norm)[lane];
     float4 sr[8];
     if (state_f16) {
 #pragma unroll
@@ -1539,39 +1539,41 @@ __global__ void cu_gdn_recur_chain_multi_roll_128_k(
         const float* pqkv = prev_qkv_conv + (size_t)p_off * (size_t)conv_dim;
         const float* pa_u = prev_alpha + (size_t)p_off * (size_t)n_v_heads;
         const float* pb_u = prev_beta + (size_t)p_off * (size_t)n_v_heads;
-        for (int t = 0; t < p_acc; ++t) {
-            const float* qt = pqkv + (size_t)t * (size_t)conv_dim;
-            if (sg == 0) {
+        for (int p0 = 0; p0 < p_acc; p0 += 16) {
+            int pblk = min(16, p_acc - p0);
+            if (sg < pblk) {
+                int t = p0 + sg;
+                const float* qt = pqkv + (size_t)t * (size_t)conv_dim;
                 float4 kv = reinterpret_cast<const float4*>(qt + (size_t)q_dim + (size_t)hk * 128u)[lane];
-                float kk = lt_warp_sum(kv.x * kv.x + kv.y * kv.y + kv.z * kv.z + kv.w * kv.w);
-                float inv_k = rsqrtf(kk + aeps);
-                sm_k[lane] = make_float4(kv.x * inv_k, kv.y * inv_k, kv.z * inv_k, kv.w * inv_k);
+                float inv_k = rsqrtf(lt_warp_sum(kv.x * kv.x + kv.y * kv.y + kv.z * kv.z + kv.w * kv.w) + aeps);
+                sm_k[sg][lane] = make_float4(kv.x * inv_k, kv.y * inv_k, kv.z * inv_k, kv.w * inv_k);
                 if (lane == 0) {
                     float a_in = pa_u[(size_t)t * n_v_heads + hv] + dt_b;
                     float sp = (a_in > 20.0f) ? a_in : logf(1.0f + expf(a_in));
-                    sm_sc[0] = expf(sa * sp);
-                    sm_sc[1] = 1.0f / (1.0f + expf(-pb_u[(size_t)t * n_v_heads + hv]));
+                    sm_sc[sg][0] = expf(sa * sp);
+                    sm_sc[sg][1] = 1.0f / (1.0f + expf(-pb_u[(size_t)t * n_v_heads + hv]));
                 }
             }
             __syncthreads();
-            float4 kv = sm_k[lane];
-            float decay = sm_sc[0];
-            float bv = sm_sc[1];
-            const float* vh = qt + (size_t)(q_dim * 2) + (size_t)hv * 128u + row0;
-            float4 vh0 = reinterpret_cast<const float4*>(vh)[0];
-            float4 vh1 = reinterpret_cast<const float4*>(vh)[1];
-            float v_arr[8] = {vh0.x, vh0.y, vh0.z, vh0.w, vh1.x, vh1.y, vh1.z, vh1.w};
+            for (int j = 0; j < pblk; ++j) {
+                const float* qt = pqkv + (size_t)(p0 + j) * (size_t)conv_dim;
+                float4 kv = sm_k[j][lane];
+                float decay = sm_sc[j][0];
+                float bv = sm_sc[j][1];
+                const float* vh = qt + (size_t)(q_dim * 2) + (size_t)hv * 128u + row0;
+                float4 vh0 = reinterpret_cast<const float4*>(vh)[0];
+                float4 vh1 = reinterpret_cast<const float4*>(vh)[1];
+                float v_arr[8] = {vh0.x, vh0.y, vh0.z, vh0.w, vh1.x, vh1.y, vh1.z, vh1.w};
 #pragma unroll
-            for (int i = 0; i < 8; ++i) {
-                sr[i].x *= decay; sr[i].y *= decay; sr[i].z *= decay; sr[i].w *= decay;
-                float km = lt_warp_sum(sr[i].x * kv.x + sr[i].y * kv.y + sr[i].z * kv.z + sr[i].w * kv.w);
-                float di = (v_arr[i] - km) * bv;
-                sr[i].x = fmaf(kv.x, di, sr[i].x);
-                sr[i].y = fmaf(kv.y, di, sr[i].y);
-                sr[i].z = fmaf(kv.z, di, sr[i].z);
-                sr[i].w = fmaf(kv.w, di, sr[i].w);
+                for (int i = 0; i < 8; ++i) {
+                    sr[i].x *= decay; sr[i].y *= decay; sr[i].z *= decay; sr[i].w *= decay;
+                    float km = lt_warp_sum(sr[i].x * kv.x + sr[i].y * kv.y + sr[i].z * kv.z + sr[i].w * kv.w);
+                    float di = (v_arr[i] - km) * bv;
+                    sr[i].x = fmaf(kv.x, di, sr[i].x); sr[i].y = fmaf(kv.y, di, sr[i].y);
+                    sr[i].z = fmaf(kv.z, di, sr[i].z); sr[i].w = fmaf(kv.w, di, sr[i].w);
+                }
             }
-            __syncthreads();
+            if (p0 + 16 < p_acc) __syncthreads();
         }
         if (state_f16) {
 #pragma unroll
@@ -1589,68 +1591,65 @@ __global__ void cu_gdn_recur_chain_multi_roll_128_k(
     const float* b_u = beta + (size_t)off * (size_t)n_v_heads;
     float* out_u = out + (size_t)off * (size_t)v_dim;
 
-    for (int t = 0; t < ku; ++t) {
-        const float* qt = qkv_u + (size_t)t * (size_t)conv_dim;
-        if (sg == 0) {
+    for (int t0 = 0; t0 < ku; t0 += 16) {
+        int tblk = min(16, ku - t0);
+        if (p_acc > 0 || t0 > 0) __syncthreads();
+        if (sg < tblk) {
+            int t = t0 + sg;
+            const float* qt = qkv_u + (size_t)t * (size_t)conv_dim;
             float4 qv = reinterpret_cast<const float4*>(qt + (size_t)hk * 128u)[lane];
-            float qq = lt_warp_sum(qv.x * qv.x + qv.y * qv.y + qv.z * qv.z + qv.w * qv.w);
-            float inv_q = rsqrtf(qq + aeps) * 0.08838834764831845f;
-            sm_q[lane] = make_float4(qv.x * inv_q, qv.y * inv_q, qv.z * inv_q, qv.w * inv_q);
+            float inv_q = rsqrtf(lt_warp_sum(qv.x * qv.x + qv.y * qv.y + qv.z * qv.z + qv.w * qv.w) + aeps) * 0.08838834764831845f;
+            sm_q[sg][lane] = make_float4(qv.x * inv_q, qv.y * inv_q, qv.z * inv_q, qv.w * inv_q);
+            float4 kv = reinterpret_cast<const float4*>(qt + (size_t)q_dim + (size_t)hk * 128u)[lane];
+            float inv_k = rsqrtf(lt_warp_sum(kv.x * kv.x + kv.y * kv.y + kv.z * kv.z + kv.w * kv.w) + aeps);
+            sm_k[sg][lane] = make_float4(kv.x * inv_k, kv.y * inv_k, kv.z * inv_k, kv.w * inv_k);
             if (lane == 0) {
                 float a_in = a_u[(size_t)t * n_v_heads + hv] + dt_b;
                 float sp = (a_in > 20.0f) ? a_in : logf(1.0f + expf(a_in));
-                sm_sc[0] = expf(sa * sp);
-                sm_sc[1] = 1.0f / (1.0f + expf(-b_u[(size_t)t * n_v_heads + hv]));
+                sm_sc[sg][0] = expf(sa * sp);
+                sm_sc[sg][1] = 1.0f / (1.0f + expf(-b_u[(size_t)t * n_v_heads + hv]));
             }
-        } else if (sg == 1) {
-            float4 kv = reinterpret_cast<const float4*>(qt + (size_t)q_dim + (size_t)hk * 128u)[lane];
-            float kk = lt_warp_sum(kv.x * kv.x + kv.y * kv.y + kv.z * kv.z + kv.w * kv.w);
-            float inv_k = rsqrtf(kk + aeps);
-            sm_k[lane] = make_float4(kv.x * inv_k, kv.y * inv_k, kv.z * inv_k, kv.w * inv_k);
         }
         __syncthreads();
-        float4 qv = sm_q[lane];
-        float4 kv = sm_k[lane];
-        float decay = sm_sc[0];
-        float bv = sm_sc[1];
-        const float* vh = qt + (size_t)(q_dim * 2) + (size_t)hv * 128u + row0;
-        float4 vh0 = reinterpret_cast<const float4*>(vh)[0];
-        float4 vh1 = reinterpret_cast<const float4*>(vh)[1];
-        float v_arr[8] = {vh0.x, vh0.y, vh0.z, vh0.w, vh1.x, vh1.y, vh1.z, vh1.w};
-        float yv[8];
+        for (int j = 0; j < tblk; ++j) {
+            const float* qt = qkv_u + (size_t)(t0 + j) * (size_t)conv_dim;
+            float4 qv = sm_q[j][lane];
+            float4 kv = sm_k[j][lane];
+            float decay = sm_sc[j][0];
+            float bv = sm_sc[j][1];
+            const float* vh = qt + (size_t)(q_dim * 2) + (size_t)hv * 128u + row0;
+            float4 vh0 = reinterpret_cast<const float4*>(vh)[0];
+            float4 vh1 = reinterpret_cast<const float4*>(vh)[1];
+            float v_arr[8] = {vh0.x, vh0.y, vh0.z, vh0.w, vh1.x, vh1.y, vh1.z, vh1.w};
+            float yv[8];
 #pragma unroll
-        for (int i = 0; i < 8; ++i) {
-            sr[i].x *= decay; sr[i].y *= decay; sr[i].z *= decay; sr[i].w *= decay;
-            float km = lt_warp_sum(sr[i].x * kv.x + sr[i].y * kv.y + sr[i].z * kv.z + sr[i].w * kv.w);
-            float di = (v_arr[i] - km) * bv;
-            sr[i].x = fmaf(kv.x, di, sr[i].x);
-            sr[i].y = fmaf(kv.y, di, sr[i].y);
-            sr[i].z = fmaf(kv.z, di, sr[i].z);
-            sr[i].w = fmaf(kv.w, di, sr[i].w);
-            yv[i] = lt_warp_sum(sr[i].x * qv.x + sr[i].y * qv.y + sr[i].z * qv.z + sr[i].w * qv.w);
-        }
-        if (lane == 0) {
-            reinterpret_cast<float4*>(sm_y + row0)[0] = make_float4(yv[0], yv[1], yv[2], yv[3]);
-            reinterpret_cast<float4*>(sm_y + row0)[1] = make_float4(yv[4], yv[5], yv[6], yv[7]);
+            for (int i = 0; i < 8; ++i) {
+                sr[i].x *= decay; sr[i].y *= decay; sr[i].z *= decay; sr[i].w *= decay;
+                float km = lt_warp_sum(sr[i].x * kv.x + sr[i].y * kv.y + sr[i].z * kv.z + sr[i].w * kv.w);
+                float di = (v_arr[i] - km) * bv;
+                sr[i].x = fmaf(kv.x, di, sr[i].x); sr[i].y = fmaf(kv.y, di, sr[i].y);
+                sr[i].z = fmaf(kv.z, di, sr[i].z); sr[i].w = fmaf(kv.w, di, sr[i].w);
+                yv[i] = lt_warp_sum(sr[i].x * qv.x + sr[i].y * qv.y + sr[i].z * qv.z + sr[i].w * qv.w);
+            }
+            if (lane == 0) {
+                reinterpret_cast<float4*>(sm_y[j] + row0)[0] = make_float4(yv[0], yv[1], yv[2], yv[3]);
+                reinterpret_cast<float4*>(sm_y[j] + row0)[1] = make_float4(yv[4], yv[5], yv[6], yv[7]);
+            }
         }
         __syncthreads();
-        if (sg == 0) {
-            size_t base = ((size_t)t * n_v_heads + hv) * 128u;
-            float4 yo = reinterpret_cast<const float4*>(sm_y)[lane];
-            float ss = lt_warp_sum(yo.x * yo.x + yo.y * yo.y + yo.z * yo.z + yo.w * yo.w);
-            float inv = rsqrtf(ss * (1.0f / 128.0f) + aeps);
+        if (sg < tblk) {
+            size_t base = ((size_t)(t0 + sg) * n_v_heads + hv) * 128u;
+            float4 yo = reinterpret_cast<const float4*>(sm_y[sg])[lane];
+            float inv = rsqrtf(lt_warp_sum(yo.x * yo.x + yo.y * yo.y + yo.z * yo.z + yo.w * yo.w) * (1.0f / 128.0f) + aeps);
             float4 zv = reinterpret_cast<const float4*>(z_u + base)[lane];
             float gx = use_sig ? (1.0f / (1.0f + expf(-zv.x))) : (zv.x / (1.0f + expf(-zv.x)));
             float gy = use_sig ? (1.0f / (1.0f + expf(-zv.y))) : (zv.y / (1.0f + expf(-zv.y)));
             float gz = use_sig ? (1.0f / (1.0f + expf(-zv.z))) : (zv.z / (1.0f + expf(-zv.z)));
             float gw = use_sig ? (1.0f / (1.0f + expf(-zv.w))) : (zv.w / (1.0f + expf(-zv.w)));
             reinterpret_cast<float4*>(out_u + base)[lane] = make_float4(
-                yo.x * inv * wv_norm.x * gx,
-                yo.y * inv * wv_norm.y * gy,
-                yo.z * inv * wv_norm.z * gz,
-                yo.w * inv * wv_norm.w * gw);
+                yo.x * inv * wv_norm.x * gx, yo.y * inv * wv_norm.y * gy,
+                yo.z * inv * wv_norm.z * gz, yo.w * inv * wv_norm.w * gw);
         }
-        if (t + 1 < ku) __syncthreads();
     }
 }
 

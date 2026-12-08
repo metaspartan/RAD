@@ -47,8 +47,10 @@ kernel void mtl_sg_gdn_chunk32_prep(
     threadgroup float sm_G[32];
     threadgroup float sm_beta[32];
     threadgroup float sm_eg[32];
+    threadgroup float sm_inv_eg[32];
     threadgroup float sm_beg[32];
     threadgroup float sm_eg_k[32];
+    threadgroup int sm_fast_exp;
 
     for (int i = int(sg); i < 32; i += 4) {
         if (i < ct) {
@@ -78,20 +80,19 @@ kernel void mtl_sg_gdn_chunk32_prep(
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
 
-    if (tid == 0u) {
-        float acc = 0.0f;
-        for (int i = 0; i < 32; ++i) {
-            acc += sm_g[i];
-            sm_G[i] = acc;
+    if (sg == 0u) {
+        float acc = simd_prefix_inclusive_sum(sm_g[lane]);
+        sm_G[lane] = acc;
+        float G_end = simd_broadcast(acc, ushort(ct - 1));
+        if (lane == 0u) {
+            decay_buf[ulong(hv) * ulong(p.n_chunks) + ulong(c)] = exp(G_end);
+            sm_fast_exp = (G_end > -40.0f) ? 1 : 0;
         }
-        float G_end = sm_G[ct - 1];
-        decay_buf[ulong(hv) * ulong(p.n_chunks) + ulong(c)] = exp(G_end);
-        for (int i = 0; i < 32; ++i) {
-            float eg = (i < ct) ? exp(sm_G[i]) : 0.0f;
-            sm_eg[i] = eg;
-            sm_beg[i] = sm_beta[i] * eg;
-            sm_eg_k[i] = (i < ct) ? exp(G_end - sm_G[i]) : 0.0f;
-        }
+        float eg = (int(lane) < ct) ? exp(acc) : 0.0f;
+        sm_eg[lane] = eg;
+        sm_inv_eg[lane] = (int(lane) < ct && G_end > -40.0f) ? exp(-acc) : 0.0f;
+        sm_beg[lane] = sm_beta[lane] * eg;
+        sm_eg_k[lane] = (int(lane) < ct) ? exp(G_end - acc) : 0.0f;
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
 
@@ -118,9 +119,11 @@ kernel void mtl_sg_gdn_chunk32_prep(
     threadgroup_barrier(mem_flags::mem_threadgroup);
 
     int j = int(lane);
+    int fe = sm_fast_exp;
     for (int i = int(sg); i < 32; i += 4) {
         if (j < i && i < ct) {
-            sm_A[i * 32 + j] = sm_beta[i] * exp(sm_G[i] - sm_G[j]) * sm_A[i * 32 + j];
+            float d_ij = fe ? (sm_eg[i] * sm_inv_eg[j]) : exp(sm_G[i] - sm_G[j]);
+            sm_A[i * 32 + j] = sm_beta[i] * d_ij * sm_A[i * 32 + j];
         } else {
             sm_A[i * 32 + j] = 0.0f;
         }
@@ -167,7 +170,8 @@ kernel void mtl_sg_gdn_chunk32_prep(
     device half* M_out = M_buf + ch_idx * 1024ul;
     for (int i = int(sg); i < 32; i += 4) {
         if (j <= i && i < ct) {
-            M_out[i * 32 + j] = half(exp(sm_G[i] - sm_G[j]) * sm_A[i * 32 + j]);
+            float d_ij = fe ? (sm_eg[i] * sm_inv_eg[j]) : exp(sm_G[i] - sm_G[j]);
+            M_out[i * 32 + j] = half(d_ij * sm_A[i * 32 + j]);
         } else {
             M_out[i * 32 + j] = half(0.0h);
         }

@@ -83,6 +83,97 @@ struct UbtSeqSlot {
     kv: Vec<(DevBuf, DevBuf)>,
 }
 
+struct GammaDownshift {
+    tier: u8,
+    frames: u32,
+    low_streak: u32,
+    ema: f32,
+    has_ema: bool,
+    last_drafted: usize,
+    enabled: bool,
+}
+
+impl GammaDownshift {
+    fn new() -> Self {
+        let enabled = std::env::var("RAD_DFLASH2_ADAPTIVE_GAMMA")
+            .ok()
+            .map(|v| v.trim() != "0")
+            .unwrap_or(true);
+        Self {
+            tier: 0,
+            frames: 0,
+            low_streak: 0,
+            ema: 0.0,
+            has_ema: false,
+            last_drafted: 0,
+            enabled,
+        }
+    }
+
+    fn reset(&mut self) {
+        self.tier = 0;
+        self.frames = 0;
+        self.low_streak = 0;
+        self.ema = 0.0;
+        self.has_ema = false;
+        self.last_drafted = 0;
+    }
+
+    fn apply_flat(&mut self, proposed: usize, block_size: usize) -> usize {
+        if !self.enabled {
+            self.last_drafted = 0;
+            return proposed;
+        }
+        let mid = if block_size <= 8 { 4 } else { 7 };
+        let deep = if block_size <= 8 { 4 } else { 5 };
+        let w = if proposed <= mid {
+            proposed
+        } else {
+            match self.tier {
+                1 => mid,
+                2 => deep.min(mid),
+                _ => proposed,
+            }
+        };
+        self.last_drafted = w;
+        w
+    }
+
+    fn observe(&mut self, accepted: usize, block_size: usize) {
+        let drafted = self.last_drafted;
+        self.last_drafted = 0;
+        if !self.enabled || drafted == 0 {
+            return;
+        }
+        let acc = accepted.min(drafted) as f32;
+        self.frames = self.frames.saturating_add(1);
+        let ema = if self.has_ema {
+            self.ema + 0.3 * (acc - self.ema)
+        } else {
+            self.has_ema = true;
+            acc
+        };
+        self.ema = ema;
+        let snap_back = if block_size <= 8 { 2.45 } else { 2.60 };
+        if accepted >= drafted || ema >= snap_back {
+            self.tier = 0;
+            self.low_streak = 0;
+            return;
+        }
+        self.low_streak = if ema < 2.15 {
+            self.low_streak.saturating_add(1)
+        } else {
+            0
+        };
+        self.tier = match self.tier {
+            0 if self.frames >= 4 && self.low_streak >= 4 => if ema < 1.75 { 2 } else { 1 },
+            1 if ema < 1.75 => 2,
+            2 if ema >= 2.15 => 1,
+            t => t,
+        };
+    }
+}
+
 pub struct UBTreeDrafter {
     pub n_layers: usize,
     pub n_embd: usize,
@@ -153,6 +244,7 @@ pub struct UBTreeDrafter {
     multi_draft_failed: Vec<(Vec<usize>, usize, usize)>,
     draft_vocab: Option<crate::mtp_policy::MtpDraftVocab>,
     draft_vocab_init: bool,
+    gamma_ds: GammaDownshift,
 }
 
 unsafe impl Send for UBTreeDrafter {}
@@ -460,6 +552,7 @@ impl UBTreeDrafter {
             multi_draft_failed: Vec::new(),
             draft_vocab: None,
             draft_vocab_init: false,
+            gamma_ds: GammaDownshift::new(),
         })
     }
 
@@ -730,6 +823,7 @@ impl UBTreeDrafter {
     pub fn reset(&mut self) {
         self.ctx_len = 0;
         self.suffix.reset();
+        self.gamma_ds.reset();
     }
 
     pub fn index_prompt(&mut self, prompt: &[i32], first_tok: i32) {
@@ -804,6 +898,7 @@ impl UBTreeDrafter {
         if snap.kv_in_place {
             self.ctx_len = snap.ctx_len;
             self.suffix.reset();
+            self.gamma_ds.reset();
             return Ok(());
         }
         if snap.kv_layers.len() != self.layers.len() {
@@ -820,6 +915,7 @@ impl UBTreeDrafter {
         }
         self.ctx_len = snap.ctx_len;
         self.suffix.reset();
+        self.gamma_ds.reset();
         Ok(())
     }
 
@@ -933,6 +1029,7 @@ impl UBTreeDrafter {
         if n_tok == 0 {
             return Ok(());
         }
+        self.gamma_ds.observe(n_tok.saturating_sub(1), self.block_size);
         if pos0 + n_tok > self.max_ctx {
             anyhow::bail!("ubtree context overflow: {} + {} > {}", pos0, n_tok, self.max_ctx);
         }
@@ -1379,7 +1476,8 @@ impl UBTreeDrafter {
                     let mut best_b_i = b as i32;
                     let bb_raw = unsafe { std::slice::from_raw_parts_mut(&mut best_b_i as *mut i32 as *mut u8, 4) };
                     dev_copy_to_host(&df2.d_best_b, bb_raw)?;
-                    let n = (best_b_i as usize).clamp(2, b);
+                    let n_prop = (best_b_i as usize).clamp(2, b);
+                    let n = 1 + self.gamma_ds.apply_flat(n_prop - 1, b);
                     let mut tokens = vec![0i32; n];
                     dev_copy_to_host(&df2.d_draft_toks, unsafe { std::slice::from_raw_parts_mut(tokens.as_mut_ptr() as *mut u8, n * 4) })?;
                     let parents: Vec<i32> = (0..n).map(|i| i as i32 - 1).collect();
@@ -1475,7 +1573,8 @@ impl UBTreeDrafter {
                 let mut best_b_i = b as i32;
                 let bb_raw = unsafe { std::slice::from_raw_parts_mut(&mut best_b_i as *mut i32 as *mut u8, 4) };
                 dev_copy_to_host(&df2.d_best_b, bb_raw)?;
-                let n = (best_b_i as usize).clamp(2, b);
+                let n_prop = (best_b_i as usize).clamp(2, b);
+                let n = 1 + self.gamma_ds.apply_flat(n_prop - 1, b);
                 let mut tokens = vec![0i32; n];
                 dev_copy_to_host(&df2.d_draft_toks, unsafe { std::slice::from_raw_parts_mut(tokens.as_mut_ptr() as *mut u8, n * 4) })?;
                 let parents: Vec<i32> = (0..n).map(|i| i as i32 - 1).collect();
@@ -1485,7 +1584,8 @@ impl UBTreeDrafter {
             }
         }
         let Some(ref mut sel) = self.selector else {
-            let n_pred = (tree_nodes.clamp(2, b) - 1).min(depth_count);
+            let n_pred_prop = (tree_nodes.clamp(2, b) - 1).min(depth_count);
+            let n_pred = self.gamma_ds.apply_flat(n_pred_prop, b);
             let draft_toks = if let Some(toks) = target.try_lm_head_screen_sample_rows(h_pred_ptr, n_pred, None)? {
                 toks
             } else {

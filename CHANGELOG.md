@@ -2,6 +2,31 @@
 
 All notable changes to RAD are documented in this file.
 
+## [v0.70.0]
+
+### Highlights
+- **Blackwell (`sm_120` / `sm_121a`) 2.0x FP8 Tensor-Core QSA Prefill (`kernels/cuda/rad_qsa_fp8.cu`, `rad_qsa.cu`)**:
+  - Added native Blackwell block-scaled MXFP8 (`mma.sync.aligned.m16n8k32.row.col.kind::mxf8f6f4.block_scale.scale_vec::1X.f32.e4m3.e4m3.f32.ue8m0`) sparse QSA attention kernels for both `QG=8` (`cu_qsa_gqa8_fp8_dh256_k` with 16-bucket warp-pair sorted 8-token union and per-warp tile skip for `<= 16K` context / dense blocks) and `QG=2` (`cu_qsa_gqa8_fp8_qg2_dh256_k`, 128 threads, 4 blocks/SM, 4-warp parallel `P*V` for `> 16K` context up to `262K`).
+  - Enabled by default on Compute Capability `>= 12.0` (`RAD_CUDA_QSA_FP8`, threshold `RAD_QSA_FP8_QG2_CTX`, default `16384`).
+  - Wired into `kernels/cuda/build_rad_ops.sh` and `kernels/cuda/build_rad_ops.ps1` (also fixed whitespace trimming in `RAD_CUDA_ARCH` parsing on Windows).
+- **Cross-Platform Batched-16 2-Barrier GDN Verify & Multi-User GDN Roll (CUDA, ROCm HIP, Apple Metal)**:
+  - Batched Q/K normalization and softplus/decay/beta precomputation across up to 16 tokens in shared memory (`2` block barriers per 16 tokens instead of `2` per token) for single-user speculative tree verify (`cu_gdn_recur_norm_gate_tree_128_k`, `rad_llm_gdn_recur_norm_gate_tree_128_k`, `mtl_llm_gdn_recur_norm_gate_tree_128`) and multi-user rolling chain verify (`cu_gdn_recur_chain_multi_roll_128_k`, `hip_gdn_recur_chain_multi_roll_128_k`, `mtl_llm_gdn_recur_chain_multi8_roll_128`).
+- **GDN Chunk32 `fast_exp` & Metal SIMD Inclusive Prefix Sum (CUDA, ROCm HIP, Apple Metal NAX & SG)**:
+  - Replaced per-element `exp(G[i] - G[j])` calls with precomputed `eg[i] * inv_eg[j]` (guarded when `G_end > -40.0` to prevent overflow) across `cu_gdn_chunk32_prep_wmma_k`, `rocm_gdn_chunk32_prep_k`, `rad_nax_gdn_chunk.metal`, and `rad_sg_gdn_chunk.metal`.
+  - Replaced serial 32-step prefix loops with hardware `simd_prefix_inclusive_sum` on Metal NAX and SG prefill kernels.
+- **DFlash 2 Adaptive Gamma Downshift with Hysteresis (`crates/rad-core/src/ubtree.rs`)**:
+  - Added `GammaDownshift` (enabled by default, `RAD_DFLASH2_ADAPTIVE_GAMMA=0` to disable) that tracks EMA accepted-token length and smoothly downshifts flat-chain speculative draft width (`8 -> 4`) on low-acceptance prose stretches while snapping back immediately on high-acceptance code/math spans, auto-resetting on sequence reset or prefix snapshot restore.
+- **Multi-User `C4` Speculative Draft Width Tuning (`crates/rad-serve/src/std_worker.rs`)**:
+  - Raised default `C3..C4` multi-user speculative draft depth from `4` to `6` (`b = 4 * 6 = 24 <= 32`, staying inside the fast `b <= 32` GEMM tier while lifting `C4` throughput by `+8.6%`).
+- **ARMv9.2 `WFET` Zero-Spin CUDA Stream Synchronization (`kernels/cuda/rad_cuda_rt.cu`)**:
+  - Added automatic `AT_HWCAP2` detection and `cuStreamWriteValue32_v2` + ARMv8.7/v9.2 `wfet` timed wait-for-event synchronization on Grace Blackwell / ARM64 CUDA hosts (`RAD_CUDA_WFET=0` to opt out), cutting CPU polling jitter during speculative decode.
+- **Verified Multi-Platform Qwen4-35B-A3B + DFlash 2 Benchmarks**:
+  - **DGX Spark (`GB10`, `sm_121a`, `NVFP4-Hybrid` + DFlash 2)**: `64/64` exact greedy parity; Single-User Prose `109.4 tok/s` (`+8.4%` vs `100.9`), Code `152.7-163.6 tok/s`, Math `156.1 tok/s`, Code Rewrite `328.1-337.2 tok/s`; `C4` (`K=6`) `228.2 agg tok/s` (`+8.6%`); `C8` (`K=4`) `379.2 agg tok/s` (`+18.3%` vs `320.5`); Long-context prefill `6,275 / 6,161 / 6,021 / 5,758 / 5,268 tok/s` across `8K / 32K / 64K / 128K / 240K` (`+317` to `+431 tok/s` at `64K`, `+288 tok/s` at `128K`) with 100% needle retrieval.
+  - **NVIDIA RTX 5080 (`sm_120`, `IQ3_XXS` + DFlash 2, 16 GB VRAM)**: `pp512` `584.9 -> 826.8 tok/s` (`+41.4%`), `tg128` `113.4 -> 121.9 tok/s` (`+7.5%`), Single-User Prose `120.2 -> 134.0 tok/s` (`+11.5%`), Code `150.2 -> 162.1 tok/s` (`+7.9%`), Math `175.3 -> 209.6 tok/s` (`+19.6%`).
+  - **AMD Radeon R9700 (`gfx1201`, `UD-Q4_K_M` + DFlash 2)**: `64/64` exact greedy parity; `pp2048` `6,425.9 tok/s`, `tg128` `142.3 tok/s`, Single-User Prose `227.1 tok/s` (`8.72ms` verify), Code `272.7 tok/s`, Math `319.3 tok/s`, Code Rewrite `343.9 tok/s`, `B=4` `456.5 agg tok/s`, `B=8` `660.7 agg tok/s`.
+  - **Apple M5 Max (`Apple10`, Metal 4 NAX, `UD-Q4_K_M` + DFlash 2)**: `64/64` exact greedy parity; `pp512` `304.6 -> 657.6 tok/s` (`2.16x`), `pp2048` `4,414.7 -> 5,847.5 tok/s` (`+32.5%`), Single-User Code `226.2 -> 255.4 tok/s` (`+12.9%`), `B=4` `333.8 -> 342.3 agg tok/s`.
+  - **Apple M4 Pro (`Apple9`, Metal, `UD-Q4_K_M` + DFlash 2)**: Single-User Code `55.9 -> 62.8 tok/s` (`+12.3%`), Math `52.8 -> 67.6 tok/s` (`+28.0%`), Code Rewrite `58.4 -> 63.0 tok/s`.
+
 ## [v0.69.0]
 
 ### Highlights

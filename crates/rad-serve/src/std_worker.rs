@@ -1775,7 +1775,7 @@ pub(crate) fn run_standard_worker(
             } else {
                 env_k.unwrap_or(match n_u {
                     1..=2 => 6,
-                    3..=4 => env_k_c4.unwrap_or(4),
+                    3..=4 => env_k_c4.unwrap_or(6),
                     5..=8 => env_k_c8.unwrap_or(4),
                     _ => 3,
                 })

@@ -548,6 +548,8 @@ __global__ void rocm_gdn_chunk32_prep_k(
     __shared__ float sm_eg[32];
     __shared__ float sm_beg[32];
     __shared__ float sm_eg_k[32];
+    __shared__ float sm_inv_eg[32];
+    __shared__ int sm_fast_exp;
 
     for (int i = wid; i < 32; i += 4) {
         if (i < ct) {
@@ -594,9 +596,10 @@ __global__ void rocm_gdn_chunk32_prep_k(
         }
         sm_G[lane] = acc;
         float G_end = __shfl(acc, ct - 1, 32);
-        if (lane == 0) decay_buf[(size_t)hv * n_chunks + c] = __expf(G_end);
+        if (lane == 0) { decay_buf[(size_t)hv * n_chunks + c] = __expf(G_end); sm_fast_exp = (G_end > -40.0f) ? 1 : 0; }
         float eg = (lane < ct) ? __expf(acc) : 0.0f;
         sm_eg[lane] = eg;
+        sm_inv_eg[lane] = (lane < ct && G_end > -40.0f) ? __expf(-acc) : 0.0f;
         sm_beg[lane] = sm_beta[lane] * eg;
         sm_eg_k[lane] = (lane < ct) ? __expf(G_end - acc) : 0.0f;
     }
@@ -616,12 +619,13 @@ __global__ void rocm_gdn_chunk32_prep_k(
     }
     size_t ch_idx = (size_t)hv * n_chunks + c;
     _Float16* M_out = M_buf + ch_idx * 1024u;
+    int fe = sm_fast_exp;
 #pragma unroll
     for (int r = 0; r < 8; ++r) {
         int i = m0 + half * 8 + r;
         int j = n0 + col;
         if (j <= i && i < ct) {
-            float eg = __expf(sm_G[i] - sm_G[j]);
+            float eg = fe ? (sm_eg[i] * sm_inv_eg[j]) : __expf(sm_G[i] - sm_G[j]);
             sm_A[i][j] = (j < i) ? (sm_beta[i] * eg * ak[r]) : 0.0f;
             M_out[i * 32 + j] = (_Float16)(eg * mq[r]);
         } else {

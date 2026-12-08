@@ -21,7 +21,7 @@ try {
     $Parts = $ArchSpec -split '[,;]' | Where-Object { $_ -ne "" }
     $LastNum = ""
     foreach ($raw in $Parts) {
-        $a = ($raw -replace '^(sm_|compute_)', '') -replace 'a$', ''
+        $a = ($raw.Trim() -replace '^(sm_|compute_)', '') -replace 'a$', ''
         if ($a -ne "") {
             $ga = if ($a -eq "120" -or $a -eq "121") { "${a}a" } else { $a }
             $ArchFlags += @("-gencode", "arch=compute_$ga,code=sm_$ga")
@@ -48,6 +48,7 @@ try {
         "rad_cuda_mxfp8.cu",
         "rad_flux.cu",
         "rad_qsa.cu",
+        "rad_qsa_fp8.cu",
         "rad_qsa_tq.cu"
     )
     $Objs = @()
