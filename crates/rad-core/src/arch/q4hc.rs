@@ -389,7 +389,7 @@ impl HcState {
             let inj_g_ptr = if sub.fused_inject { self.inject_g_buf.ptr as *mut f32 } else { std::ptr::null_mut() };
             let use_sep_q = up_q && self.hc_mult <= 4 && sub.up.bias.is_none()
                 && ((b >= 1 && b <= max_hc_b && matches!(sub.up.fmt, LinearFormat::Q4_0 | LinearFormat::Q8_0))
-                    || (b >= 64 && self.hc_mult == 4 && matches!(sub.up.fmt, LinearFormat::Q4_0 | LinearFormat::Q8_0) && (self.n_embd & 63) == 0 && (sub.low_rank & 63) == 0));
+                    || (b >= 17 && self.hc_mult == 4 && matches!(sub.up.fmt, LinearFormat::Q4_0 | LinearFormat::Q8_0) && (self.n_embd & 63) == 0 && (sub.low_rank & 63) == 0));
             if use_sep_q {
                 up_in_q_ptr = low_q_ptr;
             }
@@ -411,7 +411,7 @@ impl HcState {
         let mut up_col_done = false;
         let can_up_col = up_q && self.hc_mult <= 4 && sub.up.bias.is_none()
             && ((b >= 1 && b <= max_hc_b && matches!(sub.up.fmt, LinearFormat::Q4_0 | LinearFormat::Q8_0))
-                || (b >= 64 && self.hc_mult == 4 && matches!(sub.up.fmt, LinearFormat::Q4_0 | LinearFormat::Q8_0) && (self.n_embd & 63) == 0 && (sub.low_rank & 63) == 0));
+                || (b >= 17 && self.hc_mult == 4 && matches!(sub.up.fmt, LinearFormat::Q4_0 | LinearFormat::Q8_0) && (self.n_embd & 63) == 0 && (sub.low_rank & 63) == 0));
         if can_up_col {
             let hm_arg = if sub.up.fmt == LinearFormat::Q8_0 { -(self.hc_mult as i32) } else { self.hc_mult as i32 };
             up_col_done = unsafe {

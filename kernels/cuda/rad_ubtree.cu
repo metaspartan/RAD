@@ -1718,7 +1718,7 @@ extern "C" int rad_cuda_try_hc_up_collapse_prefill(void* s_v, const uint8_t* w_u
 
 int rad_llm_hc_up_collapse_q4(void* s_v, const uint8_t* w_up, const void* xq, const float* norm_buf, float* dst, void* q8_out, int n_embd, int low_rank, int hc_mult, int b, int write_q8) {
     int is_q8 = (hc_mult < 0) ? 1 : 0; int hm = is_q8 ? -hc_mult : hc_mult;
-    if (b >= 64 && hm == 4) return rad_cuda_try_hc_up_collapse_prefill(s_v, w_up, is_q8, xq, norm_buf, dst, q8_out, n_embd, low_rank, hm, b, write_q8);
+    if (b >= 17 && hm == 4) return rad_cuda_try_hc_up_collapse_prefill(s_v, w_up, is_q8, xq, norm_buf, dst, q8_out, n_embd, low_rank, hm, b, write_q8);
     if (b < 1 || b > 16 || hm < 1 || hm > 4 || (n_embd & 31) != 0 || (low_rank & 31) != 0) return 1;
     if (is_q8) {
         const int8_t* wi; const float* sw;

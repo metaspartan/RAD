@@ -28,6 +28,13 @@ struct LtAlgoEntry {
     int valid;
 };
 
+struct LtPlanEntry {
+    cublasLtMatmulDesc_t desc;
+    cublasLtMatrixLayout_t lA;
+    cublasLtMatrixLayout_t lB;
+    cublasLtMatrixLayout_t lC;
+};
+
 static constexpr float kLtGwFp4 = 16.0f;
 static constexpr float kLtGxFp4 = 2.0f;
 static constexpr float kLtAlphaFp4 = 1.0f / (kLtGwFp4 * kLtGxFp4);
@@ -37,6 +44,7 @@ static void* g_lt_ws = nullptr;
 static constexpr size_t kLtWsBytes = 32ULL << 20;
 static std::unordered_map<const uint8_t*, LtWeightEntry> g_mx_w_cache;
 static std::unordered_map<uint64_t, LtAlgoEntry> g_lt_algo_cache;
+static std::unordered_map<uint64_t, LtPlanEntry> g_lt_plan_cache;
 static size_t g_mx_w_bytes = 0;
 
 static uint8_t* g_mx_x8 = nullptr; static size_t g_mx_x8_cap = 0;
@@ -514,25 +522,36 @@ static int run_lt_gemm(
     int n, int k, int b, bool is_fp4, bool out_bf16)
 {
     if (!lt_ensure_handle()) return 1;
-    cublasLtMatmulDesc_t desc = nullptr;
-    cublasLtMatrixLayout_t lA = nullptr, lB = nullptr, lC = nullptr;
-    if (cublasLtMatmulDescCreate(&desc, CUBLAS_COMPUTE_32F, CUDA_R_32F) != CUBLAS_STATUS_SUCCESS) return 1;
-    cublasOperation_t opA = CUBLAS_OP_T, opB = CUBLAS_OP_N;
-    cublasLtMatmulMatrixScale_t sm = is_fp4
-        ? CUBLASLT_MATMUL_MATRIX_SCALE_VEC16_UE4M3
-        : CUBLASLT_MATMUL_MATRIX_SCALE_VEC32_UE8M0;
-    cublasLtMatmulDescSetAttribute(desc, CUBLASLT_MATMUL_DESC_TRANSA, &opA, sizeof(opA));
-    cublasLtMatmulDescSetAttribute(desc, CUBLASLT_MATMUL_DESC_TRANSB, &opB, sizeof(opB));
-    cublasLtMatmulDescSetAttribute(desc, CUBLASLT_MATMUL_DESC_A_SCALE_MODE, &sm, sizeof(sm));
-    cublasLtMatmulDescSetAttribute(desc, CUBLASLT_MATMUL_DESC_B_SCALE_MODE, &sm, sizeof(sm));
-    cublasLtMatmulDescSetAttribute(desc, CUBLASLT_MATMUL_DESC_A_SCALE_POINTER, &sw_ptr, sizeof(sw_ptr));
-    cublasLtMatmulDescSetAttribute(desc, CUBLASLT_MATMUL_DESC_B_SCALE_POINTER, &sx_ptr, sizeof(sx_ptr));
-
-    cudaDataType_t in_dt = is_fp4 ? CUDA_R_4F_E2M1 : CUDA_R_8F_E4M3;
-    cudaDataType_t out_dt = out_bf16 ? CUDA_R_16BF : CUDA_R_32F;
-    cublasLtMatrixLayoutCreate(&lA, in_dt, k, n, k);
-    cublasLtMatrixLayoutCreate(&lB, in_dt, k, b, k);
-    cublasLtMatrixLayoutCreate(&lC, out_dt, n, b, n);
+    uint64_t pkey = ((uint64_t)(is_fp4 ? 1 : 0) << 62) | ((uint64_t)(out_bf16 ? 1 : 0) << 61)
+        | ((uint64_t)(n & 0xfffff) << 40) | ((uint64_t)(k & 0xfffff) << 20) | (uint64_t)(b & 0xfffff);
+    auto pit = g_lt_plan_cache.find(pkey);
+    LtPlanEntry plan;
+    if (pit != g_lt_plan_cache.end()) {
+        plan = pit->second;
+    } else {
+        if (g_lt_plan_cache.size() >= 256) {
+            for (auto& kv : g_lt_plan_cache) {
+                cublasLtMatrixLayoutDestroy(kv.second.lA); cublasLtMatrixLayoutDestroy(kv.second.lB);
+                cublasLtMatrixLayoutDestroy(kv.second.lC); cublasLtMatmulDescDestroy(kv.second.desc);
+            }
+            g_lt_plan_cache.clear();
+        }
+        if (cublasLtMatmulDescCreate(&plan.desc, CUBLAS_COMPUTE_32F, CUDA_R_32F) != CUBLAS_STATUS_SUCCESS) return 1;
+        cublasOperation_t opA = CUBLAS_OP_T, opB = CUBLAS_OP_N;
+        cublasLtMatmulMatrixScale_t sm = is_fp4 ? CUBLASLT_MATMUL_MATRIX_SCALE_VEC16_UE4M3 : CUBLASLT_MATMUL_MATRIX_SCALE_VEC32_UE8M0;
+        cublasLtMatmulDescSetAttribute(plan.desc, CUBLASLT_MATMUL_DESC_TRANSA, &opA, sizeof(opA));
+        cublasLtMatmulDescSetAttribute(plan.desc, CUBLASLT_MATMUL_DESC_TRANSB, &opB, sizeof(opB));
+        cublasLtMatmulDescSetAttribute(plan.desc, CUBLASLT_MATMUL_DESC_A_SCALE_MODE, &sm, sizeof(sm));
+        cublasLtMatmulDescSetAttribute(plan.desc, CUBLASLT_MATMUL_DESC_B_SCALE_MODE, &sm, sizeof(sm));
+        cudaDataType_t in_dt = is_fp4 ? CUDA_R_4F_E2M1 : CUDA_R_8F_E4M3;
+        cudaDataType_t out_dt = out_bf16 ? CUDA_R_16BF : CUDA_R_32F;
+        cublasLtMatrixLayoutCreate(&plan.lA, in_dt, k, n, k);
+        cublasLtMatrixLayoutCreate(&plan.lB, in_dt, k, b, k);
+        cublasLtMatrixLayoutCreate(&plan.lC, out_dt, n, b, n);
+        g_lt_plan_cache[pkey] = plan;
+    }
+    cublasLtMatmulDescSetAttribute(plan.desc, CUBLASLT_MATMUL_DESC_A_SCALE_POINTER, &sw_ptr, sizeof(sw_ptr));
+    cublasLtMatmulDescSetAttribute(plan.desc, CUBLASLT_MATMUL_DESC_B_SCALE_POINTER, &sx_ptr, sizeof(sx_ptr));
 
     int b_key = (b >= 1024) ? 4096 : ((b >= 256) ? 512 : 128);
     uint64_t key = ((uint64_t)(is_fp4 ? 1 : 0) << 62) | ((uint64_t)(out_bf16 ? 1 : 0) << 61)
@@ -541,11 +560,7 @@ static int run_lt_gemm(
     cublasLtMatmulAlgo_t algo;
     bool have_algo = false;
     if (it != g_lt_algo_cache.end()) {
-        if (!it->second.valid) {
-            cublasLtMatrixLayoutDestroy(lA); cublasLtMatrixLayoutDestroy(lB); cublasLtMatrixLayoutDestroy(lC);
-            cublasLtMatmulDescDestroy(desc);
-            return 1;
-        }
+        if (!it->second.valid) return 1;
         algo = it->second.algo;
         have_algo = true;
     } else {
@@ -555,36 +570,22 @@ static int run_lt_gemm(
         cublasLtMatmulPreferenceSetAttribute(pref, CUBLASLT_MATMUL_PREF_MAX_WORKSPACE_BYTES, &ws_b, sizeof(ws_b));
         cublasLtMatmulHeuristicResult_t res[4];
         int ret = 0;
-        cublasStatus_t hs = cublasLtMatmulAlgoGetHeuristic(g_lt_h, desc, lA, lB, lC, lC, pref, 4, res, &ret);
+        cublasStatus_t hs = cublasLtMatmulAlgoGetHeuristic(g_lt_h, plan.desc, plan.lA, plan.lB, plan.lC, plan.lC, pref, 4, res, &ret);
         cublasLtMatmulPreferenceDestroy(pref);
         if (hs == CUBLAS_STATUS_SUCCESS && ret > 0) {
             int best_idx = 0;
             if (ret > 1 && b >= 1024) {
-                float alpha_t = is_fp4 ? kLtAlphaFp4 : 1.0f;
-                float beta_t = 0.0f;
-                float best_ms = 1e30f;
-                cudaEvent_t e0, e1;
-                cudaEventCreate(&e0);
-                cudaEventCreate(&e1);
+                float alpha_t = is_fp4 ? kLtAlphaFp4 : 1.0f, beta_t = 0.0f, best_ms = 1e30f;
+                cudaEvent_t e0, e1; cudaEventCreate(&e0); cudaEventCreate(&e1);
                 for (int a = 0; a < ret; ++a) {
-                    if (cublasLtMatmul(g_lt_h, desc, &alpha_t, w_ptr, lA, x_ptr, lB, &beta_t,
-                                       y_ptr, lC, y_ptr, lC, &res[a].algo, g_lt_ws, kLtWsBytes, s) != CUBLAS_STATUS_SUCCESS) {
-                        continue;
-                    }
+                    if (cublasLtMatmul(g_lt_h, plan.desc, &alpha_t, w_ptr, plan.lA, x_ptr, plan.lB, &beta_t, y_ptr, plan.lC, y_ptr, plan.lC, &res[a].algo, g_lt_ws, kLtWsBytes, s) != CUBLAS_STATUS_SUCCESS) continue;
                     cudaEventRecord(e0, s);
-                    cublasLtMatmul(g_lt_h, desc, &alpha_t, w_ptr, lA, x_ptr, lB, &beta_t,
-                                   y_ptr, lC, y_ptr, lC, &res[a].algo, g_lt_ws, kLtWsBytes, s);
-                    cudaEventRecord(e1, s);
-                    cudaEventSynchronize(e1);
-                    float ms = 0.0f;
-                    cudaEventElapsedTime(&ms, e0, e1);
-                    if (ms < best_ms) {
-                        best_ms = ms;
-                        best_idx = a;
-                    }
+                    cublasLtMatmul(g_lt_h, plan.desc, &alpha_t, w_ptr, plan.lA, x_ptr, plan.lB, &beta_t, y_ptr, plan.lC, y_ptr, plan.lC, &res[a].algo, g_lt_ws, kLtWsBytes, s);
+                    cudaEventRecord(e1, s); cudaEventSynchronize(e1);
+                    float ms = 0.0f; cudaEventElapsedTime(&ms, e0, e1);
+                    if (ms < best_ms) { best_ms = ms; best_idx = a; }
                 }
-                cudaEventDestroy(e0);
-                cudaEventDestroy(e1);
+                cudaEventDestroy(e0); cudaEventDestroy(e1);
             }
             algo = res[best_idx].algo;
             have_algo = true;
@@ -593,21 +594,9 @@ static int run_lt_gemm(
             g_lt_algo_cache[key] = LtAlgoEntry{{}, 0};
         }
     }
-
-    int rc = 1;
-    if (have_algo) {
-        float alpha = is_fp4 ? kLtAlphaFp4 : 1.0f;
-        float beta = 0.0f;
-        cublasStatus_t st = cublasLtMatmul(
-            g_lt_h, desc, &alpha, w_ptr, lA, x_ptr, lB, &beta,
-            y_ptr, lC, y_ptr, lC, &algo, g_lt_ws, kLtWsBytes, s);
-        if (st == CUBLAS_STATUS_SUCCESS) rc = 0;
-    }
-    cublasLtMatrixLayoutDestroy(lA);
-    cublasLtMatrixLayoutDestroy(lB);
-    cublasLtMatrixLayoutDestroy(lC);
-    cublasLtMatmulDescDestroy(desc);
-    return rc;
+    if (!have_algo) return 1;
+    float alpha = is_fp4 ? kLtAlphaFp4 : 1.0f, beta = 0.0f;
+    return (cublasLtMatmul(g_lt_h, plan.desc, &alpha, w_ptr, plan.lA, x_ptr, plan.lB, &beta, y_ptr, plan.lC, y_ptr, plan.lC, &algo, g_lt_ws, kLtWsBytes, s) == CUBLAS_STATUS_SUCCESS) ? 0 : 1;
 }
 
 __global__ void cu_gdn_conv_silu_d4_bf16_k(

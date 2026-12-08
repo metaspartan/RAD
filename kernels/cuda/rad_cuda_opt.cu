@@ -1034,7 +1034,7 @@ extern "C" int rad_cuda_gdn_recur_chunk32(void* s_v, const float* qkv_conv, cons
     if (cudaStreamIsCapturing(s, &cstat) == cudaSuccess && cstat != cudaStreamCaptureStatusNone) return 1;
     if (b >= 128) rad_cu_bf16_allow(qkv_conv); int qkv_bf16 = rad_cu_bf16_consume(qkv_conv);
     static int l2_tile = -1;
-    if (l2_tile < 0) { const char* e = getenv("RAD_GDN_L2_TILE"); int v = (e && e[0]) ? atoi(e) : 384; l2_tile = (v >= 64) ? (v & ~31) : 4096; }
+    if (l2_tile < 0) { const char* e = getenv("RAD_GDN_L2_TILE"); int v = (e && e[0]) ? atoi(e) : 512; l2_tile = (v >= 64) ? (v & ~31) : 4096; }
     int step_b = (b > l2_tile) ? l2_tile : b;
     int max_nc = (step_b + 31) / 32; if (!cu_ensure_gdn_scratch((size_t)n_v_heads * (size_t)max_nc)) return 1;
     int sf16 = cu_gdn_state_f16_enabled(); int nk_abs = (n_k_heads < 0) ? -n_k_heads : n_k_heads; size_t cdim = (size_t)(nk_abs * 2 + n_v_heads) * 128u;

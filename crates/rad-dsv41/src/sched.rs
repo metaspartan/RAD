@@ -604,6 +604,10 @@ pub fn run_scheduler_loop(
 
         if active.len() == 1 && active[0].slot == 0 && active[0].mtp_synced {
             let req = &mut active[0];
+            if !req.exclusive {
+                req.exclusive = true;
+                req.ctx_limit = eng.max_ctx;
+            }
             if eng.kv_slot_base != 0 || eng.kv_slot_ctx != req.ctx_limit {
                 let _ = eng.set_kv_slot_synced(0, req.ctx_limit, &mut comm);
             }

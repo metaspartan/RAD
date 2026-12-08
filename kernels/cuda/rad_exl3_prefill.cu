@@ -16,7 +16,7 @@ __device__ __forceinline__ uint4 pf_ld_trel_u4(const uint4* p) {
 }
 
 __device__ __forceinline__ uint32_t pf_fshift(uint32_t b, uint32_t a, int shift) {
-    return __funnelshift_r(b, a, shift);
+    return (shift < 32) ? __funnelshift_r(b, a, shift) : (a >> (shift - 32));
 }
 
 __device__ __forceinline__ half2 pf_decode_mul1_2(uint32_t idx0, uint32_t idx1) {
@@ -204,29 +204,28 @@ void exl3_dequant_eff_f16_k(
         __syncthreads();
     }
 
-    int n_base = blockIdx.x * 128 + lane * 4;
+    int n0 = blockIdx.x * 128;
     float sv0 = 1.0f, sv1 = 1.0f, sv2 = 1.0f, sv3 = 1.0f;
     if (svh) {
-        uint2 sq = __ldg(reinterpret_cast<const uint2*>(svh + n_base));
-        float2 s01 = __half22float2(*reinterpret_cast<const half2*>(&sq.x));
-        float2 s23 = __half22float2(*reinterpret_cast<const half2*>(&sq.y));
-        sv0 = s01.x; sv1 = s01.y; sv2 = s23.x; sv3 = s23.y;
+        sv0 = __half2float(__ldg(svh + n0 + lane));
+        sv1 = __half2float(__ldg(svh + n0 + lane + 32));
+        sv2 = __half2float(__ldg(svh + n0 + lane + 64));
+        sv3 = __half2float(__ldg(svh + n0 + lane + 96));
     }
     for (int c = warp; c < 128; c += 8) {
-        float v0 = __half2float(s_w[lane * 4 + 0][c]);
-        float v1 = __half2float(s_w[lane * 4 + 1][c]);
-        float v2 = __half2float(s_w[lane * 4 + 2][c]);
-        float v3 = __half2float(s_w[lane * 4 + 3][c]);
+        float v0 = __half2float(s_w[lane][c]);
+        float v1 = __half2float(s_w[lane + 32][c]);
+        float v2 = __half2float(s_w[lane + 64][c]);
+        float v3 = __half2float(s_w[lane + 96][c]);
         pf_wht128_f32(v0, v1, v2, v3, lane, wht_scale);
         v0 *= sv0; v1 *= sv1; v2 *= sv2; v3 *= sv3;
-        s_w[lane * 4 + 0][c] = __float2half(v0);
-        s_w[lane * 4 + 1][c] = __float2half(v1);
-        s_w[lane * 4 + 2][c] = __float2half(v2);
-        s_w[lane * 4 + 3][c] = __float2half(v3);
+        s_w[lane][c] = __float2half(v0);
+        s_w[lane + 32][c] = __float2half(v1);
+        s_w[lane + 64][c] = __float2half(v2);
+        s_w[lane + 96][c] = __float2half(v3);
     }
     __syncthreads();
 
-    int n0 = blockIdx.x * 128;
     int k0 = blockIdx.y * 128;
     for (int r = warp; r < 128; r += 8) {
         *reinterpret_cast<uint2*>(w_out + (size_t)(n0 + r) * K + k0 + lane * 4) =
@@ -270,7 +269,7 @@ void exl3_dequant_eff_batched_f16_k(
     for (int ks = 0; ks < 8; ++ks) {
         int kt = kb0 + ks;
         const uint4* gp = reinterpret_cast<const uint4*>(trellis + ((size_t)kt * N_tiles + n_tile) * PACKED_U16);
-        if (lane < PACKED_U4) reinterpret_cast<uint4*>(s_p[warp])[lane] = __ldg(gp + lane);
+        if (lane < PACKED_U4) reinterpret_cast<uint4*>(s_p[warp])[lane] = pf_ld_trel_u4(gp + lane);
         __syncwarp();
         uint32_t b00, b01, b10, b11;
         pf_dq8<BITS>(s_p[warp], lane * 8, b00, b01, b10, b11);
@@ -306,29 +305,28 @@ void exl3_dequant_eff_batched_f16_k(
     }
     __syncthreads();
 
-    int n_base = blockIdx.x * 128 + lane * 4;
+    int n0 = blockIdx.x * 128;
     float sv0 = 1.0f, sv1 = 1.0f, sv2 = 1.0f, sv3 = 1.0f;
     if (svh) {
-        uint2 sq = __ldg(reinterpret_cast<const uint2*>(svh + n_base));
-        float2 s01 = __half22float2(*reinterpret_cast<const half2*>(&sq.x));
-        float2 s23 = __half22float2(*reinterpret_cast<const half2*>(&sq.y));
-        sv0 = s01.x; sv1 = s01.y; sv2 = s23.x; sv3 = s23.y;
+        sv0 = __half2float(__ldg(svh + n0 + lane));
+        sv1 = __half2float(__ldg(svh + n0 + lane + 32));
+        sv2 = __half2float(__ldg(svh + n0 + lane + 64));
+        sv3 = __half2float(__ldg(svh + n0 + lane + 96));
     }
     for (int c = warp; c < 128; c += 8) {
-        float v0 = __half2float(s_w[lane * 4 + 0][c]);
-        float v1 = __half2float(s_w[lane * 4 + 1][c]);
-        float v2 = __half2float(s_w[lane * 4 + 2][c]);
-        float v3 = __half2float(s_w[lane * 4 + 3][c]);
+        float v0 = __half2float(s_w[lane][c]);
+        float v1 = __half2float(s_w[lane + 32][c]);
+        float v2 = __half2float(s_w[lane + 64][c]);
+        float v3 = __half2float(s_w[lane + 96][c]);
         pf_wht128_f32(v0, v1, v2, v3, lane, wht_scale);
         v0 *= sv0; v1 *= sv1; v2 *= sv2; v3 *= sv3;
-        s_w[lane * 4 + 0][c] = __float2half(v0);
-        s_w[lane * 4 + 1][c] = __float2half(v1);
-        s_w[lane * 4 + 2][c] = __float2half(v2);
-        s_w[lane * 4 + 3][c] = __float2half(v3);
+        s_w[lane][c] = __float2half(v0);
+        s_w[lane + 32][c] = __float2half(v1);
+        s_w[lane + 64][c] = __float2half(v2);
+        s_w[lane + 96][c] = __float2half(v3);
     }
     __syncthreads();
 
-    int n0 = blockIdx.x * 128;
     int k0 = blockIdx.y * 128;
     for (int r = warp; r < 128; r += 8) {
         *reinterpret_cast<uint2*>(wg_out + (size_t)(n0 + r) * K + k0 + lane * 4) =
@@ -338,11 +336,17 @@ void exl3_dequant_eff_batched_f16_k(
 
 static cublasHandle_t g_cublas_main = nullptr;
 static cublasHandle_t g_cublas_aux = nullptr;
+static void* g_cublas_ws_main = nullptr;
+static void* g_cublas_ws_aux = nullptr;
 
 static cublasHandle_t get_cublas_handle(cudaStream_t stream) {
     cublasHandle_t* slot = (stream == nullptr) ? &g_cublas_main : &g_cublas_aux;
+    void** ws = (stream == nullptr) ? &g_cublas_ws_main : &g_cublas_ws_aux;
     if (*slot == nullptr) {
         cublasCreate(slot);
+        if (cudaMalloc(ws, 32u * 1024u * 1024u) == cudaSuccess) {
+            cublasSetWorkspace(*slot, *ws, 32u * 1024u * 1024u);
+        }
     }
     cublasSetStream(*slot, stream);
     return *slot;

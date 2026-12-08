@@ -1184,7 +1184,7 @@ __global__ void cu_moe_dn_wmma_nvfp4_k(
 #endif
 }
 
-__global__ void cu_moe_dn_wmma_nvfp4_n128_k(
+__global__ __launch_bounds__(256, 2) void cu_moe_dn_wmma_nvfp4_n128_k(
     const uint8_t* __restrict__ w_down_exps,
     const float* __restrict__ s2_down,
     const uint8_t* __restrict__ act_q,
@@ -1572,8 +1572,13 @@ __global__ void cu_moe_gu_act_wmma_nvfp4_b16_k(
                     float inv = (sq > 0.0f) ? (1.0f / sq) : 0.0f;
                     float vs = v * inv;
                     float vs_hi = __shfl_down_sync(0xffffffffu, vs, 1);
-                    if ((sub16 & 1) == 0) dq[b_idx * 8 + (sub16 >> 1)] = (uint8_t)nv_cvt_e2m1x2(vs, vs_hi);
-                    if (sub16 == 0) ds[b_idx] = sb;
+                    uint32_t b2 = nv_cvt_e2m1x2(vs, vs_hi) & 0xffu;
+                    uint32_t b2_2 = __shfl_down_sync(0xffffffffu, b2, 2);
+                    uint32_t b2_4 = __shfl_down_sync(0xffffffffu, b2, 4);
+                    uint32_t b2_6 = __shfl_down_sync(0xffffffffu, b2, 6);
+                    uint32_t w32 = b2 | (b2_2 << 8) | (b2_4 << 16) | (b2_6 << 24);
+                    uint32_t w32_hi = __shfl_down_sync(0xffffffffu, w32, 8);
+                    if (sub16 == 0) { *reinterpret_cast<uint2*>(dq + b_idx * 8) = make_uint2(w32, w32_hi); ds[b_idx] = sb; }
                 }
             }
         } else {

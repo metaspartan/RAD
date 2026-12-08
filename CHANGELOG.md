@@ -2,6 +2,30 @@
 
 All notable changes to RAD are documented in this file.
 
+## [v0.72.0]
+
+### Highlights
+- **Blackwell (`sm_120` / `sm_121a`) FP8 QSA Precision Fix & Spark Qwen4-35B-A3B Speedups (`kernels/cuda`, `crates/rad-core`, `crates/rad-serve`)**:
+  - Fixed Blackwell `mma.sync.aligned.m16n8k32` `scale_vec::1X` query scale-factor (`sfa`) lane mapping in `kernels/cuda/rad_qsa_fp8.cu` (`tid4 == 0` for rows `0..7` and `tid4 == 1` for rows `8..15` across both `QG=8` and `QG=2` kernels), cutting `Qwen4-35B-A3B-NVFP4-Hybrid` prompt-logprob NLL drift from `+0.0190 / +0.0232` down to **`+0.0124` short / `+0.0110` 32K** (full `20.0/20` SparkModelBench Fidelity within the `0.015`-nat deadband) and restoring `64/64` exact greedy parity.
+  - Cached cuBLASLt matrix layouts and matmul descriptors (`g_lt_plan_cache`) in `kernels/cuda/rad_cuda_mxfp8.cu`, eliminating repeated per-GEMM descriptor create/destroy overhead during long-context prefill.
+  - Raised default `RAD_GDN_L2_TILE` from `384` to `512` in `kernels/cuda/rad_cuda_opt.cu` (27% fewer GDN sub-tile state reloads/launches per chunk).
+  - Lowered fused `hc_up_collapse_i8` activation threshold from `b >= 64` to `b >= 17` across `crates/rad-core/src/arch/q4hc.rs`, `kernels/cuda/rad_ubtree.cu`, `kernels/cuda/rad_ops_cuda.cu`, and `kernels/cuda/rad_cuda_moe_mma.cu` (covering `C4` `b=24` and `C8` `b=32..64`).
+  - Added `__launch_bounds__(256, 2)` to `cu_moe_dn_wmma_nvfp4_n128_k` and vectorized `cu_moe_gu_act_wmma_nvfp4_b16_k` FP4 writes to `uint2` in `kernels/cuda/rad_cuda_nvfp4_moe.cu`, and raised `RAD_MULTI_SPEC_LONG_K` default from `2` to `6` for QSA models (`indexer_top_k > 0`) in `crates/rad-serve/src/std_worker.rs`.
+  - **Verified on NVIDIA DGX Spark (`GB10`, `sm_121a`, `Qwen4-35B-A3B-NVFP4-Hybrid` + `DFlash 2`, `--ctx 270336`)**:
+    - Fidelity: **`short_delta_nll = +0.0124`**, **`32k_delta_nll = +0.0110`** (full `20.0/20` SparkModelBench Fidelity), `64/64` exact greedy parity.
+    - Prefill: `pp512` **`1,867.4 -> 2,383.8 tok/s` (`+27.7%`)**, `8K` **`6,341-6,407 tok/s`**, `32K` **`6,127-6,205 tok/s`**, `64K` **`5,951-6,041 tok/s`**, `128K` **`5,659-5,743 tok/s`**.
+    - Staggered `C4 @ 16K` (4 x 16K prompt, 400 output tokens): **`20.81s` wall, `1.08s` max gap** (faster than SparkModelBench #1 `21.68s` / `1.21s`).
+    - Multi-user concurrency: `B=4 AR` **`210.8 -> 222.9 agg tok/s` (`+5.7%`)**, `C1` **`139.4 tok/s`**, `C2` **`157.5 tok/s`**, `C8` **`336.6 agg tok/s`** (`+5.0%` vs `320.5`).
+- **DeepSeek 1017 (`rad-dsv41`) EXL3 Correctness Fix, Barrier-Free MoE `w2`, & Multi-User TP=2 Speedups (`kernels/cuda`, `crates/rad-dsv41`)**:
+  - Fixed EXL3 `mma_fshift` / `pf_fshift` `shift >= 32` wraparound bug from `__funnelshift_r` in `kernels/cuda/rad_exl3_mma.cu` and `kernels/cuda/rad_exl3_prefill.cu`, restoring exact 4-bit EXL3 trellis decoding.
+  - Added a barrier-free continuous K-streaming `!suh` (`w2`) path in `exl3_moe_mma_grouped_m16_mul1_k` (`kernels/cuda/rad_exl3_mma.cu`), raised `MMA_SLICE_CAP` to `8,388,608`, and tuned `target_ctas` (`48` for `M >= 17`, `128/192` for `M <= 16`).
+  - Rewrote `markov_argmax_multi_stage1_f16_k` (`kernels/cuda/rad_dsv41_dsa.cu`) to share `markov_head` reads across up to 8 concurrent users per CTA (4x-8x less DRAM traffic at `C4`/`C8`).
+  - Optimized EXL3 prefill column WHT (`r = lane + {0, 32, 64, 96}` with 8-byte aligned `s_w[128][132]`), switched `_batched` to `pf_ld_trel_u4`, added 32 MB `cublasSetWorkspace`, lowered `wo_a` cuBLAS prefill threshold to `mi >= 128`, added RDMA L2 weight prefetching in `draft_dspark` and `multi.rs`, restored full-slot `ctx_limit` / `exclusive` CUDA graphs when returning to solo slot 0 in `sched.rs`, and added `sm_120a` / `sm_121a` auto-detection to `kernels/cuda/build.sh`.
+  - **Verified on Dual DGX Spark TP=2 (`200GbE ConnectX-7 RoCE v2`, DeepSeek 1017 + DSpark MTP + DSA + Vision, `--max-ctx 65536`)**:
+    - `MULTI C4`: **`69.7 -> 74.3 agg tok/s` (`+6.6%`, `18.6 tok/s/user`)**.
+    - `MULTI C8`: **`98.9 -> 109.1-109.6 agg tok/s` (`+10.3%` to `+10.8%`, `13.6-13.7 tok/s/user`)**.
+    - `SINGLE Math`: **`56.3 -> 58.0-59.0 tok/s` (`+3.0%` to `+4.8%`)**, Prose TTFT **`0.31s -> 0.15s`** (`2.1x` faster), and post-concurrency solo recovery verified at **`56.5-57.1 tok/s`** (`0.09s` TTFT).
+
 ## [v0.71.0]
 
 ### Highlights

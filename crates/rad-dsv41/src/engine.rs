@@ -538,7 +538,7 @@ impl Dsv41Engine {
         let groups_local = (tc.o_groups / self.world) as i32;
         let lw = &self.layers[l];
         let s0 = &lw.wo_a_slices[0];
-        if mi >= 512 && (s0.k % 128) == 0 && (s0.n % 128) == 0 {
+        if mi >= 128 && (s0.k % 128) == 0 && (s0.n % 128) == 0 {
             cuda_ops::rad_cuda_exl3_batched_group_cublas_f16(
                 self.d_attn_out.ptr,
                 lw.d_wo_a_trel.ptr as *const *const c_void,
@@ -1733,7 +1733,8 @@ impl Dsv41Engine {
                         self.exl3_proj(self.d_wo_mid.ptr, &lw.wo_b, branch_dst0, mi, 0, stream);
                     }
                 }
-                let (b_self, b_peer) = self.exchange_branch_slot(blk, 0, comm)?;
+                let pf0 = Some((mtp.layers[l].shared_w1.trellis.ptr as *const c_void, mtp.layers[l].shared_w1.trellis.len));
+                let (b_self, b_peer) = self.exchange_branch_slot_pf(blk, 0, pf0, comm)?;
                 if use_mtp_graph {
                     if !self.mtp_ffn_graphs.contains_key(&l) {
                         let g = unsafe {
@@ -1786,7 +1787,12 @@ impl Dsv41Engine {
                         cuda_ops::rad_cuda_moe_weighted_sum_f16(self.d_moe_outs.ptr, self.d_topk_weights.ptr as *const f32, self.d_topk_ids.ptr as *const i32, self.d_shared_out.ptr, branch_dst1, mi, tk, d as i32, exp_start, n_local, stream);
                     }
                 }
-                let (b_self2, b_peer2) = self.exchange_branch_slot(blk, 1, comm)?;
+                let pf1 = if l + 1 < mtp.layers.len() {
+                    Some((mtp.layers[l + 1].wq_a.trellis.ptr as *const c_void, mtp.layers[l + 1].wq_a.trellis.len))
+                } else {
+                    None
+                };
+                let (b_self2, b_peer2) = self.exchange_branch_slot_pf(blk, 1, pf1, comm)?;
                 if !use_mtp_graph {
                     unsafe {
                         if l + 1 == mtp.layers.len() {

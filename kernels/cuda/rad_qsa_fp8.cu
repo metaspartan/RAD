@@ -366,9 +366,9 @@ __global__ void cu_qsa_gqa8_fp8_dh256_k(
                     uint32_t kb_addr = static_cast<uint32_t>(__cvta_generic_to_shared(&sm_u.kf.k[kr][(kch ^ (kr & 7)) << 4]));
                     uint32_t b0_0, b1_0, b0_1, b1_1;
                     asm volatile("ldmatrix.sync.aligned.x4.m8n8.shared.b16 {%0, %1, %2, %3}, [%4];\n" : "=r"(b0_0), "=r"(b1_0), "=r"(b0_1), "=r"(b1_1) : "r"(kb_addr));
-                    uint32_t sfa = (uint32_t)smQ_sf[r0][kk] | ((uint32_t)smQ_sf[r1][kk] << 8);
-                    uint32_t sfb0 = (uint32_t)sm_u.kf.k_sf[k0_sf][kk];
-                    uint32_t sfb1 = (uint32_t)sm_u.kf.k_sf[k1_sf][kk];
+                    uint32_t sfa = (tid4 == 0) ? (uint32_t)smQ_sf[r0][kk] : ((tid4 == 1) ? (uint32_t)smQ_sf[r1][kk] : 0u);
+                    uint32_t sfb0 = (tid4 == 0) ? (uint32_t)sm_u.kf.k_sf[k0_sf][kk] : 0u;
+                    uint32_t sfb1 = (tid4 == 0) ? (uint32_t)sm_u.kf.k_sf[k1_sf][kk] : 0u;
                     qfp8_mma_m16n8k32(s0, a0, a1, a2, a3, b0_0, b1_0, sfa, sfb0);
                     qfp8_mma_m16n8k32(s1, a0, a1, a2, a3, b0_1, b1_1, sfa, sfb1);
                 }
@@ -754,8 +754,8 @@ __global__ void cu_qsa_gqa8_fp8_qg2_dh256_k(
                 uint32_t kb_addr = static_cast<uint32_t>(__cvta_generic_to_shared(&sm_u.kf.k[kr][(kch ^ (kr & 7)) << 4]));
                 uint32_t b0, b1;
                 asm volatile("ldmatrix.sync.aligned.x2.m8n8.shared.b16 {%0, %1}, [%2];\n" : "=r"(b0), "=r"(b1) : "r"(kb_addr));
-                uint32_t sfa = (uint32_t)smQ_sf[r0][kk] | ((uint32_t)smQ_sf[r1][kk] << 8);
-                uint32_t sfb = (uint32_t)sm_u.kf.k_sf[k_sf_idx][kk];
+                uint32_t sfa = (tid4 == 0) ? (uint32_t)smQ_sf[r0][kk] : ((tid4 == 1) ? (uint32_t)smQ_sf[r1][kk] : 0u);
+                uint32_t sfb = (tid4 == 0) ? (uint32_t)sm_u.kf.k_sf[k_sf_idx][kk] : 0u;
                 qfp8_mma_m16n8k32(s0, a0, a1, a2, a3, b0, b1, sfa, sfb);
             }
             __syncthreads();

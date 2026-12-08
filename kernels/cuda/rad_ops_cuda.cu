@@ -1694,7 +1694,7 @@ extern "C" int rad_cuda_try_hc_up_collapse_prefill(
     const float* norm_buf, float* dst, void* q8_out,
     int n_embd, int low_rank, int hc_mult, int b, int write_q8)
 {
-    if (hc_mult != 4 || b < 64 || (n_embd & 63) != 0 || (low_rank & 63) != 0) return 1;
+    if (hc_mult != 4 || b < 17 || (n_embd & 63) != 0 || (low_rank & 63) != 0) return 1;
     cudaStream_t s = (cudaStream_t)s_v;
     cudaStreamCaptureStatus cstat = cudaStreamCaptureStatusNone;
     bool capturing = (cudaStreamIsCapturing(s, &cstat) == cudaSuccess && cstat != cudaStreamCaptureStatusNone);

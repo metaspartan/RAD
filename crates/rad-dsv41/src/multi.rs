@@ -404,7 +404,8 @@ impl Dsv41Engine {
                     self.enqueue_attn_half_multi(l, m, slot_ctx, None, branch_dst0, stream);
                 }
             }
-            let (b_self, b_peer) = self.exchange_branch_slot(m, 0, comm)?;
+            let pf0 = Some((self.layers[l].shared_w1.trellis.ptr as *const c_void, self.layers[l].shared_w1.trellis.len));
+            let (b_self, b_peer) = self.exchange_branch_slot_pf(m, 0, pf0, comm)?;
             if graph_ok {
                 let gkey = (l, m);
                 if !self.ffn_graphs.contains_key(&gkey) {
@@ -422,7 +423,12 @@ impl Dsv41Engine {
                     self.enqueue_ffn_half(l, mi, b_self, b_peer, branch_dst1, stream);
                 }
             }
-            let (b_self2, b_peer2) = self.exchange_branch_slot(m, 1, comm)?;
+            let pf1 = if l + 1 < self.layers.len() {
+                Some((self.layers[l + 1].wq_a.trellis.ptr as *const c_void, self.layers[l + 1].wq_a.trellis.len))
+            } else {
+                None
+            };
+            let (b_self2, b_peer2) = self.exchange_branch_slot_pf(m, 1, pf1, comm)?;
             if !(graph_ok && l + 1 < self.layers.len()) {
                 unsafe {
                     let next_norm = if l + 1 < self.layers.len() {
@@ -778,7 +784,8 @@ impl Dsv41Engine {
                     self.exl3_proj(self.d_wo_mid.ptr, &lw.wo_b, branch_dst0, mi, 0, stream);
                 }
             }
-            let (b_self, b_peer) = self.exchange_branch_slot(m_tot, 0, comm)?;
+            let pf0 = Some((mtp.layers[l].shared_w1.trellis.ptr as *const c_void, mtp.layers[l].shared_w1.trellis.len));
+            let (b_self, b_peer) = self.exchange_branch_slot_pf(m_tot, 0, pf0, comm)?;
             if use_graph {
                 let fkey = (l, n_users);
                 if !self.mtp_multi_ffn_graphs.contains_key(&fkey) {
@@ -832,7 +839,12 @@ impl Dsv41Engine {
                     cuda_ops::rad_cuda_moe_weighted_sum_f16(self.d_moe_outs.ptr, self.d_topk_weights.ptr as *const f32, self.d_topk_ids.ptr as *const i32, self.d_shared_out.ptr, branch_dst1, mi, tk, d as i32, exp_start, n_local, stream);
                 }
             }
-            let (b_self2, b_peer2) = self.exchange_branch_slot(m_tot, 1, comm)?;
+            let pf1 = if l + 1 < mtp.layers.len() {
+                Some((mtp.layers[l + 1].wq_a.trellis.ptr as *const c_void, mtp.layers[l + 1].wq_a.trellis.len))
+            } else {
+                None
+            };
+            let (b_self2, b_peer2) = self.exchange_branch_slot_pf(m_tot, 1, pf1, comm)?;
             if !use_graph {
                 unsafe {
                     if l + 1 == mtp.layers.len() {

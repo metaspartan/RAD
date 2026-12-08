@@ -1740,7 +1740,7 @@ pub(crate) fn run_standard_worker(
             }
         }
 
-        let long_k = std::env::var("RAD_MULTI_SPEC_LONG_K").ok().and_then(|v| v.parse::<usize>().ok()).unwrap_or(2);
+        let long_k = std::env::var("RAD_MULTI_SPEC_LONG_K").ok().and_then(|v| v.parse::<usize>().ok()).unwrap_or(if engine.cfg.indexer_top_k > 0 { 6 } else { 2 });
         let is_long_multi = active.len() >= 3 && active.iter().any(|slot| engine.seq_pos(slot.seq) >= 4096);
         let want_multi_ubt = runtime_spec_enabled
             && engine.supports_multi_spec()

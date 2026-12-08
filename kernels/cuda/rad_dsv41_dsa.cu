@@ -1601,19 +1601,13 @@ extern "C" void rad_cuda_mqa_attn_sink_causal_multi_f16(
     int rope_dim, float rope_theta, int rope_orig, cudaStream_t stream
 ) {
     if ((n_heads % 4) == 0 && (n_heads / 8) * M < 48) {
-        mqa_attn_sink_causal_multi_f16_k<4><<<dim3(n_heads / 4, M), 256, 0, stream>>>(
-            q, k_cache, comp_kv, attn_sink, out, n_heads, d_slot_base, d_pos, slot_ctx, sliding_window, comp_ratio, scale, rope_dim, rope_theta, rope_orig
-        );
+        mqa_attn_sink_causal_multi_f16_k<4><<<dim3(n_heads / 4, M), 256, 0, stream>>>(q, k_cache, comp_kv, attn_sink, out, n_heads, d_slot_base, d_pos, slot_ctx, sliding_window, comp_ratio, scale, rope_dim, rope_theta, rope_orig);
         return;
     }
     if ((n_heads % 8) == 0) {
-        mqa_attn_sink_causal_multi_f16_k<8><<<dim3(n_heads / 8, M), 256, 0, stream>>>(
-            q, k_cache, comp_kv, attn_sink, out, n_heads, d_slot_base, d_pos, slot_ctx, sliding_window, comp_ratio, scale, rope_dim, rope_theta, rope_orig
-        );
+        mqa_attn_sink_causal_multi_f16_k<8><<<dim3(n_heads / 8, M), 256, 0, stream>>>(q, k_cache, comp_kv, attn_sink, out, n_heads, d_slot_base, d_pos, slot_ctx, sliding_window, comp_ratio, scale, rope_dim, rope_theta, rope_orig);
     } else {
-        mqa_attn_sink_causal_multi_f16_k<4><<<dim3(n_heads / 4, M), 256, 0, stream>>>(
-            q, k_cache, comp_kv, attn_sink, out, n_heads, d_slot_base, d_pos, slot_ctx, sliding_window, comp_ratio, scale, rope_dim, rope_theta, rope_orig
-        );
+        mqa_attn_sink_causal_multi_f16_k<4><<<dim3(n_heads / 4, M), 256, 0, stream>>>(q, k_cache, comp_kv, attn_sink, out, n_heads, d_slot_base, d_pos, slot_ctx, sliding_window, comp_ratio, scale, rope_dim, rope_theta, rope_orig);
     }
 }
 
@@ -1816,19 +1810,13 @@ extern "C" void rad_cuda_mqa_attn_sink_dspark_multi_f16(
 ) {
     int total_m = n_users * blk;
     if ((n_heads % 4) == 0 && (n_heads / 8) * total_m < 48) {
-        mqa_attn_sink_dspark_multi_f16_k<4><<<dim3(n_heads / 4, total_m), 256, 0, stream>>>(
-            q, k_cache, kv_blk, attn_sink, out, n_heads, blk, d_slot_base, d_pos0, slot_ctx, sliding_window, scale, rope_dim, rope_theta
-        );
+        mqa_attn_sink_dspark_multi_f16_k<4><<<dim3(n_heads / 4, total_m), 256, 0, stream>>>(q, k_cache, kv_blk, attn_sink, out, n_heads, blk, d_slot_base, d_pos0, slot_ctx, sliding_window, scale, rope_dim, rope_theta);
         return;
     }
     if ((n_heads % 8) == 0) {
-        mqa_attn_sink_dspark_multi_f16_k<8><<<dim3(n_heads / 8, total_m), 256, 0, stream>>>(
-            q, k_cache, kv_blk, attn_sink, out, n_heads, blk, d_slot_base, d_pos0, slot_ctx, sliding_window, scale, rope_dim, rope_theta
-        );
+        mqa_attn_sink_dspark_multi_f16_k<8><<<dim3(n_heads / 8, total_m), 256, 0, stream>>>(q, k_cache, kv_blk, attn_sink, out, n_heads, blk, d_slot_base, d_pos0, slot_ctx, sliding_window, scale, rope_dim, rope_theta);
     } else {
-        mqa_attn_sink_dspark_multi_f16_k<4><<<dim3(n_heads / 4, total_m), 256, 0, stream>>>(
-            q, k_cache, kv_blk, attn_sink, out, n_heads, blk, d_slot_base, d_pos0, slot_ctx, sliding_window, scale, rope_dim, rope_theta
-        );
+        mqa_attn_sink_dspark_multi_f16_k<4><<<dim3(n_heads / 4, total_m), 256, 0, stream>>>(q, k_cache, kv_blk, attn_sink, out, n_heads, blk, d_slot_base, d_pos0, slot_ctx, sliding_window, scale, rope_dim, rope_theta);
     }
 }
 
@@ -1840,50 +1828,59 @@ void markov_argmax_multi_stage1_f16_k(
     const int* __restrict__ d_prev_toks,
     float* __restrict__ blk_vals,
     int* __restrict__ blk_ids,
+    int n_users,
     int blk,
     int step_j,
     int vocab_local,
     int rank,
     int n_blks
 ) {
-    int u = blockIdx.y;
+    int u0 = blockIdx.y * 8;
+    int nu = n_users - u0;
+    if (nu > 8) nu = 8;
     int tid = threadIdx.x;
-    int prev_tok = d_prev_toks[u];
-    const half* logits_row = logits + ((size_t)u * blk + step_j) * vocab_local;
-    __shared__ alignas(16) float s_emb[256];
-    for (int i = tid; i < rank; i += 256) {
-        s_emb[i] = __bfloat162float(markov_embed[(size_t)prev_tok * rank + i]);
+    __shared__ alignas(16) float s_emb[8][256];
+    for (int k = 0; k < nu; ++k) {
+        int prev_tok = d_prev_toks[u0 + k];
+        for (int i = tid; i < rank; i += 256) {
+            s_emb[k][i] = __bfloat162float(markov_embed[(size_t)prev_tok * rank + i]);
+        }
     }
     __syncthreads();
-    float best_v = -1e30f;
-    int best_i = 0;
+    float best_v[8];
+    int best_i[8];
+    #pragma unroll
+    for (int k = 0; k < 8; ++k) { best_v[k] = -1e30f; best_i[k] = 0; }
     if ((rank & 7) == 0) {
         int sub_id = tid >> 3;
         int lane8 = tid & 7;
         int r8 = rank >> 3;
-        const float4* s_emb4 = reinterpret_cast<const float4*>(s_emb);
         for (int v = blockIdx.x * 32 + sub_id; v < vocab_local; v += gridDim.x * 32) {
             const uint4* mh8 = reinterpret_cast<const uint4*>(markov_head + (size_t)v * rank);
-            float dot = 0.0f;
+            float dot[8] = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
             for (int i8 = lane8; i8 < r8; i8 += 8) {
                 uint4 wq = __ldg(mh8 + i8);
                 float2 w01 = __half22float2(*reinterpret_cast<const half2*>(&wq.x));
                 float2 w23 = __half22float2(*reinterpret_cast<const half2*>(&wq.y));
                 float2 w45 = __half22float2(*reinterpret_cast<const half2*>(&wq.z));
                 float2 w67 = __half22float2(*reinterpret_cast<const half2*>(&wq.w));
-                float4 e0 = s_emb4[i8 * 2];
-                float4 e1 = s_emb4[i8 * 2 + 1];
-                dot = fmaf(w01.x, e0.x, fmaf(w01.y, e0.y, fmaf(w23.x, e0.z, fmaf(w23.y, e0.w, dot))));
-                dot = fmaf(w45.x, e1.x, fmaf(w45.y, e1.y, fmaf(w67.x, e1.z, fmaf(w67.y, e1.w, dot))));
+                for (int k = 0; k < nu; ++k) {
+                    const float4* e4 = reinterpret_cast<const float4*>(s_emb[k]);
+                    float4 e0 = e4[i8 * 2];
+                    float4 e1 = e4[i8 * 2 + 1];
+                    dot[k] = fmaf(w01.x, e0.x, fmaf(w01.y, e0.y, fmaf(w23.x, e0.z, fmaf(w23.y, e0.w, dot[k]))));
+                    dot[k] = fmaf(w45.x, e1.x, fmaf(w45.y, e1.y, fmaf(w67.x, e1.z, fmaf(w67.y, e1.w, dot[k]))));
+                }
             }
-            dot += __shfl_xor_sync(0xFFFFFFFFu, dot, 4);
-            dot += __shfl_xor_sync(0xFFFFFFFFu, dot, 2);
-            dot += __shfl_xor_sync(0xFFFFFFFFu, dot, 1);
-            if (lane8 == 0) {
-                float val = __half2float(__ldg(logits_row + v)) + dot;
-                if (val > best_v || (val == best_v && v < best_i)) {
-                    best_v = val;
-                    best_i = v;
+            for (int k = 0; k < nu; ++k) {
+                float d = dot[k];
+                d += __shfl_xor_sync(0xFFFFFFFFu, d, 4);
+                d += __shfl_xor_sync(0xFFFFFFFFu, d, 2);
+                d += __shfl_xor_sync(0xFFFFFFFFu, d, 1);
+                if (lane8 == 0) {
+                    const half* lr = logits + ((size_t)(u0 + k) * blk + step_j) * vocab_local;
+                    float val = __half2float(__ldg(lr + v)) + d;
+                    if (val > best_v[k] || (val == best_v[k] && v < best_i[k])) { best_v[k] = val; best_i[k] = v; }
                 }
             }
         }
@@ -1891,52 +1888,50 @@ void markov_argmax_multi_stage1_f16_k(
         int r2 = rank >> 1;
         for (int v = blockIdx.x * 256 + tid; v < vocab_local; v += gridDim.x * 256) {
             const half2* mh2 = reinterpret_cast<const half2*>(markov_head + (size_t)v * rank);
-            float dot = 0.0f;
+            float dot[8] = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
             for (int i = 0; i < r2; ++i) {
                 float2 wv = __half22float2(__ldg(mh2 + i));
-                dot = fmaf(wv.x, s_emb[2 * i], fmaf(wv.y, s_emb[2 * i + 1], dot));
+                for (int k = 0; k < nu; ++k) {
+                    dot[k] = fmaf(wv.x, s_emb[k][2 * i], fmaf(wv.y, s_emb[k][2 * i + 1], dot[k]));
+                }
             }
-            float val = __half2float(__ldg(logits_row + v)) + dot;
-            if (val > best_v || (val == best_v && v < best_i)) {
-                best_v = val;
-                best_i = v;
+            for (int k = 0; k < nu; ++k) {
+                const half* lr = logits + ((size_t)(u0 + k) * blk + step_j) * vocab_local;
+                float val = __half2float(__ldg(lr + v)) + dot[k];
+                if (val > best_v[k] || (val == best_v[k] && v < best_i[k])) { best_v[k] = val; best_i[k] = v; }
             }
         }
     }
     int lane = tid & 31;
     int warp = tid >> 5;
-    #pragma unroll
-    for (int m = 16; m > 0; m >>= 1) {
-        float ov = __shfl_xor_sync(0xFFFFFFFFu, best_v, m);
-        int oi = __shfl_xor_sync(0xFFFFFFFFu, best_i, m);
-        if (ov > best_v || (ov == best_v && oi < best_i)) {
-            best_v = ov;
-            best_i = oi;
-        }
-    }
     __shared__ float sv[8];
     __shared__ int si[8];
-    if (lane == 0) {
-        sv[warp] = best_v;
-        si[warp] = best_i;
-    }
-    __syncthreads();
-    if (warp == 0) {
-        float gm = (lane < 8) ? sv[lane] : -1e30f;
-        int gi = (lane < 8) ? si[lane] : 0;
+    for (int k = 0; k < nu; ++k) {
+        float bv = best_v[k];
+        int bi = best_i[k];
         #pragma unroll
-        for (int m = 4; m > 0; m >>= 1) {
-            float ov = __shfl_xor_sync(0xFFFFFFFFu, gm, m);
-            int oi = __shfl_xor_sync(0xFFFFFFFFu, gi, m);
-            if (ov > gm || (ov == gm && oi < gi)) {
-                gm = ov;
-                gi = oi;
+        for (int m = 16; m > 0; m >>= 1) {
+            float ov = __shfl_xor_sync(0xFFFFFFFFu, bv, m);
+            int oi = __shfl_xor_sync(0xFFFFFFFFu, bi, m);
+            if (ov > bv || (ov == bv && oi < bi)) { bv = ov; bi = oi; }
+        }
+        if (lane == 0) { sv[warp] = bv; si[warp] = bi; }
+        __syncthreads();
+        if (warp == 0) {
+            float gm = (lane < 8) ? sv[lane] : -1e30f;
+            int gi = (lane < 8) ? si[lane] : 0;
+            #pragma unroll
+            for (int m = 4; m > 0; m >>= 1) {
+                float ov = __shfl_xor_sync(0xFFFFFFFFu, gm, m);
+                int oi = __shfl_xor_sync(0xFFFFFFFFu, gi, m);
+                if (ov > gm || (ov == gm && oi < gi)) { gm = ov; gi = oi; }
+            }
+            if (lane == 0) {
+                blk_vals[(size_t)(u0 + k) * n_blks + blockIdx.x] = gm;
+                blk_ids[(size_t)(u0 + k) * n_blks + blockIdx.x] = gi;
             }
         }
-        if (lane == 0) {
-            blk_vals[(size_t)u * n_blks + blockIdx.x] = gm;
-            blk_ids[(size_t)u * n_blks + blockIdx.x] = gi;
-        }
+        __syncthreads();
     }
 }
 
@@ -1981,6 +1976,7 @@ extern "C" void rad_cuda_markov_argmax_multi_f16(
     int n_blks = (vocab_local + 255) / 256;
     if (n_blks > 256) n_blks = 256;
     if (n_blks < 1) n_blks = 1;
-    markov_argmax_multi_stage1_f16_k<<<dim3(n_blks, n_users), 256, 0, stream>>>(logits, markov_head, markov_embed, d_prev_toks, blk_vals, blk_ids, blk, step_j, vocab_local, rank, n_blks);
+    int u_blks = (n_users + 7) / 8;
+    markov_argmax_multi_stage1_f16_k<<<dim3(n_blks, u_blks), 256, 0, stream>>>(logits, markov_head, markov_embed, d_prev_toks, blk_vals, blk_ids, n_users, blk, step_j, vocab_local, rank, n_blks);
     markov_argmax_multi_stage2_k<<<n_users, 256, 0, stream>>>(blk_vals, blk_ids, out_vals, out_ids, n_blks);
 }

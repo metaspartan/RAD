@@ -1930,7 +1930,7 @@ int rad_cuda_hc_up_collapse_i8(
     const float* norm_buf, const float* norm_sx, float* dst, void* q8_out,
     uint8_t* mx_x8, uint8_t* mx_sx8, int k_sf_pad, int n_embd, int low_rank, int b, int write_q8, int norm_is_f16)
 {
-    if (!mm_has_sm80() || (n_embd & 63) != 0 || (low_rank & 63) != 0 || b < 64) return 1;
+    if (!mm_has_sm80() || (n_embd & 63) != 0 || (low_rank & 63) != 0 || b < 17) return 1;
     cu_hc_up_collapse_i8_k<<<dim3((n_embd + 63) / 64, (b + 63) / 64), dim3(256), 0, (cudaStream_t)s_v>>>(
         W, sw, X, sx, norm_buf, norm_sx, dst, reinterpret_cast<q8_1_blk_mm*>(q8_out), mx_x8, mx_sx8, k_sf_pad, n_embd, low_rank, b, write_q8, norm_is_f16);
     return 0;

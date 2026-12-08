@@ -47,6 +47,13 @@ detect_arch_spec() {
     echo "${out[*]}"
 }
 
+arch_gencode_name() {
+    case "$1" in
+        90|100|101|120|121) echo "${1}a" ;;
+        *) echo "$1" ;;
+    esac
+}
+
 ARCH_SPEC="$(detect_arch_spec)"
 
 ARCH_FLAGS=()
@@ -56,6 +63,7 @@ if [[ "${ARCH_SPEC}" == *","* || "${ARCH_SPEC}" == *";"* ]]; then
     for raw in "${ARCH_LIST[@]}"; do
         a="${raw#sm_}"
         a="${a#compute_}"
+        a="$(arch_gencode_name "${a}")"
         if [[ -n "${a}" ]]; then
             ARCH_FLAGS+=(-gencode "arch=compute_${a},code=sm_${a}")
             LAST_NUM="${a}"
@@ -67,6 +75,7 @@ if [[ "${ARCH_SPEC}" == *","* || "${ARCH_SPEC}" == *";"* ]]; then
 else
     a="${ARCH_SPEC#sm_}"
     a="${a#compute_}"
+    a="$(arch_gencode_name "${a}")"
     ARCH_FLAGS=(-gencode "arch=compute_${a},code=sm_${a}" -gencode "arch=compute_${a},code=compute_${a}")
 fi
 
