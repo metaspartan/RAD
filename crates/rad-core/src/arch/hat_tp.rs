@@ -1235,20 +1235,74 @@ impl StandardLlm {
         Ok(())
     }
 
+    pub(super) fn ensure_gdn_saved_alt(&mut self) -> Result<()> {
+        let need_alt = self.tree_state.as_ref().map(|st| !st.gdn_saved.is_empty() && st.gdn_saved_alt.is_empty()).unwrap_or(false);
+        if !need_alt {
+            return Ok(());
+        }
+        let cap = self.tree_state.as_ref().unwrap().max_nodes;
+        let mut alt = Vec::new();
+        for (li, l) in self.layers.iter().enumerate() {
+            if let StdAttn::Gdn(ref gdn) = l.attn {
+                let conv_dim = gdn.n_k_heads * gdn.head_dim * 2 + gdn.n_v_heads * gdn.head_dim;
+                alt.push(crate::arch::standard_tree::GdnTreeLayerSaved {
+                    layer_idx: li,
+                    qkv_raw: dev_alloc(cap * conv_dim * 4)?,
+                    qkv_conv: dev_alloc(cap * conv_dim * 4)?,
+                    alpha: dev_alloc(cap * gdn.n_v_heads * 4)?,
+                    beta: dev_alloc(cap * gdn.n_v_heads * 4)?,
+                });
+            }
+        }
+        self.tree_state.as_mut().unwrap().gdn_saved_alt = alt;
+        Ok(())
+    }
+
     pub fn commit_ubtree_async(&mut self, path: &[i32]) -> Result<()> {
         let n_acc = path.len();
         if n_acc == 0 {
             return Ok(());
         }
         let s = self.stream;
+        let needs_compact = path.iter().enumerate().any(|(d, &n)| n as usize != d);
+        let has_shortconv = self.layers.iter().any(|l| matches!(l.attn, StdAttn::ShortConv(_)));
+        let lazy_gdn = !needs_compact
+            && !has_shortconv
+            && self.tree_state.as_ref().map(|st| st.last_b1_roll && !st.gdn_saved_alt.is_empty()).unwrap_or(false);
+        if lazy_gdn {
+            let pos0 = self.tree_state.as_ref().ok_or_else(|| anyhow::anyhow!("missing tree state"))?.last_pos0;
+            if let Some(ref mut ple) = self.ple {
+                let d_path_ptr = {
+                    let st = self.tree_state.as_mut().unwrap();
+                    let pb = unsafe { std::slice::from_raw_parts(path.as_ptr() as *const u8, n_acc * 4) };
+                    dev_copy_from(&mut st.d_path, pb, Some(s))?;
+                    st.d_path.ptr as *const i32
+                };
+                ple.commit_tree_gpu(s, d_path_ptr, n_acc);
+                let acc_toks: Vec<i32> = {
+                    let st = self.tree_state.as_ref().unwrap();
+                    path.iter().map(|&nid| st.last_tree_tokens.get(nid as usize).copied().unwrap_or(ple.eos_token_id)).collect()
+                };
+                ple.commit_tree_cpu(&acc_toks);
+            }
+            if let Some(st) = self.tree_state.as_mut() {
+                st.gdn_pending = Some(crate::arch::standard_tree::PendingMultiGdn {
+                    bank: st.gdn_cur_bank,
+                    seqs: vec![0],
+                    offsets: vec![0],
+                    acc_lens: vec![n_acc],
+                });
+                st.gdn_cur_bank ^= 1;
+            }
+            self.pos = pos0 + n_acc;
+            return Ok(());
+        }
         let (pos0, d_path_ptr) = {
             let st = self.tree_state.as_mut().ok_or_else(|| anyhow::anyhow!("missing tree state"))?;
             let pb = unsafe { std::slice::from_raw_parts(path.as_ptr() as *const u8, n_acc * 4) };
             dev_copy_from(&mut st.d_path, pb, Some(s))?;
             (st.last_pos0, st.d_path.ptr as *const i32)
         };
-        let needs_compact = path.iter().enumerate().any(|(d, &n)| n as usize != d);
-        let has_shortconv = self.layers.iter().any(|l| matches!(l.attn, StdAttn::ShortConv(_)));
         let has_linear_work = self.layers.iter().any(|l| matches!(l.attn, StdAttn::Gdn(_))) || self.ple.is_some();
         let can_graph = !cfg!(target_os = "macos")
             && !needs_compact

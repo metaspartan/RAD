@@ -67,6 +67,11 @@ static __device__ __forceinline__ float2 nv_e2m1x2_f2(uint32_t b) {
     asm volatile("{\n.reg .b8 t;\ncvt.u8.u32 t, %1;\ncvt.rn.f16x2.e2m1x2 %0, t;\n}" : "=r"(h) : "r"(b));
     return __half22float2(*reinterpret_cast<const __half2*>(&h));
 }
+static __device__ __forceinline__ float2 nv_e4m3x2_f2(uint16_t u) {
+    uint32_t h;
+    asm volatile("cvt.rn.f16x2.e4m3x2 %0, %1;" : "=r"(h) : "h"(u));
+    return __half22float2(*reinterpret_cast<const __half2*>(&h));
+}
 
 static __device__ __forceinline__ void nv_quant16_f32_to_fp4(
     float4 v0, float4 v1, float4 v2, float4 v3, const float* sm_e4m3,
@@ -99,20 +104,33 @@ __global__ void cu_quant_x_to_nvfp4_k(
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1200 && defined(__CUDA_ARCH_SPECIFIC__)
     int tok = blockIdx.x;
     if (tok >= b_tok) return;
-    int tid = threadIdx.x;
-    __shared__ float sm_e4m3[256];
-    if (tid < 256) sm_e4m3[tid] = nv_e4m3_to_f32((uint8_t)tid);
-    __syncthreads();
+    int tid = threadIdx.x, hw = tid >> 4, sub = tid & 15;
     int nblk16 = k_dim >> 4;
-    const float4* x4 = reinterpret_cast<const float4*>(x_f32 + (size_t)tok * k_dim);
+    const float* xrow = x_f32 + (size_t)tok * (size_t)k_dim;
     uint2* q2 = reinterpret_cast<uint2*>(x_q + (size_t)tok * (size_t)(k_dim >> 1));
     uint8_t* sb = x_s + (size_t)tok * (size_t)nblk16;
-    for (int bi = tid; bi < nblk16; bi += blockDim.x) {
-        uint32_t q0, q1;
-        uint8_t s;
-        nv_quant16_f32_to_fp4(x4[bi * 4], x4[bi * 4 + 1], x4[bi * 4 + 2], x4[bi * 4 + 3], sm_e4m3, q0, q1, s);
-        q2[bi] = make_uint2(q0, q1);
-        sb[bi] = s;
+    for (int bi = hw; bi < nblk16; bi += 16) {
+        float v = xrow[bi * 16 + sub];
+        float am = fabsf(v);
+        am = fmaxf(am, __shfl_xor_sync(0xffffffffu, am, 8));
+        am = fmaxf(am, __shfl_xor_sync(0xffffffffu, am, 4));
+        am = fmaxf(am, __shfl_xor_sync(0xffffffffu, am, 2));
+        am = fmaxf(am, __shfl_xor_sync(0xffffffffu, am, 1));
+        uint8_t s = nv_cvt_ue4m3(fminf(am * (1.0f / 6.0f), 448.0f));
+        float sq = nv_e4m3x2_f2((uint16_t)s).x;
+        float inv = (sq > 0.0f) ? (1.0f / sq) : 0.0f;
+        float vs = v * inv;
+        float vs_hi = __shfl_down_sync(0xffffffffu, vs, 1);
+        uint32_t b2 = nv_cvt_e2m1x2(vs, vs_hi) & 0xffu;
+        uint32_t b2_2 = __shfl_down_sync(0xffffffffu, b2, 2);
+        uint32_t b2_4 = __shfl_down_sync(0xffffffffu, b2, 4);
+        uint32_t b2_6 = __shfl_down_sync(0xffffffffu, b2, 6);
+        uint32_t w32 = b2 | (b2_2 << 8) | (b2_4 << 16) | (b2_6 << 24);
+        uint32_t w32_hi = __shfl_down_sync(0xffffffffu, w32, 8);
+        if (sub == 0) {
+            q2[bi] = make_uint2(w32, w32_hi);
+            sb[bi] = s;
+        }
     }
 #endif
 }
@@ -308,13 +326,20 @@ __global__ void __launch_bounds__(256, 2) cu_moe_gu_act_nvfp4_grouped_k(
     int lane = tid & 31;
     int row = blockIdx.x * 8 + wid;
 
+    __shared__ int sm_pairs[4];
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1200 && defined(__CUDA_ARCH_SPECIFIC__)
+    __shared__ __half sm_x[4][2048];
+    const float* sm_e2m1 = nullptr;
+    constexpr int KSTEP = 2048;
+#else
     __shared__ float sm_e4m3[256];
     __shared__ float sm_e2m1[16];
-    __shared__ int sm_pairs[4];
     __shared__ __half sm_x[4][1024];
     sm_e4m3[tid] = nv_e4m3_to_f32((uint8_t)tid);
     if (tid < 16) sm_e2m1[tid] = nv_e2m1_reg((uint32_t)tid);
     __syncthreads();
+    constexpr int KSTEP = 1024;
+#endif
 
     size_t rbytes = nv_soa_row_bytes(k_dim);
     size_t ebytes = (size_t)n_ff * rbytes;
@@ -333,8 +358,8 @@ __global__ void __launch_bounds__(256, 2) cu_moe_gu_act_nvfp4_grouped_k(
         __syncthreads();
         float ag[4] = {0.0f, 0.0f, 0.0f, 0.0f}, au[4] = {0.0f, 0.0f, 0.0f, 0.0f};
 
-        for (int k0 = 0; k0 < k_dim; k0 += 1024) {
-            int kc = min(1024, k_dim - k0);
+        for (int k0 = 0; k0 < k_dim; k0 += KSTEP) {
+            int kc = min(KSTEP, k_dim - k0);
             int kc4 = kc >> 2;
             for (int idx = tid; idx < cnt * kc4; idx += 256) {
                 int m = idx / kc4;
@@ -349,20 +374,26 @@ __global__ void __launch_bounds__(256, 2) cu_moe_gu_act_nvfp4_grouped_k(
             if (r_ok) {
                 int nb32 = kc >> 5;
                 int bbase = k0 >> 5;
-                if (lane < nb32) {
-                    int bi = bbase + lane;
+                for (int lb = lane; lb < nb32; lb += 32) {
+                    int bi = bbase + lb;
                     uint4 qg = wg4[bi];
                     uint4 qu = wu4[bi];
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1200 && defined(__CUDA_ARCH_SPECIFIC__)
+                    float2 sgf = nv_e4m3x2_f2(reinterpret_cast<const uint16_t*>(sg_r)[bi]);
+                    float2 suf = nv_e4m3x2_f2(reinterpret_cast<const uint16_t*>(su_r)[bi]);
+                    float sg0 = sgf.x, sg1 = sgf.y, su0 = suf.x, su1 = suf.y;
+#else
                     float sg0 = sm_e4m3[sg_r[bi * 2]], sg1 = sm_e4m3[sg_r[bi * 2 + 1]];
                     float su0 = sm_e4m3[su_r[bi * 2]], su1 = sm_e4m3[su_r[bi * 2 + 1]];
+#endif
                     for (int m = 0; m < cnt; ++m) {
-                        const __half2* hp = reinterpret_cast<const __half2*>(sm_x[m]) + (size_t)lane * 16u;
+                        const __half2* hp = reinterpret_cast<const __half2*>(sm_x[m]) + (size_t)lb * 16u;
                         ag[m] += nv_dot_u4_h2(qg, sg0, sg1, hp, sm_e2m1);
                         au[m] += nv_dot_u4_h2(qu, su0, su1, hp, sm_e2m1);
                     }
                 }
             }
-            __syncthreads();
+            if (k0 + KSTEP < k_dim) __syncthreads();
         }
         if (r_ok) {
             for (int m = 0; m < cnt; ++m) {
@@ -370,7 +401,7 @@ __global__ void __launch_bounds__(256, 2) cu_moe_gu_act_nvfp4_grouped_k(
                 if (lane == 0) act_f16[(size_t)sm_pairs[m] * n_ff + row] = __float2half(nv_act(gv, act_kind) * uv);
             }
         }
-        __syncthreads();
+        if (cur + 4 < p1) __syncthreads();
     }
 }
 
@@ -392,13 +423,17 @@ __global__ void __launch_bounds__(256, 3) cu_moe_dn_nvfp4_grouped_k(
     int sub = tid & 15;
     int row = blockIdx.x * 16 + hw;
 
-    __shared__ float sm_e4m3[256];
-    __shared__ float sm_e2m1[16];
     __shared__ int sm_pairs[4];
     __shared__ __half sm_x[4][512];
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1200 && defined(__CUDA_ARCH_SPECIFIC__)
+    const float* sm_e2m1 = nullptr;
+#else
+    __shared__ float sm_e4m3[256];
+    __shared__ float sm_e2m1[16];
     sm_e4m3[tid] = nv_e4m3_to_f32((uint8_t)tid);
     if (tid < 16) sm_e2m1[tid] = nv_e2m1_reg((uint32_t)tid);
     __syncthreads();
+#endif
 
     size_t rbytes = nv_soa_row_bytes(n_ff);
     size_t ebytes = (size_t)n_embd * rbytes;
@@ -430,15 +465,20 @@ __global__ void __launch_bounds__(256, 3) cu_moe_dn_nvfp4_grouped_k(
                 if (sub < nb32) {
                     int bi = bbase + sub;
                     uint4 qw = wd4[bi];
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1200 && defined(__CUDA_ARCH_SPECIFIC__)
+                    float2 scf = nv_e4m3x2_f2(reinterpret_cast<const uint16_t*>(sd_r)[bi]);
+                    float sc0 = scf.x, sc1 = scf.y;
+#else
                     float sc0 = sm_e4m3[sd_r[bi * 2]];
                     float sc1 = sm_e4m3[sd_r[bi * 2 + 1]];
+#endif
                     for (int m = 0; m < cnt; ++m) {
                         const __half2* hp = reinterpret_cast<const __half2*>(sm_x[m]) + (size_t)sub * 16u;
                         acc[m] += nv_dot_u4_h2(qw, sc0, sc1, hp, sm_e2m1);
                     }
                 }
             }
-            __syncthreads();
+            if (k0 + 512 < n_ff) __syncthreads();
         }
         if (r_ok) {
             for (int m = 0; m < cnt; ++m) {
@@ -451,7 +491,7 @@ __global__ void __launch_bounds__(256, 3) cu_moe_dn_nvfp4_grouped_k(
                 }
             }
         }
-        __syncthreads();
+        if (cur + 4 < p1) __syncthreads();
     }
 }
 
@@ -518,8 +558,10 @@ __global__ void cu_moe_gu_act_wmma_nvfp4_k(
         float act[BN][65];
     } sm;
 
-    sm_e4m3[tid] = nv_e4m3_to_f32((uint8_t)tid);
-    __syncthreads();
+    if (x_q == nullptr) {
+        sm_e4m3[tid] = nv_e4m3_to_f32((uint8_t)tid);
+        __syncthreads();
+    }
 
     size_t xq_stride = (size_t)(k_dim >> 1);
     size_t xs_stride = (size_t)(k_dim >> 4);
@@ -684,7 +726,7 @@ __global__ void cu_moe_gu_act_wmma_nvfp4_k(
                     am = fmaxf(am, __shfl_xor_sync(0xffffffffu, am, 2));
                     am = fmaxf(am, __shfl_xor_sync(0xffffffffu, am, 1));
                     uint8_t sb = nv_cvt_ue4m3(fminf(am * (1.0f / 6.0f), 448.0f));
-                    float sq = sm_e4m3[sb];
+                    float sq = nv_e4m3x2_f2(sb).x;
                     float inv = (sq > 0.0f) ? (1.0f / sq) : 0.0f;
                     float vs = v * inv;
                     float vs_hi = __shfl_down_sync(0xffffffffu, vs, 1);
@@ -1439,9 +1481,11 @@ __global__ void cu_moe_gu_act_wmma_nvfp4_b16_k(
         float act[16][65];
     } sm;
 
-    sm_e4m3[tid] = nv_e4m3_to_f32((uint8_t)tid);
-    sm_e4m3[tid + 128] = nv_e4m3_to_f32((uint8_t)(tid + 128));
-    __syncthreads();
+    if (x_q == nullptr) {
+        sm_e4m3[tid] = nv_e4m3_to_f32((uint8_t)tid);
+        sm_e4m3[tid + 128] = nv_e4m3_to_f32((uint8_t)(tid + 128));
+        __syncthreads();
+    }
 
     size_t xq_stride = (size_t)(k_dim >> 1);
     size_t xs_stride = (size_t)(k_dim >> 4);
@@ -1568,7 +1612,7 @@ __global__ void cu_moe_gu_act_wmma_nvfp4_b16_k(
                     am = fmaxf(am, __shfl_xor_sync(0xffffffffu, am, 2));
                     am = fmaxf(am, __shfl_xor_sync(0xffffffffu, am, 1));
                     uint8_t sb = nv_cvt_ue4m3(fminf(am * (1.0f / 6.0f), 448.0f));
-                    float sq = sm_e4m3[sb];
+                    float sq = nv_e4m3x2_f2(sb).x;
                     float inv = (sq > 0.0f) ? (1.0f / sq) : 0.0f;
                     float vs = v * inv;
                     float vs_hi = __shfl_down_sync(0xffffffffu, vs, 1);
@@ -1728,66 +1772,20 @@ __global__ void cu_moe_dn_wmma_nvfp4_b16_k(
 }
 
 static int nv_sm_major() {
-    static int cached = -1;
-    if (cached < 0) {
-        int dev = 0, maj = 0;
-        if (cudaGetDevice(&dev) == cudaSuccess &&
-            cudaDeviceGetAttribute(&maj, cudaDevAttrComputeCapabilityMajor, dev) == cudaSuccess) {
-            cached = maj;
-        } else {
-            cached = 0;
-        }
-    }
-    return cached;
+    static int c = -1;
+    if (c < 0) { int d = 0, m = 0; c = (cudaGetDevice(&d) == cudaSuccess && cudaDeviceGetAttribute(&m, cudaDevAttrComputeCapabilityMajor, d) == cudaSuccess) ? m : 0; }
+    return c;
 }
-
 static bool nv_has_sm80() { return nv_sm_major() >= 8; }
 static bool nv_has_sm120() { return nv_sm_major() >= 12; }
-static int nv_wmma_thr() {
-    static int cached = -1;
-    if (cached < 0) {
-        const char* env = getenv("RAD_NVFP4_WMMA_THR");
-        int v = (env && env[0]) ? atoi(env) : (nv_has_sm120() ? 80 : 512);
-        cached = (v > 0) ? v : 80;
-    }
-    return cached;
-}
-
-static bool nv_use_atomic_prefill() {
-    static int cached = -1;
-    if (cached < 0) {
-        const char* env = getenv("RAD_NVFP4_ATOMIC");
-        cached = (env && env[0] == '1') ? 1 : 0;
-    }
-    return cached != 0;
-}
-
-static bool nv_use_bn128() {
-    static int cached = -1;
-    if (cached < 0) {
-        const char* env = getenv("RAD_NVFP4_BN128");
-        cached = (env && env[0] == '0') ? 0 : 1;
-    }
-    return cached != 0;
-}
-
-static bool nv_use_b16() {
-    static int cached = -1;
-    if (cached < 0) {
-        const char* env = getenv("RAD_NVFP4_B16");
-        cached = (env && env[0] == '0') ? 0 : 1;
-    }
-    return cached != 0;
-}
-
-static uint8_t* g_nvf4_xq = nullptr;
-static size_t g_nvf4_xq_cap = 0;
-static uint8_t* g_nvf4_xs = nullptr;
-static size_t g_nvf4_xs_cap = 0;
-static uint8_t* g_nvf4_aq = nullptr;
-static size_t g_nvf4_aq_cap = 0;
-static uint8_t* g_nvf4_as = nullptr;
-static size_t g_nvf4_as_cap = 0;
+static int nv_wmma_thr() { static int c = -1; if (c < 0) { const char* e = getenv("RAD_NVFP4_WMMA_THR"); int v = (e && e[0]) ? atoi(e) : (nv_has_sm120() ? 80 : 512); c = (v > 0) ? v : 80; } return c; }
+static bool nv_use_atomic_prefill() { static int c = -1; if (c < 0) { const char* e = getenv("RAD_NVFP4_ATOMIC"); c = (e && e[0] == '1') ? 1 : 0; } return c != 0; }
+static bool nv_use_bn128() { static int c = -1; if (c < 0) { const char* e = getenv("RAD_NVFP4_BN128"); c = (e && e[0] == '0') ? 0 : 1; } return c != 0; }
+static bool nv_use_b16() { static int c = -1; if (c < 0) { const char* e = getenv("RAD_NVFP4_B16"); c = (e && e[0] == '0') ? 0 : 1; } return c != 0; }
+static uint8_t* g_nvf4_xq = nullptr; static size_t g_nvf4_xq_cap = 0;
+static uint8_t* g_nvf4_xs = nullptr; static size_t g_nvf4_xs_cap = 0;
+static uint8_t* g_nvf4_aq = nullptr; static size_t g_nvf4_aq_cap = 0;
+static uint8_t* g_nvf4_as = nullptr; static size_t g_nvf4_as_cap = 0;
 static bool g_nvf4_act_ready = false;
 
 static uint8_t* nv_grow_u8(uint8_t*& ptr, size_t& cap, size_t need) {

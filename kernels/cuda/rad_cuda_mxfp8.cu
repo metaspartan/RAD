@@ -56,6 +56,7 @@ static std::unordered_map<const float*, __half*> g_lt_f16w_cache;
 
 static uint8_t* g_mx_x4 = nullptr; static size_t g_mx_x4_cap = 0;
 static uint8_t* g_mx_sx4 = nullptr; static size_t g_mx_sx4_cap = 0;
+static uint8_t* g_mx_ypad = nullptr; static size_t g_mx_ypad_cap = 0;
 static const void* g_mx_x4_tag = nullptr; static int g_mx_x4_k = 0; static int g_mx_x4_b = 0;
 
 static const void* g_lt_bf16_allow[16] = {};
@@ -1302,11 +1303,9 @@ __global__ void cu_qk_norm_rope_kv_bf16_k(
 }
 
 struct LtKvMultiArgs16 {
-    __half* kc[16];
-    __half* vc[16];
-    int off[16];
-    int len[16];
-    int cap[16];
+    __half* kc[16]; __half* vc[16];
+    __half* const* d_kc; __half* const* d_vc;
+    int off[16]; int len[16]; int cap[16];
 };
 
 __global__ void cu_qk_norm_rope_kv_multi_k(
@@ -1393,8 +1392,8 @@ __global__ void cu_qk_norm_rope_kv_multi_k(
         }
         __syncwarp();
         if (store_kv && kv_pos >= 0 && kv_pos < max_ctx) {
-            __half* kc = args.kc[u];
-            __half* vc = args.vc[u];
+            __half* kc = args.d_kc ? args.d_kc[u] : args.kc[u];
+            __half* vc = args.d_vc ? args.d_vc[u] : args.vc[u];
             size_t off = ((size_t)kv_pos * n_head_kv + kh_idx) * dh;
             for (int d = lane; d < dh; d += 32) {
                 kc[off + d] = __float2half(sm_v[d]);
@@ -1405,10 +1404,9 @@ __global__ void cu_qk_norm_rope_kv_multi_k(
 }
 
 struct LtGdnRollArgs16 {
-    float* conv[16];
-    float* ssm[16];
-    int off[16];
-    int len[16];
+    float* conv[16]; float* ssm[16];
+    float* const* d_conv; float* const* d_ssm;
+    int off[16]; int len[16];
 };
 
 static __device__ __forceinline__ float4 lt_load4_f16(const float* base, size_t elem_off, int lane) {
@@ -1441,7 +1439,7 @@ __global__ void cu_gdn_conv_silu_chain_multi_roll_k(
     if (c >= conv_dim || u >= n_users) return;
     int ku = args.len[u];
     if (ku <= 0) return;
-    float* cs = args.conv[u];
+    float* cs = args.d_conv ? args.d_conv[u] : args.conv[u];
     int hist = d_conv - 1;
     float h0 = (hist >= 1) ? cs[(size_t)0 * conv_dim + c] : 0.0f;
     float h1 = (hist >= 2) ? cs[(size_t)1 * conv_dim + c] : 0.0f;
@@ -1493,7 +1491,7 @@ __global__ void cu_gdn_recur_chain_multi_roll_128_k(
     if (hv >= n_v_heads || u >= n_users) return;
     int ku = args.len[u];
     if (ku <= 0) return;
-    float* ssm_state = args.ssm[u];
+    float* ssm_state = args.d_ssm ? args.d_ssm[u] : args.ssm[u];
     int tid = threadIdx.x;
     int sg = tid >> 5;
     int lane = tid & 31;
@@ -1659,18 +1657,17 @@ int rad_llm_qk_norm_rope_kv_multi(
     int n_users, int max_ku, int n_head, int n_head_kv, int dh,
     int rope_dim, float rope_theta, float eps, int neox, float norm_offset, int store_kv)
 {
-    if (n_users <= 0 || n_users > 16 || max_ku <= 0 || dh > 256) return 1;
+    bool dev_p = (n_users < 0); int nu = dev_p ? -n_users : n_users;
+    if (nu <= 0 || nu > 16 || max_ku <= 0 || dh > 256) return 1;
     LtKvMultiArgs16 args{};
-    for (int u = 0; u < n_users; ++u) {
-        args.kc[u] = reinterpret_cast<__half*>(kc_ptrs[u]);
-        args.vc[u] = reinterpret_cast<__half*>(vc_ptrs[u]);
-        args.off[u] = offsets[u];
-        args.len[u] = lengths[u];
-        args.cap[u] = cap_ctxs[u];
+    if (dev_p) { args.d_kc = reinterpret_cast<__half* const*>(kc_ptrs); args.d_vc = reinterpret_cast<__half* const*>(vc_ptrs); }
+    for (int u = 0; u < nu; ++u) {
+        if (!dev_p) { args.kc[u] = reinterpret_cast<__half*>(kc_ptrs[u]); args.vc[u] = reinterpret_cast<__half*>(vc_ptrs[u]); }
+        args.off[u] = offsets[u]; args.len[u] = lengths[u]; args.cap[u] = cap_ctxs[u];
     }
-    cu_qk_norm_rope_kv_multi_k<<<dim3(n_head + n_head_kv, max_ku, n_users), dim3(32), 0, (cudaStream_t)s_v>>>(
+    cu_qk_norm_rope_kv_multi_k<<<dim3(n_head + n_head_kv, max_ku, nu), dim3(32), 0, (cudaStream_t)s_v>>>(
         q, k, v, q_norm_w, k_norm_w, args, d_pos, d_kv_pos,
-        n_users, n_head, n_head_kv, dh, rope_dim, rope_theta, eps, neox, norm_offset, store_kv);
+        nu, n_head, n_head_kv, dh, rope_dim, rope_theta, eps, neox, norm_offset, store_kv);
     return 0;
 }
 
@@ -1684,22 +1681,21 @@ int rad_llm_gdn_recur_chain_multi_roll(
     float* const* conv_ptrs, float* const* ssm_ptrs, const int* offsets, const int* lengths,
     float* out, int conv_dim, int d_conv, int n_k_heads, int n_v_heads, int head_dim, int n_users, float eps)
 {
-    if (head_dim != 128 || d_conv != 4 || n_users <= 0 || n_users > 16) return 1;
+    bool dev_p = (n_users < 0); int nu = dev_p ? -n_users : n_users;
+    if (head_dim != 128 || d_conv != 4 || nu <= 0 || nu > 16) return 1;
     LtGdnRollArgs16 args{};
-    for (int u = 0; u < n_users; ++u) {
-        args.conv[u] = conv_ptrs[u];
-        args.ssm[u] = ssm_ptrs[u];
-        args.off[u] = offsets[u];
-        args.len[u] = lengths[u];
+    if (dev_p) { args.d_conv = conv_ptrs; args.d_ssm = ssm_ptrs; }
+    for (int u = 0; u < nu; ++u) {
+        if (!dev_p) { args.conv[u] = conv_ptrs[u]; args.ssm[u] = ssm_ptrs[u]; }
+        args.off[u] = offsets[u]; args.len[u] = lengths[u];
     }
-    cudaStream_t s = (cudaStream_t)s_v;
-    int sf16 = rad_cuda_gdn_state_f16_flag();
-    cu_gdn_conv_silu_chain_multi_roll_k<<<dim3((conv_dim + 255) / 256, n_users), dim3(256), 0, s>>>(
-        prev_qkv_raw, d_prev_offs, d_prev_accs, qkv_raw, conv_w, args, qkv_conv, conv_dim, d_conv, n_users);
-    cu_gdn_recur_chain_multi_roll_128_k<<<dim3(n_v_heads, n_users), dim3(512), 0, s>>>(
+    cudaStream_t s = (cudaStream_t)s_v; int sf16 = rad_cuda_gdn_state_f16_flag();
+    cu_gdn_conv_silu_chain_multi_roll_k<<<dim3((conv_dim + 255) / 256, nu), dim3(256), 0, s>>>(
+        prev_qkv_raw, d_prev_offs, d_prev_accs, qkv_raw, conv_w, args, qkv_conv, conv_dim, d_conv, nu);
+    cu_gdn_recur_chain_multi_roll_128_k<<<dim3(n_v_heads, nu), dim3(512), 0, s>>>(
         prev_qkv_conv, prev_alpha, prev_beta, d_prev_offs, d_prev_accs,
         qkv_conv, z, alpha, beta, ssm_a, ssm_dt, ssm_norm, args, out,
-        n_k_heads, n_v_heads, n_users, eps, sf16);
+        n_k_heads, n_v_heads, nu, eps, sf16);
     return 0;
 }
 
@@ -1951,7 +1947,7 @@ int rad_cuda_try_gemm_q8_mxfp8(
 {
     lt_ptr_del(g_lt_bf16_live, g_lt_bf16_live_n, y);
     bool allow_y = lt_ptr_has(g_lt_bf16_allow, g_lt_bf16_allow_n, y);
-    if (!mx_enabled() || b < 128 || (k & 63) != 0 || (n & 15) != 0 || ((b & 15) != 0 && !allow_y)) return 1;
+    if (!mx_enabled() || b < 128 || (k & 63) != 0 || (n & 15) != 0) return 1;
     cudaStream_t s = (cudaStream_t)s_v;
     cudaStreamCaptureStatus cstat = cudaStreamCaptureStatusNone;
     if (cudaStreamIsCapturing(s, &cstat) == cudaSuccess && cstat != cudaStreamCaptureStatusNone) return 1;
@@ -1959,6 +1955,14 @@ int rad_cuda_try_gemm_q8_mxfp8(
     if (!get_lt_w(s, w, n, k, is_q8 != 0, we)) return 1;
     bool out_bf16 = lt_bf16_out_enabled() && allow_y;
     int b_lt = (b + 15) & ~15, b_pad = (b_lt + 127) & ~127, rc = 1;
+    bool pad_y = (b_lt != b && !allow_y);
+    void* y_dst = y;
+    if (pad_y) {
+        size_t need_y = (size_t)b_lt * (size_t)n * sizeof(float);
+        uint8_t* yp = mx_grow_u8(g_mx_ypad, g_mx_ypad_cap, need_y, 2048ULL * 8192ULL * 4ULL);
+        if (!yp) return 1;
+        y_dst = yp;
+    }
     if (we.is_fp4) {
         int k_sf = k >> 4, k_sf_pad = (k_sf + 3) & ~3;
         size_t need_x = (size_t)b_lt * (size_t)(k >> 1), need_sx = (size_t)b_pad * (size_t)k_sf_pad;
@@ -1971,7 +1975,7 @@ int rad_cuda_try_gemm_q8_mxfp8(
             cu_q8_1_to_nvfp4_swz_k<<<b, 128, 0, s>>>(reinterpret_cast<const q8_1_blk_mx*>(xq), xf, sxf, k, b, k_sf_pad);
             g_mx_x4_tag = xq; g_mx_x4_k = k; g_mx_x4_b = b;
         }
-        rc = run_lt_gemm(s, we.w, we.sf, xf, sxf, y, n, k, b_lt, true, out_bf16);
+        rc = run_lt_gemm(s, we.w, we.sf, xf, sxf, y_dst, n, k, b_lt, true, out_bf16);
     } else {
         int k_sf = k >> 5, k_sf_pad = (k_sf + 3) & ~3;
         size_t need_x = (size_t)b_lt * (size_t)k, need_sx = (size_t)b_pad * (size_t)k_sf_pad;
@@ -1985,8 +1989,9 @@ int rad_cuda_try_gemm_q8_mxfp8(
             cu_q8_1_to_mxfp8_swz_k<<<dim3((k_sf + 3) / 4, b), dim3(128), 0, s>>>(reinterpret_cast<const q8_1_blk_mx*>(xq), xf, sxf, k, b, k_sf_pad);
             g_mx_x8_tag = xq; g_mx_x8_k = k; g_mx_x8_b = b;
         }
-        rc = run_lt_gemm(s, we.w, we.sf, xf, sxf, y, n, k, b_lt, false, out_bf16);
+        rc = run_lt_gemm(s, we.w, we.sf, xf, sxf, y_dst, n, k, b_lt, false, out_bf16);
     }
+    if (rc == 0 && pad_y) cudaMemcpyAsync(y, y_dst, (size_t)b * (size_t)n * sizeof(float), cudaMemcpyDeviceToDevice, s);
     if (rc == 0 && out_bf16) lt_ptr_add(g_lt_bf16_live, g_lt_bf16_live_n, y);
     return rc;
 }

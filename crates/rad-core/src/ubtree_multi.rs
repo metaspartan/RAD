@@ -10,6 +10,7 @@ impl UBTreeDrafter {
         target: &StandardLlm,
         use_dpos: bool,
         run_screen_select: bool,
+        use_dev_ptrs: bool,
     ) -> Result<bool> {
         let n_users = seqs.len();
         let depth_count = bs - 1;
@@ -19,6 +20,7 @@ impl UBTreeDrafter {
         let n_embd_i = n_embd as i32;
         let q_dim = self.n_head * self.dh;
         let kv_dim = self.n_head_kv * self.dh;
+        let d_mp_base = self.d_multi_ptrs.ptr as *const u64;
 
         target.embed_tokens_into_dev_on(s, self.d_toks.ptr as *const i32, self.x.ptr as *mut f32, b_tot)?;
         let can_fuse_q8 = !cfg!(target_os = "macos") && n_embd <= 8192 && (n_embd & 31) == 0;
@@ -80,16 +82,27 @@ impl UBTreeDrafter {
                     vc_ptrs[u] = vc;
                     offs_i[u] = (u * bs) as i32;
                     lens_i[u] = bs as i32;
-                    caps_i[u] = cap_ctx as i32;
+                    caps_i[u] = if use_dev_ptrs { self.max_ctx as i32 } else { cap_ctx as i32 };
                     p0_i[u] = pos0s[u] as i32;
                 }
+                let (kc_arg, vc_arg, nu_arg) = if use_dev_ptrs {
+                    unsafe {
+                        (
+                            d_mp_base.add(li * 32) as *const *mut u16,
+                            d_mp_base.add(li * 32 + 16) as *const *mut u16,
+                            -(n_users as i32),
+                        )
+                    }
+                } else {
+                    (kc_ptrs.as_ptr(), vc_ptrs.as_ptr(), n_users as i32)
+                };
                 qk_batched = unsafe {
                     ops_ext::rad_llm_qk_norm_rope_kv_multi(
                         s, self.q_buf.ptr as *mut f32, self.k_buf.ptr as *mut f32, self.v_buf.ptr as *const f32,
-                        qn_ptr, kn_ptr, kc_ptrs.as_ptr(), vc_ptrs.as_ptr(),
+                        qn_ptr, kn_ptr, kc_arg, vc_arg,
                         offs_i.as_ptr(), lens_i.as_ptr(), caps_i.as_ptr(),
                         self.d_pos.ptr as *const i32, self.d_kv_pos.ptr as *const i32,
-                        n_users as i32, bs as i32, self.n_head as i32, self.n_head_kv as i32,
+                        nu_arg, bs as i32, self.n_head as i32, self.n_head_kv as i32,
                         self.dh as i32, self.dh as i32, self.rope_theta, self.eps, 1, 0.0, 1,
                     ) == 0
                 };
@@ -97,10 +110,10 @@ impl UBTreeDrafter {
                     gqa_batched = unsafe {
                         ops_ext::rad_llm_gqa_tree_dpos_multi(
                             s, self.q_buf.ptr as *const f32,
-                            kc_ptrs.as_ptr() as *const *const u16, vc_ptrs.as_ptr() as *const *const u16,
+                            kc_arg as *const *const u16, vc_arg as *const *const u16,
                             offs_i.as_ptr(), lens_i.as_ptr(), p0_i.as_ptr(),
                             anc_ptr, self.attn_out.ptr as *mut f32, self.d_kv_pos.ptr as *const i32,
-                            n_users as i32, bs as i32, self.n_head as i32, self.n_head_kv as i32,
+                            nu_arg, bs as i32, self.n_head as i32, self.n_head_kv as i32,
                             self.dh as i32, swa_w, 0.0, if use_dpos { 1 } else { 0 },
                         ) == 0
                     };
@@ -348,27 +361,48 @@ impl UBTreeDrafter {
 
         let _ = self.ensure_draft_vocab(target);
         let can_screen = target.can_screen_lm_head(1);
+        let bounds_ok = (0..n_users).all(|u| pos0s[u] + bs <= self.slot_max_ctx(seqs[u]));
+        let use_dev_ptrs = !cfg!(target_os = "macos")
+            && unsafe { ops_ext::rad_llm_multi_dev_ptrs_supported() != 0 }
+            && bounds_ok
+            && n_users >= 2
+            && n_users <= 16
+            && self.dh <= 256;
+        if use_dev_ptrs {
+            let mut host_ptrs = vec![0u64; (self.layers.len() * 32).max(32)];
+            for li in 0..self.layers.len() {
+                let base = li * 32;
+                for u in 0..n_users {
+                    let (kc, vc, _) = self.slot_kv_ptrs(seqs[u], li);
+                    host_ptrs[base + u] = kc as u64;
+                    host_ptrs[base + 16 + u] = vc as u64;
+                }
+            }
+            let raw = unsafe { std::slice::from_raw_parts(host_ptrs.as_ptr() as *const u8, host_ptrs.len() * 8) };
+            dev_copy_from(&mut self.d_multi_ptrs, raw, Some(s))?;
+        }
         let is_contig = seqs.iter().enumerate().all(|(i, &sq)| sq == i);
         let is_c4_sub = (seqs.len() == 3 && seqs.last().copied().unwrap_or(99) < 4)
             || (seqs.len() == 2 && seqs.windows(2).all(|w| w[1] == w[0] + 1) && seqs[0] + 2 <= 4);
         let is_c8_sub7 = seqs.len() == 7 && seqs.last().copied().unwrap_or(99) < 8;
         let can_graph = !cfg!(target_os = "macos")
             && can_screen
-            && (is_contig || is_c4_sub || is_c8_sub7)
+            && (use_dev_ptrs || is_contig || is_c4_sub || is_c8_sub7)
             && std::env::var("RAD_MULTI_GRAPH").map(|v| v != "0").unwrap_or(true)
             && std::env::var("RAD_NO_GRAPH").map(|v| v != "1").unwrap_or(true);
-        let gkey = (seqs.to_vec(), bs, target.tok_embd_ptr());
+        let graph_seqs: Vec<usize> = if use_dev_ptrs { vec![n_users] } else { seqs.to_vec() };
+        let gkey = (graph_seqs.clone(), bs, target.tok_embd_ptr());
         let mut ran_full = false;
         let mut ran_body = false;
 
         if can_graph {
-            let have_g = self.multi_draft_graphs.iter().any(|(gs, gb, gt, _)| gs.as_slice() == seqs && *gb == bs && *gt == gkey.2);
+            let have_g = self.multi_draft_graphs.iter().any(|(gs, gb, gt, _)| *gs == graph_seqs && *gb == bs && *gt == gkey.2);
             let failed_g = self.multi_draft_failed.iter().any(|k| *k == gkey);
             let warmed_g = self.multi_draft_warmed.iter().any(|k| *k == gkey);
             if !have_g && !failed_g {
                 if !warmed_g {
                     self.multi_draft_warmed.push(gkey.clone());
-                    let sc = self.enqueue_draft_multi_body(s, seqs, &pos0s, bs, target, true, true)?;
+                    let sc = self.enqueue_draft_multi_body(s, seqs, &pos0s, bs, target, true, true, use_dev_ptrs)?;
                     ran_body = true;
                     ran_full = sc;
                 } else {
@@ -376,7 +410,7 @@ impl UBTreeDrafter {
                     let mut cap_ok = false;
                     let cap = unsafe {
                         rad_hip::CapturedGraph::capture(|gs| {
-                            if let Ok(true) = self.enqueue_draft_multi_body(gs, seqs, &pos0s, bs, target, true, true) {
+                            if let Ok(true) = self.enqueue_draft_multi_body(gs, seqs, &pos0s, bs, target, true, true, use_dev_ptrs) {
                                 cap_ok = true;
                             }
                         })
@@ -385,14 +419,14 @@ impl UBTreeDrafter {
                         if self.multi_draft_graphs.len() >= 48 {
                             self.multi_draft_graphs.remove(0);
                         }
-                        self.multi_draft_graphs.push((seqs.to_vec(), bs, gkey.2, g));
+                        self.multi_draft_graphs.push((graph_seqs.clone(), bs, gkey.2, g));
                     } else {
                         self.multi_draft_failed.push(gkey.clone());
                     }
                 }
             }
             if !ran_body {
-                if let Some((_, _, _, ref g)) = self.multi_draft_graphs.iter().find(|(gs, gb, gt, _)| gs.as_slice() == seqs && *gb == bs && *gt == gkey.2) {
+                if let Some((_, _, _, ref g)) = self.multi_draft_graphs.iter().find(|(gs, gb, gt, _)| *gs == graph_seqs && *gb == bs && *gt == gkey.2) {
                     g.launch_on(s).map_err(rad_hip::HipFail)?;
                     ran_body = true;
                     ran_full = true;
@@ -401,7 +435,7 @@ impl UBTreeDrafter {
         }
 
         if !ran_body {
-            ran_full = self.enqueue_draft_multi_body(s, seqs, &pos0s, bs, target, false, can_screen)?;
+            ran_full = self.enqueue_draft_multi_body(s, seqs, &pos0s, bs, target, false, can_screen, use_dev_ptrs)?;
         }
 
         if !ran_full {

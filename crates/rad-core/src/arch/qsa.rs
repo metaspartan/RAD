@@ -405,6 +405,49 @@ impl QsaState {
         Ok(true)
     }
 
+    #[allow(clippy::too_many_arguments)]
+    pub fn run_multi_prep_k_dev(
+        &self,
+        s: HipStream,
+        li: usize,
+        kr_ptrs: *const *mut u16,
+        kp_ptrs: *const *mut u16,
+        offs: &[i32],
+        lens: &[i32],
+        d_pos: *const i32,
+        d_kv_pos: *const i32,
+        n_users_arg: i32,
+        rope_dim: i32,
+        rope_theta: f32,
+        eps: f32,
+        neox: i32,
+        norm_offset: f32,
+    ) -> bool {
+        let Some(lw) = self.layers.get(li).and_then(|o| o.as_ref()) else { return false };
+        unsafe {
+            ops_ext::rad_llm_qsa_prep_k_multi(
+                s,
+                self.k_f32.ptr as *const f32,
+                lw.k_norm.ptr as *const f32,
+                kr_ptrs,
+                kp_ptrs,
+                offs.as_ptr(),
+                lens.as_ptr(),
+                d_pos,
+                d_kv_pos,
+                n_users_arg,
+                self.idx_dim as i32,
+                self.kpool as i32,
+                rope_dim,
+                self.max_ctx as i32,
+                rope_theta,
+                eps,
+                neox,
+                norm_offset,
+            ) == 0
+        }
+    }
+
     pub fn run_multi_slot_prep_only(
         &self,
         s: HipStream,

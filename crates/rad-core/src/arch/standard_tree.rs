@@ -47,12 +47,14 @@ pub struct StdTreeState {
     pub gdn_pending: Option<PendingMultiGdn>,
     pub d_prev_offs: DevBuf,
     pub d_prev_accs: DevBuf,
+    pub d_multi_ptrs: DevBuf,
     pub sc_saved: Vec<ShortConvTreeSaved>,
     pub last_pos0: usize,
+    pub last_b1_roll: bool,
     pub last_tree_tokens: Vec<i32>,
-    pub verify_graphs: Vec<(usize, bool, Vec<usize>, rad_hip::CapturedGraph)>,
-    pub verify_graph_failed_mask: u64,
-    pub verify_graph_warmed_mask: u64,
+    pub verify_graphs: Vec<(usize, bool, usize, Vec<usize>, rad_hip::CapturedGraph)>,
+    pub verify_graph_failed: Vec<(usize, bool, usize)>,
+    pub verify_graph_warmed: Vec<(usize, bool, usize)>,
     pub commit_graphs: Vec<(usize, rad_hip::CapturedGraph)>,
     pub commit_graph_failed_mask: u64,
     pub multi_verify_graphs: Vec<(Vec<usize>, Vec<usize>, u64, bool, usize, Vec<usize>, rad_hip::CapturedGraph)>,
@@ -354,12 +356,14 @@ impl StandardLlm {
             gdn_pending: None,
             d_prev_offs: dev_alloc(16 * 4)?,
             d_prev_accs: dev_alloc(16 * 4)?,
+            d_multi_ptrs: dev_alloc((self.layers.len() * 64 + self.ple.as_ref().map(|p| p.layers.len()).unwrap_or(0) * 16).max(64) * 8)?,
             sc_saved,
             last_pos0: 0,
+            last_b1_roll: false,
             last_tree_tokens: Vec::new(),
             verify_graphs: Vec::new(),
-            verify_graph_failed_mask: 0,
-            verify_graph_warmed_mask: 0,
+            verify_graph_failed: Vec::new(),
+            verify_graph_warmed: Vec::new(),
             commit_graphs: Vec::new(),
             commit_graph_failed_mask: 0,
             multi_verify_graphs: Vec::new(),
@@ -488,8 +492,25 @@ impl StandardLlm {
         let n_cap = target_layer_ids.len();
         let pos_ids: Vec<i32> = tree_depths.iter().map(|&d| (pos0 as i32) + d).collect();
         let kv_pos: Vec<i32> = (0..b).map(|i| (pos0 + i) as i32).collect();
-        self.flush_pending_multi_gdn_commit();
-        {
+        let is_linear_chain = (0..b).all(|i| tree_parents[i] == i as i32 - 1);
+        let has_gdn = self.layers.iter().any(|l| matches!(l.attn, StdAttn::Gdn(_)));
+        let all_gdn_roll = has_gdn
+            && self.layers.iter().all(|l| match &l.attn {
+                StdAttn::Gdn(g) => g.head_dim == 128 && g.d_conv == 4,
+                _ => true,
+            });
+        let can_roll_b1 = !cfg!(target_os = "macos")
+            && is_linear_chain
+            && all_gdn_roll
+            && std::env::var("RAD_GDN_B1_ROLL").map(|v| v != "0").unwrap_or(true);
+        if can_roll_b1 {
+            self.ensure_gdn_saved_alt()?;
+            let pend_ok = self.tree_state.as_ref().and_then(|st| st.gdn_pending.as_ref()).map(|p| p.seqs.len() == 1 && p.seqs[0] == 0).unwrap_or(false);
+            if !pend_ok { self.flush_pending_multi_gdn_commit(); }
+        } else {
+            self.flush_pending_multi_gdn_commit();
+        }
+        let roll_mode = {
             let tb = unsafe { std::slice::from_raw_parts(tree_tokens.as_ptr() as *const u8, b * 4) };
             let pb = unsafe { std::slice::from_raw_parts(pos_ids.as_ptr() as *const u8, b * 4) };
             let kb = unsafe { std::slice::from_raw_parts(kv_pos.as_ptr() as *const u8, b * 4) };
@@ -504,22 +525,37 @@ impl StandardLlm {
                 st.d_cap_feats = Some(dev_alloc(need_cap_bytes.max(16))?);
                 st.cap_n_layers = n_cap;
                 st.verify_graphs.clear();
-                st.verify_graph_warmed_mask = 0;
+                st.verify_graph_warmed.clear();
                 st.multi_verify_graphs.clear();
                 st.multi_verify_warmed.clear();
             }
             st.cap_b = b;
             st.last_pos0 = pos0;
+            st.last_b1_roll = can_roll_b1 && !st.gdn_saved_alt.is_empty();
             st.last_tree_tokens.clear();
             st.last_tree_tokens.extend_from_slice(tree_tokens);
             dev_copy_from(&mut st.d_parent, parb, Some(s))?;
             dev_copy_from(&mut st.d_anc, ancb, Some(s))?;
-        }
+            if st.last_b1_roll {
+                let (po, pa) = if let Some(p) = st.gdn_pending.take() {
+                    (p.offsets[0] as i32, p.acc_lens[0] as i32)
+                } else {
+                    (0i32, 0i32)
+                };
+                let pob = po.to_le_bytes();
+                let pab = pa.to_le_bytes();
+                dev_copy_from(&mut st.d_prev_offs, &pob, Some(s))?;
+                dev_copy_from(&mut st.d_prev_accs, &pab, Some(s))?;
+                1 + st.gdn_cur_bank
+            } else {
+                0
+            }
+        };
         if let Some(ref mut ple) = self.ple {
             if ple.ensure_tree_bufs(b)? {
                 if let Some(st) = self.tree_state.as_mut() {
                     st.verify_graphs.clear();
-                    st.verify_graph_warmed_mask = 0;
+                    st.verify_graph_warmed.clear();
                     st.commit_graphs.clear();
                     st.multi_verify_graphs.clear();
                     st.multi_verify_warmed.clear();
@@ -528,7 +564,6 @@ impl StandardLlm {
             ple.prepare_tree(s, tree_tokens, tree_parents)?;
         }
         let has_shortconv = self.layers.iter().any(|l| matches!(l.attn, StdAttn::ShortConv(_)));
-        let is_linear_chain = (0..b).all(|i| tree_parents[i] == i as i32 - 1);
         if has_shortconv && !is_linear_chain {
             anyhow::bail!("ShortConv verify only supports linear chains");
         }
@@ -542,16 +577,16 @@ impl StandardLlm {
         let mut ran_graph = false;
         let mut screened_done = false;
         if can_graph {
-            let b_bit = 1u64 << (b.min(63) as u32);
+            let gkey = (b, screen_in_body, roll_mode);
             let have_graph = self.tree_state.as_ref().map(|st| {
-                st.verify_graphs.iter().any(|(gb, gsc, gids, _)| *gb == b && *gsc == screen_in_body && gids.as_slice() == target_layer_ids)
+                st.verify_graphs.iter().any(|(gb, gsc, grm, gids, _)| *gb == b && *gsc == screen_in_body && *grm == roll_mode && gids.as_slice() == target_layer_ids)
             }).unwrap_or(false);
-            let failed = self.tree_state.as_ref().map(|st| (st.verify_graph_failed_mask & b_bit) != 0).unwrap_or(false);
-            let warmed = self.tree_state.as_ref().map(|st| (st.verify_graph_warmed_mask & b_bit) != 0).unwrap_or(false);
+            let failed = self.tree_state.as_ref().map(|st| st.verify_graph_failed.contains(&gkey)).unwrap_or(false);
+            let warmed = self.tree_state.as_ref().map(|st| st.verify_graph_warmed.contains(&gkey)).unwrap_or(false);
             if !have_graph && !failed {
                 if !warmed {
-                    self.tree_state.as_mut().unwrap().verify_graph_warmed_mask |= b_bit;
-                    screened_done = self.enqueue_verify_body(s, b, pos0, target_layer_ids, true, screen_in_body)?;
+                    self.tree_state.as_mut().unwrap().verify_graph_warmed.push(gkey);
+                    screened_done = self.enqueue_verify_body(s, b, pos0, target_layer_ids, true, screen_in_body, roll_mode)?;
                     ran_graph = true;
                 } else {
                     unsafe { rad_hip::hipStreamSynchronize(s) };
@@ -559,7 +594,7 @@ impl StandardLlm {
                     let mut cap_screened = false;
                     let cap = unsafe {
                         rad_hip::CapturedGraph::capture(|gs| {
-                            if let Ok(sc_ok) = self.enqueue_verify_body(gs, b, pos0, target_layer_ids, true, screen_in_body) {
+                            if let Ok(sc_ok) = self.enqueue_verify_body(gs, b, pos0, target_layer_ids, true, screen_in_body, roll_mode) {
                                 cap_ok = true;
                                 cap_screened = sc_ok;
                             }
@@ -568,14 +603,14 @@ impl StandardLlm {
                     let st = self.tree_state.as_mut().unwrap();
                     if cap_ok && (!screen_in_body || cap_screened) {
                         if let Ok(g) = cap {
-                            if st.verify_graphs.len() >= 32 { st.verify_graphs.remove(0); }
-                            st.verify_graphs.push((b, screen_in_body, target_layer_ids.to_vec(), g));
-                        } else { st.verify_graph_failed_mask |= b_bit; }
-                    } else { st.verify_graph_failed_mask |= b_bit; }
+                            if st.verify_graphs.len() >= 48 { st.verify_graphs.remove(0); }
+                            st.verify_graphs.push((b, screen_in_body, roll_mode, target_layer_ids.to_vec(), g));
+                        } else { st.verify_graph_failed.push(gkey); }
+                    } else { st.verify_graph_failed.push(gkey); }
                 }
             }
             if !ran_graph {
-                if let Some((_, gsc, _, ref g)) = self.tree_state.as_ref().unwrap().verify_graphs.iter().find(|(gb, gsc, gids, _)| *gb == b && *gsc == screen_in_body && gids.as_slice() == target_layer_ids) {
+                if let Some((_, gsc, _, _, ref g)) = self.tree_state.as_ref().unwrap().verify_graphs.iter().find(|(gb, gsc, grm, gids, _)| *gb == b && *gsc == screen_in_body && *grm == roll_mode && gids.as_slice() == target_layer_ids) {
                     g.launch_on(s).map_err(rad_hip::HipFail)?;
                     ran_graph = true;
                     screened_done = *gsc;
@@ -583,7 +618,7 @@ impl StandardLlm {
             }
         }
         if !ran_graph {
-            screened_done = self.enqueue_verify_body(s, b, pos0, target_layer_ids, false, screen_in_body)?;
+            screened_done = self.enqueue_verify_body(s, b, pos0, target_layer_ids, false, screen_in_body, roll_mode)?;
         }
         let vocab = self.cfg.vocab_size;
         let st = self.tree_state.as_ref().unwrap();
@@ -622,6 +657,7 @@ impl StandardLlm {
         target_layer_ids: &[usize],
         use_dpos: bool,
         screen_greedy: bool,
+        roll_mode: usize,
     ) -> Result<bool> {
         let n_embd = self.cfg.n_embd;
         let n_embd_i = n_embd as i32;
@@ -877,8 +913,10 @@ impl StandardLlm {
                     sc.out_proj.matmul(s, sc_out_in, self.xq_buf.ptr, self.proj_out.ptr as *mut f32, b)?;
                 }
                 StdAttn::Gdn(gdn) => {
+                    let cur_bank = if roll_mode > 0 { roll_mode - 1 } else { 0 };
                     let gs_ptrs = self.tree_state.as_ref().and_then(|st| {
-                        st.gdn_saved.iter().find(|x| x.layer_idx == li).map(|gs| {
+                        let cur_vec = if cur_bank == 1 && !st.gdn_saved_alt.is_empty() { &st.gdn_saved_alt } else { &st.gdn_saved };
+                        cur_vec.iter().find(|x| x.layer_idx == li).map(|gs| {
                             (gs.qkv_raw.ptr as *mut f32, gs.qkv_conv.ptr as *mut f32, gs.alpha.ptr as *mut f32, gs.beta.ptr as *mut f32)
                         })
                     });
@@ -910,12 +948,37 @@ impl StandardLlm {
                         gdn.wbeta.matmul(s, self.norm_buf.ptr as *const f32, self.xq_buf.ptr, beta_ptr, b)?;
                     }
                     let conv_dim = (gdn.n_k_heads * gdn.head_dim * 2 + gdn.n_v_heads * gdn.head_dim) as i32;
-                    let c_st = self.conv_states[li].as_ref().ok_or_else(|| anyhow::anyhow!("missing gdn conv state"))?.ptr as *const f32;
-                    let s_st = self.gdn_ssm_states[li].as_ref().ok_or_else(|| anyhow::anyhow!("missing gdn ssm state"))?.ptr as *const f32;
+                    let c_st_m = self.conv_states[li].as_ref().ok_or_else(|| anyhow::anyhow!("missing gdn conv state"))?.ptr as *mut f32;
+                    let s_st_m = self.gdn_ssm_states[li].as_ref().ok_or_else(|| anyhow::anyhow!("missing gdn ssm state"))?.ptr as *mut f32;
                     let gdn_eps = if self.cfg.arch_name.contains("qwen4") { -self.cfg.rms_eps } else { self.cfg.rms_eps };
-                    unsafe {
-                        ops_ext::rad_llm_gdn_conv_silu_tree(s, qkv_raw_ptr as *const f32, gdn.conv_w.ptr as *const f32, c_st, d_parent_ptr, qkv_conv_ptr, conv_dim, gdn.d_conv as i32, b as i32);
-                        ops_ext::rad_llm_gdn_recur_tree(s, qkv_conv_ptr as *const f32, self.gdn_z_buf.ptr as *const f32, alpha_ptr as *const f32, beta_ptr as *const f32, gdn.ssm_a.ptr as *const f32, gdn.ssm_dt.ptr as *const f32, gdn.ssm_norm.ptr as *const f32, s_st, tree_ssm_ptr, d_parent_ptr, self.attn_out.ptr as *mut f32, if gdn.v_grouped { -(gdn.n_k_heads as i32) } else { gdn.n_k_heads as i32 }, gdn.n_v_heads as i32, gdn.head_dim as i32, b as i32, gdn_eps);
+                    let nk_arg = if gdn.v_grouped { -(gdn.n_k_heads as i32) } else { gdn.n_k_heads as i32 };
+                    let mut rolled = false;
+                    if roll_mode > 0 {
+                        if let Some(st_ref) = self.tree_state.as_ref() {
+                            let prev_vec = if cur_bank == 1 { &st_ref.gdn_saved } else { &st_ref.gdn_saved_alt };
+                            if let Some(gp) = prev_vec.iter().find(|x| x.layer_idx == li) {
+                                let (c_p, s_p, offs, lens) = ([c_st_m], [s_st_m], [0i32], [b as i32]);
+                                rolled = unsafe {
+                                    ops_ext::rad_llm_gdn_recur_chain_multi_roll(
+                                        s, gp.qkv_raw.ptr as *const f32, gp.qkv_conv.ptr as *const f32,
+                                        gp.alpha.ptr as *const f32, gp.beta.ptr as *const f32,
+                                        st_ref.d_prev_offs.ptr as *const i32, st_ref.d_prev_accs.ptr as *const i32,
+                                        qkv_raw_ptr as *const f32, gdn.conv_w.ptr as *const f32, qkv_conv_ptr,
+                                        self.gdn_z_buf.ptr as *const f32, alpha_ptr as *const f32, beta_ptr as *const f32,
+                                        gdn.ssm_a.ptr as *const f32, gdn.ssm_dt.ptr as *const f32, gdn.ssm_norm.ptr as *const f32,
+                                        c_p.as_ptr(), s_p.as_ptr(), offs.as_ptr(), lens.as_ptr(),
+                                        self.attn_out.ptr as *mut f32, conv_dim, gdn.d_conv as i32,
+                                        nk_arg, gdn.n_v_heads as i32, gdn.head_dim as i32, 1, gdn_eps,
+                                    ) == 0
+                                };
+                            }
+                        }
+                    }
+                    if !rolled {
+                        unsafe {
+                            ops_ext::rad_llm_gdn_conv_silu_tree(s, qkv_raw_ptr as *const f32, gdn.conv_w.ptr as *const f32, c_st_m as *const f32, d_parent_ptr, qkv_conv_ptr, conv_dim, gdn.d_conv as i32, b as i32);
+                            ops_ext::rad_llm_gdn_recur_tree(s, qkv_conv_ptr as *const f32, self.gdn_z_buf.ptr as *const f32, alpha_ptr as *const f32, beta_ptr as *const f32, gdn.ssm_a.ptr as *const f32, gdn.ssm_dt.ptr as *const f32, gdn.ssm_norm.ptr as *const f32, s_st_m as *const f32, tree_ssm_ptr, d_parent_ptr, self.attn_out.ptr as *mut f32, nk_arg, gdn.n_v_heads as i32, gdn.head_dim as i32, b as i32, gdn_eps);
+                        }
                     }
                     let wo_in = if gdn.rot_o {
                         if let Some(ref h) = self.hadamard {

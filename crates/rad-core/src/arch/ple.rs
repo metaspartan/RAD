@@ -1509,6 +1509,24 @@ impl PleState {
         b: usize,
         eps: f32,
     ) -> Result<()> {
+        self.apply_multi_chains_dev(s, li, streams, xq_ptr, conv_ptrs, None, offsets, lengths, d_parent, b, eps)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn apply_multi_chains_dev(
+        &self,
+        s: HipStream,
+        li: usize,
+        streams: &DevBuf,
+        xq_ptr: *mut core::ffi::c_void,
+        conv_ptrs: &[*mut f32],
+        d_conv_ptrs: Option<*const *const f32>,
+        offsets: &[usize],
+        lengths: &[usize],
+        d_parent: *const i32,
+        b: usize,
+        eps: f32,
+    ) -> Result<()> {
         let layer = match self.layers.iter().find(|l| l.layer_idx == li) {
             Some(l) => l,
             None => return Ok(()),
@@ -1535,21 +1553,55 @@ impl PleState {
             ops_ext::rad_llm_hc_group_rmsnorm(s, streams.ptr as *const f32, layer.norm_query.ptr as *const f32, self.d_q_norm.ptr as *mut f32, self.n_embd as i32, self.hc_mult as i32, b as i32, eps);
             ops_ext::rad_llm_ple_gate_val(s, self.d_key_norm.ptr as *const f32, self.d_q_norm.ptr as *const f32, self.d_val.ptr as *const f32, self.d_gv.ptr as *mut f32, self.n_embd as i32, self.hc_mult as i32, b as i32);
             ops_ext::rad_llm_hc_group_rmsnorm(s, self.d_gv.ptr as *const f32, layer.norm_conv.ptr as *const f32, gv_norm_dst, self.n_embd as i32, self.hc_mult as i32, b as i32, eps);
-            for u in 0..conv_ptrs.len() {
-                let off_e = offsets[u] * self.hc_dim;
-                ops_ext::rad_llm_ple_conv_add_tree(
+            let nu = offsets.len();
+            let mut batched = false;
+            if nu >= 1 && nu <= 16 {
+                let mut offs_i = [0i32; 16];
+                let mut lens_i = [0i32; 16];
+                let mut max_ku = 0i32;
+                for u in 0..nu {
+                    offs_i[u] = offsets[u] as i32;
+                    lens_i[u] = lengths[u] as i32;
+                    if lens_i[u] > max_ku { max_ku = lens_i[u]; }
+                }
+                let (c_arg, nu_arg) = match d_conv_ptrs {
+                    Some(dp) => (dp, -(nu as i32)),
+                    None => (conv_ptrs.as_ptr() as *const *const f32, nu as i32),
+                };
+                batched = ops_ext::rad_llm_ple_conv_add_tree_multi(
                     s,
-                    (self.d_gv.ptr as *const f32).add(off_e),
-                    (gv_norm_dst as *const f32).add(off_e),
+                    self.d_gv.ptr as *const f32,
+                    gv_norm_dst as *const f32,
                     layer.conv_w.ptr as *const f32,
-                    conv_ptrs[u] as *const f32,
+                    c_arg,
+                    offs_i.as_ptr(),
+                    lens_i.as_ptr(),
                     d_parent,
-                    (streams.ptr as *mut f32).add(off_e),
+                    streams.ptr as *mut f32,
                     self.hc_dim as i32,
                     self.conv_kernel as i32,
                     self.conv_dilation as i32,
-                    lengths[u] as i32,
-                );
+                    nu_arg,
+                    max_ku,
+                ) == 0;
+            }
+            if !batched {
+                for u in 0..conv_ptrs.len() {
+                    let off_e = offsets[u] * self.hc_dim;
+                    ops_ext::rad_llm_ple_conv_add_tree(
+                        s,
+                        (self.d_gv.ptr as *const f32).add(off_e),
+                        (gv_norm_dst as *const f32).add(off_e),
+                        layer.conv_w.ptr as *const f32,
+                        conv_ptrs[u] as *const f32,
+                        d_parent,
+                        (streams.ptr as *mut f32).add(off_e),
+                        self.hc_dim as i32,
+                        self.conv_kernel as i32,
+                        self.conv_dilation as i32,
+                        lengths[u] as i32,
+                    );
+                }
             }
         }
         Ok(())

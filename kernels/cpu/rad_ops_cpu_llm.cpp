@@ -1256,5 +1256,8 @@ RAD_API int rad_logits_topk64_batch(void*, const float* logits, int vocab_padded
 RAD_API int rad_llm_bf16_suppress(int) { return 0; }
 RAD_API void rad_llm_qsa_kmx_invalidate(const void*) {}
 RAD_API int rad_llm_ple_conv_commit_multi(void*, const float*, const int*, float* const*, const int*, const int*, int, int, int) { return 1; }
+RAD_API int rad_llm_ple_conv_add_tree_multi(void*, const float*, const float*, const float*, const float* const*, const int*, const int*, const int*, float*, int, int, int, int, int) { return 1; }
+RAD_API int rad_llm_qsa_prep_k_multi(void*, const float*, const float*, uint16_t* const*, uint16_t* const*, const int*, const int*, const int*, const int*, int, int, int, int, int, float, float, int, float) { return 1; }
+RAD_API int rad_llm_multi_dev_ptrs_supported() { return 0; }
 
 }

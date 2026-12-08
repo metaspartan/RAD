@@ -1583,4 +1583,41 @@ extern "C" {
         hist: i32,
         n_users: i32,
     ) -> i32;
+    pub fn rad_llm_ple_conv_add_tree_multi(
+        s: HipStream,
+        gv: *const f32,
+        gv_normed: *const f32,
+        conv_w: *const f32,
+        conv_ptrs: *const *const f32,
+        offs: *const i32,
+        lens: *const i32,
+        d_parent: *const i32,
+        streams: *mut f32,
+        hc_dim: i32,
+        kern: i32,
+        dil: i32,
+        n_users: i32,
+        max_ku: i32,
+    ) -> i32;
+    pub fn rad_llm_qsa_prep_k_multi(
+        s: HipStream,
+        k_raw_in: *const f32,
+        k_norm_w: *const f32,
+        kr_ptrs: *const *mut u16,
+        kp_ptrs: *const *mut u16,
+        offs: *const i32,
+        lens: *const i32,
+        d_pos: *const i32,
+        d_kv_pos: *const i32,
+        n_users: i32,
+        idx_dim: i32,
+        kpool: i32,
+        rope_dim: i32,
+        max_ctx: i32,
+        rope_theta: f32,
+        eps: f32,
+        neox: i32,
+        norm_offset: f32,
+    ) -> i32;
+    pub fn rad_llm_multi_dev_ptrs_supported() -> i32;
 }

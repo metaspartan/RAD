@@ -1256,12 +1256,13 @@ __global__ void cu_hc_up_collapse_i8_k(
     int wr0 = wm * 16 + gid;
     int wr1 = wr0 + 8;
 
-    __shared__ uint32_t sm_w[64][17];
-    __shared__ uint32_t sm_x[64][65];
-    __shared__ __half sm_n16[64][72];
-    __shared__ float sm_acc[64][65];
-
-    for (int idx = tid; idx < 64 * 64; idx += 256) sm_acc[idx >> 6][idx & 63] = 0.0f;
+    __shared__ union {
+        struct {
+            uint32_t x[64][65];
+            union { uint32_t w[64][17]; __half n16[64][72]; } wn;
+        } st;
+        float acc[64][65];
+    } sm;
 
     bool x_ok = (tok_base + r_l < b_cnt);
     const uint4* xp_base = reinterpret_cast<const uint4*>(X + (size_t)(tok_base + r_l) * (size_t)k_dim);
@@ -1271,15 +1272,26 @@ __global__ void cu_hc_up_collapse_i8_k(
 #pragma unroll
         for (int k0 = 0; k0 < 16; k0 += 4) {
             uint4 xv = x_ok ? xp_base[k0 + c_l] : make_uint4(0u, 0u, 0u, 0u);
-            uint32_t* dxp = &sm_x[r_l][(k0 + c_l) * 4];
+            uint32_t* dxp = &sm.st.x[r_l][(k0 + c_l) * 4];
             dxp[0] = xv.x; dxp[1] = xv.y; dxp[2] = xv.z; dxp[3] = xv.w;
         }
     }
     __syncthreads();
     bool active_w = (wn == 0 || cnt_b > 32);
     const __half* nh_base = reinterpret_cast<const __half*>(norm_buf);
-    int lt = tid >> 3;
-    int lc8 = (tid & 7) << 3;
+    int lt = tid >> 3, lc8 = (tid & 7) << 3;
+    float a0[4] = {0, 0, 0, 0}, a1[4] = {0, 0, 0, 0}, a2[4] = {0, 0, 0, 0}, a3[4] = {0, 0, 0, 0};
+    float sx_r0[4], sx_r1[4], ns_r0[4], ns_r1[4];
+    if (active_w) {
+#pragma unroll
+        for (int ti = 0; ti < 4; ++ti) {
+            int t0 = wn * 32 + ti * 8 + tid4 * 2, t1 = t0 + 1;
+            sx_r0[ti] = (t0 < cnt_b) ? sx[tok_base + t0] : 0.0f;
+            sx_r1[ti] = (t1 < cnt_b) ? sx[tok_base + t1] : 0.0f;
+            ns_r0[ti] = (norm_is_f16 == 2 && t0 < cnt_b) ? norm_sx[tok_base + t0] : 0.0f;
+            ns_r1[ti] = (norm_is_f16 == 2 && t1 < cnt_b) ? norm_sx[tok_base + t1] : 0.0f;
+        }
+    }
 
     for (int m = 0; m < 4; ++m) {
         int row_base = m * n_embd + j_base;
@@ -1287,11 +1299,11 @@ __global__ void cu_hc_up_collapse_i8_k(
         int32_t c0[4] = {0, 0, 0, 0}, c1[4] = {0, 0, 0, 0}, c2[4] = {0, 0, 0, 0}, c3[4] = {0, 0, 0, 0};
         for (int k0 = 0; k0 < k16; k0 += 4) {
             uint4 wv = wp_base[k0 + c_l];
-            uint32_t* dwp = &sm_w[r_l][c_l * 4];
+            uint32_t* dwp = &sm.st.wn.w[r_l][c_l * 4];
             dwp[0] = wv.x; dwp[1] = wv.y; dwp[2] = wv.z; dwp[3] = wv.w;
             if (!preload_x) {
                 uint4 xv = x_ok ? xp_base[k0 + c_l] : make_uint4(0u, 0u, 0u, 0u);
-                uint32_t* dxp = &sm_x[r_l][c_l * 4];
+                uint32_t* dxp = &sm.st.x[r_l][c_l * 4];
                 dxp[0] = xv.x; dxp[1] = xv.y; dxp[2] = xv.z; dxp[3] = xv.w;
             }
             __syncthreads();
@@ -1300,20 +1312,17 @@ __global__ void cu_hc_up_collapse_i8_k(
 #pragma unroll
                 for (int ks = 0; ks < 2; ++ks) {
                     int uo = ks * 8;
-                    uint32_t a0 = sm_w[wr0][uo + tid4];
-                    uint32_t a1 = sm_w[wr1][uo + tid4];
-                    uint32_t a2 = sm_w[wr0][uo + 4 + tid4];
-                    uint32_t a3 = sm_w[wr1][uo + 4 + tid4];
+                    uint32_t ma0 = sm.st.wn.w[wr0][uo + tid4], ma1 = sm.st.wn.w[wr1][uo + tid4];
+                    uint32_t ma2 = sm.st.wn.w[wr0][uo + 4 + tid4], ma3 = sm.st.wn.w[wr1][uo + 4 + tid4];
 #pragma unroll
                     for (int ti = 0; ti < 4; ++ti) {
                         int tb = wn * 32 + ti * 8;
-                        uint32_t b0 = sm_x[tb + gid][x_base + uo + tid4];
-                        uint32_t b1 = sm_x[tb + gid][x_base + uo + 4 + tid4];
+                        uint32_t b0 = sm.st.x[tb + gid][x_base + uo + tid4], b1 = sm.st.x[tb + gid][x_base + uo + 4 + tid4];
                         asm volatile(
                             "mma.sync.aligned.m16n8k32.row.col.s32.s8.s8.s32 "
                             "{%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, {%10, %11, %12, %13};\n"
                             : "=r"(c0[ti]), "=r"(c1[ti]), "=r"(c2[ti]), "=r"(c3[ti])
-                            : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0), "r"(b1),
+                            : "r"(ma0), "r"(ma1), "r"(ma2), "r"(ma3), "r"(b0), "r"(b1),
                               "r"(c0[ti]), "r"(c1[ti]), "r"(c2[ti]), "r"(c3[ti]));
                     }
                 }
@@ -1324,7 +1333,7 @@ __global__ void cu_hc_up_collapse_i8_k(
             const int8_t* ni8_base = reinterpret_cast<const int8_t*>(norm_buf);
             if (r_l < cnt_b) {
                 size_t nb = ((size_t)(tok_base + r_l) * 4u + (size_t)m) * (size_t)n_embd + j_base + c_l * 16;
-                *reinterpret_cast<uint4*>(reinterpret_cast<int8_t*>(&sm_n16[r_l][0]) + c_l * 16) = *reinterpret_cast<const uint4*>(ni8_base + nb);
+                *reinterpret_cast<uint4*>(reinterpret_cast<int8_t*>(&sm.st.wn.n16[r_l][0]) + c_l * 16) = *reinterpret_cast<const uint4*>(ni8_base + nb);
             }
             __syncthreads();
         } else if (norm_is_f16 == 1) {
@@ -1333,69 +1342,64 @@ __global__ void cu_hc_up_collapse_i8_k(
                 int t_loc = p * 32 + lt;
                 if (t_loc < cnt_b) {
                     size_t nb = ((size_t)(tok_base + t_loc) * 4u + (size_t)m) * (size_t)n_embd + j_base + lc8;
-                    *reinterpret_cast<uint4*>(&sm_n16[t_loc][lc8]) = *reinterpret_cast<const uint4*>(nh_base + nb);
+                    *reinterpret_cast<uint4*>(&sm.st.wn.n16[t_loc][lc8]) = *reinterpret_cast<const uint4*>(nh_base + nb);
                 }
             }
             __syncthreads();
         }
         if (active_w) {
-            float sw0 = sw[row_base + wr0];
-            float sw1 = sw[row_base + wr1];
+            float sw0 = sw[row_base + wr0], sw1 = sw[row_base + wr1];
 #pragma unroll
             for (int ti = 0; ti < 4; ++ti) {
-                int t0 = wn * 32 + ti * 8 + tid4 * 2;
-                int t1 = t0 + 1;
+                int t0 = wn * 32 + ti * 8 + tid4 * 2, t1 = t0 + 1;
                 if (t0 < cnt_b) {
-                    int tg0 = tok_base + t0;
-                    float sx0 = sx[tg0];
                     float nv0, nv1;
                     if (norm_is_f16 == 2) {
-                        float ns0 = norm_sx[tg0];
-                        const int8_t* nr0 = reinterpret_cast<const int8_t*>(&sm_n16[t0][0]);
-                        nv0 = (float)nr0[wr0] * ns0;
-                        nv1 = (float)nr0[wr1] * ns0;
+                        const int8_t* nr0 = reinterpret_cast<const int8_t*>(&sm.st.wn.n16[t0][0]);
+                        nv0 = (float)nr0[wr0] * ns_r0[ti]; nv1 = (float)nr0[wr1] * ns_r0[ti];
                     } else if (norm_is_f16 == 1) {
-                        nv0 = __half2float(sm_n16[t0][wr0]);
-                        nv1 = __half2float(sm_n16[t0][wr1]);
+                        nv0 = __half2float(sm.st.wn.n16[t0][wr0]); nv1 = __half2float(sm.st.wn.n16[t0][wr1]);
                     } else {
-                        size_t nb0 = ((size_t)tg0 * 4u + (size_t)m) * (size_t)n_embd + j_base;
-                        nv0 = norm_buf[nb0 + wr0];
-                        nv1 = norm_buf[nb0 + wr1];
+                        size_t nb0 = ((size_t)(tok_base + t0) * 4u + (size_t)m) * (size_t)n_embd + j_base;
+                        nv0 = norm_buf[nb0 + wr0]; nv1 = norm_buf[nb0 + wr1];
                     }
-                    sm_acc[t0][wr0] += nv0 / (1.0f + __expf(-((float)c0[ti] * sw0 * sx0)));
-                    sm_acc[t0][wr1] += nv1 / (1.0f + __expf(-((float)c2[ti] * sw1 * sx0)));
+                    a0[ti] += nv0 / (1.0f + __expf(-((float)c0[ti] * sw0 * sx_r0[ti])));
+                    a2[ti] += nv1 / (1.0f + __expf(-((float)c2[ti] * sw1 * sx_r0[ti])));
                 }
                 if (t1 < cnt_b) {
-                    int tg1 = tok_base + t1;
-                    float sx1 = sx[tg1];
                     float nv0, nv1;
                     if (norm_is_f16 == 2) {
-                        float ns1 = norm_sx[tg1];
-                        const int8_t* nr1 = reinterpret_cast<const int8_t*>(&sm_n16[t1][0]);
-                        nv0 = (float)nr1[wr0] * ns1;
-                        nv1 = (float)nr1[wr1] * ns1;
+                        const int8_t* nr1 = reinterpret_cast<const int8_t*>(&sm.st.wn.n16[t1][0]);
+                        nv0 = (float)nr1[wr0] * ns_r1[ti]; nv1 = (float)nr1[wr1] * ns_r1[ti];
                     } else if (norm_is_f16 == 1) {
-                        nv0 = __half2float(sm_n16[t1][wr0]);
-                        nv1 = __half2float(sm_n16[t1][wr1]);
+                        nv0 = __half2float(sm.st.wn.n16[t1][wr0]); nv1 = __half2float(sm.st.wn.n16[t1][wr1]);
                     } else {
-                        size_t nb1 = ((size_t)tg1 * 4u + (size_t)m) * (size_t)n_embd + j_base;
-                        nv0 = norm_buf[nb1 + wr0];
-                        nv1 = norm_buf[nb1 + wr1];
+                        size_t nb1 = ((size_t)(tok_base + t1) * 4u + (size_t)m) * (size_t)n_embd + j_base;
+                        nv0 = norm_buf[nb1 + wr0]; nv1 = norm_buf[nb1 + wr1];
                     }
-                    sm_acc[t1][wr0] += nv0 / (1.0f + __expf(-((float)c1[ti] * sw0 * sx1)));
-                    sm_acc[t1][wr1] += nv1 / (1.0f + __expf(-((float)c3[ti] * sw1 * sx1)));
+                    a1[ti] += nv0 / (1.0f + __expf(-((float)c1[ti] * sw0 * sx_r1[ti])));
+                    a3[ti] += nv1 / (1.0f + __expf(-((float)c3[ti] * sw1 * sx_r1[ti])));
                 }
             }
         }
         __syncthreads();
     }
+    if (active_w) {
+#pragma unroll
+        for (int ti = 0; ti < 4; ++ti) {
+            int t0 = wn * 32 + ti * 8 + tid4 * 2, t1 = t0 + 1;
+            if (t0 < cnt_b) { sm.acc[t0][wr0] = a0[ti]; sm.acc[t0][wr1] = a2[ti]; }
+            if (t1 < cnt_b) { sm.acc[t1][wr0] = a1[ti]; sm.acc[t1][wr1] = a3[ti]; }
+        }
+    }
+    __syncthreads();
 
     int nblk_o = n_embd >> 5;
     int bi0 = j_base >> 5;
     for (int t_loc = wid; t_loc < cnt_b; t_loc += 8) {
         int tg = tok_base + t_loc;
-        float v0 = 0.25f * sm_acc[t_loc][lane];
-        float v1 = 0.25f * sm_acc[t_loc][32 + lane];
+        float v0 = 0.25f * sm.acc[t_loc][lane];
+        float v1 = 0.25f * sm.acc[t_loc][32 + lane];
         float* dp = dst + (size_t)tg * n_embd + j_base;
         dp[lane] = v0;
         dp[32 + lane] = v1;

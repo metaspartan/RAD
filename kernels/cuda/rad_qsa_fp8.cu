@@ -1603,13 +1603,7 @@ static bool qfp8_enabled() {
     return cached != 0;
 }
 
-struct Qfp8MultiGqa16 {
-    const __half* kc[16];
-    const __half* vc[16];
-    int off[16];
-    int len[16];
-    int pos0[16];
-};
+struct Qfp8MultiGqa16 { const __half* kc[16]; const __half* vc[16]; const __half* const* d_kc; const __half* const* d_vc; int off[16]; int len[16]; int pos0[16]; };
 
 static __device__ __forceinline__ float qfp8_warp_sum32(float v) {
 #pragma unroll
@@ -1642,8 +1636,8 @@ __global__ void cu_gqa_tree_multi_k(
     int pos0 = (use_dpos && d_kv_pos != nullptr) ? d_kv_pos[uoff] : args.pos0[u];
     int end_all = pos0 + ku;
     int start_all = (swa_window > 0 && end_all > swa_window) ? (end_all - swa_window) : 0;
-    const __half* kc = args.kc[u];
-    const __half* vc = args.vc[u];
+    const __half* kc = args.d_kc ? args.d_kc[u] : args.kc[u];
+    const __half* vc = args.d_vc ? args.d_vc[u] : args.vc[u];
     const float LOG2E = 1.4426950408889634f;
     float scale = rsqrtf((float)dh) * (softcap > 0.0f ? 1.0f : LOG2E);
     uint64_t anc = (active && d_tree_anc != nullptr) ? d_tree_anc[t] : ~0ULL;
@@ -1720,29 +1714,24 @@ __global__ void cu_gqa_tree_multi_k(
 extern "C" {
 
 int rad_llm_gqa_tree_dpos_multi(
-    void* s_v, const float* q,
-    const uint16_t* const* kc_ptrs, const uint16_t* const* vc_ptrs,
-    const int* offsets, const int* lengths, const int* pos0_imms,
-    const uint64_t* d_tree_anc, float* out, const int* d_kv_pos,
-    int n_users, int max_ku, int n_head, int n_head_kv, int dh,
-    int swa_window, float softcap, int use_dpos)
+    void* s_v, const float* q, const uint16_t* const* kc_ptrs, const uint16_t* const* vc_ptrs,
+    const int* offsets, const int* lengths, const int* pos0_imms, const uint64_t* d_tree_anc,
+    float* out, const int* d_kv_pos, int n_users, int max_ku, int n_head, int n_head_kv,
+    int dh, int swa_window, float softcap, int use_dpos)
 {
-    if (n_users < 2 || n_users > 16 || max_ku <= 0 || dh > 256 || n_head_kv <= 0) return 1;
-    int gqa = n_head / n_head_kv;
-    int ny = (gqa * max_ku + 7) / 8;
-    if (n_users * n_head_kv * ny < 32) return 1;
+    bool dp = (n_users < 0); int nu = dp ? -n_users : n_users;
+    if (nu < 2 || nu > 16 || max_ku <= 0 || dh > 256 || n_head_kv <= 0) return 1;
+    int ny = ((n_head / n_head_kv) * max_ku + 7) / 8;
     Qfp8MultiGqa16 args{};
-    for (int u = 0; u < n_users; ++u) {
-        args.kc[u] = reinterpret_cast<const __half*>(kc_ptrs[u]);
-        args.vc[u] = reinterpret_cast<const __half*>(vc_ptrs[u]);
-        args.off[u] = offsets[u];
-        args.len[u] = lengths[u];
-        args.pos0[u] = pos0_imms ? pos0_imms[u] : 0;
+    if (dp) { args.d_kc = reinterpret_cast<const __half* const*>(kc_ptrs); args.d_vc = reinterpret_cast<const __half* const*>(vc_ptrs); }
+    for (int u = 0; u < nu; ++u) {
+        if (!dp) { args.kc[u] = reinterpret_cast<const __half*>(kc_ptrs[u]); args.vc[u] = reinterpret_cast<const __half*>(vc_ptrs[u]); }
+        args.off[u] = offsets[u]; args.len[u] = lengths[u]; args.pos0[u] = pos0_imms ? pos0_imms[u] : 0;
     }
     cudaStream_t s = (cudaStream_t)s_v;
-    if (dh <= 64) cu_gqa_tree_multi_k<2><<<dim3(n_head_kv, ny, n_users), dim3(256), 0, s>>>(q, args, d_tree_anc, out, d_kv_pos, n_users, n_head, n_head_kv, dh, swa_window, softcap, use_dpos);
-    else if (dh <= 128) cu_gqa_tree_multi_k<4><<<dim3(n_head_kv, ny, n_users), dim3(256), 0, s>>>(q, args, d_tree_anc, out, d_kv_pos, n_users, n_head, n_head_kv, dh, swa_window, softcap, use_dpos);
-    else cu_gqa_tree_multi_k<8><<<dim3(n_head_kv, ny, n_users), dim3(256), 0, s>>>(q, args, d_tree_anc, out, d_kv_pos, n_users, n_head, n_head_kv, dh, swa_window, softcap, use_dpos);
+    if (dh <= 64) cu_gqa_tree_multi_k<2><<<dim3(n_head_kv, ny, nu), dim3(256), 0, s>>>(q, args, d_tree_anc, out, d_kv_pos, nu, n_head, n_head_kv, dh, swa_window, softcap, use_dpos);
+    else if (dh <= 128) cu_gqa_tree_multi_k<4><<<dim3(n_head_kv, ny, nu), dim3(256), 0, s>>>(q, args, d_tree_anc, out, d_kv_pos, nu, n_head, n_head_kv, dh, swa_window, softcap, use_dpos);
+    else cu_gqa_tree_multi_k<8><<<dim3(n_head_kv, ny, nu), dim3(256), 0, s>>>(q, args, d_tree_anc, out, d_kv_pos, nu, n_head, n_head_kv, dh, swa_window, softcap, use_dpos);
     return 0;
 }
 
@@ -1871,5 +1860,127 @@ int rad_llm_ple_conv_commit_multi(
         gv_normed, d_path, args, hc_dim, hist, n_users);
     return 0;
 }
+
+struct CuPleTreeMulti16 { const float* conv[16]; const float* const* d_conv; int off[16]; int len[16]; };
+
+__global__ void cu_ple_conv_add_tree_multi_k(
+    const float* __restrict__ gv, const float* __restrict__ gv_normed,
+    const float* __restrict__ conv_w, CuPleTreeMulti16 args, const int* __restrict__ d_parent,
+    float* __restrict__ streams, int hc_dim, int kern, int dil, int n_users)
+{
+    int c = blockIdx.x * blockDim.x + threadIdx.x, t = blockIdx.y, u = blockIdx.z;
+    if (c >= hc_dim || u >= n_users || t >= args.len[u]) return;
+    int hist = (kern - 1) * dil, taps[8], cur = t;
+    taps[kern - 1] = cur;
+    for (int step = 1; step <= hist; ++step) {
+        cur = (cur >= 0) ? d_parent[cur] : (cur - 1);
+        if ((step % dil) == 0) taps[kern - 1 - (step / dil)] = cur;
+    }
+    const float* cs = args.d_conv ? args.d_conv[u] : args.conv[u];
+    const float* cw = conv_w + (size_t)c * (size_t)kern;
+    size_t off_e = (size_t)args.off[u] * (size_t)hc_dim;
+    float acc = 0.0f;
+    for (int k = 0; k < kern; ++k) {
+        int nid = taps[k];
+        float v = (nid >= 0) ? gv_normed[off_e + (size_t)nid * (size_t)hc_dim + c]
+                             : ((hist + nid >= 0 && hist + nid < hist) ? cs[(size_t)(hist + nid) * (size_t)hc_dim + c] : 0.0f);
+        acc = fmaf(v, cw[k], acc);
+    }
+    size_t idx = off_e + (size_t)t * (size_t)hc_dim + c;
+    streams[idx] += gv[idx] + acc / (1.0f + expf(-acc));
+}
+
+int rad_llm_ple_conv_add_tree_multi(
+    void* s_v, const float* gv, const float* gv_normed, const float* conv_w,
+    const float* const* conv_ptrs, const int* offs, const int* lens, const int* d_parent,
+    float* streams, int hc_dim, int kern, int dil, int n_users, int max_ku)
+{
+    bool dp = (n_users < 0); int nu = dp ? -n_users : n_users;
+    if (nu < 1 || nu > 16 || max_ku <= 0 || kern <= 0 || kern > 8 || hc_dim <= 0) return 1;
+    CuPleTreeMulti16 args{};
+    if (dp) args.d_conv = conv_ptrs;
+    for (int u = 0; u < nu; ++u) { if (!dp) args.conv[u] = conv_ptrs[u]; args.off[u] = offs[u]; args.len[u] = lens[u]; }
+    cu_ple_conv_add_tree_multi_k<<<dim3((hc_dim + 255) / 256, max_ku, nu), dim3(256), 0, (cudaStream_t)s_v>>>(
+        gv, gv_normed, conv_w, args, d_parent, streams, hc_dim, kern, dil, nu);
+    return 0;
+}
+
+struct CuQsaPrepKMulti16 { uint16_t* kr[16]; uint16_t* kp[16]; uint16_t* const* d_kr; uint16_t* const* d_kp; int off[16]; int len[16]; };
+
+__global__ void cu_qsa_prep_k_multi_k(
+    const float* __restrict__ k_raw_in, const float* __restrict__ k_norm_w,
+    CuQsaPrepKMulti16 args, const int* __restrict__ d_pos, const int* __restrict__ d_kv_pos,
+    int n_users, int idx_dim, int kpool, int rope_dim, int max_ctx, float rope_theta, float eps, int neox, float norm_offset)
+{
+    int u = blockIdx.x, lane = threadIdx.x;
+    if (u >= n_users) return;
+    int ku = args.len[u], off = args.off[u], pool_cap = (max_ctx + kpool - 1) / kpool + 16;
+    __half* k_raw = reinterpret_cast<__half*>(args.d_kr ? args.d_kr[u] : args.kr[u]);
+    int8_t* kp_q = reinterpret_cast<int8_t*>(args.d_kp ? args.d_kp[u] : args.kp[u]);
+    float* kp_s = reinterpret_cast<float*>(kp_q + (size_t)pool_cap * (size_t)idx_dim);
+    __shared__ float sm_v[128];
+    float log_th = logf(rope_theta), inv_kp = 1.0f / (float)kpool;
+    for (int lt = 0; lt < ku; ++lt) {
+        int t = off + lt, kv_pos = d_kv_pos[t];
+        if (kv_pos < 0 || kv_pos >= max_ctx) continue;
+        const float* kin = k_raw_in + (size_t)t * (size_t)idx_dim;
+        __half* kdst = k_raw + (size_t)(kv_pos & 4095) * (size_t)idx_dim;
+        for (int d = lane; d < idx_dim; d += 32) kdst[d] = __float2half(kin[d]);
+        if (((kv_pos + 1) % kpool) == 0) {
+            __syncwarp();
+            int blk = kv_pos / kpool, base_kv = blk * kpool, p0 = max(0, d_pos[t] - (kpool - 1));
+            float sq = 0.0f;
+            for (int d = lane; d < idx_dim; d += 32) {
+                float acc = kin[d];
+                for (int m = 0; m < kpool - 1; ++m) acc += __half2float(k_raw[(size_t)((base_kv + m) & 4095) * (size_t)idx_dim + d]);
+                float v = acc * inv_kp; sm_v[d] = v; sq = fmaf(v, v, sq);
+            }
+            sq = qfp8_warp_sum32(sq);
+            if (k_norm_w != nullptr) {
+                float inv = rsqrtf(sq / (float)idx_dim + eps);
+                for (int d = lane; d < idx_dim; d += 32) sm_v[d] = sm_v[d] * inv * (k_norm_w[d] + norm_offset);
+                __syncwarp();
+            }
+            int half_r = rope_dim >> 1, half_dh = idx_dim >> 1;
+            float inv_d = -2.0f / (float)(neox == 2 ? idx_dim : rope_dim);
+            for (int i = lane; i < half_r; i += 32) {
+                float s_v, c_v; sincosf((float)p0 * __expf(log_th * ((float)i * inv_d)), &s_v, &c_v);
+                int i0 = (neox == 2) ? i : (neox ? i : (2 * i));
+                int i1 = (neox == 2) ? (i + half_dh) : (neox ? (i + half_r) : (2 * i + 1));
+                float x0 = sm_v[i0], x1 = sm_v[i1];
+                sm_v[i0] = x0 * c_v - x1 * s_v; sm_v[i1] = x0 * s_v + x1 * c_v;
+            }
+            __syncwarp();
+            float am = 0.0f;
+            for (int d = lane; d < idx_dim; d += 32) am = fmaxf(am, fabsf(sm_v[d]));
+            for (int o = 16; o > 0; o >>= 1) am = fmaxf(am, __shfl_xor_sync(0xffffffffu, am, o));
+            float so = (am > 1e-12f) ? (am / 127.0f) : 0.0f, is = (am > 1e-12f) ? (127.0f / am) : 0.0f;
+            int8_t* dq = kp_q + (size_t)blk * (size_t)idx_dim;
+            for (int d = lane; d < idx_dim; d += 32) {
+                int qv = __float2int_rn(sm_v[d] * is);
+                dq[d] = (int8_t)(qv > 127 ? 127 : (qv < -127 ? -127 : qv));
+            }
+            if (lane == 0) kp_s[blk] = so;
+        }
+    }
+}
+
+int rad_llm_qsa_prep_k_multi(
+    void* s_v, const float* k_raw_in, const float* k_norm_w,
+    uint16_t* const* kr_ptrs, uint16_t* const* kp_ptrs, const int* offs, const int* lens,
+    const int* d_pos, const int* d_kv_pos, int n_users, int idx_dim, int kpool,
+    int rope_dim, int max_ctx, float rope_theta, float eps, int neox, float norm_offset)
+{
+    bool dp = (n_users < 0); int nu = dp ? -n_users : n_users;
+    if (nu < 1 || nu > 16 || idx_dim != 128 || kpool < 2 || kpool > 16) return 1;
+    CuQsaPrepKMulti16 args{};
+    if (dp) { args.d_kr = kr_ptrs; args.d_kp = kp_ptrs; }
+    for (int u = 0; u < nu; ++u) { if (!dp) { args.kr[u] = kr_ptrs[u]; args.kp[u] = kp_ptrs[u]; } args.off[u] = offs[u]; args.len[u] = lens[u]; }
+    cu_qsa_prep_k_multi_k<<<dim3(nu), dim3(32), 0, (cudaStream_t)s_v>>>(
+        k_raw_in, k_norm_w, args, d_pos, d_kv_pos, nu, idx_dim, kpool, rope_dim, max_ctx, rope_theta, eps, neox, norm_offset);
+    return 0;
+}
+
+int rad_llm_multi_dev_ptrs_supported() { return 1; }
 
 }
