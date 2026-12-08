@@ -138,7 +138,7 @@ impl StandardLlm {
                         }
                     }
                 }
-                reserve_b = 16 * 1024 * 1024 * 1024;
+                reserve_b = 24 * 1024 * 1024 * 1024;
             }
             let per_slot = self.slot_bytes_estimate();
             let logits_per = self.cfg.vocab_size * 4;
@@ -146,7 +146,7 @@ impl StandardLlm {
             let fit = budget / (per_slot + logits_per).max(1);
             cap = cap.min(fit + 1);
             if per_slot >= 4 * 1024 * 1024 * 1024 {
-                cap = cap.min(10);
+                cap = cap.min(8);
             }
         }
         if cap <= 1 {

@@ -349,9 +349,12 @@ impl UBTreeDrafter {
         let _ = self.ensure_draft_vocab(target);
         let can_screen = target.can_screen_lm_head(1);
         let is_contig = seqs.iter().enumerate().all(|(i, &sq)| sq == i);
+        let is_c4_sub = (seqs.len() == 3 && seqs.last().copied().unwrap_or(99) < 4)
+            || (seqs.len() == 2 && seqs.windows(2).all(|w| w[1] == w[0] + 1) && seqs[0] + 2 <= 4);
+        let is_c8_sub7 = seqs.len() == 7 && seqs.last().copied().unwrap_or(99) < 8;
         let can_graph = !cfg!(target_os = "macos")
             && can_screen
-            && is_contig
+            && (is_contig || is_c4_sub || is_c8_sub7)
             && std::env::var("RAD_MULTI_GRAPH").map(|v| v != "0").unwrap_or(true)
             && std::env::var("RAD_NO_GRAPH").map(|v| v != "1").unwrap_or(true);
         let gkey = (seqs.to_vec(), bs, target.tok_embd_ptr());
@@ -379,7 +382,7 @@ impl UBTreeDrafter {
                         })
                     };
                     if let (true, Ok(g)) = (cap_ok, cap) {
-                        if self.multi_draft_graphs.len() >= 16 {
+                        if self.multi_draft_graphs.len() >= 48 {
                             self.multi_draft_graphs.remove(0);
                         }
                         self.multi_draft_graphs.push((seqs.to_vec(), bs, gkey.2, g));

@@ -1833,4 +1833,43 @@ int rad_cuda_qsa_gqa8_fp8_qg2_dh256(
     return 0;
 }
 
+struct CuPleCommitMulti16 {
+    float* conv[16];
+    int off[16];
+    int acc[16];
+};
+
+__global__ void cu_ple_conv_commit_multi_k(
+    const float* __restrict__ gv_normed, const int* __restrict__ d_path,
+    CuPleCommitMulti16 args, int hc_dim, int hist, int n_users)
+{
+    int c = blockIdx.x * blockDim.x + threadIdx.x;
+    int u = blockIdx.y;
+    if (c >= hc_dim || u >= n_users) return;
+    int n_acc = args.acc[u];
+    if (n_acc <= 0) return;
+    const float* gv = gv_normed + (size_t)args.off[u] * (size_t)hc_dim;
+    float* cs = args.conv[u];
+    float ns[16];
+    for (int h = 0; h < hist; ++h) {
+        int pos = n_acc + h - hist;
+        ns[h] = (pos >= 0) ? gv[(size_t)d_path[pos] * (size_t)hc_dim + c]
+                           : cs[(size_t)(hist + pos) * (size_t)hc_dim + c];
+    }
+    for (int h = 0; h < hist; ++h) cs[(size_t)h * (size_t)hc_dim + c] = ns[h];
+}
+
+int rad_llm_ple_conv_commit_multi(
+    void* s_v, const float* gv_normed, const int* d_path,
+    float* const* conv_ptrs, const int* offs, const int* accs,
+    int hc_dim, int hist, int n_users)
+{
+    if (n_users <= 0 || n_users > 16 || hist <= 0 || hist > 16 || hc_dim <= 0) return 1;
+    CuPleCommitMulti16 args;
+    for (int u = 0; u < n_users; ++u) { args.conv[u] = conv_ptrs[u]; args.off[u] = offs[u]; args.acc[u] = accs[u]; }
+    cu_ple_conv_commit_multi_k<<<dim3((hc_dim + 255) / 256, n_users), dim3(256), 0, (cudaStream_t)s_v>>>(
+        gv_normed, d_path, args, hc_dim, hist, n_users);
+    return 0;
+}
+
 }

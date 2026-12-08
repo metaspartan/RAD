@@ -11,58 +11,53 @@ namespace {
 
 static __device__ __forceinline__ float opt_warp_sum(float v) {
 #pragma unroll
-    for (int off = 16; off > 0; off >>= 1) {
-        v += __shfl_xor_sync(0xffffffffu, v, off);
-    }
+    for (int off = 16; off > 0; off >>= 1) v += __shfl_xor_sync(0xffffffffu, v, off);
     return v;
 }
-
-static __device__ __forceinline__ float opt_bf16_f32(uint16_t b) {
-    uint32_t u = ((uint32_t)b) << 16;
-    return __uint_as_float(u);
-}
-
+static __device__ __forceinline__ float opt_bf16_f32(uint16_t b) { return __uint_as_float(((uint32_t)b) << 16); }
 static __device__ __forceinline__ float4 opt_load4_f16(const float* base, size_t elem_off, int lane) {
-    const uint2* p = reinterpret_cast<const uint2*>(reinterpret_cast<const __half*>(base) + elem_off);
-    uint2 v = p[lane];
+    uint2 v = reinterpret_cast<const uint2*>(reinterpret_cast<const __half*>(base) + elem_off)[lane];
     const __half2* h = reinterpret_cast<const __half2*>(&v);
-    float2 f0 = __half22float2(h[0]);
-    float2 f1 = __half22float2(h[1]);
+    float2 f0 = __half22float2(h[0]), f1 = __half22float2(h[1]);
     return make_float4(f0.x, f0.y, f1.x, f1.y);
 }
-
 static __device__ __forceinline__ void opt_store4_f16(float* base, size_t elem_off, int lane, float4 v) {
-    uint2 u;
-    __half2* h = reinterpret_cast<__half2*>(&u);
-    h[0] = __float22half2_rn(make_float2(v.x, v.y));
-    h[1] = __float22half2_rn(make_float2(v.z, v.w));
+    uint2 u; __half2* h = reinterpret_cast<__half2*>(&u);
+    h[0] = __float22half2_rn(make_float2(v.x, v.y)); h[1] = __float22half2_rn(make_float2(v.z, v.w));
     reinterpret_cast<uint2*>(reinterpret_cast<__half*>(base) + elem_off)[lane] = u;
 }
-
 static inline int cu_gdn_state_f16_enabled() {
     static int v = -1;
-    if (v < 0) {
-        const char* ev = getenv("RAD_GDN_STATE_F16");
-        v = (ev && ev[0] == '0') ? 0 : 1;
-    }
+    if (v < 0) { const char* ev = getenv("RAD_GDN_STATE_F16"); v = (ev && ev[0] == '0') ? 0 : 1; }
     return v;
 }
-
 __global__ void cu_opt_f32_to_f16_k(const float* __restrict__ src, __half* __restrict__ dst, size_t n) {
     size_t i = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
     if (i < n) dst[i] = __float2half(src[i]);
 }
-
 template <int NT>
-__global__ void cu_opt_gemm_f16w_f32x_nt_k(
-    const __half* __restrict__ W,
-    const float* __restrict__ X,
-    float* __restrict__ Y,
-    int n, int k)
-{
-    int wid = threadIdx.x >> 5;
-    int lane = threadIdx.x & 31;
-    int row = blockIdx.x * (blockDim.x >> 5) + wid;
+__global__ void cu_opt_gemm_f32w_f32x_nt_k(const float* __restrict__ W, const float* __restrict__ X, float* __restrict__ Y, int n, int k) {
+    int wid = threadIdx.x >> 5, lane = threadIdx.x & 31, row = blockIdx.x * (blockDim.x >> 5) + wid;
+    if (row >= n) return;
+    int k4 = k >> 2;
+    const float4* w4 = reinterpret_cast<const float4*>(W + (size_t)row * k);
+    float acc[NT];
+#pragma unroll
+    for (int m = 0; m < NT; ++m) acc[m] = 0.0f;
+    for (int i = lane; i < k4; i += 32) {
+        float4 wv = w4[i]; int col = i * 4;
+#pragma unroll
+        for (int m = 0; m < NT; ++m) {
+            float4 xv = reinterpret_cast<const float4*>(X + (size_t)m * k + col)[0];
+            acc[m] = fmaf(wv.x, xv.x, fmaf(wv.y, xv.y, fmaf(wv.z, xv.z, fmaf(wv.w, xv.w, acc[m]))));
+        }
+    }
+#pragma unroll
+    for (int m = 0; m < NT; ++m) { float s = opt_warp_sum(acc[m]); if (lane == 0) Y[(size_t)m * n + row] = s; }
+}
+template <int NT>
+__global__ void cu_opt_gemm_f16w_f32x_nt_k(const __half* __restrict__ W, const float* __restrict__ X, float* __restrict__ Y, int n, int k) {
+    int wid = threadIdx.x >> 5, lane = threadIdx.x & 31, row = blockIdx.x * (blockDim.x >> 5) + wid;
     if (row >= n) return;
     int k8 = k >> 3;
     const uint4* w8 = reinterpret_cast<const uint4*>(W + (size_t)row * k);
@@ -70,27 +65,19 @@ __global__ void cu_opt_gemm_f16w_f32x_nt_k(
 #pragma unroll
     for (int m = 0; m < NT; ++m) acc[m] = 0.0f;
     for (int i = lane; i < k8; i += 32) {
-        uint4 wv = w8[i];
-        const __half2* wh = reinterpret_cast<const __half2*>(&wv);
-        float2 w0 = __half22float2(wh[0]);
-        float2 w1 = __half22float2(wh[1]);
-        float2 w2 = __half22float2(wh[2]);
-        float2 w3 = __half22float2(wh[3]);
+        uint4 wv = w8[i]; const __half2* wh = reinterpret_cast<const __half2*>(&wv);
+        float2 w0 = __half22float2(wh[0]), w1 = __half22float2(wh[1]), w2 = __half22float2(wh[2]), w3 = __half22float2(wh[3]);
         int col = i * 8;
 #pragma unroll
         for (int m = 0; m < NT; ++m) {
             const float4* xm = reinterpret_cast<const float4*>(X + (size_t)m * k + col);
-            float4 x0 = xm[0];
-            float4 x1 = xm[1];
+            float4 x0 = xm[0], x1 = xm[1];
             acc[m] = fmaf(w0.x, x0.x, fmaf(w0.y, x0.y, fmaf(w1.x, x0.z, fmaf(w1.y, x0.w, acc[m]))));
             acc[m] = fmaf(w2.x, x1.x, fmaf(w2.y, x1.y, fmaf(w3.x, x1.z, fmaf(w3.y, x1.w, acc[m]))));
         }
     }
 #pragma unroll
-    for (int m = 0; m < NT; ++m) {
-        float s = opt_warp_sum(acc[m]);
-        if (lane == 0) Y[(size_t)m * n + row] = s;
-    }
+    for (int m = 0; m < NT; ++m) { float s = opt_warp_sum(acc[m]); if (lane == 0) Y[(size_t)m * n + row] = s; }
 }
 
 struct CuF16WCacheEntry {
@@ -946,40 +933,37 @@ static bool cu_ensure_gdn_scratch(size_t n_hv_chunks) {
 
 }
 
+#define RAD_OPT_DISP16(KN, WP) do { switch (cur) { \
+    case 1: KN<1><<<g, th, 0, s>>>(WP, xp, yp, n, k); break; case 2: KN<2><<<g, th, 0, s>>>(WP, xp, yp, n, k); break; \
+    case 3: KN<3><<<g, th, 0, s>>>(WP, xp, yp, n, k); break; case 4: KN<4><<<g, th, 0, s>>>(WP, xp, yp, n, k); break; \
+    case 5: KN<5><<<g, th, 0, s>>>(WP, xp, yp, n, k); break; case 6: KN<6><<<g, th, 0, s>>>(WP, xp, yp, n, k); break; \
+    case 7: KN<7><<<g, th, 0, s>>>(WP, xp, yp, n, k); break; case 8: KN<8><<<g, th, 0, s>>>(WP, xp, yp, n, k); break; \
+    case 9: KN<9><<<g, th, 0, s>>>(WP, xp, yp, n, k); break; case 10: KN<10><<<g, th, 0, s>>>(WP, xp, yp, n, k); break; \
+    case 11: KN<11><<<g, th, 0, s>>>(WP, xp, yp, n, k); break; case 12: KN<12><<<g, th, 0, s>>>(WP, xp, yp, n, k); break; \
+    case 13: KN<13><<<g, th, 0, s>>>(WP, xp, yp, n, k); break; case 14: KN<14><<<g, th, 0, s>>>(WP, xp, yp, n, k); break; \
+    case 15: KN<15><<<g, th, 0, s>>>(WP, xp, yp, n, k); break; default: KN<16><<<g, th, 0, s>>>(WP, xp, yp, n, k); break; } } while (0)
+
 extern "C" int rad_cuda_try_gemm_f32_w16(void* s_v, const float* w, const float* x, float* y, int n, int k, int b) {
     if (b < 2 || b > 64 || n < 128 || (k & 7) != 0 || (size_t)n * (size_t)k < 32768u) return 1;
     cudaStream_t s = (cudaStream_t)s_v;
+    if (n <= 512 && b <= 16) {
+        dim3 g((n + 3) / 4), th(128);
+        int cur = b; const float* xp = x; float* yp = y;
+        RAD_OPT_DISP16(cu_opt_gemm_f32w_f32x_nt_k, w);
+        return 0;
+    }
     __half* wh = cu_f16w_get(s, w, n, k);
     if (!wh) return 1;
     bool narrow = (n <= 512);
-    dim3 g(narrow ? ((n + 3) / 4) : ((n + 7) / 8));
-    dim3 th(narrow ? 128 : 256);
+    dim3 g(narrow ? ((n + 3) / 4) : ((n + 7) / 8)), th(narrow ? 128 : 256);
     for (int off = 0; off < b; off += 16) {
-        int cur = b - off;
-        if (cur > 16) cur = 16;
-        const float* xp = x + (size_t)off * (size_t)k;
-        float* yp = y + (size_t)off * (size_t)n;
-        switch (cur) {
-            case 1: cu_opt_gemm_f16w_f32x_nt_k<1><<<g, th, 0, s>>>(wh, xp, yp, n, k); break;
-            case 2: cu_opt_gemm_f16w_f32x_nt_k<2><<<g, th, 0, s>>>(wh, xp, yp, n, k); break;
-            case 3: cu_opt_gemm_f16w_f32x_nt_k<3><<<g, th, 0, s>>>(wh, xp, yp, n, k); break;
-            case 4: cu_opt_gemm_f16w_f32x_nt_k<4><<<g, th, 0, s>>>(wh, xp, yp, n, k); break;
-            case 5: cu_opt_gemm_f16w_f32x_nt_k<5><<<g, th, 0, s>>>(wh, xp, yp, n, k); break;
-            case 6: cu_opt_gemm_f16w_f32x_nt_k<6><<<g, th, 0, s>>>(wh, xp, yp, n, k); break;
-            case 7: cu_opt_gemm_f16w_f32x_nt_k<7><<<g, th, 0, s>>>(wh, xp, yp, n, k); break;
-            case 8: cu_opt_gemm_f16w_f32x_nt_k<8><<<g, th, 0, s>>>(wh, xp, yp, n, k); break;
-            case 9: cu_opt_gemm_f16w_f32x_nt_k<9><<<g, th, 0, s>>>(wh, xp, yp, n, k); break;
-            case 10: cu_opt_gemm_f16w_f32x_nt_k<10><<<g, th, 0, s>>>(wh, xp, yp, n, k); break;
-            case 11: cu_opt_gemm_f16w_f32x_nt_k<11><<<g, th, 0, s>>>(wh, xp, yp, n, k); break;
-            case 12: cu_opt_gemm_f16w_f32x_nt_k<12><<<g, th, 0, s>>>(wh, xp, yp, n, k); break;
-            case 13: cu_opt_gemm_f16w_f32x_nt_k<13><<<g, th, 0, s>>>(wh, xp, yp, n, k); break;
-            case 14: cu_opt_gemm_f16w_f32x_nt_k<14><<<g, th, 0, s>>>(wh, xp, yp, n, k); break;
-            case 15: cu_opt_gemm_f16w_f32x_nt_k<15><<<g, th, 0, s>>>(wh, xp, yp, n, k); break;
-            default: cu_opt_gemm_f16w_f32x_nt_k<16><<<g, th, 0, s>>>(wh, xp, yp, n, k); break;
-        }
+        int cur = (b - off > 16) ? 16 : (b - off);
+        const float* xp = x + (size_t)off * (size_t)k; float* yp = y + (size_t)off * (size_t)n;
+        RAD_OPT_DISP16(cu_opt_gemm_f16w_f32x_nt_k, wh);
     }
     return 0;
 }
+#undef RAD_OPT_DISP16
 
 extern "C" int rad_cuda_gdn_recur_norm_gate_b1_128(
     void* s_v, const float* qkv_conv, const float* z, const float* alpha, const float* beta,

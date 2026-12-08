@@ -444,16 +444,13 @@ fn load_std_engine_bundle(spec: &StdReloadSpec, want_seqs: usize) -> anyhow::Res
     if max_seqs >= 4 && engine.cfg.n_expert >= 64 {
         engine.warm_multi_graphs(&[4, 8]);
         if let Some(ref mut dr) = ubtree {
-            engine.warm_multi_verify_graphs(dr, &[(2, 2), (3, 2), (4, 2), (2, 6), (3, 6), (4, 4), (4, 6), (8, 4)]);
+            engine.warm_multi_verify_graphs(dr, &[(2, 2), (3, 2), (4, 2), (2, 6), (3, 6), (4, 6), (5, 4), (6, 4), (7, 4), (8, 4)]);
         }
     }
-    let warm_n = if engine.max_batch >= 4096 && engine.max_ctx > 4100 { 4096usize } else { 128usize };
+    let warm_n = if engine.max_batch >= 4096 && engine.max_ctx > 8200 { 8192usize } else if engine.max_batch >= 4096 && engine.max_ctx > 4100 { 4096usize } else { 128usize };
     if engine.max_batch >= 128 && engine.max_ctx > warm_n + 2 && !cfg!(target_os = "macos") {
         let warm_toks = vec![1i32; warm_n];
-        if let Ok(t0) = engine.prefill_seq(0, &warm_toks) {
-            let _ = engine.step_seq(0, t0);
-            engine.reset_seq(0);
-        }
+        if let Ok(t0) = engine.prefill_seq(0, &warm_toks) { let _ = engine.step_seq(0, t0); engine.reset_seq(0); }
     }
     Ok(LoadedStdEngine { engine, ubtree, mtp, max_seqs, suffix_enabled })
 }
@@ -490,15 +487,16 @@ pub(crate) fn run_standard_worker(
             let _ = dr.enable_multi(max_seqs);
         }
     }
+    if engine.max_batch >= 128 && engine.max_ctx > 130 && !cfg!(target_os = "macos") {
+        let wn = if engine.max_batch >= 4096 && engine.max_ctx > 8200 { 8192usize } else { engine.max_batch.min(4096).min(engine.max_ctx.saturating_sub(2)) };
+        let warm_toks = vec![1i32; wn];
+        if let Ok(t0) = engine.prefill_seq(0, &warm_toks) { let _ = engine.step_seq(0, t0); engine.reset_seq(0); }
+    }
     if max_seqs >= 4 && engine.cfg.n_expert >= 64 {
         engine.warm_multi_graphs(&[4, 8]);
         if let Some(ref mut dr) = ubtree {
-            engine.warm_multi_verify_graphs(dr, &[(2, 2), (3, 2), (4, 2), (2, 6), (3, 6), (4, 4), (4, 6), (8, 4)]);
+            engine.warm_multi_verify_graphs(dr, &[(2, 2), (3, 2), (4, 2), (2, 6), (3, 6), (4, 6), (5, 4), (6, 4), (7, 4), (8, 4)]);
         }
-    }
-    if engine.max_batch >= 128 && engine.max_ctx > 130 && !cfg!(target_os = "macos") {
-        let warm_toks = vec![1i32; engine.max_batch.min(4096).min(engine.max_ctx.saturating_sub(2))];
-        for _ in 0..2 { if let Ok(t0) = engine.prefill_seq(0, &warm_toks) { let _ = engine.step_seq(0, t0); engine.reset_seq(0); } }
     }
     let _ = ready_tx.send(());
     let mut loaded: Option<LoadedStdEngine> = Some(LoadedStdEngine {
@@ -1240,8 +1238,7 @@ pub(crate) fn run_standard_worker(
             let is_last = end == prompt_n;
             metrics.requests_prefilling.store(1, Ordering::Relaxed);
             let chunk_res = if pf.use_ubt && ubtree.is_some() {
-                let dr = ubtree.as_mut().unwrap();
-                engine.prefill_seq_chunk_with_ubtree(pf.seq, dr, &pf.job.prompt_ids[pf.next_pos..end], pf.next_pos, prompt_n, is_last)
+                engine.prefill_seq_chunk_with_ubtree(pf.seq, ubtree.as_mut().unwrap(), &pf.job.prompt_ids[pf.next_pos..end], pf.next_pos, prompt_n, is_last)
             } else {
                 engine.prefill_seq_chunk(pf.seq, &pf.job.prompt_ids[pf.next_pos..end], pf.next_pos, is_last)
             };
@@ -1250,23 +1247,10 @@ pub(crate) fn run_standard_worker(
                     let mut cur_tok = t_arg;
                     if !pf.greedy {
                         if pf.grammar.is_none() && (pf.job.sampling.repetition_penalty - 1.0).abs() < 1e-4 {
-                            let sd = pf.job.sampling.seed;
-                            pf.job.sampling.seed = sd.wrapping_add(1);
-                            if let Ok(st) = engine.sample_last_logits_gpu(
-                                pf.job.sampling.temperature,
-                                pf.job.sampling.top_k as i32,
-                                pf.job.sampling.top_p,
-                                pf.job.sampling.min_p,
-                                sd,
-                            ) {
-                                cur_tok = st;
-                            }
+                            let sd = pf.job.sampling.seed; pf.job.sampling.seed = sd.wrapping_add(1);
+                            if let Ok(st) = engine.sample_last_logits_gpu(pf.job.sampling.temperature, pf.job.sampling.top_k as i32, pf.job.sampling.top_p, pf.job.sampling.min_p, sd) { cur_tok = st; }
                         } else if let Ok(logits) = engine.copy_logits() {
-                            if let Some(ref mut g) = pf.grammar {
-                                cur_tok = vocab_grammar.select_best_token(&logits, g);
-                            } else {
-                                cur_tok = sample_from_logits(&logits, &[], &mut pf.job.sampling);
-                            }
+                            cur_tok = if let Some(ref mut g) = pf.grammar { vocab_grammar.select_best_token(&logits, g) } else { sample_from_logits(&logits, &[], &mut pf.job.sampling) };
                         }
                     }
                     let pp_s = pf.started_at.elapsed().as_secs_f64();
@@ -1774,7 +1758,8 @@ pub(crate) fn run_standard_worker(
                 long_k.clamp(2, 6)
             } else {
                 env_k.unwrap_or(match n_u {
-                    1..=2 => 6,
+                    1 => dr.block_size,
+                    2 => 6,
                     3..=4 => env_k_c4.unwrap_or(6),
                     5..=8 => env_k_c8.unwrap_or(4),
                     _ => 3,

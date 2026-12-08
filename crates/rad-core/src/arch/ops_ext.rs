@@ -1572,4 +1572,15 @@ extern "C" {
         dn_ty: i32,
     ) -> i32;
     pub fn rad_llm_qsa_kmx_invalidate(kc: *const core::ffi::c_void);
+    pub fn rad_llm_ple_conv_commit_multi(
+        s: HipStream,
+        gv_normed: *const f32,
+        d_path: *const i32,
+        conv_ptrs: *const *mut f32,
+        offs: *const i32,
+        accs: *const i32,
+        hc_dim: i32,
+        hist: i32,
+        n_users: i32,
+    ) -> i32;
 }

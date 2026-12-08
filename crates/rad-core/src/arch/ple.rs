@@ -1574,6 +1574,23 @@ impl PleState {
         }
     }
 
+    pub fn commit_multi_chains_gpu(&self, s: HipStream, pidx: usize, d_path: *const i32, conv_ptrs: &[*mut f32], offs: &[i32], accs: &[i32]) -> bool {
+        if conv_ptrs.is_empty() || conv_ptrs.len() > 16 {
+            return false;
+        }
+        if let Some(ref saved) = self.layers[pidx].tree_gv_norm {
+            unsafe {
+                ops_ext::rad_llm_ple_conv_commit_multi(
+                    s, saved.ptr as *const f32, d_path,
+                    conv_ptrs.as_ptr(), offs.as_ptr(), accs.as_ptr(),
+                    self.hc_dim as i32, self.conv_hist as i32, conv_ptrs.len() as i32,
+                ) == 0
+            }
+        } else {
+            true
+        }
+    }
+
     pub fn commit_prev_slice(prev: &mut Vec<i32>, acc_tokens: &[i32]) {
         let n_acc = acc_tokens.len();
         if n_acc == 0 {

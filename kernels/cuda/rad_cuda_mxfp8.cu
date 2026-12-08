@@ -568,9 +568,9 @@ static int run_lt_gemm(
         cublasLtMatmulPreferenceCreate(&pref);
         size_t ws_b = kLtWsBytes;
         cublasLtMatmulPreferenceSetAttribute(pref, CUBLASLT_MATMUL_PREF_MAX_WORKSPACE_BYTES, &ws_b, sizeof(ws_b));
-        cublasLtMatmulHeuristicResult_t res[12];
+        cublasLtMatmulHeuristicResult_t res[4];
         int ret = 0;
-        cublasStatus_t hs = cublasLtMatmulAlgoGetHeuristic(g_lt_h, plan.desc, plan.lA, plan.lB, plan.lC, plan.lC, pref, 12, res, &ret);
+        cublasStatus_t hs = cublasLtMatmulAlgoGetHeuristic(g_lt_h, plan.desc, plan.lA, plan.lB, plan.lC, plan.lC, pref, 4, res, &ret);
         cublasLtMatmulPreferenceDestroy(pref);
         if (hs == CUBLAS_STATUS_SUCCESS && ret > 0) {
             int best_idx = 0;

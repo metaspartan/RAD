@@ -292,9 +292,12 @@ impl StandardLlm {
         let bank_tag = if use_roll { cur_bank + 1 } else { 0usize };
         let uniform_len = lengths.iter().all(|&l| l == lengths[0]);
         let is_contig = seqs.iter().enumerate().all(|(i, &sq)| sq == i);
+        let is_c4_sub = (seqs.len() == 3 && seqs.last().copied().unwrap_or(99) < 4)
+            || (seqs.len() == 2 && seqs.windows(2).all(|w| w[1] == w[0] + 1) && seqs[0] + 2 <= 4);
+        let is_c8_sub7 = seqs.len() == 7 && seqs.last().copied().unwrap_or(99) < 8;
         let can_graph = !cfg!(target_os = "macos")
             && uniform_len
-            && is_contig
+            && (is_contig || is_c4_sub || is_c8_sub7)
             && b <= 128
             && self.kv_tq_bits == 0
             && std::env::var("RAD_MULTI_GRAPH").map(|v| v != "0").unwrap_or(true)
@@ -335,7 +338,7 @@ impl StandardLlm {
                     let st = self.tree_state.as_mut().unwrap();
                     if cap_ok && (!screen_in_body || cap_screened) {
                         if let Ok(g) = cap {
-                            if st.multi_verify_graphs.len() >= 32 {
+                            if st.multi_verify_graphs.len() >= 96 {
                                 st.multi_verify_graphs.remove(0);
                             }
                             st.multi_verify_graphs.push((seqs.to_vec(), lengths.clone(), sparse_mask, screen_in_body, bank_tag, target_layer_ids.to_vec(), g));
@@ -1125,15 +1128,23 @@ impl StandardLlm {
         let d_path_ptr = st.d_path.ptr as *const i32;
         let s = self.stream;
         if let Some(ref mut ple) = self.ple {
+            let offs_i: Vec<i32> = offsets.iter().map(|&o| o as i32).collect();
+            let accs_i: Vec<i32> = acc_lens.iter().map(|&a| a as i32).collect();
+            let mut conv_ptrs: Vec<*mut f32> = Vec::with_capacity(n_users);
             for pidx in 0..ple.layers.len() {
-                for u in 0..n_users {
-                    let sq = seqs[u];
+                conv_ptrs.clear();
+                for &sq in seqs {
                     let conv_ptr = if sq == 0 {
                         ple.layers[pidx].conv_state.ptr as *mut f32
                     } else {
                         self.multi.as_ref().unwrap().extra[sq - 1].ple_conv_states[pidx].ptr as *mut f32
                     };
-                    ple.commit_multi_chain_gpu(s, pidx, d_path_ptr, conv_ptr, offsets[u], acc_lens[u]);
+                    conv_ptrs.push(conv_ptr);
+                }
+                if !(n_users >= 2 && ple.commit_multi_chains_gpu(s, pidx, d_path_ptr, &conv_ptrs, &offs_i, &accs_i)) {
+                    for u in 0..n_users {
+                        ple.commit_multi_chain_gpu(s, pidx, d_path_ptr, conv_ptrs[u], offsets[u], acc_lens[u]);
+                    }
                 }
             }
             for u in 0..n_users {
@@ -1147,7 +1158,6 @@ impl StandardLlm {
         }
         let can_defer_gdn = n_users >= 2
             && n_users <= 16
-            && (n_users >= 5 || seqs.iter().any(|&sq| self.seq_pos(sq) >= 2048))
             && std::env::var("RAD_MULTI_LAZY_GDN").map(|v| v != "0").unwrap_or(true)
             && !st.gdn_saved_alt.is_empty()
             && self.layers.iter().all(|l| match &l.attn {
@@ -1763,11 +1773,26 @@ impl StandardLlm {
         }
         let max_s = self.multi.as_ref().map(|m| m.max_seqs).unwrap_or(1).min(dr.multi_max_seqs());
         let tids = dr.target_layer_ids.clone();
-        for &(n_u, k_len) in configs {
-            if n_u < 2 || n_u > max_s || k_len < 2 || n_u * k_len > 64 {
-                continue;
+        let mut shapes: Vec<(Vec<usize>, usize)> = configs
+            .iter()
+            .filter(|&&(n_u, k_len)| n_u >= 2 && n_u <= max_s && k_len >= 2 && n_u * k_len <= 64)
+            .map(|&(n_u, k_len)| ((0..n_u).collect(), k_len))
+            .collect();
+        if max_s >= 4 {
+            shapes.push((vec![1, 2, 3], 2));
+            shapes.push((vec![2, 3], 6));
+            shapes.push((vec![0, 1, 3], 6));
+            shapes.push((vec![0, 2, 3], 6));
+            shapes.push((vec![1, 2, 3], 6));
+        }
+        if max_s >= 8 {
+            for skip in 0..7usize {
+                let s7: Vec<usize> = (0..8).filter(|&i| i != skip).collect();
+                shapes.push((s7, 4));
             }
-            let seqs: Vec<usize> = (0..n_u).collect();
+        }
+        for (seqs, k_len) in shapes {
+            let n_u = seqs.len();
             let chains: Vec<Vec<i32>> = vec![vec![1i32; k_len]; n_u];
             let anchors: Vec<i32> = vec![1i32; n_u];
             let cfgs: Vec<Option<(f32, i32, f32, f32, u64)>> = vec![None; n_u];
@@ -1777,8 +1802,12 @@ impl StandardLlm {
             }
             let _ = dr.draft_multi(&seqs, &anchors, self, k_len);
             let _ = dr.draft_multi(&seqs, &anchors, self, k_len);
-            let _ = self.verify_multi_chains(&seqs, &chains, &tids, &cfgs);
-            let _ = self.verify_multi_chains(&seqs, &chains, &tids, &cfgs);
+            for bk in 0..2usize {
+                if let Some(st) = self.tree_state.as_mut() { st.gdn_cur_bank = bk; }
+                let _ = self.verify_multi_chains(&seqs, &chains, &tids, &cfgs);
+                if let Some(st) = self.tree_state.as_mut() { st.gdn_cur_bank = bk; }
+                let _ = self.verify_multi_chains(&seqs, &chains, &tids, &cfgs);
+            }
             for &sq in &seqs {
                 self.reset_seq(sq);
                 dr.reset_seq(sq);
@@ -1791,7 +1820,8 @@ impl StandardLlm {
             let _ = self.prefill_seq(0, &wt);
             self.reset_seq(0);
         }
-        for &k_len in &[2usize, 3, 4, 6, 8] {
+        let max_k_single = dr.block_size.clamp(8, 16);
+        for k_len in 2..=max_k_single {
             let toks = vec![1i32; k_len];
             let parents: Vec<i32> = (0..k_len).map(|i| i as i32 - 1).collect();
             let depths: Vec<i32> = (0..k_len).map(|i| i as i32).collect();
@@ -1799,6 +1829,23 @@ impl StandardLlm {
             self.reset_seq(0);
             let _ = self.verify_ubtree(&toks, &parents, &depths, &anc, &tids);
             let _ = self.verify_ubtree(&toks, &parents, &depths, &anc, &tids);
+        }
+        self.reset_seq(0);
+        dr.reset_seq(0);
+        if self.max_batch >= 160 && self.max_ctx > 256 {
+            let wt = vec![1i32; 160];
+            if let Ok(Some(mut tok)) = self.prefill_seq_chunk_with_ubtree(0, dr, &wt, 0, wt.len(), true) {
+                for _ in 0..3 {
+                    let p0 = self.pos;
+                    if let Ok(prop) = dr.draft_tree(tok, self, max_k_single) {
+                        if let Ok(preds) = self.verify_ubtree(&prop.tokens, &prop.parents, &prop.depths, &prop.anc, &tids) {
+                            let _ = self.commit_ubtree_async(&[0]);
+                            let _ = dr.inject_accepted_path_dev(self, &[0], p0);
+                            tok = preds[0];
+                        }
+                    }
+                }
+            }
         }
         self.reset_seq(0);
         dr.reset_seq(0);

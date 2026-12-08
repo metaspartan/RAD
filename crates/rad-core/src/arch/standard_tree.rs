@@ -568,7 +568,7 @@ impl StandardLlm {
                     let st = self.tree_state.as_mut().unwrap();
                     if cap_ok && (!screen_in_body || cap_screened) {
                         if let Ok(g) = cap {
-                            if st.verify_graphs.len() >= 12 { st.verify_graphs.remove(0); }
+                            if st.verify_graphs.len() >= 32 { st.verify_graphs.remove(0); }
                             st.verify_graphs.push((b, screen_in_body, target_layer_ids.to_vec(), g));
                         } else { st.verify_graph_failed_mask |= b_bit; }
                     } else { st.verify_graph_failed_mask |= b_bit; }

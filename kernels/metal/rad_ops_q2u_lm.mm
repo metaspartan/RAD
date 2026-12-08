@@ -619,3 +619,4 @@ extern "C" int rad_llm_lm_head_screen_sample(
 
 extern "C" int rad_llm_bf16_suppress(int) { return 0; }
 extern "C" void rad_llm_qsa_kmx_invalidate(const void*) {}
+extern "C" int rad_llm_ple_conv_commit_multi(void*, const float*, const int*, float* const*, const int*, const int*, int, int, int) { return 1; }

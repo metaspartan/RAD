@@ -97,8 +97,8 @@ impl GammaDownshift {
     fn new() -> Self {
         let enabled = std::env::var("RAD_DFLASH2_ADAPTIVE_GAMMA")
             .ok()
-            .map(|v| v.trim() != "0")
-            .unwrap_or(true);
+            .map(|v| v.trim() == "1")
+            .unwrap_or(false);
         Self {
             tier: 0,
             frames: 0,

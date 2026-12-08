@@ -1255,5 +1255,6 @@ RAD_API int rad_logits_topk64_batch(void*, const float* logits, int vocab_padded
 
 RAD_API int rad_llm_bf16_suppress(int) { return 0; }
 RAD_API void rad_llm_qsa_kmx_invalidate(const void*) {}
+RAD_API int rad_llm_ple_conv_commit_multi(void*, const float*, const int*, float* const*, const int*, const int*, int, int, int) { return 1; }
 
 }
