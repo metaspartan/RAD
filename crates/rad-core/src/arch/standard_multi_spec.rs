@@ -225,7 +225,6 @@ impl StandardLlm {
         let lazy_env = std::env::var("RAD_MULTI_LAZY_GDN").ok();
         let can_lazy_gdn = n_users >= 2
             && n_users <= 16
-            && (lazy_env.as_deref() == Some("2") || n_users >= 5 || pos0s.iter().any(|&p| p >= 2048))
             && lazy_env.as_deref() != Some("0")
             && self.layers.iter().all(|l| match &l.attn {
                 StdAttn::Gdn(g) => g.head_dim == 128 && g.d_conv == 4,
@@ -804,12 +803,14 @@ impl StandardLlm {
                     }
                     let use_tq = self.kv_tq_bits > 0;
                     let mut qk_batched = false;
+                    let mut gqa_batched = false;
                     if n_users >= 2 && n_users <= 16 && self.cfg.head_dim <= 256 {
                         let mut kc_ptrs = [std::ptr::null_mut::<u16>(); 16];
                         let mut vc_ptrs = [std::ptr::null_mut::<u16>(); 16];
                         let mut offs_i = [0i32; 16];
                         let mut lens_i = [0i32; 16];
                         let mut caps_i = [0i32; 16];
+                        let mut p0_i = [0i32; 16];
                         let mut max_ku = 0i32;
                         for u in 0..n_users {
                             let (kc, vc) = self.slot_kv_ptrs(seqs[u], kv_idx);
@@ -818,6 +819,7 @@ impl StandardLlm {
                             offs_i[u] = offsets[u] as i32;
                             lens_i[u] = lengths[u] as i32;
                             caps_i[u] = self.max_ctx as i32;
+                            p0_i[u] = pos0s[u] as i32;
                             if lens_i[u] > max_ku { max_ku = lens_i[u]; }
                         }
                         qk_batched = unsafe {
@@ -831,6 +833,19 @@ impl StandardLlm {
                                 layer_neox, self.cfg.norm_weight_offset, if use_tq { 0 } else { 1 },
                             ) == 0
                         };
+                        if qk_batched && !use_tq && sparse_mask == 0 {
+                            gqa_batched = unsafe {
+                                ops_ext::rad_llm_gqa_tree_dpos_multi(
+                                    s, self.q_buf.ptr as *const f32,
+                                    kc_ptrs.as_ptr() as *const *const u16, vc_ptrs.as_ptr() as *const *const u16,
+                                    offs_i.as_ptr(), lens_i.as_ptr(), p0_i.as_ptr(),
+                                    d_anc_ptr, self.attn_out.ptr as *mut f32, self.d_kv_pos.ptr as *const i32,
+                                    n_users as i32, max_ku, self.cfg.n_head as i32, self.cfg.n_head_kv as i32,
+                                    self.cfg.head_dim as i32, layer_swa, self.cfg.attn_logit_softcap,
+                                    if use_dpos { 1 } else { 0 },
+                                ) == 0
+                            };
+                        }
                     }
                     for u in 0..n_users {
                         let off = offsets[u];
@@ -900,7 +915,7 @@ impl StandardLlm {
                                 }
                             }
                         }
-                        if !qsa_ran {
+                        if !qsa_ran && !gqa_batched {
                             unsafe {
                                 if use_tq {
                                     ops_ext::rad_llm_gqa_batch_tq(s, (self.q_buf.ptr as *const f32).add(off * q_stride), kc as *const u32, vc as *const u32, d_anc_ptr, (self.attn_out.ptr as *mut f32).add(off * q_stride), pos0_u as i32, ku as i32, self.cfg.n_head as i32, self.cfg.n_head_kv as i32, self.cfg.head_dim as i32, layer_swa, self.cfg.attn_logit_softcap, self.kv_tq_bits, 1);

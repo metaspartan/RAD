@@ -1006,6 +1006,7 @@ RAD_API int rad_llm_lfm_shortconv(void* s, const float* bcx, const float* conv_w
 
 RAD_API int rad_llm_cap_pack_f32(void*, const float*, float*, int, int, int, int, int) { return -1; }
 RAD_API int rad_llm_cap_gather_f32(void*, const float*, float*, const int*, int, int, int, int) { return -1; }
+RAD_API int rad_llm_gqa_tree_dpos_multi(void*, const float*, const uint16_t* const*, const uint16_t* const*, const int*, const int*, const int*, const uint64_t*, float*, const int*, int, int, int, int, int, int, float, int) { return 1; }
 RAD_API int rad_llm_qk_norm_rope_kv_multi(void*, float*, float*, const float*, const float*, const float*, uint16_t* const*, uint16_t* const*, const int*, const int*, const int*, const int*, const int*, int, int, int, int, int, int, float, float, int, float, int) { return 1; }
 RAD_API int rad_llm_gdn_recur_chain_multi_roll(void*, const float*, const float*, const float*, const float*, const int*, const int*, const float*, const float*, float*, const float*, const float*, const float*, const float*, const float*, const float*, float* const*, float* const*, const int*, const int*, float*, int, int, int, int, int, int, float) { return 1; }
 RAD_API int rad_llm_q2u_subset_pack(void*, const uint8_t*, int, int, const int*, int, int) { return -1; }
@@ -1253,5 +1254,6 @@ RAD_API int rad_logits_topk64_batch(void*, const float* logits, int vocab_padded
 }
 
 RAD_API int rad_llm_bf16_suppress(int) { return 0; }
+RAD_API void rad_llm_qsa_kmx_invalidate(const void*) {}
 
 }

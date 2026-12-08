@@ -51,21 +51,26 @@ static __device__ __forceinline__ float cu_q2u_dot_blk(uint2 qw, float dw, const
 }
 
 static __device__ __forceinline__ float cu_q2u_dot_exact_q8_blk(const uint8_t* bp, const q8_1_blk_q2u& xb) {
-    uint16_t dh_bits = (uint16_t)bp[0] | ((uint16_t)bp[1] << 8);
-    float dw = __half2float(__ushort_as_half(dh_bits));
+    uintptr_t addr = reinterpret_cast<uintptr_t>(bp);
+    const uint32_t* p4 = reinterpret_cast<const uint32_t*>(addr & ~(uintptr_t)3u);
     const int32_t* xq = reinterpret_cast<const int32_t*>(xb.q);
     int32_t s = 0;
-    const uint8_t* qp = bp + 2;
+    uint16_t dh_bits;
+    if ((addr & 2u) == 0u) {
+        uint32_t cur = p4[0];
+        dh_bits = (uint16_t)(cur & 0xFFFFu);
 #pragma unroll
-    for (int g = 0; g < 8; ++g) {
-        int32_t w4 = (int32_t)(
-            (uint32_t)qp[g * 4 + 0] |
-            ((uint32_t)qp[g * 4 + 1] << 8) |
-            ((uint32_t)qp[g * 4 + 2] << 16) |
-            ((uint32_t)qp[g * 4 + 3] << 24));
-        s = __dp4a(w4, xq[g], s);
+        for (int g = 0; g < 8; ++g) {
+            uint32_t nxt = p4[g + 1];
+            s = __dp4a((int32_t)__funnelshift_r(cur, nxt, 16), xq[g], s);
+            cur = nxt;
+        }
+    } else {
+        dh_bits = (uint16_t)(p4[0] >> 16);
+#pragma unroll
+        for (int g = 0; g < 8; ++g) s = __dp4a((int32_t)p4[g + 1], xq[g], s);
     }
-    return dw * xb.d * (float)s;
+    return __half2float(__ushort_as_half(dh_bits)) * xb.d * (float)s;
 }
 
 static __device__ __forceinline__ float cu_q2u_prng_u01(uint64_t x) {
@@ -1350,7 +1355,7 @@ extern "C" int rad_cuda_gemm_i8_scaled_smalln(
     cudaStream_t s = (cudaStream_t)s_v;
     if (b <= 32) {
         if ((k & 127) != 0) return 1;
-        bool bm64 = (n >= 3072) || (n >= 2048 && k >= 4096);
+        bool bm64 = (n >= 3072);
         int gx = bm64 ? ((n + 63) / 64) : ((n + 31) / 32);
         int sk = smalln_choose_sk(gx, k);
         if (sk > 1) cudaMemsetAsync(Y, 0, (size_t)b * (size_t)n * sizeof(float), s);
@@ -1383,7 +1388,7 @@ extern "C" int rad_cuda_gemm_i8_multi_q8in(
     int n_tot = na + nb + nc;
     cudaStream_t s = (cudaStream_t)s_v;
     if (b <= 32) {
-        bool bm64 = (n_tot >= 3072) || (n_tot >= 2048 && k >= 4096);
+        bool bm64 = (n_tot >= 3072);
         int gx = bm64 ? ((n_tot + 63) / 64) : ((n_tot + 31) / 32);
         int sk = smalln_choose_sk(gx, k);
         if (sk > 1) {

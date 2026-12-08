@@ -62,7 +62,7 @@ __global__ void cu_opt_gemm_f16w_f32x_nt_k(
 {
     int wid = threadIdx.x >> 5;
     int lane = threadIdx.x & 31;
-    int row = blockIdx.x * 8 + wid;
+    int row = blockIdx.x * (blockDim.x >> 5) + wid;
     if (row >= n) return;
     int k8 = k >> 3;
     const uint4* w8 = reinterpret_cast<const uint4*>(W + (size_t)row * k);
@@ -115,8 +115,10 @@ static __half* cu_f16w_get(cudaStream_t s, const float* w, int n, int k) {
     }
     if (g_cu_f16w_cnt >= 512) return nullptr;
     size_t tot = (size_t)n * (size_t)k;
+    int dev = 0, integ = 0;
+    if (cudaGetDevice(&dev) == cudaSuccess) (void)cudaDeviceGetAttribute(&integ, cudaDevAttrIntegrated, dev);
     size_t free_b = 0, tot_b = 0;
-    if (cudaMemGetInfo(&free_b, &tot_b) == cudaSuccess && free_b < tot * sizeof(__half) + (512ULL << 20)) return nullptr;
+    if (!integ && cudaMemGetInfo(&free_b, &tot_b) == cudaSuccess && free_b < tot * sizeof(__half) + (512ULL << 20)) return nullptr;
     __half* dst = nullptr;
     if (cudaMalloc(&dst, tot * sizeof(__half)) != cudaSuccess || !dst) return nullptr;
     cu_opt_f32_to_f16_k<<<(unsigned int)((tot + 255u) / 256u), 256, 0, s>>>(w, dst, tot);
@@ -945,12 +947,13 @@ static bool cu_ensure_gdn_scratch(size_t n_hv_chunks) {
 }
 
 extern "C" int rad_cuda_try_gemm_f32_w16(void* s_v, const float* w, const float* x, float* y, int n, int k, int b) {
-    if (b < 1 || b > 64 || (b <= 16 && n <= 1024) || (k & 7) != 0 || (size_t)n * (size_t)k < 32768u) return 1;
+    if (b < 2 || b > 64 || n < 128 || (k & 7) != 0 || (size_t)n * (size_t)k < 32768u) return 1;
     cudaStream_t s = (cudaStream_t)s_v;
     __half* wh = cu_f16w_get(s, w, n, k);
     if (!wh) return 1;
-    dim3 g((n + 7) / 8);
-    dim3 th(256);
+    bool narrow = (n <= 512);
+    dim3 g(narrow ? ((n + 3) / 4) : ((n + 7) / 8));
+    dim3 th(narrow ? 128 : 256);
     for (int off = 0; off < b; off += 16) {
         int cur = b - off;
         if (cur > 16) cur = 16;

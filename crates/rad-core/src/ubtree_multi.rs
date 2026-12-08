@@ -50,19 +50,30 @@ impl UBTreeDrafter {
                 }
                 self.x_norm.ptr as *const f32
             };
-            l.wq.matmul_prequant(s, self.xq_buf.ptr, attn_in_ptr, self.q_buf.ptr as *mut f32, b_tot)?;
-            l.wk.matmul_prequant(s, self.xq_buf.ptr, attn_in_ptr, self.k_buf.ptr as *mut f32, b_tot)?;
-            l.wv.matmul_prequant(s, self.xq_buf.ptr, attn_in_ptr, self.v_buf.ptr as *mut f32, b_tot)?;
+            let mut qkv_done = false;
+            if b_tot >= 2 && b_tot <= 64 && matches!(l.wq.fmt, LinearFormat::Q4_0 | LinearFormat::Q8_0) && l.wq.fmt == l.wk.fmt && l.wq.fmt == l.wv.fmt && l.wq.bias.is_none() && l.wk.bias.is_none() && l.wv.bias.is_none() {
+                let k_arg = if l.wq.fmt == LinearFormat::Q8_0 { -(l.wq.n_in as i32) } else { l.wq.n_in as i32 };
+                qkv_done = unsafe {
+                    ops_ext::rad_llm_qkv_q4_b4(s, l.wq.w.ptr as *const u8, l.wk.w.ptr as *const u8, l.wv.w.ptr as *const u8, self.xq_buf.ptr, self.q_buf.ptr as *mut f32, self.k_buf.ptr as *mut f32, self.v_buf.ptr as *mut f32, l.wq.n_out as i32, l.wk.n_out as i32, k_arg, b_tot as i32) == 0
+                };
+            }
+            if !qkv_done {
+                l.wq.matmul_prequant(s, self.xq_buf.ptr, attn_in_ptr, self.q_buf.ptr as *mut f32, b_tot)?;
+                l.wk.matmul_prequant(s, self.xq_buf.ptr, attn_in_ptr, self.k_buf.ptr as *mut f32, b_tot)?;
+                l.wv.matmul_prequant(s, self.xq_buf.ptr, attn_in_ptr, self.v_buf.ptr as *mut f32, b_tot)?;
+            }
             let qn_ptr = l.q_norm.as_ref().map(|d| d.ptr as *const f32).unwrap_or(std::ptr::null());
             let kn_ptr = l.k_norm.as_ref().map(|d| d.ptr as *const f32).unwrap_or(std::ptr::null());
             let swa_w = self.swa_windows.get(li).copied().unwrap_or(0);
             let mut qk_batched = false;
+            let mut gqa_batched = false;
             if n_users >= 2 && n_users <= 16 && self.dh <= 256 {
                 let mut kc_ptrs = [std::ptr::null_mut::<u16>(); 16];
                 let mut vc_ptrs = [std::ptr::null_mut::<u16>(); 16];
                 let mut offs_i = [0i32; 16];
                 let mut lens_i = [0i32; 16];
                 let mut caps_i = [0i32; 16];
+                let mut p0_i = [0i32; 16];
                 for u in 0..n_users {
                     let (kc, vc, cap_ctx) = self.slot_kv_ptrs(seqs[u], li);
                     kc_ptrs[u] = kc;
@@ -70,6 +81,7 @@ impl UBTreeDrafter {
                     offs_i[u] = (u * bs) as i32;
                     lens_i[u] = bs as i32;
                     caps_i[u] = cap_ctx as i32;
+                    p0_i[u] = pos0s[u] as i32;
                 }
                 qk_batched = unsafe {
                     ops_ext::rad_llm_qk_norm_rope_kv_multi(
@@ -81,7 +93,20 @@ impl UBTreeDrafter {
                         self.dh as i32, self.dh as i32, self.rope_theta, self.eps, 1, 0.0, 1,
                     ) == 0
                 };
+                if qk_batched {
+                    gqa_batched = unsafe {
+                        ops_ext::rad_llm_gqa_tree_dpos_multi(
+                            s, self.q_buf.ptr as *const f32,
+                            kc_ptrs.as_ptr() as *const *const u16, vc_ptrs.as_ptr() as *const *const u16,
+                            offs_i.as_ptr(), lens_i.as_ptr(), p0_i.as_ptr(),
+                            anc_ptr, self.attn_out.ptr as *mut f32, self.d_kv_pos.ptr as *const i32,
+                            n_users as i32, bs as i32, self.n_head as i32, self.n_head_kv as i32,
+                            self.dh as i32, swa_w, 0.0, if use_dpos { 1 } else { 0 },
+                        ) == 0
+                    };
+                }
             }
+            if !qk_batched || !gqa_batched {
             for u in 0..n_users {
                 let (kc, vc, cap_ctx) = self.slot_kv_ptrs(seqs[u], li);
                 let u_off = u * bs;
@@ -148,6 +173,7 @@ impl UBTreeDrafter {
                     }
                 }
             }
+            }
             l.wo.matmul(s, self.attn_out.ptr as *const f32, self.xq_buf.ptr, self.proj_out.ptr as *mut f32, b_tot)?;
             let attn_delta = if let Some(ref cb) = l.attn_conv_base {
                 unsafe {
@@ -178,17 +204,28 @@ impl UBTreeDrafter {
                 }
                 self.x_norm.ptr as *const f32
             };
-            l.w_gate.matmul_prequant(s, self.xq_buf.ptr, mlp_in_ptr, self.gate_buf.ptr as *mut f32, b_tot)?;
-            l.w_up.matmul_prequant(s, self.xq_buf.ptr, mlp_in_ptr, self.up_buf.ptr as *mut f32, b_tot)?;
-            let dn_q8 = matches!(l.w_down.fmt, LinearFormat::Q4_0 | LinearFormat::Q8_0) && can_act_q8;
-            let wq_mode = if dn_q8 { 1 } else if cfg!(target_os = "macos") && l.w_down.fmt == LinearFormat::Q4_0 && (self.n_ff & 31) == 0 { 1 } else { 0 };
-            unsafe {
-                ops_ext::rad_llm_act_mul_q8(s, self.gate_buf.ptr as *const f32, self.up_buf.ptr as *const f32, self.act_buf.ptr as *mut f32, self.xq_buf.ptr, self.n_ff as i32, b_tot as i32, 0, wq_mode);
+            let mut gu_done = false;
+            if b_tot >= 2 && b_tot <= 64 && matches!(l.w_gate.fmt, LinearFormat::Q4_0 | LinearFormat::Q8_0) && l.w_gate.fmt == l.w_up.fmt && l.w_gate.bias.is_none() && l.w_up.bias.is_none() && matches!(l.w_down.fmt, LinearFormat::Q4_0 | LinearFormat::Q8_0) && (self.n_ff & 31) == 0 && (l.w_gate.n_in & 31) == 0 {
+                let k_arg = if l.w_gate.fmt == LinearFormat::Q8_0 { -(l.w_gate.n_in as i32) } else { l.w_gate.n_in as i32 };
+                gu_done = unsafe {
+                    ops_ext::rad_llm_gu_act_q4_b4(s, l.w_gate.w.ptr as *const u8, l.w_up.w.ptr as *const u8, self.xq_buf.ptr, self.act_buf.ptr, self.n_ff as i32, k_arg, b_tot as i32, 0) == 0
+                };
             }
-            if wq_mode != 0 {
-                l.w_down.matmul_prequant(s, self.xq_buf.ptr, self.act_buf.ptr as *const f32, self.proj_out.ptr as *mut f32, b_tot)?;
+            if gu_done {
+                l.w_down.matmul_prequant(s, self.act_buf.ptr, self.act_buf.ptr as *const f32, self.proj_out.ptr as *mut f32, b_tot)?;
             } else {
-                l.w_down.matmul(s, self.act_buf.ptr as *const f32, self.xq_buf.ptr, self.proj_out.ptr as *mut f32, b_tot)?;
+                l.w_gate.matmul_prequant(s, self.xq_buf.ptr, mlp_in_ptr, self.gate_buf.ptr as *mut f32, b_tot)?;
+                l.w_up.matmul_prequant(s, self.xq_buf.ptr, mlp_in_ptr, self.up_buf.ptr as *mut f32, b_tot)?;
+                let dn_q8 = matches!(l.w_down.fmt, LinearFormat::Q4_0 | LinearFormat::Q8_0) && can_act_q8;
+                let wq_mode = if dn_q8 { 1 } else if cfg!(target_os = "macos") && l.w_down.fmt == LinearFormat::Q4_0 && (self.n_ff & 31) == 0 { 1 } else { 0 };
+                unsafe {
+                    ops_ext::rad_llm_act_mul_q8(s, self.gate_buf.ptr as *const f32, self.up_buf.ptr as *const f32, self.act_buf.ptr as *mut f32, self.xq_buf.ptr, self.n_ff as i32, b_tot as i32, 0, wq_mode);
+                }
+                if wq_mode != 0 {
+                    l.w_down.matmul_prequant(s, self.xq_buf.ptr, self.act_buf.ptr as *const f32, self.proj_out.ptr as *mut f32, b_tot)?;
+                } else {
+                    l.w_down.matmul(s, self.act_buf.ptr as *const f32, self.xq_buf.ptr, self.proj_out.ptr as *mut f32, b_tot)?;
+                }
             }
             if let Some(ref cb) = l.mlp_conv_base {
                 unsafe {
@@ -313,8 +350,8 @@ impl UBTreeDrafter {
         let can_screen = target.can_screen_lm_head(1);
         let is_contig = seqs.iter().enumerate().all(|(i, &sq)| sq == i);
         let can_graph = !cfg!(target_os = "macos")
-            && is_contig
             && can_screen
+            && is_contig
             && std::env::var("RAD_MULTI_GRAPH").map(|v| v != "0").unwrap_or(true)
             && std::env::var("RAD_NO_GRAPH").map(|v| v != "1").unwrap_or(true);
         let gkey = (seqs.to_vec(), bs, target.tok_embd_ptr());

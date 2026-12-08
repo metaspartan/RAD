@@ -1255,6 +1255,26 @@ extern "C" {
         n_cap: i32,
         n_tok: i32,
     ) -> i32;
+    pub fn rad_llm_gqa_tree_dpos_multi(
+        s: HipStream,
+        q: *const f32,
+        kc_ptrs: *const *const u16,
+        vc_ptrs: *const *const u16,
+        offsets: *const i32,
+        lengths: *const i32,
+        pos0_imms: *const i32,
+        d_tree_anc: *const u64,
+        out: *mut f32,
+        d_kv_pos: *const i32,
+        n_users: i32,
+        max_ku: i32,
+        n_head: i32,
+        n_head_kv: i32,
+        dh: i32,
+        swa_window: i32,
+        softcap: f32,
+        use_dpos: i32,
+    ) -> i32;
     pub fn rad_llm_qk_norm_rope_kv_multi(
         s: HipStream,
         q: *mut f32,
@@ -1551,4 +1571,5 @@ extern "C" {
         total_pairs: i32,
         dn_ty: i32,
     ) -> i32;
+    pub fn rad_llm_qsa_kmx_invalidate(kc: *const core::ffi::c_void);
 }

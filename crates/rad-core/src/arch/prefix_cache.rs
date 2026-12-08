@@ -212,6 +212,7 @@ impl StandardLlm {
         for (layer_kv, (k_src, v_src)) in self.kv.iter().zip(snap.kv_k.iter().zip(snap.kv_v.iter())) {
             if !k_src.is_empty() {
                 unsafe {
+                    crate::arch::ops_ext::rad_llm_qsa_kmx_invalidate(layer_kv.k.ptr);
                     rad_hip::hipMemcpyAsync(layer_kv.k.ptr, k_src.as_ptr() as *const core::ffi::c_void, k_src.len(), rad_hip::HIP_MEMCPY_HOST_TO_DEVICE, s);
                     rad_hip::hipMemcpyAsync(layer_kv.v.ptr, v_src.as_ptr() as *const core::ffi::c_void, v_src.len(), rad_hip::HIP_MEMCPY_HOST_TO_DEVICE, s);
                 }

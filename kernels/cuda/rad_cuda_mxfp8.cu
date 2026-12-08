@@ -568,9 +568,9 @@ static int run_lt_gemm(
         cublasLtMatmulPreferenceCreate(&pref);
         size_t ws_b = kLtWsBytes;
         cublasLtMatmulPreferenceSetAttribute(pref, CUBLASLT_MATMUL_PREF_MAX_WORKSPACE_BYTES, &ws_b, sizeof(ws_b));
-        cublasLtMatmulHeuristicResult_t res[4];
+        cublasLtMatmulHeuristicResult_t res[12];
         int ret = 0;
-        cublasStatus_t hs = cublasLtMatmulAlgoGetHeuristic(g_lt_h, plan.desc, plan.lA, plan.lB, plan.lC, plan.lC, pref, 4, res, &ret);
+        cublasStatus_t hs = cublasLtMatmulAlgoGetHeuristic(g_lt_h, plan.desc, plan.lA, plan.lB, plan.lC, plan.lC, pref, 12, res, &ret);
         cublasLtMatmulPreferenceDestroy(pref);
         if (hs == CUBLAS_STATUS_SUCCESS && ret > 0) {
             int best_idx = 0;
@@ -747,32 +747,33 @@ __global__ void cu_q_gate_split_bf16_k(
 __global__ void cu_act_mul_q8_bf16_k(
     const void* __restrict__ gate_p, const void* __restrict__ up_p,
     float* __restrict__ out_f32, q8_1_blk_mx* __restrict__ out_q8,
+    uint8_t* __restrict__ mx_x, uint8_t* __restrict__ mx_sx, int k_sf_pad,
     int n, int b_cnt, int act_kind, int write_q8, int g_bf16, int u_bf16)
 {
-    int wid = threadIdx.x >> 5;
-    int lane = threadIdx.x & 31;
-    int bi = blockIdx.x * 4 + wid;
-    int tok = blockIdx.y;
-    int nblk = n >> 5;
+    int wid = threadIdx.x >> 5, lane = threadIdx.x & 31, bi = blockIdx.x * 4 + wid, tok = blockIdx.y, nblk = n >> 5;
     if (bi >= nblk || tok >= b_cnt) return;
     size_t off = (size_t)tok * (size_t)n + (size_t)(bi * 32 + lane);
-    float g = g_bf16 ? __bfloat162float(reinterpret_cast<const __nv_bfloat16*>(gate_p)[off])
-                     : reinterpret_cast<const float*>(gate_p)[off];
-    float u = u_bf16 ? __bfloat162float(reinterpret_cast<const __nv_bfloat16*>(up_p)[off])
-                     : reinterpret_cast<const float*>(up_p)[off];
-    float a = (act_kind == 1)
-        ? (0.5f * g * (1.0f + tanhf(0.7978845608f * (g + 0.044715f * g * g * g))))
-        : (g / (1.0f + __expf(-g)));
+    float g = g_bf16 ? __bfloat162float(reinterpret_cast<const __nv_bfloat16*>(gate_p)[off]) : reinterpret_cast<const float*>(gate_p)[off];
+    float u = u_bf16 ? __bfloat162float(reinterpret_cast<const __nv_bfloat16*>(up_p)[off]) : reinterpret_cast<const float*>(up_p)[off];
+    float a = (act_kind == 1) ? (0.5f * g * (1.0f + tanhf(0.7978845608f * (g + 0.044715f * g * g * g)))) : (g / (1.0f + __expf(-g)));
     float v = a * u;
     if (out_f32) out_f32[off] = v;
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1200 && defined(__CUDA_ARCH_SPECIFIC__)
+    if (mx_x != nullptr) {
+        float am = fabsf(v);
+        for (int s = 16; s > 0; s >>= 1) am = fmaxf(am, __shfl_xor_sync(0xffffffffu, am, s));
+        uint8_t sf; float inv_sf; lt_ue8m0_from_amax(am, sf, inv_sf);
+        if (lane == 0) mx_sx[lt_sf_swizzle_idx(tok, bi, k_sf_pad)] = sf;
+        float vh = __shfl_xor_sync(0xffffffffu, v, 1);
+        if ((lane & 1) == 0) reinterpret_cast<uint16_t*>(mx_x + (size_t)tok * (size_t)n)[bi * 16 + (lane >> 1)] = lt_cvt_e4m3x2(v * inv_sf, vh * inv_sf);
+        return;
+    }
+#endif
     if (write_q8 && out_q8) {
         float am = fabsf(v);
         for (int s = 16; s > 0; s >>= 1) am = fmaxf(am, __shfl_xor_sync(0xffffffffu, am, s));
-        float d = am * (1.0f / 127.0f);
-        float inv_d = (d > 0.0f) ? (127.0f / am) : 0.0f;
-        int q = __float2int_rn(v * inv_d);
-        if (q < -127) q = -127;
-        if (q > 127) q = 127;
+        float d = am * (1.0f / 127.0f), inv_d = (d > 0.0f) ? (127.0f / am) : 0.0f;
+        int q = __float2int_rn(v * inv_d); q = q < -127 ? -127 : (q > 127 ? 127 : q);
         float qs = (float)q;
         for (int s = 16; s > 0; s >>= 1) qs += __shfl_xor_sync(0xffffffffu, qs, s);
         q8_1_blk_mx& dst = out_q8[(size_t)tok * (size_t)nblk + (size_t)bi];
@@ -1890,10 +1891,15 @@ int rad_cuda_act_mul_q8_bf16(
     void* s_v, const void* gate_p, const void* up_p, float* out_f32, void* out_q8,
     int n, int b, int act_kind, int write_q8, int g_bf16, int u_bf16)
 {
-    int nblk = n >> 5;
-    cu_act_mul_q8_bf16_k<<<dim3((nblk + 3) / 4, b), dim3(128), 0, (cudaStream_t)s_v>>>(
-        gate_p, up_p, out_f32, reinterpret_cast<q8_1_blk_mx*>(out_q8),
-        n, b, act_kind, write_q8, g_bf16, u_bf16);
+    int nblk = n >> 5, k_sf_pad = 0; uint8_t* xf = nullptr; uint8_t* sxf = nullptr;
+    cudaStream_t s = (cudaStream_t)s_v;
+    if (mx_enabled() && !mx_use_q4_fp4() && write_q8 && out_q8 != nullptr && b >= 128 && (n & 63) == 0 && (b & 15) == 0 && mx_alloc_x8(s, n, b, xf, sxf, k_sf_pad)) {
+        cu_act_mul_q8_bf16_k<<<dim3((nblk + 3) / 4, b), dim3(128), 0, s>>>(gate_p, up_p, out_f32, nullptr, xf, sxf, k_sf_pad, n, b, act_kind, 0, g_bf16, u_bf16);
+        g_mx_x8_tag = out_q8; g_mx_x8_k = n; g_mx_x8_b = b; g_mx_x4_tag = nullptr; g_mx_pre_f32 = nullptr;
+        g_mx_lazy_f32 = out_f32; g_mx_lazy_xq = out_q8; g_mx_lazy_k = n; g_mx_lazy_b = b;
+        return 0;
+    }
+    cu_act_mul_q8_bf16_k<<<dim3((nblk + 3) / 4, b), dim3(128), 0, s>>>(gate_p, up_p, out_f32, reinterpret_cast<q8_1_blk_mx*>(out_q8), nullptr, nullptr, 0, n, b, act_kind, write_q8, g_bf16, u_bf16);
     return 0;
 }
 

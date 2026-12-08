@@ -136,22 +136,25 @@ static __device__ __forceinline__ void cqsa_apply_rope_store_i8(
     float* sm_v, int8_t* dst_q, float* dst_s, int idx_dim, int rope_dim, int pos, float rope_theta, int neox, float scale, int lane
 ) {
     int half_r = rope_dim >> 1;
+    float log_th = logf(rope_theta);
     if (neox == 2) {
         int half_dh = idx_dim >> 1;
+        float inv_dim = -2.0f / (float)idx_dim;
         for (int d = lane; d < idx_dim; d += 32) sm_v[d] *= scale;
         __syncwarp();
         for (int i = lane; i < half_r; i += 32) {
-            float ang = (float)pos * powf(rope_theta, -2.0f * (float)i / (float)idx_dim);
-            float c = cosf(ang), s = sinf(ang);
+            float ang = (float)pos * __expf(log_th * ((float)i * inv_dim));
+            float s, c; sincosf(ang, &s, &c);
             int i0 = i, i1 = i + half_dh;
             float x0 = sm_v[i0], x1 = sm_v[i1];
             sm_v[i0] = x0 * c - x1 * s;
             sm_v[i1] = x0 * s + x1 * c;
         }
     } else {
+        float inv_dim = -2.0f / (float)rope_dim;
         for (int i = lane; i < half_r; i += 32) {
-            float ang = (float)pos * powf(rope_theta, -2.0f * (float)i / (float)rope_dim);
-            float c = cosf(ang), s = sinf(ang);
+            float ang = (float)pos * __expf(log_th * ((float)i * inv_dim));
+            float s, c; sincosf(ang, &s, &c);
             int i0 = neox ? i : (2 * i);
             int i1 = neox ? (i + half_r) : (2 * i + 1);
             float x0 = sm_v[i0], x1 = sm_v[i1];
@@ -868,13 +871,16 @@ __global__ void rad_cuda_qsa_radix_top_k(
     __syncthreads();
 
     int nv8 = nv & ~7;
+    uint32_t zc = 0u;
     for (int b = tid * 8; b < nv8; b += 256 * 8) {
         uint4 v = *reinterpret_cast<const uint4*>(sc + b);
         const uint16_t* u = reinterpret_cast<const uint16_t*>(&v);
 #pragma unroll
-        for (int j = 0; j < 8; ++j) atomicAdd(&sm_h[u[j] >> 7], 1u);
+        for (int j = 0; j < 8; ++j) { uint16_t x = u[j]; if (x < 128u) ++zc; else atomicAdd(&sm_h[x >> 7], 1u); }
     }
-    for (int b = nv8 + tid; b < nv; b += 256) atomicAdd(&sm_h[sc[b] >> 7], 1u);
+    for (int b = nv8 + tid; b < nv; b += 256) { uint16_t x = sc[b]; if (x < 128u) ++zc; else atomicAdd(&sm_h[x >> 7], 1u); }
+    for (int off = 16; off > 0; off >>= 1) zc += __shfl_xor_sync(0xFFFFFFFFu, zc, off);
+    if ((tid & 31) == 0 && zc) atomicAdd(&sm_h[0], zc);
     __syncthreads();
 
     if (tid == 0) {
@@ -1716,6 +1722,7 @@ extern "C" {
 int rad_cuda_qsa_gqa8_mma_dh256_qg1(void*, const float*, const __half*, const __half*, const uint64_t*, const int*, const int*, float*, const int*, int, int, int, int, int, int, int, float, int);
 int rad_cuda_qsa_gqa8_mma_dh256_smallq(void*, const float*, const __half*, const __half*, const uint64_t*, const uint32_t*, const int*, float*, const int*, int, int, int, int, int, int, float, int, int);
 int rad_cuda_qsa_gqa8_fp8_dh256(void*, const float*, const __half*, const __half*, const uint64_t*, const int*, const int*, uint32_t*, int*, float*, const int*, int, int, int, int, int, int, int, float, int);
+int rad_cuda_qsa_gqa8_fp8_qg4_dh256(void*, const float*, const __half*, const __half*, const uint64_t*, const int*, const int*, uint32_t*, int*, float*, const int*, int, int, int, int, int, int, int, float, int);
 int rad_cuda_qsa_gqa8_fp8_qg2_dh256(void*, const float*, const __half*, const __half*, const uint64_t*, const uint32_t*, const int*, float*, const int*, int, int, int, int, int, int, float, int);
 
 int rad_cuda_qsa_gqa8_mma_dh256(
@@ -1867,12 +1874,19 @@ int rad_llm_gqa_qsa_f16(
         int end_ctx = is_tree ? pos0_imm : (pos0_imm + b);
         static int fp8_qg2_thr = -1;
         if (fp8_qg2_thr < 0) { const char* ev = getenv("RAD_QSA_FP8_QG2_CTX"); fp8_qg2_thr = (ev && ev[0]) ? atoi(ev) : 16384; }
-        if (end_ctx > fp8_qg2_thr) {
+        static int fp8_qg_env = -1;
+        if (fp8_qg_env < 0) { const char* ev = getenv("RAD_QSA_FP8_QG"); fp8_qg_env = (ev && ev[0]) ? atoi(ev) : 0; }
+        int fp8_qg = (fp8_qg_env > 0) ? fp8_qg_env : ((end_ctx > fp8_qg2_thr) ? 2 : 8);
+        if (fp8_qg == 2) {
             int n_grps2 = (b + 1) / 2;
             if (cqsa_ensure_union(s, (size_t)n_grps2)) {
                 rad_cuda_qsa_group_union_small_k<2, 2048, 1024><<<dim3(n_grps2), dim3(256), 0, s>>>(top_blocks, n_sel, g_cqsa_union, g_cqsa_union_cnt, b, top_k_blocks);
                 if (rad_cuda_qsa_gqa8_fp8_qg2_dh256(s_v, q, reinterpret_cast<const __half*>(kc), reinterpret_cast<const __half*>(vc), d_tree_anc, g_cqsa_union, g_cqsa_union_cnt, out, d_pos0, pos0_imm, b, n_head, n_head_kv, max_ctx, kpool, softcap, is_tree) == 0) return 0;
             }
+        } else if (fp8_qg == 4) {
+            int n_grps4 = (b + 3) / 4;
+            if (cqsa_ensure_union(s, (size_t)n_grps4) &&
+                rad_cuda_qsa_gqa8_fp8_qg4_dh256(s_v, q, reinterpret_cast<const __half*>(kc), reinterpret_cast<const __half*>(vc), d_tree_anc, top_blocks, n_sel, g_cqsa_union, g_cqsa_union_cnt, out, d_pos0, pos0_imm, b, n_head, n_head_kv, max_ctx, kpool, top_k_blocks, softcap, is_tree) == 0) return 0;
         } else {
             int n_grps_fp8 = (b + 7) / 8;
             if (cqsa_ensure_union(s, (size_t)n_grps_fp8) &&

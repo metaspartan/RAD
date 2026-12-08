@@ -393,7 +393,7 @@ impl StandardLlm {
 
         let no_graph = std::env::var("RAD_NO_GRAPH").map(|v| v == "1").unwrap_or(false);
         let dh_multi_ok = matches!(self.cfg.head_dim, 64 | 128 | 256);
-        let canonical_graph = seqs.iter().enumerate().all(|(i, &sq)| sq == i) && matches!(b, 2 | 4 | 8 | 16);
+        let canonical_graph = matches!(b, 2 | 3 | 4 | 8 | 16);
         let can_graph = !cfg!(target_os = "macos")
             && !no_graph
             && canonical_graph
@@ -663,7 +663,7 @@ impl StandardLlm {
                         }
                     }
                     StdAttn::Gdn(gdn) => {
-                        let max_pair_b = if cfg!(target_os = "macos") { 64 } else if gdn.wqkv.fmt == LinearFormat::Q8_0 { 16 } else { 8 };
+                        let max_pair_b = if cfg!(target_os = "macos") || gdn.wqkv.fmt == LinearFormat::Q8_0 { 64 } else { 8 };
                         let mut gdn_pair_done = false;
                         if b >= 1 && b <= max_pair_b && matches!(gdn.wqkv.fmt, LinearFormat::Q4_0 | LinearFormat::Q8_0) && gdn.wqkv.fmt == gdn.wgate.fmt && gdn.wqkv.bias.is_none() && gdn.wgate.bias.is_none() {
                             let k_arg = if gdn.wqkv.fmt == LinearFormat::Q8_0 { -(gdn.wqkv.n_in as i32) } else { gdn.wqkv.n_in as i32 };

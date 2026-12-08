@@ -543,15 +543,9 @@ impl StandardLlm {
         let mut screened_done = false;
         if can_graph {
             let b_bit = 1u64 << (b.min(63) as u32);
-            let have_graph = self
-                .tree_state
-                .as_ref()
-                .map(|st| {
-                    st.verify_graphs
-                        .iter()
-                        .any(|(gb, gsc, gids, _)| *gb == b && *gsc == screen_in_body && gids.as_slice() == target_layer_ids)
-                })
-                .unwrap_or(false);
+            let have_graph = self.tree_state.as_ref().map(|st| {
+                st.verify_graphs.iter().any(|(gb, gsc, gids, _)| *gb == b && *gsc == screen_in_body && gids.as_slice() == target_layer_ids)
+            }).unwrap_or(false);
             let failed = self.tree_state.as_ref().map(|st| (st.verify_graph_failed_mask & b_bit) != 0).unwrap_or(false);
             let warmed = self.tree_state.as_ref().map(|st| (st.verify_graph_warmed_mask & b_bit) != 0).unwrap_or(false);
             if !have_graph && !failed {
@@ -574,27 +568,14 @@ impl StandardLlm {
                     let st = self.tree_state.as_mut().unwrap();
                     if cap_ok && (!screen_in_body || cap_screened) {
                         if let Ok(g) = cap {
-                            if st.verify_graphs.len() >= 12 {
-                                st.verify_graphs.remove(0);
-                            }
+                            if st.verify_graphs.len() >= 12 { st.verify_graphs.remove(0); }
                             st.verify_graphs.push((b, screen_in_body, target_layer_ids.to_vec(), g));
-                        } else {
-                            st.verify_graph_failed_mask |= b_bit;
-                        }
-                    } else {
-                        st.verify_graph_failed_mask |= b_bit;
-                    }
+                        } else { st.verify_graph_failed_mask |= b_bit; }
+                    } else { st.verify_graph_failed_mask |= b_bit; }
                 }
             }
             if !ran_graph {
-                if let Some((_, gsc, _, ref g)) = self
-                    .tree_state
-                    .as_ref()
-                    .unwrap()
-                    .verify_graphs
-                    .iter()
-                    .find(|(gb, gsc, gids, _)| *gb == b && *gsc == screen_in_body && gids.as_slice() == target_layer_ids)
-                {
+                if let Some((_, gsc, _, ref g)) = self.tree_state.as_ref().unwrap().verify_graphs.iter().find(|(gb, gsc, gids, _)| *gb == b && *gsc == screen_in_body && gids.as_slice() == target_layer_ids) {
                     g.launch_on(s).map_err(rad_hip::HipFail)?;
                     ran_graph = true;
                     screened_done = *gsc;
@@ -898,12 +879,7 @@ impl StandardLlm {
                 StdAttn::Gdn(gdn) => {
                     let gs_ptrs = self.tree_state.as_ref().and_then(|st| {
                         st.gdn_saved.iter().find(|x| x.layer_idx == li).map(|gs| {
-                            (
-                                gs.qkv_raw.ptr as *mut f32,
-                                gs.qkv_conv.ptr as *mut f32,
-                                gs.alpha.ptr as *mut f32,
-                                gs.beta.ptr as *mut f32,
-                            )
+                            (gs.qkv_raw.ptr as *mut f32, gs.qkv_conv.ptr as *mut f32, gs.alpha.ptr as *mut f32, gs.beta.ptr as *mut f32)
                         })
                     });
                     let (qkv_raw_ptr, qkv_conv_ptr, alpha_ptr, beta_ptr) = gs_ptrs.unwrap_or((
@@ -938,36 +914,8 @@ impl StandardLlm {
                     let s_st = self.gdn_ssm_states[li].as_ref().ok_or_else(|| anyhow::anyhow!("missing gdn ssm state"))?.ptr as *const f32;
                     let gdn_eps = if self.cfg.arch_name.contains("qwen4") { -self.cfg.rms_eps } else { self.cfg.rms_eps };
                     unsafe {
-                        ops_ext::rad_llm_gdn_conv_silu_tree(
-                            s,
-                            qkv_raw_ptr as *const f32,
-                            gdn.conv_w.ptr as *const f32,
-                            c_st,
-                            d_parent_ptr,
-                            qkv_conv_ptr,
-                            conv_dim,
-                            gdn.d_conv as i32,
-                            b as i32,
-                        );
-                        ops_ext::rad_llm_gdn_recur_tree(
-                            s,
-                            qkv_conv_ptr as *const f32,
-                            self.gdn_z_buf.ptr as *const f32,
-                            alpha_ptr as *const f32,
-                            beta_ptr as *const f32,
-                            gdn.ssm_a.ptr as *const f32,
-                            gdn.ssm_dt.ptr as *const f32,
-                            gdn.ssm_norm.ptr as *const f32,
-                            s_st,
-                            tree_ssm_ptr,
-                            d_parent_ptr,
-                            self.attn_out.ptr as *mut f32,
-                            if gdn.v_grouped { -(gdn.n_k_heads as i32) } else { gdn.n_k_heads as i32 },
-                            gdn.n_v_heads as i32,
-                            gdn.head_dim as i32,
-                            b as i32,
-                            gdn_eps,
-                        );
+                        ops_ext::rad_llm_gdn_conv_silu_tree(s, qkv_raw_ptr as *const f32, gdn.conv_w.ptr as *const f32, c_st, d_parent_ptr, qkv_conv_ptr, conv_dim, gdn.d_conv as i32, b as i32);
+                        ops_ext::rad_llm_gdn_recur_tree(s, qkv_conv_ptr as *const f32, self.gdn_z_buf.ptr as *const f32, alpha_ptr as *const f32, beta_ptr as *const f32, gdn.ssm_a.ptr as *const f32, gdn.ssm_dt.ptr as *const f32, gdn.ssm_norm.ptr as *const f32, s_st, tree_ssm_ptr, d_parent_ptr, self.attn_out.ptr as *mut f32, if gdn.v_grouped { -(gdn.n_k_heads as i32) } else { gdn.n_k_heads as i32 }, gdn.n_v_heads as i32, gdn.head_dim as i32, b as i32, gdn_eps);
                     }
                     let wo_in = if gdn.rot_o {
                         if let Some(ref h) = self.hadamard {

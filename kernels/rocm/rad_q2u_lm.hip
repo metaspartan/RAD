@@ -1259,6 +1259,8 @@ __global__ void hip_gdn_commit_ssm_multi_128_k(
 
 extern "C" int rad_rocm_gdn_state_f16_flag();
 
+extern "C" int rad_llm_gqa_tree_dpos_multi(void*, const float*, const uint16_t* const*, const uint16_t* const*, const int*, const int*, const int*, const uint64_t*, float*, const int*, int, int, int, int, int, int, float, int) { return 1; }
+
 extern "C" int rad_llm_qk_norm_rope_kv_multi(
     void* s_v, float* q, float* k, const float* v, const float* q_norm_w, const float* k_norm_w,
     uint16_t* const* kc_ptrs, uint16_t* const* vc_ptrs, const int* offsets, const int* lengths, const int* cap_ctxs,
@@ -1508,6 +1510,7 @@ extern "C" int rad_llm_sample_topk_topp(hipStream_t s, const float* logits, int*
 }
 
 extern "C" int rad_llm_bf16_suppress(int) { return 0; }
+extern "C" void rad_llm_qsa_kmx_invalidate(const void*) {}
 extern "C" int rad_llm_moe_iq_supported() { return 0; }
 extern "C" int rad_llm_moe_iq_init_tables(const uint64_t*, const uint64_t*, const uint64_t*, const uint32_t*, const uint32_t*, const uint16_t*, const uint8_t*, const int8_t*) { return 1; }
 extern "C" int rad_llm_moe_gu_act_iq(void*, const uint8_t*, const uint8_t*, const float*, const int*, void*, int, int, int, int, int, int, int) { return 1; }

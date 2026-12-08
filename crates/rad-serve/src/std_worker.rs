@@ -444,7 +444,7 @@ fn load_std_engine_bundle(spec: &StdReloadSpec, want_seqs: usize) -> anyhow::Res
     if max_seqs >= 4 && engine.cfg.n_expert >= 64 {
         engine.warm_multi_graphs(&[4, 8]);
         if let Some(ref mut dr) = ubtree {
-            engine.warm_multi_verify_graphs(dr, &[(2, 6), (4, 2), (4, 4), (4, 5), (4, 6), (8, 4), (8, 5), (8, 6)]);
+            engine.warm_multi_verify_graphs(dr, &[(2, 2), (3, 2), (4, 2), (2, 6), (3, 6), (4, 4), (4, 6), (8, 4)]);
         }
     }
     let warm_n = if engine.max_batch >= 4096 && engine.max_ctx > 4100 { 4096usize } else { 128usize };
@@ -493,12 +493,12 @@ pub(crate) fn run_standard_worker(
     if max_seqs >= 4 && engine.cfg.n_expert >= 64 {
         engine.warm_multi_graphs(&[4, 8]);
         if let Some(ref mut dr) = ubtree {
-            engine.warm_multi_verify_graphs(dr, &[(2, 6), (4, 2), (4, 4), (4, 5), (4, 6), (8, 4), (8, 5), (8, 6)]);
+            engine.warm_multi_verify_graphs(dr, &[(2, 2), (3, 2), (4, 2), (2, 6), (3, 6), (4, 4), (4, 6), (8, 4)]);
         }
     }
     if engine.max_batch >= 128 && engine.max_ctx > 130 && !cfg!(target_os = "macos") {
         let warm_toks = vec![1i32; engine.max_batch.min(4096).min(engine.max_ctx.saturating_sub(2))];
-        if let Ok(t0) = engine.prefill_seq(0, &warm_toks) { let _ = engine.step_seq(0, t0); engine.reset_seq(0); }
+        for _ in 0..2 { if let Ok(t0) = engine.prefill_seq(0, &warm_toks) { let _ = engine.step_seq(0, t0); engine.reset_seq(0); } }
     }
     let _ = ready_tx.send(());
     let mut loaded: Option<LoadedStdEngine> = Some(LoadedStdEngine {
@@ -1740,7 +1740,7 @@ pub(crate) fn run_standard_worker(
             }
         }
 
-        let long_k = std::env::var("RAD_MULTI_SPEC_LONG_K").ok().and_then(|v| v.parse::<usize>().ok()).unwrap_or(if engine.cfg.indexer_top_k > 0 { 6 } else { 2 });
+        let long_k = std::env::var("RAD_MULTI_SPEC_LONG_K").ok().and_then(|v| v.parse::<usize>().ok()).unwrap_or(2);
         let is_long_multi = active.len() >= 3 && active.iter().any(|slot| engine.seq_pos(slot.seq) >= 4096);
         let want_multi_ubt = runtime_spec_enabled
             && engine.supports_multi_spec()

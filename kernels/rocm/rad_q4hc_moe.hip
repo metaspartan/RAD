@@ -1872,7 +1872,7 @@ int rad_llm_shared_gate_res_hc_inject(hipStream_t s, const float* norm_buf, cons
 }
 
 int rad_llm_hc_inject_group_rmsnorm_q8(hipStream_t s, float* streams, const float* delta, const float* inject_g, const float* w_norm, float* norm_buf, void* q8_out, int n_embd, int hc_mult, int b, float eps, int write_q8) {
-    if (b >= 64 && hc_mult == 4 && (n_embd & 31) == 0 && n_embd <= 4096) {
+    if (b >= 32 && hc_mult == 4 && (n_embd & 31) == 0 && n_embd <= 4096) {
         rad_llm_hc4_inject_rmsnorm_q8_k<<<dim3(b), dim3(256), 0, s>>>(nullptr, nullptr, delta, nullptr, streams, inject_g, w_norm, norm_buf, reinterpret_cast<q8_1_blk_qm*>(q8_out), n_embd, b, eps, write_q8, 0);
         return 0;
     }
@@ -1882,7 +1882,7 @@ int rad_llm_hc_inject_group_rmsnorm_q8(hipStream_t s, float* streams, const floa
 
 int rad_llm_shared_gate_res_hc_inject_group_rmsnorm_q8(hipStream_t s, const float* norm_in, const float* gate_w, const float* sh_out, const float* moe_accum, float* streams, const float* inject_g, const float* w_next, float* next_norm_buf, void* q8_out, int n_embd, int hc_mult, int b, float eps, int write_q8) {
     if ((n_embd & 3) != 0 || hc_mult > 4) return 1;
-    if (b >= 64 && hc_mult == 4 && (n_embd & 31) == 0 && n_embd <= 4096) {
+    if (b >= 32 && hc_mult == 4 && (n_embd & 31) == 0 && n_embd <= 4096) {
         rad_llm_hc4_inject_rmsnorm_q8_k<<<dim3(b), dim3(256), 0, s>>>(norm_in, gate_w, sh_out, moe_accum, streams, inject_g, w_next, next_norm_buf, reinterpret_cast<q8_1_blk_qm*>(q8_out), n_embd, b, eps, write_q8, 1);
         return 0;
     }

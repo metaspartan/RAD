@@ -197,6 +197,7 @@ pub struct UBTreeDrafter {
     pub eps: f32,
     pub max_ctx: usize,
     pub ctx_len: usize,
+    inj_chunk: usize,
     swa_windows: Vec<i32>,
     d_causal_anc: DevBuf,
     fc: GpuLinear,
@@ -474,7 +475,7 @@ impl UBTreeDrafter {
             });
         }
 
-        let inj_chunk = 256usize;
+        let inj_chunk = if total_b > (24usize << 30) { 1024usize } else { 256usize };
         let n_cap = target_layer_ids.len().max(1);
         let q_dim = n_head * dh;
         let kv_dim = n_head_kv * dh;
@@ -514,6 +515,7 @@ impl UBTreeDrafter {
             eps,
             max_ctx: kv_cap,
             ctx_len: 0,
+            inj_chunk,
             swa_windows,
             d_causal_anc,
             fc,
@@ -618,9 +620,9 @@ impl UBTreeDrafter {
         let q_dim = self.n_head * self.dh;
         let kv_dim = self.n_head_kv * self.dh;
         let dyn_dim = 4 * (self.n_embd / self.conv_group_size.max(1)).max(1);
-        self.d_toks = dev_alloc(max_b.max(256) * 4)?;
-        self.d_pos = dev_alloc(max_b.max(256) * 4)?;
-        self.d_kv_pos = dev_alloc(max_b.max(256) * 4)?;
+        self.d_toks = dev_alloc(max_b.max(self.inj_chunk) * 4)?;
+        self.d_pos = dev_alloc(max_b.max(self.inj_chunk) * 4)?;
+        self.d_kv_pos = dev_alloc(max_b.max(self.inj_chunk) * 4)?;
         self.x = dev_alloc(max_b * self.n_embd * 4)?;
         self.x_norm = dev_alloc(max_b * self.n_embd * 4)?;
         self.x_conv = dev_alloc(max_b * self.n_embd * 4)?;
@@ -711,7 +713,7 @@ impl UBTreeDrafter {
         let inj_q8 = matches!(self.layers[0].wk.fmt, LinearFormat::Q4_0 | LinearFormat::Q8_0);
         let mut off = 0usize;
         while off < n_tok {
-            let chunk = (n_tok - off).min(256);
+            let chunk = (n_tok - off).min(self.inj_chunk);
             let src_ptr = unsafe { cap_dev.add(off * feat_dim) };
             let pos_ids: Vec<i32> = (0..chunk).map(|i| (pos0 + off + i) as i32).collect();
             let pb = unsafe { std::slice::from_raw_parts(pos_ids.as_ptr() as *const u8, chunk * 4) };
@@ -778,7 +780,7 @@ impl UBTreeDrafter {
         let n_embd_i = self.n_embd as i32;
         let mut off = 0usize;
         while off < n_tok {
-            let chunk = (n_tok - off).min(256);
+            let chunk = (n_tok - off).min(self.inj_chunk);
             let slice = &concat_feats[off * feat_dim..(off + chunk) * feat_dim];
             let raw = unsafe { std::slice::from_raw_parts(slice.as_ptr() as *const u8, slice.len() * 4) };
             dev_copy_from(&mut self.inj_feats, raw, Some(s))?;
@@ -972,7 +974,7 @@ impl UBTreeDrafter {
         let n_embd_i = self.n_embd as i32;
         let mut off = 0usize;
         while off < n_tok {
-            let chunk = (n_tok - off).min(256);
+            let chunk = (n_tok - off).min(self.inj_chunk);
             let slice = &concat_feats[off * feat_dim..(off + chunk) * feat_dim];
             let raw = unsafe { std::slice::from_raw_parts(slice.as_ptr() as *const u8, slice.len() * 4) };
             dev_copy_from(&mut self.inj_feats, raw, Some(s))?;

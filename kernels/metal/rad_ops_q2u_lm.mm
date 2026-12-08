@@ -282,6 +282,8 @@ static inline int q2u_mtl_gdn_state_f16() {
     return v;
 }
 
+extern "C" int rad_llm_gqa_tree_dpos_multi(hipStream_t, const float*, const uint16_t* const*, const uint16_t* const*, const int*, const int*, const int*, const uint64_t*, float*, const int*, int, int, int, int, int, int, float, int) { return 1; }
+
 extern "C" int rad_llm_qk_norm_rope_kv_multi(
     hipStream_t s, float* q, float* k, const float* v, const float* q_norm_w, const float* k_norm_w,
     uint16_t* const* kc_ptrs, uint16_t* const* vc_ptrs, const int* offsets, const int* lengths, const int* cap_ctxs,
@@ -616,3 +618,4 @@ extern "C" int rad_llm_lm_head_screen_sample(
 }
 
 extern "C" int rad_llm_bf16_suppress(int) { return 0; }
+extern "C" void rad_llm_qsa_kmx_invalidate(const void*) {}
