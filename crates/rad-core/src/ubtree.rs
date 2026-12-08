@@ -241,6 +241,7 @@ pub struct UBTreeDrafter {
     multi_cap_users: usize,
     h_pred_multi: Option<DevBuf>,
     d_multi_ptrs: DevBuf,
+    d_multi_ptrs_seqs: Vec<usize>,
     multi_draft_graphs: Vec<(Vec<usize>, usize, usize, rad_hip::CapturedGraph)>,
     multi_draft_warmed: Vec<(Vec<usize>, usize, usize)>,
     multi_draft_failed: Vec<(Vec<usize>, usize, usize)>,
@@ -560,6 +561,7 @@ impl UBTreeDrafter {
             multi_cap_users: 1,
             h_pred_multi: None,
             d_multi_ptrs: dev_alloc((n_layers * 32).max(32) * 8)?,
+            d_multi_ptrs_seqs: Vec::new(),
             multi_draft_graphs: Vec::new(),
             multi_draft_warmed: Vec::new(),
             multi_draft_failed: Vec::new(),
@@ -647,6 +649,7 @@ impl UBTreeDrafter {
             df2.d_best_b = dev_alloc(cap.max(16) * 4)?;
         }
         self.extra_slots = slots;
+        self.d_multi_ptrs_seqs.clear();
         self.extra_max_ctx = slot_ctx;
         self.multi_cap_users = cap;
         self.draft_graph = None;

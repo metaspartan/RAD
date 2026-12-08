@@ -48,6 +48,7 @@ pub struct StdTreeState {
     pub d_prev_offs: DevBuf,
     pub d_prev_accs: DevBuf,
     pub d_multi_ptrs: DevBuf,
+    pub d_multi_ptrs_seqs: Vec<usize>,
     pub sc_saved: Vec<ShortConvTreeSaved>,
     pub last_pos0: usize,
     pub last_b1_roll: bool,
@@ -357,6 +358,7 @@ impl StandardLlm {
             d_prev_offs: dev_alloc(16 * 4)?,
             d_prev_accs: dev_alloc(16 * 4)?,
             d_multi_ptrs: dev_alloc((self.layers.len() * 64 + self.ple.as_ref().map(|p| p.layers.len()).unwrap_or(0) * 16).max(64) * 8)?,
+            d_multi_ptrs_seqs: Vec::new(),
             sc_saved,
             last_pos0: 0,
             last_b1_roll: false,
@@ -570,6 +572,7 @@ impl StandardLlm {
         let all_moe_gpu = self.layers.iter().all(|l| !matches!(l.ffn, StdFfn::Moe(_)));
         let screen_in_body = sample_cfg.is_none() && self.can_screen_lm_head(b);
         let can_graph = !cfg!(target_os = "macos")
+            && self.tp_world <= 1
             && b <= 32
             && !has_shortconv
             && all_moe_gpu
@@ -619,6 +622,10 @@ impl StandardLlm {
         }
         if !ran_graph {
             screened_done = self.enqueue_verify_body(s, b, pos0, target_layer_ids, false, screen_in_body, roll_mode)?;
+        }
+        if !self.has_lm_head {
+            unsafe { rad_hip::hipStreamSynchronize(s); }
+            return Ok(vec![0i32; b]);
         }
         let vocab = self.cfg.vocab_size;
         let st = self.tree_state.as_ref().unwrap();
@@ -1266,6 +1273,7 @@ impl StandardLlm {
                 }
             }
             let mut hc_ffn_q8_ready = false;
+            if self.tp_world > 1 { self.maybe_tp_allreduce(s, self.proj_out.ptr as *mut f32, b * n_embd, (li * 2) as u32)?; }
             let want_ffn_q8 = ffn_needs_q8 || matches!(layer.ffn, StdFfn::MoeStacked(_));
             if let Some(ref hc) = self.hc {
                 hc_ffn_q8_ready = hc.post_attn_pre_ffn(s, li, &self.proj_out, &self.norm_buf, self.xq_buf.ptr, b, self.cfg.rms_eps, self.cfg.norm_weight_offset, want_ffn_q8 && !ffn_rot_in)?;
@@ -1386,7 +1394,7 @@ impl StandardLlm {
                             self.rot_buf.ptr as *mut f32, self.gate_buf.ptr as *mut f32, self.up_buf.ptr as *mut f32,
                             self.act_buf.ptr as *mut f32, self.xq_buf.ptr, self.proj_out.ptr as *mut f32, b, act_i,
                         )?;
-                        if let (Some(ref sg), Some(ref hc)) = (&moe.shared_gate, &self.hc) {
+                        if self.tp_world <= 1 { if let (Some(ref sg), Some(ref hc)) = (&moe.shared_gate, &self.hc) {
                             let can_fuse_next = li + 1 < self.layers.len() && (use_block_input_tap || !target_layer_ids.contains(&li)) && self.ple.as_ref().map_or(true, |p| p.layer_slot_idx(li + 1).is_none());
                             if can_fuse_next && hc.try_post_ffn_shared_moe_next_norm(s, li, &self.norm_buf, sg, &self.proj_out, &self.moe_accum, self.xq_buf.ptr, b, self.cfg.rms_eps) {
                                 hc_post_ffn_done = true;
@@ -1394,7 +1402,7 @@ impl StandardLlm {
                             } else if hc.try_post_ffn_shared_moe(s, li, &self.norm_buf, sg, &self.proj_out, &self.moe_accum, b) {
                                 hc_post_ffn_done = true;
                             }
-                        }
+                        } }
                         if !hc_post_ffn_done {
                             if let Some(ref sg) = moe.shared_gate {
                                 crate::arch::q4hc::apply_shared_expert_gate_dev(s, &self.norm_buf, sg, &self.proj_out, n_embd, b)?;
@@ -1405,6 +1413,7 @@ impl StandardLlm {
                 }
             }
 
+            if !hc_post_ffn_done && self.tp_world > 1 { self.maybe_tp_allreduce(s, self.proj_out.ptr as *mut f32, b * n_embd, (li * 2 + 1) as u32)?; }
             if let Some(ref hc) = self.hc {
                 if !hc_post_ffn_done {
                     hc.post_sublayer(s, li, true, &self.proj_out, b)?;
@@ -1439,6 +1448,7 @@ impl StandardLlm {
             }
         }
 
+        if !self.has_lm_head { return Ok(false); }
         let skip_out_norm = self.hc.as_ref().map(|h| h.out_norm.is_some()).unwrap_or(false);
         let head_needs_q8 = match &self.lm_head {
             Some(head) => matches!(head.fmt, LinearFormat::Q4_0 | LinearFormat::Q8_0),
@@ -1452,22 +1462,7 @@ impl StandardLlm {
         let base_head_ptr = if skip_out_norm {
             self.cur.ptr as *const f32
         } else {
-            unsafe {
-                ops_ext::rad_llm_post_res_rmsnorm_q8(
-                    s,
-                    self.cur.ptr as *mut f32,
-                    std::ptr::null(),
-                    std::ptr::null(),
-                    self.out_norm.ptr as *const f32,
-                    self.norm_buf.ptr as *mut f32,
-                    self.xq_buf.ptr,
-                    n_embd_i,
-                    b as i32,
-                    self.cfg.rms_eps,
-                    self.cfg.norm_weight_offset,
-                    head_fuse_q8,
-                );
-            }
+            unsafe { ops_ext::rad_llm_post_res_rmsnorm_q8(s, self.cur.ptr as *mut f32, std::ptr::null(), std::ptr::null(), self.out_norm.ptr as *const f32, self.norm_buf.ptr as *mut f32, self.xq_buf.ptr, n_embd_i, b as i32, self.cfg.rms_eps, self.cfg.norm_weight_offset, head_fuse_q8); }
             self.norm_buf.ptr as *const f32
         };
         let head_x_ptr = if self.rot_lm_head {

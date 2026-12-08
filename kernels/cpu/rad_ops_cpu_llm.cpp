@@ -1259,5 +1259,9 @@ RAD_API int rad_llm_ple_conv_commit_multi(void*, const float*, const int*, float
 RAD_API int rad_llm_ple_conv_add_tree_multi(void*, const float*, const float*, const float*, const float* const*, const int*, const int*, const int*, float*, int, int, int, int, int) { return 1; }
 RAD_API int rad_llm_qsa_prep_k_multi(void*, const float*, const float*, uint16_t* const*, uint16_t* const*, const int*, const int*, const int*, const int*, int, int, int, int, int, float, float, int, float) { return 1; }
 RAD_API int rad_llm_multi_dev_ptrs_supported() { return 0; }
+RAD_API int rad_llm_moe_ep_mask(void*, int* d_itop, float* d_wtop, int total_pairs, int exp_start, int exp_count) {
+    for (int i = 0; i < total_pairs; ++i) { int e = d_itop[i]; if (e >= exp_start && e < exp_start + exp_count) d_itop[i] = e - exp_start; else { d_itop[i] = -1; d_wtop[i] = 0.0f; } }
+    return 0;
+}
 
 }

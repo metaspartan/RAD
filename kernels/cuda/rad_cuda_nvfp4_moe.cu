@@ -193,6 +193,7 @@ __global__ void cu_moe_gu_act_nvfp4_b1_k(
     if (pair >= b_cnt * topk) return;
     int tok = pair / topk;
     int eid = d_itop[pair];
+    if (eid < 0) return;
 
     __shared__ float sm_e4m3[256];
     __shared__ float sm_e2m1[16];
@@ -275,6 +276,7 @@ __global__ void cu_moe_dn_nvfp4_b1_k(
     for (int k = 0; k < topk; ++k) {
         int pair = tok * topk + k;
         int eid = d_itop[pair];
+        if (eid < 0) continue;
         float wt = d_wtop[pair] * s2_down[eid];
         const uint8_t* wd_r = w_down_exps + (size_t)eid * ebytes + (size_t)row * rbytes;
         const uint8_t* sd_r = wd_r + (size_t)(n_ff >> 1);
@@ -1795,10 +1797,27 @@ static uint8_t* nv_grow_u8(uint8_t*& ptr, size_t& cap, size_t need) {
     ptr = nullptr; cap = 0; return nullptr;
 }
 
+__global__ void cu_moe_ep_mask_k(int* __restrict__ d_itop, float* __restrict__ d_wtop, int total_pairs, int exp_start, int exp_count) {
+    int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= total_pairs) return;
+    int e = d_itop[i];
+    if (e >= exp_start && e < exp_start + exp_count) {
+        d_itop[i] = e - exp_start;
+    } else {
+        d_itop[i] = -1;
+        d_wtop[i] = 0.0f;
+    }
+}
+
 extern "C" {
 
 __half* rad_cuda_moe_get_slots_f16(void* s_v, int total_pairs, int n_embd, int topk);
 void rad_cuda_moe_slot_reduce_f16(void* s_v, const __half* slots_f16, float* out_f32, int n_embd, int topk, int b_cnt);
+
+int rad_llm_moe_ep_mask(void* s_v, int* d_itop, float* d_wtop, int total_pairs, int exp_start, int exp_count) {
+    cu_moe_ep_mask_k<<<dim3((total_pairs + 255) / 256), dim3(256), 0, (cudaStream_t)s_v>>>(d_itop, d_wtop, total_pairs, exp_start, exp_count);
+    return 0;
+}
 
 int rad_llm_moe_nvfp4_supported() {
     return 1;
@@ -1906,12 +1925,16 @@ int rad_llm_moe_dn_grouped_nvfp4(
 {
     rad_cu_moe_slots_clear();
     cudaStream_t s = (cudaStream_t)s_v;
+    bool is_ep = (n_exp < 0);
+    if (is_ep) n_exp = -n_exp;
     int gy = (n_exp < total_pairs) ? n_exp : total_pairs;
-    bool use_atomic = nv_use_atomic_prefill() && total_pairs >= 1024;
+    bool use_atomic = (is_ep && total_pairs < 1024) || (!is_ep && nv_use_atomic_prefill() && total_pairs >= 1024);
     __half* slots_ptr = use_atomic ? nullptr : rad_cuda_moe_get_slots_f16(s_v, total_pairs, n_embd, topk);
     if (slots_ptr == nullptr) {
         int b_tok = (topk > 0) ? (total_pairs / topk) : total_pairs;
         cudaMemsetAsync(out_f32, 0, (size_t)b_tok * (size_t)n_embd * sizeof(float), s);
+    } else if (is_ep) {
+        cudaMemsetAsync(slots_ptr, 0, (size_t)total_pairs * (size_t)n_embd * sizeof(__half), s);
     }
     bool use_aq = g_nvf4_act_ready;
     g_nvf4_act_ready = false;
@@ -1921,7 +1944,7 @@ int rad_llm_moe_dn_grouped_nvfp4(
         int b16_lim = (n_exp * 4 > 128) ? (n_exp * 4) : 128;
         if (nv_use_bn128() && total_pairs >= 4096 && nv_has_sm120()) {
             if (use_aq && (n_embd & 127) == 0) {
-                use_fp8_slots = (slots_ptr != nullptr && n_embd == 2048 && topk == 8 && rad_cu_moe_slots_can_defer(out_f32) != 0 && nv_use_slots_fp8());
+                use_fp8_slots = (!is_ep && slots_ptr != nullptr && n_embd == 2048 && topk == 8 && rad_cu_moe_slots_can_defer(out_f32) != 0 && nv_use_slots_fp8());
                 cu_moe_dn_wmma_nvfp4_n128_k<<<dim3((n_embd + 127) / 128, gy), dim3(256), 0, s>>>(
                     w_down_exps, s2_down, g_nvf4_aq, g_nvf4_as, d_wtop,
                     d_act_exps, d_exp_offsets, d_exp_pairs, d_n_act,
@@ -1953,7 +1976,7 @@ int rad_llm_moe_dn_grouped_nvfp4(
     }
     if (slots_ptr != nullptr) {
         int b_tok = total_pairs / topk;
-        if (b_tok >= 128 && n_embd == 2048 && topk == 8 && rad_cu_moe_slots_defer(out_f32, slots_ptr, use_fp8_slots ? -topk : topk) == 0) {
+        if (!is_ep && b_tok >= 128 && n_embd == 2048 && topk == 8 && rad_cu_moe_slots_defer(out_f32, slots_ptr, use_fp8_slots ? -topk : topk) == 0) {
             return 0;
         }
         rad_cuda_moe_slot_reduce_f16(s_v, slots_ptr, out_f32, n_embd, topk, b_tok);

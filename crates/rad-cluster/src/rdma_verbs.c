@@ -115,16 +115,17 @@ void* rad_cluster_rdma_init(const uint8_t* local_ipv4, size_t buf_bytes, RadClus
     r->rcq = ibv_create_cq(r->ctx, 64, NULL, NULL, 0);
     if (!r->pd || !r->scq || !r->rcq) goto fail;
 
-    if (posix_memalign((void**)&r->send_buf, 4096, buf_bytes) != 0 ||
-        posix_memalign((void**)&r->recv_buf, 4096, buf_bytes) != 0) {
+    size_t alloc_bytes = buf_bytes * 2u;
+    if (posix_memalign((void**)&r->send_buf, 4096, alloc_bytes) != 0 ||
+        posix_memalign((void**)&r->recv_buf, 4096, alloc_bytes) != 0) {
         goto fail;
     }
-    memset(r->send_buf, 0, buf_bytes);
-    memset(r->recv_buf, 0, buf_bytes);
+    memset(r->send_buf, 0, alloc_bytes);
+    memset(r->recv_buf, 0, alloc_bytes);
 
     int access = IBV_ACCESS_LOCAL_WRITE | IBV_ACCESS_REMOTE_WRITE | IBV_ACCESS_REMOTE_READ;
-    r->send_mr = ibv_reg_mr(r->pd, r->send_buf, buf_bytes, access);
-    r->recv_mr = ibv_reg_mr(r->pd, r->recv_buf, buf_bytes, access);
+    r->send_mr = ibv_reg_mr(r->pd, r->send_buf, alloc_bytes, access);
+    r->recv_mr = ibv_reg_mr(r->pd, r->recv_buf, alloc_bytes, access);
     if (!r->send_mr || !r->recv_mr) goto fail;
 
     struct ibv_qp_init_attr qia;
@@ -234,8 +235,10 @@ int rad_cluster_rdma_exchange(void* handle, uint32_t n_bytes, uint32_t tag, uint
         if (swc.status != IBV_WC_SUCCESS) return -3;
     }
 
+    uint64_t slot = r->seq & 1ULL;
+    size_t slot_off = (size_t)slot * r->buf_bytes;
     struct ibv_sge sge;
-    sge.addr = (uint64_t)(uintptr_t)r->send_buf;
+    sge.addr = (uint64_t)(uintptr_t)(r->send_buf + slot_off);
     sge.length = n_bytes;
     sge.lkey = r->send_mr->lkey;
 
@@ -249,7 +252,7 @@ int rad_cluster_rdma_exchange(void* handle, uint32_t n_bytes, uint32_t tag, uint
     wr.opcode = IBV_WR_RDMA_WRITE_WITH_IMM;
     wr.send_flags = IBV_SEND_SIGNALED | ((n_bytes <= 512u) ? IBV_SEND_INLINE : 0);
     wr.imm_data = tag;
-    wr.wr.rdma.remote_addr = r->remote_addr;
+    wr.wr.rdma.remote_addr = r->remote_addr + (uint64_t)slot_off;
     wr.wr.rdma.rkey = r->remote_rkey;
     if (ibv_post_send(r->qp, &wr, &bad_wr) != 0) return -2;
     r->pending_send = 1;
@@ -260,7 +263,7 @@ int rad_cluster_rdma_exchange(void* handle, uint32_t n_bytes, uint32_t tag, uint
     while (ibv_poll_cq(r->rcq, 1, &wc) == 0) {
         if ((++spins & 0xFFFFu) == 0) {
             if (t0 == 0) t0 = now_ns();
-            else if (now_ns() - t0 > 15000000000ULL) return -5;
+            else if (now_ns() - t0 > 60000000000ULL) return -5;
         }
     }
     if (wc.status != IBV_WC_SUCCESS) return -4;
@@ -276,12 +279,15 @@ int rad_cluster_rdma_exchange(void* handle, uint32_t n_bytes, uint32_t tag, uint
 
 uint8_t* rad_cluster_rdma_send_ptr(void* handle) {
     RadClusterRdmaCtx* r = (RadClusterRdmaCtx*)handle;
-    return r ? r->send_buf : NULL;
+    if (!r) return NULL;
+    return r->send_buf + (size_t)(r->seq & 1ULL) * r->buf_bytes;
 }
 
 uint8_t* rad_cluster_rdma_recv_ptr(void* handle) {
     RadClusterRdmaCtx* r = (RadClusterRdmaCtx*)handle;
-    return r ? r->recv_buf : NULL;
+    if (!r) return NULL;
+    uint64_t prev = (r->seq > 0ULL) ? ((r->seq - 1ULL) & 1ULL) : 0ULL;
+    return r->recv_buf + (size_t)prev * r->buf_bytes;
 }
 
 void rad_cluster_rdma_close(void* handle) {

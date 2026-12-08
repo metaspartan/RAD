@@ -139,6 +139,8 @@ pub struct StandardLlm {
     pub(super) stacked_moe_scratch: Option<q4hc::StackedMoeScratch>,
     pub(super) looped: Option<crate::arch::looped::LoopedQwen4State>,
     pub(super) prefill_cap: Option<crate::arch::prefix_cache::PrefillDevCap>,
+    pub tp_world: usize,
+    pub(super) tp_ar: std::sync::Mutex<Option<Box<dyn FnMut(&mut [f32], u32) -> Result<()> + Send>>>,
 }
 
 unsafe impl Send for StandardLlm {}
@@ -769,6 +771,8 @@ impl StandardLlm {
             stacked_moe_scratch,
             looped: None,
             prefill_cap: None,
+            tp_world: 1,
+            tp_ar: std::sync::Mutex::new(None),
         };
         #[cfg(target_os = "macos")]
         model.prepack_q2_weights();
@@ -1193,7 +1197,7 @@ impl StandardLlm {
         let mut hc_next_norm_done = false;
         let mut hc_bf16_on = false;
         let use_block_input_tap = self.use_hc_block_input_tap();
-        let allow_hc_bf16 = b >= 64 && self.looped.is_none() && (use_block_input_tap || (capture_layers.is_none() && self.prefill_cap.is_none())) && allreduce.is_none() && (2..self.layers.len()).all(|k| self.ple.as_ref().map_or(true, |p| p.layer_slot_idx(self.layer_offset + k).is_none()));
+        let allow_hc_bf16 = b >= 64 && self.tp_world <= 1 && self.looped.is_none() && (use_block_input_tap || (capture_layers.is_none() && self.prefill_cap.is_none())) && allreduce.is_none() && (2..self.layers.len()).all(|k| self.ple.as_ref().map_or(true, |p| p.layer_slot_idx(self.layer_offset + k).is_none()));
         if let Some(ref hc) = self.hc { hc.clear_prefill_bf16(s); }
         let visits = self.build_visit_schedule();
         for &(li, pass) in &visits {
@@ -1628,9 +1632,7 @@ impl StandardLlm {
                         mla_a.wo.matmul(s, self.attn_out.ptr as *const f32, self.xq_buf.ptr, self.proj_out.ptr as *mut f32, b)?;
                     }
                 }
-                if let Some(ref mut ar) = allreduce {
-                    Self::allreduce_proj_out(s, &mut self.proj_out, &mut self.ar_host_buf, b * self.cfg.n_embd, (global_li * 2) as u32, *ar)?;
-                }
+                if let Some(ref mut ar) = allreduce { Self::allreduce_proj_out(s, &mut self.proj_out, &mut self.ar_host_buf, b * self.cfg.n_embd, (global_li * 2) as u32, *ar)?; } else if self.tp_world > 1 { self.maybe_tp_allreduce(s, self.proj_out.ptr as *mut f32, b * self.cfg.n_embd, (global_li * 2) as u32)?; }
                 let pan_ptr = layer.post_attn_norm.as_ref().map(|d| d.ptr as *const f32).unwrap_or(std::ptr::null());
                 let ffn_needs_q8 = match &layer.ffn {
                     StdFfn::Dense(mlp) => matches!(mlp.w_gate.fmt, LinearFormat::Q4_0 | LinearFormat::Q8_0),
@@ -1896,7 +1898,7 @@ impl StandardLlm {
                             Self::run_dense_mlp_on(s, sh, self.hadamard.as_ref(), self.xq_buf.ptr, self.norm_buf.ptr as *const f32, self.rot_buf.ptr as *mut f32, self.gate_buf.ptr as *mut f32, self.up_buf.ptr as *mut f32, self.act_buf.ptr as *mut f32, self.xq_buf.ptr, self.proj_out.ptr as *mut f32, b, act_i)?;
                         }
                         if let (Some(ref sg), Some(ref hc)) = (&moe.shared_gate, &self.hc) {
-                            if allreduce.is_none() && self.layers[li].post_ffn_norm.is_none() {
+                            if allreduce.is_none() && self.tp_world <= 1 && self.layers[li].post_ffn_norm.is_none() {
                                 let need_cap_here = !use_block_input_tap && (capture_layers.as_ref().map_or(false, |c| c.iter().any(|(idx, _)| *idx == global_li + 1)) || self.prefill_cap.as_ref().map_or(false, |c| c.active && c.layer_ids.contains(&(global_li + 1))));
                                 let can_fuse_next = self.looped.is_none() && li + 1 < self.layers.len() && !need_cap_here && self.ple.as_ref().map_or(true, |p| p.layer_slot_idx(global_li + 1).is_none());
                                 if can_fuse_next && hc.try_post_ffn_shared_moe_next_norm(s, li, &self.norm_buf, sg, &self.proj_out, &self.moe_accum, self.xq_buf.ptr, b, self.cfg.rms_eps) {
@@ -1920,9 +1922,7 @@ impl StandardLlm {
             }
 
             if !hc_post_ffn_done {
-                if let Some(ref mut ar) = allreduce {
-                    Self::allreduce_proj_out(s, &mut self.proj_out, &mut self.ar_host_buf, b * self.cfg.n_embd, (global_li * 2 + 1) as u32, *ar)?;
-                }
+                if let Some(ref mut ar) = allreduce { Self::allreduce_proj_out(s, &mut self.proj_out, &mut self.ar_host_buf, b * self.cfg.n_embd, (global_li * 2 + 1) as u32, *ar)?; } else if self.tp_world > 1 { self.maybe_tp_allreduce(s, self.proj_out.ptr as *mut f32, b * self.cfg.n_embd, (global_li * 2 + 1) as u32)?; }
                 if allow_defer && li + 1 < self.layers.len() {
                     has_pending_res = true;
                     pending_post_ffn = self.layers[li]

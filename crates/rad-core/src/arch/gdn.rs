@@ -214,3 +214,61 @@ pub fn load_gdn_hf(
         v_grouped: true,
     })
 }
+
+pub fn load_gdn_hf_sharded(
+    src: &WeightSource,
+    cfg: &LlmConfig,
+    p: &str,
+    lin_fmt: LinearFormat,
+    wo_fmt: LinearFormat,
+    rank: usize,
+    world_size: usize,
+) -> Result<GdnAttn> {
+    let n_k_full = cfg.ssm_n_group.max(1);
+    let n_v_full = cfg.ssm_dt_rank.max(1);
+    let head_dim = cfg.ssm_state_size.max(128);
+    let d_conv = cfg.ssm_d_conv.max(4);
+    if n_k_full % world_size != 0 || n_v_full % world_size != 0 {
+        anyhow::bail!("GDN heads ({n_k_full}/{n_v_full}) not divisible by world_size={world_size}");
+    }
+    let nk_per = n_k_full / world_size;
+    let nv_per = n_v_full / world_size;
+    let k0 = rank * nk_per;
+    let k1 = k0 + nk_per;
+    let v0 = rank * nv_per;
+    let v1 = v0 + nv_per;
+    let q_dim = n_k_full * head_dim;
+    let q_r = (k0 * head_dim)..(k1 * head_dim);
+    let k_r = (q_dim + k0 * head_dim)..(q_dim + k1 * head_dim);
+    let v_r = (2 * q_dim + v0 * head_dim)..(2 * q_dim + v1 * head_dim);
+    let v_local_r = (v0 * head_dim)..(v1 * head_dim);
+    let lp = format!("{p}.linear_attn");
+    let a_log = src.load_f32(&format!("{lp}.A_log"))?;
+    let neg_exp_a: Vec<f32> = a_log[v0..v1].iter().map(|&v| -v.exp()).collect();
+    let ssm_a = upload_f32(&neg_exp_a)?;
+    let conv_full = src.load_f32(&format!("{lp}.conv1d.weight"))?;
+    let mut conv_sub = Vec::with_capacity((nk_per * 2 + nv_per) * head_dim * d_conv);
+    conv_sub.extend_from_slice(&conv_full[(q_r.start * d_conv)..(q_r.end * d_conv)]);
+    conv_sub.extend_from_slice(&conv_full[(k_r.start * d_conv)..(k_r.end * d_conv)]);
+    conv_sub.extend_from_slice(&conv_full[(v_r.start * d_conv)..(v_r.end * d_conv)]);
+    let conv_w = upload_f32(&conv_sub)?;
+    let qkv_slices = [q_r, k_r, v_r];
+    Ok(GdnAttn {
+        wqkv: src.load_linear_gpu_sliced(&format!("{lp}.in_proj_qkv.weight"), None, lin_fmt, Some(&qkv_slices), None, true)?,
+        wgate: src.load_linear_gpu_sliced(&format!("{lp}.in_proj_z.weight"), None, lin_fmt, Some(&[v_local_r.clone()]), None, true)?,
+        walpha: src.load_linear_gpu_sliced(&format!("{lp}.in_proj_a.weight"), None, LinearFormat::F32, Some(&[v0..v1]), None, true)?,
+        wbeta: src.load_linear_gpu_sliced(&format!("{lp}.in_proj_b.weight"), None, LinearFormat::F32, Some(&[v0..v1]), None, true)?,
+        conv_w,
+        ssm_a,
+        ssm_dt: src.load_f32_dev_slice(&format!("{lp}.dt_bias"), v0..v1)?,
+        ssm_norm: src.load_f32_dev(&format!("{lp}.norm.weight"))?,
+        wo: src.load_linear_gpu_sliced(&format!("{lp}.out_proj.weight"), None, wo_fmt, None, Some(v_local_r), rank == 0)?,
+        n_k_heads: nk_per,
+        n_v_heads: nv_per,
+        head_dim,
+        d_conv,
+        rot_in: false,
+        rot_o: false,
+        v_grouped: true,
+    })
+}

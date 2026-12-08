@@ -36,6 +36,7 @@ struct ShardCacheKey {
 struct LoadedWorkerShard {
     key: ShardCacheKey,
     llm: StandardLlm,
+    snaps: std::collections::HashMap<u64, rad_core::StdPrefixSnap>,
 }
 
 pub(crate) struct GpuClusterWorker {
@@ -125,6 +126,7 @@ impl ClusterRpcHandler for GpuClusterWorker {
             if let Some(ref mut cached) = *g {
                 if cached.key == key {
                     cached.llm.reset();
+                    cached.snaps.clear();
                     let resp = ShardLoadResp {
                         ok: true,
                         error: None,
@@ -184,7 +186,7 @@ impl ClusterRpcHandler for GpuClusterWorker {
             resp.load_ms,
             resp.resolved_path
         );
-        *self.state.lock().unwrap() = Some(LoadedWorkerShard { key, llm });
+        *self.state.lock().unwrap() = Some(LoadedWorkerShard { key, llm, snaps: std::collections::HashMap::new() });
         Ok(resp)
     }
 
@@ -192,8 +194,15 @@ impl ClusterRpcHandler for GpuClusterWorker {
         let mut g = self.state.lock().unwrap();
         if let Some(ref mut cached) = *g {
             cached.llm.reset();
+            cached.snaps.clear();
         }
         Ok(())
+    }
+
+    fn on_tp_cmd(&self, payload: &[u8], link: &mut WorkerLink) -> Result<()> {
+        let mut g = self.state.lock().unwrap();
+        let shard = g.as_mut().ok_or_else(|| anyhow!("worker has no model loaded"))?;
+        crate::tp_serve::exec_worker_tp_cmd(&mut shard.llm, &mut shard.snaps, payload, link)
     }
 
     fn on_tp_forward(&self, req: &TpForwardReq, link: &mut WorkerLink) -> Result<f64> {
@@ -590,9 +599,11 @@ pub(crate) fn run_cluster_e2e(opts: &CliOpts, rt: &ClusterRuntime, tok_path: &st
         }
         emitted.push(cur_tok as u32);
         let txt = tokenizer.decode(&emitted, true).unwrap_or_default();
-        if txt.len() > prev_len {
+        if txt.len() > prev_len && txt.is_char_boundary(prev_len) {
             print!("{}", &txt[prev_len..]);
             let _ = std::io::Write::flush(&mut std::io::stdout());
+            prev_len = txt.len();
+        } else if !txt.is_char_boundary(prev_len) {
             prev_len = txt.len();
         }
         if emitted.len() >= opts.max_tokens {

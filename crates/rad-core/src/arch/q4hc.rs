@@ -808,6 +808,8 @@ pub struct StackedMoeFfn {
     pub gguf_iq_types: Option<(u32, u32, u32)>,
     pub ssd_stream: Option<crate::weights::ssd_stream::SsdMoeLayer>,
     pub n_expert: usize,
+    pub exp_start: usize,
+    pub exp_count: usize,
     pub n_ff_exp: usize,
     pub shared: Option<DenseMlp>,
     pub shared_gate: Option<DevBuf>,
@@ -982,6 +984,8 @@ pub fn load_stacked_moe_gguf(
         gguf_iq_types,
         ssd_stream,
         n_expert,
+        exp_start: 0,
+        exp_count: n_expert,
         n_ff_exp,
         shared,
         shared_gate,
@@ -1116,6 +1120,85 @@ pub fn load_stacked_moe_hf(
         gguf_iq_types: None,
         ssd_stream: None,
         n_expert,
+        exp_start: 0,
+        exp_count: n_expert,
+        n_ff_exp,
+        shared,
+        shared_gate,
+    })
+}
+
+pub fn load_stacked_moe_hf_sharded(
+    src: &WeightSource,
+    cfg: &LlmConfig,
+    p: &str,
+    _li: usize,
+    lin_fmt: LinearFormat,
+    rank: usize,
+    world_size: usize,
+) -> Result<StackedMoeFfn> {
+    let router = src.load_linear_first_of(
+        &[&format!("{p}.mlp.gate.weight"), &format!("{p}.mlp.router.weight")],
+        &[&format!("{p}.mlp.gate.bias")],
+        LinearFormat::F32,
+    )?;
+    let router_bias = src
+        .first_existing(&[
+            &format!("{p}.mlp.gate.e_score_correction_bias"),
+            &format!("{p}.mlp.router.e_score_correction_bias"),
+        ])
+        .and_then(|n| src.load_f32_dev(n).ok());
+    let n_expert = if cfg.n_expert > 0 { cfg.n_expert } else { router.n_out };
+    let per_e = n_expert / world_size;
+    let exp_start = rank * per_e;
+    let exp_count = if rank + 1 == world_size { n_expert - exp_start } else { per_e };
+    let exp_pref = format!("{p}.mlp.experts");
+    let is_nv = unsafe { ops_ext::rad_llm_moe_nvfp4_supported() != 0 }
+        && src.has_tensor(&format!("{exp_pref}.0.gate_proj.weight_scale"))
+        && src.has_tensor(&format!("{exp_pref}.0.gate_proj.weight_scale_2"));
+    if !is_nv {
+        anyhow::bail!("TP/EP sharded HF MoE currently requires NVFP4 experts");
+    }
+    let (w_gate_exps, w_up_exps, w_down_exps, sg, su, sd, _, n_ff_exp, _) =
+        src.load_safetensors_experts_unfused_nvfp4_range(&exp_pref, exp_start, exp_count)?;
+    let shared = if src.has_tensor(&format!("{p}.mlp.shared_expert.gate_proj.weight")) {
+        let gn = format!("{p}.mlp.shared_expert.gate_proj.weight");
+        let un = format!("{p}.mlp.shared_expert.up_proj.weight");
+        let dn = format!("{p}.mlp.shared_expert.down_proj.weight");
+        let sh_ff = src.tensor_shape(&gn)?[0];
+        let per_ff = sh_ff / world_size;
+        let f0 = rank * per_ff;
+        let f1 = if rank + 1 == world_size { sh_ff } else { f0 + per_ff };
+        Some(DenseMlp {
+            w_gate: src.load_linear_gpu_sliced(&gn, None, lin_fmt, Some(&[f0..f1]), None, true)?,
+            w_up: src.load_linear_gpu_sliced(&un, None, lin_fmt, Some(&[f0..f1]), None, true)?,
+            w_down: src.load_linear_gpu_sliced(&dn, None, lin_fmt, None, Some(f0..f1), rank == 0)?,
+            rot_in: false,
+            rot_down: false,
+        })
+    } else {
+        None
+    };
+    let shared_gate = src
+        .first_existing(&[
+            &format!("{p}.mlp.shared_expert_gate.weight"),
+            &format!("{p}.mlp.shared_experts_gate.weight"),
+        ])
+        .and_then(|n| src.load_f32_dev(n).ok());
+    Ok(StackedMoeFfn {
+        router,
+        router_bias,
+        w_gate_exps,
+        w_up_exps,
+        w_down_exps,
+        w_gate_s2: Some(sg),
+        w_up_s2: Some(su),
+        w_down_s2: Some(sd),
+        gguf_iq_types: None,
+        ssd_stream: None,
+        n_expert,
+        exp_start,
+        exp_count,
         n_ff_exp,
         shared,
         shared_gate,
@@ -1168,8 +1251,20 @@ pub fn run_stacked_moe_routed(
             cfg.moe_router_scale,
         );
         if let (Some(sg), Some(su), Some(sd)) = (&moe.w_gate_s2, &moe.w_up_s2, &moe.w_down_s2) {
-            if b >= group_min_b && moe.n_expert <= 1024 {
-                let total_pairs = (b as i32) * topk;
+            let is_ep = moe.exp_count < moe.n_expert;
+            let local_n_exp = moe.exp_count as i32;
+            let total_pairs = (b as i32) * topk;
+            if is_ep {
+                ops_ext::rad_llm_moe_ep_mask(
+                    s,
+                    sc.d_itop.ptr as *mut i32,
+                    sc.d_wtop.ptr as *mut f32,
+                    total_pairs,
+                    moe.exp_start as i32,
+                    local_n_exp,
+                );
+            }
+            if b >= group_min_b && local_n_exp <= 1024 {
                 ops_ext::rad_llm_moe_group_experts(
                     s,
                     sc.d_itop.ptr as *const i32,
@@ -1177,7 +1272,7 @@ pub fn run_stacked_moe_routed(
                     sc.d_exp_offsets.ptr as *mut i32,
                     sc.d_exp_pairs.ptr as *mut i32,
                     sc.d_n_act.ptr as *mut i32,
-                    moe.n_expert as i32,
+                    local_n_exp,
                     total_pairs,
                 );
                 ops_ext::rad_llm_moe_gu_act_grouped_nvfp4(
@@ -1195,7 +1290,7 @@ pub fn run_stacked_moe_routed(
                     moe.n_ff_exp as i32,
                     n_embd,
                     topk,
-                    moe.n_expert as i32,
+                    local_n_exp,
                     total_pairs,
                     act_i,
                 );
@@ -1213,7 +1308,7 @@ pub fn run_stacked_moe_routed(
                     n_embd,
                     moe.n_ff_exp as i32,
                     topk,
-                    moe.n_expert as i32,
+                    if is_ep { -local_n_exp } else { local_n_exp },
                     total_pairs,
                 );
             } else {

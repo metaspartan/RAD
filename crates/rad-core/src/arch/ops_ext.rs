@@ -1620,4 +1620,5 @@ extern "C" {
         norm_offset: f32,
     ) -> i32;
     pub fn rad_llm_multi_dev_ptrs_supported() -> i32;
+    pub fn rad_llm_moe_ep_mask(s: HipStream, d_itop: *mut i32, d_wtop: *mut f32, total_pairs: i32, exp_start: i32, exp_count: i32) -> i32;
 }

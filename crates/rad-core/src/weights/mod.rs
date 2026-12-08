@@ -1418,12 +1418,22 @@ impl WeightSource {
         experts_prefix: &str,
         n_exp: usize,
     ) -> Result<(DevBuf, DevBuf, DevBuf, DevBuf, DevBuf, DevBuf, usize, usize, usize)> {
+        self.load_safetensors_experts_unfused_nvfp4_range(experts_prefix, 0, n_exp)
+    }
+
+    pub fn load_safetensors_experts_unfused_nvfp4_range(
+        &self,
+        experts_prefix: &str,
+        exp_start: usize,
+        exp_count: usize,
+    ) -> Result<(DevBuf, DevBuf, DevBuf, DevBuf, DevBuf, DevBuf, usize, usize, usize)> {
         let st = match self {
             Self::Safetensors { st, .. } => st,
             _ => anyhow::bail!("load_safetensors_experts_unfused_nvfp4 requires safetensors"),
         };
+        let n_exp = exp_count;
         let load_proj = |proj: &str| -> Result<(DevBuf, DevBuf, usize, usize)> {
-            let p0 = format!("{experts_prefix}.0.{proj}");
+            let p0 = format!("{experts_prefix}.{exp_start}.{proj}");
             let (t0, _) = st.tensor_bytes(&format!("{p0}.weight"))?;
             let n_out = t0.shape[0];
             let n_in = t0.shape[1] * 2;
@@ -1449,7 +1459,7 @@ impl WeightSource {
                     cur += take;
                     sc.spawn(move || -> Result<()> {
                         for i in 0..take {
-                            let ei = start + i;
+                            let ei = exp_start + start + i;
                             let pref = format!("{experts_prefix}.{ei}.{proj}");
                             let (_, wb) = st.tensor_bytes(&format!("{pref}.weight"))?;
                             let (_, s1b) = st.tensor_bytes(&format!("{pref}.weight_scale"))?;

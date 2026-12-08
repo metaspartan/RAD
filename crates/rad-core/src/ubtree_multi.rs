@@ -368,7 +368,7 @@ impl UBTreeDrafter {
             && n_users >= 2
             && n_users <= 16
             && self.dh <= 256;
-        if use_dev_ptrs {
+        if use_dev_ptrs && self.d_multi_ptrs_seqs.as_slice() != seqs {
             let mut host_ptrs = vec![0u64; (self.layers.len() * 32).max(32)];
             for li in 0..self.layers.len() {
                 let base = li * 32;
@@ -380,6 +380,8 @@ impl UBTreeDrafter {
             }
             let raw = unsafe { std::slice::from_raw_parts(host_ptrs.as_ptr() as *const u8, host_ptrs.len() * 8) };
             dev_copy_from(&mut self.d_multi_ptrs, raw, Some(s))?;
+            self.d_multi_ptrs_seqs.clear();
+            self.d_multi_ptrs_seqs.extend_from_slice(seqs);
         }
         let is_contig = seqs.iter().enumerate().all(|(i, &sq)| sq == i);
         let is_c4_sub = (seqs.len() == 3 && seqs.last().copied().unwrap_or(99) < 4)

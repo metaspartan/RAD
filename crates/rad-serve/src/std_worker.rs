@@ -9,6 +9,7 @@ use tokio::sync::mpsc;
 use crate::grammar::{sample_from_logits, JsonGrammarState, VocabGrammarTable};
 use crate::metrics::Metrics;
 use crate::prompt::{render_qwen3_tool_calls, render_qwen4_tool_calls, render_tool_defs_block};
+use crate::tp_serve::{tp_exec, tp_exec_unit, tp_snap_key, TpCmd, TpCoordinator};
 use crate::types::{ChatMessage, GenEvent, GenJob};
 use crate::ui_state::UiTelemetry;
 
@@ -469,7 +470,9 @@ pub(crate) fn run_standard_worker(
     model_name: String,
     mut rx: mpsc::UnboundedReceiver<GenJob>,
     ready_tx: std::sync::mpsc::SyncSender<()>,
+    tp: Option<TpCoordinator>,
 ) {
+    let tp_ref = tp.as_ref();
     let want_seqs = std::env::var("RAD_STD_MAX_SEQS")
         .ok()
         .and_then(|s| s.parse::<usize>().ok())
@@ -481,7 +484,7 @@ pub(crate) fn run_standard_worker(
         && engine.supports_suffix_spec()
         && (reload_spec.use_spec || force_suffix)
         && std::env::var("RAD_SUFFIX_SPEC").map(|v| v != "0").unwrap_or(true);
-    let max_seqs = engine.enable_multi(want_seqs).unwrap_or(1);
+    let max_seqs = tp_exec(tp_ref, || TpCmd::EnableMulti { max_seqs: want_seqs }, || engine.enable_multi(want_seqs)).unwrap_or(1);
     if max_seqs > 1 && engine.supports_multi_spec() {
         if let Some(ref mut dr) = ubtree {
             let _ = dr.enable_multi(max_seqs);
@@ -490,9 +493,12 @@ pub(crate) fn run_standard_worker(
     if engine.max_batch >= 128 && engine.max_ctx > 130 && !cfg!(target_os = "macos") {
         let wn = if engine.max_batch >= 4096 && engine.max_ctx > 8200 { 8192usize } else { engine.max_batch.min(4096).min(engine.max_ctx.saturating_sub(2)) };
         let warm_toks = vec![1i32; wn];
-        if let Ok(t0) = engine.prefill_seq(0, &warm_toks) { let _ = engine.step_seq(0, t0); engine.reset_seq(0); }
+        if let Ok(t0) = tp_exec(tp_ref, || TpCmd::PrefillSeq { seq: 0, tokens: warm_toks.clone() }, || engine.prefill_seq(0, &warm_toks)) {
+            let _ = tp_exec(tp_ref, || TpCmd::StepSeq { seq: 0, tok: t0 }, || engine.step_seq(0, t0));
+            tp_exec_unit(tp_ref, || TpCmd::ResetSeq { seq: 0 }, || engine.reset_seq(0));
+        }
     }
-    if max_seqs >= 4 && engine.cfg.n_expert >= 64 {
+    if max_seqs >= 4 && engine.cfg.n_expert >= 64 && tp_ref.is_none() {
         engine.warm_multi_graphs(&[4, 8]);
         if let Some(ref mut dr) = ubtree {
             engine.warm_multi_verify_graphs(dr, &[(2, 2), (3, 2), (4, 2), (2, 6), (3, 6), (4, 6), (5, 4), (6, 4), (7, 4), (8, 4)]);
@@ -512,7 +518,7 @@ pub(crate) fn run_standard_worker(
     let mut pending: Vec<GenJob> = Vec::new();
     let mut sys_snaps: Vec<PrefixEntry> = Vec::new();
     let mut last_snap: Option<PrefixEntry> = None;
-    let mflash = loaded.as_ref().and_then(|b| crate::mflash_hook::open_mflash_for_std(&reload_spec.model_path, &b.engine, b.ubtree.is_some(), b.mtp.is_some()));
+    let mflash = if tp_ref.is_some() { None } else { loaded.as_ref().and_then(|b| crate::mflash_hook::open_mflash_for_std(&reload_spec.model_path, &b.engine, b.ubtree.is_some(), b.mtp.is_some())) };
     let mut suffix_corpus: Option<SuffixCorpus> = SuffixCorpus::from_env();
     let mut suffix_stats = AdaptiveSuffixStats::new();
     let mut last_active = Instant::now();
@@ -558,10 +564,10 @@ pub(crate) fn run_standard_worker(
                     ui.set_prefix_cache_stats(0, 0);
                 }
                 let rt = ui.get_settings();
-                let should_unload = ui.take_llm_unload()
+                let should_unload = tp_ref.is_none() && (ui.take_llm_unload()
                     || (loaded.is_some()
                         && rt.smart_unload_enabled
-                        && last_active.elapsed().as_secs() >= rt.idle_unload_secs.max(15));
+                        && last_active.elapsed().as_secs() >= rt.idle_unload_secs.max(15)));
                 if should_unload && loaded.take().is_some() {
                     sys_snaps.clear();
                     last_snap = None;
@@ -682,7 +688,7 @@ pub(crate) fn run_standard_worker(
                 metrics.requests_prefilling.store(take_n as i64, Ordering::Relaxed);
                 for (idx, j) in jobs.iter().enumerate() { ui.on_slot_prefill_start(seqs[idx], j.endpoint, j.prompt_ids.len(), j.max_tokens); }
                 let prompt_slices: Vec<&[i32]> = jobs.iter().map(|j| j.prompt_ids.as_slice()).collect();
-                match engine.prefill_multi_seqs(&seqs, &prompt_slices, if want_ubt_batch { ubtree.as_mut() } else { None }) {
+                match tp_exec(tp_ref, || TpCmd::PrefillMulti { seqs: seqs.clone(), prompts: jobs.iter().map(|j| j.prompt_ids.clone()).collect() }, || engine.prefill_multi_seqs(&seqs, &prompt_slices, if want_ubt_batch { ubtree.as_mut() } else { None })) {
                     Ok(first_toks) => {
                         let pp_s = tp.elapsed().as_secs_f64();
                         let pp_ms = pp_s * 1000.0;
@@ -713,7 +719,7 @@ pub(crate) fn run_standard_worker(
                     }
                     Err(_) => {
                         metrics.requests_prefilling.store(0, Ordering::Relaxed);
-                        for sq in seqs { engine.reset_seq(sq); free_seqs.push(sq); }
+                        for sq in seqs { tp_exec_unit(tp_ref, || TpCmd::ResetSeq { seq: sq }, || engine.reset_seq(sq)); free_seqs.push(sq); }
                         for j in jobs.into_iter().rev() { pending.insert(0, j); }
                     }
                 }
@@ -742,7 +748,7 @@ pub(crate) fn run_standard_worker(
                 if last_snap.as_ref().map(|l| l.target.kv_in_place).unwrap_or(false) {
                     last_snap = None;
                 }
-                match engine.eval_prompt_logprobs(&job.prompt_ids) {
+                match tp_exec(tp_ref, || TpCmd::EvalLogprobs { tokens: job.prompt_ids.clone() }, || engine.eval_prompt_logprobs(&job.prompt_ids)) {
                     Ok((lps, first_tok)) => {
                         let pp_s = tp.elapsed().as_secs_f64();
                         let pp_ms = pp_s * 1000.0;
@@ -761,7 +767,7 @@ pub(crate) fn run_standard_worker(
                     }
                 }
                 metrics.requests_prefilling.store(0, Ordering::Relaxed);
-                engine.reset_seq(seq);
+                tp_exec_unit(tp_ref, || TpCmd::ResetSeq { seq }, || engine.reset_seq(seq));
                 free_seqs.push(seq);
                 continue;
             }
@@ -791,7 +797,7 @@ pub(crate) fn run_standard_worker(
                         crate::mflash_hook::mflash_try_promote(mflash.as_ref(), &mut sys_snaps, job.cache_salt, &job.prompt_ids, false, true);
                     }
                     if let Some(hit) = pick_prefix_entry(&sys_snaps, &last_snap, &job.prompt_ids, false, true, job.cache_salt, true) {
-                        if engine.restore_prefix_snapshot(&hit.target).is_ok() {
+                        if tp_exec(tp_ref, || TpCmd::RestoreSnap { id: tp_snap_key(&hit.target.tokens, hit.target.kv_in_place) }, || engine.restore_prefix_snapshot(&hit.target)).is_ok() {
                             if let Some(ref us) = hit.ubt {
                                 if dr.restore_prefix_snapshot(us).is_ok() {
                                     start_pos = hit.target.tokens.len();
@@ -820,7 +826,7 @@ pub(crate) fn run_standard_worker(
                     None
                 };
                 let turn_cp = turn_cp_raw.filter(|&cp| cp > start_pos && Some(cp) != cp_pos);
-                match engine.prefill_from_pos_with_ubtree(dr, &job.prompt_ids, start_pos, cp_pos, turn_cp) {
+                match tp_exec(tp_ref, || TpCmd::PrefillFromPos { tokens: job.prompt_ids.clone(), start_pos, cp_pos, turn_cp }, || engine.prefill_from_pos_with_ubtree(dr, &job.prompt_ids, start_pos, cp_pos, turn_cp)) {
                     Ok((t_arg, saved_cp, saved_turn)) => {
                         if let Some((ts, us)) = saved_cp {
                             push_sys_snap(&mut sys_snaps, PrefixEntry { salt: job.cache_salt, target: ts, mtp: None, ubt: Some(us) }, mflash.as_ref());
@@ -840,7 +846,7 @@ pub(crate) fn run_standard_worker(
                                 .map(|l| job.cache_salt != 0 || prompt_n >= 1024 || l.target.tokens.len() < 4096)
                                 .unwrap_or(true);
                             if keep_last {
-                                if let Ok(ts) = engine.save_prefix_snapshot_ext(&job.prompt_ids, std::ptr::null(), true) {
+                                if let Ok(ts) = tp_exec(tp_ref, || TpCmd::SaveSnap { tokens: job.prompt_ids.clone(), kv_in_place: true }, || engine.save_prefix_snapshot_ext(&job.prompt_ids, std::ptr::null(), true)) {
                                     let us = dr.save_prefix_snapshot_in_place(prompt_n);
                                     last_snap = Some(PrefixEntry { salt: job.cache_salt, target: ts, mtp: None, ubt: Some(us) });
                                 }
@@ -874,7 +880,7 @@ pub(crate) fn run_standard_worker(
                         metrics.requests_prefilling.store(0, Ordering::Relaxed);
                         ui.on_slot_error(seq, &msg);
                         let _ = job.tx.send(GenEvent::Error(msg));
-                        engine.reset_seq(seq);
+                        tp_exec_unit(tp_ref, || TpCmd::ResetSeq { seq }, || engine.reset_seq(seq));
                         free_seqs.push(seq);
                         continue;
                     }
@@ -888,7 +894,7 @@ pub(crate) fn run_standard_worker(
                         crate::mflash_hook::mflash_try_promote(mflash.as_ref(), &mut sys_snaps, job.cache_salt, &job.prompt_ids, true, false);
                     }
                     if let Some(hit) = pick_prefix_entry(&sys_snaps, &last_snap, &job.prompt_ids, true, false, job.cache_salt, true) {
-                        if engine.restore_prefix_snapshot(&hit.target).is_ok() {
+                        if tp_exec(tp_ref, || TpCmd::RestoreSnap { id: tp_snap_key(&hit.target.tokens, hit.target.kv_in_place) }, || engine.restore_prefix_snapshot(&hit.target)).is_ok() {
                             if let Some(ref ms) = hit.mtp {
                                 if md.restore_prefix_snapshot(ms).is_ok() {
                                     start_pos = hit.target.tokens.len();
@@ -918,7 +924,7 @@ pub(crate) fn run_standard_worker(
                     None
                 };
                 let turn_cp = turn_cp_raw.filter(|&cp| cp > start_pos && Some(cp) != cp_pos);
-                match engine.prefill_from_pos_with_mtp(Some(md), &job.prompt_ids, start_pos, prev_hid.as_deref(), cp_pos, turn_cp) {
+                match tp_exec(tp_ref, || TpCmd::PrefillFromPos { tokens: job.prompt_ids.clone(), start_pos, cp_pos, turn_cp }, || engine.prefill_from_pos_with_mtp(Some(md), &job.prompt_ids, start_pos, prev_hid.as_deref(), cp_pos, turn_cp)) {
                     Ok((t_arg, d_last_hid, saved_cp, saved_turn)) => {
                         if let Some((ts, ms)) = saved_cp {
                             push_sys_snap(&mut sys_snaps, PrefixEntry { salt: job.cache_salt, target: ts, mtp: ms, ubt: None }, mflash.as_ref());
@@ -939,7 +945,7 @@ pub(crate) fn run_standard_worker(
                                 .unwrap_or(true);
                             if keep_last {
                                 if let (Ok(ts), Ok(ms)) = (
-                                    engine.save_prefix_snapshot_ext(&job.prompt_ids, d_last_hid.ptr as *const f32, true),
+                                    tp_exec(tp_ref, || TpCmd::SaveSnap { tokens: job.prompt_ids.clone(), kv_in_place: true }, || engine.save_prefix_snapshot_ext(&job.prompt_ids, d_last_hid.ptr as *const f32, true)),
                                     md.save_prefix_snapshot(prompt_n.saturating_sub(1)),
                                 ) {
                                     last_snap = Some(PrefixEntry { salt: job.cache_salt, target: ts, mtp: Some(ms), ubt: None });
@@ -976,7 +982,7 @@ pub(crate) fn run_standard_worker(
                         metrics.requests_prefilling.store(0, Ordering::Relaxed);
                         ui.on_slot_error(seq, &msg);
                         let _ = job.tx.send(GenEvent::Error(msg));
-                        engine.reset_seq(seq);
+                        tp_exec_unit(tp_ref, || TpCmd::ResetSeq { seq }, || engine.reset_seq(seq));
                         free_seqs.push(seq);
                         continue;
                     }
@@ -987,7 +993,7 @@ pub(crate) fn run_standard_worker(
                     crate::mflash_hook::mflash_try_promote(mflash.as_ref(), &mut sys_snaps, job.cache_salt, &job.prompt_ids, false, false);
                 }
                 if let Some(hit) = pick_prefix_entry(&sys_snaps, &last_snap, &job.prompt_ids, false, false, job.cache_salt, true) {
-                    if engine.restore_prefix_snapshot(&hit.target).is_ok() {
+                    if tp_exec(tp_ref, || TpCmd::RestoreSnap { id: tp_snap_key(&hit.target.tokens, hit.target.kv_in_place) }, || engine.restore_prefix_snapshot(&hit.target)).is_ok() {
                         start_pos = hit.target.tokens.len();
                         cached_n = start_pos;
                         metrics.prefix_cache_hits_total.fetch_add(1, Ordering::Relaxed);
@@ -1007,7 +1013,7 @@ pub(crate) fn run_standard_worker(
                     None
                 };
                 let turn_cp = turn_cp_raw.filter(|&cp| cp > start_pos && Some(cp) != cp_pos);
-                match engine.prefill_from_pos_with_mtp(None, &job.prompt_ids, start_pos, None, cp_pos, turn_cp) {
+                match tp_exec(tp_ref, || TpCmd::PrefillFromPos { tokens: job.prompt_ids.clone(), start_pos, cp_pos, turn_cp }, || engine.prefill_from_pos_with_mtp(None, &job.prompt_ids, start_pos, None, cp_pos, turn_cp)) {
                     Ok((t, d_last_hid, saved_cp, saved_turn)) => {
                         if let Some((ts, ms)) = saved_cp {
                             push_sys_snap(&mut sys_snaps, PrefixEntry { salt: job.cache_salt, target: ts, mtp: ms, ubt: None }, mflash.as_ref());
@@ -1016,7 +1022,7 @@ pub(crate) fn run_standard_worker(
                             crate::mflash_hook::mflash_store_raw(mflash.as_ref(), job.cache_salt, &ts, None, None);
                             last_snap = Some(PrefixEntry { salt: job.cache_salt, target: ts, mtp: None, ubt: None });
                         } else if turn_cp_raw.is_none() && prompt_n >= 128 && prompt_n <= 262144 {
-                            if let Ok(ts) = engine.save_prefix_snapshot_ext(&job.prompt_ids, d_last_hid.ptr as *const f32, true) {
+                            if let Ok(ts) = tp_exec(tp_ref, || TpCmd::SaveSnap { tokens: job.prompt_ids.clone(), kv_in_place: true }, || engine.save_prefix_snapshot_ext(&job.prompt_ids, d_last_hid.ptr as *const f32, true)) {
                                 last_snap = Some(PrefixEntry { salt: job.cache_salt, target: ts, mtp: None, ubt: None });
                             }
                         }
@@ -1027,7 +1033,7 @@ pub(crate) fn run_standard_worker(
                         metrics.requests_prefilling.store(0, Ordering::Relaxed);
                         ui.on_slot_error(seq, &msg);
                         let _ = job.tx.send(GenEvent::Error(msg));
-                        engine.reset_seq(seq);
+                        tp_exec_unit(tp_ref, || TpCmd::ResetSeq { seq }, || engine.reset_seq(seq));
                         free_seqs.push(seq);
                         continue;
                     }
@@ -1058,7 +1064,7 @@ pub(crate) fn run_standard_worker(
                         } else {
                             true
                         };
-                        if (ubt_ok || hit.target.tokens.len() >= 256) && engine.restore_prefix_seq(seq, &hit.target).is_ok() {
+                        if (ubt_ok || hit.target.tokens.len() >= 256) && tp_exec(tp_ref, || TpCmd::RestoreSnapSeq { seq, id: tp_snap_key(&hit.target.tokens, hit.target.kv_in_place) }, || engine.restore_prefix_seq(seq, &hit.target)).is_ok() {
                             start_pos = hit.target.tokens.len();
                             cached_n = start_pos;
                             ubt_restored = ubt_ok && want_ubt_seq;
@@ -1099,7 +1105,7 @@ pub(crate) fn run_standard_worker(
                     let mut off = start_pos;
                     while off < prompt_n {
                         let end = (off + engine.max_batch).min(prompt_n);
-                        match engine.prefill_seq_chunk_with_ubtree(seq, dr, &job.prompt_ids[off..end], off, prompt_n, end == prompt_n) {
+                        match tp_exec(tp_ref, || TpCmd::PrefillChunk { seq, tokens: job.prompt_ids[off..end].to_vec(), pos0: off, is_last: end == prompt_n }, || engine.prefill_seq_chunk_with_ubtree(seq, dr, &job.prompt_ids[off..end], off, prompt_n, end == prompt_n)) {
                             Ok(Some(t)) => last_t = Ok(t),
                             Ok(None) => {}
                             Err(e) => { last_t = Err(e); break; }
@@ -1115,7 +1121,7 @@ pub(crate) fn run_standard_worker(
                     let mut off = start_pos;
                     while off < prompt_n {
                         let end = (off + engine.max_batch).min(prompt_n);
-                        match engine.prefill_seq_chunk(seq, &job.prompt_ids[off..end], off, end == prompt_n) {
+                        match tp_exec(tp_ref, || TpCmd::PrefillChunk { seq, tokens: job.prompt_ids[off..end].to_vec(), pos0: off, is_last: end == prompt_n }, || engine.prefill_seq_chunk(seq, &job.prompt_ids[off..end], off, end == prompt_n)) {
                             Ok(Some(t)) => last_t = Ok(t),
                             Ok(None) => {}
                             Err(e) => { last_t = Err(e); break; }
@@ -1124,7 +1130,7 @@ pub(crate) fn run_standard_worker(
                     }
                     last_t
                 } else {
-                    engine.prefill_seq(seq, &job.prompt_ids)
+                    tp_exec(tp_ref, || TpCmd::PrefillSeq { seq, tokens: job.prompt_ids.clone() }, || engine.prefill_seq(seq, &job.prompt_ids))
                 };
                 match res {
                     Ok(t) => {
@@ -1155,7 +1161,7 @@ pub(crate) fn run_standard_worker(
                         metrics.requests_prefilling.store(0, Ordering::Relaxed);
                         ui.on_slot_error(seq, &msg);
                         let _ = job.tx.send(GenEvent::Error(msg));
-                        engine.reset_seq(seq);
+                        tp_exec_unit(tp_ref, || TpCmd::ResetSeq { seq }, || engine.reset_seq(seq));
                         free_seqs.push(seq);
                         continue;
                     }
@@ -1238,9 +1244,9 @@ pub(crate) fn run_standard_worker(
             let is_last = end == prompt_n;
             metrics.requests_prefilling.store(1, Ordering::Relaxed);
             let chunk_res = if pf.use_ubt && ubtree.is_some() {
-                engine.prefill_seq_chunk_with_ubtree(pf.seq, ubtree.as_mut().unwrap(), &pf.job.prompt_ids[pf.next_pos..end], pf.next_pos, prompt_n, is_last)
+                tp_exec(tp_ref, || TpCmd::PrefillChunk { seq: pf.seq, tokens: pf.job.prompt_ids[pf.next_pos..end].to_vec(), pos0: pf.next_pos, is_last }, || engine.prefill_seq_chunk_with_ubtree(pf.seq, ubtree.as_mut().unwrap(), &pf.job.prompt_ids[pf.next_pos..end], pf.next_pos, prompt_n, is_last))
             } else {
-                engine.prefill_seq_chunk(pf.seq, &pf.job.prompt_ids[pf.next_pos..end], pf.next_pos, is_last)
+                tp_exec(tp_ref, || TpCmd::PrefillChunk { seq: pf.seq, tokens: pf.job.prompt_ids[pf.next_pos..end].to_vec(), pos0: pf.next_pos, is_last }, || engine.prefill_seq_chunk(pf.seq, &pf.job.prompt_ids[pf.next_pos..end], pf.next_pos, is_last))
             };
             match chunk_res {
                 Ok(Some(t_arg)) => {
@@ -1296,7 +1302,7 @@ pub(crate) fn run_standard_worker(
                     metrics.requests_prefilling.store(0, Ordering::Relaxed);
                     ui.on_slot_error(pf.seq, &msg);
                     let _ = pf.job.tx.send(GenEvent::Error(msg));
-                    engine.reset_seq(pf.seq);
+                    tp_exec_unit(tp_ref, || TpCmd::ResetSeq { seq: pf.seq }, || engine.reset_seq(pf.seq));
                     free_seqs.push(pf.seq);
                 }
             }
@@ -1323,7 +1329,7 @@ pub(crate) fn run_standard_worker(
                 metrics.decode_us_total.fetch_add((dec_ms * 1000.0) as u64, Ordering::Relaxed);
                 ui.on_slot_finish(slot.seq, slot.job.req_uid, slot.job.endpoint, &model_name, slot.prompt_n, slot.cached_n, slot.emitted, slot.pp_ms, dec_ms, "stop");
                 let _ = slot.job.tx.send(GenEvent::Done { finish_reason: "stop", pred_n: slot.emitted, dec_ms });
-                engine.reset_seq(slot.seq);
+                tp_exec_unit(tp_ref, || TpCmd::ResetSeq { seq: slot.seq }, || engine.reset_seq(slot.seq));
                 free_seqs.push(slot.seq);
                 continue;
             }
@@ -1332,7 +1338,7 @@ pub(crate) fn run_standard_worker(
                 metrics.decode_us_total.fetch_add((dec_ms * 1000.0) as u64, Ordering::Relaxed);
                 ui.on_slot_finish(slot.seq, slot.job.req_uid, slot.job.endpoint, &model_name, slot.prompt_n, slot.cached_n, slot.emitted, slot.pp_ms, dec_ms, "cancelled");
                 let _ = slot.job.tx.send(GenEvent::Done { finish_reason: "cancelled", pred_n: slot.emitted, dec_ms });
-                engine.reset_seq(slot.seq);
+                tp_exec_unit(tp_ref, || TpCmd::ResetSeq { seq: slot.seq }, || engine.reset_seq(slot.seq));
                 free_seqs.push(slot.seq);
                 continue;
             }
@@ -1353,7 +1359,7 @@ pub(crate) fn run_standard_worker(
                 metrics.decode_us_total.fetch_add((dec_ms * 1000.0) as u64, Ordering::Relaxed);
                 ui.on_slot_finish(slot.seq, slot.job.req_uid, slot.job.endpoint, &model_name, slot.prompt_n, slot.cached_n, slot.emitted, slot.pp_ms, dec_ms, "stop");
                 let _ = slot.job.tx.send(GenEvent::Done { finish_reason: "stop", pred_n: slot.emitted, dec_ms });
-                engine.reset_seq(slot.seq);
+                tp_exec_unit(tp_ref, || TpCmd::ResetSeq { seq: slot.seq }, || engine.reset_seq(slot.seq));
                 free_seqs.push(slot.seq);
                 continue;
             }
@@ -1367,7 +1373,7 @@ pub(crate) fn run_standard_worker(
                 metrics.decode_us_total.fetch_add((dec_ms * 1000.0) as u64, Ordering::Relaxed);
                 ui.on_slot_finish(slot.seq, slot.job.req_uid, slot.job.endpoint, &model_name, slot.prompt_n, slot.cached_n, slot.emitted, slot.pp_ms, dec_ms, "length");
                 let _ = slot.job.tx.send(GenEvent::Done { finish_reason: "length", pred_n: slot.emitted, dec_ms });
-                engine.reset_seq(slot.seq);
+                tp_exec_unit(tp_ref, || TpCmd::ResetSeq { seq: slot.seq }, || engine.reset_seq(slot.seq));
                 free_seqs.push(slot.seq);
                 continue;
             }
@@ -1414,14 +1420,7 @@ pub(crate) fn run_standard_worker(
                         dr.draft_tree(slot.cur_tok, &mut engine, eff_nodes)?
                     };
                     let pos0 = engine.pos;
-                    let preds = engine.verify_ubtree_sampled(
-                        &prop.tokens,
-                        &prop.parents,
-                        &prop.depths,
-                        &prop.anc,
-                        &dr.target_layer_ids,
-                        sample_cfg,
-                    )?;
+                    let preds = tp_exec(tp_ref, || TpCmd::VerifyUbtree { tokens: prop.tokens.clone(), parents: prop.parents.clone(), depths: prop.depths.clone(), anc: prop.anc.clone() }, || engine.verify_ubtree_sampled(&prop.tokens, &prop.parents, &prop.depths, &prop.anc, &dr.target_layer_ids, sample_cfg))?;
                     let mut path: Vec<i32> = Vec::with_capacity(dr.block_size.max(prop.tokens.len()));
                     let mut extra: Vec<i32> = Vec::with_capacity(dr.block_size.max(prop.tokens.len()));
                     let mut cur = 0usize;
@@ -1451,7 +1450,7 @@ pub(crate) fn run_standard_worker(
                     if used_suffix {
                         dr.observe_suffix_verdict(&mut suffix_stats, extra.len());
                     }
-                    engine.commit_ubtree_async(&path)?;
+                    tp_exec(tp_ref, || TpCmd::CommitUbtree { path: path.clone() }, || engine.commit_ubtree_async(&path))?;
                     dr.inject_accepted_path_dev(&engine, &path, pos0)?;
                     dr.observe_tokens(&extra);
                     dr.observe_tokens(&[last_pred]);
@@ -1477,7 +1476,7 @@ pub(crate) fn run_standard_worker(
                             metrics.decode_us_total.fetch_add((dec_ms * 1000.0) as u64, Ordering::Relaxed);
                             ui.on_slot_finish(slot.seq, slot.job.req_uid, slot.job.endpoint, &model_name, slot.prompt_n, slot.cached_n, slot.emitted, slot.pp_ms, dec_ms, "cancelled");
                             let _ = slot.job.tx.send(GenEvent::Done { finish_reason: "cancelled", pred_n: slot.emitted, dec_ms });
-                            engine.reset_seq(slot.seq);
+                            tp_exec_unit(tp_ref, || TpCmd::ResetSeq { seq: slot.seq }, || engine.reset_seq(slot.seq));
                             free_seqs.push(slot.seq);
                             active.clear();
                         } else {
@@ -1490,7 +1489,7 @@ pub(crate) fn run_standard_worker(
                         let dec_ms = slot.started_at.elapsed().as_secs_f64() * 1000.0;
                         ui.on_slot_finish(slot.seq, slot.job.req_uid, slot.job.endpoint, &model_name, slot.prompt_n, slot.cached_n, slot.emitted, slot.pp_ms, dec_ms, "error");
                         let _ = slot.job.tx.send(GenEvent::Done { finish_reason: "error", pred_n: slot.emitted, dec_ms });
-                        engine.reset_seq(slot.seq);
+                        tp_exec_unit(tp_ref, || TpCmd::ResetSeq { seq: slot.seq }, || engine.reset_seq(slot.seq));
                         free_seqs.push(slot.seq);
                         active.clear();
                     }
@@ -1544,7 +1543,7 @@ pub(crate) fn run_standard_worker(
                     chain.push(slot.cur_tok);
                     chain.extend_from_slice(&drafts);
                     let pos0 = engine.pos;
-                    let preds = engine.verify_mtp_chain(&chain, sample_cfg)?;
+                    let preds = tp_exec(tp_ref, || TpCmd::VerifyMtp { chain: chain.clone() }, || engine.verify_mtp_chain(&chain, sample_cfg))?;
                     let mut n_acc = 1usize;
                     let mut extra = Vec::with_capacity(drafts.len());
                     for j in 0..drafts.len() {
@@ -1565,7 +1564,7 @@ pub(crate) fn run_standard_worker(
                     }
                     let last_pred = preds[n_acc - 1];
                     let path: Vec<i32> = (0..n_acc as i32).collect();
-                    engine.commit_ubtree_async(&path)?;
+                    tp_exec(tp_ref, || TpCmd::CommitUbtree { path: path.clone() }, || engine.commit_ubtree_async(&path))?;
                     let mut next_toks = Vec::with_capacity(n_acc);
                     for j in 0..(n_acc - 1) {
                         next_toks.push(drafts[j]);
@@ -1596,7 +1595,7 @@ pub(crate) fn run_standard_worker(
                             metrics.decode_us_total.fetch_add((dec_ms * 1000.0) as u64, Ordering::Relaxed);
                             ui.on_slot_finish(slot.seq, slot.job.req_uid, slot.job.endpoint, &model_name, slot.prompt_n, slot.cached_n, slot.emitted, slot.pp_ms, dec_ms, "cancelled");
                             let _ = slot.job.tx.send(GenEvent::Done { finish_reason: "cancelled", pred_n: slot.emitted, dec_ms });
-                            engine.reset_seq(slot.seq);
+                            tp_exec_unit(tp_ref, || TpCmd::ResetSeq { seq: slot.seq }, || engine.reset_seq(slot.seq));
                             free_seqs.push(slot.seq);
                             active.clear();
                         } else {
@@ -1609,7 +1608,7 @@ pub(crate) fn run_standard_worker(
                         let dec_ms = slot.started_at.elapsed().as_secs_f64() * 1000.0;
                         ui.on_slot_finish(slot.seq, slot.job.req_uid, slot.job.endpoint, &model_name, slot.prompt_n, slot.cached_n, slot.emitted, slot.pp_ms, dec_ms, "error");
                         let _ = slot.job.tx.send(GenEvent::Done { finish_reason: "error", pred_n: slot.emitted, dec_ms });
-                        engine.reset_seq(slot.seq);
+                        tp_exec_unit(tp_ref, || TpCmd::ResetSeq { seq: slot.seq }, || engine.reset_seq(slot.seq));
                         free_seqs.push(slot.seq);
                         active.clear();
                     }
@@ -1654,7 +1653,7 @@ pub(crate) fn run_standard_worker(
                     chain.push(slot.cur_tok);
                     chain.extend_from_slice(&drafts);
                     let pos0 = engine.pos;
-                    match engine.verify_mtp_chain(&chain, sample_cfg) {
+                    match tp_exec(tp_ref, || TpCmd::VerifyMtp { chain: chain.clone() }, || engine.verify_mtp_chain(&chain, sample_cfg)) {
                         Ok(preds) => {
                             let mut n_acc = 1usize;
                             let mut extra = Vec::with_capacity(drafts.len());
@@ -1673,12 +1672,12 @@ pub(crate) fn run_standard_worker(
                             }
                             let last_pred = preds[n_acc - 1];
                             let path: Vec<i32> = (0..n_acc as i32).collect();
-                            if let Err(e) = engine.commit_ubtree_async(&path) {
+                            if let Err(e) = tp_exec(tp_ref, || TpCmd::CommitUbtree { path: path.clone() }, || engine.commit_ubtree_async(&path)) {
                                 let _ = slot.job.tx.send(GenEvent::Error(format!("suffix commit error: {e}")));
                                 let dec_ms = slot.started_at.elapsed().as_secs_f64() * 1000.0;
                                 ui.on_slot_finish(slot.seq, slot.job.req_uid, slot.job.endpoint, &model_name, slot.prompt_n, slot.cached_n, slot.emitted, slot.pp_ms, dec_ms, "error");
                                 let _ = slot.job.tx.send(GenEvent::Done { finish_reason: "error", pred_n: slot.emitted, dec_ms });
-                                engine.reset_seq(slot.seq);
+                                tp_exec_unit(tp_ref, || TpCmd::ResetSeq { seq: slot.seq }, || engine.reset_seq(slot.seq));
                                 free_seqs.push(slot.seq);
                                 active.clear();
                                 continue;
@@ -1707,7 +1706,7 @@ pub(crate) fn run_standard_worker(
                                 metrics.decode_us_total.fetch_add((dec_ms * 1000.0) as u64, Ordering::Relaxed);
                                 ui.on_slot_finish(slot.seq, slot.job.req_uid, slot.job.endpoint, &model_name, slot.prompt_n, slot.cached_n, slot.emitted, slot.pp_ms, dec_ms, "cancelled");
                                 let _ = slot.job.tx.send(GenEvent::Done { finish_reason: "cancelled", pred_n: slot.emitted, dec_ms });
-                                engine.reset_seq(slot.seq);
+                                tp_exec_unit(tp_ref, || TpCmd::ResetSeq { seq: slot.seq }, || engine.reset_seq(slot.seq));
                                 free_seqs.push(slot.seq);
                                 active.clear();
                             } else {
@@ -1797,7 +1796,7 @@ pub(crate) fn run_standard_worker(
                     offsets.push(cur_off);
                     cur_off += chains[u].len();
                 }
-                let preds = engine.verify_multi_chains(&seqs, &chains, &dr.target_layer_ids, &sample_cfgs)?;
+                let preds = tp_exec(tp_ref, || TpCmd::VerifyMulti { seqs: seqs.clone(), chains: chains.clone() }, || engine.verify_multi_chains(&seqs, &chains, &dr.target_layer_ids, &sample_cfgs))?;
                 let mut acc_lens = Vec::with_capacity(n_u);
                 let mut acc_tokens: Vec<Vec<i32>> = Vec::with_capacity(n_u);
                 let mut extras: Vec<Vec<i32>> = Vec::with_capacity(n_u);
@@ -1826,7 +1825,7 @@ pub(crate) fn run_standard_worker(
                     acc_tokens.push(ch[..n_acc].to_vec());
                     extras.push(ex);
                 }
-                engine.commit_multi_chains_async(&seqs, &offsets, &acc_lens, &acc_tokens)?;
+                tp_exec(tp_ref, || TpCmd::CommitMulti { seqs: seqs.clone(), offsets: offsets.clone(), acc_lens: acc_lens.clone(), acc_tokens: acc_tokens.clone() }, || engine.commit_multi_chains_async(&seqs, &offsets, &acc_lens, &acc_tokens))?;
                 dr.inject_accepted_multi_dev(&engine, &seqs, &offsets, &acc_lens, &pos0s)?;
                 Ok((extras, last_preds))
             })();
@@ -1852,7 +1851,7 @@ pub(crate) fn run_standard_worker(
                             metrics.decode_us_total.fetch_add((dec_ms * 1000.0) as u64, Ordering::Relaxed);
                             ui.on_slot_finish(slot.seq, slot.job.req_uid, slot.job.endpoint, &model_name, slot.prompt_n, slot.cached_n, slot.emitted, slot.pp_ms, dec_ms, "cancelled");
                             let _ = slot.job.tx.send(GenEvent::Done { finish_reason: "cancelled", pred_n: slot.emitted, dec_ms });
-                            engine.reset_seq(slot.seq);
+                            tp_exec_unit(tp_ref, || TpCmd::ResetSeq { seq: slot.seq }, || engine.reset_seq(slot.seq));
                             free_seqs.push(slot.seq);
                         } else {
                             ui.on_slot_decode_progress(slot.seq, slot.emitted, engine.seq_pos(slot.seq), dec_ms, 1, round_acc);
@@ -1876,7 +1875,7 @@ pub(crate) fn run_standard_worker(
             active[0].ubtree_synced = false;
             active[0].mtp_synced = false;
             let slot = &mut active[0];
-            match engine.step_seq(slot.seq, slot.cur_tok) {
+            match tp_exec(tp_ref, || TpCmd::StepSeq { seq: slot.seq, tok: slot.cur_tok }, || engine.step_seq(slot.seq, slot.cur_tok)) {
                 Ok(t) => {
                     if slot.greedy {
                         slot.cur_tok = t;
@@ -1923,7 +1922,7 @@ pub(crate) fn run_standard_worker(
                     let dec_ms = slot.started_at.elapsed().as_secs_f64() * 1000.0;
                     ui.on_slot_finish(slot.seq, slot.job.req_uid, slot.job.endpoint, &model_name, slot.prompt_n, slot.cached_n, slot.emitted, slot.pp_ms, dec_ms, "error");
                     let _ = slot.job.tx.send(GenEvent::Done { finish_reason: "error", pred_n: slot.emitted, dec_ms });
-                    engine.reset_seq(slot.seq);
+                    tp_exec_unit(tp_ref, || TpCmd::ResetSeq { seq: slot.seq }, || engine.reset_seq(slot.seq));
                     free_seqs.push(slot.seq);
                     active.clear();
                 }
@@ -1936,7 +1935,7 @@ pub(crate) fn run_standard_worker(
             active.sort_unstable_by_key(|s| s.seq);
             let seqs: Vec<usize> = active.iter().map(|s| s.seq).collect();
             let toks: Vec<i32> = active.iter().map(|s| s.cur_tok).collect();
-            match engine.step_multi(&seqs, &toks) {
+            match tp_exec(tp_ref, || TpCmd::StepMulti { seqs: seqs.clone(), toks: toks.clone() }, || engine.step_multi(&seqs, &toks)) {
                 Ok(next_toks) => {
                     for (idx, (slot, t)) in active.iter_mut().zip(next_toks.into_iter()).enumerate() {
                         if slot.greedy {
@@ -1974,7 +1973,7 @@ pub(crate) fn run_standard_worker(
                         let dec_ms = slot.started_at.elapsed().as_secs_f64() * 1000.0;
                         ui.on_slot_finish(slot.seq, slot.job.req_uid, slot.job.endpoint, &model_name, slot.prompt_n, slot.cached_n, slot.emitted, slot.pp_ms, dec_ms, "error");
                         let _ = slot.job.tx.send(GenEvent::Done { finish_reason: "error", pred_n: slot.emitted, dec_ms });
-                        engine.reset_seq(slot.seq);
+                        tp_exec_unit(tp_ref, || TpCmd::ResetSeq { seq: slot.seq }, || engine.reset_seq(slot.seq));
                         free_seqs.push(slot.seq);
                     }
                 }

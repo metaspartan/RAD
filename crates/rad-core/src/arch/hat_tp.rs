@@ -26,7 +26,58 @@ pub struct StandardShardSpec {
     pub conv_count: usize,
 }
 
+static TP_AR_PINNED: std::sync::Mutex<Option<rad_hip::PinnedBuf>> = std::sync::Mutex::new(None);
+
 impl StandardLlm {
+    pub fn set_tp_allreduce(&mut self, hook: Option<Box<dyn FnMut(&mut [f32], u32) -> Result<()> + Send>>) {
+        *self.tp_ar.lock().unwrap() = hook;
+    }
+
+    pub(crate) fn maybe_tp_allreduce(&self, s: rad_hip::HipStream, dev_ptr: *mut f32, n: usize, tag: u32) -> Result<()> {
+        if self.tp_world <= 1 || n == 0 {
+            return Ok(());
+        }
+        let mut guard = self.tp_ar.lock().unwrap();
+        let Some(ref mut f) = *guard else {
+            return Ok(());
+        };
+        let need_bytes = n * 4;
+        let mut slot = TP_AR_PINNED.lock().unwrap();
+        if slot.as_ref().map(|b| b.len < need_bytes).unwrap_or(true) {
+            let alloc_bytes = need_bytes.max(64 * 1024);
+            *slot = Some(rad_hip::PinnedBuf::new(alloc_bytes).map_err(|rc| anyhow::anyhow!("tp_ar pinned alloc failed rc={rc}"))?);
+        }
+        let pb = slot.as_mut().unwrap();
+        let hptr = pb.ptr;
+        unsafe {
+            let rc1 = rad_hip::hipMemcpyAsync(
+                hptr,
+                dev_ptr as *const core::ffi::c_void,
+                need_bytes,
+                rad_hip::HIP_MEMCPY_DEVICE_TO_HOST,
+                s,
+            );
+            if rc1 != rad_hip::HIP_SUCCESS {
+                anyhow::bail!("tp_ar d2h failed rc={rc1}");
+            }
+            rad_hip::hipStreamSynchronize(s);
+        }
+        f(&mut pb.as_f32_slice_mut()[..n], tag)?;
+        unsafe {
+            let rc2 = rad_hip::hipMemcpyAsync(
+                dev_ptr as *mut core::ffi::c_void,
+                hptr as *const core::ffi::c_void,
+                need_bytes,
+                rad_hip::HIP_MEMCPY_HOST_TO_DEVICE,
+                s,
+            );
+            if rc2 != rad_hip::HIP_SUCCESS {
+                anyhow::bail!("tp_ar h2d failed rc={rc2}");
+            }
+        }
+        Ok(())
+    }
+
     pub(super) fn allreduce_proj_out(
         s: rad_hip::HipStream,
         proj_out: &mut DevBuf,
@@ -67,14 +118,19 @@ impl StandardLlm {
         let load_lm_head = if spec.is_tp { spec.rank == 0 } else { spec.rank + 1 == spec.world_size };
 
         if spec.is_tp {
-            if spec.q_head_count == 0 || spec.kv_head_count == 0 || spec.ff_col_count == 0 {
+            if spec.q_head_count == 0 || spec.kv_head_count == 0 || (cfg.n_expert == 0 && spec.ff_col_count == 0) {
                 anyhow::bail!("empty HAT-TP shard for rank {}", spec.rank);
             }
             cfg.n_head = spec.q_head_count;
             cfg.n_head_kv = spec.kv_head_count;
-            cfg.n_ff = spec.ff_col_count;
+            if spec.ff_col_count > 0 {
+                cfg.n_ff = spec.ff_col_count;
+            }
         }
-        let lin_fmt = if prefer_q4 { LinearFormat::Q4_0 } else { LinearFormat::Q8_0 };
+        let is_nvfp4_hf = !src.is_gguf()
+            && src.has_tensor(&format!("{}0.mlp.experts.0.gate_proj.weight_scale_2", cfg.layer_prefix))
+            && unsafe { ops_ext::rad_llm_moe_nvfp4_supported() != 0 };
+        let lin_fmt = if prefer_q4 && !is_nvfp4_hf { LinearFormat::Q4_0 } else { LinearFormat::Q8_0 };
         let wp = &cfg.weight_prefix;
         let emb_pref = format!("{wp}embed_tokens.weight");
         let emb_name = src
@@ -310,37 +366,46 @@ impl StandardLlm {
                 });
             } else {
                 let p = format!("{lp}{i}");
-                let gn = if src.has_tensor(&format!("{p}.mlp.gate_proj.weight")) {
-                    format!("{p}.mlp.gate_proj.weight")
+                let is_hc_layer = src.has_tensor(&format!("{p}.attn_hyper_connection.hc_norm.weight"));
+                let ffn = if is_moe && q4hc::has_stacked_moe_hf(&src, &cfg, &p, i) {
+                    if spec.is_tp {
+                        StdFfn::MoeStacked(q4hc::load_stacked_moe_hf_sharded(&src, &cfg, &p, i, lin_fmt, spec.rank, spec.world_size)?)
+                    } else {
+                        StdFfn::MoeStacked(q4hc::load_stacked_moe_hf(&src, &cfg, &p, i, lin_fmt)?)
+                    }
                 } else {
-                    format!("{p}.feed_forward.w1.weight")
-                };
-                let un = if src.has_tensor(&format!("{p}.mlp.up_proj.weight")) {
-                    format!("{p}.mlp.up_proj.weight")
-                } else {
-                    format!("{p}.feed_forward.w3.weight")
-                };
-                let dn = if src.has_tensor(&format!("{p}.mlp.down_proj.weight")) {
-                    format!("{p}.mlp.down_proj.weight")
-                } else {
-                    format!("{p}.feed_forward.w2.weight")
-                };
-                let ffn = if spec.is_tp {
-                    StdFfn::Dense(DenseMlp {
-                        w_gate: src.load_linear_gpu_sliced(&gn, None, lin_fmt, Some(&[ff_r.clone()]), None, true)?,
-                        w_up: src.load_linear_gpu_sliced(&un, None, lin_fmt, Some(&[ff_r.clone()]), None, true)?,
-                        w_down: src.load_linear_gpu_sliced(&dn, None, lin_fmt, None, Some(ff_r.clone()), keep_row_bias)?,
-                        rot_in: false,
-                        rot_down: false,
-                    })
-                } else {
-                    StdFfn::Dense(DenseMlp {
-                        w_gate: src.load_linear_gpu(&gn, None, lin_fmt)?,
-                        w_up: src.load_linear_gpu(&un, None, lin_fmt)?,
-                        w_down: src.load_linear_gpu(&dn, None, lin_fmt)?,
-                        rot_in: false,
-                        rot_down: false,
-                    })
+                    let gn = if src.has_tensor(&format!("{p}.mlp.gate_proj.weight")) {
+                        format!("{p}.mlp.gate_proj.weight")
+                    } else {
+                        format!("{p}.feed_forward.w1.weight")
+                    };
+                    let un = if src.has_tensor(&format!("{p}.mlp.up_proj.weight")) {
+                        format!("{p}.mlp.up_proj.weight")
+                    } else {
+                        format!("{p}.feed_forward.w3.weight")
+                    };
+                    let dn = if src.has_tensor(&format!("{p}.mlp.down_proj.weight")) {
+                        format!("{p}.mlp.down_proj.weight")
+                    } else {
+                        format!("{p}.feed_forward.w2.weight")
+                    };
+                    if spec.is_tp {
+                        StdFfn::Dense(DenseMlp {
+                            w_gate: src.load_linear_gpu_sliced(&gn, None, lin_fmt, Some(&[ff_r.clone()]), None, true)?,
+                            w_up: src.load_linear_gpu_sliced(&un, None, lin_fmt, Some(&[ff_r.clone()]), None, true)?,
+                            w_down: src.load_linear_gpu_sliced(&dn, None, lin_fmt, None, Some(ff_r.clone()), keep_row_bias)?,
+                            rot_in: false,
+                            rot_down: false,
+                        })
+                    } else {
+                        StdFfn::Dense(DenseMlp {
+                            w_gate: src.load_linear_gpu(&gn, None, lin_fmt)?,
+                            w_up: src.load_linear_gpu(&un, None, lin_fmt)?,
+                            w_down: src.load_linear_gpu(&dn, None, lin_fmt)?,
+                            rot_in: false,
+                            rot_down: false,
+                        })
+                    }
                 };
                 let attn = if src.has_tensor(&format!("{p}.conv.in_proj.weight")) {
                     let l_cache = cfg.conv_l_cache.max(3);
@@ -371,24 +436,33 @@ impl StandardLlm {
                             rot_o: false,
                         })
                     }
+                } else if src.has_tensor(&format!("{p}.linear_attn.in_proj_qkv.weight")) {
+                    if spec.is_tp {
+                        StdAttn::Gdn(gdn::load_gdn_hf_sharded(&src, &cfg, &p, lin_fmt, lin_fmt, spec.rank, spec.world_size)?)
+                    } else {
+                        StdAttn::Gdn(gdn::load_gdn_hf(&src, &cfg, &p, lin_fmt, lin_fmt)?)
+                    }
                 } else {
                     let qn = format!("{p}.self_attn.q_proj.weight");
                     let kn = format!("{p}.self_attn.k_proj.weight");
                     let vn = format!("{p}.self_attn.v_proj.weight");
                     let on = format!("{p}.self_attn.o_proj.weight");
+                    let q_shape = src.tensor_shape(&qn)?;
+                    let q_has_gate = q_shape[0] == full_n_head * dh * 2;
                     if spec.is_tp {
+                        let wq_slice = if q_has_gate { qg_r.clone() } else { q_r.clone() };
                         let attn_gate = if src.has_tensor(&format!("{p}.self_attn.gate_proj.weight")) {
                             Some(src.load_linear_gpu_sliced(&format!("{p}.self_attn.gate_proj.weight"), None, LinearFormat::F32, Some(&[ag_r.clone()]), None, true)?)
                         } else {
                             None
                         };
                         StdAttn::Gqa(GqaAttn {
-                            wq: src.load_linear_gpu_sliced(&qn, Some(&format!("{p}.self_attn.q_proj.bias")), lin_fmt, Some(&[q_r.clone()]), None, true)?,
+                            wq: src.load_linear_gpu_sliced(&qn, Some(&format!("{p}.self_attn.q_proj.bias")), lin_fmt, Some(&[wq_slice]), None, true)?,
                             wk: src.load_linear_gpu_sliced(&kn, Some(&format!("{p}.self_attn.k_proj.bias")), lin_fmt, Some(&[kv_r.clone()]), None, true)?,
                             wv: src.load_linear_gpu_sliced(&vn, Some(&format!("{p}.self_attn.v_proj.bias")), lin_fmt, Some(&[kv_r.clone()]), None, true)?,
                             wo: src.load_linear_gpu_sliced(&on, Some(&format!("{p}.self_attn.o_proj.bias")), lin_fmt, None, Some(q_r.clone()), keep_row_bias)?,
                             attn_gate,
-                            q_has_gate: false,
+                            q_has_gate,
                             rot_in: false,
                             rot_o: false,
                         })
@@ -414,7 +488,9 @@ impl StandardLlm {
                 };
                 let has_op_norm = src.has_tensor(&format!("{p}.operator_norm.weight"));
                 let has_pre_ff = src.has_tensor(&format!("{p}.pre_feedforward_layernorm.weight"));
-                let (post_attn_norm, ffn_norm) = if has_op_norm {
+                let (post_attn_norm, ffn_norm) = if is_hc_layer {
+                    (None, crate::weights::upload_f32(&vec![1.0f32; full_n_embd])?)
+                } else if has_op_norm {
                     (
                         if src.has_tensor(&format!("{p}.post_operator_norm.weight")) {
                             Some(src.load_f32_dev(&format!("{p}.post_operator_norm.weight"))?)
@@ -439,10 +515,14 @@ impl StandardLlm {
                     None
                 };
                 layers.push(StdLayer {
-                    attn_norm: src.load_f32_dev_first(&[
-                        &format!("{p}.input_layernorm.weight"),
-                        &format!("{p}.operator_norm.weight"),
-                    ])?,
+                    attn_norm: if is_hc_layer {
+                        crate::weights::upload_f32(&vec![1.0f32; full_n_embd])?
+                    } else {
+                        src.load_f32_dev_first(&[
+                            &format!("{p}.input_layernorm.weight"),
+                            &format!("{p}.operator_norm.weight"),
+                        ])?
+                    },
                     attn,
                     q_norm: if src.has_tensor(&format!("{p}.self_attn.q_norm.weight")) {
                         Some(src.load_f32_dev(&format!("{p}.self_attn.q_norm.weight"))?)
@@ -524,18 +604,17 @@ impl StandardLlm {
             }
         }
 
-        let max_batch = 512usize.min(max_ctx.max(64));
+        let max_batch = 4096usize.min(max_ctx.max(64));
         let q_dim = cfg.n_head * dh;
         let kv_dim = cfg.n_head_kv * dh;
         let max_ff = cfg.n_ff.max(cfg.n_ff_exp).max(cfg.n_ff_shared).max(cfg.n_ff_dense);
         let max_attn_out = q_dim.max(gdn_v_dim).max(max_sc_dim);
         let max_q8_dim = (full_n_embd * cfg.hc_mult.max(1)).max(max_attn_out).max(max_ff);
         let xq_bytes = max_batch * (max_q8_dim / 32) * 40;
-        let hc = if !spec.is_tp {
-            HcState::try_load_range(&src, &cfg, lin_fmt, max_batch, l_start, l_end, load_lm_head)?
-        } else {
-            None
-        };
+        let hc = HcState::try_load_range(&src, &cfg, lin_fmt, max_batch, l_start, l_end, load_lm_head)?;
+        let ple = crate::arch::ple::PleState::try_load(&src, &cfg, lin_fmt, max_batch)?;
+        let kv_map: Vec<usize> = (0..layers.len()).collect();
+        let qsa = crate::arch::qsa::QsaState::try_new(&src, &cfg, is_gguf, lp, l_start, layers.len(), &kv_map, kv.len(), max_ctx, max_batch)?;
         let has_stacked_moe = layers.iter().any(|l| matches!(l.ffn, StdFfn::MoeStacked(_)));
         let stacked_moe_scratch = if has_stacked_moe {
             Some(q4hc::StackedMoeScratch::new(max_batch, cfg.n_expert_used.max(1), cfg.n_ff_exp.max(32))?)
@@ -552,7 +631,7 @@ impl StandardLlm {
             }
         }
 
-        Ok(Self {
+        let model = Self {
             cur: dev_alloc(max_batch * full_n_embd * 4)?,
             norm_buf: dev_alloc(max_batch * full_n_embd * 4)?,
             rot_buf: dev_alloc(if hadamard.is_some() { max_batch * max_q8_dim * 4 } else { 16 })?,
@@ -601,8 +680,8 @@ impl StandardLlm {
             lm_head,
             hadamard,
             hc,
-            ple: None,
-            qsa: None,
+            ple,
+            qsa,
             inv_embd,
             rot_lm_head,
             layers,
@@ -612,7 +691,7 @@ impl StandardLlm {
             max_batch,
             stream,
             decode_graph: None,
-            graph_state: 0,
+            graph_state: if spec.is_tp { 3 } else { 0 },
             graph_capturing: false,
             #[cfg(target_os = "macos")]
             ane_prewarmed: false,
@@ -621,7 +700,16 @@ impl StandardLlm {
             stacked_moe_scratch,
             looped: None,
             prefill_cap: None,
-        })
+            tp_world: if spec.is_tp { spec.world_size } else { 1 },
+            tp_ar: std::sync::Mutex::new(None),
+        };
+        if spec.is_tp {
+            unsafe { ops_ext::rad_llm_bf16_suppress(2); }
+        }
+        if load_lm_head {
+            model.prewarm_q2u_lm_head();
+        }
+        Ok(model)
     }
 
     pub fn forward_tp_tokens(
@@ -910,6 +998,10 @@ impl StandardLlm {
     }
 
     pub(super) fn compute_last_logits_and_argmax(&mut self, last_idx: usize) -> Result<i32> {
+        if !self.has_lm_head {
+            unsafe { rad_hip::hipStreamSynchronize(self.stream) };
+            return Ok(0);
+        }
         self.enqueue_last_logits_and_argmax(last_idx)?;
         unsafe { rad_hip::hipStreamSynchronize(self.stream) };
         let mut tok = 0i32;
@@ -924,6 +1016,18 @@ impl StandardLlm {
         }
         self.reset();
         let n_tok = tokens.len();
+        if !self.has_lm_head {
+            let mut off = 0usize;
+            while off < n_tok {
+                let chunk = (n_tok - off).min(self.max_batch);
+                let pos_ids: Vec<i32> = (off..off + chunk).map(|i| i as i32).collect();
+                self.forward_chunk_ext(Some(&tokens[off..off + chunk]), None, &pos_ids, off, None, None, None)?;
+                self.pos = off + chunk;
+                off += chunk;
+            }
+            unsafe { rad_hip::hipStreamSynchronize(self.stream) };
+            return Ok((Vec::new(), 0));
+        }
         let vocab = self.cfg.vocab_size;
         let n_embd = self.cfg.n_embd;
         let n_embd_i = n_embd as i32;

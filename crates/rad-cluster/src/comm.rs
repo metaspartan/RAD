@@ -21,6 +21,7 @@ pub const OP_RESET_STATE: u8 = 11;
 pub const OP_TP_FORWARD: u8 = 12;
 pub const OP_PP_FORWARD: u8 = 13;
 pub const OP_SHUTDOWN: u8 = 14;
+pub const OP_TP_CMD: u8 = 15;
 pub const OP_ERROR: u8 = 255;
 
 const FRAME_MAGIC: [u8; 4] = *b"RADP";
@@ -120,6 +121,9 @@ pub trait ClusterRpcHandler: Send + Sync + 'static {
     fn on_load_shard(&self, req: &ShardLoadReq) -> Result<ShardLoadResp>;
     fn on_reset(&self) -> Result<()>;
     fn on_tp_forward(&self, req: &TpForwardReq, link: &mut WorkerLink) -> Result<f64>;
+    fn on_tp_cmd(&self, _payload: &[u8], _link: &mut WorkerLink) -> Result<()> {
+        Err(anyhow!("tp_cmd not implemented"))
+    }
     fn on_pp_forward(
         &self,
         pos0: usize,
@@ -425,6 +429,73 @@ pub fn encode_f32_vec_into(src: &[f32], out: &mut Vec<u8>) {
     let _ = encode_f32_vec_slice(src, out);
 }
 
+pub fn encode_bf16_vec_slice(src: &[f32], out: &mut [u8]) -> Option<usize> {
+    let n = src.len();
+    let total = 4 + n * 2;
+    if out.len() < total {
+        return None;
+    }
+    out[0..4].copy_from_slice(&(n as u32).to_le_bytes());
+    let dst_u16 = unsafe { std::slice::from_raw_parts_mut(out.as_mut_ptr().add(4) as *mut u16, n) };
+    let n_thr = if n >= 131072 { 8 } else { 1 };
+    if n_thr == 1 {
+        for (d, &v) in dst_u16.iter_mut().zip(src.iter()) {
+            let bits = v.to_bits();
+            let r = bits.wrapping_add(0x7fffu32.wrapping_add((bits >> 16) & 1));
+            *d = (r >> 16) as u16;
+        }
+    } else {
+        let chunk = (n + n_thr - 1) / n_thr;
+        std::thread::scope(|sc| {
+            for (sc_s, dc_s) in src.chunks(chunk).zip(dst_u16.chunks_mut(chunk)) {
+                sc.spawn(move || {
+                    for (d, &v) in dc_s.iter_mut().zip(sc_s.iter()) {
+                        let bits = v.to_bits();
+                        let r = bits.wrapping_add(0x7fffu32.wrapping_add((bits >> 16) & 1));
+                        *d = (r >> 16) as u16;
+                    }
+                });
+            }
+        });
+    }
+    Some(total)
+}
+
+pub fn decode_bf16_vec_add(buf: &[u8], dst: &mut [f32]) -> Result<()> {
+    if buf.len() < 4 {
+        return Err(anyhow!("short bf16 payload"));
+    }
+    let n = u32::from_le_bytes([buf[0], buf[1], buf[2], buf[3]]) as usize;
+    if buf.len() < 4 + n * 2 || dst.len() < n {
+        return Err(anyhow!("truncated bf16 add payload"));
+    }
+    let src_u16 = unsafe { std::slice::from_raw_parts(buf.as_ptr().add(4) as *const u16, n) };
+    let n_thr = if n >= 131072 { 8 } else { 1 };
+    if n_thr == 1 {
+        for (d, &b) in dst[..n].iter_mut().zip(src_u16.iter()) {
+            *d += f32::from_bits((b as u32) << 16);
+        }
+    } else {
+        let chunk = (n + n_thr - 1) / n_thr;
+        std::thread::scope(|sc| {
+            for (dc_s, sc_s) in dst[..n].chunks_mut(chunk).zip(src_u16.chunks(chunk)) {
+                sc.spawn(move || {
+                    for (d, &b) in dc_s.iter_mut().zip(sc_s.iter()) {
+                        *d += f32::from_bits((b as u32) << 16);
+                    }
+                });
+            }
+        });
+    }
+    Ok(())
+}
+
+fn use_auto_bf16_rdma(codec: ReduceCodec, n: usize) -> bool {
+    static ALLOW: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    let en = *ALLOW.get_or_init(|| std::env::var("RAD_TP_F32_PREFILL").ok().as_deref() != Some("1"));
+    en && codec == ReduceCodec::F32 && n >= 65536
+}
+
 pub fn encode_f32_vec_slice(src: &[f32], out: &mut [u8]) -> Option<usize> {
     let total = 4 + src.len() * 4;
     if out.len() < total {
@@ -563,7 +634,7 @@ fn local_ipv4_of(stream: &TcpStream) -> Option<[u8; 4]> {
     }
 }
 
-const RDMA_BUF_BYTES: usize = 16 * 1024 * 1024;
+const RDMA_BUF_BYTES: usize = 64 * 1024 * 1024;
 
 pub struct WorkerLink<'a> {
     stream: &'a mut TcpStream,
@@ -589,6 +660,19 @@ impl<'a> WorkerLink<'a> {
     pub fn allreduce_sum(&mut self, local_vec: &mut [f32], tag: u32, codec: ReduceCodec) -> Result<()> {
         if self.world_size == 2 {
             if let Some(ref mut rdma) = self.rdma {
+                if use_auto_bf16_rdma(codec, local_vec.len()) {
+                    let need = 4 + local_vec.len() * 2;
+                    if need <= rdma.buf_bytes() {
+                        if let Some(n_bytes) = encode_bf16_vec_slice(local_vec, rdma.send_buf_mut()) {
+                            let rtag = rdma.exchange(n_bytes, tag)?;
+                            if rtag != tag {
+                                return Err(anyhow!("rdma allreduce tag mismatch got={rtag} expected={tag}"));
+                            }
+                            decode_bf16_vec_add(&rdma.recv_buf()[..n_bytes], local_vec)?;
+                            return Ok(());
+                        }
+                    }
+                }
                 let need = codec_wire_len(codec, local_vec.len());
                 if need <= rdma.buf_bytes() {
                     if let Some(n_bytes) = encode_codec_to_slice(codec, local_vec, rdma.send_buf_mut()) {
@@ -638,7 +722,7 @@ impl PeerChannel {
     pub fn connect(addr: SocketAddr, local: &NodeCapability) -> Result<(Self, f64)> {
         let mut stream = TcpStream::connect_timeout(&addr, Duration::from_secs(3))?;
         tune_socket(&stream);
-        let _ = stream.set_read_timeout(Some(Duration::from_secs(120)));
+        let _ = stream.set_read_timeout(Some(Duration::from_secs(600)));
         let _ = stream.set_write_timeout(Some(Duration::from_secs(30)));
         let mut tx_buf = Vec::with_capacity(65536);
         let mut rx_buf = Vec::with_capacity(65536);
@@ -819,6 +903,19 @@ impl PeerChannel {
 
     pub fn allreduce_tp_w2(&mut self, local_vec: &mut [f32], layer_tag: u32, codec: ReduceCodec) -> Result<usize> {
         if let Some(ref mut rdma) = self.rdma {
+            if use_auto_bf16_rdma(codec, local_vec.len()) {
+                let need = 4 + local_vec.len() * 2;
+                if need <= rdma.buf_bytes() {
+                    if let Some(n_bytes) = encode_bf16_vec_slice(local_vec, rdma.send_buf_mut()) {
+                        let rtag = rdma.exchange(n_bytes, layer_tag)?;
+                        if rtag != layer_tag {
+                            return Err(anyhow!("rdma allreduce tag mismatch got={rtag} expected={layer_tag}"));
+                        }
+                        decode_bf16_vec_add(&rdma.recv_buf()[..n_bytes], local_vec)?;
+                        return Ok(n_bytes);
+                    }
+                }
+            }
             let need = codec_wire_len(codec, local_vec.len());
             if need <= rdma.buf_bytes() {
                 if let Some(n_bytes) = encode_codec_to_slice(codec, local_vec, rdma.send_buf_mut()) {
@@ -866,6 +963,21 @@ impl PeerChannel {
         }
         Ok(PpForwardResp { is_final, next_token, compute_ms })
     }
+
+    pub fn tp_cmd_begin(&mut self, payload: &[u8]) -> Result<()> {
+        write_frame_buf(&mut self.stream, OP_TP_CMD, 0, payload, &mut self.tx_buf)
+    }
+
+    pub fn tp_cmd_finish(&mut self) -> Result<()> {
+        let (op, _) = read_frame_into(&mut self.stream, &mut self.rx_buf)?;
+        if op == OP_ERROR {
+            return Err(anyhow!("remote tp_cmd error: {}", String::from_utf8_lossy(&self.rx_buf)));
+        }
+        if op != OP_TP_CMD {
+            return Err(anyhow!("unexpected tp_cmd reply op={op}"));
+        }
+        Ok(())
+    }
 }
 
 pub fn allreduce_group(channels: &mut [PeerChannel], local_vec: &mut [f32], tag: u32, codec: ReduceCodec) -> Result<usize> {
@@ -911,7 +1023,7 @@ pub fn spawn_rpc_server_with_handler(
                     std::thread::spawn(move || {
                         let _ = stream.set_nonblocking(false);
                         tune_socket(&stream);
-                        let _ = stream.set_read_timeout(Some(Duration::from_secs(120)));
+                        let _ = stream.set_read_timeout(Some(Duration::from_secs(600)));
                         let _ = handle_rpc_conn(&mut stream, &cap, h.as_ref());
                     });
                 }
@@ -1081,6 +1193,16 @@ fn handle_rpc_conn(
                         }
                         write_frame_buf(stream, OP_PP_FORWARD, tag, &wire_buf, &mut tx_buf)?;
                     }
+                    Err(e) => {
+                        let msg = format!("{e:#}");
+                        write_frame_buf(stream, OP_ERROR, tag, msg.as_bytes(), &mut tx_buf)?;
+                    }
+                }
+            }
+            OP_TP_CMD => {
+                let mut link = WorkerLink::new(stream, world_size, rdma.as_mut());
+                match handler.on_tp_cmd(&rx_buf, &mut link) {
+                    Ok(()) => write_frame_buf(stream, OP_TP_CMD, tag, &[], &mut tx_buf)?,
                     Err(e) => {
                         let msg = format!("{e:#}");
                         write_frame_buf(stream, OP_ERROR, tag, msg.as_bytes(), &mut tx_buf)?;

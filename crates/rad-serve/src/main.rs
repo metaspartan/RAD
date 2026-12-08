@@ -1,6 +1,7 @@
 mod audio_api;
 mod bench;
 mod cluster_run;
+mod tp_serve;
 mod grammar;
 mod handlers;
 mod image_api;
@@ -1709,6 +1710,7 @@ async fn async_main() -> anyhow::Result<()> {
     let mut spec_mode: &'static str = "none";
     let mut vision_enabled = false;
     let mut arch_kind = ArchKind::Inkling2;
+    let mut tp_serve_active = false;
     let raw_stem = Path::new(&opts.model)
         .file_stem()
         .and_then(|s| s.to_str())
@@ -1763,7 +1765,15 @@ async fn async_main() -> anyhow::Result<()> {
                 });
             } else {
                 let loop_opts = build_loop_opts(&opts);
-                let mut engine = load_standard_with_adapters(&opts.model, opts.ctx, opts.prefer_q4, opts.lora.as_deref(), loop_opts.as_ref())?;
+                let want_tp = opts.cluster_enabled && matches!(opts.cluster_mode.to_ascii_lowercase().as_str(), "tp" | "hat-tp" | "hat_tp");
+                let (mut engine, tp_coord) = if want_tp {
+                    let rt = cluster.as_ref().ok_or_else(|| anyhow::anyhow!("cluster runtime missing"))?;
+                    let (eng, coord) = tp_serve::init_tp_serve(&opts.model, opts.ctx, opts.prefer_q4, rt, &opts.cluster_join, &opts.cluster_codec)?;
+                    tp_serve_active = true;
+                    (eng, Some(coord))
+                } else {
+                    (load_standard_with_adapters(&opts.model, opts.ctx, opts.prefer_q4, opts.lora.as_deref(), loop_opts.as_ref())?, None)
+                };
                 let ubt_path = opts.ubtree.as_deref().or(opts.dflash2.as_deref());
                 let ubt = if opts.use_spec && loop_opts.is_none() {
                     if let Some(up) = ubt_path {
@@ -1820,7 +1830,7 @@ async fn async_main() -> anyhow::Result<()> {
                     .get_or_insert_with(|| Arc::new(grammar::VocabGrammarTable::build(&tokenizer, engine.cfg.vocab_size)))
                     .clone();
                 let warm_n = if engine.max_batch >= 4096 && engine.max_ctx > 4100 { 4096usize } else { 256usize };
-                if engine.max_batch >= 256 && engine.max_ctx > warm_n + 24 && !cfg!(target_os = "macos") {
+                if engine.max_batch >= 256 && engine.max_ctx > warm_n + 24 && !cfg!(target_os = "macos") && tp_coord.is_none() {
                     let warm_toks = vec![1i32; warm_n];
                     if let Ok(t0) = engine.prefill(&warm_toks) {
                         let _ = engine.step(t0);
@@ -1830,7 +1840,7 @@ async fn async_main() -> anyhow::Result<()> {
                 let (ready_tx, ready_rx) = std::sync::mpsc::sync_channel::<()>(1);
                 std::thread::spawn(move || {
                     let _ = rad_hip::set_device(dev_id);
-                    run_standard_worker(engine, ubt, ubt_nodes, mtp, mtp_d, reload_spec, vg, sched_metrics, worker_ui, worker_model_name, job_rx, ready_tx);
+                    run_standard_worker(engine, ubt, ubt_nodes, mtp, mtp_d, reload_spec, vg, sched_metrics, worker_ui, worker_model_name, job_rx, ready_tx, tp_coord);
                 });
                 let _ = ready_rx.recv();
             }
@@ -1843,7 +1853,7 @@ async fn async_main() -> anyhow::Result<()> {
         }
     }
 
-    let parallel_mode = if gpu_ids.len() > 1 { "data-parallel" } else { "single" };
+    let parallel_mode = if tp_serve_active { "tp" } else if gpu_ids.len() > 1 { "data-parallel" } else { "single" };
     ui.push_log(
         "info",
         "server",
@@ -1910,48 +1920,27 @@ async fn async_main() -> anyhow::Result<()> {
         });
     }
     let app = Router::new()
-        .route("/health", get(health))
-        .route("/ping", get(ping_endpoint))
-        .route("/ready", get(ping_endpoint))
-        .route("/live", get(ping_endpoint))
-        .route("/version", get(version_endpoint))
-        .route("/props", get(props_endpoint))
-        .route("/slots", get(slots_endpoint))
-        .route("/metrics", get(metrics_endpoint))
-        .route("/models", get(models))
-        .route("/v1/models", get(models))
-        .route("/v1/models/:id", get(model_by_id))
-        .route("/tokenize", post(tokenize_endpoint))
-        .route("/detokenize", post(detokenize_endpoint))
-        .route("/v1/tokenize", post(tokenize_endpoint))
-        .route("/v1/detokenize", post(detokenize_endpoint))
-        .route("/v1/chat/completions", post(chat_completions))
-        .route("/v1/completions", post(completions))
+        .route("/health", get(health)).route("/ping", get(ping_endpoint)).route("/ready", get(ping_endpoint)).route("/live", get(ping_endpoint))
+        .route("/version", get(version_endpoint)).route("/props", get(props_endpoint)).route("/slots", get(slots_endpoint)).route("/metrics", get(metrics_endpoint))
+        .route("/models", get(models)).route("/v1/models", get(models)).route("/v1/models/:id", get(model_by_id))
+        .route("/tokenize", post(tokenize_endpoint)).route("/detokenize", post(detokenize_endpoint))
+        .route("/v1/tokenize", post(tokenize_endpoint)).route("/v1/detokenize", post(detokenize_endpoint))
+        .route("/v1/chat/completions", post(chat_completions)).route("/v1/completions", post(completions))
         .route("/v1/responses", post(responses_http).get(responses_ws))
-        .route("/v1/messages", post(anthropic_messages))
-        .route("/v1/messages/count_tokens", post(anthropic_count_tokens))
-        .route("/v1/images/generations", post(openai_images_generations))
-        .route("/v1/images/edits", post(openai_images_generations))
+        .route("/v1/messages", post(anthropic_messages)).route("/v1/messages/count_tokens", post(anthropic_count_tokens))
+        .route("/v1/images/generations", post(openai_images_generations)).route("/v1/images/edits", post(openai_images_generations))
         .route("/v1/videos/generations", post(video_cluster::openai_videos_generations))
         .route("/v1/audio/speech", post(audio_api::openai_audio_speech))
-        .route("/v1/audio/generations", post(audio_api::openai_audio_generations))
-        .route("/v1/audio/music", post(audio_api::openai_audio_generations))
+        .route("/v1/audio/generations", post(audio_api::openai_audio_generations)).route("/v1/audio/music", post(audio_api::openai_audio_generations))
         .route("/v1/audio/voices", get(audio_api::audio_voices_endpoint))
         .route("/fal-ai/minimax-h3", post(video_cluster::openai_videos_generations))
-        .route("/fal-ai/voxcpm2", post(audio_api::openai_audio_generations))
-        .route("/fal-ai/qwen3-tts", post(audio_api::openai_audio_generations))
-        .route("/fal-ai/fish-drama-3", post(audio_api::openai_audio_generations))
-        .route("/fal-ai/libra-tts", post(audio_api::openai_audio_generations))
-        .route("/fal-ai/kokoro-82m", post(audio_api::openai_audio_generations))
-        .route("/fal-ai/omnivoice", post(audio_api::openai_audio_generations))
-        .route("/fal-ai/chatterbox", post(audio_api::openai_audio_generations))
-        .route("/fal-ai/vibevoice", post(audio_api::openai_audio_generations))
-        .route("/fal-ai/yue2-3b", post(audio_api::openai_audio_generations))
-        .route("/fal-ai/minimax-music3", post(audio_api::openai_audio_generations))
-        .route("/fal-ai/stable-audio-3", post(audio_api::openai_audio_generations))
-        .route("/fal-ai/magenta-realtime-2", post(audio_api::openai_audio_generations))
-        .route("/fal-ai/ace-step-1.5", post(audio_api::openai_audio_generations))
-        .route("/fal-ai/heartmula", post(audio_api::openai_audio_generations))
+        .route("/fal-ai/voxcpm2", post(audio_api::openai_audio_generations)).route("/fal-ai/qwen3-tts", post(audio_api::openai_audio_generations))
+        .route("/fal-ai/fish-drama-3", post(audio_api::openai_audio_generations)).route("/fal-ai/libra-tts", post(audio_api::openai_audio_generations))
+        .route("/fal-ai/kokoro-82m", post(audio_api::openai_audio_generations)).route("/fal-ai/omnivoice", post(audio_api::openai_audio_generations))
+        .route("/fal-ai/chatterbox", post(audio_api::openai_audio_generations)).route("/fal-ai/vibevoice", post(audio_api::openai_audio_generations))
+        .route("/fal-ai/yue2-3b", post(audio_api::openai_audio_generations)).route("/fal-ai/minimax-music3", post(audio_api::openai_audio_generations))
+        .route("/fal-ai/stable-audio-3", post(audio_api::openai_audio_generations)).route("/fal-ai/magenta-realtime-2", post(audio_api::openai_audio_generations))
+        .route("/fal-ai/ace-step-1.5", post(audio_api::openai_audio_generations)).route("/fal-ai/heartmula", post(audio_api::openai_audio_generations))
         .route("/fal-ai/diffrhythm2", post(audio_api::openai_audio_generations))
         .route("/v1/cluster", get(video_cluster::cluster_status_endpoint))
         .route("/fal-ai/flux-3-klein", post(fal_flux3_generate))

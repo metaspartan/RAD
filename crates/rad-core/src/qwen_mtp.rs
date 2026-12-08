@@ -390,6 +390,8 @@ impl QwenMtpDrafter {
                 gguf_iq_types: None,
                 ssd_stream: None,
                 n_expert,
+                exp_start: 0,
+                exp_count: n_expert,
                 n_ff_exp,
                 shared,
                 shared_gate,

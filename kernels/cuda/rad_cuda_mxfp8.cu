@@ -1786,15 +1786,15 @@ int rad_cuda_try_gemm_f16w_f32x_prefill(
     return 0;
 }
 
+static int g_lt_bf16_no_delta = 0; int rad_cu_bf16_no_delta() { return g_lt_bf16_no_delta; }
 void rad_cu_bf16_allow(const void* p) { lt_ptr_add(g_lt_bf16_allow, g_lt_bf16_allow_n, p); }
 int rad_cu_bf16_is_allowed(const void* p) { return lt_ptr_has(g_lt_bf16_allow, g_lt_bf16_allow_n, p) ? 1 : 0; }
 void rad_cu_bf16_mark_live(const void* p) { lt_ptr_add(g_lt_bf16_live, g_lt_bf16_live_n, p); }
 int rad_cu_bf16_consume(const void* p) { return lt_ptr_del(g_lt_bf16_live, g_lt_bf16_live_n, p); }
 void rad_cu_bf16_clear_live(const void* p) { (void)lt_ptr_del(g_lt_bf16_live, g_lt_bf16_live_n, p); }
 int rad_llm_bf16_suppress(int on) {
-    g_lt_bf16_suppress = on ? 1 : 0;
-    if (on) { g_lt_bf16_live_n = 0; rad_cu_moe_slots_clear(); }
-    return 0;
+    if (on == 2) { g_lt_bf16_no_delta = 1; return 0; }
+    g_lt_bf16_suppress = on ? 1 : 0; if (on) { g_lt_bf16_live_n = 0; rad_cu_moe_slots_clear(); } return 0;
 }
 
 int rad_cuda_gdn_conv_silu_bf16(

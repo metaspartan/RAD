@@ -115,7 +115,7 @@ impl StandardLlm {
     }
 
     pub fn enable_multi(&mut self, want_seqs: usize) -> Result<usize> {
-        if !self.has_lm_head || want_seqs <= 1 || self.looped.is_some() {
+        if (!self.has_lm_head && self.tp_world <= 1) || want_seqs <= 1 || self.looped.is_some() {
             return Ok(1);
         }
         if let Some(ref m) = self.multi {
@@ -156,7 +156,7 @@ impl StandardLlm {
         for _ in 1..cap {
             extra.push(self.alloc_slot()?);
         }
-        let logits_multi = dev_alloc(cap * self.cfg.vocab_size * 4)?;
+        let logits_multi = dev_alloc(if self.has_lm_head { cap * self.cfg.vocab_size * 4 } else { 16 })?;
         let d_args_multi = dev_alloc(cap * 4)?;
         self.multi = Some(StdMultiState {
             max_seqs: cap,
@@ -182,6 +182,7 @@ impl StandardLlm {
 
     pub(super) fn swap_slot_with_zero(&mut self, seq: usize) {
         self.flush_pending_multi_gdn_commit();
+        if let Some(ref mut st) = self.tree_state { st.d_multi_ptrs_seqs.clear(); }
         if seq == 0 {
             return;
         }
@@ -396,6 +397,7 @@ impl StandardLlm {
         let canonical_graph = matches!(b, 2 | 3 | 4 | 8 | 16);
         let can_graph = !cfg!(target_os = "macos")
             && !no_graph
+            && self.tp_world <= 1
             && canonical_graph
             && (self.kv_tq_bits > 0 || dh_multi_ok)
             && !self.layers.iter().any(|l| matches!(l.attn, StdAttn::ShortConv(_)) || matches!(l.ffn, StdFfn::Moe(_)));
@@ -1470,6 +1472,7 @@ impl StandardLlm {
                         mla_a.wo.matmul(s, self.attn_out.ptr as *const f32, self.xq_buf.ptr, self.proj_out.ptr as *mut f32, b)?;
                     }
                 }
+                if self.tp_world > 1 { self.maybe_tp_allreduce(s, self.proj_out.ptr as *mut f32, b * self.cfg.n_embd, (global_li * 2) as u32)?; }
                 let pan_ptr = layer.post_attn_norm.as_ref().map(|d| d.ptr as *const f32).unwrap_or(std::ptr::null());
                 #[allow(unused_variables)]
                 let ffn_rot_in = matches!(&layer.ffn, StdFfn::Dense(mlp) if mlp.rot_in);
@@ -1568,12 +1571,14 @@ impl StandardLlm {
                     if let Some(ref sh) = moe.shared {
                         Self::run_dense_mlp_on(s, sh, self.hadamard.as_ref(), self.xq_buf.ptr, self.norm_buf.ptr as *const f32, self.rot_buf.ptr as *mut f32, self.gate_buf.ptr as *mut f32, self.up_buf.ptr as *mut f32, self.act_buf.ptr as *mut f32, self.xq_buf.ptr, self.proj_out.ptr as *mut f32, b, act_i)?;
                         if let (Some(ref sg), Some(ref hc)) = (&moe.shared_gate, &self.hc) {
-                            let can_fuse_next = li + 1 < self.layers.len() && self.ple.as_ref().map_or(true, |p| p.layer_slot_idx(global_li + 1).is_none());
-                            if can_fuse_next && hc.try_post_ffn_shared_moe_next_norm(s, li, &self.norm_buf, sg, &self.proj_out, &self.moe_accum, self.xq_buf.ptr, b, self.cfg.rms_eps) {
-                                hc_post_ffn_done = true;
-                                hc_next_norm_done = true;
-                            } else if hc.try_post_ffn_shared_moe(s, li, &self.norm_buf, sg, &self.proj_out, &self.moe_accum, b) {
-                                hc_post_ffn_done = true;
+                            if self.tp_world <= 1 {
+                                let can_fuse_next = li + 1 < self.layers.len() && self.ple.as_ref().map_or(true, |p| p.layer_slot_idx(global_li + 1).is_none());
+                                if can_fuse_next && hc.try_post_ffn_shared_moe_next_norm(s, li, &self.norm_buf, sg, &self.proj_out, &self.moe_accum, self.xq_buf.ptr, b, self.cfg.rms_eps) {
+                                    hc_post_ffn_done = true;
+                                    hc_next_norm_done = true;
+                                } else if hc.try_post_ffn_shared_moe(s, li, &self.norm_buf, sg, &self.proj_out, &self.moe_accum, b) {
+                                    hc_post_ffn_done = true;
+                                }
                             }
                         }
                         if !hc_post_ffn_done {
@@ -1586,6 +1591,7 @@ impl StandardLlm {
                 }
             }
 
+            if !hc_post_ffn_done && self.tp_world > 1 { self.maybe_tp_allreduce(s, self.proj_out.ptr as *mut f32, b * self.cfg.n_embd, (global_li * 2 + 1) as u32)?; }
             if let Some(ref hc) = self.hc {
                 if !hc_post_ffn_done {
                     hc.post_sublayer(s, li, true, &self.proj_out, b)?;
@@ -1603,6 +1609,7 @@ impl StandardLlm {
             }
         }
 
+        if !self.has_lm_head { return Ok(false); }
         let skip_out_norm = self.hc.as_ref().map(|h| h.out_norm.is_some()).unwrap_or(false);
         let head_needs_q8 = match &self.lm_head {
             Some(head) => matches!(head.fmt, LinearFormat::Q4_0 | LinearFormat::Q8_0),

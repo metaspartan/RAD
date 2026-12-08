@@ -1399,10 +1399,7 @@ extern "C" int rad_cuda_gemm_f16w_f32x_m16_n32(
 {
     int gx = (n_a + n_b + 15) / 16;
     cudaStream_t s = (cudaStream_t)s_v;
-    if (b <= 8) cu_gemm_f16w_f32x_m16_n32_k<1><<<dim3(gx, 1), dim3(128), 0, s>>>(wa, wb, x, ya, yb, n_a, n_b, k, b);
-    else if (b <= 16) cu_gemm_f16w_f32x_m16_n32_k<2><<<dim3(gx, 1), dim3(128), 0, s>>>(wa, wb, x, ya, yb, n_a, n_b, k, b);
-    else if (b <= 24) cu_gemm_f16w_f32x_m16_n32_k<3><<<dim3(gx, 1), dim3(128), 0, s>>>(wa, wb, x, ya, yb, n_a, n_b, k, b);
-    else cu_gemm_f16w_f32x_m16_n32_k<1><<<dim3(gx, (b + 7) / 8), dim3(128), 0, s>>>(wa, wb, x, ya, yb, n_a, n_b, k, b);
+    cu_gemm_f16w_f32x_m16_n32_k<1><<<dim3(gx, (b + 7) / 8), dim3(128), 0, s>>>(wa, wb, x, ya, yb, n_a, n_b, k, b);
     return 0;
 }
 

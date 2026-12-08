@@ -1932,7 +1932,7 @@ __global__ void rad_llm_shared_gate_res_hc_inject_group_rmsnorm_q8_tok_k(
 }
 
 extern "C" {
-void rad_cu_bf16_allow(const void* p); int rad_cu_bf16_consume(const void* p); void rad_cu_moe_slots_allow(const void* dst); const void* rad_cu_moe_slots_consume(const void* dst, int* topk_out);
+void rad_cu_bf16_allow(const void* p); int rad_cu_bf16_consume(const void* p); int rad_cu_bf16_no_delta(); void rad_cu_moe_slots_allow(const void* dst); const void* rad_cu_moe_slots_consume(const void* dst, int* topk_out);
 int rad_cuda_hc_inject_norm_fast2048(void*, float*, void*, const void*, int, const float*, const float*, void*, int8_t*, float*, int, float);
 int rad_cuda_shared_gate_hc_inject_norm_fast2048(void*, const float*, const float*, const void*, int, const float*, const void*, int, float*, void*, const float*, const float*, void*, int8_t*, float*, int, float);
 int rad_cuda_shared_gate_hc_inject_only_fast(void*, const float*, const float*, const void*, int, const float*, const void*, int, float*, const float*, int, int, int);
@@ -1966,7 +1966,7 @@ int rad_llm_hc_inject_group_rmsnorm_q8(void* s_v, float* streams, const float* d
             if (hc_mult == 4 && n_embd <= 2048 && (n_embd & 63) == 0) { nf16 = 1; rad_cu_set_hc_norm_f16(norm_buf); } else rad_cu_set_hc_norm_f16(nullptr);
         } else { rad_cu_invalidate_xi8(q8_out); rad_cu_set_hc_norm_f16(nullptr); }
         uint2* sb16 = reinterpret_cast<uint2*>(rad_cu_get_hc_streams_bf16(streams));
-        if (n_embd == 2048 && hc_mult == 4 && nf16 && xi8 != nullptr) { void* nb = norm_buf; if (b >= 128) { rad_cu_bf16_allow(delta); if (qm_hc_norm_i8_en()) { rad_cu_set_hc_norm_i8(norm_buf); nb = nullptr; } } return rad_cuda_hc_inject_norm_fast2048(s_v, streams, sb16, delta, d_bf, inject_g, w_norm, nb, xi8, sx, b, eps); }
+        if (n_embd == 2048 && hc_mult == 4 && nf16 && xi8 != nullptr) { void* nb = norm_buf; if (b >= 128) { if (!rad_cu_bf16_no_delta()) rad_cu_bf16_allow(delta); if (qm_hc_norm_i8_en()) { rad_cu_set_hc_norm_i8(norm_buf); nb = nullptr; } } return rad_cuda_hc_inject_norm_fast2048(s_v, streams, sb16, delta, d_bf, inject_g, w_norm, nb, xi8, sx, b, eps); }
         if (n_embd <= 2048) rad_llm_hc_inject_group_rmsnorm_q8_tok_k<2><<<dim3(b), dim3(256), 0, s>>>(streams, sb16, delta, inject_g, w_norm, norm_buf, reinterpret_cast<q8_1_blk_qm*>(q8_out), xi8, sx, n_embd, hc_mult, b, eps, write_q8, nf16);
         else rad_llm_hc_inject_group_rmsnorm_q8_tok_k<4><<<dim3(b), dim3(256), 0, s>>>(streams, sb16, delta, inject_g, w_norm, norm_buf, reinterpret_cast<q8_1_blk_qm*>(q8_out), xi8, sx, n_embd, hc_mult, b, eps, write_q8, nf16);
         return 0;
@@ -1985,7 +1985,7 @@ int rad_llm_shared_gate_res_hc_inject_group_rmsnorm_q8(void* s_v, const float* n
             if (hc_mult == 4 && n_embd <= 2048 && (n_embd & 63) == 0) { nf16 = 1; rad_cu_set_hc_norm_f16(next_norm_buf); } else rad_cu_set_hc_norm_f16(nullptr);
         } else { rad_cu_invalidate_xi8(q8_out); rad_cu_set_hc_norm_f16(nullptr); }
         uint2* sb16 = reinterpret_cast<uint2*>(rad_cu_get_hc_streams_bf16(streams));
-        if (n_embd == 2048 && hc_mult == 4 && nf16 && xi8 != nullptr) { void* nb = next_norm_buf; if (b >= 128) { rad_cu_bf16_allow(sh_out); rad_cu_moe_slots_allow(moe_accum); if (qm_hc_norm_i8_en()) { rad_cu_set_hc_norm_i8(next_norm_buf); nb = nullptr; } } return rad_cuda_shared_gate_hc_inject_norm_fast2048(s_v, norm_in, gate_w, sh_out, sh_bf, moe_accum, sl, topk, streams, sb16, inject_g, w_next, nb, xi8, sx, b, eps); }
+        if (n_embd == 2048 && hc_mult == 4 && nf16 && xi8 != nullptr) { void* nb = next_norm_buf; if (b >= 128) { if (!rad_cu_bf16_no_delta()) rad_cu_bf16_allow(sh_out); rad_cu_moe_slots_allow(moe_accum); if (qm_hc_norm_i8_en()) { rad_cu_set_hc_norm_i8(next_norm_buf); nb = nullptr; } } return rad_cuda_shared_gate_hc_inject_norm_fast2048(s_v, norm_in, gate_w, sh_out, sh_bf, moe_accum, sl, topk, streams, sb16, inject_g, w_next, nb, xi8, sx, b, eps); }
         if (n_embd <= 2048) rad_llm_shared_gate_res_hc_inject_group_rmsnorm_q8_tok_k<2><<<dim3(b), dim3(256), 0, s>>>(norm_in, gate_w, sh_out, moe_accum, streams, sb16, inject_g, w_next, next_norm_buf, reinterpret_cast<q8_1_blk_qm*>(q8_out), xi8, sx, n_embd, hc_mult, b, eps, write_q8, nf16);
         else rad_llm_shared_gate_res_hc_inject_group_rmsnorm_q8_tok_k<4><<<dim3(b), dim3(256), 0, s>>>(norm_in, gate_w, sh_out, moe_accum, streams, sb16, inject_g, w_next, next_norm_buf, reinterpret_cast<q8_1_blk_qm*>(q8_out), xi8, sx, n_embd, hc_mult, b, eps, write_q8, nf16);
         return 0;
