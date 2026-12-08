@@ -125,6 +125,7 @@ pub struct Dsv41Engine {
 impl Dsv41Engine {
     pub fn load(
         model_dir: &Path,
+        overlay_path: Option<&Path>,
         engram_dir: Option<&Path>,
         max_ctx: usize,
         comm: &mut Tp2Comm,
@@ -148,7 +149,12 @@ impl Dsv41Engine {
         let mut idx_opt = if world > 1 && rank != 0 {
             None
         } else {
-            Some(SafetensorsIndex::open(model_dir)?)
+            let mut idx = SafetensorsIndex::open(model_dir)?;
+            if let Some(ov) = overlay_path {
+                let n = idx.add_overlay(ov)?;
+                println!("[overlay] applied {n} tensors from {}", ov.display());
+            }
+            Some(idx)
         };
 
         let embed = load_raw_buf_replicated(idx_opt.as_mut(), "embed.weight", comm)?;

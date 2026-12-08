@@ -229,6 +229,66 @@ impl Exl3Linear {
     }
 }
 
+fn f16_to_f32(bits: u16) -> f32 {
+    let s = ((bits >> 15) as u32) << 31;
+    let e = ((bits >> 10) & 0x1f) as u32;
+    let m = (bits & 0x3ff) as u32;
+    if e == 0 {
+        if m == 0 {
+            return f32::from_bits(s);
+        }
+        let mut mm = m;
+        let mut ee = 127u32 - 14u32;
+        while (mm & 0x400) == 0 {
+            mm <<= 1;
+            ee -= 1;
+        }
+        return f32::from_bits(s | (ee << 23) | ((mm & 0x3ff) << 13));
+    }
+    if e == 31 {
+        return f32::from_bits(s | (0xff << 23) | (m << 13));
+    }
+    f32::from_bits(s | ((e + 112) << 23) | (m << 13))
+}
+
+pub fn load_f32_buf_replicated(
+    idx: Option<&mut SafetensorsIndex>,
+    name: &str,
+    comm: &mut Tp2Comm,
+) -> Result<CudaBuf> {
+    let world = comm.world_size();
+    if world > 1 && comm.rank != 0 {
+        let bytes = comm.recv_bytes()?;
+        return buf_from_slice(&bytes);
+    }
+    let idx = idx.ok_or_else(|| anyhow!("rank 0 missing safetensors index"))?;
+    let (meta, raw) = idx.get_tensor(name)?;
+    let bytes = match meta.dtype.as_str() {
+        "F32" => raw.to_vec(),
+        "F16" => {
+            let mut out = Vec::with_capacity(raw.len() * 2);
+            for ch in raw.chunks_exact(2) {
+                let v = f16_to_f32(u16::from_le_bytes([ch[0], ch[1]]));
+                out.extend_from_slice(&v.to_le_bytes());
+            }
+            out
+        }
+        "BF16" => {
+            let mut out = Vec::with_capacity(raw.len() * 2);
+            for ch in raw.chunks_exact(2) {
+                let v = f32::from_bits((u16::from_le_bytes([ch[0], ch[1]]) as u32) << 16);
+                out.extend_from_slice(&v.to_le_bytes());
+            }
+            out
+        }
+        _ => raw.to_vec(),
+    };
+    if world > 1 {
+        comm.send_bytes(&bytes)?;
+    }
+    buf_from_slice(&bytes)
+}
+
 pub fn load_raw_buf_replicated(
     idx: Option<&mut SafetensorsIndex>,
     name: &str,
@@ -457,7 +517,7 @@ impl LayerWeights {
             d_wo_a_svh,
             wo_b: Exl3Linear::load_row_shard(idx.as_deref_mut(), &format!("{p}.attn.wo_b"), comm)?,
             gate_w: load_raw_buf_replicated(idx.as_deref_mut(), &format!("{p}.ffn.gate.weight"), comm)?,
-            gate_bias: load_raw_buf_replicated(idx.as_deref_mut(), &format!("{p}.ffn.gate.bias"), comm)?,
+            gate_bias: load_f32_buf_replicated(idx.as_deref_mut(), &format!("{p}.ffn.gate.bias"), comm)?,
             shared_w1: Exl3Linear::load_col_shard(idx.as_deref_mut(), &format!("{p}.ffn.shared_experts.w1"), comm)?,
             shared_w2: Exl3Linear::load_row_shard(idx.as_deref_mut(), &format!("{p}.ffn.shared_experts.w2"), comm)?,
             shared_w3: Exl3Linear::load_col_shard(idx.as_deref_mut(), &format!("{p}.ffn.shared_experts.w3"), comm)?,

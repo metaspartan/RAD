@@ -23,10 +23,16 @@ static TC_COUNTER: AtomicU64 = AtomicU64::new(1);
 
 pub struct ServerState {
     pub model_name: String,
+    pub model_path: String,
     pub api_keys: Vec<String>,
+    pub api_port: u16,
+    pub ui_port: u16,
+    pub ui_no_auth: bool,
     pub max_ctx: usize,
+    pub n_layers: usize,
     pub world_size: usize,
     pub vision_enabled: bool,
+    pub mtp_enabled: bool,
     pub metrics: Arc<RadMetrics>,
     pub job_tx: mpsc::UnboundedSender<ServeJob>,
 }
@@ -64,7 +70,7 @@ pub struct ChatReq {
     pub chat_template_kwargs: Option<ChatTemplateKwargs>,
 }
 
-async fn health(State(st): State<Arc<ServerState>>) -> Json<Value> {
+pub(crate) async fn health(State(st): State<Arc<ServerState>>) -> Json<Value> {
     Json(json!({
         "status": "ok",
         "engine": "rad-cuda",
@@ -79,8 +85,8 @@ async fn metrics(State(st): State<Arc<ServerState>>) -> Response {
     prometheus_response(st.metrics.render_prometheus(&st.model_name, st.max_ctx))
 }
 
-async fn models(State(st): State<Arc<ServerState>>, headers: HeaderMap) -> Response {
-    if !check_api_key(&headers, &st.api_keys) {
+async fn models_inner(st: Arc<ServerState>, headers: HeaderMap, allow_no_auth: bool) -> Response {
+    if !(allow_no_auth && st.ui_no_auth) && !check_api_key(&headers, &st.api_keys) {
         return unauthorized_response();
     }
     Json(json!({
@@ -93,6 +99,14 @@ async fn models(State(st): State<Arc<ServerState>>, headers: HeaderMap) -> Respo
         }]
     }))
     .into_response()
+}
+
+pub(crate) async fn models(State(st): State<Arc<ServerState>>, headers: HeaderMap) -> Response {
+    models_inner(st, headers, false).await
+}
+
+pub(crate) async fn models_ui(State(st): State<Arc<ServerState>>, headers: HeaderMap) -> Response {
+    models_inner(st, headers, true).await
 }
 
 fn render_tools_block(ts: &[Value]) -> String {
@@ -516,12 +530,29 @@ pub fn split_think_and_dsml(raw: &str) -> (Option<String>, String, Vec<Value>) {
     (reasoning, content, tool_calls)
 }
 
-async fn chat_completions(
+pub(crate) async fn chat_completions(
     State(st): State<Arc<ServerState>>,
     headers: HeaderMap,
     Json(req): Json<ChatReq>,
 ) -> Response {
-    if !check_api_key(&headers, &st.api_keys) {
+    chat_completions_inner(st, headers, req, false).await
+}
+
+pub(crate) async fn chat_completions_ui(
+    State(st): State<Arc<ServerState>>,
+    headers: HeaderMap,
+    Json(req): Json<ChatReq>,
+) -> Response {
+    chat_completions_inner(st, headers, req, true).await
+}
+
+async fn chat_completions_inner(
+    st: Arc<ServerState>,
+    headers: HeaderMap,
+    req: ChatReq,
+    allow_no_auth: bool,
+) -> Response {
+    if !(allow_no_auth && st.ui_no_auth) && !check_api_key(&headers, &st.api_keys) {
         return unauthorized_response();
     }
     let model_id = req.model.unwrap_or_else(|| st.model_name.clone());
@@ -806,11 +837,11 @@ mod tests {
 
     #[test]
     fn parses_unclosed_and_inline_string_dsml_params() {
-        let raw = "</think><｜DSML｜ calls>\n<｜DSML｜ invoke name=\"exec\">\n<｜DSML｜ parameter name=\"workdir\" string=\"C:\\Users\\Carsen\">\n<｜DSML｜ parameter name=\"command\" string=\"true\">echo ok</｜DSML｜ parameter>\n</｜DSML｜ invoke>\n</｜DSML｜ calls>";
+        let raw = "</think><｜DSML｜ calls>\n<｜DSML｜ invoke name=\"exec\">\n<｜DSML｜ parameter name=\"workdir\" string=\"/tmp/work\">\n<｜DSML｜ parameter name=\"command\" string=\"true\">echo ok</｜DSML｜ parameter>\n</｜DSML｜ invoke>\n</｜DSML｜ calls>";
         let (_, _, tcs) = split_think_and_dsml(raw);
         assert_eq!(tcs.len(), 1);
         let args: Value = serde_json::from_str(tcs[0]["function"]["arguments"].as_str().unwrap()).unwrap();
-        assert_eq!(args["workdir"], "C:\\Users\\Carsen");
+        assert_eq!(args["workdir"], "/tmp/work");
         assert_eq!(args["command"], "echo ok");
     }
 }

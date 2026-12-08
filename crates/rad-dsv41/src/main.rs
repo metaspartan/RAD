@@ -8,6 +8,7 @@ mod multi;
 mod safetensors;
 mod sched;
 mod server;
+mod ui;
 mod vision;
 mod weights;
 
@@ -30,6 +31,8 @@ use tokio::sync::mpsc;
 struct Cli {
     #[arg(long)]
     model: PathBuf,
+    #[arg(long)]
+    overlay: Option<PathBuf>,
     #[arg(long)]
     engram_dir: Option<PathBuf>,
     #[arg(long, default_value_t = false)]
@@ -56,6 +59,14 @@ struct Cli {
     api_key: Option<String>,
     #[arg(long)]
     api_key_file: Option<PathBuf>,
+    #[arg(long, default_value_t = false)]
+    ui: bool,
+    #[arg(long)]
+    ui_port: Option<u16>,
+    #[arg(long, default_value = "0.0.0.0")]
+    ui_host: String,
+    #[arg(long, default_value_t = false)]
+    ui_no_auth: bool,
     #[arg(long, default_value_t = 40)]
     max_layers: usize,
     #[arg(long, default_value_t = 8192)]
@@ -234,6 +245,7 @@ fn run_bench_layer(cli: &Cli, comm: &mut Tp2Comm) -> Result<()> {
     let t_load = Instant::now();
     let mut eng = Dsv41Engine::load(
         &cli.model,
+        cli.overlay.as_deref(),
         cli.engram_dir.as_deref(),
         cli.max_ctx,
         comm,
@@ -310,6 +322,7 @@ fn run_prompt(cli: &Cli, prompt_text: &str, comm: &mut Tp2Comm) -> Result<()> {
     let t_load = Instant::now();
     let mut eng = Dsv41Engine::load(
         &cli.model,
+        cli.overlay.as_deref(),
         cli.engram_dir.as_deref(),
         cli.max_ctx,
         comm,
@@ -378,6 +391,7 @@ fn run_bench_multi(cli: &Cli, comm: &mut Tp2Comm) -> Result<()> {
     let t_load = Instant::now();
     let mut eng = Dsv41Engine::load(
         &cli.model,
+        cli.overlay.as_deref(),
         cli.engram_dir.as_deref(),
         cli.max_ctx,
         comm,
@@ -513,18 +527,20 @@ fn run_serve(cli: &Cli, mut comm: Tp2Comm) -> Result<()> {
     let world_size = comm.world_size();
     let mut eng = Dsv41Engine::load(
         &cli.model,
+        cli.overlay.as_deref(),
         cli.engram_dir.as_deref(),
         cli.max_ctx,
         &mut comm,
         Some(cli.max_layers),
         cli.enable_mtp,
     )?;
+    let n_layers = eng.layers.len();
     println!(
         "rad-dsv41 serve ready in {:.2}s (rank={}/{}, layers={}, ctx={}, port={})",
         t_load.elapsed().as_secs_f64(),
         eng.rank,
         eng.world,
-        eng.layers.len(),
+        n_layers,
         cli.max_ctx,
         cli.port
     );
@@ -538,41 +554,67 @@ fn run_serve(cli: &Cli, mut comm: Tp2Comm) -> Result<()> {
 
     let mut api_keys = Vec::new();
     if let Some(ref k) = cli.api_key {
-        if !k.trim().is_empty() {
-            api_keys.push(k.trim().to_string());
+        for part in k.split(',') {
+            let p = part.trim();
+            if !p.is_empty() {
+                api_keys.push(p.to_string());
+            }
         }
     }
     if let Some(ref kf) = cli.api_key_file {
         if let Ok(s) = std::fs::read_to_string(kf) {
-            if !s.trim().is_empty() {
-                api_keys.push(s.trim().to_string());
+            for part in s.split(',') {
+                let p = part.trim();
+                if !p.is_empty() {
+                    api_keys.push(p.to_string());
+                }
             }
         }
     }
 
     let metrics = Arc::new(RadMetrics::default());
     let vision_enabled = eng.vision.is_some();
+    let mtp_enabled = eng.mtp.is_some();
     let m_worker = metrics.clone();
     let (job_tx, job_rx) = mpsc::unbounded_channel::<ServeJob>();
     std::thread::spawn(move || {
         sched::run_scheduler_loop(eng, comm, tok, m_worker, job_rx);
     });
 
+    let ui_enabled = cli.ui || cli.ui_port.is_some();
+    let ui_port = cli.ui_port.unwrap_or(3342);
     let state = Arc::new(ServerState {
         model_name: cli.name.clone(),
+        model_path: cli.model.display().to_string(),
         api_keys,
+        api_port: cli.port,
+        ui_port,
+        ui_no_auth: cli.ui_no_auth,
         max_ctx: cli.max_ctx,
+        n_layers,
         world_size,
         vision_enabled,
+        mtp_enabled,
         metrics,
         job_tx,
     });
-    let app = build_router(state);
+    let app = build_router(state.clone());
+    let ui_app = if ui_enabled { Some(ui::build_ui_router(state)) } else { None };
     let addr = format!("{}:{}", cli.host, cli.port);
+    let ui_addr = format!("{}:{}", cli.ui_host, ui_port);
     let rt = tokio::runtime::Runtime::new()?;
     rt.block_on(async move {
         let listener = tokio::net::TcpListener::bind(&addr).await?;
-        axum::serve(listener, app).await?;
+        if let Some(uapp) = ui_app {
+            let ui_listener = tokio::net::TcpListener::bind(&ui_addr).await?;
+            println!("rad-dsv41 web ui listening on http://{ui_addr}");
+            tokio::try_join!(
+                async { axum::serve(listener, app).await.map_err(anyhow::Error::from) },
+                async { axum::serve(ui_listener, uapp).await.map_err(anyhow::Error::from) }
+            )?;
+        } else {
+            axum::serve(listener, app).await?;
+        }
         Ok::<(), anyhow::Error>(())
     })?;
     Ok(())

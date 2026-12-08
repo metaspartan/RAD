@@ -50,36 +50,72 @@ impl SafetensorsIndex {
         self.weight_map.len()
     }
 
+    fn load_shard_path(path: &Path) -> Result<ShardFile> {
+        let file = File::open(path)?;
+        let mmap = unsafe { Mmap::map(&file)? };
+        if mmap.len() < 8 {
+            return Err(anyhow!("corrupt safetensors shard {}", path.display()));
+        }
+        let hdr_len = u64::from_le_bytes(mmap[0..8].try_into().unwrap()) as usize;
+        let hdr_end = 8 + hdr_len;
+        if hdr_end > mmap.len() {
+            return Err(anyhow!("safetensors header out of bounds in {}", path.display()));
+        }
+        let raw_map: HashMap<String, serde_json::Value> = serde_json::from_slice(&mmap[8..hdr_end])?;
+        let mut tensors = HashMap::with_capacity(raw_map.len());
+        for (k, v) in raw_map {
+            if k == "__metadata__" {
+                continue;
+            }
+            if let Ok(meta) = serde_json::from_value::<TensorMeta>(v) {
+                tensors.insert(k, meta);
+            }
+        }
+        Ok(ShardFile {
+            mmap,
+            data_base: hdr_end,
+            tensors,
+        })
+    }
+
+    pub fn add_overlay(&mut self, path: &Path) -> Result<usize> {
+        let file_path = if path.is_dir() {
+            let preferred = path.join("exl3_wo_b_l10_35_mia29.safetensors");
+            if preferred.is_file() {
+                preferred
+            } else {
+                let mut found = Vec::new();
+                for entry in std::fs::read_dir(path)? {
+                    let p = entry?.path();
+                    if p.extension().and_then(|e| e.to_str()) == Some("safetensors") {
+                        found.push(p);
+                    }
+                }
+                found.sort();
+                if found.len() == 1 {
+                    found.remove(0)
+                } else {
+                    return Err(anyhow!("specify exact overlay .safetensors file in {}", path.display()));
+                }
+            }
+        } else {
+            path.to_path_buf()
+        };
+        let shard = Self::load_shard_path(&file_path)?;
+        let key = format!("__overlay__{}", self.shards.len());
+        let mut n_over = 0usize;
+        for name in shard.tensors.keys() {
+            self.weight_map.insert(name.clone(), key.clone());
+            n_over += 1;
+        }
+        self.shards.insert(key, shard);
+        Ok(n_over)
+    }
+
     fn ensure_shard(&mut self, shard_name: &str) -> Result<&ShardFile> {
         if !self.shards.contains_key(shard_name) {
-            let file = File::open(self.model_dir.join(shard_name))?;
-            let mmap = unsafe { Mmap::map(&file)? };
-            if mmap.len() < 8 {
-                return Err(anyhow!("corrupt safetensors shard {shard_name}"));
-            }
-            let hdr_len = u64::from_le_bytes(mmap[0..8].try_into().unwrap()) as usize;
-            let hdr_end = 8 + hdr_len;
-            if hdr_end > mmap.len() {
-                return Err(anyhow!("safetensors header out of bounds in {shard_name}"));
-            }
-            let raw_map: HashMap<String, serde_json::Value> = serde_json::from_slice(&mmap[8..hdr_end])?;
-            let mut tensors = HashMap::with_capacity(raw_map.len());
-            for (k, v) in raw_map {
-                if k == "__metadata__" {
-                    continue;
-                }
-                if let Ok(meta) = serde_json::from_value::<TensorMeta>(v) {
-                    tensors.insert(k, meta);
-                }
-            }
-            self.shards.insert(
-                shard_name.to_string(),
-                ShardFile {
-                    mmap,
-                    data_base: hdr_end,
-                    tensors,
-                },
-            );
+            let shard = Self::load_shard_path(&self.model_dir.join(shard_name))?;
+            self.shards.insert(shard_name.to_string(), shard);
         }
         Ok(self.shards.get(shard_name).unwrap())
     }
