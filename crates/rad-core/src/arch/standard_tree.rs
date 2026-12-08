@@ -1690,23 +1690,53 @@ impl StandardLlm {
         min_p: f32,
         seed: u64,
     ) -> Result<i32> {
-        self.materialize_logits_if_screened()?;
         let s = self.stream;
-        unsafe {
-            ops_ext::rad_llm_sample_topk_topp(
-                s,
-                self.logits_buf.ptr as *const f32,
-                self.d_toks.ptr as *mut i32,
-                self.cfg.vocab_size as i32,
-                1,
-                temp,
-                top_k,
-                top_p,
-                min_p,
-                seed,
-            );
-            rad_hip::hipStreamSynchronize(s);
+        let mut fast_ok = false;
+        if self.logits_screened && !cfg!(target_os = "macos") && self.can_screen_lm_head(1) {
+            if let Some(ref head) = self.lm_head {
+                let rc = unsafe {
+                    ops_ext::rad_llm_lm_head_screen_sample(
+                        s,
+                        head.w.ptr as *const u8,
+                        8,
+                        self.xq_buf.ptr as *const core::ffi::c_void,
+                        std::ptr::null(),
+                        self.cfg.vocab_size as i32,
+                        self.cfg.n_embd as i32,
+                        1,
+                        -1,
+                        0,
+                        self.cfg.final_logit_softcap,
+                        temp,
+                        top_k,
+                        top_p,
+                        min_p,
+                        seed,
+                        self.d_toks.ptr as *mut i32,
+                        std::ptr::null_mut(),
+                    )
+                };
+                fast_ok = rc == 0;
+            }
         }
+        if !fast_ok {
+            self.materialize_logits_if_screened()?;
+            unsafe {
+                ops_ext::rad_llm_sample_topk_topp(
+                    s,
+                    self.logits_buf.ptr as *const f32,
+                    self.d_toks.ptr as *mut i32,
+                    self.cfg.vocab_size as i32,
+                    1,
+                    temp,
+                    top_k,
+                    top_p,
+                    min_p,
+                    seed,
+                );
+            }
+        }
+        unsafe { rad_hip::hipStreamSynchronize(s); }
         let mut out = [0u8; 4];
         dev_copy_to_host(&self.d_toks, &mut out)?;
         Ok(i32::from_le_bytes(out))
@@ -1721,33 +1751,7 @@ impl StandardLlm {
         min_p: f32,
         seed: u64,
     ) -> Result<i32> {
-        let s = self.stream;
-        let vocab = self.cfg.vocab_size;
-        let multi_ptr = self
-            .multi
-            .as_ref()
-            .ok_or_else(|| anyhow::anyhow!("multi state not enabled"))?
-            .logits_multi
-            .ptr as *const f32;
-        unsafe {
-            let row_ptr = multi_ptr.add(idx * vocab);
-            ops_ext::rad_llm_sample_topk_topp(
-                s,
-                row_ptr,
-                self.d_toks.ptr as *mut i32,
-                vocab as i32,
-                1,
-                temp,
-                top_k,
-                top_p,
-                min_p,
-                seed,
-            );
-            rad_hip::hipStreamSynchronize(s);
-        }
-        let mut out = [0u8; 4];
-        dev_copy_to_host(&self.d_toks, &mut out)?;
-        Ok(i32::from_le_bytes(out))
+        self.sample_multi_logits_gpu_batch(&[(idx, temp, top_k, top_p, min_p, seed)]).map(|v| v[0])
     }
 
     pub fn lm_head_sample_dev(

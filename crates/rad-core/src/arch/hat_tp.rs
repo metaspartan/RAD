@@ -661,6 +661,7 @@ impl StandardLlm {
             xq_buf: dev_alloc(xq_bytes.max(64))?,
             logits_buf: dev_alloc(if load_lm_head { cfg.vocab_size * 4 } else { 16 })?,
             logits_screened: false,
+            decode_graph_screened: false,
             last_head_idx: 0,
             d_toks: dev_alloc(max_batch * 4)?,
             d_pos: dev_alloc(max_batch * 4)?,
@@ -1232,6 +1233,7 @@ impl StandardLlm {
             };
             if cap_ok {
                 if let Ok(g) = cap {
+                    self.decode_graph_screened = self.logits_screened;
                     self.decode_graph = Some(g);
                     self.graph_state = 2;
                 } else {
@@ -1254,6 +1256,8 @@ impl StandardLlm {
             if let Some(ref g) = self.decode_graph {
                 g.launch_on(self.stream).map_err(rad_hip::HipFail)?;
             }
+            self.logits_screened = self.decode_graph_screened;
+            self.last_head_idx = 0;
             unsafe { rad_hip::hipStreamSynchronize(self.stream) };
             let mut out = 0i32;
             let raw = unsafe { std::slice::from_raw_parts_mut(&mut out as *mut i32 as *mut u8, 4) };

@@ -693,6 +693,17 @@ pub(crate) fn run_standard_worker(
                         let pp_s = tp.elapsed().as_secs_f64();
                         let pp_ms = pp_s * 1000.0;
                         metrics.requests_prefilling.store(0, Ordering::Relaxed);
+                        let mut gpu_reqs: Vec<(usize, f32, i32, f32, f32, u64)> = Vec::new();
+                        let mut jobs = jobs;
+                        for (idx, job) in jobs.iter_mut().enumerate() {
+                            if !(job.sampling.is_greedy() && !job.json_grammar) && (job.sampling.repetition_penalty - 1.0).abs() < 1e-4 {
+                                let sd = job.sampling.seed;
+                                job.sampling.seed = sd.wrapping_add(1);
+                                gpu_reqs.push((idx, job.sampling.temperature, job.sampling.top_k as i32, job.sampling.top_p, job.sampling.min_p, sd));
+                            }
+                        }
+                        let gpu_toks = engine.sample_multi_logits_gpu_batch(&gpu_reqs).ok();
+                        let mut gpu_pos = 0usize;
                         for (idx, (mut job, t_arg)) in jobs.into_iter().zip(first_toks.into_iter()).enumerate() {
                             let seq = seqs[idx];
                             let prompt_n = job.prompt_ids.len();
@@ -700,9 +711,9 @@ pub(crate) fn run_standard_worker(
                             let cur_tok = if greedy {
                                 t_arg
                             } else if (job.sampling.repetition_penalty - 1.0).abs() < 1e-4 {
-                                let sd = job.sampling.seed;
-                                job.sampling.seed = sd.wrapping_add(1);
-                                engine.sample_multi_logits_gpu(idx, job.sampling.temperature, job.sampling.top_k as i32, job.sampling.top_p, job.sampling.min_p, sd).unwrap_or(t_arg)
+                                let st = gpu_toks.as_ref().and_then(|v| v.get(gpu_pos).copied()).unwrap_or(t_arg);
+                                gpu_pos += 1;
+                                st
                             } else if let Ok(logits) = engine.copy_logits_multi(idx) {
                                 sample_from_logits(&logits, &[], &mut job.sampling)
                             } else {
@@ -1937,22 +1948,22 @@ pub(crate) fn run_standard_worker(
             let toks: Vec<i32> = active.iter().map(|s| s.cur_tok).collect();
             match tp_exec(tp_ref, || TpCmd::StepMulti { seqs: seqs.clone(), toks: toks.clone() }, || engine.step_multi(&seqs, &toks)) {
                 Ok(next_toks) => {
+                    let mut gpu_reqs: Vec<(usize, f32, i32, f32, f32, u64)> = Vec::new();
+                    for (idx, slot) in active.iter_mut().enumerate() {
+                        if !slot.greedy && slot.grammar.is_none() && (slot.job.sampling.repetition_penalty - 1.0).abs() < 1e-4 {
+                            let sd = slot.job.sampling.seed;
+                            slot.job.sampling.seed = sd.wrapping_add(1);
+                            gpu_reqs.push((idx, slot.job.sampling.temperature, slot.job.sampling.top_k as i32, slot.job.sampling.top_p, slot.job.sampling.min_p, sd));
+                        }
+                    }
+                    let gpu_toks = engine.sample_multi_logits_gpu_batch(&gpu_reqs).ok();
+                    let mut gpu_pos = 0usize;
                     for (idx, (slot, t)) in active.iter_mut().zip(next_toks.into_iter()).enumerate() {
                         if slot.greedy {
                             slot.cur_tok = t;
                         } else if slot.grammar.is_none() && (slot.job.sampling.repetition_penalty - 1.0).abs() < 1e-4 {
-                            let sd = slot.job.sampling.seed;
-                            slot.job.sampling.seed = sd.wrapping_add(1);
-                            slot.cur_tok = engine
-                                .sample_multi_logits_gpu(
-                                    idx,
-                                    slot.job.sampling.temperature,
-                                    slot.job.sampling.top_k as i32,
-                                    slot.job.sampling.top_p,
-                                    slot.job.sampling.min_p,
-                                    sd,
-                                )
-                                .unwrap_or(t);
+                            slot.cur_tok = gpu_toks.as_ref().and_then(|v| v.get(gpu_pos).copied()).unwrap_or(t);
+                            gpu_pos += 1;
                         } else if let Ok(logits) = engine.copy_logits_multi(idx) {
                             if let Some(ref mut g) = slot.grammar {
                                 slot.cur_tok = vocab_grammar.select_best_token(&logits, g);

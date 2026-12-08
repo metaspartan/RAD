@@ -319,7 +319,10 @@ pub(crate) async fn chat_completions(
     let initial_thinking = enable_thinking && !json_grammar;
     let include_usage = req.stream_options.as_ref().and_then(|o| o.include_usage).unwrap_or(false);
     let stop_seqs: Vec<String> = req.stop.map(|s| s.into_vec()).unwrap_or_default();
-    let base_seed = req.seed.unwrap_or_else(|| now_unix() ^ REQ_SEQ.load(Ordering::Relaxed));
+    let base_seed = req.seed.unwrap_or_else(|| {
+        let seq = REQ_SEQ.fetch_add(1, Ordering::Relaxed);
+        now_unix().wrapping_mul(0x9e3779b97f4a7c15) ^ seq.wrapping_mul(0xbf58476d1ce4e5b9)
+    });
     let extra_pen = req.presence_penalty.unwrap_or(0.0).max(req.frequency_penalty.unwrap_or(0.0)).clamp(0.0, 2.0);
     let eff_rep = req.repetition_penalty.unwrap_or_else(|| if extra_pen > 1e-4 { 1.0 + 0.15 * extra_pen } else { 1.0 });
     let (loop_repeats, blocked_sigs) = if st.arch_kind == rad_core::ArchKind::Inkling2 {

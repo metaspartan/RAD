@@ -808,6 +808,19 @@ extern "C" int rad_llm_lm_head_screen_sample(
         return cu_q2u_ensure_scratch(s, (size_t)64u * big_tiles) ? 0 : 1;
     }
     if (!xq) return 1;
+    if (use_subset == -1) {
+        int n_tiles = (n_vocab + 31) / 32;
+        if (n_sub < 0 || !g_cu_q2u_sc.cand_scores || (size_t)(n_sub + b) * (size_t)n_tiles > g_cu_q2u_sc.cap_tiles) return 1;
+        int nblk = k_dim >> 5;
+        size_t t_off = (size_t)n_sub * (size_t)n_tiles;
+        size_t c_off = t_off * 2u;
+        const q8_1_blk_q2u* xqb = reinterpret_cast<const q8_1_blk_q2u*>(xq) + (size_t)n_sub * (size_t)nblk;
+        int target_m = (top_k == -16) ? 256 : ((temp > 1e-5f) ? ((top_k > 0 && top_k * 8 > 256) ? (top_k * 8 > 512 ? 512 : top_k * 8) : 256) : 192);
+        cu_q2u_rescore_exact_k<<<dim3(b), dim3(256), 0, s>>>(
+            w_exact, xqb, g_cu_q2u_sc.cand_scores + c_off, g_cu_q2u_sc.cand_ids + c_off, g_cu_q2u_sc.tile_max + t_off, g_cu_q2u_sc.tile_sum + t_off,
+            nullptr, d_tok_out, d_conf_out, n_tiles, n_vocab, nblk, target_m, softcap, temp, top_k, top_p, min_p, seed);
+        return 0;
+    }
     CudaQ2uEntry* e = cu_q2u_get(s, w_exact, n_vocab, k_dim);
     if (!e || !e->q2_full) return 1;
     const uint8_t* w_use = e->q2_full;

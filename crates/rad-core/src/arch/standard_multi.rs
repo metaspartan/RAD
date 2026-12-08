@@ -25,6 +25,7 @@ pub(super) struct StdMultiState {
     pub(super) d_args_multi: DevBuf,
     pub(super) last_b: usize,
     pub(super) logits_screened: bool,
+    pub(super) logits_from_proj_out: bool,
     pub(super) multi_graphs: Vec<(Vec<usize>, bool, bool, rad_hip::CapturedGraph)>,
     pub(super) multi_graph_warmed: Vec<(Vec<usize>, bool)>,
     pub(super) multi_graph_failed: Vec<(Vec<usize>, bool)>,
@@ -165,6 +166,7 @@ impl StandardLlm {
             d_args_multi,
             last_b: 0,
             logits_screened: false,
+            logits_from_proj_out: false,
             multi_graphs: Vec::new(),
             multi_graph_warmed: Vec::new(),
             multi_graph_failed: Vec::new(),
@@ -282,25 +284,122 @@ impl StandardLlm {
         self.step_multi(&[seq], &[tok]).map(|v| v[0])
     }
 
-    pub fn copy_logits_multi(&mut self, idx: usize) -> Result<Vec<f32>> {
+    pub(super) fn multi_head_x_ptr(&self) -> *const f32 {
+        let skip_out_norm = self.hc.as_ref().map(|h| h.out_norm.is_some()).unwrap_or(false);
+        let from_proj = self.multi.as_ref().map(|m| m.logits_from_proj_out).unwrap_or(false);
+        let base_head_ptr = if skip_out_norm {
+            if from_proj { self.proj_out.ptr as *const f32 } else { self.cur.ptr as *const f32 }
+        } else {
+            self.norm_buf.ptr as *const f32
+        };
+        if self.rot_lm_head && self.hadamard.is_some() { self.rot_buf.ptr as *const f32 } else { base_head_ptr }
+    }
+
+    pub(super) fn materialize_logits_multi_if_screened(&mut self) -> Result<()> {
         let need_mat = self.multi.as_ref().map(|m| m.logits_screened).unwrap_or(false);
-        if need_mat {
-            let b = self.multi.as_ref().map(|m| m.last_b).unwrap_or(0);
-            if b > 0 {
-                let s = self.stream;
-                let skip_out_norm = self.hc.as_ref().map(|h| h.out_norm.is_some()).unwrap_or(false);
-                let base_head_ptr = if skip_out_norm { self.cur.ptr as *const f32 } else { self.norm_buf.ptr as *const f32 };
-                let head_x_ptr = if self.rot_lm_head && self.hadamard.is_some() { self.rot_buf.ptr as *const f32 } else { base_head_ptr };
-                let logits_ptr = self.multi.as_ref().unwrap().logits_multi.ptr as *mut f32;
-                if let Some(ref head) = self.lm_head {
-                    head.matmul(s, head_x_ptr, self.xq_buf.ptr, logits_ptr, b)?;
-                    unsafe { rad_hip::hipStreamSynchronize(s) };
-                }
-            }
-            if let Some(ref mut m) = self.multi {
-                m.logits_screened = false;
+        if !need_mat {
+            return Ok(());
+        }
+        let b = self.multi.as_ref().map(|m| m.last_b).unwrap_or(0);
+        if b > 0 {
+            let s = self.stream;
+            let head_x_ptr = self.multi_head_x_ptr();
+            let logits_ptr = self.multi.as_ref().unwrap().logits_multi.ptr as *mut f32;
+            if let Some(ref head) = self.lm_head {
+                head.matmul(s, head_x_ptr, self.xq_buf.ptr, logits_ptr, b)?;
+                unsafe { rad_hip::hipStreamSynchronize(s) };
             }
         }
+        if let Some(ref mut m) = self.multi {
+            m.logits_screened = false;
+        }
+        Ok(())
+    }
+
+    pub fn sample_multi_logits_gpu_batch(
+        &mut self,
+        items: &[(usize, f32, i32, f32, f32, u64)],
+    ) -> Result<Vec<i32>> {
+        if items.is_empty() {
+            return Ok(Vec::new());
+        }
+        let (last_b, screened, args_ptr, logits_ptr) = {
+            let m = self.multi.as_ref().ok_or_else(|| anyhow::anyhow!("multi state not enabled"))?;
+            (m.last_b, m.logits_screened, m.d_args_multi.ptr as *mut i32, m.logits_multi.ptr as *const f32)
+        };
+        for &(idx, ..) in items {
+            if idx >= last_b {
+                anyhow::bail!("sample_multi idx {idx} out of range ({last_b})");
+            }
+        }
+        let s = self.stream;
+        let vocab = self.cfg.vocab_size;
+        let mut fast_ok = false;
+        if screened && !cfg!(target_os = "macos") && self.can_screen_lm_head(1) {
+            if let Some(ref head) = self.lm_head {
+                let mut all_ok = true;
+                for &(idx, temp, top_k, top_p, min_p, seed) in items {
+                    let rc = unsafe {
+                        ops_ext::rad_llm_lm_head_screen_sample(
+                            s,
+                            head.w.ptr as *const u8,
+                            8,
+                            self.xq_buf.ptr as *const core::ffi::c_void,
+                            std::ptr::null(),
+                            vocab as i32,
+                            self.cfg.n_embd as i32,
+                            1,
+                            -1,
+                            idx as i32,
+                            self.cfg.final_logit_softcap,
+                            temp,
+                            top_k,
+                            top_p,
+                            min_p,
+                            seed,
+                            args_ptr.add(idx),
+                            std::ptr::null_mut(),
+                        )
+                    };
+                    if rc != 0 {
+                        all_ok = false;
+                        break;
+                    }
+                }
+                fast_ok = all_ok;
+            }
+        }
+        if !fast_ok {
+            self.materialize_logits_multi_if_screened()?;
+            for &(idx, temp, top_k, top_p, min_p, seed) in items {
+                unsafe {
+                    ops_ext::rad_llm_sample_topk_topp(
+                        s,
+                        logits_ptr.add(idx * vocab),
+                        args_ptr.add(idx),
+                        vocab as i32,
+                        1,
+                        temp,
+                        top_k,
+                        top_p,
+                        min_p,
+                        seed,
+                    );
+                }
+            }
+        }
+        unsafe { rad_hip::hipStreamSynchronize(s); }
+        let mut all_toks = vec![0i32; last_b];
+        let raw = unsafe { std::slice::from_raw_parts_mut(all_toks.as_mut_ptr() as *mut u8, last_b * 4) };
+        let rc = unsafe { rad_hip::hipMemcpy(raw.as_mut_ptr() as *mut core::ffi::c_void, args_ptr as *const core::ffi::c_void, last_b * 4, rad_hip::HIP_MEMCPY_DEVICE_TO_HOST) };
+        if rc != rad_hip::HIP_SUCCESS {
+            anyhow::bail!("hipMemcpy d_args_multi sample failed rc={rc}");
+        }
+        Ok(items.iter().map(|&(idx, ..)| all_toks[idx]).collect())
+    }
+
+    pub fn copy_logits_multi(&mut self, idx: usize) -> Result<Vec<f32>> {
+        self.materialize_logits_multi_if_screened()?;
         let m = self.multi.as_ref().ok_or_else(|| anyhow::anyhow!("multi not enabled"))?;
         if idx >= m.last_b {
             anyhow::bail!("logits idx {idx} out of range ({})", m.last_b);
@@ -389,6 +488,7 @@ impl StandardLlm {
             let m = self.multi.as_mut().unwrap();
             m.last_b = b;
             m.logits_screened = false;
+            m.logits_from_proj_out = false;
             (m.logits_multi.ptr as *mut f32, m.d_args_multi.ptr as *mut i32)
         };
 

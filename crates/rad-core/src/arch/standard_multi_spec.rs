@@ -438,75 +438,12 @@ impl StandardLlm {
             let head_x_ptr = self.verify_head_x_ptr();
             let mut multi_screened = false;
             if self.can_screen_lm_head(1) {
-                if let Some(ref head) = self.lm_head {
-                    let n_embd_i = n_embd as i32;
-                    let max_ch = if b >= 17 { 64usize } else { 16usize };
-                    let skip_out_norm = self.hc.as_ref().map(|h| h.out_norm.is_some()).unwrap_or(false);
-                    let head_q8_ready = !cfg!(target_os = "macos") && skip_out_norm && !self.rot_lm_head && matches!(head.fmt, LinearFormat::Q4_0 | LinearFormat::Q8_0);
-                    let same_params = |a: Option<(f32, i32, f32, f32, u64)>, c: Option<(f32, i32, f32, f32, u64)>| -> bool {
-                        match (a, c) {
-                            (None, None) => true,
-                            (Some((t1, k1, p1, m1, _)), Some((t2, k2, p2, m2, _))) => {
-                                t1.to_bits() == t2.to_bits() && k1 == k2 && p1.to_bits() == p2.to_bits() && m1.to_bits() == m2.to_bits()
-                            }
-                            _ => false,
-                        }
-                    };
-                    let uniform = sample_cfgs.windows(2).all(|w| same_params(w[0], w[1]));
-                    if uniform {
-                        let (temp, top_k, top_p, min_p, seed0) = sample_cfgs[0].unwrap_or((0.0, 0, 1.0, 0.0, 0));
-                        let mut ok = true;
-                        let mut r_off = 0usize;
-                        while r_off < b {
-                            let take = (b - r_off).min(max_ch);
-                            let row_x = unsafe { head_x_ptr.add(r_off * n_embd) };
-                            let xq_p = if cfg!(target_os = "macos") {
-                                std::ptr::null()
-                            } else if head_q8_ready && r_off == 0 && take == b {
-                                self.xq_buf.ptr as *const core::ffi::c_void
-                            } else {
-                                unsafe { ops::rad_quantize_q8_1(s, row_x, self.xq_buf.ptr, n_embd_i, take as i32); }
-                                self.xq_buf.ptr as *const core::ffi::c_void
-                            };
-                            let row_seed = seed0 ^ ((r_off as u64).wrapping_mul(0x9e3779b97f4a7c15));
-                            let rc = unsafe {
-                                ops_ext::rad_llm_lm_head_screen_sample(
-                                    s, head.w.ptr as *const u8, 8, xq_p, row_x,
-                                    vocab as i32, n_embd_i, take as i32, 0, 0,
-                                    self.cfg.final_logit_softcap, temp, top_k, top_p, min_p, row_seed,
-                                    d_out_ptr.add(r_off), std::ptr::null_mut(),
-                                )
-                            };
-                            if rc != 0 { ok = false; break; }
-                            r_off += take;
-                        }
-                        multi_screened = ok;
-                    } else if lengths.iter().all(|&l| l <= max_ch) {
-                        let mut ok = true;
-                        for u in 0..n_users {
-                            let off = offsets[u];
-                            let ku = lengths[u];
-                            let (temp, top_k, top_p, min_p, seed) = sample_cfgs[u].unwrap_or((0.0, 0, 1.0, 0.0, 0));
-                            let row_x = unsafe { head_x_ptr.add(off * n_embd) };
-                            let xq_p = if cfg!(target_os = "macos") {
-                                std::ptr::null()
-                            } else {
-                                unsafe { ops::rad_quantize_q8_1(s, row_x, self.xq_buf.ptr, n_embd_i, ku as i32); }
-                                self.xq_buf.ptr as *const core::ffi::c_void
-                            };
-                            let rc = unsafe {
-                                ops_ext::rad_llm_lm_head_screen_sample(
-                                    s, head.w.ptr as *const u8, 8, xq_p, row_x,
-                                    vocab as i32, n_embd_i, ku as i32, 0, 0,
-                                    self.cfg.final_logit_softcap, temp, top_k, top_p, min_p, seed,
-                                    d_out_ptr.add(off), std::ptr::null_mut(),
-                                )
-                            };
-                            if rc != 0 { ok = false; break; }
-                        }
-                        multi_screened = ok;
-                    }
-                }
+                let skip_out_norm = self.hc.as_ref().map(|h| h.out_norm.is_some()).unwrap_or(false);
+                let head_q8_ready = !cfg!(target_os = "macos")
+                    && skip_out_norm
+                    && !self.rot_lm_head
+                    && self.lm_head.as_ref().map(|h| matches!(h.fmt, LinearFormat::Q4_0 | LinearFormat::Q8_0)).unwrap_or(false);
+                multi_screened = self.try_screen_verify_multi_users(s, head_x_ptr, head_q8_ready, &offsets, &lengths, sample_cfgs, b, d_out_ptr);
             }
             if !multi_screened {
                 let logits_ptr = st.d_tree_logits.ptr as *mut f32;
@@ -1811,6 +1748,7 @@ impl StandardLlm {
             let m = self.multi.as_mut().ok_or_else(|| anyhow::anyhow!("multi not enabled"))?;
             m.last_b = n_users;
             m.logits_screened = false;
+            m.logits_from_proj_out = true;
             (m.logits_multi.ptr as *mut f32, m.d_args_multi.ptr as *mut i32)
         };
         let mut screened_ok = false;

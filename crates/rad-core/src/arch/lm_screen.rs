@@ -363,4 +363,127 @@ impl StandardLlm {
             ) == 0
         }
     }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn try_screen_verify_multi_users(
+        &self,
+        s: rad_hip::HipStream,
+        head_x_ptr: *const f32,
+        head_q8_ready: bool,
+        offsets: &[usize],
+        lengths: &[usize],
+        sample_cfgs: &[Option<(f32, i32, f32, f32, u64)>],
+        b: usize,
+        d_out_ptr: *mut i32,
+    ) -> bool {
+        if !self.can_screen_lm_head(1) {
+            return false;
+        }
+        let head = match self.lm_head.as_ref() {
+            Some(h) => h,
+            None => return false,
+        };
+        let vocab = self.cfg.vocab_size as i32;
+        let n_embd = self.cfg.n_embd;
+        let n_embd_i = n_embd as i32;
+        let max_ch = if b >= 17 { 64usize } else { 16usize };
+        let same_params = |a: Option<(f32, i32, f32, f32, u64)>, c: Option<(f32, i32, f32, f32, u64)>| -> bool {
+            match (a, c) {
+                (None, None) => true,
+                (Some((t1, k1, p1, m1, s1)), Some((t2, k2, p2, m2, s2))) => {
+                    t1.to_bits() == t2.to_bits() && k1 == k2 && p1.to_bits() == p2.to_bits() && m1.to_bits() == m2.to_bits() && s1 == s2
+                }
+                _ => false,
+            }
+        };
+        let uniform = sample_cfgs.windows(2).all(|w| same_params(w[0], w[1]));
+        if uniform {
+            let (temp, top_k, top_p, min_p, seed0) = sample_cfgs[0].unwrap_or((0.0, 0, 1.0, 0.0, 0));
+            let mut r_off = 0usize;
+            while r_off < b {
+                let take = (b - r_off).min(max_ch);
+                let row_x = unsafe { head_x_ptr.add(r_off * n_embd) };
+                let xq_p = if cfg!(target_os = "macos") {
+                    std::ptr::null()
+                } else if head_q8_ready && r_off == 0 && take == b {
+                    self.xq_buf.ptr as *const core::ffi::c_void
+                } else {
+                    unsafe { ops::rad_quantize_q8_1(s, row_x, self.xq_buf.ptr, n_embd_i, take as i32); }
+                    self.xq_buf.ptr as *const core::ffi::c_void
+                };
+                let row_seed = seed0 ^ ((r_off as u64).wrapping_mul(0x9e3779b97f4a7c15));
+                let rc = unsafe {
+                    ops_ext::rad_llm_lm_head_screen_sample(
+                        s, head.w.ptr as *const u8, 8, xq_p, row_x,
+                        vocab, n_embd_i, take as i32, 0, 0,
+                        self.cfg.final_logit_softcap, temp, top_k, top_p, min_p, row_seed,
+                        d_out_ptr.add(r_off), std::ptr::null_mut(),
+                    )
+                };
+                if rc != 0 { return false; }
+                r_off += take;
+            }
+            return true;
+        }
+        if !cfg!(target_os = "macos") && b <= max_ch {
+            if !head_q8_ready {
+                unsafe { ops::rad_quantize_q8_1(s, head_x_ptr, self.xq_buf.ptr, n_embd_i, b as i32); }
+            }
+            let xq_p = self.xq_buf.ptr as *const core::ffi::c_void;
+            let base_ok = unsafe {
+                ops_ext::rad_llm_lm_head_screen_sample(
+                    s, head.w.ptr as *const u8, 8, xq_p, head_x_ptr,
+                    vocab, n_embd_i, b as i32, 0, 0,
+                    self.cfg.final_logit_softcap, 0.0, 0, 1.0, 0.0, 0,
+                    d_out_ptr, std::ptr::null_mut(),
+                ) == 0
+            };
+            if base_ok {
+                let mut ok = true;
+                for u in 0..offsets.len() {
+                    if let Some((temp, top_k, top_p, min_p, seed)) = sample_cfgs[u] {
+                        if temp > 1e-5 {
+                            let off = offsets[u];
+                            let ku = lengths[u];
+                            let rc = unsafe {
+                                ops_ext::rad_llm_lm_head_screen_sample(
+                                    s, head.w.ptr as *const u8, 8, xq_p, std::ptr::null(),
+                                    vocab, n_embd_i, ku as i32, -1, off as i32,
+                                    self.cfg.final_logit_softcap, temp, top_k, top_p, min_p, seed,
+                                    d_out_ptr.add(off), std::ptr::null_mut(),
+                                )
+                            };
+                            if rc != 0 { ok = false; break; }
+                        }
+                    }
+                }
+                if ok { return true; }
+            }
+        }
+        if lengths.iter().all(|&l| l <= max_ch) {
+            for u in 0..offsets.len() {
+                let off = offsets[u];
+                let ku = lengths[u];
+                let (temp, top_k, top_p, min_p, seed) = sample_cfgs[u].unwrap_or((0.0, 0, 1.0, 0.0, 0));
+                let row_x = unsafe { head_x_ptr.add(off * n_embd) };
+                let xq_p = if cfg!(target_os = "macos") {
+                    std::ptr::null()
+                } else {
+                    unsafe { ops::rad_quantize_q8_1(s, row_x, self.xq_buf.ptr, n_embd_i, ku as i32); }
+                    self.xq_buf.ptr as *const core::ffi::c_void
+                };
+                let rc = unsafe {
+                    ops_ext::rad_llm_lm_head_screen_sample(
+                        s, head.w.ptr as *const u8, 8, xq_p, row_x,
+                        vocab, n_embd_i, ku as i32, 0, 0,
+                        self.cfg.final_logit_softcap, temp, top_k, top_p, min_p, seed,
+                        d_out_ptr.add(off), std::ptr::null_mut(),
+                    )
+                };
+                if rc != 0 { return false; }
+            }
+            return true;
+        }
+        false
+    }
 }

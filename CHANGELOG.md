@@ -2,6 +2,15 @@
 
 All notable changes to RAD are documented in this file.
 
+## [v0.77.2]
+
+### Highlights
+- **Fix Concurrent Temperature Sampling Garbage Output (#2) & Zero-Overhead Q2U Rescore Sampling (`crates/rad-core`, `crates/rad-serve`, `kernels/rocm`, `kernels/cuda`)**:
+  - Fixed a bug where `sample_multi_logits_gpu` read from an unwritten (all-zero) `logits_multi` buffer whenever Q2U screened `lm_head` was active (`m.logits_screened == true` during `step_multi` or `prefill_multi_seqs`), causing concurrent temperature-sampled requests to emit binary control-character garbage (`token_ids 0..63`) until `max_tokens`.
+  - Fixed single-request graph replay (`step_fast`) failing to restore `logits_screened = decode_graph_screened` after replaying `decode_graph`, which previously caused non-speculative sampled/grammar/repetition-penalty decode to re-sample stale logits from token 1 on step 2+.
+  - Fixed `copy_logits_multi` hidden-state buffer selection after `prefill_multi_seqs` (`logits_from_proj_out`), fixed concurrent default `seed` collisions in `handlers.rs` (`REQ_SEQ.fetch_add(1)` with SplitMix mixing), and fixed per-user `seed` isolation in `verify_multi_chains`.
+  - **Multi-User & Single-User Sampled Decode Speedup**: Added a Q2U rescore-only mode (`use_subset = -1`) to `rad_llm_lm_head_screen_sample` in both ROCm (`rad_q2u_lm.hip`) and CUDA (`rad_q2u_lm.cu`) plus batched `sample_multi_logits_gpu_batch` in `rad-core`/`rad-serve`. Temperature-sampled decode now rescores directly from the already-computed Q2U screening candidates (~500 KB read instead of a redundant full-vocab `lm_head` matmul) with a single stream sync per step, matching greedy decode throughput (+20.7% single-user `temp=1.0` speedup verified on Windows ROCm `gfx1151`, and single-screen mixed-temperature/multi-seed `verify_multi_chains` support).
+
 ## [v0.77.1]
 
 ### Highlights
