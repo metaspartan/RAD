@@ -1020,6 +1020,11 @@ __device__ __forceinline__ void dspark_mma_m16n8k16_f32(
     );
 }
 
+__device__ __forceinline__ float router_rope_angle(int pos, int ri, int rope_dim, float theta) {
+    float freq = exp2f(-((float)(2 * ri) / (float)rope_dim) * log2f(theta));
+    return (float)pos * freq;
+}
+
 __global__ __launch_bounds__(256)
 void mqa_flash_mma16_dspark_f16_k(
     const half* __restrict__ q,
@@ -1033,7 +1038,9 @@ void mqa_flash_mma16_dspark_f16_k(
     int max_ctx,
     int sliding_window,
     int blk_len,
-    float scale
+    float scale,
+    int rope_dim,
+    float rope_theta
 ) {
     int h0 = blockIdx.x * 16;
     int mr = blockIdx.y;
@@ -1156,6 +1163,8 @@ void mqa_flash_mma16_dspark_f16_k(
         __syncthreads();
     };
 
+    int rmask = max_ctx - 1;
+    bool pow2 = (max_ctx & rmask) == 0;
     for (int p0 = p_start; p0 < q0; p0 += 16) {
         int tile_len = q0 - p0;
         if (tile_len > 16) tile_len = 16;
@@ -1163,7 +1172,7 @@ void mqa_flash_mma16_dspark_f16_k(
             int r = i >> 6;
             int c4 = i & 63;
             if (r < tile_len) {
-                int slot = (p0 + r) % max_ctx;
+                int slot = pow2 ? ((p0 + r) & rmask) : ((p0 + r) % max_ctx);
                 const uint4* src_u4 = reinterpret_cast<const uint4*>(k_ring + (size_t)slot * 512);
                 reinterpret_cast<uint4*>(s_kv[r])[c4] = __ldg(src_u4 + c4);
             } else {
@@ -1187,6 +1196,8 @@ void mqa_flash_mma16_dspark_f16_k(
     }
 
     int col_w = warp * 64;
+    int rope_off = 512 - rope_dim;
+    bool in_rope = (rope_dim > 0 && col_w + 64 > rope_off);
     float inv0 = 1.0f / fmaxf(s_l[group_id], 1e-20f);
     float inv1 = 1.0f / fmaxf(s_l[group_id + 8], 1e-20f);
     half* oh0 = out + ((size_t)mr * n_heads + h0 + group_id) * 512 + col_w;
@@ -1194,10 +1205,25 @@ void mqa_flash_mma16_dspark_f16_k(
     #pragma unroll
     for (int nb = 0; nb < 8; ++nb) {
         int c0 = nb * 8 + tid * 2;
-        oh0[c0] = __float2half(o0[nb] * inv0);
-        oh0[c0 + 1] = __float2half(o1[nb] * inv0);
-        oh1[c0] = __float2half(o2[nb] * inv1);
-        oh1[c0 + 1] = __float2half(o3[nb] * inv1);
+        float v0 = o0[nb] * inv0;
+        float v1 = o1[nb] * inv0;
+        float v2 = o2[nb] * inv1;
+        float v3 = o3[nb] * inv1;
+        if (in_rope) {
+            int col_abs = col_w + c0;
+            if (col_abs >= rope_off) {
+                int ri = (col_abs - rope_off) >> 1;
+                float ang = router_rope_angle(q0 + mr, ri, rope_dim, rope_theta);
+                float cs = __cosf(ang), sn = -__sinf(ang);
+                float r0 = v0 * cs - v1 * sn, r1 = v0 * sn + v1 * cs;
+                float r2 = v2 * cs - v3 * sn, r3 = v2 * sn + v3 * cs;
+                v0 = r0; v1 = r1; v2 = r2; v3 = r3;
+            }
+        }
+        oh0[c0] = __float2half(v0);
+        oh0[c0 + 1] = __float2half(v1);
+        oh1[c0] = __float2half(v2);
+        oh1[c0 + 1] = __float2half(v3);
     }
 }
 
@@ -1396,7 +1422,11 @@ __global__ void dspark_splitkv_reduce_f16_k(
     const float* __restrict__ partial_ml,
     half* __restrict__ out,
     int n_heads,
-    int n_splits
+    int n_splits,
+    int q0_val,
+    const int* __restrict__ d_q0,
+    int rope_dim,
+    float rope_theta
 ) {
     int h = blockIdx.x;
     int mr = blockIdx.y;
@@ -1420,8 +1450,17 @@ __global__ void dspark_splitkv_reduce_f16_k(
         a1 += po[t * 2 + 1] * w;
     }
     float inv = 1.0f / fmaxf(g_l, 1e-20f);
+    float ox = a0 * inv, oy = a1 * inv;
+    int rope_off2 = (512 - rope_dim) >> 1;
+    if (rope_dim > 0 && t >= rope_off2) {
+        int q0 = d_q0 ? *d_q0 : q0_val;
+        float ang = router_rope_angle(q0 + mr, t - rope_off2, rope_dim, rope_theta);
+        float cs = __cosf(ang), sn = -__sinf(ang);
+        float rx = ox * cs - oy * sn, ry = ox * sn + oy * cs;
+        ox = rx; oy = ry;
+    }
     half2* oh2 = reinterpret_cast<half2*>(out + ((size_t)mr * n_heads + h) * 512);
-    oh2[t] = __float22half2_rn(make_float2(a0 * inv, a1 * inv));
+    oh2[t] = __float22half2_rn(make_float2(ox, oy));
 }
 
 void rad_cuda_mqa_attn_sink_dspark_f16(
@@ -1439,6 +1478,8 @@ void rad_cuda_mqa_attn_sink_dspark_f16(
     int sliding_window,
     int head_dim,
     float scale,
+    int rope_dim,
+    float rope_theta,
     cudaStream_t stream
 ) {
     (void)head_dim;
@@ -1454,13 +1495,13 @@ void rad_cuda_mqa_attn_sink_dspark_f16(
         );
         dim3 g2(n_heads, M);
         dspark_splitkv_reduce_f16_k<<<g2, 256, 0, stream>>>(
-            split_scratch, partial_ml, out, n_heads, n_splits
+            split_scratch, partial_ml, out, n_heads, n_splits, q0, d_q0, rope_dim, rope_theta
         );
         return;
     }
     dim3 grid(n_heads / 16, M);
     mqa_flash_mma16_dspark_f16_k<<<grid, 256, 0, stream>>>(
-        q, k_ring, kv_blk, attn_sink, out, n_heads, q0, d_q0, max_ctx, sliding_window, M, scale
+        q, k_ring, kv_blk, attn_sink, out, n_heads, q0, d_q0, max_ctx, sliding_window, M, scale, rope_dim, rope_theta
     );
 }
 

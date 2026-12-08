@@ -254,10 +254,14 @@ extern "C" {
         start_pos: i32,
         d_start_pos: *const i32,
         max_ctx: i32,
+        raw_ring: i32,
         sliding_window: i32,
         comp_ratio: i32,
         head_dim: i32,
         scale: f32,
+        rope_dim: i32,
+        rope_theta: f32,
+        rope_orig: i32,
         stream: CudaStream,
     );
 
@@ -270,6 +274,7 @@ extern "C" {
         n_pairs: i32,
         d_start_pos: *const i32,
         m_tokens: i32,
+        raw_ring: i32,
         head_dim: i32,
         rope_dim: i32,
         theta: f32,
@@ -300,6 +305,7 @@ extern "C" {
         d_slot_base: *const i32,
         d_pos: *const i32,
         slot_ctx: i32,
+        raw_ring: i32,
         head_dim: i32,
         stream: CudaStream,
     );
@@ -312,6 +318,7 @@ extern "C" {
         d_slot_base: *const i32,
         d_pos: *const i32,
         slot_ctx: i32,
+        raw_ring: i32,
         head_dim: i32,
         rope_dim: i32,
         theta: f32,
@@ -328,6 +335,8 @@ extern "C" {
         m: i32,
         d_slot_base: *const i32,
         d_pos: *const i32,
+        slot_ctx: i32,
+        raw_ring: i32,
         head_dim: i32,
         rope_dim: i32,
         theta: f32,
@@ -347,6 +356,7 @@ extern "C" {
         d_slot_base: *const i32,
         d_pos: *const i32,
         slot_ctx: i32,
+        raw_ring: i32,
         sliding_window: i32,
         comp_ratio: i32,
         scale: f32,
@@ -377,6 +387,7 @@ extern "C" {
         d_slot_base: *const i32,
         d_pos0: *const i32,
         slot_ctx: i32,
+        raw_ring: i32,
         sliding_window: i32,
         scale: f32,
         rope_dim: i32,
@@ -448,56 +459,8 @@ extern "C" {
         sliding_window: i32,
         head_dim: i32,
         scale: f32,
-        stream: CudaStream,
-    );
-
-    #[allow(dead_code)]
-    pub fn rad_cuda_markov_bias_add_f16(
-        logits_row: *const c_void,
-        markov_head: *const c_void,
-        markov_embed: *const c_void,
-        prev_tok: i32,
-        out_row: *mut c_void,
-        vocab_local: i32,
-        rank: i32,
-        stream: CudaStream,
-    );
-
-    #[allow(dead_code)]
-    pub fn rad_cuda_markov_argmax_f16(
-        logits_row: *const c_void,
-        markov_head: *const c_void,
-        markov_embed: *const c_void,
-        prev_tok: i32,
-        blk_vals: *mut c_void,
-        blk_ids: *mut c_void,
-        out_val: *mut c_void,
-        out_id: *mut c_void,
-        vocab_local: i32,
-        rank: i32,
-        stream: CudaStream,
-    );
-
-    #[allow(dead_code)]
-    pub fn rad_cuda_wo_a_gather_group_f16(
-        attn_out: *const c_void,
-        grp_in: *mut c_void,
-        m: i32,
-        n_heads_local: i32,
-        heads_per_grp: i32,
-        head_dim: i32,
-        gi: i32,
-        stream: CudaStream,
-    );
-
-    #[allow(dead_code)]
-    pub fn rad_cuda_wo_a_scatter_group_f16(
-        grp_out: *const c_void,
-        wo_mid: *mut c_void,
-        m: i32,
-        groups_local: i32,
-        o_lora_rank: i32,
-        gi: i32,
+        rope_dim: i32,
+        rope_theta: f32,
         stream: CudaStream,
     );
 
@@ -728,9 +691,13 @@ extern "C" {
         start_pos: i32,
         d_start_pos: *const i32,
         max_ctx: i32,
+        raw_ring: i32,
         sliding_window: i32,
         topk: i32,
         scale: f32,
+        rope_dim: i32,
+        rope_theta: f32,
+        rope_orig: i32,
         stream: CudaStream,
     );
 

@@ -3,29 +3,24 @@ use core::ffi::c_void;
 use rad_cuda::comm::Tp2Comm;
 use rad_cuda::{CudaCapturedGraph, CudaFail, CudaStream};
 use crate::cuda_ops;
-use crate::engine::{Dsv41Engine, MAX_BATCH, MAX_DECODE_BATCH};
+use crate::engine::{Dsv41Engine, MAX_BATCH, MAX_DECODE_BATCH, MAX_KV_SLOTS, SW_SLOT_RING};
 use crate::mtp::DsparkMtp;
 
 impl Dsv41Engine {
     pub fn set_kv_slot(&mut self, base: usize, ctx: usize) {
         self.kv_slot_base = base;
         self.kv_slot_ctx = ctx.min(self.max_ctx.saturating_sub(base)).max(1);
+        self.kv_raw_base = (base / self.kv_slot_ctx).min(MAX_KV_SLOTS - 1) * SW_SLOT_RING;
     }
 
     pub fn set_kv_slot_synced(&mut self, base: usize, ctx: usize, comm: &mut Tp2Comm) -> Result<()> {
-        let mut cmd = 9u32;
-        comm.broadcast_u32(&mut cmd)?;
-        let mut args = [base as u32, ctx as u32];
-        comm.broadcast_u32_array(&mut args)?;
+        comm.broadcast_cmd_u32s(9u32, &[base as u32, ctx as u32])?;
         self.set_kv_slot(base, ctx);
         Ok(())
     }
 
     pub fn set_pos_synced(&mut self, pos: usize, ctx_row: usize, comm: &mut Tp2Comm) -> Result<()> {
-        let mut cmd = 3u32;
-        comm.broadcast_u32(&mut cmd)?;
-        let mut args = [pos as u32, ctx_row as u32];
-        comm.broadcast_u32_array(&mut args)?;
+        comm.broadcast_cmd_u32s(3u32, &[pos as u32, ctx_row as u32])?;
         self.pos = pos;
         if let Some(ref mut mtp) = self.mtp {
             mtp.last_ctx_row = ctx_row;
@@ -111,6 +106,7 @@ impl Dsv41Engine {
                 d_bases,
                 d_pos,
                 slot_ctx as i32,
+                SW_SLOT_RING as i32,
                 tc.head_dim as i32,
                 tc.qk_rope_head_dim as i32,
                 r_theta,
@@ -187,6 +183,7 @@ impl Dsv41Engine {
                 d_bases,
                 d_pos,
                 slot_ctx as i32,
+                SW_SLOT_RING as i32,
                 tc.head_dim as i32,
                 tc.qk_rope_head_dim as i32,
                 r_theta,
@@ -235,6 +232,7 @@ impl Dsv41Engine {
                     d_bases,
                     d_pos,
                     slot_ctx as i32,
+                    slot_ctx as i32,
                     tc.head_dim as i32,
                     tc.qk_rope_head_dim as i32,
                     r_theta,
@@ -242,45 +240,47 @@ impl Dsv41Engine {
                     tc.rms_norm_eps,
                     stream,
                 );
-            } else {
+            } else if let (Some(ref rk), Some(ref wg), Some(ref rg)) = (&self.comp_slots[cs_idx].raw_kv, &self.comp_slots[cs_idx].weights.wgate, &self.comp_slots[cs_idx].raw_gate) {
                 cuda_ops::rad_cuda_kv_scatter_multi_f16(
                     self.d_kv.ptr,
-                    self.comp_slots[cs_idx].raw_kv.ptr,
+                    rk.ptr,
                     mi,
                     d_bases,
                     d_pos,
                     slot_ctx as i32,
+                    SW_SLOT_RING as i32,
                     tc.head_dim as i32,
                     stream,
                 );
-                if let (Some(ref wg), Some(ref rg)) = (&self.comp_slots[cs_idx].weights.wgate, &self.comp_slots[cs_idx].raw_gate) {
-                    self.exl3_proj(self.d_normed.ptr, wg, self.d_kv.ptr, mi, 0, stream);
-                    cuda_ops::rad_cuda_kv_scatter_multi_f16(
-                        self.d_kv.ptr,
-                        rg.ptr,
-                        mi,
-                        d_bases,
-                        d_pos,
-                        slot_ctx as i32,
-                        tc.head_dim as i32,
-                        stream,
-                    );
-                    cuda_ops::rad_cuda_csa2_compress_pair_multi_f16(
-                        self.comp_slots[cs_idx].raw_kv.ptr,
-                        rg.ptr,
-                        self.comp_slots[cs_idx].weights.norm.ptr,
-                        self.comp_slots[cs_idx].comp_kv.ptr,
-                        mi,
-                        d_bases,
-                        d_pos,
-                        tc.head_dim as i32,
-                        tc.qk_rope_head_dim as i32,
-                        r_theta,
-                        r_orig,
-                        tc.rms_norm_eps,
-                        stream,
-                    );
-                }
+                self.exl3_proj(self.d_normed.ptr, wg, self.d_kv.ptr, mi, 0, stream);
+                cuda_ops::rad_cuda_kv_scatter_multi_f16(
+                    self.d_kv.ptr,
+                    rg.ptr,
+                    mi,
+                    d_bases,
+                    d_pos,
+                    slot_ctx as i32,
+                    SW_SLOT_RING as i32,
+                    tc.head_dim as i32,
+                    stream,
+                );
+                cuda_ops::rad_cuda_csa2_compress_pair_multi_f16(
+                    rk.ptr,
+                    rg.ptr,
+                    self.comp_slots[cs_idx].weights.norm.ptr,
+                    self.comp_slots[cs_idx].comp_kv.ptr,
+                    mi,
+                    d_bases,
+                    d_pos,
+                    slot_ctx as i32,
+                    SW_SLOT_RING as i32,
+                    tc.head_dim as i32,
+                    tc.qk_rope_head_dim as i32,
+                    r_theta,
+                    r_orig,
+                    tc.rms_norm_eps,
+                    stream,
+                );
             }
         }
         let sink_ptr = (lw.attn_sink.ptr as *const f32).add(self.rank * n_heads_local);
@@ -305,6 +305,7 @@ impl Dsv41Engine {
             d_bases,
             d_pos,
             slot_ctx as i32,
+            SW_SLOT_RING as i32,
             sw,
             comp_ratio,
             attn_scale,
@@ -334,6 +335,7 @@ impl Dsv41Engine {
                 d_bases,
                 d_pos,
                 slot_ctx,
+                SW_SLOT_RING as i32,
                 tc.head_dim as i32,
                 tc.qk_rope_head_dim as i32,
                 tc.rope_theta,
@@ -647,7 +649,7 @@ impl Dsv41Engine {
         let pos0_bytes = unsafe { std::slice::from_raw_parts(slot_pos.as_ptr() as *const u8, n_users * 4) };
         let anc_bytes = unsafe { std::slice::from_raw_parts(anchors.as_ptr() as *const u8, n_users * 4) };
         self.d_tok_ids.copy_from(tok_bytes, Some(stream)).map_err(CudaFail)?;
-        let prev_off = 2048 * 4;
+        let prev_off = MAX_BATCH * 4;
         self.d_tok_ids.copy_from_offset(prev_off, anc_bytes, Some(stream)).map_err(CudaFail)?;
         self.d_multi_bases.copy_from(base_bytes, Some(stream)).map_err(CudaFail)?;
         self.d_multi_pos.copy_from(pos_bytes, Some(stream)).map_err(CudaFail)?;
@@ -704,6 +706,7 @@ impl Dsv41Engine {
                                 d_bases,
                                 d_pos0,
                                 slot_ctx as i32,
+                                SW_SLOT_RING as i32,
                                 tc.sliding_window as i32,
                                 attn_scale,
                                 tc.qk_rope_head_dim as i32,
@@ -758,6 +761,7 @@ impl Dsv41Engine {
                         d_bases,
                         d_pos0,
                         slot_ctx as i32,
+                        SW_SLOT_RING as i32,
                         tc.sliding_window as i32,
                         attn_scale,
                         tc.qk_rope_head_dim as i32,
@@ -951,14 +955,12 @@ impl Dsv41Engine {
         comm: &mut Tp2Comm,
     ) -> Result<Vec<i32>> {
         let m = tokens.len();
-        let mut cmd = 10u32;
-        comm.broadcast_u32(&mut cmd)?;
         let mut flat = Vec::with_capacity(1 + 3 * m);
         flat.push(slot_ctx as i32);
         flat.extend_from_slice(tokens);
         flat.extend_from_slice(slot_bases);
         flat.extend_from_slice(slot_pos);
-        comm.broadcast_i32_vec(&mut flat)?;
+        comm.broadcast_cmd_i32_vec(10u32, &flat)?;
         self.step_multi(tokens, slot_bases, slot_pos, slot_ctx, comm)
     }
 
@@ -973,8 +975,6 @@ impl Dsv41Engine {
     ) -> Result<Vec<i32>> {
         let m = tokens.len();
         let n_out = last_indices.len();
-        let mut cmd = 11u32;
-        comm.broadcast_u32(&mut cmd)?;
         let mut flat = Vec::with_capacity(3 + 3 * m + n_out);
         flat.push(slot_ctx as i32);
         flat.push(m as i32);
@@ -983,7 +983,7 @@ impl Dsv41Engine {
         flat.extend_from_slice(slot_bases);
         flat.extend_from_slice(slot_pos);
         flat.extend_from_slice(last_indices);
-        comm.broadcast_i32_vec(&mut flat)?;
+        comm.broadcast_cmd_i32_vec(11u32, &flat)?;
         self.prefill_multi(tokens, slot_bases, slot_pos, last_indices, slot_ctx, comm)
     }
 
@@ -997,15 +997,13 @@ impl Dsv41Engine {
         comm: &mut Tp2Comm,
     ) -> Result<Vec<Vec<i32>>> {
         let n_users = anchors.len();
-        let mut cmd = 12u32;
-        comm.broadcast_u32(&mut cmd)?;
         let mut flat = Vec::with_capacity(2 + 3 * n_users);
         flat.push(slot_ctx as i32);
         flat.push(n_draft as i32);
         flat.extend_from_slice(anchors);
         flat.extend_from_slice(slot_bases);
         flat.extend_from_slice(slot_pos);
-        comm.broadcast_i32_vec(&mut flat)?;
+        comm.broadcast_cmd_i32_vec(12u32, &flat)?;
         self.draft_dspark_multi(anchors, slot_bases, slot_pos, slot_ctx, n_draft, comm)
     }
 }

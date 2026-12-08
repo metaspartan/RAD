@@ -2,7 +2,7 @@ use anyhow::Result;
 use rad_cuda::comm::Tp2Comm;
 use rad_cuda::{CudaBuf, CudaFail};
 use crate::config::DeepseekV41Config;
-use crate::engine::MAX_BATCH;
+use crate::engine::{MAX_BATCH, SW_TOTAL_RING};
 use crate::safetensors::SafetensorsIndex;
 use crate::weights::{load_raw_buf_replicated, load_raw_buf_row_shard, Exl3Linear, LayerWeights};
 
@@ -30,7 +30,7 @@ impl DsparkMtp {
     pub fn load(
         mut idx: Option<&mut SafetensorsIndex>,
         cfg: &DeepseekV41Config,
-        max_ctx: usize,
+        _max_ctx: usize,
         comm: &mut Tp2Comm,
     ) -> Result<Self> {
         let tc = &cfg.text_config;
@@ -51,7 +51,7 @@ impl DsparkMtp {
                 comm,
             )?);
             kv_caches.push(MtpKvCache {
-                k_cache: CudaBuf::new(max_ctx * tc.head_dim * 2).map_err(CudaFail)?,
+                k_cache: CudaBuf::new(SW_TOTAL_RING * tc.head_dim * 2).map_err(CudaFail)?,
             });
         }
         let d = tc.hidden_size;
@@ -109,12 +109,8 @@ pub fn ngram_draft_cfg(history: &[i32], anchor: i32, max_k: usize, in_edit: bool
         } else {
             max_k.min(16)
         }
-    } else if best_len >= 12 {
-        max_k.min(32)
-    } else if best_len >= 8 {
+    } else if best_len >= 9 {
         max_k.min(16)
-    } else if best_len >= 6 {
-        max_k.min(12)
     } else {
         max_k.min(8)
     };

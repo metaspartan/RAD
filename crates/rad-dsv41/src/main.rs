@@ -408,7 +408,7 @@ fn run_bench_multi(cli: &Cli, comm: &mut Tp2Comm) -> Result<()> {
     if comm.rank != 0 {
         return worker_loop(&mut eng, comm);
     }
-    let slot_ctx = (cli.max_ctx / 8).min(8192).max(256);
+    let slot_ctx = (cli.max_ctx / 8).min(65536).max(256);
     let max_b = (cli.max_ctx / slot_ctx).clamp(1, 8);
     let prompts: [&[i32]; 4] = [
         &[0, 1000, 2000, 3000, 4000, 5000],

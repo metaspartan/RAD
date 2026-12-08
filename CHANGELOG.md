@@ -2,6 +2,20 @@
 
 All notable changes to RAD are documented in this file.
 
+## [v0.73.0]
+
+### Highlights
+- **DeepSeek 1017 (`rad-dsv41`) Full Native 1,048,576 (1M) Context on Dual DGX Sparks, Tensor Core Multi-User MQA, Fused Inverse-RoPE, & DSpark Speculative Improvements (`crates/rad-dsv41`, `crates/rad-cuda`, `kernels/cuda`)**:
+  - **16x Max-Context Unlock (`65,536 -> 1,048,576` tokens)**: Replaced full-context raw `k_cache` allocations across all 40 main layers, 3 DSpark MTP layers, and CSA2 `ratio > 1` `raw_kv`/`raw_gate` buffers with unified power-of-2 sliding-window ring buffers (`SW_SLOT_RING = 4096` per slot across up to 8 concurrent slots, single-cycle bitmask indexing `& (raw_ring - 1)`), omitted unused `raw_kv` on `ratio == 1` layers, lowered `MAX_BATCH` from `4096 -> 2048`, chunked DSA indexer score rows from `256 -> 64` (`4x` smaller `d_idx_scores`), widened `attn_graphs` mode keys from `u8 -> u16` (preventing overflow past 978K tokens), skipped host `h_ar_buf` allocation when ConnectX-7 RDMA is active, and added ring-wrap safety to prefix-cache LCP reuse in `sched.rs`. Scaled concurrent per-user `slot_ctx` up to `65,536` (`8x` increase from `8,192`) for 8 simultaneous users while keeping the full `1,048,576`-token window for solo requests.
+  - **Tensor Core Multi-User Flash MQA (`kernels/cuda/rad_dsv41_mqa_multi.cu`)**: Added dedicated `mma.sync.aligned.m16n8k16` multi-user causal MQA (`mqa_flash_mma_causal_multi_f16_k<1/2>`) and DSpark block-attention (`mqa_flash_mma_dspark_multi_f16_k<1/2>`) kernels with fused inverse-RoPE and bitmask ring indexing, wired into `kernels/cuda/build.sh`.
+  - **Fused Inverse-RoPE Across Solo Attention & DSpark MTP (`kernels/cuda/rad_dsv41_ops.cu`, `rad_dsv41_dsa.cu`, `rad_dsv41_router.cu`)**: Fused YaRN inverse-RoPE directly into the output epilogues of solo causal MMA, sparse DSA MMA, split-KV reduce, and DSpark MMA kernels, eliminating 43 separate kernel launches and extra DRAM passes per step, and removed dead unused legacy `markov_*` / `wo_a_*` kernels.
+  - **Coalesced TP=2 Control Broadcasts & Dynamic Confidence-Gated DSpark (`crates/rad-cuda/src/comm.rs`, `crates/rad-dsv41/src/engine.rs`, `mtp.rs`)**: Added `broadcast_cmd_u32s` and `broadcast_cmd_i32_vec` to pack TP=2 control commands and payloads into a single packet per operation; updated DSpark multi-block drafting to gate up to 4 blocks (`M=6/11/16/21`) on live cumulative token confidence calibrated to measured verify latencies (`61.6 / 76.0 / 91.0 / 106.0 ms`) and capped non-edit N-gram drafts at `16` tokens to prevent low-acceptance `M=32` stalls.
+  - **Verified on Dual DGX Spark TP=2 (`200GbE ConnectX-7 RoCE v2`, DeepSeek 1017 EXL3 + DSpark MTP + DSA + Vision, `--max-ctx 1048576`)**:
+    - Context length: **`65,536 -> 1,048,576` (`16x`)** with **`3.9-4.0 GiB` available RAM per Spark** after load (`3.2-3.6 GiB` available after full benchmark + CUDA graph cache), and **8x larger concurrent per-user context (`8,192 -> 65,536`)**.
+    - Long-context needle-in-a-haystack recall (100% exact): **`16,162` tokens (`1,187.5 tok/s`)**, **`73,662` tokens (`1,260.2 tok/s`)**, and **`131,161` tokens (`1,080.5 tok/s`)** across the 65,536 YaRN boundary.
+    - Multi-user concurrency: `MULTI C4` **`74.3 -> 78.8-79.5 agg tok/s` (`+6.1%` to `+7.0%`, `19.7-19.9 tok/s/user`)**, `MULTI C8` **`109.1 -> 115.5-118.6 agg tok/s` (`+5.9%` to `+8.7%`, `14.4-14.8 tok/s/user`)**, `MULTI C2` **`63.5 agg tok/s` (`31.7 tok/s/user`)**.
+    - Prefill & solo: `PREFILL 9.8K` **`1,189.7-1,209.7 tok/s`**, `POST_CONC_SOLO` **`56.9-59.3 tok/s`** (`0.07s` TTFT), `SINGLE Prose / Code / Math` **`33.8-35.9 / 38.8-40.8 / 54.1-56.3 tok/s`**.
+
 ## [v0.72.0]
 
 ### Highlights

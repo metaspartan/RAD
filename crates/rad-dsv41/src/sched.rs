@@ -1,4 +1,4 @@
-use crate::engine::{Dsv41Engine, MAX_BATCH};
+use crate::engine::{Dsv41Engine, MAX_BATCH, SW_SLOT_RING};
 use crate::mtp::ngram_draft_cfg;
 use crate::server::{RadMetrics, ServeEvent, ServeJob};
 use crate::vision;
@@ -81,6 +81,9 @@ fn compute_lcp(
                 lcp = lcp.min(ns);
             }
         }
+    }
+    if cached_seq.len() > SW_SLOT_RING && lcp.saturating_sub(128) + SW_SLOT_RING < cached_seq.len() {
+        return 0;
     }
     lcp
 }
@@ -313,6 +316,8 @@ pub fn run_scheduler_loop(
     let think_close_id = tok.token_to_id("</think>").map(|id| id as i32);
     let slot_ctx = if !eng.engram_layers.is_empty() {
         eng.max_ctx
+    } else if eng.max_ctx >= 65536 {
+        (eng.max_ctx / 8).min(65536)
     } else if eng.max_ctx >= 16384 {
         8192usize
     } else if eng.max_ctx >= 8192 {

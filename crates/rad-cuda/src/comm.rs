@@ -449,6 +449,39 @@ impl Tp2Comm {
         }
         Ok(())
     }
+
+    pub fn broadcast_cmd_u32s(&mut self, cmd: u32, vals: &[u32]) -> std::io::Result<()> {
+        if self.world_size() <= 1 || self.rank != 0 {
+            return Ok(());
+        }
+        let Some(ref mut s) = self.stream else {
+            return Ok(());
+        };
+        let mut framed = Vec::with_capacity(4 + vals.len() * 4);
+        framed.extend_from_slice(&cmd.to_le_bytes());
+        for &v in vals {
+            framed.extend_from_slice(&v.to_le_bytes());
+        }
+        s.write_all(&framed)
+    }
+
+    pub fn broadcast_cmd_i32_vec(&mut self, cmd: u32, data: &[i32]) -> std::io::Result<()> {
+        if self.world_size() <= 1 || self.rank != 0 {
+            return Ok(());
+        }
+        let Some(ref mut s) = self.stream else {
+            return Ok(());
+        };
+        let n = data.len();
+        let mut framed = Vec::with_capacity(8 + n * 4);
+        framed.extend_from_slice(&cmd.to_le_bytes());
+        framed.extend_from_slice(&(n as u32).to_le_bytes());
+        if n > 0 {
+            let bytes = unsafe { std::slice::from_raw_parts(data.as_ptr() as *const u8, n * 4) };
+            framed.extend_from_slice(bytes);
+        }
+        s.write_all(&framed)
+    }
 }
 
 fn f16_to_f32_fast(bits: u16) -> f32 {
