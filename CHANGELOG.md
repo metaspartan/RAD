@@ -2,6 +2,26 @@
 
 All notable changes to RAD are documented in this file.
 
+## [v0.71.0]
+
+### Highlights
+- **16 GB VRAM 64K TQ3 + DFlash 2 Auto-Budgeting & IQ3_XXS CUDA MoE Precision/Speedup (`crates/rad-core`, `crates/rad-serve`, `kernels/cuda`)**:
+  - Added free-VRAM guards (`cudaMemGetInfo`) to CUDA FP16 weight caches (`get_q4_as_f16` in `rad_ops_cuda.cu`, `cu_f16w_get` in `rad_cuda_opt.cu`, `lt_get_f16w` in `rad_cuda_mxfp8.cu`) so tight-VRAM Windows/Linux GPUs never spill cached weight copies into WDDM Shared GPU Memory / system RAM.
+  - Added tight-VRAM (`<= 18 GiB`) auto-budgeting across `StandardLlm` (`lm_head` Q4_0 alongside Q4_0 embeddings for 128+-expert GGUF MoE), `StdTreeState` (`cap = max_nodes.max(16)` instead of `64`, saving `231 MiB`), `UBTreeDrafter` KV cache (`hipMemGetInfo`-aware budget), and wired `--max-seqs` through to `RAD_STD_MAX_SEQS`.
+  - Upgraded `cu_moe_gu_act_grouped_iq_same_k` to FP32 `float4` shared-memory inputs, switched `b_tok <= 16` grouped IQ down-projection to FP32 `atomicAdd`, kept `b <= 16 && n <= 1024` F32 MoE routers in exact FP32, and added missing `Q5_K` (`13`), `Q6_K` (`14`), and `IQ4_XS` (`23`) specializations to all 4 IQ MoE dispatchers.
+  - **Verified on NVIDIA RTX 5080 (16 GB VRAM, `Qwen4-35B-A3B-GSQ-RCO-IQ3_XXS` + DFlash 2, `--ctx 65536 --kv-cache tq3`)**:
+    - VRAM dropped from `15,953 MiB` (`20 MiB` free, WDDM thrashing) to **`15,292 MiB` (`688 MiB` free at startup, `15,674 MiB` / `306 MiB` free peak at `60K`)** with zero manual env vars.
+    - Eliminated `45s` WDDM paging TTFT stalls (`45.0s -> 0.24s`), lifting 64K TQ3 + DFlash 2 decode to **`117.0 tok/s`** Prose, **`142.2 tok/s`** Code (`176.7 tok/s` `rad bench`), **`194.0 tok/s`** Math, **`104.8 tok/s`** at `8K` (`762.1 tok/s` prefill), **`99.2 tok/s`** at `32K` (`709.1 tok/s` prefill), and **`104.6 tok/s`** at `60K` (`685.2 tok/s` prefill).
+- **VoxCPM2 Audio Acceleration & Compatibility (`crates/rad-audio`, `crates/rad-serve`)**:
+  - Precomputed CFM Euler time embeddings (`precompute_cfm_time_embs`) once per `synthesize()` call instead of every patch (~2,000 fewer GPU syncs per utterance) and reused `dit_in_buf` / `tail_buf` across patches (`RTF 0.55x` / `1.80x` faster than real-time at 48 kHz on AMD R9700).
+  - Added `num_key_value_heads` GQA support to `SubTransformerJson` (`feat_encoder` / `feat_decoder`) and `reference_sample_rate` propagation through `AudioRequest` so 16kHz/24kHz reference audio is never pitch-shifted by assuming 48kHz.
+- **Image Generation VRAM Reduction & CFG Fixes (`kernels/cuda/rad_flux.cu`, `crates/rad-image/src/pipeline.rs`)**:
+  - Q-tiled CUDA `rad_vae_mid_attn` in `q_blk = 1024` chunks, reducing peak 1024x1024 CUDA VAE attention VRAM by `17x` (`1.61 GiB -> 96 MiB`) while keeping score tiles in L2 cache.
+  - Added single-load `encode_prompt_pair` for offloaded text encoders so CFG generation loads the text encoder once instead of twice per image, and fixed Qwen-Image-2.1 CFG activation (`guidance > 1.0`).
+- **DeepSeek 1017 (`rad-dsv41`) Native `--ui`, `--overlay`, EXL3 & DSA Optimizations (`crates/rad-dsv41`, `crates/rad-cuda`, `kernels/cuda`)**:
+  - Native zero-Python `--overlay <PATH>` for safetensors delta overlays (e.g., abliterated weights), automatic F16/BF16-to-F32 `gate_bias` loading, and embedded RAD Web UI (`--ui --ui-port 3342 --ui-no-auth`).
+  - EXL3 hardware `__funnelshift_r`, register-staged double-buffer prefetch in `exl3_moe_mma_m16_mul1_k` and `exl3_batched_group_mma_m16_mul1_k`, reduced shared-memory bank conflicts (`s_w[128][132]`), `mqa_flash_mma_f16_k<2, 1>` prefill dispatch (`M >= 32`), lowered EXL3 cuBLAS prefill threshold (`m >= 128`), fixed mixed-bit `w2.bits`/`w3.bits` dispatch, and fixed temporary capture-stream leak in `CudaCapturedGraph::capture`.
+
 ## [v0.70.0]
 
 ### Highlights

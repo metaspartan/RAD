@@ -327,6 +327,49 @@ impl Flux3Pipeline {
         })
     }
 
+    fn encode_prompt_pair(&mut self, pos: &str, neg: &str) -> Result<((Vec<f32>, usize), (Vec<f32>, usize))> {
+        if self.text_enc.is_some() {
+            let a = self.encode_prompt(pos)?;
+            let b = self.encode_prompt(neg)?;
+            return Ok((a, b));
+        }
+        let cached_a = self.prompt_cache.iter().find(|(k, _, _)| k == pos).map(|(_, v, l)| (v.clone(), *l));
+        let cached_b = self.prompt_cache.iter().find(|(k, _, _)| k == neg).map(|(_, v, l)| (v.clone(), *l));
+        if let (Some(a), Some(b)) = (cached_a.clone(), cached_b.clone()) {
+            return Ok((a, b));
+        }
+        let cfg = self.dit.cfg().clone();
+        let mut te = Flux3TextEncoder::load(
+            &self.te_path,
+            &self.tok_path,
+            cfg.pad_multiple,
+            cfg.text_out_layers.clone(),
+            cfg.prompt_template,
+            cfg.unpadded_text,
+            self.prefer_q4,
+        )?;
+        let a = match cached_a {
+            Some(v) => v,
+            None => {
+                let r = te.encode(pos)?;
+                if self.prompt_cache.len() >= 8 { self.prompt_cache.remove(0); }
+                self.prompt_cache.push((pos.to_string(), r.0.clone(), r.1));
+                r
+            }
+        };
+        let b = match cached_b {
+            Some(v) => v,
+            None => {
+                let r = te.encode(neg)?;
+                if self.prompt_cache.len() >= 8 { self.prompt_cache.remove(0); }
+                self.prompt_cache.push((neg.to_string(), r.0.clone(), r.1));
+                r
+            }
+        };
+        drop(te);
+        Ok((a, b))
+    }
+
     fn encode_prompt(&mut self, prompt: &str) -> Result<(Vec<f32>, usize)> {
         if let Some(ref mut te) = self.text_enc {
             return te.encode(prompt);
@@ -533,7 +576,8 @@ impl Flux3Pipeline {
         });
 
         let t_te = Instant::now();
-        let (txt_embeds, txt_len) = if let Ok(pe_path) = std::env::var("RAD_FLUX_PE_FILE") {
+        let use_cfg = guidance > 1.0 + 1e-4;
+        let (txt_embeds, txt_len, neg_opt) = if let Ok(pe_path) = std::env::var("RAD_FLUX_PE_FILE") {
             if !pe_path.is_empty() {
                 let bytes = std::fs::read(&pe_path)?;
                 let n = bytes.len() / 4;
@@ -542,12 +586,21 @@ impl Flux3Pipeline {
                     vals[i] = f32::from_le_bytes([ch[0], ch[1], ch[2], ch[3]]);
                 }
                 let seq = n / cfg.joint_attention_dim;
-                (vals, seq)
+                let neg = if use_cfg { Some(self.encode_prompt(req.negative_prompt.as_deref().unwrap_or(""))?) } else { None };
+                (vals, seq, neg)
+            } else if use_cfg {
+                let (a, b) = self.encode_prompt_pair(&req.prompt, req.negative_prompt.as_deref().unwrap_or(""))?;
+                (a.0, a.1, Some(b))
             } else {
-                self.encode_prompt(&req.prompt)?
+                let a = self.encode_prompt(&req.prompt)?;
+                (a.0, a.1, None)
             }
+        } else if use_cfg {
+            let (a, b) = self.encode_prompt_pair(&req.prompt, req.negative_prompt.as_deref().unwrap_or(""))?;
+            (a.0, a.1, Some(b))
         } else {
-            self.encode_prompt(&req.prompt)?
+            let a = self.encode_prompt(&req.prompt)?;
+            (a.0, a.1, None)
         };
         if let Ok(dump_pe) = std::env::var("RAD_FLUX_DUMP_PE") {
             if !dump_pe.is_empty() {
@@ -556,13 +609,9 @@ impl Flux3Pipeline {
             }
         }
         let d_txt = upload_f32(&txt_embeds)?;
-        let use_cfg = guidance > 1.0 + 1e-4 && req.negative_prompt.is_some();
-        let neg_pack = if use_cfg {
-            let neg_p = req.negative_prompt.as_deref().unwrap_or("");
-            let (ne, nl) = self.encode_prompt(neg_p)?;
-            Some((upload_f32(&ne)?, nl))
-        } else {
-            None
+        let neg_pack = match neg_opt {
+            Some((ne, nl)) => Some((upload_f32(&ne)?, nl)),
+            None => None,
         };
         let text_ms = t_te.elapsed().as_secs_f64() * 1000.0;
 

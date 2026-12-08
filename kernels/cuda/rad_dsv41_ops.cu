@@ -1586,12 +1586,11 @@ void rad_cuda_mqa_attn_sink_causal_f16(
                 return;
             }
         }
-        if (M >= 4) {
-            mqa_flash_mma_f16_k<1, 1><<<dim3(n_heads / 16, M), 256, 0, stream>>>(
-                q, k_cache, comp_kv, attn_sink, out, M, n_heads, start_pos, d_start_pos, max_ctx, sliding_window, comp_ratio, scale
-            );
+        if (M >= 32 && (n_heads % 32) == 0) {
+            mqa_flash_mma_f16_k<2, 1><<<dim3(n_heads / 32, M), 256, 0, stream>>>(q, k_cache, comp_kv, attn_sink, out, M, n_heads, start_pos, d_start_pos, max_ctx, sliding_window, comp_ratio, scale);
             return;
         }
+        if (M >= 4) { mqa_flash_mma_f16_k<1, 1><<<dim3(n_heads / 16, M), 256, 0, stream>>>(q, k_cache, comp_kv, attn_sink, out, M, n_heads, start_pos, d_start_pos, max_ctx, sliding_window, comp_ratio, scale); return; }
     }
     if (head_dim == 512 && M >= 16 && (n_heads % 8) == 0) {
         mqa_attn_sink_causal_mh_f16_k<8><<<dim3(n_heads / 8, M), 256, 0, stream>>>(

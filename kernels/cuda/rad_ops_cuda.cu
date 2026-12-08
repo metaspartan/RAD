@@ -1600,7 +1600,8 @@ static half* get_q4_as_f16(cudaStream_t s, const uint8_t* w, int n, int k) {
     size_t bytes = elems * sizeof(half);
     size_t nblk = (size_t)(k >> 5);
     size_t tot = (size_t)n * nblk;
-    if (g_cu_q4_f16_bytes + bytes <= kMaxQ4F16Cache) {
+    size_t free_b = 0, tot_b = 0;
+    if ((cu_is_integrated_gpu() || cudaMemGetInfo(&free_b, &tot_b) != cudaSuccess || free_b >= bytes + (512ULL << 20)) && g_cu_q4_f16_bytes + bytes <= kMaxQ4F16Cache) {
         half* wh = nullptr;
         if (cudaMalloc(&wh, bytes) == cudaSuccess) {
             cu_dequant_q4_soa_to_f16_k<<<(unsigned int)((tot + 255u) / 256u), 256, 0, s>>>(w, wh, n, k);

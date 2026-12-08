@@ -1785,8 +1785,9 @@ int rad_vae_upsample2x(void* s_v, const float* x, float* y, int c, int h, int w)
 int rad_vae_mid_attn(void* s_v, const float* q, const float* k, const float* v, float* out, int c, int hw) {
     cudaStream_t s = (cudaStream_t)s_v;
     size_t chw = (size_t)c * hw;
-    size_t scores_b = (size_t)hw * hw * 4u;
-    size_t probs_b = (size_t)hw * hw * 2u;
+    int q_blk = (hw > 1024) ? 1024 : hw;
+    size_t scores_b = (size_t)hw * (size_t)q_blk * 4u;
+    size_t probs_b = (size_t)hw * (size_t)q_blk * 2u;
     size_t qkv_b = chw * 2u * 3u;
     uint8_t* base = reinterpret_cast<uint8_t*>(grow_cu_buf(g_cu_mid_tmp, g_cu_mid_tmp_cap, qkv_b + scores_b + probs_b + 512u));
     half* qh = reinterpret_cast<half*>(base);
@@ -1801,25 +1802,30 @@ int rad_vae_mid_attn(void* s_v, const float* q, const float* k, const float* v, 
     cublasHandle_t h = rad_cuda_cublas_handle(s);
     float alpha = 1.0f;
     float beta = 0.0f;
-    cublasGemmEx(
-        h, CUBLAS_OP_N, CUBLAS_OP_T,
-        hw, hw, c,
-        &alpha,
-        kh, CUDA_R_16F, hw,
-        qh, CUDA_R_16F, hw,
-        &beta,
-        scores, CUDA_R_32F, hw,
-        CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP);
-    rad_vae_softmax_rows_to_f16_k<<<dim3(hw), dim3(256), 0, s>>>(scores, probs, hw, 1.0f / sqrtf((float)c));
-    cublasGemmEx(
-        h, CUBLAS_OP_T, CUBLAS_OP_N,
-        hw, c, hw,
-        &alpha,
-        probs, CUDA_R_16F, hw,
-        vh, CUDA_R_16F, hw,
-        &beta,
-        out, CUDA_R_32F, hw,
-        CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP);
+    float scale = 1.0f / sqrtf((float)c);
+    for (int q0 = 0; q0 < hw; q0 += q_blk) {
+        int qb = hw - q0;
+        if (qb > q_blk) qb = q_blk;
+        cublasGemmEx(
+            h, CUBLAS_OP_N, CUBLAS_OP_T,
+            hw, qb, c,
+            &alpha,
+            kh, CUDA_R_16F, hw,
+            qh + q0, CUDA_R_16F, hw,
+            &beta,
+            scores, CUDA_R_32F, hw,
+            CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP);
+        rad_vae_softmax_rows_to_f16_k<<<dim3(qb), dim3(256), 0, s>>>(scores, probs, hw, scale);
+        cublasGemmEx(
+            h, CUBLAS_OP_T, CUBLAS_OP_N,
+            qb, c, hw,
+            &alpha,
+            probs, CUDA_R_16F, hw,
+            vh, CUDA_R_16F, hw,
+            &beta,
+            out + q0, CUDA_R_32F, hw,
+            CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP);
+    }
     return 0;
 }
 int rad_vae_bn_unpatchify(void* s_v, const float* latents_seq, const float* bn_mean, const float* bn_var, float* out, int c_lat, int lh, int lw, float eps) {

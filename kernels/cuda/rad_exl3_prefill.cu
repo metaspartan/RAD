@@ -158,7 +158,7 @@ void exl3_dequant_eff_f16_k(
     int nb0 = blockIdx.x * 8;
 
     __shared__ alignas(16) uint32_t s_p[8][PACKED_U32];
-    __shared__ alignas(16) half s_w[128][136];
+    __shared__ alignas(16) half s_w[128][132];
 
     int gid = lane >> 2;
     int tid = lane & 3;
@@ -262,7 +262,7 @@ void exl3_dequant_eff_batched_f16_k(
     int nb0 = blockIdx.x * 8;
 
     __shared__ alignas(16) uint32_t s_p[8][PACKED_U32];
-    __shared__ alignas(16) half s_w[128][136];
+    __shared__ alignas(16) half s_w[128][132];
 
     int gid = lane >> 2;
     int tid = lane & 3;

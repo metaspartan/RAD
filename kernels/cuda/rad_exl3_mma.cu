@@ -39,8 +39,7 @@ __device__ __forceinline__ void mma_store_z_row(
 }
 
 __device__ __forceinline__ uint32_t mma_fshift(uint32_t b, uint32_t a, int shift) {
-    uint64_t merged = ((uint64_t)a << 32) | (uint64_t)b;
-    return (uint32_t)(merged >> shift);
+    return __funnelshift_r(b, a, shift);
 }
 
 __device__ __forceinline__ half2 mma_decode_mul1_2(uint32_t idx0, uint32_t idx1) {
@@ -679,9 +678,11 @@ void exl3_moe_mma_m16_mul1_k(
             for (int sub = 0; sub < 8; ++sub) {
                 int cur_buf = sub & 1;
                 int nxt_buf = cur_buf ^ 1;
-                if (sub + 1 < 8 && lane < PACKED_U4) {
+                uint4 next_g;
+                bool has_nxt = (sub + 1 < 8 && lane < PACKED_U4);
+                if (has_nxt) {
                     const uint4* gn = reinterpret_cast<const uint4*>(trellis + ((size_t)(kt0 + sub + 1) * N_tiles + n_tile) * PACKED_U16);
-                    (nxt_buf ? s_u4_1 : s_u4_0)[lane] = mma_ld_trel_u4(gn + lane);
+                    next_g = mma_ld_trel_u4(gn + lane);
                 }
 
                 uint32_t b00, b01, b10, b11;
@@ -695,6 +696,9 @@ void exl3_moe_mma_m16_mul1_k(
                 }
                 mma_m16n8k16_f32(c00, c01, c02, c03, a0, a1, a2, a3, b00, b01);
                 mma_m16n8k16_f32(c10, c11, c12, c13, a0, a1, a2, a3, b10, b11);
+                if (has_nxt) {
+                    (nxt_buf ? s_u4_1 : s_u4_0)[lane] = next_g;
+                }
                 if (sub + 1 < 8) {
                     __syncwarp();
                 }
@@ -1319,9 +1323,11 @@ void exl3_batched_group_mma_m16_mul1_k(
             for (int sub = 0; sub < 8; ++sub) {
                 int cur_buf = sub & 1;
                 int nxt_buf = cur_buf ^ 1;
-                if (sub + 1 < 8 && lane < PACKED_U4) {
+                uint4 next_g;
+                bool has_nxt = (sub + 1 < 8 && lane < PACKED_U4);
+                if (has_nxt) {
                     const uint4* gn = reinterpret_cast<const uint4*>(trellis + ((size_t)(kt0 + sub + 1) * N_tiles + n_tile) * PACKED_U16);
-                    (nxt_buf ? s_u4_1 : s_u4_0)[lane] = mma_ld_trel_u4(gn + lane);
+                    next_g = mma_ld_trel_u4(gn + lane);
                 }
                 uint32_t b00, b01, b10, b11;
                 mma_dq8_mul1<BITS>(smem.k.s_packed[cur_buf][warp], lane * 8, b00, b01, b10, b11);
@@ -1338,6 +1344,7 @@ void exl3_batched_group_mma_m16_mul1_k(
                 }
                 mma_m16n8k16_f32(c00, c01, c02, c03, a0, a1, a2, a3, b00, b01);
                 mma_m16n8k16_f32(c10, c11, c12, c13, a0, a1, a2, a3, b10, b11);
+                if (has_nxt) (nxt_buf ? s_u4_1 : s_u4_0)[lane] = next_g;
                 if (sub + 1 < 8) __syncwarp();
             }
         }

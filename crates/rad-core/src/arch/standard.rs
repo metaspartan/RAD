@@ -332,7 +332,7 @@ impl StandardLlm {
                 "lm_head.weight",
                 "language_model.lm_head.weight",
             ]) {
-                Some(src.load_linear_gpu(hn, None, LinearFormat::Q8_0)?)
+                Some(src.load_linear_gpu(hn, None, if tight_vram_moe && prefer_q4 { emb_fmt } else { LinearFormat::Q8_0 })?)
             } else {
                 None
             }

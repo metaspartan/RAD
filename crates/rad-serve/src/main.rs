@@ -1693,6 +1693,9 @@ async fn async_main() -> anyhow::Result<()> {
     });
     let image_tok_id = tokenizer.token_to_id("<|content_image|>").map(|id| id as i32);
     std::env::set_var("RAD_KV_BLOCK_SIZE", opts.kv_block_size.to_string());
+    if std::env::var("RAD_STD_MAX_SEQS").is_err() && opts.max_seqs <= 16 {
+        std::env::set_var("RAD_STD_MAX_SEQS", opts.max_seqs.to_string());
+    }
     let metrics = Arc::new(metrics::Metrics::new());
     let api_keys: Vec<String> = opts
         .api_key

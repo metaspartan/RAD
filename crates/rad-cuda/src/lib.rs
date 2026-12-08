@@ -161,11 +161,11 @@ impl CudaCapturedGraph {
         let mut exec = std::ptr::null_mut();
         let rc = cudaGraphInstantiateWithFlags(&mut exec, g, 0);
         cudaGraphDestroy(g);
+        cudaStreamDestroy(s);
         if rc != CUDA_SUCCESS {
-            cudaStreamDestroy(s);
             return Err(rc);
         }
-        Ok(Self { exec, stream: s })
+        Ok(Self { exec, stream: std::ptr::null_mut() })
     }
 
     pub fn launch(&self) -> Result<(), CudaError> {

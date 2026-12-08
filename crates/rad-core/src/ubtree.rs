@@ -416,7 +416,16 @@ impl UBTreeDrafter {
 
         let env_cap = std::env::var("RAD_DFLASH_MAX_CTX").ok().and_then(|s| s.parse::<usize>().ok());
         let per_tok_bytes = (n_layers * n_head_kv * dh * 4).max(1);
-        let auto_cap = (2684354560usize / per_tok_bytes).max(8192);
+        let mut kv_budget = 2684354560usize;
+        let mut free_b: usize = 0;
+        let mut total_b: usize = 0;
+        if unsafe { rad_hip::hipMemGetInfo(&mut free_b, &mut total_b) } == rad_hip::HIP_SUCCESS {
+            if total_b <= (18usize << 30) || free_b < 3 * 1024 * 1024 * 1024 {
+                kv_budget = free_b.saturating_sub(576 * 1024 * 1024);
+            }
+        }
+        let min_cap = if kv_budget < 128 * 1024 * 1024 { 2048 } else { 8192 };
+        let auto_cap = (kv_budget / per_tok_bytes).max(min_cap);
         let eff_ctx = match env_cap {
             Some(c) if c > 0 => max_ctx.min(c),
             _ => max_ctx.min(auto_cap),

@@ -16,6 +16,7 @@ pub struct AudioRequest {
     pub instructions: Option<String>,
     pub lyrics: Option<String>,
     pub reference_audio: Option<Vec<f32>>,
+    pub reference_sample_rate: Option<u32>,
     pub reference_text: Option<String>,
     pub duration_seconds: Option<f32>,
     pub steps: Option<usize>,
@@ -39,6 +40,7 @@ impl Default for AudioRequest {
             instructions: None,
             lyrics: None,
             reference_audio: None,
+            reference_sample_rate: None,
             reference_text: None,
             duration_seconds: None,
             steps: None,
@@ -158,9 +160,10 @@ impl AudioPipeline {
                 eng.synthesize(&p)?
             }
             LoadedAudioBackend::VoxCpm2(eng) => {
+                let ref_sr = req.reference_sample_rate.unwrap_or(self.cfg.sample_rate);
                 let ref_16k = req.reference_audio.as_deref().map(|a| {
-                    if self.cfg.sample_rate != 16000 {
-                        resample_linear(a, 1, self.cfg.sample_rate, 16000)
+                    if ref_sr != 16000 && ref_sr > 0 {
+                        resample_linear(a, 1, ref_sr, 16000)
                     } else {
                         a.to_vec()
                     }

@@ -287,7 +287,11 @@ impl StandardLlm {
     }
 
     pub(super) fn ensure_tree_state(&mut self, max_nodes: usize) -> Result<()> {
-        let cap = max_nodes.max(64);
+        let mut free_b: usize = 0;
+        let mut total_b: usize = 0;
+        let tight = unsafe { rad_hip::hipMemGetInfo(&mut free_b, &mut total_b) } == rad_hip::HIP_SUCCESS
+            && (total_b <= (18usize << 30) || free_b < (2usize << 30));
+        let cap = if tight { max_nodes.max(16) } else { max_nodes.max(64) };
         if let Some(ref st) = self.tree_state {
             if st.max_nodes >= cap {
                 return Ok(());

@@ -84,6 +84,8 @@ struct SubTransformerJson {
     ffn_dim: usize,
     #[serde(default = "default_16")]
     num_heads: usize,
+    #[serde(default)]
+    num_key_value_heads: Option<usize>,
     #[serde(default = "default_12_u")]
     num_layers: usize,
     kv_channels: Option<usize>,
@@ -966,7 +968,7 @@ impl VoxCpm2Engine {
         )?;
         let feat_encoder = MiniCpmStack::load(
             &src, "feat_encoder.encoder", ec.num_layers, ec.hidden_dim, ec.ffn_dim,
-            ec.num_heads, lm.num_key_value_heads, enc_hd, lm.rms_norm_eps,
+            ec.num_heads, ec.num_key_value_heads.unwrap_or(lm.num_key_value_heads), enc_hd, lm.rms_norm_eps,
             lm.use_mup, lm.scale_depth, Some(enc_rope),
         )?;
 
@@ -996,7 +998,7 @@ impl VoxCpm2Engine {
         )?;
         let feat_decoder = MiniCpmStack::load(
             &src, "feat_decoder.estimator.decoder", dc.num_layers, dc.hidden_dim, dc.ffn_dim,
-            dc.num_heads, lm.num_key_value_heads, dit_hd, lm.rms_norm_eps,
+            dc.num_heads, dc.num_key_value_heads.unwrap_or(lm.num_key_value_heads), dit_hd, lm.rms_norm_eps,
             lm.use_mup, lm.scale_depth, Some(dit_rope),
         )?;
 
@@ -1112,16 +1114,63 @@ impl VoxCpm2Engine {
         run_linear_cpu_io(self.stream, &self.enc_to_lm, d_in, d_out, &cls, t_patches)
     }
 
+    fn precompute_cfm_time_embs(
+        &self,
+        n_timesteps: usize,
+        d_in: &mut DevBuf,
+        d_out: &mut DevBuf,
+    ) -> Result<(Vec<f32>, usize, Vec<Vec<f32>>)> {
+        let d_dit = self.feat_decoder.hidden_size;
+        let steps = n_timesteps.max(2);
+        let mut t_span = Vec::with_capacity(steps + 1);
+        for i in 0..=steps {
+            let u = 1.0f32 - (i as f32) / (steps as f32);
+            let ts = u + ((std::f32::consts::FRAC_PI_2 * u).cos() - 1.0 + u);
+            t_span.push(ts);
+        }
+        let zero_dt_sin = sinusoidal_pos_emb(0.0, d_dit);
+        let mut dt_h = run_linear_cpu_io(self.stream, &self.dit_dtime_1, d_in, d_out, &zero_dt_sin, 1)?;
+        silu_vec(&mut dt_h);
+        let dt_emb = run_linear_cpu_io(self.stream, &self.dit_dtime_2, d_in, d_out, &dt_h, 1)?;
+        let zero_init_steps = (((steps + 1) as f32) * 0.04).floor().max(1.0) as usize;
+        let mut t_embs = Vec::with_capacity(steps);
+        let mut t = t_span[0];
+        let mut dt = t_span[0] - t_span[1];
+        for step in 1..=steps {
+            if step > zero_init_steps {
+                let t_sin = sinusoidal_pos_emb(t, d_dit);
+                let mut t_h = run_linear_cpu_io(self.stream, &self.dit_time_1, d_in, d_out, &t_sin, 1)?;
+                silu_vec(&mut t_h);
+                let mut t_emb = run_linear_cpu_io(self.stream, &self.dit_time_2, d_in, d_out, &t_h, 1)?;
+                for i in 0..d_dit {
+                    t_emb[i] += dt_emb[i];
+                }
+                t_embs.push(t_emb);
+            } else {
+                t_embs.push(Vec::new());
+            }
+            t -= dt;
+            if step < steps {
+                dt = t - t_span[step + 1];
+            }
+        }
+        Ok((t_span, zero_init_steps, t_embs))
+    }
+
     fn run_cfm_euler(
         &self,
         mu: &[f32],
         cond_pd: &[f32],
-        n_timesteps: usize,
+        t_span: &[f32],
+        zero_init_steps: usize,
+        t_embs: &[Vec<f32>],
         cfg_value: f32,
         rng: &mut SplitMix,
         dit_sc: &mut StackScratch,
         d_in: &mut DevBuf,
         d_out: &mut DevBuf,
+        dit_in: &mut Vec<f32>,
+        tail: &mut Vec<f32>,
     ) -> Result<Vec<f32>> {
         let p = self.patch_size;
         let fd = self.feat_dim;
@@ -1130,25 +1179,12 @@ impl VoxCpm2Engine {
         for v in &mut x {
             *v = rng.next_normal();
         }
-
-        let steps = n_timesteps.max(2);
-        let mut t_span = Vec::with_capacity(steps + 1);
-        for i in 0..=steps {
-            let u = 1.0f32 - (i as f32) / (steps as f32);
-            let ts = u + ((std::f32::consts::FRAC_PI_2 * u).cos() - 1.0 + u);
-            t_span.push(ts);
-        }
-
+        let steps = t_embs.len();
         let cond_emb = run_linear_cpu_io(self.stream, &self.dit_cond_proj, d_in, d_out, cond_pd, p)?;
-        let zero_dt_sin = sinusoidal_pos_emb(0.0, d_dit);
-        let mut dt_h = run_linear_cpu_io(self.stream, &self.dit_dtime_1, d_in, d_out, &zero_dt_sin, 1)?;
-        silu_vec(&mut dt_h);
-        let dt_emb = run_linear_cpu_io(self.stream, &self.dit_dtime_2, d_in, d_out, &dt_h, 1)?;
-
-        let zero_init_steps = (((steps + 1) as f32) * 0.04).floor().max(1.0) as usize;
         let mu_toks = mu.len() / d_dit;
         let seq_len = mu_toks + 1 + p + p;
-        let mut dit_in = vec![0.0f32; 2 * seq_len * d_dit];
+        dit_in.resize(2 * seq_len * d_dit, 0.0);
+        tail.resize(2 * p * d_dit, 0.0);
 
         let mut t = t_span[0];
         let mut dt = t_span[0] - t_span[1];
@@ -1156,13 +1192,7 @@ impl VoxCpm2Engine {
         for step in 1..=steps {
             if step > zero_init_steps {
                 let x_emb = run_linear_cpu_io(self.stream, &self.dit_in_proj, d_in, d_out, &x, p)?;
-                let t_sin = sinusoidal_pos_emb(t, d_dit);
-                let mut t_h = run_linear_cpu_io(self.stream, &self.dit_time_1, d_in, d_out, &t_sin, 1)?;
-                silu_vec(&mut t_h);
-                let mut t_emb = run_linear_cpu_io(self.stream, &self.dit_time_2, d_in, d_out, &t_h, 1)?;
-                for i in 0..d_dit {
-                    t_emb[i] += dt_emb[i];
-                }
+                let t_emb = &t_embs[step - 1];
 
                 dit_in.fill(0.0);
                 let b0 = 0;
@@ -1172,16 +1202,15 @@ impl VoxCpm2Engine {
                 let c_off = (mu_toks + 1) * d_dit;
                 let x_off = (mu_toks + 1 + p) * d_dit;
                 for &b_off in &[b0, b1] {
-                    dit_in[b_off + t_off..b_off + t_off + d_dit].copy_from_slice(&t_emb);
+                    dit_in[b_off + t_off..b_off + t_off + d_dit].copy_from_slice(t_emb);
                     dit_in[b_off + c_off..b_off + c_off + p * d_dit].copy_from_slice(&cond_emb);
                     dit_in[b_off + x_off..b_off + x_off + p * d_dit].copy_from_slice(&x_emb);
                 }
 
-                let hidden = self.feat_decoder.forward_batch(self.stream, dit_sc, &dit_in, 2, seq_len, false, None)?;
-                let mut tail = vec![0.0f32; 2 * p * d_dit];
+                let hidden = self.feat_decoder.forward_batch(self.stream, dit_sc, dit_in, 2, seq_len, false, None)?;
                 tail[..p * d_dit].copy_from_slice(&hidden[b0 + x_off..b0 + x_off + p * d_dit]);
                 tail[p * d_dit..].copy_from_slice(&hidden[b1 + x_off..b1 + x_off + p * d_dit]);
-                let vel = run_linear_cpu_io(self.stream, &self.dit_out_proj, d_in, d_out, &tail, 2 * p)?;
+                let vel = run_linear_cpu_io(self.stream, &self.dit_out_proj, d_in, d_out, tail, 2 * p)?;
                 let pos = &vel[..p * fd];
                 let neg = &vel[p * fd..];
 
@@ -1386,6 +1415,10 @@ impl VoxCpm2Engine {
         let mut base_ms = 0.0f64;
         let mut res_ms = 0.0f64;
 
+        let (cfm_t_span, cfm_zero_init, cfm_t_embs) =
+            self.precompute_cfm_time_embs(params.steps, &mut d_in, &mut d_out)?;
+        let mut dit_in_buf = Vec::new();
+        let mut tail_buf = Vec::new();
         let mut final_patches: Vec<Vec<f32>> = Vec::new();
         for attempt in 0..3u64 {
             let mut rng = SplitMix::new(params.seed.wrapping_add(attempt));
@@ -1413,8 +1446,9 @@ impl VoxCpm2Engine {
                 dit_mu.extend_from_slice(&d2);
 
                 let pred_feat = self.run_cfm_euler(
-                    &dit_mu, &prefix_cond, params.steps, params.cfg_value, &mut rng,
-                    &mut dit_sc, &mut d_in, &mut d_out,
+                    &dit_mu, &prefix_cond, &cfm_t_span, cfm_zero_init, &cfm_t_embs,
+                    params.cfg_value, &mut rng, &mut dit_sc, &mut d_in, &mut d_out,
+                    &mut dit_in_buf, &mut tail_buf,
                 )?;
                 cfm_ms += tc0.elapsed().as_secs_f64() * 1000.0;
                 let te0 = std::time::Instant::now();

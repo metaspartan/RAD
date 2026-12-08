@@ -808,7 +808,8 @@ static __half* lt_get_f16w(cudaStream_t s, const float* w, int n, int k) {
     if (it != g_lt_f16w_cache.end()) return it->second;
     cudaStreamCaptureStatus cstat = cudaStreamCaptureStatusNone;
     if (cudaStreamIsCapturing(s, &cstat) == cudaSuccess && cstat != cudaStreamCaptureStatusNone) return nullptr;
-    size_t elems = (size_t)n * (size_t)k;
+    size_t elems = (size_t)n * (size_t)k, free_b = 0, tot_b = 0;
+    if (!mx_is_integrated() && cudaMemGetInfo(&free_b, &tot_b) == cudaSuccess && free_b < elems * sizeof(__half) + (512ULL << 20)) return nullptr;
     __half* wh = nullptr;
     if (cudaMalloc(&wh, elems * sizeof(__half)) != cudaSuccess) return nullptr;
     size_t n4 = elems >> 2;
