@@ -2,6 +2,17 @@
 
 All notable changes to RAD are documented in this file.
 
+## [v0.77.1]
+
+### Highlights
+- **Blackwell (`sm_120`) Discrete GPU MXFP8 Low-VRAM Fallback Fix (`kernels/cuda/rad_cuda_mxfp8.cu`)**:
+  - Fixed silent prefill corruption on discrete Blackwell GPUs (e.g., RTX 5080 16 GB, RTX 5070 Ti 16 GB, and partial-cache RTX 5090 runs) for prompts of `>= 128` tokens.
+  - Previously, `rad_cuda_elem_gate_mul_mxfp8`, `rad_cuda_gdn_norm_gate_bf16z`, and `rad_cuda_act_mul_q8_bf16` skipped writing their F32 / Q8_1 fallback buffers when `mx_enabled()` was true even when `get_lt_w` rejected weight caching due to tight VRAM headroom (`< 2 GiB` free) or cache cap, causing fallback GEMMs to read stale buffer contents.
+  - Now gates `mx_alloc_x8` on discrete GPU VRAM headroom (avoiding wasted 34 MiB scratch allocation when weights cannot be cached), tracks cache saturation (`g_mx_w_full`), and ensures F32 / Q8_1 fallback outputs are always preserved whenever weight caching is not guaranteed.
+- **GGUF Tokenizer Pre-Tokenizer Regex Support (`crates/rad-image/src/text_enc.rs`)**:
+  - Updated `load_tokenizer_from_gguf` to read `tokenizer.ggml.pre` and configure the exact `Sequence([Split(Regex, Isolated), ByteLevel])` pre-tokenizer and `BPE::ignore_merges(true)` for Qwen2/Qwen3/Qwen4, Llama 3, and DeepSeek GGUF models, and enabled GPT-2 `use_regex = true` by default.
+  - Eliminates token-ID drift (such as multi-digit numbers and code punctuation) when serving GGUF models directly without a separate `tokenizer.json`, preserving exact Qwen4 PLE n-gram hashing and long-context fidelity out of the box.
+
 ## [v0.73.0]
 
 ### Highlights

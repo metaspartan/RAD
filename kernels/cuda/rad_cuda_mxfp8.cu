@@ -45,7 +45,7 @@ static constexpr size_t kLtWsBytes = 32ULL << 20;
 static std::unordered_map<const uint8_t*, LtWeightEntry> g_mx_w_cache;
 static std::unordered_map<uint64_t, LtAlgoEntry> g_lt_algo_cache;
 static std::unordered_map<uint64_t, LtPlanEntry> g_lt_plan_cache;
-static size_t g_mx_w_bytes = 0;
+static size_t g_mx_w_bytes = 0; static bool g_mx_w_full = false;
 
 static uint8_t* g_mx_x8 = nullptr; static size_t g_mx_x8_cap = 0;
 static uint8_t* g_mx_sx8 = nullptr; static size_t g_mx_sx8_cap = 0;
@@ -495,14 +495,10 @@ static bool get_lt_w(cudaStream_t s, const uint8_t* w, int n, int k, bool is_q8,
     if (cap > (16ULL << 30)) cap = (16ULL << 30);
     if (cap < (4ULL << 30)) cap = (4ULL << 30);
     bool room_ok = mx_is_integrated() || !mem_ok || free_b >= w_bytes + sf_bytes + (2048ULL << 20);
-    if (g_mx_w_bytes + w_bytes + sf_bytes > cap || !room_ok) return false;
-    uint8_t* wf = nullptr;
-    uint8_t* sf = nullptr;
-    if (cudaMalloc(&wf, w_bytes) != cudaSuccess) return false;
-    if (cudaMalloc(&sf, sf_bytes) != cudaSuccess) {
-        cudaFree(wf);
-        return false;
-    }
+    if (g_mx_w_bytes + w_bytes + sf_bytes > cap || !room_ok) { g_mx_w_full = true; return false; }
+    uint8_t* wf = nullptr; uint8_t* sf = nullptr;
+    if (cudaMalloc(&wf, w_bytes) != cudaSuccess) { g_mx_w_full = true; return false; }
+    if (cudaMalloc(&sf, sf_bytes) != cudaSuccess) { cudaFree(wf); g_mx_w_full = true; return false; }
     cudaMemsetAsync(sf, use_fp4 ? 0x00 : 127, sf_bytes, s);
     if (is_q8) {
         cu_q8_0_to_mxfp8_swz_k<<<n, 128, 0, s>>>(w, wf, sf, n, k, k_sf_pad);
@@ -1816,6 +1812,9 @@ int rad_cuda_gdn_conv_silu_bf16(
 static bool mx_alloc_x8(cudaStream_t s, int k, int b, uint8_t*& xf, uint8_t*& sxf, int& k_sf_pad) {
     cudaStreamCaptureStatus cstat = cudaStreamCaptureStatusNone;
     if (cudaStreamIsCapturing(s, &cstat) == cudaSuccess && cstat != cudaStreamCaptureStatusNone) return false;
+    if (!mx_is_integrated() && g_mx_w_cache.empty()) {
+        size_t fb = 0, tb = 0; if (g_mx_w_full || (cudaMemGetInfo(&fb, &tb) == cudaSuccess && fb < (2200ULL << 20))) { g_mx_w_full = true; return false; }
+    }
     int b_lt = (b + 15) & ~15, b_pad = (b_lt + 127) & ~127, k_sf = k >> 5;
     k_sf_pad = (k_sf + 3) & ~3;
     size_t need_x = (size_t)b_lt * (size_t)k, need_sx = (size_t)b_pad * (size_t)k_sf_pad;
@@ -1836,7 +1835,7 @@ int rad_cuda_gdn_norm_gate_bf16z(
     int k = n_v_heads * head_dim, k_sf_pad = 0;
     uint8_t* xf = nullptr; uint8_t* sxf = nullptr;
     if (mx_enabled() && !mx_use_q4_fp4() && head_dim == 128 && b >= 128 && (k & 63) == 0 && mx_alloc_x8(s, k, b, xf, sxf, k_sf_pad)) {
-        int wf = ((b & 15) != 0 && g_lt_bf16_allow_n < 4) ? 1 : 0;
+        int wf = (!mx_is_integrated() || g_mx_w_full || g_mx_w_bytes >= (12ULL << 30) || ((b & 15) != 0 && g_lt_bf16_allow_n < 4)) ? 1 : 0;
         cu_gdn_norm_gate_bf16z_k<<<dim3((n_v_heads + 3) / 4, b), dim3(128), 0, s>>>(
             out, reinterpret_cast<const __nv_bfloat16*>(z_bf16), ssm_norm, xf, sxf, k_sf_pad, n_v_heads, head_dim, b, eps, wf);
         g_mx_pre_f32 = out; g_mx_pre_k = k; g_mx_pre_b = b;
@@ -1853,7 +1852,7 @@ int rad_cuda_elem_gate_mul_mxfp8(void* s_v, float* attn_out, const float* gate, 
     cudaStream_t s = (cudaStream_t)s_v;
     uint8_t* xf = nullptr; uint8_t* sxf = nullptr; int k_sf_pad = 0;
     if (!mx_alloc_x8(s, n, b, xf, sxf, k_sf_pad)) return 1;
-    int wf = ((b & 15) != 0 && g_lt_bf16_allow_n < 4) ? 1 : 0;
+    int wf = (!mx_is_integrated() || g_mx_w_full || g_mx_w_bytes >= (12ULL << 30) || ((b & 15) != 0 && g_lt_bf16_allow_n < 4)) ? 1 : 0;
     cu_elem_gate_mul_mxfp8_k<<<dim3((n + 511) / 512, b), dim3(128), 0, s>>>(attn_out, gate, xf, sxf, k_sf_pad, n, b, wf);
     g_mx_pre_f32 = attn_out; g_mx_pre_k = n; g_mx_pre_b = b;
     g_mx_x8_tag = nullptr; g_mx_x4_tag = nullptr; g_mx_lazy_xq = nullptr; g_mx_lazy_f32 = wf ? attn_out : nullptr;
@@ -1889,7 +1888,7 @@ int rad_cuda_act_mul_q8_bf16(
 {
     int nblk = n >> 5, k_sf_pad = 0; uint8_t* xf = nullptr; uint8_t* sxf = nullptr;
     cudaStream_t s = (cudaStream_t)s_v;
-    if (mx_enabled() && !mx_use_q4_fp4() && write_q8 && out_q8 != nullptr && b >= 128 && (n & 63) == 0 && (b & 15) == 0 && mx_alloc_x8(s, n, b, xf, sxf, k_sf_pad)) {
+    if (mx_enabled() && !mx_use_q4_fp4() && write_q8 && out_q8 != nullptr && (out_f32 != nullptr || (mx_is_integrated() && !g_mx_w_full && g_mx_w_bytes < (12ULL << 30))) && b >= 128 && (n & 63) == 0 && (b & 15) == 0 && mx_alloc_x8(s, n, b, xf, sxf, k_sf_pad)) {
         cu_act_mul_q8_bf16_k<<<dim3((nblk + 3) / 4, b), dim3(128), 0, s>>>(gate_p, up_p, out_f32, nullptr, xf, sxf, k_sf_pad, n, b, act_kind, 0, g_bf16, u_bf16);
         g_mx_x8_tag = out_q8; g_mx_x8_k = n; g_mx_x8_b = b; g_mx_x4_tag = nullptr; g_mx_pre_f32 = nullptr;
         g_mx_lazy_f32 = out_f32; g_mx_lazy_xq = out_q8; g_mx_lazy_k = n; g_mx_lazy_b = b;
@@ -1934,7 +1933,7 @@ int rad_cuda_try_quantize_f32_to_mxfp8(void* s_v, const float* x, void* y_tag, i
 
 void rad_cuda_mxfp8_clear_cache() {
     for (auto& kv : g_mx_w_cache) { if (kv.second.w) cudaFree(kv.second.w); if (kv.second.sf) cudaFree(kv.second.sf); }
-    g_mx_w_cache.clear(); g_mx_w_bytes = 0;
+    g_mx_w_cache.clear(); g_mx_w_bytes = 0; g_mx_w_full = false;
     g_mx_x8_tag = nullptr; g_mx_x4_tag = nullptr; g_mx_lazy_xq = nullptr; g_mx_lazy_f32 = nullptr; g_mx_pre_f32 = nullptr;
     for (auto& kv : g_lt_f16w_cache) if (kv.second) cudaFree(kv.second);
     g_lt_f16w_cache.clear();
@@ -1947,7 +1946,7 @@ int rad_cuda_try_gemm_q8_mxfp8(
 {
     lt_ptr_del(g_lt_bf16_live, g_lt_bf16_live_n, y);
     bool allow_y = lt_ptr_has(g_lt_bf16_allow, g_lt_bf16_allow_n, y);
-    if (!mx_enabled() || b < 128 || (k & 63) != 0 || (n & 15) != 0) return 1;
+    if (!mx_enabled() || (g_mx_w_full && g_mx_w_cache.empty()) || b < 128 || (k & 63) != 0 || (n & 15) != 0) return 1;
     cudaStream_t s = (cudaStream_t)s_v;
     cudaStreamCaptureStatus cstat = cudaStreamCaptureStatusNone;
     if (cudaStreamIsCapturing(s, &cstat) == cudaSuccess && cstat != cudaStreamCaptureStatusNone) return 1;

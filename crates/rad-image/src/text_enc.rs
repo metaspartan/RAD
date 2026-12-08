@@ -6,6 +6,14 @@ use std::path::Path;
 use tokenizers::decoders::byte_level::ByteLevel as ByteLevelDecoder;
 use tokenizers::models::bpe::{Vocab, BPE};
 use tokenizers::pre_tokenizers::byte_level::ByteLevel;
+use tokenizers::pre_tokenizers::sequence::Sequence;
+use tokenizers::pre_tokenizers::split::{Split, SplitPattern};
+use tokenizers::pre_tokenizers::PreTokenizerWrapper;
+use tokenizers::SplitDelimiterBehavior;
+
+const QWEN_PRE_REGEX: &str = "(?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\\r\\n\\p{L}\\p{N}]?[\\p{L}\\p{M}]+|\\p{N}| ?[^\\s\\p{L}\\p{M}\\p{N}]+[\\r\\n]*|\\s*[\\r\\n]+|\\s+(?!\\S)|\\s+";
+const LLAMA3_PRE_REGEX: &str = "(?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\\r\\n\\p{L}\\p{N}]?\\p{L}+|\\p{N}{1,3}| ?[^\\s\\p{L}\\p{N}]+[\\r\\n]*|\\s*[\\r\\n]+|\\s+(?!\\S)|\\s+";
+const DEEPSEEK_PRE_REGEX: &str = "[\\r\\n]|\\s?[A-Za-zµÀ-ÖØ-öø-ÿ]+|\\s?\\p{N}{1,3}|[\\s\\p{P}\\p{S}]|[^\\s\\p{P}\\p{S}A-Za-zµÀ-ÖØ-öø-ÿ\\p{N}]+";
 
 const FLUX2_MISTRAL_SYSTEM_PROMPT: &str = "You are an AI that reasons about image descriptions. You give structured responses focusing on object relationships, object attribution and actions without speculation.";
 const QWEN21_SYS_PROMPT: &str = "Comprehend and analyze the provided prompt.";
@@ -37,13 +45,40 @@ pub fn load_tokenizer_from_gguf(gguf_path: &Path) -> Result<Tokenizer> {
             .collect(),
         _ => Vec::new(),
     };
-    let bpe = BPE::builder()
-        .vocab_and_merges(vocab, merges)
+    let pre_name = match g.kv.get("tokenizer.ggml.pre") {
+        Some(Value::Str(s)) => s.as_str(),
+        _ => "",
+    };
+    let pre_regex = match pre_name {
+        "qwen2" | "qwen3" | "qwen4" | "qwen35" | "qwen3_5" => Some(QWEN_PRE_REGEX),
+        "llama-bpe" | "llama3" | "falcon3" | "dbrx" | "smaug-bpe" | "command-r" => Some(LLAMA3_PRE_REGEX),
+        "deepseek-llm" | "deepseek-coder" | "deepseek-v3" | "deepseek-r1-qwen" => Some(DEEPSEEK_PRE_REGEX),
+        _ => None,
+    };
+    let mut bpe_builder = BPE::builder().vocab_and_merges(vocab, merges);
+    if pre_regex.is_some() {
+        bpe_builder = bpe_builder.ignore_merges(true);
+    }
+    let bpe = bpe_builder
         .build()
         .map_err(|e| anyhow::anyhow!("bpe build failed: {e}"))?;
     let mut tok = Tokenizer::new(bpe);
-    tok.with_pre_tokenizer(Some(ByteLevel::new(false, true, false)));
-    tok.with_decoder(Some(ByteLevelDecoder::new(false, true, false)));
+    if let Some(pat) = pre_regex {
+        let split = Split::new(
+            SplitPattern::Regex(pat.to_string()),
+            SplitDelimiterBehavior::Isolated,
+            false,
+        )
+        .map_err(|e| anyhow::anyhow!("gguf pre-tokenizer regex failed: {e}"))?;
+        tok.with_pre_tokenizer(Some(PreTokenizerWrapper::Sequence(Sequence::new(vec![
+            PreTokenizerWrapper::Split(split),
+            PreTokenizerWrapper::ByteLevel(ByteLevel::new(false, false, false)),
+        ]))));
+        tok.with_decoder(Some(ByteLevelDecoder::new(false, false, false)));
+    } else {
+        tok.with_pre_tokenizer(Some(ByteLevel::new(false, true, true)));
+        tok.with_decoder(Some(ByteLevelDecoder::new(false, true, true)));
+    }
     if let Some(Value::Arr(types)) = g.kv.get("tokenizer.ggml.token_type") {
         let mut special = Vec::new();
         for (idx, v) in types.iter().enumerate() {
@@ -351,5 +386,76 @@ pub fn load_tokenizer_any(tokenizer_path: &Path, fallback_model: &Path) -> Resul
     } else {
         let src_gguf = if tokenizer_path.is_file() { tokenizer_path } else { fallback_model };
         load_tokenizer_from_gguf(src_gguf)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn write_u32(buf: &mut Vec<u8>, v: u32) {
+        buf.extend_from_slice(&v.to_le_bytes());
+    }
+
+    fn write_u64(buf: &mut Vec<u8>, v: u64) {
+        buf.extend_from_slice(&v.to_le_bytes());
+    }
+
+    fn write_str(buf: &mut Vec<u8>, s: &str) {
+        write_u64(buf, s.len() as u64);
+        buf.extend_from_slice(s.as_bytes());
+    }
+
+    #[test]
+    fn gguf_qwen4_pre_tokenizer_splits_digits_and_code() {
+        let mut buf = Vec::new();
+        buf.extend_from_slice(b"GGUF");
+        write_u32(&mut buf, 3);
+        write_u64(&mut buf, 0);
+        write_u64(&mut buf, 4);
+
+        write_str(&mut buf, "tokenizer.ggml.pre");
+        write_u32(&mut buf, 8);
+        write_str(&mut buf, "qwen4");
+
+        let vocab = [
+            "4", "0", "9", "6", "40", "96", "4096", "x", "\u{0120}=", "\u{0120}", "=", "<|im_start|>",
+        ];
+        write_str(&mut buf, "tokenizer.ggml.tokens");
+        write_u32(&mut buf, 9);
+        write_u32(&mut buf, 8);
+        write_u64(&mut buf, vocab.len() as u64);
+        for t in vocab {
+            write_str(&mut buf, t);
+        }
+
+        let merges = ["4 0", "9 6", "40 96", "\u{0120} ="];
+        write_str(&mut buf, "tokenizer.ggml.merges");
+        write_u32(&mut buf, 9);
+        write_u32(&mut buf, 8);
+        write_u64(&mut buf, merges.len() as u64);
+        for m in merges {
+            write_str(&mut buf, m);
+        }
+
+        let types = [1i32, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 3];
+        write_str(&mut buf, "tokenizer.ggml.token_type");
+        write_u32(&mut buf, 9);
+        write_u32(&mut buf, 5);
+        write_u64(&mut buf, types.len() as u64);
+        for ty in types {
+            buf.extend_from_slice(&ty.to_le_bytes());
+        }
+
+        let path = std::env::temp_dir().join("rad_test_qwen4_pre.gguf");
+        std::fs::write(&path, &buf).unwrap();
+        let tok = load_tokenizer_from_gguf(&path).unwrap();
+        let _ = std::fs::remove_file(&path);
+
+        let enc = tok.encode("x = 4096", false).unwrap();
+        assert_eq!(enc.get_tokens(), &["x", "\u{0120}=", "\u{0120}", "4", "0", "9", "6"]);
+        assert_eq!(tok.decode(enc.get_ids(), false).unwrap(), "x = 4096");
+        let sp = tok.encode("<|im_start|>4096", false).unwrap();
+        assert_eq!(sp.get_ids(), &[11, 0, 1, 2, 3]);
     }
 }
