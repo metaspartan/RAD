@@ -192,10 +192,66 @@ impl Wan22ResBlock {
     }
 }
 
+struct Wan22MidAttn {
+    norm: DevBuf,
+    to_qkv: CausalConv3d,
+    proj: CausalConv3d,
+}
+
+impl Wan22MidAttn {
+    fn try_load(src: &WeightSource) -> Result<Option<Self>> {
+        let pfx = if src.has_tensor("decoder.mid_block.attentions.0.to_qkv.weight") {
+            "decoder.mid_block.attentions.0"
+        } else if src.has_tensor("decoder.middle.1.to_qkv.weight") {
+            "decoder.middle.1"
+        } else {
+            return Ok(None);
+        };
+        let norm = src.load_f32_dev(&format!("{pfx}.norm.gamma"))?;
+        let to_qkv = CausalConv3d::load(src, &format!("{pfx}.to_qkv"))?;
+        let proj = CausalConv3d::load(src, &format!("{pfx}.proj"))?;
+        Ok(Some(Self { norm, to_qkv, proj }))
+    }
+
+    fn forward_frames(&self, s: HipStream, frames: Vec<DevBuf>, h: usize, w: usize) -> Result<Vec<DevBuf>> {
+        let c = self.proj.cout;
+        let hw = h * w;
+        let mut outs = Vec::with_capacity(frames.len());
+        let normed = dev_alloc(c * hw * 4)?;
+        let qkv = dev_alloc(3 * c * hw * 4)?;
+        let attn_out = dev_alloc(c * hw * 4)?;
+        let proj_out = dev_alloc(c * hw * 4)?;
+        let c_hw_bytes = c * hw * 4;
+        for f in frames {
+            unsafe {
+                ops_ext::rad_vae_rmsnorm_silu(s, f.ptr as *const f32, self.norm.ptr as *const f32, normed.ptr as *mut f32, c as i32, h as i32, w as i32, 0);
+                ops_ext::rad_vae_conv2d(
+                    s, normed.ptr as *const f32, self.to_qkv.taps[0].ptr as *const f32, self.to_qkv.bias.ptr as *const f32,
+                    qkv.ptr as *mut f32, c as i32, (3 * c) as i32, h as i32, w as i32, h as i32, w as i32, 1, 1, 1, 0,
+                );
+                let q_ptr = qkv.ptr as *const f32;
+                let k_ptr = (qkv.ptr as *const u8).add(c_hw_bytes) as *const f32;
+                let v_ptr = (qkv.ptr as *const u8).add(2 * c_hw_bytes) as *const f32;
+                ops_ext::rad_vae_mid_attn(s, q_ptr, k_ptr, v_ptr, attn_out.ptr as *mut f32, c as i32, hw as i32);
+                ops_ext::rad_vae_conv2d(
+                    s, attn_out.ptr as *const f32, self.proj.taps[0].ptr as *const f32, self.proj.bias.ptr as *const f32,
+                    proj_out.ptr as *mut f32, c as i32, c as i32, h as i32, w as i32, h as i32, w as i32, 1, 1, 1, 0,
+                );
+                ops::rad_vec_add(s, f.ptr as *const f32, proj_out.ptr as *const f32, f.ptr as *mut f32, (c * hw) as i32);
+            }
+            outs.push(f);
+        }
+        Ok(outs)
+    }
+}
+
 struct Wan22UpStage {
+    in_dim: usize,
+    out_dim: usize,
     resnets: Vec<Wan22ResBlock>,
     upsample_conv: Option<CausalConv3d>,
     time_conv: Option<CausalConv3d>,
+    has_dup_shortcut: bool,
 }
 
 pub struct Wan22Vae3D {
@@ -207,6 +263,7 @@ pub struct Wan22Vae3D {
     post_quant_conv: Option<CausalConv3d>,
     conv_in: CausalConv3d,
     mid_res0: Wan22ResBlock,
+    mid_attn: Option<Wan22MidAttn>,
     mid_res1: Wan22ResBlock,
     up_stages: Vec<Wan22UpStage>,
     norm_out: DevBuf,
@@ -257,44 +314,77 @@ impl Wan22Vae3D {
         } else {
             Wan22ResBlock::load(&src, "decoder.middle.0")?
         };
+        let mid_attn = Wan22MidAttn::try_load(&src)?;
         let mid_res1 = if src.has_tensor("decoder.mid_block.resnets.1.conv1.weight") {
             Wan22ResBlock::load(&src, "decoder.mid_block.resnets.1")?
         } else {
             Wan22ResBlock::load(&src, "decoder.middle.2")?
         };
+        let is_residual = z_dim == 48 || src.has_tensor("decoder.upsamples.0.upsamples.0.residual.2.weight");
         let mut up_stages = Vec::new();
         let mut bi = 0usize;
-        while src.has_tensor(&format!("decoder.up_blocks.{bi}.resnets.0.conv1.weight"))
-            || src.has_tensor(&format!("decoder.up_blocks.{bi}.resnets.0.residual.2.weight"))
-        {
-            let mut resnets = Vec::new();
-            let mut ri = 0usize;
-            while src.has_tensor(&format!("decoder.up_blocks.{bi}.resnets.{ri}.conv1.weight"))
-                || src.has_tensor(&format!("decoder.up_blocks.{bi}.resnets.{ri}.residual.2.weight"))
-            {
-                resnets.push(Wan22ResBlock::load(&src, &format!("decoder.up_blocks.{bi}.resnets.{ri}"))?);
-                ri += 1;
+        if src.has_tensor("decoder.upsamples.0.upsamples.0.residual.2.weight") {
+            while src.has_tensor(&format!("decoder.upsamples.{bi}.upsamples.0.residual.2.weight")) {
+                let mut resnets = Vec::new();
+                let mut ri = 0usize;
+                while src.has_tensor(&format!("decoder.upsamples.{bi}.upsamples.{ri}.residual.2.weight")) {
+                    resnets.push(Wan22ResBlock::load(&src, &format!("decoder.upsamples.{bi}.upsamples.{ri}"))?);
+                    ri += 1;
+                }
+                let up_p = format!("decoder.upsamples.{bi}.upsamples.{ri}.resample.1");
+                let upsample_conv = if src.has_tensor(&format!("{up_p}.weight")) {
+                    Some(CausalConv3d::load(&src, &up_p)?)
+                } else {
+                    None
+                };
+                let tc_p = format!("decoder.upsamples.{bi}.upsamples.{ri}.time_conv");
+                let time_conv = if src.has_tensor(&format!("{tc_p}.weight")) {
+                    Some(CausalConv3d::load(&src, &tc_p)?)
+                } else {
+                    None
+                };
+                let in_dim = resnets[0].conv1.cin;
+                let out_dim = upsample_conv.as_ref().map(|u| u.cout).unwrap_or_else(|| resnets.last().unwrap().conv2.cout);
+                let has_dup_shortcut = is_residual && upsample_conv.is_some();
+                up_stages.push(Wan22UpStage { in_dim, out_dim, resnets, upsample_conv, time_conv, has_dup_shortcut });
+                bi += 1;
             }
-            let up_p = format!("decoder.up_blocks.{bi}.upsamplers.0.resample.1");
-            let up_p2 = format!("decoder.up_blocks.{bi}.upsampler.resample.1");
-            let upsample_conv = if src.has_tensor(&format!("{up_p}.weight")) {
-                Some(CausalConv3d::load(&src, &up_p)?)
-            } else if src.has_tensor(&format!("{up_p2}.weight")) {
-                Some(CausalConv3d::load(&src, &up_p2)?)
-            } else {
-                None
-            };
-            let tc_p = format!("decoder.up_blocks.{bi}.upsamplers.0.time_conv");
-            let tc_p2 = format!("decoder.up_blocks.{bi}.upsampler.time_conv");
-            let time_conv = if src.has_tensor(&format!("{tc_p}.weight")) {
-                Some(CausalConv3d::load(&src, &tc_p)?)
-            } else if src.has_tensor(&format!("{tc_p2}.weight")) {
-                Some(CausalConv3d::load(&src, &tc_p2)?)
-            } else {
-                None
-            };
-            up_stages.push(Wan22UpStage { resnets, upsample_conv, time_conv });
-            bi += 1;
+        } else {
+            while src.has_tensor(&format!("decoder.up_blocks.{bi}.resnets.0.conv1.weight"))
+                || src.has_tensor(&format!("decoder.up_blocks.{bi}.resnets.0.residual.2.weight"))
+            {
+                let mut resnets = Vec::new();
+                let mut ri = 0usize;
+                while src.has_tensor(&format!("decoder.up_blocks.{bi}.resnets.{ri}.conv1.weight"))
+                    || src.has_tensor(&format!("decoder.up_blocks.{bi}.resnets.{ri}.residual.2.weight"))
+                {
+                    resnets.push(Wan22ResBlock::load(&src, &format!("decoder.up_blocks.{bi}.resnets.{ri}"))?);
+                    ri += 1;
+                }
+                let up_p = format!("decoder.up_blocks.{bi}.upsamplers.0.resample.1");
+                let up_p2 = format!("decoder.up_blocks.{bi}.upsampler.resample.1");
+                let upsample_conv = if src.has_tensor(&format!("{up_p}.weight")) {
+                    Some(CausalConv3d::load(&src, &up_p)?)
+                } else if src.has_tensor(&format!("{up_p2}.weight")) {
+                    Some(CausalConv3d::load(&src, &up_p2)?)
+                } else {
+                    None
+                };
+                let tc_p = format!("decoder.up_blocks.{bi}.upsamplers.0.time_conv");
+                let tc_p2 = format!("decoder.up_blocks.{bi}.upsampler.time_conv");
+                let time_conv = if src.has_tensor(&format!("{tc_p}.weight")) {
+                    Some(CausalConv3d::load(&src, &tc_p)?)
+                } else if src.has_tensor(&format!("{tc_p2}.weight")) {
+                    Some(CausalConv3d::load(&src, &tc_p2)?)
+                } else {
+                    None
+                };
+                let in_dim = resnets[0].conv1.cin;
+                let out_dim = upsample_conv.as_ref().map(|u| u.cout).unwrap_or_else(|| resnets.last().unwrap().conv2.cout);
+                let has_dup_shortcut = is_residual && upsample_conv.is_some();
+                up_stages.push(Wan22UpStage { in_dim, out_dim, resnets, upsample_conv, time_conv, has_dup_shortcut });
+                bi += 1;
+            }
         }
         let norm_out_n = if src.has_tensor("decoder.norm_out.gamma") {
             "decoder.norm_out.gamma"
@@ -323,6 +413,7 @@ impl Wan22Vae3D {
             post_quant_conv,
             conv_in,
             mid_res0,
+            mid_attn,
             mid_res1,
             up_stages,
             norm_out,
@@ -355,24 +446,50 @@ impl Wan22Vae3D {
         let mut w = w_lat;
         frames = self.conv_in.forward_frames(s, &frames, h, w)?;
         frames = self.mid_res0.forward_frames(s, frames, h, w)?;
+        if let Some(ref attn) = self.mid_attn {
+            frames = attn.forward_frames(s, frames, h, w)?;
+        }
         frames = self.mid_res1.forward_frames(s, frames, h, w)?;
         for st in &self.up_stages {
+            let x_copy_meta = if st.has_dup_shortcut {
+                let mut copies = Vec::with_capacity(frames.len());
+                let bytes = st.in_dim * h * w * 4;
+                for f in &frames {
+                    let cbuf = dev_alloc(bytes)?;
+                    unsafe {
+                        rad_hip::hipMemcpyAsync(cbuf.ptr, f.ptr, bytes, rad_hip::HIP_MEMCPY_DEVICE_TO_DEVICE, s);
+                    }
+                    copies.push(cbuf);
+                }
+                Some((copies, h, w))
+            } else {
+                None
+            };
             for r in &st.resnets {
                 frames = r.forward_frames(s, frames, h, w)?;
             }
             if let Some(ref tc) = st.time_conv {
-                let tc_out = tc.forward_frames(s, &frames, h, w)?;
                 let c_half = tc.cout / 2;
-                let mut exp = Vec::with_capacity(frames.len() * 2);
-                for (ti, tf) in tc_out.iter().enumerate() {
-                    let mut host = vec![0.0f32; tc.cout * h * w];
-                    unsafe { rad_hip::hipStreamSynchronize(s) };
-                    dev_copy_to_host(tf, unsafe { std::slice::from_raw_parts_mut(host.as_mut_ptr() as *mut u8, host.len() * 4) })?;
-                    if ti == 0 {
-                        exp.push(upload_f32(&host[..c_half * h * w])?);
-                    } else {
-                        exp.push(upload_f32(&host[..c_half * h * w])?);
-                        exp.push(upload_f32(&host[c_half * h * w..])?);
+                let frame_bytes = c_half * h * w * 4;
+                let mut exp = Vec::with_capacity(frames.len().saturating_mul(2));
+                if !frames.is_empty() {
+                    let f0 = dev_alloc(frame_bytes)?;
+                    unsafe {
+                        rad_hip::hipMemcpyAsync(f0.ptr, frames[0].ptr, frame_bytes, rad_hip::HIP_MEMCPY_DEVICE_TO_DEVICE, s);
+                    }
+                    exp.push(f0);
+                }
+                if frames.len() > 1 {
+                    let tc_out = tc.forward_frames(s, &frames[1..], h, w)?;
+                    for tf in &tc_out {
+                        let fa = dev_alloc(frame_bytes)?;
+                        let fb = dev_alloc(frame_bytes)?;
+                        unsafe {
+                            rad_hip::hipMemcpyAsync(fa.ptr, tf.ptr, frame_bytes, rad_hip::HIP_MEMCPY_DEVICE_TO_DEVICE, s);
+                            rad_hip::hipMemcpyAsync(fb.ptr, (tf.ptr as *const u8).add(frame_bytes) as *const std::ffi::c_void, frame_bytes, rad_hip::HIP_MEMCPY_DEVICE_TO_DEVICE, s);
+                        }
+                        exp.push(fa);
+                        exp.push(fb);
                     }
                 }
                 frames = exp;
@@ -390,6 +507,47 @@ impl Wan22Vae3D {
                 h *= 2;
                 w *= 2;
                 frames = upc.forward_frames(s, &up_frames, h, w)?;
+            }
+            if let Some((ref copies, sh, sw)) = x_copy_meta {
+                if st.time_conv.is_some() {
+                    if !frames.is_empty() && !copies.is_empty() {
+                        unsafe {
+                            ops_ext::rad_vae_dup_up2x_add(
+                                s, copies[0].ptr as *const f32, frames[0].ptr as *mut f32,
+                                st.in_dim as i32, st.out_dim as i32, sh as i32, sw as i32, 2,
+                            );
+                        }
+                    }
+                    for ti in 1..copies.len() {
+                        let o0 = 2 * ti - 1;
+                        let o1 = 2 * ti;
+                        if o0 < frames.len() {
+                            unsafe {
+                                ops_ext::rad_vae_dup_up2x_add(
+                                    s, copies[ti].ptr as *const f32, frames[o0].ptr as *mut f32,
+                                    st.in_dim as i32, st.out_dim as i32, sh as i32, sw as i32, -2,
+                                );
+                            }
+                        }
+                        if o1 < frames.len() {
+                            unsafe {
+                                ops_ext::rad_vae_dup_up2x_add(
+                                    s, copies[ti].ptr as *const f32, frames[o1].ptr as *mut f32,
+                                    st.in_dim as i32, st.out_dim as i32, sh as i32, sw as i32, 2,
+                                );
+                            }
+                        }
+                    }
+                } else {
+                    for (ci, f) in copies.iter().zip(frames.iter()) {
+                        unsafe {
+                            ops_ext::rad_vae_dup_up2x_add(
+                                s, ci.ptr as *const f32, f.ptr as *mut f32,
+                                st.in_dim as i32, st.out_dim as i32, sh as i32, sw as i32, 1,
+                            );
+                        }
+                    }
+                }
             }
         }
         let c_out_in = self.conv_out.cin;
@@ -417,7 +575,7 @@ impl Wan22Vae3D {
                             let px = x * ps + dx;
                             let o = (py * out_w + px) * 3;
                             for c in 0..3 {
-                                let ch_idx = if ps == 2 { (c * 4) + dy * 2 + dx } else { c };
+                                let ch_idx = if ps == 2 { (c * 4) + dx * 2 + dy } else { c };
                                 let v = host[ch_idx * h * w + y * w + x];
                                 rgb[o + c] = ((v * 0.5 + 0.5).clamp(0.0, 1.0) * 255.0).round() as u8;
                             }

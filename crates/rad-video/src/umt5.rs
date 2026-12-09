@@ -100,12 +100,17 @@ impl Umt5Encoder {
                 let bp = format!("{pfx}{i}");
                 let rb_name = format!("{bp}.attn_rel_b.weight");
                 let rel_bias = if src.has_tensor(&rb_name) { Some(src.load_f32(&rb_name)?) } else { None };
+                let o_name = if src.has_tensor(&format!("{bp}.attn_o.weight")) {
+                    format!("{bp}.attn_o.weight")
+                } else {
+                    format!("{bp}.attn_output.weight")
+                };
                 blocks.push(Umt5Block {
                     ln1: src.load_f32_dev(&format!("{bp}.attn_norm.weight"))?,
                     q: src.load_linear_gpu(&format!("{bp}.attn_q.weight"), None, fmt)?,
                     k: src.load_linear_gpu(&format!("{bp}.attn_k.weight"), None, fmt)?,
                     v: src.load_linear_gpu(&format!("{bp}.attn_v.weight"), None, fmt)?,
-                    o: src.load_linear_gpu(&format!("{bp}.attn_output.weight"), None, fmt)?,
+                    o: src.load_linear_gpu(&o_name, None, fmt)?,
                     rel_bias,
                     ln2: src.load_f32_dev(&format!("{bp}.ffn_norm.weight"))?,
                     wi_0: src.load_linear_gpu(&format!("{bp}.ffn_gate.weight"), None, fmt)?,

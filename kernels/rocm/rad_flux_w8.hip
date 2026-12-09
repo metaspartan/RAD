@@ -1107,12 +1107,7 @@ static int rad_rocm_gemm_w8a8_exec(hipStream_t s, const RocmW8Entry& we, const v
         g_rocm_xi8_tag = Xq; g_rocm_xi8_k = k; g_rocm_xi8_b = B; g_rocm_xi8_g = n_grp;
     }
     if (n_grp > 1) {
-        if (g_rocm_flux_mode != 0 && n >= 16384 && n <= 32768 && B >= 128 && (n & 255) == 0) {
-            g_rocm_f16_tag = Y;
-            rocm_gemm_w8a8_g256_wmma128_k<true><<<dim3((n + 127) / 128, (B + 127) / 128), dim3(256), 0, s>>>(we.w, g_rocm_tmp_xi8, we.sw, g_rocm_tmp_sx, Y, n, k, B);
-        } else {
-            rocm_gemm_w8a8_g256_wmma128_k<false><<<dim3((n + 127) / 128, (B + 127) / 128), dim3(256), 0, s>>>(we.w, g_rocm_tmp_xi8, we.sw, g_rocm_tmp_sx, Y, n, k, B);
-        }
+        rocm_gemm_w8a8_g256_wmma128_k<false><<<dim3((n + 127) / 128, (B + 127) / 128), dim3(256), 0, s>>>(we.w, g_rocm_tmp_xi8, we.sw, g_rocm_tmp_sx, Y, n, k, B);
     } else {
         rocm_gemm_w8a8_wmma128_k<<<dim3((n + 127) / 128, (B + 127) / 128), dim3(256), 0, s>>>(we.w, g_rocm_tmp_xi8, we.sw, g_rocm_tmp_sx, Y, n, k, B);
     }
@@ -1120,6 +1115,16 @@ static int rad_rocm_gemm_w8a8_exec(hipStream_t s, const RocmW8Entry& we, const v
 }
 
 extern "C" void rad_rocm_flux_clear_f16_caches();
+
+static int rocm_w8_disabled() {
+    static int dis = -1;
+    if (dis < 0) {
+        const char* no_w8 = getenv("RAD_NO_W8A8");
+        const char* en_w8 = getenv("RAD_FLUX_W8A8");
+        dis = (no_w8 && no_w8[0] != '0') ? 1 : ((en_w8 && en_w8[0] != '0') ? 0 : 1);
+    }
+    return dis;
+}
 
 extern "C" {
 
@@ -1134,7 +1139,7 @@ static bool rocm_is_capturing(hipStream_t s) {
 }
 
 int rad_rocm_flux_swiglu_try(hipStream_t s, const float* x, float* out_f32, void* out_q8, int inner_dim, int seq_len, int write_q8) {
-    static int no_w8 = getenv("RAD_NO_W8A8") ? 1 : 0;
+    int no_w8 = rocm_w8_disabled();
     int is_f16 = (g_rocm_f16_tag != nullptr && g_rocm_f16_tag == x) ? 1 : 0;
     if (is_f16) g_rocm_f16_tag = nullptr;
     if (no_w8 || (!is_f16 && (write_q8 == 0 || seq_len < 128 || (inner_dim & 255) != 0))) return 0;
@@ -1169,7 +1174,7 @@ int rad_rocm_flux_swiglu_try(hipStream_t s, const float* x, float* out_f32, void
 }
 
 int rad_rocm_flux_adaln_m2_try(hipStream_t s, const float* x, const float* mod_vec, void* q8_out, int dim, int seq_len, float eps, int mode, int write_q8) {
-    static int no_w8 = getenv("RAD_NO_W8A8") ? 1 : 0;
+    int no_w8 = rocm_w8_disabled();
     if (no_w8 || (mode != 0 && mode != 2) || (dim & 255) != 0 || dim > 8192) return 0;
     if (write_q8 == 1 && seq_len < 128) return 0;
     if (write_q8 == 2 && (seq_len < 1 || g_rocm_flux_mode == 0)) return 0;
@@ -1244,7 +1249,7 @@ __global__ void rocm_f32_to_i8_g256_k(
 }
 
 int rad_rocm_quantize_i8_g256_try(hipStream_t s, const float* X, void* Y, int k, int B) {
-    static int no_w8 = getenv("RAD_NO_W8A8") ? 1 : 0;
+    int no_w8 = rocm_w8_disabled();
     if (no_w8 || g_rocm_flux_mode == 0 || B < 128 || (k & 255) != 0) return 0;
     int n_grp = k >> 8;
     size_t need_x = (size_t)B * (size_t)k;
@@ -1300,7 +1305,7 @@ extern "C" void rad_rocm_vae_invalidate_amax(const void* ptr) {
 }
 
 int rad_rocm_vae_conv2d_w8a8(hipStream_t s, const float* x, const float* weight, const float* bias, float* y, int cin, int cout, int hin, int win, int hout, int wout, int kh, int kw, int stride, int pad) {
-    static int no_vae_w8 = getenv("RAD_NO_W8A8") ? 1 : 0;
+    int no_vae_w8 = rocm_w8_disabled();
     if (no_vae_w8) return 0;
     int k_raw = cin * kh * kw;
     if (cout < 64 || (cout & 15) != 0 || (hout * wout) < 256 || k_raw < 128) return 0;
@@ -1372,7 +1377,7 @@ int rad_rocm_vae_conv2d_w8a8(hipStream_t s, const float* x, const float* weight,
 }
 
 int rad_rocm_gemm_q4_w8a8(hipStream_t s, const uint8_t* W, const void* Xq, float* Y, int n, int k, int B) {
-    static int no_w8 = getenv("RAD_NO_W8A8") ? 1 : 0;
+    int no_w8 = rocm_w8_disabled();
     if (no_w8 || B < 24 || (k & 31) != 0 || (n & 31) != 0) return 0;
     bool cap = rocm_is_capturing(s);
     RocmW8Entry we;
@@ -1397,7 +1402,7 @@ int rad_rocm_gemm_q4_w8a8(hipStream_t s, const uint8_t* W, const void* Xq, float
 }
 
 int rad_rocm_gemm_q8_w8a8(hipStream_t s, const uint8_t* W, const void* Xq, float* Y, int n, int k, int B) {
-    static int no_w8 = getenv("RAD_NO_W8A8") ? 1 : 0;
+    int no_w8 = rocm_w8_disabled();
     if (no_w8 || B < 24 || (k & 31) != 0 || (n & 31) != 0) return 0;
     bool cap = rocm_is_capturing(s);
     RocmW8Entry we;

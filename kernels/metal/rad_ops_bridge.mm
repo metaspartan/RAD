@@ -88,7 +88,7 @@ static void* g_tmp_wh = nullptr;
 static size_t g_tmp_wh_cap = 0;
 static void* g_tmp_sw = nullptr;
 static size_t g_tmp_sw_cap = 0;
-static int g_flux_i8_mode = 0;
+static int g_flux_i8_mode = -1;
 static const void* g_flux_f16_tag = nullptr;
 static int g_prefill_i8_mode = -1;
 struct Q4I8Entry { void* wi8; void* sw; size_t bytes; };
@@ -438,10 +438,10 @@ int rad_bf16_to_f32(hipStream_t s, const uint16_t* src, float* dst, size_t n) {
     return 0;
 }
 int rad_quantize_q8_1(hipStream_t s, const float* x, void* y, int k, int b) {
-    if ((g_flux_i8_mode != 0 || (prefill_i8_enabled() && b >= 512 && (k & 127) == 0)) && rad_mtl_has_nax() && b >= 128 && (k & 63) == 0 && (!g_tp_q4.empty() || !g_q8_to_tp_cache.empty())) {
+    if ((g_flux_i8_mode > 0 || (g_flux_i8_mode < 0 && prefill_i8_enabled() && b >= 512 && (k & 127) == 0)) && rad_mtl_has_nax() && b >= 128 && (k & 63) == 0 && (!g_tp_q4.empty() || !g_q8_to_tp_cache.empty())) {
         void* exi8 = nullptr;
         void* esx = nullptr;
-        if (g_flux_i8_mode != 0 && rad_mtl_try_consume_adaln_i8(x, k, b, &exi8, &esx)) {
+        if (g_flux_i8_mode > 0 && rad_mtl_try_consume_adaln_i8(x, k, b, &exi8, &esx)) {
             alloc_xf16_slot(y, 64u);
             Xf16Slot* slot = find_xf16_slot_entry(y);
             if (slot != nullptr) { slot->ext_xi8 = exi8; slot->ext_sx = esx; slot->i8_valid = 1; return 0; }
@@ -661,7 +661,7 @@ int rad_gemm_q4_0_sudot4(hipStream_t s, const uint8_t* w, const void* xq, float*
         Xf16Slot* slot = find_xf16_slot_entry(xq);
         void* xh = slot ? slot->xh : nullptr;
         if (xh != nullptr) {
-            bool want_i8 = ((g_flux_i8_mode != 0 && b >= 64) || (prefill_i8_enabled() && (b >= 512 || (b >= 256 && n >= 1024 && n <= 32768 && k >= 1024)))) && (k & 63) == 0 && ((n & 63) == 0 || (g_flux_i8_mode == 0 && b >= 512 && n >= 128 && (n & 3) == 0));
+            bool want_i8 = ((g_flux_i8_mode > 0 && b >= 64) || (g_flux_i8_mode < 0 && prefill_i8_enabled() && (b >= 512 || (b >= 256 && n >= 1024 && n <= 32768 && k >= 1024)))) && (k & 63) == 0 && ((n & 63) == 0 || (g_flux_i8_mode <= 0 && b >= 512 && n >= 128 && (n & 3) == 0));
             if (!want_i8 && slot->i8_valid) {
                 void* ensured = rad_mtl_ensure_xf16_for_xq(s, xq, k, b);
                 if (ensured != nullptr) xh = ensured;
@@ -686,16 +686,16 @@ int rad_gemm_q4_0_sudot4(hipStream_t s, const uint8_t* w, const void* xq, float*
                         rad_mtl_dispatch(s, "mtl_nax_q4_0_tp_dequant_i8", cdiv(n, 32), 1, 1, 128, 1, 1, qwbufs, 3, &p, sizeof(p));
                     }
                     const void* ibufs[5] = {wi8, xi8_p, y, sw, sx_p};
-                    if (g_flux_i8_mode != 0 && n >= 16384 && b >= 256 && (n & 127) == 0 && (k & 127) == 0) {
+                    if (g_flux_i8_mode > 0 && n >= 16384 && b >= 256 && (n & 127) == 0 && (k & 127) == 0) {
                         g_flux_f16_tag = y;
                         if (b >= 2048) rad_mtl_dispatch(s, "mtl_nax_gemm_i8_128x128_8sg_dyn_f16", 16, cdiv((int)(cdiv(n, 128) * cdiv(b, 128)), 16), 1, 256, 1, 1, ibufs, 5, &p, sizeof(p));
                         else rad_mtl_dispatch(s, "mtl_nax_gemm_i8_64x128_4sg_dyn_f16", cdiv(n, 128), cdiv(b, 64), 1, 128, 1, 1, ibufs, 5, &p, sizeof(p));
-                    } else if (g_flux_i8_mode != 0 && n >= 16384 && b >= 256 && (k & 127) == 0) {
+                    } else if (g_flux_i8_mode > 0 && n >= 16384 && b >= 256 && (k & 127) == 0) {
                         g_flux_f16_tag = y;
                         rad_mtl_dispatch(s, "mtl_nax_gemm_i8_128x64_f16", 16, cdiv((int)(cdiv(n, 64) * cdiv(b, 128)), 16), 1, 128, 1, 1, ibufs, 5, &p, sizeof(p));
-                    } else if ((n & 127) == 0 && b >= 2048 && (k & 127) == 0 && g_flux_i8_mode != 0) {
+                    } else if ((n & 127) == 0 && b >= 2048 && (k & 127) == 0 && g_flux_i8_mode > 0) {
                         rad_mtl_dispatch(s, "mtl_nax_gemm_i8_128x128_8sg_dyn", 16, cdiv((int)(cdiv(n, 128) * cdiv(b, 128)), 16), 1, 256, 1, 1, ibufs, 5, &p, sizeof(p));
-                    } else if ((n & 127) == 0 && b >= 256 && (n <= 32768 || g_flux_i8_mode != 0)) {
+                    } else if ((n & 127) == 0 && b >= 256 && (n <= 32768 || g_flux_i8_mode > 0)) {
                         uint32_t gx = (n >= 4096) ? cdiv(n, 128) : cdiv(b, 64), gy = (n >= 4096) ? cdiv(b, 64) : cdiv(n, 128);
                         rad_mtl_dispatch(s, "mtl_nax_gemm_i8_64x128_4sg_dyn", gx, gy, 1, 128, 1, 1, ibufs, 5, &p, sizeof(p));
                     } else {
@@ -780,7 +780,7 @@ int rad_gemm_q8_0_sudot4(hipStream_t s, const uint8_t* w, const void* xq, float*
     if (rad_mtl_has_nax() && (n & 31) == 0 && (k & 31) == 0 && n >= 32) {
         void* xh = (b >= 2) ? find_xf16_slot(xq) : nullptr;
         if (n >= 100000 && rad_mtl_try_q6_lm_head(s, w, xq, xh, y, n, k, b)) return 0;
-        if (xh != nullptr && ((g_flux_i8_mode != 0 && b >= 64) || (prefill_i8_enabled() && b >= 256)) && (k & 63) == 0 && (n & 63) == 0) {
+        if (xh != nullptr && ((g_flux_i8_mode > 0 && b >= 64) || (g_flux_i8_mode < 0 && prefill_i8_enabled() && b >= 256)) && (k & 63) == 0 && (n & 63) == 0) {
             if (Xf16Slot* slot = find_xf16_slot_entry(xq)) {
                 void *xi8_p = nullptr, *sx_p = nullptr;
                 ensure_slot_i8(s, slot, xh, k, b, xi8_p, sx_p);
@@ -801,7 +801,7 @@ int rad_gemm_q8_0_sudot4(hipStream_t s, const uint8_t* w, const void* xq, float*
                 rad_mtl_dispatch(s, "mtl_nax_gemm_q8_0_tp_f16_b16", cdiv(n, 64), 1, 1, 128, 1, 1, fbufs, 3, &p, sizeof(p));
             } else if (b <= 32) {
                 rad_mtl_dispatch(s, "mtl_nax_gemm_q8_0_tp_f16_b32", cdiv(n, 128), 1, 1, 128, 1, 1, fbufs, 3, &p, sizeof(p));
-            } else if (((g_flux_i8_mode != 0 && b >= 64) || (prefill_i8_enabled() && b >= 256)) && (k & 63) == 0 && (n & 63) == 0) {
+            } else if (((g_flux_i8_mode > 0 && b >= 64) || (g_flux_i8_mode < 0 && prefill_i8_enabled() && b >= 256)) && (k & 63) == 0 && (n & 63) == 0) {
                 if (Xf16Slot* slot = find_xf16_slot_entry(xq)) {
                     void *xi8_p = nullptr, *sx_p = nullptr;
                     ensure_slot_i8(s, slot, xh, k, b, xi8_p, sx_p);
@@ -834,7 +834,7 @@ int rad_embed_q8_0_norm(hipStream_t s, const uint8_t* tok_embd, const float* tok
     return 0;
 }
 int rad_embed_q8_0_norm_batch(hipStream_t s, const uint8_t* tok_embd, const float* tok_norm, const int* d_toks, float* out, int n_embd, int b) {
-    g_flux_i8_mode = 0;
+    g_flux_i8_mode = -1;
     const void* bufs[4] = {tok_embd, tok_norm, d_toks, out};
     EmbedParams p{n_embd, tok_norm != nullptr ? 1 : 0, b};
     rad_mtl_dispatch(s, "mtl_embed_q8_0_norm_batch", (uint32_t)b, 1, 1, 256, 1, 1, bufs, 4, &p, sizeof(p));

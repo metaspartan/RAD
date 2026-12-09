@@ -1,5 +1,6 @@
 pub mod config;
 pub mod dit;
+pub mod gemma4_te;
 pub mod ltx25;
 pub mod ltx25_vae;
 pub mod mux;
@@ -18,6 +19,7 @@ pub use config::{
     H3VaeConfig, H3Variant, H3_IMAGENET_MEAN, H3_IMAGENET_STD, H3_LATENTS_MEAN, H3_LATENTS_STD,
 };
 pub use dit::H3DiT;
+pub use gemma4_te::Gemma4TextEncoder;
 pub use ltx25::{Ltx25Config, Ltx25DiT, LTX25_DISTILLED_SIGMAS};
 pub use ltx25_vae::{decode_ltx25_audio_pcm, Ltx25VideoVae};
 pub use mux::{encode_uncompressed_avi, encode_video, encode_video_with_audio, encode_wav_pcm16, VideoFormat};
@@ -100,6 +102,7 @@ enum VideoBackend {
     Ltx25 {
         dit: Ltx25DiT,
         vae: Ltx25VideoVae,
+        gemma4: Option<(Gemma4TextEncoder, Tokenizer)>,
     },
 }
 
@@ -198,16 +201,34 @@ impl H3VideoPipeline {
             VideoArch::Ltx25 => {
                 let dit = Ltx25DiT::load(dit_path, prefer_q4, lora_spec)?;
                 let vae = Ltx25VideoVae::load(vae_path)?;
-                let text_enc = match (text_enc_path, tokenizer_path) {
-                    (Some(tp), Some(tokp)) if tp.exists() && tokp.exists() => {
-                        let llm = StandardLlm::load_encoder(tp, 512, 48, prefer_q4)?;
-                        let tok = Tokenizer::from_file(tokp)
-                            .map_err(|e| anyhow::anyhow!("ltx25 tokenizer {}: {e}", tokp.display()))?;
-                        Some((llm, tok))
+                let mut gemma4 = None;
+                let mut text_enc = None;
+                if let Some(tp) = text_enc_path {
+                    if tp.exists() {
+                        let is_gemma4_st = WeightSource::open(tp)
+                            .map(|ws| ws.has_tensor("text_embedding_projection.video_aggregate_embed.weight"))
+                            .unwrap_or(false);
+                        if is_gemma4_st {
+                            let enc = Gemma4TextEncoder::load(tp, prefer_q4)?;
+                            let tok = if let Some(tokp) = tokenizer_path.filter(|p| p.exists()) {
+                                Tokenizer::from_file(tokp)
+                                    .map_err(|e| anyhow::anyhow!("ltx25 tokenizer {}: {e}", tokp.display()))?
+                            } else if let Some(ref raw_tok) = enc.embedded_tokenizer_json {
+                                Tokenizer::from_bytes(raw_tok)
+                                    .map_err(|e| anyhow::anyhow!("ltx25 embedded tokenizer: {e}"))?
+                            } else {
+                                anyhow::bail!("ltx25 requires tokenizer_json in text encoder or --te-tokenizer");
+                            };
+                            gemma4 = Some((enc, tok));
+                        } else if let Some(tokp) = tokenizer_path.filter(|p| p.exists()) {
+                            let llm = StandardLlm::load_encoder(tp, 512, 48, prefer_q4)?;
+                            let tok = Tokenizer::from_file(tokp)
+                                .map_err(|e| anyhow::anyhow!("ltx25 tokenizer {}: {e}", tokp.display()))?;
+                            text_enc = Some((llm, tok));
+                        }
                     }
-                    _ => None,
-                };
-                (VideoBackend::Ltx25 { dit, vae }, text_enc)
+                }
+                (VideoBackend::Ltx25 { dit, vae, gemma4 }, text_enc)
             }
             VideoArch::MiniMaxH3 => {
                 let dit = H3DiT::load(dit_path, prefer_q4)?;
@@ -245,10 +266,13 @@ impl H3VideoPipeline {
                 let mut ids: Vec<i32> = e.get_ids().iter().map(|&x| x as i32).collect();
                 if ids.is_empty() { ids.push(1); }
                 if ids.len() > 512 { ids.truncate(512); }
-                let seq = ids.len();
                 let hs = enc.encode_ids(&ids)?;
-                self.prompt_cache = Some((prompt.to_string(), hs.clone(), seq));
-                return Ok((hs, seq));
+                let pad_len = 512usize;
+                let mut padded = vec![0.0f32; pad_len * text_dim];
+                let copy_n = hs.len().min(padded.len());
+                padded[..copy_n].copy_from_slice(&hs[..copy_n]);
+                self.prompt_cache = Some((prompt.to_string(), padded.clone(), pad_len));
+                return Ok((padded, pad_len));
             }
         }
         if let Some((ref mut llm, ref tok)) = self.text_enc {
@@ -299,7 +323,12 @@ impl H3VideoPipeline {
                     _ => unreachable!(),
                 };
                 let (txt_emb, txt_len) = self.encode_prompt_dim(&req.prompt, text_dim)?;
-                let neg_emb = if let Some(ref np) = req.negative_prompt {
+                let guidance = match self.backend {
+                    VideoBackend::Wan22 { ref dit, .. } => req.guidance.unwrap_or(dit.cfg.default_guidance),
+                    _ => unreachable!(),
+                };
+                let neg_emb = if guidance > 1.01 {
+                    let np = req.negative_prompt.as_deref().unwrap_or("");
                     Some(self.encode_prompt_dim(np, text_dim)?.0)
                 } else {
                     None
@@ -314,7 +343,6 @@ impl H3VideoPipeline {
                 let h_lat = height / sd;
                 let w_lat = width / sd;
                 let steps = req.steps.unwrap_or(dit.cfg.default_steps).max(1);
-                let guidance = req.guidance.unwrap_or(dit.cfg.default_guidance);
                 let sched = H3Scheduler::new(self.variant, dit.cfg.shift);
                 let sigmas = sched.build_sigmas(steps);
                 let init_lat = randn_vec(dit.cfg.in_dim * f_lat * h_lat * w_lat, seed);
@@ -326,11 +354,7 @@ impl H3VideoPipeline {
                 } else {
                     None
                 };
-                let uncond = if guidance > 1.01 {
-                    Some(neg_emb.unwrap_or_else(|| vec![0.0f32; txt_len * text_dim]))
-                } else {
-                    None
-                };
+                let uncond = neg_emb;
                 let t_dit0 = Instant::now();
                 let latents = dit.denoise_latents(
                     &init_lat, first_frame_lat.as_deref(), f_lat, h_lat, w_lat,
@@ -348,12 +372,39 @@ impl H3VideoPipeline {
                 })
             }
             VideoArch::Ltx25 => {
-                let text_dim = match self.backend {
-                    VideoBackend::Ltx25 { ref dit, .. } => dit.cfg.caption_dim,
-                    _ => unreachable!(),
+                let (v_txt_emb, a_txt_emb, txt_len) = {
+                    let g4_out = match self.backend {
+                        VideoBackend::Ltx25 { ref gemma4, .. } => {
+                            if let Some((ref enc, ref tok)) = gemma4 {
+                                let e = tok
+                                    .encode(req.prompt.trim(), true)
+                                    .map_err(|err| anyhow::anyhow!("gemma4 encode: {err}"))?;
+                                let mut ids: Vec<i32> = e.get_ids().iter().map(|&x| x as i32).collect();
+                                if ids.first().copied() != Some(2) {
+                                    ids.insert(0, 2);
+                                }
+                                if ids.len() > 1024 {
+                                    ids.truncate(1024);
+                                }
+                                Some(enc.encode_video_audio_projections(&ids)?)
+                            } else {
+                                None
+                            }
+                        }
+                        _ => unreachable!(),
+                    };
+                    if let Some((ve, ae, seq)) = g4_out {
+                        (ve, ae, seq)
+                    } else {
+                        let text_dim = match self.backend {
+                            VideoBackend::Ltx25 { ref dit, .. } => dit.cfg.caption_dim,
+                            _ => unreachable!(),
+                        };
+                        let (te, tl) = self.encode_prompt_dim(&req.prompt, text_dim)?;
+                        (te, None, tl)
+                    }
                 };
-                let (txt_emb, txt_len) = self.encode_prompt_dim(&req.prompt, text_dim)?;
-                let VideoBackend::Ltx25 { ref mut dit, ref vae } = self.backend else { unreachable!() };
+                let VideoBackend::Ltx25 { ref mut dit, ref vae, .. } = self.backend else { unreachable!() };
                 let sd = vae.spatial_downsample;
                 let td = vae.temporal_downsample;
                 let width = ((req.width.max(sd) + sd / 2) / sd) * sd;
@@ -373,7 +424,8 @@ impl H3VideoPipeline {
                 let a_init = if a_len > 0 { Some(randn_vec(a_len * dit.cfg.a_in_ch, seed.wrapping_add(1))) } else { None };
                 let t_dit0 = Instant::now();
                 let (v_lat, a_lat) = dit.denoise_av(
-                    &v_init, a_init.as_deref(), f_lat, h_lat, w_lat, a_len, &txt_emb, txt_len, &sigmas,
+                    &v_init, a_init.as_deref(), f_lat, h_lat, w_lat, a_len,
+                    &v_txt_emb, a_txt_emb.as_deref(), txt_len, req.fps as f32, &sigmas,
                 )?;
                 let dit_secs = t_dit0.elapsed().as_secs_f64();
                 let t_vae0 = Instant::now();
@@ -581,5 +633,70 @@ mod tests {
         assert_eq!(xs, vec![0, 160, 336, 512]);
         assert_eq!(xl, vec![256, 256, 256, 256]);
         assert_eq!(xo, vec![96, 80, 80]);
+    }
+
+    #[test]
+    fn wan22_and_ltx25_rope_and_unpatchify_parity() {
+        let (wcos, wsin) = wan22::build_wan_3d_rope(2, 3, 4, 128, 10000.0);
+        assert_eq!(wcos.len(), 2 * 3 * 4 * 128);
+        assert_eq!(wsin.len(), 2 * 3 * 4 * 128);
+        for i in 0..128 {
+            assert!((wcos[i] - 1.0).abs() < 1e-6);
+            assert!(wsin[i].abs() < 1e-6);
+        }
+        for tok in 0..(2 * 3 * 4) {
+            for j in 0..64 {
+                let c = wcos[tok * 128 + 2 * j];
+                let s = wsin[tok * 128 + 2 * j];
+                assert!((c * c + s * s - 1.0).abs() < 1e-5);
+                assert_eq!(wcos[tok * 128 + 2 * j], wcos[tok * 128 + 2 * j + 1]);
+            }
+        }
+
+        let c = 48usize;
+        let (f_lat, h_lat, w_lat) = (2usize, 4usize, 4usize);
+        let patches: Vec<f32> = (0..(f_lat * 2 * 2 * 4 * c)).map(|i| i as f32 * 0.01).collect();
+        let unp = wan22::unpatchify_wan_3d(&patches, c, f_lat, h_lat, w_lat, 1, 2, 2);
+        assert_eq!(unp.len(), c * f_lat * h_lat * w_lat);
+        assert!((unp[0] - patches[0]).abs() < 1e-6);
+        assert!((unp[1] - patches[c]).abs() < 1e-6);
+        assert!((unp[w_lat] - patches[2 * c]).abs() < 1e-6);
+
+        let (vc, vs) = ltx25::build_ltx25_video_split_rope(2, 3, 4, 4096, 24.0, 10000.0);
+        assert_eq!(vc.len(), 2 * 3 * 4 * 2048);
+        assert_eq!(vs.len(), 2 * 3 * 4 * 2048);
+        let pad = 2048 - (4096 / 6) * 3;
+        assert_eq!(pad, 2);
+        for tok in 0..(2 * 3 * 4) {
+            for j in 0..pad {
+                assert_eq!(vc[tok * 2048 + j], 1.0);
+                assert_eq!(vs[tok * 2048 + j], 0.0);
+            }
+            for j in 0..2048 {
+                let cv = vc[tok * 2048 + j];
+                let sv = vs[tok * 2048 + j];
+                assert!((cv * cv + sv * sv - 1.0).abs() < 1e-5);
+            }
+        }
+
+        let (ac, as_) = ltx25::build_ltx25_audio_split_rope(5, 2048, 10000.0);
+        assert_eq!(ac.len(), 5 * 1024);
+        assert_eq!(as_.len(), 5 * 1024);
+        let (cc, cs) = ltx25::build_ltx_connector_split_rope(128, 4096, 4096.0, 10000.0);
+        assert_eq!(cc.len(), 128 * 2048);
+        assert_eq!(cs.len(), 128 * 2048);
+
+        let mut frame = vec![-1.0f32; 48 * 2 * 2];
+        let ps = 4usize;
+        for dy in 0..ps {
+            for dx in 0..ps {
+                let r_ch = 0 * ps * ps + dx * ps + dy;
+                frame[r_ch * 4 + 0] = 1.0;
+            }
+        }
+        let (rgb, ow, oh) = ltx25_vae::ltx25_unpatchify_frame(&frame, 2, 2, 48);
+        assert_eq!((ow, oh), (8, 8));
+        assert_eq!(rgb.len(), 8 * 8 * 3);
+        assert_eq!((rgb[0], rgb[1], rgb[2]), (255, 0, 0));
     }
 }

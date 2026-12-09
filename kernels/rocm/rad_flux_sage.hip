@@ -293,7 +293,12 @@ __global__ __launch_bounds__(256) void rad_flux_bidir_attn_sage_i8_t(
 }
 
 extern "C" int rad_rocm_flux_sage_enabled() {
-    static int en = getenv("RAD_NO_SAGE") ? 0 : 1;
+    static int en = -1;
+    if (en < 0) {
+        const char* no_s = getenv("RAD_NO_SAGE");
+        const char* en_s = getenv("RAD_FLUX_SAGE");
+        en = (no_s && no_s[0] != '0') ? 0 : ((en_s && en_s[0] != '0') ? 1 : 0);
+    }
     return en;
 }
 

@@ -233,8 +233,10 @@ int rad_ane_gemm_f16_bias(
     int B
 ) {
     if (!rad_ane_enabled()) return 0;
+    const char* gemm_env = getenv("RAD_ANE_GEMM");
+    if (!gemm_env || (strcmp(gemm_env, "1") != 0 && strcmp(gemm_env, "force") != 0)) return 0;
     const char* env = getenv("RAD_ANE");
-    bool forced = (env && strcmp(env, "force") == 0);
+    bool forced = (env && strcmp(env, "force") == 0) || (gemm_env && strcmp(gemm_env, "force") == 0);
     if (!forced && rad_mtl_has_nax()) return 0;
     if (B < 256 || K < 512 || N < 512 || (N < 4096 && K < 4096) || (K & 15) != 0 || (N & 15) != 0) return 0;
 
@@ -682,8 +684,10 @@ int rad_ane_vit_mlp_f16(
     int B
 ) {
     if (!rad_ane_enabled()) return 0;
+    const char* gemm_env = getenv("RAD_ANE_GEMM");
+    if (!gemm_env || (strcmp(gemm_env, "1") != 0 && strcmp(gemm_env, "force") != 0)) return 0;
     const char* env = getenv("RAD_ANE");
-    bool forced = (env && strcmp(env, "force") == 0);
+    bool forced = (env && strcmp(env, "force") == 0) || (gemm_env && strcmp(gemm_env, "force") == 0);
     if (!forced && rad_mtl_has_nax()) return 0;
     if (B < 256 || n_embd < 256 || n_ff < 1024 || (n_embd & 15) != 0 || (n_ff & 15) != 0) return 0;
 

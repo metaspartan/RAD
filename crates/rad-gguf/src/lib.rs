@@ -24,7 +24,7 @@ pub enum Value {
 pub struct TensorInfo {
     pub name: String,
     pub n_dims: u32,
-    pub dims: [u64; 4],
+    pub dims: [u64; 8],
     pub ggml_type: u32,
     pub offset: u64,
     pub size: u64,
@@ -78,13 +78,16 @@ fn parse_single_shard(
     for _ in 0..n_tensors {
         let name = c.string();
         let n_dims = c.u32();
-        let mut dims = [1u64; 4];
-        for d in dims.iter_mut().take(n_dims as usize) {
-            *d = c.u64();
+        let mut dims = [1u64; 8];
+        for i in 0..n_dims as usize {
+            let v = c.u64();
+            if i < dims.len() {
+                dims[i] = v;
+            }
         }
         let ggml_type = c.u32();
         let rel_offset = c.u64();
-        let tsize = tensor_byte_size(ggml_type, &dims[..n_dims as usize]);
+        let tsize = tensor_byte_size(ggml_type, &dims[..(n_dims as usize).min(dims.len())]);
         raw_tensors.push((name, n_dims, dims, ggml_type, rel_offset, tsize));
     }
     let data_start = c.align(local_align) as u64;
@@ -555,6 +558,36 @@ mod tests {
         let g = GgufFile::open(&dir).unwrap();
         assert_eq!(g.version, 3);
         assert_eq!(g.kv_str("inkling.test"), Some("inkling2_loop"));
+        std::fs::remove_file(&dir).ok();
+    }
+
+    #[test]
+    fn tensor_5d_header_roundtrip() {
+        let mut b = Vec::new();
+        b.extend_from_slice(&GGUF_MAGIC);
+        b.extend_from_slice(&3u32.to_le_bytes());
+        b.extend_from_slice(&1u64.to_le_bytes());
+        b.extend_from_slice(&0u64.to_le_bytes());
+        let name = b"patch_embedding.weight";
+        b.extend_from_slice(&(name.len() as u64).to_le_bytes());
+        b.extend_from_slice(name);
+        b.extend_from_slice(&5u32.to_le_bytes());
+        for d in [2u64, 2, 1, 4, 8] {
+            b.extend_from_slice(&d.to_le_bytes());
+        }
+        b.extend_from_slice(&0u32.to_le_bytes());
+        b.extend_from_slice(&0u64.to_le_bytes());
+        while b.len() % 32 != 0 {
+            b.push(0);
+        }
+        b.extend_from_slice(&vec![0u8; 2 * 2 * 1 * 4 * 8 * 4]);
+        let dir = std::env::temp_dir().join("rad_gguf_5d_test.gguf");
+        std::fs::write(&dir, &b).unwrap();
+        let g = GgufFile::open(&dir).unwrap();
+        let t = g.tensors.get("patch_embedding.weight").unwrap();
+        assert_eq!(t.n_dims, 5);
+        assert_eq!(&t.dims[..5], &[2, 2, 1, 4, 8]);
+        assert_eq!(t.size, 128 * 4);
         std::fs::remove_file(&dir).ok();
     }
 }

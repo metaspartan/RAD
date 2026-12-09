@@ -47,11 +47,7 @@ impl Default for Wan22Config {
 
 struct Wan22Block {
     modulation: DevBuf,
-    #[allow(dead_code)]
-    norm1_w: DevBuf,
-    norm3_w: DevBuf,
-    #[allow(dead_code)]
-    norm2_w: DevBuf,
+    norm3_mod: DevBuf,
     sa_q: GpuLinear,
     sa_k: GpuLinear,
     sa_v: GpuLinear,
@@ -115,36 +111,50 @@ fn sinusoidal_embed(val: f32, dim: usize) -> Vec<f32> {
     out
 }
 
-fn build_wan_3d_rope(f_lat: usize, h_p: usize, w_p: usize, head_dim: usize, theta: f32) -> (Vec<f32>, Vec<f32>) {
+pub fn build_wan_3d_rope(f_lat: usize, h_p: usize, w_p: usize, head_dim: usize, theta: f32) -> (Vec<f32>, Vec<f32>) {
     let half = head_dim / 2;
-    let dt = (head_dim - 4 * (head_dim / 6)) / 2;
-    let dh = (head_dim / 6) * 2 / 2;
-    let dw = half - dt - dh;
+    let dh = head_dim / 6;
+    let dw = head_dim / 6;
+    let dt = half - dh - dw;
     let n = f_lat * h_p * w_p;
-    let mut cos_t = vec![1.0f32; n * half];
-    let mut sin_t = vec![0.0f32; n * half];
+    let mut cos_t = vec![1.0f32; n * head_dim];
+    let mut sin_t = vec![0.0f32; n * head_dim];
+    let freqs_t: Vec<f64> = (0..dt).map(|i| 1.0 / (theta as f64).powf((i as f64) / (dt.max(1) as f64))).collect();
+    let freqs_h: Vec<f64> = (0..dh).map(|i| 1.0 / (theta as f64).powf((i as f64) / (dh.max(1) as f64))).collect();
+    let freqs_w: Vec<f64> = (0..dw).map(|i| 1.0 / (theta as f64).powf((i as f64) / (dw.max(1) as f64))).collect();
     let mut idx = 0usize;
     for ft in 0..f_lat {
         for py in 0..h_p {
             for px in 0..w_p {
-                let base = idx * half;
-                for i in 0..dt {
-                    let f = 1.0f32 / theta.powf((i as f32) / (dt.max(1) as f32));
-                    let a = (ft as f32) * f;
-                    cos_t[base + i] = a.cos();
-                    sin_t[base + i] = a.sin();
+                let base = idx * head_dim;
+                for (i, &f) in freqs_t.iter().enumerate() {
+                    let a = (ft as f64) * f;
+                    let c = a.cos() as f32;
+                    let s = a.sin() as f32;
+                    cos_t[base + 2 * i] = c;
+                    cos_t[base + 2 * i + 1] = c;
+                    sin_t[base + 2 * i] = s;
+                    sin_t[base + 2 * i + 1] = s;
                 }
-                for i in 0..dh {
-                    let f = 1.0f32 / theta.powf((i as f32) / (dh.max(1) as f32));
-                    let a = (py as f32) * f;
-                    cos_t[base + dt + i] = a.cos();
-                    sin_t[base + dt + i] = a.sin();
+                for (i, &f) in freqs_h.iter().enumerate() {
+                    let a = (py as f64) * f;
+                    let c = a.cos() as f32;
+                    let s = a.sin() as f32;
+                    let o = base + 2 * (dt + i);
+                    cos_t[o] = c;
+                    cos_t[o + 1] = c;
+                    sin_t[o] = s;
+                    sin_t[o + 1] = s;
                 }
-                for i in 0..dw {
-                    let f = 1.0f32 / theta.powf((i as f32) / (dw.max(1) as f32));
-                    let a = (px as f32) * f;
-                    cos_t[base + dt + dh + i] = a.cos();
-                    sin_t[base + dt + dh + i] = a.sin();
+                for (i, &f) in freqs_w.iter().enumerate() {
+                    let a = (px as f64) * f;
+                    let c = a.cos() as f32;
+                    let s = a.sin() as f32;
+                    let o = base + 2 * (dt + dh + i);
+                    cos_t[o] = c;
+                    cos_t[o + 1] = c;
+                    sin_t[o] = s;
+                    sin_t[o + 1] = s;
                 }
                 idx += 1;
             }
@@ -153,13 +163,67 @@ fn build_wan_3d_rope(f_lat: usize, h_p: usize, w_p: usize, head_dim: usize, thet
     (cos_t, sin_t)
 }
 
-fn load_opt_ones(src: &WeightSource, candidates: &[&str], len: usize) -> Result<DevBuf> {
-    for c in candidates {
-        if src.has_tensor(c) {
-            return src.load_f32_dev(c);
+pub fn unpatchify_wan_3d(
+    patches: &[f32],
+    c: usize,
+    f_lat: usize,
+    h_lat: usize,
+    w_lat: usize,
+    pt: usize,
+    ph: usize,
+    pw: usize,
+) -> Vec<f32> {
+    let f_p = f_lat / pt;
+    let h_p = h_lat / ph;
+    let w_p = w_lat / pw;
+    let pdim = pt * ph * pw * c;
+    let mut out = vec![0.0f32; c * f_lat * h_lat * w_lat];
+    let hw = h_lat * w_lat;
+    for fp in 0..f_p {
+        for hp in 0..h_p {
+            for wp in 0..w_p {
+                let tok = (fp * h_p + hp) * w_p + wp;
+                let base = tok * pdim;
+                for dt in 0..pt {
+                    let ft = fp * pt + dt;
+                    for dy in 0..ph {
+                        let y = hp * ph + dy;
+                        for dx in 0..pw {
+                            let x = wp * pw + dx;
+                            let p_off = base + ((dt * ph + dy) * pw + dx) * c;
+                            for ch in 0..c {
+                                out[(ch * f_lat + ft) * hw + y * w_lat + x] = patches[p_off + ch];
+                            }
+                        }
+                    }
+                }
+            }
         }
     }
-    upload_f32(&vec![1.0f32; len])
+    out
+}
+
+fn load_layernorm_mod(src: &WeightSource, w_cands: &[&str], b_cands: &[&str], dim: usize) -> Result<DevBuf> {
+    let mut w = vec![1.0f32; dim];
+    for c in w_cands {
+        if src.has_tensor(c) {
+            w = src.load_f32(c)?;
+            break;
+        }
+    }
+    let mut b = vec![0.0f32; dim];
+    for c in b_cands {
+        if src.has_tensor(c) {
+            b = src.load_f32(c)?;
+            break;
+        }
+    }
+    let mut packed = vec![0.0f32; 2 * dim];
+    for i in 0..dim {
+        packed[i] = b.get(i).copied().unwrap_or(0.0);
+        packed[dim + i] = w.get(i).copied().unwrap_or(1.0) - 1.0;
+    }
+    upload_f32(&packed)
 }
 
 impl Wan22DiT {
@@ -244,15 +308,15 @@ impl Wan22DiT {
             } else {
                 src.load_f32_dev(&format!("{bp}.scale_shift_table"))?
             };
-            let norm1_w = load_opt_ones(&src, &[&format!("{bp}.norm1.weight")], dim)?;
-            let norm3_w = load_opt_ones(&src, &[&format!("{bp}.norm3.weight"), &format!("{bp}.norm2.weight")], dim)?;
-            let norm2_w = load_opt_ones(&src, &[&format!("{bp}.norm2.weight"), &format!("{bp}.norm3.weight")], dim)?;
+            let norm3_mod = if is_diffusers {
+                load_layernorm_mod(&src, &[&format!("{bp}.norm2.weight")], &[&format!("{bp}.norm2.bias")], dim)?
+            } else {
+                load_layernorm_mod(&src, &[&format!("{bp}.norm3.weight")], &[&format!("{bp}.norm3.bias")], dim)?
+            };
             let blk = if is_diffusers {
                 Wan22Block {
                     modulation,
-                    norm1_w,
-                    norm3_w,
-                    norm2_w,
+                    norm3_mod,
                     sa_q: src.load_linear_gpu(&format!("{bp}.attn1.to_q.weight"), Some(&format!("{bp}.attn1.to_q.bias")), fmt)?,
                     sa_k: src.load_linear_gpu(&format!("{bp}.attn1.to_k.weight"), Some(&format!("{bp}.attn1.to_k.bias")), fmt)?,
                     sa_v: src.load_linear_gpu(&format!("{bp}.attn1.to_v.weight"), Some(&format!("{bp}.attn1.to_v.bias")), fmt)?,
@@ -271,9 +335,7 @@ impl Wan22DiT {
             } else {
                 Wan22Block {
                     modulation,
-                    norm1_w,
-                    norm3_w,
-                    norm2_w,
+                    norm3_mod,
                     sa_q: src.load_linear_gpu(&format!("{bp}.self_attn.q.weight"), Some(&format!("{bp}.self_attn.q.bias")), fmt)?,
                     sa_k: src.load_linear_gpu(&format!("{bp}.self_attn.k.weight"), Some(&format!("{bp}.self_attn.k.bias")), fmt)?,
                     sa_v: src.load_linear_gpu(&format!("{bp}.self_attn.v.weight"), Some(&format!("{bp}.self_attn.v.bias")), fmt)?,
@@ -297,7 +359,7 @@ impl Wan22DiT {
         } else {
             src.load_f32_dev(&format!("{pfx}scale_shift_table"))?
         };
-        let head_norm = load_opt_ones(&src, &[&format!("{pfx}head.norm.weight"), &format!("{pfx}norm_out.weight")], dim)?;
+        let head_norm = upload_f32(&vec![1.0f32; dim])?;
         let head_proj = src.load_linear_first_of(
             &[&format!("{pfx}head.head.weight"), &format!("{pfx}proj_out.weight")],
             &[&format!("{pfx}head.head.bias"), &format!("{pfx}proj_out.bias")],
@@ -386,15 +448,13 @@ impl Wan22DiT {
         }
         self.txt_in2.matmul(s, d_h.ptr as *const f32, self.buf_xq.ptr, self.buf_txt_proj.ptr as *mut f32, txt_len)?;
         self.txt_kv_cache.clear();
-        let nh = self.cfg.num_heads;
-        let dh = self.cfg.head_dim;
         for blk in &self.blocks {
             let ck = dev_alloc(txt_len * dim * 4)?;
             let cv = dev_alloc(txt_len * dim * 4)?;
             blk.ca_k.matmul(s, self.buf_txt_proj.ptr as *const f32, self.buf_xq.ptr, ck.ptr as *mut f32, txt_len)?;
             blk.ca_v.matmul(s, self.buf_txt_proj.ptr as *const f32, self.buf_xq.ptr, cv.ptr as *mut f32, txt_len)?;
             unsafe {
-                ops_ext::rad_llm_rmsnorm(s, ck.ptr as *const f32, blk.ca_kn.ptr as *const f32, ck.ptr as *mut f32, dh as i32, (txt_len * nh) as i32, self.cfg.eps, 0.0);
+                ops_ext::rad_llm_rmsnorm(s, ck.ptr as *const f32, blk.ca_kn.ptr as *const f32, ck.ptr as *mut f32, dim as i32, txt_len as i32, self.cfg.eps, 0.0);
             }
             self.txt_kv_cache.push((ck, cv));
         }
@@ -458,14 +518,16 @@ impl Wan22DiT {
                 blk.sa_q.matmul(s, norm_ptr, self.buf_xq.ptr, q_ptr, seq_len)?;
                 blk.sa_k.matmul(s, norm_ptr, self.buf_xq.ptr, k_ptr, seq_len)?;
                 blk.sa_v.matmul(s, norm_ptr, self.buf_xq.ptr, v_ptr, seq_len)?;
-                ops_ext::rad_flux_qk_norm_rope(s, q_ptr, k_ptr, blk.sa_qn.ptr as *const f32, blk.sa_kn.ptr as *const f32, d_cos.ptr as *const f32, d_sin.ptr as *const f32, seq_len as i32, nh as i32, dh as i32, eps);
+                ops_ext::rad_llm_rmsnorm(s, q_ptr, blk.sa_qn.ptr as *const f32, q_ptr, dim as i32, seq_len as i32, eps, 0.0);
+                ops_ext::rad_llm_rmsnorm(s, k_ptr, blk.sa_kn.ptr as *const f32, k_ptr, dim as i32, seq_len as i32, eps, 0.0);
+                ops_ext::rad_flux_qk_norm_rope(s, q_ptr, k_ptr, std::ptr::null(), std::ptr::null(), d_cos.ptr as *const f32, d_sin.ptr as *const f32, seq_len as i32, nh as i32, dh as i32, 0.0);
                 ops_ext::rad_flux_bidir_attn(s, q_ptr, k_ptr, v_ptr, attn_ptr, seq_len as i32, nh as i32, dh as i32);
                 blk.sa_o.matmul(s, attn_ptr, self.buf_xq.ptr, norm_ptr, seq_len)?;
-                ops_ext::rad_flux_gated_res_add(s, x_ptr, x_ptr, norm_ptr, gate1, dim as i32, seq_len as i32);
+                ops_ext::rad_flux_gated_res_add(s, x_ptr, norm_ptr, std::ptr::null(), gate1, dim as i32, seq_len as i32);
 
-                ops_ext::rad_llm_rmsnorm(s, x_ptr, blk.norm3_w.ptr as *const f32, norm_ptr, dim as i32, seq_len as i32, eps, 0.0);
+                ops_ext::rad_flux_adaln_mod(s, x_ptr, blk.norm3_mod.ptr as *const f32, norm_ptr, dim as i32, seq_len as i32, eps, 0);
                 blk.ca_q.matmul(s, norm_ptr, self.buf_xq.ptr, q_ptr, seq_len)?;
-                ops_ext::rad_llm_rmsnorm(s, q_ptr, blk.ca_qn.ptr as *const f32, q_ptr, dh as i32, (seq_len * nh) as i32, eps, 0.0);
+                ops_ext::rad_llm_rmsnorm(s, q_ptr, blk.ca_qn.ptr as *const f32, q_ptr, dim as i32, seq_len as i32, eps, 0.0);
                 let (ref ck, ref cv) = self.txt_kv_cache[li];
                 ops_ext::rad_flux_cross_attn(s, q_ptr, ck.ptr as *const f32, cv.ptr as *const f32, attn_ptr, seq_len as i32, txt_len as i32, nh as i32, dh as i32, 0);
                 blk.ca_o.matmul(s, attn_ptr, self.buf_xq.ptr, norm_ptr, seq_len)?;
@@ -475,7 +537,7 @@ impl Wan22DiT {
                 blk.ffn_in.matmul(s, norm_ptr, self.buf_xq.ptr, ff_ptr, seq_len)?;
                 ops_ext::rad_flux_vec_op(s, ff_ptr, std::ptr::null(), ff_ptr, (seq_len * ffn) as i32, 1);
                 blk.ffn_out.matmul(s, ff_ptr, self.buf_xq.ptr, norm_ptr, seq_len)?;
-                ops_ext::rad_flux_gated_res_add(s, x_ptr, x_ptr, norm_ptr, gate2, dim as i32, seq_len as i32);
+                ops_ext::rad_flux_gated_res_add(s, x_ptr, norm_ptr, std::ptr::null(), gate2, dim as i32, seq_len as i32);
             }
         }
         let hmod = self.buf_hmod2.ptr as *mut f32;
@@ -555,7 +617,7 @@ impl Wan22DiT {
             } else {
                 out_c_h.clone()
             };
-            let v_lat = crate::dit::unpatchify_3d(&pred_patches, c, f_lat, h_lat, w_lat, pt, ph, pw);
+            let v_lat = unpatchify_wan_3d(&pred_patches, c, f_lat, h_lat, w_lat, pt, ph, pw);
             for (x, &v) in lat.iter_mut().zip(v_lat.iter()) {
                 *x += dt * v;
             }

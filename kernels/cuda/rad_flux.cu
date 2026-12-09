@@ -212,8 +212,46 @@ extern "C" __global__ void rad_flux_qk_norm_rope_k(
     int lane = threadIdx.x;
     int half_d = dh >> 1;
     size_t off = ((size_t)t * n_head + h) * dh;
+    if (eps <= -1.5f) {
+        bool q_only = (eps <= -2.5f);
+        size_t cs_base = ((size_t)t * n_head + h) * half_d;
+        for (int i = lane; i < half_d; i += 32) {
+            float c = cos_tbl[cs_base + i];
+            float s = sin_tbl[cs_base + i];
+            float q0 = q[off + i];
+            float q1 = q[off + i + half_d];
+            q[off + i] = q0 * c - q1 * s;
+            q[off + i + half_d] = q1 * c + q0 * s;
+            if (!q_only && k != nullptr) {
+                float k0 = k[off + i];
+                float k1 = k[off + i + half_d];
+                k[off + i] = k0 * c - k1 * s;
+                k[off + i + half_d] = k1 * c + k0 * s;
+            }
+        }
+        return;
+    }
     const float* ct = cos_tbl + (size_t)t * dh;
     const float* st = sin_tbl + (size_t)t * dh;
+    if (eps == 0.0f) {
+        for (int i = lane; i < half_d; i += 32) {
+            int i0 = 2 * i;
+            int i1 = i0 + 1;
+            float c = ct[i0];
+            float s = st[i0];
+            float q0 = q[off + i0];
+            float q1 = q[off + i1];
+            q[off + i0] = q0 * c - q1 * s;
+            q[off + i1] = q0 * s + q1 * c;
+            if (k != nullptr) {
+                float k0 = k[off + i0];
+                float k1 = k[off + i1];
+                k[off + i0] = k0 * c - k1 * s;
+                k[off + i1] = k0 * s + k1 * c;
+            }
+        }
+        return;
+    }
     if (dh == 128) {
         float4 qv = reinterpret_cast<const float4*>(q + off)[lane];
         float sq = cu_warp_sum((qv.x * qv.x + qv.y * qv.y) + (qv.z * qv.z + qv.w * qv.w));
@@ -1224,9 +1262,11 @@ extern "C" __global__ void rad_vae_dup_up2x_add_k(const float* __restrict__ x, f
     int oc = blockIdx.z;
     int ow = w * 2, oh = h * 2;
     if (ox >= ow || oy >= oh || oc >= c_out) return;
-    int repeats = (c_out * factor_t * 4) / c_in;
+    int ft = factor_t < 0 ? -factor_t : factor_t;
+    int dt = factor_t < 0 ? 0 : (ft - 1);
+    int repeats = (c_out * ft * 4) / c_in;
     int dy = oy & 1, dx = ox & 1;
-    int k = ((oc * factor_t + (factor_t - 1)) * 2 + dy) * 2 + dx;
+    int k = ((oc * ft + dt) * 2 + dy) * 2 + dx;
     int ic = k / repeats;
     y[((size_t)oc * oh + oy) * ow + ox] += x[((size_t)ic * h + (oy >> 1)) * w + (ox >> 1)];
 }
@@ -1259,6 +1299,11 @@ extern "C" int rad_cu_consume_i32_tag(const void* ptr, const float** out_sw, con
 int rad_flux_qk_norm_rope(void* s_v, float* q, float* k, const float* norm_q, const float* norm_k, const float* cos_tbl, const float* sin_tbl, int seq_len, int n_head, int dh, float eps) {
     rad_cu_set_flux_mode(1);
     cudaStream_t s = (cudaStream_t)s_v;
+    if (norm_q == nullptr) {
+        g_cu_fa2_qk_tag = nullptr;
+        rad_flux_qk_norm_rope_k<<<dim3(n_head, seq_len), dim3(32), 0, s>>>(q, k, norm_q, norm_k, cos_tbl, sin_tbl, seq_len, n_head, dh, eps);
+        return 0;
+    }
     bool force_inplace = (eps < 0.0f);
     if (force_inplace) eps = -eps;
     if (!force_inplace && (dh == 128 || dh == 64)) {

@@ -151,6 +151,46 @@ kernel void mtl_rad_flux_qk_norm_rope(
     if (h >= p.n_head || t >= p.seq_len) return;
     int dh = p.dh;
     ulong off = (ulong(t) * ulong(p.n_head) + ulong(h)) * ulong(dh);
+    if (p.eps <= -1.5f) {
+        int half_d = dh >> 1;
+        bool q_only = (p.eps <= -2.5f);
+        ulong cs_base = (ulong(t) * ulong(p.n_head) + ulong(h)) * ulong(half_d);
+        for (int i = int(tid); i < half_d; i += 32) {
+            float c = cos_tbl[cs_base + ulong(i)];
+            float s = sin_tbl[cs_base + ulong(i)];
+            float q0 = q[off + ulong(i)];
+            float q1 = q[off + ulong(i + half_d)];
+            q[off + ulong(i)] = q0 * c - q1 * s;
+            q[off + ulong(i + half_d)] = q1 * c + q0 * s;
+            if (!q_only) {
+                float k0 = k[off + ulong(i)];
+                float k1 = k[off + ulong(i + half_d)];
+                k[off + ulong(i)] = k0 * c - k1 * s;
+                k[off + ulong(i + half_d)] = k1 * c + k0 * s;
+            }
+        }
+        return;
+    }
+    if (p.eps == 0.0f) {
+        int half_d = dh >> 1;
+        device const float* ct = cos_tbl + ulong(t) * ulong(dh);
+        device const float* st = sin_tbl + ulong(t) * ulong(dh);
+        for (int i = int(tid); i < half_d; i += 32) {
+            int i0 = 2 * i;
+            int i1 = i0 + 1;
+            float c = ct[i0];
+            float s = st[i0];
+            float q0 = q[off + ulong(i0)];
+            float q1 = q[off + ulong(i1)];
+            q[off + ulong(i0)] = q0 * c - q1 * s;
+            q[off + ulong(i1)] = q0 * s + q1 * c;
+            float k0 = k[off + ulong(i0)];
+            float k1 = k[off + ulong(i1)];
+            k[off + ulong(i0)] = k0 * c - k1 * s;
+            k[off + ulong(i1)] = k0 * s + k1 * c;
+        }
+        return;
+    }
     if (dh == 128) {
         ulong f4_off = (off >> 2) + ulong(tid);
         ulong cs_off = (ulong(t) * 32ul) + ulong(tid);
@@ -796,7 +836,7 @@ kernel void mtl_rad_flux_qkv_to_h16(
     ulong dst_off = (ulong(h) * ulong(p.seq_pad) + ulong(tok)) * ulong(p.dh) + ulong(d4 * 4);
     if (tok < p.seq_len) {
         ulong src_off = (ulong(tok) * ulong(p.n_head) + ulong(h)) * ulong(p.dh) + ulong(d4 * 4);
-        *reinterpret_cast<device half4*>(dst + dst_off) = half4(*reinterpret_cast<device const float4*>(src + src_off));
+        *reinterpret_cast<device half4*>(dst + dst_off) = half4(clamp(*reinterpret_cast<device const float4*>(src + src_off), -65500.0f, 65500.0f));
     } else {
         *reinterpret_cast<device half4*>(dst + dst_off) = half4(0.0h);
     }
@@ -815,7 +855,7 @@ kernel void mtl_rad_flux_swiglu_f16(
     float4 g = *reinterpret_cast<device const float4*>(x + src_base);
     float4 u = *reinterpret_cast<device const float4*>(x + src_base + ulong(p.inner_dim));
     float4 act = (g / (float4(1.0f) + exp(-g))) * u;
-    *reinterpret_cast<device half4*>(out_f16 + ulong(r) * ulong(p.inner_dim) + ulong(col4 * 4)) = half4(act);
+    *reinterpret_cast<device half4*>(out_f16 + ulong(r) * ulong(p.inner_dim) + ulong(col4 * 4)) = half4(clamp(act, -65500.0f, 65500.0f));
 }
 
 kernel void mtl_rad_vae_chw_to_hwc_f16(
@@ -834,7 +874,7 @@ kernel void mtl_rad_vae_chw_to_hwc_f16(
     if (sp >= p.hw_pad || ch >= p.c || which >= 3) return;
     device const float* src = (which == 0) ? q_in : ((which == 1) ? k_in : v_in);
     device half* dst = (which == 0) ? q_out : ((which == 1) ? k_out : v_out);
-    half val = (sp < p.hw) ? half(src[ulong(ch) * ulong(p.hw) + ulong(sp)]) : half(0.0h);
+    half val = (sp < p.hw) ? half(clamp(src[ulong(ch) * ulong(p.hw) + ulong(sp)], -65500.0f, 65500.0f)) : half(0.0h);
     dst[ulong(sp) * ulong(p.c) + ulong(ch)] = val;
 }
 
@@ -1388,10 +1428,12 @@ kernel void mtl_rad_vae_dup_up2x_add(
     int ow = p.w * 2;
     int oh = p.h * 2;
     if (ox >= ow || oy >= oh || oc >= p.c_out) return;
-    int repeats = (p.c_out * p.factor_t * 4) / p.c_in;
+    int ft = p.factor_t < 0 ? -p.factor_t : p.factor_t;
+    int dt = p.factor_t < 0 ? 0 : (ft - 1);
+    int repeats = (p.c_out * ft * 4) / p.c_in;
     int dy = oy & 1;
     int dx = ox & 1;
-    int k = ((oc * p.factor_t + (p.factor_t - 1)) * 2 + dy) * 2 + dx;
+    int k = ((oc * ft + dt) * 2 + dy) * 2 + dx;
     int ic = k / repeats;
     y[(ulong(oc) * ulong(oh) + ulong(oy)) * ulong(ow) + ulong(ox)] +=
         x[(ulong(ic) * ulong(p.h) + ulong(oy >> 1)) * ulong(p.w) + ulong(ox >> 1)];
@@ -1654,31 +1696,14 @@ kernel void mtl_gemm_f16_simd64x64(
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
         for (int kk = 0; kk < 32; kk += 8) {
-            simdgroup_half8x8 a0, a1, a2, a3, b0, b1, b2, b3;
-            simdgroup_load(a0, &sm.ab.a[sg_m + 0u][kk], 40);
-            simdgroup_load(a1, &sm.ab.a[sg_m + 8u][kk], 40);
-            simdgroup_load(a2, &sm.ab.a[sg_m + 16u][kk], 40);
-            simdgroup_load(a3, &sm.ab.a[sg_m + 24u][kk], 40);
-            simdgroup_load(b0, &sm.ab.b[sg_n + 0u][kk], 40, ulong2(0), true);
-            simdgroup_load(b1, &sm.ab.b[sg_n + 8u][kk], 40, ulong2(0), true);
-            simdgroup_load(b2, &sm.ab.b[sg_n + 16u][kk], 40, ulong2(0), true);
-            simdgroup_load(b3, &sm.ab.b[sg_n + 24u][kk], 40, ulong2(0), true);
-            simdgroup_multiply_accumulate(c[0][0], a0, b0, c[0][0]);
-            simdgroup_multiply_accumulate(c[0][1], a0, b1, c[0][1]);
-            simdgroup_multiply_accumulate(c[0][2], a0, b2, c[0][2]);
-            simdgroup_multiply_accumulate(c[0][3], a0, b3, c[0][3]);
-            simdgroup_multiply_accumulate(c[1][0], a1, b0, c[1][0]);
-            simdgroup_multiply_accumulate(c[1][1], a1, b1, c[1][1]);
-            simdgroup_multiply_accumulate(c[1][2], a1, b2, c[1][2]);
-            simdgroup_multiply_accumulate(c[1][3], a1, b3, c[1][3]);
-            simdgroup_multiply_accumulate(c[2][0], a2, b0, c[2][0]);
-            simdgroup_multiply_accumulate(c[2][1], a2, b1, c[2][1]);
-            simdgroup_multiply_accumulate(c[2][2], a2, b2, c[2][2]);
-            simdgroup_multiply_accumulate(c[2][3], a2, b3, c[2][3]);
-            simdgroup_multiply_accumulate(c[3][0], a3, b0, c[3][0]);
-            simdgroup_multiply_accumulate(c[3][1], a3, b1, c[3][1]);
-            simdgroup_multiply_accumulate(c[3][2], a3, b2, c[3][2]);
-            simdgroup_multiply_accumulate(c[3][3], a3, b3, c[3][3]);
+            simdgroup_half8x8 a[4], b[4];
+            for (int i = 0; i < 4; ++i) {
+                simdgroup_load(a[i], &sm.ab.a[sg_m + uint(i * 8)][kk], 40);
+                simdgroup_load(b[i], &sm.ab.b[sg_n + uint(i * 8)][kk], 40, ulong2(0), true);
+            }
+            for (int i = 0; i < 4; ++i)
+                for (int j = 0; j < 4; ++j)
+                    simdgroup_multiply_accumulate(c[i][j], a[i], b[j], c[i][j]);
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
     }
@@ -1722,7 +1747,7 @@ kernel void mtl_rad_flux_mat_to_h16(
     ulong dst_off = (ulong(h) * ulong(p.seq_pad) + ulong(tok)) * ulong(p.dh) + ulong(d4 * 4);
     if (tok < p.seq_len) {
         ulong src_off = (ulong(tok) * ulong(p.n_head) + ulong(h)) * ulong(p.dh) + ulong(d4 * 4);
-        *reinterpret_cast<device half4*>(dst + dst_off) = half4(*reinterpret_cast<device const float4*>(src + src_off));
+        *reinterpret_cast<device half4*>(dst + dst_off) = half4(clamp(*reinterpret_cast<device const float4*>(src + src_off), -65500.0f, 65500.0f));
     } else {
         *reinterpret_cast<device half4*>(dst + dst_off) = half4(0.0h);
     }
@@ -1870,47 +1895,24 @@ kernel void mtl_rad_flux_bidir_attn_h16_32x32(
         threadgroup_barrier(mem_flags::mem_threadgroup);
 
         if (do_sg) {
-            simdgroup_half8x8 p0, p1, p2, p3;
-            simdgroup_load(p0, &sm_p[sg][0], 32);
-            simdgroup_load(p1, &sm_p[sg][8], 32);
-            simdgroup_load(p2, &sm_p[sg][16], 32);
-            simdgroup_load(p3, &sm_p[sg][24], 32);
+            simdgroup_half8x8 pm[4];
+            for (int j = 0; j < 4; ++j) simdgroup_load(pm[j], &sm_p[sg][j * 8], 32);
             #pragma unroll
             for (int db = 0; db < 16; db += 4) {
                 int col = db * 8;
-                simdgroup_half8x8 v0, v1, v2, v3;
-                simdgroup_load(v0, &sm_u.kv[0 * 136 + col + 0], 136);
-                simdgroup_load(v1, &sm_u.kv[0 * 136 + col + 8], 136);
-                simdgroup_load(v2, &sm_u.kv[0 * 136 + col + 16], 136);
-                simdgroup_load(v3, &sm_u.kv[0 * 136 + col + 24], 136);
-                simdgroup_multiply_accumulate(o_acc[db + 0], p0, v0, o_acc[db + 0]);
-                simdgroup_multiply_accumulate(o_acc[db + 1], p0, v1, o_acc[db + 1]);
-                simdgroup_multiply_accumulate(o_acc[db + 2], p0, v2, o_acc[db + 2]);
-                simdgroup_multiply_accumulate(o_acc[db + 3], p0, v3, o_acc[db + 3]);
-                simdgroup_load(v0, &sm_u.kv[8 * 136 + col + 0], 136);
-                simdgroup_load(v1, &sm_u.kv[8 * 136 + col + 8], 136);
-                simdgroup_load(v2, &sm_u.kv[8 * 136 + col + 16], 136);
-                simdgroup_load(v3, &sm_u.kv[8 * 136 + col + 24], 136);
-                simdgroup_multiply_accumulate(o_acc[db + 0], p1, v0, o_acc[db + 0]);
-                simdgroup_multiply_accumulate(o_acc[db + 1], p1, v1, o_acc[db + 1]);
-                simdgroup_multiply_accumulate(o_acc[db + 2], p1, v2, o_acc[db + 2]);
-                simdgroup_multiply_accumulate(o_acc[db + 3], p1, v3, o_acc[db + 3]);
-                simdgroup_load(v0, &sm_u.kv[16 * 136 + col + 0], 136);
-                simdgroup_load(v1, &sm_u.kv[16 * 136 + col + 8], 136);
-                simdgroup_load(v2, &sm_u.kv[16 * 136 + col + 16], 136);
-                simdgroup_load(v3, &sm_u.kv[16 * 136 + col + 24], 136);
-                simdgroup_multiply_accumulate(o_acc[db + 0], p2, v0, o_acc[db + 0]);
-                simdgroup_multiply_accumulate(o_acc[db + 1], p2, v1, o_acc[db + 1]);
-                simdgroup_multiply_accumulate(o_acc[db + 2], p2, v2, o_acc[db + 2]);
-                simdgroup_multiply_accumulate(o_acc[db + 3], p2, v3, o_acc[db + 3]);
-                simdgroup_load(v0, &sm_u.kv[24 * 136 + col + 0], 136);
-                simdgroup_load(v1, &sm_u.kv[24 * 136 + col + 8], 136);
-                simdgroup_load(v2, &sm_u.kv[24 * 136 + col + 16], 136);
-                simdgroup_load(v3, &sm_u.kv[24 * 136 + col + 24], 136);
-                simdgroup_multiply_accumulate(o_acc[db + 0], p3, v0, o_acc[db + 0]);
-                simdgroup_multiply_accumulate(o_acc[db + 1], p3, v1, o_acc[db + 1]);
-                simdgroup_multiply_accumulate(o_acc[db + 2], p3, v2, o_acc[db + 2]);
-                simdgroup_multiply_accumulate(o_acc[db + 3], p3, v3, o_acc[db + 3]);
+                #pragma unroll
+                for (int kr = 0; kr < 4; ++kr) {
+                    simdgroup_half8x8 v0, v1, v2, v3;
+                    int r0 = kr * 8 * 136 + col;
+                    simdgroup_load(v0, &sm_u.kv[r0 + 0], 136);
+                    simdgroup_load(v1, &sm_u.kv[r0 + 8], 136);
+                    simdgroup_load(v2, &sm_u.kv[r0 + 16], 136);
+                    simdgroup_load(v3, &sm_u.kv[r0 + 24], 136);
+                    simdgroup_multiply_accumulate(o_acc[db + 0], pm[kr], v0, o_acc[db + 0]);
+                    simdgroup_multiply_accumulate(o_acc[db + 1], pm[kr], v1, o_acc[db + 1]);
+                    simdgroup_multiply_accumulate(o_acc[db + 2], pm[kr], v2, o_acc[db + 2]);
+                    simdgroup_multiply_accumulate(o_acc[db + 3], pm[kr], v3, o_acc[db + 3]);
+                }
             }
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
@@ -1918,10 +1920,7 @@ kernel void mtl_rad_flux_bidir_attn_h16_32x32(
 
     if (active) {
         for (int db = 0; db < 4; ++db) {
-            simdgroup_store(o_acc[db * 4 + 0], &sm_u.s[sg][0], 32);
-            simdgroup_store(o_acc[db * 4 + 1], &sm_u.s[sg][8], 32);
-            simdgroup_store(o_acc[db * 4 + 2], &sm_u.s[sg][16], 32);
-            simdgroup_store(o_acc[db * 4 + 3], &sm_u.s[sg][24], 32);
+            for (int j = 0; j < 4; ++j) simdgroup_store(o_acc[db * 4 + j], &sm_u.s[sg][j * 8], 32);
             simdgroup_barrier(mem_flags::mem_threadgroup);
             for (int r = 0; r < 8; ++r) {
                 int gt = q0 + r;
@@ -1945,9 +1944,9 @@ kernel void mtl_rad_vae_f32_to_f16_flat(
 {
     int i4 = int(gid) * 4;
     if (i4 + 3 < n) {
-        *reinterpret_cast<device half4*>(dst + i4) = half4(*reinterpret_cast<device const float4*>(src + i4));
+        *reinterpret_cast<device half4*>(dst + i4) = half4(clamp(*reinterpret_cast<device const float4*>(src + i4), -65500.0f, 65500.0f));
     } else {
-        for (int i = i4; i < n; ++i) dst[i] = half(src[i]);
+        for (int i = i4; i < n; ++i) dst[i] = half(clamp(src[i], -65500.0f, 65500.0f));
     }
 }
 

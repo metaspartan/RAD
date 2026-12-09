@@ -541,8 +541,13 @@ impl WeightSource {
                 let bytes = g
                     .tensor_bytes(weight_name)
                     .ok_or_else(|| anyhow!("missing gguf bytes {weight_name}"))?;
-                let n_in = t.dims[0] as usize;
-                let n_out = t.dims[1] as usize;
+                let nd = (t.n_dims as usize).max(1).min(t.dims.len());
+                let n_out = if nd >= 2 { t.dims[nd - 1] as usize } else { 1 };
+                let n_in: usize = if nd >= 2 {
+                    t.dims[..nd - 1].iter().map(|&x| x as usize).product()
+                } else {
+                    t.dims[0] as usize
+                };
                 let can_q = (n_in % 32) == 0;
                 if let Some(lr) = lora {
                     if lr.has_match(weight_name) {

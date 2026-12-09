@@ -551,7 +551,7 @@ int rad_gemm_f16_bias(hipStream_t s, const uint16_t* w, const float* bias, const
     if (rad_ane_gemm_f16_bias(s, w, bias, x, y, n, k, b)) {
         return 0;
     }
-    static int use_vit_i8 = (getenv("RAD_VIT_I8") != nullptr && strcmp(getenv("RAD_VIT_I8"), "0") == 0) ? 0 : 1;
+    static int use_vit_i8 = (getenv("RAD_VIT_I8") != nullptr && strcmp(getenv("RAD_VIT_I8"), "1") == 0) ? 1 : 0;
     if (use_vit_i8 && b >= 256 && rad_mtl_has_nax() && (k & 63) == 0 && (n & 127) == 0) {
         int b_pad = (b + 127) & ~127;
         void* xi8 = grow_vis_buf(g_vis_xi8, g_vis_xi8_cap, (size_t)b_pad * (size_t)k);
