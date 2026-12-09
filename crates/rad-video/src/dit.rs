@@ -603,6 +603,19 @@ impl H3DiT {
         if seq <= self.scratch_cap {
             return Ok(());
         }
+        unsafe { rad_hip::hipStreamSynchronize(self.stream); }
+        self.buf_states = dev_alloc(16)?;
+        self.buf_vid_proj = dev_alloc(16)?;
+        self.buf_norm = dev_alloc(16)?;
+        self.buf_q = dev_alloc(16)?;
+        self.buf_k = dev_alloc(16)?;
+        self.buf_v = dev_alloc(16)?;
+        self.buf_attn = dev_alloc(16)?;
+        self.buf_proj = dev_alloc(16)?;
+        self.buf_ff_in = dev_alloc(16)?;
+        self.buf_ff_act = dev_alloc(16)?;
+        self.buf_ff_out = dev_alloc(16)?;
+        self.buf_xq = dev_alloc(16)?;
         let d = self.cfg.hidden_size;
         let qd = self.cfg.num_attention_heads * self.cfg.attention_head_dim;
         let ff_max = self.blocks.iter().map(|b| b.ff_in.n_out).max().unwrap_or(self.cfg.ffn_dim * 2);

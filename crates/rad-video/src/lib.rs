@@ -214,7 +214,8 @@ impl H3VideoPipeline {
                 let vae = H3Vae3D::load(vae_path, prefer_q4)?;
                 let text_enc = match (text_enc_path, tokenizer_path) {
                     (Some(tp), Some(tokp)) => {
-                        let llm = StandardLlm::load_encoder(tp, 512, 50, prefer_q4)?;
+                        let te_q4 = prefer_q4 || tp.to_string_lossy().to_ascii_lowercase().contains("q4");
+                        let llm = StandardLlm::load_encoder(tp, 512, 50, te_q4)?;
                         let tok = Tokenizer::from_file(tokp)
                             .map_err(|e| anyhow::anyhow!("h3 tokenizer {}: {e}", tokp.display()))?;
                         Some((llm, tok))
