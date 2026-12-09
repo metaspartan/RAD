@@ -338,8 +338,27 @@ impl QsaState {
             Some(k) => k,
             None => return Ok(false),
         };
-        lw.wq.matmul_prequant(s, xq_ptr, x_f32_ptr, self.q_f32.ptr as *mut f32, b)?;
-        lw.wk.matmul_prequant(s, xq_ptr, x_f32_ptr, self.k_f32.ptr as *mut f32, b)?;
+        let mut qk_pair_done = false;
+        if b >= 1 && b <= 16 && lw.wq.fmt == LinearFormat::Q8_0 && lw.wk.fmt == LinearFormat::Q8_0 && lw.wq.bias.is_none() && lw.wk.bias.is_none() {
+            qk_pair_done = unsafe {
+                ops_ext::rad_llm_pair_q4_b14(
+                    s,
+                    lw.wq.w.ptr as *const u8,
+                    lw.wk.w.ptr as *const u8,
+                    xq_ptr,
+                    self.q_f32.ptr as *mut f32,
+                    self.k_f32.ptr as *mut f32,
+                    lw.wq.n_out as i32,
+                    lw.wk.n_out as i32,
+                    -(lw.wq.n_in as i32),
+                    b as i32,
+                ) == 0
+            };
+        }
+        if !qk_pair_done {
+            lw.wq.matmul_prequant(s, xq_ptr, x_f32_ptr, self.q_f32.ptr as *mut f32, b)?;
+            lw.wk.matmul_prequant(s, xq_ptr, x_f32_ptr, self.k_f32.ptr as *mut f32, b)?;
+        }
         let rc1 = unsafe {
             ops_ext::rad_llm_qsa_prep(
                 s,
@@ -386,6 +405,33 @@ impl QsaState {
             )
         };
         Ok(rc2 == 0)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn run_verify_step(
+        &self,
+        s: HipStream,
+        li: usize,
+        kv_idx: usize,
+        xq_ptr: *const core::ffi::c_void,
+        x_f32_ptr: *const f32,
+        d_pos: *const i32,
+        d_kv_pos: *const i32,
+        d_pos0_opt: *const i32,
+        pos0_imm: i32,
+        b: usize,
+        rope_dim: i32,
+        rope_theta: f32,
+        eps: f32,
+        neox: i32,
+        norm_offset: f32,
+        short_qsa: bool,
+    ) -> Result<bool> {
+        if short_qsa {
+            self.run_prep_k_only(s, li, kv_idx, xq_ptr, x_f32_ptr, d_pos, d_kv_pos, b, rope_dim, rope_theta, eps, neox, norm_offset)?;
+            return Ok(false);
+        }
+        self.run_prep_and_select(s, li, kv_idx, xq_ptr, x_f32_ptr, d_pos, d_kv_pos, d_pos0_opt, pos0_imm, b, rope_dim, rope_theta, eps, neox, norm_offset, true)
     }
 
     pub fn run_multi_proj(

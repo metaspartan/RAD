@@ -577,6 +577,8 @@ impl StandardLlm {
             && !has_shortconv
             && all_moe_gpu
             && std::env::var("RAD_STD_NO_GRAPH").map(|v| v != "1").unwrap_or(true);
+        let short_qsa = self.qsa.as_ref().map(|q| pos0 + b <= q.top_k_blocks * q.kpool).unwrap_or(false);
+        let roll_mode = roll_mode | if short_qsa { 4 } else { 0 };
         let mut ran_graph = false;
         let mut screened_done = false;
         if can_graph {
@@ -666,6 +668,8 @@ impl StandardLlm {
         screen_greedy: bool,
         roll_mode: usize,
     ) -> Result<bool> {
+        let short_qsa = (roll_mode & 4) != 0;
+        let roll_mode = roll_mode & 3;
         let n_embd = self.cfg.n_embd;
         let n_embd_i = n_embd as i32;
         let d_parent_ptr = self.tree_state.as_ref().unwrap().d_parent.ptr as *const i32;
@@ -1052,9 +1056,10 @@ impl StandardLlm {
                     let qsa_tree_ready = if layer_swa == 0 {
                         if let Some(ref qsa) = self.qsa {
                             let d_p0 = if use_dpos { self.d_kv_pos.ptr as *const i32 } else { std::ptr::null() };
-                            qsa.run_prep_and_select(s, li, kv_idx, self.xq_buf.ptr, attn_x_ptr, self.d_pos.ptr as *const i32, self.d_kv_pos.ptr as *const i32, d_p0, pos0 as i32, b, layer_rope_dim, layer_theta, self.cfg.rms_eps, layer_neox, self.cfg.norm_weight_offset, true)?
+                            qsa.run_verify_step(s, li, kv_idx, self.xq_buf.ptr, attn_x_ptr, self.d_pos.ptr as *const i32, self.d_kv_pos.ptr as *const i32, d_p0, pos0 as i32, b, layer_rope_dim, layer_theta, self.cfg.rms_eps, layer_neox, self.cfg.norm_weight_offset, short_qsa)?
                         } else { false }
                     } else { false };
+                    let gqa_max_ctx = if short_qsa { self.qsa.as_ref().map(|q| (q.top_k_blocks * q.kpool).min(self.max_ctx)).unwrap_or(self.max_ctx) } else { self.max_ctx };
                     let d_p0_tree = if use_dpos { self.d_kv_pos.ptr as *const i32 } else { std::ptr::null() };
                     unsafe {
                         let use_tq = self.kv_tq_bits > 0;
@@ -1146,7 +1151,7 @@ impl StandardLlm {
                                 self.cfg.n_head as i32,
                                 self.cfg.n_head_kv as i32,
                                 self.cfg.head_dim as i32,
-                                self.max_ctx as i32,
+                                gqa_max_ctx as i32,
                                 layer_swa,
                                 self.cfg.attn_logit_softcap,
                             );
@@ -1163,7 +1168,7 @@ impl StandardLlm {
                                 self.cfg.n_head as i32,
                                 self.cfg.n_head_kv as i32,
                                 self.cfg.head_dim as i32,
-                                self.max_ctx as i32,
+                                gqa_max_ctx as i32,
                                 layer_swa,
                                 self.cfg.attn_logit_softcap,
                             );

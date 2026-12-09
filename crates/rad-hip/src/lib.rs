@@ -21,6 +21,25 @@ impl From<HipError> for HipFail {
     fn from(e: HipError) -> Self { HipFail(e) }
 }
 
+#[cfg(not(target_os = "macos"))]
+struct H2dStaging {
+    ptr: *mut u8,
+    cap: usize,
+    pos: usize,
+    inited: bool,
+}
+
+#[cfg(not(target_os = "macos"))]
+unsafe impl Send for H2dStaging {}
+
+#[cfg(not(target_os = "macos"))]
+static H2D_STAGING: std::sync::Mutex<H2dStaging> = std::sync::Mutex::new(H2dStaging {
+    ptr: std::ptr::null_mut(),
+    cap: 0,
+    pos: 0,
+    inited: false,
+});
+
 impl DevBuf {
     pub fn new(bytes: usize) -> Result<Self, HipError> {
         let mut ptr = std::ptr::null_mut();
@@ -33,10 +52,52 @@ impl DevBuf {
 
     pub fn copy_from(&mut self, host: &[u8], stream: Option<HipStream>) -> Result<(), HipError> {
         assert!(host.len() <= self.len);
+        if host.is_empty() {
+            return Ok(());
+        }
         let rc = match stream {
-            Some(s) => unsafe {
-                hipMemcpyAsync(self.ptr, host.as_ptr() as _, host.len(), HIP_MEMCPY_HOST_TO_DEVICE, s)
-            },
+            Some(s) => {
+                #[cfg(not(target_os = "macos"))]
+                {
+                    if host.len() <= 65536 {
+                        if let Ok(mut st) = H2D_STAGING.lock() {
+                            if !st.inited {
+                                st.inited = true;
+                                let cap = 2 * 1024 * 1024;
+                                let mut p = std::ptr::null_mut();
+                                if unsafe { hipHostMalloc(&mut p, cap, 0) } == HIP_SUCCESS && !p.is_null() {
+                                    st.ptr = p as *mut u8;
+                                    st.cap = cap;
+                                }
+                            }
+                            if !st.ptr.is_null() {
+                                let aligned = (host.len() + 63) & !63;
+                                if st.pos + aligned > st.cap {
+                                    st.pos = 0;
+                                }
+                                let dst = unsafe { st.ptr.add(st.pos) };
+                                st.pos += aligned;
+                                unsafe { std::ptr::copy_nonoverlapping(host.as_ptr(), dst, host.len()) };
+                                let rc = unsafe {
+                                    hipMemcpyAsync(self.ptr, dst as _, host.len(), HIP_MEMCPY_HOST_TO_DEVICE, s)
+                                };
+                                return if rc == HIP_SUCCESS { Ok(()) } else { Err(rc) };
+                            }
+                        }
+                    }
+                    let rc = unsafe {
+                        hipMemcpyAsync(self.ptr, host.as_ptr() as _, host.len(), HIP_MEMCPY_HOST_TO_DEVICE, s)
+                    };
+                    if rc != HIP_SUCCESS {
+                        return Err(rc);
+                    }
+                    unsafe { hipStreamSynchronize(s) }
+                }
+                #[cfg(target_os = "macos")]
+                unsafe {
+                    hipMemcpyAsync(self.ptr, host.as_ptr() as _, host.len(), HIP_MEMCPY_HOST_TO_DEVICE, s)
+                }
+            }
             None => unsafe { hipMemcpy(self.ptr, host.as_ptr() as _, host.len(), HIP_MEMCPY_HOST_TO_DEVICE) },
         };
         if rc == HIP_SUCCESS { Ok(()) } else { Err(rc) }

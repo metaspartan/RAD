@@ -814,6 +814,20 @@ extern "C" {
         norm_topk: i32,
         scale: f32,
     ) -> i32;
+    pub fn rad_llm_moe_route_and_group(
+        s: HipStream,
+        logits: *const f32,
+        d_itop: *mut i32,
+        d_wtop: *mut f32,
+        d_act_exps: *mut i32,
+        d_exp_offsets: *mut i32,
+        d_exp_pairs: *mut i32,
+        d_n_act: *mut i32,
+        n_exp: i32,
+        topk: i32,
+        b: i32,
+        scale: f32,
+    ) -> i32;
     pub fn rad_llm_moe_gu_act_q4_0(
         s: HipStream,
         w_gate_exps: *const u8,

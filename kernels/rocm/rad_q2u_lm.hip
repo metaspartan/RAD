@@ -40,10 +40,28 @@ static __device__ __forceinline__ float q2u_dot_blk(uint2 qw, float dw, const q8
 
 static __device__ __forceinline__ float q2u_dot_exact_q8_blk(const uint8_t* bp, const q8_1_blk& xb) {
     uint16_t dh_bits;
-    memcpy(&dh_bits, bp, 2);
-    float dw = __half2float(*reinterpret_cast<const __half*>(&dh_bits));
     int32_t wq[8];
-    memcpy(wq, bp + 2, 32);
+    if (((uintptr_t)bp & 2u) == 0u) {
+        const uint32_t* p = reinterpret_cast<const uint32_t*>(bp);
+        uint32_t u0 = p[0], u1 = p[1], u2 = p[2], u3 = p[3];
+        uint32_t u4 = p[4], u5 = p[5], u6 = p[6], u7 = p[7];
+        uint32_t u8 = (uint32_t)*reinterpret_cast<const uint16_t*>(bp + 32);
+        dh_bits = (uint16_t)(u0 & 0xFFFFu);
+        wq[0] = (int32_t)((u0 >> 16) | (u1 << 16));
+        wq[1] = (int32_t)((u1 >> 16) | (u2 << 16));
+        wq[2] = (int32_t)((u2 >> 16) | (u3 << 16));
+        wq[3] = (int32_t)((u3 >> 16) | (u4 << 16));
+        wq[4] = (int32_t)((u4 >> 16) | (u5 << 16));
+        wq[5] = (int32_t)((u5 >> 16) | (u6 << 16));
+        wq[6] = (int32_t)((u6 >> 16) | (u7 << 16));
+        wq[7] = (int32_t)((u7 >> 16) | (u8 << 16));
+    } else {
+        dh_bits = *reinterpret_cast<const uint16_t*>(bp);
+        const int32_t* p = reinterpret_cast<const int32_t*>(bp + 2);
+        wq[0] = p[0]; wq[1] = p[1]; wq[2] = p[2]; wq[3] = p[3];
+        wq[4] = p[4]; wq[5] = p[5]; wq[6] = p[6]; wq[7] = p[7];
+    }
+    float dw = __half2float(*reinterpret_cast<const __half*>(&dh_bits));
     int32_t s0 = 0;
     int32_t s1 = 0;
     s0 = rad_sudot4(true, wq[0], true, xb.q[0], s0, false);
@@ -146,7 +164,7 @@ __global__ void rad_q2u_gather_subset_k(
     }
 }
 
-template <int NT>
+template <int NT, bool NEED_CONF>
 __global__ void rad_q2u_screen_topk_k(
     const uint8_t* __restrict__ q2w,
     const q8_1_blk* __restrict__ Xq,
@@ -235,7 +253,10 @@ __global__ void rad_q2u_screen_topk_k(
         bool valid = (r < n_eff);
         float v = valid ? sm_sc[m][lane] : -1e30f;
         float tmax = q2u_warp_max32(v);
-        float tsum = s_warp_sum32(valid ? expf(v - tmax) : 0.0f);
+        float tsum = 0.0f;
+        if constexpr (NEED_CONF) {
+            tsum = s_warp_sum32(valid ? expf(v - tmax) : 0.0f);
+        }
 
         float v1 = tmax;
 #if defined(__AMDGCN_WAVEFRONT_SIZE) && __AMDGCN_WAVEFRONT_SIZE == 64
@@ -261,7 +282,142 @@ __global__ void rad_q2u_screen_topk_k(
             cand_scores[base + 1] = v2;
             cand_ids[base + 1] = row_base + i2;
             tile_max[(size_t)m * n_tiles + (size_t)tile] = tmax;
-            tile_sum[(size_t)m * n_tiles + (size_t)tile] = tsum;
+            if constexpr (NEED_CONF) {
+                tile_sum[(size_t)m * n_tiles + (size_t)tile] = tsum;
+            }
+        }
+    }
+}
+
+template <int NT, bool NEED_CONF>
+__global__ void rad_q2u_screen_topk_lv_k(
+    const uint8_t* __restrict__ q2w,
+    const q8_1_blk* __restrict__ Xq,
+    float* __restrict__ cand_scores,
+    int* __restrict__ cand_ids,
+    float* __restrict__ tile_max,
+    float* __restrict__ tile_sum,
+    int n_eff, int nblk, int n_tiles)
+{
+    int tile = (int)blockIdx.x;
+    int row_base = tile * 32;
+    if (row_base >= n_eff) return;
+    int tid = (int)threadIdx.x;
+    int wid = tid >> 5;
+    int lane = tid & 31;
+    size_t rbytes = q2u_row_bytes(nblk);
+
+    int r0 = min(row_base + wid * 2 + 0, n_eff - 1);
+    int r1 = min(row_base + wid * 2 + 1, n_eff - 1);
+    const uint8_t* rp0 = q2w + (size_t)r0 * rbytes;
+    const uint8_t* rp1 = q2w + (size_t)r1 * rbytes;
+    const uint2* wq0 = reinterpret_cast<const uint2*>(rp0);
+    const uint2* wq1 = reinterpret_cast<const uint2*>(rp1);
+    const __half* wd0 = reinterpret_cast<const __half*>(rp0 + (size_t)nblk * 8u);
+    const __half* wd1 = reinterpret_cast<const __half*>(rp1 + (size_t)nblk * 8u);
+
+    float a0[NT], a1[NT];
+#pragma unroll
+    for (int m = 0; m < NT; ++m) {
+        a0[m] = 0.0f; a1[m] = 0.0f;
+    }
+
+    __shared__ q8_1_blk smx[NT][32];
+    for (int b0 = 0; b0 < nblk; b0 += 32) {
+        int bi = b0 + lane;
+        for (int m = wid; m < NT; m += 16) {
+            if (bi < nblk) smx[m][lane] = Xq[(size_t)m * nblk + bi];
+        }
+        __syncthreads();
+        if (bi < nblk) {
+            uint2 q0 = wq0[bi], q1 = wq1[bi];
+            float d0 = __half2float(wd0[bi]), d1 = __half2float(wd1[bi]);
+            int32_t a0_0 = (int32_t)(q0.x & 0x03030303u), a0_1 = (int32_t)((q0.x >> 2) & 0x03030303u);
+            int32_t a0_2 = (int32_t)((q0.x >> 4) & 0x03030303u), a0_3 = (int32_t)((q0.x >> 6) & 0x03030303u);
+            int32_t a0_4 = (int32_t)(q0.y & 0x03030303u), a0_5 = (int32_t)((q0.y >> 2) & 0x03030303u);
+            int32_t a0_6 = (int32_t)((q0.y >> 4) & 0x03030303u), a0_7 = (int32_t)((q0.y >> 6) & 0x03030303u);
+            int32_t a1_0 = (int32_t)(q1.x & 0x03030303u), a1_1 = (int32_t)((q1.x >> 2) & 0x03030303u);
+            int32_t a1_2 = (int32_t)((q1.x >> 4) & 0x03030303u), a1_3 = (int32_t)((q1.x >> 6) & 0x03030303u);
+            int32_t a1_4 = (int32_t)(q1.y & 0x03030303u), a1_5 = (int32_t)((q1.y >> 2) & 0x03030303u);
+            int32_t a1_6 = (int32_t)((q1.y >> 4) & 0x03030303u), a1_7 = (int32_t)((q1.y >> 6) & 0x03030303u);
+#pragma unroll
+            for (int m = 0; m < NT; ++m) {
+                q8_1_blk xb = smx[m][lane];
+                int32_t s0a = 0, s0b = 0, s1a = 0, s1b = 0;
+                s0a = rad_sudot4(false, a0_0, true, xb.q[0], s0a, false);
+                s1a = rad_sudot4(false, a1_0, true, xb.q[0], s1a, false);
+                s0b = rad_sudot4(false, a0_1, true, xb.q[1], s0b, false);
+                s1b = rad_sudot4(false, a1_1, true, xb.q[1], s1b, false);
+                s0a = rad_sudot4(false, a0_2, true, xb.q[2], s0a, false);
+                s1a = rad_sudot4(false, a1_2, true, xb.q[2], s1a, false);
+                s0b = rad_sudot4(false, a0_3, true, xb.q[3], s0b, false);
+                s1b = rad_sudot4(false, a1_3, true, xb.q[3], s1b, false);
+                s0a = rad_sudot4(false, a0_4, true, xb.q[4], s0a, false);
+                s1a = rad_sudot4(false, a1_4, true, xb.q[4], s1a, false);
+                s0b = rad_sudot4(false, a0_5, true, xb.q[5], s0b, false);
+                s1b = rad_sudot4(false, a1_5, true, xb.q[5], s1b, false);
+                s0a = rad_sudot4(false, a0_6, true, xb.q[6], s0a, false);
+                s1a = rad_sudot4(false, a1_6, true, xb.q[6], s1a, false);
+                s0b = rad_sudot4(false, a0_7, true, xb.q[7], s0b, false);
+                s1b = rad_sudot4(false, a1_7, true, xb.q[7], s1b, false);
+                float x15 = 1.5f * (float)xb.s;
+                a0[m] = fmaf(d0 * xb.d, (float)(s0a + s0b) - x15, a0[m]);
+                a1[m] = fmaf(d1 * xb.d, (float)(s1a + s1b) - x15, a1[m]);
+            }
+        }
+        __syncthreads();
+    }
+
+    __shared__ float sm_sc[NT][32];
+#pragma unroll
+    for (int m = 0; m < NT; ++m) {
+        float v0 = s_warp_sum32(a0[m]);
+        float v1 = s_warp_sum32(a1[m]);
+        if (lane == 0) {
+            sm_sc[m][wid * 2 + 0] = v0;
+            sm_sc[m][wid * 2 + 1] = v1;
+        }
+    }
+    __syncthreads();
+
+    if (wid < NT) {
+        int m = wid;
+        int r = row_base + lane;
+        bool valid = (r < n_eff);
+        float v = valid ? sm_sc[m][lane] : -1e30f;
+        float tmax = q2u_warp_max32(v);
+        float tsum = 0.0f;
+        if constexpr (NEED_CONF) {
+            tsum = s_warp_sum32(valid ? expf(v - tmax) : 0.0f);
+        }
+
+        float v1 = tmax;
+#if defined(__AMDGCN_WAVEFRONT_SIZE) && __AMDGCN_WAVEFRONT_SIZE == 64
+        uint64_t m1 = (__ballot(valid && v == v1) >> (tid & 32)) & 0xFFFFFFFFULL;
+#else
+        uint64_t m1 = (uint64_t)__ballot(valid && v == v1) & 0xFFFFFFFFULL;
+#endif
+        int i1 = (m1 != 0ULL) ? (__ffsll((long long)m1) - 1) : 0;
+
+        float v_rem = (valid && lane != i1) ? v : -1e30f;
+        float v2 = q2u_warp_max32(v_rem);
+#if defined(__AMDGCN_WAVEFRONT_SIZE) && __AMDGCN_WAVEFRONT_SIZE == 64
+        uint64_t m2 = (__ballot(valid && lane != i1 && v_rem == v2) >> (tid & 32)) & 0xFFFFFFFFULL;
+#else
+        uint64_t m2 = (uint64_t)__ballot(valid && lane != i1 && v_rem == v2) & 0xFFFFFFFFULL;
+#endif
+        int i2 = (m2 != 0ULL) ? (__ffsll((long long)m2) - 1) : i1;
+
+        if (lane == 0) {
+            size_t base = ((size_t)m * n_tiles + (size_t)tile) * 2u;
+            cand_scores[base + 0] = v1;
+            cand_ids[base + 0] = row_base + i1;
+            cand_scores[base + 1] = v2;
+            cand_ids[base + 1] = row_base + i2;
+            tile_max[(size_t)m * n_tiles + (size_t)tile] = tmax;
+            if constexpr (NEED_CONF) {
+                tile_sum[(size_t)m * n_tiles + (size_t)tile] = tsum;
+            }
         }
     }
 }
@@ -318,17 +474,21 @@ __global__ void rad_q2u_rescore_exact_k(
     __syncthreads();
     float gmax = sm_gmax;
 
-    float lsum = 0.0f;
-    for (int ti = tid; ti < n_tiles; ti += 256) {
-        lsum += ts_p[ti] * expf(tm_p[ti] - gmax);
-    }
-    lsum = s_warp_sum32(lsum);
-    if (lane == 0) sm_red[wid] = lsum;
-    __syncthreads();
-    if (wid == 0) {
-        float v = (lane < 8) ? sm_red[lane] : 0.0f;
-        v = s_warp_sum32(v);
-        if (lane == 0) sm_gsum = v;
+    if (conf_out && top_k != -16) {
+        float lsum = 0.0f;
+        for (int ti = tid; ti < n_tiles; ti += 256) {
+            lsum += ts_p[ti] * expf(tm_p[ti] - gmax);
+        }
+        lsum = s_warp_sum32(lsum);
+        if (lane == 0) sm_red[wid] = lsum;
+        __syncthreads();
+        if (wid == 0) {
+            float v = (lane < 8) ? sm_red[lane] : 0.0f;
+            v = s_warp_sum32(v);
+            if (lane == 0) sm_gsum = v;
+        }
+    } else if (tid == 0) {
+        sm_gsum = 1.0f;
     }
     sm_hist[tid] = 0;
     if (tid == 0) sm_cnt = 0;
@@ -846,28 +1006,50 @@ extern "C" int rad_llm_lm_head_screen_sample(
     const q8_1_blk* xqb = reinterpret_cast<const q8_1_blk*>(xq);
     dim3 g(n_tiles, 1);
     dim3 th(256);
+    dim3 th512(512);
+    bool need_conf = (d_conf_out != nullptr && top_k != -16);
     if (b > 16) {
         int n_mb = (b + 31) / 32;
         rad_q2u_screen_topk_chunk32_k<<<dim3(n_mb, n_tiles), dim3(512), 0, s>>>(
             w_use, xqb, sc->cand_scores, sc->cand_ids, sc->tile_max, sc->tile_sum, n_eff, nblk, n_tiles, b);
+    } else if (!need_conf) {
+        switch (b) {
+            case 1: rad_q2u_screen_topk_k<1, false><<<g, th, 0, s>>>(w_use, xqb, sc->cand_scores, sc->cand_ids, sc->tile_max, sc->tile_sum, n_eff, nblk, n_tiles); break;
+            case 2: rad_q2u_screen_topk_k<2, false><<<g, th, 0, s>>>(w_use, xqb, sc->cand_scores, sc->cand_ids, sc->tile_max, sc->tile_sum, n_eff, nblk, n_tiles); break;
+            case 3: rad_q2u_screen_topk_k<3, false><<<g, th, 0, s>>>(w_use, xqb, sc->cand_scores, sc->cand_ids, sc->tile_max, sc->tile_sum, n_eff, nblk, n_tiles); break;
+            case 4: rad_q2u_screen_topk_k<4, false><<<g, th, 0, s>>>(w_use, xqb, sc->cand_scores, sc->cand_ids, sc->tile_max, sc->tile_sum, n_eff, nblk, n_tiles); break;
+            case 5: rad_q2u_screen_topk_k<5, false><<<g, th, 0, s>>>(w_use, xqb, sc->cand_scores, sc->cand_ids, sc->tile_max, sc->tile_sum, n_eff, nblk, n_tiles); break;
+            case 6: rad_q2u_screen_topk_lv_k<6, false><<<g, th512, 0, s>>>(w_use, xqb, sc->cand_scores, sc->cand_ids, sc->tile_max, sc->tile_sum, n_eff, nblk, n_tiles); break;
+            case 7: rad_q2u_screen_topk_lv_k<7, false><<<g, th512, 0, s>>>(w_use, xqb, sc->cand_scores, sc->cand_ids, sc->tile_max, sc->tile_sum, n_eff, nblk, n_tiles); break;
+            case 8: rad_q2u_screen_topk_lv_k<8, false><<<g, th512, 0, s>>>(w_use, xqb, sc->cand_scores, sc->cand_ids, sc->tile_max, sc->tile_sum, n_eff, nblk, n_tiles); break;
+            case 9: rad_q2u_screen_topk_lv_k<9, false><<<g, th512, 0, s>>>(w_use, xqb, sc->cand_scores, sc->cand_ids, sc->tile_max, sc->tile_sum, n_eff, nblk, n_tiles); break;
+            case 10: rad_q2u_screen_topk_lv_k<10, false><<<g, th512, 0, s>>>(w_use, xqb, sc->cand_scores, sc->cand_ids, sc->tile_max, sc->tile_sum, n_eff, nblk, n_tiles); break;
+            case 11: rad_q2u_screen_topk_lv_k<11, false><<<g, th512, 0, s>>>(w_use, xqb, sc->cand_scores, sc->cand_ids, sc->tile_max, sc->tile_sum, n_eff, nblk, n_tiles); break;
+            case 12: rad_q2u_screen_topk_lv_k<12, false><<<g, th512, 0, s>>>(w_use, xqb, sc->cand_scores, sc->cand_ids, sc->tile_max, sc->tile_sum, n_eff, nblk, n_tiles); break;
+            case 13: rad_q2u_screen_topk_lv_k<13, false><<<g, th512, 0, s>>>(w_use, xqb, sc->cand_scores, sc->cand_ids, sc->tile_max, sc->tile_sum, n_eff, nblk, n_tiles); break;
+            case 14: rad_q2u_screen_topk_lv_k<14, false><<<g, th512, 0, s>>>(w_use, xqb, sc->cand_scores, sc->cand_ids, sc->tile_max, sc->tile_sum, n_eff, nblk, n_tiles); break;
+            case 15: rad_q2u_screen_topk_lv_k<15, false><<<g, th512, 0, s>>>(w_use, xqb, sc->cand_scores, sc->cand_ids, sc->tile_max, sc->tile_sum, n_eff, nblk, n_tiles); break;
+            case 16: rad_q2u_screen_topk_lv_k<16, false><<<g, th512, 0, s>>>(w_use, xqb, sc->cand_scores, sc->cand_ids, sc->tile_max, sc->tile_sum, n_eff, nblk, n_tiles); break;
+            default: return 1;
+        }
     } else {
         switch (b) {
-            case 1: rad_q2u_screen_topk_k<1><<<g, th, 0, s>>>(w_use, xqb, sc->cand_scores, sc->cand_ids, sc->tile_max, sc->tile_sum, n_eff, nblk, n_tiles); break;
-            case 2: rad_q2u_screen_topk_k<2><<<g, th, 0, s>>>(w_use, xqb, sc->cand_scores, sc->cand_ids, sc->tile_max, sc->tile_sum, n_eff, nblk, n_tiles); break;
-            case 3: rad_q2u_screen_topk_k<3><<<g, th, 0, s>>>(w_use, xqb, sc->cand_scores, sc->cand_ids, sc->tile_max, sc->tile_sum, n_eff, nblk, n_tiles); break;
-            case 4: rad_q2u_screen_topk_k<4><<<g, th, 0, s>>>(w_use, xqb, sc->cand_scores, sc->cand_ids, sc->tile_max, sc->tile_sum, n_eff, nblk, n_tiles); break;
-            case 5: rad_q2u_screen_topk_k<5><<<g, th, 0, s>>>(w_use, xqb, sc->cand_scores, sc->cand_ids, sc->tile_max, sc->tile_sum, n_eff, nblk, n_tiles); break;
-            case 6: rad_q2u_screen_topk_k<6><<<g, th, 0, s>>>(w_use, xqb, sc->cand_scores, sc->cand_ids, sc->tile_max, sc->tile_sum, n_eff, nblk, n_tiles); break;
-            case 7: rad_q2u_screen_topk_k<7><<<g, th, 0, s>>>(w_use, xqb, sc->cand_scores, sc->cand_ids, sc->tile_max, sc->tile_sum, n_eff, nblk, n_tiles); break;
-            case 8: rad_q2u_screen_topk_k<8><<<g, th, 0, s>>>(w_use, xqb, sc->cand_scores, sc->cand_ids, sc->tile_max, sc->tile_sum, n_eff, nblk, n_tiles); break;
-            case 9: rad_q2u_screen_topk_k<9><<<g, th, 0, s>>>(w_use, xqb, sc->cand_scores, sc->cand_ids, sc->tile_max, sc->tile_sum, n_eff, nblk, n_tiles); break;
-            case 10: rad_q2u_screen_topk_k<10><<<g, th, 0, s>>>(w_use, xqb, sc->cand_scores, sc->cand_ids, sc->tile_max, sc->tile_sum, n_eff, nblk, n_tiles); break;
-            case 11: rad_q2u_screen_topk_k<11><<<g, th, 0, s>>>(w_use, xqb, sc->cand_scores, sc->cand_ids, sc->tile_max, sc->tile_sum, n_eff, nblk, n_tiles); break;
-            case 12: rad_q2u_screen_topk_k<12><<<g, th, 0, s>>>(w_use, xqb, sc->cand_scores, sc->cand_ids, sc->tile_max, sc->tile_sum, n_eff, nblk, n_tiles); break;
-            case 13: rad_q2u_screen_topk_k<13><<<g, th, 0, s>>>(w_use, xqb, sc->cand_scores, sc->cand_ids, sc->tile_max, sc->tile_sum, n_eff, nblk, n_tiles); break;
-            case 14: rad_q2u_screen_topk_k<14><<<g, th, 0, s>>>(w_use, xqb, sc->cand_scores, sc->cand_ids, sc->tile_max, sc->tile_sum, n_eff, nblk, n_tiles); break;
-            case 15: rad_q2u_screen_topk_k<15><<<g, th, 0, s>>>(w_use, xqb, sc->cand_scores, sc->cand_ids, sc->tile_max, sc->tile_sum, n_eff, nblk, n_tiles); break;
-            case 16: rad_q2u_screen_topk_k<16><<<g, th, 0, s>>>(w_use, xqb, sc->cand_scores, sc->cand_ids, sc->tile_max, sc->tile_sum, n_eff, nblk, n_tiles); break;
+            case 1: rad_q2u_screen_topk_k<1, true><<<g, th, 0, s>>>(w_use, xqb, sc->cand_scores, sc->cand_ids, sc->tile_max, sc->tile_sum, n_eff, nblk, n_tiles); break;
+            case 2: rad_q2u_screen_topk_k<2, true><<<g, th, 0, s>>>(w_use, xqb, sc->cand_scores, sc->cand_ids, sc->tile_max, sc->tile_sum, n_eff, nblk, n_tiles); break;
+            case 3: rad_q2u_screen_topk_k<3, true><<<g, th, 0, s>>>(w_use, xqb, sc->cand_scores, sc->cand_ids, sc->tile_max, sc->tile_sum, n_eff, nblk, n_tiles); break;
+            case 4: rad_q2u_screen_topk_k<4, true><<<g, th, 0, s>>>(w_use, xqb, sc->cand_scores, sc->cand_ids, sc->tile_max, sc->tile_sum, n_eff, nblk, n_tiles); break;
+            case 5: rad_q2u_screen_topk_k<5, true><<<g, th, 0, s>>>(w_use, xqb, sc->cand_scores, sc->cand_ids, sc->tile_max, sc->tile_sum, n_eff, nblk, n_tiles); break;
+            case 6: rad_q2u_screen_topk_lv_k<6, true><<<g, th512, 0, s>>>(w_use, xqb, sc->cand_scores, sc->cand_ids, sc->tile_max, sc->tile_sum, n_eff, nblk, n_tiles); break;
+            case 7: rad_q2u_screen_topk_lv_k<7, true><<<g, th512, 0, s>>>(w_use, xqb, sc->cand_scores, sc->cand_ids, sc->tile_max, sc->tile_sum, n_eff, nblk, n_tiles); break;
+            case 8: rad_q2u_screen_topk_lv_k<8, true><<<g, th512, 0, s>>>(w_use, xqb, sc->cand_scores, sc->cand_ids, sc->tile_max, sc->tile_sum, n_eff, nblk, n_tiles); break;
+            case 9: rad_q2u_screen_topk_lv_k<9, true><<<g, th512, 0, s>>>(w_use, xqb, sc->cand_scores, sc->cand_ids, sc->tile_max, sc->tile_sum, n_eff, nblk, n_tiles); break;
+            case 10: rad_q2u_screen_topk_lv_k<10, true><<<g, th512, 0, s>>>(w_use, xqb, sc->cand_scores, sc->cand_ids, sc->tile_max, sc->tile_sum, n_eff, nblk, n_tiles); break;
+            case 11: rad_q2u_screen_topk_lv_k<11, true><<<g, th512, 0, s>>>(w_use, xqb, sc->cand_scores, sc->cand_ids, sc->tile_max, sc->tile_sum, n_eff, nblk, n_tiles); break;
+            case 12: rad_q2u_screen_topk_lv_k<12, true><<<g, th512, 0, s>>>(w_use, xqb, sc->cand_scores, sc->cand_ids, sc->tile_max, sc->tile_sum, n_eff, nblk, n_tiles); break;
+            case 13: rad_q2u_screen_topk_lv_k<13, true><<<g, th512, 0, s>>>(w_use, xqb, sc->cand_scores, sc->cand_ids, sc->tile_max, sc->tile_sum, n_eff, nblk, n_tiles); break;
+            case 14: rad_q2u_screen_topk_lv_k<14, true><<<g, th512, 0, s>>>(w_use, xqb, sc->cand_scores, sc->cand_ids, sc->tile_max, sc->tile_sum, n_eff, nblk, n_tiles); break;
+            case 15: rad_q2u_screen_topk_lv_k<15, true><<<g, th512, 0, s>>>(w_use, xqb, sc->cand_scores, sc->cand_ids, sc->tile_max, sc->tile_sum, n_eff, nblk, n_tiles); break;
+            case 16: rad_q2u_screen_topk_lv_k<16, true><<<g, th512, 0, s>>>(w_use, xqb, sc->cand_scores, sc->cand_ids, sc->tile_max, sc->tile_sum, n_eff, nblk, n_tiles); break;
             default: return 1;
         }
     }
@@ -1535,3 +1717,135 @@ extern "C" int rad_llm_moe_gu_act_iq(void*, const uint8_t*, const uint8_t*, cons
 extern "C" int rad_llm_moe_dn_iq(void*, const uint8_t*, const void*, const int*, const float*, float*, int, int, int, int, int) { return 1; }
 extern "C" int rad_llm_moe_gu_act_grouped_iq(void*, const uint8_t*, const uint8_t*, const float*, const int*, const int*, const int*, const int*, void*, int, int, int, int, int, int, int, int) { return 1; }
 extern "C" int rad_llm_moe_dn_grouped_iq(void*, const uint8_t*, const void*, const float*, const int*, const int*, const int*, const int*, float*, int, int, int, int, int, int) { return 1; }
+
+__global__ void rad_rocm_moe_route_and_group_256_k(
+    const float* __restrict__ logits,
+    int* __restrict__ d_itop,
+    float* __restrict__ d_wtop,
+    int* __restrict__ d_act_exps,
+    int* __restrict__ d_exp_offsets,
+    int* __restrict__ d_exp_pairs,
+    int* __restrict__ d_n_act,
+    int n_exp, int topk, int b_cnt, float scale)
+{
+    int tid = threadIdx.x;
+    int wid = tid >> 5;
+    int lane = tid & 31;
+    __shared__ int s_cnt[256];
+    __shared__ int s_pos[256];
+    __shared__ int sm_itop[8][8];
+    __shared__ float sm_vtop[8][8];
+    __shared__ int sm_wa[8];
+    __shared__ int sm_wo[8];
+    s_cnt[tid] = 0;
+    __syncthreads();
+    if (wid < b_cnt) {
+        const float* lr = logits + (size_t)wid * (size_t)n_exp;
+        float s0 = (lane + 0 < n_exp) ? lr[lane + 0] : -1e30f;
+        float s1 = (lane + 32 < n_exp) ? lr[lane + 32] : -1e30f;
+        float s2 = (lane + 64 < n_exp) ? lr[lane + 64] : -1e30f;
+        float s3 = (lane + 96 < n_exp) ? lr[lane + 96] : -1e30f;
+        float s4 = (lane + 128 < n_exp) ? lr[lane + 128] : -1e30f;
+        float s5 = (lane + 160 < n_exp) ? lr[lane + 160] : -1e30f;
+        float s6 = (lane + 192 < n_exp) ? lr[lane + 192] : -1e30f;
+        float s7 = (lane + 224 < n_exp) ? lr[lane + 224] : -1e30f;
+        for (int k = 0; k < topk; ++k) {
+            float lv = s0; int li = lane;
+            if (s1 > lv) { lv = s1; li = lane + 32; }
+            if (s2 > lv) { lv = s2; li = lane + 64; }
+            if (s3 > lv) { lv = s3; li = lane + 96; }
+            if (s4 > lv) { lv = s4; li = lane + 128; }
+            if (s5 > lv) { lv = s5; li = lane + 160; }
+            if (s6 > lv) { lv = s6; li = lane + 192; }
+            if (s7 > lv) { lv = s7; li = lane + 224; }
+            float bv = lv; int bi = li;
+#pragma unroll
+            for (int off = 16; off > 0; off >>= 1) {
+                float ov = __shfl_xor(bv, off, 32);
+                int oi = __shfl_xor(bi, off, 32);
+                if (ov > bv || (ov == bv && oi < bi)) { bv = ov; bi = oi; }
+            }
+            if (lane == (bi & 31)) {
+                int wj = bi >> 5;
+                if (wj == 0) s0 = -1e30f;
+                else if (wj == 1) s1 = -1e30f;
+                else if (wj == 2) s2 = -1e30f;
+                else if (wj == 3) s3 = -1e30f;
+                else if (wj == 4) s4 = -1e30f;
+                else if (wj == 5) s5 = -1e30f;
+                else if (wj == 6) s6 = -1e30f;
+                else if (wj == 7) s7 = -1e30f;
+            }
+            if (lane == 0) {
+                sm_itop[wid][k] = bi;
+                sm_vtop[wid][k] = bv;
+                if (bi >= 0 && bi < n_exp) atomicAdd(&s_cnt[bi], 1);
+            }
+        }
+        float m0 = sm_vtop[wid][0];
+        float ev = (lane < topk) ? expf(sm_vtop[wid][lane] - m0) : 0.0f;
+        float ssum = ev;
+#pragma unroll
+        for (int off = 4; off > 0; off >>= 1) ssum += __shfl_xor(ssum, off, 32);
+        float inv = (ssum > 0.0f) ? (scale / ssum) : scale;
+        if (lane < topk) {
+            size_t ob = (size_t)wid * (size_t)topk + (size_t)lane;
+            d_itop[ob] = sm_itop[wid][lane];
+            d_wtop[ob] = ev * inv;
+        }
+    }
+    __syncthreads();
+    int c = (tid < n_exp) ? s_cnt[tid] : 0;
+    int act = (c > 0) ? 1 : 0;
+    int p_act = act, p_off = c;
+#pragma unroll
+    for (int off = 1; off < 32; off <<= 1) {
+        int va = __shfl_up(p_act, off, 32);
+        int vo = __shfl_up(p_off, off, 32);
+        if (lane >= off) { p_act += va; p_off += vo; }
+    }
+    if (lane == 31) { sm_wa[wid] = p_act; sm_wo[wid] = p_off; }
+    __syncthreads();
+    if (tid == 0) {
+        int sa = 0, so = 0;
+        for (int w = 0; w < 8; ++w) {
+            int ta = sm_wa[w], to = sm_wo[w];
+            sm_wa[w] = sa; sm_wo[w] = so;
+            sa += ta; so += to;
+        }
+        d_exp_offsets[sa] = so;
+        d_n_act[0] = sa;
+    }
+    __syncthreads();
+    if (act) {
+        int na_i = sm_wa[wid] + p_act - 1;
+        int of_i = sm_wo[wid] + p_off - c;
+        d_act_exps[na_i] = tid;
+        d_exp_offsets[na_i] = of_i;
+        s_pos[tid] = of_i;
+    }
+    __syncthreads();
+    int total_pairs = b_cnt * topk;
+    if (tid < total_pairs) {
+        int t = tid / topk;
+        int k = tid - t * topk;
+        int e = sm_itop[t][k];
+        if (e >= 0 && e < n_exp) {
+            int dst = atomicAdd(&s_pos[e], 1);
+            d_exp_pairs[dst] = tid;
+        }
+    }
+}
+
+extern "C" int rad_llm_moe_route_and_group(
+    hipStream_t s, const float* logits,
+    int* d_itop, float* d_wtop,
+    int* d_act_exps, int* d_exp_offsets, int* d_exp_pairs, int* d_n_act,
+    int n_exp, int topk, int b, float scale)
+{
+    if (b < 1 || b > 8 || n_exp < 1 || n_exp > 256 || topk < 1 || topk > 8) return 1;
+    rad_rocm_moe_route_and_group_256_k<<<dim3(1), dim3(256), 0, s>>>(
+        logits, d_itop, d_wtop, d_act_exps, d_exp_offsets, d_exp_pairs, d_n_act,
+        n_exp, topk, b, scale);
+    return 0;
+}

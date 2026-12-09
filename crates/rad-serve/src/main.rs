@@ -1351,11 +1351,12 @@ async fn async_main() -> anyhow::Result<()> {
             let mut prev_len = 0usize;
             if let Some(ref mut dr) = ubt {
                 let n_nodes = if opts.ubtree_nodes >= 2 { opts.ubtree_nodes } else { dr.default_tree_nodes };
+                dr.index_prompt(&ids, cur_tok);
                 while emitted.len() < opts.max_tokens {
                     if engine.is_eos(cur_tok) {
                         break;
                     }
-                    let prop = dr.draft_tree(cur_tok, &mut engine, n_nodes)?;
+                    let prop = if let Some(sp) = dr.propose_suffix(cur_tok, n_nodes.max(17) - 1) { sp } else { dr.draft_tree(cur_tok, &mut engine, n_nodes)? };
                     let pos0 = engine.pos;
                     let preds = engine.verify_ubtree(
                         &prop.tokens,
@@ -1364,7 +1365,8 @@ async fn async_main() -> anyhow::Result<()> {
                         &prop.anc,
                         &dr.target_layer_ids,
                     )?;
-                    let mut path: Vec<i32> = Vec::with_capacity(dr.block_size);
+                    let mut path: Vec<i32> = Vec::with_capacity(dr.block_size.max(prop.tokens.len()));
+                    let mut obs: Vec<i32> = Vec::with_capacity(dr.block_size.max(prop.tokens.len()));
                     let mut cur = 0usize;
                     path.push(0);
                     let mut stop = false;
@@ -1389,6 +1391,7 @@ async fn async_main() -> anyhow::Result<()> {
                         }
                         if let Some(ch) = (1..prop.tokens.len()).find(|&c| prop.parents[c] == cur as i32 && prop.tokens[c] == pred) {
                             path.push(ch as i32);
+                            obs.push(prop.tokens[ch]);
                             cur = ch;
                         } else {
                             last_pred = pred;
@@ -1397,7 +1400,8 @@ async fn async_main() -> anyhow::Result<()> {
                     }
                     engine.commit_ubtree_async(&path)?;
                     dr.inject_accepted_path_dev(&engine, &path, pos0)?;
-                    engine.sync_stream();
+                    obs.push(last_pred);
+                    dr.observe_tokens(&obs);
                     let txt = tokenizer.decode(&emitted, true).unwrap_or_default();
                     if txt.len() > prev_len {
                         print!("{}", &txt[prev_len..]);
@@ -1409,6 +1413,7 @@ async fn async_main() -> anyhow::Result<()> {
                         break;
                     }
                 }
+                engine.sync_stream();
             } else if let Some(ref mut md) = mtp {
                 let depth = if opts.mtp_depth >= 1 { opts.mtp_depth } else { md.default_depth };
                 while emitted.len() < opts.max_tokens {

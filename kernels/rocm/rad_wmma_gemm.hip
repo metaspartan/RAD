@@ -1845,7 +1845,7 @@ extern "C" int rad_rocm_gemm_q4_w8a8(hipStream_t s, const uint8_t* W, const void
 extern "C" int rad_gemm_q4_0_sudot4(hipStream_t s, const uint8_t* W, const void* Xq, float* Y, int n, int k, int B);
 
 extern "C" int rad_gemm_q4_0_wmma(hipStream_t s, const uint8_t* W, const void* Xq, float* Y, int n, int k, int B) {
-    if (B <= 8 && n <= 1024 && k >= 1024) {
+    if (B <= 8 && (k & 31) == 0 && k >= 128) {
         return rad_gemm_q4_0_sudot4(s, W, Xq, Y, n, k, B);
     }
     if (B >= 128 && (k & 31) == 0 && (n & 31) == 0 && rad_rocm_gemm_q4_w8a8(s, W, Xq, Y, n, k, B)) {

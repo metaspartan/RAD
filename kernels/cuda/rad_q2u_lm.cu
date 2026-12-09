@@ -1980,3 +1980,4 @@ extern "C" int rad_cuda_qsa_gqa8_mma_dh256_smallq(
     }
     return 1;
 }
+extern "C" int rad_llm_moe_route_and_group(void*, const float*, int*, float*, int*, int*, int*, int*, int, int, int, float) { return 1; }

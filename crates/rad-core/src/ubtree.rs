@@ -236,6 +236,9 @@ pub struct UBTreeDrafter {
     draft_graph: Option<(usize, rad_hip::CapturedGraph)>,
     draft_graph_warmed: bool,
     draft_graph_failed: bool,
+    inj_graphs: [Option<rad_hip::CapturedGraph>; 8],
+    inj_graph_warmed: [bool; 8],
+    inj_graph_failed: [bool; 8],
     extra_slots: Vec<UbtSeqSlot>,
     extra_max_ctx: usize,
     multi_cap_users: usize,
@@ -326,7 +329,7 @@ impl UBTreeDrafter {
             Some("f32") => LinearFormat::F32,
             Some("q8") => LinearFormat::Q8_0,
             Some("q4") => LinearFormat::Q4_0,
-            _ => if prefer_q4 || n_embd <= 4096 { LinearFormat::Q4_0 } else { LinearFormat::Q8_0 },
+            _ => if n_layers <= 8 && n_embd <= 4096 { LinearFormat::Q8_0 } else if prefer_q4 { LinearFormat::Q4_0 } else { LinearFormat::Q8_0 },
         };
         let fc_fmt = match std::env::var("RAD_UBTREE_FC_FMT").ok().as_deref() {
             Some("bf16") => LinearFormat::Bf16,
@@ -556,6 +559,9 @@ impl UBTreeDrafter {
             draft_graph: None,
             draft_graph_warmed: false,
             draft_graph_failed: false,
+            inj_graphs: std::array::from_fn(|_| None),
+            inj_graph_warmed: [false; 8],
+            inj_graph_failed: [false; 8],
             extra_slots: Vec::new(),
             extra_max_ctx: 0,
             multi_cap_users: 1,
@@ -1057,65 +1063,108 @@ impl UBTreeDrafter {
         let pb = unsafe { std::slice::from_raw_parts(pos_ids.as_ptr() as *const u8, n_tok * 4) };
         dev_copy_from(&mut self.d_inj_pos, pb, Some(s))?;
         dev_copy_from(&mut self.d_inj_kv_pos, pb, Some(s))?;
-        self.fc.matmul(s, self.inj_feats.ptr as *const f32, self.xq_buf.ptr, self.inj_proj.ptr as *mut f32, n_tok)?;
-        let inj_q8 = matches!(self.layers[0].wk.fmt, LinearFormat::Q4_0 | LinearFormat::Q8_0);
-        let inj_fuse_q8 = if inj_q8 && (!cfg!(target_os = "macos") || n_tok == 1) && self.n_embd <= 8192 && (self.n_embd & 31) == 0 { 1 } else { 0 };
-        unsafe {
-            ops_ext::rad_llm_post_res_rmsnorm_q8(s, self.inj_proj.ptr as *mut f32, std::ptr::null(), std::ptr::null(), self.hidden_norm.ptr as *const f32, self.inj_norm.ptr as *mut f32, self.xq_buf.ptr, n_embd_i, n_tok as i32, self.eps, 0.0, inj_fuse_q8);
-            if inj_q8 && inj_fuse_q8 == 0 {
-                ops::rad_quantize_q8_1(s, self.inj_norm.ptr as *const f32, self.xq_buf.ptr, n_embd_i, n_tok as i32);
+        let run_inj_body = |this: &Self, gs: HipStream| -> Result<()> {
+            this.fc.matmul(gs, this.inj_feats.ptr as *const f32, this.xq_buf.ptr, this.inj_proj.ptr as *mut f32, n_tok)?;
+            let inj_q8 = matches!(this.layers[0].wk.fmt, LinearFormat::Q4_0 | LinearFormat::Q8_0);
+            let inj_fuse_q8 = if inj_q8 && (!cfg!(target_os = "macos") || n_tok == 1) && this.n_embd <= 8192 && (this.n_embd & 31) == 0 { 1 } else { 0 };
+            unsafe {
+                ops_ext::rad_llm_post_res_rmsnorm_q8(gs, this.inj_proj.ptr as *mut f32, std::ptr::null(), std::ptr::null(), this.hidden_norm.ptr as *const f32, this.inj_norm.ptr as *mut f32, this.xq_buf.ptr, n_embd_i, n_tok as i32, this.eps, 0.0, inj_fuse_q8);
+                if inj_q8 && inj_fuse_q8 == 0 {
+                    ops::rad_quantize_q8_1(gs, this.inj_norm.ptr as *const f32, this.xq_buf.ptr, n_embd_i, n_tok as i32);
+                }
+            }
+            let max_pair_b = if cfg!(target_os = "macos") { 16 } else { 8 };
+            for l in &this.layers {
+                let mut kv_pair_done = false;
+                if n_tok >= 1 && n_tok <= max_pair_b && matches!(l.wk.fmt, LinearFormat::Q4_0 | LinearFormat::Q8_0) && l.wk.fmt == l.wv.fmt && l.wk.bias.is_none() && l.wv.bias.is_none() {
+                    let k_arg = if l.wk.fmt == LinearFormat::Q8_0 { -(l.wk.n_in as i32) } else { l.wk.n_in as i32 };
+                    kv_pair_done = unsafe {
+                        ops_ext::rad_llm_pair_q4_b14(
+                            gs,
+                            l.wk.w.ptr as *const u8,
+                            l.wv.w.ptr as *const u8,
+                            this.xq_buf.ptr,
+                            this.inj_k.ptr as *mut f32,
+                            this.inj_v.ptr as *mut f32,
+                            l.wk.n_out as i32,
+                            l.wv.n_out as i32,
+                            k_arg,
+                            n_tok as i32,
+                        ) == 0
+                    };
+                }
+                if !kv_pair_done {
+                    l.wk.matmul_prequant(gs, this.xq_buf.ptr, this.inj_norm.ptr as *const f32, this.inj_k.ptr as *mut f32, n_tok)?;
+                    l.wv.matmul_prequant(gs, this.xq_buf.ptr, this.inj_norm.ptr as *const f32, this.inj_v.ptr as *mut f32, n_tok)?;
+                }
+                let qn_ptr = l.q_norm.as_ref().map(|d| d.ptr as *const f32).unwrap_or(std::ptr::null());
+                let kn_ptr = l.k_norm.as_ref().map(|d| d.ptr as *const f32).unwrap_or(std::ptr::null());
+                unsafe {
+                    ops_ext::rad_llm_qk_norm_rope_kv(
+                        gs,
+                        this.inj_q_dummy.ptr as *mut f32,
+                        this.inj_k.ptr as *mut f32,
+                        this.inj_v.ptr as *const f32,
+                        qn_ptr,
+                        kn_ptr,
+                        l.k_cache.ptr as *mut u16,
+                        l.v_cache.ptr as *mut u16,
+                        this.d_inj_pos.ptr as *const i32,
+                        this.d_inj_kv_pos.ptr as *const i32,
+                        n_tok as i32,
+                        this.n_head as i32,
+                        this.n_head_kv as i32,
+                        this.dh as i32,
+                        this.dh as i32,
+                        this.max_ctx as i32,
+                        this.rope_theta,
+                        this.eps,
+                        1,
+                        0.0,
+                        1,
+                    );
+                }
+            }
+            Ok(())
+        };
+        let no_graph = std::env::var("RAD_NO_GRAPH").map(|v| v == "1").unwrap_or(false);
+        let mut ran_inj_graph = false;
+        if !cfg!(target_os = "macos") && !no_graph && n_tok >= 1 && n_tok <= 8 {
+            let slot = n_tok - 1;
+            if let Some(ref g) = self.inj_graphs[slot] {
+                if g.launch_on(s).is_ok() {
+                    ran_inj_graph = true;
+                }
+            } else if !self.inj_graph_failed[slot] {
+                if self.inj_graph_warmed[slot] {
+                    unsafe { rad_hip::hipStreamSynchronize(s); }
+                    let mut cap_err = false;
+                    match unsafe {
+                        rad_hip::CapturedGraph::capture(|gs| {
+                            if run_inj_body(self, gs).is_err() {
+                                cap_err = true;
+                            }
+                        })
+                    } {
+                        Ok(g) if !cap_err => {
+                            if g.launch_on(s).is_ok() {
+                                self.inj_graphs[slot] = Some(g);
+                                ran_inj_graph = true;
+                            } else {
+                                self.inj_graph_failed[slot] = true;
+                            }
+                        }
+                        _ => {
+                            self.inj_graph_failed[slot] = true;
+                        }
+                    }
+                } else {
+                    self.inj_graph_warmed[slot] = true;
+                }
             }
         }
-        let max_pair_b = if cfg!(target_os = "macos") { 16 } else { 8 };
-        for l in &self.layers {
-            let mut kv_pair_done = false;
-            if n_tok >= 1 && n_tok <= max_pair_b && l.wk.fmt == LinearFormat::Q4_0 && l.wv.fmt == LinearFormat::Q4_0 && l.wk.bias.is_none() && l.wv.bias.is_none() {
-                kv_pair_done = unsafe {
-                    ops_ext::rad_llm_pair_q4_b14(
-                        s,
-                        l.wk.w.ptr as *const u8,
-                        l.wv.w.ptr as *const u8,
-                        self.xq_buf.ptr,
-                        self.inj_k.ptr as *mut f32,
-                        self.inj_v.ptr as *mut f32,
-                        l.wk.n_out as i32,
-                        l.wv.n_out as i32,
-                        l.wk.n_in as i32,
-                        n_tok as i32,
-                    ) == 0
-                };
-            }
-            if !kv_pair_done {
-                l.wk.matmul_prequant(s, self.xq_buf.ptr, self.inj_norm.ptr as *const f32, self.inj_k.ptr as *mut f32, n_tok)?;
-                l.wv.matmul_prequant(s, self.xq_buf.ptr, self.inj_norm.ptr as *const f32, self.inj_v.ptr as *mut f32, n_tok)?;
-            }
-            let qn_ptr = l.q_norm.as_ref().map(|d| d.ptr as *const f32).unwrap_or(std::ptr::null());
-            let kn_ptr = l.k_norm.as_ref().map(|d| d.ptr as *const f32).unwrap_or(std::ptr::null());
-            unsafe {
-                ops_ext::rad_llm_qk_norm_rope_kv(
-                    s,
-                    self.inj_q_dummy.ptr as *mut f32,
-                    self.inj_k.ptr as *mut f32,
-                    self.inj_v.ptr as *const f32,
-                    qn_ptr,
-                    kn_ptr,
-                    l.k_cache.ptr as *mut u16,
-                    l.v_cache.ptr as *mut u16,
-                    self.d_inj_pos.ptr as *const i32,
-                    self.d_inj_kv_pos.ptr as *const i32,
-                    n_tok as i32,
-                    self.n_head as i32,
-                    self.n_head_kv as i32,
-                    self.dh as i32,
-                    self.dh as i32,
-                    self.max_ctx as i32,
-                    self.rope_theta,
-                    self.eps,
-                    1,
-                    0.0,
-                    1,
-                );
-            }
+        if !ran_inj_graph {
+            run_inj_body(self, s)?;
         }
         self.ctx_len = pos0 + n_tok;
         Ok(())
@@ -1142,17 +1191,27 @@ impl UBTreeDrafter {
         for (li, l) in self.layers.iter().enumerate() {
             let has_aconv = l.attn_conv_proj.is_some() && l.attn_conv_base.is_some();
             let attn_q8 = matches!(l.wq.fmt, LinearFormat::Q4_0 | LinearFormat::Q8_0);
-            let attn_fuse = if !has_aconv && attn_q8 && can_fuse_q8 { 1 } else { 0 };
+            let aconv_q8 = l.attn_conv_proj.as_ref().map(|cp| matches!(cp.fmt, LinearFormat::Q4_0 | LinearFormat::Q8_0)).unwrap_or(false);
+            let attn_fuse = if ((has_aconv && aconv_q8) || (!has_aconv && attn_q8)) && can_fuse_q8 { 1 } else { 0 };
             let delta_in = if pending_delta { self.proj_out.ptr as *const f32 } else { std::ptr::null() };
             unsafe {
                 ops_ext::rad_llm_post_res_rmsnorm_q8(s, self.x.ptr as *mut f32, delta_in, std::ptr::null(), l.input_norm.ptr as *const f32, self.x_norm.ptr as *mut f32, self.xq_buf.ptr, n_embd_i, b as i32, self.eps, 0.0, attn_fuse);
             }
             let attn_in_ptr = if let (Some(ref cp), Some(ref cb)) = (&l.attn_conv_proj, &l.attn_conv_base) {
-                cp.matmul(s, self.x_norm.ptr as *const f32, self.xq_buf.ptr, self.dyn_buf.ptr as *mut f32, b)?;
-                unsafe {
-                    ops::rad_dflash2_conv(s, self.x_norm.ptr as *const f32, self.dyn_buf.ptr as *const f32, cb.ptr as *const f32, self.x_conv.ptr as *mut f32, n_embd_i, b as i32, gs, 0, b as i32);
-                    if attn_q8 {
-                        ops::rad_quantize_q8_1(s, self.x_conv.ptr as *const f32, self.xq_buf.ptr, n_embd_i, b as i32);
+                if attn_fuse != 0 {
+                    cp.matmul_prequant(s, self.xq_buf.ptr, self.x_norm.ptr as *const f32, self.dyn_buf.ptr as *mut f32, b)?;
+                } else {
+                    cp.matmul(s, self.x_norm.ptr as *const f32, self.xq_buf.ptr, self.dyn_buf.ptr as *mut f32, b)?;
+                }
+                let conv_q8_ok = attn_q8 && (n_embd & 31) == 0 && unsafe {
+                    ops::rad_dflash2_conv_q8(s, self.x_norm.ptr as *const f32, self.dyn_buf.ptr as *const f32, cb.ptr as *const f32, self.xq_buf.ptr, n_embd_i, b as i32, gs, 0, b as i32) == 0
+                };
+                if !conv_q8_ok {
+                    unsafe {
+                        ops::rad_dflash2_conv(s, self.x_norm.ptr as *const f32, self.dyn_buf.ptr as *const f32, cb.ptr as *const f32, self.x_conv.ptr as *mut f32, n_embd_i, b as i32, gs, 0, b as i32);
+                        if attn_q8 {
+                            ops::rad_quantize_q8_1(s, self.x_conv.ptr as *const f32, self.xq_buf.ptr, n_embd_i, b as i32);
+                        }
                     }
                 }
                 self.x_conv.ptr as *const f32
@@ -1262,16 +1321,26 @@ impl UBTreeDrafter {
             };
             let has_mconv = l.mlp_conv_proj.is_some() && l.mlp_conv_base.is_some();
             let ffn_q8 = matches!(l.w_gate.fmt, LinearFormat::Q4_0 | LinearFormat::Q8_0);
-            let ffn_fuse = if !has_mconv && ffn_q8 && can_fuse_q8 { 1 } else { 0 };
+            let mconv_q8 = l.mlp_conv_proj.as_ref().map(|cp| matches!(cp.fmt, LinearFormat::Q4_0 | LinearFormat::Q8_0)).unwrap_or(false);
+            let ffn_fuse = if ((has_mconv && mconv_q8) || (!has_mconv && ffn_q8)) && can_fuse_q8 { 1 } else { 0 };
             unsafe {
                 ops_ext::rad_llm_post_res_rmsnorm_q8(s, self.x.ptr as *mut f32, attn_delta, std::ptr::null(), l.post_attn_norm.ptr as *const f32, self.x_norm.ptr as *mut f32, self.xq_buf.ptr, n_embd_i, b as i32, self.eps, 0.0, ffn_fuse);
             }
             let mlp_in_ptr = if let (Some(ref cp), Some(ref cb)) = (&l.mlp_conv_proj, &l.mlp_conv_base) {
-                cp.matmul(s, self.x_norm.ptr as *const f32, self.xq_buf.ptr, self.dyn_buf.ptr as *mut f32, b)?;
-                unsafe {
-                    ops::rad_dflash2_conv(s, self.x_norm.ptr as *const f32, self.dyn_buf.ptr as *const f32, cb.ptr as *const f32, self.x_conv.ptr as *mut f32, n_embd_i, b as i32, gs, 0, b as i32);
-                    if ffn_q8 {
-                        ops::rad_quantize_q8_1(s, self.x_conv.ptr as *const f32, self.xq_buf.ptr, n_embd_i, b as i32);
+                if ffn_fuse != 0 {
+                    cp.matmul_prequant(s, self.xq_buf.ptr, self.x_norm.ptr as *const f32, self.dyn_buf.ptr as *mut f32, b)?;
+                } else {
+                    cp.matmul(s, self.x_norm.ptr as *const f32, self.xq_buf.ptr, self.dyn_buf.ptr as *mut f32, b)?;
+                }
+                let conv_q8_ok = ffn_q8 && (n_embd & 31) == 0 && unsafe {
+                    ops::rad_dflash2_conv_q8(s, self.x_norm.ptr as *const f32, self.dyn_buf.ptr as *const f32, cb.ptr as *const f32, self.xq_buf.ptr, n_embd_i, b as i32, gs, 0, b as i32) == 0
+                };
+                if !conv_q8_ok {
+                    unsafe {
+                        ops::rad_dflash2_conv(s, self.x_norm.ptr as *const f32, self.dyn_buf.ptr as *const f32, cb.ptr as *const f32, self.x_conv.ptr as *mut f32, n_embd_i, b as i32, gs, 0, b as i32);
+                        if ffn_q8 {
+                            ops::rad_quantize_q8_1(s, self.x_conv.ptr as *const f32, self.xq_buf.ptr, n_embd_i, b as i32);
+                        }
                     }
                 }
                 self.x_conv.ptr as *const f32
@@ -1346,7 +1415,7 @@ impl UBTreeDrafter {
     pub(crate) fn ensure_draft_vocab(&mut self, target: &StandardLlm) -> (i32, usize) {
         if !self.draft_vocab_init {
             self.draft_vocab_init = true;
-            let def_pref = if target.cfg.vocab_size == 248_320 { 49152 } else { 0 };
+            let def_pref = if cfg!(target_os = "macos") && target.cfg.vocab_size == 248_320 { 49152 } else { 0 };
             let pref = std::env::var("RAD_DFLASH_HOT_VOCAB")
                 .ok()
                 .and_then(|s| s.parse::<usize>().ok())

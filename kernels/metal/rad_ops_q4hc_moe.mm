@@ -303,6 +303,8 @@ int rad_llm_moe_route_topk(hipStream_t s, const float* logits, const float* bias
     return 0;
 }
 
+extern "C" int rad_llm_moe_route_and_group(hipStream_t, const float*, int*, float*, int*, int*, int*, int*, int, int, int, float) { return 1; }
+
 struct NaxMoeGuParamsHost { int n_ff; int k_dim; int topk; int b_cnt; int act_kind; int x_is_f16; };
 struct NaxMoeGuGrpParamsHost { int n_ff; int k_dim; int topk; int act_kind; int x_is_f16; };
 

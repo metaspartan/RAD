@@ -431,7 +431,7 @@ impl HcState {
             };
         }
         if !up_col_done {
-            if up_q {
+            if can_prequant_up_into_mix(up_q, up_in_q_ptr, self.mix_buf.ptr) {
                 sub.up.matmul_prequant(s, up_in_q_ptr, self.low_act_buf.ptr as *const f32, self.mix_buf.ptr as *mut f32, b)?;
             } else {
                 sub.up.matmul(s, self.low_act_buf.ptr as *const f32, xq_ptr, self.mix_buf.ptr as *mut f32, b)?;
@@ -758,7 +758,7 @@ impl HcState {
                 };
             }
             if !up_fused {
-                if up_q {
+                if can_prequant_up_into_mix(up_q, up_in_q, self.mix_buf.ptr) {
                     ou.matmul_prequant(s, up_in_q, self.low_act_buf.ptr as *const f32, self.mix_buf.ptr as *mut f32, b)?;
                 } else {
                     ou.matmul(s, self.low_act_buf.ptr as *const f32, xq_ptr, self.mix_buf.ptr as *mut f32, b)?;
@@ -1236,20 +1236,51 @@ pub fn run_stacked_moe_routed(
             .and_then(|v| v.parse().ok())
             .unwrap_or(2)
     });
+    let can_fuse_rg = can_fuse_moe_route_and_group(
+        moe.w_gate_s2.is_none(),
+        moe.gguf_iq_types.is_none(),
+        moe.ssd_stream.is_none(),
+        b,
+        group_min_b,
+        moe.n_expert,
+        topk,
+        cfg.moe_sigmoid_router,
+        cfg.moe_norm_topk,
+        bias_ptr.is_null(),
+    );
+    let mut fused_rg = false;
     unsafe {
-        ops_ext::rad_llm_moe_route_topk(
-            s,
-            router_logits.ptr as *const f32,
-            bias_ptr,
-            sc.d_itop.ptr as *mut i32,
-            sc.d_wtop.ptr as *mut f32,
-            moe.n_expert as i32,
-            topk,
-            b as i32,
-            if cfg.moe_sigmoid_router { 1 } else { 0 },
-            if cfg.moe_norm_topk { 1 } else { 0 },
-            cfg.moe_router_scale,
-        );
+        if can_fuse_rg {
+            fused_rg = ops_ext::rad_llm_moe_route_and_group(
+                s,
+                router_logits.ptr as *const f32,
+                sc.d_itop.ptr as *mut i32,
+                sc.d_wtop.ptr as *mut f32,
+                sc.d_act_exps.ptr as *mut i32,
+                sc.d_exp_offsets.ptr as *mut i32,
+                sc.d_exp_pairs.ptr as *mut i32,
+                sc.d_n_act.ptr as *mut i32,
+                moe.n_expert as i32,
+                topk,
+                b as i32,
+                cfg.moe_router_scale,
+            ) == 0;
+        }
+        if !fused_rg {
+            ops_ext::rad_llm_moe_route_topk(
+                s,
+                router_logits.ptr as *const f32,
+                bias_ptr,
+                sc.d_itop.ptr as *mut i32,
+                sc.d_wtop.ptr as *mut f32,
+                moe.n_expert as i32,
+                topk,
+                b as i32,
+                if cfg.moe_sigmoid_router { 1 } else { 0 },
+                if cfg.moe_norm_topk { 1 } else { 0 },
+                cfg.moe_router_scale,
+            );
+        }
         if let (Some(sg), Some(su), Some(sd)) = (&moe.w_gate_s2, &moe.w_up_s2, &moe.w_down_s2) {
             let is_ep = moe.exp_count < moe.n_expert;
             let local_n_exp = moe.exp_count as i32;
@@ -1507,16 +1538,18 @@ pub fn run_stacked_moe_routed(
         }
         if b >= group_min_b && moe.n_expert <= 1024 {
             let total_pairs = (b as i32) * topk;
-            ops_ext::rad_llm_moe_group_experts(
-                s,
-                sc.d_itop.ptr as *const i32,
-                sc.d_act_exps.ptr as *mut i32,
-                sc.d_exp_offsets.ptr as *mut i32,
-                sc.d_exp_pairs.ptr as *mut i32,
-                sc.d_n_act.ptr as *mut i32,
-                moe.n_expert as i32,
-                total_pairs,
-            );
+            if !fused_rg {
+                ops_ext::rad_llm_moe_group_experts(
+                    s,
+                    sc.d_itop.ptr as *const i32,
+                    sc.d_act_exps.ptr as *mut i32,
+                    sc.d_exp_offsets.ptr as *mut i32,
+                    sc.d_exp_pairs.ptr as *mut i32,
+                    sc.d_n_act.ptr as *mut i32,
+                    moe.n_expert as i32,
+                    total_pairs,
+                );
+            }
             ops_ext::rad_llm_moe_gu_act_grouped_q4_0(
                 s,
                 moe.w_gate_exps.ptr as *const u8,
@@ -1684,6 +1717,43 @@ pub fn try_ane_moe_shared_overlap(
     Ok((true, ok))
 }
 
+#[inline]
+pub(crate) fn can_prequant_up_into_mix(
+    up_q: bool,
+    up_in_q_ptr: *const std::ffi::c_void,
+    mix_ptr: *const std::ffi::c_void,
+) -> bool {
+    up_q && !up_in_q_ptr.is_null() && up_in_q_ptr != mix_ptr
+}
+
+#[inline]
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn can_fuse_moe_route_and_group(
+    no_nvfp4: bool,
+    no_iq: bool,
+    no_ssd: bool,
+    b: usize,
+    group_min_b: usize,
+    n_expert: usize,
+    topk: i32,
+    sigmoid_router: bool,
+    norm_topk: bool,
+    no_bias: bool,
+) -> bool {
+    no_nvfp4
+        && no_iq
+        && no_ssd
+        && b >= group_min_b
+        && b <= 8
+        && n_expert > 0
+        && n_expert <= 256
+        && topk > 0
+        && topk <= 8
+        && !sigmoid_router
+        && norm_topk
+        && no_bias
+}
+
 #[cfg(not(target_os = "macos"))]
 #[allow(clippy::too_many_arguments)]
 pub fn try_ane_moe_shared_overlap(
@@ -1702,4 +1772,33 @@ pub fn try_ane_moe_shared_overlap(
     _has_hadamard: bool,
 ) -> Result<(bool, bool)> {
     Ok((false, false))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn hc_up_fallback_rejects_aliased_mix_buf() {
+        let mut buf_a = 0u8;
+        let mut buf_b = 0u8;
+        let pa = (&mut buf_a as *mut u8) as *const std::ffi::c_void;
+        let pb = (&mut buf_b as *mut u8) as *const std::ffi::c_void;
+        assert!(!can_prequant_up_into_mix(true, pa, pa));
+        assert!(!can_prequant_up_into_mix(false, pa, pb));
+        assert!(!can_prequant_up_into_mix(true, std::ptr::null(), pb));
+        assert!(can_prequant_up_into_mix(true, pa, pb));
+    }
+
+    #[test]
+    fn moe_route_and_group_guard_bounds() {
+        assert!(can_fuse_moe_route_and_group(true, true, true, 8, 2, 256, 8, false, true, true));
+        assert!(can_fuse_moe_route_and_group(true, true, true, 2, 2, 128, 4, false, true, true));
+        assert!(!can_fuse_moe_route_and_group(true, true, true, 1, 2, 256, 8, false, true, true));
+        assert!(!can_fuse_moe_route_and_group(true, true, true, 9, 2, 256, 8, false, true, true));
+        assert!(!can_fuse_moe_route_and_group(true, true, true, 8, 2, 512, 8, false, true, true));
+        assert!(!can_fuse_moe_route_and_group(true, true, true, 8, 2, 256, 8, true, true, true));
+        assert!(!can_fuse_moe_route_and_group(true, true, true, 8, 2, 256, 8, false, true, false));
+        assert!(!can_fuse_moe_route_and_group(false, true, true, 8, 2, 256, 8, false, true, true));
+    }
 }

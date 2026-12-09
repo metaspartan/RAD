@@ -611,6 +611,7 @@ RAD_API int rad_llm_moe_route_topk(void*, const float* logits, const float* bias
 }
 
 RAD_API int rad_llm_moe_nvfp4_supported() { return 0; }
+RAD_API int rad_llm_moe_route_and_group(void*, const float*, int*, float*, int*, int*, int*, int*, int, int, int, float) { return 1; }
 RAD_API int rad_llm_moe_iq_supported() { return 0; }
 RAD_API int rad_llm_moe_iq_init_tables(const uint64_t*, const uint64_t*, const uint64_t*, const uint32_t*, const uint32_t*, const uint16_t*, const uint8_t*, const int8_t*) { return 1; }
 RAD_API int rad_llm_moe_gu_act_iq(void*, const uint8_t*, const uint8_t*, const float*, const int*, void*, int, int, int, int, int, int, int) { return 1; }

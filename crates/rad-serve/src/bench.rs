@@ -270,7 +270,6 @@ fn run_bench_standard(opts: &CliOpts, tok_path: &str, arch: ArchKind) -> anyhow:
                 dr.inject_accepted_path_dev(&engine, &path, pos0)?;
                 obs.push(last_pred);
                 dr.observe_tokens(&obs);
-                engine.sync_stream();
                 ci_ms += tci0.elapsed().as_secs_f64() * 1000.0;
                 ct = last_pred;
                 gen += path.len();

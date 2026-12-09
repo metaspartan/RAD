@@ -1,6 +1,4 @@
-#include <hip/hip_runtime.h>
-#include <hip/hip_fp16.h>
-#include <stdint.h>
+#include "rad_rocm_arch.cuh"
 #include <math.h>
 
 __device__ __forceinline__ float df2_bf16_f32(uint16_t b) {
@@ -347,11 +345,11 @@ extern "C" __global__ void dflash2_select_path_k(const int* __restrict__ cand_id
         int best_b = K_len;
         if (evict_alpha > 0.0f && K_len == 8) {
             bool moe_c = (evict_alpha > 1.0f);
-            float r2 = e2 / (moe_c ? 14.5f : 12.6f);
-            float r3 = e3 / (moe_c ? 18.8f : 14.0f);
-            float r4 = e4 / (moe_c ? 23.0f : 15.2f);
-            float r6 = e6 / (moe_c ? 31.0f : 18.0f);
-            float r8 = e_emit / (moe_c ? 38.5f : 20.4f);
+            float r2 = e2 / (moe_c ? 11.2f : 12.6f);
+            float r3 = e3 / (moe_c ? 11.5f : 14.0f);
+            float r4 = e4 / (moe_c ? 11.8f : 15.2f);
+            float r6 = e6 / (moe_c ? 12.2f : 18.0f);
+            float r8 = e_emit / (moe_c ? 12.5f : 20.4f);
             float br = r2;
             best_b = 2;
             if (r3 > br) { br = r3; best_b = 3; }
@@ -1008,4 +1006,298 @@ extern "C" int rad_dspark_swiglu_q8(hipStream_t s, const float* gate, const floa
     int nblk = k >> 5;
     dspark_swiglu_q8_k<<<dim3((nblk + 3) / 4, B), dim3(128), 0, s>>>(gate, up, (df2_q8_1_blk*)out_q8, k);
     return 0;
+}
+
+static __device__ __forceinline__ void df2_load_q8_0(const uint8_t* bp, float& dw, int32_t wq[8]) {
+    uint16_t dh_bits;
+    if (((uintptr_t)bp & 2u) == 0u) {
+        const uint32_t* p = reinterpret_cast<const uint32_t*>(bp);
+        uint32_t u0 = p[0], u1 = p[1], u2 = p[2], u3 = p[3];
+        uint32_t u4 = p[4], u5 = p[5], u6 = p[6], u7 = p[7];
+        uint32_t u8 = (uint32_t)*reinterpret_cast<const uint16_t*>(bp + 32);
+        dh_bits = (uint16_t)(u0 & 0xFFFFu);
+        wq[0] = (int32_t)((u0 >> 16) | (u1 << 16));
+        wq[1] = (int32_t)((u1 >> 16) | (u2 << 16));
+        wq[2] = (int32_t)((u2 >> 16) | (u3 << 16));
+        wq[3] = (int32_t)((u3 >> 16) | (u4 << 16));
+        wq[4] = (int32_t)((u4 >> 16) | (u5 << 16));
+        wq[5] = (int32_t)((u5 >> 16) | (u6 << 16));
+        wq[6] = (int32_t)((u6 >> 16) | (u7 << 16));
+        wq[7] = (int32_t)((u7 >> 16) | (u8 << 16));
+    } else {
+        dh_bits = *reinterpret_cast<const uint16_t*>(bp);
+        const int32_t* p = reinterpret_cast<const int32_t*>(bp + 2);
+        wq[0] = p[0]; wq[1] = p[1]; wq[2] = p[2]; wq[3] = p[3];
+        wq[4] = p[4]; wq[5] = p[5]; wq[6] = p[6]; wq[7] = p[7];
+    }
+    dw = __half2float(*reinterpret_cast<const __half*>(&dh_bits));
+}
+
+static __device__ __forceinline__ float df2_dot_q8_0_blk(const int32_t wq[8], float dw, const df2_q8_1_blk& xb) {
+    int32_t s0 = 0, s1 = 0;
+    s0 = rad_sudot4(true, wq[0], true, xb.q[0], s0, false);
+    s1 = rad_sudot4(true, wq[1], true, xb.q[1], s1, false);
+    s0 = rad_sudot4(true, wq[2], true, xb.q[2], s0, false);
+    s1 = rad_sudot4(true, wq[3], true, xb.q[3], s1, false);
+    s0 = rad_sudot4(true, wq[4], true, xb.q[4], s0, false);
+    s1 = rad_sudot4(true, wq[5], true, xb.q[5], s1, false);
+    s0 = rad_sudot4(true, wq[6], true, xb.q[6], s0, false);
+    s1 = rad_sudot4(true, wq[7], true, xb.q[7], s1, false);
+    return dw * xb.d * (float)(s0 + s1);
+}
+
+template <int NT>
+__global__ void df2_qkv_q8_nt_k(
+    const uint8_t* __restrict__ wq, const uint8_t* __restrict__ wk, const uint8_t* __restrict__ wv,
+    const df2_q8_1_blk* __restrict__ Xq, float* __restrict__ q, float* __restrict__ k, float* __restrict__ v,
+    int n_q, int n_kv, int k_dim)
+{
+    int bid = blockIdx.x;
+    int q_ctas = (n_q + 15) >> 4;
+    int kv_ctas = (n_kv + 15) >> 4;
+    const uint8_t* W;
+    float* Y;
+    int n_out;
+    int row_base;
+    if (bid < q_ctas) {
+        W = wq; Y = q; n_out = n_q; row_base = bid * 16;
+    } else if (bid < q_ctas + kv_ctas) {
+        W = wk; Y = k; n_out = n_kv; row_base = (bid - q_ctas) * 16;
+    } else {
+        W = wv; Y = v; n_out = n_kv; row_base = (bid - q_ctas - kv_ctas) * 16;
+    }
+    int tid = threadIdx.x, wid = tid >> 5, lane = tid & 31;
+    int nblk = k_dim >> 5;
+    size_t rbytes = (size_t)nblk * 34u;
+    int r0 = row_base + wid * 2;
+    int r1 = r0 + 1;
+    const uint8_t* wp0 = W + (size_t)min(r0, n_out - 1) * rbytes;
+    const uint8_t* wp1 = W + (size_t)min(r1, n_out - 1) * rbytes;
+    float a0[NT], a1[NT];
+#pragma unroll
+    for (int m = 0; m < NT; ++m) { a0[m] = 0.0f; a1[m] = 0.0f; }
+    __shared__ df2_q8_1_blk smx[NT][32];
+    for (int b0 = 0; b0 < nblk; b0 += 32) {
+        int bi = b0 + lane;
+        for (int m = wid; m < NT; m += 8) {
+            if (bi < nblk) smx[m][lane] = Xq[(size_t)m * nblk + bi];
+        }
+        __syncthreads();
+        if (bi < nblk) {
+            float dw0, dw1;
+            int32_t q0[8], q1[8];
+            df2_load_q8_0(wp0 + (size_t)bi * 34u, dw0, q0);
+            df2_load_q8_0(wp1 + (size_t)bi * 34u, dw1, q1);
+#pragma unroll
+            for (int m = 0; m < NT; ++m) {
+                df2_q8_1_blk xb = smx[m][lane];
+                a0[m] += df2_dot_q8_0_blk(q0, dw0, xb);
+                a1[m] += df2_dot_q8_0_blk(q1, dw1, xb);
+            }
+        }
+        __syncthreads();
+    }
+#pragma unroll
+    for (int m = 0; m < NT; ++m) {
+        float v0 = df2_warp_sum32(a0[m]);
+        float v1 = df2_warp_sum32(a1[m]);
+        if (lane == 0) {
+            size_t yb = (size_t)m * n_out;
+            if (r0 < n_out) Y[yb + r0] = v0;
+            if (r1 < n_out) Y[yb + r1] = v1;
+        }
+    }
+}
+
+template <int NT>
+__global__ void df2_pair_q8_nt_k(
+    const uint8_t* __restrict__ wa, const uint8_t* __restrict__ wb,
+    const df2_q8_1_blk* __restrict__ Xq, float* __restrict__ ya, float* __restrict__ yb,
+    int n_a, int n_b, int k_dim)
+{
+    int bid = blockIdx.x;
+    int a_ctas = (n_a + 15) >> 4;
+    const uint8_t* W = (bid < a_ctas) ? wa : wb;
+    float* Y = (bid < a_ctas) ? ya : yb;
+    int n_out = (bid < a_ctas) ? n_a : n_b;
+    int row_base = ((bid < a_ctas) ? bid : (bid - a_ctas)) * 16;
+    int tid = threadIdx.x, wid = tid >> 5, lane = tid & 31;
+    int nblk = k_dim >> 5;
+    size_t rbytes = (size_t)nblk * 34u;
+    int r0 = row_base + wid * 2;
+    int r1 = r0 + 1;
+    const uint8_t* wp0 = W + (size_t)min(r0, n_out - 1) * rbytes;
+    const uint8_t* wp1 = W + (size_t)min(r1, n_out - 1) * rbytes;
+    float a0[NT], a1[NT];
+#pragma unroll
+    for (int m = 0; m < NT; ++m) { a0[m] = 0.0f; a1[m] = 0.0f; }
+    __shared__ df2_q8_1_blk smx[NT][32];
+    for (int b0 = 0; b0 < nblk; b0 += 32) {
+        int bi = b0 + lane;
+        for (int m = wid; m < NT; m += 8) {
+            if (bi < nblk) smx[m][lane] = Xq[(size_t)m * nblk + bi];
+        }
+        __syncthreads();
+        if (bi < nblk) {
+            float dw0, dw1;
+            int32_t q0[8], q1[8];
+            df2_load_q8_0(wp0 + (size_t)bi * 34u, dw0, q0);
+            df2_load_q8_0(wp1 + (size_t)bi * 34u, dw1, q1);
+#pragma unroll
+            for (int m = 0; m < NT; ++m) {
+                df2_q8_1_blk xb = smx[m][lane];
+                a0[m] += df2_dot_q8_0_blk(q0, dw0, xb);
+                a1[m] += df2_dot_q8_0_blk(q1, dw1, xb);
+            }
+        }
+        __syncthreads();
+    }
+#pragma unroll
+    for (int m = 0; m < NT; ++m) {
+        float v0 = df2_warp_sum32(a0[m]);
+        float v1 = df2_warp_sum32(a1[m]);
+        if (lane == 0) {
+            size_t yo = (size_t)m * n_out;
+            if (r0 < n_out) Y[yo + r0] = v0;
+            if (r1 < n_out) Y[yo + r1] = v1;
+        }
+    }
+}
+
+template <int NT>
+__global__ void df2_gu_act_q8_nt_k(
+    const uint8_t* __restrict__ w_gate, const uint8_t* __restrict__ w_up,
+    const df2_q8_1_blk* __restrict__ Xq, df2_q8_1_blk* __restrict__ act_q8,
+    int n_ff, int k_dim, int act_kind)
+{
+    int n_tile = blockIdx.x;
+    int row_base = n_tile * 32;
+    if (row_base >= n_ff) return;
+    int tid = threadIdx.x, wid = tid >> 5, lane = tid & 31;
+    int nblk = k_dim >> 5;
+    int ff_nblk = n_ff >> 5;
+    size_t rbytes = (size_t)nblk * 34u;
+    int r0 = min(row_base + wid * 2, n_ff - 1);
+    int r1 = min(row_base + wid * 2 + 1, n_ff - 1);
+    const uint8_t* wg0 = w_gate + (size_t)r0 * rbytes;
+    const uint8_t* wg1 = w_gate + (size_t)r1 * rbytes;
+    const uint8_t* wu0 = w_up + (size_t)r0 * rbytes;
+    const uint8_t* wu1 = w_up + (size_t)r1 * rbytes;
+    float ag0[NT], ag1[NT], au0[NT], au1[NT];
+#pragma unroll
+    for (int m = 0; m < NT; ++m) { ag0[m] = 0.0f; ag1[m] = 0.0f; au0[m] = 0.0f; au1[m] = 0.0f; }
+    __shared__ df2_q8_1_blk smx[NT][32];
+    for (int b0 = 0; b0 < nblk; b0 += 32) {
+        int bi = b0 + lane;
+        for (int m = wid; m < NT; m += 16) {
+            if (bi < nblk) smx[m][lane] = Xq[(size_t)m * nblk + bi];
+        }
+        __syncthreads();
+        if (bi < nblk) {
+            float dw;
+            int32_t q[8];
+            df2_load_q8_0(wg0 + (size_t)bi * 34u, dw, q);
+#pragma unroll
+            for (int m = 0; m < NT; ++m) ag0[m] += df2_dot_q8_0_blk(q, dw, smx[m][lane]);
+            df2_load_q8_0(wg1 + (size_t)bi * 34u, dw, q);
+#pragma unroll
+            for (int m = 0; m < NT; ++m) ag1[m] += df2_dot_q8_0_blk(q, dw, smx[m][lane]);
+            df2_load_q8_0(wu0 + (size_t)bi * 34u, dw, q);
+#pragma unroll
+            for (int m = 0; m < NT; ++m) au0[m] += df2_dot_q8_0_blk(q, dw, smx[m][lane]);
+            df2_load_q8_0(wu1 + (size_t)bi * 34u, dw, q);
+#pragma unroll
+            for (int m = 0; m < NT; ++m) au1[m] += df2_dot_q8_0_blk(q, dw, smx[m][lane]);
+        }
+        __syncthreads();
+    }
+    __shared__ float sm_g[NT][32];
+    __shared__ float sm_u[NT][32];
+#pragma unroll
+    for (int m = 0; m < NT; ++m) {
+        float vg0 = df2_warp_sum32(ag0[m]);
+        float vg1 = df2_warp_sum32(ag1[m]);
+        float vu0 = df2_warp_sum32(au0[m]);
+        float vu1 = df2_warp_sum32(au1[m]);
+        if (lane == 0) {
+            sm_g[m][wid * 2 + 0] = vg0;
+            sm_g[m][wid * 2 + 1] = vg1;
+            sm_u[m][wid * 2 + 0] = vu0;
+            sm_u[m][wid * 2 + 1] = vu1;
+        }
+    }
+    __syncthreads();
+    if (wid < NT) {
+        float g = sm_g[wid][lane];
+        float u = sm_u[wid][lane];
+        float act = (act_kind == 1)
+            ? (0.5f * g * (1.0f + tanhf(0.7978845608f * (g + 0.044715f * g * g * g))))
+            : (g / (1.0f + __expf(-g)));
+        float v = (row_base + lane < n_ff) ? (act * u) : 0.0f;
+        float amax = __shfl(df2_warp_max32(fabsf(v)), 0, 32);
+        float d = amax / 127.0f;
+        float inv = (amax > 0.0f) ? (127.0f / amax) : 0.0f;
+        int qi = __float2int_rn(v * inv);
+        if (qi > 127) qi = 127;
+        if (qi < -127) qi = -127;
+        int32_t qsum = df2_warp_sum32_i(qi);
+        int q1 = __shfl_down(qi, 1, 32);
+        int q2 = __shfl_down(qi, 2, 32);
+        int q3 = __shfl_down(qi, 3, 32);
+        df2_q8_1_blk* dst = act_q8 + (size_t)wid * ff_nblk + n_tile;
+        if (lane == 0) { dst->d = d; dst->s = qsum; }
+        if ((lane & 3) == 0) dst->q[lane >> 2] = df2_pack4_i8((int8_t)qi, (int8_t)q1, (int8_t)q2, (int8_t)q3);
+    }
+}
+
+extern "C" int rad_dflash2_qkv_q8_rocm(hipStream_t s, const uint8_t* wq, const uint8_t* wk, const uint8_t* wv, const void* xq, float* q, float* k, float* v, int n_q, int n_kv, int k_dim, int b) {
+    if (k_dim <= 0 || (k_dim & 31) != 0 || b < 1 || b > 8) return 1;
+    dim3 g((n_q + 15) / 16 + 2 * ((n_kv + 15) / 16), 1), th(256);
+    const df2_q8_1_blk* xqb = reinterpret_cast<const df2_q8_1_blk*>(xq);
+    switch (b) {
+        case 1: df2_qkv_q8_nt_k<1><<<g, th, 0, s>>>(wq, wk, wv, xqb, q, k, v, n_q, n_kv, k_dim); return 0;
+        case 2: df2_qkv_q8_nt_k<2><<<g, th, 0, s>>>(wq, wk, wv, xqb, q, k, v, n_q, n_kv, k_dim); return 0;
+        case 3: df2_qkv_q8_nt_k<3><<<g, th, 0, s>>>(wq, wk, wv, xqb, q, k, v, n_q, n_kv, k_dim); return 0;
+        case 4: df2_qkv_q8_nt_k<4><<<g, th, 0, s>>>(wq, wk, wv, xqb, q, k, v, n_q, n_kv, k_dim); return 0;
+        case 5: df2_qkv_q8_nt_k<5><<<g, th, 0, s>>>(wq, wk, wv, xqb, q, k, v, n_q, n_kv, k_dim); return 0;
+        case 6: df2_qkv_q8_nt_k<6><<<g, th, 0, s>>>(wq, wk, wv, xqb, q, k, v, n_q, n_kv, k_dim); return 0;
+        case 7: df2_qkv_q8_nt_k<7><<<g, th, 0, s>>>(wq, wk, wv, xqb, q, k, v, n_q, n_kv, k_dim); return 0;
+        case 8: df2_qkv_q8_nt_k<8><<<g, th, 0, s>>>(wq, wk, wv, xqb, q, k, v, n_q, n_kv, k_dim); return 0;
+        default: return 1;
+    }
+}
+
+extern "C" int rad_dflash2_pair_q8_rocm(hipStream_t s, const uint8_t* wa, const uint8_t* wb, const void* xq, float* ya, float* yb, int n_a, int n_b, int k_dim, int b) {
+    if (k_dim <= 0 || (k_dim & 31) != 0 || b < 1 || b > 8) return 1;
+    dim3 g((n_a + 15) / 16 + (n_b + 15) / 16, 1), th(256);
+    const df2_q8_1_blk* xqb = reinterpret_cast<const df2_q8_1_blk*>(xq);
+    switch (b) {
+        case 1: df2_pair_q8_nt_k<1><<<g, th, 0, s>>>(wa, wb, xqb, ya, yb, n_a, n_b, k_dim); return 0;
+        case 2: df2_pair_q8_nt_k<2><<<g, th, 0, s>>>(wa, wb, xqb, ya, yb, n_a, n_b, k_dim); return 0;
+        case 3: df2_pair_q8_nt_k<3><<<g, th, 0, s>>>(wa, wb, xqb, ya, yb, n_a, n_b, k_dim); return 0;
+        case 4: df2_pair_q8_nt_k<4><<<g, th, 0, s>>>(wa, wb, xqb, ya, yb, n_a, n_b, k_dim); return 0;
+        case 5: df2_pair_q8_nt_k<5><<<g, th, 0, s>>>(wa, wb, xqb, ya, yb, n_a, n_b, k_dim); return 0;
+        case 6: df2_pair_q8_nt_k<6><<<g, th, 0, s>>>(wa, wb, xqb, ya, yb, n_a, n_b, k_dim); return 0;
+        case 7: df2_pair_q8_nt_k<7><<<g, th, 0, s>>>(wa, wb, xqb, ya, yb, n_a, n_b, k_dim); return 0;
+        case 8: df2_pair_q8_nt_k<8><<<g, th, 0, s>>>(wa, wb, xqb, ya, yb, n_a, n_b, k_dim); return 0;
+        default: return 1;
+    }
+}
+
+extern "C" int rad_dflash2_gu_act_q8_rocm(hipStream_t s, const uint8_t* w_gate, const uint8_t* w_up, const void* xq, void* act_q8, int n_ff, int k_dim, int b, int act_kind) {
+    if (k_dim <= 0 || (n_ff & 31) != 0 || (k_dim & 31) != 0 || b < 1 || b > 8) return 1;
+    dim3 g((n_ff + 31) / 32, 1), th(512);
+    const df2_q8_1_blk* xqb = reinterpret_cast<const df2_q8_1_blk*>(xq);
+    df2_q8_1_blk* oqb = reinterpret_cast<df2_q8_1_blk*>(act_q8);
+    switch (b) {
+        case 1: df2_gu_act_q8_nt_k<1><<<g, th, 0, s>>>(w_gate, w_up, xqb, oqb, n_ff, k_dim, act_kind); return 0;
+        case 2: df2_gu_act_q8_nt_k<2><<<g, th, 0, s>>>(w_gate, w_up, xqb, oqb, n_ff, k_dim, act_kind); return 0;
+        case 3: df2_gu_act_q8_nt_k<3><<<g, th, 0, s>>>(w_gate, w_up, xqb, oqb, n_ff, k_dim, act_kind); return 0;
+        case 4: df2_gu_act_q8_nt_k<4><<<g, th, 0, s>>>(w_gate, w_up, xqb, oqb, n_ff, k_dim, act_kind); return 0;
+        case 5: df2_gu_act_q8_nt_k<5><<<g, th, 0, s>>>(w_gate, w_up, xqb, oqb, n_ff, k_dim, act_kind); return 0;
+        case 6: df2_gu_act_q8_nt_k<6><<<g, th, 0, s>>>(w_gate, w_up, xqb, oqb, n_ff, k_dim, act_kind); return 0;
+        case 7: df2_gu_act_q8_nt_k<7><<<g, th, 0, s>>>(w_gate, w_up, xqb, oqb, n_ff, k_dim, act_kind); return 0;
+        case 8: df2_gu_act_q8_nt_k<8><<<g, th, 0, s>>>(w_gate, w_up, xqb, oqb, n_ff, k_dim, act_kind); return 0;
+        default: return 1;
+    }
 }
