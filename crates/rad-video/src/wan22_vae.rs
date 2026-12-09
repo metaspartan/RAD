@@ -23,6 +23,52 @@ const WAN22_STD: [f32; 48] = [
     0.3971, 1.0600, 0.3943, 0.5537, 0.5444, 0.4089, 0.7468, 0.7744,
 ];
 
+struct CacheBank {
+    slots: Vec<Vec<DevBuf>>,
+    cursor: usize,
+}
+
+impl CacheBank {
+    fn new() -> Self {
+        Self { slots: Vec::new(), cursor: 0 }
+    }
+
+    fn reset_cursor(&mut self) {
+        self.cursor = 0;
+    }
+
+    fn next_slot(&mut self) -> &mut Vec<DevBuf> {
+        if self.cursor >= self.slots.len() {
+            self.slots.push(Vec::new());
+        }
+        let i = self.cursor;
+        self.cursor += 1;
+        &mut self.slots[i]
+    }
+}
+
+pub fn causal_chunk_sources(kt: usize, cache_len: usize, chunk_len: usize) -> Vec<Vec<Option<isize>>> {
+    let mut out = Vec::with_capacity(chunk_len);
+    for t in 0..chunk_len {
+        let mut row = Vec::with_capacity(kt);
+        for dt in 0..kt {
+            let src = t as isize - (kt as isize - 1 - dt as isize);
+            if src >= 0 {
+                row.push(Some(src));
+            } else {
+                let ci = cache_len as isize + src;
+                if ci >= 0 {
+                    row.push(Some(src));
+                } else {
+                    row.push(None);
+                }
+            }
+        }
+        out.push(row);
+    }
+    out
+}
+
 struct CausalConv3d {
     taps: Vec<DevBuf>,
     bias: DevBuf,
@@ -68,10 +114,18 @@ impl CausalConv3d {
         Ok(Self { taps, bias, zero_bias, cin, cout, kt, kh, kw })
     }
 
-    fn forward_frames(&self, s: HipStream, frames_in: &[DevBuf], h: usize, w: usize) -> Result<Vec<DevBuf>> {
+    fn forward_frames_cached(
+        &self,
+        s: HipStream,
+        frames_in: &[DevBuf],
+        h: usize,
+        w: usize,
+        cache: &mut Vec<DevBuf>,
+    ) -> Result<Vec<DevBuf>> {
         let pad_h = self.kh / 2;
         let pad_w = self.kw / 2;
         let n_t = frames_in.len();
+        let c_len = cache.len();
         let out_elems = self.cout * h * w;
         let tmp = dev_alloc(out_elems * 4)?;
         let mut outs = Vec::with_capacity(n_t);
@@ -80,10 +134,15 @@ impl CausalConv3d {
             let mut first = true;
             for dt in 0..self.kt {
                 let src_t = t as isize - (self.kt as isize - 1 - dt as isize);
-                if src_t < 0 {
-                    continue;
-                }
-                let x_ptr = frames_in[src_t as usize].ptr as *const f32;
+                let x_ptr = if src_t >= 0 {
+                    frames_in[src_t as usize].ptr as *const f32
+                } else {
+                    let ci = c_len as isize + src_t;
+                    if ci < 0 {
+                        continue;
+                    }
+                    cache[ci as usize].ptr as *const f32
+                };
                 let dst_ptr = if first { out_f.ptr as *mut f32 } else { tmp.ptr as *mut f32 };
                 let b_ptr = if first { self.bias.ptr as *const f32 } else { self.zero_bias.ptr as *const f32 };
                 unsafe {
@@ -107,7 +166,36 @@ impl CausalConv3d {
                 outs.push(out_f);
             }
         }
+        let need_cache = self.kt.saturating_sub(1);
+        if need_cache > 0 && n_t > 0 {
+            let total = c_len + n_t;
+            let keep = need_cache.min(total);
+            let start = total - keep;
+            let in_bytes = self.cin * h * w * 4;
+            let mut old_cache: Vec<Option<DevBuf>> = std::mem::take(cache).into_iter().map(Some).collect();
+            let mut new_cache = Vec::with_capacity(keep);
+            for k in start..total {
+                if k < c_len {
+                    if let Some(buf) = old_cache[k].take() {
+                        new_cache.push(buf);
+                    }
+                } else {
+                    let cb = dev_alloc(in_bytes)?;
+                    unsafe {
+                        rad_hip::hipMemcpyAsync(cb.ptr, frames_in[k - c_len].ptr, in_bytes, rad_hip::HIP_MEMCPY_DEVICE_TO_DEVICE, s);
+                    }
+                    new_cache.push(cb);
+                }
+            }
+            drop(old_cache);
+            *cache = new_cache;
+        }
         Ok(outs)
+    }
+
+    fn forward_frames(&self, s: HipStream, frames_in: &[DevBuf], h: usize, w: usize) -> Result<Vec<DevBuf>> {
+        let mut empty = Vec::new();
+        self.forward_frames_cached(s, frames_in, h, w, &mut empty)
     }
 }
 
@@ -157,7 +245,7 @@ impl Wan22ResBlock {
         })
     }
 
-    fn forward_frames(&self, s: HipStream, frames: Vec<DevBuf>, h: usize, w: usize) -> Result<Vec<DevBuf>> {
+    fn forward_frames(&self, s: HipStream, frames: Vec<DevBuf>, h: usize, w: usize, bank: &mut CacheBank) -> Result<Vec<DevBuf>> {
         let cin = self.conv1.cin;
         let cout = self.conv2.cout;
         let mut h1 = Vec::with_capacity(frames.len());
@@ -168,7 +256,8 @@ impl Wan22ResBlock {
             }
             h1.push(b);
         }
-        let mut h2 = self.conv1.forward_frames(s, &h1, h, w)?;
+        let mut h2 = self.conv1.forward_frames_cached(s, &h1, h, w, bank.next_slot())?;
+        drop(h1);
         for f in &mut h2 {
             let b = dev_alloc(cout * h * w * 4)?;
             unsafe {
@@ -176,7 +265,8 @@ impl Wan22ResBlock {
             }
             *f = b;
         }
-        let mut out = self.conv2.forward_frames(s, &h2, h, w)?;
+        let mut out = self.conv2.forward_frames_cached(s, &h2, h, w, bank.next_slot())?;
+        drop(h2);
         let res = if let Some(ref sk) = self.skip {
             sk.forward_frames(s, &frames, h, w)?
         } else {
@@ -426,164 +516,168 @@ impl Wan22Vae3D {
         let c_z = self.z_dim;
         let hw = h_lat * w_lat;
         let s = self.stream;
-        let mut frames = Vec::with_capacity(f_lat);
-        for t in 0..f_lat {
+        let c_out = self.conv_out.cout;
+        let ps = if c_out == 12 { 2usize } else { 1usize };
+        let mut bank = CacheBank::new();
+        let mut out_imgs = Vec::with_capacity(f_lat.saturating_mul(4));
+        let mut out_w = w_lat;
+        let mut out_h = h_lat;
+        for chunk_idx in 0..f_lat {
+            bank.reset_cursor();
+            let first_chunk = chunk_idx == 0;
             let mut f_chw = vec![0.0f32; c_z * hw];
             for ch in 0..c_z {
                 let mean = self.latents_mean[ch];
                 let std = self.latents_std[ch];
-                let base = (ch * f_lat + t) * hw;
+                let base = (ch * f_lat + chunk_idx) * hw;
                 for sp in 0..hw {
                     f_chw[ch * hw + sp] = latents[base + sp] * std + mean;
                 }
             }
-            frames.push(upload_f32(&f_chw)?);
-        }
-        if let Some(ref pqc) = self.post_quant_conv {
-            frames = pqc.forward_frames(s, &frames, h_lat, w_lat)?;
-        }
-        let mut h = h_lat;
-        let mut w = w_lat;
-        frames = self.conv_in.forward_frames(s, &frames, h, w)?;
-        frames = self.mid_res0.forward_frames(s, frames, h, w)?;
-        if let Some(ref attn) = self.mid_attn {
-            frames = attn.forward_frames(s, frames, h, w)?;
-        }
-        frames = self.mid_res1.forward_frames(s, frames, h, w)?;
-        for st in &self.up_stages {
-            let x_copy_meta = if st.has_dup_shortcut {
-                let mut copies = Vec::with_capacity(frames.len());
-                let bytes = st.in_dim * h * w * 4;
-                for f in &frames {
-                    let cbuf = dev_alloc(bytes)?;
-                    unsafe {
-                        rad_hip::hipMemcpyAsync(cbuf.ptr, f.ptr, bytes, rad_hip::HIP_MEMCPY_DEVICE_TO_DEVICE, s);
-                    }
-                    copies.push(cbuf);
-                }
-                Some((copies, h, w))
-            } else {
-                None
-            };
-            for r in &st.resnets {
-                frames = r.forward_frames(s, frames, h, w)?;
+            let mut frames = vec![upload_f32(&f_chw)?];
+            if let Some(ref pqc) = self.post_quant_conv {
+                frames = pqc.forward_frames(s, &frames, h_lat, w_lat)?;
             }
-            if let Some(ref tc) = st.time_conv {
-                let c_half = tc.cout / 2;
-                let frame_bytes = c_half * h * w * 4;
-                let mut exp = Vec::with_capacity(frames.len().saturating_mul(2));
-                if !frames.is_empty() {
-                    let f0 = dev_alloc(frame_bytes)?;
-                    unsafe {
-                        rad_hip::hipMemcpyAsync(f0.ptr, frames[0].ptr, frame_bytes, rad_hip::HIP_MEMCPY_DEVICE_TO_DEVICE, s);
-                    }
-                    exp.push(f0);
-                }
-                if frames.len() > 1 {
-                    let tc_out = tc.forward_frames(s, &frames[1..], h, w)?;
-                    for tf in &tc_out {
-                        let fa = dev_alloc(frame_bytes)?;
-                        let fb = dev_alloc(frame_bytes)?;
+            let mut h = h_lat;
+            let mut w = w_lat;
+            frames = self.conv_in.forward_frames_cached(s, &frames, h, w, bank.next_slot())?;
+            frames = self.mid_res0.forward_frames(s, frames, h, w, &mut bank)?;
+            if let Some(ref attn) = self.mid_attn {
+                frames = attn.forward_frames(s, frames, h, w)?;
+            }
+            frames = self.mid_res1.forward_frames(s, frames, h, w, &mut bank)?;
+            for st in &self.up_stages {
+                let x_copy_meta = if st.has_dup_shortcut {
+                    let mut copies = Vec::with_capacity(frames.len());
+                    let bytes = st.in_dim * h * w * 4;
+                    for f in &frames {
+                        let cbuf = dev_alloc(bytes)?;
                         unsafe {
-                            rad_hip::hipMemcpyAsync(fa.ptr, tf.ptr, frame_bytes, rad_hip::HIP_MEMCPY_DEVICE_TO_DEVICE, s);
-                            rad_hip::hipMemcpyAsync(fb.ptr, (tf.ptr as *const u8).add(frame_bytes) as *const std::ffi::c_void, frame_bytes, rad_hip::HIP_MEMCPY_DEVICE_TO_DEVICE, s);
+                            rad_hip::hipMemcpyAsync(cbuf.ptr, f.ptr, bytes, rad_hip::HIP_MEMCPY_DEVICE_TO_DEVICE, s);
                         }
-                        exp.push(fa);
-                        exp.push(fb);
+                        copies.push(cbuf);
                     }
-                }
-                frames = exp;
-            }
-            if let Some(ref upc) = st.upsample_conv {
-                let c_cur = upc.cin;
-                let mut up_frames = Vec::with_capacity(frames.len());
-                for f in &frames {
-                    let u = dev_alloc(c_cur * (h * 2) * (w * 2) * 4)?;
-                    unsafe {
-                        ops_ext::rad_vae_upsample2x(s, f.ptr as *const f32, u.ptr as *mut f32, c_cur as i32, h as i32, w as i32);
-                    }
-                    up_frames.push(u);
-                }
-                h *= 2;
-                w *= 2;
-                frames = upc.forward_frames(s, &up_frames, h, w)?;
-            }
-            if let Some((ref copies, sh, sw)) = x_copy_meta {
-                if st.time_conv.is_some() {
-                    if !frames.is_empty() && !copies.is_empty() {
-                        unsafe {
-                            ops_ext::rad_vae_dup_up2x_add(
-                                s, copies[0].ptr as *const f32, frames[0].ptr as *mut f32,
-                                st.in_dim as i32, st.out_dim as i32, sh as i32, sw as i32, 2,
-                            );
-                        }
-                    }
-                    for ti in 1..copies.len() {
-                        let o0 = 2 * ti - 1;
-                        let o1 = 2 * ti;
-                        if o0 < frames.len() {
-                            unsafe {
-                                ops_ext::rad_vae_dup_up2x_add(
-                                    s, copies[ti].ptr as *const f32, frames[o0].ptr as *mut f32,
-                                    st.in_dim as i32, st.out_dim as i32, sh as i32, sw as i32, -2,
-                                );
-                            }
-                        }
-                        if o1 < frames.len() {
-                            unsafe {
-                                ops_ext::rad_vae_dup_up2x_add(
-                                    s, copies[ti].ptr as *const f32, frames[o1].ptr as *mut f32,
-                                    st.in_dim as i32, st.out_dim as i32, sh as i32, sw as i32, 2,
-                                );
-                            }
-                        }
-                    }
+                    Some((copies, h, w))
                 } else {
-                    for (ci, f) in copies.iter().zip(frames.iter()) {
-                        unsafe {
-                            ops_ext::rad_vae_dup_up2x_add(
-                                s, ci.ptr as *const f32, f.ptr as *mut f32,
-                                st.in_dim as i32, st.out_dim as i32, sh as i32, sw as i32, 1,
-                            );
+                    None
+                };
+                for r in &st.resnets {
+                    frames = r.forward_frames(s, frames, h, w, &mut bank)?;
+                }
+                if let Some(ref tc) = st.time_conv {
+                    let tc_slot = bank.next_slot();
+                    if !first_chunk {
+                        let c_half = tc.cout / 2;
+                        let frame_bytes = c_half * h * w * 4;
+                        let tc_out = tc.forward_frames_cached(s, &frames, h, w, tc_slot)?;
+                        let mut exp = Vec::with_capacity(tc_out.len().saturating_mul(2));
+                        for tf in &tc_out {
+                            let fa = dev_alloc(frame_bytes)?;
+                            let fb = dev_alloc(frame_bytes)?;
+                            unsafe {
+                                rad_hip::hipMemcpyAsync(fa.ptr, tf.ptr, frame_bytes, rad_hip::HIP_MEMCPY_DEVICE_TO_DEVICE, s);
+                                rad_hip::hipMemcpyAsync(fb.ptr, (tf.ptr as *const u8).add(frame_bytes) as *const std::ffi::c_void, frame_bytes, rad_hip::HIP_MEMCPY_DEVICE_TO_DEVICE, s);
+                            }
+                            exp.push(fa);
+                            exp.push(fb);
                         }
+                        frames = exp;
                     }
                 }
-            }
-        }
-        let c_out_in = self.conv_out.cin;
-        for f in &mut frames {
-            let b = dev_alloc(c_out_in * h * w * 4)?;
-            unsafe {
-                ops_ext::rad_vae_rmsnorm_silu(s, f.ptr as *const f32, self.norm_out.ptr as *const f32, b.ptr as *mut f32, c_out_in as i32, h as i32, w as i32, 1);
-            }
-            *f = b;
-        }
-        let rgb_frames = self.conv_out.forward_frames(s, &frames, h, w)?;
-        unsafe { rad_hip::hipStreamSynchronize(s) };
-        let c_out = self.conv_out.cout;
-        let (out_h, out_w, ps) = if c_out == 12 { (h * 2, w * 2, 2usize) } else { (h, w, 1usize) };
-        let mut out_imgs = Vec::with_capacity(rgb_frames.len());
-        for f in &rgb_frames {
-            let mut host = vec![0.0f32; c_out * h * w];
-            dev_copy_to_host(f, unsafe { std::slice::from_raw_parts_mut(host.as_mut_ptr() as *mut u8, host.len() * 4) })?;
-            let mut rgb = vec![0u8; out_h * out_w * 3];
-            for y in 0..h {
-                for x in 0..w {
-                    for dy in 0..ps {
-                        for dx in 0..ps {
-                            let py = y * ps + dy;
-                            let px = x * ps + dx;
-                            let o = (py * out_w + px) * 3;
-                            for c in 0..3 {
-                                let ch_idx = if ps == 2 { (c * 4) + dx * 2 + dy } else { c };
-                                let v = host[ch_idx * h * w + y * w + x];
-                                rgb[o + c] = ((v * 0.5 + 0.5).clamp(0.0, 1.0) * 255.0).round() as u8;
+                if let Some(ref upc) = st.upsample_conv {
+                    let c_cur = upc.cin;
+                    let mut up_frames = Vec::with_capacity(frames.len());
+                    for f in &frames {
+                        let u = dev_alloc(c_cur * (h * 2) * (w * 2) * 4)?;
+                        unsafe {
+                            ops_ext::rad_vae_upsample2x(s, f.ptr as *const f32, u.ptr as *mut f32, c_cur as i32, h as i32, w as i32);
+                        }
+                        up_frames.push(u);
+                    }
+                    h *= 2;
+                    w *= 2;
+                    frames = upc.forward_frames(s, &up_frames, h, w)?;
+                }
+                if let Some((ref copies, sh, sw)) = x_copy_meta {
+                    if st.time_conv.is_some() {
+                        if first_chunk {
+                            if !frames.is_empty() && !copies.is_empty() {
+                                unsafe {
+                                    ops_ext::rad_vae_dup_up2x_add(
+                                        s, copies[0].ptr as *const f32, frames[0].ptr as *mut f32,
+                                        st.in_dim as i32, st.out_dim as i32, sh as i32, sw as i32, 2,
+                                    );
+                                }
+                            }
+                        } else {
+                            for ti in 0..copies.len() {
+                                let o0 = 2 * ti;
+                                let o1 = 2 * ti + 1;
+                                if o0 < frames.len() {
+                                    unsafe {
+                                        ops_ext::rad_vae_dup_up2x_add(
+                                            s, copies[ti].ptr as *const f32, frames[o0].ptr as *mut f32,
+                                            st.in_dim as i32, st.out_dim as i32, sh as i32, sw as i32, -2,
+                                        );
+                                    }
+                                }
+                                if o1 < frames.len() {
+                                    unsafe {
+                                        ops_ext::rad_vae_dup_up2x_add(
+                                            s, copies[ti].ptr as *const f32, frames[o1].ptr as *mut f32,
+                                            st.in_dim as i32, st.out_dim as i32, sh as i32, sw as i32, 2,
+                                        );
+                                    }
+                                }
+                            }
+                        }
+                    } else {
+                        for (ci, f) in copies.iter().zip(frames.iter()) {
+                            unsafe {
+                                ops_ext::rad_vae_dup_up2x_add(
+                                    s, ci.ptr as *const f32, f.ptr as *mut f32,
+                                    st.in_dim as i32, st.out_dim as i32, sh as i32, sw as i32, 1,
+                                );
                             }
                         }
                     }
                 }
             }
-            out_imgs.push(rgb);
+            let c_out_in = self.conv_out.cin;
+            for f in &mut frames {
+                let b = dev_alloc(c_out_in * h * w * 4)?;
+                unsafe {
+                    ops_ext::rad_vae_rmsnorm_silu(s, f.ptr as *const f32, self.norm_out.ptr as *const f32, b.ptr as *mut f32, c_out_in as i32, h as i32, w as i32, 1);
+                }
+                *f = b;
+            }
+            let rgb_frames = self.conv_out.forward_frames_cached(s, &frames, h, w, bank.next_slot())?;
+            drop(frames);
+            unsafe { rad_hip::hipStreamSynchronize(s) };
+            out_h = h * ps;
+            out_w = w * ps;
+            for f in &rgb_frames {
+                let mut host = vec![0.0f32; c_out * h * w];
+                dev_copy_to_host(f, unsafe { std::slice::from_raw_parts_mut(host.as_mut_ptr() as *mut u8, host.len() * 4) })?;
+                let mut rgb = vec![0u8; out_h * out_w * 3];
+                for y in 0..h {
+                    for x in 0..w {
+                        for dy in 0..ps {
+                            for dx in 0..ps {
+                                let py = y * ps + dy;
+                                let px = x * ps + dx;
+                                let o = (py * out_w + px) * 3;
+                                for c in 0..3 {
+                                    let ch_idx = if ps == 2 { (c * 4) + dx * 2 + dy } else { c };
+                                    let v = host[ch_idx * h * w + y * w + x];
+                                    rgb[o + c] = ((v * 0.5 + 0.5).clamp(0.0, 1.0) * 255.0).round() as u8;
+                                }
+                            }
+                        }
+                    }
+                }
+                out_imgs.push(rgb);
+            }
         }
         Ok((out_imgs, out_w, out_h))
     }

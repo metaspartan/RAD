@@ -698,5 +698,24 @@ mod tests {
         assert_eq!((ow, oh), (8, 8));
         assert_eq!(rgb.len(), 8 * 8 * 3);
         assert_eq!((rgb[0], rgb[1], rgb[2]), (255, 0, 0));
+
+        let full = wan22_vae::causal_chunk_sources(3, 0, 5);
+        assert_eq!(full[0], vec![None, None, Some(0)]);
+        assert_eq!(full[1], vec![None, Some(0), Some(1)]);
+        assert_eq!(full[2], vec![Some(0), Some(1), Some(2)]);
+        let mut streamed = Vec::new();
+        let mut cache_len = 0usize;
+        let mut global_t = 0isize;
+        for chunk_len in [1usize, 1, 2, 1] {
+            let rows = wan22_vae::causal_chunk_sources(3, cache_len, chunk_len);
+            for (local_t, row) in rows.into_iter().enumerate() {
+                let mapped: Vec<Option<isize>> = row.into_iter().map(|v| v.map(|o| global_t + o)).collect();
+                streamed.push(mapped);
+                let _ = local_t;
+            }
+            cache_len = (cache_len + chunk_len).min(2);
+            global_t += chunk_len as isize;
+        }
+        assert_eq!(streamed, full);
     }
 }
