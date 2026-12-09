@@ -45,7 +45,7 @@ kernel void mtl_nax_flux_bidir_attn(
         int d4 = idx4 & 31;
         int gt = q0 + r;
         threadgroup half4* dst = reinterpret_cast<threadgroup half4*>(sm_q + r * 128 + d4 * 4);
-        if (gt < p.seq_len) {
+        if (gt < p.seq_len && d4 * 4 < dh) {
             float4 fv = *reinterpret_cast<const device float4*>(q + ulong(gt) * ulong(stride_tok) + ulong(h * dh + d4 * 4));
             *dst = half4(fv);
         } else {
@@ -80,7 +80,7 @@ kernel void mtl_nax_flux_bidir_attn(
             int d4 = idx4 & 31;
             threadgroup half4* dk = reinterpret_cast<threadgroup half4*>(sm_k + r * 128 + d4 * 4);
             threadgroup half4* dv = reinterpret_cast<threadgroup half4*>(sm_v + r * 128 + d4 * 4);
-            if (r < klim) {
+            if (r < klim && d4 * 4 < dh) {
                 ulong off = ulong(k0 + r) * ulong(stride_tok) + ulong(h * dh + d4 * 4);
                 *dk = half4(*reinterpret_cast<const device float4*>(k + off));
                 *dv = half4(*reinterpret_cast<const device float4*>(v + off));

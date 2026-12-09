@@ -15,8 +15,9 @@ use rad_core::{StandardLlm, Tokenizer};
 use std::path::Path;
 use std::time::Instant;
 pub use config::{
-    align_h3_frame_count, h3_video_latent_t, time_shift_sigma, H3Scheduler, H3TransformerConfig,
-    H3VaeConfig, H3Variant, H3_IMAGENET_MEAN, H3_IMAGENET_STD, H3_LATENTS_MEAN, H3_LATENTS_STD,
+    align_h3_frame_count, h3_video_latent_t, res_multistep_step, time_shift_sigma, time_shift_slope,
+    H3Scheduler, H3TransformerConfig, H3VaeConfig, H3Variant, H3_IMAGENET_MEAN, H3_IMAGENET_STD,
+    H3_LATENTS_MEAN, H3_LATENTS_STD,
 };
 pub use dit::H3DiT;
 pub use gemma4_te::Gemma4TextEncoder;
@@ -235,7 +236,16 @@ impl H3VideoPipeline {
                 let vae = H3Vae3D::load(vae_path, prefer_q4)?;
                 let text_enc = match (text_enc_path, tokenizer_path) {
                     (Some(tp), Some(tokp)) => {
-                        let te_q4 = prefer_q4 || tp.to_string_lossy().to_ascii_lowercase().contains("q4");
+                        let force_te_q8 = std::env::var("RAD_H3_TE_Q8").map(|v| v == "1").unwrap_or(false)
+                            || std::env::var("RAD_H3_Q8").map(|v| v == "1").unwrap_or(false);
+                        let force_te_q4 = std::env::var("RAD_H3_Q4").map(|v| v == "1").unwrap_or(false);
+                        let te_q4 = if force_te_q8 {
+                            false
+                        } else if force_te_q4 {
+                            true
+                        } else {
+                            prefer_q4
+                        };
                         let llm = StandardLlm::load_encoder(tp, 512, 50, te_q4)?;
                         let tok = Tokenizer::from_file(tokp)
                             .map_err(|e| anyhow::anyhow!("h3 tokenizer {}: {e}", tokp.display()))?;
@@ -717,5 +727,38 @@ mod tests {
             global_t += chunk_len as isize;
         }
         assert_eq!(streamed, full);
+    }
+
+    #[test]
+    fn h3_res_multistep_and_sage2_default_off() {
+        if std::env::var("RAD_FLUX_SAGE2").map(|v| v != "1").unwrap_or(true) {
+            assert!(!vae::use_fused_vae_nax_qkv());
+            assert!(!dit::use_fused_nax_qkv());
+        }
+        let sigmas = H3Scheduler::new(H3Variant::Turbo8Step, 12.0).build_sigmas(8);
+        assert_eq!(sigmas.len(), 9);
+        assert!((sigmas[0] - 1.0).abs() < 1e-6);
+        assert!(sigmas[8].abs() < 1e-6);
+        for i in 0..8 {
+            let base = (1000 - (i * 1000) / 8) as f32 / 1000.0;
+            let expect = (12.0 * base) / (1.0 + 11.0 * base);
+            assert!((sigmas[i] - expect).abs() < 1e-5);
+        }
+        let slope_hi = time_shift_slope(1.0, 12.0, 3.0);
+        let slope_lo = time_shift_slope(0.5, 12.0, 3.0);
+        assert!(slope_hi > 0.0 && slope_lo > 0.0);
+        let x0_true = [0.25f32, -0.75, 1.5, -0.5];
+        let eps = [0.8f32, -0.2, -0.6, 1.1];
+        let mut x: Vec<f32> = x0_true.iter().zip(eps.iter()).map(|(&a, &b)| (1.0 - sigmas[0]) * a + sigmas[0] * b).collect();
+        let mut old_den: Option<Vec<f32>> = None;
+        for step in 0..8 {
+            let s = sigmas[step];
+            let den: Vec<f32> = (0..4).map(|i| x[i] + s * (x0_true[i] - eps[i])).collect();
+            x = res_multistep_step(&x, &den, old_den.as_deref(), &sigmas, step);
+            old_den = Some(den);
+        }
+        for i in 0..4 {
+            assert!((x[i] - x0_true[i]).abs() < 1e-4, "res_multistep mismatch at {i}: {} vs {}", x[i], x0_true[i]);
+        }
     }
 }

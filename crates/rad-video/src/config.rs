@@ -43,6 +43,50 @@ pub fn time_shift_sigma(sigma: f32, from_shift: f32, to_shift: f32) -> f32 {
     (to_shift * base) / (1.0 + (to_shift - 1.0) * base)
 }
 
+pub fn time_shift_slope(sigma: f64, from_shift: f64, to_shift: f64) -> f64 {
+    let base = sigma / (from_shift + sigma * (1.0 - from_shift));
+    let a = 1.0 + (from_shift - 1.0) * base;
+    let b = 1.0 + (to_shift - 1.0) * base;
+    (to_shift * a * a) / (from_shift * b * b)
+}
+
+pub fn res_multistep_step(
+    sample: &[f32],
+    denoised: &[f32],
+    old_denoised: Option<&[f32]>,
+    sigmas: &[f32],
+    step: usize,
+) -> Vec<f32> {
+    let n = sample.len();
+    let sigma = sigmas[step] as f64;
+    let next = sigmas[step + 1] as f64;
+    let mut out = vec![0.0f32; n];
+    if old_denoised.is_none() || step == 0 || next <= 0.0 {
+        let delta = next - sigma;
+        for i in 0..n {
+            let s = sample[i] as f64;
+            let d = (s - denoised[i] as f64) / sigma;
+            out[i] = (s + d * delta) as f32;
+        }
+        return out;
+    }
+    let prev = old_denoised.unwrap();
+    let t = -sigma.ln();
+    let t_next = -next.ln();
+    let t_prev = -(sigmas[step - 1] as f64).ln();
+    let h = t_next - t;
+    let c2 = (t_prev - t) / h;
+    let phi1 = (-h).exp_m1() / (-h);
+    let phi2 = (phi1 - 1.0) / (-h);
+    let b1 = phi1 - phi2 / c2;
+    let b2 = phi2 / c2;
+    let decay = (-h).exp();
+    for i in 0..n {
+        out[i] = (decay * (sample[i] as f64) + h * (b1 * (denoised[i] as f64) + b2 * (prev[i] as f64))) as f32;
+    }
+    out
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum H3Variant {
     Base,

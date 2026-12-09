@@ -1196,11 +1196,11 @@ int rad_flux_bidir_attn(hipStream_t s, const float* q, const float* k, const flo
     static int use_sage2 = (getenv("RAD_FLUX_SAGE2") != nullptr && strcmp(getenv("RAD_FLUX_SAGE2"), "1") == 0) ? 1 : 0;
     if (k == nullptr && v == nullptr && rad_mtl_has_nax() && (dh == 128 || dh == 64)) return rad_nax_flux_qkv_packed_bidir_attn(s, q, out, seq_len, n_head, dh);
     if (rad_mtl_has_nax() && (dh == 128 || dh == 64)) {
-        if (!use_sage2 && dh == 128) {
+        if (!use_sage2 && (dh == 128 || dh == 64)) {
             g_flux_sage2_qk_tag = nullptr;
             struct { int seq_len; int n_head; int dh; } ap{seq_len, n_head, dh};
             const void* abufs[4] = {q, k, v, out};
-            rad_mtl_dispatch(s, "mtl_nax_flux_bidir_attn", (uint32_t)n_head, cdiv(seq_len, 32), 1, 128, 1, 1, abufs, 4, &ap, sizeof(ap));
+            rad_mtl_dispatch(s, dh == 64 ? "mtl_nax_flux_bidir_attn_d64" : "mtl_nax_flux_bidir_attn", (uint32_t)n_head, cdiv(seq_len, 32), 1, 128, 1, 1, abufs, 4, &ap, sizeof(ap));
             return 0;
         }
         int seq_pad = (seq_len + 127) & ~127;

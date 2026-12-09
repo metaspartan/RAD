@@ -5,7 +5,7 @@ use rad_core::weights::{dev_alloc, dev_copy_from, dev_copy_to_host, upload_f32, 
 use rad_hip::{DevBuf, HipStream};
 use std::path::Path;
 use std::time::Instant;
-use crate::config::{time_shift_sigma, H3TransformerConfig, H3_FRAME_PER_TOKEN, H3_FRAME_RESCALE};
+use crate::config::{res_multistep_step, time_shift_sigma, time_shift_slope, H3TransformerConfig, H3_FRAME_PER_TOKEN, H3_FRAME_RESCALE};
 use crate::vae::build_head_split_half_perm;
 
 fn hash_f32_slice(data: &[f32]) -> u64 {
@@ -47,10 +47,10 @@ pub fn lerp_adaln_table(table: &[f32], n_rows: usize, dim: usize, t_val: f32) ->
     out
 }
 
-fn use_fused_nax_qkv() -> bool {
+pub(crate) fn use_fused_nax_qkv() -> bool {
     #[cfg(target_os = "macos")]
     {
-        if std::env::var("RAD_FLUX_SAGE2").map(|v| v == "0").unwrap_or(false) {
+        if !std::env::var("RAD_FLUX_SAGE2").map(|v| v == "1").unwrap_or(false) {
             return false;
         }
         unsafe { ops::rad_mtl_has_nax() != 0 }
@@ -445,6 +445,18 @@ pub fn unpatchify_3d(patches: &[f32], c: usize, f: usize, h: usize, w: usize, pt
     out
 }
 
+fn gpu_total_mem_bytes() -> usize {
+    let mut free_b = 0usize;
+    let mut total_b = 0usize;
+    unsafe {
+        if rad_hip::hipMemGetInfo(&mut free_b, &mut total_b) == rad_hip::HIP_SUCCESS {
+            total_b
+        } else {
+            0
+        }
+    }
+}
+
 impl H3DiT {
     pub fn load(path: &Path, prefer_q4: bool) -> Result<Self> {
         let cfg_path = if path.is_dir() {
@@ -457,7 +469,18 @@ impl H3DiT {
         let is_fl2va_real = src.has_tensor("blocks.0.attn.qkv_proj.weight")
             || src.has_tensor("adaln_t_table")
             || src.has_tensor("video_patch_proj.weight");
-        let lin_fmt = if prefer_q4 { LinearFormat::Q4_0 } else { LinearFormat::Q8_0 };
+        let force_q8 = std::env::var("RAD_H3_Q8").map(|v| v == "1").unwrap_or(false);
+        let force_q4 = std::env::var("RAD_H3_Q4").map(|v| v == "1").unwrap_or(false);
+        let avoid_double_quant = is_fl2va_real && gpu_total_mem_bytes() >= (60usize << 30);
+        let lin_fmt = if force_q8 {
+            LinearFormat::Q8_0
+        } else if force_q4 {
+            LinearFormat::Q4_0
+        } else if !prefer_q4 || avoid_double_quant {
+            LinearFormat::Q8_0
+        } else {
+            LinearFormat::Q4_0
+        };
         let adaln_fmt = if src.has_tensor("adaln_t_table") { LinearFormat::F32 } else { LinearFormat::Bf16 };
         let proj_in = src.load_linear_first_of(&["video_patch_proj.weight", "proj_in.weight"], &["video_patch_proj.bias", "proj_in.bias"], LinearFormat::F32)?;
         let audio_proj_in = if src.has_tensor("audio_patch_proj.weight") {
@@ -1169,6 +1192,24 @@ impl H3DiT {
             }
         }
 
+        let use_res = self.is_fl2va_real
+            && std::env::var("RAD_H3_SAMPLER")
+                .map(|v| !v.eq_ignore_ascii_case("euler"))
+                .unwrap_or(true);
+        let mut h_vid_cur = if use_res { patches } else { Vec::new() };
+        let mut h_aud_cur = if use_res && has_audio {
+            let mut v = vec![0.0f32; aud_n_el];
+            if let Some(ai) = audio_init {
+                let copy_n = ai.len().min(aud_n_el);
+                v[..copy_n].copy_from_slice(&ai[..copy_n]);
+            }
+            v
+        } else {
+            Vec::new()
+        };
+        let mut old_vid_den: Option<Vec<f32>> = None;
+        let mut old_aud_den: Option<Vec<f32>> = None;
+
         let steps = sigmas.len().saturating_sub(1);
         for si in 0..steps {
             let sigma_cur = sigmas[si];
@@ -1188,12 +1229,50 @@ impl H3DiT {
                     lat_ptr, cond_arg, aud_arg, f_lat, h_lat, w_lat,
                     txt_emb, txt_len, sigma_cur, sigma_a_cur, vel_c_ptr, aud_out, false,
                 )?;
-                if let Some(u_emb) = uncond_emb {
-                    if (guidance - 1.0).abs() > 1e-4 {
-                        self.forward_step_fl2va_gpu(
-                            lat_ptr, cond_arg, aud_arg, f_lat, h_lat, w_lat,
-                            u_emb, txt_len, sigma_cur, sigma_a_cur, vel_u_ptr, None, true,
-                        )?;
+                let do_cfg = uncond_emb.is_some() && (guidance - 1.0).abs() > 1e-4;
+                if do_cfg {
+                    self.forward_step_fl2va_gpu(
+                        lat_ptr, cond_arg, aud_arg, f_lat, h_lat, w_lat,
+                        uncond_emb.unwrap(), txt_len, sigma_cur, sigma_a_cur, vel_u_ptr, None, true,
+                    )?;
+                }
+                if use_res {
+                    unsafe { rad_hip::hipStreamSynchronize(s); }
+                    let mut h_vc = vec![0.0f32; n_el];
+                    let raw_vc = unsafe { std::slice::from_raw_parts_mut(h_vc.as_mut_ptr() as *mut u8, n_el * 4) };
+                    dev_copy_to_host(&self.buf_vel_cond, raw_vc)?;
+                    if do_cfg {
+                        let mut h_vu = vec![0.0f32; n_el];
+                        let raw_vu = unsafe { std::slice::from_raw_parts_mut(h_vu.as_mut_ptr() as *mut u8, n_el * 4) };
+                        dev_copy_to_host(&self.buf_out_patch, raw_vu)?;
+                        for i in 0..n_el {
+                            h_vc[i] = h_vc[i] * guidance + h_vu[i] * (1.0 - guidance);
+                        }
+                    }
+                    let mut vid_den = vec![0.0f32; n_el];
+                    for i in 0..n_el {
+                        vid_den[i] = h_vid_cur[i] + sigma_cur * h_vc[i];
+                    }
+                    h_vid_cur = res_multistep_step(&h_vid_cur, &vid_den, old_vid_den.as_deref(), sigmas, si);
+                    old_vid_den = Some(vid_den);
+                    let raw_next = unsafe { std::slice::from_raw_parts(h_vid_cur.as_ptr() as *const u8, n_el * 4) };
+                    dev_copy_from(&mut self.buf_lat_patch, raw_next, Some(s))?;
+                    if has_audio {
+                        let mut h_va = vec![0.0f32; aud_n_el];
+                        let raw_va = unsafe { std::slice::from_raw_parts_mut(h_va.as_mut_ptr() as *mut u8, aud_n_el * 4) };
+                        dev_copy_to_host(&self.buf_aud_out, raw_va)?;
+                        let slope = time_shift_slope(sigma_cur as f64, 12.0, 3.0) as f32;
+                        let mut aud_den = vec![0.0f32; aud_n_el];
+                        for i in 0..aud_n_el {
+                            aud_den[i] = h_aud_cur[i] + sigma_cur * h_va[i] * slope;
+                        }
+                        h_aud_cur = res_multistep_step(&h_aud_cur, &aud_den, old_aud_den.as_deref(), sigmas, si);
+                        old_aud_den = Some(aud_den);
+                        let raw_anext = unsafe { std::slice::from_raw_parts(h_aud_cur.as_ptr() as *const u8, aud_n_el * 4) };
+                        dev_copy_from(&mut self.buf_aud_in, raw_anext, Some(s))?;
+                    }
+                } else {
+                    if do_cfg {
                         unsafe {
                             ops_ext::rad_flux_euler_step(s, self.buf_lat_patch.ptr as *mut f32, vel_c_ptr, dt_v * guidance, n_el as i32);
                             ops_ext::rad_flux_euler_step(s, self.buf_lat_patch.ptr as *mut f32, vel_u_ptr, dt_v * (1.0 - guidance), n_el as i32);
@@ -1203,14 +1282,10 @@ impl H3DiT {
                             ops_ext::rad_flux_euler_step(s, self.buf_lat_patch.ptr as *mut f32, vel_c_ptr, dt_v, n_el as i32);
                         }
                     }
-                } else {
-                    unsafe {
-                        ops_ext::rad_flux_euler_step(s, self.buf_lat_patch.ptr as *mut f32, vel_c_ptr, dt_v, n_el as i32);
-                    }
-                }
-                if has_audio {
-                    unsafe {
-                        ops_ext::rad_flux_euler_step(s, self.buf_aud_in.ptr as *mut f32, self.buf_aud_out.ptr as *const f32, dt_a, aud_n_el as i32);
+                    if has_audio {
+                        unsafe {
+                            ops_ext::rad_flux_euler_step(s, self.buf_aud_in.ptr as *mut f32, self.buf_aud_out.ptr as *const f32, dt_a, aud_n_el as i32);
+                        }
                     }
                 }
             } else {
