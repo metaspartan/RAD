@@ -22,6 +22,8 @@ jobs:
           RAD_BACKEND: universal
         run: |
           RAD_CPU_PORTABLE=1 bash kernels/cpu/build_rad_ops.sh
+          cargo test --lib -p rad-core -p rad-image -p rad-video
+          cargo test --bin rad
           cargo build --release --bin rad
           ldd target/release/rad
           if ldd target/release/rad | grep -E 'amdhip|hipblas|rocblas|cudart|cublas'; then

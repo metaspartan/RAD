@@ -28,6 +28,7 @@ struct RadVaePixAmaxParams { int cin; int hin; int win; };
 struct RadVaeGemmChwParams { int cout; int k_pad; int spix; int hout; int wout; int y0; int has_bias; };
 struct VaeWI8Entry { void* wi8; void* sw; };
 extern "C" void rad_mtl_set_flux_f16_tag(const void* ptr);
+extern "C" int rad_mtl_peek_flux_f16_tag(const void* ptr);
 extern "C" int rad_mtl_consume_flux_f16_tag(const void* ptr);
 
 static std::unordered_map<const void*, void*> g_vae_wf16_cache;
@@ -170,7 +171,8 @@ int rad_llm_rmsnorm(hipStream_t s, const float* x, const float* w, float* y, int
 int rad_llm_add_bias(hipStream_t s, float* y, const float* bias, int n, int b) {
     const void* bufs[2] = {y, bias};
     RadLlmBiasParams p{n, b};
-    rad_mtl_dispatch(s, "mtl_rad_llm_add_bias", cdiv(n, 256), (uint32_t)b, 1, 256, 1, 1, bufs, 2, &p, sizeof(p));
+    const char* kn = rad_mtl_peek_flux_f16_tag(y) ? "mtl_rad_llm_add_bias_f16" : "mtl_rad_llm_add_bias";
+    rad_mtl_dispatch(s, kn, cdiv(n, 256), (uint32_t)b, 1, 256, 1, 1, bufs, 2, &p, sizeof(p));
     return 0;
 }
 
@@ -194,19 +196,15 @@ struct RadLlmLowBitParams { int n; int k; int B; };
 
 struct Q8I8Entry { void* wi8; void* sw; size_t bytes; };
 static std::unordered_map<const void*, Q8I8Entry> g_q8_to_i8_cache;
-static size_t g_q8_to_i8_bytes = 0;
-static constexpr size_t kQ8I8CacheCap = 4ULL * 1024ULL * 1024ULL * 1024ULL;
-static void* g_q8_tmp_wi8 = nullptr;
-static size_t g_q8_tmp_wi8_cap = 0;
-static void* g_q8_tmp_sw = nullptr;
-static size_t g_q8_tmp_sw_cap = 0;
-
+static size_t g_q8_to_i8_bytes = 0, g_q8_tmp_wi8_cap = 0, g_q8_tmp_sw_cap = 0;
+static void *g_q8_tmp_wi8 = nullptr, *g_q8_tmp_sw = nullptr;
+static size_t q8_i8_cache_cap() {
+    static size_t c = 0; if (!c) { size_t fb = 0, tb = 0; hipMemGetInfo(&fb, &tb); c = (tb >= (90ULL << 30)) ? (48ULL << 30) : (tb >= (44ULL << 30) ? (16ULL << 30) : (4ULL << 30)); } return c;
+}
 struct Q8GemmParams { int n; int k; int B; float scale; };
-
 int rad_mtl_q8_tp_i8_prefill(hipStream_t s, const void* wtp, void* xi8, void* sx, float* y, int n, int k, int b) {
     Q8GemmParams p{n, k, b, 1.0f};
-    void* wi8 = nullptr;
-    void* sw = nullptr;
+    void *wi8 = nullptr, *sw = nullptr;
     auto it = g_q8_to_i8_cache.find(wtp);
     if (it != g_q8_to_i8_cache.end()) {
         wi8 = it->second.wi8;
@@ -216,7 +214,7 @@ int rad_mtl_q8_tp_i8_prefill(hipStream_t s, const void* wtp, void* xi8, void* sx
         size_t wi8_bytes = n_pad * (size_t)k;
         size_t sw_bytes = n_pad * 4u;
         bool cached = false;
-        if (g_q8_to_i8_bytes + wi8_bytes + sw_bytes <= kQ8I8CacheCap) {
+        if (g_q8_to_i8_bytes + wi8_bytes + sw_bytes <= q8_i8_cache_cap()) {
             if (hipMalloc(&wi8, wi8_bytes) == 0 && hipMalloc(&sw, sw_bytes) == 0) {
                 Q8GemmParams qp{n, k, 1, 1.0f};
                 const void* qwbufs[3] = {wtp, wi8, sw};
@@ -1079,7 +1077,7 @@ int rad_flux_adaln_mod(hipStream_t s, const float* x, const float* mod_vec, floa
     rad_mtl_set_flux_i8(use_i8);
     bool is_cont = (g_adaln_base != nullptr && y == g_adaln_base + (size_t)g_adaln_rows * (size_t)dim && dim == g_adaln_dim && g_adaln_rows >= 128);
     bool is_f32_cont = (!is_cont && g_adaln_f32_base != nullptr && y == g_adaln_f32_base + (size_t)g_adaln_f32_rows * (size_t)dim && dim == g_adaln_f32_dim && g_adaln_f32_rows > 0);
-    if ((mode == 0 || mode == 2) && rad_mtl_has_nax() && use_i8 && rad_mtl_has_tp_q4() && (dim & 63) == 0 && (seq_len >= 128 || is_cont)) {
+    if ((mode == 0 || mode == 2 || mode == 3) && rad_mtl_has_nax() && use_i8 && rad_mtl_has_tp_q4() && (dim & 63) == 0 && (seq_len >= 128 || is_cont)) {
         int row_off = 0;
         const float* promote_src = nullptr;
         int promote_rows = 0;
@@ -1129,16 +1127,14 @@ int rad_flux_adaln_mod(hipStream_t s, const float* x, const float* mod_vec, floa
             rad_mtl_dispatch(s, "mtl_nax_f32_to_i8_row", (uint32_t)promote_rows, 1, 1, 256, 1, 1, qbufs, 3, &qp, sizeof(qp));
         }
         const void* ibufs[4] = {x, mod_vec, g_adaln_xi8, g_adaln_sx};
-        RadFluxModI8Params ip{dim, seq_len, row_off, mode == 2 ? -eps : eps};
+        RadFluxModI8Params ip{dim, seq_len, row_off, mode == 3 ? 0.0f : (mode == 2 ? -eps : eps)};
         rad_mtl_dispatch(s, "mtl_rad_flux_adaln_mod_to_i8", (uint32_t)seq_len, 1, 1, 256, 1, 1, ibufs, 4, &ip, sizeof(ip));
         return 0;
     }
     g_adaln_base = nullptr;
     g_adaln_rows = 0;
-    if (mode == 0) {
-        g_adaln_f32_base = y;
-        g_adaln_f32_dim = dim;
-        g_adaln_f32_rows = seq_len;
+    if (mode == 0 || mode == 3) {
+        if (is_f32_cont) { g_adaln_f32_rows += seq_len; } else { g_adaln_f32_base = y; g_adaln_f32_dim = dim; g_adaln_f32_rows = seq_len; }
     } else {
         g_adaln_f32_base = nullptr;
         g_adaln_f32_rows = 0;
@@ -1158,7 +1154,10 @@ int rad_flux_gated_res_add(hipStream_t s, float* x, const float* a, const float*
     return 0;
 }
 
+extern "C" int rad_nax_flux_qkv_packed_qk_norm_rope(hipStream_t s, const float* qkv, const float* norm_q, const float* norm_k, const float* cos_tbl, const float* sin_tbl, int seq_len, int n_head, int dh, float eps);
+extern "C" int rad_nax_flux_qkv_packed_bidir_attn(hipStream_t s, const float* qkv, float* out, int seq_len, int n_head, int dh);
 int rad_flux_qk_norm_rope(hipStream_t s, float* q, float* k, const float* norm_q, const float* norm_k, const float* cos_tbl, const float* sin_tbl, int seq_len, int n_head, int dh, float eps) {
+    if (k == nullptr && rad_mtl_has_nax() && (dh == 128 || dh == 64)) return rad_nax_flux_qkv_packed_qk_norm_rope(s, q, norm_q, norm_k, cos_tbl, sin_tbl, seq_len, n_head, dh, eps);
     static int use_sage2 = (getenv("RAD_FLUX_SAGE2") == nullptr || strcmp(getenv("RAD_FLUX_SAGE2"), "0") != 0) ? 1 : 0;
     bool force_inplace = (eps < 0.0f);
     if (force_inplace) eps = -eps;
@@ -1190,6 +1189,7 @@ int rad_flux_qk_norm_rope(hipStream_t s, float* q, float* k, const float* norm_q
 int rad_flux_bidir_attn(hipStream_t s, const float* q, const float* k, const float* v, float* out, int seq_len, int n_head, int dh) {
     static int use_i8_flux = (getenv("RAD_FLUX_FP16") == nullptr) ? 1 : 0;
     rad_mtl_set_flux_i8(use_i8_flux);
+    if (k == nullptr && v == nullptr && rad_mtl_has_nax() && (dh == 128 || dh == 64)) return rad_nax_flux_qkv_packed_bidir_attn(s, q, out, seq_len, n_head, dh);
     if (rad_mtl_has_nax() && (dh == 128 || dh == 64)) {
         static int use_sage2 = (getenv("RAD_FLUX_SAGE2") == nullptr || strcmp(getenv("RAD_FLUX_SAGE2"), "0") != 0) ? 1 : 0;
         int seq_pad = (seq_len + 127) & ~127;

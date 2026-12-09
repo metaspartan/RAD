@@ -1,6 +1,48 @@
 use serde::{Deserialize, Serialize};
 use std::path::Path;
 
+pub const H3_IMAGENET_MEAN: [f32; 3] = [0.485, 0.456, 0.406];
+pub const H3_IMAGENET_STD: [f32; 3] = [0.229, 0.224, 0.225];
+pub const H3_FRAME_PER_TOKEN: [usize; 5] = [1, 4, 4, 4, 4];
+pub const H3_FRAME_RESCALE: f64 = 5.0 / 3.0;
+pub const H3_LATENTS_MEAN: [f32; 24] = [
+    0.85809034, -0.96065915, 1.066164, -0.50903255,
+    -0.2727582, -1.3675414, -0.2553255, -0.26907554,
+    -0.5376841, -0.04640973, 0.66573703, 0.19690128,
+    -0.5460608, -0.4035342, -0.23683025, 0.25928453,
+    -0.30133945, 0.211342, -1.1206849, 0.35819334,
+    -0.04225144, 0.260483, 0.22864093, 0.7056032,
+];
+pub const H3_LATENTS_STD: [f32; 24] = [
+    1.2223774, 1.2767264, 1.6831775, 1.7549455,
+    1.5636216, 2.1941435, 0.9653138, 1.0569886,
+    0.8419489, 0.7729953, 1.8955938, 0.94684184,
+    0.79968095, 0.449889, 0.71973997, 0.6936293,
+    2.961095, 2.76942, 3.0496185, 2.1088054,
+    3.2762263, 3.1627357, 2.2816813, 2.6127844,
+];
+
+pub fn align_h3_frame_count(n: usize) -> usize {
+    let mut f = n.max(5);
+    while f % 17 != 5 {
+        f += 1;
+    }
+    f
+}
+
+pub fn h3_video_latent_t(frame_count: usize) -> usize {
+    if frame_count <= 5 {
+        2
+    } else {
+        ((frame_count - 5) / 17) * 5 + 2
+    }
+}
+
+pub fn time_shift_sigma(sigma: f32, from_shift: f32, to_shift: f32) -> f32 {
+    let base = sigma / (from_shift + sigma * (1.0 - from_shift));
+    (to_shift * base) / (1.0 + (to_shift - 1.0) * base)
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum H3Variant {
     Base,
@@ -118,10 +160,10 @@ impl H3TransformerConfig {
         if let Some(x) = v.get("attention_head_dim").and_then(|x| x.as_u64()) { c.attention_head_dim = x as usize; }
         if let Some(x) = v.get("hidden_size").and_then(|x| x.as_u64()) { c.hidden_size = x as usize; }
         if let Some(x) = v.get("num_layers").and_then(|x| x.as_u64()) { c.num_layers = x as usize; }
-        if let Some(x) = v.get("num_refiner_layers").and_then(|x| x.as_u64()) { c.num_refiner_layers = x as usize; }
-        if let Some(x) = v.get("ffn_dim").and_then(|x| x.as_u64()) { c.ffn_dim = x as usize; }
-        if let Some(x) = v.get("in_channels").and_then(|x| x.as_u64()) { c.in_channels = x as usize; }
-        if let Some(x) = v.get("audio_in_channels").and_then(|x| x.as_u64()) { c.audio_in_channels = x as usize; }
+        if let Some(x) = v.get("num_refiner_layers").or_else(|| v.get("token_refiner_num_layers")).and_then(|x| x.as_u64()) { c.num_refiner_layers = x as usize; }
+        if let Some(x) = v.get("ffn_dim").or_else(|| v.get("ffn_hidden_size")).and_then(|x| x.as_u64()) { c.ffn_dim = x as usize; }
+        if let Some(x) = v.get("in_channels").or_else(|| v.get("latents_dim")).and_then(|x| x.as_u64()) { c.in_channels = x as usize; }
+        if let Some(x) = v.get("audio_in_channels").or_else(|| v.get("audio_latents_dim")).and_then(|x| x.as_u64()) { c.audio_in_channels = x as usize; }
         if let Some(arr) = v.get("patch_size").and_then(|x| x.as_array()) {
             if arr.len() == 3 {
                 c.patch_size = [
@@ -132,10 +174,10 @@ impl H3TransformerConfig {
             }
         }
         if let Some(x) = v.get("text_dim").and_then(|x| x.as_u64()) { c.text_dim = x as usize; }
-        if let Some(x) = v.get("freq_dim").and_then(|x| x.as_u64()) { c.freq_dim = x as usize; }
-        if let Some(x) = v.get("time_embed_hidden_dim").and_then(|x| x.as_u64()) { c.time_embed_hidden_dim = x as usize; }
+        if let Some(x) = v.get("freq_dim").or_else(|| v.get("timestep_input_dim")).and_then(|x| x.as_u64()) { c.freq_dim = x as usize; }
+        if let Some(x) = v.get("time_embed_hidden_dim").or_else(|| v.get("time_embed_hidden_size")).and_then(|x| x.as_u64()) { c.time_embed_hidden_dim = x as usize; }
         if let Some(x) = v.get("time_embed_dim").and_then(|x| x.as_u64()) { c.time_embed_dim = x as usize; }
-        if let Some(x) = v.get("rope_freq_dim").and_then(|x| x.as_u64()) { c.rope_freq_dim = x as usize; }
+        if let Some(x) = v.get("rope_freq_dim").or_else(|| v.get("rope_inv_freq_len")).and_then(|x| x.as_u64()) { c.rope_freq_dim = x as usize; }
         if let Some(x) = v.get("rope_theta").and_then(|x| x.as_f64()) { c.rope_theta = x as f32; }
         if let Some(x) = v.get("norm_eps").and_then(|x| x.as_f64()) { c.norm_eps = x as f32; }
         if let Some(x) = v.get("qk_norm_eps").and_then(|x| x.as_f64()) { c.qk_norm_eps = x as f32; }
@@ -165,6 +207,9 @@ pub struct H3VaeConfig {
     pub decoder_norm_eps: f32,
     pub clip_length: usize,
     pub token_drop: usize,
+    pub tile_size: usize,
+    pub tile_overlap_min: usize,
+    pub decoder_tiling: bool,
     pub latents_mean: Vec<f32>,
     pub latents_std: Vec<f32>,
 }
@@ -187,8 +232,11 @@ impl Default for H3VaeConfig {
             decoder_norm_eps: 1e-5,
             clip_length: 17,
             token_drop: 3,
-            latents_mean: vec![0.0; 24],
-            latents_std: vec![1.0; 24],
+            tile_size: 256,
+            tile_overlap_min: 64,
+            decoder_tiling: true,
+            latents_mean: H3_LATENTS_MEAN.to_vec(),
+            latents_std: H3_LATENTS_STD.to_vec(),
         }
     }
 }
@@ -211,8 +259,12 @@ impl H3VaeConfig {
         if let Some(x) = v.get("decoder_rope_theta").and_then(|x| x.as_f64()) { c.decoder_rope_theta = x as f32; }
         if let Some(x) = v.get("decoder_rope_dim_ratio").and_then(|x| x.as_f64()) { c.decoder_rope_dim_ratio = x as f32; }
         if let Some(x) = v.get("decoder_norm_eps").and_then(|x| x.as_f64()) { c.decoder_norm_eps = x as f32; }
-        if let Some(x) = v.get("clip_length").and_then(|x| x.as_u64()) { c.clip_length = x as usize; }
-        if let Some(x) = v.get("token_drop").and_then(|x| x.as_u64()) { c.token_drop = x as usize; }
+        if let Some(x) = v.get("clip_length").or_else(|| v.get("vae_clip_length")).and_then(|x| x.as_u64()) { c.clip_length = x as usize; }
+        if let Some(x) = v.get("token_drop").or_else(|| v.get("vae_token_drop")).and_then(|x| x.as_u64()) { c.token_drop = x as usize; }
+        if let Some(x) = v.get("vae_tile_size").and_then(|x| x.as_u64()) { c.tile_size = x as usize; }
+        if let Some(x) = v.get("vae_tile_overlap_min").and_then(|x| x.as_u64()) { c.tile_overlap_min = x as usize; }
+        if let Some(x) = v.get("vae_decoder_tiling").and_then(|x| x.as_u64()) { c.decoder_tiling = x != 0; }
+        if let Some(x) = v.get("vae_decoder_tiling").and_then(|x| x.as_bool()) { c.decoder_tiling = x; }
         if let Some(arr) = v.get("spatial_downsample_factors").and_then(|x| x.as_array()) {
             let p: usize = arr.iter().filter_map(|x| x.as_u64()).map(|u| u as usize).product();
             if p > 0 { c.spatial_downsample = p; }

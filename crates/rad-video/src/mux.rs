@@ -238,9 +238,14 @@ fn try_encode_mp4_ffmpeg(
         args.push("-i".to_string());
         args.push(wp.to_string_lossy().to_string());
     }
+    let crf = std::env::var("RAD_VIDEO_CRF").unwrap_or_else(|_| "17".to_string());
     args.extend([
         "-c:v".to_string(),
         "libx264".to_string(),
+        "-crf".to_string(),
+        crf,
+        "-preset".to_string(),
+        "medium".to_string(),
         "-pix_fmt".to_string(),
         "yuv420p".to_string(),
     ]);

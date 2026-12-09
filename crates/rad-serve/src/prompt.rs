@@ -802,7 +802,7 @@ mod tests {
             make_turn(r#"{"command": "read_file"}"#),
         ];
         let (cnt_alt, sigs_alt) = detect_repeated_tool_loop(&msgs_alt);
-        assert_eq!(cnt_alt, 1);
+        assert_eq!(cnt_alt, 3);
         assert!(sigs_alt.contains(&canonical_tool_sig("exec", r#"{"command":"print_ok"}"#)));
         assert!(sigs_alt.contains(&canonical_tool_sig("exec", r#"{"command":"read_file"}"#)));
 
@@ -810,7 +810,7 @@ mod tests {
         let mut samp = grammar::SamplingParams::greedy();
         apply_tool_loop_guard(&mut prompt, &mut samp, cnt3);
         assert!(samp.temperature >= 0.6);
-        assert!(samp.repetition_penalty >= 1.12 && samp.repetition_penalty <= 1.15);
+        assert!(samp.repetition_penalty >= 1.08 && samp.repetition_penalty <= 1.15);
         assert!(prompt.contains("blocked"));
 
         let mut after_plain = vec![

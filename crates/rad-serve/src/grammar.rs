@@ -1310,4 +1310,46 @@ mod tests {
         assert!(done.accepts_bytes(b"\n").is_none());
         assert!(done.accepts_bytes(b"\t").is_none());
     }
+
+    #[test]
+    fn temperature_sampling_is_deterministic_diverse_and_in_bounds() {
+        let mut logits = vec![-10.0f32; 512];
+        logits[42] = 6.0;
+        logits[99] = 5.9;
+        logits[123] = 5.8;
+        logits[255] = 5.7;
+        let mut p1 = SamplingParams {
+            temperature: 0.8,
+            top_p: 0.95,
+            top_k: 4,
+            min_p: 0.05,
+            repetition_penalty: 1.0,
+            seed: 123456789,
+        };
+        let mut p2 = p1;
+        assert!(!p1.is_greedy());
+        assert!(SamplingParams::greedy().is_greedy());
+        let mut seq1 = Vec::new();
+        let mut seq2 = Vec::new();
+        for _ in 0..32 {
+            let t1 = sample_from_logits(&logits, &[], &mut p1);
+            let t2 = sample_from_logits(&logits, &[], &mut p2);
+            assert_eq!(t1, t2);
+            assert!(matches!(t1, 42 | 99 | 123 | 255));
+            seq1.push(t1);
+            seq2.push(t2);
+        }
+        let distinct: std::collections::HashSet<i32> = seq1.into_iter().collect();
+        assert!(distinct.len() >= 2);
+        let mut p_pen = SamplingParams {
+            temperature: 0.0,
+            top_p: 1.0,
+            top_k: 0,
+            min_p: 0.0,
+            repetition_penalty: 1.5,
+            seed: 1,
+        };
+        assert!(!p_pen.is_greedy());
+        assert_eq!(sample_from_logits(&logits, &[42], &mut p_pen), 99);
+    }
 }

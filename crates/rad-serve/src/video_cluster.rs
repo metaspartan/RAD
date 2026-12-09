@@ -148,6 +148,8 @@ pub(crate) fn run_video_cli(opts: &CliOpts) -> anyhow::Result<()> {
         turbo: Some(opts.video_turbo),
         format: VideoFormat::from_ext(&out_path),
         ref_image,
+        cond_latent_path: None,
+        save_last_latent_path: None,
     };
     let res = pipe.generate(&req)?;
     std::fs::write(&out_path, &res.bytes)?;
@@ -182,6 +184,8 @@ pub(crate) struct VideoGenHttpReq {
     pub turbo: Option<bool>,
     pub output_format: Option<String>,
     pub image: Option<String>,
+    pub cond_latent_path: Option<String>,
+    pub save_last_latent_path: Option<String>,
 }
 
 pub(crate) async fn openai_videos_generations(
@@ -210,6 +214,8 @@ pub(crate) async fn openai_videos_generations(
         turbo: body.turbo.or(Some(true)),
         format: fmt,
         ref_image,
+        cond_latent_path: body.cond_latent_path,
+        save_last_latent_path: body.save_last_latent_path,
     };
     let (tx, rx) = oneshot::channel();
     if vw.tx.send(VideoJob { req, tx }).is_err() {

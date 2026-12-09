@@ -13,7 +13,10 @@ use rad_core::weights::WeightSource;
 use rad_core::{StandardLlm, Tokenizer};
 use std::path::Path;
 use std::time::Instant;
-pub use config::{H3Scheduler, H3TransformerConfig, H3VaeConfig, H3Variant};
+pub use config::{
+    align_h3_frame_count, h3_video_latent_t, time_shift_sigma, H3Scheduler, H3TransformerConfig,
+    H3VaeConfig, H3Variant, H3_IMAGENET_MEAN, H3_IMAGENET_STD, H3_LATENTS_MEAN, H3_LATENTS_STD,
+};
 pub use dit::H3DiT;
 pub use ltx25::{Ltx25Config, Ltx25DiT, LTX25_DISTILLED_SIGMAS};
 pub use ltx25_vae::{decode_ltx25_audio_pcm, Ltx25VideoVae};
@@ -44,6 +47,8 @@ pub struct VideoGenRequest {
     pub turbo: Option<bool>,
     pub format: VideoFormat,
     pub ref_image: Option<Vec<u8>>,
+    pub cond_latent_path: Option<String>,
+    pub save_last_latent_path: Option<String>,
 }
 
 impl Default for VideoGenRequest {
@@ -61,6 +66,8 @@ impl Default for VideoGenRequest {
             turbo: Some(true),
             format: VideoFormat::Mp4,
             ref_image: None,
+            cond_latent_path: None,
+            save_last_latent_path: None,
         }
     }
 }
@@ -207,7 +214,7 @@ impl H3VideoPipeline {
                 let vae = H3Vae3D::load(vae_path, prefer_q4)?;
                 let text_enc = match (text_enc_path, tokenizer_path) {
                     (Some(tp), Some(tokp)) => {
-                        let llm = StandardLlm::load_encoder(tp, 512, 36, prefer_q4)?;
+                        let llm = StandardLlm::load_encoder(tp, 512, 50, prefer_q4)?;
                         let tok = Tokenizer::from_file(tokp)
                             .map_err(|e| anyhow::anyhow!("h3 tokenizer {}: {e}", tokp.display()))?;
                         Some((llm, tok))
@@ -394,7 +401,14 @@ impl H3VideoPipeline {
                 let align = sd * p_h.max(p_w);
                 let width = ((req.width.max(align) + align / 2) / align) * align;
                 let height = ((req.height.max(align) + align / 2) / align) * align;
-                let f_lat = (req.num_frames.max(td) + td - 1) / td;
+                let (aligned_frames, f_lat, audio_t) = if dit.is_fl2va_real {
+                    let fc = align_h3_frame_count(req.num_frames);
+                    let fl = h3_video_latent_t(fc);
+                    let at = (((fc as f32) / (req.fps.max(1) as f32)) * 40.0).round() as usize;
+                    (fc, fl, at)
+                } else {
+                    (req.num_frames, (req.num_frames.max(td) + td - 1) / td, 0)
+                };
                 let h_lat = height / sd;
                 let w_lat = width / sd;
                 let c = dit.cfg.in_channels;
@@ -412,13 +426,53 @@ impl H3VideoPipeline {
                 let sched = H3Scheduler::new(active_variant, self.scheduler.shift);
                 let sigmas = sched.build_sigmas(steps);
                 let latents = randn_vec(c * f_lat * h_lat * w_lat, seed);
+                let audio_init = if audio_t > 0 {
+                    Some(randn_vec(audio_t * 2 * dit.cfg.audio_in_channels, seed.wrapping_add(1)))
+                } else {
+                    None
+                };
+                let cond_path = req.cond_latent_path.clone().or_else(|| std::env::var("RAD_H3_COND_LATENT").ok());
+                let cond_latent_storage: Option<Vec<f32>> = cond_path.and_then(|p| {
+                    let raw = std::fs::read(&p).ok()?;
+                    let expect = c * h_lat * w_lat * 4;
+                    if raw.len() != expect { return None; }
+                    let mut v = vec![0.0f32; c * h_lat * w_lat];
+                    for (i, ch) in raw.chunks_exact(4).enumerate() {
+                        v[i] = f32::from_le_bytes([ch[0], ch[1], ch[2], ch[3]]);
+                    }
+                    let noise = randn_vec(v.len(), seed);
+                    for (x, n) in v.iter_mut().zip(noise.iter()) {
+                        *x = 0.999 * (*x) + 0.001 * (*n);
+                    }
+                    Some(v)
+                });
                 let uncond = if guidance > 1.01 { Some(vec![0.0f32; txt_len * text_dim]) } else { None };
+                let _ = aligned_frames;
 
                 let t_dit0 = Instant::now();
-                let latents = dit.denoise_latents(
-                    &latents, f_lat, h_lat, w_lat, &txt_emb, uncond.as_deref(), txt_len, &sigmas, guidance,
+                let latents = dit.denoise_latents_fl2va(
+                    &latents,
+                    cond_latent_storage.as_deref().map(|v| (v, 1usize)),
+                    audio_init.as_deref(),
+                    audio_t,
+                    f_lat, h_lat, w_lat, &txt_emb, uncond.as_deref(), txt_len, &sigmas, guidance,
                 )?;
                 let dit_secs = t_dit0.elapsed().as_secs_f64();
+
+                let save_path = req.save_last_latent_path.clone().or_else(|| std::env::var("RAD_H3_SAVE_LAST_LATENT").ok());
+                if let Some(save_p) = save_path {
+                    let mut last_f = vec![0u8; c * h_lat * w_lat * 4];
+                    let hw = h_lat * w_lat;
+                    for ch in 0..c {
+                        let src_off = (ch * f_lat + (f_lat - 1)) * hw;
+                        let dst_off = ch * hw * 4;
+                        for j in 0..hw {
+                            let b = latents[src_off + j].to_le_bytes();
+                            last_f[dst_off + j * 4..dst_off + j * 4 + 4].copy_from_slice(&b);
+                        }
+                    }
+                    let _ = std::fs::write(&save_p, &last_f);
+                }
 
                 let t_vae0 = Instant::now();
                 let (frames, out_w, out_h) = vae.decode_frames(&latents, f_lat, h_lat, w_lat)?;
@@ -471,5 +525,60 @@ mod tests {
         let wav = encode_wav_pcm16(&pcm[..64], 48000, 2);
         assert_eq!(&wav[0..4], b"RIFF");
         assert_eq!(&wav[8..12], b"WAVE");
+    }
+
+    #[test]
+    fn h3_fl2va_schedule_rope_and_vae_math_exact() {
+        assert_eq!(align_h3_frame_count(5), 5);
+        assert_eq!(align_h3_frame_count(49), 56);
+        assert_eq!(align_h3_frame_count(120), 124);
+        assert_eq!(h3_video_latent_t(5), 2);
+        assert_eq!(h3_video_latent_t(56), 17);
+        assert_eq!(h3_video_latent_t(124), 37);
+
+        let s_v = 0.8f32;
+        let s_a = time_shift_sigma(s_v, 12.0, 3.0);
+        let s_back = time_shift_sigma(s_a, 3.0, 12.0);
+        assert!((s_back - s_v).abs() < 1e-5);
+        assert!(s_a < s_v);
+
+        let tbl = [0.0f32, 10.0, 2.0, 20.0, 4.0, 30.0];
+        assert_eq!(dit::lerp_adaln_table(&tbl, 3, 2, 0.0), vec![0.0, 10.0]);
+        assert_eq!(dit::lerp_adaln_table(&tbl, 3, 2, 0.5), vec![2.0, 20.0]);
+        assert_eq!(dit::lerp_adaln_table(&tbl, 3, 2, 1.0), vec![4.0, 30.0]);
+        assert_eq!(dit::lerp_adaln_table(&tbl, 3, 2, 0.25), vec![1.0, 15.0]);
+
+        let perm = vae::build_head_split_half_perm(2, 8, 6, 8, 0);
+        assert_eq!(perm, vec![0, 3, 1, 4, 2, 5, 6, 7, 8, 11, 9, 12, 10, 13, 14, 15]);
+
+        let inv = vec![1.0f32; 16];
+        let (cos, sin) = dit::build_h3_fl2va_rope_3d(4, 0, 2, 2, 4, 4, 128, &inv);
+        let expected_seq = 4 + 4 + 2 * 2 * 2;
+        assert_eq!(cos.len(), expected_seq * 128);
+        assert_eq!(sin.len(), expected_seq * 128);
+        for tok in 0..expected_seq {
+            for j in 96..128 {
+                assert_eq!(cos[tok * 128 + j], 1.0);
+                assert_eq!(sin[tok * 128 + j], 0.0);
+            }
+        }
+
+        let (vcos, vsin) = vae::build_vae_rope_3d_interleaved(2, 2, 2, 5, 64, 48, 100.0);
+        assert_eq!(vcos.len(), (8 + 5) * 64);
+        for suf in 8..13 {
+            for j in 0..64 {
+                assert_eq!(vcos[suf * 64 + j], 1.0);
+                assert_eq!(vsin[suf * 64 + j], 0.0);
+            }
+        }
+
+        let (ys, yl, yo) = vae::split_vae_tiles(448, 256, 64, 16);
+        assert_eq!(ys, vec![0, 192]);
+        assert_eq!(yl, vec![256, 256]);
+        assert_eq!(yo, vec![64]);
+        let (xs, xl, xo) = vae::split_vae_tiles(768, 256, 64, 16);
+        assert_eq!(xs, vec![0, 160, 336, 512]);
+        assert_eq!(xl, vec![256, 256, 256, 256]);
+        assert_eq!(xo, vec![96, 80, 80]);
     }
 }

@@ -1092,10 +1092,10 @@ kernel void mtl_rad_flux_swiglu_to_i8(
     const device float4* g4 = reinterpret_cast<const device float4*>(x + src_base);
     const device float4* u4 = reinterpret_cast<const device float4*>(x + src_base + ulong(p.k));
     device char4* d4 = reinterpret_cast<device char4*>(dst + ulong(m) * ulong(p.k));
-    float4 cache[12];
+    float4 cache[14];
     int n_iter = (k4 + 255) >> 8;
     float mx = 0.0f;
-    if (n_iter <= 12) {
+    if (n_iter <= 14) {
         for (int it = 0; it < n_iter; ++it) {
             int j = it * 256 + int(tid);
             if (j < k4) {
@@ -1126,7 +1126,7 @@ kernel void mtl_rad_flux_swiglu_to_i8(
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
     float inv = sm_inv;
-    if (n_iter <= 12) {
+    if (n_iter <= 14) {
         for (int it = 0; it < n_iter; ++it) {
             int j = it * 256 + int(tid);
             if (j < k4) d4[j] = char4(clamp(rint(cache[it] * inv), -127.0f, 127.0f));
@@ -1777,54 +1777,47 @@ kernel void mtl_rad_flux_adaln_mod_to_i8(
     if (row >= p.seq_len) return;
     int d4 = p.dim >> 2;
     bool is_m2 = (p.eps < 0.0f);
+    bool no_norm = (p.eps == 0.0f);
     const device float4* x4 = reinterpret_cast<const device float4*>(x + ulong(row) * ulong(p.dim));
     const device float4* sh4 = is_m2 ? nullptr : reinterpret_cast<const device float4*>(mod_vec);
     const device float4* sc4 = reinterpret_cast<const device float4*>(is_m2 ? mod_vec : (mod_vec + p.dim));
     device char4* d4_out = reinterpret_cast<device char4*>(dst_i8 + ulong(p.row_off + row) * ulong(p.dim));
-    float4 cache[4];
+    float4 cache[6];
     int n_iter = (d4 + 255) >> 8;
-    float s = 0.0f;
-    float sq = 0.0f;
-    if (n_iter <= 4) {
-        for (int it = 0; it < n_iter; ++it) {
-            int i = it * 256 + int(tid);
-            if (i < d4) {
-                float4 v = x4[i];
-                cache[it] = v;
-                s += (v.x + v.y) + (v.z + v.w);
-                sq += dot(v, v);
-            }
-        }
-    } else {
-        for (int i = int(tid); i < d4; i += 256) {
-            float4 v = x4[i];
-            s += (v.x + v.y) + (v.z + v.w);
-            sq += dot(v, v);
-        }
-    }
-    s = simd_sum(s);
-    sq = simd_sum(sq);
     threadgroup float sm1[8];
     threadgroup float sm2[8];
-    if (lane == 0u) { sm1[sg] = s; sm2[sg] = sq; }
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-    if (tid == 0u) {
-        float t1 = (sm1[0] + sm1[1]) + (sm1[2] + sm1[3]) + (sm1[4] + sm1[5]) + (sm1[6] + sm1[7]);
-        float t2 = (sm2[0] + sm2[1]) + (sm2[2] + sm2[3]) + (sm2[4] + sm2[5]) + (sm2[6] + sm2[7]);
-        float mn = t1 / float(p.dim);
-        float var = fmax(0.0f, t2 / float(p.dim) - mn * mn);
-        sm1[0] = mn;
-        sm2[0] = rsqrt(var + fabs(p.eps));
+    float4 mn4(0.0f);
+    float4 iv4(1.0f);
+    if (!no_norm) {
+        float s = 0.0f;
+        float sq = 0.0f;
+        if (n_iter <= 6) {
+            for (int it = 0; it < n_iter; ++it) {
+                int i = it * 256 + int(tid);
+                if (i < d4) { float4 v = x4[i]; cache[it] = v; s += (v.x + v.y) + (v.z + v.w); sq += dot(v, v); }
+            }
+        } else {
+            for (int i = int(tid); i < d4; i += 256) { float4 v = x4[i]; s += (v.x + v.y) + (v.z + v.w); sq += dot(v, v); }
+        }
+        s = simd_sum(s); sq = simd_sum(sq);
+        if (lane == 0u) { sm1[sg] = s; sm2[sg] = sq; }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (tid == 0u) {
+            float t1 = (sm1[0] + sm1[1]) + (sm1[2] + sm1[3]) + (sm1[4] + sm1[5]) + (sm1[6] + sm1[7]);
+            float t2 = (sm2[0] + sm2[1]) + (sm2[2] + sm2[3]) + (sm2[4] + sm2[5]) + (sm2[6] + sm2[7]);
+            float mn = t1 / float(p.dim);
+            sm1[0] = mn;
+            sm2[0] = rsqrt(fmax(0.0f, t2 / float(p.dim) - mn * mn) + fabs(p.eps));
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        mn4 = float4(sm1[0]); iv4 = float4(sm2[0]);
     }
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-    float4 mn4(sm1[0]);
-    float4 iv4(sm2[0]);
     float mx = 0.0f;
-    if (n_iter <= 4) {
+    if (n_iter <= 6) {
         for (int it = 0; it < n_iter; ++it) {
             int i = it * 256 + int(tid);
             if (i < d4) {
-                float4 nh = (cache[it] - mn4) * iv4;
+                float4 nh = no_norm ? x4[i] : ((cache[it] - mn4) * iv4);
                 float4 yv = is_m2 ? (nh * (float4(1.0f) + sc4[i])) : fma(nh, float4(1.0f) + sc4[i], sh4[i]);
                 cache[it] = yv;
                 float4 av = fabs(yv);
@@ -1833,7 +1826,7 @@ kernel void mtl_rad_flux_adaln_mod_to_i8(
         }
     } else {
         for (int i = int(tid); i < d4; i += 256) {
-            float4 nh = (x4[i] - mn4) * iv4;
+            float4 nh = no_norm ? x4[i] : ((x4[i] - mn4) * iv4);
             float4 yv = is_m2 ? (nh * (float4(1.0f) + sc4[i])) : fma(nh, float4(1.0f) + sc4[i], sh4[i]);
             float4 av = fabs(yv);
             mx = fmax(mx, fmax(fmax(av.x, av.y), fmax(av.z, av.w)));
@@ -1849,14 +1842,14 @@ kernel void mtl_rad_flux_adaln_mod_to_i8(
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
     float inv_q = sm2[0];
-    if (n_iter <= 4) {
+    if (n_iter <= 6) {
         for (int it = 0; it < n_iter; ++it) {
             int i = it * 256 + int(tid);
             if (i < d4) d4_out[i] = char4(clamp(rint(cache[it] * inv_q), -127.0f, 127.0f));
         }
     } else {
         for (int i = int(tid); i < d4; i += 256) {
-            float4 nh = (x4[i] - mn4) * iv4;
+            float4 nh = no_norm ? x4[i] : ((x4[i] - mn4) * iv4);
             float4 yv = fma(nh, float4(1.0f) + sc4[i], sh4[i]);
             d4_out[i] = char4(clamp(rint(yv * inv_q), -127.0f, 127.0f));
         }
@@ -1942,10 +1935,10 @@ kernel void mtl_rad_flux_swiglu_f16_to_i8(
     const device half4* g4 = reinterpret_cast<const device half4*>(x + src_base);
     const device half4* u4 = reinterpret_cast<const device half4*>(x + src_base + ulong(p.k));
     device char4* d4 = reinterpret_cast<device char4*>(dst + ulong(m) * ulong(p.k));
-    float4 cache[12];
+    float4 cache[14];
     int n_iter = (k4 + 255) >> 8;
     float mx = 0.0f;
-    if (n_iter <= 12) {
+    if (n_iter <= 14) {
         for (int it = 0; it < n_iter; ++it) {
             int j = it * 256 + int(tid);
             if (j < k4) {
@@ -1976,7 +1969,7 @@ kernel void mtl_rad_flux_swiglu_f16_to_i8(
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
     float inv = sm_inv;
-    if (n_iter <= 12) {
+    if (n_iter <= 14) {
         for (int it = 0; it < n_iter; ++it) {
             int j = it * 256 + int(tid);
             if (j < k4) d4[j] = char4(clamp(rint(cache[it] * inv), -127.0f, 127.0f));

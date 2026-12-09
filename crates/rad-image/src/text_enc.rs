@@ -458,4 +458,54 @@ mod tests {
         let sp = tok.encode("<|im_start|>4096", false).unwrap();
         assert_eq!(sp.get_ids(), &[11, 0, 1, 2, 3]);
     }
+
+    #[test]
+    fn gguf_pre_tokenizer_supports_llama3_and_deepseek() {
+        for pre in ["llama3", "deepseek-v3", "qwen2"] {
+            let mut buf = Vec::new();
+            buf.extend_from_slice(b"GGUF");
+            write_u32(&mut buf, 3);
+            write_u64(&mut buf, 0);
+            write_u64(&mut buf, 4);
+
+            write_str(&mut buf, "tokenizer.ggml.pre");
+            write_u32(&mut buf, 8);
+            write_str(&mut buf, pre);
+
+            let vocab = ["hello", "\u{0120}world", "\u{0120}", "world", "123", "1", "2", "3"];
+            write_str(&mut buf, "tokenizer.ggml.tokens");
+            write_u32(&mut buf, 9);
+            write_u32(&mut buf, 8);
+            write_u64(&mut buf, vocab.len() as u64);
+            for t in vocab {
+                write_str(&mut buf, t);
+            }
+
+            let merges = ["\u{0120} world"];
+            write_str(&mut buf, "tokenizer.ggml.merges");
+            write_u32(&mut buf, 9);
+            write_u32(&mut buf, 8);
+            write_u64(&mut buf, merges.len() as u64);
+            for m in merges {
+                write_str(&mut buf, m);
+            }
+
+            let types = [1i32; 8];
+            write_str(&mut buf, "tokenizer.ggml.token_type");
+            write_u32(&mut buf, 9);
+            write_u32(&mut buf, 5);
+            write_u64(&mut buf, types.len() as u64);
+            for ty in types {
+                buf.extend_from_slice(&ty.to_le_bytes());
+            }
+
+            let path = std::env::temp_dir().join(format!("rad_test_{pre}_pre.gguf"));
+            std::fs::write(&path, &buf).unwrap();
+            let tok = load_tokenizer_from_gguf(&path).unwrap();
+            let _ = std::fs::remove_file(&path);
+
+            let enc = tok.encode("hello world", false).unwrap();
+            assert_eq!(tok.decode(enc.get_ids(), false).unwrap(), "hello world");
+        }
+    }
 }

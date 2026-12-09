@@ -34,6 +34,22 @@ extern "C" __global__ void rad_flux_adaln_mod_k(
     float* yr = y + (size_t)row * dim;
     __shared__ float sm[8];
     int no_shift = (mode == 2);
+    if (mode == 3 || mode == 4) {
+        if ((dim & 3) == 0) {
+            const float4* x4 = reinterpret_cast<const float4*>(xr);
+            const float4* sh4 = reinterpret_cast<const float4*>(mod_vec);
+            const float4* sc4 = reinterpret_cast<const float4*>(mod_vec + dim);
+            float4* y4 = reinterpret_cast<float4*>(yr);
+            int d4 = dim >> 2;
+            for (int i = tid; i < d4; i += 256) {
+                float4 v = x4[i], sc = sc4[i], sh = sh4[i];
+                y4[i] = make_float4(fmaf(v.x, 1.0f + sc.x, sh.x), fmaf(v.y, 1.0f + sc.y, sh.y), fmaf(v.z, 1.0f + sc.z, sh.z), fmaf(v.w, 1.0f + sc.w, sh.w));
+            }
+        } else {
+            for (int i = tid; i < dim; i += 256) yr[i] = fmaf(xr[i], 1.0f + mod_vec[dim + i], mod_vec[i]);
+        }
+        return;
+    }
     int shift_off = (mode == 0) ? 0 : dim;
     int scale_off = (mode == 0) ? dim : 0;
     if ((dim & 3) == 0 && (dim >> 2) <= 1024) {

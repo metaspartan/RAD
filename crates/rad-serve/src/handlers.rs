@@ -17,6 +17,11 @@ use crate::prompt::{apply_tool_loop_guard, canonical_tool_sig, convert_anthropic
 use crate::scheduler::{collect_job, collect_job_ext};
 use crate::types::*;
 
+pub(crate) fn next_default_seed(now_secs: u64) -> u64 {
+    let seq = REQ_SEQ.fetch_add(1, Ordering::Relaxed);
+    now_secs.wrapping_mul(0x9e3779b97f4a7c15) ^ seq.wrapping_mul(0xbf58476d1ce4e5b9)
+}
+
 fn max_tool_calls_per_turn() -> usize {
     std::env::var("RAD_MAX_TOOL_CALLS_PER_TURN")
         .ok()
@@ -319,10 +324,7 @@ pub(crate) async fn chat_completions(
     let initial_thinking = enable_thinking && !json_grammar;
     let include_usage = req.stream_options.as_ref().and_then(|o| o.include_usage).unwrap_or(false);
     let stop_seqs: Vec<String> = req.stop.map(|s| s.into_vec()).unwrap_or_default();
-    let base_seed = req.seed.unwrap_or_else(|| {
-        let seq = REQ_SEQ.fetch_add(1, Ordering::Relaxed);
-        now_unix().wrapping_mul(0x9e3779b97f4a7c15) ^ seq.wrapping_mul(0xbf58476d1ce4e5b9)
-    });
+    let base_seed = req.seed.unwrap_or_else(|| next_default_seed(now_unix()));
     let extra_pen = req.presence_penalty.unwrap_or(0.0).max(req.frequency_penalty.unwrap_or(0.0)).clamp(0.0, 2.0);
     let eff_rep = req.repetition_penalty.unwrap_or_else(|| if extra_pen > 1e-4 { 1.0 + 0.15 * extra_pen } else { 1.0 });
     let (loop_repeats, blocked_sigs) = if st.arch_kind == rad_core::ArchKind::Inkling2 {
@@ -1859,5 +1861,22 @@ pub(crate) async fn handle_ws(mut socket: WebSocket, st: Arc<AppState>) {
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::collections::HashSet;
+
+    #[test]
+    fn concurrent_same_second_default_seeds_never_collide() {
+        let fixed_ts = 1_765_000_000u64;
+        let mut seen = HashSet::with_capacity(2000);
+        for _ in 0..2000 {
+            let s = next_default_seed(fixed_ts);
+            assert!(seen.insert(s), "duplicate default seed generated: {s}");
+        }
+        assert_eq!(seen.len(), 2000);
     }
 }

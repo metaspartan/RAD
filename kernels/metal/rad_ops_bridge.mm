@@ -239,6 +239,9 @@ static Xf16Slot* find_xf16_slot_entry(const void* xq) {
 extern "C" void rad_mtl_set_flux_i8(int v) { g_flux_i8_mode = v; }
 extern "C" int rad_mtl_get_flux_i8(void) { return g_flux_i8_mode; }
 extern "C" void rad_mtl_set_flux_f16_tag(const void* ptr) { g_flux_f16_tag = ptr; }
+extern "C" int rad_mtl_peek_flux_f16_tag(const void* ptr) {
+    return (g_flux_f16_tag != nullptr && g_flux_f16_tag == ptr) ? 1 : 0;
+}
 extern "C" int rad_mtl_consume_flux_f16_tag(const void* ptr) {
     if (g_flux_f16_tag != nullptr && g_flux_f16_tag == ptr) { g_flux_f16_tag = nullptr; return 1; }
     return 0;
@@ -277,8 +280,11 @@ static void* find_xf16_slot(const void* xq) {
 extern "C" void* rad_mtl_alloc_xf16_slot(const void* xq, size_t need) { return alloc_xf16_slot(xq, need); }
 extern "C" void* rad_mtl_find_xf16_slot(const void* xq) { return find_xf16_slot(xq); }
 extern "C" int rad_mtl_is_tp_q4(const void* w) { return g_tp_q4.count(w) > 0 ? 1 : 0; }
+extern "C" int rad_mtl_q8_direct_i8_prefill(hipStream_t s, const uint8_t* w, void* xi8, void* sx, float* y, int n, int k, int b);
+extern "C" int rad_mtl_has_q8_direct_i8(void);
+extern "C" void rad_mtl_clear_q8_direct_i8(void);
 extern "C" int rad_mtl_has_tp_q4(void) {
-    return (!g_tp_q4.empty() || !g_q8_to_tp_cache.empty()) ? 1 : 0;
+    return (!g_tp_q4.empty() || !g_q8_to_tp_cache.empty() || rad_mtl_has_q8_direct_i8()) ? 1 : 0;
 }
 extern "C" void rad_mtl_invalidate_xf16(const void* xq) {
     for (int i = 0; i < 16; ++i) {
@@ -774,6 +780,13 @@ int rad_gemm_q8_0_sudot4(hipStream_t s, const uint8_t* w, const void* xq, float*
     if (rad_mtl_has_nax() && (n & 31) == 0 && (k & 31) == 0 && n >= 32) {
         void* xh = (b >= 2) ? find_xf16_slot(xq) : nullptr;
         if (n >= 100000 && rad_mtl_try_q6_lm_head(s, w, xq, xh, y, n, k, b)) return 0;
+        if (xh != nullptr && ((g_flux_i8_mode != 0 && b >= 64) || (prefill_i8_enabled() && b >= 256)) && (k & 63) == 0 && (n & 63) == 0) {
+            if (Xf16Slot* slot = find_xf16_slot_entry(xq)) {
+                void *xi8_p = nullptr, *sx_p = nullptr;
+                ensure_slot_i8(s, slot, xh, k, b, xi8_p, sx_p);
+                return rad_mtl_q8_direct_i8_prefill(s, w, xi8_p, sx_p, y, n, k, b);
+            }
+        }
         void* wtp = get_cached_q8_tp(w, n, k);
         if (b == 1) {
             const void* tbufs[3] = {wtp, xq, y};
@@ -1953,5 +1966,6 @@ void rad_bridge_cache_clear() {
     g_bf16_to_f16_cache.clear();
     for (auto& kv : g_q8_to_tp_cache) if (kv.second) hipFree(kv.second);
     g_q8_to_tp_cache.clear();
+    rad_mtl_clear_q8_direct_i8();
 }
 }

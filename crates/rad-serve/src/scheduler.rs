@@ -1684,7 +1684,8 @@ mod tests {
         assert_eq!(prefill_tail_bucket(97), 128);
         assert_eq!(ngram_bucket_len(10), 8);
         assert_eq!(ngram_bucket_len(64), 64);
-        assert_eq!(ngram_bucket_len(200), 128);
+        assert_eq!(ngram_bucket_len(200), 192);
+        assert_eq!(ngram_bucket_len(600), 512);
     }
 
     #[test]

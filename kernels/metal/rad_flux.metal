@@ -33,14 +33,19 @@ kernel void mtl_rad_flux_adaln_mod(
     int row = int(gid);
     if (row >= p.seq_len) return;
     int no_shift = (p.mode == 2);
-    int shift_off = (p.mode == 0) ? 0 : p.dim;
-    int scale_off = (p.mode == 0) ? p.dim : 0;
+    int no_norm = (p.mode == 3 || p.mode == 4);
+    int shift_off = (p.mode == 0 || no_norm) ? 0 : p.dim;
+    int scale_off = (p.mode == 0 || no_norm) ? p.dim : 0;
     if ((p.dim & 3) == 0) {
         int d4 = p.dim >> 2;
         const device float4* x4 = reinterpret_cast<const device float4*>(x + ulong(row) * ulong(p.dim));
         device float4* y4 = reinterpret_cast<device float4*>(y + ulong(row) * ulong(p.dim));
         const device float4* sc4 = reinterpret_cast<const device float4*>(mod_vec + scale_off);
         const device float4* sh4 = no_shift ? sc4 : reinterpret_cast<const device float4*>(mod_vec + shift_off);
+        if (no_norm) {
+            for (int i = int(tid); i < d4; i += 256) y4[i] = fma(x4[i], float4(1.0f) + sc4[i], sh4[i]);
+            return;
+        }
         float s = 0.0f;
         float sq = 0.0f;
         for (int i = int(tid); i < d4; i += 256) {
@@ -955,15 +960,16 @@ kernel void mtl_rad_flux_qkv_to_sage(
         }
         return;
     }
+    bool in_dh = (int(lane) < (p.dh >> 2));
     int stride_tok = p.n_head * p.dh;
     ulong src_off = ulong(tok) * ulong(stride_tok) + ulong(h * p.dh) + ulong(lane) * 4ul;
     if (which == 2) {
-        float4 fv = *reinterpret_cast<device const float4*>(v_in + src_off);
+        float4 fv = in_dh ? *reinterpret_cast<device const float4*>(v_in + src_off) : float4(0.0f);
         *reinterpret_cast<device half4*>(v_h16 + ho) = half4(fv);
         return;
     }
     device const float* src = (which == 0) ? q_in : k_in;
-    float4 fv = *reinterpret_cast<device const float4*>(src + src_off);
+    float4 fv = in_dh ? *reinterpret_cast<device const float4*>(src + src_off) : float4(0.0f);
     float4 av = fabs(fv);
     float mx = simd_max(fmax(fmax(av.x, av.y), fmax(av.z, av.w)));
     float s = mx * (1.0f / 127.0f);

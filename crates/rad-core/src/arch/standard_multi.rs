@@ -287,12 +287,12 @@ impl StandardLlm {
     pub(super) fn multi_head_x_ptr(&self) -> *const f32 {
         let skip_out_norm = self.hc.as_ref().map(|h| h.out_norm.is_some()).unwrap_or(false);
         let from_proj = self.multi.as_ref().map(|m| m.logits_from_proj_out).unwrap_or(false);
-        let base_head_ptr = if skip_out_norm {
-            if from_proj { self.proj_out.ptr as *const f32 } else { self.cur.ptr as *const f32 }
-        } else {
-            self.norm_buf.ptr as *const f32
-        };
-        if self.rot_lm_head && self.hadamard.is_some() { self.rot_buf.ptr as *const f32 } else { base_head_ptr }
+        match crate::arch::lm_screen::select_head_x_source(skip_out_norm, from_proj, self.rot_lm_head, self.hadamard.is_some()) {
+            crate::arch::lm_screen::HeadXSource::Cur => self.cur.ptr as *const f32,
+            crate::arch::lm_screen::HeadXSource::ProjOut => self.proj_out.ptr as *const f32,
+            crate::arch::lm_screen::HeadXSource::NormBuf => self.norm_buf.ptr as *const f32,
+            crate::arch::lm_screen::HeadXSource::RotBuf => self.rot_buf.ptr as *const f32,
+        }
     }
 
     pub(super) fn materialize_logits_multi_if_screened(&mut self) -> Result<()> {

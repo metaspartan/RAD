@@ -4,6 +4,50 @@ use crate::arch::standard::StandardLlm;
 use crate::ops;
 use crate::weights::{dev_copy_to_host, LinearFormat};
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum HeadXSource {
+    Cur,
+    ProjOut,
+    NormBuf,
+    RotBuf,
+}
+
+pub(crate) fn select_head_x_source(
+    skip_out_norm: bool,
+    from_proj: bool,
+    rot_lm_head: bool,
+    has_hadamard: bool,
+) -> HeadXSource {
+    if rot_lm_head && has_hadamard {
+        HeadXSource::RotBuf
+    } else if skip_out_norm {
+        if from_proj { HeadXSource::ProjOut } else { HeadXSource::Cur }
+    } else {
+        HeadXSource::NormBuf
+    }
+}
+
+pub(crate) fn same_sample_cfg(
+    a: Option<(f32, i32, f32, f32, u64)>,
+    c: Option<(f32, i32, f32, f32, u64)>,
+) -> bool {
+    match (a, c) {
+        (None, None) => true,
+        (Some((t1, k1, p1, m1, s1)), Some((t2, k2, p2, m2, s2))) => {
+            t1.to_bits() == t2.to_bits()
+                && k1 == k2
+                && p1.to_bits() == p2.to_bits()
+                && m1.to_bits() == m2.to_bits()
+                && s1 == s2
+        }
+        _ => false,
+    }
+}
+
+pub(crate) fn all_sample_cfgs_uniform(cfgs: &[Option<(f32, i32, f32, f32, u64)>]) -> bool {
+    cfgs.windows(2).all(|w| same_sample_cfg(w[0], w[1]))
+}
+
 impl StandardLlm {
     pub fn tok_embd_ptr(&self) -> usize {
         self.tok_embd.ptr as usize
@@ -262,15 +306,11 @@ impl StandardLlm {
 
     pub(super) fn verify_head_x_ptr(&self) -> *const f32 {
         let skip_out_norm = self.hc.as_ref().map(|h| h.out_norm.is_some()).unwrap_or(false);
-        let base = if skip_out_norm {
-            self.cur.ptr as *const f32
-        } else {
-            self.norm_buf.ptr as *const f32
-        };
-        if self.rot_lm_head && self.hadamard.is_some() {
-            self.rot_buf.ptr as *const f32
-        } else {
-            base
+        match select_head_x_source(skip_out_norm, false, self.rot_lm_head, self.hadamard.is_some()) {
+            HeadXSource::Cur => self.cur.ptr as *const f32,
+            HeadXSource::ProjOut => self.proj_out.ptr as *const f32,
+            HeadXSource::NormBuf => self.norm_buf.ptr as *const f32,
+            HeadXSource::RotBuf => self.rot_buf.ptr as *const f32,
         }
     }
 
@@ -387,16 +427,7 @@ impl StandardLlm {
         let n_embd = self.cfg.n_embd;
         let n_embd_i = n_embd as i32;
         let max_ch = if b >= 17 { 64usize } else { 16usize };
-        let same_params = |a: Option<(f32, i32, f32, f32, u64)>, c: Option<(f32, i32, f32, f32, u64)>| -> bool {
-            match (a, c) {
-                (None, None) => true,
-                (Some((t1, k1, p1, m1, s1)), Some((t2, k2, p2, m2, s2))) => {
-                    t1.to_bits() == t2.to_bits() && k1 == k2 && p1.to_bits() == p2.to_bits() && m1.to_bits() == m2.to_bits() && s1 == s2
-                }
-                _ => false,
-            }
-        };
-        let uniform = sample_cfgs.windows(2).all(|w| same_params(w[0], w[1]));
+        let uniform = all_sample_cfgs_uniform(sample_cfgs);
         if uniform {
             let (temp, top_k, top_p, min_p, seed0) = sample_cfgs[0].unwrap_or((0.0, 0, 1.0, 0.0, 0));
             let mut r_off = 0usize;
@@ -485,5 +516,39 @@ impl StandardLlm {
             return true;
         }
         false
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sample_cfg_uniformity_respects_distinct_seeds_and_params() {
+        let a = Some((0.7f32, 40i32, 0.95f32, 0.05f32, 1001u64));
+        let b = Some((0.7f32, 40i32, 0.95f32, 0.05f32, 1002u64));
+        assert!(same_sample_cfg(a, a));
+        assert!(same_sample_cfg(None, None));
+        assert!(!same_sample_cfg(a, b));
+        assert!(!same_sample_cfg(a, None));
+        assert!(!same_sample_cfg(a, Some((0.8f32, 40i32, 0.95f32, 0.05f32, 1001u64))));
+        assert!(!same_sample_cfg(a, Some((0.7f32, 20i32, 0.95f32, 0.05f32, 1001u64))));
+        assert!(!same_sample_cfg(a, Some((0.7f32, 40i32, 0.90f32, 0.05f32, 1001u64))));
+        assert!(!same_sample_cfg(a, Some((0.7f32, 40i32, 0.95f32, 0.10f32, 1001u64))));
+        assert!(all_sample_cfgs_uniform(&[None, None, None]));
+        assert!(all_sample_cfgs_uniform(&[a, a]));
+        assert!(!all_sample_cfgs_uniform(&[a, b]));
+        assert!(!all_sample_cfgs_uniform(&[None, a]));
+    }
+
+    #[test]
+    fn head_x_source_handles_proj_out_skip_norm_and_hadamard() {
+        assert_eq!(select_head_x_source(false, false, false, false), HeadXSource::NormBuf);
+        assert_eq!(select_head_x_source(false, true, false, false), HeadXSource::NormBuf);
+        assert_eq!(select_head_x_source(true, false, false, false), HeadXSource::Cur);
+        assert_eq!(select_head_x_source(true, true, false, false), HeadXSource::ProjOut);
+        assert_eq!(select_head_x_source(true, true, true, false), HeadXSource::ProjOut);
+        assert_eq!(select_head_x_source(true, true, true, true), HeadXSource::RotBuf);
+        assert_eq!(select_head_x_source(false, false, true, true), HeadXSource::RotBuf);
     }
 }
