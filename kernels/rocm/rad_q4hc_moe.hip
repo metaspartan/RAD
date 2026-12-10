@@ -845,19 +845,22 @@ extern "C" __global__ void rad_llm_moe_gu_act_grouped_smallb_q4_0_k(
         return;
     }
     __shared__ q8_1_blk_qm sm_x[8][32];
+    __shared__ int sm_prs[8];
+    __shared__ int sm_toks[8];
     for (int cur = p0; cur < p1; cur += 8) {
         int cnt = min(8, p1 - cur);
-        int prs[8], toks[8];
-        for (int c = 0; c < cnt; ++c) {
-            prs[c] = d_exp_pairs[cur + c];
-            toks[c] = prs[c] / topk;
+        if (tid < cnt) {
+            int pr = d_exp_pairs[cur + tid];
+            sm_prs[tid] = pr;
+            sm_toks[tid] = pr / topk;
         }
+        __syncthreads();
         float ag0[8], ag1[8], au0[8], au1[8];
 #pragma unroll
         for (int c = 0; c < 8; ++c) { ag0[c] = 0.0f; ag1[c] = 0.0f; au0[c] = 0.0f; au1[c] = 0.0f; }
         for (int b0 = 0; b0 < nblk; b0 += 32) {
             int bi = b0 + lane;
-            if (wid < cnt && bi < nblk) sm_x[wid][lane] = xq[(size_t)toks[wid] * nblk + bi];
+            if (wid < cnt && bi < nblk) sm_x[wid][lane] = xq[(size_t)sm_toks[wid] * nblk + bi];
             __syncthreads();
             if (bi < nblk) {
                 uint4 gv0 = gq0[bi], uv0 = uq0[bi], gv1 = gq1[bi], uv1 = uq1[bi];
@@ -871,7 +874,9 @@ extern "C" __global__ void rad_llm_moe_gu_act_grouped_smallb_q4_0_k(
                 int32_t g1_4 = (int32_t)((gv1.x >> 4) & 0x0F0F0F0Fu), g1_5 = (int32_t)((gv1.y >> 4) & 0x0F0F0F0Fu), g1_6 = (int32_t)((gv1.z >> 4) & 0x0F0F0F0Fu), g1_7 = (int32_t)((gv1.w >> 4) & 0x0F0F0F0Fu);
                 int32_t u1_0 = (int32_t)(uv1.x & 0x0F0F0F0Fu), u1_1 = (int32_t)(uv1.y & 0x0F0F0F0Fu), u1_2 = (int32_t)(uv1.z & 0x0F0F0F0Fu), u1_3 = (int32_t)(uv1.w & 0x0F0F0F0Fu);
                 int32_t u1_4 = (int32_t)((uv1.x >> 4) & 0x0F0F0F0Fu), u1_5 = (int32_t)((uv1.y >> 4) & 0x0F0F0F0Fu), u1_6 = (int32_t)((uv1.z >> 4) & 0x0F0F0F0Fu), u1_7 = (int32_t)((uv1.w >> 4) & 0x0F0F0F0Fu);
-                for (int c = 0; c < cnt; ++c) {
+#pragma unroll
+                for (int c = 0; c < 8; ++c) {
+                    if (c >= cnt) break;
                     q8_1_blk_qm xb = sm_x[c][lane];
                     const int32_t* xqi = reinterpret_cast<const int32_t*>(xb.q);
                     int32_t sg0 = 0, su0 = 0, sg1 = 0, su1 = 0;
@@ -900,7 +905,9 @@ extern "C" __global__ void rad_llm_moe_gu_act_grouped_smallb_q4_0_k(
             }
             __syncthreads();
         }
-        for (int c = 0; c < cnt; ++c) {
+#pragma unroll
+        for (int c = 0; c < 8; ++c) {
+            if (c >= cnt) break;
             float vg0 = w_warp_sum32(ag0[c]), vu0 = w_warp_sum32(au0[c]);
             float vg1 = w_warp_sum32(ag1[c]), vu1 = w_warp_sum32(au1[c]);
             if (lane == 0) {
@@ -912,7 +919,7 @@ extern "C" __global__ void rad_llm_moe_gu_act_grouped_smallb_q4_0_k(
         if (wid < cnt) {
             float g = sm_g[wid][lane], u = sm_u[wid][lane];
             float act = (act_kind == 1) ? (0.5f * g * (1.0f + tanhf(0.7978845608f * (g + 0.044715f * g * g * g)))) : (g / (1.0f + __expf(-g)));
-            qm_store_q8_1_warp(act_q8 + (size_t)prs[wid] * ff_nblk + n_tile, (row_base + lane < n_ff) ? (act * u) : 0.0f, lane);
+            qm_store_q8_1_warp(act_q8 + (size_t)sm_prs[wid] * ff_nblk + n_tile, (row_base + lane < n_ff) ? (act * u) : 0.0f, lane);
         }
         __syncthreads();
     }
@@ -1476,7 +1483,7 @@ int rad_llm_moe_gu_act_grouped_q4_0(hipStream_t s, const uint8_t* w_gate_exps, c
         return rad_rocm_moe_gu_act_grouped_wmma(s, w_gate_exps, w_up_exps, xq, d_act_exps, d_exp_offsets, d_exp_pairs, d_n_act, act_q8, n_ff, k_dim, topk, n_exp, total_pairs, act_kind);
     }
     int gy = (n_exp < total_pairs) ? n_exp : total_pairs;
-    if (b_tok <= 8) {
+    if (b_tok <= 16) {
         rad_llm_moe_gu_act_grouped_smallb_q4_0_k<<<dim3((n_ff + 31) / 32, gy), dim3(512), 0, s>>>(
             w_gate_exps, w_up_exps, reinterpret_cast<const q8_1_blk_qm*>(xq),
             d_act_exps, d_exp_offsets, d_exp_pairs, d_n_act,

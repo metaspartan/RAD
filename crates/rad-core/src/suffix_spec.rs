@@ -81,7 +81,7 @@ impl AdaptiveSuffixStats {
         let k = pos.min(SUFFIX_MAX_K - 1);
         let acc = self.counts[b][k][0] as f32;
         let obs = self.counts[b][k][1] as f32;
-        (acc + 1.0) / (obs + 2.0)
+        (acc + 5.0) / (obs + 6.0)
     }
 
     pub fn trim_draft(&self, bucket: usize, raw_len: usize, min_surv: f32) -> (usize, f32) {
@@ -475,7 +475,7 @@ impl SuffixIndex {
         }
     }
 
-    fn match_local(&self, max_len: usize) -> Option<(usize, Vec<i32>)> {
+    pub(crate) fn match_local(&self, max_len: usize) -> Option<(usize, Vec<i32>)> {
         let n = self.tokens.len();
         if n < 3 || max_len == 0 {
             return None;
@@ -645,5 +645,17 @@ mod tests {
         }
         let (kept, _) = stats.trim_draft(2, 8, 0.25);
         assert!(kept <= 2);
+    }
+
+    #[test]
+    fn suffix_adaptive_cold_start_fires_at_ubtree_thresholds() {
+        let mut si = SuffixIndex::new();
+        let prompt = vec![10, 20, 30, 40, 50, 60, 70, 80, 90, 100, 110, 120, 10, 20, 30, 40];
+        si.index_prompt(&prompt);
+        let stats = AdaptiveSuffixStats::new();
+        let d = si.propose_adaptive(None, &stats, 15, 4, 0.20, 2.2).unwrap();
+        assert_eq!(d.match_len, 4);
+        assert!(d.tokens.len() >= 7);
+        assert!(d.expected_accepted >= 2.2);
     }
 }

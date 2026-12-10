@@ -36,7 +36,7 @@ __device__ __forceinline__ int32_t pack4_i8(int8_t a, int8_t b, int8_t c, int8_t
 
 __device__ __forceinline__ float s_warp_sum32(float v) {
 #pragma unroll
-    for (int off = 16; off > 0; off >>= 1) v += __shfl_down(v, off, 32);
+    for (int off = 16; off > 0; off >>= 1) v += __shfl_xor(v, off, 32);
     return v;
 }
 
@@ -60,7 +60,7 @@ __device__ __forceinline__ float s_warp_sum4(float v) {
 
 __device__ __forceinline__ float s_warp_max32(float v) {
 #pragma unroll
-    for (int off = 16; off > 0; off >>= 1) v = fmaxf(v, __shfl_down(v, off, 32));
+    for (int off = 16; off > 0; off >>= 1) v = fmaxf(v, __shfl_xor(v, off, 32));
     return v;
 }
 

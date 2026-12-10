@@ -323,15 +323,24 @@ __global__ void rad_q2u_screen_topk_lv_k(
     }
 
     __shared__ q8_1_blk smx[NT][32];
+    uint2 q0_cur = (lane < nblk) ? wq0[lane] : make_uint2(0, 0);
+    uint2 q1_cur = (lane < nblk) ? wq1[lane] : make_uint2(0, 0);
+    float d0_cur = (lane < nblk) ? __half2float(wd0[lane]) : 0.0f;
+    float d1_cur = (lane < nblk) ? __half2float(wd1[lane]) : 0.0f;
     for (int b0 = 0; b0 < nblk; b0 += 32) {
         int bi = b0 + lane;
+        int bi_n = b0 + 32 + lane;
         for (int m = wid; m < NT; m += 16) {
             if (bi < nblk) smx[m][lane] = Xq[(size_t)m * nblk + bi];
         }
         __syncthreads();
+        uint2 q0_nxt = (bi_n < nblk) ? wq0[bi_n] : make_uint2(0, 0);
+        uint2 q1_nxt = (bi_n < nblk) ? wq1[bi_n] : make_uint2(0, 0);
+        float d0_nxt = (bi_n < nblk) ? __half2float(wd0[bi_n]) : 0.0f;
+        float d1_nxt = (bi_n < nblk) ? __half2float(wd1[bi_n]) : 0.0f;
         if (bi < nblk) {
-            uint2 q0 = wq0[bi], q1 = wq1[bi];
-            float d0 = __half2float(wd0[bi]), d1 = __half2float(wd1[bi]);
+            uint2 q0 = q0_cur, q1 = q1_cur;
+            float d0 = d0_cur, d1 = d1_cur;
             int32_t a0_0 = (int32_t)(q0.x & 0x03030303u), a0_1 = (int32_t)((q0.x >> 2) & 0x03030303u);
             int32_t a0_2 = (int32_t)((q0.x >> 4) & 0x03030303u), a0_3 = (int32_t)((q0.x >> 6) & 0x03030303u);
             int32_t a0_4 = (int32_t)(q0.y & 0x03030303u), a0_5 = (int32_t)((q0.y >> 2) & 0x03030303u);
@@ -365,6 +374,7 @@ __global__ void rad_q2u_screen_topk_lv_k(
                 a1[m] = fmaf(d1 * xb.d, (float)(s1a + s1b) - x15, a1[m]);
             }
         }
+        q0_cur = q0_nxt; q1_cur = q1_nxt; d0_cur = d0_nxt; d1_cur = d1_nxt;
         __syncthreads();
     }
 

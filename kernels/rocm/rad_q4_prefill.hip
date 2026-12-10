@@ -1493,7 +1493,11 @@ extern "C" int rad_llm_hc_down_silu_inject_q4(hipStream_t s, const uint8_t* w_do
     const w_q8_1_blk* xqp = reinterpret_cast<const w_q8_1_blk*>(xq);
     w_q8_1_blk* q8p = reinterpret_cast<w_q8_1_blk*>(q8_out);
     int n_tiles = (n_act + 31) / 32;
-    if (b >= 1 && b <= 8 && n_tiles < 32 && k_dim >= 2048) {
+    if (b >= 4 && b <= 16) {
+        rad_llm_hc_down_silu_inject_q4_k<<<dim3(n_tiles, b), dim3(512), 0, s>>>(w_down, xqp, q8p, inject_g, n_out, low_rank, k_dim, hc_mult, b, fused_inject);
+        return 0;
+    }
+    if (b >= 1 && b <= 3 && n_tiles < 32 && k_dim >= 2048) {
         int n_splits = (k_dim >= 4096) ? 8 : 4;
         size_t need_p = (size_t)b * (size_t)n_splits * (size_t)n_act * sizeof(float);
         if (need_p > g_rocm_hcd_part_cap) {

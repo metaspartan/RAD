@@ -859,7 +859,14 @@ impl UBTreeDrafter {
 
     pub fn propose_suffix(&self, anchor_tok: i32, max_len: usize) -> Option<UBTreeProposal> {
         let cap = max_len.clamp(1, 15);
-        let suf = self.suffix.propose(cap)?;
+        let (mlen, mut suf) = self.suffix.match_local(cap)?;
+        let min_m = if self.df2_selector.is_some() { 4 } else { 3 };
+        if mlen < min_m || suf.len() < 2 {
+            return None;
+        }
+        if self.df2_selector.is_some() && mlen <= 5 && suf.len() > 7 {
+            suf.truncate(7);
+        }
         let n = 1 + suf.len();
         let mut tokens = Vec::with_capacity(n);
         tokens.push(anchor_tok);
@@ -878,7 +885,10 @@ impl UBTreeDrafter {
         max_len: usize,
     ) -> Option<UBTreeProposal> {
         let cap = max_len.clamp(1, 15);
-        let draft = self.suffix.propose_adaptive(corpus, stats, cap, 4, 0.20, 2.2)?;
+        let mut draft = self.suffix.propose_adaptive(corpus, stats, cap, 4, 0.20, 2.2)?;
+        if self.df2_selector.is_some() && draft.match_len <= 5 && draft.tokens.len() > 7 {
+            draft.tokens.truncate(7);
+        }
         let n = 1 + draft.tokens.len();
         let mut tokens = Vec::with_capacity(n);
         tokens.push(anchor_tok);
