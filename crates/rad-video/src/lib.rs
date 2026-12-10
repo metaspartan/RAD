@@ -120,7 +120,7 @@ pub struct H3VideoPipeline {
 
 unsafe impl Send for H3VideoPipeline {}
 
-fn randn_vec(n: usize, seed: u64) -> Vec<f32> {
+pub(crate) fn randn_vec(n: usize, seed: u64) -> Vec<f32> {
     let mut state = seed.wrapping_add(0x9E3779B97F4A7C15);
     let mut next_u64 = || -> u64 {
         state = state.wrapping_add(0x9E3779B97F4A7C15);

@@ -476,15 +476,38 @@ impl H3Vae3D {
             keep.push(db);
             Ok((pw, pb, cin, cout, kh, kw))
         };
-        let run_conv = |s: HipStream, x: *const f32, y: *mut f32, w: *const f32, b: *const f32, cin: usize, cout: usize, hin: usize, win: usize, kh: usize, kw: usize, stride: usize, pad: usize| -> Result<(usize, usize)> {
-            let hout = if stride == 2 && pad == 0 { hin / 2 } else { (hin + 2 * pad - kh) / stride + 1 };
-            let wout = if stride == 2 && pad == 0 { win / 2 } else { (win + 2 * pad - kw) / stride + 1 };
+        let mut h_scratch: Vec<f32> = Vec::new();
+        let mut h_padded: Vec<f32> = Vec::new();
+        let mut run_conv = |s: HipStream, x_buf: &DevBuf, y_buf: &DevBuf, pad_buf: &mut DevBuf, w: *const f32, b: *const f32, cin: usize, cout: usize, hin: usize, win: usize, kh: usize, kw: usize, stride: usize, pt: usize, pb: usize, pl: usize, pr: usize| -> Result<(usize, usize)> {
+            let (in_ptr, hp, wp) = if pt > 0 || pb > 0 || pl > 0 || pr > 0 {
+                unsafe { rad_hip::hipStreamSynchronize(s); }
+                let n_in = cin * hin * win;
+                if h_scratch.len() < n_in {
+                    h_scratch.resize(n_in, 0.0);
+                }
+                let raw_in = unsafe { std::slice::from_raw_parts_mut(h_scratch.as_mut_ptr() as *mut u8, n_in * 4) };
+                dev_copy_to_host(x_buf, raw_in)?;
+                let hp = hin + pt + pb;
+                let wp = win + pl + pr;
+                let n_pad = cin * hp * wp;
+                if h_padded.len() < n_pad {
+                    h_padded.resize(n_pad, 0.0);
+                }
+                reflect_pad2d_chw(&h_scratch[..n_in], &mut h_padded[..n_pad], cin, hin, win, pt, pb, pl, pr);
+                let raw_pad = unsafe { std::slice::from_raw_parts(h_padded.as_ptr() as *const u8, n_pad * 4) };
+                dev_copy_from(pad_buf, raw_pad, Some(s))?;
+                (pad_buf.ptr as *const f32, hp, wp)
+            } else {
+                (x_buf.ptr as *const f32, hin, win)
+            };
+            let hout = (hp - kh) / stride + 1;
+            let wout = (wp - kw) / stride + 1;
             let rc = unsafe {
                 ops_ext::rad_vae_conv2d(
-                    s, x, w, b, y,
-                    cin as i32, cout as i32, hin as i32, win as i32,
+                    s, in_ptr, w, b, y_buf.ptr as *mut f32,
+                    cin as i32, cout as i32, hp as i32, wp as i32,
                     hout as i32, wout as i32, kh as i32, kw as i32,
-                    stride as i32, pad as i32,
+                    stride as i32, 0,
                 )
             };
             if rc != 0 {
@@ -520,15 +543,18 @@ impl H3Vae3D {
             }
         }
         let s = self.stream;
-        let max_bytes = (128 * hw0 * 4).max(1024 * (hw0 / 256).max(1) * 4) * 2;
+        let hw_pad0 = (height + 2) * (width + 2);
+        let hw_pad_lo = ((height / 16).max(1) + 2) * ((width / 16).max(1) + 2);
+        let max_bytes = (128 * hw_pad0 * 4).max(1024 * hw_pad_lo * 4) * 2;
         let mut buf_a = dev_alloc(max_bytes)?;
         let mut buf_b = dev_alloc(max_bytes)?;
         let mut buf_c = dev_alloc(max_bytes)?;
+        let mut buf_pad = dev_alloc(max_bytes)?;
         let img_bytes = unsafe { std::slice::from_raw_parts(img_chw.as_ptr() as *const u8, img_chw.len() * 4) };
         dev_copy_from(&mut buf_a, img_bytes, Some(s))?;
 
         let (cw, cb, cin, cout, kh, kw) = load_c3d_t1("encoder.conv_in")?;
-        run_conv(s, buf_a.ptr as *const f32, buf_c.ptr as *mut f32, cw, cb, cin, cout, h, w, kh, kw, 1, 1)?;
+        run_conv(s, &buf_a, &buf_c, &mut buf_pad, cw, cb, cin, cout, h, w, kh, kw, 1, 1, 1, 1, 1)?;
         std::mem::swap(&mut buf_a, &mut buf_c);
         let mut cur_c = cout;
 
@@ -540,14 +566,14 @@ impl H3Vae3D {
                 }
                 run_gn(s, buf_a.ptr as *const f32, buf_b.ptr as *mut f32, &format!("{bp}.norm1"), cur_c, h, w, &mut keep_gn)?;
                 let (w1, b1, ci1, co1, kh1, kw1) = load_c3d_t1(&format!("{bp}.conv1"))?;
-                run_conv(s, buf_b.ptr as *const f32, buf_c.ptr as *mut f32, w1, b1, ci1, co1, h, w, kh1, kw1, 1, 1)?;
+                run_conv(s, &buf_b, &buf_c, &mut buf_pad, w1, b1, ci1, co1, h, w, kh1, kw1, 1, 1, 1, 1, 1)?;
                 run_gn(s, buf_c.ptr as *const f32, buf_b.ptr as *mut f32, &format!("{bp}.norm2"), co1, h, w, &mut keep_gn)?;
                 let (w2, b2, ci2, co2, kh2, kw2) = load_c3d_t1(&format!("{bp}.conv2"))?;
-                run_conv(s, buf_b.ptr as *const f32, buf_c.ptr as *mut f32, w2, b2, ci2, co2, h, w, kh2, kw2, 1, 1)?;
+                run_conv(s, &buf_b, &buf_c, &mut buf_pad, w2, b2, ci2, co2, h, w, kh2, kw2, 1, 1, 1, 1, 1)?;
                 let sc_p = format!("{bp}.nin_shortcut");
                 if src.has_tensor(&format!("{sc_p}.weight")) {
                     let (ws, bs, cis, cos, khs, kws) = load_c3d_t1(&sc_p)?;
-                    run_conv(s, buf_a.ptr as *const f32, buf_b.ptr as *mut f32, ws, bs, cis, cos, h, w, khs, kws, 1, 0)?;
+                    run_conv(s, &buf_a, &buf_b, &mut buf_pad, ws, bs, cis, cos, h, w, khs, kws, 1, 0, 0, 0, 0)?;
                     unsafe {
                         ops::rad_vec_add(s, buf_b.ptr as *const f32, buf_c.ptr as *const f32, buf_c.ptr as *mut f32, (co2 * h * w) as i32);
                     }
@@ -562,7 +588,7 @@ impl H3Vae3D {
             let ds_p = format!("encoder.down.{di}.downsample.conv");
             if src.has_tensor(&format!("{ds_p}.weight")) {
                 let (wd, bd, cid, cod, khd, kwd) = load_c3d_t1(&ds_p)?;
-                let (hn, wn) = run_conv(s, buf_a.ptr as *const f32, buf_c.ptr as *mut f32, wd, bd, cid, cod, h, w, khd, kwd, 2, 0)?;
+                let (hn, wn) = run_conv(s, &buf_a, &buf_c, &mut buf_pad, wd, bd, cid, cod, h, w, khd, kwd, 2, 0, 1, 0, 1)?;
                 std::mem::swap(&mut buf_a, &mut buf_c);
                 h = hn;
                 w = wn;
@@ -571,10 +597,10 @@ impl H3Vae3D {
         }
         run_gn(s, buf_a.ptr as *const f32, buf_b.ptr as *mut f32, "encoder.norm_out", cur_c, h, w, &mut keep_gn)?;
         let (wo, bo, cio, coo, kho, kwo) = load_c3d_t1("encoder.conv_out")?;
-        run_conv(s, buf_b.ptr as *const f32, buf_c.ptr as *mut f32, wo, bo, cio, coo, h, w, kho, kwo, 1, 1)?;
+        run_conv(s, &buf_b, &buf_c, &mut buf_pad, wo, bo, cio, coo, h, w, kho, kwo, 1, 1, 1, 1, 1)?;
         let out_c = if src.has_tensor("quant_conv.weight") {
             let (wq, bq, ciq, coq, khq, kwq) = load_c3d_t1("quant_conv")?;
-            run_conv(s, buf_c.ptr as *const f32, buf_b.ptr as *mut f32, wq, bq, ciq, coq, h, w, khq, kwq, 1, 0)?;
+            run_conv(s, &buf_c, &buf_b, &mut buf_pad, wq, bq, ciq, coq, h, w, khq, kwq, 1, 0, 0, 0, 0)?;
             std::mem::swap(&mut buf_c, &mut buf_b);
             coq
         } else {
@@ -588,12 +614,26 @@ impl H3Vae3D {
         dev_copy_to_host(&buf_c, raw_out)?;
         let c_lat = self.cfg.latent_channels;
         let hw_lat = h * w;
+        let sample_post = out_c >= 2 * c_lat
+            && std::env::var("RAD_H3_VAE_ENCODE_MODE").map(|v| v != "mode").unwrap_or(true);
+        let eps = if sample_post {
+            crate::randn_vec(c_lat * hw_lat, 42)
+        } else {
+            Vec::new()
+        };
         let mut lat = vec![0.0f32; c_lat * hw_lat];
         for ch in 0..c_lat {
             let mean = self.cfg.latents_mean.get(ch).copied().unwrap_or(0.0);
             let std = self.cfg.latents_std.get(ch).copied().unwrap_or(1.0);
             for p in 0..hw_lat {
-                lat[ch * hw_lat + p] = (moments[ch * hw_lat + p] - mean) / std;
+                let idx = ch * hw_lat + p;
+                let mut z = moments[idx];
+                if sample_post {
+                    let logvar = moments[(c_lat + ch) * hw_lat + p].clamp(-30.0, 20.0);
+                    z += (0.5 * logvar).exp() * eps[idx];
+                    z = round_f32_to_f16(z);
+                }
+                lat[idx] = (z - mean) / std;
             }
         }
         Ok(lat)
@@ -1058,5 +1098,159 @@ impl H3Vae3D {
             }
         }
         Ok((out_frames, out_w, out_h))
+    }
+}
+
+fn reflect_idx(i: isize, len: usize) -> usize {
+    if len <= 1 {
+        return 0;
+    }
+    let last = (len - 1) as isize;
+    let mut x = i;
+    while x < 0 || x > last {
+        if x < 0 {
+            x = -x;
+        }
+        if x > last {
+            x = 2 * last - x;
+        }
+    }
+    x as usize
+}
+
+pub(crate) fn reflect_pad2d_chw(
+    src: &[f32],
+    dst: &mut [f32],
+    c: usize,
+    h: usize,
+    w: usize,
+    pt: usize,
+    pb: usize,
+    pl: usize,
+    pr: usize,
+) {
+    let hp = h + pt + pb;
+    let wp = w + pl + pr;
+    let y_map: Vec<usize> = (0..hp).map(|yo| reflect_idx(yo as isize - pt as isize, h)).collect();
+    let x_map: Vec<usize> = (0..wp).map(|xo| reflect_idx(xo as isize - pl as isize, w)).collect();
+    let src_hw = h * w;
+    let dst_hw = hp * wp;
+    for ch in 0..c {
+        let s_ch = &src[ch * src_hw..(ch + 1) * src_hw];
+        let d_ch = &mut dst[ch * dst_hw..(ch + 1) * dst_hw];
+        for yo in 0..hp {
+            let s_row = &s_ch[y_map[yo] * w..(y_map[yo] + 1) * w];
+            let d_row = &mut d_ch[yo * wp..(yo + 1) * wp];
+            if pl == 0 && pr == 0 {
+                d_row.copy_from_slice(s_row);
+            } else {
+                for xo in 0..pl {
+                    d_row[xo] = s_row[x_map[xo]];
+                }
+                d_row[pl..pl + w].copy_from_slice(s_row);
+                for xo in (pl + w)..wp {
+                    d_row[xo] = s_row[x_map[xo]];
+                }
+            }
+        }
+    }
+}
+
+pub(crate) fn round_f32_to_f16(v: f32) -> f32 {
+    if !v.is_finite() {
+        return v;
+    }
+    let bits = v.to_bits();
+    let sign = (bits >> 16) & 0x8000;
+    let exp = ((bits >> 23) & 0xFF) as i32 - 127;
+    let mant = bits & 0x007F_FFFF;
+    let hbits: u16 = if exp > 15 {
+        (sign | 0x7BFF) as u16
+    } else if exp < -24 {
+        sign as u16
+    } else if exp < -14 {
+        let full = mant | 0x0080_0000;
+        let shift = (-14 - exp + 13) as u32;
+        let half_bit = 1u32 << (shift - 1);
+        let mask = (1u32 << shift) - 1;
+        let rem = full & mask;
+        let mut sub = full >> shift;
+        if rem > half_bit || (rem == half_bit && (sub & 1) != 0) {
+            sub += 1;
+        }
+        (sign | sub) as u16
+    } else {
+        let he = (exp + 15) as u32;
+        let rem = mant & 0x1FFF;
+        let mut hm = mant >> 13;
+        if rem > 0x1000 || (rem == 0x1000 && (hm & 1) != 0) {
+            hm += 1;
+        }
+        if hm >= 0x400 {
+            let he2 = he + 1;
+            if he2 >= 31 {
+                (sign | 0x7BFF) as u16
+            } else {
+                (sign | (he2 << 10)) as u16
+            }
+        } else {
+            (sign | (he << 10) | hm) as u16
+        }
+    };
+    let s32 = ((hbits & 0x8000) as u32) << 16;
+    let e16 = ((hbits >> 10) & 0x1F) as i32;
+    let m16 = (hbits & 0x03FF) as u32;
+    if e16 == 0 {
+        if m16 == 0 {
+            f32::from_bits(s32)
+        } else {
+            let mut m = m16;
+            let mut e = -14i32;
+            while (m & 0x0400) == 0 {
+                m <<= 1;
+                e -= 1;
+            }
+            m &= 0x03FF;
+            f32::from_bits(s32 | (((e + 127) as u32) << 23) | (m << 13))
+        }
+    } else {
+        f32::from_bits(s32 | (((e16 - 15 + 127) as u32) << 23) | (m16 << 13))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn h3_reflect_pad2d_and_f16_round_exact() {
+        let src = vec![
+            1.0, 2.0, 3.0,
+            4.0, 5.0, 6.0,
+        ];
+        let mut dst = vec![0.0f32; 4 * 5];
+        reflect_pad2d_chw(&src, &mut dst, 1, 2, 3, 1, 1, 1, 1);
+        assert_eq!(
+            dst,
+            vec![
+                5.0, 4.0, 5.0, 6.0, 5.0,
+                2.0, 1.0, 2.0, 3.0, 2.0,
+                5.0, 4.0, 5.0, 6.0, 5.0,
+                2.0, 1.0, 2.0, 3.0, 2.0,
+            ]
+        );
+        let mut ds = vec![0.0f32; 3 * 4];
+        reflect_pad2d_chw(&src, &mut ds, 1, 2, 3, 0, 1, 0, 1);
+        assert_eq!(
+            ds,
+            vec![
+                1.0, 2.0, 3.0, 2.0,
+                4.0, 5.0, 6.0, 5.0,
+                1.0, 2.0, 3.0, 2.0,
+            ]
+        );
+        assert_eq!(round_f32_to_f16(1.0), 1.0);
+        assert_eq!(round_f32_to_f16(-0.5), -0.5);
+        assert!((round_f32_to_f16(0.123456) - 0.12347412).abs() < 1e-4);
     }
 }

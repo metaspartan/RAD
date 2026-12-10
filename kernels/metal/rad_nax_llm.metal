@@ -188,6 +188,7 @@ kernel void mtl_nax_llm_gqa_prefill(
 
             tensor<device half, dextents<int, 2>, tensor_inline> dV(vc + kv_base, dextents<int, 2>(128, 64), array<int, 2>{1, stride_kv});
             op_pv64.run(tP64, dV, acc_o);
+            threadgroup_barrier(mem_flags::mem_threadgroup);
             k0 += 64;
         } else {
             int klim = min(32, rem);
