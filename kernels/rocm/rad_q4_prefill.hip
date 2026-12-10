@@ -1101,6 +1101,74 @@ static __device__ __forceinline__ float q4p_dot_q4_soa_q8_1(uint4 q4, float dw, 
 }
 
 template<int B>
+__global__ __launch_bounds__(256, 4) void rocm_hc_up_fast256_q4_wmma_k(
+    const uint8_t* __restrict__ w_up, const w_q8_1_blk* __restrict__ xq,
+    const float* __restrict__ norm_buf, float* __restrict__ dst, w_q8_1_blk* __restrict__ q8_out,
+    int n_embd, int write_q8)
+{
+    int n_tile = blockIdx.x;
+    int row_base = n_tile * 32;
+    int tid = threadIdx.x, wid = tid >> 5, lane = tid & 31;
+    int col = lane & 15;
+    int half = lane >> 4;
+    int m = wid & 3;
+    int r_half = wid >> 2;
+    int row = row_base + r_half * 16 + col;
+
+    __shared__ w_q8_1_blk smx[B][8];
+    if (tid < B * 8) smx[tid >> 3][tid & 7] = xq[tid];
+    __syncthreads();
+
+    size_t rbytes = w_q4_soa_row_bytes(8);
+    const uint8_t* rp = w_up + ((size_t)m * (size_t)n_embd + (size_t)row) * rbytes;
+    const uint2* wq2 = reinterpret_cast<const uint2*>(rp);
+    const __half* wd = reinterpret_cast<const __half*>(rp + 128u);
+
+    int t_load = (col < B) ? col : 0;
+    float acc[B];
+#pragma unroll
+    for (int t = 0; t < B; ++t) acc[t] = 0.0f;
+
+#pragma unroll
+    for (int bi = 0; bi < 8; ++bi) {
+        uint2 w2 = wq2[bi * 2 + half];
+        float dw = __half2float(wd[bi]);
+        wmma_i8_v ci = {0, 0, 0, 0, 0, 0, 0, 0};
+        wmma_i2_v b_lo = {(int32_t)(w2.x & 0x0F0F0F0Fu), (int32_t)(w2.y & 0x0F0F0F0Fu)};
+        wmma_i2_v a_lo = {smx[t_load][bi].q[half * 2], smx[t_load][bi].q[half * 2 + 1]};
+        ci = rad_wmma_i32_16x16x16_iu8(true, a_lo, false, b_lo, ci, false);
+        wmma_i2_v b_hi = {(int32_t)((w2.x >> 4) & 0x0F0F0F0Fu), (int32_t)((w2.y >> 4) & 0x0F0F0F0Fu)};
+        wmma_i2_v a_hi = {smx[t_load][bi].q[4 + half * 2], smx[t_load][bi].q[4 + half * 2 + 1]};
+        ci = rad_wmma_i32_16x16x16_iu8(true, a_hi, false, b_hi, ci, false);
+        if (half == 0) {
+#pragma unroll
+            for (int t = 0; t < B; ++t) {
+                acc[t] = fmaf(dw * smx[t][bi].d, (float)(ci[t] - 8 * smx[t][bi].s), acc[t]);
+            }
+        }
+    }
+
+    __shared__ float sm_m[4][B][33];
+    if (half == 0) {
+#pragma unroll
+        for (int t = 0; t < B; ++t) {
+            float g = 1.0f / (1.0f + __expf(-acc[t]));
+            sm_m[m][t][r_half * 16 + col] = norm_buf[((size_t)t * 4u + (size_t)m) * (size_t)n_embd + (size_t)row] * g;
+        }
+    }
+    __syncthreads();
+
+    if (wid < B) {
+        int row_o = row_base + lane;
+        float v = (sm_m[0][wid][lane] + sm_m[1][wid][lane] + sm_m[2][wid][lane] + sm_m[3][wid][lane]) * 0.25f;
+        dst[(size_t)wid * (size_t)n_embd + (size_t)row_o] = v;
+        if (write_q8 && q8_out) {
+            q4p_store_q8_1_warp(q8_out + (size_t)wid * (size_t)(n_embd >> 5) + n_tile, v, lane);
+        }
+    }
+}
+
+template<int B>
 __global__ void rocm_hc_up_fast256_q4_k(
     const uint8_t* __restrict__ w_up, const w_q8_1_blk* __restrict__ xq,
     const float* __restrict__ norm_buf, float* __restrict__ dst, w_q8_1_blk* __restrict__ q8_out,
@@ -1217,6 +1285,27 @@ extern "C" int rad_rocm_hc_up_fast_q4(
     w_q8_1_blk* q8p = reinterpret_cast<w_q8_1_blk*>(q8_out);
     dim3 g((unsigned)(n_embd >> 5)), bk(256), bk512(512);
     if (low_rank == 256) {
+#if defined(RAD_GFX12)
+        static int hc_up_wmma = -1;
+        if (hc_up_wmma < 0) {
+            int dev = 0;
+            hipDeviceProp_t prop{};
+            hc_up_wmma = (hipGetDevice(&dev) == hipSuccess && hipGetDeviceProperties(&prop, dev) == hipSuccess && prop.warpSize == 32 && prop.major >= 12) ? 1 : 0;
+        }
+        if (hc_up_wmma) {
+            switch (b) {
+                case 1: rocm_hc_up_fast256_q4_wmma_k<1><<<g, bk, 0, s>>>(w_up, xqp, norm_buf, dst, q8p, n_embd, write_q8); return 0;
+                case 2: rocm_hc_up_fast256_q4_wmma_k<2><<<g, bk, 0, s>>>(w_up, xqp, norm_buf, dst, q8p, n_embd, write_q8); return 0;
+                case 3: rocm_hc_up_fast256_q4_wmma_k<3><<<g, bk, 0, s>>>(w_up, xqp, norm_buf, dst, q8p, n_embd, write_q8); return 0;
+                case 4: rocm_hc_up_fast256_q4_wmma_k<4><<<g, bk, 0, s>>>(w_up, xqp, norm_buf, dst, q8p, n_embd, write_q8); return 0;
+                case 5: rocm_hc_up_fast256_q4_wmma_k<5><<<g, bk, 0, s>>>(w_up, xqp, norm_buf, dst, q8p, n_embd, write_q8); return 0;
+                case 6: rocm_hc_up_fast256_q4_wmma_k<6><<<g, bk, 0, s>>>(w_up, xqp, norm_buf, dst, q8p, n_embd, write_q8); return 0;
+                case 7: rocm_hc_up_fast256_q4_wmma_k<7><<<g, bk, 0, s>>>(w_up, xqp, norm_buf, dst, q8p, n_embd, write_q8); return 0;
+                case 8: rocm_hc_up_fast256_q4_wmma_k<8><<<g, bk, 0, s>>>(w_up, xqp, norm_buf, dst, q8p, n_embd, write_q8); return 0;
+                default: break;
+            }
+        }
+#endif
         switch (b) {
             case 1: rocm_hc_up_fast256_q4_k<1><<<g, bk512, 0, s>>>(w_up, xqp, norm_buf, dst, q8p, n_embd, write_q8); return 0;
             case 2: rocm_hc_up_fast256_q4_k<2><<<g, bk512, 0, s>>>(w_up, xqp, norm_buf, dst, q8p, n_embd, write_q8); return 0;
@@ -1440,11 +1529,36 @@ __global__ void rocm_hc_down_splitk_q4_k(
             if (bi < b1) {
                 uint4 q0 = wq0[bi], q1 = wq1[bi];
                 float d0 = __half2float(wd0[bi]), d1 = __half2float(wd1[bi]);
+                int32_t a0_0 = (int32_t)(q0.x & 0x0F0F0F0Fu), a0_1 = (int32_t)(q0.y & 0x0F0F0F0Fu);
+                int32_t a0_2 = (int32_t)(q0.z & 0x0F0F0F0Fu), a0_3 = (int32_t)(q0.w & 0x0F0F0F0Fu);
+                int32_t a0_4 = (int32_t)((q0.x >> 4) & 0x0F0F0F0Fu), a0_5 = (int32_t)((q0.y >> 4) & 0x0F0F0F0Fu);
+                int32_t a0_6 = (int32_t)((q0.z >> 4) & 0x0F0F0F0Fu), a0_7 = (int32_t)((q0.w >> 4) & 0x0F0F0F0Fu);
+                int32_t a1_0 = (int32_t)(q1.x & 0x0F0F0F0Fu), a1_1 = (int32_t)(q1.y & 0x0F0F0F0Fu);
+                int32_t a1_2 = (int32_t)(q1.z & 0x0F0F0F0Fu), a1_3 = (int32_t)(q1.w & 0x0F0F0F0Fu);
+                int32_t a1_4 = (int32_t)((q1.x >> 4) & 0x0F0F0F0Fu), a1_5 = (int32_t)((q1.y >> 4) & 0x0F0F0F0Fu);
+                int32_t a1_6 = (int32_t)((q1.z >> 4) & 0x0F0F0F0Fu), a1_7 = (int32_t)((q1.w >> 4) & 0x0F0F0F0Fu);
 #pragma unroll
                 for (int t = 0; t < B; ++t) {
-                    w_q8_1_blk xb = smx[t][lane];
-                    acc0[t] += q4p_dot_q4_soa_q8_1(q0, d0, xb);
-                    acc1[t] += q4p_dot_q4_soa_q8_1(q1, d1, xb);
+                    const w_q8_1_blk& xb = smx[t][lane];
+                    int32_t s0a = 0, s0b = 0, s1a = 0, s1b = 0;
+                    s0a = rad_sudot4(false, a0_0, true, xb.q[0], s0a, false);
+                    s1a = rad_sudot4(false, a1_0, true, xb.q[0], s1a, false);
+                    s0b = rad_sudot4(false, a0_1, true, xb.q[1], s0b, false);
+                    s1b = rad_sudot4(false, a1_1, true, xb.q[1], s1b, false);
+                    s0a = rad_sudot4(false, a0_2, true, xb.q[2], s0a, false);
+                    s1a = rad_sudot4(false, a1_2, true, xb.q[2], s1a, false);
+                    s0b = rad_sudot4(false, a0_3, true, xb.q[3], s0b, false);
+                    s1b = rad_sudot4(false, a1_3, true, xb.q[3], s1b, false);
+                    s0a = rad_sudot4(false, a0_4, true, xb.q[4], s0a, false);
+                    s1a = rad_sudot4(false, a1_4, true, xb.q[4], s1a, false);
+                    s0b = rad_sudot4(false, a0_5, true, xb.q[5], s0b, false);
+                    s1b = rad_sudot4(false, a1_5, true, xb.q[5], s1b, false);
+                    s0a = rad_sudot4(false, a0_6, true, xb.q[6], s0a, false);
+                    s1a = rad_sudot4(false, a1_6, true, xb.q[6], s1a, false);
+                    s0b = rad_sudot4(false, a0_7, true, xb.q[7], s0b, false);
+                    s1b = rad_sudot4(false, a1_7, true, xb.q[7], s1b, false);
+                    acc0[t] = fmaf(d0 * xb.d, (float)((s0a + s0b) - 8 * xb.s), acc0[t]);
+                    acc1[t] = fmaf(d1 * xb.d, (float)((s1a + s1b) - 8 * xb.s), acc1[t]);
                 }
             }
             if (k0 + 32 < b1) __syncthreads();

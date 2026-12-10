@@ -1415,6 +1415,30 @@ pub fn run_stacked_moe_routed(
                     total_pairs,
                 );
             }
+            if ops_ext::rad_llm_moe_exl3_i8_fused_grouped(
+                s,
+                moe.w_gate_exps.ptr as *const u8,
+                moe.w_up_exps.ptr as *const u8,
+                moe.w_down_exps.ptr as *const u8,
+                norm_buf.ptr as *const f32,
+                sc.d_wtop.ptr as *const f32,
+                sc.d_act_exps.ptr as *const i32,
+                sc.d_exp_offsets.ptr as *const i32,
+                sc.d_exp_pairs.ptr as *const i32,
+                sc.d_n_act.ptr as *const i32,
+                out_buf.ptr as *mut f32,
+                n_embd,
+                moe.n_ff_exp as i32,
+                topk,
+                moe.n_expert as i32,
+                total_pairs,
+                bg,
+                bu,
+                bd,
+                act_i,
+            ) == 0 {
+                return Ok(());
+            }
             ops_ext::rad_llm_moe_exl3_i8_gu_act_grouped(
                 s,
                 moe.w_gate_exps.ptr as *const u8,

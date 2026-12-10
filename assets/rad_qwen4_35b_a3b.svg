@@ -58,24 +58,24 @@
   <line x1="680" y1="162" x2="680" y2="294" stroke="#262629" stroke-width="1" stroke-dasharray="4,4"/>
 
   <text x="44" y="181" font-family="system-ui, -apple-system, Segoe UI, Roboto, sans-serif" font-size="12" font-weight="600" fill="#e2e8f0">Code Rewrite (Suffix+DF2)</text>
-  <rect x="240" y="165" width="435.1" height="13" rx="3.5" fill="url(#emeraldGrad)"/>
-  <text x="683.1" y="176" font-family="system-ui, -apple-system, Segoe UI, Roboto, sans-serif" font-size="11.5" font-weight="700" fill="#34d399">692.2 bench / 661.1 EXL3 (7.1x)</text>
-  <rect x="240" y="181" width="386.5" height="10" rx="3" fill="url(#cyanGrad)"/>
-  <text x="634.5" y="190" font-family="system-ui, -apple-system, Segoe UI, Roboto, sans-serif" font-size="10.5" fill="#7dd3fc">614.9 EXL3 / 605.2 Q4 @ 128K ctx</text>
+  <rect x="240" y="165" width="440.0" height="13" rx="3.5" fill="url(#emeraldGrad)"/>
+  <text x="688.0" y="176" font-family="system-ui, -apple-system, Segoe UI, Roboto, sans-serif" font-size="11.5" font-weight="700" fill="#34d399">732.5 EXL3 / 714.9 bench Q4 (7.5x)</text>
+  <rect x="240" y="181" width="422.7" height="10" rx="3" fill="url(#cyanGrad)"/>
+  <text x="670.7" y="190" font-family="system-ui, -apple-system, Segoe UI, Roboto, sans-serif" font-size="10.5" fill="#7dd3fc">672.5 EXL3 / 669.3 Q4 @ 128K ctx</text>
 
   <text x="44" y="219" font-family="system-ui, -apple-system, Segoe UI, Roboto, sans-serif" font-size="12" font-weight="600" fill="#e2e8f0">P3 Thread-Safe LRU (DF2)</text>
-  <rect x="240" y="203" width="369.4" height="13" rx="3.5" fill="url(#emeraldGrad)"/>
-  <text x="617.4" y="214" font-family="system-ui, -apple-system, Segoe UI, Roboto, sans-serif" font-size="11.5" font-weight="700" fill="#34d399">587.7 Q4 / 577.4 EXL3 (Linux GPU)</text>
-  <rect x="240" y="219" width="317.6" height="10" rx="3" fill="url(#amberGrad)"/>
-  <text x="565.6" y="228" font-family="system-ui, -apple-system, Segoe UI, Roboto, sans-serif" font-size="10.5" fill="#fcd34d">505.3 Plasm UEFI+64C EXL3 (97.3 llama.cpp)</text>
+  <rect x="240" y="203" width="293.4" height="13" rx="3.5" fill="url(#emeraldGrad)"/>
+  <text x="541.4" y="214" font-family="system-ui, -apple-system, Segoe UI, Roboto, sans-serif" font-size="11.5" font-weight="700" fill="#34d399">466.7 EXL3 / 438.9 Q4 (cold Linux GPU)</text>
+  <rect x="240" y="219" width="270.4" height="10" rx="3" fill="url(#amberGrad)"/>
+  <text x="518.4" y="228" font-family="system-ui, -apple-system, Segoe UI, Roboto, sans-serif" font-size="10.5" fill="#fcd34d">430.1 EXL3 / 418.8 GGUF Plasm Linux GPU</text>
 
-  <text x="44" y="257" font-family="system-ui, -apple-system, Segoe UI, Roboto, sans-serif" font-size="12" font-weight="600" fill="#e2e8f0">P5 Ord-LRU / P1 Prose</text>
-  <rect x="240" y="241" width="350.8" height="13" rx="3.5" fill="url(#emeraldGrad)"/>
-  <text x="598.8" y="252" font-family="system-ui, -apple-system, Segoe UI, Roboto, sans-serif" font-size="11.5" font-weight="700" fill="#34d399">558.1 P1 Prose | 441.9 P5 (612 @ 128K)</text>
-  <rect x="240" y="257" width="270.4" height="10" rx="3" fill="url(#amberGrad)"/>
-  <text x="518.4" y="266" font-family="system-ui, -apple-system, Segoe UI, Roboto, sans-serif" font-size="10.5" fill="#fcd34d">418.8 GGUF / 430.1 EXL3 Plasm Linux GPU</text>
+  <text x="44" y="257" font-family="system-ui, -apple-system, Segoe UI, Roboto, sans-serif" font-size="12" font-weight="600" fill="#e2e8f0">P2 Math / P5 Ord-LRU</text>
+  <rect x="240" y="241" width="277.9" height="13" rx="3.5" fill="url(#emeraldGrad)"/>
+  <text x="525.9" y="252" font-family="system-ui, -apple-system, Segoe UI, Roboto, sans-serif" font-size="11.5" font-weight="700" fill="#34d399">442.1 P2 Q4 | 423.0 P5 EXL3 (cold)</text>
+  <rect x="240" y="257" width="243.3" height="10" rx="3" fill="url(#amberGrad)"/>
+  <text x="491.3" y="266" font-family="system-ui, -apple-system, Segoe UI, Roboto, sans-serif" font-size="10.5" fill="#fcd34d">387.0 Plasm UEFI GGUF P2 (535.5 UEFI+64C &lt;=2K)</text>
   <rect x="240" y="271" width="61.2" height="9" rx="2.5" fill="url(#violetGrad)"/>
-  <text x="309.2" y="279" font-family="system-ui, -apple-system, Segoe UI, Roboto, sans-serif" font-size="10" fill="#c4b5fd">97.3 llama.cpp (393.5 RAD P2 Math vs 387.0 Plasm UEFI GGUF)</text>
+  <text x="309.2" y="279" font-family="system-ui, -apple-system, Segoe UI, Roboto, sans-serif" font-size="10" fill="#c4b5fd">97.3 llama.cpp (148.8 RAD AR | 10.8-11.6ms verify)</text>
 
   <text x="36" y="316" font-family="system-ui, -apple-system, Segoe UI, Roboto, sans-serif" font-size="12" font-weight="700" fill="#34d399">Apple M5 Max (40-Core, Metal 4.1 NAX, 614 GB/s) - UD-Q4_K_M &amp; oQ4e-mtp vs oMLX v0.8.5</text>
   <line x1="240" y1="322" x2="240" y2="424" stroke="#333338" stroke-width="1"/>
@@ -135,16 +135,16 @@
   <line x1="680" y1="592" x2="680" y2="772" stroke="#262629" stroke-width="1" stroke-dasharray="4,4"/>
 
   <text x="44" y="612" font-family="system-ui, -apple-system, Segoe UI, Roboto, sans-serif" font-size="12" font-weight="600" fill="#e2e8f0">R9700 B=8 (8 Users)</text>
-  <rect x="240" y="596" width="422.0" height="13" rx="3.5" fill="url(#emeraldGrad)"/>
-  <text x="670.0" y="607" font-family="system-ui, -apple-system, Segoe UI, Roboto, sans-serif" font-size="11.5" font-weight="700" fill="#34d399">767.2 tok/s (3.25x | 95.9/u, 10.4ms)</text>
+  <rect x="240" y="596" width="440.0" height="13" rx="3.5" fill="url(#emeraldGrad)"/>
+  <text x="688.0" y="607" font-family="system-ui, -apple-system, Segoe UI, Roboto, sans-serif" font-size="11.5" font-weight="700" fill="#34d399">802.0 tok/s (3.40x | 100.3/u, 10.0ms)</text>
   <rect x="240" y="612" width="129.7" height="10" rx="3" fill="url(#violetGrad)"/>
-  <text x="377.7" y="621" font-family="system-ui, -apple-system, Segoe UI, Roboto, sans-serif" font-size="10.5" fill="#c4b5fd">235.8 llama.cpp (644.9 RAD EXL3-INT8)</text>
+  <text x="377.7" y="621" font-family="system-ui, -apple-system, Segoe UI, Roboto, sans-serif" font-size="10.5" fill="#c4b5fd">235.8 llama.cpp (776.2 RAD EXL3-INT8)</text>
 
   <text x="44" y="648" font-family="system-ui, -apple-system, Segoe UI, Roboto, sans-serif" font-size="12" font-weight="600" fill="#e2e8f0">R9700 B=4 (4 Users)</text>
-  <rect x="240" y="632" width="261.0" height="13" rx="3.5" fill="url(#emeraldGrad)"/>
-  <text x="509.0" y="643" font-family="system-ui, -apple-system, Segoe UI, Roboto, sans-serif" font-size="11.5" font-weight="700" fill="#34d399">474.5 tok/s (2.92x | 118.6/u, 8.4ms)</text>
+  <rect x="240" y="632" width="265.7" height="13" rx="3.5" fill="url(#emeraldGrad)"/>
+  <text x="513.7" y="643" font-family="system-ui, -apple-system, Segoe UI, Roboto, sans-serif" font-size="11.5" font-weight="700" fill="#34d399">483.0 tok/s (2.97x | 120.8/u, 8.3ms)</text>
   <rect x="240" y="648" width="89.4" height="10" rx="3" fill="url(#violetGrad)"/>
-  <text x="337.4" y="657" font-family="system-ui, -apple-system, Segoe UI, Roboto, sans-serif" font-size="10.5" fill="#c4b5fd">162.5 llama.cpp (383.3 RAD EXL3-INT8)</text>
+  <text x="337.4" y="657" font-family="system-ui, -apple-system, Segoe UI, Roboto, sans-serif" font-size="10.5" fill="#c4b5fd">162.5 llama.cpp (452.1 RAD EXL3-INT8)</text>
 
   <text x="44" y="684" font-family="system-ui, -apple-system, Segoe UI, Roboto, sans-serif" font-size="12" font-weight="600" fill="#e2e8f0">M5 Max B=8 (8 Users)</text>
   <rect x="240" y="668" width="332.5" height="13" rx="3.5" fill="url(#emeraldGrad)"/>
@@ -170,16 +170,16 @@
 
   <rect x="36" y="826" width="282" height="88" rx="10" fill="#161618" stroke="#262629" stroke-width="1.5"/>
   <text x="52" y="850" font-family="system-ui, -apple-system, Segoe UI, Roboto, sans-serif" font-size="12" font-weight="600" fill="#a3a3ab">Prefill pp2048 (R9700 / M5 / Spark)</text>
-  <text x="52" y="876" font-family="system-ui, -apple-system, Segoe UI, Roboto, sans-serif" font-size="18" font-weight="700" fill="#34d399">5,729 / 4,479 / 1,773 tok/s</text>
-  <text x="52" y="896" font-family="system-ui, -apple-system, Segoe UI, Roboto, sans-serif" font-size="10.5" fill="#cbd5e1">R9700 4,294 tok/s @ 128K (36x vs Plasm &lt;=145)</text>
+  <text x="52" y="876" font-family="system-ui, -apple-system, Segoe UI, Roboto, sans-serif" font-size="18" font-weight="700" fill="#34d399">5,740 / 4,479 / 1,773 tok/s</text>
+  <text x="52" y="896" font-family="system-ui, -apple-system, Segoe UI, Roboto, sans-serif" font-size="10.5" fill="#cbd5e1">R9700 4,268 tok/s @ 128K (36x vs Plasm &lt;=145)</text>
 
   <rect x="339" y="826" width="282" height="88" rx="10" fill="#161618" stroke="#262629" stroke-width="1.5"/>
   <text x="355" y="850" font-family="system-ui, -apple-system, Segoe UI, Roboto, sans-serif" font-size="12" font-weight="600" fill="#a3a3ab">Native EXL3-INT8 (R9700 gfx1201)</text>
-  <text x="355" y="876" font-family="system-ui, -apple-system, Segoe UI, Roboto, sans-serif" font-size="18" font-weight="700" fill="#38bdf8">6.08s Load | 615 @ 128K</text>
-  <text x="355" y="896" font-family="system-ui, -apple-system, Segoe UI, Roboto, sans-serif" font-size="10.5" fill="#cbd5e1">18.2 GiB VRAM | 661.1 Rewrite | 64/64 exact</text>
+  <text x="355" y="876" font-family="system-ui, -apple-system, Segoe UI, Roboto, sans-serif" font-size="18" font-weight="700" fill="#38bdf8">672.5 @ 128K | 776.2 B=8</text>
+  <text x="355" y="896" font-family="system-ui, -apple-system, Segoe UI, Roboto, sans-serif" font-size="10.5" fill="#cbd5e1">11.1ms verify | 732.5 Rewrite | 64/64 exact</text>
 
   <rect x="642" y="826" width="282" height="88" rx="10" fill="#161618" stroke="#262629" stroke-width="1.5"/>
   <text x="658" y="850" font-family="system-ui, -apple-system, Segoe UI, Roboto, sans-serif" font-size="12" font-weight="600" fill="#a3a3ab">1M Context &amp; Short Prompt TTFT</text>
-  <text x="658" y="876" font-family="system-ui, -apple-system, Segoe UI, Roboto, sans-serif" font-size="18" font-weight="700" fill="#a78bfa">1,048,576 ctx | 31.7 ms</text>
+  <text x="658" y="876" font-family="system-ui, -apple-system, Segoe UI, Roboto, sans-serif" font-size="18" font-weight="700" fill="#a78bfa">1,048,576 ctx | 31.6 ms</text>
   <text x="658" y="896" font-family="system-ui, -apple-system, Segoe UI, Roboto, sans-serif" font-size="10.5" fill="#cbd5e1">TQ3 KV on 32GB R9700 | Plasm caps @ 2,048</text>
 </svg>

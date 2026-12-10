@@ -831,6 +831,38 @@ impl StandardLlm {
         act_i: i32,
     ) -> Result<()> {
         let n_ff = mlp.w_gate.n_out as i32;
+        if b >= 1
+            && b <= 8
+            && !mlp.rot_down
+            && mlp.w_gate.bias.is_none()
+            && mlp.w_up.bias.is_none()
+            && mlp.w_down.bias.is_none()
+        {
+            if let (LinearFormat::Exl3I8(bg), LinearFormat::Exl3I8(bu), LinearFormat::Exl3I8(bd)) =
+                (mlp.w_gate.fmt, mlp.w_up.fmt, mlp.w_down.fmt)
+            {
+                let rc = unsafe {
+                    ops_ext::rad_llm_shexp_exl3_i8(
+                        s,
+                        mlp.w_gate.w.ptr as *const u8,
+                        mlp.w_up.w.ptr as *const u8,
+                        mlp.w_down.w.ptr as *const u8,
+                        x_f32,
+                        out_f32,
+                        mlp.w_gate.n_in as i32,
+                        n_ff,
+                        b as i32,
+                        bg as i32,
+                        bu as i32,
+                        bd as i32,
+                        act_i,
+                    )
+                };
+                if rc == 0 {
+                    return Ok(());
+                }
+            }
+        }
         if b == 1
             && !mlp.rot_down
             && mlp.w_gate.fmt == LinearFormat::Q4_0

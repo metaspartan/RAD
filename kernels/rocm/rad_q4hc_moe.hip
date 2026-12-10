@@ -1856,6 +1856,30 @@ __global__ void rad_llm_hc_inject_group_rmsnorm_q8_k(
     float ig = inject_g[(size_t)t * hc_mult + m];
     __shared__ float sm[8];
     float ss = 0.0f;
+    if (n_embd == 2048) {
+        float4* x4 = reinterpret_cast<float4*>(x); const float4* d4 = reinterpret_cast<const float4*>(del);
+        const float4* w4 = reinterpret_cast<const float4*>(w); float4* y4 = reinterpret_cast<float4*>(y);
+        int i0 = tid, i1 = tid + 256;
+        float4 xv0 = x4[i0], dv0 = d4[i0];
+        float4 v0 = make_float4(fmaf(ig, dv0.x, xv0.x), fmaf(ig, dv0.y, xv0.y), fmaf(ig, dv0.z, xv0.z), fmaf(ig, dv0.w, xv0.w));
+        x4[i0] = v0;
+        float4 xv1 = x4[i1], dv1 = d4[i1];
+        float4 v1 = make_float4(fmaf(ig, dv1.x, xv1.x), fmaf(ig, dv1.y, xv1.y), fmaf(ig, dv1.z, xv1.z), fmaf(ig, dv1.w, xv1.w));
+        x4[i1] = v1;
+        ss = fmaf(v0.x, v0.x, fmaf(v0.y, v0.y, fmaf(v0.z, v0.z, fmaf(v0.w, v0.w, ss))));
+        ss = fmaf(v1.x, v1.x, fmaf(v1.y, v1.y, fmaf(v1.z, v1.z, fmaf(v1.w, v1.w, ss))));
+        float inv = rsqrtf(qm_block_sum256(ss, sm) / 2048.0f + eps);
+        size_t qbase = ((size_t)t * hc_mult + m) * 64u;
+        float4 wv0 = w4[i0];
+        float4 o0 = make_float4(v0.x * inv * wv0.x, v0.y * inv * wv0.y, v0.z * inv * wv0.z, v0.w * inv * wv0.w);
+        y4[i0] = o0;
+        if (write_q8 && q8_out) qm_store_q8_1_quad(q8_out + qbase + (i0 >> 3), o0, lane);
+        float4 wv1 = w4[i1];
+        float4 o1 = make_float4(v1.x * inv * wv1.x, v1.y * inv * wv1.y, v1.z * inv * wv1.z, v1.w * inv * wv1.w);
+        y4[i1] = o1;
+        if (write_q8 && q8_out) qm_store_q8_1_quad(q8_out + qbase + (i1 >> 3), o1, lane);
+        return;
+    }
     if ((n_embd & 31) == 0 && n_embd <= 4096) {
         int n4 = n_embd >> 2;
         float4* x4 = reinterpret_cast<float4*>(x); const float4* d4 = reinterpret_cast<const float4*>(del);
@@ -1912,6 +1936,31 @@ __global__ void rad_llm_shared_gate_res_hc_inject_group_rmsnorm_q8_k(
     const float* ma = moe_accum + (size_t)t * n_embd; const float* w = w_next + (size_t)m * n_embd;
     float* y = next_norm_buf + off;
     float ss = 0.0f;
+    if (n_embd == 2048) {
+        float4* x4 = reinterpret_cast<float4*>(x); const float4* sh4 = reinterpret_cast<const float4*>(sh);
+        const float4* ma4 = reinterpret_cast<const float4*>(ma); const float4* w4 = reinterpret_cast<const float4*>(w);
+        float4* y4 = reinterpret_cast<float4*>(y);
+        int i0 = tid, i1 = tid + 256;
+        float4 xv0 = x4[i0], sv0 = sh4[i0], mv0 = ma4[i0];
+        float4 v0 = make_float4(fmaf(ig, fmaf(g, sv0.x, mv0.x), xv0.x), fmaf(ig, fmaf(g, sv0.y, mv0.y), xv0.y), fmaf(ig, fmaf(g, sv0.z, mv0.z), xv0.z), fmaf(ig, fmaf(g, sv0.w, mv0.w), xv0.w));
+        x4[i0] = v0;
+        float4 xv1 = x4[i1], sv1 = sh4[i1], mv1 = ma4[i1];
+        float4 v1 = make_float4(fmaf(ig, fmaf(g, sv1.x, mv1.x), xv1.x), fmaf(ig, fmaf(g, sv1.y, mv1.y), xv1.y), fmaf(ig, fmaf(g, sv1.z, mv1.z), xv1.z), fmaf(ig, fmaf(g, sv1.w, mv1.w), xv1.w));
+        x4[i1] = v1;
+        ss = fmaf(v0.x, v0.x, fmaf(v0.y, v0.y, fmaf(v0.z, v0.z, fmaf(v0.w, v0.w, ss))));
+        ss = fmaf(v1.x, v1.x, fmaf(v1.y, v1.y, fmaf(v1.z, v1.z, fmaf(v1.w, v1.w, ss))));
+        float inv = rsqrtf(qm_block_sum256(ss, sm_s) / 2048.0f + eps);
+        size_t qbase = ((size_t)t * hc_mult + m) * 64u;
+        float4 wv0 = w4[i0];
+        float4 o0 = make_float4(v0.x * inv * wv0.x, v0.y * inv * wv0.y, v0.z * inv * wv0.z, v0.w * inv * wv0.w);
+        y4[i0] = o0;
+        if (write_q8 && q8_out) qm_store_q8_1_quad(q8_out + qbase + (i0 >> 3), o0, lane);
+        float4 wv1 = w4[i1];
+        float4 o1 = make_float4(v1.x * inv * wv1.x, v1.y * inv * wv1.y, v1.z * inv * wv1.z, v1.w * inv * wv1.w);
+        y4[i1] = o1;
+        if (write_q8 && q8_out) qm_store_q8_1_quad(q8_out + qbase + (i1 >> 3), o1, lane);
+        return;
+    }
     if ((n_embd & 31) == 0 && n_embd <= 4096) {
         float4* x4 = reinterpret_cast<float4*>(x); const float4* sh4 = reinterpret_cast<const float4*>(sh);
         const float4* ma4 = reinterpret_cast<const float4*>(ma); const float4* w4 = reinterpret_cast<const float4*>(w);

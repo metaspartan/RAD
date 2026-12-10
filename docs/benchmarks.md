@@ -64,6 +64,28 @@ Full zero-env-var 7-lane [SparkModelBench](https://enntity.github.io/sparkmodelb
 
 ## AMD Radeon AI PRO R9700 (Single Card, 32 GB, ROCm `gfx1201`)
 
+### `v0.77.2`: RDNA 4 WMMA 2-Bit LM Head Screen (`0.288 ms`), Fused EXL3-INT8 MoE/ShExp & Strictly Cold RAD vs Plasm
+
+![AMD R9700 Qwen4-35B-A3B + DFlash 2: RAD v0.77.2 vs Plasm](../assets/rad_r9700_vs_plasm.svg)
+
+Measured on a single **AMD Radeon AI PRO R9700 (`32 GiB`, ROCm `gfx1201`, Linux GPU)** with **strictly cold** serving (`RAD_PREFIX_CACHE=0`, `RAD_SUFFIX_CORPUS_TOKENS=0`, `temperature=0.0`, `F16 KV`, zero cross-request history):
+- **RDNA 4 INT8 WMMA 2-Bit LM Head Screen + Spill-Free Rescore**: `rad_q2u_screen_wmma_k<1..16>` (`135.1 MB`, mixed-sign `rad_wmma_i32_16x16x16_iu8`) + shared-memory exact rescore (`0 B` scratch spill) cuts `B=8` LM head screening from `0.533 ms -> 0.288 ms` (**`1.63x` faster than Plasm's `0.47 ms` hand-written RDNA 4 assembly**), `B=7` (`top_k=-16`) to `0.297 ms`, and `B=16` from `0.982 ms -> 0.311 ms` (`3.16x`).
+- **Fused EXL3-INT8 MoE & Shared Expert Kernels + WMMA Hyper-Connections**: `rad_llm_moe_exl3_i8_fused_grouped` (fuses `prep_dn` into the gate/up epilogue, eliminates 40 launches/step & intermediate F16 traffic), `rad_llm_shexp_exl3_i8` (cuts Shared Expert from 6 -> 3 launches/layer), `rocm_hc_up_fast256_q4_wmma_k<1..8>`, and spill-free `n_embd == 2048` RMSNorm bring Linux GPU `B=8` verification down to **`10.80 - 11.88 ms`** (matching Plasm's `11.4 ms` Bare-Metal UEFI verify on full Linux OpenAI serving) and GPU `all-Q8_0` DFlash 2 drafting down to **`1.21 - 1.33 ms`**.
+
+| Benchmark / Workload (`Single R9700 32 GiB`, Strictly Cold) | RAD `UD-Q4_K_M` + DF2 | RAD Native `EXL3-INT8` + DF2 | Plasm Reference (R9700) |
+| --- | ---: | ---: | ---: |
+| **`rad bench` Multi-User `B=8` Aggregate** | **`802.0 tok/s`** (`100.3/u`, `10.0ms`) | **`776.2 tok/s`** (`97.0/u`, `10.3ms`) | Single-user only (`235.8` llama.cpp) |
+| **`rad bench` Multi-User `B=4` Aggregate** | **`483.0 tok/s`** (`120.8/u`, `8.3ms`) | **`452.1 tok/s`** (`113.0/u`, `8.8ms`) | Single-user only (`162.5` llama.cpp) |
+| **`rad bench` Code Rewrite (`Suffix+DF2`)** | **`714.9 tok/s`** | **`708.5 tok/s`** (**`732.5`** serve) | — |
+| **`rad bench` `verify` (`B=8`) / `draft` (GPU `Q8_0`)** | **`10.80-11.87 ms`** / **`1.21-1.37 ms`** | **`11.06-11.88 ms`** / **`1.23-1.33 ms`** | `11.4 ms` UEFI / `1.80 ms` GPU `Q8_0` (`0.56 ms` 64C CPU) |
+| **Verbatim `P3` Thread-Safe LRU (`128t`, cold)** | **`438.9 tok/s`** | **`466.7 tok/s`** | `418.8` / `430.1` Linux GPU (`505.3` UEFI+64C `<=2K`) |
+| **Verbatim `P2` RPW-568 Math (`80t`, cold)** | **`442.1 tok/s`** | **`365.1 tok/s`** | `387.0` UEFI GGUF (`469.7` UEFI+64C EXL3 `<=2K`) |
+| **Verbatim `P5` OrderedDict LRU (`160t`, cold)** | **`397.5 tok/s`** | **`423.0 tok/s`** | `418.8` GGUF / `430.1` EXL3 Linux (`535.5` UEFI+64C `<=2K`) |
+| **Long-Ctx Code Edit (`16K` -> `128K`, cold F16)** | **`683.8` -> `669.3 tok/s`** | **`688.0` -> `672.5 tok/s`** | Unsupported (`Q4_MAX_SEQ = 2048`) |
+| **Long-Ctx Code Gen (`16K` -> `128K`, cold F16)** | **`390.5` -> `330.3 tok/s`** | **`398.9` -> `350.3 tok/s`** | Unsupported (`Q4_MAX_SEQ = 2048`) |
+| **Cold Prefill (`pp2048` / `128K`, F16 KV)** | **`5,740`** / **`4,268 tok/s`** (`28.5s`) | **`4,017`** / **`3,203 tok/s`** (`38.0s`) | `<=145 tok/s` B=1 serial (`<=2K` only) |
+| **Greedy Parity (`AR vs UBTree`) / `tg128` AR** | `63/64` / **`148.8 tok/s`** | **`64/64 exact`** / **`125.7 tok/s`** | — |
+
 ### Qwen4-35B-A3B Context-Length Scaling (`0.6K` to `1M` Tokens, Zero Prefix Cache)
 
 ![Qwen4-35B-A3B Single-Card AMD R9700 Context-Length Scaling](../assets/rad_qwen4_r9700_scaling.png)

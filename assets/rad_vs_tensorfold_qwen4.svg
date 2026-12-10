@@ -100,8 +100,8 @@
   <line x1="640" y1="442" x2="640" y2="600" stroke="#262629" stroke-width="1" stroke-dasharray="4,4"/>
 
   <text x="44" y="465" font-family="system-ui, -apple-system, Segoe UI, Roboto, sans-serif" font-size="12" font-weight="600" fill="#e2e8f0">RAD on AMD R9700 (613 GB/s)</text>
-  <rect x="260" y="451" width="375.8" height="18" rx="4" fill="url(#emeraldGrad)"/>
-  <text x="643.8" y="464" font-family="system-ui, -apple-system, Segoe UI, Roboto, sans-serif" font-size="11.5" font-weight="700" fill="#34d399">587.7 P3 / 661.1 EXL3 / 692.2 Rw (4.0x)</text>
+  <rect x="260" y="451" width="380.0" height="18" rx="4" fill="url(#emeraldGrad)"/>
+  <text x="648.0" y="464" font-family="system-ui, -apple-system, Segoe UI, Roboto, sans-serif" font-size="11.5" font-weight="700" fill="#34d399">466.7 P3 / 672.5 @ 128K / 732.5 Rw (4.2x)</text>
 
   <text x="44" y="503" font-family="system-ui, -apple-system, Segoe UI, Roboto, sans-serif" font-size="12" font-weight="600" fill="#e2e8f0">RAD on Apple M5 Max (614 GB/s)</text>
   <rect x="260" y="489" width="189.6" height="18" rx="4" fill="url(#emeraldGrad)"/>
