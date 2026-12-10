@@ -355,11 +355,13 @@ Measured on the same AMD Radeon AI PRO R9700 (32 GB) and same `Inkling-2-Mini-UD
 | 128K | 130,994 | **2,717.2** | 48.21 s | **881.6** | 104.0 |
 | 256K | 261,334 | **2,046.4** | 127.71 s | **674.4** | 96.5 |
 
-### Qwen4-35B-A3B (`UD-Q4_K_M` & `oQ4e-mtp`, Apple M5 Max vs `oMLX v0.8.5`, AMD R9700 vs `llama.cpp`, & NVIDIA DGX Spark vs `TensorFold v1.3.8`)
+### Qwen4-35B-A3B (`UD-Q4_K_M`, Native `EXL3-INT8 4bpw`, & `oQ4e-mtp`: AMD R9700 vs `Plasm` & `llama.cpp`, Apple M5 Max vs `oMLX v0.8.5`, & NVIDIA DGX Spark vs `TensorFold v1.3.8`)
 
-![Qwen4-35B-A3B: RAD v0.53.0 vs oMLX, llama.cpp & TensorFold](../assets/rad_qwen4_35b_a3b.svg)
+![Qwen4-35B-A3B: RAD v0.77.2 vs Plasm, oMLX, llama.cpp & TensorFold](../assets/rad_qwen4_35b_a3b.svg)
 
-![Qwen4-35B-A3B: RAD v0.53.0 vs TensorFold v1.3.8](../assets/rad_vs_tensorfold_qwen4.svg)
+![AMD R9700 Qwen4-35B-A3B + DFlash 2: RAD v0.77.2 vs Plasm](../assets/rad_r9700_vs_plasm.svg)
+
+![Qwen4-35B-A3B: RAD v0.77.2 vs TensorFold v1.3.8](../assets/rad_vs_tensorfold_qwen4.svg)
 
 Full native support for **Qwen4-35B-A3B** across **Apple Silicon (Metal 4.1 NAX)**, **AMD ROCm (RDNA 4 `gfx1201`)**, and **NVIDIA CUDA (Grace Blackwell `sm_121`)**: 40 layers (30 GDN + 10 full GQA `dh=256`), 4-stream low-rank Hyper-Connections, parallel-prefaulted & multi-threaded RAM-resident Per-Layer Embeddings with causal dilated conv, 256x8 stacked MoE + gated shared expert, **Qwen4 DFlash 2** (`--dflash2 RadixArk/Qwen4-35B-A3B-DFlash2` with block-input HC taps, adaptive confidence eviction `evict_alpha=0.95`, zero-sync GPU `Q2_U` top-16 candidate screening, and Suffix hybrid), native embedded HC-MTP drafter (`--mtp`) with **Adaptive Lossless `FR-Spec`** `65,536`-vocab draft LM head, Qwen4 XML tool calling, and **1M (`1,048,576`) context** on 32 GB GPUs via `--kv-cache tq3` + 4-slot CPU-RAM prefix caching. Accelerated in **v0.53.0** with **Metal 4.1 NAX `matmul2d(32, 64, 128)` Split-K Tree Attention** (`mtl_nax_llm_gqa_tree_d256_splitk`, cutting 2K-context verify `16.98ms -> 12.62ms`), **CUDA `dh=256` WMMA Tensor Core FlashAttention prefill** (`cu_gqa_prefill_tc_dh256_k`), **CUDA `M=16xN=64` WMMA Grouped MoE with lock-free `slots_f16` reduction** (`+47%` DGX Spark `pp2048`), **CUDA Capture-Safe Split-K Tree Attention** (`+31%` DGX Spark 2K-context decode), **Small-`b` Zero-LDS MoE Gate+Up** on ROCm & CUDA, **zero-host-sync DFlash 2 accepted-path injection** (`d_inj_pos`/`d_inj_kv_pos`), **FP16 GDN `ssm_state` storage** (`RAD_GDN_STATE_F16=1`), and **Exact-Rescored `Q2_U` Screened LM Head** (`top_k=-16`, prewarmed for captured graphs across all 3 backends):
 
@@ -374,14 +376,13 @@ Full native support for **Qwen4-35B-A3B** across **Apple Silicon (Metal 4.1 NAX)
 | **Apple M5 Max (`UD-Q4_K_M` / `oQ4e-mtp`)** | **Single-User Rewrite (Suffix+DFlash2 / MTP)** | **`349.3`** / **`251.9 tok/s`** | `132.2 tok/s` (`oMLX`) | **`2.64x faster`** (`+28.1 tok/s` vs v0.52) |
 | **Apple M5 Max (`UD-Q4_K_M` / `oQ4e-mtp`)** | **Multi-User `B=4` Aggregate** | **`365.4 tok/s`** (`91.3/u`, `10.9ms` ITL) | `153.8 tok/s` (`38.5/u`) | **`2.38x faster`** |
 | **Apple M5 Max (`UD-Q4_K_M` / `oQ4e-mtp`)** | **Multi-User `B=8` Aggregate** | **`604.6 tok/s`** (`75.6/u`, `13.2ms` ITL) | `269.7 tok/s` (`33.7/u`) | **`2.24x faster`** (FP16 GDN + pipelined NAX) |
-| **AMD R9700 (`UD-Q4_K_M`, RAD vs `llama.cpp`)** | **Short Prompt TTFT** | **`31.5-31.6 ms`** | `49.9 ms` (`llama.cpp`) | **`1.58x faster`** |
-| **AMD R9700 (`UD-Q4_K_M`, RAD vs `llama.cpp`)** | **No-Spec `pp512` / `pp2048` Prefill** | **`4,944.2`** / **`6,127.8 tok/s`** | - | RDNA 4 INT8 WMMA MoE + Chunk32 GDN |
-| **AMD R9700 (`UD-Q4_K_M`, RAD vs `llama.cpp`)** | **No-Spec AR (`tg128`)** | **`148.2 tok/s`** (`6.75ms/step`) | `65.5 tok/s` (`llama.cpp`) | **`2.26x faster`** (**`64/64 exact`** DFlash 2 parity) |
-| **AMD R9700 (`UD-Q4_K_M`, RAD vs `llama.cpp`)** | **Single-User Code (DFlash 2 / MTP)** | **`302.9`** / **`230.7 tok/s`** | `97.3 tok/s` (`llama.cpp`) | **`3.11x faster`** (**`307.8`** 2K Code, **`330.6`** live `rad run`) |
-| **AMD R9700 (`UD-Q4_K_M`, RAD vs `llama.cpp`)** | **Single-User Math / Prose (DFlash 2)** | **`350.0`** / **`210.4 tok/s`** | `120.1` / `97.3 tok/s` | **`2.91x`** / **`2.16x faster`** (`236.4` / `216.3` MTP) |
-| **AMD R9700 (`UD-Q4_K_M`, RAD vs `llama.cpp`)** | **Single-User Rewrite (Suffix+DFlash2 / MTP)** | **`388.1`** / **`284.1 tok/s`** | `97.3 tok/s` (`llama.cpp`) | **`3.99x faster`** (**`213.4`** Sampled `T=1.0`, `64/64` exact) |
-| **AMD R9700 (`UD-Q4_K_M`, RAD vs `llama.cpp`)** | **Multi-User `B=4` Aggregate** | **`366.6 tok/s`** (`91.7/u`, `10.9ms` ITL) | `162.5 tok/s` (`40.6/u`) | **`2.26x faster`** (zero-LDS small-`b` MoE) |
-| **AMD R9700 (`UD-Q4_K_M`, RAD vs `llama.cpp`)** | **Multi-User `B=8` Aggregate** | **`507.2 tok/s`** (`63.4/u`, `15.8ms` ITL) | `235.8 tok/s` (`29.5/u`) | **`2.15x faster`** (FP16 GDN + `slots_f16` MoE) |
+| **AMD R9700 (`UD-Q4_K_M` & Native `EXL3-INT8`, vs `Plasm` & `llama.cpp`)** | **Short Prompt TTFT / Cold Load** | **`31.7 ms`** (`6.08s` EXL3 load) | `49.9 ms` (`llama.cpp`) | **`1.57x faster`** (`39.2 ms` EXL3, **`64/64 exact`** DFlash 2 parity) |
+| **AMD R9700 (`UD-Q4_K_M` & Native `EXL3-INT8`, vs `Plasm`)** | **Cold Prefill `pp2048` / `128K` (F16 KV)** | **`5,728.5`** / **`4,293.8 tok/s`** (`4,063` / `3,207` EXL3) | `<=145 tok/s` (`Plasm` B=1 ceiling, `<=2K`) | **`36x-39.5x faster`** (`121.7K` in `28.4s`; Plasm unsupported `>2,048`) |
+| **AMD R9700 (`UD-Q4_K_M` & Native `EXL3-INT8`, vs `Plasm`)** | **P3 Thread-Safe LRU / P5 OrderedDict (DFlash 2)** | **`587.7`** (`577.4` EXL3) / **`441.9 tok/s`** | `505.3` UEFI+64C / `418.8-430.1` Linux GPU (`Plasm`) | **`+16%`** vs Plasm UEFI+64C on P3, beats Plasm Linux GPU on P5 |
+| **AMD R9700 (`UD-Q4_K_M` & Native `EXL3-INT8`, vs `Plasm`)** | **P1 Prose / P2 RPW-568 Math / P4 Fib Edit (DFlash 2)** | **`558.1`** / **`393.5`** / **`418.4 tok/s`** | `387.0` UEFI GGUF (`Plasm`) / `97.3-120.1` (`llama.cpp`) | Beats Plasm UEFI GGUF on P2 Math (`393.5` vs `387.0`) |
+| **AMD R9700 (`UD-Q4_K_M` & Native `EXL3-INT8`, vs `llama.cpp`)** | **Code Rewrite (Suffix+DFlash2) & `128K` Sustained** | **`692.2`** (`661.1` EXL3) / **`614.9 Edit & 612.0 Gen @ 128K`** | `97.3 tok/s` (`llama.cpp`) / OOM `>2K` (`Plasm`) | **`7.11x`** vs `llama.cpp` (`637.0 tok/s` @ `32K` EXL3-INT8) |
+| **AMD R9700 (`UD-Q4_K_M` & Native `EXL3-INT8`, vs `llama.cpp`)** | **Multi-User `B=4` Aggregate** | **`474.5 tok/s`** (`118.6/u`, `8.4ms` ITL) | `162.5 tok/s` (`40.6/u`) | **`2.92x faster`** (`383.3 tok/s` Native `EXL3-INT8`) |
+| **AMD R9700 (`UD-Q4_K_M` & Native `EXL3-INT8`, vs `llama.cpp`)** | **Multi-User `B=8` Aggregate** | **`767.2 tok/s`** (`95.9/u`, `10.4ms` ITL) | `235.8 tok/s` (`29.5/u`) | **`3.25x faster`** (`644.9 tok/s` Native `EXL3-INT8`) |
 | **AMD R9700 (Live 1M Ctx + `tq3` + Prefix Cache)** | **41.6K-Token 2-Turn Decode & Cached TTFT** | **`81.1-89.0 tok/s`** (`372 ms` cached TTFT) | `6.5 tok/s` *(prev unsplit TQ3)* | **`13.6x faster`** via 128-split GQA-shared Lazy-V TQ3 (`32.7 / 34.2 GB` VRAM w/ FLUX.3) |
 | **NVIDIA DGX Spark (`UD-Q4_K_M`, vs `TensorFold`)** | **Short TTFT / `pp512` / `pp2048` Prefill** | **`57.2 ms`** / **`987.3`** / **`1,772.9 tok/s`** | `110.8-144 tok/s` *(TFQ5 #6286)* | **`+47.3%`** vs v0.52 (`dh=256` WMMA FA + `M16xN64` MoE, **`12.3x+`** vs TFQ5) |
 | **NVIDIA DGX Spark (`UD-Q4_K_M`, vs `TensorFold`)** | **No-Spec AR (`tg128`)** | **`80.0 tok/s`** *(steady)* | `33.1` NVFP4 / `24.1` TFQ5 *(TF #6281/#6286)* | **`2.42x`** vs NVFP4 / **`3.32x`** vs TFQ5 (**`64/64 exact`** DFlash 2 & MTP) |
