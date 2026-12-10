@@ -757,7 +757,7 @@ impl StandardLlm {
             };
             let attn_needs_q8 = match &layer.attn {
                 StdAttn::ShortConv(sc) => matches!(sc.in_proj.fmt, LinearFormat::Q4_0 | LinearFormat::Q8_0),
-                StdAttn::Gqa(gqa) => matches!(gqa.wq.fmt, LinearFormat::Q4_0 | LinearFormat::Q8_0),
+                StdAttn::Gqa(gqa) => matches!(gqa.wq.fmt, LinearFormat::Q4_0 | LinearFormat::Q8_0) || self.qsa.is_some(),
                 StdAttn::Gdn(gdn) => matches!(gdn.wqkv.fmt, LinearFormat::Q4_0 | LinearFormat::Q8_0),
                 _ => true,
             };

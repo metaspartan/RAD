@@ -618,6 +618,10 @@ RAD_API int rad_llm_moe_gu_act_iq(void*, const uint8_t*, const uint8_t*, const f
 RAD_API int rad_llm_moe_dn_iq(void*, const uint8_t*, const void*, const int*, const float*, float*, int, int, int, int, int) { return 1; }
 RAD_API int rad_llm_moe_gu_act_grouped_iq(void*, const uint8_t*, const uint8_t*, const float*, const int*, const int*, const int*, const int*, void*, int, int, int, int, int, int, int, int) { return 1; }
 RAD_API int rad_llm_moe_dn_grouped_iq(void*, const uint8_t*, const void*, const float*, const int*, const int*, const int*, const int*, float*, int, int, int, int, int, int) { return 1; }
+RAD_API int rad_llm_exl3_i8_supported() { return 0; }
+RAD_API int rad_llm_gemm_exl3_i8(void*, const uint8_t*, const float*, float*, int, int, int, int) { return 1; }
+RAD_API int rad_llm_moe_exl3_i8_gu_act_grouped(void*, const uint8_t*, const uint8_t*, const float*, const int*, const int*, const int*, const int*, void*, int, int, int, int, int, int, int, int) { return 1; }
+RAD_API int rad_llm_moe_exl3_i8_dn_grouped(void*, const uint8_t*, const void*, const float*, const int*, const int*, const int*, const int*, float*, int, int, int, int, int, int) { return 1; }
 
 RAD_API int rad_llm_moe_gu_act_q4_0(void*, const uint8_t* w_gate_exps, const uint8_t* w_up_exps, const void* xq, const int* d_itop, void* act_q8, int n_ff, int k_dim, int topk, int b, int act_kind) {
     int nblk_in = k_dim >> 5;

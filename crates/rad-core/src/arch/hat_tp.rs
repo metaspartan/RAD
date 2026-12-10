@@ -148,6 +148,7 @@ impl StandardLlm {
                 LinearFormat::Q2_0 => 42,
                 LinearFormat::Q4_0 => 2,
                 LinearFormat::Q8_0 => 8,
+                LinearFormat::Exl3I8(_) => 43,
                 LinearFormat::Bf16 => 30,
                 LinearFormat::F32 => 0,
             };

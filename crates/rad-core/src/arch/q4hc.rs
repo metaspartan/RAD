@@ -64,6 +64,11 @@ impl HcState {
             return Ok(None);
         }
         let hc_mult = cfg.hc_mult;
+        let lin_fmt = if std::env::var("RAD_HC_Q8").map(|v| v == "1").unwrap_or(false) {
+            LinearFormat::Q8_0
+        } else {
+            lin_fmt
+        };
         let n_embd = cfg.n_embd;
         let hc_dim = hc_mult * n_embd;
         let actual_low_rank = if cfg.hc_low_rank > 0 { cfg.hc_low_rank } else { 256 };
@@ -184,6 +189,11 @@ impl HcState {
             return Ok(None);
         }
         let hc_mult = cfg.hc_mult;
+        let lin_fmt = if std::env::var("RAD_HC_Q8").map(|v| v == "1").unwrap_or(false) {
+            LinearFormat::Q8_0
+        } else {
+            lin_fmt
+        };
         let n_embd = cfg.n_embd;
         let hc_dim = hc_mult * n_embd;
         let actual_low_rank = if cfg.hc_low_rank > 0 { cfg.hc_low_rank } else { 256 };
@@ -806,6 +816,7 @@ pub struct StackedMoeFfn {
     pub w_up_s2: Option<DevBuf>,
     pub w_down_s2: Option<DevBuf>,
     pub gguf_iq_types: Option<(u32, u32, u32)>,
+    pub exl3_i8_bits: Option<(i32, i32, i32)>,
     pub ssd_stream: Option<crate::weights::ssd_stream::SsdMoeLayer>,
     pub n_expert: usize,
     pub exp_start: usize,
@@ -982,6 +993,7 @@ pub fn load_stacked_moe_gguf(
         w_up_s2: None,
         w_down_s2: None,
         gguf_iq_types,
+        exl3_i8_bits: None,
         ssd_stream,
         n_expert,
         exp_start: 0,
@@ -1045,6 +1057,7 @@ pub fn load_stacked_moe_hf(
         .and_then(|n| src.load_f32_dev(n).ok());
     let mut tfq_shared: Option<DenseMlp> = None;
     let mut nvfp4_s2: Option<(DevBuf, DevBuf, DevBuf)> = None;
+    let mut exl3_i8_bits: Option<(i32, i32, i32)> = None;
     let (w_gate_exps, w_up_exps, w_down_exps, n_expert, n_ff_exp, _) =
         if let Some(tfq) = src.tfq_index().filter(|t| t.has_layer(li)) {
             let n_exp = if cfg.n_expert > 0 { cfg.n_expert } else { router.n_out };
@@ -1077,9 +1090,21 @@ pub fn load_stacked_moe_hf(
             let is_nv = unsafe { ops_ext::rad_llm_moe_nvfp4_supported() != 0 }
                 && src.has_tensor(&format!("{exp_pref}.0.gate_proj.weight_scale"))
                 && src.has_tensor(&format!("{exp_pref}.0.gate_proj.weight_scale_2"));
+            let is_exl3_i8 = !is_nv
+                && unsafe { ops_ext::rad_llm_exl3_i8_supported() != 0 }
+                && src.is_native_exl3_i8_weight(&format!("{exp_pref}.0.gate_proj.weight"))
+                && src.is_native_exl3_i8_weight(&format!("{exp_pref}.0.up_proj.weight"))
+                && src.is_native_exl3_i8_weight(&format!("{exp_pref}.0.down_proj.weight"));
             if is_nv {
                 let (wg, wu, wd, sg, su, sd, ne, nff, nemb) = src.load_safetensors_experts_unfused_nvfp4(&exp_pref, n_exp)?;
                 nvfp4_s2 = Some((sg, su, sd));
+                (wg, wu, wd, ne, nff, nemb)
+            } else if is_exl3_i8 {
+                let (wg, wu, wd, bits3, ne, nff, nemb) = src.load_safetensors_experts_unfused_exl3_i8(&exp_pref, n_exp)?;
+                exl3_i8_bits = Some(bits3);
+                if li == 0 {
+                    eprintln!("rad: native GPU EXL3-INT8 MoE enabled (zero requantization, bits={}/{}/{})", bits3.0, bits3.1, bits3.2);
+                }
                 (wg, wu, wd, ne, nff, nemb)
             } else {
                 src.load_safetensors_experts_unfused_q4(&exp_pref, n_exp)?
@@ -1118,6 +1143,7 @@ pub fn load_stacked_moe_hf(
         w_up_s2,
         w_down_s2,
         gguf_iq_types: None,
+        exl3_i8_bits,
         ssd_stream: None,
         n_expert,
         exp_start: 0,
@@ -1195,6 +1221,7 @@ pub fn load_stacked_moe_hf_sharded(
         w_up_s2: Some(su),
         w_down_s2: Some(sd),
         gguf_iq_types: None,
+        exl3_i8_bits: None,
         ssd_stream: None,
         n_expert,
         exp_start,
@@ -1372,6 +1399,58 @@ pub fn run_stacked_moe_routed(
                     b as i32,
                 );
             }
+            return Ok(());
+        }
+        if let Some((bg, bu, bd)) = moe.exl3_i8_bits {
+            let total_pairs = (b as i32) * topk;
+            if !fused_rg {
+                ops_ext::rad_llm_moe_group_experts(
+                    s,
+                    sc.d_itop.ptr as *const i32,
+                    sc.d_act_exps.ptr as *mut i32,
+                    sc.d_exp_offsets.ptr as *mut i32,
+                    sc.d_exp_pairs.ptr as *mut i32,
+                    sc.d_n_act.ptr as *mut i32,
+                    moe.n_expert as i32,
+                    total_pairs,
+                );
+            }
+            ops_ext::rad_llm_moe_exl3_i8_gu_act_grouped(
+                s,
+                moe.w_gate_exps.ptr as *const u8,
+                moe.w_up_exps.ptr as *const u8,
+                norm_buf.ptr as *const f32,
+                sc.d_act_exps.ptr as *const i32,
+                sc.d_exp_offsets.ptr as *const i32,
+                sc.d_exp_pairs.ptr as *const i32,
+                sc.d_n_act.ptr as *const i32,
+                sc.d_act_q8.ptr,
+                moe.n_ff_exp as i32,
+                n_embd,
+                topk,
+                moe.n_expert as i32,
+                total_pairs,
+                bg,
+                bu,
+                act_i,
+            );
+            ops_ext::rad_llm_moe_exl3_i8_dn_grouped(
+                s,
+                moe.w_down_exps.ptr as *const u8,
+                sc.d_act_q8.ptr,
+                sc.d_wtop.ptr as *const f32,
+                sc.d_act_exps.ptr as *const i32,
+                sc.d_exp_offsets.ptr as *const i32,
+                sc.d_exp_pairs.ptr as *const i32,
+                sc.d_n_act.ptr as *const i32,
+                out_buf.ptr as *mut f32,
+                n_embd,
+                moe.n_ff_exp as i32,
+                topk,
+                moe.n_expert as i32,
+                total_pairs,
+                bd,
+            );
             return Ok(());
         }
         if let Some((gt, ut, dt)) = moe.gguf_iq_types {

@@ -1635,4 +1635,51 @@ extern "C" {
     ) -> i32;
     pub fn rad_llm_multi_dev_ptrs_supported() -> i32;
     pub fn rad_llm_moe_ep_mask(s: HipStream, d_itop: *mut i32, d_wtop: *mut f32, total_pairs: i32, exp_start: i32, exp_count: i32) -> i32;
+    pub fn rad_llm_exl3_i8_supported() -> i32;
+    pub fn rad_llm_gemm_exl3_i8(
+        s: HipStream,
+        w_packed: *const u8,
+        x_f32: *const f32,
+        y_f32: *mut f32,
+        n_out: i32,
+        k_dim: i32,
+        b: i32,
+        bits: i32,
+    ) -> i32;
+    pub fn rad_llm_moe_exl3_i8_gu_act_grouped(
+        s: HipStream,
+        w_gate_exps: *const u8,
+        w_up_exps: *const u8,
+        x_f32: *const f32,
+        d_act_exps: *const i32,
+        d_exp_offsets: *const i32,
+        d_exp_pairs: *const i32,
+        d_n_act: *const i32,
+        act_f16: *mut core::ffi::c_void,
+        n_ff: i32,
+        k_dim: i32,
+        topk: i32,
+        n_exp: i32,
+        total_pairs: i32,
+        bits_g: i32,
+        bits_u: i32,
+        act_kind: i32,
+    ) -> i32;
+    pub fn rad_llm_moe_exl3_i8_dn_grouped(
+        s: HipStream,
+        w_down_exps: *const u8,
+        act_f16: *const core::ffi::c_void,
+        d_wtop: *const f32,
+        d_act_exps: *const i32,
+        d_exp_offsets: *const i32,
+        d_exp_pairs: *const i32,
+        d_n_act: *const i32,
+        out_f32: *mut f32,
+        n_embd: i32,
+        n_ff: i32,
+        topk: i32,
+        n_exp: i32,
+        total_pairs: i32,
+        bits_d: i32,
+    ) -> i32;
 }

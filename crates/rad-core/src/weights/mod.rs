@@ -1,5 +1,6 @@
 pub mod dequant;
 pub mod dit_lora;
+pub mod exl3;
 pub mod gguf_lora;
 pub mod gpu_linear;
 pub mod iq1_grid;
@@ -160,7 +161,10 @@ impl WeightSource {
         match self {
             Self::Gguf(g, _, _) => g.has_tensor(name),
             Self::Safetensors { st, mirai, .. } => {
-                st.has_tensor(name) || mirai.as_ref().map(|m| m.has_matrix(name)).unwrap_or(false)
+                st.has_tensor(name)
+                    || mirai.as_ref().map(|m| m.has_matrix(name)).unwrap_or(false)
+                    || exl3::has_exl3(st, name)
+                    || exl3::has_int8_w32(st, name)
             }
         }
     }
@@ -221,6 +225,9 @@ impl WeightSource {
                             return Ok(sh);
                         }
                     }
+                    if let Some(sh) = exl3::matrix_shape(st, name) {
+                        return Ok(sh);
+                    }
                 }
                 let (t, _) = st.tensor_bytes(name)?;
                 let mut shape = t.shape.clone();
@@ -265,6 +272,12 @@ impl WeightSource {
                         if m.has_matrix(name) {
                             return mirai::decode_mirai_matrix_f32(st, m, name);
                         }
+                    }
+                    if exl3::has_exl3(st, name) {
+                        return exl3::decode_exl3_matrix_f32(st, name);
+                    }
+                    if exl3::has_int8_w32(st, name) {
+                        return exl3::load_int8_w32_f32(st, name);
                     }
                 }
                 let (t, bytes) = st.tensor_bytes(name)?;
@@ -591,6 +604,15 @@ impl WeightSource {
                         if m.has_matrix(weight_name) {
                             return mirai::load_mirai_linear_gpu(st, m, weight_name, bias, target_fmt);
                         }
+                    }
+                    if exl3::has_exl3(st, weight_name) {
+                        let allow_native = !(weight_name.ends_with("lm_head.weight")
+                            || weight_name.ends_with("output.weight")
+                            || weight_name.ends_with("embed_tokens.weight"));
+                        return exl3::load_exl3_linear_gpu(st, weight_name, bias, target_fmt, allow_native);
+                    }
+                    if exl3::has_int8_w32(st, weight_name) {
+                        return exl3::load_int8_w32_linear_gpu(st, weight_name, bias, target_fmt);
                     }
                 }
                 let has_lora = lora.as_ref().map(|l| l.has_match(weight_name)).unwrap_or(false);
@@ -1423,34 +1445,38 @@ impl WeightSource {
                                 let ei = start + i;
                                 let pref = format!("{experts_prefix}.{ei}.{proj}");
                                 let wn = format!("{pref}.weight");
-                                let (t, bytes) = st.tensor_bytes(&wn)?;
-                                let q8 = if t.dtype == "U8" && st.has_tensor(&format!("{pref}.weight_scale")) && st.has_tensor(&format!("{pref}.weight_scale_2")) {
-                                    let (_, s1_b) = st.tensor_bytes(&format!("{pref}.weight_scale"))?;
-                                    let (s2_t, s2_b) = st.tensor_bytes(&format!("{pref}.weight_scale_2"))?;
-                                    let s2 = dequant::decode_st_to_f32(&s2_t.dtype, s2_b).first().copied().unwrap_or(1.0);
-                                    let f = dequant::dequant_nvfp4_st_to_f32(bytes, s1_b, s2, n_out, n_in);
-                                    dequant::quantize_f32_rows_to_q(&f, false)
-                                } else if t.dtype == "F8_E4M3" && st.has_tensor(&format!("{pref}.weight_scale_inv")) {
-                                    let (st_sc, sc_b) = st.tensor_bytes(&format!("{pref}.weight_scale_inv"))?;
-                                    let sc_v = dequant::decode_st_to_f32(&st_sc.dtype, sc_b);
-                                    let sr = st_sc.shape.first().copied().unwrap_or(1).max(1);
-                                    let sc_c = st_sc.shape.get(1).copied().unwrap_or(1).max(1);
-                                    let blk_r = (n_out + sr - 1) / sr;
-                                    let blk_c = (n_in + sc_c - 1) / sc_c;
-                                    let f = dequant::dequant_fp8_block_to_f32(bytes, &sc_v, n_out, n_in, blk_r, blk_c);
-                                    dequant::quantize_f32_rows_to_q(&f, false)
-                                } else if t.dtype == "U32" && st.has_tensor(&format!("{pref}.scales")) && st.has_tensor(&format!("{pref}.biases")) {
-                                    let (ts, bs) = st.tensor_bytes(&format!("{pref}.scales"))?;
-                                    let (tb, bb) = st.tensor_bytes(&format!("{pref}.biases"))?;
-                                    let sc_v = dequant::decode_st_to_f32(&ts.dtype, bs);
-                                    let bi_v = dequant::decode_st_to_f32(&tb.dtype, bb);
-                                    let (bits, def_gs) = self.mlx_quant_for(&wn);
-                                    let s_cols = ts.shape.last().copied().unwrap_or(0);
-                                    let gs = if s_cols > 0 { n_in / s_cols } else { def_gs };
-                                    dequant::dequant_mlx_affine_to_q(bytes, &sc_v, &bi_v, n_out, n_in, bits, gs, false)
+                                let q8 = if !st.has_tensor(&wn) && exl3::has_exl3(st, &wn) {
+                                    exl3::decode_exl3_matrix_q8_0(st, &wn)?.0
                                 } else {
-                                    let f = dequant::decode_st_to_f32(&t.dtype, bytes);
-                                    dequant::quantize_f32_rows_to_q(&f, false)
+                                    let (t, bytes) = st.tensor_bytes(&wn)?;
+                                    if t.dtype == "U8" && st.has_tensor(&format!("{pref}.weight_scale")) && st.has_tensor(&format!("{pref}.weight_scale_2")) {
+                                        let (_, s1_b) = st.tensor_bytes(&format!("{pref}.weight_scale"))?;
+                                        let (s2_t, s2_b) = st.tensor_bytes(&format!("{pref}.weight_scale_2"))?;
+                                        let s2 = dequant::decode_st_to_f32(&s2_t.dtype, s2_b).first().copied().unwrap_or(1.0);
+                                        let f = dequant::dequant_nvfp4_st_to_f32(bytes, s1_b, s2, n_out, n_in);
+                                        dequant::quantize_f32_rows_to_q(&f, false)
+                                    } else if t.dtype == "F8_E4M3" && st.has_tensor(&format!("{pref}.weight_scale_inv")) {
+                                        let (st_sc, sc_b) = st.tensor_bytes(&format!("{pref}.weight_scale_inv"))?;
+                                        let sc_v = dequant::decode_st_to_f32(&st_sc.dtype, sc_b);
+                                        let sr = st_sc.shape.first().copied().unwrap_or(1).max(1);
+                                        let sc_c = st_sc.shape.get(1).copied().unwrap_or(1).max(1);
+                                        let blk_r = (n_out + sr - 1) / sr;
+                                        let blk_c = (n_in + sc_c - 1) / sc_c;
+                                        let f = dequant::dequant_fp8_block_to_f32(bytes, &sc_v, n_out, n_in, blk_r, blk_c);
+                                        dequant::quantize_f32_rows_to_q(&f, false)
+                                    } else if t.dtype == "U32" && st.has_tensor(&format!("{pref}.scales")) && st.has_tensor(&format!("{pref}.biases")) {
+                                        let (ts, bs) = st.tensor_bytes(&format!("{pref}.scales"))?;
+                                        let (tb, bb) = st.tensor_bytes(&format!("{pref}.biases"))?;
+                                        let sc_v = dequant::decode_st_to_f32(&ts.dtype, bs);
+                                        let bi_v = dequant::decode_st_to_f32(&tb.dtype, bb);
+                                        let (bits, def_gs) = self.mlx_quant_for(&wn);
+                                        let s_cols = ts.shape.last().copied().unwrap_or(0);
+                                        let gs = if s_cols > 0 { n_in / s_cols } else { def_gs };
+                                        dequant::dequant_mlx_affine_to_q(bytes, &sc_v, &bi_v, n_out, n_in, bits, gs, false)
+                                    } else {
+                                        let f = dequant::decode_st_to_f32(&t.dtype, bytes);
+                                        dequant::quantize_f32_rows_to_q(&f, false)
+                                    }
                                 };
                                 part[i * exp_q8_bytes..(i + 1) * exp_q8_bytes].copy_from_slice(&q8);
                             }
@@ -1481,6 +1507,24 @@ impl WeightSource {
         let (dst_u, _, _) = load_proj("up_proj")?;
         let (dst_d, _, _) = load_proj("down_proj")?;
         Ok((dst_g, dst_u, dst_d, n_exp, n_ff, n_embd))
+    }
+
+    pub fn load_safetensors_experts_unfused_exl3_i8(
+        &self,
+        experts_prefix: &str,
+        n_exp: usize,
+    ) -> Result<(DevBuf, DevBuf, DevBuf, (i32, i32, i32), usize, usize, usize)> {
+        let Self::Safetensors { st, .. } = self else {
+            anyhow::bail!("load_safetensors_experts_unfused_exl3_i8 requires safetensors");
+        };
+        exl3::load_experts_unfused_exl3_i8(st, experts_prefix, n_exp)
+    }
+
+    pub fn is_native_exl3_i8_weight(&self, name: &str) -> bool {
+        match self {
+            Self::Safetensors { st, .. } => exl3::is_native_exl3_i8(st, name),
+            Self::Gguf(_, _, _) => false,
+        }
     }
 
     pub fn load_safetensors_experts_unfused_nvfp4(

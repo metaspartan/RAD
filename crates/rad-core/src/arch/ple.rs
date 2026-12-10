@@ -154,6 +154,7 @@ struct MlxPleShard {
     bits: usize,
     group_size: usize,
     fp8_scale: f32,
+    codebook: [f32; 16],
 }
 
 enum PleTable {
@@ -306,6 +307,15 @@ impl PleTable {
                             let byte = wb[j];
                             dst[j * 2] = sc * (((byte & 0x0f) as f32) - 7.5f32);
                             dst[j * 2 + 1] = sc * (((byte >> 4) as f32) - 7.5f32);
+                        }
+                    } else if sh.s_dtype == 5 {
+                        let sb = &mmaps[sh.s_mmap][sh.s_off + lr * sh.s_row_bytes..sh.s_off + (lr + 1) * sh.s_row_bytes];
+                        let sc = f16_to_f32(u16::from_le_bytes([sb[0], sb[1]]));
+                        let pairs = cols / 2;
+                        for j in 0..pairs {
+                            let byte = wb[j];
+                            dst[j * 2] = sc * sh.codebook[(byte & 0x0f) as usize];
+                            dst[j * 2 + 1] = sc * sh.codebook[(byte >> 4) as usize];
                         }
                     } else {
                         for (i, d) in dst.iter_mut().enumerate() {
@@ -569,20 +579,21 @@ impl PleState {
         };
         let p0 = format!("{lp}{first_li}.ple");
         let pe_pref = if st.has_tensor(&format!("{p0}.ple_embedding.layer_multipliers")) {
-            format!("{p0}.ple_embedding")
+            Some(format!("{p0}.ple_embedding"))
         } else if st.has_tensor(&format!("{p0}.layer_multipliers")) {
-            p0.clone()
+            Some(p0.clone())
         } else {
-            return Ok(None);
+            None
         };
-        let mult_key = format!("{pe_pref}.layer_multipliers");
-        let fp8_ple_scale = {
-            let sk = format!("{pe_pref}.ngram_embedding.weight_scale");
+        let fp8_ple_scale = if let Some(ref pref) = pe_pref {
+            let sk = format!("{pref}.ngram_embedding.weight_scale");
             if st.has_tensor(&sk) {
                 src.load_f32(&sk).ok().and_then(|v| v.first().copied()).unwrap_or(1.0f32)
             } else {
                 1.0f32
             }
+        } else {
+            1.0f32
         };
         let tc = root_cfg.get("text_config").unwrap_or(root_cfg);
         let n_parts = tc.get("split_ngram_parts").and_then(|v| v.as_u64()).unwrap_or(128) as usize;
@@ -602,9 +613,10 @@ impl PleState {
         let mut shards: Vec<MlxPleShard> = Vec::with_capacity(n_parts);
         let mut total_rows = 0usize;
         let mut head_dim = 0usize;
+        if let Some(ref pref) = pe_pref {
         for si in 0..n_parts {
-            let mlx_pref = format!("{pe_pref}.ngram_embedding.shards.{si}");
-            let hf_name = format!("{pe_pref}.ngram_embedding.shard_{si}.weight");
+            let mlx_pref = format!("{pref}.ngram_embedding.shards.{si}");
+            let hf_name = format!("{pref}.ngram_embedding.shard_{si}.weight");
             let w_key = if st.has_tensor(&format!("{mlx_pref}.weight")) {
                 format!("{mlx_pref}.weight")
             } else if st.has_tensor(&hf_name) {
@@ -652,6 +664,7 @@ impl PleState {
                     bits,
                     group_size: gs,
                     fp8_scale: 1.0,
+                    codebook: [0.0; 16],
                 });
             } else {
                 let cols = wt.shape[1];
@@ -685,11 +698,13 @@ impl PleState {
                     bits: 0,
                     group_size: 1,
                     fp8_scale: fp8_ple_scale,
+                    codebook: [0.0; 16],
                 });
             }
             total_rows += row_count;
         }
-        if shards.is_empty() {
+        }
+        if shards.is_empty() && pe_pref.is_some() {
             let mirai_dir = st.dir.join("ngram-int4");
             if mirai_dir.is_dir() {
                 let mut files: Vec<std::path::PathBuf> = std::fs::read_dir(&mirai_dir)?
@@ -730,27 +745,195 @@ impl PleState {
                         bits: 0,
                         group_size: 1,
                         fp8_scale: 1.0,
+                        codebook: [0.0; 16],
                     });
                     total_rows += row_count;
                 }
             }
         }
-        if shards.is_empty() || head_dim == 0 {
-            return Ok(None);
+        let mut ext_offsets: Option<Vec<u64>> = None;
+        let mut ext_vocab_sizes: Option<Vec<u64>> = None;
+        let mut ext_multipliers: Option<Vec<u64>> = None;
+        let mut ext_eos: Option<i32> = None;
+        if shards.is_empty() {
+            let mut cand_dirs: Vec<std::path::PathBuf> = Vec::new();
+            if let Ok(d) = std::env::var("RAD_PLE_DIR") {
+                if !d.is_empty() {
+                    cand_dirs.push(std::path::PathBuf::from(d));
+                }
+            }
+            cand_dirs.push(st.dir.clone());
+            cand_dirs.push(st.dir.join("ple"));
+            cand_dirs.push(st.dir.join("ngram4"));
+            for md in cand_dirs {
+                let mf = md.join("ngram_manifest.json");
+                if !mf.is_file() {
+                    continue;
+                }
+                let raw = std::fs::read_to_string(&mf)?;
+                let mj: serde_json::Value = serde_json::from_str(&raw)?;
+                if let Some(arr) = mj.get("tables").and_then(|v| v.as_array()) {
+                    let mut entries: Vec<(usize, usize, &serde_json::Value)> = arr
+                        .iter()
+                        .enumerate()
+                        .map(|(idx, e)| {
+                            let ord = e.get("ngram_order").and_then(|v| v.as_u64()).unwrap_or(2) as usize;
+                            let hd = e.get("head").and_then(|v| v.as_u64()).unwrap_or(idx as u64) as usize;
+                            (ord, hd, e)
+                        })
+                        .collect();
+                    entries.sort_by_key(|&(o, h, _)| (o, h));
+                    let mut offs = Vec::with_capacity(entries.len());
+                    let mut vocs = Vec::with_capacity(entries.len());
+                    for (_, _, e) in entries {
+                        let shard_rel = match e.get("shard").and_then(|v| v.as_str()) {
+                            Some(s) => s,
+                            None => continue,
+                        };
+                        let fp = md.join(shard_rel);
+                        if !fp.is_file() {
+                            shards.clear();
+                            break;
+                        }
+                        let c_name = e.get("codes_tensor").and_then(|v| v.as_str()).unwrap_or("codes");
+                        let s_name = e.get("scale_tensor").and_then(|v| v.as_str()).unwrap_or("scale");
+                        let cb_name = e.get("codebook_tensor").and_then(|v| v.as_str()).unwrap_or("codebook");
+                        let sf = crate::safetensors::SafetensorsFile::open(&fp)?;
+                        let (_, c_off, ct) = sf.tensor_file_loc(c_name)?;
+                        let (_, s_off, _) = sf.tensor_file_loc(s_name)?;
+                        let (_, cb_off, cb_t) = sf.tensor_file_loc(cb_name)?;
+                        let row_count = ct.shape[0];
+                        let packed_cols = ct.shape[1];
+                        let cols = packed_cols * 2;
+                        let w_mmap = get_mmap(&fp)?;
+                        let mut cb = [0.0f32; 16];
+                        let cb_n = cb_t.shape.first().copied().unwrap_or(0).min(16);
+                        let cb_elem = if cb_t.dtype == "F16" || cb_t.dtype == "BF16" { 2usize } else { 4usize };
+                        let mut cb_buf = vec![0u8; cb_n * cb_elem];
+                        {
+                            use std::io::{Read, Seek, SeekFrom};
+                            let mut cf = File::open(&fp)?;
+                            cf.seek(SeekFrom::Start(cb_off as u64))?;
+                            cf.read_exact(&mut cb_buf)?;
+                        }
+                        for i in 0..cb_n {
+                            cb[i] = match cb_t.dtype.as_str() {
+                                "F16" => f16_to_f32(u16::from_le_bytes([cb_buf[i * 2], cb_buf[i * 2 + 1]])),
+                                "BF16" => bf16_to_f32(u16::from_le_bytes([cb_buf[i * 2], cb_buf[i * 2 + 1]])),
+                                _ => f32::from_le_bytes([cb_buf[i * 4], cb_buf[i * 4 + 1], cb_buf[i * 4 + 2], cb_buf[i * 4 + 3]]),
+                            };
+                        }
+                        if head_dim == 0 {
+                            head_dim = cols;
+                        }
+                        offs.push(total_rows as u64);
+                        vocs.push(row_count as u64);
+                        shards.push(MlxPleShard {
+                            row_start: total_rows,
+                            row_count,
+                            w_mmap,
+                            w_off: c_off,
+                            w_row_bytes: packed_cols,
+                            s_mmap: w_mmap,
+                            s_off,
+                            s_row_bytes: 2,
+                            b_mmap: w_mmap,
+                            b_off: s_off,
+                            b_row_bytes: 0,
+                            s_dtype: 5,
+                            bits: 0,
+                            group_size: 1,
+                            fp8_scale: 1.0,
+                            codebook: cb,
+                        });
+                        total_rows += row_count;
+                    }
+                    if !shards.is_empty() {
+                        ext_offsets = Some(offs);
+                        ext_vocab_sizes = Some(vocs);
+                        if pe_pref.is_none() {
+                            ext_multipliers = Some(vec![23703573157769, 20109073645365, 8052911324071]);
+                        }
+                        break;
+                    }
+                }
+            }
         }
-        let table = PleTable::MlxShards { mmaps, shards, total_rows };
-        table.prefault();
-        let multipliers: Vec<u64> = src.load_i64(&mult_key)?.into_iter().map(|v| v as u64).collect();
-        let head_offsets: Vec<u64> = src
-            .load_i64(&format!("{pe_pref}.ngram_heads_offsets"))?
-            .into_iter()
-            .map(|v| v as u64)
-            .collect();
-        let head_vocab_sizes: Vec<u64> = src
-            .load_i64(&format!("{pe_pref}.ngram_heads_vocab_sizes"))?
-            .into_iter()
-            .map(|v| v as u64)
-            .collect();
+        let table = if !shards.is_empty() && head_dim > 0 {
+            let t = PleTable::MlxShards { mmaps, shards, total_rows };
+            t.prefault();
+            t
+        } else if let Ok(gp) = std::env::var("RAD_PLE_GGUF") {
+            let gp = gp.trim();
+            if gp.is_empty() {
+                return Ok(None);
+            }
+            let g = rad_gguf::GgufFile::open(std::path::Path::new(gp))?;
+            if !g.has_tensor("per_layer_token_embd.weight") {
+                return Ok(None);
+            }
+            let p = g.kv_str("general.architecture").unwrap_or("qwen4exp").to_string();
+            let t = g
+                .tensors
+                .get("per_layer_token_embd.weight")
+                .ok_or_else(|| anyhow!("missing per_layer_token_embd.weight"))?;
+            let shard_path = g
+                .tensor_shard_path("per_layer_token_embd.weight")
+                .ok_or_else(|| anyhow!("missing shard path for per_layer_token_embd.weight"))?;
+            head_dim = t.dims[0] as usize;
+            let table_rows = t.dims[1] as usize;
+            let table_off = t.offset as usize;
+            let table_ggml_type = t.ggml_type;
+            let (blk_elems, blk_bytes) = rad_gguf::ggml_type_block(table_ggml_type);
+            let row_bytes = ((head_dim as u64).div_ceil(blk_elems) * blk_bytes) as usize;
+            let table_bytes = (table_rows as u64).saturating_mul(row_bytes as u64);
+            let sys_ram = crate::weights::ssd_stream::detect_system_ram_bytes();
+            let use_ssd_ple = crate::weights::ssd_stream::ssd_stream_enabled()
+                || table_bytes > (sys_ram * 40 / 100);
+            ext_multipliers = g.kv_u64_arr(&format!("{p}.ple.layer_multipliers"));
+            ext_offsets = g.kv_u64_arr(&format!("{p}.ple.head_offsets"));
+            ext_vocab_sizes = g.kv_u64_arr(&format!("{p}.ple.head_vocab_sizes"));
+            ext_eos = g.kv_u64(&format!("{p}.ple.eos_token_id")).map(|v| v as i32);
+            if use_ssd_ple {
+                PleTable::GgufStream(crate::weights::ssd_stream::SsdPleReader::open(
+                    shard_path,
+                    t.offset,
+                    table_rows,
+                    table_ggml_type,
+                    row_bytes,
+                    head_dim,
+                )?)
+            } else {
+                let f = File::open(shard_path)?;
+                let mmap = unsafe { Mmap::map(&f)? };
+                let t_mm = PleTable::Gguf { mmap, table_off, table_rows, table_ggml_type, row_bytes };
+                t_mm.prefault();
+                t_mm
+            }
+        } else {
+            return Ok(None);
+        };
+        let multipliers: Vec<u64> = if let Some(ref pref) = pe_pref {
+            src.load_i64(&format!("{pref}.layer_multipliers"))?.into_iter().map(|v| v as u64).collect()
+        } else {
+            ext_multipliers.ok_or_else(|| anyhow!("missing ple layer_multipliers"))?
+        };
+        let head_offsets: Vec<u64> = if let Some(ref pref) = pe_pref {
+            src.load_i64(&format!("{pref}.ngram_heads_offsets"))?
+                .into_iter()
+                .map(|v| v as u64)
+                .collect()
+        } else {
+            ext_offsets.ok_or_else(|| anyhow!("missing ple head_offsets"))?
+        };
+        let head_vocab_sizes: Vec<u64> = if let Some(ref pref) = pe_pref {
+            src.load_i64(&format!("{pref}.ngram_heads_vocab_sizes"))?
+                .into_iter()
+                .map(|v| v as u64)
+                .collect()
+        } else {
+            ext_vocab_sizes.ok_or_else(|| anyhow!("missing ple head_vocab_sizes"))?
+        };
         let ngram_size = cfg.ple_ngram_size.max(3);
         let heads_per_ngram = tc.get("heads_per_ngram").and_then(|v| v.as_u64()).unwrap_or(8) as usize;
         let n_heads = (ngram_size - 1) * heads_per_ngram;
@@ -758,12 +941,13 @@ impl PleState {
         let conv_kernel = cfg.ple_conv_kernel.max(4);
         let conv_dilation = ngram_size;
         let conv_hist = (conv_kernel - 1) * conv_dilation;
-        let eos_token_id = tc
-            .get("eos_token_id")
-            .or_else(|| root_cfg.get("eos_token_id"))
-            .and_then(|v| v.as_i64().or_else(|| v.as_array().and_then(|a| a.last()).and_then(|x| x.as_i64())))
-            .map(|v| v as i32)
-            .unwrap_or_else(|| cfg.eos_token_ids.first().copied().unwrap_or(248044));
+        let eos_token_id = ext_eos.unwrap_or_else(|| {
+            tc.get("eos_token_id")
+                .or_else(|| root_cfg.get("eos_token_id"))
+                .and_then(|v| v.as_i64().or_else(|| v.as_array().and_then(|a| a.last()).and_then(|x| x.as_i64())))
+                .map(|v| v as i32)
+                .unwrap_or_else(|| cfg.eos_token_ids.first().copied().unwrap_or(248044))
+        });
         let norm_off = cfg.norm_weight_offset;
         let load_norm_plus = |name: &str| -> Result<DevBuf> {
             if norm_off == 0.0 {

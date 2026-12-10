@@ -8,6 +8,7 @@ pub enum LinearFormat {
     Q2_0,
     Q4_0,
     Q8_0,
+    Exl3I8(u8),
     Bf16,
     F32,
 }
@@ -57,6 +58,9 @@ impl GpuLinear {
                     } else {
                         ops::rad_gemm_q8_0_sudot4(stream, self.w.ptr as *const u8, x_q8_scratch, y_f32, n, k, b)
                     }
+                }
+                LinearFormat::Exl3I8(bits) => {
+                    crate::arch::ops_ext::rad_llm_gemm_exl3_i8(stream, self.w.ptr as *const u8, x_f32, y_f32, n, k, b, bits as i32)
                 }
                 LinearFormat::Bf16 => {
                     if b == 1 {
@@ -128,6 +132,9 @@ impl GpuLinear {
                 }
                 LinearFormat::Q8_0 => {
                     ops::rad_gemm_q8_0_sudot4(stream, self.w.ptr as *const u8, x_q8, y_f32, n, k, b)
+                }
+                LinearFormat::Exl3I8(bits) => {
+                    crate::arch::ops_ext::rad_llm_gemm_exl3_i8(stream, self.w.ptr as *const u8, x_f32, y_f32, n, k, b, bits as i32)
                 }
                 LinearFormat::Bf16 => {
                     if b == 1 {

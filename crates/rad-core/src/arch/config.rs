@@ -371,6 +371,8 @@ impl LlmConfig {
         }
         if eos.is_empty() {
             eos.push(if matches!(arch, ArchKind::Qwen4 | ArchKind::Qwen4Moe) { 248046 } else if matches!(arch, ArchKind::Qwen3 | ArchKind::Qwen3Moe | ArchKind::Qwen2) { 151645 } else { 2 });
+        } else if matches!(arch, ArchKind::Qwen4 | ArchKind::Qwen4Moe) && !eos.contains(&248046) {
+            eos.push(248046);
         }
         let pad_token_id = g.kv_u64("tokenizer.ggml.padding_token_id").unwrap_or(151643) as i32;
         Ok(Self {
@@ -754,6 +756,8 @@ impl LlmConfig {
         }
         if eos.is_empty() {
             eos.push(if matches!(arch, ArchKind::Qwen4 | ArchKind::Qwen4Moe) { 248046 } else if matches!(arch, ArchKind::Qwen3 | ArchKind::Qwen3Moe | ArchKind::Qwen2) { 151645 } else { 2 });
+        } else if matches!(arch, ArchKind::Qwen4 | ArchKind::Qwen4Moe) && !eos.contains(&248046) {
+            eos.push(248046);
         }
         let pad_token_id = tc
             .get("pad_token_id")
