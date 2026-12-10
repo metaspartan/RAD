@@ -50,7 +50,7 @@ pub fn lerp_adaln_table(table: &[f32], n_rows: usize, dim: usize, t_val: f32) ->
 pub(crate) fn use_fused_nax_qkv() -> bool {
     #[cfg(target_os = "macos")]
     {
-        if !std::env::var("RAD_FLUX_SAGE2").map(|v| v == "1").unwrap_or(false) {
+        if std::env::var("RAD_FLUX_SAGE2").map(|v| v == "0").unwrap_or(false) {
             return false;
         }
         unsafe { ops::rad_mtl_has_nax() != 0 }
@@ -170,7 +170,7 @@ fn load_h3_block(
         let v_rows: Vec<usize> = (2 * q_dim..3 * q_dim).collect();
         let qkv_b_name = format!("{prefix}.attn.qkv_proj.bias");
         let b_opt = if src.has_tensor(&qkv_b_name) { Some(qkv_b_name.as_str()) } else { None };
-        if use_fused_nax_qkv() && q_dim <= 4096 && (hd == 128 || hd == 64) {
+        if use_fused_nax_qkv() && q_dim <= 8192 && (hd == 128 || hd == 64) {
             let mut all_rows = Vec::with_capacity(3 * q_dim);
             all_rows.extend_from_slice(&q_rows);
             all_rows.extend_from_slice(&k_rows);
@@ -458,14 +458,14 @@ fn gpu_total_mem_bytes() -> usize {
 }
 
 impl H3DiT {
-    pub fn load(path: &Path, prefer_q4: bool) -> Result<Self> {
+    pub fn load(path: &Path, prefer_q4: bool, lora_spec: Option<&str>) -> Result<Self> {
         let cfg_path = if path.is_dir() {
             path.join("config.json")
         } else {
             path.parent().unwrap_or_else(|| Path::new(".")).join("config.json")
         };
         let cfg = H3TransformerConfig::from_json_file(&cfg_path);
-        let src = WeightSource::open(path)?;
+        let src = WeightSource::open_with_lora_spec(path, lora_spec)?;
         let is_fl2va_real = src.has_tensor("blocks.0.attn.qkv_proj.weight")
             || src.has_tensor("adaln_t_table")
             || src.has_tensor("video_patch_proj.weight");

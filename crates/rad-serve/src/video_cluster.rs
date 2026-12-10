@@ -6,7 +6,7 @@ use axum::response::IntoResponse;
 use axum::Json;
 use base64::Engine;
 use rad_cluster::{build_hat_tp_plan, ClusterRuntime, DEFAULT_DISCOVERY_PORT};
-use rad_video::{H3VideoPipeline, VideoFormat, VideoGenRequest, VideoGenResult};
+use rad_video::{H3VideoPipeline, MuseTalkPipeline, MuseTalkRequest, VideoFormat, VideoGenRequest, VideoGenResult};
 use serde::Deserialize;
 use tokio::sync::{mpsc, oneshot};
 use crate::types::AppState;
@@ -63,6 +63,62 @@ fn resolve_video_aux_paths(dit_p: &Path, opts: &CliOpts) -> (std::path::PathBuf,
         cands.into_iter().find(|p| p.is_file())
     });
     (vae_p, te_p, tok_p)
+}
+
+pub(crate) fn run_lipsync_cli(opts: &CliOpts) -> anyhow::Result<()> {
+    let mpath = opts
+        .lipsync_model
+        .as_deref()
+        .or(opts.video_model.as_deref())
+        .ok_or_else(|| anyhow::anyhow!("rad lipsync requires --lipsync-model <DIR>"))?;
+    let vpath = opts
+        .lipsync_video
+        .as_deref()
+        .ok_or_else(|| anyhow::anyhow!("rad lipsync requires --video <IN.mp4>"))?;
+    let apath = opts
+        .lipsync_audio
+        .as_deref()
+        .or(opts.audio_ref.as_deref())
+        .ok_or_else(|| anyhow::anyhow!("rad lipsync requires --audio <IN.wav>"))?;
+    let face_box = match opts.lipsync_face_box.as_deref() {
+        Some(spec) => {
+            let p: Vec<usize> = spec
+                .split(',')
+                .map(|s| s.trim().parse::<usize>())
+                .collect::<Result<Vec<_>, _>>()?;
+            if p.len() != 4 {
+                anyhow::bail!("--face-box expects x1,y1,x2,y2");
+            }
+            Some([p[0], p[1], p[2], p[3]])
+        }
+        None => None,
+    };
+    let out_path = if opts.out_path == "out.png" {
+        "out_lipsync.mp4".to_string()
+    } else {
+        opts.out_path.clone()
+    };
+    let fmt = VideoFormat::from_ext(&out_path);
+    let pipe = MuseTalkPipeline::load(Path::new(mpath))?;
+    let res = pipe.lipsync(&MuseTalkRequest {
+        video_path: Path::new(vpath),
+        audio_path: Path::new(apath),
+        face_box,
+        fps_override: None,
+        format: fmt,
+    })?;
+    std::fs::write(&out_path, &res.bytes)?;
+    println!(
+        "wrote {} ({}x{}, {} frames @ {}fps, {:.2}s, {:.1} fps)",
+        out_path,
+        res.width,
+        res.height,
+        res.num_frames,
+        res.fps,
+        res.elapsed_secs,
+        res.num_frames as f64 / res.elapsed_secs.max(1e-6)
+    );
+    Ok(())
 }
 
 pub(crate) fn spawn_video_worker(opts: &CliOpts) -> anyhow::Result<Option<VideoWorkerHandle>> {

@@ -1,5 +1,6 @@
 pub mod codec;
 pub mod config;
+pub mod minimax_music3;
 pub mod music;
 pub mod pipeline;
 pub mod tts;

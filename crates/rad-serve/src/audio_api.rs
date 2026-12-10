@@ -221,10 +221,25 @@ pub(crate) fn spawn_audio_worker(
 }
 
 pub(crate) fn run_audio_cli(opts: &CliOpts) -> anyhow::Result<()> {
-    let input = opts
+    let input_raw = opts
         .prompt
         .as_deref()
         .ok_or_else(|| anyhow::anyhow!("rad {} requires text or prompt input", opts.cmd))?;
+    let input = if let Some(p) = input_raw.strip_prefix('@') {
+        std::fs::read_to_string(p)?
+    } else {
+        input_raw.to_string()
+    };
+    let lyrics = match opts.audio_lyrics.as_deref() {
+        Some(raw) => {
+            if let Some(p) = raw.strip_prefix('@') {
+                Some(std::fs::read_to_string(p)?)
+            } else {
+                Some(raw.to_string())
+            }
+        }
+        None => None,
+    };
     let apath = opts
         .audio_model
         .as_deref()
@@ -241,11 +256,11 @@ pub(crate) fn run_audio_cli(opts: &CliOpts) -> anyhow::Result<()> {
         .as_deref()
         .and_then(|r| decode_ref_audio(r, pipe.cfg.sample_rate));
     let req = AudioRequest {
-        input: input.to_string(),
+        input,
         voice: opts.audio_voice.clone(),
         language: opts.audio_language.clone(),
         instructions: opts.audio_instructions.clone(),
-        lyrics: opts.audio_lyrics.clone(),
+        lyrics,
         reference_audio,
         reference_sample_rate: None,
         reference_text: None,

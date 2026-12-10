@@ -110,7 +110,12 @@ extern "C" int rad_nax_flux_cross_attn_sage2_dispatch(
     int dh,
     int is_causal)
 {
-    static int use_sage2 = (getenv("RAD_FLUX_SAGE2") != nullptr && strcmp(getenv("RAD_FLUX_SAGE2"), "1") == 0) ? 1 : 0;
+    static int env_sage2 = -2;
+    if (env_sage2 == -2) {
+        const char* e = getenv("RAD_FLUX_SAGE2");
+        env_sage2 = (e == nullptr) ? -1 : ((strcmp(e, "0") == 0) ? 0 : 1);
+    }
+    int use_sage2 = (env_sage2 >= 0) ? env_sage2 : ((rad_mtl_has_nax() && (q_len >= 1024 || kv_len >= 1024)) ? 1 : 0);
     if (!use_sage2 || !rad_mtl_has_nax() || !(dh == 128 || dh == 64) || q_len < 64 || kv_len < 64) {
         if (dh == 128 && q_len >= 64 && kv_len >= 64) {
             int q_pad = (q_len + 31) & ~31;

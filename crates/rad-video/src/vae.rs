@@ -10,7 +10,7 @@ use crate::dit::build_rope_3d;
 pub(crate) fn use_fused_vae_nax_qkv() -> bool {
     #[cfg(target_os = "macos")]
     {
-        if !std::env::var("RAD_FLUX_SAGE2").map(|v| v == "1").unwrap_or(false) {
+        if std::env::var("RAD_FLUX_SAGE2").map(|v| v == "0").unwrap_or(false) {
             return false;
         }
         unsafe { ops::rad_mtl_has_nax() != 0 }
@@ -67,6 +67,7 @@ pub struct H3Vae3D {
     d_sin: DevBuf,
     d_rgb: DevBuf,
     rope_key: Option<(usize, usize, usize, usize)>,
+    vae_path: std::path::PathBuf,
 }
 
 unsafe impl Send for H3Vae3D {}
@@ -435,7 +436,167 @@ impl H3Vae3D {
             d_sin: dev_alloc(16)?,
             d_rgb: dev_alloc(16)?,
             rope_key: None,
+            vae_path: path.to_path_buf(),
         })
+    }
+
+    pub fn encode_first_frame_rgb(&self, rgb: &[u8], width: usize, height: usize) -> Result<Vec<f32>> {
+        let src = WeightSource::open(&self.vae_path)?;
+        if !src.has_tensor("encoder.conv_in.weight") {
+            return Err(anyhow!("H3 VAE checkpoint missing encoder.conv_in.weight"));
+        }
+        let mut keep: Vec<DevBuf> = Vec::new();
+        let mut load_c3d_t1 = |prefix: &str| -> Result<(*const f32, *const f32, usize, usize, usize, usize)> {
+            let wn = format!("{prefix}.weight");
+            let sh = src.tensor_shape(&wn)?;
+            let raw = src.load_f32(&wn)?;
+            let bias = src.load_f32(&format!("{prefix}.bias"))?;
+            let (cout, cin, kt, kh, kw) = if sh.len() == 5 {
+                (sh[0], sh[1], sh[2], sh[3], sh[4])
+            } else if sh.len() == 4 {
+                (sh[0], sh[1], 1, sh[2], sh[3])
+            } else {
+                return Err(anyhow!("unexpected H3 encoder conv shape {:?} for {wn}", sh));
+            };
+            let mut w2d = vec![0.0f32; cout * cin * kh * kw];
+            let spatial = kh * kw;
+            let t = kt.saturating_sub(1);
+            for o in 0..cout {
+                for ci in 0..cin {
+                    let dst_base = (o * cin + ci) * spatial;
+                    let src_base = ((o * cin + ci) * kt + t) * spatial;
+                    w2d[dst_base..dst_base + spatial].copy_from_slice(&raw[src_base..src_base + spatial]);
+                }
+            }
+            let dw = upload_f32(&w2d)?;
+            let db = upload_f32(&bias)?;
+            let pw = dw.ptr as *const f32;
+            let pb = db.ptr as *const f32;
+            keep.push(dw);
+            keep.push(db);
+            Ok((pw, pb, cin, cout, kh, kw))
+        };
+        let run_conv = |s: HipStream, x: *const f32, y: *mut f32, w: *const f32, b: *const f32, cin: usize, cout: usize, hin: usize, win: usize, kh: usize, kw: usize, stride: usize, pad: usize| -> Result<(usize, usize)> {
+            let hout = if stride == 2 && pad == 0 { hin / 2 } else { (hin + 2 * pad - kh) / stride + 1 };
+            let wout = if stride == 2 && pad == 0 { win / 2 } else { (win + 2 * pad - kw) / stride + 1 };
+            let rc = unsafe {
+                ops_ext::rad_vae_conv2d(
+                    s, x, w, b, y,
+                    cin as i32, cout as i32, hin as i32, win as i32,
+                    hout as i32, wout as i32, kh as i32, kw as i32,
+                    stride as i32, pad as i32,
+                )
+            };
+            if rc != 0 {
+                return Err(anyhow!("H3 encoder rad_vae_conv2d failed rc={rc}"));
+            }
+            Ok((hout, wout))
+        };
+        let run_gn = |s: HipStream, x: *const f32, y: *mut f32, prefix: &str, c: usize, h: usize, w: usize, keep_v: &mut Vec<DevBuf>| -> Result<()> {
+            let gw = src.load_f32_dev(&format!("{prefix}.weight"))?;
+            let gb = src.load_f32_dev(&format!("{prefix}.bias"))?;
+            let rc = unsafe {
+                ops_ext::rad_vae_groupnorm_silu(
+                    s, x, gw.ptr as *const f32, gb.ptr as *const f32, y,
+                    c as i32, h as i32, w as i32, 32, 1e-6, 1,
+                )
+            };
+            keep_v.push(gw);
+            keep_v.push(gb);
+            if rc != 0 {
+                return Err(anyhow!("H3 encoder groupnorm failed rc={rc}"));
+            }
+            Ok(())
+        };
+        let mut keep_gn: Vec<DevBuf> = Vec::new();
+        let mut h = height;
+        let mut w = width;
+        let hw0 = h * w;
+        let mut img_chw = vec![0.0f32; 3 * hw0];
+        for p in 0..hw0 {
+            for ch in 0..3 {
+                let v = (rgb[p * 3 + ch] as f32) / 255.0;
+                img_chw[ch * hw0 + p] = (v - H3_IMAGENET_MEAN[ch]) / H3_IMAGENET_STD[ch];
+            }
+        }
+        let s = self.stream;
+        let max_bytes = (128 * hw0 * 4).max(1024 * (hw0 / 256).max(1) * 4) * 2;
+        let mut buf_a = dev_alloc(max_bytes)?;
+        let mut buf_b = dev_alloc(max_bytes)?;
+        let mut buf_c = dev_alloc(max_bytes)?;
+        let img_bytes = unsafe { std::slice::from_raw_parts(img_chw.as_ptr() as *const u8, img_chw.len() * 4) };
+        dev_copy_from(&mut buf_a, img_bytes, Some(s))?;
+
+        let (cw, cb, cin, cout, kh, kw) = load_c3d_t1("encoder.conv_in")?;
+        run_conv(s, buf_a.ptr as *const f32, buf_c.ptr as *mut f32, cw, cb, cin, cout, h, w, kh, kw, 1, 1)?;
+        std::mem::swap(&mut buf_a, &mut buf_c);
+        let mut cur_c = cout;
+
+        for di in 0..6usize {
+            for bi in 0..2usize {
+                let bp = format!("encoder.down.{di}.block.{bi}");
+                if !src.has_tensor(&format!("{bp}.conv1.weight")) {
+                    break;
+                }
+                run_gn(s, buf_a.ptr as *const f32, buf_b.ptr as *mut f32, &format!("{bp}.norm1"), cur_c, h, w, &mut keep_gn)?;
+                let (w1, b1, ci1, co1, kh1, kw1) = load_c3d_t1(&format!("{bp}.conv1"))?;
+                run_conv(s, buf_b.ptr as *const f32, buf_c.ptr as *mut f32, w1, b1, ci1, co1, h, w, kh1, kw1, 1, 1)?;
+                run_gn(s, buf_c.ptr as *const f32, buf_b.ptr as *mut f32, &format!("{bp}.norm2"), co1, h, w, &mut keep_gn)?;
+                let (w2, b2, ci2, co2, kh2, kw2) = load_c3d_t1(&format!("{bp}.conv2"))?;
+                run_conv(s, buf_b.ptr as *const f32, buf_c.ptr as *mut f32, w2, b2, ci2, co2, h, w, kh2, kw2, 1, 1)?;
+                let sc_p = format!("{bp}.nin_shortcut");
+                if src.has_tensor(&format!("{sc_p}.weight")) {
+                    let (ws, bs, cis, cos, khs, kws) = load_c3d_t1(&sc_p)?;
+                    run_conv(s, buf_a.ptr as *const f32, buf_b.ptr as *mut f32, ws, bs, cis, cos, h, w, khs, kws, 1, 0)?;
+                    unsafe {
+                        ops::rad_vec_add(s, buf_b.ptr as *const f32, buf_c.ptr as *const f32, buf_c.ptr as *mut f32, (co2 * h * w) as i32);
+                    }
+                } else {
+                    unsafe {
+                        ops::rad_vec_add(s, buf_a.ptr as *const f32, buf_c.ptr as *const f32, buf_c.ptr as *mut f32, (co2 * h * w) as i32);
+                    }
+                }
+                std::mem::swap(&mut buf_a, &mut buf_c);
+                cur_c = co2;
+            }
+            let ds_p = format!("encoder.down.{di}.downsample.conv");
+            if src.has_tensor(&format!("{ds_p}.weight")) {
+                let (wd, bd, cid, cod, khd, kwd) = load_c3d_t1(&ds_p)?;
+                let (hn, wn) = run_conv(s, buf_a.ptr as *const f32, buf_c.ptr as *mut f32, wd, bd, cid, cod, h, w, khd, kwd, 2, 0)?;
+                std::mem::swap(&mut buf_a, &mut buf_c);
+                h = hn;
+                w = wn;
+                cur_c = cod;
+            }
+        }
+        run_gn(s, buf_a.ptr as *const f32, buf_b.ptr as *mut f32, "encoder.norm_out", cur_c, h, w, &mut keep_gn)?;
+        let (wo, bo, cio, coo, kho, kwo) = load_c3d_t1("encoder.conv_out")?;
+        run_conv(s, buf_b.ptr as *const f32, buf_c.ptr as *mut f32, wo, bo, cio, coo, h, w, kho, kwo, 1, 1)?;
+        let out_c = if src.has_tensor("quant_conv.weight") {
+            let (wq, bq, ciq, coq, khq, kwq) = load_c3d_t1("quant_conv")?;
+            run_conv(s, buf_c.ptr as *const f32, buf_b.ptr as *mut f32, wq, bq, ciq, coq, h, w, khq, kwq, 1, 0)?;
+            std::mem::swap(&mut buf_c, &mut buf_b);
+            coq
+        } else {
+            coo
+        };
+        unsafe { rad_hip::hipStreamSynchronize(s); }
+        drop(keep_gn);
+        drop(keep);
+        let mut moments = vec![0.0f32; out_c * h * w];
+        let raw_out = unsafe { std::slice::from_raw_parts_mut(moments.as_mut_ptr() as *mut u8, moments.len() * 4) };
+        dev_copy_to_host(&buf_c, raw_out)?;
+        let c_lat = self.cfg.latent_channels;
+        let hw_lat = h * w;
+        let mut lat = vec![0.0f32; c_lat * hw_lat];
+        for ch in 0..c_lat {
+            let mean = self.cfg.latents_mean.get(ch).copied().unwrap_or(0.0);
+            let std = self.cfg.latents_std.get(ch).copied().unwrap_or(1.0);
+            for p in 0..hw_lat {
+                lat[ch * hw_lat + p] = (moments[ch * hw_lat + p] - mean) / std;
+            }
+        }
+        Ok(lat)
     }
 
     fn ensure_scratch(&mut self, seq: usize, n_tok: usize) -> Result<()> {

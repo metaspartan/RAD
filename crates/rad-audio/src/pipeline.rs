@@ -1,4 +1,5 @@
 use crate::config::{AudioArch, AudioConfig, AudioFormat, AudioModality};
+use crate::minimax_music3::{MiniMaxMusic3Engine, MiniMaxMusic3Params};
 use crate::music::{MusicEngine, MusicParams};
 use crate::tts::{GenericTtsEngine, LibraTtsEngine, TtsParams};
 use crate::voxcpm2::{VoxCpm2Engine, VoxCpm2Params};
@@ -73,6 +74,7 @@ pub struct AudioResult {
 enum LoadedAudioBackend {
     Libra(LibraTtsEngine),
     VoxCpm2(VoxCpm2Engine),
+    MiniMaxMusic3(MiniMaxMusic3Engine),
     Tts(GenericTtsEngine),
     Music(MusicEngine),
 }
@@ -120,6 +122,17 @@ impl AudioPipeline {
                 let eng = VoxCpm2Engine::load(&base, cfg.clone(), stream)?;
                 cfg = eng.cfg.clone();
                 LoadedAudioBackend::VoxCpm2(eng)
+            }
+            AudioArch::MiniMaxMusic3
+                if base.join("language_model").is_dir()
+                    && base.join("rvq_depth_decoder").is_dir()
+                    && base.join("condition_encoder").is_dir()
+                    && base.join("transformer").is_dir()
+                    && base.join("vocoder").is_dir() =>
+            {
+                let eng = MiniMaxMusic3Engine::load(&base, cfg.clone(), stream)?;
+                cfg = eng.cfg.clone();
+                LoadedAudioBackend::MiniMaxMusic3(eng)
             }
             _ if cfg.modality == AudioModality::Speech => {
                 LoadedAudioBackend::Tts(GenericTtsEngine::load(model_path, cfg.clone(), stream)?)
@@ -196,6 +209,19 @@ impl AudioPipeline {
                     seed,
                 };
                 eng.synthesize(&p)?
+            }
+            LoadedAudioBackend::MiniMaxMusic3(eng) => {
+                let p = MiniMaxMusic3Params {
+                    prompt: &req.input,
+                    lyrics: req.lyrics.as_deref(),
+                    duration_seconds: req.duration_seconds.unwrap_or(120.0),
+                    steps: req.steps.unwrap_or(self.cfg.default_steps),
+                    flow_cfg_scale: req.guidance_scale.unwrap_or(self.cfg.default_guidance),
+                    ar_cfg_scale: 1.5,
+                    top_k: req.top_k.unwrap_or(50),
+                    seed,
+                };
+                eng.generate(&p)?
             }
             LoadedAudioBackend::Music(eng) => {
                 let p = MusicParams {
@@ -300,5 +326,19 @@ mod tests {
         assert_eq!(vox.patch_size, 4);
         assert_eq!(vox.latent_dim, 64);
         assert_eq!(vox.default_steps, 10);
+        let m3 = AudioConfig::for_arch(AudioArch::MiniMaxMusic3);
+        assert_eq!(m3.sample_rate, 44100);
+        assert_eq!(m3.channels, 2);
+        assert_eq!(m3.default_steps, 30);
+        assert!((m3.default_guidance - 1.7).abs() < 1e-5);
+        let cap = crate::minimax_music3::clean_caption("## **Dark Trap**\n- <|bpm 148|>\n---\n*Heavy 808*");
+        assert!(cap.contains("Dark Trap"));
+        assert!(cap.contains("bpm is 148"));
+        assert!(cap.contains("Heavy 808"));
+        let lyr = crate::minimax_music3::normalize_lyrics("[Verse 1]\nRise from the ashes\n[Chorus]\nChosen one");
+        assert!(lyr.starts_with("[start]\n[verse 1]\nRise from the ashes\n[chorus]\nChosen one"));
+        let full = crate::minimax_music3::build_prompt_text("Trap beat", "[Verse]\nGo");
+        assert!(full.starts_with("<|im_start|><|caption_start|>"));
+        assert!(full.ends_with("<|lyrics_end|><|im_end|><|audio_start|>"));
     }
 }

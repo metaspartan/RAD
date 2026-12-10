@@ -3,6 +3,7 @@ pub mod dit;
 pub mod gemma4_te;
 pub mod ltx25;
 pub mod ltx25_vae;
+pub mod musetalk;
 pub mod mux;
 pub mod umt5;
 pub mod vae;
@@ -23,6 +24,7 @@ pub use dit::H3DiT;
 pub use gemma4_te::Gemma4TextEncoder;
 pub use ltx25::{Ltx25Config, Ltx25DiT, LTX25_DISTILLED_SIGMAS};
 pub use ltx25_vae::{decode_ltx25_audio_pcm, Ltx25VideoVae};
+pub use musetalk::{MuseTalkPipeline, MuseTalkRequest, MuseTalkResult};
 pub use mux::{encode_uncompressed_avi, encode_video, encode_video_with_audio, encode_wav_pcm16, VideoFormat};
 pub use umt5::Umt5Encoder;
 pub use vae::H3Vae3D;
@@ -232,7 +234,7 @@ impl H3VideoPipeline {
                 (VideoBackend::Ltx25 { dit, vae, gemma4 }, text_enc)
             }
             VideoArch::MiniMaxH3 => {
-                let dit = H3DiT::load(dit_path, prefer_q4)?;
+                let dit = H3DiT::load(dit_path, prefer_q4, lora_spec)?;
                 let vae = H3Vae3D::load(vae_path, prefer_q4)?;
                 let text_enc = match (text_enc_path, tokenizer_path) {
                     (Some(tp), Some(tokp)) => {
@@ -495,20 +497,32 @@ impl H3VideoPipeline {
                     None
                 };
                 let cond_path = req.cond_latent_path.clone().or_else(|| std::env::var("RAD_H3_COND_LATENT").ok());
-                let cond_latent_storage: Option<Vec<f32>> = cond_path.and_then(|p| {
-                    let raw = std::fs::read(&p).ok()?;
-                    let expect = c * h_lat * w_lat * 4;
-                    if raw.len() != expect { return None; }
-                    let mut v = vec![0.0f32; c * h_lat * w_lat];
-                    for (i, ch) in raw.chunks_exact(4).enumerate() {
-                        v[i] = f32::from_le_bytes([ch[0], ch[1], ch[2], ch[3]]);
-                    }
+                let cond_latent_storage: Option<Vec<f32>> = if let Some(ref ref_bytes) = req.ref_image {
+                    let img = image::load_from_memory(ref_bytes)?
+                        .resize_exact(width as u32, height as u32, image::imageops::FilterType::Lanczos3)
+                        .to_rgb8();
+                    let mut v = vae.encode_first_frame_rgb(img.as_raw(), width, height)?;
                     let noise = randn_vec(v.len(), seed);
                     for (x, n) in v.iter_mut().zip(noise.iter()) {
                         *x = 0.999 * (*x) + 0.001 * (*n);
                     }
                     Some(v)
-                });
+                } else {
+                    cond_path.and_then(|p| {
+                        let raw = std::fs::read(&p).ok()?;
+                        let expect = c * h_lat * w_lat * 4;
+                        if raw.len() != expect { return None; }
+                        let mut v = vec![0.0f32; c * h_lat * w_lat];
+                        for (i, ch) in raw.chunks_exact(4).enumerate() {
+                            v[i] = f32::from_le_bytes([ch[0], ch[1], ch[2], ch[3]]);
+                        }
+                        let noise = randn_vec(v.len(), seed);
+                        for (x, n) in v.iter_mut().zip(noise.iter()) {
+                            *x = 0.999 * (*x) + 0.001 * (*n);
+                        }
+                        Some(v)
+                    })
+                };
                 let uncond = if guidance > 1.01 { Some(vec![0.0f32; txt_len * text_dim]) } else { None };
                 let _ = aligned_frames;
 
@@ -731,7 +745,7 @@ mod tests {
 
     #[test]
     fn h3_res_multistep_and_sage2_default_off() {
-        if std::env::var("RAD_FLUX_SAGE2").map(|v| v != "1").unwrap_or(true) {
+        if std::env::var("RAD_FLUX_SAGE2").map(|v| v == "0").unwrap_or(false) {
             assert!(!vae::use_fused_vae_nax_qkv());
             assert!(!dit::use_fused_nax_qkv());
         }

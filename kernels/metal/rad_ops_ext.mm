@@ -1069,11 +1069,32 @@ int rad_mtl_try_consume_adaln_i8(const float* x, int k, int b, void** out_xi8, v
     return 0;
 }
 
+static inline int flux_i8_pref(int seq_len) {
+    static int env_v = -2;
+    if (env_v == -2) {
+        const char* e = getenv("RAD_FLUX_I8");
+        env_v = (e == nullptr) ? -1 : ((strcmp(e, "0") == 0) ? 0 : 1);
+    }
+    if (env_v >= 0) return env_v;
+    return (rad_mtl_has_nax() && seq_len >= 1024) ? 1 : 0;
+}
+
+static inline int flux_sage2_pref(int seq_len) {
+    static int env_v = -2;
+    if (env_v == -2) {
+        const char* e = getenv("RAD_FLUX_SAGE2");
+        env_v = (e == nullptr) ? -1 : ((strcmp(e, "0") == 0) ? 0 : 1);
+    }
+    if (env_v >= 0) return env_v;
+    return (rad_mtl_has_nax() && seq_len >= 1024) ? 1 : 0;
+}
+
 int rad_flux_adaln_mod(hipStream_t s, const float* x, const float* mod_vec, float* y, int dim, int seq_len, float eps, int mode) {
-    static int use_i8 = (getenv("RAD_FLUX_I8") != nullptr && strcmp(getenv("RAD_FLUX_I8"), "1") == 0) ? 1 : 0;
-    rad_mtl_set_flux_i8(use_i8);
     bool is_cont = (g_adaln_base != nullptr && y == g_adaln_base + (size_t)g_adaln_rows * (size_t)dim && dim == g_adaln_dim && g_adaln_rows >= 128);
     bool is_f32_cont = (!is_cont && g_adaln_f32_base != nullptr && y == g_adaln_f32_base + (size_t)g_adaln_f32_rows * (size_t)dim && dim == g_adaln_f32_dim && g_adaln_f32_rows > 0);
+    int eff_seq = is_cont ? (g_adaln_rows + seq_len) : (is_f32_cont ? (g_adaln_f32_rows + seq_len) : seq_len);
+    int use_i8 = flux_i8_pref(eff_seq);
+    rad_mtl_set_flux_i8(use_i8);
     if ((mode == 0 || mode == 2 || mode == 3) && rad_mtl_has_nax() && use_i8 && rad_mtl_has_tp_q4() && (dim & 63) == 0 && (seq_len >= 128 || is_cont)) {
         int row_off = 0;
         const float* promote_src = nullptr;
@@ -1162,7 +1183,7 @@ int rad_flux_qk_norm_rope(hipStream_t s, float* q, float* k, const float* norm_q
         return 0;
     }
     if (k == nullptr && rad_mtl_has_nax() && (dh == 128 || dh == 64)) return rad_nax_flux_qkv_packed_qk_norm_rope(s, q, norm_q, norm_k, cos_tbl, sin_tbl, seq_len, n_head, dh, eps);
-    static int use_sage2 = (getenv("RAD_FLUX_SAGE2") != nullptr && strcmp(getenv("RAD_FLUX_SAGE2"), "1") == 0) ? 1 : 0;
+    int use_sage2 = flux_sage2_pref(seq_len);
     bool force_inplace = (eps < 0.0f);
     if (force_inplace) eps = -eps;
     if (!force_inplace && rad_mtl_has_nax() && (dh == 128 || dh == 64) && use_sage2) {
@@ -1191,9 +1212,9 @@ int rad_flux_qk_norm_rope(hipStream_t s, float* q, float* k, const float* norm_q
 }
 
 int rad_flux_bidir_attn(hipStream_t s, const float* q, const float* k, const float* v, float* out, int seq_len, int n_head, int dh) {
-    static int use_i8_flux = (getenv("RAD_FLUX_I8") != nullptr && strcmp(getenv("RAD_FLUX_I8"), "1") == 0) ? 1 : 0;
+    int use_i8_flux = flux_i8_pref(seq_len);
     rad_mtl_set_flux_i8(use_i8_flux);
-    static int use_sage2 = (getenv("RAD_FLUX_SAGE2") != nullptr && strcmp(getenv("RAD_FLUX_SAGE2"), "1") == 0) ? 1 : 0;
+    int use_sage2 = flux_sage2_pref(seq_len);
     if (k == nullptr && v == nullptr && rad_mtl_has_nax() && (dh == 128 || dh == 64)) return rad_nax_flux_qkv_packed_bidir_attn(s, q, out, seq_len, n_head, dh);
     if (rad_mtl_has_nax() && (dh == 128 || dh == 64)) {
         if (!use_sage2 && (dh == 128 || dh == 64)) {
@@ -1281,7 +1302,7 @@ int rad_flux_bidir_attn(hipStream_t s, const float* q, const float* k, const flo
 extern "C" int rad_nax_flux_cross_attn_sage2_dispatch(hipStream_t s, const float* q, const float* k, const float* v, float* out, int q_len, int kv_len, int n_head, int dh, int is_causal);
 
 int rad_flux_cross_attn(hipStream_t s, const float* q, const float* k, const float* v, float* out, int q_len, int kv_len, int n_head, int dh, int is_causal) {
-    static int use_i8_flux = (getenv("RAD_FLUX_I8") != nullptr && strcmp(getenv("RAD_FLUX_I8"), "1") == 0) ? 1 : 0;
+    int use_i8_flux = flux_i8_pref(q_len > kv_len ? q_len : kv_len);
     rad_mtl_set_flux_i8(use_i8_flux);
     g_flux_sage2_qk_tag = nullptr;
     return rad_nax_flux_cross_attn_sage2_dispatch(s, q, k, v, out, q_len, kv_len, n_head, dh, is_causal);

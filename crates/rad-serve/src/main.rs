@@ -41,6 +41,7 @@ pub(crate) struct CliOpts {
     pub(crate) cmd: String,
     pub(crate) prompt: Option<String>,
     pub(crate) image: Option<String>,
+    pub(crate) images: Vec<String>,
     pub(crate) mask: Option<String>,
     pub(crate) model: String,
     pub(crate) model_name: Option<String>,
@@ -62,6 +63,10 @@ pub(crate) struct CliOpts {
     pub(crate) loopcd_ref: Option<String>,
     pub(crate) image_model: Option<String>,
     pub(crate) video_model: Option<String>,
+    pub(crate) lipsync_model: Option<String>,
+    pub(crate) lipsync_video: Option<String>,
+    pub(crate) lipsync_audio: Option<String>,
+    pub(crate) lipsync_face_box: Option<String>,
     pub(crate) audio_model: Option<String>,
     pub(crate) audio_voice: Option<String>,
     pub(crate) audio_language: Option<String>,
@@ -182,6 +187,7 @@ pub(crate) fn print_usage() {
     println!("  rad run [ALIAS] <PROMPT>       Run one-shot local LLM generation");
     println!("  rad imagine [ALIAS] <PROMPT>   Generate an image (FLUX.3 Klein, FLUX.2, Z-Image-Turbo, Qwen-Image-2.1)");
     println!("  rad video [ALIAS] <PROMPT>     Generate a video with MiniMax H3 / Wan2.2 / LTX-2.5");
+    println!("  rad lipsync [OPTIONS]          Native GPU lip-sync (MuseTalk 1.5 across Metal/CUDA/ROCm)");
     println!("  rad audio [ALIAS] <TEXT>       Synthesize speech, music, or SFX (VoxCPM2, Qwen3-TTS, Drama-3, Libra-TTS, YuE2, Music3, SA3, Magenta RT 2)");
     println!("  rad speak [ALIAS] <TEXT>       Alias for `rad audio` (text-to-speech)");
     println!("  rad music [ALIAS] <PROMPT>     Alias for `rad audio` (music & audio generation)");
@@ -213,6 +219,10 @@ pub(crate) fn print_usage() {
     println!("      --loopcd-ref <first|prev>  LoopCD-Hidden reference pass [env: RAD_LOOPCD_REF]");
     println!("      --image-model <PATH>       FLUX.3 Klein DiT path (GGUF or diffusers dir) [env: RAD_IMAGE_MODEL]");
     println!("      --video-model <PATH>       MiniMax H3 / Wan2.2 / LTX-2.5 DiT path (GGUF or diffusers dir) [env: RAD_VIDEO_MODEL]");
+    println!("      --lipsync-model <PATH>     MuseTalk 1.5 model dir (unet/vae/whisper safetensors) [env: RAD_LIPSYNC_MODEL]");
+    println!("      --video <PATH>             Input video path (.mp4) for `rad lipsync`");
+    println!("      --audio <PATH>             Input audio path (.wav) for `rad lipsync`");
+    println!("      --face-box <X1,Y1,X2,Y2>   Optional face bounding box for `rad lipsync`");
     println!("      --audio-model <PATH>       Audio/TTS/Music model path or alias [env: RAD_AUDIO_MODEL]");
     println!("      --voice <NAME>             Speaker voice name for TTS models (e.g. vivian, nina, af_heart)");
     println!("      --language <LANG>          Target language for multilingual TTS models");
@@ -304,7 +314,7 @@ pub(crate) fn parse_cli() -> anyhow::Result<CliOpts> {
     let mut idx = 0usize;
     if let Some(first) = args.first() {
         match first.as_str() {
-            "serve" | "run" | "imagine" | "video" | "audio" | "speak" | "music" | "cluster" | "bench" | "info" => {
+            "serve" | "run" | "imagine" | "video" | "lipsync" | "audio" | "speak" | "music" | "cluster" | "bench" | "info" => {
                 cmd = first.clone();
                 idx = 1;
             }
@@ -317,6 +327,7 @@ pub(crate) fn parse_cli() -> anyhow::Result<CliOpts> {
     }
     let mut prompt: Option<String> = None;
     let mut image: Option<String> = None;
+    let mut images: Vec<String> = Vec::new();
     let mut mask: Option<String> = None;
     let env_model = std::env::var("RAD_MODEL").ok();
     let mut model_explicit = env_model.is_some();
@@ -335,6 +346,10 @@ pub(crate) fn parse_cli() -> anyhow::Result<CliOpts> {
     let mut lora = std::env::var("RAD_LORA").ok();
     let mut image_model = std::env::var("RAD_IMAGE_MODEL").ok();
     let mut video_model = std::env::var("RAD_VIDEO_MODEL").ok();
+    let mut lipsync_model = std::env::var("RAD_LIPSYNC_MODEL").ok();
+    let mut lipsync_video: Option<String> = None;
+    let mut lipsync_audio: Option<String> = None;
+    let mut lipsync_face_box: Option<String> = None;
     let mut audio_model = std::env::var("RAD_AUDIO_MODEL").ok();
     let mut audio_voice: Option<String> = None;
     let mut audio_language: Option<String> = None;
@@ -501,6 +516,22 @@ pub(crate) fn parse_cli() -> anyhow::Result<CliOpts> {
                 idx += 1;
                 video_model = Some(args.get(idx).cloned().ok_or_else(|| anyhow::anyhow!("missing --video-model value"))?);
             }
+            "--lipsync-model" => {
+                idx += 1;
+                lipsync_model = Some(args.get(idx).cloned().ok_or_else(|| anyhow::anyhow!("missing --lipsync-model value"))?);
+            }
+            "--video" => {
+                idx += 1;
+                lipsync_video = Some(args.get(idx).cloned().ok_or_else(|| anyhow::anyhow!("missing --video value"))?);
+            }
+            "--audio" => {
+                idx += 1;
+                lipsync_audio = Some(args.get(idx).cloned().ok_or_else(|| anyhow::anyhow!("missing --audio value"))?);
+            }
+            "--face-box" => {
+                idx += 1;
+                lipsync_face_box = Some(args.get(idx).cloned().ok_or_else(|| anyhow::anyhow!("missing --face-box value"))?);
+            }
             "--audio-model" => {
                 idx += 1;
                 audio_model = Some(args.get(idx).cloned().ok_or_else(|| anyhow::anyhow!("missing --audio-model value"))?);
@@ -617,7 +648,11 @@ pub(crate) fn parse_cli() -> anyhow::Result<CliOpts> {
             }
             "-i" | "--image" | "--ref-image" => {
                 idx += 1;
-                image = Some(args.get(idx).cloned().ok_or_else(|| anyhow::anyhow!("missing --image value"))?);
+                let val = args.get(idx).cloned().ok_or_else(|| anyhow::anyhow!("missing --image value"))?;
+                if image.is_none() {
+                    image = Some(val.clone());
+                }
+                images.push(val);
             }
             "-p" | "--port" => {
                 idx += 1;
@@ -891,6 +926,7 @@ pub(crate) fn parse_cli() -> anyhow::Result<CliOpts> {
         cmd,
         prompt,
         image,
+        images,
         mask,
         model,
         model_name,
@@ -912,6 +948,10 @@ pub(crate) fn parse_cli() -> anyhow::Result<CliOpts> {
         loopcd_ref,
         image_model,
         video_model,
+        lipsync_model,
+        lipsync_video,
+        lipsync_audio,
+        lipsync_face_box,
         audio_model,
         audio_voice,
         audio_language,
@@ -1186,6 +1226,10 @@ async fn async_main() -> anyhow::Result<()> {
         return video_cluster::run_video_cli(&opts);
     }
 
+    if opts.cmd == "lipsync" {
+        return video_cluster::run_lipsync_cli(&opts);
+    }
+
     if opts.cmd == "audio" || opts.cmd == "speak" || opts.cmd == "music" {
         return audio_api::run_audio_cli(&opts);
     }
@@ -1205,7 +1249,7 @@ async fn async_main() -> anyhow::Result<()> {
         )?;
         let mut pipe = Flux3Pipeline::load_with_lora(&dit_p, &vae_p, &te_p, &te_tok_p, opts.prefer_q4, opts.lora.as_deref())?;
         let mut refs = Vec::new();
-        if let Some(ref rp) = opts.image {
+        for rp in &opts.images {
             refs.push(decode_b64_or_path(rp)?);
         }
         let mask_image = if let Some(ref mp) = opts.mask {
