@@ -1,6 +1,8 @@
 use anyhow::Result;
 use rad_hip::{DevBuf, HipStream};
+use std::sync::{Mutex, OnceLock};
 use crate::ops;
+use crate::weights::dev_alloc;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum LinearFormat {
@@ -13,15 +15,113 @@ pub enum LinearFormat {
     F32,
 }
 
+pub struct GpuLoraAdapter {
+    pub a: DevBuf,
+    pub b: DevBuf,
+    pub rank: usize,
+}
+
 pub struct GpuLinear {
     pub w: DevBuf,
     pub bias: Option<DevBuf>,
     pub fmt: LinearFormat,
     pub n_out: usize,
     pub n_in: usize,
+    pub lora: Vec<GpuLoraAdapter>,
+}
+
+struct LoraScratch {
+    d_h: Option<DevBuf>,
+    d_dy: Option<DevBuf>,
+}
+
+static LORA_SCRATCH: OnceLock<Mutex<LoraScratch>> = OnceLock::new();
+
+fn lora_scratch() -> &'static Mutex<LoraScratch> {
+    LORA_SCRATCH.get_or_init(|| Mutex::new(LoraScratch { d_h: None, d_dy: None }))
+}
+
+unsafe fn gemm_f32_safe(
+    stream: HipStream,
+    w: *const f32,
+    x: *const f32,
+    y: *mut f32,
+    n: usize,
+    k: usize,
+    b: usize,
+) -> i32 {
+    if b == 1 {
+        return ops::rad_gemv_f32(stream, w, x, y, n as i32, k as i32);
+    }
+    if n == 128 && b <= 64 && k >= 1024 {
+        for r in 0..b {
+            let rc = ops::rad_gemv_f32(stream, w, x.add(r * k), y.add(r * n), n as i32, k as i32);
+            if rc != 0 {
+                return rc;
+            }
+        }
+        return 0;
+    }
+    ops::rad_gemm_f32(stream, w, x, y, n as i32, k as i32, b as i32)
 }
 
 impl GpuLinear {
+    pub fn with_lora(mut self, lora: Vec<GpuLoraAdapter>) -> Self {
+        self.lora = lora;
+        self
+    }
+
+    fn apply_lora_adapters(
+        &self,
+        stream: HipStream,
+        x_f32: *const f32,
+        y_f32: *mut f32,
+        n_rows: usize,
+        batch: usize,
+    ) -> Result<()> {
+        if self.lora.is_empty() || x_f32.is_null() || batch == 0 || n_rows == 0 {
+            return Ok(());
+        }
+        const CHUNK_B: usize = 1024;
+        let max_rank = self.lora.iter().map(|a| a.rank).max().unwrap_or(0);
+        let chunk_cap = batch.min(CHUNK_B);
+        let need_h = chunk_cap * max_rank * 4;
+        let need_dy = chunk_cap * n_rows * 4;
+        let mut sc = lora_scratch().lock().map_err(|_| anyhow::anyhow!("lora scratch lock poisoned"))?;
+        if sc.d_h.as_ref().map(|b| b.len < need_h).unwrap_or(true) {
+            sc.d_h = Some(dev_alloc(need_h.max(64))?);
+        }
+        if sc.d_dy.as_ref().map(|b| b.len < need_dy).unwrap_or(true) {
+            sc.d_dy = Some(dev_alloc(need_dy.max(64))?);
+        }
+        let h_ptr = sc.d_h.as_ref().unwrap().ptr as *mut f32;
+        let dy_ptr = sc.d_dy.as_ref().unwrap().ptr as *mut f32;
+        for ad in &self.lora {
+            let mut b0 = 0usize;
+            while b0 < batch {
+                let cb = (batch - b0).min(CHUNK_B);
+                unsafe {
+                    let xc = x_f32.add(b0 * self.n_in);
+                    let yc = y_f32.add(b0 * n_rows);
+                    let rc1 = gemm_f32_safe(stream, ad.a.ptr as *const f32, xc, h_ptr, ad.rank, self.n_in, cb);
+                    if rc1 != 0 {
+                        anyhow::bail!("GpuLinear lora A gemm failed rc={rc1}");
+                    }
+                    let rc2 = gemm_f32_safe(stream, ad.b.ptr as *const f32, h_ptr as *const f32, dy_ptr, n_rows, ad.rank, cb);
+                    if rc2 != 0 {
+                        anyhow::bail!("GpuLinear lora B gemm failed rc={rc2}");
+                    }
+                    let rc3 = ops::rad_vec_add(stream, yc as *const f32, dy_ptr as *const f32, yc, (cb * n_rows) as i32);
+                    if rc3 != 0 {
+                        anyhow::bail!("GpuLinear lora add failed rc={rc3}");
+                    }
+                }
+                b0 += cb;
+            }
+        }
+        Ok(())
+    }
+
     pub fn matmul(
         &self,
         stream: HipStream,
@@ -89,6 +189,7 @@ impl GpuLinear {
                 anyhow::bail!("GpuLinear bias add failed rc={brc}");
             }
         }
+        self.apply_lora_adapters(stream, x_f32, y_f32, self.n_out, batch)?;
         Ok(())
     }
 
@@ -163,6 +264,7 @@ impl GpuLinear {
                 anyhow::bail!("GpuLinear bias add failed rc={brc}");
             }
         }
+        self.apply_lora_adapters(stream, x_f32, y_f32, n_rows.min(self.n_out), batch)?;
         Ok(())
     }
 }

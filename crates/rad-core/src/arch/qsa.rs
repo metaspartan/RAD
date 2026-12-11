@@ -88,8 +88,8 @@ impl QsaLayerWeights {
             let q_q8 = crate::weights::dequant::quantize_f32_rows_to_q(q_vals, false);
             let k_q8 = crate::weights::dequant::quantize_f32_rows_to_q(k_vals, false);
             (
-                GpuLinear { w: crate::weights::upload_bytes(&q_q8)?, bias: None, fmt: LinearFormat::Q8_0, n_out: q_rows, n_in },
-                GpuLinear { w: crate::weights::upload_bytes(&k_q8)?, bias: None, fmt: LinearFormat::Q8_0, n_out: k_rows, n_in },
+                GpuLinear { w: crate::weights::upload_bytes(&q_q8)?, bias: None, fmt: LinearFormat::Q8_0, n_out: q_rows, n_in, lora: Vec::new() },
+                GpuLinear { w: crate::weights::upload_bytes(&k_q8)?, bias: None, fmt: LinearFormat::Q8_0, n_out: k_rows, n_in, lora: Vec::new() },
             )
         } else {
             return Ok(None);

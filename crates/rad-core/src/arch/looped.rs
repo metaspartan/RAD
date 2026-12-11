@@ -137,6 +137,7 @@ fn load_transposed_linear(sf: &SafetensorsFile, name_t: &str, name_plain: &str) 
         fmt: LinearFormat::F32,
         n_out,
         n_in,
+        lora: Vec::new(),
     })
 }
 

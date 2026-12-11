@@ -1638,6 +1638,7 @@ impl StandardLlm {
             fmt: LinearFormat::Q4_0,
             n_out,
             n_in,
+            lora: Vec::new(),
         }))
     }
 

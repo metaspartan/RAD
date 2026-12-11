@@ -242,7 +242,7 @@ pub fn load_mirai_linear_gpu(
     let rb = tape_bytes(n_in, bits);
     if target_fmt == LinearFormat::F32 || (n_in & 31) != 0 {
         let f = decode_mirai_matrix_f32(st, idx, name)?;
-        return Ok(GpuLinear { w: upload_f32(&f)?, bias, fmt: LinearFormat::F32, n_out, n_in });
+        return Ok(GpuLinear { w: upload_f32(&f)?, bias, fmt: LinearFormat::F32, n_out, n_in, lora: Vec::new() });
     }
     let nblk = n_in / 32;
     let row_q8 = nblk * 34;
@@ -270,9 +270,9 @@ pub fn load_mirai_linear_gpu(
         }
     });
     if target_fmt == LinearFormat::Q4_0 {
-        Ok(GpuLinear { w: convert_q8_host_to_gpu_q4(&q8, n_out, n_in)?, bias, fmt: LinearFormat::Q4_0, n_out, n_in })
+        Ok(GpuLinear { w: convert_q8_host_to_gpu_q4(&q8, n_out, n_in)?, bias, fmt: LinearFormat::Q4_0, n_out, n_in, lora: Vec::new() })
     } else {
-        Ok(GpuLinear { w: upload_bytes(&q8)?, bias, fmt: LinearFormat::Q8_0, n_out, n_in })
+        Ok(GpuLinear { w: upload_bytes(&q8)?, bias, fmt: LinearFormat::Q8_0, n_out, n_in, lora: Vec::new() })
     }
 }
 

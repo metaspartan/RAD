@@ -472,6 +472,7 @@ pub fn load_exl3_linear_gpu(
             fmt: LinearFormat::Exl3I8(meta.bits as u8),
             n_out: meta.n_out,
             n_in: meta.n_in,
+            lora: Vec::new(),
         });
     }
     if target_fmt == LinearFormat::F32 || (meta.n_in & 31) != 0 {
@@ -482,6 +483,7 @@ pub fn load_exl3_linear_gpu(
             fmt: LinearFormat::F32,
             n_out: meta.n_out,
             n_in: meta.n_in,
+            lora: Vec::new(),
         });
     }
     let (q8, n_out, n_in) = decode_exl3_matrix_q8_0(st, name)?;
@@ -492,6 +494,7 @@ pub fn load_exl3_linear_gpu(
             fmt: LinearFormat::Q4_0,
             n_out,
             n_in,
+            lora: Vec::new(),
         })
     } else {
         Ok(GpuLinear {
@@ -500,6 +503,7 @@ pub fn load_exl3_linear_gpu(
             fmt: LinearFormat::Q8_0,
             n_out,
             n_in,
+            lora: Vec::new(),
         })
     }
 }
@@ -563,6 +567,7 @@ pub fn load_int8_w32_linear_gpu(
             fmt: LinearFormat::F32,
             n_out: sh[0],
             n_in: sh[1],
+            lora: Vec::new(),
         });
     }
     let (q8, n_out, n_in) = load_int8_w32_q8_0(st, name)?;
@@ -573,6 +578,7 @@ pub fn load_int8_w32_linear_gpu(
             fmt: LinearFormat::Q4_0,
             n_out,
             n_in,
+            lora: Vec::new(),
         })
     } else {
         Ok(GpuLinear {
@@ -581,6 +587,7 @@ pub fn load_int8_w32_linear_gpu(
             fmt: LinearFormat::Q8_0,
             n_out,
             n_in,
+            lora: Vec::new(),
         })
     }
 }

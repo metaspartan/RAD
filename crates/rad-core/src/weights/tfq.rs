@@ -670,14 +670,14 @@ impl TfqIndex {
                 let n_in = m.orig_c;
                 if shared_fmt == LinearFormat::F32 || (n_in & 31) != 0 {
                     let f = shard.decode_f32(tname, verify_xxh)?;
-                    return Ok(GpuLinear { w: upload_f32(&f)?, bias: None, fmt: LinearFormat::F32, n_out, n_in });
+                    return Ok(GpuLinear { w: upload_f32(&f)?, bias: None, fmt: LinearFormat::F32, n_out, n_in, lora: Vec::new() });
                 }
                 let (q8, _, _) = shard.decode_q8_0(tname, verify_xxh)?;
                 if shared_fmt == LinearFormat::Q4_0 {
                     let buf = convert_q8_host_to_gpu_q4(&q8, n_out, n_in)?;
-                    Ok(GpuLinear { w: buf, bias: None, fmt: LinearFormat::Q4_0, n_out, n_in })
+                    Ok(GpuLinear { w: buf, bias: None, fmt: LinearFormat::Q4_0, n_out, n_in, lora: Vec::new() })
                 } else {
-                    Ok(GpuLinear { w: upload_bytes(&q8)?, bias: None, fmt: LinearFormat::Q8_0, n_out, n_in })
+                    Ok(GpuLinear { w: upload_bytes(&q8)?, bias: None, fmt: LinearFormat::Q8_0, n_out, n_in, lora: Vec::new() })
                 }
             };
             Some((load_sh("shared.gate")?, load_sh("shared.up")?, load_sh("shared.down")?))

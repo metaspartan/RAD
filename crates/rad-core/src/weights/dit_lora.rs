@@ -4,6 +4,12 @@ use std::path::{Path, PathBuf};
 use crate::safetensors::ShardedSafetensors;
 use crate::weights::{dequant, GgufLora};
 
+pub struct LoraPairF32 {
+    pub a: Vec<f32>,
+    pub b: Vec<f32>,
+    pub rank: usize,
+}
+
 pub enum LoraLayer {
     Gguf(GgufLora, f32),
     Safetensors(SafetensorsLora, f32),
@@ -178,6 +184,66 @@ impl SafetensorsLora {
         self.find_pair(weight_name).is_some() || self.find_diff(weight_name).is_some()
     }
 
+    pub fn has_diff(&self, weight_name: &str) -> bool {
+        self.find_diff(weight_name).is_some()
+    }
+
+    pub fn apply_diff_only(&self, weight_name: &str, w_f32: &mut [f32], strength: f32) -> Result<()> {
+        if let Some(dk) = self.find_diff(weight_name) {
+            let (dt, db) = self.st.tensor_bytes(dk)?;
+            let dv = dequant::decode_st_to_f32(&dt.dtype, db);
+            if dv.len() == w_f32.len() {
+                for (w, d) in w_f32.iter_mut().zip(dv.iter()) {
+                    *w += strength * *d;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    pub fn extract_pair(&self, weight_name: &str, n_out: usize, n_in: usize, strength: f32) -> Result<Option<LoraPairF32>> {
+        let Some(pair) = self.find_pair(weight_name) else {
+            return Ok(None);
+        };
+        let (ta, ba) = self.st.tensor_bytes(&pair.a_key)?;
+        let (tb, bb) = self.st.tensor_bytes(&pair.b_key)?;
+        if ta.shape.len() < 2 || tb.shape.len() < 2 {
+            return Ok(None);
+        }
+        let rank = ta.shape[0];
+        let a_in: usize = ta.shape[1..].iter().product();
+        let b_out = tb.shape[0];
+        let b_r: usize = tb.shape[1..].iter().product();
+        if rank == 0 || b_r != rank || b_out != n_out || a_in != n_in {
+            return Ok(None);
+        }
+        let alpha = if let Some(ref ak) = pair.alpha_key {
+            if let Ok((at, ab)) = self.st.tensor_bytes(ak) {
+                dequant::decode_st_to_f32(&at.dtype, ab).first().copied().unwrap_or(rank as f32)
+            } else {
+                rank as f32
+            }
+        } else {
+            rank as f32
+        };
+        let scale = strength * alpha / (rank as f32);
+        let s_a = scale.abs().sqrt();
+        let s_b = if scale < 0.0 { -s_a } else { s_a };
+        let mut a_vals = dequant::decode_st_to_f32(&ta.dtype, ba);
+        let mut b_vals = dequant::decode_st_to_f32(&tb.dtype, bb);
+        if (s_a - 1.0).abs() > 1e-7 {
+            for v in &mut a_vals {
+                *v *= s_a;
+            }
+        }
+        if (s_b - 1.0).abs() > 1e-7 {
+            for v in &mut b_vals {
+                *v *= s_b;
+            }
+        }
+        Ok(Some(LoraPairF32 { a: a_vals, b: b_vals, rank }))
+    }
+
     pub fn apply_2d(&self, weight_name: &str, w_f32: &mut [f32], n_out: usize, n_in: usize, strength: f32) -> Result<()> {
         if let Some(dk) = self.find_diff(weight_name) {
             let (dt, db) = self.st.tensor_bytes(dk)?;
@@ -312,6 +378,41 @@ impl LoraStack {
         })
     }
 
+    pub fn has_diff(&self, weight_name: &str) -> bool {
+        self.layers.iter().any(|l| match l {
+            LoraLayer::Gguf(_, _) => false,
+            LoraLayer::Safetensors(s, _) => s.has_diff(weight_name),
+        })
+    }
+
+    pub fn apply_diff_only(&self, weight_name: &str, w_f32: &mut [f32]) -> Result<()> {
+        for l in &self.layers {
+            if let LoraLayer::Safetensors(s, sc) = l {
+                s.apply_diff_only(weight_name, w_f32, *sc)?;
+            }
+        }
+        Ok(())
+    }
+
+    pub fn extract_pairs(&self, weight_name: &str, n_out: usize, n_in: usize) -> Result<Option<Vec<LoraPairF32>>> {
+        let mut out = Vec::new();
+        for l in &self.layers {
+            match l {
+                LoraLayer::Gguf(g, _) => {
+                    if g.has_pair(weight_name) {
+                        return Ok(None);
+                    }
+                }
+                LoraLayer::Safetensors(s, sc) => {
+                    if let Some(p) = s.extract_pair(weight_name, n_out, n_in, *sc)? {
+                        out.push(p);
+                    }
+                }
+            }
+        }
+        Ok(Some(out))
+    }
+
     pub fn apply_2d(&self, weight_name: &str, w_f32: &mut [f32], n_out: usize, n_in: usize) -> Result<()> {
         for l in &self.layers {
             match l {
@@ -406,6 +507,41 @@ mod tests {
         let mut b = vec![0.0f32; 4];
         lora.apply_1d("blocks.0.self_attn.q.bias", &mut b, 1.0).unwrap();
         assert!((b[3] - 0.4).abs() < 1e-6);
+        let _ = std::fs::remove_file(&path);
+        let _ = std::fs::remove_dir(&dir);
+    }
+
+    #[test]
+    fn runtime_lora_pair_preserves_sub_q8_delta() {
+        let dir = std::env::temp_dir().join(format!("rad_lora_pair_test_{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&dir);
+        let path = dir.join("test_sub_q8_lora.safetensors");
+        let a_vals: [f32; 8] = [0.002, -0.003, 0.001, 0.004, -0.002, 0.005, -0.001, 0.002];
+        let b_vals: [f32; 6] = [0.003, -0.002, 0.004, 0.001, -0.003, 0.002];
+        let mut raw = Vec::new();
+        for v in a_vals { raw.extend_from_slice(&v.to_le_bytes()); }
+        for v in b_vals { raw.extend_from_slice(&v.to_le_bytes()); }
+        let header = r#"{"diffusion_model.blocks.0.self_attn.q.lora_down.weight":{"dtype":"F32","shape":[2,4],"data_offsets":[0,32]},"diffusion_model.blocks.0.self_attn.q.lora_up.weight":{"dtype":"F32","shape":[3,2],"data_offsets":[32,56]}}"#;
+        let hb = header.as_bytes();
+        let mut file_bytes = Vec::new();
+        file_bytes.extend_from_slice(&(hb.len() as u64).to_le_bytes());
+        file_bytes.extend_from_slice(hb);
+        file_bytes.extend_from_slice(&raw);
+        std::fs::write(&path, &file_bytes).unwrap();
+        let lora = SafetensorsLora::open(&path).unwrap();
+        let pair = lora.extract_pair("blocks.0.self_attn.q.weight", 3, 4, 0.75).unwrap().unwrap();
+        assert_eq!(pair.rank, 2);
+        let mut merged = vec![0.0f32; 12];
+        lora.apply_2d("blocks.0.self_attn.q.weight", &mut merged, 3, 4, 0.75).unwrap();
+        for r in 0..3 {
+            for c in 0..4 {
+                let mut acc = 0.0f32;
+                for k in 0..2 {
+                    acc += pair.b[r * 2 + k] * pair.a[k * 4 + c];
+                }
+                assert!((acc - merged[r * 4 + c]).abs() < 1e-8);
+            }
+        }
         let _ = std::fs::remove_file(&path);
         let _ = std::fs::remove_dir(&dir);
     }

@@ -17,7 +17,19 @@ use std::path::{Path, PathBuf};
 use crate::safetensors::ShardedSafetensors;
 pub use dit_lora::LoraStack;
 pub use gguf_lora::GgufLora;
-pub use gpu_linear::{GpuLinear, LinearFormat};
+pub use gpu_linear::{GpuLinear, GpuLoraAdapter, LinearFormat};
+
+fn upload_lora_adapters(pairs: Vec<dit_lora::LoraPairF32>) -> Result<Vec<GpuLoraAdapter>> {
+    let mut out = Vec::with_capacity(pairs.len());
+    for p in pairs {
+        out.push(GpuLoraAdapter {
+            a: upload_f32(&p.a)?,
+            b: upload_f32(&p.b)?,
+            rank: p.rank,
+        });
+    }
+    Ok(out)
+}
 
 pub enum WeightSource {
     Gguf(GgufFile, PathBuf, Option<LoraStack>),
@@ -471,13 +483,13 @@ impl WeightSource {
                         }
                     }
                     if !can_q32 || target_fmt == LinearFormat::F32 {
-                        return Ok(GpuLinear { w: upload_f32(&out)?, bias, fmt: LinearFormat::F32, n_out, n_in });
+                        return Ok(GpuLinear { w: upload_f32(&out)?, bias, fmt: LinearFormat::F32, n_out, n_in, lora: Vec::new() });
                     }
                     let q8 = dequant::quantize_f32_rows_to_q(&out, false);
                     if target_fmt == LinearFormat::Q4_0 {
-                        return Ok(GpuLinear { w: convert_q8_host_to_gpu_q4(&q8, n_out, n_in)?, bias, fmt: LinearFormat::Q4_0, n_out, n_in });
+                        return Ok(GpuLinear { w: convert_q8_host_to_gpu_q4(&q8, n_out, n_in)?, bias, fmt: LinearFormat::Q4_0, n_out, n_in, lora: Vec::new() });
                     }
-                    return Ok(GpuLinear { w: upload_bytes(&q8)?, bias, fmt: LinearFormat::Q8_0, n_out, n_in });
+                    return Ok(GpuLinear { w: upload_bytes(&q8)?, bias, fmt: LinearFormat::Q8_0, n_out, n_in, lora: Vec::new() });
                 }
                 if matches!(target_fmt, LinearFormat::Q4_0 | LinearFormat::Q8_0)
                     && matches!(t.ggml_type, 34 | 35 | 42 | 142 | 143 | 144)
@@ -494,7 +506,7 @@ impl WeightSource {
                             sliced.extend_from_slice(&q2[off + cb0..off + cb1]);
                         }
                     }
-                    return Ok(GpuLinear { w: upload_bytes(&sliced)?, bias, fmt: LinearFormat::Q2_0, n_out, n_in });
+                    return Ok(GpuLinear { w: upload_bytes(&sliced)?, bias, fmt: LinearFormat::Q2_0, n_out, n_in, lora: Vec::new() });
                 }
                 let q8 = dequant::convert_gguf_to_q8_0(t.ggml_type, bytes);
                 let row_b = (full_in / 32) * 34;
@@ -508,9 +520,9 @@ impl WeightSource {
                     }
                 }
                 if target_fmt == LinearFormat::Q4_0 {
-                    Ok(GpuLinear { w: convert_q8_host_to_gpu_q4(&sliced, n_out, n_in)?, bias, fmt: LinearFormat::Q4_0, n_out, n_in })
+                    Ok(GpuLinear { w: convert_q8_host_to_gpu_q4(&sliced, n_out, n_in)?, bias, fmt: LinearFormat::Q4_0, n_out, n_in, lora: Vec::new() })
                 } else {
-                    Ok(GpuLinear { w: upload_bytes(&sliced)?, bias, fmt: LinearFormat::Q8_0, n_out, n_in })
+                    Ok(GpuLinear { w: upload_bytes(&sliced)?, bias, fmt: LinearFormat::Q8_0, n_out, n_in, lora: Vec::new() })
                 }
             }
             Self::Safetensors { .. } => {
@@ -523,13 +535,13 @@ impl WeightSource {
                     }
                 }
                 if !can_q32 || target_fmt == LinearFormat::F32 {
-                    return Ok(GpuLinear { w: upload_f32(&out)?, bias, fmt: LinearFormat::F32, n_out, n_in });
+                    return Ok(GpuLinear { w: upload_f32(&out)?, bias, fmt: LinearFormat::F32, n_out, n_in, lora: Vec::new() });
                 }
                 let q8 = dequant::quantize_f32_rows_to_q(&out, false);
                 if target_fmt == LinearFormat::Q4_0 {
-                    Ok(GpuLinear { w: convert_q8_host_to_gpu_q4(&q8, n_out, n_in)?, bias, fmt: LinearFormat::Q4_0, n_out, n_in })
+                    Ok(GpuLinear { w: convert_q8_host_to_gpu_q4(&q8, n_out, n_in)?, bias, fmt: LinearFormat::Q4_0, n_out, n_in, lora: Vec::new() })
                 } else {
-                    Ok(GpuLinear { w: upload_bytes(&q8)?, bias, fmt: LinearFormat::Q8_0, n_out, n_in })
+                    Ok(GpuLinear { w: upload_bytes(&q8)?, bias, fmt: LinearFormat::Q8_0, n_out, n_in, lora: Vec::new() })
                 }
             }
         }
@@ -562,18 +574,41 @@ impl WeightSource {
                     t.dims[0] as usize
                 };
                 let can_q = (n_in % 32) == 0;
+                let mut runtime_lora: Vec<GpuLoraAdapter> = Vec::new();
                 if let Some(lr) = lora {
                     if lr.has_match(weight_name) {
-                        let mut f = dequant::dequant_gguf_to_f32(t.ggml_type, bytes, n_in * n_out);
-                        lr.apply_2d(weight_name, &mut f, n_out, n_in)?;
-                        if !can_q || target_fmt == LinearFormat::F32 {
-                            return Ok(GpuLinear { w: upload_f32(&f)?, bias, fmt: LinearFormat::F32, n_out, n_in });
+                        let use_runtime = can_q && target_fmt != LinearFormat::F32 && !lr.has_diff(weight_name);
+                        if use_runtime {
+                            if let Some(pairs) = lr.extract_pairs(weight_name, n_out, n_in)? {
+                                runtime_lora = upload_lora_adapters(pairs)?;
+                            } else {
+                                let mut f = dequant::dequant_gguf_to_f32(t.ggml_type, bytes, n_in * n_out);
+                                lr.apply_2d(weight_name, &mut f, n_out, n_in)?;
+                                let q8 = dequant::quantize_f32_rows_to_q(&f, false);
+                                if target_fmt == LinearFormat::Q4_0 {
+                                    return Ok(GpuLinear { w: convert_q8_host_to_gpu_q4(&q8, n_out, n_in)?, bias, fmt: LinearFormat::Q4_0, n_out, n_in, lora: Vec::new() });
+                                }
+                                return Ok(GpuLinear { w: upload_bytes(&q8)?, bias, fmt: LinearFormat::Q8_0, n_out, n_in, lora: Vec::new() });
+                            }
+                        } else {
+                            let mut f = dequant::dequant_gguf_to_f32(t.ggml_type, bytes, n_in * n_out);
+                            if !can_q || target_fmt == LinearFormat::F32 {
+                                lr.apply_2d(weight_name, &mut f, n_out, n_in)?;
+                                return Ok(GpuLinear { w: upload_f32(&f)?, bias, fmt: LinearFormat::F32, n_out, n_in, lora: Vec::new() });
+                            }
+                            lr.apply_diff_only(weight_name, &mut f)?;
+                            let adapters = if let Some(pairs) = lr.extract_pairs(weight_name, n_out, n_in)? {
+                                upload_lora_adapters(pairs)?
+                            } else {
+                                lr.apply_2d(weight_name, &mut f, n_out, n_in)?;
+                                Vec::new()
+                            };
+                            let q8 = dequant::quantize_f32_rows_to_q(&f, false);
+                            if target_fmt == LinearFormat::Q4_0 {
+                                return Ok(GpuLinear { w: convert_q8_host_to_gpu_q4(&q8, n_out, n_in)?, bias, fmt: LinearFormat::Q4_0, n_out, n_in, lora: adapters });
+                            }
+                            return Ok(GpuLinear { w: upload_bytes(&q8)?, bias, fmt: LinearFormat::Q8_0, n_out, n_in, lora: adapters });
                         }
-                        let q8 = dequant::quantize_f32_rows_to_q(&f, false);
-                        if target_fmt == LinearFormat::Q4_0 {
-                            return Ok(GpuLinear { w: convert_q8_host_to_gpu_q4(&q8, n_out, n_in)?, bias, fmt: LinearFormat::Q4_0, n_out, n_in });
-                        }
-                        return Ok(GpuLinear { w: upload_bytes(&q8)?, bias, fmt: LinearFormat::Q8_0, n_out, n_in });
                     }
                 }
                 let (fmt, buf) = if !can_q || target_fmt == LinearFormat::F32 {
@@ -596,47 +631,79 @@ impl WeightSource {
                     let q8 = dequant::convert_gguf_to_q8_0(t.ggml_type, bytes);
                     (LinearFormat::Q8_0, upload_bytes(&q8)?)
                 };
-                Ok(GpuLinear { w: buf, bias, fmt, n_out, n_in })
+                Ok(GpuLinear { w: buf, bias, fmt, n_out, n_in, lora: runtime_lora })
             }
             Self::Safetensors { st, mirai, lora, .. } => {
+                let sh_st = self.tensor_shape(weight_name)?;
+                let st_out = sh_st.first().copied().unwrap_or(1);
+                let st_in: usize = if sh_st.len() >= 2 { sh_st[1..].iter().product() } else { 1 };
+                let has_lora = lora.as_ref().map(|l| l.has_match(weight_name)).unwrap_or(false);
+                let has_diff = lora.as_ref().map(|l| l.has_diff(weight_name)).unwrap_or(false);
+                let use_runtime_st = has_lora && !has_diff && (st_in % 32) == 0 && !matches!(target_fmt, LinearFormat::F32 | LinearFormat::Bf16);
+                let runtime_lora = if use_runtime_st {
+                    if let Some(lr) = lora {
+                        if let Some(pairs) = lr.extract_pairs(weight_name, st_out, st_in)? {
+                            upload_lora_adapters(pairs)?
+                        } else {
+                            Vec::new()
+                        }
+                    } else {
+                        Vec::new()
+                    }
+                } else {
+                    Vec::new()
+                };
+                let merge_lora_f32 = has_lora && runtime_lora.is_empty();
                 if !st.has_tensor(weight_name) {
                     if let Some(m) = mirai {
                         if m.has_matrix(weight_name) {
-                            return mirai::load_mirai_linear_gpu(st, m, weight_name, bias, target_fmt);
+                            return Ok(mirai::load_mirai_linear_gpu(st, m, weight_name, bias, target_fmt)?.with_lora(runtime_lora));
                         }
                     }
                     if exl3::has_exl3(st, weight_name) {
                         let allow_native = !(weight_name.ends_with("lm_head.weight")
                             || weight_name.ends_with("output.weight")
                             || weight_name.ends_with("embed_tokens.weight"));
-                        return exl3::load_exl3_linear_gpu(st, weight_name, bias, target_fmt, allow_native);
+                        return Ok(exl3::load_exl3_linear_gpu(st, weight_name, bias, target_fmt, allow_native)?.with_lora(runtime_lora));
                     }
                     if exl3::has_int8_w32(st, weight_name) {
-                        return exl3::load_int8_w32_linear_gpu(st, weight_name, bias, target_fmt);
+                        return Ok(exl3::load_int8_w32_linear_gpu(st, weight_name, bias, target_fmt)?.with_lora(runtime_lora));
                     }
                 }
-                let has_lora = lora.as_ref().map(|l| l.has_match(weight_name)).unwrap_or(false);
                 let (t, bytes) = st.tensor_bytes(weight_name)?;
                 let prefix = weight_name.strip_suffix(".weight").unwrap_or(weight_name);
-                if has_lora || ((t.dtype == "I8" || t.dtype == "F8_E4M3") && t.shape.len() == 2 && st.has_tensor(&format!("{prefix}.weight_scale")) && !st.has_tensor(&format!("{prefix}.weight_scale_2"))) {
+                if merge_lora_f32 || ((t.dtype == "I8" || t.dtype == "F8_E4M3") && t.shape.len() == 2 && st.has_tensor(&format!("{prefix}.weight_scale")) && !st.has_tensor(&format!("{prefix}.weight_scale_2"))) {
                     let sh = self.tensor_shape(weight_name)?;
                     let n_out = sh[0];
                     let n_in: usize = sh[1..].iter().product();
-                    let vals = self.load_f32(weight_name)?;
+                    let mut vals = self.load_f32(weight_name)?;
+                    let mut extra_lora = runtime_lora;
+                    if !extra_lora.is_empty() {
+                        if let Some(lr) = lora {
+                            let mut no_lora_vals = dequant::decode_st_to_f32(&t.dtype, bytes);
+                            if (t.dtype == "I8" || t.dtype == "F8_E4M3") && t.shape.len() == 2 && st.has_tensor(&format!("{prefix}.weight_scale")) {
+                                let _ = lr;
+                                extra_lora.clear();
+                            } else {
+                                let _ = &mut no_lora_vals;
+                            }
+                        }
+                    }
+                    let _ = &mut vals;
                     let can_q = (n_in % 32) == 0;
                     if target_fmt == LinearFormat::F32 || !can_q {
-                        return Ok(GpuLinear { w: upload_f32(&vals)?, bias, fmt: LinearFormat::F32, n_out, n_in });
+                        return Ok(GpuLinear { w: upload_f32(&vals)?, bias, fmt: LinearFormat::F32, n_out, n_in, lora: extra_lora });
                     }
                     if target_fmt == LinearFormat::Bf16 {
                         let bf: Vec<u16> = vals.iter().map(|&v| dequant::f32_to_bf16(v)).collect();
                         let raw = unsafe { std::slice::from_raw_parts(bf.as_ptr() as *const u8, bf.len() * 2) };
-                        return Ok(GpuLinear { w: upload_bytes(raw)?, bias, fmt: LinearFormat::Bf16, n_out, n_in });
+                        return Ok(GpuLinear { w: upload_bytes(raw)?, bias, fmt: LinearFormat::Bf16, n_out, n_in, lora: extra_lora });
                     }
                     let q8 = dequant::quantize_f32_rows_to_q(&vals, false);
                     if target_fmt == LinearFormat::Q4_0 {
-                        return Ok(GpuLinear { w: convert_q8_host_to_gpu_q4(&q8, n_out, n_in)?, bias, fmt: LinearFormat::Q4_0, n_out, n_in });
+                        return Ok(GpuLinear { w: convert_q8_host_to_gpu_q4(&q8, n_out, n_in)?, bias, fmt: LinearFormat::Q4_0, n_out, n_in, lora: extra_lora });
                     }
-                    return Ok(GpuLinear { w: upload_bytes(&q8)?, bias, fmt: LinearFormat::Q8_0, n_out, n_in });
+                    return Ok(GpuLinear { w: upload_bytes(&q8)?, bias, fmt: LinearFormat::Q8_0, n_out, n_in, lora: extra_lora });
                 }
                 let scales_key = format!("{prefix}.scales");
                 let biases_key = format!("{prefix}.biases");
@@ -659,13 +726,13 @@ impl WeightSource {
                         let blk_c = (n_in + sc_c - 1) / sc_c;
                         let vals = dequant::dequant_fp8_block_to_f32(bytes, &sc, n_out, n_in, blk_r, blk_c);
                         if target_fmt == LinearFormat::F32 || (n_in % 32) != 0 {
-                            return Ok(GpuLinear { w: upload_f32(&vals)?, bias, fmt: LinearFormat::F32, n_out, n_in });
+                            return Ok(GpuLinear { w: upload_f32(&vals)?, bias, fmt: LinearFormat::F32, n_out, n_in, lora: runtime_lora });
                         }
                         let q8 = dequant::quantize_f32_rows_to_q(&vals, false);
                         if target_fmt == LinearFormat::Q4_0 {
-                            return Ok(GpuLinear { w: convert_q8_host_to_gpu_q4(&q8, n_out, n_in)?, bias, fmt: LinearFormat::Q4_0, n_out, n_in });
+                            return Ok(GpuLinear { w: convert_q8_host_to_gpu_q4(&q8, n_out, n_in)?, bias, fmt: LinearFormat::Q4_0, n_out, n_in, lora: runtime_lora });
                         }
-                        return Ok(GpuLinear { w: upload_bytes(&q8)?, bias, fmt: LinearFormat::Q8_0, n_out, n_in });
+                        return Ok(GpuLinear { w: upload_bytes(&q8)?, bias, fmt: LinearFormat::Q8_0, n_out, n_in, lora: runtime_lora });
                     }
                 }
                 let nv_s1 = format!("{prefix}.weight_scale");
@@ -679,9 +746,9 @@ impl WeightSource {
                     let vals = dequant::dequant_nvfp4_st_to_f32(bytes, s1_b, s2, n_out, n_in);
                     let q8 = dequant::quantize_f32_rows_to_q(&vals, false);
                     if target_fmt == LinearFormat::Q4_0 {
-                        return Ok(GpuLinear { w: convert_q8_host_to_gpu_q4(&q8, n_out, n_in)?, bias, fmt: LinearFormat::Q4_0, n_out, n_in });
+                        return Ok(GpuLinear { w: convert_q8_host_to_gpu_q4(&q8, n_out, n_in)?, bias, fmt: LinearFormat::Q4_0, n_out, n_in, lora: runtime_lora });
                     }
-                    return Ok(GpuLinear { w: upload_bytes(&q8)?, bias, fmt: LinearFormat::Q8_0, n_out, n_in });
+                    return Ok(GpuLinear { w: upload_bytes(&q8)?, bias, fmt: LinearFormat::Q8_0, n_out, n_in, lora: runtime_lora });
                 }
                 if t.dtype == "U8" && st.has_tensor(&scales_key) && !st.has_tensor(&biases_key) {
                     let (st_sc, sc_b) = st.tensor_bytes(&scales_key)?;
@@ -694,9 +761,9 @@ impl WeightSource {
                     };
                     let q8 = dequant::quantize_f32_rows_to_q(&vals, false);
                     if target_fmt == LinearFormat::Q4_0 {
-                        return Ok(GpuLinear { w: convert_q8_host_to_gpu_q4(&q8, n_out, n_in)?, bias, fmt: LinearFormat::Q4_0, n_out, n_in });
+                        return Ok(GpuLinear { w: convert_q8_host_to_gpu_q4(&q8, n_out, n_in)?, bias, fmt: LinearFormat::Q4_0, n_out, n_in, lora: runtime_lora });
                     }
-                    return Ok(GpuLinear { w: upload_bytes(&q8)?, bias, fmt: LinearFormat::Q8_0, n_out, n_in });
+                    return Ok(GpuLinear { w: upload_bytes(&q8)?, bias, fmt: LinearFormat::Q8_0, n_out, n_in, lora: runtime_lora });
                 }
                 if t.dtype == "U32" && st.has_tensor(&scales_key) && st.has_tensor(&biases_key) {
                     let (st_sc, sc_b) = st.tensor_bytes(&scales_key)?;
@@ -711,7 +778,7 @@ impl WeightSource {
                     let group_size = if s_cols > 0 { n_in / s_cols } else { def_gs };
                     if target_fmt == LinearFormat::F32 || (n_in % 32) != 0 {
                         let vals = dequant::dequant_mlx_affine_to_f32(bytes, &scales, &biases, n_out, n_in, bits, group_size);
-                        return Ok(GpuLinear { w: upload_f32(&vals)?, bias, fmt: LinearFormat::F32, n_out, n_in });
+                        return Ok(GpuLinear { w: upload_f32(&vals)?, bias, fmt: LinearFormat::F32, n_out, n_in, lora: runtime_lora });
                     }
                     let q8 = dequant::dequant_mlx_affine_to_q(
                         bytes,
@@ -725,9 +792,9 @@ impl WeightSource {
                     );
                     if target_fmt == LinearFormat::Q4_0 {
                         let buf = convert_q8_host_to_gpu_q4(&q8, n_out, n_in)?;
-                        return Ok(GpuLinear { w: buf, bias, fmt: LinearFormat::Q4_0, n_out, n_in });
+                        return Ok(GpuLinear { w: buf, bias, fmt: LinearFormat::Q4_0, n_out, n_in, lora: runtime_lora });
                     }
-                    return Ok(GpuLinear { w: upload_bytes(&q8)?, bias, fmt: LinearFormat::Q8_0, n_out, n_in });
+                    return Ok(GpuLinear { w: upload_bytes(&q8)?, bias, fmt: LinearFormat::Q8_0, n_out, n_in, lora: runtime_lora });
                 }
                 let n_out = t.shape[0];
                 let n_in = t.shape[1];
@@ -739,6 +806,7 @@ impl WeightSource {
                         fmt: LinearFormat::Bf16,
                         n_out,
                         n_in,
+                        lora: runtime_lora,
                     });
                 }
                 if target_fmt == LinearFormat::F32 || !can_q {
@@ -749,19 +817,20 @@ impl WeightSource {
                         fmt: LinearFormat::F32,
                         n_out,
                         n_in,
+                        lora: runtime_lora,
                     });
                 }
                 if t.dtype == "BF16" && target_fmt == LinearFormat::Q4_0 {
                     let buf = convert_bf16_host_to_gpu_q4(bytes, n_out, n_in)?;
-                    return Ok(GpuLinear { w: buf, bias, fmt: LinearFormat::Q4_0, n_out, n_in });
+                    return Ok(GpuLinear { w: buf, bias, fmt: LinearFormat::Q4_0, n_out, n_in, lora: runtime_lora });
                 }
                 let vals = dequant::decode_st_to_f32(&t.dtype, bytes);
                 let q8 = dequant::quantize_f32_rows_to_q(&vals, false);
                 if target_fmt == LinearFormat::Q4_0 {
                     let buf = convert_q8_host_to_gpu_q4(&q8, n_out, n_in)?;
-                    return Ok(GpuLinear { w: buf, bias, fmt: LinearFormat::Q4_0, n_out, n_in });
+                    return Ok(GpuLinear { w: buf, bias, fmt: LinearFormat::Q4_0, n_out, n_in, lora: runtime_lora });
                 }
-                Ok(GpuLinear { w: upload_bytes(&q8)?, bias, fmt: LinearFormat::Q8_0, n_out, n_in })
+                Ok(GpuLinear { w: upload_bytes(&q8)?, bias, fmt: LinearFormat::Q8_0, n_out, n_in, lora: runtime_lora })
             }
         }
     }
@@ -814,7 +883,7 @@ impl WeightSource {
             for &r in rows {
                 out.extend_from_slice(&full[r * n_in..(r + 1) * n_in]);
             }
-            return Ok(GpuLinear { w: upload_f32(&out)?, bias, fmt: LinearFormat::F32, n_out, n_in });
+            return Ok(GpuLinear { w: upload_f32(&out)?, bias, fmt: LinearFormat::F32, n_out, n_in, lora: Vec::new() });
         }
         let row_q8_bytes = (n_in / 32) * 34;
         let mut q8 = vec![0u8; n_out * row_q8_bytes];
@@ -852,9 +921,9 @@ impl WeightSource {
         }
         if target_fmt == LinearFormat::Q4_0 {
             let buf = convert_q8_host_to_gpu_q4(&q8, n_out, n_in)?;
-            return Ok(GpuLinear { w: buf, bias, fmt: LinearFormat::Q4_0, n_out, n_in });
+            return Ok(GpuLinear { w: buf, bias, fmt: LinearFormat::Q4_0, n_out, n_in, lora: Vec::new() });
         }
-        Ok(GpuLinear { w: upload_bytes(&q8)?, bias, fmt: LinearFormat::Q8_0, n_out, n_in })
+        Ok(GpuLinear { w: upload_bytes(&q8)?, bias, fmt: LinearFormat::Q8_0, n_out, n_in, lora: Vec::new() })
     }
 
     pub fn load_linear_gpu_concat_padded(
@@ -893,13 +962,13 @@ impl WeightSource {
                     }
                     all.resize(n_pad * n_in, 0.0f32);
                     if !can_q || target_fmt == LinearFormat::F32 {
-                        return Ok(GpuLinear { w: upload_f32(&all)?, bias: None, fmt: LinearFormat::F32, n_out: n_pad, n_in });
+                        return Ok(GpuLinear { w: upload_f32(&all)?, bias: None, fmt: LinearFormat::F32, n_out: n_pad, n_in, lora: Vec::new() });
                     }
                     let q8 = dequant::quantize_f32_rows_to_q(&all, false);
                     if target_fmt == LinearFormat::Q4_0 {
-                        return Ok(GpuLinear { w: convert_q8_host_to_gpu_q4(&q8, n_pad, n_in)?, bias: None, fmt: LinearFormat::Q4_0, n_out: n_pad, n_in });
+                        return Ok(GpuLinear { w: convert_q8_host_to_gpu_q4(&q8, n_pad, n_in)?, bias: None, fmt: LinearFormat::Q4_0, n_out: n_pad, n_in, lora: Vec::new() });
                     }
-                    return Ok(GpuLinear { w: upload_bytes(&q8)?, bias: None, fmt: LinearFormat::Q8_0, n_out: n_pad, n_in });
+                    return Ok(GpuLinear { w: upload_bytes(&q8)?, bias: None, fmt: LinearFormat::Q8_0, n_out: n_pad, n_in, lora: Vec::new() });
                 }
                 let row_q8 = (n_in / 32) * 34;
                 let mut all_q8 = Vec::with_capacity(n_pad * row_q8);
@@ -910,9 +979,9 @@ impl WeightSource {
                 }
                 all_q8.resize(n_pad * row_q8, 0u8);
                 if target_fmt == LinearFormat::Q4_0 {
-                    Ok(GpuLinear { w: convert_q8_host_to_gpu_q4(&all_q8, n_pad, n_in)?, bias: None, fmt: LinearFormat::Q4_0, n_out: n_pad, n_in })
+                    Ok(GpuLinear { w: convert_q8_host_to_gpu_q4(&all_q8, n_pad, n_in)?, bias: None, fmt: LinearFormat::Q4_0, n_out: n_pad, n_in, lora: Vec::new() })
                 } else {
-                    Ok(GpuLinear { w: upload_bytes(&all_q8)?, bias: None, fmt: LinearFormat::Q8_0, n_out: n_pad, n_in })
+                    Ok(GpuLinear { w: upload_bytes(&all_q8)?, bias: None, fmt: LinearFormat::Q8_0, n_out: n_pad, n_in, lora: Vec::new() })
                 }
             }
             Self::Safetensors { st, .. } => {
@@ -925,7 +994,7 @@ impl WeightSource {
                     }
                     raw.resize(n_pad * n_in * 2, 0u8);
                     let buf = convert_bf16_host_to_gpu_q4(&raw, n_pad, n_in)?;
-                    return Ok(GpuLinear { w: buf, bias: None, fmt: LinearFormat::Q4_0, n_out: n_pad, n_in });
+                    return Ok(GpuLinear { w: buf, bias: None, fmt: LinearFormat::Q4_0, n_out: n_pad, n_in, lora: Vec::new() });
                 }
                 let mut all = Vec::with_capacity(n_pad * n_in);
                 for &wn in weight_names {
@@ -933,13 +1002,13 @@ impl WeightSource {
                 }
                 all.resize(n_pad * n_in, 0.0f32);
                 if !can_q || target_fmt == LinearFormat::F32 {
-                    return Ok(GpuLinear { w: upload_f32(&all)?, bias: None, fmt: LinearFormat::F32, n_out: n_pad, n_in });
+                    return Ok(GpuLinear { w: upload_f32(&all)?, bias: None, fmt: LinearFormat::F32, n_out: n_pad, n_in, lora: Vec::new() });
                 }
                 let q8 = dequant::quantize_f32_rows_to_q(&all, false);
                 if target_fmt == LinearFormat::Q4_0 {
-                    Ok(GpuLinear { w: convert_q8_host_to_gpu_q4(&q8, n_pad, n_in)?, bias: None, fmt: LinearFormat::Q4_0, n_out: n_pad, n_in })
+                    Ok(GpuLinear { w: convert_q8_host_to_gpu_q4(&q8, n_pad, n_in)?, bias: None, fmt: LinearFormat::Q4_0, n_out: n_pad, n_in, lora: Vec::new() })
                 } else {
-                    Ok(GpuLinear { w: upload_bytes(&q8)?, bias: None, fmt: LinearFormat::Q8_0, n_out: n_pad, n_in })
+                    Ok(GpuLinear { w: upload_bytes(&q8)?, bias: None, fmt: LinearFormat::Q8_0, n_out: n_pad, n_in, lora: Vec::new() })
                 }
             }
         }
@@ -980,13 +1049,13 @@ impl WeightSource {
                         all.extend_from_slice(&self.load_f32(wn)?);
                     }
                     if !can_q || target_fmt == LinearFormat::F32 {
-                        return Ok(GpuLinear { w: upload_f32(&all)?, bias: None, fmt: LinearFormat::F32, n_out, n_in });
+                        return Ok(GpuLinear { w: upload_f32(&all)?, bias: None, fmt: LinearFormat::F32, n_out, n_in, lora: Vec::new() });
                     }
                     let q8 = dequant::quantize_f32_rows_to_q(&all, false);
                     if target_fmt == LinearFormat::Q4_0 {
-                        return Ok(GpuLinear { w: convert_q8_host_to_gpu_q4(&q8, n_out, n_in)?, bias: None, fmt: LinearFormat::Q4_0, n_out, n_in });
+                        return Ok(GpuLinear { w: convert_q8_host_to_gpu_q4(&q8, n_out, n_in)?, bias: None, fmt: LinearFormat::Q4_0, n_out, n_in, lora: Vec::new() });
                     }
-                    return Ok(GpuLinear { w: upload_bytes(&q8)?, bias: None, fmt: LinearFormat::Q8_0, n_out, n_in });
+                    return Ok(GpuLinear { w: upload_bytes(&q8)?, bias: None, fmt: LinearFormat::Q8_0, n_out, n_in, lora: Vec::new() });
                 }
                 let mut all_q8 = Vec::with_capacity(n_out * (n_in / 32) * 34);
                 for &wn in weight_names {
@@ -995,9 +1064,9 @@ impl WeightSource {
                     all_q8.extend_from_slice(&dequant::convert_gguf_to_q8_0(t.ggml_type, bytes));
                 }
                 if target_fmt == LinearFormat::Q4_0 {
-                    Ok(GpuLinear { w: convert_q8_host_to_gpu_q4(&all_q8, n_out, n_in)?, bias: None, fmt: LinearFormat::Q4_0, n_out, n_in })
+                    Ok(GpuLinear { w: convert_q8_host_to_gpu_q4(&all_q8, n_out, n_in)?, bias: None, fmt: LinearFormat::Q4_0, n_out, n_in, lora: Vec::new() })
                 } else {
-                    Ok(GpuLinear { w: upload_bytes(&all_q8)?, bias: None, fmt: LinearFormat::Q8_0, n_out, n_in })
+                    Ok(GpuLinear { w: upload_bytes(&all_q8)?, bias: None, fmt: LinearFormat::Q8_0, n_out, n_in, lora: Vec::new() })
                 }
             }
             Self::Safetensors { st, .. } => {
@@ -1009,20 +1078,20 @@ impl WeightSource {
                         raw.extend_from_slice(bytes);
                     }
                     let buf = convert_bf16_host_to_gpu_q4(&raw, n_out, n_in)?;
-                    return Ok(GpuLinear { w: buf, bias: None, fmt: LinearFormat::Q4_0, n_out, n_in });
+                    return Ok(GpuLinear { w: buf, bias: None, fmt: LinearFormat::Q4_0, n_out, n_in, lora: Vec::new() });
                 }
                 let mut all = Vec::with_capacity(n_out * n_in);
                 for &wn in weight_names {
                     all.extend_from_slice(&self.load_f32(wn)?);
                 }
                 if !can_q || target_fmt == LinearFormat::F32 {
-                    return Ok(GpuLinear { w: upload_f32(&all)?, bias: None, fmt: LinearFormat::F32, n_out, n_in });
+                    return Ok(GpuLinear { w: upload_f32(&all)?, bias: None, fmt: LinearFormat::F32, n_out, n_in, lora: Vec::new() });
                 }
                 let q8 = dequant::quantize_f32_rows_to_q(&all, false);
                 if target_fmt == LinearFormat::Q4_0 {
-                    Ok(GpuLinear { w: convert_q8_host_to_gpu_q4(&q8, n_out, n_in)?, bias: None, fmt: LinearFormat::Q4_0, n_out, n_in })
+                    Ok(GpuLinear { w: convert_q8_host_to_gpu_q4(&q8, n_out, n_in)?, bias: None, fmt: LinearFormat::Q4_0, n_out, n_in, lora: Vec::new() })
                 } else {
-                    Ok(GpuLinear { w: upload_bytes(&q8)?, bias: None, fmt: LinearFormat::Q8_0, n_out, n_in })
+                    Ok(GpuLinear { w: upload_bytes(&q8)?, bias: None, fmt: LinearFormat::Q8_0, n_out, n_in, lora: Vec::new() })
                 }
             }
         }
@@ -1045,19 +1114,19 @@ impl WeightSource {
         vals = swapped;
         let can_q = (n_in % 32) == 0;
         if target_fmt == LinearFormat::F32 || !can_q {
-            return Ok(GpuLinear { w: upload_f32(&vals)?, bias: None, fmt: LinearFormat::F32, n_out, n_in });
+            return Ok(GpuLinear { w: upload_f32(&vals)?, bias: None, fmt: LinearFormat::F32, n_out, n_in, lora: Vec::new() });
         }
         if target_fmt == LinearFormat::Bf16 {
             let bf: Vec<u16> = vals.iter().map(|&v| dequant::f32_to_bf16(v)).collect();
             let raw = unsafe { std::slice::from_raw_parts(bf.as_ptr() as *const u8, bf.len() * 2) };
-            return Ok(GpuLinear { w: upload_bytes(raw)?, bias: None, fmt: LinearFormat::Bf16, n_out, n_in });
+            return Ok(GpuLinear { w: upload_bytes(raw)?, bias: None, fmt: LinearFormat::Bf16, n_out, n_in, lora: Vec::new() });
         }
         let q8 = dequant::quantize_f32_rows_to_q(&vals, false);
         if target_fmt == LinearFormat::Q4_0 {
             let buf = convert_q8_host_to_gpu_q4(&q8, n_out, n_in)?;
-            return Ok(GpuLinear { w: buf, bias: None, fmt: LinearFormat::Q4_0, n_out, n_in });
+            return Ok(GpuLinear { w: buf, bias: None, fmt: LinearFormat::Q4_0, n_out, n_in, lora: Vec::new() });
         }
-        Ok(GpuLinear { w: upload_bytes(&q8)?, bias: None, fmt: LinearFormat::Q8_0, n_out, n_in })
+        Ok(GpuLinear { w: upload_bytes(&q8)?, bias: None, fmt: LinearFormat::Q8_0, n_out, n_in, lora: Vec::new() })
     }
 
     pub fn load_gguf_experts_3d(&self, weight_name: &str, target_fmt: LinearFormat) -> Result<Vec<GpuLinear>> {
@@ -1106,7 +1175,7 @@ impl WeightSource {
                             (LinearFormat::Q8_0, upload_bytes(&q8)?)
                         }
                     };
-                    out.push(GpuLinear { w, bias: None, fmt, n_out, n_in });
+                    out.push(GpuLinear { w, bias: None, fmt, n_out, n_in, lora: Vec::new() });
                 }
                 Ok(out)
             }

@@ -129,6 +129,7 @@ fn build_gpu_linear_from_f32(
         fmt: actual_fmt,
         n_out,
         n_in,
+        lora: Vec::new(),
     })
 }
 
