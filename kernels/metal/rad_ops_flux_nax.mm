@@ -18,6 +18,7 @@ extern "C" void rad_mtl_dispatch(
     const void* params, size_t psz);
 extern "C" void rad_mtl_set_flux_f16_tag(const void* ptr);
 extern "C" int rad_mtl_consume_flux_f16_tag(const void* ptr);
+extern "C" int rad_mtl_flux_f16_out_disabled();
 
 static inline uint32_t cdiv_u(int a, int b) {
     return (uint32_t)((a + b - 1) / b);
@@ -262,7 +263,7 @@ extern "C" int rad_mtl_q8_direct_i8_prefill(
         }
     }
     const void* ibufs[5] = {wi8, xi8, y, sw, sx};
-    if (rad_mtl_get_flux_i8() > 0 && n >= 16384 && b >= 256 && (n & 127) == 0 && (k & 127) == 0) {
+    if (!rad_mtl_flux_f16_out_disabled() && rad_mtl_get_flux_i8() > 0 && n >= 16384 && b >= 256 && (n & 127) == 0 && (k & 127) == 0) {
         rad_mtl_set_flux_f16_tag(y);
         if (b >= 2048) rad_mtl_dispatch(s, "mtl_nax_gemm_i8_128x128_8sg_dyn_f16", 16, cdiv_u((int)(cdiv_u(n, 128) * cdiv_u(b, 128)), 16), 1, 256, 1, 1, ibufs, 5, &p, sizeof(p));
         else rad_mtl_dispatch(s, "mtl_nax_gemm_i8_64x128_4sg_dyn_f16", cdiv_u(n, 128), cdiv_u(b, 64), 1, 128, 1, 1, ibufs, 5, &p, sizeof(p));

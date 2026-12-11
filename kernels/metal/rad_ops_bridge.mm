@@ -90,6 +90,7 @@ static void* g_tmp_sw = nullptr;
 static size_t g_tmp_sw_cap = 0;
 static int g_flux_i8_mode = -1;
 static const void* g_flux_f16_tag = nullptr;
+static int g_flux_f16_out_disable = 0;
 static int g_prefill_i8_mode = -1;
 struct Q4I8Entry { void* wi8; void* sw; size_t bytes; };
 static std::unordered_map<const void*, Q4I8Entry> g_q4_to_i8_cache;
@@ -239,6 +240,8 @@ static Xf16Slot* find_xf16_slot_entry(const void* xq) {
 extern "C" void rad_mtl_set_flux_i8(int v) { g_flux_i8_mode = v; }
 extern "C" int rad_mtl_get_flux_i8(void) { return g_flux_i8_mode; }
 extern "C" void rad_mtl_set_flux_f16_tag(const void* ptr) { g_flux_f16_tag = ptr; }
+extern "C" void rad_mtl_set_flux_f16_out_disable(int v) { g_flux_f16_out_disable = v; }
+extern "C" int rad_mtl_flux_f16_out_disabled() { return g_flux_f16_out_disable; }
 extern "C" int rad_mtl_peek_flux_f16_tag(const void* ptr) {
     return (g_flux_f16_tag != nullptr && g_flux_f16_tag == ptr) ? 1 : 0;
 }
@@ -686,11 +689,11 @@ int rad_gemm_q4_0_sudot4(hipStream_t s, const uint8_t* w, const void* xq, float*
                         rad_mtl_dispatch(s, "mtl_nax_q4_0_tp_dequant_i8", cdiv(n, 32), 1, 1, 128, 1, 1, qwbufs, 3, &p, sizeof(p));
                     }
                     const void* ibufs[5] = {wi8, xi8_p, y, sw, sx_p};
-                    if (g_flux_i8_mode > 0 && n >= 16384 && b >= 256 && (n & 127) == 0 && (k & 127) == 0) {
+                    if (!g_flux_f16_out_disable && g_flux_i8_mode > 0 && n >= 16384 && b >= 256 && (n & 127) == 0 && (k & 127) == 0) {
                         g_flux_f16_tag = y;
                         if (b >= 2048) rad_mtl_dispatch(s, "mtl_nax_gemm_i8_128x128_8sg_dyn_f16", 16, cdiv((int)(cdiv(n, 128) * cdiv(b, 128)), 16), 1, 256, 1, 1, ibufs, 5, &p, sizeof(p));
                         else rad_mtl_dispatch(s, "mtl_nax_gemm_i8_64x128_4sg_dyn_f16", cdiv(n, 128), cdiv(b, 64), 1, 128, 1, 1, ibufs, 5, &p, sizeof(p));
-                    } else if (g_flux_i8_mode > 0 && n >= 16384 && b >= 256 && (k & 127) == 0) {
+                    } else if (!g_flux_f16_out_disable && g_flux_i8_mode > 0 && n >= 16384 && b >= 256 && (k & 127) == 0) {
                         g_flux_f16_tag = y;
                         rad_mtl_dispatch(s, "mtl_nax_gemm_i8_128x64_f16", 16, cdiv((int)(cdiv(n, 64) * cdiv(b, 128)), 16), 1, 128, 1, 1, ibufs, 5, &p, sizeof(p));
                     } else if ((n & 127) == 0 && b >= 2048 && (k & 127) == 0 && g_flux_i8_mode > 0) {

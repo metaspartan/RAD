@@ -30,6 +30,7 @@ struct VaeWI8Entry { void* wi8; void* sw; };
 extern "C" void rad_mtl_set_flux_f16_tag(const void* ptr);
 extern "C" int rad_mtl_peek_flux_f16_tag(const void* ptr);
 extern "C" int rad_mtl_consume_flux_f16_tag(const void* ptr);
+extern "C" int rad_mtl_flux_f16_out_disabled();
 
 static std::unordered_map<const void*, void*> g_vae_wf16_cache;
 static std::unordered_map<const void*, VaeWI8Entry> g_vae_wi8_cache;
@@ -245,7 +246,7 @@ int rad_mtl_q8_tp_i8_prefill(hipStream_t s, const void* wtp, void* xi8, void* sx
         }
     }
     const void* ibufs[5] = {wi8, xi8, y, sw, sx};
-    if (rad_mtl_get_flux_i8() > 0 && n >= 16384 && b >= 256 && (n & 127) == 0 && (k & 127) == 0) {
+    if (!rad_mtl_flux_f16_out_disabled() && rad_mtl_get_flux_i8() > 0 && n >= 16384 && b >= 256 && (n & 127) == 0 && (k & 127) == 0) {
         rad_mtl_set_flux_f16_tag(y);
         if (b >= 2048) rad_mtl_dispatch(s, "mtl_nax_gemm_i8_128x128_8sg_dyn_f16", 16, cdiv((int)(cdiv(n, 128) * cdiv(b, 128)), 16), 1, 256, 1, 1, ibufs, 5, &p, sizeof(p));
         else rad_mtl_dispatch(s, "mtl_nax_gemm_i8_64x128_4sg_dyn_f16", cdiv(n, 128), cdiv(b, 64), 1, 128, 1, 1, ibufs, 5, &p, sizeof(p));
@@ -1333,7 +1334,8 @@ int rad_vae_dup_up2x_add(hipStream_t s, const float* x, float* y, int c_in, int 
 
 int rad_flux_swiglu_split(hipStream_t s, const float* x, float* out_f32, void* out_q8, int inner_dim, int seq_len, int write_q8) {
     int is_f16_in = rad_mtl_consume_flux_f16_tag(x);
-    if (write_q8 != 0 && rad_mtl_has_nax() && rad_mtl_get_flux_i8() > 0 && seq_len >= 128 && (inner_dim & 63) == 0 && rad_mtl_has_tp_q4()) {
+    int no_f16 = rad_mtl_flux_f16_out_disabled();
+    if (!no_f16 && write_q8 != 0 && rad_mtl_has_nax() && rad_mtl_get_flux_i8() > 0 && seq_len >= 128 && (inner_dim & 63) == 0 && rad_mtl_has_tp_q4()) {
         void* xi8 = nullptr;
         void* sx = nullptr;
         if (rad_mtl_alloc_xf16_i8_slot(out_q8, inner_dim, seq_len, &xi8, &sx)) {
@@ -1343,14 +1345,14 @@ int rad_flux_swiglu_split(hipStream_t s, const float* x, float* out_f32, void* o
             return 0;
         }
     }
-    if (write_q8 != 0 && rad_mtl_has_nax() && seq_len >= 2 && (inner_dim & 31) == 0 && rad_mtl_has_tp_q4()) {
+    if (!no_f16 && write_q8 != 0 && rad_mtl_has_nax() && seq_len >= 2 && (inner_dim & 31) == 0 && rad_mtl_has_tp_q4()) {
         void* xh = rad_mtl_alloc_xf16_slot(out_q8, (size_t)(seq_len + 64) * (size_t)inner_dim * 2u);
         RadFluxSwiParams p{inner_dim, seq_len, write_q8};
         const void* fbufs[2] = {x, xh};
         rad_mtl_dispatch(s, "mtl_rad_flux_swiglu_f16", cdiv(inner_dim >> 2, 16), cdiv(seq_len, 16), 1, 16, 16, 1, fbufs, 2, &p, sizeof(p));
         return 0;
     }
-    if (write_q8 != 0 && !rad_mtl_has_nax() && seq_len >= 64 && (inner_dim & 31) == 0) {
+    if (!no_f16 && write_q8 != 0 && !rad_mtl_has_nax() && seq_len >= 64 && (inner_dim & 31) == 0) {
         rad_mtl_invalidate_xf16(out_q8);
         void* xh = grow_vae_buf(g_nonnax_xh_buf, g_nonnax_xh_cap, (size_t)seq_len * (size_t)inner_dim * 2u);
         if (xh) {

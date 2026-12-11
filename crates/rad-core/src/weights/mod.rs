@@ -19,6 +19,11 @@ pub use dit_lora::LoraStack;
 pub use gguf_lora::GgufLora;
 pub use gpu_linear::{GpuLinear, GpuLoraAdapter, LinearFormat};
 
+#[cfg(target_os = "macos")]
+extern "C" {
+    fn rad_mtl_set_flux_f16_out_disable(v: i32);
+}
+
 fn upload_lora_adapters(pairs: Vec<dit_lora::LoraPairF32>) -> Result<Vec<GpuLoraAdapter>> {
     let mut out = Vec::with_capacity(pairs.len());
     for p in pairs {
@@ -27,6 +32,10 @@ fn upload_lora_adapters(pairs: Vec<dit_lora::LoraPairF32>) -> Result<Vec<GpuLora
             b: upload_f32(&p.b)?,
             rank: p.rank,
         });
+    }
+    #[cfg(target_os = "macos")]
+    if !out.is_empty() {
+        unsafe { rad_mtl_set_flux_f16_out_disable(1); }
     }
     Ok(out)
 }
