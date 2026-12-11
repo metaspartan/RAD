@@ -18,10 +18,10 @@ kernel void mtl_nax_f32_to_f16(
 ) {
     ulong i4 = ulong(gid) * 4ul;
     if (i4 + 4ul <= p.n) {
-        float4 v = *reinterpret_cast<const device float4*>(src + i4);
+        float4 v = clamp(*reinterpret_cast<const device float4*>(src + i4), -65500.0f, 65500.0f);
         *reinterpret_cast<device half4*>(dst + i4) = half4(v);
     } else {
-        for (ulong i = i4; i < p.n; ++i) dst[i] = half(src[i]);
+        for (ulong i = i4; i < p.n; ++i) dst[i] = half(clamp(src[i], -65500.0f, 65500.0f));
     }
 }
 
@@ -39,10 +39,10 @@ kernel void mtl_nax_f32_to_f16_x3(
     device half* dst = (gid.z == 0u) ? d0 : ((gid.z == 1u) ? d1 : d2);
     ulong i4 = ulong(gid.x) * 4ul;
     if (i4 + 4ul <= p.n) {
-        float4 v = *reinterpret_cast<const device float4*>(src + i4);
+        float4 v = clamp(*reinterpret_cast<const device float4*>(src + i4), -65500.0f, 65500.0f);
         *reinterpret_cast<device half4*>(dst + i4) = half4(v);
     } else {
-        for (ulong i = i4; i < p.n; ++i) dst[i] = half(src[i]);
+        for (ulong i = i4; i < p.n; ++i) dst[i] = half(clamp(src[i], -65500.0f, 65500.0f));
     }
 }
 
@@ -56,14 +56,14 @@ kernel void mtl_nax_bf16_to_f16(
     if (i4 + 4ul <= p.n) {
         ushort4 u = *reinterpret_cast<const device ushort4*>(src + i4);
         half4 h(
-            half(float(as_type<bfloat>(u.x))),
-            half(float(as_type<bfloat>(u.y))),
-            half(float(as_type<bfloat>(u.z))),
-            half(float(as_type<bfloat>(u.w)))
+            half(clamp(float(as_type<bfloat>(u.x)), -65500.0f, 65500.0f)),
+            half(clamp(float(as_type<bfloat>(u.y)), -65500.0f, 65500.0f)),
+            half(clamp(float(as_type<bfloat>(u.z)), -65500.0f, 65500.0f)),
+            half(clamp(float(as_type<bfloat>(u.w)), -65500.0f, 65500.0f))
         );
         *reinterpret_cast<device half4*>(dst + i4) = h;
     } else {
-        for (ulong i = i4; i < p.n; ++i) dst[i] = half(float(as_type<bfloat>(src[i])));
+        for (ulong i = i4; i < p.n; ++i) dst[i] = half(clamp(float(as_type<bfloat>(src[i])), -65500.0f, 65500.0f));
     }
 }
 

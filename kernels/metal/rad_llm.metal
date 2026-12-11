@@ -312,8 +312,8 @@ kernel void mtl_rad_llm_qk_norm_rope_kv(
         if (p.store_kv != 0 && kv_pos >= 0 && kv_pos < p.max_ctx) {
             ulong off = (ulong(kv_pos) * ulong(p.n_head_kv) + ulong(kh_idx)) * ulong(dh);
             for (int d = int(tid); d < dh; d += 32) {
-                kc[off + ulong(d)] = half(sm_v[d]);
-                vc[off + ulong(d)] = half(vh[d]);
+                kc[off + ulong(d)] = half(clamp(sm_v[d], -65500.0f, 65500.0f));
+                vc[off + ulong(d)] = half(clamp(vh[d], -65500.0f, 65500.0f));
             }
         }
     }

@@ -1,6 +1,7 @@
 pub mod config;
 pub mod dit;
 pub mod gemma4_te;
+pub mod h3_audio_vae;
 pub mod ltx25;
 pub mod ltx25_vae;
 pub mod musetalk;
@@ -22,6 +23,7 @@ pub use config::{
 };
 pub use dit::H3DiT;
 pub use gemma4_te::Gemma4TextEncoder;
+pub use h3_audio_vae::{decode_wav_stereo_f32, H3AudioVae, H3_AUDIO_SAMPLE_RATE};
 pub use ltx25::{Ltx25Config, Ltx25DiT, LTX25_DISTILLED_SIGMAS};
 pub use ltx25_vae::{decode_ltx25_audio_pcm, Ltx25VideoVae};
 pub use musetalk::{MuseTalkPipeline, MuseTalkRequest, MuseTalkResult};
@@ -52,6 +54,9 @@ pub struct VideoGenRequest {
     pub turbo: Option<bool>,
     pub format: VideoFormat,
     pub ref_image: Option<Vec<u8>>,
+    pub ref_images: Vec<Vec<u8>>,
+    pub ref_audio: Option<Vec<u8>>,
+    pub ref2va: bool,
     pub cond_latent_path: Option<String>,
     pub save_last_latent_path: Option<String>,
 }
@@ -71,6 +76,9 @@ impl Default for VideoGenRequest {
             turbo: Some(true),
             format: VideoFormat::Mp4,
             ref_image: None,
+            ref_images: Vec::new(),
+            ref_audio: None,
+            ref2va: false,
             cond_latent_path: None,
             save_last_latent_path: None,
         }
@@ -96,6 +104,8 @@ enum VideoBackend {
     MiniMaxH3 {
         dit: H3DiT,
         vae: H3Vae3D,
+        audio_vae: Option<H3AudioVae>,
+        is_ref2va: bool,
     },
     Wan22 {
         dit: Wan22DiT,
@@ -161,6 +171,38 @@ pub fn detect_video_arch(dit_path: &Path) -> Result<VideoArch> {
     Ok(VideoArch::MiniMaxH3)
 }
 
+fn detect_h3_audio_vae_path(dit_path: &Path, vae_path: &Path) -> Option<std::path::PathBuf> {
+    if let Ok(env_p) = std::env::var("RAD_H3_AUDIO_VAE") {
+        let p = std::path::PathBuf::from(env_p);
+        if p.exists() {
+            return Some(p);
+        }
+    }
+    let mut dirs = Vec::new();
+    for p in [vae_path, dit_path] {
+        let d = if p.is_dir() { p } else { p.parent().unwrap_or(Path::new(".")) };
+        if !dirs.iter().any(|x| x == d) {
+            dirs.push(d.to_path_buf());
+        }
+    }
+    let names = [
+        "minimax_h3_audio_vae_fp32.safetensors",
+        "minimax_h3_audio_vae.safetensors",
+        "audio_vae.safetensors",
+        "audio_vae/diffusion_pytorch_model.safetensors",
+        "audio_vae",
+    ];
+    for d in &dirs {
+        for name in &names {
+            let cand = d.join(name);
+            if cand.exists() {
+                return Some(cand);
+            }
+        }
+    }
+    None
+}
+
 impl H3VideoPipeline {
     pub fn load(
         dit_path: &Path,
@@ -177,6 +219,23 @@ impl H3VideoPipeline {
     pub fn load_with_lora(
         dit_path: &Path,
         vae_path: &Path,
+        text_enc_path: Option<&Path>,
+        tokenizer_path: Option<&Path>,
+        prefer_q4: bool,
+        turbo: Option<bool>,
+        steps: Option<usize>,
+        lora_spec: Option<&str>,
+    ) -> Result<Self> {
+        Self::load_with_options(
+            dit_path, vae_path, None, text_enc_path, tokenizer_path, prefer_q4, turbo, steps, lora_spec,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn load_with_options(
+        dit_path: &Path,
+        vae_path: &Path,
+        audio_vae_path: Option<&Path>,
         text_enc_path: Option<&Path>,
         tokenizer_path: Option<&Path>,
         prefer_q4: bool,
@@ -236,6 +295,16 @@ impl H3VideoPipeline {
             VideoArch::MiniMaxH3 => {
                 let dit = H3DiT::load(dit_path, prefer_q4, lora_spec)?;
                 let vae = H3Vae3D::load(vae_path, prefer_q4)?;
+                let avae_p = audio_vae_path
+                    .filter(|p| p.exists())
+                    .map(|p| p.to_path_buf())
+                    .or_else(|| detect_h3_audio_vae_path(dit_path, vae_path));
+                let audio_vae = match avae_p {
+                    Some(ref p) => Some(H3AudioVae::load(p, true)?),
+                    None => None,
+                };
+                let dit_low = dit_path.to_string_lossy().to_ascii_lowercase();
+                let is_ref2va = dit_low.contains("ref2v") || dit_low.contains("r2v");
                 let text_enc = match (text_enc_path, tokenizer_path) {
                     (Some(tp), Some(tokp)) => {
                         let force_te_q8 = std::env::var("RAD_H3_TE_Q8").map(|v| v == "1").unwrap_or(false)
@@ -248,20 +317,31 @@ impl H3VideoPipeline {
                         } else {
                             prefer_q4
                         };
-                        let llm = StandardLlm::load_encoder(tp, 512, 50, te_q4)?;
+                        let llm = StandardLlm::load_encoder(tp, 1024, 50, te_q4)?;
                         let tok = Tokenizer::from_file(tokp)
                             .map_err(|e| anyhow::anyhow!("h3 tokenizer {}: {e}", tokp.display()))?;
                         Some((llm, tok))
                     }
                     _ => None,
                 };
-                (VideoBackend::MiniMaxH3 { dit, vae }, text_enc)
+                (VideoBackend::MiniMaxH3 { dit, vae, audio_vae, is_ref2va }, text_enc)
             }
         };
+        let h3_shift = std::env::var("RAD_H3_SHIFT")
+            .ok()
+            .and_then(|v| v.parse::<f32>().ok())
+            .filter(|&v| v > 0.0)
+            .unwrap_or_else(|| {
+                if lora_spec.map(|s| s.to_ascii_lowercase().contains("768p")).unwrap_or(false) {
+                    6.0
+                } else {
+                    12.0
+                }
+            });
         let scheduler = H3Scheduler::new(variant, match arch {
             VideoArch::Wan22 => 5.0,
             VideoArch::Ltx25 => 2.05,
-            VideoArch::MiniMaxH3 => 12.0,
+            VideoArch::MiniMaxH3 => h3_shift,
         });
         Ok(Self { arch, variant, backend, scheduler, text_enc, prompt_cache: None })
     }
@@ -295,8 +375,8 @@ impl H3VideoPipeline {
             if ids.is_empty() {
                 ids.push(llm.cfg.pad_token_id);
             }
-            if ids.len() > 256 {
-                ids.truncate(256);
+            if ids.len() > 1024 {
+                ids.truncate(1024);
             }
             let seq = ids.len();
             let pos_ids: Vec<i32> = (0..seq as i32).collect();
@@ -453,12 +533,36 @@ impl H3VideoPipeline {
                 })
             }
             VideoArch::MiniMaxH3 => {
-                let text_dim = match self.backend {
-                    VideoBackend::MiniMaxH3 { ref dit, .. } => dit.cfg.text_dim,
+                let (text_dim, backend_ref2va) = match self.backend {
+                    VideoBackend::MiniMaxH3 { ref dit, is_ref2va, .. } => (dit.cfg.text_dim, is_ref2va),
                     _ => unreachable!(),
                 };
-                let (txt_emb, txt_len) = self.encode_prompt_dim(&req.prompt, text_dim)?;
-                let VideoBackend::MiniMaxH3 { ref mut dit, ref mut vae } = self.backend else { unreachable!() };
+                let use_ref2va = backend_ref2va || req.ref2va;
+                let n_img_refs = if !req.ref_images.is_empty() {
+                    req.ref_images.len()
+                } else if req.ref_image.is_some() {
+                    1
+                } else {
+                    0
+                };
+                let effective_prompt = if use_ref2va
+                    && (n_img_refs > 0 || req.ref_audio.is_some())
+                    && !req.prompt.trim_start().starts_with("<Picture ")
+                    && !req.prompt.trim_start().starts_with("<Audio ")
+                {
+                    let mut pfx = String::new();
+                    for i in 1..=n_img_refs {
+                        pfx.push_str(&format!("<Picture {i}>: "));
+                    }
+                    if req.ref_audio.is_some() {
+                        pfx.push_str("<Audio 1>: ");
+                    }
+                    format!("{pfx}{}", req.prompt)
+                } else {
+                    req.prompt.clone()
+                };
+                let (txt_emb, txt_len) = self.encode_prompt_dim(&effective_prompt, text_dim)?;
+                let VideoBackend::MiniMaxH3 { ref mut dit, ref mut vae, ref audio_vae, .. } = self.backend else { unreachable!() };
                 let sd = vae.cfg.spatial_downsample.max(16);
                 let td = vae.cfg.temporal_downsample.max(4);
                 let p_h = dit.cfg.patch_size[1].max(2);
@@ -497,16 +601,33 @@ impl H3VideoPipeline {
                     None
                 };
                 let cond_path = req.cond_latent_path.clone().or_else(|| std::env::var("RAD_H3_COND_LATENT").ok());
-                let cond_latent_storage: Option<Vec<f32>> = if let Some(ref ref_bytes) = req.ref_image {
-                    let img = image::load_from_memory(ref_bytes)?
-                        .resize_exact(width as u32, height as u32, image::imageops::FilterType::Lanczos3)
-                        .to_rgb8();
-                    let mut v = vae.encode_first_frame_rgb(img.as_raw(), width, height)?;
-                    let noise = randn_vec(v.len(), seed);
-                    for (x, n) in v.iter_mut().zip(noise.iter()) {
-                        *x = 0.999 * (*x) + 0.001 * (*n);
+                let ref_img_slices: Vec<&[u8]> = if !req.ref_images.is_empty() {
+                    req.ref_images.iter().map(|v| v.as_slice()).collect()
+                } else if let Some(ref b) = req.ref_image {
+                    vec![b.as_slice()]
+                } else {
+                    Vec::new()
+                };
+                let cond_latent_storage: Option<(Vec<f32>, usize)> = if !ref_img_slices.is_empty() {
+                    let n_ref = ref_img_slices.len();
+                    let hw = h_lat * w_lat;
+                    let mut packed = vec![0.0f32; c * n_ref * hw];
+                    for (ri, ref_bytes) in ref_img_slices.iter().enumerate() {
+                        let img = image::load_from_memory(ref_bytes)?
+                            .resize_exact(width as u32, height as u32, image::imageops::FilterType::Lanczos3)
+                            .to_rgb8();
+                        let mut v = vae.encode_first_frame_rgb(img.as_raw(), width, height)?;
+                        let noise = randn_vec(v.len(), seed.wrapping_add(ri as u64));
+                        for (x, n) in v.iter_mut().zip(noise.iter()) {
+                            *x = 0.999 * (*x) + 0.001 * (*n);
+                        }
+                        for ch in 0..c {
+                            let src_off = ch * hw;
+                            let dst_off = (ch * n_ref + ri) * hw;
+                            packed[dst_off..dst_off + hw].copy_from_slice(&v[src_off..src_off + hw]);
+                        }
                     }
-                    Some(v)
+                    Some((packed, n_ref))
                 } else {
                     cond_path.and_then(|p| {
                         let raw = std::fs::read(&p).ok()?;
@@ -520,19 +641,31 @@ impl H3VideoPipeline {
                         for (x, n) in v.iter_mut().zip(noise.iter()) {
                             *x = 0.999 * (*x) + 0.001 * (*n);
                         }
-                        Some(v)
+                        Some((v, 1usize))
                     })
+                };
+                let ref_audio_storage: Option<(Vec<f32>, usize)> = if let Some(ref abytes) = req.ref_audio {
+                    let av = audio_vae.as_ref().ok_or_else(|| {
+                        anyhow::anyhow!("MiniMax-H3 --audio requires H3 Audio VAE (--audio-vae or minimax_h3_audio_vae_fp32.safetensors)")
+                    })?;
+                    let max_lat = if audio_t > 0 { Some(audio_t) } else { None };
+                    Some(av.encode_wav_stereo_bytes(abytes, max_lat)?)
+                } else {
+                    None
                 };
                 let uncond = if guidance > 1.01 { Some(vec![0.0f32; txt_len * text_dim]) } else { None };
                 let _ = aligned_frames;
 
                 let t_dit0 = Instant::now();
-                let latents = dit.denoise_latents_fl2va(
+                let (latents, gen_aud_lat) = dit.denoise_latents_fl2va_av(
                     &latents,
-                    cond_latent_storage.as_deref().map(|v| (v, 1usize)),
+                    cond_latent_storage.as_ref().map(|(v, cf)| (v.as_slice(), *cf)),
+                    ref_audio_storage.as_ref().map(|(v, rt)| (v.as_slice(), *rt)),
                     audio_init.as_deref(),
                     audio_t,
                     f_lat, h_lat, w_lat, &txt_emb, uncond.as_deref(), txt_len, &sigmas, guidance,
+                    sched.shift,
+                    use_ref2va,
                 )?;
                 let dit_secs = t_dit0.elapsed().as_secs_f64();
 
@@ -553,8 +686,35 @@ impl H3VideoPipeline {
 
                 let t_vae0 = Instant::now();
                 let (frames, out_w, out_h) = vae.decode_frames(&latents, f_lat, h_lat, w_lat)?;
+                let force_gen_aud = std::env::var("RAD_H3_DECODE_GEN_AUDIO").map(|v| v == "1").unwrap_or(false);
+                let out_audio_pcm: Option<(Vec<f32>, u32, usize)> = if let (Some(ref abytes), false) = (&req.ref_audio, force_gen_aud) {
+                    let (l_src, r_src, sr) = decode_wav_stereo_f32(abytes)?;
+                    let l32 = h3_audio_vae::resample_mono_linear(&l_src, sr, H3_AUDIO_SAMPLE_RATE);
+                    let r32 = h3_audio_vae::resample_mono_linear(&r_src, sr, H3_AUDIO_SAMPLE_RATE);
+                    let need_n = ((frames.len() as f64 / req.fps.max(1) as f64) * H3_AUDIO_SAMPLE_RATE as f64).round() as usize;
+                    let mut inter = vec![0.0f32; need_n * 2];
+                    let copy_n = need_n.min(l32.len()).min(r32.len());
+                    for i in 0..copy_n {
+                        inter[i * 2] = l32[i];
+                        inter[i * 2 + 1] = r32[i];
+                    }
+                    Some((inter, H3_AUDIO_SAMPLE_RATE, 2))
+                } else if let (Some(ref av), Some(ref al)) = (audio_vae, &gen_aud_lat) {
+                    if audio_t > 0 {
+                        let pcm = av.decode_latents_stereo(al, audio_t)?;
+                        Some((pcm, H3_AUDIO_SAMPLE_RATE, 2))
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                };
                 let vae_secs = t_vae0.elapsed().as_secs_f64();
-                let (bytes, actual_fmt) = encode_video(&frames, out_w, out_h, req.fps, req.format)?;
+                let (bytes, actual_fmt) = if let Some((ref pcm, sr, ch)) = out_audio_pcm {
+                    encode_video_with_audio(&frames, out_w, out_h, req.fps, req.format, Some((pcm.as_slice(), sr, ch)))?
+                } else {
+                    encode_video(&frames, out_w, out_h, req.fps, req.format)?
+                };
                 Ok(VideoGenResult {
                     bytes, format: actual_fmt, width: out_w, height: out_h,
                     num_frames: frames.len(), fps: req.fps, steps, variant: active_variant,
@@ -618,6 +778,10 @@ mod tests {
         let s_back = time_shift_sigma(s_a, 3.0, 12.0);
         assert!((s_back - s_v).abs() < 1e-5);
         assert!(s_a < s_v);
+        let s_a6 = time_shift_sigma(s_v, 6.0, 3.0);
+        let s_back6 = time_shift_sigma(s_a6, 3.0, 6.0);
+        assert!((s_back6 - s_v).abs() < 1e-5);
+        assert!(s_a6 < s_v && s_a6 > s_a);
 
         let tbl = [0.0f32, 10.0, 2.0, 20.0, 4.0, 30.0];
         assert_eq!(dit::lerp_adaln_table(&tbl, 3, 2, 0.0), vec![0.0, 10.0]);
@@ -633,6 +797,10 @@ mod tests {
         let expected_seq = 4 + 4 + 2 * 2 * 2;
         assert_eq!(cos.len(), expected_seq * 128);
         assert_eq!(sin.len(), expected_seq * 128);
+        let (rcos, rsin) = dit::build_h3_av_rope_3d(4, 2, 3, 2, 2, 4, 4, 128, &inv, true);
+        let ref_expected = 4 + 2 * 4 + 3 * 2 + 2 * 2 + 2 * 4;
+        assert_eq!(rcos.len(), ref_expected * 128);
+        assert_eq!(rsin.len(), ref_expected * 128);
         for tok in 0..expected_seq {
             for j in 96..128 {
                 assert_eq!(cos[tok * 128 + j], 1.0);

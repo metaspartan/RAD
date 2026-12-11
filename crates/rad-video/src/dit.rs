@@ -124,10 +124,13 @@ pub struct H3DiT {
     buf_cond_patch: DevBuf,
     buf_aud_in: DevBuf,
     buf_aud_out: DevBuf,
+    buf_ref_aud: DevBuf,
+    aud_cap: usize,
+    ref_aud_cap: usize,
     buf_vel_cond: DevBuf,
     buf_txt_cache: DevBuf,
     buf_uncond_cache: DevBuf,
-    rope_cache_key: Option<(usize, usize, usize, usize, usize, usize)>,
+    rope_cache_key: Option<(usize, usize, usize, usize, usize, usize, usize, bool)>,
     txt_cache_key: Option<(usize, u64)>,
     uncond_cache_key: Option<(usize, u64)>,
     step_cache_key: Option<(u32, usize)>,
@@ -309,6 +312,21 @@ pub fn build_h3_fl2va_rope_3d(
     hd: usize,
     inv_freq: &[f32],
 ) -> (Vec<f32>, Vec<f32>) {
+    build_h3_av_rope_3d(txt_len, cond_ft, 0, audio_t, f_lat, h_lat, w_lat, hd, inv_freq, false)
+}
+
+pub fn build_h3_av_rope_3d(
+    txt_len: usize,
+    cond_ft: usize,
+    ref_audio_t: usize,
+    audio_t: usize,
+    f_lat: usize,
+    h_lat: usize,
+    w_lat: usize,
+    hd: usize,
+    inv_freq: &[f32],
+    is_ref2va: bool,
+) -> (Vec<f32>, Vec<f32>) {
     let hp = h_lat / 2;
     let wp = w_lat / 2;
     let frame_rows = hp * wp;
@@ -324,14 +342,15 @@ pub fn build_h3_fl2va_rope_3d(
         w_axis[x] = ((x as f64) * (ratio_w / (wp as f64)) + (1.0 - ratio_w) * 0.5) * 32.0;
     }
     let cond_len = cond_ft * frame_rows;
+    let ref_aud_len = ref_audio_t * 2;
     let aud_len = audio_t * 2;
     let vid_len = f_lat * frame_rows;
-    let total = txt_len + cond_len + aud_len + vid_len;
+    let total = txt_len + cond_len + ref_aud_len + aud_len + vid_len;
     let mut pos = vec![[0.0f32; 3]; total];
     for ti in 0..txt_len {
         pos[ti] = [ti as f32, 0.0, 0.0];
     }
-    let cursor = txt_len as f64;
+    let mut rotary_time = txt_len as f64;
     let mut cur = txt_len;
     let write_video_grid = |vt: usize, origin: f64, pos_arr: &mut [[f32; 3]], start: usize| -> usize {
         let mut t_acc = origin;
@@ -350,18 +369,40 @@ pub fn build_h3_fl2va_rope_3d(
         off
     };
     if cond_ft > 0 {
-        cur = write_video_grid(cond_ft, cursor, &mut pos, cur);
+        if is_ref2va {
+            for _ in 0..cond_ft {
+                let pt = rotary_time as f32;
+                for y in 0..hp {
+                    let ph = h_axis[y] as f32;
+                    for x in 0..wp {
+                        pos[cur] = [pt, ph, w_axis[x] as f32];
+                        cur += 1;
+                    }
+                }
+                rotary_time += 1.0;
+            }
+        } else {
+            cur = write_video_grid(cond_ft, rotary_time, &mut pos, cur);
+        }
+    }
+    let w_lo = w_axis.first().copied().unwrap_or(0.0) as f32;
+    let w_hi = w_axis.last().copied().unwrap_or(0.0) as f32;
+    if ref_audio_t > 0 {
+        for t in 0..ref_audio_t {
+            pos[cur + t] = [(rotary_time + t as f64) as f32, 0.0, w_lo];
+            pos[cur + ref_audio_t + t] = [(rotary_time + t as f64) as f32, 0.0, w_hi];
+        }
+        cur += ref_aud_len;
+        rotary_time += ref_audio_t as f64;
     }
     if audio_t > 0 {
-        let w_lo = w_axis.first().copied().unwrap_or(0.0) as f32;
-        let w_hi = w_axis.last().copied().unwrap_or(0.0) as f32;
         for t in 0..audio_t {
-            pos[cur + t] = [(cursor + t as f64) as f32, 0.0, w_lo];
-            pos[cur + audio_t + t] = [(cursor + t as f64) as f32, 0.0, w_hi];
+            pos[cur + t] = [(rotary_time + t as f64) as f32, 0.0, w_lo];
+            pos[cur + audio_t + t] = [(rotary_time + t as f64) as f32, 0.0, w_hi];
         }
         cur += aud_len;
     }
-    let _ = write_video_grid(f_lat, cursor, &mut pos, cur);
+    let _ = write_video_grid(f_lat, rotary_time, &mut pos, cur);
 
     let rf = inv_freq.len();
     let mut cos = vec![1.0f32; total * hd];
@@ -595,6 +636,9 @@ impl H3DiT {
             buf_cond_patch: dev_alloc(16)?,
             buf_aud_in: dev_alloc(16)?,
             buf_aud_out: dev_alloc(16)?,
+            buf_ref_aud: dev_alloc(16)?,
+            aud_cap: 0,
+            ref_aud_cap: 0,
             buf_vel_cond: dev_alloc(16)?,
             buf_txt_cache: dev_alloc(16)?,
             buf_uncond_cache: dev_alloc(16)?,
@@ -622,7 +666,16 @@ impl H3DiT {
         })
     }
 
-    fn ensure_scratch(&mut self, seq: usize, aud_len: usize) -> Result<()> {
+    fn ensure_scratch(&mut self, seq: usize, aud_len: usize, ref_aud_len: usize) -> Result<()> {
+        if ref_aud_len > self.ref_aud_cap {
+            self.buf_ref_aud = dev_alloc(ref_aud_len.max(64) * self.cfg.audio_in_channels.max(32) * 4)?;
+            self.ref_aud_cap = ref_aud_len.max(64);
+        }
+        if aud_len > self.aud_cap {
+            self.buf_aud_in = dev_alloc(aud_len.max(64) * self.cfg.audio_in_channels.max(32) * 4)?;
+            self.buf_aud_out = dev_alloc(aud_len.max(64) * self.cfg.audio_in_channels.max(32) * 4)?;
+            self.aud_cap = aud_len.max(64);
+        }
         if seq <= self.scratch_cap {
             return Ok(());
         }
@@ -661,7 +714,7 @@ impl H3DiT {
         self.buf_xq = dev_alloc(seq * (max_q8 / 32).max(1) * 40)?;
         self.buf_cos = dev_alloc(seq * self.cfg.attention_head_dim * 4)?;
         self.buf_sin = dev_alloc(seq * self.cfg.attention_head_dim * 4)?;
-        let id_len = seq.min(512).max(64);
+        let id_len = seq.min(1024).max(64);
         let id_c = vec![1.0f32; id_len * self.cfg.attention_head_dim];
         let id_s = vec![0.0f32; id_len * self.cfg.attention_head_dim];
         self.buf_id_cos = upload_f32(&id_c)?;
@@ -669,10 +722,8 @@ impl H3DiT {
         self.buf_out_patch = dev_alloc(seq * pdim * 4)?;
         self.buf_lat_patch = dev_alloc(seq * pdim * 4)?;
         self.buf_cond_patch = dev_alloc(seq * pdim * 4)?;
-        self.buf_aud_in = dev_alloc(aud_len.max(64) * self.cfg.audio_in_channels.max(32) * 4)?;
-        self.buf_aud_out = dev_alloc(aud_len.max(64) * self.cfg.audio_in_channels.max(32) * 4)?;
         self.buf_vel_cond = dev_alloc(seq * pdim * 4)?;
-        let txt_cap = seq.min(512).max(64);
+        let txt_cap = seq.min(1024).max(64);
         self.buf_txt_cache = dev_alloc(txt_cap * d * 4)?;
         self.buf_uncond_cache = dev_alloc(txt_cap * d * 4)?;
         self.scratch_cap = seq;
@@ -773,6 +824,7 @@ impl H3DiT {
         &mut self,
         lat_patch_ptr: *const f32,
         cond_patch_ptr: Option<(*const f32, usize, usize)>,
+        ref_aud_ptr: Option<(*const f32, usize)>,
         aud_ptr: Option<(*const f32, usize)>,
         f_lat: usize,
         h_lat: usize,
@@ -784,6 +836,7 @@ impl H3DiT {
         out_vel_ptr: *mut f32,
         out_aud_ptr: Option<*mut f32>,
         use_uncond_slot: bool,
+        is_ref2va: bool,
     ) -> Result<()> {
         let s = self.stream;
         let d = self.cfg.hidden_size;
@@ -793,14 +846,16 @@ impl H3DiT {
         let wp = w_lat / self.cfg.patch_size[2];
         let vid_len = f_lat * hp * wp;
         let (cond_ft, cond_len) = cond_patch_ptr.map(|(_, ft, n)| (ft, n)).unwrap_or((0, 0));
+        let ref_aud_t = ref_aud_ptr.map(|(_, rt)| rt).unwrap_or(0);
+        let ref_aud_len = ref_aud_t * 2;
         let audio_t = aud_ptr.map(|(_, at)| at).unwrap_or(0);
         let aud_len = audio_t * 2;
-        let seq = txt_len + cond_len + aud_len + vid_len;
-        self.ensure_scratch(seq, aud_len)?;
+        let seq = txt_len + cond_len + ref_aud_len + aud_len + vid_len;
+        self.ensure_scratch(seq, aud_len, ref_aud_len)?;
 
-        let rkey = (f_lat, h_lat, w_lat, txt_len, cond_ft, audio_t);
+        let rkey = (f_lat, h_lat, w_lat, txt_len, cond_ft, ref_aud_t, audio_t, is_ref2va);
         if self.rope_cache_key != Some(rkey) {
-            let (cos, sin) = build_h3_fl2va_rope_3d(txt_len, cond_ft, audio_t, f_lat, h_lat, w_lat, self.cfg.attention_head_dim, &self.rope_inv_freq);
+            let (cos, sin) = build_h3_av_rope_3d(txt_len, cond_ft, ref_aud_t, audio_t, f_lat, h_lat, w_lat, self.cfg.attention_head_dim, &self.rope_inv_freq, is_ref2va);
             let cos_raw = unsafe { std::slice::from_raw_parts(cos.as_ptr() as *const u8, cos.len() * 4) };
             let sin_raw = unsafe { std::slice::from_raw_parts(sin.as_ptr() as *const u8, sin.len() * 4) };
             dev_copy_from(&mut self.buf_cos, cos_raw, Some(s))?;
@@ -811,6 +866,7 @@ impl H3DiT {
         let t_v = 1.0 - sigma_v;
         let t_a = 1.0 - sigma_a;
         let t_cond = t_v.max(0.999);
+        let t_ref_aud = 1.0f32;
         let mut unique_t: Vec<f32> = vec![t_v];
         let idx_v = 0usize;
         let idx_a = if aud_len > 0 {
@@ -828,6 +884,16 @@ impl H3DiT {
                 p
             } else {
                 unique_t.push(t_cond);
+                unique_t.len() - 1
+            }
+        } else {
+            0
+        };
+        let idx_ref_aud = if ref_aud_len > 0 {
+            if let Some(p) = unique_t.iter().position(|&x| (x - t_ref_aud).abs() < 1e-7) {
+                p
+            } else {
+                unique_t.push(t_ref_aud);
                 unique_t.len() - 1
             }
         } else {
@@ -860,7 +926,7 @@ impl H3DiT {
 
         self.prepare_txt_cache(txt_emb, txt_len, use_uncond_slot)?;
 
-        let mut mod_segs: Vec<(usize, usize, usize)> = Vec::with_capacity(4);
+        let mut mod_segs: Vec<(usize, usize, usize)> = Vec::with_capacity(5);
         mod_segs.push((0, txt_len, idx_v * 3 + 1));
         let mut off = txt_len;
         if let Some((c_ptr, _, clen)) = cond_patch_ptr {
@@ -868,6 +934,15 @@ impl H3DiT {
             self.proj_in.matmul(s, c_ptr, self.buf_xq.ptr, dst, clen)?;
             mod_segs.push((off, clen, idx_cond * 3 + 0));
             off += clen;
+        }
+        if let Some((ra_ptr, rat)) = ref_aud_ptr {
+            let ralen = rat * 2;
+            if let Some(ref aproj) = self.audio_proj_in {
+                let dst = unsafe { (self.buf_states.ptr as *mut f32).add(off * d) };
+                aproj.matmul(s, ra_ptr, self.buf_xq.ptr, dst, ralen)?;
+                mod_segs.push((off, ralen, idx_ref_aud * 3 + 2));
+                off += ralen;
+            }
         }
         let aud_off = off;
         if let Some((a_ptr, at)) = aud_ptr {
@@ -1013,9 +1088,9 @@ impl H3DiT {
         let wp = w_lat / pw;
         let vid_len = ft * hp * wp;
         let seq = txt_len + vid_len;
-        self.ensure_scratch(seq, 0)?;
+        self.ensure_scratch(seq, 0, 0)?;
 
-        let rkey = (ft, hp, wp, txt_len, 0, 0);
+        let rkey = (ft, hp, wp, txt_len, 0, 0, 0, false);
         if self.rope_cache_key != Some(rkey) {
             let (cos, sin) = build_rope_3d(ft, hp, wp, txt_len, self.cfg.attention_head_dim, self.cfg.rope_theta);
             let cos_raw = unsafe { std::slice::from_raw_parts(cos.as_ptr() as *const u8, cos.len() * 4) };
@@ -1158,6 +1233,32 @@ impl H3DiT {
         sigmas: &[f32],
         guidance: f32,
     ) -> Result<Vec<f32>> {
+        let (vid, _) = self.denoise_latents_fl2va_av(
+            latents, cond_latents, None, audio_init, audio_t,
+            f_lat, h_lat, w_lat, txt_emb, uncond_emb, txt_len, sigmas, guidance, 12.0, false,
+        )?;
+        Ok(vid)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn denoise_latents_fl2va_av(
+        &mut self,
+        latents: &[f32],
+        cond_latents: Option<(&[f32], usize)>,
+        ref_audio_cond: Option<(&[f32], usize)>,
+        audio_init: Option<&[f32]>,
+        audio_t: usize,
+        f_lat: usize,
+        h_lat: usize,
+        w_lat: usize,
+        txt_emb: &[f32],
+        uncond_emb: Option<&[f32]>,
+        txt_len: usize,
+        sigmas: &[f32],
+        guidance: f32,
+        video_shift: f32,
+        is_ref2va: bool,
+    ) -> Result<(Vec<f32>, Option<Vec<f32>>)> {
         let [pt, ph, pw] = self.cfg.patch_size;
         let ft = f_lat / pt;
         let hp = h_lat / ph;
@@ -1165,11 +1266,13 @@ impl H3DiT {
         let vid_len = ft * hp * wp;
         let cond_ft = cond_latents.map(|(_, cf)| cf / pt).unwrap_or(0);
         let cond_len = cond_ft * hp * wp;
+        let ref_aud_t = if is_ref2va { ref_audio_cond.map(|(_, rt)| rt).unwrap_or(0) } else { 0 };
+        let ref_aud_len = ref_aud_t * 2;
         let aud_len = audio_t * 2;
-        let seq = txt_len + cond_len + aud_len + vid_len;
+        let seq = txt_len + cond_len + ref_aud_len + aud_len + vid_len;
         let pdim = self.cfg.patch_in_dim();
         let n_el = vid_len * pdim;
-        self.ensure_scratch(seq, aud_len)?;
+        self.ensure_scratch(seq, aud_len, ref_aud_len)?;
         let patches = patchify_3d(latents, self.cfg.in_channels, f_lat, h_lat, w_lat, pt, ph, pw);
         let raw_in = unsafe { std::slice::from_raw_parts(patches.as_ptr() as *const u8, patches.len() * 4) };
         dev_copy_from(&mut self.buf_lat_patch, raw_in, Some(self.stream))?;
@@ -1183,6 +1286,29 @@ impl H3DiT {
             None
         };
 
+        let ref_aud_arg = if is_ref2va {
+            if let Some((ra_lat, rat)) = ref_audio_cond {
+                if rat > 0 {
+                    let ra_n = (rat * 2 * self.cfg.audio_in_channels).min(ra_lat.len());
+                    let ra_raw = unsafe { std::slice::from_raw_parts(ra_lat.as_ptr() as *const u8, ra_n * 4) };
+                    dev_copy_from(&mut self.buf_ref_aud, ra_raw, Some(self.stream))?;
+                    Some((self.buf_ref_aud.ptr as *const f32, rat))
+                } else {
+                    None
+                }
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+
+        let pin_audio: Option<&[f32]> = if !is_ref2va {
+            ref_audio_cond.map(|(ra, _)| ra)
+        } else {
+            None
+        };
+
         let has_audio = self.is_fl2va_real && audio_t > 0 && self.audio_proj_in.is_some();
         let aud_n_el = aud_len * self.cfg.audio_in_channels;
         if has_audio {
@@ -1192,12 +1318,16 @@ impl H3DiT {
             }
         }
 
+        let steps = sigmas.len().saturating_sub(1);
+        let v_shift = if video_shift > 0.0 { video_shift } else { 12.0 };
         let use_res = self.is_fl2va_real
-            && std::env::var("RAD_H3_SAMPLER")
-                .map(|v| !v.eq_ignore_ascii_case("euler"))
-                .unwrap_or(true);
+            && match std::env::var("RAD_H3_SAMPLER") {
+                Ok(v) if v.eq_ignore_ascii_case("euler") => false,
+                Ok(v) if v.eq_ignore_ascii_case("res_multistep") || v.eq_ignore_ascii_case("res") => true,
+                _ => steps > 8,
+            };
         let mut h_vid_cur = if use_res { patches } else { Vec::new() };
-        let mut h_aud_cur = if use_res && has_audio {
+        let mut h_aud_cur = if has_audio {
             let mut v = vec![0.0f32; aud_n_el];
             if let Some(ai) = audio_init {
                 let copy_n = ai.len().min(aud_n_el);
@@ -1207,10 +1337,10 @@ impl H3DiT {
         } else {
             Vec::new()
         };
+        let aud_noise_init = if pin_audio.is_some() { h_aud_cur.clone() } else { Vec::new() };
         let mut old_vid_den: Option<Vec<f32>> = None;
         let mut old_aud_den: Option<Vec<f32>> = None;
 
-        let steps = sigmas.len().saturating_sub(1);
         for si in 0..steps {
             let sigma_cur = sigmas[si];
             let sigma_next = sigmas[si + 1];
@@ -1219,21 +1349,31 @@ impl H3DiT {
             let vel_c_ptr = self.buf_vel_cond.ptr as *mut f32;
             let vel_u_ptr = self.buf_out_patch.ptr as *mut f32;
             if self.is_fl2va_real {
-                let sigma_a_cur = time_shift_sigma(sigma_cur, 12.0, 3.0);
-                let sigma_a_next = time_shift_sigma(sigma_next, 12.0, 3.0);
+                let sigma_a_cur = time_shift_sigma(sigma_cur, v_shift, 3.0);
+                let sigma_a_next = time_shift_sigma(sigma_next, v_shift, 3.0);
+                if has_audio {
+                    if let Some(pa) = pin_audio {
+                        let copy_n = pa.len().min(aud_n_el);
+                        for i in 0..copy_n {
+                            h_aud_cur[i] = (1.0 - sigma_a_cur) * pa[i] + sigma_a_cur * aud_noise_init[i];
+                        }
+                        let raw_ap = unsafe { std::slice::from_raw_parts(h_aud_cur.as_ptr() as *const u8, aud_n_el * 4) };
+                        dev_copy_from(&mut self.buf_aud_in, raw_ap, Some(s))?;
+                    }
+                }
                 let dt_v = sigma_cur - sigma_next;
                 let dt_a = sigma_a_cur - sigma_a_next;
                 let aud_arg = if has_audio { Some((self.buf_aud_in.ptr as *const f32, audio_t)) } else { None };
                 let aud_out = if has_audio { Some(self.buf_aud_out.ptr as *mut f32) } else { None };
                 self.forward_step_fl2va_gpu(
-                    lat_ptr, cond_arg, aud_arg, f_lat, h_lat, w_lat,
-                    txt_emb, txt_len, sigma_cur, sigma_a_cur, vel_c_ptr, aud_out, false,
+                    lat_ptr, cond_arg, ref_aud_arg, aud_arg, f_lat, h_lat, w_lat,
+                    txt_emb, txt_len, sigma_cur, sigma_a_cur, vel_c_ptr, aud_out, false, is_ref2va,
                 )?;
                 let do_cfg = uncond_emb.is_some() && (guidance - 1.0).abs() > 1e-4;
                 if do_cfg {
                     self.forward_step_fl2va_gpu(
-                        lat_ptr, cond_arg, aud_arg, f_lat, h_lat, w_lat,
-                        uncond_emb.unwrap(), txt_len, sigma_cur, sigma_a_cur, vel_u_ptr, None, true,
+                        lat_ptr, cond_arg, ref_aud_arg, aud_arg, f_lat, h_lat, w_lat,
+                        uncond_emb.unwrap(), txt_len, sigma_cur, sigma_a_cur, vel_u_ptr, None, true, is_ref2va,
                     )?;
                 }
                 if use_res {
@@ -1257,11 +1397,11 @@ impl H3DiT {
                     old_vid_den = Some(vid_den);
                     let raw_next = unsafe { std::slice::from_raw_parts(h_vid_cur.as_ptr() as *const u8, n_el * 4) };
                     dev_copy_from(&mut self.buf_lat_patch, raw_next, Some(s))?;
-                    if has_audio {
+                    if has_audio && pin_audio.is_none() {
                         let mut h_va = vec![0.0f32; aud_n_el];
                         let raw_va = unsafe { std::slice::from_raw_parts_mut(h_va.as_mut_ptr() as *mut u8, aud_n_el * 4) };
                         dev_copy_to_host(&self.buf_aud_out, raw_va)?;
-                        let slope = time_shift_slope(sigma_cur as f64, 12.0, 3.0) as f32;
+                        let slope = time_shift_slope(sigma_cur as f64, v_shift as f64, 3.0) as f32;
                         let mut aud_den = vec![0.0f32; aud_n_el];
                         for i in 0..aud_n_el {
                             aud_den[i] = h_aud_cur[i] + sigma_cur * h_va[i] * slope;
@@ -1282,7 +1422,7 @@ impl H3DiT {
                             ops_ext::rad_flux_euler_step(s, self.buf_lat_patch.ptr as *mut f32, vel_c_ptr, dt_v, n_el as i32);
                         }
                     }
-                    if has_audio {
+                    if has_audio && pin_audio.is_none() {
                         unsafe {
                             ops_ext::rad_flux_euler_step(s, self.buf_aud_in.ptr as *mut f32, self.buf_aud_out.ptr as *const f32, dt_a, aud_n_el as i32);
                         }
@@ -1315,6 +1455,14 @@ impl H3DiT {
         let mut h_patches = vec![0.0f32; n_el];
         let raw_out = unsafe { std::slice::from_raw_parts_mut(h_patches.as_mut_ptr() as *mut u8, h_patches.len() * 4) };
         dev_copy_to_host(&self.buf_lat_patch, raw_out)?;
-        Ok(unpatchify_3d(&h_patches, self.cfg.in_channels, f_lat, h_lat, w_lat, pt, ph, pw))
+        let aud_out_vec = if has_audio {
+            let mut h_aud_out = vec![0.0f32; aud_n_el];
+            let raw_ao = unsafe { std::slice::from_raw_parts_mut(h_aud_out.as_mut_ptr() as *mut u8, aud_n_el * 4) };
+            dev_copy_to_host(&self.buf_aud_in, raw_ao)?;
+            Some(h_aud_out)
+        } else {
+            None
+        };
+        Ok((unpatchify_3d(&h_patches, self.cfg.in_channels, f_lat, h_lat, w_lat, pt, ph, pw), aud_out_vec))
     }
 }

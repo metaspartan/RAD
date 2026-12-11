@@ -77,6 +77,8 @@ pub(crate) struct CliOpts {
     pub(crate) audio_bpm: Option<f32>,
     pub(crate) audio_ref: Option<String>,
     pub(crate) video_turbo: bool,
+    pub(crate) video_ref2va: bool,
+    pub(crate) audio_vae: Option<String>,
     pub(crate) video_frames: usize,
     pub(crate) video_fps: usize,
     pub(crate) cluster_enabled: bool,
@@ -360,6 +362,8 @@ pub(crate) fn parse_cli() -> anyhow::Result<CliOpts> {
     let mut audio_bpm: Option<f32> = None;
     let mut audio_ref: Option<String> = None;
     let mut video_turbo = true;
+    let mut video_ref2va = false;
+    let mut audio_vae = std::env::var("RAD_H3_AUDIO_VAE").ok();
     let mut video_frames = 49usize;
     let mut video_fps = 24usize;
     let mut cluster_enabled = std::env::var("RAD_CLUSTER").map(|v| v == "1" || v.eq_ignore_ascii_case("true")).unwrap_or(false);
@@ -574,6 +578,13 @@ pub(crate) fn parse_cli() -> anyhow::Result<CliOpts> {
             "--no-turbo" => {
                 video_turbo = false;
             }
+            "--ref2va" => {
+                video_ref2va = true;
+            }
+            "--audio-vae" => {
+                idx += 1;
+                audio_vae = Some(args.get(idx).cloned().ok_or_else(|| anyhow::anyhow!("missing --audio-vae value"))?);
+            }
             "--frames" => {
                 idx += 1;
                 video_frames = args.get(idx).ok_or_else(|| anyhow::anyhow!("missing --frames value"))?.parse()?;
@@ -785,17 +796,25 @@ pub(crate) fn parse_cli() -> anyhow::Result<CliOpts> {
         }
         match resolved.modality {
             models_hub::ModelModality::Image => {
-                image_model = Some(resolved.path);
+                if image_model.is_none() {
+                    image_model = Some(resolved.path);
+                }
             }
             models_hub::ModelModality::Video => {
-                video_model = Some(resolved.path);
+                if video_model.is_none() {
+                    video_model = Some(resolved.path);
+                }
             }
             models_hub::ModelModality::Audio => {
-                audio_model = Some(resolved.path);
+                if audio_model.is_none() {
+                    audio_model = Some(resolved.path);
+                }
             }
             models_hub::ModelModality::Llm => {
-                model = resolved.path;
-                model_explicit = true;
+                if !model_explicit {
+                    model = resolved.path;
+                    model_explicit = true;
+                }
             }
         }
     }
@@ -962,6 +981,8 @@ pub(crate) fn parse_cli() -> anyhow::Result<CliOpts> {
         audio_bpm,
         audio_ref,
         video_turbo,
+        video_ref2va,
+        audio_vae,
         video_frames,
         video_fps,
         cluster_enabled,
@@ -1731,7 +1752,7 @@ async fn async_main() -> anyhow::Result<()> {
     } else {
         fallback_tok_path.unwrap_or(tok_path.clone())
     };
-    let tokenizer = Arc::new(if eff_tok_path.ends_with(".gguf") {
+    let tokenizer = Arc::new(if eff_tok_path.ends_with(".gguf") && Path::new(&eff_tok_path).is_file() {
         rad_image::load_tokenizer_from_gguf(Path::new(&eff_tok_path))?
     } else if Path::new(&eff_tok_path).is_file() {
         Tokenizer::from_file(&eff_tok_path).map_err(|e| anyhow::anyhow!("tokenizer {eff_tok_path}: {e}"))?

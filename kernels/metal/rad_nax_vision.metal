@@ -14,7 +14,7 @@ kernel void mtl_nax_f32_to_f16_pad(
     device half4* d4 = reinterpret_cast<device half4*>(dst + ulong(m) * ulong(p.K));
     if (m < p.B) {
         const device float4* s4 = reinterpret_cast<const device float4*>(src + ulong(m) * ulong(p.K));
-        d4[c4] = half4(s4[c4]);
+        d4[c4] = half4(clamp(s4[c4], -65500.0f, 65500.0f));
     } else {
         d4[c4] = half4(0.0h);
     }

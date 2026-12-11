@@ -831,9 +831,12 @@ int hipMalloc(void** ptr, size_t size) {
     }
 }
 
+__attribute__((weak)) void rad_mtl_evict_ptr_caches(const void* ptr);
+
 int hipFree(void* ptr) {
     if (!ptr) return 0;
     sync_all_streams();
+    if (rad_mtl_evict_ptr_caches) rad_mtl_evict_ptr_caches(ptr);
     uintptr_t addr = reinterpret_cast<uintptr_t>(ptr);
     std::lock_guard<std::mutex> lk(g_alloc_mtx);
     auto it = g_allocs.lower_bound(addr + 1);

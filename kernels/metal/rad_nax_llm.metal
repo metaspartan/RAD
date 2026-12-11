@@ -49,7 +49,7 @@ kernel void mtl_nax_llm_gqa_prefill(
         int gt = q0 + r;
         threadgroup half4* dst = reinterpret_cast<threadgroup half4*>(sm_q + r * 128 + d4 * 4);
         if (gt < p.B) {
-            float4 fv = *reinterpret_cast<const device float4*>(q + ulong(gt) * ulong(stride_q) + ulong(h * dh + d4 * 4));
+            float4 fv = clamp(*reinterpret_cast<const device float4*>(q + ulong(gt) * ulong(stride_q) + ulong(h * dh + d4 * 4)), -65500.0f, 65500.0f);
             *dst = half4(fv);
         } else {
             *dst = half4(0.0h);

@@ -866,7 +866,7 @@ kernel void mtl_rad_f32_to_f16(
 {
     ulong i4 = ulong(gid);
     if (i4 * 4ul < p.n) {
-        dst[i4] = half4(src[i4]);
+        dst[i4] = half4(clamp(src[i4], -65500.0f, 65500.0f));
     }
 }
 

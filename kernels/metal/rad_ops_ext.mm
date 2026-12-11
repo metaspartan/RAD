@@ -1990,6 +1990,67 @@ int rad_mtl_moe_dn_b1_tp_sp2(hipStream_t s, const uint8_t* w, const float* scale
 }
 
 extern "C" void rad_mtl_q2u_lm_clear();
+extern "C" void rad_bridge_evict_ptr(const void* ptr);
+
+void rad_mtl_evict_ptr_caches(const void* ptr) {
+    static thread_local bool in_evict = false;
+    if (!ptr || in_evict) return;
+    in_evict = true;
+    rad_bridge_evict_ptr(ptr);
+    if (g_vae_amax_tag == ptr) g_vae_amax_tag = nullptr;
+    if (g_nonnax_xh_tag == ptr) g_nonnax_xh_tag = nullptr;
+    auto it_vw = g_vae_wf16_cache.find(ptr);
+    if (it_vw != g_vae_wf16_cache.end()) {
+        void* p = it_vw->second;
+        g_vae_wf16_cache.erase(it_vw);
+        if (p) hipFree(p);
+    }
+    auto it_vi = g_vae_wi8_cache.find(ptr);
+    if (it_vi != g_vae_wi8_cache.end()) {
+        VaeWI8Entry e = it_vi->second;
+        g_vae_wi8_cache.erase(it_vi);
+        if (e.wi8) hipFree(e.wi8);
+        if (e.sw) hipFree(e.sw);
+    }
+    auto it_q8i = g_q8_to_i8_cache.find(ptr);
+    if (it_q8i != g_q8_to_i8_cache.end()) {
+        Q8I8Entry e = it_q8i->second;
+        g_q8_to_i8_cache.erase(it_q8i);
+        if (g_q8_to_i8_bytes >= e.bytes) g_q8_to_i8_bytes -= e.bytes; else g_q8_to_i8_bytes = 0;
+        if (e.wi8) hipFree(e.wi8);
+        if (e.sw) hipFree(e.sw);
+    }
+    auto it_q8s = g_q8_to_soa_cache.find(ptr);
+    if (it_q8s != g_q8_to_soa_cache.end()) {
+        void* p = it_q8s->second;
+        g_q8_to_soa_cache.erase(it_q8s);
+        if (p) hipFree(p);
+    }
+    auto it_nw = g_nonnax_wf16_cache.find(ptr);
+    if (it_nw != g_nonnax_wf16_cache.end()) {
+        void* p = it_nw->second;
+        g_nonnax_wf16_cache.erase(it_nw);
+        if (p) hipFree(p);
+    }
+    auto it_mw = g_moe_w8_cache.find(ptr);
+    if (it_mw != g_moe_w8_cache.end()) {
+        MoeW8Entry e = it_mw->second;
+        g_moe_w8_cache.erase(it_mw);
+        if (e.wi8) hipFree(e.wi8);
+        if (e.sw) hipFree(e.sw);
+    }
+    auto it_q2 = g_q2_soa.find(reinterpret_cast<const uint8_t*>(ptr));
+    if (it_q2 != g_q2_soa.end()) {
+        Q2SoaEntry e = it_q2->second;
+        g_q2_soa.erase(it_q2);
+        if (e.wsoa) hipFree(e.wsoa);
+        if (e.wt4) hipFree(e.wt4);
+        if (e.wi8) hipFree(e.wi8);
+        if (e.di8) hipFree(e.di8);
+        if (e.sw) hipFree(e.sw);
+    }
+    in_evict = false;
+}
 
 int rad_cache_clear() {
     rad_bridge_cache_clear();

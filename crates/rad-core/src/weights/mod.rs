@@ -819,13 +819,26 @@ impl WeightSource {
         let row_q8_bytes = (n_in / 32) * 34;
         let mut q8 = vec![0u8; n_out * row_q8_bytes];
         match self {
-            Self::Gguf(g, _, _) => {
+            Self::Gguf(g, _, lora) => {
                 let t = g.tensors.get(weight_name).ok_or_else(|| anyhow!("missing gguf weight {weight_name}"))?;
                 let bytes = g.tensor_bytes(weight_name).ok_or_else(|| anyhow!("missing gguf bytes {weight_name}"))?;
-                let full_q8 = dequant::convert_gguf_to_q8_0(t.ggml_type, bytes);
-                for (di, &r) in rows.iter().enumerate() {
-                    let src = &full_q8[r * row_q8_bytes..(r + 1) * row_q8_bytes];
-                    q8[di * row_q8_bytes..(di + 1) * row_q8_bytes].copy_from_slice(src);
+                let has_lora = lora.as_ref().map(|l| l.has_match(weight_name)).unwrap_or(false);
+                if has_lora {
+                    let mut full = dequant::dequant_gguf_to_f32(t.ggml_type, bytes, n_in * full_out);
+                    if let Some(lr) = lora {
+                        lr.apply_2d(weight_name, &mut full, full_out, n_in)?;
+                    }
+                    let mut perm_f32 = Vec::with_capacity(n_out * n_in);
+                    for &r in rows {
+                        perm_f32.extend_from_slice(&full[r * n_in..(r + 1) * n_in]);
+                    }
+                    q8 = dequant::quantize_f32_rows_to_q(&perm_f32, false);
+                } else {
+                    let full_q8 = dequant::convert_gguf_to_q8_0(t.ggml_type, bytes);
+                    for (di, &r) in rows.iter().enumerate() {
+                        let src = &full_q8[r * row_q8_bytes..(r + 1) * row_q8_bytes];
+                        q8[di * row_q8_bytes..(di + 1) * row_q8_bytes].copy_from_slice(src);
+                    }
                 }
             }
             Self::Safetensors { .. } => {

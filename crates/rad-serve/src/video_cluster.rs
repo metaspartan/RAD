@@ -34,7 +34,7 @@ fn resolve_video_aux_paths(dit_p: &Path, opts: &CliOpts) -> (std::path::PathBuf,
     } else if let Some(found) = std::fs::read_dir(base).ok().and_then(|rd| {
         rd.flatten().map(|e| e.path()).find(|p| {
             let n = p.file_name().and_then(|s| s.to_str()).unwrap_or("").to_ascii_lowercase();
-            p.is_file() && n.ends_with(".safetensors") && n.contains("vae")
+            p.is_file() && n.ends_with(".safetensors") && n.contains("vae") && !n.contains("audio")
         })
     }) {
         found
@@ -128,9 +128,10 @@ pub(crate) fn spawn_video_worker(opts: &CliOpts) -> anyhow::Result<Option<VideoW
     let dit_p = Path::new(vpath);
     let (vae_p, te_p, tok_p) = resolve_video_aux_paths(dit_p, opts);
     let t0 = std::time::Instant::now();
-    let mut pipe = H3VideoPipeline::load_with_lora(
+    let mut pipe = H3VideoPipeline::load_with_options(
         dit_p,
         &vae_p,
+        opts.audio_vae.as_deref().map(Path::new),
         te_p.as_deref(),
         tok_p.as_deref(),
         opts.prefer_q4,
@@ -171,9 +172,10 @@ pub(crate) fn run_video_cli(opts: &CliOpts) -> anyhow::Result<()> {
         .ok_or_else(|| anyhow::anyhow!("rad video requires --video-model <PATH>"))?;
     let dit_p = Path::new(vpath);
     let (vae_p, te_p, tok_p) = resolve_video_aux_paths(dit_p, opts);
-    let mut pipe = H3VideoPipeline::load_with_lora(
+    let mut pipe = H3VideoPipeline::load_with_options(
         dit_p,
         &vae_p,
+        opts.audio_vae.as_deref().map(Path::new),
         te_p.as_deref(),
         tok_p.as_deref(),
         opts.prefer_q4,
@@ -186,10 +188,20 @@ pub(crate) fn run_video_cli(opts: &CliOpts) -> anyhow::Result<()> {
     } else {
         opts.out_path.clone()
     };
-    let ref_image = if let Some(ref ip) = opts.image {
+    let mut ref_images = Vec::new();
+    for ip in &opts.images {
+        ref_images.push(std::fs::read(ip)?);
+    }
+    let ref_image = if ref_images.len() == 1 {
+        Some(ref_images[0].clone())
+    } else if let Some(ref ip) = opts.image {
         Some(std::fs::read(ip)?)
     } else {
         None
+    };
+    let ref_audio = match opts.lipsync_audio.as_deref().or(opts.audio_ref.as_deref()) {
+        Some(ap) => Some(std::fs::read(ap)?),
+        None => None,
     };
     let req = VideoGenRequest {
         prompt: prompt.to_string(),
@@ -204,6 +216,9 @@ pub(crate) fn run_video_cli(opts: &CliOpts) -> anyhow::Result<()> {
         turbo: Some(opts.video_turbo),
         format: VideoFormat::from_ext(&out_path),
         ref_image,
+        ref_images,
+        ref_audio,
+        ref2va: opts.video_ref2va,
         cond_latent_path: None,
         save_last_latent_path: None,
     };
@@ -240,6 +255,9 @@ pub(crate) struct VideoGenHttpReq {
     pub turbo: Option<bool>,
     pub output_format: Option<String>,
     pub image: Option<String>,
+    pub images: Option<Vec<String>>,
+    pub audio: Option<String>,
+    pub ref2va: Option<bool>,
     pub cond_latent_path: Option<String>,
     pub save_last_latent_path: Option<String>,
 }
@@ -257,6 +275,13 @@ pub(crate) async fn openai_videos_generations(
     };
     let fmt = VideoFormat::from_ext(body.output_format.as_deref().unwrap_or("mp4"));
     let ref_image = body.image.as_deref().and_then(|s| rad_image::decode_b64_or_path(s).ok());
+    let ref_images: Vec<Vec<u8>> = body
+        .images
+        .unwrap_or_default()
+        .iter()
+        .filter_map(|s| rad_image::decode_b64_or_path(s).ok())
+        .collect();
+    let ref_audio = body.audio.as_deref().and_then(|s| rad_image::decode_b64_or_path(s).ok());
     let req = VideoGenRequest {
         prompt: body.prompt,
         negative_prompt: body.negative_prompt,
@@ -270,6 +295,9 @@ pub(crate) async fn openai_videos_generations(
         turbo: body.turbo.or(Some(true)),
         format: fmt,
         ref_image,
+        ref_images,
+        ref_audio,
+        ref2va: body.ref2va.unwrap_or(false),
         cond_latent_path: body.cond_latent_path,
         save_last_latent_path: body.save_last_latent_path,
     };
