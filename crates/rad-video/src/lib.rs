@@ -2,6 +2,7 @@ pub mod config;
 pub mod dit;
 pub mod gemma4_te;
 pub mod h3_audio_vae;
+pub mod h3_upscaler;
 pub mod ltx25;
 pub mod ltx25_vae;
 pub mod musetalk;
@@ -24,6 +25,7 @@ pub use config::{
 pub use dit::H3DiT;
 pub use gemma4_te::Gemma4TextEncoder;
 pub use h3_audio_vae::{decode_wav_stereo_f32, H3AudioVae, H3_AUDIO_SAMPLE_RATE};
+pub use h3_upscaler::H3LatentUpscaler;
 pub use ltx25::{Ltx25Config, Ltx25DiT, LTX25_DISTILLED_SIGMAS};
 pub use ltx25_vae::{decode_ltx25_audio_pcm, Ltx25VideoVae};
 pub use musetalk::{MuseTalkPipeline, MuseTalkRequest, MuseTalkResult};
@@ -105,6 +107,7 @@ enum VideoBackend {
         dit: H3DiT,
         vae: H3Vae3D,
         audio_vae: Option<H3AudioVae>,
+        latent_upscaler: Option<H3LatentUpscaler>,
         is_ref2va: bool,
     },
     Wan22 {
@@ -392,6 +395,12 @@ impl H3VideoPipeline {
                     Some(ref p) => Some(H3AudioVae::load(p, true)?),
                     None => None,
                 };
+                let latent_upscaler = match std::env::var("RAD_H3_LATENT_UPSCALER") {
+                    Ok(p) if !p.trim().is_empty() && Path::new(p.trim()).exists() => {
+                        Some(H3LatentUpscaler::load(Path::new(p.trim()))?)
+                    }
+                    _ => None,
+                };
                 let dit_low = dit_path.to_string_lossy().to_ascii_lowercase();
                 let is_ref2va = dit_low.contains("ref2v") || dit_low.contains("r2v");
                 let text_enc = match (text_enc_path, tokenizer_path) {
@@ -413,7 +422,7 @@ impl H3VideoPipeline {
                     }
                     _ => None,
                 };
-                (VideoBackend::MiniMaxH3 { dit, vae, audio_vae, is_ref2va }, text_enc)
+                (VideoBackend::MiniMaxH3 { dit, vae, audio_vae, latent_upscaler, is_ref2va }, text_enc)
             }
         };
         let h3_shift = std::env::var("RAD_H3_SHIFT")
@@ -681,7 +690,7 @@ impl H3VideoPipeline {
                     req.prompt.clone()
                 };
                 let (txt_emb, txt_len) = self.encode_prompt_dim(&effective_prompt, text_dim)?;
-                let VideoBackend::MiniMaxH3 { ref mut dit, ref mut vae, ref audio_vae, .. } = self.backend else { unreachable!() };
+                let VideoBackend::MiniMaxH3 { ref mut dit, ref mut vae, ref audio_vae, ref latent_upscaler, .. } = self.backend else { unreachable!() };
                 let sd = vae.cfg.spatial_downsample.max(16);
                 let td = vae.cfg.temporal_downsample.max(4);
                 let p_h = dit.cfg.patch_size[1].max(2);
@@ -803,7 +812,45 @@ impl H3VideoPipeline {
                 }
 
                 let t_vae0 = Instant::now();
-                let (frames, out_w, out_h) = vae.decode_frames(&latents, f_lat, h_lat, w_lat)?;
+                let (dec_lat, dec_h_lat, dec_w_lat) = if let Some(ref up) = latent_upscaler {
+                    let (tw, th) = std::env::var("RAD_H3_UPSCALE_SIZE")
+                        .ok()
+                        .and_then(|s| {
+                            let mut it = s.split(['x', 'X', ',']);
+                            let wv = it.next()?.trim().parse::<usize>().ok()?;
+                            let hv = it.next()?.trim().parse::<usize>().ok()?;
+                            Some((wv, hv))
+                        })
+                        .unwrap_or((1920, 1088));
+                    let up_w_lat = ((tw.max(align) + align / 2) / align) * align / sd;
+                    let up_h_lat = ((th.max(align) + align / 2) / align) * align / sd;
+                    let up_lat = up.upscale_latents(&latents, f_lat, h_lat, w_lat, up_h_lat, up_w_lat)?;
+                    (up_lat, up_h_lat, up_w_lat)
+                } else {
+                    (latents, h_lat, w_lat)
+                };
+                let (mut frames, mut out_w, mut out_h) = vae.decode_frames(&dec_lat, f_lat, dec_h_lat, dec_w_lat)?;
+                if let Some((cw, ch)) = std::env::var("RAD_H3_CROP_SIZE").ok().and_then(|s| {
+                    let mut it = s.split(['x', 'X', ',']);
+                    let wv = it.next()?.trim().parse::<usize>().ok()?;
+                    let hv = it.next()?.trim().parse::<usize>().ok()?;
+                    Some((wv, hv))
+                }) {
+                    if cw > 0 && ch > 0 && cw <= out_w && ch <= out_h && (cw != out_w || ch != out_h) {
+                        let x0 = (out_w - cw) / 2;
+                        let y0 = (out_h - ch) / 2;
+                        for fr in &mut frames {
+                            let mut cropped = Vec::with_capacity(cw * ch * 3);
+                            for y in 0..ch {
+                                let row_off = ((y0 + y) * out_w + x0) * 3;
+                                cropped.extend_from_slice(&fr[row_off..row_off + cw * 3]);
+                            }
+                            *fr = cropped;
+                        }
+                        out_w = cw;
+                        out_h = ch;
+                    }
+                }
                 let force_gen_aud = std::env::var("RAD_H3_DECODE_GEN_AUDIO").map(|v| v == "1").unwrap_or(false);
                 let out_audio_pcm: Option<(Vec<f32>, u32, usize)> = if let (Some(ref abytes), false) = (&req.ref_audio, force_gen_aud) {
                     let (l_src, r_src, sr) = decode_wav_stereo_f32(abytes)?;

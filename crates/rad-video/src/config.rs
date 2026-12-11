@@ -107,8 +107,7 @@ impl H3Variant {
 
     pub fn default_guidance(self) -> f32 {
         match self {
-            Self::Base => 5.0,
-            Self::Turbo4Step | Self::Turbo6Step | Self::Turbo8Step => 1.0,
+            Self::Base | Self::Turbo4Step | Self::Turbo6Step | Self::Turbo8Step => 1.0,
         }
     }
 
