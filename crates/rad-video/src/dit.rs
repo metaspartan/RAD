@@ -1266,7 +1266,14 @@ impl H3DiT {
         let vid_len = ft * hp * wp;
         let cond_ft = cond_latents.map(|(_, cf)| cf / pt).unwrap_or(0);
         let cond_len = cond_ft * hp * wp;
-        let ref_aud_t = if is_ref2va { ref_audio_cond.map(|(_, rt)| rt).unwrap_or(0) } else { 0 };
+        let audio_lock = ref_audio_cond.is_some()
+            && std::env::var("RAD_H3_AUDIO_LOCK").map(|v| v != "0").unwrap_or(true);
+        let keep_ref_aud = std::env::var("RAD_H3_KEEP_REF_AUD").map(|v| v == "1").unwrap_or(false);
+        let ref_aud_t = if is_ref2va && (!audio_lock || keep_ref_aud) {
+            ref_audio_cond.map(|(_, rt)| rt).unwrap_or(0)
+        } else {
+            0
+        };
         let ref_aud_len = ref_aud_t * 2;
         let aud_len = audio_t * 2;
         let seq = txt_len + cond_len + ref_aud_len + aud_len + vid_len;
@@ -1286,7 +1293,7 @@ impl H3DiT {
             None
         };
 
-        let ref_aud_arg = if is_ref2va {
+        let ref_aud_arg = if ref_aud_t > 0 {
             if let Some((ra_lat, rat)) = ref_audio_cond {
                 if rat > 0 {
                     let ra_n = (rat * 2 * self.cfg.audio_in_channels).min(ra_lat.len());
@@ -1303,7 +1310,7 @@ impl H3DiT {
             None
         };
 
-        let pin_audio: Option<&[f32]> = if !is_ref2va {
+        let pin_audio: Option<&[f32]> = if audio_lock || !is_ref2va {
             ref_audio_cond.map(|(ra, _)| ra)
         } else {
             None
@@ -1312,7 +1319,22 @@ impl H3DiT {
         let has_audio = self.is_fl2va_real && audio_t > 0 && self.audio_proj_in.is_some();
         let aud_n_el = aud_len * self.cfg.audio_in_channels;
         if has_audio {
-            if let Some(ai) = audio_init {
+            if audio_lock {
+                if let Some((ra_lat, rat)) = ref_audio_cond {
+                    let ac = self.cfg.audio_in_channels;
+                    let mut locked_aud = vec![0.0f32; aud_n_el];
+                    let copy_t = rat.min(audio_t);
+                    let src_half = rat * ac;
+                    let dst_half = audio_t * ac;
+                    if src_half * 2 <= ra_lat.len() && copy_t > 0 {
+                        locked_aud[..copy_t * ac].copy_from_slice(&ra_lat[..copy_t * ac]);
+                        locked_aud[dst_half..dst_half + copy_t * ac]
+                            .copy_from_slice(&ra_lat[src_half..src_half + copy_t * ac]);
+                    }
+                    let a_raw = unsafe { std::slice::from_raw_parts(locked_aud.as_ptr() as *const u8, aud_n_el * 4) };
+                    dev_copy_from(&mut self.buf_aud_in, a_raw, Some(self.stream))?;
+                }
+            } else if let Some(ai) = audio_init {
                 let a_raw = unsafe { std::slice::from_raw_parts(ai.as_ptr() as *const u8, ai.len().min(aud_n_el) * 4) };
                 dev_copy_from(&mut self.buf_aud_in, a_raw, Some(self.stream))?;
             }
@@ -1349,9 +1371,9 @@ impl H3DiT {
             let vel_c_ptr = self.buf_vel_cond.ptr as *mut f32;
             let vel_u_ptr = self.buf_out_patch.ptr as *mut f32;
             if self.is_fl2va_real {
-                let sigma_a_cur = time_shift_sigma(sigma_cur, v_shift, 3.0);
-                let sigma_a_next = time_shift_sigma(sigma_next, v_shift, 3.0);
-                if has_audio {
+                let sigma_a_cur = if audio_lock { 0.0f32 } else { time_shift_sigma(sigma_cur, v_shift, 3.0) };
+                let sigma_a_next = if audio_lock { 0.0f32 } else { time_shift_sigma(sigma_next, v_shift, 3.0) };
+                if has_audio && !audio_lock {
                     if let Some(pa) = pin_audio {
                         let copy_n = pa.len().min(aud_n_el);
                         for i in 0..copy_n {
@@ -1364,7 +1386,7 @@ impl H3DiT {
                 let dt_v = sigma_cur - sigma_next;
                 let dt_a = sigma_a_cur - sigma_a_next;
                 let aud_arg = if has_audio { Some((self.buf_aud_in.ptr as *const f32, audio_t)) } else { None };
-                let aud_out = if has_audio { Some(self.buf_aud_out.ptr as *mut f32) } else { None };
+                let aud_out = if has_audio && !audio_lock { Some(self.buf_aud_out.ptr as *mut f32) } else { None };
                 self.forward_step_fl2va_gpu(
                     lat_ptr, cond_arg, ref_aud_arg, aud_arg, f_lat, h_lat, w_lat,
                     txt_emb, txt_len, sigma_cur, sigma_a_cur, vel_c_ptr, aud_out, false, is_ref2va,

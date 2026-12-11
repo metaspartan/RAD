@@ -336,7 +336,16 @@ int rad_llm_moe_dn_q4_0(hipStream_t s, const uint8_t* w_down_exps, const void* a
     return 0;
 }
 
+extern "C" void rad_mtl_set_flux_i8(int v);
+
 int rad_flux_adaln_mod_q8(hipStream_t s, const float* x, const float* mod_vec, float* y, void* q8_out, int dim, int seq_len, float eps, int mode, int write_q8) {
+    static int env_i8 = -2;
+    if (env_i8 == -2) {
+        const char* e = getenv("RAD_FLUX_I8");
+        env_i8 = (e == nullptr) ? -1 : ((strcmp(e, "0") == 0) ? 0 : 1);
+    }
+    int use_i8 = (env_i8 >= 0) ? env_i8 : ((rad_mtl_has_nax() && seq_len >= 1024) ? 1 : 0);
+    rad_mtl_set_flux_i8(use_i8);
     const void* bufs[4] = {x, mod_vec, y, q8_out ? q8_out : (void*)y};
     FluxAdalnQ8ParamsHost p{dim, seq_len, eps, mode, write_q8};
     rad_mtl_dispatch(s, "mtl_flux_adaln_mod_q8", (uint32_t)seq_len, 1, 1, 256, 1, 1, bufs, 4, &p, sizeof(p));

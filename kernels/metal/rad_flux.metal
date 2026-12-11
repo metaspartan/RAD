@@ -128,7 +128,7 @@ kernel void mtl_rad_flux_gated_res_add(
     if (i4 < d4 && r < p.seq_len) {
         ulong off = ulong(r) * ulong(d4) + ulong(i4);
         float4 g = reinterpret_cast<device const float4*>(gate)[i4];
-        if (p.use_tanh) g = tanh(g);
+        if (p.use_tanh) g = tanh(clamp(g, -10.0f, 10.0f));
         float4 av = reinterpret_cast<device const float4*>(a)[off];
         float4 bv = p.has_b ? reinterpret_cast<device const float4*>(b_in)[off] : float4(0.0f);
         reinterpret_cast<device float4*>(x)[off] += g * (av + bv);
@@ -1056,7 +1056,8 @@ kernel void mtl_rad_llm_act_mul_f16(
     float4 u = *reinterpret_cast<device const float4*>(up + off);
     float4 a;
     if (p.act_kind == 1) {
-        float4 k = 0.7978845608f * (g + 0.044715f * g * g * g);
+        float4 gc = clamp(g, -10.0f, 10.0f);
+        float4 k = clamp(0.7978845608f * (gc + 0.044715f * gc * gc * gc), -10.0f, 10.0f);
         a = 0.5f * g * (1.0f + tanh(k));
     } else {
         a = g / (1.0f + exp(-g));
@@ -1366,10 +1367,11 @@ kernel void mtl_rad_flux_vec_op(
     if (p.op == 0) {
         y[i] = av * (1.0f + b[i]);
     } else if (p.op == 1) {
-        float u = 0.7978845608f * (av + 0.044715f * av * av * av);
+        float ac = clamp(av, -10.0f, 10.0f);
+        float u = clamp(0.7978845608f * (ac + 0.044715f * ac * ac * ac), -10.0f, 10.0f);
         y[i] = 0.5f * av * (1.0f + tanh(u));
     } else {
-        y[i] = tanh(av);
+        y[i] = tanh(clamp(av, -10.0f, 10.0f));
     }
 }
 
@@ -1881,6 +1883,7 @@ kernel void mtl_rad_flux_bidir_attn_h16_32x32(
                     simdgroup_load(o_acc[db * 4 + 1], &sm_u.s[sg][8], 32);
                     simdgroup_load(o_acc[db * 4 + 2], &sm_u.s[sg][16], 32);
                     simdgroup_load(o_acc[db * 4 + 3], &sm_u.s[sg][24], 32);
+                    simdgroup_barrier(mem_flags::mem_threadgroup);
                 }
             }
         }

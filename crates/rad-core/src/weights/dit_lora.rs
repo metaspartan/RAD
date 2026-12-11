@@ -75,6 +75,8 @@ fn expand_aliases(base: &str) -> Vec<String> {
         ("attn2.to_v", "cross_attn.v"),
         ("ff.net.0.proj", "ffn.0"),
         ("ff.net.2", "ffn.2"),
+        ("ffn.net.0.proj", "ffn.0"),
+        ("ffn.net.2", "ffn.2"),
         ("attn.to_q", "attn.wq"),
         ("attn.to_k", "attn.wk"),
         ("attn.to_v", "attn.wv"),
@@ -131,6 +133,8 @@ impl SafetensorsLora {
                 diffs.insert(format!("{}.weight", normalize_module_key(base)), name.to_string());
             } else if let Some(base) = name.strip_suffix(".diff_b") {
                 diffs.insert(format!("{}.bias", normalize_module_key(base)), name.to_string());
+            } else if let Some(base) = name.strip_suffix(".diff_m") {
+                diffs.insert(format!("{}.modulation", normalize_module_key(base)), name.to_string());
             }
         }
         let mut pairs = HashMap::new();
@@ -153,9 +157,15 @@ impl SafetensorsLora {
     }
 
     fn find_diff(&self, tensor_name: &str) -> Option<&str> {
-        let is_bias = tensor_name.ends_with(".bias");
-        let suf = if is_bias { ".bias" } else { ".weight" };
-        for cand in expand_aliases(tensor_name) {
+        let suf = if tensor_name.ends_with(".bias") {
+            ".bias"
+        } else if tensor_name.ends_with(".modulation") {
+            ".modulation"
+        } else {
+            ".weight"
+        };
+        let stripped = tensor_name.strip_suffix(suf).unwrap_or(tensor_name);
+        for cand in expand_aliases(stripped) {
             let key = format!("{cand}{suf}");
             if let Some(d) = self.diffs.get(&key) {
                 return Some(d.as_str());
@@ -363,5 +373,40 @@ mod tests {
         assert!(a.contains(&"blocks.0.self_attn.q".to_string()));
         let b = expand_aliases("language_model.model.layers.3.self_attn.q_proj_mot_gen.weight");
         assert!(b.contains(&"layers.3.self_attn.q_proj".to_string()));
+        let c = expand_aliases("transformer_blocks.2.ffn.net.0.proj.weight");
+        assert!(c.contains(&"blocks.2.ffn.0".to_string()));
+        let d = expand_aliases("transformer_blocks.2.ffn.net.2.weight");
+        assert!(d.contains(&"blocks.2.ffn.2".to_string()));
+    }
+
+    #[test]
+    fn safetensors_diff_m_and_diff_b_apply_cleanly() {
+        let dir = std::env::temp_dir().join(format!("rad_lora_diff_test_{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&dir);
+        let path = dir.join("test_wan_lora.safetensors");
+        let vals_m: [f32; 4] = [0.25, -0.5, 1.0, 2.0];
+        let vals_b: [f32; 4] = [0.1, 0.2, 0.3, 0.4];
+        let mut raw = Vec::new();
+        for v in vals_m { raw.extend_from_slice(&v.to_le_bytes()); }
+        for v in vals_b { raw.extend_from_slice(&v.to_le_bytes()); }
+        let header = r#"{"diffusion_model.blocks.0.diff_m":{"dtype":"F32","shape":[1,4],"data_offsets":[0,16]},"diffusion_model.blocks.0.self_attn.q.diff_b":{"dtype":"F32","shape":[4],"data_offsets":[16,32]}}"#;
+        let hb = header.as_bytes();
+        let mut file_bytes = Vec::new();
+        file_bytes.extend_from_slice(&(hb.len() as u64).to_le_bytes());
+        file_bytes.extend_from_slice(hb);
+        file_bytes.extend_from_slice(&raw);
+        std::fs::write(&path, &file_bytes).unwrap();
+        let lora = SafetensorsLora::open(&path).unwrap();
+        assert!(lora.has_match("blocks.0.modulation"));
+        assert!(lora.has_match("blocks.0.self_attn.q.bias"));
+        let mut m = vec![1.0f32; 4];
+        lora.apply_1d("blocks.0.modulation", &mut m, 0.5).unwrap();
+        assert!((m[0] - 1.125).abs() < 1e-6);
+        assert!((m[1] - 0.75).abs() < 1e-6);
+        let mut b = vec![0.0f32; 4];
+        lora.apply_1d("blocks.0.self_attn.q.bias", &mut b, 1.0).unwrap();
+        assert!((b[3] - 0.4).abs() < 1e-6);
+        let _ = std::fs::remove_file(&path);
+        let _ = std::fs::remove_dir(&dir);
     }
 }

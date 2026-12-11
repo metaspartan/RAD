@@ -260,7 +260,7 @@ impl WeightSource {
                 if let Some(lr) = lora {
                     if t.n_dims == 2 && lr.has_match(name) {
                         lr.apply_2d(name, &mut out, t.dims[1] as usize, t.dims[0] as usize)?;
-                    } else if t.n_dims == 1 {
+                    } else {
                         lr.apply_1d(name, &mut out)?;
                     }
                 }

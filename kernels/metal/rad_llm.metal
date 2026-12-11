@@ -636,7 +636,8 @@ kernel void mtl_rad_llm_act_mul_f32(
     float4 u = up[gid];
     float4 act;
     if (p.act_kind == 1) {
-        float4 c = 0.7978845608f * (g + 0.044715f * g * g * g);
+        float4 gc = clamp(g, -10.0f, 10.0f);
+        float4 c = clamp(0.7978845608f * (gc + 0.044715f * gc * gc * gc), -10.0f, 10.0f);
         act = 0.5f * g * (1.0f + tanh(c)) * u;
     } else {
         act = (g / (1.0f + exp(-g))) * u;
@@ -665,7 +666,8 @@ kernel void mtl_rad_llm_act_mul_q8(
     float u = up[idx];
     float act;
     if (p.act_kind == 1) {
-        float c = 0.7978845608f * (g + 0.044715f * g * g * g);
+        float gc = clamp(g, -10.0f, 10.0f);
+        float c = clamp(0.7978845608f * (gc + 0.044715f * gc * gc * gc), -10.0f, 10.0f);
         act = 0.5f * g * (1.0f + tanh(c)) * u;
     } else {
         act = (g / (1.0f + exp(-g))) * u;

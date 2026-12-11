@@ -109,6 +109,7 @@ enum VideoBackend {
     },
     Wan22 {
         dit: Wan22DiT,
+        low_dit: Option<Wan22DiT>,
         vae: Wan22Vae3D,
         umt5: Option<(Umt5Encoder, Tokenizer)>,
     },
@@ -169,6 +170,79 @@ pub fn detect_video_arch(dit_path: &Path) -> Result<VideoArch> {
         return Ok(VideoArch::Wan22);
     }
     Ok(VideoArch::MiniMaxH3)
+}
+
+fn detect_wan22_low_path(high_path: &Path) -> Option<std::path::PathBuf> {
+    if let Ok(env_p) = std::env::var("RAD_VIDEO_MODEL_LOW") {
+        let p = std::path::PathBuf::from(env_p);
+        if p.exists() {
+            return Some(p);
+        }
+    }
+    let s = high_path.to_string_lossy();
+    let pairs = [
+        ("high_noise", "low_noise"),
+        ("HighNoise", "LowNoise"),
+        ("high-noise", "low-noise"),
+        ("HIGH_NOISE", "LOW_NOISE"),
+    ];
+    for (hi, lo) in pairs {
+        if s.contains(hi) {
+            let cand = std::path::PathBuf::from(s.replace(hi, lo));
+            if cand != high_path && cand.exists() {
+                return Some(cand);
+            }
+        }
+    }
+    None
+}
+
+fn detect_wan22_low_lora(lora_spec: Option<&str>) -> Option<String> {
+    if let Ok(env_l) = std::env::var("RAD_LORA_LOW") {
+        if !env_l.trim().is_empty() {
+            return Some(env_l);
+        }
+    }
+    let spec = lora_spec?;
+    let pairs = [
+        ("high_noise", "low_noise"),
+        ("HighNoise", "LowNoise"),
+        ("high-noise", "low-noise"),
+        ("HIGH_NOISE", "LOW_NOISE"),
+    ];
+    for (hi, lo) in pairs {
+        if spec.contains(hi) {
+            let cand = spec.replace(hi, lo);
+            let path_part = cand.rsplit_once(':').map(|(p, sc)| {
+                if sc.parse::<f32>().is_ok() { p } else { cand.as_str() }
+            }).unwrap_or(cand.as_str());
+            if Path::new(path_part).exists() {
+                return Some(cand);
+            }
+        }
+    }
+    None
+}
+
+const WAN22_LIGHTX2V_4STEP_SIGMAS: [f32; 5] = [1.0, 0.9375001, 0.8333333, 0.625, 0.0];
+
+fn fit_ref_image_rgb(img: image::DynamicImage, width: u32, height: u32, preserve_aspect: bool) -> image::RgbImage {
+    let sw = img.width().max(1);
+    let sh = img.height().max(1);
+    let src_ar = (sw as f32) / (sh as f32);
+    let dst_ar = (width.max(1) as f32) / (height.max(1) as f32);
+    if !preserve_aspect || (src_ar - dst_ar).abs() / dst_ar <= 0.03 {
+        return img.resize_exact(width, height, image::imageops::FilterType::Lanczos3).to_rgb8();
+    }
+    let scale = ((width as f32) / (sw as f32)).min((height as f32) / (sh as f32));
+    let nw = ((sw as f32 * scale).round() as u32).clamp(1, width);
+    let nh = ((sh as f32 * scale).round() as u32).clamp(1, height);
+    let resized = img.resize_exact(nw, nh, image::imageops::FilterType::Lanczos3).to_rgb8();
+    let mut canvas = image::RgbImage::from_pixel(width, height, image::Rgb([8, 8, 10]));
+    let ox = (width - nw) / 2;
+    let oy = (height - nh) / 2;
+    image::imageops::overlay(&mut canvas, &resized, ox as i64, oy as i64);
+    canvas
 }
 
 fn detect_h3_audio_vae_path(dit_path: &Path, vae_path: &Path) -> Option<std::path::PathBuf> {
@@ -248,6 +322,21 @@ impl H3VideoPipeline {
         let (backend, text_enc) = match arch {
             VideoArch::Wan22 => {
                 let dit = Wan22DiT::load(dit_path, prefer_q4, lora_spec)?;
+                let low_dit = match detect_wan22_low_path(dit_path) {
+                    Some(lp) => {
+                        let low_lora = detect_wan22_low_lora(lora_spec);
+                        let is_high_specific = lora_spec
+                            .map(|s| s.to_ascii_lowercase().contains("high"))
+                            .unwrap_or(false);
+                        let eff_low_lora = match low_lora.as_deref() {
+                            Some(ll) => Some(ll),
+                            None if is_high_specific => None,
+                            None => lora_spec,
+                        };
+                        Some(Wan22DiT::load(&lp, prefer_q4, eff_low_lora)?)
+                    }
+                    None => None,
+                };
                 let vae = Wan22Vae3D::load(vae_path)?;
                 let umt5 = match (text_enc_path, tokenizer_path) {
                     (Some(tp), Some(tokp)) if tp.exists() && tokp.exists() => {
@@ -258,7 +347,7 @@ impl H3VideoPipeline {
                     }
                     _ => None,
                 };
-                (VideoBackend::Wan22 { dit, vae, umt5 }, None)
+                (VideoBackend::Wan22 { dit, low_dit, vae, umt5 }, None)
             }
             VideoArch::Ltx25 => {
                 let dit = Ltx25DiT::load(dit_path, prefer_q4, lora_spec)?;
@@ -356,8 +445,8 @@ impl H3VideoPipeline {
             if let Some((ref enc, ref tok)) = umt5 {
                 let e = tok.encode(prompt, true).map_err(|err| anyhow::anyhow!("umt5 encode: {err}"))?;
                 let mut ids: Vec<i32> = e.get_ids().iter().map(|&x| x as i32).collect();
-                if ids.is_empty() { ids.push(1); }
-                if ids.len() > 512 { ids.truncate(512); }
+                if ids.len() >= 512 { ids.truncate(511); }
+                if ids.last().copied() != Some(1) { ids.push(1); }
                 let hs = enc.encode_ids(&ids)?;
                 let pad_len = 512usize;
                 let mut padded = vec![0.0f32; pad_len * text_dim];
@@ -425,7 +514,7 @@ impl H3VideoPipeline {
                 } else {
                     None
                 };
-                let VideoBackend::Wan22 { ref mut dit, ref vae, .. } = self.backend else { unreachable!() };
+                let VideoBackend::Wan22 { ref mut dit, ref mut low_dit, ref vae, .. } = self.backend else { unreachable!() };
                 let sd = vae.spatial_downsample;
                 let td = vae.temporal_downsample;
                 let align = sd * dit.cfg.patch_size[1].max(dit.cfg.patch_size[2]);
@@ -435,22 +524,48 @@ impl H3VideoPipeline {
                 let h_lat = height / sd;
                 let w_lat = width / sd;
                 let steps = req.steps.unwrap_or(dit.cfg.default_steps).max(1);
-                let sched = H3Scheduler::new(self.variant, dit.cfg.shift);
-                let sigmas = sched.build_sigmas(steps);
-                let init_lat = randn_vec(dit.cfg.in_dim * f_lat * h_lat * w_lat, seed);
-                let first_frame_lat = if let Some(ref ref_bytes) = req.ref_image {
+                let sigmas = if steps == 4 && dit.cfg.default_steps == 4 {
+                    WAN22_LIGHTX2V_4STEP_SIGMAS.to_vec()
+                } else {
+                    let sched = H3Scheduler::new(self.variant, dit.cfg.shift);
+                    sched.build_sigmas(steps)
+                };
+                let is_i2v_concat = dit.cfg.in_dim == dit.cfg.out_dim * 2 + 4;
+                let init_lat = randn_vec(dit.cfg.out_dim * f_lat * h_lat * w_lat, seed);
+                let ref_img_bytes = req.ref_image.as_deref().or_else(|| req.ref_images.first().map(|v| v.as_slice()));
+                let (first_frame_lat, i2v_cond) = if let Some(ref_bytes) = ref_img_bytes {
                     let img = image::load_from_memory(ref_bytes)?
                         .resize_exact(width as u32, height as u32, image::imageops::FilterType::Lanczos3)
                         .to_rgb8();
-                    Some(vae.encode_first_frame_rgb(img.as_raw(), width, height, h_lat, w_lat))
+                    if is_i2v_concat {
+                        let cy = vae.encode_i2v_cond_rgb(img.as_raw(), width, height, req.num_frames, f_lat, h_lat, w_lat)?;
+                        (None, Some(cy))
+                    } else {
+                        (Some(vae.encode_first_frame_rgb(img.as_raw(), width, height, h_lat, w_lat)), None)
+                    }
                 } else {
-                    None
+                    (None, None)
                 };
+                let boundary_ratio = std::env::var("RAD_WAN_BOUNDARY")
+                    .ok()
+                    .and_then(|v| v.parse::<f32>().ok())
+                    .unwrap_or(if is_i2v_concat { 0.900 } else { 0.875 });
                 let uncond = neg_emb;
                 let t_dit0 = Instant::now();
-                let latents = dit.denoise_latents(
-                    &init_lat, first_frame_lat.as_deref(), f_lat, h_lat, w_lat,
-                    &txt_emb, uncond.as_deref(), txt_len, &sigmas, guidance,
+                let latents = dit.denoise_latents_moe(
+                    low_dit.as_mut(),
+                    &init_lat,
+                    first_frame_lat.as_deref(),
+                    i2v_cond.as_deref(),
+                    f_lat,
+                    h_lat,
+                    w_lat,
+                    &txt_emb,
+                    uncond.as_deref(),
+                    txt_len,
+                    &sigmas,
+                    guidance,
+                    boundary_ratio,
                 )?;
                 let dit_secs = t_dit0.elapsed().as_secs_f64();
                 let t_vae0 = Instant::now();
@@ -545,8 +660,12 @@ impl H3VideoPipeline {
                 } else {
                     0
                 };
+                let audio_lock = req.ref_audio.is_some()
+                    && std::env::var("RAD_H3_AUDIO_LOCK").map(|v| v != "0").unwrap_or(true);
+                let keep_ref_aud = std::env::var("RAD_H3_KEEP_REF_AUD").map(|v| v == "1").unwrap_or(false);
+                let has_ref_aud_tag = req.ref_audio.is_some() && (!audio_lock || keep_ref_aud);
                 let effective_prompt = if use_ref2va
-                    && (n_img_refs > 0 || req.ref_audio.is_some())
+                    && (n_img_refs > 0 || has_ref_aud_tag)
                     && !req.prompt.trim_start().starts_with("<Picture ")
                     && !req.prompt.trim_start().starts_with("<Audio ")
                 {
@@ -554,7 +673,7 @@ impl H3VideoPipeline {
                     for i in 1..=n_img_refs {
                         pfx.push_str(&format!("<Picture {i}>: "));
                     }
-                    if req.ref_audio.is_some() {
+                    if has_ref_aud_tag {
                         pfx.push_str("<Audio 1>: ");
                     }
                     format!("{pfx}{}", req.prompt)
@@ -613,9 +732,8 @@ impl H3VideoPipeline {
                     let hw = h_lat * w_lat;
                     let mut packed = vec![0.0f32; c * n_ref * hw];
                     for (ri, ref_bytes) in ref_img_slices.iter().enumerate() {
-                        let img = image::load_from_memory(ref_bytes)?
-                            .resize_exact(width as u32, height as u32, image::imageops::FilterType::Lanczos3)
-                            .to_rgb8();
+                        let decoded = image::load_from_memory(ref_bytes)?;
+                        let img = fit_ref_image_rgb(decoded, width as u32, height as u32, use_ref2va);
                         let mut v = vae.encode_first_frame_rgb(img.as_raw(), width, height)?;
                         let noise = randn_vec(v.len(), seed.wrapping_add(ri as u64));
                         for (x, n) in v.iter_mut().zip(noise.iter()) {
@@ -942,5 +1060,39 @@ mod tests {
         for i in 0..4 {
             assert!((x[i] - x0_true[i]).abs() < 1e-4, "res_multistep mismatch at {i}: {} vs {}", x[i], x0_true[i]);
         }
+    }
+
+    #[test]
+    fn wan22_moe_pairing_and_lightx2v_sigmas() {
+        assert_eq!(WAN22_LIGHTX2V_4STEP_SIGMAS.len(), 5);
+        assert!((WAN22_LIGHTX2V_4STEP_SIGMAS[0] - 1.0).abs() < 1e-6);
+        assert!(WAN22_LIGHTX2V_4STEP_SIGMAS[4].abs() < 1e-6);
+        for w in WAN22_LIGHTX2V_4STEP_SIGMAS.windows(2) {
+            assert!(w[0] > w[1]);
+        }
+        let dir = std::env::temp_dir().join(format!("rad_wan22_pair_test_{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&dir);
+        let hi_model = dir.join("wan2.2_i2v_high_noise_14B_Q4_K_M.gguf");
+        let lo_model = dir.join("wan2.2_i2v_low_noise_14B_Q4_K_M.gguf");
+        let hi_lora = dir.join("wan2.2_i2v_lightx2v_4steps_lora_v1_high_noise.safetensors");
+        let lo_lora = dir.join("wan2.2_i2v_lightx2v_4steps_lora_v1_low_noise.safetensors");
+        std::fs::write(&hi_model, b"").unwrap();
+        std::fs::write(&lo_model, b"").unwrap();
+        std::fs::write(&hi_lora, b"").unwrap();
+        std::fs::write(&lo_lora, b"").unwrap();
+        assert_eq!(detect_wan22_low_path(&hi_model), Some(lo_model.clone()));
+        let spec = format!("{}:0.85", hi_lora.to_string_lossy());
+        let expected_lo = format!("{}:0.85", lo_lora.to_string_lossy());
+        assert_eq!(detect_wan22_low_lora(Some(&spec)), Some(expected_lo));
+        let _ = std::fs::remove_file(&hi_model);
+        let _ = std::fs::remove_file(&lo_model);
+        let _ = std::fs::remove_file(&hi_lora);
+        let _ = std::fs::remove_file(&lo_lora);
+        let _ = std::fs::remove_dir(&dir);
+        let sq = image::DynamicImage::ImageRgb8(image::RgbImage::from_pixel(64, 64, image::Rgb([200, 100, 50])));
+        let lb = fit_ref_image_rgb(sq, 128, 64, true);
+        assert_eq!(lb.dimensions(), (128, 64));
+        assert_eq!(*lb.get_pixel(0, 32), image::Rgb([8, 8, 10]));
+        assert_eq!(*lb.get_pixel(64, 32), image::Rgb([200, 100, 50]));
     }
 }

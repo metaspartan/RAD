@@ -228,6 +228,10 @@ fn load_layernorm_mod(src: &WeightSource, w_cands: &[&str], b_cands: &[&str], di
 
 impl Wan22DiT {
     pub fn load(path: &Path, prefer_q4: bool, lora_spec: Option<&str>) -> Result<Self> {
+        #[cfg(target_os = "macos")]
+        if std::env::var_os("RAD_FLUX_I8").is_none() {
+            std::env::set_var("RAD_FLUX_I8", "0");
+        }
         let src = WeightSource::open_with_lora_spec(path, lora_spec)?;
         let fmt = if prefer_q4 { LinearFormat::Q4_0 } else { LinearFormat::Q8_0 };
         let mut cfg = Wan22Config::default();
@@ -269,9 +273,23 @@ impl Wan22DiT {
             }
         }
         let path_low = path.to_string_lossy().to_ascii_lowercase();
-        if path_low.contains("turbo") || path_low.contains("fast") || path_low.contains("lightning") {
+        let lora_low = lora_spec.unwrap_or("").to_ascii_lowercase();
+        if lora_low.contains("4step") || lora_low.contains("lightx2v") {
+            cfg.default_steps = 4;
+            cfg.default_guidance = 1.0;
+        } else if path_low.contains("turbo") || path_low.contains("fast") || path_low.contains("lightning") {
             cfg.default_steps = 8;
             cfg.default_guidance = 1.0;
+        }
+        let p_prod = (cfg.patch_size[0] * cfg.patch_size[1] * cfg.patch_size[2]).max(1);
+        if let Ok(sh) = src.tensor_shape(&format!("{pfx}head.head.weight"))
+            .or_else(|_| src.tensor_shape(&format!("{pfx}proj_out.weight")))
+        {
+            if let Some(&rows) = sh.first() {
+                if rows >= p_prod && rows % p_prod == 0 {
+                    cfg.out_dim = rows / p_prod;
+                }
+            }
         }
         let dim = cfg.dim;
         let patch_emb = src.load_linear_gpu(&pe_w, if src.has_tensor(&pe_b) { Some(pe_b.as_str()) } else { None }, LinearFormat::F32)?;
@@ -514,10 +532,11 @@ impl Wan22DiT {
                 let mod2 = bmod.add(3 * dim) as *const f32;
                 let gate2 = bmod.add(5 * dim) as *const f32;
 
-                ops_ext::rad_flux_adaln_mod(s, x_ptr, mod1, norm_ptr, dim as i32, seq_len as i32, eps, 0);
-                blk.sa_q.matmul(s, norm_ptr, self.buf_xq.ptr, q_ptr, seq_len)?;
-                blk.sa_k.matmul(s, norm_ptr, self.buf_xq.ptr, k_ptr, seq_len)?;
-                blk.sa_v.matmul(s, norm_ptr, self.buf_xq.ptr, v_ptr, seq_len)?;
+                ops_ext::rad_flux_adaln_mod_q8(s, x_ptr, mod1, norm_ptr, std::ptr::null_mut(), dim as i32, seq_len as i32, eps, 0, 0);
+                ops::rad_quantize_q8_1(s, norm_ptr, self.buf_xq.ptr, dim as i32, seq_len as i32);
+                blk.sa_q.matmul_prequant(s, self.buf_xq.ptr, norm_ptr, q_ptr, seq_len)?;
+                blk.sa_k.matmul_prequant(s, self.buf_xq.ptr, norm_ptr, k_ptr, seq_len)?;
+                blk.sa_v.matmul_prequant(s, self.buf_xq.ptr, norm_ptr, v_ptr, seq_len)?;
                 ops_ext::rad_llm_rmsnorm(s, q_ptr, blk.sa_qn.ptr as *const f32, q_ptr, dim as i32, seq_len as i32, eps, 0.0);
                 ops_ext::rad_llm_rmsnorm(s, k_ptr, blk.sa_kn.ptr as *const f32, k_ptr, dim as i32, seq_len as i32, eps, 0.0);
                 ops_ext::rad_flux_qk_norm_rope(s, q_ptr, k_ptr, std::ptr::null(), std::ptr::null(), d_cos.ptr as *const f32, d_sin.ptr as *const f32, seq_len as i32, nh as i32, dh as i32, 0.0);
@@ -525,7 +544,7 @@ impl Wan22DiT {
                 blk.sa_o.matmul(s, attn_ptr, self.buf_xq.ptr, norm_ptr, seq_len)?;
                 ops_ext::rad_flux_gated_res_add(s, x_ptr, norm_ptr, std::ptr::null(), gate1, dim as i32, seq_len as i32);
 
-                ops_ext::rad_flux_adaln_mod(s, x_ptr, blk.norm3_mod.ptr as *const f32, norm_ptr, dim as i32, seq_len as i32, eps, 0);
+                ops_ext::rad_flux_adaln_mod_q8(s, x_ptr, blk.norm3_mod.ptr as *const f32, norm_ptr, std::ptr::null_mut(), dim as i32, seq_len as i32, eps, 0, 0);
                 blk.ca_q.matmul(s, norm_ptr, self.buf_xq.ptr, q_ptr, seq_len)?;
                 ops_ext::rad_llm_rmsnorm(s, q_ptr, blk.ca_qn.ptr as *const f32, q_ptr, dim as i32, seq_len as i32, eps, 0.0);
                 let (ref ck, ref cv) = self.txt_kv_cache[li];
@@ -533,7 +552,7 @@ impl Wan22DiT {
                 blk.ca_o.matmul(s, attn_ptr, self.buf_xq.ptr, norm_ptr, seq_len)?;
                 ops::rad_vec_add(s, x_ptr, norm_ptr, x_ptr, (seq_len * dim) as i32);
 
-                ops_ext::rad_flux_adaln_mod(s, x_ptr, mod2, norm_ptr, dim as i32, seq_len as i32, eps, 0);
+                ops_ext::rad_flux_adaln_mod_q8(s, x_ptr, mod2, norm_ptr, std::ptr::null_mut(), dim as i32, seq_len as i32, eps, 0, 0);
                 blk.ffn_in.matmul(s, norm_ptr, self.buf_xq.ptr, ff_ptr, seq_len)?;
                 ops_ext::rad_flux_vec_op(s, ff_ptr, std::ptr::null(), ff_ptr, (seq_len * ffn) as i32, 1);
                 blk.ffn_out.matmul(s, ff_ptr, self.buf_xq.ptr, norm_ptr, seq_len)?;
@@ -544,7 +563,7 @@ impl Wan22DiT {
         unsafe {
             ops::rad_vec_add(s, self.buf_temb.ptr as *const f32, self.head_mod.ptr as *const f32, hmod, dim as i32);
             ops::rad_vec_add(s, self.buf_temb.ptr as *const f32, (self.head_mod.ptr as *const f32).add(dim), hmod.add(dim), dim as i32);
-            ops_ext::rad_flux_adaln_mod(s, x_ptr, hmod as *const f32, norm_ptr, dim as i32, seq_len as i32, eps, 0);
+            ops_ext::rad_flux_adaln_mod_q8(s, x_ptr, hmod as *const f32, norm_ptr, std::ptr::null_mut(), dim as i32, seq_len as i32, eps, 0, 0);
         }
         self.head_proj.matmul(s, norm_ptr, self.buf_xq.ptr, d_out.ptr as *mut f32, seq_len)?;
         Ok(())
@@ -563,14 +582,51 @@ impl Wan22DiT {
         sigmas: &[f32],
         guidance: f32,
     ) -> Result<Vec<f32>> {
-        let c = self.cfg.in_dim;
+        self.denoise_latents_moe(
+            None,
+            init_latents,
+            first_frame_lat,
+            None,
+            f_lat,
+            h_lat,
+            w_lat,
+            txt_emb,
+            uncond_emb,
+            txt_len,
+            sigmas,
+            guidance,
+            0.875,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn denoise_latents_moe(
+        &mut self,
+        mut low_dit: Option<&mut Wan22DiT>,
+        init_latents: &[f32],
+        first_frame_lat: Option<&[f32]>,
+        i2v_cond: Option<&[f32]>,
+        f_lat: usize,
+        h_lat: usize,
+        w_lat: usize,
+        txt_emb: &[f32],
+        uncond_emb: Option<&[f32]>,
+        txt_len: usize,
+        sigmas: &[f32],
+        guidance: f32,
+        boundary_ratio: f32,
+    ) -> Result<Vec<f32>> {
+        let c_in = self.cfg.in_dim;
+        let c_out = self.cfg.out_dim;
+        let is_i2v_concat = c_in == c_out * 2 + 4;
         let pt = self.cfg.patch_size[0];
         let ph = self.cfg.patch_size[1];
         let pw = self.cfg.patch_size[2];
         let h_p = h_lat / ph;
         let w_p = w_lat / pw;
         let seq_len = (f_lat / pt) * h_p * w_p;
-        let patch_dim = c * pt * ph * pw;
+        let in_patch_dim = c_in * pt * ph * pw;
+        let out_patch_dim = c_out * pt * ph * pw;
 
         let (cos_h, sin_h) = build_wan_3d_rope(f_lat / pt, h_p, w_p, self.cfg.head_dim, self.cfg.rope_theta);
         let d_cos = upload_f32(&cos_h)?;
@@ -580,31 +636,70 @@ impl Wan22DiT {
             Some(u) => Some(upload_f32(u)?),
             None => None,
         };
+        self.reset_txt_cache();
+        if let Some(ref mut ld) = low_dit {
+            ld.reset_txt_cache();
+        }
         let mut lat = init_latents.to_vec();
-        if let Some(ff) = first_frame_lat {
-            let hw = h_lat * w_lat;
-            for ch in 0..c {
-                lat[(ch * f_lat) * hw..(ch * f_lat + 1) * hw].copy_from_slice(&ff[ch * hw..(ch + 1) * hw]);
+        let hw = h_lat * w_lat;
+        if !is_i2v_concat {
+            if let Some(ff) = first_frame_lat {
+                for ch in 0..c_out {
+                    lat[(ch * f_lat) * hw..(ch * f_lat + 1) * hw].copy_from_slice(&ff[ch * hw..(ch + 1) * hw]);
+                }
             }
         }
-        let mut d_in = dev_alloc(seq_len * patch_dim * 4)?;
-        let mut d_out_c = dev_alloc(seq_len * patch_dim * 4)?;
-        let mut d_out_u = dev_alloc(seq_len * patch_dim * 4)?;
-        let mut out_c_h = vec![0.0f32; seq_len * patch_dim];
-        let mut out_u_h = vec![0.0f32; seq_len * patch_dim];
+        let mut d_in = dev_alloc(seq_len * in_patch_dim * 4)?;
+        let mut d_out_c = dev_alloc(seq_len * out_patch_dim * 4)?;
+        let mut d_out_u = dev_alloc(seq_len * out_patch_dim * 4)?;
+        let mut out_c_h = vec![0.0f32; seq_len * out_patch_dim];
+        let mut out_u_h = vec![0.0f32; seq_len * out_patch_dim];
         let steps = sigmas.len().saturating_sub(1);
+        let use_split_step = low_dit.is_some() && steps <= 8 && guidance <= 1.01;
+        let split_step = (steps + 1) / 2;
+        let mut cat_buf = if is_i2v_concat { vec![0.0f32; c_in * f_lat * hw] } else { Vec::new() };
+        if is_i2v_concat {
+            for mch in 0..4usize {
+                let dst_off = ((c_out + mch) * f_lat) * hw;
+                if i2v_cond.is_some() {
+                    cat_buf[dst_off..dst_off + hw].fill(1.0);
+                }
+            }
+            if let Some(cy) = i2v_cond {
+                let expect = c_out * f_lat * hw;
+                let copy_n = cy.len().min(expect);
+                let dst_base = (c_out + 4) * f_lat * hw;
+                cat_buf[dst_base..dst_base + copy_n].copy_from_slice(&cy[..copy_n]);
+            }
+        }
         for i in 0..steps {
             let sig = sigmas[i];
             let dt = sigmas[i + 1] - sig;
-            let patches = crate::dit::patchify_3d(&lat, c, f_lat, h_lat, w_lat, pt, ph, pw);
-            dev_copy_from(&mut d_in, unsafe { std::slice::from_raw_parts(patches.as_ptr() as *const u8, patches.len() * 4) }, Some(self.stream))?;
-            self.forward_step(&d_in, seq_len, &d_txt, txt_len, sig, &d_cos, &d_sin, &mut d_out_c)?;
-            unsafe { rad_hip::hipStreamSynchronize(self.stream) };
+            let patches = if is_i2v_concat {
+                let lat_n = c_out * f_lat * hw;
+                cat_buf[..lat_n].copy_from_slice(&lat[..lat_n]);
+                crate::dit::patchify_3d(&cat_buf, c_in, f_lat, h_lat, w_lat, pt, ph, pw)
+            } else {
+                crate::dit::patchify_3d(&lat, c_in, f_lat, h_lat, w_lat, pt, ph, pw)
+            };
+            let use_low = if low_dit.is_some() {
+                if use_split_step { i >= split_step } else { sig < boundary_ratio }
+            } else {
+                false
+            };
+            let active: &mut Wan22DiT = if use_low {
+                low_dit.as_deref_mut().unwrap()
+            } else {
+                self
+            };
+            dev_copy_from(&mut d_in, unsafe { std::slice::from_raw_parts(patches.as_ptr() as *const u8, patches.len() * 4) }, Some(active.stream))?;
+            active.forward_step(&d_in, seq_len, &d_txt, txt_len, sig, &d_cos, &d_sin, &mut d_out_c)?;
+            unsafe { rad_hip::hipStreamSynchronize(active.stream) };
             dev_copy_to_host(&d_out_c, unsafe { std::slice::from_raw_parts_mut(out_c_h.as_mut_ptr() as *mut u8, out_c_h.len() * 4) })?;
             let pred_patches = if let Some(ref du) = d_uncond {
                 if guidance > 1.01 {
-                    self.forward_step(&d_in, seq_len, du, txt_len, sig, &d_cos, &d_sin, &mut d_out_u)?;
-                    unsafe { rad_hip::hipStreamSynchronize(self.stream) };
+                    active.forward_step(&d_in, seq_len, du, txt_len, sig, &d_cos, &d_sin, &mut d_out_u)?;
+                    unsafe { rad_hip::hipStreamSynchronize(active.stream) };
                     dev_copy_to_host(&d_out_u, unsafe { std::slice::from_raw_parts_mut(out_u_h.as_mut_ptr() as *mut u8, out_u_h.len() * 4) })?;
                     let mut blended = vec![0.0f32; out_c_h.len()];
                     for j in 0..blended.len() {
@@ -617,14 +712,15 @@ impl Wan22DiT {
             } else {
                 out_c_h.clone()
             };
-            let v_lat = unpatchify_wan_3d(&pred_patches, c, f_lat, h_lat, w_lat, pt, ph, pw);
+            let v_lat = unpatchify_wan_3d(&pred_patches, c_out, f_lat, h_lat, w_lat, pt, ph, pw);
             for (x, &v) in lat.iter_mut().zip(v_lat.iter()) {
                 *x += dt * v;
             }
-            if let Some(ff) = first_frame_lat {
-                let hw = h_lat * w_lat;
-                for ch in 0..c {
-                    lat[(ch * f_lat) * hw..(ch * f_lat + 1) * hw].copy_from_slice(&ff[ch * hw..(ch + 1) * hw]);
+            if !is_i2v_concat {
+                if let Some(ff) = first_frame_lat {
+                    for ch in 0..c_out {
+                        lat[(ch * f_lat) * hw..(ch * f_lat + 1) * hw].copy_from_slice(&ff[ch * hw..(ch + 1) * hw]);
+                    }
                 }
             }
         }

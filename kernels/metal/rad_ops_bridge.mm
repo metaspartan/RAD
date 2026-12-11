@@ -794,6 +794,13 @@ int rad_gemm_q8_0_sudot4(hipStream_t s, const uint8_t* w, const void* xq, float*
             return 0;
         }
         if (xh != nullptr) {
+            if (Xf16Slot* slot = find_xf16_slot_entry(xq)) {
+                bool want_i8 = ((g_flux_i8_mode > 0 && b >= 64) || (g_flux_i8_mode < 0 && prefill_i8_enabled() && b >= 256)) && (k & 63) == 0 && (n & 63) == 0;
+                if (!want_i8 && slot->i8_valid) {
+                    void* ensured = rad_mtl_ensure_xf16_for_xq(s, xq, k, b);
+                    if (ensured != nullptr) xh = ensured;
+                }
+            }
             const void* fbufs[3] = {wtp, xh, y};
             if (b <= 4) {
                 rad_mtl_dispatch(s, "mtl_nax_gemv_q8_0_tp_b4", cdiv(n, 32), 1, 1, 128, 1, 1, fbufs, 3, &p, sizeof(p));

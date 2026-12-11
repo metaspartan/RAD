@@ -99,7 +99,24 @@ impl Umt5Encoder {
             if is_gguf {
                 let bp = format!("{pfx}{i}");
                 let rb_name = format!("{bp}.attn_rel_b.weight");
-                let rel_bias = if src.has_tensor(&rb_name) { Some(src.load_f32(&rb_name)?) } else { None };
+                let rel_bias = if src.has_tensor(&rb_name) {
+                    let sh = src.tensor_shape(&rb_name)?;
+                    let raw = src.load_f32(&rb_name)?;
+                    if sh.len() == 2 && sh[0] == num_heads && sh[1] == 32 && num_heads != 32 {
+                        let nb = sh[1];
+                        let mut tr = vec![0.0f32; raw.len()];
+                        for h in 0..num_heads {
+                            for b in 0..nb {
+                                tr[b * num_heads + h] = raw[h * nb + b];
+                            }
+                        }
+                        Some(tr)
+                    } else {
+                        Some(raw)
+                    }
+                } else {
+                    None
+                };
                 let o_name = if src.has_tensor(&format!("{bp}.attn_o.weight")) {
                     format!("{bp}.attn_o.weight")
                 } else {
@@ -185,7 +202,7 @@ impl Umt5Encoder {
         let d_v = dev_alloc(seq * inner * 4)?;
         let mut d_attn = dev_alloc(seq * inner * 4)?;
         let d_proj = dev_alloc(seq * d * 4)?;
-        let d_g = dev_alloc(seq * self.d_ff * 4)?;
+        let mut d_g = dev_alloc(seq * self.d_ff * 4)?;
         let d_u = dev_alloc(seq * self.d_ff * 4)?;
         let d_xq = dev_alloc(seq * (d.max(self.d_ff) / 32) * 40 + 64)?;
         dev_copy_from(&mut d_x, unsafe { std::slice::from_raw_parts(x_host.as_ptr() as *const u8, x_host.len() * 4) }, Some(s))?;
@@ -267,8 +284,25 @@ impl Umt5Encoder {
             blk.wi_1.matmul(s, d_norm.ptr as *const f32, d_xq.ptr, d_u.ptr as *mut f32, seq)?;
             unsafe {
                 ops_ext::rad_llm_act_mul_q8(s, d_g.ptr as *const f32, d_u.ptr as *const f32, d_g.ptr as *mut f32, std::ptr::null_mut(), self.d_ff as i32, seq as i32, 1, 0);
+                rad_hip::hipStreamSynchronize(s);
+            }
+            let mut g_h = vec![0.0f32; seq * self.d_ff];
+            dev_copy_to_host(&d_g, unsafe { std::slice::from_raw_parts_mut(g_h.as_mut_ptr() as *mut u8, g_h.len() * 4) })?;
+            let g_amax = g_h.iter().fold(0.0f32, |m, &v| m.max(v.abs()));
+            let wo_scale = if g_amax > 8192.0 { g_amax / 4096.0 } else { 1.0 };
+            if wo_scale > 1.0 {
+                let inv_s = 1.0 / wo_scale;
+                for v in &mut g_h {
+                    *v *= inv_s;
+                }
+                dev_copy_from(&mut d_g, unsafe { std::slice::from_raw_parts(g_h.as_ptr() as *const u8, g_h.len() * 4) }, Some(s))?;
             }
             blk.wo.matmul(s, d_g.ptr as *const f32, d_xq.ptr, d_proj.ptr as *mut f32, seq)?;
+            if wo_scale > 1.0 {
+                unsafe {
+                    ops_ext::rad_flux_euler_step(s, d_proj.ptr as *mut f32, d_proj.ptr as *const f32, wo_scale - 1.0, (seq * d) as i32);
+                }
+            }
             unsafe {
                 ops::rad_vec_add(s, d_x.ptr as *const f32, d_proj.ptr as *const f32, d_x.ptr as *mut f32, (seq * d) as i32);
             }

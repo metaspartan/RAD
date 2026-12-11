@@ -76,19 +76,20 @@ kernel void mtl_nax_flux_cross_attn_sage2_32x128(
     threadgroup float sm_m[32];
     threadgroup float sm_l[32];
     threadgroup float sm_eo[32];
+    threadgroup float sm_et[32];
     threadgroup float sm_sq[32];
     threadgroup float sm_sk[128];
     threadgroup float sm_sv[128];
-    threadgroup int sm_any[4];
 
     if (tid < 32u) {
         sm_m[tid] = -1e30f;
         sm_l[tid] = 0.0f;
         sm_eo[tid] = 1.0f;
+        sm_et[tid] = 1.0f;
         int gt = q0 + int(tid);
         sm_sq[tid] = (gt < p.q_len) ? (sq[sq_off + ulong(gt)] * scale) : 0.0f;
     }
-    sm_sv[tid] = sv[ulong(h) * 128ul + ulong(tid)] * (1.0f / 127.0f);
+    sm_sv[tid] = sv[ulong(h) * 128ul + ulong(tid)];
     threadgroup_barrier(mem_flags::mem_threadgroup);
 
     tensor<device int8_t, dextents<int, 2>, tensor_inline> tQ(q_i8 + qh_off, dextents<int, 2>(128, p.q_pad));
@@ -127,7 +128,6 @@ kernel void mtl_nax_flux_cross_attn_sage2_32x128(
         sm_sk[tid] = (int(tid) < klim) ? sk[sk_off + ulong(k0 + int(tid))] : 0.0f;
         threadgroup_barrier(mem_flags::mem_threadgroup);
 
-        bool local_rescale = false;
         float k0s = sm_sk[c0], k1s = sm_sk[c1], k2s = sm_sk[c2], k3s = sm_sk[c3];
         bool full_unmasked = (klim == 128) && (p.is_causal == 0 || (k0 + 128 <= q0));
         if (full_unmasked) {
@@ -143,20 +143,25 @@ kernel void mtl_nax_flux_cross_attn_sage2_32x128(
                 float m_old = sm_m[row];
                 float m_new = fmax(m_old, mt);
                 float eo = (m_old > -1e29f) ? ((m_new > m_old) ? exp2(m_old - m_new) : 1.0f) : 0.0f;
-                if (eo != 1.0f) local_rescale = true;
-                float p0v = exp2(sc0 - m_new);
-                float p1v = exp2(sc1 - m_new);
-                float p2v = exp2(sc2 - m_new);
-                float p3v = exp2(sc3 - m_new);
-                float lsum = simd_sum((p0v + p1v) + (p2v + p3v));
-                sm_pi8[ro + c0] = int8_t(fma(p0v, 127.0f, 0.5f));
-                sm_pi8[ro + c1] = int8_t(fma(p1v, 127.0f, 0.5f));
-                sm_pi8[ro + c2] = int8_t(fma(p2v, 127.0f, 0.5f));
-                sm_pi8[ro + c3] = int8_t(fma(p3v, 127.0f, 0.5f));
+                float et = (mt > -1e29f && m_new > -1e29f) ? exp2(mt - m_new) : 0.0f;
+                float p0v = (mt > -1e29f) ? exp2(sc0 - mt) : 0.0f;
+                float p1v = (mt > -1e29f) ? exp2(sc1 - mt) : 0.0f;
+                float p2v = (mt > -1e29f) ? exp2(sc2 - mt) : 0.0f;
+                float p3v = (mt > -1e29f) ? exp2(sc3 - mt) : 0.0f;
+                int8_t q0v = int8_t(clamp(fma(p0v, 127.0f, 0.5f), 0.0f, 127.0f));
+                int8_t q1v = int8_t(clamp(fma(p1v, 127.0f, 0.5f), 0.0f, 127.0f));
+                int8_t q2v = int8_t(clamp(fma(p2v, 127.0f, 0.5f), 0.0f, 127.0f));
+                int8_t q3v = int8_t(clamp(fma(p3v, 127.0f, 0.5f), 0.0f, 127.0f));
+                sm_pi8[ro + c0] = q0v;
+                sm_pi8[ro + c1] = q1v;
+                sm_pi8[ro + c2] = q2v;
+                sm_pi8[ro + c3] = q3v;
+                int lsum_i = simd_sum((int(q0v) + int(q1v)) + (int(q2v) + int(q3v)));
                 if (lane == 0u) {
                     sm_eo[row] = eo;
+                    sm_et[row] = et;
                     sm_m[row] = m_new;
-                    sm_l[row] = sm_l[row] * eo + lsum;
+                    sm_l[row] = sm_l[row] * eo + float(lsum_i) * et;
                 }
             }
         } else {
@@ -173,45 +178,45 @@ kernel void mtl_nax_flux_cross_attn_sage2_32x128(
                 float m_old = sm_m[row];
                 float m_new = fmax(m_old, mt);
                 float eo = (m_old > -1e29f) ? ((m_new > m_old) ? exp2(m_old - m_new) : 1.0f) : 0.0f;
-                if (eo != 1.0f) local_rescale = true;
-                float p0v = (c0 < row_lim && m_new > -1e29f) ? exp2(sc0 - m_new) : 0.0f;
-                float p1v = (c1 < row_lim && m_new > -1e29f) ? exp2(sc1 - m_new) : 0.0f;
-                float p2v = (c2 < row_lim && m_new > -1e29f) ? exp2(sc2 - m_new) : 0.0f;
-                float p3v = (c3 < row_lim && m_new > -1e29f) ? exp2(sc3 - m_new) : 0.0f;
-                float lsum = simd_sum((p0v + p1v) + (p2v + p3v));
-                sm_pi8[ro + c0] = int8_t(fma(p0v, 127.0f, 0.5f));
-                sm_pi8[ro + c1] = int8_t(fma(p1v, 127.0f, 0.5f));
-                sm_pi8[ro + c2] = int8_t(fma(p2v, 127.0f, 0.5f));
-                sm_pi8[ro + c3] = int8_t(fma(p3v, 127.0f, 0.5f));
+                float et = (mt > -1e29f && m_new > -1e29f) ? exp2(mt - m_new) : 0.0f;
+                float p0v = (c0 < row_lim && mt > -1e29f) ? exp2(sc0 - mt) : 0.0f;
+                float p1v = (c1 < row_lim && mt > -1e29f) ? exp2(sc1 - mt) : 0.0f;
+                float p2v = (c2 < row_lim && mt > -1e29f) ? exp2(sc2 - mt) : 0.0f;
+                float p3v = (c3 < row_lim && mt > -1e29f) ? exp2(sc3 - mt) : 0.0f;
+                int8_t q0v = int8_t(clamp(fma(p0v, 127.0f, 0.5f), 0.0f, 127.0f));
+                int8_t q1v = int8_t(clamp(fma(p1v, 127.0f, 0.5f), 0.0f, 127.0f));
+                int8_t q2v = int8_t(clamp(fma(p2v, 127.0f, 0.5f), 0.0f, 127.0f));
+                int8_t q3v = int8_t(clamp(fma(p3v, 127.0f, 0.5f), 0.0f, 127.0f));
+                sm_pi8[ro + c0] = q0v;
+                sm_pi8[ro + c1] = q1v;
+                sm_pi8[ro + c2] = q2v;
+                sm_pi8[ro + c3] = q3v;
+                int lsum_i = simd_sum((int(q0v) + int(q1v)) + (int(q2v) + int(q3v)));
                 if (lane == 0u) {
                     sm_eo[row] = eo;
+                    sm_et[row] = et;
                     sm_m[row] = m_new;
-                    sm_l[row] = sm_l[row] * eo + lsum;
+                    sm_l[row] = sm_l[row] * eo + float(lsum_i) * et;
                 }
             }
         }
-        if (lane == 0u) sm_any[sg] = local_rescale ? 1 : 0;
         threadgroup_barrier(mem_flags::mem_threadgroup);
 
-        bool any_r = ((sm_any[0] | sm_any[1] | sm_any[2] | sm_any[3]) != 0);
         auto sV = tV.slice(0, k0);
         op_pv.run(tP, sV, acc_tile);
         if (k0 == 0) {
             for (ushort e = 0; e < cap; ++e) {
                 if (!acc_tile.is_valid_element(e)) continue;
-                acc_o[e] = float(acc_tile[e]);
-            }
-        } else if (any_r) {
-            for (ushort e = 0; e < cap; ++e) {
-                if (!acc_tile.is_valid_element(e)) continue;
-                acc_o[e] = fma(acc_o[e], sm_eo[row_of_e[e]], float(acc_tile[e]));
+                acc_o[e] = float(acc_tile[e]) * sm_et[row_of_e[e]];
             }
         } else {
             for (ushort e = 0; e < cap; ++e) {
                 if (!acc_tile.is_valid_element(e)) continue;
-                acc_o[e] += float(acc_tile[e]);
+                uchar r = row_of_e[e];
+                acc_o[e] = fma(acc_o[e], sm_eo[r], float(acc_tile[e]) * sm_et[r]);
             }
         }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
     }
 
     for (ushort e = 0; e < acc_tile.get_capacity(); ++e) {
@@ -635,7 +640,7 @@ kernel void mtl_nax_flux_bidir_attn_d64(
         threadgroup half4* dst = reinterpret_cast<threadgroup half4*>(sm_q + r * 64 + d4 * 4);
         if (gt < p.seq_len && d4 * 4 < dh) {
             float4 fv = *reinterpret_cast<const device float4*>(q + ulong(gt) * ulong(stride_tok) + ulong(h * dh + d4 * 4));
-            *dst = half4(fv);
+            *dst = half4(clamp(fv, -65500.0f, 65500.0f));
         } else {
             *dst = half4(0.0h);
         }
@@ -670,8 +675,8 @@ kernel void mtl_nax_flux_bidir_attn_d64(
             threadgroup half4* dv = reinterpret_cast<threadgroup half4*>(sm_v + r * 64 + d4 * 4);
             if (r < klim && d4 * 4 < dh) {
                 ulong off = ulong(k0 + r) * ulong(stride_tok) + ulong(h * dh + d4 * 4);
-                *dk = half4(*reinterpret_cast<const device float4*>(k + off));
-                *dv = half4(*reinterpret_cast<const device float4*>(v + off));
+                *dk = half4(clamp(*reinterpret_cast<const device float4*>(k + off), -65500.0f, 65500.0f));
+                *dv = half4(clamp(*reinterpret_cast<const device float4*>(v + off), -65500.0f, 65500.0f));
             } else {
                 *dk = half4(0.0h);
                 *dv = half4(0.0h);
@@ -692,8 +697,8 @@ kernel void mtl_nax_flux_bidir_attn_d64(
             float mt = simd_max(sc);
             float m_old = sm_m[row];
             float m_new = max(m_old, mt);
-            float eo = exp(m_old - m_new);
-            float pv = (int(lane) < klim) ? exp(sc - m_new) : 0.0f;
+            float eo = (m_old > -1e29f) ? ((m_new > m_old) ? exp(m_old - m_new) : 1.0f) : 0.0f;
+            float pv = (int(lane) < klim && m_new > -1e29f) ? exp(sc - m_new) : 0.0f;
             float lsum = simd_sum(pv);
             p_reg[r] = half(pv);
             if (lane == 0u) {
