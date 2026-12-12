@@ -4,6 +4,7 @@ use rad_core::ops;
 use rad_core::weights::{dev_alloc, dev_copy_from, dev_copy_to_host, upload_f32, WeightSource};
 use rad_hip::{DevBuf, HipStream};
 use std::path::Path;
+use crate::config::{H3_LATENTS_MEAN, H3_LATENTS_STD};
 
 struct SymConv3d {
     taps: Vec<DevBuf>,
@@ -500,9 +501,13 @@ impl H3LatentUpscaler {
         for t in 0..f_lat {
             let mut fr = vec![0.0f32; c_in * hw_in];
             for ch in 0..c_in {
+                let m = H3_LATENTS_MEAN[ch];
+                let inv_s = 1.0f32 / H3_LATENTS_STD[ch];
                 let src_off = (ch * f_lat + t) * hw_in;
                 let dst_off = ch * hw_in;
-                fr[dst_off..dst_off + hw_in].copy_from_slice(&latents[src_off..src_off + hw_in]);
+                for i in 0..hw_in {
+                    fr[dst_off + i] = (latents[src_off + i] - m) * inv_s;
+                }
             }
             frames_in.push(fr);
         }
@@ -527,9 +532,13 @@ impl H3LatentUpscaler {
         let mut out_lat = vec![0.0f32; c_in * f_lat * hw_out];
         for t in 0..f_lat {
             for ch in 0..c_in {
+                let m = H3_LATENTS_MEAN[ch];
+                let s = H3_LATENTS_STD[ch];
                 let src_off = ch * hw_out;
                 let dst_off = (ch * f_lat + t) * hw_out;
-                out_lat[dst_off..dst_off + hw_out].copy_from_slice(&out_h[t][src_off..src_off + hw_out]);
+                for i in 0..hw_out {
+                    out_lat[dst_off + i] = out_h[t][src_off + i] * s + m;
+                }
             }
         }
         Ok(out_lat)
