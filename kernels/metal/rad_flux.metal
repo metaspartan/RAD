@@ -1993,3 +1993,311 @@ kernel void mtl_rad_vae_softmax_rows_to_f16(
     float inv = sm[0];
     for (int i = int(tid); i < hw; i += 256) pr[i] = half(exp2(sr[i] * sc - mval) * inv);
 }
+
+struct RadAceSnakeParams { int rows; int f_dim; };
+
+kernel void mtl_rad_ace_snake_beta_2d(
+    device const float* x [[buffer(0)]],
+    device const float* alpha [[buffer(1)]],
+    device const float* inv_beta [[buffer(2)]],
+    device float* y [[buffer(3)]],
+    constant RadAceSnakeParams& p [[buffer(4)]],
+    uint gid [[thread_position_in_grid]])
+{
+    ulong tot = ulong(p.rows) * ulong(p.f_dim);
+    ulong idx = ulong(gid);
+    if (idx >= tot) return;
+    int fi = int(idx % ulong(p.f_dim));
+    float v = x[idx];
+    float s = sin(v * alpha[fi]);
+    y[idx] = fma(s * s, inv_beta[fi], v);
+}
+
+struct RadAcePhaseUpParams { int cout; int t; int f; int t_up; int f_up; int st; int sf; };
+
+kernel void mtl_rad_ace_phase_upsample_add(
+    device const float* h_up [[buffer(0)]],
+    device const float* sc [[buffer(1)]],
+    device const float* bias [[buffer(2)]],
+    device float* out [[buffer(3)]],
+    constant RadAcePhaseUpParams& p [[buffer(4)]],
+    uint gid [[thread_position_in_grid]])
+{
+    int t_out = p.t * p.st;
+    int f_out = p.f * p.sf;
+    ulong hw_out = ulong(t_out) * ulong(f_out);
+    ulong tot = ulong(p.cout) * hw_out;
+    ulong idx = ulong(gid);
+    if (idx >= tot) return;
+    int co = int(idx / hw_out);
+    ulong rem = idx - ulong(co) * hw_out;
+    int yo = int(rem / ulong(f_out));
+    int xo = int(rem - ulong(yo) * ulong(f_out));
+    int off_t = (p.st > 1) ? (p.st >> 1) : 0;
+    int off_f = (p.sf > 1) ? (p.sf >> 1) : 0;
+    int yt_full = yo + off_t;
+    int xf_full = xo + off_f;
+    int ti = yt_full / p.st;
+    int slot_t = yt_full - ti * p.st;
+    int fi = xf_full / p.sf;
+    int slot_f = xf_full - fi * p.sf;
+    int ch_src = (co * p.st + slot_t) * p.sf + slot_f;
+    ulong hw_up = ulong(p.t_up) * ulong(p.f_up);
+    ulong hw_sc = ulong(p.t) * ulong(p.f);
+    float v_up = h_up[ulong(ch_src) * hw_up + ulong(ti) * ulong(p.f_up) + ulong(fi)];
+    float v_sc = sc[ulong(co) * hw_sc + ulong(yo / p.st) * ulong(p.f) + ulong(xo / p.sf)];
+    out[idx] = v_up + v_sc + bias[co];
+}
+
+struct RadAceKvRepParams { int seq; int n_heads; int n_kv_heads; int head_dim; };
+
+kernel void mtl_rad_ace_kv_repeat(
+    device const float* src [[buffer(0)]],
+    device float* dst [[buffer(1)]],
+    constant RadAceKvRepParams& p [[buffer(2)]],
+    uint gid [[thread_position_in_grid]])
+{
+    ulong q_dim = ulong(p.n_heads) * ulong(p.head_dim);
+    ulong tot = ulong(p.seq) * q_dim;
+    ulong idx = ulong(gid);
+    if (idx >= tot) return;
+    int t = int(idx / q_dim);
+    int rem = int(idx - ulong(t) * q_dim);
+    int h = rem / p.head_dim;
+    int d = rem - h * p.head_dim;
+    int rep = p.n_heads / p.n_kv_heads;
+    int kh = h / rep;
+    dst[idx] = src[(ulong(t) * ulong(p.n_kv_heads) + ulong(kh)) * ulong(p.head_dim) + ulong(d)];
+}
+
+struct RadAceRevParams { int seq; int dim; };
+
+kernel void mtl_rad_ace_reverse_rows(
+    device const float* src [[buffer(0)]],
+    device float* dst [[buffer(1)]],
+    constant RadAceRevParams& p [[buffer(2)]],
+    uint gid [[thread_position_in_grid]])
+{
+    ulong tot = ulong(p.seq) * ulong(p.dim);
+    ulong idx = ulong(gid);
+    if (idx >= tot) return;
+    int r = int(idx / ulong(p.dim));
+    int c = int(idx - ulong(r) * ulong(p.dim));
+    dst[idx] = src[ulong(p.seq - 1 - r) * ulong(p.dim) + ulong(c)];
+}
+
+struct RadAceOrthoParams {
+    int rows;
+    int h;
+    int max_init_rows;
+    float ortho_eps;
+    int use_ortho;
+    int use_init_state;
+};
+
+kernel void mtl_rad_ace_orthoinj(
+    device float* x [[buffer(0)]],
+    device float* write [[buffer(1)]],
+    device const float* init_state [[buffer(2)]],
+    device const float* scale [[buffer(3)]],
+    device const float* decay [[buffer(4)]],
+    device const int* d_pos [[buffer(5)]],
+    constant RadAceOrthoParams& p [[buffer(6)]],
+    uint tgid [[threadgroup_position_in_grid]],
+    uint tid [[thread_index_in_threadgroup]])
+{
+    int r = int(tgid);
+    if (r >= p.rows) return;
+    int pos = 0;
+    if (p.use_init_state != 0) {
+        pos = d_pos[r];
+        if (pos < 0) pos = 0;
+        if (pos >= p.max_init_rows) pos = p.max_init_rows - 1;
+    }
+    ulong row_off = ulong(r) * ulong(p.h);
+    ulong st_off = ulong(pos) * ulong(p.h);
+    float va = 0.0f;
+    float aa = 0.0f;
+    for (int i = int(tid); i < p.h; i += 256) {
+        float w = write[row_off + ulong(i)];
+        if (p.use_init_state != 0) {
+            w *= scale[i];
+            write[row_off + ulong(i)] = w;
+        }
+        float st = (p.use_init_state != 0) ? init_state[st_off + ulong(i)] : x[row_off + ulong(i)];
+        float ret = st * decay[i];
+        va = fma(ret, w, va);
+        aa = fma(w, w, aa);
+    }
+    threadgroup float sm_va[256];
+    threadgroup float sm_aa[256];
+    sm_va[tid] = va;
+    sm_aa[tid] = aa;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    for (uint off = 128u; off > 0u; off >>= 1u) {
+        if (tid < off) {
+            sm_va[tid] += sm_va[tid + off];
+            sm_aa[tid] += sm_aa[tid + off];
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+    float coeff = (p.use_ortho != 0) ? (sm_va[0] / (sm_aa[0] + p.ortho_eps)) : 0.0f;
+    for (int i = int(tid); i < p.h; i += 256) {
+        float w = write[row_off + ulong(i)];
+        float st = (p.use_init_state != 0) ? init_state[st_off + ulong(i)] : x[row_off + ulong(i)];
+        x[row_off + ulong(i)] = fma(-coeff, w, st * decay[i]) + w;
+    }
+}
+
+struct RadAceRefinerParams {
+    int audio_start;
+    int audio_len;
+    int seq;
+    int q_stride;
+    int n_heads;
+    int head_dim;
+    int n_keys;
+    float scale;
+    int reverse;
+};
+
+kernel void mtl_rad_ace_refiner_sdpa_add(
+    device float* dst_proj [[buffer(0)]],
+    device const float* q_buf [[buffer(1)]],
+    device const float* rf_key [[buffer(2)]],
+    device const float* rf_val [[buffer(3)]],
+    constant RadAceRefinerParams& p [[buffer(4)]],
+    uint2 tgid [[threadgroup_position_in_grid]],
+    uint tid [[thread_index_in_threadgroup]])
+{
+    int hi = int(tgid.x);
+    int ai = int(tgid.y);
+    if (hi >= p.n_heads || ai >= p.audio_len) return;
+    int pos = p.audio_start + ai;
+    int src_t = (p.reverse != 0) ? (p.seq - 1 - pos) : pos;
+    int h_dim = p.n_heads * p.head_dim;
+    int q_off = hi * p.head_dim;
+    float qv = (int(tid) < p.head_dim) ? q_buf[ulong(src_t) * ulong(p.q_stride) + ulong(q_off + int(tid))] : 0.0f;
+    float inv_sqrt = rsqrt(float(p.head_dim));
+    int nk = (p.n_keys < 64) ? p.n_keys : 64;
+    threadgroup float sm_red[256];
+    threadgroup float sm_prob[64];
+    for (int ki = 0; ki < nk; ++ki) {
+        float kv = (int(tid) < p.head_dim) ? rf_key[ulong(ki) * ulong(h_dim) + ulong(q_off + int(tid))] : 0.0f;
+        sm_red[tid] = qv * kv;
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        for (uint off = 128u; off > 0u; off >>= 1u) {
+            if (tid < off) sm_red[tid] += sm_red[tid + off];
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+        }
+        if (tid == 0u) sm_prob[ki] = sm_red[0] * inv_sqrt;
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+    if (tid == 0u) {
+        float mx = -1e30f;
+        for (int ki = 0; ki < nk; ++ki) mx = max(mx, sm_prob[ki]);
+        float denom = 0.0f;
+        for (int ki = 0; ki < nk; ++ki) {
+            float e = exp(sm_prob[ki] - mx);
+            sm_prob[ki] = e;
+            denom += e;
+        }
+        float inv_d = 1.0f / max(denom, 1e-12f);
+        for (int ki = 0; ki < nk; ++ki) sm_prob[ki] *= inv_d;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (int(tid) < p.head_dim) {
+        float acc = 0.0f;
+        for (int ki = 0; ki < nk; ++ki) {
+            acc = fma(sm_prob[ki], rf_val[ulong(ki) * ulong(h_dim) + ulong(q_off + int(tid))], acc);
+        }
+        dst_proj[ulong(pos) * ulong(h_dim) + ulong(q_off + int(tid))] += p.scale * acc;
+    }
+}
+
+struct RadAceConvSmallParams {
+    int cin;
+    int cout;
+    int hin;
+    int win;
+    int kh;
+    int kw;
+    int pad;
+    int has_bias;
+};
+
+kernel void mtl_rad_ace_conv2d_small_cout(
+    device const float* x [[buffer(0)]],
+    device const float* weight [[buffer(1)]],
+    device const float* bias [[buffer(2)]],
+    device float* y [[buffer(3)]],
+    constant RadAceConvSmallParams& p [[buffer(4)]],
+    uint2 tgid [[threadgroup_position_in_grid]],
+    uint2 tid2 [[thread_position_in_threadgroup]])
+{
+    int tx = int(tid2.x);
+    int ty = int(tid2.y);
+    int ox0 = int(tgid.x) * 16;
+    int oy0 = int(tgid.y) * 16;
+    int ox = ox0 + tx;
+    int oy = oy0 + ty;
+    int th = 16 + p.kh - 1;
+    int tw = 16 + p.kw - 1;
+    threadgroup float sm_x[22 * 22];
+    float acc[8];
+    for (int oc = 0; oc < p.cout; ++oc) acc[oc] = (p.has_bias != 0) ? bias[oc] : 0.0f;
+    ulong hw = ulong(p.hin) * ulong(p.win);
+    int ksz = p.kh * p.kw;
+    int t_tot = th * tw;
+    int tid = ty * 16 + tx;
+    for (int ic = 0; ic < p.cin; ++ic) {
+        ulong xc = ulong(ic) * hw;
+        for (int idx = tid; idx < t_tot; idx += 256) {
+            int sy = idx / tw;
+            int sx = idx - sy * tw;
+            int iy = oy0 - p.pad + sy;
+            int ix = ox0 - p.pad + sx;
+            sm_x[idx] = (iy >= 0 && iy < p.hin && ix >= 0 && ix < p.win) ? x[xc + ulong(iy) * ulong(p.win) + ulong(ix)] : 0.0f;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (ox < p.win && oy < p.hin) {
+            for (int ky = 0; ky < p.kh; ++ky) {
+                int srow = (ty + ky) * tw + tx;
+                for (int kx = 0; kx < p.kw; ++kx) {
+                    float xv = sm_x[srow + kx];
+                    int kidx = ky * p.kw + kx;
+                    for (int oc = 0; oc < p.cout; ++oc) {
+                        acc[oc] = fma(xv, weight[(ulong(oc) * ulong(p.cin) + ulong(ic)) * ulong(ksz) + ulong(kidx)], acc[oc]);
+                    }
+                }
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+    if (ox < p.win && oy < p.hin) {
+        for (int oc = 0; oc < p.cout; ++oc) {
+            y[ulong(oc) * hw + ulong(oy) * ulong(p.win) + ulong(ox)] = acc[oc];
+        }
+    }
+}
+
+struct RadAceBnTransParams { int t_frames; int c_2d; int f_dim; };
+
+kernel void mtl_rad_ace_bn_add_transpose(
+    device const float* h2 [[buffer(0)]],
+    device const float* sc [[buffer(1)]],
+    device float* out [[buffer(2)]],
+    constant RadAceBnTransParams& p [[buffer(3)]],
+    uint gid [[thread_position_in_grid]])
+{
+    ulong tf = ulong(p.t_frames) * ulong(p.f_dim);
+    ulong tot = ulong(p.c_2d) * tf;
+    ulong idx = ulong(gid);
+    if (idx >= tot) return;
+    int ch = int(idx / tf);
+    ulong rem = idx - ulong(ch) * tf;
+    int ti = int(rem / ulong(p.f_dim));
+    int fi = int(rem - ulong(ti) * ulong(p.f_dim));
+    ulong src = (ulong(ti) * ulong(p.c_2d) + ulong(ch)) * ulong(p.f_dim) + ulong(fi);
+    out[idx] = h2[src] + sc[src];
+}

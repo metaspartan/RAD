@@ -2077,4 +2077,100 @@ int rad_attn_uni_ex(hipStream_t s, const float* q, const float* r, const float* 
 int rad_attn_multi_gated_flash_q8(hipStream_t s, const float* q, const float* r, const float* sinks, const float* rel_bias, const uint16_t* kc_pool, const uint16_t* vc_pool, const float* gate, const int* d_seq_ids, const int* d_positions, void* out_q8, int n_head, int n_head_kv, int dh, int d_rel, int rel_extent, int swa_window, int is_swa, int max_ctx, int n_users, int k_len) {
     return rad_attn_uni_ex(s, q, r, sinks, rel_bias, kc_pool, vc_pool, nullptr, nullptr, gate, d_positions, d_seq_ids, out_q8, n_head, n_head_kv, dh, d_rel, rel_extent, swa_window, is_swa, max_ctx, n_users * k_len, 0, 1, k_len);
 }
+
+struct RadAceSnakeParams { int c; int hw; };
+struct RadAcePhaseUpParams { int cout; int t; int f; int t_up; int f_up; int st; int sf; };
+struct RadAceKvRepParams { int seq; int n_heads; int n_kv_heads; int head_dim; };
+struct RadAceRevParams { int seq; int dim; };
+
+int rad_ace_snake_beta_2d(hipStream_t s, const float* x, const float* alpha, const float* inv_beta, float* y, int c, int hw) {
+    if (g_vae_amax_tag == y) g_vae_amax_tag = nullptr;
+    size_t tot = (size_t)c * (size_t)hw;
+    if (tot > 0) {
+        const void* bufs[4] = {x, alpha, inv_beta, y};
+        RadAceSnakeParams p{c, hw};
+        rad_mtl_dispatch(s, "mtl_rad_ace_snake_beta_2d", (uint32_t)((tot + 255u) / 256u), 1, 1, 256, 1, 1, bufs, 4, &p, sizeof(p));
+    }
+    return 0;
+}
+
+int rad_ace_phase_upsample_add(hipStream_t s, const float* h_up, const float* sc, const float* bias, float* out, int cout, int t, int f, int t_up, int f_up, int st, int sf) {
+    if (g_vae_amax_tag == out) g_vae_amax_tag = nullptr;
+    size_t tot = (size_t)cout * (size_t)(t * st) * (size_t)(f * sf);
+    if (tot > 0) {
+        const void* bufs[4] = {h_up, sc, bias, out};
+        RadAcePhaseUpParams p{cout, t, f, t_up, f_up, st, sf};
+        rad_mtl_dispatch(s, "mtl_rad_ace_phase_upsample_add", (uint32_t)((tot + 255u) / 256u), 1, 1, 256, 1, 1, bufs, 4, &p, sizeof(p));
+    }
+    return 0;
+}
+
+int rad_ace_kv_repeat(hipStream_t s, const float* src, float* dst, int seq, int n_heads, int n_kv_heads, int head_dim) {
+    size_t tot = (size_t)seq * (size_t)n_heads * (size_t)head_dim;
+    if (tot > 0) {
+        const void* bufs[2] = {src, dst};
+        RadAceKvRepParams p{seq, n_heads, n_kv_heads, head_dim};
+        rad_mtl_dispatch(s, "mtl_rad_ace_kv_repeat", (uint32_t)((tot + 255u) / 256u), 1, 1, 256, 1, 1, bufs, 2, &p, sizeof(p));
+    }
+    return 0;
+}
+
+int rad_ace_reverse_rows(hipStream_t s, const float* src, float* dst, int seq, int dim) {
+    size_t tot = (size_t)seq * (size_t)dim;
+    if (tot > 0) {
+        const void* bufs[2] = {src, dst};
+        RadAceRevParams p{seq, dim};
+        rad_mtl_dispatch(s, "mtl_rad_ace_reverse_rows", (uint32_t)((tot + 255u) / 256u), 1, 1, 256, 1, 1, bufs, 2, &p, sizeof(p));
+    }
+    return 0;
+}
+
+struct RadAceOrthoParams { int rows; int h; int max_init_rows; float ortho_eps; int use_ortho; int use_init_state; };
+struct RadAceRefinerParams { int audio_start; int audio_len; int seq; int q_stride; int n_heads; int head_dim; int n_keys; float scale; int reverse; };
+struct RadAceConvSmallParams { int cin; int cout; int hin; int win; int kh; int kw; int pad; int has_bias; };
+struct RadAceBnTransParams { int t_frames; int c_2d; int f_dim; };
+
+int rad_ace_orthoinj(hipStream_t s, float* x, float* write, const float* init_state, const float* scale, const float* decay, const int* d_pos, int rows, int h, int max_init_rows, float ortho_eps, int use_ortho, int use_init_state) {
+    if (rows > 0 && h > 0) {
+        const void* bufs[6] = {x, write, init_state ? init_state : x, scale ? scale : decay, decay, d_pos};
+        RadAceOrthoParams p{rows, h, max_init_rows, ortho_eps, use_ortho, use_init_state};
+        rad_mtl_dispatch(s, "mtl_rad_ace_orthoinj", (uint32_t)rows, 1, 1, 256, 1, 1, bufs, 6, &p, sizeof(p));
+    }
+    return 0;
+}
+
+int rad_ace_refiner_sdpa_add(hipStream_t s, float* dst_proj, const float* q_buf, const float* rf_key, const float* rf_val, int audio_start, int audio_len, int seq, int q_stride, int n_heads, int head_dim, int n_keys, float scale, int reverse) {
+    if (audio_len > 0 && n_heads > 0 && n_keys > 0) {
+        const void* bufs[4] = {dst_proj, q_buf, rf_key, rf_val};
+        RadAceRefinerParams p{audio_start, audio_len, seq, q_stride, n_heads, head_dim, n_keys, scale, reverse};
+        rad_mtl_dispatch(s, "mtl_rad_ace_refiner_sdpa_add", (uint32_t)n_heads, (uint32_t)audio_len, 1, 256, 1, 1, bufs, 4, &p, sizeof(p));
+    }
+    return 0;
+}
+
+int rad_ace_conv2d_small_cout(hipStream_t s, const float* x, const float* weight, const float* bias, float* y, int cin, int cout, int hin, int win, int kh, int kw, int pad) {
+    if (g_vae_amax_tag == y) g_vae_amax_tag = nullptr;
+    if (cout > 0 && cout <= 8 && hin > 0 && win > 0 && kh <= 7 && kw <= 7) {
+        const void* bufs[4] = {x, weight, bias ? bias : weight, y};
+        RadAceConvSmallParams p{cin, cout, hin, win, kh, kw, pad, bias != nullptr ? 1 : 0};
+        rad_mtl_dispatch(s, "mtl_rad_ace_conv2d_small_cout", (uint32_t)((win + 15) / 16), (uint32_t)((hin + 15) / 16), 1, 16, 16, 1, bufs, 4, &p, sizeof(p));
+        return 0;
+    }
+    return rad_vae_conv2d(s, x, weight, bias, y, cin, cout, hin, win, hin, win, kh, kw, 1, pad);
+}
+
+int rad_ace_conv2d(hipStream_t s, const float* x, const float* weight, const float* bias, float* y, int cin, int cout, int hin, int win, int hout, int wout, int kh, int kw, int stride, int pad) {
+    return rad_vae_conv2d(s, x, weight, bias, y, cin, cout, hin, win, hout, wout, kh, kw, stride, pad);
+}
+
+int rad_ace_bn_add_transpose(hipStream_t s, const float* h2, const float* sc, float* out, int t_frames, int c_2d, int f_dim) {
+    if (g_vae_amax_tag == out) g_vae_amax_tag = nullptr;
+    size_t tot = (size_t)t_frames * (size_t)c_2d * (size_t)f_dim;
+    if (tot > 0) {
+        const void* bufs[3] = {h2, sc, out};
+        RadAceBnTransParams p{t_frames, c_2d, f_dim};
+        rad_mtl_dispatch(s, "mtl_rad_ace_bn_add_transpose", (uint32_t)((tot + 255u) / 256u), 1, 1, 256, 1, 1, bufs, 3, &p, sizeof(p));
+    }
+    return 0;
+}
 }

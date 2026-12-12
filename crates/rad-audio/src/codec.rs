@@ -761,7 +761,7 @@ impl AudioCodec {
         }
         let (hop_samples, latent_dim) = match arch {
             AudioArch::StableAudio3 => (4096, 256),
-            AudioArch::YuE2 | AudioArch::AceStep15 => (1920, 64),
+            AudioArch::YuE2 | AudioArch::AceStep15 | AudioArch::AceMusicFlash => (1920, 64),
             AudioArch::MiniMaxMusic3 => (1280, 128),
             AudioArch::VoxCpm2 => (1920, 64),
             AudioArch::VibeVoice => (3200, 64),

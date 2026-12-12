@@ -18,6 +18,7 @@ pub enum AudioArch {
     StableAudio3,
     MagentaRealtime2,
     AceStep15,
+    AceMusicFlash,
     HeartMuLa,
     DiffRhythm2,
 }
@@ -38,6 +39,7 @@ impl AudioArch {
             Self::StableAudio3 => "stable-audio-3-medium",
             Self::MagentaRealtime2 => "magenta-realtime-2",
             Self::AceStep15 => "ace-step-1.5",
+            Self::AceMusicFlash => "ace-music-v1-flash",
             Self::HeartMuLa => "heartmula-3b",
             Self::DiffRhythm2 => "diffrhythm2",
         }
@@ -136,6 +138,7 @@ impl AudioConfig {
             AudioArch::StableAudio3 => "stable-audio-3",
             AudioArch::MagentaRealtime2 => "magenta-realtime-2",
             AudioArch::AceStep15 => "ace-step-1.5",
+            AudioArch::AceMusicFlash => "ace-music-v1-flash",
             AudioArch::HeartMuLa => "heartmula",
             AudioArch::DiffRhythm2 => "diffrhythm2",
         }
@@ -665,6 +668,42 @@ impl AudioConfig {
                 default_voice: "vocal".to_string(),
                 default_language: "en".to_string(),
             },
+            AudioArch::AceMusicFlash => Self {
+                arch,
+                modality: AudioModality::Music,
+                name: "ACE-Music-V1-Flash".to_string(),
+                sample_rate: 48000,
+                channels: 2,
+                frame_rate: 25.0,
+                num_codebooks: 1,
+                codebook_size: 32768,
+                hidden_size: 2048,
+                intermediate_size: 6144,
+                num_layers: 24,
+                num_heads: 8,
+                num_kv_heads: 2,
+                head_dim: 256,
+                pred_layers: 5,
+                pred_hidden: 2048,
+                pred_intermediate: 6144,
+                pred_heads: 16,
+                pred_kv_heads: 8,
+                pred_vocab: 32768,
+                talker_vocab: 281088,
+                latent_dim: 64,
+                patch_size: 1,
+                default_steps: 15,
+                default_guidance: 1.0,
+                timestep_shift: 1.0,
+                max_frames: 15000,
+                rope_theta: 10_000_000.0,
+                rms_eps: 1e-6,
+                voices,
+                languages,
+                styles,
+                default_voice: "vocal".to_string(),
+                default_language: "en".to_string(),
+            },
             AudioArch::HeartMuLa => Self {
                 arch,
                 modality: AudioModality::Music,
@@ -763,7 +802,10 @@ impl AudioConfig {
                 .and_then(|x| x.as_str())
                 .unwrap_or("")
                 .to_ascii_lowercase();
-            if mt == "libra-tts" || mt == "libra_tts" {
+            let mname = v["model"].as_str().unwrap_or("").to_ascii_lowercase();
+            if mname.contains("ace-music") || (base.join("lm").is_dir() && base.join("dit").is_dir() && base.join("decoder").is_dir()) {
+                AudioArch::AceMusicFlash
+            } else if mt == "libra-tts" || mt == "libra_tts" {
                 AudioArch::LibraTts
             } else if mt == "qwen3_tts" || cls.contains("qwen3tts") {
                 AudioArch::Qwen3Tts
@@ -829,6 +871,11 @@ impl AudioConfig {
             AudioArch::MiniMaxMusic3
         } else if path_low.contains("stable-audio") {
             AudioArch::StableAudio3
+        } else if (base.join("lm").is_dir() && base.join("dit").is_dir() && base.join("decoder").is_dir())
+            || path_low.contains("ace-music")
+            || path_low.contains("acemusic")
+        {
+            AudioArch::AceMusicFlash
         } else if path_low.contains("ace-step") || path_low.contains("acestep") {
             AudioArch::AceStep15
         } else if path_low.contains("heartmula") {

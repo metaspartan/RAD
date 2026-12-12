@@ -901,6 +901,83 @@ extern "C" __global__ void rocm_vae_im2col_3x3_i8_k(const float* __restrict__ x,
     }
 }
 
+extern "C" __global__ void rocm_vae_im2col_small_i8_k(
+    const float* __restrict__ x, const float* __restrict__ amax_hw,
+    int8_t* __restrict__ xi8, float* __restrict__ sx,
+    int cin, int hin, int win, int wout, int kh, int kw, int pad, int y0, int k_raw, int k_pad)
+{
+    int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31;
+    int ox0 = blockIdx.x * 32, oy = y0 + blockIdx.y;
+    int n_px = min(32, wout - ox0);
+    int p0 = blockIdx.y * wout + ox0;
+    size_t hw = (size_t)hin * (size_t)win;
+    int khw = kh * kw;
+    int halo_w = 32 + kw - 1;
+    __shared__ float sm_r[4][3][36];
+    __shared__ int8_t sm_t[32][48];
+    __shared__ float sm_inv[32];
+    if (warp == 0) {
+        for (int r = 0; r < kh; ++r) {
+            int iy = oy + r - pad;
+            bool vy = (iy >= 0 && iy < hin);
+            const float* rp = vy ? (amax_hw + (size_t)iy * (size_t)win) : nullptr;
+            for (int j = lane; j < halo_w; j += 32) {
+                int ix = ox0 - pad + j;
+                sm_r[0][r][j] = (vy && ix >= 0 && ix < win) ? rp[ix] : 0.0f;
+            }
+        }
+    }
+    __syncthreads();
+    if (warp == 0) {
+        float g = 0.0f;
+        for (int r = 0; r < kh; ++r) {
+            for (int c = 0; c < kw; ++c) {
+                g = fmaxf(g, sm_r[0][r][lane + c]);
+            }
+        }
+        if (lane < n_px) sx[p0 + lane] = g * (1.0f / 127.0f);
+        sm_inv[lane] = (g > 1e-8f) ? (127.0f / g) : 0.0f;
+    }
+    __syncthreads();
+    float inv = sm_inv[lane];
+    for (int c0 = 0; c0 < cin; c0 += 4) {
+        int ci = c0 + warp;
+        if (ci < cin) {
+            size_t cb = (size_t)ci * hw;
+            for (int r = 0; r < kh; ++r) {
+                int iy = oy + r - pad;
+                bool vy = (iy >= 0 && iy < hin);
+                const float* rp = vy ? (x + cb + (size_t)iy * (size_t)win) : nullptr;
+                for (int j = lane; j < halo_w; j += 32) {
+                    int ix = ox0 - pad + j;
+                    sm_r[warp][r][j] = (vy && ix >= 0 && ix < win) ? rp[ix] : 0.0f;
+                }
+            }
+            int base = warp * khw;
+            for (int r = 0; r < kh; ++r) {
+                for (int c = 0; c < kw; ++c) {
+                    int q = __float2int_rn(sm_r[warp][r][lane + c] * inv);
+                    sm_t[lane][base + r * kw + c] = (int8_t)(q > 127 ? 127 : (q < -127 ? -127 : q));
+                }
+            }
+        }
+        __syncthreads();
+        int n_k = min(4, cin - c0) * khw;
+        int k_off = c0 * khw;
+        for (int px = warp; px < n_px; px += 4) {
+            int8_t* dst = xi8 + (size_t)(p0 + px) * (size_t)k_pad + k_off;
+            for (int j = lane; j < n_k; j += 32) dst[j] = sm_t[px][j];
+        }
+        __syncthreads();
+    }
+    if (k_pad > k_raw) {
+        for (int px = warp; px < n_px; px += 4) {
+            int8_t* dst = xi8 + (size_t)(p0 + px) * (size_t)k_pad;
+            for (int k = k_raw + lane; k < k_pad; k += 32) dst[k] = 0;
+        }
+    }
+}
+
 extern "C" __global__ void rocm_gemm_w8a8_wmma128_vae_chw_k(
     const int8_t* __restrict__ W_i8, const int8_t* __restrict__ X_i8,
     const float* __restrict__ sw, const float* __restrict__ sx,
@@ -1304,9 +1381,13 @@ extern "C" void rad_rocm_vae_invalidate_amax(const void* ptr) {
     if (ptr == nullptr || ptr == g_rocm_vae_amax_tag) g_rocm_vae_amax_tag = nullptr;
 }
 
-int rad_rocm_vae_conv2d_w8a8(hipStream_t s, const float* x, const float* weight, const float* bias, float* y, int cin, int cout, int hin, int win, int hout, int wout, int kh, int kw, int stride, int pad) {
-    int no_vae_w8 = rocm_w8_disabled();
-    if (no_vae_w8) return 0;
+int rad_rocm_vae_conv2d_w8a8_ex(hipStream_t s, const float* x, const float* weight, const float* bias, float* y, int cin, int cout, int hin, int win, int hout, int wout, int kh, int kw, int stride, int pad, int force_w8) {
+    if (force_w8) {
+        const char* no_w8 = getenv("RAD_NO_W8A8");
+        if (no_w8 && no_w8[0] != '0') return 0;
+    } else if (rocm_w8_disabled()) {
+        return 0;
+    }
     int k_raw = cin * kh * kw;
     if (cout < 64 || (cout & 15) != 0 || (hout * wout) < 256 || k_raw < 128) return 0;
     int k_pad = (k_raw + 31) & ~31;
@@ -1346,7 +1427,8 @@ int rad_rocm_vae_conv2d_w8a8(hipStream_t s, const float* x, const float* weight,
         g_rocm_vae_sx_cap = max_pix;
     }
     bool fast_3x3 = (kh == 3 && kw == 3 && stride == 1 && pad == 1);
-    if (fast_3x3) {
+    bool fast_small = (!fast_3x3 && kh >= 1 && kh <= 3 && kw >= 1 && kw <= 4 && stride == 1 && pad >= 0 && pad <= 1);
+    if (fast_3x3 || fast_small) {
         size_t in_hw = (size_t)hin * (size_t)win;
         bool amax_hit = (g_rocm_vae_amax_tag == x && g_rocm_vae_amax_hw == in_hw && g_rocm_vae_amax != nullptr);
         if (!amax_hit) {
@@ -1366,6 +1448,8 @@ int rad_rocm_vae_conv2d_w8a8(hipStream_t s, const float* x, const float* weight,
         int spix = sh * wout;
         if (fast_3x3) {
             rocm_vae_im2col_3x3_i8_k<<<dim3((wout + 31) / 32, sh), dim3(128), 0, s>>>(x, g_rocm_vae_amax, g_rocm_vae_xi8, g_rocm_vae_sx, cin, hin, win, wout, y0, k_raw, k_pad);
+        } else if (fast_small) {
+            rocm_vae_im2col_small_i8_k<<<dim3((wout + 31) / 32, sh), dim3(128), 0, s>>>(x, g_rocm_vae_amax, g_rocm_vae_xi8, g_rocm_vae_sx, cin, hin, win, wout, kh, kw, pad, y0, k_raw, k_pad);
         } else {
             rocm_vae_im2col_i8_k<<<spix, 128, 0, s>>>(x, g_rocm_vae_xi8, g_rocm_vae_sx, cin, hin, win, wout, kh, kw, stride, pad, y0, spix, k_raw, k_pad);
         }
@@ -1374,6 +1458,10 @@ int rad_rocm_vae_conv2d_w8a8(hipStream_t s, const float* x, const float* weight,
     }
     if (g_rocm_vae_amax_tag == y) g_rocm_vae_amax_tag = nullptr;
     return 1;
+}
+
+int rad_rocm_vae_conv2d_w8a8(hipStream_t s, const float* x, const float* weight, const float* bias, float* y, int cin, int cout, int hin, int win, int hout, int wout, int kh, int kw, int stride, int pad) {
+    return rad_rocm_vae_conv2d_w8a8_ex(s, x, weight, bias, y, cin, cout, hin, win, hout, wout, kh, kw, stride, pad, 0);
 }
 
 int rad_rocm_gemm_q4_w8a8(hipStream_t s, const uint8_t* W, const void* Xq, float* Y, int n, int k, int B) {

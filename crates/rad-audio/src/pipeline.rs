@@ -1,3 +1,4 @@
+use crate::ace_music_flash::{AceMusicFlashEngine, AceMusicFlashParams};
 use crate::config::{AudioArch, AudioConfig, AudioFormat, AudioModality};
 use crate::minimax_music3::{MiniMaxMusic3Engine, MiniMaxMusic3Params};
 use crate::music::{MusicEngine, MusicParams};
@@ -75,6 +76,7 @@ enum LoadedAudioBackend {
     Libra(LibraTtsEngine),
     VoxCpm2(VoxCpm2Engine),
     MiniMaxMusic3(MiniMaxMusic3Engine),
+    AceMusicFlash(AceMusicFlashEngine),
     Tts(GenericTtsEngine),
     Music(MusicEngine),
 }
@@ -133,6 +135,15 @@ impl AudioPipeline {
                 let eng = MiniMaxMusic3Engine::load(&base, cfg.clone(), stream)?;
                 cfg = eng.cfg.clone();
                 LoadedAudioBackend::MiniMaxMusic3(eng)
+            }
+            AudioArch::AceMusicFlash
+                if base.join("lm").is_dir()
+                    && base.join("dit").is_dir()
+                    && base.join("decoder").is_dir() =>
+            {
+                let eng = AceMusicFlashEngine::load(&base, cfg.clone(), stream)?;
+                cfg = eng.cfg.clone();
+                LoadedAudioBackend::AceMusicFlash(eng)
             }
             _ if cfg.modality == AudioModality::Speech => {
                 LoadedAudioBackend::Tts(GenericTtsEngine::load(model_path, cfg.clone(), stream)?)
@@ -220,6 +231,21 @@ impl AudioPipeline {
                     ar_cfg_scale: 1.5,
                     top_k: req.top_k.unwrap_or(50),
                     seed,
+                };
+                eng.generate(&p)?
+            }
+            LoadedAudioBackend::AceMusicFlash(eng) => {
+                let use_abc = std::env::var("RAD_ACE_ABC")
+                    .map(|v| v != "0" && !v.eq_ignore_ascii_case("false"))
+                    .unwrap_or(true);
+                let p = AceMusicFlashParams {
+                    prompt: &req.input,
+                    lyrics: req.lyrics.as_deref(),
+                    duration_seconds: req.duration_seconds,
+                    bpm: req.bpm,
+                    steps: req.steps.unwrap_or(self.cfg.default_steps),
+                    seed,
+                    use_abc,
                 };
                 eng.generate(&p)?
             }
@@ -314,7 +340,7 @@ mod tests {
             AudioArch::LibraTts, AudioArch::Qwen3Tts, AudioArch::VoxCpm2, AudioArch::FishDrama3,
             AudioArch::Kokoro82M, AudioArch::OmniVoice, AudioArch::Chatterbox, AudioArch::VibeVoice,
             AudioArch::YuE2, AudioArch::MiniMaxMusic3, AudioArch::StableAudio3, AudioArch::MagentaRealtime2,
-            AudioArch::AceStep15, AudioArch::HeartMuLa, AudioArch::DiffRhythm2,
+            AudioArch::AceStep15, AudioArch::AceMusicFlash, AudioArch::HeartMuLa, AudioArch::DiffRhythm2,
         ];
         for a in all {
             let c = AudioConfig::for_arch(a);

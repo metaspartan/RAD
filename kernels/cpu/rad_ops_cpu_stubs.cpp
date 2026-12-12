@@ -9,6 +9,15 @@
 extern "C" {
 RAD_API int hipMemcpyPeerAsync(void* dst, int, const void* src, int, size_t n, void*) { if (n > 0) std::memcpy(dst, src, n); return 0; }
 RAD_API int hipSetDeviceFlags(unsigned int) { return 0; }
+RAD_API int rad_ace_bn_add_transpose() { return 1; }
+RAD_API int rad_ace_conv2d() { return 1; }
+RAD_API int rad_ace_conv2d_small_cout() { return 1; }
+RAD_API int rad_ace_kv_repeat() { return 1; }
+RAD_API int rad_ace_orthoinj() { return 1; }
+RAD_API int rad_ace_phase_upsample_add() { return 1; }
+RAD_API int rad_ace_refiner_sdpa_add() { return 1; }
+RAD_API int rad_ace_reverse_rows() { return 1; }
+RAD_API int rad_ace_snake_beta_2d() { return 1; }
 RAD_API int rad_attn_b8_flash_q8_q8kv() { return 1; }
 RAD_API int rad_attn_batch_gated() { return 1; }
 RAD_API int rad_attn_batch_gated_flash() { return 1; }

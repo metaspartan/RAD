@@ -1884,6 +1884,7 @@ dependencies = [
  "base64 0.22.1",
  "rad-core",
  "rad-hip",
+ "rayon",
  "serde",
  "serde_json",
  "tokenizers",

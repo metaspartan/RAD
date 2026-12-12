@@ -1,3 +1,6 @@
+pub mod ace_music_decoder;
+pub mod ace_music_dit;
+pub mod ace_music_flash;
 pub mod codec;
 pub mod config;
 pub mod minimax_music3;

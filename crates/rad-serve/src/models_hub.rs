@@ -676,6 +676,18 @@ pub(crate) const MODEL_REGISTRY: &[ModelAliasEntry] = &[
         description: "ACE-Step v1.5 Turbo 8-step hybrid LM + DiT stereo 48kHz music generator",
     },
     ModelAliasEntry {
+        name: "ace-music-v1-flash",
+        aliases: &["ace-music", "ace-music-flash", "acemusic", "acemusic-flash"],
+        modality: ModelModality::Audio,
+        repo: "ACE-Music/ACE-Music-V1-Flash",
+        files: &[],
+        primary_file: None,
+        companion_repo: None,
+        companion_dir: None,
+        prefer_q8: false,
+        description: "ACE-Music V1 Flash Looped Qwen3.5 LM + DSpark + Bidirectional DiT + EAR-VAE2 48kHz stereo music generator",
+    },
+    ModelAliasEntry {
         name: "heartmula-3b",
         aliases: &["heartmula", "heart-mula"],
         modality: ModelModality::Audio,

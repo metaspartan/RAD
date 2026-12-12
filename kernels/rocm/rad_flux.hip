@@ -1401,6 +1401,7 @@ int rad_vae_dup_up2x_add(hipStream_t s, const float* x, float* y, int c_in, int 
 }
 extern "C" void rad_rocm_invalidate_xi8(const void* xq);
 extern "C" int rad_rocm_vae_conv2d_w8a8(hipStream_t s, const float* x, const float* weight, const float* bias, float* y, int cin, int cout, int hin, int win, int hout, int wout, int kh, int kw, int stride, int pad);
+extern "C" int rad_rocm_vae_conv2d_w8a8_ex(hipStream_t s, const float* x, const float* weight, const float* bias, float* y, int cin, int cout, int hin, int win, int hout, int wout, int kh, int kw, int stride, int pad, int force_w8);
 extern "C" int rad_rocm_vae_gn_apply_amax_try(hipStream_t s, const float* x, const float* w, const float* b, const float2* stats, float* y, int c, int hw, int groups, float eps, int do_silu);
 extern "C" void rad_rocm_vae_invalidate_amax(const void* ptr);
 
@@ -1537,8 +1538,310 @@ int rad_vae_bn_unpatchify(hipStream_t s, const float* latents_seq, const float* 
     rad_vae_bn_unpatchify_k<<<dim3((lw * 2 + 15) / 16, (lh * 2 + 15) / 16, c_lat), dim3(16, 16), 0, s>>>(latents_seq, bn_mean, bn_var, out, c_lat, lh, lw, eps);
     return 0;
 }
+extern "C" __global__ void rad_ace_snake_beta_2d_k(
+    const float* __restrict__ x, const float* __restrict__ alpha, const float* __restrict__ inv_beta,
+    float* __restrict__ y, int rows, int f_dim)
+{
+    size_t idx = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
+    size_t tot = (size_t)rows * (size_t)f_dim;
+    if (idx >= tot) return;
+    int fi = (int)(idx % (size_t)f_dim);
+    float v = x[idx];
+    float s = __sinf(v * alpha[fi]);
+    y[idx] = fmaf(s * s, inv_beta[fi], v);
+}
+
+extern "C" __global__ void rad_ace_phase_upsample_add_k(
+    const float* __restrict__ h_up, const float* __restrict__ sc, const float* __restrict__ bias,
+    float* __restrict__ out, int cout, int t, int f, int t_up, int f_up, int st, int sf)
+{
+    int t_out = t * st;
+    int f_out = f * sf;
+    size_t hw_out = (size_t)t_out * (size_t)f_out;
+    size_t idx = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
+    size_t tot = (size_t)cout * hw_out;
+    if (idx >= tot) return;
+    int co = (int)(idx / hw_out);
+    size_t rem = idx - (size_t)co * hw_out;
+    int yo = (int)(rem / (size_t)f_out);
+    int xo = (int)(rem - (size_t)yo * (size_t)f_out);
+    int off_t = (st > 1) ? (st >> 1) : 0;
+    int off_f = (sf > 1) ? (sf >> 1) : 0;
+    int yt_full = yo + off_t;
+    int xf_full = xo + off_f;
+    int ti = yt_full / st;
+    int slot_t = yt_full - ti * st;
+    int fi = xf_full / sf;
+    int slot_f = xf_full - fi * sf;
+    int ch_src = (co * st + slot_t) * sf + slot_f;
+    size_t hw_up = (size_t)t_up * (size_t)f_up;
+    size_t hw_sc = (size_t)t * (size_t)f;
+    float v_up = h_up[(size_t)ch_src * hw_up + (size_t)ti * (size_t)f_up + (size_t)fi];
+    float v_sc = sc[(size_t)co * hw_sc + (size_t)(yo / st) * (size_t)f + (size_t)(xo / sf)];
+    out[idx] = v_up + v_sc + bias[co];
+}
+
+extern "C" __global__ void rad_ace_kv_repeat_k(
+    const float* __restrict__ src, float* __restrict__ dst,
+    int seq, int n_heads, int n_kv_heads, int head_dim)
+{
+    size_t idx = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
+    size_t q_dim = (size_t)n_heads * (size_t)head_dim;
+    size_t tot = (size_t)seq * q_dim;
+    if (idx >= tot) return;
+    int t = (int)(idx / q_dim);
+    int rem = (int)(idx - (size_t)t * q_dim);
+    int h = rem / head_dim;
+    int d = rem - h * head_dim;
+    int rep = n_heads / n_kv_heads;
+    int kh = h / rep;
+    dst[idx] = src[((size_t)t * (size_t)n_kv_heads + (size_t)kh) * (size_t)head_dim + (size_t)d];
+}
+
+extern "C" __global__ void rad_ace_reverse_rows_k(
+    const float* __restrict__ src, float* __restrict__ dst, int seq, int dim)
+{
+    size_t idx = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
+    size_t tot = (size_t)seq * (size_t)dim;
+    if (idx >= tot) return;
+    int r = (int)(idx / (size_t)dim);
+    int c = (int)(idx - (size_t)r * (size_t)dim);
+    dst[idx] = src[(size_t)(seq - 1 - r) * (size_t)dim + (size_t)c];
+}
+
+extern "C" __global__ void rad_ace_orthoinj_k(
+    float* __restrict__ x, float* __restrict__ write,
+    const float* __restrict__ init_state, const float* __restrict__ scale,
+    const float* __restrict__ decay, const int* __restrict__ d_pos,
+    int rows, int h, int max_init_rows, float ortho_eps, int use_ortho, int use_init_state)
+{
+    int r = (int)blockIdx.x;
+    if (r >= rows) return;
+    int tid = (int)threadIdx.x;
+    int p = 0;
+    if (use_init_state != 0) {
+        p = d_pos[r];
+        if (p < 0) p = 0;
+        if (p >= max_init_rows) p = max_init_rows - 1;
+    }
+    size_t row_off = (size_t)r * (size_t)h;
+    size_t st_off = (size_t)p * (size_t)h;
+    float va = 0.0f;
+    float aa = 0.0f;
+    for (int i = tid; i < h; i += 256) {
+        float w = write[row_off + i];
+        if (use_init_state != 0) {
+            w *= scale[i];
+            write[row_off + i] = w;
+        }
+        float st = (use_init_state != 0) ? init_state[st_off + i] : x[row_off + i];
+        float ret = st * decay[i];
+        va = fmaf(ret, w, va);
+        aa = fmaf(w, w, aa);
+    }
+    __shared__ float sm_va[256];
+    __shared__ float sm_aa[256];
+    sm_va[tid] = va;
+    sm_aa[tid] = aa;
+    __syncthreads();
+    for (int off = 128; off > 0; off >>= 1) {
+        if (tid < off) {
+            sm_va[tid] += sm_va[tid + off];
+            sm_aa[tid] += sm_aa[tid + off];
+        }
+        __syncthreads();
+    }
+    float coeff = (use_ortho != 0) ? (sm_va[0] / (sm_aa[0] + ortho_eps)) : 0.0f;
+    for (int i = tid; i < h; i += 256) {
+        float w = write[row_off + i];
+        float st = (use_init_state != 0) ? init_state[st_off + i] : x[row_off + i];
+        x[row_off + i] = fmaf(-coeff, w, st * decay[i]) + w;
+    }
+}
+
+extern "C" __global__ void rad_ace_refiner_sdpa_add_k(
+    float* __restrict__ dst_proj, const float* __restrict__ q_buf,
+    const float* __restrict__ rf_key, const float* __restrict__ rf_val,
+    int audio_start, int audio_len, int seq, int q_stride,
+    int n_heads, int head_dim, int n_keys, float scale, int reverse)
+{
+    int hi = (int)blockIdx.x;
+    int ai = (int)blockIdx.y;
+    if (hi >= n_heads || ai >= audio_len) return;
+    int tid = (int)threadIdx.x;
+    int pos = audio_start + ai;
+    int src_t = (reverse != 0) ? (seq - 1 - pos) : pos;
+    int h_dim = n_heads * head_dim;
+    int q_off = hi * head_dim;
+    float qv = (tid < head_dim) ? q_buf[(size_t)src_t * (size_t)q_stride + (size_t)(q_off + tid)] : 0.0f;
+    float inv_sqrt = rsqrtf((float)head_dim);
+    int nk = (n_keys < 64) ? n_keys : 64;
+    __shared__ float sm_red[256];
+    __shared__ float sm_prob[64];
+    for (int ki = 0; ki < nk; ++ki) {
+        float kv = (tid < head_dim) ? rf_key[(size_t)ki * (size_t)h_dim + (size_t)(q_off + tid)] : 0.0f;
+        sm_red[tid] = qv * kv;
+        __syncthreads();
+        for (int off = 128; off > 0; off >>= 1) {
+            if (tid < off) sm_red[tid] += sm_red[tid + off];
+            __syncthreads();
+        }
+        if (tid == 0) sm_prob[ki] = sm_red[0] * inv_sqrt;
+        __syncthreads();
+    }
+    if (tid == 0) {
+        float mx = -1e30f;
+        for (int ki = 0; ki < nk; ++ki) mx = fmaxf(mx, sm_prob[ki]);
+        float denom = 0.0f;
+        for (int ki = 0; ki < nk; ++ki) {
+            float e = expf(sm_prob[ki] - mx);
+            sm_prob[ki] = e;
+            denom += e;
+        }
+        float inv_d = 1.0f / fmaxf(denom, 1e-12f);
+        for (int ki = 0; ki < nk; ++ki) sm_prob[ki] *= inv_d;
+    }
+    __syncthreads();
+    if (tid < head_dim) {
+        float acc = 0.0f;
+        for (int ki = 0; ki < nk; ++ki) {
+            acc = fmaf(sm_prob[ki], rf_val[(size_t)ki * (size_t)h_dim + (size_t)(q_off + tid)], acc);
+        }
+        dst_proj[(size_t)pos * (size_t)h_dim + (size_t)(q_off + tid)] += scale * acc;
+    }
+}
+
+extern "C" __global__ void rad_ace_conv2d_small_cout_k(
+    const float* __restrict__ x, const float* __restrict__ weight, const float* __restrict__ bias,
+    float* __restrict__ y, int cin, int cout, int hin, int win, int kh, int kw, int pad)
+{
+    int tx = (int)threadIdx.x;
+    int ty = (int)threadIdx.y;
+    int ox0 = (int)blockIdx.x * 16;
+    int oy0 = (int)blockIdx.y * 16;
+    int ox = ox0 + tx;
+    int oy = oy0 + ty;
+    int th = 16 + kh - 1;
+    int tw = 16 + kw - 1;
+    __shared__ float sm_x[22 * 22];
+    float acc[8];
+    for (int oc = 0; oc < cout; ++oc) acc[oc] = bias ? bias[oc] : 0.0f;
+    size_t hw = (size_t)hin * (size_t)win;
+    int ksz = kh * kw;
+    int t_tot = th * tw;
+    int tid = ty * 16 + tx;
+    for (int ic = 0; ic < cin; ++ic) {
+        size_t xc = (size_t)ic * hw;
+        for (int idx = tid; idx < t_tot; idx += 256) {
+            int sy = idx / tw;
+            int sx = idx - sy * tw;
+            int iy = oy0 - pad + sy;
+            int ix = ox0 - pad + sx;
+            sm_x[idx] = (iy >= 0 && iy < hin && ix >= 0 && ix < win) ? x[xc + (size_t)iy * (size_t)win + (size_t)ix] : 0.0f;
+        }
+        __syncthreads();
+        if (ox < win && oy < hin) {
+            for (int ky = 0; ky < kh; ++ky) {
+                int srow = (ty + ky) * tw + tx;
+                for (int kx = 0; kx < kw; ++kx) {
+                    float xv = sm_x[srow + kx];
+                    int kidx = ky * kw + kx;
+                    for (int oc = 0; oc < cout; ++oc) {
+                        acc[oc] = fmaf(xv, weight[((size_t)oc * (size_t)cin + (size_t)ic) * (size_t)ksz + (size_t)kidx], acc[oc]);
+                    }
+                }
+            }
+        }
+        __syncthreads();
+    }
+    if (ox < win && oy < hin) {
+        for (int oc = 0; oc < cout; ++oc) {
+            y[(size_t)oc * hw + (size_t)oy * (size_t)win + (size_t)ox] = acc[oc];
+        }
+    }
+}
+
+extern "C" __global__ void rad_ace_bn_add_transpose_k(
+    const float* __restrict__ h2, const float* __restrict__ sc, float* __restrict__ out,
+    int t_frames, int c_2d, int f_dim)
+{
+    size_t idx = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
+    size_t tf = (size_t)t_frames * (size_t)f_dim;
+    size_t tot = (size_t)c_2d * tf;
+    if (idx >= tot) return;
+    int ch = (int)(idx / tf);
+    size_t rem = idx - (size_t)ch * tf;
+    int ti = (int)(rem / (size_t)f_dim);
+    int fi = (int)(rem - (size_t)ti * (size_t)f_dim);
+    size_t src = ((size_t)ti * (size_t)c_2d + (size_t)ch) * (size_t)f_dim + (size_t)fi;
+    out[idx] = h2[src] + sc[src];
+}
+
 int rad_vae_patchify_bn(hipStream_t s, const float* latents, const float* bn_mean, const float* bn_var, float* out_seq, int c_lat, int lh, int lw, float eps) {
     rad_vae_patchify_bn_k<<<dim3((lw * 2 + 15) / 16, (lh * 2 + 15) / 16, c_lat), dim3(16, 16), 0, s>>>(latents, bn_mean, bn_var, out_seq, c_lat, lh, lw, eps);
+    return 0;
+}
+int rad_ace_snake_beta_2d(hipStream_t s, const float* x, const float* alpha, const float* inv_beta, float* y, int c, int hw) {
+    rad_rocm_vae_invalidate_amax(y);
+    size_t tot = (size_t)c * (size_t)hw;
+    if (tot > 0) {
+        rad_ace_snake_beta_2d_k<<<dim3((unsigned int)((tot + 255u) / 256u)), dim3(256), 0, s>>>(x, alpha, inv_beta, y, c, hw);
+    }
+    return 0;
+}
+int rad_ace_phase_upsample_add(hipStream_t s, const float* h_up, const float* sc, const float* bias, float* out, int cout, int t, int f, int t_up, int f_up, int st, int sf) {
+    rad_rocm_vae_invalidate_amax(out);
+    size_t tot = (size_t)cout * (size_t)(t * st) * (size_t)(f * sf);
+    if (tot > 0) {
+        rad_ace_phase_upsample_add_k<<<dim3((unsigned int)((tot + 255u) / 256u)), dim3(256), 0, s>>>(h_up, sc, bias, out, cout, t, f, t_up, f_up, st, sf);
+    }
+    return 0;
+}
+int rad_ace_kv_repeat(hipStream_t s, const float* src, float* dst, int seq, int n_heads, int n_kv_heads, int head_dim) {
+    size_t tot = (size_t)seq * (size_t)n_heads * (size_t)head_dim;
+    if (tot > 0) {
+        rad_ace_kv_repeat_k<<<dim3((unsigned int)((tot + 255u) / 256u)), dim3(256), 0, s>>>(src, dst, seq, n_heads, n_kv_heads, head_dim);
+    }
+    return 0;
+}
+int rad_ace_reverse_rows(hipStream_t s, const float* src, float* dst, int seq, int dim) {
+    size_t tot = (size_t)seq * (size_t)dim;
+    if (tot > 0) {
+        rad_ace_reverse_rows_k<<<dim3((unsigned int)((tot + 255u) / 256u)), dim3(256), 0, s>>>(src, dst, seq, dim);
+    }
+    return 0;
+}
+int rad_ace_orthoinj(hipStream_t s, float* x, float* write, const float* init_state, const float* scale, const float* decay, const int* d_pos, int rows, int h, int max_init_rows, float ortho_eps, int use_ortho, int use_init_state) {
+    if (rows > 0 && h > 0) {
+        rad_ace_orthoinj_k<<<dim3((unsigned int)rows), dim3(256), 0, s>>>(x, write, init_state, scale, decay, d_pos, rows, h, max_init_rows, ortho_eps, use_ortho, use_init_state);
+    }
+    return 0;
+}
+int rad_ace_refiner_sdpa_add(hipStream_t s, float* dst_proj, const float* q_buf, const float* rf_key, const float* rf_val, int audio_start, int audio_len, int seq, int q_stride, int n_heads, int head_dim, int n_keys, float scale, int reverse) {
+    if (audio_len > 0 && n_heads > 0 && n_keys > 0) {
+        rad_ace_refiner_sdpa_add_k<<<dim3((unsigned int)n_heads, (unsigned int)audio_len), dim3(256), 0, s>>>(dst_proj, q_buf, rf_key, rf_val, audio_start, audio_len, seq, q_stride, n_heads, head_dim, n_keys, scale, reverse);
+    }
+    return 0;
+}
+int rad_ace_conv2d_small_cout(hipStream_t s, const float* x, const float* weight, const float* bias, float* y, int cin, int cout, int hin, int win, int kh, int kw, int pad) {
+    rad_rocm_vae_invalidate_amax(y);
+    if (cout > 0 && cout <= 8 && hin > 0 && win > 0 && kh <= 7 && kw <= 7) {
+        rad_ace_conv2d_small_cout_k<<<dim3((unsigned int)((win + 15) / 16), (unsigned int)((hin + 15) / 16)), dim3(16, 16), 0, s>>>(x, weight, bias, y, cin, cout, hin, win, kh, kw, pad);
+        return 0;
+    }
+    return rad_vae_conv2d(s, x, weight, bias, y, cin, cout, hin, win, hin, win, kh, kw, 1, pad);
+}
+int rad_ace_conv2d(hipStream_t s, const float* x, const float* weight, const float* bias, float* y, int cin, int cout, int hin, int win, int hout, int wout, int kh, int kw, int stride, int pad) {
+    rad_rocm_set_flux_mode(0);
+    if (rad_rocm_vae_conv2d_w8a8_ex(s, x, weight, bias, y, cin, cout, hin, win, hout, wout, kh, kw, stride, pad, 1)) return 0;
+    return rad_vae_conv2d(s, x, weight, bias, y, cin, cout, hin, win, hout, wout, kh, kw, stride, pad);
+}
+int rad_ace_bn_add_transpose(hipStream_t s, const float* h2, const float* sc, float* out, int t_frames, int c_2d, int f_dim) {
+    rad_rocm_vae_invalidate_amax(out);
+    size_t tot = (size_t)t_frames * (size_t)c_2d * (size_t)f_dim;
+    if (tot > 0) {
+        rad_ace_bn_add_transpose_k<<<dim3((unsigned int)((tot + 255u) / 256u)), dim3(256), 0, s>>>(h2, sc, out, t_frames, c_2d, f_dim);
+    }
     return 0;
 }
 
