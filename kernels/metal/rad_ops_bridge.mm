@@ -447,7 +447,7 @@ int rad_bf16_to_f32(hipStream_t s, const uint16_t* src, float* dst, size_t n) {
     return 0;
 }
 int rad_quantize_q8_1(hipStream_t s, const float* x, void* y, int k, int b) {
-    if ((g_flux_i8_mode > 0 || (g_flux_i8_mode < 0 && prefill_i8_enabled() && b >= 512 && (k & 127) == 0)) && rad_mtl_has_nax() && b >= 128 && (k & 63) == 0 && (!g_tp_q4.empty() || !g_q8_to_tp_cache.empty())) {
+    if ((g_flux_i8_mode > 0 || (g_flux_i8_mode < 0 && prefill_i8_enabled() && b >= 512 && (k & 127) == 0)) && rad_mtl_has_nax() && b >= 128 && (k & 63) == 0 && rad_mtl_has_tp_q4()) {
         void* exi8 = nullptr;
         void* esx = nullptr;
         if (g_flux_i8_mode > 0 && rad_mtl_try_consume_adaln_i8(x, k, b, &exi8, &esx)) {

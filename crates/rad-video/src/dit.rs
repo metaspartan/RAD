@@ -5,7 +5,7 @@ use rad_core::weights::{dev_alloc, dev_copy_from, dev_copy_to_host, upload_f32, 
 use rad_hip::{DevBuf, HipStream};
 use std::path::Path;
 use std::time::Instant;
-use crate::config::{res_multistep_step, time_shift_sigma, time_shift_slope, H3TransformerConfig, H3_FRAME_PER_TOKEN, H3_FRAME_RESCALE};
+use crate::config::{res_multistep_step, time_shift_sigma, H3TransformerConfig, H3_FRAME_PER_TOKEN, H3_FRAME_RESCALE};
 use crate::vae::build_head_split_half_perm;
 
 fn hash_f32_slice(data: &[f32]) -> u64 {
@@ -380,6 +380,23 @@ pub fn build_h3_av_rope_3d(
                     }
                 }
                 rotary_time += 1.0;
+            }
+        } else if cond_ft == 2 {
+            let mut total_span = 0.0f64;
+            for ti in 0..f_lat {
+                total_span += H3_FRAME_RESCALE * (H3_FRAME_PER_TOKEN[ti % 5] as f64);
+            }
+            let last_t = rotary_time + total_span - H3_FRAME_RESCALE;
+            for (ci, &t_val) in [rotary_time, last_t].iter().enumerate() {
+                let _ = ci;
+                let pt = t_val as f32;
+                for y in 0..hp {
+                    let ph = h_axis[y] as f32;
+                    for x in 0..wp {
+                        pos[cur] = [pt, ph, w_axis[x] as f32];
+                        cur += 1;
+                    }
+                }
             }
         } else {
             cur = write_video_grid(cond_ft, rotary_time, &mut pos, cur);
@@ -914,13 +931,19 @@ impl H3DiT {
             for &tv in &unique_t {
                 tsin_all.extend_from_slice(&sinusoidal_t_embed(tv, self.cfg.freq_dim));
             }
-            let mut d_tsin = dev_alloc(tsin_all.len() * 4)?;
-            let raw = unsafe { std::slice::from_raw_parts(tsin_all.as_ptr() as *const u8, tsin_all.len() * 4) };
-            dev_copy_from(&mut d_tsin, raw, Some(s))?;
-            let d_th = dev_alloc(n_t * self.cfg.time_embed_hidden_dim * 4)?;
-            t1.matmul(s, d_tsin.ptr as *const f32, self.buf_xq.ptr, d_th.ptr as *mut f32, n_t)?;
-            unsafe { ops_ext::rad_flux_silu(s, d_th.ptr as *const f32, d_th.ptr as *mut f32, (n_t * self.cfg.time_embed_hidden_dim) as i32); }
-            t2.matmul(s, d_th.ptr as *const f32, self.buf_xq.ptr, self.buf_temb.ptr as *mut f32, n_t)?;
+            let need_tsin = tsin_all.len() * 4;
+            if self.buf_tsin.len < need_tsin {
+                self.buf_tsin = dev_alloc(need_tsin)?;
+            }
+            let need_th = n_t * self.cfg.time_embed_hidden_dim * 4;
+            if self.buf_th.len < need_th {
+                self.buf_th = dev_alloc(need_th)?;
+            }
+            let raw = unsafe { std::slice::from_raw_parts(tsin_all.as_ptr() as *const u8, need_tsin) };
+            dev_copy_from(&mut self.buf_tsin, raw, Some(s))?;
+            t1.matmul(s, self.buf_tsin.ptr as *const f32, self.buf_xq.ptr, self.buf_th.ptr as *mut f32, n_t)?;
+            unsafe { ops_ext::rad_flux_silu(s, self.buf_th.ptr as *const f32, self.buf_th.ptr as *mut f32, (n_t * self.cfg.time_embed_hidden_dim) as i32); }
+            t2.matmul(s, self.buf_th.ptr as *const f32, self.buf_xq.ptr, self.buf_temb.ptr as *mut f32, n_t)?;
             unsafe { ops_ext::rad_flux_silu(s, self.buf_temb.ptr as *const f32, self.buf_temb.ptr as *mut f32, (n_t * self.cfg.time_embed_dim) as i32); }
         }
 
@@ -1342,6 +1365,7 @@ impl H3DiT {
 
         let steps = sigmas.len().saturating_sub(1);
         let v_shift = if video_shift > 0.0 { video_shift } else { 12.0 };
+        let sigmas_a: Vec<f32> = sigmas.iter().map(|&sv| time_shift_sigma(sv, v_shift, 3.0)).collect();
         let use_res = self.is_fl2va_real
             && match std::env::var("RAD_H3_SAMPLER") {
                 Ok(v) if v.eq_ignore_ascii_case("euler") => false,
@@ -1423,12 +1447,11 @@ impl H3DiT {
                         let mut h_va = vec![0.0f32; aud_n_el];
                         let raw_va = unsafe { std::slice::from_raw_parts_mut(h_va.as_mut_ptr() as *mut u8, aud_n_el * 4) };
                         dev_copy_to_host(&self.buf_aud_out, raw_va)?;
-                        let slope = time_shift_slope(sigma_cur as f64, v_shift as f64, 3.0) as f32;
                         let mut aud_den = vec![0.0f32; aud_n_el];
                         for i in 0..aud_n_el {
-                            aud_den[i] = h_aud_cur[i] + sigma_cur * h_va[i] * slope;
+                            aud_den[i] = h_aud_cur[i] + sigma_a_cur * h_va[i];
                         }
-                        h_aud_cur = res_multistep_step(&h_aud_cur, &aud_den, old_aud_den.as_deref(), sigmas, si);
+                        h_aud_cur = res_multistep_step(&h_aud_cur, &aud_den, old_aud_den.as_deref(), &sigmas_a, si);
                         old_aud_den = Some(aud_den);
                         let raw_anext = unsafe { std::slice::from_raw_parts(h_aud_cur.as_ptr() as *const u8, aud_n_el * 4) };
                         dev_copy_from(&mut self.buf_aud_in, raw_anext, Some(s))?;

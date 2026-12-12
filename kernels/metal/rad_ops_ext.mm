@@ -1074,9 +1074,9 @@ static inline int flux_i8_pref(int seq_len) {
     static int env_v = -2;
     if (env_v == -2) {
         const char* e = getenv("RAD_FLUX_I8");
-        env_v = (e == nullptr) ? -1 : ((strcmp(e, "0") == 0) ? 0 : 1);
+        env_v = (e == nullptr) ? 0 : ((strcmp(e, "1") == 0) ? 1 : 0);
     }
-    if (env_v >= 0) return env_v;
+    if (env_v <= 0) return 0;
     return (rad_mtl_has_nax() && seq_len >= 1024) ? 1 : 0;
 }
 
@@ -1094,9 +1094,9 @@ int rad_flux_adaln_mod(hipStream_t s, const float* x, const float* mod_vec, floa
     bool is_cont = (g_adaln_base != nullptr && y == g_adaln_base + (size_t)g_adaln_rows * (size_t)dim && dim == g_adaln_dim && g_adaln_rows >= 128);
     bool is_f32_cont = (!is_cont && g_adaln_f32_base != nullptr && y == g_adaln_f32_base + (size_t)g_adaln_f32_rows * (size_t)dim && dim == g_adaln_f32_dim && g_adaln_f32_rows > 0);
     int eff_seq = is_cont ? (g_adaln_rows + seq_len) : (is_f32_cont ? (g_adaln_f32_rows + seq_len) : seq_len);
-    int use_i8 = flux_i8_pref(eff_seq);
+    int use_i8 = (mode == 1) ? 0 : flux_i8_pref(eff_seq);
     rad_mtl_set_flux_i8(use_i8);
-    if ((mode == 0 || mode == 2 || mode == 3) && rad_mtl_has_nax() && use_i8 && rad_mtl_has_tp_q4() && (dim & 63) == 0 && (seq_len >= 128 || is_cont)) {
+    if ((mode == 0 || mode == 2 || mode == 3) && rad_mtl_has_nax() && use_i8 && !rad_mtl_flux_f16_out_disabled() && rad_mtl_has_tp_q4() && (dim & 63) == 0 && (seq_len >= 128 || is_cont)) {
         int row_off = 0;
         const float* promote_src = nullptr;
         int promote_rows = 0;

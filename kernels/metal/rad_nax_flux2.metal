@@ -1312,7 +1312,8 @@ kernel void mtl_nax_gemm_i8_64x128_4sg_dyn_f16(
         if (!acc.is_valid_element(e)) continue;
         auto idx = acc.get_multidimensional_index(e);
         int ln = int(idx[0]), lm = int(idx[1]);
-        sm_out[lm * 128 + ln] = half(float(acc[e]) * (sm_sx[lm] * sm_sw[ln]));
+        float val = float(acc[e]) * (sm_sx[lm] * sm_sw[ln]);
+        sm_out[lm * 128 + ln] = half(clamp(val, -65500.0f, 65500.0f));
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
     if (m0 + 64 <= p.B && n0 + 128 <= p.n && (p.n & 7) == 0) {
@@ -1453,7 +1454,8 @@ kernel void mtl_nax_gemm_i8_128x128_8sg_dyn_f16(
             int lm = int(idx[1]);
             if (lm >= m_off && lm < m_off + 64) {
                 int ln = int(idx[0]);
-                sm_out[(lm - m_off) * 128 + ln] = half(float(acc[e]) * (sm_sx[lm] * sm_sw[ln]));
+                float val = float(acc[e]) * (sm_sx[lm] * sm_sw[ln]);
+                sm_out[(lm - m_off) * 128 + ln] = half(clamp(val, -65500.0f, 65500.0f));
             }
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);

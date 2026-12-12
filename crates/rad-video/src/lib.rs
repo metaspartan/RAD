@@ -430,7 +430,17 @@ impl H3VideoPipeline {
             .and_then(|v| v.parse::<f32>().ok())
             .filter(|&v| v > 0.0)
             .unwrap_or_else(|| {
-                if lora_spec.map(|s| s.to_ascii_lowercase().contains("768p")).unwrap_or(false) {
+                let lora_hi = lora_spec
+                    .map(|s| {
+                        let lo = s.to_ascii_lowercase();
+                        lo.contains("768p") || lo.contains("720p")
+                    })
+                    .unwrap_or(false);
+                let dit_hi = {
+                    let lo = dit_path.to_string_lossy().to_ascii_lowercase();
+                    lo.contains("768p") || lo.contains("720p")
+                };
+                if lora_hi || dit_hi {
                     6.0
                 } else {
                     12.0
@@ -687,6 +697,28 @@ impl H3VideoPipeline {
                     req.prompt.clone()
                 };
                 let (txt_emb, txt_len) = self.encode_prompt_dim(&effective_prompt, text_dim)?;
+                let active_variant = match req.turbo {
+                    Some(true) if matches!(self.variant, H3Variant::Base) => match req.steps {
+                        Some(s) if s <= 4 => H3Variant::Turbo4Step,
+                        Some(s) if s <= 6 => H3Variant::Turbo6Step,
+                        _ => H3Variant::Turbo8Step,
+                    },
+                    _ => self.variant,
+                };
+                let steps = req.steps.unwrap_or_else(|| active_variant.default_steps());
+                let guidance = req.guidance.unwrap_or_else(|| active_variant.default_guidance());
+                let uncond = if guidance > 1.01 {
+                    let neg_p = req.negative_prompt.as_deref().unwrap_or("");
+                    let (mut ne, nl) = self.encode_prompt_dim(neg_p, text_dim)?;
+                    if nl < txt_len {
+                        ne.resize(txt_len * text_dim, 0.0);
+                    } else if nl > txt_len {
+                        ne.truncate(txt_len * text_dim);
+                    }
+                    Some(ne)
+                } else {
+                    None
+                };
                 let VideoBackend::MiniMaxH3 { ref mut dit, ref mut vae, ref audio_vae, ref latent_upscaler, .. } = self.backend else { unreachable!() };
                 let sd = vae.cfg.spatial_downsample.max(16);
                 let td = vae.cfg.temporal_downsample.max(4);
@@ -707,16 +739,6 @@ impl H3VideoPipeline {
                 let w_lat = width / sd;
                 let c = dit.cfg.in_channels;
 
-                let active_variant = match req.turbo {
-                    Some(true) if matches!(self.variant, H3Variant::Base) => match req.steps {
-                        Some(s) if s <= 4 => H3Variant::Turbo4Step,
-                        Some(s) if s <= 6 => H3Variant::Turbo6Step,
-                        _ => H3Variant::Turbo8Step,
-                    },
-                    _ => self.variant,
-                };
-                let steps = req.steps.unwrap_or_else(|| active_variant.default_steps());
-                let guidance = req.guidance.unwrap_or_else(|| active_variant.default_guidance());
                 let sched = H3Scheduler::new(active_variant, self.scheduler.shift);
                 let sigmas = sched.build_sigmas(steps);
                 let latents = randn_vec(c * f_lat * h_lat * w_lat, seed);
@@ -777,7 +799,6 @@ impl H3VideoPipeline {
                 } else {
                     None
                 };
-                let uncond = if guidance > 1.01 { Some(vec![0.0f32; txt_len * text_dim]) } else { None };
                 let _ = aligned_frames;
 
                 let t_dit0 = Instant::now();
@@ -866,6 +887,14 @@ impl H3VideoPipeline {
                         for i in 0..up_lat.len() {
                             up_lat[i] = (1.0 - sigma0) * up_lat[i] + sigma0 * ref_noise[i];
                         }
+                        let sigma_a0 = time_shift_sigma(sigma0, sched.shift, 3.0);
+                        let ref_aud_init: Option<Vec<f32>> = gen_aud_lat.as_ref().map(|ga| {
+                            let an = randn_vec(ga.len(), seed.wrapping_add(778));
+                            ga.iter()
+                                .zip(an.iter())
+                                .map(|(&g, &n)| (1.0 - sigma_a0) * g + sigma_a0 * n)
+                                .collect()
+                        });
                         let mut ref_sigmas = Vec::with_capacity(refine_steps + 1);
                         let t0 = sigma0 / (sched.shift - (sched.shift - 1.0) * sigma0);
                         for i in 0..refine_steps {
@@ -877,7 +906,7 @@ impl H3VideoPipeline {
                             &up_lat,
                             up_cond.as_ref().map(|(v, cf)| (v.as_slice(), *cf)),
                             ref_audio_storage.as_ref().map(|(v, rt)| (v.as_slice(), *rt)),
-                            audio_init.as_deref(),
+                            ref_aud_init.as_deref().or(audio_init.as_deref()),
                             audio_t,
                             f_lat, up_h_lat, up_w_lat, &txt_emb, None, txt_len, &ref_sigmas, 1.0,
                             sched.shift,
