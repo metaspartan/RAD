@@ -822,9 +822,66 @@ impl H3VideoPipeline {
                             Some((wv, hv))
                         })
                         .unwrap_or((1920, 1088));
-                    let up_w_lat = ((tw.max(align) + align / 2) / align) * align / sd;
-                    let up_h_lat = ((th.max(align) + align / 2) / align) * align / sd;
-                    let up_lat = up.upscale_latents(&latents, f_lat, h_lat, w_lat, up_h_lat, up_w_lat)?;
+                    let up_w = ((tw.max(align) + align / 2) / align) * align;
+                    let up_h = ((th.max(align) + align / 2) / align) * align;
+                    let up_w_lat = up_w / sd;
+                    let up_h_lat = up_h / sd;
+                    let mut up_lat = up.upscale_latents(&latents, f_lat, h_lat, w_lat, up_h_lat, up_w_lat)?;
+                    let refine_steps = std::env::var("RAD_H3_REFINE_STEPS")
+                        .ok()
+                        .and_then(|v| v.parse::<usize>().ok())
+                        .unwrap_or(0);
+                    if refine_steps > 0 {
+                        let sigma0 = std::env::var("RAD_H3_REFINE_SIGMA")
+                            .ok()
+                            .and_then(|v| v.parse::<f32>().ok())
+                            .unwrap_or(0.55)
+                            .clamp(0.05, 0.98);
+                        let up_cond: Option<(Vec<f32>, usize)> = if !ref_img_slices.is_empty() {
+                            let n_ref = ref_img_slices.len();
+                            let hw_u = up_h_lat * up_w_lat;
+                            let mut packed = vec![0.0f32; c * n_ref * hw_u];
+                            for (ri, ref_bytes) in ref_img_slices.iter().enumerate() {
+                                let decoded = image::load_from_memory(ref_bytes)?;
+                                let img = fit_ref_image_rgb(decoded, up_w as u32, up_h as u32, use_ref2va);
+                                let mut v = vae.encode_first_frame_rgb(img.as_raw(), up_w, up_h)?;
+                                let noise = randn_vec(v.len(), seed.wrapping_add(100 + ri as u64));
+                                for (x, n) in v.iter_mut().zip(noise.iter()) {
+                                    *x = 0.999 * (*x) + 0.001 * (*n);
+                                }
+                                for ch in 0..c {
+                                    let src_off = ch * hw_u;
+                                    let dst_off = (ch * n_ref + ri) * hw_u;
+                                    packed[dst_off..dst_off + hw_u].copy_from_slice(&v[src_off..src_off + hw_u]);
+                                }
+                            }
+                            Some((packed, n_ref))
+                        } else {
+                            None
+                        };
+                        let ref_noise = randn_vec(up_lat.len(), seed.wrapping_add(777));
+                        for i in 0..up_lat.len() {
+                            up_lat[i] = (1.0 - sigma0) * up_lat[i] + sigma0 * ref_noise[i];
+                        }
+                        let mut ref_sigmas = Vec::with_capacity(refine_steps + 1);
+                        let t0 = sigma0 / (sched.shift - (sched.shift - 1.0) * sigma0);
+                        for i in 0..refine_steps {
+                            let ti = t0 * (1.0 - (i as f32) / (refine_steps as f32));
+                            ref_sigmas.push(sched.shifted_sigma(ti));
+                        }
+                        ref_sigmas.push(0.0);
+                        let (refined, _) = dit.denoise_latents_fl2va_av(
+                            &up_lat,
+                            up_cond.as_ref().map(|(v, cf)| (v.as_slice(), *cf)),
+                            ref_audio_storage.as_ref().map(|(v, rt)| (v.as_slice(), *rt)),
+                            audio_init.as_deref(),
+                            audio_t,
+                            f_lat, up_h_lat, up_w_lat, &txt_emb, None, txt_len, &ref_sigmas, 1.0,
+                            sched.shift,
+                            use_ref2va,
+                        )?;
+                        up_lat = refined;
+                    }
                     (up_lat, up_h_lat, up_w_lat)
                 } else {
                     (latents, h_lat, w_lat)
