@@ -10,6 +10,7 @@ pub mod tts;
 pub mod voxcpm2;
 pub mod voxcpm2_vae;
 pub mod wav;
+pub mod yue2;
 
 pub use config::{AudioArch, AudioConfig, AudioFormat, AudioModality};
 pub use pipeline::{AudioPipeline, AudioRequest, AudioResult};

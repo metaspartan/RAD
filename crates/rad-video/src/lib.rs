@@ -812,6 +812,9 @@ impl H3VideoPipeline {
                 }
 
                 let t_vae0 = Instant::now();
+                let prof_vid = std::env::var("RAD_VIDEO_PROFILE").map(|v| v != "0").unwrap_or(false);
+                let mut t_up_s = 0.0f64;
+                let mut t_ref_s = 0.0f64;
                 let (dec_lat, dec_h_lat, dec_w_lat) = if let Some(ref up) = latent_upscaler {
                     let (tw, th) = std::env::var("RAD_H3_UPSCALE_SIZE")
                         .ok()
@@ -826,12 +829,15 @@ impl H3VideoPipeline {
                     let up_h = ((th.max(align) + align / 2) / align) * align;
                     let up_w_lat = up_w / sd;
                     let up_h_lat = up_h / sd;
+                    let t_u0 = Instant::now();
                     let mut up_lat = up.upscale_latents(&latents, f_lat, h_lat, w_lat, up_h_lat, up_w_lat)?;
+                    t_up_s = t_u0.elapsed().as_secs_f64();
                     let refine_steps = std::env::var("RAD_H3_REFINE_STEPS")
                         .ok()
                         .and_then(|v| v.parse::<usize>().ok())
                         .unwrap_or(0);
                     if refine_steps > 0 {
+                        let t_r0 = Instant::now();
                         let sigma0 = std::env::var("RAD_H3_REFINE_SIGMA")
                             .ok()
                             .and_then(|v| v.parse::<f32>().ok())
@@ -881,12 +887,25 @@ impl H3VideoPipeline {
                             use_ref2va,
                         )?;
                         up_lat = refined;
+                        t_ref_s = t_r0.elapsed().as_secs_f64();
                     }
                     (up_lat, up_h_lat, up_w_lat)
                 } else {
                     (latents, h_lat, w_lat)
                 };
+                let t_vd0 = Instant::now();
                 let (mut frames, mut out_w, mut out_h) = vae.decode_frames(&dec_lat, f_lat, dec_h_lat, dec_w_lat)?;
+                if prof_vid {
+                    eprintln!(
+                        "H3 post profile: upscaler={:.3}s refine={:.3}s vae_decode={:.3}s ({}x{}x{})",
+                        t_up_s,
+                        t_ref_s,
+                        t_vd0.elapsed().as_secs_f64(),
+                        out_w,
+                        out_h,
+                        frames.len()
+                    );
+                }
                 if let Some((cw, ch)) = std::env::var("RAD_H3_CROP_SIZE").ok().and_then(|s| {
                     let mut it = s.split(['x', 'X', ',']);
                     let wv = it.next()?.trim().parse::<usize>().ok()?;

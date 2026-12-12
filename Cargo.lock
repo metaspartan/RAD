@@ -2031,6 +2031,7 @@ dependencies = [
  "rad-core",
  "rad-gguf",
  "rad-hip",
+ "rayon",
  "serde",
  "serde_json",
 ]

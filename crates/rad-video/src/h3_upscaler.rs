@@ -3,6 +3,7 @@ use rad_core::arch::ops_ext;
 use rad_core::ops;
 use rad_core::weights::{dev_alloc, dev_copy_from, dev_copy_to_host, upload_f32, WeightSource};
 use rad_hip::{DevBuf, HipStream};
+use rayon::prelude::*;
 use std::path::Path;
 use crate::config::{H3_LATENTS_MEAN, H3_LATENTS_STD};
 
@@ -51,14 +52,15 @@ impl SymConv3d {
         Ok(Self { taps, bias, zero_bias, cin, cout, kt, kh, kw })
     }
 
-    fn forward_clip(
+    fn forward_clip_into(
         &self,
         s: HipStream,
         frames_in: &[DevBuf],
+        outs: &mut [DevBuf],
         h: usize,
         w: usize,
         tmp: &mut DevBuf,
-    ) -> Result<Vec<DevBuf>> {
+    ) -> Result<()> {
         let n_t = frames_in.len();
         let pad_t = (self.kt / 2) as isize;
         let pad_h = (self.kh / 2) as i32;
@@ -67,9 +69,11 @@ impl SymConv3d {
         if tmp.len < out_elems * 4 {
             *tmp = dev_alloc(out_elems * 4)?;
         }
-        let mut outs = Vec::with_capacity(n_t);
         for t in 0..n_t {
-            let out_f = dev_alloc(out_elems * 4)?;
+            if outs[t].len < out_elems * 4 {
+                outs[t] = dev_alloc(out_elems * 4)?;
+            }
+            let out_f = &outs[t];
             let mut first = true;
             for dt in 0..self.kt {
                 let src_t = t as isize + (dt as isize - pad_t);
@@ -91,9 +95,8 @@ impl SymConv3d {
                 }
                 first = false;
             }
-            outs.push(out_f);
         }
-        Ok(outs)
+        Ok(())
     }
 }
 
@@ -183,28 +186,39 @@ fn load_blocks(src: &WeightSource, group: &str) -> Result<Vec<UpBlock>> {
     Ok(blocks)
 }
 
-fn download_frames(s: HipStream, frames: &[DevBuf], c: usize, h: usize, w: usize) -> Result<Vec<Vec<f32>>> {
+fn download_frames_into(s: HipStream, frames: &[DevBuf], out: &mut Vec<Vec<f32>>, c: usize, h: usize, w: usize) -> Result<()> {
     unsafe { rad_hip::hipStreamSynchronize(s); }
     let n = c * h * w;
-    let mut out = Vec::with_capacity(frames.len());
-    for f in frames {
-        let mut v = vec![0.0f32; n];
-        let raw = unsafe { std::slice::from_raw_parts_mut(v.as_mut_ptr() as *mut u8, n * 4) };
-        dev_copy_to_host(f, raw)?;
-        out.push(v);
+    if out.len() != frames.len() {
+        out.resize_with(frames.len(), || vec![0.0f32; n]);
     }
-    Ok(out)
+    for (f, dst) in frames.iter().zip(out.iter_mut()) {
+        if dst.len() != n {
+            dst.resize(n, 0.0f32);
+        }
+        let raw = unsafe { std::slice::from_raw_parts_mut(dst.as_mut_ptr() as *mut u8, n * 4) };
+        dev_copy_to_host(f, raw)?;
+    }
+    Ok(())
 }
 
-fn upload_frames(s: HipStream, frames: &[Vec<f32>]) -> Result<Vec<DevBuf>> {
-    let mut out = Vec::with_capacity(frames.len());
-    for f in frames {
-        let mut buf = dev_alloc(f.len() * 4)?;
-        let raw = unsafe { std::slice::from_raw_parts(f.as_ptr() as *const u8, f.len() * 4) };
-        dev_copy_from(&mut buf, raw, Some(s))?;
-        out.push(buf);
+fn upload_frames_into(s: HipStream, frames: &[Vec<f32>], dst: &mut Vec<DevBuf>) -> Result<()> {
+    if dst.len() != frames.len() {
+        dst.clear();
+        dst.reserve(frames.len());
+        for f in frames {
+            dst.push(dev_alloc((f.len() * 4).max(64))?);
+        }
     }
-    Ok(out)
+    for (f, buf) in frames.iter().zip(dst.iter_mut()) {
+        let need = f.len() * 4;
+        if buf.len < need {
+            *buf = dev_alloc(need.max(64))?;
+        }
+        let raw = unsafe { std::slice::from_raw_parts(f.as_ptr() as *const u8, need) };
+        dev_copy_from(buf, raw, Some(s))?;
+    }
+    Ok(())
 }
 
 pub fn clip_group_norm_silu_host(
@@ -219,60 +233,63 @@ pub fn clip_group_norm_silu_host(
     let g = gn.groups.min(c).max(1);
     let cpg = c / g;
     let count = (cpg * t * hw) as f64;
-    let mut mean = vec![0.0f64; g];
-    let mut var = vec![0.0f64; g];
-    for gi in 0..g {
-        let c0 = gi * cpg;
-        let c1 = c0 + cpg;
-        let mut s = 0.0f64;
-        for fr in frames {
-            for ch in c0..c1 {
-                let sl = &fr[ch * hw..(ch + 1) * hw];
-                for &v in sl {
-                    s += v as f64;
-                }
-            }
-        }
-        let m = s / count;
-        mean[gi] = m;
-        let mut sq = 0.0f64;
-        for fr in frames {
-            for ch in c0..c1 {
-                let sl = &fr[ch * hw..(ch + 1) * hw];
-                for &v in sl {
-                    let d = v as f64 - m;
-                    sq += d * d;
-                }
-            }
-        }
-        var[gi] = sq / count;
-    }
-    let mut out = Vec::with_capacity(t);
-    for fr in frames {
-        let mut dst = vec![0.0f32; c * hw];
-        for gi in 0..g {
-            let m = mean[gi] as f32;
-            let inv = 1.0f32 / ((var[gi] as f32) + gn.eps).sqrt();
+    let stats: Vec<(f32, f32)> = (0..g)
+        .into_par_iter()
+        .map(|gi| {
             let c0 = gi * cpg;
             let c1 = c0 + cpg;
-            for ch in c0..c1 {
-                let mut w_eff = gn.w[ch];
-                let mut b_eff = gn.b[ch];
-                if let (Some(sc), Some(sh)) = (scale_mod, shift_mod) {
-                    let mult = 1.0 + sc[ch];
-                    w_eff *= mult;
-                    b_eff = b_eff * mult + sh[ch];
-                }
-                let src_sl = &fr[ch * hw..(ch + 1) * hw];
-                let dst_sl = &mut dst[ch * hw..(ch + 1) * hw];
-                for i in 0..hw {
-                    dst_sl[i] = silu((src_sl[i] - m) * inv * w_eff + b_eff);
+            let mut s = 0.0f64;
+            let mut sq = 0.0f64;
+            for fr in frames {
+                for ch in c0..c1 {
+                    let sl = &fr[ch * hw..(ch + 1) * hw];
+                    for &v in sl {
+                        let vd = v as f64;
+                        s += vd;
+                        sq += vd * vd;
+                    }
                 }
             }
+            let m = s / count;
+            let var = (sq / count - m * m).max(0.0);
+            let inv = (1.0 / (var + gn.eps as f64).sqrt()) as f32;
+            (m as f32, inv)
+        })
+        .collect();
+    let mut w_eff_v = vec![0.0f32; c];
+    let mut b_eff_v = vec![0.0f32; c];
+    for ch in 0..c {
+        let mut w_eff = gn.w[ch];
+        let mut b_eff = gn.b[ch];
+        if let (Some(sc), Some(sh)) = (scale_mod, shift_mod) {
+            let mult = 1.0 + sc[ch];
+            w_eff *= mult;
+            b_eff = b_eff * mult + sh[ch];
         }
-        out.push(dst);
+        w_eff_v[ch] = w_eff;
+        b_eff_v[ch] = b_eff;
     }
-    out
+    frames
+        .par_iter()
+        .map(|fr| {
+            let mut dst = vec![0.0f32; c * hw];
+            for gi in 0..g {
+                let (m, inv) = stats[gi];
+                let c0 = gi * cpg;
+                let c1 = c0 + cpg;
+                for ch in c0..c1 {
+                    let we = w_eff_v[ch] * inv;
+                    let be = b_eff_v[ch] - m * we;
+                    let src_sl = &fr[ch * hw..(ch + 1) * hw];
+                    let dst_sl = &mut dst[ch * hw..(ch + 1) * hw];
+                    for i in 0..hw {
+                        dst_sl[i] = silu(src_sl[i] * we + be);
+                    }
+                }
+            }
+            dst
+        })
+        .collect()
 }
 
 pub fn bilinear_resize_frames(
@@ -312,34 +329,35 @@ pub fn bilinear_resize_frames(
     }
     let hw_in = hin * win;
     let hw_out = hout * wout;
-    let mut out = Vec::with_capacity(frames.len());
-    for fr in frames {
-        let mut dst = vec![0.0f32; c * hw_out];
-        for ch in 0..c {
-            let src_c = &fr[ch * hw_in..(ch + 1) * hw_in];
-            let dst_c = &mut dst[ch * hw_out..(ch + 1) * hw_out];
-            for yo in 0..hout {
-                let r0 = y0s[yo] * win;
-                let r1 = y1s[yo] * win;
-                let wy = wys[yo];
-                let omy = 1.0 - wy;
-                let drow = yo * wout;
-                for xo in 0..wout {
-                    let x0 = x0s[xo];
-                    let x1 = x1s[xo];
-                    let wx = wxs[xo];
-                    let omx = 1.0 - wx;
-                    let v00 = src_c[r0 + x0];
-                    let v01 = src_c[r0 + x1];
-                    let v10 = src_c[r1 + x0];
-                    let v11 = src_c[r1 + x1];
-                    dst_c[drow + xo] = omy * (omx * v00 + wx * v01) + wy * (omx * v10 + wx * v11);
+    frames
+        .par_iter()
+        .map(|fr| {
+            let mut dst = vec![0.0f32; c * hw_out];
+            for ch in 0..c {
+                let src_c = &fr[ch * hw_in..(ch + 1) * hw_in];
+                let dst_c = &mut dst[ch * hw_out..(ch + 1) * hw_out];
+                for yo in 0..hout {
+                    let r0 = y0s[yo] * win;
+                    let r1 = y1s[yo] * win;
+                    let wy = wys[yo];
+                    let omy = 1.0 - wy;
+                    let drow = yo * wout;
+                    for xo in 0..wout {
+                        let x0 = x0s[xo];
+                        let x1 = x1s[xo];
+                        let wx = wxs[xo];
+                        let omx = 1.0 - wx;
+                        let v00 = src_c[r0 + x0];
+                        let v01 = src_c[r0 + x1];
+                        let v10 = src_c[r1 + x0];
+                        let v11 = src_c[r1 + x1];
+                        dst_c[drow + xo] = omy * (omx * v00 + wx * v01) + wy * (omx * v10 + wx * v11);
+                    }
                 }
             }
-        }
-        out.push(dst);
-    }
-    out
+            dst
+        })
+        .collect()
 }
 
 impl H3LatentUpscaler {
@@ -403,6 +421,9 @@ impl H3LatentUpscaler {
         w: usize,
         emb: &[f32],
         tmp: &mut DevBuf,
+        dev_in: &mut Vec<DevBuf>,
+        dev_out: &mut Vec<DevBuf>,
+        host_tmp: &mut Vec<Vec<f32>>,
     ) -> Result<Vec<Vec<f32>>> {
         let c = self.channels;
         let hw = h * w;
@@ -425,61 +446,53 @@ impl H3LatentUpscaler {
                     }
                     let (scale_m, shift_m) = ss.split_at(c);
                     let h1 = clip_group_norm_silu_host(&cur_h, c, hw, &rb.in_norm, None, None);
-                    let h1_dev = upload_frames(self.stream, &h1)?;
-                    let c1_dev = rb.in_conv.forward_clip(self.stream, &h1_dev, h, w, tmp)?;
-                    drop(h1_dev);
-                    let c1_h = download_frames(self.stream, &c1_dev, c, h, w)?;
-                    drop(c1_dev);
-                    let h2 = clip_group_norm_silu_host(&c1_h, c, hw, &rb.out_norm, Some(scale_m), Some(shift_m));
-                    let h2_dev = upload_frames(self.stream, &h2)?;
-                    let c2_dev = rb.out_conv.forward_clip(self.stream, &h2_dev, h, w, tmp)?;
-                    drop(h2_dev);
-                    let c2_h = download_frames(self.stream, &c2_dev, c, h, w)?;
-                    drop(c2_dev);
-                    for t in 0..n_t {
-                        let dst = &mut cur_h[t];
-                        let src = &c2_h[t];
+                    upload_frames_into(self.stream, &h1, dev_in)?;
+                    rb.in_conv.forward_clip_into(self.stream, dev_in, dev_out, h, w, tmp)?;
+                    download_frames_into(self.stream, dev_out, host_tmp, c, h, w)?;
+                    let h2 = clip_group_norm_silu_host(host_tmp, c, hw, &rb.out_norm, Some(scale_m), Some(shift_m));
+                    upload_frames_into(self.stream, &h2, dev_in)?;
+                    rb.out_conv.forward_clip_into(self.stream, dev_in, dev_out, h, w, tmp)?;
+                    download_frames_into(self.stream, dev_out, host_tmp, c, h, w)?;
+                    cur_h.par_iter_mut().zip(host_tmp.par_iter()).for_each(|(dst, src)| {
                         for i in 0..dst.len() {
                             dst[i] += src[i];
                         }
-                    }
+                    });
                 }
                 UpBlock::Temp(tc) => {
                     let hn = clip_group_norm_silu_host(&cur_h, c, hw, &tc.norm, None, None);
                     let pad = (tc.kt / 2) as isize;
-                    let mut dw_out = Vec::with_capacity(n_t);
-                    for t in 0..n_t {
-                        let mut fr = vec![0.0f32; c * hw];
-                        for ch in 0..c {
-                            let b = tc.dw_b[ch];
-                            let dsl = &mut fr[ch * hw..(ch + 1) * hw];
-                            dsl.fill(b);
-                            for dt in 0..tc.kt {
-                                let st = t as isize + (dt as isize - pad);
-                                if st < 0 || st >= n_t as isize {
-                                    continue;
-                                }
-                                let wt = tc.dw_w[ch * tc.kt + dt];
-                                let ssl = &hn[st as usize][ch * hw..(ch + 1) * hw];
-                                for i in 0..hw {
-                                    dsl[i] += ssl[i] * wt;
+                    let dw_out: Vec<Vec<f32>> = (0..n_t)
+                        .into_par_iter()
+                        .map(|t| {
+                            let mut fr = vec![0.0f32; c * hw];
+                            for ch in 0..c {
+                                let b = tc.dw_b[ch];
+                                let dsl = &mut fr[ch * hw..(ch + 1) * hw];
+                                dsl.fill(b);
+                                for dt in 0..tc.kt {
+                                    let st = t as isize + (dt as isize - pad);
+                                    if st < 0 || st >= n_t as isize {
+                                        continue;
+                                    }
+                                    let wt = tc.dw_w[ch * tc.kt + dt];
+                                    let ssl = &hn[st as usize][ch * hw..(ch + 1) * hw];
+                                    for i in 0..hw {
+                                        dsl[i] += ssl[i] * wt;
+                                    }
                                 }
                             }
-                        }
-                        dw_out.push(fr);
-                    }
-                    let dw_dev = upload_frames(self.stream, &dw_out)?;
-                    let pw_dev = tc.pw_conv.forward_clip(self.stream, &dw_dev, h, w, tmp)?;
-                    drop(dw_dev);
-                    let pw_h = download_frames(self.stream, &pw_dev, c, h, w)?;
-                    drop(pw_dev);
-                    for t in 0..n_t {
-                        let dst = &mut cur_h[t];
-                        let src = &pw_h[t];
+                            fr
+                        })
+                        .collect();
+                    upload_frames_into(self.stream, &dw_out, dev_in)?;
+                    tc.pw_conv.forward_clip_into(self.stream, dev_in, dev_out, h, w, tmp)?;
+                    download_frames_into(self.stream, dev_out, host_tmp, c, h, w)?;
+                    cur_h.par_iter_mut().zip(host_tmp.par_iter()).for_each(|(dst, src)| {
                         for i in 0..dst.len() {
                             dst[i] += src[i];
                         }
-                    }
+                    });
                 }
             }
         }
@@ -497,38 +510,42 @@ impl H3LatentUpscaler {
     ) -> Result<Vec<f32>> {
         let c_in = 24usize;
         let hw_in = h_in * w_in;
-        let mut frames_in = Vec::with_capacity(f_lat);
-        for t in 0..f_lat {
-            let mut fr = vec![0.0f32; c_in * hw_in];
-            for ch in 0..c_in {
-                let m = H3_LATENTS_MEAN[ch];
-                let inv_s = 1.0f32 / H3_LATENTS_STD[ch];
-                let src_off = (ch * f_lat + t) * hw_in;
-                let dst_off = ch * hw_in;
-                for i in 0..hw_in {
-                    fr[dst_off + i] = (latents[src_off + i] - m) * inv_s;
+        let frames_in: Vec<Vec<f32>> = (0..f_lat)
+            .into_par_iter()
+            .map(|t| {
+                let mut fr = vec![0.0f32; c_in * hw_in];
+                for ch in 0..c_in {
+                    let m = H3_LATENTS_MEAN[ch];
+                    let inv_s = 1.0f32 / H3_LATENTS_STD[ch];
+                    let src_off = (ch * f_lat + t) * hw_in;
+                    let dst_off = ch * hw_in;
+                    for i in 0..hw_in {
+                        fr[dst_off + i] = (latents[src_off + i] - m) * inv_s;
+                    }
                 }
-            }
-            frames_in.push(fr);
-        }
+                fr
+            })
+            .collect();
         let scale = ((w_out as f32) / (w_in as f32) + (h_out as f32) / (h_in as f32)) * 0.5;
         let emb = self.compute_emb(scale - 1.0);
-        let mut tmp = dev_alloc(self.channels * h_out.max(h_in) * w_out.max(w_in) * 4)?;
-        let in_dev = upload_frames(self.stream, &frames_in)?;
-        let x_dev = self.conv_in.forward_clip(self.stream, &in_dev, h_in, w_in, &mut tmp)?;
-        drop(in_dev);
-        let x_h = download_frames(self.stream, &x_dev, self.channels, h_in, w_in)?;
-        drop(x_dev);
-        let x_h = self.run_blocks(&self.in_blocks, x_h, h_in, w_in, &emb, &mut tmp)?;
+        let max_bytes = self.channels * h_out.max(h_in) * w_out.max(w_in) * 4;
+        let mut tmp = dev_alloc(max_bytes)?;
+        let mut dev_in: Vec<DevBuf> = (0..f_lat).map(|_| dev_alloc(max_bytes)).collect::<Result<Vec<_>>>()?;
+        let mut dev_out: Vec<DevBuf> = (0..f_lat).map(|_| dev_alloc(max_bytes)).collect::<Result<Vec<_>>>()?;
+        let mut host_tmp: Vec<Vec<f32>> = Vec::new();
+        upload_frames_into(self.stream, &frames_in, &mut dev_in)?;
+        self.conv_in.forward_clip_into(self.stream, &dev_in, &mut dev_out, h_in, w_in, &mut tmp)?;
+        let mut x_h = Vec::new();
+        download_frames_into(self.stream, &dev_out, &mut x_h, self.channels, h_in, w_in)?;
+        let x_h = self.run_blocks(&self.in_blocks, x_h, h_in, w_in, &emb, &mut tmp, &mut dev_in, &mut dev_out, &mut host_tmp)?;
         let x_h = bilinear_resize_frames(&x_h, self.channels, h_in, w_in, h_out, w_out);
-        let x_h = self.run_blocks(&self.out_blocks, x_h, h_out, w_out, &emb, &mut tmp)?;
+        let x_h = self.run_blocks(&self.out_blocks, x_h, h_out, w_out, &emb, &mut tmp, &mut dev_in, &mut dev_out, &mut host_tmp)?;
         let hw_out = h_out * w_out;
         let x_norm = clip_group_norm_silu_host(&x_h, self.channels, hw_out, &self.norm_out, None, None);
-        let xn_dev = upload_frames(self.stream, &x_norm)?;
-        let out_dev = self.conv_out.forward_clip(self.stream, &xn_dev, h_out, w_out, &mut tmp)?;
-        drop(xn_dev);
-        let out_h = download_frames(self.stream, &out_dev, c_in, h_out, w_out)?;
-        drop(out_dev);
+        upload_frames_into(self.stream, &x_norm, &mut dev_in)?;
+        self.conv_out.forward_clip_into(self.stream, &dev_in, &mut dev_out, h_out, w_out, &mut tmp)?;
+        let mut out_h = Vec::new();
+        download_frames_into(self.stream, &dev_out, &mut out_h, c_in, h_out, w_out)?;
         let mut out_lat = vec![0.0f32; c_in * f_lat * hw_out];
         for t in 0..f_lat {
             for ch in 0..c_in {

@@ -1294,8 +1294,15 @@ impl AceLoopedLm {
             Some(e) => (e, 1),
             None => (0.0, 0),
         };
+        let mut pending_res = false;
         for (vi, &(phys_li, boundary_visit)) in sched.iter().enumerate() {
             if let Some(visit) = boundary_visit {
+                if pending_res {
+                    unsafe {
+                        ops_ext::rad_llm_res_add_batch(self.stream, sc.d_x.ptr as *mut f32, sc.d_proj.ptr as *const f32, h as i32, 1);
+                    }
+                    pending_res = false;
+                }
                 if visit == 0 {
                     self.loop_params.projection.matmul(self.stream, sc.d_x.ptr as *const f32, sc.d_xq.ptr, sc.d_loop_write.ptr as *mut f32, 1)?;
                     unsafe {
@@ -1337,14 +1344,48 @@ impl AceLoopedLm {
             }
 
             let layer = &self.layers[phys_li];
+            let delta_ptr = if pending_res { sc.d_proj.ptr as *const f32 } else { std::ptr::null() };
             unsafe {
-                ops_ext::rad_llm_rmsnorm(self.stream, sc.d_x.ptr as *const f32, layer.input_norm.ptr as *const f32, sc.d_norm.ptr as *mut f32, h as i32, 1, self.rms_eps, 1.0);
+                ops_ext::rad_llm_post_res_rmsnorm_q8(
+                    self.stream,
+                    sc.d_x.ptr as *mut f32,
+                    delta_ptr,
+                    std::ptr::null(),
+                    layer.input_norm.ptr as *const f32,
+                    sc.d_norm.ptr as *mut f32,
+                    sc.d_xq.ptr,
+                    h as i32,
+                    1,
+                    self.rms_eps,
+                    1.0,
+                    1,
+                );
             }
             match &layer.mixer {
                 LmMixer::Gqa(gqa) => {
-                    gqa.q_proj.matmul(self.stream, sc.d_norm.ptr as *const f32, sc.d_xq.ptr, sc.d_q_full.ptr as *mut f32, 1)?;
-                    gqa.k_proj.matmul(self.stream, sc.d_norm.ptr as *const f32, sc.d_xq.ptr, sc.d_k.ptr as *mut f32, 1)?;
-                    gqa.v_proj.matmul(self.stream, sc.d_norm.ptr as *const f32, sc.d_xq.ptr, sc.d_v.ptr as *mut f32, 1)?;
+                    gqa.q_proj.matmul_prequant(self.stream, sc.d_xq.ptr, sc.d_norm.ptr as *const f32, sc.d_q_full.ptr as *mut f32, 1)?;
+                    let kv_fused = gqa.k_proj.fmt == LinearFormat::Q4_0
+                        && gqa.v_proj.fmt == LinearFormat::Q4_0
+                        && gqa.k_proj.bias.is_none()
+                        && gqa.v_proj.bias.is_none()
+                        && unsafe {
+                            ops_ext::rad_llm_pair_q4_b14(
+                                self.stream,
+                                gqa.k_proj.w.ptr as *const u8,
+                                gqa.v_proj.w.ptr as *const u8,
+                                sc.d_xq.ptr,
+                                sc.d_k.ptr as *mut f32,
+                                sc.d_v.ptr as *mut f32,
+                                gqa.k_proj.n_out as i32,
+                                gqa.v_proj.n_out as i32,
+                                h as i32,
+                                1,
+                            ) == 0
+                        };
+                    if !kv_fused {
+                        gqa.k_proj.matmul_prequant(self.stream, sc.d_xq.ptr, sc.d_norm.ptr as *const f32, sc.d_k.ptr as *mut f32, 1)?;
+                        gqa.v_proj.matmul_prequant(self.stream, sc.d_xq.ptr, sc.d_norm.ptr as *const f32, sc.d_v.ptr as *mut f32, 1)?;
+                    }
                     let kc = caches[vi].kc.as_ref().unwrap();
                     let vc = caches[vi].vc.as_ref().unwrap();
                     unsafe {
@@ -1369,10 +1410,49 @@ impl AceLoopedLm {
                     gqa.o_proj.matmul(self.stream, sc.d_attn_out.ptr as *const f32, sc.d_xq.ptr, sc.d_proj.ptr as *mut f32, 1)?;
                 }
                 LmMixer::Gdn(gdn) => {
-                    gdn.in_proj_qkv.matmul(self.stream, sc.d_norm.ptr as *const f32, sc.d_xq.ptr, sc.d_qkv.ptr as *mut f32, 1)?;
-                    gdn.in_proj_z.matmul(self.stream, sc.d_norm.ptr as *const f32, sc.d_xq.ptr, sc.d_z.ptr as *mut f32, 1)?;
-                    gdn.in_proj_a.matmul(self.stream, sc.d_norm.ptr as *const f32, sc.d_xq.ptr, sc.d_alpha.ptr as *mut f32, 1)?;
-                    gdn.in_proj_b.matmul(self.stream, sc.d_norm.ptr as *const f32, sc.d_xq.ptr, sc.d_beta.ptr as *mut f32, 1)?;
+                    let qkvz_fused = gdn.in_proj_qkv.fmt == LinearFormat::Q4_0
+                        && gdn.in_proj_z.fmt == LinearFormat::Q4_0
+                        && gdn.in_proj_qkv.bias.is_none()
+                        && gdn.in_proj_z.bias.is_none()
+                        && unsafe {
+                            ops_ext::rad_llm_pair_q4_b14(
+                                self.stream,
+                                gdn.in_proj_qkv.w.ptr as *const u8,
+                                gdn.in_proj_z.w.ptr as *const u8,
+                                sc.d_xq.ptr,
+                                sc.d_qkv.ptr as *mut f32,
+                                sc.d_z.ptr as *mut f32,
+                                gdn.in_proj_qkv.n_out as i32,
+                                gdn.in_proj_z.n_out as i32,
+                                h as i32,
+                                1,
+                            ) == 0
+                        };
+                    if !qkvz_fused {
+                        gdn.in_proj_qkv.matmul_prequant(self.stream, sc.d_xq.ptr, sc.d_norm.ptr as *const f32, sc.d_qkv.ptr as *mut f32, 1)?;
+                        gdn.in_proj_z.matmul_prequant(self.stream, sc.d_xq.ptr, sc.d_norm.ptr as *const f32, sc.d_z.ptr as *mut f32, 1)?;
+                    }
+                    let ab_fused = gdn.in_proj_a.fmt == LinearFormat::F32
+                        && gdn.in_proj_b.fmt == LinearFormat::F32
+                        && gdn.in_proj_a.bias.is_none()
+                        && gdn.in_proj_b.bias.is_none()
+                        && unsafe {
+                            ops_ext::rad_llm_gemv_f16_pair_b1(
+                                self.stream,
+                                gdn.in_proj_a.w.ptr as *const f32,
+                                gdn.in_proj_b.w.ptr as *const f32,
+                                sc.d_norm.ptr as *const f32,
+                                sc.d_alpha.ptr as *mut f32,
+                                sc.d_beta.ptr as *mut f32,
+                                gdn.in_proj_a.n_out as i32,
+                                gdn.in_proj_b.n_out as i32,
+                                h as i32,
+                            ) == 0
+                        };
+                    if !ab_fused {
+                        gdn.in_proj_a.matmul_prequant(self.stream, sc.d_xq.ptr, sc.d_norm.ptr as *const f32, sc.d_alpha.ptr as *mut f32, 1)?;
+                        gdn.in_proj_b.matmul_prequant(self.stream, sc.d_xq.ptr, sc.d_norm.ptr as *const f32, sc.d_beta.ptr as *mut f32, 1)?;
+                    }
                     let cs = caches[vi].conv.as_ref().unwrap();
                     let ss = caches[vi].ssm.as_ref().unwrap();
                     unsafe {
@@ -1389,22 +1469,66 @@ impl AceLoopedLm {
                 }
             }
             unsafe {
-                ops_ext::rad_llm_res_add_batch(self.stream, sc.d_x.ptr as *mut f32, sc.d_proj.ptr as *const f32, h as i32, 1);
-                ops_ext::rad_llm_rmsnorm(self.stream, sc.d_x.ptr as *const f32, layer.post_norm.ptr as *const f32, sc.d_norm.ptr as *mut f32, h as i32, 1, self.rms_eps, 1.0);
+                ops_ext::rad_llm_post_res_rmsnorm_q8(
+                    self.stream,
+                    sc.d_x.ptr as *mut f32,
+                    sc.d_proj.ptr as *const f32,
+                    std::ptr::null(),
+                    layer.post_norm.ptr as *const f32,
+                    sc.d_norm.ptr as *mut f32,
+                    sc.d_xq.ptr,
+                    h as i32,
+                    1,
+                    self.rms_eps,
+                    1.0,
+                    1,
+                );
             }
-            layer.gate_proj.matmul(self.stream, sc.d_norm.ptr as *const f32, sc.d_xq.ptr, sc.d_ff_gate.ptr as *mut f32, 1)?;
-            layer.up_proj.matmul(self.stream, sc.d_norm.ptr as *const f32, sc.d_xq.ptr, sc.d_ff_up.ptr as *mut f32, 1)?;
+            let gu_fused = layer.gate_proj.fmt == LinearFormat::Q4_0
+                && layer.up_proj.fmt == LinearFormat::Q4_0
+                && layer.gate_proj.bias.is_none()
+                && layer.up_proj.bias.is_none()
+                && unsafe {
+                    ops_ext::rad_llm_pair_q4_b14(
+                        self.stream,
+                        layer.gate_proj.w.ptr as *const u8,
+                        layer.up_proj.w.ptr as *const u8,
+                        sc.d_xq.ptr,
+                        sc.d_ff_gate.ptr as *mut f32,
+                        sc.d_ff_up.ptr as *mut f32,
+                        ff as i32,
+                        ff as i32,
+                        h as i32,
+                        1,
+                    ) == 0
+                };
+            if !gu_fused {
+                layer.gate_proj.matmul_prequant(self.stream, sc.d_xq.ptr, sc.d_norm.ptr as *const f32, sc.d_ff_gate.ptr as *mut f32, 1)?;
+                layer.up_proj.matmul_prequant(self.stream, sc.d_xq.ptr, sc.d_norm.ptr as *const f32, sc.d_ff_up.ptr as *mut f32, 1)?;
+            }
             unsafe {
-                ops_ext::rad_llm_act_mul_q8(self.stream, sc.d_ff_gate.ptr as *const f32, sc.d_ff_up.ptr as *const f32, sc.d_ff_act.ptr as *mut f32, sc.d_xq.ptr, ff as i32, 1, 0, 0);
+                ops_ext::rad_llm_act_mul_q8(self.stream, sc.d_ff_gate.ptr as *const f32, sc.d_ff_up.ptr as *const f32, sc.d_ff_act.ptr as *mut f32, sc.d_xq.ptr, ff as i32, 1, 0, 1);
             }
-            layer.down_proj.matmul(self.stream, sc.d_ff_act.ptr as *const f32, sc.d_xq.ptr, sc.d_proj.ptr as *mut f32, 1)?;
-            unsafe {
-                ops_ext::rad_llm_res_add_batch(self.stream, sc.d_x.ptr as *mut f32, sc.d_proj.ptr as *const f32, h as i32, 1);
-            }
+            layer.down_proj.matmul_prequant(self.stream, sc.d_xq.ptr, sc.d_ff_act.ptr as *const f32, sc.d_proj.ptr as *mut f32, 1)?;
+            pending_res = true;
         }
 
+        let final_delta = if pending_res { sc.d_proj.ptr as *const f32 } else { std::ptr::null() };
         unsafe {
-            ops_ext::rad_llm_rmsnorm(self.stream, sc.d_x.ptr as *const f32, self.final_norm.ptr as *const f32, sc.d_norm.ptr as *mut f32, h as i32, 1, self.rms_eps, 1.0);
+            ops_ext::rad_llm_post_res_rmsnorm_q8(
+                self.stream,
+                sc.d_x.ptr as *mut f32,
+                final_delta,
+                std::ptr::null(),
+                self.final_norm.ptr as *const f32,
+                sc.d_norm.ptr as *mut f32,
+                sc.d_xq.ptr,
+                h as i32,
+                1,
+                self.rms_eps,
+                1.0,
+                1,
+            );
         }
         let (head, d_logits) = if music_only {
             (&self.music_lm_head, &sc.d_logits_music)
@@ -1412,7 +1536,7 @@ impl AceLoopedLm {
             (&self.full_lm_head, &sc.d_logits_full)
         };
         let v_out = head.n_out;
-        head.matmul(self.stream, sc.d_norm.ptr as *const f32, sc.d_xq.ptr, d_logits.ptr as *mut f32, 1)?;
+        head.matmul_prequant(self.stream, sc.d_xq.ptr, sc.d_norm.ptr as *const f32, d_logits.ptr as *mut f32, 1)?;
         unsafe { rad_hip::hipStreamSynchronize(self.stream); }
         let mut logits = vec![0.0f32; v_out];
         let l_raw = unsafe { std::slice::from_raw_parts_mut(logits.as_mut_ptr() as *mut u8, v_out * 4) };

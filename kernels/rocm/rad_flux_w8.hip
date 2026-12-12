@@ -1490,8 +1490,12 @@ int rad_rocm_gemm_q4_w8a8(hipStream_t s, const uint8_t* W, const void* Xq, float
 }
 
 int rad_rocm_gemm_q8_w8a8(hipStream_t s, const uint8_t* W, const void* Xq, float* Y, int n, int k, int B) {
-    int no_w8 = rocm_w8_disabled();
-    if (no_w8 || B < 24 || (k & 31) != 0 || (n & 31) != 0) return 0;
+    static int no_q8_w8 = -1;
+    if (no_q8_w8 < 0) {
+        const char* no_w8 = getenv("RAD_NO_W8A8");
+        no_q8_w8 = (no_w8 && no_w8[0] != '0') ? 1 : 0;
+    }
+    if (no_q8_w8 || B < 24 || (k & 31) != 0 || (n & 31) != 0) return 0;
     bool cap = rocm_is_capturing(s);
     RocmW8Entry we;
     if (cap) {

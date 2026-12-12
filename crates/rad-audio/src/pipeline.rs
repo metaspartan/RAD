@@ -5,6 +5,7 @@ use crate::music::{MusicEngine, MusicParams};
 use crate::tts::{GenericTtsEngine, LibraTtsEngine, TtsParams};
 use crate::voxcpm2::{VoxCpm2Engine, VoxCpm2Params};
 use crate::wav::{encode_audio, resample_linear};
+use crate::yue2::{YuE2Engine, YuE2Params};
 use anyhow::Result;
 use rad_hip::HipStream;
 use std::path::{Path, PathBuf};
@@ -77,6 +78,7 @@ enum LoadedAudioBackend {
     VoxCpm2(VoxCpm2Engine),
     MiniMaxMusic3(MiniMaxMusic3Engine),
     AceMusicFlash(AceMusicFlashEngine),
+    YuE2(YuE2Engine),
     Tts(GenericTtsEngine),
     Music(MusicEngine),
 }
@@ -144,6 +146,11 @@ impl AudioPipeline {
                 let eng = AceMusicFlashEngine::load(&base, cfg.clone(), stream)?;
                 cfg = eng.cfg.clone();
                 LoadedAudioBackend::AceMusicFlash(eng)
+            }
+            AudioArch::YuE2 if base.join("qwen.tiktoken").is_file() => {
+                let eng = YuE2Engine::load(&base, cfg.clone(), stream)?;
+                cfg = eng.cfg.clone();
+                LoadedAudioBackend::YuE2(eng)
             }
             _ if cfg.modality == AudioModality::Speech => {
                 LoadedAudioBackend::Tts(GenericTtsEngine::load(model_path, cfg.clone(), stream)?)
@@ -246,6 +253,27 @@ impl AudioPipeline {
                     steps: req.steps.unwrap_or(self.cfg.default_steps),
                     seed,
                     use_abc,
+                };
+                eng.generate(&p)?
+            }
+            LoadedAudioBackend::YuE2(eng) => {
+                let cot = std::env::var("RAD_YUE2_COT").unwrap_or_else(|_| "full".to_string());
+                let cfg_env = std::env::var("RAD_YUE2_CFG")
+                    .ok()
+                    .and_then(|s| s.parse::<f32>().ok());
+                let steps = std::env::var("RAD_YUE2_ODE_STEPS")
+                    .ok()
+                    .and_then(|s| s.parse::<usize>().ok())
+                    .or(req.steps)
+                    .unwrap_or(self.cfg.default_steps);
+                let p = YuE2Params {
+                    prompt: &req.input,
+                    lyrics: req.lyrics.as_deref(),
+                    duration_seconds: req.duration_seconds,
+                    steps,
+                    seed,
+                    cot: cot.as_str(),
+                    cfg_scale: req.guidance_scale.or(cfg_env),
                 };
                 eng.generate(&p)?
             }

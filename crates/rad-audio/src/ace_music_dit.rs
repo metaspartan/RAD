@@ -1,5 +1,6 @@
 use anyhow::{anyhow, Result};
 use rad_core::arch::ops_ext;
+use rad_core::ops;
 use rad_core::weights::dequant::quantize_f32_rows_to_q;
 use rad_core::weights::{
     dev_alloc, dev_copy_from, dev_copy_to_host, upload_bytes, upload_f32, GpuLinear, LinearFormat,
@@ -303,24 +304,31 @@ fn run_qwen35_tower_gpu(
     let q_dim = cfg.num_heads * cfg.head_dim;
     let conv_dim = cfg.gdn_k_heads * cfg.gdn_head_dim * 2 + cfg.gdn_v_heads * cfg.gdn_head_dim;
 
+    let mut pending_res = false;
     for (li, blk) in blocks.iter().enumerate() {
+        let reverse_gdn = matches!(&blk.mixer, Qwen35Mixer::Gdn(_)) && bidirectional && (li % 2 == 1);
+        let delta_ptr = if pending_res { sc.d_proj.ptr as *const f32 } else { std::ptr::null() };
         unsafe {
-            ops_ext::rad_llm_rmsnorm(
+            ops_ext::rad_llm_post_res_rmsnorm_q8(
                 stream,
-                sc.d_x.ptr as *const f32,
+                sc.d_x.ptr as *mut f32,
+                delta_ptr,
+                std::ptr::null(),
                 blk.input_norm.ptr as *const f32,
                 sc.d_norm.ptr as *mut f32,
+                sc.d_xq.ptr,
                 h as i32,
                 seq as i32,
                 cfg.rms_eps,
                 1.0,
+                if reverse_gdn { 0 } else { 1 },
             );
         }
         match &blk.mixer {
             Qwen35Mixer::Gqa(gqa) => {
-                gqa.q_proj.matmul(stream, sc.d_norm.ptr as *const f32, sc.d_xq.ptr, sc.d_q_full.ptr as *mut f32, seq)?;
-                gqa.k_proj.matmul(stream, sc.d_norm.ptr as *const f32, sc.d_xq.ptr, sc.d_k.ptr as *mut f32, seq)?;
-                gqa.v_proj.matmul(stream, sc.d_norm.ptr as *const f32, sc.d_xq.ptr, sc.d_v.ptr as *mut f32, seq)?;
+                gqa.q_proj.matmul_prequant(stream, sc.d_xq.ptr, sc.d_norm.ptr as *const f32, sc.d_q_full.ptr as *mut f32, seq)?;
+                gqa.k_proj.matmul_prequant(stream, sc.d_xq.ptr, sc.d_norm.ptr as *const f32, sc.d_k.ptr as *mut f32, seq)?;
+                gqa.v_proj.matmul_prequant(stream, sc.d_xq.ptr, sc.d_norm.ptr as *const f32, sc.d_v.ptr as *mut f32, seq)?;
                 unsafe {
                     ops_ext::rad_llm_q_gate_split(
                         stream,
@@ -445,7 +453,7 @@ fn run_qwen35_tower_gpu(
                 }
             }
             Qwen35Mixer::Gdn(gdn) => {
-                let reverse = bidirectional && (li % 2 == 1);
+                let reverse = reverse_gdn;
                 let gdn_in_ptr = if reverse {
                     unsafe {
                         ops_ext::rad_ace_reverse_rows(
@@ -455,15 +463,16 @@ fn run_qwen35_tower_gpu(
                             seq as i32,
                             h as i32,
                         );
+                        ops::rad_quantize_q8_1(stream, sc.d_rev.ptr as *const f32, sc.d_xq.ptr, h as i32, seq as i32);
                     }
                     sc.d_rev.ptr as *const f32
                 } else {
                     sc.d_norm.ptr as *const f32
                 };
-                gdn.in_proj_qkv.matmul(stream, gdn_in_ptr, sc.d_xq.ptr, sc.d_qkv.ptr as *mut f32, seq)?;
-                gdn.in_proj_z.matmul(stream, gdn_in_ptr, sc.d_xq.ptr, sc.d_z.ptr as *mut f32, seq)?;
-                gdn.in_proj_a.matmul(stream, gdn_in_ptr, sc.d_xq.ptr, sc.d_alpha.ptr as *mut f32, seq)?;
-                gdn.in_proj_b.matmul(stream, gdn_in_ptr, sc.d_xq.ptr, sc.d_beta.ptr as *mut f32, seq)?;
+                gdn.in_proj_qkv.matmul_prequant(stream, sc.d_xq.ptr, gdn_in_ptr, sc.d_qkv.ptr as *mut f32, seq)?;
+                gdn.in_proj_z.matmul_prequant(stream, sc.d_xq.ptr, gdn_in_ptr, sc.d_z.ptr as *mut f32, seq)?;
+                gdn.in_proj_a.matmul_prequant(stream, sc.d_xq.ptr, gdn_in_ptr, sc.d_alpha.ptr as *mut f32, seq)?;
+                gdn.in_proj_b.matmul_prequant(stream, sc.d_xq.ptr, gdn_in_ptr, sc.d_beta.ptr as *mut f32, seq)?;
                 unsafe {
                     rad_hip::hipMemcpyAsync(sc.d_conv_state.ptr, sc.d_zero_conv.ptr, sc.conv_bytes, 3, stream);
                     rad_hip::hipMemcpyAsync(sc.d_ssm_state.ptr, sc.d_zero_ssm.ptr, sc.ssm_bytes, 3, stream);
@@ -534,20 +543,23 @@ fn run_qwen35_tower_gpu(
             }
         }
         unsafe {
-            ops_ext::rad_llm_res_add_batch(stream, sc.d_x.ptr as *mut f32, sc.d_proj.ptr as *const f32, h as i32, seq as i32);
-            ops_ext::rad_llm_rmsnorm(
+            ops_ext::rad_llm_post_res_rmsnorm_q8(
                 stream,
-                sc.d_x.ptr as *const f32,
+                sc.d_x.ptr as *mut f32,
+                sc.d_proj.ptr as *const f32,
+                std::ptr::null(),
                 blk.post_norm.ptr as *const f32,
                 sc.d_norm.ptr as *mut f32,
+                sc.d_xq.ptr,
                 h as i32,
                 seq as i32,
                 cfg.rms_eps,
                 1.0,
+                1,
             );
         }
-        blk.gate_proj.matmul(stream, sc.d_norm.ptr as *const f32, sc.d_xq.ptr, sc.d_ff_gate.ptr as *mut f32, seq)?;
-        blk.up_proj.matmul(stream, sc.d_norm.ptr as *const f32, sc.d_xq.ptr, sc.d_ff_up.ptr as *mut f32, seq)?;
+        blk.gate_proj.matmul_prequant(stream, sc.d_xq.ptr, sc.d_norm.ptr as *const f32, sc.d_ff_gate.ptr as *mut f32, seq)?;
+        blk.up_proj.matmul_prequant(stream, sc.d_xq.ptr, sc.d_norm.ptr as *const f32, sc.d_ff_up.ptr as *mut f32, seq)?;
         unsafe {
             ops_ext::rad_llm_act_mul_q8(
                 stream,
@@ -558,25 +570,28 @@ fn run_qwen35_tower_gpu(
                 ff as i32,
                 seq as i32,
                 0,
-                0,
+                1,
             );
         }
-        blk.down_proj.matmul(stream, sc.d_ff_act.ptr as *const f32, sc.d_xq.ptr, sc.d_proj.ptr as *mut f32, seq)?;
-        unsafe {
-            ops_ext::rad_llm_res_add_batch(stream, sc.d_x.ptr as *mut f32, sc.d_proj.ptr as *const f32, h as i32, seq as i32);
-        }
+        blk.down_proj.matmul_prequant(stream, sc.d_xq.ptr, sc.d_ff_act.ptr as *const f32, sc.d_proj.ptr as *mut f32, seq)?;
+        pending_res = true;
     }
 
+    let final_delta = if pending_res { sc.d_proj.ptr as *const f32 } else { std::ptr::null() };
     unsafe {
-        ops_ext::rad_llm_rmsnorm(
+        ops_ext::rad_llm_post_res_rmsnorm_q8(
             stream,
-            sc.d_x.ptr as *const f32,
+            sc.d_x.ptr as *mut f32,
+            final_delta,
+            std::ptr::null(),
             final_norm.ptr as *const f32,
             sc.d_norm.ptr as *mut f32,
+            std::ptr::null_mut(),
             h as i32,
             seq as i32,
             cfg.rms_eps,
             1.0,
+            0,
         );
     }
     Ok(())

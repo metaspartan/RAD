@@ -1420,13 +1420,13 @@ int rad_vae_groupnorm_silu(hipStream_t s, const float* x, const float* w, const 
     return 0;
 }
 
-int rad_vae_conv2d(hipStream_t s, const float* x, const float* weight, const float* bias, float* y, int cin, int cout, int hin, int win, int hout, int wout, int kh, int kw, int stride, int pad) {
+static int rad_vae_conv2d_impl(hipStream_t s, const float* x, const float* weight, const float* bias, float* y, int cin, int cout, int hin, int win, int hout, int wout, int kh, int kw, int stride, int pad, int force_i8) {
     static int use_ane_vae = ((getenv("RAD_ANE_VAE") != nullptr && strcmp(getenv("RAD_ANE_VAE"), "1") == 0) || (getenv("RAD_VAE_ANE") != nullptr && strcmp(getenv("RAD_VAE_ANE"), "1") == 0)) ? 1 : 0;
     if (use_ane_vae && rad_ane_conv2d_f32(s, x, weight, bias, y, cin, cout, hin, win, hout, wout, kh, kw, stride, pad)) {
         return 0;
     }
     static int vae_use_i8 = (getenv("RAD_VAE_I8") != nullptr && strcmp(getenv("RAD_VAE_I8"), "1") == 0) ? 1 : 0;
-    if (rad_mtl_has_nax() && vae_use_i8 && cout >= 64 && (cout & 31) == 0 && (hout * wout) >= 128) {
+    if (rad_mtl_has_nax() && (vae_use_i8 || force_i8) && cout >= 64 && (cout & 31) == 0 && (hout * wout) >= 128) {
         int k_raw = cin * kh * kw;
         int k_pad = (k_raw + 63) & ~63;
         VaeWI8Entry we = get_cached_vae_wi8(weight, cout, k_raw, k_pad);
@@ -1547,6 +1547,10 @@ int rad_vae_conv2d(hipStream_t s, const float* x, const float* weight, const flo
     RadVaeConvParams p{cin, cout, hin, win, hout, wout, kh, kw, stride, pad, bias != nullptr ? 1 : 0};
     rad_mtl_dispatch(s, "mtl_rad_vae_conv2d", cdiv(wout, 16), cdiv(hout, 16), (uint32_t)cout, 16, 16, 1, bufs, 4, &p, sizeof(p));
     return 0;
+}
+
+int rad_vae_conv2d(hipStream_t s, const float* x, const float* weight, const float* bias, float* y, int cin, int cout, int hin, int win, int hout, int wout, int kh, int kw, int stride, int pad) {
+    return rad_vae_conv2d_impl(s, x, weight, bias, y, cin, cout, hin, win, hout, wout, kh, kw, stride, pad, 0);
 }
 
 int rad_vae_upsample2x(hipStream_t s, const float* x, float* y, int c, int h, int w) {
@@ -2160,7 +2164,8 @@ int rad_ace_conv2d_small_cout(hipStream_t s, const float* x, const float* weight
 }
 
 int rad_ace_conv2d(hipStream_t s, const float* x, const float* weight, const float* bias, float* y, int cin, int cout, int hin, int win, int hout, int wout, int kh, int kw, int stride, int pad) {
-    return rad_vae_conv2d(s, x, weight, bias, y, cin, cout, hin, win, hout, wout, kh, kw, stride, pad);
+    static int ace_use_i8 = (getenv("RAD_ACE_W8A8") != nullptr && strcmp(getenv("RAD_ACE_W8A8"), "0") == 0) ? 0 : 1;
+    return rad_vae_conv2d_impl(s, x, weight, bias, y, cin, cout, hin, win, hout, wout, kh, kw, stride, pad, ace_use_i8);
 }
 
 int rad_ace_bn_add_transpose(hipStream_t s, const float* h2, const float* sc, float* out, int t_frames, int c_2d, int f_dim) {
