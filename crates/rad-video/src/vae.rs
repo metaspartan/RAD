@@ -10,7 +10,7 @@ use crate::dit::build_rope_3d;
 pub(crate) fn use_fused_vae_nax_qkv() -> bool {
     #[cfg(target_os = "macos")]
     {
-        if std::env::var("RAD_FLUX_SAGE2").map(|v| v == "0").unwrap_or(false) {
+        if !std::env::var("RAD_VAE_SAGE2").map(|v| v == "1").unwrap_or(false) {
             return false;
         }
         unsafe { ops::rad_mtl_has_nax() != 0 }

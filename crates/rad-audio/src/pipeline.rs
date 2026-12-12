@@ -1,12 +1,11 @@
 use crate::ace_music_flash::{AceMusicFlashEngine, AceMusicFlashParams};
 use crate::config::{AudioArch, AudioConfig, AudioFormat, AudioModality};
 use crate::minimax_music3::{MiniMaxMusic3Engine, MiniMaxMusic3Params};
-use crate::music::{MusicEngine, MusicParams};
-use crate::tts::{GenericTtsEngine, LibraTtsEngine, TtsParams};
+use crate::tts::{LibraTtsEngine, TtsParams};
 use crate::voxcpm2::{VoxCpm2Engine, VoxCpm2Params};
 use crate::wav::{encode_audio, resample_linear};
 use crate::yue2::{YuE2Engine, YuE2Params};
-use anyhow::Result;
+use anyhow::{anyhow, Result};
 use rad_hip::HipStream;
 use std::path::{Path, PathBuf};
 use std::time::Instant;
@@ -79,8 +78,6 @@ enum LoadedAudioBackend {
     MiniMaxMusic3(MiniMaxMusic3Engine),
     AceMusicFlash(AceMusicFlashEngine),
     YuE2(YuE2Engine),
-    Tts(GenericTtsEngine),
-    Music(MusicEngine),
 }
 
 pub struct AudioPipeline {
@@ -152,10 +149,27 @@ impl AudioPipeline {
                 cfg = eng.cfg.clone();
                 LoadedAudioBackend::YuE2(eng)
             }
-            _ if cfg.modality == AudioModality::Speech => {
-                LoadedAudioBackend::Tts(GenericTtsEngine::load(model_path, cfg.clone(), stream)?)
+            AudioArch::LibraTts => {
+                return Err(anyhow!("Libra-TTS requires model.safetensors and codec.safetensors in {}", base.display()));
             }
-            _ => LoadedAudioBackend::Music(MusicEngine::load(model_path, cfg.clone(), stream)?),
+            AudioArch::VoxCpm2 => {
+                return Err(anyhow!("VoxCPM2 requires model.safetensors and audiovae.pth (or audiovae.safetensors) in {}", base.display()));
+            }
+            AudioArch::MiniMaxMusic3 => {
+                return Err(anyhow!("MiniMax-Music3 requires language_model, rvq_depth_decoder, condition_encoder, transformer, and vocoder directories in {}", base.display()));
+            }
+            AudioArch::AceMusicFlash => {
+                return Err(anyhow!("ACE-Music-V1-Flash requires lm, dit, and decoder directories in {}", base.display()));
+            }
+            AudioArch::YuE2 => {
+                return Err(anyhow!("YuE2 requires qwen.tiktoken and model weights in {}", base.display()));
+            }
+            other => {
+                return Err(anyhow!(
+                    "audio architecture {:?} does not have a native inference backend implemented in RAD (supported native engines: libra-tts, voxcpm2, minimax-music3, ace-music-v1-flash, yue2-3b)",
+                    other
+                ));
+            }
         };
         eprintln!(
             "rad-audio {:?} pipeline ready in {:.2}s (sr={}Hz, ch={}, frame_rate={:.2}Hz, voices={})",
@@ -211,23 +225,6 @@ impl AudioPipeline {
                 };
                 eng.synthesize(&p)?
             }
-            LoadedAudioBackend::Tts(eng) => {
-                let p = TtsParams {
-                    text: &req.input,
-                    voice: req.voice.as_deref(),
-                    language: req.language.as_deref(),
-                    instructions: req.instructions.as_deref(),
-                    reference_audio: req.reference_audio.as_deref(),
-                    reference_text: req.reference_text.as_deref(),
-                    speed: req.speed.unwrap_or(1.0),
-                    temperature: req.temperature.unwrap_or(0.5),
-                    top_k: req.top_k.unwrap_or(50),
-                    repetition_penalty: req.repetition_penalty.unwrap_or(1.05),
-                    max_frames: self.cfg.max_frames,
-                    seed,
-                };
-                eng.synthesize(&p)?
-            }
             LoadedAudioBackend::MiniMaxMusic3(eng) => {
                 let p = MiniMaxMusic3Params {
                     prompt: &req.input,
@@ -274,19 +271,6 @@ impl AudioPipeline {
                     seed,
                     cot: cot.as_str(),
                     cfg_scale: req.guidance_scale.or(cfg_env),
-                };
-                eng.generate(&p)?
-            }
-            LoadedAudioBackend::Music(eng) => {
-                let p = MusicParams {
-                    prompt: &req.input,
-                    lyrics: req.lyrics.as_deref(),
-                    duration_seconds: req.duration_seconds.unwrap_or(10.0),
-                    steps: req.steps.unwrap_or(self.cfg.default_steps),
-                    guidance_scale: req.guidance_scale.unwrap_or(self.cfg.default_guidance),
-                    bpm: req.bpm,
-                    seed,
-                    midi_pitches: req.midi_pitches.as_deref(),
                 };
                 eng.generate(&p)?
             }

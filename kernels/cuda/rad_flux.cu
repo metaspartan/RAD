@@ -492,28 +492,32 @@ extern "C" __global__ void rad_flux_bidir_attn_tc_k(
 
 extern "C" __global__ void rad_flux_bidir_attn_scalar_k(
     const float* __restrict__ q, const float* __restrict__ k, const float* __restrict__ v,
-    float* __restrict__ out, int seq_len, int n_head, int dh)
+    float* __restrict__ out, int q_len, int kv_len, int n_head, int dh, int is_causal)
 {
     int h = blockIdx.x;
     int t = blockIdx.y;
-    if (h >= n_head || t >= seq_len) return;
+    if (h >= n_head || t >= q_len) return;
     int tid = threadIdx.x;
     float scale = rsqrtf((float)dh);
     int stride_tok = n_head * dh;
-    __shared__ float sm_q[128];
-    __shared__ float sm_o[128];
+    __shared__ float sm_q[512];
+    __shared__ float sm_o[512];
     __shared__ float sm_red[128];
-    size_t qoff = (size_t)t * stride_tok + h * dh;
-    if (tid < dh) {
-        sm_q[tid] = q[qoff + tid];
-        sm_o[tid] = 0.0f;
+    size_t qoff = (size_t)t * stride_tok + (size_t)h * dh;
+    for (int d = tid; d < dh; d += 128) {
+        sm_q[d] = q[qoff + d];
+        sm_o[d] = 0.0f;
     }
     __syncthreads();
     float m_loc = -1e30f;
     float l_loc = 0.0f;
-    for (int s = 0; s < seq_len; ++s) {
-        size_t koff = (size_t)s * stride_tok + h * dh;
-        float prod = (tid < dh) ? (sm_q[tid] * k[koff + tid]) : 0.0f;
+    int s_end = is_causal ? ((t + 1) < kv_len ? (t + 1) : kv_len) : kv_len;
+    for (int s = 0; s < s_end; ++s) {
+        size_t koff = (size_t)s * stride_tok + (size_t)h * dh;
+        float prod = 0.0f;
+        for (int d = tid; d < dh; d += 128) {
+            prod += sm_q[d] * k[koff + d];
+        }
         sm_red[tid] = prod;
         __syncthreads();
         for (int st = 64; st > 0; st >>= 1) {
@@ -525,12 +529,16 @@ extern "C" __global__ void rad_flux_bidir_attn_scalar_k(
         float eo = expf(m_loc - m_new);
         float ec = expf(sc - m_new);
         l_loc = l_loc * eo + ec;
-        if (tid < dh) sm_o[tid] = sm_o[tid] * eo + ec * v[koff + tid];
+        for (int d = tid; d < dh; d += 128) {
+            sm_o[d] = sm_o[d] * eo + ec * v[koff + d];
+        }
         m_loc = m_new;
         __syncthreads();
     }
     float inv_l = l_loc > 0.0f ? (1.0f / l_loc) : 0.0f;
-    if (tid < dh) out[qoff + tid] = sm_o[tid] * inv_l;
+    for (int d = tid; d < dh; d += 128) {
+        out[qoff + d] = sm_o[d] * inv_l;
+    }
 }
 
 extern "C" __global__ void rad_flux_swiglu_split_k(
@@ -1339,7 +1347,7 @@ int rad_flux_bidir_attn(void* s_v, const float* q, const float* k, const float* 
         return 0;
     }
     g_cu_fa2_qk_tag = nullptr;
-    rad_flux_bidir_attn_scalar_k<<<dim3(n_head, seq_len), dim3(128), 0, s>>>(q, k, v, out, seq_len, n_head, dh);
+    rad_flux_bidir_attn_scalar_k<<<dim3(n_head, seq_len), dim3(128), 0, s>>>(q, k, v, out, seq_len, seq_len, n_head, dh, 0);
     return 0;
 }
 int rad_flux_cross_attn(void* s_v, const float* q, const float* k, const float* v, float* out, int q_len, int kv_len, int n_head, int dh, int is_causal) {
@@ -1360,6 +1368,10 @@ int rad_flux_cross_attn(void* s_v, const float* q, const float* k, const float* 
         rad_flux_v_to_h16_t32_cu_k<<<dim3(kv_pad >> 5, n_head), dim3(256), 0, s>>>(v, vh, kv_len, kv_pad, n_head, dh);
         if (dh == 128) rad_flux_bidir_attn_fa2_t<128><<<dim3(n_head, (q_len + 127) / 128), dim3(256), 0, s>>>(qh, kh, vh, out, q_len, q_pad, kv_len, kv_pad, n_head, is_causal);
         else rad_flux_bidir_attn_fa2_t<64><<<dim3(n_head, (q_len + 127) / 128), dim3(256), 0, s>>>(qh, kh, vh, out, q_len, q_pad, kv_len, kv_pad, n_head, is_causal);
+        return 0;
+    }
+    if (dh > 0 && dh <= 512) {
+        rad_flux_bidir_attn_scalar_k<<<dim3(n_head, q_len), dim3(128), 0, s>>>(q, k, v, out, q_len, kv_len, n_head, dh, is_causal);
         return 0;
     }
     return -1;

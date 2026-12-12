@@ -281,7 +281,7 @@ impl AceMusicDecoder {
         let bn_conv2 = src.load_linear_gpu(
             "bottleneck_block.conv2.weight",
             Some("bottleneck_block.conv2.bias"),
-            LinearFormat::Q8_0,
+            LinearFormat::F32,
         )?;
         let bn_shortcut = src.load_linear_gpu(
             "bottleneck_block.shortcut.weight",
@@ -895,31 +895,172 @@ pub fn istft_centered(
     out
 }
 
-pub fn normalize_and_soft_clip_stereo(samples: &mut [f32], target_rms_db: f32) {
-    if samples.is_empty() {
-        return;
+fn bs1770_k_weight_stereo_gain(samples: &[f32], target_lufs: f32) -> f32 {
+    let n_frames = samples.len() / 2;
+    if n_frames == 0 {
+        return 1.0;
     }
-    let mut sum_sq = 0.0f64;
-    for &s in samples.iter() {
-        sum_sq += (s as f64) * (s as f64);
+    const B0: [f64; 3] = [1.53512485958697, -2.69169618940638, 1.19839281085285];
+    const A0: [f64; 2] = [-1.69065929318241, 0.73248077421585];
+    const B1: [f64; 3] = [1.0, -2.0, 1.0];
+    const A1: [f64; 2] = [-1.99004745483398, 0.99007225036621];
+    let hop = 4800usize;
+    let pad_frames = if n_frames < 4 * hop { 4 * hop } else { n_frames };
+    let n_hops = pad_frames / hop;
+    let mut energies = Vec::with_capacity(n_hops);
+    let mut z0 = [[0.0f64; 2]; 2];
+    let mut z1 = [[0.0f64; 2]; 2];
+    let mut acc = 0.0f64;
+    let mut in_hop = 0usize;
+    for i in 0..(n_hops * hop) {
+        let mut p = 0.0f64;
+        for ch in 0..2 {
+            let x = if i < n_frames { samples[i * 2 + ch] as f64 } else { 0.0 };
+            let y0 = B0[0] * x + z0[ch][0];
+            z0[ch][0] = B0[1] * x - A0[0] * y0 + z0[ch][1];
+            z0[ch][1] = B0[2] * x - A0[1] * y0;
+            let y1 = B1[0] * y0 + z1[ch][0];
+            z1[ch][0] = B1[1] * y0 - A1[0] * y1 + z1[ch][1];
+            z1[ch][1] = B1[2] * y0 - A1[1] * y1;
+            p += y1 * y1;
+        }
+        acc += p;
+        in_hop += 1;
+        if in_hop == hop {
+            energies.push(acc / (hop as f64));
+            acc = 0.0;
+            in_hop = 0;
+        }
     }
-    let rms = (sum_sq / (samples.len() as f64)).sqrt();
-    if rms > 1e-6 {
-        let target_rms = 10.0f64.powf((target_rms_db as f64) / 20.0);
-        let gain = (target_rms / rms).clamp(0.1, 8.0) as f32;
-        let knee = 10.0f32.powf(-2.0 / 20.0);
-        let ceiling = 10.0f32.powf(-0.05 / 20.0);
-        let span = ceiling - knee;
-        for s in samples.iter_mut() {
-            let v = *s * gain;
-            let a = v.abs();
-            if a > knee {
-                let shaped = knee + span * (1.0 - (-(a - knee) / span).exp());
-                *s = v.signum() * shaped;
+    if energies.len() < 4 {
+        return 1.0;
+    }
+    let abs_gate = 10.0f64.powf((-70.0 + 0.691) / 10.0);
+    let mut audible = Vec::with_capacity(energies.len() - 3);
+    for w in energies.windows(4) {
+        let blk = 0.25 * (w[0] + w[1] + w[2] + w[3]);
+        if blk > abs_gate {
+            audible.push(blk);
+        }
+    }
+    if audible.is_empty() {
+        return 1.0;
+    }
+    let abs_mean = audible.iter().sum::<f64>() / (audible.len() as f64);
+    let rel_gate = abs_mean * 0.1;
+    let mut g_sum = 0.0f64;
+    let mut g_cnt = 0usize;
+    for &b in &audible {
+        if b >= rel_gate {
+            g_sum += b;
+            g_cnt += 1;
+        }
+    }
+    if g_cnt == 0 {
+        return 1.0;
+    }
+    let loudness = -0.691 + 10.0 * (g_sum / (g_cnt as f64)).log10();
+    (10.0f64.powf(((target_lufs as f64) - loudness) / 20.0)).clamp(0.1, 8.0) as f32
+}
+
+fn build_oversample_4x_fir() -> Vec<f32> {
+    let mut fir = Vec::with_capacity(271);
+    for k in -135i32..=135i32 {
+        let phase = (k as f64) * (0.95 / 4.0);
+        let sinc = if phase.abs() < 1e-12 {
+            1.0
+        } else {
+            let x = PI * phase;
+            x.sin() / x
+        };
+        let c = (phase.clamp(-32.0, 32.0) * PI / 64.0).cos();
+        fir.push((sinc * c * c * (0.95 / 4.0)) as f32);
+    }
+    fir
+}
+
+fn soft_clip_mono_4x(x: &[f32], fir: &[f32]) -> Vec<f32> {
+    let n = x.len();
+    if n == 0 {
+        return Vec::new();
+    }
+    let half = (fir.len() - 1) / 2;
+    let up_len = n * 4;
+    let mut up = vec![0.0f32; up_len];
+    let threshold = 10.0f32.powf(-0.01 / 20.0);
+    let knee = 10.0f32.powf(-2.0 / 20.0);
+    let room = threshold - knee;
+    let mut phases: [Vec<(isize, f32)>; 4] = [Vec::new(), Vec::new(), Vec::new(), Vec::new()];
+    for (ti, &coeff) in fir.iter().enumerate() {
+        let offset = (ti as isize) - (half as isize);
+        let p = offset.rem_euclid(4) as usize;
+        let step = offset.div_euclid(4);
+        phases[p].push((step, coeff * 4.0));
+    }
+    for i in 0..n {
+        let base = i * 4;
+        for p in 0..4 {
+            let mut acc = 0.0f32;
+            for &(step, w) in &phases[p] {
+                let si = (i as isize) - step;
+                if si >= 0 && (si as usize) < n {
+                    acc += x[si as usize] * w;
+                }
+            }
+            let a = acc.abs();
+            up[base + p] = if a > knee {
+                acc.signum() * (threshold - room * (-(a - knee) / room).exp())
             } else {
-                *s = v;
+                acc
+            };
+        }
+    }
+    let mut out = vec![0.0f32; n];
+    for i in 0..n {
+        let center = (i * 4) as isize;
+        let mut acc = 0.0f32;
+        for (ti, &w) in fir.iter().enumerate() {
+            let ui = center + (ti as isize) - (half as isize);
+            if ui >= 0 && (ui as usize) < up_len {
+                acc += up[ui as usize] * w;
             }
         }
+        out[i] = acc.clamp(-1.0, 1.0);
+    }
+    out
+}
+
+pub fn normalize_and_soft_clip_stereo(samples: &mut [f32], target_lufs: f32) {
+    let n_frames = samples.len() / 2;
+    if n_frames == 0 {
+        return;
+    }
+    let gain = bs1770_k_weight_stereo_gain(samples, target_lufs);
+    let mut left = Vec::with_capacity(n_frames);
+    let mut right = Vec::with_capacity(n_frames);
+    let mut needs_clip = false;
+    let knee = 10.0f32.powf(-2.0 / 20.0);
+    for i in 0..n_frames {
+        let l = samples[i * 2] * gain;
+        let r = samples[i * 2 + 1] * gain;
+        if l.abs() > knee || r.abs() > knee {
+            needs_clip = true;
+        }
+        left.push(l);
+        right.push(r);
+    }
+    if !needs_clip {
+        for i in 0..n_frames {
+            samples[i * 2] = left[i].clamp(-1.0, 1.0);
+            samples[i * 2 + 1] = right[i].clamp(-1.0, 1.0);
+        }
+        return;
+    }
+    let fir = build_oversample_4x_fir();
+    let (cl, cr) = rayon::join(|| soft_clip_mono_4x(&left, &fir), || soft_clip_mono_4x(&right, &fir));
+    for i in 0..n_frames {
+        samples[i * 2] = cl[i];
+        samples[i * 2 + 1] = cr[i];
     }
 }
 
@@ -1063,5 +1204,32 @@ mod tests {
             if err > max_err { max_err = err; }
         }
         assert!(max_err < 1e-4, "istft reconstruction error too high: {max_err}");
+    }
+
+    #[test]
+    fn bs1770_and_oversampled_soft_clip_bounds() {
+        let n = 24000usize;
+        let mut stereo = vec![0.0f32; n * 2];
+        for i in 0..n {
+            let v = (2.0 * PI * 1000.0 * (i as f64) / 48000.0).sin() as f32 * 0.2;
+            stereo[i * 2] = v;
+            stereo[i * 2 + 1] = v;
+        }
+        let g = bs1770_k_weight_stereo_gain(&stereo, -16.0);
+        assert!(g > 0.5 && g < 2.0, "unexpected BS.1770 gain: {g}");
+        normalize_and_soft_clip_stereo(&mut stereo, -16.0);
+        for &s in &stereo {
+            assert!(s.is_finite() && s.abs() <= 1.0);
+        }
+        let mut hot = vec![0.0f32; 4096 * 2];
+        for i in 0..4096 {
+            let v = (2.0 * PI * 440.0 * (i as f64) / 48000.0).sin() as f32 * 2.5;
+            hot[i * 2] = v;
+            hot[i * 2 + 1] = v;
+        }
+        let fir = build_oversample_4x_fir();
+        let clipped = soft_clip_mono_4x(&hot.iter().step_by(2).copied().collect::<Vec<_>>(), &fir);
+        assert_eq!(clipped.len(), 4096);
+        assert!(clipped.iter().all(|&v| v.is_finite() && v.abs() <= 1.0));
     }
 }

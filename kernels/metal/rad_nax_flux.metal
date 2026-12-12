@@ -142,6 +142,183 @@ kernel void mtl_nax_flux_bidir_attn(
     }
 }
 
+kernel void mtl_nax_flux_bidir_attn_d256(
+    device const float* q [[buffer(0)]],
+    device const float* k [[buffer(1)]],
+    device const float* v [[buffer(2)]],
+    device float* out [[buffer(3)]],
+    constant RadFluxAttnNaxParams& p [[buffer(4)]],
+    uint2 gid [[threadgroup_position_in_grid]],
+    uint tid [[thread_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]],
+    uint sg [[simdgroup_index_in_threadgroup]])
+{
+    int h = int(gid.x);
+    int q0 = int(gid.y) * 32;
+    if (h >= p.n_head || q0 >= p.seq_len) return;
+    int dh = p.dh;
+    float scale = rsqrt(float(dh));
+    int stride_tok = p.n_head * dh;
+
+    threadgroup half sm_q0[32 * 128];
+    threadgroup half sm_q1[32 * 128];
+    threadgroup half sm_kv[32 * 128];
+    threadgroup FluxNaxSP sm_sp;
+    threadgroup float sm_m[32];
+    threadgroup float sm_l[32];
+    threadgroup float sm_eo[32];
+
+    for (int idx4 = int(tid); idx4 < 32 * 32; idx4 += 128) {
+        int r = idx4 >> 5;
+        int d4 = idx4 & 31;
+        int gt = q0 + r;
+        threadgroup half4* dst0 = reinterpret_cast<threadgroup half4*>(sm_q0 + r * 128 + d4 * 4);
+        threadgroup half4* dst1 = reinterpret_cast<threadgroup half4*>(sm_q1 + r * 128 + d4 * 4);
+        if (gt < p.seq_len) {
+            ulong qbase = ulong(gt) * ulong(stride_tok) + ulong(h * dh);
+            *dst0 = half4(clamp(*reinterpret_cast<const device float4*>(q + qbase + ulong(d4 * 4)), -65500.0f, 65500.0f));
+            *dst1 = (128 + d4 * 4 < dh)
+                ? half4(clamp(*reinterpret_cast<const device float4*>(q + qbase + 128ul + ulong(d4 * 4)), -65500.0f, 65500.0f))
+                : half4(0.0h);
+        } else {
+            *dst0 = half4(0.0h);
+            *dst1 = half4(0.0h);
+        }
+    }
+    if (tid < 32u) {
+        sm_m[tid] = -1e30f;
+        sm_l[tid] = 0.0f;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    tensor<threadgroup half, dextents<int, 2>, tensor_inline> tQ0(sm_q0, dextents<int, 2>(128, 32));
+    tensor<threadgroup half, dextents<int, 2>, tensor_inline> tQ1(sm_q1, dextents<int, 2>(128, 32));
+    tensor<threadgroup half, dextents<int, 2>, tensor_inline> tKV(sm_kv, dextents<int, 2>(128, 32));
+    tensor<threadgroup float, dextents<int, 2>, tensor_inline> tS(sm_sp.s, dextents<int, 2>(32, 32));
+    tensor<threadgroup half, dextents<int, 2>, tensor_inline> tP(sm_sp.p, dextents<int, 2>(32, 32));
+
+    constexpr auto desc_qk_m = matmul2d_descriptor(32, 32, 128, false, true, false, matmul2d_descriptor::mode::multiply);
+    constexpr auto desc_qk_a = matmul2d_descriptor(32, 32, 128, false, true, false, matmul2d_descriptor::mode::multiply_accumulate);
+    constexpr auto desc_pv = matmul2d_descriptor(32, 128, 32, false, false, false, matmul2d_descriptor::mode::multiply_accumulate);
+    matmul2d<desc_qk_m, execution_simdgroups<4>> op_qk_m;
+    matmul2d<desc_qk_a, execution_simdgroups<4>> op_qk_a;
+    matmul2d<desc_pv, execution_simdgroups<4>> op_pv;
+
+    auto acc_o0 = op_pv.template get_destination_cooperative_tensor<nax_unqual_t<decltype(tP)>, nax_unqual_t<decltype(tKV)>, float>();
+    auto acc_o1 = op_pv.template get_destination_cooperative_tensor<nax_unqual_t<decltype(tP)>, nax_unqual_t<decltype(tKV)>, float>();
+    for (ushort e = 0; e < acc_o0.get_capacity(); ++e) { acc_o0[e] = 0.0f; acc_o1[e] = 0.0f; }
+
+    for (int k0 = 0; k0 < p.seq_len; k0 += 32) {
+        int klim = min(32, p.seq_len - k0);
+        for (int idx4 = int(tid); idx4 < 32 * 32; idx4 += 128) {
+            int r = idx4 >> 5;
+            int d4 = idx4 & 31;
+            threadgroup half4* dk = reinterpret_cast<threadgroup half4*>(sm_kv + r * 128 + d4 * 4);
+            if (r < klim) {
+                ulong off = ulong(k0 + r) * ulong(stride_tok) + ulong(h * dh + d4 * 4);
+                *dk = half4(clamp(*reinterpret_cast<const device float4*>(k + off), -65500.0f, 65500.0f));
+            } else {
+                *dk = half4(0.0h);
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        auto acc_s = op_qk_m.template get_destination_cooperative_tensor<nax_unqual_t<decltype(tQ0)>, nax_unqual_t<decltype(tKV)>, float>();
+        op_qk_m.run(tQ0, tKV, acc_s);
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        for (int idx4 = int(tid); idx4 < 32 * 32; idx4 += 128) {
+            int r = idx4 >> 5;
+            int d4 = idx4 & 31;
+            threadgroup half4* dk = reinterpret_cast<threadgroup half4*>(sm_kv + r * 128 + d4 * 4);
+            if (r < klim && 128 + d4 * 4 < dh) {
+                ulong off = ulong(k0 + r) * ulong(stride_tok) + ulong(h * dh + 128 + d4 * 4);
+                *dk = half4(clamp(*reinterpret_cast<const device float4*>(k + off), -65500.0f, 65500.0f));
+            } else {
+                *dk = half4(0.0h);
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        op_qk_a.run(tQ1, tKV, acc_s);
+        acc_s.store(tS);
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        half p_reg[8];
+        int rbase = int(sg) * 8;
+        for (int r = 0; r < 8; ++r) {
+            int row = rbase + r;
+            float sc = (int(lane) < klim) ? (sm_sp.s[row * 32 + int(lane)] * scale) : -1e30f;
+            float mt = simd_max(sc);
+            float m_old = sm_m[row];
+            float m_new = max(m_old, mt);
+            float eo = (m_old > -1e29f) ? ((m_new > m_old) ? exp(m_old - m_new) : 1.0f) : 0.0f;
+            float pv = (int(lane) < klim && m_new > -1e29f) ? exp(sc - m_new) : 0.0f;
+            float lsum = simd_sum(pv);
+            p_reg[r] = half(pv);
+            if (lane == 0u) {
+                sm_eo[row] = eo;
+                sm_m[row] = m_new;
+                sm_l[row] = sm_l[row] * eo + lsum;
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        for (int r = 0; r < 8; ++r) {
+            sm_sp.p[(rbase + r) * 32 + int(lane)] = p_reg[r];
+        }
+        for (ushort e = 0; e < acc_o0.get_capacity(); ++e) {
+            if (!acc_o0.is_valid_element(e)) continue;
+            auto idx = acc_o0.get_multidimensional_index(e);
+            float eo = sm_eo[int(idx[1])];
+            acc_o0[e] = acc_o0[e] * eo;
+            acc_o1[e] = acc_o1[e] * eo;
+        }
+        for (int idx4 = int(tid); idx4 < 32 * 32; idx4 += 128) {
+            int r = idx4 >> 5;
+            int d4 = idx4 & 31;
+            threadgroup half4* dv = reinterpret_cast<threadgroup half4*>(sm_kv + r * 128 + d4 * 4);
+            if (r < klim) {
+                ulong off = ulong(k0 + r) * ulong(stride_tok) + ulong(h * dh + d4 * 4);
+                *dv = half4(clamp(*reinterpret_cast<const device float4*>(v + off), -65500.0f, 65500.0f));
+            } else {
+                *dv = half4(0.0h);
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        op_pv.run(tP, tKV, acc_o0);
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        for (int idx4 = int(tid); idx4 < 32 * 32; idx4 += 128) {
+            int r = idx4 >> 5;
+            int d4 = idx4 & 31;
+            threadgroup half4* dv = reinterpret_cast<threadgroup half4*>(sm_kv + r * 128 + d4 * 4);
+            if (r < klim && 128 + d4 * 4 < dh) {
+                ulong off = ulong(k0 + r) * ulong(stride_tok) + ulong(h * dh + 128 + d4 * 4);
+                *dv = half4(clamp(*reinterpret_cast<const device float4*>(v + off), -65500.0f, 65500.0f));
+            } else {
+                *dv = half4(0.0h);
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        op_pv.run(tP, tKV, acc_o1);
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+
+    for (ushort e = 0; e < acc_o0.get_capacity(); ++e) {
+        if (!acc_o0.is_valid_element(e)) continue;
+        auto idx = acc_o0.get_multidimensional_index(e);
+        int d = int(idx[0]);
+        int r = int(idx[1]);
+        int gt = q0 + r;
+        if (gt < p.seq_len) {
+            float inv_l = sm_l[r] > 0.0f ? (1.0f / sm_l[r]) : 0.0f;
+            ulong obase = ulong(gt) * ulong(stride_tok) + ulong(h * dh);
+            out[obase + ulong(d)] = float(acc_o0[e]) * inv_l;
+            if (128 + d < dh) {
+                out[obase + ulong(128 + d)] = float(acc_o1[e]) * inv_l;
+            }
+        }
+    }
+}
+
 kernel void mtl_nax_flux_bidir_attn_sage(
     device int8_t* q_i8 [[buffer(0)]],
     device int8_t* k_i8 [[buffer(1)]],

@@ -114,10 +114,17 @@ extern "C" int rad_nax_flux_cross_attn_sage2_dispatch(
     static int env_sage2 = -2;
     if (env_sage2 == -2) {
         const char* e = getenv("RAD_FLUX_SAGE2");
-        env_sage2 = (e == nullptr) ? -1 : ((strcmp(e, "0") == 0) ? 0 : 1);
+        env_sage2 = (e == nullptr) ? 0 : ((strcmp(e, "1") == 0) ? 1 : 0);
     }
-    int use_sage2 = (env_sage2 >= 0) ? env_sage2 : ((rad_mtl_has_nax() && (q_len >= 1024 || kv_len >= 1024)) ? 1 : 0);
+    int use_sage2 = (env_sage2 > 0 && rad_mtl_has_nax() && (q_len >= 1024 || kv_len >= 1024)) ? 1 : 0;
     if (!use_sage2 || !rad_mtl_has_nax() || !(dh == 128 || dh == 64) || q_len < 64 || kv_len < 64) {
+        if (dh > 128) {
+            struct RawAttnP { int q_len; int kv_len; int n_head; int dh; int is_causal; };
+            const void* bufs[4] = {q, k, v, out};
+            RawAttnP p{q_len, kv_len, n_head, dh, is_causal};
+            rad_mtl_dispatch(s, "mtl_rad_flux_bidir_attn_scalar", (uint32_t)n_head, (uint32_t)q_len, 1, 128, 1, 1, bufs, 4, &p, sizeof(p));
+            return 0;
+        }
         if (dh == 128 && q_len >= 64 && kv_len >= 64) {
             int q_pad = (q_len + 31) & ~31;
             int kv_pad = (kv_len + 31) & ~31;
@@ -263,7 +270,7 @@ extern "C" int rad_mtl_q8_direct_i8_prefill(
         }
     }
     const void* ibufs[5] = {wi8, xi8, y, sw, sx};
-    if (!rad_mtl_flux_f16_out_disabled() && rad_mtl_get_flux_i8() > 0 && n >= 16384 && b >= 256 && (n & 127) == 0 && (k & 127) == 0) {
+    if (!rad_mtl_flux_f16_out_disabled() && rad_mtl_get_flux_i8() > 0 && rad_mtl_has_tp_q4() && n >= 16384 && b >= 256 && (n & 127) == 0 && (k & 127) == 0) {
         rad_mtl_set_flux_f16_tag(y);
         if (b >= 2048) rad_mtl_dispatch(s, "mtl_nax_gemm_i8_128x128_8sg_dyn_f16", 16, cdiv_u((int)(cdiv_u(n, 128) * cdiv_u(b, 128)), 16), 1, 256, 1, 1, ibufs, 5, &p, sizeof(p));
         else rad_mtl_dispatch(s, "mtl_nax_gemm_i8_64x128_4sg_dyn_f16", cdiv_u(n, 128), cdiv_u(b, 64), 1, 128, 1, 1, ibufs, 5, &p, sizeof(p));

@@ -344,6 +344,34 @@ pub(crate) async fn openai_videos_generations(
     }
 }
 
+fn estimate_model_bytes_on_disk(path: &str) -> u64 {
+    let p = Path::new(path);
+    if let Ok(meta) = std::fs::metadata(p) {
+        if meta.is_file() {
+            return meta.len();
+        }
+        if meta.is_dir() {
+            if let Ok(rd) = std::fs::read_dir(p) {
+                let mut total = 0u64;
+                for ent in rd.flatten() {
+                    if let Ok(em) = ent.metadata() {
+                        if em.is_file() {
+                            let name = ent.file_name().to_string_lossy().to_ascii_lowercase();
+                            if name.ends_with(".gguf") || name.ends_with(".safetensors") || name.ends_with(".bin") {
+                                total = total.saturating_add(em.len());
+                            }
+                        }
+                    }
+                }
+                if total > 0 {
+                    return total;
+                }
+            }
+        }
+    }
+    0
+}
+
 pub(crate) async fn cluster_status_endpoint(State(st): State<Arc<AppState>>) -> impl IntoResponse {
     let Some(ref cl) = st.cluster else {
         return Json(serde_json::json!({
@@ -353,7 +381,33 @@ pub(crate) async fn cluster_status_endpoint(State(st): State<Arc<AppState>>) -> 
         }));
     };
     let peers = cl.snapshot_peers();
-    let plan = build_hat_tp_plan(&cl.local, &peers, 32, 8, 12288, 48, 4096, 18_000_000_000);
+    let m = &st.ui.arch_meta;
+    let plan = if m.n_layer > 0 && m.n_embd > 0 {
+        let n_head = m.n_head.max(1);
+        let n_head_kv = m.n_head_kv.max(1);
+        let n_ff = m.n_embd.saturating_mul(3);
+        let disk_bytes = estimate_model_bytes_on_disk(&st.ui.model_path);
+        let model_bytes = if disk_bytes > 0 {
+            disk_bytes
+        } else {
+            (m.n_layer as u64)
+                .saturating_mul(m.n_embd as u64)
+                .saturating_mul(m.n_embd as u64)
+                .saturating_mul(4)
+        };
+        Some(build_hat_tp_plan(
+            &cl.local,
+            &peers,
+            n_head,
+            n_head_kv,
+            n_ff,
+            m.n_layer,
+            m.n_embd,
+            model_bytes,
+        ))
+    } else {
+        None
+    };
     Json(serde_json::json!({
         "enabled": true,
         "local": cl.local,

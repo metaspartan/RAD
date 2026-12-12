@@ -181,6 +181,24 @@ pub struct RadMetrics {
 }
 
 impl RadMetrics {
+    pub fn reset(&self) {
+        self.requests_completed.store(0, Ordering::Relaxed);
+        self.prompt_tokens.store(0, Ordering::Relaxed);
+        self.generated_tokens.store(0, Ordering::Relaxed);
+        self.cached_prompt_tokens.store(0, Ordering::Relaxed);
+        self.prefix_cache_hits.store(0, Ordering::Relaxed);
+        self.prefix_cache_queries.store(0, Ordering::Relaxed);
+        self.spec_accepted.store(0, Ordering::Relaxed);
+        self.spec_drafted.store(0, Ordering::Relaxed);
+        self.spec_rounds.store(0, Ordering::Relaxed);
+        self.ttft_us_sum.store(0, Ordering::Relaxed);
+        self.ttft_count.store(0, Ordering::Relaxed);
+        self.decode_us_sum.store(0, Ordering::Relaxed);
+        self.decode_count.store(0, Ordering::Relaxed);
+        self.req_gen_tokens_sum.store(0, Ordering::Relaxed);
+        self.req_gen_tokens_count.store(0, Ordering::Relaxed);
+    }
+
     pub fn render_prometheus(&self, model: &str, max_ctx: usize) -> String {
         let kv_ratio = (self.kv_pos.load(Ordering::Relaxed) as f64 / max_ctx.max(1) as f64).min(1.0);
         let ttft_s = self.ttft_us_sum.load(Ordering::Relaxed) as f64 / 1e6;

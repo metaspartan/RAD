@@ -402,6 +402,61 @@ kernel void mtl_rad_flux_bidir_attn(
     }
 }
 
+kernel void mtl_rad_flux_bidir_attn_scalar(
+    device const float* q [[buffer(0)]],
+    device const float* k [[buffer(1)]],
+    device const float* v [[buffer(2)]],
+    device float* out [[buffer(3)]],
+    constant RadFluxAttnParams& p [[buffer(4)]],
+    uint2 gid [[threadgroup_position_in_grid]],
+    uint tid [[thread_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]],
+    uint sg [[simdgroup_index_in_threadgroup]])
+{
+    int h = int(gid.x);
+    int t = int(gid.y);
+    if (h >= p.n_head || t >= p.q_len) return;
+    int dh = p.dh;
+    float scale = rsqrt(float(dh));
+    int stride_tok = p.n_head * dh;
+    threadgroup float sm_q[512];
+    threadgroup float sm_o[512];
+    threadgroup float sm_red[4];
+    ulong qoff = ulong(t) * ulong(stride_tok) + ulong(h * dh);
+    for (int d = int(tid); d < dh; d += 128) {
+        sm_q[d] = q[qoff + ulong(d)];
+        sm_o[d] = 0.0f;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    float m_loc = -1e30f;
+    float l_loc = 0.0f;
+    int k_end = p.is_causal ? min(p.kv_len, t + 1) : p.kv_len;
+    for (int s = 0; s < k_end; ++s) {
+        ulong koff = ulong(s) * ulong(stride_tok) + ulong(h * dh);
+        float prod = 0.0f;
+        for (int d = int(tid); d < dh; d += 128) {
+            prod += sm_q[d] * k[koff + ulong(d)];
+        }
+        prod = simd_sum(prod);
+        if (lane == 0u) sm_red[sg] = prod;
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        float sc = ((sm_red[0] + sm_red[1]) + (sm_red[2] + sm_red[3])) * scale;
+        float m_new = max(m_loc, sc);
+        float eo = exp(m_loc - m_new);
+        float ec = exp(sc - m_new);
+        l_loc = l_loc * eo + ec;
+        for (int d = int(tid); d < dh; d += 128) {
+            sm_o[d] = sm_o[d] * eo + ec * v[koff + ulong(d)];
+        }
+        m_loc = m_new;
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+    float inv_l = l_loc > 0.0f ? (1.0f / l_loc) : 0.0f;
+    for (int d = int(tid); d < dh; d += 128) {
+        out[qoff + ulong(d)] = sm_o[d] * inv_l;
+    }
+}
+
 kernel void mtl_rad_flux_swiglu_split(
     device const float* x [[buffer(0)]],
     device float* out_f32 [[buffer(1)]],

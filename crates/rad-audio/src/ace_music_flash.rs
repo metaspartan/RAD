@@ -128,6 +128,56 @@ pub fn parse_plan_yaml(plan_text: &str) -> PlanMeta {
     meta
 }
 
+fn guess_lyrics_language(lyrics: &str) -> &'static str {
+    let mut cjk = 0usize;
+    let mut kana = 0usize;
+    let mut hangul = 0usize;
+    let mut cyrillic = 0usize;
+    let mut arabic = 0usize;
+    let mut hebrew = 0usize;
+    let mut devanagari = 0usize;
+    let mut thai = 0usize;
+    for ch in lyrics.chars() {
+        let u = ch as u32;
+        if (0x3040..=0x30FF).contains(&u) {
+            kana += 1;
+        } else if (0xAC00..=0xD7AF).contains(&u) || (0x1100..=0x11FF).contains(&u) {
+            hangul += 1;
+        } else if (0x4E00..=0x9FFF).contains(&u) {
+            cjk += 1;
+        } else if (0x0400..=0x04FF).contains(&u) {
+            cyrillic += 1;
+        } else if (0x0600..=0x06FF).contains(&u) {
+            arabic += 1;
+        } else if (0x0590..=0x05FF).contains(&u) {
+            hebrew += 1;
+        } else if (0x0900..=0x097F).contains(&u) {
+            devanagari += 1;
+        } else if (0x0E00..=0x0E7F).contains(&u) {
+            thai += 1;
+        }
+    }
+    if kana > 0 {
+        "ja"
+    } else if hangul > 0 {
+        "ko"
+    } else if cjk > 0 {
+        "zh"
+    } else if cyrillic > 0 {
+        "ru"
+    } else if arabic > 0 {
+        "ar"
+    } else if hebrew > 0 {
+        "he"
+    } else if devanagari > 0 {
+        "hi"
+    } else if thai > 0 {
+        "th"
+    } else {
+        "en"
+    }
+}
+
 pub fn build_dit_prompt_text(caption: &str, meta: &PlanMeta, duration_secs: f32) -> String {
     let eff_cap = meta
         .caption
@@ -142,7 +192,7 @@ pub fn build_dit_prompt_text(caption: &str, meta: &PlanMeta, duration_secs: f32)
     let ks = meta.keyscale.as_deref().unwrap_or("N/A");
     let dur_i = duration_secs.ceil().max(1.0) as u32;
     format!(
-        "# Instruction\nGenerate audio semantic tokens based on the given conditions:\n\n# Caption\n{eff_cap}\n\n# Metas\n- bpm: {bpm}\n- timesignature: {ts_eff}\n- keyscale: {ks}\n- duration: {dur_i} seconds\n<|endoftext|>"
+        "# Instruction\nGenerate audio semantic tokens based on the given conditions:\n\n# Caption\n{eff_cap}\n\n# Metas\n- bpm: {bpm}\n- timesignature: {ts_eff}\n- keyscale: {ks}\n- duration: {dur_i} seconds\n<|endoftext|>\n"
     )
 }
 
@@ -154,10 +204,16 @@ pub fn build_dit_lyrics_text(lyrics: &str, meta: &PlanMeta) -> String {
             .as_deref()
             .and_then(|s| s.split([',', ' ', '/']).next())
             .map(|s| s.trim().to_ascii_lowercase())
-            .filter(|s| !s.is_empty() && s != "n/a")
-            .unwrap_or_else(|| "en".to_string())
+            .filter(|s| {
+                !s.is_empty()
+                    && !matches!(
+                        s.as_str(),
+                        "unknown" | "und" | "zxx" | "none" | "null" | "n/a"
+                    )
+            })
+            .unwrap_or_else(|| guess_lyrics_language(lyrics).to_string())
     };
-    format!("# Languages\n{lang}\n\n# Lyric\n{lyrics}\n<|endoftext|>")
+    format!("# Languages\n{lang}\n\n# Lyric\n{lyrics}<|endoftext|>\n")
 }
 
 struct XorShift64(u64);
@@ -497,8 +553,9 @@ impl AceLoopedLm {
             music_tok_ids.push(im_end_id);
         }
 
-        let use_q8 = std::env::var("RAD_ACE_Q8").map(|v| v == "1").unwrap_or(false);
-        let lin_fmt = if use_q8 { LinearFormat::Q8_0 } else { LinearFormat::Q4_0 };
+        let force_q4 = std::env::var("RAD_ACE_Q4").map(|v| v == "1").unwrap_or(false)
+            || std::env::var("RAD_ACE_Q8").map(|v| v == "0").unwrap_or(false);
+        let lin_fmt = if force_q4 { LinearFormat::Q4_0 } else { LinearFormat::Q8_0 };
         let src = WeightSource::open(&lm_dir.join("model.safetensors"))?;
         let emb_name = if src.has_tensor("model.language_model.embed_tokens.weight") {
             "model.language_model.embed_tokens.weight"
@@ -513,7 +570,7 @@ impl AceLoopedLm {
         let emb_sh = src.tensor_shape(emb_name)?;
         let vocab_size = emb_sh[0];
         let embed_host = src.load_f32(emb_name)?;
-        let full_lm_head = src.load_linear_gpu(emb_name, None, LinearFormat::Q4_0)?;
+        let full_lm_head = src.load_linear_gpu(emb_name, None, lin_fmt)?;
 
         let mut music_ranges = vec![first_music_id..(last_music_id + 1)];
         music_ranges.push(eos_id..(eos_id + 1));
@@ -2006,10 +2063,18 @@ impl AceLoopedLm {
         let mut caches = self.alloc_visit_caches(&sched, max_ctx)?;
 
         let chat_prompt = build_lm_chat_prompt(params.prompt, params.lyrics, params.use_abc);
-        let mut pre_str = chat_prompt.clone();
-        if let Some(bpm) = params.bpm {
-            pre_str.push_str(&format!("<think>\nbpm: {}\n", bpm.round() as i32));
+        let mut plan_prefill = String::new();
+        if params.bpm.is_some() || params.duration_seconds.is_some() {
+            plan_prefill.push_str("<think>\n");
+            if let Some(bpm) = params.bpm {
+                plan_prefill.push_str(&format!("bpm: {}\n", bpm.round() as i32));
+            }
+            if let Some(dur) = params.duration_seconds {
+                plan_prefill.push_str(&format!("duration: {}\n", dur.round().clamp(10.0, 600.0) as i32));
+            }
         }
+        let mut pre_str = chat_prompt.clone();
+        pre_str.push_str(&plan_prefill);
         let enc = self.tokenizer.encode(pre_str.as_str(), false).map_err(|e| anyhow!("lm encode: {e}"))?;
         let prompt_ids: Vec<usize> = enc.get_ids().iter().map(|&x| x as usize).collect();
         let mut pos = 0usize;
@@ -2041,8 +2106,8 @@ impl AceLoopedLm {
         let t_plan = t_lm0.elapsed().as_secs_f64();
         let plan_u32: Vec<u32> = plan_ids.iter().map(|&x| x as u32).collect();
         let mut plan_text = self.tokenizer.decode(&plan_u32, false).unwrap_or_default();
-        if let Some(bpm) = params.bpm {
-            plan_text = format!("<think>\nbpm: {}\n{plan_text}", bpm.round() as i32);
+        if !plan_prefill.is_empty() {
+            plan_text = format!("{plan_prefill}{plan_text}");
         }
         let mut meta = parse_plan_yaml(&plan_text);
         let target_dur = params
@@ -2404,6 +2469,11 @@ mod tests {
         let dp = build_dit_prompt_text("fallback", &m, 90.0);
         assert!(dp.contains("- bpm: 146"));
         assert!(dp.contains("- duration: 90 seconds"));
-        assert!(dp.ends_with("<|endoftext|>"));
+        assert!(dp.ends_with("<|endoftext|>\n"));
+        let mut m_unk = m.clone();
+        m_unk.language = Some("unknown".to_string());
+        let dl = build_dit_lyrics_text("[Verse 1]\nNeon skyline burning bright", &m_unk);
+        assert!(dl.starts_with("# Languages\nen\n\n# Lyric\n"));
+        assert!(dl.ends_with("burning bright<|endoftext|>\n"));
     }
 }

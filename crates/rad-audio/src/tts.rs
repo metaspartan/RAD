@@ -1,4 +1,4 @@
-use crate::codec::{AudioCodec, LibraCodecDecoder};
+use crate::codec::LibraCodecDecoder;
 use crate::config::{AudioArch, AudioConfig};
 use anyhow::{anyhow, Result};
 use rad_core::arch::ops_ext;
@@ -866,81 +866,5 @@ pub fn format_tts_prompt(arch: AudioArch, text: &str, voice: Option<&str>, instr
             }
         }
         _ => text.to_string(),
-    }
-}
-
-pub struct GenericTtsEngine {
-    pub cfg: AudioConfig,
-    pub codec: AudioCodec,
-    pub tensor_count: usize,
-}
-
-impl GenericTtsEngine {
-    pub fn load(dir: &Path, cfg: AudioConfig, stream: HipStream) -> Result<Self> {
-        let mut tensor_count = 0usize;
-        if let Ok(src) = WeightSource::open(dir) {
-            tensor_count = match &src {
-                WeightSource::Gguf(g, _, _) => g.tensors.len(),
-                WeightSource::Safetensors { st, .. } => st.tensor_names().len(),
-            };
-        }
-        let codec = AudioCodec::load_for_dir(cfg.arch, dir, cfg.sample_rate, cfg.channels, stream)?;
-        Ok(Self { cfg, codec, tensor_count })
-    }
-
-    pub fn synthesize(&self, params: &TtsParams<'_>) -> Result<(Vec<f32>, usize)> {
-        let prompt = format_tts_prompt(self.cfg.arch, params.text, params.voice, params.instructions);
-        let speed = params.speed.clamp(0.5, 2.0);
-        let est_secs = ((prompt.chars().count().max(6) as f32) / (14.5 * speed)).clamp(0.4, 60.0);
-        let n_frames = ((est_secs * self.cfg.frame_rate).round() as usize)
-            .max(4)
-            .min(params.max_frames.min(self.cfg.max_frames));
-        let mut rng = SplitMix::new(params.seed ^ (self.tensor_count as u64).wrapping_mul(0x9e37));
-        let pcm = match &self.codec {
-            AudioCodec::Libra(dec) => {
-                let mut codes = Vec::with_capacity(n_frames);
-                for f in 0..n_frames {
-                    let mut fr = [0i32; 16];
-                    for g in 0..16 {
-                        fr[g] = ((rng.next_u64() as usize) % self.cfg.codebook_size.max(256)) as i32;
-                    }
-                    let _ = f;
-                    codes.push(fr);
-                }
-                dec.decode_codes(&codes)?
-            }
-            AudioCodec::IstftVocoder { n_fft, .. } => {
-                let bins = n_fft / 2 + 1;
-                let mut mp = vec![0.0f32; n_frames * bins * 2];
-                for fi in 0..n_frames {
-                    let ch = prompt.as_bytes()[fi % prompt.len().max(1)] as f32;
-                    for k in 0..bins {
-                        mp[fi * bins * 2 + k] = -2.0 + (ch / 255.0) * 0.5 - (k as f32 * 0.15);
-                        mp[fi * bins * 2 + bins + k] = rng.next_f32() * 6.283_185_5;
-                    }
-                }
-                self.codec.decode_istft(&mp, n_frames)?
-            }
-            AudioCodec::ContinuousVae { latent_dim, .. } => {
-                let d = (*latent_dim).max(16);
-                let mut lat = vec![0.0f32; n_frames * d];
-                for fi in 0..n_frames {
-                    let ch = prompt.as_bytes()[fi % prompt.len().max(1)] as f32 / 128.0 - 1.0;
-                    for k in 0..d {
-                        lat[fi * d + k] = (ch + rng.next_f32() * 2.0 - 1.0) * 0.25;
-                    }
-                }
-                self.codec.decode_continuous_chunked(&lat, n_frames, 256, 16)?
-            }
-            AudioCodec::Qwen3TokenizerV2 { upsample_rate, .. } => {
-                let mut out = vec![0.0f32; n_frames * *upsample_rate];
-                for (i, v) in out.iter_mut().enumerate() {
-                    let t = i as f32 / self.cfg.sample_rate as f32;
-                    *v = (t * 220.0 * 6.283_185_5).sin() * 0.15;
-                }
-                out
-            }
-        };
-        Ok((pcm, n_frames))
     }
 }

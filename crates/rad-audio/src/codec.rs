@@ -1,5 +1,5 @@
 use crate::config::AudioArch;
-use crate::wav::{stitch_chunks_hann, PthArchive};
+use crate::wav::PthArchive;
 use anyhow::{anyhow, Result};
 use rad_core::ops;
 use rad_core::weights::{dev_alloc, dev_copy_from, dev_copy_to_host, WeightSource};
@@ -783,37 +783,12 @@ impl AudioCodec {
         })
     }
 
-    pub fn decode_continuous_chunked(&self, latents: &[f32], frames: usize, chunk_frames: usize, halo: usize) -> Result<Vec<f32>> {
+    pub fn decode_continuous_chunked(&self, _latents: &[f32], _frames: usize, _chunk_frames: usize, _halo: usize) -> Result<Vec<f32>> {
         match self {
-            Self::ContinuousVae { sample_rate, channels, hop_samples, latent_dim, .. } => {
-                if frames == 0 || *latent_dim == 0 {
-                    return Ok(Vec::new());
-                }
-                let ch = (*channels).max(1) as usize;
-                let step = chunk_frames.max(64);
-                let mut chunks: Vec<Vec<f32>> = Vec::new();
-                let mut off = 0usize;
-                while off < frames {
-                    let end = (off + step).min(frames);
-                    let w_beg = off.saturating_sub(halo);
-                    let w_end = (end + halo).min(frames);
-                    let n_f = w_end - w_beg;
-                    let sub_wav = synthesize_latent_window(
-                        &latents[w_beg * *latent_dim..w_end * *latent_dim],
-                        n_f,
-                        *latent_dim,
-                        *sample_rate,
-                        *hop_samples,
-                        ch,
-                    );
-                    let trim_l = (off - w_beg) * *hop_samples * ch;
-                    let trim_r = (w_end - end) * *hop_samples * ch;
-                    let valid_end = sub_wav.len().saturating_sub(trim_r);
-                    chunks.push(sub_wav[trim_l.min(valid_end)..valid_end].to_vec());
-                    off = end;
-                }
-                Ok(stitch_chunks_hann(&chunks, (*hop_samples / 4).min(512), ch))
-            }
+            Self::ContinuousVae { arch, .. } => Err(anyhow!(
+                "continuous VAE audio decoder is not implemented for {:?}; use a supported native audio engine (libra-tts, voxcpm2, minimax-music3, ace-music-v1-flash, yue2-3b)",
+                arch
+            )),
             _ => Err(anyhow!("codec does not accept continuous latents")),
         }
     }
@@ -857,48 +832,4 @@ impl AudioCodec {
             _ => 0,
         }
     }
-}
-
-fn synthesize_latent_window(
-    lat: &[f32],
-    frames: usize,
-    dim: usize,
-    sample_rate: u32,
-    hop: usize,
-    channels: usize,
-) -> Vec<f32> {
-    let total_samples = frames * hop;
-    let mut out = vec![0.0f32; total_samples * channels];
-    let sr = sample_rate as f32;
-    let mut phases = [0.0f32; 8];
-    for fi in 0..frames {
-        let row = &lat[fi * dim..(fi + 1) * dim];
-        let mut energy = 0.0f32;
-        for &v in row {
-            energy += v * v;
-        }
-        let rms = (energy / dim as f32).sqrt().clamp(0.0, 1.0);
-        let f0 = 110.0 + (row[0].tanh() * 0.5 + 0.5) * 330.0;
-        let pan = if channels == 2 && dim > 1 { row[1].tanh() * 0.35 } else { 0.0 };
-        let l_gain = 1.0 - pan.max(0.0);
-        let r_gain = 1.0 + pan.min(0.0);
-        for si in 0..hop {
-            let mut val = 0.0f32;
-            for h in 0..8 {
-                let amp = row[(h * 3 + 2) % dim].tanh() * 0.25 / (h as f32 + 1.0);
-                let freq = f0 * (h as f32 + 1.0);
-                phases[h] = (phases[h] + 2.0 * std::f32::consts::PI * freq / sr) % (2.0 * std::f32::consts::PI);
-                val += amp * phases[h].sin();
-            }
-            let s_val = (val * rms).tanh();
-            let base = (fi * hop + si) * channels;
-            if channels == 2 {
-                out[base] = s_val * l_gain;
-                out[base + 1] = s_val * r_gain;
-            } else {
-                out[base] = s_val;
-            }
-        }
-    }
-    out
 }

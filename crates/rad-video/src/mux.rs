@@ -191,10 +191,15 @@ pub fn encode_video_with_audio(
     if frames_rgb.is_empty() {
         return Err(anyhow!("cannot encode empty video frame list"));
     }
+    let has_audio = audio_pcm.map(|(s, _, _)| !s.is_empty()).unwrap_or(false);
     if fmt == VideoFormat::Mp4 {
-        if let Ok(mp4) = try_encode_mp4_ffmpeg(frames_rgb, width, height, fps, audio_pcm) {
-            return Ok((mp4, VideoFormat::Mp4));
+        match try_encode_mp4_ffmpeg(frames_rgb, width, height, fps, audio_pcm) {
+            Ok(mp4) => return Ok((mp4, VideoFormat::Mp4)),
+            Err(e) if has_audio => return Err(anyhow!("failed to mux MP4 with audio via ffmpeg: {e}")),
+            Err(_) => {}
         }
+    } else if has_audio {
+        return Err(anyhow!("uncompressed AVI muxer does not support audio; use MP4 with ffmpeg"));
     }
     Ok((encode_uncompressed_avi(frames_rgb, width, height, fps), VideoFormat::Avi))
 }

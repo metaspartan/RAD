@@ -27,7 +27,7 @@ pub use gemma4_te::Gemma4TextEncoder;
 pub use h3_audio_vae::{decode_wav_stereo_f32, H3AudioVae, H3_AUDIO_SAMPLE_RATE};
 pub use h3_upscaler::H3LatentUpscaler;
 pub use ltx25::{Ltx25Config, Ltx25DiT, LTX25_DISTILLED_SIGMAS};
-pub use ltx25_vae::{decode_ltx25_audio_pcm, Ltx25VideoVae};
+pub use ltx25_vae::Ltx25VideoVae;
 pub use musetalk::{MuseTalkPipeline, MuseTalkRequest, MuseTalkResult};
 pub use mux::{encode_uncompressed_avi, encode_video, encode_video_with_audio, encode_wav_pcm16, VideoFormat};
 pub use umt5::Umt5Encoder;
@@ -493,14 +493,10 @@ impl H3VideoPipeline {
             self.prompt_cache = Some((prompt.to_string(), out.clone(), seq));
             return Ok((out, seq));
         }
-        let seq = 32usize;
-        let mut h = 0x517CC1B727220A95u64;
-        for b in prompt.as_bytes() {
-            h = h.wrapping_mul(0x100000001B3).wrapping_add(*b as u64);
-        }
-        let out = randn_vec(seq * text_dim, h);
-        self.prompt_cache = Some((prompt.to_string(), out.clone(), seq));
-        Ok((out, seq))
+        Err(anyhow::anyhow!(
+            "no text encoder loaded for {:?}; provide --text-encoder weights",
+            self.arch
+        ))
     }
 
     pub fn generate(&mut self, req: &VideoGenRequest) -> Result<VideoGenResult> {
@@ -550,7 +546,7 @@ impl H3VideoPipeline {
                         let cy = vae.encode_i2v_cond_rgb(img.as_raw(), width, height, req.num_frames, f_lat, h_lat, w_lat)?;
                         (None, Some(cy))
                     } else {
-                        (Some(vae.encode_first_frame_rgb(img.as_raw(), width, height, h_lat, w_lat)), None)
+                        (Some(vae.encode_first_frame_rgb(img.as_raw(), width, height, h_lat, w_lat)?), None)
                     }
                 } else {
                     (None, None)
@@ -646,10 +642,11 @@ impl H3VideoPipeline {
                 let dit_secs = t_dit0.elapsed().as_secs_f64();
                 let t_vae0 = Instant::now();
                 let (frames, out_w, out_h) = vae.decode_frames(&v_lat, f_lat, h_lat, w_lat)?;
-                let audio_pcm = a_lat.as_ref().map(|al| decode_ltx25_audio_pcm(al, a_len, dit.cfg.a_in_ch, 48000));
+                if a_lat.is_some() {
+                    eprintln!("rad-video ltx25: audio VAE decoder not loaded; exporting video stream only");
+                }
                 let vae_secs = t_vae0.elapsed().as_secs_f64();
-                let audio_ref = audio_pcm.as_deref().map(|s| (s, 48000u32, 2usize));
-                let (bytes, actual_fmt) = encode_video_with_audio(&frames, out_w, out_h, req.fps, req.format, audio_ref)?;
+                let (bytes, actual_fmt) = encode_video_with_audio(&frames, out_w, out_h, req.fps, req.format, None)?;
                 Ok(VideoGenResult {
                     bytes, format: actual_fmt, width: out_w, height: out_h,
                     num_frames: frames.len(), fps: req.fps, steps, variant: self.variant,
@@ -835,7 +832,7 @@ impl H3VideoPipeline {
                     let refine_steps = std::env::var("RAD_H3_REFINE_STEPS")
                         .ok()
                         .and_then(|v| v.parse::<usize>().ok())
-                        .unwrap_or(0);
+                        .unwrap_or(4);
                     if refine_steps > 0 {
                         let t_r0 = Instant::now();
                         let sigma0 = std::env::var("RAD_H3_REFINE_SIGMA")
@@ -998,9 +995,8 @@ mod tests {
         assert_eq!(LTX25_DISTILLED_SIGMAS.len(), 9);
         assert!((LTX25_DISTILLED_SIGMAS[0] - 1.0).abs() < 1e-6);
         assert!(LTX25_DISTILLED_SIGMAS[8].abs() < 1e-6);
-        let pcm = decode_ltx25_audio_pcm(&vec![0.1f32; 5 * 128], 5, 128, 48000);
-        assert_eq!(pcm.len(), 5 * (48000 / 25) * 2);
-        let wav = encode_wav_pcm16(&pcm[..64], 48000, 2);
+        let pcm = vec![0.1f32; 64];
+        let wav = encode_wav_pcm16(&pcm, 48000, 2);
         assert_eq!(&wav[0..4], b"RIFF");
         assert_eq!(&wav[8..12], b"WAVE");
     }
@@ -1217,5 +1213,9 @@ mod tests {
         assert_eq!(lb.dimensions(), (128, 64));
         assert_eq!(*lb.get_pixel(0, 32), image::Rgb([8, 8, 10]));
         assert_eq!(*lb.get_pixel(64, 32), image::Rgb([200, 100, 50]));
+        let fake_frame = vec![vec![0u8; 4 * 4 * 3]];
+        let fake_pcm = vec![0.0f32; 16];
+        let avi_audio_res = encode_video_with_audio(&fake_frame, 4, 4, 24, VideoFormat::Avi, Some((&fake_pcm, 48000, 2)));
+        assert!(avi_audio_res.is_err());
     }
 }

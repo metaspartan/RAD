@@ -237,6 +237,39 @@ async fn ui_events(
         .into_response()
 }
 
+fn scan_local_models(model_path: &str) -> Vec<Value> {
+    let p = std::path::Path::new(model_path);
+    let root = p.parent().unwrap_or(p);
+    let mut out = Vec::new();
+    let Ok(rd) = std::fs::read_dir(root) else {
+        return out;
+    };
+    for ent in rd.flatten() {
+        let ep = ent.path();
+        let name = ent.file_name().to_string_lossy().to_string();
+        if name.starts_with('.') {
+            continue;
+        }
+        if let Ok(meta) = ent.metadata() {
+            if meta.is_file() && name.to_ascii_lowercase().ends_with(".gguf") {
+                out.push(json!({
+                    "name": name,
+                    "path": ep.to_string_lossy(),
+                    "size_bytes": meta.len(),
+                    "kind": "llm"
+                }));
+            } else if meta.is_dir() && ep.join("config.json").is_file() {
+                out.push(json!({
+                    "name": name,
+                    "path": ep.to_string_lossy(),
+                    "kind": "llm"
+                }));
+            }
+        }
+    }
+    out
+}
+
 async fn ui_models(
     State(st): State<Arc<ServerState>>,
     headers: HeaderMap,
@@ -245,6 +278,7 @@ async fn ui_models(
     if !check_ui_auth(&headers, q.api_key.as_deref(), &st) {
         return (StatusCode::UNAUTHORIZED, Json(json!({"error": "unauthorized"}))).into_response();
     }
+    let local = scan_local_models(&st.model_path);
     Json(json!({
         "active": {
             "llm": {
@@ -257,7 +291,7 @@ async fn ui_models(
             "image": Value::Null,
             "audio": Value::Null
         },
-        "local": [],
+        "local": local,
         "registry": []
     }))
     .into_response()
@@ -270,8 +304,46 @@ async fn ui_settings_get(State(st): State<Arc<ServerState>>) -> impl IntoRespons
     }))
 }
 
-async fn ui_noop() -> impl IntoResponse {
-    Json(json!({ "ok": true }))
+async fn ui_settings_post(
+    State(st): State<Arc<ServerState>>,
+    headers: HeaderMap,
+    Query(q): Query<UiAuthQuery>,
+) -> Response {
+    if !check_ui_auth(&headers, q.api_key.as_deref(), &st) {
+        return (StatusCode::UNAUTHORIZED, Json(json!({"error": "unauthorized"}))).into_response();
+    }
+    (
+        StatusCode::NOT_IMPLEMENTED,
+        Json(json!({"ok": false, "error": "rad-dsv41 runtime settings must be configured via startup CLI flags"})),
+    )
+        .into_response()
+}
+
+async fn ui_cache_clear(
+    State(st): State<Arc<ServerState>>,
+    headers: HeaderMap,
+    Query(q): Query<UiAuthQuery>,
+) -> Response {
+    if !check_ui_auth(&headers, q.api_key.as_deref(), &st) {
+        return (StatusCode::UNAUTHORIZED, Json(json!({"error": "unauthorized"}))).into_response();
+    }
+    (
+        StatusCode::NOT_IMPLEMENTED,
+        Json(json!({"ok": false, "error": "rad-dsv41 prefix cache is cleared per-request automatically"})),
+    )
+        .into_response()
+}
+
+async fn ui_stats_reset(
+    State(st): State<Arc<ServerState>>,
+    headers: HeaderMap,
+    Query(q): Query<UiAuthQuery>,
+) -> Response {
+    if !check_ui_auth(&headers, q.api_key.as_deref(), &st) {
+        return (StatusCode::UNAUTHORIZED, Json(json!({"error": "unauthorized"}))).into_response();
+    }
+    st.metrics.reset();
+    Json(json!({ "ok": true })).into_response()
 }
 
 pub fn build_ui_router(state: Arc<ServerState>) -> Router {
@@ -284,9 +356,9 @@ pub fn build_ui_router(state: Arc<ServerState>) -> Router {
             .route("/api/ui/snapshot", get(ui_snapshot))
             .route("/api/ui/events", get(ui_events))
             .route("/api/ui/models", get(ui_models))
-            .route("/api/ui/settings", get(ui_settings_get).post(ui_noop))
-            .route("/api/ui/cache/clear", post(ui_noop))
-            .route("/api/ui/stats/reset", post(ui_noop))
+            .route("/api/ui/settings", get(ui_settings_get).post(ui_settings_post))
+            .route("/api/ui/cache/clear", post(ui_cache_clear))
+            .route("/api/ui/stats/reset", post(ui_stats_reset))
             .route("/health", get(health))
             .route("/v1/models", get(models_ui))
             .route("/v1/chat/completions", post(chat_completions_ui)),

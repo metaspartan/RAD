@@ -16,12 +16,17 @@ pub const DIT_HOP_FRAMES: usize = 512;
 pub const DIT_CONTEXT_FRAMES: usize = 256;
 pub const DIT_DEFAULT_REDO: usize = 16;
 
-fn gpu_linear_from_f32(vals: &[f32], bias: Option<&[f32]>, n_out: usize, n_in: usize, _fmt: LinearFormat) -> Result<GpuLinear> {
-    let (w, actual_fmt) = if (n_in & 31) == 0 {
-        let q = quantize_f32_rows_to_q(vals, false);
-        (upload_bytes(&q)?, LinearFormat::Q8_0)
-    } else {
-        (upload_f32(vals)?, LinearFormat::F32)
+fn gpu_linear_from_f32(vals: &[f32], bias: Option<&[f32]>, n_out: usize, n_in: usize, fmt: LinearFormat) -> Result<GpuLinear> {
+    let (w, actual_fmt) = match fmt {
+        LinearFormat::Q8_0 if (n_in & 31) == 0 => {
+            let q = quantize_f32_rows_to_q(vals, false);
+            (upload_bytes(&q)?, LinearFormat::Q8_0)
+        }
+        LinearFormat::Q4_0 if (n_in & 31) == 0 => {
+            let q = quantize_f32_rows_to_q(vals, true);
+            (upload_bytes(&q)?, LinearFormat::Q4_0)
+        }
+        _ => (upload_f32(vals)?, LinearFormat::F32),
     };
     let b = match bias {
         Some(bv) => Some(upload_f32(bv)?),
@@ -789,8 +794,16 @@ impl AceMusicDit {
             rms_eps: cfg_json.pointer("/tower/rms_norm_eps").and_then(|v| v.as_f64()).unwrap_or(1e-6) as f32,
         };
 
-        let use_q8 = std::env::var("RAD_ACE_Q8").map(|v| v == "1").unwrap_or(false);
-        let lin_fmt = if use_q8 { LinearFormat::Q8_0 } else { LinearFormat::Q4_0 };
+        let use_bf16 = std::env::var("RAD_ACE_BF16").map(|v| v == "1").unwrap_or(false);
+        let force_q4 = std::env::var("RAD_ACE_Q4").map(|v| v == "1").unwrap_or(false)
+            || std::env::var("RAD_ACE_Q8").map(|v| v == "0").unwrap_or(false);
+        let lin_fmt = if use_bf16 {
+            LinearFormat::Bf16
+        } else if force_q4 {
+            LinearFormat::Q4_0
+        } else {
+            LinearFormat::Q8_0
+        };
         let src = WeightSource::open(&dir.join("weights.safetensors"))?;
 
         let prompt_embed = src.load_f32("prompt_encoder.embed_tokens.weight")?;
@@ -817,8 +830,8 @@ impl AceMusicDit {
             pi_dyn[r * h..(r + 1) * h].copy_from_slice(&pi_w[r * 4 * h..r * 4 * h + h]);
             pi_stat[r * 3 * h..(r + 1) * 3 * h].copy_from_slice(&pi_w[r * 4 * h + h..r * 4 * h + 4 * h]);
         }
-        let proj_in_dyn = gpu_linear_from_f32(&pi_dyn, None, h, h, lin_fmt)?;
-        let proj_in_static = gpu_linear_from_f32(&pi_stat, Some(&pi_b), h, 3 * h, lin_fmt)?;
+        let proj_in_dyn = gpu_linear_from_f32(&pi_dyn, None, h, h, LinearFormat::F32)?;
+        let proj_in_static = gpu_linear_from_f32(&pi_stat, Some(&pi_b), h, 3 * h, LinearFormat::F32)?;
 
         let po_w_raw = src.load_f32("model.proj_out.weight")?;
         let po_b = src.load_f32("model.proj_out.bias")?;
@@ -828,7 +841,7 @@ impl AceMusicDit {
                 po_w_t[r * h + c] = po_w_raw[c * h + r];
             }
         }
-        let proj_out = gpu_linear_from_f32(&po_w_t, Some(&po_b), h, h, lin_fmt)?;
+        let proj_out = gpu_linear_from_f32(&po_w_t, Some(&po_b), h, h, LinearFormat::F32)?;
 
         let prompt_proj = src.load_linear_gpu("model.prompt_proj.weight", Some("model.prompt_proj.bias"), LinearFormat::F32)?;
         let lyric_proj = src.load_linear_gpu("model.lyric_proj.weight", Some("model.lyric_proj.bias"), LinearFormat::F32)?;

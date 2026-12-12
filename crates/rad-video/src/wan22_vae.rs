@@ -1030,39 +1030,10 @@ impl Wan22Vae3D {
             }
             return Ok(out);
         }
-        let mut out = vec![0.0f32; self.z_dim * f_lat * h_lat * w_lat];
-        let ff = self.encode_first_frame_rgb(rgb, width, height, h_lat, w_lat);
-        let hw = h_lat * w_lat;
-        for ch in 0..self.z_dim {
-            let d_off = (ch * f_lat) * hw;
-            out[d_off..d_off + hw].copy_from_slice(&ff[ch * hw..(ch + 1) * hw]);
-        }
-        Ok(out)
+        Err(anyhow::anyhow!("Wan2.2 VAE encoder weights not loaded; cannot encode I2V reference image"))
     }
 
-    pub fn encode_first_frame_rgb(&self, rgb: &[u8], width: usize, height: usize, h_lat: usize, w_lat: usize) -> Vec<f32> {
-        if self.encoder.is_some() {
-            if let Ok(v) = self.encode_i2v_cond_rgb(rgb, width, height, 1, 1, h_lat, w_lat) {
-                return v;
-            }
-        }
-        let mut out = vec![0.0f32; self.z_dim * h_lat * w_lat];
-        let sh = (height as f32) / (h_lat.max(1) as f32);
-        let sw = (width as f32) / (w_lat.max(1) as f32);
-        for ly in 0..h_lat {
-            let py = ((ly as f32 + 0.5) * sh).clamp(0.0, (height.saturating_sub(1)) as f32) as usize;
-            for lx in 0..w_lat {
-                let px = ((lx as f32 + 0.5) * sw).clamp(0.0, (width.saturating_sub(1)) as f32) as usize;
-                let off = (py * width + px) * 3;
-                let r = (rgb[off] as f32 / 127.5) - 1.0;
-                let g = (rgb[off + 1] as f32 / 127.5) - 1.0;
-                let b = (rgb[off + 2] as f32 / 127.5) - 1.0;
-                for ch in 0..self.z_dim {
-                    let base = match ch % 3 { 0 => r, 1 => g, _ => b };
-                    out[ch * h_lat * w_lat + ly * w_lat + lx] = (base - self.latents_mean[ch]) / self.latents_std[ch].max(1e-4);
-                }
-            }
-        }
-        out
+    pub fn encode_first_frame_rgb(&self, rgb: &[u8], width: usize, height: usize, h_lat: usize, w_lat: usize) -> Result<Vec<f32>> {
+        self.encode_i2v_cond_rgb(rgb, width, height, 1, 1, h_lat, w_lat)
     }
 }

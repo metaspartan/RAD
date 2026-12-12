@@ -1066,14 +1066,42 @@ impl Flux3Pipeline {
         Ok(ImageGenResult { encoded, width, height, seed, format: req.format, text_ms, denoise_ms, vae_ms, total_ms })
     }
 
+    fn ensure_no_unsupported_refs(&self, req: &ImageGenRequest) -> Result<()> {
+        if !req.reference_images.is_empty() && req.mask_image.is_none() {
+            anyhow::bail!(
+                "{:?} does not support unmasked reference_images; use a Flux reference-conditioned model or provide mask_image",
+                self.dit.cfg().arch
+            );
+        }
+        Ok(())
+    }
+
     pub fn generate(&mut self, req: &ImageGenRequest) -> Result<ImageGenResult> {
         match self.dit {
-            DiTModel::ZImage(_) => return self.generate_zimage(req),
-            DiTModel::Qwen21(_) => return self.generate_qwen21(req),
-            DiTModel::Krea2(_) => return self.generate_krea2(req),
-            DiTModel::MiniMaxH3Image(_) => return self.generate_minimax_h3_img(req),
-            DiTModel::MossImage(_) => return self.generate_moss(req),
-            DiTModel::SenseNovaMot(_) => return self.generate_sensenova_mot(req),
+            DiTModel::ZImage(_) => {
+                self.ensure_no_unsupported_refs(req)?;
+                return self.generate_zimage(req);
+            }
+            DiTModel::Qwen21(_) => {
+                self.ensure_no_unsupported_refs(req)?;
+                return self.generate_qwen21(req);
+            }
+            DiTModel::Krea2(_) => {
+                self.ensure_no_unsupported_refs(req)?;
+                return self.generate_krea2(req);
+            }
+            DiTModel::MiniMaxH3Image(_) => {
+                self.ensure_no_unsupported_refs(req)?;
+                return self.generate_minimax_h3_img(req);
+            }
+            DiTModel::MossImage(_) => {
+                self.ensure_no_unsupported_refs(req)?;
+                return self.generate_moss(req);
+            }
+            DiTModel::SenseNovaMot(_) => {
+                self.ensure_no_unsupported_refs(req)?;
+                return self.generate_sensenova_mot(req);
+            }
             DiTModel::Flux(_) => {}
         }
         let t_all = Instant::now();

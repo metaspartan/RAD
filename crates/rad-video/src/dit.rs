@@ -50,7 +50,7 @@ pub fn lerp_adaln_table(table: &[f32], n_rows: usize, dim: usize, t_val: f32) ->
 pub(crate) fn use_fused_nax_qkv() -> bool {
     #[cfg(target_os = "macos")]
     {
-        if std::env::var("RAD_FLUX_SAGE2").map(|v| v == "0").unwrap_or(false) {
+        if !std::env::var("RAD_FLUX_SAGE2").map(|v| v == "1").unwrap_or(false) {
             return false;
         }
         unsafe { ops::rad_mtl_has_nax() != 0 }

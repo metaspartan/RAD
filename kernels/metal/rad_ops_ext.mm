@@ -1084,9 +1084,9 @@ static inline int flux_sage2_pref(int seq_len) {
     static int env_v = -2;
     if (env_v == -2) {
         const char* e = getenv("RAD_FLUX_SAGE2");
-        env_v = (e == nullptr) ? -1 : ((strcmp(e, "0") == 0) ? 0 : 1);
+        env_v = (e == nullptr) ? 0 : ((strcmp(e, "1") == 0) ? 1 : 0);
     }
-    if (env_v >= 0) return env_v;
+    if (env_v <= 0) return 0;
     return (rad_mtl_has_nax() && seq_len >= 1024) ? 1 : 0;
 }
 
@@ -1292,6 +1292,20 @@ int rad_flux_bidir_attn(hipStream_t s, const float* q, const float* k, const flo
         RadFluxAttnH16Params ap{seq_len, seq_len, seq_pad, seq_pad, n_head, 128, 0};
         const void* abufs[4] = {qh, kh, vh, out};
         rad_mtl_dispatch(s, "mtl_rad_flux_bidir_attn_h16_32x32", (uint32_t)n_head, cdiv(seq_len, 64), 1, 256, 1, 1, abufs, 4, &ap, sizeof(ap));
+        return 0;
+    }
+    if (rad_mtl_has_nax() && dh == 256) {
+        g_flux_sage2_qk_tag = nullptr;
+        struct { int seq_len; int n_head; int dh; } ap{seq_len, n_head, dh};
+        const void* abufs[4] = {q, k, v, out};
+        rad_mtl_dispatch(s, "mtl_nax_flux_bidir_attn_d256", (uint32_t)n_head, cdiv(seq_len, 32), 1, 128, 1, 1, abufs, 4, &ap, sizeof(ap));
+        return 0;
+    }
+    if (dh > 128) {
+        g_flux_sage2_qk_tag = nullptr;
+        const void* bufs[4] = {q, k, v, out};
+        RadFluxAttnParams p{seq_len, seq_len, n_head, dh, 0};
+        rad_mtl_dispatch(s, "mtl_rad_flux_bidir_attn_scalar", (uint32_t)n_head, (uint32_t)seq_len, 1, 128, 1, 1, bufs, 4, &p, sizeof(p));
         return 0;
     }
     const void* bufs[4] = {q, k, v, out};
@@ -2164,7 +2178,7 @@ int rad_ace_conv2d_small_cout(hipStream_t s, const float* x, const float* weight
 }
 
 int rad_ace_conv2d(hipStream_t s, const float* x, const float* weight, const float* bias, float* y, int cin, int cout, int hin, int win, int hout, int wout, int kh, int kw, int stride, int pad) {
-    static int ace_use_i8 = (getenv("RAD_ACE_W8A8") != nullptr && strcmp(getenv("RAD_ACE_W8A8"), "0") == 0) ? 0 : 1;
+    static int ace_use_i8 = (getenv("RAD_ACE_W8A8") != nullptr && strcmp(getenv("RAD_ACE_W8A8"), "1") == 0) ? 1 : 0;
     return rad_vae_conv2d_impl(s, x, weight, bias, y, cin, cout, hin, win, hout, wout, kh, kw, stride, pad, ace_use_i8);
 }
 
