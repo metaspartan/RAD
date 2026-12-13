@@ -281,6 +281,7 @@ struct StdPrefillSlot {
     greedy: bool,
     use_ubt: bool,
     grammar: Option<JsonGrammarState>,
+    _mf_guard: Option<Arc<rad_core::SnapBundle>>,
 }
 
 pub(crate) struct PrefixEntry {
@@ -588,7 +589,7 @@ pub(crate) fn run_standard_worker(
                                 &b.engine,
                                 b.ubtree.as_ref(),
                                 b.mtp.as_ref(),
-                                &ls,
+                                ls,
                                 &metrics,
                                 &ui,
                             );
@@ -647,7 +648,7 @@ pub(crate) fn run_standard_worker(
                                     &b.engine,
                                     b.ubtree.as_ref(),
                                     b.mtp.as_ref(),
-                                    &ls,
+                                    ls,
                                     &metrics,
                                     &ui,
                                 );
@@ -779,7 +780,7 @@ pub(crate) fn run_standard_worker(
             if take_n >= 2 {
                 if let Some(ls) = last_snap.take() {
                     if ls.target.kv_in_place {
-                        crate::mflash_hook::mflash_spill_in_place(mflash.as_ref(), engine, ubtree.as_ref(), mtp.as_ref(), &ls, &metrics, &ui);
+                        crate::mflash_hook::mflash_spill_in_place(mflash.as_ref(), engine, ubtree.as_ref(), mtp.as_ref(), ls, &metrics, &ui);
                     } else {
                         last_snap = Some(ls);
                     }
@@ -858,13 +859,33 @@ pub(crate) fn run_standard_worker(
                 continue;
             }
             free_seqs.sort_unstable_by(|a, b| b.cmp(a));
-            let seq = free_seqs.pop().unwrap();
+            let preserve_seq0 = active.is_empty()
+                && free_seqs.len() >= 2
+                && free_seqs.last() == Some(&0)
+                && !job.echo_logprobs
+                && job.images.is_empty()
+                && prompt_n <= 4096
+                && last_snap
+                    .as_ref()
+                    .map(|ls| {
+                        ls.target.kv_in_place
+                            && ls.target.tokens.len() >= 4096
+                            && !(ls.salt == job.cache_salt
+                                && ls.target.tokens.len() < prompt_n
+                                && job.prompt_ids.starts_with(&ls.target.tokens))
+                    })
+                    .unwrap_or(false);
+            let seq = if preserve_seq0 {
+                free_seqs.remove(free_seqs.len() - 2)
+            } else {
+                free_seqs.pop().unwrap()
+            };
             if job.echo_logprobs {
                 metrics.requests_prefilling.store(1, Ordering::Relaxed);
                 let tp = Instant::now();
                 if let Some(ls) = last_snap.take() {
                     if ls.target.kv_in_place {
-                        crate::mflash_hook::mflash_spill_in_place(mflash.as_ref(), engine, ubtree.as_ref(), mtp.as_ref(), &ls, &metrics, &ui);
+                        crate::mflash_hook::mflash_spill_in_place(mflash.as_ref(), engine, ubtree.as_ref(), mtp.as_ref(), ls, &metrics, &ui);
                     } else {
                         last_snap = Some(ls);
                     }
@@ -987,7 +1008,7 @@ pub(crate) fn run_standard_worker(
                 prompt_n = job.prompt_ids.len();
                 if let Some(ls) = last_snap.take() {
                     if ls.target.kv_in_place {
-                        crate::mflash_hook::mflash_spill_in_place(mflash.as_ref(), engine, ubtree.as_ref(), mtp.as_ref(), &ls, &metrics, &ui);
+                        crate::mflash_hook::mflash_spill_in_place(mflash.as_ref(), engine, ubtree.as_ref(), mtp.as_ref(), ls, &metrics, &ui);
                     } else {
                         last_snap = Some(ls);
                     }
@@ -1029,24 +1050,38 @@ pub(crate) fn run_standard_worker(
             {
                 let dr = ubtree.as_mut().unwrap();
                 let mut start_pos = 0usize;
+                let mut _mf_guard: Option<Arc<rad_core::SnapBundle>> = None;
                 if prefix_cache_enabled {
                     let best_mem = pick_prefix_entry(&sys_snaps, &last_snap, &job.prompt_ids, false, true, job.cache_salt, true)
                         .map(|h| h.target.tokens.len())
                         .unwrap_or(0);
-                    crate::mflash_hook::mflash_try_promote(mflash.as_ref(), &mut sys_snaps, job.cache_salt, &job.prompt_ids, best_mem, false, true, &metrics, &ui);
-                    let need_spill = pick_prefix_entry(&sys_snaps, &last_snap, &job.prompt_ids, false, true, job.cache_salt, true)
-                        .map(|h| !h.target.kv_in_place)
-                        .unwrap_or(true);
+                    let mf_hit = crate::mflash_hook::mflash_load_longer(mflash.as_ref(), job.cache_salt, &job.prompt_ids, best_mem, false, true, &metrics, &ui);
+                    let need_spill = mf_hit.is_some()
+                        || pick_prefix_entry(&sys_snaps, &last_snap, &job.prompt_ids, false, true, job.cache_salt, true)
+                            .map(|h| !h.target.kv_in_place)
+                            .unwrap_or(true);
                     if need_spill {
                         if let Some(ls) = last_snap.take() {
                             if ls.target.kv_in_place {
-                                crate::mflash_hook::mflash_spill_in_place(mflash.as_ref(), engine, Some(dr), mtp.as_ref(), &ls, &metrics, &ui);
+                                crate::mflash_hook::mflash_spill_in_place(mflash.as_ref(), engine, Some(dr), mtp.as_ref(), ls, &metrics, &ui);
                             } else {
                                 last_snap = Some(ls);
                             }
                         }
                     }
-                    if let Some(hit) = pick_prefix_entry(&sys_snaps, &last_snap, &job.prompt_ids, false, true, job.cache_salt, true) {
+                    if let Some(hit) = mf_hit {
+                        if tp_exec(tp_ref, || TpCmd::RestoreSnap { id: tp_snap_key(&hit.target.tokens, hit.target.kv_in_place) }, || engine.restore_prefix_snapshot(&hit.target)).is_ok() {
+                            if let Some(ref us) = hit.ubt {
+                                if dr.restore_prefix_snapshot(us).is_ok() {
+                                    start_pos = hit.target.tokens.len();
+                                    cached_n = start_pos;
+                                    metrics.prefix_cache_hits_total.fetch_add(1, Ordering::Relaxed);
+                                    metrics.prefix_cache_tokens_saved_total.fetch_add(start_pos as u64, Ordering::Relaxed);
+                                    _mf_guard = Some(hit);
+                                }
+                            }
+                        }
+                    } else if let Some(hit) = pick_prefix_entry(&sys_snaps, &last_snap, &job.prompt_ids, false, true, job.cache_salt, true) {
                         if tp_exec(tp_ref, || TpCmd::RestoreSnap { id: tp_snap_key(&hit.target.tokens, hit.target.kv_in_place) }, || engine.restore_prefix_snapshot(&hit.target)).is_ok() {
                             if let Some(ref us) = hit.ubt {
                                 if dr.restore_prefix_snapshot(us).is_ok() {
@@ -1062,7 +1097,7 @@ pub(crate) fn run_standard_worker(
                 if start_pos == 0 {
                     if let Some(ls) = last_snap.take() {
                         if ls.target.kv_in_place {
-                            crate::mflash_hook::mflash_spill_in_place(mflash.as_ref(), engine, Some(dr), mtp.as_ref(), &ls, &metrics, &ui);
+                            crate::mflash_hook::mflash_spill_in_place(mflash.as_ref(), engine, Some(dr), mtp.as_ref(), ls, &metrics, &ui);
                         } else {
                             last_snap = Some(ls);
                         }
@@ -1146,24 +1181,39 @@ pub(crate) fn run_standard_worker(
                 let md = mtp.as_mut().unwrap();
                 let mut start_pos = 0usize;
                 let mut prev_hid: Option<Vec<u8>> = None;
+                let mut _mf_guard: Option<Arc<rad_core::SnapBundle>> = None;
                 if prefix_cache_enabled {
                     let best_mem = pick_prefix_entry(&sys_snaps, &last_snap, &job.prompt_ids, true, false, job.cache_salt, true)
                         .map(|h| h.target.tokens.len())
                         .unwrap_or(0);
-                    crate::mflash_hook::mflash_try_promote(mflash.as_ref(), &mut sys_snaps, job.cache_salt, &job.prompt_ids, best_mem, true, false, &metrics, &ui);
-                    let need_spill = pick_prefix_entry(&sys_snaps, &last_snap, &job.prompt_ids, true, false, job.cache_salt, true)
-                        .map(|h| !h.target.kv_in_place)
-                        .unwrap_or(true);
+                    let mf_hit = crate::mflash_hook::mflash_load_longer(mflash.as_ref(), job.cache_salt, &job.prompt_ids, best_mem, true, false, &metrics, &ui);
+                    let need_spill = mf_hit.is_some()
+                        || pick_prefix_entry(&sys_snaps, &last_snap, &job.prompt_ids, true, false, job.cache_salt, true)
+                            .map(|h| !h.target.kv_in_place)
+                            .unwrap_or(true);
                     if need_spill {
                         if let Some(ls) = last_snap.take() {
                             if ls.target.kv_in_place {
-                                crate::mflash_hook::mflash_spill_in_place(mflash.as_ref(), engine, ubtree.as_ref(), Some(md), &ls, &metrics, &ui);
+                                crate::mflash_hook::mflash_spill_in_place(mflash.as_ref(), engine, ubtree.as_ref(), Some(md), ls, &metrics, &ui);
                             } else {
                                 last_snap = Some(ls);
                             }
                         }
                     }
-                    if let Some(hit) = pick_prefix_entry(&sys_snaps, &last_snap, &job.prompt_ids, true, false, job.cache_salt, true) {
+                    if let Some(hit) = mf_hit {
+                        if tp_exec(tp_ref, || TpCmd::RestoreSnap { id: tp_snap_key(&hit.target.tokens, hit.target.kv_in_place) }, || engine.restore_prefix_snapshot(&hit.target)).is_ok() {
+                            if let Some(ref ms) = hit.mtp {
+                                if md.restore_prefix_snapshot(ms).is_ok() {
+                                    start_pos = hit.target.tokens.len();
+                                    cached_n = start_pos;
+                                    prev_hid = Some(hit.target.last_hid_host.clone());
+                                    metrics.prefix_cache_hits_total.fetch_add(1, Ordering::Relaxed);
+                                    metrics.prefix_cache_tokens_saved_total.fetch_add(start_pos as u64, Ordering::Relaxed);
+                                    _mf_guard = Some(hit);
+                                }
+                            }
+                        }
+                    } else if let Some(hit) = pick_prefix_entry(&sys_snaps, &last_snap, &job.prompt_ids, true, false, job.cache_salt, true) {
                         if tp_exec(tp_ref, || TpCmd::RestoreSnap { id: tp_snap_key(&hit.target.tokens, hit.target.kv_in_place) }, || engine.restore_prefix_snapshot(&hit.target)).is_ok() {
                             if let Some(ref ms) = hit.mtp {
                                 if md.restore_prefix_snapshot(ms).is_ok() {
@@ -1180,7 +1230,7 @@ pub(crate) fn run_standard_worker(
                 if start_pos == 0 {
                     if let Some(ls) = last_snap.take() {
                         if ls.target.kv_in_place {
-                            crate::mflash_hook::mflash_spill_in_place(mflash.as_ref(), engine, ubtree.as_ref(), Some(md), &ls, &metrics, &ui);
+                            crate::mflash_hook::mflash_spill_in_place(mflash.as_ref(), engine, ubtree.as_ref(), Some(md), ls, &metrics, &ui);
                         } else {
                             last_snap = Some(ls);
                         }
@@ -1266,23 +1316,33 @@ pub(crate) fn run_standard_worker(
                 }
             } else if seq == 0 && active.is_empty() && prefix_cache_enabled {
                 let mut start_pos = 0usize;
+                let mut _mf_guard: Option<Arc<rad_core::SnapBundle>> = None;
                 let best_mem = pick_prefix_entry(&sys_snaps, &last_snap, &job.prompt_ids, false, false, job.cache_salt, true)
                     .map(|h| h.target.tokens.len())
                     .unwrap_or(0);
-                crate::mflash_hook::mflash_try_promote(mflash.as_ref(), &mut sys_snaps, job.cache_salt, &job.prompt_ids, best_mem, false, false, &metrics, &ui);
-                let need_spill = pick_prefix_entry(&sys_snaps, &last_snap, &job.prompt_ids, false, false, job.cache_salt, true)
-                    .map(|h| !h.target.kv_in_place)
-                    .unwrap_or(true);
+                let mf_hit = crate::mflash_hook::mflash_load_longer(mflash.as_ref(), job.cache_salt, &job.prompt_ids, best_mem, false, false, &metrics, &ui);
+                let need_spill = mf_hit.is_some()
+                    || pick_prefix_entry(&sys_snaps, &last_snap, &job.prompt_ids, false, false, job.cache_salt, true)
+                        .map(|h| !h.target.kv_in_place)
+                        .unwrap_or(true);
                 if need_spill {
                     if let Some(ls) = last_snap.take() {
                         if ls.target.kv_in_place {
-                            crate::mflash_hook::mflash_spill_in_place(mflash.as_ref(), engine, ubtree.as_ref(), mtp.as_ref(), &ls, &metrics, &ui);
+                            crate::mflash_hook::mflash_spill_in_place(mflash.as_ref(), engine, ubtree.as_ref(), mtp.as_ref(), ls, &metrics, &ui);
                         } else {
                             last_snap = Some(ls);
                         }
                     }
                 }
-                if let Some(hit) = pick_prefix_entry(&sys_snaps, &last_snap, &job.prompt_ids, false, false, job.cache_salt, true) {
+                if let Some(hit) = mf_hit {
+                    if tp_exec(tp_ref, || TpCmd::RestoreSnap { id: tp_snap_key(&hit.target.tokens, hit.target.kv_in_place) }, || engine.restore_prefix_snapshot(&hit.target)).is_ok() {
+                        start_pos = hit.target.tokens.len();
+                        cached_n = start_pos;
+                        metrics.prefix_cache_hits_total.fetch_add(1, Ordering::Relaxed);
+                        metrics.prefix_cache_tokens_saved_total.fetch_add(start_pos as u64, Ordering::Relaxed);
+                        _mf_guard = Some(hit);
+                    }
+                } else if let Some(hit) = pick_prefix_entry(&sys_snaps, &last_snap, &job.prompt_ids, false, false, job.cache_salt, true) {
                     if tp_exec(tp_ref, || TpCmd::RestoreSnap { id: tp_snap_key(&hit.target.tokens, hit.target.kv_in_place) }, || engine.restore_prefix_snapshot(&hit.target)).is_ok() {
                         start_pos = hit.target.tokens.len();
                         cached_n = start_pos;
@@ -1293,7 +1353,7 @@ pub(crate) fn run_standard_worker(
                 if start_pos == 0 {
                     if let Some(ls) = last_snap.take() {
                         if ls.target.kv_in_place {
-                            crate::mflash_hook::mflash_spill_in_place(mflash.as_ref(), engine, ubtree.as_ref(), mtp.as_ref(), &ls, &metrics, &ui);
+                            crate::mflash_hook::mflash_spill_in_place(mflash.as_ref(), engine, ubtree.as_ref(), mtp.as_ref(), ls, &metrics, &ui);
                         } else {
                             last_snap = Some(ls);
                         }
@@ -1338,6 +1398,7 @@ pub(crate) fn run_standard_worker(
             } else {
                 let mut start_pos = 0usize;
                 let mut ubt_restored = false;
+                let mut mf_guard: Option<Arc<rad_core::SnapBundle>> = None;
                 let want_ubt_seq = runtime_spec_enabled
                     && !job.json_grammar
                     && job.max_tokens > 1
@@ -1347,12 +1408,21 @@ pub(crate) fn run_standard_worker(
                         .as_ref()
                         .map(|dr| seq < dr.multi_max_seqs() && prompt_n + 64 < dr.slot_max_ctx(seq))
                         .unwrap_or(false);
+                if seq == 0 {
+                    if let Some(ls) = last_snap.take() {
+                        if ls.target.kv_in_place {
+                            crate::mflash_hook::mflash_spill_in_place(mflash.as_ref(), engine, ubtree.as_ref(), mtp.as_ref(), ls, &metrics, &ui);
+                        } else {
+                            last_snap = Some(ls);
+                        }
+                    }
+                }
                 if prefix_cache_enabled {
                     let best_mem = pick_prefix_entry(&sys_snaps, &last_snap, &job.prompt_ids, false, want_ubt_seq, job.cache_salt, false)
                         .map(|h| h.target.tokens.len())
                         .unwrap_or(0);
-                    crate::mflash_hook::mflash_try_promote(mflash.as_ref(), &mut sys_snaps, job.cache_salt, &job.prompt_ids, best_mem, false, want_ubt_seq, &metrics, &ui);
-                    if let Some(hit) = pick_prefix_entry(&sys_snaps, &last_snap, &job.prompt_ids, false, want_ubt_seq, job.cache_salt, false) {
+                    let mf_hit = crate::mflash_hook::mflash_load_longer(mflash.as_ref(), job.cache_salt, &job.prompt_ids, best_mem, false, want_ubt_seq, &metrics, &ui);
+                    if let Some(hit) = mf_hit {
                         let ubt_ok = if want_ubt_seq {
                             if let (Some(dr), Some(us)) = (ubtree.as_mut(), hit.ubt.as_ref()) {
                                 !us.kv_in_place && dr.restore_prefix_snapshot_seq(seq, us).is_ok()
@@ -1368,15 +1438,24 @@ pub(crate) fn run_standard_worker(
                             ubt_restored = ubt_ok && want_ubt_seq;
                             metrics.prefix_cache_hits_total.fetch_add(1, Ordering::Relaxed);
                             metrics.prefix_cache_tokens_saved_total.fetch_add(start_pos as u64, Ordering::Relaxed);
+                            mf_guard = Some(hit);
                         }
-                    }
-                }
-                if seq == 0 {
-                    if let Some(ls) = last_snap.take() {
-                        if ls.target.kv_in_place {
-                            crate::mflash_hook::mflash_spill_in_place(mflash.as_ref(), engine, ubtree.as_ref(), mtp.as_ref(), &ls, &metrics, &ui);
+                    } else if let Some(hit) = pick_prefix_entry(&sys_snaps, &last_snap, &job.prompt_ids, false, want_ubt_seq, job.cache_salt, false) {
+                        let ubt_ok = if want_ubt_seq {
+                            if let (Some(dr), Some(us)) = (ubtree.as_mut(), hit.ubt.as_ref()) {
+                                !us.kv_in_place && dr.restore_prefix_snapshot_seq(seq, us).is_ok()
+                            } else {
+                                false
+                            }
                         } else {
-                            last_snap = Some(ls);
+                            true
+                        };
+                        if (ubt_ok || hit.target.tokens.len() >= 256) && tp_exec(tp_ref, || TpCmd::RestoreSnapSeq { seq, id: tp_snap_key(&hit.target.tokens, hit.target.kv_in_place) }, || engine.restore_prefix_seq(seq, &hit.target)).is_ok() {
+                            start_pos = hit.target.tokens.len();
+                            cached_n = start_pos;
+                            ubt_restored = ubt_ok && want_ubt_seq;
+                            metrics.prefix_cache_hits_total.fetch_add(1, Ordering::Relaxed);
+                            metrics.prefix_cache_tokens_saved_total.fetch_add(start_pos as u64, Ordering::Relaxed);
                         }
                     }
                 }
@@ -1405,6 +1484,7 @@ pub(crate) fn run_standard_worker(
                         greedy,
                         use_ubt: can_ubt_seq,
                         grammar,
+                        _mf_guard: mf_guard,
                     });
                     continue;
                 }

@@ -15,6 +15,7 @@ pub(super) struct PrefillDevCap {
     pub active: bool,
 }
 
+#[derive(Clone)]
 pub struct StdPrefixSnap {
     pub tokens: Vec<i32>,
     pub kv_in_place: bool,
@@ -35,6 +36,64 @@ pub struct StdPrefixSnap {
 }
 
 impl StandardLlm {
+    pub fn estimate_prefix_snapshot_bytes(&self, n_tok: usize) -> usize {
+        let n = n_tok.min(self.max_ctx);
+        let (kb, vb) = Self::kv_layer_bytes(n, self.cfg.n_head_kv, self.cfg.head_dim, self.kv_tq_bits);
+        let mut total = n * 4 + 4096;
+        for i in 0..self.kv.len() {
+            let is_rec = self
+                .layers
+                .get(i)
+                .map(|l| matches!(l.attn, StdAttn::ShortConv(_) | StdAttn::Gdn(_)))
+                .unwrap_or(false);
+            if !is_rec {
+                total = total.saturating_add(kb).saturating_add(vb);
+            }
+        }
+        for c in &self.conv_states {
+            if let Some(buf) = c {
+                total = total.saturating_add(buf.len);
+            }
+        }
+        for g in &self.gdn_ssm_states {
+            if let Some(buf) = g {
+                total = total.saturating_add(buf.len);
+            }
+        }
+        if let Some(ref lp) = self.looped {
+            let cl = lp.core_len();
+            for slot in 0..lp.extra_kv.len() {
+                let li = lp.core_start + (slot % cl);
+                let is_rec = self
+                    .layers
+                    .get(li)
+                    .map(|l| matches!(l.attn, StdAttn::ShortConv(_) | StdAttn::Gdn(_)))
+                    .unwrap_or(false);
+                if !is_rec {
+                    total = total.saturating_add(kb).saturating_add(vb);
+                }
+            }
+            for c in &lp.extra_conv {
+                if let Some(buf) = c {
+                    total = total.saturating_add(buf.len);
+                }
+            }
+            for g in &lp.extra_gdn {
+                if let Some(buf) = g {
+                    total = total.saturating_add(buf.len);
+                }
+            }
+        }
+        if let Some(ref qsa) = self.qsa {
+            let n_pools = n / qsa.kpool;
+            let tail_n = n - n_pools * qsa.kpool;
+            let per_layer = tail_n * qsa.idx_dim * 2 + n_pools * (qsa.idx_dim + 4);
+            let n_qsa_layers = qsa.kv.iter().filter(|l| l.is_some()).count();
+            total = total.saturating_add(per_layer.saturating_mul(n_qsa_layers));
+        }
+        total
+    }
+
     pub fn save_prefix_snapshot(&self, tokens: &[i32], d_last_hid: *const f32) -> Result<StdPrefixSnap> {
         self.save_prefix_snapshot_ext(tokens, d_last_hid, false)
     }

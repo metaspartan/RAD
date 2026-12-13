@@ -11,6 +11,7 @@ use crate::weights::{dev_alloc, dev_copy_from, dev_copy_to_host, GpuLinear, Line
 #[path = "ubtree_multi.rs"]
 mod ubtree_multi;
 
+#[derive(Clone)]
 pub struct UbtPrefixSnap {
     pub ctx_len: usize,
     pub kv_in_place: bool,
@@ -901,6 +902,12 @@ impl UBTreeDrafter {
 
     pub fn observe_suffix_verdict(&mut self, stats: &mut AdaptiveSuffixStats, num_accepted: usize) {
         self.suffix.observe_verdict(stats, num_accepted);
+    }
+
+    pub fn estimate_prefix_snapshot_bytes(&self, n_tok: usize) -> usize {
+        let used = n_tok.min(self.max_ctx);
+        let per_layer = used.saturating_mul(self.n_head_kv).saturating_mul(self.dh).saturating_mul(4);
+        self.layers.len().saturating_mul(per_layer).saturating_add(4096)
     }
 
     pub fn save_prefix_snapshot(&self, n_tok: usize) -> Result<UbtPrefixSnap> {

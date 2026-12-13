@@ -13,7 +13,7 @@ use crate::ubtree::UbtPrefixSnap;
 
 pub const MFLASHKV_BLOCK_BYTES: usize = 4096;
 const MFLASHKV_MAGIC: [u8; 4] = *b"MFLK";
-const MFLASHKV_VER: u32 = 1;
+const MFLASHKV_VER: u32 = 2;
 const MANIFEST_MAGIC: [u8; 4] = *b"MFLI";
 
 #[repr(u32)]
@@ -92,16 +92,172 @@ pub struct MFlashKvConfig {
     pub native_lib: Option<PathBuf>,
 }
 
+fn detect_total_host_ram_bytes() -> Option<u64> {
+    #[cfg(target_os = "linux")]
+    {
+        let mi = std::fs::read_to_string("/proc/meminfo").ok()?;
+        for line in mi.lines() {
+            if let Some(rest) = line.strip_prefix("MemTotal:") {
+                let kb = rest.split_whitespace().next()?.parse::<u64>().ok()?;
+                if kb > 0 {
+                    return Some(kb.saturating_mul(1024));
+                }
+            }
+        }
+        None
+    }
+    #[cfg(target_os = "macos")]
+    {
+        extern "C" {
+            fn sysctlbyname(
+                name: *const core::ffi::c_char,
+                oldp: *mut core::ffi::c_void,
+                oldlenp: *mut usize,
+                newp: *const core::ffi::c_void,
+                newlen: usize,
+            ) -> i32;
+        }
+        let mut mem: u64 = 0;
+        let mut len = core::mem::size_of::<u64>();
+        let key = b"hw.memsize\0";
+        let rc = unsafe {
+            sysctlbyname(
+                key.as_ptr() as *const core::ffi::c_char,
+                &mut mem as *mut u64 as *mut core::ffi::c_void,
+                &mut len,
+                core::ptr::null(),
+                0,
+            )
+        };
+        if rc == 0 && mem > 0 {
+            Some(mem)
+        } else {
+            None
+        }
+    }
+    #[cfg(windows)]
+    {
+        #[repr(C)]
+        struct MemoryStatusEx {
+            dw_length: u32,
+            dw_memory_load: u32,
+            ull_total_phys: u64,
+            ull_avail_phys: u64,
+            ull_total_page_file: u64,
+            ull_avail_page_file: u64,
+            ull_total_virtual: u64,
+            ull_avail_virtual: u64,
+            ull_avail_extended_virtual: u64,
+        }
+        extern "system" {
+            fn GlobalMemoryStatusEx(lp_buffer: *mut MemoryStatusEx) -> i32;
+        }
+        let mut st = MemoryStatusEx {
+            dw_length: core::mem::size_of::<MemoryStatusEx>() as u32,
+            dw_memory_load: 0,
+            ull_total_phys: 0,
+            ull_avail_phys: 0,
+            ull_total_page_file: 0,
+            ull_avail_page_file: 0,
+            ull_total_virtual: 0,
+            ull_avail_virtual: 0,
+            ull_avail_extended_virtual: 0,
+        };
+        let ok = unsafe { GlobalMemoryStatusEx(&mut st) };
+        if ok != 0 && st.ull_total_phys > 0 {
+            Some(st.ull_total_phys)
+        } else {
+            None
+        }
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
+    {
+        None
+    }
+}
+
+pub struct SnapBundle {
+    pub target: StdPrefixSnap,
+    pub ubt: Option<UbtPrefixSnap>,
+    pub mtp: Option<MtpPrefixSnap>,
+}
+
+impl SnapBundle {
+    pub fn encoded_byte_size(&self) -> usize {
+        fn sz_bytes(b: &[u8]) -> usize {
+            8 + b.len()
+        }
+        fn sz_vec_bytes(vs: &[Vec<u8>]) -> usize {
+            4 + vs.iter().map(|v| sz_bytes(v)).sum::<usize>()
+        }
+        fn sz_vec_opt_bytes(vs: &[Option<Vec<u8>>]) -> usize {
+            4 + vs
+                .iter()
+                .map(|v| match v {
+                    Some(b) => 1 + sz_bytes(b),
+                    None => 1,
+                })
+                .sum::<usize>()
+        }
+        fn sz_i32s(xs: &[i32]) -> usize {
+            4 + xs.len() * 4
+        }
+        let t = &self.target;
+        let mut n = 8;
+        n += sz_i32s(&t.tokens);
+        n += 1;
+        n += sz_vec_bytes(&t.kv_k);
+        n += sz_vec_bytes(&t.kv_v);
+        n += sz_vec_opt_bytes(&t.conv_states);
+        n += sz_vec_opt_bytes(&t.gdn_ssm_states);
+        n += sz_i32s(&t.ple_prev_tokens);
+        n += sz_vec_bytes(&t.ple_conv_states);
+        n += sz_bytes(&t.last_hid_host);
+        n += sz_vec_bytes(&t.loop_kv_k);
+        n += sz_vec_bytes(&t.loop_kv_v);
+        n += sz_vec_opt_bytes(&t.loop_conv);
+        n += sz_vec_opt_bytes(&t.loop_gdn);
+        n += sz_vec_bytes(&t.qsa_k_raw);
+        n += sz_vec_bytes(&t.qsa_k_pool);
+        n += sz_vec_bytes(&t.qsa_k_pool_s);
+        n += 1;
+        if let Some(ref u) = self.ubt {
+            n += 8 + 1 + 4;
+            for (k, v) in &u.kv_layers {
+                n += sz_bytes(k) + sz_bytes(v);
+            }
+        }
+        n += 1;
+        if let Some(ref m) = self.mtp {
+            n += 8
+                + sz_bytes(&m.k_bytes)
+                + sz_bytes(&m.v_bytes)
+                + sz_bytes(&m.qsa_k_raw)
+                + sz_bytes(&m.qsa_k_pool)
+                + sz_bytes(&m.qsa_k_pool_s);
+        }
+        n
+    }
+
+    pub fn padded_block_count(&self) -> u32 {
+        let bytes = self.encoded_byte_size().max(1);
+        bytes.div_ceil(MFLASHKV_BLOCK_BYTES) as u32
+    }
+}
+
 impl Default for MFlashKvConfig {
     fn default() -> Self {
         let ssd_dir = std::env::var("RAD_MFLASHKV_DIR")
             .ok()
             .filter(|s| !s.trim().is_empty())
             .map(PathBuf::from);
+        let default_ram_mb = detect_total_host_ram_bytes()
+            .map(|b| ((b / (1024 * 1024)) / 4).clamp(1024, 8192) as usize)
+            .unwrap_or(4096);
         let ram_mb = std::env::var("RAD_MFLASHKV_RAM_MB")
             .ok()
             .and_then(|v| v.parse::<usize>().ok())
-            .unwrap_or(1024);
+            .unwrap_or(default_ram_mb);
         let ssd_gb = std::env::var("RAD_MFLASHKV_SSD_GB")
             .ok()
             .and_then(|v| v.parse::<u64>().ok())
@@ -171,10 +327,11 @@ enum IoCmd {
         n_blocks: u32,
         reply: mpsc::Sender<Result<Vec<u8>>>,
     },
-    Write {
+    WriteBundle {
         start_block: u64,
-        buf: Vec<u8>,
-        reply: mpsc::Sender<Result<Vec<u8>>>,
+        n_blocks: u32,
+        bundle: Arc<SnapBundle>,
+        reply: mpsc::Sender<Result<u64>>,
     },
     Sync {
         reply: mpsc::Sender<Result<()>>,
@@ -193,8 +350,20 @@ impl IoFlight {
             .recv()
             .map_err(|_| anyhow::anyhow!("mflashkv link disconnected"))?
     }
+}
 
-    fn try_finish(&self) -> Option<Result<Vec<u8>>> {
+struct WriteFlight {
+    rx: mpsc::Receiver<Result<u64>>,
+}
+
+impl WriteFlight {
+    fn finish(self) -> Result<u64> {
+        self.rx
+            .recv()
+            .map_err(|_| anyhow::anyhow!("mflashkv link disconnected"))?
+    }
+
+    fn try_finish(&self) -> Option<Result<u64>> {
         match self.rx.try_recv() {
             Ok(res) => Some(res),
             Err(mpsc::TryRecvError::Empty) => None,
@@ -203,6 +372,13 @@ impl IoFlight {
             }
         }
     }
+}
+
+struct PendingWrite {
+    id: u64,
+    start_block: u64,
+    n_blocks: u32,
+    flight: WriteFlight,
 }
 
 struct NativeRdmaBridge {
@@ -404,13 +580,25 @@ impl SsdIoPool {
                                 let res = read_exact_at_os(&file, off, &mut out).map(|()| out);
                                 let _ = reply.send(res);
                             }
-                            IoCmd::Write {
+                            IoCmd::WriteBundle {
                                 start_block,
-                                buf,
+                                n_blocks,
+                                bundle,
                                 reply,
                             } => {
+                                let target_len = n_blocks as usize * MFLASHKV_BLOCK_BYTES;
+                                let mut raw = encode_bundle_with_cap(
+                                    &bundle.target,
+                                    bundle.ubt.as_ref(),
+                                    bundle.mtp.as_ref(),
+                                    target_len,
+                                );
+                                let cs = fast_checksum_64(&raw);
+                                if raw.len() < target_len {
+                                    raw.resize(target_len, 0u8);
+                                }
                                 let off = start_block * MFLASHKV_BLOCK_BYTES as u64;
-                                let res = write_all_at_os(&file, off, &buf).map(|()| Vec::new());
+                                let res = write_all_at_os(&file, off, &raw).map(|()| cs);
                                 let _ = reply.send(res);
                             }
                             IoCmd::Sync { reply } => {
@@ -441,18 +629,23 @@ impl SsdIoPool {
         Ok(IoFlight { rx: rrx, n_blocks })
     }
 
-    fn submit_write(&self, start_block: u64, padded_buf: Vec<u8>) -> Result<IoFlight> {
-        let n_blocks = (padded_buf.len() / MFLASHKV_BLOCK_BYTES) as u32;
+    fn submit_write_bundle(
+        &self,
+        start_block: u64,
+        n_blocks: u32,
+        bundle: Arc<SnapBundle>,
+    ) -> Result<WriteFlight> {
         let idx = (self.rr.fetch_add(1, Ordering::Relaxed) as usize) % self.txs.len();
         let (rtx, rrx) = mpsc::channel();
         self.txs[idx]
-            .send(IoCmd::Write {
+            .send(IoCmd::WriteBundle {
                 start_block,
-                buf: padded_buf,
+                n_blocks,
+                bundle,
                 reply: rtx,
             })
-            .map_err(|_| anyhow::anyhow!("mflashkv submit_write failed"))?;
-        Ok(IoFlight { rx: rrx, n_blocks })
+            .map_err(|_| anyhow::anyhow!("mflashkv submit_write_bundle failed"))?;
+        Ok(WriteFlight { rx: rrx })
     }
 
     fn sync_data(&self) -> Result<()> {
@@ -470,7 +663,7 @@ impl SsdIoPool {
 
 struct StoreInner {
     entries: Vec<EntryMeta>,
-    ram_pages: HashMap<u64, Vec<u8>>,
+    ram_bundles: HashMap<u64, (Arc<SnapBundle>, usize)>,
     free_ssd_spans: Vec<(u64, u32)>,
     next_ssd_block: u64,
     next_id: u64,
@@ -478,7 +671,7 @@ struct StoreInner {
     ram_used_bytes: usize,
     ssd_used_bytes: u64,
     prefetch: Option<(u64, IoFlight)>,
-    pending_writes: Vec<(u64, IoFlight)>,
+    pending_writes: Vec<PendingWrite>,
     manifest_dirty: bool,
 }
 
@@ -530,13 +723,35 @@ pub fn compute_model_fingerprint(
     h
 }
 
-fn fnv1a_64(data: &[u8]) -> u64 {
-    let mut h: u64 = 0xcbf29ce484222325;
-    for &b in data {
-        h ^= b as u64;
-        h = h.wrapping_mul(0x100000001b3);
+fn fast_checksum_64(data: &[u8]) -> u64 {
+    const P1: u64 = 0x9e3779b185ebca87;
+    const P2: u64 = 0xc2b2ae3d27d4eb4f;
+    const P3: u64 = 0x165667b19e3779f9;
+    let mut h1: u64 = 0xcbf29ce484222325 ^ (data.len() as u64).wrapping_mul(P1);
+    let mut h2: u64 = 0x84222325cbf29ce4 ^ (data.len() as u64).wrapping_mul(P2);
+    let chunks = data.chunks_exact(16);
+    let rem = chunks.remainder();
+    for c in chunks {
+        let v1 = u64::from_le_bytes(c[0..8].try_into().unwrap());
+        let v2 = u64::from_le_bytes(c[8..16].try_into().unwrap());
+        h1 = (h1 ^ v1.wrapping_mul(P2)).rotate_left(31).wrapping_mul(P1);
+        h2 = (h2 ^ v2.wrapping_mul(P3)).rotate_left(27).wrapping_mul(P2);
     }
-    h
+    let mut tail = rem;
+    if tail.len() >= 8 {
+        let v = u64::from_le_bytes(tail[0..8].try_into().unwrap());
+        h1 = (h1 ^ v.wrapping_mul(P2)).rotate_left(31).wrapping_mul(P1);
+        tail = &tail[8..];
+    }
+    for &b in tail {
+        h2 = (h2 ^ (b as u64).wrapping_mul(P3)).rotate_left(11).wrapping_mul(P1);
+    }
+    let mut h = h1 ^ h2.rotate_left(17);
+    h ^= h >> 33;
+    h = h.wrapping_mul(P2);
+    h ^= h >> 29;
+    h = h.wrapping_mul(P3);
+    h ^ (h >> 32)
 }
 
 fn push_u32(out: &mut Vec<u8>, v: u32) {
@@ -659,12 +874,13 @@ impl<'a> Cursor<'a> {
     }
 }
 
-fn encode_bundle(
+fn encode_bundle_with_cap(
     target: &StdPrefixSnap,
     ubt: Option<&UbtPrefixSnap>,
     mtp: Option<&MtpPrefixSnap>,
+    cap: usize,
 ) -> Vec<u8> {
-    let mut out = Vec::with_capacity(MFLASHKV_BLOCK_BYTES * 4);
+    let mut out = Vec::with_capacity(cap.max(MFLASHKV_BLOCK_BYTES));
     out.extend_from_slice(&MFLASHKV_MAGIC);
     push_u32(&mut out, MFLASHKV_VER);
     push_i32s(&mut out, &target.tokens);
@@ -711,9 +927,7 @@ fn encode_bundle(
     out
 }
 
-fn decode_bundle(
-    payload: &[u8],
-) -> Result<(StdPrefixSnap, Option<UbtPrefixSnap>, Option<MtpPrefixSnap>)> {
+fn decode_bundle(payload: &[u8]) -> Result<SnapBundle> {
     if payload.len() < 8 || payload[0..4] != MFLASHKV_MAGIC {
         bail!("invalid mflashkv payload magic");
     }
@@ -773,17 +987,7 @@ fn decode_bundle(
     } else {
         None
     };
-    Ok((target, ubt, mtp))
-}
-
-fn pad_to_4k(mut data: Vec<u8>) -> Vec<u8> {
-    let rem = data.len() % MFLASHKV_BLOCK_BYTES;
-    if rem != 0 {
-        data.resize(data.len() + (MFLASHKV_BLOCK_BYTES - rem), 0u8);
-    } else if data.is_empty() {
-        data.resize(MFLASHKV_BLOCK_BYTES, 0u8);
-    }
-    data
+    Ok(SnapBundle { target, ubt, mtp })
 }
 
 fn push_free_span_coalesced(spans: &mut Vec<(u64, u32)>, start: u64, len: u32) {
@@ -888,7 +1092,7 @@ impl MFlashKvStore {
             rdma,
             inner: Mutex::new(StoreInner {
                 entries,
-                ram_pages: HashMap::new(),
+                ram_bundles: HashMap::new(),
                 free_ssd_spans,
                 next_ssd_block,
                 next_id,
@@ -980,12 +1184,21 @@ impl MFlashKvStore {
         }
     }
 
+    pub fn max_entry_bytes(&self) -> u64 {
+        let ssd = if self.ssd_pool.is_some() {
+            self.cfg.ssd_budget_bytes
+        } else {
+            0
+        };
+        (self.cfg.ram_budget_bytes as u64).max(ssd)
+    }
+
     pub fn clear(&self) {
-        let pending: Vec<(u64, IoFlight)> = {
+        let pending: Vec<PendingWrite> = {
             let mut g = self.inner.lock().unwrap();
             g.prefetch = None;
             g.entries.clear();
-            g.ram_pages.clear();
+            g.ram_bundles.clear();
             g.free_ssd_spans.clear();
             g.next_ssd_block = 0;
             g.ram_used_bytes = 0;
@@ -993,11 +1206,43 @@ impl MFlashKvStore {
             g.manifest_dirty = false;
             g.pending_writes.drain(..).collect()
         };
-        for (_, w) in pending {
-            let _ = w.finish();
+        for pw in pending {
+            let _ = pw.flight.finish();
         }
         if let Some(ref mp) = self.manifest_path {
             let _ = std::fs::remove_file(mp);
+        }
+    }
+
+    fn apply_write_outcome_locked(
+        g: &mut StoreInner,
+        id: u64,
+        start_block: u64,
+        n_blocks: u32,
+        outcome: Result<u64>,
+    ) {
+        match outcome {
+            Ok(cs) => {
+                if let Some(e) = g.entries.iter_mut().find(|e| e.id == id) {
+                    e.checksum = cs;
+                    e.ssd_ready = true;
+                    g.manifest_dirty = true;
+                } else {
+                    push_free_span_coalesced(&mut g.free_ssd_spans, start_block, n_blocks);
+                }
+            }
+            Err(_) => {
+                if let Some(pos) = g.entries.iter().position(|e| e.id == id) {
+                    let bad = g.entries.remove(pos);
+                    g.ssd_used_bytes = g
+                        .ssd_used_bytes
+                        .saturating_sub(bad.n_blocks as u64 * MFLASHKV_BLOCK_BYTES as u64);
+                    if let Some((_, bytes)) = g.ram_bundles.remove(&bad.id) {
+                        g.ram_used_bytes = g.ram_used_bytes.saturating_sub(bytes);
+                    }
+                }
+                push_free_span_coalesced(&mut g.free_ssd_spans, start_block, n_blocks);
+            }
         }
     }
 
@@ -1013,30 +1258,16 @@ impl MFlashKvStore {
             return;
         }
         let mut still_pending = Vec::with_capacity(g.pending_writes.len());
-        let mut finished_ok = Vec::new();
-        let mut finished_err = Vec::new();
-        for (eid, fl) in g.pending_writes.drain(..) {
-            match fl.try_finish() {
-                Some(Ok(_)) => finished_ok.push(eid),
-                Some(Err(_)) => finished_err.push(eid),
-                None => still_pending.push((eid, fl)),
+        let mut finished: Vec<(u64, u64, u32, Result<u64>)> = Vec::new();
+        for pw in g.pending_writes.drain(..) {
+            match pw.flight.try_finish() {
+                Some(res) => finished.push((pw.id, pw.start_block, pw.n_blocks, res)),
+                None => still_pending.push(pw),
             }
         }
         g.pending_writes = still_pending;
-        for eid in finished_ok {
-            if let Some(e) = g.entries.iter_mut().find(|e| e.id == eid) {
-                e.ssd_ready = true;
-                g.manifest_dirty = true;
-            }
-        }
-        for eid in finished_err {
-            if let Some(pos) = g.entries.iter().position(|e| e.id == eid) {
-                let bad = g.entries.remove(pos);
-                g.ssd_used_bytes = g
-                    .ssd_used_bytes
-                    .saturating_sub(bad.n_blocks as u64 * MFLASHKV_BLOCK_BYTES as u64);
-                push_free_span_coalesced(&mut g.free_ssd_spans, bad.start_block, bad.n_blocks);
-            }
+        for (id, sb, nb, res) in finished {
+            Self::apply_write_outcome_locked(g, id, sb, nb, res);
         }
         if g.manifest_dirty {
             if let Some(mp) = manifest_path {
@@ -1048,39 +1279,27 @@ impl MFlashKvStore {
     }
 
     pub fn flush(&self) {
-        let writes: Vec<(u64, IoFlight)> = {
+        let writes: Vec<PendingWrite> = {
             let mut g = self.inner.lock().unwrap();
             g.pending_writes.drain(..).collect()
         };
-        let mut ok_ids = Vec::with_capacity(writes.len());
-        let mut err_ids = Vec::new();
-        for (eid, w) in writes {
-            if w.finish().is_ok() {
-                ok_ids.push(eid);
-            } else {
-                err_ids.push(eid);
+        let mut outcomes: Vec<(u64, u64, u32, Result<u64>)> = Vec::with_capacity(writes.len());
+        let mut any_ok = false;
+        for pw in writes {
+            let res = pw.flight.finish();
+            if res.is_ok() {
+                any_ok = true;
             }
+            outcomes.push((pw.id, pw.start_block, pw.n_blocks, res));
         }
-        if !ok_ids.is_empty() {
+        if any_ok {
             if let Some(ref pool) = self.ssd_pool {
                 let _ = pool.sync_data();
             }
         }
         let mut g = self.inner.lock().unwrap();
-        for eid in ok_ids {
-            if let Some(e) = g.entries.iter_mut().find(|e| e.id == eid) {
-                e.ssd_ready = true;
-                g.manifest_dirty = true;
-            }
-        }
-        for eid in err_ids {
-            if let Some(pos) = g.entries.iter().position(|e| e.id == eid) {
-                let bad = g.entries.remove(pos);
-                g.ssd_used_bytes = g
-                    .ssd_used_bytes
-                    .saturating_sub(bad.n_blocks as u64 * MFLASHKV_BLOCK_BYTES as u64);
-                push_free_span_coalesced(&mut g.free_ssd_spans, bad.start_block, bad.n_blocks);
-            }
+        for (id, sb, nb, res) in outcomes {
+            Self::apply_write_outcome_locked(&mut g, id, sb, nb, res);
         }
         if let Some(ref mp) = self.manifest_path {
             if g.manifest_dirty || !g.entries.is_empty() {
@@ -1126,8 +1345,8 @@ impl MFlashKvStore {
             g.ssd_used_bytes = g
                 .ssd_used_bytes
                 .saturating_sub(ev.n_blocks as u64 * MFLASHKV_BLOCK_BYTES as u64);
-            if let Some(b) = g.ram_pages.remove(&ev.id) {
-                g.ram_used_bytes = g.ram_used_bytes.saturating_sub(b.len());
+            if let Some((_, bytes)) = g.ram_bundles.remove(&ev.id) {
+                g.ram_used_bytes = g.ram_used_bytes.saturating_sub(bytes);
             }
             push_free_span_coalesced(&mut g.free_ssd_spans, ev.start_block, ev.n_blocks);
             g.manifest_dirty = true;
@@ -1153,8 +1372,13 @@ impl MFlashKvStore {
         None
     }
 
-    fn insert_ram_page_locked(g: &mut StoreInner, ram_budget: usize, id: u64, buf: Vec<u8>) {
-        let page_bytes = buf.len();
+    fn insert_ram_bundle_locked(
+        g: &mut StoreInner,
+        ram_budget: usize,
+        id: u64,
+        bundle: Arc<SnapBundle>,
+        page_bytes: usize,
+    ) {
         if ram_budget == 0 || page_bytes > ram_budget {
             return;
         }
@@ -1162,12 +1386,12 @@ impl MFlashKvStore {
             let ev_id = g
                 .entries
                 .iter()
-                .filter(|e| e.id != id && g.ram_pages.contains_key(&e.id))
+                .filter(|e| e.id != id && g.ram_bundles.contains_key(&e.id))
                 .min_by_key(|e| e.lru_tick)
                 .map(|e| e.id);
             if let Some(eid) = ev_id {
-                if let Some(b) = g.ram_pages.remove(&eid) {
-                    g.ram_used_bytes = g.ram_used_bytes.saturating_sub(b.len());
+                if let Some((_, bytes)) = g.ram_bundles.remove(&eid) {
+                    g.ram_used_bytes = g.ram_used_bytes.saturating_sub(bytes);
                 }
                 if let Some(pos) = g
                     .entries
@@ -1181,7 +1405,7 @@ impl MFlashKvStore {
             }
         }
         if g.ram_used_bytes + page_bytes <= ram_budget {
-            g.ram_pages.insert(id, buf);
+            g.ram_bundles.insert(id, (bundle, page_bytes));
             g.ram_used_bytes += page_bytes;
         }
     }
@@ -1201,49 +1425,74 @@ impl MFlashKvStore {
                 return Ok(());
             }
         }
-        let raw = encode_bundle(target, ubt, mtp);
-        let payload_bytes = raw.len() as u64;
-        let checksum = fnv1a_64(&raw);
-        let padded = pad_to_4k(raw);
-        let n_blocks = (padded.len() / MFLASHKV_BLOCK_BYTES) as u32;
-        let page_bytes = padded.len();
+        let bundle = Arc::new(SnapBundle {
+            target: target.clone(),
+            ubt: ubt.cloned(),
+            mtp: mtp.cloned(),
+        });
+        self.put_bundle(salt, bundle)
+    }
+
+    pub fn put_bundle(&self, salt: u64, bundle: Arc<SnapBundle>) -> Result<()> {
+        if bundle.target.kv_in_place || bundle.target.tokens.len() < 64 {
+            return Ok(());
+        }
+        if let Some(ref u) = bundle.ubt {
+            if u.kv_in_place {
+                return Ok(());
+            }
+        }
+        let payload_bytes = bundle.encoded_byte_size() as u64;
+        let n_blocks = bundle.padded_block_count();
+        let page_bytes = n_blocks as usize * MFLASHKV_BLOCK_BYTES;
+        let has_ubt = bundle.ubt.is_some();
+        let has_mtp = bundle.mtp.is_some();
 
         let mut g = self.inner.lock().unwrap();
         Self::reap_finished_writes_locked(&mut g, self.manifest_path.as_deref());
         if g.pending_writes.len() >= 16 {
-            let drained: Vec<(u64, IoFlight)> = g.pending_writes.drain(..).collect();
+            let drained: Vec<PendingWrite> = g.pending_writes.drain(..).collect();
             drop(g);
-            let mut ok_ids = Vec::with_capacity(drained.len());
-            for (eid, w) in drained {
-                if w.finish().is_ok() {
-                    ok_ids.push(eid);
-                }
+            let mut outcomes = Vec::with_capacity(drained.len());
+            for pw in drained {
+                outcomes.push((pw.id, pw.start_block, pw.n_blocks, pw.flight.finish()));
             }
             g = self.inner.lock().unwrap();
-            for eid in ok_ids {
-                if let Some(e) = g.entries.iter_mut().find(|e| e.id == eid) {
-                    e.ssd_ready = true;
-                    g.manifest_dirty = true;
-                }
+            for (id, sb, nb, res) in outcomes {
+                Self::apply_write_outcome_locked(&mut g, id, sb, nb, res);
             }
         }
-        if let Some(pos) = g.entries.iter().position(|e| {
-            e.model_fp == self.model_fp
+        let mut idx = 0usize;
+        while idx < g.entries.len() {
+            let e = &g.entries[idx];
+            let is_dup = e.model_fp == self.model_fp
                 && e.salt == salt
-                && e.tokens == target.tokens
-                && e.has_ubt == ubt.is_some()
-                && e.has_mtp == mtp.is_some()
-        }) {
-            let old = g.entries.remove(pos);
-            if let Some(b) = g.ram_pages.remove(&old.id) {
-                g.ram_used_bytes = g.ram_used_bytes.saturating_sub(b.len());
-            }
-            if old.tier == StoreTier::Ssd {
-                g.ssd_used_bytes = g
-                    .ssd_used_bytes
-                    .saturating_sub(old.n_blocks as u64 * MFLASHKV_BLOCK_BYTES as u64);
-                push_free_span_coalesced(&mut g.free_ssd_spans, old.start_block, old.n_blocks);
-                g.manifest_dirty = true;
+                && e.has_ubt == has_ubt
+                && e.has_mtp == has_mtp
+                && (e.tokens == bundle.target.tokens
+                    || (e.tokens.len() >= 16384
+                        && e.tokens.len() < bundle.target.tokens.len()
+                        && bundle.target.tokens.starts_with(&e.tokens)));
+            if is_dup {
+                let old = g.entries.remove(idx);
+                if let Some((_, bytes)) = g.ram_bundles.remove(&old.id) {
+                    g.ram_used_bytes = g.ram_used_bytes.saturating_sub(bytes);
+                }
+                if old.tier == StoreTier::Ssd {
+                    g.ssd_used_bytes = g
+                        .ssd_used_bytes
+                        .saturating_sub(old.n_blocks as u64 * MFLASHKV_BLOCK_BYTES as u64);
+                    if old.ssd_ready {
+                        push_free_span_coalesced(
+                            &mut g.free_ssd_spans,
+                            old.start_block,
+                            old.n_blocks,
+                        );
+                    }
+                    g.manifest_dirty = true;
+                }
+            } else {
+                idx += 1;
             }
         }
 
@@ -1263,15 +1512,21 @@ impl MFlashKvStore {
             if let Some(start_block) = Self::alloc_ssd_span(&mut g, n_blocks, max_blocks) {
                 let pool = self.ssd_pool.as_ref().unwrap();
                 if self.cfg.ram_budget_bytes > 0 && page_bytes <= self.cfg.ram_budget_bytes {
-                    Self::insert_ram_page_locked(
+                    Self::insert_ram_bundle_locked(
                         &mut g,
                         self.cfg.ram_budget_bytes,
                         id,
-                        padded.clone(),
+                        Arc::clone(&bundle),
+                        page_bytes,
                     );
                 }
-                let fl = pool.submit_write(start_block, padded)?;
-                g.pending_writes.push((id, fl));
+                let fl = pool.submit_write_bundle(start_block, n_blocks, Arc::clone(&bundle))?;
+                g.pending_writes.push(PendingWrite {
+                    id,
+                    start_block,
+                    n_blocks,
+                    flight: fl,
+                });
                 g.ssd_used_bytes += page_bytes as u64;
                 self.blocks_written
                     .fetch_add(n_blocks as u64, Ordering::Relaxed);
@@ -1279,14 +1534,14 @@ impl MFlashKvStore {
                     id,
                     model_fp: self.model_fp,
                     salt,
-                    tokens: target.tokens.clone(),
-                    has_ubt: ubt.is_some(),
-                    has_mtp: mtp.is_some(),
+                    tokens: bundle.target.tokens.clone(),
+                    has_ubt,
+                    has_mtp,
                     tier: StoreTier::Ssd,
                     start_block,
                     n_blocks,
                     payload_bytes,
-                    checksum,
+                    checksum: 0,
                     lru_tick: tick,
                     ssd_ready: false,
                 });
@@ -1295,22 +1550,29 @@ impl MFlashKvStore {
         }
 
         if self.cfg.ram_budget_bytes >= page_bytes {
-            Self::insert_ram_page_locked(&mut g, self.cfg.ram_budget_bytes, id, padded);
-            if g.ram_pages.contains_key(&id) {
+            let tokens = bundle.target.tokens.clone();
+            Self::insert_ram_bundle_locked(
+                &mut g,
+                self.cfg.ram_budget_bytes,
+                id,
+                bundle,
+                page_bytes,
+            );
+            if g.ram_bundles.contains_key(&id) {
                 self.blocks_written
                     .fetch_add(n_blocks as u64, Ordering::Relaxed);
                 g.entries.push(EntryMeta {
                     id,
                     model_fp: self.model_fp,
                     salt,
-                    tokens: target.tokens.clone(),
-                    has_ubt: ubt.is_some(),
-                    has_mtp: mtp.is_some(),
+                    tokens,
+                    has_ubt,
+                    has_mtp,
                     tier: StoreTier::Ram,
                     start_block: 0,
                     n_blocks,
                     payload_bytes,
-                    checksum,
+                    checksum: 0,
                     lru_tick: tick,
                     ssd_ready: false,
                 });
@@ -1396,7 +1658,7 @@ impl MFlashKvStore {
             None => return false,
         };
         let meta = &g.entries[idx];
-        if g.ram_pages.contains_key(&meta.id) || meta.tier != StoreTier::Ssd || !meta.ssd_ready {
+        if g.ram_bundles.contains_key(&meta.id) || meta.tier != StoreTier::Ssd || !meta.ssd_ready {
             return false;
         }
         if g.prefetch
@@ -1413,25 +1675,25 @@ impl MFlashKvStore {
         false
     }
 
-    pub fn load_longest_prefix(
+    pub fn load_longest_bundle(
         &self,
         salt: u64,
         prompt_ids: &[i32],
         need_mtp: bool,
         need_ubt: bool,
-    ) -> Option<(StdPrefixSnap, Option<UbtPrefixSnap>, Option<MtpPrefixSnap>)> {
-        self.load_longer_prefix(salt, prompt_ids, 0, need_mtp, need_ubt)
+    ) -> Option<Arc<SnapBundle>> {
+        self.load_longer_bundle(salt, prompt_ids, 0, need_mtp, need_ubt)
     }
 
-    pub fn load_longer_prefix(
+    pub fn load_longer_bundle(
         &self,
         salt: u64,
         prompt_ids: &[i32],
         min_tokens: usize,
         need_mtp: bool,
         need_ubt: bool,
-    ) -> Option<(StdPrefixSnap, Option<UbtPrefixSnap>, Option<MtpPrefixSnap>)> {
-        let (meta, ram_hit, flight) = {
+    ) -> Option<Arc<SnapBundle>> {
+        let (meta, flight) = {
             let mut g = self.inner.lock().unwrap();
             Self::reap_finished_writes_locked(&mut g, self.manifest_path.as_deref());
             let idx = match Self::find_best_idx(
@@ -1455,91 +1717,105 @@ impl MFlashKvStore {
             let tick = g.tick;
             g.entries[idx].lru_tick = tick;
             let meta = g.entries[idx].clone();
-            if let Some(buf) = g.ram_pages.get(&meta.id) {
-                (meta, Some(buf.clone()), None)
+            if let Some((bundle, _)) = g.ram_bundles.get(&meta.id) {
+                self.blocks_read
+                    .fetch_add(meta.n_blocks as u64, Ordering::Relaxed);
+                self.hits.fetch_add(1, Ordering::Relaxed);
+                return Some(Arc::clone(bundle));
+            }
+            let pending_w: Vec<PendingWrite> = if !meta.ssd_ready {
+                g.pending_writes.drain(..).collect()
             } else {
-                let pending_w: Vec<(u64, IoFlight)> = g.pending_writes.drain(..).collect();
-                let pre = if g
-                    .prefetch
-                    .as_ref()
-                    .map(|(id, _)| *id == meta.id)
-                    .unwrap_or(false)
-                {
-                    self.lookahead_hits.fetch_add(1, Ordering::Relaxed);
-                    g.prefetch.take().map(|(_, fl)| fl)
-                } else {
-                    None
-                };
-                drop(g);
-                if !pending_w.is_empty() {
-                    let mut ok_ids = Vec::with_capacity(pending_w.len());
-                    for (eid, w) in pending_w {
-                        if w.finish().is_ok() {
-                            ok_ids.push(eid);
-                        }
-                    }
-                    let mut g2 = self.inner.lock().unwrap();
-                    for eid in ok_ids {
-                        if let Some(e) = g2.entries.iter_mut().find(|e| e.id == eid) {
-                            e.ssd_ready = true;
-                            g2.manifest_dirty = true;
-                        }
-                    }
-                    if g2.manifest_dirty {
-                        if let Some(ref mp) = self.manifest_path {
-                            if Self::save_manifest(mp, &g2.entries, g2.next_ssd_block, g2.next_id)
-                                .is_ok()
-                            {
-                                g2.manifest_dirty = false;
-                            }
+                Vec::new()
+            };
+            let pre = if g
+                .prefetch
+                .as_ref()
+                .map(|(id, _)| *id == meta.id)
+                .unwrap_or(false)
+            {
+                self.lookahead_hits.fetch_add(1, Ordering::Relaxed);
+                g.prefetch.take().map(|(_, fl)| fl)
+            } else {
+                None
+            };
+            drop(g);
+            let mut final_meta = meta;
+            if !pending_w.is_empty() {
+                let mut outcomes = Vec::with_capacity(pending_w.len());
+                for pw in pending_w {
+                    outcomes.push((pw.id, pw.start_block, pw.n_blocks, pw.flight.finish()));
+                }
+                let mut g2 = self.inner.lock().unwrap();
+                for (id, sb, nb, res) in outcomes {
+                    Self::apply_write_outcome_locked(&mut g2, id, sb, nb, res);
+                }
+                if g2.manifest_dirty {
+                    if let Some(ref mp) = self.manifest_path {
+                        if Self::save_manifest(mp, &g2.entries, g2.next_ssd_block, g2.next_id)
+                            .is_ok()
+                        {
+                            g2.manifest_dirty = false;
                         }
                     }
                 }
-                let fl = match pre {
-                    Some(f) => Some(f),
-                    None => self
-                        .ssd_pool
-                        .as_ref()
-                        .and_then(|p| p.submit_read(meta.start_block, meta.n_blocks).ok()),
-                };
-                (meta, None, fl)
+                if let Some(updated) = g2.entries.iter().find(|e| e.id == final_meta.id) {
+                    final_meta = updated.clone();
+                } else {
+                    self.misses.fetch_add(1, Ordering::Relaxed);
+                    return None;
+                }
             }
+            if !final_meta.ssd_ready {
+                self.misses.fetch_add(1, Ordering::Relaxed);
+                return None;
+            }
+            let fl = match pre {
+                Some(f) => Some(f),
+                None => self
+                    .ssd_pool
+                    .as_ref()
+                    .and_then(|p| p.submit_read(final_meta.start_block, final_meta.n_blocks).ok()),
+            };
+            (final_meta, fl)
         };
 
-        let from_ssd = ram_hit.is_none();
-        let page_buf = match (ram_hit, flight) {
-            (Some(b), _) => b,
-            (None, Some(fl)) => match fl.finish() {
+        let page_buf = match flight {
+            Some(fl) => match fl.finish() {
                 Ok(b) => b,
                 Err(_) => {
                     self.misses.fetch_add(1, Ordering::Relaxed);
                     return None;
                 }
             },
-            _ => {
+            None => {
                 self.misses.fetch_add(1, Ordering::Relaxed);
                 return None;
             }
         };
 
         let plen = meta.payload_bytes as usize;
-        if plen > page_buf.len() || fnv1a_64(&page_buf[..plen]) != meta.checksum {
+        if plen > page_buf.len() || fast_checksum_64(&page_buf[..plen]) != meta.checksum {
             self.misses.fetch_add(1, Ordering::Relaxed);
             return None;
         }
         self.blocks_read
             .fetch_add(meta.n_blocks as u64, Ordering::Relaxed);
         match decode_bundle(&page_buf[..plen]) {
-            Ok(bundle) => {
-                if from_ssd && self.cfg.ram_budget_bytes >= page_buf.len() {
+            Ok(decoded) => {
+                let page_bytes = meta.n_blocks as usize * MFLASHKV_BLOCK_BYTES;
+                let bundle = Arc::new(decoded);
+                if self.cfg.ram_budget_bytes >= page_bytes {
                     let mut g = self.inner.lock().unwrap();
-                    if g.entries.iter().any(|e| e.id == meta.id) && !g.ram_pages.contains_key(&meta.id)
+                    if g.entries.iter().any(|e| e.id == meta.id)
+                        && !g.ram_bundles.contains_key(&meta.id)
                     {
-                        Self::insert_ram_page_locked(
+                        Self::insert_ram_bundle_locked(
                             &mut g,
                             self.cfg.ram_budget_bytes,
                             meta.id,
-                            page_buf,
+                            Arc::clone(&bundle),
+                            page_bytes,
                         );
                     }
                 }
@@ -1551,6 +1827,28 @@ impl MFlashKvStore {
                 None
             }
         }
+    }
+
+    pub fn load_longest_prefix(
+        &self,
+        salt: u64,
+        prompt_ids: &[i32],
+        need_mtp: bool,
+        need_ubt: bool,
+    ) -> Option<(StdPrefixSnap, Option<UbtPrefixSnap>, Option<MtpPrefixSnap>)> {
+        self.load_longer_prefix(salt, prompt_ids, 0, need_mtp, need_ubt)
+    }
+
+    pub fn load_longer_prefix(
+        &self,
+        salt: u64,
+        prompt_ids: &[i32],
+        min_tokens: usize,
+        need_mtp: bool,
+        need_ubt: bool,
+    ) -> Option<(StdPrefixSnap, Option<UbtPrefixSnap>, Option<MtpPrefixSnap>)> {
+        let b = self.load_longer_bundle(salt, prompt_ids, min_tokens, need_mtp, need_ubt)?;
+        Some((b.target.clone(), b.ubt.clone(), b.mtp.clone()))
     }
 
     fn save_manifest(
@@ -1743,5 +2041,66 @@ mod tests {
             assert_eq!(st2.hits, 2);
         }
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn mflashkv_long_context_115k_zero_copy_and_superseded_turn_cleanup() {
+        let cfg = MFlashKvConfig {
+            ssd_dir: None,
+            ram_budget_bytes: 32 * 1024 * 1024,
+            ssd_budget_bytes: 0,
+            num_links: 2,
+            native_lib: None,
+        };
+        let fp = compute_model_fingerprint("qwen4-115k", 40, 2048, 2, 256, 0, false, true);
+        let store = MFlashKvStore::open(cfg, fp).unwrap();
+        let a_t1: Vec<i32> = (0..115_530).collect();
+        let mut a_t2 = a_t1.clone();
+        a_t2.extend(115_530..115_590);
+        let c_toks: Vec<i32> = (500_000..528_925).collect();
+
+        let mtp1 = MtpPrefixSnap {
+            mtp_pos: 115_529,
+            k_bytes: vec![0x33; 4096],
+            v_bytes: vec![0x44; 4096],
+            qsa_k_raw: vec![0x55; 128],
+            qsa_k_pool: vec![0x66; 256],
+            qsa_k_pool_s: vec![0x77; 64],
+        };
+        let b1 = Arc::new(SnapBundle {
+            target: dummy_snap(a_t1.clone(), 8192),
+            ubt: None,
+            mtp: Some(mtp1.clone()),
+        });
+        let enc1 = encode_bundle_with_cap(&b1.target, b1.ubt.as_ref(), b1.mtp.as_ref(), b1.encoded_byte_size());
+        assert_eq!(b1.encoded_byte_size(), enc1.len());
+
+        store.put_bundle(0, Arc::clone(&b1)).unwrap();
+        let mut q_a2 = a_t2.clone();
+        q_a2.push(999_999);
+        let hit1 = store.load_longer_bundle(0, &q_a2, 0, true, false).unwrap();
+        assert!(Arc::ptr_eq(&hit1, &b1));
+        assert_eq!(hit1.target.tokens.len(), 115_530);
+
+        let b_c = Arc::new(SnapBundle {
+            target: dummy_snap(c_toks.clone(), 4096),
+            ubt: None,
+            mtp: Some(mtp1.clone()),
+        });
+        store.put_bundle(0, b_c).unwrap();
+        let b2 = Arc::new(SnapBundle {
+            target: dummy_snap(a_t2.clone(), 8192),
+            ubt: None,
+            mtp: Some(mtp1),
+        });
+        store.put_bundle(0, Arc::clone(&b2)).unwrap();
+
+        let st = store.stats();
+        assert_eq!(st.entries, 2);
+        let mut q_a3 = a_t2.clone();
+        q_a3.extend(115_590..115_621);
+        let hit2 = store.load_longer_bundle(0, &q_a3, 0, true, false).unwrap();
+        assert!(Arc::ptr_eq(&hit2, &b2));
+        assert_eq!(hit2.target.tokens.len(), 115_590);
     }
 }

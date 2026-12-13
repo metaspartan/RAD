@@ -2,6 +2,17 @@
 
 All notable changes to RAD are documented in this file.
 
+## [v0.79.1]
+
+### Fixed & Improved
+- **Long-Context Multi-Turn Prefix Reuse Across Interleaved Requests (Fixes #4)** (`crates/rad-core/src/mflashkv.rs`, `crates/rad-core/src/arch/prefix_cache.rs`, `crates/rad-core/src/qwen_mtp.rs`, `crates/rad-core/src/ubtree.rs`, `crates/rad-serve/src/mflash_hook.rs`, `crates/rad-serve/src/std_worker.rs`):
+  - Removed the hardcoded `32,768`-token spill cap in `mflash_spill_in_place`; MFlashKV now spills any in-place GPU snapshot up to `max_ctx` (e.g. `100K–256K` tokens) gated on estimated snapshot byte size against the configured RAM/SSD pool budget (with an explicit warning log if a snapshot exceeds budget instead of silent eviction).
+  - Refactored `MFlashKvStore` RAM tier to hold zero-copy `Arc<SnapBundle>` entries directly (`put_bundle` / `load_longer_bundle`), eliminating synchronous multi-GB serialization, byte-by-byte checksumming, and cloning on RAM spills/hits, offloading SSD encoding + fast 64-bit word checksumming (`MFLASHKV_VER = 2`) to background `SsdIoPool` worker threads, and superseding stale `>= 16K`-token turn prefixes of the same conversation so growing threads do not duplicate multi-GB snapshots or evict concurrent sessions.
+  - Auto-sized the default `RAD_MFLASHKV_RAM_MB` pool to `clamp(host_ram / 4, 1024 MB, 8192 MB)` across Linux, macOS, and Windows (still honoring explicit `--mflashkv-ram-mb` / `RAD_MFLASHKV_RAM_MB` overrides), and stopped pinning multi-GB MFlashKV hits into `sys_snaps` outside MFlashKV's RAM budget while holding `Arc<SnapBundle>` guards across async H2D transfers.
+  - Added smart GPU slot-0 preservation in `std_worker.rs`: when `--max-seqs >= 2` and slot 0 holds an in-place `>= 4K`-token prefix, short unrelated requests (`<= 4K` tokens) automatically route to an idle extra slot (`seq >= 1`) so slot 0's KV/QSA/MTP/DFlash2 state stays resident in VRAM with zero spill/restore overhead.
+  - Added `rad_llm_qsa_kmx_invalidate` on `QwenMtpDrafter::restore_prefix_snapshot` and unit test coverage for `115K`-token zero-copy `Arc<SnapBundle>` roundtrip, exact encoded-size parity, and superseded turn cleanup.
+  - Verified live with the exact 6-step sequential 100K-token repro across **AMD R9700 (`LuceQwen4-35B-Fast` + `DFlash2` + `TQ3` `256K` + `ram+nvme-4k`, `--max-seqs 4`)** (`25.15s` cold -> **`0.17s`** turn 2, **`0.13s`** after tiny `B`, **`0.32s`** after 25K `C`) and **Apple M5 Max (`Qwen4-35B-A3B-UD-Q4_K_M` + `FP16` `256K`)** in `spec=mtp+suffix --max-seqs 2` (`28.25s` cold -> **`0.20s`** / **`0.19s`** / **`0.53s`**), `spec=ubtree+suffix --max-seqs 2` (`27.99s` -> **`0.39s`** / **`0.16s`** / **`0.50s`**), and `spec=ubtree+suffix --max-seqs 1` (`32.47s` -> **`0.18s`** / **`0.48s`** / **`0.39s`**).
+
 ## [v0.79.0]
 
 ### Added

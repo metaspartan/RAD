@@ -27,6 +27,7 @@ enum MtpMlp {
 
 pub use crate::suffix_spec::SuffixIndex;
 
+#[derive(Clone)]
 pub struct MtpPrefixSnap {
     pub mtp_pos: usize,
     pub k_bytes: Vec<u8>,
@@ -1499,6 +1500,7 @@ impl QwenMtpDrafter {
     pub fn restore_prefix_snapshot(&mut self, snap: &MtpPrefixSnap) -> Result<()> {
         if !snap.k_bytes.is_empty() {
             unsafe {
+                crate::arch::ops_ext::rad_llm_qsa_kmx_invalidate(self.k_cache.ptr);
                 rad_hip::hipMemcpyAsync(
                     self.k_cache.ptr,
                     snap.k_bytes.as_ptr() as *const core::ffi::c_void,

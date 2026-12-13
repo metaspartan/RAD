@@ -1,7 +1,8 @@
 use std::sync::atomic::Ordering;
+use std::sync::Arc;
 use rad_core::{
     compute_model_fingerprint, MFlashKvConfig, MFlashKvStore, MtpPrefixSnap, QwenMtpDrafter,
-    SharedMFlashKv, StandardLlm, StdPrefixSnap, UBTreeDrafter, UbtPrefixSnap,
+    SharedMFlashKv, SnapBundle, StandardLlm, StdPrefixSnap, UBTreeDrafter, UbtPrefixSnap,
 };
 use crate::metrics::Metrics;
 use crate::std_worker::PrefixEntry;
@@ -90,7 +91,7 @@ pub(crate) fn mflash_spill_in_place(
     engine: &StandardLlm,
     ubtree: Option<&UBTreeDrafter>,
     _mtp: Option<&QwenMtpDrafter>,
-    entry: &PrefixEntry,
+    entry: PrefixEntry,
     metrics: &Metrics,
     ui: &UiTelemetry,
 ) {
@@ -98,36 +99,80 @@ pub(crate) fn mflash_spill_in_place(
         return;
     };
     if !entry.target.kv_in_place {
-        let _ = store.put_snapshot(entry.salt, &entry.target, entry.ubt.as_ref(), entry.mtp.as_ref());
+        let bundle = Arc::new(SnapBundle {
+            target: entry.target,
+            ubt: entry.ubt,
+            mtp: entry.mtp,
+        });
+        let _ = store.put_bundle(entry.salt, bundle);
         mflash_sync_telemetry(Some(store), metrics, ui);
         return;
     }
     let n_tok = entry.target.tokens.len();
-    if n_tok < 64 || n_tok > 32768 {
+    if n_tok < 64 {
+        return;
+    }
+    let mtp_bytes = entry
+        .mtp
+        .as_ref()
+        .map(|m| {
+            m.k_bytes.len()
+                + m.v_bytes.len()
+                + m.qsa_k_raw.len()
+                + m.qsa_k_pool.len()
+                + m.qsa_k_pool_s.len()
+                + 256
+        })
+        .unwrap_or(0);
+    let ubt_bytes = match (&entry.ubt, ubtree) {
+        (Some(us), Some(dr)) if us.kv_in_place => dr.estimate_prefix_snapshot_bytes(us.ctx_len),
+        (Some(us), _) => {
+            us.kv_layers
+                .iter()
+                .map(|(k, v)| k.len() + v.len() + 32)
+                .sum::<usize>()
+                + 256
+        }
+        _ => 0,
+    };
+    let est_bytes = engine
+        .estimate_prefix_snapshot_bytes(n_tok)
+        .saturating_add(ubt_bytes)
+        .saturating_add(mtp_bytes);
+    let max_bytes = store.max_entry_bytes();
+    if est_bytes as u64 > max_bytes {
+        let need_mb = (est_bytes as u64).div_ceil(1024 * 1024);
+        let budget_mb = max_bytes / (1024 * 1024);
+        let msg = format!(
+            "MFlashKV skipped spilling {n_tok}-tok snapshot (~{need_mb} MB exceeds {budget_mb} MB budget; raise RAD_MFLASHKV_RAM_MB or set --mflashkv-dir)"
+        );
+        eprintln!("{msg}");
+        ui.push_log("warn", "mflashkv", msg);
         return;
     }
     let Ok(mat_target) = engine.materialize_in_place_snapshot(&entry.target) else {
         return;
     };
-    let mat_ubt: Option<UbtPrefixSnap> = match (&entry.ubt, ubtree) {
-        (Some(us), Some(dr)) if us.kv_in_place => dr.materialize_in_place_snapshot(us).ok(),
-        (Some(us), _) if !us.kv_in_place => Some(UbtPrefixSnap {
-            ctx_len: us.ctx_len,
-            kv_in_place: false,
-            kv_layers: us.kv_layers.clone(),
-        }),
+    let had_ubt = entry.ubt.is_some();
+    let mat_ubt: Option<UbtPrefixSnap> = match (entry.ubt, ubtree) {
+        (Some(us), Some(dr)) if us.kv_in_place => dr.materialize_in_place_snapshot(&us).ok(),
+        (Some(us), _) if !us.kv_in_place => Some(us),
         _ => None,
     };
-    if entry.ubt.is_some() && mat_ubt.is_none() {
+    if had_ubt && mat_ubt.is_none() {
         return;
     }
-    let _ = store.put_snapshot(entry.salt, &mat_target, mat_ubt.as_ref(), entry.mtp.as_ref());
+    let bundle = Arc::new(SnapBundle {
+        target: mat_target,
+        ubt: mat_ubt,
+        mtp: entry.mtp,
+    });
+    let _ = store.put_bundle(entry.salt, bundle);
     mflash_sync_telemetry(Some(store), metrics, ui);
 }
 
-pub(crate) fn mflash_try_promote(
+pub(crate) fn mflash_load_longer(
     mf: Option<&SharedMFlashKv>,
-    sys_snaps: &mut Vec<PrefixEntry>,
     salt: u64,
     prompt_ids: &[i32],
     min_tokens: usize,
@@ -135,38 +180,11 @@ pub(crate) fn mflash_try_promote(
     need_ubt: bool,
     metrics: &Metrics,
     ui: &UiTelemetry,
-) {
-    let store = match mf {
-        Some(s) => s,
-        None => return,
-    };
-    if let Some((target, ubt, mtp)) =
-        store.load_longer_prefix(salt, prompt_ids, min_tokens, need_mtp, need_ubt)
-    {
-        let entry = PrefixEntry {
-            salt,
-            target,
-            mtp,
-            ubt,
-        };
-        if let Some(pos) = sys_snaps
-            .iter()
-            .position(|e| e.salt == entry.salt && e.target.tokens == entry.target.tokens)
-        {
-            sys_snaps[pos] = entry;
-        } else if sys_snaps.len() >= 4 {
-            if let Some((min_i, _)) = sys_snaps
-                .iter()
-                .enumerate()
-                .min_by_key(|(_, e)| e.target.tokens.len())
-            {
-                sys_snaps[min_i] = entry;
-            }
-        } else {
-            sys_snaps.push(entry);
-        }
-    }
+) -> Option<Arc<SnapBundle>> {
+    let store = mf?;
+    let hit = store.load_longer_bundle(salt, prompt_ids, min_tokens, need_mtp, need_ubt);
     mflash_sync_telemetry(Some(store), metrics, ui);
+    hit
 }
 
 pub(crate) fn mflash_prefetch_pending(
@@ -232,7 +250,7 @@ pub(crate) fn parse_mflash_cli_flag(args: &[String], idx: &mut usize) -> anyhow:
 
 pub(crate) fn mflash_help_lines() {
     println!("      --mflashkv-dir <PATH>      MFlashKV 4 KiB NVMe SSD KV block cache dir [env: RAD_MFLASHKV_DIR]");
-    println!("      --mflashkv-ram-mb <MB>     MFlashKV 4 KiB RAM KV pool budget in MB [default: 1024] [env: RAD_MFLASHKV_RAM_MB]");
+    println!("      --mflashkv-ram-mb <MB>     MFlashKV 4 KiB RAM KV pool budget in MB [default: auto (up to 8192)] [env: RAD_MFLASHKV_RAM_MB]");
     println!("      --mflashkv-ssd-gb <GB>     MFlashKV NVMe block pool budget in GB [default: 16] [env: RAD_MFLASHKV_SSD_GB]");
     println!("      --mflashkv-lib <PATH>      Native MiniMax libmflashkv_cuda.so RDMA library [env: RAD_MFLASHKV_LIB]");
     println!("      --no-mflashkv              Disable MFlashKV 4 KiB KV prefix tiering [env: RAD_MFLASHKV=0]");

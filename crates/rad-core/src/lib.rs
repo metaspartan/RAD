@@ -25,7 +25,7 @@ pub use comm::{GpuDeviceInfo, GpuTopology, MultiGpuComm};
 pub use dflash2::DFlash2Drafter;
 pub use dspark::DsparkDrafter;
 pub use lora::{LoraGpuAdapter, LoraMetadata, LoraWeights};
-pub use mflashkv::{compute_model_fingerprint, MFlashIoBatch, MFlashIoCode, MFlashIoRequest, MFlashIoStatus, MFlashKvConfig, MFlashKvStats, MFlashKvStore, MFlashOperation, SharedMFlashKv, MFLASHKV_BLOCK_BYTES};
+pub use mflashkv::{compute_model_fingerprint, MFlashIoBatch, MFlashIoCode, MFlashIoRequest, MFlashIoStatus, MFlashKvConfig, MFlashKvStats, MFlashKvStore, MFlashOperation, SharedMFlashKv, SnapBundle, MFLASHKV_BLOCK_BYTES};
 pub use model::{InklingConfig, InklingEngine};
 pub use paged_kv::{PagedKvManager, PagedKvStats};
 pub use qwen_mtp::{MtpPrefixSnap, QwenMtpDrafter};
