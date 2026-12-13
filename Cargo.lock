@@ -1878,7 +1878,7 @@ checksum = "f8dcc9c7d52a811697d2151c701e0d08956f92b0e24136cf4cf27b57a6a0d9bf"
 
 [[package]]
 name = "rad-3d"
-version = "0.77.2"
+version = "0.78.0"
 dependencies = [
  "anyhow",
  "base64 0.22.1",
@@ -1893,7 +1893,7 @@ dependencies = [
 
 [[package]]
 name = "rad-audio"
-version = "0.77.2"
+version = "0.78.0"
 dependencies = [
  "anyhow",
  "base64 0.22.1",
@@ -1907,7 +1907,7 @@ dependencies = [
 
 [[package]]
 name = "rad-chat"
-version = "0.77.2"
+version = "0.78.0"
 dependencies = [
  "anyhow",
  "clap",
@@ -1922,7 +1922,7 @@ dependencies = [
 
 [[package]]
 name = "rad-cluster"
-version = "0.77.2"
+version = "0.78.0"
 dependencies = [
  "anyhow",
  "libc",
@@ -1932,7 +1932,7 @@ dependencies = [
 
 [[package]]
 name = "rad-core"
-version = "0.77.2"
+version = "0.78.0"
 dependencies = [
  "anyhow",
  "base64 0.22.1",
@@ -1947,7 +1947,7 @@ dependencies = [
 
 [[package]]
 name = "rad-eval"
-version = "0.77.2"
+version = "0.78.0"
 dependencies = [
  "anyhow",
  "rad-core",
@@ -1958,14 +1958,14 @@ dependencies = [
 
 [[package]]
 name = "rad-gguf"
-version = "0.77.2"
+version = "0.78.0"
 dependencies = [
  "memmap2",
 ]
 
 [[package]]
 name = "rad-hip"
-version = "0.77.2"
+version = "0.78.0"
 
 [[package]]
 name = "rad-http"
@@ -1978,7 +1978,7 @@ dependencies = [
 
 [[package]]
 name = "rad-image"
-version = "0.77.2"
+version = "0.78.0"
 dependencies = [
  "anyhow",
  "base64 0.22.1",
@@ -1993,7 +1993,7 @@ dependencies = [
 
 [[package]]
 name = "rad-sdk"
-version = "0.77.2"
+version = "0.78.0"
 dependencies = [
  "anyhow",
  "rad-core",
@@ -2005,7 +2005,7 @@ dependencies = [
 
 [[package]]
 name = "rad-serve"
-version = "0.77.2"
+version = "0.78.0"
 dependencies = [
  "anyhow",
  "axum",
@@ -2029,7 +2029,7 @@ dependencies = [
 
 [[package]]
 name = "rad-train"
-version = "0.77.2"
+version = "0.78.0"
 dependencies = [
  "anyhow",
  "rad-core",
@@ -2039,7 +2039,7 @@ dependencies = [
 
 [[package]]
 name = "rad-video"
-version = "0.77.2"
+version = "0.78.0"
 dependencies = [
  "anyhow",
  "base64 0.22.1",

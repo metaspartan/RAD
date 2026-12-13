@@ -2,6 +2,40 @@
 
 All notable changes to RAD are documented in this file.
 
+## [v0.78.0]
+
+### Added
+- **Native Qwen4-VL & Qwen3-VL GPU Vision (`qwen3vl_merger`, fixes #3)** (`crates/rad-core/src/vision.rs`, `crates/rad-core/src/arch/standard.rs`, `crates/rad-serve`):
+  - Full GPU-accelerated `qwen3vl_merger` vision encoder across **AMD ROCm**, **Apple Metal 3/4/4.1**, and **NVIDIA CUDA** (dual temporal `patch_embd + patch_embd.1`, dynamic-resolution bicubic `smart_resize` with configurable `RAD_VISION_MAX_PIXELS`, 2×2 spatial merge-block ordering, `align_corners=true` bilinear interpolated `position_embd`, load-time split fused QKV, 2D Vision RoPE via `rad_3d_rope2d`, warp-parallel bidirectional attention via `rad_3d_varlen_attn`, `post_ln`, and `mm.0 -> GELU -> mm.2` projection).
+  - Wired multimodal embed-override prefill (`StandardLlm::prefill_seq_with_embeds` / `prefill_with_embeds`) into `rad serve` and `rad run --image` for all `StandardLlm` architectures, preserving full `DFlash 2` speculative decode speed and `256K`/`1M` context after visual prefill.
+  - Added `<|vision_start|><|image_pad|><|vision_end|>` marker emission and dynamic visual-token expansion for Qwen2/3/4 VL models, sibling and parent-directory `mmproj*.gguf` auto-detection, fail-loud startup validation when `--mmproj` is explicitly provided for an incompatible model, and HTTP `400` rejection when image requests arrive without an enabled vision encoder.
+  - Verified live on **AMD R9700 (ROCm `gfx1201`)** and **Apple M5 Max (Metal 4.1)**: exact `8 4 7 1` digit readback (`+418` visual tokens on `1024×400` PNG), `768×768` spatial/counting accuracy, and `2610×1044` chart screenshot OCR at **`240.9 tok/s`** (`0.64s` total wall time).
+- **LuceQwen4-35B-Fast Support & R9700 `C=4` Multi-Spec Tuning** (`crates/rad-serve`):
+  - Added first-class model registry entries for `Lucebox/LuceQwen4-35B-Fast-GGUF`: `luceqwen4-35b-fast` (`UD-Q4_K_XL`, aliases `luceqwen4-fast`, `luceqwen4`), `luceqwen4-35b-fast-iq4nl` (`IQ4_NL`), and `luceqwen4-35b-fast-q8` (`Q8_0`) with automatic sibling `Qwen4-35B-A3B-Dflash2` companion detection.
+  - Tuned default `C=4` DFlash 2 speculative verification depth from `K=6` to WMMA-aligned **`K=4`** (`16` tokens/round) with pre-warmed `(2,4)/(3,4)/(4,4)` HIP/CUDA graphs (+20% live `C=4` throughput on R9700: **`474.0 agg tok/s` / `129.9 tok/s/stream`** — **4.88× faster per stream** and **2.98× faster total 130-problem wall time** than `luce_server` on the same R9700, with single-user peaks up to **`371.4 tok/s`** DFlash 2 / **`310.3 tok/s`** embedded `blk.40` MTP / **`715.7 tok/s`** code rewrite).
+- **Native 3D Generation (`crates/rad-3d`), 11 Custom GPU Kernels, ComfyUI ConvRot INT8, & WebGL2 3D UI** (`crates/rad-3d`, `kernels/{metal,rocm,cuda,cpu}`, `crates/rad-serve`):
+  - Added pure-Rust Image-to-3D engines for **Microsoft `TRELLIS.2-4B`** (3-stage Sparse Structure + Shape O-Voxel + PBR Texture) and **`wushuang98/Direct3D-V3`** (512³ Sparse SDF Pixel-Attention refinement + Marching Cubes + binary `.glb` export).
+  - Implemented 11 custom `rad_3d_*` GPU kernels across Metal 4.1, ROCm HIP, CUDA, and CPU stubs (including warp-parallel `rad_3d_varlen_attn`, 3D/2D QK-RMSNorm+RoPE, sparse 3×3×3 conv & gather with >65K-voxel `blockIdx.x` dispatch, dense 3D conv, pixel shuffle, and interleaved per-token adaLN).
+  - Added native **ComfyUI `comfy_quant` ConvRot INT8** Kronecker regular Hadamard ($H_4^{\otimes k}$) weight loading (`0.999971` cosine similarity vs BF16) and `.scale_weight` aliasing in `rad-core`.
+  - Added `rad 3d` CLI, `POST /v1/3d/generations`, direct binary GLB streaming via `GET /v1/3d/view/:id`, `/fal-ai/trellis-2`, `/fal-ai/direct3d-v3`, and new **Video** and **3D** tabs with a zero-dependency WebGL2 PBR/GLB viewer in `--ui`.
+  - Verified live end-to-end across **M5 Max Metal 4.1** (`41.51s` TRELLIS.2 / `198.90s` Direct3D-V3), **R9700 ROCm** (`38.01s` TRELLIS.2 INT8 ConvRot, 3.05M faces), and **RTX 5080 Windows CUDA** (`40.58s` TRELLIS.2 INT8 ConvRot, 3.47M faces).
+- **Native GPU Music, Lip-Sync & Audio Engines** (`crates/rad-audio`):
+  - Added pure-Rust GPU engines for **`ACE-Music-V1-Flash`**, **`YuE2-3B`**, **`MiniMax-Music3`**, and **`MuseTalk 1.5`** lip-sync across Metal, ROCm, and CUDA.
+- **Native EXL3 / EXL3-INT8 & RDNA 4 WMMA Kernels** (`crates/rad-core`, `kernels/rocm`):
+  - Added native EXL3 / EXL3-INT8 weight loading, fused RDNA 4 WMMA EXL3-INT8 MoE/ShExp kernels, `0.288ms` 2-bit WMMA LM head screen, WMMA HyperConnections, and `PLE-Ngram4` loader.
+- **Runtime FP32 LoRA Adapters & MiniMax-H3 3D Latent Upscaler** (`crates/rad-core`, `crates/rad-video`, `crates/rad-image`):
+  - Added exact FP32 runtime low-rank LoRA adapters onto quantized `GpuLinear` weights, native `MiniMax-H3` 3D latent upscaler + Stage-3 1080p refinement, `Wan 2.2 I2V-A14B` dual-MoE + causal VAE streaming, and multi-ref `FLUX.3` CLI support.
+
+### Changed & Improved
+- **Video Pipeline Optimizations (`crates/rad-video`)**: Full Diffusers parity across `MiniMax-H3`, `LTX-2.5`, and `Wan 2.2`; fused `rad_flux_adaln_mod_q8` + `matmul_prequant` across Wan 2.2 and LTX-2.5; hoisted per-frame VAE allocations; added VRAM guards for dual-MoE residency (`>= 40 GB` or `RAD_WAN22_FORCE_DUAL=1`); frame-by-frame Wan 2.2 VAE streaming; Q4 text encoder loading to cut peak VRAM.
+- **Documentation & README**: Cleaned dense benchmark charts out of `README.md` (moved to `docs/benchmarks.md`) and updated `README.md`, `docs/models.md`, and `docs/api.md` with Qwen4-VL vision, LuceQwen4-Fast, and 3D generation coverage.
+- **CI Regression Test Suite**: Added regression test suite in CI covering sampling, kernels, and model loading.
+
+### Fixed
+- **Qwen4 `reasoning_effort="off"` Template Bug** (`crates/rad-serve/src/std_worker.rs`, `handlers.rs`): Explicitly passing `reasoning_effort: "off"` or `"none"` now always closes `<think></think>` and emits zero reasoning tokens.
+- **ROCm Multi-Stage W8A8 Cache & GDN Parity** (`kernels/rocm/rad_flux_w8.hip`, `rad_q4_prefill.hip`): Validated `(n, k, is_q8)` on `g_rocm_q4_i8_cache` hits to prevent cross-stage pointer-reuse memory faults; fixed `s_warp_sum32` GDN parity, prefill aliasing, and `q8_1` 40-byte scratch sizing.
+- **Metal 4 NAX & Video/Audio Fidelity Fixes** (`kernels/metal`, `crates/rad-video`, `crates/rad-audio`): Fixed Metal 4 NAX GQA prefill barrier race, `sage2`/GELU NaNs, runtime LoRA F16 output tagging, MiniMax-H3 NAX I8/AdaLN/LoRA corruption and VAE reflect padding, Stage-2 audio refinement (`res_multistep`), ACE-Music-V1-Flash `dh=256` attention/vocal fidelity, and removed all remaining repo stubs.
+
 ## [v0.77.2]
 
 ### Highlights

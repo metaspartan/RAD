@@ -2,7 +2,7 @@
 
 **RAD** is a native multimodal LLM, VLM, image, video, 3D, audio (TTS & music), LoRA fine-tuning, and benchmarking engine written in **Rust**, **Metal 3/4/4.1 + ANE**, **ROCm/HIP**, and **CUDA**, with zero external inference framework dependencies.
 
-## Highlights (`v0.77.2`)
+## Highlights (`v0.78.0`)
 
 | Hardware | Model / Workload | Single-User (Short -> `1M` Context) | Multi-User & Prefill |
 | --- | --- | --- | --- |
