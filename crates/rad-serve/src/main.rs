@@ -927,10 +927,14 @@ pub(crate) fn parse_cli() -> anyhow::Result<CliOpts> {
     if ubtree.is_none() {
         ubtree = resolve_sibling(&model, &["ubtree/model.safetensors", "ubtree"]);
     }
-    if dflash2.is_none() {
-        let is_ink = model.to_ascii_lowercase().contains("inkling");
+    if dflash2.is_none() && mtp.is_none() {
+        let lo = model.to_ascii_lowercase();
+        let is_ink = lo.contains("inkling");
+        let is_q4 = lo.contains("qwen4") || lo.contains("luceqwen4");
         dflash2 = if is_ink {
             resolve_sibling(&model, &["../inkling2-dflash2/model.safetensors", "dflash2/model.safetensors"])
+        } else if is_q4 {
+            resolve_sibling(&model, &["dflash2/model.safetensors", "../qwen4-35b-a3b-dflash2/model.safetensors"])
         } else {
             resolve_sibling(&model, &["dflash2/model.safetensors"])
         };

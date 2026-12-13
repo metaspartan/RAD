@@ -295,14 +295,20 @@ pub(crate) async fn chat_completions(
         .reasoning_effort
         .as_deref()
         .or_else(|| req.chat_template_kwargs.as_ref().and_then(|k| k.reasoning_effort.as_deref()));
+    let effort_explicit_off = effort_opt
+        .map(|s| matches!(s.trim().to_ascii_lowercase().as_str(), "off" | "none"))
+        .unwrap_or(false);
     let effort_enables_think = effort_opt
         .map(|s| !matches!(s.trim().to_ascii_lowercase().as_str(), "off" | "none"))
         .unwrap_or(false);
-    let enable_thinking = req
-        .chat_template_kwargs
-        .as_ref()
-        .and_then(|k| k.enable_thinking)
-        .unwrap_or(def_think || effort_enables_think);
+    let enable_thinking = if effort_explicit_off {
+        false
+    } else {
+        req.chat_template_kwargs
+            .as_ref()
+            .and_then(|k| k.enable_thinking)
+            .unwrap_or(def_think || effort_enables_think)
+    };
     let ignore_eos = req.ignore_eos.unwrap_or(false);
     let cache_salt = hash_cache_salt(req.cache_salt.as_deref());
     let stream = req.stream.unwrap_or(false);

@@ -105,7 +105,7 @@ pub(crate) fn format_prompt_for_arch_with_tools_effort(
                 }
             }
             out.push_str("<|im_start|>assistant\n<think>");
-            if !thinking {
+            if !thinking || effort == "off" {
                 out.push_str("</think>");
             }
             (out, images, allowed)
@@ -445,7 +445,7 @@ fn load_std_engine_bundle(spec: &StdReloadSpec, want_seqs: usize) -> anyhow::Res
     if max_seqs >= 4 && engine.cfg.n_expert >= 64 {
         engine.warm_multi_graphs(&[4, 8]);
         if let Some(ref mut dr) = ubtree {
-            engine.warm_multi_verify_graphs(dr, &[(2, 2), (3, 2), (4, 2), (2, 6), (3, 6), (4, 6), (5, 4), (6, 4), (7, 4), (8, 4)]);
+            engine.warm_multi_verify_graphs(dr, &[(2, 2), (3, 2), (4, 2), (2, 4), (3, 4), (4, 4), (2, 6), (5, 4), (6, 4), (7, 4), (8, 4)]);
         }
     }
     let warm_n = if engine.max_batch >= 4096 && engine.max_ctx > 8200 { 8192usize } else if engine.max_batch >= 4096 && engine.max_ctx > 4100 { 4096usize } else { 128usize };
@@ -501,7 +501,7 @@ pub(crate) fn run_standard_worker(
     if max_seqs >= 4 && engine.cfg.n_expert >= 64 && tp_ref.is_none() {
         engine.warm_multi_graphs(&[4, 8]);
         if let Some(ref mut dr) = ubtree {
-            engine.warm_multi_verify_graphs(dr, &[(2, 2), (3, 2), (4, 2), (2, 6), (3, 6), (4, 6), (5, 4), (6, 4), (7, 4), (8, 4)]);
+            engine.warm_multi_verify_graphs(dr, &[(2, 2), (3, 2), (4, 2), (2, 4), (3, 4), (4, 4), (2, 6), (5, 4), (6, 4), (7, 4), (8, 4)]);
         }
     }
     let _ = ready_tx.send(());
@@ -1770,7 +1770,7 @@ pub(crate) fn run_standard_worker(
                 env_k.unwrap_or(match n_u {
                     1 => dr.block_size,
                     2 => 6,
-                    3..=4 => env_k_c4.unwrap_or(6),
+                    3..=4 => env_k_c4.unwrap_or(4),
                     5..=8 => env_k_c8.unwrap_or(4),
                     _ => 3,
                 })
