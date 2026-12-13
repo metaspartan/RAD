@@ -2,6 +2,32 @@
 
 All notable changes to RAD are documented in this file.
 
+## [v0.79.0]
+
+### Added
+- **Complete MFlashKV 4 KiB Prefix Tiering & Live Observability** (`crates/rad-core/src/mflashkv.rs`, `crates/rad-core/src/arch/prefix_cache.rs`, `crates/rad-core/src/ubtree.rs`, `crates/rad-serve`):
+  - Completed crash-consistent 4 KiB RAM + NVMe SSD prefix caching with automatic `Drop`/`flush()` persistence, `sync_data()` + atomic manifest commits only after async SSD writes land, coalesced free-span allocation & restart recovery, RAM-tier promotion on SSD hits, macOS `F_NOCACHE` unbuffered I/O, and clean Linux `NativeRdmaBridge` `dlclose` teardown.
+  - Added GPU slot-0 in-place snapshot materialization (`StandardLlm::materialize_in_place_snapshot` and `UBTreeDrafter::materialize_in_place_snapshot`) so multi-turn conversation prefixes (`kv_in_place = true`) stay zero-copy during same-session turns and automatically spill into MFlashKV 4 KiB RAM/NVMe blocks before eviction on multi-session switches or model standby unloads.
+  - Fixed longest-prefix promotion (`load_longer_prefix`) so MFlashKV restores longer multi-turn prefixes even when `sys_snaps` holds a shorter system prompt, raised system checkpoint cap to 16K tokens when MFlashKV is active, fixed idle-loop cache clearing, and gated lookahead prefetch on active speculation mode.
+  - Exposed live MFlashKV telemetry across `/health`, Prometheus `/metrics` (`rad_mflashkv_*`), `/api/ui/snapshot`, and the Web UI **Slots** (`PREFIX CACHE & MFLASHKV`) and **Hardware** tabs.
+  - Verified live on **AMD R9700 (`LuceQwen4-35B-Fast` + `DFlash2` + `TQ3`)**: `3,883 / 3,889` tokens (99.85%) restored after full GPU slot-0 spill & 5-session eviction, cutting 4.4K-token turn latency by **3.4×** (`1,431 ms -> 414 ms`) with 100% bit-exact greedy output parity.
+- **3D & Video Model Load / Unload Lifecycle & 5-Way Smart VRAM Coordination** (`crates/rad-serve/src/mesh3d_api.rs`, `video_cluster.rs`, `ui_state.rs`, `ui.rs`, `main.rs`, `crates/rad-3d/src/lib.rs`):
+  - Unified `mesh3d` (`TRELLIS.2` / `Direct3D-V3`) and `video` (`MiniMax-H3` / `Wan 2.2` / `LTX-2.5`) workers with the same standby, on-demand load, smart idle auto-unload, manual Load/Unload, and exclusive VRAM handoff (`vram_owner` 1–5 across LLM, Image, Audio, Video, and 3D) as LLM/Image/Audio.
+  - Exposed `video` and `mesh3d` residency/controls in `/health`, `/api/ui/models`, `/api/ui/models/load`, `/api/ui/models/unload`, and Web UI **Models**, **Video**, and **3D** tabs (verified live load/unload round-trip on Apple M5 Max with `Trellis2`).
+- **OpenAI `/v1/images/edits` Multipart & `/v1/responses` Streaming Reasoning** (`crates/rad-serve/src/image_api.rs`, `handlers.rs`, `std_worker.rs`):
+  - Added full `multipart/form-data` (and JSON) handling for `/v1/images/edits` with `image`, `mask`, `prompt`, `negative_prompt`, `size`, `steps`, and `seed`.
+  - Wired `response.reasoning_text.delta` SSE streaming and `tool_choice` (`"none"`) handling in `/v1/responses`, and honored `--prefill-chunk-size` inside `std_worker.rs`.
+
+### Fixed & Improved
+- **Cross-Backend Kernel Parity & Stub Elimination** (`kernels/{rocm,cuda,metal,cpu}`):
+  - **ROCm HIP (`kernels/rocm/rad_q2u_lm.hip`)**: Implemented native GPU kernels for `rad_llm_moe_ep_mask`, `rad_llm_ple_conv_commit_multi`, `rad_llm_ple_conv_add_tree_multi`, `rad_llm_qsa_prep_k_multi`, and enabled `rad_llm_multi_dev_ptrs_supported() = 1`.
+  - **CUDA (`kernels/cuda/rad_q2u_lm.cu`)**: Implemented native single-launch fused `rad_llm_moe_route_and_group`.
+  - **Metal (`kernels/metal/rad_q2u_lm.metal`, `rad_ops_q2u_lm.mm`)**: Implemented native Metal GPU kernels for `rad_llm_moe_ep_mask`, `rad_llm_ple_conv_commit_multi`, `rad_llm_ple_conv_add_tree_multi`, and `rad_llm_qsa_prep_k_multi`.
+  - **CPU (`kernels/cpu/rad_ops_cpu_llm.cpp`)**: Fixed silent-success bug in `rad_llm_hc_streams_bf16` (now properly returns `1` unsupported) and implemented `rad_llm_moe_route_and_group`, `rad_llm_ple_conv_commit_multi`, `rad_llm_ple_conv_add_tree_multi`, and `rad_llm_qsa_prep_k_multi`.
+- **Web UI Full Dark Theme Polish** (`crates/rad-serve/assets/ui/{app.css,index.html,app.js}`):
+  - Added `color-scheme: dark` and unified dark styling across all native inputs, `<select>` dropdowns with clean custom chevron, `<input type="file">` pickers, dark-emerald primary CTA buttons, toggle switches (replacing raw checkboxes on Video and 3D tabs), dark scrollbars, and drag-and-drop on the 3D reference dropzone.
+  - Added Audio, Video, and 3D pipeline cards with live Resident/Standby/Loading badges and Load/Unload buttons in the **Models** tab plus inline Load/Unload buttons on **Video** and **3D** tabs, and fixed local model directory modality detection for `3d`, `video`, and `audio` checkpoints.
+
 ## [v0.78.0]
 
 ### Added

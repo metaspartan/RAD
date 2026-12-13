@@ -1070,8 +1070,9 @@ pub(crate) fn run_standard_worker(
                 }
                 let mut stop_cand = engine.cfg.eos_token_ids.clone();
                 stop_cand.extend_from_slice(&[248046, 151645, 128009]);
+                let sys_cp_lim = if mflash.is_some() { 16384 } else { 4096 };
                 let cp_pos = if prefix_cache_enabled {
-                    find_system_checkpoint(&job.prompt_ids, &stop_cand).filter(|&cp| cp > start_pos && cp <= 4096)
+                    find_system_checkpoint(&job.prompt_ids, &stop_cand).filter(|&cp| cp > start_pos && cp <= sys_cp_lim)
                 } else {
                     None
                 };
@@ -1187,8 +1188,9 @@ pub(crate) fn run_standard_worker(
                 }
                 let mut stop_cand = engine.cfg.eos_token_ids.clone();
                 stop_cand.extend_from_slice(&[248046, 151645, 128009]);
+                let sys_cp_lim = if mflash.is_some() { 16384 } else { 4096 };
                 let cp_pos = if prefix_cache_enabled {
-                    find_system_checkpoint(&job.prompt_ids, &stop_cand).filter(|&cp| cp > start_pos && cp <= 4096)
+                    find_system_checkpoint(&job.prompt_ids, &stop_cand).filter(|&cp| cp > start_pos && cp <= sys_cp_lim)
                 } else {
                     None
                 };
@@ -1299,7 +1301,8 @@ pub(crate) fn run_standard_worker(
                 }
                 let mut stop_cand = engine.cfg.eos_token_ids.clone();
                 stop_cand.extend_from_slice(&[248046, 151645, 128009]);
-                let cp_pos = find_system_checkpoint(&job.prompt_ids, &stop_cand).filter(|&cp| cp > start_pos && cp <= 4096);
+                let sys_cp_lim = if mflash.is_some() { 16384 } else { 4096 };
+                let cp_pos = find_system_checkpoint(&job.prompt_ids, &stop_cand).filter(|&cp| cp > start_pos && cp <= sys_cp_lim);
                 let turn_cp_raw = if prompt_n <= 262144 {
                     find_turn_checkpoint(&job.prompt_ids, &stop_cand)
                         .or_else(|| if prompt_n >= 128 { Some(prompt_n - 1) } else { None })

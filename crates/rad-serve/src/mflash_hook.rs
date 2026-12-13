@@ -110,13 +110,7 @@ pub(crate) fn mflash_spill_in_place(
         return;
     };
     let mat_ubt: Option<UbtPrefixSnap> = match (&entry.ubt, ubtree) {
-        (Some(us), Some(dr)) if us.kv_in_place => {
-            if us.ctx_len <= dr.ctx_len {
-                dr.save_prefix_snapshot(us.ctx_len).ok()
-            } else {
-                None
-            }
-        }
+        (Some(us), Some(dr)) if us.kv_in_place => dr.materialize_in_place_snapshot(us).ok(),
         (Some(us), _) if !us.kv_in_place => Some(UbtPrefixSnap {
             ctx_len: us.ctx_len,
             kv_in_place: false,

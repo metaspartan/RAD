@@ -926,6 +926,32 @@ impl UBTreeDrafter {
         UbtPrefixSnap { ctx_len: n_tok.min(self.ctx_len), kv_in_place: true, kv_layers: Vec::new() }
     }
 
+    pub fn materialize_in_place_snapshot(&self, snap: &UbtPrefixSnap) -> Result<UbtPrefixSnap> {
+        if !snap.kv_in_place {
+            return Ok(UbtPrefixSnap {
+                ctx_len: snap.ctx_len,
+                kv_in_place: false,
+                kv_layers: snap.kv_layers.clone(),
+            });
+        }
+        let used = snap.ctx_len.min(self.max_ctx);
+        let bytes = used * self.n_head_kv * self.dh * 2;
+        unsafe { rad_hip::hipStreamSynchronize(self.stream) };
+        let mut kv_layers = Vec::with_capacity(self.layers.len());
+        for l in &self.layers {
+            let mut kb = vec![0u8; bytes];
+            let mut vb = vec![0u8; bytes];
+            if bytes > 0 {
+                unsafe {
+                    rad_hip::hipMemcpy(kb.as_mut_ptr() as *mut core::ffi::c_void, l.k_cache.ptr, bytes, rad_hip::HIP_MEMCPY_DEVICE_TO_HOST);
+                    rad_hip::hipMemcpy(vb.as_mut_ptr() as *mut core::ffi::c_void, l.v_cache.ptr, bytes, rad_hip::HIP_MEMCPY_DEVICE_TO_HOST);
+                }
+            }
+            kv_layers.push((kb, vb));
+        }
+        Ok(UbtPrefixSnap { ctx_len: used, kv_in_place: false, kv_layers })
+    }
+
     pub fn restore_prefix_snapshot(&mut self, snap: &UbtPrefixSnap) -> Result<()> {
         if snap.kv_in_place {
             self.ctx_len = snap.ctx_len;

@@ -61,8 +61,8 @@ impl StandardLlm {
             });
         }
         let n = snap.tokens.len();
-        if n == 0 || self.pos < n {
-            anyhow::bail!("in-place snapshot no longer resident on gpu");
+        if n == 0 || n > self.max_ctx {
+            anyhow::bail!("in-place snapshot out of range for gpu ctx");
         }
         let (kb, vb) = Self::kv_layer_bytes(n, self.cfg.n_head_kv, self.cfg.head_dim, self.kv_tq_bits);
         unsafe {
