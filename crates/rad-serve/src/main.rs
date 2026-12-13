@@ -35,7 +35,7 @@ use crate::handlers::*;
 use crate::image_api::*;
 use crate::prompt::format_prompt;
 use crate::scheduler::{prefill_with_drafter, run_scheduler};
-use crate::std_worker::{format_prompt_for_arch, run_standard_worker, StdReloadSpec};
+use crate::std_worker::{run_standard_worker, StdReloadSpec};
 use crate::types::{AppState, ChatMessage, Drafter, WorkerHandle};
 
 pub(crate) struct CliOpts {
@@ -57,6 +57,7 @@ pub(crate) struct CliOpts {
     pub(crate) engine: String,
     pub(crate) trust_remote_code: bool,
     pub(crate) mmproj: Option<String>,
+    pub(crate) mmproj_explicit: bool,
     pub(crate) lora: Option<String>,
     pub(crate) loop_adapter: Option<String>,
     pub(crate) loop_depth: Option<usize>,
@@ -350,6 +351,7 @@ pub(crate) fn parse_cli() -> anyhow::Result<CliOpts> {
     let mut engine = std::env::var("RAD_ENGINE").unwrap_or_else(|_| "native".to_string());
     let mut trust_remote_code = std::env::var("RAD_TRUST_REMOTE_CODE").map(|v| v == "1").unwrap_or(false);
     let mut mmproj = std::env::var("RAD_MMPROJ").ok();
+    let mut mmproj_explicit = mmproj.is_some();
     let mut lora = std::env::var("RAD_LORA").ok();
     let mut image_model = std::env::var("RAD_IMAGE_MODEL").ok();
     let mut video_model = std::env::var("RAD_VIDEO_MODEL").ok();
@@ -500,6 +502,7 @@ pub(crate) fn parse_cli() -> anyhow::Result<CliOpts> {
             "--mmproj" => {
                 idx += 1;
                 mmproj = Some(args.get(idx).cloned().ok_or_else(|| anyhow::anyhow!("missing --mmproj value"))?);
+                mmproj_explicit = true;
             }
             "--lora" => {
                 idx += 1;
@@ -943,28 +946,37 @@ pub(crate) fn parse_cli() -> anyhow::Result<CliOpts> {
         dspark = resolve_sibling(&model, &["dspark-Inkling-2-Mini-Q8_0.gguf", "dspark.gguf"]);
     }
     if mmproj.is_none() {
-        mmproj = resolve_sibling(&model, &["mmproj-F16.gguf", "mmproj.gguf"]);
+        mmproj = resolve_sibling(&model, &["mmproj-F16.gguf", "mmproj.gguf", "../mmproj-F16.gguf", "../mmproj.gguf"]);
         if mmproj.is_none() {
             let p = Path::new(&model);
             let dir = if p.is_dir() { p } else { p.parent().unwrap_or(Path::new(".")) };
-            if let Ok(rd) = std::fs::read_dir(dir) {
-                let mut cands: Vec<String> = rd
-                    .flatten()
-                    .map(|e| e.path())
-                    .filter(|f| {
-                        f.is_file()
-                            && f.file_name()
-                                .and_then(|s| s.to_str())
-                                .map(|n| {
-                                    let lo = n.to_ascii_lowercase();
-                                    lo.starts_with("mmproj") && lo.ends_with(".gguf")
-                                })
-                                .unwrap_or(false)
-                    })
-                    .filter_map(|f| f.to_str().map(|s| s.to_string()))
-                    .collect();
-                cands.sort();
-                mmproj = cands.into_iter().next();
+            let mut search_dirs = vec![dir.to_path_buf()];
+            if let Some(par) = dir.parent() {
+                search_dirs.push(par.to_path_buf());
+            }
+            for sdir in search_dirs {
+                if let Ok(rd) = std::fs::read_dir(&sdir) {
+                    let mut cands: Vec<String> = rd
+                        .flatten()
+                        .map(|e| e.path())
+                        .filter(|f| {
+                            f.is_file()
+                                && f.file_name()
+                                    .and_then(|s| s.to_str())
+                                    .map(|n| {
+                                        let lo = n.to_ascii_lowercase();
+                                        lo.starts_with("mmproj") && lo.ends_with(".gguf")
+                                    })
+                                    .unwrap_or(false)
+                        })
+                        .filter_map(|f| f.to_str().map(|s| s.to_string()))
+                        .collect();
+                    cands.sort();
+                    if let Some(found) = cands.into_iter().next() {
+                        mmproj = Some(found);
+                        break;
+                    }
+                }
             }
         }
     }
@@ -993,6 +1005,7 @@ pub(crate) fn parse_cli() -> anyhow::Result<CliOpts> {
         engine,
         trust_remote_code,
         mmproj,
+        mmproj_explicit,
         lora,
         loop_adapter,
         loop_depth,
@@ -1120,14 +1133,29 @@ pub(crate) fn load_vision(opts: &CliOpts) -> anyhow::Result<Option<VisionEncoder
         if path.exists() {
             let v = VisionEncoder::load(path)?;
             eprintln!(
-                "rad vision: loaded {} ({}x{}, patch={}, {} vision tokens, dim={})",
-                p, v.image_size, v.image_size, v.patch_size, v.out_tokens, v.proj_dim
+                "rad vision: loaded {} (kind={:?}, {}x{}, patch={}, {} vision tokens, dim={})",
+                p, v.kind, v.image_size, v.image_size, v.patch_size, v.out_tokens, v.proj_dim
             );
             return Ok(Some(v));
         }
         anyhow::bail!("vision mmproj path not found: {p}");
     }
     Ok(None)
+}
+
+fn resolve_image_tok_id(arch: ArchKind, tok: &Tokenizer) -> Option<i32> {
+    if matches!(arch, ArchKind::Qwen4 | ArchKind::Qwen4Moe | ArchKind::Qwen3 | ArchKind::Qwen3Moe | ArchKind::Qwen2) {
+        if let Some(id) = tok.token_to_id("<|image_pad|>") {
+            return Some(id as i32);
+        }
+        if matches!(arch, ArchKind::Qwen4 | ArchKind::Qwen4Moe) {
+            return Some(248056);
+        }
+    }
+    tok.token_to_id("<|content_image|>")
+        .or_else(|| tok.token_to_id("<|image_pad|>"))
+        .or_else(|| tok.token_to_id("<image>"))
+        .map(|id| id as i32)
 }
 
 fn resolve_gpu_ids(gpus_arg: &str) -> anyhow::Result<(Vec<i32>, usize)> {
@@ -1425,21 +1453,73 @@ async fn async_main() -> anyhow::Result<()> {
                 },
                 t0.elapsed().as_secs_f64()
             );
-            let formatted = format_prompt_for_arch(
+            let mut vision = if opts.image.is_some() {
+                let v = load_vision(&opts)?;
+                if v.is_none() {
+                    anyhow::bail!("--image was provided, but no mmproj GGUF was found or --no-vision was set (pass --mmproj <PATH>)");
+                }
+                if let Some(ref enc) = v {
+                    if enc.proj_dim != engine.cfg.n_embd {
+                        anyhow::bail!("vision mmproj dim {} != model hidden size {}", enc.proj_dim, engine.cfg.n_embd);
+                    }
+                }
+                v
+            } else {
+                None
+            };
+            let msg_content = if let Some(ref img_p) = opts.image {
+                serde_json::json!([
+                    {"type": "image_url", "image_url": {"url": img_p}},
+                    {"type": "text", "text": user_prompt}
+                ])
+            } else {
+                serde_json::Value::String(user_prompt)
+            };
+            let (formatted, req_images, _) = crate::std_worker::format_prompt_for_arch_with_tools(
                 arch,
                 &[ChatMessage {
                     role: "user".into(),
-                    content: serde_json::Value::String(user_prompt),
+                    content: msg_content,
                     tool_calls: None,
                     tool_call_id: None,
                     name: None,
                     reasoning_content: None,
                 }],
+                None,
                 opts.thinking,
             );
-            let ids: Vec<i32> = tokenizer.encode(formatted, false).map_err(|e| anyhow::anyhow!("{e}"))?.get_ids().iter().map(|&x| x as i32).collect();
+            let mut ids: Vec<i32> = tokenizer.encode(formatted, false).map_err(|e| anyhow::anyhow!("{e}"))?.get_ids().iter().map(|&x| x as i32).collect();
             let tp = Instant::now();
-            let mut cur_tok = if let Some(ref mut dr) = ubt {
+            let mut cur_tok = if !req_images.is_empty() {
+                let vis = vision.as_mut().ok_or_else(|| anyhow::anyhow!("vision encoder not loaded"))?;
+                let img_id = resolve_image_tok_id(arch, &tokenizer)
+                    .ok_or_else(|| anyhow::anyhow!("tokenizer missing image placeholder token"))?;
+                let mut encs: Vec<(Vec<f32>, usize)> = Vec::with_capacity(req_images.len());
+                for u in &req_images {
+                    encs.push(vis.encode_data_url_dynamic(u)?);
+                }
+                let mut exp: Vec<i32> = Vec::with_capacity(ids.len() + encs.iter().map(|(_, n)| *n).sum::<usize>());
+                let mut spans: Vec<(usize, usize)> = Vec::new();
+                let mut ii = 0usize;
+                for &tid in &ids {
+                    if tid == img_id && ii < encs.len() {
+                        let start = exp.len();
+                        for _ in 0..encs[ii].1 {
+                            exp.push(img_id);
+                        }
+                        spans.push((start, ii));
+                        ii += 1;
+                    } else {
+                        exp.push(tid);
+                    }
+                }
+                if spans.is_empty() {
+                    anyhow::bail!("image was provided, but prompt contained no image placeholder token");
+                }
+                ids = exp;
+                let span_refs: Vec<(usize, &[f32])> = spans.iter().map(|&(s, idx)| (s, encs[idx].0.as_slice())).collect();
+                engine.prefill_seq_with_embeds(0, &ids, &span_refs, ubt.as_mut())?
+            } else if let Some(ref mut dr) = ubt {
                 dr.reset();
                 let (t, feats) = engine.prefill_with_capture(&ids, &dr.target_layer_ids)?;
                 dr.inject_context(&feats, 0, ids.len())?;
@@ -1925,6 +2005,44 @@ async fn async_main() -> anyhow::Result<()> {
                     spec_enabled = true;
                     spec_mode = "suffix";
                 }
+                let image_tok_id = resolve_image_tok_id(arch_kind, &tokenizer);
+                let vision = if opts.use_vision && opts.mmproj.is_some() {
+                    match load_vision(&opts) {
+                        Ok(Some(v)) => {
+                            if v.proj_dim != engine.cfg.n_embd {
+                                let msg = format!(
+                                    "vision mmproj projection_dim ({}) does not match model hidden size ({}) for arch {:?}",
+                                    v.proj_dim, engine.cfg.n_embd, arch_kind
+                                );
+                                if opts.mmproj_explicit {
+                                    anyhow::bail!("{msg}");
+                                }
+                                eprintln!("rad vision: skipping auto-detected mmproj ({msg})");
+                                None
+                            } else if image_tok_id.is_none() {
+                                let msg = format!("vision is not supported for arch {:?} (tokenizer has no image placeholder token)", arch_kind);
+                                if opts.mmproj_explicit {
+                                    anyhow::bail!("{msg}");
+                                }
+                                eprintln!("rad vision: skipping auto-detected mmproj ({msg})");
+                                None
+                            } else {
+                                Some(v)
+                            }
+                        }
+                        Ok(None) => None,
+                        Err(e) => {
+                            if opts.mmproj_explicit {
+                                return Err(e);
+                            }
+                            eprintln!("rad vision: skipping auto-detected mmproj ({e})");
+                            None
+                        }
+                    }
+                } else {
+                    None
+                };
+                vision_enabled = vision.is_some();
                 let ubt_nodes = opts.ubtree_nodes;
                 let mtp_d = opts.mtp_depth;
                 let reload_spec = StdReloadSpec {
@@ -1934,6 +2052,7 @@ async fn async_main() -> anyhow::Result<()> {
                     use_spec: opts.use_spec,
                     ubt_path: ubt_path.map(|s| s.to_string()),
                     mtp_path: mtp_path.map(|s| s.to_string()),
+                    mmproj_path: if vision_enabled { opts.mmproj.clone() } else { None },
                     lora_path: opts.lora.clone(),
                     loop_opts: loop_opts.clone(),
                     dev_id,
@@ -1952,7 +2071,7 @@ async fn async_main() -> anyhow::Result<()> {
                 let (ready_tx, ready_rx) = std::sync::mpsc::sync_channel::<()>(1);
                 std::thread::spawn(move || {
                     let _ = rad_hip::set_device(dev_id);
-                    run_standard_worker(engine, ubt, ubt_nodes, mtp, mtp_d, reload_spec, vg, sched_metrics, worker_ui, worker_model_name, job_rx, ready_tx, tp_coord);
+                    run_standard_worker(engine, ubt, ubt_nodes, mtp, mtp_d, vision, image_tok_id, reload_spec, vg, sched_metrics, worker_ui, worker_model_name, job_rx, ready_tx, tp_coord);
                 });
                 let _ = ready_rx.recv();
             }

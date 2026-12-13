@@ -1,6 +1,6 @@
 use rad_core::{
     AdaptiveSuffixStats, ArchKind, MtpPrefixSnap, QwenMtpDrafter, StandardLlm, StdPrefixSnap,
-    SuffixCorpus, SuffixIndex, UBTreeDrafter, UbtPrefixSnap,
+    SuffixCorpus, SuffixIndex, UBTreeDrafter, UbtPrefixSnap, VisionEncoder,
 };
 use std::sync::atomic::Ordering;
 use std::sync::Arc;
@@ -68,7 +68,7 @@ pub(crate) fn format_prompt_for_arch_with_tools_effort(
             out.push_str("<|im_end|>\n");
             for m in messages {
                 let role = if m.role == "developer" { "system" } else { m.role.as_str() };
-                let text = crate::prompt::msg_text_and_images(&m.content, &mut images);
+                let text = crate::prompt::msg_text_and_images_with_marker(&m.content, &mut images, "<|vision_start|><|image_pad|><|vision_end|>");
                 match role {
                     "system" | "user" => {
                         out.push_str("<|im_start|>");
@@ -154,10 +154,15 @@ pub(crate) fn format_prompt_for_arch_with_tools_effort(
                     tool_block = Some(tb);
                 }
             }
+            let qwen_img_marker = if matches!(arch, ArchKind::Qwen3 | ArchKind::Qwen3Moe | ArchKind::Qwen2) {
+                "<|vision_start|><|image_pad|><|vision_end|>"
+            } else {
+                "<|content_image|>"
+            };
             let mut injected = false;
             if let Some(first) = messages.first() {
                 if first.role == "system" || first.role == "developer" {
-                    let text = crate::prompt::msg_text_and_images(&first.content, &mut images);
+                    let text = crate::prompt::msg_text_and_images_with_marker(&first.content, &mut images, qwen_img_marker);
                     out.push_str("<|im_start|>system\n");
                     out.push_str(&text);
                     if let Some(ref tb) = tool_block {
@@ -177,7 +182,7 @@ pub(crate) fn format_prompt_for_arch_with_tools_effort(
             }
             let start_idx = if injected { 1 } else { 0 };
             for m in &messages[start_idx..] {
-                let text = crate::prompt::msg_text_and_images(&m.content, &mut images);
+                let text = crate::prompt::msg_text_and_images_with_marker(&m.content, &mut images, qwen_img_marker);
                 let role = if m.role == "developer" { "system" } else { m.role.as_str() };
                 if role == "tool" {
                     out.push_str("<|im_start|>user\n<tool_response>\n");
@@ -381,6 +386,7 @@ pub(crate) struct StdReloadSpec {
     pub(crate) use_spec: bool,
     pub(crate) ubt_path: Option<String>,
     pub(crate) mtp_path: Option<String>,
+    pub(crate) mmproj_path: Option<String>,
     pub(crate) lora_path: Option<String>,
     pub(crate) loop_opts: Option<rad_core::LoopAdapterOpts>,
     pub(crate) dev_id: i32,
@@ -390,6 +396,7 @@ struct LoadedStdEngine {
     engine: StandardLlm,
     ubtree: Option<UBTreeDrafter>,
     mtp: Option<QwenMtpDrafter>,
+    vision: Option<VisionEncoder>,
     max_seqs: usize,
     suffix_enabled: bool,
 }
@@ -430,6 +437,15 @@ fn load_std_engine_bundle(spec: &StdReloadSpec, want_seqs: usize) -> anyhow::Res
     } else {
         None
     };
+    let vision = if let Some(ref vp) = spec.mmproj_path {
+        if std::path::Path::new(vp).exists() {
+            Some(VisionEncoder::load(std::path::Path::new(vp))?)
+        } else {
+            None
+        }
+    } else {
+        None
+    };
     let force_suffix = std::env::var("RAD_SUFFIX_SPEC").map(|v| v == "1").unwrap_or(false);
     let suffix_enabled = ubtree.is_none()
         && mtp.is_none()
@@ -453,7 +469,7 @@ fn load_std_engine_bundle(spec: &StdReloadSpec, want_seqs: usize) -> anyhow::Res
         let warm_toks = vec![1i32; warm_n];
         if let Ok(t0) = engine.prefill_seq(0, &warm_toks) { let _ = engine.step_seq(0, t0); engine.reset_seq(0); }
     }
-    Ok(LoadedStdEngine { engine, ubtree, mtp, max_seqs, suffix_enabled })
+    Ok(LoadedStdEngine { engine, ubtree, mtp, vision, max_seqs, suffix_enabled })
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -463,6 +479,8 @@ pub(crate) fn run_standard_worker(
     ubtree_nodes: usize,
     mtp: Option<QwenMtpDrafter>,
     mtp_depth: usize,
+    vision: Option<VisionEncoder>,
+    image_tok_id: Option<i32>,
     reload_spec: StdReloadSpec,
     vocab_grammar: Arc<VocabGrammarTable>,
     metrics: Arc<Metrics>,
@@ -509,6 +527,7 @@ pub(crate) fn run_standard_worker(
         engine,
         ubtree,
         mtp,
+        vision,
         max_seqs,
         suffix_enabled,
     });
@@ -647,6 +666,7 @@ pub(crate) fn run_standard_worker(
         let mut engine = &mut le.engine;
         let ubtree = &mut le.ubtree;
         let mtp = &mut le.mtp;
+        let vision = &mut le.vision;
         let suffix_enabled = le.suffix_enabled;
 
         let rt_cfg = ui.get_settings();
@@ -674,7 +694,7 @@ pub(crate) fn run_standard_worker(
             let mut sum_tok = 0usize;
             for j in pending.iter().take(batch_lim) {
                 let pn = j.prompt_ids.len();
-                if pn == 0 || pn > 512 || pn >= engine.max_ctx || j.echo_logprobs || j.json_grammar || sum_tok + pn > engine.max_batch.min(2048) { break; }
+                if pn == 0 || pn > 512 || pn >= engine.max_ctx || !j.images.is_empty() || j.echo_logprobs || j.json_grammar || sum_tok + pn > engine.max_batch.min(2048) { break; }
                 sum_tok += pn;
                 take_n += 1;
             }
@@ -739,7 +759,7 @@ pub(crate) fn run_standard_worker(
 
         while !pending.is_empty() && !free_seqs.is_empty() {
             let mut job = pending.remove(0);
-            let prompt_n = job.prompt_ids.len();
+            let mut prompt_n = job.prompt_ids.len();
             if rt_cfg.smart_unload_enabled && prompt_n >= 65536 {
                 if ui.is_image_resident() { ui.request_image_unload(); }
                 if ui.is_audio_resident() { ui.request_audio_unload(); }
@@ -794,7 +814,119 @@ pub(crate) fn run_standard_worker(
             let mut ubtree_synced = false;
             let mut mtp_synced = false;
             let mut cached_n = 0usize;
-            let mut cur_tok = if seq == 0
+            let mut cur_tok = if !job.images.is_empty() {
+                let vis = match vision.as_mut() {
+                    Some(v) => v,
+                    None => {
+                        let _ = job.tx.send(GenEvent::Error(format!(
+                            "request includes {} image(s), but vision encoder is not loaded (provide --mmproj / mmproj-F16.gguf)",
+                            job.images.len()
+                        )));
+                        metrics.requests_prefilling.store(0, Ordering::Relaxed);
+                        free_seqs.push(seq);
+                        continue;
+                    }
+                };
+                let img_id = match image_tok_id {
+                    Some(id) => id,
+                    None => {
+                        let _ = job.tx.send(GenEvent::Error(format!(
+                            "request includes {} image(s), but tokenizer has no image pad token",
+                            job.images.len()
+                        )));
+                        metrics.requests_prefilling.store(0, Ordering::Relaxed);
+                        free_seqs.push(seq);
+                        continue;
+                    }
+                };
+                let mut img_embeds: Vec<(Vec<f32>, usize)> = Vec::with_capacity(job.images.len());
+                let mut enc_err: Option<String> = None;
+                for url in &job.images {
+                    match vis.encode_data_url_dynamic(url) {
+                        Ok(pair) => img_embeds.push(pair),
+                        Err(e) => {
+                            enc_err = Some(format!("vision encode failed: {e}"));
+                            break;
+                        }
+                    }
+                }
+                if let Some(err) = enc_err {
+                    let _ = job.tx.send(GenEvent::Error(err));
+                    metrics.requests_prefilling.store(0, Ordering::Relaxed);
+                    free_seqs.push(seq);
+                    continue;
+                }
+                let mut exp_toks: Vec<i32> = Vec::with_capacity(
+                    job.prompt_ids.len() + img_embeds.iter().map(|(_, n)| *n).sum::<usize>(),
+                );
+                let mut img_spans: Vec<(usize, usize)> = Vec::new();
+                let mut img_idx = 0usize;
+                for &tid in &job.prompt_ids {
+                    if tid == img_id && img_idx < img_embeds.len() {
+                        let start = exp_toks.len();
+                        let n_vis = img_embeds[img_idx].1;
+                        for _ in 0..n_vis {
+                            exp_toks.push(img_id);
+                        }
+                        img_spans.push((start, img_idx));
+                        img_idx += 1;
+                    } else {
+                        exp_toks.push(tid);
+                    }
+                }
+                if img_spans.is_empty() {
+                    let _ = job.tx.send(GenEvent::Error(format!(
+                        "request includes {} image(s), but prompt contained no image placeholder token",
+                        job.images.len()
+                    )));
+                    metrics.requests_prefilling.store(0, Ordering::Relaxed);
+                    free_seqs.push(seq);
+                    continue;
+                }
+                if exp_toks.len() >= engine.max_ctx {
+                    let _ = job.tx.send(GenEvent::Error(format!(
+                        "multimodal prompt length {} exceeds max_ctx {}",
+                        exp_toks.len(),
+                        engine.max_ctx
+                    )));
+                    metrics.requests_prefilling.store(0, Ordering::Relaxed);
+                    free_seqs.push(seq);
+                    continue;
+                }
+                job.prompt_ids = exp_toks;
+                prompt_n = job.prompt_ids.len();
+                if last_snap.as_ref().map(|l| l.target.kv_in_place).unwrap_or(false) {
+                    last_snap = None;
+                }
+                let span_refs: Vec<(usize, &[f32])> = img_spans
+                    .iter()
+                    .map(|&(start, idx)| (start, img_embeds[idx].0.as_slice()))
+                    .collect();
+                let can_ubt = runtime_spec_enabled
+                    && !job.json_grammar
+                    && job.max_tokens > 1
+                    && ubtree
+                        .as_ref()
+                        .map(|dr| {
+                            prompt_n + 64 < dr.max_ctx
+                                && (seq == 0 || (engine.supports_multi_spec() && seq < dr.multi_max_seqs()))
+                        })
+                        .unwrap_or(false);
+                let use_dr = if can_ubt { ubtree.as_mut() } else { None };
+                match engine.prefill_seq_with_embeds(seq, &job.prompt_ids, &span_refs, use_dr) {
+                    Ok(t_arg) => {
+                        ubtree_synced = can_ubt;
+                        t_arg
+                    }
+                    Err(e) => {
+                        let _ = job.tx.send(GenEvent::Error(format!("multimodal prefill error: {e}")));
+                        metrics.requests_prefilling.store(0, Ordering::Relaxed);
+                        tp_exec_unit(tp_ref, || TpCmd::ResetSeq { seq }, || engine.reset_seq(seq));
+                        free_seqs.push(seq);
+                        continue;
+                    }
+                }
+            } else if seq == 0
                 && !job.json_grammar
                 && job.max_tokens > 1
                 && active.is_empty()

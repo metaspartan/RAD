@@ -3,6 +3,14 @@ use crate::grammar;
 use crate::types::{AnthropicMessagesRequest, ChatMessage};
 
 pub(crate) fn msg_text_and_images(val: &serde_json::Value, images: &mut Vec<String>) -> String {
+    msg_text_and_images_with_marker(val, images, "<|content_image|>")
+}
+
+pub(crate) fn msg_text_and_images_with_marker(
+    val: &serde_json::Value,
+    images: &mut Vec<String>,
+    marker: &str,
+) -> String {
     match val {
         serde_json::Value::String(s) => s.clone(),
         serde_json::Value::Array(arr) => {
@@ -12,17 +20,17 @@ pub(crate) fn msg_text_and_images(val: &serde_json::Value, images: &mut Vec<Stri
                 if ty == "image_url" || ty == "input_image" {
                     if let Some(url) = item.get("image_url").and_then(|u| u.get("url").or(Some(u))).and_then(|v| v.as_str()) {
                         images.push(url.to_string());
-                        out.push_str("<|content_image|>");
+                        out.push_str(marker);
                     }
                 } else if ty == "image" {
                     if let Some(src) = item.get("source") {
                         if let Some(data) = src.get("data").and_then(|v| v.as_str()) {
                             let mt = src.get("media_type").and_then(|v| v.as_str()).unwrap_or("image/png");
                             images.push(format!("data:{mt};base64,{data}"));
-                            out.push_str("<|content_image|>");
+                            out.push_str(marker);
                         } else if let Some(url) = src.get("url").and_then(|v| v.as_str()) {
                             images.push(url.to_string());
-                            out.push_str("<|content_image|>");
+                            out.push_str(marker);
                         }
                     }
                 } else if let Some(t) = item.get("text").and_then(|v| v.as_str()) {

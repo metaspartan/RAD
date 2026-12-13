@@ -56,7 +56,8 @@ All endpoints are served on `--port` (default `6733`). When `--api-key` or `RAD_
 | `RAD_TOKENIZER` | *(auto-detected)* | HuggingFace `tokenizer.json` path |
 | `RAD_DFLASH2` | *(auto-detected)* | DFlash 2 safetensors dir/file |
 | `RAD_DSPARK` | *(auto-detected)* | DSpark drafter GGUF path |
-| `RAD_MMPROJ` | *(auto-detected)* | Vision `mmproj-F16.gguf` path |
+| `RAD_MMPROJ` | *(auto-detected)* | Vision `mmproj-F16.gguf` path (Inkling-2-Mini & Qwen4-VL / Qwen3-VL `qwen3vl_merger`; auto-detected in model or parent dir; fails loudly if explicitly passed for an incompatible model) |
+| `RAD_VISION_MAX_PIXELS` | `1048576` | Max dynamic pixel budget for Qwen4-VL / Qwen3-VL `smart_resize` (default `1024` merged visual tokens) |
 | `RAD_SPEC` | `1` | Enable (`1`) or disable (`0`) speculative decoding |
 | `RAD_VISION` | `1` | Enable (`1`) or disable (`0`) GPU vision encoder |
 | `RAD_CTX` | `8192` | Per-sequence KV context length (tested up to `262144`) |

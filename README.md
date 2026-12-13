@@ -1,14 +1,6 @@
 # RAD
 
-**RAD** is a native multimodal LLM, VLM, image, video, audio (TTS & music), LoRA fine-tuning, and benchmarking engine written in **Rust**, **Metal 3/4/4.1 + ANE**, **ROCm/HIP**, and **CUDA**, with zero external inference framework dependencies.
-
-![Qwen4-35B-A3B: RAD v0.77.2 vs Plasm, oMLX, llama.cpp & TensorFold](assets/rad_qwen4_35b_a3b.svg)
-
-![AMD R9700 Qwen4-35B-A3B + DFlash 2: RAD v0.77.2 vs Plasm](assets/rad_r9700_vs_plasm.svg)
-
-![Qwen4-35B-A3B Single-Card AMD R9700 Context-Length Scaling (512 to 1M Tokens)](assets/rad_qwen4_r9700_scaling.png)
-
-![Qwen4-35B-A3B Fleet 1M-Context & Multi-User Scaling](assets/rad_qwen4_1m_fleet.png)
+**RAD** is a native multimodal LLM, VLM, image, video, 3D, audio (TTS & music), LoRA fine-tuning, and benchmarking engine written in **Rust**, **Metal 3/4/4.1 + ANE**, **ROCm/HIP**, and **CUDA**, with zero external inference framework dependencies.
 
 ## Highlights (`v0.77.2`)
 
@@ -30,8 +22,9 @@ Full cross-engine comparisons and scaling curves: [docs/benchmarks.md](docs/benc
 ## Hardware & Format Support
 
 - **Hardware:** Apple Silicon **M1-M6** (Metal 3 / 4.0 / 4.1 NAX + CoreML ANE), **AMD** RDNA 3/3.5/4 & CDNA 1-4 (Linux & Windows), **NVIDIA** Ampere-Blackwell (`sm_80`-`sm_121`, Linux `amd64`/`arm64` & Windows), portable multi-threaded **AVX2 / ARMv8.2 NEON CPU** backend (`--device cpu` with automatic GPU -> CPU fallback in universal binaries), plus optional **HAT-TP / HAT-PP** multi-device clustering over LAN/RDMA.
+- **Vision-Language (VLM):** Native GPU vision encoders for **Qwen4-VL / Qwen3-VL** (`qwen3vl_merger`, dynamic-resolution bicubic `smart_resize`, 2D Vision M-RoPE, 2x2 spatial merge) and **Inkling-2-Mini** via `--mmproj` / `RAD_MMPROJ` (auto-detected from model or parent directory; fail-loud on incompatible `--mmproj` or image requests without vision).
 - **Image Engines:** **FLUX.3 Klein**, **FLUX.2**, **Z-Image-Turbo**, **Qwen-Image-2.1-Turbo**, **Krea-2-Turbo**, **MiniMax-H3-Image**, **MOSS-Image-SFT**, and **SenseNova-U1.6-8B-MoT** (VAE-free pixel-space MoT), all with stacked `.safetensors`/`.gguf` `--lora` (`path:scale`) and uncensored variant support.
-- **Video Engines:** **MiniMax H3 Turbo**, **Wan2.2-TI2V-5B** (native GPU UMT5-XXL + 3D DiT + 48ch 3D VAE, T2V & `--image` I2V), and **LTX-2.5** (dual-stream 48L Audio+Video DiT + 3D VAE + 48 kHz stereo MP4 muxing), with Turbo/Distilled/Uncensored checkpoints & LoRAs.
+- **Video & 3D Engines:** **MiniMax H3 Turbo**, **Wan2.2-TI2V-5B** (native GPU UMT5-XXL + 3D DiT + 48ch 3D VAE, T2V & `--image` I2V), **LTX-2.5** (dual-stream 48L Audio+Video DiT + 3D VAE + 48 kHz stereo MP4 muxing), **Microsoft TRELLIS.2-4B** (O-Voxel Image-to-3D with full PBR + ComfyUI ConvRot INT8), and **Direct3D-V3** (512³ Sparse SDF + Marching Cubes, `rad 3d` / `/v1/3d/generations` + WebGL2 3D viewer in `--ui`).
 - **Audio Engines (TTS, Music & SFX):** **VoxCPM2** (48 kHz LocDiT + AudioVAE), **Qwen3-TTS-12Hz-1.7B** (CustomVoice / Base / VoiceDesign), **Fish Audio Drama-3** (4B Dual-AR 44.1 kHz DAC), **Libra-TTS** (307M SVD-compressed 24 kHz 16-RVQ), **Kokoro-82M**, **OmniVoice** (600+ langs), **Chatterbox**, **VibeVoice-1.5B**, **YuE2-3B**, **MiniMax-Music3**, **Stable Audio 3 Medium** (8-step ping-pong MMDiT), **Magenta Realtime 2** (live 2s stereo + MIDI), **ACE-Step v1.5 Turbo**, **HeartMuLa-3B**, and **DiffRhythm2** (`rad speak` / `rad music` + OpenAI `/v1/audio/*` & `/fal-ai/*`).
 - **Weight Formats:** GGUF (all K-quants & I-quants incl. **`IQ1_S`/`IQ1_M`**, **`ISTA-DASLab/Qwen4-35B-A3B-GSQ-RCO-GGUF`** non-uniform quants with automatic companion `ngram/*.gguf` discovery), **EXL3 & Native GPU EXL3-INT8** (`mul1`/`mcg`/`3inst` trellis + `Int8W32` + `PLE-Ngram4` `lloyd-row-f16` / `RAD_PLE_GGUF`), HuggingFace Safetensors (FP16/BF16/FP8/INT8-scaled), **TensorFold `TFQ`** (`.tffp6` pure-ALU `IH-4` + `FWHT-128`, Metal/ROCm/CUDA), universal **MLX** (`2-8 bit` affine, `mxfp4`, `nvfp4` across Metal/ROCm/CUDA), **JANGHT** (`JANGHT2.3`/`3.0`/`JANG_4M`), **QTIP** trellis (`trymirai`), **NVFP4**, **Looped-Qwen4** (`--loop`), and **LoRA** (`.radlora`, `.safetensors`, `.gguf`).
 - **Inference Features:** **Tiered NVMe SSD Weight Streaming** (`--ssd-stream`, `--ssd-cache-mb <MB>`, `--ngram <PATH>` for low-RAM/low-VRAM MoE & PLE streaming), **DFlash 2** (greedy & sampled + prefix cache), **UBTree**, **Native MTP**, **Adaptive Suffix Speculator** (`--suffix` zero-VRAM + cross-request corpus + Hybrid `DFlash 2/MTP + Suffix`), **Multi-Turn Turn-Checkpoint Prefix Cache**, **TurboQuant KV** (`--kv-cache tq4` `3.46x` / `tq3` `4.41x`), **1M context**, **Smart Unload**, OpenAI / Anthropic / fal.ai / ComfyUI APIs, and an optional zero-dependency **Web UI** (`--ui`).

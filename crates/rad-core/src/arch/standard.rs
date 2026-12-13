@@ -142,6 +142,7 @@ pub struct StandardLlm {
     pub(super) prefill_cap: Option<crate::arch::prefix_cache::PrefillDevCap>,
     pub tp_world: usize,
     pub(super) tp_ar: std::sync::Mutex<Option<Box<dyn FnMut(&mut [f32], u32) -> Result<()> + Send>>>,
+    pub(super) pending_embed_patches: Vec<(usize, Vec<f32>)>,
 }
 
 unsafe impl Send for StandardLlm {}
@@ -776,6 +777,7 @@ impl StandardLlm {
             prefill_cap: None,
             tp_world: 1,
             tp_ar: std::sync::Mutex::new(None),
+            pending_embed_patches: Vec::new(),
         };
         #[cfg(target_os = "macos")]
         model.prepack_q2_weights();
@@ -1134,6 +1136,31 @@ impl StandardLlm {
                 );
                 if rc != 0 {
                     anyhow::bail!("rad_llm_embed_lookup failed rc={rc}");
+                }
+                if !self.pending_embed_patches.is_empty() {
+                    let patches: Vec<(usize, Vec<f32>)> = self.pending_embed_patches.drain(..).collect();
+                    let row_bytes = self.cfg.n_embd * 4;
+                    for (local_row, vals) in &patches {
+                        let n_rows = vals.len() / self.cfg.n_embd;
+                        if *local_row + n_rows > b || n_rows == 0 {
+                            continue;
+                        }
+                        let dst = (self.cur.ptr as *mut u8).add(*local_row * row_bytes) as *mut core::ffi::c_void;
+                        let mrc = rad_hip::hipMemcpyAsync(
+                            dst,
+                            vals.as_ptr() as *const core::ffi::c_void,
+                            n_rows * row_bytes,
+                            rad_hip::HIP_MEMCPY_HOST_TO_DEVICE,
+                            s,
+                        );
+                        if mrc != rad_hip::HIP_SUCCESS {
+                            anyhow::bail!("vision embed override memcpy failed rc={mrc}");
+                        }
+                    }
+                    let src = rad_hip::hipStreamSynchronize(s);
+                    if src != rad_hip::HIP_SUCCESS {
+                        anyhow::bail!("vision embed override sync failed rc={src}");
+                    }
                 }
                 if self.inv_embd {
                     if let Some(ref h) = self.hadamard {
@@ -2016,6 +2043,135 @@ impl StandardLlm {
         }
         let last_chunk_len = ((tokens.len() - 1) % self.max_batch) + 1;
         self.compute_last_logits_and_argmax(last_chunk_len - 1)
+    }
+
+    pub fn stage_embed_patches_for_chunk(
+        &mut self,
+        chunk_start: usize,
+        chunk_len: usize,
+        img_spans: &[(usize, &[f32])],
+    ) {
+        self.pending_embed_patches.clear();
+        let n_embd = self.cfg.n_embd;
+        let chunk_end = chunk_start + chunk_len;
+        for &(span_start, flat) in img_spans {
+            let span_toks = flat.len() / n_embd;
+            let span_end = span_start + span_toks;
+            if span_end <= chunk_start || span_start >= chunk_end {
+                continue;
+            }
+            let ov_start = span_start.max(chunk_start);
+            let ov_end = span_end.min(chunk_end);
+            let local_row = ov_start - chunk_start;
+            let src_row = ov_start - span_start;
+            let rows = ov_end - ov_start;
+            let slice = flat[src_row * n_embd..(src_row + rows) * n_embd].to_vec();
+            self.pending_embed_patches.push((local_row, slice));
+        }
+    }
+
+    pub fn prefill_with_embeds(&mut self, tokens: &[i32], img_spans: &[(usize, &[f32])]) -> Result<i32> {
+        if tokens.is_empty() { anyhow::bail!("empty prompt"); }
+        self.reset();
+        let mut off = 0usize;
+        let mut last_chunk_len = 1usize;
+        while off < tokens.len() {
+            let chunk = (tokens.len() - off).min(self.max_batch);
+            let pos_ids: Vec<i32> = (off..off + chunk).map(|i| i as i32).collect();
+            self.stage_embed_patches_for_chunk(off, chunk, img_spans);
+            self.forward_chunk(&tokens[off..off + chunk], &pos_ids, off, None, None)?;
+            off += chunk;
+            self.pos = off;
+            last_chunk_len = chunk;
+        }
+        self.compute_last_logits_and_argmax(last_chunk_len - 1)
+    }
+
+    pub fn prefill_seq_with_embeds(
+        &mut self,
+        seq: usize,
+        tokens: &[i32],
+        img_spans: &[(usize, &[f32])],
+        mut dr: Option<&mut crate::ubtree::UBTreeDrafter>,
+    ) -> Result<i32> {
+        if tokens.is_empty() { anyhow::bail!("empty prompt"); }
+        if seq != 0 {
+            self.swap_slot_with_zero(seq);
+        }
+        let n_embd = self.cfg.n_embd;
+        let prompt_n = tokens.len();
+        let res = (|| -> Result<i32> {
+            self.reset();
+            if let Some(ref mut d) = dr {
+                d.reset_seq(seq);
+            }
+            let mut off = 0usize;
+            let mut last_chunk_len = 1usize;
+            while off < prompt_n {
+                let chunk = (prompt_n - off).min(self.max_batch);
+                let pos_ids: Vec<i32> = (off..off + chunk).map(|i| i as i32).collect();
+                self.stage_embed_patches_for_chunk(off, chunk, img_spans);
+                if let Some(ref mut d) = dr {
+                    let target_layer_ids = d.target_layer_ids.clone();
+                    let cap_layer_ids: Vec<usize> = target_layer_ids.iter().map(|&lid| lid + 1).collect();
+                    let n_cap = target_layer_ids.len();
+                    let swa_tail = d.swa_keep_tail();
+                    let (skip, keep) = match swa_tail {
+                        Some(w) => {
+                            let earliest = prompt_n.saturating_sub(w);
+                            if earliest >= off + chunk {
+                                (chunk, 0)
+                            } else {
+                                let sk = earliest.saturating_sub(off).min(chunk);
+                                (sk, chunk - sk)
+                            }
+                        }
+                        None => (0, chunk),
+                    };
+                    if keep > 0 {
+                        if self.begin_prefill_dev_cap(&cap_layer_ids, skip, keep)? {
+                            let run_res = self.forward_chunk_ext(Some(&tokens[off..off + chunk]), None, &pos_ids, off, None, None, None);
+                            let cap_ptr = self.end_prefill_dev_cap();
+                            run_res?;
+                            if skip > 0 {
+                                d.set_ctx_len_seq(seq, off + skip);
+                            }
+                            d.inject_context_dev_seq(seq, self.stream, cap_ptr, off + skip, keep)?;
+                        } else {
+                            let mut cap: Vec<(usize, Vec<f32>)> = cap_layer_ids.iter().map(|&lid| (lid, Vec::new())).collect();
+                            self.forward_chunk_ext(Some(&tokens[off..off + chunk]), None, &pos_ids, off, None, Some(&mut cap), None)?;
+                            if skip > 0 {
+                                d.set_ctx_len_seq(seq, off + skip);
+                            }
+                            let mut concat_feats = vec![0.0f32; keep * n_cap * n_embd];
+                            for t in 0..keep {
+                                let src_t = skip + t;
+                                let dst_tok = t * n_cap * n_embd;
+                                for (ci, (_, buf)) in cap.iter().enumerate() {
+                                    let src_off = src_t * n_embd;
+                                    let dst_off = dst_tok + ci * n_embd;
+                                    concat_feats[dst_off..dst_off + n_embd].copy_from_slice(&buf[src_off..src_off + n_embd]);
+                                }
+                            }
+                            d.inject_context_seq(seq, &concat_feats, off + skip, keep)?;
+                        }
+                    } else {
+                        self.forward_chunk_ext(Some(&tokens[off..off + chunk]), None, &pos_ids, off, None, None, None)?;
+                        d.set_ctx_len_seq(seq, off + chunk);
+                    }
+                } else {
+                    self.forward_chunk(&tokens[off..off + chunk], &pos_ids, off, None, None)?;
+                }
+                off += chunk;
+                self.pos = off;
+                last_chunk_len = chunk;
+            }
+            self.compute_last_logits_and_argmax(last_chunk_len - 1)
+        })();
+        if seq != 0 {
+            self.swap_slot_with_zero(seq);
+        }
+        res
     }
     pub fn step(&mut self, tok: i32) -> Result<i32> {
         self.step_fast(tok)

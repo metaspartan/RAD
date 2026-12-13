@@ -33,7 +33,7 @@ pub use suffix_spec::{AdaptiveSuffixStats, SuffixCorpus, SuffixDraft, SuffixInde
 pub use tokenizers::Tokenizer;
 pub use tp::{TpConfig, TpShardPlan};
 pub use ubtree::{UBTreeDrafter, UBTreeProposal, UbtPrefixSnap};
-pub use vision::VisionEncoder;
+pub use vision::{VisionEncoder, VisionKind};
 
 pub fn clear_gpu_caches() {
     unsafe {

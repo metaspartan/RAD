@@ -350,6 +350,13 @@ pub(crate) async fn chat_completions(
     let eff_tools = if disable_tools { None } else { req.tools.as_deref() };
     let (mut prompt, images, allowed_tools) =
         crate::std_worker::format_prompt_for_arch_with_tools_effort(st.arch_kind, &req.messages, eff_tools, initial_thinking, effort_opt);
+    if !images.is_empty() && !st.vision_enabled {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({"error": {"message": format!("request includes {} image(s), but vision is not enabled on this server (pass --mmproj <PATH>)", images.len()), "type": "invalid_request_error"}})),
+        )
+            .into_response();
+    }
     if st.arch_kind == rad_core::ArchKind::Inkling2 {
         apply_tool_loop_guard(&mut prompt, &mut sampling, loop_repeats);
     }
@@ -1016,6 +1023,13 @@ pub(crate) async fn anthropic_messages(
     let (msgs, oai_tools, enable_thinking) = convert_anthropic_request(&req);
     let (loop_repeats, blocked_sigs) = detect_repeated_tool_loop(&msgs);
     let (mut prompt, images, allowed_tools) = crate::std_worker::format_prompt_for_arch_with_tools(st.arch_kind, &msgs, oai_tools.as_deref(), enable_thinking);
+    if !images.is_empty() && !st.vision_enabled {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({"type": "error", "error": {"type": "invalid_request_error", "message": format!("request includes {} image(s), but vision is not enabled on this server (pass --mmproj <PATH>)", images.len())}})),
+        )
+            .into_response();
+    }
     apply_tool_loop_guard(&mut prompt, &mut sampling, loop_repeats);
     let enc = match st.tokenizer.encode(prompt, false) {
         Ok(e) => e,

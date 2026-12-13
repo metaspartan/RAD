@@ -366,6 +366,23 @@ impl GgufFile {
             _ => None,
         }
     }
+
+    pub fn kv_f32_arr(&self, k: &str) -> Option<Vec<f32>> {
+        match self.kv.get(k)? {
+            Value::Arr(a) => Some(
+                a.iter()
+                    .filter_map(|v| match v {
+                        Value::F32(x) => Some(*x),
+                        Value::F64(x) => Some(*x as f32),
+                        Value::I32(x) => Some(*x as f32),
+                        Value::U32(x) => Some(*x as f32),
+                        _ => None,
+                    })
+                    .collect(),
+            ),
+            _ => None,
+        }
+    }
 }
 
 pub fn ggml_type_name(t: u32) -> &'static str {
