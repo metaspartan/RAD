@@ -1829,4 +1829,122 @@ extern "C" {
         c_2d: i32,
         f_dim: i32,
     ) -> i32;
+    pub fn rad_3d_gelu(s: HipStream, x: *const f32, y: *mut f32, n: i32, approx: i32) -> i32;
+    pub fn rad_3d_layernorm_adaln(
+        s: HipStream,
+        x: *const f32,
+        gamma: *const f32,
+        beta: *const f32,
+        shift: *const f32,
+        scale: *const f32,
+        y: *mut f32,
+        n_tokens: i32,
+        dim: i32,
+        eps: f32,
+        per_token_mod: i32,
+    ) -> i32;
+    pub fn rad_3d_qk_rmsnorm_rope3d(
+        s: HipStream,
+        q: *mut f32,
+        k: *mut f32,
+        q_gamma: *const f32,
+        k_gamma: *const f32,
+        coords: *const i32,
+        n_tokens: i32,
+        n_heads: i32,
+        dh: i32,
+        eps: f32,
+        rope_base: f32,
+        order_norm_first: i32,
+        per_head_gamma: i32,
+    ) -> i32;
+    pub fn rad_3d_rope2d(
+        s: HipStream,
+        q: *mut f32,
+        k: *mut f32,
+        cos_tbl: *const f32,
+        sin_tbl: *const f32,
+        n_tokens: i32,
+        n_prefix: i32,
+        n_heads: i32,
+        dh: i32,
+    ) -> i32;
+    pub fn rad_3d_sparse_gather(
+        s: HipStream,
+        x: *const f32,
+        nbr_idx: *const i32,
+        out: *mut f32,
+        n_vox: i32,
+        c_in: i32,
+        k_tap: i32,
+    ) -> i32;
+    pub fn rad_3d_sparse_conv3d(
+        s: HipStream,
+        x: *const f32,
+        w: *const f32,
+        bias: *const f32,
+        nbr_idx: *const i32,
+        y: *mut f32,
+        n_vox: i32,
+        c_in: i32,
+        c_out: i32,
+    ) -> i32;
+    pub fn rad_3d_varlen_attn(
+        s: HipStream,
+        q: *const f32,
+        k: *const f32,
+        v: *const f32,
+        out: *mut f32,
+        fwd_idx: *const i32,
+        bwd_idx: *const i32,
+        cu_seqlens: *const i32,
+        n_windows: i32,
+        n_tokens: i32,
+        n_heads: i32,
+        dh: i32,
+        head_offset: i32,
+        head_count: i32,
+    ) -> i32;
+    pub fn rad_3d_conv3d_dense(
+        s: HipStream,
+        x: *const f32,
+        w: *const f32,
+        bias: *const f32,
+        y: *mut f32,
+        c_in: i32,
+        c_out: i32,
+        d: i32,
+        h: i32,
+        w_sp: i32,
+    ) -> i32;
+    pub fn rad_3d_channel_ln_silu(
+        s: HipStream,
+        x: *const f32,
+        gamma: *const f32,
+        beta: *const f32,
+        y: *mut f32,
+        c: i32,
+        spatial: i32,
+        eps: f32,
+        do_silu: i32,
+    ) -> i32;
+    pub fn rad_3d_pixel_shuffle3d(
+        s: HipStream,
+        x: *const f32,
+        y: *mut f32,
+        c_out: i32,
+        d: i32,
+        h: i32,
+        w_sp: i32,
+    ) -> i32;
+    pub fn rad_3d_strided_gated_add(
+        s: HipStream,
+        h: *mut f32,
+        u: *const f32,
+        gate_buf: *const f32,
+        n_rows: i32,
+        dim: i32,
+        gate_stride: i32,
+        gate_offset: i32,
+    ) -> i32;
 }

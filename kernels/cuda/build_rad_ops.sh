@@ -111,6 +111,7 @@ SRCS=(
     rad_qsa.cu
     rad_qsa_fp8.cu
     rad_qsa_tq.cu
+    rad_3d.cu
 )
 
 PIDS=()

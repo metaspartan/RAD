@@ -1280,6 +1280,158 @@
     window.addEventListener('resize', () => {
       if (state.snap) drawAllCharts(state.snap);
     });
+
+    let viewer3d = null;
+    function ensureViewer3d() {
+      if (!viewer3d && window.Rad3DViewer && $('viewer3dCanvas')) {
+        viewer3d = new window.Rad3DViewer($('viewer3dCanvas'));
+      }
+      return viewer3d;
+    }
+
+    document.querySelectorAll('.v3d-mode').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        document.querySelectorAll('.v3d-mode').forEach((b) => b.classList.remove('active'));
+        btn.classList.add('active');
+        const v = ensureViewer3d();
+        if (v) v.setMode(parseInt(btn.dataset.v3dMode || '0', 10));
+      });
+    });
+
+    let mesh3dRefDataUrl = null;
+    if ($('mesh3dFile')) {
+      $('mesh3dFile').addEventListener('change', (e) => {
+        const f = e.target.files && e.target.files[0];
+        if (!f) return;
+        const rdr = new FileReader();
+        rdr.onload = () => {
+          mesh3dRefDataUrl = rdr.result;
+          $('mesh3dRefPreview').src = mesh3dRefDataUrl;
+          $('mesh3dRefPreview').classList.remove('hidden');
+          $('mesh3dDropHint').classList.add('hidden');
+        };
+        rdr.readAsDataURL(f);
+      });
+    }
+
+    if ($('btnGen3d')) {
+      $('btnGen3d').addEventListener('click', async () => {
+        if (!mesh3dRefDataUrl) {
+          $('mesh3dTimingLine').textContent = 'Select a reference image first';
+          return;
+        }
+        const btn = $('btnGen3d');
+        btn.disabled = true;
+        $('mesh3dTimingLine').textContent = 'Generating 3D mesh on GPU...';
+        try {
+          const res = await apiFetch('/v1/3d/generations', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({
+              image: mesh3dRefDataUrl,
+              resolution: parseInt($('mesh3dRes').value, 10) || 512,
+              steps: parseInt($('mesh3dSteps').value, 10) || 12,
+              guidance: parseFloat($('mesh3dGuidance').value) || 7.5,
+              seed: parseInt($('mesh3dSeed').value, 10) || 42,
+              generate_texture: $('mesh3dTex').checked,
+              output_format: $('mesh3dFmt').value || 'glb',
+            }),
+          });
+          const data = await res.json();
+          if (!res.ok) throw new Error(data.error || ('HTTP ' + res.status));
+          let bytes;
+          if (data.url) {
+            const meshRes = await apiFetch(data.url);
+            if (!meshRes.ok) throw new Error('Mesh download failed: HTTP ' + meshRes.status);
+            bytes = new Uint8Array(await meshRes.arrayBuffer());
+          } else {
+            const b64 = data.data && data.data[0] && data.data[0].b64_json;
+            const binStr = atob(b64);
+            bytes = new Uint8Array(binStr.length);
+            for (let i = 0; i < binStr.length; i++) bytes[i] = binStr.charCodeAt(i);
+          }
+          const fmt = $('mesh3dFmt').value || 'glb';
+          const blob = new Blob([bytes], { type: data.content_type || 'model/gltf-binary' });
+          const url = URL.createObjectURL(blob);
+          const dl = $('mesh3dDownload');
+          dl.href = url;
+          dl.download = 'rad_mesh.' + fmt;
+          dl.classList.remove('hidden');
+          if (fmt === 'glb') {
+            const v = ensureViewer3d();
+            if (v) v.loadGlb(bytes.buffer);
+          }
+          $('mesh3dHud').textContent = (data.arch || '3D') + ' · ' + fmtNum(data.vertices || 0) + ' verts · ' + fmtNum(data.faces || 0) + ' faces · ' + (data.elapsed_secs || 0).toFixed(2) + 's';
+          $('mesh3dTimingLine').textContent = 'Done in ' + (data.elapsed_secs || 0).toFixed(2) + 's (' + fmtNum(data.faces || 0) + ' tris)';
+        } catch (err) {
+          $('mesh3dTimingLine').textContent = 'Error: ' + err.message;
+        } finally {
+          btn.disabled = false;
+        }
+      });
+    }
+
+    if ($('btnGenVideo')) {
+      $('btnGenVideo').addEventListener('click', async () => {
+        const prompt = ($('videoPrompt').value || '').trim();
+        if (!prompt) return;
+        const btn = $('btnGenVideo');
+        btn.disabled = true;
+        $('videoTimingLine').textContent = 'Rendering video on GPU...';
+        try {
+          const [w, h] = ($('videoSize').value || '768x448').split('x').map((n) => parseInt(n, 10));
+          const body = {
+            prompt,
+            width: w,
+            height: h,
+            num_frames: parseInt($('videoFrames').value, 10) || 49,
+            steps: parseInt($('videoSteps').value, 10) || 4,
+            guidance: parseFloat($('videoGuidance').value) || 1.0,
+            turbo: $('videoTurbo').checked,
+            output_format: 'mp4',
+          };
+          const seedVal = ($('videoSeed').value || '').trim();
+          if (seedVal) body.seed = parseInt(seedVal, 10);
+          const refFile = $('videoRefInput').files && $('videoRefInput').files[0];
+          if (refFile) {
+            body.image = await new Promise((resolve) => {
+              const r = new FileReader();
+              r.onload = () => resolve(r.result);
+              r.readAsDataURL(refFile);
+            });
+          }
+          const res = await apiFetch('/v1/videos/generations', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify(body),
+          });
+          const data = await res.json();
+          if (!res.ok) throw new Error(data.error || ('HTTP ' + res.status));
+          let bytes;
+          if (data.url) {
+            const meshRes = await apiFetch(data.url);
+            if (!meshRes.ok) throw new Error('Mesh download failed: HTTP ' + meshRes.status);
+            bytes = new Uint8Array(await meshRes.arrayBuffer());
+          } else {
+            const b64 = data.data && data.data[0] && data.data[0].b64_json;
+            const binStr = atob(b64);
+            bytes = new Uint8Array(binStr.length);
+            for (let i = 0; i < binStr.length; i++) bytes[i] = binStr.charCodeAt(i);
+          }
+          const url = URL.createObjectURL(new Blob([bytes], { type: 'video/mp4' }));
+          $('videoPlaceholder').classList.add('hidden');
+          $('videoPreview').src = url;
+          $('videoPreview').classList.remove('hidden');
+          $('videoDownload').href = url;
+          $('videoDownload').classList.remove('hidden');
+          $('videoTimingLine').textContent = (data.variant || 'video') + ' · DiT ' + (data.dit_secs || 0).toFixed(1) + 's · VAE ' + (data.vae_secs || 0).toFixed(1) + 's · total ' + (data.elapsed_secs || 0).toFixed(1) + 's';
+        } catch (err) {
+          $('videoTimingLine').textContent = 'Error: ' + err.message;
+        } finally {
+          btn.disabled = false;
+        }
+      });
+    }
   }
 
   async function init() {
@@ -1298,6 +1450,12 @@
       if (boot.image_model) {
         $('imgPill').classList.remove('hidden');
         $('imgName').textContent = boot.image_model;
+      }
+      if (boot.video_model && $('videoModelLabel')) {
+        $('videoModelLabel').textContent = boot.video_model;
+      }
+      if (boot.mesh3d_model && $('mesh3dModelLabel')) {
+        $('mesh3dModelLabel').textContent = boot.mesh3d_model;
       }
       if (state.authRequired) {
         $('btnAuthKey').classList.remove('hidden');

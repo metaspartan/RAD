@@ -8,6 +8,7 @@ pub(crate) enum ModelModality {
     Image,
     Video,
     Audio,
+    ThreeD,
 }
 
 impl ModelModality {
@@ -17,6 +18,7 @@ impl ModelModality {
             ModelModality::Image => "image",
             ModelModality::Video => "video",
             ModelModality::Audio => "audio",
+            ModelModality::ThreeD => "3d",
         }
     }
 }
@@ -36,6 +38,39 @@ pub(crate) struct ModelAliasEntry {
 }
 
 pub(crate) const MODEL_REGISTRY: &[ModelAliasEntry] = &[
+    ModelAliasEntry {
+        name: "trellis-2",
+        aliases: &["trellis2", "trellis", "trellis-2-4b"],
+        modality: ModelModality::ThreeD,
+        repo: "Comfy-Org/TRELLIS.2",
+        files: &[
+            "clip_vision/dino_v3_vit_l.safetensors",
+            "diffusion_models/trellis_2_bf16.safetensors",
+            "vae/trellis_2_shape_vae_bf16.safetensors",
+            "vae/trellis_2_texture_vae_bf16.safetensors",
+        ],
+        primary_file: Some("diffusion_models/trellis_2_bf16.safetensors"),
+        companion_repo: None,
+        companion_dir: None,
+        prefer_q8: true,
+        description: "Microsoft TRELLIS.2-4B O-Voxel Image-to-3D with full PBR materials (ComfyUI safetensors)",
+    },
+    ModelAliasEntry {
+        name: "direct3d-v3",
+        aliases: &["direct3d", "d3dv3", "direct3d-v3-512"],
+        modality: ModelModality::ThreeD,
+        repo: "wushuang98/Direct3D-V3",
+        files: &[
+            "model_index.json",
+            "shape_transformers_512/config.json",
+            "shape_transformers_512/model.safetensors",
+        ],
+        primary_file: Some("shape_transformers_512"),
+        companion_repo: None,
+        companion_dir: None,
+        prefer_q8: true,
+        description: "Direct3D-V3 Latent-Free Voxel SDF Diffusion Transformer (512/1024/1536)",
+    },
     ModelAliasEntry {
         name: "z-image-turbo",
         aliases: &["zimage", "z-image", "zimage-turbo", "z-image-turbo:q8"],

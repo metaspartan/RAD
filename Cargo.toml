@@ -8,6 +8,7 @@ members = [
     "crates/rad-core",
     "crates/rad-image",
     "crates/rad-video",
+    "crates/rad-3d",
     "crates/rad-audio",
     "crates/rad-cluster",
     "crates/rad-train",

@@ -855,9 +855,10 @@ impl Ltx25DiT {
                     ops::rad_vec_add(s, d_vtmod.ptr as *const f32, blk.v_sst.ptr as *const f32, vb, (v_nmod * v_dim) as i32);
                     ops_ext::rad_llm_rmsnorm(s, vx, d_vones.ptr as *const f32, vn, v_dim as i32, v_seq as i32, eps, 0.0);
                     ops_ext::rad_flux_adaln_mod(s, vn, vb, vn, v_dim as i32, v_seq as i32, eps, 3);
-                    blk.v_attn1.q.matmul(s, vn, self.buf_xq.ptr, vq, v_seq)?;
-                    blk.v_attn1.k.matmul(s, vn, self.buf_xq.ptr, vk, v_seq)?;
-                    blk.v_attn1.v.matmul(s, vn, self.buf_xq.ptr, vv, v_seq)?;
+                    ops::rad_quantize_q8_1(s, vn, self.buf_xq.ptr, v_dim as i32, v_seq as i32);
+                    blk.v_attn1.q.matmul_prequant(s, self.buf_xq.ptr, vn, vq, v_seq)?;
+                    blk.v_attn1.k.matmul_prequant(s, self.buf_xq.ptr, vn, vk, v_seq)?;
+                    blk.v_attn1.v.matmul_prequant(s, self.buf_xq.ptr, vn, vv, v_seq)?;
                     ops_ext::rad_llm_rmsnorm(s, vq, blk.v_attn1.qn.ptr as *const f32, vq, v_dim as i32, v_seq as i32, eps, 0.0);
                     ops_ext::rad_llm_rmsnorm(s, vk, blk.v_attn1.kn.ptr as *const f32, vk, v_dim as i32, v_seq as i32, eps, 0.0);
                     ops_ext::rad_flux_qk_norm_rope(s, vq, vk, std::ptr::null(), std::ptr::null(), d_vc.ptr as *const f32, d_vs.ptr as *const f32, v_seq as i32, v_nh as i32, v_dh as i32, -2.0);
@@ -880,9 +881,10 @@ impl Ltx25DiT {
                             ops::rad_vec_add(s, datm.ptr as *const f32, a_sst.ptr as *const f32, ab, (a_nmod * a_dim) as i32);
                             ops_ext::rad_llm_rmsnorm(s, ax, d_aones.ptr as *const f32, an, a_dim as i32, a_len as i32, eps, 0.0);
                             ops_ext::rad_flux_adaln_mod(s, an, ab, an, a_dim as i32, a_len as i32, eps, 3);
-                            a1.q.matmul(s, an, self.buf_xq.ptr, aq, a_len)?;
-                            a1.k.matmul(s, an, self.buf_xq.ptr, ak, a_len)?;
-                            a1.v.matmul(s, an, self.buf_xq.ptr, av, a_len)?;
+                            ops::rad_quantize_q8_1(s, an, self.buf_xq.ptr, a_dim as i32, a_len as i32);
+                            a1.q.matmul_prequant(s, self.buf_xq.ptr, an, aq, a_len)?;
+                            a1.k.matmul_prequant(s, self.buf_xq.ptr, an, ak, a_len)?;
+                            a1.v.matmul_prequant(s, self.buf_xq.ptr, an, av, a_len)?;
                             ops_ext::rad_llm_rmsnorm(s, aq, a1.qn.ptr as *const f32, aq, a_dim as i32, a_len as i32, eps, 0.0);
                             ops_ext::rad_llm_rmsnorm(s, ak, a1.kn.ptr as *const f32, ak, a_dim as i32, a_len as i32, eps, 0.0);
                             ops_ext::rad_flux_qk_norm_rope(s, aq, ak, std::ptr::null(), std::ptr::null(), ac.ptr as *const f32, as_.ptr as *const f32, a_len as i32, a_nh as i32, a_dh as i32, -2.0);

@@ -16,13 +16,16 @@ use tokio_stream::wrappers::UnboundedReceiverStream;
 use crate::audio_api::{openai_audio_generations, openai_audio_speech};
 use crate::handlers::{chat_completions, cors_and_req_id, health, models};
 use crate::image_api::{comfy_view, openai_images_generations};
+use crate::mesh3d_api::{openai_3d_generations, view_3d_mesh};
 use crate::models_hub::MODEL_REGISTRY;
 use crate::types::{check_auth_keys, check_key_str, AppState};
 use crate::ui_state::UiRuntimeSettings;
+use crate::video_cluster::openai_videos_generations;
 
 const UI_HTML: &str = include_str!("../assets/ui/index.html");
 const UI_CSS: &str = include_str!("../assets/ui/app.css");
 const UI_JS: &str = include_str!("../assets/ui/app.js");
+const UI_VIEWER3D_JS: &str = include_str!("../assets/ui/viewer3d.js");
 
 #[derive(Deserialize, Default)]
 pub(crate) struct UiAuthQuery {
@@ -70,6 +73,17 @@ async fn ui_js() -> impl IntoResponse {
     )
 }
 
+async fn ui_viewer3d_js() -> impl IntoResponse {
+    (
+        StatusCode::OK,
+        [
+            (header::CONTENT_TYPE, HeaderValue::from_static("application/javascript; charset=utf-8")),
+            (header::CACHE_CONTROL, HeaderValue::from_static("no-cache")),
+        ],
+        UI_VIEWER3D_JS,
+    )
+}
+
 async fn ui_bootstrap(State(st): State<Arc<AppState>>) -> impl IntoResponse {
     Json(json!({
         "engine": "rad",
@@ -82,6 +96,9 @@ async fn ui_bootstrap(State(st): State<Arc<AppState>>) -> impl IntoResponse {
         "image_model": st.image_worker.as_ref().map(|w| w.model_id.clone()),
         "audio_model": st.audio_worker.as_ref().map(|w| w.model_id.clone()),
         "video_loaded": st.video_worker.is_some(),
+        "video_model": st.video_worker.as_ref().map(|w| w.model_id.clone()),
+        "mesh3d_loaded": st.mesh3d_worker.is_some(),
+        "mesh3d_model": st.mesh3d_worker.as_ref().map(|w| w.model_id.clone()),
         "vision_enabled": st.vision_enabled,
         "spec_enabled": st.spec_enabled,
         "spec_mode": st.spec_mode,
@@ -420,6 +437,7 @@ pub(crate) fn build_ui_router(state: Arc<AppState>) -> Router {
         .route("/", get(ui_index))
         .route("/app.css", get(ui_css))
         .route("/app.js", get(ui_js))
+        .route("/viewer3d.js", get(ui_viewer3d_js))
         .route("/api/ui/bootstrap", get(ui_bootstrap))
         .route("/api/ui/snapshot", get(ui_snapshot))
         .route("/api/ui/events", get(ui_events))
@@ -433,6 +451,9 @@ pub(crate) fn build_ui_router(state: Arc<AppState>) -> Router {
         .route("/v1/models", get(models))
         .route("/v1/chat/completions", post(chat_completions))
         .route("/v1/images/generations", post(openai_images_generations))
+        .route("/v1/videos/generations", post(openai_videos_generations))
+        .route("/v1/3d/generations", post(openai_3d_generations))
+        .route("/v1/3d/view/:id", get(view_3d_mesh))
         .route("/v1/audio/speech", post(openai_audio_speech))
         .route("/v1/audio/generations", post(openai_audio_generations))
         .route("/view", get(comfy_view))

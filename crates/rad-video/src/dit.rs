@@ -503,7 +503,7 @@ pub fn unpatchify_3d(patches: &[f32], c: usize, f: usize, h: usize, w: usize, pt
     out
 }
 
-fn gpu_total_mem_bytes() -> usize {
+pub(crate) fn gpu_total_mem_bytes() -> usize {
     let mut free_b = 0usize;
     let mut total_b = 0usize;
     unsafe {

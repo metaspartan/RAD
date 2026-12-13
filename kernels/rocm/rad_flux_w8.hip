@@ -15,6 +15,9 @@ struct RocmW8Entry {
     int8_t* w;
     float* sw;
     int n_grp;
+    int n;
+    int k;
+    int is_q8;
 };
 
 static std::unordered_map<const void*, RocmW8Entry> g_rocm_q4_i8_cache;
@@ -1101,8 +1104,20 @@ extern "C" __global__ void rocm_gemm_w8a8_wmma128_vae_chw_k(
 static bool g_rocm_q4_i8_full = false;
 
 static bool rocm_get_w_as_i8(hipStream_t s, const uint8_t* w, int n, int k, bool is_q8, RocmW8Entry& out) {
+    int q8f = is_q8 ? 1 : 0;
     auto it = g_rocm_q4_i8_cache.find(w);
-    if (it != g_rocm_q4_i8_cache.end()) { out = it->second; return true; }
+    if (it != g_rocm_q4_i8_cache.end()) {
+        if (it->second.n == n && it->second.k == k && it->second.is_q8 == q8f) {
+            out = it->second;
+            return true;
+        }
+        size_t old_bytes = (size_t)it->second.n * (size_t)it->second.k + (size_t)it->second.n * (size_t)it->second.n_grp * sizeof(float);
+        if (it->second.w) (void)hipFree(it->second.w);
+        if (it->second.sw) (void)hipFree(it->second.sw);
+        if (g_rocm_q4_i8_bytes >= old_bytes) g_rocm_q4_i8_bytes -= old_bytes;
+        else g_rocm_q4_i8_bytes = 0;
+        g_rocm_q4_i8_cache.erase(it);
+    }
     int n_grp = ((k & 255) == 0) ? (k >> 8) : 1;
     size_t w_bytes = (size_t)n * (size_t)k;
     size_t s_elems = (size_t)n * (size_t)n_grp;
@@ -1132,7 +1147,7 @@ static bool rocm_get_w_as_i8(hipStream_t s, const uint8_t* w, int n, int k, bool
                     if (is_q8) rocm_dequant_q8_0_to_i8_k<<<n, 128, 0, s>>>(w, wi8, sw, n, k);
                     else rocm_dequant_q4_soa_to_i8_k<<<n, 128, 0, s>>>(w, wi8, sw, n, k);
                 }
-                out = RocmW8Entry{wi8, sw, n_grp};
+                out = RocmW8Entry{wi8, sw, n_grp, n, k, q8f};
                 g_rocm_q4_i8_cache[w] = out;
                 g_rocm_q4_i8_bytes += w_bytes + s_bytes;
                 return true;
@@ -1157,7 +1172,7 @@ static bool rocm_get_w_as_i8(hipStream_t s, const uint8_t* w, int n, int k, bool
         if (is_q8) rocm_dequant_q8_0_to_i8_k<<<n, 128, 0, s>>>(w, g_rocm_tmp_wi8, g_rocm_tmp_sw, n, k);
         else rocm_dequant_q4_soa_to_i8_k<<<n, 128, 0, s>>>(w, g_rocm_tmp_wi8, g_rocm_tmp_sw, n, k);
     }
-    out = RocmW8Entry{g_rocm_tmp_wi8, g_rocm_tmp_sw, n_grp};
+    out = RocmW8Entry{g_rocm_tmp_wi8, g_rocm_tmp_sw, n_grp, n, k, q8f};
     return true;
 }
 
@@ -1401,7 +1416,7 @@ int rad_rocm_vae_conv2d_w8a8_ex(hipStream_t s, const float* x, const float* weig
         if (hipMalloc(&wi8, (size_t)cout * k_pad) != hipSuccess) return 0;
         if (hipMalloc(&sw, (size_t)cout * sizeof(float)) != hipSuccess) { (void)hipFree(wi8); return 0; }
         rocm_vae_pack_w_i8_k<<<cout, 128, 0, s>>>(weight, wi8, sw, cout, k_raw, k_pad);
-        we = RocmW8Entry{wi8, sw, 1};
+        we = RocmW8Entry{wi8, sw, 1, 0, 0, 0};
         g_rocm_vae_wi8_cache[weight] = we;
     }
     static size_t vae_strip_budget = 0;
@@ -1471,7 +1486,7 @@ int rad_rocm_gemm_q4_w8a8(hipStream_t s, const uint8_t* W, const void* Xq, float
     RocmW8Entry we;
     if (cap) {
         auto it = g_rocm_q4_i8_cache.find(W);
-        if (it != g_rocm_q4_i8_cache.end()) {
+        if (it != g_rocm_q4_i8_cache.end() && it->second.n == n && it->second.k == k && it->second.is_q8 == 0) {
             we = it->second;
         } else {
             int n_grp = ((k & 255) == 0) ? (k >> 8) : 1;
@@ -1480,7 +1495,7 @@ int rad_rocm_gemm_q4_w8a8(hipStream_t s, const uint8_t* W, const void* Xq, float
             if (w_bytes > g_rocm_tmp_wi8_cap || s_elems > g_rocm_tmp_sw_cap || !g_rocm_tmp_wi8 || !g_rocm_tmp_sw) return 0;
             if (n_grp > 1) rocm_dequant_q4_soa_to_i8_g256_k<<<n, 128, 0, s>>>(W, g_rocm_tmp_wi8, g_rocm_tmp_sw, n, k);
             else rocm_dequant_q4_soa_to_i8_k<<<n, 128, 0, s>>>(W, g_rocm_tmp_wi8, g_rocm_tmp_sw, n, k);
-            we = RocmW8Entry{g_rocm_tmp_wi8, g_rocm_tmp_sw, n_grp};
+            we = RocmW8Entry{g_rocm_tmp_wi8, g_rocm_tmp_sw, n_grp, n, k, 0};
         }
         if ((size_t)B * (size_t)k > g_rocm_tmp_xi8_cap || (size_t)B * (size_t)we.n_grp > g_rocm_tmp_sx_cap) return 0;
         return rad_rocm_gemm_w8a8_exec(s, we, Xq, Y, n, k, B);
@@ -1500,7 +1515,7 @@ int rad_rocm_gemm_q8_w8a8(hipStream_t s, const uint8_t* W, const void* Xq, float
     RocmW8Entry we;
     if (cap) {
         auto it = g_rocm_q4_i8_cache.find(W);
-        if (it != g_rocm_q4_i8_cache.end()) {
+        if (it != g_rocm_q4_i8_cache.end() && it->second.n == n && it->second.k == k && it->second.is_q8 == 1) {
             we = it->second;
         } else {
             int n_grp = ((k & 255) == 0) ? (k >> 8) : 1;
@@ -1509,7 +1524,7 @@ int rad_rocm_gemm_q8_w8a8(hipStream_t s, const uint8_t* W, const void* Xq, float
             if (w_bytes > g_rocm_tmp_wi8_cap || s_elems > g_rocm_tmp_sw_cap || !g_rocm_tmp_wi8 || !g_rocm_tmp_sw) return 0;
             if (n_grp > 1) rocm_dequant_q8_0_to_i8_g256_k<<<n, 128, 0, s>>>(W, g_rocm_tmp_wi8, g_rocm_tmp_sw, n, k);
             else rocm_dequant_q8_0_to_i8_k<<<n, 128, 0, s>>>(W, g_rocm_tmp_wi8, g_rocm_tmp_sw, n, k);
-            we = RocmW8Entry{g_rocm_tmp_wi8, g_rocm_tmp_sw, n_grp};
+            we = RocmW8Entry{g_rocm_tmp_wi8, g_rocm_tmp_sw, n_grp, n, k, 1};
         }
         if ((size_t)B * (size_t)k > g_rocm_tmp_xi8_cap || (size_t)B * (size_t)we.n_grp > g_rocm_tmp_sx_cap) return 0;
         return rad_rocm_gemm_w8a8_exec(s, we, Xq, Y, n, k, B);

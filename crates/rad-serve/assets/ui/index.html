@@ -93,6 +93,8 @@
       <button class="tab active" data-tab="requests">Requests <span class="t-cnt" id="cntReqs">0</span></button>
       <button class="tab" data-tab="slots">Slots <span class="t-cnt" id="cntSlots">0/1</span></button>
       <button class="tab" data-tab="studio">Studio</button>
+      <button class="tab" data-tab="video">Video</button>
+      <button class="tab" data-tab="3d">3D</button>
       <button class="tab" data-tab="models">Models <span class="t-cnt" id="cntModels">0</span></button>
       <button class="tab" data-tab="hardware">Hardware <span class="t-cnt" id="cntGpus">1 GPU</span></button>
       <button class="tab" data-tab="settings">Settings</button>
@@ -244,6 +246,104 @@
           <div class="flux-foot">
             <span id="fluxTimingLine">Idle</span>
             <a id="fluxDownload" class="btn-line hidden" download="rad_flux3.png">Download PNG</a>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <section class="panel" id="tab-video">
+      <div class="studio-split">
+        <div class="studio-col">
+          <div class="sec-head">
+            <span class="sec-title">VIDEO GENERATION</span>
+            <span class="sec-sub" id="videoModelLabel">Not loaded</span>
+          </div>
+          <div class="flux-form">
+            <textarea id="videoPrompt" class="inp-area" rows="4" placeholder="Describe a cinematic shot for MiniMax-H3, Wan 2.2, or LTX-2.5..."></textarea>
+            <div class="flux-row">
+              <select id="videoSize" class="sel">
+                <option value="1280x736">1280 x 736 (720p)</option>
+                <option value="768x448" selected>768 x 448 (480p)</option>
+                <option value="832x480">832 x 480 (Wan2.2)</option>
+              </select>
+              <label class="lbl-num">Frames <input id="videoFrames" class="inp-num" type="number" min="17" max="121" step="8" value="49"></label>
+              <label class="lbl-num">Steps <input id="videoSteps" class="inp-num" type="number" min="1" max="50" value="4"></label>
+              <label class="lbl-num">Guidance <input id="videoGuidance" class="inp-num" type="number" step="0.5" min="0" max="15" value="1.0"></label>
+              <label class="lbl-num">Seed <input id="videoSeed" class="inp-num" type="number" placeholder="auto"></label>
+            </div>
+            <div class="flux-row">
+              <label class="lbl-num">I2V Ref <input id="videoRefInput" type="file" accept="image/*"></label>
+              <label class="lbl-num"><input id="videoTurbo" type="checkbox" checked> Turbo</label>
+              <button class="btn-solid" id="btnGenVideo">Generate Video</button>
+            </div>
+          </div>
+          <div class="flux-foot">
+            <span id="videoTimingLine">Idle</span>
+            <a id="videoDownload" class="btn-line hidden" download="rad_video.mp4">Download MP4</a>
+          </div>
+        </div>
+        <div class="studio-col">
+          <div class="sec-head">
+            <span class="sec-title">PREVIEW</span>
+            <span class="sec-sub">/v1/videos/generations</span>
+          </div>
+          <div class="flux-canvas" id="videoStage">
+            <div class="empty" id="videoPlaceholder">Generated MP4 video and DiT / VAE timings appear here.</div>
+            <video id="videoPreview" class="hidden rad-vid" controls autoplay loop playsinline></video>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <section class="panel" id="tab-3d">
+      <div class="studio-split">
+        <div class="studio-col">
+          <div class="sec-head">
+            <span class="sec-title">3D MESH GENERATION</span>
+            <span class="sec-sub" id="mesh3dModelLabel">Not loaded</span>
+          </div>
+          <div class="flux-form">
+            <div class="drop3d" id="drop3dZone">
+              <input id="mesh3dFile" type="file" accept="image/*">
+              <img id="mesh3dRefPreview" class="hidden rad-ref3d" alt="3D reference">
+              <div id="mesh3dDropHint" class="empty">Select or drop a reference image for TRELLIS.2 or Direct3D-V3</div>
+            </div>
+            <div class="flux-row">
+              <select id="mesh3dRes" class="sel">
+                <option value="512" selected>512^3</option>
+                <option value="1024">1024^3</option>
+              </select>
+              <select id="mesh3dFmt" class="sel">
+                <option value="glb" selected>GLB (PBR)</option>
+                <option value="obj">OBJ</option>
+              </select>
+              <label class="lbl-num">Steps <input id="mesh3dSteps" class="inp-num" type="number" min="1" max="50" value="12"></label>
+              <label class="lbl-num">CFG <input id="mesh3dGuidance" class="inp-num" type="number" step="0.5" min="0" max="15" value="7.5"></label>
+              <label class="lbl-num">Seed <input id="mesh3dSeed" class="inp-num" type="number" value="42"></label>
+            </div>
+            <div class="flux-row">
+              <label class="lbl-num"><input id="mesh3dTex" type="checkbox" checked> PBR Texture</label>
+              <button class="btn-solid" id="btnGen3d">Generate 3D Mesh</button>
+            </div>
+          </div>
+          <div class="flux-foot">
+            <span id="mesh3dTimingLine">Idle</span>
+            <a id="mesh3dDownload" class="btn-line hidden" download="rad_mesh.glb">Download Mesh</a>
+          </div>
+        </div>
+        <div class="studio-col">
+          <div class="sec-head">
+            <span class="sec-title">INTERACTIVE WEBGL2 VIEWPORT</span>
+            <div class="view3d-modes">
+              <button class="btn-line v3d-mode active" data-v3d-mode="0">PBR</button>
+              <button class="btn-line v3d-mode" data-v3d-mode="1">Clay</button>
+              <button class="btn-line v3d-mode" data-v3d-mode="2">Normals</button>
+              <button class="btn-line v3d-mode" data-v3d-mode="3">Wire</button>
+            </div>
+          </div>
+          <div class="flux-canvas view3d-wrap">
+            <canvas id="viewer3dCanvas" class="viewer3d-canvas"></canvas>
+            <div class="view3d-hud" id="mesh3dHud">Drag to orbit · Scroll to zoom</div>
           </div>
         </div>
       </div>
@@ -431,6 +531,7 @@
   </div>
 </div>
 
+<script src="/viewer3d.js"></script>
 <script src="/app.js"></script>
 </body>
 </html>

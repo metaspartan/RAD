@@ -202,4 +202,15 @@ RAD_API int rad_wo_conv_res_q4_0_sudot4() { return 1; }
 RAD_API int rad_wo_conv_res_q4_batch_snap() { return 1; }
 RAD_API int rad_wo_conv_res_q4_tree() { return 1; }
 RAD_API int rad_wo_conv_res_q8_tree() { return 1; }
+RAD_API int rad_3d_gelu() { return 1; }
+RAD_API int rad_3d_layernorm_adaln() { return 1; }
+RAD_API int rad_3d_qk_rmsnorm_rope3d() { return 1; }
+RAD_API int rad_3d_rope2d() { return 1; }
+RAD_API int rad_3d_sparse_gather() { return 1; }
+RAD_API int rad_3d_sparse_conv3d() { return 1; }
+RAD_API int rad_3d_varlen_attn() { return 1; }
+RAD_API int rad_3d_conv3d_dense() { return 1; }
+RAD_API int rad_3d_channel_ln_silu() { return 1; }
+RAD_API int rad_3d_pixel_shuffle3d() { return 1; }
+RAD_API int rad_3d_strided_gated_add() { return 1; }
 }

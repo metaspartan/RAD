@@ -1877,6 +1877,21 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "f8dcc9c7d52a811697d2151c701e0d08956f92b0e24136cf4cf27b57a6a0d9bf"
 
 [[package]]
+name = "rad-3d"
+version = "0.77.2"
+dependencies = [
+ "anyhow",
+ "base64 0.22.1",
+ "image",
+ "rad-core",
+ "rad-gguf",
+ "rad-hip",
+ "rayon",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
 name = "rad-audio"
 version = "0.77.2"
 dependencies = [
@@ -1996,6 +2011,7 @@ dependencies = [
  "axum",
  "base64 0.22.1",
  "futures-util",
+ "rad-3d",
  "rad-audio",
  "rad-cluster",
  "rad-core",

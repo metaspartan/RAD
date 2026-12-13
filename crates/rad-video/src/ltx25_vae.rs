@@ -93,6 +93,8 @@ struct LtxResBlock {
     conv1: LtxConv3d,
     conv2: LtxConv3d,
     skip: Option<LtxConv3d>,
+    ones_in: DevBuf,
+    ones_out: DevBuf,
 }
 
 impl LtxResBlock {
@@ -114,23 +116,21 @@ impl LtxResBlock {
         } else {
             None
         };
-        Ok(Self {
-            conv1: LtxConv3d::load(src, &c1, causal)?,
-            conv2: LtxConv3d::load(src, &c2, causal)?,
-            skip,
-        })
+        let conv1 = LtxConv3d::load(src, &c1, causal)?;
+        let conv2 = LtxConv3d::load(src, &c2, causal)?;
+        let ones_in = upload_f32(&vec![1.0f32; conv1.cin])?;
+        let ones_out = upload_f32(&vec![1.0f32; conv2.cout])?;
+        Ok(Self { conv1, conv2, skip, ones_in, ones_out })
     }
 
     fn forward_frames(&self, s: HipStream, frames: Vec<DevBuf>, h: usize, w: usize) -> Result<Vec<DevBuf>> {
         let cin = self.conv1.cin;
         let cout = self.conv2.cout;
-        let ones_in = upload_f32(&vec![1.0f32; cin])?;
-        let ones_out = upload_f32(&vec![1.0f32; cout])?;
         let mut h1 = Vec::with_capacity(frames.len());
         for f in &frames {
             let b = dev_alloc(cin * h * w * 4)?;
             unsafe {
-                ops_ext::rad_vae_rmsnorm_silu(s, f.ptr as *const f32, ones_in.ptr as *const f32, b.ptr as *mut f32, cin as i32, h as i32, w as i32, 1);
+                ops_ext::rad_vae_rmsnorm_silu(s, f.ptr as *const f32, self.ones_in.ptr as *const f32, b.ptr as *mut f32, cin as i32, h as i32, w as i32, 1);
             }
             h1.push(b);
         }
@@ -138,7 +138,7 @@ impl LtxResBlock {
         for f in &mut h2 {
             let b = dev_alloc(cout * h * w * 4)?;
             unsafe {
-                ops_ext::rad_vae_rmsnorm_silu(s, f.ptr as *const f32, ones_out.ptr as *const f32, b.ptr as *mut f32, cout as i32, h as i32, w as i32, 1);
+                ops_ext::rad_vae_rmsnorm_silu(s, f.ptr as *const f32, self.ones_out.ptr as *const f32, b.ptr as *mut f32, cout as i32, h as i32, w as i32, 1);
             }
             *f = b;
         }

@@ -332,6 +332,7 @@ pub(crate) struct AppState {
     pub(crate) workers: Vec<WorkerHandle>,
     pub(crate) image_worker: Option<Arc<crate::image_api::ImageWorker>>,
     pub(crate) video_worker: Option<crate::video_cluster::VideoWorkerHandle>,
+    pub(crate) mesh3d_worker: Option<crate::mesh3d_api::Mesh3DWorkerHandle>,
     pub(crate) audio_worker: Option<crate::audio_api::AudioWorkerHandle>,
     pub(crate) cluster: Option<Arc<rad_cluster::ClusterRuntime>>,
     pub(crate) arch_kind: rad_core::ArchKind,

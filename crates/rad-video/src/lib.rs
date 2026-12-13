@@ -325,8 +325,10 @@ impl H3VideoPipeline {
         let (backend, text_enc) = match arch {
             VideoArch::Wan22 => {
                 let dit = Wan22DiT::load(dit_path, prefer_q4, lora_spec)?;
+                let allow_dual = crate::dit::gpu_total_mem_bytes() >= (40usize << 30)
+                    || std::env::var("RAD_WAN22_FORCE_DUAL").map(|v| v == "1").unwrap_or(false);
                 let low_dit = match detect_wan22_low_path(dit_path) {
-                    Some(lp) => {
+                    Some(lp) if allow_dual => {
                         let low_lora = detect_wan22_low_lora(lora_spec);
                         let is_high_specific = lora_spec
                             .map(|s| s.to_ascii_lowercase().contains("high"))
@@ -337,6 +339,13 @@ impl H3VideoPipeline {
                             None => lora_spec,
                         };
                         Some(Wan22DiT::load(&lp, prefer_q4, eff_low_lora)?)
+                    }
+                    Some(lp) => {
+                        eprintln!(
+                            "[rad-video] skipping dual-MoE low_dit {} to fit GPU VRAM (<40 GB; set RAD_WAN22_FORCE_DUAL=1 to override)",
+                            lp.display()
+                        );
+                        None
                     }
                     None => None,
                 };

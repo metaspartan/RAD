@@ -532,8 +532,7 @@ impl Wan22DiT {
                 let mod2 = bmod.add(3 * dim) as *const f32;
                 let gate2 = bmod.add(5 * dim) as *const f32;
 
-                ops_ext::rad_flux_adaln_mod_q8(s, x_ptr, mod1, norm_ptr, std::ptr::null_mut(), dim as i32, seq_len as i32, eps, 0, 0);
-                ops::rad_quantize_q8_1(s, norm_ptr, self.buf_xq.ptr, dim as i32, seq_len as i32);
+                ops_ext::rad_flux_adaln_mod_q8(s, x_ptr, mod1, norm_ptr, self.buf_xq.ptr, dim as i32, seq_len as i32, eps, 0, 1);
                 blk.sa_q.matmul_prequant(s, self.buf_xq.ptr, norm_ptr, q_ptr, seq_len)?;
                 blk.sa_k.matmul_prequant(s, self.buf_xq.ptr, norm_ptr, k_ptr, seq_len)?;
                 blk.sa_v.matmul_prequant(s, self.buf_xq.ptr, norm_ptr, v_ptr, seq_len)?;
@@ -544,16 +543,16 @@ impl Wan22DiT {
                 blk.sa_o.matmul(s, attn_ptr, self.buf_xq.ptr, norm_ptr, seq_len)?;
                 ops_ext::rad_flux_gated_res_add(s, x_ptr, norm_ptr, std::ptr::null(), gate1, dim as i32, seq_len as i32);
 
-                ops_ext::rad_flux_adaln_mod_q8(s, x_ptr, blk.norm3_mod.ptr as *const f32, norm_ptr, std::ptr::null_mut(), dim as i32, seq_len as i32, eps, 0, 0);
-                blk.ca_q.matmul(s, norm_ptr, self.buf_xq.ptr, q_ptr, seq_len)?;
+                ops_ext::rad_flux_adaln_mod_q8(s, x_ptr, blk.norm3_mod.ptr as *const f32, norm_ptr, self.buf_xq.ptr, dim as i32, seq_len as i32, eps, 0, 1);
+                blk.ca_q.matmul_prequant(s, self.buf_xq.ptr, norm_ptr, q_ptr, seq_len)?;
                 ops_ext::rad_llm_rmsnorm(s, q_ptr, blk.ca_qn.ptr as *const f32, q_ptr, dim as i32, seq_len as i32, eps, 0.0);
                 let (ref ck, ref cv) = self.txt_kv_cache[li];
                 ops_ext::rad_flux_cross_attn(s, q_ptr, ck.ptr as *const f32, cv.ptr as *const f32, attn_ptr, seq_len as i32, txt_len as i32, nh as i32, dh as i32, 0);
                 blk.ca_o.matmul(s, attn_ptr, self.buf_xq.ptr, norm_ptr, seq_len)?;
                 ops::rad_vec_add(s, x_ptr, norm_ptr, x_ptr, (seq_len * dim) as i32);
 
-                ops_ext::rad_flux_adaln_mod_q8(s, x_ptr, mod2, norm_ptr, std::ptr::null_mut(), dim as i32, seq_len as i32, eps, 0, 0);
-                blk.ffn_in.matmul(s, norm_ptr, self.buf_xq.ptr, ff_ptr, seq_len)?;
+                ops_ext::rad_flux_adaln_mod_q8(s, x_ptr, mod2, norm_ptr, self.buf_xq.ptr, dim as i32, seq_len as i32, eps, 0, 1);
+                blk.ffn_in.matmul_prequant(s, self.buf_xq.ptr, norm_ptr, ff_ptr, seq_len)?;
                 ops_ext::rad_flux_vec_op(s, ff_ptr, std::ptr::null(), ff_ptr, (seq_len * ffn) as i32, 1);
                 blk.ffn_out.matmul(s, ff_ptr, self.buf_xq.ptr, norm_ptr, seq_len)?;
                 ops_ext::rad_flux_gated_res_add(s, x_ptr, norm_ptr, std::ptr::null(), gate2, dim as i32, seq_len as i32);
@@ -563,9 +562,9 @@ impl Wan22DiT {
         unsafe {
             ops::rad_vec_add(s, self.buf_temb.ptr as *const f32, self.head_mod.ptr as *const f32, hmod, dim as i32);
             ops::rad_vec_add(s, self.buf_temb.ptr as *const f32, (self.head_mod.ptr as *const f32).add(dim), hmod.add(dim), dim as i32);
-            ops_ext::rad_flux_adaln_mod_q8(s, x_ptr, hmod as *const f32, norm_ptr, std::ptr::null_mut(), dim as i32, seq_len as i32, eps, 0, 0);
+            ops_ext::rad_flux_adaln_mod_q8(s, x_ptr, hmod as *const f32, norm_ptr, self.buf_xq.ptr, dim as i32, seq_len as i32, eps, 0, 1);
         }
-        self.head_proj.matmul(s, norm_ptr, self.buf_xq.ptr, d_out.ptr as *mut f32, seq_len)?;
+        self.head_proj.matmul_prequant(s, self.buf_xq.ptr, norm_ptr, d_out.ptr as *mut f32, seq_len)?;
         Ok(())
     }
 

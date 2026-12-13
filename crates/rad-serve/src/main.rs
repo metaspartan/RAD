@@ -5,6 +5,7 @@ mod tp_serve;
 mod grammar;
 mod handlers;
 mod image_api;
+mod mesh3d_api;
 mod metrics;
 mod mflash_hook;
 mod models_hub;
@@ -63,6 +64,10 @@ pub(crate) struct CliOpts {
     pub(crate) loopcd_ref: Option<String>,
     pub(crate) image_model: Option<String>,
     pub(crate) video_model: Option<String>,
+    pub(crate) mesh3d_model: Option<String>,
+    pub(crate) mesh3d_dino: Option<String>,
+    pub(crate) mesh3d_resolution: usize,
+    pub(crate) mesh3d_no_texture: bool,
     pub(crate) lipsync_model: Option<String>,
     pub(crate) lipsync_video: Option<String>,
     pub(crate) lipsync_audio: Option<String>,
@@ -316,7 +321,7 @@ pub(crate) fn parse_cli() -> anyhow::Result<CliOpts> {
     let mut idx = 0usize;
     if let Some(first) = args.first() {
         match first.as_str() {
-            "serve" | "run" | "imagine" | "video" | "lipsync" | "audio" | "speak" | "music" | "cluster" | "bench" | "info" => {
+            "serve" | "run" | "imagine" | "video" | "3d" | "lipsync" | "audio" | "speak" | "music" | "cluster" | "bench" | "info" => {
                 cmd = first.clone();
                 idx = 1;
             }
@@ -348,6 +353,10 @@ pub(crate) fn parse_cli() -> anyhow::Result<CliOpts> {
     let mut lora = std::env::var("RAD_LORA").ok();
     let mut image_model = std::env::var("RAD_IMAGE_MODEL").ok();
     let mut video_model = std::env::var("RAD_VIDEO_MODEL").ok();
+    let mut mesh3d_model = std::env::var("RAD_3D_MODEL").ok();
+    let mut mesh3d_dino = std::env::var("RAD_3D_DINO").ok();
+    let mut mesh3d_resolution = 512usize;
+    let mut mesh3d_no_texture = false;
     let mut lipsync_model = std::env::var("RAD_LIPSYNC_MODEL").ok();
     let mut lipsync_video: Option<String> = None;
     let mut lipsync_audio: Option<String> = None;
@@ -519,6 +528,21 @@ pub(crate) fn parse_cli() -> anyhow::Result<CliOpts> {
             "--video-model" => {
                 idx += 1;
                 video_model = Some(args.get(idx).cloned().ok_or_else(|| anyhow::anyhow!("missing --video-model value"))?);
+            }
+            "--mesh3d-model" | "--3d-model" => {
+                idx += 1;
+                mesh3d_model = Some(args.get(idx).cloned().ok_or_else(|| anyhow::anyhow!("missing --mesh3d-model value"))?);
+            }
+            "--mesh3d-dino" | "--3d-dino" => {
+                idx += 1;
+                mesh3d_dino = Some(args.get(idx).cloned().ok_or_else(|| anyhow::anyhow!("missing --mesh3d-dino value"))?);
+            }
+            "--mesh3d-resolution" | "--3d-res" => {
+                idx += 1;
+                mesh3d_resolution = args.get(idx).ok_or_else(|| anyhow::anyhow!("missing --mesh3d-resolution value"))?.parse()?;
+            }
+            "--no-texture" => {
+                mesh3d_no_texture = true;
             }
             "--lipsync-model" => {
                 idx += 1;
@@ -810,6 +834,11 @@ pub(crate) fn parse_cli() -> anyhow::Result<CliOpts> {
                     audio_model = Some(resolved.path);
                 }
             }
+            models_hub::ModelModality::ThreeD => {
+                if mesh3d_model.is_none() {
+                    mesh3d_model = Some(resolved.path);
+                }
+            }
             models_hub::ModelModality::Llm => {
                 if !model_explicit {
                     model = resolved.path;
@@ -967,6 +996,10 @@ pub(crate) fn parse_cli() -> anyhow::Result<CliOpts> {
         loopcd_ref,
         image_model,
         video_model,
+        mesh3d_model,
+        mesh3d_dino,
+        mesh3d_resolution,
+        mesh3d_no_texture,
         lipsync_model,
         lipsync_video,
         lipsync_audio,
@@ -1245,6 +1278,10 @@ async fn async_main() -> anyhow::Result<()> {
 
     if opts.cmd == "video" {
         return video_cluster::run_video_cli(&opts);
+    }
+
+    if opts.cmd == "3d" {
+        return mesh3d_api::run_mesh3d_cli(&opts);
     }
 
     if opts.cmd == "lipsync" {
@@ -1671,8 +1708,9 @@ async fn async_main() -> anyhow::Result<()> {
         );
     }
 
-    let load_llm = opts.model_explicit || (opts.image_model.is_none() && opts.video_model.is_none() && opts.audio_model.is_none());
+    let load_llm = opts.model_explicit || (opts.image_model.is_none() && opts.video_model.is_none() && opts.mesh3d_model.is_none() && opts.audio_model.is_none());
     let video_worker = video_cluster::spawn_video_worker(&opts)?;
+    let mesh3d_worker = mesh3d_api::spawn_mesh3d_worker(&opts)?;
     let cluster = if opts.cluster_enabled {
         let joins: Vec<String> = opts
             .cluster_join
@@ -1955,6 +1993,7 @@ async fn async_main() -> anyhow::Result<()> {
         workers,
         image_worker,
         video_worker,
+        mesh3d_worker,
         audio_worker,
         cluster,
         arch_kind,
@@ -2000,6 +2039,10 @@ async fn async_main() -> anyhow::Result<()> {
         .route("/v1/messages", post(anthropic_messages)).route("/v1/messages/count_tokens", post(anthropic_count_tokens))
         .route("/v1/images/generations", post(openai_images_generations)).route("/v1/images/edits", post(openai_images_generations))
         .route("/v1/videos/generations", post(video_cluster::openai_videos_generations))
+        .route("/v1/3d/generations", post(mesh3d_api::openai_3d_generations))
+        .route("/v1/3d/view/:id", get(mesh3d_api::view_3d_mesh))
+        .route("/fal-ai/trellis-2", post(mesh3d_api::openai_3d_generations))
+        .route("/fal-ai/direct3d-v3", post(mesh3d_api::openai_3d_generations))
         .route("/v1/audio/speech", post(audio_api::openai_audio_speech))
         .route("/v1/audio/generations", post(audio_api::openai_audio_generations)).route("/v1/audio/music", post(audio_api::openai_audio_generations))
         .route("/v1/audio/voices", get(audio_api::audio_voices_endpoint))

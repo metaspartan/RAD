@@ -1175,6 +1175,16 @@ textarea:focus, input:focus, select:focus { border-color: var(--mint); }
 .modal-err { color: var(--rose); font-size: 11.5px; margin-top: 6px; font-family: var(--mono); }
 .modal-btns { display: flex; justify-content: flex-end; margin-top: 12px; }
 
+.rad-vid { width: 100%; height: 100%; max-height: 460px; object-fit: contain; background: #000; }
+.drop3d { border: 1px dashed var(--line-hi); padding: 14px; display: flex; flex-direction: column; align-items: center; gap: 10px; background: var(--bg-2); min-height: 150px; justify-content: center; }
+.rad-ref3d { max-height: 180px; max-width: 100%; object-fit: contain; border: 1px solid var(--line); }
+.view3d-wrap { position: relative; min-height: 440px; padding: 0; overflow: hidden; }
+.viewer3d-canvas { width: 100%; height: 440px; display: block; cursor: grab; }
+.viewer3d-canvas:active { cursor: grabbing; }
+.view3d-modes { display: flex; gap: 6px; }
+.v3d-mode.active { border-color: var(--mint); color: var(--mint); }
+.view3d-hud { position: absolute; left: 10px; bottom: 10px; font-family: var(--mono); font-size: 11px; color: var(--ink-2); background: rgba(9, 10, 12, 0.78); padding: 4px 8px; border: 1px solid var(--line); pointer-events: none; }
+
 @media (max-width: 1120px) {
   .hero { grid-template-columns: 1fr; gap: 22px; }
   .req-grid, .sub-split, .studio-split, .slot-cols { grid-template-columns: 1fr; }

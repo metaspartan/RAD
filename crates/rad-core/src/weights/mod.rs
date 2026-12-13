@@ -321,8 +321,13 @@ impl WeightSource {
                     let (s2_t, s2_b) = st.tensor_bytes(&format!("{prefix}.weight_scale_2"))?;
                     let s2 = dequant::decode_st_to_f32(&s2_t.dtype, s2_b).first().copied().unwrap_or(1.0);
                     dequant::dequant_nvfp4_st_to_f32(bytes, s1_b, s2, t.shape[0], t.shape[1] * 2)
-                } else if (t.dtype == "I8" || t.dtype == "F8_E4M3") && t.shape.len() == 2 && st.has_tensor(&format!("{prefix}.weight_scale")) {
-                    let (sc_t, sc_b) = st.tensor_bytes(&format!("{prefix}.weight_scale"))?;
+                } else if (t.dtype == "I8" || t.dtype == "F8_E4M3") && t.shape.len() == 2 && (st.has_tensor(&format!("{prefix}.weight_scale")) || st.has_tensor(&format!("{prefix}.scale_weight"))) {
+                    let sk = if st.has_tensor(&format!("{prefix}.weight_scale")) {
+                        format!("{prefix}.weight_scale")
+                    } else {
+                        format!("{prefix}.scale_weight")
+                    };
+                    let (sc_t, sc_b) = st.tensor_bytes(&sk)?;
                     let n_out = t.shape[0];
                     let n_in = t.shape[1];
                     if t.dtype == "F8_E4M3" && (sc_t.dtype == "U8" || sc_t.dtype == "F8_E8M0") && (n_in % 32) == 0 && sc_b.len() == n_out * (n_in / 32) {
@@ -348,6 +353,17 @@ impl WeightSource {
                                 for r in 0..n_out {
                                     let row = &mut raw[r * n_in..(r + 1) * n_in];
                                     for c in 0..n_in { row[c] *= sc[c]; }
+                                }
+                            }
+                            let cq_key = format!("{prefix}.comfy_quant");
+                            if st.has_tensor(&cq_key) {
+                                if let Ok((_, cq_b)) = st.tensor_bytes(&cq_key) {
+                                    if let Ok(meta) = serde_json::from_slice::<serde_json::Value>(cq_b) {
+                                        if meta.get("convrot").and_then(|v| v.as_bool()).unwrap_or(false) {
+                                            let gs = meta.get("convrot_groupsize").and_then(|v| v.as_u64()).unwrap_or(256) as usize;
+                                            apply_convrot_hadamard_rows(&mut raw, n_out, n_in, gs);
+                                        }
+                                    }
                                 }
                             }
                             raw
@@ -681,7 +697,8 @@ impl WeightSource {
                 }
                 let (t, bytes) = st.tensor_bytes(weight_name)?;
                 let prefix = weight_name.strip_suffix(".weight").unwrap_or(weight_name);
-                if merge_lora_f32 || ((t.dtype == "I8" || t.dtype == "F8_E4M3") && t.shape.len() == 2 && st.has_tensor(&format!("{prefix}.weight_scale")) && !st.has_tensor(&format!("{prefix}.weight_scale_2"))) {
+                let has_comfy_scale = st.has_tensor(&format!("{prefix}.weight_scale")) || st.has_tensor(&format!("{prefix}.scale_weight"));
+                if merge_lora_f32 || ((t.dtype == "I8" || t.dtype == "F8_E4M3") && t.shape.len() == 2 && has_comfy_scale && !st.has_tensor(&format!("{prefix}.weight_scale_2"))) {
                     let sh = self.tensor_shape(weight_name)?;
                     let n_out = sh[0];
                     let n_in: usize = sh[1..].iter().product();
@@ -690,7 +707,7 @@ impl WeightSource {
                     if !extra_lora.is_empty() {
                         if let Some(lr) = lora {
                             let mut no_lora_vals = dequant::decode_st_to_f32(&t.dtype, bytes);
-                            if (t.dtype == "I8" || t.dtype == "F8_E4M3") && t.shape.len() == 2 && st.has_tensor(&format!("{prefix}.weight_scale")) {
+                            if (t.dtype == "I8" || t.dtype == "F8_E4M3") && t.shape.len() == 2 && has_comfy_scale {
                                 let _ = lr;
                                 extra_lora.clear();
                             } else {
@@ -1850,4 +1867,43 @@ pub fn upload_bytes(bytes: &[u8]) -> Result<DevBuf> {
 pub fn upload_f32(vals: &[f32]) -> Result<DevBuf> {
     let raw = unsafe { std::slice::from_raw_parts(vals.as_ptr() as *const u8, vals.len() * 4) };
     upload_bytes(raw)
+}
+
+fn apply_convrot_hadamard_rows(data: &mut [f32], n_out: usize, n_in: usize, group_size: usize) {
+    if group_size < 4 || !group_size.is_power_of_two() || (group_size.trailing_zeros() & 1) != 0 || (n_in % group_size) != 0 || data.len() < n_out * n_in {
+        return;
+    }
+    let n_thr = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(4).min(16).max(1);
+    let rows_per = (n_out + n_thr - 1) / n_thr;
+    std::thread::scope(|sc| {
+        for chunk in data[..n_out * n_in].chunks_mut(rows_per * n_in) {
+            sc.spawn(move || {
+                for row in chunk.chunks_exact_mut(n_in) {
+                    for grp in row.chunks_exact_mut(group_size) {
+                        let mut stride = 1usize;
+                        while stride < group_size {
+                            let step = stride * 4;
+                            let mut i = 0usize;
+                            while i < group_size {
+                                for j in 0..stride {
+                                    let p = i + j;
+                                    let a = grp[p];
+                                    let b = grp[p + stride];
+                                    let c = grp[p + 2 * stride];
+                                    let d = grp[p + 3 * stride];
+                                    let s = a + b + c + d;
+                                    grp[p] = 0.5 * (s - 2.0 * d);
+                                    grp[p + stride] = 0.5 * (s - 2.0 * c);
+                                    grp[p + 2 * stride] = 0.5 * (s - 2.0 * b);
+                                    grp[p + 3 * stride] = 0.5 * (s - 2.0 * a);
+                                }
+                                i += step;
+                            }
+                            stride = step;
+                        }
+                    }
+                }
+            });
+        }
+    });
 }
