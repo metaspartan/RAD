@@ -1,6 +1,7 @@
 use std::collections::HashMap;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 use axum::extract::{Path as AxPath, State};
 use axum::http::{header, HeaderValue, StatusCode};
 use axum::response::IntoResponse;
@@ -11,6 +12,7 @@ use serde::Deserialize;
 use tokio::sync::{mpsc, oneshot};
 
 use crate::types::AppState;
+use crate::ui_state::UiTelemetry;
 use crate::CliOpts;
 
 pub(crate) struct Mesh3DJob {
@@ -25,31 +27,201 @@ pub(crate) struct Mesh3DWorkerHandle {
     pub(crate) cache: Arc<Mutex<HashMap<String, (Vec<u8>, &'static str)>>>,
 }
 
-pub(crate) fn spawn_mesh3d_worker(opts: &CliOpts) -> anyhow::Result<Option<Mesh3DWorkerHandle>> {
+fn infer_mesh3d_label(path: &Path) -> String {
+    let base = if path.is_dir() {
+        path
+    } else {
+        path.parent().unwrap_or(Path::new("."))
+    };
+    let lower = path.to_string_lossy().to_ascii_lowercase();
+    if base.join("shape_transformers_512").is_dir() || lower.contains("direct3d") {
+        "Direct3DV3".to_string()
+    } else {
+        "Trellis2".to_string()
+    }
+}
+
+pub(crate) fn spawn_mesh3d_worker(
+    opts: &CliOpts,
+    ui: Arc<UiTelemetry>,
+    start_standby: bool,
+) -> anyhow::Result<Option<Mesh3DWorkerHandle>> {
     let Some(ref mpath) = opts.mesh3d_model else {
         return Ok(None);
     };
-    let t0 = std::time::Instant::now();
-    let pipe = Mesh3DPipeline::load(
-        Path::new(mpath),
-        opts.mesh3d_dino.as_deref().map(Path::new),
-        opts.vae.as_deref().map(Path::new),
-        opts.prefer_q4,
-    )?;
-    let model_id = format!("{:?}", pipe.arch);
-    eprintln!(
-        "rad-3d {:?} pipeline ready in {:.2}s (q4={})",
-        pipe.arch,
-        t0.elapsed().as_secs_f64(),
-        opts.prefer_q4
-    );
+    let model_path = PathBuf::from(mpath);
+    let dino_path = opts.mesh3d_dino.as_ref().map(PathBuf::from);
+    let vae_path = opts.vae.as_ref().map(PathBuf::from);
+    let prefer_q4 = opts.prefer_q4;
+    let init_label = infer_mesh3d_label(&model_path);
     let (tx, mut rx) = mpsc::unbounded_channel::<Mesh3DJob>();
+    let (init_tx, init_rx) = std::sync::mpsc::channel::<anyhow::Result<String>>();
     std::thread::spawn(move || {
-        while let Some(job) = rx.blocking_recv() {
-            let res = pipe.generate(&job.req).map_err(|e| format!("{e:#}"));
-            let _ = job.tx.send(res);
+        let mut model_id = init_label;
+        let mut pipe: Option<Mesh3DPipeline> = if start_standby {
+            ui.set_mesh3d_model_id(model_id.clone());
+            ui.set_mesh3d_resident(false);
+            ui.push_log(
+                "info",
+                "memory",
+                format!("3D model ready in standby (smart VRAM swap): {model_id}"),
+            );
+            let _ = init_tx.send(Ok(model_id.clone()));
+            None
+        } else {
+            ui.set_mesh3d_loading(true);
+            let _ = ui.acquire_vram_owner(5, 180_000);
+            let t0 = Instant::now();
+            match Mesh3DPipeline::load(
+                &model_path,
+                dino_path.as_deref(),
+                vae_path.as_deref(),
+                prefer_q4,
+            ) {
+                Ok(p) => {
+                    model_id = format!("{:?}", p.arch);
+                    eprintln!(
+                        "rad-3d {:?} pipeline ready in {:.2}s (q4={})",
+                        p.arch,
+                        t0.elapsed().as_secs_f64(),
+                        prefer_q4
+                    );
+                    ui.set_mesh3d_model_id(model_id.clone());
+                    ui.set_mesh3d_resident(true);
+                    let _ = init_tx.send(Ok(model_id.clone()));
+                    Some(p)
+                }
+                Err(e) => {
+                    ui.set_mesh3d_loading(false);
+                    ui.release_vram_owner(5);
+                    let _ = init_tx.send(Err(e));
+                    return;
+                }
+            }
+        };
+        let mut last_active = Instant::now();
+        loop {
+            let job = match rx.try_recv() {
+                Ok(j) => Some(j),
+                Err(tokio::sync::mpsc::error::TryRecvError::Disconnected) => break,
+                Err(tokio::sync::mpsc::error::TryRecvError::Empty) => None,
+            };
+            if let Some(job) = job {
+                if pipe.is_none() {
+                    ui.set_mesh3d_loading(true);
+                    let was_other = ui.is_llm_resident()
+                        || ui.is_image_resident()
+                        || ui.is_audio_resident()
+                        || ui.is_video_resident();
+                    if !ui.acquire_vram_owner(5, 180_000) {
+                        ui.set_mesh3d_loading(false);
+                        let _ = job.tx.send(Err("timed out waiting for GPU VRAM".to_string()));
+                        continue;
+                    }
+                    if was_other {
+                        std::thread::sleep(Duration::from_millis(150));
+                    }
+                    let t0 = Instant::now();
+                    match Mesh3DPipeline::load(
+                        &model_path,
+                        dino_path.as_deref(),
+                        vae_path.as_deref(),
+                        prefer_q4,
+                    ) {
+                        Ok(p) => {
+                            model_id = format!("{:?}", p.arch);
+                            ui.set_mesh3d_model_id(model_id.clone());
+                            ui.set_mesh3d_resident(true);
+                            ui.push_log(
+                                "info",
+                                "memory",
+                                format!("{model_id} loaded on demand in {:.2}s", t0.elapsed().as_secs_f64()),
+                            );
+                            pipe = Some(p);
+                        }
+                        Err(e) => {
+                            ui.set_mesh3d_loading(false);
+                            ui.release_vram_owner(5);
+                            ui.push_log("error", "memory", format!("{model_id} load failed: {e:#}"));
+                            let _ = job.tx.send(Err(format!("{e:#}")));
+                            continue;
+                        }
+                    }
+                }
+                ui.on_mesh3d_start(job.req.resolution);
+                let res = pipe.as_ref().unwrap().generate(&job.req).map_err(|e| format!("{e:#}"));
+                match &res {
+                    Ok(r) => ui.on_mesh3d_finish(&model_id, r.vertices, r.faces, r.elapsed_secs),
+                    Err(e) => ui.on_mesh3d_error(e),
+                }
+                last_active = Instant::now();
+                let _ = job.tx.send(res);
+                if ui.has_mesh3d_unload_pending() && pipe.take().is_some() {
+                    let _ = ui.take_mesh3d_unload();
+                    rad_core::clear_gpu_caches();
+                    ui.set_mesh3d_resident(false);
+                    ui.release_vram_owner(5);
+                    ui.push_log("info", "memory", format!("{model_id} yielded VRAM"));
+                }
+                continue;
+            }
+            let rt = ui.get_settings();
+            let should_unload = ui.take_mesh3d_unload()
+                || (pipe.is_some()
+                    && rt.smart_unload_enabled
+                    && last_active.elapsed().as_secs() >= rt.idle_unload_secs.max(15));
+            if should_unload && pipe.take().is_some() {
+                rad_core::clear_gpu_caches();
+                ui.set_mesh3d_resident(false);
+                ui.release_vram_owner(5);
+                ui.push_log("info", "memory", format!("{model_id} unloaded to standby"));
+            }
+            if ui.take_mesh3d_load() && pipe.is_none() {
+                ui.set_mesh3d_loading(true);
+                let was_other = ui.is_llm_resident()
+                    || ui.is_image_resident()
+                    || ui.is_audio_resident()
+                    || ui.is_video_resident();
+                if ui.acquire_vram_owner(5, 180_000) {
+                    if was_other {
+                        std::thread::sleep(Duration::from_millis(150));
+                    }
+                    let t0 = Instant::now();
+                    match Mesh3DPipeline::load(
+                        &model_path,
+                        dino_path.as_deref(),
+                        vae_path.as_deref(),
+                        prefer_q4,
+                    ) {
+                        Ok(p) => {
+                            model_id = format!("{:?}", p.arch);
+                            pipe = Some(p);
+                            last_active = Instant::now();
+                            ui.set_mesh3d_model_id(model_id.clone());
+                            ui.set_mesh3d_resident(true);
+                            ui.push_log(
+                                "info",
+                                "memory",
+                                format!("{model_id} loaded in {:.2}s", t0.elapsed().as_secs_f64()),
+                            );
+                        }
+                        Err(e) => {
+                            ui.set_mesh3d_loading(false);
+                            ui.release_vram_owner(5);
+                            ui.push_log("error", "memory", format!("{model_id} load failed: {e:#}"));
+                        }
+                    }
+                } else {
+                    ui.set_mesh3d_loading(false);
+                }
+            }
+            let sleep_ms = if pipe.is_some() { 25 } else { 200 };
+            std::thread::sleep(Duration::from_millis(sleep_ms));
         }
     });
+    let model_id = init_rx
+        .recv()
+        .map_err(|_| anyhow::anyhow!("3D worker exited during init"))??;
     Ok(Some(Mesh3DWorkerHandle {
         tx,
         model_id,

@@ -15,7 +15,7 @@ use tokio::sync::mpsc;
 use tokio_stream::wrappers::UnboundedReceiverStream;
 use crate::audio_api::{openai_audio_generations, openai_audio_speech};
 use crate::handlers::{chat_completions, cors_and_req_id, health, models};
-use crate::image_api::{comfy_view, openai_images_generations};
+use crate::image_api::{comfy_view, openai_images_edits, openai_images_generations};
 use crate::mesh3d_api::{openai_3d_generations, view_3d_mesh};
 use crate::models_hub::MODEL_REGISTRY;
 use crate::types::{check_auth_keys, check_key_str, AppState};
@@ -135,6 +135,7 @@ fn build_snapshot_json(st: &AppState, do_tick: bool) -> serde_json::Value {
     } else {
         0.0
     };
+    let mflashkv = st.ui.mflashkv_snapshot();
     json!({
         "version": env!("CARGO_PKG_VERSION"),
         "api_port": st.port,
@@ -147,6 +148,10 @@ fn build_snapshot_json(st: &AppState, do_tick: bool) -> serde_json::Value {
             "image_model_path": st.ui.image_model_path,
             "audio_model": st.audio_worker.as_ref().map(|w| w.model_id.clone()),
             "audio_model_path": st.ui.audio_model_path,
+            "video_model": st.video_worker.as_ref().map(|w| w.model_id.clone()),
+            "video_model_path": st.ui.video_model_path,
+            "mesh3d_model": st.mesh3d_worker.as_ref().map(|w| w.model_id.clone()),
+            "mesh3d_model_path": st.ui.mesh3d_model_path,
             "spec_enabled": st.spec_enabled,
             "spec_mode": st.spec_mode,
             "vision_enabled": st.vision_enabled,
@@ -160,6 +165,7 @@ fn build_snapshot_json(st: &AppState, do_tick: bool) -> serde_json::Value {
             "arch": st.ui.arch_meta,
         },
         "summary": summary,
+        "mflashkv": mflashkv,
         "counters": {
             "requests_ok": req_ok,
             "requests_err": req_err,
@@ -290,6 +296,18 @@ async fn ui_models(
                 "resident": st.ui.is_audio_resident(),
                 "loading": st.ui.is_audio_loading(),
             })),
+            "video": st.video_worker.as_ref().map(|w| json!({
+                "name": w.model_id,
+                "path": st.ui.video_model_path,
+                "resident": st.ui.is_video_resident(),
+                "loading": st.ui.is_video_loading(),
+            })),
+            "mesh3d": st.mesh3d_worker.as_ref().map(|w| json!({
+                "name": w.model_id,
+                "path": st.ui.mesh3d_model_path,
+                "resident": st.ui.is_mesh3d_resident(),
+                "loading": st.ui.is_mesh3d_loading(),
+            })),
         },
         "local": local,
         "catalog": catalog,
@@ -324,6 +342,14 @@ async fn ui_model_unload(
             st.ui.request_audio_unload();
             Json(json!({"ok": true, "target": "audio", "action": "unload"})).into_response()
         }
+        "video" => {
+            st.ui.request_video_unload();
+            Json(json!({"ok": true, "target": "video", "action": "unload"})).into_response()
+        }
+        "3d" | "mesh3d" => {
+            st.ui.request_mesh3d_unload();
+            Json(json!({"ok": true, "target": "mesh3d", "action": "unload"})).into_response()
+        }
         _ => (StatusCode::BAD_REQUEST, Json(json!({"error": "invalid target"}))).into_response(),
     }
 }
@@ -349,6 +375,14 @@ async fn ui_model_load(
         "audio" => {
             st.ui.request_audio_load();
             Json(json!({"ok": true, "target": "audio", "action": "load"})).into_response()
+        }
+        "video" => {
+            st.ui.request_video_load();
+            Json(json!({"ok": true, "target": "video", "action": "load"})).into_response()
+        }
+        "3d" | "mesh3d" => {
+            st.ui.request_mesh3d_load();
+            Json(json!({"ok": true, "target": "mesh3d", "action": "load"})).into_response()
         }
         _ => (StatusCode::BAD_REQUEST, Json(json!({"error": "invalid target"}))).into_response(),
     }
@@ -451,6 +485,7 @@ pub(crate) fn build_ui_router(state: Arc<AppState>) -> Router {
         .route("/v1/models", get(models))
         .route("/v1/chat/completions", post(chat_completions))
         .route("/v1/images/generations", post(openai_images_generations))
+        .route("/v1/images/edits", post(openai_images_edits))
         .route("/v1/videos/generations", post(openai_videos_generations))
         .route("/v1/3d/generations", post(openai_3d_generations))
         .route("/v1/3d/view/:id", get(view_3d_mesh))

@@ -20,7 +20,7 @@ rad-eval = { path = "../rad-eval" }
 rad-hip = { path = "../rad-hip" }
 rad-http = { path = "../rad-http" }
 base64 = "0.22"
-axum = { version = "0.7", features = ["ws"] }
+axum = { version = "0.7", features = ["ws", "multipart"] }
 tokio = { version = "1", features = ["full"] }
 tokio-stream = "0.1"
 futures-util = "0.3"

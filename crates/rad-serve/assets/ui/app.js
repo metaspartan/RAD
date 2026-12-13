@@ -459,9 +459,43 @@
     } else if (phase === 'imaging') {
       stEl.textContent = 'FLUX.3';
       stEl.title = '';
+    } else if (phase === 'video') {
+      stEl.textContent = 'Video';
+      stEl.title = 'Generating video on GPU';
+    } else if (phase === '3d') {
+      stEl.textContent = '3D Mesh';
+      stEl.title = 'Generating 3D mesh on GPU';
+    } else if (phase === 'audio') {
+      stEl.textContent = 'Audio';
+      stEl.title = 'Synthesizing audio on GPU';
     } else {
       stEl.textContent = phase.charAt(0).toUpperCase() + phase.slice(1);
       stEl.title = '';
+    }
+
+    if (m.video_model && $('videoModelLabel')) {
+      const vLd = !!sum.video_loading;
+      const vRes = sum.video_resident !== false;
+      $('videoModelLabel').textContent = m.video_model + ' · ' + (vLd ? 'loading...' : (vRes ? 'resident' : 'standby'));
+      const vBtn = $('btnVideoLoadCtl');
+      if (vBtn) {
+        vBtn.classList.remove('hidden');
+        vBtn.dataset.act = vRes ? 'unload' : 'load';
+        vBtn.textContent = vLd ? 'Loading...' : (vRes ? 'Unload' : 'Load');
+        vBtn.disabled = vLd;
+      }
+    }
+    if (m.mesh3d_model && $('mesh3dModelLabel')) {
+      const mLd = !!sum.mesh3d_loading;
+      const mRes = sum.mesh3d_resident !== false;
+      $('mesh3dModelLabel').textContent = m.mesh3d_model + ' · ' + (mLd ? 'loading...' : (mRes ? 'resident' : 'standby'));
+      const mBtn = $('btn3dLoadCtl');
+      if (mBtn) {
+        mBtn.classList.remove('hidden');
+        mBtn.dataset.act = mRes ? 'unload' : 'load';
+        mBtn.textContent = mLd ? 'Loading...' : (mRes ? 'Unload' : 'Load');
+        mBtn.disabled = mLd;
+      }
     }
 
     const decDisp = phase === 'generating'
@@ -572,10 +606,10 @@
       return;
     }
     tb.innerHTML = reqs.map((r) => {
-      const isImg = r.kind === 'image';
-      const isTool = !isImg && (r.finish_reason === 'tool_calls' || r.finish_reason === 'tool_use' || !!r.extra);
+      const isMedia = r.kind === 'image' || r.kind === 'video' || r.kind === '3d' || r.kind === 'audio';
+      const isTool = !isMedia && (r.finish_reason === 'tool_calls' || r.finish_reason === 'tool_use' || !!r.extra);
       const epShort = r.kind === 'messages' ? 'msg' : r.kind === 'responses' ? 'resp' : (r.kind || 'llm');
-      let typeLabel = isImg ? 'flux3' : epShort;
+      let typeLabel = r.kind === 'image' ? 'flux3' : epShort;
       let typeTitle = r.kind || 'llm';
       if (isTool && r.extra) {
         const parts = String(r.extra).split(', ').filter(Boolean);
@@ -587,19 +621,19 @@
         typeLabel = epShort + ' · tool';
         typeTitle = 'Tool call';
       }
-      const typeCls = isImg || isTool ? 'c-ochre' : 'c-slate';
+      const typeCls = r.kind === '3d' ? 'c-mint' : (isMedia || isTool ? 'c-ochre' : 'c-slate');
       const cachePct = r.prompt_tokens > 0 ? Math.round((r.cached_tokens * 100) / r.prompt_tokens) + '%' : '--';
       const decTitle = r.spec_avg_emit > 0 ? ('Spec emit ' + r.spec_avg_emit.toFixed(2) + 'x') : '';
       return '<tr>'
         + '<td class="c-dim">' + esc(fmtTime(r.ts_unix)) + '</td>'
         + '<td class="c-ink">' + esc(r.id) + '</td>'
         + '<td class="' + typeCls + '" title="' + esc(typeTitle) + '">' + esc(typeLabel) + '</td>'
-        + '<td class="num">' + (isImg ? '--' : fmtNum(r.prompt_tokens)) + '</td>'
-        + '<td class="num">' + (isImg ? '--' : esc(cachePct)) + '</td>'
-        + '<td class="num">' + (isImg ? esc(r.extra || '1 img') : fmtNum(r.output_tokens)) + '</td>'
+        + '<td class="num">' + (isMedia ? '--' : fmtNum(r.prompt_tokens)) + '</td>'
+        + '<td class="num">' + (isMedia ? '--' : esc(cachePct)) + '</td>'
+        + '<td class="num">' + (isMedia ? esc(r.extra || r.kind) : fmtNum(r.output_tokens)) + '</td>'
         + '<td class="num">' + esc(fmtMs(r.ttft_ms)) + '</td>'
-        + '<td class="num c-slate">' + (isImg ? '--' : Math.round(r.prefill_tps || 0).toLocaleString()) + '</td>'
-        + '<td class="num c-mint" title="' + esc(decTitle) + '">' + (isImg ? '--' : (r.decode_tps || 0).toFixed(1)) + '</td>'
+        + '<td class="num c-slate">' + (isMedia ? '--' : Math.round(r.prefill_tps || 0).toLocaleString()) + '</td>'
+        + '<td class="num c-mint" title="' + esc(decTitle) + '">' + (isMedia ? '--' : (r.decode_tps || 0).toFixed(1)) + '</td>'
         + '<td class="num">' + esc(fmtMs(r.duration_ms)) + '</td>'
         + '</tr>';
     }).join('');
@@ -674,6 +708,16 @@
     $('pcHits').textContent = fmtNum(cnt.prefix_cache_hits_total || 0);
     $('pcSaved').textContent = fmtNum(cnt.prefix_cache_tokens_saved_total || 0) + ' tok';
     $('pfChunk').textContent = String(m.prefill_chunk_size || 512);
+    const mf = snap.mflashkv || {};
+    if ($('mfBackend')) {
+      $('mfBackend').textContent = mf.enabled ? ((mf.backend || 'ram-4k').toUpperCase() + ' · ' + (mf.entries || 0) + ' snap') : 'Disabled';
+      $('mfPool').textContent = mf.enabled
+        ? (fmtBytes(mf.ram_used_bytes || 0) + ' / ' + fmtBytes(mf.ram_budget_bytes || 0)
+            + (mf.ssd_budget_bytes > 0 ? (' · SSD ' + fmtBytes(mf.ssd_used_bytes || 0)) : ''))
+        : '--';
+      $('mfHits').textContent = fmtNum(mf.hits || 0) + ' / ' + fmtNum(mf.lookahead_hits || 0);
+      $('mfBlocks').textContent = fmtNum(mf.blocks_read || 0) + ' / ' + fmtNum(mf.blocks_written || 0);
+    }
 
     $('imgPipeStatus').textContent = img.loaded
       ? (img.status === 'generating' ? 'Generating' : img.status === 'loading' ? 'Loading...' : img.status === 'standby' ? 'Standby' : 'Ready')
@@ -742,7 +786,11 @@
     if (arch.hc_mult > 1) caps.push(['Hyper-Conn', arch.hc_mult + '-stream']);
     if (arch.n_ple_layers) caps.push(['PLE', arch.n_ple_layers + 'L']);
     if (arch.n_mtp_layers) caps.push(['MTP Heads', String(arch.n_mtp_layers)]);
+    if (snap.mflashkv && snap.mflashkv.enabled) caps.push(['MFlashKV', (snap.mflashkv.backend || 'ram-4k').toUpperCase()]);
     if (m.image_model) caps.push(['Image', m.image_model]);
+    if (m.audio_model) caps.push(['Audio', m.audio_model]);
+    if (m.video_model) caps.push(['Video', m.video_model]);
+    if (m.mesh3d_model) caps.push(['3D', m.mesh3d_model]);
     $('featureChips').innerHTML = caps.map(([k, v]) =>
       '<span class="cap-item"><span class="c-dim">' + esc(k) + '</span><span class="c-ink">' + esc(v) + '</span></span>'
     ).join('');
@@ -859,6 +907,54 @@
         + '<div class="sec-sub">OpenAI /v1/images/generations · fal.ai · ComfyUI</div>'
         + '</div>');
     }
+    if (data.loaded && data.loaded.audio) {
+      const au = data.loaded.audio;
+      const isRes = sum.audio_resident !== undefined ? !!sum.audio_resident : (au.resident !== false);
+      const isLd = sum.audio_loading !== undefined ? !!sum.audio_loading : !!au.loading;
+      const stTxt = isLd ? 'audio loading...' : (isRes ? 'audio resident' : 'audio standby');
+      const stCls = isLd ? 'c-ochre' : (isRes ? 'c-slate' : 'c-dim');
+      const btnAct = isRes ? 'unload' : 'load';
+      const btnLbl = isLd ? 'Loading...' : (isRes ? 'Unload' : 'Load');
+      loaded.push('<div class="active-item">'
+        + '<div class="active-top"><span class="c-ink">' + esc(au.name) + '</span>'
+        + '<span class="inline-ctrls"><span class="' + stCls + '">' + stTxt + '</span>'
+        + '<button class="btn-line model-ctl" data-target="audio" data-act="' + btnAct + '"' + (isLd ? ' disabled' : '') + '>' + btnLbl + '</button></span></div>'
+        + '<div class="active-path">' + esc(au.path || '') + '</div>'
+        + '<div class="sec-sub">/v1/audio/speech · /v1/audio/generations · ' + fmtNum(au.sample_rate || 48000) + ' Hz</div>'
+        + '</div>');
+    }
+    if (data.loaded && data.loaded.video) {
+      const vd = data.loaded.video;
+      const isRes = sum.video_resident !== undefined ? !!sum.video_resident : (vd.resident !== false);
+      const isLd = sum.video_loading !== undefined ? !!sum.video_loading : !!vd.loading;
+      const stTxt = isLd ? 'video loading...' : (isRes ? 'video resident' : 'video standby');
+      const stCls = isLd ? 'c-ochre' : (isRes ? 'c-ochre' : 'c-dim');
+      const btnAct = isRes ? 'unload' : 'load';
+      const btnLbl = isLd ? 'Loading...' : (isRes ? 'Unload' : 'Load');
+      loaded.push('<div class="active-item">'
+        + '<div class="active-top"><span class="c-ink">' + esc(vd.name) + '</span>'
+        + '<span class="inline-ctrls"><span class="' + stCls + '">' + stTxt + '</span>'
+        + '<button class="btn-line model-ctl" data-target="video" data-act="' + btnAct + '"' + (isLd ? ' disabled' : '') + '>' + btnLbl + '</button></span></div>'
+        + '<div class="active-path">' + esc(vd.path || '') + '</div>'
+        + '<div class="sec-sub">/v1/videos/generations · T2V &amp; I2V</div>'
+        + '</div>');
+    }
+    if (data.loaded && data.loaded.mesh3d) {
+      const m3 = data.loaded.mesh3d;
+      const isRes = sum.mesh3d_resident !== undefined ? !!sum.mesh3d_resident : (m3.resident !== false);
+      const isLd = sum.mesh3d_loading !== undefined ? !!sum.mesh3d_loading : !!m3.loading;
+      const stTxt = isLd ? '3d loading...' : (isRes ? '3d resident' : '3d standby');
+      const stCls = isLd ? 'c-ochre' : (isRes ? 'c-mint' : 'c-dim');
+      const btnAct = isRes ? 'unload' : 'load';
+      const btnLbl = isLd ? 'Loading...' : (isRes ? 'Unload' : 'Load');
+      loaded.push('<div class="active-item">'
+        + '<div class="active-top"><span class="c-ink">' + esc(m3.name) + '</span>'
+        + '<span class="inline-ctrls"><span class="' + stCls + '">' + stTxt + '</span>'
+        + '<button class="btn-line model-ctl" data-target="mesh3d" data-act="' + btnAct + '"' + (isLd ? ' disabled' : '') + '>' + btnLbl + '</button></span></div>'
+        + '<div class="active-path">' + esc(m3.path || '') + '</div>'
+        + '<div class="sec-sub">/v1/3d/generations · TRELLIS.2 / Direct3D-V3 · GLB/OBJ</div>'
+        + '</div>');
+    }
     $('loadedModelsGrid').innerHTML = loaded.join('') || '<div class="empty">No active pipelines.</div>';
   }
 
@@ -871,10 +967,16 @@
     renderLoadedPipelines(data);
 
     $('localModelsTbody').innerHTML = local.length ? local.map((m) => {
-      const cls = m.modality === 'image' ? 'c-slate' : m.modality === 'drafter' ? 'c-ochre' : 'c-ink';
+      const cls = m.modality === 'image' ? 'c-slate' : m.modality === '3d' ? 'c-mint' : (m.modality === 'drafter' || m.modality === 'video') ? 'c-ochre' : 'c-ink';
       const cmd = m.modality === 'image'
         ? 'rad serve --image-model "' + m.path + '" --ui'
-        : 'rad serve -m "' + m.path + '" --ui';
+        : m.modality === '3d'
+          ? 'rad serve --mesh3d-model "' + m.path + '" --ui'
+          : m.modality === 'video'
+            ? 'rad serve --video-model "' + m.path + '" --ui'
+            : m.modality === 'audio'
+              ? 'rad serve --audio-model "' + m.path + '" --ui'
+              : 'rad serve -m "' + m.path + '" --ui';
       return '<tr>'
         + '<td class="c-ink">' + esc(m.name) + '</td>'
         + '<td class="' + cls + '">' + esc(m.modality) + '</td>'
@@ -1299,18 +1401,34 @@
     });
 
     let mesh3dRefDataUrl = null;
+    function loadMesh3dRefFile(f) {
+      if (!f) return;
+      const rdr = new FileReader();
+      rdr.onload = () => {
+        mesh3dRefDataUrl = rdr.result;
+        $('mesh3dRefPreview').src = mesh3dRefDataUrl;
+        $('mesh3dRefPreview').classList.remove('hidden');
+        $('mesh3dDropHint').classList.add('hidden');
+      };
+      rdr.readAsDataURL(f);
+    }
     if ($('mesh3dFile')) {
       $('mesh3dFile').addEventListener('change', (e) => {
-        const f = e.target.files && e.target.files[0];
-        if (!f) return;
-        const rdr = new FileReader();
-        rdr.onload = () => {
-          mesh3dRefDataUrl = rdr.result;
-          $('mesh3dRefPreview').src = mesh3dRefDataUrl;
-          $('mesh3dRefPreview').classList.remove('hidden');
-          $('mesh3dDropHint').classList.add('hidden');
-        };
-        rdr.readAsDataURL(f);
+        loadMesh3dRefFile(e.target.files && e.target.files[0]);
+      });
+    }
+    if ($('drop3dZone')) {
+      const dz = $('drop3dZone');
+      dz.addEventListener('dragover', (e) => {
+        e.preventDefault();
+        dz.classList.add('dragover');
+      });
+      dz.addEventListener('dragleave', () => dz.classList.remove('dragover'));
+      dz.addEventListener('drop', (e) => {
+        e.preventDefault();
+        dz.classList.remove('dragover');
+        const f = e.dataTransfer && e.dataTransfer.files && e.dataTransfer.files[0];
+        if (f) loadMesh3dRefFile(f);
       });
     }
 

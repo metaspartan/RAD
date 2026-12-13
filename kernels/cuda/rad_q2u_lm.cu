@@ -1980,4 +1980,135 @@ extern "C" int rad_cuda_qsa_gqa8_mma_dh256_smallq(
     }
     return 1;
 }
-extern "C" int rad_llm_moe_route_and_group(void*, const float*, int*, float*, int*, int*, int*, int*, int, int, int, float) { return 1; }
+__global__ void rad_cuda_moe_route_and_group_256_k(
+    const float* __restrict__ logits,
+    int* __restrict__ d_itop,
+    float* __restrict__ d_wtop,
+    int* __restrict__ d_act_exps,
+    int* __restrict__ d_exp_offsets,
+    int* __restrict__ d_exp_pairs,
+    int* __restrict__ d_n_act,
+    int n_exp, int topk, int b_cnt, float scale)
+{
+    int tid = threadIdx.x;
+    int wid = tid >> 5;
+    int lane = tid & 31;
+    __shared__ int s_cnt[256];
+    __shared__ int s_pos[256];
+    __shared__ int sm_itop[8][8];
+    __shared__ float sm_vtop[8][8];
+    __shared__ int sm_wa[8];
+    __shared__ int sm_wo[8];
+    s_cnt[tid] = 0;
+    __syncthreads();
+    if (wid < b_cnt) {
+        const float* lr = logits + (size_t)wid * (size_t)n_exp;
+        float s0 = (lane + 0 < n_exp) ? lr[lane + 0] : -1e30f;
+        float s1 = (lane + 32 < n_exp) ? lr[lane + 32] : -1e30f;
+        float s2 = (lane + 64 < n_exp) ? lr[lane + 64] : -1e30f;
+        float s3 = (lane + 96 < n_exp) ? lr[lane + 96] : -1e30f;
+        float s4 = (lane + 128 < n_exp) ? lr[lane + 128] : -1e30f;
+        float s5 = (lane + 160 < n_exp) ? lr[lane + 160] : -1e30f;
+        float s6 = (lane + 192 < n_exp) ? lr[lane + 192] : -1e30f;
+        float s7 = (lane + 224 < n_exp) ? lr[lane + 224] : -1e30f;
+        for (int k = 0; k < topk; ++k) {
+            float lv = s0; int li = lane;
+            if (s1 > lv) { lv = s1; li = lane + 32; }
+            if (s2 > lv) { lv = s2; li = lane + 64; }
+            if (s3 > lv) { lv = s3; li = lane + 96; }
+            if (s4 > lv) { lv = s4; li = lane + 128; }
+            if (s5 > lv) { lv = s5; li = lane + 160; }
+            if (s6 > lv) { lv = s6; li = lane + 192; }
+            if (s7 > lv) { lv = s7; li = lane + 224; }
+            float bv = lv; int bi = li;
+#pragma unroll
+            for (int off = 16; off > 0; off >>= 1) {
+                float ov = __shfl_xor_sync(0xffffffffu, bv, off);
+                int oi = __shfl_xor_sync(0xffffffffu, bi, off);
+                if (ov > bv || (ov == bv && oi < bi)) { bv = ov; bi = oi; }
+            }
+            if (lane == (bi & 31)) {
+                int wj = bi >> 5;
+                if (wj == 0) s0 = -1e30f;
+                else if (wj == 1) s1 = -1e30f;
+                else if (wj == 2) s2 = -1e30f;
+                else if (wj == 3) s3 = -1e30f;
+                else if (wj == 4) s4 = -1e30f;
+                else if (wj == 5) s5 = -1e30f;
+                else if (wj == 6) s6 = -1e30f;
+                else if (wj == 7) s7 = -1e30f;
+            }
+            if (lane == 0) {
+                sm_itop[wid][k] = bi;
+                sm_vtop[wid][k] = bv;
+                if (bi >= 0 && bi < n_exp) atomicAdd(&s_cnt[bi], 1);
+            }
+        }
+        __syncwarp();
+        float m0 = sm_vtop[wid][0];
+        float ev = (lane < topk) ? expf(sm_vtop[wid][lane] - m0) : 0.0f;
+        float ssum = ev;
+#pragma unroll
+        for (int off = 4; off > 0; off >>= 1) ssum += __shfl_xor_sync(0xffffffffu, ssum, off);
+        float inv = (ssum > 0.0f) ? (scale / ssum) : scale;
+        if (lane < topk) {
+            size_t ob = (size_t)wid * (size_t)topk + (size_t)lane;
+            d_itop[ob] = sm_itop[wid][lane];
+            d_wtop[ob] = ev * inv;
+        }
+    }
+    __syncthreads();
+    int c = (tid < n_exp) ? s_cnt[tid] : 0;
+    int act = (c > 0) ? 1 : 0;
+    int p_act = act, p_off = c;
+#pragma unroll
+    for (int off = 1; off < 32; off <<= 1) {
+        int va = __shfl_up_sync(0xffffffffu, p_act, off);
+        int vo = __shfl_up_sync(0xffffffffu, p_off, off);
+        if (lane >= off) { p_act += va; p_off += vo; }
+    }
+    if (lane == 31) { sm_wa[wid] = p_act; sm_wo[wid] = p_off; }
+    __syncthreads();
+    if (tid == 0) {
+        int sa = 0, so = 0;
+        for (int w = 0; w < 8; ++w) {
+            int ta = sm_wa[w], to = sm_wo[w];
+            sm_wa[w] = sa; sm_wo[w] = so;
+            sa += ta; so += to;
+        }
+        d_exp_offsets[sa] = so;
+        d_n_act[0] = sa;
+    }
+    __syncthreads();
+    if (act) {
+        int na_i = sm_wa[wid] + p_act - 1;
+        int of_i = sm_wo[wid] + p_off - c;
+        d_act_exps[na_i] = tid;
+        d_exp_offsets[na_i] = of_i;
+        s_pos[tid] = of_i;
+    }
+    __syncthreads();
+    int total_pairs = b_cnt * topk;
+    if (tid < total_pairs) {
+        int t = tid / topk;
+        int k = tid - t * topk;
+        int e = sm_itop[t][k];
+        if (e >= 0 && e < n_exp) {
+            int dst = atomicAdd(&s_pos[e], 1);
+            d_exp_pairs[dst] = tid;
+        }
+    }
+}
+
+extern "C" int rad_llm_moe_route_and_group(
+    void* s_v, const float* logits,
+    int* d_itop, float* d_wtop,
+    int* d_act_exps, int* d_exp_offsets, int* d_exp_pairs, int* d_n_act,
+    int n_exp, int topk, int b, float scale)
+{
+    if (b < 1 || b > 8 || n_exp < 1 || n_exp > 256 || topk < 1 || topk > 8) return 1;
+    rad_cuda_moe_route_and_group_256_k<<<dim3(1), dim3(256), 0, (cudaStream_t)s_v>>>(
+        logits, d_itop, d_wtop, d_act_exps, d_exp_offsets, d_exp_pairs, d_n_act,
+        n_exp, topk, b, scale);
+    return 0;
+}

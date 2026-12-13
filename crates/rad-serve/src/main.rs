@@ -1793,8 +1793,6 @@ async fn async_main() -> anyhow::Result<()> {
     }
 
     let load_llm = opts.model_explicit || (opts.image_model.is_none() && opts.video_model.is_none() && opts.mesh3d_model.is_none() && opts.audio_model.is_none());
-    let video_worker = video_cluster::spawn_video_worker(&opts)?;
-    let mesh3d_worker = mesh3d_api::spawn_mesh3d_worker(&opts)?;
     let cluster = if opts.cluster_enabled {
         let joins: Vec<String> = opts
             .cluster_join
@@ -1826,16 +1824,37 @@ async fn async_main() -> anyhow::Result<()> {
         idle_unload_secs: opts.idle_unload_secs.clamp(15, 86400),
         ..ui_state::UiRuntimeSettings::default()
     };
-    let vram_swap = opts.smart_unload || (load_llm && (opts.image_model.is_some() || opts.audio_model.is_some()));
+    let n_modalities = (load_llm as usize)
+        + (opts.image_model.is_some() as usize)
+        + (opts.audio_model.is_some() as usize)
+        + (opts.video_model.is_some() as usize)
+        + (opts.mesh3d_model.is_some() as usize);
+    let vram_swap = opts.smart_unload || n_modalities >= 2;
     let models_dir_for_img = models_dir.clone();
     let ui = Arc::new(ui_state::UiTelemetry::new(
         if load_llm { opts.model.clone() } else { String::new() },
-        opts.image_model.clone(), None, opts.audio_model.clone(),
-        models_dir, kv_cache_mode, arch_meta, opts.ctx, opts.max_seqs, "none", init_ui_settings, opts.ui_port, opts.ui_enabled,
+        opts.image_model.clone(),
+        None,
+        opts.audio_model.clone(),
+        opts.video_model.clone(),
+        opts.mesh3d_model.clone(),
+        models_dir,
+        kv_cache_mode,
+        arch_meta,
+        opts.ctx,
+        opts.max_seqs,
+        "none",
+        init_ui_settings,
+        opts.ui_port,
+        opts.ui_enabled,
     ));
     ui.set_vram_swap(vram_swap);
     let audio_standby = (load_llm || opts.image_model.is_some()) && vram_swap;
     let audio_worker = audio_api::spawn_audio_worker(&opts, ui.clone(), audio_standby)?;
+    let video_standby = (load_llm || opts.image_model.is_some() || opts.audio_model.is_some()) && vram_swap;
+    let video_worker = video_cluster::spawn_video_worker(&opts, ui.clone(), video_standby)?;
+    let mesh3d_standby = (load_llm || opts.image_model.is_some() || opts.audio_model.is_some() || opts.video_model.is_some()) && vram_swap;
+    let mesh3d_worker = mesh3d_api::spawn_mesh3d_worker(&opts, ui.clone(), mesh3d_standby)?;
 
     let mut image_worker: Option<Arc<ImageWorker>> = None;
     let mut fallback_tok_path: Option<String> = None;
@@ -2068,10 +2087,11 @@ async fn async_main() -> anyhow::Result<()> {
                         engine.reset();
                     }
                 }
+                let worker_prefill_chunk = opts.prefill_chunk_size;
                 let (ready_tx, ready_rx) = std::sync::mpsc::sync_channel::<()>(1);
                 std::thread::spawn(move || {
                     let _ = rad_hip::set_device(dev_id);
-                    run_standard_worker(engine, ubt, ubt_nodes, mtp, mtp_d, vision, image_tok_id, reload_spec, vg, sched_metrics, worker_ui, worker_model_name, job_rx, ready_tx, tp_coord);
+                    run_standard_worker(engine, ubt, ubt_nodes, mtp, mtp_d, vision, image_tok_id, reload_spec, vg, sched_metrics, worker_ui, worker_model_name, worker_prefill_chunk, job_rx, ready_tx, tp_coord);
                 });
                 let _ = ready_rx.recv();
             }
@@ -2160,7 +2180,7 @@ async fn async_main() -> anyhow::Result<()> {
         .route("/v1/chat/completions", post(chat_completions)).route("/v1/completions", post(completions))
         .route("/v1/responses", post(responses_http).get(responses_ws))
         .route("/v1/messages", post(anthropic_messages)).route("/v1/messages/count_tokens", post(anthropic_count_tokens))
-        .route("/v1/images/generations", post(openai_images_generations)).route("/v1/images/edits", post(openai_images_generations))
+        .route("/v1/images/generations", post(openai_images_generations)).route("/v1/images/edits", post(openai_images_edits))
         .route("/v1/videos/generations", post(video_cluster::openai_videos_generations))
         .route("/v1/3d/generations", post(mesh3d_api::openai_3d_generations))
         .route("/v1/3d/view/:id", get(mesh3d_api::view_3d_mesh))

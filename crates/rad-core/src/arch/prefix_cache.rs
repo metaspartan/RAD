@@ -39,6 +39,125 @@ impl StandardLlm {
         self.save_prefix_snapshot_ext(tokens, d_last_hid, false)
     }
 
+    pub fn materialize_in_place_snapshot(&self, snap: &StdPrefixSnap) -> Result<StdPrefixSnap> {
+        if !snap.kv_in_place {
+            return Ok(StdPrefixSnap {
+                tokens: snap.tokens.clone(),
+                kv_in_place: false,
+                kv_k: snap.kv_k.clone(),
+                kv_v: snap.kv_v.clone(),
+                conv_states: snap.conv_states.clone(),
+                gdn_ssm_states: snap.gdn_ssm_states.clone(),
+                ple_prev_tokens: snap.ple_prev_tokens.clone(),
+                ple_conv_states: snap.ple_conv_states.clone(),
+                last_hid_host: snap.last_hid_host.clone(),
+                loop_kv_k: snap.loop_kv_k.clone(),
+                loop_kv_v: snap.loop_kv_v.clone(),
+                loop_conv: snap.loop_conv.clone(),
+                loop_gdn: snap.loop_gdn.clone(),
+                qsa_k_raw: snap.qsa_k_raw.clone(),
+                qsa_k_pool: snap.qsa_k_pool.clone(),
+                qsa_k_pool_s: snap.qsa_k_pool_s.clone(),
+            });
+        }
+        let n = snap.tokens.len();
+        if n == 0 || self.pos < n {
+            anyhow::bail!("in-place snapshot no longer resident on gpu");
+        }
+        let (kb, vb) = Self::kv_layer_bytes(n, self.cfg.n_head_kv, self.cfg.head_dim, self.kv_tq_bits);
+        unsafe {
+            rad_hip::hipStreamSynchronize(self.stream);
+        }
+        let mut kv_k = Vec::with_capacity(self.kv.len());
+        let mut kv_v = Vec::with_capacity(self.kv.len());
+        for (i, layer_kv) in self.kv.iter().enumerate() {
+            let is_rec = self.layers.get(i).map(|l| matches!(l.attn, StdAttn::ShortConv(_) | StdAttn::Gdn(_))).unwrap_or(false);
+            if is_rec || kb == 0 {
+                kv_k.push(Vec::new());
+                kv_v.push(Vec::new());
+            } else {
+                let mut k_buf = vec![0u8; kb];
+                let mut v_buf = vec![0u8; vb];
+                unsafe {
+                    rad_hip::hipMemcpy(k_buf.as_mut_ptr() as *mut core::ffi::c_void, layer_kv.k.ptr, kb, rad_hip::HIP_MEMCPY_DEVICE_TO_HOST);
+                    rad_hip::hipMemcpy(v_buf.as_mut_ptr() as *mut core::ffi::c_void, layer_kv.v.ptr, vb, rad_hip::HIP_MEMCPY_DEVICE_TO_HOST);
+                }
+                kv_k.push(k_buf);
+                kv_v.push(v_buf);
+            }
+        }
+        let mut loop_kv_k = Vec::new();
+        let mut loop_kv_v = Vec::new();
+        if let Some(ref lp) = self.looped {
+            let cl = lp.core_len();
+            for (slot, lkv) in lp.extra_kv.iter().enumerate() {
+                let li = lp.core_start + (slot % cl);
+                let is_rec = self.layers.get(li).map(|l| matches!(l.attn, StdAttn::ShortConv(_) | StdAttn::Gdn(_))).unwrap_or(false);
+                if is_rec || kb == 0 {
+                    loop_kv_k.push(Vec::new());
+                    loop_kv_v.push(Vec::new());
+                } else {
+                    let mut k_buf = vec![0u8; kb];
+                    let mut v_buf = vec![0u8; vb];
+                    unsafe {
+                        rad_hip::hipMemcpy(k_buf.as_mut_ptr() as *mut core::ffi::c_void, lkv.k.ptr, kb, rad_hip::HIP_MEMCPY_DEVICE_TO_HOST);
+                        rad_hip::hipMemcpy(v_buf.as_mut_ptr() as *mut core::ffi::c_void, lkv.v.ptr, vb, rad_hip::HIP_MEMCPY_DEVICE_TO_HOST);
+                    }
+                    loop_kv_k.push(k_buf);
+                    loop_kv_v.push(v_buf);
+                }
+            }
+        }
+        let mut qsa_k_pool = Vec::new();
+        let mut qsa_k_pool_s = Vec::new();
+        if let Some(ref qsa) = self.qsa {
+            let n_pools = n / qsa.kpool;
+            let pool_q_b = n_pools * qsa.idx_dim;
+            let pool_s_b = n_pools * 4;
+            let s_off = qsa.pool_cap * qsa.idx_dim;
+            for kvl_opt in &qsa.kv {
+                if let Some(ref kvl) = kvl_opt {
+                    let mut pb = vec![0u8; pool_q_b];
+                    let mut psb = vec![0u8; pool_s_b];
+                    if pool_q_b > 0 {
+                        unsafe {
+                            rad_hip::hipMemcpy(pb.as_mut_ptr() as *mut core::ffi::c_void, kvl.k_pool.ptr, pool_q_b, rad_hip::HIP_MEMCPY_DEVICE_TO_HOST);
+                            rad_hip::hipMemcpy(
+                                psb.as_mut_ptr() as *mut core::ffi::c_void,
+                                (kvl.k_pool.ptr as *const u8).add(s_off) as *const core::ffi::c_void,
+                                pool_s_b,
+                                rad_hip::HIP_MEMCPY_DEVICE_TO_HOST,
+                            );
+                        }
+                    }
+                    qsa_k_pool.push(pb);
+                    qsa_k_pool_s.push(psb);
+                } else {
+                    qsa_k_pool.push(Vec::new());
+                    qsa_k_pool_s.push(Vec::new());
+                }
+            }
+        }
+        Ok(StdPrefixSnap {
+            tokens: snap.tokens.clone(),
+            kv_in_place: false,
+            kv_k,
+            kv_v,
+            conv_states: snap.conv_states.clone(),
+            gdn_ssm_states: snap.gdn_ssm_states.clone(),
+            ple_prev_tokens: snap.ple_prev_tokens.clone(),
+            ple_conv_states: snap.ple_conv_states.clone(),
+            last_hid_host: snap.last_hid_host.clone(),
+            loop_kv_k,
+            loop_kv_v,
+            loop_conv: snap.loop_conv.clone(),
+            loop_gdn: snap.loop_gdn.clone(),
+            qsa_k_raw: snap.qsa_k_raw.clone(),
+            qsa_k_pool,
+            qsa_k_pool_s,
+        })
+    }
+
     pub fn save_prefix_snapshot_ext(&self, tokens: &[i32], d_last_hid: *const f32, kv_in_place: bool) -> Result<StdPrefixSnap> {
         let n = tokens.len();
         let (kb, vb) = if kv_in_place { (0, 0) } else { Self::kv_layer_bytes(n, self.cfg.n_head_kv, self.cfg.head_dim, self.kv_tq_bits) };

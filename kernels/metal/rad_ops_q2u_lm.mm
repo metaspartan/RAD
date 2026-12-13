@@ -617,10 +617,106 @@ extern "C" int rad_llm_lm_head_screen_sample(
     return 0;
 }
 
+struct MtlEpMaskHost {
+    int total_pairs;
+    int exp_start;
+    int exp_count;
+};
+
+struct MtlPleCommitOneHost {
+    int off;
+    int n_acc;
+    int hc_dim;
+    int hist;
+};
+
+struct MtlPleTreeOneHost {
+    int off;
+    int len;
+    int hc_dim;
+    int kern;
+    int dil;
+};
+
+struct MtlQsaPrepKOneHost {
+    int off;
+    int len;
+    int idx_dim;
+    int kpool;
+    int rope_dim;
+    int max_ctx;
+    float rope_theta;
+    float eps;
+    int neox;
+    float norm_offset;
+    int has_norm_w;
+};
+
 extern "C" int rad_llm_bf16_suppress(int) { return 0; }
 extern "C" void rad_llm_qsa_kmx_invalidate(const void*) {}
-extern "C" int rad_llm_ple_conv_commit_multi(void*, const float*, const int*, float* const*, const int*, const int*, int, int, int) { return 1; }
-extern "C" int rad_llm_ple_conv_add_tree_multi(void*, const float*, const float*, const float*, const float* const*, const int*, const int*, const int*, float*, int, int, int, int, int) { return 1; }
-extern "C" int rad_llm_qsa_prep_k_multi(void*, const float*, const float*, uint16_t* const*, uint16_t* const*, const int*, const int*, const int*, const int*, int, int, int, int, int, float, float, int, float) { return 1; }
+
+extern "C" int rad_llm_ple_conv_commit_multi(
+    void* s_v, const float* gv_normed, const int* d_path,
+    float* const* conv_ptrs, const int* offs, const int* accs,
+    int hc_dim, int hist, int n_users)
+{
+    if (n_users <= 0 || n_users > 16 || hist <= 0 || hist > 16 || hc_dim <= 0) return 1;
+    hipStream_t s = (hipStream_t)s_v;
+    uint32_t gx = (uint32_t)((hc_dim + 255) / 256);
+    for (int u = 0; u < n_users; ++u) {
+        if (accs[u] <= 0 || !conv_ptrs[u]) continue;
+        MtlPleCommitOneHost p{offs[u], accs[u], hc_dim, hist};
+        const void* bufs[3] = {gv_normed, d_path, conv_ptrs[u]};
+        rad_mtl_dispatch(s, "mtl_ple_conv_commit_one", gx, 1, 1, 256, 1, 1, bufs, 3, &p, sizeof(p));
+    }
+    return 0;
+}
+
+extern "C" int rad_llm_ple_conv_add_tree_multi(
+    void* s_v, const float* gv, const float* gv_normed, const float* conv_w,
+    const float* const* conv_ptrs, const int* offs, const int* lens, const int* d_parent,
+    float* streams, int hc_dim, int kern, int dil, int n_users, int max_ku)
+{
+    if (n_users < 1 || n_users > 16 || max_ku <= 0 || kern <= 0 || kern > 8 || hc_dim <= 0) return 1;
+    hipStream_t s = (hipStream_t)s_v;
+    uint32_t gx = (uint32_t)((hc_dim + 255) / 256);
+    for (int u = 0; u < n_users; ++u) {
+        if (lens[u] <= 0 || !conv_ptrs[u]) continue;
+        MtlPleTreeOneHost p{offs[u], lens[u], hc_dim, kern, dil};
+        const void* bufs[6] = {gv, gv_normed, conv_w, conv_ptrs[u], d_parent, streams};
+        rad_mtl_dispatch(s, "mtl_ple_conv_add_tree_one", gx, (uint32_t)lens[u], 1, 256, 1, 1, bufs, 6, &p, sizeof(p));
+    }
+    return 0;
+}
+
+extern "C" int rad_llm_qsa_prep_k_multi(
+    void* s_v, const float* k_raw_in, const float* k_norm_w,
+    uint16_t* const* kr_ptrs, uint16_t* const* kp_ptrs, const int* offs, const int* lens,
+    const int* d_pos, const int* d_kv_pos, int n_users, int idx_dim, int kpool,
+    int rope_dim, int max_ctx, float rope_theta, float eps, int neox, float norm_offset)
+{
+    if (n_users < 1 || n_users > 16 || idx_dim != 128 || kpool < 2 || kpool > 16) return 1;
+    hipStream_t s = (hipStream_t)s_v;
+    for (int u = 0; u < n_users; ++u) {
+        if (lens[u] <= 0 || !kr_ptrs[u] || !kp_ptrs[u]) continue;
+        MtlQsaPrepKOneHost p{
+            offs[u], lens[u], idx_dim, kpool, rope_dim, max_ctx,
+            rope_theta, eps, neox, norm_offset, k_norm_w ? 1 : 0
+        };
+        const void* bufs[6] = {
+            k_raw_in, k_norm_w ? k_norm_w : k_raw_in, kr_ptrs[u], kp_ptrs[u], d_pos, d_kv_pos
+        };
+        rad_mtl_dispatch(s, "mtl_qsa_prep_k_one", 1, 1, 1, 32, 1, 1, bufs, 6, &p, sizeof(p));
+    }
+    return 0;
+}
+
 extern "C" int rad_llm_multi_dev_ptrs_supported() { return 0; }
-extern "C" int rad_llm_moe_ep_mask(void*, int*, float*, int, int, int) { return 1; }
+
+extern "C" int rad_llm_moe_ep_mask(void* s_v, int* d_itop, float* d_wtop, int total_pairs, int exp_start, int exp_count) {
+    if (total_pairs <= 0) return 0;
+    MtlEpMaskHost p{total_pairs, exp_start, exp_count};
+    const void* bufs[2] = {d_itop, d_wtop};
+    rad_mtl_dispatch((hipStream_t)s_v, "mtl_moe_ep_mask", (uint32_t)((total_pairs + 255) / 256), 1, 1, 256, 1, 1, bufs, 2, &p, sizeof(p));
+    return 0;
+}

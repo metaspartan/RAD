@@ -78,6 +78,17 @@ pub struct Mesh3DPipeline {
 
 unsafe impl Send for Mesh3DPipeline {}
 
+impl Drop for Mesh3DPipeline {
+    fn drop(&mut self) {
+        if !self.stream.is_null() {
+            unsafe {
+                let _ = rad_hip::hipStreamSynchronize(self.stream);
+            }
+            self.stream = std::ptr::null_mut();
+        }
+    }
+}
+
 impl Mesh3DPipeline {
     pub fn load(
         model_path: &Path,

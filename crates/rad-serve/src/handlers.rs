@@ -62,6 +62,7 @@ fn filter_turn_tool_calls(
 }
 
 pub(crate) async fn health(State(st): State<Arc<AppState>>) -> Json<Health> {
+    let mf = st.ui.mflashkv_snapshot();
     Json(Health {
         status: "ok",
         engine: "rad",
@@ -74,8 +75,12 @@ pub(crate) async fn health(State(st): State<Arc<AppState>>) -> Json<Health> {
         vision_enabled: st.vision_enabled,
         image_generation: st.image_worker.is_some(),
         audio_generation: st.audio_worker.is_some(),
+        video_generation: st.video_worker.is_some(),
+        mesh3d_generation: st.mesh3d_worker.is_some(),
+        mflashkv_enabled: mf.enabled,
+        mflashkv_backend: mf.backend,
         mmproj_detected: st.mmproj_path.is_some(),
-        paged_kv: true,
+        paged_kv: st.metrics.kv_blocks_total.load(Ordering::Relaxed) > 0,
         kv_block_size: st.kv_block_size,
         kv_blocks_used: st.metrics.kv_blocks_used.load(Ordering::Relaxed),
         kv_blocks_total: st.metrics.kv_blocks_total.load(Ordering::Relaxed),
@@ -1380,11 +1385,15 @@ pub(crate) async fn responses_http(
         .and_then(|e| e.as_str())
         .map(|s| s != "none")
         .unwrap_or(false);
+    let effective_tools = match req.tool_choice.as_ref().and_then(|v| v.as_str()) {
+        Some("none") => None,
+        _ => req.tools.as_deref(),
+    };
     let (prompt, images, allowed_tools) = format_responses_input_with_tools(
         st.arch_kind,
         &req.input,
         req.instructions.as_deref(),
-        req.tools.as_deref(),
+        effective_tools,
         enable_thinking,
     );
     let enc = match st.tokenizer.encode(prompt, false) {
@@ -1452,7 +1461,11 @@ pub(crate) async fn responses_http(
                                         json!({"type":"response.output_text.delta","response_id":resp_id,"item_id":msg_id,"output_index":out_index,"content_index":0,"delta":delta}).to_string()
                                     ))).is_err() { return; }
                                 }
-                                grammar::StreamDelta::Reasoning(_) => {}
+                                grammar::StreamDelta::Reasoning(rdelta) => {
+                                    if sse_tx.send(Ok(Event::default().event("response.reasoning_text.delta").data(
+                                        json!({"type":"response.reasoning_text.delta","response_id":resp_id,"item_id":msg_id,"output_index":out_index,"content_index":0,"delta":rdelta}).to_string()
+                                    ))).is_err() { return; }
+                                }
                                 grammar::StreamDelta::ToolCall(tc) => {
                                     if !tool_names.iter().any(|n| n == &tc.name) {
                                         tool_names.push(tc.name.clone());

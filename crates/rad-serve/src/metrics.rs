@@ -20,6 +20,14 @@ pub struct Metrics {
     pub kv_blocks_total: AtomicU64,
     pub kv_blocks_used: AtomicU64,
     pub kv_blocks_shared: AtomicU64,
+    pub mflashkv_hits_total: AtomicU64,
+    pub mflashkv_misses_total: AtomicU64,
+    pub mflashkv_lookahead_hits_total: AtomicU64,
+    pub mflashkv_blocks_read_total: AtomicU64,
+    pub mflashkv_blocks_written_total: AtomicU64,
+    pub mflashkv_ram_used_bytes: AtomicU64,
+    pub mflashkv_ssd_used_bytes: AtomicU64,
+    pub mflashkv_entries: AtomicU64,
     ttft_buckets: [AtomicU64; 10],
     ttft_sum_us: AtomicU64,
     ttft_count: AtomicU64,
@@ -47,6 +55,14 @@ impl Metrics {
             kv_blocks_total: AtomicU64::new(0),
             kv_blocks_used: AtomicU64::new(0),
             kv_blocks_shared: AtomicU64::new(0),
+            mflashkv_hits_total: AtomicU64::new(0),
+            mflashkv_misses_total: AtomicU64::new(0),
+            mflashkv_lookahead_hits_total: AtomicU64::new(0),
+            mflashkv_blocks_read_total: AtomicU64::new(0),
+            mflashkv_blocks_written_total: AtomicU64::new(0),
+            mflashkv_ram_used_bytes: AtomicU64::new(0),
+            mflashkv_ssd_used_bytes: AtomicU64::new(0),
+            mflashkv_entries: AtomicU64::new(0),
             ttft_buckets: std::array::from_fn(|_| AtomicU64::new(0)),
             ttft_sum_us: AtomicU64::new(0),
             ttft_count: AtomicU64::new(0),
@@ -117,6 +133,14 @@ impl Metrics {
         s.push_str(&format!("rad_kv_cache_blocks_used {kvu}\n"));
         s.push_str(&format!("rad_kv_cache_blocks_shared {kvs}\n"));
         s.push_str(&format!("rad_kv_cache_usage_ratio {kv_ratio:.4}\n"));
+        s.push_str(&format!("rad_mflashkv_hits_total {}\n", self.mflashkv_hits_total.load(Ordering::Relaxed)));
+        s.push_str(&format!("rad_mflashkv_misses_total {}\n", self.mflashkv_misses_total.load(Ordering::Relaxed)));
+        s.push_str(&format!("rad_mflashkv_lookahead_hits_total {}\n", self.mflashkv_lookahead_hits_total.load(Ordering::Relaxed)));
+        s.push_str(&format!("rad_mflashkv_blocks_read_total {}\n", self.mflashkv_blocks_read_total.load(Ordering::Relaxed)));
+        s.push_str(&format!("rad_mflashkv_blocks_written_total {}\n", self.mflashkv_blocks_written_total.load(Ordering::Relaxed)));
+        s.push_str(&format!("rad_mflashkv_ram_used_bytes {}\n", self.mflashkv_ram_used_bytes.load(Ordering::Relaxed)));
+        s.push_str(&format!("rad_mflashkv_ssd_used_bytes {}\n", self.mflashkv_ssd_used_bytes.load(Ordering::Relaxed)));
+        s.push_str(&format!("rad_mflashkv_entries {}\n", self.mflashkv_entries.load(Ordering::Relaxed)));
 
         for (i, &le) in TTFT_BUCKETS.iter().enumerate() {
             let c = self.ttft_buckets[i].load(Ordering::Relaxed);

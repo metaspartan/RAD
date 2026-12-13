@@ -572,7 +572,7 @@ RAD_API int rad_llm_hc_up_collapse_q4(void* s, const uint8_t* w_up, const void* 
     return rad_llm_hc_mean_collapse_q8(s, norm_buf, mix.data(), dst, q8_out, n_embd, hc_mult, b, write_q8);
 }
 
-RAD_API int rad_llm_hc_streams_bf16(void*, float*, int, int) { return 0; }
+RAD_API int rad_llm_hc_streams_bf16(void*, float*, int, int) { return 1; }
 
 RAD_API int rad_llm_moe_route_topk(void*, const float* logits, const float* bias, int* d_itop, float* d_wtop, int n_exp, int topk, int b, int use_sigmoid, int norm_topk, float scale) {
     std::vector<float> probs(n_exp);
@@ -611,7 +611,43 @@ RAD_API int rad_llm_moe_route_topk(void*, const float* logits, const float* bias
 }
 
 RAD_API int rad_llm_moe_nvfp4_supported() { return 0; }
-RAD_API int rad_llm_moe_route_and_group(void*, const float*, int*, float*, int*, int*, int*, int*, int, int, int, float) { return 1; }
+RAD_API int rad_llm_moe_route_and_group(
+    void* s, const float* logits,
+    int* d_itop, float* d_wtop,
+    int* d_act_exps, int* d_exp_offsets, int* d_exp_pairs, int* d_n_act,
+    int n_exp, int topk, int b, float scale)
+{
+    if (b < 1 || n_exp < 1 || topk < 1) return 1;
+    int rc = rad_llm_moe_route_topk(s, logits, nullptr, d_itop, d_wtop, n_exp, topk, b, 0, 1, scale);
+    if (rc != 0) return rc;
+    std::vector<int> cnt((size_t)n_exp, 0);
+    int total_pairs = b * topk;
+    for (int i = 0; i < total_pairs; ++i) {
+        int e = d_itop[i];
+        if (e >= 0 && e < n_exp) cnt[e] += 1;
+    }
+    int n_act = 0;
+    int off = 0;
+    std::vector<int> pos((size_t)n_exp, 0);
+    for (int e = 0; e < n_exp; ++e) {
+        if (cnt[e] > 0) {
+            d_act_exps[n_act] = e;
+            d_exp_offsets[n_act] = off;
+            pos[e] = off;
+            off += cnt[e];
+            n_act += 1;
+        }
+    }
+    d_exp_offsets[n_act] = off;
+    d_n_act[0] = n_act;
+    for (int i = 0; i < total_pairs; ++i) {
+        int e = d_itop[i];
+        if (e >= 0 && e < n_exp) {
+            d_exp_pairs[pos[e]++] = i;
+        }
+    }
+    return 0;
+}
 RAD_API int rad_llm_moe_iq_supported() { return 0; }
 RAD_API int rad_llm_moe_iq_init_tables(const uint64_t*, const uint64_t*, const uint64_t*, const uint32_t*, const uint32_t*, const uint16_t*, const uint8_t*, const int8_t*) { return 1; }
 RAD_API int rad_llm_moe_gu_act_iq(void*, const uint8_t*, const uint8_t*, const float*, const int*, void*, int, int, int, int, int, int, int) { return 1; }
@@ -1262,10 +1298,135 @@ RAD_API int rad_logits_topk64_batch(void*, const float* logits, int vocab_padded
 
 RAD_API int rad_llm_bf16_suppress(int) { return 0; }
 RAD_API void rad_llm_qsa_kmx_invalidate(const void*) {}
-RAD_API int rad_llm_ple_conv_commit_multi(void*, const float*, const int*, float* const*, const int*, const int*, int, int, int) { return 1; }
-RAD_API int rad_llm_ple_conv_add_tree_multi(void*, const float*, const float*, const float*, const float* const*, const int*, const int*, const int*, float*, int, int, int, int, int) { return 1; }
-RAD_API int rad_llm_qsa_prep_k_multi(void*, const float*, const float*, uint16_t* const*, uint16_t* const*, const int*, const int*, const int*, const int*, int, int, int, int, int, float, float, int, float) { return 1; }
-RAD_API int rad_llm_multi_dev_ptrs_supported() { return 0; }
+RAD_API int rad_llm_ple_conv_commit_multi(
+    void*, const float* gv_normed, const int* d_path,
+    float* const* conv_ptrs, const int* offs, const int* accs,
+    int hc_dim, int hist, int n_users)
+{
+    if (n_users <= 0 || n_users > 16 || hist <= 0 || hist > 16 || hc_dim <= 0) return 1;
+    std::vector<float> ns((size_t)hist);
+    for (int u = 0; u < n_users; ++u) {
+        int n_acc = accs[u];
+        if (n_acc <= 0) continue;
+        const float* gv = gv_normed + (size_t)offs[u] * (size_t)hc_dim;
+        float* cs = conv_ptrs[u];
+        for (int c = 0; c < hc_dim; ++c) {
+            for (int h = 0; h < hist; ++h) {
+                int pos = n_acc + h - hist;
+                ns[h] = (pos >= 0) ? gv[(size_t)d_path[pos] * (size_t)hc_dim + c]
+                                   : cs[(size_t)(hist + pos) * (size_t)hc_dim + c];
+            }
+            for (int h = 0; h < hist; ++h) {
+                cs[(size_t)h * (size_t)hc_dim + c] = ns[h];
+            }
+        }
+    }
+    return 0;
+}
+
+RAD_API int rad_llm_ple_conv_add_tree_multi(
+    void*, const float* gv, const float* gv_normed, const float* conv_w,
+    const float* const* conv_ptrs, const int* offs, const int* lens, const int* d_parent,
+    float* streams, int hc_dim, int kern, int dil, int n_users, int max_ku)
+{
+    int nu = n_users < 0 ? -n_users : n_users;
+    if (nu < 1 || nu > 16 || max_ku <= 0 || kern <= 0 || kern > 8 || hc_dim <= 0) return 1;
+    int hist = (kern - 1) * dil;
+    int taps[8];
+    for (int u = 0; u < nu; ++u) {
+        const float* cs = conv_ptrs[u];
+        size_t off_e = (size_t)offs[u] * (size_t)hc_dim;
+        int lu = lens[u];
+        for (int t = 0; t < lu; ++t) {
+            int cur = t;
+            taps[kern - 1] = cur;
+            for (int step = 1; step <= hist; ++step) {
+                cur = (cur >= 0) ? d_parent[cur] : (cur - 1);
+                if ((step % dil) == 0) taps[kern - 1 - (step / dil)] = cur;
+            }
+            for (int c = 0; c < hc_dim; ++c) {
+                const float* cw = conv_w + (size_t)c * (size_t)kern;
+                float acc = 0.0f;
+                for (int k = 0; k < kern; ++k) {
+                    int nid = taps[k];
+                    float v = (nid >= 0) ? gv_normed[off_e + (size_t)nid * (size_t)hc_dim + c]
+                                         : ((hist + nid >= 0 && hist + nid < hist) ? cs[(size_t)(hist + nid) * (size_t)hc_dim + c] : 0.0f);
+                    acc += v * cw[k];
+                }
+                size_t idx = off_e + (size_t)t * (size_t)hc_dim + c;
+                streams[idx] += gv[idx] + acc / (1.0f + std::exp(-acc));
+            }
+        }
+    }
+    return 0;
+}
+
+RAD_API int rad_llm_qsa_prep_k_multi(
+    void*, const float* k_raw_in, const float* k_norm_w,
+    uint16_t* const* kr_ptrs, uint16_t* const* kp_ptrs, const int* offs, const int* lens,
+    const int* d_pos, const int* d_kv_pos, int n_users, int idx_dim, int kpool,
+    int rope_dim, int max_ctx, float rope_theta, float eps, int neox, float norm_offset)
+{
+    int nu = n_users < 0 ? -n_users : n_users;
+    if (nu < 1 || nu > 16 || idx_dim != 128 || kpool < 2 || kpool > 16) return 1;
+    int pool_cap = (max_ctx + kpool - 1) / kpool + 16;
+    float log_th = std::log(rope_theta);
+    float inv_kp = 1.0f / (float)kpool;
+    float sm_v[128];
+    for (int u = 0; u < nu; ++u) {
+        uint16_t* k_raw = kr_ptrs[u];
+        int8_t* kp_q = reinterpret_cast<int8_t*>(kp_ptrs[u]);
+        float* kp_s = reinterpret_cast<float*>(kp_q + (size_t)pool_cap * (size_t)idx_dim);
+        int ku = lens[u], off = offs[u];
+        for (int lt = 0; lt < ku; ++lt) {
+            int t = off + lt, kv_pos = d_kv_pos[t];
+            if (kv_pos < 0 || kv_pos >= max_ctx) continue;
+            const float* kin = k_raw_in + (size_t)t * (size_t)idx_dim;
+            uint16_t* kdst = k_raw + (size_t)(kv_pos & 4095) * (size_t)idx_dim;
+            for (int d = 0; d < idx_dim; ++d) kdst[d] = rad_cpu::f32_to_f16(kin[d]);
+            if (((kv_pos + 1) % kpool) == 0) {
+                int blk = kv_pos / kpool, base_kv = blk * kpool;
+                int p0 = std::max(0, d_pos[t] - (kpool - 1));
+                float sq = 0.0f;
+                for (int d = 0; d < idx_dim; ++d) {
+                    float acc = kin[d];
+                    for (int m = 0; m < kpool - 1; ++m) acc += rad_cpu::f16_to_f32(k_raw[(size_t)((base_kv + m) & 4095) * (size_t)idx_dim + d]);
+                    float v = acc * inv_kp;
+                    sm_v[d] = v;
+                    sq += v * v;
+                }
+                if (k_norm_w != nullptr) {
+                    float inv = 1.0f / std::sqrt(sq / (float)idx_dim + eps);
+                    for (int d = 0; d < idx_dim; ++d) sm_v[d] = sm_v[d] * inv * (k_norm_w[d] + norm_offset);
+                }
+                int half_r = rope_dim >> 1, half_dh = idx_dim >> 1;
+                float inv_d = -2.0f / (float)(neox == 2 ? idx_dim : rope_dim);
+                for (int i = 0; i < half_r; ++i) {
+                    float ang = (float)p0 * std::exp(log_th * ((float)i * inv_d));
+                    float s_v = std::sin(ang), c_v = std::cos(ang);
+                    int i0 = (neox == 2) ? i : (neox ? i : (2 * i));
+                    int i1 = (neox == 2) ? (i + half_dh) : (neox ? (i + half_r) : (2 * i + 1));
+                    float x0 = sm_v[i0], x1 = sm_v[i1];
+                    sm_v[i0] = x0 * c_v - x1 * s_v;
+                    sm_v[i1] = x0 * s_v + x1 * c_v;
+                }
+                float am = 0.0f;
+                for (int d = 0; d < idx_dim; ++d) am = std::max(am, std::fabs(sm_v[d]));
+                float so = (am > 1e-12f) ? (am / 127.0f) : 0.0f;
+                float is = (am > 1e-12f) ? (127.0f / am) : 0.0f;
+                int8_t* dq = kp_q + (size_t)blk * (size_t)idx_dim;
+                for (int d = 0; d < idx_dim; ++d) {
+                    int qv = (int)std::lrintf(sm_v[d] * is);
+                    dq[d] = (int8_t)(qv > 127 ? 127 : (qv < -127 ? -127 : qv));
+                }
+                kp_s[blk] = so;
+            }
+        }
+    }
+    return 0;
+}
+
+RAD_API int rad_llm_multi_dev_ptrs_supported() { return 1; }
 RAD_API int rad_llm_moe_ep_mask(void*, int* d_itop, float* d_wtop, int total_pairs, int exp_start, int exp_count) {
     for (int i = 0; i < total_pairs; ++i) { int e = d_itop[i]; if (e >= exp_start && e < exp_start + exp_count) d_itop[i] = e - exp_start; else { d_itop[i] = -1; d_wtop[i] = 0.0f; } }
     return 0;

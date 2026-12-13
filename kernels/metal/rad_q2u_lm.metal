@@ -1450,3 +1450,181 @@ kernel void mtl_llm_gdn_commit_ssm_multi8_128(
         for (int i = 0; i < 8; ++i) reinterpret_cast<device float4*>(ssm_state + h_off + ulong(row0 + i) * 128ul)[lane] = sr[i];
     }
 }
+
+struct MtlEpMaskParams {
+    int total_pairs;
+    int exp_start;
+    int exp_count;
+};
+
+kernel void mtl_moe_ep_mask(
+    device int* d_itop [[buffer(0)]],
+    device float* d_wtop [[buffer(1)]],
+    constant MtlEpMaskParams& p [[buffer(2)]],
+    uint gid [[thread_position_in_grid]])
+{
+    int i = int(gid);
+    if (i >= p.total_pairs) return;
+    int e = d_itop[i];
+    if (e >= p.exp_start && e < p.exp_start + p.exp_count) {
+        d_itop[i] = e - p.exp_start;
+    } else {
+        d_itop[i] = -1;
+        d_wtop[i] = 0.0f;
+    }
+}
+
+struct MtlPleCommitOneParams {
+    int off;
+    int n_acc;
+    int hc_dim;
+    int hist;
+};
+
+kernel void mtl_ple_conv_commit_one(
+    const device float* gv_normed [[buffer(0)]],
+    const device int* d_path [[buffer(1)]],
+    device float* cs [[buffer(2)]],
+    constant MtlPleCommitOneParams& p [[buffer(3)]],
+    uint gid [[thread_position_in_grid]])
+{
+    int c = int(gid);
+    if (c >= p.hc_dim || p.n_acc <= 0) return;
+    const device float* gv = gv_normed + ulong(p.off) * ulong(p.hc_dim);
+    float ns[16];
+    for (int h = 0; h < p.hist; ++h) {
+        int pos = p.n_acc + h - p.hist;
+        ns[h] = (pos >= 0) ? gv[ulong(d_path[pos]) * ulong(p.hc_dim) + ulong(c)]
+                           : cs[ulong(p.hist + pos) * ulong(p.hc_dim) + ulong(c)];
+    }
+    for (int h = 0; h < p.hist; ++h) {
+        cs[ulong(h) * ulong(p.hc_dim) + ulong(c)] = ns[h];
+    }
+}
+
+struct MtlPleTreeOneParams {
+    int off;
+    int len;
+    int hc_dim;
+    int kern;
+    int dil;
+};
+
+kernel void mtl_ple_conv_add_tree_one(
+    const device float* gv [[buffer(0)]],
+    const device float* gv_normed [[buffer(1)]],
+    const device float* conv_w [[buffer(2)]],
+    const device float* cs [[buffer(3)]],
+    const device int* d_parent [[buffer(4)]],
+    device float* streams [[buffer(5)]],
+    constant MtlPleTreeOneParams& p [[buffer(6)]],
+    uint2 gid [[thread_position_in_grid]])
+{
+    int c = int(gid.x);
+    int t = int(gid.y);
+    if (c >= p.hc_dim || t >= p.len) return;
+    int hist = (p.kern - 1) * p.dil;
+    int taps[8];
+    int cur = t;
+    taps[p.kern - 1] = cur;
+    for (int step = 1; step <= hist; ++step) {
+        cur = (cur >= 0) ? d_parent[cur] : (cur - 1);
+        if ((step % p.dil) == 0) taps[p.kern - 1 - (step / p.dil)] = cur;
+    }
+    const device float* cw = conv_w + ulong(c) * ulong(p.kern);
+    ulong off_e = ulong(p.off) * ulong(p.hc_dim);
+    float acc = 0.0f;
+    for (int k = 0; k < p.kern; ++k) {
+        int nid = taps[k];
+        float v = (nid >= 0) ? gv_normed[off_e + ulong(nid) * ulong(p.hc_dim) + ulong(c)]
+                             : ((hist + nid >= 0 && hist + nid < hist) ? cs[ulong(hist + nid) * ulong(p.hc_dim) + ulong(c)] : 0.0f);
+        acc = fma(v, cw[k], acc);
+    }
+    ulong idx = off_e + ulong(t) * ulong(p.hc_dim) + ulong(c);
+    streams[idx] += gv[idx] + acc / (1.0f + exp(-acc));
+}
+
+struct MtlQsaPrepKOneParams {
+    int off;
+    int len;
+    int idx_dim;
+    int kpool;
+    int rope_dim;
+    int max_ctx;
+    float rope_theta;
+    float eps;
+    int neox;
+    float norm_offset;
+    int has_norm_w;
+};
+
+kernel void mtl_qsa_prep_k_one(
+    const device float* k_raw_in [[buffer(0)]],
+    const device float* k_norm_w [[buffer(1)]],
+    device half* k_raw [[buffer(2)]],
+    device char* kp_q [[buffer(3)]],
+    const device int* d_pos [[buffer(4)]],
+    const device int* d_kv_pos [[buffer(5)]],
+    constant MtlQsaPrepKOneParams& p [[buffer(6)]],
+    uint lane [[thread_position_in_threadgroup]])
+{
+    int pool_cap = (p.max_ctx + p.kpool - 1) / p.kpool + 16;
+    device float* kp_s = reinterpret_cast<device float*>(kp_q + ulong(pool_cap) * ulong(p.idx_dim));
+    threadgroup float sm_v[128];
+    float log_th = log(p.rope_theta);
+    float inv_kp = 1.0f / float(p.kpool);
+    for (int lt = 0; lt < p.len; ++lt) {
+        int t = p.off + lt;
+        int kv_pos = d_kv_pos[t];
+        if (kv_pos < 0 || kv_pos >= p.max_ctx) continue;
+        const device float* kin = k_raw_in + ulong(t) * ulong(p.idx_dim);
+        device half* kdst = k_raw + ulong(kv_pos & 4095) * ulong(p.idx_dim);
+        for (int d = int(lane); d < p.idx_dim; d += 32) kdst[d] = half(kin[d]);
+        if (((kv_pos + 1) % p.kpool) == 0) {
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            int blk = kv_pos / p.kpool;
+            int base_kv = blk * p.kpool;
+            int p0 = max(0, d_pos[t] - (p.kpool - 1));
+            float sq = 0.0f;
+            for (int d = int(lane); d < p.idx_dim; d += 32) {
+                float acc = kin[d];
+                for (int m = 0; m < p.kpool - 1; ++m) {
+                    acc += float(k_raw[ulong((base_kv + m) & 4095) * ulong(p.idx_dim) + ulong(d)]);
+                }
+                float v = acc * inv_kp;
+                sm_v[d] = v;
+                sq = fma(v, v, sq);
+            }
+            sq = simd_sum(sq);
+            if (p.has_norm_w != 0) {
+                float inv = rsqrt(sq / float(p.idx_dim) + p.eps);
+                for (int d = int(lane); d < p.idx_dim; d += 32) sm_v[d] = sm_v[d] * inv * (k_norm_w[d] + p.norm_offset);
+                threadgroup_barrier(mem_flags::mem_threadgroup);
+            }
+            int half_r = p.rope_dim >> 1;
+            int half_dh = p.idx_dim >> 1;
+            float inv_d = -2.0f / float(p.neox == 2 ? p.idx_dim : p.rope_dim);
+            for (int i = int(lane); i < half_r; i += 32) {
+                float ang = float(p0) * exp(log_th * (float(i) * inv_d));
+                float s_v = sin(ang), c_v = cos(ang);
+                int i0 = (p.neox == 2) ? i : (p.neox ? i : (2 * i));
+                int i1 = (p.neox == 2) ? (i + half_dh) : (p.neox ? (i + half_r) : (2 * i + 1));
+                float x0 = sm_v[i0], x1 = sm_v[i1];
+                sm_v[i0] = x0 * c_v - x1 * s_v;
+                sm_v[i1] = x0 * s_v + x1 * c_v;
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            float am = 0.0f;
+            for (int d = int(lane); d < p.idx_dim; d += 32) am = max(am, abs(sm_v[d]));
+            am = simd_max(am);
+            float so = (am > 1e-12f) ? (am / 127.0f) : 0.0f;
+            float is = (am > 1e-12f) ? (127.0f / am) : 0.0f;
+            device char* dq = kp_q + ulong(blk) * ulong(p.idx_dim);
+            for (int d = int(lane); d < p.idx_dim; d += 32) {
+                int qv = int(rint(sm_v[d] * is));
+                dq[d] = char(clamp(qv, -127, 127));
+            }
+            if (lane == 0u) kp_s[blk] = so;
+        }
+    }
+}

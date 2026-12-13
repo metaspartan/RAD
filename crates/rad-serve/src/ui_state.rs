@@ -232,6 +232,73 @@ impl Default for AudioLive {
 }
 
 #[derive(Clone, Debug, Serialize)]
+pub(crate) struct VideoLive {
+    pub(crate) loaded: bool,
+    pub(crate) model_id: String,
+    pub(crate) status: String,
+    pub(crate) clips_generated: u64,
+    pub(crate) last_elapsed_ms: f64,
+    pub(crate) last_dit_ms: f64,
+    pub(crate) last_vae_ms: f64,
+}
+
+impl Default for VideoLive {
+    fn default() -> Self {
+        Self {
+            loaded: false,
+            model_id: String::new(),
+            status: "idle".to_string(),
+            clips_generated: 0,
+            last_elapsed_ms: 0.0,
+            last_dit_ms: 0.0,
+            last_vae_ms: 0.0,
+        }
+    }
+}
+
+#[derive(Clone, Debug, Serialize)]
+pub(crate) struct Mesh3DLive {
+    pub(crate) loaded: bool,
+    pub(crate) model_id: String,
+    pub(crate) status: String,
+    pub(crate) meshes_generated: u64,
+    pub(crate) last_elapsed_ms: f64,
+    pub(crate) last_vertices: usize,
+    pub(crate) last_faces: usize,
+}
+
+impl Default for Mesh3DLive {
+    fn default() -> Self {
+        Self {
+            loaded: false,
+            model_id: String::new(),
+            status: "idle".to_string(),
+            meshes_generated: 0,
+            last_elapsed_ms: 0.0,
+            last_vertices: 0,
+            last_faces: 0,
+        }
+    }
+}
+
+#[derive(Clone, Debug, Default, Serialize)]
+pub(crate) struct MFlashKvLive {
+    pub(crate) enabled: bool,
+    pub(crate) backend: String,
+    pub(crate) native_rdma: bool,
+    pub(crate) entries: usize,
+    pub(crate) ram_used_bytes: usize,
+    pub(crate) ram_budget_bytes: usize,
+    pub(crate) ssd_used_bytes: u64,
+    pub(crate) ssd_budget_bytes: u64,
+    pub(crate) blocks_read: u64,
+    pub(crate) blocks_written: u64,
+    pub(crate) hits: u64,
+    pub(crate) misses: u64,
+    pub(crate) lookahead_hits: u64,
+}
+
+#[derive(Clone, Debug, Serialize)]
 pub(crate) struct HistoryPoint {
     pub(crate) ts_ms: u64,
     pub(crate) decode_tps: f64,
@@ -345,6 +412,8 @@ pub(crate) struct UiTelemetry {
     pub(crate) model_path: String,
     pub(crate) image_model_path: Option<String>,
     pub(crate) audio_model_path: Option<String>,
+    pub(crate) video_model_path: Option<String>,
+    pub(crate) mesh3d_model_path: Option<String>,
     pub(crate) models_dir: Option<PathBuf>,
     pub(crate) kv_cache_mode: String,
     pub(crate) arch_meta: ModelArchMeta,
@@ -356,6 +425,9 @@ pub(crate) struct UiTelemetry {
     slots: Mutex<Vec<SlotLive>>,
     image: Mutex<ImageLive>,
     audio: Mutex<AudioLive>,
+    video: Mutex<VideoLive>,
+    mesh3d: Mutex<Mesh3DLive>,
+    mflashkv: Mutex<MFlashKvLive>,
     inner: Mutex<TelemetryInner>,
     #[allow(dead_code)]
     cpu_prev: Mutex<CpuPrev>,
@@ -368,12 +440,20 @@ pub(crate) struct UiTelemetry {
     image_loading: AtomicBool,
     audio_resident: AtomicBool,
     audio_loading: AtomicBool,
+    video_resident: AtomicBool,
+    video_loading: AtomicBool,
+    mesh3d_resident: AtomicBool,
+    mesh3d_loading: AtomicBool,
     llm_unload_flag: AtomicBool,
     llm_load_flag: AtomicBool,
     image_unload_flag: AtomicBool,
     image_load_flag: AtomicBool,
     audio_unload_flag: AtomicBool,
     audio_load_flag: AtomicBool,
+    video_unload_flag: AtomicBool,
+    video_load_flag: AtomicBool,
+    mesh3d_unload_flag: AtomicBool,
+    mesh3d_load_flag: AtomicBool,
     vram_swap: AtomicBool,
     vram_owner: AtomicU8,
     notify: Notify,
@@ -386,6 +466,8 @@ impl UiTelemetry {
         image_model_path: Option<String>,
         image_model_id: Option<String>,
         audio_model_path: Option<String>,
+        video_model_path: Option<String>,
+        mesh3d_model_path: Option<String>,
         models_dir: Option<PathBuf>,
         kv_cache_mode: String,
         arch_meta: ModelArchMeta,
@@ -413,6 +495,8 @@ impl UiTelemetry {
             model_path,
             image_model_path,
             audio_model_path,
+            video_model_path,
+            mesh3d_model_path,
             models_dir,
             kv_cache_mode,
             arch_meta,
@@ -423,6 +507,9 @@ impl UiTelemetry {
             slots: Mutex::new(slots),
             image: Mutex::new(img),
             audio: Mutex::new(AudioLive::default()),
+            video: Mutex::new(VideoLive::default()),
+            mesh3d: Mutex::new(Mesh3DLive::default()),
+            mflashkv: Mutex::new(MFlashKvLive::default()),
             inner: Mutex::new(TelemetryInner::default()),
             cpu_prev: Mutex::new(CpuPrev::default()),
             log_seq: AtomicU64::new(1),
@@ -434,18 +521,285 @@ impl UiTelemetry {
             image_loading: AtomicBool::new(false),
             audio_resident: AtomicBool::new(false),
             audio_loading: AtomicBool::new(false),
+            video_resident: AtomicBool::new(false),
+            video_loading: AtomicBool::new(false),
+            mesh3d_resident: AtomicBool::new(false),
+            mesh3d_loading: AtomicBool::new(false),
             llm_unload_flag: AtomicBool::new(false),
             llm_load_flag: AtomicBool::new(false),
             image_unload_flag: AtomicBool::new(false),
             image_load_flag: AtomicBool::new(false),
             audio_unload_flag: AtomicBool::new(false),
             audio_load_flag: AtomicBool::new(false),
+            video_unload_flag: AtomicBool::new(false),
+            video_load_flag: AtomicBool::new(false),
+            mesh3d_unload_flag: AtomicBool::new(false),
+            mesh3d_load_flag: AtomicBool::new(false),
             vram_swap: AtomicBool::new(false),
             vram_owner: AtomicU8::new(if has_llm { 1 } else if has_img { 2 } else { 0 }),
             notify: Notify::new(),
         };
         me.push_log("info", "engine", "RAD runtime initialized");
         me
+    }
+
+    pub(crate) fn set_mflashkv_stats(&self, st: rad_core::MFlashKvStats) {
+        if let Ok(mut g) = self.mflashkv.lock() {
+            *g = MFlashKvLive {
+                enabled: st.enabled,
+                backend: st.backend,
+                native_rdma: st.native_rdma,
+                entries: st.entries,
+                ram_used_bytes: st.ram_used_bytes,
+                ram_budget_bytes: st.ram_budget_bytes,
+                ssd_used_bytes: st.ssd_used_bytes,
+                ssd_budget_bytes: st.ssd_budget_bytes,
+                blocks_read: st.blocks_read,
+                blocks_written: st.blocks_written,
+                hits: st.hits,
+                misses: st.misses,
+                lookahead_hits: st.lookahead_hits,
+            };
+        }
+    }
+
+    pub(crate) fn mflashkv_snapshot(&self) -> MFlashKvLive {
+        self.mflashkv.lock().map(|g| g.clone()).unwrap_or_default()
+    }
+
+    pub(crate) fn set_video_model_id(&self, id: String) {
+        if let Ok(mut g) = self.video.lock() {
+            g.loaded = true;
+            g.model_id = id;
+            g.status = "idle".to_string();
+        }
+        self.video_resident.store(true, Ordering::Relaxed);
+        self.wake();
+    }
+
+    pub(crate) fn is_video_resident(&self) -> bool {
+        self.video_resident.load(Ordering::Relaxed)
+    }
+
+    pub(crate) fn is_video_loading(&self) -> bool {
+        self.video_loading.load(Ordering::Relaxed)
+    }
+
+    pub(crate) fn set_video_resident(&self, v: bool) {
+        self.video_resident.store(v, Ordering::Relaxed);
+        if v {
+            self.video_loading.store(false, Ordering::Relaxed);
+        }
+        if let Ok(mut g) = self.video.lock() {
+            if g.loaded {
+                g.status = if v { "idle".to_string() } else { "standby".to_string() };
+            }
+        }
+        self.wake();
+    }
+
+    pub(crate) fn set_video_loading(&self, v: bool) {
+        self.video_loading.store(v, Ordering::Relaxed);
+        if let Ok(mut g) = self.video.lock() {
+            if g.loaded && v {
+                g.status = "loading".to_string();
+            }
+        }
+        self.wake();
+    }
+
+    pub(crate) fn request_video_unload(&self) {
+        self.video_load_flag.store(false, Ordering::Relaxed);
+        self.video_unload_flag.store(true, Ordering::Relaxed);
+        self.wake();
+    }
+
+    pub(crate) fn take_video_unload(&self) -> bool {
+        self.video_unload_flag.swap(false, Ordering::Relaxed)
+    }
+
+    pub(crate) fn has_video_unload_pending(&self) -> bool {
+        self.video_unload_flag.load(Ordering::Relaxed)
+    }
+
+    pub(crate) fn request_video_load(&self) {
+        self.video_unload_flag.store(false, Ordering::Relaxed);
+        self.video_load_flag.store(true, Ordering::Relaxed);
+        self.wake();
+    }
+
+    pub(crate) fn take_video_load(&self) -> bool {
+        self.video_load_flag.swap(false, Ordering::Relaxed)
+    }
+
+    pub(crate) fn on_video_start(&self, prompt: &str) {
+        let preview: String = prompt.chars().take(96).collect();
+        if let Ok(mut g) = self.video.lock() {
+            g.status = "generating".to_string();
+        }
+        self.push_log("info", "video", format!("Generating video: {preview}"));
+        self.wake();
+    }
+
+    pub(crate) fn on_video_finish(&self, model_id: &str, width: usize, height: usize, frames: usize, elapsed_s: f64, dit_s: f64, vae_s: f64) {
+        let elapsed_ms = elapsed_s * 1000.0;
+        if let Ok(mut g) = self.video.lock() {
+            g.status = "idle".to_string();
+            g.clips_generated += 1;
+            g.last_elapsed_ms = elapsed_ms;
+            g.last_dit_ms = dit_s * 1000.0;
+            g.last_vae_ms = vae_s * 1000.0;
+        }
+        let n = self.req_counter.fetch_add(1, Ordering::Relaxed);
+        let rec = RequestRecord {
+            id: format!("vid-{n:04}"),
+            ts_unix: now_secs(),
+            kind: "video".to_string(),
+            model: model_id.to_string(),
+            prompt_tokens: 0,
+            cached_tokens: 0,
+            output_tokens: frames,
+            ttft_ms: dit_s * 1000.0,
+            prefill_tps: 0.0,
+            decode_tps: 0.0,
+            duration_ms: elapsed_ms,
+            spec_avg_emit: 0.0,
+            finish_reason: "video".to_string(),
+            extra: Some(format!("{width}x{height} · {frames}f · {elapsed_s:.2}s")),
+        };
+        if let Ok(mut g) = self.inner.lock() {
+            if g.requests.len() >= MAX_RECENT_REQUESTS {
+                g.requests.pop_back();
+            }
+            g.requests.push_front(rec);
+        }
+        self.push_log("info", "video", format!("{model_id} done: {width}x{height} {frames}f in {elapsed_s:.2}s (dit={dit_s:.2}s, vae={vae_s:.2}s)"));
+        self.wake();
+    }
+
+    pub(crate) fn on_video_error(&self, err: &str) {
+        if let Ok(mut g) = self.video.lock() {
+            g.status = "idle".to_string();
+        }
+        self.push_log("error", "video", format!("Video error: {err}"));
+        self.wake();
+    }
+
+    pub(crate) fn set_mesh3d_model_id(&self, id: String) {
+        if let Ok(mut g) = self.mesh3d.lock() {
+            g.loaded = true;
+            g.model_id = id;
+            g.status = "idle".to_string();
+        }
+        self.mesh3d_resident.store(true, Ordering::Relaxed);
+        self.wake();
+    }
+
+    pub(crate) fn is_mesh3d_resident(&self) -> bool {
+        self.mesh3d_resident.load(Ordering::Relaxed)
+    }
+
+    pub(crate) fn is_mesh3d_loading(&self) -> bool {
+        self.mesh3d_loading.load(Ordering::Relaxed)
+    }
+
+    pub(crate) fn set_mesh3d_resident(&self, v: bool) {
+        self.mesh3d_resident.store(v, Ordering::Relaxed);
+        if v {
+            self.mesh3d_loading.store(false, Ordering::Relaxed);
+        }
+        if let Ok(mut g) = self.mesh3d.lock() {
+            if g.loaded {
+                g.status = if v { "idle".to_string() } else { "standby".to_string() };
+            }
+        }
+        self.wake();
+    }
+
+    pub(crate) fn set_mesh3d_loading(&self, v: bool) {
+        self.mesh3d_loading.store(v, Ordering::Relaxed);
+        if let Ok(mut g) = self.mesh3d.lock() {
+            if g.loaded && v {
+                g.status = "loading".to_string();
+            }
+        }
+        self.wake();
+    }
+
+    pub(crate) fn request_mesh3d_unload(&self) {
+        self.mesh3d_load_flag.store(false, Ordering::Relaxed);
+        self.mesh3d_unload_flag.store(true, Ordering::Relaxed);
+        self.wake();
+    }
+
+    pub(crate) fn take_mesh3d_unload(&self) -> bool {
+        self.mesh3d_unload_flag.swap(false, Ordering::Relaxed)
+    }
+
+    pub(crate) fn has_mesh3d_unload_pending(&self) -> bool {
+        self.mesh3d_unload_flag.load(Ordering::Relaxed)
+    }
+
+    pub(crate) fn request_mesh3d_load(&self) {
+        self.mesh3d_unload_flag.store(false, Ordering::Relaxed);
+        self.mesh3d_load_flag.store(true, Ordering::Relaxed);
+        self.wake();
+    }
+
+    pub(crate) fn take_mesh3d_load(&self) -> bool {
+        self.mesh3d_load_flag.swap(false, Ordering::Relaxed)
+    }
+
+    pub(crate) fn on_mesh3d_start(&self, res: usize) {
+        if let Ok(mut g) = self.mesh3d.lock() {
+            g.status = "generating".to_string();
+        }
+        self.push_log("info", "3d", format!("Generating 3D mesh ({res}^3)"));
+        self.wake();
+    }
+
+    pub(crate) fn on_mesh3d_finish(&self, model_id: &str, vertices: usize, faces: usize, elapsed_s: f64) {
+        let elapsed_ms = elapsed_s * 1000.0;
+        if let Ok(mut g) = self.mesh3d.lock() {
+            g.status = "idle".to_string();
+            g.meshes_generated += 1;
+            g.last_elapsed_ms = elapsed_ms;
+            g.last_vertices = vertices;
+            g.last_faces = faces;
+        }
+        let n = self.req_counter.fetch_add(1, Ordering::Relaxed);
+        let rec = RequestRecord {
+            id: format!("3d-{n:04}"),
+            ts_unix: now_secs(),
+            kind: "3d".to_string(),
+            model: model_id.to_string(),
+            prompt_tokens: 0,
+            cached_tokens: 0,
+            output_tokens: faces,
+            ttft_ms: elapsed_ms,
+            prefill_tps: 0.0,
+            decode_tps: 0.0,
+            duration_ms: elapsed_ms,
+            spec_avg_emit: 0.0,
+            finish_reason: "3d".to_string(),
+            extra: Some(format!("{vertices}v · {faces}f · {elapsed_s:.2}s")),
+        };
+        if let Ok(mut g) = self.inner.lock() {
+            if g.requests.len() >= MAX_RECENT_REQUESTS {
+                g.requests.pop_back();
+            }
+            g.requests.push_front(rec);
+        }
+        self.push_log("info", "3d", format!("{model_id} done: {vertices} verts, {faces} faces in {elapsed_s:.2}s"));
+        self.wake();
+    }
+
+    pub(crate) fn on_mesh3d_error(&self, err: &str) {
+        if let Ok(mut g) = self.mesh3d.lock() {
+            g.status = "idle".to_string();
+        }
+        self.push_log("error", "3d", format!("3D error: {err}"));
+        self.wake();
     }
 
     pub(crate) fn set_audio_model_id(&self, id: String, sample_rate: u32) {
@@ -716,6 +1070,10 @@ impl UiTelemetry {
                 self.request_image_unload();
             } else if cur == 3 && target != 3 {
                 self.request_audio_unload();
+            } else if cur == 4 && target != 4 {
+                self.request_video_unload();
+            } else if cur == 5 && target != 5 {
+                self.request_mesh3d_unload();
             }
             if Instant::now() >= deadline {
                 return false;
@@ -760,9 +1118,25 @@ impl UiTelemetry {
         if img_busy {
             return true;
         }
-        self.audio
+        let aud_busy = self
+            .audio
             .lock()
             .map(|au| au.status == "generating")
+            .unwrap_or(false);
+        if aud_busy {
+            return true;
+        }
+        let vid_busy = self
+            .video
+            .lock()
+            .map(|vd| vd.status == "generating")
+            .unwrap_or(false);
+        if vid_busy {
+            return true;
+        }
+        self.mesh3d
+            .lock()
+            .map(|m3| m3.status == "generating")
             .unwrap_or(false)
     }
 
@@ -1433,10 +1807,20 @@ impl UiTelemetry {
             let aud_res = self.is_audio_resident();
             let aud_load = self.is_audio_loading();
             let aud_gen = self.audio.lock().map(|a| a.status == "generating").unwrap_or(false);
-            let phase = if llm_load || img_load || aud_load {
+            let vid_res = self.is_video_resident();
+            let vid_load = self.is_video_loading();
+            let vid_gen = self.video.lock().map(|v| v.status == "generating").unwrap_or(false);
+            let m3d_res = self.is_mesh3d_resident();
+            let m3d_load = self.is_mesh3d_loading();
+            let m3d_gen = self.mesh3d.lock().map(|m| m.status == "generating").unwrap_or(false);
+            let phase = if llm_load || img_load || aud_load || vid_load || m3d_load {
                 "loading"
             } else if image.status == "generating" {
                 "imaging"
+            } else if vid_gen {
+                "video"
+            } else if m3d_gen {
+                "3d"
             } else if aud_gen {
                 "audio"
             } else if slots.iter().any(|s| s.status == "prefilling") {
@@ -1497,6 +1881,10 @@ impl UiTelemetry {
                 "image_loading": img_load,
                 "audio_resident": aud_res,
                 "audio_loading": aud_load,
+                "video_resident": vid_res,
+                "video_loading": vid_load,
+                "mesh3d_resident": m3d_res,
+                "mesh3d_loading": m3d_load,
                 "uptime_secs": self.started_at.elapsed().as_secs(),
                 "started_unix": self.started_unix,
             });
@@ -1523,6 +1911,8 @@ impl UiTelemetry {
         let active_llm = Path::new(&self.model_path);
         let active_img = self.image_model_path.as_deref().map(Path::new);
         let active_aud = self.audio_model_path.as_deref().map(Path::new);
+        let active_vid = self.video_model_path.as_deref().map(Path::new);
+        let active_3d = self.mesh3d_model_path.as_deref().map(Path::new);
         let mut entries: Vec<PathBuf> = rd.flatten().map(|e| e.path()).collect();
         entries.sort();
         for p in entries {
@@ -1540,18 +1930,34 @@ impl UiTelemetry {
                 if sz == 0 {
                     continue;
                 }
-                let mod_str = if lower.contains("flux")
+                let mod_str = if lower.contains("trellis")
+                    || lower.contains("direct3d")
+                    || lower.contains("mesh3d")
+                    || lower.contains("3d")
+                {
+                    "3d"
+                } else if lower.contains("video")
+                    || lower.contains("minimax-h3")
+                    || lower.contains("wan2")
+                    || lower.contains("ltx")
+                {
+                    "video"
+                } else if lower.contains("voxcpm")
+                    || lower.contains("tts")
+                    || lower.contains("ace-music")
+                    || lower.contains("music")
+                    || lower.contains("yue")
+                    || p.join("audiovae.pth").is_file()
+                {
+                    "audio"
+                } else if lower.contains("dflash") || lower.contains("ubtree") || lower.contains("draft") {
+                    "drafter"
+                } else if lower.contains("flux")
                     || lower.contains("z-image")
                     || lower.contains("qwen-image")
                     || p.join("transformer").is_dir()
                 {
                     "image"
-                } else if lower.contains("dflash") || lower.contains("ubtree") || lower.contains("draft") {
-                    "drafter"
-                } else if lower.contains("video") || lower.contains("minimax-h3") {
-                    "video"
-                } else if lower.contains("voxcpm") || lower.contains("tts") || p.join("audiovae.pth").is_file() {
-                    "audio"
                 } else {
                     "llm"
                 };
@@ -1571,7 +1977,11 @@ impl UiTelemetry {
                     continue;
                 }
                 let sz = std::fs::metadata(&p).map(|m| m.len()).unwrap_or(0);
-                let mod_str = if lower.contains("flux") || lower.contains("z-image") {
+                let mod_str = if lower.contains("trellis") || lower.contains("direct3d") {
+                    "3d"
+                } else if lower.contains("minimax-h3") || lower.contains("wan2") || lower.contains("ltx") {
+                    "video"
+                } else if lower.contains("flux") || lower.contains("z-image") {
                     "image"
                 } else if lower.contains("dflash") || lower.contains("dspark") {
                     "drafter"
@@ -1582,10 +1992,11 @@ impl UiTelemetry {
             } else {
                 continue;
             };
-            let is_active = active_llm.starts_with(&p)
-                || p.starts_with(active_llm)
+            let is_active = (!self.model_path.is_empty() && (active_llm.starts_with(&p) || p.starts_with(active_llm)))
                 || active_img.map(|ip| ip.starts_with(&p) || p.starts_with(ip)).unwrap_or(false)
-                || active_aud.map(|ap| ap.starts_with(&p) || p.starts_with(ap)).unwrap_or(false);
+                || active_aud.map(|ap| ap.starts_with(&p) || p.starts_with(ap)).unwrap_or(false)
+                || active_vid.map(|vp| vp.starts_with(&p) || p.starts_with(vp)).unwrap_or(false)
+                || active_3d.map(|mp| mp.starts_with(&p) || p.starts_with(mp)).unwrap_or(false);
             out.push(LocalModelEntry {
                 name,
                 path: p.to_string_lossy().into_owned(),

@@ -545,6 +545,121 @@ pub(crate) async fn openai_images_generations(
     headers: HeaderMap,
     Json(req): Json<OpenAiImageReq>,
 ) -> Response {
+    openai_images_generations_inner(st, headers, req).await
+}
+
+pub(crate) async fn openai_images_edits(
+    State(st): State<Arc<AppState>>,
+    headers: HeaderMap,
+    req: axum::extract::Request,
+) -> Response {
+    let ct = headers
+        .get(axum::http::header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    if ct.starts_with("multipart/form-data") {
+        let mut mp = match axum::extract::FromRequest::from_request(req, &st).await {
+            Ok(m) => m,
+            Err(e) => {
+                let m: axum::extract::multipart::MultipartRejection = e;
+                return (
+                    StatusCode::BAD_REQUEST,
+                    Json(json!({"error": {"message": format!("invalid multipart request: {m}")}})),
+                )
+                    .into_response();
+            }
+        };
+        let mp: &mut axum::extract::Multipart = &mut mp;
+        let mut prompt = String::new();
+        let mut negative_prompt: Option<String> = None;
+        let mut model: Option<String> = None;
+        let mut n: Option<usize> = None;
+        let mut size: Option<String> = None;
+        let mut width: Option<usize> = None;
+        let mut height: Option<usize> = None;
+        let mut response_format: Option<String> = None;
+        let mut output_format: Option<String> = None;
+        let mut steps: Option<usize> = None;
+        let mut guidance_scale: Option<f32> = None;
+        let mut seed: Option<u64> = None;
+        let mut images: Vec<String> = Vec::new();
+        let mut mask: Option<String> = None;
+        while let Ok(Some(field)) = mp.next_field().await {
+            let name = field.name().unwrap_or("").to_string();
+            match name.as_str() {
+                "image" | "image[]" | "images" => {
+                    if let Ok(bytes) = field.bytes().await {
+                        if !bytes.is_empty() {
+                            images.push(base64::engine::general_purpose::STANDARD.encode(&bytes));
+                        }
+                    }
+                }
+                "mask" => {
+                    if let Ok(bytes) = field.bytes().await {
+                        if !bytes.is_empty() {
+                            mask = Some(base64::engine::general_purpose::STANDARD.encode(&bytes));
+                        }
+                    }
+                }
+                "prompt" => {
+                    if let Ok(v) = field.text().await {
+                        prompt = v;
+                    }
+                }
+                "negative_prompt" => negative_prompt = field.text().await.ok(),
+                "model" => model = field.text().await.ok(),
+                "n" => n = field.text().await.ok().and_then(|s| s.parse().ok()),
+                "size" => size = field.text().await.ok(),
+                "width" => width = field.text().await.ok().and_then(|s| s.parse().ok()),
+                "height" => height = field.text().await.ok().and_then(|s| s.parse().ok()),
+                "response_format" => response_format = field.text().await.ok(),
+                "output_format" => output_format = field.text().await.ok(),
+                "steps" | "num_inference_steps" => {
+                    steps = field.text().await.ok().and_then(|s| s.parse().ok())
+                }
+                "guidance_scale" => {
+                    guidance_scale = field.text().await.ok().and_then(|s| s.parse().ok())
+                }
+                "seed" => seed = field.text().await.ok().and_then(|s| s.parse().ok()),
+                _ => {}
+            }
+        }
+        let parsed = OpenAiImageReq {
+            prompt,
+            negative_prompt,
+            model,
+            n,
+            size,
+            width,
+            height,
+            response_format,
+            output_format,
+            steps,
+            num_inference_steps: None,
+            guidance_scale,
+            seed,
+            image: None,
+            images: if images.is_empty() { None } else { Some(images) },
+            mask,
+        };
+        return openai_images_generations_inner(st, headers, parsed).await;
+    }
+    match axum::extract::FromRequest::from_request(req, &st).await {
+        Ok(Json(parsed)) => openai_images_generations_inner(st, headers, parsed).await,
+        Err(e) => (
+            StatusCode::BAD_REQUEST,
+            Json(json!({"error": {"message": format!("invalid json request: {e}")}})),
+        )
+            .into_response(),
+    }
+}
+
+async fn openai_images_generations_inner(
+    st: Arc<AppState>,
+    headers: HeaderMap,
+    req: OpenAiImageReq,
+) -> Response {
     if !check_auth_keys(&headers, &st.api_keys) {
         return (StatusCode::UNAUTHORIZED, Json(json!({"error": {"message": "invalid api key"}}))).into_response();
     }
