@@ -3,6 +3,7 @@ use rad_cuda::CudaStream;
 
 extern "C" {
     pub fn rad_cuda_moe_init_meta();
+    pub fn rad_cuda_fp4_moe_init_meta();
 
     pub fn rad_cuda_wht128_pre_mul_f16(
         x: *const c_void,
@@ -71,6 +72,33 @@ extern "C" {
         stream: CudaStream,
     );
 
+    pub fn rad_cuda_exl3_moe_mma_w13_f16(
+        x_in: *const c_void,
+        w1_trellis_ptrs: *const *const c_void,
+        w1_suh_ptrs: *const *const c_void,
+        w1_svh_ptrs: *const *const c_void,
+        w3_trellis_ptrs: *const *const c_void,
+        w3_suh_ptrs: *const *const c_void,
+        w3_svh_ptrs: *const *const c_void,
+        next_suh_ptrs: *const *const c_void,
+        expert_ids: *const i32,
+        z_scratch_f32: *mut c_void,
+        gate_scratch: *mut c_void,
+        y_out: *mut c_void,
+        x_rot_scratch: *mut c_void,
+        top_k: i32,
+        m: i32,
+        k: i32,
+        n: i32,
+        bits1: i32,
+        bits3: i32,
+        wht_scale: f32,
+        swiglu_limit: f32,
+        expert_start: i32,
+        n_local_experts: i32,
+        stream: CudaStream,
+    );
+
     pub fn rad_cuda_exl3_batched_group_mma_f16(
         x_in: *const c_void,
         trellis_ptrs: *const *const c_void,
@@ -121,6 +149,30 @@ extern "C" {
         stream: CudaStream,
     );
 
+    pub fn rad_cuda_exl3_to_int4_g32(
+        trellis: *const c_void,
+        suh: *const c_void,
+        svh: *const c_void,
+        w_q4: *mut c_void,
+        s_q4: *mut c_void,
+        k: i32,
+        n: i32,
+        bits: i32,
+        wht_scale: f32,
+        stream: CudaStream,
+    );
+
+    pub fn rad_cuda_int4_g32_gemm_f16(
+        x_in: *const c_void,
+        w_q4: *const c_void,
+        s_q4: *const c_void,
+        y_out: *mut c_void,
+        m: i32,
+        k: i32,
+        n: i32,
+        stream: CudaStream,
+    );
+
     pub fn rad_cuda_fp8_ue8m0_gemm_f16(
         x_in: *const c_void,
         w_e4m3: *const c_void,
@@ -163,6 +215,7 @@ extern "C" {
         stream: CudaStream,
     );
 
+    #[allow(dead_code)]
     pub fn rad_cuda_fp4_ue8m0_moe_f16(
         x_in: *const c_void,
         w_ptrs: *const *const c_void,
@@ -176,6 +229,40 @@ extern "C" {
         n: i32,
         swiglu_limit: f32,
         x_per_expert: i32,
+        expert_start: i32,
+        n_local_experts: i32,
+        stream: CudaStream,
+    );
+
+    pub fn rad_cuda_fp4_ue8m0_moe_w13_f16(
+        x_in: *const c_void,
+        w1_ptrs: *const *const c_void,
+        s1_ptrs: *const *const c_void,
+        w3_ptrs: *const *const c_void,
+        s3_ptrs: *const *const c_void,
+        expert_ids: *const i32,
+        gate_scratch: *mut c_void,
+        y_out: *mut c_void,
+        top_k: i32,
+        m: i32,
+        k: i32,
+        n: i32,
+        swiglu_limit: f32,
+        expert_start: i32,
+        n_local_experts: i32,
+        stream: CudaStream,
+    );
+
+    pub fn rad_cuda_fp4_ue8m0_moe_w2_reuse_f16(
+        x_in: *const c_void,
+        w_ptrs: *const *const c_void,
+        s_ptrs: *const *const c_void,
+        expert_ids: *const i32,
+        y_out: *mut c_void,
+        top_k: i32,
+        m: i32,
+        k: i32,
+        n: i32,
         expert_start: i32,
         n_local_experts: i32,
         stream: CudaStream,
@@ -455,9 +542,28 @@ extern "C" {
         stream: CudaStream,
     );
 
+    #[allow(dead_code)]
     pub fn rad_cuda_markov_argmax_multi_f16(
         logits: *const c_void,
         markov_head: *const c_void,
+        markov_embed: *const c_void,
+        d_prev_toks: *const i32,
+        blk_vals: *mut c_void,
+        blk_ids: *mut c_void,
+        out_vals: *mut c_void,
+        out_ids: *mut c_void,
+        n_users: i32,
+        blk: i32,
+        step_j: i32,
+        vocab_local: i32,
+        rank: i32,
+        stream: CudaStream,
+    );
+
+    pub fn rad_cuda_markov_argmax_multi_i8_f16(
+        logits: *const c_void,
+        markov_head_i8: *const c_void,
+        markov_scale: *const c_void,
         markov_embed: *const c_void,
         d_prev_toks: *const i32,
         blk_vals: *mut c_void,
@@ -607,6 +713,7 @@ extern "C" {
         stream: CudaStream,
     );
 
+    #[allow(dead_code)]
     pub fn rad_cuda_mhc_pre_mix_rmsnorm_only(
         streams: *const c_void,
         prev_pre: *const c_void,
@@ -668,9 +775,25 @@ extern "C" {
         stream: CudaStream,
     );
 
+    #[allow(dead_code)]
     pub fn rad_cuda_markov_argmax_conf_f16(
         logits_row: *const c_void,
         markov_head: *const c_void,
+        markov_embed: *const c_void,
+        prev_tok: i32,
+        blk_vals: *mut c_void,
+        blk_ids: *mut c_void,
+        out_val: *mut c_void,
+        out_id: *mut c_void,
+        vocab_local: i32,
+        rank: i32,
+        stream: CudaStream,
+    );
+
+    pub fn rad_cuda_markov_argmax_conf_i8_f16(
+        logits_row: *const c_void,
+        markov_head_i8: *const c_void,
+        markov_scale: *const c_void,
         markov_embed: *const c_void,
         prev_tok: i32,
         blk_vals: *mut c_void,

@@ -1683,6 +1683,101 @@ void markov_argmax_multi_stage2_k(
     }
 }
 
+__global__ __launch_bounds__(256)
+void markov_argmax_multi_i8_stage1_f16_k(
+    const half* __restrict__ logits,
+    const int8_t* __restrict__ markov_head_i8,
+    const half* __restrict__ markov_scale,
+    const __nv_bfloat16* __restrict__ markov_embed,
+    const int* __restrict__ d_prev_toks,
+    float* __restrict__ blk_vals,
+    int* __restrict__ blk_ids,
+    int n_users,
+    int blk,
+    int step_j,
+    int vocab_local,
+    int rank,
+    int n_blks
+) {
+    int u0 = blockIdx.y * 8;
+    int nu = n_users - u0;
+    if (nu > 8) nu = 8;
+    int tid = threadIdx.x;
+    __shared__ alignas(16) float s_emb[8][256];
+    for (int k = 0; k < nu; ++k) {
+        int prev_tok = d_prev_toks[u0 + k];
+        for (int i = tid; i < rank; i += 256) {
+            s_emb[k][i] = __bfloat162float(markov_embed[(size_t)prev_tok * rank + i]);
+        }
+    }
+    __syncthreads();
+    float best_v[8];
+    int best_i[8];
+    #pragma unroll
+    for (int k = 0; k < 8; ++k) { best_v[k] = -1e30f; best_i[k] = 0; }
+    int sub_id = tid >> 3;
+    int lane8 = tid & 7;
+    int r8 = rank >> 3;
+    for (int v = blockIdx.x * 32 + sub_id; v < vocab_local; v += gridDim.x * 32) {
+        const uint2* mh8 = reinterpret_cast<const uint2*>(markov_head_i8 + (size_t)v * rank);
+        float dot[8] = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
+        for (int i8 = lane8; i8 < r8; i8 += 8) {
+            uint2 wq = __ldg(mh8 + i8);
+            const int8_t* wb = reinterpret_cast<const int8_t*>(&wq);
+            for (int k = 0; k < nu; ++k) {
+                const float4* e4 = reinterpret_cast<const float4*>(s_emb[k]);
+                float4 e0 = e4[i8 * 2];
+                float4 e1 = e4[i8 * 2 + 1];
+                dot[k] = fmaf((float)wb[0], e0.x, fmaf((float)wb[1], e0.y, fmaf((float)wb[2], e0.z, fmaf((float)wb[3], e0.w, dot[k]))));
+                dot[k] = fmaf((float)wb[4], e1.x, fmaf((float)wb[5], e1.y, fmaf((float)wb[6], e1.z, fmaf((float)wb[7], e1.w, dot[k]))));
+            }
+        }
+        float sc = __half2float(__ldg(markov_scale + v));
+        for (int k = 0; k < nu; ++k) {
+            float d = dot[k];
+            d += __shfl_xor_sync(0xFFFFFFFFu, d, 4);
+            d += __shfl_xor_sync(0xFFFFFFFFu, d, 2);
+            d += __shfl_xor_sync(0xFFFFFFFFu, d, 1);
+            if (lane8 == 0) {
+                const half* lr = logits + ((size_t)(u0 + k) * blk + step_j) * vocab_local;
+                float val = __half2float(__ldg(lr + v)) + d * sc;
+                if (val > best_v[k] || (val == best_v[k] && v < best_i[k])) { best_v[k] = val; best_i[k] = v; }
+            }
+        }
+    }
+    int lane = tid & 31;
+    int warp = tid >> 5;
+    __shared__ float sv[8];
+    __shared__ int si[8];
+    for (int k = 0; k < nu; ++k) {
+        float bv = best_v[k];
+        int bi = best_i[k];
+        #pragma unroll
+        for (int m = 16; m > 0; m >>= 1) {
+            float ov = __shfl_xor_sync(0xFFFFFFFFu, bv, m);
+            int oi = __shfl_xor_sync(0xFFFFFFFFu, bi, m);
+            if (ov > bv || (ov == bv && oi < bi)) { bv = ov; bi = oi; }
+        }
+        if (lane == 0) { sv[warp] = bv; si[warp] = bi; }
+        __syncthreads();
+        if (warp == 0) {
+            float gm = (lane < 8) ? sv[lane] : -1e30f;
+            int gi = (lane < 8) ? si[lane] : 0;
+            #pragma unroll
+            for (int m = 4; m > 0; m >>= 1) {
+                float ov = __shfl_xor_sync(0xFFFFFFFFu, gm, m);
+                int oi = __shfl_xor_sync(0xFFFFFFFFu, gi, m);
+                if (ov > gm || (ov == gm && oi < gi)) { gm = ov; gi = oi; }
+            }
+            if (lane == 0) {
+                blk_vals[(size_t)(u0 + k) * n_blks + blockIdx.x] = gm;
+                blk_ids[(size_t)(u0 + k) * n_blks + blockIdx.x] = gi;
+            }
+        }
+        __syncthreads();
+    }
+}
+
 extern "C" void rad_cuda_markov_argmax_multi_f16(
     const half* logits, const half* markov_head, const __nv_bfloat16* markov_embed,
     const int* d_prev_toks, float* blk_vals, int* blk_ids, float* out_vals, int* out_ids,
@@ -1693,5 +1788,18 @@ extern "C" void rad_cuda_markov_argmax_multi_f16(
     if (n_blks < 1) n_blks = 1;
     int u_blks = (n_users + 7) / 8;
     markov_argmax_multi_stage1_f16_k<<<dim3(n_blks, u_blks), 256, 0, stream>>>(logits, markov_head, markov_embed, d_prev_toks, blk_vals, blk_ids, n_users, blk, step_j, vocab_local, rank, n_blks);
+    markov_argmax_multi_stage2_k<<<n_users, 256, 0, stream>>>(blk_vals, blk_ids, out_vals, out_ids, n_blks);
+}
+
+extern "C" void rad_cuda_markov_argmax_multi_i8_f16(
+    const half* logits, const int8_t* markov_head_i8, const half* markov_scale, const __nv_bfloat16* markov_embed,
+    const int* d_prev_toks, float* blk_vals, int* blk_ids, float* out_vals, int* out_ids,
+    int n_users, int blk, int step_j, int vocab_local, int rank, cudaStream_t stream
+) {
+    int n_blks = (vocab_local + 255) / 256;
+    if (n_blks > 256) n_blks = 256;
+    if (n_blks < 1) n_blks = 1;
+    int u_blks = (n_users + 7) / 8;
+    markov_argmax_multi_i8_stage1_f16_k<<<dim3(n_blks, u_blks), 256, 0, stream>>>(logits, markov_head_i8, markov_scale, markov_embed, d_prev_toks, blk_vals, blk_ids, n_users, blk, step_j, vocab_local, rank, n_blks);
     markov_argmax_multi_stage2_k<<<n_users, 256, 0, stream>>>(blk_vals, blk_ids, out_vals, out_ids, n_blks);
 }

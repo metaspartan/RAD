@@ -744,7 +744,7 @@ impl Dsv41Engine {
                             cuda_ops::rad_cuda_mhc_sinkhorn_pre_coeff_rmsnorm(self.d_streams.ptr, b_self, b_peer, lw.hc_ffn_fn.ptr, lw.hc_ffn_base.ptr, lw.hc_ffn_scale.ptr, self.d_pre_a.ptr, lw.ffn_norm.ptr, self.d_h_coeff.ptr, self.d_pre_b.ptr, self.d_normed.ptr, mi, d as i32, tc.hc_sinkhorn_iters as i32, tc.rms_norm_eps, tc.hc_eps, gs);
                             let tk = tc.dspark_num_experts_per_tok as i32;
                             let exp_start = lw.expert_start as i32;
-                            let n_local = lw.experts.len() as i32;
+                            let n_local = lw.n_local_experts as i32;
                             self.aux_stream.fork(gs);
                             self.exl3_proj_aux(self.d_normed.ptr, &lw.shared_w1, self.d_shared_g.ptr, mi, 0, aux);
                             self.exl3_proj_swiglu_aux(self.d_normed.ptr, &lw.shared_w3, self.d_shared_g.ptr, lw.shared_w2.suh_or_null(), self.d_shared_g.ptr, mi, tc.swiglu_limit, aux);
@@ -766,7 +766,7 @@ impl Dsv41Engine {
                     cuda_ops::rad_cuda_mhc_pre_coeff_rmsnorm(self.d_streams.ptr, lw.hc_ffn_fn.ptr, lw.hc_ffn_base.ptr, lw.hc_ffn_scale.ptr, self.d_pre_a.ptr, lw.ffn_norm.ptr, self.d_h_coeff.ptr, self.d_pre_b.ptr, self.d_normed.ptr, mi, d as i32, tc.rms_norm_eps, tc.hc_eps, stream);
                     let tk = tc.dspark_num_experts_per_tok as i32;
                     let exp_start = lw.expert_start as i32;
-                    let n_local = lw.experts.len() as i32;
+                    let n_local = lw.n_local_experts as i32;
                     cuda_ops::rad_cuda_moe_route_sqrtsoftplus(self.d_normed.ptr, lw.gate_w.ptr, lw.gate_bias.ptr, self.d_gate_raw.ptr, self.d_gate_sel.ptr, self.d_topk_ids.ptr, self.d_topk_weights.ptr, mi, tc.dspark_n_routed_experts as i32, d as i32, tk, tc.routed_scaling_factor, stream);
                     self.exl3_proj(self.d_normed.ptr, &lw.shared_w1, self.d_shared_g.ptr, mi, 0, stream);
                     self.exl3_proj_swiglu(self.d_normed.ptr, &lw.shared_w3, self.d_shared_g.ptr, lw.shared_w2.suh_or_null(), self.d_shared_g.ptr, mi, tc.swiglu_limit, stream);
@@ -813,9 +813,9 @@ impl Dsv41Engine {
                         cuda_ops::rad_cuda_mhc_sinkhorn_mix_pre_rmsnorm_only(self.d_streams.ptr, rs, rr, self.d_h_coeff.ptr as *const f32, self.d_pre_b.ptr, mtp.final_norm.ptr, self.d_normed.ptr, mi, d as i32, tc.hc_sinkhorn_iters as i32, tc.rms_norm_eps, tc.hc_eps, gs);
                         if n_steps < blk {
                             cuda_ops::rad_cuda_gather_rows_f16(self.d_normed.ptr, self.d_branch_out.ptr, self.d_gather_idx.ptr as *const i32, n_head as i32, d as i32, gs);
-                            self.exl3_proj(self.d_branch_out.ptr, &self.head, self.d_logits.ptr, n_head as i32, 0, gs);
+                            self.draft_head_proj(self.d_branch_out.ptr, self.d_logits.ptr, n_head as i32, gs);
                         } else {
-                            self.exl3_proj(self.d_normed.ptr, &self.head, self.d_logits.ptr, mi, 0, gs);
+                            self.draft_head_proj(self.d_normed.ptr, self.d_logits.ptr, mi, gs);
                         }
                     })
                 }
@@ -827,9 +827,9 @@ impl Dsv41Engine {
             unsafe {
                 if n_steps < blk {
                     cuda_ops::rad_cuda_gather_rows_f16(self.d_normed.ptr, self.d_branch_out.ptr, self.d_gather_idx.ptr as *const i32, n_head as i32, d as i32, stream);
-                    self.exl3_proj(self.d_branch_out.ptr, &self.head, self.d_logits.ptr, n_head as i32, 0, stream);
+                    self.draft_head_proj(self.d_branch_out.ptr, self.d_logits.ptr, n_head as i32, stream);
                 } else {
-                    self.exl3_proj(self.d_normed.ptr, &self.head, self.d_logits.ptr, mi, 0, stream);
+                    self.draft_head_proj(self.d_normed.ptr, self.d_logits.ptr, mi, stream);
                 }
             }
         }
@@ -846,9 +846,10 @@ impl Dsv41Engine {
                 self.d_tok_ids.copy_from_offset(prev_off, pb, Some(stream)).map_err(CudaFail)?;
             }
             unsafe {
-                cuda_ops::rad_cuda_markov_argmax_multi_f16(
+                cuda_ops::rad_cuda_markov_argmax_multi_i8_f16(
                     self.d_logits.ptr,
-                    mtp.markov_head.ptr,
+                    mtp.markov_head_i8.ptr,
+                    mtp.markov_head_scale.ptr,
                     mtp.markov_embed.ptr,
                     d_prev_ptr,
                     self.d_arg_vals.ptr,

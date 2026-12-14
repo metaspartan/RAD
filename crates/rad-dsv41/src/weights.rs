@@ -29,6 +29,7 @@ impl Exl3Linear {
         self.bits == 0
     }
 
+    #[allow(dead_code)]
     #[inline]
     pub fn is_fp4(&self) -> bool {
         self.bits == 1
@@ -597,6 +598,57 @@ pub fn load_f16_buf_replicated(
     buf_from_slice(&bytes)
 }
 
+pub fn load_f16_and_i8_row_shard(
+    idx: Option<&mut SafetensorsIndex>,
+    name: &str,
+    cols: usize,
+    comm: &mut Tp2Comm,
+) -> Result<(CudaBuf, CudaBuf, CudaBuf)> {
+    let f16_bytes = {
+        let world = comm.world_size();
+        if world > 1 && comm.rank != 0 {
+            comm.recv_bytes()?
+        } else {
+            let idx = idx.ok_or_else(|| anyhow!("rank 0 missing safetensors index"))?;
+            let (meta, raw) = idx.get_tensor(name)?;
+            let bytes = convert_bytes_to_f16(&meta.dtype, raw);
+            if world > 1 {
+                let half = bytes.len() / world;
+                comm.send_bytes(&bytes[half..])?;
+                bytes[..half].to_vec()
+            } else {
+                bytes
+            }
+        }
+    };
+    let rows = (f16_bytes.len() / 2) / cols;
+    let mut i8_bytes = vec![0u8; rows * cols];
+    let mut sc_bytes = Vec::with_capacity(rows * 2);
+    for r in 0..rows {
+        let row_off = r * cols * 2;
+        let mut amax = 0.0f32;
+        for c in 0..cols {
+            let off = row_off + c * 2;
+            let v = f16_to_f32(u16::from_le_bytes([f16_bytes[off], f16_bytes[off + 1]])).abs();
+            if v > amax {
+                amax = v;
+            }
+        }
+        let sc = if amax > 0.0 { amax / 127.0 } else { 0.0 };
+        let inv = if sc > 0.0 { 1.0 / sc } else { 0.0 };
+        sc_bytes.extend_from_slice(&f32_to_f16(sc).to_le_bytes());
+        let dst_off = r * cols;
+        for c in 0..cols {
+            let off = row_off + c * 2;
+            let v = f16_to_f32(u16::from_le_bytes([f16_bytes[off], f16_bytes[off + 1]]));
+            let q = (v * inv).round().clamp(-127.0, 127.0) as i8;
+            i8_bytes[dst_off + c] = q as u8;
+        }
+    }
+    Ok((buf_from_slice(&f16_bytes)?, buf_from_slice(&i8_bytes)?, buf_from_slice(&sc_bytes)?))
+}
+
+#[allow(dead_code)]
 pub fn load_f16_buf_row_shard(
     idx: Option<&mut SafetensorsIndex>,
     name: &str,
@@ -693,10 +745,158 @@ impl IndexerWeights {
     }
 }
 
-pub struct ExpertWeights {
-    pub w1: Exl3Linear,
-    pub w2: Exl3Linear,
-    pub w3: Exl3Linear,
+pub struct ExpertSlab {
+    pub _trel: CudaBuf,
+    pub _suh: CudaBuf,
+    pub _svh: CudaBuf,
+    pub d_trel: CudaBuf,
+    pub d_suh: CudaBuf,
+    pub d_svh: CudaBuf,
+    pub n_dim: usize,
+    pub bits: usize,
+}
+
+fn align256(v: &mut Vec<u8>) {
+    let rem = v.len() & 255;
+    if rem != 0 {
+        v.resize(v.len() + (256 - rem), 0);
+    }
+}
+
+fn ptr_table_from_offs(base: *const core::ffi::c_void, offs: &[u64]) -> Result<CudaBuf> {
+    let b = base as u64;
+    let ptrs: Vec<u64> = offs.iter().map(|&o| b + o).collect();
+    upload_ptr_table(&ptrs)
+}
+
+fn load_expert_proj_slab(
+    idx: Option<&mut SafetensorsIndex>,
+    p: &str,
+    proj: &str,
+    n_experts: usize,
+    row_shard: bool,
+    comm: &mut Tp2Comm,
+) -> Result<ExpertSlab> {
+    let world = comm.world_size();
+    if world > 1 && comm.rank != 0 {
+        let meta = comm.recv_u64_slice()?;
+        let (n_dim, bits, n_e) = (meta[0] as usize, meta[1] as usize, meta[2] as usize);
+        let offs = comm.recv_u64_slice()?;
+        let trel_b = comm.recv_bytes()?;
+        let suh_b = comm.recv_bytes()?;
+        let svh_b = comm.recv_bytes()?;
+        let trel = buf_from_slice(&trel_b)?;
+        let suh = buf_from_slice(&suh_b)?;
+        let svh = buf_from_slice(&svh_b)?;
+        let d_trel = ptr_table_from_offs(trel.ptr, &offs[0..n_e])?;
+        let d_suh = ptr_table_from_offs(suh.ptr, &offs[n_e..2 * n_e])?;
+        let d_svh = ptr_table_from_offs(svh.ptr, &offs[2 * n_e..3 * n_e])?;
+        return Ok(ExpertSlab { _trel: trel, _suh: suh, _svh: svh, d_trel, d_suh, d_svh, n_dim, bits });
+    }
+    let idx = idx.ok_or_else(|| anyhow!("rank 0 missing safetensors index"))?;
+    let mut r0_t = Vec::new();
+    let mut r0_su = Vec::new();
+    let mut r0_sv = Vec::new();
+    let mut r0_to = Vec::with_capacity(n_experts);
+    let mut r0_suo = Vec::with_capacity(n_experts);
+    let mut r0_svo = Vec::with_capacity(n_experts);
+    let mut r1_t = Vec::new();
+    let mut r1_su = Vec::new();
+    let mut r1_sv = Vec::new();
+    let mut r1_to = Vec::with_capacity(if world > 1 { n_experts } else { 0 });
+    let mut r1_suo = Vec::with_capacity(if world > 1 { n_experts } else { 0 });
+    let mut r1_svo = Vec::with_capacity(if world > 1 { n_experts } else { 0 });
+    let mut n_dim = 0usize;
+    let mut bits_out = 0usize;
+    let dummy = [0u8; 16];
+    for e in 0..n_experts {
+        let prefix = format!("{p}.ffn.experts.{e}.{proj}");
+        if let Some((w_all, sc_all, k, n, bits)) = read_fp8_or_fp4(idx, &prefix)? {
+            bits_out = bits;
+            if world <= 1 {
+                n_dim = n;
+                r0_to.push(r0_t.len() as u64); r0_t.extend_from_slice(&w_all); align256(&mut r0_t);
+                r0_suo.push(r0_su.len() as u64); r0_su.extend_from_slice(&sc_all); align256(&mut r0_su);
+                r0_svo.push(r0_sv.len() as u64); r0_sv.extend_from_slice(&dummy); align256(&mut r0_sv);
+            } else if row_shard {
+                n_dim = n;
+                let (w0, s0, _) = if bits == 0 { slice_fp8_row_shard(&w_all, &sc_all, k, n, 0, world)? } else { slice_fp4_row_shard(&w_all, &sc_all, k, n, 0, world)? };
+                let (w1, s1, _) = if bits == 0 { slice_fp8_row_shard(&w_all, &sc_all, k, n, 1, world)? } else { slice_fp4_row_shard(&w_all, &sc_all, k, n, 1, world)? };
+                r0_to.push(r0_t.len() as u64); r0_t.extend_from_slice(&w0); align256(&mut r0_t);
+                r0_suo.push(r0_su.len() as u64); r0_su.extend_from_slice(&s0); align256(&mut r0_su);
+                r0_svo.push(r0_sv.len() as u64); r0_sv.extend_from_slice(&dummy); align256(&mut r0_sv);
+                r1_to.push(r1_t.len() as u64); r1_t.extend_from_slice(&w1); align256(&mut r1_t);
+                r1_suo.push(r1_su.len() as u64); r1_su.extend_from_slice(&s1); align256(&mut r1_su);
+                r1_svo.push(r1_sv.len() as u64); r1_sv.extend_from_slice(&dummy); align256(&mut r1_sv);
+            } else {
+                let (w0, s0, nl) = if bits == 0 { slice_fp8_col_shard(&w_all, &sc_all, k, n, 0, world)? } else { slice_fp4_col_shard(&w_all, &sc_all, k, n, 0, world)? };
+                let (w1, s1, _) = if bits == 0 { slice_fp8_col_shard(&w_all, &sc_all, k, n, 1, world)? } else { slice_fp4_col_shard(&w_all, &sc_all, k, n, 1, world)? };
+                n_dim = nl;
+                r0_to.push(r0_t.len() as u64); r0_t.extend_from_slice(&w0); align256(&mut r0_t);
+                r0_suo.push(r0_su.len() as u64); r0_su.extend_from_slice(&s0); align256(&mut r0_su);
+                r0_svo.push(r0_sv.len() as u64); r0_sv.extend_from_slice(&dummy); align256(&mut r0_sv);
+                r1_to.push(r1_t.len() as u64); r1_t.extend_from_slice(&w1); align256(&mut r1_t);
+                r1_suo.push(r1_su.len() as u64); r1_su.extend_from_slice(&s1); align256(&mut r1_su);
+                r1_svo.push(r1_sv.len() as u64); r1_sv.extend_from_slice(&dummy); align256(&mut r1_sv);
+            }
+        } else {
+            let (k, n, bits) = idx.exl3_shape_and_bits(&prefix)?;
+            bits_out = bits;
+            let trel_all = idx.get_tensor(&format!("{prefix}.trellis"))?.1.to_vec();
+            let suh_all = idx.get_tensor(&format!("{prefix}.suh"))?.1.to_vec();
+            let svh_all = idx.get_tensor(&format!("{prefix}.svh"))?.1.to_vec();
+            if world <= 1 {
+                n_dim = n;
+                r0_to.push(r0_t.len() as u64); r0_t.extend_from_slice(&trel_all); align256(&mut r0_t);
+                r0_suo.push(r0_su.len() as u64); r0_su.extend_from_slice(&suh_all); align256(&mut r0_su);
+                r0_svo.push(r0_sv.len() as u64); r0_sv.extend_from_slice(&svh_all); align256(&mut r0_sv);
+            } else if row_shard {
+                n_dim = n;
+                let (t0, su0, sv0, _) = slice_row_shard(&trel_all, &suh_all, &svh_all, k, n, bits, 0, world)?;
+                let (t1, su1, sv1, _) = slice_row_shard(&trel_all, &suh_all, &svh_all, k, n, bits, 1, world)?;
+                r0_to.push(r0_t.len() as u64); r0_t.extend_from_slice(&t0); align256(&mut r0_t);
+                r0_suo.push(r0_su.len() as u64); r0_su.extend_from_slice(&su0); align256(&mut r0_su);
+                r0_svo.push(r0_sv.len() as u64); r0_sv.extend_from_slice(&sv0); align256(&mut r0_sv);
+                r1_to.push(r1_t.len() as u64); r1_t.extend_from_slice(&t1); align256(&mut r1_t);
+                r1_suo.push(r1_su.len() as u64); r1_su.extend_from_slice(&su1); align256(&mut r1_su);
+                r1_svo.push(r1_sv.len() as u64); r1_sv.extend_from_slice(&sv1); align256(&mut r1_sv);
+            } else {
+                let (t0, su0, sv0, nl) = slice_col_shard(&trel_all, &suh_all, &svh_all, k, n, bits, 0, world)?;
+                let (t1, su1, sv1, _) = slice_col_shard(&trel_all, &suh_all, &svh_all, k, n, bits, 1, world)?;
+                n_dim = nl;
+                r0_to.push(r0_t.len() as u64); r0_t.extend_from_slice(&t0); align256(&mut r0_t);
+                r0_suo.push(r0_su.len() as u64); r0_su.extend_from_slice(&su0); align256(&mut r0_su);
+                r0_svo.push(r0_sv.len() as u64); r0_sv.extend_from_slice(&sv0); align256(&mut r0_sv);
+                r1_to.push(r1_t.len() as u64); r1_t.extend_from_slice(&t1); align256(&mut r1_t);
+                r1_suo.push(r1_su.len() as u64); r1_su.extend_from_slice(&su1); align256(&mut r1_su);
+                r1_svo.push(r1_sv.len() as u64); r1_sv.extend_from_slice(&sv1); align256(&mut r1_sv);
+            }
+        }
+    }
+    if world > 1 {
+        comm.send_u64_slice(&[n_dim as u64, bits_out as u64, n_experts as u64])?;
+        let mut all_offs = Vec::with_capacity(3 * n_experts);
+        all_offs.extend_from_slice(&r1_to);
+        all_offs.extend_from_slice(&r1_suo);
+        all_offs.extend_from_slice(&r1_svo);
+        comm.send_u64_slice(&all_offs)?;
+        comm.send_bytes(&r1_t)?;
+        drop(r1_t);
+        comm.send_bytes(&r1_su)?;
+        drop(r1_su);
+        comm.send_bytes(&r1_sv)?;
+        drop(r1_sv);
+    }
+    let trel = buf_from_slice(&r0_t)?;
+    drop(r0_t);
+    let suh = buf_from_slice(&r0_su)?;
+    drop(r0_su);
+    let svh = buf_from_slice(&r0_sv)?;
+    drop(r0_sv);
+    let d_trel = ptr_table_from_offs(trel.ptr, &r0_to)?;
+    let d_suh = ptr_table_from_offs(suh.ptr, &r0_suo)?;
+    let d_svh = ptr_table_from_offs(svh.ptr, &r0_svo)?;
+    Ok(ExpertSlab { _trel: trel, _suh: suh, _svh: svh, d_trel, d_suh, d_svh, n_dim, bits: bits_out })
 }
 
 pub struct LayerWeights {
@@ -724,17 +924,11 @@ pub struct LayerWeights {
     pub hc_ffn_fn: CudaBuf,
     pub hc_ffn_base: CudaBuf,
     pub hc_ffn_scale: CudaBuf,
-    pub experts: Vec<ExpertWeights>,
+    pub w1_slab: ExpertSlab,
+    pub w2_slab: ExpertSlab,
+    pub w3_slab: ExpertSlab,
+    pub n_local_experts: usize,
     pub expert_start: usize,
-    pub d_w1_trel: CudaBuf,
-    pub d_w1_suh: CudaBuf,
-    pub d_w1_svh: CudaBuf,
-    pub d_w2_trel: CudaBuf,
-    pub d_w2_suh: CudaBuf,
-    pub d_w2_svh: CudaBuf,
-    pub d_w3_trel: CudaBuf,
-    pub d_w3_suh: CudaBuf,
-    pub d_w3_svh: CudaBuf,
 }
 
 fn upload_ptr_table(ptrs: &[u64]) -> Result<CudaBuf> {
@@ -782,39 +976,13 @@ impl LayerWeights {
         }
 
         let expert_start = 0usize;
-        let mut experts = Vec::with_capacity(n_routed_experts);
-        for e in 0..n_routed_experts {
-            experts.push(ExpertWeights {
-                w1: Exl3Linear::load_col_shard(
-                    idx.as_deref_mut(),
-                    &format!("{p}.ffn.experts.{e}.w1"),
-                    comm,
-                )?,
-                w2: Exl3Linear::load_row_shard(
-                    idx.as_deref_mut(),
-                    &format!("{p}.ffn.experts.{e}.w2"),
-                    comm,
-                )?,
-                w3: Exl3Linear::load_col_shard(
-                    idx.as_deref_mut(),
-                    &format!("{p}.ffn.experts.{e}.w3"),
-                    comm,
-                )?,
-            });
-        }
+        let w1_slab = load_expert_proj_slab(idx.as_deref_mut(), p, "w1", n_routed_experts, false, comm)?;
+        let w2_slab = load_expert_proj_slab(idx.as_deref_mut(), p, "w2", n_routed_experts, true, comm)?;
+        let w3_slab = load_expert_proj_slab(idx.as_deref_mut(), p, "w3", n_routed_experts, false, comm)?;
 
         let d_wo_a_trel = upload_ptr_table(&wo_a_slices.iter().map(|s| s.trellis.ptr as u64).collect::<Vec<_>>())?;
         let d_wo_a_suh = upload_ptr_table(&wo_a_slices.iter().map(|s| s.suh.ptr as u64).collect::<Vec<_>>())?;
         let d_wo_a_svh = upload_ptr_table(&wo_a_slices.iter().map(|s| s.svh.ptr as u64).collect::<Vec<_>>())?;
-        let d_w1_trel = upload_ptr_table(&experts.iter().map(|e| e.w1.trellis.ptr as u64).collect::<Vec<_>>())?;
-        let d_w1_suh = upload_ptr_table(&experts.iter().map(|e| e.w1.suh.ptr as u64).collect::<Vec<_>>())?;
-        let d_w1_svh = upload_ptr_table(&experts.iter().map(|e| e.w1.svh.ptr as u64).collect::<Vec<_>>())?;
-        let d_w2_trel = upload_ptr_table(&experts.iter().map(|e| e.w2.trellis.ptr as u64).collect::<Vec<_>>())?;
-        let d_w2_suh = upload_ptr_table(&experts.iter().map(|e| e.w2.suh.ptr as u64).collect::<Vec<_>>())?;
-        let d_w2_svh = upload_ptr_table(&experts.iter().map(|e| e.w2.svh.ptr as u64).collect::<Vec<_>>())?;
-        let d_w3_trel = upload_ptr_table(&experts.iter().map(|e| e.w3.trellis.ptr as u64).collect::<Vec<_>>())?;
-        let d_w3_suh = upload_ptr_table(&experts.iter().map(|e| e.w3.suh.ptr as u64).collect::<Vec<_>>())?;
-        let d_w3_svh = upload_ptr_table(&experts.iter().map(|e| e.w3.svh.ptr as u64).collect::<Vec<_>>())?;
 
         Ok(Self {
             attn_norm: load_raw_buf_replicated(idx.as_deref_mut(), &format!("{p}.attn_norm.weight"), comm)?,
@@ -841,17 +1009,11 @@ impl LayerWeights {
             hc_ffn_fn: load_raw_buf_replicated(idx.as_deref_mut(), &format!("{p}.hc_ffn_fn"), comm)?,
             hc_ffn_base: load_raw_buf_replicated(idx.as_deref_mut(), &format!("{p}.hc_ffn_base"), comm)?,
             hc_ffn_scale: load_raw_buf_replicated(idx.as_deref_mut(), &format!("{p}.hc_ffn_scale"), comm)?,
-            experts,
+            w1_slab,
+            w2_slab,
+            w3_slab,
+            n_local_experts: n_routed_experts,
             expert_start,
-            d_w1_trel,
-            d_w1_suh,
-            d_w1_svh,
-            d_w2_trel,
-            d_w2_suh,
-            d_w2_svh,
-            d_w3_trel,
-            d_w3_suh,
-            d_w3_svh,
         })
     }
 }

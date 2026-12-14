@@ -48,6 +48,7 @@ pub struct Dsv41Engine {
     pub embed: CudaBuf,
     pub final_norm: CudaBuf,
     pub head: Exl3Linear,
+    pub draft_head: Option<(CudaBuf, CudaBuf)>,
     pub layers: Vec<LayerWeights>,
     pub kv_caches: Vec<KvCacheLayer>,
     pub comp_slots: Vec<CompKvSlot>,
@@ -273,8 +274,33 @@ impl Dsv41Engine {
         };
 
         let d = tc.hidden_size;
+        let wht_scale = 1.0f32 / 128.0f32.sqrt();
+        let use_draft_q4 = std::env::var("RAD_DRAFT_HEAD_Q4").map(|v| v == "1").unwrap_or(false);
+        let draft_head = if use_draft_q4 && mtp.is_some() && !head.is_fp8() && (head.k % 128) == 0 && (head.n % 128) == 0 {
+            let w_q4 = CudaBuf::new(head.n * (head.k / 2)).map_err(CudaFail)?;
+            let s_q4 = CudaBuf::new(head.n * (head.k / 32) * 2).map_err(CudaFail)?;
+            unsafe {
+                cuda_ops::rad_cuda_exl3_to_int4_g32(
+                    head.trellis.ptr,
+                    head.suh.ptr,
+                    head.svh.ptr,
+                    w_q4.ptr,
+                    s_q4.ptr,
+                    head.k as i32,
+                    head.n as i32,
+                    head.bits as i32,
+                    wht_scale,
+                    std::ptr::null_mut(),
+                );
+            }
+            rad_cuda::sync_device().map_err(CudaFail)?;
+            Some((w_q4, s_q4))
+        } else {
+            None
+        };
         unsafe {
             cuda_ops::rad_cuda_moe_init_meta();
+            cuda_ops::rad_cuda_fp4_moe_init_meta();
         }
         comm.set_nodelay(true);
         let n_heads_local = tc.num_attention_heads / world;
@@ -296,6 +322,7 @@ impl Dsv41Engine {
             embed,
             final_norm,
             head,
+            draft_head,
             layers,
             kv_caches,
             comp_slots,
@@ -320,7 +347,7 @@ impl Dsv41Engine {
             d_z_scratch: CudaBuf::new(z_elems * 4).map_err(CudaFail)?,
             aux_stream: CudaAuxStream::new().map_err(CudaFail)?,
             d_xrot_aux: CudaBuf::new(MAX_BATCH * (3 * d) * 2).map_err(CudaFail)?,
-            d_z_aux: CudaBuf::new(MAX_BATCH * d * 4).map_err(CudaFail)?,
+            d_z_aux: CudaBuf::new((MAX_BATCH * d * 4).max(3 * d * d * 2)).map_err(CudaFail)?,
             d_kv_aux: CudaBuf::new(MAX_BATCH * tc.head_dim * 2).map_err(CudaFail)?,
             d_q_lora: CudaBuf::new(MAX_BATCH * tc.q_lora_rank * 2).map_err(CudaFail)?,
             d_q_normed: CudaBuf::new(MAX_BATCH * tc.q_lora_rank * 2).map_err(CudaFail)?,
@@ -389,7 +416,7 @@ impl Dsv41Engine {
         stream: CudaStream,
     ) {
         if w.is_fp8() {
-            let scratch = if m <= 16 || (w.k * w.n) <= max_w_elems { z_buf } else { std::ptr::null_mut() };
+            let scratch = if m <= 64 || (w.k * w.n) <= max_w_elems { z_buf } else { std::ptr::null_mut() };
             cuda_ops::rad_cuda_fp8_ue8m0_gemm_f16(
                 x, w.trellis.ptr, w.suh.ptr, scratch, y,
                 m, w.k as i32, w.n as i32, add_to_y, stream,
@@ -416,11 +443,21 @@ impl Dsv41Engine {
     }
 
     pub(crate) unsafe fn exl3_proj(&self, x: *const c_void, w: &Exl3Linear, y: *mut c_void, m: i32, add_to_y: i32, stream: CudaStream) {
-        self.exl3_proj_impl(x, w, self.d_xrot.ptr, self.d_z_scratch.ptr, y, m, false, add_to_y, 100_663_296, stream);
+        self.exl3_proj_impl(x, w, self.d_xrot.ptr, self.d_z_scratch.ptr, y, m, false, add_to_y, self.d_z_scratch.len / 2, stream);
+    }
+
+    pub(crate) unsafe fn draft_head_proj(&self, x: *const c_void, y: *mut c_void, m: i32, stream: CudaStream) {
+        if let Some((ref w_q4, ref s_q4)) = self.draft_head {
+            cuda_ops::rad_cuda_int4_g32_gemm_f16(
+                x, w_q4.ptr, s_q4.ptr, y, m, self.head.k as i32, self.head.n as i32, stream,
+            );
+            return;
+        }
+        self.exl3_proj(x, &self.head, y, m, 0, stream);
     }
 
     pub(crate) unsafe fn exl3_proj_prerot(&self, x_rot: *const c_void, w: &Exl3Linear, y: *mut c_void, m: i32, add_to_y: i32, stream: CudaStream) {
-        self.exl3_proj_impl(x_rot, w, self.d_xrot.ptr, self.d_z_scratch.ptr, y, m, true, add_to_y, 100_663_296, stream);
+        self.exl3_proj_impl(x_rot, w, self.d_xrot.ptr, self.d_z_scratch.ptr, y, m, true, add_to_y, self.d_z_scratch.len / 2, stream);
     }
 
     pub(crate) unsafe fn exl3_proj_swiglu(
@@ -428,7 +465,7 @@ impl Dsv41Engine {
         y: *mut c_void, m: i32, swiglu_limit: f32, stream: CudaStream,
     ) {
         if w.is_fp8() {
-            let scratch = if m <= 16 || (w.k * w.n) <= 100_663_296 { self.d_z_scratch.ptr } else { std::ptr::null_mut() };
+            let scratch = if m <= 64 || (w.k * w.n) <= self.d_z_scratch.len / 2 { self.d_z_scratch.ptr } else { std::ptr::null_mut() };
             cuda_ops::rad_cuda_fp8_ue8m0_swiglu_f16(x, w.trellis.ptr, w.suh.ptr, scratch, gate_in, next_suh, y, m, w.k as i32, w.n as i32, self.wht_scale, swiglu_limit, stream);
             return;
         }
@@ -437,11 +474,11 @@ impl Dsv41Engine {
     }
 
     pub(crate) unsafe fn exl3_proj_aux(&self, x: *const c_void, w: &Exl3Linear, y: *mut c_void, m: i32, add_to_y: i32, stream: CudaStream) {
-        self.exl3_proj_impl(x, w, self.d_xrot_aux.ptr, self.d_z_aux.ptr, y, m, false, add_to_y, 20_971_520, stream);
+        self.exl3_proj_impl(x, w, self.d_xrot_aux.ptr, self.d_z_aux.ptr, y, m, false, add_to_y, self.d_z_aux.len / 2, stream);
     }
 
     pub(crate) unsafe fn exl3_proj_prerot_aux(&self, x_rot: *const c_void, w: &Exl3Linear, y: *mut c_void, m: i32, add_to_y: i32, stream: CudaStream) {
-        self.exl3_proj_impl(x_rot, w, self.d_xrot_aux.ptr, self.d_z_aux.ptr, y, m, true, add_to_y, 20_971_520, stream);
+        self.exl3_proj_impl(x_rot, w, self.d_xrot_aux.ptr, self.d_z_aux.ptr, y, m, true, add_to_y, self.d_z_aux.len / 2, stream);
     }
 
     pub(crate) unsafe fn exl3_proj_swiglu_aux(
@@ -449,7 +486,7 @@ impl Dsv41Engine {
         y: *mut c_void, m: i32, swiglu_limit: f32, stream: CudaStream,
     ) {
         if w.is_fp8() {
-            let scratch = if m <= 16 || (w.k * w.n) <= 20_971_520 { self.d_z_aux.ptr } else { std::ptr::null_mut() };
+            let scratch = if m <= 64 || (w.k * w.n) <= self.d_z_aux.len / 2 { self.d_z_aux.ptr } else { std::ptr::null_mut() };
             cuda_ops::rad_cuda_fp8_ue8m0_swiglu_f16(x, w.trellis.ptr, w.suh.ptr, scratch, gate_in, next_suh, y, m, w.k as i32, w.n as i32, self.wht_scale, swiglu_limit, stream);
             return;
         }
@@ -525,32 +562,62 @@ impl Dsv41Engine {
     pub(crate) unsafe fn moe_experts_proj(&self, lw: &LayerWeights, tk: i32, mi: i32, stream: CudaStream) {
         let tc = &self.cfg.text_config;
         let d = tc.hidden_size as i32;
-        let inter = lw.experts[0].w1.n as i32;
+        let inter = lw.w1_slab.n_dim as i32;
         let exp_start = lw.expert_start as i32;
-        let n_local = lw.experts.len() as i32;
-        if lw.experts[0].w1.is_fp4() {
-            cuda_ops::rad_cuda_fp4_ue8m0_moe_f16(
-                self.d_normed.ptr, lw.d_w1_trel.ptr as *const *const c_void, lw.d_w1_suh.ptr as *const *const c_void,
-                self.d_topk_ids.ptr as *const i32, std::ptr::null(), self.d_moe_gate.ptr,
-                tk, mi, d, inter, tc.swiglu_limit, 0, exp_start, n_local, stream,
+        let n_local = lw.n_local_experts as i32;
+        if lw.w1_slab.bits == 1 {
+            cuda_ops::rad_cuda_fp4_ue8m0_moe_w13_f16(
+                self.d_normed.ptr,
+                lw.w1_slab.d_trel.ptr as *const *const c_void,
+                lw.w1_slab.d_suh.ptr as *const *const c_void,
+                lw.w3_slab.d_trel.ptr as *const *const c_void,
+                lw.w3_slab.d_suh.ptr as *const *const c_void,
+                self.d_topk_ids.ptr as *const i32,
+                self.d_moe_gate.ptr,
+                self.d_moe_act.ptr,
+                tk, mi, d, inter, tc.swiglu_limit, exp_start, n_local, stream,
             );
-            cuda_ops::rad_cuda_fp4_ue8m0_moe_f16(
-                self.d_normed.ptr, lw.d_w3_trel.ptr as *const *const c_void, lw.d_w3_suh.ptr as *const *const c_void,
-                self.d_topk_ids.ptr as *const i32, self.d_moe_gate.ptr, self.d_moe_act.ptr,
-                tk, mi, d, inter, tc.swiglu_limit, 0, exp_start, n_local, stream,
-            );
-            cuda_ops::rad_cuda_fp4_ue8m0_moe_f16(
-                self.d_moe_act.ptr, lw.d_w2_trel.ptr as *const *const c_void, lw.d_w2_suh.ptr as *const *const c_void,
-                self.d_topk_ids.ptr as *const i32, std::ptr::null(), self.d_moe_outs.ptr,
-                tk, mi, inter, d, tc.swiglu_limit, 1, exp_start, n_local, stream,
+            cuda_ops::rad_cuda_fp4_ue8m0_moe_w2_reuse_f16(
+                self.d_moe_act.ptr,
+                lw.w2_slab.d_trel.ptr as *const *const c_void,
+                lw.w2_slab.d_suh.ptr as *const *const c_void,
+                self.d_topk_ids.ptr as *const i32,
+                self.d_moe_outs.ptr,
+                tk, mi, inter, d, exp_start, n_local, stream,
             );
         } else {
-            let bits = lw.experts[0].w1.bits as i32;
-            let bits2 = lw.experts[0].w2.bits as i32;
-            let bits3 = lw.experts[0].w3.bits as i32;
-            cuda_ops::rad_cuda_exl3_moe_mma_f16(self.d_normed.ptr, lw.d_w1_trel.ptr as *const *const c_void, lw.d_w1_suh.ptr as *const *const c_void, lw.d_w1_svh.ptr as *const *const c_void, std::ptr::null(), self.d_topk_ids.ptr as *const i32, self.d_z_scratch.ptr, std::ptr::null(), self.d_moe_gate.ptr, self.d_moe_outs.ptr, tk, mi, d, inter, bits, self.wht_scale, tc.swiglu_limit, 0, exp_start, n_local, 0, stream);
-            cuda_ops::rad_cuda_exl3_moe_mma_f16(self.d_normed.ptr, lw.d_w3_trel.ptr as *const *const c_void, lw.d_w3_suh.ptr as *const *const c_void, lw.d_w3_svh.ptr as *const *const c_void, lw.d_w2_suh.ptr as *const *const c_void, self.d_topk_ids.ptr as *const i32, self.d_z_scratch.ptr, self.d_moe_gate.ptr, self.d_moe_act.ptr, self.d_moe_outs.ptr, tk, mi, d, inter, bits3, self.wht_scale, tc.swiglu_limit, 0, exp_start, n_local, 1, stream);
-            cuda_ops::rad_cuda_exl3_moe_mma_f16(self.d_moe_act.ptr, lw.d_w2_trel.ptr as *const *const c_void, std::ptr::null(), lw.d_w2_svh.ptr as *const *const c_void, std::ptr::null(), self.d_topk_ids.ptr as *const i32, self.d_z_scratch.ptr, std::ptr::null(), self.d_moe_outs.ptr, self.d_moe_act.ptr, tk, mi, inter, d, bits2, self.wht_scale, tc.swiglu_limit, 1, exp_start, n_local, 1, stream);
+            let bits = lw.w1_slab.bits as i32;
+            let bits2 = lw.w2_slab.bits as i32;
+            let bits3 = lw.w3_slab.bits as i32;
+            cuda_ops::rad_cuda_exl3_moe_mma_w13_f16(
+                self.d_normed.ptr,
+                lw.w1_slab.d_trel.ptr as *const *const c_void,
+                lw.w1_slab.d_suh.ptr as *const *const c_void,
+                lw.w1_slab.d_svh.ptr as *const *const c_void,
+                lw.w3_slab.d_trel.ptr as *const *const c_void,
+                lw.w3_slab.d_suh.ptr as *const *const c_void,
+                lw.w3_slab.d_svh.ptr as *const *const c_void,
+                lw.w2_slab.d_suh.ptr as *const *const c_void,
+                self.d_topk_ids.ptr as *const i32,
+                self.d_z_scratch.ptr,
+                self.d_moe_gate.ptr,
+                self.d_moe_act.ptr,
+                self.d_moe_outs.ptr,
+                tk, mi, d, inter, bits, bits3, self.wht_scale, tc.swiglu_limit, exp_start, n_local, stream,
+            );
+            cuda_ops::rad_cuda_exl3_moe_mma_f16(
+                self.d_moe_act.ptr,
+                lw.w2_slab.d_trel.ptr as *const *const c_void,
+                std::ptr::null(),
+                lw.w2_slab.d_svh.ptr as *const *const c_void,
+                std::ptr::null(),
+                self.d_topk_ids.ptr as *const i32,
+                self.d_z_scratch.ptr,
+                std::ptr::null(),
+                self.d_moe_outs.ptr,
+                self.d_moe_act.ptr,
+                tk, mi, inter, d, bits2, self.wht_scale, tc.swiglu_limit, 1, exp_start, n_local, 1, stream,
+            );
         }
     }
 
@@ -569,7 +636,8 @@ impl Dsv41Engine {
         let n_heads_local = tc.num_attention_heads / self.world;
         let lw = &self.layers[l];
         let aux = self.aux_stream.stream;
-        if l > 0 && self.engram_layers.is_empty() {
+        let has_engram = self.engram_layers.iter().any(|e| e.layer_id == l);
+        if l > 0 && !has_engram {
             self.aux_stream.fork(stream);
             if let Some(ref mtp) = self.mtp {
                 if let Some(slot) = tc.dspark_target_layer_ids.iter().position(|&id| id == l) {
@@ -959,7 +1027,7 @@ impl Dsv41Engine {
 
         let tk = tc.num_experts_per_tok as i32;
         let exp_start = lw.expert_start as i32;
-        let n_local = lw.experts.len() as i32;
+        let n_local = lw.n_local_experts as i32;
         self.moe_experts_proj(lw, tk, mi, stream);
         self.aux_stream.join(stream);
         cuda_ops::rad_cuda_moe_weighted_sum_f16(
@@ -1134,7 +1202,8 @@ impl Dsv41Engine {
                 };
                 let gkey = (l, m, attn_mode);
                 if !self.attn_graphs.contains_key(&gkey) {
-                    let prev_mix = if l > 0 && self.engram_layers.is_empty() {
+                    let has_engram = self.engram_layers.iter().any(|e| e.layer_id == l);
+                    let prev_mix = if l > 0 && !has_engram {
                         comm.rdma_ptrs_slot(1).map(|(s, r)| (s as *const c_void, r as *const c_void))
                     } else {
                         None
@@ -1196,9 +1265,10 @@ impl Dsv41Engine {
                 t_ar2_us += t3.elapsed().as_secs_f64() * 1e6;
             }
 
-            if !(use_graph && self.engram_layers.is_empty() && l + 1 < self.layers.len()) {
+            let next_is_engram = l + 1 < self.layers.len() && self.engram_layers.iter().any(|e| e.layer_id == l + 1);
+            if !(use_graph && !next_is_engram && l + 1 < self.layers.len()) {
                 unsafe {
-                    if self.engram_layers.is_empty() {
+                    if !next_is_engram {
                         let next_norm = if l + 1 < self.layers.len() {
                             self.layers[l + 1].attn_norm.ptr
                         } else {
@@ -1311,14 +1381,11 @@ impl Dsv41Engine {
         let m = tokens.len();
         let start_pos = self.pos as i32;
         self.forward_layers(tokens, comm, false)?;
-        let tc = &self.cfg.text_config;
-        let d = tc.hidden_size;
         let stream: CudaStream = std::ptr::null_mut();
         let has_mtp = self.mtp.is_some();
         let use_head_graph = self.kv_slot_base == 0
             && self.kv_slot_ctx == self.max_ctx
             && matches!(m, 1 | 2 | 3 | 4 | 5 | 6 | 8 | 11 | 12 | 16 | 21 | 24 | 32 | 64 | 128 | 256)
-            && self.engram_layers.is_empty()
             && comm.rdma_ptrs().is_some();
         if use_head_graph {
             if !self.head_mtp_graphs.contains_key(&m) {
@@ -1359,9 +1426,6 @@ impl Dsv41Engine {
                         self.enqueue_update_mtp_aux(mtp, m as i32, start_pos, std::ptr::null(), self.aux_stream.stream);
                     }
                 }
-                if !self.engram_layers.is_empty() {
-                    cuda_ops::rad_cuda_mhc_pre_mix_rmsnorm_only(self.d_streams.ptr, self.d_pre_b.ptr, self.final_norm.ptr, self.d_normed.ptr, m as i32, d as i32, tc.rms_norm_eps, stream);
-                }
                 self.exl3_proj(self.d_normed.ptr, &self.head, self.d_logits.ptr, m as i32, 0, stream);
                 cuda_ops::rad_cuda_argmax_f16(
                     self.d_logits.ptr,
@@ -1393,8 +1457,7 @@ impl Dsv41Engine {
         let m = tokens.len();
         let start_pos = self.pos as i32;
         self.forward_layers(tokens, comm, false)?;
-        let tc = &self.cfg.text_config;
-        let d = tc.hidden_size;
+        let d = self.cfg.text_config.hidden_size;
         let stream: CudaStream = std::ptr::null_mut();
         let last = m - 1;
         let has_mtp = self.mtp.is_some();
@@ -1405,14 +1468,7 @@ impl Dsv41Engine {
                     self.enqueue_update_mtp_aux(mtp, m as i32, start_pos, std::ptr::null(), self.aux_stream.stream);
                 }
             }
-            let head_in = if self.engram_layers.is_empty() {
-                (self.d_normed.ptr as *const u8).add(last * d * 2) as *const c_void
-            } else {
-                let s_last = (self.d_streams.ptr as *const u8).add(last * 4 * d * 4) as *const c_void;
-                let p_last = (self.d_pre_b.ptr as *const u8).add(last * 4 * 4) as *const c_void;
-                cuda_ops::rad_cuda_mhc_pre_mix_rmsnorm_only(s_last, p_last, self.final_norm.ptr, self.d_normed.ptr, 1, d as i32, tc.rms_norm_eps, stream);
-                self.d_normed.ptr as *const c_void
-            };
+            let head_in = (self.d_normed.ptr as *const u8).add(last * d * 2) as *const c_void;
             self.exl3_proj(head_in, &self.head, self.d_logits.ptr, 1, 0, stream);
             cuda_ops::rad_cuda_argmax_f16(
                 self.d_logits.ptr,
@@ -1530,7 +1586,7 @@ impl Dsv41Engine {
         unsafe {
             let tk = tc.num_experts_per_tok as i32;
             let exp_start = lw.expert_start as i32;
-            let n_local = lw.experts.len() as i32;
+            let n_local = lw.n_local_experts as i32;
             self.moe_experts_proj(lw, tk, mi, stream);
             cuda_ops::rad_cuda_moe_weighted_sum_f16(self.d_moe_outs.ptr, self.d_topk_weights.ptr as *const f32, self.d_topk_ids.ptr as *const i32, self.d_shared_out.ptr, branch_dst1, mi, tk, d as i32, exp_start, n_local, stream);
         }
@@ -1609,21 +1665,53 @@ impl Dsv41Engine {
             std::env::var("RAD_DSPARK_MIN_P1")
                 .ok()
                 .and_then(|s| s.parse::<f32>().ok())
-                .unwrap_or(0.30f32)
+                .unwrap_or(0.22f32)
         });
         let min_p2 = *MIN_P2.get_or_init(|| {
             std::env::var("RAD_DSPARK_MIN_P2")
                 .ok()
                 .and_then(|s| s.parse::<f32>().ok())
-                .unwrap_or(0.20f32)
+                .unwrap_or(0.14f32)
         });
+        let draft_blk_ms = if self.draft_head.is_some() { 4.8f32 } else { 5.6f32 };
+        let ver_ms_at = |m_len: usize| -> f32 {
+            match m_len {
+                0..=6 => 51.0f32,
+                7..=11 => 64.0f32,
+                12..=16 => 72.0f32,
+                _ => 80.0f32,
+            }
+        };
         let mut p_cum = 1.0f32;
+        let mut pc_est = 1.0f32;
+        let mut ee_est = 1.0f32;
+        let mut blocks_drafted = 0usize;
 
         for b_idx in 0..n_blk {
-            let min_p = if b_idx == 1 { min_p1 } else if b_idx == 2 { min_p2 } else { 0.16f32 };
-            if b_idx > 0 && (evict_alpha <= 0.0f32 || p_cum < min_p) {
-                break;
+            if b_idx > 0 {
+                if evict_alpha <= 0.0f32 {
+                    break;
+                }
+                let m_cur = out.len();
+                let cur_t = (b_idx as f32) * draft_blk_ms + ver_ms_at(m_cur);
+                let nxt_t = ((b_idx + 1) as f32) * draft_blk_ms + ver_ms_at(m_cur + blk);
+                let tail_start = probs.len().saturating_sub(blk);
+                let tail_p = probs[tail_start..].iter().copied().sum::<f32>() / (probs.len() - tail_start).max(1) as f32;
+                let p_cont = tail_p.powf(0.60f32).clamp(0.45f32, 0.96f32);
+                let mut e_extra = 0.0f32;
+                let mut pc_proj = pc_est;
+                for _ in 0..blk {
+                    pc_proj *= p_cont;
+                    e_extra += pc_proj;
+                }
+                let rate_now = ee_est / cur_t;
+                let rate_nxt = (ee_est + e_extra) / nxt_t;
+                let min_p = if b_idx == 1 { min_p1 } else if b_idx == 2 { min_p2 } else { 0.12f32 };
+                if rate_nxt <= rate_now || (p_cum < min_p && rate_nxt <= rate_now * 1.03f32) {
+                    break;
+                }
             }
+            blocks_drafted += 1;
             let start_pos = (self.pos + b_idx * blk) as i32;
             self.d_start_pos.copy_from(&start_pos.to_le_bytes(), Some(stream)).map_err(CudaFail)?;
             let mut draft_in = vec![tc.dspark_noise_token_id; blk];
@@ -1703,7 +1791,7 @@ impl Dsv41Engine {
                                 cuda_ops::rad_cuda_mhc_sinkhorn_pre_coeff_rmsnorm(self.d_streams.ptr, b_self, b_peer, lw.hc_ffn_fn.ptr, lw.hc_ffn_base.ptr, lw.hc_ffn_scale.ptr, self.d_pre_a.ptr, lw.ffn_norm.ptr, self.d_h_coeff.ptr, self.d_pre_b.ptr, self.d_normed.ptr, mi, d as i32, tc.hc_sinkhorn_iters as i32, tc.rms_norm_eps, tc.hc_eps, gs);
                                 let tk = tc.dspark_num_experts_per_tok as i32;
                                 let exp_start = lw.expert_start as i32;
-                                let n_local = lw.experts.len() as i32;
+                                let n_local = lw.n_local_experts as i32;
                                 self.aux_stream.fork(gs);
                                 self.exl3_proj_aux(self.d_normed.ptr, &lw.shared_w1, self.d_shared_g.ptr, mi, 0, aux);
                                 self.exl3_proj_swiglu_aux(self.d_normed.ptr, &lw.shared_w3, self.d_shared_g.ptr, lw.shared_w2.suh_or_null(), self.d_shared_g.ptr, mi, tc.swiglu_limit, aux);
@@ -1725,7 +1813,7 @@ impl Dsv41Engine {
                         cuda_ops::rad_cuda_mhc_pre_coeff_rmsnorm(self.d_streams.ptr, lw.hc_ffn_fn.ptr, lw.hc_ffn_base.ptr, lw.hc_ffn_scale.ptr, self.d_pre_a.ptr, lw.ffn_norm.ptr, self.d_h_coeff.ptr, self.d_pre_b.ptr, self.d_normed.ptr, mi, d as i32, tc.rms_norm_eps, tc.hc_eps, stream);
                         let tk = tc.dspark_num_experts_per_tok as i32;
                         let exp_start = lw.expert_start as i32;
-                        let n_local = lw.experts.len() as i32;
+                        let n_local = lw.n_local_experts as i32;
                         cuda_ops::rad_cuda_moe_route_sqrtsoftplus(self.d_normed.ptr, lw.gate_w.ptr, lw.gate_bias.ptr, self.d_gate_raw.ptr, self.d_gate_sel.ptr, self.d_topk_ids.ptr, self.d_topk_weights.ptr, mi, tc.dspark_n_routed_experts as i32, d as i32, tk, tc.routed_scaling_factor, stream);
                         self.exl3_proj(self.d_normed.ptr, &lw.shared_w1, self.d_shared_g.ptr, mi, 0, stream);
                         self.exl3_proj_swiglu(self.d_normed.ptr, &lw.shared_w3, self.d_shared_g.ptr, lw.shared_w2.suh_or_null(), self.d_shared_g.ptr, mi, tc.swiglu_limit, stream);
@@ -1756,7 +1844,7 @@ impl Dsv41Engine {
                     let g = unsafe {
                         CudaCapturedGraph::capture(|gs| {
                             cuda_ops::rad_cuda_mhc_sinkhorn_mix_pre_rmsnorm_only(self.d_streams.ptr, rs, rr, self.d_h_coeff.ptr as *const f32, self.d_pre_b.ptr, mtp.final_norm.ptr, self.d_normed.ptr, mi, d as i32, tc.hc_sinkhorn_iters as i32, tc.rms_norm_eps, tc.hc_eps, gs);
-                            self.exl3_proj(self.d_normed.ptr, &self.head, self.d_logits.ptr, mi, 0, gs);
+                            self.draft_head_proj(self.d_normed.ptr, self.d_logits.ptr, mi, gs);
                         })
                     }
                     .map_err(CudaFail)?;
@@ -1765,16 +1853,17 @@ impl Dsv41Engine {
                 self.mtp_head_graph.as_ref().unwrap().launch_on(stream).map_err(CudaFail)?;
             } else {
                 unsafe {
-                    self.exl3_proj(self.d_normed.ptr, &self.head, self.d_logits.ptr, mi, 0, stream);
+                    self.draft_head_proj(self.d_normed.ptr, self.d_logits.ptr, mi, stream);
                 }
             }
             for i in 0..blk {
                 let prev_tok = *out.last().unwrap();
                 unsafe {
                     let row_ptr = (self.d_logits.ptr as *const u8).add(i * v_local * 2) as *const c_void;
-                    cuda_ops::rad_cuda_markov_argmax_conf_f16(
+                    cuda_ops::rad_cuda_markov_argmax_conf_i8_f16(
                         row_ptr,
-                        mtp.markov_head.ptr,
+                        mtp.markov_head_i8.ptr,
+                        mtp.markov_head_scale.ptr,
                         mtp.markov_embed.ptr,
                         prev_tok,
                         self.d_arg_vals.ptr,
@@ -1794,28 +1883,31 @@ impl Dsv41Engine {
                 let p_raw = comm.all_reduce_argmax_conf(&mut bval, &mut bid, sum_exp)?;
                 let p_eff = (p_raw * evict_alpha.max(0.0f32)).min(1.0f32);
                 p_cum *= p_eff;
+                pc_est *= p_eff.powf(0.60f32);
+                ee_est += pc_est;
                 probs.push(p_eff);
                 out.push(bid);
             }
         }
-        if evict_alpha > 0.0f32 && out.len() >= 6 {
+        if evict_alpha > 0.0f32 && out.len() > 6 {
             let mut e_at = [1.0f32; 24];
             let mut pc = 1.0f32;
             let mut ee = 1.0f32;
             for (idx, &p) in probs.iter().enumerate() {
-                pc *= p.powf(0.75f32);
+                pc *= p.powf(0.60f32);
                 ee += pc;
                 let m_len = idx + 2;
                 if m_len < e_at.len() {
                     e_at[m_len] = ee;
                 }
             }
-            let cands: &[(usize, f32)] = &[(6, 61.6f32), (11, 76.0f32), (16, 91.0f32), (21, 106.0f32)];
+            let paid_draft_ms = (blocks_drafted as f32) * draft_blk_ms;
+            let cands: &[usize] = &[6, 11, 16, 21];
             let mut best_m = out.len();
             let mut best_r = -1.0f32;
-            for &(cm, t_ms) in cands {
+            for &cm in cands {
                 if cm <= out.len() {
-                    let r = e_at[cm] / t_ms;
+                    let r = e_at[cm] / (paid_draft_ms + ver_ms_at(cm));
                     if r > best_r {
                         best_r = r;
                         best_m = cm;

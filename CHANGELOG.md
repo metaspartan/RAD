@@ -2,6 +2,19 @@
 
 All notable changes to RAD are documented in this file.
 
+## [v0.81.0]
+
+### Improved & Fixed
+- **DeepSeek-V4.1-Flash-1214 TP=2 + DSpark MTP Major Speedups (`2.5bpw mcg` + `FP8/FP4` + `INT8` Markov)** (`kernels/cuda/rad_exl3_mma.cu`, `kernels/cuda/rad_dsv41_fp8.cu`, `kernels/cuda/rad_dsv41_router.cu`, `kernels/cuda/rad_dsv41_dsa.cu`, `kernels/cuda/rad_exl3_prefill.cu`, `crates/rad-dsv41/src/{engine,multi,mtp,weights,cuda_ops}.rs`):
+  - Added fused `2.5bpw mcg` MoE `w1+w3+SwiGLU+next_suh WHT128` (`exl3_moe_mma_w13_grouped_m16_k`) and 4-sub `cp.async` double-buffered `w2` (`exl3_moe_mma_grouped_m16_mul1_k`), cutting 40-layer MoE decode time by **1.46–1.49x** (`27.3 ms -> 18.7 ms` at `M=6`, `52.0 ms -> 34.8 ms` at `M=11`).
+  - Replaced `141,696` individual per-expert `cudaMalloc` allocations with `387` contiguous 256B-aligned per-layer `ExpertSlab` allocations (`366x` fewer allocations, batched per-projection TP=2 weight transfer), reducing per-Spark RAM footprint at full `1M` (`1,048,576`) context from **`115 GiB` (+ `3.7 GiB` swap)** down to **`101–102 GiB` (`19 GiB` free)**.
+  - Double-buffered `cp.async` FP8-UE8M0 MMA (`fp8_ue8m0_mma_m16_f16_k` and `fp8_ue8m0_group_mma_m16_f16_k`) and raised direct MMA threshold to `M <= 64`, eliminating full-matrix FP8 dequant+cuBLAS overhead on 4-block DSpark (`M=21`) and multi-user decode (`B=4..8`).
+  - Added register-unrolled grouped fused `w1+w3` FP4-UE8M0 MTP MoE (`fp4_ue8m0_moe_w13_grouped_f16_k`, `238.5 GB/s` vs `79 GB/s`) and grouped `w2` reuse with warp-convergent `kb_lim` padding for non-32-multiple `K=1152`.
+  - Quantized the DSpark Markov head to L2-resident row-scaled INT8 (`16.55 MB` per rank) for both single-user (`rad_cuda_markov_argmax_conf_i8_f16`, **6.26x faster** with exact argmax parity) and multi-user (`rad_cuda_markov_argmax_multi_i8_f16`), plus online throughput-optimal DSpark block stopping and opt-in `RAD_DRAFT_HEAD_Q4=1` tiled `INT4_g32` draft LM head.
+  - Enabled per-layer CUDA Graph capture across all 38 non-Engram layers when Engram layers are loaded.
+  - Fixed a `d_z_aux` FP16 scratch overflow on `mtp.main_proj` (`M > 16`) and per-stream `cublasHandle_t` caching across main/aux CUDA Graph streams, boosting multi-user `B=4` DSpark draft acceptance from **`4.3% -> 53.2%`** and aggregate `B=4` throughput from **`34.7 -> 111.4 tok/s` (+221%, 3.21x)**.
+  - Verified live on **2x NVIDIA DGX Spark (TP=2, ConnectX-7 RoCE v2, `1M` ctx, OpenUncensored overlay)**: `py_fib_512` **`80.9 tok/s`** (was `47.3`, **+71%**), `code_edit_256` **`71.2–75.4 tok/s`** (was `42.1`, **+69–79%**), `rust_code_512` **`71.3 tok/s`** (was `52.8`, **+35%**), `uncensored_320` **`52.6 tok/s`** (was `43.3`, **+21%**), multi-user `B=4` **`111.4 agg tok/s`** (`27.8 tok/s/user`), and multi-user `B=8` **`150.8 agg tok/s`** (`18.8 tok/s/user`).
+
 ## [v0.79.1]
 
 ### Fixed & Improved

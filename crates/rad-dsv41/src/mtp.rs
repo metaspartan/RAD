@@ -4,7 +4,7 @@ use rad_cuda::{CudaBuf, CudaFail};
 use crate::config::DeepseekV41Config;
 use crate::engine::{MAX_BATCH, SW_TOTAL_RING};
 use crate::safetensors::SafetensorsIndex;
-use crate::weights::{load_f16_buf_row_shard, load_raw_buf_replicated, Exl3Linear, LayerWeights};
+use crate::weights::{load_f16_and_i8_row_shard, load_raw_buf_replicated, Exl3Linear, LayerWeights};
 
 pub struct MtpKvCache {
     pub k_cache: CudaBuf,
@@ -15,7 +15,10 @@ pub struct DsparkMtp {
     pub main_proj: Exl3Linear,
     pub final_norm: CudaBuf,
     pub markov_embed: CudaBuf,
+    #[allow(dead_code)]
     pub markov_head: CudaBuf,
+    pub markov_head_i8: CudaBuf,
+    pub markov_head_scale: CudaBuf,
     pub layers: Vec<LayerWeights>,
     pub kv_caches: Vec<MtpKvCache>,
     pub d_taps_f16: CudaBuf,
@@ -39,7 +42,13 @@ impl DsparkMtp {
         let main_proj = Exl3Linear::load_replicated(idx.as_deref_mut(), "mtp.0.main_proj", comm)?;
         let final_norm = load_raw_buf_replicated(idx.as_deref_mut(), &format!("mtp.{}.norm.weight", n_mtp - 1), comm)?;
         let markov_embed = load_raw_buf_replicated(idx.as_deref_mut(), &format!("mtp.{}.markov_head.embed.weight", n_mtp - 1), comm)?;
-        let markov_head = load_f16_buf_row_shard(idx.as_deref_mut(), &format!("mtp.{}.markov_head.head.weight", n_mtp - 1), comm)?;
+        let m_rank = tc.dspark_markov_rank.max(1);
+        let (markov_head, markov_head_i8, markov_head_scale) = load_f16_and_i8_row_shard(
+            idx.as_deref_mut(),
+            &format!("mtp.{}.markov_head.head.weight", n_mtp - 1),
+            m_rank,
+            comm,
+        )?;
         let mut layers = Vec::with_capacity(n_mtp);
         let mut kv_caches = Vec::with_capacity(n_mtp);
         for i in 0..n_mtp {
@@ -62,6 +71,8 @@ impl DsparkMtp {
             final_norm,
             markov_embed,
             markov_head,
+            markov_head_i8,
+            markov_head_scale,
             layers,
             kv_caches,
             d_taps_f16: CudaBuf::new(MAX_BATCH * 3 * d * 2).map_err(CudaFail)?,
@@ -102,10 +113,10 @@ pub fn ngram_draft_cfg(history: &[i32], anchor: i32, max_k: usize, in_edit: bool
     }
     let pos = best_pos?;
     let cap_k = if in_edit {
-        if best_len >= 12 {
+        if best_len >= 20 {
             max_k
-        } else if best_len >= 8 {
-            max_k.min(64)
+        } else if best_len >= 10 {
+            max_k.min(32)
         } else {
             max_k.min(16)
         }
