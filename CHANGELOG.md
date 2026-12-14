@@ -2,6 +2,18 @@
 
 All notable changes to RAD are documented in this file.
 
+## [v0.82.0]
+
+### Added & Improved
+- **`rad weightdojo` — Native Pure-Rust EXL3 Trellis Quantizer, Repacker, Inspector & Verifier** ([weightdojo.rs](crates/rad-core/src/weights/weightdojo.rs), [weightdojo_cmd.rs](crates/rad-serve/src/weightdojo_cmd.rs)):
+  - Added first-class `rad weightdojo` CLI (`quantize`, `repack`, `inspect`, `verify`, alias `rad dojo`) for streaming shard-by-shard EXL3 quantization with zero Python/PyTorch dependencies.
+  - Supports BF16, FP16, F32, FP8-UE8M0 (32×32 block-scaled), and existing EXL3 inputs across `2.0, 2.5, 3.0, 3.5, 4.0, 4.5, 5.0, 6.0, 8.0 bpw` and `mcg`, `mul1`, `int8`, and `3inst` codebooks using `FWHT128` incoherence rotation (`suh`/`svh`), cyclic beam-Viterbi trellis DP, and per-chunk least-squares scale refinement.
+  - Supports mixed-precision recipes (`--expert-bits`, `--dense-bits`, `--head-bits`, `--adaptive-eb`), safetensors `--overlay` / `--only-overlay` baking, automatic `model.safetensors.index.json` + `quantization_config` emission, and exact round-trip verification against `decode_exl3_matrix_f32`.
+- **DeepSeek-V4.1-Flash-1214 TP=2 Tiled FP8-UE8M0 MMA (`2.3×` Faster Dense) & 2-Bit Lloyd-Max `head_screen`** ([rad_dsv41_fp8.cu](kernels/cuda/rad_dsv41_fp8.cu), [rad_exl3_prefill.cu](kernels/cuda/rad_exl3_prefill.cu), [rad_exl3_mma.cu](kernels/cuda/rad_exl3_mma.cu), [weights.rs](crates/rad-dsv41/src/weights.rs), [engine.rs](crates/rad-dsv41/src/engine.rs)):
+  - Added load-time `[N/32, K/128, 32, 128]` contiguous FP8 weight tiling with 128-byte coalesced `cp.async` double-buffered `fp8_ue8m0_mma_k128_f16_k<M_TILES>` (`M≤16` and `M=17..32` single-read) and `fp8_ue8m0_group_mma_k128_f16_k`, lifting DRAM-cold `wo_b`/`wq_b` bandwidth from **`97 GB/s → 217–219 GB/s`** (`222 us → 96.7 us`, `2.3×` faster, `cos = 1.000000`).
+  - Added 2-bit Lloyd-Max `g=64` shadow LM head (`93 MB` built in `8.3 ms` on GPU) + sparse exact `8bpw` `n_block` re-score (`rad_cuda_int2_g64_screen_f16` + `rad_cuda_exl3_mma_sparse_nblks_f16`, **`1.79×`** faster drafting) while keeping lossless exact `8bpw` verification.
+  - Verified live on **2× NVIDIA DGX Spark (`1M` ctx, OpenUncensored overlay)**: `code_edit_256` **`84.8–85.4 tok/s`** (`2.03×` vs `v0.80.0`), `rust_code_512_warm` **`78.3 tok/s`** (`48 ms` TTFT), `uncensored_320` **`57.4 tok/s`**, multi-user `B=4` **`121.0 agg tok/s`** (`30.2 tok/s/user`, `3.49×` faster), and `B=8` **`144–152 agg tok/s`**.
+
 ## [v0.81.0]
 
 ### Improved & Fixed

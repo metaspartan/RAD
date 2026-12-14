@@ -18,6 +18,7 @@ mod types;
 mod ui;
 mod ui_state;
 mod video_cluster;
+mod weightdojo_cmd;
 
 use std::path::Path;
 use std::sync::atomic::AtomicU64;
@@ -204,6 +205,7 @@ pub(crate) fn print_usage() {
     println!("  rad distill [OPTIONS]          Distill teacher traces (DeepSeek-1017, Opus, Fable, etc.) to JSONL");
     println!("  rad train [OPTIONS]            Train a native GPU-accelerated LoRA adapter (.radlora)");
     println!("  rad eval [OPTIONS]             Evaluate models or Base vs LoRA (HumanEval, Terminal-Bench, SWE, GSM8K)");
+    println!("  rad weightdojo <CMD> [OPTS]    Native EXL3 trellis quantizer, repacker, inspector, and verifier");
     println!("  rad info [OPTIONS]             Print engine configuration and detected files");
     println!();
     println!("OPTIONS:");
@@ -1296,6 +1298,7 @@ async fn async_main() -> anyhow::Result<()> {
             "distill" => return train_eval_cmd::run_distill_cmd(&raw_args[1..]),
             "train" => return train_eval_cmd::run_train_cmd(&raw_args[1..]),
             "eval" => return train_eval_cmd::run_eval_cmd(&raw_args[1..]),
+            "weightdojo" | "dojo" => return weightdojo_cmd::run_weightdojo_cmd(&raw_args[1..]),
             "pull" => return models_hub::run_pull_cmd(&raw_args[1..]),
             "list" | "models" => return models_hub::run_list_cmd(),
             _ => {}

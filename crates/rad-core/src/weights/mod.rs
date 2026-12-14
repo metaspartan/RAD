@@ -9,6 +9,7 @@ pub mod jang;
 pub mod mirai;
 pub mod ssd_stream;
 pub mod tfq;
+pub mod weightdojo;
 
 use anyhow::{anyhow, Result};
 use rad_gguf::GgufFile;

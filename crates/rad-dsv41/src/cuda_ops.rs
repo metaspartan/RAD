@@ -173,6 +173,51 @@ extern "C" {
         stream: CudaStream,
     );
 
+    pub fn rad_cuda_exl3_to_int2_g64(
+        trellis: *const c_void,
+        suh: *const c_void,
+        svh: *const c_void,
+        w_q2: *mut c_void,
+        s_q2: *mut c_void,
+        k: i32,
+        n: i32,
+        bits: i32,
+        wht_scale: f32,
+        stream: CudaStream,
+    );
+
+    pub fn rad_cuda_int2_g64_screen_f16(
+        x_in: *const c_void,
+        w_q2: *const c_void,
+        s_q2: *const c_void,
+        logits_out: *mut c_void,
+        blk_max_scratch: *mut c_void,
+        active_nblks: *mut c_void,
+        d_n_act: *mut c_void,
+        m: i32,
+        k: i32,
+        n: i32,
+        top_per_m: i32,
+        max_act: i32,
+        stream: CudaStream,
+    );
+
+    pub fn rad_cuda_exl3_mma_sparse_nblks_f16(
+        x_rot: *const c_void,
+        trellis: *const c_void,
+        svh: *const c_void,
+        y_out: *mut c_void,
+        active_nblks: *const c_void,
+        d_n_act: *const c_void,
+        m: i32,
+        k: i32,
+        n: i32,
+        bits: i32,
+        wht_scale: f32,
+        max_act: i32,
+        stream: CudaStream,
+    );
+
     pub fn rad_cuda_fp8_ue8m0_gemm_f16(
         x_in: *const c_void,
         w_e4m3: *const c_void,

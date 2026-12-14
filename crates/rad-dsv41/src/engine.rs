@@ -49,6 +49,7 @@ pub struct Dsv41Engine {
     pub final_norm: CudaBuf,
     pub head: Exl3Linear,
     pub draft_head: Option<(CudaBuf, CudaBuf)>,
+    pub head_screen: Option<(CudaBuf, CudaBuf, CudaBuf)>,
     pub layers: Vec<LayerWeights>,
     pub kv_caches: Vec<KvCacheLayer>,
     pub comp_slots: Vec<CompKvSlot>,
@@ -298,6 +299,31 @@ impl Dsv41Engine {
         } else {
             None
         };
+        let use_head_screen = std::env::var("RAD_NO_HEAD_SCREEN").map(|v| v != "1").unwrap_or(true);
+        let head_screen = if use_head_screen && !head.is_fp8() && (head.k % 128) == 0 && (head.n % 128) == 0 {
+            let w_q2 = CudaBuf::new(head.n * (head.k / 4)).map_err(CudaFail)?;
+            let s_q2 = CudaBuf::new(head.n * (head.k / 64) * 2).map_err(CudaFail)?;
+            let n_blks = head.n / 128;
+            let meta = CudaBuf::new((16 * n_blks + 1024 + 16) * 4).map_err(CudaFail)?;
+            unsafe {
+                cuda_ops::rad_cuda_exl3_to_int2_g64(
+                    head.trellis.ptr,
+                    head.suh.ptr,
+                    head.svh.ptr,
+                    w_q2.ptr,
+                    s_q2.ptr,
+                    head.k as i32,
+                    head.n as i32,
+                    head.bits as i32,
+                    wht_scale,
+                    std::ptr::null_mut(),
+                );
+            }
+            rad_cuda::sync_device().map_err(CudaFail)?;
+            Some((w_q2, s_q2, meta))
+        } else {
+            None
+        };
         unsafe {
             cuda_ops::rad_cuda_moe_init_meta();
             cuda_ops::rad_cuda_fp4_moe_init_meta();
@@ -323,6 +349,7 @@ impl Dsv41Engine {
             final_norm,
             head,
             draft_head,
+            head_screen,
             layers,
             kv_caches,
             comp_slots,
@@ -446,6 +473,31 @@ impl Dsv41Engine {
         self.exl3_proj_impl(x, w, self.d_xrot.ptr, self.d_z_scratch.ptr, y, m, false, add_to_y, self.d_z_scratch.len / 2, stream);
     }
 
+    pub(crate) unsafe fn head_proj(&self, x: *const c_void, y: *mut c_void, m: i32, stream: CudaStream) {
+        if m >= 1 && m <= 16 {
+            if let Some((ref w_q2, ref s_q2, ref meta)) = self.head_screen {
+                let n_blks = (self.head.n / 128) as i32;
+                let top_per_m = if m <= 6 { 10 } else { 6 };
+                let max_act = (m * top_per_m).min(n_blks);
+                let blk_max = meta.ptr;
+                let act_ptr = (meta.ptr as *mut u8).add(16 * (n_blks as usize) * 4) as *mut c_void;
+                let nact_ptr = (act_ptr as *mut u8).add(1024 * 4) as *mut c_void;
+                cuda_ops::rad_cuda_int2_g64_screen_f16(
+                    x, w_q2.ptr, s_q2.ptr, y, blk_max, act_ptr, nact_ptr,
+                    m, self.head.k as i32, self.head.n as i32, top_per_m, max_act, stream,
+                );
+                cuda_ops::rad_cuda_wht128_pre_mul_f16(x, self.head.suh.ptr, self.d_xrot.ptr, m, self.head.k as i32, self.wht_scale, stream);
+                cuda_ops::rad_cuda_exl3_mma_sparse_nblks_f16(
+                    self.d_xrot.ptr, self.head.trellis.ptr, self.head.svh.ptr, y,
+                    act_ptr, nact_ptr, m, self.head.k as i32, self.head.n as i32,
+                    self.head.bits as i32, self.wht_scale, max_act, stream,
+                );
+                return;
+            }
+        }
+        self.exl3_proj(x, &self.head, y, m, 0, stream);
+    }
+
     pub(crate) unsafe fn draft_head_proj(&self, x: *const c_void, y: *mut c_void, m: i32, stream: CudaStream) {
         if let Some((ref w_q4, ref s_q4)) = self.draft_head {
             cuda_ops::rad_cuda_int4_g32_gemm_f16(
@@ -453,7 +505,7 @@ impl Dsv41Engine {
             );
             return;
         }
-        self.exl3_proj(x, &self.head, y, m, 0, stream);
+        self.head_proj(x, y, m, stream);
     }
 
     pub(crate) unsafe fn exl3_proj_prerot(&self, x_rot: *const c_void, w: &Exl3Linear, y: *mut c_void, m: i32, add_to_y: i32, stream: CudaStream) {
@@ -1673,13 +1725,13 @@ impl Dsv41Engine {
                 .and_then(|s| s.parse::<f32>().ok())
                 .unwrap_or(0.14f32)
         });
-        let draft_blk_ms = if self.draft_head.is_some() { 4.8f32 } else { 5.6f32 };
+        let draft_blk_ms = if self.draft_head.is_some() || self.head_screen.is_some() { 4.4f32 } else { 5.4f32 };
         let ver_ms_at = |m_len: usize| -> f32 {
             match m_len {
-                0..=6 => 51.0f32,
-                7..=11 => 64.0f32,
-                12..=16 => 72.0f32,
-                _ => 80.0f32,
+                0..=6 => 39.0f32,
+                7..=11 => 50.0f32,
+                12..=16 => 58.0f32,
+                _ => 66.0f32,
             }
         };
         let mut p_cum = 1.0f32;

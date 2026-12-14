@@ -2074,6 +2074,120 @@ __global__ void batched_group_wht128_post_f32_to_f16_k(
     mma_finish_epilogue_f16(v0, v1, v2, v3, lane, wht_scale, s01.x, s01.y, s23.x, s23.y, nullptr, nullptr, y_out, (size_t)row_g * N + base, base, 0.0f, 0, 65504.0f);
 }
 
+template <int HALVES, int CB>
+__global__ __launch_bounds__(256)
+void exl3_mma_m16_sparse_nblks_k(
+    const half* __restrict__ x_rot,
+    const uint16_t* __restrict__ trellis,
+    const half* __restrict__ svh,
+    half* __restrict__ y_out,
+    const int* __restrict__ active_nblks,
+    const int* __restrict__ d_n_act,
+    int M,
+    int K,
+    int N,
+    float wht_scale
+) {
+    if ((int)blockIdx.x >= d_n_act[0]) return;
+    constexpr int PACKED_U16 = 8 * HALVES;
+    constexpr int PACKED_U32 = 4 * HALVES;
+    constexpr int PACKED_U4 = HALVES;
+    int t = threadIdx.x;
+    int lane = t & 31;
+    int warp = t >> 5;
+    int n_blk = active_nblks[blockIdx.x];
+    int n_tile = n_blk * 8 + warp;
+    int m_base = blockIdx.y * 16;
+    int K_tiles = K >> 4;
+    int N_tiles = N >> 4;
+    if (m_base >= M) return;
+
+    __shared__ alignas(16) union {
+        uint32_t s_packed[2][8][PACKED_U32];
+        float s_z[16][128];
+    } smem;
+
+    float c00 = 0.0f, c01 = 0.0f, c02 = 0.0f, c03 = 0.0f;
+    float c10 = 0.0f, c11 = 0.0f, c12 = 0.0f, c13 = 0.0f;
+
+    int group_id = lane >> 2;
+    int tid_in_grp = lane & 3;
+    int m0 = m_base + group_id;
+    int m1 = m_base + group_id + 8;
+    int k_off0 = tid_in_grp * 2;
+    int k_off1 = k_off0 + 8;
+
+    uint4* s_u4_0 = reinterpret_cast<uint4*>(smem.s_packed[0][warp]);
+    uint4* s_u4_1 = reinterpret_cast<uint4*>(smem.s_packed[1][warp]);
+    if (n_tile < N_tiles && K_tiles > 0) {
+        const uint4* g0 = reinterpret_cast<const uint4*>(trellis + (size_t)n_tile * PACKED_U16);
+        if (lane < PACKED_U4) s_u4_0[lane] = mma_ld_trel_u4(g0 + lane);
+        __syncwarp();
+        for (int kt = 0; kt < K_tiles; ++kt) {
+            int cur_buf = kt & 1;
+            int nxt_buf = cur_buf ^ 1;
+            uint4 next_g;
+            if (kt + 1 < K_tiles && lane < PACKED_U4) {
+                const uint4* gn = reinterpret_cast<const uint4*>(trellis + ((size_t)(kt + 1) * N_tiles + n_tile) * PACKED_U16);
+                next_g = mma_ld_trel_u4(gn + lane);
+            }
+            uint32_t b00, b01, b10, b11;
+            mma_dq8_mul1<HALVES, CB>(smem.s_packed[cur_buf][warp], lane * 8, b00, b01, b10, b11);
+            int kb = kt * 16;
+            uint32_t a0 = 0u, a1 = 0u, a2 = 0u, a3 = 0u;
+            if (m0 < M) {
+                const half* r0 = x_rot + (size_t)m0 * K + kb;
+                a0 = *reinterpret_cast<const uint32_t*>(r0 + k_off0);
+                a2 = *reinterpret_cast<const uint32_t*>(r0 + k_off1);
+            }
+            if (m1 < M) {
+                const half* r1 = x_rot + (size_t)m1 * K + kb;
+                a1 = *reinterpret_cast<const uint32_t*>(r1 + k_off0);
+                a3 = *reinterpret_cast<const uint32_t*>(r1 + k_off1);
+            }
+            mma_m16n8k16_f32(c00, c01, c02, c03, a0, a1, a2, a3, b00, b01);
+            mma_m16n8k16_f32(c10, c11, c12, c13, a0, a1, a2, a3, b10, b11);
+            if (kt + 1 < K_tiles && lane < PACKED_U4) {
+                uint4* nxt_u4 = nxt_buf ? s_u4_1 : s_u4_0;
+                nxt_u4[lane] = next_g;
+            }
+            __syncwarp();
+        }
+    }
+    __syncthreads();
+    int wcol = warp * 16 + tid_in_grp * 2;
+    if (m0 < M) {
+        smem.s_z[group_id][wcol] = c00;
+        smem.s_z[group_id][wcol + 1] = c01;
+        smem.s_z[group_id][wcol + 8] = c10;
+        smem.s_z[group_id][wcol + 9] = c11;
+    }
+    if (m1 < M) {
+        smem.s_z[group_id + 8][wcol] = c02;
+        smem.s_z[group_id + 8][wcol + 1] = c03;
+        smem.s_z[group_id + 8][wcol + 8] = c12;
+        smem.s_z[group_id + 8][wcol + 9] = c13;
+    }
+    __syncthreads();
+    int col = n_blk * 128 + lane * 4;
+    float sv0 = 1.0f, sv1 = 1.0f, sv2 = 1.0f, sv3 = 1.0f;
+    if (svh) {
+        uint2 sq = __ldg(reinterpret_cast<const uint2*>(svh + col));
+        float2 s01 = __half22float2(*reinterpret_cast<const half2*>(&sq.x));
+        float2 s23 = __half22float2(*reinterpret_cast<const half2*>(&sq.y));
+        sv0 = s01.x; sv1 = s01.y; sv2 = s23.x; sv3 = s23.y;
+    }
+    #pragma unroll
+    for (int sub = 0; sub < 2; ++sub) {
+        int lr = warp + sub * 8;
+        int mr = m_base + lr;
+        if (mr < M) {
+            float4 zv = *reinterpret_cast<const float4*>(&smem.s_z[lr][lane * 4]);
+            mma_finish_epilogue_f16(zv.x, zv.y, zv.z, zv.w, lane, wht_scale, sv0, sv1, sv2, sv3, nullptr, nullptr, y_out, (size_t)mr * N + col, col, 0.0f, 0, 65000.0f);
+        }
+    }
+}
+
 static int* g_moe_meta = nullptr;
 static constexpr size_t MMA_SLICE_CAP = 8388608;
 
@@ -2386,6 +2500,25 @@ void rad_cuda_exl3_mma_swiglu_f16(
     if (split_k == 1) return;
     dim3 post_grid((n_blocks + 3) / 4, M);
     mma_wht128_post_f32_to_f16_k<<<post_grid, 128, 0, stream>>>(z_scratch_f32, svh, gate_in, next_suh, y, N, wht_scale, swiglu_limit, 0, slice_stride ? split_k : 1, slice_stride);
+}
+
+void rad_cuda_exl3_mma_sparse_nblks_f16(
+    const half* x_rot,
+    const uint16_t* trellis,
+    const half* svh,
+    half* y_out,
+    const int* active_nblks,
+    const int* d_n_act,
+    int M,
+    int K,
+    int N,
+    int bits,
+    float wht_scale,
+    int max_act,
+    cudaStream_t stream
+) {
+    dim3 grid(max_act, (M + 15) / 16, 1);
+    EXL3_DISPATCH_BITS(exl3_mma_m16_sparse_nblks_k, grid, x_rot, trellis, svh, y_out, active_nblks, d_n_act, M, K, N, wht_scale);
 }
 
 }

@@ -210,7 +210,45 @@ fn read_fp8_or_fp4(idx: &mut SafetensorsIndex, prefix: &str) -> Result<Option<(V
     Ok(None)
 }
 
+fn tile_fp8_n32k128(src: &[u8], k: usize, n: usize) -> Vec<u8> {
+    if (k & 127) != 0 || (n & 31) != 0 {
+        return src.to_vec();
+    }
+    let n_blks = n / 32;
+    let k_stages = k / 128;
+    let mut dst = vec![0u8; n * k];
+    for nb in 0..n_blks {
+        for ks in 0..k_stages {
+            let tile_base = (nb * k_stages + ks) * 4096;
+            let k_base = ks * 128;
+            for r in 0..32 {
+                let s_off = (nb * 32 + r) * k + k_base;
+                let d_off = tile_base + r * 128;
+                dst[d_off..d_off + 128].copy_from_slice(&src[s_off..s_off + 128]);
+            }
+        }
+    }
+    dst
+}
+
 impl Exl3Linear {
+    fn from_parts(trel: &[u8], suh: &[u8], svh: &[u8], k: usize, n: usize, bits: usize) -> Result<Self> {
+        let trellis = if bits == 0 && (k & 127) == 0 && (n & 31) == 0 {
+            let tiled = tile_fp8_n32k128(trel, k, n);
+            buf_from_slice(&tiled)?
+        } else {
+            buf_from_slice(trel)?
+        };
+        Ok(Self {
+            trellis,
+            suh: buf_from_slice(suh)?,
+            svh: buf_from_slice(svh)?,
+            k,
+            n,
+            bits,
+        })
+    }
+
     pub fn send_raw(comm: &mut Tp2Comm, trel: &[u8], suh: &[u8], svh: &[u8], k: usize, n: usize, bits: usize) -> Result<()> {
         comm.send_u64_slice(&[k as u64, n as u64, bits as u64])?;
         comm.send_bytes(trel)?;
@@ -225,14 +263,7 @@ impl Exl3Linear {
         let trel = comm.recv_bytes()?;
         let suh = comm.recv_bytes()?;
         let svh = comm.recv_bytes()?;
-        Ok(Self {
-            trellis: buf_from_slice(&trel)?,
-            suh: buf_from_slice(&suh)?,
-            svh: buf_from_slice(&svh)?,
-            k,
-            n,
-            bits,
-        })
+        Self::from_parts(&trel, &suh, &svh, k, n, bits)
     }
 
     pub fn load_replicated(
@@ -250,14 +281,7 @@ impl Exl3Linear {
             if world > 1 {
                 Self::send_raw(comm, &w, &sc, &dummy, k, n, bits)?;
             }
-            return Ok(Self {
-                trellis: buf_from_slice(&w)?,
-                suh: buf_from_slice(&sc)?,
-                svh: buf_from_slice(&dummy)?,
-                k,
-                n,
-                bits,
-            });
+            return Self::from_parts(&w, &sc, &dummy, k, n, bits);
         }
         let (k, n, bits) = idx.exl3_shape_and_bits(prefix)?;
         let trel = idx.get_tensor(&format!("{prefix}.trellis"))?.1.to_vec();
@@ -302,14 +326,7 @@ impl Exl3Linear {
                 slice_fp4_col_shard(&w_all, &sc_all, k, n, 1, world)?
             };
             Self::send_raw(comm, &w1, &s1, &dummy, k, nl, bits)?;
-            return Ok(Self {
-                trellis: buf_from_slice(&w0)?,
-                suh: buf_from_slice(&s0)?,
-                svh: buf_from_slice(&dummy)?,
-                k,
-                n: nl,
-                bits,
-            });
+            return Self::from_parts(&w0, &s0, &dummy, k, nl, bits);
         }
         let (k, n, bits) = idx.exl3_shape_and_bits(prefix)?;
         let trel_all = idx.get_tensor(&format!("{prefix}.trellis"))?.1.to_vec();
@@ -354,14 +371,7 @@ impl Exl3Linear {
                 slice_fp4_row_shard(&w_all, &sc_all, k, n, 1, world)?
             };
             Self::send_raw(comm, &w1, &s1, &dummy, kl, n, bits)?;
-            return Ok(Self {
-                trellis: buf_from_slice(&w0)?,
-                suh: buf_from_slice(&s0)?,
-                svh: buf_from_slice(&dummy)?,
-                k: kl,
-                n,
-                bits,
-            });
+            return Self::from_parts(&w0, &s0, &dummy, kl, n, bits);
         }
         let (k, n, bits) = idx.exl3_shape_and_bits(prefix)?;
         let trel_all = idx.get_tensor(&format!("{prefix}.trellis"))?.1.to_vec();
@@ -413,14 +423,7 @@ impl Exl3Linear {
         }
         let w0 = &w_all[g0 * n_g * k..(g0 + 1) * n_g * k];
         let s0 = &sc_all[g0 * s_rows_g * s_cols..(g0 + 1) * s_rows_g * s_cols];
-        Ok(Self {
-            trellis: buf_from_slice(w0)?,
-            suh: buf_from_slice(s0)?,
-            svh: buf_from_slice(&dummy)?,
-            k,
-            n: n_g,
-            bits: 0,
-        })
+        Self::from_parts(w0, s0, &dummy, k, n_g, 0)
     }
 
     pub fn load_rank_only(
@@ -442,14 +445,7 @@ impl Exl3Linear {
             Self::send_raw(comm, &w1, &s1, &dummy, k1, n1, b1)?;
             let (w0, s0, k0, n0, b0) = read_fp8_or_fp4(idx, prefix_r0)?
                 .ok_or_else(|| anyhow!("expected fp8/fp4 for {prefix_r0}"))?;
-            return Ok(Self {
-                trellis: buf_from_slice(&w0)?,
-                suh: buf_from_slice(&s0)?,
-                svh: buf_from_slice(&dummy)?,
-                k: k0,
-                n: n0,
-                bits: b0,
-            });
+            return Self::from_parts(&w0, &s0, &dummy, k0, n0, b0);
         }
         let (k1, n1, b1) = idx.exl3_shape_and_bits(prefix_r1)?;
         let t1 = idx.get_tensor(&format!("{prefix_r1}.trellis"))?.1.to_vec();
