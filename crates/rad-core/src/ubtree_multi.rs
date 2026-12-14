@@ -52,8 +52,9 @@ impl UBTreeDrafter {
                 }
                 self.x_norm.ptr as *const f32
             };
+            let max_ubt_b = if cfg!(target_os = "macos") { 1024 } else { 64 };
             let mut qkv_done = false;
-            if b_tot >= 2 && b_tot <= 64 && matches!(l.wq.fmt, LinearFormat::Q4_0 | LinearFormat::Q8_0) && l.wq.fmt == l.wk.fmt && l.wq.fmt == l.wv.fmt && l.wq.bias.is_none() && l.wk.bias.is_none() && l.wv.bias.is_none() {
+            if b_tot >= 2 && b_tot <= max_ubt_b && matches!(l.wq.fmt, LinearFormat::Q4_0 | LinearFormat::Q8_0) && l.wq.fmt == l.wk.fmt && l.wq.fmt == l.wv.fmt && l.wq.bias.is_none() && l.wk.bias.is_none() && l.wv.bias.is_none() {
                 let k_arg = if l.wq.fmt == LinearFormat::Q8_0 { -(l.wq.n_in as i32) } else { l.wq.n_in as i32 };
                 qkv_done = unsafe {
                     ops_ext::rad_llm_qkv_q4_b4(s, l.wq.w.ptr as *const u8, l.wk.w.ptr as *const u8, l.wv.w.ptr as *const u8, self.xq_buf.ptr, self.q_buf.ptr as *mut f32, self.k_buf.ptr as *mut f32, self.v_buf.ptr as *mut f32, l.wq.n_out as i32, l.wk.n_out as i32, k_arg, b_tot as i32) == 0
@@ -69,13 +70,13 @@ impl UBTreeDrafter {
             let swa_w = self.swa_windows.get(li).copied().unwrap_or(0);
             let mut qk_batched = false;
             let mut gqa_batched = false;
-            if n_users >= 2 && n_users <= 16 && self.dh <= 256 {
-                let mut kc_ptrs = [std::ptr::null_mut::<u16>(); 16];
-                let mut vc_ptrs = [std::ptr::null_mut::<u16>(); 16];
-                let mut offs_i = [0i32; 16];
-                let mut lens_i = [0i32; 16];
-                let mut caps_i = [0i32; 16];
-                let mut p0_i = [0i32; 16];
+            if n_users >= 2 && n_users <= 256 && self.dh <= 256 {
+                let mut kc_ptrs = vec![std::ptr::null_mut::<u16>(); n_users];
+                let mut vc_ptrs = vec![std::ptr::null_mut::<u16>(); n_users];
+                let mut offs_i = vec![0i32; n_users];
+                let mut lens_i = vec![0i32; n_users];
+                let mut caps_i = vec![0i32; n_users];
+                let mut p0_i = vec![0i32; n_users];
                 for u in 0..n_users {
                     let (kc, vc, cap_ctx) = self.slot_kv_ptrs(seqs[u], li);
                     kc_ptrs[u] = kc;
@@ -218,7 +219,7 @@ impl UBTreeDrafter {
                 self.x_norm.ptr as *const f32
             };
             let mut gu_done = false;
-            if b_tot >= 2 && b_tot <= 64 && matches!(l.w_gate.fmt, LinearFormat::Q4_0 | LinearFormat::Q8_0) && l.w_gate.fmt == l.w_up.fmt && l.w_gate.bias.is_none() && l.w_up.bias.is_none() && matches!(l.w_down.fmt, LinearFormat::Q4_0 | LinearFormat::Q8_0) && (self.n_ff & 31) == 0 && (l.w_gate.n_in & 31) == 0 {
+            if b_tot >= 2 && b_tot <= max_ubt_b && matches!(l.w_gate.fmt, LinearFormat::Q4_0 | LinearFormat::Q8_0) && l.w_gate.fmt == l.w_up.fmt && l.w_gate.bias.is_none() && l.w_up.bias.is_none() && matches!(l.w_down.fmt, LinearFormat::Q4_0 | LinearFormat::Q8_0) && (self.n_ff & 31) == 0 && (l.w_gate.n_in & 31) == 0 {
                 let k_arg = if l.w_gate.fmt == LinearFormat::Q8_0 { -(l.w_gate.n_in as i32) } else { l.w_gate.n_in as i32 };
                 gu_done = unsafe {
                     ops_ext::rad_llm_gu_act_q4_b4(s, l.w_gate.w.ptr as *const u8, l.w_up.w.ptr as *const u8, self.xq_buf.ptr, self.act_buf.ptr, self.n_ff as i32, k_arg, b_tot as i32, 0) == 0
@@ -255,11 +256,45 @@ impl UBTreeDrafter {
         }
 
         let h_pred_buf = self.h_pred_multi.as_ref().unwrap().ptr as *mut f32;
-        for u in 0..n_users {
-            unsafe {
-                let src = (self.h_out.ptr as *const f32).add((u * bs + 1) * n_embd) as *const core::ffi::c_void;
-                let dst = h_pred_buf.add(u * depth_count * n_embd) as *mut core::ffi::c_void;
-                rad_hip::hipMemcpyAsync(dst, src, depth_count * n_embd * 4, rad_hip::HIP_MEMCPY_DEVICE_TO_DEVICE, s);
+        let mut pred_gathered = false;
+        if n_pred > 0 && (n_embd & 3) == 0 {
+            let mut p_idx = Vec::with_capacity(n_pred);
+            for u in 0..n_users {
+                for d in 0..depth_count {
+                    p_idx.push((u * bs + 1 + d) as i32);
+                }
+            }
+            let mut ok_g = true;
+            let mut off = 0usize;
+            while off < n_pred {
+                let take = (n_pred - off).min(64);
+                let rc = unsafe {
+                    ops_ext::rad_llm_cap_gather_f32(
+                        s,
+                        self.h_out.ptr as *const f32,
+                        h_pred_buf.add(off * n_embd),
+                        p_idx.as_ptr().add(off),
+                        b_tot as i32,
+                        n_embd as i32,
+                        1,
+                        take as i32,
+                    )
+                };
+                if rc != 0 {
+                    ok_g = false;
+                    break;
+                }
+                off += take;
+            }
+            pred_gathered = ok_g;
+        }
+        if !pred_gathered {
+            for u in 0..n_users {
+                unsafe {
+                    let src = (self.h_out.ptr as *const f32).add((u * bs + 1) * n_embd) as *const core::ffi::c_void;
+                    let dst = h_pred_buf.add(u * depth_count * n_embd) as *mut core::ffi::c_void;
+                    rad_hip::hipMemcpyAsync(dst, src, depth_count * n_embd * 4, rad_hip::HIP_MEMCPY_DEVICE_TO_DEVICE, s);
+                }
             }
         }
 
@@ -272,7 +307,7 @@ impl UBTreeDrafter {
             Some(dv) => (2i32, dv.packed_len()),
             None => (0i32, 0usize),
         };
-        let max_ch = 64usize;
+        let max_ch = if cfg!(target_os = "macos") { 1024usize } else { 64usize };
         let chunk_rows = (max_ch / depth_count.max(1)).max(1) * depth_count;
         let mut r_off = 0usize;
         while r_off < n_pred {
@@ -546,12 +581,12 @@ impl UBTreeDrafter {
             let qn_ptr = l.q_norm.as_ref().map(|d| d.ptr as *const f32).unwrap_or(std::ptr::null());
             let kn_ptr = l.k_norm.as_ref().map(|d| d.ptr as *const f32).unwrap_or(std::ptr::null());
             let mut inj_batched = false;
-            if n_users >= 2 && n_users <= 16 && self.dh <= 256 {
-                let mut kc_ptrs = [std::ptr::null_mut::<u16>(); 16];
-                let mut vc_ptrs = [std::ptr::null_mut::<u16>(); 16];
-                let mut offs_i = [0i32; 16];
-                let mut lens_i = [0i32; 16];
-                let mut caps_i = [0i32; 16];
+            if n_users >= 2 && n_users <= 256 && self.dh <= 256 {
+                let mut kc_ptrs = vec![std::ptr::null_mut::<u16>(); n_users];
+                let mut vc_ptrs = vec![std::ptr::null_mut::<u16>(); n_users];
+                let mut offs_i = vec![0i32; n_users];
+                let mut lens_i = vec![0i32; n_users];
+                let mut caps_i = vec![0i32; n_users];
                 let mut cur_off = 0usize;
                 let mut max_len = 0usize;
                 for u in 0..n_users {

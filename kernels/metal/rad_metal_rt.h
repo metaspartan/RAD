@@ -59,6 +59,20 @@ void rad_mtl_dispatch_indirect(
     const void* params,
     size_t params_size
 );
+void rad_mtl_fill_gpu_addrs(const void* const* ptrs, uint64_t* out_addrs, int count);
+void rad_mtl_dispatch_res(
+    hipStream_t stream,
+    const char* kernel_name,
+    uint32_t gx, uint32_t gy, uint32_t gz,
+    uint32_t tx, uint32_t ty, uint32_t tz,
+    const void* const* bufs,
+    int n_bufs,
+    const void* params,
+    size_t params_size,
+    const void* const* res_ptrs,
+    int n_res,
+    int res_write
+);
 void rad_mtl_blit_copy(hipStream_t stream, void* dst, const void* src, size_t bytes);
 void rad_mtl_blit_zero(hipStream_t stream, void* dst, size_t bytes);
 int rad_mtl_mps_f16_gemm(hipStream_t stream, const void* w_f16, const void* x_f16, float* y_f32, int n, int k, int b);

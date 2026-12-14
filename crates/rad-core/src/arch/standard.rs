@@ -615,7 +615,8 @@ impl StandardLlm {
                     let mut c_buf = dev_alloc(c_bytes)?;
                     dev_copy_from(&mut c_buf, &vec![0u8; c_bytes], None)?;
                     conv_states.push(Some(c_buf));
-                    let s_bytes = gdn.n_v_heads * gdn.head_dim * gdn.head_dim * 4;
+                    let gdn_f16 = cfg!(target_os = "macos") && gdn.head_dim == 128 && std::env::var("RAD_GDN_STATE_F16").map(|v| v != "0").unwrap_or(true);
+                    let s_bytes = gdn.n_v_heads * gdn.head_dim * gdn.head_dim * if gdn_f16 { 2 } else { 4 };
                     let mut s_buf = dev_alloc(s_bytes)?;
                     dev_copy_from(&mut s_buf, &vec![0u8; s_bytes], None)?;
                     gdn_ssm_states.push(Some(s_buf));
@@ -802,8 +803,8 @@ impl StandardLlm {
                 }
                 _ => {}
             }
-            if let (Some(sbuf), StdAttn::Gdn(gdn)) = (self.gdn_ssm_states[li].as_mut(), &self.layers[li].attn) {
-                let n = (gdn.n_v_heads * gdn.head_dim * gdn.head_dim) as i32;
+            if let (Some(sbuf), StdAttn::Gdn(_)) = (self.gdn_ssm_states[li].as_mut(), &self.layers[li].attn) {
+                let n = (sbuf.len / 4) as i32;
                 unsafe { ops::rad_zero_f32(s, sbuf.ptr as *mut f32, n) };
             }
         }
@@ -891,7 +892,7 @@ impl StandardLlm {
             mlp.w_down.matmul_prequant(s, act_q8, act_buf, out_f32, 1)?;
             return Ok(());
         }
-        let max_gu_b = if cfg!(target_os = "macos") { 64 } else if mlp.w_gate.fmt == LinearFormat::Q8_0 { 16 } else { 8 };
+        let max_gu_b = if cfg!(target_os = "macos") { 1024 } else if mlp.w_gate.fmt == LinearFormat::Q8_0 { 16 } else { 8 };
         let min_gu_b = if mlp.w_gate.fmt == LinearFormat::Q8_0 { 1 } else { 2 };
         if b >= min_gu_b
             && b <= max_gu_b

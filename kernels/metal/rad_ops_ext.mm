@@ -215,7 +215,9 @@ int rad_mtl_q8_tp_i8_prefill(hipStream_t s, const void* wtp, void* xi8, void* sx
         size_t wi8_bytes = n_pad * (size_t)k;
         size_t sw_bytes = n_pad * 4u;
         bool cached = false;
-        if (g_q8_to_i8_bytes + wi8_bytes + sw_bytes <= q8_i8_cache_cap()) {
+        size_t q8_fb = 0, q8_tb = 0;
+        hipMemGetInfo(&q8_fb, &q8_tb);
+        if (g_q8_to_i8_bytes + wi8_bytes + sw_bytes <= q8_i8_cache_cap() && q8_fb > wi8_bytes + sw_bytes + (12ULL << 30)) {
             if (hipMalloc(&wi8, wi8_bytes) == 0 && hipMalloc(&sw, sw_bytes) == 0) {
                 Q8GemmParams qp{n, k, 1, 1.0f};
                 const void* qwbufs[3] = {wtp, wi8, sw};

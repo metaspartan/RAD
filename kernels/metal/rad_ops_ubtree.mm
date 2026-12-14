@@ -241,7 +241,7 @@ int rad_llm_gdn_recur_chain_multi(hipStream_t s, const float* qkv_raw, const flo
 }
 
 int rad_llm_gdn_commit_path_multi(hipStream_t s, const float* qkv_raw, const float* qkv_conv, const float* alpha, const float* beta, const float* ssm_a, const float* ssm_dt, float* const* conv_ptrs, float* const* ssm_ptrs, const int* offsets, const int* acc_lens, int conv_dim, int d_conv, int n_k_heads, int n_v_heads, int head_dim, int n_users, float eps) {
-    if (head_dim != 128 || d_conv > 8 || n_users <= 0 || n_users > 16) return 1;
+    if (head_dim != 128 || d_conv > 8 || n_users <= 0 || n_users > 256) return 1;
     int sf16 = ubt_mtl_gdn_state_f16();
     for (int u0 = 0; u0 < n_users; u0 += 8) {
         int nb = (n_users - u0 > 8) ? 8 : (n_users - u0);

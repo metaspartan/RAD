@@ -1739,9 +1739,9 @@ impl PleState {
             ops_ext::rad_llm_hc_group_rmsnorm(s, self.d_gv.ptr as *const f32, layer.norm_conv.ptr as *const f32, gv_norm_dst, self.n_embd as i32, self.hc_mult as i32, b as i32, eps);
             let nu = offsets.len();
             let mut batched = false;
-            if nu >= 1 && nu <= 16 {
-                let mut offs_i = [0i32; 16];
-                let mut lens_i = [0i32; 16];
+            if nu >= 1 && nu <= 256 {
+                let mut offs_i = vec![0i32; nu];
+                let mut lens_i = vec![0i32; nu];
                 let mut max_ku = 0i32;
                 for u in 0..nu {
                     offs_i[u] = offsets[u] as i32;
@@ -1811,7 +1811,7 @@ impl PleState {
     }
 
     pub fn commit_multi_chains_gpu(&self, s: HipStream, pidx: usize, d_path: *const i32, conv_ptrs: &[*mut f32], offs: &[i32], accs: &[i32]) -> bool {
-        if conv_ptrs.is_empty() || conv_ptrs.len() > 16 {
+        if conv_ptrs.is_empty() || conv_ptrs.len() > 256 {
             return false;
         }
         if let Some(ref saved) = self.layers[pidx].tree_gv_norm {

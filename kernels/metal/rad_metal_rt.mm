@@ -5,6 +5,7 @@
 #import <MetalPerformanceShaders/MetalPerformanceShaders.h>
 #import <Foundation/Foundation.h>
 #include <IOKit/IOKitLib.h>
+#include <mach/mach.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -337,7 +338,7 @@ static inline void resolve_ptr_fast(const void* ptr, __unsafe_unretained id<MTLB
         return;
     }
     struct PtrSlot { uintptr_t base; uintptr_t end; __unsafe_unretained id<MTLBuffer> buf; };
-    static thread_local PtrSlot tl_buf[1024] = {};
+    static thread_local PtrSlot tl_buf[16384] = {};
     static thread_local uint64_t tl_gen = 0;
     uint64_t cur_gen = g_alloc_gen.load(std::memory_order_acquire);
     if (tl_gen != cur_gen) {
@@ -345,7 +346,7 @@ static inline void resolve_ptr_fast(const void* ptr, __unsafe_unretained id<MTLB
         tl_gen = cur_gen;
     }
     uintptr_t addr = reinterpret_cast<uintptr_t>(ptr);
-    uint32_t idx = (uint32_t)((addr >> 6) ^ (addr >> 18)) & 1023u;
+    uint32_t idx = (uint32_t)((addr >> 6) ^ (addr >> 18)) & 16383u;
     PtrSlot& s = tl_buf[idx];
     if (addr >= s.base && addr < s.end) {
         out_buf = s.buf;
@@ -477,7 +478,7 @@ static void encode_op(RadMtlStream* st, const MtlOp& op) {
         auto& e = g_prof_stats[nm];
         e.first += 1;
         e.second += ms;
-    } else if (!st->capturing && ++st->op_count >= 512u) {
+    } else if (!st->capturing && ++st->op_count >= 2048u) {
         end_all_enc(st);
         id<MTLCommandBuffer> cb = st->cmd;
         st->cmd = nil;
@@ -556,6 +557,111 @@ static void sync_all_streams() {
     }
 }
 
+void rad_mtl_fill_gpu_addrs(const void* const* ptrs, uint64_t* out_addrs, int count) {
+    for (int i = 0; i < count; ++i) {
+        __unsafe_unretained id<MTLBuffer> b = nil;
+        NSUInteger off = 0;
+        resolve_ptr_fast(ptrs[i], b, off);
+        out_addrs[i] = b ? ((uint64_t)b.gpuAddress + (uint64_t)off) : 0ull;
+    }
+}
+
+void rad_mtl_dispatch_res(
+    hipStream_t stream,
+    const char* kernel_name,
+    uint32_t gx, uint32_t gy, uint32_t gz,
+    uint32_t tx, uint32_t ty, uint32_t tz,
+    const void* const* bufs,
+    int n_bufs,
+    const void* params,
+    size_t params_size,
+    const void* const* res_ptrs,
+    int n_res,
+    int res_write
+) {
+    if (gx == 0 || gy == 0 || gz == 0 || tx == 0 || ty == 0 || tz == 0) return;
+    ++g_dispatch_gen;
+    rad_mtl_init();
+    RadMtlStream* st = get_stream(stream);
+    if (g_profile == 1) {
+        @autoreleasepool {
+            end_all_enc(st);
+            if (st->cmd) {
+                [st->cmd commit];
+                [st->cmd waitUntilCompleted];
+                st->cmd = nil;
+            }
+        }
+    }
+    __unsafe_unretained id<MTLComputePipelineState> pso = nil;
+    get_pso_fast(kernel_name, pso);
+    __unsafe_unretained id<MTLBuffer> rbufs[24];
+    NSUInteger roffs[24];
+    for (int i = 0; i < n_bufs; ++i) {
+        resolve_ptr_fast(bufs[i], rbufs[i], roffs[i]);
+    }
+    __unsafe_unretained id<MTLResource> rlist[512];
+    int nr = 0;
+    int cap_r = (n_res > 512) ? 512 : n_res;
+    for (int i = 0; i < cap_r; ++i) {
+        __unsafe_unretained id<MTLBuffer> rb = nil;
+        NSUInteger ro = 0;
+        resolve_ptr_fast(res_ptrs[i], rb, ro);
+        if (rb) rlist[nr++] = rb;
+    }
+    if (st->blit_enc || !st->enc) {
+        @autoreleasepool { ensure_compute_enc(st); }
+    }
+    st->last_ind_buf = nil;
+    if (st->last_pso != pso) {
+        [st->enc setComputePipelineState:pso];
+        st->last_pso = pso;
+    }
+    if (nr > 0) {
+        MTLResourceUsage u = res_write ? (MTLResourceUsageRead | MTLResourceUsageWrite) : MTLResourceUsageRead;
+        [st->enc useResources:rlist count:(NSUInteger)nr usage:u];
+        [st->enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
+    }
+    if (n_bufs > 0) {
+        [st->enc setBuffers:rbufs offsets:roffs withRange:NSMakeRange(0, (NSUInteger)n_bufs)];
+    }
+    if (params && params_size > 0) {
+        [st->enc setBytes:params length:params_size atIndex:(NSUInteger)n_bufs];
+    }
+    [st->enc dispatchThreadgroups:MTLSizeMake(gx, gy, gz)
+            threadsPerThreadgroup:MTLSizeMake(tx, ty, tz)];
+    if (res_write) {
+        [st->enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
+    }
+    if (g_profile == 1) {
+        @autoreleasepool {
+            end_all_enc(st);
+            id<MTLCommandBuffer> cb = st->cmd;
+            st->cmd = nil;
+            st->op_count = 0;
+            [cb commit];
+            [cb waitUntilCompleted];
+            double ms = (cb.GPUEndTime - cb.GPUStartTime) * 1000.0;
+            if (ms < 0.0) ms = 0.0;
+            std::lock_guard<std::mutex> lk(g_prof_mtx);
+            auto& e = g_prof_stats[kernel_name];
+            e.first += 1;
+            e.second += ms;
+        }
+    } else if (!st->capturing && ++st->op_count >= 2048u) {
+        @autoreleasepool {
+            end_all_enc(st);
+            id<MTLCommandBuffer> cb = st->cmd;
+            st->cmd = nil;
+            st->op_count = 0;
+            if (cb) {
+                st->last_committed = cb;
+                [cb commit];
+            }
+        }
+    }
+}
+
 void rad_mtl_dispatch_tgmem(
     hipStream_t stream,
     const char* kernel_name,
@@ -598,6 +704,18 @@ void rad_mtl_dispatch_tgmem(
         }
         [st->enc dispatchThreadgroups:MTLSizeMake(gx, gy, gz)
                 threadsPerThreadgroup:MTLSizeMake(tx, ty, tz)];
+        if (++st->op_count >= 2048u) {
+            @autoreleasepool {
+                end_all_enc(st);
+                id<MTLCommandBuffer> cb = st->cmd;
+                st->cmd = nil;
+                st->op_count = 0;
+                if (cb) {
+                    st->last_committed = cb;
+                    [cb commit];
+                }
+            }
+        }
         return;
     }
     MtlOp op;
@@ -1050,8 +1168,17 @@ int hipMemGetInfo(size_t* free_b, size_t* total_b) {
     rad_mtl_init();
     uint64_t tot = (uint64_t)g_dev.recommendedMaxWorkingSetSize;
     uint64_t cur = (uint64_t)g_dev.currentAllocatedSize;
+    uint64_t proc_free = (tot > cur) ? (tot - cur) : 0ull;
+    vm_statistics64_data_t vm{};
+    mach_msg_type_number_t cnt = HOST_VM_INFO64_COUNT;
+    vm_size_t psz = 0;
+    if (host_page_size(mach_host_self(), &psz) == KERN_SUCCESS &&
+        host_statistics64(mach_host_self(), HOST_VM_INFO64, (host_info64_t)&vm, &cnt) == KERN_SUCCESS) {
+        uint64_t sys_avail = ((uint64_t)vm.free_count + (uint64_t)vm.external_page_count + (uint64_t)vm.purgeable_count) * (uint64_t)psz;
+        if (sys_avail < proc_free) proc_free = sys_avail;
+    }
     *total_b = (size_t)tot;
-    *free_b = (tot > cur) ? (size_t)(tot - cur) : 0;
+    *free_b = (size_t)proc_free;
     return 0;
 }
 

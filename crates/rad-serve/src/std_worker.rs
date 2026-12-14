@@ -503,7 +503,7 @@ pub(crate) fn run_standard_worker(
         .ok()
         .and_then(|s| s.parse::<usize>().ok())
         .unwrap_or(16)
-        .clamp(1, 16);
+        .clamp(1, 256);
     let force_suffix = std::env::var("RAD_SUFFIX_SPEC").map(|v| v == "1").unwrap_or(false);
     let suffix_enabled = ubtree.is_none()
         && mtp.is_none()
@@ -755,29 +755,31 @@ pub(crate) fn run_standard_worker(
         let max_multi_spec_users = std::env::var("RAD_MULTI_SPEC_MAX_USERS")
             .ok()
             .and_then(|v| v.parse::<usize>().ok())
-            .unwrap_or(if engine.cfg.n_expert >= 64 { 8 } else { 16 });
+            .unwrap_or(if cfg!(target_os = "macos") { 256 } else if engine.cfg.n_expert >= 64 { 8 } else { 16 });
 
-        if active.is_empty() && prefilling.is_empty() && !pending.is_empty() && free_seqs.len() >= 2 && engine.supports_multi_spec() {
-            if pending[0].prompt_ids.len() <= 512 && !pending[0].echo_logprobs && !pending[0].json_grammar {
+        if prefilling.is_empty() && !pending.is_empty() && free_seqs.len() >= 2 && engine.supports_multi_spec() {
+            if active.is_empty() && pending[0].prompt_ids.len() <= 512 && !pending[0].echo_logprobs && !pending[0].json_grammar {
+                let max_polls = if free_seqs.len() >= 32 { 25 } else { 10 };
                 let mut quiet = 0u8;
-                for _ in 0..10 {
+                for _ in 0..max_polls {
                     let before = pending.len();
                     std::thread::sleep(std::time::Duration::from_millis(if before == 1 { 3 } else { 4 }));
                     while let Ok(job) = rx.try_recv() { pending.push(job); }
                     if pending.len() == before { quiet += 1; if before == 1 || quiet >= 2 { break; } } else { quiet = 0; }
                 }
             }
-            metrics.requests_queued.store(pending.len() as i64, Ordering::Relaxed);
-            let batch_lim = pending.len().min(free_seqs.len()).min(16);
-            let mut take_n = 0usize;
-            let mut sum_tok = 0usize;
-            for j in pending.iter().take(batch_lim) {
-                let pn = j.prompt_ids.len();
-                if pn == 0 || pn > 512 || pn >= engine.max_ctx || !j.images.is_empty() || j.echo_logprobs || j.json_grammar || sum_tok + pn > engine.max_batch.min(2048) { break; }
-                sum_tok += pn;
-                take_n += 1;
-            }
-            if take_n >= 2 {
+            while !pending.is_empty() && free_seqs.len() >= 2 {
+                metrics.requests_queued.store(pending.len() as i64, Ordering::Relaxed);
+                let batch_lim = pending.len().min(free_seqs.len()).min(256);
+                let mut take_n = 0usize;
+                let mut sum_tok = 0usize;
+                for j in pending.iter().take(batch_lim) {
+                    let pn = j.prompt_ids.len();
+                    if pn == 0 || pn > 512 || pn >= engine.max_ctx || !j.images.is_empty() || j.echo_logprobs || j.json_grammar || sum_tok + pn > engine.max_batch { break; }
+                    sum_tok += pn;
+                    take_n += 1;
+                }
+                if take_n < 2 { break; }
                 if let Some(ls) = last_snap.take() {
                     if ls.target.kv_in_place {
                         crate::mflash_hook::mflash_spill_in_place(mflash.as_ref(), engine, ubtree.as_ref(), mtp.as_ref(), ls, &metrics, &ui);
@@ -788,7 +790,8 @@ pub(crate) fn run_standard_worker(
                 free_seqs.sort_unstable_by(|a, b| b.cmp(a));
                 let jobs: Vec<GenJob> = pending.drain(..take_n).collect();
                 let seqs: Vec<usize> = (0..take_n).map(|_| free_seqs.pop().unwrap()).collect();
-                let want_ubt_batch = runtime_spec_enabled && take_n <= max_multi_spec_users && ubtree.as_ref().map(|dr| seqs.iter().all(|&sq| sq < dr.multi_max_seqs())).unwrap_or(false);
+                let total_after = active.len() + take_n;
+                let want_ubt_batch = runtime_spec_enabled && total_after <= max_multi_spec_users && ubtree.as_ref().map(|dr| seqs.iter().all(|&sq| sq < dr.multi_max_seqs())).unwrap_or(false);
                 let tp = Instant::now();
                 metrics.requests_prefilling.store(take_n as i64, Ordering::Relaxed);
                 for (idx, j) in jobs.iter().enumerate() { ui.on_slot_prefill_start(seqs[idx], j.endpoint, j.prompt_ids.len(), j.max_tokens); }
@@ -832,11 +835,13 @@ pub(crate) fn run_standard_worker(
                             active.push(StdActiveSlot { seq, job, cur_tok, emitted: 0, prompt_n, cached_n: 0, pp_ms, greedy, ubtree_synced: want_ubt_batch, mtp_synced: false, suffix: None, grammar: None, recent: Vec::new(), started_at: Instant::now() });
                         }
                         metrics.requests_active.store(active.len() as i64, Ordering::Relaxed);
+                        while let Ok(job) = rx.try_recv() { pending.push(job); }
                     }
                     Err(_) => {
                         metrics.requests_prefilling.store(0, Ordering::Relaxed);
                         for sq in seqs { tp_exec_unit(tp_ref, || TpCmd::ResetSeq { seq: sq }, || engine.reset_seq(sq)); free_seqs.push(sq); }
                         for j in jobs.into_iter().rev() { pending.insert(0, j); }
+                        break;
                     }
                 }
             }
@@ -2150,7 +2155,8 @@ pub(crate) fn run_standard_worker(
                     2 => 6,
                     3..=4 => env_k_c4.unwrap_or(4),
                     5..=8 => env_k_c8.unwrap_or(4),
-                    _ => 3,
+                    9..=128 => 4,
+                    _ => 2,
                 })
             };
             let seqs: Vec<usize> = active.iter().map(|s| s.seq).collect();

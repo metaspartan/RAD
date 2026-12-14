@@ -585,10 +585,9 @@ impl UBTreeDrafter {
         if self.multi_cap_users > 1 {
             return Ok(self.multi_cap_users);
         }
-        let mut cap = want_seqs.min(16);
-        let slot_ctx = self.max_ctx.min(32768 + self.block_size + 64);
-        let kv_bytes_per_layer = slot_ctx * self.n_head_kv * self.dh * 2;
-        let per_slot = self.n_layers * kv_bytes_per_layer * 2;
+        let mut cap = want_seqs.min(256);
+        let mut slot_ctx = self.max_ctx.min(32768 + self.block_size + 64);
+        let per_tok_bytes = self.n_layers * self.n_head_kv * self.dh * 2 * 2;
         let mut free_b: usize = 0;
         let mut total_b: usize = 0;
         if unsafe { rad_hip::hipMemGetInfo(&mut free_b, &mut total_b) } == rad_hip::HIP_SUCCESS && free_b > 0 {
@@ -605,12 +604,20 @@ impl UBTreeDrafter {
                         }
                     }
                 }
-                reserve_b = 12 * 1024 * 1024 * 1024;
+                reserve_b = if cfg!(target_os = "macos") { 8 * 1024 * 1024 * 1024 } else { 12 * 1024 * 1024 * 1024 };
             }
             let budget = avail_b.saturating_sub(reserve_b);
+            if cap > 16 && per_tok_bytes > 0 {
+                let max_ctx_for_cap = budget / ((cap - 1) * per_tok_bytes).max(1);
+                if max_ctx_for_cap < slot_ctx && max_ctx_for_cap >= 2048 + self.block_size + 64 {
+                    slot_ctx = (max_ctx_for_cap & !255usize).max(2048 + self.block_size + 64);
+                }
+            }
+            let per_slot = slot_ctx * per_tok_bytes;
             let fit = budget / per_slot.max(1);
             cap = cap.min(fit + 1);
         }
+        let kv_bytes_per_layer = slot_ctx * self.n_head_kv * self.dh * 2;
         if cap <= 1 {
             return Ok(1);
         }
@@ -631,6 +638,20 @@ impl UBTreeDrafter {
         let q_dim = self.n_head * self.dh;
         let kv_dim = self.n_head_kv * self.dh;
         let dyn_dim = 4 * (self.n_embd / self.conv_group_size.max(1)).max(1);
+        if max_b > self.inj_chunk {
+            let n_cap = self.target_layer_ids.len().max(1);
+            let max_k = self.n_embd.max(self.n_ff).max(q_dim).max(n_cap * self.n_embd);
+            self.inj_chunk = max_b;
+            self.d_inj_pos = dev_alloc(max_b * 4)?;
+            self.d_inj_kv_pos = dev_alloc(max_b * 4)?;
+            self.inj_feats = dev_alloc(max_b * n_cap * self.n_embd * 4)?;
+            self.inj_proj = dev_alloc(max_b * self.n_embd * 4)?;
+            self.inj_norm = dev_alloc(max_b * self.n_embd * 4)?;
+            self.inj_k = dev_alloc(max_b * kv_dim * 4)?;
+            self.inj_v = dev_alloc(max_b * kv_dim * 4)?;
+            self.inj_q_dummy = dev_alloc(max_b * q_dim * 4)?;
+            self.xq_buf = dev_alloc(max_b * ((max_k + 31) / 32) * 40)?;
+        }
         self.d_toks = dev_alloc(max_b.max(self.inj_chunk) * 4)?;
         self.d_pos = dev_alloc(max_b.max(self.inj_chunk) * 4)?;
         self.d_kv_pos = dev_alloc(max_b.max(self.inj_chunk) * 4)?;

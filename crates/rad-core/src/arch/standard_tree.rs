@@ -334,7 +334,7 @@ impl StandardLlm {
             }
         }
         let tree_ssm = if max_ssm_elems > 0 {
-            Some(dev_alloc(cap * max_ssm_elems * 4)?)
+            Some(dev_alloc(cap.min(64) * max_ssm_elems * 4)?)
         } else {
             None
         };
@@ -355,8 +355,8 @@ impl StandardLlm {
             gdn_saved_alt: Vec::new(),
             gdn_cur_bank: 0,
             gdn_pending: None,
-            d_prev_offs: dev_alloc(16 * 4)?,
-            d_prev_accs: dev_alloc(16 * 4)?,
+            d_prev_offs: dev_alloc(256 * 4)?,
+            d_prev_accs: dev_alloc(256 * 4)?,
             d_multi_ptrs: dev_alloc((self.layers.len() * 64 + self.ple.as_ref().map(|p| p.layers.len()).unwrap_or(0) * 16).max(64) * 8)?,
             d_multi_ptrs_seqs: Vec::new(),
             sc_saved,
@@ -1555,20 +1555,30 @@ impl StandardLlm {
         let b = st.cap_b;
         let n_embd = self.cfg.n_embd;
         let base_src = cap_buf.ptr as *const f32;
-        if !path.is_empty() && path.len() <= 64 && (n_embd & 3) == 0 {
-            let rc = unsafe {
-                ops_ext::rad_llm_cap_gather_f32(
-                    stream,
-                    base_src,
-                    dst_f32,
-                    path.as_ptr(),
-                    b as i32,
-                    n_embd as i32,
-                    n_cap as i32,
-                    path.len() as i32,
-                )
-            };
-            if rc == 0 {
+        if !path.is_empty() && (n_embd & 3) == 0 {
+            let mut all_ok = true;
+            let mut off = 0usize;
+            while off < path.len() {
+                let take = (path.len() - off).min(64);
+                let rc = unsafe {
+                    ops_ext::rad_llm_cap_gather_f32(
+                        stream,
+                        base_src,
+                        dst_f32.add(off * n_cap * n_embd),
+                        path.as_ptr().add(off),
+                        b as i32,
+                        n_embd as i32,
+                        n_cap as i32,
+                        take as i32,
+                    )
+                };
+                if rc != 0 {
+                    all_ok = false;
+                    break;
+                }
+                off += take;
+            }
+            if all_ok {
                 return Ok(());
             }
         }

@@ -249,7 +249,7 @@ int rad_llm_tq_store_kv_multi(
     uint32_t* const* k_ptrs, uint32_t* const* v_ptrs, const int* d_kv_pos,
     int b, int n_head_kv, int dh, int bits
 ) {
-    if (b <= 0 || b > 16 || (dh != 64 && dh != 128 && dh != 256)) return -1;
+    if (b <= 0 || b > 256 || (dh != 64 && dh != 128 && dh != 256)) return -1;
     size_t kv_stride = (size_t)n_head_kv * (size_t)dh;
     for (int off = 0; off < b; off += 8) {
         int nb = (b - off > 8) ? 8 : (b - off);
@@ -286,7 +286,7 @@ int rad_llm_gqa_decode_tq_multi(
     float* out, const int* d_kv_pos, int b,
     int n_head, int n_head_kv, int dh, int swa_window, float softcap, int bits
 ) {
-    if (b <= 0 || b > 16 || (dh != 64 && dh != 128 && dh != 256)) return -1;
+    if (b <= 0 || b > 256 || (dh != 64 && dh != 128 && dh != 256)) return -1;
     size_t q_stride = (size_t)n_head * (size_t)dh;
     for (int off = 0; off < b; off += 8) {
         int nb = (b - off > 8) ? 8 : (b - off);
@@ -322,7 +322,7 @@ int rad_llm_kv_store_f16_multi(
     uint16_t* const* k_ptrs, uint16_t* const* v_ptrs, const int* d_kv_pos,
     int b, int n_head_kv, int dh, int max_ctx
 ) {
-    if (b <= 0 || b > 16) return -1;
+    if (b <= 0 || b > 256) return -1;
     size_t kv_stride = (size_t)n_head_kv * (size_t)dh;
     struct { int b_cnt; int n_head_kv; int dh; int max_ctx; } p{0, n_head_kv, dh, max_ctx};
     for (int off = 0; off < b; off += 8) {
@@ -360,7 +360,7 @@ int rad_llm_gqa_decode_f16_multi(
     float* out, const int* d_kv_pos, int b,
     int n_head, int n_head_kv, int dh, int max_ctx, int swa_window, float softcap
 ) {
-    if (b <= 0 || b > 16 || (dh != 64 && dh != 128 && dh != 256)) return -1;
+    if (b <= 0 || b > 256 || (dh != 64 && dh != 128 && dh != 256)) return -1;
     size_t q_stride = (size_t)n_head * (size_t)dh;
     struct { int b_cnt; int n_head; int n_head_kv; int dh; int max_ctx; int swa_window; float softcap; } p{0, n_head, n_head_kv, dh, max_ctx, swa_window, softcap};
     for (int off = 0; off < b; off += 8) {

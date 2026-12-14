@@ -1905,7 +1905,7 @@ async fn async_main() -> anyhow::Result<()> {
     });
     let image_tok_id = tokenizer.token_to_id("<|content_image|>").map(|id| id as i32);
     std::env::set_var("RAD_KV_BLOCK_SIZE", opts.kv_block_size.to_string());
-    if std::env::var("RAD_STD_MAX_SEQS").is_err() && opts.max_seqs <= 16 {
+    if std::env::var("RAD_STD_MAX_SEQS").is_err() && opts.max_seqs <= 256 {
         std::env::set_var("RAD_STD_MAX_SEQS", opts.max_seqs.to_string());
     }
     let metrics = Arc::new(metrics::Metrics::new());
@@ -2228,6 +2228,27 @@ async fn async_main() -> anyhow::Result<()> {
             tokio::spawn(async move {
                 let _ = axum::serve(img_listener, img_app).await;
             });
+        }
+    }
+    #[cfg(unix)]
+    {
+        #[repr(C)]
+        struct Rlimit { rlim_cur: u64, rlim_max: u64 }
+        extern "C" {
+            fn getrlimit(resource: i32, rlp: *mut Rlimit) -> i32;
+            fn setrlimit(resource: i32, rlp: *const Rlimit) -> i32;
+        }
+        #[cfg(target_os = "macos")]
+        const RLIMIT_NOFILE: i32 = 8;
+        #[cfg(not(target_os = "macos"))]
+        const RLIMIT_NOFILE: i32 = 7;
+        let mut rl = Rlimit { rlim_cur: 0, rlim_max: 0 };
+        if unsafe { getrlimit(RLIMIT_NOFILE, &mut rl) } == 0 {
+            let want = 65536u64.min(rl.rlim_max);
+            if rl.rlim_cur < want {
+                rl.rlim_cur = want;
+                let _ = unsafe { setrlimit(RLIMIT_NOFILE, &rl) };
+            }
         }
     }
     let listener = tokio::net::TcpListener::bind(("0.0.0.0", opts.port)).await?;
