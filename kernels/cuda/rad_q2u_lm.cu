@@ -798,8 +798,28 @@ extern "C" int rad_llm_lm_head_screen_sample(
         const char* ev = getenv("RAD_SCREEN_LM_HEAD");
         enabled = (ev && ev[0] == '0') ? 0 : 1;
     }
-    if (!enabled || w_fmt != 8 || n_vocab < 65536 || (k_dim & 31) != 0 || b < 0 || b > 64) {
+    if (!enabled || w_fmt != 8 || n_vocab < 65536 || (k_dim & 31) != 0 || b < 0 || b > 1024) {
         return 1;
+    }
+    if (b > 64) {
+        if (use_subset == -1 || !xq) return 1;
+        int nblk_c = k_dim >> 5;
+        int os = (top_k == -16) ? 16 : 1;
+        const q8_1_blk_q2u* xq_base = reinterpret_cast<const q8_1_blk_q2u*>(xq);
+        for (int off = 0; off < b; off += 64) {
+            int cur = (b - off > 64) ? 64 : (b - off);
+            uint64_t cseed = seed ^ ((uint64_t)off * 0x9e3779b97f4a7c15ULL);
+            int rc = rad_llm_lm_head_screen_sample(
+                s_v, w_exact, w_fmt,
+                xq_base + (size_t)off * (size_t)nblk_c,
+                x_f32 ? (x_f32 + (size_t)off * (size_t)k_dim) : nullptr,
+                n_vocab, k_dim, cur, use_subset, n_sub,
+                softcap, temp, top_k, top_p, min_p, cseed,
+                d_tok_out + (size_t)off * (size_t)os,
+                d_conf_out ? (d_conf_out + (size_t)off * (size_t)os) : nullptr);
+            if (rc != 0) return rc;
+        }
+        return 0;
     }
     if (b == 0) {
         CudaQ2uEntry* e = cu_q2u_get(s, w_exact, n_vocab, k_dim);
@@ -924,12 +944,16 @@ extern "C" int rad_llm_cap_gather_f32(
     void* s_v, const float* src, float* dst,
     const int* path_host, int cap_b, int n_embd, int n_cap, int n_tok)
 {
-    if (!src || !dst || !path_host || n_embd <= 0 || (n_embd & 3) != 0 || n_cap <= 0 || n_tok <= 0 || n_tok > 64) return 1;
-    CuCapPath64 p{};
-    for (int i = 0; i < n_tok; ++i) p.idx[i] = path_host[i];
+    if (!src || !dst || !path_host || n_embd <= 0 || (n_embd & 3) != 0 || n_cap <= 0 || n_tok <= 0) return 1;
     int n4 = n_embd >> 2;
-    cu_cap_gather_f32_k<<<dim3((n4 + 255) / 256, n_cap, n_tok), dim3(256), 0, (cudaStream_t)s_v>>>(
-        src, dst, p, cap_b, n_embd, n_cap, n_tok);
+    cudaStream_t s = (cudaStream_t)s_v;
+    for (int off = 0; off < n_tok; off += 64) {
+        int cur = (n_tok - off > 64) ? 64 : (n_tok - off);
+        CuCapPath64 p{};
+        for (int i = 0; i < cur; ++i) p.idx[i] = path_host[off + i];
+        cu_cap_gather_f32_k<<<dim3((n4 + 255) / 256, n_cap, cur), dim3(256), 0, s>>>(
+            src, dst + (size_t)off * (size_t)n_cap * (size_t)n_embd, p, cap_b, n_embd, n_cap, cur);
+    }
     return 0;
 }
 

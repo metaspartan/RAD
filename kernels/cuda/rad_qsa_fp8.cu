@@ -1720,18 +1720,25 @@ int rad_llm_gqa_tree_dpos_multi(
     int dh, int swa_window, float softcap, int use_dpos)
 {
     bool dp = (n_users < 0); int nu = dp ? -n_users : n_users;
-    if (nu < 2 || nu > 16 || max_ku <= 0 || dh > 256 || n_head_kv <= 0) return 1;
+    if (nu < 1 || nu > 256 || max_ku <= 0 || dh <= 0 || dh > 256 || n_head_kv <= 0) return 1;
     int ny = ((n_head / n_head_kv) * max_ku + 7) / 8;
-    Qfp8MultiGqa16 args{};
-    if (dp) { args.d_kc = reinterpret_cast<const __half* const*>(kc_ptrs); args.d_vc = reinterpret_cast<const __half* const*>(vc_ptrs); }
-    for (int u = 0; u < nu; ++u) {
-        if (!dp) { args.kc[u] = reinterpret_cast<const __half*>(kc_ptrs[u]); args.vc[u] = reinterpret_cast<const __half*>(vc_ptrs[u]); }
-        args.off[u] = offsets[u]; args.len[u] = lengths[u]; args.pos0[u] = pos0_imms ? pos0_imms[u] : 0;
-    }
     cudaStream_t s = (cudaStream_t)s_v;
-    if (dh <= 64) cu_gqa_tree_multi_k<2><<<dim3(n_head_kv, ny, nu), dim3(256), 0, s>>>(q, args, d_tree_anc, out, d_kv_pos, nu, n_head, n_head_kv, dh, swa_window, softcap, use_dpos);
-    else if (dh <= 128) cu_gqa_tree_multi_k<4><<<dim3(n_head_kv, ny, nu), dim3(256), 0, s>>>(q, args, d_tree_anc, out, d_kv_pos, nu, n_head, n_head_kv, dh, swa_window, softcap, use_dpos);
-    else cu_gqa_tree_multi_k<8><<<dim3(n_head_kv, ny, nu), dim3(256), 0, s>>>(q, args, d_tree_anc, out, d_kv_pos, nu, n_head, n_head_kv, dh, swa_window, softcap, use_dpos);
+    for (int u0 = 0; u0 < nu; u0 += 16) {
+        int cnt = (nu - u0 > 16) ? 16 : (nu - u0);
+        Qfp8MultiGqa16 args{};
+        if (dp) {
+            args.d_kc = reinterpret_cast<const __half* const*>(kc_ptrs) + u0;
+            args.d_vc = reinterpret_cast<const __half* const*>(vc_ptrs) + u0;
+        }
+        for (int i = 0; i < cnt; ++i) {
+            int u = u0 + i;
+            if (!dp) { args.kc[i] = reinterpret_cast<const __half*>(kc_ptrs[u]); args.vc[i] = reinterpret_cast<const __half*>(vc_ptrs[u]); }
+            args.off[i] = offsets[u]; args.len[i] = lengths[u]; args.pos0[i] = pos0_imms ? pos0_imms[u] : 0;
+        }
+        if (dh <= 64) cu_gqa_tree_multi_k<2><<<dim3(n_head_kv, ny, cnt), dim3(256), 0, s>>>(q, args, d_tree_anc, out, d_kv_pos, cnt, n_head, n_head_kv, dh, swa_window, softcap, use_dpos);
+        else if (dh <= 128) cu_gqa_tree_multi_k<4><<<dim3(n_head_kv, ny, cnt), dim3(256), 0, s>>>(q, args, d_tree_anc, out, d_kv_pos, cnt, n_head, n_head_kv, dh, swa_window, softcap, use_dpos);
+        else cu_gqa_tree_multi_k<8><<<dim3(n_head_kv, ny, cnt), dim3(256), 0, s>>>(q, args, d_tree_anc, out, d_kv_pos, cnt, n_head, n_head_kv, dh, swa_window, softcap, use_dpos);
+    }
     return 0;
 }
 
@@ -1853,11 +1860,15 @@ int rad_llm_ple_conv_commit_multi(
     float* const* conv_ptrs, const int* offs, const int* accs,
     int hc_dim, int hist, int n_users)
 {
-    if (n_users <= 0 || n_users > 16 || hist <= 0 || hist > 16 || hc_dim <= 0) return 1;
-    CuPleCommitMulti16 args;
-    for (int u = 0; u < n_users; ++u) { args.conv[u] = conv_ptrs[u]; args.off[u] = offs[u]; args.acc[u] = accs[u]; }
-    cu_ple_conv_commit_multi_k<<<dim3((hc_dim + 255) / 256, n_users), dim3(256), 0, (cudaStream_t)s_v>>>(
-        gv_normed, d_path, args, hc_dim, hist, n_users);
+    if (n_users <= 0 || n_users > 256 || hist <= 0 || hist > 16 || hc_dim <= 0) return 1;
+    cudaStream_t s = (cudaStream_t)s_v;
+    for (int u0 = 0; u0 < n_users; u0 += 16) {
+        int cnt = (n_users - u0 > 16) ? 16 : (n_users - u0);
+        CuPleCommitMulti16 args{};
+        for (int i = 0; i < cnt; ++i) { int u = u0 + i; args.conv[i] = conv_ptrs[u]; args.off[i] = offs[u]; args.acc[i] = accs[u]; }
+        cu_ple_conv_commit_multi_k<<<dim3((hc_dim + 255) / 256, cnt), dim3(256), 0, s>>>(
+            gv_normed, d_path, args, hc_dim, hist, cnt);
+    }
     return 0;
 }
 
@@ -1896,12 +1907,16 @@ int rad_llm_ple_conv_add_tree_multi(
     float* streams, int hc_dim, int kern, int dil, int n_users, int max_ku)
 {
     bool dp = (n_users < 0); int nu = dp ? -n_users : n_users;
-    if (nu < 1 || nu > 16 || max_ku <= 0 || kern <= 0 || kern > 8 || hc_dim <= 0) return 1;
-    CuPleTreeMulti16 args{};
-    if (dp) args.d_conv = conv_ptrs;
-    for (int u = 0; u < nu; ++u) { if (!dp) args.conv[u] = conv_ptrs[u]; args.off[u] = offs[u]; args.len[u] = lens[u]; }
-    cu_ple_conv_add_tree_multi_k<<<dim3((hc_dim + 255) / 256, max_ku, nu), dim3(256), 0, (cudaStream_t)s_v>>>(
-        gv, gv_normed, conv_w, args, d_parent, streams, hc_dim, kern, dil, nu);
+    if (nu < 1 || nu > 256 || max_ku <= 0 || kern <= 0 || kern > 8 || hc_dim <= 0) return 1;
+    cudaStream_t s = (cudaStream_t)s_v;
+    for (int u0 = 0; u0 < nu; u0 += 16) {
+        int cnt = (nu - u0 > 16) ? 16 : (nu - u0);
+        CuPleTreeMulti16 args{};
+        if (dp) args.d_conv = conv_ptrs + u0;
+        for (int i = 0; i < cnt; ++i) { int u = u0 + i; if (!dp) args.conv[i] = conv_ptrs[u]; args.off[i] = offs[u]; args.len[i] = lens[u]; }
+        cu_ple_conv_add_tree_multi_k<<<dim3((hc_dim + 255) / 256, max_ku, cnt), dim3(256), 0, s>>>(
+            gv, gv_normed, conv_w, args, d_parent, streams, hc_dim, kern, dil, cnt);
+    }
     return 0;
 }
 
@@ -1972,12 +1987,16 @@ int rad_llm_qsa_prep_k_multi(
     int rope_dim, int max_ctx, float rope_theta, float eps, int neox, float norm_offset)
 {
     bool dp = (n_users < 0); int nu = dp ? -n_users : n_users;
-    if (nu < 1 || nu > 16 || idx_dim != 128 || kpool < 2 || kpool > 16) return 1;
-    CuQsaPrepKMulti16 args{};
-    if (dp) { args.d_kr = kr_ptrs; args.d_kp = kp_ptrs; }
-    for (int u = 0; u < nu; ++u) { if (!dp) { args.kr[u] = kr_ptrs[u]; args.kp[u] = kp_ptrs[u]; } args.off[u] = offs[u]; args.len[u] = lens[u]; }
-    cu_qsa_prep_k_multi_k<<<dim3(nu), dim3(32), 0, (cudaStream_t)s_v>>>(
-        k_raw_in, k_norm_w, args, d_pos, d_kv_pos, nu, idx_dim, kpool, rope_dim, max_ctx, rope_theta, eps, neox, norm_offset);
+    if (nu < 1 || nu > 256 || idx_dim != 128 || kpool < 2 || kpool > 16) return 1;
+    cudaStream_t s = (cudaStream_t)s_v;
+    for (int u0 = 0; u0 < nu; u0 += 16) {
+        int cnt = (nu - u0 > 16) ? 16 : (nu - u0);
+        CuQsaPrepKMulti16 args{};
+        if (dp) { args.d_kr = kr_ptrs + u0; args.d_kp = kp_ptrs + u0; }
+        for (int i = 0; i < cnt; ++i) { int u = u0 + i; if (!dp) { args.kr[i] = kr_ptrs[u]; args.kp[i] = kp_ptrs[u]; } args.off[i] = offs[u]; args.len[i] = lens[u]; }
+        cu_qsa_prep_k_multi_k<<<dim3(cnt), dim3(32), 0, s>>>(
+            k_raw_in, k_norm_w, args, d_pos, d_kv_pos, cnt, idx_dim, kpool, rope_dim, max_ctx, rope_theta, eps, neox, norm_offset);
+    }
     return 0;
 }
 

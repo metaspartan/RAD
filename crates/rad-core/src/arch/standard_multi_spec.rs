@@ -960,7 +960,7 @@ impl StandardLlm {
                         let mut qsa_ran = false;
                         if qsa_layer_ok && !qsa_batched {
                             let qsa = self.qsa.as_ref().unwrap();
-                            let want_sparse_u = (sparse_mask & (1u64 << u.min(63))) != 0;
+                            let want_sparse_u = u < 64 && (sparse_mask & (1u64 << u)) != 0;
                             if let Some((kr, kp)) = self.slot_qsa_ptrs(seqs[u], kv_idx) {
                                 let sel_ok = qsa.run_multi_slot_select_slice(
                                     s, li, kr, kp, off, ku,
@@ -1133,7 +1133,7 @@ impl StandardLlm {
         if screen_in_body {
             if let Some(ref head) = self.lm_head {
                 let mut ok = true;
-                let max_ch = if cfg!(target_os = "macos") { 1024usize } else if b >= 17 { 64usize } else { 16usize };
+                let max_ch = if cfg!(target_os = "macos") || b >= 17 { 1024usize } else { 16usize };
                 let mut r_off = 0usize;
                 while r_off < b {
                     let take = (b - r_off).min(max_ch);

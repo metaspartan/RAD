@@ -253,7 +253,7 @@ impl StandardLlm {
     pub fn can_screen_lm_head(&self, b: usize) -> bool {
         static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
         let en = *ENABLED.get_or_init(|| std::env::var("RAD_SCREEN_LM_HEAD").map(|v| v != "0").unwrap_or(true));
-        let max_screen_b = if cfg!(target_os = "macos") { 1024 } else { 64 };
+        let max_screen_b = 1024;
         if !en || b == 0 || b > max_screen_b || self.cfg.vocab_size < 65536 || (self.cfg.n_embd & 31) != 0 {
             return false;
         }

@@ -9,7 +9,7 @@ use std::path::Path;
 use tokenizers::normalizers::{Lowercase, NormalizerWrapper, Replace, Sequence, StripAccents, NFD, NFKC};
 use tokenizers::{Normalizer, NormalizedString, Tokenizer};
 use crate::safetensors::SafetensorsIndex;
-use crate::weights::{load_raw_buf_replicated, Exl3Linear};
+use crate::weights::{load_f32_buf_replicated, Exl3Linear};
 
 const LAYER_MULTS: [[i64; 4]; 2] = [
     [76632096046245, 4839876093313, 35959672319349, 73987337458391],
@@ -283,8 +283,8 @@ impl EngramLayerWeights {
         Ok(Self {
             layer_id,
             table_idx,
-            k_weight: load_raw_buf_replicated(idx.as_deref_mut(), &format!("{p}.k_weight"), comm)?,
-            q_weight: load_raw_buf_replicated(idx.as_deref_mut(), &format!("{p}.q_weight"), comm)?,
+            k_weight: load_f32_buf_replicated(idx.as_deref_mut(), &format!("{p}.k_weight"), comm)?,
+            q_weight: load_f32_buf_replicated(idx.as_deref_mut(), &format!("{p}.q_weight"), comm)?,
             wkv: Exl3Linear::load_replicated(idx.as_deref_mut(), &format!("{p}.wkv"), comm)?,
         })
     }

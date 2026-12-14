@@ -755,7 +755,7 @@ pub(crate) fn run_standard_worker(
         let max_multi_spec_users = std::env::var("RAD_MULTI_SPEC_MAX_USERS")
             .ok()
             .and_then(|v| v.parse::<usize>().ok())
-            .unwrap_or(if cfg!(target_os = "macos") { 256 } else if engine.cfg.n_expert >= 64 { 8 } else { 16 });
+            .unwrap_or(256);
 
         if prefilling.is_empty() && !pending.is_empty() && free_seqs.len() >= 2 && engine.supports_multi_spec() {
             if active.is_empty() && pending[0].prompt_ids.len() <= 512 && !pending[0].echo_logprobs && !pending[0].json_grammar {

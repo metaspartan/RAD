@@ -1654,16 +1654,24 @@ int rad_llm_qk_norm_rope_kv_multi(
     int rope_dim, float rope_theta, float eps, int neox, float norm_offset, int store_kv)
 {
     bool dev_p = (n_users < 0); int nu = dev_p ? -n_users : n_users;
-    if (nu <= 0 || nu > 16 || max_ku <= 0 || dh > 256) return 1;
-    LtKvMultiArgs16 args{};
-    if (dev_p) { args.d_kc = reinterpret_cast<__half* const*>(kc_ptrs); args.d_vc = reinterpret_cast<__half* const*>(vc_ptrs); }
-    for (int u = 0; u < nu; ++u) {
-        if (!dev_p) { args.kc[u] = reinterpret_cast<__half*>(kc_ptrs[u]); args.vc[u] = reinterpret_cast<__half*>(vc_ptrs[u]); }
-        args.off[u] = offsets[u]; args.len[u] = lengths[u]; args.cap[u] = cap_ctxs[u];
+    if (nu <= 0 || nu > 256 || max_ku <= 0 || dh > 256) return 1;
+    cudaStream_t s = (cudaStream_t)s_v;
+    for (int u0 = 0; u0 < nu; u0 += 16) {
+        int cnt = (nu - u0 > 16) ? 16 : (nu - u0);
+        LtKvMultiArgs16 args{};
+        if (dev_p) {
+            args.d_kc = reinterpret_cast<__half* const*>(kc_ptrs) + u0;
+            args.d_vc = reinterpret_cast<__half* const*>(vc_ptrs) + u0;
+        }
+        for (int i = 0; i < cnt; ++i) {
+            int u = u0 + i;
+            if (!dev_p) { args.kc[i] = reinterpret_cast<__half*>(kc_ptrs[u]); args.vc[i] = reinterpret_cast<__half*>(vc_ptrs[u]); }
+            args.off[i] = offsets[u]; args.len[i] = lengths[u]; args.cap[i] = cap_ctxs[u];
+        }
+        cu_qk_norm_rope_kv_multi_k<<<dim3(n_head + n_head_kv, max_ku, cnt), dim3(32), 0, s>>>(
+            q, k, v, q_norm_w, k_norm_w, args, d_pos, d_kv_pos,
+            cnt, n_head, n_head_kv, dh, rope_dim, rope_theta, eps, neox, norm_offset, store_kv);
     }
-    cu_qk_norm_rope_kv_multi_k<<<dim3(n_head + n_head_kv, max_ku, nu), dim3(32), 0, (cudaStream_t)s_v>>>(
-        q, k, v, q_norm_w, k_norm_w, args, d_pos, d_kv_pos,
-        nu, n_head, n_head_kv, dh, rope_dim, rope_theta, eps, neox, norm_offset, store_kv);
     return 0;
 }
 
@@ -1678,20 +1686,26 @@ int rad_llm_gdn_recur_chain_multi_roll(
     float* out, int conv_dim, int d_conv, int n_k_heads, int n_v_heads, int head_dim, int n_users, float eps)
 {
     bool dev_p = (n_users < 0); int nu = dev_p ? -n_users : n_users;
-    if (head_dim != 128 || d_conv != 4 || nu <= 0 || nu > 16) return 1;
-    LtGdnRollArgs16 args{};
-    if (dev_p) { args.d_conv = conv_ptrs; args.d_ssm = ssm_ptrs; }
-    for (int u = 0; u < nu; ++u) {
-        if (!dev_p) { args.conv[u] = conv_ptrs[u]; args.ssm[u] = ssm_ptrs[u]; }
-        args.off[u] = offsets[u]; args.len[u] = lengths[u];
-    }
+    if (head_dim != 128 || d_conv != 4 || nu <= 0 || nu > 256) return 1;
     cudaStream_t s = (cudaStream_t)s_v; int sf16 = rad_cuda_gdn_state_f16_flag();
-    cu_gdn_conv_silu_chain_multi_roll_k<<<dim3((conv_dim + 255) / 256, nu), dim3(256), 0, s>>>(
-        prev_qkv_raw, d_prev_offs, d_prev_accs, qkv_raw, conv_w, args, qkv_conv, conv_dim, d_conv, nu);
-    cu_gdn_recur_chain_multi_roll_128_k<<<dim3(n_v_heads, nu), dim3(512), 0, s>>>(
-        prev_qkv_conv, prev_alpha, prev_beta, d_prev_offs, d_prev_accs,
-        qkv_conv, z, alpha, beta, ssm_a, ssm_dt, ssm_norm, args, out,
-        n_k_heads, n_v_heads, nu, eps, sf16);
+    for (int u0 = 0; u0 < nu; u0 += 16) {
+        int cnt = (nu - u0 > 16) ? 16 : (nu - u0);
+        LtGdnRollArgs16 args{};
+        if (dev_p) { args.d_conv = conv_ptrs + u0; args.d_ssm = ssm_ptrs + u0; }
+        for (int i = 0; i < cnt; ++i) {
+            int u = u0 + i;
+            if (!dev_p) { args.conv[i] = conv_ptrs[u]; args.ssm[i] = ssm_ptrs[u]; }
+            args.off[i] = offsets[u]; args.len[i] = lengths[u];
+        }
+        const int* po = d_prev_offs ? (d_prev_offs + u0) : nullptr;
+        const int* pa = d_prev_accs ? (d_prev_accs + u0) : nullptr;
+        cu_gdn_conv_silu_chain_multi_roll_k<<<dim3((conv_dim + 255) / 256, cnt), dim3(256), 0, s>>>(
+            prev_qkv_raw, po, pa, qkv_raw, conv_w, args, qkv_conv, conv_dim, d_conv, cnt);
+        cu_gdn_recur_chain_multi_roll_128_k<<<dim3(n_v_heads, cnt), dim3(512), 0, s>>>(
+            prev_qkv_conv, prev_alpha, prev_beta, po, pa,
+            qkv_conv, z, alpha, beta, ssm_a, ssm_dt, ssm_norm, args, out,
+            n_k_heads, n_v_heads, cnt, eps, sf16);
+    }
     return 0;
 }
 

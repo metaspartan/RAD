@@ -1942,18 +1942,24 @@ int rad_llm_tq_store_kv_multi(
     uint32_t* const* k_ptrs, uint32_t* const* v_ptrs, const int* d_kv_pos,
     int b, int n_head_kv, int dh, int bits
 ) {
-    if (b <= 0 || b > 16 || (dh != 64 && dh != 128 && dh != 256)) return -1;
-    TqMultiPtrs16 kp{}, vp{};
-    for (int i = 0; i < b; ++i) { kp.p[i] = k_ptrs[i]; vp.p[i] = v_ptrs[i]; }
-    dim3 g(n_head_kv, b);
-    if (bits == 3) {
-        if (dh == 64) rad_llm_tq_store_kv_multi_k<2, 3><<<g, 32, 0, s>>>(k_in, v_in, kp, vp, d_kv_pos, b, n_head_kv, dh);
-        else if (dh == 128) rad_llm_tq_store_kv_multi_k<4, 3><<<g, 32, 0, s>>>(k_in, v_in, kp, vp, d_kv_pos, b, n_head_kv, dh);
-        else rad_llm_tq_store_kv_multi_k<8, 3><<<g, 32, 0, s>>>(k_in, v_in, kp, vp, d_kv_pos, b, n_head_kv, dh);
-    } else {
-        if (dh == 64) rad_llm_tq_store_kv_multi_k<2, 4><<<g, 32, 0, s>>>(k_in, v_in, kp, vp, d_kv_pos, b, n_head_kv, dh);
-        else if (dh == 128) rad_llm_tq_store_kv_multi_k<4, 4><<<g, 32, 0, s>>>(k_in, v_in, kp, vp, d_kv_pos, b, n_head_kv, dh);
-        else rad_llm_tq_store_kv_multi_k<8, 4><<<g, 32, 0, s>>>(k_in, v_in, kp, vp, d_kv_pos, b, n_head_kv, dh);
+    if (b <= 0 || b > 256 || (dh != 64 && dh != 128 && dh != 256)) return -1;
+    size_t kv_stride = (size_t)n_head_kv * (size_t)dh;
+    for (int u0 = 0; u0 < b; u0 += 16) {
+        int cnt = (b - u0 > 16) ? 16 : (b - u0);
+        TqMultiPtrs16 kp{}, vp{};
+        for (int i = 0; i < cnt; ++i) { kp.p[i] = k_ptrs[u0 + i]; vp.p[i] = v_ptrs[u0 + i]; }
+        dim3 g(n_head_kv, cnt);
+        const float* ku = k_in + (size_t)u0 * kv_stride;
+        const float* vu = v_in + (size_t)u0 * kv_stride;
+        if (bits == 3) {
+            if (dh == 64) rad_llm_tq_store_kv_multi_k<2, 3><<<g, 32, 0, s>>>(ku, vu, kp, vp, d_kv_pos + u0, cnt, n_head_kv, dh);
+            else if (dh == 128) rad_llm_tq_store_kv_multi_k<4, 3><<<g, 32, 0, s>>>(ku, vu, kp, vp, d_kv_pos + u0, cnt, n_head_kv, dh);
+            else rad_llm_tq_store_kv_multi_k<8, 3><<<g, 32, 0, s>>>(ku, vu, kp, vp, d_kv_pos + u0, cnt, n_head_kv, dh);
+        } else {
+            if (dh == 64) rad_llm_tq_store_kv_multi_k<2, 4><<<g, 32, 0, s>>>(ku, vu, kp, vp, d_kv_pos + u0, cnt, n_head_kv, dh);
+            else if (dh == 128) rad_llm_tq_store_kv_multi_k<4, 4><<<g, 32, 0, s>>>(ku, vu, kp, vp, d_kv_pos + u0, cnt, n_head_kv, dh);
+            else rad_llm_tq_store_kv_multi_k<8, 4><<<g, 32, 0, s>>>(ku, vu, kp, vp, d_kv_pos + u0, cnt, n_head_kv, dh);
+        }
     }
     return 0;
 }
@@ -1964,7 +1970,7 @@ int rad_llm_gqa_decode_tq_multi(
     float* out, const int* d_kv_pos, int b,
     int n_head, int n_head_kv, int dh, int swa_window, float softcap, int bits
 ) {
-    if (b <= 0 || b > 16 || (dh != 64 && dh != 128 && dh != 256)) return -1;
+    if (b <= 0 || b > 256 || (dh != 64 && dh != 128 && dh != 256)) return -1;
     if (dh == 256 && b <= 16) {
         int n_splits = (b <= 4) ? 64 : ((b <= 8) ? 32 : 16);
         size_t need_ml = (size_t)b * (size_t)n_head * (size_t)n_splits;
@@ -1976,17 +1982,23 @@ int rad_llm_gqa_decode_tq_multi(
             if (rad_rocm_gqa_decode_tq_multi_splitk_dh256(s, q, k_ptrs, v_ptrs, g_tq_sk_m, g_tq_sk_l, g_tq_sk_o, out, d_kv_pos, b, n_head, n_head_kv, swa_window, softcap, bits, n_splits) == 0) return 0;
         }
     }
-    TqMultiConstPtrs16 kp{}, vp{};
-    for (int i = 0; i < b; ++i) { kp.p[i] = k_ptrs[i]; vp.p[i] = v_ptrs[i]; }
-    dim3 g(n_head, b);
-    if (bits == 3) {
-        if (dh == 64) rad_llm_gqa_decode_tq_multi_k<2, 3><<<g, 128, 0, s>>>(q, kp, vp, out, d_kv_pos, b, n_head, n_head_kv, dh, swa_window, softcap);
-        else if (dh == 128) rad_llm_gqa_decode_tq_multi_k<4, 3><<<g, 128, 0, s>>>(q, kp, vp, out, d_kv_pos, b, n_head, n_head_kv, dh, swa_window, softcap);
-        else rad_llm_gqa_decode_tq_multi_k<8, 3><<<g, 128, 0, s>>>(q, kp, vp, out, d_kv_pos, b, n_head, n_head_kv, dh, swa_window, softcap);
-    } else {
-        if (dh == 64) rad_llm_gqa_decode_tq_multi_k<2, 4><<<g, 128, 0, s>>>(q, kp, vp, out, d_kv_pos, b, n_head, n_head_kv, dh, swa_window, softcap);
-        else if (dh == 128) rad_llm_gqa_decode_tq_multi_k<4, 4><<<g, 128, 0, s>>>(q, kp, vp, out, d_kv_pos, b, n_head, n_head_kv, dh, swa_window, softcap);
-        else rad_llm_gqa_decode_tq_multi_k<8, 4><<<g, 128, 0, s>>>(q, kp, vp, out, d_kv_pos, b, n_head, n_head_kv, dh, swa_window, softcap);
+    size_t stride = (size_t)n_head * (size_t)dh;
+    for (int u0 = 0; u0 < b; u0 += 16) {
+        int cnt = (b - u0 > 16) ? 16 : (b - u0);
+        TqMultiConstPtrs16 kp{}, vp{};
+        for (int i = 0; i < cnt; ++i) { kp.p[i] = k_ptrs[u0 + i]; vp.p[i] = v_ptrs[u0 + i]; }
+        dim3 g(n_head, cnt);
+        const float* qu = q + (size_t)u0 * stride;
+        float* ou = out + (size_t)u0 * stride;
+        if (bits == 3) {
+            if (dh == 64) rad_llm_gqa_decode_tq_multi_k<2, 3><<<g, 128, 0, s>>>(qu, kp, vp, ou, d_kv_pos + u0, cnt, n_head, n_head_kv, dh, swa_window, softcap);
+            else if (dh == 128) rad_llm_gqa_decode_tq_multi_k<4, 3><<<g, 128, 0, s>>>(qu, kp, vp, ou, d_kv_pos + u0, cnt, n_head, n_head_kv, dh, swa_window, softcap);
+            else rad_llm_gqa_decode_tq_multi_k<8, 3><<<g, 128, 0, s>>>(qu, kp, vp, ou, d_kv_pos + u0, cnt, n_head, n_head_kv, dh, swa_window, softcap);
+        } else {
+            if (dh == 64) rad_llm_gqa_decode_tq_multi_k<2, 4><<<g, 128, 0, s>>>(qu, kp, vp, ou, d_kv_pos + u0, cnt, n_head, n_head_kv, dh, swa_window, softcap);
+            else if (dh == 128) rad_llm_gqa_decode_tq_multi_k<4, 4><<<g, 128, 0, s>>>(qu, kp, vp, ou, d_kv_pos + u0, cnt, n_head, n_head_kv, dh, swa_window, softcap);
+            else rad_llm_gqa_decode_tq_multi_k<8, 4><<<g, 128, 0, s>>>(qu, kp, vp, ou, d_kv_pos + u0, cnt, n_head, n_head_kv, dh, swa_window, softcap);
+        }
     }
     return 0;
 }

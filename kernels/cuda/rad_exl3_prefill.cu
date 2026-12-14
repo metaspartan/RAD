@@ -31,7 +31,23 @@ __device__ __forceinline__ half2 pf_decode_mul1_2(uint32_t idx0, uint32_t idx1) 
     return __hfma2(h, k_inv, k_bias);
 }
 
-template <int BITS>
+__device__ __forceinline__ half2 pf_decode_mcg_2(uint32_t idx0, uint32_t idx1) {
+    uint32_t x0 = idx0 * 0xCBAC1FEDu;
+    uint32_t x1 = idx1 * 0xCBAC1FEDu;
+    asm("lop3.b32 %0, %0, 0x8fff8fff, 0x3b603b60, 0x6a;" : "+r"(x0));
+    asm("lop3.b32 %0, %0, 0x8fff8fff, 0x3b603b60, 0x6a;" : "+r"(x1));
+    half2 h0 = *reinterpret_cast<const half2*>(&x0);
+    half2 h1 = *reinterpret_cast<const half2*>(&x1);
+    return __hadd2(__lows2half2(h0, h1), __highs2half2(h0, h1));
+}
+
+template <int CB>
+__device__ __forceinline__ half2 pf_decode_2(uint32_t idx0, uint32_t idx1) {
+    if constexpr (CB == 0) return pf_decode_mul1_2(idx0, idx1);
+    else return pf_decode_mcg_2(idx0, idx1);
+}
+
+template <int BITS, int CB>
 __device__ __forceinline__ void pf_dq4(const uint32_t* ptr, int t_offset, half2& out0, half2& out1) {
     constexpr int WORDS = BITS * 8;
     int b0 = (t_offset + 257) * BITS - 16;
@@ -45,11 +61,33 @@ __device__ __forceinline__ void pf_dq4(const uint32_t* ptr, int t_offset, half2&
     uint32_t w2 = pf_fshift(b, a, s2 + BITS) & 0xffffu;
     uint32_t w1 = pf_fshift(b, a, s2 + BITS * 2) & 0xffffu;
     uint32_t w0 = pf_fshift(b, a, s2 + BITS * 3) & 0xffffu;
-    out0 = pf_decode_mul1_2(w0, w1);
-    out1 = pf_decode_mul1_2(w2, w3);
+    out0 = pf_decode_2<CB>(w0, w1);
+    out1 = pf_decode_2<CB>(w2, w3);
 }
 
-template <int BITS>
+template <int HALVES, int CB>
+__device__ __forceinline__ void pf_dq4_half(const uint32_t* ptr, int t_offset, half2& out0, half2& out1) {
+    constexpr int WORDS = HALVES * 4;
+    constexpr int NBITS = HALVES * 128;
+    constexpr int STEP0 = (HALVES + 1) >> 1;
+    constexpr int STEP1 = HALVES >> 1;
+    constexpr int GSPAN = 18 + 3 * STEP1;
+    int e3 = NBITS + ((t_offset * HALVES) >> 1) + 2 * HALVES;
+    int i0 = (e3 - GSPAN) >> 5;
+    int i2 = (e3 - 1) >> 5;
+    int s2 = (-e3) & 31;
+    uint32_t a = ptr[(i0 >= WORDS) ? (i0 - WORDS) : i0];
+    uint32_t b = ptr[(i2 >= WORDS) ? (i2 - WORDS) : i2];
+    uint32_t t = __funnelshift_r(b, a, s2);
+    uint32_t w3 = t & 0xffffu;
+    uint32_t w2 = (t >> STEP0) & 0xffffu;
+    uint32_t w1 = (t >> HALVES) & 0xffffu;
+    uint32_t w0 = (t >> (HALVES + STEP0)) & 0xffffu;
+    out0 = pf_decode_2<CB>(w0, w1);
+    out1 = pf_decode_2<CB>(w2, w3);
+}
+
+template <int BITS, int CB>
 __device__ __forceinline__ void pf_dq2x2(const uint32_t* ptr, int t_offset, half2& out0, half2& out1) {
     constexpr int WORDS = BITS * 8;
     #pragma unroll
@@ -63,11 +101,12 @@ __device__ __forceinline__ void pf_dq2x2(const uint32_t* ptr, int t_offset, half
         uint32_t b = ptr[(i2 >= WORDS) ? (i2 - WORDS) : i2];
         uint32_t w1 = pf_fshift(b, a, s2) & 0xffffu;
         uint32_t w0 = pf_fshift(b, a, s2 + BITS) & 0xffffu;
-        half2 d = pf_decode_mul1_2(w0, w1);
+        half2 d = pf_decode_2<CB>(w0, w1);
         if (i == 0) out0 = d; else out1 = d;
     }
 }
 
+template <int CB>
 __device__ __forceinline__ void pf_dq4_6bit(const uint32_t* ptr, int t_offset, half2& out0, half2& out1) {
     constexpr int WORDS = 48;
     int b0 = (t_offset + 257) * 6 - 16;
@@ -87,11 +126,11 @@ __device__ __forceinline__ void pf_dq4_6bit(const uint32_t* ptr, int t_offset, h
     uint32_t w1 = (hi >> 10) & 0xffffu;
     uint32_t w2 = (hi >> 4) & 0xffffu;
     uint32_t w3 = __funnelshift_r(lo, hi, 30) & 0xffffu;
-    out0 = pf_decode_mul1_2(w0, w1);
-    out1 = pf_decode_mul1_2(w2, w3);
+    out0 = pf_decode_2<CB>(w0, w1);
+    out1 = pf_decode_2<CB>(w2, w3);
 }
 
-template <int BITS>
+template <int HALVES, int CB>
 __device__ __forceinline__ void pf_dq8(
     const uint32_t* ptr,
     int t_offset,
@@ -101,15 +140,18 @@ __device__ __forceinline__ void pf_dq8(
     uint32_t& b11
 ) {
     half2 f0, f1, f2, f3;
-    if constexpr (BITS <= 5) {
-        pf_dq4<BITS>(ptr, t_offset, f0, f1);
-        pf_dq4<BITS>(ptr, t_offset + 4, f2, f3);
-    } else if constexpr (BITS == 6) {
-        pf_dq4_6bit(ptr, t_offset, f0, f1);
-        pf_dq4_6bit(ptr, t_offset + 4, f2, f3);
+    if constexpr ((HALVES & 1) == 1) {
+        pf_dq4_half<HALVES, CB>(ptr, t_offset, f0, f1);
+        pf_dq4_half<HALVES, CB>(ptr, t_offset + 4, f2, f3);
+    } else if constexpr (HALVES <= 10) {
+        pf_dq4<HALVES / 2, CB>(ptr, t_offset, f0, f1);
+        pf_dq4<HALVES / 2, CB>(ptr, t_offset + 4, f2, f3);
+    } else if constexpr (HALVES == 12) {
+        pf_dq4_6bit<CB>(ptr, t_offset, f0, f1);
+        pf_dq4_6bit<CB>(ptr, t_offset + 4, f2, f3);
     } else {
-        pf_dq2x2<BITS>(ptr, t_offset, f0, f1);
-        pf_dq2x2<BITS>(ptr, t_offset + 4, f2, f3);
+        pf_dq2x2<HALVES / 2, CB>(ptr, t_offset, f0, f1);
+        pf_dq2x2<HALVES / 2, CB>(ptr, t_offset + 4, f2, f3);
     }
     b00 = *reinterpret_cast<const uint32_t*>(&f0);
     b01 = *reinterpret_cast<const uint32_t*>(&f1);
@@ -135,7 +177,7 @@ __device__ __forceinline__ void pf_wht128_f32(float& v0, float& v1, float& v2, f
     v0 *= scale; v1 *= scale; v2 *= scale; v3 *= scale;
 }
 
-template <int BITS>
+template <int HALVES, int CB>
 __global__ __launch_bounds__(256)
 void exl3_dequant_eff_f16_k(
     const uint16_t* __restrict__ trellis,
@@ -147,9 +189,9 @@ void exl3_dequant_eff_f16_k(
     float wht_scale,
     int apply_k_wht
 ) {
-    constexpr int PACKED_U16 = 16 * BITS;
-    constexpr int PACKED_U32 = 8 * BITS;
-    constexpr int PACKED_U4 = 2 * BITS;
+    constexpr int PACKED_U16 = 8 * HALVES;
+    constexpr int PACKED_U32 = 4 * HALVES;
+    constexpr int PACKED_U4 = HALVES;
     int t = threadIdx.x;
     int lane = t & 31;
     int warp = t >> 5;
@@ -169,7 +211,7 @@ void exl3_dequant_eff_f16_k(
         if (lane < PACKED_U4) reinterpret_cast<uint4*>(s_p[warp])[lane] = pf_ld_trel_u4(g + lane);
         __syncwarp();
         uint32_t b00, b01, b10, b11;
-        pf_dq8<BITS>(s_p[warp], lane * 8, b00, b01, b10, b11);
+        pf_dq8<HALVES, CB>(s_p[warp], lane * 8, b00, b01, b10, b11);
         int lr0 = warp * 16 + gid;
         int lr1 = lr0 + 8;
         int lc0 = ks * 16 + tid * 2;
@@ -233,7 +275,7 @@ void exl3_dequant_eff_f16_k(
     }
 }
 
-template <int BITS>
+template <int HALVES, int CB>
 __global__ __launch_bounds__(256)
 void exl3_dequant_eff_batched_f16_k(
     const uint16_t* const* __restrict__ trellis_ptrs,
@@ -244,9 +286,9 @@ void exl3_dequant_eff_batched_f16_k(
     int N,
     float wht_scale
 ) {
-    constexpr int PACKED_U16 = 16 * BITS;
-    constexpr int PACKED_U32 = 8 * BITS;
-    constexpr int PACKED_U4 = 2 * BITS;
+    constexpr int PACKED_U16 = 8 * HALVES;
+    constexpr int PACKED_U32 = 4 * HALVES;
+    constexpr int PACKED_U4 = HALVES;
     int g = blockIdx.z;
     const uint16_t* trellis = trellis_ptrs[g];
     const half* suh = suh_ptrs[g];
@@ -272,7 +314,7 @@ void exl3_dequant_eff_batched_f16_k(
         if (lane < PACKED_U4) reinterpret_cast<uint4*>(s_p[warp])[lane] = pf_ld_trel_u4(gp + lane);
         __syncwarp();
         uint32_t b00, b01, b10, b11;
-        pf_dq8<BITS>(s_p[warp], lane * 8, b00, b01, b10, b11);
+        pf_dq8<HALVES, CB>(s_p[warp], lane * 8, b00, b01, b10, b11);
         int lr0 = warp * 16 + gid;
         int lr1 = lr0 + 8;
         int lc0 = ks * 16 + tid * 2;
@@ -354,12 +396,19 @@ static cublasHandle_t get_cublas_handle(cudaStream_t stream) {
 
 #define PF_DISPATCH_BITS(FN, GRID, ...) \
     switch (bits) { \
-        case 2: FN<2><<<GRID, 256, 0, stream>>>(__VA_ARGS__); break; \
-        case 3: FN<3><<<GRID, 256, 0, stream>>>(__VA_ARGS__); break; \
-        case 4: FN<4><<<GRID, 256, 0, stream>>>(__VA_ARGS__); break; \
-        case 5: FN<5><<<GRID, 256, 0, stream>>>(__VA_ARGS__); break; \
-        case 6: FN<6><<<GRID, 256, 0, stream>>>(__VA_ARGS__); break; \
-        case 8: FN<8><<<GRID, 256, 0, stream>>>(__VA_ARGS__); break; \
+        case 2: FN<4, 0><<<GRID, 256, 0, stream>>>(__VA_ARGS__); break; \
+        case 3: FN<6, 0><<<GRID, 256, 0, stream>>>(__VA_ARGS__); break; \
+        case 4: FN<8, 0><<<GRID, 256, 0, stream>>>(__VA_ARGS__); break; \
+        case 5: FN<10, 0><<<GRID, 256, 0, stream>>>(__VA_ARGS__); break; \
+        case 6: FN<12, 0><<<GRID, 256, 0, stream>>>(__VA_ARGS__); break; \
+        case 8: FN<16, 0><<<GRID, 256, 0, stream>>>(__VA_ARGS__); break; \
+        case 105: FN<5, 0><<<GRID, 256, 0, stream>>>(__VA_ARGS__); break; \
+        case 204: FN<4, 1><<<GRID, 256, 0, stream>>>(__VA_ARGS__); break; \
+        case 205: FN<5, 1><<<GRID, 256, 0, stream>>>(__VA_ARGS__); break; \
+        case 206: FN<6, 1><<<GRID, 256, 0, stream>>>(__VA_ARGS__); break; \
+        case 208: FN<8, 1><<<GRID, 256, 0, stream>>>(__VA_ARGS__); break; \
+        case 212: FN<12, 1><<<GRID, 256, 0, stream>>>(__VA_ARGS__); break; \
+        case 216: FN<16, 1><<<GRID, 256, 0, stream>>>(__VA_ARGS__); break; \
     }
 
 extern "C" {

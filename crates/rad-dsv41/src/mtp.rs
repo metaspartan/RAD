@@ -4,7 +4,7 @@ use rad_cuda::{CudaBuf, CudaFail};
 use crate::config::DeepseekV41Config;
 use crate::engine::{MAX_BATCH, SW_TOTAL_RING};
 use crate::safetensors::SafetensorsIndex;
-use crate::weights::{load_raw_buf_replicated, load_raw_buf_row_shard, Exl3Linear, LayerWeights};
+use crate::weights::{load_f16_buf_row_shard, load_raw_buf_replicated, Exl3Linear, LayerWeights};
 
 pub struct MtpKvCache {
     pub k_cache: CudaBuf,
@@ -39,7 +39,7 @@ impl DsparkMtp {
         let main_proj = Exl3Linear::load_replicated(idx.as_deref_mut(), "mtp.0.main_proj", comm)?;
         let final_norm = load_raw_buf_replicated(idx.as_deref_mut(), &format!("mtp.{}.norm.weight", n_mtp - 1), comm)?;
         let markov_embed = load_raw_buf_replicated(idx.as_deref_mut(), &format!("mtp.{}.markov_head.embed.weight", n_mtp - 1), comm)?;
-        let markov_head = load_raw_buf_row_shard(idx.as_deref_mut(), &format!("mtp.{}.markov_head.head.weight", n_mtp - 1), comm)?;
+        let markov_head = load_f16_buf_row_shard(idx.as_deref_mut(), &format!("mtp.{}.markov_head.head.weight", n_mtp - 1), comm)?;
         let mut layers = Vec::with_capacity(n_mtp);
         let mut kv_caches = Vec::with_capacity(n_mtp);
         for i in 0..n_mtp {

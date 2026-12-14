@@ -1909,15 +1909,19 @@ int rad_llm_kv_store_f16_multi(
     uint16_t* const* k_ptrs, uint16_t* const* v_ptrs, const int* d_kv_pos,
     int b, int n_head_kv, int dh, int max_ctx
 ) {
-    if (b <= 0 || b > 16) return -1;
-    F16MultiPtrs16 kp{}, vp{};
-    for (int i = 0; i < b; ++i) {
-        kp.p[i] = reinterpret_cast<__half*>(k_ptrs[i]);
-        vp.p[i] = reinterpret_cast<__half*>(v_ptrs[i]);
+    if (b <= 0 || b > 256) return -1;
+    size_t kv_stride = (size_t)n_head_kv * (size_t)dh;
+    for (int u0 = 0; u0 < b; u0 += 16) {
+        int cnt = (b - u0 > 16) ? 16 : (b - u0);
+        F16MultiPtrs16 kp{}, vp{};
+        for (int i = 0; i < cnt; ++i) {
+            kp.p[i] = reinterpret_cast<__half*>(k_ptrs[u0 + i]);
+            vp.p[i] = reinterpret_cast<__half*>(v_ptrs[u0 + i]);
+        }
+        rad_llm_kv_store_f16_multi_k<<<dim3(n_head_kv, cnt), 32, 0, s>>>(
+            k_in + (size_t)u0 * kv_stride, v_in + (size_t)u0 * kv_stride, kp, vp, d_kv_pos + u0, cnt, n_head_kv, dh, max_ctx
+        );
     }
-    rad_llm_kv_store_f16_multi_k<<<dim3(n_head_kv, b), 32, 0, s>>>(
-        k_in, v_in, kp, vp, d_kv_pos, b, n_head_kv, dh, max_ctx
-    );
     return 0;
 }
 
@@ -1933,9 +1937,9 @@ int rad_llm_gqa_decode_f16_multi(
     float* out, const int* d_kv_pos, int b,
     int n_head, int n_head_kv, int dh, int max_ctx, int swa_window, float softcap
 ) {
-    if (b <= 0 || b > 16 || (dh != 64 && dh != 128 && dh != 256)) return -1;
+    if (b <= 0 || b > 256 || (dh != 64 && dh != 128 && dh != 256)) return -1;
+    size_t stride = (size_t)n_head * (size_t)dh;
     if (b <= 4 && dh == 256) {
-        size_t stride = (size_t)n_head * (size_t)dh;
         for (int u = 0; u < b; ++u) {
             rad_llm_gqa_decode_dpos(
                 s, q + (size_t)u * stride, k_ptrs[u], v_ptrs[u],
@@ -1945,18 +1949,23 @@ int rad_llm_gqa_decode_f16_multi(
         }
         return 0;
     }
-    F16MultiConstPtrs16 kp{}, vp{};
-    for (int i = 0; i < b; ++i) {
-        kp.p[i] = reinterpret_cast<const __half*>(k_ptrs[i]);
-        vp.p[i] = reinterpret_cast<const __half*>(v_ptrs[i]);
-    }
-    dim3 g(n_head, b);
-    if (dh == 64) {
-        rad_llm_gqa_decode_f16_multi_k<2><<<g, 128, 0, s>>>(q, kp, vp, out, d_kv_pos, b, n_head, n_head_kv, dh, max_ctx, swa_window, softcap);
-    } else if (dh == 128) {
-        rad_llm_gqa_decode_f16_multi_k<4><<<g, 128, 0, s>>>(q, kp, vp, out, d_kv_pos, b, n_head, n_head_kv, dh, max_ctx, swa_window, softcap);
-    } else {
-        rad_llm_gqa_decode_f16_multi_k<8><<<g, 128, 0, s>>>(q, kp, vp, out, d_kv_pos, b, n_head, n_head_kv, dh, max_ctx, swa_window, softcap);
+    for (int u0 = 0; u0 < b; u0 += 16) {
+        int cnt = (b - u0 > 16) ? 16 : (b - u0);
+        F16MultiConstPtrs16 kp{}, vp{};
+        for (int i = 0; i < cnt; ++i) {
+            kp.p[i] = reinterpret_cast<const __half*>(k_ptrs[u0 + i]);
+            vp.p[i] = reinterpret_cast<const __half*>(v_ptrs[u0 + i]);
+        }
+        dim3 g(n_head, cnt);
+        const float* qu = q + (size_t)u0 * stride;
+        float* ou = out + (size_t)u0 * stride;
+        if (dh == 64) {
+            rad_llm_gqa_decode_f16_multi_k<2><<<g, 128, 0, s>>>(qu, kp, vp, ou, d_kv_pos + u0, cnt, n_head, n_head_kv, dh, max_ctx, swa_window, softcap);
+        } else if (dh == 128) {
+            rad_llm_gqa_decode_f16_multi_k<4><<<g, 128, 0, s>>>(qu, kp, vp, ou, d_kv_pos + u0, cnt, n_head, n_head_kv, dh, max_ctx, swa_window, softcap);
+        } else {
+            rad_llm_gqa_decode_f16_multi_k<8><<<g, 128, 0, s>>>(qu, kp, vp, ou, d_kv_pos + u0, cnt, n_head, n_head_kv, dh, max_ctx, swa_window, softcap);
+        }
     }
     return 0;
 }

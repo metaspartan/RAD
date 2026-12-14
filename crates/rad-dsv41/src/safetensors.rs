@@ -1,7 +1,7 @@
 use anyhow::{anyhow, Result};
 use memmap2::Mmap;
 use serde::Deserialize;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fs::File;
 use std::path::{Path, PathBuf};
 
@@ -22,6 +22,7 @@ struct ShardFile {
 pub struct SafetensorsIndex {
     model_dir: PathBuf,
     weight_map: HashMap<String, String>,
+    overlaid: HashSet<String>,
     shards: HashMap<String, ShardFile>,
 }
 
@@ -37,6 +38,7 @@ impl SafetensorsIndex {
         Ok(Self {
             model_dir: model_dir.to_path_buf(),
             weight_map: idx.weight_map,
+            overlaid: HashSet::new(),
             shards: HashMap::new(),
         })
     }
@@ -106,6 +108,7 @@ impl SafetensorsIndex {
         let mut n_over = 0usize;
         for name in shard.tensors.keys() {
             self.weight_map.insert(name.clone(), key.clone());
+            self.overlaid.insert(name.clone());
             n_over += 1;
         }
         self.shards.insert(key, shard);
@@ -137,6 +140,34 @@ impl SafetensorsIndex {
         Ok((meta, &shard.mmap[start..end]))
     }
 
+    pub fn is_overlaid(&self, name: &str) -> bool {
+        self.overlaid.contains(name)
+    }
+
+    pub fn is_fp8_linear(&mut self, prefix: &str) -> bool {
+        let wname = format!("{prefix}.weight");
+        let sname = format!("{prefix}.scale");
+        if !self.contains(&wname) || !self.contains(&sname) {
+            return false;
+        }
+        if !self.is_overlaid(&wname) && self.contains(&format!("{prefix}.trellis")) {
+            return false;
+        }
+        self.get_tensor(&wname).map(|(m, _)| m.dtype == "F8_E4M3").unwrap_or(false)
+    }
+
+    pub fn is_fp4_linear(&mut self, prefix: &str) -> bool {
+        let wname = format!("{prefix}.weight");
+        let sname = format!("{prefix}.scale");
+        if !self.contains(&wname) || !self.contains(&sname) {
+            return false;
+        }
+        if !self.is_overlaid(&wname) && self.contains(&format!("{prefix}.trellis")) {
+            return false;
+        }
+        self.get_tensor(&wname).map(|(m, _)| m.dtype == "I8" || m.dtype == "U8").unwrap_or(false)
+    }
+
     pub fn exl3_shape_and_bits(&mut self, prefix: &str) -> Result<(usize, usize, usize)> {
         let (meta, _) = self.get_tensor(&format!("{prefix}.trellis"))?;
         if meta.shape.len() != 3 {
@@ -144,7 +175,18 @@ impl SafetensorsIndex {
         }
         let k = meta.shape[0] * 16;
         let n = meta.shape[1] * 16;
-        let bits = meta.shape[2] / 16;
-        Ok((k, n, bits))
+        let tile_u16 = meta.shape[2];
+        if tile_u16 < 16 || (tile_u16 % 8) != 0 {
+            return Err(anyhow!("unexpected trellis tile_u16={tile_u16} for {prefix}"));
+        }
+        let halves = tile_u16 / 8;
+        let bits_code = if self.contains(&format!("{prefix}.mcg")) {
+            200 + halves
+        } else if (halves & 1) == 1 {
+            100 + halves
+        } else {
+            halves / 2
+        };
+        Ok((k, n, bits_code))
     }
 }

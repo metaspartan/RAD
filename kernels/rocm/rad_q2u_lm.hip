@@ -1342,8 +1342,28 @@ extern "C" int rad_llm_lm_head_screen_sample(
         const char* ev = getenv("RAD_SCREEN_LM_HEAD");
         enabled = (ev && ev[0] == '0') ? 0 : 1;
     }
-    if (!enabled || w_fmt != 8 || n_vocab < 65536 || (k_dim & 31) != 0 || b < 0 || b > 64) {
+    if (!enabled || w_fmt != 8 || n_vocab < 65536 || (k_dim & 31) != 0 || b < 0 || b > 1024) {
         return 1;
+    }
+    if (b > 64) {
+        if (use_subset == -1 || !xq) return 1;
+        int nblk_c = k_dim >> 5;
+        int os = (top_k == -16) ? 16 : 1;
+        const q8_1_blk* xq_base = reinterpret_cast<const q8_1_blk*>(xq);
+        for (int off = 0; off < b; off += 64) {
+            int cur = (b - off > 64) ? 64 : (b - off);
+            uint64_t cseed = seed ^ ((uint64_t)off * 0x9e3779b97f4a7c15ULL);
+            int rc = rad_llm_lm_head_screen_sample(
+                s, w_exact, w_fmt,
+                xq_base + (size_t)off * (size_t)nblk_c,
+                x_f32 ? (x_f32 + (size_t)off * (size_t)k_dim) : nullptr,
+                n_vocab, k_dim, cur, use_subset, n_sub,
+                softcap, temp, top_k, top_p, min_p, cseed,
+                d_tok_out + (size_t)off * (size_t)os,
+                d_conf_out ? (d_conf_out + (size_t)off * (size_t)os) : nullptr);
+            if (rc != 0) return rc;
+        }
+        return 0;
     }
     if (b == 0) {
         RocmQ2uCacheEntry* e = q2u_get_entry(s, w_exact, n_vocab, k_dim);
@@ -1552,17 +1572,22 @@ extern "C" int rad_llm_cap_gather_f32(
     void* s_v, const float* src, float* dst,
     const int* path_host, int cap_b, int n_embd, int n_cap, int n_tok)
 {
-    if (!src || !dst || !path_host || n_embd <= 0 || (n_embd & 3) != 0 || n_cap <= 0 || n_tok <= 0 || n_tok > 64) return 1;
-    HipCapPath64 p{};
-    for (int i = 0; i < n_tok; ++i) p.idx[i] = path_host[i];
+    if (!src || !dst || !path_host || n_embd <= 0 || (n_embd & 3) != 0 || n_cap <= 0 || n_tok <= 0) return 1;
     int n4 = n_embd >> 2;
-    hip_cap_gather_f32_k<<<dim3((n4 + 255) / 256, n_cap, n_tok), dim3(256), 0, (hipStream_t)s_v>>>(
-        src, dst, p, cap_b, n_embd, n_cap, n_tok);
+    hipStream_t s = (hipStream_t)s_v;
+    for (int off = 0; off < n_tok; off += 64) {
+        int cur = (n_tok - off > 64) ? 64 : (n_tok - off);
+        HipCapPath64 p{};
+        for (int i = 0; i < cur; ++i) p.idx[i] = path_host[off + i];
+        hip_cap_gather_f32_k<<<dim3((n4 + 255) / 256, n_cap, cur), dim3(256), 0, s>>>(
+            src, dst + (size_t)off * (size_t)n_cap * (size_t)n_embd, p, cap_b, n_embd, n_cap, cur);
+    }
     return 0;
 }
 
-struct HipKvMultiArgs16 { __half* kc[16]; __half* vc[16]; int off[16]; int len[16]; int cap[16]; };
-struct HipGdnMultiArgs16 { float* conv[16]; float* ssm[16]; int off[16]; int len[16]; };
+struct HipKvMultiArgs16 { __half* kc[16]; __half* vc[16]; __half* const* d_kc; __half* const* d_vc; int off[16]; int len[16]; int cap[16]; };
+struct HipGdnMultiArgs16 { float* conv[16]; float* ssm[16]; float* const* d_conv; float* const* d_ssm; int off[16]; int len[16]; };
+struct HipMultiGqa16 { const __half* kc[16]; const __half* vc[16]; const __half* const* d_kc; const __half* const* d_vc; int off[16]; int len[16]; int pos0[16]; };
 
 static __device__ __forceinline__ float4 hip_load4_f16(const float* base, size_t elem_off, int lane) {
     const uint2* p = reinterpret_cast<const uint2*>(reinterpret_cast<const __half*>(base) + elem_off);
@@ -1648,7 +1673,8 @@ __global__ void hip_qk_norm_rope_kv_multi_k(
         }
         __syncthreads();
         if (store_kv && kv_pos >= 0 && kv_pos < max_ctx) {
-            __half* kc = args.kc[u]; __half* vc = args.vc[u];
+            __half* kc = args.d_kc ? args.d_kc[u] : args.kc[u];
+            __half* vc = args.d_vc ? args.d_vc[u] : args.vc[u];
             size_t off = ((size_t)kv_pos * n_head_kv + kh_idx) * dh;
             for (int d = lane; d < dh; d += 32) { kc[off + d] = __float2half(sm_v[d]); vc[off + d] = __float2half(vh[d]); }
         }
@@ -1664,7 +1690,7 @@ __global__ void hip_gdn_conv_silu_chain_multi_roll_k(
     if (c >= conv_dim || u >= n_users) return;
     int ku = args.len[u];
     if (ku <= 0) return;
-    float* cs = args.conv[u];
+    float* cs = args.d_conv ? args.d_conv[u] : args.conv[u];
     int hist = d_conv - 1;
     float h0 = (hist >= 1) ? cs[(size_t)0 * conv_dim + c] : 0.0f;
     float h1 = (hist >= 2) ? cs[(size_t)1 * conv_dim + c] : 0.0f;
@@ -1700,7 +1726,7 @@ __global__ void hip_gdn_recur_chain_multi_roll_128_k(
     if (hv >= n_v_heads || u >= n_users) return;
     int ku = args.len[u];
     if (ku <= 0) return;
-    float* ssm_state = args.ssm[u];
+    float* ssm_state = args.d_ssm ? args.d_ssm[u] : args.ssm[u];
     int tid = threadIdx.x, sg = tid >> 5, lane = tid & 31, row0 = sg * 8;
     int nk = n_k_heads < 0 ? -n_k_heads : n_k_heads;
     int hk = n_k_heads < 0 ? hv / (n_v_heads / nk) : hv % nk;
@@ -1825,7 +1851,7 @@ __global__ void hip_gdn_commit_conv_multi_k(const float* __restrict__ qkv_raw, H
     if (c >= conv_dim || u >= n_users) return;
     int acc = args.len[u];
     if (acc <= 0) return;
-    float* cs = args.conv[u];
+    float* cs = args.d_conv ? args.d_conv[u] : args.conv[u];
     int hist = d_conv - 1;
     float h0 = (hist >= 1) ? cs[(size_t)0 * conv_dim + c] : 0.0f;
     float h1 = (hist >= 2) ? cs[(size_t)1 * conv_dim + c] : 0.0f;
@@ -1846,7 +1872,7 @@ __global__ void hip_gdn_commit_ssm_multi_128_k(
     if (hv >= n_v_heads || u >= n_users) return;
     int acc = args.len[u];
     if (acc <= 0) return;
-    float* ssm_state = args.ssm[u];
+    float* ssm_state = args.d_ssm ? args.d_ssm[u] : args.ssm[u];
     int tid = threadIdx.x, sg = tid >> 5, lane = tid & 31, row0 = sg * 8;
     int nk = n_k_heads < 0 ? -n_k_heads : n_k_heads;
     int hk = n_k_heads < 0 ? hv / (n_v_heads / nk) : hv % nk;
@@ -1895,7 +1921,133 @@ __global__ void hip_gdn_commit_ssm_multi_128_k(
 
 extern "C" int rad_rocm_gdn_state_f16_flag();
 
-extern "C" int rad_llm_gqa_tree_dpos_multi(void*, const float*, const uint16_t* const*, const uint16_t* const*, const int*, const int*, const int*, const uint64_t*, float*, const int*, int, int, int, int, int, int, float, int) { return 1; }
+template <int D_LANES>
+__global__ void hip_gqa_tree_multi_k(
+    const float* __restrict__ q,
+    HipMultiGqa16 args,
+    const uint64_t* __restrict__ d_tree_anc,
+    float* __restrict__ out,
+    const int* __restrict__ d_kv_pos,
+    int n_users, int n_head, int n_head_kv, int dh,
+    int swa_window, float softcap, int use_dpos)
+{
+    int u = blockIdx.z;
+    if (u >= n_users) return;
+    int kh = blockIdx.x;
+    int ku = args.len[u];
+    int uoff = args.off[u];
+    int gqa = n_head / n_head_kv;
+    int total_q = gqa * ku;
+    int tid = threadIdx.x, wid = tid >> 5, lane = tid & 31;
+    int qi = blockIdx.y * 8 + wid;
+    bool active = (kh < n_head_kv && qi < total_q);
+    int t = active ? (qi / gqa) : 0;
+    int h = active ? (kh * gqa + (qi % gqa)) : 0;
+    int pos0 = (use_dpos && d_kv_pos != nullptr) ? d_kv_pos[uoff] : args.pos0[u];
+    int end_all = pos0 + ku;
+    int start_all = (swa_window > 0 && end_all > swa_window) ? (end_all - swa_window) : 0;
+    const __half* kc = args.d_kc ? args.d_kc[u] : args.kc[u];
+    const __half* vc = args.d_vc ? args.d_vc[u] : args.vc[u];
+    const float LOG2E = 1.4426950408889634f;
+    float scale = rsqrtf((float)dh) * (softcap > 0.0f ? 1.0f : LOG2E);
+    uint64_t anc = (active && d_tree_anc != nullptr) ? d_tree_anc[t] : ~0ULL;
+
+    float q_reg[D_LANES], o_reg[D_LANES];
+#pragma unroll
+    for (int i = 0; i < D_LANES; ++i) {
+        int d = lane + i * 32;
+        q_reg[i] = (active && d < dh) ? (q[((size_t)(uoff + t) * n_head + h) * dh + d] * scale) : 0.0f;
+        o_reg[i] = 0.0f;
+    }
+    constexpr int STRIDE = D_LANES * 32;
+    __shared__ __half sm_k[8 * STRIDE];
+    __shared__ __half sm_v[8 * STRIDE];
+    float m_loc = -1e30f, l_loc = 0.0f;
+    for (int s0 = start_all; s0 < end_all; s0 += 8) {
+        int s_load = s0 + wid;
+        if (s_load < end_all) {
+            size_t off = ((size_t)s_load * n_head_kv + kh) * dh;
+            if constexpr (D_LANES == 8) {
+                if (dh == 256) {
+                    reinterpret_cast<uint4*>(sm_k + wid * STRIDE)[lane] = reinterpret_cast<const uint4*>(kc + off)[lane];
+                    reinterpret_cast<uint4*>(sm_v + wid * STRIDE)[lane] = reinterpret_cast<const uint4*>(vc + off)[lane];
+                } else { for (int d = lane; d < dh; d += 32) { sm_k[wid * STRIDE + d] = kc[off + d]; sm_v[wid * STRIDE + d] = vc[off + d]; } }
+            } else if constexpr (D_LANES == 4) {
+                if (dh == 128) {
+                    reinterpret_cast<uint2*>(sm_k + wid * STRIDE)[lane] = reinterpret_cast<const uint2*>(kc + off)[lane];
+                    reinterpret_cast<uint2*>(sm_v + wid * STRIDE)[lane] = reinterpret_cast<const uint2*>(vc + off)[lane];
+                } else { for (int d = lane; d < dh; d += 32) { sm_k[wid * STRIDE + d] = kc[off + d]; sm_v[wid * STRIDE + d] = vc[off + d]; } }
+            } else {
+                for (int d = lane; d < dh; d += 32) { sm_k[wid * STRIDE + d] = kc[off + d]; sm_v[wid * STRIDE + d] = vc[off + d]; }
+            }
+        }
+        __syncthreads();
+        if (active) {
+            int tile_n = end_all - s0;
+            if (tile_n > 8) tile_n = 8;
+            for (int k = 0; k < tile_n; ++k) {
+                int s = s0 + k;
+                if (s >= pos0 && (((anc >> (uint32_t)(s - pos0)) & 1ULL) == 0ULL)) continue;
+                const __half* kp = sm_k + k * STRIDE;
+                const __half* vp = sm_v + k * STRIDE;
+                float dot = 0.0f;
+#pragma unroll
+                for (int i = 0; i < D_LANES; ++i) { int d = lane + i * 32; if (d < dh) dot = fmaf(q_reg[i], __half2float(kp[d]), dot); }
+                dot = s_warp_sum32(dot);
+                if (softcap > 0.0f) dot = softcap * tanhf(dot / softcap) * LOG2E;
+                if (dot > m_loc) {
+                    float eo = exp2f(m_loc - dot);
+                    l_loc = fmaf(l_loc, eo, 1.0f);
+                    m_loc = dot;
+#pragma unroll
+                    for (int i = 0; i < D_LANES; ++i) { int d = lane + i * 32; o_reg[i] = fmaf(o_reg[i], eo, (d < dh) ? __half2float(vp[d]) : 0.0f); }
+                } else {
+                    float ec = exp2f(dot - m_loc);
+                    l_loc += ec;
+#pragma unroll
+                    for (int i = 0; i < D_LANES; ++i) { int d = lane + i * 32; o_reg[i] = fmaf(ec, (d < dh) ? __half2float(vp[d]) : 0.0f, o_reg[i]); }
+                }
+            }
+        }
+        __syncthreads();
+    }
+    if (active) {
+        float inv_l = (l_loc > 0.0f) ? (1.0f / l_loc) : 0.0f;
+        float* oh = out + ((size_t)(uoff + t) * n_head + h) * dh;
+#pragma unroll
+        for (int i = 0; i < D_LANES; ++i) { int d = lane + i * 32; if (d < dh) oh[d] = o_reg[i] * inv_l; }
+    }
+}
+
+extern "C" int rad_llm_gqa_tree_dpos_multi(
+    void* s_v, const float* q, const uint16_t* const* kc_ptrs, const uint16_t* const* vc_ptrs,
+    const int* offsets, const int* lengths, const int* pos0_imms, const uint64_t* d_tree_anc,
+    float* out, const int* d_kv_pos, int n_users, int max_ku, int n_head, int n_head_kv,
+    int dh, int swa_window, float softcap, int use_dpos)
+{
+    bool dp = (n_users < 0); int nu = dp ? -n_users : n_users;
+    if (nu < 1 || nu > 256 || max_ku <= 0 || dh <= 0 || dh > 256 || n_head_kv <= 0) return 1;
+    int ny = ((n_head / n_head_kv) * max_ku + 7) / 8;
+    hipStream_t s = (hipStream_t)s_v;
+    for (int u0 = 0; u0 < nu; u0 += 16) {
+        int cnt = (nu - u0 > 16) ? 16 : (nu - u0);
+        HipMultiGqa16 args{};
+        if (dp) {
+            args.d_kc = reinterpret_cast<const __half* const*>(kc_ptrs) + u0;
+            args.d_vc = reinterpret_cast<const __half* const*>(vc_ptrs) + u0;
+        }
+        for (int i = 0; i < cnt; ++i) {
+            int u = u0 + i;
+            if (!dp) { args.kc[i] = reinterpret_cast<const __half*>(kc_ptrs[u]); args.vc[i] = reinterpret_cast<const __half*>(vc_ptrs[u]); }
+            args.off[i] = offsets[u]; args.len[i] = lengths[u]; args.pos0[i] = pos0_imms ? pos0_imms[u] : 0;
+        }
+        dim3 g(n_head_kv, ny, cnt);
+        if (dh <= 64) hip_gqa_tree_multi_k<2><<<g, dim3(256), 0, s>>>(q, args, d_tree_anc, out, d_kv_pos, cnt, n_head, n_head_kv, dh, swa_window, softcap, use_dpos);
+        else if (dh <= 128) hip_gqa_tree_multi_k<4><<<g, dim3(256), 0, s>>>(q, args, d_tree_anc, out, d_kv_pos, cnt, n_head, n_head_kv, dh, swa_window, softcap, use_dpos);
+        else hip_gqa_tree_multi_k<8><<<g, dim3(256), 0, s>>>(q, args, d_tree_anc, out, d_kv_pos, cnt, n_head, n_head_kv, dh, swa_window, softcap, use_dpos);
+    }
+    return 0;
+}
 
 extern "C" int rad_llm_qk_norm_rope_kv_multi(
     void* s_v, float* q, float* k, const float* v, const float* q_norm_w, const float* k_norm_w,
@@ -1903,14 +2055,24 @@ extern "C" int rad_llm_qk_norm_rope_kv_multi(
     const int* d_pos, const int* d_kv_pos, int n_users, int max_ku, int n_head, int n_head_kv, int dh,
     int rope_dim, float rope_theta, float eps, int neox, float norm_offset, int store_kv)
 {
-    if (n_users <= 0 || n_users > 16 || max_ku <= 0 || dh > 256) return 1;
-    HipKvMultiArgs16 args{};
-    for (int u = 0; u < n_users; ++u) {
-        args.kc[u] = reinterpret_cast<__half*>(kc_ptrs[u]); args.vc[u] = reinterpret_cast<__half*>(vc_ptrs[u]);
-        args.off[u] = offsets[u]; args.len[u] = lengths[u]; args.cap[u] = cap_ctxs[u];
+    bool dp = (n_users < 0); int nu = dp ? -n_users : n_users;
+    if (nu <= 0 || nu > 256 || max_ku <= 0 || dh > 256) return 1;
+    hipStream_t s = (hipStream_t)s_v;
+    for (int u0 = 0; u0 < nu; u0 += 16) {
+        int cnt = (nu - u0 > 16) ? 16 : (nu - u0);
+        HipKvMultiArgs16 args{};
+        if (dp) {
+            args.d_kc = reinterpret_cast<__half* const*>(kc_ptrs) + u0;
+            args.d_vc = reinterpret_cast<__half* const*>(vc_ptrs) + u0;
+        }
+        for (int i = 0; i < cnt; ++i) {
+            int u = u0 + i;
+            if (!dp) { args.kc[i] = reinterpret_cast<__half*>(kc_ptrs[u]); args.vc[i] = reinterpret_cast<__half*>(vc_ptrs[u]); }
+            args.off[i] = offsets[u]; args.len[i] = lengths[u]; args.cap[i] = cap_ctxs[u];
+        }
+        hip_qk_norm_rope_kv_multi_k<<<dim3(n_head + n_head_kv, max_ku, cnt), dim3(32), 0, s>>>(
+            q, k, v, q_norm_w, k_norm_w, args, d_pos, d_kv_pos, cnt, n_head, n_head_kv, dh, rope_dim, rope_theta, eps, neox, norm_offset, store_kv);
     }
-    hip_qk_norm_rope_kv_multi_k<<<dim3(n_head + n_head_kv, max_ku, n_users), dim3(32), 0, (hipStream_t)s_v>>>(
-        q, k, v, q_norm_w, k_norm_w, args, d_pos, d_kv_pos, n_users, n_head, n_head_kv, dh, rope_dim, rope_theta, eps, neox, norm_offset, store_kv);
     return 0;
 }
 
@@ -1921,18 +2083,30 @@ extern "C" int rad_llm_gdn_recur_chain_multi_roll(
     float* const* conv_ptrs, float* const* ssm_ptrs, const int* offsets, const int* lengths,
     float* out, int conv_dim, int d_conv, int n_k_heads, int n_v_heads, int head_dim, int n_users, float eps)
 {
-    if (head_dim != 128 || d_conv != 4 || n_users <= 0 || n_users > 16) return 1;
-    HipGdnMultiArgs16 args{};
-    for (int u = 0; u < n_users; ++u) {
-        args.conv[u] = conv_ptrs[u]; args.ssm[u] = ssm_ptrs[u]; args.off[u] = offsets[u]; args.len[u] = lengths[u];
-    }
+    bool dp = (n_users < 0); int nu = dp ? -n_users : n_users;
+    if (head_dim != 128 || d_conv != 4 || nu <= 0 || nu > 256) return 1;
     hipStream_t s = (hipStream_t)s_v;
     int sf16 = rad_rocm_gdn_state_f16_flag();
-    hip_gdn_conv_silu_chain_multi_roll_k<<<dim3((conv_dim + 255) / 256, n_users), dim3(256), 0, s>>>(
-        prev_qkv_raw, d_prev_offs, d_prev_accs, qkv_raw, conv_w, args, qkv_conv, conv_dim, d_conv, n_users);
-    hip_gdn_recur_chain_multi_roll_128_k<<<dim3(n_v_heads, n_users), dim3(512), 0, s>>>(
-        prev_qkv_conv, prev_alpha, prev_beta, d_prev_offs, d_prev_accs,
-        qkv_conv, z, alpha, beta, ssm_a, ssm_dt, ssm_norm, args, out, n_k_heads, n_v_heads, n_users, eps, sf16);
+    for (int u0 = 0; u0 < nu; u0 += 16) {
+        int cnt = (nu - u0 > 16) ? 16 : (nu - u0);
+        HipGdnMultiArgs16 args{};
+        if (dp) {
+            args.d_conv = conv_ptrs + u0;
+            args.d_ssm = ssm_ptrs + u0;
+        }
+        for (int i = 0; i < cnt; ++i) {
+            int u = u0 + i;
+            if (!dp) { args.conv[i] = conv_ptrs[u]; args.ssm[i] = ssm_ptrs[u]; }
+            args.off[i] = offsets[u]; args.len[i] = lengths[u];
+        }
+        const int* po = d_prev_offs ? (d_prev_offs + u0) : nullptr;
+        const int* pa = d_prev_accs ? (d_prev_accs + u0) : nullptr;
+        hip_gdn_conv_silu_chain_multi_roll_k<<<dim3((conv_dim + 255) / 256, cnt), dim3(256), 0, s>>>(
+            prev_qkv_raw, po, pa, qkv_raw, conv_w, args, qkv_conv, conv_dim, d_conv, cnt);
+        hip_gdn_recur_chain_multi_roll_128_k<<<dim3(n_v_heads, cnt), dim3(512), 0, s>>>(
+            prev_qkv_conv, prev_alpha, prev_beta, po, pa,
+            qkv_conv, z, alpha, beta, ssm_a, ssm_dt, ssm_norm, args, out, n_k_heads, n_v_heads, cnt, eps, sf16);
+    }
     return 0;
 }
 
@@ -1953,15 +2127,19 @@ extern "C" int rad_llm_gdn_commit_path_multi(
     const float* ssm_a, const float* ssm_dt, float* const* conv_ptrs, float* const* ssm_ptrs,
     const int* offsets, const int* acc_lens, int conv_dim, int d_conv, int n_k_heads, int n_v_heads, int head_dim, int n_users, float eps)
 {
-    if (head_dim != 128 || d_conv > 8 || n_users <= 0 || n_users > 16) return 1;
-    HipGdnMultiArgs16 args{};
-    for (int u = 0; u < n_users; ++u) {
-        args.conv[u] = conv_ptrs[u]; args.ssm[u] = ssm_ptrs[u]; args.off[u] = offsets[u]; args.len[u] = acc_lens[u];
-    }
+    if (head_dim != 128 || d_conv > 8 || n_users <= 0 || n_users > 256) return 1;
     hipStream_t s = (hipStream_t)s_v;
     int sf16 = rad_rocm_gdn_state_f16_flag();
-    hip_gdn_commit_conv_multi_k<<<dim3((conv_dim + 255) / 256, n_users), dim3(256), 0, s>>>(qkv_raw, args, conv_dim, d_conv, n_users);
-    hip_gdn_commit_ssm_multi_128_k<<<dim3(n_v_heads, n_users), dim3(512), 0, s>>>(qkv_conv, alpha, beta, ssm_a, ssm_dt, args, n_k_heads, n_v_heads, n_users, eps, sf16);
+    for (int u0 = 0; u0 < n_users; u0 += 16) {
+        int cnt = (n_users - u0 > 16) ? 16 : (n_users - u0);
+        HipGdnMultiArgs16 args{};
+        for (int i = 0; i < cnt; ++i) {
+            int u = u0 + i;
+            args.conv[i] = conv_ptrs[u]; args.ssm[i] = ssm_ptrs[u]; args.off[i] = offsets[u]; args.len[i] = acc_lens[u];
+        }
+        hip_gdn_commit_conv_multi_k<<<dim3((conv_dim + 255) / 256, cnt), dim3(256), 0, s>>>(qkv_raw, args, conv_dim, d_conv, cnt);
+        hip_gdn_commit_ssm_multi_128_k<<<dim3(n_v_heads, cnt), dim3(512), 0, s>>>(qkv_conv, alpha, beta, ssm_a, ssm_dt, args, n_k_heads, n_v_heads, cnt, eps, sf16);
+    }
     return 0;
 }
 
@@ -2147,7 +2325,7 @@ extern "C" int rad_llm_sample_topk_topp(hipStream_t s, const float* logits, int*
 
 extern "C" int rad_llm_bf16_suppress(int) { return 0; }
 extern "C" void rad_llm_qsa_kmx_invalidate(const void*) {}
-struct HipPleCommitMulti16 { float* conv[16]; int off[16]; int acc[16]; };
+struct HipPleCommitMulti16 { float* conv[16]; float* const* d_conv; int off[16]; int acc[16]; };
 
 __global__ void hip_ple_conv_commit_multi_k(
     const float* __restrict__ gv_normed, const int* __restrict__ d_path,
@@ -2158,7 +2336,7 @@ __global__ void hip_ple_conv_commit_multi_k(
     int n_acc = args.acc[u];
     if (n_acc <= 0) return;
     const float* gv = gv_normed + (size_t)args.off[u] * (size_t)hc_dim;
-    float* cs = args.conv[u];
+    float* cs = args.d_conv ? args.d_conv[u] : args.conv[u];
     float ns[16];
     for (int h = 0; h < hist; ++h) {
         int pos = n_acc + h - hist;
@@ -2274,11 +2452,15 @@ extern "C" int rad_llm_ple_conv_commit_multi(
     float* const* conv_ptrs, const int* offs, const int* accs,
     int hc_dim, int hist, int n_users)
 {
-    if (n_users <= 0 || n_users > 16 || hist <= 0 || hist > 16 || hc_dim <= 0) return 1;
-    HipPleCommitMulti16 args{};
-    for (int u = 0; u < n_users; ++u) { args.conv[u] = conv_ptrs[u]; args.off[u] = offs[u]; args.acc[u] = accs[u]; }
-    hip_ple_conv_commit_multi_k<<<dim3((hc_dim + 255) / 256, n_users), dim3(256), 0, (hipStream_t)s_v>>>(
-        gv_normed, d_path, args, hc_dim, hist, n_users);
+    if (n_users <= 0 || n_users > 256 || hist <= 0 || hist > 16 || hc_dim <= 0) return 1;
+    hipStream_t s = (hipStream_t)s_v;
+    for (int u0 = 0; u0 < n_users; u0 += 16) {
+        int cnt = (n_users - u0 > 16) ? 16 : (n_users - u0);
+        HipPleCommitMulti16 args{};
+        for (int i = 0; i < cnt; ++i) { int u = u0 + i; args.conv[i] = conv_ptrs[u]; args.off[i] = offs[u]; args.acc[i] = accs[u]; }
+        hip_ple_conv_commit_multi_k<<<dim3((hc_dim + 255) / 256, cnt), dim3(256), 0, s>>>(
+            gv_normed, d_path, args, hc_dim, hist, cnt);
+    }
     return 0;
 }
 
@@ -2288,12 +2470,16 @@ extern "C" int rad_llm_ple_conv_add_tree_multi(
     float* streams, int hc_dim, int kern, int dil, int n_users, int max_ku)
 {
     bool dp = (n_users < 0); int nu = dp ? -n_users : n_users;
-    if (nu < 1 || nu > 16 || max_ku <= 0 || kern <= 0 || kern > 8 || hc_dim <= 0) return 1;
-    HipPleTreeMulti16 args{};
-    if (dp) args.d_conv = conv_ptrs;
-    for (int u = 0; u < nu; ++u) { if (!dp) args.conv[u] = conv_ptrs[u]; args.off[u] = offs[u]; args.len[u] = lens[u]; }
-    hip_ple_conv_add_tree_multi_k<<<dim3((hc_dim + 255) / 256, max_ku, nu), dim3(256), 0, (hipStream_t)s_v>>>(
-        gv, gv_normed, conv_w, args, d_parent, streams, hc_dim, kern, dil, nu);
+    if (nu < 1 || nu > 256 || max_ku <= 0 || kern <= 0 || kern > 8 || hc_dim <= 0) return 1;
+    hipStream_t s = (hipStream_t)s_v;
+    for (int u0 = 0; u0 < nu; u0 += 16) {
+        int cnt = (nu - u0 > 16) ? 16 : (nu - u0);
+        HipPleTreeMulti16 args{};
+        if (dp) args.d_conv = conv_ptrs + u0;
+        for (int i = 0; i < cnt; ++i) { int u = u0 + i; if (!dp) args.conv[i] = conv_ptrs[u]; args.off[i] = offs[u]; args.len[i] = lens[u]; }
+        hip_ple_conv_add_tree_multi_k<<<dim3((hc_dim + 255) / 256, max_ku, cnt), dim3(256), 0, s>>>(
+            gv, gv_normed, conv_w, args, d_parent, streams, hc_dim, kern, dil, cnt);
+    }
     return 0;
 }
 
@@ -2304,12 +2490,16 @@ extern "C" int rad_llm_qsa_prep_k_multi(
     int rope_dim, int max_ctx, float rope_theta, float eps, int neox, float norm_offset)
 {
     bool dp = (n_users < 0); int nu = dp ? -n_users : n_users;
-    if (nu < 1 || nu > 16 || idx_dim != 128 || kpool < 2 || kpool > 16) return 1;
-    HipQsaPrepKMulti16 args{};
-    if (dp) { args.d_kr = kr_ptrs; args.d_kp = kp_ptrs; }
-    for (int u = 0; u < nu; ++u) { if (!dp) { args.kr[u] = kr_ptrs[u]; args.kp[u] = kp_ptrs[u]; } args.off[u] = offs[u]; args.len[u] = lens[u]; }
-    hip_qsa_prep_k_multi_k<<<dim3(nu), dim3(32), 0, (hipStream_t)s_v>>>(
-        k_raw_in, k_norm_w, args, d_pos, d_kv_pos, nu, idx_dim, kpool, rope_dim, max_ctx, rope_theta, eps, neox, norm_offset);
+    if (nu < 1 || nu > 256 || idx_dim != 128 || kpool < 2 || kpool > 16) return 1;
+    hipStream_t s = (hipStream_t)s_v;
+    for (int u0 = 0; u0 < nu; u0 += 16) {
+        int cnt = (nu - u0 > 16) ? 16 : (nu - u0);
+        HipQsaPrepKMulti16 args{};
+        if (dp) { args.d_kr = kr_ptrs + u0; args.d_kp = kp_ptrs + u0; }
+        for (int i = 0; i < cnt; ++i) { int u = u0 + i; if (!dp) { args.kr[i] = kr_ptrs[u]; args.kp[i] = kp_ptrs[u]; } args.off[i] = offs[u]; args.len[i] = lens[u]; }
+        hip_qsa_prep_k_multi_k<<<dim3(cnt), dim3(32), 0, s>>>(
+            k_raw_in, k_norm_w, args, d_pos, d_kv_pos, cnt, idx_dim, kpool, rope_dim, max_ctx, rope_theta, eps, neox, norm_offset);
+    }
     return 0;
 }
 

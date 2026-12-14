@@ -1935,20 +1935,24 @@ extern "C" int rad_llm_gdn_recur_chain_multi(
     float* const* conv_ptrs, float* const* ssm_ptrs, const int* offsets, const int* lengths,
     float* out, int conv_dim, int d_conv, int n_k_heads, int n_v_heads, int head_dim, int n_users, float eps)
 {
-    if (head_dim != 128 || d_conv != 4 || n_users <= 0 || n_users > 16) return 1;
-    CuGdnChainArgs16 args{};
-    for (int u = 0; u < n_users; ++u) {
-        args.conv[u] = conv_ptrs[u];
-        args.ssm[u] = ssm_ptrs[u];
-        args.off[u] = offsets[u];
-        args.len[u] = lengths[u];
-    }
+    if (head_dim != 128 || d_conv != 4 || n_users <= 0 || n_users > 256) return 1;
     cudaStream_t s = (cudaStream_t)s_v;
     int sf16 = cu_gdn_state_f16_enabled();
-    cu_gdn_conv_silu_chain_multi_k<<<dim3((conv_dim + 255) / 256, n_users), dim3(256), 0, s>>>(
-        qkv_raw, conv_w, args, qkv_conv, conv_dim, d_conv, n_users);
-    cu_gdn_recur_chain_multi_128_k<<<dim3(n_v_heads, n_users), dim3(512), 0, s>>>(
-        qkv_conv, z, alpha, beta, ssm_a, ssm_dt, ssm_norm, args, out, n_k_heads, n_v_heads, n_users, eps, sf16);
+    for (int u0 = 0; u0 < n_users; u0 += 16) {
+        int cnt = (n_users - u0 > 16) ? 16 : (n_users - u0);
+        CuGdnChainArgs16 args{};
+        for (int i = 0; i < cnt; ++i) {
+            int u = u0 + i;
+            args.conv[i] = conv_ptrs[u];
+            args.ssm[i] = ssm_ptrs[u];
+            args.off[i] = offsets[u];
+            args.len[i] = lengths[u];
+        }
+        cu_gdn_conv_silu_chain_multi_k<<<dim3((conv_dim + 255) / 256, cnt), dim3(256), 0, s>>>(
+            qkv_raw, conv_w, args, qkv_conv, conv_dim, d_conv, cnt);
+        cu_gdn_recur_chain_multi_128_k<<<dim3(n_v_heads, cnt), dim3(512), 0, s>>>(
+            qkv_conv, z, alpha, beta, ssm_a, ssm_dt, ssm_norm, args, out, n_k_heads, n_v_heads, cnt, eps, sf16);
+    }
     return 0;
 }
 
@@ -1958,19 +1962,23 @@ extern "C" int rad_llm_gdn_commit_path_multi(
     float* const* conv_ptrs, float* const* ssm_ptrs, const int* offsets, const int* acc_lens,
     int conv_dim, int d_conv, int n_k_heads, int n_v_heads, int head_dim, int n_users, float eps)
 {
-    if (head_dim != 128 || d_conv > 8 || n_users <= 0 || n_users > 16) return 1;
-    CuGdnChainArgs16 args{};
-    for (int u = 0; u < n_users; ++u) {
-        args.conv[u] = conv_ptrs[u];
-        args.ssm[u] = ssm_ptrs[u];
-        args.off[u] = offsets[u];
-        args.len[u] = acc_lens[u];
-    }
+    if (head_dim != 128 || d_conv > 8 || n_users <= 0 || n_users > 256) return 1;
     cudaStream_t s = (cudaStream_t)s_v;
     int sf16 = cu_gdn_state_f16_enabled();
-    cu_gdn_commit_conv_multi_k<<<dim3((conv_dim + 255) / 256, n_users), dim3(256), 0, s>>>(
-        qkv_raw, args, conv_dim, d_conv, n_users);
-    cu_gdn_commit_ssm_multi_128_k<<<dim3(n_v_heads, n_users), dim3(512), 0, s>>>(
-        qkv_conv, alpha, beta, ssm_a, ssm_dt, args, n_k_heads, n_v_heads, n_users, eps, sf16);
+    for (int u0 = 0; u0 < n_users; u0 += 16) {
+        int cnt = (n_users - u0 > 16) ? 16 : (n_users - u0);
+        CuGdnChainArgs16 args{};
+        for (int i = 0; i < cnt; ++i) {
+            int u = u0 + i;
+            args.conv[i] = conv_ptrs[u];
+            args.ssm[i] = ssm_ptrs[u];
+            args.off[i] = offsets[u];
+            args.len[i] = acc_lens[u];
+        }
+        cu_gdn_commit_conv_multi_k<<<dim3((conv_dim + 255) / 256, cnt), dim3(256), 0, s>>>(
+            qkv_raw, args, conv_dim, d_conv, cnt);
+        cu_gdn_commit_ssm_multi_128_k<<<dim3(n_v_heads, cnt), dim3(512), 0, s>>>(
+            qkv_conv, alpha, beta, ssm_a, ssm_dt, args, n_k_heads, n_v_heads, cnt, eps, sf16);
+    }
     return 0;
 }

@@ -84,6 +84,7 @@ SRCS=(
     rad_exl3_mma.cu
     rad_exl3_prefill.cu
     rad_dsv41_ops.cu
+    rad_dsv41_fp8.cu
     rad_dsv41_router.cu
     rad_dsv41_dsa.cu
     rad_dsv41_mqa_multi.cu
@@ -106,5 +107,6 @@ for pid in "${PIDS[@]}"; do
     wait "${pid}"
 done
 
-"${NVCC}" -O3 "${ARCH_FLAGS[@]}" --shared "${OBJS[@]}" -libverbs -lcublas -o "${OUT}"
+"${NVCC}" -O3 "${ARCH_FLAGS[@]}" --shared "${OBJS[@]}" -libverbs -lcublas -o "${OUT}.tmp"
+mv -f "${OUT}.tmp" "${OUT}"
 echo "Built ${OUT} for ${ARCH_SPEC}"

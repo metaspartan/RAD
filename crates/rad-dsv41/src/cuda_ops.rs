@@ -121,6 +121,66 @@ extern "C" {
         stream: CudaStream,
     );
 
+    pub fn rad_cuda_fp8_ue8m0_gemm_f16(
+        x_in: *const c_void,
+        w_e4m3: *const c_void,
+        w_e8m0: *const c_void,
+        w_scratch: *mut c_void,
+        y_out: *mut c_void,
+        m: i32,
+        k: i32,
+        n: i32,
+        add_to_y: i32,
+        stream: CudaStream,
+    );
+
+    pub fn rad_cuda_fp8_ue8m0_swiglu_f16(
+        x_in: *const c_void,
+        w_e4m3: *const c_void,
+        w_e8m0: *const c_void,
+        w_scratch: *mut c_void,
+        gate_in: *const c_void,
+        next_suh: *const c_void,
+        y_out: *mut c_void,
+        m: i32,
+        k: i32,
+        n: i32,
+        wht_scale: f32,
+        swiglu_limit: f32,
+        stream: CudaStream,
+    );
+
+    pub fn rad_cuda_fp8_ue8m0_batched_group_f16(
+        x_in: *const c_void,
+        w_ptrs_host: *const *const c_void,
+        s_ptrs_host: *const *const c_void,
+        w_scratch: *mut c_void,
+        y_out: *mut c_void,
+        m: i32,
+        g: i32,
+        k: i32,
+        n: i32,
+        stream: CudaStream,
+    );
+
+    pub fn rad_cuda_fp4_ue8m0_moe_f16(
+        x_in: *const c_void,
+        w_ptrs: *const *const c_void,
+        s_ptrs: *const *const c_void,
+        expert_ids: *const i32,
+        gate_in: *const c_void,
+        y_out: *mut c_void,
+        top_k: i32,
+        m: i32,
+        k: i32,
+        n: i32,
+        swiglu_limit: f32,
+        x_per_expert: i32,
+        expert_start: i32,
+        n_local_experts: i32,
+        stream: CudaStream,
+    );
+
     pub fn rad_cuda_rms_norm_bf16w_f16(
         x: *const c_void,
         w: *const c_void,

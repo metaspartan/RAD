@@ -115,18 +115,7 @@ impl Dsv41Engine {
                 aux,
             );
             self.exl3_proj(self.d_normed.ptr, &lw.wq_a, self.d_q_lora.ptr, mi, 0, stream);
-            cuda_ops::rad_cuda_rms_norm_bf16w_wht128_f16(
-                self.d_q_lora.ptr,
-                lw.q_norm.ptr,
-                lw.wq_b.suh.ptr,
-                self.d_xrot.ptr,
-                mi,
-                tc.q_lora_rank as i32,
-                tc.rms_norm_eps,
-                self.wht_scale,
-                stream,
-            );
-            self.exl3_proj_prerot(self.d_xrot.ptr, &lw.wq_b, self.d_q.ptr, mi, 0, stream);
+            self.q_norm_and_proj(self.d_q_lora.ptr, lw.q_norm.ptr, &lw.wq_b, self.d_q.ptr, mi, stream);
             cuda_ops::rad_cuda_rope_yarn_multi_f16(
                 self.d_q.ptr,
                 std::ptr::null_mut(),
@@ -192,18 +181,7 @@ impl Dsv41Engine {
                 aux,
             );
             self.exl3_proj(self.d_normed.ptr, &lw.wq_a, self.d_q_lora.ptr, mi, 0, stream);
-            cuda_ops::rad_cuda_rms_norm_bf16w_wht128_f16(
-                self.d_q_lora.ptr,
-                lw.q_norm.ptr,
-                lw.wq_b.suh.ptr,
-                self.d_xrot.ptr,
-                mi,
-                tc.q_lora_rank as i32,
-                tc.rms_norm_eps,
-                self.wht_scale,
-                stream,
-            );
-            self.exl3_proj_prerot(self.d_xrot.ptr, &lw.wq_b, self.d_q.ptr, mi, 0, stream);
+            self.q_norm_and_proj(self.d_q_lora.ptr, lw.q_norm.ptr, &lw.wq_b, self.d_q.ptr, mi, stream);
             cuda_ops::rad_cuda_rope_yarn_multi_f16(
                 self.d_q.ptr,
                 std::ptr::null_mut(),
@@ -623,7 +601,6 @@ impl Dsv41Engine {
         let m_tot = n_users * blk;
         let mi = m_tot as i32;
         let n_heads_local = tc.num_attention_heads / self.world;
-        let groups_local = tc.o_groups / self.world;
         let stream: CudaStream = std::ptr::null_mut();
         let attn_scale = 1.0f32 / (tc.head_dim as f32).sqrt();
         let rdma_ptrs = comm.rdma_ptrs();
@@ -689,8 +666,7 @@ impl Dsv41Engine {
                             self.exl3_proj_aux(self.d_normed.ptr, &lw.wkv, self.d_kv.ptr, mi, 0, aux);
                             cuda_ops::rad_cuda_rms_norm_bf16w_f16(self.d_kv.ptr, lw.kv_norm.ptr, self.d_kv_normed.ptr, mi, tc.head_dim as i32, tc.rms_norm_eps, aux);
                             self.exl3_proj(self.d_normed.ptr, &lw.wq_a, self.d_q_lora.ptr, mi, 0, gs);
-                            cuda_ops::rad_cuda_rms_norm_bf16w_wht128_f16(self.d_q_lora.ptr, lw.q_norm.ptr, lw.wq_b.suh.ptr, self.d_xrot.ptr, mi, tc.q_lora_rank as i32, tc.rms_norm_eps, self.wht_scale, gs);
-                            self.exl3_proj_prerot(self.d_xrot.ptr, &lw.wq_b, self.d_q.ptr, mi, 0, gs);
+                            self.q_norm_and_proj(self.d_q_lora.ptr, lw.q_norm.ptr, &lw.wq_b, self.d_q.ptr, mi, gs);
                             self.aux_stream.join(gs);
                             cuda_ops::rad_cuda_rope_yarn_multi_f16(self.d_q.ptr, self.d_kv_normed.ptr, mi, n_heads_local as i32, 1, tc.head_dim as i32, tc.qk_rope_head_dim as i32, d_pos, tc.rope_theta, 0, 1.0f32, gs);
                             let sink_ptr = (lw.attn_sink.ptr as *const f32).add(self.rank * n_heads_local);
@@ -713,23 +689,7 @@ impl Dsv41Engine {
                                 tc.rope_theta,
                                 gs,
                             );
-                            let s0 = &lw.wo_a_slices[0];
-                            cuda_ops::rad_cuda_exl3_batched_group_mma_f16(
-                                self.d_attn_out.ptr,
-                                lw.d_wo_a_trel.ptr as *const *const c_void,
-                                lw.d_wo_a_suh.ptr as *const *const c_void,
-                                lw.d_wo_a_svh.ptr as *const *const c_void,
-                                self.d_z_scratch.ptr,
-                                self.d_wo_mid.ptr,
-                                self.d_xrot.ptr,
-                                mi,
-                                groups_local as i32,
-                                s0.k as i32,
-                                s0.n as i32,
-                                s0.bits as i32,
-                                self.wht_scale,
-                                gs,
-                            );
+                            self.wo_a_group_proj(lw, mi, gs);
                             self.exl3_proj(self.d_wo_mid.ptr, &lw.wo_b, branch_dst0, mi, 0, gs);
                         })
                     }
@@ -768,23 +728,7 @@ impl Dsv41Engine {
                         tc.rope_theta,
                         stream,
                     );
-                    let s0 = &lw.wo_a_slices[0];
-                    cuda_ops::rad_cuda_exl3_batched_group_mma_f16(
-                        self.d_attn_out.ptr,
-                        lw.d_wo_a_trel.ptr as *const *const c_void,
-                        lw.d_wo_a_suh.ptr as *const *const c_void,
-                        lw.d_wo_a_svh.ptr as *const *const c_void,
-                        self.d_z_scratch.ptr,
-                        self.d_wo_mid.ptr,
-                        self.d_xrot.ptr,
-                        mi,
-                        groups_local as i32,
-                        s0.k as i32,
-                        s0.n as i32,
-                        s0.bits as i32,
-                        self.wht_scale,
-                        stream,
-                    );
+                    self.wo_a_group_proj(lw, mi, stream);
                     self.exl3_proj(self.d_wo_mid.ptr, &lw.wo_b, branch_dst0, mi, 0, stream);
                 }
             }
@@ -799,20 +743,14 @@ impl Dsv41Engine {
                             let aux = self.aux_stream.stream;
                             cuda_ops::rad_cuda_mhc_sinkhorn_pre_coeff_rmsnorm(self.d_streams.ptr, b_self, b_peer, lw.hc_ffn_fn.ptr, lw.hc_ffn_base.ptr, lw.hc_ffn_scale.ptr, self.d_pre_a.ptr, lw.ffn_norm.ptr, self.d_h_coeff.ptr, self.d_pre_b.ptr, self.d_normed.ptr, mi, d as i32, tc.hc_sinkhorn_iters as i32, tc.rms_norm_eps, tc.hc_eps, gs);
                             let tk = tc.dspark_num_experts_per_tok as i32;
-                            let inter = lw.experts[0].w1.n as i32;
-                            let bits = lw.experts[0].w1.bits as i32;
-                            let bits2 = lw.experts[0].w2.bits as i32;
-                            let bits3 = lw.experts[0].w3.bits as i32;
                             let exp_start = lw.expert_start as i32;
                             let n_local = lw.experts.len() as i32;
                             self.aux_stream.fork(gs);
                             self.exl3_proj_aux(self.d_normed.ptr, &lw.shared_w1, self.d_shared_g.ptr, mi, 0, aux);
-                            self.exl3_proj_swiglu_aux(self.d_normed.ptr, &lw.shared_w3, self.d_shared_g.ptr, lw.shared_w2.suh.ptr, self.d_shared_g.ptr, mi, tc.swiglu_limit, aux);
+                            self.exl3_proj_swiglu_aux(self.d_normed.ptr, &lw.shared_w3, self.d_shared_g.ptr, lw.shared_w2.suh_or_null(), self.d_shared_g.ptr, mi, tc.swiglu_limit, aux);
                             self.exl3_proj_prerot_aux(self.d_shared_g.ptr, &lw.shared_w2, self.d_shared_out.ptr, mi, 0, aux);
                             cuda_ops::rad_cuda_moe_route_sqrtsoftplus(self.d_normed.ptr, lw.gate_w.ptr, lw.gate_bias.ptr, self.d_gate_raw.ptr, self.d_gate_sel.ptr, self.d_topk_ids.ptr, self.d_topk_weights.ptr, mi, tc.dspark_n_routed_experts as i32, d as i32, tk, tc.routed_scaling_factor, gs);
-                            cuda_ops::rad_cuda_exl3_moe_mma_f16(self.d_normed.ptr, lw.d_w1_trel.ptr as *const *const c_void, lw.d_w1_suh.ptr as *const *const c_void, lw.d_w1_svh.ptr as *const *const c_void, std::ptr::null(), self.d_topk_ids.ptr as *const i32, self.d_z_scratch.ptr, std::ptr::null(), self.d_moe_gate.ptr, self.d_moe_outs.ptr, tk, mi, d as i32, inter, bits, self.wht_scale, tc.swiglu_limit, 0, exp_start, n_local, 0, gs);
-                            cuda_ops::rad_cuda_exl3_moe_mma_f16(self.d_normed.ptr, lw.d_w3_trel.ptr as *const *const c_void, lw.d_w3_suh.ptr as *const *const c_void, lw.d_w3_svh.ptr as *const *const c_void, lw.d_w2_suh.ptr as *const *const c_void, self.d_topk_ids.ptr as *const i32, self.d_z_scratch.ptr, self.d_moe_gate.ptr, self.d_moe_act.ptr, self.d_moe_outs.ptr, tk, mi, d as i32, inter, bits3, self.wht_scale, tc.swiglu_limit, 0, exp_start, n_local, 1, gs);
-                            cuda_ops::rad_cuda_exl3_moe_mma_f16(self.d_moe_act.ptr, lw.d_w2_trel.ptr as *const *const c_void, std::ptr::null(), lw.d_w2_svh.ptr as *const *const c_void, std::ptr::null(), self.d_topk_ids.ptr as *const i32, self.d_z_scratch.ptr, std::ptr::null(), self.d_moe_outs.ptr, self.d_moe_act.ptr, tk, mi, inter, d as i32, bits2, self.wht_scale, tc.swiglu_limit, 1, exp_start, n_local, 1, gs);
+                            self.moe_experts_proj(lw, tk, mi, gs);
                             self.aux_stream.join(gs);
                             cuda_ops::rad_cuda_moe_weighted_sum_f16(self.d_moe_outs.ptr, self.d_topk_weights.ptr as *const f32, self.d_topk_ids.ptr as *const i32, self.d_shared_out.ptr, branch_dst1, mi, tk, d as i32, exp_start, n_local, gs);
                         })
@@ -827,19 +765,13 @@ impl Dsv41Engine {
                     cuda_ops::rad_cuda_mhc_sinkhorn_mix_f16(self.d_streams.ptr, b_self, b_peer, self.d_h_coeff.ptr as *const f32, mi, d as i32, tc.hc_sinkhorn_iters as i32, tc.hc_eps, stream);
                     cuda_ops::rad_cuda_mhc_pre_coeff_rmsnorm(self.d_streams.ptr, lw.hc_ffn_fn.ptr, lw.hc_ffn_base.ptr, lw.hc_ffn_scale.ptr, self.d_pre_a.ptr, lw.ffn_norm.ptr, self.d_h_coeff.ptr, self.d_pre_b.ptr, self.d_normed.ptr, mi, d as i32, tc.rms_norm_eps, tc.hc_eps, stream);
                     let tk = tc.dspark_num_experts_per_tok as i32;
-                    let inter = lw.experts[0].w1.n as i32;
-                    let bits = lw.experts[0].w1.bits as i32;
-                    let bits2 = lw.experts[0].w2.bits as i32;
-                    let bits3 = lw.experts[0].w3.bits as i32;
                     let exp_start = lw.expert_start as i32;
                     let n_local = lw.experts.len() as i32;
                     cuda_ops::rad_cuda_moe_route_sqrtsoftplus(self.d_normed.ptr, lw.gate_w.ptr, lw.gate_bias.ptr, self.d_gate_raw.ptr, self.d_gate_sel.ptr, self.d_topk_ids.ptr, self.d_topk_weights.ptr, mi, tc.dspark_n_routed_experts as i32, d as i32, tk, tc.routed_scaling_factor, stream);
                     self.exl3_proj(self.d_normed.ptr, &lw.shared_w1, self.d_shared_g.ptr, mi, 0, stream);
-                    self.exl3_proj_swiglu(self.d_normed.ptr, &lw.shared_w3, self.d_shared_g.ptr, lw.shared_w2.suh.ptr, self.d_shared_g.ptr, mi, tc.swiglu_limit, stream);
+                    self.exl3_proj_swiglu(self.d_normed.ptr, &lw.shared_w3, self.d_shared_g.ptr, lw.shared_w2.suh_or_null(), self.d_shared_g.ptr, mi, tc.swiglu_limit, stream);
                     self.exl3_proj_prerot(self.d_shared_g.ptr, &lw.shared_w2, self.d_shared_out.ptr, mi, 0, stream);
-                    cuda_ops::rad_cuda_exl3_moe_mma_f16(self.d_normed.ptr, lw.d_w1_trel.ptr as *const *const c_void, lw.d_w1_suh.ptr as *const *const c_void, lw.d_w1_svh.ptr as *const *const c_void, std::ptr::null(), self.d_topk_ids.ptr as *const i32, self.d_z_scratch.ptr, std::ptr::null(), self.d_moe_gate.ptr, self.d_moe_outs.ptr, tk, mi, d as i32, inter, bits, self.wht_scale, tc.swiglu_limit, 0, exp_start, n_local, 0, stream);
-                    cuda_ops::rad_cuda_exl3_moe_mma_f16(self.d_normed.ptr, lw.d_w3_trel.ptr as *const *const c_void, lw.d_w3_suh.ptr as *const *const c_void, lw.d_w3_svh.ptr as *const *const c_void, lw.d_w2_suh.ptr as *const *const c_void, self.d_topk_ids.ptr as *const i32, self.d_z_scratch.ptr, self.d_moe_gate.ptr, self.d_moe_act.ptr, self.d_moe_outs.ptr, tk, mi, d as i32, inter, bits3, self.wht_scale, tc.swiglu_limit, 0, exp_start, n_local, 1, stream);
-                    cuda_ops::rad_cuda_exl3_moe_mma_f16(self.d_moe_act.ptr, lw.d_w2_trel.ptr as *const *const c_void, std::ptr::null(), lw.d_w2_svh.ptr as *const *const c_void, std::ptr::null(), self.d_topk_ids.ptr as *const i32, self.d_z_scratch.ptr, std::ptr::null(), self.d_moe_outs.ptr, self.d_moe_act.ptr, tk, mi, inter, d as i32, bits2, self.wht_scale, tc.swiglu_limit, 1, exp_start, n_local, 1, stream);
+                    self.moe_experts_proj(lw, tk, mi, stream);
                     cuda_ops::rad_cuda_moe_weighted_sum_f16(self.d_moe_outs.ptr, self.d_topk_weights.ptr as *const f32, self.d_topk_ids.ptr as *const i32, self.d_shared_out.ptr, branch_dst1, mi, tk, d as i32, exp_start, n_local, stream);
                 }
             }

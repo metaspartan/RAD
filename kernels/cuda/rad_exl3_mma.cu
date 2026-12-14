@@ -54,7 +54,23 @@ __device__ __forceinline__ half2 mma_decode_mul1_2(uint32_t idx0, uint32_t idx1)
     return __hfma2(h, k_inv, k_bias);
 }
 
-template <int BITS>
+__device__ __forceinline__ half2 mma_decode_mcg_2(uint32_t idx0, uint32_t idx1) {
+    uint32_t x0 = idx0 * 0xCBAC1FEDu;
+    uint32_t x1 = idx1 * 0xCBAC1FEDu;
+    asm("lop3.b32 %0, %0, 0x8fff8fff, 0x3b603b60, 0x6a;" : "+r"(x0));
+    asm("lop3.b32 %0, %0, 0x8fff8fff, 0x3b603b60, 0x6a;" : "+r"(x1));
+    half2 h0 = *reinterpret_cast<const half2*>(&x0);
+    half2 h1 = *reinterpret_cast<const half2*>(&x1);
+    return __hadd2(__lows2half2(h0, h1), __highs2half2(h0, h1));
+}
+
+template <int CB>
+__device__ __forceinline__ half2 mma_decode_2(uint32_t idx0, uint32_t idx1) {
+    if constexpr (CB == 0) return mma_decode_mul1_2(idx0, idx1);
+    else return mma_decode_mcg_2(idx0, idx1);
+}
+
+template <int BITS, int CB>
 __device__ __forceinline__ void mma_dq4_mul1(const uint32_t* ptr, int t_offset, half2& out0, half2& out1) {
     constexpr int WORDS = BITS * 8;
     int b0 = (t_offset + 257) * BITS - 16;
@@ -68,11 +84,33 @@ __device__ __forceinline__ void mma_dq4_mul1(const uint32_t* ptr, int t_offset, 
     uint32_t w2 = mma_fshift(b, a, s2 + BITS) & 0xffffu;
     uint32_t w1 = mma_fshift(b, a, s2 + BITS * 2) & 0xffffu;
     uint32_t w0 = mma_fshift(b, a, s2 + BITS * 3) & 0xffffu;
-    out0 = mma_decode_mul1_2(w0, w1);
-    out1 = mma_decode_mul1_2(w2, w3);
+    out0 = mma_decode_2<CB>(w0, w1);
+    out1 = mma_decode_2<CB>(w2, w3);
 }
 
-template <int BITS>
+template <int HALVES, int CB>
+__device__ __forceinline__ void mma_dq4_half(const uint32_t* ptr, int t_offset, half2& out0, half2& out1) {
+    constexpr int WORDS = HALVES * 4;
+    constexpr int NBITS = HALVES * 128;
+    constexpr int STEP0 = (HALVES + 1) >> 1;
+    constexpr int STEP1 = HALVES >> 1;
+    constexpr int GSPAN = 18 + 3 * STEP1;
+    int e3 = NBITS + ((t_offset * HALVES) >> 1) + 2 * HALVES;
+    int i0 = (e3 - GSPAN) >> 5;
+    int i2 = (e3 - 1) >> 5;
+    int s2 = (-e3) & 31;
+    uint32_t a = ptr[(i0 >= WORDS) ? (i0 - WORDS) : i0];
+    uint32_t b = ptr[(i2 >= WORDS) ? (i2 - WORDS) : i2];
+    uint32_t t = __funnelshift_r(b, a, s2);
+    uint32_t w3 = t & 0xffffu;
+    uint32_t w2 = (t >> STEP0) & 0xffffu;
+    uint32_t w1 = (t >> HALVES) & 0xffffu;
+    uint32_t w0 = (t >> (HALVES + STEP0)) & 0xffffu;
+    out0 = mma_decode_2<CB>(w0, w1);
+    out1 = mma_decode_2<CB>(w2, w3);
+}
+
+template <int BITS, int CB>
 __device__ __forceinline__ void mma_dq2x2_mul1(const uint32_t* ptr, int t_offset, half2& out0, half2& out1) {
     constexpr int WORDS = BITS * 8;
     #pragma unroll
@@ -86,11 +124,12 @@ __device__ __forceinline__ void mma_dq2x2_mul1(const uint32_t* ptr, int t_offset
         uint32_t b = ptr[(i2 >= WORDS) ? (i2 - WORDS) : i2];
         uint32_t w1 = mma_fshift(b, a, s2) & 0xffffu;
         uint32_t w0 = mma_fshift(b, a, s2 + BITS) & 0xffffu;
-        half2 d = mma_decode_mul1_2(w0, w1);
+        half2 d = mma_decode_2<CB>(w0, w1);
         if (i == 0) out0 = d; else out1 = d;
     }
 }
 
+template <int CB>
 __device__ __forceinline__ void mma_dq4_6bit_mul1(const uint32_t* ptr, int t_offset, half2& out0, half2& out1) {
     constexpr int WORDS = 48;
     int b0 = (t_offset + 257) * 6 - 16;
@@ -110,11 +149,11 @@ __device__ __forceinline__ void mma_dq4_6bit_mul1(const uint32_t* ptr, int t_off
     uint32_t w1 = (hi >> 10) & 0xffffu;
     uint32_t w2 = (hi >> 4) & 0xffffu;
     uint32_t w3 = __funnelshift_r(lo, hi, 30) & 0xffffu;
-    out0 = mma_decode_mul1_2(w0, w1);
-    out1 = mma_decode_mul1_2(w2, w3);
+    out0 = mma_decode_2<CB>(w0, w1);
+    out1 = mma_decode_2<CB>(w2, w3);
 }
 
-template <int BITS>
+template <int HALVES, int CB>
 __device__ __forceinline__ void mma_dq8_mul1(
     const uint32_t* ptr,
     int t_offset,
@@ -124,15 +163,18 @@ __device__ __forceinline__ void mma_dq8_mul1(
     uint32_t& b11
 ) {
     half2 f0, f1, f2, f3;
-    if constexpr (BITS <= 5) {
-        mma_dq4_mul1<BITS>(ptr, t_offset, f0, f1);
-        mma_dq4_mul1<BITS>(ptr, t_offset + 4, f2, f3);
-    } else if constexpr (BITS == 6) {
-        mma_dq4_6bit_mul1(ptr, t_offset, f0, f1);
-        mma_dq4_6bit_mul1(ptr, t_offset + 4, f2, f3);
+    if constexpr ((HALVES & 1) == 1) {
+        mma_dq4_half<HALVES, CB>(ptr, t_offset, f0, f1);
+        mma_dq4_half<HALVES, CB>(ptr, t_offset + 4, f2, f3);
+    } else if constexpr (HALVES <= 10) {
+        mma_dq4_mul1<HALVES / 2, CB>(ptr, t_offset, f0, f1);
+        mma_dq4_mul1<HALVES / 2, CB>(ptr, t_offset + 4, f2, f3);
+    } else if constexpr (HALVES == 12) {
+        mma_dq4_6bit_mul1<CB>(ptr, t_offset, f0, f1);
+        mma_dq4_6bit_mul1<CB>(ptr, t_offset + 4, f2, f3);
     } else {
-        mma_dq2x2_mul1<BITS>(ptr, t_offset, f0, f1);
-        mma_dq2x2_mul1<BITS>(ptr, t_offset + 4, f2, f3);
+        mma_dq2x2_mul1<HALVES / 2, CB>(ptr, t_offset, f0, f1);
+        mma_dq2x2_mul1<HALVES / 2, CB>(ptr, t_offset + 4, f2, f3);
     }
     b00 = *reinterpret_cast<const uint32_t*>(&f0);
     b01 = *reinterpret_cast<const uint32_t*>(&f1);
@@ -258,7 +300,7 @@ __global__ void mma_wht128_post_f32_to_f16_k(
     mma_finish_epilogue_f16(v0, v1, v2, v3, lane, scale, sv0, sv1, sv2, sv3, gate_in, gate_in ? next_suh : nullptr, y, (size_t)row * N + col, col, swiglu_limit, add_to_y, 65000.0f);
 }
 
-template <int BITS>
+template <int HALVES, int CB>
 __global__ __launch_bounds__(256)
 void exl3_mma_m16_mul1_k(
     const half* __restrict__ x_rot,
@@ -277,8 +319,8 @@ void exl3_mma_m16_mul1_k(
     int add_to_y,
     int slice_stride
 ) {
-    constexpr int PACKED_U16 = 16 * BITS;
-    constexpr int PACKED_U32 = 8 * BITS;
+    constexpr int PACKED_U16 = 8 * HALVES;
+    constexpr int PACKED_U32 = 4 * HALVES;
     int t = threadIdx.x;
     int lane = t & 31;
     int warp = t >> 5;
@@ -325,7 +367,7 @@ void exl3_mma_m16_mul1_k(
     int k_off0 = tid_in_grp * 2;
     int k_off1 = k_off0 + 8;
 
-    constexpr int PACKED_U4 = 2 * BITS;
+    constexpr int PACKED_U4 = HALVES;
     uint4* s_u4_0 = reinterpret_cast<uint4*>(smem.s_packed[0][warp]);
     uint4* s_u4_1 = reinterpret_cast<uint4*>(smem.s_packed[1][warp]);
     if (n_tile < N_tiles && kt_start < kt_end) {
@@ -344,7 +386,7 @@ void exl3_mma_m16_mul1_k(
             }
 
             uint32_t b00, b01, b10, b11;
-            mma_dq8_mul1<BITS>(smem.s_packed[cur_buf][warp], lane * 8, b00, b01, b10, b11);
+            mma_dq8_mul1<HALVES, CB>(smem.s_packed[cur_buf][warp], lane * 8, b00, b01, b10, b11);
 
             int kb = kt * 16;
             uint32_t a0 = 0u, a1 = 0u, a2 = 0u, a3 = 0u;
@@ -402,7 +444,7 @@ void exl3_mma_m16_mul1_k(
     if (m1 < M) mma_store_z_row(z_f32, m1, N, col_base, sk, split_k, slice_stride, c02, c03, c12, c13);
 }
 
-template <int BITS>
+template <int HALVES, int CB>
 __global__ __launch_bounds__(256)
 void exl3_mma_m64_mul1_k(
     const half* __restrict__ x_rot,
@@ -421,8 +463,8 @@ void exl3_mma_m64_mul1_k(
     int add_to_y,
     int slice_stride
 ) {
-    constexpr int PACKED_U16 = 16 * BITS;
-    constexpr int PACKED_U32 = 8 * BITS;
+    constexpr int PACKED_U16 = 8 * HALVES;
+    constexpr int PACKED_U32 = 4 * HALVES;
     int t = threadIdx.x;
     int lane = t & 31;
     int warp = t >> 5;
@@ -481,7 +523,7 @@ void exl3_mma_m64_mul1_k(
     int ld_col = (t & 3) * 4;
     int ld_m = m_base + ld_row;
 
-    constexpr int PACKED_U4 = 2 * BITS;
+    constexpr int PACKED_U4 = HALVES;
     if (kt_start < kt_end) {
         int kb0 = kt_start * 16;
         if (ld_m < M) {
@@ -509,7 +551,7 @@ void exl3_mma_m64_mul1_k(
             }
             if (n_tile < N_tiles) {
                 uint32_t b00, b01, b10, b11;
-                mma_dq8_mul1<BITS>(smem.k.s_packed[cur][warp], lane * 8, b00, b01, b10, b11);
+                mma_dq8_mul1<HALVES, CB>(smem.k.s_packed[cur][warp], lane * 8, b00, b01, b10, b11);
 
                 #pragma unroll
                 for (int r = 0; r < 4; ++r) {
@@ -576,7 +618,7 @@ void exl3_mma_m64_mul1_k(
     }
 }
 
-template <int BITS>
+template <int HALVES, int CB>
 __global__ __launch_bounds__(256)
 void exl3_moe_mma_m16_mul1_k(
     const half* __restrict__ x_in,
@@ -599,8 +641,8 @@ void exl3_moe_mma_m16_mul1_k(
     int n_local_experts,
     int slice_stride
 ) {
-    constexpr int PACKED_U16 = 16 * BITS;
-    constexpr int PACKED_U32 = 8 * BITS;
+    constexpr int PACKED_U16 = 8 * HALVES;
+    constexpr int PACKED_U32 = 4 * HALVES;
     int t = threadIdx.x;
     int lane = t & 31;
     int warp = t >> 5;
@@ -666,7 +708,7 @@ void exl3_moe_mma_m16_mul1_k(
 
         if (n_tile < N_tiles) {
             int kt0 = kb >> 4;
-            constexpr int PACKED_U4 = 2 * BITS;
+            constexpr int PACKED_U4 = HALVES;
             uint4* s_u4_0 = reinterpret_cast<uint4*>(smem.k.s_packed[0][warp]);
             uint4* s_u4_1 = reinterpret_cast<uint4*>(smem.k.s_packed[1][warp]);
             const uint4* g0 = reinterpret_cast<const uint4*>(trellis + ((size_t)kt0 * N_tiles + n_tile) * PACKED_U16);
@@ -686,7 +728,7 @@ void exl3_moe_mma_m16_mul1_k(
                 }
 
                 uint32_t b00, b01, b10, b11;
-                mma_dq8_mul1<BITS>(smem.k.s_packed[cur_buf][warp], lane * 8, b00, b01, b10, b11);
+                mma_dq8_mul1<HALVES, CB>(smem.k.s_packed[cur_buf][warp], lane * 8, b00, b01, b10, b11);
 
                 uint32_t a0 = 0u, a1 = 0u, a2 = 0u, a3 = 0u;
                 if (group_id == 0) {
@@ -890,7 +932,7 @@ __global__ void moe_wht128_pre_mul_sorted_f16_k(
     *reinterpret_cast<uint2*>(x_rot_out + (size_t)pos * K + base) = oq;
 }
 
-template <int BITS>
+template <int HALVES, int CB>
 __global__ __launch_bounds__(256)
 void exl3_moe_mma_grouped_m64_prerot_k(
     const half* __restrict__ x_rot,
@@ -914,9 +956,9 @@ void exl3_moe_mma_grouped_m64_prerot_k(
     int y_is_sorted,
     int slice_stride
 ) {
-    constexpr int PACKED_U16 = 16 * BITS;
-    constexpr int PACKED_U32 = 8 * BITS;
-    constexpr int PACKED_U4 = 2 * BITS;
+    constexpr int PACKED_U16 = 8 * HALVES;
+    constexpr int PACKED_U32 = 4 * HALVES;
+    constexpr int PACKED_U4 = HALVES;
     int g = blockIdx.y;
     if (g >= num_groups[0]) return;
     int t = threadIdx.x;
@@ -994,7 +1036,7 @@ void exl3_moe_mma_grouped_m64_prerot_k(
             }
             if (n_tile < N_tiles) {
                 uint32_t b00, b01, b10, b11;
-                mma_dq8_mul1<BITS>(smem.k.s_packed[cur][warp], lane * 8, b00, b01, b10, b11);
+                mma_dq8_mul1<HALVES, CB>(smem.k.s_packed[cur][warp], lane * 8, b00, b01, b10, b11);
                 #pragma unroll
                 for (int r = 0; r < 4; ++r) {
                     if (r * 16 >= g_len) break;
@@ -1062,7 +1104,7 @@ void exl3_moe_mma_grouped_m64_prerot_k(
     }
 }
 
-template <int BITS>
+template <int HALVES, int CB>
 __global__ __launch_bounds__(256)
 void exl3_moe_mma_grouped_m16_mul1_k(
     const half* __restrict__ x_in,
@@ -1087,8 +1129,8 @@ void exl3_moe_mma_grouped_m16_mul1_k(
     int x_per_expert,
     int slice_stride
 ) {
-    constexpr int PACKED_U16 = 16 * BITS;
-    constexpr int PACKED_U32 = 8 * BITS;
+    constexpr int PACKED_U16 = 8 * HALVES;
+    constexpr int PACKED_U32 = 4 * HALVES;
     int g = blockIdx.y;
     if (g >= num_groups[0]) return;
     int t = threadIdx.x;
@@ -1132,7 +1174,7 @@ void exl3_moe_mma_grouped_m16_mul1_k(
     if (!suh) {
         if (n_tile < N_tiles) {
             int kt_s = kb_start * 8, kt_e = kb_end * 8;
-            constexpr int PACKED_U4 = 2 * BITS;
+            constexpr int PACKED_U4 = HALVES;
             uint4* s_u4_0 = reinterpret_cast<uint4*>(smem.k.s_packed[0][warp]);
             uint4* s_u4_1 = reinterpret_cast<uint4*>(smem.k.s_packed[1][warp]);
             int pid0 = (group_id < g_len) ? s_pair_ids[group_id] : 0;
@@ -1152,7 +1194,7 @@ void exl3_moe_mma_grouped_m16_mul1_k(
                     next_g = mma_ld_trel_u4(gn + lane);
                 }
                 uint32_t b00, b01, b10, b11;
-                mma_dq8_mul1<BITS>(smem.k.s_packed[cur_buf][warp], lane * 8, b00, b01, b10, b11);
+                mma_dq8_mul1<HALVES, CB>(smem.k.s_packed[cur_buf][warp], lane * 8, b00, b01, b10, b11);
                 int kbase = kt * 16;
                 uint32_t a0 = 0u, a1 = 0u, a2 = 0u, a3 = 0u;
                 if (group_id < g_len) { a0 = __ldg(reinterpret_cast<const uint32_t*>(xr0 + kbase + k_off0)); a2 = __ldg(reinterpret_cast<const uint32_t*>(xr0 + kbase + k_off1)); }
@@ -1185,7 +1227,7 @@ void exl3_moe_mma_grouped_m16_mul1_k(
             __syncthreads();
             if (n_tile < N_tiles) {
                 int kt0 = kb >> 4;
-                constexpr int PACKED_U4 = 2 * BITS;
+                constexpr int PACKED_U4 = HALVES;
                 uint4* s_u4_0 = reinterpret_cast<uint4*>(smem.k.s_packed[0][warp]);
                 uint4* s_u4_1 = reinterpret_cast<uint4*>(smem.k.s_packed[1][warp]);
                 const uint4* g0 = reinterpret_cast<const uint4*>(trellis + ((size_t)kt0 * N_tiles + n_tile) * PACKED_U16);
@@ -1200,7 +1242,7 @@ void exl3_moe_mma_grouped_m16_mul1_k(
                         next_g = mma_ld_trel_u4(gn + lane);
                     }
                     uint32_t b00, b01, b10, b11;
-                    mma_dq8_mul1<BITS>(smem.k.s_packed[cur_buf][warp], lane * 8, b00, b01, b10, b11);
+                    mma_dq8_mul1<HALVES, CB>(smem.k.s_packed[cur_buf][warp], lane * 8, b00, b01, b10, b11);
                     uint32_t a0 = 0u, a1 = 0u, a2 = 0u, a3 = 0u;
                     if (group_id < g_len) { const half* r0 = &smem.k.s_x128[group_id][sub * 16]; a0 = *reinterpret_cast<const uint32_t*>(r0 + k_off0); a2 = *reinterpret_cast<const uint32_t*>(r0 + k_off1); }
                     if (group_id + 8 < g_len) { const half* r1 = &smem.k.s_x128[group_id + 8][sub * 16]; a1 = *reinterpret_cast<const uint32_t*>(r1 + k_off0); a3 = *reinterpret_cast<const uint32_t*>(r1 + k_off1); }
@@ -1247,7 +1289,7 @@ void exl3_moe_mma_grouped_m16_mul1_k(
     if (group_id + 8 < g_len) mma_store_z_row(z_f32, s_pair_ids[group_id + 8], N, col_base, sk, split_k, slice_stride, c02, c03, c12, c13);
 }
 
-template <int BITS>
+template <int HALVES, int CB>
 __global__ __launch_bounds__(256)
 void exl3_batched_group_mma_m16_mul1_k(
     const half* __restrict__ x_in,
@@ -1264,8 +1306,8 @@ void exl3_batched_group_mma_m16_mul1_k(
     float wht_scale,
     int slice_stride
 ) {
-    constexpr int PACKED_U16 = 16 * BITS;
-    constexpr int PACKED_U32 = 8 * BITS;
+    constexpr int PACKED_U16 = 8 * HALVES;
+    constexpr int PACKED_U32 = 4 * HALVES;
     int g = blockIdx.y % G;
     int mb = blockIdx.y / G;
     int m0 = mb * 16;
@@ -1324,7 +1366,7 @@ void exl3_batched_group_mma_m16_mul1_k(
 
         if (n_tile < N_tiles) {
             int kt0 = kb >> 4;
-            constexpr int PACKED_U4 = 2 * BITS;
+            constexpr int PACKED_U4 = HALVES;
             uint4* s_u4_0 = reinterpret_cast<uint4*>(smem.k.s_packed[0][warp]);
             uint4* s_u4_1 = reinterpret_cast<uint4*>(smem.k.s_packed[1][warp]);
             const uint4* g0 = reinterpret_cast<const uint4*>(trellis + ((size_t)kt0 * N_tiles + n_tile) * PACKED_U16);
@@ -1341,7 +1383,7 @@ void exl3_batched_group_mma_m16_mul1_k(
                     next_g = mma_ld_trel_u4(gn + lane);
                 }
                 uint32_t b00, b01, b10, b11;
-                mma_dq8_mul1<BITS>(smem.k.s_packed[cur_buf][warp], lane * 8, b00, b01, b10, b11);
+                mma_dq8_mul1<HALVES, CB>(smem.k.s_packed[cur_buf][warp], lane * 8, b00, b01, b10, b11);
                 uint32_t a0 = 0u, a1 = 0u, a2 = 0u, a3 = 0u;
                 if (group_id < m_len) {
                     const half* r0 = &smem.k.s_x128[group_id][sub * 16];
@@ -1423,7 +1465,7 @@ __global__ void batched_group_wht128_pre_mul_f16_k(
     *reinterpret_cast<uint2*>(x_rot_out + (size_t)row_g * K + base) = oq;
 }
 
-template <int BITS>
+template <int HALVES, int CB>
 __global__ __launch_bounds__(256)
 void exl3_batched_group_mma_m64_prerot_k(
     const half* __restrict__ x_rot,
@@ -1439,9 +1481,9 @@ void exl3_batched_group_mma_m64_prerot_k(
     float wht_scale,
     int slice_stride
 ) {
-    constexpr int PACKED_U16 = 16 * BITS;
-    constexpr int PACKED_U32 = 8 * BITS;
-    constexpr int PACKED_U4 = 2 * BITS;
+    constexpr int PACKED_U16 = 8 * HALVES;
+    constexpr int PACKED_U32 = 4 * HALVES;
+    constexpr int PACKED_U4 = HALVES;
     int g = blockIdx.y % G;
     int mb = blockIdx.y / G;
     int m0 = mb * 64;
@@ -1518,7 +1560,7 @@ void exl3_batched_group_mma_m64_prerot_k(
             }
             if (n_tile < N_tiles) {
                 uint32_t b00, b01, b10, b11;
-                mma_dq8_mul1<BITS>(smem.k.s_packed[cur][warp], lane * 8, b00, b01, b10, b11);
+                mma_dq8_mul1<HALVES, CB>(smem.k.s_packed[cur][warp], lane * 8, b00, b01, b10, b11);
 
                 #pragma unroll
                 for (int r = 0; r < 4; ++r) {
@@ -1581,7 +1623,7 @@ void exl3_batched_group_mma_m64_prerot_k(
     }
 }
 
-template <int BITS>
+template <int HALVES, int CB>
 __global__ __launch_bounds__(256)
 void exl3_batched_group_mma_m64_mul1_k(
     const half* __restrict__ x_in,
@@ -1596,8 +1638,8 @@ void exl3_batched_group_mma_m64_mul1_k(
     float wht_scale,
     int slice_stride
 ) {
-    constexpr int PACKED_U16 = 16 * BITS;
-    constexpr int PACKED_U32 = 8 * BITS;
+    constexpr int PACKED_U16 = 8 * HALVES;
+    constexpr int PACKED_U32 = 4 * HALVES;
     int g = blockIdx.y % G;
     int mb = blockIdx.y / G;
     int m0 = mb * 64;
@@ -1659,7 +1701,7 @@ void exl3_batched_group_mma_m64_mul1_k(
 
         if (n_tile < N_tiles) {
             int kt0 = kb >> 4;
-            constexpr int PACKED_U4 = 2 * BITS;
+            constexpr int PACKED_U4 = HALVES;
             uint4* s_u4 = reinterpret_cast<uint4*>(s_packed[warp]);
             #pragma unroll
             for (int sub = 0; sub < 8; ++sub) {
@@ -1668,7 +1710,7 @@ void exl3_batched_group_mma_m64_mul1_k(
                 if (lane < PACKED_U4) s_u4[lane] = mma_ld_trel_u4(g_u4 + lane);
                 __syncwarp();
                 uint32_t b00, b01, b10, b11;
-                mma_dq8_mul1<BITS>(s_packed[warp], lane * 8, b00, b01, b10, b11);
+                mma_dq8_mul1<HALVES, CB>(s_packed[warp], lane * 8, b00, b01, b10, b11);
                 #pragma unroll
                 for (int r = 0; r < 4; ++r) {
                     if (r * 16 >= m_len) break;
@@ -1805,12 +1847,19 @@ void rad_cuda_exl3_moe_mma_f16(
         }
 #define EXL3_DISPATCH_BITS(FN, GRID, ...) \
     switch (bits) { \
-        case 2: FN<2><<<GRID, 256, 0, stream>>>(__VA_ARGS__); break; \
-        case 3: FN<3><<<GRID, 256, 0, stream>>>(__VA_ARGS__); break; \
-        case 4: FN<4><<<GRID, 256, 0, stream>>>(__VA_ARGS__); break; \
-        case 5: FN<5><<<GRID, 256, 0, stream>>>(__VA_ARGS__); break; \
-        case 6: FN<6><<<GRID, 256, 0, stream>>>(__VA_ARGS__); break; \
-        case 8: FN<8><<<GRID, 256, 0, stream>>>(__VA_ARGS__); break; \
+        case 2: FN<4, 0><<<GRID, 256, 0, stream>>>(__VA_ARGS__); break; \
+        case 3: FN<6, 0><<<GRID, 256, 0, stream>>>(__VA_ARGS__); break; \
+        case 4: FN<8, 0><<<GRID, 256, 0, stream>>>(__VA_ARGS__); break; \
+        case 5: FN<10, 0><<<GRID, 256, 0, stream>>>(__VA_ARGS__); break; \
+        case 6: FN<12, 0><<<GRID, 256, 0, stream>>>(__VA_ARGS__); break; \
+        case 8: FN<16, 0><<<GRID, 256, 0, stream>>>(__VA_ARGS__); break; \
+        case 105: FN<5, 0><<<GRID, 256, 0, stream>>>(__VA_ARGS__); break; \
+        case 204: FN<4, 1><<<GRID, 256, 0, stream>>>(__VA_ARGS__); break; \
+        case 205: FN<5, 1><<<GRID, 256, 0, stream>>>(__VA_ARGS__); break; \
+        case 206: FN<6, 1><<<GRID, 256, 0, stream>>>(__VA_ARGS__); break; \
+        case 208: FN<8, 1><<<GRID, 256, 0, stream>>>(__VA_ARGS__); break; \
+        case 212: FN<12, 1><<<GRID, 256, 0, stream>>>(__VA_ARGS__); break; \
+        case 216: FN<16, 1><<<GRID, 256, 0, stream>>>(__VA_ARGS__); break; \
     }
 
         dim3 grid(n_blocks, max_groups, split_k);
