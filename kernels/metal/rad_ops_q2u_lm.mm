@@ -343,7 +343,7 @@ extern "C" int rad_llm_gqa_tree_dpos_multi(
             p.swa_window = swa_window;
             p.softcap = softcap;
             p.has_anc = d_tree_anc ? 1 : 0;
-            p.use_dpos = (use_dpos && d_kv_pos) ? 1 : 0;
+            p.use_dpos = (use_dpos == 2) ? 2 : ((use_dpos && d_kv_pos) ? 1 : 0);
             rad_mtl_fill_gpu_addrs((const void* const*)(kc_ptrs + u0), p.kc, nb);
             rad_mtl_fill_gpu_addrs((const void* const*)(vc_ptrs + u0), p.vc, nb);
             for (int i = 0; i < nb; ++i) {
@@ -526,10 +526,10 @@ extern "C" int rad_llm_gdn_recur_chain_multi_roll(
     float* const* conv_ptrs, float* const* ssm_ptrs, const int* offsets, const int* lengths,
     float* out, int conv_dim, int d_conv, int n_k_heads, int n_v_heads, int head_dim, int n_users, float eps)
 {
-    int commit_in_place = (d_conv == -4) ? 1 : 0;
+    int commit_in_place = (d_conv == -4 || d_conv == -5) ? 1 : 0;
     int eff_d_conv = commit_in_place ? 4 : d_conv;
     if (head_dim != 128 || eff_d_conv != 4 || n_users <= 0 || n_users > 256) return 1;
-    int has_prev = commit_in_place ? -1 : ((prev_qkv_raw && prev_qkv_conv && prev_alpha && prev_beta && d_prev_offs && d_prev_accs) ? 1 : 0);
+    int has_prev = (d_conv == -5) ? -2 : (commit_in_place ? -1 : ((prev_qkv_raw && prev_qkv_conv && prev_alpha && prev_beta && d_prev_offs && d_prev_accs) ? 1 : 0));
     int sf16 = q2u_mtl_gdn_state_f16();
     int max_ku = 0;
     int max_off = 0;
@@ -579,6 +579,14 @@ extern "C" int rad_llm_gdn_recur_chain_multi_roll(
         if (has_prev >= 0 && max_ku <= 4) {
             rad_mtl_dispatch_res(
                 s, "mtl_llm_gdn_recur_chain_all_roll_128_k4",
+                (uint32_t)n_v_heads, (uint32_t)n_users, 1,
+                256, 1, 1,
+                sbufs, 13, &pc, sizeof(pc),
+                (const void* const*)ssm_ptrs, n_users, 1
+            );
+        } else if (has_prev >= 0 && max_ku <= 8) {
+            rad_mtl_dispatch_res(
+                s, "mtl_llm_gdn_recur_chain_all_roll_128_k8",
                 (uint32_t)n_v_heads, (uint32_t)n_users, 1,
                 256, 1, 1,
                 sbufs, 13, &pc, sizeof(pc),

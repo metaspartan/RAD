@@ -289,7 +289,7 @@ impl StandardLlm {
             }
         }
         let all_greedy = sample_cfgs.iter().all(|c| c.is_none());
-        let screen_in_body = all_greedy && b <= 1024 && self.can_screen_lm_head(1);
+        let screen_in_body = all_greedy && b <= 4096 && self.can_screen_lm_head(1);
         let bank_tag = if use_roll { cur_bank + 1 } else { 0usize };
         let uniform_len = lengths.iter().all(|&l| l == lengths[0]);
         let has_gdn = self.layers.iter().any(|l| matches!(l.attn, StdAttn::Gdn(_)));
@@ -1385,6 +1385,22 @@ impl StandardLlm {
             anyhow::bail!("invalid prefill_multi_seqs args");
         }
         let max_s = self.multi.as_ref().map(|m| m.max_seqs).unwrap_or(1);
+        let total_pf_b: usize = prompts.iter().map(|p| p.len()).sum();
+        let gdn_fresh_batched = cfg!(target_os = "macos")
+            && n_users >= 2
+            && n_users <= 256
+            && total_pf_b < 65535
+            && self.layers.iter().all(|l| match &l.attn {
+                StdAttn::Gdn(g) => g.head_dim == 128 && g.d_conv == 4,
+                StdAttn::Gqa(_) => true,
+                _ => false,
+            });
+        if gdn_fresh_batched {
+            if let Some(ref mut eng) = self.dsv41_engram {
+                eng.reset();
+            }
+            self.reset_looped();
+        }
         let mut offsets = Vec::with_capacity(n_users);
         let mut lengths = Vec::with_capacity(n_users);
         let mut toks_flat = Vec::new();
@@ -1394,7 +1410,24 @@ impl StandardLlm {
             if sq >= max_s || prompts[u].is_empty() || prompts[u].len() >= self.max_ctx {
                 anyhow::bail!("invalid seq/prompt in prefill_multi_seqs");
             }
-            self.reset_seq(sq);
+            if gdn_fresh_batched {
+                if sq == 0 {
+                    self.pos = 0;
+                    if let Some(ref mut ple) = self.ple {
+                        let _ = ple.reset(self.stream);
+                    }
+                } else if let Some(ref mut m) = self.multi {
+                    let slot = &mut m.extra[sq - 1];
+                    slot.pos = 0;
+                    slot.ple_prev_tokens.fill(0);
+                    for buf in &slot.ple_conv_states {
+                        let n = (buf.len / 4) as i32;
+                        unsafe { ops::rad_zero_f32(self.stream, buf.ptr as *mut f32, n) };
+                    }
+                }
+            } else {
+                self.reset_seq(sq);
+            }
             if let Some(ref mut dr) = dr_opt {
                 dr.reset_seq(sq);
             }
@@ -1560,7 +1593,7 @@ impl StandardLlm {
                     let gdn_eps = if self.cfg.arch_name.contains("qwen4") { -self.cfg.rms_eps } else { self.cfg.rms_eps };
                     let mut gdn_pf_batched = false;
                     let max_pf_ku = lengths.iter().copied().max().unwrap_or(0);
-                    if cfg!(target_os = "macos") && n_users >= 2 && n_users <= 256 && max_pf_ku < 16 && gdn.head_dim == 128 && gdn.d_conv == 4 {
+                    if cfg!(target_os = "macos") && n_users >= 2 && n_users <= 256 && (max_pf_ku < 16 || gdn_fresh_batched) && gdn.head_dim == 128 && gdn.d_conv == 4 {
                         let mut c_ptrs = vec![std::ptr::null_mut::<f32>(); n_users];
                         let mut s_ptrs = vec![std::ptr::null_mut::<f32>(); n_users];
                         let mut offs_i = vec![0i32; n_users];
@@ -1602,7 +1635,7 @@ impl StandardLlm {
                                     lens_i.as_ptr(),
                                     self.attn_out.ptr as *mut f32,
                                     conv_dim as i32,
-                                    -4,
+                                    if gdn_fresh_batched { -5 } else { -4 },
                                     nk_arg,
                                     gdn.n_v_heads as i32,
                                     gdn.head_dim as i32,
@@ -1726,6 +1759,48 @@ impl StandardLlm {
                             );
                         }
                     }
+                    let mut gqa_pf_batched = false;
+                    if cfg!(target_os = "macos") && !use_tq && kv_pf_batched && (!qsa_layer_ok || qsa_pf_batched) && n_users >= 2 && n_users <= 256 && self.cfg.head_dim <= 256 && b < 65535 {
+                        let mut kc_ptrs = vec![std::ptr::null::<u16>(); n_users];
+                        let mut vc_ptrs = vec![std::ptr::null::<u16>(); n_users];
+                        let mut offs_i = vec![0i32; n_users];
+                        let mut lens_i = vec![0i32; n_users];
+                        let pos0_i = vec![0i32; n_users];
+                        let mut max_ku = 0usize;
+                        for u in 0..n_users {
+                            let (kc, vc) = self.slot_kv_ptrs(seqs[u], kv_idx);
+                            kc_ptrs[u] = kc as *const u16;
+                            vc_ptrs[u] = vc as *const u16;
+                            offs_i[u] = offsets[u] as i32;
+                            lens_i[u] = lengths[u] as i32;
+                            max_ku = max_ku.max(lengths[u]);
+                        }
+                        if max_ku > 0 {
+                            gqa_pf_batched = unsafe {
+                                ops_ext::rad_llm_gqa_tree_dpos_multi(
+                                    s,
+                                    self.q_buf.ptr as *const f32,
+                                    kc_ptrs.as_ptr(),
+                                    vc_ptrs.as_ptr(),
+                                    offs_i.as_ptr(),
+                                    lens_i.as_ptr(),
+                                    pos0_i.as_ptr(),
+                                    std::ptr::null(),
+                                    self.attn_out.ptr as *mut f32,
+                                    std::ptr::null(),
+                                    n_users as i32,
+                                    max_ku as i32,
+                                    self.cfg.n_head as i32,
+                                    self.cfg.n_head_kv as i32,
+                                    self.cfg.head_dim as i32,
+                                    layer_swa,
+                                    self.cfg.attn_logit_softcap,
+                                    2,
+                                ) == 0
+                            };
+                        }
+                    }
+                    if !gqa_pf_batched {
                     for u in 0..n_users {
                         let off = offsets[u];
                         let ku = lengths[u];
@@ -1750,6 +1825,7 @@ impl StandardLlm {
                                 ops_ext::rad_llm_gqa_prefill(s, (self.q_buf.ptr as *const f32).add(off * q_stride), kc as *const u16, vc as *const u16, self.d_mask.ptr as *const i32, (self.attn_out.ptr as *mut f32).add(off * q_stride), 0, ku as i32, self.cfg.n_head as i32, self.cfg.n_head_kv as i32, self.cfg.head_dim as i32, self.max_ctx as i32, layer_swa, self.cfg.attn_logit_softcap, 0);
                             }
                         }
+                    }
                     }
                     if gqa.q_has_gate {
                         unsafe { ops_ext::rad_llm_elem_gate_mul(s, self.attn_out.ptr as *mut f32, self.head_gate_buf.ptr as *const f32, q_stride as i32, b as i32); }
@@ -1957,7 +2033,7 @@ impl StandardLlm {
             }
         }
         if let Some(dr) = dr_opt {
-            let inj_lim = 256usize;
+            let inj_lim = dr.inj_chunk().max(256);
             let mut done = vec![0usize; n_users];
             loop {
                 let mut b_seqs = Vec::with_capacity(n_users);

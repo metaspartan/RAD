@@ -32,6 +32,24 @@ static void* g_mqsa_sk_o = nullptr;
 static size_t g_mqsa_sk_cap_ml = 0;
 static size_t g_mqsa_sk_cap_o = 0;
 static void* g_mqsa_dummy = nullptr;
+static void* g_mqsa_qh = nullptr;
+static size_t g_mqsa_qh_cap = 0;
+
+static bool mqsa_ensure_qh(size_t need_bytes) {
+    if (g_mqsa_qh && g_mqsa_qh_cap >= need_bytes) return true;
+    if (g_mqsa_qh) (void)hipFree(g_mqsa_qh);
+    size_t alloc = need_bytes < (1024ULL * 1024ULL) ? (1024ULL * 1024ULL) : need_bytes;
+    if (hipMalloc(&g_mqsa_qh, alloc) != 0) { g_mqsa_qh = nullptr; g_mqsa_qh_cap = 0; return false; }
+    g_mqsa_qh_cap = alloc;
+    return true;
+}
+
+struct MqsaPackQParams {
+    int b_cnt;
+    int b_pad;
+    int n_head;
+    int n_head_kv;
+};
 
 static bool mqsa_ensure_dummy() {
     if (g_mqsa_dummy) return true;
@@ -292,7 +310,31 @@ int rad_llm_gqa_qsa_f16(
     if (!has_dpos && b > 16 && ((is_tree ? pos0_imm : (pos0_imm + b)) / kpool) <= top_k_blocks) return 1;
 
     int n_grps = (b + 7) / 8;
-    if (top_k_blocks <= 512 && mqsa_ensure_union((size_t)n_grps)) {
+    if (top_k_blocks <= 512 && mqsa_ensure_union((size_t)((b + 1) / 2))) {
+        if (b >= 64 && gqa == 8 && (32 % kpool) == 0 && rad_mtl_has_nax()) {
+            int b_pad = (b + 7) & ~7;
+            size_t qh_bytes = (size_t)b_pad * (size_t)n_head * 256u * 2u;
+            if (mqsa_ensure_qh(qh_bytes)) {
+                MqsaPackQParams pqp{b, b_pad, n_head, n_head_kv};
+                const void* pbufs[2] = {q, g_mqsa_qh};
+                rad_mtl_dispatch(s, "mtl_nax_qsa_pack_q_f16", (uint32_t)b_pad, (uint32_t)n_head, 1, 64, 1, 1, pbufs, 2, &pqp, sizeof(pqp));
+                MqsaTopParams utp{pos0_imm, has_dpos, b, 0, kpool, top_k_blocks, is_tree, 0, 1};
+                const void* ubufs[4] = {top_blocks, n_sel, g_mqsa_union, g_mqsa_union_cnt};
+                rad_mtl_dispatch(s, "mtl_qsa_group_union8", (uint32_t)n_grps, 1, 1, 256, 1, 1, ubufs, 4, &utp, sizeof(utp));
+                MqsaAttnParams ap{pos0_imm, has_dpos, b, n_head, n_head_kv, max_ctx, kpool, top_k_blocks, softcap, is_tree, has_anc, 1, 0};
+                const void* mbufs[8] = {g_mqsa_qh, kc, vc, anc_buf, g_mqsa_union, g_mqsa_union_cnt, out, dp_buf};
+                rad_mtl_dispatch(s, "mtl_nax_qsa_gqa8_dh256_qg8", (uint32_t)n_head_kv, (uint32_t)n_grps, 1, 256, 1, 1, mbufs, 8, &ap, sizeof(ap));
+                return 0;
+            }
+            int n_grps4 = (b + 3) / 4;
+            MqsaTopParams utp{pos0_imm, has_dpos, b, 0, kpool, top_k_blocks, is_tree, 0, 1};
+            const void* ubufs[4] = {top_blocks, n_sel, g_mqsa_union, g_mqsa_union_cnt};
+            rad_mtl_dispatch(s, "mtl_nax_qsa_group_union4", (uint32_t)n_grps4, 1, 1, 128, 1, 1, ubufs, 4, &utp, sizeof(utp));
+            MqsaAttnParams ap{pos0_imm, has_dpos, b, n_head, n_head_kv, max_ctx, kpool, top_k_blocks, softcap, is_tree, has_anc, 1, 0};
+            const void* mbufs[8] = {q, kc, vc, anc_buf, g_mqsa_union, g_mqsa_union_cnt, out, dp_buf};
+            rad_mtl_dispatch(s, "mtl_nax_qsa_gqa8_dh256_qg4", (uint32_t)n_head_kv, (uint32_t)n_grps4, 1, 128, 1, 1, mbufs, 8, &ap, sizeof(ap));
+            return 0;
+        }
         if (b > 16 && gqa == 8 && (32 % kpool) == 0 && rad_mtl_has_nax()) {
             int n_grps2 = (b + 1) / 2;
             MqsaTopParams utp{pos0_imm, has_dpos, b, 0, kpool, top_k_blocks, is_tree, 0, 1};

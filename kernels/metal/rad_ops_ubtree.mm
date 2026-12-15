@@ -240,9 +240,51 @@ int rad_llm_gdn_recur_chain_multi(hipStream_t s, const float* qkv_raw, const flo
         conv_ptrs, ssm_ptrs, offsets, lengths, out, conv_dim, d_conv, n_k_heads, n_v_heads, head_dim, n_users, eps);
 }
 
+struct UbtGdnAllHost {
+    uint64_t ptrs[256];
+    uint16_t off[256];
+    uint16_t len[256];
+    int n_users;
+    int conv_dim;
+    int d_conv;
+    int n_k_heads;
+    int n_v_heads;
+    int has_prev;
+    int state_f16;
+    float eps;
+};
+
 int rad_llm_gdn_commit_path_multi(hipStream_t s, const float* qkv_raw, const float* qkv_conv, const float* alpha, const float* beta, const float* ssm_a, const float* ssm_dt, float* const* conv_ptrs, float* const* ssm_ptrs, const int* offsets, const int* acc_lens, int conv_dim, int d_conv, int n_k_heads, int n_v_heads, int head_dim, int n_users, float eps) {
     if (head_dim != 128 || d_conv > 8 || n_users <= 0 || n_users > 256) return 1;
     int sf16 = ubt_mtl_gdn_state_f16();
+    int max_off = 0;
+    int max_acc = 0;
+    for (int u = 0; u < n_users; ++u) {
+        if (offsets[u] > max_off) max_off = offsets[u];
+        if (acc_lens[u] > max_acc) max_acc = acc_lens[u];
+    }
+    if (n_users >= 2 && max_off < 65535 && max_acc < 65535) {
+        UbtGdnAllHost pc{};
+        pc.n_users = n_users;
+        pc.conv_dim = conv_dim;
+        pc.d_conv = d_conv;
+        pc.n_k_heads = n_k_heads;
+        pc.n_v_heads = n_v_heads;
+        pc.has_prev = 0;
+        pc.state_f16 = sf16;
+        pc.eps = eps;
+        for (int u = 0; u < n_users; ++u) {
+            pc.off[u] = (uint16_t)offsets[u];
+            pc.len[u] = (uint16_t)acc_lens[u];
+        }
+        rad_mtl_fill_gpu_addrs((const void* const*)conv_ptrs, pc.ptrs, n_users);
+        const void* cbufs[1] = {qkv_raw};
+        rad_mtl_dispatch_res(s, "mtl_llm_gdn_commit_conv_all256", ubt_cdiv(conv_dim, 256), (uint32_t)n_users, 1, 256, 1, 1, cbufs, 1, &pc, sizeof(pc), (const void* const*)conv_ptrs, n_users, 1);
+        rad_mtl_fill_gpu_addrs((const void* const*)ssm_ptrs, pc.ptrs, n_users);
+        const void* sbufs[5] = {qkv_conv, alpha, beta, ssm_a, ssm_dt};
+        rad_mtl_dispatch_res(s, "mtl_llm_gdn_commit_ssm_all256_128", (uint32_t)n_v_heads, (uint32_t)n_users, 1, 512, 1, 1, sbufs, 5, &pc, sizeof(pc), (const void* const*)ssm_ptrs, n_users, 1);
+        return 0;
+    }
     for (int u0 = 0; u0 < n_users; u0 += 8) {
         int nb = (n_users - u0 > 8) ? 8 : (n_users - u0);
         UbtGdnMulti8Host p{};
@@ -274,11 +316,6 @@ int rad_llm_gdn_commit_path_multi(hipStream_t s, const float* qkv_raw, const flo
         rad_mtl_dispatch(s, "mtl_llm_gdn_commit_ssm_multi8_128", (uint32_t)n_v_heads, (uint32_t)nb, 1, 512, 1, 1, sbufs, 13, &p, sizeof(p));
     }
     return 0;
-}
-
-int rad_llm_hc_streams_bf16(hipStream_t s, float* streams, int n_elems, int enable) {
-    (void)s; (void)streams; (void)n_elems; (void)enable;
-    return 1;
 }
 
 }

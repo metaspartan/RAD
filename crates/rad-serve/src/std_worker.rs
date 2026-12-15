@@ -789,14 +789,15 @@ pub(crate) fn run_standard_worker(
             .unwrap_or(256);
 
         if prefilling.is_empty() && !pending.is_empty() && free_seqs.len() >= 2 && engine.supports_multi_spec() {
-            if active.is_empty() && pending[0].prompt_ids.len() <= 512 && !pending[0].echo_logprobs && !pending[0].json_grammar {
-                let max_polls = if free_seqs.len() >= 32 { 25 } else { 10 };
+            if active.is_empty() && pending[0].prompt_ids.len() <= 2048 && !pending[0].echo_logprobs && !pending[0].json_grammar {
+                let max_polls = if free_seqs.len() >= 32 { 60 } else { 10 };
+                let quiet_lim = if free_seqs.len() >= 32 { 5u8 } else { 2u8 };
                 let mut quiet = 0u8;
                 for _ in 0..max_polls {
                     let before = pending.len();
                     std::thread::sleep(std::time::Duration::from_millis(if before == 1 { 3 } else { 4 }));
                     while let Ok(job) = rx.try_recv() { pending.push(job); }
-                    if pending.len() == before { quiet += 1; if before == 1 || quiet >= 2 { break; } } else { quiet = 0; }
+                    if pending.len() == before { quiet += 1; if before == 1 || quiet >= quiet_lim { break; } } else { quiet = 0; }
                 }
             }
             while !pending.is_empty() && free_seqs.len() >= 2 {
@@ -806,7 +807,7 @@ pub(crate) fn run_standard_worker(
                 let mut sum_tok = 0usize;
                 for j in pending.iter().take(batch_lim) {
                     let pn = j.prompt_ids.len();
-                    if pn == 0 || pn > 512 || pn >= engine.max_ctx || !j.images.is_empty() || j.echo_logprobs || j.json_grammar || sum_tok + pn > engine.max_batch { break; }
+                    if pn == 0 || pn > 2048 || pn >= engine.max_ctx || !j.images.is_empty() || j.echo_logprobs || j.json_grammar || sum_tok + pn > engine.max_batch { break; }
                     sum_tok += pn;
                     take_n += 1;
                 }
@@ -2186,8 +2187,8 @@ pub(crate) fn run_standard_worker(
                     2 => 6,
                     3..=4 => env_k_c4.unwrap_or(4),
                     5..=8 => env_k_c8.unwrap_or(4),
-                    9..=128 => 4,
-                    _ => 2,
+                    9..=128 => 6,
+                    _ => if cfg!(target_os = "macos") { 3 } else { 4 },
                 })
             };
             let seqs: Vec<usize> = active.iter().map(|s| s.seq).collect();

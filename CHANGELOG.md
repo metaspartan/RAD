@@ -2,6 +2,23 @@
 
 All notable changes to RAD are documented in this file.
 
+## [v0.86.0]
+
+### Added & Improved
+- **Native Pure-Rust + GPU Dec 2026 Audio Models: Stable Audio 3 (Medium / Small Music / Small SFX) & Qwen3-TTS-12Hz** (`crates/rad-audio/src/{stable_audio3,codec,tts,pipeline,config,lib}.rs`):
+  - Added full native GPU-accelerated inference for **Stable Audio 3** (`stable_audio_3_medium`, `stable_audio_3_small_music`, `stable_audio_3_small_sfx`, both distilled 8-step and base CFG checkpoints) with `T5Gemma-b-b-UL2` text encoder (`28`-layer RoPE + RMSNorm + GeGLU), `D=1536` `24`-layer / `D=1024` `16`-layer DiT with QK-norm, rotary embeddings, cross-attention, and dual-scale stereo `SAME-L` / `AutoencoderOobleck` 44.1 kHz decoder.
+  - Completed zero-stub native **Qwen3-TTS-12Hz** (`LibraCodecDecoder::load_qwen3` + `Qwen3TtsEngine`) speech synthesis and codec support across all RAD backends.
+  - Verified live end-to-end (`rad audio` + `rad serve` `/v1/audio/generations` HTTP 200) on **Apple M5 Max** (`Stable Audio 3 Medium`, `0.80s` load, 8s stereo 44.1 kHz WAV in **`2.41s`**, **`RTF=0.302`**) and **AMD Radeon AI PRO R9700** (`Stable Audio 3 Small Music`, 8s stereo 44.1 kHz WAV in **`1.62s`**, **`RTF=0.202`**).
+- **Apple Silicon Metal 4 NAX Optimizations for Qwen4-35B-A3B & LuceQwen4-35B-Fast** (`kernels/metal/{rad_nax_qsa,rad_nax_gdn_chunk,rad_q2u_lm}.metal`, `rad_ops_{q4hc_moe,q2u_lm,ubtree,qsa,bridge}.mm`, `rad_metal_rt.mm`, `crates/rad-core/src/{ubtree.rs,arch/{standard,standard_multi_spec,q4hc}.rs}`, `crates/rad-serve/src/std_worker.rs`):
+  - Upgraded QSA attention (`mtl_nax_qsa_gqa8_dh256_qg8`) to sparse-as-dense `BN=64` NAX tiles with hoisted loop-invariant masks and `kpool=16` bit-shift indexing (**`-33%`** attention latency on `pp4k`, `73.9 ms → 49.7 ms`).
+  - Fused `Xi8` + `sx` row quantization directly into `mtl_llm_hc4_inject_group_rmsnorm_q8_sh` and `mtl_llm_shared_gate_res_hc4_inject_group_rmsnorm_q8_sh`, eliminating 78 `[b, 8192]` `mtl_nax_f16_to_i8_row` passes per forward pass.
+  - Added batched multi-user causal GQA prefill (`use_dpos=2` triangle path collapsing 2,560 serial calls into 20 dispatches), zero-init batched GDN prefill (`has_prev=-2`), single-dispatch `all256` GDN conv/SSM commit kernels (`mtl_llm_gdn_commit_conv_all256`, `mtl_llm_gdn_commit_ssm_all256_128`), vectorized `half4` `mtl_nax_gdn_chunk32_prep`, 4-SG `16x128`/`32x128` W8A8 MoE kernels, and adaptive `min_free` guard in `q4hc_get_moe_w8` to eliminate macOS VM compression under `B=256` serving.
+  - Uncapped `max_batch` from `max_ctx` on `>=60 GB` Apple Silicon, tuned multi-user burst coalescing & macOS `B>128` DFlash2 draft depth (`K=3`), and fixed `ple_prev_tokens` reset in `prefill_multi_seqs`.
+  - Verified on **Apple M5 Max (40 cores, 128 GB, Metal 4.1 NAX)** with `cjk=0` and exact greedy parity (`17*23=391`):
+    - **`LuceQwen4-35B-Fast` `B=256 K=3`**: **`2,858.1 tok/s`** pure decode (`2,850.0 tok/s` sustained over `65,536` tokens / **`2,606.1 tok/s`** full end-to-end wall-clock including 10.6k prompt tokens).
+    - **`Qwen4-35B-A3B` `B=256 K=3`**: **`2,689.9 tok/s`** pure decode (`1,816.7 tok/s` `--no-spec` baseline).
+    - **`Qwen4-35B-A3B` prefill**: **`6,605.9 tok/s`** single-seq `pp4k` (`3,962` tokens in `599.8 ms`, **`+28.4%`** over `5,143.7 tok/s`), **`6,310.6 tok/s`** `pp8k`, and **`7,052 tok/s`** batched `B=256` prefill.
+
 ## [v0.85.0]
 
 ### Added & Improved

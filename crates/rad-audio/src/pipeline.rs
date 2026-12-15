@@ -1,7 +1,8 @@
 use crate::ace_music_flash::{AceMusicFlashEngine, AceMusicFlashParams};
 use crate::config::{AudioArch, AudioConfig, AudioFormat, AudioModality};
 use crate::minimax_music3::{MiniMaxMusic3Engine, MiniMaxMusic3Params};
-use crate::tts::{LibraTtsEngine, TtsParams};
+use crate::stable_audio3::{StableAudio3Engine, StableAudio3Params};
+use crate::tts::{LibraTtsEngine, Qwen3TtsEngine, TtsParams};
 use crate::voxcpm2::{VoxCpm2Engine, VoxCpm2Params};
 use crate::wav::{encode_audio, resample_linear};
 use crate::yue2::{YuE2Engine, YuE2Params};
@@ -74,8 +75,10 @@ pub struct AudioResult {
 
 enum LoadedAudioBackend {
     Libra(LibraTtsEngine),
+    Qwen3Tts(Qwen3TtsEngine),
     VoxCpm2(VoxCpm2Engine),
     MiniMaxMusic3(MiniMaxMusic3Engine),
+    StableAudio3(StableAudio3Engine),
     AceMusicFlash(AceMusicFlashEngine),
     YuE2(YuE2Engine),
 }
@@ -119,6 +122,15 @@ impl AudioPipeline {
             AudioArch::LibraTts if base.join("model.safetensors").is_file() && base.join("codec.safetensors").is_file() => {
                 LoadedAudioBackend::Libra(LibraTtsEngine::load(&base, cfg.clone(), stream)?)
             }
+            AudioArch::Qwen3Tts
+                if base.join("model.safetensors").is_file()
+                    && (base.join("speech_tokenizer").join("model.safetensors").is_file()
+                        || base.join("codec.safetensors").is_file()) =>
+            {
+                let eng = Qwen3TtsEngine::load(&base, cfg.clone(), stream)?;
+                cfg = eng.cfg.clone();
+                LoadedAudioBackend::Qwen3Tts(eng)
+            }
             AudioArch::VoxCpm2 if base.join("model.safetensors").is_file() && (base.join("audiovae.pth").is_file() || base.join("audiovae.safetensors").is_file()) => {
                 let eng = VoxCpm2Engine::load(&base, cfg.clone(), stream)?;
                 cfg = eng.cfg.clone();
@@ -149,8 +161,16 @@ impl AudioPipeline {
                 cfg = eng.cfg.clone();
                 LoadedAudioBackend::YuE2(eng)
             }
+            AudioArch::StableAudio3 => {
+                let eng = StableAudio3Engine::load(&base, cfg.clone(), stream)?;
+                cfg = eng.cfg.clone();
+                LoadedAudioBackend::StableAudio3(eng)
+            }
             AudioArch::LibraTts => {
                 return Err(anyhow!("Libra-TTS requires model.safetensors and codec.safetensors in {}", base.display()));
+            }
+            AudioArch::Qwen3Tts => {
+                return Err(anyhow!("Qwen3-TTS requires model.safetensors and speech_tokenizer/model.safetensors in {}", base.display()));
             }
             AudioArch::VoxCpm2 => {
                 return Err(anyhow!("VoxCPM2 requires model.safetensors and audiovae.pth (or audiovae.safetensors) in {}", base.display()));
@@ -166,7 +186,7 @@ impl AudioPipeline {
             }
             other => {
                 return Err(anyhow!(
-                    "audio architecture {:?} does not have a native inference backend implemented in RAD (supported native engines: libra-tts, voxcpm2, minimax-music3, ace-music-v1-flash, yue2-3b)",
+                    "audio architecture {:?} does not have a native inference backend implemented in RAD (supported native engines: libra-tts, qwen3-tts, voxcpm2, minimax-music3, stable-audio-3, ace-music-v1-flash, yue2-3b)",
                     other
                 ));
             }
@@ -204,6 +224,23 @@ impl AudioPipeline {
                 };
                 eng.synthesize(&p)?
             }
+            LoadedAudioBackend::Qwen3Tts(eng) => {
+                let p = TtsParams {
+                    text: &req.input,
+                    voice: req.voice.as_deref(),
+                    language: req.language.as_deref(),
+                    instructions: req.instructions.as_deref(),
+                    reference_audio: req.reference_audio.as_deref(),
+                    reference_text: req.reference_text.as_deref(),
+                    speed: req.speed.unwrap_or(1.0),
+                    temperature: req.temperature.unwrap_or(0.9),
+                    top_k: req.top_k.unwrap_or(50),
+                    repetition_penalty: req.repetition_penalty.unwrap_or(1.05),
+                    max_frames: self.cfg.max_frames,
+                    seed,
+                };
+                eng.synthesize(&p)?
+            }
             LoadedAudioBackend::VoxCpm2(eng) => {
                 let ref_sr = req.reference_sample_rate.unwrap_or(self.cfg.sample_rate);
                 let ref_16k = req.reference_audio.as_deref().map(|a| {
@@ -234,6 +271,16 @@ impl AudioPipeline {
                     flow_cfg_scale: req.guidance_scale.unwrap_or(self.cfg.default_guidance),
                     ar_cfg_scale: 1.5,
                     top_k: req.top_k.unwrap_or(50),
+                    seed,
+                };
+                eng.generate(&p)?
+            }
+            LoadedAudioBackend::StableAudio3(eng) => {
+                let p = StableAudio3Params {
+                    prompt: &req.input,
+                    duration_seconds: req.duration_seconds.unwrap_or(15.0),
+                    steps: req.steps.unwrap_or(self.cfg.default_steps),
+                    guidance_scale: req.guidance_scale.unwrap_or(self.cfg.default_guidance),
                     seed,
                 };
                 eng.generate(&p)?
@@ -378,5 +425,17 @@ mod tests {
         let full = crate::minimax_music3::build_prompt_text("Trap beat", "[Verse]\nGo");
         assert!(full.starts_with("<|im_start|><|caption_start|>"));
         assert!(full.ends_with("<|lyrics_end|><|im_end|><|audio_start|>"));
+        let sa3 = AudioConfig::for_arch(AudioArch::StableAudio3);
+        assert_eq!(sa3.sample_rate, 44100);
+        assert_eq!(sa3.channels, 2);
+        assert_eq!(sa3.latent_dim, 256);
+        assert_eq!(sa3.default_steps, 8);
+        let q3 = AudioConfig::for_arch(AudioArch::Qwen3Tts);
+        assert_eq!(q3.sample_rate, 24000);
+        assert_eq!(q3.num_codebooks, 16);
+        assert_eq!(q3.num_layers, 28);
+        assert_eq!(q3.voices.get("vivian").copied(), Some(3065));
+        assert_eq!(q3.voices.get("ryan").copied(), Some(3061));
+        assert_eq!(q3.languages.get("en").copied(), Some(2050));
     }
 }

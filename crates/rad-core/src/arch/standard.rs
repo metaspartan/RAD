@@ -335,7 +335,11 @@ impl StandardLlm {
             .and_then(|v| v.parse::<usize>().ok())
             .filter(|&v| v >= 64)
             .unwrap_or(default_batch);
-        let max_batch = env_batch.min(max_ctx.max(64));
+        let max_batch = if cfg!(target_os = "macos") && total_b >= (60usize << 30) {
+            env_batch.max(64)
+        } else {
+            env_batch.min(max_ctx.max(64))
+        };
         let is_nvfp4_hf = !src.is_gguf()
             && src.has_tensor(&format!("{}0.mlp.experts.0.gate_proj.weight_scale_2", cfg.layer_prefix))
             && unsafe { ops_ext::rad_llm_moe_nvfp4_supported() != 0 };

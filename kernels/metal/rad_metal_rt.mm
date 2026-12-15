@@ -620,7 +620,9 @@ void rad_mtl_dispatch_res(
     if (nr > 0) {
         MTLResourceUsage u = res_write ? (MTLResourceUsageRead | MTLResourceUsageWrite) : MTLResourceUsageRead;
         [st->enc useResources:rlist count:(NSUInteger)nr usage:u];
-        [st->enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
+        if (res_write) {
+            [st->enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
+        }
     }
     if (n_bufs > 0) {
         [st->enc setBuffers:rbufs offsets:roffs withRange:NSMakeRange(0, (NSUInteger)n_bufs)];

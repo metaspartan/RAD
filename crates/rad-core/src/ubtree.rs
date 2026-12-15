@@ -717,6 +717,10 @@ impl UBTreeDrafter {
         }
     }
 
+    pub fn inj_chunk(&self) -> usize {
+        self.inj_chunk
+    }
+
     fn slot_kv_ptrs(&self, seq: usize, li: usize) -> (*mut u16, *mut u16, usize) {
         if seq == 0 {
             (self.layers[li].k_cache.ptr as *mut u16, self.layers[li].v_cache.ptr as *mut u16, self.max_ctx)

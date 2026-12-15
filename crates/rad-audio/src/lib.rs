@@ -6,6 +6,7 @@ pub mod config;
 pub mod minimax_music3;
 pub mod music;
 pub mod pipeline;
+pub mod stable_audio3;
 pub mod tts;
 pub mod voxcpm2;
 pub mod voxcpm2_vae;

@@ -504,6 +504,193 @@ impl LibraCodecDecoder {
         })
     }
 
+    pub fn load_qwen3(codec_path: &Path, stream: HipStream) -> Result<Self> {
+        let src = WeightSource::open(codec_path)?;
+        let load_cb = |prefix: &str| -> Result<Vec<f32>> {
+            let mut sum = src.load_f32(&format!("{prefix}.embedding_sum"))?;
+            let usage = src.load_f32(&format!("{prefix}.cluster_usage"))?;
+            let n_codes = usage.len();
+            let dim = if n_codes > 0 { sum.len() / n_codes } else { 0 };
+            for i in 0..n_codes {
+                let inv = 1.0f32 / usage[i].max(1e-7);
+                let row = &mut sum[i * dim..(i + 1) * dim];
+                for v in row {
+                    *v *= inv;
+                }
+            }
+            Ok(sum)
+        };
+        let permute_oik_to_oki = |w: &[f32], c_out: usize, c_in: usize, k: usize| -> Vec<f32> {
+            let mut out = vec![0.0f32; w.len()];
+            for o in 0..c_out {
+                for i in 0..c_in {
+                    for ki in 0..k {
+                        out[(o * k + ki) * c_in + i] = w[(o * c_in + i) * k + ki];
+                    }
+                }
+            }
+            out
+        };
+        let load_exp = |name: &str, neg: bool| -> Result<Vec<f32>> {
+            let v = src.load_f32(name)?;
+            Ok(v.into_iter().map(|x| if neg { (-x).exp() } else { x.exp() }).collect())
+        };
+
+        let cb_first = load_cb("decoder.quantizer.rvq_first.vq.layers.0._codebook")?;
+        let mut cb_rest = Vec::with_capacity(15 * 2048 * 256);
+        for g in 0..15 {
+            cb_rest.extend_from_slice(&load_cb(&format!("decoder.quantizer.rvq_rest.vq.layers.{g}._codebook"))?);
+        }
+        let d_proj_first = upload_f32(stream, &src.load_f32("decoder.quantizer.rvq_first.output_proj.weight")?)?;
+        let d_proj_rest = upload_f32(stream, &src.load_f32("decoder.quantizer.rvq_rest.output_proj.weight")?)?;
+        let pre_raw = src.load_f32("decoder.pre_conv.conv.weight")?;
+        let d_pre_conv_w = upload_f32(stream, &permute_oik_to_oki(&pre_raw, 1024, 512, 3))?;
+        let pre_conv_b = src.load_f32("decoder.pre_conv.conv.bias")?;
+        let d_tr_in_w = upload_f32(stream, &src.load_f32("decoder.pre_transformer.input_proj.weight")?)?;
+        let tr_in_b = src.load_f32("decoder.pre_transformer.input_proj.bias")?;
+        let mut tr_layers = Vec::with_capacity(8);
+        for i in 0..8 {
+            let p = format!("decoder.pre_transformer.layers.{i}");
+            let mut qkv = src.load_f32(&format!("{p}.self_attn.q_proj.weight"))?;
+            qkv.extend_from_slice(&src.load_f32(&format!("{p}.self_attn.k_proj.weight"))?);
+            qkv.extend_from_slice(&src.load_f32(&format!("{p}.self_attn.v_proj.weight"))?);
+            let mut gu = src.load_f32(&format!("{p}.mlp.gate_proj.weight"))?;
+            gu.extend_from_slice(&src.load_f32(&format!("{p}.mlp.up_proj.weight"))?);
+            tr_layers.push(LibraTrLayer {
+                ln1: src.load_f32(&format!("{p}.input_layernorm.weight"))?,
+                ln2: src.load_f32(&format!("{p}.post_attention_layernorm.weight"))?,
+                ls1: src.load_f32(&format!("{p}.self_attn_layer_scale.scale"))?,
+                ls2: src.load_f32(&format!("{p}.mlp_layer_scale.scale"))?,
+                d_wqkv: upload_f32(stream, &qkv)?,
+                d_wo: upload_f32(stream, &src.load_f32(&format!("{p}.self_attn.o_proj.weight"))?)?,
+                d_wgu: upload_f32(stream, &gu)?,
+                d_wd: upload_f32(stream, &src.load_f32(&format!("{p}.mlp.down_proj.weight"))?)?,
+            });
+        }
+        let tr_norm = src.load_f32("decoder.pre_transformer.norm.weight")?;
+        let d_tr_out_w = upload_f32(stream, &src.load_f32("decoder.pre_transformer.output_proj.weight")?)?;
+        let tr_out_b = src.load_f32("decoder.pre_transformer.output_proj.bias")?;
+
+        let mut ups = Vec::with_capacity(2);
+        for i in 0..2 {
+            let p = format!("decoder.upsample.{i}");
+            let tw_raw = src.load_f32(&format!("{p}.0.conv.weight"))?;
+            let mut tw = vec![0.0f32; 2048 * 1024];
+            for ic in 0..1024 {
+                for o in 0..1024 {
+                    for ki in 0..2 {
+                        tw[(ki * 1024 + o) * 1024 + ic] = tw_raw[(ic * 1024 + o) * 2 + ki];
+                    }
+                }
+            }
+            let tb_raw = src.load_f32(&format!("{p}.0.conv.bias"))?;
+            let mut tb = Vec::with_capacity(2048);
+            tb.extend_from_slice(&tb_raw);
+            tb.extend_from_slice(&tb_raw);
+            let dw_raw = src.load_f32(&format!("{p}.1.dwconv.conv.weight"))?;
+            let dw_w = transpose_2d(&dw_raw, 1024, 7);
+            ups.push(LibraUpStage {
+                d_tw: upload_f32(stream, &tw)?,
+                tb,
+                dw_w,
+                dw_b: src.load_f32(&format!("{p}.1.dwconv.conv.bias"))?,
+                ln_w: src.load_f32(&format!("{p}.1.norm.weight"))?,
+                ln_b: src.load_f32(&format!("{p}.1.norm.bias"))?,
+                d_w1: upload_f32(stream, &src.load_f32(&format!("{p}.1.pwconv1.weight"))?)?,
+                b1: src.load_f32(&format!("{p}.1.pwconv1.bias"))?,
+                d_w2: upload_f32(stream, &src.load_f32(&format!("{p}.1.pwconv2.weight"))?)?,
+                b2: src.load_f32(&format!("{p}.1.pwconv2.bias"))?,
+                gamma: src.load_f32(&format!("{p}.1.gamma"))?,
+            });
+        }
+        let conv0_raw = src.load_f32("decoder.decoder.0.conv.weight")?;
+        let d_conv0_w = upload_f32(stream, &permute_oik_to_oki(&conv0_raw, 1536, 1024, 7))?;
+        let conv0_b = src.load_f32("decoder.decoder.0.conv.bias")?;
+
+        let specs = [(8usize, 1536usize, 768usize), (5, 768, 384), (4, 384, 192), (3, 192, 96)];
+        let dils = [1usize, 3, 9];
+        let mut blocks = Vec::with_capacity(4);
+        for (bi, &(rate, c_in, c_out)) in specs.iter().enumerate() {
+            let bp = format!("decoder.decoder.{}.block", bi + 1);
+            let mut res = Vec::with_capacity(3);
+            for (ri, &dil) in dils.iter().enumerate() {
+                let rp = format!("{bp}.{}", ri + 2);
+                let c1_raw = src.load_f32(&format!("{rp}.conv1.conv.weight"))?;
+                let c1_oki = permute_oik_to_oki(&c1_raw, c_out, c_out, 7);
+                let w2_raw = src.load_f32(&format!("{rp}.conv2.conv.weight"))?;
+                res.push(LibraResUnit {
+                    s1_a: load_exp(&format!("{rp}.act1.alpha"), false)?,
+                    s1_ib: load_exp(&format!("{rp}.act1.beta"), true)?,
+                    d_c1_w: upload_f32(stream, &c1_oki)?,
+                    c1_b: src.load_f32(&format!("{rp}.conv1.conv.bias"))?,
+                    s2_a: load_exp(&format!("{rp}.act2.alpha"), false)?,
+                    s2_ib: load_exp(&format!("{rp}.act2.beta"), true)?,
+                    d_w2: upload_f32(stream, &w2_raw)?,
+                    b2: src.load_f32(&format!("{rp}.conv2.conv.bias"))?,
+                    dilation: dil,
+                });
+            }
+            let tw_raw = src.load_f32(&format!("{bp}.1.conv.weight"))?;
+            let k_len = 2 * rate;
+            let rc = rate * c_out;
+            let mut tw_a = vec![0.0f32; rc * c_in];
+            let mut tw_b = vec![0.0f32; rc * c_in];
+            for ic in 0..c_in {
+                for o in 0..c_out {
+                    let src_base = (ic * c_out + o) * k_len;
+                    for r in 0..rate {
+                        tw_a[(r * c_out + o) * c_in + ic] = tw_raw[src_base + r];
+                        tw_b[(r * c_out + o) * c_in + ic] = tw_raw[src_base + rate + r];
+                    }
+                }
+            }
+            let tb_raw = src.load_f32(&format!("{bp}.1.conv.bias"))?;
+            let mut tb = Vec::with_capacity(rc);
+            for _ in 0..rate {
+                tb.extend_from_slice(&tb_raw);
+            }
+            blocks.push(LibraBodyBlock {
+                rate,
+                c_in,
+                c_out,
+                snake_a: load_exp(&format!("{bp}.0.alpha"), false)?,
+                snake_ib: load_exp(&format!("{bp}.0.beta"), true)?,
+                d_tw_a: upload_f32(stream, &tw_a)?,
+                d_tw_b: upload_f32(stream, &tw_b)?,
+                tb,
+                res,
+            });
+        }
+        let snake_out_a = load_exp("decoder.decoder.5.alpha", false)?;
+        let snake_out_ib = load_exp("decoder.decoder.5.beta", true)?;
+        let conv_out_w = src.load_f32("decoder.decoder.6.conv.weight")?;
+        let conv_out_b = src.load_f32("decoder.decoder.6.conv.bias")?.first().copied().unwrap_or(0.0);
+
+        Ok(Self {
+            stream,
+            cb_first,
+            cb_rest,
+            d_proj_first,
+            d_proj_rest,
+            d_pre_conv_w,
+            pre_conv_b,
+            d_tr_in_w,
+            tr_in_b,
+            tr_layers,
+            tr_norm,
+            d_tr_out_w,
+            tr_out_b,
+            ups,
+            d_conv0_w,
+            conv0_b,
+            blocks,
+            snake_out_a,
+            snake_out_ib,
+            conv_out_w,
+            conv_out_b,
+        })
+    }
+
     pub fn decode_codes(&self, codes: &[[i32; 16]]) -> Result<Vec<f32>> {
         let t0 = codes.len();
         if t0 == 0 {

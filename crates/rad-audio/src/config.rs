@@ -869,7 +869,7 @@ impl AudioConfig {
             AudioArch::YuE2
         } else if path_low.contains("minimax-music") || path_low.contains("music3") {
             AudioArch::MiniMaxMusic3
-        } else if path_low.contains("stable-audio") {
+        } else if path_low.contains("stable-audio") || path_low.contains("stable_audio") || base.join("checkpoints").join("stable_audio_3_medium.safetensors").is_file() || base.join("stable_audio_3_medium.safetensors").is_file() || base.join("stable_audio_3_small_music.safetensors").is_file() || base.join("stable_audio_3_small_sfx.safetensors").is_file() {
             AudioArch::StableAudio3
         } else if (base.join("lm").is_dir() && base.join("dit").is_dir() && base.join("decoder").is_dir())
             || path_low.contains("ace-music")
