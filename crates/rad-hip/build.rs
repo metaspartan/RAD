@@ -36,6 +36,11 @@ fn main() {
     if target_os == "windows" {
         let forced = env::var("RAD_BACKEND").unwrap_or_default();
         if forced.is_empty() || forced.eq_ignore_ascii_case("universal") {
+        } else if forced.eq_ignore_ascii_case("cpu") {
+            let manifest_dir = PathBuf::from(env::var("CARGO_MANIFEST_DIR").unwrap());
+            let cpu_kdir = manifest_dir.parent().unwrap().parent().unwrap().join("kernels").join("cpu");
+            println!("cargo:rustc-link-search=native={}", cpu_kdir.display());
+            println!("cargo:rustc-link-lib=dylib=rad_ops");
         } else if forced.eq_ignore_ascii_case("cuda") {
             let manifest_dir = PathBuf::from(env::var("CARGO_MANIFEST_DIR").unwrap());
             let cuda_kdir = manifest_dir.parent().unwrap().parent().unwrap().join("kernels").join("cuda");

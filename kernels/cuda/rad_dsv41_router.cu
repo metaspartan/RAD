@@ -108,6 +108,95 @@ void moe_gate_logits_mma_f16_k(
     write_sc(m1, c0 + 1, d3);
 }
 
+template <int M_TILES>
+__global__ __launch_bounds__(256)
+void moe_gate_logits_mma_smallm_f16_k(
+    const half* __restrict__ x,
+    const half* __restrict__ gate_w,
+    const float* __restrict__ gate_bias,
+    float* __restrict__ raw_scores,
+    float* __restrict__ sel_scores,
+    int M,
+    int n_experts,
+    int D
+) {
+    int t = threadIdx.x;
+    int lane = t & 31;
+    int warp = t >> 5;
+    int e0 = blockIdx.x * 8;
+    if (e0 >= n_experts) return;
+
+    int group_id = lane >> 2;
+    int tid = lane & 3;
+    int k_off0 = tid * 2;
+    int k_off1 = k_off0 + 8;
+    int e_row = e0 + group_id;
+    const half* wr = (e_row < n_experts) ? (gate_w + (size_t)e_row * D) : nullptr;
+
+    int K_tiles = D >> 4;
+    int kt_s = (K_tiles * warp) >> 3;
+    int kt_e = (K_tiles * (warp + 1)) >> 3;
+
+    float d0[M_TILES], d1[M_TILES], d2[M_TILES], d3[M_TILES];
+    #pragma unroll
+    for (int mt = 0; mt < M_TILES; ++mt) {
+        d0[mt] = 0.0f; d1[mt] = 0.0f; d2[mt] = 0.0f; d3[mt] = 0.0f;
+    }
+
+    const half* xr0[M_TILES];
+    const half* xr1[M_TILES];
+    #pragma unroll
+    for (int mt = 0; mt < M_TILES; ++mt) {
+        int m0 = mt * 16 + group_id;
+        int m1 = m0 + 8;
+        xr0[mt] = (m0 < M) ? (x + (size_t)m0 * D) : nullptr;
+        xr1[mt] = (m1 < M) ? (x + (size_t)m1 * D) : nullptr;
+    }
+
+    for (int kt = kt_s; kt < kt_e; ++kt) {
+        int k = kt * 16;
+        uint32_t b0 = wr ? __ldg(reinterpret_cast<const uint32_t*>(wr + k + k_off0)) : 0u;
+        uint32_t b1 = wr ? __ldg(reinterpret_cast<const uint32_t*>(wr + k + k_off1)) : 0u;
+        #pragma unroll
+        for (int mt = 0; mt < M_TILES; ++mt) {
+            uint32_t a0 = xr0[mt] ? __ldg(reinterpret_cast<const uint32_t*>(xr0[mt] + k + k_off0)) : 0u;
+            uint32_t a2 = xr0[mt] ? __ldg(reinterpret_cast<const uint32_t*>(xr0[mt] + k + k_off1)) : 0u;
+            uint32_t a1 = xr1[mt] ? __ldg(reinterpret_cast<const uint32_t*>(xr1[mt] + k + k_off0)) : 0u;
+            uint32_t a3 = xr1[mt] ? __ldg(reinterpret_cast<const uint32_t*>(xr1[mt] + k + k_off1)) : 0u;
+            router_mma_m16n8k16_f32(d0[mt], d1[mt], d2[mt], d3[mt], a0, a1, a2, a3, b0, b1);
+        }
+    }
+
+    __shared__ float s_acc[8][M_TILES * 16][8];
+    int c0 = tid * 2;
+    #pragma unroll
+    for (int mt = 0; mt < M_TILES; ++mt) {
+        int m0 = mt * 16 + group_id;
+        int m1 = m0 + 8;
+        s_acc[warp][m0][c0] = d0[mt];
+        s_acc[warp][m0][c0 + 1] = d1[mt];
+        s_acc[warp][m1][c0] = d2[mt];
+        s_acc[warp][m1][c0 + 1] = d3[mt];
+    }
+    __syncthreads();
+
+    int total = M_TILES * 128;
+    for (int idx = t; idx < total; idx += 256) {
+        int mr = idx >> 3;
+        int ec = idx & 7;
+        int ge = e0 + ec;
+        if (mr < M && ge < n_experts) {
+            float v = s_acc[0][mr][ec] + s_acc[1][mr][ec] + s_acc[2][mr][ec] + s_acc[3][mr][ec]
+                    + s_acc[4][mr][ec] + s_acc[5][mr][ec] + s_acc[6][mr][ec] + s_acc[7][mr][ec];
+            float sp = (v > 20.0f) ? v : log1pf(expf(v));
+            float sc = sqrtf(fmaxf(sp, 0.0f));
+            size_t off = (size_t)mr * n_experts + ge;
+            raw_scores[off] = sc;
+            sel_scores[off] = sc + (gate_bias ? gate_bias[ge] : 0.0f);
+        }
+    }
+}
+
 __global__ __launch_bounds__(256)
 void mhc_coeff_proj_24_8tok_k(
     const float* __restrict__ streams,
@@ -667,6 +756,12 @@ void rad_cuda_moe_route_sqrtsoftplus(
     if (M >= 48 && (D % 16) == 0) {
         dim3 g1((n_experts + 63) / 64, (M + 15) / 16);
         moe_gate_logits_mma_f16_k<<<g1, 256, 0, stream>>>(x, gate_w, gate_bias, raw_scores, sel_scores, M, n_experts, D);
+    } else if (M >= 33 && (D % 16) == 0) {
+        moe_gate_logits_mma_smallm_f16_k<3><<<(n_experts + 7) / 8, 256, 0, stream>>>(x, gate_w, gate_bias, raw_scores, sel_scores, M, n_experts, D);
+    } else if (M >= 17 && (D % 16) == 0) {
+        moe_gate_logits_mma_smallm_f16_k<2><<<(n_experts + 7) / 8, 256, 0, stream>>>(x, gate_w, gate_bias, raw_scores, sel_scores, M, n_experts, D);
+    } else if (M >= 2 && (D % 16) == 0) {
+        moe_gate_logits_mma_smallm_f16_k<1><<<(n_experts + 7) / 8, 256, 0, stream>>>(x, gate_w, gate_bias, raw_scores, sel_scores, M, n_experts, D);
     } else {
         dim3 g1(n_experts, M);
         moe_gate_logits_f16_k<<<g1, 256, 0, stream>>>(x, gate_w, gate_bias, raw_scores, sel_scores, n_experts, D);
@@ -859,7 +954,7 @@ void rad_cuda_mhc_sinkhorn_pre_coeff_rmsnorm(
     mhc_sinkhorn_mix_pre_rmsnorm_f16_k<<<M, 256, 0, stream>>>(
         streams, branch_out, peer_branch_out, h_coeff, prev_pre, norm_w, normed_out, D, sinkhorn_iters, rms_eps, hc_eps
     );
-    if (M >= 384) {
+    if (M >= 64) {
         mhc_coeff_proj_24_8tok_k<<<(M + 7) / 8, 256, 0, stream>>>(streams, hc_fn, hc_base, hc_scale, h_coeff, next_pre, M, D * 4, rms_eps, hc_eps);
     } else if (M >= 32) {
         mhc_coeff_proj_24_k<<<M, 256, 0, stream>>>(streams, hc_fn, hc_base, hc_scale, h_coeff, next_pre, D * 4, rms_eps, hc_eps);
@@ -902,7 +997,7 @@ void rad_cuda_mhc_coeff_proj_only(
     float hc_eps,
     cudaStream_t stream
 ) {
-    if (M >= 384) {
+    if (M >= 64) {
         mhc_coeff_proj_24_8tok_k<<<(M + 7) / 8, 256, 0, stream>>>(streams, hc_fn, hc_base, hc_scale, h_coeff, next_pre, M, D * 4, rms_eps, hc_eps);
     } else if (M >= 32) {
         mhc_coeff_proj_24_k<<<M, 256, 0, stream>>>(streams, hc_fn, hc_base, hc_scale, h_coeff, next_pre, D * 4, rms_eps, hc_eps);
@@ -928,7 +1023,7 @@ void rad_cuda_mhc_pre_coeff_rmsnorm(
     float hc_eps,
     cudaStream_t stream
 ) {
-    if (M >= 384) {
+    if (M >= 64) {
         mhc_coeff_proj_24_8tok_k<<<(M + 7) / 8, 256, 0, stream>>>(streams, hc_fn, hc_base, hc_scale, h_coeff, next_pre, M, D * 4, rms_eps, hc_eps);
     } else if (M >= 32) {
         mhc_coeff_proj_24_k<<<M, 256, 0, stream>>>(streams, hc_fn, hc_base, hc_scale, h_coeff, next_pre, D * 4, rms_eps, hc_eps);
@@ -967,7 +1062,7 @@ void rad_cuda_mhc_pre_and_coeff(
     float hc_eps,
     cudaStream_t stream
 ) {
-    if (M >= 384) {
+    if (M >= 64) {
         mhc_coeff_proj_24_8tok_k<<<(M + 7) / 8, 256, 0, stream>>>(streams, hc_fn, hc_base, hc_scale, h_coeff, next_pre, M, D * 4, rms_eps, hc_eps);
     } else if (M >= 32) {
         mhc_coeff_proj_24_k<<<M, 256, 0, stream>>>(streams, hc_fn, hc_base, hc_scale, h_coeff, next_pre, D * 4, rms_eps, hc_eps);

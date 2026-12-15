@@ -854,6 +854,140 @@ kernel void mtl_llm_moe_route_topk(
     }
 }
 
+struct MoeRouteGroupParams {
+    int n_exp;
+    int topk;
+    int b_cnt;
+    float scale;
+};
+
+kernel void mtl_llm_moe_route_and_group_256(
+    const device float* logits [[buffer(0)]],
+    device int* d_itop [[buffer(1)]],
+    device float* d_wtop [[buffer(2)]],
+    device int* d_act_exps [[buffer(3)]],
+    device int* d_exp_offsets [[buffer(4)]],
+    device int* d_exp_pairs [[buffer(5)]],
+    device int* d_n_act [[buffer(6)]],
+    constant MoeRouteGroupParams& p [[buffer(7)]],
+    uint tid [[thread_index_in_threadgroup]],
+    uint wid [[simdgroup_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]]
+) {
+    threadgroup atomic_int s_cnt[256];
+    threadgroup atomic_int s_pos[256];
+    threadgroup int sm_itop[8][8];
+    threadgroup float sm_vtop[8][8];
+    threadgroup int sm_wa[8];
+    threadgroup int sm_wo[8];
+    atomic_store_explicit(&s_cnt[tid], 0, memory_order_relaxed);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (int(wid) < p.b_cnt) {
+        const device float* lr = logits + ulong(wid) * ulong(p.n_exp);
+        float s0 = (int(lane) + 0 < p.n_exp) ? lr[lane + 0] : -1e30f;
+        float s1 = (int(lane) + 32 < p.n_exp) ? lr[lane + 32] : -1e30f;
+        float s2 = (int(lane) + 64 < p.n_exp) ? lr[lane + 64] : -1e30f;
+        float s3 = (int(lane) + 96 < p.n_exp) ? lr[lane + 96] : -1e30f;
+        float s4 = (int(lane) + 128 < p.n_exp) ? lr[lane + 128] : -1e30f;
+        float s5 = (int(lane) + 160 < p.n_exp) ? lr[lane + 160] : -1e30f;
+        float s6 = (int(lane) + 192 < p.n_exp) ? lr[lane + 192] : -1e30f;
+        float s7 = (int(lane) + 224 < p.n_exp) ? lr[lane + 224] : -1e30f;
+        for (int k = 0; k < p.topk; ++k) {
+            float lv = s0; int li = int(lane);
+            if (s1 > lv) { lv = s1; li = int(lane) + 32; }
+            if (s2 > lv) { lv = s2; li = int(lane) + 64; }
+            if (s3 > lv) { lv = s3; li = int(lane) + 96; }
+            if (s4 > lv) { lv = s4; li = int(lane) + 128; }
+            if (s5 > lv) { lv = s5; li = int(lane) + 160; }
+            if (s6 > lv) { lv = s6; li = int(lane) + 192; }
+            if (s7 > lv) { lv = s7; li = int(lane) + 224; }
+            float bv = lv; int bi = li;
+            for (ushort off = 16; off > 0; off >>= 1) {
+                float ov = simd_shuffle_xor(bv, off);
+                int oi = simd_shuffle_xor(bi, off);
+                if (ov > bv || (ov == bv && oi < bi)) { bv = ov; bi = oi; }
+            }
+            if (int(lane) == (bi & 31)) {
+                int wj = bi >> 5;
+                if (wj == 0) s0 = -1e30f;
+                else if (wj == 1) s1 = -1e30f;
+                else if (wj == 2) s2 = -1e30f;
+                else if (wj == 3) s3 = -1e30f;
+                else if (wj == 4) s4 = -1e30f;
+                else if (wj == 5) s5 = -1e30f;
+                else if (wj == 6) s6 = -1e30f;
+                else if (wj == 7) s7 = -1e30f;
+            }
+            if (lane == 0) {
+                sm_itop[wid][k] = bi;
+                sm_vtop[wid][k] = bv;
+                if (bi >= 0 && bi < p.n_exp) {
+                    atomic_fetch_add_explicit(&s_cnt[bi], 1, memory_order_relaxed);
+                }
+            }
+        }
+        simdgroup_barrier(mem_flags::mem_threadgroup);
+        float m0 = sm_vtop[wid][0];
+        float ev = (int(lane) < p.topk) ? exp(sm_vtop[wid][lane] - m0) : 0.0f;
+        float ssum = ev;
+        for (ushort off = 4; off > 0; off >>= 1) ssum += simd_shuffle_xor(ssum, off);
+        float inv = (ssum > 0.0f) ? (p.scale / ssum) : p.scale;
+        if (int(lane) < p.topk) {
+            ulong ob = ulong(wid) * ulong(p.topk) + ulong(lane);
+            d_itop[ob] = sm_itop[wid][lane];
+            d_wtop[ob] = ev * inv;
+        }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    int c = (int(tid) < p.n_exp) ? atomic_load_explicit(&s_cnt[tid], memory_order_relaxed) : 0;
+    int act = (c > 0) ? 1 : 0;
+    int p_act = act;
+    int p_off = c;
+    for (ushort off = 1; off < 32; off <<= 1) {
+        int va = simd_shuffle_up(p_act, off);
+        int vo = simd_shuffle_up(p_off, off);
+        if (lane >= off) { p_act += va; p_off += vo; }
+    }
+    if (lane == 31) {
+        sm_wa[wid] = p_act;
+        sm_wo[wid] = p_off;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (tid == 0) {
+        int sa = 0;
+        int so = 0;
+        for (int w = 0; w < 8; ++w) {
+            int ta = sm_wa[w];
+            int to = sm_wo[w];
+            sm_wa[w] = sa;
+            sm_wo[w] = so;
+            sa += ta;
+            so += to;
+        }
+        d_exp_offsets[sa] = so;
+        d_n_act[0] = sa;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (act != 0) {
+        int na_i = sm_wa[wid] + p_act - 1;
+        int of_i = sm_wo[wid] + p_off - c;
+        d_act_exps[na_i] = int(tid);
+        d_exp_offsets[na_i] = of_i;
+        atomic_store_explicit(&s_pos[tid], of_i, memory_order_relaxed);
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    int total_pairs = p.b_cnt * p.topk;
+    if (int(tid) < total_pairs) {
+        int t = int(tid) / p.topk;
+        int k = int(tid) - t * p.topk;
+        int e = sm_itop[t][k];
+        if (e >= 0 && e < p.n_exp) {
+            int dst = atomic_fetch_add_explicit(&s_pos[e], 1, memory_order_relaxed);
+            d_exp_pairs[dst] = int(tid);
+        }
+    }
+}
+
 kernel void mtl_llm_moe_gu_act_q4_0(
     const device uchar* w_gate_exps [[buffer(0)]],
     const device uchar* w_up_exps [[buffer(1)]],

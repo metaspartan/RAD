@@ -4,6 +4,7 @@ use rad_cuda::CudaStream;
 extern "C" {
     pub fn rad_cuda_moe_init_meta();
     pub fn rad_cuda_fp4_moe_init_meta();
+    pub fn rad_cuda_exl3_cublas_warmup(stream: CudaStream);
 
     pub fn rad_cuda_wht128_pre_mul_f16(
         x: *const c_void,

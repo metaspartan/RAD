@@ -2,6 +2,23 @@
 
 All notable changes to RAD are documented in this file.
 
+## [v0.84.0]
+
+### Added & Improved
+- **DeepSeek-V4.1-Flash-1214 (`rad-dsv41`) CUDA Kernel Optimizations on 2× DGX Spark (`sm_121a`)** (`kernels/cuda/rad_exl3_mma.cu`, `rad_dsv41_router.cu`, `rad_dsv41_fp8.cu`, `rad_exl3_prefill.cu`, `crates/rad-dsv41/src/{cuda_ops,engine,multi}.rs`):
+  - Hoisted non-power-of-2 integer divisions out of the inner `K` loops in grouped EXL3 MoE (`exl3_moe_mma_w13_grouped_m16_k` and `exl3_moe_mma_grouped_m16_mul1_k`), precomputed `s_mrs[16]`, and split `compute_x1_wht`/`compute_x3_wht` to overlap WHT128 with `cp.async` weight loads while eliminating 40 `__syncthreads()` barriers per CTA (**2.11× faster MoE** at `M=11`: `652 us → 309 us`, full 40-layer forward `48.7 ms → 36.4 ms`, **1.34× faster**).
+  - Added split-K Tensor Core `moe_gate_logits_mma_smallm_f16_k<M_TILES>` (`M_TILES=1,2,3` for `2 ≤ M ≤ 47`) reading `gate_w` once across 48 CTAs and lowered the `mhc_coeff_proj_24_8tok_k` dispatch threshold to `M ≥ 64`.
+  - Fused `blk_max` reduction into `int2_g64_mma_m16_f16_k`'s epilogue (removing the separate `head_screen_blkmax_k` kernel pass), expanded 2-bit `head_screen` (`head_proj`) up to `M ≤ 32`, and wired it into `step_batch`, `step_batch_last`, `step_multi`, and `prefill_multi`.
+  - Added load-time `rad_cuda_exl3_cublas_warmup()` to eliminate the ~330 ms first-prefill cuBLAS lazy cubin stall (**10.0× faster first prefill** at `M=2048`: `14,905 ms → 1,497 ms`, `1,368 tok/s`).
+  - Verified live on **2× NVIDIA DGX Spark (`TP=2`, ConnectX-7 RoCE v2, `1M` ctx, OpenUncensored overlay, DSpark MTP + Vision)**: `code_edit_256` **`70.4 tok/s`**, `py_alg_256` **`67.4 tok/s`**, `rust_lru_512` **`59.4 tok/s`**, multi-user `B=4` **`140.9 agg tok/s`** (`35.2 tok/s/user`), and `B=8` **`204.6 agg tok/s`** (`25.6 tok/s/user`, **+35% vs `v0.82.0`**).
+- **Universal Multi-Format `rad weightdojo` Converter (`convert` / `quantize` / `repack` / `inspect` / `verify`)** (`crates/rad-core/src/weights/weightdojo_fmt.rs`, `weightdojo.rs`, `crates/rad-serve/src/weightdojo_cmd.rs`):
+  - Expanded `rad weightdojo` from EXL3-only to a universal pure-Rust converter across **18 output formats**: `exl3`, GGUF v3 (`q8_0`, `q4_0`, `q4_k`, `q4_k_m`, `q5_k`, `q5_k_m`, `q6_k`, `q2_k`, `iq4_nl`, `f16`, `bf16`, `f32`), and Safetensors (`fp8` UE8M0, `nvfp4`, `mlx4`, `mlx8`, `st_bf16`, `st_f16`).
+  - Supports cross-container conversion (`HF Safetensors ↔ GGUF`, `GGUF → GGUF`, `GGUF → EXL3/FP8/NVFP4/MLX`), mixed-precision overrides (`--expert-format`, `--dense-format`, `--head-format`, `--embd-format`, `--keep-names`), full GGUF v3 metadata & tokenizer synthesis from HF `config.json`/`tokenizer.json` (or passthrough from GGUF inputs), and universal `inspect` + `verify` across all supported formats.
+- **Zero-Stub Kernel Parity Across Metal & CPU + Windows CPU & CI Fixes** (`kernels/metal/rad_q4hc_moe.metal`, `rad_ops_q4hc_moe.mm`, `kernels/cpu/rad_ops_cpu_llm.cpp`, `rad_ops_cpu_stubs.cpp`, `crates/rad-hip/build.rs`, `.github/workflows/ci.yml`):
+  - **Metal**: Implemented fused `mtl_llm_moe_route_and_group_256` and wired `rad_llm_moe_route_and_group` (replacing previous stub).
+  - **CPU**: Implemented 21 previously stubbed kernels in `rad_ops_cpu_llm.cpp`: `rad_llm_cap_pack_f32`, `rad_llm_cap_gather_f32`, Vision ViT (`rad_vit_attn_f32`, `rad_vit_merge_2x2`), all 11 3D generation kernels (`rad_3d_gelu`, `rad_3d_layernorm_adaln`, `rad_3d_qk_rmsnorm_rope3d`, `rad_3d_rope2d`, `rad_3d_sparse_gather`, `rad_3d_sparse_conv3d`, `rad_3d_varlen_attn`, `rad_3d_conv3d_dense`, `rad_3d_channel_ln_silu`, `rad_3d_pixel_shuffle3d`, `rad_3d_strided_gated_add`), and all 6 native EXL3 int8 kernels (`rad_llm_exl3_i8_supported` now returns `1`, `rad_llm_gemm_exl3_i8`, `rad_llm_moe_exl3_i8_{gu_act,dn,fused}_grouped`, `rad_llm_shexp_exl3_i8`).
+  - **Build & CI**: Fixed `crates/rad-hip/build.rs` so `RAD_BACKEND=cpu` on Windows links `kernels/cpu/rad_ops.lib` instead of `amdhip64.lib`, and set `RAD_OPS_LIB` in `.github/workflows/ci.yml` `rust-check` so universal Linux unit tests run against the freshly built CPU backend.
+
 ## [v0.83.0]
 
 ### Added & Improved

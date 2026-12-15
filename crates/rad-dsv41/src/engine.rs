@@ -304,7 +304,7 @@ impl Dsv41Engine {
             let w_q2 = CudaBuf::new(head.n * (head.k / 4)).map_err(CudaFail)?;
             let s_q2 = CudaBuf::new(head.n * (head.k / 64) * 2).map_err(CudaFail)?;
             let n_blks = head.n / 128;
-            let meta = CudaBuf::new((16 * n_blks + 1024 + 16) * 4).map_err(CudaFail)?;
+            let meta = CudaBuf::new((32 * n_blks + 1024 + 16) * 4).map_err(CudaFail)?;
             unsafe {
                 cuda_ops::rad_cuda_exl3_to_int2_g64(
                     head.trellis.ptr,
@@ -327,6 +327,7 @@ impl Dsv41Engine {
         unsafe {
             cuda_ops::rad_cuda_moe_init_meta();
             cuda_ops::rad_cuda_fp4_moe_init_meta();
+            cuda_ops::rad_cuda_exl3_cublas_warmup(std::ptr::null_mut());
         }
         comm.set_nodelay(true);
         let n_heads_local = tc.num_attention_heads / world;
@@ -474,13 +475,13 @@ impl Dsv41Engine {
     }
 
     pub(crate) unsafe fn head_proj(&self, x: *const c_void, y: *mut c_void, m: i32, stream: CudaStream) {
-        if m >= 1 && m <= 16 {
+        if m >= 1 && m <= 32 {
             if let Some((ref w_q2, ref s_q2, ref meta)) = self.head_screen {
                 let n_blks = (self.head.n / 128) as i32;
-                let top_per_m = if m <= 6 { 10 } else { 6 };
+                let top_per_m = if m <= 6 { 10 } else if m <= 16 { 6 } else { 4 };
                 let max_act = (m * top_per_m).min(n_blks);
                 let blk_max = meta.ptr;
-                let act_ptr = (meta.ptr as *mut u8).add(16 * (n_blks as usize) * 4) as *mut c_void;
+                let act_ptr = (meta.ptr as *mut u8).add(32 * (n_blks as usize) * 4) as *mut c_void;
                 let nact_ptr = (act_ptr as *mut u8).add(1024 * 4) as *mut c_void;
                 cuda_ops::rad_cuda_int2_g64_screen_f16(
                     x, w_q2.ptr, s_q2.ptr, y, blk_max, act_ptr, nact_ptr,
@@ -1450,7 +1451,7 @@ impl Dsv41Engine {
                                 self.enqueue_update_mtp_aux(mtp, m as i32, start_pos, d_sp, self.aux_stream.stream);
                             }
                         }
-                        self.exl3_proj(self.d_normed.ptr, &self.head, self.d_logits.ptr, m as i32, 0, gs);
+                        self.head_proj(self.d_normed.ptr, self.d_logits.ptr, m as i32, gs);
                         cuda_ops::rad_cuda_argmax_f16(
                             self.d_logits.ptr,
                             self.d_arg_vals.ptr,
@@ -1478,7 +1479,7 @@ impl Dsv41Engine {
                         self.enqueue_update_mtp_aux(mtp, m as i32, start_pos, std::ptr::null(), self.aux_stream.stream);
                     }
                 }
-                self.exl3_proj(self.d_normed.ptr, &self.head, self.d_logits.ptr, m as i32, 0, stream);
+                self.head_proj(self.d_normed.ptr, self.d_logits.ptr, m as i32, stream);
                 cuda_ops::rad_cuda_argmax_f16(
                     self.d_logits.ptr,
                     self.d_arg_vals.ptr,
@@ -1521,7 +1522,7 @@ impl Dsv41Engine {
                 }
             }
             let head_in = (self.d_normed.ptr as *const u8).add(last * d * 2) as *const c_void;
-            self.exl3_proj(head_in, &self.head, self.d_logits.ptr, 1, 0, stream);
+            self.head_proj(head_in, self.d_logits.ptr, 1, stream);
             cuda_ops::rad_cuda_argmax_f16(
                 self.d_logits.ptr,
                 self.d_arg_vals.ptr,
@@ -1725,13 +1726,13 @@ impl Dsv41Engine {
                 .and_then(|s| s.parse::<f32>().ok())
                 .unwrap_or(0.14f32)
         });
-        let draft_blk_ms = if self.draft_head.is_some() || self.head_screen.is_some() { 4.4f32 } else { 5.4f32 };
+        let draft_blk_ms = if self.draft_head.is_some() || self.head_screen.is_some() { 3.8f32 } else { 4.8f32 };
         let ver_ms_at = |m_len: usize| -> f32 {
             match m_len {
-                0..=6 => 39.0f32,
-                7..=11 => 50.0f32,
-                12..=16 => 58.0f32,
-                _ => 66.0f32,
+                0..=6 => 34.5f32,
+                7..=11 => 38.5f32,
+                12..=16 => 41.5f32,
+                _ => 47.0f32,
             }
         };
         let mut p_cum = 1.0f32;

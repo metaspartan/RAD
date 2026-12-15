@@ -348,7 +348,20 @@ int rad_llm_moe_route_topk(hipStream_t s, const float* logits, const float* bias
     return 0;
 }
 
-extern "C" int rad_llm_moe_route_and_group(hipStream_t, const float*, int*, float*, int*, int*, int*, int*, int, int, int, float) { return 1; }
+struct MoeRouteGroupParamsHost { int n_exp; int topk; int b_cnt; float scale; };
+
+extern "C" int rad_llm_moe_route_and_group(
+    hipStream_t s, const float* logits,
+    int* d_itop, float* d_wtop,
+    int* d_act_exps, int* d_exp_offsets, int* d_exp_pairs, int* d_n_act,
+    int n_exp, int topk, int b, float scale
+) {
+    if (b < 1 || b > 8 || n_exp < 1 || n_exp > 256 || topk < 1 || topk > 8) return 1;
+    const void* bufs[7] = {logits, d_itop, d_wtop, d_act_exps, d_exp_offsets, d_exp_pairs, d_n_act};
+    MoeRouteGroupParamsHost p{n_exp, topk, b, scale};
+    rad_mtl_dispatch(s, "mtl_llm_moe_route_and_group_256", 1, 1, 1, 256, 1, 1, bufs, 7, &p, sizeof(p));
+    return 0;
+}
 
 struct NaxMoeGuParamsHost { int n_ff; int k_dim; int topk; int b_cnt; int act_kind; int x_is_f16; };
 struct NaxMoeGuGrpParamsHost { int n_ff; int k_dim; int topk; int act_kind; int x_is_f16; };

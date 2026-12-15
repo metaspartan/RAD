@@ -1,31 +1,43 @@
 use anyhow::{anyhow, Result};
 use rad_core::weights::weightdojo::{
-    codebook_name, inspect_model, parse_codebook, quantize_model_exl3, verify_exl3_against_ref,
-    WeightDojoConfig,
+    codebook_name, convert_model, inspect_any, parse_codebook, parse_weight_format,
+    verify_any_against_ref, WeightDojoConfig, WeightFormat,
 };
 use std::path::PathBuf;
 
 fn print_weightdojo_usage() {
-    println!("RAD WeightDojo - Native EXL3 trellis quantizer, repacker, and verifier");
+    println!("RAD WeightDojo - Universal native quantizer, converter, repacker, and verifier");
     println!();
     println!("USAGE:");
-    println!("  rad weightdojo quantize <INPUT> -o <OUT_DIR> [OPTIONS]");
-    println!("  rad weightdojo repack   <INPUT> -o <OUT_DIR> [OPTIONS]");
+    println!("  rad weightdojo convert  <INPUT> -o <OUT> -f <FORMAT> [OPTIONS]");
+    println!("  rad weightdojo quantize <INPUT> -o <OUT> [-f <FORMAT>] [OPTIONS]");
+    println!("  rad weightdojo repack   <INPUT> -o <OUT> [OPTIONS]");
     println!("  rad weightdojo inspect  <MODEL_PATH>");
     println!("  rad weightdojo verify   <REF_MODEL> <QUANT_MODEL> [--max-tensors N]");
     println!();
+    println!("FORMATS (-f / --format):");
+    println!("  GGUF v3      : q8_0, q4_0, q4_k, q4_k_m, q5_k, q5_k_m, q6_k, q2_k, iq4_nl, f16, bf16, f32");
+    println!("  Safetensors  : exl3 (default), fp8 (ue8m0), nvfp4, mlx4, mlx8, st_bf16, st_f16");
+    println!("  Inputs       : Safetensors (BF16/F16/F32/FP8/NVFP4/MLX/EXL3) or GGUF (any GGML type)");
+    println!();
     println!("OPTIONS:");
-    println!("  -o, --out <DIR>             Output safetensors directory");
-    println!("  -b, --bits <F>              Default EXL3 bits/weight (2.0..8.0, default 4.0)");
-    println!("      --expert-bits <F>       Override BPW for MoE routed experts (.experts.)");
-    println!("      --dense-bits <F>        Override BPW for dense attention/MLP layers");
-    println!("      --head-bits <F>         Override BPW for lm_head / head (default max(8.0, bits))");
+    println!("  -o, --out <PATH>            Output file (.gguf) or directory (safetensors / gguf)");
+    println!("  -f, --format <FMT>          Target weight format (default exl3, or inferred from .gguf)");
+    println!("      --expert-format <FMT>   Override GGUF format for MoE routed experts");
+    println!("      --dense-format <FMT>    Override GGUF format for dense attention/MLP layers");
+    println!("      --head-format <FMT>     Override GGUF format for lm_head / output");
+    println!("      --embd-format <FMT>     Override GGUF format for token embeddings");
+    println!("      --keep-names            Preserve input tensor names across GGUF/HF conversion");
+    println!("  -b, --bits <F>              EXL3 default bits/weight (2.0..8.0, default 4.0)");
+    println!("      --expert-bits <F>       EXL3 override BPW for MoE routed experts (.experts.)");
+    println!("      --dense-bits <F>        EXL3 override BPW for dense attention/MLP layers");
+    println!("      --head-bits <F>         EXL3 override BPW for lm_head / head (default max(8.0, bits))");
     println!("      --codebook <NAME>       EXL3 codebook: mcg (default), mul1, int8, 3inst");
-    println!("      --adaptive-eb           Bump edge layers (0, 1, L-2, L-1) to higher BPW");
-    println!("      --beam <N>              Viterbi trellis beam width (8..1024, default 64)");
-    println!("      --overlay <PATH>        Apply safetensors overlay before quantizing/repacking");
-    println!("      --only-overlay          Only re-quantize tensors touched by --overlay");
-    println!("      --max-shard-gb <F>      Max output shard size in GB (default 4.5)");
+    println!("      --adaptive-eb           EXL3 bump edge layers (0, 1, L-2, L-1) to higher BPW");
+    println!("      --beam <N>              EXL3 Viterbi trellis beam width (8..1024, default 64)");
+    println!("      --overlay <PATH>        Apply safetensors overlay before quantizing/converting");
+    println!("      --only-overlay          EXL3 only re-quantize tensors touched by --overlay");
+    println!("      --max-shard-gb <F>      Max output safetensors shard size in GB (default 4.5)");
     println!("      --threads <N>           CPU worker threads");
     println!("      --max-tensors <N>       Limit tensors checked in verify (0 = all)");
 }
@@ -34,6 +46,7 @@ fn parse_quant_opts(args: &[String]) -> Result<(PathBuf, PathBuf, WeightDojoConf
     let mut cfg = WeightDojoConfig::default();
     let mut input: Option<PathBuf> = None;
     let mut output: Option<PathBuf> = None;
+    let mut explicit_fmt = false;
     let mut i = 0usize;
     while i < args.len() {
         match args[i].as_str() {
@@ -43,7 +56,39 @@ fn parse_quant_opts(args: &[String]) -> Result<(PathBuf, PathBuf, WeightDojoConf
             }
             "-o" | "--out" | "--output" => {
                 i += 1;
-                output = Some(PathBuf::from(args.get(i).ok_or_else(|| anyhow!("missing output dir"))?));
+                output = Some(PathBuf::from(args.get(i).ok_or_else(|| anyhow!("missing output path"))?));
+            }
+            "-f" | "--format" | "--quant" | "--type" => {
+                i += 1;
+                cfg.format = parse_weight_format(args.get(i).ok_or_else(|| anyhow!("missing --format"))?)?;
+                explicit_fmt = true;
+            }
+            "--expert-format" => {
+                i += 1;
+                cfg.expert_format = Some(parse_weight_format(
+                    args.get(i).ok_or_else(|| anyhow!("missing --expert-format"))?,
+                )?);
+            }
+            "--dense-format" => {
+                i += 1;
+                cfg.dense_format = Some(parse_weight_format(
+                    args.get(i).ok_or_else(|| anyhow!("missing --dense-format"))?,
+                )?);
+            }
+            "--head-format" => {
+                i += 1;
+                cfg.head_format = Some(parse_weight_format(
+                    args.get(i).ok_or_else(|| anyhow!("missing --head-format"))?,
+                )?);
+            }
+            "--embd-format" => {
+                i += 1;
+                cfg.embd_format = Some(parse_weight_format(
+                    args.get(i).ok_or_else(|| anyhow!("missing --embd-format"))?,
+                )?);
+            }
+            "--keep-names" => {
+                cfg.keep_names = true;
             }
             "-b" | "--bits" | "--bpw" => {
                 i += 1;
@@ -102,7 +147,16 @@ fn parse_quant_opts(args: &[String]) -> Result<(PathBuf, PathBuf, WeightDojoConf
         i += 1;
     }
     let inp = input.ok_or_else(|| anyhow!("missing input model path (run `rad weightdojo --help`)"))?;
-    let out = output.ok_or_else(|| anyhow!("missing output directory `-o <OUT_DIR>`"))?;
+    let out = output.ok_or_else(|| anyhow!("missing output path `-o <OUT>`"))?;
+    if !explicit_fmt
+        && out
+            .extension()
+            .and_then(|s| s.to_str())
+            .map(|e| e.eq_ignore_ascii_case("gguf"))
+            .unwrap_or(false)
+    {
+        cfg.format = WeightFormat::GgufQ4KM;
+    }
     Ok((inp, out, cfg))
 }
 
@@ -117,25 +171,39 @@ pub(crate) fn run_weightdojo_cmd(args: &[String]) -> Result<()> {
     }
     let rest = &args[1..];
     match sub {
-        "quantize" | "quant" | "q" | "repack" | "convert" => {
+        "quantize" | "quant" | "q" | "repack" | "convert" | "export" => {
             if rest.iter().any(|s| s == "-h" || s == "--help") {
                 print_weightdojo_usage();
                 return Ok(());
             }
             let (inp, out, cfg) = parse_quant_opts(rest)?;
-            println!(
-                "[weightdojo] {sub}: {} -> {} (codebook={}, bits={:.2}, expert={:?}, dense={:?}, head={:?}, beam={}, threads={})",
-                inp.display(),
-                out.display(),
-                codebook_name(cfg.codebook),
-                cfg.default_bits,
-                cfg.expert_bits,
-                cfg.dense_bits,
-                cfg.head_bits,
-                cfg.beam_width,
-                cfg.threads,
-            );
-            let st = quantize_model_exl3(&inp, &out, &cfg)?;
+            if cfg.format == WeightFormat::Exl3 {
+                println!(
+                    "[weightdojo] {sub}: {} -> {} (format=exl3, codebook={}, bits={:.2}, expert={:?}, dense={:?}, head={:?}, beam={}, threads={})",
+                    inp.display(),
+                    out.display(),
+                    codebook_name(cfg.codebook),
+                    cfg.default_bits,
+                    cfg.expert_bits,
+                    cfg.dense_bits,
+                    cfg.head_bits,
+                    cfg.beam_width,
+                    cfg.threads,
+                );
+            } else {
+                println!(
+                    "[weightdojo] {sub}: {} -> {} (format={}, expert={:?}, dense={:?}, head={:?}, embd={:?}, threads={})",
+                    inp.display(),
+                    out.display(),
+                    cfg.format.name(),
+                    cfg.expert_format.map(|f| f.name()),
+                    cfg.dense_format.map(|f| f.name()),
+                    cfg.head_format.map(|f| f.name()),
+                    cfg.embd_format.map(|f| f.name()),
+                    cfg.threads,
+                );
+            }
+            let st = convert_model(&inp, &out, &cfg)?;
             let ratio = if st.total_output_bytes > 0 {
                 st.total_input_bytes as f64 / st.total_output_bytes as f64
             } else {
@@ -160,21 +228,21 @@ pub(crate) fn run_weightdojo_cmd(args: &[String]) -> Result<()> {
                 .iter()
                 .find(|s| !s.starts_with('-'))
                 .ok_or_else(|| anyhow!("usage: rad weightdojo inspect <MODEL_PATH>"))?;
-            let rep = inspect_model(std::path::Path::new(path))?;
+            let rep = inspect_any(std::path::Path::new(path))?;
             println!(
-                "[weightdojo] inspect {} | tensors={} exl3_matrices={} dense_matrices={} total={:.2} GB",
+                "[weightdojo] inspect {} | {} | arch={} | tensors={} total={:.2} GB",
                 path,
+                rep.container,
+                rep.architecture,
                 rep.total_tensors,
-                rep.exl3_matrices,
-                rep.dense_matrices,
                 rep.total_bytes as f64 / 1e9
             );
             for (cat, (cnt, sz)) in &rep.categories {
                 println!("  {:18}: {:6} tensors  {:7.2} GB", cat, cnt, *sz as f64 / 1e9);
             }
-            if !rep.codebooks.is_empty() {
-                println!("  codebooks: {:?}", rep.codebooks);
-                println!("  bpw_hist : {:?}", rep.bpw_hist);
+            println!("  dtypes   : {:?}", rep.dtype_hist);
+            if rep.exl3_matrices > 0 {
+                println!("  exl3     : {} matrices | codebooks={:?} | bpw={:?}", rep.exl3_matrices, rep.codebooks, rep.bpw_hist);
             }
             Ok(())
         }
@@ -196,7 +264,7 @@ pub(crate) fn run_weightdojo_cmd(args: &[String]) -> Result<()> {
             if pos.len() < 2 {
                 return Err(anyhow!("usage: rad weightdojo verify <REF_MODEL> <QUANT_MODEL> [--max-tensors N]"));
             }
-            let rep = verify_exl3_against_ref(
+            let rep = verify_any_against_ref(
                 std::path::Path::new(pos[0]),
                 std::path::Path::new(pos[1]),
                 max_tensors,

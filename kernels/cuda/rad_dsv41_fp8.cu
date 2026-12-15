@@ -1440,6 +1440,7 @@ void int2_g64_mma_m16_f16_k(
     const uint8_t* __restrict__ w_q2,
     const half* __restrict__ s_q2,
     half* __restrict__ y,
+    float* __restrict__ blk_max,
     int M,
     int K,
     int N
@@ -1536,6 +1537,36 @@ void int2_g64_mma_m16_f16_k(
     if (m0 < M && col1 + 1 < N) *reinterpret_cast<half2*>(y + (size_t)m0 * N + col1) = __floats2half2_rn(c1[0], c1[1]);
     if (m1 < M && col0 + 1 < N) *reinterpret_cast<half2*>(y + (size_t)m1 * N + col0) = __floats2half2_rn(c0[2], c0[3]);
     if (m1 < M && col1 + 1 < N) *reinterpret_cast<half2*>(y + (size_t)m1 * N + col1) = __floats2half2_rn(c1[2], c1[3]);
+    if (blk_max != nullptr) {
+        float rm0 = -1e30f;
+        float rm1 = -1e30f;
+        if (col0 + 1 < N) {
+            rm0 = fmaxf(c0[0], c0[1]);
+            rm1 = fmaxf(c0[2], c0[3]);
+        }
+        if (col1 + 1 < N) {
+            rm0 = fmaxf(rm0, fmaxf(c1[0], c1[1]));
+            rm1 = fmaxf(rm1, fmaxf(c1[2], c1[3]));
+        }
+        rm0 = fmaxf(rm0, __shfl_xor_sync(0xFFFFFFFFu, rm0, 1));
+        rm0 = fmaxf(rm0, __shfl_xor_sync(0xFFFFFFFFu, rm0, 2));
+        rm1 = fmaxf(rm1, __shfl_xor_sync(0xFFFFFFFFu, rm1, 1));
+        rm1 = fmaxf(rm1, __shfl_xor_sync(0xFFFFFFFFu, rm1, 2));
+        __shared__ float s_bmax[16][8];
+        if (tid_in_grp == 0) {
+            s_bmax[group_id][warp] = rm0;
+            s_bmax[group_id + 8][warp] = rm1;
+        }
+        __syncthreads();
+        if (t < 16) {
+            int mr = m_base + t;
+            if (mr < M) {
+                float bm = fmaxf(fmaxf(fmaxf(s_bmax[t][0], s_bmax[t][1]), fmaxf(s_bmax[t][2], s_bmax[t][3])),
+                                 fmaxf(fmaxf(s_bmax[t][4], s_bmax[t][5]), fmaxf(s_bmax[t][6], s_bmax[t][7])));
+                blk_max[(size_t)mr * n_blocks + blockIdx.x] = bm;
+            }
+        }
+    }
 }
 
 __global__ __launch_bounds__(128)
@@ -1640,8 +1671,7 @@ void rad_cuda_int2_g64_screen_f16(
 ) {
     int n_blocks = N / 128;
     dim3 grid(n_blocks, (M + 15) / 16);
-    int2_g64_mma_m16_f16_k<<<grid, 256, 0, stream>>>(x_in, w_q2, s_q2, logits_out, M, K, N);
-    head_screen_blkmax_k<<<dim3(n_blocks, M), 128, 0, stream>>>(logits_out, blk_max_scratch, M, N, n_blocks);
+    int2_g64_mma_m16_f16_k<<<grid, 256, 0, stream>>>(x_in, w_q2, s_q2, logits_out, blk_max_scratch, M, K, N);
     head_screen_select_nblks_k<<<1, 256, 0, stream>>>(blk_max_scratch, active_nblks, d_n_act, M, n_blocks, top_per_m, max_act);
 }
 

@@ -413,6 +413,25 @@ static cublasHandle_t get_cublas_handle(cudaStream_t stream) {
 
 extern "C" {
 
+void rad_cuda_exl3_cublas_warmup(cudaStream_t stream) {
+    cublasHandle_t h = get_cublas_handle(stream);
+    half* tmp = nullptr;
+    if (cudaMalloc(&tmp, 3 * 128 * 128 * sizeof(half)) == cudaSuccess) {
+        cudaMemsetAsync(tmp, 0, 3 * 128 * 128 * sizeof(half), stream);
+        float alpha = 1.0f;
+        float beta = 0.0f;
+        cublasGemmEx(
+            h, CUBLAS_OP_T, CUBLAS_OP_N, 128, 128, 128,
+            &alpha, tmp, CUDA_R_16F, 128,
+            tmp + 128 * 128, CUDA_R_16F, 128,
+            &beta, tmp + 2 * 128 * 128, CUDA_R_16F, 128,
+            CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP
+        );
+        cudaStreamSynchronize(stream);
+        cudaFree(tmp);
+    }
+}
+
 void rad_cuda_exl3_cublas_f16(
     const half* x_in,
     const uint16_t* trellis,

@@ -13,9 +13,19 @@ use crate::weights::exl3::{
     decode_exl3_matrix_f32, decode_state_i8, exl3_meta, fwht128_inplace, has_exl3, Exl3Codebook,
     EXL3_INT8_GRID_STEP, EXL3_INT8_MUL1, EXL3_STD_MCG, EXL3_STD_MUL1,
 };
+pub use crate::weights::weightdojo_fmt::{
+    convert_model, ggml_type_name, inspect_any, parse_weight_format, verify_any_against_ref,
+    UniversalInspectReport, WeightFormat,
+};
 
 #[derive(Debug, Clone)]
 pub struct WeightDojoConfig {
+    pub format: WeightFormat,
+    pub expert_format: Option<WeightFormat>,
+    pub dense_format: Option<WeightFormat>,
+    pub head_format: Option<WeightFormat>,
+    pub embd_format: Option<WeightFormat>,
+    pub keep_names: bool,
     pub default_bits: f32,
     pub expert_bits: Option<f32>,
     pub dense_bits: Option<f32>,
@@ -36,6 +46,12 @@ impl Default for WeightDojoConfig {
             .unwrap_or(4)
             .clamp(1, 32);
         Self {
+            format: WeightFormat::Exl3,
+            expert_format: None,
+            dense_format: None,
+            head_format: None,
+            embd_format: None,
+            keep_names: false,
             default_bits: 4.0,
             expert_bits: None,
             dense_bits: None,
@@ -654,7 +670,7 @@ fn fp8_e8m0_to_f32(e: u8) -> f32 {
     f32::from_bits((e as u32) << 23)
 }
 
-fn decode_fp8_ue8m0_to_f32(w_bytes: &[u8], sc_bytes: &[u8], n: usize, k: usize) -> Vec<f32> {
+pub(crate) fn decode_fp8_ue8m0_to_f32(w_bytes: &[u8], sc_bytes: &[u8], n: usize, k: usize) -> Vec<f32> {
     let kb = k / 32;
     let mut out = vec![0.0f32; n * k];
     for r in 0..n {
@@ -667,8 +683,12 @@ fn decode_fp8_ue8m0_to_f32(w_bytes: &[u8], sc_bytes: &[u8], n: usize, k: usize) 
     out
 }
 
+pub(crate) fn parse_layer_idx_pub(name: &str) -> Option<usize> {
+    parse_layer_idx(name)
+}
+
 fn parse_layer_idx(name: &str) -> Option<usize> {
-    for marker in [".layers.", "layers."] {
+    for marker in [".layers.", "layers.", "blk."] {
         if let Some(p) = name.find(marker) {
             let rest = &name[p + marker.len()..];
             let num: String = rest.chars().take_while(|c| c.is_ascii_digit()).collect();
@@ -680,7 +700,7 @@ fn parse_layer_idx(name: &str) -> Option<usize> {
     None
 }
 
-fn choose_tensor_bpw(name: &str, cfg: &WeightDojoConfig, max_layer: usize) -> f32 {
+pub(crate) fn choose_tensor_bpw(name: &str, cfg: &WeightDojoConfig, max_layer: usize) -> f32 {
     let is_head = name.contains("lm_head") || name == "head.weight" || name.ends_with(".head.weight") || name == "head";
     let is_expert = name.contains(".experts.");
     let base = if is_head {
@@ -712,12 +732,17 @@ fn choose_tensor_bpw(name: &str, cfg: &WeightDojoConfig, max_layer: usize) -> f3
     base
 }
 
+pub(crate) fn is_quantizable_name_pub(name: &str) -> bool {
+    is_quantizable_name(name)
+}
+
 fn is_quantizable_name(name: &str) -> bool {
     if name.contains("embed_tokens")
         || name.contains("norm")
         || name.contains("bias")
         || name.contains("router")
         || name.contains("gate.weight")
+        || name.contains("gate_inp")
         || name.contains("e_score_correction")
         || name.contains("attn_sink")
         || name.contains("hc_")
@@ -729,6 +754,8 @@ fn is_quantizable_name(name: &str) -> bool {
     true
 }
 
+pub(crate) type ShardedWriterPub = ShardedWriter;
+
 struct PendingTensor {
     name: String,
     dtype: String,
@@ -736,7 +763,7 @@ struct PendingTensor {
     data: Vec<u8>,
 }
 
-struct ShardedWriter {
+pub(crate) struct ShardedWriter {
     out_dir: PathBuf,
     max_shard_bytes: usize,
     pending: Vec<PendingTensor>,
@@ -747,7 +774,7 @@ struct ShardedWriter {
 }
 
 impl ShardedWriter {
-    fn new(out_dir: &Path, max_shard_bytes: usize) -> Result<Self> {
+    pub(crate) fn new(out_dir: &Path, max_shard_bytes: usize) -> Result<Self> {
         fs::create_dir_all(out_dir)?;
         Ok(Self {
             out_dir: out_dir.to_path_buf(),
@@ -760,7 +787,7 @@ impl ShardedWriter {
         })
     }
 
-    fn push(&mut self, name: String, dtype: String, shape: Vec<usize>, data: Vec<u8>) -> Result<()> {
+    pub(crate) fn push(&mut self, name: String, dtype: String, shape: Vec<usize>, data: Vec<u8>) -> Result<()> {
         let len = data.len();
         if !self.pending.is_empty() && self.pending_bytes + len > self.max_shard_bytes {
             self.flush_shard()?;
@@ -814,7 +841,7 @@ impl ShardedWriter {
         Ok(())
     }
 
-    fn finish(mut self) -> Result<u64> {
+    pub(crate) fn finish(mut self) -> Result<u64> {
         self.flush_shard()?;
         let n_shards = self.shard_files.len();
         if n_shards == 1 {
@@ -856,6 +883,10 @@ impl ShardedWriter {
         }
         Ok(self.total_written_bytes)
     }
+}
+
+pub(crate) fn emit_exl3_tensors_pub(writer: &mut ShardedWriter, prefix: &str, enc: EncodedExl3Tensor) -> Result<()> {
+    emit_exl3_tensors(writer, prefix, enc)
 }
 
 fn emit_exl3_tensors(writer: &mut ShardedWriter, prefix: &str, enc: EncodedExl3Tensor) -> Result<()> {

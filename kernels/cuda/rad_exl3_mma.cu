@@ -1204,13 +1204,20 @@ void exl3_moe_mma_grouped_m16_mul1_k(
                 int pid1 = (group_id + 8 < g_len) ? s_pair_ids[group_id + 8] : 0;
                 const half* xr0 = x_per_expert ? (x_in + (size_t)pid0 * K) : (x_in + (size_t)(pid0 / top_k) * K);
                 const half* xr1 = x_per_expert ? (x_in + (size_t)pid1 * K) : (x_in + (size_t)(pid1 / top_k) * K);
+                int sub0 = (t < TOTAL_U4) ? (t / ROW_U4) : 0;
+                int rem0 = (t < TOTAL_U4) ? (t - sub0 * ROW_U4) : 0;
+                int sub1 = (t + 256 < TOTAL_U4) ? ((t + 256) / ROW_U4) : 0;
+                int rem1 = (t + 256 < TOTAL_U4) ? ((t + 256) - sub1 * ROW_U4) : 0;
                 auto load_k4 = [&](int kt0, int buf) {
-                    #pragma unroll
-                    for (int idx = t; idx < TOTAL_U4; idx += 256) {
-                        int sub = idx / ROW_U4;
-                        int rem = idx - sub * ROW_U4;
-                        const uint4* src = reinterpret_cast<const uint4*>(trellis + ((size_t)(kt0 + sub) * N_tiles + n_blk * 8) * PACKED_U16) + rem;
-                        mma_cp_async_16(&smem.s_p4[buf][sub][rem], src);
+                    if (t < TOTAL_U4) {
+                        const uint4* src0 = reinterpret_cast<const uint4*>(trellis + ((size_t)(kt0 + sub0) * N_tiles + n_blk * 8) * PACKED_U16) + rem0;
+                        mma_cp_async_16(&smem.s_p4[buf][sub0][rem0], src0);
+                    }
+                    if constexpr (TOTAL_U4 > 256) {
+                        if (t + 256 < TOTAL_U4) {
+                            const uint4* src1 = reinterpret_cast<const uint4*>(trellis + ((size_t)(kt0 + sub1) * N_tiles + n_blk * 8) * PACKED_U16) + rem1;
+                            mma_cp_async_16(&smem.s_p4[buf][sub1][rem1], src1);
+                        }
                     }
                     mma_cp_async_commit();
                 };
@@ -1420,8 +1427,11 @@ void exl3_moe_mma_w13_grouped_m16_k(
         } ep;
     } smem;
     __shared__ int s_pair_ids[16];
+    __shared__ int s_mrs[16];
     if (t < g_len) {
-        s_pair_ids[t] = sorted_pairs[g_off + t];
+        int pid = sorted_pairs[g_off + t];
+        s_pair_ids[t] = pid;
+        s_mrs[t] = pid / top_k;
     }
     __syncthreads();
 
@@ -1435,29 +1445,33 @@ void exl3_moe_mma_w13_grouped_m16_k(
     int k_off0 = tid_in_grp * 2;
     int k_off1 = k_off0 + 8;
 
+    int sub0 = (t < TOTAL_U4) ? (t / ROW_U4) : 0;
+    int rem0 = (t < TOTAL_U4) ? (t - sub0 * ROW_U4) : 0;
+    int sub1 = (t + 256 < TOTAL_U4) ? ((t + 256) / ROW_U4) : 0;
+    int rem1 = (t + 256 < TOTAL_U4) ? ((t + 256) - sub1 * ROW_U4) : 0;
+
     auto load_trel = [&](const uint16_t* tr, int kt0, int buf) {
-        #pragma unroll
-        for (int idx = t; idx < TOTAL_U4; idx += 256) {
-            int sub = idx / ROW_U4;
-            int rem = idx - sub * ROW_U4;
-            const uint4* src = reinterpret_cast<const uint4*>(tr + ((size_t)(kt0 + sub) * N_tiles + n_blk * 8) * PACKED_U16) + rem;
-            mma_cp_async_16(&smem.k.s_packed[buf][sub][rem], src);
+        if (t < TOTAL_U4) {
+            const uint4* src0 = reinterpret_cast<const uint4*>(tr + ((size_t)(kt0 + sub0) * N_tiles + n_blk * 8) * PACKED_U16) + rem0;
+            mma_cp_async_16(&smem.k.s_packed[buf][sub0][rem0], src0);
+        }
+        if constexpr (TOTAL_U4 > 256) {
+            if (t + 256 < TOTAL_U4) {
+                const uint4* src1 = reinterpret_cast<const uint4*>(tr + ((size_t)(kt0 + sub1) * N_tiles + n_blk * 8) * PACKED_U16) + rem1;
+                mma_cp_async_16(&smem.k.s_packed[buf][sub1][rem1], src1);
+            }
         }
         mma_cp_async_commit();
     };
 
-    auto compute_x_wht = [&](int kb_idx) {
+    auto compute_x1_wht = [&](int kb_idx) {
         int kb = kb_idx * 128;
         int base = kb + lane * 4;
         uint2 sq1 = __ldg(reinterpret_cast<const uint2*>(suh1 + base));
         float2 s1_01 = __half22float2(*reinterpret_cast<const half2*>(&sq1.x));
         float2 s1_23 = __half22float2(*reinterpret_cast<const half2*>(&sq1.y));
-        uint2 sq3 = __ldg(reinterpret_cast<const uint2*>(suh3 + base));
-        float2 s3_01 = __half22float2(*reinterpret_cast<const half2*>(&sq3.x));
-        float2 s3_23 = __half22float2(*reinterpret_cast<const half2*>(&sq3.y));
         for (int r = warp; r < g_len; r += 8) {
-            int pid = s_pair_ids[r];
-            int mr = pid / top_k;
+            int mr = s_mrs[r];
             uint2 xq = __ldg(reinterpret_cast<const uint2*>(x_in + (size_t)mr * K + base));
             float2 x01 = __half22float2(*reinterpret_cast<const half2*>(&xq.x));
             float2 x23 = __half22float2(*reinterpret_cast<const half2*>(&xq.y));
@@ -1465,6 +1479,20 @@ void exl3_moe_mma_w13_grouped_m16_k(
             mma_warp_wht128_f32(v0, v1, v2, v3, lane, wht_scale);
             half2 h01 = __float22half2_rn(make_float2(v0, v1)), h23 = __float22half2_rn(make_float2(v2, v3));
             *reinterpret_cast<uint2*>(&smem.k.s_x1[r][lane * 4]) = make_uint2(*reinterpret_cast<const uint32_t*>(&h01), *reinterpret_cast<const uint32_t*>(&h23));
+        }
+    };
+
+    auto compute_x3_wht = [&](int kb_idx) {
+        int kb = kb_idx * 128;
+        int base = kb + lane * 4;
+        uint2 sq3 = __ldg(reinterpret_cast<const uint2*>(suh3 + base));
+        float2 s3_01 = __half22float2(*reinterpret_cast<const half2*>(&sq3.x));
+        float2 s3_23 = __half22float2(*reinterpret_cast<const half2*>(&sq3.y));
+        for (int r = warp; r < g_len; r += 8) {
+            int mr = s_mrs[r];
+            uint2 xq = __ldg(reinterpret_cast<const uint2*>(x_in + (size_t)mr * K + base));
+            float2 x01 = __half22float2(*reinterpret_cast<const half2*>(&xq.x));
+            float2 x23 = __half22float2(*reinterpret_cast<const half2*>(&xq.y));
             float w0 = x01.x * s3_01.x, w1 = x01.y * s3_01.y, w2 = x23.x * s3_23.x, w3 = x23.y * s3_23.y;
             mma_warp_wht128_f32(w0, w1, w2, w3, lane, wht_scale);
             half2 k01 = __float22half2_rn(make_float2(w0, w1)), k23 = __float22half2_rn(make_float2(w2, w3));
@@ -1474,13 +1502,14 @@ void exl3_moe_mma_w13_grouped_m16_k(
 
     if (K_blocks128 > 0) {
         load_trel(trel1, 0, 0);
-        compute_x_wht(0);
+        compute_x1_wht(0);
         mma_cp_async_wait0();
         __syncthreads();
     }
 
     for (int kb_idx = 0; kb_idx < K_blocks128; ++kb_idx) {
         load_trel(trel3, kb_idx * 8, 1);
+        compute_x3_wht(kb_idx);
         #pragma unroll 2
         for (int sub = 0; sub < 8; ++sub) {
             const uint32_t* wp = reinterpret_cast<const uint32_t*>(&smem.k.s_packed[0][sub][warp * HALVES]);
@@ -1497,6 +1526,7 @@ void exl3_moe_mma_w13_grouped_m16_k(
 
         if (kb_idx + 1 < K_blocks128) {
             load_trel(trel1, (kb_idx + 1) * 8, 0);
+            compute_x1_wht(kb_idx + 1);
         }
         #pragma unroll 2
         for (int sub = 0; sub < 8; ++sub) {
@@ -1510,8 +1540,6 @@ void exl3_moe_mma_w13_grouped_m16_k(
             mma_m16n8k16_f32(u10, u11, u12, u13, a0, a1, a2, a3, b10, b11);
         }
         if (kb_idx + 1 < K_blocks128) {
-            __syncthreads();
-            compute_x_wht(kb_idx + 1);
             mma_cp_async_wait0();
             __syncthreads();
         }

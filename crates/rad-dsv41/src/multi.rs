@@ -467,7 +467,7 @@ impl Dsv41Engine {
                                 self.enqueue_update_mtp_multi_aux(mtp, mi, slot_ctx as i32, self.aux_stream.stream);
                             }
                         }
-                        self.exl3_proj(self.d_normed.ptr, &self.head, self.d_logits.ptr, mi, 0, gs);
+                        self.head_proj(self.d_normed.ptr, self.d_logits.ptr, mi, gs);
                         cuda_ops::rad_cuda_argmax_f16(
                             self.d_logits.ptr,
                             self.d_arg_vals.ptr,
@@ -495,7 +495,7 @@ impl Dsv41Engine {
                         self.enqueue_update_mtp_multi_aux(mtp, mi, slot_ctx as i32, self.aux_stream.stream);
                     }
                 }
-                self.exl3_proj(self.d_normed.ptr, &self.head, self.d_logits.ptr, mi, 0, stream);
+                self.head_proj(self.d_normed.ptr, self.d_logits.ptr, mi, stream);
                 cuda_ops::rad_cuda_argmax_f16(
                     self.d_logits.ptr,
                     self.d_arg_vals.ptr,
@@ -556,7 +556,7 @@ impl Dsv41Engine {
                 d as i32,
                 stream,
             );
-            self.exl3_proj(self.d_branch_out.ptr, &self.head, self.d_logits.ptr, n_out as i32, 0, stream);
+            self.head_proj(self.d_branch_out.ptr, self.d_logits.ptr, n_out as i32, stream);
             cuda_ops::rad_cuda_argmax_f16(
                 self.d_logits.ptr,
                 self.d_arg_vals.ptr,
