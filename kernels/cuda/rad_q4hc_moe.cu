@@ -442,7 +442,16 @@ extern "C" __global__ void rad_llm_moe_route_topk_k(
     __shared__ float sm[8];
     __shared__ float s_prob[1024];
     __shared__ float s_score[1024];
-    if (use_sigmoid) {
+    if (use_sigmoid == 2) {
+        for (int i = tid; i < n_exp; i += 256) {
+            float v = lr[i];
+            float sp = (v > 20.0f) ? v : log1pf(expf(v));
+            float p = sqrtf(fmaxf(sp, 0.0f));
+            s_prob[i] = p;
+            s_score[i] = bias ? (p + bias[i]) : p;
+        }
+        __syncthreads();
+    } else if (use_sigmoid) {
         for (int i = tid; i < n_exp; i += 256) {
             float p = 1.0f / (1.0f + expf(-lr[i]));
             s_prob[i] = p;
@@ -600,10 +609,17 @@ extern "C" __global__ void rad_llm_moe_gu_act_q4_0_k(
     if (tid < 32) {
         float g = sm_g[tid];
         float u = sm_u[tid];
-        float act = (act_kind == 1)
-            ? (0.5f * g * (1.0f + tanhf(0.7978845608f * (g + 0.044715f * g * g * g))))
-            : (g / (1.0f + expf(-g)));
-        float y = (row_base + tid < n_ff) ? (act * u) : 0.0f;
+        float yv;
+        if (act_kind == 3) {
+            float gc = fminf(g, 10.0f);
+            float uc = fminf(fmaxf(u, -10.0f), 10.0f);
+            yv = (gc / (1.0f + expf(-gc))) * uc;
+        } else if (act_kind == 1) {
+            yv = 0.5f * g * (1.0f + tanhf(0.7978845608f * (g + 0.044715f * g * g * g))) * u;
+        } else {
+            yv = (g / (1.0f + expf(-g))) * u;
+        }
+        float y = (row_base + tid < n_ff) ? yv : 0.0f;
         int ff_nblk = n_ff >> 5;
         qm_store_q8_1_warp(act_q8 + (size_t)pair * ff_nblk + n_tile, y, tid);
     }
@@ -837,8 +853,17 @@ extern "C" __global__ void rad_llm_moe_gu_act_grouped_smallb_q4_0_k(
         __syncthreads();
         if (wid < cnt) {
             float g = sm_g[wid][lane], u = sm_u[wid][lane];
-            float act = (act_kind == 1) ? (0.5f * g * (1.0f + tanhf(0.7978845608f * (g + 0.044715f * g * g * g)))) : (g / (1.0f + expf(-g)));
-            qm_store_q8_1_warp(act_q8 + (size_t)(wid == 0 ? pr0 : pr1) * ff_nblk + n_tile, (row_base + lane < n_ff) ? (act * u) : 0.0f, lane);
+            float yv;
+            if (act_kind == 3) {
+                float gc = fminf(g, 10.0f);
+                float uc = fminf(fmaxf(u, -10.0f), 10.0f);
+                yv = (gc / (1.0f + expf(-gc))) * uc;
+            } else if (act_kind == 1) {
+                yv = 0.5f * g * (1.0f + tanhf(0.7978845608f * (g + 0.044715f * g * g * g))) * u;
+            } else {
+                yv = (g / (1.0f + expf(-g))) * u;
+            }
+            qm_store_q8_1_warp(act_q8 + (size_t)(wid == 0 ? pr0 : pr1) * ff_nblk + n_tile, (row_base + lane < n_ff) ? yv : 0.0f, lane);
         }
         __syncthreads();
     }
@@ -941,10 +966,17 @@ extern "C" __global__ void rad_llm_moe_gu_act_grouped_q4_0_k(
         if (wid < cnt) {
             float g = sm_g[wid][lane];
             float u = sm_u[wid][lane];
-            float act = (act_kind == 1)
-                ? (0.5f * g * (1.0f + tanhf(0.7978845608f * (g + 0.044715f * g * g * g))))
-                : (g / (1.0f + expf(-g)));
-            float y = (row_base + lane < n_ff) ? (act * u) : 0.0f;
+            float yv;
+            if (act_kind == 3) {
+                float gc = fminf(g, 10.0f);
+                float uc = fminf(fmaxf(u, -10.0f), 10.0f);
+                yv = (gc / (1.0f + expf(-gc))) * uc;
+            } else if (act_kind == 1) {
+                yv = 0.5f * g * (1.0f + tanhf(0.7978845608f * (g + 0.044715f * g * g * g))) * u;
+            } else {
+                yv = (g / (1.0f + expf(-g))) * u;
+            }
+            float y = (row_base + lane < n_ff) ? yv : 0.0f;
             qm_store_q8_1_warp(act_q8 + (size_t)pairs[wid] * ff_nblk + n_tile, y, lane);
         }
         __syncthreads();
@@ -1992,6 +2024,456 @@ int rad_llm_shared_gate_res_hc_inject_group_rmsnorm_q8(void* s_v, const float* n
     }
     rad_cu_invalidate_xi8(q8_out); rad_cu_set_hc_norm_f16(nullptr);
     rad_llm_shared_gate_res_hc_inject_group_rmsnorm_q8_k<<<dim3(hc_mult, b), dim3(256), 0, s>>>(norm_in, gate_w, sh_out, moe_accum, streams, inject_g, w_next, next_norm_buf, reinterpret_cast<q8_1_blk_qm*>(q8_out), n_embd, hc_mult, b, eps, write_q8); return 0;
+}
+
+}
+
+static __device__ __forceinline__ float dsv41_yarn_angle(int pos, int ri, int rope_dim, float theta, int orig_len, float factor) {
+    float freq = exp2f(-((float)(2 * ri) / (float)rope_dim) * log2f(theta));
+    if (orig_len > 0 && factor > 1.0f) {
+        float orig_ctx = (float)orig_len;
+        float inv_2logt = 0.5f / logf(theta);
+        float low = fmaxf(floorf((float)rope_dim * logf(orig_ctx / (32.0f * 6.2831853f)) * inv_2logt), 0.0f);
+        float high = fminf(ceilf((float)rope_dim * logf(orig_ctx / 6.2831853f) * inv_2logt), (float)(rope_dim - 1));
+        float ramp = fminf(fmaxf(((float)ri - low) / fmaxf(high - low, 0.001f), 0.0f), 1.0f);
+        freq = (freq / factor) * ramp + freq * (1.0f - ramp);
+    }
+    return (float)pos * freq;
+}
+
+__global__ void dsv41_mhc_pre_mix_k(
+    const float* __restrict__ streams,
+    float* __restrict__ h_coeff,
+    const float* __restrict__ hc_base,
+    const float* __restrict__ hc_scale,
+    const float* __restrict__ prev_pre,
+    const float* __restrict__ norm_w,
+    float* __restrict__ next_pre,
+    float* __restrict__ norm_out,
+    int d,
+    float rms_eps,
+    float hc_eps
+) {
+    int mr = blockIdx.x;
+    int tid = threadIdx.x;
+    int d4 = d * 4;
+    const float* sr = streams + (size_t)mr * d4;
+    __shared__ float sm[8];
+    __shared__ float s_pre[4];
+
+    float ss4 = 0.0f;
+    for (int i = tid; i < d4; i += 256) {
+        float v = sr[i];
+        ss4 = fmaf(v, v, ss4);
+    }
+    float rsq4 = rsqrtf(qm_block_sum256(ss4, sm) / (float)d4 + rms_eps);
+    if (tid < 24) {
+        int sc_idx = (tid < 4) ? 0 : ((tid < 8) ? 1 : 2);
+        float val = (h_coeff[(size_t)mr * 24 + tid] * rsq4) * hc_scale[sc_idx] + hc_base[tid];
+        h_coeff[(size_t)mr * 24 + tid] = val;
+        if (tid < 4 && next_pre) {
+            next_pre[(size_t)mr * 4 + tid] = 1.0f / (1.0f + expf(-val)) + hc_eps;
+        }
+    }
+    if (tid < 4) {
+        s_pre[tid] = prev_pre ? prev_pre[(size_t)mr * 4 + tid] : ((tid == 0) ? 1.0f : 0.0f);
+    }
+    __syncthreads();
+    float p0 = s_pre[0], p1 = s_pre[1], p2 = s_pre[2], p3 = s_pre[3];
+    float* yo = norm_out + (size_t)mr * d;
+    float ss = 0.0f;
+    for (int i = tid; i < d; i += 256) {
+        float v = p0 * sr[i] + p1 * sr[d + i] + p2 * sr[2 * d + i] + p3 * sr[3 * d + i];
+        yo[i] = v;
+        ss = fmaf(v, v, ss);
+    }
+    float inv = rsqrtf(qm_block_sum256(ss, sm) / (float)d + rms_eps);
+    for (int i = tid; i < d; i += 256) {
+        yo[i] = yo[i] * inv * norm_w[i];
+    }
+}
+
+__global__ void dsv41_mhc_sinkhorn_mix_k(
+    float* __restrict__ streams,
+    float* __restrict__ branch_io,
+    const float* __restrict__ h_coeff,
+    int d,
+    int sinkhorn_iters,
+    float hc_eps
+) {
+    int mr = blockIdx.y;
+    int tid = threadIdx.x;
+    int i = blockIdx.x * blockDim.x + tid;
+    float* sr = streams + (size_t)mr * 4 * d;
+    if (sinkhorn_iters < 0) {
+        if (i < d) {
+            float v = branch_io[(size_t)mr * d + i];
+            sr[i] = v; sr[d + i] = v; sr[2 * d + i] = v; sr[3 * d + i] = v;
+        }
+        return;
+    }
+    if (sinkhorn_iters == 0) {
+        if (i < d) {
+            branch_io[(size_t)mr * d + i] = 0.25f * (sr[i] + sr[d + i] + sr[2 * d + i] + sr[3 * d + i]);
+        }
+        return;
+    }
+    __shared__ float s_post[4];
+    __shared__ float s_res[16];
+    if (tid == 0) {
+        const float* hc = h_coeff + (size_t)mr * 24;
+        for (int k = 0; k < 4; ++k) s_post[k] = 2.0f / (1.0f + expf(-hc[4 + k]));
+        float m[4][4];
+        for (int r = 0; r < 4; ++r) {
+            float rmax = hc[8 + r * 4];
+            for (int c = 1; c < 4; ++c) rmax = fmaxf(rmax, hc[8 + r * 4 + c]);
+            float rs = 0.0f;
+            for (int c = 0; c < 4; ++c) { m[r][c] = expf(hc[8 + r * 4 + c] - rmax); rs += m[r][c]; }
+            float inv = 1.0f / rs;
+            for (int c = 0; c < 4; ++c) m[r][c] = m[r][c] * inv + hc_eps;
+        }
+        for (int c = 0; c < 4; ++c) {
+            float inv = 1.0f / (m[0][c] + m[1][c] + m[2][c] + m[3][c] + hc_eps);
+            for (int r = 0; r < 4; ++r) m[r][c] *= inv;
+        }
+        for (int it = 1; it < sinkhorn_iters; ++it) {
+            for (int r = 0; r < 4; ++r) {
+                float inv = 1.0f / (m[r][0] + m[r][1] + m[r][2] + m[r][3] + hc_eps);
+                for (int c = 0; c < 4; ++c) m[r][c] *= inv;
+            }
+            for (int c = 0; c < 4; ++c) {
+                float inv = 1.0f / (m[0][c] + m[1][c] + m[2][c] + m[3][c] + hc_eps);
+                for (int r = 0; r < 4; ++r) m[r][c] *= inv;
+            }
+        }
+        for (int r = 0; r < 4; ++r)
+            for (int c = 0; c < 4; ++c)
+                s_res[r * 4 + c] = m[r][c];
+    }
+    __syncthreads();
+    if (i < d) {
+        float x0 = sr[i], x1 = sr[d + i], x2 = sr[2 * d + i], x3 = sr[3 * d + i];
+        float b = branch_io[(size_t)mr * d + i];
+        for (int r = 0; r < 4; ++r) {
+            sr[r * d + i] = s_res[r] * x0 + s_res[4 + r] * x1 + s_res[8 + r] * x2 + s_res[12 + r] * x3 + s_post[r] * b;
+        }
+    }
+}
+
+__global__ void dsv41_engram_gate_k(
+    float* __restrict__ streams,
+    const float* __restrict__ kv,
+    const float* __restrict__ gate_w,
+    int d,
+    float rms_eps
+) {
+    int r = blockIdx.x;
+    int mr = blockIdx.y;
+    int tid = threadIdx.x;
+    float* sr = streams + ((size_t)mr * 4 + r) * d;
+    const float* kr = kv + ((size_t)mr * 5 + r) * d;
+    const float* vr = kv + ((size_t)mr * 5 + 4) * d;
+    const float* gw = gate_w + (size_t)r * d;
+    __shared__ float sm[8];
+    float qss = 0.0f, kss = 0.0f;
+    for (int i = tid; i < d; i += 256) {
+        float qv = sr[i], kvv = kr[i];
+        qss = fmaf(qv, qv, qss);
+        kss = fmaf(kvv, kvv, kss);
+    }
+    float qinv = rsqrtf(qm_block_sum256(qss, sm) / (float)d + rms_eps);
+    float kinv = rsqrtf(qm_block_sum256(kss, sm) / (float)d + rms_eps);
+    float dot = 0.0f;
+    for (int i = tid; i < d; i += 256) {
+        dot = fmaf((sr[i] * qinv) * (kr[i] * kinv), gw[i], dot);
+    }
+    float sc = qm_block_sum256(dot, sm) * rsqrtf((float)d);
+    float sc_s = copysignf(sqrtf(fmaxf(fabsf(sc), 1e-6f)), sc);
+    float gate = 1.0f / (1.0f + expf(-sc_s));
+    for (int i = tid; i < d; i += 256) {
+        sr[i] += gate * vr[i];
+    }
+}
+
+__global__ void dsv41_q_rope_k(
+    float* __restrict__ q,
+    int n_head, int head_dim, int rope_dim, int start_pos,
+    float rope_theta, int yarn_orig, float yarn_factor
+) {
+    int h = blockIdx.x;
+    int mr = blockIdx.y;
+    int ri = threadIdx.x;
+    int half_r = rope_dim >> 1;
+    if (ri >= half_r) return;
+    int roff = head_dim - rope_dim;
+    float* qh = q + ((size_t)mr * n_head + h) * head_dim + roff;
+    float ang = dsv41_yarn_angle(start_pos + mr, ri, rope_dim, rope_theta, yarn_orig, yarn_factor);
+    float sn, cs;
+    sincosf(ang, &sn, &cs);
+    float x0 = qh[2 * ri], x1 = qh[2 * ri + 1];
+    qh[2 * ri] = x0 * cs - x1 * sn;
+    qh[2 * ri + 1] = x0 * sn + x1 * cs;
+}
+
+__global__ void dsv41_kv_norm_rope_store_k(
+    const float* __restrict__ kv_in,
+    const float* __restrict__ norm_w,
+    __half* __restrict__ k_dst,
+    int head_dim, int rope_dim, int start_pos, int ring,
+    float rope_theta, int yarn_orig, float yarn_factor, float rms_eps
+) {
+    int mr = blockIdx.x;
+    int tid = threadIdx.x;
+    const float* xi = kv_in + (size_t)mr * head_dim;
+    __shared__ float sv[512];
+    __shared__ float sm[8];
+    float ss = 0.0f;
+    for (int i = tid; i < head_dim; i += 256) {
+        float v = xi[i];
+        sv[i] = v;
+        ss = fmaf(v, v, ss);
+    }
+    float inv = rsqrtf(qm_block_sum256(ss, sm) / (float)head_dim + rms_eps);
+    for (int i = tid; i < head_dim; i += 256) sv[i] = sv[i] * inv * norm_w[i];
+    __syncthreads();
+    int half_r = rope_dim >> 1;
+    int roff = head_dim - rope_dim;
+    if (tid < half_r) {
+        float ang = dsv41_yarn_angle(start_pos + mr, tid, rope_dim, rope_theta, yarn_orig, yarn_factor);
+        float sn, cs;
+        sincosf(ang, &sn, &cs);
+        float x0 = sv[roff + 2 * tid], x1 = sv[roff + 2 * tid + 1];
+        sv[roff + 2 * tid] = x0 * cs - x1 * sn;
+        sv[roff + 2 * tid + 1] = x0 * sn + x1 * cs;
+    }
+    __syncthreads();
+    int p = (ring > 0) ? ((start_pos + mr) % ring) : (start_pos + mr);
+    __half* dst = k_dst + (size_t)p * head_dim;
+    for (int i = tid; i < head_dim; i += 256) dst[i] = __float2half(sv[i]);
+}
+
+__global__ void dsv41_raw_scatter_f16_k(
+    const float* __restrict__ raw_kv,
+    const float* __restrict__ raw_gate,
+    __half* __restrict__ dst_kv,
+    __half* __restrict__ dst_gate,
+    int head_dim, int start_pos, int ring
+) {
+    int mr = blockIdx.x;
+    int tid = threadIdx.x;
+    int p = (start_pos + mr) % ring;
+    const float* rk = raw_kv + (size_t)mr * head_dim;
+    const float* rg = raw_gate + (size_t)mr * head_dim;
+    __half* dk = dst_kv + (size_t)p * head_dim;
+    __half* dg = dst_gate + (size_t)p * head_dim;
+    for (int i = tid; i < head_dim; i += 256) {
+        dk[i] = __float2half(rk[i]);
+        dg[i] = __float2half(rg[i]);
+    }
+}
+
+__global__ void dsv41_csa2_pair_k(
+    const __half* __restrict__ raw_kv,
+    const __half* __restrict__ raw_gate,
+    const float* __restrict__ norm_w,
+    __half* __restrict__ comp_out,
+    int c_start, int raw_ring, int head_dim, int rope_dim,
+    float rope_theta, int yarn_orig, float yarn_factor, float rms_eps
+) {
+    int c = c_start + blockIdx.x;
+    int tid = threadIdx.x;
+    int r0 = (2 * c) % raw_ring;
+    int r1 = (2 * c + 1) % raw_ring;
+    const __half* k0 = raw_kv + (size_t)r0 * head_dim;
+    const __half* k1 = raw_kv + (size_t)r1 * head_dim;
+    const __half* g0 = raw_gate + (size_t)r0 * head_dim;
+    const __half* g1 = raw_gate + (size_t)r1 * head_dim;
+    __shared__ float sv[512];
+    __shared__ float sm[8];
+    float ss = 0.0f;
+    for (int i = tid; i < head_dim; i += 256) {
+        float sc0 = __half2float(g0[i]);
+        float sc1 = __half2float(g1[i]);
+        float mx = fmaxf(sc0, sc1);
+        float e0 = expf(sc0 - mx);
+        float e1 = expf(sc1 - mx);
+        float w0 = e0 / (e0 + e1);
+        float v = w0 * __half2float(k0[i]) + (1.0f - w0) * __half2float(k1[i]);
+        sv[i] = v;
+        ss = fmaf(v, v, ss);
+    }
+    float inv = rsqrtf(qm_block_sum256(ss, sm) / (float)head_dim + rms_eps);
+    for (int i = tid; i < head_dim; i += 256) sv[i] = sv[i] * inv * norm_w[i];
+    __syncthreads();
+    int half_r = rope_dim >> 1;
+    int roff = head_dim - rope_dim;
+    if (tid < half_r) {
+        float ang = dsv41_yarn_angle(2 * c, tid, rope_dim, rope_theta, yarn_orig, yarn_factor);
+        float sn, cs;
+        sincosf(ang, &sn, &cs);
+        float x0 = sv[roff + 2 * tid], x1 = sv[roff + 2 * tid + 1];
+        sv[roff + 2 * tid] = x0 * cs - x1 * sn;
+        sv[roff + 2 * tid + 1] = x0 * sn + x1 * cs;
+    }
+    __syncthreads();
+    __half* dst = comp_out + (size_t)c * head_dim;
+    for (int i = tid; i < head_dim; i += 256) dst[i] = __float2half(sv[i]);
+}
+
+__global__ void dsv41_mqa_attn_k(
+    const float* __restrict__ q,
+    const __half* __restrict__ k_local,
+    const __half* __restrict__ comp_kv,
+    const float* __restrict__ sinks,
+    float* __restrict__ out,
+    int n_head, int head_dim, int rope_dim, int start_pos,
+    int raw_ring, int swa_win, int comp_ratio,
+    float rope_theta, int yarn_orig, float yarn_factor, float scale
+) {
+    int h = blockIdx.x;
+    int mr = blockIdx.y;
+    int tid = threadIdx.x;
+    int seq_len = start_pos + mr + 1;
+    int p_start = (swa_win > 0 && seq_len > swa_win) ? (seq_len - swa_win) : 0;
+    const float* qh = q + ((size_t)mr * n_head + h) * head_dim;
+    __shared__ float sm[8];
+    float q0 = (2 * tid < head_dim) ? qh[2 * tid] : 0.0f;
+    float q1 = (2 * tid + 1 < head_dim) ? qh[2 * tid + 1] : 0.0f;
+    float a0 = 0.0f, a1 = 0.0f;
+    float m_max = sinks ? sinks[h] : -1e30f;
+    float l_sum = sinks ? 1.0f : 0.0f;
+    for (int p = p_start; p < seq_len; ++p) {
+        int pr = p % raw_ring;
+        const __half* kp = k_local + (size_t)pr * head_dim;
+        float k0 = (2 * tid < head_dim) ? __half2float(kp[2 * tid]) : 0.0f;
+        float k1 = (2 * tid + 1 < head_dim) ? __half2float(kp[2 * tid + 1]) : 0.0f;
+        float dot = qm_block_sum256(fmaf(q0, k0, q1 * k1), sm) * scale;
+        float nm = fmaxf(m_max, dot);
+        float alpha = expf(m_max - nm);
+        float beta = expf(dot - nm);
+        l_sum = l_sum * alpha + beta;
+        m_max = nm;
+        a0 = fmaf(a0, alpha, beta * k0);
+        a1 = fmaf(a1, alpha, beta * k1);
+    }
+    if (comp_kv && comp_ratio > 0) {
+        int n_comp = seq_len / comp_ratio;
+        for (int c = 0; c < n_comp; ++c) {
+            const __half* kp = comp_kv + (size_t)c * head_dim;
+            float k0 = (2 * tid < head_dim) ? __half2float(kp[2 * tid]) : 0.0f;
+            float k1 = (2 * tid + 1 < head_dim) ? __half2float(kp[2 * tid + 1]) : 0.0f;
+            float dot = qm_block_sum256(fmaf(q0, k0, q1 * k1), sm) * scale;
+            float nm = fmaxf(m_max, dot);
+            float alpha = expf(m_max - nm);
+            float beta = expf(dot - nm);
+            l_sum = l_sum * alpha + beta;
+            m_max = nm;
+            a0 = fmaf(a0, alpha, beta * k0);
+            a1 = fmaf(a1, alpha, beta * k1);
+        }
+    }
+    float inv = 1.0f / fmaxf(l_sum, 1e-20f);
+    float ox = a0 * inv, oy = a1 * inv;
+    int roff2 = (head_dim - rope_dim) >> 1;
+    if (rope_dim > 0 && tid >= roff2 && (2 * tid + 1) < head_dim) {
+        float ang = dsv41_yarn_angle(start_pos + mr, tid - roff2, rope_dim, rope_theta, yarn_orig, yarn_factor);
+        float sn, cs;
+        sincosf(ang, &sn, &cs);
+        sn = -sn;
+        float rx = ox * cs - oy * sn;
+        float ry = ox * sn + oy * cs;
+        ox = rx; oy = ry;
+    }
+    float* oh = out + ((size_t)mr * n_head + h) * head_dim;
+    if (2 * tid < head_dim) oh[2 * tid] = ox;
+    if (2 * tid + 1 < head_dim) oh[2 * tid + 1] = oy;
+}
+
+extern "C" {
+
+int rad_llm_dsv41_mhc_pre_mix(
+    void* s_v, const float* streams, float* h_coeff, const float* hc_base, const float* hc_scale,
+    const float* prev_pre, const float* norm_w, float* next_pre, float* norm_out,
+    int d, int b, float rms_eps, float hc_eps
+) {
+    dsv41_mhc_pre_mix_k<<<dim3(b), dim3(256), 0, (cudaStream_t)s_v>>>(
+        streams, h_coeff, hc_base, hc_scale, prev_pre, norm_w, next_pre, norm_out, d, rms_eps, hc_eps);
+    return 0;
+}
+
+int rad_llm_dsv41_mhc_sinkhorn_mix(
+    void* s_v, float* streams, float* branch_io, const float* h_coeff,
+    int d, int b, int sinkhorn_iters, float hc_eps
+) {
+    dsv41_mhc_sinkhorn_mix_k<<<dim3((d + 255) / 256, b), dim3(256), 0, (cudaStream_t)s_v>>>(
+        streams, branch_io, h_coeff, d, sinkhorn_iters, hc_eps);
+    return 0;
+}
+
+int rad_llm_dsv41_engram_gate(
+    void* s_v, float* streams, const float* kv, const float* gate_w,
+    int d, int b, float rms_eps
+) {
+    dsv41_engram_gate_k<<<dim3(4, b), dim3(256), 0, (cudaStream_t)s_v>>>(
+        streams, kv, gate_w, d, rms_eps);
+    return 0;
+}
+
+int rad_llm_dsv41_kv_prep(
+    void* s_v, float* q, const float* kv_in, const float* kv_norm_w, uint16_t* k_local_f16,
+    const float* comp_kv_in, const float* comp_gate_in, uint16_t* comp_raw_kv_f16, uint16_t* comp_raw_gate_f16,
+    const float* comp_norm_w, uint16_t* comp_kv_f16,
+    int n_head, int head_dim, int rope_dim, int start_pos, int b, int raw_ring, int comp_ratio,
+    float rope_theta, int yarn_orig, float yarn_factor, float rms_eps
+) {
+    cudaStream_t s = (cudaStream_t)s_v;
+    if (q && rope_dim > 0) {
+        dsv41_q_rope_k<<<dim3(n_head, b), dim3((rope_dim >> 1) > 32 ? (rope_dim >> 1) : 32), 0, s>>>(
+            q, n_head, head_dim, rope_dim, start_pos, rope_theta, yarn_orig, yarn_factor);
+    }
+    if (kv_in && kv_norm_w && k_local_f16) {
+        dsv41_kv_norm_rope_store_k<<<dim3(b), dim3(256), 0, s>>>(
+            kv_in, kv_norm_w, reinterpret_cast<__half*>(k_local_f16),
+            head_dim, rope_dim, start_pos, raw_ring, rope_theta, yarn_orig, yarn_factor, rms_eps);
+    }
+    if (comp_kv_in && comp_norm_w && comp_kv_f16 && comp_ratio > 0) {
+        if (comp_ratio == 1) {
+            dsv41_kv_norm_rope_store_k<<<dim3(b), dim3(256), 0, s>>>(
+                comp_kv_in, comp_norm_w, reinterpret_cast<__half*>(comp_kv_f16),
+                head_dim, rope_dim, start_pos, 0, rope_theta, yarn_orig, yarn_factor, rms_eps);
+        } else if (comp_gate_in && comp_raw_kv_f16 && comp_raw_gate_f16) {
+            dsv41_raw_scatter_f16_k<<<dim3(b), dim3(256), 0, s>>>(
+                comp_kv_in, comp_gate_in,
+                reinterpret_cast<__half*>(comp_raw_kv_f16),
+                reinterpret_cast<__half*>(comp_raw_gate_f16),
+                head_dim, start_pos, raw_ring);
+            int cs = start_pos / 2;
+            int ce = (start_pos + b) / 2;
+            int np = ce - cs;
+            if (np > 0) {
+                dsv41_csa2_pair_k<<<dim3(np), dim3(256), 0, s>>>(
+                    reinterpret_cast<const __half*>(comp_raw_kv_f16),
+                    reinterpret_cast<const __half*>(comp_raw_gate_f16),
+                    comp_norm_w, reinterpret_cast<__half*>(comp_kv_f16),
+                    cs, raw_ring, head_dim, rope_dim, rope_theta, yarn_orig, yarn_factor, rms_eps);
+            }
+        }
+    }
+    return 0;
+}
+
+int rad_llm_dsv41_mqa_attn(
+    void* s_v, const float* q, const uint16_t* k_local_f16, const uint16_t* comp_kv_f16,
+    const float* sinks, float* out,
+    int n_head, int head_dim, int rope_dim, int start_pos, int b, int raw_ring, int swa_win, int comp_ratio,
+    float rope_theta, int yarn_orig, float yarn_factor, float scale
+) {
+    dsv41_mqa_attn_k<<<dim3(n_head, b), dim3(256), 0, (cudaStream_t)s_v>>>(
+        q, reinterpret_cast<const __half*>(k_local_f16),
+        reinterpret_cast<const __half*>(comp_kv_f16),
+        sinks, out, n_head, head_dim, rope_dim, start_pos, raw_ring, swa_win, comp_ratio,
+        rope_theta, yarn_orig, yarn_factor, scale);
+    return 0;
 }
 
 }

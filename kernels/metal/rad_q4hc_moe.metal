@@ -657,7 +657,21 @@ kernel void mtl_llm_moe_route_topk_sg(
         }
         return;
     }
-    if (p.use_sigmoid != 0) {
+    if (p.use_sigmoid == 2) {
+        for (int j = 0; j < n_slots; ++j) {
+            int idx = int(lane) + (j << 5);
+            if (idx < p.n_exp) {
+                float v = lr[idx];
+                float spl = (v > 20.0f) ? v : log(1.0f + exp(v));
+                float pr = sqrt(max(spl, 0.0f));
+                sp[j] = pr;
+                ss[j] = (p.has_bias != 0) ? (pr + bias[idx]) : pr;
+            } else {
+                sp[j] = 0.0f;
+                ss[j] = -1e30f;
+            }
+        }
+    } else if (p.use_sigmoid != 0) {
         for (int j = 0; j < n_slots; ++j) {
             int idx = int(lane) + (j << 5);
             if (idx < p.n_exp) {
@@ -761,7 +775,16 @@ kernel void mtl_llm_moe_route_topk(
     threadgroup float sm[8];
     threadgroup float s_prob[1024];
     threadgroup float s_score[1024];
-    if (p.use_sigmoid != 0) {
+    if (p.use_sigmoid == 2) {
+        for (int i = int(tid); i < p.n_exp; i += 256) {
+            float v = lr[i];
+            float spl = (v > 20.0f) ? v : log(1.0f + exp(v));
+            float pr = sqrt(max(spl, 0.0f));
+            s_prob[i] = pr;
+            s_score[i] = (p.has_bias != 0) ? (pr + bias[i]) : pr;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    } else if (p.use_sigmoid != 0) {
         for (int i = int(tid); i < p.n_exp; i += 256) {
             float pr = 1.0f / (1.0f + exp(-lr[i]));
             s_prob[i] = pr;
@@ -888,10 +911,17 @@ kernel void mtl_llm_moe_gu_act_q4_0(
     if (tid < 32) {
         float g = sm_g[tid];
         float u = sm_u[tid];
-        float act = (p.act_kind == 1)
-            ? (0.5f * g * (1.0f + tanh(0.7978845608f * (g + 0.044715f * g * g * g))))
-            : (g / (1.0f + exp(-g)));
-        float y = (row_base + int(tid) < p.n_ff) ? (act * u) : 0.0f;
+        float yv;
+        if (p.act_kind == 3) {
+            float gc = min(g, 10.0f);
+            float uc = clamp(u, -10.0f, 10.0f);
+            yv = (gc / (1.0f + exp(-gc))) * uc;
+        } else if (p.act_kind == 1) {
+            yv = 0.5f * g * (1.0f + tanh(0.7978845608f * (g + 0.044715f * g * g * g))) * u;
+        } else {
+            yv = (g / (1.0f + exp(-g))) * u;
+        }
+        float y = (row_base + int(tid) < p.n_ff) ? yv : 0.0f;
         float amax = simd_max(fabs(y));
         float d = amax / 127.0f;
         float inv_q = (amax > 0.0f) ? (127.0f / amax) : 0.0f;
@@ -1462,10 +1492,17 @@ kernel void mtl_llm_moe_gu_act_grouped_q4_0(
         if (int(sg) < cnt) {
             float g = sm_g[sg][lane];
             float u = sm_u[sg][lane];
-            float act = (p.act_kind == 1)
-                ? (0.5f * g * (1.0f + tanh(0.7978845608f * (g + 0.044715f * g * g * g))))
-                : (g / (1.0f + exp(-g)));
-            float y = (row_base + int(lane) < p.n_ff) ? (act * u) : 0.0f;
+            float yv;
+            if (p.act_kind == 3) {
+                float gc = min(g, 10.0f);
+                float uc = clamp(u, -10.0f, 10.0f);
+                yv = (gc / (1.0f + exp(-gc))) * uc;
+            } else if (p.act_kind == 1) {
+                yv = 0.5f * g * (1.0f + tanh(0.7978845608f * (g + 0.044715f * g * g * g))) * u;
+            } else {
+                yv = (g / (1.0f + exp(-g))) * u;
+            }
+            float y = (row_base + int(lane) < p.n_ff) ? yv : 0.0f;
             float amax = simd_max(fabs(y));
             float d = amax / 127.0f;
             float inv = (amax > 0.0f) ? (127.0f / amax) : 0.0f;
@@ -1578,10 +1615,17 @@ kernel void mtl_llm_moe_gu_act_grouped_sg_q4_0(
         for (int m = int(sg); m < cnt; m += 4) {
             float g = sm_g[m * 32 + int(lane)] * 256.0f;
             float u = sm_u[m * 32 + int(lane)] * 256.0f;
-            float act = (p.act_kind == 1)
-                ? (0.5f * g * (1.0f + tanh(0.7978845608f * (g + 0.044715f * g * g * g))))
-                : (g / (1.0f + exp(-g)));
-            float y = (row_base + int(lane) < p.n_ff) ? (act * u) : 0.0f;
+            float yv;
+            if (p.act_kind == 3) {
+                float gc = min(g, 10.0f);
+                float uc = clamp(u, -10.0f, 10.0f);
+                yv = (gc / (1.0f + exp(-gc))) * uc;
+            } else if (p.act_kind == 1) {
+                yv = 0.5f * g * (1.0f + tanh(0.7978845608f * (g + 0.044715f * g * g * g))) * u;
+            } else {
+                yv = (g / (1.0f + exp(-g))) * u;
+            }
+            float y = (row_base + int(lane) < p.n_ff) ? yv : 0.0f;
             float amax = simd_max(fabs(y));
             float d = amax / 127.0f;
             float inv = (amax > 0.0f) ? (127.0f / amax) : 0.0f;
@@ -1976,4 +2020,422 @@ kernel void mtl_llm_ple_conv_commit(
     for (int h = 0; h < hist; ++h) {
         conv_state[ulong(h) * ulong(p.hc_dim) + ulong(c)] = ns[h];
     }
+}
+
+struct Dsv41MhcPreParams {
+    int d;
+    int has_prev_pre;
+    int has_next_pre;
+    float rms_eps;
+    float hc_eps;
+};
+
+struct Dsv41MhcMixParams {
+    int d;
+    int sinkhorn_iters;
+    float hc_eps;
+};
+
+struct Dsv41EngramParams {
+    int d;
+    float rms_eps;
+};
+
+struct Dsv41KvPrepParams {
+    int n_head;
+    int head_dim;
+    int rope_dim;
+    int start_pos;
+    int ring;
+    int c_start;
+    float rope_theta;
+    int yarn_orig;
+    float yarn_factor;
+    float rms_eps;
+};
+
+struct Dsv41MqaParams {
+    int n_head;
+    int head_dim;
+    int rope_dim;
+    int start_pos;
+    int raw_ring;
+    int swa_win;
+    int comp_ratio;
+    int has_comp;
+    int has_sinks;
+    float rope_theta;
+    int yarn_orig;
+    float yarn_factor;
+    float scale;
+};
+
+static inline float mtl_dsv41_yarn_angle(int pos, int ri, int rope_dim, float theta, int orig_len, float factor) {
+    float freq = exp2(-((float)(2 * ri) / (float)rope_dim) * log2(theta));
+    if (orig_len > 0 && factor > 1.0f) {
+        float orig_ctx = (float)orig_len;
+        float inv_2logt = 0.5f / log(theta);
+        float low = max(floor((float)rope_dim * log(orig_ctx / (32.0f * 6.2831853f)) * inv_2logt), 0.0f);
+        float high = min(ceil((float)rope_dim * log(orig_ctx / 6.2831853f) * inv_2logt), (float)(rope_dim - 1));
+        float ramp = clamp(((float)ri - low) / max(high - low, 0.001f), 0.0f, 1.0f);
+        freq = (freq / factor) * ramp + freq * (1.0f - ramp);
+    }
+    return (float)pos * freq;
+}
+
+static inline float mtl_dsv41_tg_sum256(float v, threadgroup float* sm, uint tid, uint sg, uint lane) {
+    v = simd_sum(v);
+    if (lane == 0u) sm[sg] = v;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (tid == 0u) {
+        float tot = 0.0f;
+        for (int w = 0; w < 8; ++w) tot += sm[w];
+        sm[0] = tot;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    return sm[0];
+}
+
+kernel void mtl_dsv41_mhc_pre_mix(
+    const device float* streams [[buffer(0)]],
+    device float* h_coeff [[buffer(1)]],
+    const device float* hc_base [[buffer(2)]],
+    const device float* hc_scale [[buffer(3)]],
+    const device float* prev_pre [[buffer(4)]],
+    const device float* norm_w [[buffer(5)]],
+    device float* next_pre [[buffer(6)]],
+    device float* norm_out [[buffer(7)]],
+    constant Dsv41MhcPreParams& p [[buffer(8)]],
+    uint tgid [[threadgroup_position_in_grid]],
+    uint tid [[thread_index_in_threadgroup]],
+    uint sg [[simdgroup_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]]
+) {
+    int mr = int(tgid);
+    int d = p.d;
+    int d4 = d * 4;
+    const device float* sr = streams + ulong(mr) * ulong(d4);
+    threadgroup float sm[8];
+    threadgroup float s_pre[4];
+    float ss4 = 0.0f;
+    for (int i = int(tid); i < d4; i += 256) {
+        float v = sr[i];
+        ss4 = fma(v, v, ss4);
+    }
+    float rsq4 = rsqrt(mtl_dsv41_tg_sum256(ss4, sm, tid, sg, lane) / float(d4) + p.rms_eps);
+    if (int(tid) < 24) {
+        int c = int(tid);
+        int sc_idx = (c < 4) ? 0 : ((c < 8) ? 1 : 2);
+        float val = (h_coeff[ulong(mr) * 24ul + ulong(c)] * rsq4) * hc_scale[sc_idx] + hc_base[c];
+        h_coeff[ulong(mr) * 24ul + ulong(c)] = val;
+        if (c < 4 && p.has_next_pre != 0) {
+            next_pre[ulong(mr) * 4ul + ulong(c)] = 1.0f / (1.0f + exp(-val)) + p.hc_eps;
+        }
+    }
+    if (int(tid) < 4) {
+        s_pre[tid] = (p.has_prev_pre != 0) ? prev_pre[ulong(mr) * 4ul + ulong(tid)] : ((tid == 0u) ? 1.0f : 0.0f);
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    float p0 = s_pre[0], p1 = s_pre[1], p2 = s_pre[2], p3 = s_pre[3];
+    device float* yo = norm_out + ulong(mr) * ulong(d);
+    float ss = 0.0f;
+    for (int i = int(tid); i < d; i += 256) {
+        float v = p0 * sr[i] + p1 * sr[d + i] + p2 * sr[2 * d + i] + p3 * sr[3 * d + i];
+        yo[i] = v;
+        ss = fma(v, v, ss);
+    }
+    float inv = rsqrt(mtl_dsv41_tg_sum256(ss, sm, tid, sg, lane) / float(d) + p.rms_eps);
+    for (int i = int(tid); i < d; i += 256) yo[i] = yo[i] * inv * norm_w[i];
+}
+
+kernel void mtl_dsv41_mhc_sinkhorn_mix(
+    device float* streams [[buffer(0)]],
+    device float* branch_io [[buffer(1)]],
+    const device float* h_coeff [[buffer(2)]],
+    constant Dsv41MhcMixParams& p [[buffer(3)]],
+    uint2 tgid [[threadgroup_position_in_grid]],
+    uint tid [[thread_index_in_threadgroup]]
+) {
+    int mr = int(tgid.y);
+    int i = int(tgid.x) * 256 + int(tid);
+    int d = p.d;
+    device float* sr = streams + ulong(mr) * 4ul * ulong(d);
+    if (p.sinkhorn_iters < 0) {
+        if (i < d) {
+            float v = branch_io[ulong(mr) * ulong(d) + ulong(i)];
+            sr[i] = v; sr[d + i] = v; sr[2 * d + i] = v; sr[3 * d + i] = v;
+        }
+        return;
+    }
+    if (p.sinkhorn_iters == 0) {
+        if (i < d) {
+            branch_io[ulong(mr) * ulong(d) + ulong(i)] = 0.25f * (sr[i] + sr[d + i] + sr[2 * d + i] + sr[3 * d + i]);
+        }
+        return;
+    }
+    threadgroup float s_post[4];
+    threadgroup float s_res[16];
+    if (tid == 0u) {
+        const device float* hc = h_coeff + ulong(mr) * 24ul;
+        for (int k = 0; k < 4; ++k) s_post[k] = 2.0f / (1.0f + exp(-hc[4 + k]));
+        float m[4][4];
+        for (int r = 0; r < 4; ++r) {
+            float rmax = hc[8 + r * 4];
+            for (int c = 1; c < 4; ++c) rmax = max(rmax, hc[8 + r * 4 + c]);
+            float rs = 0.0f;
+            for (int c = 0; c < 4; ++c) { m[r][c] = exp(hc[8 + r * 4 + c] - rmax); rs += m[r][c]; }
+            float inv = 1.0f / rs;
+            for (int c = 0; c < 4; ++c) m[r][c] = m[r][c] * inv + p.hc_eps;
+        }
+        for (int c = 0; c < 4; ++c) {
+            float inv = 1.0f / (m[0][c] + m[1][c] + m[2][c] + m[3][c] + p.hc_eps);
+            for (int r = 0; r < 4; ++r) m[r][c] *= inv;
+        }
+        for (int it = 1; it < p.sinkhorn_iters; ++it) {
+            for (int r = 0; r < 4; ++r) {
+                float inv = 1.0f / (m[r][0] + m[r][1] + m[r][2] + m[r][3] + p.hc_eps);
+                for (int c = 0; c < 4; ++c) m[r][c] *= inv;
+            }
+            for (int c = 0; c < 4; ++c) {
+                float inv = 1.0f / (m[0][c] + m[1][c] + m[2][c] + m[3][c] + p.hc_eps);
+                for (int r = 0; r < 4; ++r) m[r][c] *= inv;
+            }
+        }
+        for (int r = 0; r < 4; ++r)
+            for (int c = 0; c < 4; ++c)
+                s_res[r * 4 + c] = m[r][c];
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (i < d) {
+        float x0 = sr[i], x1 = sr[d + i], x2 = sr[2 * d + i], x3 = sr[3 * d + i];
+        float bv = branch_io[ulong(mr) * ulong(d) + ulong(i)];
+        for (int r = 0; r < 4; ++r) {
+            sr[r * d + i] = s_res[r] * x0 + s_res[4 + r] * x1 + s_res[8 + r] * x2 + s_res[12 + r] * x3 + s_post[r] * bv;
+        }
+    }
+}
+
+kernel void mtl_dsv41_engram_gate(
+    device float* streams [[buffer(0)]],
+    const device float* kv [[buffer(1)]],
+    const device float* gate_w [[buffer(2)]],
+    constant Dsv41EngramParams& p [[buffer(3)]],
+    uint2 tgid [[threadgroup_position_in_grid]],
+    uint tid [[thread_index_in_threadgroup]],
+    uint sg [[simdgroup_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]]
+) {
+    int r = int(tgid.x);
+    int mr = int(tgid.y);
+    int d = p.d;
+    device float* sr = streams + (ulong(mr) * 4ul + ulong(r)) * ulong(d);
+    const device float* kr = kv + (ulong(mr) * 5ul + ulong(r)) * ulong(d);
+    const device float* vr = kv + (ulong(mr) * 5ul + 4ul) * ulong(d);
+    const device float* gw = gate_w + ulong(r) * ulong(d);
+    threadgroup float sm[8];
+    float qss = 0.0f, kss = 0.0f;
+    for (int i = int(tid); i < d; i += 256) {
+        float qv = sr[i], kvv = kr[i];
+        qss = fma(qv, qv, qss);
+        kss = fma(kvv, kvv, kss);
+    }
+    float qinv = rsqrt(mtl_dsv41_tg_sum256(qss, sm, tid, sg, lane) / float(d) + p.rms_eps);
+    float kinv = rsqrt(mtl_dsv41_tg_sum256(kss, sm, tid, sg, lane) / float(d) + p.rms_eps);
+    float dot = 0.0f;
+    for (int i = int(tid); i < d; i += 256) dot = fma((sr[i] * qinv) * (kr[i] * kinv), gw[i], dot);
+    float sc = mtl_dsv41_tg_sum256(dot, sm, tid, sg, lane) * rsqrt(float(d));
+    float sc_s = copysign(sqrt(max(fabs(sc), 1e-6f)), sc);
+    float gate = 1.0f / (1.0f + exp(-sc_s));
+    for (int i = int(tid); i < d; i += 256) sr[i] += gate * vr[i];
+}
+
+kernel void mtl_dsv41_q_rope(
+    device float* q [[buffer(0)]],
+    constant Dsv41KvPrepParams& p [[buffer(1)]],
+    uint2 tgid [[threadgroup_position_in_grid]],
+    uint tid [[thread_index_in_threadgroup]]
+) {
+    int h = int(tgid.x);
+    int mr = int(tgid.y);
+    int ri = int(tid);
+    if (ri >= (p.rope_dim >> 1)) return;
+    int roff = p.head_dim - p.rope_dim;
+    device float* qh = q + (ulong(mr) * ulong(p.n_head) + ulong(h)) * ulong(p.head_dim) + ulong(roff);
+    float ang = mtl_dsv41_yarn_angle(p.start_pos + mr, ri, p.rope_dim, p.rope_theta, p.yarn_orig, p.yarn_factor);
+    float sn = sin(ang), cs = cos(ang);
+    float x0 = qh[2 * ri], x1 = qh[2 * ri + 1];
+    qh[2 * ri] = x0 * cs - x1 * sn;
+    qh[2 * ri + 1] = x0 * sn + x1 * cs;
+}
+
+kernel void mtl_dsv41_kv_norm_rope_store(
+    const device float* kv_in [[buffer(0)]],
+    const device float* norm_w [[buffer(1)]],
+    device half* k_dst [[buffer(2)]],
+    constant Dsv41KvPrepParams& p [[buffer(3)]],
+    uint tgid [[threadgroup_position_in_grid]],
+    uint tid [[thread_index_in_threadgroup]],
+    uint sg [[simdgroup_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]]
+) {
+    int mr = int(tgid);
+    const device float* xi = kv_in + ulong(mr) * ulong(p.head_dim);
+    threadgroup float sv[512];
+    threadgroup float sm[8];
+    float ss = 0.0f;
+    for (int i = int(tid); i < p.head_dim; i += 256) { float v = xi[i]; sv[i] = v; ss = fma(v, v, ss); }
+    float inv = rsqrt(mtl_dsv41_tg_sum256(ss, sm, tid, sg, lane) / float(p.head_dim) + p.rms_eps);
+    for (int i = int(tid); i < p.head_dim; i += 256) sv[i] = sv[i] * inv * norm_w[i];
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    int half_r = p.rope_dim >> 1;
+    int roff = p.head_dim - p.rope_dim;
+    if (int(tid) < half_r) {
+        int ri = int(tid);
+        float ang = mtl_dsv41_yarn_angle(p.start_pos + mr, ri, p.rope_dim, p.rope_theta, p.yarn_orig, p.yarn_factor);
+        float sn = sin(ang), cs = cos(ang);
+        float x0 = sv[roff + 2 * ri], x1 = sv[roff + 2 * ri + 1];
+        sv[roff + 2 * ri] = x0 * cs - x1 * sn;
+        sv[roff + 2 * ri + 1] = x0 * sn + x1 * cs;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    int pos = (p.ring > 0) ? ((p.start_pos + mr) % p.ring) : (p.start_pos + mr);
+    device half* dst = k_dst + ulong(pos) * ulong(p.head_dim);
+    for (int i = int(tid); i < p.head_dim; i += 256) dst[i] = half(sv[i]);
+}
+
+kernel void mtl_dsv41_raw_scatter(
+    const device float* raw_kv [[buffer(0)]],
+    const device float* raw_gate [[buffer(1)]],
+    device half* dst_kv [[buffer(2)]],
+    device half* dst_gate [[buffer(3)]],
+    constant Dsv41KvPrepParams& p [[buffer(4)]],
+    uint tgid [[threadgroup_position_in_grid]],
+    uint tid [[thread_index_in_threadgroup]]
+) {
+    int mr = int(tgid);
+    int pos = (p.start_pos + mr) % p.ring;
+    const device float* rk = raw_kv + ulong(mr) * ulong(p.head_dim);
+    const device float* rg = raw_gate + ulong(mr) * ulong(p.head_dim);
+    device half* dk = dst_kv + ulong(pos) * ulong(p.head_dim);
+    device half* dg = dst_gate + ulong(pos) * ulong(p.head_dim);
+    for (int i = int(tid); i < p.head_dim; i += 256) {
+        dk[i] = half(rk[i]);
+        dg[i] = half(rg[i]);
+    }
+}
+
+kernel void mtl_dsv41_csa2_pair(
+    const device half* raw_kv [[buffer(0)]],
+    const device half* raw_gate [[buffer(1)]],
+    const device float* norm_w [[buffer(2)]],
+    device half* comp_out [[buffer(3)]],
+    constant Dsv41KvPrepParams& p [[buffer(4)]],
+    uint tgid [[threadgroup_position_in_grid]],
+    uint tid [[thread_index_in_threadgroup]],
+    uint sg [[simdgroup_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]]
+) {
+    int c = p.c_start + int(tgid);
+    int r0 = (2 * c) % p.ring;
+    int r1 = (2 * c + 1) % p.ring;
+    const device half* k0 = raw_kv + ulong(r0) * ulong(p.head_dim);
+    const device half* k1 = raw_kv + ulong(r1) * ulong(p.head_dim);
+    const device half* g0 = raw_gate + ulong(r0) * ulong(p.head_dim);
+    const device half* g1 = raw_gate + ulong(r1) * ulong(p.head_dim);
+    threadgroup float sv[512];
+    threadgroup float sm[8];
+    float ss = 0.0f;
+    for (int i = int(tid); i < p.head_dim; i += 256) {
+        float sc0 = float(g0[i]), sc1 = float(g1[i]);
+        float mx = max(sc0, sc1);
+        float e0 = exp(sc0 - mx), e1 = exp(sc1 - mx);
+        float w0 = e0 / (e0 + e1);
+        float v = w0 * float(k0[i]) + (1.0f - w0) * float(k1[i]);
+        sv[i] = v;
+        ss = fma(v, v, ss);
+    }
+    float inv = rsqrt(mtl_dsv41_tg_sum256(ss, sm, tid, sg, lane) / float(p.head_dim) + p.rms_eps);
+    for (int i = int(tid); i < p.head_dim; i += 256) sv[i] = sv[i] * inv * norm_w[i];
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    int half_r = p.rope_dim >> 1;
+    int roff = p.head_dim - p.rope_dim;
+    if (int(tid) < half_r) {
+        int ri = int(tid);
+        float ang = mtl_dsv41_yarn_angle(2 * c, ri, p.rope_dim, p.rope_theta, p.yarn_orig, p.yarn_factor);
+        float sn = sin(ang), cs = cos(ang);
+        float x0 = sv[roff + 2 * ri], x1 = sv[roff + 2 * ri + 1];
+        sv[roff + 2 * ri] = x0 * cs - x1 * sn;
+        sv[roff + 2 * ri + 1] = x0 * sn + x1 * cs;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    device half* dst = comp_out + ulong(c) * ulong(p.head_dim);
+    for (int i = int(tid); i < p.head_dim; i += 256) dst[i] = half(sv[i]);
+}
+
+kernel void mtl_dsv41_mqa_attn(
+    const device float* q [[buffer(0)]],
+    const device half* k_local [[buffer(1)]],
+    const device half* comp_kv [[buffer(2)]],
+    const device float* sinks [[buffer(3)]],
+    device float* out [[buffer(4)]],
+    constant Dsv41MqaParams& p [[buffer(5)]],
+    uint2 tgid [[threadgroup_position_in_grid]],
+    uint tid [[thread_index_in_threadgroup]],
+    uint sg [[simdgroup_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]]
+) {
+    int h = int(tgid.x);
+    int mr = int(tgid.y);
+    int seq_len = p.start_pos + mr + 1;
+    int p_start = (p.swa_win > 0 && seq_len > p.swa_win) ? (seq_len - p.swa_win) : 0;
+    const device float* qh = q + (ulong(mr) * ulong(p.n_head) + ulong(h)) * ulong(p.head_dim);
+    threadgroup float sm[8];
+    float q0 = (2 * int(tid) < p.head_dim) ? qh[2 * int(tid)] : 0.0f;
+    float q1 = (2 * int(tid) + 1 < p.head_dim) ? qh[2 * int(tid) + 1] : 0.0f;
+    float a0 = 0.0f, a1 = 0.0f;
+    float m_max = (p.has_sinks != 0) ? sinks[h] : -1e30f;
+    float l_sum = (p.has_sinks != 0) ? 1.0f : 0.0f;
+    for (int pos = p_start; pos < seq_len; ++pos) {
+        int pr = pos % p.raw_ring;
+        const device half* kp = k_local + ulong(pr) * ulong(p.head_dim);
+        float k0 = (2 * int(tid) < p.head_dim) ? float(kp[2 * int(tid)]) : 0.0f;
+        float k1 = (2 * int(tid) + 1 < p.head_dim) ? float(kp[2 * int(tid) + 1]) : 0.0f;
+        float dot = mtl_dsv41_tg_sum256(fma(q0, k0, q1 * k1), sm, tid, sg, lane) * p.scale;
+        float nm = max(m_max, dot);
+        float alpha = exp(m_max - nm);
+        float beta = exp(dot - nm);
+        l_sum = l_sum * alpha + beta;
+        m_max = nm;
+        a0 = fma(a0, alpha, beta * k0);
+        a1 = fma(a1, alpha, beta * k1);
+    }
+    if (p.has_comp != 0 && p.comp_ratio > 0) {
+        int n_comp = seq_len / p.comp_ratio;
+        for (int c = 0; c < n_comp; ++c) {
+            const device half* kp = comp_kv + ulong(c) * ulong(p.head_dim);
+            float k0 = (2 * int(tid) < p.head_dim) ? float(kp[2 * int(tid)]) : 0.0f;
+            float k1 = (2 * int(tid) + 1 < p.head_dim) ? float(kp[2 * int(tid) + 1]) : 0.0f;
+            float dot = mtl_dsv41_tg_sum256(fma(q0, k0, q1 * k1), sm, tid, sg, lane) * p.scale;
+            float nm = max(m_max, dot);
+            float alpha = exp(m_max - nm);
+            float beta = exp(dot - nm);
+            l_sum = l_sum * alpha + beta;
+            m_max = nm;
+            a0 = fma(a0, alpha, beta * k0);
+            a1 = fma(a1, alpha, beta * k1);
+        }
+    }
+    float inv = 1.0f / max(l_sum, 1e-20f);
+    float ox = a0 * inv, oy = a1 * inv;
+    int roff2 = (p.head_dim - p.rope_dim) >> 1;
+    if (p.rope_dim > 0 && int(tid) >= roff2 && (2 * int(tid) + 1) < p.head_dim) {
+        float ang = mtl_dsv41_yarn_angle(p.start_pos + mr, int(tid) - roff2, p.rope_dim, p.rope_theta, p.yarn_orig, p.yarn_factor);
+        float sn = -sin(ang), cs = cos(ang);
+        float rx = ox * cs - oy * sn;
+        float ry = ox * sn + oy * cs;
+        ox = rx; oy = ry;
+    }
+    device float* oh = out + (ulong(mr) * ulong(p.n_head) + ulong(h)) * ulong(p.head_dim);
+    if (2 * int(tid) < p.head_dim) oh[2 * int(tid)] = ox;
+    if (2 * int(tid) + 1 < p.head_dim) oh[2 * int(tid) + 1] = oy;
 }

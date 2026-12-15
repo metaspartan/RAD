@@ -283,8 +283,9 @@ pub(crate) fn print_usage() {
     println!("      --idle-unload-secs <N>     Idle timeout in seconds for smart unload [default: 300] [env: RAD_IDLE_UNLOAD_SECS]");
     println!("      --image-port <PORT>        Optional secondary HTTP port for RAD image API [env: RAD_IMAGE_PORT]");
     println!("      --models-dir <DIR>         Directory scanned for local models in Web UI [env: RAD_MODELS_DIR]");
-    println!("      --ssd-stream               Stream cold MoE experts & large n-gram tables from NVMe SSD [env: RAD_SSD_STREAM=1]");
+    println!("      --ssd-stream               Stream cold MoE experts & large n-gram tables from NVMe SSD (auto-enabled when model exceeds VRAM) [env: RAD_SSD_STREAM=1]");
     println!("      --ssd-cache-mb <MB>        VRAM LRU cache budget in MB for SSD-streamed MoE experts [env: RAD_SSD_CACHE_MB]");
+    println!("      --max-vram-mb <MB>         Cap total VRAM footprint (e.g. 11500 for <=12 GB GPUs, auto-enables hybrid streaming) [env: RAD_MAX_VRAM_MB]");
     println!("      --ngram <PATH>             Path to Qwen4 n-gram / PLE companion GGUF shard [env: RAD_NGRAM_PATH]");
     println!("      --device <auto|gpu|cpu>    Compute backend selection (auto probes GPU then CPU) [env: RAD_DEVICE]");
     println!("  -h, --help                     Show this help message");
@@ -479,6 +480,13 @@ pub(crate) fn parse_cli() -> anyhow::Result<CliOpts> {
                 let _: usize = v.parse()?;
                 std::env::set_var("RAD_SSD_STREAM", "1");
                 std::env::set_var("RAD_SSD_CACHE_MB", v);
+                std::env::set_var("RAD_NO_GRAPH", "1");
+            }
+            "--max-vram-mb" => {
+                idx += 1;
+                let v = args.get(idx).cloned().ok_or_else(|| anyhow::anyhow!("missing --max-vram-mb value"))?;
+                let _: usize = v.parse()?;
+                std::env::set_var("RAD_MAX_VRAM_MB", v);
                 std::env::set_var("RAD_NO_GRAPH", "1");
             }
             "--ngram" => {

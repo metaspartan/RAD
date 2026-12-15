@@ -2,6 +2,20 @@
 
 All notable changes to RAD are documented in this file.
 
+## [v0.83.0]
+
+### Added & Improved
+- **Cross-Hardware `DeepSeek-V4.1-Flash-1214` (`deepseek41` GGUF) Support Across CUDA, ROCm, Metal & CPU** (`crates/rad-core/src/arch/dsv41.rs`, `config.rs`, `standard.rs`, `q4hc.rs`, `ops_ext.rs`, `crates/rad-serve/src/std_worker.rs`, `kernels/{cuda,rocm,metal,cpu}`):
+  - Added full native support for sharded `general.architecture = deepseek41` GGUFs (including `AtomicChat/DeepSeek-V4.1-Flash-1214-Uncensored-GSQ-RCO-GGUF` `IQ1_M` / `IQ2_XXS` / `Q2_K-Fast` with zero-tensor metadata shard 1 and 110+ GB `IQ4_NL` Engram shard 3).
+  - Implemented all 5 DeepSeek-V4.1 native compute primitives across **CUDA, ROCm HIP, Apple Metal, and CPU**: 4-stream Sinkhorn mHC pre-mix & 20-iter doubly-stochastic stream mixing (`rad_llm_dsv41_mhc_pre_mix`, `rad_llm_dsv41_mhc_sinkhorn_mix`), fused Engram gating (`rad_llm_dsv41_engram_gate`), CSA2 gated pair compression with YaRN/inverse-RoPE (`rad_llm_dsv41_kv_prep`), and MQA + `attn_sinks` attention (`rad_llm_dsv41_mqa_attn`).
+  - Added `expert_gating_func = 4` (`sqrt(softplus(x))`) MoE top-k routing, `ActKind::SwiGluClamped` (`10.0` clamp across all dense, fast-path, Q4_0 MoE, and raw IQ/K MoE kernels), grouped `attn_output_a` slicing (`load_linear_gpu_row_range`), and DeepSeek-V4.1 native chat templating.
+  - Added SSD-streamed `Dsv41EngramState` (`per_layer_token_embd.weight` `IQ4_NL` direct disk + bounded RAM LRU, `0 MB` VRAM table).
+- **Automatic `<= 12 GB VRAM` Hybrid VRAM + RAM + NVMe SSD MoE Streaming (`--max-vram-mb`)** (`crates/rad-core/src/weights/ssd_stream.rs`, `crates/rad-core/src/arch/{q4hc,standard}.rs`, `crates/rad-serve/src/main.rs`):
+  - Added automatic hybrid streaming detection (`should_auto_ssd_stream`) whenever MoE experts + dense weights exceed available GPU VRAM or `--max-vram-mb <MB>` (`RAD_MAX_VRAM_MB`) is set, with deferred post-load VRAM budgeting (`compute_post_load_vram_budget` + `finalize_ssd_moe_layers`) bucketed proportionally per `(gate_type, up_type, down_type)` tuple so mixed-quant GSQ-RCO models waste zero VRAM.
+  - Upgraded `SsdMoePool` to support **native raw GGUF IQ/K GPU streaming** (`IQ1_M`, `IQ1_S`, `IQ2_XXS`, `IQ2_XS`, `IQ2_S`, `IQ3_XXS`, `IQ3_S`, `Q2_K`..`Q6_K`) on CUDA with zero CPU dequant/requant (~2.9× more cached experts per GB of VRAM), while automatically falling back to universal Q4_0 SOA streaming on ROCm, Metal, and CPU.
+  - Added `HostEmbedTable` for on-demand host/SSD `token_embd.weight` lookup (`0 MB` VRAM) in tight-VRAM hybrid mode.
+  - Added unit tests for DeepSeek-V4.1 math parity and 4-shard hybrid `deepseek41` GGUF end-to-end execution (32/32 tests passing on both CPU and RTX 5080 Blackwell `sm_120a`), and verified live on **RTX 5080** with a 37 GB mixed-quant GSQ-RCO MoE + n-gram GGUF: auto-hybrid ran coherently at **`11,570 MiB`** peak VRAM under `--max-vram-mb 11500` (`11.3 tok/s`) and **`8,401 MiB`** peak VRAM under `--max-vram-mb 8192` (`15.9 tok/s`).
+
 ## [v0.82.0]
 
 ### Added & Improved

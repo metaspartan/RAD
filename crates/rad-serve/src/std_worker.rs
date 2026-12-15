@@ -225,6 +225,37 @@ pub(crate) fn format_prompt_for_arch_with_tools_effort(
             }
             (out, images, Vec::new())
         }
+        ArchKind::DeepSeek41 => {
+            let mut out = String::from("<｜begin▁of▁sentence｜>");
+            for m in messages {
+                let text = crate::prompt::msg_text_and_images(&m.content, &mut images);
+                match m.role.as_str() {
+                    "system" => {
+                        out.push_str(&text);
+                        out.push_str("\n\n");
+                    }
+                    "user" => {
+                        out.push_str("<｜User｜>");
+                        out.push_str(&text);
+                    }
+                    "assistant" => {
+                        out.push_str("<｜Assistant｜>");
+                        out.push_str(&text);
+                        out.push_str("<｜end▁of▁sentence｜>");
+                    }
+                    _ => {
+                        out.push_str(&text);
+                    }
+                }
+            }
+            out.push_str("<｜Assistant｜>");
+            if !thinking {
+                out.push_str("<think>\n</think>");
+            } else {
+                out.push_str("<think>\n");
+            }
+            (out, images, Vec::new())
+        }
         ArchKind::Llama | ArchKind::Llama4 | ArchKind::Mistral | ArchKind::Mixtral | ArchKind::DeepSeek | ArchKind::Glm4 | ArchKind::GptOss | ArchKind::Cohere => {
             let mut out = String::from("<|begin_of_text|>");
             for m in messages {

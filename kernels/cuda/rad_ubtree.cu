@@ -1223,10 +1223,17 @@ __global__ void ubt_gu_act_q4_nt_k(
     __syncthreads();
     for (int m = wid; m < NT; m += 8) {
         float g = sm_g[m][lane], u = sm_u[m][lane];
-        float act = (act_kind == 1)
-            ? (0.5f * g * (1.0f + tanhf(0.7978845608f * (g + 0.044715f * g * g * g))))
-            : (g / (1.0f + expf(-g)));
-        float y = (row_base + lane < n_ff) ? (act * u) : 0.0f;
+        float yv;
+        if (act_kind == 3) {
+            float gc = fminf(g, 10.0f);
+            float uc = fminf(fmaxf(u, -10.0f), 10.0f);
+            yv = (gc / (1.0f + expf(-gc))) * uc;
+        } else if (act_kind == 1) {
+            yv = 0.5f * g * (1.0f + tanhf(0.7978845608f * (g + 0.044715f * g * g * g))) * u;
+        } else {
+            yv = (g / (1.0f + expf(-g))) * u;
+        }
+        float y = (row_base + lane < n_ff) ? yv : 0.0f;
         ubt_store_q8_1_warp(act_q8 + (size_t)m * ff_nblk + n_tile, y, lane);
     }
 }

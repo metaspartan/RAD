@@ -4,7 +4,7 @@ use std::collections::HashMap;
 use std::fs::File;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 use crate::weights::{dev_alloc, dequant, q4_soa_row_bytes};
 
 pub fn ssd_stream_enabled() -> bool {
@@ -14,11 +14,108 @@ pub fn ssd_stream_enabled() -> bool {
         .unwrap_or(false)
 }
 
+pub fn ssd_stream_disabled() -> bool {
+    std::env::var("RAD_SSD_STREAM")
+        .ok()
+        .map(|v| v == "0" || v.eq_ignore_ascii_case("false") || v.eq_ignore_ascii_case("off"))
+        .unwrap_or(false)
+}
+
 pub fn ssd_cache_mb_env() -> Option<usize> {
     std::env::var("RAD_SSD_CACHE_MB")
         .ok()
         .and_then(|v| v.parse::<usize>().ok())
         .filter(|&mb| mb > 0)
+}
+
+pub fn max_vram_mb_env() -> Option<usize> {
+    std::env::var("RAD_MAX_VRAM_MB")
+        .ok()
+        .and_then(|v| v.parse::<usize>().ok())
+        .filter(|&mb| mb >= 1024)
+}
+
+pub fn is_supported_raw_iq_type(ggml_type: u32) -> bool {
+    matches!(ggml_type, 10 | 11 | 12 | 13 | 14 | 16 | 17 | 18 | 19 | 21 | 22 | 23 | 29)
+}
+
+pub fn estimate_gguf_moe_bytes(g: &rad_gguf::GgufFile, n_layer: usize, raw_iq_ok: bool) -> (u64, u64) {
+    let mut exp_bytes = 0u64;
+    let mut dense_bytes = 0u64;
+    for (name, t) in &g.tensors {
+        if name == "per_layer_token_embd.weight" {
+            continue;
+        }
+        let is_exp = name.ends_with(".ffn_gate_exps.weight")
+            || name.ends_with(".ffn_up_exps.weight")
+            || name.ends_with(".ffn_down_exps.weight");
+        if is_exp {
+            if raw_iq_ok && is_supported_raw_iq_type(t.ggml_type) {
+                exp_bytes = exp_bytes.saturating_add(t.size);
+            } else {
+                let n_in = t.dims[0] as usize;
+                let n_out = t.dims[1] as usize;
+                let n_exp = if t.n_dims >= 3 { t.dims[2] as usize } else { 1 };
+                let q4_b = (n_out as u64) * (q4_soa_row_bytes(n_in / 32) as u64) * (n_exp as u64);
+                exp_bytes = exp_bytes.saturating_add(q4_b);
+            }
+        } else {
+            let elems: u64 = t.dims[..t.n_dims as usize].iter().product();
+            let est = if t.n_dims >= 2 && (t.dims[0] % 32) == 0 && !name.contains("gate_inp") && !name.contains("hc_") && !name.contains("engram_gate") {
+                (elems * 9) / 16
+            } else {
+                elems * 4
+            };
+            dense_bytes = dense_bytes.saturating_add(est);
+        }
+    }
+    let _ = n_layer;
+    (exp_bytes, dense_bytes)
+}
+
+pub fn should_auto_ssd_stream(est_exp_bytes: u64, est_dense_bytes: u64) -> bool {
+    if ssd_stream_disabled() {
+        return false;
+    }
+    if ssd_stream_enabled() || ssd_cache_mb_env().is_some() {
+        return true;
+    }
+    if est_exp_bytes == 0 {
+        return false;
+    }
+    let cur_dev = rad_hip::get_device().unwrap_or(0);
+    let (free_vram, total_vram) = rad_hip::mem_info(cur_dev)
+        .map(|(f, t)| (f as u64, t as u64))
+        .unwrap_or((16u64 << 30, 16u64 << 30));
+    let cap_vram = max_vram_mb_env()
+        .map(|mb| (mb as u64) << 20)
+        .unwrap_or(total_vram);
+    let eff_free = free_vram.min(cap_vram);
+    let headroom = (1280u64 << 20).min(eff_free / 5);
+    est_exp_bytes.saturating_add(est_dense_bytes).saturating_add(headroom) > eff_free
+}
+
+pub fn compute_post_load_vram_budget(vram_before_load: usize) -> usize {
+    let cur_dev = rad_hip::get_device().unwrap_or(0);
+    let (free_now, total_vram) = rad_hip::mem_info(cur_dev).unwrap_or((4usize << 30, 12usize << 30));
+    let used_by_rad = vram_before_load.saturating_sub(free_now);
+    let reserve = (total_vram / 10).clamp(768usize << 20, 2048usize << 20);
+    let mut avail = free_now.saturating_sub(reserve);
+    if let Some(max_mb) = max_vram_mb_env() {
+        let cap_bytes = max_mb << 20;
+        let max_for_pool = cap_bytes.saturating_sub(used_by_rad).saturating_sub(512usize << 20);
+        avail = avail.min(max_for_pool);
+    }
+    if let Some(user_mb) = ssd_cache_mb_env() {
+        let req = user_mb << 20;
+        if avail >= (256usize << 20) {
+            req.min(avail)
+        } else {
+            req
+        }
+    } else {
+        avail.clamp(256usize << 20, 12usize << 30)
+    }
 }
 
 pub fn detect_system_ram_bytes() -> u64 {
@@ -105,6 +202,68 @@ pub fn read_exact_at(file: &File, offset: u64, buf: &mut [u8]) -> std::io::Resul
     Ok(())
 }
 
+pub struct HostEmbedTable {
+    file: File,
+    offset: u64,
+    ggml_type: u32,
+    row_bytes: usize,
+    n_embd: usize,
+    n_vocab: usize,
+    scale: f32,
+}
+
+impl HostEmbedTable {
+    pub fn open_gguf(g: &rad_gguf::GgufFile, name: &str, scale: f32) -> Result<Self> {
+        let t = g.tensors.get(name).ok_or_else(|| anyhow!("missing gguf tensor {name}"))?;
+        let (path, offset, _size, ggml_type) = g
+            .tensor_file_loc(name)
+            .ok_or_else(|| anyhow!("missing file loc for {name}"))?;
+        let n_embd = t.dims[0] as usize;
+        let n_vocab = t.dims[1] as usize;
+        let (blk_e, blk_b) = rad_gguf::ggml_type_block(ggml_type);
+        let row_bytes = (n_embd.div_ceil(blk_e as usize)) * (blk_b as usize);
+        let file = File::open(path)?;
+        Ok(Self {
+            file,
+            offset,
+            ggml_type,
+            row_bytes,
+            n_embd,
+            n_vocab,
+            scale,
+        })
+    }
+
+    pub fn lookup_batch_to_dev(&self, s: HipStream, tokens: &[i32], dst: &mut DevBuf) -> Result<()> {
+        let b = tokens.len();
+        let mut host = vec![0.0f32; b * self.n_embd];
+        let mut raw = vec![0u8; self.row_bytes];
+        for (ti, &tok) in tokens.iter().enumerate() {
+            let tid = (tok.max(0) as usize).min(self.n_vocab.saturating_sub(1));
+            let off = self.offset + (tid as u64) * (self.row_bytes as u64);
+            read_exact_at(&self.file, off, &mut raw)?;
+            let row = dequant::dequant_gguf_to_f32(self.ggml_type, &raw, self.n_embd);
+            let out_row = &mut host[ti * self.n_embd..(ti + 1) * self.n_embd];
+            if (self.scale - 1.0).abs() > 1e-6 {
+                for j in 0..self.n_embd {
+                    out_row[j] = row[j] * self.scale;
+                }
+            } else {
+                out_row.copy_from_slice(&row);
+            }
+        }
+        let bytes = unsafe { std::slice::from_raw_parts(host.as_ptr() as *const u8, host.len() * 4) };
+        crate::weights::dev_copy_from(dst, bytes, Some(s))?;
+        unsafe {
+            let rc = rad_hip::hipStreamSynchronize(s);
+            if rc != rad_hip::HIP_SUCCESS {
+                anyhow::bail!("host embed upload sync failed rc={rc}");
+            }
+        }
+        Ok(())
+    }
+}
+
 struct PleCacheInner {
     tick: u64,
     map: HashMap<usize, (u64, usize)>,
@@ -164,7 +323,7 @@ impl SsdPleReader {
         }
         {
             let mut g = self.cache.lock().unwrap();
-            if let Some(&( _, slot)) = g.map.get(&row) {
+            if let Some(&(_, slot)) = g.map.get(&row) {
                 g.tick += 1;
                 let t = g.tick;
                 if let Some(entry) = g.map.get_mut(&row) {
@@ -249,8 +408,10 @@ pub struct SsdMoePool {
     pub pool_up: DevBuf,
     pub pool_down: DevBuf,
     pub n_slots: usize,
-    pub exp_q4_gu_bytes: usize,
-    pub exp_q4_dn_bytes: usize,
+    pub exp_gate_bytes: usize,
+    pub exp_up_bytes: usize,
+    pub exp_down_bytes: usize,
+    pub raw_iq_types: Option<(u32, u32, u32)>,
     pub n_ff_exp: usize,
     pub n_embd: usize,
     state: Mutex<MoeCacheState>,
@@ -263,21 +424,70 @@ impl SsdMoePool {
     pub fn new(n_ff_exp: usize, n_embd: usize, budget_bytes: usize) -> Result<Arc<Self>> {
         let nblk_in = n_embd / 32;
         let nblk_ff = n_ff_exp / 32;
-        let exp_q4_gu_bytes = n_ff_exp * q4_soa_row_bytes(nblk_in);
-        let exp_q4_dn_bytes = n_embd * q4_soa_row_bytes(nblk_ff);
-        let slot_bytes = exp_q4_gu_bytes * 2 + exp_q4_dn_bytes;
-        let max_slots = (budget_bytes / slot_bytes.max(1)).clamp(32, 16384);
+        let exp_gu = n_ff_exp * q4_soa_row_bytes(nblk_in);
+        let exp_dn = n_embd * q4_soa_row_bytes(nblk_ff);
         let ram_budget = std::env::var("RAD_SSD_RAM_CACHE_MB")
             .ok()
             .and_then(|v| v.parse::<usize>().ok())
             .map(|mb| mb << 20)
             .unwrap_or_else(|| ((detect_system_ram_bytes() as usize * 38) / 100).min(14usize << 30));
+        Self::new_inner(n_ff_exp, n_embd, exp_gu, exp_gu, exp_dn, None, budget_bytes, ram_budget)
+    }
+
+    pub fn new_raw_iq(
+        n_ff_exp: usize,
+        n_embd: usize,
+        gate_ty: u32,
+        up_ty: u32,
+        down_ty: u32,
+        budget_bytes: usize,
+        ram_budget_bytes: usize,
+    ) -> Result<Arc<Self>> {
+        let (ge, gb) = rad_gguf::ggml_type_block(gate_ty);
+        let (ue, ub) = rad_gguf::ggml_type_block(up_ty);
+        let (de, db) = rad_gguf::ggml_type_block(down_ty);
+        let exp_g = (n_embd * n_ff_exp / ge as usize) * gb as usize;
+        let exp_u = (n_embd * n_ff_exp / ue as usize) * ub as usize;
+        let exp_d = (n_ff_exp * n_embd / de as usize) * db as usize;
+        Self::new_inner(
+            n_ff_exp,
+            n_embd,
+            exp_g,
+            exp_u,
+            exp_d,
+            Some((gate_ty, up_ty, down_ty)),
+            budget_bytes,
+            ram_budget_bytes,
+        )
+    }
+
+    fn new_inner(
+        n_ff_exp: usize,
+        n_embd: usize,
+        exp_gate_bytes: usize,
+        exp_up_bytes: usize,
+        exp_down_bytes: usize,
+        raw_iq_types: Option<(u32, u32, u32)>,
+        budget_bytes: usize,
+        ram_budget: usize,
+    ) -> Result<Arc<Self>> {
+        let slot_bytes = exp_gate_bytes + exp_up_bytes + exp_down_bytes;
+        let max_slots = (budget_bytes / slot_bytes.max(1)).clamp(16, 16384);
         let ram_max = ram_budget / slot_bytes.max(1);
-        let pool_gate = dev_alloc(max_slots * exp_q4_gu_bytes)?;
-        let pool_up = dev_alloc(max_slots * exp_q4_gu_bytes)?;
-        let pool_down = dev_alloc(max_slots * exp_q4_dn_bytes)?;
+        let pool_gate = dev_alloc(max_slots * exp_gate_bytes)?;
+        let pool_up = dev_alloc(max_slots * exp_up_bytes)?;
+        let pool_down = dev_alloc(max_slots * exp_down_bytes)?;
+        let mode_str = match raw_iq_types {
+            Some((gt, ut, dt)) => format!(
+                "native raw {}/{}/{}",
+                rad_gguf::ggml_type_name(gt),
+                rad_gguf::ggml_type_name(ut),
+                rad_gguf::ggml_type_name(dt),
+            ),
+            None => "Q4_0 SOA".to_string(),
+        };
         eprintln!(
-            "rad: SSD MoE expert LRU cache initialized ({} VRAM slots [{:.1} MB] + {} RAM slots [{:.1} MB], {:.2} MB/expert)",
+            "rad: SSD MoE expert LRU cache [{mode_str}] ({} VRAM slots [{:.1} MB] + {} RAM slots [{:.1} MB], {:.2} MB/expert)",
             max_slots,
             (max_slots * slot_bytes) as f64 / (1024.0 * 1024.0),
             ram_max,
@@ -290,8 +500,10 @@ impl SsdMoePool {
             pool_up,
             pool_down,
             n_slots: max_slots,
-            exp_q4_gu_bytes,
-            exp_q4_dn_bytes,
+            exp_gate_bytes,
+            exp_up_bytes,
+            exp_down_bytes,
+            raw_iq_types,
             n_ff_exp,
             n_embd,
             state: Mutex::new(MoeCacheState {
@@ -391,9 +603,11 @@ impl SsdMoePool {
         }
         if !misses.is_empty() {
             let n_miss = misses.len();
-            let gu_b = self.exp_q4_gu_bytes;
-            let dn_b = self.exp_q4_dn_bytes;
-            let slot_b = gu_b * 2 + dn_b;
+            let g_b = self.exp_gate_bytes;
+            let u_b = self.exp_up_bytes;
+            let d_b = self.exp_down_bytes;
+            let slot_b = g_b + u_b + d_b;
+            let is_raw = self.raw_iq_types.is_some();
             let n_ff = self.n_ff_exp;
             let n_embd = self.n_embd;
             let mut packed: Vec<Option<Arc<Vec<u8>>>> = vec![None; n_miss];
@@ -428,20 +642,38 @@ impl SsdMoePool {
                         let err_ref = &err_slot;
                         sc.spawn(move || {
                             let res = (|| -> Result<()> {
-                                let mut raw_g = vec![0u8; gate_desc.exp_src_bytes];
-                                read_exact_at(&gate_desc.file, gate_desc.offset + (e as u64) * (gate_desc.exp_src_bytes as u64), &mut raw_g)?;
-                                let qg = dequant::convert_gguf_to_q4_soa(gate_desc.ggml_type, &raw_g, n_ff, n_embd);
-                                dst[..gu_b].copy_from_slice(&qg);
+                                if is_raw {
+                                    read_exact_at(
+                                        &gate_desc.file,
+                                        gate_desc.offset + (e as u64) * (gate_desc.exp_src_bytes as u64),
+                                        &mut dst[..g_b],
+                                    )?;
+                                    read_exact_at(
+                                        &up_desc.file,
+                                        up_desc.offset + (e as u64) * (up_desc.exp_src_bytes as u64),
+                                        &mut dst[g_b..g_b + u_b],
+                                    )?;
+                                    read_exact_at(
+                                        &down_desc.file,
+                                        down_desc.offset + (e as u64) * (down_desc.exp_src_bytes as u64),
+                                        &mut dst[g_b + u_b..],
+                                    )?;
+                                } else {
+                                    let mut raw_g = vec![0u8; gate_desc.exp_src_bytes];
+                                    read_exact_at(&gate_desc.file, gate_desc.offset + (e as u64) * (gate_desc.exp_src_bytes as u64), &mut raw_g)?;
+                                    let qg = dequant::convert_gguf_to_q4_soa(gate_desc.ggml_type, &raw_g, n_ff, n_embd);
+                                    dst[..g_b].copy_from_slice(&qg);
 
-                                let mut raw_u = vec![0u8; up_desc.exp_src_bytes];
-                                read_exact_at(&up_desc.file, up_desc.offset + (e as u64) * (up_desc.exp_src_bytes as u64), &mut raw_u)?;
-                                let qu = dequant::convert_gguf_to_q4_soa(up_desc.ggml_type, &raw_u, n_ff, n_embd);
-                                dst[gu_b..gu_b * 2].copy_from_slice(&qu);
+                                    let mut raw_u = vec![0u8; up_desc.exp_src_bytes];
+                                    read_exact_at(&up_desc.file, up_desc.offset + (e as u64) * (up_desc.exp_src_bytes as u64), &mut raw_u)?;
+                                    let qu = dequant::convert_gguf_to_q4_soa(up_desc.ggml_type, &raw_u, n_ff, n_embd);
+                                    dst[g_b..g_b + u_b].copy_from_slice(&qu);
 
-                                let mut raw_d = vec![0u8; down_desc.exp_src_bytes];
-                                read_exact_at(&down_desc.file, down_desc.offset + (e as u64) * (down_desc.exp_src_bytes as u64), &mut raw_d)?;
-                                let qd = dequant::convert_gguf_to_q4_soa(down_desc.ggml_type, &raw_d, n_embd, n_ff);
-                                dst[gu_b * 2..].copy_from_slice(&qd);
+                                    let mut raw_d = vec![0u8; down_desc.exp_src_bytes];
+                                    read_exact_at(&down_desc.file, down_desc.offset + (e as u64) * (down_desc.exp_src_bytes as u64), &mut raw_d)?;
+                                    let qd = dequant::convert_gguf_to_q4_soa(down_desc.ggml_type, &raw_d, n_embd, n_ff);
+                                    dst[g_b + u_b..].copy_from_slice(&qd);
+                                }
                                 Ok(())
                             })();
                             if let Err(err) = res {
@@ -475,12 +707,12 @@ impl SsdMoePool {
             for (mi, &(_, slot)) in misses.iter().enumerate() {
                 let buf = packed[mi].as_ref().unwrap();
                 unsafe {
-                    let dst_g = (self.pool_gate.ptr as *mut u8).add(slot * gu_b);
-                    let dst_u = (self.pool_up.ptr as *mut u8).add(slot * gu_b);
-                    let dst_d = (self.pool_down.ptr as *mut u8).add(slot * dn_b);
-                    let rc1 = rad_hip::hipMemcpyAsync(dst_g as *mut core::ffi::c_void, buf.as_ptr() as *const core::ffi::c_void, gu_b, rad_hip::HIP_MEMCPY_HOST_TO_DEVICE, stream);
-                    let rc2 = rad_hip::hipMemcpyAsync(dst_u as *mut core::ffi::c_void, buf[gu_b..].as_ptr() as *const core::ffi::c_void, gu_b, rad_hip::HIP_MEMCPY_HOST_TO_DEVICE, stream);
-                    let rc3 = rad_hip::hipMemcpyAsync(dst_d as *mut core::ffi::c_void, buf[gu_b * 2..].as_ptr() as *const core::ffi::c_void, dn_b, rad_hip::HIP_MEMCPY_HOST_TO_DEVICE, stream);
+                    let dst_g = (self.pool_gate.ptr as *mut u8).add(slot * g_b);
+                    let dst_u = (self.pool_up.ptr as *mut u8).add(slot * u_b);
+                    let dst_d = (self.pool_down.ptr as *mut u8).add(slot * d_b);
+                    let rc1 = rad_hip::hipMemcpyAsync(dst_g as *mut core::ffi::c_void, buf.as_ptr() as *const core::ffi::c_void, g_b, rad_hip::HIP_MEMCPY_HOST_TO_DEVICE, stream);
+                    let rc2 = rad_hip::hipMemcpyAsync(dst_u as *mut core::ffi::c_void, buf[g_b..].as_ptr() as *const core::ffi::c_void, u_b, rad_hip::HIP_MEMCPY_HOST_TO_DEVICE, stream);
+                    let rc3 = rad_hip::hipMemcpyAsync(dst_d as *mut core::ffi::c_void, buf[g_b + u_b..].as_ptr() as *const core::ffi::c_void, d_b, rad_hip::HIP_MEMCPY_HOST_TO_DEVICE, stream);
                     if rc1 != rad_hip::HIP_SUCCESS || rc2 != rad_hip::HIP_SUCCESS || rc3 != rad_hip::HIP_SUCCESS {
                         anyhow::bail!("SSD MoE H2D upload failed rc={rc1}/{rc2}/{rc3}");
                     }
@@ -503,10 +735,67 @@ impl SsdMoePool {
 
 pub struct SsdMoeLayer {
     pub layer_idx: usize,
-    pub pool: Arc<SsdMoePool>,
+    pub pool_cell: Arc<OnceLock<Arc<SsdMoePool>>>,
     pub gate: SsdTensorDesc,
     pub up: SsdTensorDesc,
     pub down: SsdTensorDesc,
+    pub prefer_raw_iq: bool,
+}
+
+impl SsdMoeLayer {
+    pub fn pool(&self) -> Result<&Arc<SsdMoePool>> {
+        self.pool_cell.get().ok_or_else(|| anyhow!("SSD MoE pool not finalized for layer {}", self.layer_idx))
+    }
+}
+
+pub fn finalize_ssd_moe_layers(
+    layers: &[&SsdMoeLayer],
+    total_vram_budget: usize,
+) -> Result<()> {
+    if layers.is_empty() {
+        return Ok(());
+    }
+    let total_ram_budget = std::env::var("RAD_SSD_RAM_CACHE_MB")
+        .ok()
+        .and_then(|v| v.parse::<usize>().ok())
+        .map(|mb| mb << 20)
+        .unwrap_or_else(|| ((detect_system_ram_bytes() as usize * 38) / 100).min(14usize << 30));
+
+    let mut buckets: HashMap<(usize, usize, Option<(u32, u32, u32)>), Vec<usize>> = HashMap::new();
+    for (idx, l) in layers.iter().enumerate() {
+        let key = if l.prefer_raw_iq
+            && (l.gate.n_in & 255) == 0
+            && (l.gate.n_out & 255) == 0
+            && is_supported_raw_iq_type(l.gate.ggml_type)
+            && is_supported_raw_iq_type(l.up.ggml_type)
+            && is_supported_raw_iq_type(l.down.ggml_type)
+        {
+            (l.gate.n_out, l.gate.n_in, Some((l.gate.ggml_type, l.up.ggml_type, l.down.ggml_type)))
+        } else {
+            (l.gate.n_out, l.gate.n_in, None)
+        };
+        buckets.entry(key).or_default().push(idx);
+    }
+    let total_layers = layers.len().max(1);
+    let min_bucket = (64usize << 20).min(total_vram_budget.max(32usize << 20));
+    for ((n_ff, n_embd, raw_tys), idxs) in buckets {
+        let v_share = (total_vram_budget * idxs.len() / total_layers).max(min_bucket).min(total_vram_budget.max(32usize << 20));
+        let r_share = total_ram_budget * idxs.len() / total_layers;
+        let pool = match raw_tys {
+            Some((gt, ut, dt)) => SsdMoePool::new_raw_iq(n_ff, n_embd, gt, ut, dt, v_share, r_share)?,
+            None => {
+                let nblk_in = n_embd / 32;
+                let nblk_ff = n_ff / 32;
+                let exp_gu = n_ff * q4_soa_row_bytes(nblk_in);
+                let exp_dn = n_embd * q4_soa_row_bytes(nblk_ff);
+                SsdMoePool::new_inner(n_ff, n_embd, exp_gu, exp_gu, exp_dn, None, v_share, r_share)?
+            }
+        };
+        for idx in idxs {
+            let _ = layers[idx].pool_cell.set(Arc::clone(&pool));
+        }
+    }
+    Ok(())
 }
 
 pub fn build_ssd_gguf_desc(

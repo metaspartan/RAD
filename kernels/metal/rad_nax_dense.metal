@@ -1792,9 +1792,16 @@ kernel void mtl_nax_gu_act_q4_tp_b4(
     if (int(wid) < b_cnt && lane < 16u && row_base + int(lane) < p.n_ff) {
         float g = (sm[wid][0][lane] + sm[wid][1][lane]) + (sm[wid][2][lane] + sm[wid][3][lane]);
         float u = (sm[wid][4][lane] + sm[wid][5][lane]) + (sm[wid][6][lane] + sm[wid][7][lane]);
-        float act = (p.act_kind == 1)
-            ? (0.5f * g * (1.0f + tanh(0.7978845608f * (g + 0.044715f * g * g * g))))
-            : (g / (1.0f + exp(-g)));
-        act_h[ulong(wid) * ulong(p.n_ff) + ulong(row_base + int(lane))] = half(act * u);
+        float yv;
+        if (p.act_kind == 3) {
+            float gc = min(g, 10.0f);
+            float uc = clamp(u, -10.0f, 10.0f);
+            yv = (gc / (1.0f + exp(-gc))) * uc;
+        } else if (p.act_kind == 1) {
+            yv = 0.5f * g * (1.0f + tanh(0.7978845608f * (g + 0.044715f * g * g * g))) * u;
+        } else {
+            yv = (g / (1.0f + exp(-g))) * u;
+        }
+        act_h[ulong(wid) * ulong(p.n_ff) + ulong(row_base + int(lane))] = half(yv);
     }
 }

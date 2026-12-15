@@ -1156,6 +1156,57 @@ impl WeightSource {
         Ok(GpuLinear { w: upload_bytes(&q8)?, bias: None, fmt: LinearFormat::Q8_0, n_out, n_in, lora: Vec::new() })
     }
 
+    pub fn load_linear_gpu_row_range(
+        &self,
+        weight_name: &str,
+        row_start: usize,
+        row_count: usize,
+        target_fmt: LinearFormat,
+    ) -> Result<GpuLinear> {
+        let shape = self.tensor_shape(weight_name)?;
+        if shape.len() < 2 {
+            anyhow::bail!("tensor {weight_name} rank < 2");
+        }
+        let total_out = shape[0];
+        let n_in = shape[1];
+        if row_start + row_count > total_out {
+            anyhow::bail!("row range {}..{} out of bounds for {} ({}x{})", row_start, row_start + row_count, weight_name, total_out, n_in);
+        }
+        let can_q = (n_in % 32) == 0;
+        if let Self::Gguf(g, _, lora) = self {
+            let has_lora = lora.as_ref().map(|l| l.has_match(weight_name)).unwrap_or(false);
+            if !has_lora && can_q && target_fmt != LinearFormat::F32 && target_fmt != LinearFormat::Bf16 {
+                let t = g.tensors.get(weight_name).ok_or_else(|| anyhow!("missing gguf weight {weight_name}"))?;
+                let bytes = g.tensor_bytes(weight_name).ok_or_else(|| anyhow!("missing gguf bytes {weight_name}"))?;
+                let (blk_e, blk_b) = rad_gguf::ggml_type_block(t.ggml_type);
+                let row_bytes = (n_in.div_ceil(blk_e as usize)) * (blk_b as usize);
+                let slice = &bytes[row_start * row_bytes..(row_start + row_count) * row_bytes];
+                let q8 = dequant::convert_gguf_to_q8_0(t.ggml_type, slice);
+                if target_fmt == LinearFormat::Q4_0 {
+                    let buf = convert_q8_host_to_gpu_q4(&q8, row_count, n_in)?;
+                    return Ok(GpuLinear { w: buf, bias: None, fmt: LinearFormat::Q4_0, n_out: row_count, n_in, lora: Vec::new() });
+                }
+                return Ok(GpuLinear { w: upload_bytes(&q8)?, bias: None, fmt: LinearFormat::Q8_0, n_out: row_count, n_in, lora: Vec::new() });
+            }
+        }
+        let all = self.load_f32(weight_name)?;
+        let vals = &all[row_start * n_in..(row_start + row_count) * n_in];
+        if !can_q || target_fmt == LinearFormat::F32 {
+            return Ok(GpuLinear { w: upload_f32(vals)?, bias: None, fmt: LinearFormat::F32, n_out: row_count, n_in, lora: Vec::new() });
+        }
+        if target_fmt == LinearFormat::Bf16 {
+            let bf: Vec<u16> = vals.iter().map(|&v| dequant::f32_to_bf16(v)).collect();
+            let raw = unsafe { std::slice::from_raw_parts(bf.as_ptr() as *const u8, bf.len() * 2) };
+            return Ok(GpuLinear { w: upload_bytes(raw)?, bias: None, fmt: LinearFormat::Bf16, n_out: row_count, n_in, lora: Vec::new() });
+        }
+        let q8 = dequant::quantize_f32_rows_to_q(vals, false);
+        if target_fmt == LinearFormat::Q4_0 {
+            let buf = convert_q8_host_to_gpu_q4(&q8, row_count, n_in)?;
+            return Ok(GpuLinear { w: buf, bias: None, fmt: LinearFormat::Q4_0, n_out: row_count, n_in, lora: Vec::new() });
+        }
+        Ok(GpuLinear { w: upload_bytes(&q8)?, bias: None, fmt: LinearFormat::Q8_0, n_out: row_count, n_in, lora: Vec::new() })
+    }
+
     pub fn load_gguf_experts_3d(&self, weight_name: &str, target_fmt: LinearFormat) -> Result<Vec<GpuLinear>> {
         match self {
             Self::Gguf(g, _, lora) => {

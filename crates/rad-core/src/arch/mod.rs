@@ -1,4 +1,5 @@
 pub mod config;
+pub mod dsv41;
 pub mod gdn;
 pub mod hat_tp;
 pub mod lm_screen;

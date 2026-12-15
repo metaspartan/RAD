@@ -214,8 +214,15 @@ RAD_API int rad_llm_act_mul_q8(void* s, const float* gate, const float* up, floa
     size_t tot = (size_t)n * (size_t)b;
     for (size_t i = 0; i < tot; ++i) {
         float g = gate[i];
-        float a = (act_kind == 1) ? rad_cpu::gelu_f(g) : rad_cpu::silu_f(g);
-        out_f32[i] = a * up[i];
+        float u = up[i];
+        if (act_kind == 3) {
+            float gc = std::min(g, 10.0f);
+            float uc = std::max(-10.0f, std::min(u, 10.0f));
+            out_f32[i] = rad_cpu::silu_f(gc) * uc;
+        } else {
+            float a = (act_kind == 1) ? rad_cpu::gelu_f(g) : rad_cpu::silu_f(g);
+            out_f32[i] = a * u;
+        }
     }
     if (write_q8 && out_q8) rad_quantize_q8_1(s, out_f32, out_q8, n, b);
     return 0;
@@ -579,7 +586,13 @@ RAD_API int rad_llm_moe_route_topk(void*, const float* logits, const float* bias
     std::vector<int> idx(n_exp);
     for (int t = 0; t < b; ++t) {
         const float* lt = logits + (size_t)t * n_exp;
-        if (use_sigmoid) {
+        if (use_sigmoid == 2) {
+            for (int e = 0; e < n_exp; ++e) {
+                float v = lt[e];
+                float sp = (v > 20.0f) ? v : std::log1p(std::exp(v));
+                probs[e] = std::sqrt(std::max(sp, 0.0f));
+            }
+        } else if (use_sigmoid) {
             for (int e = 0; e < n_exp; ++e) probs[e] = rad_cpu::sigmoid_f(lt[e]);
         } else {
             float mx = lt[0];
@@ -680,7 +693,13 @@ RAD_API int rad_llm_moe_gu_act_q4_0(void*, const uint8_t* w_gate_exps, const uin
             for (int r = 0; r < n_ff; ++r) {
                 float gv = rad_cpu::dot_q4_soa_q8_1(wg + (size_t)r * rbytes, xt, nblk_in);
                 float uv = rad_cpu::dot_q4_soa_q8_1(wu + (size_t)r * rbytes, xt, nblk_in);
-                act[r] = ((act_kind == 1) ? rad_cpu::gelu_f(gv) : rad_cpu::silu_f(gv)) * uv;
+                if (act_kind == 3) {
+                    float gc = std::min(gv, 10.0f);
+                    float uc = std::max(-10.0f, std::min(uv, 10.0f));
+                    act[r] = rad_cpu::silu_f(gc) * uc;
+                } else {
+                    act[r] = ((act_kind == 1) ? rad_cpu::gelu_f(gv) : rad_cpu::silu_f(gv)) * uv;
+                }
             }
             rad_cpu::quantize_row_q8_1(act.data(), outp + (size_t)p * nblk_ff, n_ff);
         }
@@ -761,7 +780,13 @@ RAD_API int rad_llm_moe_gu_act_grouped_q4_0(void*, const uint8_t* w_gate_exps, c
                 for (int r = 0; r < n_ff; ++r) {
                     float gv = rad_cpu::dot_q4_soa_q8_1(wg + (size_t)r * rbytes, xt, nblk_in);
                     float uv = rad_cpu::dot_q4_soa_q8_1(wu + (size_t)r * rbytes, xt, nblk_in);
+                    if (act_kind == 3) {
+                    float gc = std::min(gv, 10.0f);
+                    float uc = std::max(-10.0f, std::min(uv, 10.0f));
+                    act[r] = rad_cpu::silu_f(gc) * uc;
+                } else {
                     act[r] = ((act_kind == 1) ? rad_cpu::gelu_f(gv) : rad_cpu::silu_f(gv)) * uv;
+                }
                 }
                 rad_cpu::quantize_row_q8_1(act.data(), outp + (size_t)p * nblk_ff, n_ff);
             }
@@ -1249,8 +1274,14 @@ RAD_API int rad_llm_gu_act_q8_b1(void* s, const uint8_t* w_gate, const uint8_t* 
     rad_gemm_q4_0_sudot4(s, w_up, xq, u.data(), n_ff, k_dim, 1);
     std::vector<float> act((size_t)n_ff);
     for (int i = 0; i < n_ff; ++i) {
-        float a = (act_kind == 1) ? rad_cpu::gelu_f(g[i]) : rad_cpu::silu_f(g[i]);
-        act[i] = a * u[i];
+        if (act_kind == 3) {
+            float gc = std::min(g[i], 10.0f);
+            float uc = std::max(-10.0f, std::min(u[i], 10.0f));
+            act[i] = rad_cpu::silu_f(gc) * uc;
+        } else {
+            float a = (act_kind == 1) ? rad_cpu::gelu_f(g[i]) : rad_cpu::silu_f(g[i]);
+            act[i] = a * u[i];
+        }
     }
     rad_quantize_q8_1(s, act.data(), out_q8, n_ff, 1);
     return 0;
@@ -1429,6 +1460,285 @@ RAD_API int rad_llm_qsa_prep_k_multi(
 RAD_API int rad_llm_multi_dev_ptrs_supported() { return 1; }
 RAD_API int rad_llm_moe_ep_mask(void*, int* d_itop, float* d_wtop, int total_pairs, int exp_start, int exp_count) {
     for (int i = 0; i < total_pairs; ++i) { int e = d_itop[i]; if (e >= exp_start && e < exp_start + exp_count) d_itop[i] = e - exp_start; else { d_itop[i] = -1; d_wtop[i] = 0.0f; } }
+    return 0;
+}
+
+static inline float cpu_dsv41_yarn_angle(int pos, int ri, int rope_dim, float theta, int orig_len, float factor) {
+    float freq = std::exp2(-((float)(2 * ri) / (float)rope_dim) * std::log2(theta));
+    if (orig_len > 0 && factor > 1.0f) {
+        float orig_ctx = (float)orig_len;
+        float inv_2logt = 0.5f / std::log(theta);
+        float low = std::max(std::floor((float)rope_dim * std::log(orig_ctx / (32.0f * 6.2831853f)) * inv_2logt), 0.0f);
+        float high = std::min(std::ceil((float)rope_dim * std::log(orig_ctx / 6.2831853f) * inv_2logt), (float)(rope_dim - 1));
+        float ramp = std::min(std::max(((float)ri - low) / std::max(high - low, 0.001f), 0.0f), 1.0f);
+        freq = (freq / factor) * ramp + freq * (1.0f - ramp);
+    }
+    return (float)pos * freq;
+}
+
+RAD_API int rad_llm_dsv41_mhc_pre_mix(
+    void*, const float* streams, float* h_coeff, const float* hc_base, const float* hc_scale,
+    const float* prev_pre, const float* norm_w, float* next_pre, float* norm_out,
+    int d, int b, float rms_eps, float hc_eps
+) {
+    int d4 = d * 4;
+    for (int mr = 0; mr < b; ++mr) {
+        const float* sr = streams + (size_t)mr * d4;
+        double ss4 = 0.0;
+        for (int i = 0; i < d4; ++i) ss4 += (double)sr[i] * (double)sr[i];
+        float rsq4 = 1.0f / std::sqrt((float)(ss4 / (double)d4) + rms_eps);
+        for (int c = 0; c < 24; ++c) {
+            int sc_idx = (c < 4) ? 0 : ((c < 8) ? 1 : 2);
+            float val = (h_coeff[(size_t)mr * 24 + c] * rsq4) * hc_scale[sc_idx] + hc_base[c];
+            h_coeff[(size_t)mr * 24 + c] = val;
+            if (c < 4 && next_pre) {
+                next_pre[(size_t)mr * 4 + c] = 1.0f / (1.0f + std::exp(-val)) + hc_eps;
+            }
+        }
+        float p[4];
+        for (int r = 0; r < 4; ++r) p[r] = prev_pre ? prev_pre[(size_t)mr * 4 + r] : ((r == 0) ? 1.0f : 0.0f);
+        float* yo = norm_out + (size_t)mr * d;
+        double ss = 0.0;
+        for (int i = 0; i < d; ++i) {
+            float v = p[0] * sr[i] + p[1] * sr[d + i] + p[2] * sr[2 * d + i] + p[3] * sr[3 * d + i];
+            yo[i] = v;
+            ss += (double)v * (double)v;
+        }
+        float inv = 1.0f / std::sqrt((float)(ss / (double)d) + rms_eps);
+        for (int i = 0; i < d; ++i) yo[i] = yo[i] * inv * norm_w[i];
+    }
+    return 0;
+}
+
+RAD_API int rad_llm_dsv41_mhc_sinkhorn_mix(
+    void*, float* streams, float* branch_io, const float* h_coeff,
+    int d, int b, int sinkhorn_iters, float hc_eps
+) {
+    for (int mr = 0; mr < b; ++mr) {
+        float* sr = streams + (size_t)mr * 4 * d;
+        if (sinkhorn_iters < 0) {
+            const float* src = branch_io + (size_t)mr * d;
+            for (int r = 0; r < 4; ++r) std::memcpy(sr + (size_t)r * d, src, (size_t)d * sizeof(float));
+            continue;
+        }
+        if (sinkhorn_iters == 0) {
+            float* dst = branch_io + (size_t)mr * d;
+            for (int i = 0; i < d; ++i) dst[i] = 0.25f * (sr[i] + sr[d + i] + sr[2 * d + i] + sr[3 * d + i]);
+            continue;
+        }
+        const float* hc = h_coeff + (size_t)mr * 24;
+        float sp[4];
+        for (int k = 0; k < 4; ++k) sp[k] = 2.0f / (1.0f + std::exp(-hc[4 + k]));
+        float m[4][4];
+        for (int r = 0; r < 4; ++r) {
+            float rmax = hc[8 + r * 4];
+            for (int c = 1; c < 4; ++c) rmax = std::max(rmax, hc[8 + r * 4 + c]);
+            float rs = 0.0f;
+            for (int c = 0; c < 4; ++c) { m[r][c] = std::exp(hc[8 + r * 4 + c] - rmax); rs += m[r][c]; }
+            float inv = 1.0f / rs;
+            for (int c = 0; c < 4; ++c) m[r][c] = m[r][c] * inv + hc_eps;
+        }
+        for (int c = 0; c < 4; ++c) {
+            float inv = 1.0f / (m[0][c] + m[1][c] + m[2][c] + m[3][c] + hc_eps);
+            for (int r = 0; r < 4; ++r) m[r][c] *= inv;
+        }
+        for (int it = 1; it < sinkhorn_iters; ++it) {
+            for (int r = 0; r < 4; ++r) {
+                float inv = 1.0f / (m[r][0] + m[r][1] + m[r][2] + m[r][3] + hc_eps);
+                for (int c = 0; c < 4; ++c) m[r][c] *= inv;
+            }
+            for (int c = 0; c < 4; ++c) {
+                float inv = 1.0f / (m[0][c] + m[1][c] + m[2][c] + m[3][c] + hc_eps);
+                for (int r = 0; r < 4; ++r) m[r][c] *= inv;
+            }
+        }
+        const float* br = branch_io + (size_t)mr * d;
+        for (int i = 0; i < d; ++i) {
+            float x0 = sr[i], x1 = sr[d + i], x2 = sr[2 * d + i], x3 = sr[3 * d + i];
+            float bv = br[i];
+            for (int r = 0; r < 4; ++r) {
+                sr[r * d + i] = m[0][r] * x0 + m[1][r] * x1 + m[2][r] * x2 + m[3][r] * x3 + sp[r] * bv;
+            }
+        }
+    }
+    return 0;
+}
+
+RAD_API int rad_llm_dsv41_engram_gate(
+    void*, float* streams, const float* kv, const float* gate_w,
+    int d, int b, float rms_eps
+) {
+    for (int mr = 0; mr < b; ++mr) {
+        const float* vr = kv + ((size_t)mr * 5 + 4) * d;
+        for (int r = 0; r < 4; ++r) {
+            float* sr = streams + ((size_t)mr * 4 + r) * d;
+            const float* kr = kv + ((size_t)mr * 5 + r) * d;
+            const float* gw = gate_w + (size_t)r * d;
+            double qss = 0.0, kss = 0.0;
+            for (int i = 0; i < d; ++i) {
+                qss += (double)sr[i] * (double)sr[i];
+                kss += (double)kr[i] * (double)kr[i];
+            }
+            float qinv = 1.0f / std::sqrt((float)(qss / (double)d) + rms_eps);
+            float kinv = 1.0f / std::sqrt((float)(kss / (double)d) + rms_eps);
+            double dot = 0.0;
+            for (int i = 0; i < d; ++i) dot += (double)(sr[i] * qinv) * (double)(kr[i] * kinv) * (double)gw[i];
+            float sc = (float)dot / std::sqrt((float)d);
+            float sc_s = std::copysign(std::sqrt(std::max(std::fabs(sc), 1e-6f)), sc);
+            float gate = 1.0f / (1.0f + std::exp(-sc_s));
+            for (int i = 0; i < d; ++i) sr[i] += gate * vr[i];
+        }
+    }
+    return 0;
+}
+
+RAD_API int rad_llm_dsv41_kv_prep(
+    void*, float* q, const float* kv_in, const float* kv_norm_w, uint16_t* k_local_f16,
+    const float* comp_kv_in, const float* comp_gate_in, uint16_t* comp_raw_kv_f16, uint16_t* comp_raw_gate_f16,
+    const float* comp_norm_w, uint16_t* comp_kv_f16,
+    int n_head, int head_dim, int rope_dim, int start_pos, int b, int raw_ring, int comp_ratio,
+    float rope_theta, int yarn_orig, float yarn_factor, float rms_eps
+) {
+    int half_r = rope_dim >> 1;
+    int roff = head_dim - rope_dim;
+    if (q && rope_dim > 0) {
+        for (int mr = 0; mr < b; ++mr) {
+            for (int h = 0; h < n_head; ++h) {
+                float* qh = q + ((size_t)mr * n_head + h) * head_dim + roff;
+                for (int ri = 0; ri < half_r; ++ri) {
+                    float ang = cpu_dsv41_yarn_angle(start_pos + mr, ri, rope_dim, rope_theta, yarn_orig, yarn_factor);
+                    float sn = std::sin(ang), cs = std::cos(ang);
+                    float x0 = qh[2 * ri], x1 = qh[2 * ri + 1];
+                    qh[2 * ri] = x0 * cs - x1 * sn;
+                    qh[2 * ri + 1] = x0 * sn + x1 * cs;
+                }
+            }
+        }
+    }
+    std::vector<float> tmp((size_t)head_dim);
+    auto norm_rope_store = [&](const float* src, const float* nw, uint16_t* dst_base, int rope_pos, int dst_idx) {
+        double ss = 0.0;
+        for (int i = 0; i < head_dim; ++i) ss += (double)src[i] * (double)src[i];
+        float inv = 1.0f / std::sqrt((float)(ss / (double)head_dim) + rms_eps);
+        for (int i = 0; i < head_dim; ++i) tmp[i] = src[i] * inv * nw[i];
+        for (int ri = 0; ri < half_r; ++ri) {
+            float ang = cpu_dsv41_yarn_angle(rope_pos, ri, rope_dim, rope_theta, yarn_orig, yarn_factor);
+            float sn = std::sin(ang), cs = std::cos(ang);
+            float x0 = tmp[roff + 2 * ri], x1 = tmp[roff + 2 * ri + 1];
+            tmp[roff + 2 * ri] = x0 * cs - x1 * sn;
+            tmp[roff + 2 * ri + 1] = x0 * sn + x1 * cs;
+        }
+        uint16_t* dst = dst_base + (size_t)dst_idx * head_dim;
+        for (int i = 0; i < head_dim; ++i) dst[i] = rad_cpu::f32_to_f16(tmp[i]);
+    };
+    if (kv_in && kv_norm_w && k_local_f16) {
+        for (int mr = 0; mr < b; ++mr) {
+            int pos = start_pos + mr;
+            norm_rope_store(kv_in + (size_t)mr * head_dim, kv_norm_w, k_local_f16, pos, raw_ring > 0 ? (pos % raw_ring) : pos);
+        }
+    }
+    if (comp_kv_in && comp_norm_w && comp_kv_f16 && comp_ratio > 0) {
+        if (comp_ratio == 1) {
+            for (int mr = 0; mr < b; ++mr) {
+                int pos = start_pos + mr;
+                norm_rope_store(comp_kv_in + (size_t)mr * head_dim, comp_norm_w, comp_kv_f16, pos, pos);
+            }
+        } else if (comp_gate_in && comp_raw_kv_f16 && comp_raw_gate_f16) {
+            for (int mr = 0; mr < b; ++mr) {
+                int p = (start_pos + mr) % raw_ring;
+                const float* rk = comp_kv_in + (size_t)mr * head_dim;
+                const float* rg = comp_gate_in + (size_t)mr * head_dim;
+                uint16_t* dk = comp_raw_kv_f16 + (size_t)p * head_dim;
+                uint16_t* dg = comp_raw_gate_f16 + (size_t)p * head_dim;
+                for (int i = 0; i < head_dim; ++i) {
+                    dk[i] = rad_cpu::f32_to_f16(rk[i]);
+                    dg[i] = rad_cpu::f32_to_f16(rg[i]);
+                }
+            }
+            int cs = start_pos / 2;
+            int ce = (start_pos + b) / 2;
+            std::vector<float> blended((size_t)head_dim);
+            for (int c = cs; c < ce; ++c) {
+                int r0 = (2 * c) % raw_ring;
+                int r1 = (2 * c + 1) % raw_ring;
+                const uint16_t* k0 = comp_raw_kv_f16 + (size_t)r0 * head_dim;
+                const uint16_t* k1 = comp_raw_kv_f16 + (size_t)r1 * head_dim;
+                const uint16_t* g0 = comp_raw_gate_f16 + (size_t)r0 * head_dim;
+                const uint16_t* g1 = comp_raw_gate_f16 + (size_t)r1 * head_dim;
+                for (int i = 0; i < head_dim; ++i) {
+                    float sc0 = rad_cpu::f16_to_f32(g0[i]);
+                    float sc1 = rad_cpu::f16_to_f32(g1[i]);
+                    float mx = std::max(sc0, sc1);
+                    float e0 = std::exp(sc0 - mx);
+                    float e1 = std::exp(sc1 - mx);
+                    float w0 = e0 / (e0 + e1);
+                    blended[i] = w0 * rad_cpu::f16_to_f32(k0[i]) + (1.0f - w0) * rad_cpu::f16_to_f32(k1[i]);
+                }
+                norm_rope_store(blended.data(), comp_norm_w, comp_kv_f16, 2 * c, c);
+            }
+        }
+    }
+    return 0;
+}
+
+RAD_API int rad_llm_dsv41_mqa_attn(
+    void*, const float* q, const uint16_t* k_local_f16, const uint16_t* comp_kv_f16,
+    const float* sinks, float* out,
+    int n_head, int head_dim, int rope_dim, int start_pos, int b, int raw_ring, int swa_win, int comp_ratio,
+    float rope_theta, int yarn_orig, float yarn_factor, float scale
+) {
+    int roff = head_dim - rope_dim;
+    int half_r = rope_dim >> 1;
+    rad_cpu::parallel_for(b * n_head, [&](int j0, int j1) {
+        std::vector<float> acc((size_t)head_dim);
+        for (int job = j0; job < j1; ++job) {
+            int mr = job / n_head;
+            int h = job % n_head;
+            int seq_len = start_pos + mr + 1;
+            int p_start = (swa_win > 0 && seq_len > swa_win) ? (seq_len - swa_win) : 0;
+            const float* qh = q + ((size_t)mr * n_head + h) * head_dim;
+            std::fill(acc.begin(), acc.end(), 0.0f);
+            float m_max = sinks ? sinks[h] : -1e30f;
+            float l_sum = sinks ? 1.0f : 0.0f;
+            for (int p = p_start; p < seq_len; ++p) {
+                const uint16_t* kp = k_local_f16 + (size_t)(p % raw_ring) * head_dim;
+                float dot = 0.0f;
+                for (int i = 0; i < head_dim; ++i) dot += qh[i] * rad_cpu::f16_to_f32(kp[i]);
+                dot *= scale;
+                float nm = std::max(m_max, dot);
+                float alpha = std::exp(m_max - nm);
+                float beta = std::exp(dot - nm);
+                l_sum = l_sum * alpha + beta;
+                m_max = nm;
+                for (int i = 0; i < head_dim; ++i) acc[i] = acc[i] * alpha + beta * rad_cpu::f16_to_f32(kp[i]);
+            }
+            if (comp_kv_f16 && comp_ratio > 0) {
+                int n_comp = seq_len / comp_ratio;
+                for (int c = 0; c < n_comp; ++c) {
+                    const uint16_t* kp = comp_kv_f16 + (size_t)c * head_dim;
+                    float dot = 0.0f;
+                    for (int i = 0; i < head_dim; ++i) dot += qh[i] * rad_cpu::f16_to_f32(kp[i]);
+                    dot *= scale;
+                    float nm = std::max(m_max, dot);
+                    float alpha = std::exp(m_max - nm);
+                    float beta = std::exp(dot - nm);
+                    l_sum = l_sum * alpha + beta;
+                    m_max = nm;
+                    for (int i = 0; i < head_dim; ++i) acc[i] = acc[i] * alpha + beta * rad_cpu::f16_to_f32(kp[i]);
+                }
+            }
+            float inv = 1.0f / std::max(l_sum, 1e-20f);
+            float* oh = out + ((size_t)mr * n_head + h) * head_dim;
+            for (int i = 0; i < head_dim; ++i) oh[i] = acc[i] * inv;
+            for (int ri = 0; ri < half_r; ++ri) {
+                float ang = cpu_dsv41_yarn_angle(start_pos + mr, ri, rope_dim, rope_theta, yarn_orig, yarn_factor);
+                float sn = -std::sin(ang), cs = std::cos(ang);
+                float ox = oh[roff + 2 * ri], oy = oh[roff + 2 * ri + 1];
+                oh[roff + 2 * ri] = ox * cs - oy * sn;
+                oh[roff + 2 * ri + 1] = ox * sn + oy * cs;
+            }
+        }
+    });
     return 0;
 }
 

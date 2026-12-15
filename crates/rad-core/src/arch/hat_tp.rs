@@ -602,6 +602,11 @@ impl StandardLlm {
                     gdn_ssm_states.push(None);
                     kv.push(StdKvLayer { k: dev_alloc(k_bytes)?, v: dev_alloc(v_bytes)? });
                 }
+                StdAttn::Dsv41(_) => {
+                    conv_states.push(None);
+                    gdn_ssm_states.push(None);
+                    kv.push(StdKvLayer { k: dev_alloc(16)?, v: dev_alloc(16)? });
+                }
             }
         }
 
@@ -684,6 +689,9 @@ impl StandardLlm {
             hc,
             ple,
             qsa,
+            dsv41_mhc: None,
+            dsv41_engram: None,
+            host_embd: None,
             inv_embd,
             rot_lm_head,
             layers,
@@ -827,7 +835,7 @@ impl StandardLlm {
                     if sc.in_proj.fmt == LinearFormat::Q2_0 { any = true; }
                     pack(&sc.in_proj); pack(&sc.out_proj);
                 }
-                StdAttn::Mla(_) => {}
+                StdAttn::Mla(_) | StdAttn::Dsv41(_) => {}
             }
             match &layer.ffn {
                 StdFfn::Dense(m) => {
@@ -1178,6 +1186,8 @@ impl StandardLlm {
             let can_graph = !cfg!(target_os = "macos")
                 && all_moe_gpu
                 && self.has_lm_head
+                && self.dsv41_mhc.is_none()
+                && self.host_embd.is_none()
                 && self.cfg.head_dim <= 256
                 && std::env::var("RAD_STD_NO_GRAPH").map(|v| v != "1").unwrap_or(true);
             self.forward_chunk_ext(Some(&[tok]), None, &[p as i32], p, None, None, None)?;

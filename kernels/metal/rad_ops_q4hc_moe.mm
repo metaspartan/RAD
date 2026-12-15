@@ -1171,4 +1171,147 @@ int rad_llm_moe_exl3_i8_dn_grouped(void*, const uint8_t*, const void*, const flo
 int rad_llm_moe_exl3_i8_fused_grouped(void*, const uint8_t*, const uint8_t*, const uint8_t*, const float*, const float*, const int*, const int*, const int*, const int*, float*, int, int, int, int, int, int, int, int, int) { return 1; }
 int rad_llm_shexp_exl3_i8(void*, const uint8_t*, const uint8_t*, const uint8_t*, const float*, float*, int, int, int, int, int, int, int) { return 1; }
 
+struct Dsv41MhcPreHost {
+    int d;
+    int has_prev_pre;
+    int has_next_pre;
+    float rms_eps;
+    float hc_eps;
+};
+
+struct Dsv41MhcMixHost {
+    int d;
+    int sinkhorn_iters;
+    float hc_eps;
+};
+
+struct Dsv41EngramHost {
+    int d;
+    float rms_eps;
+};
+
+struct Dsv41KvPrepHost {
+    int n_head;
+    int head_dim;
+    int rope_dim;
+    int start_pos;
+    int ring;
+    int c_start;
+    float rope_theta;
+    int yarn_orig;
+    float yarn_factor;
+    float rms_eps;
+};
+
+struct Dsv41MqaHost {
+    int n_head;
+    int head_dim;
+    int rope_dim;
+    int start_pos;
+    int raw_ring;
+    int swa_win;
+    int comp_ratio;
+    int has_comp;
+    int has_sinks;
+    float rope_theta;
+    int yarn_orig;
+    float yarn_factor;
+    float scale;
+};
+
+int rad_llm_dsv41_mhc_pre_mix(
+    hipStream_t s, const float* streams, float* h_coeff, const float* hc_base, const float* hc_scale,
+    const float* prev_pre, const float* norm_w, float* next_pre, float* norm_out,
+    int d, int b, float rms_eps, float hc_eps
+) {
+    Dsv41MhcPreHost p{d, prev_pre ? 1 : 0, next_pre ? 1 : 0, rms_eps, hc_eps};
+    const void* bufs[8] = {
+        streams, h_coeff, hc_base, hc_scale,
+        prev_pre ? prev_pre : hc_base, norm_w,
+        next_pre ? next_pre : h_coeff, norm_out
+    };
+    rad_mtl_dispatch(s, "mtl_dsv41_mhc_pre_mix", (uint32_t)b, 1, 1, 256, 1, 1, bufs, 8, &p, sizeof(p));
+    return 0;
+}
+
+int rad_llm_dsv41_mhc_sinkhorn_mix(
+    hipStream_t s, float* streams, float* branch_io, const float* h_coeff,
+    int d, int b, int sinkhorn_iters, float hc_eps
+) {
+    Dsv41MhcMixHost p{d, sinkhorn_iters, hc_eps};
+    const void* bufs[3] = {streams, branch_io, h_coeff ? h_coeff : branch_io};
+    rad_mtl_dispatch(s, "mtl_dsv41_mhc_sinkhorn_mix", (uint32_t)((d + 255) / 256), (uint32_t)b, 1, 256, 1, 1, bufs, 3, &p, sizeof(p));
+    return 0;
+}
+
+int rad_llm_dsv41_engram_gate(
+    hipStream_t s, float* streams, const float* kv, const float* gate_w,
+    int d, int b, float rms_eps
+) {
+    Dsv41EngramHost p{d, rms_eps};
+    const void* bufs[3] = {streams, kv, gate_w};
+    rad_mtl_dispatch(s, "mtl_dsv41_engram_gate", 4, (uint32_t)b, 1, 256, 1, 1, bufs, 3, &p, sizeof(p));
+    return 0;
+}
+
+int rad_llm_dsv41_kv_prep(
+    hipStream_t s, float* q, const float* kv_in, const float* kv_norm_w, uint16_t* k_local_f16,
+    const float* comp_kv_in, const float* comp_gate_in, uint16_t* comp_raw_kv_f16, uint16_t* comp_raw_gate_f16,
+    const float* comp_norm_w, uint16_t* comp_kv_f16,
+    int n_head, int head_dim, int rope_dim, int start_pos, int b, int raw_ring, int comp_ratio,
+    float rope_theta, int yarn_orig, float yarn_factor, float rms_eps
+) {
+    if (q && rope_dim > 0) {
+        Dsv41KvPrepHost pq{n_head, head_dim, rope_dim, start_pos, raw_ring, 0, rope_theta, yarn_orig, yarn_factor, rms_eps};
+        const void* bufs[1] = {q};
+        uint32_t nt = (uint32_t)((rope_dim >> 1) > 32 ? (rope_dim >> 1) : 32);
+        rad_mtl_dispatch(s, "mtl_dsv41_q_rope", (uint32_t)n_head, (uint32_t)b, 1, nt, 1, 1, bufs, 1, &pq, sizeof(pq));
+    }
+    if (kv_in && kv_norm_w && k_local_f16) {
+        Dsv41KvPrepHost pk{n_head, head_dim, rope_dim, start_pos, raw_ring, 0, rope_theta, yarn_orig, yarn_factor, rms_eps};
+        const void* bufs[3] = {kv_in, kv_norm_w, k_local_f16};
+        rad_mtl_dispatch(s, "mtl_dsv41_kv_norm_rope_store", (uint32_t)b, 1, 1, 256, 1, 1, bufs, 3, &pk, sizeof(pk));
+    }
+    if (comp_kv_in && comp_norm_w && comp_kv_f16 && comp_ratio > 0) {
+        if (comp_ratio == 1) {
+            Dsv41KvPrepHost pc{n_head, head_dim, rope_dim, start_pos, 0, 0, rope_theta, yarn_orig, yarn_factor, rms_eps};
+            const void* bufs[3] = {comp_kv_in, comp_norm_w, comp_kv_f16};
+            rad_mtl_dispatch(s, "mtl_dsv41_kv_norm_rope_store", (uint32_t)b, 1, 1, 256, 1, 1, bufs, 3, &pc, sizeof(pc));
+        } else if (comp_gate_in && comp_raw_kv_f16 && comp_raw_gate_f16) {
+            Dsv41KvPrepHost ps{n_head, head_dim, rope_dim, start_pos, raw_ring, 0, rope_theta, yarn_orig, yarn_factor, rms_eps};
+            const void* sb[4] = {comp_kv_in, comp_gate_in, comp_raw_kv_f16, comp_raw_gate_f16};
+            rad_mtl_dispatch(s, "mtl_dsv41_raw_scatter", (uint32_t)b, 1, 1, 256, 1, 1, sb, 4, &ps, sizeof(ps));
+            int cs = start_pos / 2;
+            int ce = (start_pos + b) / 2;
+            int np = ce - cs;
+            if (np > 0) {
+                Dsv41KvPrepHost pp{n_head, head_dim, rope_dim, start_pos, raw_ring, cs, rope_theta, yarn_orig, yarn_factor, rms_eps};
+                const void* pb[4] = {comp_raw_kv_f16, comp_raw_gate_f16, comp_norm_w, comp_kv_f16};
+                rad_mtl_dispatch(s, "mtl_dsv41_csa2_pair", (uint32_t)np, 1, 1, 256, 1, 1, pb, 4, &pp, sizeof(pp));
+            }
+        }
+    }
+    return 0;
+}
+
+int rad_llm_dsv41_mqa_attn(
+    hipStream_t s, const float* q, const uint16_t* k_local_f16, const uint16_t* comp_kv_f16,
+    const float* sinks, float* out,
+    int n_head, int head_dim, int rope_dim, int start_pos, int b, int raw_ring, int swa_win, int comp_ratio,
+    float rope_theta, int yarn_orig, float yarn_factor, float scale
+) {
+    Dsv41MqaHost p{
+        n_head, head_dim, rope_dim, start_pos, raw_ring, swa_win, comp_ratio,
+        comp_kv_f16 ? 1 : 0, sinks ? 1 : 0, rope_theta, yarn_orig, yarn_factor, scale
+    };
+    const void* bufs[5] = {
+        q, k_local_f16,
+        comp_kv_f16 ? comp_kv_f16 : k_local_f16,
+        sinks ? sinks : q,
+        out
+    };
+    rad_mtl_dispatch(s, "mtl_dsv41_mqa_attn", (uint32_t)n_head, (uint32_t)b, 1, 256, 1, 1, bufs, 5, &p, sizeof(p));
+    return 0;
+}
+
 }

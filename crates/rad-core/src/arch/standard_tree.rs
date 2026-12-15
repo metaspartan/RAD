@@ -753,7 +753,7 @@ impl StandardLlm {
                 StdAttn::ShortConv(sc) => sc.rot_in,
                 StdAttn::Gqa(gqa) => gqa.rot_in,
                 StdAttn::Gdn(gdn) => gdn.rot_in,
-                StdAttn::Mla(_) => false,
+                StdAttn::Mla(_) | StdAttn::Dsv41(_) => false,
             };
             let attn_needs_q8 = match &layer.attn {
                 StdAttn::ShortConv(sc) => matches!(sc.in_proj.fmt, LinearFormat::Q4_0 | LinearFormat::Q8_0),

@@ -864,28 +864,6 @@ pub fn can_use_stacked_moe(cfg: &LlmConfig, is_gguf: bool, lin_fmt: LinearFormat
         && (cfg.n_ff_exp & 31) == 0
 }
 
-fn shared_ssd_moe_pool(n_ff_exp: usize, n_embd: usize) -> Result<std::sync::Arc<crate::weights::ssd_stream::SsdMoePool>> {
-    use crate::weights::ssd_stream::{ssd_cache_mb_env, SsdMoePool};
-    use std::sync::{Mutex, OnceLock, Weak};
-    static POOL: OnceLock<Mutex<Option<(usize, usize, Weak<SsdMoePool>)>>> = OnceLock::new();
-    let mut g = POOL.get_or_init(|| Mutex::new(None)).lock().unwrap();
-    if let Some((ff, emb, ref wk)) = *g {
-        if ff == n_ff_exp && emb == n_embd {
-            if let Some(arc) = wk.upgrade() {
-                return Ok(arc);
-            }
-        }
-    }
-    let cur_dev = rad_hip::get_device().unwrap_or(0);
-    let free_vram = rad_hip::mem_info(cur_dev).map(|(f, _)| f).unwrap_or(8usize << 30);
-    let budget = ssd_cache_mb_env()
-        .map(|mb| mb << 20)
-        .unwrap_or_else(|| ((free_vram * 55) / 100).clamp(512usize << 20, 8usize << 30));
-    let arc = SsdMoePool::new(n_ff_exp, n_embd, budget)?;
-    *g = Some((n_ff_exp, n_embd, std::sync::Arc::downgrade(&arc)));
-    Ok(arc)
-}
-
 fn ensure_gpu_iq_tables() -> bool {
     static INIT: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *INIT.get_or_init(|| {
@@ -913,6 +891,15 @@ pub fn load_stacked_moe_gguf(
     li: usize,
     lin_fmt: LinearFormat,
 ) -> Result<StackedMoeFfn> {
+    load_stacked_moe_gguf_ext(src, li, lin_fmt, false)
+}
+
+pub fn load_stacked_moe_gguf_ext(
+    src: &WeightSource,
+    li: usize,
+    lin_fmt: LinearFormat,
+    auto_ssd: bool,
+) -> Result<StackedMoeFfn> {
     let p = format!("blk.{li}");
     let router = src.load_linear_gpu(&format!("{p}.ffn_gate_inp.weight"), None, LinearFormat::F32)?;
     let router_bias = if src.has_tensor(&format!("{p}.exp_probs_b.bias")) {
@@ -920,23 +907,31 @@ pub fn load_stacked_moe_gguf(
     } else {
         None
     };
-    let use_ssd = crate::weights::ssd_stream::ssd_stream_enabled()
-        || crate::weights::ssd_stream::ssd_cache_mb_env().is_some();
-    let allow_iq = !use_ssd
-        && std::env::var("RAD_NO_IQ_MOE").map(|v| v != "1").unwrap_or(true)
+    let use_ssd = !crate::weights::ssd_stream::ssd_stream_disabled()
+        && (auto_ssd
+            || crate::weights::ssd_stream::ssd_stream_enabled()
+            || crate::weights::ssd_stream::ssd_cache_mb_env().is_some());
+    let gpu_iq_ok = std::env::var("RAD_NO_IQ_MOE").map(|v| v != "1").unwrap_or(true)
         && ensure_gpu_iq_tables();
+    let allow_iq = !use_ssd && gpu_iq_ok;
     let (w_gate_exps, w_up_exps, w_down_exps, gguf_iq_types, ssd_stream, n_expert, n_ff_exp) = if use_ssd {
         if let WeightSource::Gguf(g, _, _) = src {
-            let (gd, n_exp, n_ff, n_embd) = crate::weights::ssd_stream::build_ssd_gguf_desc(g, &format!("{p}.ffn_gate_exps.weight"))?;
+            let (gd, n_exp, n_ff, _n_embd) = crate::weights::ssd_stream::build_ssd_gguf_desc(g, &format!("{p}.ffn_gate_exps.weight"))?;
             let (ud, _, _, _) = crate::weights::ssd_stream::build_ssd_gguf_desc(g, &format!("{p}.ffn_up_exps.weight"))?;
             let (dd, _, _, _) = crate::weights::ssd_stream::build_ssd_gguf_desc(g, &format!("{p}.ffn_down_exps.weight"))?;
-            let pool = shared_ssd_moe_pool(n_ff, n_embd)?;
             (
                 dev_alloc(16)?,
                 dev_alloc(16)?,
                 dev_alloc(16)?,
                 None,
-                Some(crate::weights::ssd_stream::SsdMoeLayer { layer_idx: li, pool, gate: gd, up: ud, down: dd }),
+                Some(crate::weights::ssd_stream::SsdMoeLayer {
+                    layer_idx: li,
+                    pool_cell: std::sync::Arc::new(std::sync::OnceLock::new()),
+                    gate: gd,
+                    up: ud,
+                    down: dd,
+                    prefer_raw_iq: gpu_iq_ok,
+                }),
                 n_exp,
                 n_ff,
             )
@@ -1303,7 +1298,7 @@ pub fn run_stacked_moe_routed(
                 moe.n_expert as i32,
                 topk,
                 b as i32,
-                if cfg.moe_sigmoid_router { 1 } else { 0 },
+                cfg.moe_router_mode as i32,
                 if cfg.moe_norm_topk { 1 } else { 0 },
                 cfg.moe_router_scale,
             );
@@ -1562,6 +1557,7 @@ pub fn run_stacked_moe_routed(
             ops::rad_quantize_q8_1(s, norm_buf.ptr as *const f32, xq_buf.ptr, n_embd, b as i32);
         }
         if let Some(ref ssd) = moe.ssd_stream {
+            let pool = ssd.pool()?;
             let tk = topk as usize;
             let total_pairs = b * tk;
             let mut h_itop = vec![0i32; total_pairs];
@@ -1578,7 +1574,7 @@ pub fn run_stacked_moe_routed(
             if rc_d2h != rad_hip::HIP_SUCCESS {
                 anyhow::bail!("SSD MoE route d2h failed rc={rc_d2h}");
             }
-            let max_chunk_b = (ssd.pool.n_slots / tk.max(1)).max(1);
+            let max_chunk_b = (pool.n_slots / tk.max(1)).max(1);
             let xq_row_bytes = ((n_embd as usize) / 32) * 40;
             let mut t0 = 0usize;
             while t0 < b {
@@ -1592,7 +1588,7 @@ pub fn run_stacked_moe_routed(
                 let p0 = t0 * tk;
                 let p1 = (t0 + tb) * tk;
                 let mut h_slots = vec![0i32; tb * tk];
-                ssd.pool.ensure_batch(s, ssd.layer_idx, &ssd.gate, &ssd.up, &ssd.down, &h_itop[p0..p1], &mut h_slots)?;
+                pool.ensure_batch(s, ssd.layer_idx, &ssd.gate, &ssd.up, &ssd.down, &h_itop[p0..p1], &mut h_slots)?;
                 let rc_h2d = rad_hip::hipMemcpy(
                     (sc.d_itop.ptr as *mut i32).add(p0) as *mut core::ffi::c_void,
                     h_slots.as_ptr() as *const core::ffi::c_void,
@@ -1602,39 +1598,71 @@ pub fn run_stacked_moe_routed(
                 if rc_h2d != rad_hip::HIP_SUCCESS {
                     anyhow::bail!("SSD MoE slot h2d failed rc={rc_h2d}");
                 }
-                let xq_ptr = (xq_buf.ptr as *mut u8).add(t0 * xq_row_bytes) as *mut core::ffi::c_void;
-                if t0 > 0 {
-                    let norm_ptr = (norm_buf.ptr as *const f32).add(t0 * (n_embd as usize));
-                    ops::rad_quantize_q8_1(s, norm_ptr, xq_ptr, n_embd, tb as i32);
-                }
                 let itop_ptr = (sc.d_itop.ptr as *const i32).add(p0);
                 let wtop_ptr = (sc.d_wtop.ptr as *const f32).add(p0);
                 let out_ptr = (out_buf.ptr as *mut f32).add(t0 * (n_embd as usize));
-                ops_ext::rad_llm_moe_gu_act_q4_0(
-                    s,
-                    ssd.pool.pool_gate.ptr as *const u8,
-                    ssd.pool.pool_up.ptr as *const u8,
-                    xq_ptr as *const core::ffi::c_void,
-                    itop_ptr,
-                    sc.d_act_q8.ptr,
-                    moe.n_ff_exp as i32,
-                    n_embd,
-                    topk,
-                    tb as i32,
-                    act_i,
-                );
-                ops_ext::rad_llm_moe_dn_q4_0(
-                    s,
-                    ssd.pool.pool_down.ptr as *const u8,
-                    sc.d_act_q8.ptr,
-                    itop_ptr,
-                    wtop_ptr,
-                    out_ptr,
-                    n_embd,
-                    moe.n_ff_exp as i32,
-                    topk,
-                    tb as i32,
-                );
+                if let Some((gt, ut, dt)) = pool.raw_iq_types {
+                    let norm_ptr = (norm_buf.ptr as *const f32).add(t0 * (n_embd as usize));
+                    ops_ext::rad_llm_moe_gu_act_iq(
+                        s,
+                        pool.pool_gate.ptr as *const u8,
+                        pool.pool_up.ptr as *const u8,
+                        norm_ptr,
+                        itop_ptr,
+                        sc.d_act_q8.ptr,
+                        moe.n_ff_exp as i32,
+                        n_embd,
+                        topk,
+                        tb as i32,
+                        gt as i32,
+                        ut as i32,
+                        act_i,
+                    );
+                    ops_ext::rad_llm_moe_dn_iq(
+                        s,
+                        pool.pool_down.ptr as *const u8,
+                        sc.d_act_q8.ptr,
+                        itop_ptr,
+                        wtop_ptr,
+                        out_ptr,
+                        n_embd,
+                        moe.n_ff_exp as i32,
+                        topk,
+                        tb as i32,
+                        dt as i32,
+                    );
+                } else {
+                    let xq_ptr = (xq_buf.ptr as *mut u8).add(t0 * xq_row_bytes) as *mut core::ffi::c_void;
+                    if t0 > 0 {
+                        let norm_ptr = (norm_buf.ptr as *const f32).add(t0 * (n_embd as usize));
+                        ops::rad_quantize_q8_1(s, norm_ptr, xq_ptr, n_embd, tb as i32);
+                    }
+                    ops_ext::rad_llm_moe_gu_act_q4_0(
+                        s,
+                        pool.pool_gate.ptr as *const u8,
+                        pool.pool_up.ptr as *const u8,
+                        xq_ptr as *const core::ffi::c_void,
+                        itop_ptr,
+                        sc.d_act_q8.ptr,
+                        moe.n_ff_exp as i32,
+                        n_embd,
+                        topk,
+                        tb as i32,
+                        act_i,
+                    );
+                    ops_ext::rad_llm_moe_dn_q4_0(
+                        s,
+                        pool.pool_down.ptr as *const u8,
+                        sc.d_act_q8.ptr,
+                        itop_ptr,
+                        wtop_ptr,
+                        out_ptr,
+                        n_embd,
+                        moe.n_ff_exp as i32,
+                        topk,
+                        tb as i32,
+                    );
+                }
                 t0 += tb;
             }
             return Ok(());

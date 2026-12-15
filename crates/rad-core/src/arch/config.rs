@@ -15,6 +15,7 @@ pub enum ArchKind {
     Mixtral,
     Gemma,
     DeepSeek,
+    DeepSeek41,
     Glm4,
     GlmDsa,
     Glm5Next,
@@ -33,6 +34,7 @@ pub enum ActKind {
     SwiGlu = 0,
     GeGlu = 1,
     Situ = 2,
+    SwiGluClamped = 3,
 }
 
 #[derive(Debug, Clone)]
@@ -73,6 +75,7 @@ pub struct LlmConfig {
     pub n_ff_shared: usize,
     pub moe_norm_topk: bool,
     pub moe_sigmoid_router: bool,
+    pub moe_router_mode: u8,
     pub moe_router_scale: f32,
     pub first_k_dense_replace: usize,
     pub moe_layer_step: usize,
@@ -81,6 +84,14 @@ pub struct LlmConfig {
     pub has_shared_expert_gate: bool,
     pub q_lora_rank: usize,
     pub kv_lora_rank: usize,
+    pub o_groups: usize,
+    pub o_lora_rank: usize,
+    pub compress_ratios: Vec<usize>,
+    pub compress_rope_theta: f32,
+    pub kv_source_layers: Vec<usize>,
+    pub yarn_factor: f32,
+    pub yarn_orig_ctx: usize,
+    pub engram_pad_token_id: i32,
     pub qk_nope_head_dim: usize,
     pub qk_rope_head_dim: usize,
     pub v_head_dim: usize,
@@ -157,7 +168,8 @@ impl LlmConfig {
             "llama4" | "llama4_text" => ArchKind::Llama4,
             "mixtral" => ArchKind::Mixtral,
             "mistral" | "mistral3" | "ministral" | "pixtral" => ArchKind::Mistral,
-            "deepseek2" | "deepseek3" | "deepseek_v3" | "deepseek_v4" | "deepseek_v4_1" | "deepseek_v41" | "deepseek4" => ArchKind::DeepSeek,
+            "deepseek41" | "deepseek_v4_1" | "deepseek_v41" => ArchKind::DeepSeek41,
+            "deepseek2" | "deepseek3" | "deepseek_v3" | "deepseek_v4" | "deepseek4" => ArchKind::DeepSeek,
             "glm5-next" | "glm5_next" | "glm5_next_text" | "glm5next" | "glm5_3" | "glm53" | "glm5_3_flash" => ArchKind::Glm5Next,
             "glm_moe_dsa" | "glm-dsa" | "glm_dsa" | "glm5" | "glm5_moe" => ArchKind::GlmDsa,
             "glm4" | "glm4_moe" | "glm4moe" | "glm4_5" | "glm4_5_moe" | "glm4_7" | "glm47" | "chatglm" => ArchKind::Glm4,
@@ -293,14 +305,38 @@ impl LlmConfig {
             .map(|v| v as usize)
             .unwrap_or(n_ff);
         let has_shared_expert_gate = (0..n_layer).any(|li| g.has_tensor(&format!("blk.{li}.ffn_gate_inp_shexp.weight")));
+        let moe_gating_func = g.kv_u64(&format!("{p}.expert_gating_func")).unwrap_or(0);
         let moe_sigmoid_router = matches!(
             arch,
-            ArchKind::DeepSeek | ArchKind::Llama4 | ArchKind::Glm4 | ArchKind::GlmDsa | ArchKind::Glm5Next | ArchKind::MiniMax | ArchKind::Ernie5
+            ArchKind::DeepSeek | ArchKind::DeepSeek41 | ArchKind::Llama4 | ArchKind::Glm4 | ArchKind::GlmDsa | ArchKind::Glm5Next | ArchKind::MiniMax | ArchKind::Ernie5
         );
-        let moe_norm_topk = !matches!(arch, ArchKind::Llama4);
+        let moe_router_mode = if moe_gating_func == 4 || arch == ArchKind::DeepSeek41 {
+            2u8
+        } else if moe_sigmoid_router {
+            1u8
+        } else {
+            0u8
+        };
+        let moe_norm_topk = g.kv_bool(&format!("{p}.expert_weights_norm")).unwrap_or(!matches!(arch, ArchKind::Llama4));
         let moe_router_scale = g.kv_f32(&format!("{p}.expert_weights_scale")).unwrap_or(1.0);
         let q_lora_rank = g.kv_u64(&format!("{p}.attention.q_lora_rank")).unwrap_or(0) as usize;
         let kv_lora_rank = g.kv_u64(&format!("{p}.attention.kv_lora_rank")).unwrap_or(0) as usize;
+        let o_groups = g.kv_u64(&format!("{p}.attention.output_group_count")).unwrap_or(0) as usize;
+        let o_lora_rank = g.kv_u64(&format!("{p}.attention.output_lora_rank")).unwrap_or(0) as usize;
+        let compress_ratios: Vec<usize> = g
+            .kv_u32_arr(&format!("{p}.attention.compress_ratios"))
+            .map(|a| a.into_iter().take(n_layer).map(|v| v as usize).collect())
+            .unwrap_or_default();
+        let compress_rope_theta = g
+            .kv_f32(&format!("{p}.attention.compress_rope_freq_base"))
+            .unwrap_or(rope_theta);
+        let kv_source_layers: Vec<usize> = g
+            .kv_u32_arr(&format!("{p}.attention.kv_source_layers"))
+            .map(|a| a.into_iter().map(|v| v as usize).collect())
+            .unwrap_or_default();
+        let yarn_factor = g.kv_f32(&format!("{p}.rope.scaling.factor")).unwrap_or(1.0);
+        let yarn_orig_ctx = g.kv_u64(&format!("{p}.rope.scaling.original_context_length")).unwrap_or(0) as usize;
+        let engram_pad_token_id = g.kv_u64(&format!("{p}.engram.pad_token_id")).unwrap_or(2) as i32;
         let key_mla = g.kv_u64(&format!("{p}.attention.key_length_mla")).unwrap_or(0) as usize;
         let v_head_dim = g.kv_u64(&format!("{p}.attention.value_length_mla")).unwrap_or(head_dim as u64) as usize;
         let qk_rope_head_dim = if key_mla > 0 { rope_dim.min(key_mla) } else { 0 };
@@ -357,7 +393,17 @@ impl LlmConfig {
         if indexer_kpool == 0 {
             indexer_kpool = 1;
         }
-        let swiglu_clamp = g.kv_f32(&format!("{p}.swiglu_clamp_exp")).unwrap_or(0.0);
+        let swiglu_clamp = g
+            .kv_f32(&format!("{p}.swiglu_clamp_exp"))
+            .or_else(|| g.kv_f32_arr(&format!("{p}.swiglu_clamp_exp")).and_then(|a| a.first().copied()))
+            .or_else(|| g.kv_f32(&format!("{p}.swiglu_clamp_shexp")))
+            .or_else(|| g.kv_f32_arr(&format!("{p}.swiglu_clamp_shexp")).and_then(|a| a.first().copied()))
+            .unwrap_or(0.0);
+        let act_kind = if arch == ArchKind::DeepSeek41 && swiglu_clamp > 0.0 {
+            ActKind::SwiGluClamped
+        } else {
+            act_kind
+        };
         let swiglu_alpha = g.kv_f32(&format!("{p}.swiglu_alpha")).unwrap_or(1.0);
         let norm_weight_offset = if arch == ArchKind::Gemma || g.kv_bool(&format!("{p}.use_gemma_norm")).unwrap_or(false) { 1.0 } else { norm_weight_offset };
         let mut eos = Vec::new();
@@ -412,6 +458,7 @@ impl LlmConfig {
             n_ff_shared,
             moe_norm_topk,
             moe_sigmoid_router,
+            moe_router_mode,
             moe_router_scale,
             first_k_dense_replace,
             moe_layer_step,
@@ -420,6 +467,14 @@ impl LlmConfig {
             has_shared_expert_gate,
             q_lora_rank,
             kv_lora_rank,
+            o_groups,
+            o_lora_rank,
+            compress_ratios,
+            compress_rope_theta,
+            kv_source_layers,
+            yarn_factor,
+            yarn_orig_ctx,
+            engram_pad_token_id,
             qk_nope_head_dim,
             qk_rope_head_dim,
             v_head_dim,
@@ -648,11 +703,34 @@ impl LlmConfig {
             .map(|s| s == "sigmoid")
             .unwrap_or(matches!(
                 arch,
-                ArchKind::DeepSeek | ArchKind::Llama4 | ArchKind::Glm4 | ArchKind::GlmDsa | ArchKind::Glm5Next | ArchKind::MiniMax | ArchKind::Ernie5
+                ArchKind::DeepSeek | ArchKind::DeepSeek41 | ArchKind::Llama4 | ArchKind::Glm4 | ArchKind::GlmDsa | ArchKind::Glm5Next | ArchKind::MiniMax | ArchKind::Ernie5
             ));
+        let moe_router_mode = if arch == ArchKind::DeepSeek41 {
+            2u8
+        } else if moe_sigmoid_router {
+            1u8
+        } else {
+            0u8
+        };
         let moe_router_scale = tc.get("routed_scaling_factor").and_then(|v| v.as_f64()).unwrap_or(1.0) as f32;
         let q_lora_rank = tc.get("q_lora_rank").and_then(|v| v.as_u64()).unwrap_or(0) as usize;
         let kv_lora_rank = tc.get("kv_lora_rank").and_then(|v| v.as_u64()).unwrap_or(0) as usize;
+        let o_groups = tc.get("o_groups").and_then(|v| v.as_u64()).unwrap_or(0) as usize;
+        let o_lora_rank = tc.get("o_lora_rank").and_then(|v| v.as_u64()).unwrap_or(0) as usize;
+        let compress_ratios: Vec<usize> = tc
+            .get("compress_ratios")
+            .and_then(|v| v.as_array())
+            .map(|a| a.iter().take(n_layer).filter_map(|x| x.as_u64().map(|u| u as usize)).collect())
+            .unwrap_or_default();
+        let compress_rope_theta = tc.get("compress_rope_theta").and_then(|v| v.as_f64()).unwrap_or(rope_theta as f64) as f32;
+        let kv_source_layers: Vec<usize> = tc
+            .get("kv_source_layer_ids")
+            .and_then(|v| v.as_array())
+            .map(|a| a.iter().filter_map(|x| x.as_u64().map(|u| u as usize)).collect())
+            .unwrap_or_default();
+        let yarn_factor = tc.get("rope_scaling").and_then(|r| r.get("factor")).and_then(|v| v.as_f64()).unwrap_or(1.0) as f32;
+        let yarn_orig_ctx = tc.get("rope_scaling").and_then(|r| r.get("original_max_position_embeddings")).and_then(|v| v.as_u64()).unwrap_or(0) as usize;
+        let engram_pad_token_id = tc.get("pad_token_id").or_else(|| root_cfg.get("pad_token_id")).and_then(|v| v.as_i64()).unwrap_or(2) as i32;
         let qk_nope_head_dim = tc.get("qk_nope_head_dim").and_then(|v| v.as_u64()).unwrap_or(0) as usize;
         let qk_rope_head_dim = tc.get("qk_rope_head_dim").and_then(|v| v.as_u64()).unwrap_or(0) as usize;
         let v_head_dim = tc.get("v_head_dim").and_then(|v| v.as_u64()).unwrap_or(head_dim as u64) as usize;
@@ -811,6 +889,7 @@ impl LlmConfig {
             n_ff_shared,
             moe_norm_topk,
             moe_sigmoid_router,
+            moe_router_mode,
             moe_router_scale,
             first_k_dense_replace,
             moe_layer_step,
@@ -819,6 +898,14 @@ impl LlmConfig {
             has_shared_expert_gate,
             q_lora_rank,
             kv_lora_rank,
+            o_groups,
+            o_lora_rank,
+            compress_ratios,
+            compress_rope_theta,
+            kv_source_layers,
+            yarn_factor,
+            yarn_orig_ctx,
+            engram_pad_token_id,
             qk_nope_head_dim,
             qk_rope_head_dim,
             v_head_dim,

@@ -118,7 +118,7 @@ impl StandardLlm {
     }
 
     pub fn enable_multi(&mut self, want_seqs: usize) -> Result<usize> {
-        if (!self.has_lm_head && self.tp_world <= 1) || want_seqs <= 1 || self.looped.is_some() {
+        if (!self.has_lm_head && self.tp_world <= 1) || want_seqs <= 1 || self.looped.is_some() || self.dsv41_mhc.is_some() || self.host_embd.is_some() {
             return Ok(1);
         }
         if let Some(ref m) = self.multi {
@@ -683,13 +683,14 @@ impl StandardLlm {
                     StdAttn::ShortConv(sc) => sc.rot_in,
                     StdAttn::Gqa(gqa) => gqa.rot_in,
                     StdAttn::Gdn(gdn) => gdn.rot_in,
-                    StdAttn::Mla(_) => false,
+                    StdAttn::Mla(_) | StdAttn::Dsv41(_) => false,
                 };
                 let attn_needs_q8 = match &layer.attn {
                     StdAttn::ShortConv(sc) => matches!(sc.in_proj.fmt, LinearFormat::Q4_0 | LinearFormat::Q8_0),
                     StdAttn::Gqa(gqa) => matches!(gqa.wq.fmt, LinearFormat::Q4_0 | LinearFormat::Q8_0) || self.qsa.is_some(),
                     StdAttn::Gdn(gdn) => matches!(gdn.wqkv.fmt, LinearFormat::Q4_0 | LinearFormat::Q8_0),
                     StdAttn::Mla(_) => true,
+                    StdAttn::Dsv41(_) => false,
                 };
                 let delta_ptr = if has_pending_res { self.proj_out.ptr as *const f32 } else { std::ptr::null() };
                 let post_ptr = if has_pending_res { pending_post_ffn } else { std::ptr::null() };
@@ -1664,6 +1665,9 @@ impl StandardLlm {
                             }
                         }
                         mla_a.wo.matmul(s, self.attn_out.ptr as *const f32, self.xq_buf.ptr, self.proj_out.ptr as *mut f32, b)?;
+                    }
+                    StdAttn::Dsv41(_) => {
+                        anyhow::bail!("Dsv41 attention requires single-sequence path");
                     }
                 }
                 if self.tp_world > 1 { self.maybe_tp_allreduce(s, self.proj_out.ptr as *mut f32, b * self.cfg.n_embd, (global_li * 2) as u32)?; }

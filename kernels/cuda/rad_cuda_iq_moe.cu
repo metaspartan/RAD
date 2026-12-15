@@ -69,6 +69,15 @@ __device__ __forceinline__ float iq_act(float x, int act_kind) {
     return x / (1.0f + expf(-x));
 }
 
+__device__ __forceinline__ float iq_act_mul(float g, float u, int act_kind) {
+    if (act_kind == 3) {
+        float gc = fminf(g, 10.0f);
+        float uc = fminf(fmaxf(u, -10.0f), 10.0f);
+        return (gc / (1.0f + expf(-gc))) * uc;
+    }
+    return iq_act(g, act_kind) * u;
+}
+
 __device__ __forceinline__ void iq_get_scale_min_k4(int j, const uint8_t* q, uint8_t& sc, uint8_t& mn) {
     if (j < 4) {
         sc = q[j] & 63u;
@@ -419,7 +428,7 @@ __global__ void cu_moe_gu_act_iq_same_k(
     g_acc = iq_warp_sum(g_acc);
     u_acc = iq_warp_sum(u_acc);
     if (lane == 0) {
-        act_f16[(size_t)pair_idx * (size_t)n_ff + (size_t)row] = __float2half(iq_act(g_acc, act_kind) * u_acc);
+        act_f16[(size_t)pair_idx * (size_t)n_ff + (size_t)row] = __float2half(iq_act_mul(g_acc, u_acc, act_kind));
     }
 }
 
@@ -529,7 +538,7 @@ __global__ void cu_moe_gu_act_iq_k(
     g_acc = iq_warp_sum(g_acc);
     u_acc = iq_warp_sum(u_acc);
     if (lane == 0) {
-        act_f16[(size_t)pair_idx * (size_t)n_ff + (size_t)row] = __float2half(iq_act(g_acc, act_kind) * u_acc);
+        act_f16[(size_t)pair_idx * (size_t)n_ff + (size_t)row] = __float2half(iq_act_mul(g_acc, u_acc, act_kind));
     }
 }
 
@@ -652,7 +661,7 @@ __global__ void cu_moe_gu_act_grouped_iq_k(
                     float gv = iq_warp_sum(g_acc[m]);
                     float uv = iq_warp_sum(u_acc[m]);
                     if (lane == 0) {
-                        act_f16[(size_t)pairs[m] * (size_t)n_ff + (size_t)row] = __float2half(iq_act(gv, act_kind) * uv);
+                        act_f16[(size_t)pairs[m] * (size_t)n_ff + (size_t)row] = __float2half(iq_act_mul(gv, uv, act_kind));
                     }
                 }
             }
@@ -811,7 +820,7 @@ __global__ void cu_moe_gu_act_grouped_iq_same_k(
                     float gv = iq_warp_sum(g_acc[m]);
                     float uv = iq_warp_sum(u_acc[m]);
                     if (lane == 0) {
-                        act_f16[(size_t)pairs[m] * (size_t)n_ff + (size_t)row] = __float2half(iq_act(gv, act_kind) * uv);
+                        act_f16[(size_t)pairs[m] * (size_t)n_ff + (size_t)row] = __float2half(iq_act_mul(gv, uv, act_kind));
                     }
                 }
             }
@@ -949,6 +958,8 @@ int rad_llm_moe_gu_act_iq(
     __half* ah = reinterpret_cast<__half*>(act_f16);
     if (gate_ty == up_ty) {
         switch (gate_ty) {
+            case 10: cu_moe_gu_act_iq_same_k<10><<<g, th, smem, s>>>(w_gate_exps, w_up_exps, x_f32, d_itop, ah, n_ff, k_dim, topk, b, act_kind); return 0;
+            case 19: cu_moe_gu_act_iq_same_k<19><<<g, th, smem, s>>>(w_gate_exps, w_up_exps, x_f32, d_itop, ah, n_ff, k_dim, topk, b, act_kind); return 0;
             case 21: cu_moe_gu_act_iq_same_k<21><<<g, th, smem, s>>>(w_gate_exps, w_up_exps, x_f32, d_itop, ah, n_ff, k_dim, topk, b, act_kind); return 0;
             case 22: cu_moe_gu_act_iq_same_k<22><<<g, th, smem, s>>>(w_gate_exps, w_up_exps, x_f32, d_itop, ah, n_ff, k_dim, topk, b, act_kind); return 0;
             case 18: cu_moe_gu_act_iq_same_k<18><<<g, th, smem, s>>>(w_gate_exps, w_up_exps, x_f32, d_itop, ah, n_ff, k_dim, topk, b, act_kind); return 0;
@@ -981,6 +992,8 @@ int rad_llm_moe_dn_iq(
     cudaStream_t s = (cudaStream_t)s_v;
     const __half* ah = reinterpret_cast<const __half*>(act_f16);
     switch (dn_ty) {
+        case 10: cu_moe_dn_iq_t_k<10><<<g, th, smem_h, s>>>(w_down_exps, ah, d_itop, d_wtop, out_f32, n_embd, n_ff, topk, b); return 0;
+        case 19: cu_moe_dn_iq_t_k<19><<<g, th, smem_h, s>>>(w_down_exps, ah, d_itop, d_wtop, out_f32, n_embd, n_ff, topk, b); return 0;
         case 21: cu_moe_dn_iq_t_k<21><<<g, th, smem_h, s>>>(w_down_exps, ah, d_itop, d_wtop, out_f32, n_embd, n_ff, topk, b); return 0;
         case 22: cu_moe_dn_iq_t_k<22><<<g, th, smem_h, s>>>(w_down_exps, ah, d_itop, d_wtop, out_f32, n_embd, n_ff, topk, b); return 0;
         case 18: cu_moe_dn_iq_t_k<18><<<g, th, smem_h, s>>>(w_down_exps, ah, d_itop, d_wtop, out_f32, n_embd, n_ff, topk, b); return 0;
@@ -1016,6 +1029,8 @@ int rad_llm_moe_gu_act_grouped_iq(
     __half* ah = reinterpret_cast<__half*>(act_f16);
     if (gate_ty == up_ty) {
         switch (gate_ty) {
+            case 10: cu_moe_gu_act_grouped_iq_same_k<10><<<g, th, smem_f, s>>>(w_gate_exps, w_up_exps, x_f32, d_act_exps, d_exp_offsets, d_exp_pairs, d_n_act, ah, n_ff, k_dim, topk, act_kind); return 0;
+            case 19: cu_moe_gu_act_grouped_iq_same_k<19><<<g, th, smem_f, s>>>(w_gate_exps, w_up_exps, x_f32, d_act_exps, d_exp_offsets, d_exp_pairs, d_n_act, ah, n_ff, k_dim, topk, act_kind); return 0;
             case 21: cu_moe_gu_act_grouped_iq_same_k<21><<<g, th, smem_f, s>>>(w_gate_exps, w_up_exps, x_f32, d_act_exps, d_exp_offsets, d_exp_pairs, d_n_act, ah, n_ff, k_dim, topk, act_kind); return 0;
             case 22: cu_moe_gu_act_grouped_iq_same_k<22><<<g, th, smem_f, s>>>(w_gate_exps, w_up_exps, x_f32, d_act_exps, d_exp_offsets, d_exp_pairs, d_n_act, ah, n_ff, k_dim, topk, act_kind); return 0;
             case 18: cu_moe_gu_act_grouped_iq_same_k<18><<<g, th, smem_f, s>>>(w_gate_exps, w_up_exps, x_f32, d_act_exps, d_exp_offsets, d_exp_pairs, d_n_act, ah, n_ff, k_dim, topk, act_kind); return 0;
@@ -1055,6 +1070,8 @@ int rad_llm_moe_dn_grouped_iq(
     const __half* ah = reinterpret_cast<const __half*>(act_f16);
     bool launched = true;
     switch (dn_ty) {
+        case 10: cu_moe_dn_grouped_iq_t_k<10><<<g, th, smem_h, s>>>(w_down_exps, ah, d_wtop, d_act_exps, d_exp_offsets, d_exp_pairs, d_n_act, slots_ptr, out_f32, n_embd, n_ff, topk); break;
+        case 19: cu_moe_dn_grouped_iq_t_k<19><<<g, th, smem_h, s>>>(w_down_exps, ah, d_wtop, d_act_exps, d_exp_offsets, d_exp_pairs, d_n_act, slots_ptr, out_f32, n_embd, n_ff, topk); break;
         case 21: cu_moe_dn_grouped_iq_t_k<21><<<g, th, smem_h, s>>>(w_down_exps, ah, d_wtop, d_act_exps, d_exp_offsets, d_exp_pairs, d_n_act, slots_ptr, out_f32, n_embd, n_ff, topk); break;
         case 22: cu_moe_dn_grouped_iq_t_k<22><<<g, th, smem_h, s>>>(w_down_exps, ah, d_wtop, d_act_exps, d_exp_offsets, d_exp_pairs, d_n_act, slots_ptr, out_f32, n_embd, n_ff, topk); break;
         case 18: cu_moe_dn_grouped_iq_t_k<18><<<g, th, smem_h, s>>>(w_down_exps, ah, d_wtop, d_act_exps, d_exp_offsets, d_exp_pairs, d_n_act, slots_ptr, out_f32, n_embd, n_ff, topk); break;

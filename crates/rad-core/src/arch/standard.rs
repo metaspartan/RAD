@@ -2,6 +2,7 @@ use anyhow::Result;
 use rad_hip::{DevBuf, HipStream};
 use std::path::Path;
 use crate::arch::config::LlmConfig;
+use crate::arch::dsv41::{self, Dsv41Attn, Dsv41EngramState, Dsv41MhcState};
 use crate::arch::gdn::{self, GdnAttn, HadamardCtx};
 use crate::arch::mla::{self, MlaAttn};
 use crate::arch::ops_ext;
@@ -9,6 +10,7 @@ use crate::arch::ple::PleState;
 use crate::arch::q4hc::{self, HcState};
 use crate::arch::qsa::QsaState;
 use crate::ops;
+use crate::weights::ssd_stream::{self, HostEmbedTable};
 use crate::weights::{dev_alloc, dev_copy_from, dev_copy_to_host, GpuLinear, LinearFormat, WeightSource};
 
 pub struct DenseMlp {
@@ -58,6 +60,7 @@ pub(super) enum StdAttn {
     Mla(MlaAttn),
     ShortConv(ShortConvBlock),
     Gdn(GdnAttn),
+    Dsv41(Dsv41Attn),
 }
 
 pub(super) struct StdLayer {
@@ -92,6 +95,9 @@ pub struct StandardLlm {
     pub(super) hc: Option<HcState>,
     pub(super) ple: Option<PleState>,
     pub(super) qsa: Option<QsaState>,
+    pub(super) dsv41_mhc: Option<Dsv41MhcState>,
+    pub(super) dsv41_engram: Option<Dsv41EngramState>,
+    pub(super) host_embd: Option<HostEmbedTable>,
     pub(super) inv_embd: bool,
     pub(super) rot_lm_head: bool,
     pub(super) layers: Vec<StdLayer>,
@@ -286,10 +292,54 @@ impl StandardLlm {
         if let Some(lim) = layer_limit {
             cfg.n_layer = cfg.n_layer.min(lim);
         }
+        let vram_before_load = rad_hip::mem_info(rad_hip::get_device().unwrap_or(0))
+            .map(|(f, _)| f)
+            .unwrap_or(16usize << 30);
+        let raw_iq_ok = unsafe { ops_ext::rad_llm_moe_iq_supported() != 0 };
+        let auto_ssd = if let WeightSource::Gguf(ref g, _, _) = src {
+            let (est_exp, est_dense) = ssd_stream::estimate_gguf_moe_bytes(g, cfg.n_layer, raw_iq_ok);
+            let trig = ssd_stream::should_auto_ssd_stream(est_exp, est_dense);
+            if trig && !ssd_stream::ssd_stream_enabled() {
+                eprintln!(
+                    "rad: auto-enabling hybrid VRAM+RAM+SSD streaming (experts {:.2} GB + dense {:.2} GB > VRAM budget)",
+                    est_exp as f64 / (1024.0 * 1024.0 * 1024.0),
+                    est_dense as f64 / (1024.0 * 1024.0 * 1024.0)
+                );
+            }
+            trig
+        } else {
+            false
+        };
+        let mut default_batch = 512usize;
+        let mut free_b: usize = 0;
+        let mut total_b: usize = 0;
+        if unsafe { rad_hip::hipMemGetInfo(&mut free_b, &mut total_b) } == rad_hip::HIP_SUCCESS {
+            if auto_ssd {
+                default_batch = if ssd_stream::max_vram_mb_env().map(|m| m <= 12288).unwrap_or(false) || total_b <= (18usize << 30) {
+                    128
+                } else {
+                    256
+                };
+            } else if total_b >= 60 * 1024 * 1024 * 1024 {
+                default_batch = 4096;
+            } else if total_b >= 28 * 1024 * 1024 * 1024 {
+                default_batch = 2048;
+            } else if total_b >= 20 * 1024 * 1024 * 1024 {
+                default_batch = 1024;
+            } else if free_b < 2 * 1024 * 1024 * 1024 {
+                default_batch = 256;
+            }
+        }
+        let env_batch = std::env::var("RAD_PREFILL_CHUNK")
+            .ok()
+            .and_then(|v| v.parse::<usize>().ok())
+            .filter(|&v| v >= 64)
+            .unwrap_or(default_batch);
+        let max_batch = env_batch.min(max_ctx.max(64));
         let is_nvfp4_hf = !src.is_gguf()
             && src.has_tensor(&format!("{}0.mlp.experts.0.gate_proj.weight_scale_2", cfg.layer_prefix))
             && unsafe { ops_ext::rad_llm_moe_nvfp4_supported() != 0 };
-        let lin_fmt = if prefer_q4 && !is_nvfp4_hf { LinearFormat::Q4_0 } else { LinearFormat::Q8_0 };
+        let lin_fmt = if (prefer_q4 || auto_ssd) && !is_nvfp4_hf { LinearFormat::Q4_0 } else { LinearFormat::Q8_0 };
         let nv_dq4 = if is_nvfp4_hf { std::env::var("RAD_NVFP4_DENSE_Q4").ok().and_then(|s| s.parse::<u8>().ok()).unwrap_or(0) } else { 0 };
         let gqa_fmt = if nv_dq4 == 3 { LinearFormat::Q4_0 } else { lin_fmt };
         let wp = &cfg.weight_prefix;
@@ -304,22 +354,46 @@ impl StandardLlm {
             .ok_or_else(|| anyhow::anyhow!("missing token embedding weight"))?;
         let mut free_vram_emb: usize = 0;
         let mut total_vram_emb: usize = 0;
-        let tight_vram_moe = src.is_gguf()
-            && cfg.n_expert >= 128
-            && unsafe { rad_hip::hipMemGetInfo(&mut free_vram_emb, &mut total_vram_emb) } == rad_hip::HIP_SUCCESS
-            && total_vram_emb <= (18usize << 30);
-        let emb_fmt = if tight_vram_moe && prefer_q4 && unsafe { ops_ext::rad_llm_moe_iq_supported() != 0 } { LinearFormat::Q4_0 } else { LinearFormat::Q8_0 };
-        let emb_lin = src.load_linear_gpu(emb_name, None, emb_fmt)?;
-        let tok_embd_fmt = match emb_lin.fmt {
-            LinearFormat::Q1_0 => 41,
-            LinearFormat::Q2_0 => 42,
-            LinearFormat::Q4_0 => 2,
-            LinearFormat::Q8_0 => 8,
-            LinearFormat::Exl3I8(_) => 43,
-            LinearFormat::Bf16 => 30,
-            LinearFormat::F32 => 0,
+        let tight_vram_moe = auto_ssd
+            || (src.is_gguf()
+                && cfg.n_expert >= 128
+                && unsafe { rad_hip::hipMemGetInfo(&mut free_vram_emb, &mut total_vram_emb) } == rad_hip::HIP_SUCCESS
+                && total_vram_emb <= (18usize << 30));
+        let has_sep_lm_head = src
+            .first_existing(&["output.weight", "lm_head.weight", "language_model.lm_head.weight"])
+            .is_some();
+        let emb_fmt = if (tight_vram_moe && prefer_q4 && raw_iq_ok) || auto_ssd { LinearFormat::Q4_0 } else { LinearFormat::Q8_0 };
+        let (tok_embd, tok_embd_fmt, host_embd) = if auto_ssd && has_sep_lm_head && cfg.n_expert >= 64 {
+            if let WeightSource::Gguf(ref g, _, _) = src {
+                let he = HostEmbedTable::open_gguf(g, emb_name, cfg.embd_scale)?;
+                eprintln!("rad: hybrid mode streaming {emb_name} from host/SSD (0 MB VRAM)");
+                (dev_alloc(16)?, 0, Some(he))
+            } else {
+                let emb_lin = src.load_linear_gpu(emb_name, None, emb_fmt)?;
+                let f = match emb_lin.fmt {
+                    LinearFormat::Q1_0 => 41,
+                    LinearFormat::Q2_0 => 42,
+                    LinearFormat::Q4_0 => 2,
+                    LinearFormat::Q8_0 => 8,
+                    LinearFormat::Exl3I8(_) => 43,
+                    LinearFormat::Bf16 => 30,
+                    LinearFormat::F32 => 0,
+                };
+                (emb_lin.w, f, None)
+            }
+        } else {
+            let emb_lin = src.load_linear_gpu(emb_name, None, emb_fmt)?;
+            let f = match emb_lin.fmt {
+                LinearFormat::Q1_0 => 41,
+                LinearFormat::Q2_0 => 42,
+                LinearFormat::Q4_0 => 2,
+                LinearFormat::Q8_0 => 8,
+                LinearFormat::Exl3I8(_) => 43,
+                LinearFormat::Bf16 => 30,
+                LinearFormat::F32 => 0,
+            };
+            (emb_lin.w, f, None)
         };
-        let tok_embd = emb_lin.w;
         let out_norm = if load_lm_head {
             src.load_f32_dev_first(&[
                 "output_norm.weight",
@@ -337,7 +411,7 @@ impl StandardLlm {
                 "lm_head.weight",
                 "language_model.lm_head.weight",
             ]) {
-                Some(src.load_linear_gpu(hn, None, if tight_vram_moe && prefer_q4 { emb_fmt } else { LinearFormat::Q8_0 })?)
+                Some(src.load_linear_gpu(hn, None, if auto_ssd || (tight_vram_moe && prefer_q4) { emb_fmt } else { LinearFormat::Q8_0 })?)
             } else {
                 None
             }
@@ -351,6 +425,12 @@ impl StandardLlm {
         let rot_lm_head = hadamard.is_some()
             && (hdmd_weights.contains("output.weight") || (lm_head.is_none() && hdmd_weights.contains("token_embd.weight")));
 
+        let dsv41_comp_slots = if is_gguf && dsv41::has_dsv41_attn_tensors(&src, 0) {
+            dsv41::load_dsv41_comp_slots(&src, &cfg, max_ctx, max_batch, lin_fmt)?
+        } else {
+            Vec::new()
+        };
+
         let lp = &cfg.layer_prefix;
         let mut layers = Vec::with_capacity(cfg.n_layer);
         for i in 0..cfg.n_layer {
@@ -359,7 +439,7 @@ impl StandardLlm {
                 let p = format!("blk.{i}");
                 let ffn = if is_moe && src.has_tensor(&format!("{p}.ffn_gate_exps.weight")) {
                     if q4hc::can_use_stacked_moe(&cfg, true, lin_fmt) {
-                        StdFfn::MoeStacked(q4hc::load_stacked_moe_gguf(&src, i, lin_fmt)?)
+                        StdFfn::MoeStacked(q4hc::load_stacked_moe_gguf_ext(&src, i, lin_fmt, auto_ssd)?)
                     } else {
                         StdFfn::Moe(load_moe_ffn(&src, &cfg, i, true, lin_fmt)?)
                     }
@@ -377,7 +457,9 @@ impl StandardLlm {
                         rot_down,
                     })
                 };
-                let attn = if src.has_tensor(&format!("{p}.shortconv.in_proj.weight")) {
+                let attn = if dsv41::has_dsv41_attn_tensors(&src, i) {
+                    StdAttn::Dsv41(dsv41::load_dsv41_attn(&src, &cfg, i, max_batch, lin_fmt, &dsv41_comp_slots)?)
+                } else if src.has_tensor(&format!("{p}.shortconv.in_proj.weight")) {
                     let l_cache = cfg.conv_l_cache.max(3);
                     let in_n = format!("{p}.shortconv.in_proj.weight");
                     let out_n = format!("{p}.shortconv.out_proj.weight");
@@ -631,7 +713,7 @@ impl StandardLlm {
                     conv_states.push(None);
                     gdn_ssm_states.push(None);
                 }
-                StdAttn::Mla(_) => {
+                StdAttn::Mla(_) | StdAttn::Dsv41(_) => {
                     conv_states.push(None);
                     gdn_ssm_states.push(None);
                 }
@@ -639,7 +721,7 @@ impl StandardLlm {
         }
         if load_lm_head {
             for layer in &layers {
-                if matches!(layer.attn, StdAttn::ShortConv(_) | StdAttn::Gdn(_)) {
+                if matches!(layer.attn, StdAttn::ShortConv(_) | StdAttn::Gdn(_) | StdAttn::Dsv41(_)) {
                     kv.push(StdKvLayer {
                         k: dev_alloc(16)?,
                         v: dev_alloc(16)?,
@@ -658,34 +740,20 @@ impl StandardLlm {
             });
         }
 
-        let mut default_batch = 512usize;
-        let mut free_b: usize = 0;
-        let mut total_b: usize = 0;
-        if unsafe { rad_hip::hipMemGetInfo(&mut free_b, &mut total_b) } == rad_hip::HIP_SUCCESS {
-            if total_b >= 60 * 1024 * 1024 * 1024 {
-                default_batch = 4096;
-            } else if total_b >= 28 * 1024 * 1024 * 1024 {
-                default_batch = 2048;
-            } else if total_b >= 20 * 1024 * 1024 * 1024 {
-                default_batch = 1024;
-            } else if free_b < 2 * 1024 * 1024 * 1024 {
-                default_batch = 256;
-            }
-        }
-        let env_batch = std::env::var("RAD_PREFILL_CHUNK")
-            .ok()
-            .and_then(|v| v.parse::<usize>().ok())
-            .filter(|&v| v >= 64)
-            .unwrap_or(default_batch);
-        let max_batch = env_batch.min(max_ctx.max(64));
         let q_dim = cfg.n_head * cfg.head_dim;
         let kv_dim = cfg.n_head_kv * cfg.head_dim;
         let max_ff = cfg.n_ff.max(cfg.n_ff_exp).max(cfg.n_ff_shared).max(cfg.n_ff_dense);
         let max_attn_out = q_dim.max(gdn_v_dim);
         let max_q8_dim = (cfg.n_embd * cfg.hc_mult.max(1)).max(max_attn_out).max(max_ff);
         let xq_bytes = max_batch * (max_q8_dim / 32) * 40;
-        let hc = HcState::try_load(&src, &cfg, lin_fmt, max_batch)?;
-        let ple = PleState::try_load(&src, &cfg, lin_fmt, max_batch)?;
+        let dsv41_mhc = Dsv41MhcState::try_load(&src, &cfg, dsv41_comp_slots, max_batch)?;
+        let dsv41_engram = if dsv41_mhc.is_some() {
+            Dsv41EngramState::try_load(&src, &cfg, lin_fmt, max_batch)?
+        } else {
+            None
+        };
+        let hc = if dsv41_mhc.is_some() { None } else { HcState::try_load(&src, &cfg, lin_fmt, max_batch)? };
+        let ple = if dsv41_mhc.is_some() { None } else { PleState::try_load(&src, &cfg, lin_fmt, max_batch)? };
         let kv_map: Vec<usize> = (0..layers.len()).map(|i| if load_lm_head { i } else { 0 }).collect();
         let qsa = QsaState::try_new(&src, &cfg, is_gguf, &lp, 0, layers.len(), &kv_map, kv.len(), max_ctx, max_batch)?;
         let has_stacked_moe = layers.iter().any(|l| matches!(l.ffn, StdFfn::MoeStacked(_)));
@@ -704,6 +772,12 @@ impl StandardLlm {
                 anyhow::bail!("hipStreamCreate failed rc={rc}");
             }
         }
+
+        let disable_graph = auto_ssd
+            || dsv41_mhc.is_some()
+            || host_embd.is_some()
+            || ssd_stream::ssd_stream_enabled()
+            || std::env::var("RAD_NO_GRAPH").ok().as_deref() == Some("1");
 
         #[cfg_attr(not(target_os = "macos"), allow(unused_mut))]
         let mut model = Self {
@@ -758,6 +832,9 @@ impl StandardLlm {
             hc,
             ple,
             qsa,
+            dsv41_mhc,
+            dsv41_engram,
+            host_embd,
             inv_embd,
             rot_lm_head,
             layers,
@@ -767,7 +844,7 @@ impl StandardLlm {
             max_batch,
             stream,
             decode_graph: None,
-            graph_state: if crate::weights::ssd_stream::ssd_stream_enabled() || std::env::var("RAD_NO_GRAPH").ok().as_deref() == Some("1") { 3 } else { 0 },
+            graph_state: if disable_graph { 3 } else { 0 },
             graph_capturing: false,
             #[cfg(target_os = "macos")]
             ane_prewarmed: false,
@@ -780,6 +857,18 @@ impl StandardLlm {
             tp_ar: std::sync::Mutex::new(None),
             pending_embed_patches: Vec::new(),
         };
+        let ssd_layers: Vec<&ssd_stream::SsdMoeLayer> = model
+            .layers
+            .iter()
+            .filter_map(|l| match &l.ffn {
+                StdFfn::MoeStacked(m) => m.ssd_stream.as_ref(),
+                _ => None,
+            })
+            .collect();
+        if !ssd_layers.is_empty() {
+            let vram_budget = ssd_stream::compute_post_load_vram_budget(vram_before_load);
+            ssd_stream::finalize_ssd_moe_layers(&ssd_layers, vram_budget)?;
+        }
         #[cfg(target_os = "macos")]
         model.prepack_q2_weights();
         model.prewarm_q2u_lm_head();
@@ -810,6 +899,9 @@ impl StandardLlm {
         }
         if let Some(ref mut ple) = self.ple {
             let _ = ple.reset(s);
+        }
+        if let Some(ref mut eng) = self.dsv41_engram {
+            eng.reset();
         }
         self.reset_looped();
     }
@@ -1032,7 +1124,13 @@ impl StandardLlm {
         let n_exp = logits.len();
         let topk = self.cfg.n_expert_used.min(n_exp).max(1);
         let mut probs = vec![0.0f32; n_exp];
-        if self.cfg.moe_sigmoid_router {
+        if self.cfg.moe_router_mode == 2 {
+            for i in 0..n_exp {
+                let x = logits[i];
+                let sp = if x > 20.0 { x } else { (1.0f32 + x.exp()).ln() };
+                probs[i] = sp.max(0.0).sqrt();
+            }
+        } else if self.cfg.moe_sigmoid_router {
             for i in 0..n_exp {
                 probs[i] = 1.0f32 / (1.0f32 + (-logits[i]).exp());
             }
@@ -1120,24 +1218,30 @@ impl StandardLlm {
 
         let n_embd = self.cfg.n_embd as i32;
         if let Some(toks) = tokens {
-            if !self.graph_capturing {
-                let tok_bytes = unsafe { std::slice::from_raw_parts(toks.as_ptr() as *const u8, b * 4) };
-                dev_copy_from(&mut self.d_toks, tok_bytes, Some(s))?;
+            if let Some(ref he) = self.host_embd {
+                he.lookup_batch_to_dev(s, toks, &mut self.cur)?;
+            } else {
+                if !self.graph_capturing {
+                    let tok_bytes = unsafe { std::slice::from_raw_parts(toks.as_ptr() as *const u8, b * 4) };
+                    dev_copy_from(&mut self.d_toks, tok_bytes, Some(s))?;
+                }
+                unsafe {
+                    let rc = ops_ext::rad_llm_embed_lookup(
+                        s,
+                        self.tok_embd.ptr as *const u8,
+                        self.d_toks.ptr as *const i32,
+                        self.cur.ptr as *mut f32,
+                        n_embd,
+                        b as i32,
+                        self.tok_embd_fmt,
+                        self.cfg.embd_scale,
+                    );
+                    if rc != 0 {
+                        anyhow::bail!("rad_llm_embed_lookup failed rc={rc}");
+                    }
+                }
             }
             unsafe {
-                let rc = ops_ext::rad_llm_embed_lookup(
-                    s,
-                    self.tok_embd.ptr as *const u8,
-                    self.d_toks.ptr as *const i32,
-                    self.cur.ptr as *mut f32,
-                    n_embd,
-                    b as i32,
-                    self.tok_embd_fmt,
-                    self.cfg.embd_scale,
-                );
-                if rc != 0 {
-                    anyhow::bail!("rad_llm_embed_lookup failed rc={rc}");
-                }
                 if !self.pending_embed_patches.is_empty() {
                     let patches: Vec<(usize, Vec<f32>)> = self.pending_embed_patches.drain(..).collect();
                     let row_bytes = self.cfg.n_embd * 4;
@@ -1244,15 +1348,21 @@ impl StandardLlm {
             }
         }
         let is_decode = b == 1 && use_mask == 0;
-        let allow_defer = capture_layers.is_none() && self.hc.is_none();
+        let allow_defer = capture_layers.is_none() && self.hc.is_none() && self.dsv41_mhc.is_none();
         if let Some(toks) = tokens {
             if !self.graph_capturing {
                 if let Some(ref mut ple) = self.ple {
                     ple.prepare_seq(s, toks, true)?;
                 }
+                if let Some(ref mut eng) = self.dsv41_engram {
+                    eng.push_tokens(kv_pos0, toks);
+                }
             }
             if let Some(ref hc) = self.hc {
                 hc.init_from_embd(s, &self.cur, b)?;
+            }
+            if let Some(ref dsv_mhc) = self.dsv41_mhc {
+                dsv_mhc.init_from_embd(s, &self.cur, b)?;
             }
         }
         let mut has_pending_res = false;
@@ -1271,6 +1381,9 @@ impl StandardLlm {
                     if let Some(ref ple) = self.ple {
                         ple.apply_seq(s, global_li, &hc.streams, self.xq_buf.ptr, b, self.cfg.rms_eps)?;
                     }
+                }
+                if let (Some(ref dsv_mhc), Some(ref mut eng)) = (&self.dsv41_mhc, &mut self.dsv41_engram) {
+                    eng.apply_layer(s, global_li, &dsv_mhc.streams, self.xq_buf.ptr, kv_pos0, b, self.cfg.rms_eps)?;
                 }
             }
             let kv_idx = if self.kv.len() == 1 { 0 } else { li };
@@ -1295,15 +1408,16 @@ impl StandardLlm {
                     StdAttn::ShortConv(sc) => sc.rot_in,
                     StdAttn::Gqa(gqa) => gqa.rot_in,
                     StdAttn::Gdn(gdn) => gdn.rot_in,
-                    StdAttn::Mla(_) => false,
+                    StdAttn::Mla(_) | StdAttn::Dsv41(_) => false,
                 };
                 let attn_needs_q8 = match &layer.attn {
                     StdAttn::ShortConv(sc) => matches!(sc.in_proj.fmt, LinearFormat::Q4_0 | LinearFormat::Q8_0),
                     StdAttn::Gqa(gqa) => matches!(gqa.wq.fmt, LinearFormat::Q4_0 | LinearFormat::Q8_0) || self.qsa.is_some(),
                     StdAttn::Gdn(gdn) => matches!(gdn.wqkv.fmt, LinearFormat::Q4_0 | LinearFormat::Q8_0),
                     StdAttn::Mla(_) => true,
+                    StdAttn::Dsv41(_) => false,
                 };
-                let attn_fuse_q8 = if b == 1 && attn_needs_q8 && !attn_rot_in && self.hc.is_none() && (n_embd & 31) == 0 { 1 } else { 0 };
+                let attn_fuse_q8 = if b == 1 && attn_needs_q8 && !attn_rot_in && self.hc.is_none() && self.dsv41_mhc.is_none() && (n_embd & 31) == 0 { 1 } else { 0 };
                 let delta_ptr = if has_pending_res { self.proj_out.ptr as *const f32 } else { std::ptr::null() };
                 let post_ptr = if has_pending_res { pending_post_ffn } else { std::ptr::null() };
                 #[cfg_attr(not(target_os = "macos"), allow(unused_mut))]
@@ -1319,7 +1433,9 @@ impl StandardLlm {
                     }
                 }
                 let mut hc_attn_q8_ready = false;
-                if let Some(ref hc) = self.hc {
+                if let Some(ref dsv_mhc) = self.dsv41_mhc {
+                    dsv_mhc.pre_attn(s, li, &layer.attn_norm, &self.norm_buf, self.xq_buf.ptr, b, self.cfg.rms_eps)?;
+                } else if let Some(ref hc) = self.hc {
                     if hc_next_norm_done {
                         hc_attn_q8_ready = hc.pre_sublayer_from_normed(s, li, false, &self.norm_buf, self.xq_buf.ptr, b, attn_needs_q8 && !attn_rot_in)?;
                         hc_next_norm_done = false;
@@ -1694,6 +1810,27 @@ impl StandardLlm {
                         );
                         mla_a.wo.matmul(s, self.attn_out.ptr as *const f32, self.xq_buf.ptr, self.proj_out.ptr as *mut f32, b)?;
                     }
+                    StdAttn::Dsv41(dsv_a) => {
+                        let dsv_mhc = self
+                            .dsv41_mhc
+                            .as_ref()
+                            .ok_or_else(|| anyhow::anyhow!("missing dsv41 mhc state"))?;
+                        dsv41::run_dsv41_attn(
+                            s,
+                            &self.cfg,
+                            dsv_mhc,
+                            dsv_a,
+                            global_li,
+                            &self.norm_buf,
+                            &self.xq_buf,
+                            &self.q_buf,
+                            &self.k_buf,
+                            &self.attn_out,
+                            &self.proj_out,
+                            b,
+                            kv_pos0,
+                        )?;
+                    }
                 }
                 if let Some(ref mut ar) = allreduce { Self::allreduce_proj_out(s, &mut self.proj_out, &mut self.ar_host_buf, b * self.cfg.n_embd, (global_li * 2) as u32, *ar)?; } else if self.tp_world > 1 { self.maybe_tp_allreduce(s, self.proj_out.ptr as *mut f32, b * self.cfg.n_embd, (global_li * 2) as u32)?; }
                 let pan_ptr = layer.post_attn_norm.as_ref().map(|d| d.ptr as *const f32).unwrap_or(std::ptr::null());
@@ -1716,12 +1853,16 @@ impl StandardLlm {
                 }
                 let mut hc_ffn_q8_ready = false;
                 let want_ffn_q8 = ffn_needs_q8 || matches!(layer.ffn, StdFfn::MoeStacked(_));
-                if let Some(ref mut hc) = self.hc {
+                if let Some(ref dsv_mhc) = self.dsv41_mhc {
+                    dsv_mhc.post_attn_pre_ffn(s, li, &self.proj_out, &layer.ffn_norm, &self.norm_buf, self.xq_buf.ptr, b, self.cfg.rms_eps)?;
+                } else if let Some(ref mut hc) = self.hc {
                     hc_ffn_q8_ready = hc.post_attn_pre_ffn(s, li, &self.proj_out, &mut self.norm_buf, self.xq_buf.ptr, b, self.cfg.rms_eps, self.cfg.norm_weight_offset, want_ffn_q8 && !ffn_rot_in)?;
                 } else if !ffn_rot_done {
                     unsafe { ops_ext::rad_llm_post_res_rmsnorm_q8(s, self.cur.ptr as *mut f32, self.proj_out.ptr as *const f32, pan_ptr, layer.ffn_norm.ptr as *const f32, self.norm_buf.ptr as *mut f32, self.xq_buf.ptr, n_embd, b as i32, self.cfg.rms_eps, self.cfg.norm_weight_offset, ffn_fuse_q8); }
                 }
-                ffn_q8_ready = if self.hc.is_some() {
+                ffn_q8_ready = if self.dsv41_mhc.is_some() {
+                    false
+                } else if self.hc.is_some() {
                     hc_ffn_q8_ready
                 } else {
                     !ffn_needs_q8 || ffn_fuse_q8 != 0
@@ -1958,6 +2099,14 @@ impl StandardLlm {
                     }
                     if let Some(ref sh) = moe.shared {
                         if !sh_done {
+                            if !ffn_q8_ready
+                                && (moe.gguf_iq_types.is_some() || moe.ssd_stream.is_some())
+                                && matches!(sh.w_gate.fmt, LinearFormat::Q4_0 | LinearFormat::Q8_0)
+                            {
+                                unsafe {
+                                    ops::rad_quantize_q8_1(s, self.norm_buf.ptr as *const f32, self.xq_buf.ptr, n_embd, b as i32);
+                                }
+                            }
                             Self::run_dense_mlp_on(s, sh, self.hadamard.as_ref(), self.xq_buf.ptr, self.norm_buf.ptr as *const f32, self.rot_buf.ptr as *mut f32, self.gate_buf.ptr as *mut f32, self.up_buf.ptr as *mut f32, self.act_buf.ptr as *mut f32, self.xq_buf.ptr, self.proj_out.ptr as *mut f32, b, act_i)?;
                         }
                         if let (Some(ref sg), Some(ref hc)) = (&moe.shared_gate, &self.hc) {
@@ -2008,7 +2157,9 @@ impl StandardLlm {
                             );
                         }
                     }
-                    if let Some(ref mut hc) = self.hc {
+                    if let Some(ref dsv_mhc) = self.dsv41_mhc {
+                        dsv_mhc.post_ffn(s, &self.proj_out, b)?;
+                    } else if let Some(ref mut hc) = self.hc {
                         hc.post_sublayer(s, li, true, &self.proj_out, b)?;
                     } else {
                         unsafe {
@@ -2024,7 +2175,9 @@ impl StandardLlm {
             self.loop_after_visit(li, pass, b)?;
         }
         if self.has_lm_head {
-            if let Some(ref hc) = self.hc {
+            if let Some(ref dsv_mhc) = self.dsv41_mhc {
+                dsv_mhc.collapse_mean(s, &self.cur, b)?;
+            } else if let Some(ref hc) = self.hc {
                 hc.sync_prefill_bf16(s, b, self.layers.len(), self.layers.len(), false, &mut hc_bf16_on);
                 hc.collapse_to_out(s, &mut self.cur, self.xq_buf.ptr, b, self.cfg.rms_eps, self.cfg.norm_weight_offset, false)?;
             }

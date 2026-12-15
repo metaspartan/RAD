@@ -775,7 +775,13 @@ extern "C" __global__ void rad_llm_act_mul_f32_k(
     float4 g = gate[idx];
     float4 u = up[idx];
     float4 o;
-    if (act_kind == 1) {
+    if (act_kind == 3) {
+        float gx = fminf(g.x, 10.0f), gy = fminf(g.y, 10.0f), gz = fminf(g.z, 10.0f), gw = fminf(g.w, 10.0f);
+        o.x = (gx / (1.0f + expf(-gx))) * fminf(fmaxf(u.x, -10.0f), 10.0f);
+        o.y = (gy / (1.0f + expf(-gy))) * fminf(fmaxf(u.y, -10.0f), 10.0f);
+        o.z = (gz / (1.0f + expf(-gz))) * fminf(fmaxf(u.z, -10.0f), 10.0f);
+        o.w = (gw / (1.0f + expf(-gw))) * fminf(fmaxf(u.w, -10.0f), 10.0f);
+    } else if (act_kind == 1) {
         o.x = 0.5f * g.x * (1.0f + tanhf(0.7978845608f * (g.x + 0.044715f * g.x * g.x * g.x))) * u.x;
         o.y = 0.5f * g.y * (1.0f + tanhf(0.7978845608f * (g.y + 0.044715f * g.y * g.y * g.y))) * u.y;
         o.z = 0.5f * g.z * (1.0f + tanhf(0.7978845608f * (g.z + 0.044715f * g.z * g.z * g.z))) * u.z;
@@ -804,9 +810,16 @@ extern "C" __global__ void rad_llm_act_mul_q8_k(
     size_t idx = (size_t)b * n + col;
     float g = gate[idx];
     float u = up[idx];
-    float act = (act_kind == 1)
-        ? (0.5f * g * (1.0f + tanhf(0.7978845608f * (g + 0.044715f * g * g * g))) * u)
-        : ((g / (1.0f + expf(-g))) * u);
+    float act;
+    if (act_kind == 3) {
+        float gc = fminf(g, 10.0f);
+        float uc = fminf(fmaxf(u, -10.0f), 10.0f);
+        act = (gc / (1.0f + expf(-gc))) * uc;
+    } else if (act_kind == 1) {
+        act = 0.5f * g * (1.0f + tanhf(0.7978845608f * (g + 0.044715f * g * g * g))) * u;
+    } else {
+        act = (g / (1.0f + expf(-g))) * u;
+    }
     out_f32[idx] = act;
     if (write_q8) {
         float amax = __shfl(w_fmax32_top(fabsf(act)), 0, 32);
@@ -1346,10 +1359,17 @@ extern "C" __global__ void rad_llm_gu_act_q8_b1_k(
     if (tid < 32) {
         float g = sm_g[tid];
         float u = sm_u[tid];
-        float act = (act_kind == 1)
-            ? (0.5f * g * (1.0f + tanhf(0.7978845608f * (g + 0.044715f * g * g * g))))
-            : (g / (1.0f + expf(-g)));
-        float y = (row_base + tid < n_ff) ? (act * u) : 0.0f;
+        float yv;
+        if (act_kind == 3) {
+            float gc = fminf(g, 10.0f);
+            float uc = fminf(fmaxf(u, -10.0f), 10.0f);
+            yv = (gc / (1.0f + expf(-gc))) * uc;
+        } else if (act_kind == 1) {
+            yv = 0.5f * g * (1.0f + tanhf(0.7978845608f * (g + 0.044715f * g * g * g))) * u;
+        } else {
+            yv = (g / (1.0f + expf(-g))) * u;
+        }
+        float y = (row_base + tid < n_ff) ? yv : 0.0f;
         hip_store_q8_1_warp(out_q8 + (size_t)n_tile, y, tid);
     }
 }

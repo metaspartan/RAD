@@ -130,6 +130,11 @@ inline half4 nax_q4hc_load_x4(const device uchar* x_raw, int tok, int nblk, int 
 }
 
 inline float nax_q4hc_act(float g, float u, int act_kind) {
+    if (act_kind == 3) {
+        float gc = min(g, 10.0f);
+        float uc = clamp(u, -10.0f, 10.0f);
+        return (gc / (1.0f + exp(-gc))) * uc;
+    }
     float act = (act_kind == 1)
         ? (0.5f * g * (1.0f + tanh(0.7978845608f * (g + 0.044715f * g * g * g))))
         : (g / (1.0f + exp(-g)));
