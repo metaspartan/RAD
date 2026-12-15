@@ -195,19 +195,17 @@ void exl3_dequant_eff_f16_k(
     int t = threadIdx.x;
     int lane = t & 31;
     int warp = t >> 5;
-    int N_tiles = N >> 4;
+    int K_tiles = K >> 4;
     int kb0 = blockIdx.y * 8;
-    int nb0 = blockIdx.x * 8;
 
     __shared__ alignas(16) uint32_t s_p[8][PACKED_U32];
     __shared__ alignas(16) half s_w[128][132];
 
     int gid = lane >> 2;
     int tid = lane & 3;
-    int n_tile = nb0 + warp;
     for (int ks = 0; ks < 8; ++ks) {
         int kt = kb0 + ks;
-        const uint4* g = reinterpret_cast<const uint4*>(trellis + ((size_t)kt * N_tiles + n_tile) * PACKED_U16);
+        const uint4* g = reinterpret_cast<const uint4*>(trellis + (((size_t)blockIdx.x * K_tiles + kt) * 8 + warp) * PACKED_U16);
         if (lane < PACKED_U4) reinterpret_cast<uint4*>(s_p[warp])[lane] = pf_ld_trel_u4(g + lane);
         __syncwarp();
         uint32_t b00, b01, b10, b11;
@@ -298,19 +296,17 @@ void exl3_dequant_eff_batched_f16_k(
     int t = threadIdx.x;
     int lane = t & 31;
     int warp = t >> 5;
-    int N_tiles = N >> 4;
+    int K_tiles = K >> 4;
     int kb0 = blockIdx.y * 8;
-    int nb0 = blockIdx.x * 8;
 
     __shared__ alignas(16) uint32_t s_p[8][PACKED_U32];
     __shared__ alignas(16) half s_w[128][132];
 
     int gid = lane >> 2;
     int tid = lane & 3;
-    int n_tile = nb0 + warp;
     for (int ks = 0; ks < 8; ++ks) {
         int kt = kb0 + ks;
-        const uint4* gp = reinterpret_cast<const uint4*>(trellis + ((size_t)kt * N_tiles + n_tile) * PACKED_U16);
+        const uint4* gp = reinterpret_cast<const uint4*>(trellis + (((size_t)blockIdx.x * K_tiles + kt) * 8 + warp) * PACKED_U16);
         if (lane < PACKED_U4) reinterpret_cast<uint4*>(s_p[warp])[lane] = pf_ld_trel_u4(gp + lane);
         __syncwarp();
         uint32_t b00, b01, b10, b11;
@@ -415,6 +411,12 @@ extern "C" {
 
 void rad_cuda_exl3_cublas_warmup(cudaStream_t stream) {
     cublasHandle_t h = get_cublas_handle(stream);
+    if (g_cublas_aux == nullptr) {
+        cublasCreate(&g_cublas_aux);
+        if (cudaMalloc(&g_cublas_ws_aux, 32u * 1024u * 1024u) == cudaSuccess) {
+            cublasSetWorkspace(g_cublas_aux, g_cublas_ws_aux, 32u * 1024u * 1024u);
+        }
+    }
     half* tmp = nullptr;
     if (cudaMalloc(&tmp, 3 * 128 * 128 * sizeof(half)) == cudaSuccess) {
         cudaMemsetAsync(tmp, 0, 3 * 128 * 128 * sizeof(half), stream);
@@ -543,19 +545,17 @@ void exl3_to_int4_g32_k(
     int t = threadIdx.x;
     int lane = t & 31;
     int warp = t >> 5;
-    int N_tiles = N >> 4;
+    int K_tiles = K >> 4;
     int kb0 = blockIdx.y * 8;
-    int nb0 = blockIdx.x * 8;
 
     __shared__ alignas(16) uint32_t s_p[8][PACKED_U32];
     __shared__ alignas(16) half s_w[128][132];
 
     int gid = lane >> 2;
     int tid = lane & 3;
-    int n_tile = nb0 + warp;
     for (int ks = 0; ks < 8; ++ks) {
         int kt = kb0 + ks;
-        const uint4* g = reinterpret_cast<const uint4*>(trellis + ((size_t)kt * N_tiles + n_tile) * PACKED_U16);
+        const uint4* g = reinterpret_cast<const uint4*>(trellis + (((size_t)blockIdx.x * K_tiles + kt) * 8 + warp) * PACKED_U16);
         if (lane < PACKED_U4) reinterpret_cast<uint4*>(s_p[warp])[lane] = pf_ld_trel_u4(g + lane);
         __syncwarp();
         uint32_t b00, b01, b10, b11;
@@ -614,7 +614,7 @@ void exl3_to_int4_g32_k(
     }
     __syncthreads();
 
-    int n_blocks = N >> 7;
+    int k_stages = K >> 6;
     int ks_base = blockIdx.y * 2;
     for (int r = warp; r < 128; r += 8) {
         #pragma unroll
@@ -631,7 +631,7 @@ void exl3_to_int4_g32_k(
             float inv = (sc > 0.0f) ? (1.0f / sc) : 0.0f;
             int q = __float2int_rn(fminf(fmaxf(v * inv, -8.0f), 7.0f)) + 8;
             int q_odd = __shfl_xor_sync(0xFFFFFFFFu, q, 1);
-            size_t tile_idx = (size_t)ks * n_blocks + blockIdx.x;
+            size_t tile_idx = (size_t)blockIdx.x * k_stages + ks;
             if ((lane & 1) == 0) {
                 w_q4[tile_idx * 4096 + (size_t)r * 32 + h * 16 + (lane >> 1)] = (uint8_t)((q & 15) | ((q_odd & 15) << 4));
             }
@@ -660,19 +660,17 @@ void exl3_to_int2_g64_k(
     int t = threadIdx.x;
     int lane = t & 31;
     int warp = t >> 5;
-    int N_tiles = N >> 4;
+    int K_tiles = K >> 4;
     int kb0 = blockIdx.y * 8;
-    int nb0 = blockIdx.x * 8;
 
     __shared__ alignas(16) uint32_t s_p[8][PACKED_U32];
     __shared__ alignas(16) half s_w[128][132];
 
     int gid = lane >> 2;
     int tid = lane & 3;
-    int n_tile = nb0 + warp;
     for (int ks = 0; ks < 8; ++ks) {
         int kt = kb0 + ks;
-        const uint4* g = reinterpret_cast<const uint4*>(trellis + ((size_t)kt * N_tiles + n_tile) * PACKED_U16);
+        const uint4* g = reinterpret_cast<const uint4*>(trellis + (((size_t)blockIdx.x * K_tiles + kt) * 8 + warp) * PACKED_U16);
         if (lane < PACKED_U4) reinterpret_cast<uint4*>(s_p[warp])[lane] = pf_ld_trel_u4(g + lane);
         __syncwarp();
         uint32_t b00, b01, b10, b11;
@@ -731,7 +729,7 @@ void exl3_to_int2_g64_k(
     }
     __syncthreads();
 
-    int n_blocks = N >> 7;
+    int k_stages = K >> 6;
     int ks_base = blockIdx.y * 2;
     for (int r = warp; r < 128; r += 8) {
         #pragma unroll
@@ -753,7 +751,7 @@ void exl3_to_int2_g64_k(
             int q1 = (u1 < -0.9816f) ? 0 : ((u1 < 0.0f) ? 1 : ((u1 < 0.9816f) ? 2 : 3));
             int p2 = (q0 & 3) | ((q1 & 3) << 2);
             int p2_odd = __shfl_xor_sync(0xFFFFFFFFu, p2, 1);
-            size_t tile_idx = (size_t)ks * n_blocks + blockIdx.x;
+            size_t tile_idx = (size_t)blockIdx.x * k_stages + ks;
             if ((lane & 1) == 0) {
                 w_q2[tile_idx * 2048 + (size_t)r * 16 + (lane >> 1)] = (uint8_t)(p2 | (p2_odd << 4));
             }

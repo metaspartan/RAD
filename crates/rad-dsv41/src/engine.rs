@@ -1169,7 +1169,7 @@ impl Dsv41Engine {
         let rdma_ptrs = comm.rdma_ptrs();
         let (branch_dst0, branch_dst1) = (rdma_ptrs.map(|(s, _)| s).unwrap_or(self.d_branch_out.ptr), comm.rdma_ptrs_slot(1).map(|(s, _)| s).unwrap_or(self.d_branch_out.ptr));
         let is_full_slot = self.kv_slot_base == 0 && self.kv_slot_ctx == self.max_ctx;
-        let use_graph = is_full_slot && matches!(m, 1 | 2 | 3 | 4 | 5 | 6 | 8 | 11 | 12 | 16 | 21 | 24 | 32 | 64 | 128 | 256) && rdma_ptrs.is_some();
+        let use_graph = is_full_slot && matches!(m, 1 | 2 | 3 | 4 | 5 | 6 | 8 | 11 | 12 | 16 | 21 | 24 | 32 | 64) && rdma_ptrs.is_some();
         let d_sp_ptr = self.d_start_pos.ptr as *const i32;
         static PROF_STEP: OnceLock<bool> = OnceLock::new();
         let do_prof = *PROF_STEP.get_or_init(|| std::env::var("RAD_PROF_STEP").map(|v| v == "1").unwrap_or(false)) && self.rank == 0 && (m == 6 || m == 11 || m >= 1024);
@@ -1438,7 +1438,7 @@ impl Dsv41Engine {
         let has_mtp = self.mtp.is_some();
         let use_head_graph = self.kv_slot_base == 0
             && self.kv_slot_ctx == self.max_ctx
-            && matches!(m, 1 | 2 | 3 | 4 | 5 | 6 | 8 | 11 | 12 | 16 | 21 | 24 | 32 | 64 | 128 | 256)
+            && matches!(m, 1 | 2 | 3 | 4 | 5 | 6 | 8 | 11 | 12 | 16 | 21 | 24 | 32 | 64)
             && comm.rdma_ptrs().is_some();
         if use_head_graph {
             if !self.head_mtp_graphs.contains_key(&m) {
@@ -1726,13 +1726,13 @@ impl Dsv41Engine {
                 .and_then(|s| s.parse::<f32>().ok())
                 .unwrap_or(0.14f32)
         });
-        let draft_blk_ms = if self.draft_head.is_some() || self.head_screen.is_some() { 3.8f32 } else { 4.8f32 };
+        let draft_blk_ms = if self.draft_head.is_some() || self.head_screen.is_some() { 4.0f32 } else { 5.0f32 };
         let ver_ms_at = |m_len: usize| -> f32 {
             match m_len {
-                0..=6 => 34.5f32,
-                7..=11 => 38.5f32,
-                12..=16 => 41.5f32,
-                _ => 47.0f32,
+                0..=6 => 41.0f32,
+                7..=11 => 56.0f32,
+                12..=16 => 72.0f32,
+                _ => 88.0f32,
             }
         };
         let mut p_cum = 1.0f32;

@@ -231,10 +231,44 @@ fn tile_fp8_n32k128(src: &[u8], k: usize, n: usize) -> Vec<u8> {
     dst
 }
 
+pub fn tile_exl3_nbk8_into(src: &[u8], dst: &mut Vec<u8>, k: usize, n: usize, bits: usize) {
+    if bits < 2 || (k & 15) != 0 || (n & 127) != 0 {
+        dst.extend_from_slice(src);
+        return;
+    }
+    let k_tiles = k / 16;
+    let n_blks = n / 128;
+    let block_bytes = 8 * exl3_halves(bits) * 16;
+    if src.len() != k_tiles * n_blks * block_bytes {
+        dst.extend_from_slice(src);
+        return;
+    }
+    let base = dst.len();
+    dst.resize(base + src.len(), 0);
+    let out = &mut dst[base..base + src.len()];
+    for nb in 0..n_blks {
+        let d_nb = nb * k_tiles;
+        for kt in 0..k_tiles {
+            let s_off = (kt * n_blks + nb) * block_bytes;
+            let d_off = (d_nb + kt) * block_bytes;
+            out[d_off..d_off + block_bytes].copy_from_slice(&src[s_off..s_off + block_bytes]);
+        }
+    }
+}
+
+pub fn tile_exl3_nbk8(src: &[u8], k: usize, n: usize, bits: usize) -> Vec<u8> {
+    let mut dst = Vec::with_capacity(src.len());
+    tile_exl3_nbk8_into(src, &mut dst, k, n, bits);
+    dst
+}
+
 impl Exl3Linear {
     fn from_parts(trel: &[u8], suh: &[u8], svh: &[u8], k: usize, n: usize, bits: usize) -> Result<Self> {
         let trellis = if bits == 0 && (k & 127) == 0 && (n & 31) == 0 {
             let tiled = tile_fp8_n32k128(trel, k, n);
+            buf_from_slice(&tiled)?
+        } else if bits >= 2 && (k & 15) == 0 && (n & 127) == 0 {
+            let tiled = tile_exl3_nbk8(trel, k, n, bits);
             buf_from_slice(&tiled)?
         } else {
             buf_from_slice(trel)?
@@ -290,14 +324,7 @@ impl Exl3Linear {
         if world > 1 {
             Self::send_raw(comm, &trel, &suh, &svh, k, n, bits)?;
         }
-        Ok(Self {
-            trellis: buf_from_slice(&trel)?,
-            suh: buf_from_slice(&suh)?,
-            svh: buf_from_slice(&svh)?,
-            k,
-            n,
-            bits,
-        })
+        Self::from_parts(&trel, &suh, &svh, k, n, bits)
     }
 
     pub fn load_col_shard(
@@ -335,14 +362,7 @@ impl Exl3Linear {
         let (t0, su0, sv0, nl) = slice_col_shard(&trel_all, &suh_all, &svh_all, k, n, bits, 0, world)?;
         let (t1, su1, sv1, _) = slice_col_shard(&trel_all, &suh_all, &svh_all, k, n, bits, 1, world)?;
         Self::send_raw(comm, &t1, &su1, &sv1, k, nl, bits)?;
-        Ok(Self {
-            trellis: buf_from_slice(&t0)?,
-            suh: buf_from_slice(&su0)?,
-            svh: buf_from_slice(&sv0)?,
-            k,
-            n: nl,
-            bits,
-        })
+        Self::from_parts(&t0, &su0, &sv0, k, nl, bits)
     }
 
     pub fn load_row_shard(
@@ -380,14 +400,7 @@ impl Exl3Linear {
         let (t0, su0, sv0, kl) = slice_row_shard(&trel_all, &suh_all, &svh_all, k, n, bits, 0, world)?;
         let (t1, su1, sv1, _) = slice_row_shard(&trel_all, &suh_all, &svh_all, k, n, bits, 1, world)?;
         Self::send_raw(comm, &t1, &su1, &sv1, kl, n, bits)?;
-        Ok(Self {
-            trellis: buf_from_slice(&t0)?,
-            suh: buf_from_slice(&su0)?,
-            svh: buf_from_slice(&sv0)?,
-            k: kl,
-            n,
-            bits,
-        })
+        Self::from_parts(&t0, &su0, &sv0, kl, n, bits)
     }
 
     pub fn load_wo_a_group(
@@ -457,14 +470,7 @@ impl Exl3Linear {
         let t0 = idx.get_tensor(&format!("{prefix_r0}.trellis"))?.1.to_vec();
         let su0 = idx.get_tensor(&format!("{prefix_r0}.suh"))?.1.to_vec();
         let sv0 = idx.get_tensor(&format!("{prefix_r0}.svh"))?.1.to_vec();
-        Ok(Self {
-            trellis: buf_from_slice(&t0)?,
-            suh: buf_from_slice(&su0)?,
-            svh: buf_from_slice(&sv0)?,
-            k: k0,
-            n: n0,
-            bits: b0,
-        })
+        Self::from_parts(&t0, &su0, &sv0, k0, n0, b0)
     }
 }
 
@@ -843,27 +849,38 @@ fn load_expert_proj_slab(
             let svh_all = idx.get_tensor(&format!("{prefix}.svh"))?.1.to_vec();
             if world <= 1 {
                 n_dim = n;
-                r0_to.push(r0_t.len() as u64); r0_t.extend_from_slice(&trel_all); align256(&mut r0_t);
+                if e == 0 {
+                    r0_t.reserve(n_experts * (trel_all.len() + 256));
+                }
+                r0_to.push(r0_t.len() as u64); tile_exl3_nbk8_into(&trel_all, &mut r0_t, k, n, bits); align256(&mut r0_t);
                 r0_suo.push(r0_su.len() as u64); r0_su.extend_from_slice(&suh_all); align256(&mut r0_su);
                 r0_svo.push(r0_sv.len() as u64); r0_sv.extend_from_slice(&svh_all); align256(&mut r0_sv);
             } else if row_shard {
                 n_dim = n;
-                let (t0, su0, sv0, _) = slice_row_shard(&trel_all, &suh_all, &svh_all, k, n, bits, 0, world)?;
+                let (t0, su0, sv0, kl) = slice_row_shard(&trel_all, &suh_all, &svh_all, k, n, bits, 0, world)?;
                 let (t1, su1, sv1, _) = slice_row_shard(&trel_all, &suh_all, &svh_all, k, n, bits, 1, world)?;
-                r0_to.push(r0_t.len() as u64); r0_t.extend_from_slice(&t0); align256(&mut r0_t);
+                if e == 0 {
+                    r0_t.reserve(n_experts * (t0.len() + 256));
+                    r1_t.reserve(n_experts * (t1.len() + 256));
+                }
+                r0_to.push(r0_t.len() as u64); tile_exl3_nbk8_into(&t0, &mut r0_t, kl, n, bits); align256(&mut r0_t);
                 r0_suo.push(r0_su.len() as u64); r0_su.extend_from_slice(&su0); align256(&mut r0_su);
                 r0_svo.push(r0_sv.len() as u64); r0_sv.extend_from_slice(&sv0); align256(&mut r0_sv);
-                r1_to.push(r1_t.len() as u64); r1_t.extend_from_slice(&t1); align256(&mut r1_t);
+                r1_to.push(r1_t.len() as u64); tile_exl3_nbk8_into(&t1, &mut r1_t, kl, n, bits); align256(&mut r1_t);
                 r1_suo.push(r1_su.len() as u64); r1_su.extend_from_slice(&su1); align256(&mut r1_su);
                 r1_svo.push(r1_sv.len() as u64); r1_sv.extend_from_slice(&sv1); align256(&mut r1_sv);
             } else {
                 let (t0, su0, sv0, nl) = slice_col_shard(&trel_all, &suh_all, &svh_all, k, n, bits, 0, world)?;
                 let (t1, su1, sv1, _) = slice_col_shard(&trel_all, &suh_all, &svh_all, k, n, bits, 1, world)?;
                 n_dim = nl;
-                r0_to.push(r0_t.len() as u64); r0_t.extend_from_slice(&t0); align256(&mut r0_t);
+                if e == 0 {
+                    r0_t.reserve(n_experts * (t0.len() + 256));
+                    r1_t.reserve(n_experts * (t1.len() + 256));
+                }
+                r0_to.push(r0_t.len() as u64); tile_exl3_nbk8_into(&t0, &mut r0_t, k, nl, bits); align256(&mut r0_t);
                 r0_suo.push(r0_su.len() as u64); r0_su.extend_from_slice(&su0); align256(&mut r0_su);
                 r0_svo.push(r0_sv.len() as u64); r0_sv.extend_from_slice(&sv0); align256(&mut r0_sv);
-                r1_to.push(r1_t.len() as u64); r1_t.extend_from_slice(&t1); align256(&mut r1_t);
+                r1_to.push(r1_t.len() as u64); tile_exl3_nbk8_into(&t1, &mut r1_t, k, nl, bits); align256(&mut r1_t);
                 r1_suo.push(r1_su.len() as u64); r1_su.extend_from_slice(&su1); align256(&mut r1_su);
                 r1_svo.push(r1_sv.len() as u64); r1_sv.extend_from_slice(&sv1); align256(&mut r1_sv);
             }

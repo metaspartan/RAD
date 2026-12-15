@@ -146,7 +146,7 @@ impl CudaCapturedGraph {
         if rc != CUDA_SUCCESS {
             return Err(rc);
         }
-        let rc = cudaStreamBeginCapture(s, CUDA_STREAM_CAPTURE_MODE_GLOBAL);
+        let rc = cudaStreamBeginCapture(s, CUDA_STREAM_CAPTURE_MODE_THREAD_LOCAL);
         if rc != CUDA_SUCCESS {
             cudaStreamDestroy(s);
             return Err(rc);

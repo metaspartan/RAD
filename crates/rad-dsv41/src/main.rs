@@ -100,9 +100,10 @@ fn run_bench_exl3(model_dir: &PathBuf, comm: &mut Tp2Comm) -> Result<()> {
     for prefix in ["layers.0.attn.wkv", "layers.0.attn.wq_b", "layers.0.ffn.experts.0.w1", "head"] {
         let (k, n, bits) = idx.exl3_shape_and_bits(prefix)?;
         let (_, trel) = idx.get_tensor(&format!("{prefix}.trellis"))?;
-        let trel_len = trel.len();
+        let trel_tiled = weights::tile_exl3_nbk8(trel, k, n, bits);
+        let trel_len = trel_tiled.len();
         let mut d_trel = CudaBuf::new(trel_len).map_err(CudaFail)?;
-        d_trel.copy_from(trel, None).map_err(CudaFail)?;
+        d_trel.copy_from(&trel_tiled, None).map_err(CudaFail)?;
         let (_, suh) = idx.get_tensor(&format!("{prefix}.suh"))?;
         let mut d_suh = CudaBuf::new(suh.len()).map_err(CudaFail)?;
         d_suh.copy_from(suh, None).map_err(CudaFail)?;

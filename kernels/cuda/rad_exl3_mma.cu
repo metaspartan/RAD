@@ -340,8 +340,12 @@ void exl3_mma_m16_mul1_k(
     int add_to_y,
     int slice_stride
 ) {
-    constexpr int PACKED_U16 = 8 * HALVES;
-    constexpr int PACKED_U32 = 4 * HALVES;
+    constexpr int ROW_U4 = 8 * HALVES;
+    constexpr int CHUNK_KT = (HALVES <= 8) ? 4 : 2;
+    constexpr int TOTAL_U4 = CHUNK_KT * ROW_U4;
+    constexpr int XK = CHUNK_KT * 16;
+    constexpr int XU4_ROW = XK >> 3;
+    constexpr int TOTAL_XU4 = 16 * XU4_ROW;
     int t = threadIdx.x;
     int lane = t & 31;
     int warp = t >> 5;
@@ -370,11 +374,15 @@ void exl3_mma_m16_mul1_k(
     int N_tiles = N >> 4;
     if (m_base >= M) return;
 
-    int kt_start = (K_tiles * sk) / split_k;
-    int kt_end = (K_tiles * (sk + 1)) / split_k;
+    int n_ch_tot = K_tiles / CHUNK_KT;
+    int ch_start = (n_ch_tot * sk) / split_k;
+    int ch_end = (n_ch_tot * (sk + 1)) / split_k;
 
     __shared__ alignas(16) union {
-        uint32_t s_packed[2][8][PACKED_U32];
+        struct {
+            uint4 s_p[2][CHUNK_KT][ROW_U4];
+            half s_x[2][16][XK + 8];
+        } k;
         float s_z[16][128];
     } smem;
 
@@ -388,45 +396,55 @@ void exl3_mma_m16_mul1_k(
     int k_off0 = tid_in_grp * 2;
     int k_off1 = k_off0 + 8;
 
-    constexpr int PACKED_U4 = HALVES;
-    uint4* s_u4_0 = reinterpret_cast<uint4*>(smem.s_packed[0][warp]);
-    uint4* s_u4_1 = reinterpret_cast<uint4*>(smem.s_packed[1][warp]);
-    if (n_tile < N_tiles && kt_start < kt_end) {
-        const uint4* g0 = reinterpret_cast<const uint4*>(trellis + ((size_t)kt_start * N_tiles + n_tile) * PACKED_U16);
-        if (lane < PACKED_U4) {
-            s_u4_0[lane] = mma_ld_trel_u4(g0 + lane);
+    const uint4* w_blk_base = reinterpret_cast<const uint4*>(trellis) + (size_t)n_blk * K_tiles * ROW_U4;
+
+    auto load_chunk = [&](int kt0, int buf) {
+        const uint4* wp = w_blk_base + (size_t)kt0 * ROW_U4;
+        uint4* sp = &smem.k.s_p[buf][0][0];
+        #pragma unroll
+        for (int idx = t; idx < TOTAL_U4; idx += 256) {
+            mma_cp_async_16(sp + idx, wp + idx);
         }
-        __syncwarp();
-        for (int kt = kt_start; kt < kt_end; ++kt) {
-            int cur_buf = (kt - kt_start) & 1;
-            int nxt_buf = cur_buf ^ 1;
-            uint4 next_g;
-            if (kt + 1 < kt_end && lane < PACKED_U4) {
-                const uint4* gn = reinterpret_cast<const uint4*>(trellis + ((size_t)(kt + 1) * N_tiles + n_tile) * PACKED_U16);
-                next_g = mma_ld_trel_u4(gn + lane);
+        if (t < TOTAL_XU4) {
+            int xr = t / XU4_ROW;
+            int xc = (t - xr * XU4_ROW) * 8;
+            int mr = m_base + xr;
+            if (mr < M) {
+                mma_cp_async_16(&smem.k.s_x[buf][xr][xc], x_rot + (size_t)mr * K + kt0 * 16 + xc);
+            } else {
+                *reinterpret_cast<uint4*>(&smem.k.s_x[buf][xr][xc]) = make_uint4(0u, 0u, 0u, 0u);
             }
+        }
+        mma_cp_async_commit();
+    };
 
-            uint32_t b00, b01, b10, b11;
-            mma_dq8_mul1<HALVES, CB>(smem.s_packed[cur_buf][warp], lane * 8, b00, b01, b10, b11);
-
-            int kb = kt * 16;
-            uint32_t a0 = 0u, a1 = 0u, a2 = 0u, a3 = 0u;
-            if (m0 < M) {
-                const half* r0 = x_rot + (size_t)m0 * K + kb;
-                a0 = *reinterpret_cast<const uint32_t*>(r0 + k_off0);
-                a2 = *reinterpret_cast<const uint32_t*>(r0 + k_off1);
+    if (n_blk * 8 + 8 <= N_tiles && ch_start < ch_end) {
+        load_chunk(ch_start * CHUNK_KT, 0);
+        mma_cp_async_wait0();
+        __syncthreads();
+        for (int ch = ch_start; ch < ch_end; ++ch) {
+            int cur = (ch - ch_start) & 1;
+            int nxt = cur ^ 1;
+            if (ch + 1 < ch_end) {
+                load_chunk((ch + 1) * CHUNK_KT, nxt);
             }
-            if (m1 < M) {
-                const half* r1 = x_rot + (size_t)m1 * K + kb;
-                a1 = *reinterpret_cast<const uint32_t*>(r1 + k_off0);
-                a3 = *reinterpret_cast<const uint32_t*>(r1 + k_off1);
+            #pragma unroll
+            for (int sub = 0; sub < CHUNK_KT; ++sub) {
+                const uint32_t* wp = reinterpret_cast<const uint32_t*>(&smem.k.s_p[cur][sub][warp * HALVES]);
+                uint32_t b00, b01, b10, b11;
+                mma_dq8_mul1<HALVES, CB>(wp, lane * 8, b00, b01, b10, b11);
+                const half* r0 = &smem.k.s_x[cur][group_id][sub * 16];
+                const half* r1 = &smem.k.s_x[cur][group_id + 8][sub * 16];
+                uint32_t a0 = *reinterpret_cast<const uint32_t*>(r0 + k_off0);
+                uint32_t a2 = *reinterpret_cast<const uint32_t*>(r0 + k_off1);
+                uint32_t a1 = *reinterpret_cast<const uint32_t*>(r1 + k_off0);
+                uint32_t a3 = *reinterpret_cast<const uint32_t*>(r1 + k_off1);
+                mma_m16n8k16_f32(c00, c01, c02, c03, a0, a1, a2, a3, b00, b01);
+                mma_m16n8k16_f32(c10, c11, c12, c13, a0, a1, a2, a3, b10, b11);
             }
-
-            mma_m16n8k16_f32(c00, c01, c02, c03, a0, a1, a2, a3, b00, b01);
-            mma_m16n8k16_f32(c10, c11, c12, c13, a0, a1, a2, a3, b10, b11);
-            if (kt + 1 < kt_end) {
-                if (lane < PACKED_U4) (nxt_buf ? s_u4_1 : s_u4_0)[lane] = next_g;
-                __syncwarp();
+            if (ch + 1 < ch_end) {
+                mma_cp_async_wait0();
+                __syncthreads();
             }
         }
     }
@@ -553,7 +571,7 @@ void exl3_mma_m64_mul1_k(
             *reinterpret_cast<uint2*>(&smem.k.s_x[0][ld_row][ld_col]) = make_uint2(0u, 0u);
         }
         if (n_tile < N_tiles && lane < PACKED_U4) {
-            const uint4* g0 = reinterpret_cast<const uint4*>(trellis + ((size_t)kt_start * N_tiles + n_tile) * PACKED_U16);
+            const uint4* g0 = reinterpret_cast<const uint4*>(trellis + (((size_t)n_blk * K_tiles + kt_start) * 8 + warp) * PACKED_U16);
             reinterpret_cast<uint4*>(smem.k.s_packed[0][warp])[lane] = mma_ld_trel_u4(g0 + lane);
         }
         __syncthreads();
@@ -566,7 +584,7 @@ void exl3_mma_m64_mul1_k(
                 int kbn = (kt + 1) * 16;
                 if (ld_m < M) next_x = *reinterpret_cast<const uint2*>(x_rot + (size_t)ld_m * K + kbn + ld_col);
                 if (n_tile < N_tiles && lane < PACKED_U4) {
-                    const uint4* gn = reinterpret_cast<const uint4*>(trellis + ((size_t)(kt + 1) * N_tiles + n_tile) * PACKED_U16);
+                    const uint4* gn = reinterpret_cast<const uint4*>(trellis + (((size_t)n_blk * K_tiles + (kt + 1)) * 8 + warp) * PACKED_U16);
                     next_g = mma_ld_trel_u4(gn + lane);
                 }
             }
@@ -728,11 +746,12 @@ void exl3_moe_mma_m16_mul1_k(
         __syncthreads();
 
         if (n_tile < N_tiles) {
+            int K_tiles = K >> 4;
             int kt0 = kb >> 4;
             constexpr int PACKED_U4 = HALVES;
             uint4* s_u4_0 = reinterpret_cast<uint4*>(smem.k.s_packed[0][warp]);
             uint4* s_u4_1 = reinterpret_cast<uint4*>(smem.k.s_packed[1][warp]);
-            const uint4* g0 = reinterpret_cast<const uint4*>(trellis + ((size_t)kt0 * N_tiles + n_tile) * PACKED_U16);
+            const uint4* g0 = reinterpret_cast<const uint4*>(trellis + (((size_t)blockIdx.x * K_tiles + kt0) * 8 + warp) * PACKED_U16);
             if (lane < PACKED_U4) {
                 s_u4_0[lane] = mma_ld_trel_u4(g0 + lane);
             }
@@ -744,7 +763,7 @@ void exl3_moe_mma_m16_mul1_k(
                 uint4 next_g;
                 bool has_nxt = (sub + 1 < 8 && lane < PACKED_U4);
                 if (has_nxt) {
-                    const uint4* gn = reinterpret_cast<const uint4*>(trellis + ((size_t)(kt0 + sub + 1) * N_tiles + n_tile) * PACKED_U16);
+                    const uint4* gn = reinterpret_cast<const uint4*>(trellis + (((size_t)blockIdx.x * K_tiles + (kt0 + sub + 1)) * 8 + warp) * PACKED_U16);
                     next_g = mma_ld_trel_u4(gn + lane);
                 }
 
@@ -1038,7 +1057,7 @@ void exl3_moe_mma_grouped_m64_prerot_k(
             *reinterpret_cast<uint2*>(&smem.k.s_x[0][ld_row][ld_col]) = make_uint2(0u, 0u);
         }
         if (n_tile < N_tiles && lane < PACKED_U4) {
-            const uint4* g0 = reinterpret_cast<const uint4*>(trellis + ((size_t)kt_start * N_tiles + n_tile) * PACKED_U16);
+            const uint4* g0 = reinterpret_cast<const uint4*>(trellis + (((size_t)blockIdx.x * K_tiles + kt_start) * 8 + warp) * PACKED_U16);
             reinterpret_cast<uint4*>(smem.k.s_packed[0][warp])[lane] = mma_ld_trel_u4(g0 + lane);
         }
         __syncthreads();
@@ -1051,7 +1070,7 @@ void exl3_moe_mma_grouped_m64_prerot_k(
                 int kbn = (kt + 1) * 16;
                 if (ld_idx >= 0) next_x = *reinterpret_cast<const uint2*>(x_rot + (size_t)ld_idx * K + kbn + ld_col);
                 if (n_tile < N_tiles && lane < PACKED_U4) {
-                    const uint4* gn = reinterpret_cast<const uint4*>(trellis + ((size_t)(kt + 1) * N_tiles + n_tile) * PACKED_U16);
+                    const uint4* gn = reinterpret_cast<const uint4*>(trellis + (((size_t)blockIdx.x * K_tiles + (kt + 1)) * 8 + warp) * PACKED_U16);
                     next_g = mma_ld_trel_u4(gn + lane);
                 }
             }
@@ -1178,7 +1197,10 @@ void exl3_moe_mma_grouped_m16_mul1_k(
             uint32_t s_packed[2][8][PACKED_U32];
             half s_x128[16][128];
         } k;
-        uint4 s_p4[2][4][S8_ROW];
+        struct {
+            uint4 s_p4[2][4][S8_ROW];
+            half s_x64[2][16][72];
+        } f;
         float s_z[16][128];
     } smem;
     __shared__ int s_pair_ids[16];
@@ -1194,30 +1216,36 @@ void exl3_moe_mma_grouped_m16_mul1_k(
     int tid_in_grp = lane & 3;
     int k_off0 = tid_in_grp * 2;
     int k_off1 = k_off0 + 8;
+    int K_tiles = K >> 4;
 
     if (!suh) {
         if constexpr (HALVES <= 8) {
             if (n_blk * 8 + 8 <= N_tiles && kb_start < kb_end) {
                 constexpr int ROW_U4 = 8 * HALVES;
                 constexpr int TOTAL_U4 = 4 * ROW_U4;
-                int pid0 = (group_id < g_len) ? s_pair_ids[group_id] : 0;
-                int pid1 = (group_id + 8 < g_len) ? s_pair_ids[group_id + 8] : 0;
-                const half* xr0 = x_per_expert ? (x_in + (size_t)pid0 * K) : (x_in + (size_t)(pid0 / top_k) * K);
-                const half* xr1 = x_per_expert ? (x_in + (size_t)pid1 * K) : (x_in + (size_t)(pid1 / top_k) * K);
-                int sub0 = (t < TOTAL_U4) ? (t / ROW_U4) : 0;
-                int rem0 = (t < TOTAL_U4) ? (t - sub0 * ROW_U4) : 0;
-                int sub1 = (t + 256 < TOTAL_U4) ? ((t + 256) / ROW_U4) : 0;
-                int rem1 = (t + 256 < TOTAL_U4) ? ((t + 256) - sub1 * ROW_U4) : 0;
+                const uint4* tr_blk = reinterpret_cast<const uint4*>(trellis) + (size_t)n_blk * K_tiles * ROW_U4;
+                int tx = t - 128;
+                int xr_idx = tx >> 3;
+                int xc_off = (tx & 7) * 8;
+                int x_pid = (t >= 128 && xr_idx < g_len) ? s_pair_ids[xr_idx] : -1;
+                const half* x_ld_row = (x_pid >= 0) ? (x_per_expert ? (x_in + (size_t)x_pid * K) : (x_in + (size_t)(x_pid / top_k) * K)) : nullptr;
+                if (t >= 128 && x_ld_row == nullptr) {
+                    *reinterpret_cast<uint4*>(&smem.f.s_x64[0][xr_idx][xc_off]) = make_uint4(0u, 0u, 0u, 0u);
+                    *reinterpret_cast<uint4*>(&smem.f.s_x64[1][xr_idx][xc_off]) = make_uint4(0u, 0u, 0u, 0u);
+                }
                 auto load_k4 = [&](int kt0, int buf) {
+                    const uint4* src = tr_blk + (size_t)kt0 * ROW_U4;
+                    uint4* dst = &smem.f.s_p4[buf][0][0];
                     if (t < TOTAL_U4) {
-                        const uint4* src0 = reinterpret_cast<const uint4*>(trellis + ((size_t)(kt0 + sub0) * N_tiles + n_blk * 8) * PACKED_U16) + rem0;
-                        mma_cp_async_16(&smem.s_p4[buf][sub0][rem0], src0);
+                        mma_cp_async_16(dst + t, src + t);
                     }
                     if constexpr (TOTAL_U4 > 256) {
                         if (t + 256 < TOTAL_U4) {
-                            const uint4* src1 = reinterpret_cast<const uint4*>(trellis + ((size_t)(kt0 + sub1) * N_tiles + n_blk * 8) * PACKED_U16) + rem1;
-                            mma_cp_async_16(&smem.s_p4[buf][sub1][rem1], src1);
+                            mma_cp_async_16(dst + t + 256, src + t + 256);
                         }
+                    }
+                    if (x_ld_row != nullptr) {
+                        mma_cp_async_16(&smem.f.s_x64[buf][xr_idx][xc_off], x_ld_row + kt0 * 16 + xc_off);
                     }
                     mma_cp_async_commit();
                 };
@@ -1232,16 +1260,17 @@ void exl3_moe_mma_grouped_m16_mul1_k(
                     if (ch + 1 < n_chunks) {
                         load_k4(kt_base0 + (ch + 1) * 4, nxt);
                     }
-                    int kt0 = kt_base0 + ch * 4;
                     #pragma unroll
                     for (int sub = 0; sub < 4; ++sub) {
-                        const uint32_t* wp = reinterpret_cast<const uint32_t*>(&smem.s_p4[cur][sub][warp * HALVES]);
+                        const uint32_t* wp = reinterpret_cast<const uint32_t*>(&smem.f.s_p4[cur][sub][warp * HALVES]);
                         uint32_t b00, b01, b10, b11;
                         mma_dq8_mul1<HALVES, CB>(wp, lane * 8, b00, b01, b10, b11);
-                        int kbase = (kt0 + sub) * 16;
-                        uint32_t a0 = 0u, a1 = 0u, a2 = 0u, a3 = 0u;
-                        if (group_id < g_len) { a0 = __ldg(reinterpret_cast<const uint32_t*>(xr0 + kbase + k_off0)); a2 = __ldg(reinterpret_cast<const uint32_t*>(xr0 + kbase + k_off1)); }
-                        if (group_id + 8 < g_len) { a1 = __ldg(reinterpret_cast<const uint32_t*>(xr1 + kbase + k_off0)); a3 = __ldg(reinterpret_cast<const uint32_t*>(xr1 + kbase + k_off1)); }
+                        const half* r0 = &smem.f.s_x64[cur][group_id][sub * 16];
+                        const half* r1 = &smem.f.s_x64[cur][group_id + 8][sub * 16];
+                        uint32_t a0 = *reinterpret_cast<const uint32_t*>(r0 + k_off0);
+                        uint32_t a2 = *reinterpret_cast<const uint32_t*>(r0 + k_off1);
+                        uint32_t a1 = *reinterpret_cast<const uint32_t*>(r1 + k_off0);
+                        uint32_t a3 = *reinterpret_cast<const uint32_t*>(r1 + k_off1);
                         mma_m16n8k16_f32(c00, c01, c02, c03, a0, a1, a2, a3, b00, b01);
                         mma_m16n8k16_f32(c10, c11, c12, c13, a0, a1, a2, a3, b10, b11);
                     }
@@ -1263,7 +1292,7 @@ void exl3_moe_mma_grouped_m16_mul1_k(
                 const half* xr0 = x_per_expert ? (x_in + (size_t)pid0 * K) : (x_in + (size_t)(pid0 / top_k) * K);
                 const half* xr1 = x_per_expert ? (x_in + (size_t)pid1 * K) : (x_in + (size_t)(pid1 / top_k) * K);
                 if (kt_s < kt_e) {
-                    const uint4* g0 = reinterpret_cast<const uint4*>(trellis + ((size_t)kt_s * N_tiles + n_tile) * PACKED_U16);
+                    const uint4* g0 = reinterpret_cast<const uint4*>(trellis + (((size_t)n_blk * K_tiles + kt_s) * 8 + warp) * PACKED_U16);
                     if (lane < PACKED_U4) s_u4_0[lane] = mma_ld_trel_u4(g0 + lane);
                     __syncwarp();
                 }
@@ -1271,7 +1300,7 @@ void exl3_moe_mma_grouped_m16_mul1_k(
                     int cur_buf = (kt - kt_s) & 1, nxt_buf = cur_buf ^ 1;
                     uint4 next_g;
                     if (kt + 1 < kt_e && lane < PACKED_U4) {
-                        const uint4* gn = reinterpret_cast<const uint4*>(trellis + ((size_t)(kt + 1) * N_tiles + n_tile) * PACKED_U16);
+                        const uint4* gn = reinterpret_cast<const uint4*>(trellis + (((size_t)n_blk * K_tiles + (kt + 1)) * 8 + warp) * PACKED_U16);
                         next_g = mma_ld_trel_u4(gn + lane);
                     }
                     uint32_t b00, b01, b10, b11;
@@ -1312,7 +1341,7 @@ void exl3_moe_mma_grouped_m16_mul1_k(
                 constexpr int PACKED_U4 = HALVES;
                 uint4* s_u4_0 = reinterpret_cast<uint4*>(smem.k.s_packed[0][warp]);
                 uint4* s_u4_1 = reinterpret_cast<uint4*>(smem.k.s_packed[1][warp]);
-                const uint4* g0 = reinterpret_cast<const uint4*>(trellis + ((size_t)kt0 * N_tiles + n_tile) * PACKED_U16);
+                const uint4* g0 = reinterpret_cast<const uint4*>(trellis + (((size_t)n_blk * K_tiles + kt0) * 8 + warp) * PACKED_U16);
                 if (lane < PACKED_U4) s_u4_0[lane] = mma_ld_trel_u4(g0 + lane);
                 __syncwarp();
                 #pragma unroll
@@ -1320,7 +1349,7 @@ void exl3_moe_mma_grouped_m16_mul1_k(
                     int cur_buf = sub & 1, nxt_buf = cur_buf ^ 1;
                     uint4 next_g;
                     if (sub + 1 < 8 && lane < PACKED_U4) {
-                        const uint4* gn = reinterpret_cast<const uint4*>(trellis + ((size_t)(kt0 + sub + 1) * N_tiles + n_tile) * PACKED_U16);
+                        const uint4* gn = reinterpret_cast<const uint4*>(trellis + (((size_t)n_blk * K_tiles + (kt0 + sub + 1)) * 8 + warp) * PACKED_U16);
                         next_g = mma_ld_trel_u4(gn + lane);
                     }
                     uint32_t b00, b01, b10, b11;
@@ -1372,7 +1401,7 @@ void exl3_moe_mma_grouped_m16_mul1_k(
 }
 
 template <int HALVES, int CB>
-__global__ __launch_bounds__(256, 4)
+__global__ __launch_bounds__(256, 3)
 void exl3_moe_mma_w13_grouped_m16_k(
     const half* __restrict__ x_in,
     const uint16_t* const* __restrict__ w1_trellis_ptrs,
@@ -1394,7 +1423,6 @@ void exl3_moe_mma_w13_grouped_m16_k(
     float wht_scale,
     float swiglu_limit
 ) {
-    constexpr int PACKED_U16 = 8 * HALVES;
     constexpr int ROW_U4 = 8 * HALVES;
     constexpr int TOTAL_U4 = 8 * ROW_U4;
     int g = blockIdx.y;
@@ -1409,17 +1437,18 @@ void exl3_moe_mma_w13_grouped_m16_k(
     int local_eid = grp_eids[g];
     int g_off = grp_offs[g];
     int g_len = grp_lens[g];
-    const uint16_t* trel1 = w1_trellis_ptrs[local_eid];
+    int K_tiles = K >> 4;
+    const uint4* trel1 = reinterpret_cast<const uint4*>(w1_trellis_ptrs[local_eid]) + (size_t)n_blk * K_tiles * ROW_U4;
     const half* suh1 = w1_suh_ptrs[local_eid];
-    const uint16_t* trel3 = w3_trellis_ptrs[local_eid];
+    const uint4* trel3 = reinterpret_cast<const uint4*>(w3_trellis_ptrs[local_eid]) + (size_t)n_blk * K_tiles * ROW_U4;
     const half* suh3 = w3_suh_ptrs[local_eid];
     int K_blocks128 = K >> 7;
 
     __shared__ alignas(16) union {
         struct {
             uint4 s_packed[2][8][ROW_U4];
-            half s_x1[16][128];
-            half s_x3[16][128];
+            half s_x1[16][136];
+            half s_x3[16][136];
         } k;
         struct {
             float s_z1[16][128];
@@ -1445,58 +1474,57 @@ void exl3_moe_mma_w13_grouped_m16_k(
     int k_off0 = tid_in_grp * 2;
     int k_off1 = k_off0 + 8;
 
-    int sub0 = (t < TOTAL_U4) ? (t / ROW_U4) : 0;
-    int rem0 = (t < TOTAL_U4) ? (t - sub0 * ROW_U4) : 0;
-    int sub1 = (t + 256 < TOTAL_U4) ? ((t + 256) / ROW_U4) : 0;
-    int rem1 = (t + 256 < TOTAL_U4) ? ((t + 256) - sub1 * ROW_U4) : 0;
-
-    auto load_trel = [&](const uint16_t* tr, int kt0, int buf) {
+    auto load_trel = [&](const uint4* tr, int kt0, int buf) {
+        const uint4* src = tr + (size_t)kt0 * ROW_U4;
+        uint4* dst = &smem.k.s_packed[buf][0][0];
         if (t < TOTAL_U4) {
-            const uint4* src0 = reinterpret_cast<const uint4*>(tr + ((size_t)(kt0 + sub0) * N_tiles + n_blk * 8) * PACKED_U16) + rem0;
-            mma_cp_async_16(&smem.k.s_packed[buf][sub0][rem0], src0);
+            mma_cp_async_16(dst + t, src + t);
         }
         if constexpr (TOTAL_U4 > 256) {
             if (t + 256 < TOTAL_U4) {
-                const uint4* src1 = reinterpret_cast<const uint4*>(tr + ((size_t)(kt0 + sub1) * N_tiles + n_blk * 8) * PACKED_U16) + rem1;
-                mma_cp_async_16(&smem.k.s_packed[buf][sub1][rem1], src1);
+                mma_cp_async_16(dst + t + 256, src + t + 256);
             }
         }
         mma_cp_async_commit();
     };
 
     auto compute_x1_wht = [&](int kb_idx) {
-        int kb = kb_idx * 128;
-        int base = kb + lane * 4;
-        uint2 sq1 = __ldg(reinterpret_cast<const uint2*>(suh1 + base));
-        float2 s1_01 = __half22float2(*reinterpret_cast<const half2*>(&sq1.x));
-        float2 s1_23 = __half22float2(*reinterpret_cast<const half2*>(&sq1.y));
-        for (int r = warp; r < g_len; r += 8) {
-            int mr = s_mrs[r];
-            uint2 xq = __ldg(reinterpret_cast<const uint2*>(x_in + (size_t)mr * K + base));
-            float2 x01 = __half22float2(*reinterpret_cast<const half2*>(&xq.x));
-            float2 x23 = __half22float2(*reinterpret_cast<const half2*>(&xq.y));
-            float v0 = x01.x * s1_01.x, v1 = x01.y * s1_01.y, v2 = x23.x * s1_23.x, v3 = x23.y * s1_23.y;
-            mma_warp_wht128_f32(v0, v1, v2, v3, lane, wht_scale);
-            half2 h01 = __float22half2_rn(make_float2(v0, v1)), h23 = __float22half2_rn(make_float2(v2, v3));
-            *reinterpret_cast<uint2*>(&smem.k.s_x1[r][lane * 4]) = make_uint2(*reinterpret_cast<const uint32_t*>(&h01), *reinterpret_cast<const uint32_t*>(&h23));
+        if (warp < g_len) {
+            int kb = kb_idx * 128;
+            int base = kb + lane * 4;
+            uint2 sq1 = __ldg(reinterpret_cast<const uint2*>(suh1 + base));
+            float2 s1_01 = __half22float2(*reinterpret_cast<const half2*>(&sq1.x));
+            float2 s1_23 = __half22float2(*reinterpret_cast<const half2*>(&sq1.y));
+            for (int r = warp; r < g_len; r += 8) {
+                int mr = s_mrs[r];
+                uint2 xq = __ldg(reinterpret_cast<const uint2*>(x_in + (size_t)mr * K + base));
+                float2 x01 = __half22float2(*reinterpret_cast<const half2*>(&xq.x));
+                float2 x23 = __half22float2(*reinterpret_cast<const half2*>(&xq.y));
+                float v0 = x01.x * s1_01.x, v1 = x01.y * s1_01.y, v2 = x23.x * s1_23.x, v3 = x23.y * s1_23.y;
+                mma_warp_wht128_f32(v0, v1, v2, v3, lane, wht_scale);
+                half2 h01 = __float22half2_rn(make_float2(v0, v1)), h23 = __float22half2_rn(make_float2(v2, v3));
+                *reinterpret_cast<uint2*>(&smem.k.s_x1[r][lane * 4]) = make_uint2(*reinterpret_cast<const uint32_t*>(&h01), *reinterpret_cast<const uint32_t*>(&h23));
+            }
         }
     };
 
     auto compute_x3_wht = [&](int kb_idx) {
-        int kb = kb_idx * 128;
-        int base = kb + lane * 4;
-        uint2 sq3 = __ldg(reinterpret_cast<const uint2*>(suh3 + base));
-        float2 s3_01 = __half22float2(*reinterpret_cast<const half2*>(&sq3.x));
-        float2 s3_23 = __half22float2(*reinterpret_cast<const half2*>(&sq3.y));
-        for (int r = warp; r < g_len; r += 8) {
-            int mr = s_mrs[r];
-            uint2 xq = __ldg(reinterpret_cast<const uint2*>(x_in + (size_t)mr * K + base));
-            float2 x01 = __half22float2(*reinterpret_cast<const half2*>(&xq.x));
-            float2 x23 = __half22float2(*reinterpret_cast<const half2*>(&xq.y));
-            float w0 = x01.x * s3_01.x, w1 = x01.y * s3_01.y, w2 = x23.x * s3_23.x, w3 = x23.y * s3_23.y;
-            mma_warp_wht128_f32(w0, w1, w2, w3, lane, wht_scale);
-            half2 k01 = __float22half2_rn(make_float2(w0, w1)), k23 = __float22half2_rn(make_float2(w2, w3));
-            *reinterpret_cast<uint2*>(&smem.k.s_x3[r][lane * 4]) = make_uint2(*reinterpret_cast<const uint32_t*>(&k01), *reinterpret_cast<const uint32_t*>(&k23));
+        if (warp < g_len) {
+            int kb = kb_idx * 128;
+            int base = kb + lane * 4;
+            uint2 sq3 = __ldg(reinterpret_cast<const uint2*>(suh3 + base));
+            float2 s3_01 = __half22float2(*reinterpret_cast<const half2*>(&sq3.x));
+            float2 s3_23 = __half22float2(*reinterpret_cast<const half2*>(&sq3.y));
+            for (int r = warp; r < g_len; r += 8) {
+                int mr = s_mrs[r];
+                uint2 xq = __ldg(reinterpret_cast<const uint2*>(x_in + (size_t)mr * K + base));
+                float2 x01 = __half22float2(*reinterpret_cast<const half2*>(&xq.x));
+                float2 x23 = __half22float2(*reinterpret_cast<const half2*>(&xq.y));
+                float w0 = x01.x * s3_01.x, w1 = x01.y * s3_01.y, w2 = x23.x * s3_23.x, w3 = x23.y * s3_23.y;
+                mma_warp_wht128_f32(w0, w1, w2, w3, lane, wht_scale);
+                half2 k01 = __float22half2_rn(make_float2(w0, w1)), k23 = __float22half2_rn(make_float2(w2, w3));
+                *reinterpret_cast<uint2*>(&smem.k.s_x3[r][lane * 4]) = make_uint2(*reinterpret_cast<const uint32_t*>(&k01), *reinterpret_cast<const uint32_t*>(&k23));
+            }
         }
     };
 
@@ -1509,7 +1537,6 @@ void exl3_moe_mma_w13_grouped_m16_k(
 
     for (int kb_idx = 0; kb_idx < K_blocks128; ++kb_idx) {
         load_trel(trel3, kb_idx * 8, 1);
-        compute_x3_wht(kb_idx);
         #pragma unroll 2
         for (int sub = 0; sub < 8; ++sub) {
             const uint32_t* wp = reinterpret_cast<const uint32_t*>(&smem.k.s_packed[0][sub][warp * HALVES]);
@@ -1521,12 +1548,12 @@ void exl3_moe_mma_w13_grouped_m16_k(
             mma_m16n8k16_f32(g00, g01, g02, g03, a0, a1, a2, a3, b00, b01);
             mma_m16n8k16_f32(g10, g11, g12, g13, a0, a1, a2, a3, b10, b11);
         }
+        compute_x3_wht(kb_idx);
         mma_cp_async_wait0();
         __syncthreads();
 
         if (kb_idx + 1 < K_blocks128) {
             load_trel(trel1, (kb_idx + 1) * 8, 0);
-            compute_x1_wht(kb_idx + 1);
         }
         #pragma unroll 2
         for (int sub = 0; sub < 8; ++sub) {
@@ -1540,6 +1567,7 @@ void exl3_moe_mma_w13_grouped_m16_k(
             mma_m16n8k16_f32(u10, u11, u12, u13, a0, a1, a2, a3, b10, b11);
         }
         if (kb_idx + 1 < K_blocks128) {
+            compute_x1_wht(kb_idx + 1);
             mma_cp_async_wait0();
             __syncthreads();
         }
@@ -1628,8 +1656,10 @@ void exl3_batched_group_mma_m16_mul1_k(
     float wht_scale,
     int slice_stride
 ) {
-    constexpr int PACKED_U16 = 8 * HALVES;
-    constexpr int PACKED_U32 = 4 * HALVES;
+    constexpr int ROW_U4 = 8 * HALVES;
+    constexpr int CHUNK_KT = (HALVES <= 8) ? 4 : 2;
+    constexpr int TOTAL_U4 = CHUNK_KT * ROW_U4;
+    constexpr int SUB_CHUNKS = 8 / CHUNK_KT;
     int g = blockIdx.y % G;
     int mb = blockIdx.y / G;
     int m0 = mb * 16;
@@ -1640,11 +1670,13 @@ void exl3_batched_group_mma_m16_mul1_k(
     int t = threadIdx.x;
     int lane = t & 31;
     int warp = t >> 5;
-    int n_tile = blockIdx.x * 8 + warp;
+    int n_blk = blockIdx.x;
+    int n_tile = n_blk * 8 + warp;
     int sk = blockIdx.z;
     int N_tiles = N >> 4;
+    int K_tiles = K >> 4;
 
-    const uint16_t* trellis = trellis_ptrs[g];
+    const uint4* tr_blk = reinterpret_cast<const uint4*>(trellis_ptrs[g]) + (size_t)n_blk * K_tiles * ROW_U4;
     const half* suh = suh_ptrs[g];
 
     int K_blocks128 = K >> 7;
@@ -1653,8 +1685,8 @@ void exl3_batched_group_mma_m16_mul1_k(
 
     __shared__ alignas(16) union {
         struct {
-            uint32_t s_packed[2][8][PACKED_U32];
-            half s_x128[16][128];
+            uint4 s_p[2][CHUNK_KT][ROW_U4];
+            half s_x128[16][136];
         } k;
         float s_z[16][128];
     } smem;
@@ -1667,63 +1699,74 @@ void exl3_batched_group_mma_m16_mul1_k(
     int k_off0 = tid_in_grp * 2;
     int k_off1 = k_off0 + 8;
 
-    for (int kb_idx = kb_start; kb_idx < kb_end; ++kb_idx) {
-        int kb = kb_idx * 128;
-        int base = kb + lane * 4;
-        uint2 sq = __ldg(reinterpret_cast<const uint2*>(suh + base));
-        float2 s01 = __half22float2(*reinterpret_cast<const half2*>(&sq.x));
-        float2 s23 = __half22float2(*reinterpret_cast<const half2*>(&sq.y));
-        for (int r = warp; r < m_len; r += 8) {
-            const half* x_src = x_in + (size_t)((m0 + r) * G + g) * K;
-            uint2 xq = *reinterpret_cast<const uint2*>(x_src + base);
-            float2 x01 = __half22float2(*reinterpret_cast<const half2*>(&xq.x));
-            float2 x23 = __half22float2(*reinterpret_cast<const half2*>(&xq.y));
-            float v0 = x01.x * s01.x, v1 = x01.y * s01.y, v2 = x23.x * s23.x, v3 = x23.y * s23.y;
-            mma_warp_wht128_f32(v0, v1, v2, v3, lane, wht_scale);
-            half2 h01 = __float22half2_rn(make_float2(v0, v1));
-            half2 h23 = __float22half2_rn(make_float2(v2, v3));
-            *reinterpret_cast<uint2*>(&smem.k.s_x128[r][lane * 4]) = make_uint2(*reinterpret_cast<const uint32_t*>(&h01), *reinterpret_cast<const uint32_t*>(&h23));
+    auto load_chunk = [&](int kt0, int buf) {
+        const uint4* src = tr_blk + (size_t)kt0 * ROW_U4;
+        uint4* dst = &smem.k.s_p[buf][0][0];
+        #pragma unroll
+        for (int idx = t; idx < TOTAL_U4; idx += 256) {
+            mma_cp_async_16(dst + idx, src + idx);
         }
-        __syncthreads();
+        mma_cp_async_commit();
+    };
 
-        if (n_tile < N_tiles) {
-            int kt0 = kb >> 4;
-            constexpr int PACKED_U4 = HALVES;
-            uint4* s_u4_0 = reinterpret_cast<uint4*>(smem.k.s_packed[0][warp]);
-            uint4* s_u4_1 = reinterpret_cast<uint4*>(smem.k.s_packed[1][warp]);
-            const uint4* g0 = reinterpret_cast<const uint4*>(trellis + ((size_t)kt0 * N_tiles + n_tile) * PACKED_U16);
-            if (lane < PACKED_U4) s_u4_0[lane] = mma_ld_trel_u4(g0 + lane);
-            __syncwarp();
-            #pragma unroll
-            for (int sub = 0; sub < 8; ++sub) {
-                int cur_buf = sub & 1;
-                int nxt_buf = cur_buf ^ 1;
-                uint4 next_g;
-                bool has_nxt = (sub + 1 < 8 && lane < PACKED_U4);
-                if (has_nxt) {
-                    const uint4* gn = reinterpret_cast<const uint4*>(trellis + ((size_t)(kt0 + sub + 1) * N_tiles + n_tile) * PACKED_U16);
-                    next_g = mma_ld_trel_u4(gn + lane);
+    if (n_blk * 8 + 8 <= N_tiles && kb_start < kb_end) {
+        for (int kb_idx = kb_start; kb_idx < kb_end; ++kb_idx) {
+            int kt0 = kb_idx * 8;
+            load_chunk(kt0, 0);
+            if (warp < m_len) {
+                int kb = kb_idx * 128;
+                int base = kb + lane * 4;
+                uint2 sq = __ldg(reinterpret_cast<const uint2*>(suh + base));
+                float2 s01 = __half22float2(*reinterpret_cast<const half2*>(&sq.x));
+                float2 s23 = __half22float2(*reinterpret_cast<const half2*>(&sq.y));
+                for (int r = warp; r < m_len; r += 8) {
+                    const half* x_src = x_in + (size_t)((m0 + r) * G + g) * K;
+                    uint2 xq = __ldg(reinterpret_cast<const uint2*>(x_src + base));
+                    float2 x01 = __half22float2(*reinterpret_cast<const half2*>(&xq.x));
+                    float2 x23 = __half22float2(*reinterpret_cast<const half2*>(&xq.y));
+                    float v0 = x01.x * s01.x, v1 = x01.y * s01.y, v2 = x23.x * s23.x, v3 = x23.y * s23.y;
+                    mma_warp_wht128_f32(v0, v1, v2, v3, lane, wht_scale);
+                    half2 h01 = __float22half2_rn(make_float2(v0, v1));
+                    half2 h23 = __float22half2_rn(make_float2(v2, v3));
+                    *reinterpret_cast<uint2*>(&smem.k.s_x128[r][lane * 4]) = make_uint2(*reinterpret_cast<const uint32_t*>(&h01), *reinterpret_cast<const uint32_t*>(&h23));
                 }
-                uint32_t b00, b01, b10, b11;
-                mma_dq8_mul1<HALVES, CB>(smem.k.s_packed[cur_buf][warp], lane * 8, b00, b01, b10, b11);
-                uint32_t a0 = 0u, a1 = 0u, a2 = 0u, a3 = 0u;
-                if (group_id < m_len) {
-                    const half* r0 = &smem.k.s_x128[group_id][sub * 16];
-                    a0 = *reinterpret_cast<const uint32_t*>(r0 + k_off0);
-                    a2 = *reinterpret_cast<const uint32_t*>(r0 + k_off1);
-                }
-                if (group_id + 8 < m_len) {
-                    const half* r1 = &smem.k.s_x128[group_id + 8][sub * 16];
-                    a1 = *reinterpret_cast<const uint32_t*>(r1 + k_off0);
-                    a3 = *reinterpret_cast<const uint32_t*>(r1 + k_off1);
-                }
-                mma_m16n8k16_f32(c00, c01, c02, c03, a0, a1, a2, a3, b00, b01);
-                mma_m16n8k16_f32(c10, c11, c12, c13, a0, a1, a2, a3, b10, b11);
-                if (has_nxt) (nxt_buf ? s_u4_1 : s_u4_0)[lane] = next_g;
-                if (sub + 1 < 8) __syncwarp();
             }
+            mma_cp_async_wait0();
+            __syncthreads();
+            #pragma unroll
+            for (int sc_i = 0; sc_i < SUB_CHUNKS; ++sc_i) {
+                int cur = sc_i & 1;
+                int nxt = cur ^ 1;
+                if (sc_i + 1 < SUB_CHUNKS) {
+                    load_chunk(kt0 + (sc_i + 1) * CHUNK_KT, nxt);
+                }
+                #pragma unroll
+                for (int sub = 0; sub < CHUNK_KT; ++sub) {
+                    const uint32_t* wp = reinterpret_cast<const uint32_t*>(&smem.k.s_p[cur][sub][warp * HALVES]);
+                    uint32_t b00, b01, b10, b11;
+                    mma_dq8_mul1<HALVES, CB>(wp, lane * 8, b00, b01, b10, b11);
+                    int xoff = (sc_i * CHUNK_KT + sub) * 16;
+                    uint32_t a0 = 0u, a1 = 0u, a2 = 0u, a3 = 0u;
+                    if (group_id < m_len) {
+                        const half* r0 = &smem.k.s_x128[group_id][xoff];
+                        a0 = *reinterpret_cast<const uint32_t*>(r0 + k_off0);
+                        a2 = *reinterpret_cast<const uint32_t*>(r0 + k_off1);
+                    }
+                    if (group_id + 8 < m_len) {
+                        const half* r1 = &smem.k.s_x128[group_id + 8][xoff];
+                        a1 = *reinterpret_cast<const uint32_t*>(r1 + k_off0);
+                        a3 = *reinterpret_cast<const uint32_t*>(r1 + k_off1);
+                    }
+                    mma_m16n8k16_f32(c00, c01, c02, c03, a0, a1, a2, a3, b00, b01);
+                    mma_m16n8k16_f32(c10, c11, c12, c13, a0, a1, a2, a3, b10, b11);
+                }
+                if (sc_i + 1 < SUB_CHUNKS) {
+                    mma_cp_async_wait0();
+                    __syncthreads();
+                }
+            }
+            __syncthreads();
         }
-        __syncthreads();
     }
 
     if (split_k == 1 && y_out != nullptr) {
@@ -1860,7 +1903,7 @@ void exl3_batched_group_mma_m64_prerot_k(
             *reinterpret_cast<uint2*>(&smem.k.s_x[0][ld_row][ld_col]) = make_uint2(0u, 0u);
         }
         if (n_tile < N_tiles && lane < PACKED_U4) {
-            const uint4* g0 = reinterpret_cast<const uint4*>(trellis + ((size_t)kt_start * N_tiles + n_tile) * PACKED_U16);
+            const uint4* g0 = reinterpret_cast<const uint4*>(trellis + (((size_t)blockIdx.x * K_tiles + kt_start) * 8 + warp) * PACKED_U16);
             reinterpret_cast<uint4*>(smem.k.s_packed[0][warp])[lane] = mma_ld_trel_u4(g0 + lane);
         }
         __syncthreads();
@@ -1876,7 +1919,7 @@ void exl3_batched_group_mma_m64_prerot_k(
                     next_x = *reinterpret_cast<const uint2*>(x_src);
                 }
                 if (n_tile < N_tiles && lane < PACKED_U4) {
-                    const uint4* gn = reinterpret_cast<const uint4*>(trellis + ((size_t)(kt + 1) * N_tiles + n_tile) * PACKED_U16);
+                    const uint4* gn = reinterpret_cast<const uint4*>(trellis + (((size_t)blockIdx.x * K_tiles + (kt + 1)) * 8 + warp) * PACKED_U16);
                     next_g = mma_ld_trel_u4(gn + lane);
                 }
             }
@@ -2022,13 +2065,14 @@ void exl3_batched_group_mma_m64_mul1_k(
         __syncthreads();
 
         if (n_tile < N_tiles) {
+            int K_tiles = K >> 4;
             int kt0 = kb >> 4;
             constexpr int PACKED_U4 = HALVES;
             uint4* s_u4 = reinterpret_cast<uint4*>(s_packed[warp]);
             #pragma unroll
             for (int sub = 0; sub < 8; ++sub) {
                 int kt = kt0 + sub;
-                const uint4* g_u4 = reinterpret_cast<const uint4*>(trellis + ((size_t)kt * N_tiles + n_tile) * PACKED_U16);
+                const uint4* g_u4 = reinterpret_cast<const uint4*>(trellis + (((size_t)blockIdx.x * K_tiles + kt) * 8 + warp) * PACKED_U16);
                 if (lane < PACKED_U4) s_u4[lane] = mma_ld_trel_u4(g_u4 + lane);
                 __syncwarp();
                 uint32_t b00, b01, b10, b11;
@@ -2117,21 +2161,26 @@ void exl3_mma_m16_sparse_nblks_k(
     float wht_scale
 ) {
     if ((int)blockIdx.x >= d_n_act[0]) return;
-    constexpr int PACKED_U16 = 8 * HALVES;
-    constexpr int PACKED_U32 = 4 * HALVES;
-    constexpr int PACKED_U4 = HALVES;
+    constexpr int ROW_U4 = 8 * HALVES;
+    constexpr int CHUNK_KT = (HALVES <= 8) ? 4 : 2;
+    constexpr int TOTAL_U4 = CHUNK_KT * ROW_U4;
+    constexpr int XK = CHUNK_KT * 16;
+    constexpr int XU4_ROW = XK >> 3;
+    constexpr int TOTAL_XU4 = 16 * XU4_ROW;
     int t = threadIdx.x;
     int lane = t & 31;
     int warp = t >> 5;
     int n_blk = active_nblks[blockIdx.x];
-    int n_tile = n_blk * 8 + warp;
     int m_base = blockIdx.y * 16;
     int K_tiles = K >> 4;
     int N_tiles = N >> 4;
     if (m_base >= M) return;
 
     __shared__ alignas(16) union {
-        uint32_t s_packed[2][8][PACKED_U32];
+        struct {
+            uint4 s_p[2][CHUNK_KT][ROW_U4];
+            half s_x[2][16][XK + 8];
+        } k;
         float s_z[16][128];
     } smem;
 
@@ -2145,41 +2194,56 @@ void exl3_mma_m16_sparse_nblks_k(
     int k_off0 = tid_in_grp * 2;
     int k_off1 = k_off0 + 8;
 
-    uint4* s_u4_0 = reinterpret_cast<uint4*>(smem.s_packed[0][warp]);
-    uint4* s_u4_1 = reinterpret_cast<uint4*>(smem.s_packed[1][warp]);
-    if (n_tile < N_tiles && K_tiles > 0) {
-        const uint4* g0 = reinterpret_cast<const uint4*>(trellis + (size_t)n_tile * PACKED_U16);
-        if (lane < PACKED_U4) s_u4_0[lane] = mma_ld_trel_u4(g0 + lane);
-        __syncwarp();
-        for (int kt = 0; kt < K_tiles; ++kt) {
-            int cur_buf = kt & 1;
-            int nxt_buf = cur_buf ^ 1;
-            uint4 next_g;
-            if (kt + 1 < K_tiles && lane < PACKED_U4) {
-                const uint4* gn = reinterpret_cast<const uint4*>(trellis + ((size_t)(kt + 1) * N_tiles + n_tile) * PACKED_U16);
-                next_g = mma_ld_trel_u4(gn + lane);
+    const uint4* w_blk_base = reinterpret_cast<const uint4*>(trellis) + (size_t)n_blk * K_tiles * ROW_U4;
+    auto load_chunk = [&](int kt0, int buf) {
+        const uint4* wp = w_blk_base + (size_t)kt0 * ROW_U4;
+        uint4* sp = &smem.k.s_p[buf][0][0];
+        #pragma unroll
+        for (int idx = t; idx < TOTAL_U4; idx += 256) {
+            mma_cp_async_16(sp + idx, wp + idx);
+        }
+        if (t < TOTAL_XU4) {
+            int xr = t / XU4_ROW;
+            int xc = (t - xr * XU4_ROW) * 8;
+            int mr = m_base + xr;
+            if (mr < M) {
+                mma_cp_async_16(&smem.k.s_x[buf][xr][xc], x_rot + (size_t)mr * K + kt0 * 16 + xc);
+            } else {
+                *reinterpret_cast<uint4*>(&smem.k.s_x[buf][xr][xc]) = make_uint4(0u, 0u, 0u, 0u);
             }
-            uint32_t b00, b01, b10, b11;
-            mma_dq8_mul1<HALVES, CB>(smem.s_packed[cur_buf][warp], lane * 8, b00, b01, b10, b11);
-            int kb = kt * 16;
-            uint32_t a0 = 0u, a1 = 0u, a2 = 0u, a3 = 0u;
-            if (m0 < M) {
-                const half* r0 = x_rot + (size_t)m0 * K + kb;
-                a0 = *reinterpret_cast<const uint32_t*>(r0 + k_off0);
-                a2 = *reinterpret_cast<const uint32_t*>(r0 + k_off1);
+        }
+        mma_cp_async_commit();
+    };
+
+    int n_chunks = K_tiles / CHUNK_KT;
+    if (n_blk * 8 + 8 <= N_tiles && n_chunks > 0) {
+        load_chunk(0, 0);
+        mma_cp_async_wait0();
+        __syncthreads();
+        for (int ch = 0; ch < n_chunks; ++ch) {
+            int cur = ch & 1;
+            int nxt = cur ^ 1;
+            if (ch + 1 < n_chunks) {
+                load_chunk((ch + 1) * CHUNK_KT, nxt);
             }
-            if (m1 < M) {
-                const half* r1 = x_rot + (size_t)m1 * K + kb;
-                a1 = *reinterpret_cast<const uint32_t*>(r1 + k_off0);
-                a3 = *reinterpret_cast<const uint32_t*>(r1 + k_off1);
+            #pragma unroll
+            for (int sub = 0; sub < CHUNK_KT; ++sub) {
+                const uint32_t* wp = reinterpret_cast<const uint32_t*>(&smem.k.s_p[cur][sub][warp * HALVES]);
+                uint32_t b00, b01, b10, b11;
+                mma_dq8_mul1<HALVES, CB>(wp, lane * 8, b00, b01, b10, b11);
+                const half* r0 = &smem.k.s_x[cur][group_id][sub * 16];
+                const half* r1 = &smem.k.s_x[cur][group_id + 8][sub * 16];
+                uint32_t a0 = *reinterpret_cast<const uint32_t*>(r0 + k_off0);
+                uint32_t a2 = *reinterpret_cast<const uint32_t*>(r0 + k_off1);
+                uint32_t a1 = *reinterpret_cast<const uint32_t*>(r1 + k_off0);
+                uint32_t a3 = *reinterpret_cast<const uint32_t*>(r1 + k_off1);
+                mma_m16n8k16_f32(c00, c01, c02, c03, a0, a1, a2, a3, b00, b01);
+                mma_m16n8k16_f32(c10, c11, c12, c13, a0, a1, a2, a3, b10, b11);
             }
-            mma_m16n8k16_f32(c00, c01, c02, c03, a0, a1, a2, a3, b00, b01);
-            mma_m16n8k16_f32(c10, c11, c12, c13, a0, a1, a2, a3, b10, b11);
-            if (kt + 1 < K_tiles && lane < PACKED_U4) {
-                uint4* nxt_u4 = nxt_buf ? s_u4_1 : s_u4_0;
-                nxt_u4[lane] = next_g;
+            if (ch + 1 < n_chunks) {
+                mma_cp_async_wait0();
+                __syncthreads();
             }
-            __syncwarp();
         }
     }
     __syncthreads();
@@ -2253,7 +2317,7 @@ void rad_cuda_exl3_moe_mma_f16(
 ) {
     int n_blocks = N / 128;
     int pairs = M * top_k;
-    if (M >= 2 && pairs <= 32768 && n_local_experts <= 512) {
+    if (M >= 1 && pairs <= 32768 && n_local_experts <= 512) {
         if (!g_moe_meta) {
             cudaMalloc(&g_moe_meta, 131072 * sizeof(int));
         }
@@ -2365,7 +2429,7 @@ void rad_cuda_exl3_moe_mma_w13_f16(
 ) {
     int n_blocks = N / 128;
     int pairs = M * top_k;
-    int fused_ok = (M >= 2 && M < 128 && pairs <= 32768 && n_local_experts <= 512 && bits1 == bits3 &&
+    int fused_ok = (M >= 1 && M < 128 && pairs <= 32768 && n_local_experts <= 512 && bits1 == bits3 &&
         (bits1 == 2 || bits1 == 3 || bits1 == 4 || bits1 == 105 || bits1 == 204 || bits1 == 205 || bits1 == 206 || bits1 == 208));
     if (fused_ok) {
         if (!g_moe_meta) {
@@ -2464,7 +2528,7 @@ void rad_cuda_exl3_mma_f16(
     int use_m64 = (M >= 17);
     int m_blocks = use_m64 ? ((M + 63) / 64) : ((M + 15) / 16);
     int total_mn = n_blocks * m_blocks;
-    int target_ctas = (M >= 17) ? 48 : ((total_mn >= 128) ? 128 : 192);
+    int target_ctas = (M >= 17) ? 48 : ((total_mn >= 128) ? 128 : ((total_mn >= 32) ? 160 : 96));
     int split_k = (target_ctas + total_mn - 1) / total_mn;
     int max_sk = K / 128;
     int cap_sk = (n_blocks == 4 && M <= 16) ? 12 : 16;
@@ -2507,7 +2571,7 @@ void rad_cuda_exl3_mma_swiglu_f16(
     int use_m64 = (M >= 17);
     int m_blocks = use_m64 ? ((M + 63) / 64) : ((M + 15) / 16);
     int total_mn = n_blocks * m_blocks;
-    int target_ctas = (M >= 17) ? 48 : ((total_mn >= 128) ? 128 : 192);
+    int target_ctas = (M >= 17) ? 48 : ((total_mn >= 128) ? 128 : ((total_mn >= 32) ? 160 : 96));
     int split_k = (target_ctas + total_mn - 1) / total_mn;
     int max_sk = K / 128;
     int cap_sk = (n_blocks == 4 && M <= 16) ? 12 : 16;

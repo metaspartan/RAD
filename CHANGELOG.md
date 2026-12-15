@@ -2,6 +2,17 @@
 
 All notable changes to RAD are documented in this file.
 
+## [v0.85.0]
+
+### Added & Improved
+- **DeepSeek-V4.1-Flash-1214 (`rad-dsv41`) Tiled EXL3 Memory Layout & Near-Peak GB10 Bandwidth Kernels** (`crates/rad-dsv41/src/{weights,engine,main}.rs`, `crates/rad-cuda/{build.rs,src/lib.rs}`, `kernels/cuda/{rad_exl3_mma,rad_exl3_prefill,rad_dsv41_fp8,rad_dsv41_router}.cu`):
+  - Reordered EXL3 `trellis` weights at load time into contiguous `[N_blks, K_tiles, 8, tile]` blocks (`tile_exl3_nbk8_into`, zero extra VRAM) across dense, MoE expert slabs, and LM head, eliminating multi-hundred-KB DRAM row strides and lifting cold-DRAM bandwidth on GB10 (`255.7 GB/s` raw ceiling) to **`266 GB/s`** (`wq_b`), **`244 GB/s`** (`wo_b`), **`237 GB/s`** (`wo_a`), **`245 GB/s`** (`head 8bpw`), and **`224–242 GB/s`** (`MoE 2.5bpw`).
+  - Rewrote `exl3_mma_m16_mul1_k`, `exl3_mma_m16_sparse_nblks_k`, `exl3_batched_group_mma_m16_mul1_k`, `exl3_moe_mma_w13_grouped_m16_k`, and `exl3_moe_mma_grouped_m16_mul1_k` to use linear double-buffered `cp.async.cg.L2::256B` streaming, bank-conflict-free padded `s_x` shared-memory staging, zero-spill register bounds (`__launch_bounds__(256, 3)` on `w13`), and fused `M=1` grouped MoE dispatch (`-26%` latency at `M=1`).
+  - Upgraded 2-bit Lloyd-Max `head_screen` (`int2_g64_mma_m16_f16_k` + `exl3_to_int2_g64_k`) to contiguous `[n_blk, k_stage]` tiling, paired 128-K async `cp.async` scale+weight staging, register-shuffled `LM2_H2` LUT (`__shfl_sync`), and warp-parallel `head_screen_select_nblks_k` (`520–569 us` total screen+sparse head at `202–218 GB/s`).
+  - Added coalesced 16-byte `uint4` MoE router kernels (`moe_gate_logits_coal1_f16_k` + `moe_gate_logits_coal_f16_k<M_MAX>`) and 16-byte `uint4` Markov head reads (`markov_argmax_conf_i8_stage1_f16_k`, `241 GB/s`), and recalibrated the DSpark MTP verification cost model (`ver_ms_at`) to match true 384-expert MoE bandwidth scaling.
+  - Fixed a CUDA graph capture invalidation bug (`cudaErrorStreamCaptureInvalidated`, `rc=901`) on prefix-cached repeats and large n-gram drafts by pre-warming both main and auxiliary cuBLAS handles/workspaces outside stream capture (`rad_cuda_exl3_cublas_warmup`, `rad_cuda_fp4_moe_init_meta`), switching graph capture to `CUDA_STREAM_CAPTURE_MODE_THREAD_LOCAL`, and keeping `m >= 128` cuBLAS paths outside graph capture.
+  - Verified **100% exact greedy parity** on both TP=1 and TP=2 and live on **2× NVIDIA DGX Spark (`TP=2`, ConnectX-7 RoCE v2, `1M` ctx, OpenUncensored overlay, DSpark MTP + Vision)**: `code_edit_256` **`77.4 tok/s`** (`+9.9%` vs `v0.84.0`), `rust_lru_512` **`72.5 tok/s`** (`+22.1%`, **`84.1 tok/s`** on prefix-cache hit), `py_alg_256` **`72.3 tok/s`** (`+7.3%`), `prose_256` **`57.5 tok/s`** (`+8.3%`), and multi-user `B=4` **`153.2–158.0 agg tok/s`** (`38.3–39.5 tok/s/user`, `+8.7–12.1%`).
+
 ## [v0.84.0]
 
 ### Added & Improved
