@@ -254,16 +254,24 @@ pub fn format_dsv41_prompt_with_images(
                 }
             }
             "assistant" => {
-                if enable_thinking && (!drop_thinking || (idx as isize) > last_user) {
+                let has_rc = m
+                    .reasoning_content
+                    .as_deref()
+                    .map(|s| !s.trim().is_empty())
+                    .unwrap_or(false);
+                if enable_thinking && has_rc && (!drop_thinking || (idx as isize) > last_user) {
                     if let Some(ref rc) = m.reasoning_content {
                         out.push_str(rc);
                     }
                     out.push_str("</think>");
                 }
-                if let Some(t) = m.parts.first() {
-                    out.push_str(t);
-                }
                 if let Some(ref tcs) = m.tool_calls {
+                    if let Some(t) = m.parts.first() {
+                        let trimmed = t.trim();
+                        if !trimmed.is_empty() {
+                            out.push_str(trimmed);
+                        }
+                    }
                     out.push_str("\n\n<｜DSML｜ calls>\n");
                     for (ti, tc) in tcs.iter().enumerate() {
                         let fn_obj = tc.get("function").unwrap_or(tc);
@@ -295,6 +303,8 @@ pub fn format_dsv41_prompt_with_images(
                         }
                     }
                     out.push_str("\n</｜DSML｜ calls>");
+                } else if let Some(t) = m.parts.first() {
+                    out.push_str(t);
                 }
                 out.push_str("<｜end▁of▁sentence｜>");
             }
@@ -306,7 +316,18 @@ pub fn format_dsv41_prompt_with_images(
         if is_last || next_is_asst {
             if m.role == "user" || (m.role == "system" && idx > 0) {
                 out.push_str("<｜Assistant｜>");
-                if enable_thinking && (!drop_thinking || (idx as isize) >= last_user) {
+                let next_has_rc = if is_last {
+                    true
+                } else if norm[idx + 1].role == "assistant" {
+                    norm[idx + 1]
+                        .reasoning_content
+                        .as_deref()
+                        .map(|s| !s.trim().is_empty())
+                        .unwrap_or(false)
+                } else {
+                    false
+                };
+                if enable_thinking && next_has_rc && (!drop_thinking || (idx as isize) >= last_user) {
                     out.push_str("<think>");
                 } else {
                     out.push_str("</think>");
@@ -427,6 +448,218 @@ fn strip_stray_think_tags(s: &str) -> String {
         return s.to_string();
     }
     s.replace("</think>", "").replace("<think>", "")
+}
+
+pub(crate) fn canonical_tool_sig(name: &str, raw_args: &str) -> String {
+    let norm_args = match serde_json::from_str::<Value>(raw_args.trim()) {
+        Ok(v) => serde_json::to_string(&v).unwrap_or_else(|_| raw_args.trim().to_string()),
+        Err(_) => raw_args.trim().to_string(),
+    };
+    format!("{}:{}", name.trim(), norm_args)
+}
+
+fn extract_tc_sig(tc: &Value) -> String {
+    let fn_obj = tc.get("function").unwrap_or(tc);
+    let name = fn_obj.get("name").and_then(|v| v.as_str()).unwrap_or("");
+    let args = fn_obj
+        .get("arguments")
+        .or_else(|| fn_obj.get("args"))
+        .map(|v| match v {
+            Value::String(s) => s.clone(),
+            other => serde_json::to_string(other).unwrap_or_default(),
+        })
+        .unwrap_or_default();
+    canonical_tool_sig(name, &args)
+}
+
+pub(crate) fn detect_repeated_tool_loop(messages: &[Value]) -> (usize, Vec<String>) {
+    let mut turn_sigs: Vec<Vec<String>> = Vec::new();
+    for m in messages.iter().rev() {
+        let role = m.get("role").and_then(|v| v.as_str()).unwrap_or("");
+        match role {
+            "tool" => continue,
+            "assistant" => {
+                if let Some(tcs) = m.get("tool_calls").and_then(|v| v.as_array()).filter(|a| !a.is_empty()) {
+                    let mut parts = Vec::new();
+                    for tc in tcs {
+                        let sig = extract_tc_sig(tc);
+                        if !parts.iter().any(|p| p == &sig) {
+                            parts.push(sig);
+                        }
+                    }
+                    if !parts.is_empty() {
+                        turn_sigs.push(parts);
+                        if turn_sigs.len() >= 8 {
+                            break;
+                        }
+                    }
+                    continue;
+                }
+                break;
+            }
+            _ => break,
+        }
+    }
+    if turn_sigs.len() < 2 {
+        return (0, Vec::new());
+    }
+    let mut sig_turns: std::collections::HashMap<String, usize> = std::collections::HashMap::new();
+    for turn in &turn_sigs {
+        for sig in turn {
+            *sig_turns.entry(sig.clone()).or_insert(0) += 1;
+        }
+    }
+    let last_turn = &turn_sigs[0];
+    let mut consecutive = 0usize;
+    for prev in turn_sigs.iter().skip(1) {
+        let overlap = last_turn.iter().any(|s| prev.iter().any(|p| p == s));
+        if overlap {
+            consecutive += 1;
+        } else {
+            break;
+        }
+    }
+    let mut blocked = Vec::new();
+    for (sig, cnt) in &sig_turns {
+        if *cnt >= 2 {
+            blocked.push(sig.clone());
+        }
+    }
+    blocked.sort();
+    let max_cnt = sig_turns.values().copied().max().unwrap_or(0);
+    let repeat_level = consecutive.max(max_cnt.saturating_sub(1));
+    (repeat_level, blocked)
+}
+
+pub(crate) fn apply_dsv41_tool_loop_guard(
+    prompt: &mut String,
+    sampling: &mut SamplingParams,
+    repeat_count: usize,
+) {
+    if repeat_count == 0 {
+        return;
+    }
+    let msg = if repeat_count == 1 {
+        sampling.temperature = sampling.temperature.max(0.6);
+        sampling.top_p = sampling.top_p.min(0.9);
+        if sampling.top_k == 0 {
+            sampling.top_k = 20;
+        }
+        sampling.repetition_penalty = sampling.repetition_penalty.max(1.05);
+        "You already ran those exact tool calls and received their outputs above. Do NOT repeat the same failing command, path typo, or URL again. Fix the command or take one distinct next step."
+    } else {
+        sampling.temperature = sampling.temperature.max(0.7);
+        sampling.top_p = sampling.top_p.min(0.9);
+        if sampling.top_k == 0 {
+            sampling.top_k = 20;
+        }
+        sampling.repetition_penalty = sampling.repetition_penalty.max(1.08);
+        "STOP: You have repeated the exact same failing tool calls multiple turns in a row. Those repeated tool calls are now blocked. Do NOT emit them again. Either fix the command/path/URL to something genuinely different, or answer the user directly in plain text using the information already gathered."
+    };
+    if let Some(pos) = prompt.rfind("<｜Assistant｜>") {
+        let nudge = format!("<｜System｜>{msg}");
+        prompt.insert_str(pos, &nudge);
+    }
+}
+
+pub(crate) fn filter_dsv41_tool_calls(tool_calls: &mut Vec<Value>, blocked_sigs: &[String]) {
+    let mut seen: Vec<String> = Vec::new();
+    let mut kept = Vec::with_capacity(tool_calls.len());
+    for tc in tool_calls.drain(..) {
+        let sig = extract_tc_sig(&tc);
+        if blocked_sigs.iter().any(|b| b == &sig) || seen.iter().any(|s| s == &sig) {
+            continue;
+        }
+        seen.push(sig);
+        kept.push(tc);
+    }
+    *tool_calls = kept;
+}
+
+pub(crate) struct SseContentFilter {
+    pending: String,
+    started: bool,
+    in_dsml: bool,
+}
+
+impl SseContentFilter {
+    pub(crate) fn new() -> Self {
+        Self {
+            pending: String::new(),
+            started: false,
+            in_dsml: false,
+        }
+    }
+
+    pub(crate) fn is_in_dsml(&self) -> bool {
+        self.in_dsml
+    }
+
+    pub(crate) fn push(&mut self, s: &str) -> String {
+        if self.in_dsml {
+            return String::new();
+        }
+        self.pending.push_str(s);
+        if self.pending.contains("</think>") || self.pending.contains("<think>") {
+            self.pending = strip_stray_think_tags(&self.pending);
+        }
+        if !self.started {
+            let trimmed_len = self.pending.len() - self.pending.trim_start().len();
+            if trimmed_len > 0 {
+                self.pending.drain(..trimmed_len);
+            }
+            if self.pending.is_empty() {
+                return String::new();
+            }
+        }
+        if let Some(pos) = self.pending.find("<｜DSML｜") {
+            let raw_before = strip_stray_think_tags(&self.pending[..pos]);
+            let safe = if self.started {
+                raw_before.trim_end().to_string()
+            } else {
+                raw_before.trim().to_string()
+            };
+            self.pending.clear();
+            self.in_dsml = true;
+            if !safe.is_empty() {
+                self.started = true;
+            }
+            return safe;
+        }
+        let markers = ["<｜DSML｜", "</think>", "<think>"];
+        let mut keep = 0usize;
+        for (bi, _) in self.pending.char_indices() {
+            let tail = &self.pending[bi..];
+            if markers.iter().any(|m| tail.len() < m.len() && m.starts_with(tail)) {
+                keep = tail.len();
+                break;
+            }
+        }
+        let non_marker_len = self.pending.len() - keep;
+        let ws_tail = self.pending[..non_marker_len].len()
+            - self.pending[..non_marker_len].trim_end().len();
+        let flush_len = non_marker_len - ws_tail;
+        if flush_len > 0 {
+            let safe = self.pending[..flush_len].to_string();
+            self.pending.drain(..flush_len);
+            self.started = true;
+            return safe;
+        }
+        String::new()
+    }
+
+    pub(crate) fn finish(&mut self) -> String {
+        if self.in_dsml || self.pending.is_empty() {
+            self.pending.clear();
+            return String::new();
+        }
+        let rem = strip_stray_think_tags(&std::mem::take(&mut self.pending));
+        if self.started {
+            rem
+        } else {
+            rem.trim_start().to_string()
+        }
+    }
 }
 
 pub fn split_think_and_dsml(raw: &str) -> (Option<String>, String, Vec<Value>) {
@@ -589,10 +822,10 @@ async fn chat_completions_inner(
     let reasoning_effort = if effort_opt.is_some() {
         parse_reasoning_effort(effort_opt)
     } else {
-        25
+        75
     };
-    let (prompt, images) = format_dsv41_prompt_with_images(&req.messages, req.tools.as_deref(), enable_thinking, reasoning_effort);
-    let sampling = SamplingParams {
+    let (mut prompt, images) = format_dsv41_prompt_with_images(&req.messages, req.tools.as_deref(), enable_thinking, reasoning_effort);
+    let mut sampling = SamplingParams {
         temperature: req.temperature.unwrap_or(0.0).clamp(0.0, 2.0),
         top_p: req.top_p.unwrap_or(1.0).clamp(0.01, 1.0),
         top_k: req.top_k.unwrap_or(0),
@@ -601,6 +834,14 @@ async fn chat_completions_inner(
         frequency_penalty: req.frequency_penalty.unwrap_or(0.0).clamp(-2.0, 2.0),
         seed: req.seed,
     };
+    let (loop_repeats, blocked_sigs) = if req.tools.as_ref().map(|t| !t.is_empty()).unwrap_or(false) {
+        detect_repeated_tool_loop(&req.messages)
+    } else {
+        (0, Vec::new())
+    };
+    if loop_repeats > 0 {
+        apply_dsv41_tool_loop_guard(&mut prompt, &mut sampling, loop_repeats);
+    }
     let req_id = format!("chatcmpl-rad-{}", REQ_COUNTER.fetch_add(1, Ordering::Relaxed));
     let created = now_unix();
 
@@ -617,8 +858,7 @@ async fn chat_completions_inner(
             let mut sent_role = false;
             let mut in_think = enable_thinking;
             let mut raw_acc = String::new();
-            let mut in_dsml = false;
-            let mut pending = String::new();
+            let mut cfilter = SseContentFilter::new();
             let emit_content = |txt: &str, sent_role: &mut bool, sse_tx: &mpsc::UnboundedSender<Result<Event, Infallible>>, req_id: &str, created: u64, model_id: &str| -> bool {
                 if txt.is_empty() {
                     return true;
@@ -635,34 +875,6 @@ async fn chat_completions_inner(
                 });
                 sse_tx.send(Ok(Event::default().data(chunk.to_string()))).is_ok()
             };
-            let push_content = |s: &str, pending: &mut String, in_dsml: &mut bool, sent_role: &mut bool, sse_tx: &mpsc::UnboundedSender<Result<Event, Infallible>>, req_id: &str, created: u64, model_id: &str| -> bool {
-                pending.push_str(s);
-                if pending.contains("</think>") || pending.contains("<think>") {
-                    *pending = strip_stray_think_tags(pending);
-                }
-                if let Some(pos) = pending.find("<｜DSML｜") {
-                    let safe = strip_stray_think_tags(&pending[..pos]);
-                    pending.clear();
-                    *in_dsml = true;
-                    return emit_content(&safe, sent_role, sse_tx, req_id, created, model_id);
-                }
-                let markers = ["<｜DSML｜", "</think>", "<think>"];
-                let mut keep = 0usize;
-                for (bi, _) in pending.char_indices() {
-                    let tail = &pending[bi..];
-                    if markers.iter().any(|m| tail.len() < m.len() && m.starts_with(tail)) {
-                        keep = tail.len();
-                        break;
-                    }
-                }
-                let flush_len = pending.len() - keep;
-                if flush_len > 0 {
-                    let safe = pending[..flush_len].to_string();
-                    pending.drain(..flush_len);
-                    return emit_content(&safe, sent_role, sse_tx, req_id, created, model_id);
-                }
-                true
-            };
             while let Some(ev) = rx.recv().await {
                 if sse_tx.is_closed() {
                     break;
@@ -670,7 +882,7 @@ async fn chat_completions_inner(
                 match ev {
                     ServeEvent::Token(delta) => {
                         raw_acc.push_str(&delta);
-                        if in_dsml {
+                        if cfilter.is_in_dsml() {
                             continue;
                         }
                         if in_think {
@@ -692,7 +904,8 @@ async fn chat_completions_inner(
                                     if sse_tx.send(Ok(Event::default().data(chunk.to_string()))).is_err() { return; }
                                 }
                                 if !c_part.is_empty() {
-                                    if !push_content(c_part, &mut pending, &mut in_dsml, &mut sent_role, &sse_tx, &req_id, created, &model_id) {
+                                    let out_s = cfilter.push(c_part);
+                                    if !emit_content(&out_s, &mut sent_role, &sse_tx, &req_id, created, &model_id) {
                                         return;
                                     }
                                 }
@@ -710,17 +923,22 @@ async fn chat_completions_inner(
                                 if sse_tx.send(Ok(Event::default().data(chunk.to_string()))).is_err() { return; }
                             }
                         } else {
-                            if !push_content(&delta, &mut pending, &mut in_dsml, &mut sent_role, &sse_tx, &req_id, created, &model_id) {
+                            let out_s = cfilter.push(&delta);
+                            if !emit_content(&out_s, &mut sent_role, &sse_tx, &req_id, created, &model_id) {
                                 return;
                             }
                         }
                     }
                     ServeEvent::Done { prompt_n, cached_n, pred_n, finish_reason } => {
-                        if !in_dsml && !pending.is_empty() {
-                            let rem = strip_stray_think_tags(&std::mem::take(&mut pending));
+                        let rem = cfilter.finish();
+                        if !rem.is_empty() {
                             let _ = emit_content(&rem, &mut sent_role, &sse_tx, &req_id, created, &model_id);
                         }
-                        let (_, _, tool_calls) = split_think_and_dsml(&raw_acc);
+                        let (_, _, mut tool_calls) = split_think_and_dsml(&raw_acc);
+                        if !tool_calls.is_empty() {
+                            let active_blocked = if loop_repeats >= 2 { &blocked_sigs[..] } else { &[] };
+                            filter_dsv41_tool_calls(&mut tool_calls, active_blocked);
+                        }
                         let mut fr = finish_reason;
                         if !tool_calls.is_empty() {
                             fr = "tool_calls";
@@ -802,7 +1020,11 @@ async fn chat_completions_inner(
             }
         }
     }
-    let (reasoning, content, tool_calls) = split_think_and_dsml(&raw);
+    let (reasoning, content, mut tool_calls) = split_think_and_dsml(&raw);
+    if !tool_calls.is_empty() {
+        let active_blocked = if loop_repeats >= 2 { &blocked_sigs[..] } else { &[] };
+        filter_dsv41_tool_calls(&mut tool_calls, active_blocked);
+    }
     if !tool_calls.is_empty() {
         finish_reason = "tool_calls";
     }
@@ -885,5 +1107,103 @@ mod tests {
         assert!(!content.contains("<think>"));
         assert_eq!(content, "Hello world.\n\nMore text.still clean");
         assert!(tcs.is_empty());
+    }
+
+    #[test]
+    fn no_empty_think_pairs_or_newline_snowball_when_reasoning_omitted() {
+        let tools = vec![json!({"type": "function", "function": {"name": "exec", "parameters": {"type": "object"}}})];
+        let mut msgs = vec![
+            json!({"role": "system", "content": "sys"}),
+            json!({"role": "user", "content": "run check"}),
+        ];
+        for i in 0..6 {
+            msgs.push(json!({
+                "role": "assistant",
+                "content": "\n\n\n\n",
+                "tool_calls": [{
+                    "id": format!("c{i}"),
+                    "type": "function",
+                    "function": {"name": "exec", "arguments": "{\"command\":\"ls\"}"}
+                }]
+            }));
+            msgs.push(json!({"role": "tool", "tool_call_id": format!("c{i}"), "content": "ok"}));
+        }
+        let prompt = format_dsv41_prompt(&msgs, Some(&tools), true, 75);
+        assert!(!prompt.contains("<think></think>"));
+        assert!(!prompt.contains("</think>\n\n\n"));
+        assert!(prompt.contains("<｜Assistant｜></think>\n\n<｜DSML｜ calls>"));
+        assert!(prompt.ends_with("<｜Assistant｜><think>"));
+    }
+
+    #[test]
+    fn sse_content_filter_drops_leading_and_pre_dsml_whitespace() {
+        let mut f = SseContentFilter::new();
+        let mut out = String::new();
+        for tok in ["\n", "\n", "<", "｜DSML｜", " calls>\n<｜DSML｜ invoke name=\"exec\"></｜DSML｜ invoke>\n</｜DSML｜ calls>"] {
+            out.push_str(&f.push(tok));
+        }
+        out.push_str(&f.finish());
+        assert_eq!(out, "");
+        assert!(f.is_in_dsml());
+
+        let mut f2 = SseContentFilter::new();
+        let mut out2 = String::new();
+        for tok in ["\n\n", "Checking", " repo", ".\n\n", "<｜DSML｜", " calls>"] {
+            out2.push_str(&f2.push(tok));
+        }
+        out2.push_str(&f2.finish());
+        assert_eq!(out2, "Checking repo.");
+        assert!(f2.is_in_dsml());
+
+        let mut f3 = SseContentFilter::new();
+        let mut out3 = String::new();
+        for tok in ["\n\n", "Final ", "answer", "!\n"] {
+            out3.push_str(&f3.push(tok));
+        }
+        out3.push_str(&f3.finish());
+        assert_eq!(out3, "Final answer!\n");
+        assert!(!f3.is_in_dsml());
+    }
+
+    #[test]
+    fn detects_nudges_and_blocks_repeated_tool_call_loops() {
+        let tools = vec![json!({"type": "function", "function": {"name": "exec", "parameters": {"type": "object"}}})];
+        let mut msgs = vec![
+            json!({"role": "system", "content": "sys"}),
+            json!({"role": "user", "content": "run probe"}),
+        ];
+        for i in 0..3 {
+            msgs.push(json!({
+                "role": "assistant",
+                "content": "",
+                "tool_calls": [{
+                    "id": format!("c{i}"),
+                    "type": "function",
+                    "function": {"name": "exec", "arguments": "{\"command\":\"bun run scrath/probe.ts\"}"}
+                }]
+            }));
+            msgs.push(json!({"role": "tool", "tool_call_id": format!("c{i}"), "content": "Module not found"}));
+        }
+        let (repeats, blocked) = detect_repeated_tool_loop(&msgs);
+        assert!(repeats >= 2);
+        assert_eq!(blocked.len(), 1);
+        let mut prompt = format_dsv41_prompt(&msgs, Some(&tools), true, 75);
+        let prefix_before = prompt.rfind("<｜Assistant｜>").unwrap();
+        let prefix_copy = prompt[..prefix_before].to_string();
+        let mut sampling = SamplingParams::default();
+        apply_dsv41_tool_loop_guard(&mut prompt, &mut sampling, repeats);
+        assert!(prompt.starts_with(&prefix_copy));
+        assert!(prompt.contains("<｜System｜>STOP:"));
+        assert!(prompt.ends_with("<｜Assistant｜><think>"));
+        assert!(sampling.temperature >= 0.7);
+        assert!(sampling.repetition_penalty >= 1.08);
+        let mut emitted = vec![
+            json!({"id": "1", "type": "function", "function": {"name": "exec", "arguments": "{\"command\":\"bun run scrath/probe.ts\"}"}}),
+            json!({"id": "2", "type": "function", "function": {"name": "exec", "arguments": "{\"command\":\"bun run scratch/probe.ts\"}"}}),
+            json!({"id": "3", "type": "function", "function": {"name": "exec", "arguments": "{\"command\":\"bun run scratch/probe.ts\"}"}}),
+        ];
+        filter_dsv41_tool_calls(&mut emitted, &blocked);
+        assert_eq!(emitted.len(), 1);
+        assert!(emitted[0]["function"]["arguments"].as_str().unwrap().contains("scratch/probe.ts"));
     }
 }

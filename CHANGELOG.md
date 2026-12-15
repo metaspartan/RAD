@@ -2,6 +2,16 @@
 
 All notable changes to RAD are documented in this file.
 
+## [v0.87.1]
+
+### Fixed
+- **DeepSeek-V4.1-Flash-1214 (`rad-dsv41`) Multi-Turn Tool-Call Loop & Empty-Think Collapse Fix** (`crates/rad-dsv41/src/server.rs`):
+  - Fixed streaming SSE content filtering (`SseContentFilter`) to strip leading whitespace after `</think>` and trailing whitespace before `<｜DSML｜ calls>`, plus trimmed assistant tool-call content in `format_dsv41_prompt_with_images`, eliminating the runaway `\n\n` snowball (`2 -> 4 -> ... -> 100+` newlines) across multi-turn agent loops.
+  - Stopped emitting fake empty `<｜Assistant｜><think></think>` pairs for historical assistant turns when OpenAI clients omit `reasoning_content` (now emits official DeepSeek-V4.1 `<｜Assistant｜></think>` dropped-thinking transitions while keeping `<｜Assistant｜><think>` on the active generation prompt), preventing in-context thinking collapse after 4–8 tool turns.
+  - Aligned omitted default `reasoning_effort` from `25` to official DeepSeek-V4.1 default `75` (`"high"`).
+  - Added cross-turn repeated tool-call loop detection (`detect_repeated_tool_loop`), prefix-cache-preserving `<｜System｜>` reminder + sampling bump (`apply_dsv41_tool_loop_guard`), and repeated-signature blocking + same-turn deduplication (`filter_dsv41_tool_calls`).
+  - Added 3 regression unit tests (`rad-dsv41` **13/13 passed**) and verified live on **2× NVIDIA DGX Spark (`TP=2`, `56K–58K` context)**: poisoned 8-turn failing-command loop broke immediately with `625`-char reasoning, `0` leaked newlines, and `0` repeated blocked calls; 3-turn 56K autonomous tool workflow sustained **`99.73%` prefix cache hit** (`0.47–0.49s` TTFT) and converged cleanly.
+
 ## [v0.87.0]
 
 ### Fixed & Improved
