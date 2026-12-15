@@ -1255,3 +1255,40 @@ kernel void mtl_moe_slot_reduce_f16(
     if (p.add_mode) y_out[dst] += acc;
     else y_out[dst] = acc;
 }
+
+kernel void mtl_moe_slot_reduce_f16_v8(
+    const device uint4* slots [[buffer(0)]],
+    device float4* y_out [[buffer(1)]],
+    constant MoeSlotRedParams& p [[buffer(2)]],
+    uint2 gid [[thread_position_in_grid]]
+) {
+    int c8 = int(gid.x);
+    int bt = int(gid.y);
+    int n8 = p.n_embd >> 3;
+    if (c8 >= n8 || bt >= p.B) return;
+    ulong base = ulong(bt) * ulong(p.n_used) * ulong(n8) + ulong(c8);
+    float4 acc0 = float4(0.0f);
+    float4 acc1 = float4(0.0f);
+    if (p.n_used == 8) {
+        #pragma unroll
+        for (int s = 0; s < 8; ++s) {
+            uint4 v = slots[base + ulong(s) * ulong(n8)];
+            acc0 += float4(as_type<half4>(v.xy));
+            acc1 += float4(as_type<half4>(v.zw));
+        }
+    } else {
+        for (int s = 0; s < p.n_used; ++s) {
+            uint4 v = slots[base + ulong(s) * ulong(n8)];
+            acc0 += float4(as_type<half4>(v.xy));
+            acc1 += float4(as_type<half4>(v.zw));
+        }
+    }
+    ulong dst = ulong(bt) * ulong(n8) * 2ul + ulong(c8) * 2ul;
+    if (p.add_mode) {
+        y_out[dst + 0ul] += acc0;
+        y_out[dst + 1ul] += acc1;
+    } else {
+        y_out[dst + 0ul] = acc0;
+        y_out[dst + 1ul] = acc1;
+    }
+}

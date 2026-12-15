@@ -873,6 +873,7 @@ kernel void mtl_llm_hc4_inject_group_rmsnorm_q8_sh(
     int n4 = p.n_embd >> 2;
     ulong base4 = ulong(t) * ulong(4 * n4);
     const device float4* d4 = reinterpret_cast<const device float4*>(delta) + ulong(t) * ulong(n4);
+    const device half4* dh4 = reinterpret_cast<const device half4*>(delta) + ulong(t) * ulong(n4);
     device half4* st4 = reinterpret_cast<device half4*>(streams_h) + base4;
     const device float4* wn4 = reinterpret_cast<const device float4*>(w_norm);
     device float4* nb4 = reinterpret_cast<device float4*>(norm_buf) + base4;
@@ -884,7 +885,7 @@ kernel void mtl_llm_hc4_inject_group_rmsnorm_q8_sh(
     if (n4 <= 512) {
         float4 r0[2], r1[2], r2[2], r3[2];
         for (int k = 0, i = int(tid); i < n4; ++k, i += 256) {
-            float4 dv = d4[i];
+            float4 dv = (p.flag == 2) ? float4(dh4[i]) : d4[i];
             float4 v0 = fma(float4(g0), dv, float4(st4[i]));
             float4 v1 = fma(float4(g1), dv, float4(st4[n4 + i]));
             float4 v2 = fma(float4(g2), dv, float4(st4[2 * n4 + i]));
@@ -912,7 +913,6 @@ kernel void mtl_llm_hc4_inject_group_rmsnorm_q8_sh(
                 float4 o1 = r1[k] * inv1 * wn4[n4 + i];
                 float4 o2 = r2[k] * inv2 * wn4[2 * n4 + i];
                 float4 o3 = r3[k] * inv3 * wn4[3 * n4 + i];
-                h4[i] = half4(o0); h4[n4 + i] = half4(o1); h4[2 * n4 + i] = half4(o2); h4[3 * n4 + i] = half4(o3);
                 r0[k] = o0; r1[k] = o1; r2[k] = o2; r3[k] = o3;
                 float4 am = fmax(fmax(fabs(o0), fabs(o1)), fmax(fabs(o2), fabs(o3)));
                 mx = fmax(mx, fmax(fmax(am.x, am.y), fmax(am.z, am.w)));
@@ -1007,8 +1007,10 @@ kernel void mtl_llm_shared_gate_res_hc4_inject_group_rmsnorm_q8_sh(
     ulong t4 = ulong(t) * ulong(n4);
     ulong base4 = ulong(t) * ulong(4 * n4);
     const device float4* nr4 = reinterpret_cast<const device float4*>(norm_in) + t4;
+    const device half4* nrh4 = reinterpret_cast<const device half4*>(norm_in) + t4;
     const device float4* gw4 = reinterpret_cast<const device float4*>(gate_w);
     const device float4* sh4 = reinterpret_cast<const device float4*>(sh_out) + t4;
+    const device half4* shh4 = reinterpret_cast<const device half4*>(sh_out) + t4;
     const device float4* ma4 = reinterpret_cast<const device float4*>(moe_accum) + t4;
     device half4* st4 = reinterpret_cast<device half4*>(streams_h) + base4;
     const device float4* wn4 = reinterpret_cast<const device float4*>(w_next);
@@ -1018,7 +1020,11 @@ kernel void mtl_llm_shared_gate_res_hc4_inject_group_rmsnorm_q8_sh(
     threadgroup float sm_gate[8];
     threadgroup float sm_sg;
     float gacc = 0.0f;
-    for (int i = int(tid); i < n4; i += 256) gacc += dot(nr4[i], gw4[i]);
+    if ((p.flag & 4) != 0) {
+        for (int i = int(tid); i < n4; i += 256) gacc += dot(float4(nrh4[i]), gw4[i]);
+    } else {
+        for (int i = int(tid); i < n4; i += 256) gacc += dot(nr4[i], gw4[i]);
+    }
     gacc = simd_sum(gacc);
     if (lane == 0u) sm_gate[sg] = gacc;
     threadgroup_barrier(mem_flags::mem_threadgroup);
@@ -1034,7 +1040,8 @@ kernel void mtl_llm_shared_gate_res_hc4_inject_group_rmsnorm_q8_sh(
     if (n4 <= 512) {
         float4 r0[2], r1[2], r2[2], r3[2];
         for (int k = 0, i = int(tid); i < n4; ++k, i += 256) {
-            float4 dv = fma(float4(sg_val), sh4[i], ma4[i]);
+            float4 sv = ((p.flag & 2) != 0) ? float4(shh4[i]) : sh4[i];
+            float4 dv = fma(float4(sg_val), sv, ma4[i]);
             float4 v0 = fma(float4(g0), dv, float4(st4[i]));
             float4 v1 = fma(float4(g1), dv, float4(st4[n4 + i]));
             float4 v2 = fma(float4(g2), dv, float4(st4[2 * n4 + i]));
@@ -1059,7 +1066,6 @@ kernel void mtl_llm_shared_gate_res_hc4_inject_group_rmsnorm_q8_sh(
                 float4 o1 = r1[k] * inv1 * wn4[n4 + i];
                 float4 o2 = r2[k] * inv2 * wn4[2 * n4 + i];
                 float4 o3 = r3[k] * inv3 * wn4[3 * n4 + i];
-                h4[i] = half4(o0); h4[n4 + i] = half4(o1); h4[2 * n4 + i] = half4(o2); h4[3 * n4 + i] = half4(o3);
                 r0[k] = o0; r1[k] = o1; r2[k] = o2; r3[k] = o3;
                 float4 am = fmax(fmax(fabs(o0), fabs(o1)), fmax(fabs(o2), fabs(o3)));
                 mx = fmax(mx, fmax(fmax(am.x, am.y), fmax(am.z, am.w)));
@@ -1130,6 +1136,132 @@ kernel void mtl_llm_shared_gate_res_hc4_inject_group_rmsnorm_q8_sh(
     }
 }
 
+kernel void mtl_llm_shared_gate_res_hc4_slots8_inject_group_rmsnorm_q8_sh(
+    const device float* norm_in [[buffer(0)]],
+    const device float* gate_w [[buffer(1)]],
+    const device float* sh_out [[buffer(2)]],
+    const device half* moe_slots [[buffer(3)]],
+    device half* streams_h [[buffer(4)]],
+    const device float* inject_g [[buffer(5)]],
+    const device float* w_next [[buffer(6)]],
+    device float* next_norm_buf [[buffer(7)]],
+    device half* dst_h [[buffer(8)]],
+    device int8_t* dst_i8 [[buffer(9)]],
+    device float* dst_sx [[buffer(10)]],
+    constant HcFusedParams& p [[buffer(11)]],
+    uint tgid [[threadgroup_position_in_grid]],
+    uint tid [[thread_index_in_threadgroup]],
+    uint sg [[simdgroup_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]]
+) {
+    int t = int(tgid);
+    if (t >= p.b_cnt) return;
+    int n4 = p.n_embd >> 2;
+    ulong t4 = ulong(t) * ulong(n4);
+    ulong base4 = ulong(t) * ulong(4 * n4);
+    const device float4* nr4 = reinterpret_cast<const device float4*>(norm_in) + t4;
+    const device half4* nrh4 = reinterpret_cast<const device half4*>(norm_in) + t4;
+    const device float4* gw4 = reinterpret_cast<const device float4*>(gate_w);
+    const device float4* sh4 = reinterpret_cast<const device float4*>(sh_out) + t4;
+    const device half4* shh4 = reinterpret_cast<const device half4*>(sh_out) + t4;
+    const device half4* sl4 = reinterpret_cast<const device half4*>(moe_slots) + ulong(t) * 8ul * ulong(n4);
+    device half4* st4 = reinterpret_cast<device half4*>(streams_h) + base4;
+    const device float4* wn4 = reinterpret_cast<const device float4*>(w_next);
+    device float4* nb4 = reinterpret_cast<device float4*>(next_norm_buf) + base4;
+    device half4* h4 = reinterpret_cast<device half4*>(dst_h) + base4;
+    threadgroup float sm[4][8];
+    threadgroup float sm_gate[8];
+    threadgroup float sm_sg;
+    float gacc = 0.0f;
+    if ((p.flag & 4) != 0) {
+        for (int i = int(tid); i < n4; i += 256) gacc += dot(float4(nrh4[i]), gw4[i]);
+    } else {
+        for (int i = int(tid); i < n4; i += 256) gacc += dot(nr4[i], gw4[i]);
+    }
+    gacc = simd_sum(gacc);
+    if (lane == 0u) sm_gate[sg] = gacc;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (tid == 0u) {
+        float tot = (sm_gate[0] + sm_gate[1] + sm_gate[2] + sm_gate[3]) + (sm_gate[4] + sm_gate[5] + sm_gate[6] + sm_gate[7]);
+        sm_sg = 1.0f / (1.0f + exp(-tot));
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    float sg_val = sm_sg;
+    const device float* gs = inject_g + ulong(t) * 4ul;
+    float g0 = gs[0], g1 = gs[1], g2 = gs[2], g3 = gs[3];
+    float ss0 = 0.0f, ss1 = 0.0f, ss2 = 0.0f, ss3 = 0.0f;
+    if (n4 <= 512) {
+        float4 r0[2], r1[2], r2[2], r3[2];
+        for (int k = 0, i = int(tid); i < n4; ++k, i += 256) {
+            float4 ma = float4(sl4[i]);
+            #pragma unroll
+            for (int s = 1; s < 8; ++s) ma += float4(sl4[ulong(s) * ulong(n4) + ulong(i)]);
+            float4 sv = ((p.flag & 2) != 0) ? float4(shh4[i]) : sh4[i];
+            float4 dv = fma(float4(sg_val), sv, ma);
+            float4 v0 = fma(float4(g0), dv, float4(st4[i]));
+            float4 v1 = fma(float4(g1), dv, float4(st4[n4 + i]));
+            float4 v2 = fma(float4(g2), dv, float4(st4[2 * n4 + i]));
+            float4 v3 = fma(float4(g3), dv, float4(st4[3 * n4 + i]));
+            st4[i] = half4(v0); st4[n4 + i] = half4(v1); st4[2 * n4 + i] = half4(v2); st4[3 * n4 + i] = half4(v3);
+            r0[k] = v0; r1[k] = v1; r2[k] = v2; r3[k] = v3;
+            ss0 += dot(v0, v0); ss1 += dot(v1, v1); ss2 += dot(v2, v2); ss3 += dot(v3, v3);
+        }
+        ss0 = simd_sum(ss0); ss1 = simd_sum(ss1); ss2 = simd_sum(ss2); ss3 = simd_sum(ss3);
+        if (lane == 0u) { sm[0][sg] = ss0; sm[1][sg] = ss1; sm[2][sg] = ss2; sm[3][sg] = ss3; }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (tid < 4u) {
+            float tot = (sm[tid][0] + sm[tid][1] + sm[tid][2] + sm[tid][3]) + (sm[tid][4] + sm[tid][5] + sm[tid][6] + sm[tid][7]);
+            sm[tid][0] = rsqrt(tot / float(p.n_embd) + p.eps);
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        float inv0 = sm[0][0], inv1 = sm[1][0], inv2 = sm[2][0], inv3 = sm[3][0];
+        if (p.write_q8 == 4) {
+            float mx = 0.0f;
+            for (int k = 0, i = int(tid); i < n4; ++k, i += 256) {
+                float4 o0 = r0[k] * inv0 * wn4[i];
+                float4 o1 = r1[k] * inv1 * wn4[n4 + i];
+                float4 o2 = r2[k] * inv2 * wn4[2 * n4 + i];
+                float4 o3 = r3[k] * inv3 * wn4[3 * n4 + i];
+                r0[k] = o0; r1[k] = o1; r2[k] = o2; r3[k] = o3;
+                float4 am = fmax(fmax(fabs(o0), fabs(o1)), fmax(fabs(o2), fabs(o3)));
+                mx = fmax(mx, fmax(fmax(am.x, am.y), fmax(am.z, am.w)));
+            }
+            mx = simd_max(mx);
+            if (lane == 0u) sm[0][sg] = mx;
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            if (tid == 0u) {
+                float rmx = fmax(fmax(fmax(sm[0][0], sm[0][1]), fmax(sm[0][2], sm[0][3])),
+                                 fmax(fmax(sm[0][4], sm[0][5]), fmax(sm[0][6], sm[0][7])));
+                sm[0][0] = (rmx > 1e-8f) ? (127.0f / rmx) : 0.0f;
+                dst_sx[t] = rmx * (1.0f / 127.0f);
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            float inv_q = sm[0][0];
+            device char4* i8_4 = reinterpret_cast<device char4*>(dst_i8) + base4;
+            for (int k = 0, i = int(tid); i < n4; ++k, i += 256) {
+                i8_4[i] = char4(clamp(rint(r0[k] * inv_q), -127.0f, 127.0f));
+                i8_4[n4 + i] = char4(clamp(rint(r1[k] * inv_q), -127.0f, 127.0f));
+                i8_4[2 * n4 + i] = char4(clamp(rint(r2[k] * inv_q), -127.0f, 127.0f));
+                i8_4[3 * n4 + i] = char4(clamp(rint(r3[k] * inv_q), -127.0f, 127.0f));
+            }
+            return;
+        }
+        for (int k = 0, i = int(tid); i < n4; ++k, i += 256) {
+            float4 o0 = r0[k] * inv0 * wn4[i];
+            float4 o1 = r1[k] * inv1 * wn4[n4 + i];
+            float4 o2 = r2[k] * inv2 * wn4[2 * n4 + i];
+            float4 o3 = r3[k] * inv3 * wn4[3 * n4 + i];
+            if (p.write_q8 != 3) {
+                nb4[i] = o0; nb4[n4 + i] = o1; nb4[2 * n4 + i] = o2; nb4[3 * n4 + i] = o3;
+            }
+            if (p.write_q8 >= 2) {
+                h4[i] = half4(o0); h4[n4 + i] = half4(o1); h4[2 * n4 + i] = half4(o2); h4[3 * n4 + i] = half4(o3);
+            }
+        }
+        return;
+    }
+}
+
 kernel void mtl_llm_shared_gate_res_hc4_inject_group_rmsnorm_q8(
     const device float* norm_in [[buffer(0)]],
     const device float* gate_w [[buffer(1)]],
@@ -1154,6 +1286,7 @@ kernel void mtl_llm_shared_gate_res_hc4_inject_group_rmsnorm_q8(
     const device float4* nr4 = reinterpret_cast<const device float4*>(norm_in) + t4;
     const device float4* gw4 = reinterpret_cast<const device float4*>(gate_w);
     const device float4* sh4 = reinterpret_cast<const device float4*>(sh_out) + t4;
+    const device half4* shh4 = reinterpret_cast<const device half4*>(sh_out) + t4;
     const device float4* ma4 = reinterpret_cast<const device float4*>(moe_accum) + t4;
     device float4* st4 = reinterpret_cast<device float4*>(streams) + base4;
     const device float4* wn4 = reinterpret_cast<const device float4*>(w_next);
@@ -1179,7 +1312,8 @@ kernel void mtl_llm_shared_gate_res_hc4_inject_group_rmsnorm_q8(
     if (n4 <= 512) {
         float4 r0[2], r1[2], r2[2], r3[2];
         for (int k = 0, i = int(tid); i < n4; ++k, i += 256) {
-            float4 dv = fma(float4(sg_val), sh4[i], ma4[i]);
+            float4 sv = ((p.flag & 2) != 0) ? float4(shh4[i]) : sh4[i];
+            float4 dv = fma(float4(sg_val), sv, ma4[i]);
             float4 v0 = fma(float4(g0), dv, st4[i]);
             float4 v1 = fma(float4(g1), dv, st4[n4 + i]);
             float4 v2 = fma(float4(g2), dv, st4[2 * n4 + i]);

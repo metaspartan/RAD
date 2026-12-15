@@ -201,6 +201,10 @@ extern "C" int rad_nax_flux_cross_attn_sage2_dispatch(
 struct Q8DirectEntry { void* wi8; void* sw; size_t bytes; };
 static std::unordered_map<const void*, Q8DirectEntry> g_q8_direct_cache;
 static size_t g_q8_direct_bytes = 0;
+extern "C" int rad_mtl_try_claim_expect_f16(const void* dst);
+extern "C" void rad_mtl_mark_f16_out(const void* ptr);
+extern "C" void rad_mtl_clear_f16_out(const void* ptr);
+
 static void* g_q8_direct_tmp_wi8 = nullptr;
 static size_t g_q8_direct_tmp_wi8_cap = 0;
 static void* g_q8_direct_tmp_sw = nullptr;
@@ -269,13 +273,18 @@ extern "C" int rad_mtl_q8_direct_i8_prefill(
             rad_mtl_dispatch(s, "mtl_nax_q8_0_direct_dequant_i8", (uint32_t)n, 1, 1, 128, 1, 1, qwbufs, 3, &qp, sizeof(qp));
         }
     }
+    bool want_f16_out = (rad_mtl_try_claim_expect_f16(y) != 0);
+    rad_mtl_clear_f16_out(y);
     const void* ibufs[5] = {wi8, xi8, y, sw, sx};
-    if (!rad_mtl_flux_f16_out_disabled() && rad_mtl_get_flux_i8() > 0 && rad_mtl_has_tp_q4() && n >= 16384 && b >= 256 && (n & 127) == 0 && (k & 127) == 0) {
+    if (want_f16_out && (n & 255) == 0 && n >= 512 && b >= 512) {
+        uint32_t gx = (n >= 4096) ? cdiv_u(n, 256) : cdiv_u(b, 64);
+        uint32_t gy = (n >= 4096) ? cdiv_u(b, 64) : cdiv_u(n, 256);
+        rad_mtl_dispatch(s, "mtl_nax_gemm_i8_64x256_8sg_dyn_f16", gx, gy, 1, 256, 1, 1, ibufs, 5, &p, sizeof(p));
+        rad_mtl_mark_f16_out(y);
+    } else if (!rad_mtl_flux_f16_out_disabled() && rad_mtl_get_flux_i8() > 0 && rad_mtl_has_tp_q4() && n >= 16384 && b >= 256 && (n & 127) == 0 && (k & 127) == 0) {
         rad_mtl_set_flux_f16_tag(y);
         if (b >= 2048) rad_mtl_dispatch(s, "mtl_nax_gemm_i8_128x128_8sg_dyn_f16", 16, cdiv_u((int)(cdiv_u(n, 128) * cdiv_u(b, 128)), 16), 1, 256, 1, 1, ibufs, 5, &p, sizeof(p));
         else rad_mtl_dispatch(s, "mtl_nax_gemm_i8_64x128_4sg_dyn_f16", cdiv_u(n, 128), cdiv_u(b, 64), 1, 128, 1, 1, ibufs, 5, &p, sizeof(p));
-    } else if ((n & 127) == 0 && (k & 127) == 0 && b >= 2048) {
-        rad_mtl_dispatch(s, "mtl_nax_gemm_i8_128x128_8sg_dyn", 16, cdiv_u((int)(cdiv_u(n, 128) * cdiv_u(b, 128)), 16), 1, 256, 1, 1, ibufs, 5, &p, sizeof(p));
     } else if ((n & 127) == 0 && b >= 256) {
         uint32_t gx = (n >= 4096) ? cdiv_u(n, 128) : cdiv_u(b, 64);
         uint32_t gy = (n >= 4096) ? cdiv_u(b, 64) : cdiv_u(n, 128);

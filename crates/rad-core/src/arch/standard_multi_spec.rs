@@ -1548,6 +1548,10 @@ impl StandardLlm {
             let post_ptr = if has_pending_res { pending_post_ffn } else { std::ptr::null() };
             let mut hc_attn_q8_ready = false;
             if let Some(ref hc) = self.hc {
+                #[cfg(target_os = "macos")]
+                if hc_bf16_on && b >= 512 && !attn_rot_in && attn_needs_q8 && (d_cap_ptr.is_null() || !use_block_input_tap) && matches!(layer.attn, StdAttn::Gdn(_) | StdAttn::Gqa(_)) {
+                    unsafe { ops_ext::rad_mtl_expect_f16_out(self.norm_buf.ptr); }
+                }
                 if hc_next_norm_done {
                     hc_attn_q8_ready = hc.pre_sublayer_from_normed(s, li, false, &self.norm_buf, self.xq_buf.ptr, b, attn_needs_q8 && !attn_rot_in)?;
                     hc_next_norm_done = false;
@@ -1583,16 +1587,30 @@ impl StandardLlm {
             pending_post_ffn = std::ptr::null();
             match &layer.attn {
                 StdAttn::Gdn(gdn) => {
+                    let max_pf_ku = lengths.iter().copied().max().unwrap_or(0);
+                    #[allow(unused_variables)]
+                    let use_multi_gdn_f16 = cfg!(target_os = "macos") && b >= 512 && gdn_fresh_batched && max_pf_ku >= 24 && !gdn.rot_o && gdn.head_dim == 128 && gdn.d_conv == 4;
+                    #[cfg(target_os = "macos")]
+                    if use_multi_gdn_f16 {
+                        unsafe { ops_ext::rad_mtl_expect_f16_out(self.bcx_buf.ptr); }
+                    }
                     gdn.wqkv.matmul_prequant(s, self.xq_buf.ptr, attn_x_ptr, self.bcx_buf.ptr as *mut f32, b)?;
+                    #[cfg(target_os = "macos")]
+                    if use_multi_gdn_f16 && gdn.n_v_heads == 32 {
+                        unsafe { ops_ext::rad_mtl_expect_f16_out(self.gdn_z_buf.ptr); }
+                    }
                     gdn.wgate.matmul_prequant(s, self.xq_buf.ptr, attn_x_ptr, self.gdn_z_buf.ptr as *mut f32, b)?;
-                    gdn.walpha.matmul(s, self.norm_buf.ptr as *const f32, self.xq_buf.ptr, self.gdn_alpha_buf.ptr as *mut f32, b)?;
-                    gdn.wbeta.matmul(s, self.norm_buf.ptr as *const f32, self.xq_buf.ptr, self.gdn_beta_buf.ptr as *mut f32, b)?;
+                    let pair_ab = gdn.walpha.fmt == LinearFormat::F32 && gdn.wbeta.fmt == LinearFormat::F32 && gdn.walpha.bias.is_none() && gdn.wbeta.bias.is_none() && (gdn.walpha.n_in & 3) == 0 && b >= 65
+                        && unsafe { ops_ext::rad_llm_gemv_f16_pair_b4(s, gdn.walpha.w.ptr as *const f32, gdn.wbeta.w.ptr as *const f32, self.norm_buf.ptr as *const f32, self.gdn_alpha_buf.ptr as *mut f32, self.gdn_beta_buf.ptr as *mut f32, gdn.walpha.n_out as i32, gdn.wbeta.n_out as i32, gdn.walpha.n_in as i32, b as i32) == 0 };
+                    if !pair_ab {
+                        gdn.walpha.matmul(s, self.norm_buf.ptr as *const f32, self.xq_buf.ptr, self.gdn_alpha_buf.ptr as *mut f32, b)?;
+                        gdn.wbeta.matmul(s, self.norm_buf.ptr as *const f32, self.xq_buf.ptr, self.gdn_beta_buf.ptr as *mut f32, b)?;
+                    }
                     let conv_dim = gdn.n_k_heads * gdn.head_dim * 2 + gdn.n_v_heads * gdn.head_dim;
                     let v_dim = gdn.n_v_heads * gdn.head_dim;
                     let nk_arg = if gdn.v_grouped { -(gdn.n_k_heads as i32) } else { gdn.n_k_heads as i32 };
                     let gdn_eps = if self.cfg.arch_name.contains("qwen4") { -self.cfg.rms_eps } else { self.cfg.rms_eps };
                     let mut gdn_pf_batched = false;
-                    let max_pf_ku = lengths.iter().copied().max().unwrap_or(0);
                     if cfg!(target_os = "macos") && n_users >= 2 && n_users <= 256 && (max_pf_ku < 16 || gdn_fresh_batched) && gdn.head_dim == 128 && gdn.d_conv == 4 {
                         let mut c_ptrs = vec![std::ptr::null_mut::<f32>(); n_users];
                         let mut s_ptrs = vec![std::ptr::null_mut::<f32>(); n_users];
@@ -1668,10 +1686,18 @@ impl StandardLlm {
                     } else {
                         self.attn_out.ptr as *const f32
                     };
+                    #[cfg(target_os = "macos")]
+                    if b >= 512 && hc_bf16_on && self.tp_world <= 1 && self.hc.as_ref().map(|h| h.layers[li].attn.fused_inject).unwrap_or(false) {
+                        unsafe { ops_ext::rad_mtl_expect_f16_out(self.proj_out.ptr); }
+                    }
                     gdn.wo.matmul(s, wo_in, self.xq_buf.ptr, self.proj_out.ptr as *mut f32, b)?;
                 }
                 StdAttn::Gqa(gqa) => {
                     let q_proj_dst = if gqa.q_has_gate { self.q_full_buf.ptr as *mut f32 } else { self.q_buf.ptr as *mut f32 };
+                    #[cfg(target_os = "macos")]
+                    if b >= 512 && gqa.q_has_gate {
+                        unsafe { ops_ext::rad_mtl_expect_f16_out(q_proj_dst as *const core::ffi::c_void); }
+                    }
                     gqa.wq.matmul_prequant(s, self.xq_buf.ptr, attn_x_ptr, q_proj_dst, b)?;
                     gqa.wk.matmul_prequant(s, self.xq_buf.ptr, attn_x_ptr, self.k_buf.ptr as *mut f32, b)?;
                     gqa.wv.matmul_prequant(s, self.xq_buf.ptr, attn_x_ptr, self.v_buf.ptr as *mut f32, b)?;
@@ -1842,6 +1868,10 @@ impl StandardLlm {
                     } else {
                         self.attn_out.ptr as *const f32
                     };
+                    #[cfg(target_os = "macos")]
+                    if b >= 512 && hc_bf16_on && self.tp_world <= 1 && self.hc.as_ref().map(|h| h.layers[li].attn.fused_inject).unwrap_or(false) {
+                        unsafe { ops_ext::rad_mtl_expect_f16_out(self.proj_out.ptr); }
+                    }
                     gqa.wo.matmul(s, wo_in, self.xq_buf.ptr, self.proj_out.ptr as *mut f32, b)?;
                 }
                 _ => anyhow::bail!("unsupported attn in prefill_multi_seqs"),
@@ -1851,6 +1881,10 @@ impl StandardLlm {
             let mut ffn_q8_ready = false;
             if self.tp_world > 1 { self.maybe_tp_allreduce(s, self.proj_out.ptr as *mut f32, b * n_embd, (global_li * 2) as u32)?; }
             if let Some(ref hc) = self.hc {
+                #[cfg(target_os = "macos")]
+                if hc_bf16_on && b >= 512 && !ffn_rot_in && self.tp_world <= 1 && matches!(layer.ffn, StdFfn::MoeStacked(_)) && li + 1 < self.layers.len() && self.ple.as_ref().map_or(true, |p| p.layer_slot_idx(global_li + 1).is_none()) {
+                    unsafe { ops_ext::rad_mtl_expect_f16_out(self.norm_buf.ptr); }
+                }
                 ffn_q8_ready = hc.post_attn_pre_ffn(s, li, &self.proj_out, &self.norm_buf, self.xq_buf.ptr, b, self.cfg.rms_eps, self.cfg.norm_weight_offset, matches!(layer.ffn, StdFfn::MoeStacked(_)) || !ffn_rot_in)?;
             } else {
                 unsafe { ops_ext::rad_llm_post_res_rmsnorm_q8(s, self.cur.ptr as *mut f32, self.proj_out.ptr as *const f32, pan_ptr, layer.ffn_norm.ptr as *const f32, self.norm_buf.ptr as *mut f32, self.xq_buf.ptr, n_embd_i, b as i32, self.cfg.rms_eps, self.cfg.norm_weight_offset, 0); }
@@ -1878,10 +1912,14 @@ impl StandardLlm {
                     let dst_routed = if moe.shared.is_some() { &self.moe_accum } else { &self.proj_out };
                     q4hc::run_stacked_moe_routed(s, moe, sc, &self.cfg, &self.norm_buf, &self.xq_buf, &self.router_logits, dst_routed, b, act_i, ffn_q8_ready)?;
                     if let Some(ref sh) = moe.shared {
+                        let can_fuse_next = li + 1 < self.layers.len() && self.ple.as_ref().map_or(true, |p| p.layer_slot_idx(global_li + 1).is_none());
+                        #[cfg(target_os = "macos")]
+                        if b >= 512 && hc_bf16_on && self.tp_world <= 1 && can_fuse_next && moe.shared_gate.is_some() && self.hc.is_some() && sh.w_down.bias.is_none() && (n_embd >> 2) <= 512 {
+                            unsafe { ops_ext::rad_mtl_expect_f16_out(self.proj_out.ptr); }
+                        }
                         Self::run_dense_mlp_on(s, sh, self.hadamard.as_ref(), self.xq_buf.ptr, self.norm_buf.ptr as *const f32, self.rot_buf.ptr as *mut f32, self.gate_buf.ptr as *mut f32, self.up_buf.ptr as *mut f32, self.act_buf.ptr as *mut f32, self.xq_buf.ptr, self.proj_out.ptr as *mut f32, b, act_i)?;
                         if let (Some(ref sg), Some(ref hc)) = (&moe.shared_gate, &self.hc) {
                             if self.tp_world <= 1 {
-                                let can_fuse_next = li + 1 < self.layers.len() && self.ple.as_ref().map_or(true, |p| p.layer_slot_idx(global_li + 1).is_none());
                                 if can_fuse_next && hc.try_post_ffn_shared_moe_next_norm(s, li, &self.norm_buf, sg, &self.proj_out, &self.moe_accum, self.xq_buf.ptr, b, self.cfg.rms_eps) { hc_post_ffn_done = true; hc_next_norm_done = true; }
                                 else if hc.try_post_ffn_shared_moe(s, li, &self.norm_buf, sg, &self.proj_out, &self.moe_accum, b) { hc_post_ffn_done = true; }
                             }

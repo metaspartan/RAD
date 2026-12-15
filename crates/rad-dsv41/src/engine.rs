@@ -35,6 +35,7 @@ pub struct CompKvSlot {
 
 pub struct IndexKvSlot {
     pub layer_id: usize,
+    #[allow(dead_code)]
     pub comp_cap: usize,
     pub weights: IndexerWeights,
     pub k_cache: Option<CudaBuf>,
@@ -106,6 +107,8 @@ pub struct Dsv41Engine {
     pub d_arg_ids: CudaBuf,
     pub d_best_val: CudaPinnedBuf,
     pub d_best_id: CudaPinnedBuf,
+    pub d_topk_vals: CudaPinnedBuf,
+    pub d_topk_ids_out: CudaPinnedBuf,
     pub h_ar_buf: Vec<u16>,
     pub attn_graphs: HashMap<(usize, usize, u16), CudaCapturedGraph>,
     pub attn_multi_graphs: HashMap<(usize, usize, usize), CudaCapturedGraph>,
@@ -125,7 +128,138 @@ pub struct Dsv41Engine {
     pub kv_slot_base: usize,
     pub kv_slot_ctx: usize,
     pub kv_raw_base: usize,
+    pub dsa_slot_valid: bool,
     pub wht_scale: f32,
+}
+
+#[derive(Clone, Debug)]
+pub struct SamplingParams {
+    pub temperature: f32,
+    pub top_p: f32,
+    pub top_k: usize,
+    pub repetition_penalty: f32,
+    pub presence_penalty: f32,
+    pub frequency_penalty: f32,
+    pub seed: Option<u64>,
+}
+
+impl Default for SamplingParams {
+    fn default() -> Self {
+        Self {
+            temperature: 0.0,
+            top_p: 1.0,
+            top_k: 0,
+            repetition_penalty: 1.0,
+            presence_penalty: 0.0,
+            frequency_penalty: 0.0,
+            seed: None,
+        }
+    }
+}
+
+impl SamplingParams {
+    pub fn needs_sampling(&self) -> bool {
+        self.temperature > 1e-4
+            || (self.repetition_penalty - 1.0).abs() > 1e-4
+            || self.presence_penalty.abs() > 1e-4
+            || self.frequency_penalty.abs() > 1e-4
+    }
+}
+
+fn splitmix64(mut x: u64) -> u64 {
+    x = x.wrapping_add(0x9e3779b97f4a7c15);
+    x = (x ^ (x >> 30)).wrapping_mul(0xbf58476d1ce4e5b9);
+    x = (x ^ (x >> 27)).wrapping_mul(0x94d049bb133111eb);
+    x ^ (x >> 31)
+}
+
+pub fn sample_from_candidates(
+    cands: &[(f32, i32)],
+    recent_ids: &[u32],
+    ban_tok: Option<i32>,
+    params: &SamplingParams,
+    step_seed: u64,
+) -> i32 {
+    if cands.is_empty() {
+        return 0;
+    }
+    let win_start = recent_ids.len().saturating_sub(256);
+    let recent = &recent_ids[win_start..];
+    let has_rep = (params.repetition_penalty - 1.0).abs() > 1e-4;
+    let has_pres = params.presence_penalty.abs() > 1e-4;
+    let has_freq = params.frequency_penalty.abs() > 1e-4;
+    let mut scored: Vec<(f32, i32)> = Vec::with_capacity(cands.len());
+    for &(v, id) in cands {
+        let mut s = v;
+        if has_rep || has_pres || has_freq {
+            let id_u32 = id as u32;
+            let mut cnt = 0usize;
+            for &t in recent {
+                if t == id_u32 {
+                    cnt += 1;
+                }
+            }
+            if cnt > 0 {
+                if has_rep {
+                    if s > 0.0 {
+                        s /= params.repetition_penalty;
+                    } else {
+                        s *= params.repetition_penalty;
+                    }
+                }
+                if has_pres {
+                    s -= params.presence_penalty;
+                }
+                if has_freq {
+                    s -= params.frequency_penalty * (cnt as f32);
+                }
+            }
+        }
+        if ban_tok == Some(id) {
+            s -= 8.0f32;
+        }
+        scored.push((s, id));
+    }
+    scored.sort_by(|a, b| b.0.total_cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+    if params.temperature <= 1e-4 {
+        return scored[0].1;
+    }
+    if params.top_k > 0 && params.top_k < scored.len() {
+        scored.truncate(params.top_k);
+    }
+    let inv_t = 1.0f32 / params.temperature.max(1e-4);
+    let max_s = scored[0].0;
+    let mut probs: Vec<(f32, i32)> = Vec::with_capacity(scored.len());
+    let mut sum_p = 0.0f32;
+    for &(s, id) in &scored {
+        let p = ((s - max_s) * inv_t).exp();
+        sum_p += p;
+        probs.push((p, id));
+    }
+    if sum_p <= 0.0 || !sum_p.is_finite() {
+        return scored[0].1;
+    }
+    let top_p = params.top_p.clamp(1e-4, 1.0);
+    let mut keep_sum = 0.0f32;
+    let mut keep_n = 0usize;
+    for &(p, _) in &probs {
+        keep_sum += p / sum_p;
+        keep_n += 1;
+        if keep_sum >= top_p {
+            break;
+        }
+    }
+    keep_n = keep_n.max(1).min(probs.len());
+    let total_kept: f32 = probs[..keep_n].iter().map(|&(p, _)| p).sum();
+    let u = ((splitmix64(step_seed) >> 11) as f64) * (1.0 / ((1u64 << 53) as f64));
+    let mut target = (u as f32) * total_kept;
+    for &(p, id) in &probs[..keep_n] {
+        target -= p;
+        if target <= 0.0 {
+            return id;
+        }
+    }
+    probs[keep_n - 1].1
 }
 
 impl Dsv41Engine {
@@ -407,6 +541,8 @@ impl Dsv41Engine {
             d_arg_ids: CudaBuf::new(max_head_m * 256 * 4).map_err(CudaFail)?,
             d_best_val: CudaPinnedBuf::new(max_head_m * 4).map_err(CudaFail)?,
             d_best_id: CudaPinnedBuf::new(max_head_m * 4).map_err(CudaFail)?,
+            d_topk_vals: CudaPinnedBuf::new(max_head_m * 32 * 4).map_err(CudaFail)?,
+            d_topk_ids_out: CudaPinnedBuf::new(max_head_m * 32 * 4).map_err(CudaFail)?,
             h_ar_buf: if comm.rdma_ptrs().is_some() { Vec::new() } else { vec![0u16; MAX_BATCH * d] },
             attn_graphs: HashMap::new(),
             attn_multi_graphs: HashMap::new(),
@@ -426,6 +562,7 @@ impl Dsv41Engine {
             kv_slot_base: 0,
             kv_slot_ctx: max_ctx,
             kv_raw_base: 0,
+            dsa_slot_valid: true,
             wht_scale: 1.0f32 / 128.0f32.sqrt(),
         })
     }
@@ -883,9 +1020,11 @@ impl Dsv41Engine {
         } else {
             (std::ptr::null(), 0, 1)
         };
-        if is_comp && !comp_ptr.is_null() && self.kv_slot_base == 0 && self.kv_slot_ctx == self.max_ctx {
+        if is_comp && !comp_ptr.is_null() && self.dsa_slot_valid {
             if let Some(is_idx) = self.idx_slots.iter().position(|s| s.layer_id == l) {
                 let islot = &self.idx_slots[is_idx];
+                let idx_k_off = (self.kv_slot_base / (comp_ratio as usize)) * tc.index_head_dim * 2;
+                let idx_slot_cap = (self.kv_slot_ctx / (comp_ratio as usize)).max(1) as i32;
                 if let (Some(ref wk), Some(ref k_norm), Some(ref kc)) = (&islot.weights.wk, &islot.weights.k_norm, &islot.k_cache) {
                     let (c_start, n_new) = if !d_sp.is_null() {
                         let nn = if comp_ratio == 1 { mi } else { (mi + 1) / 2 + 1 };
@@ -896,6 +1035,7 @@ impl Dsv41Engine {
                         (cs, ce - cs)
                     };
                     if n_new > 0 {
+                        let kc_slot = (kc.ptr as *mut u8).add(idx_k_off) as *mut c_void;
                         cuda_ops::rad_cuda_idx_gather_comp_new_f16(
                             comp_ptr,
                             self.d_kv_aux.ptr,
@@ -911,13 +1051,13 @@ impl Dsv41Engine {
                         cuda_ops::rad_cuda_idx_k_norm_rope_scatter_f16(
                             self.d_idx_k_tmp.ptr,
                             k_norm.ptr,
-                            kc.ptr,
+                            kc_slot,
                             c_start,
                             n_new,
                             d_sp,
                             mi,
                             comp_ratio,
-                            islot.comp_cap as i32,
+                            idx_slot_cap,
                             tc.qk_rope_head_dim as i32,
                             r_theta,
                             r_orig,
@@ -927,7 +1067,8 @@ impl Dsv41Engine {
                     }
                 }
                 if use_dsa {
-                    if let Some(k_ptr) = self.idx_slots.iter().rfind(|s| s.layer_id <= l && s.k_cache.is_some()).and_then(|s| s.k_cache.as_ref()).map(|b| b.ptr) {
+                    if let Some(k_ptr_base) = self.idx_slots.iter().rfind(|s| s.layer_id <= l && s.k_cache.is_some()).and_then(|s| s.k_cache.as_ref()).map(|b| b.ptr) {
+                        let k_ptr = (k_ptr_base as *const u8).add(idx_k_off) as *const c_void;
                         self.q_norm_and_proj(self.d_q_lora.ptr, lw.q_norm.ptr, &islot.weights.wq_b, self.d_idx_q.ptr, mi, stream);
                         cuda_ops::rad_cuda_rope_yarn_f16(
                             self.d_idx_q.ptr,
@@ -962,7 +1103,7 @@ impl Dsv41Engine {
                             mi,
                             start_pos,
                             d_sp,
-                            self.max_ctx as i32,
+                            self.kv_slot_ctx as i32,
                             comp_ratio,
                             n_comp_grid,
                             self.max_ctx as i32,
@@ -973,10 +1114,11 @@ impl Dsv41Engine {
                 }
             }
         }
+        let k_ptr = (self.kv_caches[l].k_cache.ptr as *const u8).add(self.kv_raw_base * tc.head_dim * 2) as *const c_void;
         if use_dsa && is_comp && !comp_ptr.is_null() {
             cuda_ops::rad_cuda_mqa_attn_sink_sparse_f16(
                 self.d_q.ptr,
-                self.kv_caches[l].k_cache.ptr,
+                k_ptr,
                 comp_ptr,
                 self.d_idx_topk.ptr,
                 sink_ptr,
@@ -986,7 +1128,7 @@ impl Dsv41Engine {
                 n_heads_local as i32,
                 start_pos,
                 d_sp,
-                self.max_ctx as i32,
+                self.kv_slot_ctx as i32,
                 SW_SLOT_RING as i32,
                 sw,
                 tc.index_topk as i32,
@@ -997,7 +1139,6 @@ impl Dsv41Engine {
                 stream,
             );
         } else {
-            let k_ptr = (self.kv_caches[l].k_cache.ptr as *const u8).add(self.kv_raw_base * tc.head_dim * 2) as *const c_void;
             cuda_ops::rad_cuda_mqa_attn_sink_causal_f16(
                 self.d_q.ptr,
                 k_ptr,
@@ -1169,7 +1310,7 @@ impl Dsv41Engine {
         let rdma_ptrs = comm.rdma_ptrs();
         let (branch_dst0, branch_dst1) = (rdma_ptrs.map(|(s, _)| s).unwrap_or(self.d_branch_out.ptr), comm.rdma_ptrs_slot(1).map(|(s, _)| s).unwrap_or(self.d_branch_out.ptr));
         let is_full_slot = self.kv_slot_base == 0 && self.kv_slot_ctx == self.max_ctx;
-        let use_graph = is_full_slot && matches!(m, 1 | 2 | 3 | 4 | 5 | 6 | 8 | 11 | 12 | 16 | 21 | 24 | 32 | 64) && rdma_ptrs.is_some();
+        let use_graph = is_full_slot && self.dsa_slot_valid && matches!(m, 1 | 2 | 3 | 4 | 5 | 6 | 8 | 11 | 12 | 16 | 21 | 24 | 32 | 64) && rdma_ptrs.is_some();
         let d_sp_ptr = self.d_start_pos.ptr as *const i32;
         static PROF_STEP: OnceLock<bool> = OnceLock::new();
         let do_prof = *PROF_STEP.get_or_init(|| std::env::var("RAD_PROF_STEP").map(|v| v == "1").unwrap_or(false)) && self.rank == 0 && (m == 6 || m == 11 || m >= 1024);
@@ -1218,11 +1359,11 @@ impl Dsv41Engine {
                 0
             };
             let n_comp_end = if is_comp && comp_ratio > 0 {
-                (start_pos + mi).min(self.max_ctx as i32) / comp_ratio
+                (start_pos + mi).min(self.kv_slot_ctx as i32) / comp_ratio
             } else {
                 0
             };
-            let use_dsa = is_full_slot && !self.idx_slots.is_empty() && is_comp && n_comp_end > tc.index_topk as i32;
+            let use_dsa = self.dsa_slot_valid && !self.idx_slots.is_empty() && is_comp && n_comp_end > tc.index_topk as i32;
             let is_idx_src = use_dsa && self.idx_slots.iter().any(|s| s.layer_id == l);
             let n_comp_grid = if use_graph && is_idx_src {
                 ((n_comp_end + 4095) / 4096) * 4096
@@ -1545,6 +1686,129 @@ impl Dsv41Engine {
         Ok(best_ids[0])
     }
 
+    pub fn step_batch_topk(&mut self, tokens: &[i32], comm: &mut Tp2Comm) -> Result<Vec<Vec<(f32, i32)>>> {
+        let m = tokens.len();
+        let start_pos = self.pos as i32;
+        self.forward_layers(tokens, comm, false)?;
+        let stream: CudaStream = std::ptr::null_mut();
+        let has_mtp = self.mtp.is_some();
+        unsafe {
+            if has_mtp {
+                self.aux_stream.fork(stream);
+                if let Some(ref mtp) = self.mtp {
+                    self.enqueue_update_mtp_aux(mtp, m as i32, start_pos, std::ptr::null(), self.aux_stream.stream);
+                }
+            }
+            self.head_proj(self.d_normed.ptr, self.d_logits.ptr, m as i32, stream);
+            cuda_ops::rad_cuda_topk32_f16(
+                self.d_logits.ptr,
+                self.d_topk_vals.ptr,
+                self.d_topk_ids_out.ptr,
+                m as i32,
+                self.head.n as i32,
+                stream,
+            );
+            if has_mtp {
+                self.aux_stream.join(stream);
+            }
+        }
+        rad_cuda::sync_device().map_err(CudaFail)?;
+        let n_tot = m * 32;
+        let local_vals = self.d_topk_vals.as_f32_slice()[..n_tot].to_vec();
+        let mut local_ids: Vec<i32> = unsafe { std::slice::from_raw_parts(self.d_topk_ids_out.ptr as *const i32, n_tot) }.to_vec();
+        let offset = (self.rank * self.head.n) as i32;
+        for id in &mut local_ids {
+            *id += offset;
+        }
+        let (all_v, all_i) = comm.all_gather_topk(&local_vals, &local_ids)?;
+        let world = comm.world_size();
+        let mut rows = Vec::with_capacity(m);
+        for r in 0..m {
+            let mut row = Vec::with_capacity(32 * world);
+            for k in 0..32 {
+                let idx = r * 32 + k;
+                row.push((all_v[idx], all_i[idx]));
+            }
+            if world > 1 {
+                for k in 0..32 {
+                    let idx = n_tot + r * 32 + k;
+                    row.push((all_v[idx], all_i[idx]));
+                }
+            }
+            row.sort_by(|a, b| b.0.total_cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+            rows.push(row);
+        }
+        Ok(rows)
+    }
+
+    pub fn step_batch_last_topk(&mut self, tokens: &[i32], comm: &mut Tp2Comm) -> Result<Vec<(f32, i32)>> {
+        let m = tokens.len();
+        let start_pos = self.pos as i32;
+        self.forward_layers(tokens, comm, false)?;
+        let d = self.cfg.text_config.hidden_size;
+        let stream: CudaStream = std::ptr::null_mut();
+        let last = m - 1;
+        let has_mtp = self.mtp.is_some();
+        unsafe {
+            if has_mtp {
+                self.aux_stream.fork(stream);
+                if let Some(ref mtp) = self.mtp {
+                    self.enqueue_update_mtp_aux(mtp, m as i32, start_pos, std::ptr::null(), self.aux_stream.stream);
+                }
+            }
+            let head_in = (self.d_normed.ptr as *const u8).add(last * d * 2) as *const c_void;
+            self.head_proj(head_in, self.d_logits.ptr, 1, stream);
+            cuda_ops::rad_cuda_topk32_f16(
+                self.d_logits.ptr,
+                self.d_topk_vals.ptr,
+                self.d_topk_ids_out.ptr,
+                1,
+                self.head.n as i32,
+                stream,
+            );
+            if has_mtp {
+                self.aux_stream.join(stream);
+            }
+        }
+        rad_cuda::sync_device().map_err(CudaFail)?;
+        let local_vals = self.d_topk_vals.as_f32_slice()[..32].to_vec();
+        let mut local_ids: Vec<i32> = unsafe { std::slice::from_raw_parts(self.d_topk_ids_out.ptr as *const i32, 32) }.to_vec();
+        let offset = (self.rank * self.head.n) as i32;
+        for id in &mut local_ids {
+            *id += offset;
+        }
+        let (all_v, all_i) = comm.all_gather_topk(&local_vals, &local_ids)?;
+        let mut row: Vec<(f32, i32)> = all_v.into_iter().zip(all_i.into_iter()).collect();
+        row.sort_by(|a, b| b.0.total_cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+        Ok(row)
+    }
+
+    pub fn prefill_tokens_sampled(&mut self, tokens: &[i32], params: &SamplingParams, seed: u64, comm: &mut Tp2Comm) -> Result<i32> {
+        if !params.needs_sampling() {
+            return self.prefill_tokens(tokens, comm);
+        }
+        if tokens.is_empty() {
+            return Ok(self.cfg.bos_token_id);
+        }
+        let n = tokens.len();
+        let sw = self.cfg.text_config.sliding_window.max(256);
+        let chunk_sz = 2048usize.min(MAX_BATCH);
+        let mut idx = 0usize;
+        while idx + chunk_sz < n {
+            let chunk_end = idx + chunk_sz;
+            let chunk = &tokens[idx..chunk_end];
+            let need_mtp = n.saturating_sub(chunk_end) < sw;
+            let cmd = if need_mtp { 1u32 } else { 7u32 };
+            comm.broadcast_cmd_i32_vec(cmd, chunk)?;
+            self.step_batch_no_head(chunk, comm, need_mtp)?;
+            idx = chunk_end;
+        }
+        let last_chunk = &tokens[idx..n];
+        comm.broadcast_cmd_i32_vec(14u32, last_chunk)?;
+        let cands = self.step_batch_last_topk(last_chunk, comm)?;
+        Ok(sample_from_candidates(&cands, &[], None, params, seed))
+    }
+
     pub fn step_decode(&mut self, token_id: i32, comm: &mut Tp2Comm) -> Result<i32> {
         let out = self.step_batch(&[token_id], comm)?;
         Ok(out[0])
@@ -1697,7 +1961,7 @@ impl Dsv41Engine {
         let attn_scale = 1.0f32 / (tc.head_dim as f32).sqrt();
         let rdma_ptrs = comm.rdma_ptrs();
         let (branch_dst0, branch_dst1) = (rdma_ptrs.map(|(s, _)| s).unwrap_or(self.d_branch_out.ptr), comm.rdma_ptrs_slot(1).map(|(s, _)| s).unwrap_or(self.d_branch_out.ptr));
-        let use_mtp_graph = rdma_ptrs.is_some();
+        let use_mtp_graph = self.kv_slot_base == 0 && rdma_ptrs.is_some();
         let d_sp_ptr = self.d_start_pos.ptr as *const i32;
         let v_local = self.head.n;
         let m_rank = tc.dspark_markov_rank.max(1) as i32;
@@ -1825,9 +2089,10 @@ impl Dsv41Engine {
                         cuda_ops::rad_cuda_rms_norm_bf16w_f16(self.d_kv.ptr, lw.kv_norm.ptr, self.d_kv_normed.ptr, mi, tc.head_dim as i32, tc.rms_norm_eps, stream);
                         cuda_ops::rad_cuda_rope_yarn_f16(self.d_q.ptr, self.d_kv_normed.ptr, mi, n_heads_local as i32, 1, tc.head_dim as i32, tc.qk_rope_head_dim as i32, start_pos, std::ptr::null(), tc.rope_theta, 0, 1.0f32, stream);
                         let sink_ptr = (lw.attn_sink.ptr as *const f32).add(self.rank * n_heads_local);
-                        cuda_ops::rad_cuda_mqa_attn_sink_dspark_f16(self.d_q.ptr, mtp.kv_caches[l].k_cache.ptr, self.d_z_scratch.ptr, self.d_kv_normed.ptr, sink_ptr, self.d_attn_out.ptr, mi, n_heads_local as i32, start_pos, std::ptr::null(), SW_SLOT_RING as i32, tc.sliding_window as i32, tc.head_dim as i32, attn_scale, tc.qk_rope_head_dim as i32, tc.rope_theta, stream);
+                        let mtp_k = (mtp.kv_caches[l].k_cache.ptr as *mut u8).add(self.kv_raw_base * tc.head_dim * 2) as *mut c_void;
+                        cuda_ops::rad_cuda_mqa_attn_sink_dspark_f16(self.d_q.ptr, mtp_k, self.d_z_scratch.ptr, self.d_kv_normed.ptr, sink_ptr, self.d_attn_out.ptr, mi, n_heads_local as i32, start_pos, std::ptr::null(), SW_SLOT_RING as i32, tc.sliding_window as i32, tc.head_dim as i32, attn_scale, tc.qk_rope_head_dim as i32, tc.rope_theta, stream);
                         if b_idx + 1 < n_blk {
-                            cuda_ops::rad_cuda_kv_scatter_f16(self.d_kv_normed.ptr, self.d_kv_normed.ptr, mtp.kv_caches[l].k_cache.ptr, mtp.kv_caches[l].k_cache.ptr, mi, start_pos, std::ptr::null(), SW_SLOT_RING as i32, tc.head_dim as i32, stream);
+                            cuda_ops::rad_cuda_kv_scatter_f16(self.d_kv_normed.ptr, self.d_kv_normed.ptr, mtp_k, mtp_k, mi, start_pos, std::ptr::null(), SW_SLOT_RING as i32, tc.head_dim as i32, stream);
                         }
                         self.wo_a_group_proj(lw, mi, stream);
                         self.exl3_proj(self.d_wo_mid.ptr, &lw.wo_b, branch_dst0, mi, 0, stream);
@@ -1993,14 +2258,14 @@ impl Dsv41Engine {
         } else {
             32
         };
-        let max_k = max_k_lim.min(self.max_ctx.saturating_sub(self.pos + 1));
+        let max_k = max_k_lim.min(self.kv_slot_ctx.saturating_sub(self.pos + 1));
         let t_draft = Instant::now();
         let in_edit = self.last_acc >= 14;
         let (draft, mode) = if max_k >= 4 {
             if let Some(ng) = ngram_draft_cfg(history, anchor, max_k, in_edit) {
                 (ng, "ngram")
             } else if self.mtp.is_some() {
-                let n_blk = max_blk.min(((self.max_ctx.saturating_sub(self.pos + 1)) / 5).max(1));
+                let n_blk = max_blk.min(((self.kv_slot_ctx.saturating_sub(self.pos + 1)) / 5).max(1));
                 comm.broadcast_cmd_u32s(5u32, &[anchor as u32, n_blk as u32])?;
                 (self.draft_dspark(anchor, n_blk, comm)?, "dspark")
             } else {
@@ -2057,5 +2322,72 @@ impl Dsv41Engine {
             mtp.last_ctx_row = 0;
         }
         Ok(preds)
+    }
+
+    pub fn step_speculative_sampled(
+        &mut self,
+        history: &[i32],
+        gen_ids: &[u32],
+        cycle_start: usize,
+        anchor: i32,
+        params: &SamplingParams,
+        seed: u64,
+        comm: &mut Tp2Comm,
+    ) -> Result<Vec<i32>> {
+        let tail = if cycle_start <= gen_ids.len() { &gen_ids[cycle_start..] } else { gen_ids };
+        let ban_tok = rad_http::detect_loop_next_token(tail).map(|t| t as i32);
+        if !params.needs_sampling() && ban_tok.is_none() {
+            return self.step_speculative(history, anchor, comm);
+        }
+        if ban_tok.is_some() {
+            self.last_acc = 0;
+            self.last_draft_len = 1;
+            let step_seed = seed.wrapping_add(self.pos as u64);
+            comm.broadcast_cmd_i32_vec(13u32, &[anchor])?;
+            let rows = self.step_batch_topk(&[anchor], comm)?;
+            let picked = sample_from_candidates(&rows[0], tail, ban_tok, params, step_seed);
+            if let Some(ref mut mtp) = self.mtp {
+                mtp.last_ctx_row = 0;
+            }
+            return Ok(vec![picked]);
+        }
+        let max_blk = if params.temperature > 0.5 { 2usize } else { 3usize };
+        let max_k = 32usize.min(self.kv_slot_ctx.saturating_sub(self.pos + 1));
+        let draft = if max_k >= 4 && self.mtp.is_some() {
+            let n_blk = max_blk.min(((self.kv_slot_ctx.saturating_sub(self.pos + 1)) / 5).max(1));
+            comm.broadcast_cmd_u32s(5u32, &[anchor as u32, n_blk as u32])?;
+            self.draft_dspark(anchor, n_blk, comm)?
+        } else {
+            vec![anchor]
+        };
+        self.last_draft_len = draft.len();
+        let start_pos = self.pos;
+        comm.broadcast_cmd_i32_vec(13u32, &draft)?;
+        let rows = self.step_batch_topk(&draft, comm)?;
+        let mut accepted = Vec::with_capacity(draft.len());
+        let mut rolling: Vec<u32> = tail.iter().copied().collect();
+        let mut k_acc = 0usize;
+        for i in 0..draft.len() {
+            let step_ban = rad_http::detect_loop_next_token(&rolling).map(|t| t as i32);
+            let step_seed = seed.wrapping_add((start_pos + i) as u64);
+            let pred = sample_from_candidates(&rows[i], &rolling, step_ban, params, step_seed);
+            accepted.push(pred);
+            rolling.push(pred as u32);
+            k_acc += 1;
+            if i + 1 < draft.len() && pred != draft[i + 1] {
+                break;
+            }
+        }
+        self.last_acc = k_acc;
+        let new_pos = start_pos + k_acc;
+        self.pos = new_pos;
+        let ctx_row = k_acc.saturating_sub(1).min(20);
+        if let Some(ref mut mtp) = self.mtp {
+            mtp.last_ctx_row = ctx_row;
+        }
+        if draft.len() > 1 {
+            comm.broadcast_cmd_u32s(3u32, &[new_pos as u32, ctx_row as u32])?;
+        }
+        Ok(accepted)
     }
 }

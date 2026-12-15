@@ -1212,6 +1212,8 @@ extern "C" {
         k: i32,
         b: i32,
     ) -> i32;
+    #[cfg(target_os = "macos")]
+    pub fn rad_mtl_expect_f16_out(dst: *const core::ffi::c_void);
     pub fn rad_llm_gu_act_q4_b4(
         s: HipStream,
         w_gate: *const u8,

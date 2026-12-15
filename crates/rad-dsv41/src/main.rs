@@ -204,9 +204,9 @@ fn worker_loop(eng: &mut Dsv41Engine, comm: &mut Tp2Comm) -> Result<()> {
                 }
             }
             9 => {
-                let mut args = [0u32; 2];
+                let mut args = [0u32; 3];
                 comm.broadcast_u32_array(&mut args)?;
-                eng.set_kv_slot(args[0] as usize, args[1] as usize);
+                eng.set_kv_slot_with_dsa(args[0] as usize, args[1] as usize, args[2] != 0);
             }
             10 => {
                 let mut flat = Vec::new();
@@ -234,6 +234,14 @@ fn worker_loop(eng: &mut Dsv41Engine, comm: &mut Tp2Comm) -> Result<()> {
                 let n_draft = flat[1] as usize;
                 let n = (flat.len() - 2) / 3;
                 let _ = eng.draft_dspark_multi(&flat[2..2 + n], &flat[2 + n..2 + 2 * n], &flat[2 + 2 * n..2 + 3 * n], slot_ctx, n_draft, comm)?;
+            }
+            13 => {
+                comm.broadcast_i32_vec(&mut toks)?;
+                let _ = eng.step_batch_topk(&toks, comm)?;
+            }
+            14 => {
+                comm.broadcast_i32_vec(&mut toks)?;
+                let _ = eng.step_batch_last_topk(&toks, comm)?;
             }
             99 => break,
             _ => {}

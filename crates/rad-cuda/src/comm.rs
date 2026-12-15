@@ -305,6 +305,71 @@ impl Tp2Comm {
         Ok(())
     }
 
+    pub fn all_gather_topk(&mut self, vals: &[f32], ids: &[i32]) -> std::io::Result<(Vec<f32>, Vec<i32>)> {
+        let n = vals.len();
+        if self.world_size() <= 1 || n == 0 {
+            return Ok((vals.to_vec(), ids.to_vec()));
+        }
+        let n_bytes = n * 8;
+        let mut peer_vals = vec![-1e30f32; n];
+        let mut peer_ids = vec![0i32; n];
+        let mut used_rdma = false;
+        if !self.rdma.is_null() {
+            let slot = 2 + (self.arg_seq & 1);
+            self.arg_seq = self.arg_seq.wrapping_add(1);
+            let sh = unsafe { rad_rdma_send_hptr_slot(self.rdma, slot as i32) } as *mut u8;
+            let rh = unsafe { rad_rdma_recv_hptr_slot(self.rdma, slot as i32) } as *const u8;
+            if !sh.is_null() && !rh.is_null() {
+                unsafe {
+                    rad_rdma_drain_slot(self.rdma, slot as i32);
+                    let sbuf = std::slice::from_raw_parts_mut(sh, n_bytes);
+                    for i in 0..n {
+                        sbuf[i * 8..i * 8 + 4].copy_from_slice(&vals[i].to_le_bytes());
+                        sbuf[i * 8 + 4..i * 8 + 8].copy_from_slice(&ids[i].to_le_bytes());
+                    }
+                }
+                self.rdma_exchange_mapped_slot(n_bytes, slot)?;
+                unsafe {
+                    let rbuf = std::slice::from_raw_parts(rh, n_bytes);
+                    for i in 0..n {
+                        peer_vals[i] = f32::from_le_bytes(rbuf[i * 8..i * 8 + 4].try_into().unwrap());
+                        peer_ids[i] = i32::from_le_bytes(rbuf[i * 8 + 4..i * 8 + 8].try_into().unwrap());
+                    }
+                }
+                used_rdma = true;
+            }
+        }
+        if !used_rdma {
+            let Some(ref mut s) = self.stream else {
+                return Ok((vals.to_vec(), ids.to_vec()));
+            };
+            let mut send_buf = vec![0u8; n_bytes];
+            let mut recv_buf = vec![0u8; n_bytes];
+            for i in 0..n {
+                send_buf[i * 8..i * 8 + 4].copy_from_slice(&vals[i].to_le_bytes());
+                send_buf[i * 8 + 4..i * 8 + 8].copy_from_slice(&ids[i].to_le_bytes());
+            }
+            if self.rank == 0 {
+                s.write_all(&send_buf)?;
+                s.read_exact(&mut recv_buf)?;
+            } else {
+                s.read_exact(&mut recv_buf)?;
+                s.write_all(&send_buf)?;
+            }
+            for i in 0..n {
+                peer_vals[i] = f32::from_le_bytes(recv_buf[i * 8..i * 8 + 4].try_into().unwrap());
+                peer_ids[i] = i32::from_le_bytes(recv_buf[i * 8 + 4..i * 8 + 8].try_into().unwrap());
+            }
+        }
+        let mut out_v = Vec::with_capacity(n * 2);
+        let mut out_i = Vec::with_capacity(n * 2);
+        out_v.extend_from_slice(vals);
+        out_v.extend_from_slice(&peer_vals);
+        out_i.extend_from_slice(ids);
+        out_i.extend_from_slice(&peer_ids);
+        Ok((out_v, out_i))
+    }
+
     pub fn all_reduce_argmax_conf(&mut self, val: &mut f32, id: &mut i32, sum_exp: f32) -> std::io::Result<f32> {
         if self.world_size() <= 1 {
             return Ok(1.0f32 / sum_exp.max(1.0f32));

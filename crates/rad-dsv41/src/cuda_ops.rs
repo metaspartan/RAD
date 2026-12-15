@@ -1116,4 +1116,13 @@ extern "C" {
         pos0: i32,
         stream: CudaStream,
     );
+
+    pub fn rad_cuda_topk32_f16(
+        logits: *const c_void,
+        out_vals: *mut c_void,
+        out_ids: *mut c_void,
+        m: i32,
+        n: i32,
+        stream: CudaStream,
+    );
 }

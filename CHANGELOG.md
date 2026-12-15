@@ -2,6 +2,22 @@
 
 All notable changes to RAD are documented in this file.
 
+## [v0.87.0]
+
+### Fixed & Improved
+- **DeepSeek-V4.1-Flash-1214 (`rad-dsv41`, `rad-http`, `rad-cuda`) Long-Context Cache Preservation, Multi-Slot DSA & Anti-Loop Sampling** (`crates/rad-dsv41/src/{sched,engine,multi,main,server,cuda_ops}.rs`, `crates/rad-http/src/lib.rs`, `crates/rad-cuda/src/comm.rs`, `kernels/cuda/rad_dsv41_router.cu`):
+  - Fixed boolean precedence bug in `pick_slot_for_job` so solo long-context prompts (`>= 4096` tokens) stay pinned to Slot 0 and short background/tool-summary calls (`< 4096` tokens) route to LRU non-0 slots instead of evicting warm 40K+ conversation caches.
+  - Enabled DSA Lightning Indexer (`use_dsa=true`) across all slots `0..7` by slicing the pre-allocated `idx_slots.k_cache` (`0` extra VRAM) with `dsa_slot_valid` promotion tracking across TP ranks and `kv_raw_base` offset in non-graph `draft_dspark`.
+  - Added `rad_cuda_topk32_f16` + RDMA `all_gather_topk`, full OpenAI sampling/penalty parameters (`temperature`, `top_p`, `top_k`, `repetition_penalty`, `presence_penalty`, `frequency_penalty`, `seed`), lossless speculative sampling (`step_speculative_sampled`), and automatic zero-overhead anti-loop guard (`detect_loop_next_token`).
+  - Tightened `detect_degenerate_cycle`, stripped stray `</think>`/`<think>` tags in both streaming SSE and non-streaming responses, suppressed duplicate `think_close_id`, and added 13 unit/regression tests (`rad-http` 3/3 + `rad-dsv41` 10/10).
+  - Verified live end-to-end on **2× NVIDIA DGX Spark (`TP=2`, `52K` prompt)**: cached TTFT **`0.14s`** (`99.92%` prefix hit after interleaved 3K background call, **714× faster** than ~100s prior), cold 52K TTFT **`43.61s`** at **`60.2 tok/s`** decode, deterministic sampled speculative decode at **`64.8 tok/s`**, zero loops and zero stray `</think>` tags.
+- **Apple Silicon Metal 4 NAX Batched Prefill (`>10,300 tok/s`) & Faster `B=256` Decode** (`kernels/metal/{rad_llm_opt,rad_moe,rad_nax_flux2,rad_nax_gdn_chunk,rad_nax_qsa,rad_q2u_lm}.metal`, `rad_ops_{bridge,ext,flux_nax,q2u_lm,q4hc_moe}.mm`, `crates/rad-core/src/arch/{ops_ext,q4hc,standard,standard_multi_spec}.rs`):
+  - Added direct-store W8A8 NAX GEMM/MoE paths, 8-row sliding-window + 4-SG block-triangular GDN chunk prep, FP16 residual/norm handoff across HC/shared MLP/slots8 inject, `ensure_slot_i8` FP16 preference, and `default_batch = 8192` on `>=90 GB` Apple Silicon while preserving the `min_free` guard for high-concurrency serving.
+  - Verified on **Apple M5 Max (40 cores, 128 GB, Metal 4.1 NAX)** with `64/64` exact parity (`cjk=0`, `17*23=391`):
+    - **`Qwen4-35B-A3B` batched prefill (`b64_16k`, 15,798 tok)**: **`10,647.1 tok/s` GPU** (`1,483.8 ms`) / **`10,356.7 tok/s` wall-clock** (`1,525.4 ms`).
+    - **`LuceQwen4-35B-Fast` batched prefill (`b64_16k`, 15,862 tok)**: **`10,447.9 tok/s` GPU** (`1,518.2 ms`) / **`10,169.8 tok/s` wall-clock** (`1,559.7 ms`).
+    - **`LuceQwen4-35B-Fast` `B=256 K=3` decode (`65,536` tok)**: **`2,922.0 tok/s`** pure decode / **`2,688.6 tok/s`** full end-to-end wall-clock (`ttft=1.95..1.99s`, up from `2,850.0` / `2,606.1 tok/s` in `v0.86.0`).
+
 ## [v0.86.0]
 
 ### Added & Improved

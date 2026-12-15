@@ -454,6 +454,25 @@ kernel void mtl_rad_llm_q_gate_split(
     gate_out[out_off] = q_full[in_base + ulong(p.dh)];
 }
 
+kernel void mtl_rad_llm_q_gate_split_f16(
+    const device half* q_full [[buffer(0)]],
+    device float* q_out [[buffer(1)]],
+    device float* gate_out [[buffer(2)]],
+    constant RadLlmQGateParams& p [[buffer(3)]],
+    uint2 gid [[thread_position_in_grid]])
+{
+    int idx = int(gid.x);
+    int t = int(gid.y);
+    int tot = p.n_head * p.dh;
+    if (idx >= tot || t >= p.B) return;
+    int h = idx / p.dh;
+    int d = idx - h * p.dh;
+    ulong in_base = (ulong(t) * ulong(p.n_head) + ulong(h)) * ulong(p.dh * 2) + ulong(d);
+    ulong out_off = ulong(t) * ulong(tot) + ulong(idx);
+    q_out[out_off] = float(q_full[in_base]);
+    gate_out[out_off] = float(q_full[in_base + ulong(p.dh)]);
+}
+
 kernel void mtl_rad_llm_elem_gate_mul(
     device float* attn_out [[buffer(0)]],
     const device float* gate [[buffer(1)]],
@@ -516,6 +535,53 @@ kernel void mtl_rad_llm_gdn_conv_silu_d4_tile16(
         float acc = fma(v0, w4.x, fma(v1, w4.y, fma(v2, w4.z, v3 * w4.w)));
         qkv_out[ulong(t) * cd + cu] = acc / (1.0f + exp(-acc));
         v0 = v1; v1 = v2; v2 = v3;
+    }
+}
+
+kernel void mtl_rad_llm_gdn_conv_silu_d4_tile16_f16(
+    const device half* qkv [[buffer(0)]],
+    const device float* conv_w [[buffer(1)]],
+    const device float* conv_state [[buffer(2)]],
+    device float* qkv_out [[buffer(3)]],
+    constant RadLlmGdnConvParams& p [[buffer(4)]],
+    uint2 gid [[thread_position_in_grid]])
+{
+    int c = int(gid.x);
+    int t0 = int(gid.y) * 16;
+    if (c >= p.conv_dim || t0 >= p.B) return;
+    float4 w4 = reinterpret_cast<const device float4*>(conv_w)[c];
+    ulong cd = ulong(p.conv_dim);
+    ulong cu = ulong(c);
+    float v0 = (t0 >= 3) ? float(qkv[ulong(t0 - 3) * cd + cu]) : conv_state[ulong(t0) * cd + cu];
+    float v1 = (t0 >= 2) ? float(qkv[ulong(t0 - 2) * cd + cu]) : conv_state[ulong(t0 + 1) * cd + cu];
+    float v2 = (t0 >= 1) ? float(qkv[ulong(t0 - 1) * cd + cu]) : conv_state[ulong(t0 + 2) * cd + cu];
+    int tend = min(t0 + 16, p.B);
+    for (int t = t0; t < tend; ++t) {
+        float v3 = float(qkv[ulong(t) * cd + cu]);
+        float acc = fma(v0, w4.x, fma(v1, w4.y, fma(v2, w4.z, v3 * w4.w)));
+        qkv_out[ulong(t) * cd + cu] = acc / (1.0f + exp(-acc));
+        v0 = v1; v1 = v2; v2 = v3;
+    }
+}
+
+kernel void mtl_rad_llm_gdn_conv_state_upd_f16(
+    const device half* qkv [[buffer(0)]],
+    device float* conv_state [[buffer(1)]],
+    constant RadLlmGdnConvParams& p [[buffer(2)]],
+    uint gid [[thread_position_in_grid]])
+{
+    int c = int(gid);
+    if (c >= p.conv_dim) return;
+    int hist = p.d_conv - 1;
+    float tmp[8];
+    for (int tap = 0; tap < hist; ++tap) {
+        int st = p.B - hist + tap;
+        tmp[tap] = (st < 0)
+            ? conv_state[ulong(st + hist) * ulong(p.conv_dim) + ulong(c)]
+            : float(qkv[ulong(st) * ulong(p.conv_dim) + ulong(c)]);
+    }
+    for (int tap = 0; tap < hist; ++tap) {
+        conv_state[ulong(tap) * ulong(p.conv_dim) + ulong(c)] = tmp[tap];
     }
 }
 
@@ -856,6 +922,371 @@ kernel void mtl_rad_llm_gdn_norm_gate(
     float4 num = (p.eps < 0.0f) ? float4(1.0f) : zv;
     float4 sz = num / (float4(1.0f) + exp(-zv));
     o4[lane] = yv * inv * w4[lane] * sz;
+}
+
+kernel void mtl_rad_llm_gdn_norm_gate_i8(
+    const device float* out_in [[buffer(0)]],
+    const device float* z [[buffer(1)]],
+    const device float* ssm_norm [[buffer(2)]],
+    device int8_t* dst_i8 [[buffer(3)]],
+    device float* dst_sx [[buffer(4)]],
+    constant RadLlmGdnRecurParams& p [[buffer(5)]],
+    uint tgid [[threadgroup_position_in_grid]],
+    uint tid [[thread_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]],
+    uint sg [[simdgroup_index_in_threadgroup]])
+{
+    int t = int(tgid);
+    if (t >= p.B) return;
+    threadgroup half sm_v[4096];
+    threadgroup float sm_m[8];
+    const device float4* w4 = reinterpret_cast<const device float4*>(ssm_norm);
+    float4 wv = w4[lane];
+    float lmax = 0.0f;
+    float aeps = abs(p.eps);
+    bool use_sig = (p.eps < 0.0f);
+    for (int hi = 0; hi < 4; ++hi) {
+        int hv = int(sg) * 4 + hi;
+        ulong base = (ulong(t) * 32ul + ulong(hv)) * 128ul;
+        float4 yv = reinterpret_cast<const device float4*>(out_in + base)[lane];
+        float ss = simd_sum(dot(yv, yv));
+        float inv = rsqrt(ss * (1.0f / 128.0f) + aeps);
+        float4 zv = reinterpret_cast<const device float4*>(z + base)[lane];
+        float4 num = use_sig ? float4(1.0f) : zv;
+        float4 sz = num / (float4(1.0f) + exp(-zv));
+        float4 ov = yv * inv * wv * sz;
+        float4 a4 = fabs(ov);
+        lmax = fmax(lmax, fmax(fmax(a4.x, a4.y), fmax(a4.z, a4.w)));
+        *reinterpret_cast<threadgroup half4*>(&sm_v[hv * 128 + int(lane) * 4]) = half4(ov);
+    }
+    lmax = simd_max(lmax);
+    if (lane == 0u) sm_m[sg] = lmax;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (tid == 0u) {
+        float rmx = fmax(fmax(fmax(sm_m[0], sm_m[1]), fmax(sm_m[2], sm_m[3])),
+                         fmax(fmax(sm_m[4], sm_m[5]), fmax(sm_m[6], sm_m[7])));
+        sm_m[0] = (rmx > 1e-12f) ? (127.0f / rmx) : 0.0f;
+        dst_sx[t] = (rmx > 1e-12f) ? (rmx * (1.0f / 127.0f)) : (1.0f / 127.0f);
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    float inv_q = sm_m[0];
+    device char4* d4 = reinterpret_cast<device char4*>(dst_i8 + ulong(t) * 4096ul);
+    for (int i = int(tid); i < 1024; i += 256) {
+        float4 v = float4(*reinterpret_cast<threadgroup half4*>(&sm_v[i * 4]));
+        d4[i] = char4(clamp(rint(v * inv_q), -127.0f, 127.0f));
+    }
+}
+
+kernel void mtl_rad_llm_elem_gate_mul_i8(
+    const device float* attn_in [[buffer(0)]],
+    const device float* gate [[buffer(1)]],
+    device int8_t* dst_i8 [[buffer(2)]],
+    device float* dst_sx [[buffer(3)]],
+    constant RadLlmElemGateParams& p [[buffer(4)]],
+    uint tgid [[threadgroup_position_in_grid]],
+    uint tid [[thread_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]],
+    uint sg [[simdgroup_index_in_threadgroup]])
+{
+    int t = int(tgid);
+    if (t >= p.B) return;
+    int n4 = p.n >> 2;
+    threadgroup half sm_v[4096];
+    threadgroup float sm_m[8];
+    const device float4* x4 = reinterpret_cast<const device float4*>(attn_in + ulong(t) * ulong(p.n));
+    const device float4* g4 = reinterpret_cast<const device float4*>(gate + ulong(t) * ulong(p.n));
+    float lmax = 0.0f;
+    for (int i = int(tid); i < n4; i += 256) {
+        float4 xv = x4[i];
+        float4 gv = g4[i];
+        float4 ov = xv / (float4(1.0f) + exp(-gv));
+        float4 a4 = fabs(ov);
+        lmax = fmax(lmax, fmax(fmax(a4.x, a4.y), fmax(a4.z, a4.w)));
+        *reinterpret_cast<threadgroup half4*>(&sm_v[i * 4]) = half4(ov);
+    }
+    lmax = simd_max(lmax);
+    if (lane == 0u) sm_m[sg] = lmax;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (tid == 0u) {
+        float rmx = fmax(fmax(fmax(sm_m[0], sm_m[1]), fmax(sm_m[2], sm_m[3])),
+                         fmax(fmax(sm_m[4], sm_m[5]), fmax(sm_m[6], sm_m[7])));
+        sm_m[0] = (rmx > 1e-12f) ? (127.0f / rmx) : 0.0f;
+        dst_sx[t] = (rmx > 1e-12f) ? (rmx * (1.0f / 127.0f)) : (1.0f / 127.0f);
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    float inv_q = sm_m[0];
+    device char4* d4 = reinterpret_cast<device char4*>(dst_i8 + ulong(t) * ulong(p.n));
+    for (int i = int(tid); i < n4; i += 256) {
+        float4 v = float4(*reinterpret_cast<threadgroup half4*>(&sm_v[i * 4]));
+        d4[i] = char4(clamp(rint(v * inv_q), -127.0f, 127.0f));
+    }
+}
+
+struct RadLlmActI8Params { int n; int B; int act_kind; };
+
+kernel void mtl_rad_llm_act_mul_i8(
+    const device float* gate [[buffer(0)]],
+    const device float* up [[buffer(1)]],
+    device int8_t* dst_i8 [[buffer(2)]],
+    device float* dst_sx [[buffer(3)]],
+    constant RadLlmActI8Params& p [[buffer(4)]],
+    uint tgid [[threadgroup_position_in_grid]],
+    uint tid [[thread_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]],
+    uint sg [[simdgroup_index_in_threadgroup]])
+{
+    int t = int(tgid);
+    if (t >= p.B) return;
+    int n4 = p.n >> 2;
+    threadgroup half sm_v[4096];
+    threadgroup float sm_m[8];
+    const device float4* g4 = reinterpret_cast<const device float4*>(gate + ulong(t) * ulong(p.n));
+    const device float4* u4 = reinterpret_cast<const device float4*>(up + ulong(t) * ulong(p.n));
+    float lmax = 0.0f;
+    for (int i = int(tid); i < n4; i += 256) {
+        float4 gv = g4[i];
+        float4 uv = u4[i];
+        float4 a;
+        if (p.act_kind == 1) {
+            float4 gc = clamp(gv, -10.0f, 10.0f);
+            float4 k = clamp(0.7978845608f * (gc + 0.044715f * gc * gc * gc), -10.0f, 10.0f);
+            a = 0.5f * gv * (1.0f + tanh(k));
+        } else {
+            a = gv / (float4(1.0f) + exp(-gv));
+        }
+        float4 ov = a * uv;
+        float4 a4 = fabs(ov);
+        lmax = fmax(lmax, fmax(fmax(a4.x, a4.y), fmax(a4.z, a4.w)));
+        *reinterpret_cast<threadgroup half4*>(&sm_v[i * 4]) = half4(ov);
+    }
+    lmax = simd_max(lmax);
+    if (lane == 0u) sm_m[sg] = lmax;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (tid == 0u) {
+        float rmx = fmax(fmax(fmax(sm_m[0], sm_m[1]), fmax(sm_m[2], sm_m[3])),
+                         fmax(fmax(sm_m[4], sm_m[5]), fmax(sm_m[6], sm_m[7])));
+        sm_m[0] = (rmx > 1e-12f) ? (127.0f / rmx) : 0.0f;
+        dst_sx[t] = (rmx > 1e-12f) ? (rmx * (1.0f / 127.0f)) : (1.0f / 127.0f);
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    float inv_q = sm_m[0];
+    device char4* d4 = reinterpret_cast<device char4*>(dst_i8 + ulong(t) * ulong(p.n));
+    for (int i = int(tid); i < n4; i += 256) {
+        float4 v = float4(*reinterpret_cast<threadgroup half4*>(&sm_v[i * 4]));
+        d4[i] = char4(clamp(rint(v * inv_q), -127.0f, 127.0f));
+    }
+}
+
+kernel void mtl_rad_llm_gdn_norm_gate_i8_zf16(
+    const device float* out_in [[buffer(0)]],
+    const device half* z [[buffer(1)]],
+    const device float* ssm_norm [[buffer(2)]],
+    device int8_t* dst_i8 [[buffer(3)]],
+    device float* dst_sx [[buffer(4)]],
+    constant RadLlmGdnRecurParams& p [[buffer(5)]],
+    uint tgid [[threadgroup_position_in_grid]],
+    uint tid [[thread_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]],
+    uint sg [[simdgroup_index_in_threadgroup]])
+{
+    int t = int(tgid);
+    if (t >= p.B) return;
+    threadgroup half sm_v[4096];
+    threadgroup float sm_m[8];
+    const device float4* w4 = reinterpret_cast<const device float4*>(ssm_norm);
+    float4 wv = w4[lane];
+    float lmax = 0.0f;
+    float aeps = abs(p.eps);
+    bool use_sig = (p.eps < 0.0f);
+    for (int hi = 0; hi < 4; ++hi) {
+        int hv = int(sg) * 4 + hi;
+        ulong base = (ulong(t) * 32ul + ulong(hv)) * 128ul;
+        float4 yv = reinterpret_cast<const device float4*>(out_in + base)[lane];
+        float ss = simd_sum(dot(yv, yv));
+        float inv = rsqrt(ss * (1.0f / 128.0f) + aeps);
+        float4 zv = float4(reinterpret_cast<const device half4*>(z + base)[lane]);
+        float4 num = use_sig ? float4(1.0f) : zv;
+        float4 sz = num / (float4(1.0f) + exp(-zv));
+        float4 ov = yv * inv * wv * sz;
+        float4 a4 = fabs(ov);
+        lmax = fmax(lmax, fmax(fmax(a4.x, a4.y), fmax(a4.z, a4.w)));
+        *reinterpret_cast<threadgroup half4*>(&sm_v[hv * 128 + int(lane) * 4]) = half4(ov);
+    }
+    lmax = simd_max(lmax);
+    if (lane == 0u) sm_m[sg] = lmax;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (tid == 0u) {
+        float rmx = fmax(fmax(fmax(sm_m[0], sm_m[1]), fmax(sm_m[2], sm_m[3])),
+                         fmax(fmax(sm_m[4], sm_m[5]), fmax(sm_m[6], sm_m[7])));
+        sm_m[0] = (rmx > 1e-12f) ? (127.0f / rmx) : 0.0f;
+        dst_sx[t] = (rmx > 1e-12f) ? (rmx * (1.0f / 127.0f)) : (1.0f / 127.0f);
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    float inv_q = sm_m[0];
+    device char4* d4 = reinterpret_cast<device char4*>(dst_i8 + ulong(t) * 4096ul);
+    for (int i = int(tid); i < 1024; i += 256) {
+        float4 v = float4(*reinterpret_cast<threadgroup half4*>(&sm_v[i * 4]));
+        d4[i] = char4(clamp(rint(v * inv_q), -127.0f, 127.0f));
+    }
+}
+
+kernel void mtl_rad_llm_gdn_norm_gate_i8_ozf16(
+    const device half* out_in [[buffer(0)]],
+    const device half* z [[buffer(1)]],
+    const device float* ssm_norm [[buffer(2)]],
+    device int8_t* dst_i8 [[buffer(3)]],
+    device float* dst_sx [[buffer(4)]],
+    constant RadLlmGdnRecurParams& p [[buffer(5)]],
+    uint tgid [[threadgroup_position_in_grid]],
+    uint tid [[thread_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]],
+    uint sg [[simdgroup_index_in_threadgroup]])
+{
+    int t = int(tgid);
+    if (t >= p.B) return;
+    threadgroup half sm_v[4096];
+    threadgroup float sm_m[8];
+    const device float4* w4 = reinterpret_cast<const device float4*>(ssm_norm);
+    float4 wv = w4[lane];
+    float lmax = 0.0f;
+    float aeps = abs(p.eps);
+    bool use_sig = (p.eps < 0.0f);
+    for (int hi = 0; hi < 4; ++hi) {
+        int hv = int(sg) * 4 + hi;
+        ulong base = (ulong(t) * 32ul + ulong(hv)) * 128ul;
+        float4 yv = float4(reinterpret_cast<const device half4*>(out_in + base)[lane]);
+        float ss = simd_sum(dot(yv, yv));
+        float inv = rsqrt(ss * (1.0f / 128.0f) + aeps);
+        float4 zv = float4(reinterpret_cast<const device half4*>(z + base)[lane]);
+        float4 num = use_sig ? float4(1.0f) : zv;
+        float4 sz = num / (float4(1.0f) + exp(-zv));
+        float4 ov = yv * inv * wv * sz;
+        float4 a4 = fabs(ov);
+        lmax = fmax(lmax, fmax(fmax(a4.x, a4.y), fmax(a4.z, a4.w)));
+        *reinterpret_cast<threadgroup half4*>(&sm_v[hv * 128 + int(lane) * 4]) = half4(ov);
+    }
+    lmax = simd_max(lmax);
+    if (lane == 0u) sm_m[sg] = lmax;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (tid == 0u) {
+        float rmx = fmax(fmax(fmax(sm_m[0], sm_m[1]), fmax(sm_m[2], sm_m[3])),
+                         fmax(fmax(sm_m[4], sm_m[5]), fmax(sm_m[6], sm_m[7])));
+        sm_m[0] = (rmx > 1e-12f) ? (127.0f / rmx) : 0.0f;
+        dst_sx[t] = (rmx > 1e-12f) ? (rmx * (1.0f / 127.0f)) : (1.0f / 127.0f);
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    float inv_q = sm_m[0];
+    device char4* d4 = reinterpret_cast<device char4*>(dst_i8 + ulong(t) * 4096ul);
+    for (int i = int(tid); i < 1024; i += 256) {
+        float4 v = float4(*reinterpret_cast<threadgroup half4*>(&sm_v[i * 4]));
+        d4[i] = char4(clamp(rint(v * inv_q), -127.0f, 127.0f));
+    }
+}
+
+kernel void mtl_rad_llm_gdn_norm_gate_i8_of16(
+    const device half* out_in [[buffer(0)]],
+    const device float* z [[buffer(1)]],
+    const device float* ssm_norm [[buffer(2)]],
+    device int8_t* dst_i8 [[buffer(3)]],
+    device float* dst_sx [[buffer(4)]],
+    constant RadLlmGdnRecurParams& p [[buffer(5)]],
+    uint tgid [[threadgroup_position_in_grid]],
+    uint tid [[thread_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]],
+    uint sg [[simdgroup_index_in_threadgroup]])
+{
+    int t = int(tgid);
+    if (t >= p.B) return;
+    threadgroup half sm_v[4096];
+    threadgroup float sm_m[8];
+    const device float4* w4 = reinterpret_cast<const device float4*>(ssm_norm);
+    float4 wv = w4[lane];
+    float lmax = 0.0f;
+    float aeps = abs(p.eps);
+    bool use_sig = (p.eps < 0.0f);
+    for (int hi = 0; hi < 4; ++hi) {
+        int hv = int(sg) * 4 + hi;
+        ulong base = (ulong(t) * 32ul + ulong(hv)) * 128ul;
+        float4 yv = float4(reinterpret_cast<const device half4*>(out_in + base)[lane]);
+        float ss = simd_sum(dot(yv, yv));
+        float inv = rsqrt(ss * (1.0f / 128.0f) + aeps);
+        float4 zv = reinterpret_cast<const device float4*>(z + base)[lane];
+        float4 num = use_sig ? float4(1.0f) : zv;
+        float4 sz = num / (float4(1.0f) + exp(-zv));
+        float4 ov = yv * inv * wv * sz;
+        float4 a4 = fabs(ov);
+        lmax = fmax(lmax, fmax(fmax(a4.x, a4.y), fmax(a4.z, a4.w)));
+        *reinterpret_cast<threadgroup half4*>(&sm_v[hv * 128 + int(lane) * 4]) = half4(ov);
+    }
+    lmax = simd_max(lmax);
+    if (lane == 0u) sm_m[sg] = lmax;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (tid == 0u) {
+        float rmx = fmax(fmax(fmax(sm_m[0], sm_m[1]), fmax(sm_m[2], sm_m[3])),
+                         fmax(fmax(sm_m[4], sm_m[5]), fmax(sm_m[6], sm_m[7])));
+        sm_m[0] = (rmx > 1e-12f) ? (127.0f / rmx) : 0.0f;
+        dst_sx[t] = (rmx > 1e-12f) ? (rmx * (1.0f / 127.0f)) : (1.0f / 127.0f);
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    float inv_q = sm_m[0];
+    device char4* d4 = reinterpret_cast<device char4*>(dst_i8 + ulong(t) * 4096ul);
+    for (int i = int(tid); i < 1024; i += 256) {
+        float4 v = float4(*reinterpret_cast<threadgroup half4*>(&sm_v[i * 4]));
+        d4[i] = char4(clamp(rint(v * inv_q), -127.0f, 127.0f));
+    }
+}
+
+kernel void mtl_rad_llm_act_mul_i8_f16(
+    const device half* gate [[buffer(0)]],
+    const device half* up [[buffer(1)]],
+    device int8_t* dst_i8 [[buffer(2)]],
+    device float* dst_sx [[buffer(3)]],
+    constant RadLlmActI8Params& p [[buffer(4)]],
+    uint tgid [[threadgroup_position_in_grid]],
+    uint tid [[thread_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]],
+    uint sg [[simdgroup_index_in_threadgroup]])
+{
+    int t = int(tgid);
+    if (t >= p.B) return;
+    int n4 = p.n >> 2;
+    threadgroup half sm_v[4096];
+    threadgroup float sm_m[8];
+    const device half4* g4 = reinterpret_cast<const device half4*>(gate + ulong(t) * ulong(p.n));
+    const device half4* u4 = reinterpret_cast<const device half4*>(up + ulong(t) * ulong(p.n));
+    float lmax = 0.0f;
+    for (int i = int(tid); i < n4; i += 256) {
+        float4 gv = float4(g4[i]);
+        float4 uv = float4(u4[i]);
+        float4 a;
+        if (p.act_kind == 1) {
+            float4 gc = clamp(gv, -10.0f, 10.0f);
+            float4 k = clamp(0.7978845608f * (gc + 0.044715f * gc * gc * gc), -10.0f, 10.0f);
+            a = 0.5f * gv * (1.0f + tanh(k));
+        } else {
+            a = gv / (float4(1.0f) + exp(-gv));
+        }
+        float4 ov = a * uv;
+        float4 a4 = fabs(ov);
+        lmax = fmax(lmax, fmax(fmax(a4.x, a4.y), fmax(a4.z, a4.w)));
+        *reinterpret_cast<threadgroup half4*>(&sm_v[i * 4]) = half4(ov);
+    }
+    lmax = simd_max(lmax);
+    if (lane == 0u) sm_m[sg] = lmax;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (tid == 0u) {
+        float rmx = fmax(fmax(fmax(sm_m[0], sm_m[1]), fmax(sm_m[2], sm_m[3])),
+                         fmax(fmax(sm_m[4], sm_m[5]), fmax(sm_m[6], sm_m[7])));
+        sm_m[0] = (rmx > 1e-12f) ? (127.0f / rmx) : 0.0f;
+        dst_sx[t] = (rmx > 1e-12f) ? (rmx * (1.0f / 127.0f)) : (1.0f / 127.0f);
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    float inv_q = sm_m[0];
+    device char4* d4 = reinterpret_cast<device char4*>(dst_i8 + ulong(t) * ulong(p.n));
+    for (int i = int(tid); i < n4; i += 256) {
+        float4 v = float4(*reinterpret_cast<threadgroup half4*>(&sm_v[i * 4]));
+        d4[i] = char4(clamp(rint(v * inv_q), -127.0f, 127.0f));
+    }
 }
 
 kernel void mtl_rad_f32_to_f16(

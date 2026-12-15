@@ -316,6 +316,35 @@ struct MtlGqaAll128Host {
     int use_dpos;
 };
 
+struct GqaMultiQBlkDescHost {
+    uint64_t kc;
+    uint64_t vc;
+    int q_off;
+    int t_blk;
+    int seq_len;
+    int pos0;
+};
+
+struct NaxGqaMultiParamsHost {
+    int n_head;
+    int n_head_kv;
+    int n_blks;
+    int b_pad;
+};
+
+struct NaxGqaPackQHost {
+    int b_cnt;
+    int b_pad;
+    int n_head;
+    int n_head_kv;
+};
+
+static void* g_gqa_multi_ring[64] = {};
+static size_t g_gqa_multi_ring_cap[64] = {};
+static uint32_t g_gqa_multi_ring_idx = 0;
+static void* g_gqa_multi_qh = nullptr;
+static size_t g_gqa_multi_qh_cap = 0;
+
 extern "C" int rad_llm_gqa_tree_dpos_multi(
     hipStream_t s, const float* q, const uint16_t* const* kc_ptrs, const uint16_t* const* vc_ptrs,
     const int* offsets, const int* lengths, const int* pos0s, const uint64_t* d_tree_anc,
@@ -323,6 +352,74 @@ extern "C" int rad_llm_gqa_tree_dpos_multi(
     int dh, int swa_window, float softcap, int use_dpos)
 {
     if (n_users <= 0 || n_users > 256 || max_ku <= 0 || dh <= 0 || dh > 256 || n_head_kv <= 0) return 1;
+    static int no_gqa_multi = -1;
+    if (no_gqa_multi < 0) {
+        const char* e = getenv("RAD_NO_GQA_MULTI");
+        no_gqa_multi = (e && e[0] == '1') ? 1 : 0;
+    }
+    if (!no_gqa_multi && use_dpos == 2 && n_users >= 2 && dh == 256 && n_head == n_head_kv * 8 && swa_window == 0 && softcap == 0.0f && max_ku >= 16 && rad_mtl_has_nax()) {
+        int tot_blks = 0;
+        int tot_toks = 0;
+        for (int u = 0; u < n_users; ++u) {
+            tot_blks += (lengths[u] + 7) >> 3;
+            int end_u = offsets[u] + lengths[u];
+            if (end_u > tot_toks) tot_toks = end_u;
+        }
+        int b_pad = (tot_toks + 15) & ~7;
+        size_t need_qh = (size_t)n_head * (size_t)b_pad * 256u * 2u;
+        if (need_qh > g_gqa_multi_qh_cap) {
+            if (g_gqa_multi_qh) hipFree(g_gqa_multi_qh);
+            if (hipMalloc(&g_gqa_multi_qh, need_qh) == 0 && g_gqa_multi_qh) {
+                g_gqa_multi_qh_cap = need_qh;
+            } else {
+                g_gqa_multi_qh = nullptr;
+                g_gqa_multi_qh_cap = 0;
+            }
+        }
+        if (tot_blks > 0 && g_gqa_multi_qh) {
+            uint64_t kc_addrs[256], vc_addrs[256];
+            rad_mtl_fill_gpu_addrs((const void* const*)kc_ptrs, kc_addrs, n_users);
+            rad_mtl_fill_gpu_addrs((const void* const*)vc_ptrs, vc_addrs, n_users);
+            uint32_t slot = (g_gqa_multi_ring_idx++) & 63u;
+            size_t need = (size_t)tot_blks * sizeof(GqaMultiQBlkDescHost);
+            if (need > g_gqa_multi_ring_cap[slot]) {
+                if (g_gqa_multi_ring[slot]) hipFree(g_gqa_multi_ring[slot]);
+                size_t alloc = need < 65536u ? 65536u : need;
+                if (hipMalloc(&g_gqa_multi_ring[slot], alloc) == 0 && g_gqa_multi_ring[slot]) {
+                    g_gqa_multi_ring_cap[slot] = alloc;
+                } else {
+                    g_gqa_multi_ring[slot] = nullptr;
+                    g_gqa_multi_ring_cap[slot] = 0;
+                }
+            }
+            if (g_gqa_multi_ring[slot]) {
+                NaxGqaPackQHost pq{tot_toks, b_pad, n_head, n_head_kv};
+                const void* pbufs[2] = {q, g_gqa_multi_qh};
+                rad_mtl_dispatch(s, "mtl_nax_qsa_pack_q_f16", (uint32_t)b_pad, (uint32_t)n_head, 1, 64, 1, 1, pbufs, 2, &pq, sizeof(pq));
+                GqaMultiQBlkDescHost* dst = reinterpret_cast<GqaMultiQBlkDescHost*>(g_gqa_multi_ring[slot]);
+                int bi = 0;
+                const void* res[512];
+                for (int u = 0; u < n_users; ++u) {
+                    res[u] = kc_ptrs[u];
+                    res[n_users + u] = vc_ptrs[u];
+                    int lu = lengths[u];
+                    for (int tb = 0; tb < lu; tb += 8) {
+                        dst[bi++] = GqaMultiQBlkDescHost{kc_addrs[u], vc_addrs[u], offsets[u], tb, lu, pos0s[u]};
+                    }
+                }
+                NaxGqaMultiParamsHost np{n_head, n_head_kv, tot_blks, b_pad};
+                const void* bufs[3] = {g_gqa_multi_qh, g_gqa_multi_ring[slot], out};
+                rad_mtl_dispatch_res(
+                    s, "mtl_nax_gqa8_dh256_prefill_multi",
+                    (uint32_t)n_head_kv, (uint32_t)tot_blks, 1,
+                    256, 1, 1,
+                    bufs, 3, &np, sizeof(np),
+                    res, n_users * 2, 0
+                );
+                return 0;
+            }
+        }
+    }
     int gqa = n_head / n_head_kv;
     uint32_t gy = (uint32_t)((gqa * max_ku + 15) / 16);
     if (n_users >= 2) {
@@ -519,6 +616,56 @@ struct MtlGdnAllHost {
     float eps;
 };
 
+struct GdnMultiChunkDescHost {
+    int t0;
+    int ct;
+    int u_t0;
+    int u_len;
+};
+
+struct GdnMultiUserDescHost {
+    uint64_t ssm_ptr;
+    int t0;
+    int len;
+    int c0;
+    int n_chunks;
+};
+
+struct NaxGdnMultiChunkParamsHost {
+    int n_k_heads;
+    int n_v_heads;
+    int total_chunks;
+    int n_users;
+    float eps;
+    int pad;
+};
+
+struct MtlGdnSaveConvHost {
+    uint64_t ptrs[256];
+    uint16_t off[256];
+    uint16_t len[256];
+    int n_users;
+    int conv_dim;
+};
+
+extern "C" int rad_mtl_alloc_pre_i8(const float* f32_tag, int k, int b, void** out_xi8, void** out_sx);
+extern "C" int rad_mtl_has_tp_q4(void);
+extern "C" int rad_mtl_consume_f16_out(const void* ptr);
+
+struct RadLlmGdnNormHost {
+    int n_k_heads;
+    int n_v_heads;
+    int head_dim;
+    int B;
+    float eps;
+};
+
+static void* g_gdn_multi_chunk_buf = nullptr;
+static size_t g_gdn_multi_chunk_cap = 0;
+static void* g_gdn_multi_desc_ring[64] = {};
+static size_t g_gdn_multi_desc_cap[64] = {};
+static uint32_t g_gdn_multi_desc_idx = 0;
+
 extern "C" int rad_llm_gdn_recur_chain_multi_roll(
     hipStream_t s, const float* prev_qkv_raw, const float* prev_qkv_conv, const float* prev_alpha, const float* prev_beta,
     const int* d_prev_offs, const int* d_prev_accs, const float* qkv_raw, const float* conv_w, float* qkv_conv,
@@ -533,9 +680,118 @@ extern "C" int rad_llm_gdn_recur_chain_multi_roll(
     int sf16 = q2u_mtl_gdn_state_f16();
     int max_ku = 0;
     int max_off = 0;
+    int tot_toks = 0;
+    int tot_chunks = 0;
     for (int u = 0; u < n_users; ++u) {
         if (lengths[u] > max_ku) max_ku = lengths[u];
         if (offsets[u] > max_off) max_off = offsets[u];
+        int end_u = offsets[u] + lengths[u];
+        if (end_u > tot_toks) tot_toks = end_u;
+        tot_chunks += (lengths[u] + 31) >> 5;
+    }
+    static int no_gdn_multi = -1;
+    if (no_gdn_multi < 0) {
+        const char* e = getenv("RAD_NO_GDN_MULTI");
+        no_gdn_multi = (e && e[0] == '1') ? 1 : 0;
+    }
+    if (!no_gdn_multi && d_conv == -5 && n_users >= 2 && max_ku >= 24 && max_off < 65535 && max_ku < 65535 && tot_chunks > 0 && rad_mtl_has_nax()) {
+        size_t nhc = (size_t)n_v_heads * (size_t)tot_chunks;
+        size_t sz_mat = ((nhc * 4096u * 2u) + 255u) & ~255u;
+        size_t sz_m = ((nhc * 1024u * 2u) + 255u) & ~255u;
+        size_t sz_dec = ((nhc * 4u) + 255u) & ~255u;
+        size_t need_ws = sz_mat * 4u + sz_m + sz_dec;
+        if (need_ws > g_gdn_multi_chunk_cap) {
+            if (g_gdn_multi_chunk_buf) hipFree(g_gdn_multi_chunk_buf);
+            if (hipMalloc(&g_gdn_multi_chunk_buf, need_ws) == 0 && g_gdn_multi_chunk_buf) {
+                g_gdn_multi_chunk_cap = need_ws;
+            } else {
+                g_gdn_multi_chunk_buf = nullptr;
+                g_gdn_multi_chunk_cap = 0;
+            }
+        }
+        uint32_t slot = (g_gdn_multi_desc_idx++) & 63u;
+        size_t sz_cd = ((size_t)tot_chunks * sizeof(GdnMultiChunkDescHost) + 255u) & ~255u;
+        size_t sz_ud = ((size_t)n_users * sizeof(GdnMultiUserDescHost) + 255u) & ~255u;
+        size_t need_d = sz_cd + sz_ud;
+        if (need_d > g_gdn_multi_desc_cap[slot]) {
+            if (g_gdn_multi_desc_ring[slot]) hipFree(g_gdn_multi_desc_ring[slot]);
+            size_t alloc = need_d < 65536u ? 65536u : need_d;
+            if (hipMalloc(&g_gdn_multi_desc_ring[slot], alloc) == 0 && g_gdn_multi_desc_ring[slot]) {
+                g_gdn_multi_desc_cap[slot] = alloc;
+            } else {
+                g_gdn_multi_desc_ring[slot] = nullptr;
+                g_gdn_multi_desc_cap[slot] = 0;
+            }
+        }
+        if (g_gdn_multi_chunk_buf && g_gdn_multi_desc_ring[slot]) {
+            uint64_t ssm_addrs[256];
+            rad_mtl_fill_gpu_addrs((const void* const*)ssm_ptrs, ssm_addrs, n_users);
+            uint8_t* dbase = reinterpret_cast<uint8_t*>(g_gdn_multi_desc_ring[slot]);
+            GdnMultiChunkDescHost* cd = reinterpret_cast<GdnMultiChunkDescHost*>(dbase);
+            GdnMultiUserDescHost* ud = reinterpret_cast<GdnMultiUserDescHost*>(dbase + sz_cd);
+            int ci = 0;
+            MtlGdnSaveConvHost sc{};
+            sc.n_users = n_users;
+            sc.conv_dim = conv_dim;
+            rad_mtl_fill_gpu_addrs((const void* const*)conv_ptrs, sc.ptrs, n_users);
+            for (int u = 0; u < n_users; ++u) {
+                int lu = lengths[u];
+                int ou = offsets[u];
+                int ncu = (lu + 31) >> 5;
+                ud[u] = GdnMultiUserDescHost{ssm_addrs[u], ou, lu, ci, ncu};
+                sc.off[u] = (uint16_t)ou;
+                sc.len[u] = (uint16_t)lu;
+                for (int lc = 0; lc < ncu; ++lc) {
+                    int t0 = ou + lc * 32;
+                    int ct = (lu - lc * 32 > 32) ? 32 : (lu - lc * 32);
+                    cd[ci++] = GdnMultiChunkDescHost{t0, ct, ou, lu};
+                }
+            }
+            int qkv_f16 = rad_mtl_consume_f16_out(qkv_raw);
+            int z_f16 = rad_mtl_consume_f16_out(z);
+            int use_out_f16 = (tot_toks >= 512 && n_v_heads == 32 && head_dim == 128 && rad_mtl_has_tp_q4()) ? 1 : 0;
+            const void* scbufs[1] = {qkv_raw};
+            rad_mtl_dispatch_res(
+                s, qkv_f16 ? "mtl_llm_gdn_save_conv_all256_f16" : "mtl_llm_gdn_save_conv_all256",
+                (uint32_t)((conv_dim + 255) / 256), (uint32_t)n_users, 1,
+                256, 1, 1,
+                scbufs, 1, &sc, sizeof(sc),
+                (const void* const*)conv_ptrs, n_users, 1
+            );
+            uint8_t* wbase = reinterpret_cast<uint8_t*>(g_gdn_multi_chunk_buf);
+            void* w_buf = wbase;
+            void* u_buf = wbase + sz_mat;
+            void* q_buf = wbase + sz_mat * 2u;
+            void* k_buf = wbase + sz_mat * 3u;
+            void* m_buf = wbase + sz_mat * 4u;
+            void* dec_buf = wbase + sz_mat * 4u + sz_m;
+            NaxGdnMultiChunkParamsHost pp{n_k_heads, n_v_heads, tot_chunks, n_users, eps < 0.0f ? -eps : eps, 0};
+            const void* b1[13] = {qkv_raw, conv_w, alpha, beta, ssm_a, ssm_dt, cd, w_buf, u_buf, q_buf, k_buf, m_buf, dec_buf};
+            rad_mtl_dispatch(s, qkv_f16 ? "mtl_nax_gdn_chunk32_prep_conv_multi_f16" : "mtl_nax_gdn_chunk32_prep_conv_multi", (uint32_t)tot_chunks, (uint32_t)n_v_heads, 1, 128, 1, 1, b1, 13, &pp, sizeof(pp));
+            NaxGdnMultiChunkParamsHost ps{n_k_heads, sf16 ? -n_v_heads : n_v_heads, tot_chunks, n_users, eps < 0.0f ? -eps : eps, use_out_f16};
+            const void* b2[8] = {w_buf, u_buf, q_buf, k_buf, m_buf, dec_buf, ud, out};
+            rad_mtl_dispatch_res(
+                s, "mtl_nax_gdn_chunk32_state_r32_multi",
+                4, (uint32_t)n_v_heads, (uint32_t)n_users,
+                256, 1, 1,
+                b2, 8, &ps, sizeof(ps),
+                (const void* const*)ssm_ptrs, n_users, 1
+            );
+            int nk = (n_k_heads < 0) ? -n_k_heads : n_k_heads;
+            RadLlmGdnNormHost np{nk, n_v_heads, head_dim, tot_toks, eps};
+            if (use_out_f16) {
+                void* xi8 = nullptr;
+                void* sx = nullptr;
+                if (rad_mtl_alloc_pre_i8(out, 4096, tot_toks, &xi8, &sx)) {
+                    const void* bi[5] = {out, z, ssm_norm, xi8, sx};
+                    rad_mtl_dispatch(s, z_f16 ? "mtl_rad_llm_gdn_norm_gate_i8_ozf16" : "mtl_rad_llm_gdn_norm_gate_i8_of16", (uint32_t)tot_toks, 1, 1, 256, 1, 1, bi, 5, &np, sizeof(np));
+                    return 0;
+                }
+            }
+            const void* b3[3] = {out, z, ssm_norm};
+            rad_mtl_dispatch(s, "mtl_rad_llm_gdn_norm_gate", (uint32_t)n_v_heads, (uint32_t)tot_toks, 1, 32, 1, 1, b3, 3, &np, sizeof(np));
+            return 0;
+        }
     }
     if (n_users >= 2 && max_off < 65535 && max_ku < 65535) {
         MtlGdnAllHost pc{};

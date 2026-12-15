@@ -82,20 +82,20 @@ pub fn extract_content_str(m: &Value) -> String {
 
 pub fn detect_degenerate_cycle<T: Eq>(tokens: &[T]) -> bool {
     let n = tokens.len();
-    if n < 48 {
+    if n < 24 {
         return false;
     }
-    for p in 1..=64usize {
+    for p in 1..=96usize {
         let min_reps = if p == 1 {
-            32
+            24
         } else if p <= 4 {
-            16
+            8
         } else if p <= 8 {
-            10
-        } else if p <= 16 {
             6
-        } else {
+        } else if p <= 16 {
             4
+        } else {
+            3
         };
         let need = p * min_reps;
         if n < need {
@@ -108,6 +108,34 @@ pub fn detect_degenerate_cycle<T: Eq>(tokens: &[T]) -> bool {
         }
     }
     false
+}
+
+pub fn detect_loop_next_token<T: Eq + Copy>(tokens: &[T]) -> Option<T> {
+    let n = tokens.len();
+    if n < 10 {
+        return None;
+    }
+    for p in 1..=32usize {
+        let min_reps = if p == 1 {
+            12
+        } else if p <= 3 {
+            5
+        } else if p <= 8 {
+            3
+        } else {
+            2
+        };
+        let need = p * min_reps;
+        if n < need {
+            continue;
+        }
+        let win = &tokens[n - need..];
+        let pat = &win[need - p..];
+        if win.chunks_exact(p).all(|c| c == pat) {
+            return Some(pat[0]);
+        }
+    }
+    None
 }
 
 pub async fn ping_handler() -> Json<Value> {
@@ -259,14 +287,42 @@ mod tests {
     #[test]
     fn detects_short_and_long_cycles() {
         let mut v = vec![1u32, 2, 3, 4];
-        for _ in 0..16 {
+        for _ in 0..8 {
             v.extend_from_slice(&[10, 20, 30, 40]);
         }
         assert!(detect_degenerate_cycle(&v));
         let mut long_v = Vec::new();
-        for _ in 0..4 {
+        for _ in 0..3 {
             long_v.extend(100u32..149u32);
         }
         assert!(detect_degenerate_cycle(&long_v));
+        let mut sentence_v = vec![999u32, 998];
+        for _ in 0..3 {
+            sentence_v.extend(200u32..235u32);
+        }
+        assert!(detect_degenerate_cycle(&sentence_v));
+        let normal: Vec<u32> = (0u32..120).collect();
+        assert!(!detect_degenerate_cycle(&normal));
+        assert_eq!(detect_loop_next_token(&normal), None);
+    }
+
+    #[test]
+    fn detects_loop_next_token_without_false_positives() {
+        let mut pat4 = vec![1u32, 2];
+        for _ in 0..3 {
+            pat4.extend_from_slice(&[50, 51, 52, 53]);
+        }
+        assert_eq!(detect_loop_next_token(&pat4), Some(50));
+        let mut pat20 = vec![7u32];
+        for _ in 0..2 {
+            pat20.extend(300u32..320u32);
+        }
+        assert_eq!(detect_loop_next_token(&pat20), Some(300));
+        let table = vec![10u32, 11, 10, 11, 10, 11];
+        assert_eq!(detect_loop_next_token(&table), None);
+        let dashes = vec![45u32; 8];
+        assert_eq!(detect_loop_next_token(&dashes), None);
+        let many_dashes = vec![45u32; 12];
+        assert_eq!(detect_loop_next_token(&many_dashes), Some(45));
     }
 }

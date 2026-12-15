@@ -320,6 +320,8 @@ impl StandardLlm {
                 } else {
                     256
                 };
+            } else if cfg!(target_os = "macos") && total_b >= 90 * 1024 * 1024 * 1024 {
+                default_batch = 8192;
             } else if total_b >= 60 * 1024 * 1024 * 1024 {
                 default_batch = 4096;
             } else if total_b >= 28 * 1024 * 1024 * 1024 {
@@ -1063,7 +1065,15 @@ impl StandardLlm {
             gu_pair_done = unsafe { ops_ext::rad_llm_pair_q4_b14(s, mlp.w_gate.w.ptr as *const u8, mlp.w_up.w.ptr as *const u8, x_q8, gate_buf, up_buf, n_ff, n_ff, -(mlp.w_gate.n_in as i32), b as i32) == 0 };
         }
         if !gu_pair_done {
+            #[cfg(target_os = "macos")]
+            if b >= 512 && !mlp.rot_down && act_i != 2 && (n_ff & 255) == 0 && n_ff <= 4096 {
+                unsafe { ops_ext::rad_mtl_expect_f16_out(gate_buf as *const core::ffi::c_void); }
+            }
             mlp.w_gate.matmul_prequant(s, x_q8, x_f32, gate_buf, b)?;
+            #[cfg(target_os = "macos")]
+            if b >= 512 && !mlp.rot_down && act_i != 2 && (n_ff & 255) == 0 && n_ff <= 4096 {
+                unsafe { ops_ext::rad_mtl_expect_f16_out(up_buf as *const core::ffi::c_void); }
+            }
             mlp.w_up.matmul_prequant(s, x_q8, x_f32, up_buf, b)?;
         }
         #[cfg(target_os = "macos")]
@@ -1562,7 +1572,15 @@ impl StandardLlm {
                                 gdn_pair_done = unsafe { ops_ext::rad_llm_pair_q4_b14(s, gdn.wqkv.w.ptr as *const u8, gdn.wgate.w.ptr as *const u8, self.xq_buf.ptr, self.bcx_buf.ptr as *mut f32, self.gdn_z_buf.ptr as *mut f32, gdn.wqkv.n_out as i32, gdn.wgate.n_out as i32, k_arg, b as i32) == 0 };
                             }
                             if !gdn_pair_done {
+                                #[cfg(target_os = "macos")]
+                                if b >= 512 && !gdn.rot_o && gdn.d_conv == 4 {
+                                    unsafe { ops_ext::rad_mtl_expect_f16_out(self.bcx_buf.ptr); }
+                                }
                                 gdn.wqkv.matmul_prequant(s, self.xq_buf.ptr, attn_x_ptr, self.bcx_buf.ptr as *mut f32, b)?;
+                                #[cfg(target_os = "macos")]
+                                if b >= 512 && !gdn.rot_o && gdn.n_v_heads == 32 && gdn.head_dim == 128 {
+                                    unsafe { ops_ext::rad_mtl_expect_f16_out(self.gdn_z_buf.ptr); }
+                                }
                                 gdn.wgate.matmul_prequant(s, self.xq_buf.ptr, attn_x_ptr, self.gdn_z_buf.ptr as *mut f32, b)?;
                             }
                         }
@@ -1619,6 +1637,10 @@ impl StandardLlm {
                         } else {
                             self.attn_out.ptr as *const f32
                         };
+                        #[cfg(target_os = "macos")]
+                        if b >= 512 && hc_bf16_on && self.tp_world <= 1 && self.hc.as_ref().map(|h| h.layers[li].attn.fused_inject).unwrap_or(false) {
+                            unsafe { ops_ext::rad_mtl_expect_f16_out(self.proj_out.ptr); }
+                        }
                         gdn.wo.matmul(s, wo_in, self.xq_buf.ptr, self.proj_out.ptr as *mut f32, b)?;
                     }
                     StdAttn::Gqa(gqa) => {
@@ -1683,6 +1705,10 @@ impl StandardLlm {
                                 qkv_done = unsafe { ops_ext::rad_llm_qkv_q4_b4(s, gqa.wq.w.ptr as *const u8, gqa.wk.w.ptr as *const u8, gqa.wv.w.ptr as *const u8, self.xq_buf.ptr, q_proj_dst, self.k_buf.ptr as *mut f32, self.v_buf.ptr as *mut f32, gqa.wq.n_out as i32, gqa.wk.n_out as i32, k_arg, b as i32) == 0 };
                             }
                             if !qkv_done {
+                                #[cfg(target_os = "macos")]
+                                if b >= 512 && gqa.q_has_gate {
+                                    unsafe { ops_ext::rad_mtl_expect_f16_out(q_proj_dst as *const core::ffi::c_void); }
+                                }
                                 gqa.wq.matmul_prequant(s, self.xq_buf.ptr, attn_x_ptr, q_proj_dst, b)?;
                                 gqa.wk.matmul_prequant(s, self.xq_buf.ptr, attn_x_ptr, self.k_buf.ptr as *mut f32, b)?;
                                 gqa.wv.matmul_prequant(s, self.xq_buf.ptr, attn_x_ptr, self.v_buf.ptr as *mut f32, b)?;

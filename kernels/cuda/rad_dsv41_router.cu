@@ -843,6 +843,73 @@ __global__ void argmax_f16_stage2_k(
     }
 }
 
+__global__ void topk32_f16_k(
+    const half* __restrict__ logits,
+    float* __restrict__ out_vals,
+    int* __restrict__ out_ids,
+    int N
+) {
+    int mr = blockIdx.x;
+    int t = threadIdx.x;
+    const half* lr = logits + (size_t)mr * N;
+    float tv[4] = {-1e30f, -1e30f, -1e30f, -1e30f};
+    int ti[4] = {0, 0, 0, 0};
+    for (int i = t; i < N; i += 256) {
+        float v = __half2float(lr[i]);
+        if (v > tv[3]) {
+            tv[3] = v;
+            ti[3] = i;
+            if (tv[3] > tv[2]) { float fv = tv[2]; int fi = ti[2]; tv[2] = tv[3]; ti[2] = ti[3]; tv[3] = fv; ti[3] = fi; }
+            if (tv[2] > tv[1]) { float fv = tv[1]; int fi = ti[1]; tv[1] = tv[2]; ti[1] = ti[2]; tv[2] = fv; ti[2] = fi; }
+            if (tv[1] > tv[0]) { float fv = tv[0]; int fi = ti[0]; tv[0] = tv[1]; ti[0] = ti[1]; tv[1] = fv; ti[1] = fi; }
+        }
+    }
+    __shared__ float sv[1024];
+    __shared__ int si[1024];
+    __shared__ float rv[256];
+    __shared__ int rs[256];
+    #pragma unroll
+    for (int j = 0; j < 4; ++j) {
+        sv[t * 4 + j] = tv[j];
+        si[t * 4 + j] = ti[j];
+    }
+    __syncthreads();
+    for (int k = 0; k < 32; ++k) {
+        float bv = -1e30f;
+        int bs = 0;
+        #pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            int idx = t + j * 256;
+            float v = sv[idx];
+            if (v > bv) {
+                bv = v;
+                bs = idx;
+            }
+        }
+        rv[t] = bv;
+        rs[t] = bs;
+        __syncthreads();
+        for (int s = 128; s > 0; s >>= 1) {
+            if (t < s) {
+                float ov = rv[t + s];
+                int os = rs[t + s];
+                if (ov > rv[t] || (ov == rv[t] && si[os] < si[rs[t]])) {
+                    rv[t] = ov;
+                    rs[t] = os;
+                }
+            }
+            __syncthreads();
+        }
+        if (t == 0) {
+            int best = rs[0];
+            out_vals[(size_t)mr * 32 + k] = sv[best];
+            out_ids[(size_t)mr * 32 + k] = si[best];
+            sv[best] = -1e30f;
+        }
+        __syncthreads();
+    }
+}
+
 __global__ void add_f16_k(half* __restrict__ dst, const half* __restrict__ src, int N) {
     int i2 = blockIdx.x * blockDim.x + threadIdx.x;
     int n2 = N >> 1;
@@ -1223,6 +1290,18 @@ void rad_cuda_argmax_f16(
     dim3 g1(n_blks, M);
     argmax_f16_stage1_k<<<g1, 256, 0, stream>>>(logits, blk_vals, blk_ids, N, n_blks);
     argmax_f16_stage2_k<<<M, 32, 0, stream>>>(blk_vals, blk_ids, out_val, out_id, n_blks);
+}
+
+void rad_cuda_topk32_f16(
+    const half* logits,
+    float* out_vals,
+    int* out_ids,
+    int M,
+    int N,
+    cudaStream_t stream
+) {
+    if (M <= 0 || N <= 0) return;
+    topk32_f16_k<<<M, 256, 0, stream>>>(logits, out_vals, out_ids, N);
 }
 
 __device__ __forceinline__ void dspark_mma_m16n8k16_f32(

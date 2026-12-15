@@ -69,6 +69,7 @@ struct Xf16Slot {
     void* xh_alt; size_t cap_alt;
     void* xi8; size_t xi8_cap; void* sx; size_t sx_cap;
     void* ext_xi8; void* ext_sx; int i8_valid;
+    int xh_valid; int src_k; int src_b;
 };
 extern "C" int rad_mtl_try_consume_adaln_i8(const float* x, int k, int b, void** out_xi8, void** out_sx);
 extern "C" int rad_mtl_q8_tp_i8_prefill(hipStream_t s, const void* wtp, void* xi8, void* sx, float* y, int n, int k, int b);
@@ -219,18 +220,30 @@ static void* grow_buf_min(void*& ptr, size_t& cap, size_t need, size_t floor_byt
 static void* grow_buf(void*& ptr, size_t& cap, size_t need) {
     return grow_buf_min(ptr, cap, need, 0);
 }
+static const float* g_hc_saved_norm_f32 = nullptr;
+static void* g_hc_saved_norm_h = nullptr;
+
+extern "C" void rad_mtl_save_hc_norm_h(const float* f32_ptr, void* h_ptr) {
+    g_hc_saved_norm_f32 = f32_ptr;
+    g_hc_saved_norm_h = h_ptr;
+}
+
 static void* alloc_xf16_slot(const void* xq, size_t need) {
     constexpr size_t kXf16Floor = 1728ULL * 8192ULL * 2ULL;
     for (int i = 0; i < 16; ++i) {
         if (g_xf16_slots[i].xq == xq) {
-            g_xf16_slots[i].src_f32 = nullptr; g_xf16_slots[i].ext_xi8 = nullptr; g_xf16_slots[i].ext_sx = nullptr; g_xf16_slots[i].i8_valid = 0;
-            return grow_buf_min(g_xf16_slots[i].xh, g_xf16_slots[i].cap, need, kXf16Floor);
+            g_xf16_slots[i].src_f32 = nullptr; g_xf16_slots[i].ext_xi8 = nullptr; g_xf16_slots[i].ext_sx = nullptr; g_xf16_slots[i].i8_valid = 0; g_xf16_slots[i].xh_valid = 0; g_xf16_slots[i].src_k = 0; g_xf16_slots[i].src_b = 0;
+            void* ret = grow_buf_min(g_xf16_slots[i].xh, g_xf16_slots[i].cap, need, kXf16Floor);
+            if (need > 64u && ret == g_hc_saved_norm_h) { g_hc_saved_norm_f32 = nullptr; g_hc_saved_norm_h = nullptr; }
+            return ret;
         }
     }
     int idx = g_xf16_next;
     g_xf16_next = (g_xf16_next + 1) & 15;
-    g_xf16_slots[idx].xq = xq; g_xf16_slots[idx].src_f32 = nullptr; g_xf16_slots[idx].ext_xi8 = nullptr; g_xf16_slots[idx].ext_sx = nullptr; g_xf16_slots[idx].i8_valid = 0;
-    return grow_buf_min(g_xf16_slots[idx].xh, g_xf16_slots[idx].cap, need, kXf16Floor);
+    g_xf16_slots[idx].xq = xq; g_xf16_slots[idx].src_f32 = nullptr; g_xf16_slots[idx].ext_xi8 = nullptr; g_xf16_slots[idx].ext_sx = nullptr; g_xf16_slots[idx].i8_valid = 0; g_xf16_slots[idx].xh_valid = 0; g_xf16_slots[idx].src_k = 0; g_xf16_slots[idx].src_b = 0;
+    void* ret = grow_buf_min(g_xf16_slots[idx].xh, g_xf16_slots[idx].cap, need, kXf16Floor);
+    if (need > 64u && ret == g_hc_saved_norm_h) { g_hc_saved_norm_f32 = nullptr; g_hc_saved_norm_h = nullptr; }
+    return ret;
 }
 static Xf16Slot* find_xf16_slot_entry(const void* xq) {
     for (int i = 0; i < 16; ++i) {
@@ -246,6 +259,65 @@ extern "C" int rad_mtl_flux_f16_out_disabled() { return g_flux_f16_out_disable; 
 extern "C" int rad_mtl_peek_flux_f16_tag(const void* ptr) {
     return (g_flux_f16_tag != nullptr && g_flux_f16_tag == ptr) ? 1 : 0;
 }
+static const void* g_expect_f16_bufs[8] = {};
+static const void* g_active_f16_bufs[16] = {};
+
+extern "C" void rad_mtl_expect_f16_out(const void* dst) {
+    if (!dst) {
+        for (int i = 0; i < 8; ++i) g_expect_f16_bufs[i] = nullptr;
+        return;
+    }
+    for (int i = 0; i < 8; ++i) {
+        if (g_expect_f16_bufs[i] == dst) return;
+    }
+    for (int i = 0; i < 8; ++i) {
+        if (g_expect_f16_bufs[i] == nullptr) { g_expect_f16_bufs[i] = dst; return; }
+    }
+    g_expect_f16_bufs[0] = dst;
+}
+extern "C" int rad_mtl_try_claim_expect_f16(const void* dst) {
+    if (!dst) return 0;
+    for (int i = 0; i < 8; ++i) {
+        if (g_expect_f16_bufs[i] == dst) {
+            g_expect_f16_bufs[i] = nullptr;
+            return 1;
+        }
+    }
+    return 0;
+}
+extern "C" void rad_mtl_mark_f16_out(const void* ptr) {
+    if (!ptr) return;
+    for (int i = 0; i < 16; ++i) {
+        if (g_active_f16_bufs[i] == ptr) return;
+    }
+    for (int i = 0; i < 16; ++i) {
+        if (g_active_f16_bufs[i] == nullptr) { g_active_f16_bufs[i] = ptr; return; }
+    }
+    g_active_f16_bufs[0] = ptr;
+}
+extern "C" void rad_mtl_clear_f16_out(const void* ptr) {
+    if (!ptr) return;
+    for (int i = 0; i < 16; ++i) {
+        if (g_active_f16_bufs[i] == ptr) g_active_f16_bufs[i] = nullptr;
+    }
+}
+extern "C" int rad_mtl_consume_f16_out(const void* ptr) {
+    if (!ptr) return 0;
+    for (int i = 0; i < 16; ++i) {
+        if (g_active_f16_bufs[i] == ptr) {
+            g_active_f16_bufs[i] = nullptr;
+            return 1;
+        }
+    }
+    return 0;
+}
+extern "C" int rad_mtl_peek_f16_out(const void* ptr) {
+    if (!ptr) return 0;
+    for (int i = 0; i < 16; ++i) {
+        if (g_active_f16_bufs[i] == ptr) return 1;
+    }
+    return 0;
+}
 extern "C" int rad_mtl_consume_flux_f16_tag(const void* ptr) {
     if (g_flux_f16_tag != nullptr && g_flux_f16_tag == ptr) { g_flux_f16_tag = nullptr; return 1; }
     return 0;
@@ -259,6 +331,57 @@ extern "C" int rad_mtl_alloc_xf16_i8_slot(const void* xq, int k, int b, void** o
     void* sx = grow_buf(slot->sx, slot->sx_cap, m_pad * 4u);
     slot->i8_valid = 1;
     *out_xi8 = xi8; *out_sx = sx;
+    return 1;
+}
+static const void* g_pre_i8_f32_tag = nullptr;
+static void* g_pre_i8_buf = nullptr;
+static size_t g_pre_i8_cap = 0;
+static void* g_pre_sx_buf = nullptr;
+static size_t g_pre_sx_cap = 0;
+static int g_pre_i8_k = 0;
+static int g_pre_i8_b = 0;
+
+extern "C" int rad_mtl_alloc_pre_i8(const float* f32_tag, int k, int b, void** out_xi8, void** out_sx) {
+    if (!rad_mtl_has_nax() || !f32_tag || b < 2 || (k & 63) != 0) return 0;
+    size_t m_pad = (size_t)((b + 127) & ~127);
+    void* xi8 = grow_buf(g_pre_i8_buf, g_pre_i8_cap, m_pad * (size_t)k);
+    void* sx = grow_buf(g_pre_sx_buf, g_pre_sx_cap, m_pad * 4u);
+    if (!xi8 || !sx) return 0;
+    g_pre_i8_f32_tag = f32_tag;
+    g_pre_i8_k = k;
+    g_pre_i8_b = b;
+    *out_xi8 = xi8;
+    *out_sx = sx;
+    return 1;
+}
+extern "C" int rad_mtl_ensure_xf16_i8_slot(hipStream_t s, const void* xq, int k, int b, void** out_xi8, void** out_sx) {
+    Xf16Slot* slot = find_xf16_slot_entry(xq);
+    if (!slot) return 0;
+    if (slot->i8_valid) {
+        *out_xi8 = slot->ext_xi8 ? slot->ext_xi8 : slot->xi8;
+        *out_sx = slot->ext_sx ? slot->ext_sx : slot->sx;
+        return (*out_xi8 && *out_sx) ? 1 : 0;
+    }
+    if (!slot->xh && !slot->src_f32) return 0;
+    size_t m_pad = (size_t)((b + 127) & ~127);
+    void* xi8 = grow_buf(slot->xi8, slot->xi8_cap, m_pad * (size_t)k);
+    void* sx = grow_buf(slot->sx, slot->sx_cap, m_pad * 4u);
+    if (!xi8 || !sx) return 0;
+    GemmParams qp{0, k, b, 1.0f};
+    if (slot->xh && slot->xh_valid) {
+        const void* qbufs[3] = {slot->xh, xi8, sx};
+        rad_mtl_dispatch(s, "mtl_nax_f16_to_i8_row", (uint32_t)b, 1, 1, 256, 1, 1, qbufs, 3, &qp, sizeof(qp));
+    } else if (slot->src_f32) {
+        const void* qbufs[3] = {slot->src_f32, xi8, sx};
+        rad_mtl_dispatch(s, "mtl_nax_f32_to_i8_row", (uint32_t)b, 1, 1, 256, 1, 1, qbufs, 3, &qp, sizeof(qp));
+    } else {
+        return 0;
+    }
+    slot->ext_xi8 = nullptr;
+    slot->ext_sx = nullptr;
+    slot->i8_valid = 1;
+    *out_xi8 = xi8;
+    *out_sx = sx;
     return 1;
 }
 extern "C" int rad_mtl_get_xf16_i8_slot(const void* xq, void** out_xi8, void** out_sx) {
@@ -283,13 +406,33 @@ static void* find_xf16_slot(const void* xq) {
 }
 extern "C" void* rad_mtl_alloc_xf16_slot(const void* xq, size_t need) { return alloc_xf16_slot(xq, need); }
 extern "C" void* rad_mtl_find_xf16_slot(const void* xq) { return find_xf16_slot(xq); }
-extern "C" void* rad_mtl_find_xf16_by_f32(const float* x) {
+static void* find_xf16_for_f32_exact(const float* x, int k, int b) {
     if (!x) return nullptr;
     for (int i = 0; i < 16; ++i) {
-        if (g_xf16_slots[i].src_f32 == x && g_xf16_slots[i].xh != nullptr && !g_xf16_slots[i].i8_valid) {
+        if (g_xf16_slots[i].src_f32 == x && g_xf16_slots[i].xh != nullptr && g_xf16_slots[i].xh_valid != 0 && g_xf16_slots[i].src_k == k && g_xf16_slots[i].src_b == b) {
             return g_xf16_slots[i].xh;
         }
     }
+    return nullptr;
+}
+extern "C" void rad_mtl_invalidate_f32_slot(const float* x) {
+    if (!x) return;
+    if (g_hc_saved_norm_f32 == x) { g_hc_saved_norm_f32 = nullptr; g_hc_saved_norm_h = nullptr; }
+    for (int i = 0; i < 16; ++i) {
+        if (g_xf16_slots[i].src_f32 == x) {
+            g_xf16_slots[i].src_f32 = nullptr;
+            g_xf16_slots[i].xh_valid = 0;
+        }
+    }
+}
+extern "C" void* rad_mtl_find_xf16_by_f32(const float* x) {
+    if (!x) return nullptr;
+    for (int i = 0; i < 16; ++i) {
+        if (g_xf16_slots[i].src_f32 == x && g_xf16_slots[i].xh != nullptr && g_xf16_slots[i].xh_valid != 0) {
+            return g_xf16_slots[i].xh;
+        }
+    }
+    if (g_hc_saved_norm_f32 == x && g_hc_saved_norm_h != nullptr) return g_hc_saved_norm_h;
     return nullptr;
 }
 extern "C" int rad_mtl_is_tp_q4(const void* w) { return g_tp_q4.count(w) > 0 ? 1 : 0; }
@@ -304,6 +447,9 @@ extern "C" void rad_mtl_invalidate_xf16(const void* xq) {
         if (g_xf16_slots[i].xq == xq) {
             g_xf16_slots[i].xq = nullptr;
             g_xf16_slots[i].src_f32 = nullptr;
+            g_xf16_slots[i].xh_valid = 0;
+            g_xf16_slots[i].src_k = 0;
+            g_xf16_slots[i].src_b = 0;
         }
     }
 }
@@ -311,6 +457,8 @@ extern "C" void* rad_mtl_alloc_xf16_for_f32(const void* xq, const float* x, int 
     if (!rad_mtl_has_nax() || xq == nullptr || b < 2 || (k & 31) != 0) return nullptr;
     void* xh = alloc_xf16_slot(xq, (size_t)(b + 64) * (size_t)k * 2u);
     if (x != nullptr) set_xf32_slot(xq, x);
+    Xf16Slot* slot = find_xf16_slot_entry(xq);
+    if (slot != nullptr) { slot->xh_valid = 1; slot->src_k = k; slot->src_b = b; }
     return xh;
 }
 extern "C" void* rad_mtl_swap_xf16_for_f32(const void* xq, const float* expected_prev_f32, const float* new_f32, int k, int b, void** out_prev_xh) {
@@ -328,6 +476,7 @@ extern "C" void* rad_mtl_swap_xf16_for_f32(const void* xq, const float* expected
             slot->xh_alt = tmp_p; slot->cap_alt = tmp_c;
             slot->src_f32 = new_f32;
             slot->ext_xi8 = nullptr; slot->ext_sx = nullptr; slot->i8_valid = 0;
+            slot->xh_valid = 1; slot->src_k = k; slot->src_b = b;
             return slot->xh;
         }
     }
@@ -339,6 +488,8 @@ extern "C" void rad_mtl_set_xf16_from_f32(hipStream_t s, const float* x, const v
         size_t n = (size_t)b * (size_t)k;
         void* xh = alloc_xf16_slot(xq, (size_t)(b + 64) * (size_t)k * 2u);
         set_xf32_slot(xq, x);
+        Xf16Slot* slot = find_xf16_slot_entry(xq);
+        if (slot != nullptr) { slot->xh_valid = 1; slot->src_k = k; slot->src_b = b; }
         NaxF16CastParams cp{(uint64_t)n};
         const void* cbufs[2] = {x, xh};
         rad_mtl_dispatch(s, "mtl_nax_f32_to_f16", (uint32_t)((n + 1023u) / 1024u), 1, 1, 256, 1, 1, cbufs, 2, &cp, sizeof(cp));
@@ -388,7 +539,10 @@ static void ensure_slot_i8(hipStream_t s, Xf16Slot* slot, void* xh, int k, int b
         void* xi8 = grow_buf(slot->xi8, slot->xi8_cap, m_pad * (size_t)k);
         void* sx = grow_buf(slot->sx, slot->sx_cap, m_pad * 4u);
         GemmParams qp{0, k, b, 1.0f};
-        if (slot->src_f32 != nullptr) {
+        if (xh != nullptr && slot->xh_valid) {
+            const void* qxbufs[3] = {xh, xi8, sx};
+            rad_mtl_dispatch(s, "mtl_nax_f16_to_i8_row", (uint32_t)b, 1, 1, 256, 1, 1, qxbufs, 3, &qp, sizeof(qp));
+        } else if (slot->src_f32 != nullptr) {
             const void* qxbufs[3] = {slot->src_f32, xi8, sx};
             rad_mtl_dispatch(s, "mtl_nax_f32_to_i8_row", (uint32_t)b, 1, 1, 256, 1, 1, qxbufs, 3, &qp, sizeof(qp));
         } else {
@@ -481,6 +635,13 @@ int rad_quantize_q8_1(hipStream_t s, const float* x, void* y, int k, int b) {
     if ((g_flux_i8_mode > 0 || (g_flux_i8_mode < 0 && prefill_i8_enabled() && b >= 512 && (k & 127) == 0)) && rad_mtl_has_nax() && b >= 128 && (k & 63) == 0 && rad_mtl_has_tp_q4()) {
         void* exi8 = nullptr;
         void* esx = nullptr;
+        if (g_pre_i8_f32_tag != nullptr && g_pre_i8_f32_tag == x && g_pre_i8_k == k && g_pre_i8_b == b && g_pre_i8_buf && g_pre_sx_buf) {
+            g_pre_i8_f32_tag = nullptr;
+            alloc_xf16_slot(y, 64u);
+            Xf16Slot* slot = find_xf16_slot_entry(y);
+            if (slot != nullptr) { slot->ext_xi8 = g_pre_i8_buf; slot->ext_sx = g_pre_sx_buf; slot->i8_valid = 1; return 0; }
+        }
+        g_pre_i8_f32_tag = nullptr;
         if (g_flux_i8_mode > 0 && rad_mtl_try_consume_adaln_i8(x, k, b, &exi8, &esx)) {
             alloc_xf16_slot(y, 64u);
             Xf16Slot* slot = find_xf16_slot_entry(y);
@@ -500,6 +661,8 @@ int rad_quantize_q8_1(hipStream_t s, const float* x, void* y, int k, int b) {
         size_t n = (size_t)b * (size_t)k;
         void* xh = alloc_xf16_slot(y, (size_t)(b + 64) * (size_t)k * 2u);
         set_xf32_slot(y, x);
+        Xf16Slot* slot = find_xf16_slot_entry(y);
+        if (slot != nullptr) { slot->xh_valid = 1; slot->src_k = k; slot->src_b = b; }
         NaxF16CastParams cp{(uint64_t)n};
         const void* cbufs[2] = {x, xh};
         rad_mtl_dispatch(s, "mtl_nax_f32_to_f16", (uint32_t)((n + 1023u) / 1024u), 1, 1, 256, 1, 1, cbufs, 2, &cp, sizeof(cp));
@@ -591,10 +754,13 @@ int rad_gemm_f32(hipStream_t s, const float* w, const float* x, float* y, int n,
     if (b >= 17 && rad_mtl_has_nax() && (k & 63) == 0) {
         size_t nx = (size_t)b * (size_t)k;
         size_t nw = (size_t)n * (size_t)k;
-        void* xh = grow_buf(g_tmp_xh, g_tmp_xh_cap, (size_t)(b + 64) * (size_t)k * 2u);
-        NaxF16CastParams cpx{(uint64_t)nx};
-        const void* bx[2] = {x, xh};
-        rad_mtl_dispatch(s, "mtl_nax_f32_to_f16", (uint32_t)((nx + 1023u) / 1024u), 1, 1, 256, 1, 1, bx, 2, &cpx, sizeof(cpx));
+        void* xh = find_xf16_for_f32_exact(x, k, b);
+        if (!xh) {
+            xh = grow_buf(g_tmp_xh, g_tmp_xh_cap, (size_t)(b + 64) * (size_t)k * 2u);
+            NaxF16CastParams cpx{(uint64_t)nx};
+            const void* bx[2] = {x, xh};
+            rad_mtl_dispatch(s, "mtl_nax_f32_to_f16", (uint32_t)((nx + 1023u) / 1024u), 1, 1, 256, 1, 1, bx, 2, &cpx, sizeof(cpx));
+        }
         void* wh = get_cached_w_f16(w, nw);
         const void* mbufs[3] = {wh, xh, y};
         if (n <= 32 || (n <= 256 && b <= 512)) {
@@ -629,10 +795,13 @@ int rad_gemm_bf16(hipStream_t s, const uint16_t* w, const float* x, float* y, in
     if (b >= 17 && rad_mtl_has_nax() && (k & 63) == 0) {
         size_t nx = (size_t)b * (size_t)k;
         size_t nw = (size_t)n * (size_t)k;
-        void* xh = grow_buf(g_tmp_xh, g_tmp_xh_cap, (size_t)(b + 64) * (size_t)k * 2u);
-        NaxF16CastParams cpx{(uint64_t)nx};
-        const void* bx[2] = {x, xh};
-        rad_mtl_dispatch(s, "mtl_nax_f32_to_f16", (uint32_t)((nx + 1023u) / 1024u), 1, 1, 256, 1, 1, bx, 2, &cpx, sizeof(cpx));
+        void* xh = find_xf16_for_f32_exact(x, k, b);
+        if (!xh) {
+            xh = grow_buf(g_tmp_xh, g_tmp_xh_cap, (size_t)(b + 64) * (size_t)k * 2u);
+            NaxF16CastParams cpx{(uint64_t)nx};
+            const void* bx[2] = {x, xh};
+            rad_mtl_dispatch(s, "mtl_nax_f32_to_f16", (uint32_t)((nx + 1023u) / 1024u), 1, 1, 256, 1, 1, bx, 2, &cpx, sizeof(cpx));
+        }
         void* wh = get_cached_bf16_w_f16(w, nw);
         const void* mbufs[3] = {wh, xh, y};
         if (n <= 32 || (n <= 256 && b <= 512)) {
@@ -686,6 +855,8 @@ int rad_gemv_nvfp4(hipStream_t s, const uint8_t* w, const float* x, float* y, in
     return 0;
 }
 int rad_gemm_q4_0_sudot4(hipStream_t s, const uint8_t* w, const void* xq, float* y, int n, int k, int b) {
+    bool want_f16_out = (rad_mtl_try_claim_expect_f16(y) != 0);
+    rad_mtl_clear_f16_out(y);
     const void* bufs[3] = {w, xq, y};
     GemmParams p{n, k, b, 1.0f};
     if (g_tp_q4.count(w) > 0 && rad_mtl_has_nax() && (k & 31) == 0) {
@@ -720,15 +891,17 @@ int rad_gemm_q4_0_sudot4(hipStream_t s, const uint8_t* w, const void* xq, float*
                         rad_mtl_dispatch(s, "mtl_nax_q4_0_tp_dequant_i8", cdiv(n, 32), 1, 1, 128, 1, 1, qwbufs, 3, &p, sizeof(p));
                     }
                     const void* ibufs[5] = {wi8, xi8_p, y, sw, sx_p};
-                    if (!g_flux_f16_out_disable && g_flux_i8_mode > 0 && n >= 16384 && b >= 256 && (n & 127) == 0 && (k & 127) == 0) {
+                    if (want_f16_out && (n & 255) == 0 && n >= 512 && b >= 512 && (n <= 32768 || g_flux_i8_mode > 0)) {
+                        uint32_t gx = (n >= 4096) ? cdiv(n, 256) : cdiv(b, 64), gy = (n >= 4096) ? cdiv(b, 64) : cdiv(n, 256);
+                        rad_mtl_dispatch(s, "mtl_nax_gemm_i8_64x256_8sg_dyn_f16", gx, gy, 1, 256, 1, 1, ibufs, 5, &p, sizeof(p));
+                        rad_mtl_mark_f16_out(y);
+                    } else if (!g_flux_f16_out_disable && g_flux_i8_mode > 0 && n >= 16384 && b >= 256 && (n & 127) == 0 && (k & 127) == 0) {
                         g_flux_f16_tag = y;
                         if (b >= 2048) rad_mtl_dispatch(s, "mtl_nax_gemm_i8_128x128_8sg_dyn_f16", 16, cdiv((int)(cdiv(n, 128) * cdiv(b, 128)), 16), 1, 256, 1, 1, ibufs, 5, &p, sizeof(p));
                         else rad_mtl_dispatch(s, "mtl_nax_gemm_i8_64x128_4sg_dyn_f16", cdiv(n, 128), cdiv(b, 64), 1, 128, 1, 1, ibufs, 5, &p, sizeof(p));
                     } else if (!g_flux_f16_out_disable && g_flux_i8_mode > 0 && n >= 16384 && b >= 256 && (k & 127) == 0) {
                         g_flux_f16_tag = y;
                         rad_mtl_dispatch(s, "mtl_nax_gemm_i8_128x64_f16", 16, cdiv((int)(cdiv(n, 64) * cdiv(b, 128)), 16), 1, 128, 1, 1, ibufs, 5, &p, sizeof(p));
-                    } else if ((n & 127) == 0 && b >= 1024 && (k & 127) == 0 && (n >= 2048 || g_flux_i8_mode > 0)) {
-                        rad_mtl_dispatch(s, "mtl_nax_gemm_i8_128x128_8sg_dyn", 16, cdiv((int)(cdiv(n, 128) * cdiv(b, 128)), 16), 1, 256, 1, 1, ibufs, 5, &p, sizeof(p));
                     } else if ((n & 127) == 0 && b >= 256 && (n <= 32768 || g_flux_i8_mode > 0)) {
                         uint32_t gx = (n >= 4096) ? cdiv(n, 128) : cdiv(b, 64), gy = (n >= 4096) ? cdiv(b, 64) : cdiv(n, 128);
                         rad_mtl_dispatch(s, "mtl_nax_gemm_i8_64x128_4sg_dyn", gx, gy, 1, 128, 1, 1, ibufs, 5, &p, sizeof(p));

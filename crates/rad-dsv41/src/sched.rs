@@ -15,6 +15,7 @@ struct SlotCache {
     seq: Vec<i32>,
     img_sigs: Vec<(usize, usize, u64)>,
     last_used: u64,
+    dsa_valid: bool,
 }
 
 impl SlotCache {
@@ -23,6 +24,7 @@ impl SlotCache {
             seq: Vec::new(),
             img_sigs: Vec::new(),
             last_used: 0,
+            dsa_valid: false,
         }
     }
 }
@@ -42,6 +44,9 @@ struct ActiveReq<'a> {
     pos: usize,
     mtp_synced: bool,
     exclusive: bool,
+    dsa_valid: bool,
+    seed: u64,
+    extra_think_closes: u8,
     job: ServeJob,
     prompt_n: usize,
     cached_n: usize,
@@ -203,12 +208,14 @@ fn finish_req(
         for c in slot_caches.iter_mut().skip(1) {
             c.seq.clear();
             c.img_sigs.clear();
+            c.dsa_valid = false;
         }
     }
     if req.slot < slot_caches.len() {
         slot_caches[req.slot].seq = req.history;
         slot_caches[req.slot].img_sigs = req.img_sigs;
         slot_caches[req.slot].last_used = *tick;
+        slot_caches[req.slot].dsa_valid = req.dsa_valid;
     }
     let _ = req.job.tx.send(ServeEvent::Done {
         prompt_n: req.prompt_n,
@@ -218,30 +225,99 @@ fn finish_req(
     });
 }
 
+const LONG_SLOT_THRESHOLD: usize = 4096;
+
+pub(crate) fn pick_slot_for_job_inner(
+    prompt_len: usize,
+    slot_lcps: &[usize],
+    slot_seq_lens: &[usize],
+    slot_last_used: &[u64],
+    busy: &[bool],
+    solo_start: bool,
+) -> Option<usize> {
+    let mut best_hit: Option<(usize, usize, u64)> = None;
+    for (s, &is_busy) in busy.iter().enumerate() {
+        if is_busy {
+            continue;
+        }
+        let lcp = slot_lcps[s];
+        if lcp > 0 {
+            let lu = slot_last_used[s];
+            let better = match best_hit {
+                None => true,
+                Some((bs, blcp, blu)) => {
+                    lcp > blcp || (lcp == blcp && ((s == 0 && bs != 0) || (s != 0 && bs != 0 && lu > blu)))
+                }
+            };
+            if better {
+                best_hit = Some((s, lcp, lu));
+            }
+        }
+    }
+    if let Some((s, _, _)) = best_hit {
+        return Some(s);
+    }
+
+    let slot0_free = !busy.first().copied().unwrap_or(true);
+    let slot0_long = slot_seq_lens.first().copied().unwrap_or(0) >= LONG_SLOT_THRESHOLD;
+    let is_long = prompt_len >= LONG_SLOT_THRESHOLD;
+
+    if is_long && slot0_free {
+        return Some(0);
+    }
+    if !is_long && slot0_long {
+        let mut best_non0: Option<(usize, u64)> = None;
+        for (s, &is_busy) in busy.iter().enumerate().skip(1) {
+            if is_busy {
+                continue;
+            }
+            let lu = slot_last_used[s];
+            if best_non0.map(|(_, blu)| lu < blu).unwrap_or(true) {
+                best_non0 = Some((s, lu));
+            }
+        }
+        if let Some((s, _)) = best_non0 {
+            return Some(s);
+        }
+    }
+    if solo_start && slot0_free {
+        return Some(0);
+    }
+
+    let mut best_lru: Option<(usize, u64)> = None;
+    for (s, &is_busy) in busy.iter().enumerate() {
+        if is_busy {
+            continue;
+        }
+        let lu = slot_last_used[s];
+        if best_lru.map(|(_, blu)| lu < blu).unwrap_or(true) {
+            best_lru = Some((s, lu));
+        }
+    }
+    best_lru.map(|(s, _)| s)
+}
+
 fn pick_slot_for_job(
     pj: &PreparedJob,
     busy: &[bool],
     slot_caches: &[SlotCache],
     solo_start: bool,
 ) -> Option<usize> {
-    let mut best_slot = None;
-    let mut best_lcp = 0usize;
-    let mut best_lru = u64::MAX;
-    for (s, &is_busy) in busy.iter().enumerate() {
-        if is_busy {
-            continue;
-        }
-        let lcp = compute_lcp(&slot_caches[s].seq, &slot_caches[s].img_sigs, &pj.p_ids, &pj.img_sigs);
-        if best_slot.is_none()
-            || lcp > best_lcp
-            || (lcp == best_lcp && ((solo_start && lcp == 0 && s == 0) || (lcp == 0 && slot_caches[s].last_used < best_lru)))
-        {
-            best_slot = Some(s);
-            best_lcp = lcp;
-            best_lru = slot_caches[s].last_used;
-        }
+    let n = busy.len();
+    let mut lcps = Vec::with_capacity(n);
+    let mut lens = Vec::with_capacity(n);
+    let mut lus = Vec::with_capacity(n);
+    for s in 0..n {
+        let lcp = if busy[s] {
+            0
+        } else {
+            compute_lcp(&slot_caches[s].seq, &slot_caches[s].img_sigs, &pj.p_ids, &pj.img_sigs)
+        };
+        lcps.push(lcp);
+        lens.push(slot_caches[s].seq.len());
+        lus.push(slot_caches[s].last_used);
     }
-    best_slot
+    pick_slot_for_job_inner(pj.p_ids.len(), &lcps, &lens, &lus, busy, solo_start)
 }
 
 fn build_active_req<'a>(
@@ -254,6 +330,8 @@ fn build_active_req<'a>(
     first_tok: i32,
     exclusive: bool,
     mtp_synced: bool,
+    dsa_valid: bool,
+    seed: u64,
     eos: i32,
     think_close_id: Option<i32>,
     tok: &'a Tokenizer,
@@ -290,6 +368,9 @@ fn build_active_req<'a>(
         pos: new_pos,
         mtp_synced,
         exclusive,
+        dsa_valid,
+        seed,
+        extra_think_closes: 0,
         job: pj.job,
         prompt_n,
         cached_n: lcp,
@@ -470,6 +551,7 @@ pub fn run_scheduler_loop(
                                 metrics.ttft_count.fetch_add(1, Ordering::Relaxed);
                                 let new_pos = pj.p_ids.len();
                                 metrics.kv_pos.store(new_pos as u64, Ordering::Relaxed);
+                                let req_seed = pj.job.sampling.seed.unwrap_or_else(|| tick.wrapping_add((u + 1) as u64).wrapping_mul(0x9e3779b97f4a7c15));
                                 let (req, done_reason) = build_active_req(
                                     pj,
                                     chosen,
@@ -480,6 +562,8 @@ pub fn run_scheduler_loop(
                                     first_toks[u],
                                     false,
                                     has_mtp,
+                                    false,
+                                    req_seed,
                                     eos,
                                     think_close_id,
                                     &tok,
@@ -503,6 +587,7 @@ pub fn run_scheduler_loop(
                             for (pj, chosen, _, _) in batch {
                                 slot_caches[chosen].seq.clear();
                                 slot_caches[chosen].img_sigs.clear();
+                                slot_caches[chosen].dsa_valid = false;
                                 metrics.requests_active.fetch_sub(1, Ordering::Relaxed);
                                 let _ = pj.job.tx.send(ServeEvent::Error(msg.clone()));
                             }
@@ -533,7 +618,16 @@ pub fn run_scheduler_loop(
                 &pj.p_ids,
                 &pj.img_sigs,
             );
-            let lcp = raw_lcp.min(ctx_limit.saturating_sub(2));
+            let mut lcp = raw_lcp.min(ctx_limit.saturating_sub(2));
+            if lcp > 0 && !slot_caches[chosen_slot].dsa_valid && pj.p_ids.len() >= LONG_SLOT_THRESHOLD && lcp < LONG_SLOT_THRESHOLD {
+                lcp = 0;
+            }
+            let dsa_valid = if lcp == 0 {
+                true
+            } else {
+                slot_caches[chosen_slot].dsa_valid
+            };
+            let req_seed = pj.job.sampling.seed.unwrap_or_else(|| tick.wrapping_add(1).wrapping_mul(0x9e3779b97f4a7c15));
             let prompt_n = pj.p_ids.len();
             metrics.requests_active.fetch_add(1, Ordering::Relaxed);
             metrics.prompt_tokens.fetch_add(prompt_n as u64, Ordering::Relaxed);
@@ -542,20 +636,21 @@ pub fn run_scheduler_loop(
                 metrics.prefix_cache_hits.fetch_add(1, Ordering::Relaxed);
                 metrics.cached_prompt_tokens.fetch_add(lcp as u64, Ordering::Relaxed);
             }
-            let _ = eng.set_kv_slot_synced(base, ctx_limit, &mut comm);
+            let _ = eng.set_kv_slot_synced_dsa(base, ctx_limit, dsa_valid, &mut comm);
             let _ = eng.set_pos_synced(lcp, 0, &mut comm);
             let need_vis = pj.vis_spans.iter().any(|&(s, _, l)| s + l > lcp);
             if need_vis {
                 if let Err(e) = send_vision_spans(&mut eng, &mut comm, pj.vis_spans.clone(), &pj.vis_bytes) {
                     slot_caches[chosen_slot].seq.clear();
                     slot_caches[chosen_slot].img_sigs.clear();
+                    slot_caches[chosen_slot].dsa_valid = false;
                     metrics.requests_active.fetch_sub(1, Ordering::Relaxed);
                     let _ = pj.job.tx.send(ServeEvent::Error(format!("{e}")));
                     continue;
                 }
             }
             let t_pre = Instant::now();
-            let pre_res = eng.prefill_tokens(&pj.p_ids[lcp..], &mut comm);
+            let pre_res = eng.prefill_tokens_sampled(&pj.p_ids[lcp..], &pj.job.sampling, req_seed, &mut comm);
             if need_vis {
                 let _ = send_vision_spans(&mut eng, &mut comm, Vec::new(), &[]);
             }
@@ -564,6 +659,7 @@ pub fn run_scheduler_loop(
                 Err(e) => {
                     slot_caches[chosen_slot].seq.clear();
                     slot_caches[chosen_slot].img_sigs.clear();
+                    slot_caches[chosen_slot].dsa_valid = false;
                     metrics.requests_active.fetch_sub(1, Ordering::Relaxed);
                     let _ = pj.job.tx.send(ServeEvent::Error(format!("{e}")));
                     continue;
@@ -583,6 +679,8 @@ pub fn run_scheduler_loop(
                 first_tok,
                 exclusive,
                 eng.mtp.is_some(),
+                dsa_valid,
+                req_seed,
                 eos,
                 think_close_id,
                 &tok,
@@ -607,19 +705,27 @@ pub fn run_scheduler_loop(
             continue;
         }
 
-        if active.len() == 1 && active[0].slot == 0 && active[0].mtp_synced {
+        if active.len() == 1 && active[0].mtp_synced {
             let req = &mut active[0];
-            if !req.exclusive {
+            if req.slot == 0 && !req.exclusive {
                 req.exclusive = true;
                 req.ctx_limit = eng.max_ctx;
             }
-            if eng.kv_slot_base != 0 || eng.kv_slot_ctx != req.ctx_limit {
-                let _ = eng.set_kv_slot_synced(0, req.ctx_limit, &mut comm);
+            if eng.kv_slot_base != req.base || eng.kv_slot_ctx != req.ctx_limit || eng.dsa_slot_valid != req.dsa_valid {
+                let _ = eng.set_kv_slot_synced_dsa(req.base, req.ctx_limit, req.dsa_valid, &mut comm);
             }
             if eng.pos != req.pos {
                 let _ = eng.set_pos_synced(req.pos, eng.mtp.as_ref().map(|m| m.last_ctx_row).unwrap_or(0), &mut comm);
             }
-            let res = eng.step_speculative(&req.history, req.next_tok, &mut comm);
+            let res = eng.step_speculative_sampled(
+                &req.history,
+                &req.gen_ids,
+                req.cycle_start,
+                req.next_tok,
+                &req.job.sampling,
+                req.seed,
+                &mut comm,
+            );
             req.history.push(req.next_tok);
             req.pos = eng.pos;
             metrics.kv_pos.store(req.pos as u64, Ordering::Relaxed);
@@ -639,18 +745,29 @@ pub fn run_scheduler_loop(
                             done_reason = Some(if a == eos || req.job.tx.is_closed() { "stop" } else { "length" });
                             break;
                         }
-                        if think_close_id == Some(a) && !req.closed_think {
-                            req.closed_think = true;
-                            req.cycle_start = req.gen_ids.len() + 1;
+                        let mut skip_emit = false;
+                        if think_close_id == Some(a) {
+                            if !req.closed_think {
+                                req.closed_think = true;
+                                req.cycle_start = req.gen_ids.len() + 1;
+                            } else {
+                                req.extra_think_closes = req.extra_think_closes.saturating_add(1);
+                                skip_emit = true;
+                            }
                         }
                         req.gen_ids.push(a as u32);
                         metrics.generated_tokens.fetch_add(1, Ordering::Relaxed);
                         req.history.push(a);
-                        if let Ok(Some(delta)) = req.dec_stream.step(a as u32) {
-                            if !delta.is_empty() && req.job.tx.send(ServeEvent::Token(delta)).is_err() {
-                                done_reason = Some("stop");
-                                break;
+                        if !skip_emit {
+                            if let Ok(Some(delta)) = req.dec_stream.step(a as u32) {
+                                if !delta.is_empty() && req.job.tx.send(ServeEvent::Token(delta)).is_err() {
+                                    done_reason = Some("stop");
+                                    break;
+                                }
                             }
+                        } else if req.extra_think_closes >= 2 {
+                            done_reason = Some("stop");
+                            break;
                         }
                     }
                     if done_reason.is_none() {
@@ -666,6 +783,7 @@ pub fn run_scheduler_loop(
                                             let _ = req.job.tx.send(ServeEvent::Token(delta));
                                         }
                                     }
+                                    eng.last_acc = 0;
                                     req.next_tok = tc_id;
                                 } else {
                                     done_reason = Some("stop");
@@ -678,16 +796,26 @@ pub fn run_scheduler_loop(
                         } else if req.gen_ids.len() >= req.job.max_tokens || req.pos + 1 >= req.ctx_limit {
                             done_reason = Some("length");
                         } else {
-                            if think_close_id == Some(last) && !req.closed_think {
-                                req.closed_think = true;
-                                req.cycle_start = req.gen_ids.len() + 1;
+                            let mut skip_emit = false;
+                            if think_close_id == Some(last) {
+                                if !req.closed_think {
+                                    req.closed_think = true;
+                                    req.cycle_start = req.gen_ids.len() + 1;
+                                } else {
+                                    req.extra_think_closes = req.extra_think_closes.saturating_add(1);
+                                    skip_emit = true;
+                                }
                             }
                             req.gen_ids.push(last as u32);
                             metrics.generated_tokens.fetch_add(1, Ordering::Relaxed);
-                            if let Ok(Some(delta)) = req.dec_stream.step(last as u32) {
-                                if !delta.is_empty() && req.job.tx.send(ServeEvent::Token(delta)).is_err() {
-                                    done_reason = Some("stop");
+                            if !skip_emit {
+                                if let Ok(Some(delta)) = req.dec_stream.step(last as u32) {
+                                    if !delta.is_empty() && req.job.tx.send(ServeEvent::Token(delta)).is_err() {
+                                        done_reason = Some("stop");
+                                    }
                                 }
+                            } else if req.extra_think_closes >= 2 {
+                                done_reason = Some("stop");
                             }
                             req.next_tok = last;
                             if done_reason.is_none() && req.gen_ids.len() >= req.job.max_tokens {
@@ -788,6 +916,7 @@ pub fn run_scheduler_loop(
             let mut tot_drafted = 0u64;
             let mut tot_accepted = 0u64;
             for (u, r) in active.iter_mut().enumerate() {
+                r.dsa_valid = false;
                 let rem_emit = r.job.max_tokens.saturating_sub(r.gen_ids.len()).max(1);
                 let acc_lim = k_ver.min(rem_emit);
                 let mut n_acc = 1usize;
@@ -912,6 +1041,7 @@ pub fn run_scheduler_loop(
         let mut max_pos = 0usize;
         let mut done_list: Vec<(usize, &'static str)> = Vec::new();
         for (i, r) in active.iter_mut().enumerate() {
+            r.dsa_valid = false;
             r.history.push(r.next_tok);
             r.pos += 1;
             if r.pos > max_pos {
@@ -970,4 +1100,64 @@ pub fn run_scheduler_loop(
     }
     let mut quit = 99u32;
     let _ = comm.broadcast_u32(&mut quit);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::engine::{sample_from_candidates, SamplingParams};
+
+    #[test]
+    fn solo_long_lcp0_always_uses_slot0_even_when_other_slots_unused() {
+        let lcps = [0, 0, 0, 0, 0, 0, 0, 0];
+        let lens = [12000, 10500, 10300, 12100, 2100, 0, 0, 0];
+        let lus = [1, 2, 3, 4, 5, 0, 0, 0];
+        let busy = [false; 8];
+        let chosen = pick_slot_for_job_inner(39605, &lcps, &lens, &lus, &busy, true);
+        assert_eq!(chosen, Some(0));
+    }
+
+    #[test]
+    fn short_background_request_does_not_evict_long_slot0_cache() {
+        let lcps = [0, 0, 0, 0, 0, 0, 0, 0];
+        let lens = [40500, 3000, 0, 0, 0, 0, 0, 0];
+        let lus = [1, 2, 0, 0, 0, 0, 0, 0];
+        let busy = [false; 8];
+        let chosen = pick_slot_for_job_inner(3098, &lcps, &lens, &lus, &busy, true);
+        assert_eq!(chosen, Some(2));
+    }
+
+    #[test]
+    fn interleaved_cybara_turns_keep_slot0_prefix_hit() {
+        let busy = [false; 8];
+        let lens = [40500, 3098, 2673, 0, 0, 0, 0, 0];
+        let lus = [10, 11, 12, 0, 0, 0, 0, 0];
+        let lcps_hit = [40482, 0, 0, 0, 0, 0, 0, 0];
+        assert_eq!(pick_slot_for_job_inner(41135, &lcps_hit, &lens, &lus, &busy, true), Some(0));
+        let lcps_miss = [0, 0, 0, 0, 0, 0, 0, 0];
+        assert_eq!(pick_slot_for_job_inner(40766, &lcps_miss, &lens, &lus, &busy, true), Some(0));
+        assert_eq!(pick_slot_for_job_inner(2800, &lcps_miss, &lens, &lus, &busy, true), Some(3));
+    }
+
+    #[test]
+    fn sampling_and_anti_loop_guard_break_repetition() {
+        let cands = vec![(12.0f32, 42i32), (10.5f32, 99i32), (8.0f32, 7i32)];
+        let greedy = SamplingParams::default();
+        assert_eq!(sample_from_candidates(&cands, &[], None, &greedy, 1), 42);
+        assert_eq!(sample_from_candidates(&cands, &[], Some(42), &greedy, 1), 99);
+        let pen = SamplingParams {
+            repetition_penalty: 1.5,
+            ..Default::default()
+        };
+        assert_eq!(sample_from_candidates(&cands, &[42, 42, 42], None, &pen, 1), 99);
+        let temp = SamplingParams {
+            temperature: 0.7,
+            top_p: 0.9,
+            ..Default::default()
+        };
+        let a = sample_from_candidates(&cands, &[], None, &temp, 12345);
+        let b = sample_from_candidates(&cands, &[], None, &temp, 12345);
+        assert_eq!(a, b);
+        assert!(matches!(a, 42 | 99 | 7));
+    }
 }

@@ -7,15 +7,25 @@ use crate::engine::{Dsv41Engine, MAX_BATCH, MAX_DECODE_BATCH, MAX_KV_SLOTS, SW_S
 use crate::mtp::DsparkMtp;
 
 impl Dsv41Engine {
+    #[allow(dead_code)]
     pub fn set_kv_slot(&mut self, base: usize, ctx: usize) {
+        self.set_kv_slot_with_dsa(base, ctx, true);
+    }
+
+    pub fn set_kv_slot_with_dsa(&mut self, base: usize, ctx: usize, dsa_valid: bool) {
         self.kv_slot_base = base;
         self.kv_slot_ctx = ctx.min(self.max_ctx.saturating_sub(base)).max(1);
         self.kv_raw_base = (base / self.kv_slot_ctx).min(MAX_KV_SLOTS - 1) * SW_SLOT_RING;
+        self.dsa_slot_valid = dsa_valid;
     }
 
     pub fn set_kv_slot_synced(&mut self, base: usize, ctx: usize, comm: &mut Tp2Comm) -> Result<()> {
-        comm.broadcast_cmd_u32s(9u32, &[base as u32, ctx as u32])?;
-        self.set_kv_slot(base, ctx);
+        self.set_kv_slot_synced_dsa(base, ctx, true, comm)
+    }
+
+    pub fn set_kv_slot_synced_dsa(&mut self, base: usize, ctx: usize, dsa_valid: bool, comm: &mut Tp2Comm) -> Result<()> {
+        comm.broadcast_cmd_u32s(9u32, &[base as u32, ctx as u32, if dsa_valid { 1 } else { 0 }])?;
+        self.set_kv_slot_with_dsa(base, ctx, dsa_valid);
         Ok(())
     }
 

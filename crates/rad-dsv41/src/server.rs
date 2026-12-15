@@ -1,3 +1,4 @@
+use crate::engine::SamplingParams;
 use crate::vision::extract_content_and_images;
 use axum::extract::State;
 use axum::http::{HeaderMap, StatusCode};
@@ -42,6 +43,7 @@ pub struct ServeJob {
     pub images: Vec<Vec<u8>>,
     pub max_tokens: usize,
     pub enable_thinking: bool,
+    pub sampling: SamplingParams,
     pub tx: mpsc::UnboundedSender<ServeEvent>,
 }
 
@@ -68,6 +70,13 @@ pub struct ChatReq {
     pub enable_thinking: Option<bool>,
     pub reasoning_effort: Option<Value>,
     pub chat_template_kwargs: Option<ChatTemplateKwargs>,
+    pub temperature: Option<f32>,
+    pub top_p: Option<f32>,
+    pub top_k: Option<usize>,
+    pub repetition_penalty: Option<f32>,
+    pub presence_penalty: Option<f32>,
+    pub frequency_penalty: Option<f32>,
+    pub seed: Option<u64>,
 }
 
 pub(crate) async fn health(State(st): State<Arc<ServerState>>) -> Json<Value> {
@@ -413,6 +422,13 @@ fn find_dsml_close(haystack: &str, tag_names: &[&str]) -> Option<(usize, usize)>
     None
 }
 
+fn strip_stray_think_tags(s: &str) -> String {
+    if !s.contains("</think>") && !s.contains("<think>") {
+        return s.to_string();
+    }
+    s.replace("</think>", "").replace("<think>", "")
+}
+
 pub fn split_think_and_dsml(raw: &str) -> (Option<String>, String, Vec<Value>) {
     let (reasoning, rest) = if let Some(idx) = raw.find("</think>") {
         let r = raw[..idx].trim().to_string();
@@ -523,9 +539,9 @@ pub fn split_think_and_dsml(raw: &str) -> (Option<String>, String, Vec<Value>) {
         if tool_calls.is_empty() {
             eprintln!("[rad-dsv41] unparsed DSML block: {:?}", &block[..block.len().min(300)]);
         }
-        before
+        strip_stray_think_tags(&before).trim().to_string()
     } else {
-        rest.to_string()
+        strip_stray_think_tags(rest).trim_start().to_string()
     };
     (reasoning, content, tool_calls)
 }
@@ -576,12 +592,21 @@ async fn chat_completions_inner(
         25
     };
     let (prompt, images) = format_dsv41_prompt_with_images(&req.messages, req.tools.as_deref(), enable_thinking, reasoning_effort);
+    let sampling = SamplingParams {
+        temperature: req.temperature.unwrap_or(0.0).clamp(0.0, 2.0),
+        top_p: req.top_p.unwrap_or(1.0).clamp(0.01, 1.0),
+        top_k: req.top_k.unwrap_or(0),
+        repetition_penalty: req.repetition_penalty.unwrap_or(1.0).clamp(0.5, 2.5),
+        presence_penalty: req.presence_penalty.unwrap_or(0.0).clamp(-2.0, 2.0),
+        frequency_penalty: req.frequency_penalty.unwrap_or(0.0).clamp(-2.0, 2.0),
+        seed: req.seed,
+    };
     let req_id = format!("chatcmpl-rad-{}", REQ_COUNTER.fetch_add(1, Ordering::Relaxed));
     let created = now_unix();
 
     let (tx, mut rx) = mpsc::unbounded_channel();
     st.metrics.requests_queued.fetch_add(1, Ordering::Relaxed);
-    if st.job_tx.send(ServeJob { prompt, images, max_tokens, enable_thinking, tx }).is_err() {
+    if st.job_tx.send(ServeJob { prompt, images, max_tokens, enable_thinking, sampling, tx }).is_err() {
         st.metrics.requests_queued.fetch_sub(1, Ordering::Relaxed);
         return (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({"error": "engine closed"}))).into_response();
     }
@@ -612,17 +637,20 @@ async fn chat_completions_inner(
             };
             let push_content = |s: &str, pending: &mut String, in_dsml: &mut bool, sent_role: &mut bool, sse_tx: &mpsc::UnboundedSender<Result<Event, Infallible>>, req_id: &str, created: u64, model_id: &str| -> bool {
                 pending.push_str(s);
+                if pending.contains("</think>") || pending.contains("<think>") {
+                    *pending = strip_stray_think_tags(pending);
+                }
                 if let Some(pos) = pending.find("<｜DSML｜") {
-                    let safe = pending[..pos].to_string();
+                    let safe = strip_stray_think_tags(&pending[..pos]);
                     pending.clear();
                     *in_dsml = true;
                     return emit_content(&safe, sent_role, sse_tx, req_id, created, model_id);
                 }
-                let marker = "<｜DSML｜";
+                let markers = ["<｜DSML｜", "</think>", "<think>"];
                 let mut keep = 0usize;
                 for (bi, _) in pending.char_indices() {
                     let tail = &pending[bi..];
-                    if tail.len() < marker.len() && marker.starts_with(tail) {
+                    if markers.iter().any(|m| tail.len() < m.len() && m.starts_with(tail)) {
                         keep = tail.len();
                         break;
                     }
@@ -689,7 +717,7 @@ async fn chat_completions_inner(
                     }
                     ServeEvent::Done { prompt_n, cached_n, pred_n, finish_reason } => {
                         if !in_dsml && !pending.is_empty() {
-                            let rem = std::mem::take(&mut pending);
+                            let rem = strip_stray_think_tags(&std::mem::take(&mut pending));
                             let _ = emit_content(&rem, &mut sent_role, &sse_tx, &req_id, created, &model_id);
                         }
                         let (_, _, tool_calls) = split_think_and_dsml(&raw_acc);
@@ -756,13 +784,15 @@ async fn chat_completions_inner(
 
     let mut raw = String::new();
     let mut prompt_n = 0usize;
+    let mut cached_n = 0usize;
     let mut pred_n = 0usize;
     let mut finish_reason = "stop";
     while let Some(ev) = rx.recv().await {
         match ev {
             ServeEvent::Token(s) => raw.push_str(&s),
-            ServeEvent::Done { prompt_n: pn, pred_n: gn, finish_reason: fr, .. } => {
+            ServeEvent::Done { prompt_n: pn, cached_n: cn, pred_n: gn, finish_reason: fr } => {
                 prompt_n = pn;
+                cached_n = cn;
                 pred_n = gn;
                 finish_reason = fr;
                 break;
@@ -796,7 +826,8 @@ async fn chat_completions_inner(
         "usage": {
             "prompt_tokens": prompt_n,
             "completion_tokens": pred_n,
-            "total_tokens": prompt_n + pred_n
+            "total_tokens": prompt_n + pred_n,
+            "prompt_tokens_details": {"cached_tokens": cached_n}
         }
     }))
     .into_response()
@@ -843,5 +874,16 @@ mod tests {
         let args: Value = serde_json::from_str(tcs[0]["function"]["arguments"].as_str().unwrap()).unwrap();
         assert_eq!(args["workdir"], "/tmp/work");
         assert_eq!(args["command"], "echo ok");
+    }
+
+    #[test]
+    fn strips_stray_think_tags_from_content() {
+        let raw = "initial thought</think>Hello world.</think>\n\nMore text.<think>still clean";
+        let (rc, content, tcs) = split_think_and_dsml(raw);
+        assert_eq!(rc.as_deref(), Some("initial thought"));
+        assert!(!content.contains("</think>"));
+        assert!(!content.contains("<think>"));
+        assert_eq!(content, "Hello world.\n\nMore text.still clean");
+        assert!(tcs.is_empty());
     }
 }
