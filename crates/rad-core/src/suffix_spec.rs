@@ -3,8 +3,8 @@ use std::collections::HashMap;
 const HASH_MUL: u64 = 0x9E37_79B9_7F4A_7C15;
 const BUCKET_SLOTS: usize = 8;
 const PROMPT_CONTEXT: usize = 3;
-const NUM_LEN_BUCKETS: usize = 9;
-pub const SUFFIX_MAX_K: usize = 16;
+const NUM_LEN_BUCKETS: usize = 11;
+pub const SUFFIX_MAX_K: usize = 64;
 pub const SUFFIX_DEFAULT_MAX_DEPTH: usize = 64;
 const STATS_HALF_LIFE: u64 = 1024;
 
@@ -16,10 +16,14 @@ fn len_bucket(l: usize) -> usize {
         l - 1
     } else if l <= 10 {
         6
-    } else if l <= 20 {
+    } else if l <= 16 {
         7
-    } else {
+    } else if l <= 24 {
         8
+    } else if l <= 40 {
+        9
+    } else {
+        10
     }
 }
 
@@ -81,7 +85,17 @@ impl AdaptiveSuffixStats {
         let k = pos.min(SUFFIX_MAX_K - 1);
         let acc = self.counts[b][k][0] as f32;
         let obs = self.counts[b][k][1] as f32;
-        (acc + 5.0) / (obs + 6.0)
+        let lb = b % NUM_LEN_BUCKETS;
+        let (p_acc, p_obs) = if lb >= 9 {
+            (1.94f32, 2.0f32)
+        } else if lb >= 6 {
+            (1.91f32, 2.0f32)
+        } else if lb >= 3 {
+            (1.86f32, 2.0f32)
+        } else {
+            (1.65f32, 2.0f32)
+        };
+        (acc + p_acc) / (obs + p_obs)
     }
 
     pub fn trim_draft(&self, bucket: usize, raw_len: usize, min_surv: f32) -> (usize, f32) {
@@ -429,7 +443,7 @@ impl SuffixIndex {
     #[inline]
     fn insert_pos(map: &mut HashMap<u64, Vec<usize>>, key: u64, pos: usize) {
         let entry = map.entry(key).or_insert_with(|| Vec::with_capacity(4));
-        if entry.len() >= 8 {
+        if entry.len() >= 16 {
             entry.remove(0);
         }
         entry.push(pos);
@@ -591,6 +605,111 @@ impl SuffixIndex {
             bucket,
             expected_accepted: expected,
         })
+    }
+
+    pub(crate) fn match_after_tail(&self, extra_tail: &[i32], max_len: usize) -> Option<(usize, Vec<i32>)> {
+        let n = self.tokens.len();
+        let ext_n = extra_tail.len();
+        let tot = n + ext_n;
+        if n < 3 || tot < 4 || max_len == 0 {
+            return None;
+        }
+        let get_tok = |idx: usize| -> i32 {
+            if idx < n { self.tokens[idx] } else { extra_tail[idx - n] }
+        };
+        let mut hv = 0u64;
+        let mut h2 = 0u64;
+        for d in 0..4usize {
+            let tok = if tot > d { get_tok(tot - 1 - d) as i64 as u64 } else { 0u64 };
+            hv = (hv ^ tok).wrapping_mul(HASH_MUL);
+            if d == 1 {
+                h2 = hv;
+            }
+        }
+        let mut best_len = 0usize;
+        let mut best_pos = 0usize;
+        let eval_pos = |pos: usize, best_len: &mut usize, best_pos: &mut usize| {
+            if pos == 0 || pos >= n {
+                return;
+            }
+            let end_limit = if pos < self.prompt_len { self.prompt_len } else { n };
+            if pos >= end_limit {
+                return;
+            }
+            let max_d = self.max_depth.min(pos).min(tot - 1);
+            let mut mlen = 0usize;
+            while mlen < max_d && self.tokens[pos - 1 - mlen] == get_tok(tot - 1 - mlen) {
+                mlen += 1;
+            }
+            if mlen > *best_len || (mlen == *best_len && mlen > 0 && pos > *best_pos) {
+                *best_len = mlen;
+                *best_pos = pos;
+            }
+        };
+        if let Some(positions) = self.map4.get(&hv) {
+            for &p in positions.iter().rev() {
+                eval_pos(p, &mut best_len, &mut best_pos);
+            }
+        }
+        if best_len < 4 {
+            if let Some(positions) = self.map2.get(&h2) {
+                for &p in positions.iter().rev() {
+                    eval_pos(p, &mut best_len, &mut best_pos);
+                }
+            }
+        }
+        if best_len < 3 {
+            return None;
+        }
+        let end_limit = if best_pos < self.prompt_len { self.prompt_len } else { n };
+        let avail = (end_limit - best_pos).min(max_len);
+        if avail == 0 {
+            return None;
+        }
+        Some((best_len, self.tokens[best_pos..best_pos + avail].to_vec()))
+    }
+
+    pub fn propose_graft(
+        &self,
+        extra_tail: &[i32],
+        corpus: Option<&SuffixCorpus>,
+        stats: &AdaptiveSuffixStats,
+        max_len: usize,
+        min_match_len: usize,
+        min_surv: f32,
+        min_expected: f32,
+    ) -> Option<Vec<i32>> {
+        let cap = max_len.min(SUFFIX_MAX_K);
+        if cap == 0 || extra_tail.is_empty() || self.tokens.len() < 3 {
+            return None;
+        }
+        let local = self.match_after_tail(extra_tail, cap);
+        let global = corpus.and_then(|c| {
+            let keep_h = self.tokens.len().min(self.max_depth);
+            let mut tmp = Vec::with_capacity(keep_h + extra_tail.len());
+            tmp.extend_from_slice(&self.tokens[self.tokens.len() - keep_h..]);
+            tmp.extend_from_slice(extra_tail);
+            c.propose(&tmp, cap)
+        });
+        let (match_len, mut tokens, from_corpus) = match (local, global) {
+            (Some((ll, lt)), Some((gl, gt))) => {
+                if gl > ll { (gl, gt, true) } else { (ll, lt, false) }
+            }
+            (Some((ll, lt)), None) => (ll, lt, false),
+            (None, Some((gl, gt))) => (gl, gt, true),
+            (None, None) => return None,
+        };
+        if match_len < min_match_len || tokens.is_empty() {
+            return None;
+        }
+        let source = if from_corpus { 1usize } else { 0usize };
+        let bucket = source * NUM_LEN_BUCKETS + len_bucket(match_len);
+        let (kept, expected) = stats.trim_draft(bucket, tokens.len(), min_surv);
+        if kept == 0 || expected < min_expected {
+            return None;
+        }
+        tokens.truncate(kept);
+        Some(tokens)
     }
 
     pub fn observe_verdict(&mut self, stats: &mut AdaptiveSuffixStats, num_accepted: usize) {

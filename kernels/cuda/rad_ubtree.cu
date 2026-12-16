@@ -941,11 +941,19 @@ int rad_llm_gqa_tree(
     return 0;
 }
 
+extern "C" int rad_cuda_gqa8_tree_dpos_dh256(
+    void* s_v, const float* q, const uint16_t* kc, const uint16_t* vc,
+    const uint64_t* d_tree_anc, float* out, const int* d_pos0, int b,
+    int n_head, int n_head_kv, int dh, int max_ctx, int swa_window, float softcap);
+
 int rad_llm_gqa_tree_dpos(
     void* s_v, const float* q, const uint16_t* kc, const uint16_t* vc,
     const uint64_t* d_tree_anc, float* out, const int* d_pos0, int b,
     int n_head, int n_head_kv, int dh, int max_ctx, int swa_window, float softcap
 ) {
+    if (rad_cuda_gqa8_tree_dpos_dh256(s_v, q, kc, vc, d_tree_anc, out, d_pos0, b, n_head, n_head_kv, dh, max_ctx, swa_window, softcap) == 0) {
+        return 0;
+    }
     cudaStream_t s = (cudaStream_t)s_v;
     int gqa = n_head / n_head_kv;
     int ny = (gqa * b + 7) / 8;
@@ -1387,9 +1395,15 @@ extern "C" int rad_cuda_gu_act_i8_smallb(void* s_v, const int8_t* wg, const floa
 extern "C" int rad_cuda_hc_down_silu_inject_i8(void* s_v, const int8_t* w, const float* sw, const void* xq, void* q8_out, float* inject_g, int n_out, int low_rank, int k_dim, int hc_mult, int b, int fused_inject);
 extern "C" int rad_cuda_hc_up_collapse_i8_smallb(void* s_v, const int8_t* w, const float* sw, const void* xq, const float* norm_buf, float* dst, void* q8_out, int n_embd, int low_rank, int hc_mult, int b, int write_q8);
 
+extern "C" int rad_cuda_dense_q8_nvfp4_gu_act(void* s_v, const uint8_t* wg, const uint8_t* wu, const void* xq, void* act_q8, int n_ff, int k_dim, int b, int act_kind);
+extern "C" int rad_cuda_hc_down_silu_inject_nvfp4(void* s_v, const uint8_t* w_down, const void* xq, void* q8_out, float* inject_g, int n_out, int low_rank, int k_dim, int hc_mult, int b, int fused_inject);
+extern "C" int rad_cuda_hc_up_collapse_nvfp4(void* s_v, const uint8_t* w_up, const void* xq, const float* norm_buf, float* dst, void* q8_out, int n_embd, int low_rank, int hc_mult, int b, int write_q8);
+
 int rad_llm_gu_act_q4_b4(void* s_v, const uint8_t* w_gate, const uint8_t* w_up, const void* xq, void* act_q8, int n_ff, int k_dim, int b, int act_kind) {
     if (k_dim < 0) {
-        int ka = -k_dim; const int8_t *wg, *wu; const float *sg, *su;
+        int ka = -k_dim;
+        if (b >= 2 && b <= 32 && rad_cuda_dense_q8_nvfp4_gu_act(s_v, w_gate, w_up, xq, act_q8, n_ff, ka, b, act_kind) == 0) return 0;
+        const int8_t *wg, *wu; const float *sg, *su;
         if (rad_cu_get_q8_i8_cached(s_v, w_gate, n_ff, ka, &wg, &sg) && rad_cu_get_q8_i8_cached(s_v, w_up, n_ff, ka, &wu, &su))
             return rad_cuda_gu_act_i8_smallb(s_v, wg, sg, wu, su, xq, act_q8, n_ff, ka, b, act_kind);
         return 1;
@@ -1411,9 +1425,14 @@ int rad_llm_gu_act_q4_b4(void* s_v, const uint8_t* w_gate, const uint8_t* w_up, 
     }
 }
 
+extern "C" int rad_cuda_dense_q8_nvfp4_pair(void* s_v, const uint8_t* wa, const uint8_t* wb, const void* xq, float* ya, float* yb, int n_a, int n_b, int k, int b);
+extern "C" int rad_cuda_dense_q8_nvfp4_qkv(void* s_v, const uint8_t* wq, const uint8_t* wk, const uint8_t* wv, const void* xq, float* q, float* k, float* v, int n_q, int n_kv, int k_dim, int b);
+
 int rad_llm_pair_q4_b14(void* s_v, const uint8_t* wa, const uint8_t* wb, const void* xq, float* ya, float* yb, int n_a, int n_b, int k, int b) {
     if (k < 0) {
-        int ka = -k; const int8_t *ia, *ib; const float *sa, *sb;
+        int ka = -k;
+        if (rad_cuda_dense_q8_nvfp4_pair(s_v, wa, wb, xq, ya, yb, n_a, n_b, ka, b) == 0) return 0;
+        const int8_t *ia, *ib; const float *sa, *sb;
         if (rad_cu_get_q8_i8_cached(s_v, wa, n_a, ka, &ia, &sa) && rad_cu_get_q8_i8_cached(s_v, wb, n_b, ka, &ib, &sb))
             return rad_cuda_pair_i8_smallb(s_v, ia, sa, ib, sb, xq, ya, yb, n_a, n_b, ka, b);
         return 1;
@@ -1434,7 +1453,9 @@ int rad_llm_pair_q4_b14(void* s_v, const uint8_t* wa, const uint8_t* wb, const v
 
 int rad_llm_qkv_q4_b4(void* s_v, const uint8_t* wq, const uint8_t* wk, const uint8_t* wv, const void* xq, float* q, float* k, float* v, int n_q, int n_kv, int k_dim, int b) {
     if (k_dim < 0) {
-        int ka = -k_dim; const int8_t *iq, *ik, *iv; const float *sq, *sk, *sv;
+        int ka = -k_dim;
+        if (rad_cuda_dense_q8_nvfp4_qkv(s_v, wq, wk, wv, xq, q, k, v, n_q, n_kv, ka, b) == 0) return 0;
+        const int8_t *iq, *ik, *iv; const float *sq, *sk, *sv;
         if (rad_cu_get_q8_i8_cached(s_v, wq, n_q, ka, &iq, &sq) && rad_cu_get_q8_i8_cached(s_v, wk, n_kv, ka, &ik, &sk) && rad_cu_get_q8_i8_cached(s_v, wv, n_kv, ka, &iv, &sv))
             return rad_cuda_qkv_i8_smallb(s_v, iq, sq, ik, sk, iv, sv, xq, q, k, v, n_q, n_kv, ka, b);
         return 1;
@@ -1703,11 +1724,14 @@ extern "C" {
 
 int rad_llm_hc_down_silu_inject_q4(void* s_v, const uint8_t* w_down, const void* xq, void* q8_out, float* inject_g, int n_out, int low_rank, int k_dim, int hc_mult, int b, int fused_inject) {
     int is_q8 = (hc_mult < 0) ? 1 : 0; int hm = is_q8 ? -hc_mult : hc_mult;
-    if (b < 1 || b > 16 || hm < 1 || hm > 4 || (low_rank & 31) != 0 || (k_dim & 31) != 0 || !q8_out) return 1;
+    if (b < 1 || b > 32 || hm < 1 || hm > 4 || (low_rank & 31) != 0 || (k_dim & 31) != 0 || !q8_out) return 1;
     if (is_q8) {
+        if (b >= 2 && b <= 32 && rad_cuda_hc_down_silu_inject_nvfp4(s_v, w_down, xq, q8_out, inject_g, n_out, low_rank, k_dim, hm, b, fused_inject) == 0) return 0;
+        if (b > 16) return 1;
         const int8_t* wi; const float* sw;
         return rad_cu_get_q8_i8_cached(s_v, w_down, n_out, k_dim, &wi, &sw) ? rad_cuda_hc_down_silu_inject_i8(s_v, wi, sw, xq, q8_out, inject_g, n_out, low_rank, k_dim, hm, b, fused_inject) : 1;
     }
+    if (b > 16) return 1;
     int n_act = fused_inject ? (low_rank + hm) : low_rank; if (n_act > n_out) n_act = n_out;
     dim3 g1((n_act + 31) / 32); auto* xqb = reinterpret_cast<const ubt_q8_1_blk*>(xq); auto* q8b = reinterpret_cast<ubt_q8_1_blk*>(q8_out); cudaStream_t cs = (cudaStream_t)s_v;
     if (b == 2) { cuda_hc_down_fast_q4_k<2><<<g1, dim3(512), 0, cs>>>(w_down, xqb, q8b, inject_g, n_out, low_rank, k_dim, hm, fused_inject); return 0; }
@@ -1725,6 +1749,7 @@ extern "C" int rad_cuda_try_hc_up_collapse_prefill(void* s_v, const uint8_t* w_u
 
 int rad_llm_hc_up_collapse_q4(void* s_v, const uint8_t* w_up, const void* xq, const float* norm_buf, float* dst, void* q8_out, int n_embd, int low_rank, int hc_mult, int b, int write_q8) {
     int is_q8 = (hc_mult < 0) ? 1 : 0; int hm = is_q8 ? -hc_mult : hc_mult;
+    if (is_q8 && b >= 2 && b <= 32 && hm == 4 && rad_cuda_hc_up_collapse_nvfp4(s_v, w_up, xq, norm_buf, dst, q8_out, n_embd, low_rank, hm, b, write_q8) == 0) return 0;
     if (b >= 17 && hm == 4) return rad_cuda_try_hc_up_collapse_prefill(s_v, w_up, is_q8, xq, norm_buf, dst, q8_out, n_embd, low_rank, hm, b, write_q8);
     if (b < 1 || b > 16 || hm < 1 || hm > 4 || (n_embd & 31) != 0 || (low_rank & 31) != 0) return 1;
     if (is_q8) {

@@ -235,7 +235,7 @@ fn run_bench_standard(opts: &CliOpts, tok_path: &str, arch: ArchKind) -> anyhow:
             while gen < 160 {
                 if engine.is_eos(ct) { break; }
                 let td0 = Instant::now();
-                let prop = if let Some(sp) = dr.propose_suffix(ct, n_nodes.max(17) - 1) {
+                let prop = if let Some(sp) = dr.propose_suffix(ct, n_nodes.max(48) - 1) {
                     sp
                 } else {
                     dr.draft_tree(ct, &mut engine, n_nodes)?

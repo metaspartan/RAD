@@ -179,3 +179,16 @@ __device__ __forceinline__ wmma_i8_v rad_wmma_i32_16x16x16_iu8_t(wmma_i2_v a, wm
 }
 
 #define rad_wmma_i32_16x16x16_iu8(as_, a_, bs_, b_, c_, sat_) rad_wmma_i32_16x16x16_iu8_t<(as_), (bs_)>(a_, b_, c_)
+
+#if RAD_ROCM_IS_GFX12
+__device__ __forceinline__ int32_t rad_pack4_fp8(float a, float b, float c, float d) {
+    uint32_t p = 0u;
+    p = __builtin_amdgcn_cvt_pk_fp8_f32(a, b, p, false);
+    p = __builtin_amdgcn_cvt_pk_fp8_f32(c, d, p, true);
+    return (int32_t)p;
+}
+
+__device__ __forceinline__ wmma_f8_v rad_wmma_f32_16x16x16_fp8(wmma_i2_v a, wmma_i2_v b, wmma_f8_v c) {
+    return __builtin_amdgcn_wmma_f32_16x16x16_fp8_fp8_w32_gfx12(a, b, c);
+}
+#endif

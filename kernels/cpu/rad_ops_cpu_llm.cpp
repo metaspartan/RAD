@@ -1092,7 +1092,7 @@ RAD_API int rad_llm_qsa_prep(void*, const float* q_idx, const float* k_raw_in, c
             std::memcpy(kv.data(), k_raw_in + (size_t)t * idx_dim, (size_t)idx_dim * sizeof(float));
             if (k_norm_w) rad_cpu::rmsnorm_row(kv.data(), k_norm_w, kv.data(), idx_dim, eps, norm_offset);
             if (rope_dim > 0) rad_cpu::rope_head(kv.data(), pos, rope_dim, rope_theta, neox);
-            int ring_pos = kvp & 4095;
+            int ring_pos = kvp & 16383;
             uint16_t* krd = k_raw_cache + (size_t)ring_pos * idx_dim;
             for (int d = 0; d < idx_dim; ++d) krd[d] = rad_cpu::f32_to_f16(kv[d]);
             int blk = kvp / kpool;
@@ -1917,6 +1917,9 @@ RAD_API int rad_logits_topk64_batch(void*, const float* logits, int vocab_padded
 }
 
 RAD_API int rad_llm_bf16_suppress(int) { return 0; }
+RAD_API void rad_llm_nvfp4_allow_w(const void*) {}
+RAD_API void rad_llm_nvfp3_allow_w(const void*) {}
+RAD_API int rad_llm_hc_ring_prefill(void*, int, const float*, const float*, const float*, const float*, float*, float*, const float*, const uint8_t*, int, int, int, const uint8_t*, int, float*, void*, int, int, int, float, int) { return 1; }
 RAD_API void rad_llm_qsa_kmx_invalidate(const void*) {}
 RAD_API int rad_llm_ple_conv_commit_multi(
     void*, const float* gv_normed, const int* d_path,
@@ -2002,7 +2005,7 @@ RAD_API int rad_llm_qsa_prep_k_multi(
             int t = off + lt, kv_pos = d_kv_pos[t];
             if (kv_pos < 0 || kv_pos >= max_ctx) continue;
             const float* kin = k_raw_in + (size_t)t * (size_t)idx_dim;
-            uint16_t* kdst = k_raw + (size_t)(kv_pos & 4095) * (size_t)idx_dim;
+            uint16_t* kdst = k_raw + (size_t)(kv_pos & 16383) * (size_t)idx_dim;
             for (int d = 0; d < idx_dim; ++d) kdst[d] = rad_cpu::f32_to_f16(kin[d]);
             if (((kv_pos + 1) % kpool) == 0) {
                 int blk = kv_pos / kpool, base_kv = blk * kpool;
@@ -2010,7 +2013,7 @@ RAD_API int rad_llm_qsa_prep_k_multi(
                 float sq = 0.0f;
                 for (int d = 0; d < idx_dim; ++d) {
                     float acc = kin[d];
-                    for (int m = 0; m < kpool - 1; ++m) acc += rad_cpu::f16_to_f32(k_raw[(size_t)((base_kv + m) & 4095) * (size_t)idx_dim + d]);
+                    for (int m = 0; m < kpool - 1; ++m) acc += rad_cpu::f16_to_f32(k_raw[(size_t)((base_kv + m) & 16383) * (size_t)idx_dim + d]);
                     float v = acc * inv_kp;
                     sm_v[d] = v;
                     sq += v * v;
@@ -2331,4 +2334,5 @@ RAD_API int rad_llm_dsv41_mqa_attn(
     return 0;
 }
 
+extern "C" void rad_llm_precompute_shared_gate(void*, const float*, const float*, int, int) {}
 }

@@ -112,6 +112,13 @@ pub(crate) fn mflash_spill_in_place(
     if n_tok < 64 {
         return;
     }
+    let spill_max_tok = std::env::var("RAD_MFLASHKV_SPILL_MAX_TOKS")
+        .ok()
+        .and_then(|v| v.parse::<usize>().ok())
+        .unwrap_or(2048);
+    if n_tok > spill_max_tok {
+        return;
+    }
     let mtp_bytes = entry
         .mtp
         .as_ref()

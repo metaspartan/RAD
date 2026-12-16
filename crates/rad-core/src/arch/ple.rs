@@ -859,16 +859,54 @@ impl PleState {
                 }
             }
         }
+        let find_ple_gguf = || -> Option<std::path::PathBuf> {
+            if let Ok(gp) = std::env::var("RAD_PLE_GGUF") {
+                let gp = gp.trim();
+                if !gp.is_empty() {
+                    let p = std::path::PathBuf::from(gp);
+                    if p.is_file() {
+                        return Some(p);
+                    }
+                }
+            }
+            let mut dirs = vec![st.dir.clone()];
+            if let Some(parent) = st.dir.parent() {
+                if let Ok(rd) = std::fs::read_dir(parent) {
+                    let mut sibs: Vec<std::path::PathBuf> = rd
+                        .filter_map(|e| e.ok().map(|e| e.path()))
+                        .filter(|p| p.is_dir() && p != &st.dir)
+                        .collect();
+                    sibs.sort();
+                    dirs.extend(sibs);
+                }
+            }
+            for dir in dirs {
+                let Ok(rd) = std::fs::read_dir(&dir) else { continue };
+                let mut files: Vec<std::path::PathBuf> = rd
+                    .filter_map(|e| e.ok().map(|e| e.path()))
+                    .filter(|p| {
+                        p.is_file()
+                            && p.extension().and_then(|s| s.to_str()).map(|s| s.eq_ignore_ascii_case("gguf")).unwrap_or(false)
+                            && !p.file_name().and_then(|s| s.to_str()).map(|s| s.contains("00002-of-") || s.contains("00003-of-") || s.starts_with("mtp-")).unwrap_or(false)
+                    })
+                    .collect();
+                files.sort();
+                for fp in files {
+                    if let Ok(g) = rad_gguf::GgufFile::open(&fp) {
+                        if g.has_tensor("per_layer_token_embd.weight") {
+                            return Some(fp);
+                        }
+                    }
+                }
+            }
+            None
+        };
         let table = if !shards.is_empty() && head_dim > 0 {
             let t = PleTable::MlxShards { mmaps, shards, total_rows };
             t.prefault();
             t
-        } else if let Ok(gp) = std::env::var("RAD_PLE_GGUF") {
-            let gp = gp.trim();
-            if gp.is_empty() {
-                return Ok(None);
-            }
-            let g = rad_gguf::GgufFile::open(std::path::Path::new(gp))?;
+        } else if let Some(gp) = find_ple_gguf() {
+            let g = rad_gguf::GgufFile::open(&gp)?;
             if !g.has_tensor("per_layer_token_embd.weight") {
                 return Ok(None);
             }

@@ -2,7 +2,7 @@
 using namespace metal;
 
 constant float MQSA_LOG2E = 1.4426950408889634f;
-constant int MQSA_RAW_RING_MASK = 4095;
+constant int MQSA_RAW_RING_MASK = 16383;
 
 struct MqsaPrepParams {
     int b_cnt;

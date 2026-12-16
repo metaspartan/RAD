@@ -364,9 +364,10 @@ impl HcState {
         dn_q: bool,
         up_q: bool,
         out_q: bool,
+        skip_f32_dst: bool,
     ) -> Result<bool> {
         let low_q_ptr = self.mix_buf.ptr;
-        let max_hc_b = if cfg!(target_os = "macos") { 16384 } else { 16 };
+        let max_hc_b = if cfg!(target_os = "macos") { 16384 } else { 32 };
         let mut dn_fused_done = false;
         if dn_q && up_q && b >= 1 && b <= max_hc_b && self.hc_mult <= 4 && matches!(sub.down.fmt, LinearFormat::Q4_0 | LinearFormat::Q8_0) && matches!(sub.up.fmt, LinearFormat::Q4_0 | LinearFormat::Q8_0) && sub.down.bias.is_none() && sub.up.bias.is_none() {
             let inj_g_ptr = if sub.fused_inject { self.inject_g_buf.ptr as *mut f32 } else { std::ptr::null_mut() };
@@ -399,7 +400,7 @@ impl HcState {
             let inj_g_ptr = if sub.fused_inject { self.inject_g_buf.ptr as *mut f32 } else { std::ptr::null_mut() };
             let use_sep_q = up_q && self.hc_mult <= 4 && sub.up.bias.is_none()
                 && ((b >= 1 && b <= max_hc_b && matches!(sub.up.fmt, LinearFormat::Q4_0 | LinearFormat::Q8_0))
-                    || (b >= 17 && self.hc_mult == 4 && matches!(sub.up.fmt, LinearFormat::Q4_0 | LinearFormat::Q8_0) && (self.n_embd & 63) == 0 && (sub.low_rank & 63) == 0));
+                    || (b > max_hc_b && self.hc_mult == 4 && matches!(sub.up.fmt, LinearFormat::Q4_0 | LinearFormat::Q8_0) && (self.n_embd & 63) == 0 && (sub.low_rank & 63) == 0));
             if use_sep_q {
                 up_in_q_ptr = low_q_ptr;
             }
@@ -421,7 +422,7 @@ impl HcState {
         let mut up_col_done = false;
         let can_up_col = up_q && self.hc_mult <= 4 && sub.up.bias.is_none()
             && ((b >= 1 && b <= max_hc_b && matches!(sub.up.fmt, LinearFormat::Q4_0 | LinearFormat::Q8_0))
-                || (b >= 17 && self.hc_mult == 4 && matches!(sub.up.fmt, LinearFormat::Q4_0 | LinearFormat::Q8_0) && (self.n_embd & 63) == 0 && (sub.low_rank & 63) == 0));
+                || (b > max_hc_b && self.hc_mult == 4 && matches!(sub.up.fmt, LinearFormat::Q4_0 | LinearFormat::Q8_0) && (self.n_embd & 63) == 0 && (sub.low_rank & 63) == 0));
         if can_up_col {
             let hm_arg = if sub.up.fmt == LinearFormat::Q8_0 { -(self.hc_mult as i32) } else { self.hc_mult as i32 };
             up_col_done = unsafe {
@@ -436,7 +437,7 @@ impl HcState {
                     sub.low_rank as i32,
                     hm_arg,
                     b as i32,
-                    if out_q { 1 } else { 0 },
+                    if out_q { if skip_f32_dst { 2 } else { 1 } } else { 0 },
                 ) == 0
             };
         }
@@ -509,7 +510,7 @@ impl HcState {
                 if dn_q { 1 } else { 0 },
             );
         }
-        self.pre_sublayer_tail(s, sub, norm_out, xq_ptr, b, dn_q, up_q, out_q)
+        self.pre_sublayer_tail(s, sub, norm_out, xq_ptr, b, dn_q, up_q, out_q, false)
     }
 
     pub fn pre_sublayer_from_normed(
@@ -526,10 +527,11 @@ impl HcState {
         let dn_q = matches!(sub.down.fmt, LinearFormat::Q4_0 | LinearFormat::Q8_0) && (self.n_embd & 31) == 0;
         let up_q = matches!(sub.up.fmt, LinearFormat::Q4_0 | LinearFormat::Q8_0) && (sub.low_rank & 31) == 0;
         let out_q = write_q8_out && (self.n_embd & 31) == 0;
-        self.pre_sublayer_tail(s, sub, norm_out, xq_ptr, b, dn_q, up_q, out_q)
+        self.pre_sublayer_tail(s, sub, norm_out, xq_ptr, b, dn_q, up_q, out_q, false)
     }
 
-    pub fn post_attn_pre_ffn(
+    #[allow(clippy::too_many_arguments)]
+    pub fn post_attn_pre_ffn_opt(
         &self,
         s: HipStream,
         li: usize,
@@ -540,12 +542,53 @@ impl HcState {
         rms_eps: f32,
         norm_offset: f32,
         write_q8_out: bool,
+        skip_f32_dst: bool,
     ) -> Result<bool> {
         if self.layers[li].attn.fused_inject {
             let sub = &self.layers[li].ffn;
             let dn_q = matches!(sub.down.fmt, LinearFormat::Q4_0 | LinearFormat::Q8_0) && (self.n_embd & 31) == 0;
             let up_q = matches!(sub.up.fmt, LinearFormat::Q4_0 | LinearFormat::Q8_0) && (sub.low_rank & 31) == 0;
             let out_q = write_q8_out && (self.n_embd & 31) == 0;
+            if b >= 1024
+                && sub.fused_inject
+                && dn_q
+                && up_q
+                && out_q
+                && self.hc_mult == 4
+                && self.n_embd == 2048
+                && sub.down.bias.is_none()
+                && sub.up.bias.is_none()
+            {
+                let rc = unsafe {
+                    ops_ext::rad_llm_hc_ring_prefill(
+                        s,
+                        0,
+                        std::ptr::null(),
+                        std::ptr::null(),
+                        delta.ptr as *const f32,
+                        std::ptr::null(),
+                        self.streams.ptr as *mut f32,
+                        self.inject_g_buf.ptr as *mut f32,
+                        sub.norm.ptr as *const f32,
+                        sub.down.w.ptr as *const u8,
+                        if sub.down.fmt == LinearFormat::Q8_0 { 1 } else { 0 },
+                        sub.down.n_out as i32,
+                        sub.low_rank as i32,
+                        sub.up.w.ptr as *const u8,
+                        if sub.up.fmt == LinearFormat::Q8_0 { 1 } else { 0 },
+                        norm_out.ptr as *mut f32,
+                        xq_ptr,
+                        self.n_embd as i32,
+                        self.hc_mult as i32,
+                        b as i32,
+                        rms_eps,
+                        if skip_f32_dst { 1 } else { 0 },
+                    )
+                };
+                if rc == 0 {
+                    return Ok(true);
+                }
+            }
             unsafe {
                 ops_ext::rad_llm_hc_inject_group_rmsnorm_q8(
                     s,
@@ -562,10 +605,77 @@ impl HcState {
                     if dn_q { 1 } else { 0 },
                 );
             }
-            return self.pre_sublayer_tail(s, sub, norm_out, xq_ptr, b, dn_q, up_q, out_q);
+            return self.pre_sublayer_tail(s, sub, norm_out, xq_ptr, b, dn_q, up_q, out_q, skip_f32_dst);
         }
         self.post_sublayer(s, li, false, delta, b)?;
         self.pre_sublayer(s, li, true, norm_out, xq_ptr, b, rms_eps, norm_offset, write_q8_out)
+    }
+
+    pub fn post_attn_pre_ffn(
+        &self,
+        s: HipStream,
+        li: usize,
+        delta: &DevBuf,
+        norm_out: &DevBuf,
+        xq_ptr: *mut std::ffi::c_void,
+        b: usize,
+        rms_eps: f32,
+        norm_offset: f32,
+        write_q8_out: bool,
+    ) -> Result<bool> {
+        self.post_attn_pre_ffn_opt(s, li, delta, norm_out, xq_ptr, b, rms_eps, norm_offset, write_q8_out, false)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn try_post_ffn_shared_moe_next_pre_attn_ring(
+        &self,
+        s: HipStream,
+        li: usize,
+        norm_buf: &DevBuf,
+        gate_w: &DevBuf,
+        sh_out: &DevBuf,
+        moe_accum: &DevBuf,
+        xq_ptr: *mut std::ffi::c_void,
+        b: usize,
+        rms_eps: f32,
+        write_q8_out: bool,
+        skip_f32_dst: bool,
+    ) -> bool {
+        if li + 1 >= self.layers.len() || b < 1024 || !self.layers[li].ffn.fused_inject || self.hc_mult != 4 || self.n_embd != 2048 || !write_q8_out {
+            return false;
+        }
+        let next_sub = &self.layers[li + 1].attn;
+        let dn_q = matches!(next_sub.down.fmt, LinearFormat::Q4_0 | LinearFormat::Q8_0);
+        let up_q = matches!(next_sub.up.fmt, LinearFormat::Q4_0 | LinearFormat::Q8_0);
+        if !next_sub.fused_inject || !dn_q || !up_q || next_sub.down.bias.is_none() == false || next_sub.up.bias.is_none() == false {
+            return false;
+        }
+        unsafe {
+            ops_ext::rad_llm_hc_ring_prefill(
+                s,
+                1,
+                norm_buf.ptr as *const f32,
+                gate_w.ptr as *const f32,
+                sh_out.ptr as *const f32,
+                moe_accum.ptr as *const f32,
+                self.streams.ptr as *mut f32,
+                self.inject_g_buf.ptr as *mut f32,
+                next_sub.norm.ptr as *const f32,
+                next_sub.down.w.ptr as *const u8,
+                if next_sub.down.fmt == LinearFormat::Q8_0 { 1 } else { 0 },
+                next_sub.down.n_out as i32,
+                next_sub.low_rank as i32,
+                next_sub.up.w.ptr as *const u8,
+                if next_sub.up.fmt == LinearFormat::Q8_0 { 1 } else { 0 },
+                norm_buf.ptr as *mut f32,
+                xq_ptr,
+                self.n_embd as i32,
+                self.hc_mult as i32,
+                b as i32,
+                rms_eps,
+                if skip_f32_dst { 1 } else { 0 },
+            ) == 0
+        }
     }
 
     pub fn try_post_ffn_shared_moe_next_norm(
@@ -703,7 +813,7 @@ impl HcState {
                 );
             }
             let low_q_ptr = self.mix_buf.ptr;
-            let max_hc_b = if cfg!(target_os = "macos") { 16384 } else { 16 };
+            let max_hc_b = if cfg!(target_os = "macos") { 16384 } else { 32 };
             let mut dn_fused = false;
             if dn_q && up_q && b >= 1 && b <= max_hc_b && self.hc_mult <= 4 && od.fmt == LinearFormat::Q4_0 && ou.fmt == LinearFormat::Q4_0 && od.bias.is_none() && ou.bias.is_none() {
                 dn_fused = unsafe {

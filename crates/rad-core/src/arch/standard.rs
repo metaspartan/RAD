@@ -149,6 +149,7 @@ pub struct StandardLlm {
     pub tp_world: usize,
     pub(super) tp_ar: std::sync::Mutex<Option<Box<dyn FnMut(&mut [f32], u32) -> Result<()> + Send>>>,
     pub(super) pending_embed_patches: Vec<(usize, Vec<f32>)>,
+    pub(super) skip_last_layer_tail: u8,
 }
 
 unsafe impl Send for StandardLlm {}
@@ -320,7 +321,7 @@ impl StandardLlm {
                 } else {
                     256
                 };
-            } else if cfg!(target_os = "macos") && total_b >= 90 * 1024 * 1024 * 1024 {
+            } else if total_b >= 90 * 1024 * 1024 * 1024 {
                 default_batch = 8192;
             } else if total_b >= 60 * 1024 * 1024 * 1024 {
                 default_batch = 4096;
@@ -862,6 +863,7 @@ impl StandardLlm {
             tp_world: 1,
             tp_ar: std::sync::Mutex::new(None),
             pending_embed_patches: Vec::new(),
+            skip_last_layer_tail: 0,
         };
         let ssd_layers: Vec<&ssd_stream::SsdMoeLayer> = model
             .layers
@@ -1379,9 +1381,12 @@ impl StandardLlm {
                 dsv_mhc.init_from_embd(s, &self.cur, b)?;
             }
         }
+        let skip_tail = self.skip_last_layer_tail;
+        self.skip_last_layer_tail = 0;
         let mut has_pending_res = false;
         let mut pending_post_ffn: *const f32 = std::ptr::null();
         let mut hc_next_norm_done = false;
+        let mut hc_next_pre_attn_done = false;
         let mut hc_bf16_on = false;
         let use_block_input_tap = self.use_hc_block_input_tap();
         let allow_hc_bf16 = b >= 64 && self.tp_world <= 1 && self.looped.is_none() && (use_block_input_tap || (capture_layers.is_none() && self.prefill_cap.is_none())) && allreduce.is_none() && (2..self.layers.len()).all(|k| self.ple.as_ref().map_or(true, |p| p.layer_slot_idx(self.layer_offset + k).is_none()));
@@ -1450,7 +1455,11 @@ impl StandardLlm {
                 if let Some(ref dsv_mhc) = self.dsv41_mhc {
                     dsv_mhc.pre_attn(s, li, &layer.attn_norm, &self.norm_buf, self.xq_buf.ptr, b, self.cfg.rms_eps)?;
                 } else if let Some(ref hc) = self.hc {
-                    if hc_next_norm_done {
+                    if hc_next_pre_attn_done {
+                        hc_attn_q8_ready = true;
+                        hc_next_pre_attn_done = false;
+                        hc_next_norm_done = false;
+                    } else if hc_next_norm_done {
                         hc_attn_q8_ready = hc.pre_sublayer_from_normed(s, li, false, &self.norm_buf, self.xq_buf.ptr, b, attn_needs_q8 && !attn_rot_in)?;
                         hc_next_norm_done = false;
                     } else {
@@ -1576,6 +1585,14 @@ impl StandardLlm {
                                 if b >= 512 && !gdn.rot_o && gdn.d_conv == 4 {
                                     unsafe { ops_ext::rad_mtl_expect_f16_out(self.bcx_buf.ptr); }
                                 }
+                                if b >= 2048 && self.layers.len() >= 32 && li >= 8 && li + 8 < self.layers.len() && gdn.wqkv.fmt == LinearFormat::Q8_0 {
+                                    unsafe {
+                                        ops_ext::rad_llm_nvfp4_allow_w(gdn.wqkv.w.ptr);
+                                        if gdn.wgate.fmt == LinearFormat::Q8_0 {
+                                            ops_ext::rad_llm_nvfp4_allow_w(gdn.wgate.w.ptr);
+                                        }
+                                    }
+                                }
                                 gdn.wqkv.matmul_prequant(s, self.xq_buf.ptr, attn_x_ptr, self.bcx_buf.ptr as *mut f32, b)?;
                                 #[cfg(target_os = "macos")]
                                 if b >= 512 && !gdn.rot_o && gdn.n_v_heads == 32 && gdn.head_dim == 128 {
@@ -1644,6 +1661,57 @@ impl StandardLlm {
                         gdn.wo.matmul(s, wo_in, self.xq_buf.ptr, self.proj_out.ptr as *mut f32, b)?;
                     }
                     StdAttn::Gqa(gqa) => {
+                        let cap_after_last = capture_layers.as_ref().map_or(false, |c| c.iter().any(|(idx, _)| *idx == global_li + 1))
+                            || self.prefill_cap.as_ref().map_or(false, |c| c.active && c.layer_ids.contains(&(global_li + 1)));
+                        let skip_last_gqa = skip_tail == 2
+                            && b > 1
+                            && use_mask == 0
+                            && self.kv_tq_bits == 0
+                            && li + 1 == self.layers.len()
+                            && self.looped.is_none()
+                            && allreduce.is_none()
+                            && self.tp_world <= 1
+                            && !cap_after_last;
+                        if skip_last_gqa {
+                            gqa.wk.matmul_prequant(s, self.xq_buf.ptr, attn_x_ptr, self.k_buf.ptr as *mut f32, b)?;
+                            gqa.wv.matmul_prequant(s, self.xq_buf.ptr, attn_x_ptr, self.v_buf.ptr as *mut f32, b)?;
+                            if layer_swa == 0 {
+                                if let Some(ref qsa) = self.qsa {
+                                    qsa.run_prep_k_only(s, li, kv_idx, self.xq_buf.ptr, attn_x_ptr, self.d_pos.ptr as *const i32, self.d_kv_pos.ptr as *const i32, b, layer_rope_dim, layer_theta, self.cfg.rms_eps, layer_neox, self.cfg.norm_weight_offset)?;
+                                }
+                            }
+                            let qn_ptr = layer.q_norm.as_ref().map(|d| d.ptr as *const f32).unwrap_or(std::ptr::null());
+                            let kn_ptr = layer.k_norm.as_ref().map(|d| d.ptr as *const f32).unwrap_or(std::ptr::null());
+                            unsafe {
+                                ops_ext::rad_llm_qk_norm_rope_kv(
+                                    s,
+                                    self.q_buf.ptr as *mut f32,
+                                    self.k_buf.ptr as *mut f32,
+                                    self.v_buf.ptr as *const f32,
+                                    qn_ptr,
+                                    kn_ptr,
+                                    self.kv[kv_idx].k.ptr as *mut u16,
+                                    self.kv[kv_idx].v.ptr as *mut u16,
+                                    self.d_pos.ptr as *const i32,
+                                    self.d_kv_pos.ptr as *const i32,
+                                    b as i32,
+                                    self.cfg.n_head as i32,
+                                    self.cfg.n_head_kv as i32,
+                                    self.cfg.head_dim as i32,
+                                    layer_rope_dim,
+                                    self.max_ctx as i32,
+                                    layer_theta,
+                                    self.cfg.rms_eps,
+                                    layer_neox,
+                                    self.cfg.norm_weight_offset,
+                                    1,
+                                );
+                            }
+                            if let Some(ref hc) = self.hc {
+                                hc.clear_prefill_bf16(s);
+                            }
+                            return Ok(());
+                        }
                         let q_proj_dst = if gqa.q_has_gate {
                             self.q_full_buf.ptr as *mut f32
                         } else {
@@ -1886,7 +1954,8 @@ impl StandardLlm {
                 if let Some(ref dsv_mhc) = self.dsv41_mhc {
                     dsv_mhc.post_attn_pre_ffn(s, li, &self.proj_out, &layer.ffn_norm, &self.norm_buf, self.xq_buf.ptr, b, self.cfg.rms_eps)?;
                 } else if let Some(ref mut hc) = self.hc {
-                    hc_ffn_q8_ready = hc.post_attn_pre_ffn(s, li, &self.proj_out, &mut self.norm_buf, self.xq_buf.ptr, b, self.cfg.rms_eps, self.cfg.norm_weight_offset, want_ffn_q8 && !ffn_rot_in)?;
+                    let ffn_skip_f32 = b >= 1024 && !ffn_rot_in && matches!(&layer.ffn, StdFfn::MoeStacked(m) if m.shared_gate.is_some() && m.w_gate_s2.is_some());
+                    hc_ffn_q8_ready = hc.post_attn_pre_ffn_opt(s, li, &self.proj_out, &mut self.norm_buf, self.xq_buf.ptr, b, self.cfg.rms_eps, self.cfg.norm_weight_offset, want_ffn_q8 && !ffn_rot_in, ffn_skip_f32)?;
                 } else if !ffn_rot_done {
                     unsafe { ops_ext::rad_llm_post_res_rmsnorm_q8(s, self.cur.ptr as *mut f32, self.proj_out.ptr as *const f32, pan_ptr, layer.ffn_norm.ptr as *const f32, self.norm_buf.ptr as *mut f32, self.xq_buf.ptr, n_embd, b as i32, self.cfg.rms_eps, self.cfg.norm_weight_offset, ffn_fuse_q8); }
                 }
@@ -2121,6 +2190,18 @@ impl StandardLlm {
                     }
                 }
                 StdFfn::MoeStacked(moe) => {
+                    if b < 128 && self.layers.len() >= 32 && li >= 4 && li + 4 < self.layers.len() && moe.w_gate_s2.is_some() {
+                        unsafe {
+                            ops_ext::rad_llm_nvfp3_allow_w(moe.w_gate_exps.ptr);
+                            ops_ext::rad_llm_nvfp3_allow_w(moe.w_up_exps.ptr);
+                            ops_ext::rad_llm_nvfp3_allow_w(moe.w_down_exps.ptr);
+                        }
+                    }
+                    if b >= 1024 {
+                        if let Some(ref sg) = moe.shared_gate {
+                            unsafe { ops_ext::rad_llm_precompute_shared_gate(s, self.norm_buf.ptr as *const f32, sg.ptr as *const f32, n_embd, b as i32); }
+                        }
+                    }
                     let sc = self.stacked_moe_scratch.as_ref().ok_or_else(|| anyhow::anyhow!("missing stacked moe scratch"))?;
                     let dst_routed = if moe.shared.is_some() { &self.moe_accum } else { &self.proj_out };
                     let (routed_done, sh_done) = q4hc::try_ane_moe_shared_overlap(s, moe, sc, &self.cfg, &self.norm_buf, &self.xq_buf, &self.router_logits, &self.moe_accum, &self.proj_out, b, act_i, ffn_q8_ready, self.hadamard.is_some())?;
@@ -2137,13 +2218,34 @@ impl StandardLlm {
                                     ops::rad_quantize_q8_1(s, self.norm_buf.ptr as *const f32, self.xq_buf.ptr, n_embd, b as i32);
                                 }
                             }
+                            if b >= 2048 && self.layers.len() >= 32 && li >= 8 && li + 8 < self.layers.len() {
+                                unsafe {
+                                    if sh.w_gate.fmt == LinearFormat::Q8_0 { ops_ext::rad_llm_nvfp4_allow_w(sh.w_gate.w.ptr); }
+                                    if sh.w_up.fmt == LinearFormat::Q8_0 { ops_ext::rad_llm_nvfp4_allow_w(sh.w_up.w.ptr); }
+                                    if sh.w_down.fmt == LinearFormat::Q8_0 { ops_ext::rad_llm_nvfp4_allow_w(sh.w_down.w.ptr); }
+                                }
+                            }
                             Self::run_dense_mlp_on(s, sh, self.hadamard.as_ref(), self.xq_buf.ptr, self.norm_buf.ptr as *const f32, self.rot_buf.ptr as *mut f32, self.gate_buf.ptr as *mut f32, self.up_buf.ptr as *mut f32, self.act_buf.ptr as *mut f32, self.xq_buf.ptr, self.proj_out.ptr as *mut f32, b, act_i)?;
                         }
                         if let (Some(ref sg), Some(ref hc)) = (&moe.shared_gate, &self.hc) {
                             if allreduce.is_none() && self.tp_world <= 1 && self.layers[li].post_ffn_norm.is_none() {
                                 let need_cap_here = !use_block_input_tap && (capture_layers.as_ref().map_or(false, |c| c.iter().any(|(idx, _)| *idx == global_li + 1)) || self.prefill_cap.as_ref().map_or(false, |c| c.active && c.layer_ids.contains(&(global_li + 1))));
                                 let can_fuse_next = self.looped.is_none() && li + 1 < self.layers.len() && !need_cap_here && self.ple.as_ref().map_or(true, |p| p.layer_slot_idx(global_li + 1).is_none());
-                                if can_fuse_next && hc.try_post_ffn_shared_moe_next_norm(s, li, &self.norm_buf, sg, &self.proj_out, &self.moe_accum, self.xq_buf.ptr, b, self.cfg.rms_eps) {
+                                let next_attn_needs_q8 = if li + 1 < self.layers.len() {
+                                    match &self.layers[li + 1].attn {
+                                        StdAttn::ShortConv(sc) => !sc.rot_in && matches!(sc.in_proj.fmt, LinearFormat::Q4_0 | LinearFormat::Q8_0),
+                                        StdAttn::Gqa(gqa) => !gqa.rot_in && (matches!(gqa.wq.fmt, LinearFormat::Q4_0 | LinearFormat::Q8_0) || self.qsa.is_some()),
+                                        StdAttn::Gdn(gdn) => !gdn.rot_in && matches!(gdn.wqkv.fmt, LinearFormat::Q4_0 | LinearFormat::Q8_0),
+                                        StdAttn::Mla(_) => true,
+                                        StdAttn::Dsv41(_) => false,
+                                    }
+                                } else { false };
+                                let next_cap_tap = use_block_input_tap && (capture_layers.as_ref().map_or(false, |c| c.iter().any(|(idx, _)| *idx == global_li + 1)) || self.prefill_cap.as_ref().map_or(false, |c| c.active && c.layer_ids.contains(&(global_li + 1))));
+                                let ring_ok = can_fuse_next && li + 1 < self.layers.len() && next_attn_needs_q8;
+                                if ring_ok && hc.try_post_ffn_shared_moe_next_pre_attn_ring(s, li, &self.norm_buf, sg, &self.proj_out, &self.moe_accum, self.xq_buf.ptr, b, self.cfg.rms_eps, true, !next_cap_tap) {
+                                    hc_post_ffn_done = true;
+                                    hc_next_pre_attn_done = true;
+                                } else if can_fuse_next && hc.try_post_ffn_shared_moe_next_norm(s, li, &self.norm_buf, sg, &self.proj_out, &self.moe_accum, self.xq_buf.ptr, b, self.cfg.rms_eps) {
                                     hc_post_ffn_done = true;
                                     hc_next_norm_done = true;
                                 } else if hc.try_post_ffn_shared_moe(s, li, &self.norm_buf, sg, &self.proj_out, &self.moe_accum, b) {
@@ -2221,6 +2323,7 @@ impl StandardLlm {
         while off < tokens.len() {
             let chunk = (tokens.len() - off).min(self.max_batch);
             let pos_ids: Vec<i32> = (off..off + chunk).map(|i| i as i32).collect();
+            self.skip_last_layer_tail = if off + chunk < tokens.len() { 2 } else { 0 };
             self.forward_chunk(&tokens[off..off + chunk], &pos_ids, off, None, None)?;
             off += chunk;
             self.pos = off;

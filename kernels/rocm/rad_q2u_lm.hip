@@ -2324,6 +2324,10 @@ extern "C" int rad_llm_sample_topk_topp(hipStream_t s, const float* logits, int*
 }
 
 extern "C" int rad_llm_bf16_suppress(int) { return 0; }
+extern "C" void rad_llm_nvfp4_allow_w(const void*) {}
+extern "C" void rad_llm_nvfp3_allow_w(const void*) {}
+extern "C" void rad_llm_precompute_shared_gate(void*, const float*, const float*, int, int) {}
+extern "C" int rad_llm_hc_ring_prefill(void*, int, const float*, const float*, const float*, const float*, float*, float*, const float*, const uint8_t*, int, int, int, const uint8_t*, int, float*, void*, int, int, int, float, int) { return 1; }
 extern "C" void rad_llm_qsa_kmx_invalidate(const void*) {}
 struct HipPleCommitMulti16 { float* conv[16]; float* const* d_conv; int off[16]; int acc[16]; };
 
@@ -2394,7 +2398,7 @@ __global__ void hip_qsa_prep_k_multi_k(
         int t = off + lt, kv_pos = d_kv_pos[t];
         if (kv_pos < 0 || kv_pos >= max_ctx) continue;
         const float* kin = k_raw_in + (size_t)t * (size_t)idx_dim;
-        __half* kdst = k_raw + (size_t)(kv_pos & 4095) * (size_t)idx_dim;
+        __half* kdst = k_raw + (size_t)(kv_pos & 16383) * (size_t)idx_dim;
         for (int d = lane; d < idx_dim; d += 32) kdst[d] = __float2half(kin[d]);
         if (((kv_pos + 1) % kpool) == 0) {
             __syncthreads();
@@ -2402,7 +2406,7 @@ __global__ void hip_qsa_prep_k_multi_k(
             float sq = 0.0f;
             for (int d = lane; d < idx_dim; d += 32) {
                 float acc = kin[d];
-                for (int m = 0; m < kpool - 1; ++m) acc += __half2float(k_raw[(size_t)((base_kv + m) & 4095) * (size_t)idx_dim + d]);
+                for (int m = 0; m < kpool - 1; ++m) acc += __half2float(k_raw[(size_t)((base_kv + m) & 16383) * (size_t)idx_dim + d]);
                 float v = acc * inv_kp; sm_v[d] = v; sq = fmaf(v, v, sq);
             }
             for (int o = 16; o > 0; o >>= 1) sq += __shfl_xor(sq, o, 32);

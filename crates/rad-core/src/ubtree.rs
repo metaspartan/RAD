@@ -81,6 +81,7 @@ struct UBTreeSelector {
 
 struct UbtSeqSlot {
     ctx_len: usize,
+    max_ctx: usize,
     kv: Vec<(DevBuf, DevBuf)>,
 }
 
@@ -330,14 +331,14 @@ impl UBTreeDrafter {
             Some("f32") => LinearFormat::F32,
             Some("q8") => LinearFormat::Q8_0,
             Some("q4") => LinearFormat::Q4_0,
-            _ => if n_layers <= 8 && n_embd <= 4096 { LinearFormat::Q8_0 } else if prefer_q4 { LinearFormat::Q4_0 } else { LinearFormat::Q8_0 },
+            _ => if prefer_q4 { LinearFormat::Q4_0 } else { LinearFormat::Q8_0 },
         };
         let fc_fmt = match std::env::var("RAD_UBTREE_FC_FMT").ok().as_deref() {
             Some("bf16") => LinearFormat::Bf16,
             Some("f32") => LinearFormat::F32,
             Some("q8") => LinearFormat::Q8_0,
             Some("q4") => LinearFormat::Q4_0,
-            _ => lin_fmt,
+            _ => LinearFormat::Q8_0,
         };
         let fc = src.load_linear_gpu("fc.weight", None, fc_fmt)?;
         let hidden_norm = src.load_f32_dev("hidden_norm.weight")?;
@@ -586,7 +587,9 @@ impl UBTreeDrafter {
             return Ok(self.multi_cap_users);
         }
         let mut cap = want_seqs.min(256);
-        let mut slot_ctx = self.max_ctx.min(32768 + self.block_size + 64);
+        let full_slot_ctx = self.max_ctx.min(32768 + self.block_size + 64);
+        let mut long_slots = 0usize;
+        let mut slot_ctx = full_slot_ctx;
         let per_tok_bytes = self.n_layers * self.n_head_kv * self.dh * 2 * 2;
         let mut free_b: usize = 0;
         let mut total_b: usize = 0;
@@ -608,21 +611,37 @@ impl UBTreeDrafter {
             }
             let budget = avail_b.saturating_sub(reserve_b);
             if cap > 16 && per_tok_bytes > 0 {
-                let max_ctx_for_cap = budget / ((cap - 1) * per_tok_bytes).max(1);
-                if max_ctx_for_cap < slot_ctx && max_ctx_for_cap >= 2048 + self.block_size + 64 {
-                    slot_ctx = (max_ctx_for_cap & !255usize).max(2048 + self.block_size + 64);
+                let want_long = 7usize.min(cap - 1);
+                let long_bytes = want_long * full_slot_ctx * per_tok_bytes;
+                let rem_extra = (cap - 1).saturating_sub(want_long);
+                let min_short = 2048 + self.block_size + 64;
+                if budget > long_bytes + rem_extra * min_short * per_tok_bytes {
+                    long_slots = want_long;
+                    let rem_budget = budget - long_bytes;
+                    let max_ctx_rem = rem_budget / (rem_extra * per_tok_bytes).max(1);
+                    if max_ctx_rem < full_slot_ctx {
+                        slot_ctx = (max_ctx_rem & !255usize).max(min_short);
+                    }
+                } else {
+                    let max_ctx_for_cap = budget / ((cap - 1) * per_tok_bytes).max(1);
+                    if max_ctx_for_cap < slot_ctx && max_ctx_for_cap >= min_short {
+                        slot_ctx = (max_ctx_for_cap & !255usize).max(min_short);
+                    }
                 }
             }
+            let long_bytes = long_slots * full_slot_ctx * per_tok_bytes;
+            let rem_budget = budget.saturating_sub(long_bytes);
             let per_slot = slot_ctx * per_tok_bytes;
-            let fit = budget / per_slot.max(1);
+            let fit = long_slots + rem_budget / per_slot.max(1);
             cap = cap.min(fit + 1);
         }
-        let kv_bytes_per_layer = slot_ctx * self.n_head_kv * self.dh * 2;
         if cap <= 1 {
             return Ok(1);
         }
         let mut slots = Vec::with_capacity(cap - 1);
-        for _ in 1..cap {
+        for s_idx in 0..(cap - 1) {
+            let s_ctx = if s_idx < long_slots { full_slot_ctx } else { slot_ctx };
+            let kv_bytes_per_layer = s_ctx * self.n_head_kv * self.dh * 2;
             let mut kv = Vec::with_capacity(self.n_layers);
             for _ in 0..self.n_layers {
                 let mut kc = dev_alloc(kv_bytes_per_layer)?;
@@ -631,7 +650,7 @@ impl UBTreeDrafter {
                 let _ = vc.zero();
                 kv.push((kc, vc));
             }
-            slots.push(UbtSeqSlot { ctx_len: 0, kv });
+            slots.push(UbtSeqSlot { ctx_len: 0, max_ctx: s_ctx, kv });
         }
         let max_b = cap * self.block_size;
         let max_pred = cap * (self.block_size.saturating_sub(1).max(1));
@@ -690,7 +709,11 @@ impl UBTreeDrafter {
     }
 
     pub fn slot_max_ctx(&self, seq: usize) -> usize {
-        if seq == 0 { self.max_ctx } else { self.extra_max_ctx }
+        if seq == 0 {
+            self.max_ctx
+        } else {
+            self.extra_slots.get(seq - 1).map(|s| s.max_ctx).unwrap_or(self.extra_max_ctx)
+        }
     }
 
     pub fn slot_ctx_len(&self, seq: usize) -> usize {
@@ -725,8 +748,9 @@ impl UBTreeDrafter {
         if seq == 0 {
             (self.layers[li].k_cache.ptr as *mut u16, self.layers[li].v_cache.ptr as *mut u16, self.max_ctx)
         } else {
-            let kv = &self.extra_slots[seq - 1].kv[li];
-            (kv.0.ptr as *mut u16, kv.1.ptr as *mut u16, self.extra_max_ctx)
+            let sl = &self.extra_slots[seq - 1];
+            let kv = &sl.kv[li];
+            (kv.0.ptr as *mut u16, kv.1.ptr as *mut u16, sl.max_ctx)
         }
     }
 
@@ -809,7 +833,7 @@ impl UBTreeDrafter {
         if n_tok == 0 {
             return Ok(());
         }
-        if seq - 1 >= self.extra_slots.len() || pos0 + n_tok > self.extra_max_ctx {
+        if seq - 1 >= self.extra_slots.len() || pos0 + n_tok > self.slot_max_ctx(seq) {
             anyhow::bail!("ubtree seq {seq} overflow");
         }
         let s = self.stream;
@@ -884,14 +908,17 @@ impl UBTreeDrafter {
     }
 
     pub fn propose_suffix(&self, anchor_tok: i32, max_len: usize) -> Option<UBTreeProposal> {
-        let cap = max_len.clamp(1, 15);
+        let cap = max_len.clamp(1, 63);
         let (mlen, mut suf) = self.suffix.match_local(cap)?;
         let min_m = if self.df2_selector.is_some() { 4 } else { 3 };
         if mlen < min_m || suf.len() < 2 {
             return None;
         }
-        if self.df2_selector.is_some() && mlen <= 5 && suf.len() > 7 {
-            suf.truncate(7);
+        if self.df2_selector.is_some() {
+            let lim = if mlen <= 5 { 7 } else if mlen <= 8 { 15 } else if mlen <= 14 { 31 } else { cap };
+            if suf.len() > lim {
+                suf.truncate(lim);
+            }
         }
         let n = 1 + suf.len();
         let mut tokens = Vec::with_capacity(n);
@@ -899,7 +926,7 @@ impl UBTreeDrafter {
         tokens.extend_from_slice(&suf);
         let parents: Vec<i32> = (0..n).map(|i| i as i32 - 1).collect();
         let depths: Vec<i32> = (0..n).map(|i| i as i32).collect();
-        let anc: Vec<u64> = (0..n).map(|i| (1u64 << (i + 1)) - 1).collect();
+        let anc: Vec<u64> = (0..n).map(|i| if i >= 63 { u64::MAX } else { (1u64 << (i + 1)) - 1 }).collect();
         Some(UBTreeProposal { tokens, parents, depths, anc })
     }
 
@@ -910,10 +937,13 @@ impl UBTreeDrafter {
         stats: &AdaptiveSuffixStats,
         max_len: usize,
     ) -> Option<UBTreeProposal> {
-        let cap = max_len.clamp(1, 15);
+        let cap = max_len.clamp(1, 63);
         let mut draft = self.suffix.propose_adaptive(corpus, stats, cap, 4, 0.20, 2.2)?;
-        if self.df2_selector.is_some() && draft.match_len <= 5 && draft.tokens.len() > 7 {
-            draft.tokens.truncate(7);
+        if self.df2_selector.is_some() {
+            let lim = if draft.match_len <= 5 { 15 } else if draft.match_len <= 8 { 31 } else if draft.match_len <= 14 { 47 } else { cap };
+            if draft.tokens.len() > lim {
+                draft.tokens.truncate(lim);
+            }
         }
         let n = 1 + draft.tokens.len();
         let mut tokens = Vec::with_capacity(n);
@@ -921,8 +951,38 @@ impl UBTreeDrafter {
         tokens.extend_from_slice(&draft.tokens);
         let parents: Vec<i32> = (0..n).map(|i| i as i32 - 1).collect();
         let depths: Vec<i32> = (0..n).map(|i| i as i32).collect();
-        let anc: Vec<u64> = (0..n).map(|i| (1u64 << (i + 1)) - 1).collect();
+        let anc: Vec<u64> = (0..n).map(|i| if i >= 63 { u64::MAX } else { (1u64 << (i + 1)) - 1 }).collect();
         Some(UBTreeProposal { tokens, parents, depths, anc })
+    }
+
+    pub fn try_graft_suffix(
+        &self,
+        prop: &mut UBTreeProposal,
+        corpus: Option<&SuffixCorpus>,
+        stats: &AdaptiveSuffixStats,
+        avail_ctx: usize,
+    ) {
+        let cur_n = prop.tokens.len();
+        if cur_n < 4 || cur_n >= 48 || avail_ctx <= cur_n + 2 {
+            return;
+        }
+        let is_linear = prop.parents.iter().enumerate().all(|(i, &p)| p == i as i32 - 1);
+        if !is_linear {
+            return;
+        }
+        let max_add = 16usize.min(avail_ctx.saturating_sub(cur_n + 1)).min(63 - cur_n);
+        if max_add < 2 {
+            return;
+        }
+        if let Some(ext) = self.suffix.propose_graft(&prop.tokens[1..], corpus, stats, max_add, 4, 0.25, 2.0) {
+            for tok in ext {
+                let idx = prop.tokens.len();
+                prop.tokens.push(tok);
+                prop.parents.push(idx as i32 - 1);
+                prop.depths.push(idx as i32);
+                prop.anc.push(if idx >= 63 { u64::MAX } else { (1u64 << (idx + 1)) - 1 });
+            }
+        }
     }
 
     pub fn observe_suffix_verdict(&mut self, stats: &mut AdaptiveSuffixStats, num_accepted: usize) {
@@ -1019,7 +1079,7 @@ impl UBTreeDrafter {
         if snap.kv_layers.len() != self.layers.len() {
             anyhow::bail!("ubtree snapshot layer mismatch");
         }
-        if seq - 1 >= self.extra_slots.len() || snap.ctx_len > self.extra_max_ctx {
+        if seq - 1 >= self.extra_slots.len() || snap.ctx_len > self.slot_max_ctx(seq) {
             anyhow::bail!("ubtree seq {seq} snapshot overflow");
         }
         let s = self.stream;

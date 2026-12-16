@@ -4,7 +4,7 @@ use crate::arch::config::LlmConfig;
 use crate::arch::ops_ext;
 use crate::weights::{dev_alloc, GpuLinear, LinearFormat, WeightSource};
 
-pub const QSA_RAW_RING: usize = 4096;
+pub const QSA_RAW_RING: usize = 16384;
 
 pub struct QsaLayerWeights {
     pub wq: GpuLinear,
@@ -668,6 +668,27 @@ impl QsaState {
         softcap: f32,
         is_tree: bool,
     ) -> bool {
+        self.run_sparse_f16_ctx(s, q, kc, vc, d_tree_anc, out, d_pos0_opt, pos0_imm, b, n_head, n_head_kv, dh, self.max_ctx, softcap, is_tree)
+    }
+
+    pub fn run_sparse_f16_ctx(
+        &self,
+        s: HipStream,
+        q: *const f32,
+        kc: *const u16,
+        vc: *const u16,
+        d_tree_anc: *const u64,
+        out: *mut f32,
+        d_pos0_opt: *const i32,
+        pos0_imm: i32,
+        b: usize,
+        n_head: i32,
+        n_head_kv: i32,
+        dh: i32,
+        kv_max_ctx: usize,
+        softcap: f32,
+        is_tree: bool,
+    ) -> bool {
         let rc = unsafe {
             ops_ext::rad_llm_gqa_qsa_f16(
                 s,
@@ -684,7 +705,7 @@ impl QsaState {
                 n_head,
                 n_head_kv,
                 dh,
-                self.max_ctx as i32,
+                kv_max_ctx as i32,
                 self.kpool as i32,
                 self.top_k_blocks as i32,
                 softcap,

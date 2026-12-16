@@ -301,6 +301,9 @@ struct StdActiveSlot {
     grammar: Option<JsonGrammarState>,
     recent: Vec<i32>,
     started_at: Instant,
+    spec_acc_ema: f32,
+    spec_rounds: u32,
+    spec_wide: bool,
 }
 
 struct StdPrefillSlot {
@@ -864,7 +867,7 @@ pub(crate) fn run_standard_worker(
                             metrics.prefill_us_total.fetch_add((pp_s * 1e6 / take_n as f64) as u64, Ordering::Relaxed);
                             metrics.observe_ttft(pp_s);
                             ui.on_slot_prefill_done(seq, prompt_n, 0, pp_ms, "none");
-                            active.push(StdActiveSlot { seq, job, cur_tok, emitted: 0, prompt_n, cached_n: 0, pp_ms, greedy, ubtree_synced: want_ubt_batch, mtp_synced: false, suffix: None, grammar: None, recent: Vec::new(), started_at: Instant::now() });
+                            active.push(StdActiveSlot { seq, job, cur_tok, emitted: 0, prompt_n, cached_n: 0, pp_ms, greedy, ubtree_synced: want_ubt_batch, mtp_synced: false, suffix: None, grammar: None, recent: Vec::new(), started_at: Instant::now(), spec_acc_ema: 0.0, spec_rounds: 0, spec_wide: false });
                         }
                         metrics.requests_active.store(active.len() as i64, Ordering::Relaxed);
                         while let Ok(job) = rx.try_recv() { pending.push(job); }
@@ -896,6 +899,7 @@ pub(crate) fn run_standard_worker(
                 continue;
             }
             free_seqs.sort_unstable_by(|a, b| b.cmp(a));
+            let need_ctx = prompt_n + job.max_tokens.min(2048);
             let preserve_seq0 = active.is_empty()
                 && free_seqs.len() >= 2
                 && free_seqs.last() == Some(&0)
@@ -912,11 +916,19 @@ pub(crate) fn run_standard_worker(
                                 && job.prompt_ids.starts_with(&ls.target.tokens))
                     })
                     .unwrap_or(false);
-            let seq = if preserve_seq0 {
-                free_seqs.remove(free_seqs.len() - 2)
+            let pick_idx = if preserve_seq0 && engine.slot_max_ctx(free_seqs[free_seqs.len() - 2]) > prompt_n {
+                Some(free_seqs.len() - 2)
             } else {
-                free_seqs.pop().unwrap()
+                free_seqs
+                    .iter()
+                    .rposition(|&sq| engine.slot_max_ctx(sq) > need_ctx)
+                    .or_else(|| free_seqs.iter().rposition(|&sq| engine.slot_max_ctx(sq) > prompt_n))
             };
+            let Some(pick_idx) = pick_idx else {
+                pending.insert(0, job);
+                break;
+            };
+            let seq = free_seqs.remove(pick_idx);
             if job.echo_logprobs {
                 metrics.requests_prefilling.store(1, Ordering::Relaxed);
                 let tp = Instant::now();
@@ -1497,7 +1509,7 @@ pub(crate) fn run_standard_worker(
                     }
                 }
                 let rem = prompt_n.saturating_sub(start_pos);
-                let default_chunk = if engine.max_batch >= 4096 { 4096usize } else { 2048usize.min(engine.max_batch) };
+                let default_chunk = if engine.max_batch >= 8192 { 8192usize } else if engine.max_batch >= 4096 { 4096usize } else { 2048usize.min(engine.max_batch) };
                 let chunk_lim = if prefill_chunk_size > 0 {
                     prefill_chunk_size.clamp(64, engine.max_batch.max(64))
                 } else {
@@ -1658,6 +1670,9 @@ pub(crate) fn run_standard_worker(
                 grammar,
                 recent: Vec::new(),
                 started_at: Instant::now(),
+                spec_acc_ema: 0.0,
+                spec_rounds: 0,
+                spec_wide: false,
             });
             metrics.requests_active.store(active.len() as i64, Ordering::Relaxed);
         }
@@ -1665,7 +1680,7 @@ pub(crate) fn run_standard_worker(
         if !prefilling.is_empty() {
             let mut pf = prefilling.remove(0);
             let prompt_n = pf.job.prompt_ids.len();
-            let chunk_lim = if active.is_empty() { engine.max_batch } else if engine.max_batch >= 4096 { 4096usize } else { 2048usize.min(engine.max_batch) };
+            let chunk_lim = if active.is_empty() { engine.max_batch } else if engine.max_batch >= 8192 { 8192usize } else if engine.max_batch >= 4096 { 4096usize } else { 2048usize.min(engine.max_batch) };
             let end = (pf.next_pos + chunk_lim).min(prompt_n);
             let is_last = end == prompt_n;
             metrics.requests_prefilling.store(1, Ordering::Relaxed);
@@ -1717,6 +1732,9 @@ pub(crate) fn run_standard_worker(
                         grammar: pf.grammar,
                         recent: Vec::new(),
                         started_at: Instant::now(),
+                        spec_acc_ema: 0.0,
+                        spec_rounds: 0,
+                        spec_wide: false,
                     });
                 }
                 Ok(None) => {
@@ -1789,7 +1807,7 @@ pub(crate) fn run_standard_worker(
                 free_seqs.push(slot.seq);
                 continue;
             }
-            if slot.emitted >= slot.job.max_tokens || engine.seq_pos(slot.seq) >= engine.max_ctx - 1 {
+            if slot.emitted >= slot.job.max_tokens || engine.seq_pos(slot.seq) >= engine.slot_max_ctx(slot.seq) - 1 {
                 if let Some(ref mut c) = suffix_corpus {
                     if slot.recent.len() >= 4 {
                         c.ingest_document(&slot.job.prompt_ids, &slot.recent);
@@ -1815,7 +1833,12 @@ pub(crate) fn run_standard_worker(
         if active.len() == 1 && active[0].seq == 0 && active[0].ubtree_synced && ubtree.is_some() && pending.is_empty() {
             let dr = ubtree.as_mut().unwrap();
             let slot = &mut active[0];
-            let n_nodes = if ubtree_nodes >= 2 { ubtree_nodes } else { dr.default_tree_nodes };
+            let base_nodes = if ubtree_nodes >= 2 { ubtree_nodes } else { dr.default_tree_nodes };
+            let n_nodes = if ubtree_nodes < 2 && !cfg!(target_os = "macos") && dr.block_size >= 16 && base_nodes < 16 && slot.spec_wide {
+                16
+            } else {
+                base_nodes
+            };
             let avail_ctx = engine.max_ctx.min(dr.max_ctx).saturating_sub(engine.pos + 2);
             if avail_ctx >= 4 && slot.emitted + 1 < slot.job.max_tokens {
                 let eff_nodes = n_nodes.min(avail_ctx);
@@ -1838,12 +1861,14 @@ pub(crate) fn run_standard_worker(
                         slot.cur_tok,
                         suffix_corpus.as_ref(),
                         &suffix_stats,
-                        eff_nodes.max(17) - 1,
+                        eff_nodes.max(48).min(avail_ctx).saturating_sub(1),
                     ) {
                         used_suffix = true;
                         sp
                     } else {
-                        dr.draft_tree(slot.cur_tok, &mut engine, eff_nodes)?
+                        let mut dp = dr.draft_tree(slot.cur_tok, &mut engine, eff_nodes)?;
+                        dr.try_graft_suffix(&mut dp, suffix_corpus.as_ref(), &suffix_stats, avail_ctx);
+                        dp
                     };
                     let pos0 = engine.pos;
                     let preds = tp_exec(tp_ref, || TpCmd::VerifyUbtree { tokens: prop.tokens.clone(), parents: prop.parents.clone(), depths: prop.depths.clone(), anc: prop.anc.clone() }, || engine.verify_ubtree_sampled(&prop.tokens, &prop.parents, &prop.depths, &prop.anc, &dr.target_layer_ids, sample_cfg))?;
@@ -1885,6 +1910,16 @@ pub(crate) fn run_standard_worker(
                 match step_res {
                     Ok((_, extra, last_pred)) => {
                         let round_acc = (extra.len() + 1) as u64;
+                        let r_f = round_acc as f32;
+                        slot.spec_rounds = slot.spec_rounds.saturating_add(1);
+                        slot.spec_acc_ema = if slot.spec_rounds == 1 { r_f } else { slot.spec_acc_ema * 0.65 + r_f * 0.35 };
+                        if slot.spec_rounds >= 3 {
+                            if !slot.spec_wide && slot.spec_acc_ema >= 4.4 {
+                                slot.spec_wide = true;
+                            } else if slot.spec_wide && slot.spec_acc_ema < 3.6 {
+                                slot.spec_wide = false;
+                            }
+                        }
                         metrics.spec_rounds_total.fetch_add(1, Ordering::Relaxed);
                         metrics.spec_accepted_tokens_total.fetch_add(round_acc, Ordering::Relaxed);
                         let mut cancelled = false;
@@ -2149,7 +2184,7 @@ pub(crate) fn run_standard_worker(
             }
         }
 
-        let long_k = std::env::var("RAD_MULTI_SPEC_LONG_K").ok().and_then(|v| v.parse::<usize>().ok()).unwrap_or(2);
+        let long_k = std::env::var("RAD_MULTI_SPEC_LONG_K").ok().and_then(|v| v.parse::<usize>().ok()).unwrap_or(4);
         let is_long_multi = active.len() >= 3 && active.iter().any(|slot| engine.seq_pos(slot.seq) >= 4096);
         let want_multi_ubt = runtime_spec_enabled
             && engine.supports_multi_spec()
@@ -2167,7 +2202,7 @@ pub(crate) fn run_standard_worker(
                                 && slot.seq < dr.multi_max_seqs()
                                 && slot.grammar.is_none()
                                 && (slot.greedy || (slot.job.sampling.repetition_penalty - 1.0).abs() < 1e-4)
-                                && engine.seq_pos(slot.seq) + dr.block_size + 2 < engine.max_ctx
+                                && engine.seq_pos(slot.seq) + dr.block_size + 2 < engine.slot_max_ctx(slot.seq)
                                 && dr.slot_ctx_len(slot.seq) + dr.block_size + 2 < dr.slot_max_ctx(slot.seq)
                         })
                 })
@@ -2180,7 +2215,7 @@ pub(crate) fn run_standard_worker(
             let env_k_c4 = std::env::var("RAD_MULTI_SPEC_K_C4").ok().and_then(|v| v.parse::<usize>().ok());
             let env_k_c8 = std::env::var("RAD_MULTI_SPEC_K_C8").ok().and_then(|v| v.parse::<usize>().ok());
             let max_k = if is_long_multi {
-                long_k.clamp(2, 6)
+                long_k.clamp(2, 8)
             } else {
                 env_k.unwrap_or(match n_u {
                     1 => dr.block_size,
@@ -2217,7 +2252,7 @@ pub(crate) fn run_standard_worker(
                 let mut offsets = Vec::with_capacity(n_u);
                 let mut cur_off = 0usize;
                 for u in 0..n_u {
-                    let avail = engine.max_ctx.saturating_sub(pos0s[u] + 2).max(1);
+                    let avail = engine.slot_max_ctx(seqs[u]).saturating_sub(pos0s[u] + 2).max(1);
                     let lim = avail.min(chains[u].len()).max(1);
                     chains[u].truncate(lim);
                     offsets.push(cur_off);
@@ -2239,7 +2274,7 @@ pub(crate) fn run_standard_worker(
                         if p == ch[j + 1]
                             && (slot.job.ignore_eos || !engine.is_eos(p))
                             && slot.emitted + ex.len() + 1 < slot.job.max_tokens
-                            && pos0s[u] + n_acc + 1 < engine.max_ctx
+                            && pos0s[u] + n_acc + 1 < engine.slot_max_ctx(seqs[u])
                         {
                             ex.push(p);
                             n_acc += 1;

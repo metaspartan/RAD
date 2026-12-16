@@ -1189,6 +1189,30 @@ extern "C" {
         b: i32,
         write_q8: i32,
     ) -> i32;
+    pub fn rad_llm_hc_ring_prefill(
+        s: HipStream,
+        is_shared_moe: i32,
+        norm_in: *const f32,
+        gate_w: *const f32,
+        delta_or_sh: *const f32,
+        moe_accum: *const f32,
+        streams: *mut f32,
+        inject_g: *mut f32,
+        w_norm: *const f32,
+        w_down: *const u8,
+        down_is_q8: i32,
+        down_n_out: i32,
+        low_rank: i32,
+        w_up: *const u8,
+        up_is_q8: i32,
+        dst: *mut f32,
+        q8_out: *mut core::ffi::c_void,
+        n_embd: i32,
+        hc_mult: i32,
+        b: i32,
+        eps: f32,
+        skip_f32_dst: i32,
+    ) -> i32;
     pub fn rad_llm_gemv_f16_pair_b1(
         s: HipStream,
         wa: *const f32,
@@ -1512,6 +1536,9 @@ extern "C" {
     ) -> i32;
     pub fn rad_llm_hc_streams_bf16(s: HipStream, streams: *mut f32, n_elems: i32, enable: i32) -> i32;
     pub fn rad_llm_bf16_suppress(on: i32) -> i32;
+    pub fn rad_llm_nvfp4_allow_w(w: *const std::ffi::c_void);
+    pub fn rad_llm_nvfp3_allow_w(w: *const std::ffi::c_void);
+    pub fn rad_llm_precompute_shared_gate(s: HipStream, norm_in: *const f32, gate_w: *const f32, k: i32, b: i32);
     pub fn rad_llm_moe_iq_supported() -> i32;
     pub fn rad_llm_moe_iq_init_tables(
         iq2xxs: *const u64,

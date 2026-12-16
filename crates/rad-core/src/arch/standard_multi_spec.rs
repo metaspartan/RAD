@@ -71,6 +71,7 @@ impl StandardLlm {
             let pos_ids: Vec<i32> = (start_pos..start_pos + chunk_len).map(|i| i as i32).collect();
             if keep > 0 {
                 if self.begin_prefill_dev_cap(&cap_layer_ids, skip, keep)? {
+                    self.skip_last_layer_tail = if is_last { 0 } else { 2 };
                     let run_res = self.forward_chunk_ext(Some(chunk_toks), None, &pos_ids, start_pos, None, None, None);
                     let cap_ptr = self.end_prefill_dev_cap();
                     run_res?;
@@ -83,6 +84,7 @@ impl StandardLlm {
                         .iter()
                         .map(|&lid| (lid, Vec::new()))
                         .collect();
+                    self.skip_last_layer_tail = if is_last { 0 } else { 2 };
                     self.forward_chunk_ext(Some(chunk_toks), None, &pos_ids, start_pos, None, Some(&mut cap), None)?;
                     if skip > 0 {
                         dr.set_ctx_len_seq(seq, start_pos + skip);
@@ -100,6 +102,7 @@ impl StandardLlm {
                     dr.inject_context_seq(seq, &concat_feats, start_pos + skip, keep)?;
                 }
             } else {
+                self.skip_last_layer_tail = if is_last { 0 } else { 2 };
                 self.forward_chunk_ext(Some(chunk_toks), None, &pos_ids, start_pos, None, None, None)?;
                 dr.set_ctx_len_seq(seq, start_pos + chunk_len);
             }
@@ -149,7 +152,7 @@ impl StandardLlm {
             offsets.push(toks_flat.len());
             let p0 = self.seq_pos(sq);
             pos0s.push(p0);
-            if p0 + ch.len() >= self.max_ctx {
+            if p0 + ch.len() >= self.slot_max_ctx(sq) {
                 anyhow::bail!("multi spec ctx overflow seq={sq}");
             }
             max_chain = max_chain.max(ch.len());
@@ -852,7 +855,7 @@ impl StandardLlm {
                             }
                             offs_i[u] = offsets[u] as i32;
                             lens_i[u] = lengths[u] as i32;
-                            caps_i[u] = self.max_ctx as i32;
+                            caps_i[u] = self.slot_max_ctx(seqs[u]) as i32;
                             p0_i[u] = pos0s[u] as i32;
                             if lens_i[u] > max_ku { max_ku = lens_i[u]; }
                         }
@@ -916,6 +919,7 @@ impl StandardLlm {
                         let pos0_u = pos0s[u];
                         let d_p0_u = if use_dpos { unsafe { (self.d_kv_pos.ptr as *const i32).add(off) } } else { std::ptr::null() };
                         let (kc, vc) = self.slot_kv_ptrs(seqs[u], kv_idx);
+                        let slot_cap = self.slot_max_ctx(seqs[u]);
                         unsafe {
                             if !qk_batched {
                                 ops_ext::rad_llm_qk_norm_rope_kv(
@@ -934,7 +938,7 @@ impl StandardLlm {
                                     self.cfg.n_head_kv as i32,
                                     self.cfg.head_dim as i32,
                                     layer_rope_dim,
-                                    self.max_ctx as i32,
+                                    slot_cap as i32,
                                     layer_theta,
                                     self.cfg.rms_eps,
                                     layer_neox,
@@ -972,7 +976,7 @@ impl StandardLlm {
                                         if use_tq {
                                             qsa.run_sparse_tq(s, (self.q_buf.ptr as *const f32).add(off * q_stride), kc as *const u32, vc as *const u32, d_anc_ptr, (self.attn_out.ptr as *mut f32).add(off * q_stride), d_p0_u, pos0_u as i32, ku, self.cfg.n_head as i32, self.cfg.n_head_kv as i32, self.cfg.head_dim as i32, self.cfg.attn_logit_softcap, self.kv_tq_bits, true)
                                         } else {
-                                            qsa.run_sparse_f16(s, (self.q_buf.ptr as *const f32).add(off * q_stride), kc as *const u16, vc as *const u16, d_anc_ptr, (self.attn_out.ptr as *mut f32).add(off * q_stride), d_p0_u, pos0_u as i32, ku, self.cfg.n_head as i32, self.cfg.n_head_kv as i32, self.cfg.head_dim as i32, self.cfg.attn_logit_softcap, true)
+                                            qsa.run_sparse_f16_ctx(s, (self.q_buf.ptr as *const f32).add(off * q_stride), kc as *const u16, vc as *const u16, d_anc_ptr, (self.attn_out.ptr as *mut f32).add(off * q_stride), d_p0_u, pos0_u as i32, ku, self.cfg.n_head as i32, self.cfg.n_head_kv as i32, self.cfg.head_dim as i32, slot_cap, self.cfg.attn_logit_softcap, true)
                                         }
                                     };
                                 }
@@ -983,9 +987,9 @@ impl StandardLlm {
                                 if use_tq {
                                     ops_ext::rad_llm_gqa_batch_tq(s, (self.q_buf.ptr as *const f32).add(off * q_stride), kc as *const u32, vc as *const u32, d_anc_ptr, (self.attn_out.ptr as *mut f32).add(off * q_stride), pos0_u as i32, ku as i32, self.cfg.n_head as i32, self.cfg.n_head_kv as i32, self.cfg.head_dim as i32, layer_swa, self.cfg.attn_logit_softcap, self.kv_tq_bits, 1);
                                 } else if use_dpos {
-                                    ops_ext::rad_llm_gqa_tree_dpos(s, (self.q_buf.ptr as *const f32).add(off * q_stride), kc as *const u16, vc as *const u16, d_anc_ptr, (self.attn_out.ptr as *mut f32).add(off * q_stride), d_p0_u, ku as i32, self.cfg.n_head as i32, self.cfg.n_head_kv as i32, self.cfg.head_dim as i32, self.max_ctx as i32, layer_swa, self.cfg.attn_logit_softcap);
+                                    ops_ext::rad_llm_gqa_tree_dpos(s, (self.q_buf.ptr as *const f32).add(off * q_stride), kc as *const u16, vc as *const u16, d_anc_ptr, (self.attn_out.ptr as *mut f32).add(off * q_stride), d_p0_u, ku as i32, self.cfg.n_head as i32, self.cfg.n_head_kv as i32, self.cfg.head_dim as i32, slot_cap as i32, layer_swa, self.cfg.attn_logit_softcap);
                                 } else {
-                                    ops_ext::rad_llm_gqa_tree(s, (self.q_buf.ptr as *const f32).add(off * q_stride), kc as *const u16, vc as *const u16, d_anc_ptr, (self.attn_out.ptr as *mut f32).add(off * q_stride), pos0_u as i32, ku as i32, self.cfg.n_head as i32, self.cfg.n_head_kv as i32, self.cfg.head_dim as i32, self.max_ctx as i32, layer_swa, self.cfg.attn_logit_softcap);
+                                    ops_ext::rad_llm_gqa_tree(s, (self.q_buf.ptr as *const f32).add(off * q_stride), kc as *const u16, vc as *const u16, d_anc_ptr, (self.attn_out.ptr as *mut f32).add(off * q_stride), pos0_u as i32, ku as i32, self.cfg.n_head as i32, self.cfg.n_head_kv as i32, self.cfg.head_dim as i32, slot_cap as i32, layer_swa, self.cfg.attn_logit_softcap);
                                 }
                             }
                         }
@@ -1407,7 +1411,7 @@ impl StandardLlm {
         let mut pos_flat = Vec::new();
         for u in 0..n_users {
             let sq = seqs[u];
-            if sq >= max_s || prompts[u].is_empty() || prompts[u].len() >= self.max_ctx {
+            if sq >= max_s || prompts[u].is_empty() || prompts[u].len() >= self.slot_max_ctx(sq) {
                 anyhow::bail!("invalid seq/prompt in prefill_multi_seqs");
             }
             if gdn_fresh_batched {
@@ -1718,7 +1722,7 @@ impl StandardLlm {
                         let mut vc_ptrs = vec![std::ptr::null_mut::<u16>(); n_users];
                         let mut offs_i = vec![0i32; n_users];
                         let mut lens_i = vec![0i32; n_users];
-                        let caps_i = vec![self.max_ctx as i32; n_users];
+                        let caps_i: Vec<i32> = seqs.iter().map(|&sq| self.slot_max_ctx(sq) as i32).collect();
                         let mut max_ku = 0usize;
                         for u in 0..n_users {
                             let (kc, vc) = self.slot_kv_ptrs(seqs[u], kv_idx);
@@ -1831,9 +1835,10 @@ impl StandardLlm {
                         let off = offsets[u];
                         let ku = lengths[u];
                         let (kc, vc) = self.slot_kv_ptrs(seqs[u], kv_idx);
+                        let slot_cap = self.slot_max_ctx(seqs[u]) as i32;
                         if !kv_pf_batched {
                             unsafe {
-                                ops_ext::rad_llm_qk_norm_rope_kv(s, (self.q_buf.ptr as *mut f32).add(off * q_stride), (self.k_buf.ptr as *mut f32).add(off * kv_stride), (self.v_buf.ptr as *const f32).add(off * kv_stride), qn_ptr, kn_ptr, kc, vc, (self.d_pos.ptr as *const i32).add(off), (self.d_kv_pos.ptr as *const i32).add(off), ku as i32, self.cfg.n_head as i32, self.cfg.n_head_kv as i32, self.cfg.head_dim as i32, layer_rope_dim, self.max_ctx as i32, layer_theta, self.cfg.rms_eps, layer_neox, self.cfg.norm_weight_offset, if use_tq { 0 } else { 1 });
+                                ops_ext::rad_llm_qk_norm_rope_kv(s, (self.q_buf.ptr as *mut f32).add(off * q_stride), (self.k_buf.ptr as *mut f32).add(off * kv_stride), (self.v_buf.ptr as *const f32).add(off * kv_stride), qn_ptr, kn_ptr, kc, vc, (self.d_pos.ptr as *const i32).add(off), (self.d_kv_pos.ptr as *const i32).add(off), ku as i32, self.cfg.n_head as i32, self.cfg.n_head_kv as i32, self.cfg.head_dim as i32, layer_rope_dim, slot_cap, layer_theta, self.cfg.rms_eps, layer_neox, self.cfg.norm_weight_offset, if use_tq { 0 } else { 1 });
                                 if use_tq {
                                     ops_ext::rad_llm_tq_store_kv(s, (self.k_buf.ptr as *const f32).add(off * kv_stride), (self.v_buf.ptr as *const f32).add(off * kv_stride), kc as *mut u32, vc as *mut u32, (self.d_kv_pos.ptr as *const i32).add(off), ku as i32, self.cfg.n_head_kv as i32, self.cfg.head_dim as i32, self.kv_tq_bits);
                                 }
@@ -1848,7 +1853,7 @@ impl StandardLlm {
                             if use_tq {
                                 ops_ext::rad_llm_gqa_batch_tq(s, (self.q_buf.ptr as *const f32).add(off * q_stride), kc as *const u32, vc as *const u32, std::ptr::null(), (self.attn_out.ptr as *mut f32).add(off * q_stride), 0, ku as i32, self.cfg.n_head as i32, self.cfg.n_head_kv as i32, self.cfg.head_dim as i32, layer_swa, self.cfg.attn_logit_softcap, self.kv_tq_bits, 0);
                             } else {
-                                ops_ext::rad_llm_gqa_prefill(s, (self.q_buf.ptr as *const f32).add(off * q_stride), kc as *const u16, vc as *const u16, self.d_mask.ptr as *const i32, (self.attn_out.ptr as *mut f32).add(off * q_stride), 0, ku as i32, self.cfg.n_head as i32, self.cfg.n_head_kv as i32, self.cfg.head_dim as i32, self.max_ctx as i32, layer_swa, self.cfg.attn_logit_softcap, 0);
+                                ops_ext::rad_llm_gqa_prefill(s, (self.q_buf.ptr as *const f32).add(off * q_stride), kc as *const u16, vc as *const u16, self.d_mask.ptr as *const i32, (self.attn_out.ptr as *mut f32).add(off * q_stride), 0, ku as i32, self.cfg.n_head as i32, self.cfg.n_head_kv as i32, self.cfg.head_dim as i32, slot_cap, layer_swa, self.cfg.attn_logit_softcap, 0);
                             }
                         }
                     }
@@ -2168,6 +2173,11 @@ impl StandardLlm {
         }
         if self.max_batch >= 512 && self.max_ctx > 520 {
             let wt = vec![1i32; 512];
+            let _ = self.prefill_seq(0, &wt);
+            self.reset_seq(0);
+        }
+        if self.max_batch >= 2048 && self.max_ctx > 2100 {
+            let wt = vec![1i32; 2048];
             let _ = self.prefill_seq(0, &wt);
             self.reset_seq(0);
         }

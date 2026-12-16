@@ -10,6 +10,7 @@ use crate::weights::{dev_alloc, dev_copy_from, dev_copy_to_host, LinearFormat};
 
 pub(super) struct StdSeqSlot {
     pub(super) pos: usize,
+    pub(super) max_ctx: usize,
     pub(super) kv: Vec<StdKvLayer>,
     pub(super) qsa_kv: Vec<Option<QsaKvLayer>>,
     pub(super) conv_states: Vec<Option<DevBuf>>,
@@ -32,8 +33,8 @@ pub(super) struct StdMultiState {
 }
 
 impl StandardLlm {
-    fn alloc_slot(&self) -> Result<StdSeqSlot> {
-        let (k_bytes, v_bytes) = Self::kv_layer_bytes(self.max_ctx, self.cfg.n_head_kv, self.cfg.head_dim, self.kv_tq_bits);
+    fn alloc_slot(&self, slot_ctx: usize) -> Result<StdSeqSlot> {
+        let (k_bytes, v_bytes) = Self::kv_layer_bytes(slot_ctx, self.cfg.n_head_kv, self.cfg.head_dim, self.kv_tq_bits);
         let mut kv = Vec::with_capacity(self.kv.len());
         let mut conv_states: Vec<Option<DevBuf>> = Vec::with_capacity(self.layers.len());
         let mut gdn_ssm_states: Vec<Option<DevBuf>> = Vec::with_capacity(self.layers.len());
@@ -86,11 +87,11 @@ impl StandardLlm {
         } else {
             Vec::new()
         };
-        Ok(StdSeqSlot { pos: 0, kv, qsa_kv, conv_states, gdn_ssm_states, ple_prev_tokens, ple_conv_states })
+        Ok(StdSeqSlot { pos: 0, max_ctx: slot_ctx, kv, qsa_kv, conv_states, gdn_ssm_states, ple_prev_tokens, ple_conv_states })
     }
 
-    fn slot_bytes_estimate(&self) -> usize {
-        let (k_bytes, v_bytes) = Self::kv_layer_bytes(self.max_ctx, self.cfg.n_head_kv, self.cfg.head_dim, self.kv_tq_bits);
+    fn slot_bytes_estimate_ctx(&self, slot_ctx: usize) -> usize {
+        let (k_bytes, v_bytes) = Self::kv_layer_bytes(slot_ctx, self.cfg.n_head_kv, self.cfg.head_dim, self.kv_tq_bits);
         let mut tot = 0usize;
         for layer in &self.layers {
             match &layer.attn {
@@ -117,6 +118,14 @@ impl StandardLlm {
         tot.max(1)
     }
 
+    pub fn slot_max_ctx(&self, seq: usize) -> usize {
+        if seq == 0 {
+            self.max_ctx
+        } else {
+            self.multi.as_ref().and_then(|m| m.extra.get(seq - 1)).map(|s| s.max_ctx).unwrap_or(self.max_ctx)
+        }
+    }
+
     pub fn enable_multi(&mut self, want_seqs: usize) -> Result<usize> {
         if (!self.has_lm_head && self.tp_world <= 1) || want_seqs <= 1 || self.looped.is_some() || self.dsv41_mhc.is_some() || self.host_embd.is_some() {
             return Ok(1);
@@ -125,6 +134,11 @@ impl StandardLlm {
             return Ok(m.max_seqs);
         }
         let mut cap = want_seqs.min(self.max_batch).min(256);
+        let full_per_slot = self.slot_bytes_estimate_ctx(self.max_ctx);
+        let force_full = std::env::var("RAD_MULTI_FULL_CTX").ok().as_deref() == Some("1");
+        let use_tiered = !force_full && self.max_ctx > 36_864 && full_per_slot >= 1024 * 1024 * 1024;
+        let long_ctx = if use_tiered { 36_864usize.min(self.max_ctx) } else { self.max_ctx };
+        let short_ctx = if use_tiered { 8_192usize.min(self.max_ctx) } else { self.max_ctx };
         let mut free_b: usize = 0;
         let mut total_b: usize = 0;
         if unsafe { rad_hip::hipMemGetInfo(&mut free_b, &mut total_b) } == rad_hip::HIP_SUCCESS && free_b > 0 {
@@ -143,12 +157,27 @@ impl StandardLlm {
                 }
                 reserve_b = if cfg!(target_os = "macos") { 12 * 1024 * 1024 * 1024 } else { 24 * 1024 * 1024 * 1024 };
             }
-            let per_slot = self.slot_bytes_estimate();
             let logits_per = self.cfg.vocab_size * 4;
             let budget = avail_b.saturating_sub(reserve_b);
-            let fit = budget / (per_slot + logits_per).max(1);
-            cap = cap.min(fit + 1);
-            if per_slot >= 4 * 1024 * 1024 * 1024 {
+            if use_tiered {
+                let long_bytes = self.slot_bytes_estimate_ctx(long_ctx) + logits_per;
+                let short_bytes = self.slot_bytes_estimate_ctx(short_ctx) + logits_per;
+                let mut used = 0usize;
+                let mut fit = 0usize;
+                for s_idx in 1..cap {
+                    let need = if s_idx <= 3 { long_bytes } else { short_bytes };
+                    if used + need > budget {
+                        break;
+                    }
+                    used += need;
+                    fit += 1;
+                }
+                cap = cap.min(fit + 1);
+            } else {
+                let fit = budget / (full_per_slot + logits_per).max(1);
+                cap = cap.min(fit + 1);
+            }
+            if full_per_slot >= 4 * 1024 * 1024 * 1024 {
                 cap = cap.min(8);
             }
         }
@@ -156,8 +185,13 @@ impl StandardLlm {
             return Ok(1);
         }
         let mut extra = Vec::with_capacity(cap - 1);
-        for _ in 1..cap {
-            extra.push(self.alloc_slot()?);
+        for s_idx in 1..cap {
+            let s_ctx = if use_tiered {
+                if s_idx <= 3 { long_ctx } else { short_ctx }
+            } else {
+                self.max_ctx
+            };
+            extra.push(self.alloc_slot(s_ctx)?);
         }
         let logits_multi = dev_alloc(if self.has_lm_head { cap * self.cfg.vocab_size * 4 } else { 16 })?;
         let d_args_multi = dev_alloc(cap * 4)?;
@@ -193,6 +227,7 @@ impl StandardLlm {
         if let Some(ref mut m) = self.multi {
             if let Some(slot) = m.extra.get_mut(seq - 1) {
                 std::mem::swap(&mut self.pos, &mut slot.pos);
+                std::mem::swap(&mut self.max_ctx, &mut slot.max_ctx);
                 std::mem::swap(&mut self.kv, &mut slot.kv);
                 std::mem::swap(&mut self.conv_states, &mut slot.conv_states);
                 std::mem::swap(&mut self.gdn_ssm_states, &mut slot.gdn_ssm_states);
@@ -248,6 +283,7 @@ impl StandardLlm {
                 self.reset();
             }
             let pos_ids: Vec<i32> = (start_pos..start_pos + chunk_toks.len()).map(|i| i as i32).collect();
+            self.skip_last_layer_tail = if is_last { 0 } else { 2 };
             self.forward_chunk_ext(Some(chunk_toks), None, &pos_ids, start_pos, None, None, None)?;
             self.pos = start_pos + chunk_toks.len();
             if is_last {
@@ -1122,7 +1158,7 @@ impl StandardLlm {
                                             self.d_pos.ptr as *const i32, self.d_kv_pos.ptr as *const i32,
                                             layer_rope_dim, layer_theta, self.cfg.rms_eps, layer_neox, self.cfg.norm_weight_offset,
                                         ) && unsafe {
-                                            qsa.run_sparse_f16(
+                                            qsa.run_sparse_f16_ctx(
                                                 s,
                                                 (self.q_buf.ptr as *const f32).add(u * q_stride),
                                                 kc_ptrs[u],
@@ -1135,6 +1171,7 @@ impl StandardLlm {
                                                 self.cfg.n_head as i32,
                                                 self.cfg.n_head_kv as i32,
                                                 self.cfg.head_dim as i32,
+                                                self.slot_max_ctx(sq),
                                                 self.cfg.attn_logit_softcap,
                                                 false,
                                             )
@@ -1204,6 +1241,7 @@ impl StandardLlm {
                             for (u, &sq) in seqs.iter().enumerate() {
                                 let (kc, vc) = self.slot_kv_ptrs(sq, kv_idx);
                                 let p_u = positions[u];
+                                let slot_cap = self.slot_max_ctx(sq) as i32;
                                 unsafe {
                                     let store_f16 = if self.kv_tq_bits > 0 { 0 } else { 1 };
                                     ops_ext::rad_llm_qk_norm_rope_kv(
@@ -1222,7 +1260,7 @@ impl StandardLlm {
                                         self.cfg.n_head_kv as i32,
                                         self.cfg.head_dim as i32,
                                         layer_rope_dim,
-                                        self.max_ctx as i32,
+                                        slot_cap,
                                         layer_theta,
                                         self.cfg.rms_eps,
                                         layer_neox,
@@ -1267,7 +1305,7 @@ impl StandardLlm {
                                             self.cfg.n_head as i32,
                                             self.cfg.n_head_kv as i32,
                                             self.cfg.head_dim as i32,
-                                            self.max_ctx as i32,
+                                            slot_cap,
                                             layer_swa,
                                             self.cfg.attn_logit_softcap,
                                         );
@@ -1511,7 +1549,7 @@ impl StandardLlm {
                                             self.d_pos.ptr as *const i32, self.d_kv_pos.ptr as *const i32,
                                             layer_rope_dim, layer_theta, self.cfg.rms_eps, layer_neox, self.cfg.norm_weight_offset,
                                         ) && unsafe {
-                                            qsa.run_sparse_f16(
+                                            qsa.run_sparse_f16_ctx(
                                                 s,
                                                 (self.q_buf.ptr as *const f32).add(u * q_stride),
                                                 kc_ptrs[u],
@@ -1524,6 +1562,7 @@ impl StandardLlm {
                                                 self.cfg.n_head as i32,
                                                 self.cfg.n_head_kv as i32,
                                                 self.cfg.head_dim as i32,
+                                                self.slot_max_ctx(sq),
                                                 self.cfg.attn_logit_softcap,
                                                 false,
                                             )
@@ -1593,6 +1632,7 @@ impl StandardLlm {
                             for (u, &sq) in seqs.iter().enumerate() {
                                 let (kc, vc) = self.slot_kv_ptrs(sq, kv_idx);
                                 let p_u = positions[u];
+                                let slot_cap = self.slot_max_ctx(sq) as i32;
                                 unsafe {
                                     let store_f16 = if self.kv_tq_bits > 0 { 0 } else { 1 };
                                     ops_ext::rad_llm_qk_norm_rope_kv(
@@ -1611,7 +1651,7 @@ impl StandardLlm {
                                         self.cfg.n_head_kv as i32,
                                         self.cfg.head_dim as i32,
                                         layer_rope_dim,
-                                        self.max_ctx as i32,
+                                        slot_cap,
                                         layer_theta,
                                         self.cfg.rms_eps,
                                         layer_neox,
@@ -1656,7 +1696,7 @@ impl StandardLlm {
                                             self.cfg.n_head as i32,
                                             self.cfg.n_head_kv as i32,
                                             self.cfg.head_dim as i32,
-                                            self.max_ctx as i32,
+                                            slot_cap,
                                             layer_swa,
                                             self.cfg.attn_logit_softcap,
                                         );

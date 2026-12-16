@@ -3022,7 +3022,7 @@ kernel void mtl_qsa_prep_k_one(
         int kv_pos = d_kv_pos[t];
         if (kv_pos < 0 || kv_pos >= p.max_ctx) continue;
         const device float* kin = k_raw_in + ulong(t) * ulong(p.idx_dim);
-        device half* kdst = k_raw + ulong(kv_pos & 4095) * ulong(p.idx_dim);
+        device half* kdst = k_raw + ulong(kv_pos & 16383) * ulong(p.idx_dim);
         for (int d = int(lane); d < p.idx_dim; d += 32) kdst[d] = half(kin[d]);
         if (((kv_pos + 1) % p.kpool) == 0) {
             threadgroup_barrier(mem_flags::mem_threadgroup);
@@ -3033,7 +3033,7 @@ kernel void mtl_qsa_prep_k_one(
             for (int d = int(lane); d < p.idx_dim; d += 32) {
                 float acc = kin[d];
                 for (int m = 0; m < p.kpool - 1; ++m) {
-                    acc += float(k_raw[ulong((base_kv + m) & 4095) * ulong(p.idx_dim) + ulong(d)]);
+                    acc += float(k_raw[ulong((base_kv + m) & 16383) * ulong(p.idx_dim) + ulong(d)]);
                 }
                 float v = acc * inv_kp;
                 sm_v[d] = v;
@@ -3221,7 +3221,7 @@ kernel void mtl_qsa_prep_k_multi8(
         int kv_pos = d_kv_pos[t];
         if (kv_pos < 0 || kv_pos >= p.max_ctx) continue;
         const device float4* kin4 = reinterpret_cast<const device float4*>(k_raw_in + ulong(t) * ulong(p.idx_dim));
-        device half4* kdst4 = reinterpret_cast<device half4*>(k_raw + ulong(kv_pos & 4095) * ulong(p.idx_dim));
+        device half4* kdst4 = reinterpret_cast<device half4*>(k_raw + ulong(kv_pos & 16383) * ulong(p.idx_dim));
         kdst4[lane] = half4(kin4[lane]);
         if (((kv_pos + 1) % p.kpool) == 0) {
             simdgroup_barrier(mem_flags::mem_device);
@@ -3230,7 +3230,7 @@ kernel void mtl_qsa_prep_k_multi8(
             int p0 = max(0, d_pos[t] - (p.kpool - 1));
             float4 acc = kin4[lane];
             for (int m = 0; m < p.kpool - 1; ++m) {
-                const device half4* km4 = reinterpret_cast<const device half4*>(k_raw + ulong((base_kv + m) & 4095) * ulong(p.idx_dim));
+                const device half4* km4 = reinterpret_cast<const device half4*>(k_raw + ulong((base_kv + m) & 16383) * ulong(p.idx_dim));
                 acc += float4(km4[lane]);
             }
             float4 v = acc * inv_kp;
@@ -3882,7 +3882,7 @@ kernel void mtl_qsa_prep_k_all128(
         int kv_pos = d_kv_pos[t];
         if (kv_pos < 0 || kv_pos >= p.max_ctx) continue;
         const device float4* kin4 = reinterpret_cast<const device float4*>(k_raw_in + ulong(t) * ulong(p.idx_dim));
-        device half4* kdst4 = reinterpret_cast<device half4*>(k_raw + ulong(kv_pos & 4095) * ulong(p.idx_dim));
+        device half4* kdst4 = reinterpret_cast<device half4*>(k_raw + ulong(kv_pos & 16383) * ulong(p.idx_dim));
         kdst4[lane] = half4(kin4[lane]);
         if (((kv_pos + 1) % p.kpool) == 0) {
             simdgroup_barrier(mem_flags::mem_device);
@@ -3891,7 +3891,7 @@ kernel void mtl_qsa_prep_k_all128(
             int p0 = max(0, d_pos[t] - (p.kpool - 1));
             float4 acc = kin4[lane];
             for (int m = 0; m < p.kpool - 1; ++m) {
-                const device half4* km4 = reinterpret_cast<const device half4*>(k_raw + ulong((base_kv + m) & 4095) * ulong(p.idx_dim));
+                const device half4* km4 = reinterpret_cast<const device half4*>(k_raw + ulong((base_kv + m) & 16383) * ulong(p.idx_dim));
                 acc += float4(km4[lane]);
             }
             float4 v = acc * inv_kp;

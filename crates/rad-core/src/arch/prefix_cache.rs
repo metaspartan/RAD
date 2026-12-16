@@ -737,6 +737,7 @@ impl StandardLlm {
             };
             if keep > 0 {
                 if self.begin_prefill_dev_cap(&cap_layer_ids, skip, keep)? {
+                    self.skip_last_layer_tail = if off + chunk < total { 2 } else { 0 };
                     let run_res = self.forward_chunk_ext(Some(&tokens[off..off + chunk]), None, &pos_ids, off, None, None, None);
                     let cap_ptr = self.end_prefill_dev_cap();
                     run_res?;
@@ -749,6 +750,7 @@ impl StandardLlm {
                         .iter()
                         .map(|&lid| (lid, Vec::new()))
                         .collect();
+                    self.skip_last_layer_tail = if off + chunk < total { 2 } else { 0 };
                     self.forward_chunk_ext(Some(&tokens[off..off + chunk]), None, &pos_ids, off, None, Some(&mut cap), None)?;
                     if skip > 0 {
                         dr.ctx_len = off + skip;
@@ -766,6 +768,7 @@ impl StandardLlm {
                     dr.inject_context(&concat_feats, off + skip, keep)?;
                 }
             } else {
+                self.skip_last_layer_tail = if off + chunk < total { 2 } else { 0 };
                 self.forward_chunk_ext(Some(&tokens[off..off + chunk]), None, &pos_ids, off, None, None, None)?;
                 dr.ctx_len = off + chunk;
             }

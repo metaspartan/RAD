@@ -2,6 +2,21 @@
 
 All notable changes to RAD are documented in this file.
 
+## [v0.88.0]
+
+### Added & Improved
+- **AMD RDNA4 (`gfx1201`) FP8×FP8→FP32 QSA Attention Fix, EXL3-INT8 Auto-PLE Discovery & DFlash2 `Q8_0` Default** (`kernels/rocm/rad_qsa.hip`, `crates/rad-core/src/arch/ple.rs`, `crates/rad-core/src/ubtree.rs`):
+  - Fixed RDNA4 FP8 QSA sparse tail loop (`tail_beg`) in `rad_qsa.hip` to quantize FP16 K tiles via `store_k8` instead of writing raw FP16 `uint4` into FP8 LDS (`sm_k`), restoring full long-context acceptance length (`emit=4.88` at 2K, `453.4 tok/s` decode and `5,381 tok/s` prefill at `32K` on AMD Radeon AI PRO R9700).
+  - Added automatic sibling-directory GGUF PLE (`per_layer_token_embd.weight`) discovery in `PleState::try_load_st` (`RAD_PLE_GGUF` override preserved), enabling zero-flag coherent inference on HF `Qwen4-35B-A3B-EXL3-INT8` checkpoints (`6.0–7.0s` load, `11.30–11.71 ms` verify latency, `708.8 tok/s` code rewrite, `805.3 agg tok/s` B=8).
+  - Upgraded default DFlash2 drafter precision from `Q4_0` to `Q8_0` (`RAD_UBTREE_FMT=q4` override preserved), lifting single-user decode by `+26.7%` on R9700 (`299.1 -> 378.9 tok/s` code, `12.86 ms/step` vs `ROCm/plasm` `15.10 ms/step`, `742.7 tok/s` code rewrite, `840.0 agg tok/s` B=8, `5,596 tok/s` prefill) and lifting DGX Spark decode & concurrency across workloads.
+- **NVIDIA Blackwell (`sm_121a` DGX Spark) FP8/NVFP4 Prefill, Fused HC Ring & Speculative Decode Optimizations** (`kernels/cuda/{rad_cuda_mxfp8,rad_cuda_nvfp4_moe,rad_qsa_fp8,rad_qsa,rad_cuda_opt,rad_cuda_rt,rad_ops_cuda,rad_q2u_lm,rad_ubtree}.cu`, `crates/rad-core/src/arch/{standard,standard_multi,standard_multi_spec,q4hc,qsa,prefix_cache}.rs`, `crates/rad-core/src/suffix_spec.rs`):
+  - Added interior-layer (`8..31`) NVFP4 prefill allowlist (`rad_llm_nvfp4_allow_w`) on GDN QKV/gate & shared MLP projections while keeping edge layers (`0..7`, `32..39`) and attention projections in exact MXFP8, plus opt-in `RAD_NVFP3_MOE` decode shadow (`rad_llm_nvfp3_allow_w`), FP8 QSA V/K shadows (`RAD_QSA_VFP8`, `RAD_QSA_KMX`), FP8 HC streams, fused HC ring transitions, and `skip_last_layer_tail` chunked prefill pruning.
+  - Verified clean 7-lane **SparkModelBench (`1× DGX Spark GB10 TP=1`)** with zero manual env vars: **`82.3` SparkIndex** (`+3.9` over `v0.77.0`'s `78.4`; **20.0/20.0** fidelity with `0.6208` 32K NLL and **24/24** needles; `9,052 / 9,440 / 9,217 / 8,757 / 7,825 tok/s` cold prefill across `8K..262K`; `162.4 / 104.0 / 478.7 tok/s` decode; `16.61s` staggered C4; `10/12` quality), outperforming `vLLM + DFlash2` (`66.5`), `SGLang + DFlash2` (`66.9`), and `llama.cpp + DFlash2` (`50.5`).
+- **Cross-Platform Multi-Engine Verification (`Qwen4-35B-A3B + DFlash2`, `2K–32K` Long Context)**:
+  - **AMD R9700 (`ROCm`)**: RAD `4,657–5,596` prefill / `310–453` decode vs `llama.cpp` `2,770–3,322` / `57–63` and `Plasm` (`~140` prefill, hard-capped at `2048` ctx).
+  - **Apple M5 Max (`Metal`)**: RAD `4,489–5,272` prefill / `210–328` decode vs `mlx-serve` `3,030–3,198` / `120–159` and `omlx` `1,522–3,010` / `137–169`.
+  - **NVIDIA DGX Spark (`CUDA`)**: RAD `8,757–9,440` prefill (`8K–128K`) / `162–479` decode (`197–263` live `2K–32K` code) vs `vLLM + DFlash2` (`4,013–4,194` / `51–103`), `SGLang + DFlash2` (`3,696–3,889` / `93–264`), and `llama.cpp + DFlash2` (`40–76`).
+
 ## [v0.87.1]
 
 ### Fixed

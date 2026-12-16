@@ -867,11 +867,11 @@ int rad_llm_scale_add(void* s_v, float* dst, const float* src, float scale, int 
     rad_llm_scale_add_k<<<dim3((n + 255) / 256, b), dim3(256), 0, (cudaStream_t)s_v>>>(dst, src, scale, n, b);
     return 0;
 }
-extern "C" void rad_cu_bf16_allow(const void* p); extern "C" int rad_cu_bf16_consume(const void* p); extern "C" int rad_cuda_qk_norm_rope_kv_bf16(void*, float*, const void*, const void*, int, int, const float*, const float*, uint16_t*, uint16_t*, const int*, const int*, int, int, int, int, int, int, float, float, int, float);
+extern "C" void rad_cu_bf16_allow(const void* p); extern "C" int rad_cu_bf16_consume(const void* p); extern "C" int rad_cuda_qgate_matches_q(const float* q, int b); extern "C" int rad_cuda_qk_norm_rope_kv_bf16(void*, float*, const void*, const void*, int, int, const float*, const float*, uint16_t*, uint16_t*, const int*, const int*, int, int, int, int, int, int, float, float, int, float);
 int rad_llm_qk_norm_rope_kv(void* s_v, float* q, float* k, const float* v, const float* q_norm_w, const float* k_norm_w, uint16_t* kc, uint16_t* vc, const int* d_pos, const int* d_kv_pos, int b, int n_head, int n_head_kv, int dh, int rope_dim, int max_ctx, float rope_theta, float eps, int neox, float norm_offset, int store_kv) {
     if (b >= 128 && store_kv != 0) { rad_cu_bf16_allow(k); rad_cu_bf16_allow(v); }
     int kb = rad_cu_bf16_consume(k), vb = rad_cu_bf16_consume(v);
-    if ((kb || vb) && store_kv != 0) return rad_cuda_qk_norm_rope_kv_bf16(s_v, q, k, v, kb, vb, q_norm_w, k_norm_w, kc, vc, d_pos, d_kv_pos, b, n_head, n_head_kv, dh, rope_dim, max_ctx, rope_theta, eps, neox, norm_offset);
+    if ((kb || vb || rad_cuda_qgate_matches_q(q, b)) && store_kv != 0) return rad_cuda_qk_norm_rope_kv_bf16(s_v, q, k, v, kb, vb, q_norm_w, k_norm_w, kc, vc, d_pos, d_kv_pos, b, n_head, n_head_kv, dh, rope_dim, max_ctx, rope_theta, eps, neox, norm_offset);
     rad_llm_qk_norm_rope_kv_k<<<dim3(n_head + n_head_kv, b), dim3(32), 0, (cudaStream_t)s_v>>>(q, k, v, q_norm_w, k_norm_w, reinterpret_cast<__half*>(kc), reinterpret_cast<__half*>(vc), d_pos, d_kv_pos, b, n_head, n_head_kv, dh, rope_dim, max_ctx, rope_theta, eps, neox, norm_offset, store_kv); return 0;
 }
 static float* g_cu_gqa_split_part = nullptr;
@@ -2002,10 +2002,14 @@ int rad_llm_gdn_conv_silu(void* s_v, const float* qkv, const float* conv_w, floa
 }
 int rad_cuda_gdn_recur_norm_gate_b1_128(void* s_v, const float* qkv_conv, const float* z, const float* alpha, const float* beta, const float* ssm_a, const float* ssm_dt, const float* ssm_norm, float* ssm_state, float* out, int n_k_heads, int n_v_heads, float eps);
 int rad_cuda_gdn_recur_chunk32(void* s_v, const float* qkv_conv, const float* alpha, const float* beta, const float* ssm_a, const float* ssm_dt, float* ssm_state, float* out, int n_k_heads, int n_v_heads, int head_dim, int b, float eps);
+int rad_cuda_gdn_recur_norm_gate_fused_l2(void* s_v, const float* qkv_conv, const void* z_bf16, const float* alpha, const float* beta, const float* ssm_a, const float* ssm_dt, const float* ssm_norm, float* ssm_state, float* out, int n_k_heads, int n_v_heads, int head_dim, int b, float eps);
+void rad_cuda_gdn_conv_flush_if_deferred(void* s_v, const void* qkv_out, int b);
 int rad_cuda_gdn_state_f16_flag();
 int rad_llm_gdn_recur_norm_gate(void* s_v, const float* qkv_conv, const float* z, const float* alpha, const float* beta, const float* ssm_a, const float* ssm_dt, const float* ssm_norm, float* ssm_state, float* out, int n_k_heads, int n_v_heads, int head_dim, int b, float eps) {
     if (b >= 128 && head_dim == 128) rad_cu_bf16_allow(z); int z_bf = rad_cu_bf16_consume(z);
     if (b == 1 && head_dim == 128) return rad_cuda_gdn_recur_norm_gate_b1_128(s_v, qkv_conv, z, alpha, beta, ssm_a, ssm_dt, ssm_norm, ssm_state, out, n_k_heads, n_v_heads, eps);
+    if (z_bf && b >= 128 && head_dim == 128 && rad_cuda_gdn_recur_norm_gate_fused_l2(s_v, qkv_conv, z, alpha, beta, ssm_a, ssm_dt, ssm_norm, ssm_state, out, n_k_heads, n_v_heads, head_dim, b, eps) == 0) return 0;
+    rad_cuda_gdn_conv_flush_if_deferred(s_v, qkv_conv, b);
     if (b < 32 || head_dim != 128 || rad_cuda_gdn_recur_chunk32(s_v, qkv_conv, alpha, beta, ssm_a, ssm_dt, ssm_state, out, n_k_heads, n_v_heads, head_dim, b, eps) != 0) {
         int hd_arg = (head_dim == 128 && rad_cuda_gdn_state_f16_flag()) ? -128 : head_dim;
         rad_llm_gdn_recur_k<<<dim3((head_dim + 15) / 16, n_v_heads), dim3(128), 0, (cudaStream_t)s_v>>>(qkv_conv, alpha, beta, ssm_a, ssm_dt, ssm_state, out, n_k_heads, n_v_heads, hd_arg, b, fabsf(eps));

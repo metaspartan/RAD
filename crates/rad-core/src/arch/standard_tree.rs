@@ -232,7 +232,7 @@ impl StandardLlm {
                         0,
                     );
                 }
-            } else if qsa_ready && self.qsa.as_ref().map(|qsa| qsa.run_sparse_f16(s, self.q_buf.ptr as *const f32, self.kv[kv_idx].k.ptr as *const u16, self.kv[kv_idx].v.ptr as *const u16, std::ptr::null(), self.attn_out.ptr as *mut f32, d_p0, kv_pos0 as i32, b, self.cfg.n_head as i32, self.cfg.n_head_kv as i32, self.cfg.head_dim as i32, self.cfg.attn_logit_softcap, false)).unwrap_or(false) {
+            } else if qsa_ready && self.qsa.as_ref().map(|qsa| qsa.run_sparse_f16_ctx(s, self.q_buf.ptr as *const f32, self.kv[kv_idx].k.ptr as *const u16, self.kv[kv_idx].v.ptr as *const u16, std::ptr::null(), self.attn_out.ptr as *mut f32, d_p0, kv_pos0 as i32, b, self.cfg.n_head as i32, self.cfg.n_head_kv as i32, self.cfg.head_dim as i32, self.max_ctx, self.cfg.attn_logit_softcap, false)).unwrap_or(false) {
             } else if is_decode && self.graph_capturing {
                 ops_ext::rad_llm_gqa_decode_dpos(
                     s,
@@ -1137,7 +1137,7 @@ impl StandardLlm {
                                     1,
                                 );
                             }
-                        } else if qsa_tree_ready && self.qsa.as_ref().map(|qsa| qsa.run_sparse_f16(s, self.q_buf.ptr as *const f32, self.kv[kv_idx].k.ptr as *const u16, self.kv[kv_idx].v.ptr as *const u16, d_anc_ptr, self.attn_out.ptr as *mut f32, d_p0_tree, pos0 as i32, b, self.cfg.n_head as i32, self.cfg.n_head_kv as i32, self.cfg.head_dim as i32, self.cfg.attn_logit_softcap, true)).unwrap_or(false) {
+                        } else if qsa_tree_ready && self.qsa.as_ref().map(|qsa| qsa.run_sparse_f16_ctx(s, self.q_buf.ptr as *const f32, self.kv[kv_idx].k.ptr as *const u16, self.kv[kv_idx].v.ptr as *const u16, d_anc_ptr, self.attn_out.ptr as *mut f32, d_p0_tree, pos0 as i32, b, self.cfg.n_head as i32, self.cfg.n_head_kv as i32, self.cfg.head_dim as i32, self.max_ctx, self.cfg.attn_logit_softcap, true)).unwrap_or(false) {
                         } else if use_dpos {
                             ops_ext::rad_llm_gqa_tree_dpos(
                                 s,

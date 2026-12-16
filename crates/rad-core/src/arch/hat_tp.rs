@@ -713,6 +713,7 @@ impl StandardLlm {
             tp_world: if spec.is_tp { spec.world_size } else { 1 },
             tp_ar: std::sync::Mutex::new(None),
             pending_embed_patches: Vec::new(),
+            skip_last_layer_tail: 0,
         };
         if spec.is_tp {
             unsafe { ops_ext::rad_llm_bf16_suppress(2); }
