@@ -232,6 +232,17 @@
     const maxRaw = values.reduce((m, v) => Math.max(m, v || 0), 0);
     const maxY = niceCeiling(maxRaw);
 
+    const midY = Math.round(padT + plotH * 0.5) + 0.5;
+    ctx.save();
+    ctx.setLineDash([2, 4]);
+    ctx.strokeStyle = 'rgba(82, 89, 101, 0.25)';
+    ctx.lineWidth = 1;
+    ctx.beginPath();
+    ctx.moveTo(0, midY);
+    ctx.lineTo(plotW, midY);
+    ctx.stroke();
+    ctx.restore();
+
     ctx.strokeStyle = '#1c2026';
     ctx.lineWidth = 1;
     ctx.beginPath();
@@ -241,7 +252,7 @@
 
     const lbl = maxY >= 1000 ? (maxY / 1000).toFixed(maxY >= 10000 ? 0 : 1) + 'k' : String(Math.round(maxY));
     ctx.font = '10px ui-monospace, SFMono-Regular, Menlo, monospace';
-    ctx.fillStyle = '#525965';
+    ctx.fillStyle = '#626c7a';
     ctx.textAlign = 'right';
     ctx.textBaseline = 'top';
     ctx.fillText(lbl, plotW, 2);
@@ -253,6 +264,7 @@
     const offset = slots - pts.length;
     const stroke = isActive ? activeColor : idleColor;
 
+    ctx.save();
     ctx.beginPath();
     for (let i = 0; i < pts.length; i++) {
       const x = (offset + i) * step;
@@ -262,10 +274,24 @@
       else ctx.lineTo(x, y);
     }
     ctx.strokeStyle = stroke;
-    ctx.lineWidth = 1.4;
+    ctx.lineWidth = isActive ? 2.0 : 1.5;
     ctx.lineJoin = 'round';
+    ctx.lineCap = 'round';
+    if (isActive) {
+      ctx.shadowColor = activeColor;
+      ctx.shadowBlur = 10;
+    }
     ctx.stroke();
+    ctx.restore();
 
+    ctx.beginPath();
+    for (let i = 0; i < pts.length; i++) {
+      const x = (offset + i) * step;
+      const v = Math.max(0, pts[i] || 0);
+      const y = baseY - Math.min(1, v / maxY) * plotH;
+      if (i === 0) ctx.moveTo(x, y);
+      else ctx.lineTo(x, y);
+    }
     ctx.lineTo((offset + pts.length - 1) * step, baseY);
     ctx.lineTo(offset * step, baseY);
     ctx.closePath();
@@ -280,7 +306,11 @@
       const lv = Math.max(0, pts[pts.length - 1] || 0);
       const ly = baseY - Math.min(1, lv / maxY) * plotH;
       ctx.beginPath();
-      ctx.arc(lx, ly, 2.6, 0, Math.PI * 2);
+      ctx.arc(lx, ly, 6.0, 0, Math.PI * 2);
+      ctx.fillStyle = fillRgba;
+      ctx.fill();
+      ctx.beginPath();
+      ctx.arc(lx, ly, 2.8, 0, Math.PI * 2);
       ctx.fillStyle = activeColor;
       ctx.fill();
     }
@@ -344,10 +374,22 @@
     }
 
     const t = working ? state.matrixPhase : 0;
-    const waveSpeed = loading ? 0.32 : (phase === 'prefilling' ? 0.62 : 0.45);
+    const waveSpeed = loading ? 0.34 : (phase === 'prefilling' ? 0.68 : 0.52);
     const activeWaveCol = working ? ((t * waveSpeed) % cols) : -10;
+    const secondaryWaveCol = working ? (((t * waveSpeed) + cols * 0.5) % cols) : -10;
     const isMediaWork = phase === 'imaging' || phase === 'video' || phase === '3d' || phase === 'audio';
     const loadedCols = resident ? cols : 0;
+
+    if (working && activeWaveCol >= 0) {
+      const scanX = activeWaveCol * (cellW + gapX);
+      const sGrad = ctx.createLinearGradient(scanX - 28, 0, scanX + 28, 0);
+      const beamRgba = phase === 'prefilling' ? 'rgba(111, 148, 184, 0.14)' : (loading ? 'rgba(229, 164, 77, 0.14)' : 'rgba(46, 230, 166, 0.13)');
+      sGrad.addColorStop(0, 'rgba(0,0,0,0)');
+      sGrad.addColorStop(0.5, beamRgba);
+      sGrad.addColorStop(1, 'rgba(0,0,0,0)');
+      ctx.fillStyle = sGrad;
+      ctx.fillRect(Math.max(0, scanX - 28), topRail, 56, gridH);
+    }
 
     for (let c = 0; c < cols; c++) {
       const k = kinds[c];
@@ -378,8 +420,9 @@
         ctx.fillRect(x, 1, cellW, 1.5);
       }
 
-      const distWave = Math.abs(c - activeWaveCol);
-      const colPulse = working ? Math.max(0, 1 - distWave / 5.5) : 0;
+      const distWave = Math.min(Math.abs(c - activeWaveCol), cols - Math.abs(c - activeWaveCol));
+      const distWave2 = Math.min(Math.abs(c - secondaryWaveCol), cols - Math.abs(c - secondaryWaveCol));
+      const colPulse = working ? Math.max(Math.max(0, 1 - distWave / 5.5), Math.max(0, 1 - distWave2 / 4.2) * 0.55) : 0;
 
       for (let r = 0; r < rows; r++) {
         const y = topRail + r * (cellH + gapY);
@@ -425,18 +468,18 @@
             color = 'rgba(42, 48, 58, ' + (0.45 + seed * 0.25).toFixed(2) + ')';
           }
         } else {
-          const routed = Math.sin(t * 0.16 + seed * 18 + c * 0.7) > 0.72 ? 1 : 0;
-          if (routed > 0.5 && colPulse > 0.25) {
-            color = (isAttn || phase === 'prefilling') ? '#9ac4eb' : '#2ee6a6';
+          const routed = Math.sin(t * 0.19 + seed * 18 + c * 0.72 + r * 0.25) > 0.66 ? 1 : 0;
+          if (routed > 0.5 && colPulse > 0.22) {
+            color = (isAttn || phase === 'prefilling') ? '#a7d0f5' : (colPulse > 0.65 ? '#6ef7c4' : '#2ee6a6');
           } else if (isAttn) {
-            const lum = 0.24 + seed * 0.24 + colPulse * 0.34;
+            const lum = 0.24 + seed * 0.24 + colPulse * 0.42;
             color = 'rgba(111, 148, 184, ' + lum.toFixed(2) + ')';
-          } else if (phase === 'prefilling' && colPulse > 0.18) {
-            color = 'rgba(111, 148, 184, ' + (0.22 + colPulse * 0.36).toFixed(2) + ')';
-          } else if (seed > 0.86 && colPulse > 0.12) {
-            color = 'rgba(46, 230, 166, ' + (0.24 + colPulse * 0.5).toFixed(2) + ')';
+          } else if (phase === 'prefilling' && colPulse > 0.16) {
+            color = 'rgba(128, 174, 218, ' + (0.24 + colPulse * 0.44).toFixed(2) + ')';
+          } else if (seed > 0.82 && colPulse > 0.1) {
+            color = 'rgba(46, 230, 166, ' + (0.28 + colPulse * 0.56).toFixed(2) + ')';
           } else {
-            color = 'rgba(44, 52, 64, ' + (0.46 + seed * 0.22 + colPulse * 0.18).toFixed(2) + ')';
+            color = 'rgba(44, 52, 64, ' + (0.46 + seed * 0.22 + colPulse * 0.22).toFixed(2) + ')';
           }
         }
         ctx.fillStyle = color;
@@ -698,6 +741,12 @@
     const decEl = $('decVal');
     decEl.textContent = decDisp.toFixed(1);
     decEl.classList.toggle('live', phase === 'generating');
+    const heroDec = document.querySelector('.hero-decode');
+    const heroPp = document.querySelector('.hero-prefill');
+    const heroTopo = document.querySelector('.hero-topo');
+    if (heroDec) heroDec.classList.toggle('is-active', phase === 'generating');
+    if (heroPp) heroPp.classList.toggle('is-active', phase === 'prefilling');
+    if (heroTopo) heroTopo.classList.toggle('is-active', isGpuWorking(snap));
 
     const decModeEl = $('decMode');
     const sessAvgDec = sum.session_avg_decode_tps || 0;
@@ -1818,14 +1867,17 @@
       return;
     }
     if (!state.rafId) {
-      const step = () => {
+      let lastTs = performance.now();
+      const step = (now) => {
         if (!isGpuWorking(state.snap)) {
           state.rafId = 0;
           state.matrixPhase = 0;
           if (state.snap) drawTopology(state.snap);
           return;
         }
-        state.matrixPhase += 1;
+        const dt = Math.min(100, Math.max(4, now - lastTs));
+        lastTs = now;
+        state.matrixPhase += dt / 16.67;
         if (state.snap) drawTopology(state.snap);
         state.rafId = requestAnimationFrame(step);
       };
