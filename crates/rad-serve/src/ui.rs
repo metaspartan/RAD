@@ -256,6 +256,7 @@ fn build_snapshot_json(st: &AppState, do_tick: bool) -> serde_json::Value {
         "security": st.security.snapshot_json(),
         "fleet": st.fleet.snapshot_json(),
         "update": st.updater.snapshot_json(),
+        "hf": st.hf.snapshot_json(),
         "dojo_jobs": st.ui.list_dojo_jobs(),
         "train_jobs": st.ui.list_train_jobs(),
     })
@@ -1097,6 +1098,8 @@ pub(crate) fn spawn_ui_sampler(st: Arc<AppState>) {
                     open_endpoint: !st.security.require_api_key(),
                     version: env!("CARGO_PKG_VERSION").to_string(),
                     git_commit: st.updater.current_commit_short(),
+                    link_speed_mbps: 0,
+                    link_label: String::new(),
                 });
             }
             tick_n = tick_n.wrapping_add(1);
@@ -1345,6 +1348,8 @@ struct FleetConfigReq {
     #[serde(default)]
     allow_private_lan_only: Option<bool>,
     #[serde(default)]
+    routing_strategy: Option<String>,
+    #[serde(default)]
     fleet_secret: Option<String>,
     #[serde(default)]
     generate_secret: bool,
@@ -1417,11 +1422,12 @@ async fn ui_fleet_config(
     if !check_ui_auth(&headers, q.api_key.as_deref(), &st) {
         return (StatusCode::UNAUTHORIZED, Json(json!({"error": "unauthorized"}))).into_response();
     }
-    let snap = st.fleet.update_config(
+    let snap = st.fleet.update_config_full(
         req.discovery_enabled,
         req.routing_enabled,
         req.require_fleet_secret,
         req.allow_private_lan_only,
+        req.routing_strategy,
         req.fleet_secret,
         req.generate_secret,
     );
@@ -1593,6 +1599,338 @@ async fn ui_fleet_peer_update(
     }
 }
 
+#[derive(Deserialize)]
+struct FleetPeerPolicyReq {
+    id: String,
+    #[serde(default)]
+    routing_enabled: Option<bool>,
+    #[serde(default)]
+    priority: Option<u8>,
+    #[serde(default)]
+    tags: Option<String>,
+    #[serde(default)]
+    name: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct FleetLinkTestReq {
+    id: String,
+    #[serde(default = "default_link_mb")]
+    mb: u32,
+}
+
+fn default_link_mb() -> u32 {
+    4
+}
+
+#[derive(Deserialize)]
+struct FleetLinkPayloadQuery {
+    #[serde(default = "default_link_mb")]
+    mb: u32,
+}
+
+#[derive(Deserialize)]
+struct FleetRemoteConfigReq {
+    id: String,
+    #[serde(default)]
+    discovery_enabled: Option<bool>,
+    #[serde(default)]
+    routing_enabled: Option<bool>,
+    #[serde(default)]
+    require_api_key: Option<bool>,
+    #[serde(default)]
+    idle_unload_secs: Option<u64>,
+}
+
+#[derive(Deserialize)]
+struct FleetRemoteActionReq {
+    id: String,
+    action: String,
+}
+
+#[derive(Deserialize)]
+struct FleetUpdateAllReq {
+    #[serde(default = "default_true")]
+    auto_restart: bool,
+    #[serde(default)]
+    force_reset: bool,
+}
+
+#[derive(Deserialize)]
+struct HfSearchQuery {
+    #[serde(default)]
+    q: String,
+    #[serde(default)]
+    filter: String,
+    #[serde(default = "default_hf_limit")]
+    limit: usize,
+    #[serde(default)]
+    api_key: Option<String>,
+}
+
+fn default_hf_limit() -> usize {
+    15
+}
+
+#[derive(Deserialize)]
+struct HfFilesQuery {
+    repo: String,
+    #[serde(default)]
+    rev: Option<String>,
+    #[serde(default)]
+    api_key: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct HfDownloadReq {
+    repo_id: String,
+    #[serde(default)]
+    files: Vec<String>,
+    #[serde(default)]
+    dest_subdir: Option<String>,
+    #[serde(default)]
+    revision: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct HfCancelReq {
+    job_id: String,
+}
+
+#[derive(Deserialize)]
+struct HfTokenReq {
+    #[serde(default)]
+    token: Option<String>,
+}
+
+async fn ui_fleet_peer_policy(
+    State(st): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Query(q): Query<UiAuthQuery>,
+    Json(req): Json<FleetPeerPolicyReq>,
+) -> Response {
+    if !check_ui_auth(&headers, q.api_key.as_deref(), &st) {
+        return (StatusCode::UNAUTHORIZED, Json(json!({"error": "unauthorized"}))).into_response();
+    }
+    match st.fleet.update_peer_policy(&req.id, req.routing_enabled, req.priority, req.tags, req.name) {
+        Ok(snap) => {
+            st.ui.push_log("info", "fleet", format!("Updated routing policy for peer {}", req.id));
+            Json(json!({"ok": true, "fleet": snap})).into_response()
+        }
+        Err(e) => (StatusCode::BAD_REQUEST, Json(json!({"ok": false, "error": e}))).into_response(),
+    }
+}
+
+async fn ui_fleet_linkpayload(Query(q): Query<FleetLinkPayloadQuery>) -> Response {
+    let mb = q.mb.clamp(1, 16) as usize;
+    let buf = vec![0x5Au8; mb * 1024 * 1024];
+    (
+        StatusCode::OK,
+        [(axum::http::header::CONTENT_TYPE, "application/octet-stream")],
+        buf,
+    )
+        .into_response()
+}
+
+async fn ui_fleet_peer_linktest(
+    State(st): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Query(q): Query<UiAuthQuery>,
+    Json(req): Json<FleetLinkTestReq>,
+) -> Response {
+    if !check_ui_auth(&headers, q.api_key.as_deref(), &st) {
+        return (StatusCode::UNAUTHORIZED, Json(json!({"error": "unauthorized"}))).into_response();
+    }
+    let fleet = st.fleet.clone();
+    let res = tokio::task::spawn_blocking(move || fleet.measure_peer_link_speed(&req.id, req.mb)).await;
+    match res {
+        Ok(Ok(v)) => {
+            st.ui.push_log("info", "fleet", format!("Measured link speed to {}: {:.1} Mbps", v["peer_name"].as_str().unwrap_or("peer"), v["measured_mbps"].as_f64().unwrap_or(0.0)));
+            Json(v).into_response()
+        }
+        Ok(Err(e)) => (StatusCode::BAD_REQUEST, Json(json!({"ok": false, "error": e}))).into_response(),
+        Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({"ok": false, "error": format!("{e}")}))).into_response(),
+    }
+}
+
+async fn ui_fleet_peer_remote_config(
+    State(st): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Query(q): Query<UiAuthQuery>,
+    Json(req): Json<FleetRemoteConfigReq>,
+) -> Response {
+    if !check_ui_auth(&headers, q.api_key.as_deref(), &st) {
+        return (StatusCode::UNAUTHORIZED, Json(json!({"error": "unauthorized"}))).into_response();
+    }
+    let fleet = st.fleet.clone();
+    let res = tokio::task::spawn_blocking(move || {
+        fleet.remote_update_peer_config(
+            &req.id,
+            req.discovery_enabled,
+            req.routing_enabled,
+            req.require_api_key,
+            req.idle_unload_secs,
+        )
+    })
+    .await;
+    match res {
+        Ok(Ok(v)) => {
+            st.ui.push_log("info", "fleet", format!("Applied remote settings to peer {}", v["peer"].as_str().unwrap_or("peer")));
+            Json(v).into_response()
+        }
+        Ok(Err(e)) => (StatusCode::BAD_REQUEST, Json(json!({"ok": false, "error": e}))).into_response(),
+        Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({"ok": false, "error": format!("{e}")}))).into_response(),
+    }
+}
+
+async fn ui_fleet_peer_remote_action(
+    State(st): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Query(q): Query<UiAuthQuery>,
+    Json(req): Json<FleetRemoteActionReq>,
+) -> Response {
+    if !check_ui_auth(&headers, q.api_key.as_deref(), &st) {
+        return (StatusCode::UNAUTHORIZED, Json(json!({"error": "unauthorized"}))).into_response();
+    }
+    let fleet = st.fleet.clone();
+    let act = req.action.clone();
+    let res = tokio::task::spawn_blocking(move || fleet.remote_peer_action(&req.id, &act)).await;
+    match res {
+        Ok(Ok(v)) => {
+            st.ui.push_log("info", "fleet", format!("Executed remote action {} on {}", req.action, v["peer"].as_str().unwrap_or("peer")));
+            Json(v).into_response()
+        }
+        Ok(Err(e)) => (StatusCode::BAD_REQUEST, Json(json!({"ok": false, "error": e}))).into_response(),
+        Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({"ok": false, "error": format!("{e}")}))).into_response(),
+    }
+}
+
+async fn ui_fleet_update_all(
+    State(st): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Query(q): Query<UiAuthQuery>,
+    Json(req): Json<FleetUpdateAllReq>,
+) -> Response {
+    if !check_ui_auth(&headers, q.api_key.as_deref(), &st) {
+        return (StatusCode::UNAUTHORIZED, Json(json!({"error": "unauthorized"}))).into_response();
+    }
+    let fleet = st.fleet.clone();
+    let res = tokio::task::spawn_blocking(move || fleet.update_all_online_peers(req.auto_restart, req.force_reset)).await;
+    match res {
+        Ok(v) => {
+            st.ui.push_log("info", "fleet", format!("Triggered fleet-wide update on {} peers", v["triggered"].as_u64().unwrap_or(0)));
+            Json(v).into_response()
+        }
+        Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({"ok": false, "error": format!("{e}")}))).into_response(),
+    }
+}
+
+async fn ui_hf_status(
+    State(st): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Query(q): Query<UiAuthQuery>,
+) -> Response {
+    if !check_ui_auth(&headers, q.api_key.as_deref(), &st) {
+        return (StatusCode::UNAUTHORIZED, Json(json!({"error": "unauthorized"}))).into_response();
+    }
+    Json(json!({"ok": true, "hf": st.hf.snapshot_json()})).into_response()
+}
+
+async fn ui_hf_search(
+    State(st): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Query(q): Query<HfSearchQuery>,
+) -> Response {
+    if !check_ui_auth(&headers, q.api_key.as_deref(), &st) {
+        return (StatusCode::UNAUTHORIZED, Json(json!({"error": "unauthorized"}))).into_response();
+    }
+    let hf = st.hf.clone();
+    let res = tokio::task::spawn_blocking(move || hf.search_models(&q.q, &q.filter, q.limit)).await;
+    match res {
+        Ok(Ok(v)) => Json(v).into_response(),
+        Ok(Err(e)) => (StatusCode::BAD_REQUEST, Json(json!({"ok": false, "error": e}))).into_response(),
+        Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({"ok": false, "error": format!("{e}")}))).into_response(),
+    }
+}
+
+async fn ui_hf_files(
+    State(st): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Query(q): Query<HfFilesQuery>,
+) -> Response {
+    if !check_ui_auth(&headers, q.api_key.as_deref(), &st) {
+        return (StatusCode::UNAUTHORIZED, Json(json!({"error": "unauthorized"}))).into_response();
+    }
+    let hf = st.hf.clone();
+    let res = tokio::task::spawn_blocking(move || hf.list_repo_files(&q.repo, q.rev.as_deref())).await;
+    match res {
+        Ok(Ok(v)) => Json(v).into_response(),
+        Ok(Err(e)) => (StatusCode::BAD_REQUEST, Json(json!({"ok": false, "error": e}))).into_response(),
+        Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({"ok": false, "error": format!("{e}")}))).into_response(),
+    }
+}
+
+async fn ui_hf_download(
+    State(st): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Query(q): Query<UiAuthQuery>,
+    Json(req): Json<HfDownloadReq>,
+) -> Response {
+    if !check_ui_auth(&headers, q.api_key.as_deref(), &st) {
+        return (StatusCode::UNAUTHORIZED, Json(json!({"error": "unauthorized"}))).into_response();
+    }
+    let hf = st.hf.clone();
+    let repo_log = req.repo_id.clone();
+    let res = tokio::task::spawn_blocking(move || {
+        hf.start_download(&req.repo_id, req.files, req.dest_subdir, req.revision)
+    })
+    .await;
+    match res {
+        Ok(Ok(v)) => {
+            st.ui.push_log("info", "hub", format!("Started HuggingFace download: {repo_log}"));
+            Json(v).into_response()
+        }
+        Ok(Err(e)) => (StatusCode::BAD_REQUEST, Json(json!({"ok": false, "error": e}))).into_response(),
+        Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({"ok": false, "error": format!("{e}")}))).into_response(),
+    }
+}
+
+async fn ui_hf_cancel(
+    State(st): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Query(q): Query<UiAuthQuery>,
+    Json(req): Json<HfCancelReq>,
+) -> Response {
+    if !check_ui_auth(&headers, q.api_key.as_deref(), &st) {
+        return (StatusCode::UNAUTHORIZED, Json(json!({"error": "unauthorized"}))).into_response();
+    }
+    match st.hf.cancel_download(&req.job_id) {
+        Ok(v) => {
+            st.ui.push_log("warn", "hub", format!("Cancelled HuggingFace download {}", req.job_id));
+            Json(v).into_response()
+        }
+        Err(e) => (StatusCode::BAD_REQUEST, Json(json!({"ok": false, "error": e}))).into_response(),
+    }
+}
+
+async fn ui_hf_token(
+    State(st): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Query(q): Query<UiAuthQuery>,
+    Json(req): Json<HfTokenReq>,
+) -> Response {
+    if !check_ui_auth(&headers, q.api_key.as_deref(), &st) {
+        return (StatusCode::UNAUTHORIZED, Json(json!({"error": "unauthorized"}))).into_response();
+    }
+    match st.hf.set_token(req.token) {
+        Ok(hf) => {
+            st.ui.push_log("info", "hub", "Updated HuggingFace access token");
+            Json(json!({"ok": true, "hf": hf})).into_response()
+        }
+        Err(e) => (StatusCode::BAD_REQUEST, Json(json!({"ok": false, "error": e}))).into_response(),
+    }
+}
+
 async fn ui_no_auth_mw(
     State(st): State<Arc<AppState>>,
     mut req: axum::extract::Request,
@@ -1653,7 +1991,19 @@ pub(crate) fn build_ui_router(state: Arc<AppState>) -> Router {
         .route("/api/ui/fleet/peers/add", post(ui_fleet_add_peer))
         .route("/api/ui/fleet/peers/remove", post(ui_fleet_remove_peer))
         .route("/api/ui/fleet/peers/update", post(ui_fleet_peer_update))
+        .route("/api/ui/fleet/peers/policy", post(ui_fleet_peer_policy))
+        .route("/api/ui/fleet/peers/linktest", post(ui_fleet_peer_linktest))
+        .route("/api/ui/fleet/peers/remote_config", post(ui_fleet_peer_remote_config))
+        .route("/api/ui/fleet/peers/remote_action", post(ui_fleet_peer_remote_action))
+        .route("/api/ui/fleet/linkpayload", get(ui_fleet_linkpayload))
+        .route("/api/ui/fleet/update_all", post(ui_fleet_update_all))
         .route("/api/ui/fleet/probe", post(ui_fleet_probe))
+        .route("/api/ui/hf/status", get(ui_hf_status))
+        .route("/api/ui/hf/search", get(ui_hf_search))
+        .route("/api/ui/hf/files", get(ui_hf_files))
+        .route("/api/ui/hf/download", post(ui_hf_download))
+        .route("/api/ui/hf/cancel", post(ui_hf_cancel))
+        .route("/api/ui/hf/token", post(ui_hf_token))
         .route("/api/ui/update/status", get(ui_update_status))
         .route("/api/ui/update/check", get(ui_update_check).post(ui_update_check))
         .route("/api/ui/update/apply", post(ui_update_apply))

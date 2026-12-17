@@ -2164,6 +2164,7 @@ async fn async_main() -> anyhow::Result<()> {
         "rad-serve",
         "rad",
     );
+    let hf = rad_http::HfManager::new(ui.models_dir.clone());
     let state = Arc::new(AppState {
         workers,
         image_worker,
@@ -2182,6 +2183,7 @@ async fn async_main() -> anyhow::Result<()> {
         security,
         fleet,
         updater,
+        hf,
         metrics_auth: opts.metrics_auth,
         spec_enabled,
         spec_mode,

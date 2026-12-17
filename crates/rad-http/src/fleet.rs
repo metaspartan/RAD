@@ -114,6 +114,18 @@ pub struct LocalNodeInfo {
     pub version: String,
     #[serde(default)]
     pub git_commit: String,
+    #[serde(default)]
+    pub link_speed_mbps: u32,
+    #[serde(default)]
+    pub link_label: String,
+}
+
+fn default_peer_routing() -> bool {
+    true
+}
+
+fn default_peer_priority() -> u8 {
+    50
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -124,6 +136,12 @@ pub struct ManualPeerConfig {
     pub ui_url: Option<String>,
     #[serde(default)]
     pub api_key: Option<String>,
+    #[serde(default = "default_peer_routing")]
+    pub routing_enabled: bool,
+    #[serde(default = "default_peer_priority")]
+    pub priority: u8,
+    #[serde(default)]
+    pub tags: String,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -155,8 +173,24 @@ pub struct FleetPeer {
     pub version: String,
     #[serde(default)]
     pub git_commit: String,
+    #[serde(default)]
+    pub link_speed_mbps: u32,
+    #[serde(default)]
+    pub link_label: String,
+    #[serde(default)]
+    pub measured_mbps: f64,
+    #[serde(default = "default_peer_routing")]
+    pub routing_enabled: bool,
+    #[serde(default = "default_peer_priority")]
+    pub priority: u8,
+    #[serde(default)]
+    pub tags: String,
     #[serde(skip_serializing)]
     pub api_key: Option<String>,
+}
+
+fn default_routing_strategy() -> String {
+    "lowest-load".to_string()
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -165,6 +199,8 @@ struct PersistedFleet {
     routing_enabled: bool,
     require_fleet_secret: bool,
     allow_private_lan_only: bool,
+    #[serde(default = "default_routing_strategy")]
+    routing_strategy: String,
     fleet_secret: Option<String>,
     manual_peers: Vec<ManualPeerConfig>,
 }
@@ -192,6 +228,10 @@ struct BeaconPacket {
     version: String,
     #[serde(default)]
     git_commit: String,
+    #[serde(default)]
+    link_speed_mbps: u32,
+    #[serde(default)]
+    link_label: String,
     #[serde(default)]
     auth_tag: String,
 }
@@ -236,6 +276,7 @@ struct FleetInner {
     routing_enabled: bool,
     require_fleet_secret: bool,
     allow_private_lan_only: bool,
+    routing_strategy: String,
     fleet_secret: Option<String>,
     manual_peers: Vec<ManualPeerConfig>,
     peers: HashMap<String, FleetPeer>,
@@ -247,6 +288,7 @@ pub struct FleetManager {
     store_path: Option<PathBuf>,
     inner: RwLock<FleetInner>,
     routed_requests: AtomicU64,
+    rr_cursor: AtomicU64,
 }
 
 impl FleetManager {
@@ -275,18 +317,19 @@ impl FleetManager {
         let env_route = std::env::var("RAD_LAN_ROUTING")
             .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
             .unwrap_or(false);
-        let (discovery_enabled, routing_enabled, require_fleet_secret, allow_private_lan_only, fleet_secret, manual_peers) =
+        let (discovery_enabled, routing_enabled, require_fleet_secret, allow_private_lan_only, routing_strategy, fleet_secret, manual_peers) =
             if let Some(pf) = persisted {
                 (
                     pf.discovery_enabled,
                     pf.routing_enabled,
                     pf.require_fleet_secret,
                     pf.allow_private_lan_only,
+                    if pf.routing_strategy.is_empty() { default_routing_strategy() } else { pf.routing_strategy },
                     pf.fleet_secret,
                     pf.manual_peers,
                 )
             } else {
-                (env_disc, env_route, false, true, None, Vec::new())
+                (env_disc, env_route, false, true, default_routing_strategy(), None, Vec::new())
             };
         let fp_slug: String = pqc_fingerprint
             .chars()
@@ -334,11 +377,18 @@ impl FleetManager {
                         last_seen_unix: 0,
                         version: String::new(),
                         git_commit: String::new(),
+                        link_speed_mbps: 0,
+                        link_label: String::new(),
+                        measured_mbps: 0.0,
+                        routing_enabled: mp.routing_enabled,
+                        priority: mp.priority,
+                        tags: mp.tags.clone(),
                         api_key: mp.api_key.clone(),
                     },
                 );
             }
         }
+        let (local_link_mbps, local_link_label) = detect_local_link_info();
         let local_info = LocalNodeInfo {
             node_id: node_id.clone(),
             name: node_name,
@@ -358,6 +408,8 @@ impl FleetManager {
             open_endpoint: true,
             version: env!("CARGO_PKG_VERSION").to_string(),
             git_commit: String::new(),
+            link_speed_mbps: local_link_mbps,
+            link_label: local_link_label,
         };
         let mgr = Arc::new(Self {
             node_id,
@@ -367,12 +419,14 @@ impl FleetManager {
                 routing_enabled,
                 require_fleet_secret,
                 allow_private_lan_only,
+                routing_strategy,
                 fleet_secret,
                 manual_peers,
                 peers,
                 local_info,
             }),
             routed_requests: AtomicU64::new(0),
+            rr_cursor: AtomicU64::new(0),
         });
         Self::spawn_workers(mgr.clone());
         mgr
@@ -390,6 +444,7 @@ impl FleetManager {
             routing_enabled: inner.routing_enabled,
             require_fleet_secret: inner.require_fleet_secret,
             allow_private_lan_only: inner.allow_private_lan_only,
+            routing_strategy: inner.routing_strategy.clone(),
             fleet_secret: inner.fleet_secret.clone(),
             manual_peers: inner.manual_peers.clone(),
         };
@@ -419,6 +474,12 @@ impl FleetManager {
             if next.git_commit.is_empty() {
                 next.git_commit = g.local_info.git_commit.clone();
             }
+            if next.link_speed_mbps == 0 {
+                next.link_speed_mbps = g.local_info.link_speed_mbps;
+            }
+            if next.link_label.is_empty() {
+                next.link_label = g.local_info.link_label.clone();
+            }
             g.local_info = next;
         }
     }
@@ -429,6 +490,28 @@ impl FleetManager {
         routing_enabled: Option<bool>,
         require_fleet_secret: Option<bool>,
         allow_private_lan_only: Option<bool>,
+        fleet_secret: Option<String>,
+        generate_secret: bool,
+    ) -> Value {
+        self.update_config_full(
+            discovery_enabled,
+            routing_enabled,
+            require_fleet_secret,
+            allow_private_lan_only,
+            None,
+            fleet_secret,
+            generate_secret,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn update_config_full(
+        &self,
+        discovery_enabled: Option<bool>,
+        routing_enabled: Option<bool>,
+        require_fleet_secret: Option<bool>,
+        allow_private_lan_only: Option<bool>,
+        routing_strategy: Option<String>,
         fleet_secret: Option<String>,
         generate_secret: bool,
     ) -> Value {
@@ -444,6 +527,12 @@ impl FleetManager {
             }
             if let Some(v) = allow_private_lan_only {
                 g.allow_private_lan_only = v;
+            }
+            if let Some(st) = routing_strategy {
+                let s = st.trim().to_ascii_lowercase();
+                if matches!(s.as_str(), "lowest-load" | "fastest-tps" | "lowest-latency" | "priority" | "round-robin") {
+                    g.routing_strategy = s;
+                }
             }
             if generate_secret {
                 g.fleet_secret = Some(format!("rad_pqfleet_{}", to_hex(&random_bytes(32))));
@@ -497,6 +586,9 @@ impl FleetManager {
             api_url: clean_api.clone(),
             ui_url: clean_ui.clone(),
             api_key: key_opt.clone(),
+            routing_enabled: true,
+            priority: 50,
+            tags: String::new(),
         };
         let peer = FleetPeer {
             id: id.clone(),
@@ -524,6 +616,12 @@ impl FleetManager {
             last_seen_unix: 0,
             version: String::new(),
             git_commit: String::new(),
+            link_speed_mbps: 0,
+            link_label: String::new(),
+            measured_mbps: 0.0,
+            routing_enabled: true,
+            priority: 50,
+            tags: String::new(),
             api_key: key_opt,
         };
         if let Ok(mut g) = self.inner.write() {
@@ -604,7 +702,7 @@ impl FleetManager {
         }
         let mut out = Vec::new();
         for p in g.peers.values() {
-            if p.status == "online" {
+            if p.status == "online" && p.routing_enabled {
                 for m in &p.models {
                     out.push((m.clone(), p.name.clone()));
                 }
@@ -632,18 +730,58 @@ impl FleetManager {
             .values()
             .filter(|p| {
                 p.status == "online"
+                    && p.routing_enabled
                     && (want.eq_ignore_ascii_case("auto")
                         || p.models.iter().any(|pm| pm.eq_ignore_ascii_case(want)))
             })
             .cloned()
             .collect();
-        candidates.sort_by(|a, b| {
-            a.active_reqs
-                .cmp(&b.active_reqs)
-                .then_with(|| a.latency_ms.total_cmp(&b.latency_ms))
-                .then_with(|| b.decode_tps.total_cmp(&a.decode_tps))
-        });
-        candidates.into_iter().next()
+        if candidates.is_empty() {
+            return None;
+        }
+        match g.routing_strategy.as_str() {
+            "fastest-tps" => {
+                candidates.sort_by(|a, b| {
+                    b.decode_tps
+                        .total_cmp(&a.decode_tps)
+                        .then_with(|| a.active_reqs.cmp(&b.active_reqs))
+                        .then_with(|| a.latency_ms.total_cmp(&b.latency_ms))
+                });
+                candidates.into_iter().next()
+            }
+            "lowest-latency" => {
+                candidates.sort_by(|a, b| {
+                    a.latency_ms
+                        .total_cmp(&b.latency_ms)
+                        .then_with(|| a.active_reqs.cmp(&b.active_reqs))
+                });
+                candidates.into_iter().next()
+            }
+            "priority" => {
+                candidates.sort_by(|a, b| {
+                    b.priority
+                        .cmp(&a.priority)
+                        .then_with(|| a.active_reqs.cmp(&b.active_reqs))
+                        .then_with(|| a.latency_ms.total_cmp(&b.latency_ms))
+                });
+                candidates.into_iter().next()
+            }
+            "round-robin" => {
+                candidates.sort_by(|a, b| a.id.cmp(&b.id));
+                let idx = (self.rr_cursor.fetch_add(1, Ordering::Relaxed) as usize) % candidates.len();
+                Some(candidates.swap_remove(idx))
+            }
+            _ => {
+                candidates.sort_by(|a, b| {
+                    a.active_reqs
+                        .cmp(&b.active_reqs)
+                        .then_with(|| b.priority.cmp(&a.priority))
+                        .then_with(|| a.latency_ms.total_cmp(&b.latency_ms))
+                        .then_with(|| b.decode_tps.total_cmp(&a.decode_tps))
+                });
+                candidates.into_iter().next()
+            }
+        }
     }
 
     pub fn record_routed(&self) {
@@ -656,10 +794,25 @@ impl FleetManager {
             .read()
             .map(|g| g.peers.values().cloned().collect())
             .unwrap_or_default();
-        for peer in peers_list {
-            let updated = probe_single_peer(&peer);
-            if let Ok(mut g) = self.inner.write() {
-                if let Some(existing) = g.peers.get_mut(&peer.id) {
+        if peers_list.is_empty() {
+            return;
+        }
+        let results: Vec<(String, FleetPeer)> = std::thread::scope(|s| {
+            let handles: Vec<_> = peers_list
+                .into_iter()
+                .map(|peer| {
+                    let id = peer.id.clone();
+                    s.spawn(move || (id, probe_single_peer(&peer)))
+                })
+                .collect();
+            handles
+                .into_iter()
+                .filter_map(|h| h.join().ok())
+                .collect()
+        });
+        if let Ok(mut g) = self.inner.write() {
+            for (id, updated) in results {
+                if let Some(existing) = g.peers.get_mut(&id) {
                     existing.status = updated.status;
                     existing.latency_ms = updated.latency_ms;
                     if !updated.models.is_empty() {
@@ -688,10 +841,253 @@ impl FleetManager {
                     if !updated.git_commit.is_empty() {
                         existing.git_commit = updated.git_commit;
                     }
+                    if updated.link_speed_mbps > 0 {
+                        existing.link_speed_mbps = updated.link_speed_mbps;
+                    }
+                    if !updated.link_label.is_empty() {
+                        existing.link_label = updated.link_label;
+                    }
+                    existing.open_endpoint = updated.open_endpoint;
                 }
-                Self::dedup_peers_locked(&mut g);
+            }
+            Self::dedup_peers_locked(&mut g);
+        }
+    }
+
+    pub fn update_peer_policy(
+        &self,
+        id: &str,
+        routing_enabled: Option<bool>,
+        priority: Option<u8>,
+        tags: Option<String>,
+        name: Option<String>,
+    ) -> Result<Value, String> {
+        let mut g = self.inner.write().map_err(|_| "lock error".to_string())?;
+        let Some(p) = g.peers.get_mut(id) else {
+            return Err("peer not found".to_string());
+        };
+        if let Some(re) = routing_enabled {
+            p.routing_enabled = re;
+        }
+        if let Some(pr) = priority {
+            p.priority = pr.clamp(1, 100);
+        }
+        if let Some(t) = tags {
+            p.tags = t.trim().chars().take(64).collect();
+        }
+        if let Some(n) = name {
+            let trimmed = n.trim();
+            if !trimmed.is_empty() {
+                p.name = trimmed.chars().take(64).collect();
             }
         }
+        let api_url = p.api_url.clone();
+        let new_re = p.routing_enabled;
+        let new_pr = p.priority;
+        let new_tags = p.tags.clone();
+        let new_name = p.name.clone();
+        if let Some(mp) = g.manual_peers.iter_mut().find(|m| m.id == id || m.api_url == api_url) {
+            mp.routing_enabled = new_re;
+            mp.priority = new_pr;
+            mp.tags = new_tags;
+            mp.name = new_name;
+        }
+        self.save_locked(&g);
+        drop(g);
+        Ok(self.snapshot_json())
+    }
+
+    pub fn measure_peer_link_speed(&self, id: &str, megabytes: u32) -> Result<Value, String> {
+        let peer = {
+            let g = self.inner.read().map_err(|_| "lock error".to_string())?;
+            g.peers.get(id).cloned().ok_or_else(|| "peer not found".to_string())?
+        };
+        let uport = peer.ui_port.ok_or_else(|| "peer has no Web UI port configured".to_string())?;
+        let mb = megabytes.clamp(1, 16);
+        let (rtt_ms, bytes_read, mbps) = run_tcp_link_benchmark(
+            &peer.host,
+            uport,
+            mb,
+            peer.api_key.as_deref(),
+        )?;
+        if let Ok(mut g) = self.inner.write() {
+            if let Some(existing) = g.peers.get_mut(id) {
+                existing.latency_ms = rtt_ms;
+                existing.measured_mbps = mbps;
+            }
+        }
+        Ok(json!({
+            "ok": true,
+            "peer_id": id,
+            "peer_name": peer.name,
+            "megabytes": mb,
+            "bytes_read": bytes_read,
+            "rtt_ms": rtt_ms,
+            "measured_mbps": mbps,
+            "fleet": self.snapshot_json(),
+        }))
+    }
+
+    pub fn remote_update_peer_config(
+        &self,
+        id: &str,
+        discovery_enabled: Option<bool>,
+        routing_enabled: Option<bool>,
+        require_api_key: Option<bool>,
+        idle_unload_secs: Option<u64>,
+    ) -> Result<Value, String> {
+        let peer = {
+            let g = self.inner.read().map_err(|_| "lock error".to_string())?;
+            g.peers.get(id).cloned().ok_or_else(|| "peer not found".to_string())?
+        };
+        let uport = peer.ui_port.ok_or_else(|| "peer has no Web UI port configured".to_string())?;
+        let mut results = serde_json::Map::new();
+        if discovery_enabled.is_some() || routing_enabled.is_some() {
+            let mut body = serde_json::Map::new();
+            if let Some(d) = discovery_enabled {
+                body.insert("discovery_enabled".to_string(), json!(d));
+            }
+            if let Some(r) = routing_enabled {
+                body.insert("routing_enabled".to_string(), json!(r));
+            }
+            let bytes = serde_json::to_vec(&Value::Object(body)).map_err(|e| format!("{e}"))?;
+            let (st, val) = http_json_call(
+                &peer.host,
+                uport,
+                "POST",
+                "/api/ui/fleet/config",
+                Some(&bytes),
+                peer.api_key.as_deref(),
+                6,
+            )?;
+            if st < 200 || st >= 300 {
+                return Err(format!("peer fleet config failed (HTTP {st})"));
+            }
+            results.insert("fleet_config".to_string(), val);
+        }
+        if let Some(req_key) = require_api_key {
+            let bytes = serde_json::to_vec(&json!({"require_api_key": req_key})).map_err(|e| format!("{e}"))?;
+            let (st, val) = http_json_call(
+                &peer.host,
+                uport,
+                "POST",
+                "/api/ui/security/policy",
+                Some(&bytes),
+                peer.api_key.as_deref(),
+                6,
+            )?;
+            if st < 200 || st >= 300 {
+                return Err(format!("peer security policy failed (HTTP {st})"));
+            }
+            results.insert("security_policy".to_string(), val);
+        }
+        if let Some(idle_s) = idle_unload_secs {
+            let bytes = serde_json::to_vec(&json!({"idle_unload_secs": idle_s})).map_err(|e| format!("{e}"))?;
+            let (st, val) = http_json_call(
+                &peer.host,
+                uport,
+                "POST",
+                "/api/ui/settings",
+                Some(&bytes),
+                peer.api_key.as_deref(),
+                6,
+            )?;
+            if st < 200 || st >= 300 {
+                return Err(format!("peer settings update failed (HTTP {st})"));
+            }
+            results.insert("settings".to_string(), val);
+        }
+        self.probe_all_peers();
+        Ok(json!({
+            "ok": true,
+            "peer": peer.name,
+            "results": results,
+            "fleet": self.snapshot_json(),
+        }))
+    }
+
+    pub fn remote_peer_action(&self, id: &str, action: &str) -> Result<Value, String> {
+        let peer = {
+            let g = self.inner.read().map_err(|_| "lock error".to_string())?;
+            g.peers.get(id).cloned().ok_or_else(|| "peer not found".to_string())?
+        };
+        let uport = peer.ui_port.ok_or_else(|| "peer has no Web UI port configured".to_string())?;
+        let (path, payload): (&str, Vec<u8>) = match action {
+            "unload_all" => ("/api/ui/models/unload_all", b"{}".to_vec()),
+            "flush_cache" => ("/api/ui/cache/clear", b"{}".to_vec()),
+            "update_apply" => (
+                "/api/ui/update/apply",
+                b"{\"auto_restart\":true,\"force_reset\":false}".to_vec(),
+            ),
+            "restart" => ("/api/ui/update/restart", b"{}".to_vec()),
+            _ => return Err(format!("unsupported peer action: {action}")),
+        };
+        let (st, val) = http_json_call(
+            &peer.host,
+            uport,
+            "POST",
+            path,
+            Some(&payload),
+            peer.api_key.as_deref(),
+            10,
+        )?;
+        if st >= 200 && st < 300 {
+            Ok(json!({"ok": true, "peer": peer.name, "action": action, "response": val}))
+        } else {
+            let err = val
+                .get("error")
+                .and_then(|v| v.as_str())
+                .unwrap_or("remote peer action failed");
+            Err(format!("{} (HTTP {}): {}", peer.name, st, err))
+        }
+    }
+
+    pub fn update_all_online_peers(&self, auto_restart: bool, force_reset: bool) -> Value {
+        let peers_list: Vec<FleetPeer> = self
+            .inner
+            .read()
+            .map(|g| {
+                g.peers
+                    .values()
+                    .filter(|p| p.status == "online" && p.ui_port.is_some())
+                    .cloned()
+                    .collect()
+            })
+            .unwrap_or_default();
+        let results: Vec<Value> = std::thread::scope(|s| {
+            let handles: Vec<_> = peers_list
+                .into_iter()
+                .map(|p| {
+                    s.spawn(move || {
+                        let name = p.name.clone();
+                        let id = p.id.clone();
+                        let Some(uport) = p.ui_port else {
+                            return json!({"id": id, "name": name, "ok": false, "error": "no ui port"});
+                        };
+                        let payload = serde_json::to_vec(&json!({
+                            "auto_restart": auto_restart,
+                            "force_reset": force_reset,
+                        }))
+                        .unwrap_or_default();
+                        match http_json_call(
+                            &p.host,
+                            uport,
+                            "POST",
+                            "/api/ui/update/apply",
+                            Some(&payload),
+                            p.api_key.as_deref(),
+                            8,
+                        ) {
+                            Ok((st, v)) if st >= 200 && st < 300 => json!({"id": id, "name": name, "ok": true, "response": v}),
+                            Ok((st, v)) => json!({"id": id, "name": name, "ok": false, "error": format!("HTTP {st}: {v}")}),
+                            Err(e) => json!({"id": id, "name": name, "ok": false, "error": e}),
+                        }
+                    })
+                })
+                .collect();
+            handles.into_iter().filter_map(|h| h.join().ok()).collect()
+        });
+        json!({"ok": true, "triggered": results.len(), "results": results})
     }
 
     pub fn trigger_peer_update(&self, id: &str, auto_restart: bool, force_reset: bool) -> Result<Value, String> {
@@ -780,6 +1176,12 @@ impl FleetManager {
                 "last_seen_unix": p.last_seen_unix,
                 "version": p.version,
                 "git_commit": p.git_commit,
+                "link_speed_mbps": p.link_speed_mbps,
+                "link_label": p.link_label,
+                "measured_mbps": p.measured_mbps,
+                "routing_enabled": p.routing_enabled,
+                "priority": p.priority,
+                "tags": p.tags,
             }));
         }
         let secret_preview = g.fleet_secret.as_deref().map(|s| {
@@ -795,6 +1197,7 @@ impl FleetManager {
         json!({
             "discovery_enabled": g.discovery_enabled,
             "routing_enabled": g.routing_enabled,
+            "routing_strategy": g.routing_strategy,
             "require_fleet_secret": g.require_fleet_secret,
             "allow_private_lan_only": g.allow_private_lan_only,
             "fleet_secret_set": g.fleet_secret.is_some(),
@@ -856,6 +1259,8 @@ impl FleetManager {
                             ts_unix: now_unix(),
                             version: g.local_info.version.clone(),
                             git_commit: g.local_info.git_commit.clone(),
+                            link_speed_mbps: g.local_info.link_speed_mbps,
+                            link_label: g.local_info.link_label.clone(),
                             auth_tag: String::new(),
                         };
                         if let Some(ref sec) = g.fleet_secret {
@@ -952,6 +1357,12 @@ impl FleetManager {
                                 if !pkt.git_commit.is_empty() {
                                     existing.git_commit = pkt.git_commit;
                                 }
+                                if pkt.link_speed_mbps > 0 {
+                                    existing.link_speed_mbps = pkt.link_speed_mbps;
+                                }
+                                if !pkt.link_label.is_empty() {
+                                    existing.link_label = pkt.link_label;
+                                }
                                 existing.last_seen_unix = now;
                             } else {
                                 g.peers.insert(
@@ -982,6 +1393,12 @@ impl FleetManager {
                                         last_seen_unix: now,
                                         version: pkt.version,
                                         git_commit: pkt.git_commit,
+                                        link_speed_mbps: pkt.link_speed_mbps,
+                                        link_label: pkt.link_label,
+                                        measured_mbps: 0.0,
+                                        routing_enabled: true,
+                                        priority: 50,
+                                        tags: String::new(),
                                         api_key: None,
                                     },
                                 );
@@ -1033,6 +1450,197 @@ fn detect_local_lan_ip() -> String {
     "127.0.0.1".to_string()
 }
 
+#[allow(dead_code)]
+fn format_speed_label(mbps: u32) -> String {
+    if mbps >= 1000 {
+        if mbps % 1000 == 0 {
+            format!("{} GbE", mbps / 1000)
+        } else {
+            format!("{:.1} Gbps", mbps as f64 / 1000.0)
+        }
+    } else if mbps > 0 {
+        format!("{mbps} Mbps")
+    } else {
+        "LAN".to_string()
+    }
+}
+
+pub fn detect_local_link_info() -> (u32, String) {
+    static CACHED_LINK: std::sync::OnceLock<(u32, String)> = std::sync::OnceLock::new();
+    CACHED_LINK
+        .get_or_init(|| {
+            #[cfg(target_os = "linux")]
+            {
+                let mut lan_mbps: u32 = 0;
+                let mut rdma_speeds: Vec<u32> = Vec::new();
+                let default_iface = std::process::Command::new("ip")
+                    .args(["route", "get", "1.1.1.1"])
+                    .output()
+                    .ok()
+                    .filter(|o| o.status.success())
+                    .and_then(|o| {
+                        let s = String::from_utf8_lossy(&o.stdout);
+                        let toks: Vec<&str> = s.split_whitespace().collect();
+                        toks.iter()
+                            .position(|t| *t == "dev")
+                            .and_then(|i| toks.get(i + 1))
+                            .map(|d| d.to_string())
+                    });
+                if let Ok(rd) = fs::read_dir("/sys/class/net") {
+                    for ent in rd.flatten() {
+                        let name = ent.file_name().to_string_lossy().into_owned();
+                        if name == "lo" || name.starts_with("docker") || name.starts_with("br-") || name.starts_with("veth") {
+                            continue;
+                        }
+                        let st = fs::read_to_string(ent.path().join("operstate")).unwrap_or_default();
+                        if st.trim() != "up" {
+                            continue;
+                        }
+                        let sp = fs::read_to_string(ent.path().join("speed"))
+                            .ok()
+                            .and_then(|s| s.trim().parse::<i64>().ok())
+                            .unwrap_or(-1);
+                        if sp <= 0 {
+                            continue;
+                        }
+                        let sp_u32 = sp as u32;
+                        if default_iface.as_deref() == Some(name.as_str()) {
+                            lan_mbps = sp_u32;
+                        } else if sp_u32 >= 25_000 {
+                            rdma_speeds.push(sp_u32);
+                        } else if lan_mbps == 0 {
+                            lan_mbps = sp_u32;
+                        }
+                    }
+                }
+                if lan_mbps > 0 && !rdma_speeds.is_empty() {
+                    let max_rdma = *rdma_speeds.iter().max().unwrap_or(&0);
+                    let lbl = if rdma_speeds.len() > 1 {
+                        format!("{} + {}x{}G RoCE", format_speed_label(lan_mbps), rdma_speeds.len(), max_rdma / 1000)
+                    } else {
+                        format!("{} + {}G RoCE", format_speed_label(lan_mbps), max_rdma / 1000)
+                    };
+                    return (lan_mbps, lbl);
+                }
+                if lan_mbps > 0 {
+                    return (lan_mbps, format_speed_label(lan_mbps));
+                }
+            }
+            #[cfg(target_os = "macos")]
+            {
+                let def_if = std::process::Command::new("route")
+                    .args(["-n", "get", "default"])
+                    .output()
+                    .ok()
+                    .filter(|o| o.status.success())
+                    .and_then(|o| {
+                        String::from_utf8_lossy(&o.stdout)
+                            .lines()
+                            .find(|l| l.trim_start().starts_with("interface:"))
+                            .and_then(|l| l.split(':').nth(1))
+                            .map(|s| s.trim().to_string())
+                    })
+                    .unwrap_or_else(|| "en0".to_string());
+                if let Ok(out) = std::process::Command::new("ifconfig").arg(&def_if).output() {
+                    let txt = String::from_utf8_lossy(&out.stdout);
+                    for (needle, mbps, lbl) in [
+                        ("10Gbase", 10_000u32, "10 GbE"),
+                        ("5000Base", 5_000, "5 GbE"),
+                        ("2500Base", 2_500, "2.5 GbE"),
+                        ("1000base", 1_000, "1 GbE"),
+                        ("100base", 100, "100 Mbps"),
+                    ] {
+                        if txt.contains(needle) {
+                            return (mbps, lbl.to_string());
+                        }
+                    }
+                }
+                if let Ok(out) = std::process::Command::new("system_profiler")
+                    .arg("SPAirPortDataType")
+                    .output()
+                {
+                    let txt = String::from_utf8_lossy(&out.stdout);
+                    for line in txt.lines() {
+                        if let Some(rest) = line.trim().strip_prefix("Transmit Rate:") {
+                            if let Ok(rate) = rest.trim().parse::<u32>() {
+                                if rate > 0 {
+                                    let lbl = if rate >= 1000 {
+                                        format!("{:.1} Gbps Wi-Fi", rate as f64 / 1000.0)
+                                    } else {
+                                        format!("{rate} Mbps Wi-Fi")
+                                    };
+                                    return (rate, lbl);
+                                }
+                            }
+                        }
+                    }
+                }
+                return (1000, "Wi-Fi / LAN".to_string());
+            }
+            #[cfg(target_os = "windows")]
+            {
+                return (1000, "1 GbE LAN".to_string());
+            }
+            #[allow(unreachable_code)]
+            (0, "LAN".to_string())
+        })
+        .clone()
+}
+
+fn run_tcp_link_benchmark(
+    host: &str,
+    ui_port: u16,
+    megabytes: u32,
+    api_key: Option<&str>,
+) -> Result<(f64, usize, f64), String> {
+    let addr = format!("{host}:{ui_port}");
+    use std::net::ToSocketAddrs;
+    let sa = addr
+        .to_socket_addrs()
+        .map_err(|e| format!("{e}"))?
+        .next()
+        .ok_or_else(|| "no socket addr".to_string())?;
+    let t_conn = Instant::now();
+    let mut stream = TcpStream::connect_timeout(&sa, Duration::from_secs(5))
+        .map_err(|e| format!("{e}"))?;
+    let _ = stream.set_nodelay(true);
+    let _ = stream.set_read_timeout(Some(Duration::from_secs(15)));
+    let _ = stream.set_write_timeout(Some(Duration::from_secs(5)));
+    let mut req = format!(
+        "GET /api/ui/fleet/linkpayload?mb={megabytes} HTTP/1.1\r\nHost: {host}:{ui_port}\r\nConnection: close\r\n"
+    );
+    if let Some(k) = api_key {
+        req.push_str(&format!("Authorization: Bearer {k}\r\n"));
+    }
+    req.push_str("\r\n");
+    stream.write_all(req.as_bytes()).map_err(|e| format!("{e}"))?;
+    let mut buf = vec![0u8; 65536];
+    let mut first_read = false;
+    let mut rtt_ms = 0.0f64;
+    let mut t_data = Instant::now();
+    let mut total_bytes = 0usize;
+    loop {
+        match stream.read(&mut buf) {
+            Ok(0) => break,
+            Ok(n) => {
+                if !first_read {
+                    rtt_ms = t_conn.elapsed().as_secs_f64() * 1000.0;
+                    t_data = Instant::now();
+                    first_read = true;
+                }
+                total_bytes += n;
+            }
+            Err(e) => return Err(format!("link benchmark read error: {e}")),
+        }
+    }
+    if total_bytes < 65536 {
+        return Err("peer did not return link benchmark payload (update peer to v0.91.0)".to_string());
+    }
+    let elapsed = t_data.elapsed().as_secs_f64().max(0.0005);
+    let mbps = (total_bytes as f64 * 8.0) / (elapsed * 1_000_000.0);
+    Ok((rtt_ms, total_bytes, mbps))
+}
+
 fn http_json_call(
     host: &str,
     port: u16,
@@ -1051,6 +1659,7 @@ fn http_json_call(
         .ok_or_else(|| "no socket addr".to_string())?;
     let mut stream = TcpStream::connect_timeout(&sa, Duration::from_secs(timeout_secs))
         .map_err(|e| format!("{e}"))?;
+    let _ = stream.set_nodelay(true);
     let _ = stream.set_read_timeout(Some(Duration::from_secs(timeout_secs)));
     let _ = stream.set_write_timeout(Some(Duration::from_secs(timeout_secs)));
     let body_bytes = body.unwrap_or(&[]);
@@ -1238,6 +1847,19 @@ fn probe_single_peer(peer: &FleetPeer) -> FleetPeer {
                         out.backend = lb.to_string();
                     }
                 }
+                if let Some(lmbps) = loc.get("link_speed_mbps").and_then(|v| v.as_u64()) {
+                    if lmbps > 0 {
+                        out.link_speed_mbps = lmbps as u32;
+                    }
+                }
+                if let Some(llbl) = loc.get("link_label").and_then(|v| v.as_str()) {
+                    if !llbl.is_empty() {
+                        out.link_label = llbl.to_string();
+                    }
+                }
+                if let Some(oe) = loc.get("open_endpoint").and_then(|v| v.as_bool()) {
+                    out.open_endpoint = oe;
+                }
                 if let Some(lmods) = loc.get("models").and_then(|v| v.as_array()) {
                     let parsed: Vec<String> = lmods
                         .iter()
@@ -1362,6 +1984,7 @@ pub async fn proxy_post_json_to_peer(
             .ok_or_else(|| "peer address unavailable".to_string())?;
         let mut stream = TcpStream::connect_timeout(&sa, Duration::from_secs(5))
             .map_err(|e| format!("peer connect failed: {e}"))?;
+        let _ = stream.set_nodelay(true);
         let _ = stream.set_read_timeout(Some(Duration::from_secs(300)));
         let _ = stream.set_write_timeout(Some(Duration::from_secs(30)));
         let mut hdr = format!(
@@ -1490,8 +2113,10 @@ mod tests {
             pqc_fingerprint: "mlkem1024:deadbeef".to_string(),
             open_endpoint: true,
             ts_unix: now_unix(),
-            version: "0.90.0".to_string(),
+            version: "0.91.0".to_string(),
             git_commit: "test123".to_string(),
+            link_speed_mbps: 1000,
+            link_label: "1 GbE".to_string(),
             auth_tag: String::new(),
         };
         pkt.sign("rad_pqfleet_secret_2026");

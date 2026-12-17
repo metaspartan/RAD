@@ -29,6 +29,7 @@ pub struct ServerState {
     pub security: Arc<SecurityManager>,
     pub fleet: Arc<rad_http::FleetManager>,
     pub updater: Arc<rad_http::UpdateManager>,
+    pub hf: Arc<rad_http::HfManager>,
     pub api_port: u16,
     pub ui_port: u16,
     pub max_ctx: usize,

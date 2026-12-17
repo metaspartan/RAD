@@ -1687,6 +1687,54 @@ textarea:focus, input:focus, select:focus {
   white-space: pre-wrap;
   word-break: break-word;
 }
+.modal-wide {
+  max-width: 620px;
+  max-height: 88vh;
+  overflow-y: auto;
+}
+.fleet-route-pill {
+  font-family: var(--mono);
+  font-size: 10px;
+  padding: 2px 7px;
+  border-radius: 3px;
+  border: 1px solid rgba(46, 230, 166, 0.35);
+  color: var(--mint);
+  background: rgba(46, 230, 166, 0.08);
+  cursor: pointer;
+}
+.fleet-route-pill.paused {
+  border-color: rgba(229, 192, 123, 0.45);
+  color: var(--ochre);
+  background: rgba(229, 192, 123, 0.1);
+}
+.hf-jobs-list {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+.hf-job-card {
+  padding: 12px 14px;
+  background: var(--bg-2);
+  border: 1px solid var(--line);
+  border-radius: 4px;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+.hf-job-top {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  gap: 10px;
+}
+.hf-job-meta {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 12px;
+  font-family: var(--mono);
+  font-size: 11px;
+  color: var(--ink-2);
+}
 .dojo-kgrid { display: grid; grid-template-columns: repeat(auto-fill, minmax(150px, 1fr)); gap: 6px; }
 .dojo-kv { background: var(--bg-3); border: 1px solid var(--line); border-radius: 3px; padding: 5px 8px; display: flex; justify-content: space-between; gap: 8px; }
 .dojo-kv b { color: var(--ink); font-weight: 500; }

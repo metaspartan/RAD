@@ -716,6 +716,8 @@ fn run_serve(cli: &Cli, mut comm: Tp2Comm) -> Result<()> {
         "rad-dsv41",
         "rad-dsv41",
     );
+    let hf_models_dir = cli.model.parent().map(|p| p.to_path_buf());
+    let hf = rad_http::HfManager::new(hf_models_dir);
     let ui_state = Arc::new(ui::Dsv41UiState::new(mtp_enabled, cli.max_ctx));
     let state = Arc::new(ServerState {
         model_name: cli.name.clone(),
@@ -723,6 +725,7 @@ fn run_serve(cli: &Cli, mut comm: Tp2Comm) -> Result<()> {
         security,
         fleet,
         updater,
+        hf,
         api_port: cli.port,
         ui_port,
         max_ctx: cli.max_ctx,

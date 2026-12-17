@@ -1541,6 +1541,13 @@
     if ($('flRouting')) $('flRouting').checked = !!fl.routing_enabled;
     if ($('flPrivateOnly')) $('flPrivateOnly').checked = fl.allow_private_lan_only !== false;
     if ($('flRequireSecret')) $('flRequireSecret').checked = !!fl.require_fleet_secret;
+    if ($('flRoutingStrategy') && fl.routing_strategy && document.activeElement !== $('flRoutingStrategy')) {
+      $('flRoutingStrategy').value = fl.routing_strategy;
+    }
+    const locForLink = fl.local || {};
+    if ($('flLocalLinkInfo')) {
+      $('flLocalLinkInfo').value = locForLink.link_label || (locForLink.link_speed_mbps ? (locForLink.link_speed_mbps + ' Mbps') : 'LAN');
+    }
     if ($('flSecretStatus')) {
       $('flSecretStatus').textContent = fl.fleet_secret_set
         ? ('Configured (' + (fl.fleet_secret_preview || '256-bit') + ')')
@@ -1573,6 +1580,7 @@
     const locVerShort = loc.version ? ('v' + loc.version) : '';
     const locVerTitle = loc.version ? ('v' + loc.version + (loc.git_commit ? (' · ' + loc.git_commit) : '')) : '';
     const locHw = (loc.gpu_summary || '--') + ' · ' + (loc.backend || 'RAD');
+    const locLink = loc.link_label || (loc.link_speed_mbps > 0 ? (loc.link_speed_mbps + ' Mbps') : 'LAN');
     cards.push(
       '<div class="fleet-card">'
       + '<div class="gpu-top">'
@@ -1582,6 +1590,7 @@
       + '</div>'
       + '<div class="scol-kv"><span>Hardware</span><b title="' + esc(locHw) + '">' + esc(locHw) + '</b></div>'
       + '<div class="scol-kv"><span>VRAM</span><b>' + fmtBytes(loc.vram_used_bytes) + ' / ' + fmtBytes(loc.vram_total_bytes) + ' (' + locPct.toFixed(1) + '%)</b></div>'
+      + '<div class="scol-kv"><span>Link Speed</span><b title="' + esc(locLink) + '">' + esc(locLink) + '</b></div>'
       + '<div class="hair-bar"><div class="hair-fill" style="width:' + Math.min(100, locPct).toFixed(1) + '%"></div></div>'
       + '<div class="gpu-grid">'
       + '<div class="gstat"><span>Endpoint</span><strong title="' + esc((loc.host || 'local') + ':' + (loc.api_port || 8088)) + '">' + esc((loc.host || 'local') + ':' + (loc.api_port || 8088)) + '</strong></div>'
@@ -1598,6 +1607,12 @@
       const pVerShort = p.version ? ('v' + p.version) : '';
       const pVerTitle = p.version ? ('v' + p.version + (p.git_commit ? (' · ' + p.git_commit) : '')) : '';
       const pHw = (p.gpu_summary || '--') + ' · ' + (p.backend || 'RAD');
+      const pRouteOn = p.routing_enabled !== false;
+      const pPrio = Number(p.priority || 50);
+      const nicLbl = p.link_label || (p.link_speed_mbps > 0 ? (p.link_speed_mbps + ' Mbps') : 'LAN');
+      const measStr = p.measured_mbps > 0 ? (' · ' + (p.measured_mbps >= 1000 ? ((p.measured_mbps / 1000).toFixed(2) + ' Gbps') : (p.measured_mbps.toFixed(0) + ' Mbps')) + ' live') : '';
+      const rttStr = p.latency_ms > 0 ? (' · ' + p.latency_ms.toFixed(1) + 'ms') : '';
+      const linkLine = nicLbl + measStr + rttStr;
       cards.push(
         '<div class="fleet-card">'
         + '<div class="gpu-top">'
@@ -1607,16 +1622,19 @@
         + '</div>'
         + '<div class="scol-kv"><span>Hardware</span><b title="' + esc(pHw) + '">' + esc(pHw) + '</b></div>'
         + '<div class="scol-kv"><span>VRAM</span><b>' + fmtBytes(p.vram_used_bytes) + ' / ' + fmtBytes(p.vram_total_bytes) + ' (' + pct.toFixed(1) + '%)</b></div>'
+        + '<div class="scol-kv"><span>Link Speed</span><b title="' + esc(linkLine) + '">' + esc(linkLine) + '</b></div>'
         + '<div class="hair-bar"><div class="hair-fill" style="width:' + Math.min(100, pct).toFixed(1) + '%"></div></div>'
         + '<div class="gpu-grid">'
         + '<div class="gstat"><span>API</span><strong title="' + esc(p.api_url || '--') + '">' + esc((p.host || '--') + ':' + (p.api_port || '')) + '</strong></div>'
-        + '<div class="gstat"><span>Latency / Speed</span><strong>' + (p.latency_ms > 0 ? p.latency_ms.toFixed(1) + 'ms' : '--') + ' · ' + Number(p.decode_tps || 0).toFixed(1) + ' t/s</strong></div>'
+        + '<div class="gstat"><span>Priority / Speed</span><strong>P' + pPrio + ' · ' + Number(p.decode_tps || 0).toFixed(1) + ' t/s</strong></div>'
         + '<div class="gstat"><span>PQ Fingerprint</span><strong title="' + esc(p.pqc_fingerprint || '--') + '">' + esc(p.pqc_fingerprint || '--') + '</strong></div>'
         + '</div>'
         + '<div class="fleet-models">' + ((p.models && p.models.length) ? p.models.map((m) => '<span class="fleet-tag" title="' + esc(m) + '">' + esc(m) + '</span>').join('') : '<span class="c-dim">No models advertised</span>') + '</div>'
         + '<div class="fleet-actions">'
-        + (p.ui_url ? '<a class="btn-line" href="' + esc(p.ui_url) + '" target="_blank" rel="noopener">Open Web UI</a>' : '')
-        + (p.ui_url && isOn ? '<button type="button" class="btn-line fl-upd-peer" data-id="' + esc(p.id) + '" data-name="' + esc(p.name || p.host) + '">Update Peer</button>' : '')
+        + '<button type="button" class="fleet-route-pill fl-toggle-route' + (pRouteOn ? '' : ' paused') + '" data-id="' + esc(p.id) + '" data-next="' + (pRouteOn ? '0' : '1') + '" title="Toggle OpenAI routing to this node">' + (pRouteOn ? 'Route ON' : 'Route PAUSED') + '</button>'
+        + '<button type="button" class="btn-line fl-manage-peer" data-id="' + esc(p.id) + '">Manage</button>'
+        + (p.ui_url && isOn ? '<button type="button" class="btn-line fl-linktest" data-id="' + esc(p.id) + '" data-name="' + esc(p.name || p.host) + '">Link Test</button>' : '')
+        + (p.ui_url ? '<a class="btn-line" href="' + esc(p.ui_url) + '" target="_blank" rel="noopener">UI</a>' : '')
         + '<button type="button" class="btn-line btn-stop fl-rm-peer" data-id="' + esc(p.id) + '">Remove</button>'
         + '</div>'
         + '</div>'
@@ -1626,6 +1644,68 @@
     if (grid.dataset.lastHtml !== html) {
       grid.innerHTML = html;
       grid.dataset.lastHtml = html;
+    }
+  }
+
+  function renderHf(hf) {
+    if (!hf) return;
+    const prevActive = state.hf ? (state.hf.active_downloads || 0) : 0;
+    state.hf = hf;
+    if ($('hfDestSummary') && hf.models_dir) {
+      $('hfDestSummary').textContent = 'Target: ' + hf.models_dir;
+    }
+    if ($('hfTokenStatus')) {
+      $('hfTokenStatus').textContent = hf.token_set
+        ? ('Configured (' + (hf.token_preview || 'hf_••••') + ')')
+        : 'Not configured (public repos only)';
+    }
+    if ($('btnHfClearToken')) {
+      $('btnHfClearToken').classList.toggle('hidden', !hf.token_set);
+    }
+    const jobs = hf.jobs || [];
+    const activeN = hf.active_downloads || 0;
+    if ($('hfJobsSummary')) {
+      $('hfJobsSummary').textContent = activeN + ' active · ' + jobs.length + ' total';
+    }
+    const wrap = $('hfJobsList');
+    if (wrap) {
+      if (!jobs.length) {
+        const emptyHtml = '<div class="empty">No HuggingFace downloads in this session yet.</div>';
+        if (wrap.dataset.lastHtml !== emptyHtml) {
+          wrap.innerHTML = emptyHtml;
+          wrap.dataset.lastHtml = emptyHtml;
+        }
+      } else {
+        const html = jobs.map((j) => {
+          const pct = Math.min(100, Math.max(0, Number(j.progress_pct || 0)));
+          const mbps = (Number(j.speed_bytes_per_sec || 0) / (1024 * 1024)).toFixed(1);
+          const eta = typeof j.eta_secs === 'number' ? ('ETA ' + fmtShortDur(j.eta_secs)) : '';
+          const stCls = j.status === 'completed' ? 'c-mint' : (j.status === 'error' ? 'c-rose' : '');
+          return '<div class="hf-job-card">'
+            + '<div class="hf-job-top">'
+            + '<strong>' + esc(j.repo_id) + ' <span class="c-dim">→ ' + esc(j.dest_dir) + '</span></strong>'
+            + '<div class="inline-ctrls">'
+            + '<span class="' + stCls + '">' + esc((j.status || '').toUpperCase()) + ' · ' + pct.toFixed(1) + '%</span>'
+            + (j.status === 'downloading' ? '<button type="button" class="btn-line btn-stop hf-cancel-btn" data-id="' + esc(j.id) + '">Cancel</button>' : '')
+            + '</div>'
+            + '</div>'
+            + '<div class="hair-bar"><div class="hair-fill" style="width:' + pct.toFixed(1) + '%"></div></div>'
+            + '<div class="hf-job-meta">'
+            + '<span>File: ' + esc(j.current_file || '--') + ' (' + (j.files_done || 0) + '/' + (j.files_total || 0) + ')</span>'
+            + '<span>' + fmtBytes(j.downloaded_bytes || 0) + ' / ' + fmtBytes(j.total_bytes || 0) + '</span>'
+            + (j.status === 'downloading' ? ('<span>' + mbps + ' MB/s</span>' + (eta ? ('<span>' + eta + '</span>') : '')) : '')
+            + (j.error ? ('<span class="c-rose">' + esc(j.error) + '</span>') : '')
+            + '</div>'
+            + '</div>';
+        }).join('');
+        if (wrap.dataset.lastHtml !== html) {
+          wrap.innerHTML = html;
+          wrap.dataset.lastHtml = html;
+        }
+      }
+    }
+    if (prevActive > 0 && activeN === 0) {
+      fetchModels();
     }
   }
 
@@ -1718,6 +1798,7 @@
     if (snap.security) renderSecurity(snap.security);
     if (snap.fleet) renderFleet(snap.fleet);
     if (snap.update) renderUpdate(snap.update);
+    if (snap.hf) renderHf(snap.hf);
     renderLogs(snap);
     if (snap.dojo_jobs) renderDojoJobs(snap.dojo_jobs);
     if (snap.train_jobs) renderTrainJobs(snap.train_jobs, null);
@@ -2406,27 +2487,201 @@
         }
       });
     }
+    if ($('flRoutingStrategy')) {
+      $('flRoutingStrategy').addEventListener('change', () => {
+        pushFleetConfig({ routing_strategy: $('flRoutingStrategy').value }, 'Routing strategy set to ' + $('flRoutingStrategy').value);
+      });
+    }
+    if ($('btnUpdateFleetAll')) {
+      $('btnUpdateFleetAll').addEventListener('click', async () => {
+        const btn = $('btnUpdateFleetAll');
+        btn.disabled = true;
+        try {
+          const res = await apiFetch('/api/ui/fleet/update_all', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ auto_restart: true, force_reset: false }),
+          });
+          const data = await res.json();
+          if (!res.ok || !data.ok) throw new Error(data.error || ('HTTP ' + res.status));
+          showToast('Triggered GitHub update on ' + (data.triggered || 0) + ' online peers');
+        } catch (err) {
+          showToast('Fleet update failed: ' + err.message, 'err');
+        } finally {
+          btn.disabled = false;
+        }
+      });
+    }
+    let managedPeerId = null;
+    const openPeerModal = (peerId) => {
+      const peers = (state.fleet && state.fleet.peers) || [];
+      const p = peers.find((x) => x.id === peerId);
+      if (!p) return;
+      managedPeerId = p.id;
+      if ($('pmTitle')) $('pmTitle').textContent = 'MANAGE NODE · ' + (p.name || p.host);
+      if ($('pmEndpoint')) $('pmEndpoint').textContent = (p.api_url || '--') + (p.ui_url ? (' · UI ' + p.ui_url) : '');
+      if ($('pmHardware')) $('pmHardware').textContent = (p.gpu_summary || '--') + ' · ' + fmtBytes(p.vram_used_bytes) + ' / ' + fmtBytes(p.vram_total_bytes);
+      const meas = p.measured_mbps > 0 ? (p.measured_mbps.toFixed(1) + ' Mbps measured') : 'not tested yet';
+      if ($('pmLink')) $('pmLink').textContent = (p.link_label || 'LAN') + ' · ' + meas + (p.latency_ms > 0 ? (' · ' + p.latency_ms.toFixed(1) + 'ms RTT') : '');
+      if ($('pmVerPqc')) $('pmVerPqc').textContent = 'v' + (p.version || '--') + (p.git_commit ? (' · ' + p.git_commit) : '') + ' · ' + (p.pqc_verified ? 'ML-KEM-1024 VERIFIED' : 'Unverified');
+      if ($('pmRouteEnabled')) $('pmRouteEnabled').checked = p.routing_enabled !== false;
+      if ($('pmName')) $('pmName').value = p.name || '';
+      if ($('pmPriority')) $('pmPriority').value = String(p.priority || 50);
+      if ($('pmTags')) $('pmTags').value = p.tags || '';
+      if ($('pmRemRequireKey')) $('pmRemRequireKey').checked = !p.open_endpoint;
+      if ($('peerManageModal')) $('peerManageModal').classList.remove('hidden');
+    };
+    if ($('btnClosePeerModal')) {
+      $('btnClosePeerModal').addEventListener('click', () => {
+        if ($('peerManageModal')) $('peerManageModal').classList.add('hidden');
+      });
+    }
+    if ($('pmPolicyForm')) {
+      $('pmPolicyForm').addEventListener('submit', async (ev) => {
+        ev.preventDefault();
+        if (!managedPeerId) return;
+        try {
+          const res = await apiFetch('/api/ui/fleet/peers/policy', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({
+              id: managedPeerId,
+              routing_enabled: $('pmRouteEnabled').checked,
+              priority: Number($('pmPriority').value || 50),
+              tags: $('pmTags').value || '',
+              name: $('pmName').value || '',
+            }),
+          });
+          const data = await res.json();
+          if (!res.ok || !data.ok) throw new Error(data.error || ('HTTP ' + res.status));
+          if (data.fleet) {
+            if (state.snap) state.snap.fleet = data.fleet;
+            renderFleet(data.fleet);
+          }
+          showToast('Saved peer routing policy');
+        } catch (err) {
+          showToast('Policy save failed: ' + err.message, 'err');
+        }
+      });
+    }
+    const runLinkTest = async (peerId, label, btnEl) => {
+      if (btnEl) btnEl.disabled = true;
+      try {
+        const res = await apiFetch('/api/ui/fleet/peers/linktest', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ id: peerId, mb: 4 }),
+        });
+        const data = await res.json();
+        if (!res.ok || !data.ok) throw new Error(data.error || ('HTTP ' + res.status));
+        if (data.fleet) {
+          if (state.snap) state.snap.fleet = data.fleet;
+          renderFleet(data.fleet);
+        }
+        if (managedPeerId === peerId) openPeerModal(peerId);
+        showToast((label || 'Peer') + ' link: ' + Number(data.measured_mbps || 0).toFixed(1) + ' Mbps (' + Number(data.rtt_ms || 0).toFixed(1) + 'ms RTT)');
+      } catch (err) {
+        showToast('Link test failed: ' + err.message, 'err');
+      } finally {
+        if (btnEl) btnEl.disabled = false;
+      }
+    };
+    if ($('btnPmLinkTest')) {
+      $('btnPmLinkTest').addEventListener('click', () => {
+        if (managedPeerId) runLinkTest(managedPeerId, $('pmName') ? $('pmName').value : 'Peer', $('btnPmLinkTest'));
+      });
+    }
+    if ($('pmRemoteForm')) {
+      $('pmRemoteForm').addEventListener('submit', async (ev) => {
+        ev.preventDefault();
+        if (!managedPeerId) return;
+        const btn = $('btnPmApplyRemote');
+        btn.disabled = true;
+        try {
+          const payload = {
+            id: managedPeerId,
+            discovery_enabled: $('pmRemDiscovery').checked,
+            routing_enabled: $('pmRemRouting').checked,
+            require_api_key: $('pmRemRequireKey').checked,
+          };
+          const idleRaw = ($('pmRemIdleUnload').value || '').trim();
+          if (idleRaw !== '') payload.idle_unload_secs = Number(idleRaw);
+          const res = await apiFetch('/api/ui/fleet/peers/remote_config', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify(payload),
+          });
+          const data = await res.json();
+          if (!res.ok || !data.ok) throw new Error(data.error || ('HTTP ' + res.status));
+          if (data.fleet) {
+            if (state.snap) state.snap.fleet = data.fleet;
+            renderFleet(data.fleet);
+          }
+          showToast('Pushed settings to remote node');
+        } catch (err) {
+          showToast('Remote settings failed: ' + err.message, 'err');
+        } finally {
+          btn.disabled = false;
+        }
+      });
+    }
+    document.querySelectorAll('[data-pm-act]').forEach((btn) => {
+      btn.addEventListener('click', async () => {
+        if (!managedPeerId) return;
+        const action = btn.dataset.pmAct;
+        btn.disabled = true;
+        try {
+          const res = await apiFetch('/api/ui/fleet/peers/remote_action', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ id: managedPeerId, action }),
+          });
+          const data = await res.json();
+          if (!res.ok || !data.ok) throw new Error(data.error || ('HTTP ' + res.status));
+          showToast('Executed ' + action + ' on ' + (data.peer || 'peer'));
+        } catch (err) {
+          showToast('Action failed: ' + err.message, 'err');
+        } finally {
+          btn.disabled = false;
+        }
+      });
+    });
+
     if ($('fleetNodesGrid')) {
       $('fleetNodesGrid').addEventListener('click', async (ev) => {
-        const updBtn = ev.target.closest('.fl-upd-peer');
-        if (updBtn) {
-          const id = updBtn.dataset.id;
-          const pname = updBtn.dataset.name || 'peer';
-          updBtn.disabled = true;
+        const togBtn = ev.target.closest('.fl-toggle-route');
+        if (togBtn) {
+          const id = togBtn.dataset.id;
+          const next = togBtn.dataset.next === '1';
+          togBtn.disabled = true;
           try {
-            const res = await apiFetch('/api/ui/fleet/peers/update', {
+            const res = await apiFetch('/api/ui/fleet/peers/policy', {
               method: 'POST',
               headers: { 'Content-Type': 'application/json' },
-              body: JSON.stringify({ id, auto_restart: true, force_reset: false }),
+              body: JSON.stringify({ id, routing_enabled: next }),
             });
             const data = await res.json();
             if (!res.ok || !data.ok) throw new Error(data.error || ('HTTP ' + res.status));
-            showToast('Triggered GitHub update & rebuild on ' + pname);
+            if (data.fleet) {
+              if (state.snap) state.snap.fleet = data.fleet;
+              renderFleet(data.fleet);
+            }
+            showToast(next ? 'Enabled routing to peer' : 'Paused routing to peer', next ? 'ok' : 'warn');
           } catch (err) {
-            showToast('Peer update failed: ' + err.message, 'err');
+            showToast('Toggle routing failed: ' + err.message, 'err');
           } finally {
-            updBtn.disabled = false;
+            togBtn.disabled = false;
           }
+          return;
+        }
+        const manBtn = ev.target.closest('.fl-manage-peer');
+        if (manBtn) {
+          openPeerModal(manBtn.dataset.id);
+          return;
+        }
+        const ltBtn = ev.target.closest('.fl-linktest');
+        if (ltBtn) {
+          runLinkTest(ltBtn.dataset.id, ltBtn.dataset.name, ltBtn);
           return;
         }
         const btn = ev.target.closest('.fl-rm-peer');
@@ -2447,6 +2702,199 @@
           showToast('Removed LAN peer', 'warn');
         } catch (err) {
           showToast('Remove peer failed: ' + err.message, 'err');
+        }
+      });
+    }
+
+    let inspectedHfRepo = '';
+    const inspectHfRepo = async (repoRaw) => {
+      const repo = (repoRaw || '').trim();
+      if (!repo) {
+        showToast('Enter a HuggingFace repository ID or URL', 'warn');
+        return;
+      }
+      if ($('hfRepoInput')) $('hfRepoInput').value = repo;
+      const btn = $('btnHfInspect');
+      if (btn) btn.disabled = true;
+      try {
+        const rev = ($('hfRevision') ? $('hfRevision').value : 'main').trim() || 'main';
+        const res = await apiFetch('/api/ui/hf/files?repo=' + encodeURIComponent(repo) + '&rev=' + encodeURIComponent(rev));
+        const data = await res.json();
+        if (!res.ok || !data.ok) throw new Error(data.error || ('HTTP ' + res.status));
+        inspectedHfRepo = data.repo_id;
+        if ($('hfRepoInput')) $('hfRepoInput').value = data.repo_id;
+        const files = data.files || [];
+        const tb = $('hfFilesTbody');
+        if (tb) {
+          if (!files.length) {
+            tb.innerHTML = '<tr><td colspan="4" class="empty">No files found in repository.</td></tr>';
+          } else {
+            tb.innerHTML = files.map((f) => {
+              const checked = f.is_meta ? ' checked' : '';
+              return '<tr>'
+                + '<td><input type="checkbox" class="hf-file-cb" value="' + esc(f.path) + '"' + checked + '></td>'
+                + '<td title="' + esc(f.path) + '">' + esc(f.path) + '</td>'
+                + '<td>' + (f.quant ? ('<span class="fleet-tag">' + esc(f.quant) + '</span>') : '<span class="c-dim">--</span>') + '</td>'
+                + '<td class="num">' + fmtBytes(f.size_bytes || 0) + '</td>'
+                + '</tr>';
+            }).join('');
+          }
+        }
+        if ($('btnHfDownloadSelected')) $('btnHfDownloadSelected').disabled = files.length === 0;
+        if ($('btnHfDownloadAll')) $('btnHfDownloadAll').disabled = files.length === 0;
+        showToast('Loaded ' + files.length + ' files from ' + data.repo_id);
+      } catch (err) {
+        showToast('Inspect failed: ' + err.message, 'err');
+      } finally {
+        if (btn) btn.disabled = false;
+      }
+    };
+    if ($('hfSearchForm')) {
+      $('hfSearchForm').addEventListener('submit', async (ev) => {
+        ev.preventDefault();
+        const btn = $('btnHfSearch');
+        btn.disabled = true;
+        try {
+          const q = ($('hfSearchInput').value || '').trim();
+          const filter = $('hfFilterSel') ? $('hfFilterSel').value : 'gguf';
+          const res = await apiFetch('/api/ui/hf/search?q=' + encodeURIComponent(q) + '&filter=' + encodeURIComponent(filter) + '&limit=15');
+          const data = await res.json();
+          if (!res.ok || !data.ok) throw new Error(data.error || ('HTTP ' + res.status));
+          const models = data.models || [];
+          const tb = $('hfSearchTbody');
+          if (tb) {
+            if (!models.length) {
+              tb.innerHTML = '<tr><td colspan="4" class="empty">No models matched your search.</td></tr>';
+            } else {
+              tb.innerHTML = models.map((m) => (
+                '<tr>'
+                + '<td><strong>' + esc(m.id) + '</strong>' + (m.gated ? ' <span class="fleet-tag">GATED</span>' : '') + (m.pipeline_tag ? ('<div class="c-dim" style="font-size:10px">' + esc(m.pipeline_tag) + '</div>') : '') + '</td>'
+                + '<td class="num">' + fmtNum(m.downloads || 0) + '</td>'
+                + '<td class="num">' + fmtNum(m.likes || 0) + '</td>'
+                + '<td class="num"><button type="button" class="btn-line hf-pick-repo" data-repo="' + esc(m.id) + '">Inspect</button></td>'
+                + '</tr>'
+              )).join('');
+            }
+          }
+        } catch (err) {
+          showToast('HuggingFace search failed: ' + err.message, 'err');
+        } finally {
+          btn.disabled = false;
+        }
+      });
+    }
+    if ($('hfSearchTbody')) {
+      $('hfSearchTbody').addEventListener('click', (ev) => {
+        const b = ev.target.closest('.hf-pick-repo');
+        if (b) inspectHfRepo(b.dataset.repo);
+      });
+    }
+    if ($('hfInspectForm')) {
+      $('hfInspectForm').addEventListener('submit', (ev) => {
+        ev.preventDefault();
+        inspectHfRepo($('hfRepoInput').value);
+      });
+    }
+    if ($('hfSelectAllFiles')) {
+      $('hfSelectAllFiles').addEventListener('change', () => {
+        const on = $('hfSelectAllFiles').checked;
+        document.querySelectorAll('.hf-file-cb').forEach((cb) => { cb.checked = on; });
+      });
+    }
+    const startHfDownload = async (filesList) => {
+      const repo = (inspectedHfRepo || ($('hfRepoInput') ? $('hfRepoInput').value : '')).trim();
+      if (!repo) {
+        showToast('Inspect or enter a repository first', 'warn');
+        return;
+      }
+      try {
+        const body = {
+          repo_id: repo,
+          files: filesList,
+          dest_subdir: ($('hfDestSubdir') ? $('hfDestSubdir').value : '').trim() || null,
+          revision: ($('hfRevision') ? $('hfRevision').value : 'main').trim() || 'main',
+        };
+        const res = await apiFetch('/api/ui/hf/download', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify(body),
+        });
+        const data = await res.json();
+        if (!res.ok || !data.ok) throw new Error(data.error || ('HTTP ' + res.status));
+        if (data.hf) renderHf(data.hf);
+        showToast('Started downloading ' + repo);
+      } catch (err) {
+        showToast('Download failed: ' + err.message, 'err');
+      }
+    };
+    if ($('btnHfDownloadSelected')) {
+      $('btnHfDownloadSelected').addEventListener('click', () => {
+        const chosen = Array.from(document.querySelectorAll('.hf-file-cb:checked')).map((cb) => cb.value);
+        if (!chosen.length) {
+          showToast('Select at least one file to download', 'warn');
+          return;
+        }
+        startHfDownload(chosen);
+      });
+    }
+    if ($('btnHfDownloadAll')) {
+      $('btnHfDownloadAll').addEventListener('click', () => startHfDownload([]));
+    }
+    if ($('hfJobsList')) {
+      $('hfJobsList').addEventListener('click', async (ev) => {
+        const b = ev.target.closest('.hf-cancel-btn');
+        if (!b) return;
+        try {
+          const res = await apiFetch('/api/ui/hf/cancel', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ job_id: b.dataset.id }),
+          });
+          const data = await res.json();
+          if (data.hf) renderHf(data.hf);
+          showToast('Cancelled download', 'warn');
+        } catch (err) {
+          showToast('Cancel failed: ' + err.message, 'err');
+        }
+      });
+    }
+    if ($('hfTokenForm')) {
+      $('hfTokenForm').addEventListener('submit', async (ev) => {
+        ev.preventDefault();
+        const tok = ($('hfTokenInput').value || '').trim();
+        if (!tok) {
+          showToast('Enter a HuggingFace token first', 'warn');
+          return;
+        }
+        try {
+          const res = await apiFetch('/api/ui/hf/token', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ token: tok }),
+          });
+          const data = await res.json();
+          if (!res.ok || !data.ok) throw new Error(data.error || ('HTTP ' + res.status));
+          $('hfTokenInput').value = '';
+          if (data.hf) renderHf(data.hf);
+          showToast('Saved HuggingFace access token');
+        } catch (err) {
+          showToast('Token save failed: ' + err.message, 'err');
+        }
+      });
+    }
+    if ($('btnHfClearToken')) {
+      $('btnHfClearToken').addEventListener('click', async () => {
+        try {
+          const res = await apiFetch('/api/ui/hf/token', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ token: null }),
+          });
+          const data = await res.json();
+          if (data.hf) renderHf(data.hf);
+          showToast('Cleared HuggingFace token', 'warn');
+        } catch (err) {
+          showToast('Clear token failed: ' + err.message, 'err');
         }
       });
     }

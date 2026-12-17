@@ -463,6 +463,102 @@
         </div>
       </div>
 
+      <div class="sec-block" id="hfHubBlock">
+        <div class="sec-head">
+          <span class="sec-title">HUGGINGFACE MODEL HUB &amp; DOWNLOADER</span>
+          <span class="sec-sub" id="hfDestSummary">Target: ~/models</span>
+        </div>
+        <div class="sub-split">
+          <div class="sub-col">
+            <form id="hfSearchForm" class="set-form">
+              <div class="dojo-row">
+                <input id="hfSearchInput" class="inp-wide" type="text" placeholder="Search HuggingFace (e.g. Qwen4, DeepSeek, FLUX, GGUF, EXL3)...">
+                <select id="hfFilterSel" class="inp-sel" style="width:140px;flex-shrink:0">
+                  <option value="gguf" selected>GGUF</option>
+                  <option value="exl3">EXL3</option>
+                  <option value="safetensors">Safetensors</option>
+                  <option value="image">Image</option>
+                  <option value="audio">Audio</option>
+                  <option value="video">Video</option>
+                  <option value="3d">3D</option>
+                  <option value="all">All</option>
+                </select>
+                <button type="submit" class="btn-solid" id="btnHfSearch">Search</button>
+              </div>
+            </form>
+            <div class="table-wrap" style="margin-top:10px;max-height:260px;overflow:auto">
+              <table class="tbl">
+                <thead>
+                  <tr>
+                    <th>Repository</th>
+                    <th class="num">Downloads</th>
+                    <th class="num">Likes</th>
+                    <th class="num">Action</th>
+                  </tr>
+                </thead>
+                <tbody id="hfSearchTbody">
+                  <tr><td colspan="4" class="empty">Search HuggingFace Hub or paste a repository ID on the right to inspect &amp; download models.</td></tr>
+                </tbody>
+              </table>
+            </div>
+            <form id="hfTokenForm" class="set-form" style="margin-top:12px">
+              <div class="dojo-row">
+                <input id="hfTokenInput" class="inp-wide" type="password" placeholder="Optional HF access token (hf_...) for gated models" autocomplete="off">
+                <button type="submit" class="btn-line" id="btnHfSaveToken">Save Token</button>
+                <button type="button" class="btn-line hidden" id="btnHfClearToken">Clear</button>
+              </div>
+              <div class="kv-row" style="margin-top:4px"><span>HF Token Status</span><strong id="hfTokenStatus">Not configured</strong></div>
+            </form>
+          </div>
+
+          <div class="sub-col">
+            <form id="hfInspectForm" class="set-form">
+              <div class="dojo-row">
+                <input id="hfRepoInput" class="inp-wide" type="text" placeholder="owner/repo or https://huggingface.co/owner/repo">
+                <button type="submit" class="btn-solid" id="btnHfInspect">Inspect Files</button>
+              </div>
+              <div class="field-grid" style="margin-top:8px">
+                <label>Destination folder (inside models dir)
+                  <input id="hfDestSubdir" type="text" placeholder="auto from repo name">
+                </label>
+                <label>Revision / branch
+                  <input id="hfRevision" type="text" value="main" placeholder="main">
+                </label>
+              </div>
+            </form>
+            <div class="table-wrap" style="margin-top:10px;max-height:220px;overflow:auto">
+              <table class="tbl">
+                <thead>
+                  <tr>
+                    <th style="width:28px"><input type="checkbox" id="hfSelectAllFiles"></th>
+                    <th>File</th>
+                    <th>Quant</th>
+                    <th class="num">Size</th>
+                  </tr>
+                </thead>
+                <tbody id="hfFilesTbody">
+                  <tr><td colspan="4" class="empty">Inspect a repository to pick specific GGUF quants, shards, or safetensors.</td></tr>
+                </tbody>
+              </table>
+            </div>
+            <div class="form-btns" style="margin-top:10px">
+              <button type="button" class="btn-solid" id="btnHfDownloadSelected" disabled>Download Selected</button>
+              <button type="button" class="btn-line" id="btnHfDownloadAll" disabled>Download All Weights</button>
+            </div>
+          </div>
+        </div>
+
+        <div style="margin-top:16px">
+          <div class="sec-head">
+            <span class="sec-title">DOWNLOAD QUEUE</span>
+            <span class="sec-sub" id="hfJobsSummary">0 active</span>
+          </div>
+          <div id="hfJobsList" class="hf-jobs-list">
+            <div class="empty">No HuggingFace downloads in this session yet.</div>
+          </div>
+        </div>
+      </div>
+
       <div class="sec-block">
         <div class="sec-head">
           <span class="sec-title">RAD MODEL HUB ALIASES</span>
@@ -789,6 +885,20 @@
               <span class="toggle-copy">Require 256-bit HMAC-SHA3-256 Fleet Secret on LAN beacons</span>
               <span class="toggle"><input type="checkbox" id="flRequireSecret"><span class="toggle-track"><span class="toggle-thumb"></span></span></span>
             </label>
+            <div class="field-grid">
+              <label>Smart routing strategy
+                <select id="flRoutingStrategy" class="inp-sel">
+                  <option value="lowest-load">Lowest Load + Priority</option>
+                  <option value="fastest-tps">Fastest Decode TPS</option>
+                  <option value="lowest-latency">Lowest LAN Latency</option>
+                  <option value="priority">Node Priority First</option>
+                  <option value="round-robin">Round-Robin</option>
+                </select>
+              </label>
+              <label>Local NIC / Fabric Link
+                <input id="flLocalLinkInfo" type="text" readonly value="--">
+              </label>
+            </div>
             <form id="flSecretForm" class="set-form">
               <label class="field-wide">Shared Post-Quantum LAN Fleet Secret (set identical secret on paired nodes)
                 <input id="flSecretInput" type="password" placeholder="Leave blank or click Generate 256-bit secret" autocomplete="off">
@@ -797,6 +907,7 @@
                 <button type="submit" class="btn-solid">Save secret</button>
                 <button type="button" class="btn-line" id="btnGenFleetSecret">Generate 256-bit secret</button>
                 <button type="button" class="btn-line" id="btnProbeFleet">Probe &amp; PQC Verify Peers</button>
+                <button type="button" class="btn-line" id="btnUpdateFleetAll">Update All Online Peers</button>
               </div>
             </form>
             <div class="kv-list">
@@ -1092,6 +1203,67 @@
         <button type="submit" class="btn-solid">Unlock</button>
       </div>
     </form>
+  </div>
+</div>
+
+<div class="modal-bg hidden" id="peerManageModal">
+  <div class="modal modal-wide">
+    <div class="sec-head">
+      <span class="sec-title" id="pmTitle">MANAGE FLEET NODE</span>
+      <button type="button" class="btn-line" id="btnClosePeerModal">Close</button>
+    </div>
+    <div class="kv-list" style="margin-bottom:14px">
+      <div class="kv-row"><span>Endpoint</span><strong id="pmEndpoint">--</strong></div>
+      <div class="kv-row"><span>Hardware</span><strong id="pmHardware">--</strong></div>
+      <div class="kv-row"><span>Link Speed &amp; RTT</span><strong id="pmLink">--</strong></div>
+      <div class="kv-row"><span>Version &amp; PQ Identity</span><strong id="pmVerPqc">--</strong></div>
+    </div>
+    <form id="pmPolicyForm" class="set-form">
+      <div class="sec-head" style="margin-top:6px"><span class="sec-title">ROUTING POLICY (THIS ROUTER)</span></div>
+      <label class="toggle-row">
+        <span class="toggle-copy">Allow routing /v1/* inference requests to this node</span>
+        <span class="toggle"><input type="checkbox" id="pmRouteEnabled" checked><span class="toggle-track"><span class="toggle-thumb"></span></span></span>
+      </label>
+      <div class="field-grid">
+        <label>Node label<input id="pmName" type="text"></label>
+        <label>Priority (1–100, higher preferred)<input id="pmPriority" type="number" min="1" max="100" value="50"></label>
+        <label class="field-wide">Tags (comma-separated, e.g. primary, coding, audio)<input id="pmTags" type="text" placeholder="primary, vision, coding"></label>
+      </div>
+      <div class="form-btns">
+        <button type="submit" class="btn-solid" id="btnPmSavePolicy">Save Routing Policy</button>
+        <button type="button" class="btn-line" id="btnPmLinkTest">Run Link Speed Test (4 MB)</button>
+      </div>
+    </form>
+    <div class="rule"></div>
+    <form id="pmRemoteForm" class="set-form">
+      <div class="sec-head"><span class="sec-title">REMOTE NODE SETTINGS (APPLIED ON PEER)</span></div>
+      <label class="toggle-row">
+        <span class="toggle-copy">Peer LAN auto-discovery beacons enabled</span>
+        <span class="toggle"><input type="checkbox" id="pmRemDiscovery" checked><span class="toggle-track"><span class="toggle-thumb"></span></span></span>
+      </label>
+      <label class="toggle-row">
+        <span class="toggle-copy">Peer OpenAI LAN smart routing enabled</span>
+        <span class="toggle"><input type="checkbox" id="pmRemRouting" checked><span class="toggle-track"><span class="toggle-thumb"></span></span></span>
+      </label>
+      <label class="toggle-row">
+        <span class="toggle-copy">Peer requires API key for /v1/* (off = Open Local-Net)</span>
+        <span class="toggle"><input type="checkbox" id="pmRemRequireKey"><span class="toggle-track"><span class="toggle-thumb"></span></span></span>
+      </label>
+      <div class="field-grid">
+        <label>Peer idle auto-unload seconds (0 = keep resident)<input id="pmRemIdleUnload" type="number" min="0" max="86400" placeholder="1800"></label>
+      </div>
+      <div class="form-btns">
+        <button type="submit" class="btn-solid" id="btnPmApplyRemote">Push Settings to Peer</button>
+      </div>
+    </form>
+    <div class="rule"></div>
+    <div class="sec-head"><span class="sec-title">REMOTE NODE ACTIONS</span></div>
+    <div class="form-btns">
+      <button type="button" class="btn-line" data-pm-act="flush_cache">Flush Peer Cache</button>
+      <button type="button" class="btn-line btn-warn" data-pm-act="unload_all">Unload Peer Models</button>
+      <button type="button" class="btn-line" data-pm-act="update_apply">Pull &amp; Rebuild Peer</button>
+      <button type="button" class="btn-line btn-stop" data-pm-act="restart">Restart Peer</button>
+    </div>
   </div>
 </div>
 
