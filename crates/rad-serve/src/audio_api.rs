@@ -10,7 +10,7 @@ use rad_audio::wav::{decode_wav_f32, resample_linear};
 use rad_audio::{AudioArch, AudioConfig, AudioFormat, AudioPipeline, AudioRequest, AudioResult};
 use serde::Deserialize;
 use tokio::sync::{mpsc, oneshot};
-use crate::types::{check_auth_keys, AppState};
+use crate::types::AppState;
 use crate::ui_state::UiTelemetry;
 use crate::CliOpts;
 
@@ -397,7 +397,7 @@ pub(crate) async fn openai_audio_speech(
     headers: HeaderMap,
     Json(body): Json<SpeechHttpReq>,
 ) -> Response {
-    if !check_auth_keys(&headers, &st.api_keys) {
+    if !st.security.check_api_headers(&headers) {
         return (StatusCode::UNAUTHORIZED, Json(serde_json::json!({"error": "unauthorized"}))).into_response();
     }
     let Some(ref aw) = st.audio_worker else {
@@ -490,7 +490,7 @@ pub(crate) async fn openai_audio_generations(
     headers: HeaderMap,
     Json(body): Json<AudioGenHttpReq>,
 ) -> Response {
-    if !check_auth_keys(&headers, &st.api_keys) {
+    if !st.security.check_api_headers(&headers) {
         return (StatusCode::UNAUTHORIZED, Json(serde_json::json!({"error": "unauthorized"}))).into_response();
     }
     let Some(ref aw) = st.audio_worker else {
@@ -594,7 +594,7 @@ pub(crate) async fn audio_voices_endpoint(
     State(st): State<Arc<AppState>>,
     headers: HeaderMap,
 ) -> Response {
-    if !check_auth_keys(&headers, &st.api_keys) {
+    if !st.security.check_api_headers(&headers) {
         return (StatusCode::UNAUTHORIZED, Json(serde_json::json!({"error": "unauthorized"}))).into_response();
     }
     let Some(ref aw) = st.audio_worker else {

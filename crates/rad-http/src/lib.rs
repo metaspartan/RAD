@@ -1,3 +1,6 @@
+pub mod security;
+pub use security::{ApiKeyEntry, ApiKeyPublic, SecurityManager};
+
 use axum::http::{HeaderMap, HeaderValue, StatusCode};
 use axum::middleware::Next;
 use axum::response::{IntoResponse, Response};
@@ -166,12 +169,15 @@ pub async fn cors_and_req_id(req: axum::extract::Request, next: Next) -> Respons
     h.insert("access-control-allow-origin", HeaderValue::from_static("*"));
     h.insert(
         "access-control-allow-methods",
-        HeaderValue::from_static("GET, POST, OPTIONS"),
+        HeaderValue::from_static("GET, POST, DELETE, OPTIONS"),
     );
     h.insert(
         "access-control-allow-headers",
-        HeaderValue::from_static("authorization, content-type, x-api-key, anthropic-version"),
+        HeaderValue::from_static("authorization, content-type, x-api-key, x-rad-session, anthropic-version"),
     );
+    h.insert("x-content-type-options", HeaderValue::from_static("nosniff"));
+    h.insert("x-frame-options", HeaderValue::from_static("DENY"));
+    h.insert("referrer-policy", HeaderValue::from_static("no-referrer"));
     if let Ok(v) = HeaderValue::from_str(&req_id) {
         h.insert("x-request-id", v);
     }

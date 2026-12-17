@@ -420,19 +420,20 @@ impl Dsv41Engine {
         for l in 0..self.layers.len() {
             if let Some(e_idx) = self.engram_layers.iter().position(|e| e.layer_id == l) {
                 let table_idx = self.engram_layers[e_idx].table_idx;
-                let row_bytes = if self.rank == self.engram_host_rank {
-                    let bytes = cur_engram_pf
+                if self.rank == self.engram_host_rank {
+                    let row_buf = cur_engram_pf
                         .as_mut()
                         .unwrap()
                         .take_table(table_idx)?;
+                    let bytes = row_buf.as_bytes();
                     if self.world > 1 {
-                        comm.send_bytes(&bytes)?;
+                        comm.send_bytes(bytes)?;
                     }
-                    bytes
+                    self.d_engram_in.copy_from(bytes, Some(stream)).map_err(CudaFail)?;
                 } else {
-                    comm.recv_bytes()?
-                };
-                self.d_engram_in.copy_from(&row_bytes, Some(stream)).map_err(CudaFail)?;
+                    let row_bytes = comm.recv_bytes()?;
+                    self.d_engram_in.copy_from(&row_bytes, Some(stream)).map_err(CudaFail)?;
+                }
                 unsafe {
                     let ew = &self.engram_layers[e_idx];
                     self.exl3_proj(self.d_engram_in.ptr, &ew.wkv, self.d_engram_kv.ptr, mi, 0, stream);

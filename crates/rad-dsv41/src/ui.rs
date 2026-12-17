@@ -5,7 +5,7 @@ use axum::response::sse::{Event, KeepAlive, Sse};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
-use rad_http::{apply_common_layers, check_api_key, now_unix};
+use rad_http::{apply_common_layers, now_unix};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, VecDeque};
@@ -202,19 +202,7 @@ struct UiAuthQuery {
 }
 
 fn check_ui_auth(headers: &HeaderMap, query_key: Option<&str>, st: &ServerState) -> bool {
-    if st.api_keys.is_empty() || st.ui_no_auth {
-        return true;
-    }
-    if check_api_key(headers, &st.api_keys) {
-        return true;
-    }
-    if let Some(k) = query_key {
-        let kt = k.trim();
-        if st.api_keys.iter().any(|ak| ak == kt) {
-            return true;
-        }
-    }
-    false
+    st.security.check_ui_access(headers, query_key)
 }
 
 fn parse_meminfo_text(text: &str) -> (u64, u64) {
@@ -484,7 +472,9 @@ async fn ui_bootstrap(State(st): State<Arc<ServerState>>) -> impl IntoResponse {
         "version": env!("CARGO_PKG_VERSION"),
         "api_port": st.api_port,
         "ui_port": st.ui_port,
-        "auth_required": !st.api_keys.is_empty() && !st.ui_no_auth,
+        "auth_required": st.security.ui_auth_required(),
+        "ui_password_set": st.security.has_ui_password(),
+        "require_api_key": st.security.require_api_key(),
         "model_name": st.model_name,
         "llm_loaded": true,
         "image_model": Value::Null,
@@ -716,6 +706,7 @@ fn build_snapshot(st: &ServerState) -> Value {
             "cluster": cluster,
         },
         "settings": settings,
+        "security": st.security.snapshot_json(),
         "dojo_jobs": dojo_jobs,
         "train_jobs": train_jobs,
     })
@@ -1515,6 +1506,227 @@ async fn ui_train_distill(
     Json(json!({"ok": true, "job": job})).into_response()
 }
 
+#[derive(Deserialize)]
+struct AuthLoginReq {
+    secret: String,
+}
+
+#[derive(Deserialize)]
+struct SecurityPolicyReq {
+    require_api_key: bool,
+}
+
+#[derive(Deserialize)]
+struct CreateApiKeyReq {
+    #[serde(default)]
+    label: String,
+    #[serde(default)]
+    custom_key: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct ToggleApiKeyReq {
+    id: String,
+    enabled: bool,
+}
+
+#[derive(Deserialize)]
+struct RevokeApiKeyReq {
+    id: String,
+}
+
+#[derive(Deserialize)]
+struct SetPasswordReq {
+    #[serde(default)]
+    current_password: Option<String>,
+    new_password: String,
+}
+
+#[derive(Deserialize)]
+struct ClearPasswordReq {
+    #[serde(default)]
+    current_password: String,
+}
+
+async fn ui_auth_login(
+    State(st): State<Arc<ServerState>>,
+    Json(req): Json<AuthLoginReq>,
+) -> Response {
+    match st.security.login(&req.secret) {
+        Ok(tok) => {
+            let mut resp = Json(json!({
+                "ok": true,
+                "token": tok,
+                "security": st.security.snapshot_json(),
+            }))
+            .into_response();
+            if let Ok(c) = HeaderValue::from_str(&format!(
+                "rad_session={tok}; Path=/; HttpOnly; SameSite=Lax; Max-Age=86400"
+            )) {
+                resp.headers_mut().insert(header::SET_COOKIE, c);
+            }
+            st.ui_state.push_log("info", "security", "Web UI session unlocked".to_string());
+            resp
+        }
+        Err(msg) => (StatusCode::UNAUTHORIZED, Json(json!({"ok": false, "error": msg}))).into_response(),
+    }
+}
+
+async fn ui_auth_logout(
+    State(st): State<Arc<ServerState>>,
+    headers: HeaderMap,
+) -> Response {
+    st.security.logout(&headers);
+    let mut resp = Json(json!({"ok": true})).into_response();
+    if let Ok(c) = HeaderValue::from_str("rad_session=; Path=/; HttpOnly; SameSite=Lax; Max-Age=0") {
+        resp.headers_mut().insert(header::SET_COOKIE, c);
+    }
+    st.ui_state.push_log("info", "security", "Web UI session signed out".to_string());
+    resp
+}
+
+async fn ui_security_get(
+    State(st): State<Arc<ServerState>>,
+    headers: HeaderMap,
+    Query(q): Query<UiAuthQuery>,
+) -> Response {
+    if !check_ui_auth(&headers, q.api_key.as_deref(), &st) {
+        return (StatusCode::UNAUTHORIZED, Json(json!({"error": "unauthorized"}))).into_response();
+    }
+    Json(st.security.snapshot_json()).into_response()
+}
+
+async fn ui_security_policy(
+    State(st): State<Arc<ServerState>>,
+    headers: HeaderMap,
+    Query(q): Query<UiAuthQuery>,
+    Json(req): Json<SecurityPolicyReq>,
+) -> Response {
+    if !check_ui_auth(&headers, q.api_key.as_deref(), &st) {
+        return (StatusCode::UNAUTHORIZED, Json(json!({"error": "unauthorized"}))).into_response();
+    }
+    let val = st.security.set_require_api_key(req.require_api_key);
+    st.ui_state.push_log(
+        "info",
+        "security",
+        if val {
+            "API endpoint authentication enabled (API key required)".to_string()
+        } else {
+            "API endpoint set to open local-net mode (no key required)".to_string()
+        },
+    );
+    Json(json!({"ok": true, "security": st.security.snapshot_json()})).into_response()
+}
+
+async fn ui_security_create_key(
+    State(st): State<Arc<ServerState>>,
+    headers: HeaderMap,
+    Query(q): Query<UiAuthQuery>,
+    Json(req): Json<CreateApiKeyReq>,
+) -> Response {
+    if !check_ui_auth(&headers, q.api_key.as_deref(), &st) {
+        return (StatusCode::UNAUTHORIZED, Json(json!({"error": "unauthorized"}))).into_response();
+    }
+    match st.security.create_key(&req.label, req.custom_key.as_deref()) {
+        Ok(created) => {
+            st.ui_state.push_log("info", "security", format!("Created API key '{}' ({})", created.label, created.masked));
+            Json(json!({"ok": true, "key": created, "security": st.security.snapshot_json()})).into_response()
+        }
+        Err(e) => (StatusCode::BAD_REQUEST, Json(json!({"ok": false, "error": e}))).into_response(),
+    }
+}
+
+async fn ui_security_toggle_key(
+    State(st): State<Arc<ServerState>>,
+    headers: HeaderMap,
+    Query(q): Query<UiAuthQuery>,
+    Json(req): Json<ToggleApiKeyReq>,
+) -> Response {
+    if !check_ui_auth(&headers, q.api_key.as_deref(), &st) {
+        return (StatusCode::UNAUTHORIZED, Json(json!({"error": "unauthorized"}))).into_response();
+    }
+    match st.security.toggle_key(&req.id, req.enabled) {
+        Ok(()) => {
+            st.ui_state.push_log("info", "security", format!("API key {} {}", req.id, if req.enabled { "enabled" } else { "disabled" }));
+            Json(json!({"ok": true, "security": st.security.snapshot_json()})).into_response()
+        }
+        Err(e) => (StatusCode::BAD_REQUEST, Json(json!({"ok": false, "error": e}))).into_response(),
+    }
+}
+
+async fn ui_security_revoke_key(
+    State(st): State<Arc<ServerState>>,
+    headers: HeaderMap,
+    Query(q): Query<UiAuthQuery>,
+    Json(req): Json<RevokeApiKeyReq>,
+) -> Response {
+    if !check_ui_auth(&headers, q.api_key.as_deref(), &st) {
+        return (StatusCode::UNAUTHORIZED, Json(json!({"error": "unauthorized"}))).into_response();
+    }
+    match st.security.revoke_key(&req.id) {
+        Ok(()) => {
+            st.ui_state.push_log("warn", "security", format!("Revoked API key {}", req.id));
+            Json(json!({"ok": true, "security": st.security.snapshot_json()})).into_response()
+        }
+        Err(e) => (StatusCode::BAD_REQUEST, Json(json!({"ok": false, "error": e}))).into_response(),
+    }
+}
+
+async fn ui_security_set_password(
+    State(st): State<Arc<ServerState>>,
+    headers: HeaderMap,
+    Query(q): Query<UiAuthQuery>,
+    Json(req): Json<SetPasswordReq>,
+) -> Response {
+    if !check_ui_auth(&headers, q.api_key.as_deref(), &st) {
+        return (StatusCode::UNAUTHORIZED, Json(json!({"error": "unauthorized"}))).into_response();
+    }
+    match st.security.set_ui_password(req.current_password.as_deref(), &req.new_password) {
+        Ok(tok) => {
+            let mut resp = Json(json!({
+                "ok": true,
+                "token": tok,
+                "security": st.security.snapshot_json(),
+            }))
+            .into_response();
+            if let Ok(c) = HeaderValue::from_str(&format!(
+                "rad_session={tok}; Path=/; HttpOnly; SameSite=Lax; Max-Age=86400"
+            )) {
+                resp.headers_mut().insert(header::SET_COOKIE, c);
+            }
+            st.ui_state.push_log("info", "security", "Web UI password protection enabled/updated".to_string());
+            resp
+        }
+        Err(e) => (StatusCode::BAD_REQUEST, Json(json!({"ok": false, "error": e}))).into_response(),
+    }
+}
+
+async fn ui_security_clear_password(
+    State(st): State<Arc<ServerState>>,
+    headers: HeaderMap,
+    Query(q): Query<UiAuthQuery>,
+    Json(req): Json<ClearPasswordReq>,
+) -> Response {
+    if !check_ui_auth(&headers, q.api_key.as_deref(), &st) {
+        return (StatusCode::UNAUTHORIZED, Json(json!({"error": "unauthorized"}))).into_response();
+    }
+    match st.security.clear_ui_password(&req.current_password) {
+        Ok(()) => {
+            let mut resp = Json(json!({
+                "ok": true,
+                "security": st.security.snapshot_json(),
+            }))
+            .into_response();
+            if let Ok(c) = HeaderValue::from_str("rad_session=; Path=/; HttpOnly; SameSite=Lax; Max-Age=0") {
+                resp.headers_mut().insert(header::SET_COOKIE, c);
+            }
+            st.ui_state.push_log("warn", "security", "Web UI password protection removed".to_string());
+            resp
+        }
+        Err(e) => (StatusCode::BAD_REQUEST, Json(json!({"ok": false, "error": e}))).into_response(),
+    }
+}
+
 pub fn build_ui_router(state: Arc<ServerState>) -> Router {
     apply_common_layers(
         Router::new()
@@ -1538,6 +1750,15 @@ pub fn build_ui_router(state: Arc<ServerState>) -> Router {
             .route("/api/ui/train/lora", post(ui_train_lora))
             .route("/api/ui/train/distill", post(ui_train_distill))
             .route("/api/ui/train/jobs", get(ui_train_jobs))
+            .route("/api/ui/auth/login", post(ui_auth_login))
+            .route("/api/ui/auth/logout", post(ui_auth_logout))
+            .route("/api/ui/security", get(ui_security_get))
+            .route("/api/ui/security/policy", post(ui_security_policy))
+            .route("/api/ui/security/keys", post(ui_security_create_key))
+            .route("/api/ui/security/keys/toggle", post(ui_security_toggle_key))
+            .route("/api/ui/security/keys/revoke", post(ui_security_revoke_key))
+            .route("/api/ui/security/password", post(ui_security_set_password))
+            .route("/api/ui/security/password/clear", post(ui_security_clear_password))
             .route("/health", get(health))
             .route("/v1/models", get(models_ui))
             .route("/v1/chat/completions", post(chat_completions_ui)),

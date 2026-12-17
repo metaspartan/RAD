@@ -1,6 +1,6 @@
 use crate::engine::SamplingParams;
 use crate::vision::extract_content_and_images;
-use axum::extract::State;
+use axum::extract::{Path as AxumPath, State};
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::sse::{Event, KeepAlive, Sse};
 use axum::response::{IntoResponse, Response};
@@ -8,8 +8,9 @@ use axum::routing::{get, post};
 use axum::{Json, Router};
 pub use rad_http::RadMetrics;
 use rad_http::{
-    apply_common_layers, check_api_key, extract_content_str, now_unix, parse_reasoning_effort,
+    apply_common_layers, extract_content_str, now_unix, parse_reasoning_effort,
     ping_handler, prometheus_response, unauthorized_response, version_handler, ChatTemplateKwargs,
+    SecurityManager,
 };
 use serde::Deserialize;
 use serde_json::{json, Value};
@@ -25,10 +26,9 @@ static TC_COUNTER: AtomicU64 = AtomicU64::new(1);
 pub struct ServerState {
     pub model_name: String,
     pub model_path: String,
-    pub api_keys: Vec<String>,
+    pub security: Arc<SecurityManager>,
     pub api_port: u16,
     pub ui_port: u16,
-    pub ui_no_auth: bool,
     pub max_ctx: usize,
     pub n_layers: usize,
     pub world_size: usize,
@@ -96,6 +96,7 @@ pub struct ChatReq {
 
 #[derive(Deserialize)]
 pub struct TokenizeReq {
+    #[serde(alias = "text")]
     pub prompt: Option<String>,
     pub content: Option<String>,
     pub add_special_tokens: Option<bool>,
@@ -138,8 +139,13 @@ async fn metrics(State(st): State<Arc<ServerState>>) -> Response {
     prometheus_response(st.metrics.render_prometheus(&st.model_name, st.max_ctx))
 }
 
-async fn models_inner(st: Arc<ServerState>, headers: HeaderMap, allow_no_auth: bool) -> Response {
-    if !(allow_no_auth && st.ui_no_auth) && !check_api_key(&headers, &st.api_keys) {
+async fn models_inner(st: Arc<ServerState>, headers: HeaderMap, allow_ui: bool) -> Response {
+    let authed = if allow_ui {
+        st.security.check_ui_access(&headers, None) || st.security.check_api_headers(&headers)
+    } else {
+        st.security.check_api_headers(&headers)
+    };
+    if !authed {
         return unauthorized_response();
     }
     Json(json!({
@@ -150,6 +156,23 @@ async fn models_inner(st: Arc<ServerState>, headers: HeaderMap, allow_no_auth: b
             "created": now_unix(),
             "owned_by": "rad-cuda"
         }]
+    }))
+    .into_response()
+}
+
+async fn model_by_id(
+    State(st): State<Arc<ServerState>>,
+    headers: HeaderMap,
+    AxumPath(id): AxumPath<String>,
+) -> Response {
+    if !st.security.check_api_headers(&headers) {
+        return unauthorized_response();
+    }
+    Json(json!({
+        "id": id,
+        "object": "model",
+        "created": now_unix(),
+        "owned_by": "rad-cuda"
     }))
     .into_response()
 }
@@ -843,21 +866,47 @@ async fn chat_completions_inner(
     st: Arc<ServerState>,
     headers: HeaderMap,
     req: ChatReq,
-    allow_no_auth: bool,
+    allow_ui: bool,
 ) -> Response {
-    if !(allow_no_auth && st.ui_no_auth) && !check_api_key(&headers, &st.api_keys) {
+    let authed = if allow_ui {
+        st.security.check_ui_access(&headers, None) || st.security.check_api_headers(&headers)
+    } else {
+        st.security.check_api_headers(&headers)
+    };
+    if !authed {
         return unauthorized_response();
     }
+    let ui_cfg = st
+        .ui_state
+        .settings
+        .read()
+        .map(|g| g.clone())
+        .unwrap_or_else(|_| crate::ui::Dsv41UiSettings::with_defaults(st.mtp_enabled));
     let model_id = req.model.unwrap_or_else(|| st.model_name.clone());
-    let max_tokens = req.max_tokens.or(req.max_completion_tokens).unwrap_or(2048).min(32768);
+    let default_max_tok = if ui_cfg.override_sampling || ui_cfg.force_override_all {
+        ui_cfg.default_max_tokens
+    } else {
+        2048
+    };
+    let max_tokens = if ui_cfg.force_override_all {
+        ui_cfg.default_max_tokens.min(32768)
+    } else {
+        req.max_tokens.or(req.max_completion_tokens).unwrap_or(default_max_tok).min(32768)
+    };
     let stream = req.stream.unwrap_or(false);
     let include_usage = req.stream_options.as_ref().and_then(|o| o.include_usage).unwrap_or(false);
-    let enable_thinking = req
+    let req_think = req
         .chat_template_kwargs
         .as_ref()
         .and_then(|k| k.enable_thinking)
-        .or(req.enable_thinking)
-        .unwrap_or(true);
+        .or(req.enable_thinking);
+    let enable_thinking = if ui_cfg.force_override_all {
+        ui_cfg.default_thinking
+    } else if ui_cfg.override_sampling {
+        req_think.unwrap_or(ui_cfg.default_thinking)
+    } else {
+        req_think.unwrap_or(true)
+    };
     let effort_opt = req
         .chat_template_kwargs
         .as_ref()
@@ -868,18 +917,49 @@ async fn chat_completions_inner(
     } else {
         75
     };
-    let (mut prompt, images) = format_dsv41_prompt_with_images(&req.messages, req.tools.as_deref(), enable_thinking, reasoning_effort);
+    let mut messages = req.messages;
+    if !ui_cfg.default_system_prompt.trim().is_empty() {
+        let has_sys = messages
+            .iter()
+            .any(|m| m.get("role").and_then(|r| r.as_str()) == Some("system"));
+        if !has_sys {
+            messages.insert(0, json!({"role": "system", "content": ui_cfg.default_system_prompt}));
+        }
+    }
+    let (mut prompt, images) = format_dsv41_prompt_with_images(&messages, req.tools.as_deref(), enable_thinking, reasoning_effort);
+    let (eff_temp, eff_top_p, eff_top_k, eff_rep) = if ui_cfg.force_override_all {
+        (
+            ui_cfg.default_temperature,
+            ui_cfg.default_top_p,
+            ui_cfg.default_top_k,
+            ui_cfg.default_repetition_penalty,
+        )
+    } else if ui_cfg.override_sampling {
+        (
+            req.temperature.unwrap_or(ui_cfg.default_temperature),
+            req.top_p.unwrap_or(ui_cfg.default_top_p),
+            req.top_k.unwrap_or(ui_cfg.default_top_k),
+            req.repetition_penalty.unwrap_or(ui_cfg.default_repetition_penalty),
+        )
+    } else {
+        (
+            req.temperature.unwrap_or(0.0),
+            req.top_p.unwrap_or(1.0),
+            req.top_k.unwrap_or(0),
+            req.repetition_penalty.unwrap_or(1.0),
+        )
+    };
     let mut sampling = SamplingParams {
-        temperature: req.temperature.unwrap_or(0.0).clamp(0.0, 2.0),
-        top_p: req.top_p.unwrap_or(1.0).clamp(0.01, 1.0),
-        top_k: req.top_k.unwrap_or(0),
-        repetition_penalty: req.repetition_penalty.unwrap_or(1.0).clamp(0.5, 2.5),
+        temperature: eff_temp.clamp(0.0, 2.0),
+        top_p: eff_top_p.clamp(0.01, 1.0),
+        top_k: eff_top_k,
+        repetition_penalty: eff_rep.clamp(0.5, 2.5),
         presence_penalty: req.presence_penalty.unwrap_or(0.0).clamp(-2.0, 2.0),
         frequency_penalty: req.frequency_penalty.unwrap_or(0.0).clamp(-2.0, 2.0),
         seed: req.seed,
     };
     let (loop_repeats, blocked_sigs) = if req.tools.as_ref().map(|t| !t.is_empty()).unwrap_or(false) {
-        detect_repeated_tool_loop(&req.messages)
+        detect_repeated_tool_loop(&messages)
     } else {
         (0, Vec::new())
     };
@@ -1151,7 +1231,7 @@ pub(crate) async fn tokenize_handler(
     headers: HeaderMap,
     Json(req): Json<TokenizeReq>,
 ) -> Response {
-    if !check_api_key(&headers, &st.api_keys) {
+    if !st.security.check_api_headers(&headers) {
         return unauthorized_response();
     }
     let text = req.prompt.or(req.content).unwrap_or_default();
@@ -1176,7 +1256,7 @@ pub(crate) async fn completions(
     headers: HeaderMap,
     Json(req): Json<CompletionReq>,
 ) -> Response {
-    if !check_api_key(&headers, &st.api_keys) {
+    if !st.security.check_api_headers(&headers) {
         return unauthorized_response();
     }
     let model_id = req.model.unwrap_or_else(|| st.model_name.clone());
@@ -1379,7 +1459,9 @@ pub fn build_router(state: Arc<ServerState>) -> Router {
             .route("/metrics", get(metrics))
             .route("/models", get(models))
             .route("/v1/models", get(models))
+            .route("/v1/models/:id", get(model_by_id))
             .route("/tokenize", post(tokenize_handler))
+            .route("/v1/tokenize", post(tokenize_handler))
             .route("/v1/completions", post(completions))
             .route("/v1/chat/completions", post(chat_completions)),
     )

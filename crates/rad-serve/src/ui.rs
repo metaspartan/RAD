@@ -29,7 +29,7 @@ use crate::image_api::{comfy_view, openai_images_edits, openai_images_generation
 use crate::mesh3d_api::{openai_3d_generations, view_3d_mesh};
 use crate::models_hub::MODEL_REGISTRY;
 use crate::resolve_sibling;
-use crate::types::{check_auth_keys, check_key_str, AppState};
+use crate::types::AppState;
 use crate::ui_state::UiRuntimeSettings;
 use crate::video_cluster::openai_videos_generations;
 
@@ -45,10 +45,7 @@ pub(crate) struct UiAuthQuery {
 }
 
 fn check_ui_auth(headers: &HeaderMap, query_key: Option<&str>, st: &AppState) -> bool {
-    if st.api_keys.is_empty() || st.ui_no_auth {
-        return true;
-    }
-    check_auth_keys(headers, &st.api_keys) || check_key_str(query_key, &st.api_keys)
+    st.security.check_ui_access(headers, query_key)
 }
 
 async fn ui_index() -> impl IntoResponse {
@@ -101,7 +98,9 @@ async fn ui_bootstrap(State(st): State<Arc<AppState>>) -> impl IntoResponse {
         "version": env!("CARGO_PKG_VERSION"),
         "api_port": st.port,
         "ui_port": st.ui.ui_port,
-        "auth_required": !st.api_keys.is_empty() && !st.ui_no_auth,
+        "auth_required": st.security.ui_auth_required(),
+        "ui_password_set": st.security.has_ui_password(),
+        "require_api_key": st.security.require_api_key(),
         "model_name": st.model_name,
         "llm_loaded": !st.workers.is_empty(),
         "image_model": st.image_worker.as_ref().map(|w| w.model_id.clone()),
@@ -254,6 +253,7 @@ fn build_snapshot_json(st: &AppState, do_tick: bool) -> serde_json::Value {
         "logs": logs,
         "hardware": hw_val,
         "settings": st.ui.get_settings(),
+        "security": st.security.snapshot_json(),
         "dojo_jobs": st.ui.list_dojo_jobs(),
         "train_jobs": st.ui.list_train_jobs(),
     })
@@ -957,7 +957,10 @@ async fn ui_train_distill(
     let mut cfg = TeacherConfig::default();
     cfg.endpoint = ep_s.clone();
     cfg.model = model_s.clone();
-    cfg.api_key = req.api_key.filter(|s| !s.trim().is_empty()).or_else(|| st.api_keys.first().cloned());
+    cfg.api_key = req
+        .api_key
+        .filter(|s| !s.trim().is_empty())
+        .or_else(|| st.security.first_active_key());
     if let Some(c) = req.concurrency {
         cfg.concurrency = c.clamp(1, 32);
     }
@@ -1040,15 +1043,236 @@ pub(crate) fn spawn_ui_sampler(st: Arc<AppState>) {
     });
 }
 
+#[derive(Deserialize)]
+struct AuthLoginReq {
+    secret: String,
+}
+
+#[derive(Deserialize)]
+struct SecurityPolicyReq {
+    require_api_key: bool,
+}
+
+#[derive(Deserialize)]
+struct CreateApiKeyReq {
+    #[serde(default)]
+    label: String,
+    #[serde(default)]
+    custom_key: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct ToggleApiKeyReq {
+    id: String,
+    enabled: bool,
+}
+
+#[derive(Deserialize)]
+struct RevokeApiKeyReq {
+    id: String,
+}
+
+#[derive(Deserialize)]
+struct SetPasswordReq {
+    #[serde(default)]
+    current_password: Option<String>,
+    new_password: String,
+}
+
+#[derive(Deserialize)]
+struct ClearPasswordReq {
+    #[serde(default)]
+    current_password: String,
+}
+
+async fn ui_auth_login(
+    State(st): State<Arc<AppState>>,
+    Json(req): Json<AuthLoginReq>,
+) -> Response {
+    match st.security.login(&req.secret) {
+        Ok(tok) => {
+            let mut resp = Json(json!({
+                "ok": true,
+                "token": tok,
+                "security": st.security.snapshot_json(),
+            }))
+            .into_response();
+            if let Ok(c) = HeaderValue::from_str(&format!(
+                "rad_session={tok}; Path=/; HttpOnly; SameSite=Lax; Max-Age=86400"
+            )) {
+                resp.headers_mut().insert(header::SET_COOKIE, c);
+            }
+            st.ui.push_log("info", "security", "Web UI session unlocked");
+            resp
+        }
+        Err(msg) => (StatusCode::UNAUTHORIZED, Json(json!({"ok": false, "error": msg}))).into_response(),
+    }
+}
+
+async fn ui_auth_logout(
+    State(st): State<Arc<AppState>>,
+    headers: HeaderMap,
+) -> Response {
+    st.security.logout(&headers);
+    let mut resp = Json(json!({"ok": true})).into_response();
+    if let Ok(c) = HeaderValue::from_str("rad_session=; Path=/; HttpOnly; SameSite=Lax; Max-Age=0") {
+        resp.headers_mut().insert(header::SET_COOKIE, c);
+    }
+    st.ui.push_log("info", "security", "Web UI session signed out");
+    resp
+}
+
+async fn ui_security_get(
+    State(st): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Query(q): Query<UiAuthQuery>,
+) -> Response {
+    if !check_ui_auth(&headers, q.api_key.as_deref(), &st) {
+        return (StatusCode::UNAUTHORIZED, Json(json!({"error": "unauthorized"}))).into_response();
+    }
+    Json(st.security.snapshot_json()).into_response()
+}
+
+async fn ui_security_policy(
+    State(st): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Query(q): Query<UiAuthQuery>,
+    Json(req): Json<SecurityPolicyReq>,
+) -> Response {
+    if !check_ui_auth(&headers, q.api_key.as_deref(), &st) {
+        return (StatusCode::UNAUTHORIZED, Json(json!({"error": "unauthorized"}))).into_response();
+    }
+    let val = st.security.set_require_api_key(req.require_api_key);
+    st.ui.push_log(
+        "info",
+        "security",
+        if val {
+            "API endpoint authentication enabled (API key required)"
+        } else {
+            "API endpoint set to open local-net mode (no key required)"
+        },
+    );
+    Json(json!({"ok": true, "security": st.security.snapshot_json()})).into_response()
+}
+
+async fn ui_security_create_key(
+    State(st): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Query(q): Query<UiAuthQuery>,
+    Json(req): Json<CreateApiKeyReq>,
+) -> Response {
+    if !check_ui_auth(&headers, q.api_key.as_deref(), &st) {
+        return (StatusCode::UNAUTHORIZED, Json(json!({"error": "unauthorized"}))).into_response();
+    }
+    match st.security.create_key(&req.label, req.custom_key.as_deref()) {
+        Ok(created) => {
+            st.ui.push_log("info", "security", format!("Created API key '{}' ({})", created.label, created.masked));
+            Json(json!({"ok": true, "key": created, "security": st.security.snapshot_json()})).into_response()
+        }
+        Err(e) => (StatusCode::BAD_REQUEST, Json(json!({"ok": false, "error": e}))).into_response(),
+    }
+}
+
+async fn ui_security_toggle_key(
+    State(st): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Query(q): Query<UiAuthQuery>,
+    Json(req): Json<ToggleApiKeyReq>,
+) -> Response {
+    if !check_ui_auth(&headers, q.api_key.as_deref(), &st) {
+        return (StatusCode::UNAUTHORIZED, Json(json!({"error": "unauthorized"}))).into_response();
+    }
+    match st.security.toggle_key(&req.id, req.enabled) {
+        Ok(()) => {
+            st.ui.push_log("info", "security", format!("API key {} {}", req.id, if req.enabled { "enabled" } else { "disabled" }));
+            Json(json!({"ok": true, "security": st.security.snapshot_json()})).into_response()
+        }
+        Err(e) => (StatusCode::BAD_REQUEST, Json(json!({"ok": false, "error": e}))).into_response(),
+    }
+}
+
+async fn ui_security_revoke_key(
+    State(st): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Query(q): Query<UiAuthQuery>,
+    Json(req): Json<RevokeApiKeyReq>,
+) -> Response {
+    if !check_ui_auth(&headers, q.api_key.as_deref(), &st) {
+        return (StatusCode::UNAUTHORIZED, Json(json!({"error": "unauthorized"}))).into_response();
+    }
+    match st.security.revoke_key(&req.id) {
+        Ok(()) => {
+            st.ui.push_log("warn", "security", format!("Revoked API key {}", req.id));
+            Json(json!({"ok": true, "security": st.security.snapshot_json()})).into_response()
+        }
+        Err(e) => (StatusCode::BAD_REQUEST, Json(json!({"ok": false, "error": e}))).into_response(),
+    }
+}
+
+async fn ui_security_set_password(
+    State(st): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Query(q): Query<UiAuthQuery>,
+    Json(req): Json<SetPasswordReq>,
+) -> Response {
+    if !check_ui_auth(&headers, q.api_key.as_deref(), &st) {
+        return (StatusCode::UNAUTHORIZED, Json(json!({"error": "unauthorized"}))).into_response();
+    }
+    match st.security.set_ui_password(req.current_password.as_deref(), &req.new_password) {
+        Ok(tok) => {
+            let mut resp = Json(json!({
+                "ok": true,
+                "token": tok,
+                "security": st.security.snapshot_json(),
+            }))
+            .into_response();
+            if let Ok(c) = HeaderValue::from_str(&format!(
+                "rad_session={tok}; Path=/; HttpOnly; SameSite=Lax; Max-Age=86400"
+            )) {
+                resp.headers_mut().insert(header::SET_COOKIE, c);
+            }
+            st.ui.push_log("info", "security", "Web UI password protection enabled/updated");
+            resp
+        }
+        Err(e) => (StatusCode::BAD_REQUEST, Json(json!({"ok": false, "error": e}))).into_response(),
+    }
+}
+
+async fn ui_security_clear_password(
+    State(st): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Query(q): Query<UiAuthQuery>,
+    Json(req): Json<ClearPasswordReq>,
+) -> Response {
+    if !check_ui_auth(&headers, q.api_key.as_deref(), &st) {
+        return (StatusCode::UNAUTHORIZED, Json(json!({"error": "unauthorized"}))).into_response();
+    }
+    match st.security.clear_ui_password(&req.current_password) {
+        Ok(()) => {
+            let mut resp = Json(json!({
+                "ok": true,
+                "security": st.security.snapshot_json(),
+            }))
+            .into_response();
+            if let Ok(c) = HeaderValue::from_str("rad_session=; Path=/; HttpOnly; SameSite=Lax; Max-Age=0") {
+                resp.headers_mut().insert(header::SET_COOKIE, c);
+            }
+            st.ui.push_log("warn", "security", "Web UI password protection removed");
+            resp
+        }
+        Err(e) => (StatusCode::BAD_REQUEST, Json(json!({"ok": false, "error": e}))).into_response(),
+    }
+}
+
 async fn ui_no_auth_mw(
     State(st): State<Arc<AppState>>,
     mut req: axum::extract::Request,
     next: axum::middleware::Next,
 ) -> Response {
-    if st.ui_no_auth {
-        if let Some(first_key) = st.api_keys.first() {
+    if st.security.check_ui_access(req.headers(), None) {
+        if let Some(first_key) = st.security.first_active_key() {
             if !req.headers().contains_key("x-api-key") && !req.headers().contains_key("authorization") {
-                if let Ok(val) = HeaderValue::from_str(first_key) {
+                if let Ok(val) = HeaderValue::from_str(&first_key) {
                     req.headers_mut().insert("x-api-key", val);
                 }
             }
@@ -1083,6 +1307,15 @@ pub(crate) fn build_ui_router(state: Arc<AppState>) -> Router {
         .route("/api/ui/train/lora", post(ui_train_lora))
         .route("/api/ui/train/distill", post(ui_train_distill))
         .route("/api/ui/train/jobs", get(ui_train_jobs))
+        .route("/api/ui/auth/login", post(ui_auth_login))
+        .route("/api/ui/auth/logout", post(ui_auth_logout))
+        .route("/api/ui/security", get(ui_security_get))
+        .route("/api/ui/security/policy", post(ui_security_policy))
+        .route("/api/ui/security/keys", post(ui_security_create_key))
+        .route("/api/ui/security/keys/toggle", post(ui_security_toggle_key))
+        .route("/api/ui/security/keys/revoke", post(ui_security_revoke_key))
+        .route("/api/ui/security/password", post(ui_security_set_password))
+        .route("/api/ui/security/password/clear", post(ui_security_clear_password))
         .route("/health", get(health))
         .route("/v1/models", get(models))
         .route("/v1/chat/completions", post(chat_completions))

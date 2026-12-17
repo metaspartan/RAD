@@ -1,10 +1,15 @@
 (() => {
   const $ = (id) => document.getElementById(id);
   const KEY_STORAGE = 'rad_ui_api_key';
+  const SESSION_STORAGE = 'rad_ui_session';
 
   const state = {
     apiKey: localStorage.getItem(KEY_STORAGE) || '',
+    sessionToken: sessionStorage.getItem(SESSION_STORAGE) || '',
     authRequired: false,
+    uiPasswordSet: false,
+    security: null,
+    revealedKeys: new Set(),
     bootstrap: null,
     snap: null,
     modelsData: null,
@@ -68,6 +73,9 @@
 
   function authHeaders(extra) {
     const h = Object.assign({}, extra || {});
+    if (state.sessionToken) {
+      h['X-RAD-Session'] = state.sessionToken;
+    }
     if (state.apiKey) {
       h['X-API-Key'] = state.apiKey;
       h['Authorization'] = 'Bearer ' + state.apiKey;
@@ -76,9 +84,10 @@
   }
 
   function withKey(url) {
-    if (!state.apiKey) return url;
+    const tok = state.sessionToken || state.apiKey;
+    if (!tok) return url;
     const sep = url.includes('?') ? '&' : '?';
-    return url + sep + 'api_key=' + encodeURIComponent(state.apiKey);
+    return url + sep + 'api_key=' + encodeURIComponent(tok);
   }
 
   function esc(s) {
@@ -141,6 +150,17 @@
   }
 
   function openAuthModal(errMsg) {
+    const isPwd = !!state.uiPasswordSet;
+    if ($('authTitle')) $('authTitle').textContent = isPwd ? 'RAD WEB UI LOCKED' : 'RAD CONSOLE AUTH';
+    if ($('authBadge')) $('authBadge').textContent = isPwd ? 'password' : '--api-key';
+    if ($('authCopy')) {
+      $('authCopy').textContent = isPwd
+        ? 'Enter your Web UI password to unlock live telemetry, API keys, and playground controls.'
+        : 'Enter your RAD API key to unlock live telemetry, runtime settings, and playground endpoints.';
+    }
+    if ($('authKeyInput')) {
+      $('authKeyInput').placeholder = isPwd ? 'Web UI password' : 'API key';
+    }
     $('authModal').classList.remove('hidden');
     if (errMsg) {
       $('authErr').textContent = errMsg;
@@ -1075,27 +1095,86 @@
       }
     }
 
+    const needKey = (snap.security && typeof snap.security.require_api_key === 'boolean')
+      ? snap.security.require_api_key
+      : state.authRequired;
+
     $('snipChat').textContent = 'curl ' + base + '/v1/chat/completions \\\n'
       + '  -H "Content-Type: application/json" \\\n'
-      + (state.authRequired ? authLine : '')
+      + (needKey ? authLine : '')
       + '  -d \'{"model":"' + model + '","messages":[{"role":"user","content":"Explain GDN vs QSA."}],"stream":true}\'';
 
     $('snipAnthropic').textContent = 'curl ' + base + '/v1/messages \\\n'
       + '  -H "Content-Type: application/json" \\\n'
-      + (state.authRequired ? '  -H "x-api-key: $RAD_API_KEY" \\\n' : '')
+      + (needKey ? '  -H "x-api-key: $RAD_API_KEY" \\\n' : '')
       + '  -d \'{"model":"' + model + '","max_tokens":1024,"messages":[{"role":"user","content":"Hello RAD"}]}\'';
 
     $('snipFlux').textContent = 'curl ' + base + '/v1/images/generations \\\n'
       + '  -H "Content-Type: application/json" \\\n'
-      + (state.authRequired ? authLine : '')
+      + (needKey ? authLine : '')
       + '  -d \'{"prompt":"Brutalist concrete observatory at twilight","size":"1024x1024","steps":16}\'';
 
     if ($('snipAudio')) {
       $('snipAudio').textContent = 'curl ' + base + '/v1/audio/generations \\\n'
         + '  -H "Content-Type: application/json" \\\n'
-        + (state.authRequired ? authLine : '')
+        + (needKey ? authLine : '')
         + '  -d \'{"prompt":"Dark cinematic synth bass pulse, 120 BPM","seconds_total":10,"steps":32}\' -o out.wav';
     }
+  }
+
+  function renderSecurity(sec) {
+    if (!sec) return;
+    state.security = sec;
+    state.uiPasswordSet = !!sec.ui_password_set;
+    state.authRequired = !!sec.ui_auth_required;
+
+    if ($('btnLockTop')) $('btnLockTop').classList.toggle('hidden', !state.uiPasswordSet);
+    if ($('btnAuthKey')) $('btnAuthKey').classList.toggle('hidden', !state.authRequired || state.uiPasswordSet);
+    if ($('secRequireKey')) $('secRequireKey').checked = !!sec.require_api_key;
+
+    const epBadge = $('secEndpointBadge');
+    if (epBadge) {
+      epBadge.textContent = sec.require_api_key ? 'API KEY REQUIRED' : 'OPEN LOCAL-NET';
+      epBadge.className = 'sec-pill ' + (sec.require_api_key ? 'sec-pill-locked' : 'sec-pill-open');
+    }
+
+    const pwdBadge = $('secPwdBadge');
+    if (pwdBadge) {
+      pwdBadge.textContent = sec.ui_password_set ? 'PASSWORD PROTECTED' : 'NO PASSWORD';
+      pwdBadge.className = 'sec-pill ' + (sec.ui_password_set ? 'sec-pill-locked' : 'sec-pill-open');
+    }
+
+    if ($('secStorePath')) $('secStorePath').textContent = sec.store_path || 'in-memory';
+    if ($('secSessionCount')) $('secSessionCount').textContent = String(sec.active_sessions || 0);
+    if ($('secCurPwdWrap')) $('secCurPwdWrap').classList.toggle('hidden', !sec.ui_password_set);
+    if ($('btnClearPwd')) $('btnClearPwd').classList.toggle('hidden', !sec.ui_password_set);
+    if ($('btnLockUi')) $('btnLockUi').classList.toggle('hidden', !sec.ui_password_set);
+    if ($('btnSetPwd')) $('btnSetPwd').textContent = sec.ui_password_set ? 'Change password' : 'Set UI password';
+
+    const tb = $('secKeysTbody');
+    if (!tb) return;
+    const keys = sec.keys || [];
+    if (!keys.length) {
+      tb.innerHTML = '<tr><td colspan="4" class="empty">No API keys configured.</td></tr>';
+      return;
+    }
+    tb.innerHTML = keys.map((k) => {
+      const shown = state.revealedKeys.has(k.id);
+      const disp = shown ? k.key : k.masked;
+      const stCls = k.enabled ? 'c-mint' : 'c-dim';
+      const stTxt = k.enabled ? 'active' : 'disabled';
+      return '<tr>'
+        + '<td><span class="c-ink">' + esc(k.label) + '</span> <span class="c-dim">(' + esc(k.source || 'ui') + ')</span></td>'
+        + '<td><code class="sec-key-code">' + esc(disp) + '</code></td>'
+        + '<td class="' + stCls + '">' + stTxt + '</td>'
+        + '<td class="num"><span class="sec-actions">'
+        + '<button type="button" class="btn-line sec-key-act" data-act="reveal" data-id="' + esc(k.id) + '">' + (shown ? 'Hide' : 'Reveal') + '</button>'
+        + '<button type="button" class="btn-line sec-key-act" data-act="copy" data-id="' + esc(k.id) + '">Copy</button>'
+        + '<button type="button" class="btn-line sec-key-act" data-act="toggle" data-id="' + esc(k.id) + '" data-en="' + (k.enabled ? '0' : '1') + '">' + (k.enabled ? 'Disable' : 'Enable') + '</button>'
+        + '<button type="button" class="btn-line btn-stop sec-key-act" data-act="revoke" data-id="' + esc(k.id) + '">Revoke</button>'
+        + '</span></td>'
+        + '</tr>';
+    }).join('');
   }
 
   function renderLogs(snap) {
@@ -1405,6 +1484,7 @@
     renderSlots(snap);
     renderHardware(snap);
     renderSettings(snap);
+    if (snap.security) renderSecurity(snap.security);
     renderLogs(snap);
     if (snap.dojo_jobs) renderDojoJobs(snap.dojo_jobs);
     if (snap.train_jobs) renderTrainJobs(snap.train_jobs, null);
@@ -1694,27 +1774,267 @@
 
     $('btnAuthKey').addEventListener('click', () => openAuthModal());
 
+    const doLockUi = async () => {
+      try {
+        await fetch('/api/ui/auth/logout', { method: 'POST', headers: authHeaders() });
+      } catch (_) {}
+      state.sessionToken = '';
+      sessionStorage.removeItem(SESSION_STORAGE);
+      if (state.es) {
+        state.es.close();
+        state.es = null;
+      }
+      openAuthModal();
+      showToast('Web UI locked');
+    };
+    if ($('btnLockTop')) $('btnLockTop').addEventListener('click', doLockUi);
+    if ($('btnLockUi')) $('btnLockUi').addEventListener('click', doLockUi);
+
     $('authForm').addEventListener('submit', async (e) => {
       e.preventDefault();
-      const k = $('authKeyInput').value.trim();
-      if (!k) return;
-      state.apiKey = k;
+      const secret = $('authKeyInput').value.trim();
+      if (!secret) return;
       try {
-        const res = await fetch('/api/ui/snapshot', { headers: authHeaders() });
-        if (!res.ok) {
-          state.apiKey = '';
-          openAuthModal('Invalid API key.');
+        const lres = await fetch('/api/ui/auth/login', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ secret }),
+        });
+        const ldata = await lres.json().catch(() => ({}));
+        if (!lres.ok || !ldata.ok) {
+          openAuthModal(ldata.error || 'Invalid credentials.');
           return;
         }
-        localStorage.setItem(KEY_STORAGE, k);
+        state.sessionToken = ldata.token || '';
+        if (state.sessionToken) sessionStorage.setItem(SESSION_STORAGE, state.sessionToken);
+        if (!state.uiPasswordSet) {
+          state.apiKey = secret;
+          localStorage.setItem(KEY_STORAGE, secret);
+        }
+        $('authKeyInput').value = '';
+        if (ldata.security) renderSecurity(ldata.security);
+        const sres = await fetch('/api/ui/snapshot', { headers: authHeaders() });
+        if (!sres.ok) {
+          openAuthModal('Authentication failed.');
+          return;
+        }
         closeAuthModal();
-        applySnapshot(await res.json());
+        applySnapshot(await sres.json());
         loadModels();
+        refreshDojoJobs();
+        refreshTrainJobs();
         connectSse();
+        showToast('Console unlocked');
       } catch (_) {
         openAuthModal('Connection error.');
       }
     });
+
+    if ($('secRequireKey')) {
+      $('secRequireKey').addEventListener('change', async () => {
+        const want = $('secRequireKey').checked;
+        try {
+          const res = await apiFetch('/api/ui/security/policy', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ require_api_key: want }),
+          });
+          const data = await res.json();
+          if (!res.ok || !data.ok) throw new Error(data.error || ('HTTP ' + res.status));
+          if (data.security) {
+            if (state.snap) state.snap.security = data.security;
+            renderSecurity(data.security);
+            if (state.snap) renderSettings(state.snap);
+          }
+          showToast(want ? 'API key auth enabled for endpoints' : 'Open local-net mode enabled');
+        } catch (err) {
+          $('secRequireKey').checked = !want;
+          showToast('Policy update failed: ' + err.message, 'err');
+        }
+      });
+    }
+
+    if ($('secCreateKeyForm')) {
+      $('secCreateKeyForm').addEventListener('submit', async (ev) => {
+        ev.preventDefault();
+        const label = ($('secKeyLabel').value || '').trim();
+        const custom = ($('secCustomKey').value || '').trim();
+        try {
+          const body = { label };
+          if (custom) body.custom_key = custom;
+          const res = await apiFetch('/api/ui/security/keys', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify(body),
+          });
+          const data = await res.json();
+          if (!res.ok || !data.ok) throw new Error(data.error || ('HTTP ' + res.status));
+          $('secKeyLabel').value = '';
+          $('secCustomKey').value = '';
+          if (data.key && data.key.key) {
+            if ($('secNewKeyVal')) $('secNewKeyVal').textContent = data.key.key;
+            if ($('secNewKeyBanner')) $('secNewKeyBanner').classList.remove('hidden');
+            state.revealedKeys.add(data.key.id);
+          }
+          if (data.security) {
+            if (state.snap) state.snap.security = data.security;
+            renderSecurity(data.security);
+          }
+          showToast('API key created');
+        } catch (err) {
+          showToast('Create key failed: ' + err.message, 'err');
+        }
+      });
+    }
+
+    if ($('btnCopyNewKey')) {
+      $('btnCopyNewKey').addEventListener('click', () => {
+        const v = ($('secNewKeyVal') && $('secNewKeyVal').textContent) || '';
+        if (v && navigator.clipboard) {
+          navigator.clipboard.writeText(v);
+          showToast('Copied new API key');
+        }
+      });
+    }
+
+    if ($('secKeysTbody')) {
+      $('secKeysTbody').addEventListener('click', async (ev) => {
+        const btn = ev.target.closest('.sec-key-act');
+        if (!btn) return;
+        const act = btn.dataset.act;
+        const id = btn.dataset.id;
+        const keys = (state.security && state.security.keys) || [];
+        const item = keys.find((k) => k.id === id);
+        if (act === 'reveal') {
+          if (state.revealedKeys.has(id)) state.revealedKeys.delete(id);
+          else state.revealedKeys.add(id);
+          renderSecurity(state.security);
+          return;
+        }
+        if (act === 'copy') {
+          if (item && navigator.clipboard) {
+            navigator.clipboard.writeText(item.key);
+            showToast('Copied API key');
+          }
+          return;
+        }
+        if (act === 'toggle') {
+          const enabled = btn.dataset.en === '1';
+          try {
+            const res = await apiFetch('/api/ui/security/keys/toggle', {
+              method: 'POST',
+              headers: { 'Content-Type': 'application/json' },
+              body: JSON.stringify({ id, enabled }),
+            });
+            const data = await res.json();
+            if (!res.ok || !data.ok) throw new Error(data.error || ('HTTP ' + res.status));
+            if (data.security) {
+              if (state.snap) state.snap.security = data.security;
+              renderSecurity(data.security);
+            }
+            showToast(enabled ? 'API key enabled' : 'API key disabled');
+          } catch (err) {
+            showToast('Toggle failed: ' + err.message, 'err');
+          }
+          return;
+        }
+        if (act === 'revoke') {
+          try {
+            const res = await apiFetch('/api/ui/security/keys/revoke', {
+              method: 'POST',
+              headers: { 'Content-Type': 'application/json' },
+              body: JSON.stringify({ id }),
+            });
+            const data = await res.json();
+            if (!res.ok || !data.ok) throw new Error(data.error || ('HTTP ' + res.status));
+            state.revealedKeys.delete(id);
+            if (data.security) {
+              if (state.snap) state.snap.security = data.security;
+              renderSecurity(data.security);
+            }
+            showToast('API key revoked', 'warn');
+          } catch (err) {
+            showToast('Revoke failed: ' + err.message, 'err');
+          }
+        }
+      });
+    }
+
+    if ($('secPwdForm')) {
+      $('secPwdForm').addEventListener('submit', async (ev) => {
+        ev.preventDefault();
+        const cur = ($('secCurPwd').value || '').trim();
+        const np = ($('secNewPwd').value || '').trim();
+        const cp = ($('secConfirmPwd').value || '').trim();
+        if (np.length < 4) {
+          showToast('Password must be at least 4 characters', 'warn');
+          return;
+        }
+        if (np !== cp) {
+          showToast('Passwords do not match', 'warn');
+          return;
+        }
+        try {
+          const body = { new_password: np };
+          if (state.uiPasswordSet) body.current_password = cur;
+          const res = await apiFetch('/api/ui/security/password', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify(body),
+          });
+          const data = await res.json();
+          if (!res.ok || !data.ok) throw new Error(data.error || ('HTTP ' + res.status));
+          if (data.token) {
+            state.sessionToken = data.token;
+            sessionStorage.setItem(SESSION_STORAGE, data.token);
+          }
+          $('secCurPwd').value = '';
+          $('secNewPwd').value = '';
+          $('secConfirmPwd').value = '';
+          if (data.security) {
+            if (state.snap) state.snap.security = data.security;
+            renderSecurity(data.security);
+          }
+          connectSse();
+          showToast('Web UI password updated');
+        } catch (err) {
+          showToast('Password update failed: ' + err.message, 'err');
+        }
+      });
+    }
+
+    if ($('btnClearPwd')) {
+      $('btnClearPwd').addEventListener('click', async () => {
+        const cur = ($('secCurPwd').value || '').trim();
+        if (!cur) {
+          showToast('Enter current password to remove protection', 'warn');
+          $('secCurPwd').focus();
+          return;
+        }
+        try {
+          const res = await apiFetch('/api/ui/security/password/clear', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ current_password: cur }),
+          });
+          const data = await res.json();
+          if (!res.ok || !data.ok) throw new Error(data.error || ('HTTP ' + res.status));
+          state.sessionToken = '';
+          sessionStorage.removeItem(SESSION_STORAGE);
+          $('secCurPwd').value = '';
+          $('secNewPwd').value = '';
+          $('secConfirmPwd').value = '';
+          if (data.security) {
+            if (state.snap) state.snap.security = data.security;
+            renderSecurity(data.security);
+          }
+          connectSse();
+          showToast('Web UI password removed', 'warn');
+        } catch (err) {
+          showToast('Remove password failed: ' + err.message, 'err');
+        }
+      });
+    }
 
     $('matrixCanvas').addEventListener('mousemove', (e) => {
       if (!state.snap) return;
@@ -2436,6 +2756,7 @@
       const boot = await bres.json();
       state.bootstrap = boot;
       state.authRequired = !!boot.auth_required;
+      state.uiPasswordSet = !!boot.ui_password_set;
       $('verPill').textContent = 'v' + (boot.version || '0.54');
       $('llmName').textContent = boot.model_name || 'No LLM';
       $('topMeta').textContent = (boot.kv_cache_mode || 'f16').toUpperCase() + ' · ' + fmtNum(boot.max_ctx || 0) + ' · ' + (boot.spec_mode || 'none').toUpperCase();
@@ -2450,7 +2771,9 @@
       if (boot.mesh3d_model && $('mesh3dModelLabel')) {
         $('mesh3dModelLabel').textContent = boot.mesh3d_model;
       }
-      if (state.authRequired) {
+      if (state.uiPasswordSet && $('btnLockTop')) {
+        $('btnLockTop').classList.remove('hidden');
+      } else if (state.authRequired) {
         $('btnAuthKey').classList.remove('hidden');
       }
       const sres = await fetch('/api/ui/snapshot', { headers: authHeaders() });

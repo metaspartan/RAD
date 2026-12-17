@@ -343,8 +343,7 @@ pub(crate) struct AppState {
     pub(crate) tokenizer: Arc<Tokenizer>,
     pub(crate) metrics: Arc<metrics::Metrics>,
     pub(crate) ui: Arc<crate::ui_state::UiTelemetry>,
-    pub(crate) ui_no_auth: bool,
-    pub(crate) api_keys: Vec<String>,
+    pub(crate) security: Arc<rad_http::SecurityManager>,
     pub(crate) metrics_auth: bool,
     pub(crate) spec_enabled: bool,
     pub(crate) spec_mode: &'static str,
@@ -647,16 +646,6 @@ pub(crate) fn check_auth_keys(headers: &HeaderMap, keys: &[String]) -> bool {
         .and_then(|v| v.to_str().ok())
         .and_then(|h| h.strip_prefix("Bearer "))
         .or_else(|| headers.get("x-api-key").and_then(|v| v.to_str().ok()));
-    match provided {
-        Some(tok) => keys.iter().any(|k| const_eq(tok.as_bytes(), k.as_bytes())),
-        None => false,
-    }
-}
-
-pub(crate) fn check_key_str(provided: Option<&str>, keys: &[String]) -> bool {
-    if keys.is_empty() {
-        return true;
-    }
     match provided {
         Some(tok) => keys.iter().any(|k| const_eq(tok.as_bytes(), k.as_bytes())),
         None => false,

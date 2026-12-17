@@ -422,21 +422,30 @@ struct EngramInner {
     e4m3_lut: [f32; 256],
 }
 
+pub struct EngramRowBuf(Vec<u16>);
+
+impl EngramRowBuf {
+    #[inline]
+    pub fn as_bytes(&self) -> &[u8] {
+        unsafe { std::slice::from_raw_parts(self.0.as_ptr() as *const u8, self.0.len() * 2) }
+    }
+}
+
 enum PrefetchReq {
     Seq {
         row_ids: [Vec<u64>; 2],
-        tx0: mpsc::SyncSender<Result<Vec<u8>>>,
-        tx1: mpsc::SyncSender<Result<Vec<u8>>>,
+        tx0: mpsc::SyncSender<Result<EngramRowBuf>>,
+        tx1: mpsc::SyncSender<Result<EngramRowBuf>>,
     },
     Shutdown,
 }
 
 pub struct EngramPrefetch {
-    rx: [Option<mpsc::Receiver<Result<Vec<u8>>>>; 2],
+    rx: [Option<mpsc::Receiver<Result<EngramRowBuf>>>; 2],
 }
 
 impl EngramPrefetch {
-    pub fn take_table(&mut self, table_idx: usize) -> Result<Vec<u8>> {
+    pub fn take_table(&mut self, table_idx: usize) -> Result<EngramRowBuf> {
         let rx = self.rx[table_idx]
             .take()
             .ok_or_else(|| anyhow!("engram prefetch table {table_idx} already consumed"))?;
@@ -724,12 +733,8 @@ impl EngramInner {
         row_ids
     }
 
-    fn lookup_row_ids_bytes(&self, table_idx: usize, row_ids: &[u64]) -> Result<Vec<u8>> {
-        let vals = self.lookup_row_ids_f16(table_idx, row_ids)?;
-        let mut bytes = Vec::with_capacity(vals.len() * 2);
-        let raw = unsafe { std::slice::from_raw_parts(vals.as_ptr() as *const u8, vals.len() * 2) };
-        bytes.extend_from_slice(raw);
-        Ok(bytes)
+    fn lookup_row_ids_buf(&self, table_idx: usize, row_ids: &[u64]) -> Result<EngramRowBuf> {
+        Ok(EngramRowBuf(self.lookup_row_ids_f16(table_idx, row_ids)?))
     }
 
     fn lookup_row_ids_f16(&self, table_idx: usize, row_ids: &[u64]) -> Result<Vec<u16>> {
@@ -891,9 +896,9 @@ impl EngramHost {
             while let Ok(req) = pf_rx.recv() {
                 match req {
                     PrefetchReq::Seq { row_ids, tx0, tx1 } => {
-                        let r0 = bg.lookup_row_ids_bytes(0, &row_ids[0]);
+                        let r0 = bg.lookup_row_ids_buf(0, &row_ids[0]);
                         let _ = tx0.send(r0);
-                        let r1 = bg.lookup_row_ids_bytes(1, &row_ids[1]);
+                        let r1 = bg.lookup_row_ids_buf(1, &row_ids[1]);
                         let _ = tx1.send(r1);
                     }
                     PrefetchReq::Shutdown => break,

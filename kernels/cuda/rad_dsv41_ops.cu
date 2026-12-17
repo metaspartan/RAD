@@ -1743,55 +1743,44 @@ __global__ void engram_gate_f32_k(
 
     float qss = 0.0f;
     float kss = 0.0f;
+    float dot_raw = 0.0f;
     for (int i = t; i < D; i += blockDim.x) {
         float qv = __bfloat162float(sr[i]);
         float kv_v = __half2float(kr[i]);
         qss = fmaf(qv, qv, qss);
         kss = fmaf(kv_v, kv_v, kss);
+        dot_raw = fmaf(qv * qw[i], kv_v * kw[i], dot_raw);
     }
     int lane = t & 31;
     int warp = t >> 5;
     __shared__ float sm_q[32];
     __shared__ float sm_k[32];
+    __shared__ float sm_d[32];
     for (int m = 16; m > 0; m >>= 1) {
         qss += __shfl_xor_sync(0xFFFFFFFFu, qss, m);
         kss += __shfl_xor_sync(0xFFFFFFFFu, kss, m);
+        dot_raw += __shfl_xor_sync(0xFFFFFFFFu, dot_raw, m);
     }
     if (lane == 0) {
         sm_q[warp] = qss;
         sm_k[warp] = kss;
+        sm_d[warp] = dot_raw;
     }
     __syncthreads();
     if (warp == 0) {
-        float vq = (lane < (blockDim.x >> 5)) ? sm_q[lane] : 0.0f;
-        float vk = (lane < (blockDim.x >> 5)) ? sm_k[lane] : 0.0f;
+        int nw = blockDim.x >> 5;
+        float vq = (lane < nw) ? sm_q[lane] : 0.0f;
+        float vk = (lane < nw) ? sm_k[lane] : 0.0f;
+        float vd = (lane < nw) ? sm_d[lane] : 0.0f;
         for (int m = 16; m > 0; m >>= 1) {
             vq += __shfl_xor_sync(0xFFFFFFFFu, vq, m);
             vk += __shfl_xor_sync(0xFFFFFFFFu, vk, m);
+            vd += __shfl_xor_sync(0xFFFFFFFFu, vd, m);
         }
         if (lane == 0) {
-            sm_q[0] = rsqrtf(vq / (float)D + eps);
-            sm_k[0] = rsqrtf(vk / (float)D + eps);
-        }
-    }
-    __syncthreads();
-    float qinv = sm_q[0];
-    float kinv = sm_k[0];
-
-    float dot = 0.0f;
-    for (int i = t; i < D; i += blockDim.x) {
-        float qn = __bfloat162float(sr[i]) * qinv * qw[i];
-        float kn = __half2float(kr[i]) * kinv * kw[i];
-        dot = fmaf(qn, kn, dot);
-    }
-    for (int m = 16; m > 0; m >>= 1) dot += __shfl_xor_sync(0xFFFFFFFFu, dot, m);
-    if (lane == 0) sm_q[warp] = dot;
-    __syncthreads();
-    if (warp == 0) {
-        float vd = (lane < (blockDim.x >> 5)) ? sm_q[lane] : 0.0f;
-        for (int m = 16; m > 0; m >>= 1) vd += __shfl_xor_sync(0xFFFFFFFFu, vd, m);
-        if (lane == 0) {
-            float sc = vd * rsqrtf((float)D);
+            float qinv = rsqrtf(vq / (float)D + eps);
+            float kinv = rsqrtf(vk / (float)D + eps);
+            float sc = (vd * (qinv * kinv)) * rsqrtf((float)D);
             float sc_s = copysignf(sqrtf(fmaxf(fabsf(sc), 1e-6f)), sc);
             sm_q[0] = 1.0f / (1.0f + expf(-sc_s));
         }

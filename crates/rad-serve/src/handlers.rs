@@ -105,7 +105,7 @@ pub(crate) async fn ping_endpoint() -> Json<serde_json::Value> {
 }
 
 pub(crate) async fn props_endpoint(State(st): State<Arc<AppState>>, headers: HeaderMap) -> Response {
-    if !check_auth_keys(&headers, &st.api_keys) {
+    if !st.security.check_api_headers(&headers) {
         return (StatusCode::UNAUTHORIZED, Json(json!({"error":"unauthorized"}))).into_response();
     }
     Json(json!({
@@ -125,7 +125,7 @@ pub(crate) async fn props_endpoint(State(st): State<Arc<AppState>>, headers: Hea
 }
 
 pub(crate) async fn slots_endpoint(State(st): State<Arc<AppState>>, headers: HeaderMap) -> Response {
-    if !check_auth_keys(&headers, &st.api_keys) {
+    if !st.security.check_api_headers(&headers) {
         return (StatusCode::UNAUTHORIZED, Json(json!({"error":"unauthorized"}))).into_response();
     }
     Json(json!({
@@ -144,7 +144,7 @@ pub(crate) async fn tokenize_endpoint(
     headers: HeaderMap,
     Json(req): Json<TokenizeRequest>,
 ) -> Response {
-    if !check_auth_keys(&headers, &st.api_keys) {
+    if !st.security.check_api_headers(&headers) {
         return (StatusCode::UNAUTHORIZED, Json(json!({"error":"unauthorized"}))).into_response();
     }
     let text = req.prompt.or(req.text).or(req.content).unwrap_or_default();
@@ -162,7 +162,7 @@ pub(crate) async fn detokenize_endpoint(
     headers: HeaderMap,
     Json(req): Json<DetokenizeRequest>,
 ) -> Response {
-    if !check_auth_keys(&headers, &st.api_keys) {
+    if !st.security.check_api_headers(&headers) {
         return (StatusCode::UNAUTHORIZED, Json(json!({"error":"unauthorized"}))).into_response();
     }
     match st.tokenizer.decode(&req.tokens, false) {
@@ -172,7 +172,7 @@ pub(crate) async fn detokenize_endpoint(
 }
 
 pub(crate) async fn metrics_endpoint(State(st): State<Arc<AppState>>, headers: HeaderMap) -> Response {
-    if st.metrics_auth && !check_auth_keys(&headers, &st.api_keys) {
+    if st.metrics_auth && !st.security.check_api_headers(&headers) {
         return (StatusCode::UNAUTHORIZED, Json(json!({"error":"unauthorized"}))).into_response();
     }
     let body = st.metrics.render();
@@ -190,8 +190,11 @@ pub(crate) async fn cors_and_req_id(req: Request, next: Next) -> Response {
         let mut resp = StatusCode::NO_CONTENT.into_response();
         let h = resp.headers_mut();
         h.insert(header::ACCESS_CONTROL_ALLOW_ORIGIN, HeaderValue::from_static("*"));
-        h.insert(header::ACCESS_CONTROL_ALLOW_METHODS, HeaderValue::from_static("GET, POST, OPTIONS"));
-        h.insert(header::ACCESS_CONTROL_ALLOW_HEADERS, HeaderValue::from_static("Authorization, Content-Type, X-API-Key"));
+        h.insert(header::ACCESS_CONTROL_ALLOW_METHODS, HeaderValue::from_static("GET, POST, DELETE, OPTIONS"));
+        h.insert(header::ACCESS_CONTROL_ALLOW_HEADERS, HeaderValue::from_static("Authorization, Content-Type, X-API-Key, X-RAD-Session, Anthropic-Version"));
+        h.insert("x-content-type-options", HeaderValue::from_static("nosniff"));
+        h.insert("x-frame-options", HeaderValue::from_static("DENY"));
+        h.insert("referrer-policy", HeaderValue::from_static("no-referrer"));
         if let Ok(v) = HeaderValue::from_str(&rid) {
             h.insert("x-request-id", v);
         }
@@ -200,6 +203,9 @@ pub(crate) async fn cors_and_req_id(req: Request, next: Next) -> Response {
     let mut resp = next.run(req).await;
     let h = resp.headers_mut();
     h.insert(header::ACCESS_CONTROL_ALLOW_ORIGIN, HeaderValue::from_static("*"));
+    h.insert("x-content-type-options", HeaderValue::from_static("nosniff"));
+    h.insert("x-frame-options", HeaderValue::from_static("DENY"));
+    h.insert("referrer-policy", HeaderValue::from_static("no-referrer"));
     if let Ok(v) = HeaderValue::from_str(&rid) {
         h.insert("x-request-id", v);
     }
@@ -207,7 +213,7 @@ pub(crate) async fn cors_and_req_id(req: Request, next: Next) -> Response {
 }
 
 pub(crate) async fn model_by_id(State(st): State<Arc<AppState>>, headers: HeaderMap, AxumPath(id): AxumPath<String>) -> Response {
-    if !check_auth_keys(&headers, &st.api_keys) {
+    if !st.security.check_api_headers(&headers) {
         return (StatusCode::UNAUTHORIZED, Json(json!({"error":"unauthorized"}))).into_response();
     }
     let now = now_unix();
@@ -227,7 +233,7 @@ pub(crate) async fn model_by_id(State(st): State<Arc<AppState>>, headers: Header
 }
 
 pub(crate) async fn models(State(st): State<Arc<AppState>>, headers: HeaderMap) -> Response {
-    if !check_auth_keys(&headers, &st.api_keys) {
+    if !st.security.check_api_headers(&headers) {
         return (StatusCode::UNAUTHORIZED, Json(json!({"error":"unauthorized"}))).into_response();
     }
     let now = now_unix();
@@ -288,7 +294,7 @@ pub(crate) async fn chat_completions(
     headers: HeaderMap,
     Json(req): Json<ChatRequest>,
 ) -> Response {
-    if !check_auth_keys(&headers, &st.api_keys) {
+    if !st.security.check_api_headers(&headers) {
         return (StatusCode::UNAUTHORIZED, Json(json!({"error":"unauthorized"}))).into_response();
     }
     let ui_cfg = st.ui.get_settings();
@@ -813,7 +819,7 @@ pub(crate) async fn completions(
     headers: HeaderMap,
     Json(req): Json<CompletionRequest>,
 ) -> Response {
-    if !check_auth_keys(&headers, &st.api_keys) {
+    if !st.security.check_api_headers(&headers) {
         return (StatusCode::UNAUTHORIZED, Json(json!({"error":"unauthorized"}))).into_response();
     }
     let model_id = req.model.unwrap_or_else(|| st.model_name.clone());
@@ -1048,7 +1054,7 @@ pub(crate) async fn anthropic_count_tokens(
     headers: HeaderMap,
     Json(req): Json<AnthropicMessagesRequest>,
 ) -> Response {
-    if !check_auth_keys(&headers, &st.api_keys) {
+    if !st.security.check_api_headers(&headers) {
         return (StatusCode::UNAUTHORIZED, Json(json!({"type":"error","error":{"type":"authentication_error","message":"unauthorized"}}))).into_response();
     }
     let (msgs, oai_tools, enable_thinking) = convert_anthropic_request(&req);
@@ -1064,7 +1070,7 @@ pub(crate) async fn anthropic_messages(
     headers: HeaderMap,
     Json(req): Json<AnthropicMessagesRequest>,
 ) -> Response {
-    if !check_auth_keys(&headers, &st.api_keys) {
+    if !st.security.check_api_headers(&headers) {
         return (StatusCode::UNAUTHORIZED, Json(json!({"type":"error","error":{"type":"authentication_error","message":"unauthorized"}}))).into_response();
     }
     let model_id = req.model.clone().unwrap_or_else(|| "inkling-2-mini".into());
@@ -1423,7 +1429,7 @@ pub(crate) async fn responses_http(
     headers: HeaderMap,
     Json(req): Json<ResponsesRequest>,
 ) -> Response {
-    if !check_auth_keys(&headers, &st.api_keys) {
+    if !st.security.check_api_headers(&headers) {
         return (StatusCode::UNAUTHORIZED, Json(json!({"error":"unauthorized"}))).into_response();
     }
     let model_id = req.model.unwrap_or_else(|| "inkling-2-mini".into());
@@ -1748,8 +1754,8 @@ pub(crate) async fn responses_ws(
     Query(q): Query<WsAuthQuery>,
     ws: WebSocketUpgrade,
 ) -> Response {
-    let ok = check_auth_keys(&headers, &st.api_keys)
-        || check_key_str(q.api_key.as_deref(), &st.api_keys);
+    let ok = st.security.check_api_headers(&headers)
+        || st.security.check_api_key_str(q.api_key.as_deref());
     if !ok {
         return (StatusCode::UNAUTHORIZED, Json(json!({"error":"unauthorized"}))).into_response();
     }

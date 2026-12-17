@@ -23,6 +23,7 @@
       <button class="top-action" id="btnFlushCache">Flush cache</button>
       <button class="top-action" id="btnResetStats">Reset</button>
       <button class="top-action hidden" id="btnAuthKey">API key</button>
+      <button class="top-action hidden" id="btnLockTop">Lock</button>
     </div>
     <div class="topbar-right">
       <span class="top-status status-idle" id="statusText">Idle</span>
@@ -843,6 +844,78 @@
           </div>
         </div>
       </div>
+
+      <div class="sec-block" id="securityBlock">
+        <div class="rule"></div>
+        <div class="sub-split" style="margin-top:20px">
+          <div class="sub-col">
+            <div class="sec-head">
+              <span class="sec-title">API KEYS &amp; ENDPOINT ACCESS</span>
+              <span class="sec-pill sec-pill-open" id="secEndpointBadge">OPEN LOCAL-NET</span>
+            </div>
+            <div class="set-form">
+              <label class="toggle-row">
+                <span class="toggle-copy">Require API key for /v1/* inference endpoints (off = open on local network)</span>
+                <span class="toggle"><input type="checkbox" id="secRequireKey"><span class="toggle-track"><span class="toggle-thumb"></span></span></span>
+              </label>
+              <form id="secCreateKeyForm" class="set-form">
+                <div class="field-grid">
+                  <label>Key label<input id="secKeyLabel" type="text" placeholder="e.g. Cybara, IDE, LAN client"></label>
+                  <label>Custom key (blank = auto-generate)<input id="secCustomKey" type="text" placeholder="rad_sk_... (min 8 chars)" autocomplete="off"></label>
+                </div>
+                <div class="form-btns">
+                  <button type="submit" class="btn-solid" id="btnCreateApiKey">Generate API key</button>
+                </div>
+              </form>
+              <div class="sec-new-banner hidden" id="secNewKeyBanner">
+                <div><span class="c-dim">New key: </span><code class="sec-key-code" id="secNewKeyVal"></code></div>
+                <button type="button" class="btn-line" id="btnCopyNewKey">Copy</button>
+              </div>
+              <div class="table-wrap">
+                <table class="tbl">
+                  <thead>
+                    <tr>
+                      <th>Label</th>
+                      <th>Key</th>
+                      <th>Status</th>
+                      <th class="num">Actions</th>
+                    </tr>
+                  </thead>
+                  <tbody id="secKeysTbody">
+                    <tr><td colspan="4" class="empty">No API keys configured.</td></tr>
+                  </tbody>
+                </table>
+              </div>
+            </div>
+          </div>
+
+          <div class="sub-col">
+            <div class="sec-head">
+              <span class="sec-title">WEB UI PASSWORD &amp; SECURITY</span>
+              <span class="sec-pill sec-pill-open" id="secPwdBadge">NO PASSWORD</span>
+            </div>
+            <div class="kv-list" style="margin-bottom:12px">
+              <div class="kv-row"><span>Credential store</span><strong id="secStorePath">--</strong></div>
+              <div class="kv-row"><span>Active UI sessions</span><strong id="secSessionCount">0</strong></div>
+              <div class="kv-row"><span>Key hashing</span><strong>PBKDF2-HMAC-SHA256 (50k)</strong></div>
+            </div>
+            <form id="secPwdForm" class="set-form">
+              <label class="field-wide hidden" id="secCurPwdWrap">Current Web UI password
+                <input id="secCurPwd" type="password" placeholder="Enter current password" autocomplete="current-password">
+              </label>
+              <div class="field-grid">
+                <label>New Web UI password (min 4 chars)<input id="secNewPwd" type="password" placeholder="New password" autocomplete="new-password"></label>
+                <label>Confirm password<input id="secConfirmPwd" type="password" placeholder="Confirm password" autocomplete="new-password"></label>
+              </div>
+              <div class="form-btns">
+                <button type="submit" class="btn-solid" id="btnSetPwd">Set UI password</button>
+                <button type="button" class="btn-line btn-warn hidden" id="btnClearPwd">Remove password</button>
+                <button type="button" class="btn-line hidden" id="btnLockUi">Lock / Sign out</button>
+              </div>
+            </form>
+          </div>
+        </div>
+      </div>
     </section>
 
     <section class="panel" id="tab-logs">
@@ -880,13 +953,13 @@
 <div class="modal-bg hidden" id="authModal">
   <div class="modal">
     <div class="sec-head">
-      <span class="sec-title">RAD CONSOLE AUTH</span>
-      <span class="sec-sub">--api-key</span>
+      <span class="sec-title" id="authTitle">RAD CONSOLE AUTH</span>
+      <span class="sec-sub" id="authBadge">--api-key</span>
     </div>
-    <p class="modal-copy">Enter your RAD API key to unlock live telemetry, runtime settings, and playground endpoints.</p>
+    <p class="modal-copy" id="authCopy">Enter your RAD password or API key to unlock live telemetry, runtime settings, and playground endpoints.</p>
     <form id="authForm">
-      <input type="password" id="authKeyInput" class="inp-wide" placeholder="API key" autocomplete="off">
-      <div class="modal-err hidden" id="authErr">Invalid API key.</div>
+      <input type="password" id="authKeyInput" class="inp-wide" placeholder="Password or API key" autocomplete="off">
+      <div class="modal-err hidden" id="authErr">Invalid credentials.</div>
       <div class="modal-btns">
         <button type="submit" class="btn-solid">Unlock</button>
       </div>

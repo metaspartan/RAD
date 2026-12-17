@@ -691,14 +691,18 @@ fn run_serve(cli: &Cli, mut comm: Tp2Comm) -> Result<()> {
             None
         }
     });
+    let security = Arc::new(rad_http::SecurityManager::load_or_init(
+        api_keys.clone(),
+        cli.ui_no_auth,
+        rad_http::SecurityManager::default_store_path(cli.port),
+    ));
     let ui_state = Arc::new(ui::Dsv41UiState::new(mtp_enabled, cli.max_ctx));
     let state = Arc::new(ServerState {
         model_name: cli.name.clone(),
         model_path: cli.model.display().to_string(),
-        api_keys,
+        security,
         api_port: cli.port,
         ui_port,
-        ui_no_auth: cli.ui_no_auth,
         max_ctx: cli.max_ctx,
         n_layers,
         world_size,

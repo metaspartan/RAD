@@ -2143,6 +2143,11 @@ async fn async_main() -> anyhow::Result<()> {
         opts.port
     );
 
+    let security = Arc::new(rad_http::SecurityManager::load_or_init(
+        api_keys.clone(),
+        opts.ui_no_auth,
+        rad_http::SecurityManager::default_store_path(opts.port),
+    ));
     let state = Arc::new(AppState {
         workers,
         image_worker,
@@ -2158,8 +2163,7 @@ async fn async_main() -> anyhow::Result<()> {
         tokenizer,
         metrics,
         ui,
-        ui_no_auth: opts.ui_no_auth,
-        api_keys,
+        security,
         metrics_auth: opts.metrics_auth,
         spec_enabled,
         spec_mode,

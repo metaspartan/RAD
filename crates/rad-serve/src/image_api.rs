@@ -12,7 +12,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, RwLock};
 use std::time::{Duration, Instant};
 use tokio::sync::{mpsc, oneshot};
-use crate::types::{check_auth_keys, next_id, now_unix, AppState};
+use crate::types::{next_id, now_unix, AppState};
 use crate::ui_state::UiTelemetry;
 
 pub(crate) struct StoredImage {
@@ -660,7 +660,7 @@ async fn openai_images_generations_inner(
     headers: HeaderMap,
     req: OpenAiImageReq,
 ) -> Response {
-    if !check_auth_keys(&headers, &st.api_keys) {
+    if !st.security.check_api_headers(&headers) {
         return (StatusCode::UNAUTHORIZED, Json(json!({"error": {"message": "invalid api key"}}))).into_response();
     }
     let Some(ref worker) = st.image_worker else {
@@ -809,7 +809,7 @@ pub(crate) async fn fal_flux3_generate(
     headers: HeaderMap,
     Json(req): Json<FalRequest>,
 ) -> Response {
-    if !check_auth_keys(&headers, &st.api_keys) {
+    if !st.security.check_api_headers(&headers) {
         return (StatusCode::UNAUTHORIZED, Json(json!({"error": "invalid api key"}))).into_response();
     }
     let Some(ref worker) = st.image_worker else {
@@ -973,7 +973,7 @@ pub(crate) async fn comfy_prompt(
     headers: HeaderMap,
     Json(req): Json<ComfyPromptReq>,
 ) -> Response {
-    if !check_auth_keys(&headers, &st.api_keys) {
+    if !st.security.check_api_headers(&headers) {
         return (StatusCode::UNAUTHORIZED, Json(json!({"error": "invalid api key"}))).into_response();
     }
     let Some(ref worker) = st.image_worker else {
