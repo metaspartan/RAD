@@ -123,7 +123,63 @@ pub(crate) fn run_lipsync_cli(opts: &CliOpts) -> anyhow::Result<()> {
     Ok(())
 }
 
-fn resolve_video_aux_paths_bare(dit_p: &Path) -> (std::path::PathBuf, Option<std::path::PathBuf>, Option<std::path::PathBuf>) {
+fn resolve_video_dit_in_dir(dir: &Path) -> PathBuf {
+    if !dir.is_dir() {
+        return dir.to_path_buf();
+    }
+    if dir.join("transformer").is_dir() {
+        return dir.join("transformer");
+    }
+    let Ok(rd) = std::fs::read_dir(dir) else {
+        return dir.to_path_buf();
+    };
+    let mut cands: Vec<(i32, PathBuf)> = Vec::new();
+    for e in rd.flatten() {
+        let p = e.path();
+        if !p.is_file() {
+            continue;
+        }
+        let n = p.file_name().and_then(|s| s.to_str()).unwrap_or("").to_ascii_lowercase();
+        let is_gguf = n.ends_with(".gguf");
+        let is_st = n.ends_with(".safetensors");
+        if !is_gguf && !is_st {
+            continue;
+        }
+        if n.contains("vae")
+            || n.contains("lora")
+            || n.contains("umt5")
+            || n.contains("t5-")
+            || n.contains("t5_")
+            || n.contains("encoder")
+            || n.contains("qwen")
+            || n.contains("gemma")
+            || n.contains("mistral")
+            || n.contains("upscal")
+            || n.contains("tokenizer")
+        {
+            continue;
+        }
+        let mut score = if is_gguf { 100 } else { 50 };
+        if n.contains("high_noise") {
+            score += 40;
+        } else if n.contains("low_noise") {
+            score -= 25;
+        }
+        if n.contains("turbo") || n.contains("fl2va") || n.contains("ref2va") || n.contains("ti2v") || n.contains("i2v") || n.contains("t2v") || n.contains("dit") {
+            score += 20;
+        }
+        if n.contains("minimax") || n.contains("wan") || n.contains("ltx") {
+            score += 10;
+        }
+        cands.push((score, p));
+    }
+    cands.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+    cands.into_iter().next().map(|(_, p)| p).unwrap_or_else(|| dir.to_path_buf())
+}
+
+fn resolve_video_aux_paths_bare(
+    dit_p: &Path,
+) -> (PathBuf, Option<PathBuf>, Option<PathBuf>, Option<PathBuf>) {
     let base = if dit_p.is_dir() { dit_p } else { dit_p.parent().unwrap_or(Path::new(".")) };
     let vae_p = if base.join("vae").is_dir() {
         base.join("vae")
@@ -138,6 +194,16 @@ fn resolve_video_aux_paths_bare(dit_p: &Path) -> (std::path::PathBuf, Option<std
         found
     } else {
         dit_p.to_path_buf()
+    };
+    let audio_vae_p = if base.join("audio_vae").is_dir() {
+        Some(base.join("audio_vae"))
+    } else {
+        std::fs::read_dir(base).ok().and_then(|rd| {
+            rd.flatten().map(|e| e.path()).find(|p| {
+                let n = p.file_name().and_then(|s| s.to_str()).unwrap_or("").to_ascii_lowercase();
+                p.is_file() && n.ends_with(".safetensors") && n.contains("audio") && n.contains("vae")
+            })
+        })
     };
     let te_p = if base.join("text_encoder").is_dir() {
         Some(base.join("text_encoder"))
@@ -157,17 +223,18 @@ fn resolve_video_aux_paths_bare(dit_p: &Path) -> (std::path::PathBuf, Option<std
     ]
     .into_iter()
     .find(|p| p.is_file());
-    (vae_p, te_p, tok_p)
+    (vae_p, audio_vae_p, te_p, tok_p)
 }
 
 pub(crate) fn spawn_video_worker_from_path(
-    dit_p: PathBuf,
+    model_path: PathBuf,
     prefer_q4: bool,
     ui: Arc<UiTelemetry>,
     start_standby: bool,
 ) -> anyhow::Result<VideoWorkerHandle> {
-    let (vae_p, te_p, tok_p) = resolve_video_aux_paths_bare(&dit_p);
-    spawn_video_worker_inner(dit_p, vae_p, None, te_p, tok_p, prefer_q4, true, None, None, ui, start_standby)
+    let dit_p = resolve_video_dit_in_dir(&model_path);
+    let (vae_p, audio_vae_p, te_p, tok_p) = resolve_video_aux_paths_bare(&dit_p);
+    spawn_video_worker_inner(dit_p, vae_p, audio_vae_p, te_p, tok_p, prefer_q4, true, None, None, ui, start_standby)
 }
 
 pub(crate) fn spawn_video_worker(

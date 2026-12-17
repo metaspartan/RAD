@@ -2297,7 +2297,13 @@ impl UiTelemetry {
                             continue;
                         }
                         if sp.is_dir() && dir_weight_size(&sp) > 0 {
-                            expanded.push((format!("{name}/{sname}"), sp, forced));
+                            let slow = sname.to_ascii_lowercase();
+                            let sub_mod = if slow.contains("dinov") || slow.contains("upscaler") {
+                                Some("drafter")
+                            } else {
+                                forced
+                            };
+                            expanded.push((format!("{name}/{sname}"), sp, sub_mod));
                             added_sub = true;
                         }
                     }
@@ -2317,6 +2323,14 @@ impl UiTelemetry {
                 }
                 let mod_str = if let Some(fm) = forced_mod {
                     fm
+                } else if lower.contains("dflash")
+                    || lower.contains("ubtree")
+                    || lower.contains("draft")
+                    || lower.contains("lora")
+                    || lower.contains("dinov")
+                    || lower.contains("upscaler")
+                {
+                    "drafter"
                 } else if lower.contains("trellis")
                     || lower.contains("direct3d")
                     || lower.contains("mesh3d")
@@ -2347,8 +2361,6 @@ impl UiTelemetry {
                     || p.join("audiovae.pth").is_file()
                 {
                     "audio"
-                } else if lower.contains("dflash") || lower.contains("ubtree") || lower.contains("draft") || lower.contains("lora") {
-                    "drafter"
                 } else if lower.contains("flux")
                     || lower.contains("z-image")
                     || lower.contains("qwen-image")
@@ -2484,7 +2496,7 @@ impl UiTelemetry {
     }
 }
 
-fn dir_weight_size(dir: &Path) -> u64 {
+fn dir_weight_size_depth(dir: &Path, depth: u8) -> u64 {
     let mut sum = 0u64;
     let Ok(rd) = std::fs::read_dir(dir) else {
         return 0;
@@ -2493,20 +2505,18 @@ fn dir_weight_size(dir: &Path) -> u64 {
         let p = e.path();
         if p.is_file() {
             sum += e.metadata().map(|m| m.len()).unwrap_or(0);
-        } else if p.is_dir() {
+        } else if p.is_dir() && depth > 0 {
             let sub = p.file_name().and_then(|s| s.to_str()).unwrap_or("");
-            if matches!(sub, "transformer" | "vae" | "text_encoder" | "tokenizer" | "dflash2" | "ubtree") {
-                if let Ok(srd) = std::fs::read_dir(&p) {
-                    for se in srd.flatten() {
-                        if se.path().is_file() {
-                            sum += se.metadata().map(|m| m.len()).unwrap_or(0);
-                        }
-                    }
-                }
+            if !sub.is_empty() && !sub.starts_with('.') {
+                sum += dir_weight_size_depth(&p, depth - 1);
             }
         }
     }
     sum
+}
+
+fn dir_weight_size(dir: &Path) -> u64 {
+    dir_weight_size_depth(dir, 2)
 }
 
 fn has_ext_in_dir(dir: &Path, ext: &str) -> bool {
