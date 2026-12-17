@@ -2148,6 +2148,17 @@ async fn async_main() -> anyhow::Result<()> {
         opts.ui_no_auth,
         rad_http::SecurityManager::default_store_path(opts.port),
     ));
+    let host_label = std::env::var("HOSTNAME")
+        .or_else(|_| std::env::var("COMPUTERNAME"))
+        .unwrap_or_else(|_| format!("rad-{}", opts.port));
+    let fleet = rad_http::FleetManager::load_or_init(
+        host_label,
+        opts.port,
+        if opts.ui_enabled { opts.ui_port } else { 0 },
+        ui.collect_hardware().backend,
+        security.pqc_fingerprint(),
+        rad_http::FleetManager::default_store_path(opts.port),
+    );
     let state = Arc::new(AppState {
         workers,
         image_worker,
@@ -2164,6 +2175,7 @@ async fn async_main() -> anyhow::Result<()> {
         metrics,
         ui,
         security,
+        fleet,
         metrics_auth: opts.metrics_auth,
         spec_enabled,
         spec_mode,

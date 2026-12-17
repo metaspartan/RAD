@@ -103,6 +103,7 @@
       <button class="tab" data-tab="dojo">WeightDojo</button>
       <button class="tab" data-tab="train">Training</button>
       <button class="tab" data-tab="hardware">Hardware <span class="t-cnt" id="cntGpus">1 GPU</span></button>
+      <button class="tab" data-tab="fleet">Fleet <span class="t-cnt" id="cntFleet">1</span></button>
       <button class="tab" data-tab="settings">Settings</button>
       <button class="tab" data-tab="logs">Logs <span class="t-cnt" id="cntLogs">0</span></button>
     </nav>
@@ -755,6 +756,83 @@
       </div>
     </section>
 
+    <section class="panel" id="tab-fleet">
+      <div class="fleet-summary">
+        <div class="fstat"><span>LAN NODES</span><strong id="flNodes">1 online</strong></div>
+        <div class="fstat"><span>COMBINED GPUS</span><strong id="flGpus">1 GPU</strong></div>
+        <div class="fstat"><span>COMBINED LAN VRAM</span><strong id="flVram">0.0 / 0.0 GB</strong></div>
+        <div class="fstat"><span>FLEET MODELS</span><strong id="flModels">0</strong></div>
+        <div class="fstat"><span>ROUTED REQUESTS</span><strong id="flRouted">0</strong></div>
+      </div>
+
+      <div class="sub-split">
+        <div class="sub-col">
+          <div class="sec-head">
+            <span class="sec-title">LAN DISCOVERY &amp; SMART ROUTING</span>
+            <span class="sec-pill sec-pill-open" id="flModeBadge">LOCAL ONLY</span>
+          </div>
+          <div class="set-form">
+            <label class="toggle-row">
+              <span class="toggle-copy">Enable LAN auto-discovery beacons (UDP 3349 multicast/broadcast)</span>
+              <span class="toggle"><input type="checkbox" id="flDiscovery"><span class="toggle-track"><span class="toggle-thumb"></span></span></span>
+            </label>
+            <label class="toggle-row">
+              <span class="toggle-copy">Enable OpenAI /v1/* smart routing across healthy LAN RAD peers</span>
+              <span class="toggle"><input type="checkbox" id="flRouting"><span class="toggle-track"><span class="toggle-thumb"></span></span></span>
+            </label>
+            <label class="toggle-row">
+              <span class="toggle-copy">Restrict peers to private RFC1918 LAN IPs only (SSRF guard)</span>
+              <span class="toggle"><input type="checkbox" id="flPrivateOnly" checked><span class="toggle-track"><span class="toggle-thumb"></span></span></span>
+            </label>
+            <label class="toggle-row">
+              <span class="toggle-copy">Require 256-bit HMAC-SHA3-256 Fleet Secret on LAN beacons</span>
+              <span class="toggle"><input type="checkbox" id="flRequireSecret"><span class="toggle-track"><span class="toggle-thumb"></span></span></span>
+            </label>
+            <form id="flSecretForm" class="set-form">
+              <label class="field-wide">Shared Post-Quantum LAN Fleet Secret (set identical secret on paired nodes)
+                <input id="flSecretInput" type="password" placeholder="Leave blank or click Generate 256-bit secret" autocomplete="off">
+              </label>
+              <div class="form-btns">
+                <button type="submit" class="btn-solid">Save secret</button>
+                <button type="button" class="btn-line" id="btnGenFleetSecret">Generate 256-bit secret</button>
+                <button type="button" class="btn-line" id="btnProbeFleet">Probe &amp; PQC Verify Peers</button>
+              </div>
+            </form>
+            <div class="kv-list">
+              <div class="kv-row"><span>Active Fleet Secret</span><strong id="flSecretStatus">Not set</strong></div>
+              <div class="kv-row"><span>Discovery Transport</span><strong>UDP 239.255.77.42:3349 + ML-KEM-1024 verify</strong></div>
+            </div>
+          </div>
+        </div>
+
+        <div class="sub-col">
+          <div class="sec-head">
+            <span class="sec-title">ADD LAN PEER MANUALLY</span>
+            <span class="sec-sub">Direct HTTP + ML-KEM-1024 verification</span>
+          </div>
+          <form id="flAddPeerForm" class="set-form">
+            <div class="field-grid">
+              <label>Peer label<input id="flPeerName" type="text" placeholder="e.g. 2x DGX Sparks, M5 Max"></label>
+              <label>API endpoint URL<input id="flPeerApiUrl" type="text" placeholder="http://192.168.1.149:8888"></label>
+              <label>Web UI URL (optional)<input id="flPeerUiUrl" type="text" placeholder="http://192.168.1.149:3342"></label>
+              <label>Peer API key (optional)<input id="flPeerApiKey" type="password" placeholder="Required if peer has key auth" autocomplete="off"></label>
+            </div>
+            <div class="form-btns">
+              <button type="submit" class="btn-solid" id="btnAddPeer">Add &amp; Verify Peer</button>
+            </div>
+          </form>
+        </div>
+      </div>
+
+      <div class="sec-block">
+        <div class="sec-head">
+          <span class="sec-title">DETECTED &amp; PAIRED LAN HARDWARE</span>
+          <span class="sec-sub" id="flPeerSummary">1 node online</span>
+        </div>
+        <div class="hw-gpus" id="fleetNodesGrid"></div>
+      </div>
+    </section>
+
     <section class="panel" id="tab-settings">
       <div class="sub-split">
         <div class="sub-col">
@@ -891,13 +969,19 @@
 
           <div class="sub-col">
             <div class="sec-head">
-              <span class="sec-title">WEB UI PASSWORD &amp; SECURITY</span>
+              <span class="sec-title">WEB UI PASSWORD &amp; POST-QUANTUM SECURITY</span>
               <span class="sec-pill sec-pill-open" id="secPwdBadge">NO PASSWORD</span>
             </div>
-            <div class="kv-list" style="margin-bottom:12px">
+            <div class="kv-list" style="margin-bottom:14px">
+              <div class="kv-row"><span>Post-Quantum KEM</span><strong class="c-mint" id="secPqcKem">ML-KEM-1024 (FIPS 203)</strong></div>
+              <div class="kv-row"><span>Server PQ Fingerprint</span><strong id="secPqcFp">--</strong></div>
+              <div class="kv-row"><span>Password KDF &amp; Keys</span><strong id="secPqcKdf">PBKDF2-HMAC-SHA3-512 (100k) · 256-bit</strong></div>
               <div class="kv-row"><span>Credential store</span><strong id="secStorePath">--</strong></div>
               <div class="kv-row"><span>Active UI sessions</span><strong id="secSessionCount">0</strong></div>
-              <div class="kv-row"><span>Key hashing</span><strong>PBKDF2-HMAC-SHA256 (50k)</strong></div>
+            </div>
+            <div class="form-btns" style="margin-bottom:14px">
+              <button type="button" class="btn-line" id="btnTestPqc">Verify ML-KEM-1024 Handshake</button>
+              <button type="button" class="btn-line" id="btnCopyPqcFp">Copy PQ Fingerprint</button>
             </div>
             <form id="secPwdForm" class="set-form">
               <label class="field-wide hidden" id="secCurPwdWrap">Current Web UI password

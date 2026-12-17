@@ -27,6 +27,7 @@ pub struct ServerState {
     pub model_name: String,
     pub model_path: String,
     pub security: Arc<SecurityManager>,
+    pub fleet: Arc<rad_http::FleetManager>,
     pub api_port: u16,
     pub ui_port: u16,
     pub max_ctx: usize,
@@ -148,14 +149,32 @@ async fn models_inner(st: Arc<ServerState>, headers: HeaderMap, allow_ui: bool) 
     if !authed {
         return unauthorized_response();
     }
+    let now = now_unix();
+    let mut data = vec![json!({
+        "id": st.model_name,
+        "object": "model",
+        "created": now,
+        "owned_by": "rad-cuda"
+    })];
+    if st.fleet.routing_enabled() {
+        for (remote_id, peer_name) in st.fleet.remote_models() {
+            let exists = data
+                .iter()
+                .any(|m| m.get("id").and_then(|v| v.as_str()).map(|s| s.eq_ignore_ascii_case(&remote_id)).unwrap_or(false));
+            if !exists {
+                data.push(json!({
+                    "id": remote_id,
+                    "object": "model",
+                    "created": now,
+                    "owned_by": format!("rad-fleet:{peer_name}"),
+                    "routed": true
+                }));
+            }
+        }
+    }
     Json(json!({
         "object": "list",
-        "data": [{
-            "id": st.model_name,
-            "object": "model",
-            "created": now_unix(),
-            "owned_by": "rad-cuda"
-        }]
+        "data": data
     }))
     .into_response()
 }
@@ -849,23 +868,23 @@ pub fn split_think_and_dsml(raw: &str) -> (Option<String>, String, Vec<Value>) {
 pub(crate) async fn chat_completions(
     State(st): State<Arc<ServerState>>,
     headers: HeaderMap,
-    Json(req): Json<ChatReq>,
+    body: axum::body::Bytes,
 ) -> Response {
-    chat_completions_inner(st, headers, req, false).await
+    chat_completions_inner(st, headers, body, false).await
 }
 
 pub(crate) async fn chat_completions_ui(
     State(st): State<Arc<ServerState>>,
     headers: HeaderMap,
-    Json(req): Json<ChatReq>,
+    body: axum::body::Bytes,
 ) -> Response {
-    chat_completions_inner(st, headers, req, true).await
+    chat_completions_inner(st, headers, body, true).await
 }
 
 async fn chat_completions_inner(
     st: Arc<ServerState>,
     headers: HeaderMap,
-    req: ChatReq,
+    body: axum::body::Bytes,
     allow_ui: bool,
 ) -> Response {
     let authed = if allow_ui {
@@ -876,6 +895,12 @@ async fn chat_completions_inner(
     if !authed {
         return unauthorized_response();
     }
+    let req: ChatReq = match serde_json::from_slice(&body) {
+        Ok(r) => r,
+        Err(e) => {
+            return (StatusCode::BAD_REQUEST, Json(json!({"error": format!("invalid request JSON: {e}")}))).into_response();
+        }
+    };
     let ui_cfg = st
         .ui_state
         .settings
@@ -883,6 +908,17 @@ async fn chat_completions_inner(
         .map(|g| g.clone())
         .unwrap_or_else(|_| crate::ui::Dsv41UiSettings::with_defaults(st.mtp_enabled));
     let model_id = req.model.unwrap_or_else(|| st.model_name.clone());
+    if let Some(peer) = st.fleet.select_peer_for_model(&model_id, &[st.model_name.clone()]) {
+        st.fleet.record_routed();
+        st.ui_state.push_log("info", "fleet", format!("Routed /v1/chat/completions ({model_id}) -> {}", peer.name));
+        return rad_http::proxy_post_json_to_peer(
+            peer,
+            "/v1/chat/completions".to_string(),
+            body.to_vec(),
+            rad_http::extract_auth_header(&headers),
+        )
+        .await;
+    }
     let default_max_tok = if ui_cfg.override_sampling || ui_cfg.force_override_all {
         ui_cfg.default_max_tokens
     } else {

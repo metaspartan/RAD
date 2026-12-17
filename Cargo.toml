@@ -4,6 +4,7 @@ members = [
     "crates/rad-http",
     "crates/rad-chat",
     "crates/rad-hip",
+    "crates/rad-tenstorrent",
     "crates/rad-gguf",
     "crates/rad-core",
     "crates/rad-image",

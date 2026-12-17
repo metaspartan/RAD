@@ -1,3 +1,8 @@
+use crate::pqc::{
+    hkdf_sha3_256, hmac_sha3_256, mlkem1024_decaps, mlkem1024_encaps_deterministic,
+    mlkem1024_keygen_deterministic, pbkdf2_hmac_sha3_512, pq_fingerprint, MLKEM1024_DK_BYTES,
+    MLKEM1024_EK_BYTES,
+};
 use axum::http::HeaderMap;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
@@ -8,7 +13,7 @@ use std::sync::{Mutex, RwLock};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 const SESSION_TTL_SECS: u64 = 86_400;
-const PBKDF2_ITERS: u32 = 50_000;
+const PBKDF2_SHA3_ITERS: u32 = 100_000;
 const MAX_LOGIN_FAILS: u32 = 5;
 const LOCKOUT_SECS: u64 = 30;
 
@@ -140,7 +145,7 @@ fn pbkdf2_hmac_sha256(password: &[u8], salt: &[u8], iters: u32) -> [u8; 32] {
     res
 }
 
-fn to_hex(bytes: &[u8]) -> String {
+pub fn to_hex(bytes: &[u8]) -> String {
     const HEX: &[u8; 16] = b"0123456789abcdef";
     let mut out = String::with_capacity(bytes.len() * 2);
     for &b in bytes {
@@ -150,7 +155,7 @@ fn to_hex(bytes: &[u8]) -> String {
     out
 }
 
-fn from_hex(s: &str) -> Option<Vec<u8>> {
+pub fn from_hex(s: &str) -> Option<Vec<u8>> {
     if (s.len() & 1) != 0 {
         return None;
     }
@@ -166,7 +171,7 @@ fn from_hex(s: &str) -> Option<Vec<u8>> {
 
 static RNG_COUNTER: AtomicU64 = AtomicU64::new(1);
 
-fn random_bytes(len: usize) -> Vec<u8> {
+pub fn random_bytes(len: usize) -> Vec<u8> {
     #[cfg(unix)]
     {
         use std::io::Read;
@@ -199,14 +204,14 @@ fn random_bytes(len: usize) -> Vec<u8> {
 }
 
 pub fn hash_password(password: &str) -> String {
-    let salt = random_bytes(16);
-    let dk = pbkdf2_hmac_sha256(password.as_bytes(), &salt, PBKDF2_ITERS);
-    format!("pbkdf2_sha256${PBKDF2_ITERS}${}${}", to_hex(&salt), to_hex(&dk))
+    let salt = random_bytes(32);
+    let dk = pbkdf2_hmac_sha3_512(password.as_bytes(), &salt, PBKDF2_SHA3_ITERS);
+    format!("pbkdf2_sha3_512${PBKDF2_SHA3_ITERS}${}${}", to_hex(&salt), to_hex(&dk))
 }
 
 pub fn verify_password(password: &str, stored: &str) -> bool {
     let parts: Vec<&str> = stored.split('$').collect();
-    if parts.len() != 4 || parts[0] != "pbkdf2_sha256" {
+    if parts.len() != 4 {
         return false;
     }
     let Ok(iters) = parts[1].parse::<u32>() else {
@@ -218,11 +223,26 @@ pub fn verify_password(password: &str, stored: &str) -> bool {
     let Some(expected) = from_hex(parts[3]) else {
         return false;
     };
-    if expected.len() != 32 || iters == 0 || iters > 500_000 {
+    if iters == 0 || iters > 500_000 {
         return false;
     }
-    let dk = pbkdf2_hmac_sha256(password.as_bytes(), &salt, iters);
-    ct_eq(&dk, &expected)
+    match parts[0] {
+        "pbkdf2_sha3_512" => {
+            if expected.len() != 64 {
+                return false;
+            }
+            let dk = pbkdf2_hmac_sha3_512(password.as_bytes(), &salt, iters);
+            ct_eq(&dk, &expected)
+        }
+        "pbkdf2_sha256" => {
+            if expected.len() != 32 {
+                return false;
+            }
+            let dk = pbkdf2_hmac_sha256(password.as_bytes(), &salt, iters);
+            ct_eq(&dk, &expected)
+        }
+        _ => false,
+    }
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -262,6 +282,10 @@ struct PersistedSecurity {
     require_api_key: bool,
     ui_password_hash: Option<String>,
     api_keys: Vec<ApiKeyEntry>,
+    #[serde(default)]
+    pqc_ek_hex: Option<String>,
+    #[serde(default)]
+    pqc_dk_hex: Option<String>,
 }
 
 #[derive(Default)]
@@ -275,6 +299,8 @@ struct SecurityInner {
     ui_password_hash: Option<String>,
     api_keys: Vec<ApiKeyEntry>,
     sessions: HashMap<String, u64>,
+    pqc_ek: Vec<u8>,
+    pqc_dk: Vec<u8>,
 }
 
 pub struct SecurityManager {
@@ -303,8 +329,16 @@ impl SecurityManager {
             .and_then(|p| fs::read_to_string(p).ok())
             .and_then(|s| serde_json::from_str::<PersistedSecurity>(&s).ok());
         let mut api_keys: Vec<ApiKeyEntry> = Vec::new();
+        let mut pqc_pair: Option<(Vec<u8>, Vec<u8>)> = None;
         let (require_api_key, ui_password_hash) = if let Some(ps) = persisted {
             api_keys = ps.api_keys;
+            if let (Some(ek_h), Some(dk_h)) = (ps.pqc_ek_hex.as_deref(), ps.pqc_dk_hex.as_deref()) {
+                if let (Some(ek), Some(dk)) = (from_hex(ek_h), from_hex(dk_h)) {
+                    if ek.len() == MLKEM1024_EK_BYTES && dk.len() == MLKEM1024_DK_BYTES {
+                        pqc_pair = Some((ek, dk));
+                    }
+                }
+            }
             for (idx, ck) in cli_keys.iter().enumerate() {
                 if !ck.trim().is_empty() && !api_keys.iter().any(|e| ct_eq(e.key.as_bytes(), ck.trim().as_bytes())) {
                     api_keys.push(ApiKeyEntry {
@@ -333,7 +367,17 @@ impl SecurityManager {
             }
             (!api_keys.is_empty(), None)
         };
-        Self {
+        let generated_pqc = pqc_pair.is_none();
+        let (pqc_ek, pqc_dk) = pqc_pair.unwrap_or_else(|| {
+            let d_v = random_bytes(32);
+            let z_v = random_bytes(32);
+            let mut d = [0u8; 32];
+            let mut z = [0u8; 32];
+            d.copy_from_slice(&d_v);
+            z.copy_from_slice(&z_v);
+            mlkem1024_keygen_deterministic(&d, &z)
+        });
+        let mgr = Self {
             ui_no_auth_flag,
             store_path,
             inner: RwLock::new(SecurityInner {
@@ -341,9 +385,17 @@ impl SecurityManager {
                 ui_password_hash,
                 api_keys,
                 sessions: HashMap::new(),
+                pqc_ek,
+                pqc_dk,
             }),
             rate_limit: Mutex::new(RateLimitState::default()),
+        };
+        if generated_pqc {
+            if let Ok(g) = mgr.inner.read() {
+                mgr.save_locked(&g);
+            }
         }
+        mgr
     }
 
     fn save_locked(&self, inner: &SecurityInner) {
@@ -357,6 +409,8 @@ impl SecurityManager {
             require_api_key: inner.require_api_key,
             ui_password_hash: inner.ui_password_hash.clone(),
             api_keys: inner.api_keys.clone(),
+            pqc_ek_hex: Some(to_hex(&inner.pqc_ek)),
+            pqc_dk_hex: Some(to_hex(&inner.pqc_dk)),
         };
         if let Ok(json_s) = serde_json::to_string_pretty(&payload) {
             let tmp = path.with_extension("json.tmp");
@@ -424,14 +478,14 @@ impl SecurityManager {
         if let Some(auth) = headers.get("authorization").and_then(|v| v.to_str().ok()) {
             if let Some(tok) = auth.strip_prefix("Bearer ").or_else(|| auth.strip_prefix("bearer ")) {
                 let t = tok.trim();
-                if t.starts_with("rad_sess_") {
+                if t.starts_with("rad_pqsess_") || t.starts_with("rad_sess_") {
                     return Some(t.to_string());
                 }
             }
         }
         if let Some(q) = query_key {
             let t = q.trim();
-            if t.starts_with("rad_sess_") {
+            if t.starts_with("rad_pqsess_") || t.starts_with("rad_sess_") {
                 return Some(t.to_string());
             }
         }
@@ -491,7 +545,7 @@ impl SecurityManager {
         let Some(tok) = provided.map(|s| s.trim()).filter(|s| !s.is_empty()) else {
             return false;
         };
-        if tok.starts_with("rad_sess_") {
+        if tok.starts_with("rad_pqsess_") || tok.starts_with("rad_sess_") {
             let now = now_unix();
             return g.sessions.get(tok).map(|&exp| exp > now).unwrap_or(false);
         }
@@ -567,8 +621,14 @@ impl SecurityManager {
             rl.fails = 0;
             rl.locked_until = 0;
         }
-        let tok = format!("rad_sess_{}", to_hex(&random_bytes(24)));
+        let tok = format!("rad_pqsess_{}", to_hex(&random_bytes(32)));
         if let Ok(mut g) = self.inner.write() {
+            if let Some(ref ph) = g.ui_password_hash {
+                if ph.starts_with("pbkdf2_sha256$") {
+                    g.ui_password_hash = Some(hash_password(secret));
+                    self.save_locked(&g);
+                }
+            }
             g.sessions.retain(|_, &mut exp| exp > now);
             g.sessions.insert(tok.clone(), now + SESSION_TTL_SECS);
         }
@@ -589,7 +649,7 @@ impl SecurityManager {
             return Err("password must be at least 4 characters".to_string());
         }
         let hashed = hash_password(trimmed);
-        let tok = format!("rad_sess_{}", to_hex(&random_bytes(24)));
+        let tok = format!("rad_pqsess_{}", to_hex(&random_bytes(32)));
         let now = now_unix();
         let mut g = self.inner.write().map_err(|_| "lock error".to_string())?;
         if let Some(ref existing) = g.ui_password_hash {
@@ -640,7 +700,7 @@ impl SecurityManager {
                 }
                 c.to_string()
             }
-            None => format!("rad_sk_{}", to_hex(&random_bytes(20))),
+            None => format!("rad_pqsk_{}", to_hex(&random_bytes(32))),
         };
         let id = format!("key-{}", to_hex(&random_bytes(6)));
         let entry = ApiKeyEntry {
@@ -689,6 +749,75 @@ impl SecurityManager {
         Ok(())
     }
 
+    pub fn pqc_fingerprint(&self) -> String {
+        self.inner
+            .read()
+            .map(|g| pq_fingerprint(&g.pqc_ek))
+            .unwrap_or_else(|_| "mlkem1024:unknown".to_string())
+    }
+
+    pub fn pqc_info_json(&self) -> serde_json::Value {
+        let Ok(g) = self.inner.read() else {
+            return serde_json::json!({});
+        };
+        serde_json::json!({
+            "suite": "NIST FIPS 203 ML-KEM-1024 + FIPS 202 SHA3-512",
+            "kem": "ML-KEM-1024",
+            "kdf": "PBKDF2-HMAC-SHA3-512 (100k)",
+            "hash": "SHA3-512 / SHAKE256",
+            "security_level": "NIST Level 5 (256-bit PQ)",
+            "key_bits": 256,
+            "ek_bytes": g.pqc_ek.len(),
+            "fingerprint": pq_fingerprint(&g.pqc_ek),
+            "ek_hex": to_hex(&g.pqc_ek),
+        })
+    }
+
+    pub fn pqc_decapsulate(&self, ciphertext_hex: &str, client_nonce: &str) -> Result<serde_json::Value, String> {
+        let ct = from_hex(ciphertext_hex.trim()).ok_or_else(|| "invalid hex ciphertext".to_string())?;
+        let (ss, fp) = {
+            let g = self.inner.read().map_err(|_| "lock error".to_string())?;
+            let ss = mlkem1024_decaps(&g.pqc_dk, &ct)?;
+            (ss, pq_fingerprint(&g.pqc_ek))
+        };
+        let derived = hkdf_sha3_256(&ss, client_nonce.as_bytes(), b"rad-mlkem1024-handshake-v1");
+        let proof = hmac_sha3_256(&derived, b"rad-pqc-verified");
+        Ok(serde_json::json!({
+            "ok": true,
+            "kem": "ML-KEM-1024",
+            "fingerprint": fp,
+            "proof_sha3": to_hex(&proof),
+        }))
+    }
+
+    pub fn pqc_self_test(&self) -> Result<serde_json::Value, String> {
+        let t0 = std::time::Instant::now();
+        let (ek, dk, fp) = {
+            let g = self.inner.read().map_err(|_| "lock error".to_string())?;
+            (g.pqc_ek.clone(), g.pqc_dk.clone(), pq_fingerprint(&g.pqc_ek))
+        };
+        let m_v = random_bytes(32);
+        let mut m = [0u8; 32];
+        m.copy_from_slice(&m_v);
+        let (ss_enc, ct) = mlkem1024_encaps_deterministic(&ek, &m)?;
+        let ss_dec = mlkem1024_decaps(&dk, &ct)?;
+        if !ct_eq(&ss_enc, &ss_dec) {
+            return Err("ML-KEM-1024 shared secret mismatch".to_string());
+        }
+        let elapsed_ms = t0.elapsed().as_secs_f64() * 1000.0;
+        let session_hash = hmac_sha3_256(&ss_dec, b"rad-self-test");
+        Ok(serde_json::json!({
+            "ok": true,
+            "kem": "ML-KEM-1024 (FIPS 203)",
+            "fingerprint": fp,
+            "ek_bytes": ek.len(),
+            "ct_bytes": ct.len(),
+            "shared_secret_bits": 256,
+            "elapsed_ms": elapsed_ms,
+            "verify_tag": to_hex(&session_hash[..8]),
+        }))
+    }
+
     pub fn snapshot_json(&self) -> serde_json::Value {
         let Ok(g) = self.inner.read() else {
             return serde_json::json!({});
@@ -718,6 +847,15 @@ impl SecurityManager {
             "ui_no_auth_flag": self.ui_no_auth_flag,
             "active_sessions": active_sessions,
             "store_path": self.store_path.as_ref().map(|p| p.to_string_lossy().into_owned()),
+            "pqc": {
+                "suite": "ML-KEM-1024 + SHA3-512",
+                "kem": "ML-KEM-1024 (FIPS 203)",
+                "kdf": "PBKDF2-HMAC-SHA3-512 (100k)",
+                "hash": "SHA3-512 / SHAKE256",
+                "security_level": "NIST Level 5 (256-bit PQ)",
+                "key_bits": 256,
+                "fingerprint": pq_fingerprint(&g.pqc_ek),
+            },
             "keys": keys,
         })
     }
@@ -751,10 +889,10 @@ mod tests {
 
         assert!(mgr.login("wrongpass").is_err());
         let tok2 = mgr.login("supersecret123").unwrap();
-        assert!(tok2.starts_with("rad_sess_"));
+        assert!(tok2.starts_with("rad_pqsess_"));
 
         let created = mgr.create_key("Cybara", None).unwrap();
-        assert!(created.key.starts_with("rad_sk_"));
+        assert!(created.key.starts_with("rad_pqsk_"));
         mgr.set_require_api_key(true);
         let mut api_h = HeaderMap::new();
         assert!(!mgr.check_api_headers(&api_h));
@@ -769,7 +907,12 @@ mod tests {
         mgr.toggle_key(&created.id, true).unwrap();
         assert!(mgr.check_api_headers(&api_h));
 
+        let fp_before = mgr.pqc_fingerprint();
+        let st = mgr.pqc_self_test().unwrap();
+        assert_eq!(st["ok"], serde_json::json!(true));
+
         let reloaded = SecurityManager::load_or_init(vec![], true, Some(tmp.clone()));
+        assert_eq!(reloaded.pqc_fingerprint(), fp_before);
         assert!(reloaded.has_ui_password());
         assert!(reloaded.require_api_key());
         assert!(reloaded.check_api_headers(&api_h));

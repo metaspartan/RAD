@@ -282,6 +282,22 @@ pub(crate) async fn models(State(st): State<Arc<AppState>>, headers: HeaderMap) 
             }
         }));
     }
+    if st.fleet.routing_enabled() {
+        for (remote_id, peer_name) in st.fleet.remote_models() {
+            let exists = list
+                .iter()
+                .any(|m| m.get("id").and_then(|v| v.as_str()).map(|s| s.eq_ignore_ascii_case(&remote_id)).unwrap_or(false));
+            if !exists {
+                list.push(json!({
+                    "id": remote_id,
+                    "object": "model",
+                    "created": now,
+                    "owned_by": format!("rad-fleet:{peer_name}"),
+                    "routed": true
+                }));
+            }
+        }
+    }
     Json(json!({
         "object": "list",
         "data": list
@@ -292,13 +308,30 @@ pub(crate) async fn models(State(st): State<Arc<AppState>>, headers: HeaderMap) 
 pub(crate) async fn chat_completions(
     State(st): State<Arc<AppState>>,
     headers: HeaderMap,
-    Json(req): Json<ChatRequest>,
+    body: axum::body::Bytes,
 ) -> Response {
     if !st.security.check_api_headers(&headers) {
         return (StatusCode::UNAUTHORIZED, Json(json!({"error":"unauthorized"}))).into_response();
     }
+    let req: ChatRequest = match serde_json::from_slice(&body) {
+        Ok(r) => r,
+        Err(e) => {
+            return (StatusCode::BAD_REQUEST, Json(json!({"error": format!("invalid request JSON: {e}")}))).into_response();
+        }
+    };
     let ui_cfg = st.ui.get_settings();
     let model_id = req.model.unwrap_or_else(|| st.model_name.clone());
+    if let Some(peer) = st.fleet.select_peer_for_model(&model_id, &[st.model_name.clone()]) {
+        st.fleet.record_routed();
+        st.ui.push_log("info", "fleet", format!("Routed /v1/chat/completions ({model_id}) -> {}", peer.name));
+        return rad_http::proxy_post_json_to_peer(
+            peer,
+            "/v1/chat/completions".to_string(),
+            body.to_vec(),
+            rad_http::extract_auth_header(&headers),
+        )
+        .await;
+    }
     let def_max = if ui_cfg.override_sampling { ui_cfg.default_max_tokens } else { 4096 };
     let max_tokens = req.max_tokens.or(req.max_completion_tokens).unwrap_or(def_max).min(16384);
     let def_think = if ui_cfg.override_sampling { ui_cfg.default_thinking } else { false };

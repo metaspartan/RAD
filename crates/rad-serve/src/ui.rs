@@ -254,6 +254,7 @@ fn build_snapshot_json(st: &AppState, do_tick: bool) -> serde_json::Value {
         "hardware": hw_val,
         "settings": st.ui.get_settings(),
         "security": st.security.snapshot_json(),
+        "fleet": st.fleet.snapshot_json(),
         "dojo_jobs": st.ui.list_dojo_jobs(),
         "train_jobs": st.ui.list_train_jobs(),
     })
@@ -1033,10 +1034,63 @@ async fn ui_train_jobs(
 
 pub(crate) fn spawn_ui_sampler(st: Arc<AppState>) {
     tokio::spawn(async move {
+        let mut tick_n: u64 = 0;
         loop {
             let active = st.metrics.requests_active.load(Ordering::Relaxed);
             let busy = active > 0 || st.ui.is_busy();
-            let _ = st.ui.sample_tick(active);
+            let hw = st.ui.sample_tick(active);
+            if tick_n % 3 == 0 {
+                let mut v_used = 0u64;
+                let mut v_tot = 0u64;
+                for g in &hw.gpus {
+                    v_used = v_used.saturating_add(g.vram_used_bytes);
+                    v_tot = v_tot.saturating_add(g.vram_total_bytes);
+                }
+                let gsum = if hw.gpus.len() > 1 {
+                    format!("{}x {}", hw.gpus.len(), hw.gpus[0].name)
+                } else {
+                    hw.gpus.first().map(|g| g.name.clone()).unwrap_or_else(|| "CPU".to_string())
+                };
+                let mut local_models = Vec::new();
+                if !st.workers.is_empty() {
+                    local_models.push(st.model_name.clone());
+                }
+                if let Some(ref iw) = st.image_worker {
+                    local_models.push(iw.model_id.clone());
+                }
+                if let Some(ref aw) = st.audio_worker {
+                    local_models.push(aw.model_id.clone());
+                }
+                if let Some(ref vw) = st.video_worker {
+                    local_models.push(vw.model_id.clone());
+                }
+                if let Some(ref m3) = st.mesh3d_worker {
+                    local_models.push(m3.model_id.clone());
+                }
+                let (_, _, _, _, _, sum) = st.ui.snapshot_parts();
+                let node_name = std::env::var("HOSTNAME")
+                    .or_else(|_| std::env::var("COMPUTERNAME"))
+                    .unwrap_or_else(|_| format!("rad-{}", st.port));
+                st.fleet.update_local(rad_http::LocalNodeInfo {
+                    node_id: String::new(),
+                    name: node_name,
+                    host: String::new(),
+                    api_port: st.port,
+                    ui_port: st.ui.ui_port,
+                    backend: hw.backend.clone(),
+                    gpu_count: hw.gpus.len().max(1),
+                    gpu_summary: gsum,
+                    vram_used_bytes: v_used,
+                    vram_total_bytes: v_tot,
+                    models: local_models,
+                    active_reqs: active.max(0) as u64,
+                    decode_tps: sum.get("display_decode_tps").and_then(|v| v.as_f64()).unwrap_or(0.0),
+                    prefill_tps: sum.get("last_prefill_tps").and_then(|v| v.as_f64()).unwrap_or(0.0),
+                    pqc_fingerprint: st.security.pqc_fingerprint(),
+                    open_endpoint: !st.security.require_api_key(),
+                });
+            }
+            tick_n = tick_n.wrapping_add(1);
             let sleep_ms = if busy { 250 } else { 1000 };
             tokio::time::sleep(Duration::from_millis(sleep_ms)).await;
         }
@@ -1264,6 +1318,163 @@ async fn ui_security_clear_password(
     }
 }
 
+#[derive(Deserialize)]
+struct PqcHandshakeReq {
+    ciphertext_hex: String,
+    #[serde(default)]
+    client_nonce: String,
+}
+
+#[derive(Deserialize)]
+struct FleetConfigReq {
+    #[serde(default)]
+    discovery_enabled: Option<bool>,
+    #[serde(default)]
+    routing_enabled: Option<bool>,
+    #[serde(default)]
+    require_fleet_secret: Option<bool>,
+    #[serde(default)]
+    allow_private_lan_only: Option<bool>,
+    #[serde(default)]
+    fleet_secret: Option<String>,
+    #[serde(default)]
+    generate_secret: bool,
+}
+
+#[derive(Deserialize)]
+struct FleetAddPeerReq {
+    #[serde(default)]
+    name: String,
+    api_url: String,
+    #[serde(default)]
+    ui_url: Option<String>,
+    #[serde(default)]
+    api_key: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct FleetRemovePeerReq {
+    id: String,
+}
+
+async fn ui_security_pqc_info(State(st): State<Arc<AppState>>) -> Response {
+    Json(st.security.pqc_info_json()).into_response()
+}
+
+async fn ui_security_pqc_handshake(
+    State(st): State<Arc<AppState>>,
+    Json(req): Json<PqcHandshakeReq>,
+) -> Response {
+    match st.security.pqc_decapsulate(&req.ciphertext_hex, &req.client_nonce) {
+        Ok(val) => Json(val).into_response(),
+        Err(e) => (StatusCode::BAD_REQUEST, Json(json!({"ok": false, "error": e}))).into_response(),
+    }
+}
+
+async fn ui_security_pqc_selftest(
+    State(st): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Query(q): Query<UiAuthQuery>,
+) -> Response {
+    if !check_ui_auth(&headers, q.api_key.as_deref(), &st) {
+        return (StatusCode::UNAUTHORIZED, Json(json!({"error": "unauthorized"}))).into_response();
+    }
+    match st.security.pqc_self_test() {
+        Ok(val) => {
+            st.ui.push_log("info", "security", format!("ML-KEM-1024 post-quantum self-test verified ({})", st.security.pqc_fingerprint()));
+            Json(val).into_response()
+        }
+        Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({"ok": false, "error": e}))).into_response(),
+    }
+}
+
+async fn ui_fleet_get(
+    State(st): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Query(q): Query<UiAuthQuery>,
+) -> Response {
+    if !check_ui_auth(&headers, q.api_key.as_deref(), &st) {
+        return (StatusCode::UNAUTHORIZED, Json(json!({"error": "unauthorized"}))).into_response();
+    }
+    Json(st.fleet.snapshot_json()).into_response()
+}
+
+async fn ui_fleet_config(
+    State(st): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Query(q): Query<UiAuthQuery>,
+    Json(req): Json<FleetConfigReq>,
+) -> Response {
+    if !check_ui_auth(&headers, q.api_key.as_deref(), &st) {
+        return (StatusCode::UNAUTHORIZED, Json(json!({"error": "unauthorized"}))).into_response();
+    }
+    let snap = st.fleet.update_config(
+        req.discovery_enabled,
+        req.routing_enabled,
+        req.require_fleet_secret,
+        req.allow_private_lan_only,
+        req.fleet_secret,
+        req.generate_secret,
+    );
+    st.ui.push_log("info", "fleet", "Updated LAN Fleet discovery & routing policy");
+    Json(json!({"ok": true, "fleet": snap})).into_response()
+}
+
+async fn ui_fleet_add_peer(
+    State(st): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Query(q): Query<UiAuthQuery>,
+    Json(req): Json<FleetAddPeerReq>,
+) -> Response {
+    if !check_ui_auth(&headers, q.api_key.as_deref(), &st) {
+        return (StatusCode::UNAUTHORIZED, Json(json!({"error": "unauthorized"}))).into_response();
+    }
+    let fleet = st.fleet.clone();
+    let res = tokio::task::spawn_blocking(move || {
+        fleet.add_manual_peer(req.name, req.api_url, req.ui_url, req.api_key)
+    })
+    .await;
+    match res {
+        Ok(Ok(snap)) => {
+            st.ui.push_log("info", "fleet", "Added manual LAN Fleet peer");
+            Json(json!({"ok": true, "fleet": snap})).into_response()
+        }
+        Ok(Err(e)) => (StatusCode::BAD_REQUEST, Json(json!({"ok": false, "error": e}))).into_response(),
+        Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({"ok": false, "error": format!("{e}")}))).into_response(),
+    }
+}
+
+async fn ui_fleet_remove_peer(
+    State(st): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Query(q): Query<UiAuthQuery>,
+    Json(req): Json<FleetRemovePeerReq>,
+) -> Response {
+    if !check_ui_auth(&headers, q.api_key.as_deref(), &st) {
+        return (StatusCode::UNAUTHORIZED, Json(json!({"error": "unauthorized"}))).into_response();
+    }
+    match st.fleet.remove_peer(&req.id) {
+        Ok(snap) => {
+            st.ui.push_log("warn", "fleet", format!("Removed LAN Fleet peer {}", req.id));
+            Json(json!({"ok": true, "fleet": snap})).into_response()
+        }
+        Err(e) => (StatusCode::BAD_REQUEST, Json(json!({"ok": false, "error": e}))).into_response(),
+    }
+}
+
+async fn ui_fleet_probe(
+    State(st): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Query(q): Query<UiAuthQuery>,
+) -> Response {
+    if !check_ui_auth(&headers, q.api_key.as_deref(), &st) {
+        return (StatusCode::UNAUTHORIZED, Json(json!({"error": "unauthorized"}))).into_response();
+    }
+    let fleet = st.fleet.clone();
+    let _ = tokio::task::spawn_blocking(move || fleet.probe_all_peers()).await;
+    Json(json!({"ok": true, "fleet": st.fleet.snapshot_json()})).into_response()
+}
+
 async fn ui_no_auth_mw(
     State(st): State<Arc<AppState>>,
     mut req: axum::extract::Request,
@@ -1316,6 +1527,14 @@ pub(crate) fn build_ui_router(state: Arc<AppState>) -> Router {
         .route("/api/ui/security/keys/revoke", post(ui_security_revoke_key))
         .route("/api/ui/security/password", post(ui_security_set_password))
         .route("/api/ui/security/password/clear", post(ui_security_clear_password))
+        .route("/api/ui/security/pqc", get(ui_security_pqc_info))
+        .route("/api/ui/security/pqc/handshake", post(ui_security_pqc_handshake))
+        .route("/api/ui/security/pqc/selftest", post(ui_security_pqc_selftest))
+        .route("/api/ui/fleet", get(ui_fleet_get))
+        .route("/api/ui/fleet/config", post(ui_fleet_config))
+        .route("/api/ui/fleet/peers/add", post(ui_fleet_add_peer))
+        .route("/api/ui/fleet/peers/remove", post(ui_fleet_remove_peer))
+        .route("/api/ui/fleet/probe", post(ui_fleet_probe))
         .route("/health", get(health))
         .route("/v1/models", get(models))
         .route("/v1/chat/completions", post(chat_completions))

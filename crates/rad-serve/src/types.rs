@@ -344,6 +344,7 @@ pub(crate) struct AppState {
     pub(crate) metrics: Arc<metrics::Metrics>,
     pub(crate) ui: Arc<crate::ui_state::UiTelemetry>,
     pub(crate) security: Arc<rad_http::SecurityManager>,
+    pub(crate) fleet: Arc<rad_http::FleetManager>,
     pub(crate) metrics_auth: bool,
     pub(crate) spec_enabled: bool,
     pub(crate) spec_mode: &'static str,

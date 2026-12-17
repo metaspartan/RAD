@@ -696,11 +696,27 @@ fn run_serve(cli: &Cli, mut comm: Tp2Comm) -> Result<()> {
         cli.ui_no_auth,
         rad_http::SecurityManager::default_store_path(cli.port),
     ));
+    let host_label = std::env::var("HOSTNAME").unwrap_or_else(|_| {
+        if world_size > 1 {
+            format!("dgx-spark-tp{world_size}")
+        } else {
+            format!("dgx-spark-{}", cli.port)
+        }
+    });
+    let fleet = rad_http::FleetManager::load_or_init(
+        host_label,
+        cli.port,
+        if ui_enabled { ui_port } else { 0 },
+        "CUDA (Blackwell GB10)".to_string(),
+        security.pqc_fingerprint(),
+        rad_http::FleetManager::default_store_path(cli.port),
+    );
     let ui_state = Arc::new(ui::Dsv41UiState::new(mtp_enabled, cli.max_ctx));
     let state = Arc::new(ServerState {
         model_name: cli.name.clone(),
         model_path: cli.model.display().to_string(),
         security,
+        fleet,
         api_port: cli.port,
         ui_port,
         max_ctx: cli.max_ctx,

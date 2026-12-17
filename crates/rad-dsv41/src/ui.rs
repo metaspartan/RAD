@@ -402,8 +402,48 @@ pub fn spawn_hw_poller(st: Arc<ServerState>) {
             let active = st.metrics.requests_active.load(Ordering::Relaxed).max(0) as u64;
             let gen_tot = st.metrics.generated_tokens.load(Ordering::Relaxed);
             let dec_us = st.metrics.decode_us_sum.load(Ordering::Relaxed);
+            let prompt_tot = st.metrics.prompt_tokens.load(Ordering::Relaxed);
+            let ttft_us = st.metrics.ttft_us_sum.load(Ordering::Relaxed);
             let dec_tps = if dec_us > 0 { gen_tot as f64 / (dec_us as f64 / 1e6) } else { 0.0 };
-            let gpu_pct = nodes.first().map(|n| n.gpu_util_pct).unwrap_or(0.0);
+            let pp_tps = if ttft_us > 0 { prompt_tot as f64 / (ttft_us as f64 / 1e6) } else { 0.0 };
+            let comb_used: u64 = nodes.iter().map(|n| n.vram_used_bytes).sum();
+            let comb_tot: u64 = nodes.iter().map(|n| n.vram_total_bytes).sum();
+            let gname0 = nodes.first().map(|n| n.gpu_name.as_str()).unwrap_or("NVIDIA GB10");
+            let gsum = if nodes.len() > 1 {
+                format!("{}x {} (TP={})", nodes.len(), gname0, st.world_size)
+            } else {
+                gname0.to_string()
+            };
+            let node_name = std::env::var("HOSTNAME").unwrap_or_else(|_| {
+                if st.world_size > 1 {
+                    format!("dgx-spark-tp{}", st.world_size)
+                } else {
+                    format!("dgx-spark-{}", st.api_port)
+                }
+            });
+            st.fleet.update_local(rad_http::LocalNodeInfo {
+                node_id: String::new(),
+                name: node_name,
+                host: String::new(),
+                api_port: st.api_port,
+                ui_port: st.ui_port,
+                backend: "CUDA (Blackwell GB10)".to_string(),
+                gpu_count: nodes.len().max(st.world_size),
+                gpu_summary: gsum,
+                vram_used_bytes: comb_used,
+                vram_total_bytes: comb_tot,
+                models: vec![st.model_name.clone()],
+                active_reqs: active,
+                decode_tps: dec_tps,
+                prefill_tps: pp_tps,
+                pqc_fingerprint: st.security.pqc_fingerprint(),
+                open_endpoint: !st.security.require_api_key(),
+            });
+            let gpu_pct = if !nodes.is_empty() {
+                nodes.iter().map(|n| n.gpu_util_pct).sum::<f32>() / nodes.len() as f32
+            } else {
+                0.0
+            };
             let pt = json!({
                 "ts_unix": now_unix(),
                 "decode_tps": if active > 0 { dec_tps } else { 0.0 },
@@ -559,11 +599,29 @@ fn build_snapshot(st: &ServerState) -> Value {
         })]
     };
     let cluster = if st.world_size > 1 || hw.nodes.len() > 1 {
+        let comb_vram_used: u64 = hw.nodes.iter().map(|n| n.vram_used_bytes).sum();
+        let comb_vram_total: u64 = hw.nodes.iter().map(|n| n.vram_total_bytes).sum();
+        let comb_ram_used: u64 = hw.nodes.iter().map(|n| n.ram_used_bytes).sum();
+        let comb_ram_total: u64 = hw.nodes.iter().map(|n| n.ram_total_bytes).sum();
+        let avg_util: f32 = if !hw.nodes.is_empty() {
+            hw.nodes.iter().map(|n| n.gpu_util_pct).sum::<f32>() / hw.nodes.len() as f32
+        } else {
+            0.0
+        };
+        let comb_power: f32 = hw.nodes.iter().filter_map(|n| n.power_w).sum();
+        let max_temp: Option<f32> = hw.nodes.iter().filter_map(|n| n.temp_c).reduce(f32::max);
         json!({
             "enabled": true,
             "world_size": st.world_size.max(hw.nodes.len()),
             "topology": format!("TP={} · {}x NVIDIA DGX Spark", st.world_size, st.world_size),
             "interconnect": if hw.rdma_summary.is_empty() { "Dual-Rail ConnectX-7 200GbE RoCE v2 RDMA".to_string() } else { hw.rdma_summary.clone() },
+            "combined_vram_used_bytes": comb_vram_used,
+            "combined_vram_total_bytes": comb_vram_total,
+            "combined_ram_used_bytes": comb_ram_used,
+            "combined_ram_total_bytes": comb_ram_total,
+            "avg_gpu_util_pct": avg_util,
+            "combined_power_w": if comb_power > 0.0 { json!(comb_power) } else { Value::Null },
+            "max_temp_c": max_temp,
             "nodes": hw.nodes,
         })
     } else {
@@ -707,6 +765,7 @@ fn build_snapshot(st: &ServerState) -> Value {
         },
         "settings": settings,
         "security": st.security.snapshot_json(),
+        "fleet": st.fleet.snapshot_json(),
         "dojo_jobs": dojo_jobs,
         "train_jobs": train_jobs,
     })
@@ -1727,6 +1786,163 @@ async fn ui_security_clear_password(
     }
 }
 
+#[derive(Deserialize)]
+struct PqcHandshakeReq {
+    ciphertext_hex: String,
+    #[serde(default)]
+    client_nonce: String,
+}
+
+#[derive(Deserialize)]
+struct FleetConfigReq {
+    #[serde(default)]
+    discovery_enabled: Option<bool>,
+    #[serde(default)]
+    routing_enabled: Option<bool>,
+    #[serde(default)]
+    require_fleet_secret: Option<bool>,
+    #[serde(default)]
+    allow_private_lan_only: Option<bool>,
+    #[serde(default)]
+    fleet_secret: Option<String>,
+    #[serde(default)]
+    generate_secret: bool,
+}
+
+#[derive(Deserialize)]
+struct FleetAddPeerReq {
+    #[serde(default)]
+    name: String,
+    api_url: String,
+    #[serde(default)]
+    ui_url: Option<String>,
+    #[serde(default)]
+    api_key: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct FleetRemovePeerReq {
+    id: String,
+}
+
+async fn ui_security_pqc_info(State(st): State<Arc<ServerState>>) -> Response {
+    Json(st.security.pqc_info_json()).into_response()
+}
+
+async fn ui_security_pqc_handshake(
+    State(st): State<Arc<ServerState>>,
+    Json(req): Json<PqcHandshakeReq>,
+) -> Response {
+    match st.security.pqc_decapsulate(&req.ciphertext_hex, &req.client_nonce) {
+        Ok(val) => Json(val).into_response(),
+        Err(e) => (StatusCode::BAD_REQUEST, Json(json!({"ok": false, "error": e}))).into_response(),
+    }
+}
+
+async fn ui_security_pqc_selftest(
+    State(st): State<Arc<ServerState>>,
+    headers: HeaderMap,
+    Query(q): Query<UiAuthQuery>,
+) -> Response {
+    if !check_ui_auth(&headers, q.api_key.as_deref(), &st) {
+        return (StatusCode::UNAUTHORIZED, Json(json!({"error": "unauthorized"}))).into_response();
+    }
+    match st.security.pqc_self_test() {
+        Ok(val) => {
+            st.ui_state.push_log("info", "security", format!("ML-KEM-1024 post-quantum self-test verified ({})", st.security.pqc_fingerprint()));
+            Json(val).into_response()
+        }
+        Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({"ok": false, "error": e}))).into_response(),
+    }
+}
+
+async fn ui_fleet_get(
+    State(st): State<Arc<ServerState>>,
+    headers: HeaderMap,
+    Query(q): Query<UiAuthQuery>,
+) -> Response {
+    if !check_ui_auth(&headers, q.api_key.as_deref(), &st) {
+        return (StatusCode::UNAUTHORIZED, Json(json!({"error": "unauthorized"}))).into_response();
+    }
+    Json(st.fleet.snapshot_json()).into_response()
+}
+
+async fn ui_fleet_config(
+    State(st): State<Arc<ServerState>>,
+    headers: HeaderMap,
+    Query(q): Query<UiAuthQuery>,
+    Json(req): Json<FleetConfigReq>,
+) -> Response {
+    if !check_ui_auth(&headers, q.api_key.as_deref(), &st) {
+        return (StatusCode::UNAUTHORIZED, Json(json!({"error": "unauthorized"}))).into_response();
+    }
+    let snap = st.fleet.update_config(
+        req.discovery_enabled,
+        req.routing_enabled,
+        req.require_fleet_secret,
+        req.allow_private_lan_only,
+        req.fleet_secret,
+        req.generate_secret,
+    );
+    st.ui_state.push_log("info", "fleet", "Updated LAN Fleet discovery & routing policy".to_string());
+    Json(json!({"ok": true, "fleet": snap})).into_response()
+}
+
+async fn ui_fleet_add_peer(
+    State(st): State<Arc<ServerState>>,
+    headers: HeaderMap,
+    Query(q): Query<UiAuthQuery>,
+    Json(req): Json<FleetAddPeerReq>,
+) -> Response {
+    if !check_ui_auth(&headers, q.api_key.as_deref(), &st) {
+        return (StatusCode::UNAUTHORIZED, Json(json!({"error": "unauthorized"}))).into_response();
+    }
+    let fleet = st.fleet.clone();
+    let res = tokio::task::spawn_blocking(move || {
+        fleet.add_manual_peer(req.name, req.api_url, req.ui_url, req.api_key)
+    })
+    .await;
+    match res {
+        Ok(Ok(snap)) => {
+            st.ui_state.push_log("info", "fleet", "Added manual LAN Fleet peer".to_string());
+            Json(json!({"ok": true, "fleet": snap})).into_response()
+        }
+        Ok(Err(e)) => (StatusCode::BAD_REQUEST, Json(json!({"ok": false, "error": e}))).into_response(),
+        Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({"ok": false, "error": format!("{e}")}))).into_response(),
+    }
+}
+
+async fn ui_fleet_remove_peer(
+    State(st): State<Arc<ServerState>>,
+    headers: HeaderMap,
+    Query(q): Query<UiAuthQuery>,
+    Json(req): Json<FleetRemovePeerReq>,
+) -> Response {
+    if !check_ui_auth(&headers, q.api_key.as_deref(), &st) {
+        return (StatusCode::UNAUTHORIZED, Json(json!({"error": "unauthorized"}))).into_response();
+    }
+    match st.fleet.remove_peer(&req.id) {
+        Ok(snap) => {
+            st.ui_state.push_log("warn", "fleet", format!("Removed LAN Fleet peer {}", req.id));
+            Json(json!({"ok": true, "fleet": snap})).into_response()
+        }
+        Err(e) => (StatusCode::BAD_REQUEST, Json(json!({"ok": false, "error": e}))).into_response(),
+    }
+}
+
+async fn ui_fleet_probe(
+    State(st): State<Arc<ServerState>>,
+    headers: HeaderMap,
+    Query(q): Query<UiAuthQuery>,
+) -> Response {
+    if !check_ui_auth(&headers, q.api_key.as_deref(), &st) {
+        return (StatusCode::UNAUTHORIZED, Json(json!({"error": "unauthorized"}))).into_response();
+    }
+    let fleet = st.fleet.clone();
+    let _ = tokio::task::spawn_blocking(move || fleet.probe_all_peers()).await;
+    Json(json!({"ok": true, "fleet": st.fleet.snapshot_json()})).into_response()
+}
+
 pub fn build_ui_router(state: Arc<ServerState>) -> Router {
     apply_common_layers(
         Router::new()
@@ -1759,6 +1975,14 @@ pub fn build_ui_router(state: Arc<ServerState>) -> Router {
             .route("/api/ui/security/keys/revoke", post(ui_security_revoke_key))
             .route("/api/ui/security/password", post(ui_security_set_password))
             .route("/api/ui/security/password/clear", post(ui_security_clear_password))
+            .route("/api/ui/security/pqc", get(ui_security_pqc_info))
+            .route("/api/ui/security/pqc/handshake", post(ui_security_pqc_handshake))
+            .route("/api/ui/security/pqc/selftest", post(ui_security_pqc_selftest))
+            .route("/api/ui/fleet", get(ui_fleet_get))
+            .route("/api/ui/fleet/config", post(ui_fleet_config))
+            .route("/api/ui/fleet/peers/add", post(ui_fleet_add_peer))
+            .route("/api/ui/fleet/peers/remove", post(ui_fleet_remove_peer))
+            .route("/api/ui/fleet/probe", post(ui_fleet_probe))
             .route("/health", get(health))
             .route("/v1/models", get(models_ui))
             .route("/v1/chat/completions", post(chat_completions_ui)),

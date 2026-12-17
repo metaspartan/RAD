@@ -753,7 +753,41 @@
       }
     }
 
-    if (gpu0) {
+    const cl = hw.cluster;
+    const gpusAll = hw.gpus || [];
+    if (cl && cl.enabled && cl.nodes && cl.nodes.length > 1) {
+      const usedB = cl.combined_vram_used_bytes || cl.nodes.reduce((a, n) => a + (n.vram_used_bytes || 0), 0);
+      const totB = cl.combined_vram_total_bytes || cl.nodes.reduce((a, n) => a + (n.vram_total_bytes || 0), 0);
+      const avgU = cl.avg_gpu_util_pct != null
+        ? cl.avg_gpu_util_pct
+        : cl.nodes.reduce((a, n) => a + (n.gpu_util_pct || 0), 0) / cl.nodes.length;
+      const maxT = cl.max_temp_c != null
+        ? cl.max_temp_c
+        : cl.nodes.reduce((m, n) => (n.temp_c != null && (m == null || n.temp_c > m) ? n.temp_c : m), null);
+      const totP = cl.combined_power_w != null
+        ? cl.combined_power_w
+        : cl.nodes.reduce((a, n) => a + (n.power_w || 0), 0);
+      const baseName = (cl.nodes[0] && cl.nodes[0].gpu_name) || (gpu0 && gpu0.name) || 'GPU';
+      $('gpuShortName').textContent = cl.nodes.length + 'x ' + baseName + ' · TP=' + (cl.world_size || cl.nodes.length);
+      $('vramSummary').textContent = (usedB / (1024 ** 3)).toFixed(1) + ' / ' + (totB / (1024 ** 3)).toFixed(1) + ' GB';
+      $('vramSummary').title = cl.nodes.map((n) => 'Rank ' + n.rank + ': ' + ((n.vram_used_bytes || 0) / (1024 ** 3)).toFixed(1) + '/' + ((n.vram_total_bytes || 0) / (1024 ** 3)).toFixed(1) + ' GB').join(' · ');
+      $('msGpu').textContent = Math.round(avgU || 0) + '%';
+      const tStr = maxT != null ? Math.round(maxT) + 'C' : '--';
+      const pStr = totP > 0 ? Math.round(totP) + 'W' : '--';
+      $('msThermal').textContent = tStr + ' · ' + pStr;
+    } else if (gpusAll.length > 1) {
+      const usedB = gpusAll.reduce((a, g) => a + (g.vram_used_bytes || 0), 0);
+      const totB = gpusAll.reduce((a, g) => a + (g.vram_total_bytes || 0), 0);
+      const avgU = gpusAll.reduce((a, g) => a + (g.gpu_util_pct || 0), 0) / gpusAll.length;
+      const maxT = gpusAll.reduce((m, g) => (g.temp_c != null && (m == null || g.temp_c > m) ? g.temp_c : m), null);
+      const totP = gpusAll.reduce((a, g) => a + (g.power_w || 0), 0);
+      $('gpuShortName').textContent = gpusAll.length + 'x ' + gpusAll[0].name;
+      $('vramSummary').textContent = (usedB / (1024 ** 3)).toFixed(1) + ' / ' + (totB / (1024 ** 3)).toFixed(1) + ' GB';
+      $('msGpu').textContent = Math.round(avgU || 0) + '%';
+      const tStr = maxT != null ? Math.round(maxT) + 'C' : '--';
+      const pStr = totP > 0 ? Math.round(totP) + 'W' : '--';
+      $('msThermal').textContent = tStr + ' · ' + pStr;
+    } else if (gpu0) {
       $('gpuShortName').textContent = gpu0.name;
       const usedGb = gpu0.vram_used_bytes / (1024 ** 3);
       const totGb = gpu0.vram_total_bytes / (1024 ** 3);
@@ -953,7 +987,10 @@
       if (cl && cl.enabled && cl.nodes && cl.nodes.length > 0) {
         clSec.classList.remove('hidden');
         if ($('clusterTopology')) {
-          $('clusterTopology').textContent = (cl.topology || ('TP=' + cl.nodes.length)) + (cl.interconnect ? (' · ' + cl.interconnect) : '');
+          const cUsed = cl.combined_vram_used_bytes || cl.nodes.reduce((a, n) => a + (n.vram_used_bytes || 0), 0);
+          const cTot = cl.combined_vram_total_bytes || cl.nodes.reduce((a, n) => a + (n.vram_total_bytes || 0), 0);
+          const memSum = cTot > 0 ? (' · Combined ' + (cUsed / (1024 ** 3)).toFixed(1) + ' / ' + (cTot / (1024 ** 3)).toFixed(1) + ' GB') : '';
+          $('clusterTopology').textContent = (cl.topology || ('TP=' + cl.nodes.length)) + memSum + (cl.interconnect ? (' · ' + cl.interconnect) : '');
         }
         $('clusterGrid').innerHTML = cl.nodes.map((n) => {
           const pct = n.vram_total_bytes > 0 ? (n.vram_used_bytes * 100) / n.vram_total_bytes : 0;
@@ -1146,6 +1183,11 @@
 
     if ($('secStorePath')) $('secStorePath').textContent = sec.store_path || 'in-memory';
     if ($('secSessionCount')) $('secSessionCount').textContent = String(sec.active_sessions || 0);
+    if (sec.pqc) {
+      if ($('secPqcKem')) $('secPqcKem').textContent = sec.pqc.kem || 'ML-KEM-1024 (FIPS 203)';
+      if ($('secPqcFp')) $('secPqcFp').textContent = sec.pqc.fingerprint || '--';
+      if ($('secPqcKdf')) $('secPqcKdf').textContent = (sec.pqc.kdf || 'PBKDF2-HMAC-SHA3-512 (100k)') + ' · ' + (sec.pqc.key_bits || 256) + '-bit';
+    }
     if ($('secCurPwdWrap')) $('secCurPwdWrap').classList.toggle('hidden', !sec.ui_password_set);
     if ($('btnClearPwd')) $('btnClearPwd').classList.toggle('hidden', !sec.ui_password_set);
     if ($('btnLockUi')) $('btnLockUi').classList.toggle('hidden', !sec.ui_password_set);
@@ -1477,6 +1519,102 @@
     } catch (_) {}
   }
 
+  function renderFleet(fl) {
+    if (!fl) return;
+    state.fleet = fl;
+    const tot = fl.totals || {};
+    const onlineN = tot.online_nodes || 1;
+    const totalN = tot.nodes || 1;
+    if ($('cntFleet')) $('cntFleet').textContent = String(onlineN);
+    if ($('flNodes')) $('flNodes').textContent = onlineN + ' / ' + totalN + ' online';
+    if ($('flGpus')) $('flGpus').textContent = (tot.total_gpus || 1) + ' GPU' + ((tot.total_gpus || 1) === 1 ? '' : 's');
+    if ($('flVram')) {
+      const u = (tot.vram_used_bytes || 0) / (1024 ** 3);
+      const t = (tot.vram_total_bytes || 0) / (1024 ** 3);
+      $('flVram').textContent = u.toFixed(1) + ' / ' + t.toFixed(1) + ' GB';
+    }
+    if ($('flModels')) $('flModels').textContent = String(tot.total_models || 0);
+    if ($('flRouted')) $('flRouted').textContent = fmtNum(fl.routed_requests_total || 0);
+
+    if ($('flDiscovery')) $('flDiscovery').checked = !!fl.discovery_enabled;
+    if ($('flRouting')) $('flRouting').checked = !!fl.routing_enabled;
+    if ($('flPrivateOnly')) $('flPrivateOnly').checked = fl.allow_private_lan_only !== false;
+    if ($('flRequireSecret')) $('flRequireSecret').checked = !!fl.require_fleet_secret;
+    if ($('flSecretStatus')) {
+      $('flSecretStatus').textContent = fl.fleet_secret_set
+        ? ('Configured (' + (fl.fleet_secret_preview || '256-bit') + ')')
+        : 'Not set (open LAN beacons)';
+    }
+    const mb = $('flModeBadge');
+    if (mb) {
+      if (fl.discovery_enabled && fl.routing_enabled) {
+        mb.textContent = 'DISCOVERY + ROUTING';
+        mb.className = 'sec-pill sec-pill-open';
+      } else if (fl.discovery_enabled) {
+        mb.textContent = 'DISCOVERY ACTIVE';
+        mb.className = 'sec-pill sec-pill-open';
+      } else if (fl.routing_enabled) {
+        mb.textContent = 'MANUAL ROUTING';
+        mb.className = 'sec-pill sec-pill-locked';
+      } else {
+        mb.textContent = 'LOCAL ONLY';
+        mb.className = 'sec-pill sec-pill-locked';
+      }
+    }
+    if ($('flPeerSummary')) {
+      $('flPeerSummary').textContent = onlineN + ' online · ' + (tot.total_gpus || 1) + ' total GPUs';
+    }
+    const grid = $('fleetNodesGrid');
+    if (!grid) return;
+    const loc = fl.local || {};
+    const cards = [];
+    const locPct = loc.vram_total_bytes > 0 ? (loc.vram_used_bytes * 100) / loc.vram_total_bytes : 0;
+    cards.push(
+      '<div class="gpu-item">'
+      + '<div class="gpu-top">'
+      + '<span class="gpu-name">' + esc(loc.name || 'This Node') + ' <span class="c-dim">(local)</span></span>'
+      + '<span class="cluster-role">ONLINE · PQC</span>'
+      + '</div>'
+      + '<div class="scol-kv"><span>Hardware</span><b>' + esc(loc.gpu_summary || '--') + ' · ' + esc(loc.backend || 'RAD') + '</b></div>'
+      + '<div class="scol-kv"><span>VRAM</span><b>' + fmtBytes(loc.vram_used_bytes) + ' / ' + fmtBytes(loc.vram_total_bytes) + ' (' + locPct.toFixed(1) + '%)</b></div>'
+      + '<div class="hair-bar"><div class="hair-fill" style="width:' + Math.min(100, locPct).toFixed(1) + '%"></div></div>'
+      + '<div class="gpu-grid">'
+      + '<div class="gstat"><span>Endpoint</span><strong>' + esc((loc.host || 'local') + ':' + (loc.api_port || 8088)) + '</strong></div>'
+      + '<div class="gstat"><span>Decode</span><strong>' + Number(loc.decode_tps || 0).toFixed(1) + ' tok/s</strong></div>'
+      + '<div class="gstat"><span>PQ Identity</span><strong>' + esc(loc.pqc_fingerprint || '--') + '</strong></div>'
+      + '</div>'
+      + '<div class="fleet-models">' + (loc.models || []).map((m) => '<span class="fleet-tag">' + esc(m) + '</span>').join('') + '</div>'
+      + '</div>'
+    );
+    (fl.peers || []).forEach((p) => {
+      const pct = p.vram_total_bytes > 0 ? (p.vram_used_bytes * 100) / p.vram_total_bytes : 0;
+      const isOn = p.status === 'online';
+      const roleTxt = (isOn ? 'ONLINE' : 'OFFLINE') + (p.pqc_verified ? ' · ML-KEM VERIFIED' : (' · ' + (p.source || 'lan').toUpperCase()));
+      cards.push(
+        '<div class="gpu-item">'
+        + '<div class="gpu-top">'
+        + '<span class="gpu-name">' + esc(p.name || p.host) + '</span>'
+        + '<span class="cluster-role" style="' + (isOn ? '' : 'color:var(--rose);border-color:rgba(224,108,117,0.4)') + '">' + esc(roleTxt) + '</span>'
+        + '</div>'
+        + '<div class="scol-kv"><span>Hardware</span><b>' + esc(p.gpu_summary || '--') + ' · ' + esc(p.backend || 'RAD') + '</b></div>'
+        + '<div class="scol-kv"><span>VRAM</span><b>' + fmtBytes(p.vram_used_bytes) + ' / ' + fmtBytes(p.vram_total_bytes) + ' (' + pct.toFixed(1) + '%)</b></div>'
+        + '<div class="hair-bar"><div class="hair-fill" style="width:' + Math.min(100, pct).toFixed(1) + '%"></div></div>'
+        + '<div class="gpu-grid">'
+        + '<div class="gstat"><span>API</span><strong>' + esc(p.api_url || '--') + '</strong></div>'
+        + '<div class="gstat"><span>Latency / Speed</span><strong>' + (p.latency_ms > 0 ? p.latency_ms.toFixed(1) + 'ms' : '--') + ' · ' + Number(p.decode_tps || 0).toFixed(1) + ' t/s</strong></div>'
+        + '<div class="gstat"><span>PQ Fingerprint</span><strong>' + esc(p.pqc_fingerprint || '--') + '</strong></div>'
+        + '</div>'
+        + '<div class="fleet-models">' + ((p.models && p.models.length) ? p.models.map((m) => '<span class="fleet-tag">' + esc(m) + '</span>').join('') : '<span class="c-dim">No models advertised</span>') + '</div>'
+        + '<div class="fleet-actions">'
+        + (p.ui_url ? '<a class="btn-line" href="' + esc(p.ui_url) + '" target="_blank" rel="noopener">Open Web UI</a>' : '')
+        + '<button type="button" class="btn-line btn-stop fl-rm-peer" data-id="' + esc(p.id) + '">Remove</button>'
+        + '</div>'
+        + '</div>'
+      );
+    });
+    grid.innerHTML = cards.join('');
+  }
+
   function applySnapshot(snap) {
     state.snap = snap;
     renderTopAndHero(snap);
@@ -1485,6 +1623,7 @@
     renderHardware(snap);
     renderSettings(snap);
     if (snap.security) renderSecurity(snap.security);
+    if (snap.fleet) renderFleet(snap.fleet);
     renderLogs(snap);
     if (snap.dojo_jobs) renderDojoJobs(snap.dojo_jobs);
     if (snap.train_jobs) renderTrainJobs(snap.train_jobs, null);
@@ -2032,6 +2171,167 @@
           showToast('Web UI password removed', 'warn');
         } catch (err) {
           showToast('Remove password failed: ' + err.message, 'err');
+        }
+      });
+    }
+
+    if ($('btnTestPqc')) {
+      $('btnTestPqc').addEventListener('click', async () => {
+        const btn = $('btnTestPqc');
+        btn.disabled = true;
+        try {
+          const res = await apiFetch('/api/ui/security/pqc/selftest', { method: 'POST' });
+          const data = await res.json();
+          if (!res.ok || !data.ok) throw new Error(data.error || ('HTTP ' + res.status));
+          showToast('ML-KEM-1024 verified in ' + Number(data.elapsed_ms || 0).toFixed(2) + 'ms (ct=' + data.ct_bytes + 'B · 256-bit PQ)');
+        } catch (err) {
+          showToast('PQC self-test failed: ' + err.message, 'err');
+        } finally {
+          btn.disabled = false;
+        }
+      });
+    }
+    if ($('btnCopyPqcFp')) {
+      $('btnCopyPqcFp').addEventListener('click', () => {
+        const v = ($('secPqcFp') && $('secPqcFp').textContent) || '';
+        if (v && v !== '--' && navigator.clipboard) {
+          navigator.clipboard.writeText(v);
+          showToast('Copied PQ fingerprint');
+        }
+      });
+    }
+
+    const pushFleetConfig = async (payload, okMsg) => {
+      try {
+        const res = await apiFetch('/api/ui/fleet/config', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify(payload),
+        });
+        const data = await res.json();
+        if (!res.ok || !data.ok) throw new Error(data.error || ('HTTP ' + res.status));
+        if (data.fleet) {
+          if (state.snap) state.snap.fleet = data.fleet;
+          renderFleet(data.fleet);
+        }
+        if (okMsg) showToast(okMsg);
+      } catch (err) {
+        showToast('Fleet update failed: ' + err.message, 'err');
+      }
+    };
+    if ($('flDiscovery')) {
+      $('flDiscovery').addEventListener('change', () => {
+        pushFleetConfig({ discovery_enabled: $('flDiscovery').checked }, $('flDiscovery').checked ? 'LAN discovery enabled' : 'LAN discovery paused');
+      });
+    }
+    if ($('flRouting')) {
+      $('flRouting').addEventListener('change', () => {
+        pushFleetConfig({ routing_enabled: $('flRouting').checked }, $('flRouting').checked ? 'LAN smart routing enabled' : 'LAN smart routing disabled');
+      });
+    }
+    if ($('flPrivateOnly')) {
+      $('flPrivateOnly').addEventListener('change', () => {
+        pushFleetConfig({ allow_private_lan_only: $('flPrivateOnly').checked }, 'Updated private LAN IP guard');
+      });
+    }
+    if ($('flRequireSecret')) {
+      $('flRequireSecret').addEventListener('change', () => {
+        pushFleetConfig({ require_fleet_secret: $('flRequireSecret').checked }, 'Updated Fleet Secret policy');
+      });
+    }
+    if ($('flSecretForm')) {
+      $('flSecretForm').addEventListener('submit', (ev) => {
+        ev.preventDefault();
+        pushFleetConfig({ fleet_secret: $('flSecretInput').value }, 'Fleet secret saved');
+        $('flSecretInput').value = '';
+      });
+    }
+    if ($('btnGenFleetSecret')) {
+      $('btnGenFleetSecret').addEventListener('click', () => {
+        pushFleetConfig({ generate_secret: true, require_fleet_secret: true }, 'Generated 256-bit Post-Quantum Fleet Secret');
+      });
+    }
+    if ($('btnProbeFleet')) {
+      $('btnProbeFleet').addEventListener('click', async () => {
+        const btn = $('btnProbeFleet');
+        btn.disabled = true;
+        try {
+          const res = await apiFetch('/api/ui/fleet/probe', { method: 'POST' });
+          const data = await res.json();
+          if (data.fleet) {
+            if (state.snap) state.snap.fleet = data.fleet;
+            renderFleet(data.fleet);
+          }
+          showToast('Probed and PQC-verified LAN peers');
+        } catch (err) {
+          showToast('Fleet probe failed: ' + err.message, 'err');
+        } finally {
+          btn.disabled = false;
+        }
+      });
+    }
+    if ($('flAddPeerForm')) {
+      $('flAddPeerForm').addEventListener('submit', async (ev) => {
+        ev.preventDefault();
+        const api_url = ($('flPeerApiUrl').value || '').trim();
+        if (!api_url) {
+          showToast('Peer API URL is required', 'warn');
+          return;
+        }
+        const btn = $('btnAddPeer');
+        btn.disabled = true;
+        try {
+          const body = {
+            name: ($('flPeerName').value || '').trim(),
+            api_url,
+          };
+          const ui_url = ($('flPeerUiUrl').value || '').trim();
+          const api_key = ($('flPeerApiKey').value || '').trim();
+          if (ui_url) body.ui_url = ui_url;
+          if (api_key) body.api_key = api_key;
+          const res = await apiFetch('/api/ui/fleet/peers/add', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify(body),
+          });
+          const data = await res.json();
+          if (!res.ok || !data.ok) throw new Error(data.error || ('HTTP ' + res.status));
+          $('flPeerName').value = '';
+          $('flPeerApiUrl').value = '';
+          $('flPeerUiUrl').value = '';
+          $('flPeerApiKey').value = '';
+          if (data.fleet) {
+            if (state.snap) state.snap.fleet = data.fleet;
+            renderFleet(data.fleet);
+          }
+          showToast('LAN peer added & verified');
+        } catch (err) {
+          showToast('Add peer failed: ' + err.message, 'err');
+        } finally {
+          btn.disabled = false;
+        }
+      });
+    }
+    if ($('fleetNodesGrid')) {
+      $('fleetNodesGrid').addEventListener('click', async (ev) => {
+        const btn = ev.target.closest('.fl-rm-peer');
+        if (!btn) return;
+        const id = btn.dataset.id;
+        try {
+          const res = await apiFetch('/api/ui/fleet/peers/remove', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ id }),
+          });
+          const data = await res.json();
+          if (!res.ok || !data.ok) throw new Error(data.error || ('HTTP ' + res.status));
+          if (data.fleet) {
+            if (state.snap) state.snap.fleet = data.fleet;
+            renderFleet(data.fleet);
+          }
+          showToast('Removed LAN peer', 'warn');
+        } catch (err) {
+          showToast('Remove peer failed: ' + err.message, 'err');
         }
       });
     }

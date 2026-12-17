@@ -2018,6 +2018,7 @@ dependencies = [
  "axum",
  "serde",
  "serde_json",
+ "tokio",
 ]
 
 [[package]]
@@ -2063,12 +2064,20 @@ dependencies = [
  "rad-hip",
  "rad-http",
  "rad-image",
+ "rad-tenstorrent",
  "rad-train",
  "rad-video",
  "serde",
  "serde_json",
  "tokio",
  "tokio-stream",
+]
+
+[[package]]
+name = "rad-tenstorrent"
+version = "0.89.0"
+dependencies = [
+ "serde",
 ]
 
 [[package]]

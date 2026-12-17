@@ -18,6 +18,7 @@ rad-cluster = { path = "../rad-cluster" }
 rad-train = { path = "../rad-train" }
 rad-eval = { path = "../rad-eval" }
 rad-hip = { path = "../rad-hip" }
+rad-tenstorrent = { path = "../rad-tenstorrent" }
 rad-http = { path = "../rad-http" }
 base64 = "0.22"
 axum = { version = "0.7", features = ["ws", "multipart"] }

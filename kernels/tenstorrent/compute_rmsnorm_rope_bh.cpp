@@ -1,0 +1,65 @@
+#include <cstdint>
+#include "compute_kernel_api/eltwise_binary.h"
+#include "compute_kernel_api/eltwise_unary/rsqrt.h"
+#include "compute_kernel_api/reduce.h"
+#include "compute_kernel_api/tile_move_copy.h"
+
+namespace NAMESPACE {
+void MAIN {
+    uint32_t n_tiles = get_arg_val<uint32_t>(0);
+    constexpr uint32_t cb_x = tt::CBIndex::c_0;
+    constexpr uint32_t cb_w = tt::CBIndex::c_1;
+    constexpr uint32_t cb_scaler = tt::CBIndex::c_2;
+    constexpr uint32_t cb_eps = tt::CBIndex::c_3;
+    constexpr uint32_t cb_sq = tt::CBIndex::c_24;
+    constexpr uint32_t cb_inv = tt::CBIndex::c_25;
+    constexpr uint32_t cb_out = tt::CBIndex::c_16;
+
+    binary_op_init_common(cb_x, cb_w, cb_out);
+    cb_wait_front(cb_scaler, 1);
+    cb_wait_front(cb_eps, 1);
+
+    for (uint32_t t = 0; t < n_tiles; ++t) {
+        cb_wait_front(cb_x, 1);
+        mul_tiles_init(cb_x, cb_x);
+        tile_regs_acquire();
+        mul_tiles(cb_x, cb_x, 0, 0, 0);
+        tile_regs_commit();
+        tile_regs_wait();
+        cb_reserve_back(cb_sq, 1);
+        pack_tile(0, cb_sq);
+        cb_push_back(cb_sq, 1);
+        tile_regs_release();
+
+        cb_wait_front(cb_sq, 1);
+        reduce_init<PoolType::SUM, ReduceDim::REDUCE_ROW>(cb_sq, cb_scaler, cb_inv);
+        tile_regs_acquire();
+        reduce_tile<PoolType::SUM, ReduceDim::REDUCE_ROW>(cb_sq, cb_scaler, 0, 0, 0);
+        rsqrt_tile_init();
+        rsqrt_tile(0);
+        tile_regs_commit();
+        tile_regs_wait();
+        cb_reserve_back(cb_inv, 1);
+        pack_tile(0, cb_inv);
+        cb_push_back(cb_inv, 1);
+        tile_regs_release();
+        cb_pop_front(cb_sq, 1);
+
+        cb_wait_front(cb_inv, 1);
+        cb_wait_front(cb_w, 1);
+        mul_tiles_init(cb_x, cb_w);
+        tile_regs_acquire();
+        mul_tiles(cb_x, cb_w, 0, 0, 0);
+        tile_regs_commit();
+        tile_regs_wait();
+        cb_reserve_back(cb_out, 1);
+        pack_tile(0, cb_out);
+        cb_push_back(cb_out, 1);
+        tile_regs_release();
+
+        cb_pop_front(cb_x, 1);
+        cb_pop_front(cb_w, 1);
+        cb_pop_front(cb_inv, 1);
+    }
+}
+}

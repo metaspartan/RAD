@@ -2328,7 +2328,24 @@ impl UiTelemetry {
         let cpu_model = cached_cpu_model().to_string();
         let cpu_util_pct = self.read_cpu_util();
         let (ram_used_bytes, ram_total_bytes) = read_host_mem();
-        let gpus = read_gpus();
+        let mut gpus = read_gpus();
+        for tt in rad_tenstorrent::discover_devices() {
+            let next_id = gpus.len();
+            gpus.push(GpuHwInfo {
+                id: next_id,
+                card: tt.pci_bdf,
+                name: tt.spec.model_name,
+                vendor: "Tenstorrent".to_string(),
+                vram_used_bytes: tt.dram_used_bytes,
+                vram_total_bytes: tt.dram_total_bytes,
+                gpu_util_pct: 0.0,
+                temp_c: tt.asic_temp_c,
+                junction_temp_c: None,
+                power_w: tt.power_w,
+                sclk_mhz: tt.aiclk_mhz,
+                mclk_mhz: None,
+            });
+        }
         HardwareSnapshot {
             backend: backend.to_string(),
             os_arch,
