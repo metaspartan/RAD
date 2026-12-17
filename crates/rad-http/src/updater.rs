@@ -154,7 +154,9 @@ pub fn local_git_commit(repo_dir: Option<&Path>) -> (String, String, String, boo
         .unwrap_or_default();
     let full = run_cmd_capture(Some(dir), "git", &["rev-parse", "HEAD"]).unwrap_or_default();
     let branch = run_cmd_capture(Some(dir), "git", &["rev-parse", "--abbrev-ref", "HEAD"])
-        .unwrap_or_else(|_| "main".to_string());
+        .ok()
+        .filter(|b| !b.is_empty() && b != "HEAD")
+        .unwrap_or_else(|| "main".to_string());
     let dirty = run_cmd_capture(Some(dir), "git", &["status", "--porcelain", "--untracked-files=no"])
         .map(|s| !s.is_empty())
         .unwrap_or(false);

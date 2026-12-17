@@ -1626,8 +1626,8 @@ textarea:focus, input:focus, select:focus {
   border: 1px solid var(--line);
   border-radius: 3px;
   padding: 1px 6px;
-  margin-left: 6px;
-  vertical-align: middle;
+  flex-shrink: 0;
+  white-space: nowrap;
 }
 .fleet-models {
   display: flex;

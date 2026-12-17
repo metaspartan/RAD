@@ -1570,12 +1570,14 @@
     const loc = fl.local || {};
     const cards = [];
     const locPct = loc.vram_total_bytes > 0 ? (loc.vram_used_bytes * 100) / loc.vram_total_bytes : 0;
-    const locVer = loc.version ? ('v' + loc.version + (loc.git_commit ? (' · ' + loc.git_commit) : '')) : '';
+    const locVerShort = loc.version ? ('v' + loc.version) : '';
+    const locVerTitle = loc.version ? ('v' + loc.version + (loc.git_commit ? (' · ' + loc.git_commit) : '')) : '';
     const locHw = (loc.gpu_summary || '--') + ' · ' + (loc.backend || 'RAD');
     cards.push(
       '<div class="fleet-card">'
       + '<div class="gpu-top">'
-      + '<span class="gpu-name" title="' + esc(loc.name || 'This Node') + '">' + esc(loc.name || 'This Node') + ' <span class="c-dim">(local)</span>' + (locVer ? '<span class="fleet-ver-pill">' + esc(locVer) + '</span>' : '') + '</span>'
+      + '<span class="gpu-name" title="' + esc(loc.name || 'This Node') + '">' + esc(loc.name || 'This Node') + ' <span class="c-dim">(local)</span></span>'
+      + (locVerShort ? '<span class="fleet-ver-pill" title="' + esc(locVerTitle) + '">' + esc(locVerShort) + '</span>' : '')
       + '<span class="cluster-role">ONLINE · PQC</span>'
       + '</div>'
       + '<div class="scol-kv"><span>Hardware</span><b title="' + esc(locHw) + '">' + esc(locHw) + '</b></div>'
@@ -1593,12 +1595,14 @@
       const pct = p.vram_total_bytes > 0 ? (p.vram_used_bytes * 100) / p.vram_total_bytes : 0;
       const isOn = p.status === 'online';
       const roleTxt = (isOn ? 'ONLINE' : 'OFFLINE') + (p.pqc_verified ? ' · ML-KEM VERIFIED' : (' · ' + (p.source || 'lan').toUpperCase()));
-      const pVer = p.version ? ('v' + p.version + (p.git_commit ? (' · ' + p.git_commit) : '')) : '';
+      const pVerShort = p.version ? ('v' + p.version) : '';
+      const pVerTitle = p.version ? ('v' + p.version + (p.git_commit ? (' · ' + p.git_commit) : '')) : '';
       const pHw = (p.gpu_summary || '--') + ' · ' + (p.backend || 'RAD');
       cards.push(
         '<div class="fleet-card">'
         + '<div class="gpu-top">'
-        + '<span class="gpu-name" title="' + esc(p.name || p.host) + '">' + esc(p.name || p.host) + (pVer ? '<span class="fleet-ver-pill">' + esc(pVer) + '</span>' : '') + '</span>'
+        + '<span class="gpu-name" title="' + esc(p.name || p.host) + '">' + esc(p.name || p.host) + '</span>'
+        + (pVerShort ? '<span class="fleet-ver-pill" title="' + esc(pVerTitle) + '">' + esc(pVerShort) + '</span>' : '')
         + '<span class="cluster-role" style="' + (isOn ? '' : 'color:var(--rose);border-color:rgba(224,108,117,0.4)') + '">' + esc(roleTxt) + '</span>'
         + '</div>'
         + '<div class="scol-kv"><span>Hardware</span><b title="' + esc(pHw) + '">' + esc(pHw) + '</b></div>'
