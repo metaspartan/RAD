@@ -64,6 +64,7 @@ pub struct EngramLayerWeights {
 
 struct EngramShardFile {
     file: File,
+    scale_file: File,
     is_direct: bool,
     weight_base: u64,
     scale_base: u64,
@@ -161,12 +162,21 @@ impl TableRowCache {
     }
 }
 
+struct PageRun {
+    start: usize,
+    end: usize,
+    page_off: u64,
+}
+
 struct IoBatch {
     file_ptr: usize,
+    scale_file_ptr: usize,
     is_direct: bool,
     weight_base: u64,
     scale_base: u64,
     rids_ptr: usize,
+    runs_ptr: usize,
+    n_runs: usize,
     out_ptr: usize,
     n_items: usize,
     cursor: AtomicUsize,
@@ -220,7 +230,9 @@ impl EngramIoPool {
                     };
                     if let Some(b) = batch {
                         let file = unsafe { &*(b.file_ptr as *const File) };
+                        let scale_file = unsafe { &*(b.scale_file_ptr as *const File) };
                         let rids = unsafe { std::slice::from_raw_parts(b.rids_ptr as *const u64, b.n_items) };
+                        let runs = unsafe { std::slice::from_raw_parts(b.runs_ptr as *const PageRun, b.n_runs) };
                         let out = unsafe {
                             std::slice::from_raw_parts_mut(
                                 b.out_ptr as *mut (u64, [u8; 256], [u8; 8]),
@@ -228,32 +240,61 @@ impl EngramIoPool {
                             )
                         };
                         loop {
-                            let idx = b.cursor.fetch_add(1, Ordering::Relaxed);
-                            if idx >= b.n_items {
+                            let ridx = b.cursor.fetch_add(1, Ordering::Relaxed);
+                            if ridx >= b.n_runs {
                                 break;
                             }
-                            if b.failed.load(Ordering::Relaxed) {
-                                let prev = b.done.fetch_add(1, Ordering::AcqRel);
-                                if prev + 1 == b.n_items {
-                                    let (dl, dcond) = &*dcv;
-                                    let mut dg = dl.lock().unwrap();
-                                    *dg = true;
-                                    dcond.notify_all();
+                            let run = &runs[ridx];
+                            if !b.failed.load(Ordering::Relaxed) {
+                                let last_rid = rids[run.end - 1];
+                                let end_off = b.weight_base + last_rid * 256 + 256;
+                                let need = ((end_off - run.page_off + 4095) & !4095) as usize;
+                                let mut ok = true;
+                                if b.is_direct && need <= abuf.0.len() {
+                                    let mut got = 0usize;
+                                    while got < need {
+                                        match file.read_at(&mut abuf.0[got..need], run.page_off + got as u64) {
+                                            Ok(0) | Err(_) => {
+                                                ok = false;
+                                                break;
+                                            }
+                                            Ok(n) => got += n,
+                                        }
+                                    }
+                                    if ok {
+                                        for idx in run.start..run.end {
+                                            let rid = rids[idx];
+                                            let lead = (b.weight_base + rid * 256 - run.page_off) as usize;
+                                            let mut wbuf = [0u8; 256];
+                                            wbuf.copy_from_slice(&abuf.0[lead..lead + 256]);
+                                            let mut sbuf = [0u8; 8];
+                                            if scale_file.read_exact_at(&mut sbuf, b.scale_base + rid * 8).is_err() {
+                                                ok = false;
+                                                break;
+                                            }
+                                            out[idx] = (rid, wbuf, sbuf);
+                                        }
+                                    }
+                                } else {
+                                    for idx in run.start..run.end {
+                                        let rid = rids[idx];
+                                        let mut wbuf = [0u8; 256];
+                                        let mut sbuf = [0u8; 8];
+                                        if read_exact_aligned(file, b.is_direct, b.weight_base + rid * 256, &mut wbuf, &mut abuf).is_err()
+                                            || scale_file.read_exact_at(&mut sbuf, b.scale_base + rid * 8).is_err()
+                                        {
+                                            ok = false;
+                                            break;
+                                        }
+                                        out[idx] = (rid, wbuf, sbuf);
+                                    }
                                 }
-                                continue;
-                            }
-                            let rid = rids[idx];
-                            let mut wbuf = [0u8; 256];
-                            let mut sbuf = [0u8; 8];
-                            if read_exact_aligned(file, b.is_direct, b.weight_base + rid * 256, &mut wbuf, &mut abuf).is_err()
-                                || read_exact_aligned(file, b.is_direct, b.scale_base + rid * 8, &mut sbuf, &mut abuf).is_err()
-                            {
-                                b.failed.store(true, Ordering::Release);
-                            } else {
-                                out[idx] = (rid, wbuf, sbuf);
+                                if !ok {
+                                    b.failed.store(true, Ordering::Release);
+                                }
                             }
                             let prev = b.done.fetch_add(1, Ordering::AcqRel);
-                            if prev + 1 == b.n_items {
+                            if prev + 1 == b.n_runs {
                                 let (dl, dcond) = &*dcv;
                                 let mut dg = dl.lock().unwrap();
                                 *dg = true;
@@ -288,17 +329,40 @@ impl EngramIoPool {
                 let mut wbuf = [0u8; 256];
                 let mut sbuf = [0u8; 8];
                 read_exact_aligned(&shard.file, shard.is_direct, shard.weight_base + rid * 256, &mut wbuf, &mut abuf)?;
-                read_exact_aligned(&shard.file, shard.is_direct, shard.scale_base + rid * 8, &mut sbuf, &mut abuf)?;
+                shard.scale_file.read_exact_at(&mut sbuf, shard.scale_base + rid * 8)?;
                 out[i] = (rid, wbuf, sbuf);
             }
             return Ok(());
         }
+        let mut runs: Vec<PageRun> = Vec::with_capacity(n);
+        let mut rs = 0usize;
+        while rs < n {
+            let page_off = (shard.weight_base + rids[rs] * 256) & !4095u64;
+            let mut re = rs + 1;
+            while re < n {
+                let off_next = shard.weight_base + rids[re] * 256;
+                if (off_next & !4095u64) != page_off {
+                    break;
+                }
+                re += 1;
+            }
+            runs.push(PageRun {
+                start: rs,
+                end: re,
+                page_off,
+            });
+            rs = re;
+        }
+        let n_runs = runs.len();
         let batch = Arc::new(IoBatch {
             file_ptr: (&shard.file as *const File) as usize,
+            scale_file_ptr: (&shard.scale_file as *const File) as usize,
             is_direct: shard.is_direct,
             weight_base: shard.weight_base,
             scale_base: shard.scale_base,
             rids_ptr: rids.as_ptr() as usize,
+            runs_ptr: runs.as_ptr() as usize,
+            n_runs,
             out_ptr: out.as_mut_ptr() as usize,
             n_items: n,
             cursor: AtomicUsize::new(0),
@@ -513,6 +577,10 @@ fn open_engram_shard(path: &Path, layer_id: usize, primes: [i64; 24], mults: [i6
         acc += primes[i];
     }
     let want_direct = std::env::var("RAD_ENGRAM_NO_DIRECT").map(|v| v != "1").unwrap_or(true);
+    let scale_file = File::open(path)?;
+    unsafe {
+        posix_fadvise(scale_file.as_raw_fd(), 0, 0, POSIX_FADV_RANDOM);
+    }
     let (io_file, is_direct) = if want_direct {
         match OpenOptions::new().read(true).custom_flags(O_DIRECT_FLAG).open(path) {
             Ok(df) => (df, true),
@@ -523,6 +591,7 @@ fn open_engram_shard(path: &Path, layer_id: usize, primes: [i64; 24], mults: [i6
     };
     Ok(EngramShardFile {
         file: io_file,
+        scale_file,
         is_direct,
         weight_base: data_base + w_off,
         scale_base: data_base + s_off,

@@ -300,7 +300,7 @@ impl QwenMtpDrafter {
         let q_has_gate = wq.n_out == q_dim * 2;
 
         let (mlp, n_ff) = if is_gguf_nextn && src.has_tensor(&format!("{p_gguf}.ffn_gate_exps.weight")) {
-            let ffn = q4hc::load_stacked_moe_gguf(&src, gguf_blk, lin_fmt)?;
+            let ffn = q4hc::load_stacked_moe_gguf_resident(&src, gguf_blk, lin_fmt)?;
             let n_expert = ffn.n_expert;
             let n_ff_exp = ffn.n_ff_exp;
             let sh_ff = ffn.shared.as_ref().map(|m| m.w_gate.n_out).unwrap_or(n_ff_exp);

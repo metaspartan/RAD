@@ -1917,4 +1917,88 @@ void rad_cuda_rms_norm_unit_f16(
     rms_norm_unit_f16_k<<<rows, 128, 0, stream>>>(x, D, eps);
 }
 
+__global__ __launch_bounds__(256)
+void row_logsumexp_target_f16_k(
+    const half* __restrict__ logits,
+    const int* __restrict__ target_ids,
+    float* __restrict__ out_stats,
+    int vocab_offset,
+    int V_local
+) {
+    int row = blockIdx.x;
+    int t = threadIdx.x;
+    int lane = t & 31;
+    int warp = t >> 5;
+    const half* lr = logits + (size_t)row * V_local;
+
+    float mx = -1e30f;
+    int v4 = V_local >> 2;
+    const uint2* lr4 = reinterpret_cast<const uint2*>(lr);
+    for (int i = t; i < v4; i += 256) {
+        uint2 q = lr4[i];
+        float2 f0 = __half22float2(*reinterpret_cast<const half2*>(&q.x));
+        float2 f1 = __half22float2(*reinterpret_cast<const half2*>(&q.y));
+        mx = fmaxf(mx, fmaxf(fmaxf(f0.x, f0.y), fmaxf(f1.x, f1.y)));
+    }
+    for (int j = (v4 << 2) + t; j < V_local; j += 256) {
+        mx = fmaxf(mx, __half2float(lr[j]));
+    }
+    for (int m = 16; m > 0; m >>= 1) {
+        mx = fmaxf(mx, __shfl_xor_sync(0xFFFFFFFFu, mx, m));
+    }
+    __shared__ float sm[8];
+    if (lane == 0) sm[warp] = mx;
+    __syncthreads();
+    if (warp == 0) {
+        float v = (lane < 8) ? sm[lane] : -1e30f;
+        for (int m = 4; m > 0; m >>= 1) v = fmaxf(v, __shfl_xor_sync(0xFFFFFFFFu, v, m));
+        if (lane == 0) sm[0] = v;
+    }
+    __syncthreads();
+    float row_mx = sm[0];
+
+    float se = 0.0f;
+    for (int i = t; i < v4; i += 256) {
+        uint2 q = lr4[i];
+        float2 f0 = __half22float2(*reinterpret_cast<const half2*>(&q.x));
+        float2 f1 = __half22float2(*reinterpret_cast<const half2*>(&q.y));
+        se += expf(f0.x - row_mx) + expf(f0.y - row_mx) + expf(f1.x - row_mx) + expf(f1.y - row_mx);
+    }
+    for (int j = (v4 << 2) + t; j < V_local; j += 256) {
+        se += expf(__half2float(lr[j]) - row_mx);
+    }
+    for (int m = 16; m > 0; m >>= 1) {
+        se += __shfl_xor_sync(0xFFFFFFFFu, se, m);
+    }
+    if (lane == 0) sm[warp] = se;
+    __syncthreads();
+    if (warp == 0) {
+        float v = (lane < 8) ? sm[lane] : 0.0f;
+        for (int m = 4; m > 0; m >>= 1) v += __shfl_xor_sync(0xFFFFFFFFu, v, m);
+        if (lane == 0) {
+            int tid = target_ids[row];
+            float tval = nanf("");
+            if (tid >= vocab_offset && tid < vocab_offset + V_local) {
+                tval = __half2float(lr[tid - vocab_offset]);
+            }
+            out_stats[row * 3 + 0] = row_mx;
+            out_stats[row * 3 + 1] = v;
+            out_stats[row * 3 + 2] = tval;
+        }
+    }
+}
+
+void rad_cuda_row_logsumexp_target_f16(
+    const half* logits,
+    const int* target_ids,
+    float* out_stats,
+    int M,
+    int vocab_offset,
+    int V_local,
+    cudaStream_t stream
+) {
+    if (M <= 0 || V_local <= 0) return;
+    row_logsumexp_target_f16_k<<<M, 256, 0, stream>>>(logits, target_ids, out_stats, vocab_offset, V_local);
+}
+
 }

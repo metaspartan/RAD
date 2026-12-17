@@ -628,6 +628,188 @@ void moe_topk_select_k(
     }
 }
 
+__global__ __launch_bounds__(256)
+void moe_topk_coal_k(
+    const float* __restrict__ raw_scores,
+    const float* __restrict__ sel_scores,
+    int* __restrict__ topk_ids,
+    float* __restrict__ topk_weights,
+    int M,
+    int n_experts,
+    int top_k,
+    float scaling_factor,
+    float expert_top_p,
+    int coal_k
+) {
+    int t = threadIdx.x;
+    int warp = t >> 5;
+    int lane = t & 31;
+    __shared__ int s_ids[32][8];
+    __shared__ float s_w[32][8];
+    __shared__ float s_imp[512];
+    __shared__ unsigned char s_hot[512];
+    __shared__ float sw_v[8];
+    __shared__ int sw_i[8];
+    for (int e = t; e < n_experts; e += 256) {
+        s_imp[e] = 0.0f;
+        s_hot[e] = 0;
+    }
+    __syncthreads();
+
+    for (int mr = warp; mr < M; mr += 8) {
+        const float* rs = raw_scores + (size_t)mr * n_experts;
+        const float* ss = sel_scores + (size_t)mr * n_experts;
+        float vals[16];
+        int idxs[16];
+        int cnt = 0;
+        for (int e = lane; e < n_experts; e += 32) {
+            vals[cnt] = ss[e];
+            idxs[cnt] = e;
+            cnt += 1;
+        }
+        int chosen[8];
+        float weights[8];
+        for (int k = 0; k < top_k; ++k) {
+            float bv = -1e30f;
+            int bi = 0;
+            for (int j = 0; j < cnt; ++j) {
+                if (vals[j] > bv) {
+                    bv = vals[j];
+                    bi = idxs[j];
+                }
+            }
+            #pragma unroll
+            for (int m = 16; m > 0; m >>= 1) {
+                float ov = __shfl_xor_sync(0xFFFFFFFFu, bv, m);
+                int oi = __shfl_xor_sync(0xFFFFFFFFu, bi, m);
+                if (ov > bv || (ov == bv && oi < bi)) {
+                    bv = ov;
+                    bi = oi;
+                }
+            }
+            int win_e = __shfl_sync(0xFFFFFFFFu, bi, 0);
+            for (int j = 0; j < cnt; ++j) {
+                if (idxs[j] == win_e) vals[j] = -1e30f;
+            }
+            if (lane == 0) {
+                chosen[k] = win_e;
+                weights[k] = rs[win_e];
+            }
+        }
+        if (lane == 0) {
+            for (int i = 1; i < top_k; ++i) {
+                float kw = weights[i];
+                int ki = chosen[i];
+                int j = i - 1;
+                while (j >= 0 && weights[j] < kw) {
+                    weights[j + 1] = weights[j];
+                    chosen[j + 1] = chosen[j];
+                    j -= 1;
+                }
+                weights[j + 1] = kw;
+                chosen[j + 1] = ki;
+            }
+            for (int k = 0; k < top_k; ++k) {
+                s_ids[mr][k] = chosen[k];
+                s_w[mr][k] = weights[k];
+                float add = weights[k];
+                if (mr == 0) add += 100.0f;
+                else if (k < 2) add += 40.0f;
+                atomicAdd(&s_imp[chosen[k]], add);
+            }
+        }
+    }
+    __syncthreads();
+
+    int u_budget = top_k + coal_k * ((M <= 6) ? 1 : ((M <= 11) ? 2 : ((M <= 16) ? 3 : 5)));
+    if (u_budget > n_experts) u_budget = n_experts;
+    float my_v0 = (t < n_experts && s_imp[t] > 0.0f) ? s_imp[t] : -1e30f;
+    float my_v1 = (t + 256 < n_experts && s_imp[t + 256] > 0.0f) ? s_imp[t + 256] : -1e30f;
+    for (int u = 0; u < u_budget; ++u) {
+        float bv = my_v0;
+        int bi = t;
+        if (my_v1 > bv) {
+            bv = my_v1;
+            bi = t + 256;
+        }
+        #pragma unroll
+        for (int m = 16; m > 0; m >>= 1) {
+            float ov = __shfl_xor_sync(0xFFFFFFFFu, bv, m);
+            int oi = __shfl_xor_sync(0xFFFFFFFFu, bi, m);
+            if (ov > bv || (ov == bv && oi < bi)) {
+                bv = ov;
+                bi = oi;
+            }
+        }
+        if (lane == 0) {
+            sw_v[warp] = bv;
+            sw_i[warp] = bi;
+        }
+        __syncthreads();
+        if (warp == 0) {
+            float v = (lane < 8) ? sw_v[lane] : -1e30f;
+            int idx = (lane < 8) ? sw_i[lane] : 0;
+            #pragma unroll
+            for (int m = 4; m > 0; m >>= 1) {
+                float ov = __shfl_xor_sync(0xFFFFFFFFu, v, m);
+                int oi = __shfl_xor_sync(0xFFFFFFFFu, idx, m);
+                if (ov > v || (ov == v && oi < idx)) {
+                    v = ov;
+                    idx = oi;
+                }
+            }
+            if (lane == 0) {
+                sw_v[0] = v;
+                sw_i[0] = idx;
+                if (v > 0.0f) s_hot[idx] = 1;
+            }
+        }
+        __syncthreads();
+        if (sw_v[0] <= 0.0f) break;
+        if (t == sw_i[0]) my_v0 = -1e30f;
+        if (t + 256 == sw_i[0]) my_v1 = -1e30f;
+    }
+    __syncthreads();
+
+    for (int mr = warp; mr < M; mr += 8) {
+        if (lane == 0) {
+            int* ids_out = topk_ids + (size_t)mr * top_k;
+            float* w_out = topk_weights + (size_t)mr * top_k;
+            float wsum = 0.0f;
+            for (int k = 0; k < top_k; ++k) wsum += s_w[mr][k];
+            if (mr == 0) {
+                float inv = scaling_factor / fmaxf(wsum, 1e-20f);
+                for (int k = 0; k < top_k; ++k) {
+                    ids_out[k] = s_ids[mr][k];
+                    w_out[k] = s_w[mr][k] * inv;
+                }
+            } else {
+                float kept_sum = 0.0f;
+                int kept_ids[8];
+                float kept_w[8];
+                for (int k = 0; k < top_k; ++k) {
+                    int e = s_ids[mr][k];
+                    float w = s_w[mr][k];
+                    bool keep = (k < 2) || (s_hot[e] != 0);
+                    if (keep) {
+                        kept_ids[k] = e;
+                        kept_w[k] = w;
+                        kept_sum += w;
+                    } else {
+                        kept_ids[k] = -1;
+                        kept_w[k] = 0.0f;
+                    }
+                }
+                float inv = scaling_factor / fmaxf(kept_sum, 1e-20f);
+                for (int k = 0; k < top_k; ++k) {
+                    ids_out[k] = kept_ids[k];
+                    w_out[k] = kept_w[k] * inv;
+                }
+            }
+        }
+    }
+}
+
 __global__ void mhc_coeff_proj_k(
     const __nv_bfloat16* __restrict__ streams,
     const __nv_bfloat16* __restrict__ hc_fn,
@@ -1092,7 +1274,13 @@ void rad_cuda_moe_route_sqrtsoftplus_topp(
         dim3 g1(n_experts, M);
         moe_gate_logits_f16_k<<<g1, 256, 0, stream>>>(x, gate_w, gate_bias, raw_scores, sel_scores, n_experts, D);
     }
-    moe_topk_select_k<<<(M + 7) / 8, 256, 0, stream>>>(raw_scores, sel_scores, topk_ids, topk_weights, M, n_experts, top_k, scaling_factor, expert_top_p, keep_first_full);
+    if (keep_first_full >= 2 && M >= 2 && M <= 32 && n_experts <= 512 && top_k <= 8) {
+        int coal_k = keep_first_full - 1;
+        if (coal_k > top_k) coal_k = top_k;
+        moe_topk_coal_k<<<1, 256, 0, stream>>>(raw_scores, sel_scores, topk_ids, topk_weights, M, n_experts, top_k, scaling_factor, expert_top_p, coal_k);
+    } else {
+        moe_topk_select_k<<<(M + 7) / 8, 256, 0, stream>>>(raw_scores, sel_scores, topk_ids, topk_weights, M, n_experts, top_k, scaling_factor, expert_top_p, keep_first_full);
+    }
 }
 
 void rad_cuda_moe_route_sqrtsoftplus(

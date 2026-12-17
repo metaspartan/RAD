@@ -260,6 +260,8 @@ int rad_mtl_metal4_minor(void) { rad_mtl_init(); return g_metal4_minor; }
 int rad_mtl_has_nax(void) { rad_mtl_init(); return g_has_nax; }
 int rad_mtl_apple_family(void) { rad_mtl_init(); return g_apple_family; }
 int rad_mtl_gpu_cores(void) { rad_mtl_init(); return g_gpu_cores; }
+size_t rad_mtl_max_working_set_bytes(void) { rad_mtl_init(); return (size_t)g_dev.recommendedMaxWorkingSetSize; }
+int rad_mtl_is_compact_nax(void) { rad_mtl_init(); return (g_has_nax && g_gpu_cores > 0 && g_gpu_cores <= 16) ? 1 : 0; }
 int rad_mtl_stream_idle(hipStream_t stream) {
     rad_mtl_init();
     RadMtlStream* st = get_stream(stream);

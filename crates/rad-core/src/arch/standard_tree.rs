@@ -389,6 +389,25 @@ impl StandardLlm {
         dst_f32: *mut f32,
         b: usize,
     ) -> Result<()> {
+        if let Some(ref he) = self.host_embd {
+            let mut host_toks = vec![0i32; b];
+            unsafe {
+                let rc_s = rad_hip::hipStreamSynchronize(stream);
+                if rc_s != rad_hip::HIP_SUCCESS {
+                    anyhow::bail!("embed_tokens_into_dev_on sync failed rc={rc_s}");
+                }
+                let rc_c = rad_hip::hipMemcpy(
+                    host_toks.as_mut_ptr() as *mut core::ffi::c_void,
+                    d_toks as *const core::ffi::c_void,
+                    b * 4,
+                    rad_hip::HIP_MEMCPY_DEVICE_TO_HOST,
+                );
+                if rc_c != rad_hip::HIP_SUCCESS {
+                    anyhow::bail!("embed_tokens_into_dev_on d2h failed rc={rc_c}");
+                }
+            }
+            return he.lookup_batch_to_raw_dev(stream, &host_toks, dst_f32);
+        }
         let rc = unsafe {
             ops_ext::rad_llm_embed_lookup(
                 stream,
@@ -690,20 +709,8 @@ impl StandardLlm {
             .map(|x| x.ptr as *mut f32)
             .unwrap_or(std::ptr::null_mut());
 
+        self.embed_tokens_into_dev_on(s, self.d_toks.ptr as *const i32, self.cur.ptr as *mut f32, b)?;
         unsafe {
-            let rc = ops_ext::rad_llm_embed_lookup(
-                s,
-                self.tok_embd.ptr as *const u8,
-                self.d_toks.ptr as *const i32,
-                self.cur.ptr as *mut f32,
-                n_embd_i,
-                b as i32,
-                self.tok_embd_fmt,
-                self.cfg.embd_scale,
-            );
-            if rc != 0 {
-                anyhow::bail!("embed_lookup failed rc={rc}");
-            }
             if self.inv_embd {
                 if let Some(ref h) = self.hadamard {
                     ops_ext::rad_llm_fwht(

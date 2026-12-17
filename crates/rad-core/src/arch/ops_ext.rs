@@ -442,6 +442,8 @@ extern "C" {
 #[cfg(target_os = "macos")]
 extern "C" {
     pub fn rad_mtl_flush_async(s: HipStream);
+    pub fn rad_mtl_is_compact_nax() -> i32;
+    pub fn rad_ane_calls_total() -> u64;
     pub fn rad_ane_llm_ffn_split(n_embd: i32, n_ff: i32, b: i32, fmt: i32, act_kind: i32) -> i32;
     pub fn rad_ane_llm_swiglu_ffn(
         s: HipStream,

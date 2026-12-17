@@ -765,6 +765,7 @@ int rad_llm_moe_gu_act_grouped_q4_0(hipStream_t s, const uint8_t* w_gate_exps, c
         return 0;
     }
     int b_tok = (topk > 0) ? (total_pairs / topk) : total_pairs;
+    rad_mtl_ensure_q8_for_xq(s, xq, k_dim, b_tok);
     const void* bufs[8] = {w_gate_exps, w_up_exps, xq, d_act_exps, d_exp_offsets, d_exp_pairs, d_n_act, act_q8};
     MoeGuGroupedParamsHost p{n_ff, k_dim, topk, act_kind};
     if (b_tok >= 3 && (n_ff & 31) == 0 && (k_dim & 31) == 0) {
@@ -1013,8 +1014,10 @@ int rad_llm_gemv_f16_pair_b4(hipStream_t s, const float* wa, const float* wb, co
     if (b <= 16) {
         const char* kname = (b <= 4) ? "mtl_gemv_f16_pair_b4" : "mtl_gemv_f16_pair_b16";
         rad_mtl_dispatch(s, kname, (uint32_t)(n_a + n_b), 1, 1, 128, 1, 1, bufs, 5, &p, sizeof(p));
-    } else {
+    } else if (rad_mtl_has_nax()) {
         rad_mtl_dispatch(s, "mtl_gemm_f16_pair_b64", (uint32_t)(n_a + n_b), qm_cdiv(b, 16), 1, 128, 1, 1, bufs, 5, &p, sizeof(p));
+    } else {
+        return 1;
     }
     return 0;
 }

@@ -99,7 +99,11 @@ pub fn compute_post_load_vram_budget(vram_before_load: usize) -> usize {
     let cur_dev = rad_hip::get_device().unwrap_or(0);
     let (free_now, total_vram) = rad_hip::mem_info(cur_dev).unwrap_or((4usize << 30, 12usize << 30));
     let used_by_rad = vram_before_load.saturating_sub(free_now);
-    let reserve = (total_vram / 10).clamp(768usize << 20, 2048usize << 20);
+    let reserve = if cfg!(target_os = "macos") && total_vram <= (18usize << 30) {
+        (total_vram / 5).clamp(1536usize << 20, 2560usize << 20)
+    } else {
+        (total_vram / 10).clamp(768usize << 20, 2048usize << 20)
+    };
     let mut avail = free_now.saturating_sub(reserve);
     if let Some(max_mb) = max_vram_mb_env() {
         let cap_bytes = max_mb << 20;
@@ -195,7 +199,11 @@ pub fn read_exact_at(file: &File, offset: u64, buf: &mut [u8]) -> std::io::Resul
             file.seek_read(&mut buf[done..], offset + done as u64)?
         };
         if n == 0 {
-            return Err(std::io::Error::new(std::io::ErrorKind::UnexpectedEof, "short ssd read"));
+            let flen = file.metadata().map(|m| m.len()).unwrap_or(0);
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::UnexpectedEof,
+                format!("short ssd read (off={} want={} done={} flen={})", offset, buf.len(), done, flen),
+            ));
         }
         done += n;
     }
@@ -235,6 +243,10 @@ impl HostEmbedTable {
     }
 
     pub fn lookup_batch_to_dev(&self, s: HipStream, tokens: &[i32], dst: &mut DevBuf) -> Result<()> {
+        self.lookup_batch_to_raw_dev(s, tokens, dst.ptr as *mut f32)
+    }
+
+    pub fn lookup_batch_to_raw_dev(&self, s: HipStream, tokens: &[i32], dst_f32: *mut f32) -> Result<()> {
         let b = tokens.len();
         let mut host = vec![0.0f32; b * self.n_embd];
         let mut raw = vec![0u8; self.row_bytes];
@@ -252,12 +264,20 @@ impl HostEmbedTable {
                 out_row.copy_from_slice(&row);
             }
         }
-        let bytes = unsafe { std::slice::from_raw_parts(host.as_ptr() as *const u8, host.len() * 4) };
-        crate::weights::dev_copy_from(dst, bytes, Some(s))?;
         unsafe {
-            let rc = rad_hip::hipStreamSynchronize(s);
+            let rc = rad_hip::hipMemcpyAsync(
+                dst_f32 as *mut core::ffi::c_void,
+                host.as_ptr() as *const core::ffi::c_void,
+                host.len() * 4,
+                rad_hip::HIP_MEMCPY_HOST_TO_DEVICE,
+                s,
+            );
             if rc != rad_hip::HIP_SUCCESS {
-                anyhow::bail!("host embed upload sync failed rc={rc}");
+                anyhow::bail!("host embed upload failed rc={rc}");
+            }
+            let rc_s = rad_hip::hipStreamSynchronize(s);
+            if rc_s != rad_hip::HIP_SUCCESS {
+                anyhow::bail!("host embed upload sync failed rc={rc_s}");
             }
         }
         Ok(())
@@ -759,7 +779,14 @@ pub fn finalize_ssd_moe_layers(
         .ok()
         .and_then(|v| v.parse::<usize>().ok())
         .map(|mb| mb << 20)
-        .unwrap_or_else(|| ((detect_system_ram_bytes() as usize * 38) / 100).min(14usize << 30));
+        .unwrap_or_else(|| {
+            let sys_b = detect_system_ram_bytes() as usize;
+            if cfg!(target_os = "macos") && sys_b <= (20usize << 30) {
+                0
+            } else {
+                ((sys_b * 38) / 100).min(14usize << 30)
+            }
+        });
 
     let mut buckets: HashMap<(usize, usize, Option<(u32, u32, u32)>), Vec<usize>> = HashMap::new();
     for (idx, l) in layers.iter().enumerate() {

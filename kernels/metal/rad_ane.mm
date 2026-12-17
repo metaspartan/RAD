@@ -47,6 +47,11 @@ struct AneEntry {
 static std::mutex g_ane_mtx;
 static std::unordered_map<AneKey, AneEntry*, AneKeyHash> g_ane_cache;
 static int g_ane_flag = -1;
+static std::atomic<uint64_t> g_ane_calls{0};
+
+uint64_t rad_ane_calls_total(void) {
+    return g_ane_calls.load(std::memory_order_relaxed);
+}
 
 int rad_ane_enabled(void) {
     if (g_ane_flag < 0) {
@@ -266,6 +271,7 @@ int rad_ane_gemm_f16_bias(
         NSError* err = nil;
         id<MLFeatureProvider> out = [ent->model predictionFromFeatures:ent->provider error:&err];
         if (!out) return 0;
+        g_ane_calls.fetch_add(1, std::memory_order_relaxed);
         MLMultiArray* y_arr = [out featureValueForName:@"y"].multiArrayValue;
         if (!y_arr) return 0;
 
@@ -487,6 +493,7 @@ int rad_ane_conv2d_f32(
         NSError* err = nil;
         id<MLFeatureProvider> out = [ent->model predictionFromFeatures:ent->provider error:&err];
         if (!out) return 0;
+        g_ane_calls.fetch_add(1, std::memory_order_relaxed);
         MLMultiArray* y_arr = [out featureValueForName:@"y"].multiArrayValue;
         if (!y_arr) return 0;
 
@@ -715,6 +722,7 @@ int rad_ane_vit_mlp_f16(
         NSError* err = nil;
         id<MLFeatureProvider> out = [ent->model predictionFromFeatures:ent->provider error:&err];
         if (!out) return 0;
+        g_ane_calls.fetch_add(1, std::memory_order_relaxed);
         MLMultiArray* y_arr = [out featureValueForName:@"y"].multiArrayValue;
         if (!y_arr) return 0;
 
@@ -756,6 +764,17 @@ struct AneSwiKeyHash {
 static std::unordered_map<AneSwiKey, AneEntry*, AneSwiKeyHash> g_ane_swi_cache;
 static std::atomic<size_t> g_ane_swi_bytes{0};
 static constexpr size_t kAneSwiMaxBytes = 3500ULL * 1024ULL * 1024ULL;
+
+static inline size_t ane_swi_budget_bytes(void) {
+    size_t ws = rad_mtl_max_working_set_bytes();
+    if (ws > 0 && ws <= 18ULL * 1024ULL * 1024ULL * 1024ULL) {
+        size_t cap = ws / 12ULL;
+        if (cap < 256ULL * 1024ULL * 1024ULL) cap = 256ULL * 1024ULL * 1024ULL;
+        if (cap > 1024ULL * 1024ULL * 1024ULL) cap = 1024ULL * 1024ULL * 1024ULL;
+        return cap;
+    }
+    return kAneSwiMaxBytes;
+}
 
 static inline int ane_llm_chunk_size(int n_embd, int n_ff) {
     if (n_ff == 8192 && n_embd <= 2048) return 256;
@@ -963,7 +982,7 @@ static AneEntry* compile_ane_swiglu_i8(
 ) {
     @autoreleasepool {
         size_t est_bytes = 3u * (size_t)n_embd * (size_t)n_ff;
-        if (g_ane_swi_bytes.load() + est_bytes > kAneSwiMaxBytes) return nullptr;
+        if (g_ane_swi_bytes.load() + est_bytes > ane_swi_budget_bytes()) return nullptr;
 
         bool tp_g = (fmt == 0 && rad_mtl_is_tp_q4(w_gate) != 0);
         bool tp_u = (fmt == 0 && rad_mtl_is_tp_q4(w_up) != 0);
@@ -1109,18 +1128,19 @@ int rad_ane_llm_ffn_split(int n_embd, int n_ff, int B, int fmt, int act_kind) {
     if (lenv && strcmp(lenv, "0") == 0) return 0;
     bool forced_nax = (lenv && (strcmp(lenv, "1") == 0 || strcmp(lenv, "force") == 0));
     bool has_nax = (rad_mtl_has_nax() != 0);
-    if (has_nax && !forced_nax) return 0;
+    bool compact_nax = (rad_mtl_is_compact_nax() != 0);
+    if (has_nax && !compact_nax && !forced_nax) return 0;
     if (fmt < 0 || fmt > 4 || (act_kind != 0 && act_kind != 1)) return 0;
-    int min_b = (n_ff >= 9000) ? 64 : 256;
+    int min_b = compact_nax ? 128 : ((n_ff >= 9000) ? 64 : 256);
     if (B < min_b || n_embd < 512 || n_embd > 8192 || n_ff < 512 || n_ff > 16384) return 0;
     if ((n_embd & 31) != 0 || (n_ff & 31) != 0) return 0;
     if (fmt == 2 && ((n_embd & 63) != 0 || (n_ff & 63) != 0)) return 0;
-    if (g_ane_swi_bytes.load() >= kAneSwiMaxBytes) return 0;
+    if (g_ane_swi_bytes.load() >= ane_swi_budget_bytes()) return 0;
 
     int chunk = ane_llm_chunk_size(n_embd, n_ff);
     if (has_nax) {
-        if (B < 512) return 0;
-        int pct = 20;
+        if (!compact_nax && B < 512) return 0;
+        int pct = compact_nax ? 35 : 20;
         if (const char* sp = getenv("RAD_ANE_SPLIT_PCT")) {
             int v = atoi(sp);
             if (v > 0 && v <= 100) pct = v;
@@ -1162,7 +1182,7 @@ void rad_ane_llm_swiglu_prewarm(
     for (int i = 0; i < n_layers; ++i) {
         total_est += 3u * (size_t)n_embd * (size_t)n_ffs[i];
     }
-    if (g_ane_swi_bytes.load() + total_est > kAneSwiMaxBytes) return;
+    if (g_ane_swi_bytes.load() + total_est > ane_swi_budget_bytes()) return;
 
     int n_thr = (n_layers < 6) ? n_layers : 6;
     std::atomic<int> next_idx{0};
@@ -1179,6 +1199,10 @@ void rad_ane_llm_swiglu_prewarm(
         });
     }
     for (auto& w : workers) w.join();
+    fprintf(stderr, "[rad-ane] prewarmed %d layers (n_embd=%d, n_ff=%d, budget=%.0fMB, used=%.0fMB)\n",
+            n_layers, n_embd, n_ffs[0],
+            (double)ane_swi_budget_bytes() / (1024.0 * 1024.0),
+            (double)g_ane_swi_bytes.load() / (1024.0 * 1024.0));
 }
 
 int rad_ane_llm_swiglu_ffn(
@@ -1267,7 +1291,7 @@ static std::unordered_map<AneLinKey, AneEntry*, AneLinKeyHash> g_ane_lin_cache;
 static AneEntry* compile_ane_linear_q4_i8(const uint8_t* w_q4, int n, int k, int chunk) {
     @autoreleasepool {
         size_t est_bytes = (size_t)n * (size_t)k;
-        if (g_ane_swi_bytes.load() + est_bytes > kAneSwiMaxBytes) return nullptr;
+        if (g_ane_swi_bytes.load() + est_bytes > ane_swi_budget_bytes()) return nullptr;
         bool tp = (rad_mtl_is_tp_q4(w_q4) != 0);
         uint64_t h = 14695981039346656037ULL;
         int dims[4] = {n, k, chunk, tp ? 1 : 0};
@@ -1342,11 +1366,11 @@ int rad_ane_linear_split(int n, int k, int b) {
     if (!rad_ane_enabled()) return 0;
     const char* lin_env = getenv("RAD_ANE_LINEAR");
     if (!lin_env || (strcmp(lin_env, "1") != 0 && strcmp(lin_env, "force") != 0)) return 0;
-    if (rad_mtl_has_nax()) return 0;
+    if (rad_mtl_has_nax() && !rad_mtl_is_compact_nax() && strcmp(lin_env, "force") != 0) return 0;
     if (b < 256 || n < 1024 || k < 1024 || n > 16384 || k > 8192) return 0;
     if ((n & 31) != 0 || (k & 31) != 0) return 0;
     if ((size_t)n * (size_t)k < 4ULL * 1024ULL * 1024ULL) return 0;
-    if (g_ane_swi_bytes.load() >= kAneSwiMaxBytes) return 0;
+    if (g_ane_swi_bytes.load() >= ane_swi_budget_bytes()) return 0;
     int chunk = 128;
     int pct = 70;
     if (const char* sp = getenv("RAD_ANE_LIN_PCT")) {

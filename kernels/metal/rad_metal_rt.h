@@ -82,6 +82,8 @@ int rad_mtl_metal4_minor(void);
 int rad_mtl_has_nax(void);
 int rad_mtl_apple_family(void);
 int rad_mtl_gpu_cores(void);
+size_t rad_mtl_max_working_set_bytes(void);
+int rad_mtl_is_compact_nax(void);
 int rad_mtl_stream_idle(hipStream_t stream);
 uint64_t rad_mtl_get_gen(void);
 

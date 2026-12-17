@@ -280,7 +280,7 @@ pub(crate) fn print_usage() {
     println!("      --ui-host <HOST>           Web UI bind address [default: 0.0.0.0] [env: RAD_UI_HOST]");
     println!("      --ui-no-auth               Allow unauthenticated Web UI access when --api-key is set");
     println!("      --smart-unload             Auto-unload idle models to standby and reload on demand [env: RAD_SMART_UNLOAD=1]");
-    println!("      --idle-unload-secs <N>     Idle timeout in seconds for smart unload [default: 300] [env: RAD_IDLE_UNLOAD_SECS]");
+    println!("      --idle-unload-secs <N>     Idle timeout in seconds for smart unload [default: 1800] [env: RAD_IDLE_UNLOAD_SECS]");
     println!("      --image-port <PORT>        Optional secondary HTTP port for RAD image API [env: RAD_IMAGE_PORT]");
     println!("      --models-dir <DIR>         Directory scanned for local models in Web UI [env: RAD_MODELS_DIR]");
     println!("      --ssd-stream               Stream cold MoE experts & large n-gram tables from NVMe SSD (auto-enabled when model exceeds VRAM) [env: RAD_SSD_STREAM=1]");
@@ -420,7 +420,7 @@ pub(crate) fn parse_cli() -> anyhow::Result<CliOpts> {
     let mut ui_host = std::env::var("RAD_UI_HOST").unwrap_or_else(|_| "0.0.0.0".to_string());
     let mut ui_no_auth = std::env::var("RAD_UI_NO_AUTH").map(|v| v == "1" || v.eq_ignore_ascii_case("true")).unwrap_or(false);
     let mut smart_unload = std::env::var("RAD_SMART_UNLOAD").map(|v| v == "1" || v.eq_ignore_ascii_case("true")).unwrap_or(false);
-    let mut idle_unload_secs: u64 = std::env::var("RAD_IDLE_UNLOAD_SECS").ok().and_then(|s| s.parse().ok()).unwrap_or(300);
+    let mut idle_unload_secs: u64 = std::env::var("RAD_IDLE_UNLOAD_SECS").ok().and_then(|s| s.parse().ok()).unwrap_or(1800);
     let mut models_dir = std::env::var("RAD_MODELS_DIR").ok().filter(|s| !s.trim().is_empty());
     let mut loop_adapter = std::env::var("RAD_LOOP_ADAPTER").ok().filter(|s| !s.trim().is_empty());
     let mut loop_depth: Option<usize> = std::env::var("RAD_LOOP_DEPTH").ok().and_then(|s| s.parse().ok());

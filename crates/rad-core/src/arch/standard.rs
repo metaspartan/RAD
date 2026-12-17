@@ -1594,14 +1594,17 @@ impl StandardLlm {
         let neox = if self.cfg.rope_neox { 1 } else { 0 };
         let act_i = self.cfg.act_kind as i32;
         #[cfg(target_os = "macos")]
-        if (b >= 256 || (b >= 64 && self.cfg.n_embd >= 2560)) && !self.ane_prewarmed && self.hadamard.is_none() {
+        if (b >= 128 || (b >= 64 && self.cfg.n_embd >= 2560)) && !self.ane_prewarmed && self.hadamard.is_none() {
             self.ane_prewarmed = true;
             let mut wgs: Vec<*const u8> = Vec::new();
             let mut wus: Vec<*const u8> = Vec::new();
             let mut wds: Vec<*const u8> = Vec::new();
             let mut fmts: Vec<i32> = Vec::new();
             let mut nffs: Vec<i32> = Vec::new();
-            let ane_moe = std::env::var("RAD_ANE_MOE").map(|v| v == "1").unwrap_or(false);
+            let compact_nax = unsafe { ops_ext::rad_mtl_is_compact_nax() != 0 };
+            let ane_moe = std::env::var("RAD_ANE_MOE")
+                .map(|v| v != "0")
+                .unwrap_or(compact_nax);
             for l in &self.layers {
                 if let Some(mlp) = match &l.ffn { StdFfn::Dense(m) => Some(m), StdFfn::MoeStacked(m) if ane_moe => m.shared.as_ref(), _ => None } {
                     if mlp.w_gate.bias.is_none()

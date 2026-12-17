@@ -1,4 +1,4 @@
-use crate::engine::{build_sampling_dist, sample_from_dist, verify_coupled_gumbel_token, Dsv41Engine, SamplingParams, MAX_BATCH, SW_SLOT_RING};
+use crate::engine::{build_sampling_dist, sample_from_dist, verify_coupled_gumbel_token, Dsv41Engine, SamplingParams, SW_SLOT_RING};
 use crate::mtp::{ngram_draft_cfg, prediction_draft};
 use crate::server::{RadMetrics, ServeEvent, ServeJob};
 use crate::vision;
@@ -14,6 +14,7 @@ use tokio::sync::mpsc;
 struct SlotCache {
     seq: Vec<i32>,
     img_sigs: Vec<(usize, usize, u64)>,
+    cache_salt: Option<String>,
     last_used: u64,
     dsa_valid: bool,
 }
@@ -23,10 +24,23 @@ impl SlotCache {
         Self {
             seq: Vec::new(),
             img_sigs: Vec::new(),
+            cache_salt: None,
             last_used: 0,
             dsa_valid: false,
         }
     }
+}
+
+struct InflightPrefill {
+    pj: PreparedJob,
+    slot: usize,
+    base: usize,
+    ctx_limit: usize,
+    lcp: usize,
+    next_idx: usize,
+    dsa_valid: bool,
+    req_seed: u64,
+    t_pre: Instant,
 }
 
 struct PreparedJob {
@@ -65,9 +79,14 @@ struct ActiveReq<'a> {
 fn compute_lcp(
     cached_seq: &[i32],
     cached_img_sigs: &[(usize, usize, u64)],
+    cached_salt: Option<&str>,
     p_ids: &[i32],
     new_img_sigs: &[(usize, usize, u64)],
+    new_salt: Option<&str>,
 ) -> usize {
+    if cached_salt != new_salt {
+        return 0;
+    }
     let mut lcp = 0usize;
     let max_lcp = cached_seq.len().min(p_ids.len().saturating_sub(1));
     while lcp < max_lcp && cached_seq[lcp] == p_ids[lcp] {
@@ -99,14 +118,18 @@ fn prepare_job(job: ServeJob, tok: &Tokenizer, eng: &Dsv41Engine, metrics: &RadM
     if job.tx.is_closed() {
         return None;
     }
-    let enc = match tok.encode(job.prompt.as_str(), false) {
-        Ok(e) => e,
-        Err(e) => {
-            let _ = job.tx.send(ServeEvent::Error(format!("{e}")));
-            return None;
-        }
+    let raw_ids: Vec<i32> = if let Some(ref ids) = job.prompt_ids {
+        ids.clone()
+    } else {
+        let enc = match tok.encode(job.prompt.as_str(), job.add_special_tokens) {
+            Ok(e) => e,
+            Err(e) => {
+                let _ = job.tx.send(ServeEvent::Error(format!("{e}")));
+                return None;
+            }
+        };
+        enc.get_ids().iter().map(|&x| x as i32).collect()
     };
-    let raw_ids: Vec<i32> = enc.get_ids().iter().map(|&x| x as i32).collect();
     let mut p_ids: Vec<i32> = Vec::with_capacity(raw_ids.len() + job.images.len() * 1024);
     let mut vis_spans: Vec<(usize, usize, usize)> = Vec::new();
     let mut img_sigs: Vec<(usize, usize, u64)> = Vec::new();
@@ -223,6 +246,7 @@ fn finish_req(
     if req.slot < slot_caches.len() {
         slot_caches[req.slot].seq = req.history;
         slot_caches[req.slot].img_sigs = req.img_sigs;
+        slot_caches[req.slot].cache_salt = req.job.cache_salt;
         slot_caches[req.slot].last_used = *tick;
         slot_caches[req.slot].dsa_valid = req.dsa_valid;
     }
@@ -335,7 +359,14 @@ fn pick_slot_for_job(
         let lcp = if busy[s] {
             0
         } else {
-            let raw = compute_lcp(&slot_caches[s].seq, &slot_caches[s].img_sigs, &pj.p_ids, &pj.img_sigs);
+            let raw = compute_lcp(
+                &slot_caches[s].seq,
+                &slot_caches[s].img_sigs,
+                slot_caches[s].cache_salt.as_deref(),
+                &pj.p_ids,
+                &pj.img_sigs,
+                pj.job.cache_salt.as_deref(),
+            );
             valid_ring_lcp(raw, slot_caches[s].seq.len(), sw_ring, sliding_window)
         };
         lcps.push(lcp);
@@ -368,7 +399,8 @@ fn build_active_req<'a>(
     let mut closed_think = !pj.job.enable_thinking;
     let mut cycle_start = 0usize;
     let mut done_reason: Option<&'static str> = None;
-    if first_tok == eos || pj.job.max_tokens == 0 || pj.job.tx.is_closed() {
+    let is_eos = !pj.job.ignore_eos && first_tok == eos;
+    if is_eos || pj.job.max_tokens == 0 || pj.job.tx.is_closed() {
         done_reason = Some("stop");
     } else {
         if think_close_id == Some(first_tok) && !closed_think {
@@ -415,7 +447,7 @@ fn build_active_req<'a>(
 pub fn run_scheduler_loop(
     mut eng: Dsv41Engine,
     mut comm: Tp2Comm,
-    tok: Tokenizer,
+    tok: Arc<Tokenizer>,
     metrics: Arc<RadMetrics>,
     mut job_rx: mpsc::UnboundedReceiver<ServeJob>,
 ) {
@@ -435,13 +467,19 @@ pub fn run_scheduler_loop(
     let max_slots = (eng.max_ctx / slot_ctx).clamp(1, 8);
     let env_multi_k: Option<usize> = std::env::var("RAD_MULTI_MTP_K").ok().and_then(|s| s.parse().ok());
     let disable_multi_mtp = std::env::var("RAD_NO_MULTI_MTP").map(|v| v == "1").unwrap_or(false);
+    let interleave_chunk = std::env::var("RAD_PREFILL_INTERLEAVE")
+        .ok()
+        .and_then(|s| s.parse::<usize>().ok())
+        .unwrap_or(1024)
+        .clamp(256, SW_SLOT_RING.saturating_sub(256));
     let mut slot_caches: Vec<SlotCache> = (0..max_slots).map(|_| SlotCache::new()).collect();
     let mut pending: VecDeque<PreparedJob> = VecDeque::new();
     let mut active: Vec<ActiveReq<'_>> = Vec::new();
+    let mut inflight: Option<InflightPrefill> = None;
     let mut tick = 0u64;
 
     loop {
-        if active.is_empty() && pending.is_empty() {
+        if active.is_empty() && pending.is_empty() && inflight.is_none() {
             let Some(job) = job_rx.blocking_recv() else {
                 break;
             };
@@ -483,7 +521,132 @@ pub fn run_scheduler_loop(
             }
         }
 
-        while !pending.is_empty() {
+        if let Some(mut ip) = inflight.take() {
+            if ip.pj.job.tx.is_closed() {
+                slot_caches[ip.slot].seq.clear();
+                slot_caches[ip.slot].img_sigs.clear();
+                slot_caches[ip.slot].cache_salt = None;
+                slot_caches[ip.slot].dsa_valid = false;
+                metrics.requests_active.fetch_sub(1, Ordering::Relaxed);
+            } else {
+                let n = ip.pj.p_ids.len();
+                let chunk_end = (ip.next_idx + interleave_chunk).min(n);
+                let chunk = &ip.pj.p_ids[ip.next_idx..chunk_end];
+                let is_last = chunk_end >= n;
+                let _ = eng.set_kv_slot_synced_dsa(ip.base, ip.ctx_limit, ip.dsa_valid, &mut comm);
+                let _ = eng.set_pos_synced(ip.next_idx, 0, &mut comm);
+                if !eng.engram_layers.is_empty() {
+                    eng.tok_history.clear();
+                    eng.tok_history.extend_from_slice(&ip.pj.p_ids[..ip.next_idx]);
+                }
+                if is_last {
+                    let pre_res = eng.prefill_tokens_sampled(chunk, &ip.pj.job.sampling, ip.req_seed, &mut comm);
+                    match pre_res {
+                        Ok(first_tok) => {
+                            metrics.ttft_us_sum.fetch_add(ip.t_pre.elapsed().as_micros() as u64, Ordering::Relaxed);
+                            metrics.ttft_count.fetch_add(1, Ordering::Relaxed);
+                            let new_pos = eng.pos;
+                            metrics.kv_pos.store(new_pos as u64, Ordering::Relaxed);
+                            let (req, done_reason) = build_active_req(
+                                ip.pj,
+                                ip.slot,
+                                ip.base,
+                                ip.ctx_limit,
+                                new_pos,
+                                ip.lcp,
+                                first_tok,
+                                false,
+                                eng.mtp.is_some(),
+                                ip.dsa_valid,
+                                ip.req_seed,
+                                eos,
+                                think_close_id,
+                                &tok,
+                                &metrics,
+                            );
+                            if let Some(reason) = done_reason {
+                                finish_req(req, reason, &mut slot_caches, slot_ctx, &mut tick, &metrics);
+                            } else {
+                                for r in &mut active {
+                                    if r.exclusive && r.pos + 64 < slot_ctx {
+                                        r.exclusive = false;
+                                        r.ctx_limit = slot_ctx;
+                                    }
+                                }
+                                active.push(req);
+                            }
+                        }
+                        Err(e) => {
+                            slot_caches[ip.slot].seq.clear();
+                            slot_caches[ip.slot].img_sigs.clear();
+                            slot_caches[ip.slot].cache_salt = None;
+                            slot_caches[ip.slot].dsa_valid = false;
+                            metrics.requests_active.fetch_sub(1, Ordering::Relaxed);
+                            let _ = ip.pj.job.tx.send(ServeEvent::Error(format!("{e}")));
+                        }
+                    }
+                } else {
+                    let sw = eng.cfg.text_config.sliding_window.max(256);
+                    let need_mtp = n.saturating_sub(chunk_end) < sw;
+                    let cmd = if need_mtp { 1u32 } else { 7u32 };
+                    let step_res = comm
+                        .broadcast_cmd_i32_vec(cmd, chunk)
+                        .map_err(anyhow::Error::from)
+                        .and_then(|_| eng.step_batch_no_head(chunk, &mut comm, need_mtp));
+                    match step_res {
+                        Ok(()) => {
+                            ip.next_idx = chunk_end;
+                            inflight = Some(ip);
+                        }
+                        Err(e) => {
+                            slot_caches[ip.slot].seq.clear();
+                            slot_caches[ip.slot].img_sigs.clear();
+                            slot_caches[ip.slot].cache_salt = None;
+                            slot_caches[ip.slot].dsa_valid = false;
+                            metrics.requests_active.fetch_sub(1, Ordering::Relaxed);
+                            let _ = ip.pj.job.tx.send(ServeEvent::Error(format!("{e}")));
+                        }
+                    }
+                }
+            }
+        }
+
+        while !pending.is_empty() && inflight.is_none() {
+            if pending.front().map(|p| p.job.want_prompt_logprobs).unwrap_or(false) {
+                if !active.is_empty() {
+                    break;
+                }
+                let pj = pending.pop_front().unwrap();
+                if pj.job.tx.is_closed() {
+                    continue;
+                }
+                let prompt_n = pj.p_ids.len();
+                metrics.requests_active.fetch_add(1, Ordering::Relaxed);
+                metrics.prompt_tokens.fetch_add(prompt_n as u64, Ordering::Relaxed);
+                for c in &mut slot_caches {
+                    c.seq.clear();
+                    c.img_sigs.clear();
+                    c.cache_salt = None;
+                    c.dsa_valid = false;
+                }
+                let _ = eng.set_kv_slot_synced_dsa(0, eng.max_ctx, true, &mut comm);
+                let _ = eng.set_pos_synced(0, 0, &mut comm);
+                if !eng.engram_layers.is_empty() {
+                    eng.tok_history.clear();
+                }
+                let lp_res = eng.score_prompt_logprobs(&pj.p_ids, &mut comm);
+                metrics.requests_active.fetch_sub(1, Ordering::Relaxed);
+                match lp_res {
+                    Ok(token_logprobs) => {
+                        metrics.requests_completed.fetch_add(1, Ordering::Relaxed);
+                        let _ = pj.job.tx.send(ServeEvent::PromptLogprobs { prompt_n, token_logprobs });
+                    }
+                    Err(e) => {
+                        let _ = pj.job.tx.send(ServeEvent::Error(format!("{e}")));
+                    }
+                }
+                continue;
+            }
             if active.iter().any(|r| r.exclusive && r.pos + 64 >= slot_ctx) {
                 break;
             }
@@ -507,12 +670,13 @@ pub fn run_scheduler_loop(
                 break;
             }
 
-            if !need_exclusive && pending.len() >= 2 && free_slots >= 2 {
+            if !need_exclusive && pending.len() >= 2 && free_slots >= 2 && active.is_empty() {
                 let mut batch: Vec<(PreparedJob, usize, usize, usize)> = Vec::new();
                 let mut total_toks = 0usize;
-                let max_pack_toks = 6144usize.min(MAX_BATCH);
+                let max_pack_toks = 4096usize.min(SW_SLOT_RING.saturating_sub(256));
                 while let Some(front) = pending.front() {
                     if batch.len() >= free_slots
+                        || front.job.want_prompt_logprobs
                         || !front.vis_spans.is_empty()
                         || front.p_ids.len() + 64 >= slot_ctx
                     {
@@ -521,7 +685,14 @@ pub fn run_scheduler_loop(
                     let Some(chosen) = pick_slot_for_job(front, &busy, &slot_caches, false, sw_ring, sliding_window) else {
                         break;
                     };
-                    let raw_lcp = compute_lcp(&slot_caches[chosen].seq, &slot_caches[chosen].img_sigs, &front.p_ids, &front.img_sigs);
+                    let raw_lcp = compute_lcp(
+                        &slot_caches[chosen].seq,
+                        &slot_caches[chosen].img_sigs,
+                        slot_caches[chosen].cache_salt.as_deref(),
+                        &front.p_ids,
+                        &front.img_sigs,
+                        front.job.cache_salt.as_deref(),
+                    );
                     let lcp = valid_ring_lcp(raw_lcp, slot_caches[chosen].seq.len(), sw_ring, sliding_window)
                         .min(slot_ctx.saturating_sub(2));
                     let rem = front.p_ids.len().saturating_sub(lcp).max(1);
@@ -645,8 +816,10 @@ pub fn run_scheduler_loop(
             let raw_lcp = compute_lcp(
                 &slot_caches[chosen_slot].seq,
                 &slot_caches[chosen_slot].img_sigs,
+                slot_caches[chosen_slot].cache_salt.as_deref(),
                 &pj.p_ids,
                 &pj.img_sigs,
+                pj.job.cache_salt.as_deref(),
             );
             let mut lcp = valid_ring_lcp(raw_lcp, slot_caches[chosen_slot].seq.len(), sw_ring, sliding_window)
                 .min(ctx_limit.saturating_sub(2));
@@ -666,6 +839,21 @@ pub fn run_scheduler_loop(
             if lcp > 0 {
                 metrics.prefix_cache_hits.fetch_add(1, Ordering::Relaxed);
                 metrics.cached_prompt_tokens.fetch_add(lcp as u64, Ordering::Relaxed);
+            }
+            let rem_toks = prompt_n.saturating_sub(lcp);
+            if !active.is_empty() && !exclusive && pj.vis_spans.is_empty() && rem_toks > interleave_chunk {
+                inflight = Some(InflightPrefill {
+                    pj,
+                    slot: chosen_slot,
+                    base,
+                    ctx_limit,
+                    lcp,
+                    next_idx: lcp,
+                    dsa_valid,
+                    req_seed,
+                    t_pre: Instant::now(),
+                });
+                break;
             }
             let _ = eng.set_kv_slot_synced_dsa(base, ctx_limit, dsa_valid, &mut comm);
             let _ = eng.set_pos_synced(lcp, 0, &mut comm);
@@ -742,7 +930,7 @@ pub fn run_scheduler_loop(
 
         if active.len() == 1 && active[0].mtp_synced {
             let req = &mut active[0];
-            if req.slot == 0 && !req.exclusive {
+            if req.slot == 0 && !req.exclusive && inflight.is_none() {
                 req.exclusive = true;
                 req.ctx_limit = eng.max_ctx;
             }
@@ -780,9 +968,15 @@ pub fn run_scheduler_loop(
                         metrics.spec_rounds.fetch_add(1, Ordering::Relaxed);
                     }
                     let last = *accepted.last().unwrap_or(&eos);
+                    let ign_eos = req.job.ignore_eos;
+                    let think_budget = if req.job.enable_thinking && !ign_eos && req.job.max_tokens >= 256 {
+                        (req.job.max_tokens * 3) / 4
+                    } else {
+                        usize::MAX
+                    };
                     for &a in &accepted[..accepted.len().saturating_sub(1)] {
-                        if a == eos || req.gen_ids.len() >= req.job.max_tokens || req.job.tx.is_closed() {
-                            done_reason = Some(if a == eos || req.job.tx.is_closed() { "stop" } else { "length" });
+                        if (!ign_eos && a == eos) || req.gen_ids.len() >= req.job.max_tokens || req.job.tx.is_closed() {
+                            done_reason = Some(if (!ign_eos && a == eos) || req.job.tx.is_closed() { "stop" } else { "length" });
                             break;
                         }
                         let mut skip_emit = false;
@@ -811,7 +1005,21 @@ pub fn run_scheduler_loop(
                         }
                     }
                     if done_reason.is_none() {
-                        if rad_http::detect_degenerate_cycle(&req.gen_ids[req.cycle_start..]) {
+                        if !req.closed_think && req.gen_ids.len() >= think_budget {
+                            if let Some(tc_id) = think_close_id {
+                                req.closed_think = true;
+                                req.cycle_start = req.gen_ids.len() + 1;
+                                req.gen_ids.push(tc_id as u32);
+                                metrics.generated_tokens.fetch_add(1, Ordering::Relaxed);
+                                if let Ok(Some(delta)) = req.dec_stream.step(tc_id as u32) {
+                                    if !delta.is_empty() {
+                                        let _ = req.job.tx.send(ServeEvent::Token(delta));
+                                    }
+                                }
+                                eng.last_acc = 0;
+                                req.next_tok = tc_id;
+                            }
+                        } else if !ign_eos && rad_http::detect_degenerate_cycle(&req.gen_ids[req.cycle_start..]) {
                             if !req.closed_think {
                                 if let Some(tc_id) = think_close_id {
                                     req.closed_think = true;
@@ -831,7 +1039,7 @@ pub fn run_scheduler_loop(
                             } else {
                                 done_reason = Some("stop");
                             }
-                        } else if last == eos || req.job.tx.is_closed() {
+                        } else if (!ign_eos && last == eos) || req.job.tx.is_closed() {
                             done_reason = Some("stop");
                         } else if req.gen_ids.len() >= req.job.max_tokens || req.pos + 1 >= req.ctx_limit {
                             done_reason = Some("length");
@@ -1054,9 +1262,15 @@ pub fn run_scheduler_loop(
                 let rem_emit = r.job.max_tokens.saturating_sub(r.gen_ids.len()).max(1);
                 let acc_lim = k_ver.min(rem_emit);
                 let mut n_acc = 1usize;
+                let ign_eos = r.job.ignore_eos;
+                let think_budget = if r.job.enable_thinking && !ign_eos && r.job.max_tokens >= 256 {
+                    (r.job.max_tokens * 3) / 4
+                } else {
+                    usize::MAX
+                };
                 for j in 0..(acc_lim - 1) {
                     let p = preds[u * k_ver + j];
-                    if p == eos {
+                    if !ign_eos && p == eos {
                         break;
                     }
                     if p == drafts[u][j + 1] {
@@ -1077,8 +1291,8 @@ pub fn run_scheduler_loop(
                 }
                 let mut done_reason: Option<&'static str> = None;
                 for &a in &drafts[u][1..n_acc] {
-                    if a == eos || r.gen_ids.len() >= r.job.max_tokens || r.job.tx.is_closed() {
-                        done_reason = Some(if a == eos || r.job.tx.is_closed() { "stop" } else { "length" });
+                    if (!ign_eos && a == eos) || r.gen_ids.len() >= r.job.max_tokens || r.job.tx.is_closed() {
+                        done_reason = Some(if (!ign_eos && a == eos) || r.job.tx.is_closed() { "stop" } else { "length" });
                         break;
                     }
                     if think_close_id == Some(a) && !r.closed_think {
@@ -1095,7 +1309,20 @@ pub fn run_scheduler_loop(
                     }
                 }
                 if done_reason.is_none() {
-                    if rad_http::detect_degenerate_cycle(&r.gen_ids[r.cycle_start..]) {
+                    if !r.closed_think && r.gen_ids.len() >= think_budget {
+                        if let Some(tc_id) = think_close_id {
+                            r.closed_think = true;
+                            r.cycle_start = r.gen_ids.len() + 1;
+                            r.gen_ids.push(tc_id as u32);
+                            metrics.generated_tokens.fetch_add(1, Ordering::Relaxed);
+                            if let Ok(Some(delta)) = r.dec_stream.step(tc_id as u32) {
+                                if !delta.is_empty() {
+                                    let _ = r.job.tx.send(ServeEvent::Token(delta));
+                                }
+                            }
+                            r.next_tok = tc_id;
+                        }
+                    } else if !ign_eos && rad_http::detect_degenerate_cycle(&r.gen_ids[r.cycle_start..]) {
                         if !r.closed_think {
                             if let Some(tc_id) = think_close_id {
                                 r.closed_think = true;
@@ -1114,7 +1341,7 @@ pub fn run_scheduler_loop(
                         } else {
                             done_reason = Some("stop");
                         }
-                    } else if last_pred == eos || r.job.tx.is_closed() {
+                    } else if (!ign_eos && last_pred == eos) || r.job.tx.is_closed() {
                         done_reason = Some("stop");
                     } else if r.gen_ids.len() >= r.job.max_tokens || r.pos + 1 >= r.ctx_limit {
                         done_reason = Some("length");
@@ -1189,7 +1416,8 @@ pub fn run_scheduler_loop(
                 max_pos = r.pos;
             }
             let pred = preds[i];
-            if pred == eos || r.job.tx.is_closed() {
+            let ign_eos = r.job.ignore_eos;
+            if (!ign_eos && pred == eos) || r.job.tx.is_closed() {
                 done_list.push((i, "stop"));
                 continue;
             }
@@ -1209,7 +1437,7 @@ pub fn run_scheduler_loop(
                     continue;
                 }
             }
-            if rad_http::detect_degenerate_cycle(&r.gen_ids[r.cycle_start..]) {
+            if !ign_eos && rad_http::detect_degenerate_cycle(&r.gen_ids[r.cycle_start..]) {
                 if !r.closed_think {
                     if let Some(tc_id) = think_close_id {
                         r.closed_think = true;
@@ -1309,5 +1537,12 @@ mod tests {
         assert_eq!(valid_ring_lcp(22, 3_500, 4096, 2048), 22);
         assert_eq!(valid_ring_lcp(185_759, 187_807, 4096, 2048), 185_759);
         assert_eq!(valid_ring_lcp(185_758, 187_807, 4096, 2048), 0);
+    }
+
+    #[test]
+    fn prefill_chunk_never_wraps_sw_slot_ring() {
+        let max_safe = SW_SLOT_RING.saturating_sub(256);
+        assert!(4096 <= max_safe);
+        assert!(max_safe + 128 < SW_SLOT_RING);
     }
 }

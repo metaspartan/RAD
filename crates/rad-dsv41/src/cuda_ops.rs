@@ -649,6 +649,16 @@ extern "C" {
         stream: CudaStream,
     );
 
+    pub fn rad_cuda_row_logsumexp_target_f16(
+        logits: *const c_void,
+        target_ids: *const i32,
+        out_stats: *mut c_void,
+        m: i32,
+        vocab_offset: i32,
+        v_local: i32,
+        stream: CudaStream,
+    );
+
     #[allow(dead_code)]
     pub fn rad_cuda_markov_argmax_multi_f16(
         logits: *const c_void,

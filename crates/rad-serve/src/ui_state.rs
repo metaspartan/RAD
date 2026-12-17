@@ -73,7 +73,7 @@ impl Default for ModelArchMeta {
 }
 
 fn default_idle_unload_secs() -> u64 {
-    300
+    1800
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -109,7 +109,7 @@ impl Default for UiRuntimeSettings {
             mtp_depth: 0,
             prefix_cache_enabled: true,
             smart_unload_enabled: false,
-            idle_unload_secs: 300,
+            idle_unload_secs: 1800,
             flux_default_steps: 16,
             flux_default_width: 1024,
             flux_default_height: 1024,

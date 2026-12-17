@@ -1460,8 +1460,22 @@ impl Dsv41Engine {
             aux,
         );
 
-        let eff_top_p = self.expert_top_p;
-        let keep_first = if self.expert_top_p_anchor_full && mi > 1 && mi < 128 { 1 } else { 0 };
+        static COAL_K: OnceLock<i32> = OnceLock::new();
+        let coal_k = *COAL_K.get_or_init(|| {
+            std::env::var("RAD_MOE_COAL_K")
+                .ok()
+                .and_then(|s| s.parse::<i32>().ok())
+                .unwrap_or(6)
+                .clamp(0, 8)
+        });
+        let eff_top_p = if mi >= 128 { 1.0f32 } else { self.expert_top_p };
+        let keep_first = if coal_k > 0 && mi >= 2 && mi <= 32 {
+            1 + coal_k
+        } else if self.expert_top_p_anchor_full && mi > 1 && mi < 128 {
+            1
+        } else {
+            0
+        };
         cuda_ops::rad_cuda_moe_route_sqrtsoftplus_topp(
             self.d_normed.ptr,
             lw.gate_w.ptr,
@@ -1940,8 +1954,8 @@ impl Dsv41Engine {
         let chunk_sz = std::env::var("RAD_PREFILL_CHUNK")
             .ok()
             .and_then(|s| s.parse::<usize>().ok())
-            .unwrap_or(6144)
-            .clamp(512, MAX_BATCH);
+            .unwrap_or(4096)
+            .clamp(512, SW_SLOT_RING.saturating_sub(256));
         let mut chunks = Vec::new();
         let mut ci = 0usize;
         while ci < n {
@@ -2241,8 +2255,8 @@ impl Dsv41Engine {
         let chunk_sz = std::env::var("RAD_PREFILL_CHUNK")
             .ok()
             .and_then(|s| s.parse::<usize>().ok())
-            .unwrap_or(6144)
-            .clamp(512, MAX_BATCH);
+            .unwrap_or(4096)
+            .clamp(512, SW_SLOT_RING.saturating_sub(256));
         self.pending_engram.clear();
         let mut full_hist: Option<(Vec<i32>, usize, Vec<(usize, usize)>, usize)> = None;
         let mut sent_r1_plan = false;
@@ -2392,8 +2406,19 @@ impl Dsv41Engine {
         let t5 = std::time::Instant::now();
         unsafe {
             cuda_ops::rad_cuda_mhc_sinkhorn_pre_coeff_rmsnorm(self.d_streams.ptr, b_self, b_peer, lw.hc_ffn_fn.ptr, lw.hc_ffn_base.ptr, lw.hc_ffn_scale.ptr, self.d_pre_a.ptr, lw.ffn_norm.ptr, self.d_h_coeff.ptr, self.d_pre_b.ptr, self.d_normed.ptr, mi, d as i32, tc.hc_sinkhorn_iters as i32, tc.rms_norm_eps, tc.hc_eps, stream);
+            let coal_k = std::env::var("RAD_MOE_COAL_K")
+                .ok()
+                .and_then(|s| s.parse::<i32>().ok())
+                .unwrap_or(4)
+                .clamp(0, 8);
             let eff_top_p = if mi >= 128 { 1.0f32 } else { self.expert_top_p };
-            let keep_first = if self.expert_top_p_anchor_full && mi > 1 && mi < 128 { 1 } else { 0 };
+            let keep_first = if coal_k > 0 && mi >= 2 && mi <= 32 {
+                1 + coal_k
+            } else if self.expert_top_p_anchor_full && mi > 1 && mi < 128 {
+                1
+            } else {
+                0
+            };
             cuda_ops::rad_cuda_moe_route_sqrtsoftplus_topp(self.d_normed.ptr, lw.gate_w.ptr, lw.gate_bias.ptr, self.d_gate_raw.ptr, self.d_gate_sel.ptr, self.d_topk_ids.ptr, self.d_topk_weights.ptr, mi, tc.n_routed_experts as i32, d as i32, tc.num_experts_per_tok as i32, tc.routed_scaling_factor, eff_top_p, keep_first, stream);
         }
         let _ = sync_t();
@@ -2481,8 +2506,8 @@ impl Dsv41Engine {
         let chunk_sz = std::env::var("RAD_PREFILL_CHUNK")
             .ok()
             .and_then(|s| s.parse::<usize>().ok())
-            .unwrap_or(6144)
-            .clamp(512, MAX_BATCH);
+            .unwrap_or(4096)
+            .clamp(512, SW_SLOT_RING.saturating_sub(256));
         self.pending_engram.clear();
         let mut full_hist: Option<(Vec<i32>, usize, Vec<(usize, usize)>, usize)> = None;
         let mut sent_r1_plan = false;
@@ -2555,6 +2580,112 @@ impl Dsv41Engine {
         r
     }
 
+    pub fn score_prompt_logprobs_chunk(&mut self, tokens: &[i32], targets: &[i32], comm: &mut Tp2Comm) -> Result<Vec<f32>> {
+        let m = tokens.len();
+        if m == 0 {
+            return Ok(Vec::new());
+        }
+        self.forward_layers(tokens, comm, false)?;
+        let d = self.cfg.text_config.hidden_size;
+        let v_local = self.head.n;
+        let vocab_offset = (self.rank * v_local) as i32;
+        let stream: CudaStream = std::ptr::null_mut();
+        let mb = MAX_DECODE_BATCH.min(128);
+        let mut local_stats: Vec<f32> = Vec::with_capacity(m * 3);
+        let mut r0 = 0usize;
+        while r0 < m {
+            let r1 = (r0 + mb).min(m);
+            let cur_m = r1 - r0;
+            let tgt_bytes = unsafe {
+                std::slice::from_raw_parts(targets[r0..r1].as_ptr() as *const u8, cur_m * 4)
+            };
+            self.d_gather_idx.copy_from(tgt_bytes, Some(stream)).map_err(CudaFail)?;
+            unsafe {
+                let head_in = (self.d_normed.ptr as *const u8).add(r0 * d * 2) as *const c_void;
+                self.exl3_proj(head_in, &self.head, self.d_logits.ptr, cur_m as i32, 0, stream);
+                cuda_ops::rad_cuda_row_logsumexp_target_f16(
+                    self.d_logits.ptr,
+                    self.d_gather_idx.ptr as *const i32,
+                    self.d_topk_vals.ptr,
+                    cur_m as i32,
+                    vocab_offset,
+                    v_local as i32,
+                    stream,
+                );
+            }
+            rad_cuda::sync_device().map_err(CudaFail)?;
+            local_stats.extend_from_slice(&self.d_topk_vals.as_f32_slice()[..cur_m * 3]);
+            r0 = r1;
+        }
+        if self.world <= 1 {
+            let mut out = Vec::with_capacity(m);
+            for i in 0..m {
+                let mx = local_stats[i * 3];
+                let se = local_stats[i * 3 + 1].max(1e-30f32);
+                let tv = local_stats[i * 3 + 2];
+                out.push(tv - (mx + se.ln()));
+            }
+            return Ok(out);
+        }
+        if self.rank == 0 {
+            let peer_bytes = comm.recv_bytes()?;
+            let mut out = Vec::with_capacity(m);
+            for i in 0..m {
+                let m0 = local_stats[i * 3];
+                let s0 = local_stats[i * 3 + 1];
+                let t0 = local_stats[i * 3 + 2];
+                let off = i * 12;
+                let m1 = f32::from_le_bytes([peer_bytes[off], peer_bytes[off + 1], peer_bytes[off + 2], peer_bytes[off + 3]]);
+                let s1 = f32::from_le_bytes([peer_bytes[off + 4], peer_bytes[off + 5], peer_bytes[off + 6], peer_bytes[off + 7]]);
+                let t1 = f32::from_le_bytes([peer_bytes[off + 8], peer_bytes[off + 9], peer_bytes[off + 10], peer_bytes[off + 11]]);
+                let g_mx = m0.max(m1);
+                let g_se = (s0 * (m0 - g_mx).exp() + s1 * (m1 - g_mx).exp()).max(1e-30f32);
+                let g_tv = if t0.is_finite() { t0 } else { t1 };
+                out.push(g_tv - (g_mx + g_se.ln()));
+            }
+            Ok(out)
+        } else {
+            let bytes = unsafe {
+                std::slice::from_raw_parts(local_stats.as_ptr() as *const u8, local_stats.len() * 4)
+            };
+            comm.send_bytes(bytes)?;
+            Ok(Vec::new())
+        }
+    }
+
+    pub fn score_prompt_logprobs(&mut self, tokens: &[i32], comm: &mut Tp2Comm) -> Result<Vec<Option<f32>>> {
+        let n = tokens.len();
+        if n == 0 {
+            return Ok(Vec::new());
+        }
+        let mut out: Vec<Option<f32>> = vec![None; n];
+        if n == 1 {
+            return Ok(out);
+        }
+        let chunk_sz = std::env::var("RAD_PREFILL_CHUNK")
+            .ok()
+            .and_then(|s| s.parse::<usize>().ok())
+            .unwrap_or(4096)
+            .clamp(512, SW_SLOT_RING.saturating_sub(256));
+        let mut idx = 0usize;
+        while idx < n - 1 {
+            let chunk_end = (idx + chunk_sz).min(n - 1);
+            let chunk = &tokens[idx..chunk_end];
+            let targets = &tokens[idx + 1..chunk_end + 1];
+            let mut flat = Vec::with_capacity(1 + chunk.len() * 2);
+            flat.push(chunk.len() as i32);
+            flat.extend_from_slice(chunk);
+            flat.extend_from_slice(targets);
+            comm.broadcast_cmd_i32_vec(20u32, &flat)?;
+            let lps = self.score_prompt_logprobs_chunk(chunk, targets, comm)?;
+            for (k, &lp) in lps.iter().enumerate() {
+                out[idx + 1 + k] = Some(lp);
+            }
+            idx = chunk_end;
+        }
+        Ok(out)
+    }
+
     pub fn draft_dspark(&mut self, anchor: i32, n_blocks: usize, comm: &mut Tp2Comm) -> Result<Vec<i32>> {
         let Some(mtp) = self.mtp.take() else {
             return Ok(vec![anchor]);
@@ -2601,16 +2732,13 @@ impl Dsv41Engine {
         let draft_blk_ms = if self.draft_head.is_some() || self.head_screen.is_some() { 4.2f32 } else { 4.8f32 };
         let ver_ms_at = |m_len: usize| -> f32 {
             match m_len {
-                0..=1 => 34.0f32,
-                2 => 40.5f32,
-                3 => 41.5f32,
-                4 => 42.3f32,
-                5 => 43.0f32,
-                6 => 43.8f32,
-                7..=8 => 47.0f32,
-                9..=11 => 52.0f32,
-                12..=16 => 64.0f32,
-                _ => 80.0f32,
+                0..=1 => 25.0f32,
+                2..=4 => 31.0f32,
+                5..=6 => 36.0f32,
+                7..=8 => 40.0f32,
+                9..=11 => 46.0f32,
+                12..=16 => 56.0f32,
+                _ => 72.0f32,
             }
         };
         let mut p_cum = 1.0f32;
@@ -2889,7 +3017,7 @@ impl Dsv41Engine {
             std::env::var("RAD_MAX_DSPARK_BLK")
                 .ok()
                 .and_then(|s| s.parse::<usize>().ok())
-                .unwrap_or(2)
+                .unwrap_or(3)
                 .clamp(1, 4)
         });
         let max_k_lim = if self.last_acc >= 96 {
@@ -2907,7 +3035,7 @@ impl Dsv41Engine {
         let (draft, mode) = if max_k >= 4 {
             if let Some(pd) = prediction_draft_cfg(pred_ids, history, anchor, max_k.max(64).min(self.kv_slot_ctx.saturating_sub(self.pos + 1)), self.last_acc) {
                 (pd, "prediction")
-            } else if let Some(ng) = ngram_draft_cfg(history, anchor, max_k, in_edit) {
+            } else if let Some(ng) = ngram_draft_cfg(history, anchor, max_k, in_edit).filter(|v| self.mtp.is_none() || in_edit || v.len() >= 12) {
                 (ng, "ngram")
             } else if self.mtp.is_some() {
                 let n_blk = max_blk.min(((self.kv_slot_ctx.saturating_sub(self.pos + 1)) / 5).max(1));
@@ -3009,16 +3137,13 @@ impl Dsv41Engine {
         let draft_blk_ms = if self.draft_head.is_some() || self.head_screen.is_some() { 4.2f32 } else { 4.8f32 };
         let ver_ms_at = |m_len: usize| -> f32 {
             match m_len {
-                0..=1 => 34.0f32,
-                2 => 40.5f32,
-                3 => 41.5f32,
-                4 => 42.3f32,
-                5 => 43.0f32,
-                6 => 43.8f32,
-                7..=8 => 47.0f32,
-                9..=11 => 52.0f32,
-                12..=16 => 64.0f32,
-                _ => 80.0f32,
+                0..=1 => 25.0f32,
+                2..=4 => 31.0f32,
+                5..=6 => 36.0f32,
+                7..=8 => 40.0f32,
+                9..=11 => 46.0f32,
+                12..=16 => 56.0f32,
+                _ => 72.0f32,
             }
         };
         out.push(anchor);

@@ -233,6 +233,28 @@
     }
   }
 
+  const ACTIVE_GPU_PHASES = new Set(['loading', 'prefilling', 'generating', 'imaging', 'video', '3d', 'audio']);
+
+  function hasResidentModel(snap) {
+    if (!snap) return false;
+    const sum = snap.summary || {};
+    if (sum.llm_resident === true) return true;
+    if (sum.image_resident === true) return true;
+    if (sum.video_resident === true) return true;
+    if (sum.mesh3d_resident === true) return true;
+    if (sum.audio_resident === true) return true;
+    if (snap.image && snap.image.loaded && snap.image.status !== 'standby') return true;
+    return false;
+  }
+
+  function isGpuWorking(snap) {
+    if (!snap || !snap.summary) return false;
+    const phase = snap.summary.phase || 'idle';
+    if (!ACTIVE_GPU_PHASES.has(phase)) return false;
+    if (phase === 'loading') return true;
+    return hasResidentModel(snap);
+  }
+
   function drawTopology(snap) {
     const canvas = $('matrixCanvas');
     if (!canvas || !snap) return;
@@ -243,9 +265,12 @@
     const kinds = Array.isArray(arch.layer_kinds) && arch.layer_kinds.length ? arch.layer_kinds : new Array(32).fill(1);
     const cols = kinds.length;
     const rows = 14;
-    const phase = (snap.summary && snap.summary.phase) || 'idle';
-    const isToolWait = phase === 'tool_wait';
-    const busy = phase !== 'idle' && !isToolWait;
+    const sum = snap.summary || {};
+    const phase = sum.phase || 'idle';
+    const llmResident = sum.llm_resident === true;
+    const resident = hasResidentModel(snap);
+    const loading = phase === 'loading';
+    const working = isGpuWorking(snap);
     const gpu0 = (snap.hardware && snap.hardware.gpus && snap.hardware.gpus[0]) || null;
     const vramFrac = gpu0 && gpu0.vram_total_bytes > 0 ? Math.min(1, gpu0.vram_used_bytes / gpu0.vram_total_bytes) : 0;
 
@@ -265,8 +290,11 @@
       }
     }
 
-    const t = state.matrixPhase;
-    const activeWaveCol = busy ? ((t * 0.45) % cols) : isToolWait ? ((t * 0.18) % cols) : -10;
+    const t = working ? state.matrixPhase : 0;
+    const waveSpeed = loading ? 0.32 : (phase === 'prefilling' ? 0.62 : 0.45);
+    const activeWaveCol = working ? ((t * waveSpeed) % cols) : -10;
+    const isMediaWork = phase === 'imaging' || phase === 'video' || phase === '3d' || phase === 'audio';
+    const loadedCols = resident ? cols : 0;
 
     for (let c = 0; c < cols; c++) {
       const k = kinds[c];
@@ -275,45 +303,87 @@
       const x = c * (cellW + gapX);
       const isHover = c === state.hoverCol;
 
-      if (isPle) {
-        ctx.fillStyle = '#e5a44d';
+      if (!resident && !loading) {
+        ctx.fillStyle = isHover ? 'rgba(125, 136, 150, 0.55)' : 'rgba(38, 44, 54, 0.45)';
+        ctx.fillRect(x, 1, cellW, 1.5);
+      } else if (loading) {
+        const dLoad = Math.abs(c - activeWaveCol);
+        const lPulse = Math.max(0, 1 - dLoad / 5.0);
+        ctx.fillStyle = lPulse > 0.2 ? 'rgba(229, 164, 77, ' + (0.35 + lPulse * 0.6).toFixed(2) + ')' : 'rgba(56, 64, 76, 0.5)';
+        ctx.fillRect(x, 0.5, cellW, 2);
+      } else if (isPle && llmResident) {
+        ctx.fillStyle = working ? '#e5a44d' : 'rgba(229, 164, 77, 0.55)';
         ctx.fillRect(x, 0, cellW, 2.5);
-      } else if (isAttn) {
-        ctx.fillStyle = isHover ? '#a8c6e5' : '#4a6684';
+      } else if (isAttn && llmResident) {
+        ctx.fillStyle = isHover ? '#a8c6e5' : (working ? '#5c7fa3' : 'rgba(74, 102, 132, 0.65)');
         ctx.fillRect(x, 1, cellW, 1.5);
       } else if (isHover) {
         ctx.fillStyle = '#2ee6a6';
         ctx.fillRect(x, 0.5, cellW, 2);
+      } else {
+        ctx.fillStyle = 'rgba(64, 74, 88, 0.45)';
+        ctx.fillRect(x, 1, cellW, 1.5);
       }
 
       const distWave = Math.abs(c - activeWaveCol);
-      const colPulse = busy ? Math.max(0, 1 - distWave / 5.5) : 0;
-      const toolPulse = isToolWait ? Math.max(0, 1 - distWave / 4.0) : 0;
+      const colPulse = working ? Math.max(0, 1 - distWave / 5.5) : 0;
 
       for (let r = 0; r < rows; r++) {
         const y = topRail + r * (cellH + gapY);
         const seed = state.cellSeeds[c * rows + r];
-        const routed = busy
-          ? ((Math.sin(t * 0.16 + seed * 18 + c * 0.7) > 0.72) ? 1 : 0)
-          : (seed > 0.82 ? 0.55 : 0);
 
         let color;
-        if (isHover) {
-          color = isAttn ? 'rgba(130, 178, 224, 0.78)' : 'rgba(46, 230, 166, 0.68)';
-        } else if (busy && routed > 0.5 && colPulse > 0.25) {
-          color = isAttn ? '#9ac4eb' : '#2ee6a6';
-        } else if (isToolWait && seed > 0.84 && toolPulse > 0.35) {
-          color = 'rgba(229, 164, 77, ' + (0.35 + toolPulse * 0.5).toFixed(2) + ')';
-        } else if (isAttn) {
-          const lum = 0.24 + seed * 0.34 + colPulse * 0.28 + toolPulse * 0.1;
-          color = 'rgba(111, 148, 184, ' + lum.toFixed(2) + ')';
-        } else {
-          if (seed > 0.88) {
-            color = 'rgba(46, 230, 166, ' + (0.28 + colPulse * 0.45).toFixed(2) + ')';
-          } else if (seed > 0.52) {
-            color = 'rgba(140, 152, 168, ' + (0.22 + seed * 0.2 + colPulse * 0.25).toFixed(2) + ')';
+        if (!resident && !loading) {
+          color = isHover ? 'rgba(74, 84, 98, 0.42)' : 'rgba(26, 31, 38, 0.55)';
+        } else if (loading) {
+          const fillWave = Math.max(0, 1 - Math.abs(c - activeWaveCol) / 6.0);
+          if (fillWave > 0.25 && seed > 0.35) {
+            color = 'rgba(229, 164, 77, ' + (0.24 + fillWave * 0.58).toFixed(2) + ')';
           } else {
-            color = 'rgba(42, 48, 58, ' + (0.55 + seed * 0.35).toFixed(2) + ')';
+            color = 'rgba(34, 40, 50, ' + (0.5 + seed * 0.25).toFixed(2) + ')';
+          }
+        } else if (!working) {
+          if (isHover) {
+            color = (isAttn && llmResident) ? 'rgba(130, 178, 224, 0.65)' : 'rgba(46, 230, 166, 0.52)';
+          } else if (llmResident) {
+            if (isAttn) {
+              color = 'rgba(92, 128, 164, ' + (0.22 + seed * 0.14).toFixed(2) + ')';
+            } else {
+              color = 'rgba(48, 57, 70, ' + (0.48 + seed * 0.22).toFixed(2) + ')';
+            }
+          } else if (c < loadedCols) {
+            color = 'rgba(72, 92, 114, ' + (0.28 + seed * 0.14).toFixed(2) + ')';
+          } else {
+            color = 'rgba(26, 31, 38, 0.55)';
+          }
+        } else if (isHover) {
+          color = isAttn ? 'rgba(130, 178, 224, 0.78)' : 'rgba(46, 230, 166, 0.68)';
+        } else if (isMediaWork) {
+          const activeCell = Math.sin(t * 0.18 + seed * 16 + c * 0.6 + r * 0.35) > 0.58;
+          if (activeCell && colPulse > 0.2) {
+            color = phase === '3d' ? '#2ee6a6' : phase === 'audio' ? '#9ac4eb' : '#e5a44d';
+          } else if (colPulse > 0.1) {
+            color = phase === '3d'
+              ? 'rgba(46, 230, 166, ' + (0.18 + colPulse * 0.36).toFixed(2) + ')'
+              : phase === 'audio'
+                ? 'rgba(111, 148, 184, ' + (0.2 + colPulse * 0.36).toFixed(2) + ')'
+                : 'rgba(229, 164, 77, ' + (0.18 + colPulse * 0.36).toFixed(2) + ')';
+          } else {
+            color = 'rgba(42, 48, 58, ' + (0.45 + seed * 0.25).toFixed(2) + ')';
+          }
+        } else {
+          const routed = Math.sin(t * 0.16 + seed * 18 + c * 0.7) > 0.72 ? 1 : 0;
+          if (routed > 0.5 && colPulse > 0.25) {
+            color = (isAttn || phase === 'prefilling') ? '#9ac4eb' : '#2ee6a6';
+          } else if (isAttn) {
+            const lum = 0.24 + seed * 0.24 + colPulse * 0.34;
+            color = 'rgba(111, 148, 184, ' + lum.toFixed(2) + ')';
+          } else if (phase === 'prefilling' && colPulse > 0.18) {
+            color = 'rgba(111, 148, 184, ' + (0.22 + colPulse * 0.36).toFixed(2) + ')';
+          } else if (seed > 0.86 && colPulse > 0.12) {
+            color = 'rgba(46, 230, 166, ' + (0.24 + colPulse * 0.5).toFixed(2) + ')';
+          } else {
+            color = 'rgba(44, 52, 64, ' + (0.46 + seed * 0.22 + colPulse * 0.18).toFixed(2) + ')';
           }
         }
         ctx.fillStyle = color;
@@ -324,14 +394,24 @@
     const barY = topRail + gridH + barGap;
     ctx.fillStyle = '#181c22';
     ctx.fillRect(0, barY, w, barH);
-    const hasImg = !!(snap.image && snap.image.loaded);
-    const llmW = Math.max(0, w * vramFrac * (hasImg ? 0.87 : 1.0));
-    const imgW = hasImg ? Math.max(0, w * vramFrac * 0.13) : 0;
-    ctx.fillStyle = '#2ee6a6';
-    ctx.fillRect(0, barY, llmW, barH);
-    if (imgW > 1) {
-      ctx.fillStyle = '#6f94b8';
-      ctx.fillRect(llmW + 1, barY, Math.max(0, imgW - 1), barH);
+    const hasMedia = !!(sum.image_resident || sum.video_resident || sum.mesh3d_resident || sum.audio_resident || (snap.image && snap.image.loaded && snap.image.status !== 'standby'));
+    if (!resident && !loading) {
+      if (vramFrac > 0.005) {
+        ctx.fillStyle = 'rgba(120, 130, 145, 0.35)';
+        ctx.fillRect(0, barY, Math.max(0, w * vramFrac), barH);
+      }
+    } else if (llmResident) {
+      const llmW = Math.max(0, w * vramFrac * (hasMedia ? 0.84 : 1.0));
+      const mediaW = hasMedia ? Math.max(0, w * vramFrac * 0.16) : 0;
+      ctx.fillStyle = working ? '#2ee6a6' : 'rgba(46, 230, 166, 0.58)';
+      ctx.fillRect(0, barY, llmW, barH);
+      if (mediaW > 1) {
+        ctx.fillStyle = working ? '#6f94b8' : 'rgba(111, 148, 184, 0.6)';
+        ctx.fillRect(llmW + 1, barY, Math.max(0, mediaW - 1), barH);
+      }
+    } else {
+      ctx.fillStyle = loading ? '#e5a44d' : (working ? '#6f94b8' : 'rgba(111, 148, 184, 0.58)');
+      ctx.fillRect(0, barY, Math.max(0, w * vramFrac), barH);
     }
 
     updateTopoFooter(snap);
@@ -340,6 +420,10 @@
   function updateTopoFooter(snap) {
     const arch = (snap.model && snap.model.arch) || {};
     const kinds = Array.isArray(arch.layer_kinds) ? arch.layer_kinds : [];
+    const sum = snap.summary || {};
+    const phase = sum.phase || 'idle';
+    const resident = hasResidentModel(snap);
+    const llmResident = sum.llm_resident === true;
     const img = snap.image || {};
     if (state.hoverCol >= 0 && state.hoverCol < kinds.length) {
       const k = kinds[state.hoverCol];
@@ -347,19 +431,47 @@
       const kindTxt = k === 4 ? 'QSA + PLE' : k === 3 ? 'GDN + PLE' : k === 2 ? 'QSA Attention · ' + kvMode + ' KV' : 'GDN Recurrent';
       const moeTxt = arch.n_expert ? ' · ' + arch.n_expert + 'x' + arch.n_expert_used + ' MoE' : '';
       $('topoLeft').textContent = 'L' + String(state.hoverCol).padStart(2, '0') + ' · ' + kindTxt + moeTxt;
-      $('topoRight').textContent = arch.hc_mult > 1 ? arch.hc_mult + '-stream HC' : (arch.arch_name || 'native');
+      $('topoRight').textContent = !resident
+        ? 'Unloaded'
+        : (arch.hc_mult > 1 ? arch.hc_mult + '-stream HC' : (arch.arch_name || 'resident'));
       return;
     }
-    if (arch.n_layer) {
+    if (!resident && phase !== 'loading') {
+      $('topoLeft').textContent = 'VRAM empty · standby';
+      $('topoRight').textContent = 'No active weights';
+      return;
+    }
+    if (phase === 'loading') {
+      $('topoLeft').textContent = 'Loading weights into VRAM...';
+      $('topoRight').textContent = ((snap.model && snap.model.kv_cache_mode) || 'f16').toUpperCase() + ' KV';
+      return;
+    }
+    if (llmResident && arch.n_layer) {
       const hyb = arch.n_linear_layers ? arch.n_linear_layers + ' GDN · ' + arch.n_attn_layers + ' QSA' : arch.n_layer + ' layers';
       const moe = arch.n_expert ? ' · ' + arch.n_expert + 'x' + arch.n_expert_used + ' MoE' : '';
       $('topoLeft').textContent = hyb + moe;
+    } else if (resident) {
+      const resNames = [];
+      if (sum.image_resident || (img.loaded && img.status !== 'standby')) resNames.push('Image');
+      if (sum.video_resident) resNames.push('Video');
+      if (sum.mesh3d_resident) resNames.push('3D');
+      if (sum.audio_resident) resNames.push('Audio');
+      $('topoLeft').textContent = (resNames.length ? resNames.join(' · ') : 'Pipeline') + ' resident';
     } else {
       $('topoLeft').textContent = 'Hybrid Runtime';
     }
-    $('topoRight').textContent = img.loaded
-      ? 'FLUX.3 ' + (img.status === 'generating' ? 'busy' : 'resident')
-      : ((snap.model && snap.model.kv_cache_mode) || 'f16').toUpperCase() + ' KV';
+    const rightState = phase === 'generating'
+      ? 'active decode'
+      : phase === 'prefilling'
+        ? 'active prefill'
+        : phase === 'tool_wait'
+          ? 'idle · tool wait'
+          : isGpuWorking(snap)
+            ? phase + ' active'
+            : 'resident · idle';
+    $('topoRight').textContent = img.loaded && img.status === 'generating'
+      ? 'FLUX.3 busy'
+      : ((snap.model && snap.model.kv_cache_mode) || 'f16').toUpperCase() + ' KV · ' + rightState;
   }
 
   function drawTokenBars(reqs) {
@@ -808,7 +920,7 @@
       $('setSpec').checked = !!s.spec_enabled;
       $('setPrefixCache').checked = !!s.prefix_cache_enabled;
       $('setSmartUnload').checked = !!s.smart_unload_enabled;
-      $('setIdleUnloadSecs').value = s.idle_unload_secs || 300;
+      $('setIdleUnloadSecs').value = s.idle_unload_secs || 1800;
       $('setMtpDepth').value = s.mtp_depth;
       $('setFluxSteps').value = s.flux_default_steps;
       $('setFluxW').value = s.flux_default_width;
@@ -1023,17 +1135,26 @@
   }
 
   function ensureMatrixLoop(snap) {
-    const busy = snap && snap.summary && snap.summary.phase && snap.summary.phase !== 'idle';
-    if (busy && !state.rafId) {
+    const working = isGpuWorking(snap);
+    if (!working) {
+      if (state.rafId) {
+        cancelAnimationFrame(state.rafId);
+        state.rafId = 0;
+      }
+      state.matrixPhase = 0;
+      return;
+    }
+    if (!state.rafId) {
       const step = () => {
+        if (!isGpuWorking(state.snap)) {
+          state.rafId = 0;
+          state.matrixPhase = 0;
+          if (state.snap) drawTopology(state.snap);
+          return;
+        }
         state.matrixPhase += 1;
         if (state.snap) drawTopology(state.snap);
-        const stillBusy = state.snap && state.snap.summary && state.snap.summary.phase !== 'idle';
-        if (stillBusy) {
-          state.rafId = requestAnimationFrame(step);
-        } else {
-          state.rafId = 0;
-        }
+        state.rafId = requestAnimationFrame(step);
       };
       state.rafId = requestAnimationFrame(step);
     }
@@ -1327,7 +1448,7 @@
         mtp_depth: parseInt($('setMtpDepth').value, 10) || 0,
         prefix_cache_enabled: $('setPrefixCache').checked,
         smart_unload_enabled: $('setSmartUnload').checked,
-        idle_unload_secs: parseInt($('setIdleUnloadSecs').value, 10) || 300,
+        idle_unload_secs: parseInt($('setIdleUnloadSecs').value, 10) || 1800,
         flux_default_steps: parseInt($('setFluxSteps').value, 10) || 16,
         flux_default_width: parseInt($('setFluxW').value, 10) || 1024,
         flux_default_height: parseInt($('setFluxH').value, 10) || 1024,

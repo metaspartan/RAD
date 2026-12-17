@@ -527,20 +527,8 @@ impl StandardLlm {
             .map(|x| x.ptr as *mut f32)
             .unwrap_or(std::ptr::null_mut());
 
+        self.embed_tokens_into_dev_on(s, self.d_toks.ptr as *const i32, self.cur.ptr as *mut f32, b)?;
         unsafe {
-            let rc = ops_ext::rad_llm_embed_lookup(
-                s,
-                self.tok_embd.ptr as *const u8,
-                self.d_toks.ptr as *const i32,
-                self.cur.ptr as *mut f32,
-                n_embd_i,
-                b as i32,
-                self.tok_embd_fmt,
-                self.cfg.embd_scale,
-            );
-            if rc != 0 {
-                anyhow::bail!("embed_lookup failed rc={rc}");
-            }
             if self.inv_embd {
                 if let Some(ref h) = self.hadamard {
                     ops_ext::rad_llm_fwht(s, self.cur.ptr as *const f32, h.signs_ptr(n_embd), self.cur.ptr as *mut f32, n_embd_i, b as i32, h.block_size as i32, 1, 0, 0, 0);
@@ -1489,11 +1477,8 @@ impl StandardLlm {
             }
             ple.upload_multi_emb(s, b)?;
         }
+        self.embed_tokens_into_dev_on(s, self.d_toks.ptr as *const i32, self.cur.ptr as *mut f32, b)?;
         unsafe {
-            let rc = ops_ext::rad_llm_embed_lookup(s, self.tok_embd.ptr as *const u8, self.d_toks.ptr as *const i32, self.cur.ptr as *mut f32, n_embd_i, b as i32, self.tok_embd_fmt, self.cfg.embd_scale);
-            if rc != 0 {
-                anyhow::bail!("embed_lookup failed rc={rc}");
-            }
             if self.inv_embd {
                 if let Some(ref h) = self.hadamard {
                     ops_ext::rad_llm_fwht(s, self.cur.ptr as *const f32, h.signs_ptr(n_embd), self.cur.ptr as *mut f32, n_embd_i, b as i32, h.block_size as i32, 1, 0, 0, 0);
@@ -1887,7 +1872,7 @@ impl StandardLlm {
             if self.tp_world > 1 { self.maybe_tp_allreduce(s, self.proj_out.ptr as *mut f32, b * n_embd, (global_li * 2) as u32)?; }
             if let Some(ref hc) = self.hc {
                 #[cfg(target_os = "macos")]
-                if hc_bf16_on && b >= 512 && !ffn_rot_in && self.tp_world <= 1 && matches!(layer.ffn, StdFfn::MoeStacked(_)) && li + 1 < self.layers.len() && self.ple.as_ref().map_or(true, |p| p.layer_slot_idx(global_li + 1).is_none()) {
+                if hc_bf16_on && b >= 512 && !ffn_rot_in && self.tp_world <= 1 && matches!(&layer.ffn, StdFfn::MoeStacked(m) if m.ssd_stream.is_none()) && li + 1 < self.layers.len() && self.ple.as_ref().map_or(true, |p| p.layer_slot_idx(global_li + 1).is_none()) {
                     unsafe { ops_ext::rad_mtl_expect_f16_out(self.norm_buf.ptr); }
                 }
                 ffn_q8_ready = hc.post_attn_pre_ffn(s, li, &self.proj_out, &self.norm_buf, self.xq_buf.ptr, b, self.cfg.rms_eps, self.cfg.norm_weight_offset, matches!(layer.ffn, StdFfn::MoeStacked(_)) || !ffn_rot_in)?;

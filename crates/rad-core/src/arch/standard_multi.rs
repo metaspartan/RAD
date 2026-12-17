@@ -650,20 +650,8 @@ impl StandardLlm {
         let neox = if self.cfg.rope_neox { 1 } else { 0 };
         let act_i = self.cfg.act_kind as i32;
 
+        self.embed_tokens_into_dev_on(s, self.d_toks.ptr as *const i32, self.cur.ptr as *mut f32, b)?;
         unsafe {
-            let rc = ops_ext::rad_llm_embed_lookup(
-                s,
-                self.tok_embd.ptr as *const u8,
-                self.d_toks.ptr as *const i32,
-                self.cur.ptr as *mut f32,
-                n_embd,
-                b as i32,
-                self.tok_embd_fmt,
-                self.cfg.embd_scale,
-            );
-            if rc != 0 {
-                anyhow::bail!("rad_llm_embed_lookup failed rc={rc}");
-            }
             if self.inv_embd {
                 if let Some(ref h) = self.hadamard {
                     ops_ext::rad_llm_fwht(s, self.cur.ptr as *const f32, h.signs_ptr(self.cfg.n_embd), self.cur.ptr as *mut f32, n_embd, b as i32, h.block_size as i32, 1, 0, 0, 0);

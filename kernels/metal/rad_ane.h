@@ -8,6 +8,7 @@ extern "C" {
 #endif
 
 int rad_ane_enabled(void);
+uint64_t rad_ane_calls_total(void);
 int rad_ane_gemm_f16_bias(
     hipStream_t s,
     const uint16_t* W,

@@ -735,15 +735,10 @@ int rad_gemm_f32(hipStream_t s, const float* w, const float* x, float* y, int n,
             void* part = grow_buf_min(g_router_part, g_router_part_cap, (size_t)ns * (size_t)b * (size_t)n * 4u, 9ULL * 64ULL * 256ULL * 4ULL);
             const void* mbufs[3] = {wh, x, part};
             rad_mtl_dispatch(s, "mtl_nax_router_nax_b16_k", cdiv(n, 32), (uint32_t)ns, cdiv(b, 16), 128, 1, 1, mbufs, 3, &p, sizeof(p));
-            if (n == 128) {
-                g_router_part_tag = y;
-                g_router_part_ns = ns;
-            } else {
-                g_router_part_tag = nullptr;
-                GemmParams rp{n, ns, b, 1.0f};
-                const void* rbufs[2] = {part, y};
-                rad_mtl_dispatch(s, "mtl_nax_router_reduce", cdiv(n, 32), (uint32_t)b, 1, 32, 1, 1, rbufs, 2, &rp, sizeof(rp));
-            }
+            g_router_part_tag = nullptr;
+            GemmParams rp{n, ns, b, 1.0f};
+            const void* rbufs[2] = {part, y};
+            rad_mtl_dispatch(s, "mtl_nax_router_reduce", cdiv(n, 32), (uint32_t)b, 1, 32, 1, 1, rbufs, 2, &rp, sizeof(rp));
             return 0;
         }
         g_router_part_tag = nullptr;

@@ -1001,7 +1001,15 @@ pub fn load_stacked_moe_gguf(
     li: usize,
     lin_fmt: LinearFormat,
 ) -> Result<StackedMoeFfn> {
-    load_stacked_moe_gguf_ext(src, li, lin_fmt, false)
+    load_stacked_moe_gguf_impl(src, li, lin_fmt, false, false)
+}
+
+pub fn load_stacked_moe_gguf_resident(
+    src: &WeightSource,
+    li: usize,
+    lin_fmt: LinearFormat,
+) -> Result<StackedMoeFfn> {
+    load_stacked_moe_gguf_impl(src, li, lin_fmt, false, true)
 }
 
 pub fn load_stacked_moe_gguf_ext(
@@ -1010,6 +1018,16 @@ pub fn load_stacked_moe_gguf_ext(
     lin_fmt: LinearFormat,
     auto_ssd: bool,
 ) -> Result<StackedMoeFfn> {
+    load_stacked_moe_gguf_impl(src, li, lin_fmt, auto_ssd, false)
+}
+
+fn load_stacked_moe_gguf_impl(
+    src: &WeightSource,
+    li: usize,
+    lin_fmt: LinearFormat,
+    auto_ssd: bool,
+    force_resident: bool,
+) -> Result<StackedMoeFfn> {
     let p = format!("blk.{li}");
     let router = src.load_linear_gpu(&format!("{p}.ffn_gate_inp.weight"), None, LinearFormat::F32)?;
     let router_bias = if src.has_tensor(&format!("{p}.exp_probs_b.bias")) {
@@ -1017,7 +1035,8 @@ pub fn load_stacked_moe_gguf_ext(
     } else {
         None
     };
-    let use_ssd = !crate::weights::ssd_stream::ssd_stream_disabled()
+    let use_ssd = !force_resident
+        && !crate::weights::ssd_stream::ssd_stream_disabled()
         && (auto_ssd
             || crate::weights::ssd_stream::ssd_stream_enabled()
             || crate::weights::ssd_stream::ssd_cache_mb_env().is_some());
@@ -1931,8 +1950,14 @@ pub fn try_ane_moe_shared_overlap(
     has_hadamard: bool,
 ) -> Result<(bool, bool)> {
     static ANE_MOE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    let en = *ANE_MOE.get_or_init(|| std::env::var("RAD_ANE_MOE").map(|v| v == "1").unwrap_or(false));
-    if !en || b < 256 || has_hadamard || act_i != 0 {
+    let compact_nax = unsafe { ops_ext::rad_mtl_is_compact_nax() != 0 };
+    let en = *ANE_MOE.get_or_init(|| {
+        std::env::var("RAD_ANE_MOE")
+            .map(|v| v != "0")
+            .unwrap_or(compact_nax)
+    });
+    let min_b = if compact_nax { 128 } else { 256 };
+    if !en || b < min_b || has_hadamard || act_i != 0 {
         return Ok((false, false));
     }
     let Some(ref sh) = moe.shared else {

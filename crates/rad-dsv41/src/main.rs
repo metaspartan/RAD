@@ -300,6 +300,12 @@ fn worker_loop(eng: &mut Dsv41Engine, comm: &mut Tp2Comm) -> Result<()> {
             19 => {
                 eng.clear_r1_engram_plan();
             }
+            20 => {
+                let mut flat = Vec::new();
+                comm.broadcast_i32_vec(&mut flat)?;
+                let m = flat[0] as usize;
+                let _ = eng.score_prompt_logprobs_chunk(&flat[1..1 + m], &flat[1 + m..1 + 2 * m], comm)?;
+            }
             99 => break,
             _ => {}
         }
@@ -630,7 +636,7 @@ fn run_serve(cli: &Cli, mut comm: Tp2Comm) -> Result<()> {
     }
 
     let tok_path = cli.model.join("tokenizer.json");
-    let tok = Tokenizer::from_file(&tok_path).map_err(|e| anyhow::anyhow!("tokenizer load failed: {e}"))?;
+    let tok = Arc::new(Tokenizer::from_file(&tok_path).map_err(|e| anyhow::anyhow!("tokenizer load failed: {e}"))?);
 
     let mut api_keys = Vec::new();
     if let Some(ref k) = cli.api_key {
@@ -656,9 +662,10 @@ fn run_serve(cli: &Cli, mut comm: Tp2Comm) -> Result<()> {
     let vision_enabled = eng.vision.is_some();
     let mtp_enabled = eng.mtp.is_some();
     let m_worker = metrics.clone();
+    let tok_worker = tok.clone();
     let (job_tx, job_rx) = mpsc::unbounded_channel::<ServeJob>();
     std::thread::spawn(move || {
-        sched::run_scheduler_loop(eng, comm, tok, m_worker, job_rx);
+        sched::run_scheduler_loop(eng, comm, tok_worker, m_worker, job_rx);
     });
 
     let ui_enabled = cli.ui || cli.ui_port.is_some();
@@ -675,6 +682,7 @@ fn run_serve(cli: &Cli, mut comm: Tp2Comm) -> Result<()> {
         world_size,
         vision_enabled,
         mtp_enabled,
+        tokenizer: tok,
         metrics,
         job_tx,
     });

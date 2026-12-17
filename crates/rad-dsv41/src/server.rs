@@ -34,22 +34,29 @@ pub struct ServerState {
     pub world_size: usize,
     pub vision_enabled: bool,
     pub mtp_enabled: bool,
+    pub tokenizer: Arc<tokenizers::Tokenizer>,
     pub metrics: Arc<RadMetrics>,
     pub job_tx: mpsc::UnboundedSender<ServeJob>,
 }
 
 pub struct ServeJob {
     pub prompt: String,
+    pub prompt_ids: Option<Vec<i32>>,
+    pub add_special_tokens: bool,
     pub images: Vec<Vec<u8>>,
     pub prediction: Option<String>,
     pub max_tokens: usize,
     pub enable_thinking: bool,
+    pub ignore_eos: bool,
+    pub cache_salt: Option<String>,
+    pub want_prompt_logprobs: bool,
     pub sampling: SamplingParams,
     pub tx: mpsc::UnboundedSender<ServeEvent>,
 }
 
 pub enum ServeEvent {
     Token(String),
+    PromptLogprobs { prompt_n: usize, token_logprobs: Vec<Option<f32>> },
     Done { prompt_n: usize, cached_n: usize, pred_n: usize, finish_reason: &'static str },
     Error(String),
 }
@@ -79,6 +86,37 @@ pub struct ChatReq {
     pub frequency_penalty: Option<f32>,
     pub seed: Option<u64>,
     pub prediction: Option<Value>,
+    pub ignore_eos: Option<bool>,
+    pub cache_salt: Option<String>,
+}
+
+#[derive(Deserialize)]
+pub struct TokenizeReq {
+    pub prompt: Option<String>,
+    pub content: Option<String>,
+    pub add_special_tokens: Option<bool>,
+}
+
+#[derive(Deserialize)]
+pub struct CompletionReq {
+    pub model: Option<String>,
+    pub prompt: Value,
+    pub max_tokens: Option<usize>,
+    pub stream: Option<bool>,
+    pub stream_options: Option<StreamOptions>,
+    pub temperature: Option<f32>,
+    pub top_p: Option<f32>,
+    pub top_k: Option<usize>,
+    pub repetition_penalty: Option<f32>,
+    pub presence_penalty: Option<f32>,
+    pub frequency_penalty: Option<f32>,
+    pub seed: Option<u64>,
+    pub echo: Option<bool>,
+    pub logprobs: Option<Value>,
+    pub prompt_logprobs: Option<Value>,
+    pub add_special_tokens: Option<bool>,
+    pub ignore_eos: Option<bool>,
+    pub cache_salt: Option<String>,
 }
 
 pub(crate) async fn health(State(st): State<Arc<ServerState>>) -> Json<Value> {
@@ -868,9 +906,28 @@ async fn chat_completions_inner(
             None
         }
     });
+    let ignore_eos = req.ignore_eos.unwrap_or(false);
+    let cache_salt = req.cache_salt;
     let (tx, mut rx) = mpsc::unbounded_channel();
     st.metrics.requests_queued.fetch_add(1, Ordering::Relaxed);
-    if st.job_tx.send(ServeJob { prompt, images, prediction, max_tokens, enable_thinking, sampling, tx }).is_err() {
+    if st
+        .job_tx
+        .send(ServeJob {
+            prompt,
+            prompt_ids: None,
+            add_special_tokens: false,
+            images,
+            prediction,
+            max_tokens,
+            enable_thinking,
+            ignore_eos,
+            cache_salt,
+            want_prompt_logprobs: false,
+            sampling,
+            tx,
+        })
+        .is_err()
+    {
         st.metrics.requests_queued.fetch_sub(1, Ordering::Relaxed);
         return (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({"error": "engine closed"}))).into_response();
     }
@@ -1010,6 +1067,7 @@ async fn chat_completions_inner(
                         let _ = sse_tx.send(Ok(Event::default().data("[DONE]")));
                         break;
                     }
+                    ServeEvent::PromptLogprobs { .. } => {}
                     ServeEvent::Error(e) => {
                         let _ = sse_tx.send(Ok(Event::default().data(json!({"error": e}).to_string())));
                         let _ = sse_tx.send(Ok(Event::default().data("[DONE]")));
@@ -1038,6 +1096,7 @@ async fn chat_completions_inner(
                 finish_reason = fr;
                 break;
             }
+            ServeEvent::PromptLogprobs { .. } => {}
             ServeEvent::Error(e) => {
                 return (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({"error": e}))).into_response();
             }
@@ -1083,6 +1142,228 @@ async fn chat_completions_inner(
     .into_response()
 }
 
+pub(crate) async fn tokenize_handler(
+    State(st): State<Arc<ServerState>>,
+    headers: HeaderMap,
+    Json(req): Json<TokenizeReq>,
+) -> Response {
+    if !check_api_key(&headers, &st.api_keys) {
+        return unauthorized_response();
+    }
+    let text = req.prompt.or(req.content).unwrap_or_default();
+    let add_special = req.add_special_tokens.unwrap_or(false);
+    match st.tokenizer.encode(text.as_str(), add_special) {
+        Ok(enc) => {
+            let toks: Vec<u32> = enc.get_ids().to_vec();
+            let count = toks.len();
+            Json(json!({
+                "tokens": toks,
+                "count": count,
+                "max_model_len": st.max_ctx
+            }))
+            .into_response()
+        }
+        Err(e) => (StatusCode::BAD_REQUEST, Json(json!({"error": format!("{e}")}))).into_response(),
+    }
+}
+
+pub(crate) async fn completions(
+    State(st): State<Arc<ServerState>>,
+    headers: HeaderMap,
+    Json(req): Json<CompletionReq>,
+) -> Response {
+    if !check_api_key(&headers, &st.api_keys) {
+        return unauthorized_response();
+    }
+    let model_id = req.model.unwrap_or_else(|| st.model_name.clone());
+    let max_tokens = req.max_tokens.unwrap_or(16).min(32768);
+    let stream = req.stream.unwrap_or(false);
+    let include_usage = req.stream_options.as_ref().and_then(|o| o.include_usage).unwrap_or(false);
+    let add_special_tokens = req.add_special_tokens.unwrap_or(true);
+    let ignore_eos = req.ignore_eos.unwrap_or(false);
+    let want_prompt_logprobs = (req.echo.unwrap_or(false) && req.logprobs.is_some())
+        || req.prompt_logprobs.is_some();
+
+    let (prompt_str, prompt_ids) = match req.prompt {
+        Value::String(s) => (s, None),
+        Value::Array(arr) => {
+            if arr.first().map(|v| v.is_i64() || v.is_u64()).unwrap_or(false) {
+                let ids: Vec<i32> = arr.iter().filter_map(|v| v.as_i64().map(|x| x as i32)).collect();
+                (String::new(), Some(ids))
+            } else if arr.first().map(|v| v.is_string()).unwrap_or(false) {
+                let s = arr.first().and_then(|v| v.as_str()).unwrap_or("").to_string();
+                (s, None)
+            } else if let Some(inner) = arr.first().and_then(|v| v.as_array()) {
+                let ids: Vec<i32> = inner.iter().filter_map(|v| v.as_i64().map(|x| x as i32)).collect();
+                (String::new(), Some(ids))
+            } else {
+                (String::new(), None)
+            }
+        }
+        _ => (String::new(), None),
+    };
+
+    let sampling = SamplingParams {
+        temperature: req.temperature.unwrap_or(0.0).clamp(0.0, 2.0),
+        top_p: req.top_p.unwrap_or(1.0).clamp(0.01, 1.0),
+        top_k: req.top_k.unwrap_or(0),
+        repetition_penalty: req.repetition_penalty.unwrap_or(1.0).clamp(0.5, 2.5),
+        presence_penalty: req.presence_penalty.unwrap_or(0.0).clamp(-2.0, 2.0),
+        frequency_penalty: req.frequency_penalty.unwrap_or(0.0).clamp(-2.0, 2.0),
+        seed: req.seed,
+    };
+
+    let req_id = format!("cmpl-rad-{}", REQ_COUNTER.fetch_add(1, Ordering::Relaxed));
+    let created = now_unix();
+    let (tx, mut rx) = mpsc::unbounded_channel();
+    st.metrics.requests_queued.fetch_add(1, Ordering::Relaxed);
+    if st
+        .job_tx
+        .send(ServeJob {
+            prompt: prompt_str.clone(),
+            prompt_ids,
+            add_special_tokens,
+            images: Vec::new(),
+            prediction: None,
+            max_tokens,
+            enable_thinking: false,
+            ignore_eos,
+            cache_salt: req.cache_salt,
+            want_prompt_logprobs,
+            sampling,
+            tx,
+        })
+        .is_err()
+    {
+        st.metrics.requests_queued.fetch_sub(1, Ordering::Relaxed);
+        return (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({"error": "engine closed"}))).into_response();
+    }
+
+    if stream && !want_prompt_logprobs {
+        let (sse_tx, sse_rx) = mpsc::unbounded_channel::<Result<Event, Infallible>>();
+        tokio::spawn(async move {
+            while let Some(ev) = rx.recv().await {
+                if sse_tx.is_closed() {
+                    break;
+                }
+                match ev {
+                    ServeEvent::Token(delta) => {
+                        let chunk = json!({
+                            "id": req_id,
+                            "object": "text_completion",
+                            "created": created,
+                            "model": model_id,
+                            "choices": [{"index": 0, "text": delta, "logprobs": null, "finish_reason": null}]
+                        });
+                        if sse_tx.send(Ok(Event::default().data(chunk.to_string()))).is_err() {
+                            return;
+                        }
+                    }
+                    ServeEvent::PromptLogprobs { .. } => {}
+                    ServeEvent::Done { prompt_n, cached_n, pred_n, finish_reason } => {
+                        let done = json!({
+                            "id": req_id,
+                            "object": "text_completion",
+                            "created": created,
+                            "model": model_id,
+                            "choices": [{"index": 0, "text": "", "logprobs": null, "finish_reason": finish_reason}]
+                        });
+                        let _ = sse_tx.send(Ok(Event::default().data(done.to_string())));
+                        if include_usage {
+                            let usage_chunk = json!({
+                                "id": req_id,
+                                "object": "text_completion",
+                                "created": created,
+                                "model": model_id,
+                                "choices": [],
+                                "usage": {
+                                    "prompt_tokens": prompt_n,
+                                    "completion_tokens": pred_n,
+                                    "total_tokens": prompt_n + pred_n,
+                                    "prompt_tokens_details": {"cached_tokens": cached_n}
+                                }
+                            });
+                            let _ = sse_tx.send(Ok(Event::default().data(usage_chunk.to_string())));
+                        }
+                        let _ = sse_tx.send(Ok(Event::default().data("[DONE]")));
+                        break;
+                    }
+                    ServeEvent::Error(e) => {
+                        let _ = sse_tx.send(Ok(Event::default().data(json!({"error": e}).to_string())));
+                        let _ = sse_tx.send(Ok(Event::default().data("[DONE]")));
+                        break;
+                    }
+                }
+            }
+        });
+        return Sse::new(UnboundedReceiverStream::new(sse_rx))
+            .keep_alive(KeepAlive::default())
+            .into_response();
+    }
+
+    let mut raw = String::new();
+    let mut prompt_n = 0usize;
+    let mut cached_n = 0usize;
+    let mut pred_n = 0usize;
+    let mut finish_reason = "stop";
+    let mut prompt_lps: Option<Vec<Option<f32>>> = None;
+    while let Some(ev) = rx.recv().await {
+        match ev {
+            ServeEvent::Token(s) => raw.push_str(&s),
+            ServeEvent::PromptLogprobs { prompt_n: pn, token_logprobs } => {
+                prompt_n = pn;
+                prompt_lps = Some(token_logprobs);
+                finish_reason = "length";
+                break;
+            }
+            ServeEvent::Done { prompt_n: pn, cached_n: cn, pred_n: gn, finish_reason: fr } => {
+                prompt_n = pn;
+                cached_n = cn;
+                pred_n = gn;
+                finish_reason = fr;
+                break;
+            }
+            ServeEvent::Error(e) => {
+                return (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({"error": e}))).into_response();
+            }
+        }
+    }
+
+    let mut choice = json!({
+        "index": 0,
+        "text": if req.echo.unwrap_or(false) { format!("{prompt_str}{raw}") } else { raw },
+        "logprobs": null,
+        "finish_reason": finish_reason
+    });
+    if let Some(lps) = prompt_lps {
+        let lp_vals: Vec<Value> = lps.iter().map(|opt| match opt {
+            Some(v) => json!(v),
+            None => Value::Null,
+        }).collect();
+        let plp_vals: Vec<Value> = lps.iter().enumerate().map(|(i, opt)| match opt {
+            Some(v) => json!({ i.to_string(): { "logprob": v } }),
+            None => Value::Null,
+        }).collect();
+        choice["logprobs"] = json!({ "token_logprobs": lp_vals });
+        choice["prompt_logprobs"] = Value::Array(plp_vals);
+    }
+
+    Json(json!({
+        "id": req_id,
+        "object": "text_completion",
+        "created": created,
+        "model": model_id,
+        "choices": [choice],
+        "usage": {
+            "prompt_tokens": prompt_n,
+            "completion_tokens": pred_n,
+            "total_tokens": prompt_n + pred_n,
+            "prompt_tokens_details": {"cached_tokens": cached_n}
+        }
+    }))
+    .into_response()
+}
+
 pub fn build_router(state: Arc<ServerState>) -> Router {
     apply_common_layers(
         Router::new()
@@ -1094,6 +1375,8 @@ pub fn build_router(state: Arc<ServerState>) -> Router {
             .route("/metrics", get(metrics))
             .route("/models", get(models))
             .route("/v1/models", get(models))
+            .route("/tokenize", post(tokenize_handler))
+            .route("/v1/completions", post(completions))
             .route("/v1/chat/completions", post(chat_completions)),
     )
     .with_state(state)
