@@ -76,14 +76,26 @@ fn default_idle_unload_secs() -> u64 {
     1800
 }
 
+fn default_rep_penalty() -> f32 {
+    1.0
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub(crate) struct UiRuntimeSettings {
     pub(crate) override_sampling: bool,
+    #[serde(default)]
+    pub(crate) force_override_all: bool,
     pub(crate) default_temperature: f32,
     pub(crate) default_top_p: f32,
     pub(crate) default_top_k: usize,
+    #[serde(default)]
+    pub(crate) default_min_p: f32,
+    #[serde(default = "default_rep_penalty")]
+    pub(crate) default_repetition_penalty: f32,
     pub(crate) default_max_tokens: usize,
     pub(crate) default_thinking: bool,
+    #[serde(default)]
+    pub(crate) default_system_prompt: String,
     pub(crate) spec_enabled: bool,
     pub(crate) mtp_depth: usize,
     pub(crate) prefix_cache_enabled: bool,
@@ -100,11 +112,15 @@ impl Default for UiRuntimeSettings {
     fn default() -> Self {
         Self {
             override_sampling: false,
+            force_override_all: false,
             default_temperature: 0.0,
             default_top_p: 0.95,
             default_top_k: 0,
+            default_min_p: 0.0,
+            default_repetition_penalty: 1.0,
             default_max_tokens: 4096,
             default_thinking: false,
+            default_system_prompt: String::new(),
             spec_enabled: true,
             mtp_depth: 0,
             prefix_cache_enabled: true,
@@ -433,6 +449,7 @@ pub(crate) struct UiTelemetry {
     cpu_prev: Mutex<CpuPrev>,
     log_seq: AtomicU64,
     req_counter: AtomicU64,
+    last_activity_ms: AtomicU64,
     clear_cache_flag: AtomicBool,
     llm_resident: AtomicBool,
     llm_loading: AtomicBool,
@@ -514,6 +531,7 @@ impl UiTelemetry {
             cpu_prev: Mutex::new(CpuPrev::default()),
             log_seq: AtomicU64::new(1),
             req_counter: AtomicU64::new(1),
+            last_activity_ms: AtomicU64::new(now_ms()),
             clear_cache_flag: AtomicBool::new(false),
             llm_resident: AtomicBool::new(has_llm),
             llm_loading: AtomicBool::new(false),
@@ -947,6 +965,7 @@ impl UiTelemetry {
         self.llm_resident.store(v, Ordering::Relaxed);
         if v {
             self.llm_loading.store(false, Ordering::Relaxed);
+            self.last_activity_ms.store(now_ms(), Ordering::Relaxed);
         }
         self.wake();
     }
@@ -968,6 +987,7 @@ impl UiTelemetry {
         self.image_resident.store(v, Ordering::Relaxed);
         if v {
             self.image_loading.store(false, Ordering::Relaxed);
+            self.last_activity_ms.store(now_ms(), Ordering::Relaxed);
         }
         if let Ok(mut g) = self.image.lock() {
             if g.loaded {
@@ -1144,12 +1164,37 @@ impl UiTelemetry {
         self.settings.read().map(|g| g.clone()).unwrap_or_default()
     }
 
+    pub(crate) fn request_unload_all(&self) {
+        self.llm_load_flag.store(false, Ordering::Relaxed);
+        self.llm_unload_flag.store(true, Ordering::Relaxed);
+        self.image_load_flag.store(false, Ordering::Relaxed);
+        self.image_unload_flag.store(true, Ordering::Relaxed);
+        self.audio_load_flag.store(false, Ordering::Relaxed);
+        self.audio_unload_flag.store(true, Ordering::Relaxed);
+        self.video_load_flag.store(false, Ordering::Relaxed);
+        self.video_unload_flag.store(true, Ordering::Relaxed);
+        self.mesh3d_load_flag.store(false, Ordering::Relaxed);
+        self.mesh3d_unload_flag.store(true, Ordering::Relaxed);
+        self.clear_cache_flag.store(true, Ordering::Relaxed);
+        self.push_log("warn", "memory", "Unload all pipelines requested to reclaim GPU VRAM");
+        self.wake();
+    }
+
+    pub(crate) fn audio_snapshot(&self) -> AudioLive {
+        self.audio.lock().map(|g| g.clone()).unwrap_or_default()
+    }
+
     pub(crate) fn update_settings(&self, next: UiRuntimeSettings) -> UiRuntimeSettings {
         let mut clamped = next;
         clamped.default_temperature = clamped.default_temperature.clamp(0.0, 2.0);
         clamped.default_top_p = clamped.default_top_p.clamp(0.05, 1.0);
         clamped.default_top_k = clamped.default_top_k.min(2048);
+        clamped.default_min_p = clamped.default_min_p.clamp(0.0, 1.0);
+        clamped.default_repetition_penalty = clamped.default_repetition_penalty.clamp(1.0, 2.0);
         clamped.default_max_tokens = clamped.default_max_tokens.clamp(16, 131072);
+        if clamped.default_system_prompt.len() > 8192 {
+            clamped.default_system_prompt.truncate(8192);
+        }
         clamped.mtp_depth = clamped.mtp_depth.min(12);
         clamped.idle_unload_secs = clamped.idle_unload_secs.clamp(15, 86400);
         clamped.flux_default_steps = clamped.flux_default_steps.clamp(1, 64);
@@ -1162,18 +1207,28 @@ impl UiTelemetry {
             "info",
             "settings",
             format!(
-                "Runtime settings updated (temp={:.2}, top_p={:.2}, spec={}, cache={}, flux={}x{}@{}st)",
+                "Runtime settings updated (temp={:.2}, top_p={:.2}, min_p={:.2}, rep={:.2}, spec={}, cache={}, unload={}s)",
                 clamped.default_temperature,
                 clamped.default_top_p,
+                clamped.default_min_p,
+                clamped.default_repetition_penalty,
                 clamped.spec_enabled,
                 clamped.prefix_cache_enabled,
-                clamped.flux_default_width,
-                clamped.flux_default_height,
-                clamped.flux_default_steps
+                if clamped.smart_unload_enabled { clamped.idle_unload_secs } else { 0 }
             ),
         );
         self.wake();
         clamped
+    }
+
+    pub(crate) fn reset_settings(&self) -> UiRuntimeSettings {
+        let def = UiRuntimeSettings::default();
+        if let Ok(mut g) = self.settings.write() {
+            *g = def.clone();
+        }
+        self.push_log("info", "settings", "Runtime settings restored to defaults");
+        self.wake();
+        def
     }
 
     pub(crate) fn request_clear_cache(&self) {
@@ -1854,8 +1909,31 @@ impl UiTelemetry {
             } else {
                 0
             };
+            let is_active_gpu = matches!(
+                phase,
+                "loading" | "prefilling" | "generating" | "imaging" | "video" | "3d" | "audio"
+            );
+            if is_active_gpu {
+                self.last_activity_ms.store(now, Ordering::Relaxed);
+            }
+            let last_act = self.last_activity_ms.load(Ordering::Relaxed);
+            let idle_secs = if is_active_gpu {
+                0
+            } else {
+                now.saturating_sub(last_act) / 1000
+            };
+            let any_resident = llm_res || img_res || aud_res || vid_res || m3d_res;
+            let rt_cfg = self.get_settings();
+            let unload_in_secs: Option<u64> = if rt_cfg.smart_unload_enabled && any_resident && !is_active_gpu {
+                let lim = rt_cfg.idle_unload_secs.max(15);
+                Some(lim.saturating_sub(idle_secs))
+            } else {
+                None
+            };
             let sum = serde_json::json!({
                 "phase": phase,
+                "idle_secs": idle_secs,
+                "unload_in_secs": unload_in_secs,
                 "live_decode_tps": active_dec,
                 "live_avg_decode_tps": active_avg_dec,
                 "live_tokens": active_tokens,

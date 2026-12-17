@@ -11,16 +11,49 @@
     es: null,
     logLevel: 'all',
     logQuery: '',
+    localModFilter: 'all',
+    localModelQuery: '',
     catalogQuery: '',
     chatHistory: [],
     chatBusy: false,
+    chatAbort: null,
     fluxBusy: false,
+    audioBusy: false,
     settingsDirty: false,
     matrixPhase: 0,
     hoverCol: -1,
     rafId: 0,
     cellSeeds: null,
   };
+
+  function showToast(msg, kind) {
+    const wrap = $('toastWrap');
+    if (!wrap) return;
+    const el = document.createElement('div');
+    el.className = 'toast' + (kind === 'warn' ? ' toast-warn' : kind === 'err' ? ' toast-err' : '');
+    el.textContent = msg;
+    wrap.appendChild(el);
+    requestAnimationFrame(() => el.classList.add('show'));
+    setTimeout(() => {
+      el.classList.remove('show');
+      setTimeout(() => el.remove(), 200);
+    }, 2600);
+  }
+
+  function fmtShortDur(secs) {
+    const s = Math.max(0, Math.round(secs || 0));
+    if (s >= 3600) {
+      const h = Math.floor(s / 3600);
+      const m = Math.floor((s % 3600) / 60);
+      return m > 0 ? (h + 'h ' + m + 'm') : (h + 'h');
+    }
+    if (s >= 60) {
+      const m = Math.floor(s / 60);
+      const rem = s % 60;
+      return rem > 0 ? (m + 'm ' + rem + 's') : (m + 'm');
+    }
+    return s + 's';
+  }
 
   function grabUrlKey() {
     const u = new URL(window.location.href);
@@ -460,6 +493,9 @@
     } else {
       $('topoLeft').textContent = 'Hybrid Runtime';
     }
+    const unloadNote = typeof sum.unload_in_secs === 'number'
+      ? (' · unload ' + fmtShortDur(sum.unload_in_secs))
+      : '';
     const rightState = phase === 'generating'
       ? 'active decode'
       : phase === 'prefilling'
@@ -468,7 +504,7 @@
           ? 'idle · tool wait'
           : isGpuWorking(snap)
             ? phase + ' active'
-            : 'resident · idle';
+            : ('resident · idle' + unloadNote);
     $('topoRight').textContent = img.loaded && img.status === 'generating'
       ? 'FLUX.3 busy'
       : ((snap.model && snap.model.kv_cache_mode) || 'f16').toUpperCase() + ' KV · ' + rightState;
@@ -585,6 +621,32 @@
       stEl.title = '';
     }
 
+    const topLlmBtn = $('btnTopLlmCtl');
+    if (topLlmBtn) {
+      if (m.llm_loaded) {
+        topLlmBtn.classList.remove('hidden');
+        const lLd = !!sum.llm_loading;
+        const lRes = sum.llm_resident !== false;
+        topLlmBtn.dataset.act = lRes ? 'unload' : 'load';
+        topLlmBtn.textContent = lLd ? 'Loading LLM...' : (lRes ? 'Unload LLM' : 'Load LLM');
+        topLlmBtn.disabled = lLd;
+      } else {
+        topLlmBtn.classList.add('hidden');
+      }
+    }
+
+    if (m.audio_model && $('audioModelLabel')) {
+      const aLd = !!sum.audio_loading;
+      const aRes = sum.audio_resident === true;
+      $('audioModelLabel').textContent = m.audio_model + ' · ' + (aLd ? 'loading...' : (aRes ? 'resident' : 'standby'));
+      const aBtn = $('btnAudioLoadCtl');
+      if (aBtn) {
+        aBtn.classList.remove('hidden');
+        aBtn.dataset.act = aRes ? 'unload' : 'load';
+        aBtn.textContent = aLd ? 'Loading...' : (aRes ? 'Unload' : 'Load');
+        aBtn.disabled = aLd;
+      }
+    }
     if (m.video_model && $('videoModelLabel')) {
       const vLd = !!sum.video_loading;
       const vRes = sum.video_resident !== false;
@@ -908,15 +970,28 @@
     ).join('');
   }
 
+  function syncUnloadPresetPills(enabled, secs) {
+    const pills = document.querySelectorAll('#unloadPresets .f-btn');
+    pills.forEach((p) => {
+      const v = parseInt(p.dataset.secs || '0', 10);
+      const isMatch = (!enabled && v === 0) || (enabled && v > 0 && v === secs);
+      p.classList.toggle('active', isMatch);
+    });
+  }
+
   function renderSettings(snap) {
     const s = snap.settings;
     if (s && !state.settingsDirty) {
       $('setOverrideSampling').checked = !!s.override_sampling;
+      if ($('setForceOverride')) $('setForceOverride').checked = !!s.force_override_all;
       $('setTemp').value = Number(s.default_temperature).toFixed(2);
       $('setTopP').value = Number(s.default_top_p).toFixed(2);
       $('setTopK').value = s.default_top_k;
+      if ($('setMinP')) $('setMinP').value = Number(s.default_min_p || 0).toFixed(2);
+      if ($('setRepPen')) $('setRepPen').value = Number(s.default_repetition_penalty || 1.0).toFixed(2);
       $('setMaxTok').value = s.default_max_tokens;
       $('setThinking').checked = !!s.default_thinking;
+      if ($('setSysPrompt')) $('setSysPrompt').value = s.default_system_prompt || '';
       $('setSpec').checked = !!s.spec_enabled;
       $('setPrefixCache').checked = !!s.prefix_cache_enabled;
       $('setSmartUnload').checked = !!s.smart_unload_enabled;
@@ -925,14 +1000,43 @@
       $('setFluxSteps').value = s.flux_default_steps;
       $('setFluxW').value = s.flux_default_width;
       $('setFluxH').value = s.flux_default_height;
+      syncUnloadPresetPills(!!s.smart_unload_enabled, s.idle_unload_secs || 1800);
     }
 
     const host = window.location.hostname || '127.0.0.1';
     const port = snap.api_port || 8088;
     const base = 'http://' + host + ':' + port;
-    const model = (snap.model && snap.model.name) || 'qwen4-35b-a3b';
+    const m = snap.model || {};
+    const sum = snap.summary || {};
+    const mf = snap.mflashkv || {};
+    const model = m.name || 'qwen4-35b-a3b';
     const authLine = '  -H "Authorization: Bearer $RAD_API_KEY" \\\n';
     $('snippetPort').textContent = base;
+
+    if ($('cfgBaseUrl')) $('cfgBaseUrl').textContent = base + '/v1';
+    if ($('cfgModelId')) $('cfgModelId').textContent = model;
+    if ($('cfgCtxKv')) {
+      $('cfgCtxKv').textContent = fmtNum(m.max_ctx || 0) + ' ctx · ' + (m.kv_cache_mode || 'f16').toUpperCase() + ' KV · ' + (m.spec_mode || 'none').toUpperCase();
+    }
+    if ($('cfgParallel')) {
+      $('cfgParallel').textContent = (m.max_seqs || 1) + ' slot' + ((m.max_seqs || 1) === 1 ? '' : 's') + ' · ' + (m.parallel_mode || 'single') + ' (' + (m.gpu_count || 1) + ' GPU)';
+    }
+    if ($('cfgMflash')) {
+      $('cfgMflash').textContent = mf.enabled
+        ? ((mf.backend || 'ram-4k') + ' · ' + fmtBytes(mf.ram_used_bytes || 0) + ' RAM / ' + fmtBytes(mf.ssd_used_bytes || 0) + ' NVMe')
+        : 'disabled';
+    }
+    if ($('cfgUnloadStatus')) {
+      if (!s || !s.smart_unload_enabled) {
+        $('cfgUnloadStatus').textContent = 'Disabled (always resident)';
+      } else if (typeof sum.unload_in_secs === 'number') {
+        $('cfgUnloadStatus').textContent = 'Enabled (' + fmtShortDur(s.idle_unload_secs) + ') · unloading in ' + fmtShortDur(sum.unload_in_secs);
+      } else if (!hasResidentModel(snap)) {
+        $('cfgUnloadStatus').textContent = 'Enabled (' + fmtShortDur(s.idle_unload_secs) + ') · currently in standby';
+      } else {
+        $('cfgUnloadStatus').textContent = 'Enabled (' + fmtShortDur(s.idle_unload_secs) + ') · active';
+      }
+    }
 
     $('snipChat').textContent = 'curl ' + base + '/v1/chat/completions \\\n'
       + '  -H "Content-Type: application/json" \\\n'
@@ -948,6 +1052,13 @@
       + '  -H "Content-Type: application/json" \\\n'
       + (state.authRequired ? authLine : '')
       + '  -d \'{"prompt":"Brutalist concrete observatory at twilight","size":"1024x1024","steps":16}\'';
+
+    if ($('snipAudio')) {
+      $('snipAudio').textContent = 'curl ' + base + '/v1/audio/generations \\\n'
+        + '  -H "Content-Type: application/json" \\\n'
+        + (state.authRequired ? authLine : '')
+        + '  -d \'{"prompt":"Dark cinematic synth bass pulse, 120 BPM","seconds_total":10,"steps":32}\' -o out.wav';
+    }
   }
 
   function renderLogs(snap) {
@@ -1070,15 +1181,23 @@
     $('loadedModelsGrid').innerHTML = loaded.join('') || '<div class="empty">No active pipelines.</div>';
   }
 
-  function renderModels(data) {
-    if (!data) return;
-    const local = data.local || [];
-    const catalog = data.catalog || [];
-    $('cntModels').textContent = String(local.length);
-    $('modelsDirPath').textContent = data.models_dir || '--';
-    renderLoadedPipelines(data);
-
-    $('localModelsTbody').innerHTML = local.length ? local.map((m) => {
+  function renderLocalModelsTable(local) {
+    const q = state.localModelQuery.trim().toLowerCase();
+    const mod = state.localModFilter;
+    const list = (local || []).filter((m) => {
+      if (mod !== 'all') {
+        if (mod === 'llm') {
+          if (m.modality !== 'llm' && m.modality !== 'drafter') return false;
+        } else if (m.modality !== mod) {
+          return false;
+        }
+      }
+      if (q && !(m.name.toLowerCase().includes(q) || (m.kind || '').toLowerCase().includes(q) || (m.modality || '').toLowerCase().includes(q))) {
+        return false;
+      }
+      return true;
+    });
+    $('localModelsTbody').innerHTML = list.length ? list.map((m) => {
       const cls = m.modality === 'image' ? 'c-slate' : m.modality === '3d' ? 'c-mint' : (m.modality === 'drafter' || m.modality === 'video') ? 'c-ochre' : 'c-ink';
       const cmd = m.modality === 'image'
         ? 'rad serve --image-model "' + m.path + '" --ui'
@@ -1097,8 +1216,17 @@
         + '<td class="' + (m.active ? 'c-mint' : 'c-dim') + '">' + (m.active ? 'loaded' : 'on disk') + '</td>'
         + '<td class="num"><button class="btn-line copy-cmd" data-cmd="' + esc(cmd) + '">Copy</button></td>'
         + '</tr>';
-    }).join('') : '<tr><td colspan="6" class="empty">No local models found.</td></tr>';
+    }).join('') : '<tr><td colspan="6" class="empty">No local models match the current filter.</td></tr>';
+  }
 
+  function renderModels(data) {
+    if (!data) return;
+    const local = data.local || [];
+    const catalog = data.catalog || [];
+    $('cntModels').textContent = String(local.length);
+    $('modelsDirPath').textContent = data.models_dir || '--';
+    renderLoadedPipelines(data);
+    renderLocalModelsTable(local);
     renderCatalogTable(catalog);
   }
 
@@ -1187,7 +1315,9 @@
     if (!text) return;
     inp.value = '';
     state.chatBusy = true;
+    state.chatAbort = new AbortController();
     $('btnSendChat').disabled = true;
+    if ($('btnStopChat')) $('btnStopChat').classList.remove('hidden');
 
     const feed = $('chatFeed');
     const empty = feed.querySelector('.empty');
@@ -1221,12 +1351,15 @@
     let fullThink = '';
 
     try {
+      const sysTxt = ($('chatSysPrompt') && $('chatSysPrompt').value.trim()) || '';
+      const msgsPayload = sysTxt ? [{ role: 'system', content: sysTxt }].concat(state.chatHistory) : state.chatHistory;
       const res = await apiFetch('/v1/chat/completions', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
+        signal: state.chatAbort ? state.chatAbort.signal : undefined,
         body: JSON.stringify({
           model,
-          messages: state.chatHistory,
+          messages: msgsPayload,
           stream: true,
           stream_options: { include_usage: true },
           temperature: parseFloat($('chatTemp').value) || 0.0,
@@ -1289,12 +1422,20 @@
       metaEl.textContent = outTok + ' tok · ' + (outTok / genS).toFixed(1) + ' tok/s · ttft ' + Math.round(ttft) + 'ms';
       state.chatHistory.push({ role: 'assistant', content: fullText });
     } catch (e) {
-      bodyEl.textContent = 'Error: ' + e.message;
-      metaEl.textContent = 'failed';
-      metaEl.style.color = 'var(--rose)';
+      if (e && e.name === 'AbortError') {
+        metaEl.textContent = 'stopped · ' + tokCount + ' chunks';
+        metaEl.style.color = 'var(--ochre)';
+        if (fullText) state.chatHistory.push({ role: 'assistant', content: fullText });
+      } else {
+        bodyEl.textContent = 'Error: ' + e.message;
+        metaEl.textContent = 'failed';
+        metaEl.style.color = 'var(--rose)';
+      }
     } finally {
       state.chatBusy = false;
+      state.chatAbort = null;
       $('btnSendChat').disabled = false;
+      if ($('btnStopChat')) $('btnStopChat').classList.add('hidden');
     }
   }
 
@@ -1345,14 +1486,59 @@
 
   function wireControls() {
     const flushFn = async () => {
-      try { await apiFetch('/api/ui/cache/clear', { method: 'POST' }); } catch (_) {}
+      try {
+        const r = await apiFetch('/api/ui/cache/clear', { method: 'POST' });
+        if (r.ok) showToast('Prefix cache flushed');
+      } catch (_) {
+        showToast('Failed to flush cache', 'err');
+      }
     };
     $('btnFlushCache').addEventListener('click', flushFn);
     $('btnFlushCache2').addEventListener('click', flushFn);
     $('btnSettingsFlush').addEventListener('click', flushFn);
+    if ($('btnModelsFlush')) $('btnModelsFlush').addEventListener('click', flushFn);
+
+    const unloadAllFn = async () => {
+      try {
+        const r = await apiFetch('/api/ui/models/unload_all', { method: 'POST' });
+        if (r.ok) {
+          showToast('Unloading all pipelines to free VRAM...', 'warn');
+          setTimeout(loadModels, 500);
+        }
+      } catch (_) {
+        showToast('Unload all failed', 'err');
+      }
+    };
+    if ($('btnTopUnloadAll')) $('btnTopUnloadAll').addEventListener('click', unloadAllFn);
+    if ($('btnUnloadAllModels')) $('btnUnloadAllModels').addEventListener('click', unloadAllFn);
+
+    if ($('btnTopLlmCtl')) {
+      $('btnTopLlmCtl').addEventListener('click', async () => {
+        const btn = $('btnTopLlmCtl');
+        const act = btn.dataset.act || 'unload';
+        btn.disabled = true;
+        try {
+          const r = await apiFetch('/api/ui/models/' + act, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ target: 'llm' }),
+          });
+          if (r.ok) {
+            showToast(act === 'unload' ? 'Unloading LLM to standby' : 'Loading LLM into VRAM', act === 'unload' ? 'warn' : 'ok');
+            setTimeout(loadModels, 500);
+          }
+        } catch (_) {
+          btn.disabled = false;
+          showToast('LLM ' + act + ' failed', 'err');
+        }
+      });
+    }
 
     $('btnResetStats').addEventListener('click', async () => {
-      try { await apiFetch('/api/ui/stats/reset', { method: 'POST' }); } catch (_) {}
+      try {
+        const r = await apiFetch('/api/ui/stats/reset', { method: 'POST' });
+        if (r.ok) showToast('Session statistics reset');
+      } catch (_) {}
     });
 
     $('btnAuthKey').addEventListener('click', () => openAuthModal());
@@ -1406,12 +1592,122 @@
       }
     });
     $('btnClearChat').addEventListener('click', () => {
+      if (state.chatAbort) state.chatAbort.abort();
       state.chatHistory = [];
       $('chatFeed').innerHTML = '<div class="empty">Conversation cleared.</div>';
+      showToast('Chat cleared');
     });
+    if ($('btnStopChat')) {
+      $('btnStopChat').addEventListener('click', () => {
+        if (state.chatAbort) state.chatAbort.abort();
+      });
+    }
+    if ($('btnExportChat')) {
+      $('btnExportChat').addEventListener('click', () => {
+        if (!state.chatHistory.length) {
+          showToast('No messages to export', 'warn');
+          return;
+        }
+        const md = state.chatHistory.map((m) => '### ' + m.role.toUpperCase() + '\n\n' + m.content).join('\n\n---\n\n');
+        const blob = new Blob([md], { type: 'text/markdown' });
+        const a = document.createElement('a');
+        a.href = URL.createObjectURL(blob);
+        a.download = 'rad-chat-' + Date.now() + '.md';
+        a.click();
+        showToast('Chat exported as Markdown');
+      });
+    }
 
     $('btnGenFlux').addEventListener('click', generateFlux);
-    $('btnRefreshModels').addEventListener('click', loadModels);
+    $('btnRefreshModels').addEventListener('click', () => { loadModels(); showToast('Models refreshed'); });
+    if ($('localModelFilter')) {
+      $('localModelFilter').addEventListener('input', (e) => {
+        state.localModelQuery = e.target.value;
+        if (state.modelsData) renderLocalModelsTable(state.modelsData.local);
+      });
+    }
+    if ($('localModTabs')) {
+      $('localModTabs').addEventListener('click', (e) => {
+        const btn = e.target.closest('.f-btn');
+        if (!btn) return;
+        state.localModFilter = btn.dataset.mod || 'all';
+        document.querySelectorAll('#localModTabs .f-btn').forEach((b) => b.classList.toggle('active', b === btn));
+        if (state.modelsData) renderLocalModelsTable(state.modelsData.local);
+      });
+    }
+    if ($('audioMode')) {
+      $('audioMode').addEventListener('change', (e) => {
+        const isSpeech = e.target.value === 'speech';
+        if ($('audioDurWrap')) $('audioDurWrap').classList.toggle('hidden', isSpeech);
+        if ($('audioStepsWrap')) $('audioStepsWrap').classList.toggle('hidden', isSpeech);
+        if ($('audioCfgWrap')) $('audioCfgWrap').classList.toggle('hidden', isSpeech);
+        if ($('audioVoiceWrap')) $('audioVoiceWrap').classList.toggle('hidden', !isSpeech);
+        if ($('audioEndpointNote')) $('audioEndpointNote').textContent = isSpeech ? '/v1/audio/speech' : '/v1/audio/generations';
+      });
+    }
+    if ($('btnGenAudio')) {
+      $('btnGenAudio').addEventListener('click', async () => {
+        if (state.audioBusy) return;
+        const prompt = ($('audioPrompt').value || '').trim();
+        if (!prompt) return;
+        state.audioBusy = true;
+        $('btnGenAudio').disabled = true;
+        const mode = ($('audioMode') && $('audioMode').value) || 'generate';
+        $('audioTimingLine').textContent = mode === 'speech' ? 'Synthesizing speech on GPU...' : 'Generating audio on GPU...';
+        const t0 = performance.now();
+        try {
+          const isSpeech = mode === 'speech';
+          const endpoint = isSpeech ? '/v1/audio/speech' : '/v1/audio/generations';
+          const seedRaw = ($('audioSeed').value || '').trim();
+          const body = isSpeech
+            ? { input: prompt, voice: ($('audioVoice').value || 'default').trim() || 'default', response_format: 'wav' }
+            : {
+                prompt,
+                seconds_total: parseFloat($('audioDuration').value) || 10,
+                steps: parseInt($('audioSteps').value, 10) || 32,
+                cfg_scale: parseFloat($('audioCfg').value) || 7.0,
+                response_format: 'wav',
+              };
+          if (!isSpeech && seedRaw !== '') body.seed = parseInt(seedRaw, 10);
+          const res = await apiFetch(endpoint, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify(body),
+          });
+          if (!res.ok) {
+            const errTxt = await res.text();
+            throw new Error(errTxt || ('HTTP ' + res.status));
+          }
+          const ct = res.headers.get('content-type') || '';
+          let blob;
+          if (ct.includes('application/json')) {
+            const d = await res.json();
+            const b64 = (d.data && d.data[0] && d.data[0].b64_audio) || d.audio_base64 || '';
+            const bin = atob(b64);
+            const arr = new Uint8Array(bin.length);
+            for (let i = 0; i < bin.length; i++) arr[i] = bin.charCodeAt(i);
+            blob = new Blob([arr], { type: 'audio/wav' });
+          } else {
+            blob = await res.blob();
+          }
+          const url = URL.createObjectURL(blob);
+          $('audioPlaceholder').classList.add('hidden');
+          $('audioPreview').src = url;
+          $('audioPreview').classList.remove('hidden');
+          $('audioDownload').href = url;
+          $('audioDownload').classList.remove('hidden');
+          const dt = ((performance.now() - t0) / 1000).toFixed(2);
+          $('audioTimingLine').textContent = 'Done in ' + dt + 's · ' + fmtBytes(blob.size);
+          showToast('Audio generated in ' + dt + 's');
+        } catch (err) {
+          $('audioTimingLine').textContent = 'Error: ' + err.message;
+          showToast('Audio generation failed', 'err');
+        } finally {
+          state.audioBusy = false;
+          $('btnGenAudio').disabled = false;
+        }
+      });
+    }
     $('catalogFilter').addEventListener('input', (e) => {
       state.catalogQuery = e.target.value;
       if (state.modelsData) renderCatalogTable(state.modelsData.catalog);
@@ -1435,15 +1731,79 @@
     };
     $('settingsForm').addEventListener('input', markSettingsDirty);
     $('settingsForm').addEventListener('change', markSettingsDirty);
+    if ($('unloadPresets')) {
+      $('unloadPresets').addEventListener('click', (e) => {
+        const btn = e.target.closest('.f-btn');
+        if (!btn) return;
+        const secs = parseInt(btn.dataset.secs || '0', 10);
+        if (secs === 0) {
+          $('setSmartUnload').checked = false;
+          syncUnloadPresetPills(false, parseInt($('setIdleUnloadSecs').value, 10) || 1800);
+        } else {
+          $('setSmartUnload').checked = true;
+          $('setIdleUnloadSecs').value = secs;
+          syncUnloadPresetPills(true, secs);
+        }
+        markSettingsDirty();
+      });
+    }
+    if ($('btnRestoreSettings')) {
+      $('btnRestoreSettings').addEventListener('click', async () => {
+        try {
+          const res = await apiFetch('/api/ui/settings/reset', { method: 'POST' });
+          if (res.ok) {
+            const d = await res.json();
+            state.settingsDirty = false;
+            if (state.snap && d.settings) {
+              state.snap.settings = d.settings;
+              renderSettings(state.snap);
+            }
+            $('settingsSavedMsg').textContent = 'defaults restored';
+            showToast('Runtime settings restored to defaults');
+          }
+        } catch (_) {
+          showToast('Failed to restore defaults', 'err');
+        }
+      });
+    }
+    if ($('btnExportDiag')) {
+      $('btnExportDiag').addEventListener('click', async () => {
+        try {
+          const res = await apiFetch('/api/ui/diagnostics');
+          if (!res.ok) throw new Error('HTTP ' + res.status);
+          const blob = await res.blob();
+          const a = document.createElement('a');
+          a.href = URL.createObjectURL(blob);
+          a.download = 'rad-diagnostics.json';
+          a.click();
+          showToast('Diagnostics JSON exported');
+        } catch (_) {
+          showToast('Diagnostics export failed', 'err');
+        }
+      });
+    }
+    if ($('btnCopyBaseUrl')) {
+      $('btnCopyBaseUrl').addEventListener('click', () => {
+        const txt = ($('cfgBaseUrl') && $('cfgBaseUrl').textContent) || '';
+        if (txt && navigator.clipboard) {
+          navigator.clipboard.writeText(txt);
+          showToast('Copied ' + txt);
+        }
+      });
+    }
     $('settingsForm').addEventListener('submit', async (e) => {
       e.preventDefault();
       const body = {
         override_sampling: $('setOverrideSampling').checked,
+        force_override_all: $('setForceOverride') ? $('setForceOverride').checked : false,
         default_temperature: parseFloat($('setTemp').value) || 0.0,
         default_top_p: parseFloat($('setTopP').value) || 0.95,
         default_top_k: parseInt($('setTopK').value, 10) || 0,
+        default_min_p: $('setMinP') ? (parseFloat($('setMinP').value) || 0.0) : 0.0,
+        default_repetition_penalty: $('setRepPen') ? (parseFloat($('setRepPen').value) || 1.0) : 1.0,
         default_max_tokens: parseInt($('setMaxTok').value, 10) || 4096,
         default_thinking: $('setThinking').checked,
+        default_system_prompt: $('setSysPrompt') ? $('setSysPrompt').value : '',
         spec_enabled: $('setSpec').checked,
         mtp_depth: parseInt($('setMtpDepth').value, 10) || 0,
         prefix_cache_enabled: $('setPrefixCache').checked,
@@ -1460,11 +1820,18 @@
           body: JSON.stringify(body),
         });
         if (res.ok) {
+          const d = await res.json();
           state.settingsDirty = false;
+          if (state.snap && d.settings) {
+            state.snap.settings = d.settings;
+            renderSettings(state.snap);
+          }
           $('settingsSavedMsg').textContent = 'saved';
+          showToast('Settings saved');
         }
       } catch (_) {
         $('settingsSavedMsg').textContent = 'failed';
+        showToast('Failed to save settings', 'err');
       }
     });
 

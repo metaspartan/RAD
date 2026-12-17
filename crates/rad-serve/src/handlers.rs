@@ -337,24 +337,75 @@ pub(crate) async fn chat_completions(
     let stop_seqs: Vec<String> = req.stop.map(|s| s.into_vec()).unwrap_or_default();
     let base_seed = req.seed.unwrap_or_else(|| next_default_seed(now_unix()));
     let extra_pen = req.presence_penalty.unwrap_or(0.0).max(req.frequency_penalty.unwrap_or(0.0)).clamp(0.0, 2.0);
-    let eff_rep = req.repetition_penalty.unwrap_or_else(|| if extra_pen > 1e-4 { 1.0 + 0.15 * extra_pen } else { 1.0 });
+    let def_rep = if ui_cfg.override_sampling || ui_cfg.force_override_all {
+        ui_cfg.default_repetition_penalty.clamp(1.0, 2.0)
+    } else {
+        1.0
+    };
+    let eff_rep = if ui_cfg.force_override_all {
+        def_rep
+    } else {
+        req.repetition_penalty.unwrap_or_else(|| if extra_pen > 1e-4 { 1.0 + 0.15 * extra_pen } else { def_rep })
+    };
     let (loop_repeats, blocked_sigs) = if st.arch_kind == rad_core::ArchKind::Inkling2 {
         detect_repeated_tool_loop(&req.messages)
     } else {
         (0, Vec::new())
     };
     let mut sampling = grammar::SamplingParams {
-        temperature: req.temperature.unwrap_or(if ui_cfg.override_sampling { ui_cfg.default_temperature } else { 0.0 }).max(0.0),
-        top_p: req.top_p.unwrap_or(if ui_cfg.override_sampling { ui_cfg.default_top_p } else { 0.95 }).clamp(0.0, 1.0),
-        top_k: req.top_k.unwrap_or(if ui_cfg.override_sampling { ui_cfg.default_top_k } else { 0 }),
-        min_p: req.min_p.unwrap_or(0.0).clamp(0.0, 1.0),
+        temperature: if ui_cfg.force_override_all {
+            ui_cfg.default_temperature
+        } else {
+            req.temperature.unwrap_or(if ui_cfg.override_sampling { ui_cfg.default_temperature } else { 0.0 })
+        }
+        .max(0.0),
+        top_p: if ui_cfg.force_override_all {
+            ui_cfg.default_top_p
+        } else {
+            req.top_p.unwrap_or(if ui_cfg.override_sampling { ui_cfg.default_top_p } else { 0.95 })
+        }
+        .clamp(0.0, 1.0),
+        top_k: if ui_cfg.force_override_all {
+            ui_cfg.default_top_k
+        } else {
+            req.top_k.unwrap_or(if ui_cfg.override_sampling { ui_cfg.default_top_k } else { 0 })
+        },
+        min_p: if ui_cfg.force_override_all {
+            ui_cfg.default_min_p
+        } else {
+            req.min_p.unwrap_or(if ui_cfg.override_sampling { ui_cfg.default_min_p } else { 0.0 })
+        }
+        .clamp(0.0, 1.0),
         repetition_penalty: eff_rep,
         seed: base_seed,
     };
 
+    let mut eff_msgs_buf: Option<Vec<crate::types::ChatMessage>> = None;
+    let sys_default = ui_cfg.default_system_prompt.trim();
+    if !sys_default.is_empty() && !req.messages.iter().any(|m| m.role == "system") {
+        let mut v = Vec::with_capacity(req.messages.len() + 1);
+        v.push(crate::types::ChatMessage {
+            role: "system".to_string(),
+            content: serde_json::Value::String(sys_default.to_string()),
+            tool_calls: None,
+            tool_call_id: None,
+            name: None,
+            reasoning_content: None,
+        });
+        v.extend(req.messages.iter().map(|m| crate::types::ChatMessage {
+            role: m.role.clone(),
+            content: m.content.clone(),
+            tool_calls: m.tool_calls.clone(),
+            tool_call_id: m.tool_call_id.clone(),
+            name: m.name.clone(),
+            reasoning_content: m.reasoning_content.clone(),
+        }));
+        eff_msgs_buf = Some(v);
+    }
+    let eff_messages = eff_msgs_buf.as_deref().unwrap_or(&req.messages);
     let eff_tools = if disable_tools { None } else { req.tools.as_deref() };
     let (mut prompt, images, allowed_tools) =
-        crate::std_worker::format_prompt_for_arch_with_tools_effort(st.arch_kind, &req.messages, eff_tools, initial_thinking, effort_opt);
+        crate::std_worker::format_prompt_for_arch_with_tools_effort(st.arch_kind, eff_messages, eff_tools, initial_thinking, effort_opt);
     if !images.is_empty() && !st.vision_enabled {
         return (
             StatusCode::BAD_REQUEST,

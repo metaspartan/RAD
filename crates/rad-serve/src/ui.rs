@@ -185,6 +185,7 @@ fn build_snapshot_json(st: &AppState, do_tick: bool) -> serde_json::Value {
         },
         "slots": slots,
         "image": image,
+        "audio": st.ui.audio_snapshot(),
         "history": history,
         "requests": requests,
         "logs": logs,
@@ -412,6 +413,55 @@ async fn ui_post_settings(
     Json(json!({"ok": true, "settings": saved})).into_response()
 }
 
+async fn ui_models_unload_all(
+    State(st): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Query(q): Query<UiAuthQuery>,
+) -> Response {
+    if !check_ui_auth(&headers, q.api_key.as_deref(), &st) {
+        return (StatusCode::UNAUTHORIZED, Json(json!({"error": "unauthorized"}))).into_response();
+    }
+    st.ui.request_unload_all();
+    Json(json!({"ok": true, "action": "unload_all"})).into_response()
+}
+
+async fn ui_reset_settings(
+    State(st): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Query(q): Query<UiAuthQuery>,
+) -> Response {
+    if !check_ui_auth(&headers, q.api_key.as_deref(), &st) {
+        return (StatusCode::UNAUTHORIZED, Json(json!({"error": "unauthorized"}))).into_response();
+    }
+    let restored = st.ui.reset_settings();
+    Json(json!({"ok": true, "settings": restored})).into_response()
+}
+
+async fn ui_diagnostics(
+    State(st): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Query(q): Query<UiAuthQuery>,
+) -> Response {
+    if !check_ui_auth(&headers, q.api_key.as_deref(), &st) {
+        return (StatusCode::UNAUTHORIZED, Json(json!({"error": "unauthorized"}))).into_response();
+    }
+    let snap = build_snapshot_json(&st, false);
+    let body = serde_json::to_string_pretty(&snap).unwrap_or_else(|_| "{}".to_string());
+    (
+        StatusCode::OK,
+        [
+            (header::CONTENT_TYPE, HeaderValue::from_static("application/json; charset=utf-8")),
+            (
+                header::CONTENT_DISPOSITION,
+                HeaderValue::from_static("attachment; filename=\"rad-diagnostics.json\""),
+            ),
+            (header::CACHE_CONTROL, HeaderValue::from_static("no-cache")),
+        ],
+        body,
+    )
+        .into_response()
+}
+
 async fn ui_clear_cache(
     State(st): State<Arc<AppState>>,
     headers: HeaderMap,
@@ -477,8 +527,11 @@ pub(crate) fn build_ui_router(state: Arc<AppState>) -> Router {
         .route("/api/ui/events", get(ui_events))
         .route("/api/ui/models", get(ui_models))
         .route("/api/ui/models/unload", post(ui_model_unload))
+        .route("/api/ui/models/unload_all", post(ui_models_unload_all))
         .route("/api/ui/models/load", post(ui_model_load))
         .route("/api/ui/settings", get(ui_get_settings).post(ui_post_settings))
+        .route("/api/ui/settings/reset", post(ui_reset_settings))
+        .route("/api/ui/diagnostics", get(ui_diagnostics))
         .route("/api/ui/cache/clear", post(ui_clear_cache))
         .route("/api/ui/stats/reset", post(ui_reset_stats))
         .route("/health", get(health))
