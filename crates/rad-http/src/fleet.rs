@@ -1217,6 +1217,7 @@ fn probe_single_peer(peer: &FleetPeer) -> FleetPeer {
                 }
             }
             let mut got_local_hw = false;
+            let mut got_local_models = false;
             if let Some(loc) = snap.get("fleet").and_then(|f| f.get("local")) {
                 let lc = loc.get("gpu_count").and_then(|v| v.as_u64()).unwrap_or(0) as usize;
                 let lt = loc.get("vram_total_bytes").and_then(|v| v.as_u64()).unwrap_or(0);
@@ -1235,6 +1236,16 @@ fn probe_single_peer(peer: &FleetPeer) -> FleetPeer {
                 if let Some(lb) = loc.get("backend").and_then(|v| v.as_str()) {
                     if !lb.is_empty() {
                         out.backend = lb.to_string();
+                    }
+                }
+                if let Some(lmods) = loc.get("models").and_then(|v| v.as_array()) {
+                    let parsed: Vec<String> = lmods
+                        .iter()
+                        .filter_map(|v| v.as_str().map(|s| s.to_string()))
+                        .collect();
+                    if !parsed.is_empty() {
+                        out.models = parsed;
+                        got_local_models = true;
                     }
                 }
                 if lc > 0 && lt > 0 {
@@ -1318,13 +1329,15 @@ fn probe_single_peer(peer: &FleetPeer) -> FleetPeer {
             if let Some(cnts) = snap.get("counters") {
                 out.active_reqs = cnts.get("requests_active").and_then(|v| v.as_u64()).unwrap_or(0);
             }
-            if let Some(mname) = snap
-                .get("model")
-                .and_then(|m| m.get("name"))
-                .and_then(|v| v.as_str())
-            {
-                if !mname.is_empty() && !out.models.iter().any(|x| x == mname) {
-                    out.models.push(mname.to_string());
+            if !got_local_models {
+                if let Some(mname) = snap
+                    .get("model")
+                    .and_then(|m| m.get("name"))
+                    .and_then(|v| v.as_str())
+                {
+                    if !mname.is_empty() && !out.models.iter().any(|x| x.eq_ignore_ascii_case(mname)) {
+                        out.models.push(mname.to_string());
+                    }
                 }
             }
         }

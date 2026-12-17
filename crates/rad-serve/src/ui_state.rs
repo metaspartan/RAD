@@ -2613,10 +2613,28 @@ fn read_gpus() -> Vec<GpuHwInfo> {
     }
     if gpus.is_empty() {
         if let Ok((free_b, total_b)) = rad_hip::mem_info(0) {
+            #[cfg(target_os = "macos")]
+            let gpu_label = {
+                static MAC_CHIP: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+                MAC_CHIP
+                    .get_or_init(|| {
+                        std::process::Command::new("sysctl")
+                            .args(["-n", "machdep.cpu.brand_string"])
+                            .output()
+                            .ok()
+                            .filter(|o| o.status.success())
+                            .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
+                            .filter(|s| !s.is_empty())
+                            .unwrap_or_else(|| "Apple Silicon Metal".to_string())
+                    })
+                    .clone()
+            };
+            #[cfg(not(target_os = "macos"))]
+            let gpu_label = format!("{} Accelerator", detect_backend_name());
             gpus.push(GpuHwInfo {
                 id: 0,
                 card: "gpu0".to_string(),
-                name: format!("{} Accelerator", detect_backend_name()),
+                name: gpu_label,
                 vendor: detect_backend_name().to_string(),
                 vram_used_bytes: total_b.saturating_sub(free_b) as u64,
                 vram_total_bytes: total_b as u64,
