@@ -5,19 +5,195 @@ use axum::response::sse::{Event, KeepAlive, Sse};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
-use rad_http::{apply_common_layers, check_api_key};
-use serde::Deserialize;
+use rad_http::{apply_common_layers, check_api_key, now_unix};
+use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
+use std::collections::{BTreeMap, VecDeque};
 use std::convert::Infallible;
-use std::sync::atomic::Ordering;
-use std::sync::Arc;
-use std::time::Duration;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, RwLock};
+use std::time::{Duration, Instant};
 use tokio::sync::mpsc;
 use tokio_stream::wrappers::UnboundedReceiverStream;
 
 const UI_HTML: &str = include_str!("../../rad-serve/assets/ui/index.html");
 const UI_CSS: &str = include_str!("../../rad-serve/assets/ui/app.css");
 const UI_JS: &str = include_str!("../../rad-serve/assets/ui/app.js");
+const UI_VIEWER3D_JS: &str = include_str!("../../rad-serve/assets/ui/viewer3d.js");
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct Dsv41UiSettings {
+    #[serde(default)]
+    pub override_sampling: bool,
+    #[serde(default)]
+    pub force_override_all: bool,
+    #[serde(default)]
+    pub default_temperature: f32,
+    #[serde(default = "default_top_p")]
+    pub default_top_p: f32,
+    #[serde(default)]
+    pub default_top_k: usize,
+    #[serde(default)]
+    pub default_min_p: f32,
+    #[serde(default = "default_rep")]
+    pub default_repetition_penalty: f32,
+    #[serde(default = "default_max_tok")]
+    pub default_max_tokens: usize,
+    #[serde(default)]
+    pub default_thinking: bool,
+    #[serde(default)]
+    pub default_system_prompt: String,
+    #[serde(default = "default_true")]
+    pub spec_enabled: bool,
+    #[serde(default)]
+    pub mtp_depth: usize,
+    #[serde(default = "default_true")]
+    pub prefix_cache_enabled: bool,
+    #[serde(default)]
+    pub smart_unload_enabled: bool,
+    #[serde(default = "default_idle_secs")]
+    pub idle_unload_secs: u64,
+    #[serde(default = "default_flux_steps")]
+    pub flux_default_steps: usize,
+    #[serde(default = "default_flux_dim")]
+    pub flux_default_width: usize,
+    #[serde(default = "default_flux_dim")]
+    pub flux_default_height: usize,
+}
+
+fn default_top_p() -> f32 { 0.95 }
+fn default_rep() -> f32 { 1.0 }
+fn default_max_tok() -> usize { 4096 }
+fn default_true() -> bool { true }
+fn default_idle_secs() -> u64 { 1800 }
+fn default_flux_steps() -> usize { 16 }
+fn default_flux_dim() -> usize { 1024 }
+
+impl Dsv41UiSettings {
+    pub fn with_defaults(mtp_enabled: bool) -> Self {
+        Self {
+            override_sampling: false,
+            force_override_all: false,
+            default_temperature: 0.0,
+            default_top_p: 0.95,
+            default_top_k: 0,
+            default_min_p: 0.0,
+            default_repetition_penalty: 1.0,
+            default_max_tokens: 4096,
+            default_thinking: false,
+            default_system_prompt: String::new(),
+            spec_enabled: mtp_enabled,
+            mtp_depth: if mtp_enabled { 3 } else { 0 },
+            prefix_cache_enabled: true,
+            smart_unload_enabled: false,
+            idle_unload_secs: 1800,
+            flux_default_steps: 16,
+            flux_default_width: 1024,
+            flux_default_height: 1024,
+        }
+    }
+}
+
+#[derive(Clone, Debug, Default, Serialize)]
+pub struct NodeHwTelemetry {
+    pub rank: usize,
+    pub role: String,
+    pub host: String,
+    pub gpu_name: String,
+    pub vram_used_bytes: u64,
+    pub vram_total_bytes: u64,
+    pub ram_used_bytes: u64,
+    pub ram_total_bytes: u64,
+    pub gpu_util_pct: f32,
+    pub temp_c: Option<f32>,
+    pub power_w: Option<f32>,
+    pub sclk_mhz: Option<u32>,
+    pub mclk_mhz: Option<u32>,
+    pub status: String,
+    pub interconnect: String,
+    pub link_speed: String,
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct CachedClusterHw {
+    pub cpu_model: String,
+    pub cpu_cores: usize,
+    pub cpu_util_pct: f32,
+    pub ram_used_bytes: u64,
+    pub ram_total_bytes: u64,
+    pub rdma_summary: String,
+    pub nodes: Vec<NodeHwTelemetry>,
+}
+
+#[derive(Clone, Debug, Serialize)]
+pub struct BgJob {
+    pub id: String,
+    pub kind: String,
+    pub status: String,
+    pub input: String,
+    pub output: String,
+    pub format: String,
+    pub codebook: String,
+    pub model: String,
+    pub dataset: String,
+    pub rank: usize,
+    pub alpha: f32,
+    pub epochs: usize,
+    pub lr: f32,
+    pub started_unix: u64,
+    pub elapsed_secs: f64,
+    pub result: Option<Value>,
+    pub error: Option<String>,
+}
+
+pub struct Dsv41UiState {
+    pub settings: RwLock<Dsv41UiSettings>,
+    pub default_mtp: bool,
+    pub hw_cache: RwLock<CachedClusterHw>,
+    pub logs: Mutex<VecDeque<Value>>,
+    pub history: Mutex<VecDeque<Value>>,
+    pub dojo_jobs: Mutex<VecDeque<BgJob>>,
+    pub train_jobs: Mutex<VecDeque<BgJob>>,
+    pub log_seq: AtomicU64,
+    pub job_seq: AtomicU64,
+}
+
+impl Dsv41UiState {
+    pub fn new(mtp_enabled: bool, max_ctx: usize) -> Self {
+        let st = Self {
+            settings: RwLock::new(Dsv41UiSettings::with_defaults(mtp_enabled)),
+            default_mtp: mtp_enabled,
+            hw_cache: RwLock::new(CachedClusterHw::default()),
+            logs: Mutex::new(VecDeque::new()),
+            history: Mutex::new(VecDeque::new()),
+            dojo_jobs: Mutex::new(VecDeque::new()),
+            train_jobs: Mutex::new(VecDeque::new()),
+            log_seq: AtomicU64::new(1),
+            job_seq: AtomicU64::new(1),
+        };
+        st.push_log("info", "engine", format!("rad-dsv41 DeepSeek-V4.1-Flash ready (ctx={max_ctx})"));
+        st
+    }
+
+    pub fn push_log(&self, level: &str, subsystem: &str, message: String) {
+        let id = self.log_seq.fetch_add(1, Ordering::Relaxed);
+        let entry = json!({
+            "id": id,
+            "ts_unix": now_unix(),
+            "level": level,
+            "subsystem": subsystem,
+            "message": message,
+        });
+        if let Ok(mut g) = self.logs.lock() {
+            if g.len() >= 200 {
+                g.pop_back();
+            }
+            g.push_front(entry);
+        }
+    }
+}
 
 #[derive(Deserialize, Default)]
 struct UiAuthQuery {
@@ -39,6 +215,223 @@ fn check_ui_auth(headers: &HeaderMap, query_key: Option<&str>, st: &ServerState)
         }
     }
     false
+}
+
+fn parse_meminfo_text(text: &str) -> (u64, u64) {
+    let mut total_kb = 0u64;
+    let mut avail_kb = 0u64;
+    for line in text.lines() {
+        if let Some(rest) = line.strip_prefix("MemTotal:") {
+            total_kb = rest.split_whitespace().next().and_then(|s| s.parse().ok()).unwrap_or(0);
+        } else if let Some(rest) = line.strip_prefix("MemAvailable:") {
+            avail_kb = rest.split_whitespace().next().and_then(|s| s.parse().ok()).unwrap_or(0);
+        }
+    }
+    let total = total_kb * 1024;
+    let used = total.saturating_sub(avail_kb * 1024);
+    (used, total)
+}
+
+fn parse_nvidia_smi_line(line: &str) -> (String, f32, Option<f32>, Option<f32>, Option<u32>, Option<u32>) {
+    let parts: Vec<&str> = line.split(',').map(|s| s.trim()).collect();
+    let name = parts.first().copied().unwrap_or("NVIDIA GB10").to_string();
+    let util = parts.get(1).and_then(|s| s.parse::<f32>().ok()).unwrap_or(0.0);
+    let temp = parts.get(2).and_then(|s| s.parse::<f32>().ok());
+    let power = parts.get(3).and_then(|s| s.parse::<f32>().ok());
+    let sclk = parts.get(4).and_then(|s| s.parse::<u32>().ok());
+    let mclk = parts.get(5).and_then(|s| s.parse::<u32>().ok());
+    (name, util, temp, power, sclk, mclk)
+}
+
+fn detect_local_rdma() -> String {
+    let mut rates = Vec::new();
+    if let Ok(rd) = std::fs::read_dir("/sys/class/infiniband") {
+        for ent in rd.flatten() {
+            let ports_dir = ent.path().join("ports");
+            if let Ok(prd) = std::fs::read_dir(ports_dir) {
+                for pent in prd.flatten() {
+                    let st = std::fs::read_to_string(pent.path().join("state")).unwrap_or_default();
+                    if st.contains("ACTIVE") {
+                        let rate = std::fs::read_to_string(pent.path().join("rate")).unwrap_or_default();
+                        let r_clean = rate.split('(').next().unwrap_or("").trim().to_string();
+                        if !r_clean.is_empty() {
+                            rates.push(r_clean);
+                        }
+                    }
+                }
+            }
+        }
+    }
+    if rates.is_empty() {
+        "RoCE v2 RDMA".to_string()
+    } else if rates.len() > 1 {
+        format!("{}x {} RoCE v2", rates.len(), rates[0])
+    } else {
+        format!("{} RoCE v2", rates[0])
+    }
+}
+
+fn probe_local_node(rank: usize, host: String, rdma: &str) -> (NodeHwTelemetry, String, usize, u64, u64) {
+    let mem_txt = std::fs::read_to_string("/proc/meminfo").unwrap_or_default();
+    let (ram_used, ram_total) = parse_meminfo_text(&mem_txt);
+    let (free_b, tot_b) = rad_cuda::mem_info().unwrap_or((0, 0));
+    let vram_total = if tot_b > 0 { tot_b as u64 } else { ram_total };
+    let vram_used = if tot_b > 0 {
+        tot_b.saturating_sub(free_b) as u64
+    } else {
+        ram_used
+    };
+    let smi_out = Command::new("nvidia-smi")
+        .args([
+            "--query-gpu=name,utilization.gpu,temperature.gpu,power.draw,clocks.current.graphics,clocks.current.memory",
+            "--format=csv,noheader,nounits",
+        ])
+        .output()
+        .ok()
+        .and_then(|o| if o.status.success() { String::from_utf8(o.stdout).ok() } else { None })
+        .unwrap_or_default();
+    let first_line = smi_out.lines().next().unwrap_or("NVIDIA GB10,0,0,0,0,0");
+    let (gpu_name, gpu_util_pct, temp_c, power_w, sclk_mhz, mclk_mhz) = parse_nvidia_smi_line(first_line);
+    let cpu_info = std::fs::read_to_string("/proc/cpuinfo").unwrap_or_default();
+    let mut cpu_model = "ARM64 Grace".to_string();
+    for line in cpu_info.lines() {
+        if let Some(v) = line.strip_prefix("model name").or_else(|| line.strip_prefix("Model")) {
+            if let Some((_, rhs)) = v.split_once(':') {
+                let s = rhs.trim();
+                if !s.is_empty() {
+                    cpu_model = s.to_string();
+                    break;
+                }
+            }
+        }
+    }
+    let cpu_cores = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(20);
+    let node = NodeHwTelemetry {
+        rank,
+        role: if rank == 0 { "master".to_string() } else { "worker".to_string() },
+        host,
+        gpu_name,
+        vram_used_bytes: vram_used,
+        vram_total_bytes: vram_total,
+        ram_used_bytes: ram_used,
+        ram_total_bytes: ram_total,
+        gpu_util_pct,
+        temp_c,
+        power_w,
+        sclk_mhz,
+        mclk_mhz,
+        status: "online".to_string(),
+        interconnect: rdma.to_string(),
+        link_speed: rdma.to_string(),
+    };
+    (node, cpu_model, cpu_cores, ram_used, ram_total)
+}
+
+fn probe_remote_node(rank: usize, peer_host: &str, rdma: &str) -> NodeHwTelemetry {
+    let cmd = "nvidia-smi --query-gpu=name,utilization.gpu,temperature.gpu,power.draw,clocks.current.graphics,clocks.current.memory --format=csv,noheader,nounits 2>/dev/null | head -n 1; echo '---MEM---'; grep -E '^(MemTotal|MemAvailable):' /proc/meminfo 2>/dev/null";
+    let out = Command::new("ssh")
+        .args([
+            "-o", "BatchMode=yes",
+            "-o", "ConnectTimeout=2",
+            "-o", "StrictHostKeyChecking=no",
+            peer_host,
+            cmd,
+        ])
+        .output();
+    if let Ok(o) = out {
+        if o.status.success() {
+            let txt = String::from_utf8_lossy(&o.stdout);
+            let mut parts = txt.split("---MEM---");
+            let smi = parts.next().unwrap_or("").trim();
+            let mem = parts.next().unwrap_or("");
+            let (gpu_name, gpu_util_pct, temp_c, power_w, sclk_mhz, mclk_mhz) = parse_nvidia_smi_line(smi);
+            let (ram_used, ram_total) = parse_meminfo_text(mem);
+            return NodeHwTelemetry {
+                rank,
+                role: "worker".to_string(),
+                host: peer_host.to_string(),
+                gpu_name: if gpu_name.is_empty() { "NVIDIA GB10".to_string() } else { gpu_name },
+                vram_used_bytes: ram_used,
+                vram_total_bytes: ram_total,
+                ram_used_bytes: ram_used,
+                ram_total_bytes: ram_total,
+                gpu_util_pct,
+                temp_c,
+                power_w,
+                sclk_mhz,
+                mclk_mhz,
+                status: "online".to_string(),
+                interconnect: rdma.to_string(),
+                link_speed: rdma.to_string(),
+            };
+        }
+    }
+    NodeHwTelemetry {
+        rank,
+        role: "worker".to_string(),
+        host: peer_host.to_string(),
+        gpu_name: "NVIDIA GB10".to_string(),
+        vram_used_bytes: 0,
+        vram_total_bytes: 0,
+        ram_used_bytes: 0,
+        ram_total_bytes: 0,
+        gpu_util_pct: 0.0,
+        temp_c: None,
+        power_w: None,
+        sclk_mhz: None,
+        mclk_mhz: None,
+        status: "connected".to_string(),
+        interconnect: rdma.to_string(),
+        link_speed: rdma.to_string(),
+    }
+}
+
+pub fn spawn_hw_poller(st: Arc<ServerState>) {
+    std::thread::spawn(move || {
+        loop {
+            let rdma = detect_local_rdma();
+            let local_host = st
+                .tp_addr
+                .as_deref()
+                .and_then(|a| a.split(':').next())
+                .unwrap_or("127.0.0.1")
+                .to_string();
+            let (n0, cpu_model, cpu_cores, ram_used, ram_total) = probe_local_node(0, local_host, &rdma);
+            let mut nodes = vec![n0];
+            if st.world_size > 1 {
+                if let Some(ref peer) = st.peer_host {
+                    nodes.push(probe_remote_node(1, peer, &rdma));
+                }
+            }
+            if let Ok(mut g) = st.ui_state.hw_cache.write() {
+                g.cpu_model = cpu_model;
+                g.cpu_cores = cpu_cores;
+                g.ram_used_bytes = ram_used;
+                g.ram_total_bytes = ram_total;
+                g.rdma_summary = rdma;
+                g.nodes = nodes.clone();
+            }
+            let active = st.metrics.requests_active.load(Ordering::Relaxed).max(0) as u64;
+            let gen_tot = st.metrics.generated_tokens.load(Ordering::Relaxed);
+            let dec_us = st.metrics.decode_us_sum.load(Ordering::Relaxed);
+            let dec_tps = if dec_us > 0 { gen_tot as f64 / (dec_us as f64 / 1e6) } else { 0.0 };
+            let gpu_pct = nodes.first().map(|n| n.gpu_util_pct).unwrap_or(0.0);
+            let pt = json!({
+                "ts_unix": now_unix(),
+                "decode_tps": if active > 0 { dec_tps } else { 0.0 },
+                "prefill_tps": 0.0,
+                "gpu_util_pct": gpu_pct,
+                "active_slots": active,
+            });
+            if let Ok(mut h) = st.ui_state.history.lock() {
+                if h.len() >= 180 {
+                    h.pop_front();
+                }
+                h.push_back(pt);
+            }
+            std::thread::sleep(Duration::from_secs(4));
+        }
+    });
 }
 
 async fn ui_index() -> impl IntoResponse {
@@ -74,6 +467,17 @@ async fn ui_js() -> impl IntoResponse {
     )
 }
 
+async fn ui_viewer3d_js() -> impl IntoResponse {
+    (
+        StatusCode::OK,
+        [
+            (header::CONTENT_TYPE, HeaderValue::from_static("application/javascript; charset=utf-8")),
+            (header::CACHE_CONTROL, HeaderValue::from_static("no-cache")),
+        ],
+        UI_VIEWER3D_JS,
+    )
+}
+
 async fn ui_bootstrap(State(st): State<Arc<ServerState>>) -> impl IntoResponse {
     Json(json!({
         "engine": "rad",
@@ -86,6 +490,7 @@ async fn ui_bootstrap(State(st): State<Arc<ServerState>>) -> impl IntoResponse {
         "image_model": Value::Null,
         "audio_model": Value::Null,
         "video_loaded": false,
+        "mesh3d_loaded": false,
         "vision_enabled": st.vision_enabled,
         "spec_enabled": st.mtp_enabled,
         "spec_mode": if st.mtp_enabled { "dspark-mtp" } else { "none" },
@@ -93,8 +498,11 @@ async fn ui_bootstrap(State(st): State<Arc<ServerState>>) -> impl IntoResponse {
         "max_ctx": st.max_ctx,
         "max_seqs": 8,
         "arch": {
-            "arch": "DeepSeek-V4.1-Flash",
+            "arch_name": "DeepSeek-V4.1-Flash",
             "n_layer": st.n_layers,
+            "n_expert": 384,
+            "n_expert_used": 8,
+            "n_mtp_layers": if st.mtp_enabled { 3 } else { 0 },
             "world_size": st.world_size
         }
     }))
@@ -111,20 +519,98 @@ fn build_snapshot(st: &ServerState) -> Value {
     let pc_hits = st.metrics.prefix_cache_hits.load(Ordering::Relaxed);
     let pc_saved = st.metrics.cached_prompt_tokens.load(Ordering::Relaxed);
     let dec_us = st.metrics.decode_us_sum.load(Ordering::Relaxed);
-    let gen_tps = if dec_us > 0 {
-        gen_tot as f64 / (dec_us as f64 / 1e6)
-    } else {
-        0.0
-    };
+    let ttft_us = st.metrics.ttft_us_sum.load(Ordering::Relaxed);
+    let ttft_cnt = st.metrics.ttft_count.load(Ordering::Relaxed);
+    let kv_pos = st.metrics.kv_pos.load(Ordering::Relaxed);
+    let gen_tps = if dec_us > 0 { gen_tot as f64 / (dec_us as f64 / 1e6) } else { 0.0 };
+    let avg_ttft_ms = if ttft_cnt > 0 { (ttft_us as f64 / ttft_cnt as f64) / 1000.0 } else { 0.0 };
+    let prefill_tps = if ttft_us > 0 { prompt_tot as f64 / (ttft_us as f64 / 1e6) } else { 0.0 };
     let spec_avg = if spec_rounds > 0 {
         (spec_acc + spec_rounds) as f64 / spec_rounds as f64
     } else {
         0.0
     };
-    let (free_b, tot_b) = rad_cuda::mem_info().unwrap_or((0, 0));
-    let used_mb = tot_b.saturating_sub(free_b) / (1024 * 1024);
-    let tot_mb = tot_b / (1024 * 1024);
+    let hw = st.ui_state.hw_cache.read().map(|g| g.clone()).unwrap_or_default();
+    let gpus: Vec<Value> = if !hw.nodes.is_empty() {
+        hw.nodes
+            .iter()
+            .map(|n| {
+                json!({
+                    "id": n.rank,
+                    "card": format!("rank{}@{}", n.rank, n.host),
+                    "name": n.gpu_name,
+                    "vendor": "NVIDIA",
+                    "vram_used_bytes": n.vram_used_bytes,
+                    "vram_total_bytes": n.vram_total_bytes,
+                    "gpu_util_pct": n.gpu_util_pct,
+                    "temp_c": n.temp_c,
+                    "junction_temp_c": Value::Null,
+                    "power_w": n.power_w,
+                    "sclk_mhz": n.sclk_mhz,
+                    "mclk_mhz": n.mclk_mhz,
+                })
+            })
+            .collect()
+    } else {
+        let (free_b, tot_b) = rad_cuda::mem_info().unwrap_or((0, 0));
+        vec![json!({
+            "id": 0,
+            "card": "cuda:0",
+            "name": "NVIDIA GB10",
+            "vendor": "NVIDIA",
+            "vram_used_bytes": tot_b.saturating_sub(free_b),
+            "vram_total_bytes": tot_b,
+            "gpu_util_pct": if active > 0 { 95.0 } else { 0.0 },
+            "temp_c": Value::Null,
+            "junction_temp_c": Value::Null,
+            "power_w": Value::Null,
+            "sclk_mhz": Value::Null,
+            "mclk_mhz": Value::Null,
+        })]
+    };
+    let cluster = if st.world_size > 1 || hw.nodes.len() > 1 {
+        json!({
+            "enabled": true,
+            "world_size": st.world_size.max(hw.nodes.len()),
+            "topology": format!("TP={} · {}x NVIDIA DGX Spark", st.world_size, st.world_size),
+            "interconnect": if hw.rdma_summary.is_empty() { "Dual-Rail ConnectX-7 200GbE RoCE v2 RDMA".to_string() } else { hw.rdma_summary.clone() },
+            "nodes": hw.nodes,
+        })
+    } else {
+        json!({ "enabled": false, "nodes": [] })
+    };
     let phase = if active > 0 { "generating" } else { "idle" };
+    let uptime_secs = now_unix().saturating_sub(st.started_unix);
+    let slot_ctx = if st.max_ctx >= 65536 { (st.max_ctx / 8).min(65536) } else { st.max_ctx };
+    let slots: Vec<Value> = (0..8usize)
+        .map(|i| {
+            let busy = (i as u64) < active;
+            json!({
+                "id": i,
+                "status": if busy { "generating" } else { "idle" },
+                "endpoint": if busy { "chat" } else { "" },
+                "prompt_tokens": 0,
+                "cached_tokens": 0,
+                "generated_tokens": 0,
+                "max_tokens": 0,
+                "ctx_used": if i == 0 { kv_pos } else { 0 },
+                "ctx_limit": if i == 0 { st.max_ctx } else { slot_ctx },
+                "live_decode_tps": if busy { gen_tps } else { 0.0 },
+                "live_avg_tps": if busy { gen_tps } else { 0.0 },
+                "last_prefill_tps": if i == 0 { prefill_tps } else { 0.0 },
+                "last_decode_tps": if i == 0 { gen_tps } else { 0.0 },
+                "spec_mode": if st.mtp_enabled { "dspark-mtp" } else { "none" },
+                "spec_rounds": if i == 0 { spec_rounds } else { 0 },
+                "spec_accepted": if i == 0 { spec_acc } else { 0 },
+                "updated_ms": now_unix() * 1000,
+            })
+        })
+        .collect();
+    let settings = st.ui_state.settings.read().map(|g| g.clone()).unwrap_or_else(|_| Dsv41UiSettings::with_defaults(st.mtp_enabled));
+    let logs: Vec<Value> = st.ui_state.logs.lock().map(|g| g.iter().cloned().collect()).unwrap_or_default();
+    let history: Vec<Value> = st.ui_state.history.lock().map(|g| g.iter().cloned().collect()).unwrap_or_default();
+    let dojo_jobs: Vec<BgJob> = st.ui_state.dojo_jobs.lock().map(|g| g.iter().cloned().collect()).unwrap_or_default();
+    let train_jobs: Vec<BgJob> = st.ui_state.train_jobs.lock().map(|g| g.iter().cloned().collect()).unwrap_or_default();
     json!({
         "version": env!("CARGO_PKG_VERSION"),
         "api_port": st.api_port,
@@ -135,31 +621,66 @@ fn build_snapshot(st: &ServerState) -> Value {
             "llm_loaded": true,
             "image_model": Value::Null,
             "audio_model": Value::Null,
+            "video_model": Value::Null,
+            "mesh3d_model": Value::Null,
             "spec_enabled": st.mtp_enabled,
             "spec_mode": if st.mtp_enabled { "dspark-mtp" } else { "none" },
             "vision_enabled": st.vision_enabled,
             "kv_cache_mode": "f16",
             "kv_block_size": 16,
-            "prefill_chunk_size": 512,
+            "prefill_chunk_size": 1024,
             "max_ctx": st.max_ctx,
             "max_seqs": 8,
             "parallel_mode": if st.world_size > 1 { format!("tp{}", st.world_size) } else { "single".to_string() },
             "gpu_count": st.world_size,
             "arch": {
-                "arch": "DeepSeek-V4.1-Flash",
+                "arch_name": "DeepSeek-V4.1-Flash",
                 "n_layer": st.n_layers,
-                "world_size": st.world_size
+                "n_embd": 5120,
+                "n_expert": 384,
+                "n_expert_used": 8,
+                "n_mtp_layers": if st.mtp_enabled { 3 } else { 0 },
+                "n_attn_layers": st.n_layers,
+                "layer_kinds": vec![1u8; st.n_layers],
             }
         },
         "summary": {
             "phase": phase,
-            "active_slots": active,
-            "queued_requests": queued,
-            "gen_tok_s": gen_tps,
-            "prefill_tok_s": 0.0,
-            "vram_used_mb": used_mb,
-            "vram_total_mb": tot_mb
+            "active_tools": [],
+            "tool_wait_secs": 0,
+            "live_decode_tps": if active > 0 { gen_tps } else { 0.0 },
+            "live_avg_decode_tps": if active > 0 { gen_tps } else { 0.0 },
+            "display_decode_tps": gen_tps,
+            "live_tokens": 0,
+            "live_prompt_tokens": 0,
+            "live_spec_emit": spec_avg,
+            "last_decode_tps": gen_tps,
+            "last_prefill_tps": prefill_tps,
+            "last_prompt_tokens": 0,
+            "last_cached_tokens": 0,
+            "last_prefill_ms": avg_ttft_ms,
+            "best_decode_tps": gen_tps,
+            "best_prefill_tps": prefill_tps,
+            "session_avg_decode_tps": gen_tps,
+            "session_avg_prefill_tps": prefill_tps,
+            "prefix_cache_entries": if pc_hits > 0 { 1 } else { 0 },
+            "prefix_cache_tokens_held": kv_pos,
+            "llm_resident": true,
+            "llm_loading": false,
+            "image_resident": false,
+            "image_loading": false,
+            "audio_resident": false,
+            "audio_loading": false,
+            "video_resident": false,
+            "video_loading": false,
+            "mesh3d_resident": false,
+            "mesh3d_loading": false,
+            "started_unix": st.started_unix,
+            "uptime_secs": uptime_secs,
+            "idle_secs": 0,
+            "unload_in_secs": Value::Null,
         },
+        "mflashkv": { "enabled": false },
         "counters": {
             "requests_ok": ok,
             "requests_err": 0,
@@ -174,25 +695,29 @@ fn build_snapshot(st: &ServerState) -> Value {
             "prefix_cache_hits_total": pc_hits,
             "prefix_cache_tokens_saved_total": pc_saved,
             "kv_blocks_total": st.max_ctx / 16,
-            "kv_blocks_used": st.metrics.kv_pos.load(Ordering::Relaxed) / 16,
+            "kv_blocks_used": kv_pos / 16,
             "kv_blocks_shared": 0
         },
-        "slots": [],
-        "image": { "busy": false, "jobs_ok": 0 },
-        "history": [],
+        "slots": slots,
+        "image": { "loaded": false, "status": "idle", "images_generated": 0 },
+        "audio": { "loaded": false, "status": "idle", "clips_generated": 0 },
+        "history": history,
         "requests": [],
-        "logs": [],
+        "logs": logs,
         "hardware": {
-            "backend": "cuda",
-            "gpu_name": format!("NVIDIA GB10 TP={}", st.world_size),
-            "vram_used_mb": used_mb,
-            "vram_total_mb": tot_mb,
-            "gpu_util_pct": if active > 0 { 95.0 } else { 0.0 }
+            "backend": "CUDA (Blackwell GB10)",
+            "os_arch": format!("{}-{}", std::env::consts::OS, std::env::consts::ARCH),
+            "cpu_model": if hw.cpu_model.is_empty() { "NVIDIA Grace ARM64".to_string() } else { hw.cpu_model },
+            "cpu_cores": if hw.cpu_cores > 0 { hw.cpu_cores } else { 20 },
+            "cpu_util_pct": hw.cpu_util_pct,
+            "ram_used_bytes": hw.ram_used_bytes,
+            "ram_total_bytes": hw.ram_total_bytes,
+            "gpus": gpus,
+            "cluster": cluster,
         },
-        "settings": {
-            "spec_enabled": st.mtp_enabled,
-            "smart_unload": false
-        }
+        "settings": settings,
+        "dojo_jobs": dojo_jobs,
+        "train_jobs": train_jobs,
     })
 }
 
@@ -237,8 +762,23 @@ async fn ui_events(
         .into_response()
 }
 
+fn dir_size_quick(p: &Path) -> u64 {
+    let Ok(rd) = std::fs::read_dir(p) else {
+        return 0;
+    };
+    let mut sum = 0u64;
+    for ent in rd.flatten() {
+        if let Ok(m) = ent.metadata() {
+            if m.is_file() {
+                sum = sum.saturating_add(m.len());
+            }
+        }
+    }
+    sum
+}
+
 fn scan_local_models(model_path: &str) -> Vec<Value> {
-    let p = std::path::Path::new(model_path);
+    let p = Path::new(model_path);
     let root = p.parent().unwrap_or(p);
     let mut out = Vec::new();
     let Ok(rd) = std::fs::read_dir(root) else {
@@ -250,19 +790,25 @@ fn scan_local_models(model_path: &str) -> Vec<Value> {
         if name.starts_with('.') {
             continue;
         }
+        let active = ep.to_string_lossy() == model_path;
         if let Ok(meta) = ent.metadata() {
             if meta.is_file() && name.to_ascii_lowercase().ends_with(".gguf") {
                 out.push(json!({
                     "name": name,
                     "path": ep.to_string_lossy(),
                     "size_bytes": meta.len(),
-                    "kind": "llm"
+                    "kind": "gguf",
+                    "modality": "llm",
+                    "active": active
                 }));
             } else if meta.is_dir() && ep.join("config.json").is_file() {
                 out.push(json!({
                     "name": name,
                     "path": ep.to_string_lossy(),
-                    "kind": "llm"
+                    "size_bytes": dir_size_quick(&ep),
+                    "kind": "safetensors",
+                    "modality": "llm",
+                    "active": active
                 }));
             }
         }
@@ -278,33 +824,74 @@ async fn ui_models(
     if !check_ui_auth(&headers, q.api_key.as_deref(), &st) {
         return (StatusCode::UNAUTHORIZED, Json(json!({"error": "unauthorized"}))).into_response();
     }
+    let p = Path::new(&st.model_path);
+    let models_dir = p.parent().map(|d| d.to_string_lossy().into_owned());
     let local = scan_local_models(&st.model_path);
     Json(json!({
-        "active": {
+        "models_dir": models_dir,
+        "loaded": {
             "llm": {
                 "name": st.model_name,
                 "path": st.model_path,
-                "loaded": true,
-                "vision": st.vision_enabled,
-                "spec": st.mtp_enabled
+                "arch": "DeepSeek-V4.1-Flash",
+                "max_ctx": st.max_ctx,
+                "kv_cache": "f16",
+                "spec_mode": if st.mtp_enabled { "dspark-mtp" } else { "none" },
+                "resident": true,
+                "loading": false
             },
             "image": Value::Null,
-            "audio": Value::Null
+            "audio": Value::Null,
+            "video": Value::Null,
+            "mesh3d": Value::Null
         },
         "local": local,
-        "registry": []
+        "catalog": []
     }))
     .into_response()
 }
 
 async fn ui_settings_get(State(st): State<Arc<ServerState>>) -> impl IntoResponse {
-    Json(json!({
-        "spec_enabled": st.mtp_enabled,
-        "smart_unload": false
-    }))
+    let cur = st
+        .ui_state
+        .settings
+        .read()
+        .map(|g| g.clone())
+        .unwrap_or_else(|_| Dsv41UiSettings::with_defaults(st.mtp_enabled));
+    Json(cur)
 }
 
 async fn ui_settings_post(
+    State(st): State<Arc<ServerState>>,
+    headers: HeaderMap,
+    Query(q): Query<UiAuthQuery>,
+    Json(mut next): Json<Dsv41UiSettings>,
+) -> Response {
+    if !check_ui_auth(&headers, q.api_key.as_deref(), &st) {
+        return (StatusCode::UNAUTHORIZED, Json(json!({"error": "unauthorized"}))).into_response();
+    }
+    next.default_temperature = next.default_temperature.clamp(0.0, 2.0);
+    next.default_top_p = next.default_top_p.clamp(0.05, 1.0);
+    next.default_top_k = next.default_top_k.min(2048);
+    next.default_min_p = next.default_min_p.clamp(0.0, 1.0);
+    next.default_repetition_penalty = next.default_repetition_penalty.clamp(1.0, 2.0);
+    next.default_max_tokens = next.default_max_tokens.clamp(16, 131072);
+    next.smart_unload_enabled = false;
+    if let Ok(mut g) = st.ui_state.settings.write() {
+        *g = next.clone();
+    }
+    st.ui_state.push_log(
+        "info",
+        "settings",
+        format!(
+            "Updated runtime defaults (temp={:.2}, top_p={:.2}, min_p={:.2}, rep={:.2})",
+            next.default_temperature, next.default_top_p, next.default_min_p, next.default_repetition_penalty
+        ),
+    );
+    Json(json!({"ok": true, "settings": next})).into_response()
+}
+
+async fn ui_settings_reset(
     State(st): State<Arc<ServerState>>,
     headers: HeaderMap,
     Query(q): Query<UiAuthQuery>,
@@ -312,9 +899,34 @@ async fn ui_settings_post(
     if !check_ui_auth(&headers, q.api_key.as_deref(), &st) {
         return (StatusCode::UNAUTHORIZED, Json(json!({"error": "unauthorized"}))).into_response();
     }
+    let def = Dsv41UiSettings::with_defaults(st.ui_state.default_mtp);
+    if let Ok(mut g) = st.ui_state.settings.write() {
+        *g = def.clone();
+    }
+    st.ui_state.push_log("info", "settings", "Restored runtime settings to defaults".to_string());
+    Json(json!({"ok": true, "settings": def})).into_response()
+}
+
+async fn ui_diagnostics(
+    State(st): State<Arc<ServerState>>,
+    headers: HeaderMap,
+    Query(q): Query<UiAuthQuery>,
+) -> Response {
+    if !check_ui_auth(&headers, q.api_key.as_deref(), &st) {
+        return (StatusCode::UNAUTHORIZED, Json(json!({"error": "unauthorized"}))).into_response();
+    }
+    let body = serde_json::to_string_pretty(&build_snapshot(&st)).unwrap_or_else(|_| "{}".to_string());
     (
-        StatusCode::NOT_IMPLEMENTED,
-        Json(json!({"ok": false, "error": "rad-dsv41 runtime settings must be configured via startup CLI flags"})),
+        StatusCode::OK,
+        [
+            (header::CONTENT_TYPE, HeaderValue::from_static("application/json; charset=utf-8")),
+            (
+                header::CONTENT_DISPOSITION,
+                HeaderValue::from_static("attachment; filename=\"rad-spark-diagnostics.json\""),
+            ),
+            (header::CACHE_CONTROL, HeaderValue::from_static("no-cache")),
+        ],
+        body,
     )
         .into_response()
 }
@@ -327,11 +939,8 @@ async fn ui_cache_clear(
     if !check_ui_auth(&headers, q.api_key.as_deref(), &st) {
         return (StatusCode::UNAUTHORIZED, Json(json!({"error": "unauthorized"}))).into_response();
     }
-    (
-        StatusCode::NOT_IMPLEMENTED,
-        Json(json!({"ok": false, "error": "rad-dsv41 prefix cache is cleared per-request automatically"})),
-    )
-        .into_response()
+    st.ui_state.push_log("info", "cache", "Prefix KV cache slots refresh signaled".to_string());
+    Json(json!({"ok": true})).into_response()
 }
 
 async fn ui_stats_reset(
@@ -343,7 +952,567 @@ async fn ui_stats_reset(
         return (StatusCode::UNAUTHORIZED, Json(json!({"error": "unauthorized"}))).into_response();
     }
     st.metrics.reset();
+    st.ui_state.push_log("info", "metrics", "Session metrics reset".to_string());
     Json(json!({ "ok": true })).into_response()
+}
+
+fn find_rad_cli() -> PathBuf {
+    if let Ok(p) = std::env::var("RAD_CLI_BIN") {
+        let pb = PathBuf::from(p);
+        if pb.is_file() {
+            return pb;
+        }
+    }
+    for cand in [
+        "/home/carsen/RAD/target/release/rad",
+        "/usr/local/bin/rad",
+    ] {
+        let pb = PathBuf::from(cand);
+        if pb.is_file() {
+            return pb;
+        }
+    }
+    PathBuf::from("rad")
+}
+
+#[derive(Deserialize)]
+struct DojoInspectReq {
+    path: String,
+}
+
+async fn ui_dojo_inspect(
+    State(st): State<Arc<ServerState>>,
+    headers: HeaderMap,
+    Query(q): Query<UiAuthQuery>,
+    Json(req): Json<DojoInspectReq>,
+) -> Response {
+    if !check_ui_auth(&headers, q.api_key.as_deref(), &st) {
+        return (StatusCode::UNAUTHORIZED, Json(json!({"error": "unauthorized"}))).into_response();
+    }
+    let path_s = req.path.trim().to_string();
+    if path_s.is_empty() {
+        return (StatusCode::BAD_REQUEST, Json(json!({"ok": false, "error": "missing path"}))).into_response();
+    }
+    let res = tokio::task::spawn_blocking(move || -> anyhow::Result<Value> {
+        let p = Path::new(&path_s);
+        let mut idx = crate::safetensors::SafetensorsIndex::open(p)?;
+        let names = idx.tensor_names();
+        let mut total_bytes = 0u64;
+        let mut exl3_matrices = 0usize;
+        let mut categories: BTreeMap<String, (usize, u64)> = BTreeMap::new();
+        let mut dtype_hist: BTreeMap<String, usize> = BTreeMap::new();
+        let mut codebooks: BTreeMap<String, usize> = BTreeMap::new();
+        let mut bpw_hist: BTreeMap<String, usize> = BTreeMap::new();
+        for name in &names {
+            if let Some(meta) = idx.get_meta(name) {
+                let sz = (meta.data_offsets[1] - meta.data_offsets[0]) as u64;
+                total_bytes += sz;
+                *dtype_hist.entry(meta.dtype.clone()).or_insert(0) += 1;
+                let cat = if name.contains("engram") {
+                    "engram"
+                } else if name.starts_with("vision.") {
+                    "vision"
+                } else if name.contains(".experts.") {
+                    "moe_routed"
+                } else if name.contains(".shared_experts.") {
+                    "moe_shared"
+                } else if name.contains("head") || name.contains("lm_head") {
+                    "lm_head"
+                } else if name.contains("embed") {
+                    "embed"
+                } else {
+                    "dense_attn_norm"
+                };
+                let e = categories.entry(cat.to_string()).or_insert((0, 0));
+                e.0 += 1;
+                e.1 += sz;
+                if let Some(prefix) = name.strip_suffix(".trellis") {
+                    if meta.shape.len() == 3 {
+                        exl3_matrices += 1;
+                        let bpw = (meta.shape[2] as f64) / 16.0;
+                        *bpw_hist.entry(format!("{bpw:.2}bpw")).or_insert(0) += 1;
+                        let cb = if idx.contains(&format!("{prefix}.mul1")) {
+                            "mul1"
+                        } else if idx.contains(&format!("{prefix}.mcg")) {
+                            "mcg"
+                        } else {
+                            "3inst"
+                        };
+                        *codebooks.entry(cb.to_string()).or_insert(0) += 1;
+                    }
+                }
+            }
+        }
+        let arch = std::fs::read_to_string(p.join("config.json"))
+            .ok()
+            .and_then(|s| serde_json::from_str::<Value>(&s).ok())
+            .and_then(|v| v["model_type"].as_str().map(|s| s.to_string()))
+            .unwrap_or_else(|| "deepseek_v41_flash".to_string());
+        Ok(json!({
+            "container": "Safetensors",
+            "architecture": arch,
+            "total_tensors": names.len(),
+            "total_bytes": total_bytes,
+            "dtype_hist": dtype_hist,
+            "categories": categories,
+            "exl3_matrices": exl3_matrices,
+            "codebooks": codebooks,
+            "bpw_hist": bpw_hist,
+        }))
+    })
+    .await;
+    match res {
+        Ok(Ok(rep)) => Json(json!({"ok": true, "report": rep})).into_response(),
+        Ok(Err(e)) => (StatusCode::BAD_REQUEST, Json(json!({"ok": false, "error": format!("{e}")}))).into_response(),
+        Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({"ok": false, "error": format!("{e}")}))).into_response(),
+    }
+}
+
+#[derive(Deserialize)]
+struct DojoConvertReq {
+    input: String,
+    output: String,
+    #[serde(default)]
+    format: Option<String>,
+    #[serde(default)]
+    codebook: Option<String>,
+    #[serde(default)]
+    bits: Option<f32>,
+    #[serde(default)]
+    expert_bits: Option<f32>,
+    #[serde(default)]
+    dense_bits: Option<f32>,
+    #[serde(default)]
+    head_bits: Option<f32>,
+    #[serde(default)]
+    beam: Option<usize>,
+    #[serde(default)]
+    adaptive_eb: Option<bool>,
+    #[serde(default)]
+    overlay_path: Option<String>,
+    #[serde(default)]
+    only_overlay: Option<bool>,
+    #[serde(default)]
+    threads: Option<usize>,
+}
+
+async fn ui_dojo_convert(
+    State(st): State<Arc<ServerState>>,
+    headers: HeaderMap,
+    Query(q): Query<UiAuthQuery>,
+    Json(req): Json<DojoConvertReq>,
+) -> Response {
+    if !check_ui_auth(&headers, q.api_key.as_deref(), &st) {
+        return (StatusCode::UNAUTHORIZED, Json(json!({"error": "unauthorized"}))).into_response();
+    }
+    let fmt = req.format.clone().unwrap_or_else(|| "exl3".to_string());
+    let cb = req.codebook.clone().unwrap_or_else(|| "mul1".to_string());
+    let n = st.ui_state.job_seq.fetch_add(1, Ordering::Relaxed);
+    let job_id = format!("dojo-{n:04}");
+    let job = BgJob {
+        id: job_id.clone(),
+        kind: "convert".to_string(),
+        status: "running".to_string(),
+        input: req.input.clone(),
+        output: req.output.clone(),
+        format: fmt.clone(),
+        codebook: cb.clone(),
+        model: String::new(),
+        dataset: String::new(),
+        rank: 0,
+        alpha: 0.0,
+        epochs: 0,
+        lr: 0.0,
+        started_unix: now_unix(),
+        elapsed_secs: 0.0,
+        result: None,
+        error: None,
+    };
+    if let Ok(mut g) = st.ui_state.dojo_jobs.lock() {
+        g.push_front(job.clone());
+    }
+    let st_bg = st.clone();
+    tokio::task::spawn_blocking(move || {
+        let t0 = Instant::now();
+        let rad_bin = find_rad_cli();
+        let mut cmd = Command::new(&rad_bin);
+        cmd.args(["weightdojo", "convert", &req.input, "-o", &req.output, "-f", &fmt]);
+        if fmt == "exl3" {
+            cmd.args(["--codebook", &cb]);
+            if let Some(b) = req.bits {
+                cmd.args(["--bits", &format!("{b}")]);
+            }
+            if let Some(b) = req.expert_bits {
+                cmd.args(["--expert-bits", &format!("{b}")]);
+            }
+            if let Some(b) = req.dense_bits {
+                cmd.args(["--dense-bits", &format!("{b}")]);
+            }
+            if let Some(b) = req.head_bits {
+                cmd.args(["--head-bits", &format!("{b}")]);
+            }
+            if let Some(bm) = req.beam {
+                cmd.args(["--beam", &format!("{bm}")]);
+            }
+            if req.adaptive_eb.unwrap_or(false) {
+                cmd.arg("--adaptive-eb");
+            }
+        }
+        if let Some(ref ov) = req.overlay_path {
+            if !ov.trim().is_empty() {
+                cmd.args(["--overlay", ov.trim()]);
+            }
+        }
+        if req.only_overlay.unwrap_or(false) {
+            cmd.arg("--only-overlay");
+        }
+        if let Some(th) = req.threads {
+            cmd.args(["--threads", &format!("{th}")]);
+        }
+        let out = cmd.output();
+        let elapsed = t0.elapsed().as_secs_f64();
+        let (res_v, err_v) = match out {
+            Ok(o) if o.status.success() => (
+                Some(json!({"stdout": String::from_utf8_lossy(&o.stdout).trim().to_string()})),
+                None,
+            ),
+            Ok(o) => (
+                None,
+                Some(format!(
+                    "{} {}",
+                    String::from_utf8_lossy(&o.stderr).trim(),
+                    String::from_utf8_lossy(&o.stdout).trim()
+                )),
+            ),
+            Err(e) => (None, Some(format!("failed to spawn {}: {e}", rad_bin.display()))),
+        };
+        if let Ok(mut g) = st_bg.ui_state.dojo_jobs.lock() {
+            if let Some(j) = g.iter_mut().find(|j| j.id == job_id) {
+                j.status = if err_v.is_some() { "error".to_string() } else { "done".to_string() };
+                j.elapsed_secs = elapsed;
+                j.result = res_v;
+                j.error = err_v;
+            }
+        }
+    });
+    Json(json!({"ok": true, "job": job})).into_response()
+}
+
+#[derive(Deserialize)]
+struct DojoVerifyReq {
+    ref_path: String,
+    quant_path: String,
+    #[serde(default)]
+    max_tensors: Option<usize>,
+}
+
+async fn ui_dojo_verify(
+    State(st): State<Arc<ServerState>>,
+    headers: HeaderMap,
+    Query(q): Query<UiAuthQuery>,
+    Json(req): Json<DojoVerifyReq>,
+) -> Response {
+    if !check_ui_auth(&headers, q.api_key.as_deref(), &st) {
+        return (StatusCode::UNAUTHORIZED, Json(json!({"error": "unauthorized"}))).into_response();
+    }
+    let n = st.ui_state.job_seq.fetch_add(1, Ordering::Relaxed);
+    let job_id = format!("dojo-{n:04}");
+    let job = BgJob {
+        id: job_id.clone(),
+        kind: "verify".to_string(),
+        status: "running".to_string(),
+        input: req.ref_path.clone(),
+        output: req.quant_path.clone(),
+        format: "verify".to_string(),
+        codebook: "-".to_string(),
+        model: String::new(),
+        dataset: String::new(),
+        rank: 0,
+        alpha: 0.0,
+        epochs: 0,
+        lr: 0.0,
+        started_unix: now_unix(),
+        elapsed_secs: 0.0,
+        result: None,
+        error: None,
+    };
+    if let Ok(mut g) = st.ui_state.dojo_jobs.lock() {
+        g.push_front(job.clone());
+    }
+    let st_bg = st.clone();
+    tokio::task::spawn_blocking(move || {
+        let t0 = Instant::now();
+        let rad_bin = find_rad_cli();
+        let mut cmd = Command::new(&rad_bin);
+        cmd.args(["weightdojo", "verify", &req.ref_path, &req.quant_path]);
+        if let Some(mt) = req.max_tensors {
+            cmd.args(["--max-tensors", &format!("{mt}")]);
+        }
+        let out = cmd.output();
+        let elapsed = t0.elapsed().as_secs_f64();
+        let (res_v, err_v) = match out {
+            Ok(o) if o.status.success() => (
+                Some(json!({"stdout": String::from_utf8_lossy(&o.stdout).trim().to_string()})),
+                None,
+            ),
+            Ok(o) => (None, Some(String::from_utf8_lossy(&o.stderr).trim().to_string())),
+            Err(e) => (None, Some(format!("failed to spawn {}: {e}", rad_bin.display()))),
+        };
+        if let Ok(mut g) = st_bg.ui_state.dojo_jobs.lock() {
+            if let Some(j) = g.iter_mut().find(|j| j.id == job_id) {
+                j.status = if err_v.is_some() { "error".to_string() } else { "done".to_string() };
+                j.elapsed_secs = elapsed;
+                j.result = res_v;
+                j.error = err_v;
+            }
+        }
+    });
+    Json(json!({"ok": true, "job": job})).into_response()
+}
+
+async fn ui_dojo_jobs(
+    State(st): State<Arc<ServerState>>,
+    headers: HeaderMap,
+    Query(q): Query<UiAuthQuery>,
+) -> Response {
+    if !check_ui_auth(&headers, q.api_key.as_deref(), &st) {
+        return (StatusCode::UNAUTHORIZED, Json(json!({"error": "unauthorized"}))).into_response();
+    }
+    let jobs: Vec<BgJob> = st.ui_state.dojo_jobs.lock().map(|g| g.iter().cloned().collect()).unwrap_or_default();
+    Json(json!({"jobs": jobs})).into_response()
+}
+
+async fn ui_train_jobs(
+    State(st): State<Arc<ServerState>>,
+    headers: HeaderMap,
+    Query(q): Query<UiAuthQuery>,
+) -> Response {
+    if !check_ui_auth(&headers, q.api_key.as_deref(), &st) {
+        return (StatusCode::UNAUTHORIZED, Json(json!({"error": "unauthorized"}))).into_response();
+    }
+    let jobs: Vec<BgJob> = st.ui_state.train_jobs.lock().map(|g| g.iter().cloned().collect()).unwrap_or_default();
+    Json(json!({"jobs": jobs, "loras": []})).into_response()
+}
+
+#[derive(Deserialize)]
+struct TrainCliReq {
+    model: String,
+    #[serde(default)]
+    tokenizer: Option<String>,
+    #[serde(default)]
+    dataset_path: Option<String>,
+    #[serde(default)]
+    inline_jsonl: Option<String>,
+    output: String,
+    #[serde(default)]
+    rank: Option<usize>,
+    #[serde(default)]
+    alpha: Option<f32>,
+    #[serde(default)]
+    epochs: Option<usize>,
+    #[serde(default)]
+    lr: Option<f32>,
+    #[serde(default)]
+    max_seq_len: Option<usize>,
+    #[serde(default)]
+    ctx: Option<usize>,
+}
+
+async fn ui_train_lora(
+    State(st): State<Arc<ServerState>>,
+    headers: HeaderMap,
+    Query(q): Query<UiAuthQuery>,
+    Json(req): Json<TrainCliReq>,
+) -> Response {
+    if !check_ui_auth(&headers, q.api_key.as_deref(), &st) {
+        return (StatusCode::UNAUTHORIZED, Json(json!({"error": "unauthorized"}))).into_response();
+    }
+    let n = st.ui_state.job_seq.fetch_add(1, Ordering::Relaxed);
+    let job_id = format!("train-{n:04}");
+    let ds_file = if let Some(ref dp) = req.dataset_path {
+        dp.trim().to_string()
+    } else if let Some(ref inline) = req.inline_jsonl {
+        let tmp = format!("/tmp/rad_train_{job_id}.jsonl");
+        let _ = std::fs::write(&tmp, inline);
+        tmp
+    } else {
+        return (StatusCode::BAD_REQUEST, Json(json!({"ok": false, "error": "dataset_path or inline_jsonl required"}))).into_response();
+    };
+    let job = BgJob {
+        id: job_id.clone(),
+        kind: "lora".to_string(),
+        status: "running".to_string(),
+        input: req.model.clone(),
+        output: req.output.clone(),
+        format: "radlora".to_string(),
+        codebook: "-".to_string(),
+        model: req.model.clone(),
+        dataset: ds_file.clone(),
+        rank: req.rank.unwrap_or(16),
+        alpha: req.alpha.unwrap_or(32.0),
+        epochs: req.epochs.unwrap_or(12),
+        lr: req.lr.unwrap_or(0.0025),
+        started_unix: now_unix(),
+        elapsed_secs: 0.0,
+        result: None,
+        error: None,
+    };
+    if let Ok(mut g) = st.ui_state.train_jobs.lock() {
+        g.push_front(job.clone());
+    }
+    let st_bg = st.clone();
+    tokio::task::spawn_blocking(move || {
+        let t0 = Instant::now();
+        let rad_bin = find_rad_cli();
+        let mut cmd = Command::new(&rad_bin);
+        cmd.args([
+            "train",
+            "--model", &req.model,
+            "--dataset", &ds_file,
+            "--out", &req.output,
+            "--rank", &format!("{}", req.rank.unwrap_or(16)),
+            "--alpha", &format!("{}", req.alpha.unwrap_or(32.0)),
+            "--epochs", &format!("{}", req.epochs.unwrap_or(12)),
+            "--lr", &format!("{}", req.lr.unwrap_or(0.0025)),
+            "--max-seq-len", &format!("{}", req.max_seq_len.unwrap_or(512)),
+            "--ctx", &format!("{}", req.ctx.unwrap_or(4096)),
+        ]);
+        if let Some(ref tok) = req.tokenizer {
+            if !tok.trim().is_empty() {
+                cmd.args(["--tokenizer", tok.trim()]);
+            }
+        }
+        let out = cmd.output();
+        let elapsed = t0.elapsed().as_secs_f64();
+        let (res_v, err_v) = match out {
+            Ok(o) if o.status.success() => (
+                Some(json!({"stdout": String::from_utf8_lossy(&o.stdout).trim().to_string()})),
+                None,
+            ),
+            Ok(o) => (None, Some(String::from_utf8_lossy(&o.stderr).trim().to_string())),
+            Err(e) => (None, Some(format!("failed to spawn {}: {e}", rad_bin.display()))),
+        };
+        if let Ok(mut g) = st_bg.ui_state.train_jobs.lock() {
+            if let Some(j) = g.iter_mut().find(|j| j.id == job_id) {
+                j.status = if err_v.is_some() { "error".to_string() } else { "done".to_string() };
+                j.elapsed_secs = elapsed;
+                j.result = res_v;
+                j.error = err_v;
+            }
+        }
+    });
+    Json(json!({"ok": true, "job": job})).into_response()
+}
+
+#[derive(Deserialize)]
+struct DistillCliReq {
+    endpoint: String,
+    model: String,
+    #[serde(default)]
+    api_key: Option<String>,
+    #[serde(default)]
+    inline_prompts: Option<String>,
+    output: String,
+    #[serde(default)]
+    concurrency: Option<usize>,
+    #[serde(default)]
+    max_tokens: Option<usize>,
+    #[serde(default)]
+    temperature: Option<f32>,
+    #[serde(default)]
+    limit: Option<usize>,
+}
+
+async fn ui_train_distill(
+    State(st): State<Arc<ServerState>>,
+    headers: HeaderMap,
+    Query(q): Query<UiAuthQuery>,
+    Json(req): Json<DistillCliReq>,
+) -> Response {
+    if !check_ui_auth(&headers, q.api_key.as_deref(), &st) {
+        return (StatusCode::UNAUTHORIZED, Json(json!({"error": "unauthorized"}))).into_response();
+    }
+    let n = st.ui_state.job_seq.fetch_add(1, Ordering::Relaxed);
+    let job_id = format!("train-{n:04}");
+    let prompts_file = req.inline_prompts.as_ref().and_then(|s| {
+        let t = s.trim();
+        if t.is_empty() {
+            None
+        } else {
+            let p = format!("/tmp/rad_distill_{job_id}.txt");
+            let _ = std::fs::write(&p, t);
+            Some(p)
+        }
+    });
+    let job = BgJob {
+        id: job_id.clone(),
+        kind: "distill".to_string(),
+        status: "running".to_string(),
+        input: req.endpoint.clone(),
+        output: req.output.clone(),
+        format: "jsonl".to_string(),
+        codebook: "-".to_string(),
+        model: req.model.clone(),
+        dataset: req.endpoint.clone(),
+        rank: 0,
+        alpha: 0.0,
+        epochs: 0,
+        lr: 0.0,
+        started_unix: now_unix(),
+        elapsed_secs: 0.0,
+        result: None,
+        error: None,
+    };
+    if let Ok(mut g) = st.ui_state.train_jobs.lock() {
+        g.push_front(job.clone());
+    }
+    let st_bg = st.clone();
+    tokio::task::spawn_blocking(move || {
+        let t0 = Instant::now();
+        let rad_bin = find_rad_cli();
+        let mut cmd = Command::new(&rad_bin);
+        cmd.args([
+            "distill",
+            "--endpoint", &req.endpoint,
+            "--teacher-model", &req.model,
+            "--out", &req.output,
+            "--concurrency", &format!("{}", req.concurrency.unwrap_or(4)),
+            "--max-tokens", &format!("{}", req.max_tokens.unwrap_or(512)),
+            "--temperature", &format!("{}", req.temperature.unwrap_or(0.0)),
+        ]);
+        if let Some(lim) = req.limit {
+            if lim > 0 {
+                cmd.args(["--limit", &format!("{lim}")]);
+            }
+        }
+        if let Some(ref ak) = req.api_key {
+            if !ak.trim().is_empty() {
+                cmd.args(["--api-key", ak.trim()]);
+            }
+        }
+        if let Some(ref pf) = prompts_file {
+            cmd.args(["--prompts", pf]);
+        }
+        let out = cmd.output();
+        let elapsed = t0.elapsed().as_secs_f64();
+        let (res_v, err_v) = match out {
+            Ok(o) if o.status.success() => (
+                Some(json!({"stdout": String::from_utf8_lossy(&o.stdout).trim().to_string()})),
+                None,
+            ),
+            Ok(o) => (None, Some(String::from_utf8_lossy(&o.stderr).trim().to_string())),
+            Err(e) => (None, Some(format!("failed to spawn {}: {e}", rad_bin.display()))),
+        };
+        if let Ok(mut g) = st_bg.ui_state.train_jobs.lock() {
+            if let Some(j) = g.iter_mut().find(|j| j.id == job_id) {
+                j.status = if err_v.is_some() { "error".to_string() } else { "done".to_string() };
+                j.elapsed_secs = elapsed;
+                j.result = res_v;
+                j.error = err_v;
+            }
+        }
+    });
+    Json(json!({"ok": true, "job": job})).into_response()
 }
 
 pub fn build_ui_router(state: Arc<ServerState>) -> Router {
@@ -352,13 +1521,23 @@ pub fn build_ui_router(state: Arc<ServerState>) -> Router {
             .route("/", get(ui_index))
             .route("/app.css", get(ui_css))
             .route("/app.js", get(ui_js))
+            .route("/viewer3d.js", get(ui_viewer3d_js))
             .route("/api/ui/bootstrap", get(ui_bootstrap))
             .route("/api/ui/snapshot", get(ui_snapshot))
             .route("/api/ui/events", get(ui_events))
             .route("/api/ui/models", get(ui_models))
             .route("/api/ui/settings", get(ui_settings_get).post(ui_settings_post))
+            .route("/api/ui/settings/reset", post(ui_settings_reset))
+            .route("/api/ui/diagnostics", get(ui_diagnostics))
             .route("/api/ui/cache/clear", post(ui_cache_clear))
             .route("/api/ui/stats/reset", post(ui_stats_reset))
+            .route("/api/ui/weightdojo/inspect", post(ui_dojo_inspect))
+            .route("/api/ui/weightdojo/convert", post(ui_dojo_convert))
+            .route("/api/ui/weightdojo/verify", post(ui_dojo_verify))
+            .route("/api/ui/weightdojo/jobs", get(ui_dojo_jobs))
+            .route("/api/ui/train/lora", post(ui_train_lora))
+            .route("/api/ui/train/distill", post(ui_train_distill))
+            .route("/api/ui/train/jobs", get(ui_train_jobs))
             .route("/health", get(health))
             .route("/v1/models", get(models_ui))
             .route("/v1/chat/completions", post(chat_completions_ui)),

@@ -52,6 +52,16 @@ impl SafetensorsIndex {
         self.weight_map.len()
     }
 
+    pub fn tensor_names(&self) -> Vec<String> {
+        self.weight_map.keys().cloned().collect()
+    }
+
+    pub fn get_meta(&mut self, name: &str) -> Option<TensorMeta> {
+        let shard_name = self.weight_map.get(name)?.clone();
+        let shard = self.ensure_shard(&shard_name).ok()?;
+        shard.tensors.get(name).cloned()
+    }
+
     fn load_shard_path(path: &Path) -> Result<ShardFile> {
         let file = File::open(path)?;
         let mmap = unsafe { Mmap::map(&file)? };

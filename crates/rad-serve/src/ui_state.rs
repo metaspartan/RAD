@@ -389,6 +389,47 @@ pub(crate) struct LocalModelEntry {
     pub(crate) active: bool,
 }
 
+#[derive(Clone, Debug, Serialize)]
+pub(crate) struct LocalLoraEntry {
+    pub(crate) name: String,
+    pub(crate) path: String,
+    pub(crate) kind: String,
+    pub(crate) size_bytes: u64,
+}
+
+#[derive(Clone, Debug, Serialize)]
+pub(crate) struct DojoJob {
+    pub(crate) id: String,
+    pub(crate) kind: String,
+    pub(crate) status: String,
+    pub(crate) input: String,
+    pub(crate) output: String,
+    pub(crate) format: String,
+    pub(crate) codebook: String,
+    pub(crate) started_unix: u64,
+    pub(crate) elapsed_secs: f64,
+    pub(crate) result: Option<serde_json::Value>,
+    pub(crate) error: Option<String>,
+}
+
+#[derive(Clone, Debug, Serialize)]
+pub(crate) struct TrainJob {
+    pub(crate) id: String,
+    pub(crate) kind: String,
+    pub(crate) status: String,
+    pub(crate) model: String,
+    pub(crate) dataset: String,
+    pub(crate) output: String,
+    pub(crate) rank: usize,
+    pub(crate) alpha: f32,
+    pub(crate) epochs: usize,
+    pub(crate) lr: f32,
+    pub(crate) started_unix: u64,
+    pub(crate) elapsed_secs: f64,
+    pub(crate) result: Option<serde_json::Value>,
+    pub(crate) error: Option<String>,
+}
+
 #[derive(Default)]
 struct TelemetryInner {
     history: VecDeque<HistoryPoint>,
@@ -444,6 +485,9 @@ pub(crate) struct UiTelemetry {
     video: Mutex<VideoLive>,
     mesh3d: Mutex<Mesh3DLive>,
     mflashkv: Mutex<MFlashKvLive>,
+    dojo_jobs: Mutex<VecDeque<DojoJob>>,
+    train_jobs: Mutex<VecDeque<TrainJob>>,
+    job_seq: AtomicU64,
     inner: Mutex<TelemetryInner>,
     #[allow(dead_code)]
     cpu_prev: Mutex<CpuPrev>,
@@ -527,6 +571,9 @@ impl UiTelemetry {
             video: Mutex::new(VideoLive::default()),
             mesh3d: Mutex::new(Mesh3DLive::default()),
             mflashkv: Mutex::new(MFlashKvLive::default()),
+            dojo_jobs: Mutex::new(VecDeque::new()),
+            train_jobs: Mutex::new(VecDeque::new()),
+            job_seq: AtomicU64::new(1),
             inner: Mutex::new(TelemetryInner::default()),
             cpu_prev: Mutex::new(CpuPrev::default()),
             log_seq: AtomicU64::new(1),
@@ -1182,6 +1229,191 @@ impl UiTelemetry {
 
     pub(crate) fn audio_snapshot(&self) -> AudioLive {
         self.audio.lock().map(|g| g.clone()).unwrap_or_default()
+    }
+
+    pub(crate) fn start_dojo_job(
+        &self,
+        kind: &str,
+        input: String,
+        output: String,
+        format: String,
+        codebook: String,
+    ) -> DojoJob {
+        let n = self.job_seq.fetch_add(1, Ordering::Relaxed);
+        let job = DojoJob {
+            id: format!("dojo-{n:04}"),
+            kind: kind.to_string(),
+            status: "running".to_string(),
+            input,
+            output,
+            format,
+            codebook,
+            started_unix: now_secs(),
+            elapsed_secs: 0.0,
+            result: None,
+            error: None,
+        };
+        if let Ok(mut g) = self.dojo_jobs.lock() {
+            if g.len() >= 32 {
+                g.pop_back();
+            }
+            g.push_front(job.clone());
+        }
+        self.push_log("info", "weightdojo", format!("Started {} ({})", job.id, job.kind));
+        self.wake();
+        job
+    }
+
+    pub(crate) fn finish_dojo_job(
+        &self,
+        id: &str,
+        elapsed_secs: f64,
+        result: Option<serde_json::Value>,
+        error: Option<String>,
+    ) {
+        let is_err = error.is_some();
+        if let Ok(mut g) = self.dojo_jobs.lock() {
+            if let Some(j) = g.iter_mut().find(|j| j.id == id) {
+                j.status = if is_err { "error".to_string() } else { "done".to_string() };
+                j.elapsed_secs = elapsed_secs;
+                j.result = result;
+                j.error = error.clone();
+            }
+        }
+        if let Some(err) = error {
+            self.push_log("error", "weightdojo", format!("{id} failed: {err}"));
+        } else {
+            self.push_log("info", "weightdojo", format!("{id} completed in {elapsed_secs:.2}s"));
+        }
+        self.wake();
+    }
+
+    pub(crate) fn list_dojo_jobs(&self) -> Vec<DojoJob> {
+        self.dojo_jobs
+            .lock()
+            .map(|g| g.iter().cloned().collect())
+            .unwrap_or_default()
+    }
+
+    pub(crate) fn start_train_job(
+        &self,
+        kind: &str,
+        model: String,
+        dataset: String,
+        output: String,
+        rank: usize,
+        alpha: f32,
+        epochs: usize,
+        lr: f32,
+    ) -> TrainJob {
+        let n = self.job_seq.fetch_add(1, Ordering::Relaxed);
+        let job = TrainJob {
+            id: format!("train-{n:04}"),
+            kind: kind.to_string(),
+            status: "running".to_string(),
+            model,
+            dataset,
+            output,
+            rank,
+            alpha,
+            epochs,
+            lr,
+            started_unix: now_secs(),
+            elapsed_secs: 0.0,
+            result: None,
+            error: None,
+        };
+        if let Ok(mut g) = self.train_jobs.lock() {
+            if g.len() >= 32 {
+                g.pop_back();
+            }
+            g.push_front(job.clone());
+        }
+        self.push_log("info", "train", format!("Started {} ({})", job.id, job.kind));
+        self.wake();
+        job
+    }
+
+    pub(crate) fn finish_train_job(
+        &self,
+        id: &str,
+        elapsed_secs: f64,
+        result: Option<serde_json::Value>,
+        error: Option<String>,
+    ) {
+        let is_err = error.is_some();
+        if let Ok(mut g) = self.train_jobs.lock() {
+            if let Some(j) = g.iter_mut().find(|j| j.id == id) {
+                j.status = if is_err { "error".to_string() } else { "done".to_string() };
+                j.elapsed_secs = elapsed_secs;
+                j.result = result;
+                j.error = error.clone();
+            }
+        }
+        if let Some(err) = error {
+            self.push_log("error", "train", format!("{id} failed: {err}"));
+        } else {
+            self.push_log("info", "train", format!("{id} completed in {elapsed_secs:.2}s"));
+        }
+        self.wake();
+    }
+
+    pub(crate) fn list_train_jobs(&self) -> Vec<TrainJob> {
+        self.train_jobs
+            .lock()
+            .map(|g| g.iter().cloned().collect())
+            .unwrap_or_default()
+    }
+
+    pub(crate) fn scan_local_loras(&self) -> Vec<LocalLoraEntry> {
+        let mut out = Vec::new();
+        let mut dirs: Vec<PathBuf> = Vec::new();
+        if let Some(ref d) = self.models_dir {
+            dirs.push(d.clone());
+            let sub = d.join("loras");
+            if sub.is_dir() {
+                dirs.push(sub);
+            }
+        }
+        if let Ok(cwd) = std::env::current_dir() {
+            if !dirs.iter().any(|p| p == &cwd) {
+                dirs.push(cwd);
+            }
+        }
+        let mut seen = std::collections::HashSet::new();
+        for dir in dirs {
+            let Ok(rd) = std::fs::read_dir(&dir) else {
+                continue;
+            };
+            for ent in rd.flatten() {
+                let p = ent.path();
+                if !p.is_file() {
+                    continue;
+                }
+                let name = ent.file_name().to_string_lossy().to_string();
+                let low = name.to_ascii_lowercase();
+                let kind = if low.ends_with(".radlora") {
+                    "radlora"
+                } else if (low.ends_with(".safetensors") || low.ends_with(".gguf")) && low.contains("lora") {
+                    "lora"
+                } else {
+                    continue;
+                };
+                let full = p.to_string_lossy().to_string();
+                if !seen.insert(full.clone()) {
+                    continue;
+                }
+                let sz = ent.metadata().map(|m| m.len()).unwrap_or(0);
+                out.push(LocalLoraEntry {
+                    name,
+                    path: full,
+                    kind: kind.to_string(),
+                    size_bytes: sz,
+                });
+            }
+        }
+        out.sort_by(|a, b| a.name.cmp(&b.name));
+        out
     }
 
     pub(crate) fn update_settings(&self, next: UiRuntimeSettings) -> UiRuntimeSettings {

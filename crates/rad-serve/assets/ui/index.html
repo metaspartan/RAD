@@ -99,6 +99,8 @@
       <button class="tab" data-tab="video">Video</button>
       <button class="tab" data-tab="3d">3D</button>
       <button class="tab" data-tab="models">Models <span class="t-cnt" id="cntModels">0</span></button>
+      <button class="tab" data-tab="dojo">WeightDojo</button>
+      <button class="tab" data-tab="train">Training</button>
       <button class="tab" data-tab="hardware">Hardware <span class="t-cnt" id="cntGpus">1 GPU</span></button>
       <button class="tab" data-tab="settings">Settings</button>
       <button class="tab" data-tab="logs">Logs <span class="t-cnt" id="cntLogs">0</span></button>
@@ -480,7 +482,254 @@
       </div>
     </section>
 
+    <section class="panel" id="tab-dojo">
+      <div class="sub-split">
+        <div class="sub-col">
+          <div class="sec-head">
+            <span class="sec-title">QUANTIZE / CONVERT / REPACK</span>
+            <span class="sec-sub">EXL3 · GGUF · FP8 · NVFP4 · MLX</span>
+          </div>
+          <form id="dojoConvertForm" class="set-form">
+            <label class="field-wide">Source model path (Safetensors dir or GGUF)
+              <input id="dojoInput" type="text" placeholder="/path/to/model-dir-or-file.gguf">
+            </label>
+            <label class="field-wide">Output path (dir for EXL3/Safetensors, .gguf for GGUF)
+              <input id="dojoOutput" type="text" placeholder="/path/to/output-exl3">
+            </label>
+            <div class="field-grid">
+              <label>Format
+                <select id="dojoFormat" class="inp-sel">
+                  <option value="exl3" selected>EXL3 (Trellis Safetensors)</option>
+                  <option value="q4_k_m">GGUF Q4_K_M</option>
+                  <option value="q5_k_m">GGUF Q5_K_M</option>
+                  <option value="q6_k">GGUF Q6_K</option>
+                  <option value="q8_0">GGUF Q8_0</option>
+                  <option value="q4_0">GGUF Q4_0</option>
+                  <option value="iq4_nl">GGUF IQ4_NL</option>
+                  <option value="fp8">FP8 (UE8M0)</option>
+                  <option value="nvfp4">NVFP4</option>
+                  <option value="mlx4">MLX 4-bit</option>
+                  <option value="mlx8">MLX 8-bit</option>
+                  <option value="st_bf16">Safetensors BF16</option>
+                </select>
+              </label>
+              <label id="dojoCbWrap">EXL3 Codebook
+                <select id="dojoCodebook" class="inp-sel">
+                  <option value="mcg">mcg (standard)</option>
+                  <option value="mul1" selected>mul1 (ExLlamaV3 v3)</option>
+                  <option value="int8">int8 (INT8 MMA)</option>
+                  <option value="3inst">3inst (fast GPU)</option>
+                </select>
+              </label>
+              <label id="dojoBitsWrap">Default BPW
+                <select id="dojoBits" class="inp-sel">
+                  <option value="2.0">2.0 bpw</option>
+                  <option value="2.5">2.5 bpw</option>
+                  <option value="3.0">3.0 bpw</option>
+                  <option value="3.5">3.5 bpw</option>
+                  <option value="4.0" selected>4.0 bpw</option>
+                  <option value="4.5">4.5 bpw</option>
+                  <option value="5.0">5.0 bpw</option>
+                  <option value="6.0">6.0 bpw</option>
+                  <option value="8.0">8.0 bpw</option>
+                </select>
+              </label>
+              <label id="dojoBeamWrap">Viterbi Beam<input id="dojoBeam" type="number" min="8" max="1024" step="1" value="64"></label>
+              <label id="dojoExpBitsWrap">Expert BPW (opt)<input id="dojoExpertBits" type="number" min="2" max="8" step="0.5" placeholder="auto"></label>
+              <label id="dojoDenseBitsWrap">Dense BPW (opt)<input id="dojoDenseBits" type="number" min="2" max="8" step="0.5" placeholder="auto"></label>
+              <label id="dojoHeadBitsWrap">Head BPW (opt)<input id="dojoHeadBits" type="number" min="2" max="8" step="0.5" placeholder="auto"></label>
+              <label>Threads<input id="dojoThreads" type="number" min="1" max="64" step="1" value="16"></label>
+            </div>
+            <label class="field-wide">Overlay safetensors path (optional)
+              <input id="dojoOverlay" type="text" placeholder="Optional abliteration/LoRA overlay .safetensors">
+            </label>
+            <label class="toggle-row"><span class="toggle-copy">Adaptive edge-block BPW (bump layers 0, 1, L-2, L-1)</span><span class="toggle"><input type="checkbox" id="dojoAdaptiveEb"><span class="toggle-track"><span class="toggle-thumb"></span></span></span></label>
+            <label class="toggle-row"><span class="toggle-copy">Only re-quantize tensors modified by overlay</span><span class="toggle"><input type="checkbox" id="dojoOnlyOverlay"><span class="toggle-track"><span class="toggle-thumb"></span></span></span></label>
+            <div class="form-btns">
+              <button type="submit" class="btn-solid" id="btnDojoConvert">Launch WeightDojo Job</button>
+              <button type="button" class="btn-line" id="btnDojoUseActive">Use Active Model</button>
+            </div>
+          </form>
+        </div>
+
+        <div class="sub-col">
+          <div class="sec-head">
+            <span class="sec-title">INSPECT MODEL WEIGHTS</span>
+            <span class="sec-sub">Exact unrounded BPW &amp; codebooks</span>
+          </div>
+          <div class="dojo-row">
+            <input id="dojoInspectPath" class="inp-wide" type="text" placeholder="/path/to/model (Safetensors dir or GGUF)">
+            <button type="button" class="btn-solid" id="btnDojoInspect">Inspect</button>
+          </div>
+          <div id="dojoInspectOut" class="dojo-box">
+            <div class="empty">Enter a local model path or click Inspect to analyze container, tensors, codebooks, and exact BPW distribution.</div>
+          </div>
+
+          <div class="rule"></div>
+          <div class="sec-head">
+            <span class="sec-title">VERIFY QUANT AGAINST REFERENCE</span>
+            <span class="sec-sub">Cosine similarity &amp; SNR (dB)</span>
+          </div>
+          <form id="dojoVerifyForm" class="set-form">
+            <label class="field-wide">Reference model path<input id="dojoRefPath" type="text" placeholder="/path/to/reference-model"></label>
+            <label class="field-wide">Quantized model path<input id="dojoQuantPath" type="text" placeholder="/path/to/quantized-model"></label>
+            <div class="dojo-row">
+              <label class="lbl-num">Max tensors (0=all)<input id="dojoMaxTensors" class="inp-num" type="number" min="0" max="100000" step="1" value="64"></label>
+              <button type="submit" class="btn-line" id="btnDojoVerify">Run Verify</button>
+            </div>
+          </form>
+        </div>
+      </div>
+
+      <div class="sec-block">
+        <div class="sec-head">
+          <span class="sec-title">WEIGHTDOJO JOBS</span>
+          <button class="btn-line" id="btnRefreshDojo">Refresh</button>
+        </div>
+        <div class="table-wrap">
+          <table class="tbl">
+            <thead>
+              <tr>
+                <th>Job</th>
+                <th>Task</th>
+                <th>Format</th>
+                <th>Status</th>
+                <th>Source / Target</th>
+                <th>Metrics (Exact)</th>
+                <th class="num">Elapsed</th>
+              </tr>
+            </thead>
+            <tbody id="dojoJobsTbody">
+              <tr><td colspan="7" class="empty">No WeightDojo jobs run in this session yet.</td></tr>
+            </tbody>
+          </table>
+        </div>
+      </div>
+    </section>
+
+    <section class="panel" id="tab-train">
+      <div class="sub-split">
+        <div class="sub-col">
+          <div class="sec-head">
+            <span class="sec-title">LORA FINE-TUNING</span>
+            <span class="sec-sub">Native Rust AdamW · .radlora export</span>
+          </div>
+          <form id="trainLoraForm" class="set-form">
+            <label class="field-wide">Base GGUF model path
+              <input id="trainModel" type="text" placeholder="/path/to/base-model.gguf">
+            </label>
+            <label class="field-wide">Tokenizer path (optional; auto-detected next to model)
+              <input id="trainTokenizer" type="text" placeholder="Auto-detect tokenizer.json">
+            </label>
+            <label class="field-wide">Output LoRA adapter path (.radlora)
+              <input id="trainOutput" type="text" value="/tmp/adapter.radlora">
+            </label>
+            <label class="field-wide">Dataset JSONL path (leave blank to use inline JSONL below)
+              <input id="trainDataset" type="text" placeholder="/path/to/dataset.jsonl">
+            </label>
+            <label class="field-wide">Inline JSONL examples (prompt/response or messages per line)
+              <textarea id="trainInlineJsonl" rows="3" placeholder='{"prompt":"...","response":"..."}'></textarea>
+            </label>
+            <div class="field-grid">
+              <label>Rank<input id="trainRank" type="number" min="4" max="128" step="4" value="16"></label>
+              <label>Alpha<input id="trainAlpha" type="number" min="1" max="256" step="1" value="32"></label>
+              <label>Epochs<input id="trainEpochs" type="number" min="1" max="200" step="1" value="12"></label>
+              <label>Learning rate<input id="trainLr" type="number" min="0.00001" max="1" step="0.0001" value="0.0025"></label>
+              <label>Max seq len<input id="trainMaxSeq" type="number" min="64" max="8192" step="1" value="512"></label>
+              <label>Context<input id="trainCtx" type="number" min="512" max="32768" step="1" value="4096"></label>
+            </div>
+            <div class="form-btns">
+              <button type="submit" class="btn-solid" id="btnStartLora">Start LoRA Training</button>
+              <button type="button" class="btn-line" id="btnTrainUseActive">Use Active Model</button>
+            </div>
+          </form>
+        </div>
+
+        <div class="sub-col">
+          <div class="sec-head">
+            <span class="sec-title">TEACHER DISTILLATION</span>
+            <span class="sec-sub">Generate JSONL from any OpenAI endpoint</span>
+          </div>
+          <form id="trainDistillForm" class="set-form">
+            <label class="field-wide">Teacher API endpoint
+              <input id="distillEndpoint" type="text" placeholder="http://192.168.1.149:8888/v1">
+            </label>
+            <div class="field-grid">
+              <label>Teacher model ID<input id="distillModel" type="text" placeholder="deepseek-v4-flash-vision-exp"></label>
+              <label>API key (optional)<input id="distillKey" type="password" placeholder="Uses server key if blank"></label>
+              <label>Concurrency<input id="distillConc" type="number" min="1" max="32" step="1" value="4"></label>
+              <label>Max tokens<input id="distillMaxTok" type="number" min="16" max="8192" step="1" value="512"></label>
+              <label>Temp<input id="distillTemp" type="number" min="0" max="2" step="0.05" value="0.0"></label>
+              <label>Prompt limit (0=all)<input id="distillLimit" type="number" min="0" max="10000" step="1" value="16"></label>
+            </div>
+            <label class="field-wide">Output JSONL dataset path
+              <input id="distillOutput" type="text" value="/tmp/distill_dataset.jsonl">
+            </label>
+            <label class="field-wide">Inline prompts (one per line; leave blank for built-in distillation prompts)
+              <textarea id="distillPrompts" rows="2" placeholder="One prompt per line (optional)..."></textarea>
+            </label>
+            <div class="form-btns">
+              <button type="submit" class="btn-line" id="btnStartDistill">Run Distillation</button>
+            </div>
+          </form>
+
+          <div class="rule"></div>
+          <div class="sec-head">
+            <span class="sec-title">DISCOVERED LORA ADAPTERS</span>
+            <button class="btn-line" id="btnRefreshTrain">Refresh</button>
+          </div>
+          <div class="table-wrap">
+            <table class="tbl">
+              <thead>
+                <tr>
+                  <th>Adapter</th>
+                  <th>Format</th>
+                  <th>Path</th>
+                  <th class="num">Size</th>
+                </tr>
+              </thead>
+              <tbody id="loraAdaptersTbody">
+                <tr><td colspan="4" class="empty">No .radlora or LoRA adapter files detected yet.</td></tr>
+              </tbody>
+            </table>
+          </div>
+        </div>
+      </div>
+
+      <div class="sec-block">
+        <div class="sec-head">
+          <span class="sec-title">TRAINING &amp; DISTILLATION JOBS</span>
+          <span class="sec-sub">Loss &amp; perplexity telemetry</span>
+        </div>
+        <div class="table-wrap">
+          <table class="tbl">
+            <thead>
+              <tr>
+                <th>Job</th>
+                <th>Type</th>
+                <th>Status</th>
+                <th>Model / Output</th>
+                <th>Config</th>
+                <th>Metrics</th>
+                <th class="num">Elapsed</th>
+              </tr>
+            </thead>
+            <tbody id="trainJobsTbody">
+              <tr><td colspan="7" class="empty">No training or distillation jobs run in this session yet.</td></tr>
+            </tbody>
+          </table>
+        </div>
+      </div>
+    </section>
+
     <section class="panel" id="tab-hardware">
+      <div class="sec-block hidden" id="clusterSection">
+        <div class="sec-head">
+          <span class="sec-title">CONNECTED CLUSTER NODES</span>
+          <span class="sec-sub" id="clusterTopology">--</span>
+        </div>
+        <div class="hw-gpus" id="clusterGrid"></div>
+      </div>
       <div class="hw-gpus" id="gpuGrid"></div>
       <div class="sub-split">
         <div class="sub-col">

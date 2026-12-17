@@ -32,11 +32,15 @@ pub struct ServerState {
     pub max_ctx: usize,
     pub n_layers: usize,
     pub world_size: usize,
+    pub tp_addr: Option<String>,
+    pub peer_host: Option<String>,
+    pub started_unix: u64,
     pub vision_enabled: bool,
     pub mtp_enabled: bool,
     pub tokenizer: Arc<tokenizers::Tokenizer>,
     pub metrics: Arc<RadMetrics>,
     pub job_tx: mpsc::UnboundedSender<ServeJob>,
+    pub ui_state: Arc<crate::ui::Dsv41UiState>,
 }
 
 pub struct ServeJob {

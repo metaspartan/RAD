@@ -221,8 +221,9 @@ pub fn ngram_draft_cfg(history: &[i32], anchor: i32, max_k: usize, in_edit: bool
     let b = history[n - 2];
     let mut best_pos: Option<usize> = None;
     let mut best_len = 0usize;
+    let min_i = n.saturating_sub(65536).max(4);
     let mut i = n.saturating_sub(9);
-    while i >= 4 {
+    while i >= min_i {
         if history[i] == anchor && history[i - 1] == c && history[i - 2] == b {
             let mut mlen = 3usize;
             let lim = 64usize.min(i).min(n);

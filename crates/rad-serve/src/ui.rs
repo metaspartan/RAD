@@ -1,7 +1,8 @@
 use std::convert::Infallible;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::Ordering;
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use axum::extract::{Query, State};
 use axum::http::{header, HeaderMap, HeaderValue, StatusCode};
 use axum::middleware;
@@ -9,6 +10,15 @@ use axum::response::sse::{Event, KeepAlive, Sse};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
+use rad_core::weights::weightdojo::{
+    codebook_name, convert_model, inspect_any, parse_codebook, parse_weight_format,
+    verify_any_against_ref, WeightDojoConfig, WeightFormat,
+};
+use rad_core::{InklingEngine, Tokenizer};
+use rad_train::{
+    builtin_distill_prompts, distill_from_teacher, load_jsonl, train_lora_inkling, TeacherConfig,
+    TrainConfig, TrainExample,
+};
 use serde::Deserialize;
 use serde_json::json;
 use tokio::sync::mpsc;
@@ -18,6 +28,7 @@ use crate::handlers::{chat_completions, cors_and_req_id, health, models};
 use crate::image_api::{comfy_view, openai_images_edits, openai_images_generations};
 use crate::mesh3d_api::{openai_3d_generations, view_3d_mesh};
 use crate::models_hub::MODEL_REGISTRY;
+use crate::resolve_sibling;
 use crate::types::{check_auth_keys, check_key_str, AppState};
 use crate::ui_state::UiRuntimeSettings;
 use crate::video_cluster::openai_videos_generations;
@@ -136,6 +147,58 @@ fn build_snapshot_json(st: &AppState, do_tick: bool) -> serde_json::Value {
         0.0
     };
     let mflashkv = st.ui.mflashkv_snapshot();
+    let mut hw_val = serde_json::to_value(&hw).unwrap_or_else(|_| json!({}));
+    let peers_env = std::env::var("RAD_CLUSTER_PEERS").unwrap_or_default();
+    let peer_list: Vec<String> = peers_env
+        .split(',')
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .collect();
+    if st.gpu_ids.len() > 1 || !peer_list.is_empty() {
+        let mut nodes = Vec::new();
+        for (i, g) in hw.gpus.iter().enumerate() {
+            nodes.push(json!({
+                "rank": i,
+                "role": if i == 0 { "master" } else { "local_gpu" },
+                "host": "local",
+                "gpu_name": g.name,
+                "vram_used_bytes": g.vram_used_bytes,
+                "vram_total_bytes": g.vram_total_bytes,
+                "gpu_util_pct": g.gpu_util_pct,
+                "temp_c": g.temp_c,
+                "power_w": g.power_w,
+                "status": "online",
+                "interconnect": st.parallel_mode,
+            }));
+        }
+        for (pi, peer) in peer_list.iter().enumerate() {
+            nodes.push(json!({
+                "rank": hw.gpus.len() + pi,
+                "role": "peer",
+                "host": peer,
+                "gpu_name": "Remote RAD Peer",
+                "vram_used_bytes": 0,
+                "vram_total_bytes": 0,
+                "gpu_util_pct": 0.0,
+                "temp_c": serde_json::Value::Null,
+                "power_w": serde_json::Value::Null,
+                "status": "connected",
+                "interconnect": "RAD Cluster",
+            }));
+        }
+        if let Some(obj) = hw_val.as_object_mut() {
+            obj.insert(
+                "cluster".to_string(),
+                json!({
+                    "enabled": true,
+                    "world_size": nodes.len(),
+                    "topology": format!("{} ({} devices)", st.parallel_mode, nodes.len()),
+                    "interconnect": if !peer_list.is_empty() { "RAD Cluster Network" } else { "Local P2P / Multi-GPU" },
+                    "nodes": nodes,
+                }),
+            );
+        }
+    }
     json!({
         "version": env!("CARGO_PKG_VERSION"),
         "api_port": st.port,
@@ -189,8 +252,10 @@ fn build_snapshot_json(st: &AppState, do_tick: bool) -> serde_json::Value {
         "history": history,
         "requests": requests,
         "logs": logs,
-        "hardware": hw,
+        "hardware": hw_val,
         "settings": st.ui.get_settings(),
+        "dojo_jobs": st.ui.list_dojo_jobs(),
+        "train_jobs": st.ui.list_train_jobs(),
     })
 }
 
@@ -486,6 +551,483 @@ async fn ui_reset_stats(
     Json(json!({"ok": true})).into_response()
 }
 
+#[derive(Deserialize)]
+struct DojoInspectReq {
+    path: String,
+}
+
+#[derive(Deserialize)]
+struct DojoConvertReq {
+    input: String,
+    output: String,
+    #[serde(default)]
+    format: Option<String>,
+    #[serde(default)]
+    codebook: Option<String>,
+    #[serde(default)]
+    bits: Option<f32>,
+    #[serde(default)]
+    expert_bits: Option<f32>,
+    #[serde(default)]
+    dense_bits: Option<f32>,
+    #[serde(default)]
+    head_bits: Option<f32>,
+    #[serde(default)]
+    beam: Option<usize>,
+    #[serde(default)]
+    adaptive_eb: Option<bool>,
+    #[serde(default)]
+    expert_format: Option<String>,
+    #[serde(default)]
+    dense_format: Option<String>,
+    #[serde(default)]
+    head_format: Option<String>,
+    #[serde(default)]
+    embd_format: Option<String>,
+    #[serde(default)]
+    overlay_path: Option<String>,
+    #[serde(default)]
+    only_overlay: Option<bool>,
+    #[serde(default)]
+    keep_names: Option<bool>,
+    #[serde(default)]
+    threads: Option<usize>,
+}
+
+#[derive(Deserialize)]
+struct DojoVerifyReq {
+    ref_path: String,
+    quant_path: String,
+    #[serde(default)]
+    max_tensors: Option<usize>,
+}
+
+async fn ui_dojo_inspect(
+    State(st): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Query(q): Query<UiAuthQuery>,
+    Json(req): Json<DojoInspectReq>,
+) -> Response {
+    if !check_ui_auth(&headers, q.api_key.as_deref(), &st) {
+        return (StatusCode::UNAUTHORIZED, Json(json!({"error": "unauthorized"}))).into_response();
+    }
+    let path_str = req.path.trim().to_string();
+    if path_str.is_empty() {
+        return (StatusCode::BAD_REQUEST, Json(json!({"error": "missing model path"}))).into_response();
+    }
+    let res = tokio::task::spawn_blocking(move || inspect_any(Path::new(&path_str))).await;
+    match res {
+        Ok(Ok(rep)) => Json(json!({
+            "ok": true,
+            "report": {
+                "container": rep.container,
+                "architecture": rep.architecture,
+                "total_tensors": rep.total_tensors,
+                "total_bytes": rep.total_bytes,
+                "dtype_hist": rep.dtype_hist,
+                "categories": rep.categories,
+                "exl3_matrices": rep.exl3_matrices,
+                "codebooks": rep.codebooks,
+                "bpw_hist": rep.bpw_hist,
+            }
+        }))
+        .into_response(),
+        Ok(Err(e)) => (StatusCode::BAD_REQUEST, Json(json!({"ok": false, "error": format!("{e}")}))).into_response(),
+        Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({"ok": false, "error": format!("{e}")}))).into_response(),
+    }
+}
+
+async fn ui_dojo_convert(
+    State(st): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Query(q): Query<UiAuthQuery>,
+    Json(req): Json<DojoConvertReq>,
+) -> Response {
+    if !check_ui_auth(&headers, q.api_key.as_deref(), &st) {
+        return (StatusCode::UNAUTHORIZED, Json(json!({"error": "unauthorized"}))).into_response();
+    }
+    let inp_s = req.input.trim().to_string();
+    let out_s = req.output.trim().to_string();
+    if inp_s.is_empty() || out_s.is_empty() {
+        return (StatusCode::BAD_REQUEST, Json(json!({"error": "input and output paths are required"}))).into_response();
+    }
+    let mut cfg = WeightDojoConfig::default();
+    if let Some(ref fmt) = req.format {
+        if !fmt.trim().is_empty() {
+            match parse_weight_format(fmt.trim()) {
+                Ok(f) => cfg.format = f,
+                Err(e) => return (StatusCode::BAD_REQUEST, Json(json!({"error": format!("{e}")}))).into_response(),
+            }
+        }
+    } else if out_s.to_ascii_lowercase().ends_with(".gguf") {
+        cfg.format = WeightFormat::GgufQ4KM;
+    }
+    if let Some(ref cb) = req.codebook {
+        if !cb.trim().is_empty() {
+            match parse_codebook(cb.trim()) {
+                Ok(c) => cfg.codebook = c,
+                Err(e) => return (StatusCode::BAD_REQUEST, Json(json!({"error": format!("{e}")}))).into_response(),
+            }
+        }
+    }
+    if let Some(b) = req.bits {
+        cfg.default_bits = b;
+    }
+    cfg.expert_bits = req.expert_bits;
+    cfg.dense_bits = req.dense_bits;
+    cfg.head_bits = req.head_bits;
+    if let Some(bw) = req.beam {
+        cfg.beam_width = bw.clamp(8, 1024);
+    }
+    if let Some(ae) = req.adaptive_eb {
+        cfg.adaptive_eb = ae;
+    }
+    if let Some(ref s) = req.expert_format {
+        if !s.trim().is_empty() {
+            match parse_weight_format(s.trim()) {
+                Ok(f) => cfg.expert_format = Some(f),
+                Err(e) => return (StatusCode::BAD_REQUEST, Json(json!({"error": format!("{e}")}))).into_response(),
+            }
+        }
+    }
+    if let Some(ref s) = req.dense_format {
+        if !s.trim().is_empty() {
+            match parse_weight_format(s.trim()) {
+                Ok(f) => cfg.dense_format = Some(f),
+                Err(e) => return (StatusCode::BAD_REQUEST, Json(json!({"error": format!("{e}")}))).into_response(),
+            }
+        }
+    }
+    if let Some(ref s) = req.head_format {
+        if !s.trim().is_empty() {
+            match parse_weight_format(s.trim()) {
+                Ok(f) => cfg.head_format = Some(f),
+                Err(e) => return (StatusCode::BAD_REQUEST, Json(json!({"error": format!("{e}")}))).into_response(),
+            }
+        }
+    }
+    if let Some(ref s) = req.embd_format {
+        if !s.trim().is_empty() {
+            match parse_weight_format(s.trim()) {
+                Ok(f) => cfg.embd_format = Some(f),
+                Err(e) => return (StatusCode::BAD_REQUEST, Json(json!({"error": format!("{e}")}))).into_response(),
+            }
+        }
+    }
+    if let Some(ref ov) = req.overlay_path {
+        if !ov.trim().is_empty() {
+            cfg.overlay_path = Some(PathBuf::from(ov.trim()));
+        }
+    }
+    if let Some(oo) = req.only_overlay {
+        cfg.only_overlay = oo;
+    }
+    if let Some(kn) = req.keep_names {
+        cfg.keep_names = kn;
+    }
+    if let Some(th) = req.threads {
+        if th > 0 {
+            cfg.threads = th.clamp(1, 64);
+        }
+    }
+    let fmt_name = cfg.format.name().to_string();
+    let cb_name = if cfg.format == WeightFormat::Exl3 {
+        codebook_name(cfg.codebook).to_string()
+    } else {
+        "-".to_string()
+    };
+    let job = st.ui.start_dojo_job("convert", inp_s.clone(), out_s.clone(), fmt_name, cb_name);
+    let job_id = job.id.clone();
+    let st_bg = st.clone();
+    tokio::task::spawn_blocking(move || {
+        let t0 = Instant::now();
+        match convert_model(Path::new(&inp_s), Path::new(&out_s), &cfg) {
+            Ok(stats) => {
+                let val = serde_json::to_value(&stats).ok();
+                st_bg.ui.finish_dojo_job(&job_id, t0.elapsed().as_secs_f64(), val, None);
+            }
+            Err(e) => {
+                st_bg.ui.finish_dojo_job(&job_id, t0.elapsed().as_secs_f64(), None, Some(format!("{e}")));
+            }
+        }
+    });
+    Json(json!({"ok": true, "job": job})).into_response()
+}
+
+async fn ui_dojo_verify(
+    State(st): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Query(q): Query<UiAuthQuery>,
+    Json(req): Json<DojoVerifyReq>,
+) -> Response {
+    if !check_ui_auth(&headers, q.api_key.as_deref(), &st) {
+        return (StatusCode::UNAUTHORIZED, Json(json!({"error": "unauthorized"}))).into_response();
+    }
+    let ref_s = req.ref_path.trim().to_string();
+    let quant_s = req.quant_path.trim().to_string();
+    if ref_s.is_empty() || quant_s.is_empty() {
+        return (StatusCode::BAD_REQUEST, Json(json!({"error": "ref_path and quant_path are required"}))).into_response();
+    }
+    let max_t = req.max_tensors.unwrap_or(0);
+    let job = st.ui.start_dojo_job("verify", ref_s.clone(), quant_s.clone(), "verify".to_string(), "-".to_string());
+    let job_id = job.id.clone();
+    let st_bg = st.clone();
+    tokio::task::spawn_blocking(move || {
+        let t0 = Instant::now();
+        match verify_any_against_ref(Path::new(&ref_s), Path::new(&quant_s), max_t) {
+            Ok(rep) => {
+                let val = serde_json::to_value(&rep).ok();
+                st_bg.ui.finish_dojo_job(&job_id, t0.elapsed().as_secs_f64(), val, None);
+            }
+            Err(e) => {
+                st_bg.ui.finish_dojo_job(&job_id, t0.elapsed().as_secs_f64(), None, Some(format!("{e}")));
+            }
+        }
+    });
+    Json(json!({"ok": true, "job": job})).into_response()
+}
+
+async fn ui_dojo_jobs(
+    State(st): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Query(q): Query<UiAuthQuery>,
+) -> Response {
+    if !check_ui_auth(&headers, q.api_key.as_deref(), &st) {
+        return (StatusCode::UNAUTHORIZED, Json(json!({"error": "unauthorized"}))).into_response();
+    }
+    Json(json!({"jobs": st.ui.list_dojo_jobs()})).into_response()
+}
+
+#[derive(Deserialize)]
+struct TrainLoraReq {
+    model: String,
+    #[serde(default)]
+    tokenizer: Option<String>,
+    #[serde(default)]
+    dataset_path: Option<String>,
+    #[serde(default)]
+    inline_jsonl: Option<String>,
+    output: String,
+    #[serde(default)]
+    rank: Option<usize>,
+    #[serde(default)]
+    alpha: Option<f32>,
+    #[serde(default)]
+    epochs: Option<usize>,
+    #[serde(default)]
+    lr: Option<f32>,
+    #[serde(default)]
+    max_seq_len: Option<usize>,
+    #[serde(default)]
+    ctx: Option<usize>,
+}
+
+#[derive(Deserialize)]
+struct TrainDistillReq {
+    endpoint: String,
+    model: String,
+    #[serde(default)]
+    api_key: Option<String>,
+    #[serde(default)]
+    prompts_path: Option<String>,
+    #[serde(default)]
+    inline_prompts: Option<String>,
+    output: String,
+    #[serde(default)]
+    concurrency: Option<usize>,
+    #[serde(default)]
+    max_tokens: Option<usize>,
+    #[serde(default)]
+    temperature: Option<f32>,
+    #[serde(default)]
+    enable_thinking: Option<bool>,
+    #[serde(default)]
+    limit: Option<usize>,
+}
+
+async fn ui_train_lora(
+    State(st): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Query(q): Query<UiAuthQuery>,
+    Json(req): Json<TrainLoraReq>,
+) -> Response {
+    if !check_ui_auth(&headers, q.api_key.as_deref(), &st) {
+        return (StatusCode::UNAUTHORIZED, Json(json!({"error": "unauthorized"}))).into_response();
+    }
+    let model_s = req.model.trim().to_string();
+    let out_s = req.output.trim().to_string();
+    if model_s.is_empty() || out_s.is_empty() {
+        return (StatusCode::BAD_REQUEST, Json(json!({"error": "model and output paths are required"}))).into_response();
+    }
+    let ds_path = req.dataset_path.as_deref().map(|s| s.trim().to_string()).unwrap_or_default();
+    let inline_s = req.inline_jsonl.as_deref().map(|s| s.trim().to_string()).unwrap_or_default();
+    if ds_path.is_empty() && inline_s.is_empty() {
+        return (StatusCode::BAD_REQUEST, Json(json!({"error": "provide dataset_path or inline_jsonl"}))).into_response();
+    }
+    let mut cfg = TrainConfig::default();
+    if let Some(r) = req.rank {
+        cfg.rank = r.clamp(4, 128);
+    }
+    if let Some(a) = req.alpha {
+        cfg.alpha = a.clamp(1.0, 256.0);
+    }
+    if let Some(ep) = req.epochs {
+        cfg.epochs = ep.clamp(1, 200);
+    }
+    if let Some(lr) = req.lr {
+        cfg.lr = lr.clamp(1e-6, 1.0);
+    }
+    if let Some(msl) = req.max_seq_len {
+        cfg.max_seq_len = msl.clamp(64, 8192);
+    }
+    cfg.base_model_name = Path::new(&model_s)
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or("rad")
+        .to_string();
+    let ctx = req.ctx.unwrap_or(4096).clamp(512, 32768);
+    let tok_opt = req.tokenizer.clone().filter(|s| !s.trim().is_empty());
+    let ds_label = if !ds_path.is_empty() {
+        ds_path.clone()
+    } else {
+        "inline JSONL".to_string()
+    };
+    let job = st.ui.start_train_job(
+        "lora",
+        model_s.clone(),
+        ds_label,
+        out_s.clone(),
+        cfg.rank,
+        cfg.alpha,
+        cfg.epochs,
+        cfg.lr,
+    );
+    let job_id = job.id.clone();
+    let st_bg = st.clone();
+    tokio::task::spawn_blocking(move || {
+        let t0 = Instant::now();
+        let res: anyhow::Result<serde_json::Value> = (|| {
+            let tok_p = tok_opt
+                .or_else(|| resolve_sibling(&model_s, &["tokenizer.json", "tokenizer-compat/tokenizer.json"]))
+                .ok_or_else(|| anyhow::anyhow!("tokenizer.json not found next to model; specify tokenizer path"))?;
+            let examples: Vec<TrainExample> = if !ds_path.is_empty() {
+                load_jsonl(Path::new(&ds_path))?
+            } else {
+                let mut exs = Vec::new();
+                for line in inline_s.lines() {
+                    let t = line.trim();
+                    if t.is_empty() {
+                        continue;
+                    }
+                    exs.push(serde_json::from_str::<TrainExample>(t)?);
+                }
+                if exs.is_empty() {
+                    return Err(anyhow::anyhow!("inline_jsonl contained no valid examples"));
+                }
+                exs
+            };
+            let tokenizer = Tokenizer::from_file(&tok_p).map_err(|e| anyhow::anyhow!("{e}"))?;
+            let mut engine = InklingEngine::load_multi(Path::new(&model_s), ctx, 1)?;
+            let (_, rep) = train_lora_inkling(&mut engine, &tokenizer, &examples, &cfg, Path::new(&out_s))?;
+            Ok(serde_json::to_value(&rep)?)
+        })();
+        match res {
+            Ok(val) => st_bg.ui.finish_train_job(&job_id, t0.elapsed().as_secs_f64(), Some(val), None),
+            Err(e) => st_bg.ui.finish_train_job(&job_id, t0.elapsed().as_secs_f64(), None, Some(format!("{e}"))),
+        }
+    });
+    Json(json!({"ok": true, "job": job})).into_response()
+}
+
+async fn ui_train_distill(
+    State(st): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Query(q): Query<UiAuthQuery>,
+    Json(req): Json<TrainDistillReq>,
+) -> Response {
+    if !check_ui_auth(&headers, q.api_key.as_deref(), &st) {
+        return (StatusCode::UNAUTHORIZED, Json(json!({"error": "unauthorized"}))).into_response();
+    }
+    let ep_s = req.endpoint.trim().to_string();
+    let model_s = req.model.trim().to_string();
+    let out_s = req.output.trim().to_string();
+    if ep_s.is_empty() || model_s.is_empty() || out_s.is_empty() {
+        return (StatusCode::BAD_REQUEST, Json(json!({"error": "endpoint, model, and output are required"}))).into_response();
+    }
+    let mut cfg = TeacherConfig::default();
+    cfg.endpoint = ep_s.clone();
+    cfg.model = model_s.clone();
+    cfg.api_key = req.api_key.filter(|s| !s.trim().is_empty()).or_else(|| st.api_keys.first().cloned());
+    if let Some(c) = req.concurrency {
+        cfg.concurrency = c.clamp(1, 32);
+    }
+    if let Some(mt) = req.max_tokens {
+        cfg.max_tokens = mt.clamp(16, 8192);
+    }
+    if let Some(temp) = req.temperature {
+        cfg.temperature = temp.clamp(0.0, 2.0);
+    }
+    if let Some(th) = req.enable_thinking {
+        cfg.enable_thinking = th;
+    }
+    let prompts_path = req.prompts_path.clone().filter(|s| !s.trim().is_empty());
+    let inline_prompts = req.inline_prompts.clone().filter(|s| !s.trim().is_empty());
+    let limit = req.limit;
+    let src_label = prompts_path
+        .clone()
+        .unwrap_or_else(|| if inline_prompts.is_some() { "inline prompts".to_string() } else { "builtin prompts".to_string() });
+    let job = st.ui.start_train_job("distill", model_s, src_label, out_s.clone(), 0, 0.0, 0, 0.0);
+    let job_id = job.id.clone();
+    let st_bg = st.clone();
+    tokio::task::spawn_blocking(move || {
+        let t0 = Instant::now();
+        let res: anyhow::Result<serde_json::Value> = (|| {
+            let mut prompts = if let Some(ref pf) = prompts_path {
+                let text = std::fs::read_to_string(pf)?;
+                text.lines().map(|l| l.trim().to_string()).filter(|l| !l.is_empty()).collect::<Vec<_>>()
+            } else if let Some(ref ip) = inline_prompts {
+                ip.lines().map(|l| l.trim().to_string()).filter(|l| !l.is_empty()).collect::<Vec<_>>()
+            } else {
+                builtin_distill_prompts()
+            };
+            if let Some(lim) = limit {
+                if lim > 0 {
+                    prompts.truncate(lim);
+                }
+            }
+            let (_, stats) = distill_from_teacher(&cfg, &prompts, Path::new(&out_s))?;
+            Ok(json!({
+                "total_prompts": stats.total_prompts,
+                "succeeded": stats.succeeded,
+                "total_chars": stats.total_chars,
+                "elapsed_secs": stats.elapsed_secs,
+                "avg_latency_ms": stats.avg_latency_ms,
+                "output": out_s,
+            }))
+        })();
+        match res {
+            Ok(val) => st_bg.ui.finish_train_job(&job_id, t0.elapsed().as_secs_f64(), Some(val), None),
+            Err(e) => st_bg.ui.finish_train_job(&job_id, t0.elapsed().as_secs_f64(), None, Some(format!("{e}"))),
+        }
+    });
+    Json(json!({"ok": true, "job": job})).into_response()
+}
+
+async fn ui_train_jobs(
+    State(st): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Query(q): Query<UiAuthQuery>,
+) -> Response {
+    if !check_ui_auth(&headers, q.api_key.as_deref(), &st) {
+        return (StatusCode::UNAUTHORIZED, Json(json!({"error": "unauthorized"}))).into_response();
+    }
+    Json(json!({
+        "jobs": st.ui.list_train_jobs(),
+        "loras": st.ui.scan_local_loras(),
+    }))
+    .into_response()
+}
+
 pub(crate) fn spawn_ui_sampler(st: Arc<AppState>) {
     tokio::spawn(async move {
         loop {
@@ -534,6 +1076,13 @@ pub(crate) fn build_ui_router(state: Arc<AppState>) -> Router {
         .route("/api/ui/diagnostics", get(ui_diagnostics))
         .route("/api/ui/cache/clear", post(ui_clear_cache))
         .route("/api/ui/stats/reset", post(ui_reset_stats))
+        .route("/api/ui/weightdojo/inspect", post(ui_dojo_inspect))
+        .route("/api/ui/weightdojo/convert", post(ui_dojo_convert))
+        .route("/api/ui/weightdojo/verify", post(ui_dojo_verify))
+        .route("/api/ui/weightdojo/jobs", get(ui_dojo_jobs))
+        .route("/api/ui/train/lora", post(ui_train_lora))
+        .route("/api/ui/train/distill", post(ui_train_distill))
+        .route("/api/ui/train/jobs", get(ui_train_jobs))
         .route("/health", get(health))
         .route("/v1/models", get(models))
         .route("/v1/chat/completions", post(chat_completions))

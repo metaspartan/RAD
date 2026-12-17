@@ -927,6 +927,43 @@
     $('hwOs').textContent = hw.os_arch || '--';
     $('hwArchName').textContent = arch.arch_name || m.name || '--';
 
+    const cl = hw.cluster;
+    const clSec = $('clusterSection');
+    if (clSec) {
+      if (cl && cl.enabled && cl.nodes && cl.nodes.length > 0) {
+        clSec.classList.remove('hidden');
+        if ($('clusterTopology')) {
+          $('clusterTopology').textContent = (cl.topology || ('TP=' + cl.nodes.length)) + (cl.interconnect ? (' · ' + cl.interconnect) : '');
+        }
+        $('clusterGrid').innerHTML = cl.nodes.map((n) => {
+          const pct = n.vram_total_bytes > 0 ? (n.vram_used_bytes * 100) / n.vram_total_bytes : 0;
+          const memTxt = n.vram_total_bytes > 0
+            ? (fmtBytes(n.vram_used_bytes) + ' / ' + fmtBytes(n.vram_total_bytes) + ' (' + pct.toFixed(1) + '%)')
+            : (n.ram_total_bytes > 0 ? (fmtBytes(n.ram_used_bytes) + ' / ' + fmtBytes(n.ram_total_bytes)) : 'Remote peer');
+          return '<div class="gpu-item">'
+            + '<div class="gpu-top">'
+            + '<span class="gpu-name">Rank ' + esc(n.rank) + ' · ' + esc(n.gpu_name || 'RAD Node') + '</span>'
+            + '<span class="cluster-role">' + esc((n.role || 'node').toUpperCase()) + ' · ' + esc(n.status || 'online') + '</span>'
+            + '</div>'
+            + '<div class="scol-kv"><span>Host / Link</span><b class="cluster-link">' + esc(n.host || 'local') + (n.interconnect ? (' · ' + esc(n.interconnect)) : '') + '</b></div>'
+            + '<div class="scol-kv"><span>Memory</span><b>' + esc(memTxt) + '</b></div>'
+            + '<div class="hair-bar"><div class="hair-fill" style="width:' + Math.min(100, pct).toFixed(1) + '%"></div></div>'
+            + '<div class="gpu-grid">'
+            + '<div class="gstat"><span>Utilization</span><strong>' + Math.round(n.gpu_util_pct || 0) + '%</strong></div>'
+            + '<div class="gstat"><span>Temp</span><strong>' + (n.temp_c != null ? Number(n.temp_c).toFixed(1) + ' C' : '--') + '</strong></div>'
+            + '<div class="gstat"><span>Power</span><strong>' + (n.power_w != null ? Number(n.power_w).toFixed(1) + ' W' : '--') + '</strong></div>'
+            + '<div class="gstat"><span>Link</span><strong>' + esc(n.link_speed || n.interconnect || '--') + '</strong></div>'
+            + '</div>'
+            + '</div>';
+        }).join('');
+        if ($('cntGpus')) {
+          $('cntGpus').textContent = cl.nodes.length + ' NODES';
+        }
+      } else {
+        clSec.classList.add('hidden');
+      }
+    }
+
     const gpus = hw.gpus || [];
     $('gpuGrid').innerHTML = gpus.length ? gpus.map((g) => {
       const pct = g.vram_total_bytes > 0 ? (g.vram_used_bytes * 100) / g.vram_total_bytes : 0;
@@ -1249,6 +1286,118 @@
     ).join('');
   }
 
+  function renderDojoJobs(jobs) {
+    const tb = $('dojoJobsTbody');
+    if (!tb) return;
+    const list = jobs || [];
+    if (!list.length) {
+      tb.innerHTML = '<tr><td colspan="7" class="empty">No WeightDojo jobs run in this session yet.</td></tr>';
+      return;
+    }
+    tb.innerHTML = list.map((j) => {
+      const stCls = j.status === 'done' ? 'c-mint' : j.status === 'error' ? 'c-rose' : 'c-ochre';
+      let met = '--';
+      if (j.error) {
+        met = j.error;
+      } else if (j.result) {
+        const r = j.result;
+        if (j.kind === 'verify') {
+          met = 'checked=' + (r.matrices_checked || 0)
+            + ' · cos=' + Number(r.mean_cosine || 0).toFixed(6)
+            + ' (min ' + Number(r.min_cosine || 0).toFixed(6) + ')'
+            + ' · SNR=' + Number(r.mean_snr_db || 0).toFixed(2) + ' dB';
+        } else {
+          met = 'q=' + (r.tensors_quantized || 0)
+            + ' · avg=' + Number(r.avg_bpw || 0).toFixed(4) + ' bpw'
+            + ' · cos=' + Number(r.mean_cosine || 0).toFixed(5)
+            + ' · ' + fmtBytes(r.total_input_bytes || 0) + ' -> ' + fmtBytes(r.total_output_bytes || 0);
+        }
+      } else if (j.status === 'running') {
+        met = 'running...';
+      }
+      const fmtDisp = j.codebook && j.codebook !== '-' ? (j.format + ' (' + j.codebook + ')') : j.format;
+      return '<tr>'
+        + '<td class="c-ink">' + esc(j.id) + '</td>'
+        + '<td>' + esc(j.kind) + '</td>'
+        + '<td class="c-slate">' + esc(fmtDisp) + '</td>'
+        + '<td class="' + stCls + '">' + esc(j.status) + '</td>'
+        + '<td style="white-space:normal;max-width:260px">' + esc(j.input) + ' -> ' + esc(j.output) + '</td>'
+        + '<td style="white-space:normal;max-width:320px">' + esc(met) + '</td>'
+        + '<td class="num">' + (j.elapsed_secs > 0 ? j.elapsed_secs.toFixed(2) + 's' : '--') + '</td>'
+        + '</tr>';
+    }).join('');
+  }
+
+  function renderTrainJobs(jobs, loras) {
+    const tb = $('trainJobsTbody');
+    if (tb) {
+      const list = jobs || [];
+      if (!list.length) {
+        tb.innerHTML = '<tr><td colspan="7" class="empty">No training or distillation jobs run in this session yet.</td></tr>';
+      } else {
+        tb.innerHTML = list.map((j) => {
+          const stCls = j.status === 'done' ? 'c-mint' : j.status === 'error' ? 'c-rose' : 'c-ochre';
+          const cfgTxt = j.kind === 'lora'
+            ? ('r=' + j.rank + ' · a=' + j.alpha + ' · ep=' + j.epochs + ' · lr=' + j.lr)
+            : esc(j.dataset || 'distill');
+          let met = '--';
+          if (j.error) {
+            met = j.error;
+          } else if (j.result) {
+            const r = j.result;
+            if (j.kind === 'lora') {
+              met = 'loss ' + Number(r.initial_loss || 0).toFixed(4) + ' -> ' + Number(r.final_loss || 0).toFixed(4)
+                + ' · ppl ' + Number(r.initial_ppl || 0).toFixed(2) + ' -> ' + Number(r.final_ppl || 0).toFixed(2)
+                + ' · ' + Math.round(r.train_tok_s || 0) + ' tok/s';
+            } else {
+              met = (r.succeeded || 0) + '/' + (r.total_prompts || 0) + ' ok · ' + fmtNum(r.total_chars || 0) + ' chars';
+            }
+          } else if (j.status === 'running') {
+            met = 'running...';
+          }
+          return '<tr>'
+            + '<td class="c-ink">' + esc(j.id) + '</td>'
+            + '<td class="c-slate">' + esc(j.kind) + '</td>'
+            + '<td class="' + stCls + '">' + esc(j.status) + '</td>'
+            + '<td style="white-space:normal;max-width:260px">' + esc(j.model) + ' -> ' + esc(j.output) + '</td>'
+            + '<td>' + cfgTxt + '</td>'
+            + '<td style="white-space:normal;max-width:300px">' + esc(met) + '</td>'
+            + '<td class="num">' + (j.elapsed_secs > 0 ? j.elapsed_secs.toFixed(2) + 's' : '--') + '</td>'
+            + '</tr>';
+        }).join('');
+      }
+    }
+    const ltb = $('loraAdaptersTbody');
+    if (ltb && loras) {
+      ltb.innerHTML = loras.length ? loras.map((l) =>
+        '<tr>'
+        + '<td class="c-ink">' + esc(l.name) + '</td>'
+        + '<td class="c-mint">' + esc(l.kind) + '</td>'
+        + '<td style="white-space:normal;max-width:280px">' + esc(l.path) + '</td>'
+        + '<td class="num">' + esc(fmtBytes(l.size_bytes)) + '</td>'
+        + '</tr>'
+      ).join('') : '<tr><td colspan="4" class="empty">No .radlora or LoRA adapter files detected yet.</td></tr>';
+    }
+  }
+
+  async function refreshDojoJobs() {
+    try {
+      const res = await fetch('/api/ui/weightdojo/jobs', { headers: authHeaders() });
+      if (!res.ok) return;
+      const d = await res.json();
+      renderDojoJobs(d.jobs || []);
+    } catch (_) {}
+  }
+
+  async function refreshTrainJobs() {
+    try {
+      const res = await fetch('/api/ui/train/jobs', { headers: authHeaders() });
+      if (!res.ok) return;
+      const d = await res.json();
+      renderTrainJobs(d.jobs || [], d.loras || []);
+    } catch (_) {}
+  }
+
   function applySnapshot(snap) {
     state.snap = snap;
     renderTopAndHero(snap);
@@ -1257,6 +1406,8 @@
     renderHardware(snap);
     renderSettings(snap);
     renderLogs(snap);
+    if (snap.dojo_jobs) renderDojoJobs(snap.dojo_jobs);
+    if (snap.train_jobs) renderTrainJobs(snap.train_jobs, null);
     if (state.modelsData) renderLoadedPipelines(state.modelsData);
     drawAllCharts(snap);
     ensureMatrixLoop(snap);
@@ -2038,6 +2189,242 @@
         }
       });
     }
+
+    const syncDojoFmtUi = () => {
+      const isExl3 = !$('dojoFormat') || $('dojoFormat').value === 'exl3';
+      ['dojoCbWrap', 'dojoBitsWrap', 'dojoBeamWrap', 'dojoExpBitsWrap', 'dojoDenseBitsWrap', 'dojoHeadBitsWrap'].forEach((id) => {
+        if ($(id)) $(id).classList.toggle('hidden', !isExl3);
+      });
+    };
+    if ($('dojoFormat')) {
+      $('dojoFormat').addEventListener('change', syncDojoFmtUi);
+      syncDojoFmtUi();
+    }
+    if ($('btnDojoUseActive')) {
+      $('btnDojoUseActive').addEventListener('click', () => {
+        const mp = state.snap && state.snap.model && state.snap.model.path;
+        if (mp) {
+          $('dojoInput').value = mp;
+          if ($('dojoInspectPath') && !$('dojoInspectPath').value) $('dojoInspectPath').value = mp;
+          showToast('Loaded active model path');
+        } else {
+          showToast('No active model path available', 'warn');
+        }
+      });
+    }
+    if ($('btnDojoInspect')) {
+      $('btnDojoInspect').addEventListener('click', async () => {
+        const p = ($('dojoInspectPath').value || '').trim();
+        if (!p) {
+          showToast('Enter a model path to inspect', 'warn');
+          return;
+        }
+        const btn = $('btnDojoInspect');
+        btn.disabled = true;
+        $('dojoInspectOut').innerHTML = '<div class="empty">Inspecting tensors...</div>';
+        try {
+          const res = await fetch('/api/ui/weightdojo/inspect', {
+            method: 'POST',
+            headers: authHeaders({ 'Content-Type': 'application/json' }),
+            body: JSON.stringify({ path: p }),
+          });
+          const data = await res.json();
+          if (!res.ok || !data.ok) throw new Error(data.error || ('HTTP ' + res.status));
+          const r = data.report || {};
+          const cats = Object.entries(r.categories || {}).map(([k, v]) =>
+            '<div class="dojo-kv"><span>' + esc(k) + '</span><b>' + esc(v[0]) + ' · ' + esc(fmtBytes(v[1])) + '</b></div>'
+          ).join('');
+          const dtypes = Object.entries(r.dtype_hist || {}).map(([k, v]) => esc(k) + ': ' + esc(v)).join(' · ');
+          const cbs = Object.entries(r.codebooks || {}).map(([k, v]) => esc(k) + ': ' + esc(v)).join(' · ');
+          const bpws = Object.entries(r.bpw_hist || {}).map(([k, v]) => esc(k) + ': ' + esc(v)).join(' · ');
+          $('dojoInspectOut').innerHTML =
+            '<div class="dojo-kgrid">'
+            + '<div class="dojo-kv"><span>Container</span><b>' + esc(r.container || '--') + '</b></div>'
+            + '<div class="dojo-kv"><span>Arch</span><b>' + esc(r.architecture || '--') + '</b></div>'
+            + '<div class="dojo-kv"><span>Tensors</span><b>' + fmtNum(r.total_tensors || 0) + '</b></div>'
+            + '<div class="dojo-kv"><span>Total Size</span><b>' + esc(fmtBytes(r.total_bytes || 0)) + '</b></div>'
+            + '</div>'
+            + (cats ? '<div class="dojo-kgrid">' + cats + '</div>' : '')
+            + '<div><span class="c-dim">Dtypes: </span><span class="c-ink">' + (dtypes || '--') + '</span></div>'
+            + (r.exl3_matrices > 0
+              ? ('<div><span class="c-dim">EXL3 Matrices: </span><span class="c-mint">' + fmtNum(r.exl3_matrices) + '</span> · <span class="c-dim">Codebooks: </span>' + (cbs || '--') + ' · <span class="c-dim">Exact BPW: </span><span class="c-ink">' + (bpws || '--') + '</span></div>')
+              : '');
+          showToast('Inspection complete');
+        } catch (err) {
+          $('dojoInspectOut').innerHTML = '<div class="empty c-rose">Error: ' + esc(err.message) + '</div>';
+          showToast('Inspect failed: ' + err.message, 'err');
+        } finally {
+          btn.disabled = false;
+        }
+      });
+    }
+    if ($('dojoConvertForm')) {
+      $('dojoConvertForm').addEventListener('submit', async (ev) => {
+        ev.preventDefault();
+        const input = ($('dojoInput').value || '').trim();
+        const output = ($('dojoOutput').value || '').trim();
+        if (!input || !output) {
+          showToast('Source and output paths are required', 'warn');
+          return;
+        }
+        const body = {
+          input,
+          output,
+          format: $('dojoFormat').value,
+          codebook: $('dojoCodebook').value,
+          bits: parseFloat($('dojoBits').value) || 4.0,
+          beam: parseInt($('dojoBeam').value, 10) || 64,
+          adaptive_eb: $('dojoAdaptiveEb').checked,
+          only_overlay: $('dojoOnlyOverlay').checked,
+          threads: parseInt($('dojoThreads').value, 10) || 16,
+        };
+        const eb = parseFloat($('dojoExpertBits').value);
+        if (!isNaN(eb)) body.expert_bits = eb;
+        const db = parseFloat($('dojoDenseBits').value);
+        if (!isNaN(db)) body.dense_bits = db;
+        const hb = parseFloat($('dojoHeadBits').value);
+        if (!isNaN(hb)) body.head_bits = hb;
+        const ov = ($('dojoOverlay').value || '').trim();
+        if (ov) body.overlay_path = ov;
+        try {
+          const res = await fetch('/api/ui/weightdojo/convert', {
+            method: 'POST',
+            headers: authHeaders({ 'Content-Type': 'application/json' }),
+            body: JSON.stringify(body),
+          });
+          const data = await res.json();
+          if (!res.ok || !data.ok) throw new Error(data.error || ('HTTP ' + res.status));
+          showToast('Started WeightDojo job ' + (data.job && data.job.id ? data.job.id : ''));
+          refreshDojoJobs();
+        } catch (err) {
+          showToast('WeightDojo error: ' + err.message, 'err');
+        }
+      });
+    }
+    if ($('dojoVerifyForm')) {
+      $('dojoVerifyForm').addEventListener('submit', async (ev) => {
+        ev.preventDefault();
+        const ref_path = ($('dojoRefPath').value || '').trim();
+        const quant_path = ($('dojoQuantPath').value || '').trim();
+        if (!ref_path || !quant_path) {
+          showToast('Reference and quantized model paths are required', 'warn');
+          return;
+        }
+        try {
+          const res = await fetch('/api/ui/weightdojo/verify', {
+            method: 'POST',
+            headers: authHeaders({ 'Content-Type': 'application/json' }),
+            body: JSON.stringify({
+              ref_path,
+              quant_path,
+              max_tensors: parseInt($('dojoMaxTensors').value, 10) || 0,
+            }),
+          });
+          const data = await res.json();
+          if (!res.ok || !data.ok) throw new Error(data.error || ('HTTP ' + res.status));
+          showToast('Started verify job ' + (data.job && data.job.id ? data.job.id : ''));
+          refreshDojoJobs();
+        } catch (err) {
+          showToast('Verify error: ' + err.message, 'err');
+        }
+      });
+    }
+    if ($('btnRefreshDojo')) {
+      $('btnRefreshDojo').addEventListener('click', refreshDojoJobs);
+    }
+
+    if ($('btnTrainUseActive')) {
+      $('btnTrainUseActive').addEventListener('click', () => {
+        const mp = state.snap && state.snap.model && state.snap.model.path;
+        if (mp) {
+          $('trainModel').value = mp;
+          showToast('Loaded active model path');
+        } else {
+          showToast('No active model path available', 'warn');
+        }
+      });
+    }
+    if ($('trainLoraForm')) {
+      $('trainLoraForm').addEventListener('submit', async (ev) => {
+        ev.preventDefault();
+        const model = ($('trainModel').value || '').trim();
+        const output = ($('trainOutput').value || '').trim();
+        const dataset_path = ($('trainDataset').value || '').trim();
+        const inline_jsonl = ($('trainInlineJsonl').value || '').trim();
+        if (!model || !output || (!dataset_path && !inline_jsonl)) {
+          showToast('Model, output, and dataset path or inline JSONL are required', 'warn');
+          return;
+        }
+        const body = {
+          model,
+          output,
+          rank: parseInt($('trainRank').value, 10) || 16,
+          alpha: parseFloat($('trainAlpha').value) || 32.0,
+          epochs: parseInt($('trainEpochs').value, 10) || 12,
+          lr: parseFloat($('trainLr').value) || 0.0025,
+          max_seq_len: parseInt($('trainMaxSeq').value, 10) || 512,
+          ctx: parseInt($('trainCtx').value, 10) || 4096,
+        };
+        const tok = ($('trainTokenizer').value || '').trim();
+        if (tok) body.tokenizer = tok;
+        if (dataset_path) body.dataset_path = dataset_path;
+        if (inline_jsonl) body.inline_jsonl = inline_jsonl;
+        try {
+          const res = await fetch('/api/ui/train/lora', {
+            method: 'POST',
+            headers: authHeaders({ 'Content-Type': 'application/json' }),
+            body: JSON.stringify(body),
+          });
+          const data = await res.json();
+          if (!res.ok || !data.ok) throw new Error(data.error || ('HTTP ' + res.status));
+          showToast('Started LoRA training job ' + (data.job && data.job.id ? data.job.id : ''));
+          refreshTrainJobs();
+        } catch (err) {
+          showToast('LoRA training error: ' + err.message, 'err');
+        }
+      });
+    }
+    if ($('trainDistillForm')) {
+      $('trainDistillForm').addEventListener('submit', async (ev) => {
+        ev.preventDefault();
+        const endpoint = ($('distillEndpoint').value || '').trim();
+        const model = ($('distillModel').value || '').trim();
+        const output = ($('distillOutput').value || '').trim();
+        if (!endpoint || !model || !output) {
+          showToast('Endpoint, model, and output path are required', 'warn');
+          return;
+        }
+        const body = {
+          endpoint,
+          model,
+          output,
+          concurrency: parseInt($('distillConc').value, 10) || 4,
+          max_tokens: parseInt($('distillMaxTok').value, 10) || 512,
+          temperature: parseFloat($('distillTemp').value) || 0.0,
+          limit: parseInt($('distillLimit').value, 10) || 0,
+        };
+        const ak = ($('distillKey').value || '').trim();
+        if (ak) body.api_key = ak;
+        const ip = ($('distillPrompts').value || '').trim();
+        if (ip) body.inline_prompts = ip;
+        try {
+          const res = await fetch('/api/ui/train/distill', {
+            method: 'POST',
+            headers: authHeaders({ 'Content-Type': 'application/json' }),
+            body: JSON.stringify(body),
+          });
+          const data = await res.json();
+          if (!res.ok || !data.ok) throw new Error(data.error || ('HTTP ' + res.status));
+          showToast('Started distillation job ' + (data.job && data.job.id ? data.job.id : ''));
+          refreshTrainJobs();
+        } catch (err) {
+          showToast('Distillation error: ' + err.message, 'err');
+        }
+      });
+    }
+    if ($('btnRefreshTrain')) {
+      $('btnRefreshTrain').addEventListener('click', refreshTrainJobs);
+    }
   }
 
   async function init() {
@@ -2073,6 +2460,8 @@
       }
       applySnapshot(await sres.json());
       loadModels();
+      refreshDojoJobs();
+      refreshTrainJobs();
       connectSse();
     } catch (e) {
       $('sbTicker').textContent = 'connection error: ' + e.message;

@@ -76,6 +76,8 @@ struct Cli {
     #[arg(long)]
     tp_addr: Option<String>,
     #[arg(long)]
+    peer_host: Option<String>,
+    #[arg(long)]
     expert_top_p: Option<f32>,
     #[arg(long)]
     engram_host_rank: Option<usize>,
@@ -670,6 +672,26 @@ fn run_serve(cli: &Cli, mut comm: Tp2Comm) -> Result<()> {
 
     let ui_enabled = cli.ui || cli.ui_port.is_some();
     let ui_port = cli.ui_port.unwrap_or(3342);
+    let inferred_peer = cli.peer_host.clone().or_else(|| {
+        std::env::var("RAD_PEER_HOST").ok().filter(|s| !s.trim().is_empty())
+    }).or_else(|| {
+        if world_size > 1 {
+            cli.tp_addr.as_deref().and_then(|a| {
+                let ip = a.split(':').next()?;
+                let parts: Vec<&str> = ip.split('.').collect();
+                if parts.len() == 4 {
+                    if let Ok(last) = parts[3].parse::<u8>() {
+                        let peer_last = if last == 1 { 2 } else { 1 };
+                        return Some(format!("{}.{}.{}.{}", parts[0], parts[1], parts[2], peer_last));
+                    }
+                }
+                None
+            })
+        } else {
+            None
+        }
+    });
+    let ui_state = Arc::new(ui::Dsv41UiState::new(mtp_enabled, cli.max_ctx));
     let state = Arc::new(ServerState {
         model_name: cli.name.clone(),
         model_path: cli.model.display().to_string(),
@@ -680,14 +702,23 @@ fn run_serve(cli: &Cli, mut comm: Tp2Comm) -> Result<()> {
         max_ctx: cli.max_ctx,
         n_layers,
         world_size,
+        tp_addr: cli.tp_addr.clone(),
+        peer_host: inferred_peer,
+        started_unix: rad_http::now_unix(),
         vision_enabled,
         mtp_enabled,
         tokenizer: tok,
         metrics,
         job_tx,
+        ui_state,
     });
     let app = build_router(state.clone());
-    let ui_app = if ui_enabled { Some(ui::build_ui_router(state)) } else { None };
+    let ui_app = if ui_enabled {
+        ui::spawn_hw_poller(state.clone());
+        Some(ui::build_ui_router(state))
+    } else {
+        None
+    };
     let addr = format!("{}:{}", cli.host, cli.port);
     let ui_addr = format!("{}:{}", cli.ui_host, ui_port);
     let rt = tokio::runtime::Runtime::new()?;
