@@ -16,7 +16,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 pub const FLEET_UDP_PORT: u16 = 3349;
 const FLEET_MCAST_ADDR: Ipv4Addr = Ipv4Addr::new(239, 255, 77, 42);
-const PEER_STALE_SECS: u64 = 30;
+const PEER_STALE_SECS: u64 = 20;
 const BEACON_REPLAY_WINDOW_SECS: u64 = 45;
 
 fn now_unix() -> u64 {
@@ -276,7 +276,20 @@ impl FleetManager {
             } else {
                 (env_disc, env_route, false, true, None, Vec::new())
             };
-        let node_id = format!("rad-{}-{}", to_hex(&random_bytes(4)), api_port);
+        let fp_slug: String = pqc_fingerprint
+            .chars()
+            .filter(|c| c.is_ascii_alphanumeric())
+            .rev()
+            .take(12)
+            .collect::<String>()
+            .chars()
+            .rev()
+            .collect();
+        let node_id = if fp_slug.is_empty() {
+            format!("rad-{}-{api_port}", to_hex(&random_bytes(4)))
+        } else {
+            format!("rad-{fp_slug}-{api_port}")
+        };
         let mut peers = HashMap::new();
         for mp in &manual_peers {
             if let Some((host, port, _)) = parse_http_host_port(&mp.api_url) {
@@ -497,7 +510,49 @@ impl FleetManager {
             self.save_locked(&g);
         }
         self.probe_all_peers();
+        if let Ok(mut g) = self.inner.write() {
+            Self::dedup_peers_locked(&mut g);
+        }
         Ok(self.snapshot_json())
+    }
+
+    fn dedup_peers_locked(g: &mut FleetInner) {
+        let local_fp = g.local_info.pqc_fingerprint.clone();
+        let local_port = g.local_info.api_port;
+        let local_host = g.local_info.host.clone();
+        g.peers.retain(|_, p| {
+            let same_fp = !local_fp.is_empty() && !p.pqc_fingerprint.is_empty() && p.pqc_fingerprint == local_fp && p.api_port == local_port;
+            let same_hp = !local_host.is_empty() && p.host == local_host && p.api_port == local_port;
+            !(same_fp || same_hp)
+        });
+        let mut keys: Vec<String> = g.peers.keys().cloned().collect();
+        keys.sort_by(|a, b| {
+            let pa = &g.peers[a];
+            let pb = &g.peers[b];
+            let sa = if pa.source == "manual" { 0 } else { 1 };
+            let sb = if pb.source == "manual" { 0 } else { 1 };
+            sa.cmp(&sb).then_with(|| pb.last_seen_unix.cmp(&pa.last_seen_unix))
+        });
+        let mut seen_urls: Vec<String> = Vec::new();
+        let mut seen_fps: Vec<(String, u16)> = Vec::new();
+        let mut drop_ids: Vec<String> = Vec::new();
+        for k in keys {
+            let p = &g.peers[&k];
+            let dup_url = seen_urls.iter().any(|u| u.eq_ignore_ascii_case(&p.api_url));
+            let dup_fp = !p.pqc_fingerprint.is_empty()
+                && seen_fps.iter().any(|(fp, port)| fp == &p.pqc_fingerprint && *port == p.api_port);
+            if dup_url || dup_fp {
+                drop_ids.push(k);
+            } else {
+                seen_urls.push(p.api_url.clone());
+                if !p.pqc_fingerprint.is_empty() {
+                    seen_fps.push((p.pqc_fingerprint.clone(), p.api_port));
+                }
+            }
+        }
+        for id in drop_ids {
+            g.peers.remove(&id);
+        }
     }
 
     pub fn remove_peer(&self, id: &str) -> Result<Value, String> {
@@ -604,6 +659,7 @@ impl FleetManager {
                         existing.last_seen_unix = updated.last_seen_unix;
                     }
                 }
+                Self::dedup_peers_locked(&mut g);
             }
         }
     }
@@ -797,7 +853,18 @@ impl FleetManager {
                             } else {
                                 None
                             };
-                            if let Some(existing) = g.peers.values_mut().find(|p| p.api_url == api_url) {
+                            let is_self_fp = !pkt.pqc_fingerprint.is_empty()
+                                && pkt.pqc_fingerprint == g.local_info.pqc_fingerprint
+                                && pkt.api_port == g.local_info.api_port;
+                            if is_self_fp {
+                                continue;
+                            }
+                            if let Some(existing) = g.peers.values_mut().find(|p| {
+                                p.api_url == api_url
+                                    || (!pkt.pqc_fingerprint.is_empty()
+                                        && p.pqc_fingerprint == pkt.pqc_fingerprint
+                                        && p.api_port == pkt.api_port)
+                            }) {
                                 existing.status = "online".to_string();
                                 existing.backend = pkt.backend;
                                 existing.gpu_count = pkt.gpu_count;
@@ -846,14 +913,16 @@ impl FleetManager {
                                     },
                                 );
                             }
+                            Self::dedup_peers_locked(&mut g);
                         }
                     }
                     Err(_) => {
                         if let Ok(mut g) = rx_mgr.inner.write() {
                             let now = now_unix();
                             g.peers.retain(|_, p| {
-                                p.source == "manual" || now.saturating_sub(p.last_seen_unix) <= PEER_STALE_SECS * 4
+                                p.source == "manual" || now.saturating_sub(p.last_seen_unix) <= PEER_STALE_SECS
                             });
+                            Self::dedup_peers_locked(&mut g);
                         }
                     }
                 }

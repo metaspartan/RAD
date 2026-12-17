@@ -2013,7 +2013,7 @@ version = "0.89.0"
 
 [[package]]
 name = "rad-http"
-version = "0.54.7"
+version = "0.89.0"
 dependencies = [
  "axum",
  "serde",
