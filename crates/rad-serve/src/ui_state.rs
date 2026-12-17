@@ -467,10 +467,10 @@ pub(crate) struct UiTelemetry {
     pub(crate) started_at: Instant,
     pub(crate) started_unix: u64,
     pub(crate) model_path: String,
-    pub(crate) image_model_path: Option<String>,
-    pub(crate) audio_model_path: Option<String>,
-    pub(crate) video_model_path: Option<String>,
-    pub(crate) mesh3d_model_path: Option<String>,
+    active_image_path: RwLock<Option<String>>,
+    active_audio_path: RwLock<Option<String>>,
+    active_video_path: RwLock<Option<String>>,
+    active_mesh3d_path: RwLock<Option<String>>,
     pub(crate) models_dir: Option<PathBuf>,
     pub(crate) kv_cache_mode: String,
     pub(crate) arch_meta: ModelArchMeta,
@@ -554,10 +554,10 @@ impl UiTelemetry {
             started_at: Instant::now(),
             started_unix: now_secs(),
             model_path,
-            image_model_path,
-            audio_model_path,
-            video_model_path,
-            mesh3d_model_path,
+            active_image_path: RwLock::new(image_model_path),
+            active_audio_path: RwLock::new(audio_model_path),
+            active_video_path: RwLock::new(video_model_path),
+            active_mesh3d_path: RwLock::new(mesh3d_model_path),
             models_dir,
             kv_cache_mode,
             arch_meta,
@@ -2210,6 +2210,45 @@ impl UiTelemetry {
         (slots, image, hist, reqs, logs, summary)
     }
 
+    pub(crate) fn set_active_model_path(&self, target: &str, path: Option<String>) {
+        let slot = match target {
+            "image" => &self.active_image_path,
+            "audio" => &self.active_audio_path,
+            "video" => &self.active_video_path,
+            "3d" | "mesh3d" => &self.active_mesh3d_path,
+            _ => return,
+        };
+        if let Ok(mut g) = slot.write() {
+            *g = path;
+        }
+    }
+
+    pub(crate) fn active_model_path(&self, target: &str) -> Option<String> {
+        let slot = match target {
+            "image" => &self.active_image_path,
+            "audio" => &self.active_audio_path,
+            "video" => &self.active_video_path,
+            "3d" | "mesh3d" => &self.active_mesh3d_path,
+            _ => return None,
+        };
+        slot.read().ok().and_then(|g| g.clone())
+    }
+
+    pub(crate) fn wait_for_vram_clear(&self, timeout_ms: u64) {
+        let start = Instant::now();
+        while start.elapsed().as_millis() < timeout_ms as u128 {
+            if !self.is_llm_resident()
+                && !self.is_image_resident()
+                && !self.is_audio_resident()
+                && !self.is_video_resident()
+                && !self.is_mesh3d_resident()
+            {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(40));
+        }
+    }
+
     pub(crate) fn scan_local_models(&self) -> Vec<LocalModelEntry> {
         let mut out = Vec::new();
         let Some(ref dir) = self.models_dir else {
@@ -2219,52 +2258,103 @@ impl UiTelemetry {
             return out;
         };
         let active_llm = Path::new(&self.model_path);
-        let active_img = self.image_model_path.as_deref().map(Path::new);
-        let active_aud = self.audio_model_path.as_deref().map(Path::new);
-        let active_vid = self.video_model_path.as_deref().map(Path::new);
-        let active_3d = self.mesh3d_model_path.as_deref().map(Path::new);
+        let active_img_s = self.active_model_path("image");
+        let active_aud_s = self.active_model_path("audio");
+        let active_vid_s = self.active_model_path("video");
+        let active_3d_s = self.active_model_path("mesh3d");
+        let active_img = active_img_s.as_deref().map(Path::new);
+        let active_aud = active_aud_s.as_deref().map(Path::new);
+        let active_vid = active_vid_s.as_deref().map(Path::new);
+        let active_3d = active_3d_s.as_deref().map(Path::new);
         let mut entries: Vec<PathBuf> = rd.flatten().map(|e| e.path()).collect();
         entries.sort();
+        let mut expanded: Vec<(String, PathBuf, Option<&'static str>)> = Vec::new();
         for p in entries {
             let name = p
                 .file_name()
                 .and_then(|s| s.to_str())
                 .unwrap_or("")
                 .to_string();
-            if name.is_empty() || name.starts_with('.') {
+            if name.is_empty() || name.starts_with('.') || name.starts_with('_') {
                 continue;
             }
+            let low = name.to_ascii_lowercase();
+            if p.is_dir() && (low == "3d" || low == "audio" || low == "video" || low == "image") {
+                if let Ok(sub_rd) = std::fs::read_dir(&p) {
+                    let mut subs: Vec<PathBuf> = sub_rd.flatten().map(|e| e.path()).collect();
+                    subs.sort();
+                    let forced = match low.as_str() {
+                        "3d" => Some("3d"),
+                        "audio" => Some("audio"),
+                        "video" => Some("video"),
+                        "image" => Some("image"),
+                        _ => None,
+                    };
+                    let mut added_sub = false;
+                    for sp in subs {
+                        let sname = sp.file_name().and_then(|s| s.to_str()).unwrap_or("").to_string();
+                        if sname.is_empty() || sname.starts_with('.') {
+                            continue;
+                        }
+                        if sp.is_dir() && dir_weight_size(&sp) > 0 {
+                            expanded.push((format!("{name}/{sname}"), sp, forced));
+                            added_sub = true;
+                        }
+                    }
+                    if added_sub {
+                        continue;
+                    }
+                }
+            }
+            expanded.push((name, p, None));
+        }
+        for (name, p, forced_mod) in expanded {
             let lower = name.to_ascii_lowercase();
             let (kind, modality, size_bytes) = if p.is_dir() {
                 let sz = dir_weight_size(&p);
                 if sz == 0 {
                     continue;
                 }
-                let mod_str = if lower.contains("trellis")
+                let mod_str = if let Some(fm) = forced_mod {
+                    fm
+                } else if lower.contains("trellis")
                     || lower.contains("direct3d")
                     || lower.contains("mesh3d")
-                    || lower.contains("3d")
+                    || lower == "3d"
                 {
                     "3d"
                 } else if lower.contains("video")
                     || lower.contains("minimax-h3")
                     || lower.contains("wan2")
                     || lower.contains("ltx")
+                    || lower.contains("musetalk")
                 {
                     "video"
-                } else if lower.contains("voxcpm")
+                } else if lower.contains("audio")
+                    || lower.contains("voxcpm")
                     || lower.contains("tts")
                     || lower.contains("ace-music")
                     || lower.contains("music")
                     || lower.contains("yue")
+                    || lower.contains("kokoro")
+                    || lower.contains("chatterbox")
+                    || lower.contains("omnivoice")
+                    || lower.contains("heartmula")
+                    || lower.contains("diffrhythm")
+                    || lower.contains("magenta")
+                    || lower.contains("drama")
+                    || lower.contains("vibevoice")
                     || p.join("audiovae.pth").is_file()
                 {
                     "audio"
-                } else if lower.contains("dflash") || lower.contains("ubtree") || lower.contains("draft") {
+                } else if lower.contains("dflash") || lower.contains("ubtree") || lower.contains("draft") || lower.contains("lora") {
                     "drafter"
                 } else if lower.contains("flux")
                     || lower.contains("z-image")
                     || lower.contains("qwen-image")
+                    || lower.contains("krea")
+                    || lower.contains("moss-image")
+                    || lower.contains("sensenova")
                     || p.join("transformer").is_dir()
                 {
                     "image"
@@ -2287,11 +2377,15 @@ impl UiTelemetry {
                     continue;
                 }
                 let sz = std::fs::metadata(&p).map(|m| m.len()).unwrap_or(0);
-                let mod_str = if lower.contains("trellis") || lower.contains("direct3d") {
+                let mod_str = if let Some(fm) = forced_mod {
+                    fm
+                } else if lower.contains("trellis") || lower.contains("direct3d") {
                     "3d"
                 } else if lower.contains("minimax-h3") || lower.contains("wan2") || lower.contains("ltx") {
                     "video"
-                } else if lower.contains("flux") || lower.contains("z-image") {
+                } else if lower.contains("audio") || lower.contains("music") || lower.contains("tts") {
+                    "audio"
+                } else if lower.contains("flux") || lower.contains("z-image") || lower.contains("qwen-image") {
                     "image"
                 } else if lower.contains("dflash") || lower.contains("dspark") {
                     "drafter"

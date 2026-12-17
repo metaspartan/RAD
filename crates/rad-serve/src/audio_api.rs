@@ -72,7 +72,14 @@ pub(crate) fn spawn_audio_worker(
     let Some(ref apath) = opts.audio_model else {
         return Ok(None);
     };
-    let model_path = PathBuf::from(apath);
+    spawn_audio_worker_from_path(PathBuf::from(apath), ui, start_standby).map(Some)
+}
+
+pub(crate) fn spawn_audio_worker_from_path(
+    model_path: PathBuf,
+    ui: Arc<UiTelemetry>,
+    start_standby: bool,
+) -> anyhow::Result<AudioWorkerHandle> {
     let cfg = AudioConfig::detect_from_dir(&model_path)?;
     let arch = cfg.arch;
     let model_id = arch.id().to_string();
@@ -210,14 +217,19 @@ pub(crate) fn spawn_audio_worker(
             let sleep_ms = if pipe.is_some() { 25 } else { 200 };
             std::thread::sleep(Duration::from_millis(sleep_ms));
         }
+        if pipe.take().is_some() {
+            rad_core::clear_gpu_caches();
+            ui.set_audio_resident(false);
+            ui.release_vram_owner(3);
+        }
     });
     init_rx.recv().map_err(|_| anyhow::anyhow!("audio worker init channel dropped"))??;
-    Ok(Some(AudioWorkerHandle {
+    Ok(AudioWorkerHandle {
         tx,
         model_id,
         arch,
         cfg,
-    }))
+    })
 }
 
 pub(crate) fn run_audio_cli(opts: &CliOpts) -> anyhow::Result<()> {
@@ -400,10 +412,10 @@ pub(crate) async fn openai_audio_speech(
     if !st.security.check_api_headers(&headers) {
         return (StatusCode::UNAUTHORIZED, Json(serde_json::json!({"error": "unauthorized"}))).into_response();
     }
-    let Some(ref aw) = st.audio_worker else {
+    let Some(aw) = st.get_audio_worker() else {
         return (
             StatusCode::SERVICE_UNAVAILABLE,
-            Json(serde_json::json!({"error": "no audio model loaded (pass --audio-model <PATH|ALIAS>)"})),
+            Json(serde_json::json!({"error": "no audio model loaded (select one in Audio Studio or pass --audio-model)"})),
         )
             .into_response();
     };
@@ -493,10 +505,10 @@ pub(crate) async fn openai_audio_generations(
     if !st.security.check_api_headers(&headers) {
         return (StatusCode::UNAUTHORIZED, Json(serde_json::json!({"error": "unauthorized"}))).into_response();
     }
-    let Some(ref aw) = st.audio_worker else {
+    let Some(aw) = st.get_audio_worker() else {
         return (
             StatusCode::SERVICE_UNAVAILABLE,
-            Json(serde_json::json!({"error": "no audio model loaded (pass --audio-model <PATH|ALIAS>)"})),
+            Json(serde_json::json!({"error": "no audio model loaded (select one in Audio Studio or pass --audio-model)"})),
         )
             .into_response();
     };
@@ -597,7 +609,7 @@ pub(crate) async fn audio_voices_endpoint(
     if !st.security.check_api_headers(&headers) {
         return (StatusCode::UNAUTHORIZED, Json(serde_json::json!({"error": "unauthorized"}))).into_response();
     }
-    let Some(ref aw) = st.audio_worker else {
+    let Some(aw) = st.get_audio_worker() else {
         return (
             StatusCode::SERVICE_UNAVAILABLE,
             Json(serde_json::json!({"error": "no audio model loaded"})),

@@ -73,10 +73,10 @@ pub(crate) async fn health(State(st): State<Arc<AppState>>) -> Json<Health> {
         speculative_decoding: st.spec_enabled,
         spec_mode: st.spec_mode,
         vision_enabled: st.vision_enabled,
-        image_generation: st.image_worker.is_some(),
-        audio_generation: st.audio_worker.is_some(),
-        video_generation: st.video_worker.is_some(),
-        mesh3d_generation: st.mesh3d_worker.is_some(),
+        image_generation: st.get_image_worker().is_some(),
+        audio_generation: st.get_audio_worker().is_some(),
+        video_generation: st.get_video_worker().is_some(),
+        mesh3d_generation: st.get_mesh3d_worker().is_some(),
         mflashkv_enabled: mf.enabled,
         mflashkv_backend: mf.backend,
         mmproj_detected: st.mmproj_path.is_some(),
@@ -252,7 +252,7 @@ pub(crate) async fn models(State(st): State<Arc<AppState>>, headers: HeaderMap) 
             }
         }));
     }
-    if let Some(ref iw) = st.image_worker {
+    if let Some(iw) = st.get_image_worker() {
         for id in iw.model_ids() {
             list.push(json!({
                 "id": id,
@@ -266,7 +266,7 @@ pub(crate) async fn models(State(st): State<Arc<AppState>>, headers: HeaderMap) 
             }));
         }
     }
-    if let Some(ref aw) = st.audio_worker {
+    if let Some(aw) = st.get_audio_worker() {
         list.push(json!({
             "id": aw.model_id,
             "object": "model",

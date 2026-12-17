@@ -49,10 +49,25 @@ pub(crate) fn spawn_mesh3d_worker(
     let Some(ref mpath) = opts.mesh3d_model else {
         return Ok(None);
     };
-    let model_path = PathBuf::from(mpath);
-    let dino_path = opts.mesh3d_dino.as_ref().map(PathBuf::from);
-    let vae_path = opts.vae.as_ref().map(PathBuf::from);
-    let prefer_q4 = opts.prefer_q4;
+    spawn_mesh3d_worker_from_path(
+        PathBuf::from(mpath),
+        opts.mesh3d_dino.as_ref().map(PathBuf::from),
+        opts.vae.as_ref().map(PathBuf::from),
+        opts.prefer_q4,
+        ui,
+        start_standby,
+    )
+    .map(Some)
+}
+
+pub(crate) fn spawn_mesh3d_worker_from_path(
+    model_path: PathBuf,
+    dino_path: Option<PathBuf>,
+    vae_path: Option<PathBuf>,
+    prefer_q4: bool,
+    ui: Arc<UiTelemetry>,
+    start_standby: bool,
+) -> anyhow::Result<Mesh3DWorkerHandle> {
     let init_label = infer_mesh3d_label(&model_path);
     let (tx, mut rx) = mpsc::unbounded_channel::<Mesh3DJob>();
     let (init_tx, init_rx) = std::sync::mpsc::channel::<anyhow::Result<String>>();
@@ -218,15 +233,20 @@ pub(crate) fn spawn_mesh3d_worker(
             let sleep_ms = if pipe.is_some() { 25 } else { 200 };
             std::thread::sleep(Duration::from_millis(sleep_ms));
         }
+        if pipe.take().is_some() {
+            rad_core::clear_gpu_caches();
+            ui.set_mesh3d_resident(false);
+            ui.release_vram_owner(5);
+        }
     });
     let model_id = init_rx
         .recv()
         .map_err(|_| anyhow::anyhow!("3D worker exited during init"))??;
-    Ok(Some(Mesh3DWorkerHandle {
+    Ok(Mesh3DWorkerHandle {
         tx,
         model_id,
         cache: Arc::new(Mutex::new(HashMap::new())),
-    }))
+    })
 }
 
 pub(crate) fn run_mesh3d_cli(opts: &CliOpts) -> anyhow::Result<()> {
@@ -296,10 +316,10 @@ pub(crate) async fn openai_3d_generations(
     State(st): State<Arc<AppState>>,
     Json(body): Json<Mesh3DHttpReq>,
 ) -> impl IntoResponse {
-    let Some(ref mw) = st.mesh3d_worker else {
+    let Some(mw) = st.get_mesh3d_worker() else {
         return (
             StatusCode::SERVICE_UNAVAILABLE,
-            Json(serde_json::json!({"error": "no 3D model loaded (pass --mesh3d-model <PATH>)"})),
+            Json(serde_json::json!({"error": "no 3D model loaded (select one in 3D tab or pass --mesh3d-model)"})),
         )
             .into_response();
     };
@@ -409,7 +429,7 @@ pub(crate) async fn view_3d_mesh(
     State(st): State<Arc<AppState>>,
     AxPath(id): AxPath<String>,
 ) -> impl IntoResponse {
-    let Some(ref mw) = st.mesh3d_worker else {
+    let Some(mw) = st.get_mesh3d_worker() else {
         return (StatusCode::NOT_FOUND, "no 3D worker").into_response();
     };
     if let Ok(guard) = mw.cache.lock() {

@@ -330,10 +330,11 @@ pub(crate) fn compute_prefix_hash(tokens: &[i32]) -> u64 {
 
 pub(crate) struct AppState {
     pub(crate) workers: Vec<WorkerHandle>,
-    pub(crate) image_worker: Option<Arc<crate::image_api::ImageWorker>>,
-    pub(crate) video_worker: Option<crate::video_cluster::VideoWorkerHandle>,
-    pub(crate) mesh3d_worker: Option<crate::mesh3d_api::Mesh3DWorkerHandle>,
-    pub(crate) audio_worker: Option<crate::audio_api::AudioWorkerHandle>,
+    pub(crate) image_worker: std::sync::RwLock<Option<Arc<crate::image_api::ImageWorker>>>,
+    pub(crate) video_worker: std::sync::RwLock<Option<crate::video_cluster::VideoWorkerHandle>>,
+    pub(crate) mesh3d_worker: std::sync::RwLock<Option<crate::mesh3d_api::Mesh3DWorkerHandle>>,
+    pub(crate) audio_worker: std::sync::RwLock<Option<crate::audio_api::AudioWorkerHandle>>,
+    pub(crate) prefer_q4: bool,
     pub(crate) cluster: Option<Arc<rad_cluster::ClusterRuntime>>,
     pub(crate) arch_kind: rad_core::ArchKind,
     pub(crate) model_name: String,
@@ -359,6 +360,46 @@ pub(crate) struct AppState {
 }
 
 impl AppState {
+    pub(crate) fn get_image_worker(&self) -> Option<Arc<crate::image_api::ImageWorker>> {
+        self.image_worker.read().ok().and_then(|g| g.clone())
+    }
+
+    pub(crate) fn get_audio_worker(&self) -> Option<crate::audio_api::AudioWorkerHandle> {
+        self.audio_worker.read().ok().and_then(|g| g.clone())
+    }
+
+    pub(crate) fn get_video_worker(&self) -> Option<crate::video_cluster::VideoWorkerHandle> {
+        self.video_worker.read().ok().and_then(|g| g.clone())
+    }
+
+    pub(crate) fn get_mesh3d_worker(&self) -> Option<crate::mesh3d_api::Mesh3DWorkerHandle> {
+        self.mesh3d_worker.read().ok().and_then(|g| g.clone())
+    }
+
+    pub(crate) fn set_image_worker(&self, w: Option<Arc<crate::image_api::ImageWorker>>) {
+        if let Ok(mut g) = self.image_worker.write() {
+            *g = w;
+        }
+    }
+
+    pub(crate) fn set_audio_worker(&self, w: Option<crate::audio_api::AudioWorkerHandle>) {
+        if let Ok(mut g) = self.audio_worker.write() {
+            *g = w;
+        }
+    }
+
+    pub(crate) fn set_video_worker(&self, w: Option<crate::video_cluster::VideoWorkerHandle>) {
+        if let Ok(mut g) = self.video_worker.write() {
+            *g = w;
+        }
+    }
+
+    pub(crate) fn set_mesh3d_worker(&self, w: Option<crate::mesh3d_api::Mesh3DWorkerHandle>) {
+        if let Ok(mut g) = self.mesh3d_worker.write() {
+            *g = w;
+        }
+    }
+
     pub(crate) fn dispatch(&self, job: GenJob) -> Result<Arc<AtomicU64>, ()> {
         if self.workers.is_empty() {
             return Err(());

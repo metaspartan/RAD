@@ -1766,6 +1766,29 @@ textarea:focus, input:focus, select:focus {
 .dojo-kv b { color: var(--ink); font-weight: 500; }
 .cluster-role { font-family: var(--mono); font-size: 10.5px; padding: 2px 7px; border-radius: 3px; border: 1px solid var(--line-hi); color: var(--mint); background: rgba(46, 230, 166, 0.08); }
 .cluster-link { font-family: var(--mono); font-size: 11px; color: var(--slate); }
+.model-picker-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+  padding: 8px 10px;
+  background: var(--bg-2);
+  border: 1px solid var(--line);
+  border-radius: 4px;
+}
+.model-sel {
+  flex: 1;
+  min-width: 200px;
+  max-width: 100%;
+  font-family: var(--mono);
+  font-size: 12px;
+}
+.act-btns {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  justify-content: flex-end;
+}
 
 @media (max-width: 1120px) {
   .hero { grid-template-columns: 1fr; gap: 22px; }

@@ -123,6 +123,53 @@ pub(crate) fn run_lipsync_cli(opts: &CliOpts) -> anyhow::Result<()> {
     Ok(())
 }
 
+fn resolve_video_aux_paths_bare(dit_p: &Path) -> (std::path::PathBuf, Option<std::path::PathBuf>, Option<std::path::PathBuf>) {
+    let base = if dit_p.is_dir() { dit_p } else { dit_p.parent().unwrap_or(Path::new(".")) };
+    let vae_p = if base.join("vae").is_dir() {
+        base.join("vae")
+    } else if base.join("Wan2.2_VAE.pth").is_file() {
+        base.join("Wan2.2_VAE.pth")
+    } else if let Some(found) = std::fs::read_dir(base).ok().and_then(|rd| {
+        rd.flatten().map(|e| e.path()).find(|p| {
+            let n = p.file_name().and_then(|s| s.to_str()).unwrap_or("").to_ascii_lowercase();
+            p.is_file() && n.ends_with(".safetensors") && n.contains("vae") && !n.contains("audio")
+        })
+    }) {
+        found
+    } else {
+        dit_p.to_path_buf()
+    };
+    let te_p = if base.join("text_encoder").is_dir() {
+        Some(base.join("text_encoder"))
+    } else {
+        std::fs::read_dir(base).ok().and_then(|rd| {
+            rd.flatten().map(|e| e.path()).find(|p| {
+                let n = p.file_name().and_then(|s| s.to_str()).unwrap_or("").to_ascii_lowercase();
+                p.is_file() && (n.ends_with(".gguf") || n.ends_with(".safetensors"))
+                    && (n.contains("umt5") || n.contains("t5") || n.contains("gemma") || n.contains("qwen"))
+            })
+        })
+    };
+    let tok_p = [
+        base.join("tokenizer/tokenizer.json"),
+        base.join("text_encoder/tokenizer.json"),
+        base.join("tokenizer.json"),
+    ]
+    .into_iter()
+    .find(|p| p.is_file());
+    (vae_p, te_p, tok_p)
+}
+
+pub(crate) fn spawn_video_worker_from_path(
+    dit_p: PathBuf,
+    prefer_q4: bool,
+    ui: Arc<UiTelemetry>,
+    start_standby: bool,
+) -> anyhow::Result<VideoWorkerHandle> {
+    let (vae_p, te_p, tok_p) = resolve_video_aux_paths_bare(&dit_p);
+    spawn_video_worker_inner(dit_p, vae_p, None, te_p, tok_p, prefer_q4, true, None, None, ui, start_standby)
+}
+
 pub(crate) fn spawn_video_worker(
     opts: &CliOpts,
     ui: Arc<UiTelemetry>,
@@ -134,10 +181,36 @@ pub(crate) fn spawn_video_worker(
     let dit_p = PathBuf::from(vpath);
     let (vae_p, te_p, tok_p) = resolve_video_aux_paths(&dit_p, opts);
     let audio_vae_p = opts.audio_vae.as_ref().map(PathBuf::from);
-    let prefer_q4 = opts.prefer_q4;
-    let video_turbo = opts.video_turbo;
-    let steps = opts.steps;
-    let lora = opts.lora.clone();
+    spawn_video_worker_inner(
+        dit_p,
+        vae_p,
+        audio_vae_p,
+        te_p,
+        tok_p,
+        opts.prefer_q4,
+        opts.video_turbo,
+        opts.steps,
+        opts.lora.clone(),
+        ui,
+        start_standby,
+    )
+    .map(Some)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn spawn_video_worker_inner(
+    dit_p: PathBuf,
+    vae_p: PathBuf,
+    audio_vae_p: Option<PathBuf>,
+    te_p: Option<PathBuf>,
+    tok_p: Option<PathBuf>,
+    prefer_q4: bool,
+    video_turbo: bool,
+    steps: Option<usize>,
+    lora: Option<String>,
+    ui: Arc<UiTelemetry>,
+    start_standby: bool,
+) -> anyhow::Result<VideoWorkerHandle> {
     let init_label = detect_video_arch(&dit_p)
         .map(|a| format!("{a:?}/{}", if video_turbo { "turbo" } else { "full" }))
         .unwrap_or_else(|_| "Video".to_string());
@@ -322,11 +395,16 @@ pub(crate) fn spawn_video_worker(
             let sleep_ms = if pipe.is_some() { 25 } else { 200 };
             std::thread::sleep(Duration::from_millis(sleep_ms));
         }
+        if pipe.take().is_some() {
+            rad_core::clear_gpu_caches();
+            ui.set_video_resident(false);
+            ui.release_vram_owner(4);
+        }
     });
     let model_id = init_rx
         .recv()
         .map_err(|_| anyhow::anyhow!("video worker exited during init"))??;
-    Ok(Some(VideoWorkerHandle { tx, model_id }))
+    Ok(VideoWorkerHandle { tx, model_id })
 }
 
 pub(crate) fn run_video_cli(opts: &CliOpts) -> anyhow::Result<()> {
@@ -434,10 +512,10 @@ pub(crate) async fn openai_videos_generations(
     State(st): State<Arc<AppState>>,
     Json(body): Json<VideoGenHttpReq>,
 ) -> impl IntoResponse {
-    let Some(ref vw) = st.video_worker else {
+    let Some(vw) = st.get_video_worker() else {
         return (
             StatusCode::SERVICE_UNAVAILABLE,
-            Json(serde_json::json!({"error": "no video model loaded (pass --video-model <PATH>)"})),
+            Json(serde_json::json!({"error": "no video model loaded (select one in Video tab or pass --video-model)"})),
         )
             .into_response();
     };

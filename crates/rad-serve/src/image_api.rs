@@ -164,6 +164,25 @@ fn is_vram_oom_err(err: &anyhow::Error) -> bool {
 }
 
 impl ImageWorker {
+    pub(crate) fn spawn_from_path(
+        model_path: PathBuf,
+        prefer_q4: bool,
+        models_dir: Option<PathBuf>,
+        ui: Arc<UiTelemetry>,
+        start_standby: bool,
+    ) -> anyhow::Result<Arc<Self>> {
+        let target_arg = if model_path.is_dir() {
+            find_preferred_dit_in_dir(&model_path, prefer_q4).unwrap_or(model_path)
+        } else {
+            model_path
+        };
+        let target_str = target_arg
+            .to_str()
+            .ok_or_else(|| anyhow::anyhow!("invalid image model path"))?;
+        let (dit_p, vae_p, te_p, tok_p) = resolve_flux3_paths(target_str, None, None, None)?;
+        Self::spawn(dit_p, vae_p, te_p, tok_p, prefer_q4, None, start_standby, models_dir, ui)
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn spawn(
         dit_path: PathBuf,
@@ -211,14 +230,19 @@ impl ImageWorker {
                 let _ = init_tx.send(Ok(()));
                 None
             } else {
+                ui.set_image_loading(true);
+                let _ = ui.acquire_vram_owner(2, 180_000);
                 let s0 = &catalog[0];
                 match Flux3Pipeline::load_with_lora(&s0.dit_path, &s0.vae_path, &s0.te_path, &s0.tok_path, prefer_q4, lora_spec.as_deref()) {
                     Ok(p) => {
                         ui.set_image_model_id(s0.id.clone());
+                        ui.set_image_resident(true);
                         let _ = init_tx.send(Ok(()));
                         Some(p)
                     }
                     Err(e) => {
+                        ui.set_image_loading(false);
+                        ui.release_vram_owner(2);
                         let _ = init_tx.send(Err(e));
                         return;
                     }
@@ -340,10 +364,15 @@ impl ImageWorker {
                         ui.set_image_loading(false);
                     }
                 }
-                let sleep_ms = if pipe.is_some() { 25 } else { 200 };
-                std::thread::sleep(Duration::from_millis(sleep_ms));
-            }
-        });
+            let sleep_ms = if pipe.is_some() { 25 } else { 200 };
+            std::thread::sleep(Duration::from_millis(sleep_ms));
+        }
+        if pipe.take().is_some() {
+            rad_core::clear_gpu_caches();
+            ui.set_image_resident(false);
+            ui.release_vram_owner(2);
+        }
+    });
         init_rx.recv().map_err(|_| anyhow::anyhow!("image worker init channel dropped"))??;
         Ok(Arc::new(Self {
             model_id,
@@ -663,10 +692,10 @@ async fn openai_images_generations_inner(
     if !st.security.check_api_headers(&headers) {
         return (StatusCode::UNAUTHORIZED, Json(json!({"error": {"message": "invalid api key"}}))).into_response();
     }
-    let Some(ref worker) = st.image_worker else {
+    let Some(worker) = st.get_image_worker() else {
         return (
             StatusCode::SERVICE_UNAVAILABLE,
-            Json(json!({"error": {"message": "no image model loaded; start rad serve with --image-model"}})),
+            Json(json!({"error": {"message": "no image model loaded; select one in Studio or start rad serve with --image-model"}})),
         )
             .into_response();
     };
@@ -812,10 +841,10 @@ pub(crate) async fn fal_flux3_generate(
     if !st.security.check_api_headers(&headers) {
         return (StatusCode::UNAUTHORIZED, Json(json!({"error": "invalid api key"}))).into_response();
     }
-    let Some(ref worker) = st.image_worker else {
+    let Some(worker) = st.get_image_worker() else {
         return (
             StatusCode::SERVICE_UNAVAILABLE,
-            Json(json!({"error": "no image model loaded; start rad serve with --image-model"})),
+            Json(json!({"error": "no image model loaded; select one in Studio or pass --image-model"})),
         )
             .into_response();
     };
@@ -976,10 +1005,10 @@ pub(crate) async fn comfy_prompt(
     if !st.security.check_api_headers(&headers) {
         return (StatusCode::UNAUTHORIZED, Json(json!({"error": "invalid api key"}))).into_response();
     }
-    let Some(ref worker) = st.image_worker else {
+    let Some(worker) = st.get_image_worker() else {
         return (
             StatusCode::SERVICE_UNAVAILABLE,
-            Json(json!({"error": "no image model loaded; start rad serve with --image-model"})),
+            Json(json!({"error": "no image model loaded; select one in Studio or pass --image-model"})),
         )
             .into_response();
     };
@@ -1026,7 +1055,7 @@ pub(crate) async fn comfy_prompt(
 }
 
 pub(crate) async fn comfy_history_all(State(st): State<Arc<AppState>>) -> Response {
-    let Some(ref worker) = st.image_worker else {
+    let Some(worker) = st.get_image_worker() else {
         return Json(json!({})).into_response();
     };
     let map = worker.history.read().map(|g| g.clone()).unwrap_or_default();
@@ -1037,7 +1066,7 @@ pub(crate) async fn comfy_history_one(
     State(st): State<Arc<AppState>>,
     AxumPath(prompt_id): AxumPath<String>,
 ) -> Response {
-    let Some(ref worker) = st.image_worker else {
+    let Some(worker) = st.get_image_worker() else {
         return Json(json!({})).into_response();
     };
     if let Ok(g) = worker.history.read() {
@@ -1057,7 +1086,7 @@ pub(crate) async fn comfy_view(
     State(st): State<Arc<AppState>>,
     Query(q): Query<ComfyViewQuery>,
 ) -> Response {
-    let Some(ref worker) = st.image_worker else {
+    let Some(worker) = st.get_image_worker() else {
         return StatusCode::NOT_FOUND.into_response();
     };
     if let Ok(g) = worker.store.read() {
@@ -1073,7 +1102,7 @@ pub(crate) async fn comfy_view(
 }
 
 pub(crate) async fn comfy_object_info(State(st): State<Arc<AppState>>) -> Response {
-    let loaded = st.image_worker.as_ref().map(|w| w.model_id.as_str()).unwrap_or("none");
+    let loaded = st.get_image_worker().map(|w| w.model_id.clone()).unwrap_or_else(|| "none".to_string());
     Json(json!({
         "RADFlux3Klein": {
             "input": {
@@ -1099,7 +1128,7 @@ pub(crate) async fn comfy_system_stats(State(st): State<Arc<AppState>>) -> Respo
         "system": {
             "os": std::env::consts::OS,
             "rad_version": env!("CARGO_PKG_VERSION"),
-            "image_model": st.image_worker.as_ref().map(|w| w.model_id.as_str()),
+            "image_model": st.get_image_worker().map(|w| w.model_id.clone()),
         }
     }))
     .into_response()

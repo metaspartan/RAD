@@ -23,15 +23,15 @@ use serde::Deserialize;
 use serde_json::json;
 use tokio::sync::mpsc;
 use tokio_stream::wrappers::UnboundedReceiverStream;
-use crate::audio_api::{openai_audio_generations, openai_audio_speech};
+use crate::audio_api::{openai_audio_generations, openai_audio_speech, spawn_audio_worker_from_path};
 use crate::handlers::{chat_completions, cors_and_req_id, health, models};
-use crate::image_api::{comfy_view, openai_images_edits, openai_images_generations};
-use crate::mesh3d_api::{openai_3d_generations, view_3d_mesh};
+use crate::image_api::{comfy_view, openai_images_edits, openai_images_generations, ImageWorker};
+use crate::mesh3d_api::{openai_3d_generations, spawn_mesh3d_worker_from_path, view_3d_mesh};
 use crate::models_hub::MODEL_REGISTRY;
 use crate::resolve_sibling;
 use crate::types::AppState;
 use crate::ui_state::UiRuntimeSettings;
-use crate::video_cluster::openai_videos_generations;
+use crate::video_cluster::{openai_videos_generations, spawn_video_worker_from_path};
 
 const UI_HTML: &str = include_str!("../assets/ui/index.html");
 const UI_CSS: &str = include_str!("../assets/ui/app.css");
@@ -103,12 +103,12 @@ async fn ui_bootstrap(State(st): State<Arc<AppState>>) -> impl IntoResponse {
         "require_api_key": st.security.require_api_key(),
         "model_name": st.model_name,
         "llm_loaded": !st.workers.is_empty(),
-        "image_model": st.image_worker.as_ref().map(|w| w.model_id.clone()),
-        "audio_model": st.audio_worker.as_ref().map(|w| w.model_id.clone()),
-        "video_loaded": st.video_worker.is_some(),
-        "video_model": st.video_worker.as_ref().map(|w| w.model_id.clone()),
-        "mesh3d_loaded": st.mesh3d_worker.is_some(),
-        "mesh3d_model": st.mesh3d_worker.as_ref().map(|w| w.model_id.clone()),
+        "image_model": st.get_image_worker().map(|w| w.model_id.clone()),
+        "audio_model": st.get_audio_worker().map(|w| w.model_id.clone()),
+        "video_loaded": st.get_video_worker().is_some(),
+        "video_model": st.get_video_worker().map(|w| w.model_id.clone()),
+        "mesh3d_loaded": st.get_mesh3d_worker().is_some(),
+        "mesh3d_model": st.get_mesh3d_worker().map(|w| w.model_id.clone()),
         "vision_enabled": st.vision_enabled,
         "spec_enabled": st.spec_enabled,
         "spec_mode": st.spec_mode,
@@ -206,14 +206,14 @@ fn build_snapshot_json(st: &AppState, do_tick: bool) -> serde_json::Value {
             "name": st.model_name,
             "path": st.ui.model_path,
             "llm_loaded": !st.workers.is_empty(),
-            "image_model": st.image_worker.as_ref().map(|w| w.model_id.clone()),
-            "image_model_path": st.ui.image_model_path,
-            "audio_model": st.audio_worker.as_ref().map(|w| w.model_id.clone()),
-            "audio_model_path": st.ui.audio_model_path,
-            "video_model": st.video_worker.as_ref().map(|w| w.model_id.clone()),
-            "video_model_path": st.ui.video_model_path,
-            "mesh3d_model": st.mesh3d_worker.as_ref().map(|w| w.model_id.clone()),
-            "mesh3d_model_path": st.ui.mesh3d_model_path,
+            "image_model": st.get_image_worker().map(|w| w.model_id.clone()),
+            "image_model_path": st.ui.active_model_path("image"),
+            "audio_model": st.get_audio_worker().map(|w| w.model_id.clone()),
+            "audio_model_path": st.ui.active_model_path("audio"),
+            "video_model": st.get_video_worker().map(|w| w.model_id.clone()),
+            "video_model_path": st.ui.active_model_path("video"),
+            "mesh3d_model": st.get_mesh3d_worker().map(|w| w.model_id.clone()),
+            "mesh3d_model_path": st.ui.active_model_path("mesh3d"),
             "spec_enabled": st.spec_enabled,
             "spec_mode": st.spec_mode,
             "vision_enabled": st.vision_enabled,
@@ -352,28 +352,28 @@ async fn ui_models(
             } else {
                 None
             },
-            "image": st.image_worker.as_ref().map(|w| json!({
+            "image": st.get_image_worker().map(|w| json!({
                 "name": w.model_id,
-                "path": st.ui.image_model_path,
+                "path": st.ui.active_model_path("image"),
                 "resident": st.ui.is_image_resident(),
                 "loading": st.ui.is_image_loading(),
             })),
-            "audio": st.audio_worker.as_ref().map(|w| json!({
+            "audio": st.get_audio_worker().map(|w| json!({
                 "name": w.model_id,
-                "path": st.ui.audio_model_path,
+                "path": st.ui.active_model_path("audio"),
                 "sample_rate": w.cfg.sample_rate,
                 "resident": st.ui.is_audio_resident(),
                 "loading": st.ui.is_audio_loading(),
             })),
-            "video": st.video_worker.as_ref().map(|w| json!({
+            "video": st.get_video_worker().map(|w| json!({
                 "name": w.model_id,
-                "path": st.ui.video_model_path,
+                "path": st.ui.active_model_path("video"),
                 "resident": st.ui.is_video_resident(),
                 "loading": st.ui.is_video_loading(),
             })),
-            "mesh3d": st.mesh3d_worker.as_ref().map(|w| json!({
+            "mesh3d": st.get_mesh3d_worker().map(|w| json!({
                 "name": w.model_id,
-                "path": st.ui.mesh3d_model_path,
+                "path": st.ui.active_model_path("mesh3d"),
                 "resident": st.ui.is_mesh3d_resident(),
                 "loading": st.ui.is_mesh3d_loading(),
             })),
@@ -420,6 +420,192 @@ async fn ui_model_unload(
             Json(json!({"ok": true, "target": "mesh3d", "action": "unload"})).into_response()
         }
         _ => (StatusCode::BAD_REQUEST, Json(json!({"error": "invalid target"}))).into_response(),
+    }
+}
+
+#[derive(Deserialize)]
+struct ModelSwitchReq {
+    target: String,
+    path: String,
+    #[serde(default = "default_true")]
+    unload_others: bool,
+}
+
+fn validate_local_model_path(st: &AppState, raw: &str) -> Result<PathBuf, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err("missing model path".to_string());
+    }
+    let candidate = PathBuf::from(trimmed);
+    if !candidate.exists() {
+        return Err(format!("model path does not exist: {trimmed}"));
+    }
+    let canon = std::fs::canonicalize(&candidate).map_err(|e| format!("invalid path: {e}"))?;
+    let mut allowed = false;
+    if let Some(ref root) = st.ui.models_dir {
+        if let Ok(root_c) = std::fs::canonicalize(root) {
+            if canon.starts_with(&root_c) {
+                allowed = true;
+            }
+        }
+    }
+    if !allowed {
+        for item in st.ui.scan_local_models() {
+            if let Ok(item_c) = std::fs::canonicalize(&item.path) {
+                if item_c == canon {
+                    allowed = true;
+                    break;
+                }
+            }
+        }
+    }
+    if !allowed {
+        for cur in [
+            st.ui.active_model_path("image"),
+            st.ui.active_model_path("audio"),
+            st.ui.active_model_path("video"),
+            st.ui.active_model_path("mesh3d"),
+        ]
+        .into_iter()
+        .flatten()
+        {
+            if let Ok(cur_c) = std::fs::canonicalize(&cur) {
+                if cur_c == canon {
+                    allowed = true;
+                    break;
+                }
+            }
+        }
+    }
+    if !allowed {
+        return Err("model path is outside configured models directory".to_string());
+    }
+    Ok(canon)
+}
+
+async fn ui_model_switch(
+    State(st): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Query(q): Query<UiAuthQuery>,
+    Json(req): Json<ModelSwitchReq>,
+) -> Response {
+    if !check_ui_auth(&headers, q.api_key.as_deref(), &st) {
+        return (StatusCode::UNAUTHORIZED, Json(json!({"error": "unauthorized"}))).into_response();
+    }
+    let target_norm = match req.target.to_ascii_lowercase().as_str() {
+        "image" => "image",
+        "audio" => "audio",
+        "video" => "video",
+        "3d" | "mesh3d" => "mesh3d",
+        _ => {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(json!({"ok": false, "error": "unsupported switch target (use image, audio, video, or mesh3d)"})),
+            )
+                .into_response();
+        }
+    };
+    let model_path = match validate_local_model_path(&st, &req.path) {
+        Ok(p) => p,
+        Err(e) => return (StatusCode::BAD_REQUEST, Json(json!({"ok": false, "error": e}))).into_response(),
+    };
+    let unload_others = req.unload_others;
+    let st_bg = st.clone();
+    let res = tokio::task::spawn_blocking(move || -> anyhow::Result<(String, String)> {
+        st_bg.ui.set_vram_swap(true);
+        let path_str = model_path.to_string_lossy().into_owned();
+        if unload_others {
+            st_bg.ui.request_unload_all();
+            st_bg.ui.wait_for_vram_clear(6000);
+        }
+        match target_norm {
+            "image" => {
+                if st_bg.get_image_worker().is_some() {
+                    st_bg.set_image_worker(None);
+                    std::thread::sleep(Duration::from_millis(180));
+                }
+                let _ = st_bg.ui.take_image_unload();
+                let _ = st_bg.ui.take_image_load();
+                let w = ImageWorker::spawn_from_path(
+                    model_path,
+                    st_bg.prefer_q4,
+                    st_bg.ui.models_dir.clone(),
+                    st_bg.ui.clone(),
+                    false,
+                )?;
+                let id = w.model_id.clone();
+                st_bg.set_image_worker(Some(w));
+                st_bg.ui.set_active_model_path("image", Some(path_str.clone()));
+                st_bg.ui.push_log("info", "memory", format!("Switched active image model to {id}"));
+                Ok((id, path_str))
+            }
+            "audio" => {
+                if st_bg.get_audio_worker().is_some() {
+                    st_bg.set_audio_worker(None);
+                    std::thread::sleep(Duration::from_millis(180));
+                }
+                let _ = st_bg.ui.take_audio_unload();
+                let _ = st_bg.ui.take_audio_load();
+                let w = spawn_audio_worker_from_path(model_path, st_bg.ui.clone(), false)?;
+                let id = w.model_id.clone();
+                st_bg.set_audio_worker(Some(w));
+                st_bg.ui.set_active_model_path("audio", Some(path_str.clone()));
+                st_bg.ui.push_log("info", "memory", format!("Switched active audio model to {id}"));
+                Ok((id, path_str))
+            }
+            "video" => {
+                if st_bg.get_video_worker().is_some() {
+                    st_bg.set_video_worker(None);
+                    std::thread::sleep(Duration::from_millis(180));
+                }
+                let _ = st_bg.ui.take_video_unload();
+                let _ = st_bg.ui.take_video_load();
+                let w = spawn_video_worker_from_path(model_path, st_bg.prefer_q4, st_bg.ui.clone(), false)?;
+                let id = w.model_id.clone();
+                st_bg.set_video_worker(Some(w));
+                st_bg.ui.set_active_model_path("video", Some(path_str.clone()));
+                st_bg.ui.push_log("info", "memory", format!("Switched active video model to {id}"));
+                Ok((id, path_str))
+            }
+            "mesh3d" => {
+                if st_bg.get_mesh3d_worker().is_some() {
+                    st_bg.set_mesh3d_worker(None);
+                    std::thread::sleep(Duration::from_millis(180));
+                }
+                let _ = st_bg.ui.take_mesh3d_unload();
+                let _ = st_bg.ui.take_mesh3d_load();
+                let w = spawn_mesh3d_worker_from_path(
+                    model_path,
+                    None,
+                    None,
+                    st_bg.prefer_q4,
+                    st_bg.ui.clone(),
+                    false,
+                )?;
+                let id = w.model_id.clone();
+                st_bg.set_mesh3d_worker(Some(w));
+                st_bg.ui.set_active_model_path("mesh3d", Some(path_str.clone()));
+                st_bg.ui.push_log("info", "memory", format!("Switched active 3D model to {id}"));
+                Ok((id, path_str))
+            }
+            _ => anyhow::bail!("unsupported target"),
+        }
+    })
+    .await;
+    match res {
+        Ok(Ok((model_id, path))) => Json(json!({
+            "ok": true,
+            "target": target_norm,
+            "model_id": model_id,
+            "path": path,
+            "resident": true,
+        }))
+        .into_response(),
+        Ok(Err(e)) => {
+            st.ui.push_log("error", "memory", format!("Model switch ({target_norm}) failed: {e:#}"));
+            (StatusCode::BAD_REQUEST, Json(json!({"ok": false, "error": format!("{e:#}")}))).into_response()
+        }
+        Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({"ok": false, "error": format!("{e}")}))).into_response(),
     }
 }
 
@@ -1063,16 +1249,16 @@ pub(crate) fn spawn_ui_sampler(st: Arc<AppState>) {
                 if !st.workers.is_empty() {
                     local_models.push(st.model_name.clone());
                 }
-                if let Some(ref iw) = st.image_worker {
+                if let Some(iw) = st.get_image_worker() {
                     local_models.push(iw.model_id.clone());
                 }
-                if let Some(ref aw) = st.audio_worker {
+                if let Some(aw) = st.get_audio_worker() {
                     local_models.push(aw.model_id.clone());
                 }
-                if let Some(ref vw) = st.video_worker {
+                if let Some(vw) = st.get_video_worker() {
                     local_models.push(vw.model_id.clone());
                 }
-                if let Some(ref m3) = st.mesh3d_worker {
+                if let Some(m3) = st.get_mesh3d_worker() {
                     local_models.push(m3.model_id.clone());
                 }
                 let (_, _, _, _, _, sum) = st.ui.snapshot_parts();
@@ -1962,6 +2148,7 @@ pub(crate) fn build_ui_router(state: Arc<AppState>) -> Router {
         .route("/api/ui/models/unload", post(ui_model_unload))
         .route("/api/ui/models/unload_all", post(ui_models_unload_all))
         .route("/api/ui/models/load", post(ui_model_load))
+        .route("/api/ui/models/switch", post(ui_model_switch))
         .route("/api/ui/settings", get(ui_get_settings).post(ui_post_settings))
         .route("/api/ui/settings/reset", post(ui_reset_settings))
         .route("/api/ui/diagnostics", get(ui_diagnostics))

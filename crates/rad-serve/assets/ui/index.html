@@ -238,11 +238,19 @@
 
         <div class="studio-pane">
           <div class="sec-head">
-            <span class="sec-title">FLUX.3 STUDIO</span>
-            <span class="sec-sub" id="fluxStudioMeta">Ready</span>
+            <span class="sec-title">IMAGE STUDIO</span>
+            <div class="pipe-hdr-ctrls">
+              <span class="sec-sub" id="fluxStudioMeta">Not loaded</span>
+              <button class="btn-line model-ctl hidden" id="btnImgLoadCtl" data-target="image" data-act="unload">Unload</button>
+            </div>
           </div>
           <div class="flux-bar">
-            <textarea id="fluxPrompt" rows="2" placeholder="Describe an image for FLUX.3 Klein..."></textarea>
+            <div class="model-picker-row">
+              <select id="imgModelSelect" class="inp-sel model-sel" title="Select local image model"></select>
+              <button class="btn-line" id="btnImgSwitch" type="button">Switch &amp; Load</button>
+              <label class="toggle toggle-sm" title="Unload LLM and other pipelines before loading to free GPU VRAM"><input id="imgAutoUnload" type="checkbox" checked><span class="toggle-track"><span class="toggle-thumb"></span></span><span class="toggle-lbl">Auto-unload</span></label>
+            </div>
+            <textarea id="fluxPrompt" rows="2" placeholder="Describe an image for FLUX.3 Klein, Z-Image, Qwen-Image..."></textarea>
             <div class="flux-opts">
               <select id="fluxSize" class="inp-sel">
                 <option value="1024x1024" selected>1024 x 1024</option>
@@ -279,6 +287,11 @@
             </div>
           </div>
           <div class="flux-form">
+            <div class="model-picker-row">
+              <select id="audioModelSelect" class="inp-sel model-sel" title="Select local audio or speech model"></select>
+              <button class="btn-line" id="btnAudioSwitch" type="button">Switch &amp; Load</button>
+              <label class="toggle toggle-sm" title="Unload LLM and other pipelines before loading to free GPU VRAM"><input id="audioAutoUnload" type="checkbox" checked><span class="toggle-track"><span class="toggle-thumb"></span></span><span class="toggle-lbl">Auto-unload</span></label>
+            </div>
             <div class="flux-row">
               <select id="audioMode" class="inp-sel">
                 <option value="generate" selected>Music / SFX (/v1/audio/generations)</option>
@@ -324,6 +337,11 @@
             </div>
           </div>
           <div class="flux-form">
+            <div class="model-picker-row">
+              <select id="videoModelSelect" class="inp-sel model-sel" title="Select local video model"></select>
+              <button class="btn-line" id="btnVideoSwitch" type="button">Switch &amp; Load</button>
+              <label class="toggle toggle-sm" title="Unload LLM and other pipelines before loading to free GPU VRAM"><input id="videoAutoUnload" type="checkbox" checked><span class="toggle-track"><span class="toggle-thumb"></span></span><span class="toggle-lbl">Auto-unload</span></label>
+            </div>
             <textarea id="videoPrompt" class="inp-area" rows="4" placeholder="Describe a cinematic shot for MiniMax-H3, Wan 2.2, or LTX-2.5..."></textarea>
             <div class="flux-row">
               <select id="videoSize" class="inp-sel">
@@ -371,6 +389,11 @@
             </div>
           </div>
           <div class="flux-form">
+            <div class="model-picker-row">
+              <select id="mesh3dModelSelect" class="inp-sel model-sel" title="Select local 3D generation model"></select>
+              <button class="btn-line" id="btn3dSwitch" type="button">Switch &amp; Load</button>
+              <label class="toggle toggle-sm" title="Unload LLM and other pipelines before loading to free GPU VRAM"><input id="mesh3dAutoUnload" type="checkbox" checked><span class="toggle-track"><span class="toggle-thumb"></span></span><span class="toggle-lbl">Auto-unload</span></label>
+            </div>
             <div class="drop3d" id="drop3dZone">
               <input id="mesh3dFile" type="file" accept="image/*">
               <img id="mesh3dRefPreview" class="hidden rad-ref3d" alt="3D reference">
@@ -455,7 +478,7 @@
                 <th>Format</th>
                 <th class="num">Size</th>
                 <th>State</th>
-                <th class="num">CLI</th>
+                <th class="num">Actions</th>
               </tr>
             </thead>
             <tbody id="localModelsTbody"></tbody>

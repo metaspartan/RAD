@@ -24,6 +24,7 @@
     chatAbort: null,
     fluxBusy: false,
     audioBusy: false,
+    switchingTarget: null,
     settingsDirty: false,
     matrixPhase: 0,
     hoverCol: -1,
@@ -183,7 +184,7 @@
       const target = btn.dataset.tab;
       document.querySelectorAll('.tab').forEach((t) => t.classList.toggle('active', t === btn));
       document.querySelectorAll('.panel').forEach((p) => p.classList.toggle('active', p.id === 'tab-' + target));
-      if (target === 'models' && !state.modelsData) {
+      if ((target === 'models' || target === 'studio' || target === 'audio' || target === 'video' || target === '3d') && !state.modelsData) {
         loadModels();
       }
       if (state.snap) {
@@ -698,6 +699,26 @@
       }
     }
 
+    if (m.image_model) {
+      if ($('imgPill')) $('imgPill').classList.remove('hidden');
+      if ($('imgName')) $('imgName').textContent = m.image_model;
+      const iLd = !!sum.image_loading;
+      const iRes = sum.image_resident === true;
+      if ($('fluxStudioMeta') && !state.fluxBusy) {
+        $('fluxStudioMeta').textContent = m.image_model + ' · ' + (iLd ? 'loading...' : (iRes ? 'resident' : 'standby'));
+      }
+      const iBtn = $('btnImgLoadCtl');
+      if (iBtn) {
+        iBtn.classList.remove('hidden');
+        iBtn.dataset.act = iRes ? 'unload' : 'load';
+        iBtn.textContent = iLd ? 'Loading...' : (iRes ? 'Unload' : 'Load');
+        iBtn.disabled = iLd;
+      }
+    } else {
+      if ($('fluxStudioMeta') && !state.fluxBusy) $('fluxStudioMeta').textContent = 'Not loaded';
+      if ($('btnImgLoadCtl')) $('btnImgLoadCtl').classList.add('hidden');
+    }
+
     if (m.audio_model && $('audioModelLabel')) {
       const aLd = !!sum.audio_loading;
       const aRes = sum.audio_resident === true;
@@ -709,10 +730,13 @@
         aBtn.textContent = aLd ? 'Loading...' : (aRes ? 'Unload' : 'Load');
         aBtn.disabled = aLd;
       }
+    } else {
+      if ($('audioModelLabel')) $('audioModelLabel').textContent = 'Not loaded';
+      if ($('btnAudioLoadCtl')) $('btnAudioLoadCtl').classList.add('hidden');
     }
     if (m.video_model && $('videoModelLabel')) {
       const vLd = !!sum.video_loading;
-      const vRes = sum.video_resident !== false;
+      const vRes = sum.video_resident === true;
       $('videoModelLabel').textContent = m.video_model + ' · ' + (vLd ? 'loading...' : (vRes ? 'resident' : 'standby'));
       const vBtn = $('btnVideoLoadCtl');
       if (vBtn) {
@@ -721,10 +745,13 @@
         vBtn.textContent = vLd ? 'Loading...' : (vRes ? 'Unload' : 'Load');
         vBtn.disabled = vLd;
       }
+    } else {
+      if ($('videoModelLabel')) $('videoModelLabel').textContent = 'Not loaded';
+      if ($('btnVideoLoadCtl')) $('btnVideoLoadCtl').classList.add('hidden');
     }
     if (m.mesh3d_model && $('mesh3dModelLabel')) {
       const mLd = !!sum.mesh3d_loading;
-      const mRes = sum.mesh3d_resident !== false;
+      const mRes = sum.mesh3d_resident === true;
       $('mesh3dModelLabel').textContent = m.mesh3d_model + ' · ' + (mLd ? 'loading...' : (mRes ? 'resident' : 'standby'));
       const mBtn = $('btn3dLoadCtl');
       if (mBtn) {
@@ -733,6 +760,9 @@
         mBtn.textContent = mLd ? 'Loading...' : (mRes ? 'Unload' : 'Load');
         mBtn.disabled = mLd;
       }
+    } else {
+      if ($('mesh3dModelLabel')) $('mesh3dModelLabel').textContent = 'Not loaded';
+      if ($('btn3dLoadCtl')) $('btn3dLoadCtl').classList.add('hidden');
     }
 
     const decDisp = phase === 'generating'
@@ -1416,15 +1446,146 @@
             : m.modality === 'audio'
               ? 'rad serve --audio-model "' + m.path + '" --ui'
               : 'rad serve -m "' + m.path + '" --ui';
+      const canHotSwitch = m.modality === 'image' || m.modality === 'audio' || m.modality === 'video' || m.modality === '3d';
+      const swTarget = m.modality === '3d' ? 'mesh3d' : m.modality;
+      const loadBtn = canHotSwitch
+        ? '<button class="btn-line switch-model-btn" data-target="' + esc(swTarget) + '" data-path="' + esc(m.path) + '" data-name="' + esc(m.name) + '">' + (m.active ? 'Reload' : 'Load') + '</button>'
+        : '';
       return '<tr>'
         + '<td class="c-ink">' + esc(m.name) + '</td>'
         + '<td class="' + cls + '">' + esc(m.modality) + '</td>'
         + '<td>' + esc(m.kind) + '</td>'
         + '<td class="num">' + esc(fmtBytes(m.size_bytes)) + '</td>'
         + '<td class="' + (m.active ? 'c-mint' : 'c-dim') + '">' + (m.active ? 'loaded' : 'on disk') + '</td>'
-        + '<td class="num"><button class="btn-line copy-cmd" data-cmd="' + esc(cmd) + '">Copy</button></td>'
+        + '<td class="num"><span class="act-btns">' + loadBtn + '<button class="btn-line copy-cmd" data-cmd="' + esc(cmd) + '">Copy</button></span></td>'
         + '</tr>';
     }).join('') : '<tr><td colspan="6" class="empty">No local models match the current filter.</td></tr>';
+  }
+
+  function isTtsAudioName(name) {
+    const low = String(name || '').toLowerCase();
+    return low.includes('kokoro') || low.includes('chatterbox') || low.includes('omnivoice') || low.includes('vibevoice') || low.includes('drama');
+  }
+
+  function syncAudioModeForModel(name) {
+    const sel = $('audioMode');
+    if (!sel || !name) return;
+    const want = isTtsAudioName(name) ? 'speech' : 'generate';
+    if (sel.value !== want) {
+      sel.value = want;
+      sel.dispatchEvent(new Event('change'));
+    }
+  }
+
+  function populateModelSelectors(data) {
+    const local = (data && data.local) || [];
+    const loaded = (data && data.loaded) || {};
+    const specs = [
+      { mod: 'image', loadedKey: 'image', selId: 'imgModelSelect', btnId: 'btnImgSwitch', label: 'image' },
+      { mod: 'audio', loadedKey: 'audio', selId: 'audioModelSelect', btnId: 'btnAudioSwitch', label: 'audio' },
+      { mod: 'video', loadedKey: 'video', selId: 'videoModelSelect', btnId: 'btnVideoSwitch', label: 'video' },
+      { mod: '3d', loadedKey: 'mesh3d', selId: 'mesh3dModelSelect', btnId: 'btn3dSwitch', label: '3D' },
+    ];
+    specs.forEach((sp) => {
+      const sel = $(sp.selId);
+      if (!sel) return;
+      const items = local.filter((m) => m.modality === sp.mod);
+      const prevVal = sel.value;
+      const activeObj = loaded[sp.loadedKey] || null;
+      const activePath = (activeObj && activeObj.path) || '';
+      if (!items.length && !activeObj) {
+        sel.innerHTML = '<option value="">No local ' + sp.label + ' models found in models dir</option>';
+        sel.disabled = true;
+        if ($(sp.btnId)) $(sp.btnId).disabled = true;
+        return;
+      }
+      const opts = items.map((m) => {
+        const isAct = (activePath && m.path === activePath) || !!m.active;
+        const suffix = (m.size_bytes ? ' · ' + fmtBytes(m.size_bytes) : '') + (isAct ? ' [loaded]' : '');
+        return { value: m.path, label: m.name + suffix, name: m.name, active: isAct };
+      });
+      if (activeObj && activePath && !opts.some((o) => o.value === activePath)) {
+        opts.unshift({ value: activePath, label: (activeObj.name || activePath) + ' [loaded]', name: activeObj.name || activePath, active: true });
+      }
+      sel.innerHTML = opts.map((o) => '<option value="' + esc(o.value) + '" data-name="' + esc(o.name) + '">' + esc(o.label) + '</option>').join('');
+      sel.disabled = false;
+      if ($(sp.btnId)) $(sp.btnId).disabled = false;
+      if (prevVal && opts.some((o) => o.value === prevVal)) {
+        sel.value = prevVal;
+      } else {
+        const actOpt = opts.find((o) => o.active) || opts[0];
+        if (actOpt) sel.value = actOpt.value;
+      }
+    });
+  }
+
+  async function switchActiveModel(target, path, opts) {
+    const o = opts || {};
+    if (!path) throw new Error('Select a local model first');
+    const unloadOthers = o.unloadOthers !== false;
+    const statusEl = o.statusEl || null;
+    const btn = o.triggerBtn || null;
+    const prevBtnTxt = btn ? btn.textContent : '';
+    state.switchingTarget = target;
+    if (btn) {
+      btn.disabled = true;
+      btn.textContent = 'Switching...';
+    }
+    const shortName = o.name || path.split(/[\\/]/).filter(Boolean).pop() || target;
+    if (statusEl) {
+      statusEl.textContent = (unloadOthers ? 'Unloading other models & loading ' : 'Loading ') + shortName + ' into VRAM...';
+    }
+    try {
+      const res = await apiFetch('/api/ui/models/switch', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ target, path, unload_others: unloadOthers }),
+      });
+      const data = await res.json();
+      if (!res.ok || !data.ok) {
+        throw new Error(data.error || ('Model switch failed (HTTP ' + res.status + ')'));
+      }
+      if (statusEl) {
+        statusEl.textContent = 'Loaded ' + (data.model_id || shortName) + ' in VRAM · ready';
+      }
+      showToast('Switched ' + target + ' to ' + (data.model_id || shortName));
+      await loadModels();
+      try {
+        const sres = await apiFetch('/api/ui/snapshot');
+        if (sres.ok) applySnapshot(await sres.json());
+      } catch (_) {}
+      return data;
+    } catch (err) {
+      if (statusEl) statusEl.textContent = 'Switch failed: ' + err.message;
+      showToast(err.message, 'err');
+      throw err;
+    } finally {
+      state.switchingTarget = null;
+      if (btn) {
+        btn.disabled = false;
+        btn.textContent = prevBtnTxt || 'Switch & Load';
+      }
+    }
+  }
+
+  async function ensureSelectedModelLoaded(target, selectId, autoUnloadId, statusEl) {
+    const sel = $(selectId);
+    if (!sel || !sel.value) return;
+    const chosenPath = sel.value;
+    const loadedKey = target === '3d' ? 'mesh3d' : target;
+    const curObj = state.modelsData && state.modelsData.loaded && state.modelsData.loaded[loadedKey];
+    const snapModel = state.snap && state.snap.model;
+    const snapPathKey = loadedKey + '_model_path';
+    const snapNameKey = loadedKey + '_model';
+    const curPath = (curObj && curObj.path) || (snapModel && snapModel[snapPathKey]) || '';
+    const hasWorker = !!(curObj || (snapModel && snapModel[snapNameKey]));
+    const norm = (p) => String(p || '').replace(/[\\/]+$/, '');
+    if (!hasWorker || (curPath && norm(curPath) !== norm(chosenPath))) {
+      const opt = sel.options[sel.selectedIndex];
+      const name = (opt && opt.dataset && opt.dataset.name) || '';
+      const unloadOthers = $(autoUnloadId) ? !!$(autoUnloadId).checked : true;
+      await switchActiveModel(loadedKey, chosenPath, { unloadOthers, statusEl, name });
+    }
   }
 
   function renderModels(data) {
@@ -1435,6 +1596,7 @@
     $('modelsDirPath').textContent = data.models_dir || '--';
     renderLoadedPipelines(data);
     renderLocalModelsTable(local);
+    populateModelSelectors(data);
     renderCatalogTable(catalog);
   }
 
@@ -2042,9 +2204,12 @@
     if (!prompt) return;
     state.fluxBusy = true;
     $('btnGenFlux').disabled = true;
-    $('fluxStudioMeta').textContent = 'generating...';
-    $('fluxTimingLine').textContent = 'Running FLUX.3 Klein pipeline...';
+    $('fluxStudioMeta').textContent = 'preparing...';
+    $('fluxTimingLine').textContent = 'Checking active image model...';
     try {
+      await ensureSelectedModelLoaded('image', 'imgModelSelect', 'imgAutoUnload', $('fluxTimingLine'));
+      $('fluxStudioMeta').textContent = 'generating...';
+      $('fluxTimingLine').textContent = 'Running image generation pipeline...';
       const seedRaw = $('fluxSeed').value.trim();
       const body = {
         prompt,
@@ -3103,10 +3268,11 @@
         if (!prompt) return;
         state.audioBusy = true;
         $('btnGenAudio').disabled = true;
-        const mode = ($('audioMode') && $('audioMode').value) || 'generate';
-        $('audioTimingLine').textContent = mode === 'speech' ? 'Synthesizing speech on GPU...' : 'Generating audio on GPU...';
         const t0 = performance.now();
         try {
+          await ensureSelectedModelLoaded('audio', 'audioModelSelect', 'audioAutoUnload', $('audioTimingLine'));
+          const mode = ($('audioMode') && $('audioMode').value) || 'generate';
+          $('audioTimingLine').textContent = mode === 'speech' ? 'Synthesizing speech on GPU...' : 'Generating audio on GPU...';
           const isSpeech = mode === 'speech';
           const endpoint = isSpeech ? '/v1/audio/speech' : '/v1/audio/generations';
           const seedRaw = ($('audioSeed').value || '').trim();
@@ -3309,6 +3475,14 @@
         }).then(() => setTimeout(loadModels, 400)).catch(() => { mbtn.disabled = false; });
         return;
       }
+      const sbtn = e.target.closest('.switch-model-btn');
+      if (sbtn) {
+        const target = sbtn.dataset.target;
+        const path = sbtn.dataset.path;
+        const name = sbtn.dataset.name || '';
+        switchActiveModel(target, path, { unloadOthers: true, triggerBtn: sbtn, name }).catch(() => {});
+        return;
+      }
       const cbtn = e.target.closest('.copy-cmd');
       if (cbtn && navigator.clipboard) {
         navigator.clipboard.writeText(cbtn.dataset.cmd || '');
@@ -3379,8 +3553,10 @@
         }
         const btn = $('btnGen3d');
         btn.disabled = true;
-        $('mesh3dTimingLine').textContent = 'Generating 3D mesh on GPU...';
+        $('mesh3dTimingLine').textContent = 'Checking active 3D model...';
         try {
+          await ensureSelectedModelLoaded('mesh3d', 'mesh3dModelSelect', 'mesh3dAutoUnload', $('mesh3dTimingLine'));
+          $('mesh3dTimingLine').textContent = 'Generating 3D mesh on GPU...';
           const res = await apiFetch('/v1/3d/generations', {
             method: 'POST',
             headers: { 'Content-Type': 'application/json' },
@@ -3434,8 +3610,10 @@
         if (!prompt) return;
         const btn = $('btnGenVideo');
         btn.disabled = true;
-        $('videoTimingLine').textContent = 'Rendering video on GPU...';
+        $('videoTimingLine').textContent = 'Checking active video model...';
         try {
+          await ensureSelectedModelLoaded('video', 'videoModelSelect', 'videoAutoUnload', $('videoTimingLine'));
+          $('videoTimingLine').textContent = 'Rendering video on GPU...';
           const [w, h] = ($('videoSize').value || '768x448').split('x').map((n) => parseInt(n, 10));
           const body = {
             prompt,
@@ -3489,6 +3667,40 @@
         }
       });
     }
+
+    if ($('audioModelSelect')) {
+      $('audioModelSelect').addEventListener('change', () => {
+        const sel = $('audioModelSelect');
+        const opt = sel.options[sel.selectedIndex];
+        if (opt && opt.dataset && opt.dataset.name) syncAudioModeForModel(opt.dataset.name);
+      });
+    }
+    const switchSpecs = [
+      { btnId: 'btnImgSwitch', selId: 'imgModelSelect', autoId: 'imgAutoUnload', target: 'image', statusId: 'fluxTimingLine' },
+      { btnId: 'btnAudioSwitch', selId: 'audioModelSelect', autoId: 'audioAutoUnload', target: 'audio', statusId: 'audioTimingLine' },
+      { btnId: 'btnVideoSwitch', selId: 'videoModelSelect', autoId: 'videoAutoUnload', target: 'video', statusId: 'videoTimingLine' },
+      { btnId: 'btn3dSwitch', selId: 'mesh3dModelSelect', autoId: 'mesh3dAutoUnload', target: 'mesh3d', statusId: 'mesh3dTimingLine' },
+    ];
+    switchSpecs.forEach((sp) => {
+      const btn = $(sp.btnId);
+      if (!btn) return;
+      btn.addEventListener('click', () => {
+        const sel = $(sp.selId);
+        if (!sel || !sel.value) {
+          showToast('No local model selected', 'warn');
+          return;
+        }
+        const opt = sel.options[sel.selectedIndex];
+        const name = (opt && opt.dataset && opt.dataset.name) || '';
+        const unloadOthers = $(sp.autoId) ? !!$(sp.autoId).checked : true;
+        switchActiveModel(sp.target, sel.value, {
+          unloadOthers,
+          statusEl: $(sp.statusId),
+          triggerBtn: btn,
+          name,
+        }).catch(() => {});
+      });
+    });
 
     const syncDojoFmtUi = () => {
       const isExl3 = !$('dojoFormat') || $('dojoFormat').value === 'exl3';

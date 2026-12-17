@@ -2167,10 +2167,11 @@ async fn async_main() -> anyhow::Result<()> {
     let hf = rad_http::HfManager::new(ui.models_dir.clone());
     let state = Arc::new(AppState {
         workers,
-        image_worker,
-        video_worker,
-        mesh3d_worker,
-        audio_worker,
+        image_worker: std::sync::RwLock::new(image_worker),
+        video_worker: std::sync::RwLock::new(video_worker),
+        mesh3d_worker: std::sync::RwLock::new(mesh3d_worker),
+        audio_worker: std::sync::RwLock::new(audio_worker),
+        prefer_q4: opts.prefer_q4,
         cluster,
         arch_kind,
         model_name,
