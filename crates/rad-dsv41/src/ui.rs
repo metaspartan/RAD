@@ -1963,10 +1963,6 @@ struct FleetPeerUpdateReq {
     force_reset: bool,
 }
 
-fn default_true() -> bool {
-    true
-}
-
 async fn ui_update_status(
     State(st): State<Arc<ServerState>>,
     headers: HeaderMap,
