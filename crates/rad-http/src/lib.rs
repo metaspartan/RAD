@@ -1,8 +1,10 @@
 pub mod fleet;
 pub mod pqc;
 pub mod security;
+pub mod updater;
 pub use fleet::{extract_auth_header, proxy_post_json_to_peer, FleetManager, FleetPeer, LocalNodeInfo};
 pub use security::{ApiKeyEntry, ApiKeyPublic, SecurityManager};
+pub use updater::UpdateManager;
 
 use axum::http::{HeaderMap, HeaderValue, StatusCode};
 use axum::middleware::Next;

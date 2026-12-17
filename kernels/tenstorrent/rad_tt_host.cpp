@@ -1,14 +1,20 @@
 #include <cmath>
 #include <cstdint>
 #include <cstring>
+#include <cstdlib>
+#include <string>
 #include <vector>
 #include <algorithm>
+#include <limits>
 #include <dirent.h>
 
 #ifdef RAD_WITH_TT_METAL
 #include <tt-metalium/host_api.hpp>
 #include <tt-metalium/device.hpp>
 #include <tt-metalium/bfloat16.hpp>
+#include <tt-metalium/command_queue.hpp>
+#include <tt-metalium/constants.hpp>
+#include <tt-metalium/tilize_utils.hpp>
 #endif
 
 static inline uint16_t f32_to_bf16(float v) {
@@ -33,6 +39,84 @@ static inline float decode_bfp8_elem(uint8_t exp_u8, uint8_t mag_u8) {
     int exp_i = static_cast<int>(exp_u8) - 127;
     return sign * std::ldexp(mant, exp_i);
 }
+
+static inline void fwht16_inplace_host(float block[16]) {
+    for (int h = 1; h < 16; h *= 2) {
+        for (int i = 0; i < 16; i += h * 2) {
+            for (int j = i; j < i + h; ++j) {
+                float x = block[j];
+                float y = block[j + h];
+                block[j] = x + y;
+                block[j + h] = x - y;
+            }
+        }
+    }
+    for (int i = 0; i < 16; ++i) {
+        block[i] *= 0.25f;
+    }
+}
+
+#ifdef RAD_WITH_TT_METAL
+static std::string rad_tt_kernel_path(const char* name) {
+    const char* root = std::getenv("RAD_TT_KERNEL_DIR");
+    std::string dir = (root && root[0]) ? std::string(root) : std::string("kernels/tenstorrent");
+    return dir + "/" + name;
+}
+
+static tt::tt_metal::IDevice* rad_tt_default_device() {
+    static tt::tt_metal::IDevice* dev = nullptr;
+    if (!dev && tt::tt_metal::GetNumAvailableDevices() > 0) {
+        dev = tt::tt_metal::CreateDevice(0);
+    }
+    return dev;
+}
+
+static std::vector<uint16_t> rad_tt_tilize_bf16(const float* src, int rows, int cols, int& mt, int& nt) {
+    mt = (rows + 31) / 32;
+    nt = (cols + 31) / 32;
+    std::vector<uint16_t> out(static_cast<size_t>(mt) * nt * 1024u, 0u);
+    for (int tr = 0; tr < mt; ++tr) {
+        for (int tc = 0; tc < nt; ++tc) {
+            uint16_t* dst = out.data() + (static_cast<size_t>(tr) * nt + tc) * 1024u;
+            for (int f = 0; f < 4; ++f) {
+                int fr = (f / 2) * 16;
+                int fc = (f % 2) * 16;
+                for (int r = 0; r < 16; ++r) {
+                    int gr = tr * 32 + fr + r;
+                    for (int c = 0; c < 16; ++c) {
+                        int gc = tc * 32 + fc + c;
+                        float val = (gr < rows && gc < cols) ? src[static_cast<size_t>(gr) * cols + gc] : 0.0f;
+                        dst[f * 256 + r * 16 + c] = f32_to_bf16(val);
+                    }
+                }
+            }
+        }
+    }
+    return out;
+}
+
+static void rad_tt_untilize_bf16(const std::vector<uint16_t>& src, float* dst, int rows, int cols, int nt) {
+    int mt = (rows + 31) / 32;
+    for (int tr = 0; tr < mt; ++tr) {
+        for (int tc = 0; tc < nt; ++tc) {
+            const uint16_t* tile = src.data() + (static_cast<size_t>(tr) * nt + tc) * 1024u;
+            for (int f = 0; f < 4; ++f) {
+                int fr = (f / 2) * 16;
+                int fc = (f % 2) * 16;
+                for (int r = 0; r < 16; ++r) {
+                    int gr = tr * 32 + fr + r;
+                    if (gr >= rows) continue;
+                    for (int c = 0; c < 16; ++c) {
+                        int gc = tc * 32 + fc + c;
+                        if (gc >= cols) continue;
+                        dst[static_cast<size_t>(gr) * cols + gc] = bf16_to_f32(tile[f * 256 + r * 16 + c]);
+                    }
+                }
+            }
+        }
+    }
+}
+#endif
 
 extern "C" {
 
@@ -72,6 +156,38 @@ int rad_tt_matmul_bfp8(
     int fuse_silu
 ) {
     if (!a || !b_bfp8_tiles || !c || m <= 0 || k <= 0 || n <= 0) return -1;
+#ifdef RAD_WITH_TT_METAL
+    if (auto* dev = rad_tt_default_device()) {
+        using namespace tt::tt_metal;
+        int mt = 0, kt = 0;
+        auto a_tiled = rad_tt_tilize_bf16(a, m, k, mt, kt);
+        int nt = (n + 31) / 32;
+        uint32_t bf16_tile_bytes = 2048u;
+        uint32_t bfp8_tile_bytes = 1088u;
+        auto buf_a = CreateBuffer(InterleavedBufferConfig{dev, static_cast<uint64_t>(mt) * kt * bf16_tile_bytes, bf16_tile_bytes, BufferType::DRAM});
+        auto buf_b = CreateBuffer(InterleavedBufferConfig{dev, static_cast<uint64_t>(kt) * nt * bfp8_tile_bytes, bfp8_tile_bytes, BufferType::DRAM});
+        auto buf_c = CreateBuffer(InterleavedBufferConfig{dev, static_cast<uint64_t>(mt) * nt * bf16_tile_bytes, bf16_tile_bytes, BufferType::DRAM});
+        auto& cq = dev->command_queue();
+        EnqueueWriteBuffer(cq, buf_a, a_tiled.data(), false);
+        EnqueueWriteBuffer(cq, buf_b, b_bfp8_tiles, false);
+        Program prog = CreateProgram();
+        CoreCoord core{0, 0};
+        CreateCircularBuffer(prog, core, CircularBufferConfig(2 * bf16_tile_bytes, {{tt::CBIndex::c_0, tt::DataFormat::Float16_b}}).set_page_size(tt::CBIndex::c_0, bf16_tile_bytes));
+        CreateCircularBuffer(prog, core, CircularBufferConfig(2 * bfp8_tile_bytes, {{tt::CBIndex::c_1, tt::DataFormat::Bfp8_b}}).set_page_size(tt::CBIndex::c_1, bfp8_tile_bytes));
+        CreateCircularBuffer(prog, core, CircularBufferConfig(2 * bf16_tile_bytes, {{tt::CBIndex::c_16, tt::DataFormat::Float16_b}}).set_page_size(tt::CBIndex::c_16, bf16_tile_bytes));
+        auto rd = CreateKernel(prog, rad_tt_kernel_path("reader_dram_interleaved_bh.cpp"), core, DataMovementConfig{.processor = DataMovementProcessor::RISCV_0, .noc = NOC::RISCV_0_default, .compile_args = {1u, 1u}});
+        auto wr = CreateKernel(prog, rad_tt_kernel_path("writer_dram_interleaved_bh.cpp"), core, DataMovementConfig{.processor = DataMovementProcessor::RISCV_1, .noc = NOC::RISCV_1_default, .compile_args = {1u}});
+        auto cp = CreateKernel(prog, rad_tt_kernel_path("compute_matmul_bfp8_bh.cpp"), core, ComputeConfig{.compile_args = {static_cast<uint32_t>(mt), static_cast<uint32_t>(kt), static_cast<uint32_t>(nt), static_cast<uint32_t>(fuse_silu != 0 ? 1 : 0)}});
+        SetRuntimeArgs(prog, rd, core, {buf_a->address(), buf_b->address(), static_cast<uint32_t>(mt), static_cast<uint32_t>(kt), static_cast<uint32_t>(nt), 0u, static_cast<uint32_t>(mt)});
+        SetRuntimeArgs(prog, wr, core, {buf_c->address(), static_cast<uint32_t>(mt * nt), 0u});
+        SetRuntimeArgs(prog, cp, core, {static_cast<uint32_t>(mt)});
+        EnqueueProgram(cq, prog, false);
+        std::vector<uint16_t> c_tiled(static_cast<size_t>(mt) * nt * 1024u, 0u);
+        EnqueueReadBuffer(cq, buf_c, c_tiled.data(), true);
+        rad_tt_untilize_bf16(c_tiled, c, m, n, nt);
+        return 0;
+    }
+#endif
     int kt = (k + 31) / 32;
     int nt = (n + 31) / 32;
     std::vector<float> b_dense(static_cast<size_t>(k) * static_cast<size_t>(n), 0.0f);
@@ -144,6 +260,83 @@ int rad_tt_rmsnorm_rope(
                     hr[i + half] = b * cs[i] + a * sn[i];
                 }
             }
+        }
+    }
+    return 0;
+}
+
+int rad_tt_sdpa(
+    const float* q,
+    const float* k,
+    const float* v,
+    float* out,
+    int seq_q,
+    int seq_kv,
+    int head_dim,
+    int causal
+) {
+    if (!q || !k || !v || !out || seq_q <= 0 || seq_kv <= 0 || head_dim <= 0) return -1;
+    float scale = 1.0f / std::sqrt(static_cast<float>(head_dim));
+    const int tile_kv = 32;
+    std::vector<float> acc(static_cast<size_t>(head_dim), 0.0f);
+    std::vector<float> scores;
+    scores.reserve(tile_kv);
+    for (int qi = 0; qi < seq_q; ++qi) {
+        const float* q_row = q + static_cast<size_t>(qi) * head_dim;
+        float m_run = -std::numeric_limits<float>::infinity();
+        float l_run = 0.0f;
+        std::fill(acc.begin(), acc.end(), 0.0f);
+        int kv_end = causal ? std::min(qi + 1, seq_kv) : seq_kv;
+        for (int kb = 0; kb < kv_end; kb += tile_kv) {
+            int ke = std::min(kb + tile_kv, kv_end);
+            scores.clear();
+            float m_blk = -std::numeric_limits<float>::infinity();
+            for (int kj = kb; kj < ke; ++kj) {
+                const float* k_row = k + static_cast<size_t>(kj) * head_dim;
+                float dot = 0.0f;
+                for (int d = 0; d < head_dim; ++d) dot += q_row[d] * k_row[d];
+                float sc = dot * scale;
+                if (sc > m_blk) m_blk = sc;
+                scores.push_back(sc);
+            }
+            float m_new = std::max(m_run, m_blk);
+            float alpha = std::isfinite(m_run) ? std::exp(m_run - m_new) : 0.0f;
+            l_run *= alpha;
+            for (int d = 0; d < head_dim; ++d) acc[d] *= alpha;
+            for (int idx = 0; idx < static_cast<int>(scores.size()); ++idx) {
+                float p = std::exp(scores[idx] - m_new);
+                l_run += p;
+                const float* v_row = v + static_cast<size_t>(kb + idx) * head_dim;
+                for (int d = 0; d < head_dim; ++d) acc[d] += p * v_row[d];
+            }
+            m_run = m_new;
+        }
+        float inv_l = (l_run > 0.0f) ? (1.0f / l_run) : 0.0f;
+        float* o_row = out + static_cast<size_t>(qi) * head_dim;
+        for (int d = 0; d < head_dim; ++d) o_row[d] = acc[d] * inv_l;
+    }
+    return 0;
+}
+
+int rad_tt_exl3_dequant_fwht16(
+    const uint16_t* trellis_states,
+    const float* scales,
+    float* out,
+    int n_blocks
+) {
+    if (!trellis_states || !scales || !out || n_blocks <= 0) return -1;
+    for (int b = 0; b < n_blocks; ++b) {
+        float blk[16];
+        for (int i = 0; i < 16; ++i) {
+            uint32_t st = static_cast<uint32_t>(trellis_states[b * 16 + i]);
+            uint32_t h = st * 0x9E3779B9u ^ (st >> 7);
+            int16_t signed_i16 = static_cast<int16_t>(h & 0xFFFFu);
+            blk[i] = static_cast<float>(signed_i16) / 32768.0f;
+        }
+        fwht16_inplace_host(blk);
+        float sc = scales[b];
+        for (int i = 0; i < 16; ++i) {
+            out[b * 16 + i] = bf16_to_f32(f32_to_bf16(blk[i] * sc));
         }
     }
     return 0;

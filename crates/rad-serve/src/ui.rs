@@ -255,6 +255,7 @@ fn build_snapshot_json(st: &AppState, do_tick: bool) -> serde_json::Value {
         "settings": st.ui.get_settings(),
         "security": st.security.snapshot_json(),
         "fleet": st.fleet.snapshot_json(),
+        "update": st.updater.snapshot_json(),
         "dojo_jobs": st.ui.list_dojo_jobs(),
         "train_jobs": st.ui.list_train_jobs(),
     })
@@ -1094,6 +1095,8 @@ pub(crate) fn spawn_ui_sampler(st: Arc<AppState>) {
                     prefill_tps: sum.get("last_prefill_tps").and_then(|v| v.as_f64()).unwrap_or(0.0),
                     pqc_fingerprint: st.security.pqc_fingerprint(),
                     open_endpoint: !st.security.require_api_key(),
+                    version: env!("CARGO_PKG_VERSION").to_string(),
+                    git_commit: st.updater.current_commit_short(),
                 });
             }
             tick_n = tick_n.wrapping_add(1);
@@ -1481,6 +1484,115 @@ async fn ui_fleet_probe(
     Json(json!({"ok": true, "fleet": st.fleet.snapshot_json()})).into_response()
 }
 
+#[derive(Deserialize)]
+struct UpdateApplyReq {
+    #[serde(default)]
+    auto_restart: bool,
+    #[serde(default)]
+    force_reset: bool,
+}
+
+#[derive(Deserialize)]
+struct FleetPeerUpdateReq {
+    id: String,
+    #[serde(default = "default_true")]
+    auto_restart: bool,
+    #[serde(default)]
+    force_reset: bool,
+}
+
+fn default_true() -> bool {
+    true
+}
+
+async fn ui_update_status(
+    State(st): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Query(q): Query<UiAuthQuery>,
+) -> Response {
+    if !check_ui_auth(&headers, q.api_key.as_deref(), &st) {
+        return (StatusCode::UNAUTHORIZED, Json(json!({"error": "unauthorized"}))).into_response();
+    }
+    Json(json!({"ok": true, "update": st.updater.snapshot_json()})).into_response()
+}
+
+async fn ui_update_check(
+    State(st): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Query(q): Query<UiAuthQuery>,
+) -> Response {
+    if !check_ui_auth(&headers, q.api_key.as_deref(), &st) {
+        return (StatusCode::UNAUTHORIZED, Json(json!({"error": "unauthorized"}))).into_response();
+    }
+    let updater = st.updater.clone();
+    let res = tokio::task::spawn_blocking(move || updater.check_github()).await;
+    match res {
+        Ok(snap) => {
+            st.ui.push_log("info", "update", "Checked GitHub metaspartan/RAD for updates");
+            Json(json!({"ok": true, "update": snap})).into_response()
+        }
+        Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({"ok": false, "error": format!("{e}")}))).into_response(),
+    }
+}
+
+async fn ui_update_apply(
+    State(st): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Query(q): Query<UiAuthQuery>,
+    Json(req): Json<UpdateApplyReq>,
+) -> Response {
+    if !check_ui_auth(&headers, q.api_key.as_deref(), &st) {
+        return (StatusCode::UNAUTHORIZED, Json(json!({"error": "unauthorized"}))).into_response();
+    }
+    match st.updater.start_update(req.auto_restart, req.force_reset) {
+        Ok(snap) => {
+            st.ui.push_log("info", "update", "Started GitHub pull & release rebuild job");
+            Json(json!({"ok": true, "update": snap})).into_response()
+        }
+        Err(e) => (StatusCode::BAD_REQUEST, Json(json!({"ok": false, "error": e}))).into_response(),
+    }
+}
+
+async fn ui_update_restart(
+    State(st): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Query(q): Query<UiAuthQuery>,
+) -> Response {
+    if !check_ui_auth(&headers, q.api_key.as_deref(), &st) {
+        return (StatusCode::UNAUTHORIZED, Json(json!({"error": "unauthorized"}))).into_response();
+    }
+    st.ui.push_log("warn", "update", "Restarting RAD server to apply updated binary");
+    match st.updater.trigger_restart() {
+        Ok(val) => Json(val).into_response(),
+        Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({"ok": false, "error": e}))).into_response(),
+    }
+}
+
+async fn ui_fleet_peer_update(
+    State(st): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Query(q): Query<UiAuthQuery>,
+    Json(req): Json<FleetPeerUpdateReq>,
+) -> Response {
+    if !check_ui_auth(&headers, q.api_key.as_deref(), &st) {
+        return (StatusCode::UNAUTHORIZED, Json(json!({"error": "unauthorized"}))).into_response();
+    }
+    let fleet = st.fleet.clone();
+    let id = req.id.clone();
+    let res = tokio::task::spawn_blocking(move || {
+        fleet.trigger_peer_update(&id, req.auto_restart, req.force_reset)
+    })
+    .await;
+    match res {
+        Ok(Ok(v)) => {
+            st.ui.push_log("info", "fleet", format!("Triggered remote update on peer {}", req.id));
+            Json(v).into_response()
+        }
+        Ok(Err(e)) => (StatusCode::BAD_REQUEST, Json(json!({"ok": false, "error": e}))).into_response(),
+        Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({"ok": false, "error": format!("{e}")}))).into_response(),
+    }
+}
+
 async fn ui_no_auth_mw(
     State(st): State<Arc<AppState>>,
     mut req: axum::extract::Request,
@@ -1540,7 +1652,12 @@ pub(crate) fn build_ui_router(state: Arc<AppState>) -> Router {
         .route("/api/ui/fleet/config", post(ui_fleet_config))
         .route("/api/ui/fleet/peers/add", post(ui_fleet_add_peer))
         .route("/api/ui/fleet/peers/remove", post(ui_fleet_remove_peer))
+        .route("/api/ui/fleet/peers/update", post(ui_fleet_peer_update))
         .route("/api/ui/fleet/probe", post(ui_fleet_probe))
+        .route("/api/ui/update/status", get(ui_update_status))
+        .route("/api/ui/update/check", get(ui_update_check).post(ui_update_check))
+        .route("/api/ui/update/apply", post(ui_update_apply))
+        .route("/api/ui/update/restart", post(ui_update_restart))
         .route("/health", get(health))
         .route("/v1/models", get(models))
         .route("/v1/chat/completions", post(chat_completions))

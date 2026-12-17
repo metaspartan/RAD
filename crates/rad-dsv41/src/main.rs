@@ -711,12 +711,18 @@ fn run_serve(cli: &Cli, mut comm: Tp2Comm) -> Result<()> {
         security.pqc_fingerprint(),
         rad_http::FleetManager::default_store_path(cli.port),
     );
+    let updater = rad_http::UpdateManager::new(
+        env!("CARGO_PKG_VERSION"),
+        "rad-dsv41",
+        "rad-dsv41",
+    );
     let ui_state = Arc::new(ui::Dsv41UiState::new(mtp_enabled, cli.max_ctx));
     let state = Arc::new(ServerState {
         model_name: cli.name.clone(),
         model_path: cli.model.display().to_string(),
         security,
         fleet,
+        updater,
         api_port: cli.port,
         ui_port,
         max_ctx: cli.max_ctx,

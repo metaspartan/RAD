@@ -1570,13 +1570,15 @@
     const loc = fl.local || {};
     const cards = [];
     const locPct = loc.vram_total_bytes > 0 ? (loc.vram_used_bytes * 100) / loc.vram_total_bytes : 0;
+    const locVer = loc.version ? ('v' + loc.version + (loc.git_commit ? (' · ' + loc.git_commit) : '')) : '';
+    const locHw = (loc.gpu_summary || '--') + ' · ' + (loc.backend || 'RAD');
     cards.push(
-      '<div class="gpu-item">'
+      '<div class="fleet-card">'
       + '<div class="gpu-top">'
-      + '<span class="gpu-name">' + esc(loc.name || 'This Node') + ' <span class="c-dim">(local)</span></span>'
+      + '<span class="gpu-name" title="' + esc(loc.name || 'This Node') + '">' + esc(loc.name || 'This Node') + ' <span class="c-dim">(local)</span>' + (locVer ? '<span class="fleet-ver-pill">' + esc(locVer) + '</span>' : '') + '</span>'
       + '<span class="cluster-role">ONLINE · PQC</span>'
       + '</div>'
-      + '<div class="scol-kv"><span>Hardware</span><b>' + esc(loc.gpu_summary || '--') + ' · ' + esc(loc.backend || 'RAD') + '</b></div>'
+      + '<div class="scol-kv"><span>Hardware</span><b title="' + esc(locHw) + '">' + esc(locHw) + '</b></div>'
       + '<div class="scol-kv"><span>VRAM</span><b>' + fmtBytes(loc.vram_used_bytes) + ' / ' + fmtBytes(loc.vram_total_bytes) + ' (' + locPct.toFixed(1) + '%)</b></div>'
       + '<div class="hair-bar"><div class="hair-fill" style="width:' + Math.min(100, locPct).toFixed(1) + '%"></div></div>'
       + '<div class="gpu-grid">'
@@ -1584,20 +1586,22 @@
       + '<div class="gstat"><span>Decode</span><strong>' + Number(loc.decode_tps || 0).toFixed(1) + ' tok/s</strong></div>'
       + '<div class="gstat"><span>PQ Identity</span><strong title="' + esc(loc.pqc_fingerprint || '--') + '">' + esc(loc.pqc_fingerprint || '--') + '</strong></div>'
       + '</div>'
-      + '<div class="fleet-models">' + (loc.models || []).map((m) => '<span class="fleet-tag">' + esc(m) + '</span>').join('') + '</div>'
+      + '<div class="fleet-models">' + (loc.models || []).map((m) => '<span class="fleet-tag" title="' + esc(m) + '">' + esc(m) + '</span>').join('') + '</div>'
       + '</div>'
     );
     (fl.peers || []).forEach((p) => {
       const pct = p.vram_total_bytes > 0 ? (p.vram_used_bytes * 100) / p.vram_total_bytes : 0;
       const isOn = p.status === 'online';
       const roleTxt = (isOn ? 'ONLINE' : 'OFFLINE') + (p.pqc_verified ? ' · ML-KEM VERIFIED' : (' · ' + (p.source || 'lan').toUpperCase()));
+      const pVer = p.version ? ('v' + p.version + (p.git_commit ? (' · ' + p.git_commit) : '')) : '';
+      const pHw = (p.gpu_summary || '--') + ' · ' + (p.backend || 'RAD');
       cards.push(
-        '<div class="gpu-item">'
+        '<div class="fleet-card">'
         + '<div class="gpu-top">'
-        + '<span class="gpu-name">' + esc(p.name || p.host) + '</span>'
+        + '<span class="gpu-name" title="' + esc(p.name || p.host) + '">' + esc(p.name || p.host) + (pVer ? '<span class="fleet-ver-pill">' + esc(pVer) + '</span>' : '') + '</span>'
         + '<span class="cluster-role" style="' + (isOn ? '' : 'color:var(--rose);border-color:rgba(224,108,117,0.4)') + '">' + esc(roleTxt) + '</span>'
         + '</div>'
-        + '<div class="scol-kv"><span>Hardware</span><b>' + esc(p.gpu_summary || '--') + ' · ' + esc(p.backend || 'RAD') + '</b></div>'
+        + '<div class="scol-kv"><span>Hardware</span><b title="' + esc(pHw) + '">' + esc(pHw) + '</b></div>'
         + '<div class="scol-kv"><span>VRAM</span><b>' + fmtBytes(p.vram_used_bytes) + ' / ' + fmtBytes(p.vram_total_bytes) + ' (' + pct.toFixed(1) + '%)</b></div>'
         + '<div class="hair-bar"><div class="hair-fill" style="width:' + Math.min(100, pct).toFixed(1) + '%"></div></div>'
         + '<div class="gpu-grid">'
@@ -1605,15 +1609,99 @@
         + '<div class="gstat"><span>Latency / Speed</span><strong>' + (p.latency_ms > 0 ? p.latency_ms.toFixed(1) + 'ms' : '--') + ' · ' + Number(p.decode_tps || 0).toFixed(1) + ' t/s</strong></div>'
         + '<div class="gstat"><span>PQ Fingerprint</span><strong title="' + esc(p.pqc_fingerprint || '--') + '">' + esc(p.pqc_fingerprint || '--') + '</strong></div>'
         + '</div>'
-        + '<div class="fleet-models">' + ((p.models && p.models.length) ? p.models.map((m) => '<span class="fleet-tag">' + esc(m) + '</span>').join('') : '<span class="c-dim">No models advertised</span>') + '</div>'
+        + '<div class="fleet-models">' + ((p.models && p.models.length) ? p.models.map((m) => '<span class="fleet-tag" title="' + esc(m) + '">' + esc(m) + '</span>').join('') : '<span class="c-dim">No models advertised</span>') + '</div>'
         + '<div class="fleet-actions">'
         + (p.ui_url ? '<a class="btn-line" href="' + esc(p.ui_url) + '" target="_blank" rel="noopener">Open Web UI</a>' : '')
+        + (p.ui_url && isOn ? '<button type="button" class="btn-line fl-upd-peer" data-id="' + esc(p.id) + '" data-name="' + esc(p.name || p.host) + '">Update Peer</button>' : '')
         + '<button type="button" class="btn-line btn-stop fl-rm-peer" data-id="' + esc(p.id) + '">Remove</button>'
         + '</div>'
         + '</div>'
       );
     });
-    grid.innerHTML = cards.join('');
+    const html = cards.join('');
+    if (grid.dataset.lastHtml !== html) {
+      grid.innerHTML = html;
+      grid.dataset.lastHtml = html;
+    }
+  }
+
+  function renderUpdate(upd) {
+    if (!upd) return;
+    state.update = upd;
+    const info = upd.info || {};
+    const job = upd.job || {};
+    if ($('updRepo')) $('updRepo').textContent = (info.repo || 'metaspartan/RAD') + ' (' + (info.branch || 'main') + ')';
+    if ($('updCurrent')) {
+      const c = 'v' + (info.current_version || '0.90.0') + (info.current_commit ? (' · ' + info.current_commit) : '') + (info.git_dirty ? ' (dirty)' : '');
+      $('updCurrent').textContent = c;
+    }
+    if ($('updLatest')) {
+      if (info.latest_commit) {
+        const behind = typeof info.commits_behind === 'number' ? (info.commits_behind === 0 ? ' (up to date)' : (' (' + info.commits_behind + ' behind)')) : '';
+        $('updLatest').textContent = info.latest_commit + behind;
+      } else {
+        $('updLatest').textContent = info.check_error ? ('Error: ' + info.check_error) : 'Not checked yet';
+      }
+    }
+    if ($('updRelease')) {
+      $('updRelease').textContent = info.latest_release_tag || '--';
+    }
+    if ($('updCommitMsg')) {
+      $('updCommitMsg').textContent = info.latest_commit_message || '--';
+    }
+    if ($('updRepoDir')) {
+      $('updRepoDir').textContent = info.repo_dir || 'Not detected (set RAD_REPO_DIR)';
+    }
+    const badge = $('updStatusBadge');
+    const topBtn = $('btnTopUpdate');
+    if (badge) {
+      if (upd.running || job.status === 'pulling' || job.status === 'building') {
+        badge.textContent = (job.status || 'BUILDING').toUpperCase();
+        badge.className = 'sec-pill sec-pill-locked';
+      } else if (job.status === 'ready_to_restart') {
+        badge.textContent = 'RESTART REQUIRED';
+        badge.className = 'sec-pill sec-pill-locked';
+      } else if (job.status === 'error') {
+        badge.textContent = 'BUILD FAILED';
+        badge.className = 'sec-pill sec-pill-locked';
+      } else if (info.update_available) {
+        badge.textContent = 'UPDATE AVAILABLE';
+        badge.className = 'sec-pill sec-pill-locked';
+      } else if (info.checked_at_unix > 0) {
+        badge.textContent = 'UP TO DATE';
+        badge.className = 'sec-pill sec-pill-open';
+      } else {
+        badge.textContent = 'READY';
+        badge.className = 'sec-pill sec-pill-open';
+      }
+    }
+    if (topBtn) {
+      if (info.update_available || job.status === 'ready_to_restart') {
+        topBtn.classList.remove('hidden');
+        topBtn.textContent = job.status === 'ready_to_restart' ? 'Restart to apply' : 'Update available';
+      } else {
+        topBtn.classList.add('hidden');
+      }
+    }
+    if ($('updPhaseText')) {
+      $('updPhaseText').textContent = job.phase || 'Ready';
+    }
+    if ($('updProgressBar')) {
+      $('updProgressBar').style.width = Math.min(100, Math.max(0, Number(job.progress_pct || 0))) + '%';
+    }
+    if ($('btnApplyUpdate')) {
+      $('btnApplyUpdate').disabled = !!upd.running || !info.repo_dir;
+    }
+    if ($('btnRestartUpdate')) {
+      $('btnRestartUpdate').classList.toggle('hidden', job.status !== 'ready_to_restart' && job.status !== 'done');
+    }
+    if ($('updLogOut') && Array.isArray(job.logs) && job.logs.length > 0) {
+      const txt = job.logs.join('\n');
+      if ($('updLogOut').textContent !== txt) {
+        $('updLogOut').textContent = txt;
+        $('updLogOut').scrollTop = $('updLogOut').scrollHeight;
+      }
+    }
   }
 
   function applySnapshot(snap) {
@@ -1625,6 +1713,7 @@
     renderSettings(snap);
     if (snap.security) renderSecurity(snap.security);
     if (snap.fleet) renderFleet(snap.fleet);
+    if (snap.update) renderUpdate(snap.update);
     renderLogs(snap);
     if (snap.dojo_jobs) renderDojoJobs(snap.dojo_jobs);
     if (snap.train_jobs) renderTrainJobs(snap.train_jobs, null);
@@ -2315,6 +2404,27 @@
     }
     if ($('fleetNodesGrid')) {
       $('fleetNodesGrid').addEventListener('click', async (ev) => {
+        const updBtn = ev.target.closest('.fl-upd-peer');
+        if (updBtn) {
+          const id = updBtn.dataset.id;
+          const pname = updBtn.dataset.name || 'peer';
+          updBtn.disabled = true;
+          try {
+            const res = await apiFetch('/api/ui/fleet/peers/update', {
+              method: 'POST',
+              headers: { 'Content-Type': 'application/json' },
+              body: JSON.stringify({ id, auto_restart: true, force_reset: false }),
+            });
+            const data = await res.json();
+            if (!res.ok || !data.ok) throw new Error(data.error || ('HTTP ' + res.status));
+            showToast('Triggered GitHub update & rebuild on ' + pname);
+          } catch (err) {
+            showToast('Peer update failed: ' + err.message, 'err');
+          } finally {
+            updBtn.disabled = false;
+          }
+          return;
+        }
         const btn = ev.target.closest('.fl-rm-peer');
         if (!btn) return;
         const id = btn.dataset.id;
@@ -2336,6 +2446,71 @@
         }
       });
     }
+    const triggerUpdateCheck = async (silent) => {
+      const btn = $('btnCheckUpdate');
+      if (btn) btn.disabled = true;
+      try {
+        const res = await apiFetch('/api/ui/update/check', { method: 'POST' });
+        const data = await res.json();
+        if (data.update) renderUpdate(data.update);
+        if (!silent) {
+          const avail = data.update && data.update.info && data.update.info.update_available;
+          showToast(avail ? 'New RAD update available on GitHub!' : 'RAD is up to date with origin/main');
+        }
+      } catch (err) {
+        if (!silent) showToast('Update check failed: ' + err.message, 'err');
+      } finally {
+        if (btn) btn.disabled = false;
+      }
+    };
+    if ($('btnCheckUpdate')) {
+      $('btnCheckUpdate').addEventListener('click', () => triggerUpdateCheck(false));
+    }
+    if ($('btnTopUpdate')) {
+      $('btnTopUpdate').addEventListener('click', () => {
+        const tabBtn = document.querySelector('#tabBar .tab[data-tab="settings"]');
+        if (tabBtn) tabBtn.click();
+        if ($('updateBlock')) $('updateBlock').scrollIntoView({ behavior: 'smooth', block: 'start' });
+      });
+    }
+    if ($('btnApplyUpdate')) {
+      $('btnApplyUpdate').addEventListener('click', async () => {
+        const btn = $('btnApplyUpdate');
+        btn.disabled = true;
+        try {
+          const auto_restart = $('updAutoRestart') ? $('updAutoRestart').checked : true;
+          const force_reset = $('updForceReset') ? $('updForceReset').checked : false;
+          const res = await apiFetch('/api/ui/update/apply', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ auto_restart, force_reset }),
+          });
+          const data = await res.json();
+          if (!res.ok || !data.ok) throw new Error(data.error || ('HTTP ' + res.status));
+          if (data.update) renderUpdate(data.update);
+          showToast('Started GitHub pull & release build');
+        } catch (err) {
+          showToast('Update failed: ' + err.message, 'err');
+          btn.disabled = false;
+        }
+      });
+    }
+    if ($('btnRestartUpdate')) {
+      $('btnRestartUpdate').addEventListener('click', async () => {
+        const btn = $('btnRestartUpdate');
+        btn.disabled = true;
+        try {
+          const res = await apiFetch('/api/ui/update/restart', { method: 'POST' });
+          const data = await res.json();
+          if (!res.ok || !data.ok) throw new Error(data.error || ('HTTP ' + res.status));
+          showToast('Restarting RAD server — reconnecting shortly...', 'warn');
+        } catch (err) {
+          showToast('Restart failed: ' + err.message, 'err');
+          btn.disabled = false;
+        }
+      });
+    }
+    setTimeout(() => triggerUpdateCheck(true), 4000);
 
     $('matrixCanvas').addEventListener('mousemove', (e) => {
       if (!state.snap) return;

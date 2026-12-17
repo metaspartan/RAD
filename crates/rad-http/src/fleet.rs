@@ -110,6 +110,10 @@ pub struct LocalNodeInfo {
     pub prefill_tps: f64,
     pub pqc_fingerprint: String,
     pub open_endpoint: bool,
+    #[serde(default)]
+    pub version: String,
+    #[serde(default)]
+    pub git_commit: String,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -147,6 +151,10 @@ pub struct FleetPeer {
     pub pqc_verified: bool,
     pub open_endpoint: bool,
     pub last_seen_unix: u64,
+    #[serde(default)]
+    pub version: String,
+    #[serde(default)]
+    pub git_commit: String,
     #[serde(skip_serializing)]
     pub api_key: Option<String>,
 }
@@ -180,6 +188,10 @@ struct BeaconPacket {
     pqc_fingerprint: String,
     open_endpoint: bool,
     ts_unix: u64,
+    #[serde(default)]
+    version: String,
+    #[serde(default)]
+    git_commit: String,
     #[serde(default)]
     auth_tag: String,
 }
@@ -320,6 +332,8 @@ impl FleetManager {
                         pqc_verified: false,
                         open_endpoint: mp.api_key.is_none(),
                         last_seen_unix: 0,
+                        version: String::new(),
+                        git_commit: String::new(),
                         api_key: mp.api_key.clone(),
                     },
                 );
@@ -342,6 +356,8 @@ impl FleetManager {
             prefill_tps: 0.0,
             pqc_fingerprint,
             open_endpoint: true,
+            version: env!("CARGO_PKG_VERSION").to_string(),
+            git_commit: String::new(),
         };
         let mgr = Arc::new(Self {
             node_id,
@@ -396,6 +412,12 @@ impl FleetManager {
             next.node_id = self.node_id.clone();
             if next.host.is_empty() {
                 next.host = g.local_info.host.clone();
+            }
+            if next.version.is_empty() {
+                next.version = env!("CARGO_PKG_VERSION").to_string();
+            }
+            if next.git_commit.is_empty() {
+                next.git_commit = g.local_info.git_commit.clone();
             }
             g.local_info = next;
         }
@@ -500,6 +522,8 @@ impl FleetManager {
             pqc_verified: false,
             open_endpoint: key_opt.is_none(),
             last_seen_unix: 0,
+            version: String::new(),
+            git_commit: String::new(),
             api_key: key_opt,
         };
         if let Ok(mut g) = self.inner.write() {
@@ -658,9 +682,46 @@ impl FleetManager {
                     if updated.last_seen_unix > 0 {
                         existing.last_seen_unix = updated.last_seen_unix;
                     }
+                    if !updated.version.is_empty() {
+                        existing.version = updated.version;
+                    }
+                    if !updated.git_commit.is_empty() {
+                        existing.git_commit = updated.git_commit;
+                    }
                 }
                 Self::dedup_peers_locked(&mut g);
             }
+        }
+    }
+
+    pub fn trigger_peer_update(&self, id: &str, auto_restart: bool, force_reset: bool) -> Result<Value, String> {
+        let peer = {
+            let g = self.inner.read().map_err(|_| "lock error".to_string())?;
+            g.peers.get(id).cloned().ok_or_else(|| "peer not found".to_string())?
+        };
+        let uport = peer.ui_port.ok_or_else(|| "peer has no Web UI port configured".to_string())?;
+        let payload = serde_json::to_vec(&json!({
+            "auto_restart": auto_restart,
+            "force_reset": force_reset,
+        }))
+        .map_err(|e| format!("{e}"))?;
+        let (st, val) = http_json_call(
+            &peer.host,
+            uport,
+            "POST",
+            "/api/ui/update/apply",
+            Some(&payload),
+            peer.api_key.as_deref(),
+            8,
+        )?;
+        if st >= 200 && st < 300 {
+            Ok(json!({"ok": true, "peer": peer.name, "response": val}))
+        } else {
+            let err = val
+                .get("error")
+                .and_then(|v| v.as_str())
+                .unwrap_or("peer update request failed");
+            Err(format!("{} (HTTP {}): {}", peer.name, st, err))
         }
     }
 
@@ -717,6 +778,8 @@ impl FleetManager {
                 "open_endpoint": p.open_endpoint,
                 "has_api_key": p.api_key.is_some(),
                 "last_seen_unix": p.last_seen_unix,
+                "version": p.version,
+                "git_commit": p.git_commit,
             }));
         }
         let secret_preview = g.fleet_secret.as_deref().map(|s| {
@@ -791,6 +854,8 @@ impl FleetManager {
                             pqc_fingerprint: g.local_info.pqc_fingerprint.clone(),
                             open_endpoint: g.local_info.open_endpoint,
                             ts_unix: now_unix(),
+                            version: g.local_info.version.clone(),
+                            git_commit: g.local_info.git_commit.clone(),
                             auth_tag: String::new(),
                         };
                         if let Some(ref sec) = g.fleet_secret {
@@ -881,6 +946,12 @@ impl FleetManager {
                                     existing.pqc_fingerprint = pkt.pqc_fingerprint;
                                 }
                                 existing.open_endpoint = pkt.open_endpoint;
+                                if !pkt.version.is_empty() {
+                                    existing.version = pkt.version;
+                                }
+                                if !pkt.git_commit.is_empty() {
+                                    existing.git_commit = pkt.git_commit;
+                                }
                                 existing.last_seen_unix = now;
                             } else {
                                 g.peers.insert(
@@ -909,6 +980,8 @@ impl FleetManager {
                                         pqc_verified: false,
                                         open_endpoint: pkt.open_endpoint,
                                         last_seen_unix: now,
+                                        version: pkt.version,
+                                        git_commit: pkt.git_commit,
                                         api_key: None,
                                     },
                                 );
@@ -1138,51 +1211,97 @@ fn probe_single_peer(peer: &FleetPeer) -> FleetPeer {
             peer.api_key.as_deref(),
             3,
         ) {
-            if let Some(hw) = snap.get("hardware") {
-                if let Some(b) = hw.get("backend").and_then(|v| v.as_str()) {
-                    out.backend = b.to_string();
+            if let Some(v) = snap.get("version").and_then(|v| v.as_str()) {
+                if !v.is_empty() {
+                    out.version = v.to_string();
                 }
-                let mut used = 0u64;
-                let mut tot = 0u64;
-                let mut cnt = 0usize;
-                let mut gname = String::new();
-                if let Some(nodes) = hw
-                    .get("cluster")
-                    .and_then(|c| c.get("nodes"))
-                    .and_then(|n| n.as_array())
-                {
-                    if !nodes.is_empty() {
-                        for n in nodes {
-                            cnt += 1;
-                            used = used.saturating_add(n.get("vram_used_bytes").and_then(|v| v.as_u64()).unwrap_or(0));
-                            tot = tot.saturating_add(n.get("vram_total_bytes").and_then(|v| v.as_u64()).unwrap_or(0));
-                            if gname.is_empty() {
-                                gname = n.get("gpu_name").and_then(|v| v.as_str()).unwrap_or("").to_string();
+            }
+            let mut got_local_hw = false;
+            if let Some(loc) = snap.get("fleet").and_then(|f| f.get("local")) {
+                let lc = loc.get("gpu_count").and_then(|v| v.as_u64()).unwrap_or(0) as usize;
+                let lt = loc.get("vram_total_bytes").and_then(|v| v.as_u64()).unwrap_or(0);
+                let lu = loc.get("vram_used_bytes").and_then(|v| v.as_u64()).unwrap_or(0);
+                let ls = loc.get("gpu_summary").and_then(|v| v.as_str()).unwrap_or("");
+                if let Some(gc) = loc.get("git_commit").and_then(|v| v.as_str()) {
+                    if !gc.is_empty() {
+                        out.git_commit = gc.to_string();
+                    }
+                }
+                if let Some(lv) = loc.get("version").and_then(|v| v.as_str()) {
+                    if !lv.is_empty() {
+                        out.version = lv.to_string();
+                    }
+                }
+                if let Some(lb) = loc.get("backend").and_then(|v| v.as_str()) {
+                    if !lb.is_empty() {
+                        out.backend = lb.to_string();
+                    }
+                }
+                if lc > 0 && lt > 0 {
+                    out.gpu_count = lc;
+                    if !ls.is_empty() {
+                        out.gpu_summary = ls.to_string();
+                    }
+                    out.vram_used_bytes = lu;
+                    out.vram_total_bytes = lt;
+                    got_local_hw = true;
+                }
+            }
+            if !got_local_hw {
+                if let Some(hw) = snap.get("hardware") {
+                    if let Some(b) = hw.get("backend").and_then(|v| v.as_str()) {
+                        out.backend = b.to_string();
+                    }
+                    let mut used = 0u64;
+                    let mut tot = 0u64;
+                    let mut cnt = 0usize;
+                    let mut gname = String::new();
+                    if let Some(nodes) = hw
+                        .get("cluster")
+                        .and_then(|c| c.get("nodes"))
+                        .and_then(|n| n.as_array())
+                    {
+                        if !nodes.is_empty() {
+                            for n in nodes {
+                                cnt += 1;
+                                used = used.saturating_add(n.get("vram_used_bytes").and_then(|v| v.as_u64()).unwrap_or(0));
+                                tot = tot.saturating_add(n.get("vram_total_bytes").and_then(|v| v.as_u64()).unwrap_or(0));
+                                if gname.is_empty() {
+                                    gname = n.get("gpu_name").and_then(|v| v.as_str()).unwrap_or("").to_string();
+                                }
                             }
                         }
                     }
-                }
-                if cnt == 0 {
-                    if let Some(gpus) = hw.get("gpus").and_then(|v| v.as_array()) {
-                        for g in gpus {
-                            cnt += 1;
-                            used = used.saturating_add(g.get("vram_used_bytes").and_then(|v| v.as_u64()).unwrap_or(0));
-                            tot = tot.saturating_add(g.get("vram_total_bytes").and_then(|v| v.as_u64()).unwrap_or(0));
-                            if gname.is_empty() {
-                                gname = g.get("name").and_then(|v| v.as_str()).unwrap_or("").to_string();
+                    if cnt == 0 {
+                        if let Some(gpus) = hw.get("gpus").and_then(|v| v.as_array()) {
+                            let active_n = snap
+                                .get("model")
+                                .and_then(|m| m.get("gpu_count"))
+                                .and_then(|v| v.as_u64())
+                                .map(|n| n as usize)
+                                .unwrap_or(gpus.len())
+                                .max(1)
+                                .min(gpus.len().max(1));
+                            for g in gpus.iter().take(active_n) {
+                                cnt += 1;
+                                used = used.saturating_add(g.get("vram_used_bytes").and_then(|v| v.as_u64()).unwrap_or(0));
+                                tot = tot.saturating_add(g.get("vram_total_bytes").and_then(|v| v.as_u64()).unwrap_or(0));
+                                if gname.is_empty() {
+                                    gname = g.get("name").and_then(|v| v.as_str()).unwrap_or("").to_string();
+                                }
                             }
                         }
                     }
-                }
-                if cnt > 0 {
-                    out.gpu_count = cnt;
-                    out.gpu_summary = if cnt > 1 {
-                        format!("{cnt}x {gname}")
-                    } else {
-                        gname
-                    };
-                    out.vram_used_bytes = used;
-                    out.vram_total_bytes = tot;
+                    if cnt > 0 {
+                        out.gpu_count = cnt;
+                        out.gpu_summary = if cnt > 1 {
+                            format!("{cnt}x {gname}")
+                        } else {
+                            gname
+                        };
+                        out.vram_used_bytes = used;
+                        out.vram_total_bytes = tot;
+                    }
                 }
             }
             if let Some(sum) = snap.get("summary") {
@@ -1358,6 +1477,8 @@ mod tests {
             pqc_fingerprint: "mlkem1024:deadbeef".to_string(),
             open_endpoint: true,
             ts_unix: now_unix(),
+            version: "0.90.0".to_string(),
+            git_commit: "test123".to_string(),
             auth_tag: String::new(),
         };
         pkt.sign("rad_pqfleet_secret_2026");

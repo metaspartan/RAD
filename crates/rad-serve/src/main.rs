@@ -2159,6 +2159,11 @@ async fn async_main() -> anyhow::Result<()> {
         security.pqc_fingerprint(),
         rad_http::FleetManager::default_store_path(opts.port),
     );
+    let updater = rad_http::UpdateManager::new(
+        env!("CARGO_PKG_VERSION"),
+        "rad-serve",
+        "rad",
+    );
     let state = Arc::new(AppState {
         workers,
         image_worker,
@@ -2176,6 +2181,7 @@ async fn async_main() -> anyhow::Result<()> {
         ui,
         security,
         fleet,
+        updater,
         metrics_auth: opts.metrics_auth,
         spec_enabled,
         spec_mode,

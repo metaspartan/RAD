@@ -1,5 +1,85 @@
 use crate::device::{BlackholeBoard, BlackholeSpec};
 use crate::tile::{bf16_to_f32, decode_bfp8_tiles, encode_bfp8_tiles, f32_to_bf16};
+#[cfg(unix)]
+use std::sync::OnceLock;
+
+#[cfg(unix)]
+struct NativeTtOps {
+    has_metalium: unsafe extern "C" fn() -> i32,
+    device_count: unsafe extern "C" fn() -> i32,
+    matmul_bfp8: unsafe extern "C" fn(*const f32, *const u8, *mut f32, i32, i32, i32, i32) -> i32,
+    rmsnorm_rope: unsafe extern "C" fn(*mut f32, *const f32, *const f32, *const f32, i32, i32, i32, f32) -> i32,
+    sdpa: unsafe extern "C" fn(*const f32, *const f32, *const f32, *mut f32, i32, i32, i32, i32) -> i32,
+    exl3_dequant: unsafe extern "C" fn(*const u16, *const f32, *mut f32, i32) -> i32,
+    allreduce_f32: unsafe extern "C" fn(*mut f32, *mut f32, i32) -> i32,
+}
+
+#[cfg(unix)]
+unsafe impl Send for NativeTtOps {}
+#[cfg(unix)]
+unsafe impl Sync for NativeTtOps {}
+
+#[cfg(unix)]
+extern "C" {
+    fn dlopen(filename: *const std::ffi::c_char, flags: i32) -> *mut std::ffi::c_void;
+    fn dlsym(handle: *mut std::ffi::c_void, symbol: *const std::ffi::c_char) -> *mut std::ffi::c_void;
+}
+
+#[cfg(unix)]
+static NATIVE_OPS: OnceLock<Option<NativeTtOps>> = OnceLock::new();
+
+#[cfg(unix)]
+fn load_native_ops() -> Option<&'static NativeTtOps> {
+    NATIVE_OPS
+        .get_or_init(|| {
+            let mut candidates: Vec<String> = Vec::new();
+            if let Ok(p) = std::env::var("RAD_TT_OPS_LIB") {
+                if !p.trim().is_empty() {
+                    candidates.push(p);
+                }
+            }
+            candidates.push("kernels/tenstorrent/librad_tt_ops.so".to_string());
+            candidates.push("./librad_tt_ops.so".to_string());
+            candidates.push("librad_tt_ops.so".to_string());
+            for path in candidates {
+                let Ok(cpath) = std::ffi::CString::new(path) else {
+                    continue;
+                };
+                let handle = unsafe { dlopen(cpath.as_ptr(), 2) };
+                if handle.is_null() {
+                    continue;
+                }
+                let sym = |name: &[u8]| -> Option<*mut std::ffi::c_void> {
+                    let cs = std::ffi::CStr::from_bytes_with_nul(name).ok()?;
+                    let ptr = unsafe { dlsym(handle, cs.as_ptr()) };
+                    if ptr.is_null() { None } else { Some(ptr) }
+                };
+                if let (Some(hm), Some(dc), Some(mm), Some(rn), Some(sd), Some(ex), Some(ar)) = (
+                    sym(b"rad_tt_has_metalium\0"),
+                    sym(b"rad_tt_device_count\0"),
+                    sym(b"rad_tt_matmul_bfp8\0"),
+                    sym(b"rad_tt_rmsnorm_rope\0"),
+                    sym(b"rad_tt_sdpa\0"),
+                    sym(b"rad_tt_exl3_dequant_fwht16\0"),
+                    sym(b"rad_tt_p300x2_allreduce_f32\0"),
+                ) {
+                    return unsafe {
+                        Some(NativeTtOps {
+                            has_metalium: std::mem::transmute(hm),
+                            device_count: std::mem::transmute(dc),
+                            matmul_bfp8: std::mem::transmute(mm),
+                            rmsnorm_rope: std::mem::transmute(rn),
+                            sdpa: std::mem::transmute(sd),
+                            exl3_dequant: std::mem::transmute(ex),
+                            allreduce_f32: std::mem::transmute(ar),
+                        })
+                    };
+                }
+            }
+            None
+        })
+        .as_ref()
+}
 
 pub struct BlackholeEngine {
     pub spec: BlackholeSpec,
@@ -8,6 +88,31 @@ pub struct BlackholeEngine {
 impl BlackholeEngine {
     pub fn new(board: BlackholeBoard) -> Self {
         Self { spec: board.spec() }
+    }
+
+    pub fn native_bridge_available(&self) -> bool {
+        #[cfg(unix)]
+        {
+            load_native_ops().is_some()
+        }
+        #[cfg(not(unix))]
+        {
+            false
+        }
+    }
+
+    pub fn native_metalium_active(&self) -> bool {
+        #[cfg(unix)]
+        {
+            if let Some(ops) = load_native_ops() {
+                return unsafe { (ops.has_metalium)() != 0 && (ops.device_count)() > 0 };
+            }
+            false
+        }
+        #[cfg(not(unix))]
+        {
+            false
+        }
     }
 
     pub fn matmul_bfp8_tiled(
@@ -19,6 +124,24 @@ impl BlackholeEngine {
         n: usize,
         fuse_silu: bool,
     ) -> Vec<f32> {
+        #[cfg(unix)]
+        if let Some(ops) = load_native_ops() {
+            let mut c = vec![0.0f32; m * n];
+            let rc = unsafe {
+                (ops.matmul_bfp8)(
+                    a.as_ptr(),
+                    b_bfp8_tiles.as_ptr(),
+                    c.as_mut_ptr(),
+                    m as i32,
+                    k as i32,
+                    n as i32,
+                    if fuse_silu { 1 } else { 0 },
+                )
+            };
+            if rc == 0 {
+                return c;
+            }
+        }
         let b = decode_bfp8_tiles(b_bfp8_tiles, k, n);
         let mut c = vec![0.0f32; m * n];
         for i in 0..m {
@@ -51,6 +174,26 @@ impl BlackholeEngine {
         head_dim: usize,
         eps: f32,
     ) {
+        #[cfg(unix)]
+        if let Some(ops) = load_native_ops() {
+            let cp = cos_tab.map(|s| s.as_ptr()).unwrap_or(std::ptr::null());
+            let sp = sin_tab.map(|s| s.as_ptr()).unwrap_or(std::ptr::null());
+            let rc = unsafe {
+                (ops.rmsnorm_rope)(
+                    x.as_mut_ptr(),
+                    weight.as_ptr(),
+                    cp,
+                    sp,
+                    seq as i32,
+                    dim as i32,
+                    head_dim as i32,
+                    eps,
+                )
+            };
+            if rc == 0 {
+                return;
+            }
+        }
         let n_heads = dim / head_dim;
         let half = head_dim / 2;
         for s in 0..seq {
@@ -96,6 +239,25 @@ impl BlackholeEngine {
         head_dim: usize,
         causal: bool,
     ) -> Vec<f32> {
+        #[cfg(unix)]
+        if let Some(ops) = load_native_ops() {
+            let mut out = vec![0.0f32; seq_q * head_dim];
+            let rc = unsafe {
+                (ops.sdpa)(
+                    q.as_ptr(),
+                    k.as_ptr(),
+                    v.as_ptr(),
+                    out.as_mut_ptr(),
+                    seq_q as i32,
+                    seq_kv as i32,
+                    head_dim as i32,
+                    if causal { 1 } else { 0 },
+                )
+            };
+            if rc == 0 {
+                return out;
+            }
+        }
         let scale = 1.0 / (head_dim as f32).sqrt();
         let mut out = vec![0.0f32; seq_q * head_dim];
         let tile_kv = 32usize;
@@ -171,6 +333,23 @@ impl BlackholeEngine {
 
     pub fn exl3_dequant_fwht16(&self, trellis_states: &[u16], scales: &[f32]) -> Vec<f32> {
         let n_blocks = trellis_states.len() / 16;
+        #[cfg(unix)]
+        if n_blocks > 0 && scales.len() >= n_blocks {
+            if let Some(ops) = load_native_ops() {
+                let mut out = vec![0.0f32; n_blocks * 16];
+                let rc = unsafe {
+                    (ops.exl3_dequant)(
+                        trellis_states.as_ptr(),
+                        scales.as_ptr(),
+                        out.as_mut_ptr(),
+                        n_blocks as i32,
+                    )
+                };
+                if rc == 0 {
+                    return out;
+                }
+            }
+        }
         let mut out = vec![0.0f32; n_blocks * 16];
         for b in 0..n_blocks {
             let mut blk = [0.0f32; 16];
@@ -231,6 +410,15 @@ impl P300x2DualMesh {
 
     pub fn ring_allreduce_sum(buf0: &mut [f32], buf1: &mut [f32]) {
         assert_eq!(buf0.len(), buf1.len());
+        #[cfg(unix)]
+        if !buf0.is_empty() {
+            if let Some(ops) = load_native_ops() {
+                let rc = unsafe { (ops.allreduce_f32)(buf0.as_mut_ptr(), buf1.as_mut_ptr(), buf0.len() as i32) };
+                if rc == 0 {
+                    return;
+                }
+            }
+        }
         for i in 0..buf0.len() {
             let s = buf0[i] + buf1[i];
             buf0[i] = s;

@@ -12,7 +12,8 @@
     <div class="topbar-left">
       <div class="brand">
         <span class="brand-name">RAD</span>
-        <span class="brand-ver" id="verPill">v0.79</span>
+        <span class="brand-ver" id="verPill">v0.90.0</span>
+        <button type="button" class="top-update-pill hidden" id="btnTopUpdate" title="New RAD update available on GitHub">Update available</button>
       </div>
       <span class="top-sep">/</span>
       <span class="top-model" id="llmName">Loading...</span>
@@ -829,7 +830,7 @@
           <span class="sec-title">DETECTED &amp; PAIRED LAN HARDWARE</span>
           <span class="sec-sub" id="flPeerSummary">1 node online</span>
         </div>
-        <div class="hw-gpus" id="fleetNodesGrid"></div>
+        <div class="fleet-grid" id="fleetNodesGrid"></div>
       </div>
     </section>
 
@@ -997,6 +998,49 @@
                 <button type="button" class="btn-line hidden" id="btnLockUi">Lock / Sign out</button>
               </div>
             </form>
+          </div>
+        </div>
+      </div>
+
+      <div class="sec-block" id="updateBlock">
+        <div class="rule"></div>
+        <div class="sub-split" style="margin-top:20px">
+          <div class="sub-col">
+            <div class="sec-head">
+              <span class="sec-title">SOFTWARE UPDATE (GITHUB)</span>
+              <span class="sec-pill sec-pill-open" id="updStatusBadge">UP TO DATE</span>
+            </div>
+            <div class="kv-list" style="margin-bottom:14px">
+              <div class="kv-row"><span>Repository</span><strong id="updRepo">metaspartan/RAD (main)</strong></div>
+              <div class="kv-row"><span>Installed version</span><strong id="updCurrent">--</strong></div>
+              <div class="kv-row"><span>Latest on GitHub</span><strong id="updLatest">--</strong></div>
+              <div class="kv-row"><span>Latest release</span><strong id="updRelease">--</strong></div>
+              <div class="kv-row"><span>Latest commit</span><strong id="updCommitMsg">--</strong></div>
+              <div class="kv-row"><span>Repository path</span><strong id="updRepoDir">--</strong></div>
+            </div>
+            <div class="set-form">
+              <label class="toggle-row">
+                <span class="toggle-copy">Auto-restart server automatically after successful release build</span>
+                <span class="toggle"><input type="checkbox" id="updAutoRestart" checked><span class="toggle-track"><span class="toggle-thumb"></span></span></span>
+              </label>
+              <label class="toggle-row">
+                <span class="toggle-copy">Force clean reset to origin/main (discards local tracked modifications)</span>
+                <span class="toggle"><input type="checkbox" id="updForceReset"><span class="toggle-track"><span class="toggle-thumb"></span></span></span>
+              </label>
+              <div class="form-btns">
+                <button type="button" class="btn-line" id="btnCheckUpdate">Check GitHub</button>
+                <button type="button" class="btn-solid" id="btnApplyUpdate">Pull &amp; Rebuild</button>
+                <button type="button" class="btn-line btn-warn hidden" id="btnRestartUpdate">Restart Server</button>
+              </div>
+            </div>
+          </div>
+          <div class="sub-col">
+            <div class="sec-head">
+              <span class="sec-title">UPDATE BUILD PROGRESS</span>
+              <span class="sec-sub" id="updPhaseText">Ready</span>
+            </div>
+            <div class="hair-bar" style="margin-bottom:12px"><div class="hair-fill" id="updProgressBar" style="width:0%"></div></div>
+            <pre class="update-log" id="updLogOut">Click "Check GitHub" to check metaspartan/RAD for new commits or releases.</pre>
           </div>
         </div>
       </div>

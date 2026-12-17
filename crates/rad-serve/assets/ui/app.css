@@ -1568,11 +1568,72 @@ textarea:focus, input:focus, select:focus {
   color: var(--ink);
   font-variant-numeric: tabular-nums;
 }
+.fleet-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(360px, 1fr));
+  gap: 14px;
+  align-items: stretch;
+}
+.fleet-card {
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+  overflow: hidden;
+  padding: 14px 16px;
+  background: var(--bg-2);
+  border: 1px solid var(--line);
+  border-radius: 4px;
+  gap: 6px;
+}
+.fleet-card .gpu-top {
+  gap: 8px;
+  min-width: 0;
+  margin-bottom: 2px;
+}
+.fleet-card .gpu-name {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.fleet-card .cluster-role {
+  flex-shrink: 0;
+  white-space: nowrap;
+}
+.fleet-card .scol-kv {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  gap: 10px;
+  min-width: 0;
+}
+.fleet-card .scol-kv span {
+  flex-shrink: 0;
+}
+.fleet-card .scol-kv b {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  text-align: right;
+  font-variant-numeric: tabular-nums;
+}
+.fleet-ver-pill {
+  font-family: var(--mono);
+  font-size: 10px;
+  color: var(--slate);
+  background: var(--bg-3);
+  border: 1px solid var(--line);
+  border-radius: 3px;
+  padding: 1px 6px;
+  margin-left: 6px;
+  vertical-align: middle;
+}
 .fleet-models {
   display: flex;
   flex-wrap: wrap;
   gap: 5px;
-  margin-top: 8px;
+  margin-top: 6px;
 }
 .fleet-tag {
   font-family: var(--mono);
@@ -1582,12 +1643,49 @@ textarea:focus, input:focus, select:focus {
   border: 1px solid var(--line);
   border-radius: 3px;
   padding: 2px 7px;
+  max-width: 100%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
 .fleet-actions {
   display: flex;
   align-items: center;
+  flex-wrap: wrap;
   gap: 8px;
-  margin-top: 10px;
+  margin-top: auto;
+  padding-top: 10px;
+}
+.top-update-pill {
+  font-family: var(--mono);
+  font-size: 10px;
+  letter-spacing: 0.04em;
+  color: var(--mint);
+  background: rgba(46, 230, 166, 0.12);
+  border: 1px solid rgba(46, 230, 166, 0.4);
+  border-radius: 3px;
+  padding: 2px 7px;
+  margin-left: 6px;
+  cursor: pointer;
+}
+.top-update-pill:hover {
+  background: rgba(46, 230, 166, 0.22);
+}
+.update-log {
+  margin: 0;
+  padding: 12px 14px;
+  min-height: 180px;
+  max-height: 280px;
+  overflow: auto;
+  background: var(--bg-2);
+  border: 1px solid var(--line);
+  border-radius: 4px;
+  font-family: var(--mono);
+  font-size: 11px;
+  line-height: 1.5;
+  color: var(--ink-2);
+  white-space: pre-wrap;
+  word-break: break-word;
 }
 .dojo-kgrid { display: grid; grid-template-columns: repeat(auto-fill, minmax(150px, 1fr)); gap: 6px; }
 .dojo-kv { background: var(--bg-3); border: 1px solid var(--line); border-radius: 3px; padding: 5px 8px; display: flex; justify-content: space-between; gap: 8px; }
