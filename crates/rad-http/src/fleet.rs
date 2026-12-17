@@ -492,6 +492,7 @@ impl FleetManager {
         if let Ok(mut g) = self.inner.write() {
             g.manual_peers.retain(|m| m.api_url != mp.api_url);
             g.manual_peers.push(mp);
+            g.peers.retain(|_, p| p.api_url != peer.api_url);
             g.peers.insert(id, peer);
             self.save_locked(&g);
         }
@@ -796,45 +797,55 @@ impl FleetManager {
                             } else {
                                 None
                             };
-                            let existing_key = g
-                                .peers
-                                .values()
-                                .find(|p| p.api_url == api_url)
-                                .and_then(|p| p.api_key.clone());
-                            let existing_ver = g
-                                .peers
-                                .get(&pkt.node_id)
-                                .map(|p| p.pqc_verified)
-                                .unwrap_or(false);
-                            g.peers.insert(
-                                pkt.node_id.clone(),
-                                FleetPeer {
-                                    id: pkt.node_id,
-                                    name: pkt.name,
-                                    host,
-                                    api_port: pkt.api_port,
-                                    ui_port: if pkt.ui_port > 0 { Some(pkt.ui_port) } else { None },
-                                    api_url,
-                                    ui_url,
-                                    source: "lan-udp".to_string(),
-                                    status: "online".to_string(),
-                                    backend: pkt.backend,
-                                    gpu_count: pkt.gpu_count,
-                                    gpu_summary: pkt.gpu_summary,
-                                    vram_used_bytes: pkt.vram_used_bytes,
-                                    vram_total_bytes: pkt.vram_total_bytes,
-                                    models: pkt.models,
-                                    active_reqs: pkt.active_reqs,
-                                    decode_tps: pkt.decode_tps,
-                                    prefill_tps: pkt.prefill_tps,
-                                    latency_ms: 1.0,
-                                    pqc_fingerprint: pkt.pqc_fingerprint,
-                                    pqc_verified: existing_ver,
-                                    open_endpoint: pkt.open_endpoint,
-                                    last_seen_unix: now,
-                                    api_key: existing_key,
-                                },
-                            );
+                            if let Some(existing) = g.peers.values_mut().find(|p| p.api_url == api_url) {
+                                existing.status = "online".to_string();
+                                existing.backend = pkt.backend;
+                                existing.gpu_count = pkt.gpu_count;
+                                existing.gpu_summary = pkt.gpu_summary;
+                                existing.vram_used_bytes = pkt.vram_used_bytes;
+                                existing.vram_total_bytes = pkt.vram_total_bytes;
+                                if !pkt.models.is_empty() {
+                                    existing.models = pkt.models;
+                                }
+                                existing.active_reqs = pkt.active_reqs;
+                                existing.decode_tps = pkt.decode_tps;
+                                existing.prefill_tps = pkt.prefill_tps;
+                                if !pkt.pqc_fingerprint.is_empty() {
+                                    existing.pqc_fingerprint = pkt.pqc_fingerprint;
+                                }
+                                existing.open_endpoint = pkt.open_endpoint;
+                                existing.last_seen_unix = now;
+                            } else {
+                                g.peers.insert(
+                                    pkt.node_id.clone(),
+                                    FleetPeer {
+                                        id: pkt.node_id,
+                                        name: pkt.name,
+                                        host,
+                                        api_port: pkt.api_port,
+                                        ui_port: if pkt.ui_port > 0 { Some(pkt.ui_port) } else { None },
+                                        api_url,
+                                        ui_url,
+                                        source: "lan-udp".to_string(),
+                                        status: "online".to_string(),
+                                        backend: pkt.backend,
+                                        gpu_count: pkt.gpu_count,
+                                        gpu_summary: pkt.gpu_summary,
+                                        vram_used_bytes: pkt.vram_used_bytes,
+                                        vram_total_bytes: pkt.vram_total_bytes,
+                                        models: pkt.models,
+                                        active_reqs: pkt.active_reqs,
+                                        decode_tps: pkt.decode_tps,
+                                        prefill_tps: pkt.prefill_tps,
+                                        latency_ms: 1.0,
+                                        pqc_fingerprint: pkt.pqc_fingerprint,
+                                        pqc_verified: false,
+                                        open_endpoint: pkt.open_endpoint,
+                                        last_seen_unix: now,
+                                        api_key: None,
+                                    },
+                                );
+                            }
                         }
                     }
                     Err(_) => {
@@ -1024,6 +1035,7 @@ fn probe_single_peer(peer: &FleetPeer) -> FleetPeer {
                 if let Some(arr) = val.get("data").and_then(|v| v.as_array()) {
                     let mods: Vec<String> = arr
                         .iter()
+                        .filter(|m| m.get("routed").and_then(|v| v.as_bool()) != Some(true))
                         .filter_map(|m| m.get("id").and_then(|v| v.as_str()).map(|s| s.to_string()))
                         .collect();
                     if !mods.is_empty() {

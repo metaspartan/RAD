@@ -1040,16 +1040,22 @@ pub(crate) fn spawn_ui_sampler(st: Arc<AppState>) {
             let busy = active > 0 || st.ui.is_busy();
             let hw = st.ui.sample_tick(active);
             if tick_n % 3 == 0 {
+                let active_n = st.gpu_ids.len().max(1).min(hw.gpus.len().max(1));
+                let active_gpus = if hw.gpus.len() > active_n {
+                    &hw.gpus[..active_n]
+                } else {
+                    &hw.gpus[..]
+                };
                 let mut v_used = 0u64;
                 let mut v_tot = 0u64;
-                for g in &hw.gpus {
+                for g in active_gpus {
                     v_used = v_used.saturating_add(g.vram_used_bytes);
                     v_tot = v_tot.saturating_add(g.vram_total_bytes);
                 }
-                let gsum = if hw.gpus.len() > 1 {
-                    format!("{}x {}", hw.gpus.len(), hw.gpus[0].name)
+                let gsum = if active_gpus.len() > 1 {
+                    format!("{}x {}", active_gpus.len(), active_gpus[0].name)
                 } else {
-                    hw.gpus.first().map(|g| g.name.clone()).unwrap_or_else(|| "CPU".to_string())
+                    active_gpus.first().map(|g| g.name.clone()).unwrap_or_else(|| "CPU".to_string())
                 };
                 let mut local_models = Vec::new();
                 if !st.workers.is_empty() {
@@ -1078,7 +1084,7 @@ pub(crate) fn spawn_ui_sampler(st: Arc<AppState>) {
                     api_port: st.port,
                     ui_port: st.ui.ui_port,
                     backend: hw.backend.clone(),
-                    gpu_count: hw.gpus.len().max(1),
+                    gpu_count: active_gpus.len().max(1),
                     gpu_summary: gsum,
                     vram_used_bytes: v_used,
                     vram_total_bytes: v_tot,

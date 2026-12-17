@@ -775,13 +775,14 @@
       const tStr = maxT != null ? Math.round(maxT) + 'C' : '--';
       const pStr = totP > 0 ? Math.round(totP) + 'W' : '--';
       $('msThermal').textContent = tStr + ' · ' + pStr;
-    } else if (gpusAll.length > 1) {
-      const usedB = gpusAll.reduce((a, g) => a + (g.vram_used_bytes || 0), 0);
-      const totB = gpusAll.reduce((a, g) => a + (g.vram_total_bytes || 0), 0);
-      const avgU = gpusAll.reduce((a, g) => a + (g.gpu_util_pct || 0), 0) / gpusAll.length;
-      const maxT = gpusAll.reduce((m, g) => (g.temp_c != null && (m == null || g.temp_c > m) ? g.temp_c : m), null);
-      const totP = gpusAll.reduce((a, g) => a + (g.power_w || 0), 0);
-      $('gpuShortName').textContent = gpusAll.length + 'x ' + gpusAll[0].name;
+    } else if (gpusAll.length > 1 && (m.gpu_count || 1) > 1) {
+      const activeGpus = gpusAll.slice(0, m.gpu_count || gpusAll.length);
+      const usedB = activeGpus.reduce((a, g) => a + (g.vram_used_bytes || 0), 0);
+      const totB = activeGpus.reduce((a, g) => a + (g.vram_total_bytes || 0), 0);
+      const avgU = activeGpus.reduce((a, g) => a + (g.gpu_util_pct || 0), 0) / activeGpus.length;
+      const maxT = activeGpus.reduce((m, g) => (g.temp_c != null && (m == null || g.temp_c > m) ? g.temp_c : m), null);
+      const totP = activeGpus.reduce((a, g) => a + (g.power_w || 0), 0);
+      $('gpuShortName').textContent = activeGpus.length + 'x ' + activeGpus[0].name;
       $('vramSummary').textContent = (usedB / (1024 ** 3)).toFixed(1) + ' / ' + (totB / (1024 ** 3)).toFixed(1) + ' GB';
       $('msGpu').textContent = Math.round(avgU || 0) + '%';
       const tStr = maxT != null ? Math.round(maxT) + 'C' : '--';
@@ -1579,9 +1580,9 @@
       + '<div class="scol-kv"><span>VRAM</span><b>' + fmtBytes(loc.vram_used_bytes) + ' / ' + fmtBytes(loc.vram_total_bytes) + ' (' + locPct.toFixed(1) + '%)</b></div>'
       + '<div class="hair-bar"><div class="hair-fill" style="width:' + Math.min(100, locPct).toFixed(1) + '%"></div></div>'
       + '<div class="gpu-grid">'
-      + '<div class="gstat"><span>Endpoint</span><strong>' + esc((loc.host || 'local') + ':' + (loc.api_port || 8088)) + '</strong></div>'
+      + '<div class="gstat"><span>Endpoint</span><strong title="' + esc((loc.host || 'local') + ':' + (loc.api_port || 8088)) + '">' + esc((loc.host || 'local') + ':' + (loc.api_port || 8088)) + '</strong></div>'
       + '<div class="gstat"><span>Decode</span><strong>' + Number(loc.decode_tps || 0).toFixed(1) + ' tok/s</strong></div>'
-      + '<div class="gstat"><span>PQ Identity</span><strong>' + esc(loc.pqc_fingerprint || '--') + '</strong></div>'
+      + '<div class="gstat"><span>PQ Identity</span><strong title="' + esc(loc.pqc_fingerprint || '--') + '">' + esc(loc.pqc_fingerprint || '--') + '</strong></div>'
       + '</div>'
       + '<div class="fleet-models">' + (loc.models || []).map((m) => '<span class="fleet-tag">' + esc(m) + '</span>').join('') + '</div>'
       + '</div>'
@@ -1600,9 +1601,9 @@
         + '<div class="scol-kv"><span>VRAM</span><b>' + fmtBytes(p.vram_used_bytes) + ' / ' + fmtBytes(p.vram_total_bytes) + ' (' + pct.toFixed(1) + '%)</b></div>'
         + '<div class="hair-bar"><div class="hair-fill" style="width:' + Math.min(100, pct).toFixed(1) + '%"></div></div>'
         + '<div class="gpu-grid">'
-        + '<div class="gstat"><span>API</span><strong>' + esc(p.api_url || '--') + '</strong></div>'
+        + '<div class="gstat"><span>API</span><strong title="' + esc(p.api_url || '--') + '">' + esc((p.host || '--') + ':' + (p.api_port || '')) + '</strong></div>'
         + '<div class="gstat"><span>Latency / Speed</span><strong>' + (p.latency_ms > 0 ? p.latency_ms.toFixed(1) + 'ms' : '--') + ' · ' + Number(p.decode_tps || 0).toFixed(1) + ' t/s</strong></div>'
-        + '<div class="gstat"><span>PQ Fingerprint</span><strong>' + esc(p.pqc_fingerprint || '--') + '</strong></div>'
+        + '<div class="gstat"><span>PQ Fingerprint</span><strong title="' + esc(p.pqc_fingerprint || '--') + '">' + esc(p.pqc_fingerprint || '--') + '</strong></div>'
         + '</div>'
         + '<div class="fleet-models">' + ((p.models && p.models.length) ? p.models.map((m) => '<span class="fleet-tag">' + esc(m) + '</span>').join('') : '<span class="c-dim">No models advertised</span>') + '</div>'
         + '<div class="fleet-actions">'
