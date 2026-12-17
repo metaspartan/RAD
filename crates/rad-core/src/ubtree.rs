@@ -937,10 +937,10 @@ impl UBTreeDrafter {
         stats: &AdaptiveSuffixStats,
         max_len: usize,
     ) -> Option<UBTreeProposal> {
-        let cap = max_len.clamp(1, 63);
+        let cap = max_len.clamp(1, 159);
         let mut draft = self.suffix.propose_adaptive(corpus, stats, cap, 4, 0.20, 2.2)?;
         if self.df2_selector.is_some() {
-            let lim = if draft.match_len <= 5 { 15 } else if draft.match_len <= 8 { 31 } else if draft.match_len <= 14 { 47 } else { cap };
+            let lim = if draft.match_len <= 5 { 15 } else if draft.match_len <= 8 { 31 } else if draft.match_len <= 14 { 63 } else { cap };
             if draft.tokens.len() > lim {
                 draft.tokens.truncate(lim);
             }
@@ -1177,6 +1177,16 @@ impl UBTreeDrafter {
     ) -> Result<()> {
         let n_tok = path.len();
         if n_tok == 0 {
+            return Ok(());
+        }
+        if n_tok > self.inj_chunk {
+            let ch_sz = self.inj_chunk.max(1);
+            let mut off = 0usize;
+            while off < n_tok {
+                let end = (off + ch_sz).min(n_tok);
+                self.inject_accepted_path_dev(target, &path[off..end], pos0 + off)?;
+                off = end;
+            }
             return Ok(());
         }
         self.gamma_ds.observe(n_tok.saturating_sub(1), self.block_size);

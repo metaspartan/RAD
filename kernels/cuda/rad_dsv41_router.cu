@@ -4,6 +4,30 @@
 #include <stdint.h>
 #include <math.h>
 
+extern "C" void rad_cuda_mhc_cublas_proj_f32(
+    const __nv_bfloat16* streams,
+    const __nv_bfloat16* hc_fn,
+    float* h_coeff,
+    int M,
+    int D4,
+    cudaStream_t stream
+);
+
+__device__ __forceinline__ float4 rtr_bf16x4_to_f4(uint2 u) {
+    float2 a = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&u.x));
+    float2 b = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&u.y));
+    return make_float4(a.x, a.y, b.x, b.y);
+}
+
+__device__ __forceinline__ uint2 rtr_f4_to_bf16x4(float4 v) {
+    __nv_bfloat162 a = __floats2bfloat162_rn(v.x, v.y);
+    __nv_bfloat162 b = __floats2bfloat162_rn(v.z, v.w);
+    uint2 out;
+    out.x = *reinterpret_cast<const uint32_t*>(&a);
+    out.y = *reinterpret_cast<const uint32_t*>(&b);
+    return out;
+}
+
 __device__ __forceinline__ void router_mma_m16n8k16_f32(
     float& d0, float& d1, float& d2, float& d3,
     uint32_t a0, uint32_t a1, uint32_t a2, uint32_t a3,
@@ -199,8 +223,8 @@ void moe_gate_logits_mma_smallm_f16_k(
 
 __global__ __launch_bounds__(256)
 void mhc_coeff_proj_24_8tok_k(
-    const float* __restrict__ streams,
-    const float* __restrict__ hc_fn,
+    const __nv_bfloat16* __restrict__ streams,
+    const __nv_bfloat16* __restrict__ hc_fn,
     const float* __restrict__ hc_base,
     const float* __restrict__ hc_scale,
     float* __restrict__ h_coeff,
@@ -216,11 +240,11 @@ void mhc_coeff_proj_24_8tok_k(
     int warp = t >> 5;
     int c0 = warp * 3;
     int d4_vec = D4 >> 2;
-    const float4* fn4 = reinterpret_cast<const float4*>(hc_fn);
-    const float4* sr[8];
+    const uint2* fn4 = reinterpret_cast<const uint2*>(hc_fn);
+    const uint2* sr[8];
     #pragma unroll
     for (int r = 0; r < 8; ++r) {
-        sr[r] = (m0 + r < M) ? reinterpret_cast<const float4*>(streams + (size_t)(m0 + r) * D4) : nullptr;
+        sr[r] = (m0 + r < M) ? reinterpret_cast<const uint2*>(streams + (size_t)(m0 + r) * D4) : nullptr;
     }
 
     float dot[8][3];
@@ -232,13 +256,13 @@ void mhc_coeff_proj_24_8tok_k(
     }
 
     for (int i = lane; i < d4_vec; i += 32) {
-        float4 w0 = __ldg(fn4 + (size_t)(c0 + 0) * d4_vec + i);
-        float4 w1 = __ldg(fn4 + (size_t)(c0 + 1) * d4_vec + i);
-        float4 w2 = __ldg(fn4 + (size_t)(c0 + 2) * d4_vec + i);
+        float4 w0 = rtr_bf16x4_to_f4(__ldg(fn4 + (size_t)(c0 + 0) * d4_vec + i));
+        float4 w1 = rtr_bf16x4_to_f4(__ldg(fn4 + (size_t)(c0 + 1) * d4_vec + i));
+        float4 w2 = rtr_bf16x4_to_f4(__ldg(fn4 + (size_t)(c0 + 2) * d4_vec + i));
         #pragma unroll
         for (int r = 0; r < 8; ++r) {
             if (sr[r]) {
-                float4 x = sr[r][i];
+                float4 x = rtr_bf16x4_to_f4(sr[r][i]);
                 if (warp == 0) ss[r] = fmaf(x.x, x.x, fmaf(x.y, x.y, fmaf(x.z, x.z, fmaf(x.w, x.w, ss[r]))));
                 dot[r][0] = fmaf(x.x, w0.x, fmaf(x.y, w0.y, fmaf(x.z, w0.z, fmaf(x.w, w0.w, dot[r][0]))));
                 dot[r][1] = fmaf(x.x, w1.x, fmaf(x.y, w1.y, fmaf(x.z, w1.z, fmaf(x.w, w1.w, dot[r][1]))));
@@ -281,8 +305,8 @@ void mhc_coeff_proj_24_8tok_k(
 
 __global__ __launch_bounds__(256)
 void mhc_coeff_proj_24_k(
-    const float* __restrict__ streams,
-    const float* __restrict__ hc_fn,
+    const __nv_bfloat16* __restrict__ streams,
+    const __nv_bfloat16* __restrict__ hc_fn,
     const float* __restrict__ hc_base,
     const float* __restrict__ hc_scale,
     float* __restrict__ h_coeff,
@@ -296,8 +320,8 @@ void mhc_coeff_proj_24_k(
     int lane = t & 31;
     int warp = t >> 5;
     int d4_vec = D4 >> 2;
-    const float4* sr4 = reinterpret_cast<const float4*>(streams + (size_t)mr * D4);
-    const float4* fn4 = reinterpret_cast<const float4*>(hc_fn);
+    const uint2* sr4 = reinterpret_cast<const uint2*>(streams + (size_t)mr * D4);
+    const uint2* fn4 = reinterpret_cast<const uint2*>(hc_fn);
 
     float ss = 0.0f;
     float dot[24];
@@ -305,11 +329,11 @@ void mhc_coeff_proj_24_k(
     for (int c = 0; c < 24; ++c) dot[c] = 0.0f;
 
     for (int i = t; i < d4_vec; i += blockDim.x) {
-        float4 x = sr4[i];
+        float4 x = rtr_bf16x4_to_f4(sr4[i]);
         ss = fmaf(x.x, x.x, fmaf(x.y, x.y, fmaf(x.z, x.z, fmaf(x.w, x.w, ss))));
         #pragma unroll
         for (int c = 0; c < 24; ++c) {
-            float4 w = __ldg(fn4 + (size_t)c * d4_vec + i);
+            float4 w = rtr_bf16x4_to_f4(__ldg(fn4 + (size_t)c * d4_vec + i));
             dot[c] = fmaf(x.x, w.x, fmaf(x.y, w.y, fmaf(x.z, w.z, fmaf(x.w, w.w, dot[c]))));
         }
     }
@@ -510,7 +534,9 @@ void moe_topk_select_k(
     int M,
     int n_experts,
     int top_k,
-    float scaling_factor
+    float scaling_factor,
+    float expert_top_p,
+    int keep_first_full
 ) {
     int warp = threadIdx.x >> 5;
     int lane = threadIdx.x & 31;
@@ -562,17 +588,49 @@ void moe_topk_select_k(
     if (lane == 0) {
         float wsum = 0.0f;
         for (int k = 0; k < top_k; ++k) wsum += weights[k];
-        float inv = scaling_factor / fmaxf(wsum, 1e-20f);
-        for (int k = 0; k < top_k; ++k) {
-            ids_out[k] = chosen[k];
-            w_out[k] = weights[k] * inv;
+        if (expert_top_p > 0.0f && expert_top_p < 0.999f && !(keep_first_full && mr == 0)) {
+            for (int i = 1; i < top_k; ++i) {
+                float kw = weights[i];
+                int ki = chosen[i];
+                int j = i - 1;
+                while (j >= 0 && weights[j] < kw) {
+                    weights[j + 1] = weights[j];
+                    chosen[j + 1] = chosen[j];
+                    j -= 1;
+                }
+                weights[j + 1] = kw;
+                chosen[j + 1] = ki;
+            }
+            float thresh = wsum * expert_top_p;
+            float cum = 0.0f;
+            float kept_sum = 0.0f;
+            for (int k = 0; k < top_k; ++k) {
+                if (k == 0 || cum < thresh) {
+                    cum += weights[k];
+                    kept_sum += weights[k];
+                } else {
+                    chosen[k] = -1;
+                    weights[k] = 0.0f;
+                }
+            }
+            float inv = scaling_factor / fmaxf(kept_sum, 1e-20f);
+            for (int k = 0; k < top_k; ++k) {
+                ids_out[k] = chosen[k];
+                w_out[k] = weights[k] * inv;
+            }
+        } else {
+            float inv = scaling_factor / fmaxf(wsum, 1e-20f);
+            for (int k = 0; k < top_k; ++k) {
+                ids_out[k] = chosen[k];
+                w_out[k] = weights[k] * inv;
+            }
         }
     }
 }
 
 __global__ void mhc_coeff_proj_k(
-    const float* __restrict__ streams,
-    const float* __restrict__ hc_fn,
+    const __nv_bfloat16* __restrict__ streams,
+    const __nv_bfloat16* __restrict__ hc_fn,
     const float* __restrict__ hc_base,
     const float* __restrict__ hc_scale,
     float* __restrict__ h_coeff,
@@ -585,14 +643,14 @@ __global__ void mhc_coeff_proj_k(
     int mr = blockIdx.y;
     if (c >= 24) return;
     int t = threadIdx.x;
-    const float4* sr4 = reinterpret_cast<const float4*>(streams + (size_t)mr * D4);
-    const float4* row4 = reinterpret_cast<const float4*>(hc_fn + (size_t)c * D4);
+    const uint2* sr4 = reinterpret_cast<const uint2*>(streams + (size_t)mr * D4);
+    const uint2* row4 = reinterpret_cast<const uint2*>(hc_fn + (size_t)c * D4);
     int d4_vec = D4 >> 2;
     float dot = 0.0f;
     float ss = 0.0f;
     for (int i = t; i < d4_vec; i += blockDim.x) {
-        float4 x = sr4[i];
-        float4 w = row4[i];
+        float4 x = rtr_bf16x4_to_f4(sr4[i]);
+        float4 w = rtr_bf16x4_to_f4(row4[i]);
         ss = fmaf(x.x, x.x, fmaf(x.y, x.y, fmaf(x.z, x.z, fmaf(x.w, x.w, ss))));
         dot = fmaf(x.x, w.x, fmaf(x.y, w.y, fmaf(x.z, w.z, fmaf(x.w, w.w, dot))));
     }
@@ -629,10 +687,11 @@ __global__ void mhc_coeff_proj_k(
 }
 
 __global__ void mhc_pre_mix_rmsnorm_f16_k(
-    const float* __restrict__ streams,
+    const __nv_bfloat16* __restrict__ streams,
     const float* __restrict__ prev_pre,
     const __nv_bfloat16* __restrict__ norm_w,
     half* __restrict__ y_out,
+    float* __restrict__ out_rsqrt4,
     int D,
     float eps
 ) {
@@ -640,6 +699,7 @@ __global__ void mhc_pre_mix_rmsnorm_f16_k(
     int t = threadIdx.x;
     __shared__ float s_pre[4];
     __shared__ float sm[8];
+    __shared__ float sm4[8];
     if (t < 4) {
         if (prev_pre) {
             s_pre[t] = prev_pre[(size_t)mr * 4 + t];
@@ -650,17 +710,24 @@ __global__ void mhc_pre_mix_rmsnorm_f16_k(
     __syncthreads();
     float p0 = s_pre[0], p1 = s_pre[1], p2 = s_pre[2], p3 = s_pre[3];
     int d4 = D >> 2;
-    const float4* sr4 = reinterpret_cast<const float4*>(streams + (size_t)mr * 4 * D);
+    const uint2* sr4 = reinterpret_cast<const uint2*>(streams + (size_t)mr * 4 * D);
     float4 vals[6];
     float ss = 0.0f;
+    float ss4 = 0.0f;
     #pragma unroll
     for (int k = 0; k < 6; ++k) {
         int i4 = t + k * 256;
         if (i4 < d4) {
-            float4 a = sr4[0 * d4 + i4];
-            float4 b = sr4[1 * d4 + i4];
-            float4 c = sr4[2 * d4 + i4];
-            float4 d = sr4[3 * d4 + i4];
+            float4 a = rtr_bf16x4_to_f4(sr4[0 * d4 + i4]);
+            float4 b = rtr_bf16x4_to_f4(sr4[1 * d4 + i4]);
+            float4 c = rtr_bf16x4_to_f4(sr4[2 * d4 + i4]);
+            float4 d = rtr_bf16x4_to_f4(sr4[3 * d4 + i4]);
+            if (out_rsqrt4) {
+                ss4 = fmaf(a.x, a.x, fmaf(a.y, a.y, fmaf(a.z, a.z, fmaf(a.w, a.w, ss4))));
+                ss4 = fmaf(b.x, b.x, fmaf(b.y, b.y, fmaf(b.z, b.z, fmaf(b.w, b.w, ss4))));
+                ss4 = fmaf(c.x, c.x, fmaf(c.y, c.y, fmaf(c.z, c.z, fmaf(c.w, c.w, ss4))));
+                ss4 = fmaf(d.x, d.x, fmaf(d.y, d.y, fmaf(d.z, d.z, fmaf(d.w, d.w, ss4))));
+            }
             float4 v;
             v.x = p0 * a.x + p1 * b.x + p2 * c.x + p3 * d.x;
             v.y = p0 * a.y + p1 * b.y + p2 * c.y + p3 * d.y;
@@ -671,10 +738,16 @@ __global__ void mhc_pre_mix_rmsnorm_f16_k(
         }
     }
     for (int i4 = t + 6 * 256; i4 < d4; i4 += 256) {
-        float4 a = sr4[0 * d4 + i4];
-        float4 b = sr4[1 * d4 + i4];
-        float4 c = sr4[2 * d4 + i4];
-        float4 d = sr4[3 * d4 + i4];
+        float4 a = rtr_bf16x4_to_f4(sr4[0 * d4 + i4]);
+        float4 b = rtr_bf16x4_to_f4(sr4[1 * d4 + i4]);
+        float4 c = rtr_bf16x4_to_f4(sr4[2 * d4 + i4]);
+        float4 d = rtr_bf16x4_to_f4(sr4[3 * d4 + i4]);
+        if (out_rsqrt4) {
+            ss4 = fmaf(a.x, a.x, fmaf(a.y, a.y, fmaf(a.z, a.z, fmaf(a.w, a.w, ss4))));
+            ss4 = fmaf(b.x, b.x, fmaf(b.y, b.y, fmaf(b.z, b.z, fmaf(b.w, b.w, ss4))));
+            ss4 = fmaf(c.x, c.x, fmaf(c.y, c.y, fmaf(c.z, c.z, fmaf(c.w, c.w, ss4))));
+            ss4 = fmaf(d.x, d.x, fmaf(d.y, d.y, fmaf(d.z, d.z, fmaf(d.w, d.w, ss4))));
+        }
         float vx = p0 * a.x + p1 * b.x + p2 * c.x + p3 * d.x;
         float vy = p0 * a.y + p1 * b.y + p2 * c.y + p3 * d.y;
         float vz = p0 * a.z + p1 * b.z + p2 * c.z + p3 * d.z;
@@ -685,11 +758,20 @@ __global__ void mhc_pre_mix_rmsnorm_f16_k(
     int warp = t >> 5;
     for (int m = 16; m > 0; m >>= 1) ss += __shfl_xor_sync(0xFFFFFFFFu, ss, m);
     if (lane == 0) sm[warp] = ss;
+    if (out_rsqrt4) {
+        for (int m = 16; m > 0; m >>= 1) ss4 += __shfl_xor_sync(0xFFFFFFFFu, ss4, m);
+        if (lane == 0) sm4[warp] = ss4;
+    }
     __syncthreads();
     if (warp == 0) {
         float v = (lane < 8) ? sm[lane] : 0.0f;
         for (int m = 4; m > 0; m >>= 1) v += __shfl_xor_sync(0xFFFFFFFFu, v, m);
         if (lane == 0) sm[0] = rsqrtf(v / (float)D + eps);
+        if (out_rsqrt4) {
+            float v4 = (lane < 8) ? sm4[lane] : 0.0f;
+            for (int m = 4; m > 0; m >>= 1) v4 += __shfl_xor_sync(0xFFFFFFFFu, v4, m);
+            if (lane == 0) out_rsqrt4[(size_t)mr * 4] = rsqrtf(v4 / (float)(4 * D) + eps);
+        }
     }
     __syncthreads();
     float inv = sm[0];
@@ -712,10 +794,10 @@ __global__ void mhc_pre_mix_rmsnorm_f16_k(
         }
     }
     for (int i4 = t + 6 * 256; i4 < d4; i4 += 256) {
-        float4 a = sr4[0 * d4 + i4];
-        float4 b = sr4[1 * d4 + i4];
-        float4 c = sr4[2 * d4 + i4];
-        float4 d = sr4[3 * d4 + i4];
+        float4 a = rtr_bf16x4_to_f4(sr4[0 * d4 + i4]);
+        float4 b = rtr_bf16x4_to_f4(sr4[1 * d4 + i4]);
+        float4 c = rtr_bf16x4_to_f4(sr4[2 * d4 + i4]);
+        float4 d = rtr_bf16x4_to_f4(sr4[3 * d4 + i4]);
         float vx = p0 * a.x + p1 * b.x + p2 * c.x + p3 * d.x;
         float vy = p0 * a.y + p1 * b.y + p2 * c.y + p3 * d.y;
         float vz = p0 * a.z + p1 * b.z + p2 * c.z + p3 * d.z;
@@ -733,7 +815,7 @@ __global__ void mhc_pre_mix_rmsnorm_f16_k(
 }
 
 __global__ void mhc_pre_mix_f16_k(
-    const float* __restrict__ streams,
+    const __nv_bfloat16* __restrict__ streams,
     const float* __restrict__ prev_pre,
     float* __restrict__ branch_in,
     int D
@@ -751,11 +833,11 @@ __global__ void mhc_pre_mix_f16_k(
     int i4 = blockIdx.x * blockDim.x + threadIdx.x;
     int d4 = D >> 2;
     if (i4 < d4) {
-        const float4* sr4 = reinterpret_cast<const float4*>(streams + (size_t)mr * 4 * D);
-        float4 a = sr4[0 * d4 + i4];
-        float4 b = sr4[1 * d4 + i4];
-        float4 c = sr4[2 * d4 + i4];
-        float4 d = sr4[3 * d4 + i4];
+        const uint2* sr4 = reinterpret_cast<const uint2*>(streams + (size_t)mr * 4 * D);
+        float4 a = rtr_bf16x4_to_f4(sr4[0 * d4 + i4]);
+        float4 b = rtr_bf16x4_to_f4(sr4[1 * d4 + i4]);
+        float4 c = rtr_bf16x4_to_f4(sr4[2 * d4 + i4]);
+        float4 d = rtr_bf16x4_to_f4(sr4[3 * d4 + i4]);
         float p0 = s_pre[0], p1 = s_pre[1], p2 = s_pre[2], p3 = s_pre[3];
         float4 outv;
         outv.x = p0 * a.x + p1 * b.x + p2 * c.x + p3 * d.x;
@@ -866,14 +948,16 @@ __global__ void topk32_f16_k(
     }
     __shared__ float sv[1024];
     __shared__ int si[1024];
-    __shared__ float rv[256];
-    __shared__ int rs[256];
+    __shared__ float wv[8];
+    __shared__ int ws[8];
     #pragma unroll
     for (int j = 0; j < 4; ++j) {
         sv[t * 4 + j] = tv[j];
         si[t * 4 + j] = ti[j];
     }
     __syncthreads();
+    int lane = t & 31;
+    int warp = t >> 5;
     for (int k = 0; k < 32; ++k) {
         float bv = -1e30f;
         int bs = 0;
@@ -886,25 +970,37 @@ __global__ void topk32_f16_k(
                 bs = idx;
             }
         }
-        rv[t] = bv;
-        rs[t] = bs;
+        #pragma unroll
+        for (int s = 16; s > 0; s >>= 1) {
+            float ov = __shfl_xor_sync(0xFFFFFFFFu, bv, s);
+            int os = __shfl_xor_sync(0xFFFFFFFFu, bs, s);
+            if (ov > bv || (ov == bv && si[os] < si[bs])) {
+                bv = ov;
+                bs = os;
+            }
+        }
+        if (lane == 0) {
+            wv[warp] = bv;
+            ws[warp] = bs;
+        }
         __syncthreads();
-        for (int s = 128; s > 0; s >>= 1) {
-            if (t < s) {
-                float ov = rv[t + s];
-                int os = rs[t + s];
-                if (ov > rv[t] || (ov == rv[t] && si[os] < si[rs[t]])) {
-                    rv[t] = ov;
-                    rs[t] = os;
+        if (warp == 0) {
+            float v = (lane < 8) ? wv[lane] : -1e30f;
+            int s_idx = (lane < 8) ? ws[lane] : 0;
+            #pragma unroll
+            for (int s = 4; s > 0; s >>= 1) {
+                float ov = __shfl_xor_sync(0xFFFFFFFFu, v, s);
+                int os = __shfl_xor_sync(0xFFFFFFFFu, s_idx, s);
+                if (ov > v || (ov == v && si[os] < si[s_idx])) {
+                    v = ov;
+                    s_idx = os;
                 }
             }
-            __syncthreads();
-        }
-        if (t == 0) {
-            int best = rs[0];
-            out_vals[(size_t)mr * 32 + k] = sv[best];
-            out_ids[(size_t)mr * 32 + k] = si[best];
-            sv[best] = -1e30f;
+            if (lane == 0) {
+                out_vals[(size_t)mr * 32 + k] = sv[s_idx];
+                out_ids[(size_t)mr * 32 + k] = si[s_idx];
+                sv[s_idx] = -1e30f;
+            }
         }
         __syncthreads();
     }
@@ -922,9 +1018,38 @@ __global__ void add_f16_k(half* __restrict__ dst, const half* __restrict__ src, 
     }
 }
 
+extern "C" void rad_cuda_dense_gemm_f16_to_f32(
+    const half* x_in,
+    const half* w_nk,
+    float* y_out_f32,
+    int M,
+    int K,
+    int N,
+    cudaStream_t stream
+);
+
+__global__ __launch_bounds__(256)
+void moe_sqrtsoftplus_bias_k(
+    float* __restrict__ raw_scores,
+    float* __restrict__ sel_scores,
+    const float* __restrict__ gate_bias,
+    int M,
+    int n_experts
+) {
+    int idx = blockIdx.x * blockDim.x + threadIdx.x;
+    int total = M * n_experts;
+    if (idx >= total) return;
+    int e = idx % n_experts;
+    float v = raw_scores[idx];
+    float sp = (v > 20.0f) ? v : log1pf(expf(v));
+    float sc = sqrtf(fmaxf(sp, 0.0f));
+    raw_scores[idx] = sc;
+    sel_scores[idx] = sc + (gate_bias ? gate_bias[e] : 0.0f);
+}
+
 extern "C" {
 
-void rad_cuda_moe_route_sqrtsoftplus(
+void rad_cuda_moe_route_sqrtsoftplus_topp(
     const half* x,
     const half* gate_w,
     const float* gate_bias,
@@ -937,9 +1062,15 @@ void rad_cuda_moe_route_sqrtsoftplus(
     int D,
     int top_k,
     float scaling_factor,
+    float expert_top_p,
+    int keep_first_full,
     cudaStream_t stream
 ) {
-    if (M >= 48 && (D % 16) == 0) {
+    if (M >= 128 && (D % 16) == 0) {
+        rad_cuda_dense_gemm_f16_to_f32(x, gate_w, raw_scores, M, D, n_experts, stream);
+        int tot = M * n_experts;
+        moe_sqrtsoftplus_bias_k<<<(tot + 255) / 256, 256, 0, stream>>>(raw_scores, sel_scores, gate_bias, M, n_experts);
+    } else if (M >= 48 && (D % 16) == 0) {
         dim3 g1((n_experts + 63) / 64, (M + 15) / 16);
         moe_gate_logits_mma_f16_k<<<g1, 256, 0, stream>>>(x, gate_w, gate_bias, raw_scores, sel_scores, M, n_experts, D);
     } else if (M >= 33 && (D % 16) == 0) {
@@ -961,17 +1092,39 @@ void rad_cuda_moe_route_sqrtsoftplus(
         dim3 g1(n_experts, M);
         moe_gate_logits_f16_k<<<g1, 256, 0, stream>>>(x, gate_w, gate_bias, raw_scores, sel_scores, n_experts, D);
     }
-    moe_topk_select_k<<<(M + 7) / 8, 256, 0, stream>>>(raw_scores, sel_scores, topk_ids, topk_weights, M, n_experts, top_k, scaling_factor);
+    moe_topk_select_k<<<(M + 7) / 8, 256, 0, stream>>>(raw_scores, sel_scores, topk_ids, topk_weights, M, n_experts, top_k, scaling_factor, expert_top_p, keep_first_full);
+}
+
+void rad_cuda_moe_route_sqrtsoftplus(
+    const half* x,
+    const half* gate_w,
+    const float* gate_bias,
+    float* raw_scores,
+    float* sel_scores,
+    int* topk_ids,
+    float* topk_weights,
+    int M,
+    int n_experts,
+    int D,
+    int top_k,
+    float scaling_factor,
+    cudaStream_t stream
+) {
+    rad_cuda_moe_route_sqrtsoftplus_topp(
+        x, gate_w, gate_bias, raw_scores, sel_scores, topk_ids, topk_weights,
+        M, n_experts, D, top_k, scaling_factor, 1.0f, 0, stream
+    );
 }
 
 __global__ void mhc_sinkhorn_mix_pre_rmsnorm_f16_k(
-    float* __restrict__ streams,
+    __nv_bfloat16* __restrict__ streams,
     const half* __restrict__ branch_out,
     const half* __restrict__ peer_branch_out,
     const float* __restrict__ h_coeff,
     const float* __restrict__ prev_pre,
     const __nv_bfloat16* __restrict__ norm_w,
     half* __restrict__ y_out,
+    float* __restrict__ out_rsqrt4,
     int D,
     int sinkhorn_iters,
     float rms_eps,
@@ -983,6 +1136,7 @@ __global__ void mhc_sinkhorn_mix_pre_rmsnorm_f16_k(
     __shared__ float s_res[16];
     __shared__ float s_pre[4];
     __shared__ float sm[8];
+    __shared__ float sm4[8];
     if (t == 0) {
         const float* hc = h_coeff + (size_t)mr * 24;
         for (int i = 0; i < 4; ++i) {
@@ -1030,19 +1184,20 @@ __global__ void mhc_sinkhorn_mix_pre_rmsnorm_f16_k(
     __syncthreads();
     float p0 = s_pre[0], p1 = s_pre[1], p2 = s_pre[2], p3 = s_pre[3];
     int d4 = D >> 2;
-    float4* sr4 = reinterpret_cast<float4*>(streams + (size_t)mr * 4 * D);
+    uint2* sr4 = reinterpret_cast<uint2*>(streams + (size_t)mr * 4 * D);
     const uint2* bo2 = reinterpret_cast<const uint2*>(branch_out + (size_t)mr * D);
     const uint2* po2 = peer_branch_out ? reinterpret_cast<const uint2*>(peer_branch_out + (size_t)mr * D) : nullptr;
     float4 vals[6];
     float ss = 0.0f;
+    float ss4 = 0.0f;
     #pragma unroll
     for (int k = 0; k < 6; ++k) {
         int i4 = t + k * 256;
         if (i4 < d4) {
-            float4 x0 = sr4[0 * d4 + i4];
-            float4 x1 = sr4[1 * d4 + i4];
-            float4 x2 = sr4[2 * d4 + i4];
-            float4 x3 = sr4[3 * d4 + i4];
+            float4 x0 = rtr_bf16x4_to_f4(sr4[0 * d4 + i4]);
+            float4 x1 = rtr_bf16x4_to_f4(sr4[1 * d4 + i4]);
+            float4 x2 = rtr_bf16x4_to_f4(sr4[2 * d4 + i4]);
+            float4 x3 = rtr_bf16x4_to_f4(sr4[3 * d4 + i4]);
             uint2 bq = bo2[i4];
             float2 b0 = __half22float2(*reinterpret_cast<const half2*>(&bq.x));
             float2 b1 = __half22float2(*reinterpret_cast<const half2*>(&bq.y));
@@ -1060,7 +1215,7 @@ __global__ void mhc_sinkhorn_mix_pre_rmsnorm_f16_k(
                 o0.y = m0 * x0.y + m1 * x1.y + m2 * x2.y + m3 * x3.y + sp * b0.y;
                 o0.z = m0 * x0.z + m1 * x1.z + m2 * x2.z + m3 * x3.z + sp * b1.x;
                 o0.w = m0 * x0.w + m1 * x1.w + m2 * x2.w + m3 * x3.w + sp * b1.y;
-                sr4[0 * d4 + i4] = o0;
+                sr4[0 * d4 + i4] = rtr_f4_to_bf16x4(o0);
             }
             {
                 float m0 = s_res[1], m1 = s_res[5], m2 = s_res[9], m3 = s_res[13], sp = s_post[1];
@@ -1068,7 +1223,7 @@ __global__ void mhc_sinkhorn_mix_pre_rmsnorm_f16_k(
                 o1.y = m0 * x0.y + m1 * x1.y + m2 * x2.y + m3 * x3.y + sp * b0.y;
                 o1.z = m0 * x0.z + m1 * x1.z + m2 * x2.z + m3 * x3.z + sp * b1.x;
                 o1.w = m0 * x0.w + m1 * x1.w + m2 * x2.w + m3 * x3.w + sp * b1.y;
-                sr4[1 * d4 + i4] = o1;
+                sr4[1 * d4 + i4] = rtr_f4_to_bf16x4(o1);
             }
             {
                 float m0 = s_res[2], m1 = s_res[6], m2 = s_res[10], m3 = s_res[14], sp = s_post[2];
@@ -1076,7 +1231,7 @@ __global__ void mhc_sinkhorn_mix_pre_rmsnorm_f16_k(
                 o2.y = m0 * x0.y + m1 * x1.y + m2 * x2.y + m3 * x3.y + sp * b0.y;
                 o2.z = m0 * x0.z + m1 * x1.z + m2 * x2.z + m3 * x3.z + sp * b1.x;
                 o2.w = m0 * x0.w + m1 * x1.w + m2 * x2.w + m3 * x3.w + sp * b1.y;
-                sr4[2 * d4 + i4] = o2;
+                sr4[2 * d4 + i4] = rtr_f4_to_bf16x4(o2);
             }
             {
                 float m0 = s_res[3], m1 = s_res[7], m2 = s_res[11], m3 = s_res[15], sp = s_post[3];
@@ -1084,7 +1239,13 @@ __global__ void mhc_sinkhorn_mix_pre_rmsnorm_f16_k(
                 o3.y = m0 * x0.y + m1 * x1.y + m2 * x2.y + m3 * x3.y + sp * b0.y;
                 o3.z = m0 * x0.z + m1 * x1.z + m2 * x2.z + m3 * x3.z + sp * b1.x;
                 o3.w = m0 * x0.w + m1 * x1.w + m2 * x2.w + m3 * x3.w + sp * b1.y;
-                sr4[3 * d4 + i4] = o3;
+                sr4[3 * d4 + i4] = rtr_f4_to_bf16x4(o3);
+            }
+            if (out_rsqrt4) {
+                ss4 = fmaf(o0.x, o0.x, fmaf(o0.y, o0.y, fmaf(o0.z, o0.z, fmaf(o0.w, o0.w, ss4))));
+                ss4 = fmaf(o1.x, o1.x, fmaf(o1.y, o1.y, fmaf(o1.z, o1.z, fmaf(o1.w, o1.w, ss4))));
+                ss4 = fmaf(o2.x, o2.x, fmaf(o2.y, o2.y, fmaf(o2.z, o2.z, fmaf(o2.w, o2.w, ss4))));
+                ss4 = fmaf(o3.x, o3.x, fmaf(o3.y, o3.y, fmaf(o3.z, o3.z, fmaf(o3.w, o3.w, ss4))));
             }
             float4 v;
             v.x = p0 * o0.x + p1 * o1.x + p2 * o2.x + p3 * o3.x;
@@ -1099,11 +1260,20 @@ __global__ void mhc_sinkhorn_mix_pre_rmsnorm_f16_k(
     int warp = t >> 5;
     for (int m = 16; m > 0; m >>= 1) ss += __shfl_xor_sync(0xFFFFFFFFu, ss, m);
     if (lane == 0) sm[warp] = ss;
+    if (out_rsqrt4) {
+        for (int m = 16; m > 0; m >>= 1) ss4 += __shfl_xor_sync(0xFFFFFFFFu, ss4, m);
+        if (lane == 0) sm4[warp] = ss4;
+    }
     __syncthreads();
     if (warp == 0) {
         float v = (lane < 8) ? sm[lane] : 0.0f;
         for (int m = 4; m > 0; m >>= 1) v += __shfl_xor_sync(0xFFFFFFFFu, v, m);
         if (lane == 0) sm[0] = rsqrtf(v / (float)D + rms_eps);
+        if (out_rsqrt4) {
+            float v4 = (lane < 8) ? sm4[lane] : 0.0f;
+            for (int m = 4; m > 0; m >>= 1) v4 += __shfl_xor_sync(0xFFFFFFFFu, v4, m);
+            if (lane == 0) out_rsqrt4[(size_t)mr * 4] = rsqrtf(v4 / (float)(4 * D) + rms_eps);
+        }
     }
     __syncthreads();
     float inv = sm[0];
@@ -1127,9 +1297,63 @@ __global__ void mhc_sinkhorn_mix_pre_rmsnorm_f16_k(
     }
 }
 
+__global__ __launch_bounds__(192)
+void mhc_coeff_finalize_k(
+    float* __restrict__ h_coeff,
+    float* __restrict__ next_pre,
+    const float* __restrict__ hc_base,
+    const float* __restrict__ hc_scale,
+    int M,
+    float hc_eps
+) {
+    int idx = blockIdx.x * blockDim.x + threadIdx.x;
+    int mr = idx / 24;
+    int c = idx - mr * 24;
+    float val = 0.0f;
+    if (mr < M) {
+        float rsq = next_pre[(size_t)mr * 4];
+        int sc_idx = (c < 4) ? 0 : ((c < 8) ? 1 : 2);
+        val = (h_coeff[idx] * rsq) * hc_scale[sc_idx] + hc_base[c];
+        h_coeff[idx] = val;
+    }
+    __syncthreads();
+    if (mr < M && c < 4) {
+        next_pre[(size_t)mr * 4 + c] = 1.0f / (1.0f + expf(-val)) + hc_eps;
+    }
+}
+
+__global__ __launch_bounds__(256)
+void mhc_streams_rsqrt_only_k(
+    const __nv_bfloat16* __restrict__ streams,
+    float* __restrict__ out_rsqrt4,
+    int D4,
+    float rms_eps
+) {
+    int mr = blockIdx.x;
+    int t = threadIdx.x;
+    int d4_vec = D4 >> 2;
+    const uint2* sr4 = reinterpret_cast<const uint2*>(streams + (size_t)mr * D4);
+    float ss = 0.0f;
+    for (int i = t; i < d4_vec; i += 256) {
+        float4 x = rtr_bf16x4_to_f4(sr4[i]);
+        ss = fmaf(x.x, x.x, fmaf(x.y, x.y, fmaf(x.z, x.z, fmaf(x.w, x.w, ss))));
+    }
+    int lane = t & 31;
+    int warp = t >> 5;
+    for (int m = 16; m > 0; m >>= 1) ss += __shfl_xor_sync(0xFFFFFFFFu, ss, m);
+    __shared__ float sm[8];
+    if (lane == 0) sm[warp] = ss;
+    __syncthreads();
+    if (warp == 0) {
+        float v = (lane < 8) ? sm[lane] : 0.0f;
+        for (int m = 4; m > 0; m >>= 1) v += __shfl_xor_sync(0xFFFFFFFFu, v, m);
+        if (lane == 0) out_rsqrt4[(size_t)mr * 4] = rsqrtf(v / (float)D4 + rms_eps);
+    }
+}
+
 static inline void launch_mhc_coeff_proj(
-    const float* streams,
-    const float* hc_fn,
+    const __nv_bfloat16* streams,
+    const __nv_bfloat16* hc_fn,
     const float* hc_base,
     const float* hc_scale,
     float* h_coeff,
@@ -1138,9 +1362,17 @@ static inline void launch_mhc_coeff_proj(
     int D4,
     float rms_eps,
     float hc_eps,
+    int rsqrt_ready,
     cudaStream_t stream
 ) {
-    if (M >= 64) {
+    if (M >= 64 && next_pre != nullptr) {
+        if (!rsqrt_ready) {
+            mhc_streams_rsqrt_only_k<<<M, 256, 0, stream>>>(streams, next_pre, D4, rms_eps);
+        }
+        rad_cuda_mhc_cublas_proj_f32(streams, hc_fn, h_coeff, M, D4, stream);
+        int tot = M * 24;
+        mhc_coeff_finalize_k<<<(tot + 191) / 192, 192, 0, stream>>>(h_coeff, next_pre, hc_base, hc_scale, M, hc_eps);
+    } else if (M >= 64) {
         mhc_coeff_proj_24_8tok_k<<<(M + 7) / 8, 256, 0, stream>>>(streams, hc_fn, hc_base, hc_scale, h_coeff, next_pre, M, D4, rms_eps, hc_eps);
     } else if (M >= 32) {
         mhc_coeff_proj_24_k<<<M, 256, 0, stream>>>(streams, hc_fn, hc_base, hc_scale, h_coeff, next_pre, D4, rms_eps, hc_eps);
@@ -1151,10 +1383,10 @@ static inline void launch_mhc_coeff_proj(
 }
 
 void rad_cuda_mhc_sinkhorn_pre_coeff_rmsnorm(
-    float* streams,
+    __nv_bfloat16* streams,
     const half* branch_out,
     const half* peer_branch_out,
-    const float* hc_fn,
+    const __nv_bfloat16* hc_fn,
     const float* hc_base,
     const float* hc_scale,
     const float* prev_pre,
@@ -1169,14 +1401,16 @@ void rad_cuda_mhc_sinkhorn_pre_coeff_rmsnorm(
     float hc_eps,
     cudaStream_t stream
 ) {
+    int use_fast = (M >= 64 && next_pre != nullptr && next_pre != prev_pre);
     mhc_sinkhorn_mix_pre_rmsnorm_f16_k<<<M, 256, 0, stream>>>(
-        streams, branch_out, peer_branch_out, h_coeff, prev_pre, norm_w, normed_out, D, sinkhorn_iters, rms_eps, hc_eps
+        streams, branch_out, peer_branch_out, h_coeff, prev_pre, norm_w, normed_out,
+        use_fast ? next_pre : nullptr, D, sinkhorn_iters, rms_eps, hc_eps
     );
-    launch_mhc_coeff_proj(streams, hc_fn, hc_base, hc_scale, h_coeff, next_pre, M, D * 4, rms_eps, hc_eps, stream);
+    launch_mhc_coeff_proj(streams, hc_fn, hc_base, hc_scale, h_coeff, next_pre, M, D * 4, rms_eps, hc_eps, use_fast, stream);
 }
 
 void rad_cuda_mhc_sinkhorn_mix_pre_rmsnorm_only(
-    float* streams,
+    __nv_bfloat16* streams,
     const half* branch_out,
     const half* peer_branch_out,
     const float* h_coeff,
@@ -1191,13 +1425,14 @@ void rad_cuda_mhc_sinkhorn_mix_pre_rmsnorm_only(
     cudaStream_t stream
 ) {
     mhc_sinkhorn_mix_pre_rmsnorm_f16_k<<<M, 256, 0, stream>>>(
-        streams, branch_out, peer_branch_out, h_coeff, prev_pre, norm_w, normed_out, D, sinkhorn_iters, rms_eps, hc_eps
+        streams, branch_out, peer_branch_out, h_coeff, prev_pre, norm_w, normed_out,
+        nullptr, D, sinkhorn_iters, rms_eps, hc_eps
     );
 }
 
 void rad_cuda_mhc_coeff_proj_only(
-    const float* streams,
-    const float* hc_fn,
+    const __nv_bfloat16* streams,
+    const __nv_bfloat16* hc_fn,
     const float* hc_base,
     const float* hc_scale,
     float* h_coeff,
@@ -1208,12 +1443,12 @@ void rad_cuda_mhc_coeff_proj_only(
     float hc_eps,
     cudaStream_t stream
 ) {
-    launch_mhc_coeff_proj(streams, hc_fn, hc_base, hc_scale, h_coeff, next_pre, M, D * 4, rms_eps, hc_eps, stream);
+    launch_mhc_coeff_proj(streams, hc_fn, hc_base, hc_scale, h_coeff, next_pre, M, D * 4, rms_eps, hc_eps, 0, stream);
 }
 
 void rad_cuda_mhc_pre_coeff_rmsnorm(
-    const float* streams,
-    const float* hc_fn,
+    const __nv_bfloat16* streams,
+    const __nv_bfloat16* hc_fn,
     const float* hc_base,
     const float* hc_scale,
     const float* prev_pre,
@@ -1227,12 +1462,15 @@ void rad_cuda_mhc_pre_coeff_rmsnorm(
     float hc_eps,
     cudaStream_t stream
 ) {
-    launch_mhc_coeff_proj(streams, hc_fn, hc_base, hc_scale, h_coeff, next_pre, M, D * 4, rms_eps, hc_eps, stream);
-    mhc_pre_mix_rmsnorm_f16_k<<<M, 256, 0, stream>>>(streams, prev_pre, norm_w, normed_out, D, rms_eps);
+    int use_fast = (M >= 64 && next_pre != nullptr && next_pre != prev_pre);
+    mhc_pre_mix_rmsnorm_f16_k<<<M, 256, 0, stream>>>(
+        streams, prev_pre, norm_w, normed_out, use_fast ? next_pre : nullptr, D, rms_eps
+    );
+    launch_mhc_coeff_proj(streams, hc_fn, hc_base, hc_scale, h_coeff, next_pre, M, D * 4, rms_eps, hc_eps, use_fast, stream);
 }
 
 void rad_cuda_mhc_pre_mix_rmsnorm_only(
-    const float* streams,
+    const __nv_bfloat16* streams,
     const float* prev_pre,
     const __nv_bfloat16* norm_w,
     half* normed_out,
@@ -1241,12 +1479,12 @@ void rad_cuda_mhc_pre_mix_rmsnorm_only(
     float rms_eps,
     cudaStream_t stream
 ) {
-    mhc_pre_mix_rmsnorm_f16_k<<<M, 256, 0, stream>>>(streams, prev_pre, norm_w, normed_out, D, rms_eps);
+    mhc_pre_mix_rmsnorm_f16_k<<<M, 256, 0, stream>>>(streams, prev_pre, norm_w, normed_out, nullptr, D, rms_eps);
 }
 
 void rad_cuda_mhc_pre_and_coeff(
-    const float* streams,
-    const float* hc_fn,
+    const __nv_bfloat16* streams,
+    const __nv_bfloat16* hc_fn,
     const float* hc_base,
     const float* hc_scale,
     const float* prev_pre,
@@ -1259,13 +1497,13 @@ void rad_cuda_mhc_pre_and_coeff(
     float hc_eps,
     cudaStream_t stream
 ) {
-    launch_mhc_coeff_proj(streams, hc_fn, hc_base, hc_scale, h_coeff, next_pre, M, D * 4, rms_eps, hc_eps, stream);
+    launch_mhc_coeff_proj(streams, hc_fn, hc_base, hc_scale, h_coeff, next_pre, M, D * 4, rms_eps, hc_eps, 0, stream);
     dim3 g2(((D >> 2) + 255) / 256, M);
     mhc_pre_mix_f16_k<<<g2, 256, 0, stream>>>(streams, prev_pre, branch_in, D);
 }
 
 void rad_cuda_mhc_pre_mix_only(
-    const float* streams,
+    const __nv_bfloat16* streams,
     const float* prev_pre,
     float* branch_in,
     int M,
@@ -1337,7 +1575,8 @@ void mqa_flash_mma16_dspark_f16_k(
     int blk_len,
     float scale,
     int rope_dim,
-    float rope_theta
+    float rope_theta,
+    int rope_shift
 ) {
     int h0 = blockIdx.x * 16;
     int mr = blockIdx.y;
@@ -1510,7 +1749,9 @@ void mqa_flash_mma16_dspark_f16_k(
             int col_abs = col_w + c0;
             if (col_abs >= rope_off) {
                 int ri = (col_abs - rope_off) >> 1;
-                float ang = router_rope_angle(q0 + mr, ri, rope_dim, rope_theta);
+                int rp = q0 + rope_shift;
+                if (rp < 0) rp = 0;
+                float ang = router_rope_angle(rp + mr, ri, rope_dim, rope_theta);
                 float cs = __cosf(ang), sn = -__sinf(ang);
                 float r0 = v0 * cs - v1 * sn, r1 = v0 * sn + v1 * cs;
                 float r2 = v2 * cs - v3 * sn, r3 = v2 * sn + v3 * cs;
@@ -1723,7 +1964,8 @@ __global__ void dspark_splitkv_reduce_f16_k(
     int q0_val,
     const int* __restrict__ d_q0,
     int rope_dim,
-    float rope_theta
+    float rope_theta,
+    int rope_shift
 ) {
     int h = blockIdx.x;
     int mr = blockIdx.y;
@@ -1751,7 +1993,9 @@ __global__ void dspark_splitkv_reduce_f16_k(
     int rope_off2 = (512 - rope_dim) >> 1;
     if (rope_dim > 0 && t >= rope_off2) {
         int q0 = d_q0 ? *d_q0 : q0_val;
-        float ang = router_rope_angle(q0 + mr, t - rope_off2, rope_dim, rope_theta);
+        int rp = q0 + rope_shift;
+        if (rp < 0) rp = 0;
+        float ang = router_rope_angle(rp + mr, t - rope_off2, rope_dim, rope_theta);
         float cs = __cosf(ang), sn = -__sinf(ang);
         float rx = ox * cs - oy * sn, ry = ox * sn + oy * cs;
         ox = rx; oy = ry;
@@ -1777,6 +2021,7 @@ void rad_cuda_mqa_attn_sink_dspark_f16(
     float scale,
     int rope_dim,
     float rope_theta,
+    int rope_shift,
     cudaStream_t stream
 ) {
     (void)head_dim;
@@ -1792,13 +2037,13 @@ void rad_cuda_mqa_attn_sink_dspark_f16(
         );
         dim3 g2(n_heads, M);
         dspark_splitkv_reduce_f16_k<<<g2, 256, 0, stream>>>(
-            split_scratch, partial_ml, out, n_heads, n_splits, q0, d_q0, rope_dim, rope_theta
+            split_scratch, partial_ml, out, n_heads, n_splits, q0, d_q0, rope_dim, rope_theta, rope_shift
         );
         return;
     }
     dim3 grid(n_heads / 16, M);
     mqa_flash_mma16_dspark_f16_k<<<grid, 256, 0, stream>>>(
-        q, k_ring, kv_blk, attn_sink, out, n_heads, q0, d_q0, max_ctx, sliding_window, M, scale, rope_dim, rope_theta
+        q, k_ring, kv_blk, attn_sink, out, n_heads, q0, d_q0, max_ctx, sliding_window, M, scale, rope_dim, rope_theta, rope_shift
     );
 }
 
@@ -2238,6 +2483,320 @@ void rad_cuda_markov_argmax_conf_i8_f16(
         logits_row, markov_head_i8, markov_scale, markov_embed, prev_tok, blk_vals, blk_ids, blk_sums, vocab_local, rank
     );
     markov_argmax_conf_stage2_k<<<1, 256, 0, stream>>>(blk_vals, blk_ids, blk_sums, out_val, out_id, n_blks);
+}
+
+__global__ __launch_bounds__(256)
+void markov_topk32_i8_stage1_f16_k(
+    const half* __restrict__ logits_row,
+    const int8_t* __restrict__ markov_head_i8,
+    const half* __restrict__ markov_scale,
+    const __nv_bfloat16* __restrict__ markov_embed,
+    int prev_tok,
+    float* __restrict__ blk_vals,
+    int* __restrict__ blk_ids,
+    int vocab_local,
+    int rank
+) {
+    __shared__ alignas(16) float s_emb[256];
+    int tid = threadIdx.x;
+    for (int i = tid; i < rank; i += 256) {
+        s_emb[i] = __bfloat162float(markov_embed[(size_t)prev_tok * rank + i]);
+    }
+    __syncthreads();
+    float tv[4] = {-1e30f, -1e30f, -1e30f, -1e30f};
+    int ti[4] = {0, 0, 0, 0};
+    int sub_id = tid >> 3;
+    int lane8 = tid & 7;
+    int r16 = rank >> 4;
+    const float4* s_emb4 = reinterpret_cast<const float4*>(s_emb);
+    for (int v = blockIdx.x * 32 + sub_id; v < vocab_local; v += gridDim.x * 32) {
+        const uint4* mh16 = reinterpret_cast<const uint4*>(markov_head_i8 + (size_t)v * rank);
+        float dot = 0.0f;
+        for (int i16 = lane8; i16 < r16; i16 += 8) {
+            uint4 wq = __ldg(mh16 + i16);
+            const int8_t* wb = reinterpret_cast<const int8_t*>(&wq);
+            float4 e0 = s_emb4[i16 * 4 + 0];
+            float4 e1 = s_emb4[i16 * 4 + 1];
+            float4 e2 = s_emb4[i16 * 4 + 2];
+            float4 e3 = s_emb4[i16 * 4 + 3];
+            dot = fmaf((float)wb[0], e0.x, fmaf((float)wb[1], e0.y, fmaf((float)wb[2], e0.z, fmaf((float)wb[3], e0.w, dot))));
+            dot = fmaf((float)wb[4], e1.x, fmaf((float)wb[5], e1.y, fmaf((float)wb[6], e1.z, fmaf((float)wb[7], e1.w, dot))));
+            dot = fmaf((float)wb[8], e2.x, fmaf((float)wb[9], e2.y, fmaf((float)wb[10], e2.z, fmaf((float)wb[11], e2.w, dot))));
+            dot = fmaf((float)wb[12], e3.x, fmaf((float)wb[13], e3.y, fmaf((float)wb[14], e3.z, fmaf((float)wb[15], e3.w, dot))));
+        }
+        dot += __shfl_xor_sync(0xFFFFFFFFu, dot, 4);
+        dot += __shfl_xor_sync(0xFFFFFFFFu, dot, 2);
+        dot += __shfl_xor_sync(0xFFFFFFFFu, dot, 1);
+        if (lane8 == 0) {
+            float sc = __half2float(__ldg(markov_scale + v));
+            float val = __half2float(__ldg(logits_row + v)) + dot * sc;
+            if (val > tv[3]) {
+                tv[3] = val; ti[3] = v;
+                if (tv[3] > tv[2]) { float fv = tv[2]; int fi = ti[2]; tv[2] = tv[3]; ti[2] = ti[3]; tv[3] = fv; ti[3] = fi; }
+                if (tv[2] > tv[1]) { float fv = tv[1]; int fi = ti[1]; tv[1] = tv[2]; ti[1] = ti[2]; tv[2] = fv; ti[2] = fi; }
+                if (tv[1] > tv[0]) { float fv = tv[0]; int fi = ti[0]; tv[0] = tv[1]; ti[0] = ti[1]; tv[1] = fv; ti[1] = fi; }
+            }
+        }
+    }
+    __shared__ float sv[128];
+    __shared__ int si[128];
+    __shared__ float wv[4];
+    __shared__ int ws[4];
+    if (lane8 == 0) {
+        #pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            sv[sub_id * 4 + j] = tv[j];
+            si[sub_id * 4 + j] = ti[j];
+        }
+    }
+    __syncthreads();
+    int lane = tid & 31;
+    int warp = tid >> 5;
+    for (int k = 0; k < 16; ++k) {
+        if (warp < 4) {
+            float bv = sv[tid];
+            int bs = tid;
+            #pragma unroll
+            for (int s = 16; s > 0; s >>= 1) {
+                float ov = __shfl_xor_sync(0xFFFFFFFFu, bv, s);
+                int os = __shfl_xor_sync(0xFFFFFFFFu, bs, s);
+                if (ov > bv || (ov == bv && si[os] < si[bs])) {
+                    bv = ov; bs = os;
+                }
+            }
+            if (lane == 0) {
+                wv[warp] = bv;
+                ws[warp] = bs;
+            }
+        }
+        __syncthreads();
+        if (warp == 0) {
+            float v = (lane < 4) ? wv[lane] : -1e30f;
+            int s_idx = (lane < 4) ? ws[lane] : 0;
+            #pragma unroll
+            for (int s = 2; s > 0; s >>= 1) {
+                float ov = __shfl_xor_sync(0xFFFFFFFFu, v, s);
+                int os = __shfl_xor_sync(0xFFFFFFFFu, s_idx, s);
+                if (ov > v || (ov == v && si[os] < si[s_idx])) {
+                    v = ov; s_idx = os;
+                }
+            }
+            if (lane == 0) {
+                blk_vals[(size_t)blockIdx.x * 16 + k] = sv[s_idx];
+                blk_ids[(size_t)blockIdx.x * 16 + k] = si[s_idx];
+                sv[s_idx] = -1e30f;
+            }
+        }
+        __syncthreads();
+    }
+}
+
+__global__ __launch_bounds__(256)
+void markov_topk32_stage2_k(
+    const float* __restrict__ blk_vals,
+    const int* __restrict__ blk_ids,
+    float* __restrict__ out_vals,
+    int* __restrict__ out_ids,
+    int total
+) {
+    int t = threadIdx.x;
+    float tv[4] = {-1e30f, -1e30f, -1e30f, -1e30f};
+    int ti[4] = {0, 0, 0, 0};
+    for (int i = t; i < total; i += 256) {
+        float v = blk_vals[i];
+        int id = blk_ids[i];
+        if (v > tv[3]) {
+            tv[3] = v; ti[3] = id;
+            if (tv[3] > tv[2]) { float fv = tv[2]; int fi = ti[2]; tv[2] = tv[3]; ti[2] = ti[3]; tv[3] = fv; ti[3] = fi; }
+            if (tv[2] > tv[1]) { float fv = tv[1]; int fi = ti[1]; tv[1] = tv[2]; ti[1] = ti[2]; tv[2] = fv; ti[2] = fi; }
+            if (tv[1] > tv[0]) { float fv = tv[0]; int fi = ti[0]; tv[0] = tv[1]; ti[0] = ti[1]; tv[1] = fv; ti[1] = fi; }
+        }
+    }
+    __shared__ float sv[1024];
+    __shared__ int si[1024];
+    __shared__ float wv[8];
+    __shared__ int ws[8];
+    #pragma unroll
+    for (int j = 0; j < 4; ++j) {
+        sv[t * 4 + j] = tv[j];
+        si[t * 4 + j] = ti[j];
+    }
+    __syncthreads();
+    int lane = t & 31;
+    int warp = t >> 5;
+    for (int k = 0; k < 32; ++k) {
+        float bv = -1e30f;
+        int bs = 0;
+        #pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            int idx = t + j * 256;
+            float v = sv[idx];
+            if (v > bv) {
+                bv = v; bs = idx;
+            }
+        }
+        #pragma unroll
+        for (int s = 16; s > 0; s >>= 1) {
+            float ov = __shfl_xor_sync(0xFFFFFFFFu, bv, s);
+            int os = __shfl_xor_sync(0xFFFFFFFFu, bs, s);
+            if (ov > bv || (ov == bv && si[os] < si[bs])) {
+                bv = ov; bs = os;
+            }
+        }
+        if (lane == 0) {
+            wv[warp] = bv;
+            ws[warp] = bs;
+        }
+        __syncthreads();
+        if (warp == 0) {
+            float v = (lane < 8) ? wv[lane] : -1e30f;
+            int s_idx = (lane < 8) ? ws[lane] : 0;
+            #pragma unroll
+            for (int s = 4; s > 0; s >>= 1) {
+                float ov = __shfl_xor_sync(0xFFFFFFFFu, v, s);
+                int os = __shfl_xor_sync(0xFFFFFFFFu, s_idx, s);
+                if (ov > v || (ov == v && si[os] < si[s_idx])) {
+                    v = ov; s_idx = os;
+                }
+            }
+            if (lane == 0) {
+                out_vals[k] = sv[s_idx];
+                out_ids[k] = si[s_idx];
+                sv[s_idx] = -1e30f;
+            }
+        }
+        __syncthreads();
+    }
+}
+
+void rad_cuda_markov_topk32_i8_f16(
+    const half* logits_row,
+    const int8_t* markov_head_i8,
+    const half* markov_scale,
+    const __nv_bfloat16* markov_embed,
+    int prev_tok,
+    float* blk_vals,
+    int* blk_ids,
+    float* out_vals,
+    int* out_ids,
+    int vocab_local,
+    int rank,
+    cudaStream_t stream
+) {
+    int n_blks = 128;
+    markov_topk32_i8_stage1_f16_k<<<n_blks, 256, 0, stream>>>(
+        logits_row, markov_head_i8, markov_scale, markov_embed, prev_tok, blk_vals, blk_ids, vocab_local, rank
+    );
+    markov_topk32_stage2_k<<<1, 256, 0, stream>>>(blk_vals, blk_ids, out_vals, out_ids, n_blks * 16);
+}
+
+__global__ __launch_bounds__(256)
+void dspark_conf_base_f16_k(
+    const half* __restrict__ hid,
+    const half* __restrict__ cw,
+    float* __restrict__ out_base,
+    int D
+) {
+    int mr = blockIdx.x;
+    int t = threadIdx.x;
+    int d4 = D >> 2;
+    const uint2* h4 = reinterpret_cast<const uint2*>(hid + (size_t)mr * D);
+    const uint2* w4 = reinterpret_cast<const uint2*>(cw);
+    float acc = 0.0f;
+    for (int i = t; i < d4; i += 256) {
+        uint2 hq = __ldg(h4 + i);
+        uint2 wq = __ldg(w4 + i);
+        float2 ha = __half22float2(*reinterpret_cast<const half2*>(&hq.x));
+        float2 hb = __half22float2(*reinterpret_cast<const half2*>(&hq.y));
+        float2 wa = __half22float2(*reinterpret_cast<const half2*>(&wq.x));
+        float2 wb = __half22float2(*reinterpret_cast<const half2*>(&wq.y));
+        acc = fmaf(ha.x, wa.x, fmaf(ha.y, wa.y, fmaf(hb.x, wb.x, fmaf(hb.y, wb.y, acc))));
+    }
+    int lane = t & 31;
+    int warp = t >> 5;
+    #pragma unroll
+    for (int m = 16; m > 0; m >>= 1) acc += __shfl_xor_sync(0xFFFFFFFFu, acc, m);
+    __shared__ float sm[8];
+    if (lane == 0) sm[warp] = acc;
+    __syncthreads();
+    if (warp == 0) {
+        float v = (lane < 8) ? sm[lane] : 0.0f;
+        #pragma unroll
+        for (int m = 4; m > 0; m >>= 1) v += __shfl_xor_sync(0xFFFFFFFFu, v, m);
+        if (lane == 0) out_base[mr] = v;
+    }
+}
+
+__global__ __launch_bounds__(256)
+void dspark_conf_base_streams_k(
+    const __nv_bfloat16* __restrict__ streams,
+    const float* __restrict__ pre_b,
+    const half* __restrict__ cw,
+    float* __restrict__ out_base,
+    int D
+) {
+    int mr = blockIdx.x;
+    int t = threadIdx.x;
+    int d4 = D >> 2;
+    float p0 = pre_b ? pre_b[(size_t)mr * 4 + 0] : 1.0f;
+    float p1 = pre_b ? pre_b[(size_t)mr * 4 + 1] : 0.0f;
+    float p2 = pre_b ? pre_b[(size_t)mr * 4 + 2] : 0.0f;
+    float p3 = pre_b ? pre_b[(size_t)mr * 4 + 3] : 0.0f;
+    const uint2* sr4 = reinterpret_cast<const uint2*>(streams + (size_t)mr * 4 * D);
+    const uint2* w4 = reinterpret_cast<const uint2*>(cw);
+    float acc = 0.0f;
+    for (int i = t; i < d4; i += 256) {
+        float4 x0 = rtr_bf16x4_to_f4(__ldg(sr4 + 0 * d4 + i));
+        float4 x1 = rtr_bf16x4_to_f4(__ldg(sr4 + 1 * d4 + i));
+        float4 x2 = rtr_bf16x4_to_f4(__ldg(sr4 + 2 * d4 + i));
+        float4 x3 = rtr_bf16x4_to_f4(__ldg(sr4 + 3 * d4 + i));
+        float vx = p0 * x0.x + p1 * x1.x + p2 * x2.x + p3 * x3.x;
+        float vy = p0 * x0.y + p1 * x1.y + p2 * x2.y + p3 * x3.y;
+        float vz = p0 * x0.z + p1 * x1.z + p2 * x2.z + p3 * x3.z;
+        float vw = p0 * x0.w + p1 * x1.w + p2 * x2.w + p3 * x3.w;
+        uint2 wq = __ldg(w4 + i);
+        float2 wa = __half22float2(*reinterpret_cast<const half2*>(&wq.x));
+        float2 wb = __half22float2(*reinterpret_cast<const half2*>(&wq.y));
+        acc = fmaf(vx, wa.x, fmaf(vy, wa.y, fmaf(vz, wb.x, fmaf(vw, wb.y, acc))));
+    }
+    int lane = t & 31;
+    int warp = t >> 5;
+    #pragma unroll
+    for (int m = 16; m > 0; m >>= 1) acc += __shfl_xor_sync(0xFFFFFFFFu, acc, m);
+    __shared__ float sm[8];
+    if (lane == 0) sm[warp] = acc;
+    __syncthreads();
+    if (warp == 0) {
+        float v = (lane < 8) ? sm[lane] : 0.0f;
+        #pragma unroll
+        for (int m = 4; m > 0; m >>= 1) v += __shfl_xor_sync(0xFFFFFFFFu, v, m);
+        if (lane == 0) out_base[mr] = v;
+    }
+}
+
+void rad_cuda_dspark_conf_base_streams(
+    const __nv_bfloat16* streams,
+    const float* pre_b,
+    const half* cw,
+    float* out_base,
+    int M,
+    int D,
+    cudaStream_t stream
+) {
+    if (M <= 0 || D <= 0) return;
+    dspark_conf_base_streams_k<<<M, 256, 0, stream>>>(streams, pre_b, cw, out_base, D);
+}
+
+void rad_cuda_dspark_conf_base_f16(
+    const half* hid,
+    const half* cw,
+    float* out_base,
+    int M,
+    int D,
+    cudaStream_t stream
+) {
+    if (M <= 0 || D <= 0) return;
+    dspark_conf_base_f16_k<<<M, 256, 0, stream>>>(hid, cw, out_base, D);
 }
 
 void rad_cuda_add_f16(half* dst, const half* src, int N, cudaStream_t stream) {

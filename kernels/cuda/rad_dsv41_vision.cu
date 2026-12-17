@@ -276,14 +276,14 @@ __global__ void vis_build_span_bf16_k(
 
 __global__ void overlay_vis_mhc_bf16_k(
     const __nv_bfloat16* __restrict__ vis_bf16,
-    float* __restrict__ streams,
+    __nv_bfloat16* __restrict__ streams,
     int D
 ) {
     int mr = blockIdx.y;
     int i = blockIdx.x * blockDim.x + threadIdx.x;
     if (i < D) {
-        float v = __bfloat162float(vis_bf16[(size_t)mr * D + i]);
-        float* sr = streams + (size_t)mr * 4 * D;
+        __nv_bfloat16 v = vis_bf16[(size_t)mr * D + i];
+        __nv_bfloat16* sr = streams + (size_t)mr * 4 * D;
         sr[0 * D + i] = v;
         sr[1 * D + i] = v;
         sr[2 * D + i] = v;
@@ -501,7 +501,7 @@ void rad_cuda_overlay_vis_mhc_bf16(
     dim3 grid((D + 255) / 256, M);
     overlay_vis_mhc_bf16_k<<<grid, 256, 0, stream>>>(
         reinterpret_cast<const __nv_bfloat16*>(vis_bf16),
-        reinterpret_cast<float*>(streams),
+        reinterpret_cast<__nv_bfloat16*>(streams),
         D
     );
 }

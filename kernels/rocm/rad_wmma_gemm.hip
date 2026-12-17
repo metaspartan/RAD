@@ -107,6 +107,54 @@ extern "C" __global__ void gemm_q4_0_wmma64_k(const uint8_t* __restrict__ W,
 
 #pragma unroll
             for (int kb = 0; kb < 2; ++kb) {
+#if RAD_ROCM_IS_GFX11
+                int src_a = rad_gfx11_src_a(col);
+                uint4 q0 = sm.kloop.wq[cur][kb][m0 + src_a];
+                wmma_i4_v a0_lo = {(int32_t)(q0.x & 0x0F0F0F0Fu), (int32_t)(q0.y & 0x0F0F0F0Fu), (int32_t)(q0.z & 0x0F0F0F0Fu), (int32_t)(q0.w & 0x0F0F0F0Fu)};
+                wmma_i4_v a0_hi = {(int32_t)((q0.x >> 4) & 0x0F0F0F0Fu), (int32_t)((q0.y >> 4) & 0x0F0F0F0Fu), (int32_t)((q0.z >> 4) & 0x0F0F0F0Fu), (int32_t)((q0.w >> 4) & 0x0F0F0F0Fu)};
+
+                uint4 q1 = sm.kloop.wq[cur][kb][m1 + src_a];
+                wmma_i4_v a1_lo = {(int32_t)(q1.x & 0x0F0F0F0Fu), (int32_t)(q1.y & 0x0F0F0F0Fu), (int32_t)(q1.z & 0x0F0F0F0Fu), (int32_t)(q1.w & 0x0F0F0F0Fu)};
+                wmma_i4_v a1_hi = {(int32_t)((q1.x >> 4) & 0x0F0F0F0Fu), (int32_t)((q1.y >> 4) & 0x0F0F0F0Fu), (int32_t)((q1.z >> 4) & 0x0F0F0F0Fu), (int32_t)((q1.w >> 4) & 0x0F0F0F0Fu)};
+
+                int2 x0l0 = sm.kloop.xq[cur][kb][0][n0 + col];
+                int2 x0l1 = sm.kloop.xq[cur][kb][1][n0 + col];
+                int2 x0h0 = sm.kloop.xq[cur][kb][2][n0 + col];
+                int2 x0h1 = sm.kloop.xq[cur][kb][3][n0 + col];
+                wmma_i4_v b0_lo = {x0l0.x, x0l0.y, x0l1.x, x0l1.y};
+                wmma_i4_v b0_hi = {x0h0.x, x0h0.y, x0h1.x, x0h1.y};
+
+                wmma_i8_v c00 = {0, 0, 0, 0, 0, 0, 0, 0};
+                wmma_i8_v c10 = {0, 0, 0, 0, 0, 0, 0, 0};
+                c00 = rad_wmma_i32_16x16x16_iu8_gfx11<false, true>(a0_lo, b0_lo, c00);
+                c10 = rad_wmma_i32_16x16x16_iu8_gfx11<false, true>(a1_lo, b0_lo, c10);
+                c00 = rad_wmma_i32_16x16x16_iu8_gfx11<false, true>(a0_hi, b0_hi, c00);
+                c10 = rad_wmma_i32_16x16x16_iu8_gfx11<false, true>(a1_hi, b0_hi, c10);
+
+                float xd0 = sm.kloop.xd[cur][kb][n0 + col];
+                int32_t xs0 = sm.kloop.xs[cur][kb][n0 + col];
+#pragma unroll
+                for (int i = 0; i < 8; ++i) {
+                    float dw0 = sm.kloop.dw[cur][kb][m0 + half * 8 + i];
+                    float dw1 = sm.kloop.dw[cur][kb][m1 + half * 8 + i];
+                    acc00[i] = fmaf(dw0 * xd0, (float)(c00[i] - xs0), acc00[i]);
+                    acc10[i] = fmaf(dw1 * xd0, (float)(c10[i] - xs0), acc10[i]);
+                }
+
+                int2 x1l0 = sm.kloop.xq[cur][kb][0][n1 + col];
+                int2 x1l1 = sm.kloop.xq[cur][kb][1][n1 + col];
+                int2 x1h0 = sm.kloop.xq[cur][kb][2][n1 + col];
+                int2 x1h1 = sm.kloop.xq[cur][kb][3][n1 + col];
+                wmma_i4_v b1_lo = {x1l0.x, x1l0.y, x1l1.x, x1l1.y};
+                wmma_i4_v b1_hi = {x1h0.x, x1h0.y, x1h1.x, x1h1.y};
+
+                wmma_i8_v c01 = {0, 0, 0, 0, 0, 0, 0, 0};
+                wmma_i8_v c11 = {0, 0, 0, 0, 0, 0, 0, 0};
+                c01 = rad_wmma_i32_16x16x16_iu8_gfx11<false, true>(a0_lo, b1_lo, c01);
+                c11 = rad_wmma_i32_16x16x16_iu8_gfx11<false, true>(a1_lo, b1_lo, c11);
+                c01 = rad_wmma_i32_16x16x16_iu8_gfx11<false, true>(a0_hi, b1_hi, c01);
+                c11 = rad_wmma_i32_16x16x16_iu8_gfx11<false, true>(a1_hi, b1_hi, c11);
+#else
                 uint4 q0 = sm.kloop.wq[cur][kb][m0 + col];
                 uint32_t w00 = half ? q0.z : q0.x;
                 uint32_t w01 = half ? q0.w : q0.y;
@@ -152,6 +200,7 @@ extern "C" __global__ void gemm_q4_0_wmma64_k(const uint8_t* __restrict__ W,
                 c11 = rad_wmma_i32_16x16x16_iu8(false, a1_lo, true, b1_lo, c11, false);
                 c01 = rad_wmma_i32_16x16x16_iu8(false, a0_hi, true, b1_hi, c01, false);
                 c11 = rad_wmma_i32_16x16x16_iu8(false, a1_hi, true, b1_hi, c11, false);
+#endif
 
                 float xd1 = sm.kloop.xd[cur][kb][n1 + col];
                 int32_t xs1 = sm.kloop.xs[cur][kb][n1 + col];
@@ -272,6 +321,34 @@ extern "C" __global__ __launch_bounds__(128, 4) void gemm_q4_0_wmma_k(const uint
 
 #pragma unroll
         for (int kb = 0; kb < 4; ++kb) {
+#if RAD_ROCM_IS_GFX11
+            int src_a = rad_gfx11_src_a(col);
+            uint4 q4 = sm_wq[kb][m0 + src_a];
+            wmma_i4_v a_lo = {(int32_t)(q4.x & 0x0F0F0F0Fu), (int32_t)(q4.y & 0x0F0F0F0Fu), (int32_t)(q4.z & 0x0F0F0F0Fu), (int32_t)(q4.w & 0x0F0F0F0Fu)};
+            wmma_i4_v a_hi = {(int32_t)((q4.x >> 4) & 0x0F0F0F0Fu), (int32_t)((q4.y >> 4) & 0x0F0F0F0Fu), (int32_t)((q4.z >> 4) & 0x0F0F0F0Fu), (int32_t)((q4.w >> 4) & 0x0F0F0F0Fu)};
+
+            int2 x0l0 = sm_xq[kb][0][col];
+            int2 x0l1 = sm_xq[kb][1][col];
+            int2 x0h0 = sm_xq[kb][2][col];
+            int2 x0h1 = sm_xq[kb][3][col];
+            wmma_i4_v b0_lo = {x0l0.x, x0l0.y, x0l1.x, x0l1.y};
+            wmma_i4_v b0_hi = {x0h0.x, x0h0.y, x0h1.x, x0h1.y};
+            wmma_i8_v cv0 = {0, 0, 0, 0, 0, 0, 0, 0};
+            cv0 = rad_wmma_i32_16x16x16_iu8_gfx11<false, true>(a_lo, b0_lo, cv0);
+            cv0 = rad_wmma_i32_16x16x16_iu8_gfx11<false, true>(a_hi, b0_hi, cv0);
+
+            wmma_i8_v cv1 = {0, 0, 0, 0, 0, 0, 0, 0};
+            if (has1) {
+                int2 x1l0 = sm_xq[kb][0][16 + col];
+                int2 x1l1 = sm_xq[kb][1][16 + col];
+                int2 x1h0 = sm_xq[kb][2][16 + col];
+                int2 x1h1 = sm_xq[kb][3][16 + col];
+                wmma_i4_v b1_lo = {x1l0.x, x1l0.y, x1l1.x, x1l1.y};
+                wmma_i4_v b1_hi = {x1h0.x, x1h0.y, x1h1.x, x1h1.y};
+                cv1 = rad_wmma_i32_16x16x16_iu8_gfx11<false, true>(a_lo, b1_lo, cv1);
+                cv1 = rad_wmma_i32_16x16x16_iu8_gfx11<false, true>(a_hi, b1_hi, cv1);
+            }
+#else
             uint4 q4 = sm_wq[kb][m0 + col];
             uint32_t w0 = half ? q4.z : q4.x;
             uint32_t w1 = half ? q4.w : q4.y;
@@ -295,6 +372,7 @@ extern "C" __global__ __launch_bounds__(128, 4) void gemm_q4_0_wmma_k(const uint
                 cv1 = rad_wmma_i32_16x16x16_iu8(false, a_lo, true, b1_lo, cv1, false);
                 cv1 = rad_wmma_i32_16x16x16_iu8(false, a_hi, true, b1_hi, cv1, false);
             }
+#endif
             float xd0 = sm_xd[kb][col];
             int32_t xs0 = sm_xs[kb][col];
             float xd1 = has1 ? sm_xd[kb][16 + col] : 0.0f;
@@ -462,6 +540,54 @@ extern "C" __global__ void qkvrg_gemm_q4_wmma64_k(const uint8_t* __restrict__ wq
 
 #pragma unroll
             for (int kb = 0; kb < 2; ++kb) {
+#if RAD_ROCM_IS_GFX11
+                int src_a = rad_gfx11_src_a(col);
+                uint4 q0 = sm.kloop.wq[cur][kb][m0 + src_a];
+                wmma_i4_v a0_lo = {(int32_t)(q0.x & 0x0F0F0F0Fu), (int32_t)(q0.y & 0x0F0F0F0Fu), (int32_t)(q0.z & 0x0F0F0F0Fu), (int32_t)(q0.w & 0x0F0F0F0Fu)};
+                wmma_i4_v a0_hi = {(int32_t)((q0.x >> 4) & 0x0F0F0F0Fu), (int32_t)((q0.y >> 4) & 0x0F0F0F0Fu), (int32_t)((q0.z >> 4) & 0x0F0F0F0Fu), (int32_t)((q0.w >> 4) & 0x0F0F0F0Fu)};
+
+                uint4 q1 = sm.kloop.wq[cur][kb][m1 + src_a];
+                wmma_i4_v a1_lo = {(int32_t)(q1.x & 0x0F0F0F0Fu), (int32_t)(q1.y & 0x0F0F0F0Fu), (int32_t)(q1.z & 0x0F0F0F0Fu), (int32_t)(q1.w & 0x0F0F0F0Fu)};
+                wmma_i4_v a1_hi = {(int32_t)((q1.x >> 4) & 0x0F0F0F0Fu), (int32_t)((q1.y >> 4) & 0x0F0F0F0Fu), (int32_t)((q1.z >> 4) & 0x0F0F0F0Fu), (int32_t)((q1.w >> 4) & 0x0F0F0F0Fu)};
+
+                int2 x0l0 = sm.kloop.xq[cur][kb][0][n0 + col];
+                int2 x0l1 = sm.kloop.xq[cur][kb][1][n0 + col];
+                int2 x0h0 = sm.kloop.xq[cur][kb][2][n0 + col];
+                int2 x0h1 = sm.kloop.xq[cur][kb][3][n0 + col];
+                wmma_i4_v b0_lo = {x0l0.x, x0l0.y, x0l1.x, x0l1.y};
+                wmma_i4_v b0_hi = {x0h0.x, x0h0.y, x0h1.x, x0h1.y};
+
+                wmma_i8_v c00 = {0, 0, 0, 0, 0, 0, 0, 0};
+                wmma_i8_v c10 = {0, 0, 0, 0, 0, 0, 0, 0};
+                c00 = rad_wmma_i32_16x16x16_iu8_gfx11<false, true>(a0_lo, b0_lo, c00);
+                c10 = rad_wmma_i32_16x16x16_iu8_gfx11<false, true>(a1_lo, b0_lo, c10);
+                c00 = rad_wmma_i32_16x16x16_iu8_gfx11<false, true>(a0_hi, b0_hi, c00);
+                c10 = rad_wmma_i32_16x16x16_iu8_gfx11<false, true>(a1_hi, b0_hi, c10);
+
+                float xd0 = sm.kloop.xd[cur][kb][n0 + col];
+                int32_t xs0 = sm.kloop.xs[cur][kb][n0 + col];
+#pragma unroll
+                for (int i = 0; i < 8; ++i) {
+                    float dw0 = sm.kloop.dw[cur][kb][m0 + half * 8 + i];
+                    float dw1 = sm.kloop.dw[cur][kb][m1 + half * 8 + i];
+                    acc00[i] = fmaf(dw0 * xd0, (float)(c00[i] - xs0), acc00[i]);
+                    acc10[i] = fmaf(dw1 * xd0, (float)(c10[i] - xs0), acc10[i]);
+                }
+
+                int2 x1l0 = sm.kloop.xq[cur][kb][0][n1 + col];
+                int2 x1l1 = sm.kloop.xq[cur][kb][1][n1 + col];
+                int2 x1h0 = sm.kloop.xq[cur][kb][2][n1 + col];
+                int2 x1h1 = sm.kloop.xq[cur][kb][3][n1 + col];
+                wmma_i4_v b1_lo = {x1l0.x, x1l0.y, x1l1.x, x1l1.y};
+                wmma_i4_v b1_hi = {x1h0.x, x1h0.y, x1h1.x, x1h1.y};
+
+                wmma_i8_v c01 = {0, 0, 0, 0, 0, 0, 0, 0};
+                wmma_i8_v c11 = {0, 0, 0, 0, 0, 0, 0, 0};
+                c01 = rad_wmma_i32_16x16x16_iu8_gfx11<false, true>(a0_lo, b1_lo, c01);
+                c11 = rad_wmma_i32_16x16x16_iu8_gfx11<false, true>(a1_lo, b1_lo, c11);
+                c01 = rad_wmma_i32_16x16x16_iu8_gfx11<false, true>(a0_hi, b1_hi, c01);
+                c11 = rad_wmma_i32_16x16x16_iu8_gfx11<false, true>(a1_hi, b1_hi, c11);
+#else
                 uint4 q0 = sm.kloop.wq[cur][kb][m0 + col];
                 uint32_t w00 = half ? q0.z : q0.x;
                 uint32_t w01 = half ? q0.w : q0.y;
@@ -507,6 +633,7 @@ extern "C" __global__ void qkvrg_gemm_q4_wmma64_k(const uint8_t* __restrict__ wq
                 c11 = rad_wmma_i32_16x16x16_iu8(false, a1_lo, true, b1_lo, c11, false);
                 c01 = rad_wmma_i32_16x16x16_iu8(false, a0_hi, true, b1_hi, c01, false);
                 c11 = rad_wmma_i32_16x16x16_iu8(false, a1_hi, true, b1_hi, c11, false);
+#endif
 
                 float xd1 = sm.kloop.xd[cur][kb][n1 + col];
                 int32_t xs1 = sm.kloop.xs[cur][kb][n1 + col];
@@ -655,6 +782,34 @@ extern "C" __global__ __launch_bounds__(128, 4) void qkvrg_gemm_q4_wmma_k(const 
 
 #pragma unroll
         for (int kb = 0; kb < 4; ++kb) {
+#if RAD_ROCM_IS_GFX11
+            int src_a = rad_gfx11_src_a(col);
+            uint4 q4 = sm_wq[kb][m0 + src_a];
+            wmma_i4_v a_lo = {(int32_t)(q4.x & 0x0F0F0F0Fu), (int32_t)(q4.y & 0x0F0F0F0Fu), (int32_t)(q4.z & 0x0F0F0F0Fu), (int32_t)(q4.w & 0x0F0F0F0Fu)};
+            wmma_i4_v a_hi = {(int32_t)((q4.x >> 4) & 0x0F0F0F0Fu), (int32_t)((q4.y >> 4) & 0x0F0F0F0Fu), (int32_t)((q4.z >> 4) & 0x0F0F0F0Fu), (int32_t)((q4.w >> 4) & 0x0F0F0F0Fu)};
+
+            int2 x0l0 = sm_xq[kb][0][col];
+            int2 x0l1 = sm_xq[kb][1][col];
+            int2 x0h0 = sm_xq[kb][2][col];
+            int2 x0h1 = sm_xq[kb][3][col];
+            wmma_i4_v b0_lo = {x0l0.x, x0l0.y, x0l1.x, x0l1.y};
+            wmma_i4_v b0_hi = {x0h0.x, x0h0.y, x0h1.x, x0h1.y};
+            wmma_i8_v cv0 = {0, 0, 0, 0, 0, 0, 0, 0};
+            cv0 = rad_wmma_i32_16x16x16_iu8_gfx11<false, true>(a_lo, b0_lo, cv0);
+            cv0 = rad_wmma_i32_16x16x16_iu8_gfx11<false, true>(a_hi, b0_hi, cv0);
+
+            wmma_i8_v cv1 = {0, 0, 0, 0, 0, 0, 0, 0};
+            if (has1) {
+                int2 x1l0 = sm_xq[kb][0][16 + col];
+                int2 x1l1 = sm_xq[kb][1][16 + col];
+                int2 x1h0 = sm_xq[kb][2][16 + col];
+                int2 x1h1 = sm_xq[kb][3][16 + col];
+                wmma_i4_v b1_lo = {x1l0.x, x1l0.y, x1l1.x, x1l1.y};
+                wmma_i4_v b1_hi = {x1h0.x, x1h0.y, x1h1.x, x1h1.y};
+                cv1 = rad_wmma_i32_16x16x16_iu8_gfx11<false, true>(a_lo, b1_lo, cv1);
+                cv1 = rad_wmma_i32_16x16x16_iu8_gfx11<false, true>(a_hi, b1_hi, cv1);
+            }
+#else
             uint4 q4 = sm_wq[kb][m0 + col];
             uint32_t w0 = half ? q4.z : q4.x;
             uint32_t w1 = half ? q4.w : q4.y;
@@ -678,6 +833,7 @@ extern "C" __global__ __launch_bounds__(128, 4) void qkvrg_gemm_q4_wmma_k(const 
                 cv1 = rad_wmma_i32_16x16x16_iu8(false, a_lo, true, b1_lo, cv1, false);
                 cv1 = rad_wmma_i32_16x16x16_iu8(false, a_hi, true, b1_hi, cv1, false);
             }
+#endif
             float xd0 = sm_xd[kb][col];
             int32_t xs0 = sm_xs[kb][col];
             float xd1 = has1 ? sm_xd[kb][16 + col] : 0.0f;

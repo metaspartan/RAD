@@ -598,6 +598,31 @@ extern "C" __global__ void rad_llm_gqa_prefill_wmma_k(
 #pragma unroll
         for (int db = 0; db < 8; ++db) { q_reg[db][0] = 0; q_reg[db][1] = 0; }
     }
+#elif RAD_ROCM_IS_GFX11
+    int src_a = rad_gfx11_src_a(col);
+    wmma_h16_v q_reg[8];
+    if (vq) {
+        const float4* qh4 = reinterpret_cast<const float4*>(q + (size_t)q_idx * stride_q + (size_t)h * dh);
+#pragma unroll
+        for (int db = 0; db < 8; ++db) {
+            int d4 = (db * 16) >> 2;
+            float4 qv0 = qh4[d4], qv1 = qh4[d4 + 1], qv2 = qh4[d4 + 2], qv3 = qh4[d4 + 3];
+            q_reg[db][0] = (_Float16)(qv0.x * q_scale); q_reg[db][1] = (_Float16)(qv0.y * q_scale);
+            q_reg[db][2] = (_Float16)(qv0.z * q_scale); q_reg[db][3] = (_Float16)(qv0.w * q_scale);
+            q_reg[db][4] = (_Float16)(qv1.x * q_scale); q_reg[db][5] = (_Float16)(qv1.y * q_scale);
+            q_reg[db][6] = (_Float16)(qv1.z * q_scale); q_reg[db][7] = (_Float16)(qv1.w * q_scale);
+            q_reg[db][8] = (_Float16)(qv2.x * q_scale); q_reg[db][9] = (_Float16)(qv2.y * q_scale);
+            q_reg[db][10] = (_Float16)(qv2.z * q_scale); q_reg[db][11] = (_Float16)(qv2.w * q_scale);
+            q_reg[db][12] = (_Float16)(qv3.x * q_scale); q_reg[db][13] = (_Float16)(qv3.y * q_scale);
+            q_reg[db][14] = (_Float16)(qv3.z * q_scale); q_reg[db][15] = (_Float16)(qv3.w * q_scale);
+        }
+    } else {
+#pragma unroll
+        for (int db = 0; db < 8; ++db) {
+#pragma unroll
+            for (int j = 0; j < 16; ++j) q_reg[db][j] = (_Float16)0.0f;
+        }
+    }
 #else
     wmma_h8_v q_reg[8];
     if (vq) {
@@ -693,11 +718,15 @@ extern "C" __global__ void rad_llm_gqa_prefill_wmma_k(
             wmma_f8_v s_v = {0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
 #pragma unroll
             for (int db = 0; db < 8; ++db) {
-                int dbase = db * 16 + half * 8;
 #if RAD_ROCM_IS_GFX12
+                int dbase = db * 16 + half * 8;
                 wmma_i2_v kv_v = *reinterpret_cast<const wmma_i2_v*>(&sm_k[sub_off + col][dbase]);
                 s_v = rad_wmma_f32_16x16x16_fp8(kv_v, q_reg[db], s_v);
+#elif RAD_ROCM_IS_GFX11
+                wmma_h16_v kv_v = rad_gfx11_load_h16(&sm_k[sub_off + src_a][db * 16]);
+                s_v = rad_wmma_f32_16x16x16_f16_gfx11(kv_v, q_reg[db], s_v);
 #else
+                int dbase = db * 16 + half * 8;
                 wmma_h8_v kv_v;
 #pragma unroll
                 for (int j = 0; j < 8; ++j) kv_v[j] = sm_k[sub_off + col][dbase + j];
@@ -759,13 +788,21 @@ extern "C" __global__ void rad_llm_gqa_prefill_wmma_k(
 #pragma unroll
                 for (int db = 0; db < 8; ++db) o_acc[db] *= alpha;
             }
+#if RAD_ROCM_IS_GFX11
+            wmma_h16_v p_reg16 = rad_gfx11_pack_h16_from_half8(p_reg, half);
+#endif
 #pragma unroll
             for (int db = 0; db < 8; ++db) {
-                int d_row = db * 16 + col;
 #if RAD_ROCM_IS_GFX12
+                int d_row = db * 16 + col;
                 wmma_i2_v vt_v = *reinterpret_cast<const wmma_i2_v*>(&sm_vt[d_row][sub_off + half * 8]);
                 o_acc[db] = rad_wmma_f32_16x16x16_fp8(vt_v, p_reg, o_acc[db]);
+#elif RAD_ROCM_IS_GFX11
+                int d_row = db * 16 + src_a;
+                wmma_h16_v vt_v = rad_gfx11_load_h16(&sm_vt[d_row][sub_off]);
+                o_acc[db] = rad_wmma_f32_16x16x16_f16_gfx11(vt_v, p_reg16, o_acc[db]);
 #else
+                int d_row = db * 16 + col;
                 wmma_h8_v vt_v;
 #pragma unroll
                 for (int j = 0; j < 8; ++j) vt_v[j] = sm_vt[d_row][sub_off + half * 8 + j];

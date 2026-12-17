@@ -279,6 +279,19 @@ pub fn sync_device() -> Result<(), CudaError> {
     if rc == CUDA_SUCCESS { Ok(()) } else { Err(rc) }
 }
 
+pub unsafe fn copy_d2d_async(
+    dst: *mut core::ffi::c_void,
+    src: *const core::ffi::c_void,
+    bytes: usize,
+    stream: CudaStream,
+) -> Result<(), CudaError> {
+    if bytes == 0 {
+        return Ok(());
+    }
+    let rc = cudaMemcpyAsync(dst, src, bytes, 3, stream);
+    if rc == CUDA_SUCCESS { Ok(()) } else { Err(rc) }
+}
+
 pub fn mem_info() -> Result<(usize, usize), CudaError> {
     let mut free = 0usize;
     let mut total = 0usize;

@@ -107,6 +107,6 @@ for pid in "${PIDS[@]}"; do
     wait "${pid}"
 done
 
-"${NVCC}" -O3 "${ARCH_FLAGS[@]}" --shared "${OBJS[@]}" -libverbs -lcublas -o "${OUT}.tmp"
+"${NVCC}" -O3 "${ARCH_FLAGS[@]}" --shared "${OBJS[@]}" -libverbs -lcublas -lcublasLt -o "${OUT}.tmp"
 mv -f "${OUT}.tmp" "${OUT}"
 echo "Built ${OUT} for ${ARCH_SPEC}"

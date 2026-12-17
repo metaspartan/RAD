@@ -294,12 +294,13 @@ impl StandardLlm {
         let mut total_b: usize = 0;
         let tight = unsafe { rad_hip::hipMemGetInfo(&mut free_b, &mut total_b) } == rad_hip::HIP_SUCCESS
             && (total_b <= (18usize << 30) || free_b < (2usize << 30));
-        let cap = if tight { max_nodes.max(16) } else { max_nodes.max(64) };
+        let cap = if tight { max_nodes.max(16) } else { max_nodes.max(160) };
         if let Some(ref st) = self.tree_state {
             if st.max_nodes >= cap {
                 return Ok(());
             }
         }
+        self.flush_pending_multi_gdn_commit();
         let mut max_ssm_elems = 0usize;
         let mut gdn_saved = Vec::new();
         let mut sc_saved = Vec::new();
@@ -334,7 +335,7 @@ impl StandardLlm {
             }
         }
         let tree_ssm = if max_ssm_elems > 0 {
-            Some(dev_alloc(cap.min(64) * max_ssm_elems * 4)?)
+            Some(dev_alloc(cap * max_ssm_elems * 4)?)
         } else {
             None
         };
@@ -481,7 +482,19 @@ impl StandardLlm {
         sample_cfg: Option<(f32, i32, f32, f32, u64)>,
     ) -> Result<Vec<i32>> {
         let b = tree_tokens.len();
-        if b == 0 || b > 64 || b > self.max_batch {
+        let is_linear_chain = b > 0 && (0..b).all(|i| tree_parents[i] == i as i32 - 1);
+        let has_gdn = self.layers.iter().any(|l| matches!(l.attn, StdAttn::Gdn(_)));
+        let all_gdn_roll = has_gdn
+            && self.layers.iter().all(|l| match &l.attn {
+                StdAttn::Gdn(g) => g.head_dim == 128 && g.d_conv == 4,
+                _ => true,
+            });
+        let can_roll_b1 = !cfg!(target_os = "macos")
+            && is_linear_chain
+            && all_gdn_roll
+            && std::env::var("RAD_GDN_B1_ROLL").map(|v| v != "0").unwrap_or(true);
+        let max_b_allowed = if is_linear_chain && (!has_gdn || can_roll_b1) { 256 } else { 64 };
+        if b == 0 || b > max_b_allowed || b > self.max_batch {
             anyhow::bail!("invalid tree size {b}");
         }
         if self.pos + b > self.max_ctx {
@@ -494,17 +507,6 @@ impl StandardLlm {
         let n_cap = target_layer_ids.len();
         let pos_ids: Vec<i32> = tree_depths.iter().map(|&d| (pos0 as i32) + d).collect();
         let kv_pos: Vec<i32> = (0..b).map(|i| (pos0 + i) as i32).collect();
-        let is_linear_chain = (0..b).all(|i| tree_parents[i] == i as i32 - 1);
-        let has_gdn = self.layers.iter().any(|l| matches!(l.attn, StdAttn::Gdn(_)));
-        let all_gdn_roll = has_gdn
-            && self.layers.iter().all(|l| match &l.attn {
-                StdAttn::Gdn(g) => g.head_dim == 128 && g.d_conv == 4,
-                _ => true,
-            });
-        let can_roll_b1 = !cfg!(target_os = "macos")
-            && is_linear_chain
-            && all_gdn_roll
-            && std::env::var("RAD_GDN_B1_ROLL").map(|v| v != "0").unwrap_or(true);
         if can_roll_b1 {
             self.ensure_gdn_saved_alt()?;
             let pend_ok = self.tree_state.as_ref().and_then(|st| st.gdn_pending.as_ref()).map(|p| p.seqs.len() == 1 && p.seqs[0] == 0).unwrap_or(false);
@@ -523,7 +525,7 @@ impl StandardLlm {
             dev_copy_from(&mut self.d_kv_pos, kb, Some(s))?;
             let st = self.tree_state.as_mut().unwrap();
             let need_cap_bytes = st.max_nodes * n_cap * n_embd * 4;
-            if st.d_cap_feats.is_none() || st.cap_n_layers < n_cap {
+            if st.d_cap_feats.as_ref().map(|buf| buf.len < need_cap_bytes).unwrap_or(true) || st.cap_n_layers < n_cap {
                 st.d_cap_feats = Some(dev_alloc(need_cap_bytes.max(16))?);
                 st.cap_n_layers = n_cap;
                 st.verify_graphs.clear();
@@ -537,7 +539,9 @@ impl StandardLlm {
             st.last_tree_tokens.clear();
             st.last_tree_tokens.extend_from_slice(tree_tokens);
             dev_copy_from(&mut st.d_parent, parb, Some(s))?;
-            dev_copy_from(&mut st.d_anc, ancb, Some(s))?;
+            if b <= 64 {
+                dev_copy_from(&mut st.d_anc, ancb, Some(s))?;
+            }
             if st.last_b1_roll {
                 let (po, pa) = if let Some(p) = st.gdn_pending.take() {
                     (p.offsets[0] as i32, p.acc_lens[0] as i32)
@@ -573,12 +577,13 @@ impl StandardLlm {
         let screen_in_body = sample_cfg.is_none() && self.can_screen_lm_head(b);
         let can_graph = !cfg!(target_os = "macos")
             && self.tp_world <= 1
-            && b <= 32
+            && (b <= 32 || b == 48 || b == 64)
             && !has_shortconv
             && all_moe_gpu
             && std::env::var("RAD_STD_NO_GRAPH").map(|v| v != "1").unwrap_or(true);
         let short_qsa = self.qsa.as_ref().map(|q| pos0 + b <= q.top_k_blocks * q.kpool).unwrap_or(false);
-        let roll_mode = roll_mode | if short_qsa { 4 } else { 0 };
+        let dec_tk = crate::arch::standard::DECODE_MOE_TOPK.load(std::sync::atomic::Ordering::Relaxed);
+        let roll_mode = roll_mode | if short_qsa { 4 } else { 0 } | (dec_tk << 8);
         let mut ran_graph = false;
         let mut screened_done = false;
         if can_graph {
@@ -670,6 +675,7 @@ impl StandardLlm {
     ) -> Result<bool> {
         let short_qsa = (roll_mode & 4) != 0;
         let roll_mode = roll_mode & 3;
+        let _bf16_guard = if b >= 64 { Some(crate::arch::standard_multi_spec::Bf16SuppressGuard::enter()) } else { None };
         let n_embd = self.cfg.n_embd;
         let n_embd_i = n_embd as i32;
         let d_parent_ptr = self.tree_state.as_ref().unwrap().d_parent.ptr as *const i32;
@@ -1056,7 +1062,16 @@ impl StandardLlm {
                     let qsa_tree_ready = if layer_swa == 0 {
                         if let Some(ref qsa) = self.qsa {
                             let d_p0 = if use_dpos { self.d_kv_pos.ptr as *const i32 } else { std::ptr::null() };
-                            qsa.run_verify_step(s, li, kv_idx, self.xq_buf.ptr, attn_x_ptr, self.d_pos.ptr as *const i32, self.d_kv_pos.ptr as *const i32, d_p0, pos0 as i32, b, layer_rope_dim, layer_theta, self.cfg.rms_eps, layer_neox, self.cfg.norm_weight_offset, short_qsa)?
+                            if b > 64 {
+                                if short_qsa {
+                                    qsa.run_prep_k_only(s, li, kv_idx, self.xq_buf.ptr, attn_x_ptr, self.d_pos.ptr as *const i32, self.d_kv_pos.ptr as *const i32, b, layer_rope_dim, layer_theta, self.cfg.rms_eps, layer_neox, self.cfg.norm_weight_offset)?;
+                                    false
+                                } else {
+                                    qsa.run_prep_and_select(s, li, kv_idx, self.xq_buf.ptr, attn_x_ptr, self.d_pos.ptr as *const i32, self.d_kv_pos.ptr as *const i32, std::ptr::null(), pos0 as i32, b, layer_rope_dim, layer_theta, self.cfg.rms_eps, layer_neox, self.cfg.norm_weight_offset, false)?
+                                }
+                            } else {
+                                qsa.run_verify_step(s, li, kv_idx, self.xq_buf.ptr, attn_x_ptr, self.d_pos.ptr as *const i32, self.d_kv_pos.ptr as *const i32, d_p0, pos0 as i32, b, layer_rope_dim, layer_theta, self.cfg.rms_eps, layer_neox, self.cfg.norm_weight_offset, short_qsa)?
+                            }
                         } else { false }
                     } else { false };
                     let gqa_max_ctx = if short_qsa { self.qsa.as_ref().map(|q| (q.top_k_blocks * q.kpool).min(self.max_ctx)).unwrap_or(self.max_ctx) } else { self.max_ctx };
@@ -1135,6 +1150,29 @@ impl StandardLlm {
                                     self.cfg.attn_logit_softcap,
                                     self.kv_tq_bits,
                                     1,
+                                );
+                            }
+                        } else if b > 64 {
+                            ops_ext::rad_llm_qsa_kmx_invalidate(self.kv[kv_idx].k.ptr);
+                            ops_ext::rad_llm_qsa_kmx_invalidate(self.kv[kv_idx].v.ptr);
+                            if qsa_tree_ready && self.qsa.as_ref().map(|qsa| qsa.run_sparse_f16_ctx(s, self.q_buf.ptr as *const f32, self.kv[kv_idx].k.ptr as *const u16, self.kv[kv_idx].v.ptr as *const u16, std::ptr::null(), self.attn_out.ptr as *mut f32, std::ptr::null(), pos0 as i32, b, self.cfg.n_head as i32, self.cfg.n_head_kv as i32, self.cfg.head_dim as i32, self.max_ctx, self.cfg.attn_logit_softcap, false)).unwrap_or(false) {
+                            } else {
+                                ops_ext::rad_llm_gqa_prefill(
+                                    s,
+                                    self.q_buf.ptr as *const f32,
+                                    self.kv[kv_idx].k.ptr as *const u16,
+                                    self.kv[kv_idx].v.ptr as *const u16,
+                                    std::ptr::null(),
+                                    self.attn_out.ptr as *mut f32,
+                                    pos0 as i32,
+                                    b as i32,
+                                    self.cfg.n_head as i32,
+                                    self.cfg.n_head_kv as i32,
+                                    self.cfg.head_dim as i32,
+                                    self.max_ctx as i32,
+                                    layer_swa,
+                                    self.cfg.attn_logit_softcap,
+                                    0,
                                 );
                             }
                         } else if qsa_tree_ready && self.qsa.as_ref().map(|qsa| qsa.run_sparse_f16_ctx(s, self.q_buf.ptr as *const f32, self.kv[kv_idx].k.ptr as *const u16, self.kv[kv_idx].v.ptr as *const u16, d_anc_ptr, self.attn_out.ptr as *mut f32, d_p0_tree, pos0 as i32, b, self.cfg.n_head as i32, self.cfg.n_head_kv as i32, self.cfg.head_dim as i32, self.max_ctx, self.cfg.attn_logit_softcap, true)).unwrap_or(false) {
@@ -1392,7 +1430,9 @@ impl StandardLlm {
                 StdFfn::MoeStacked(moe) => {
                     let sc = self.stacked_moe_scratch.as_ref().ok_or_else(|| anyhow::anyhow!("missing stacked moe scratch"))?;
                     let dst_routed = if moe.shared.is_some() { &self.moe_accum } else { &self.proj_out };
-                    crate::arch::q4hc::run_stacked_moe_routed(s, moe, sc, &self.cfg, &self.norm_buf, &self.xq_buf, &self.router_logits, dst_routed, b, act_i, hc_ffn_q8_ready)?;
+                    let dec_tk = crate::arch::standard::DECODE_MOE_TOPK.load(std::sync::atomic::Ordering::Relaxed);
+                    let topk_ov = if dec_tk > 0 { Some(dec_tk) } else { None };
+                    crate::arch::q4hc::run_stacked_moe_routed_topk(s, moe, sc, &self.cfg, &self.norm_buf, &self.xq_buf, &self.router_logits, dst_routed, b, act_i, hc_ffn_q8_ready, topk_ov)?;
                     if let Some(ref sh) = moe.shared {
                         Self::run_dense_mlp_on(
                             s, sh, self.hadamard.as_ref(), self.xq_buf.ptr, self.norm_buf.ptr as *const f32,

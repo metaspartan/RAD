@@ -5,6 +5,17 @@
 #include <stdint.h>
 #include <math.h>
 
+extern "C" void rad_cuda_dense_gemm_f16(
+    const half* x_in,
+    const half* w_nk,
+    half* y_out,
+    int M,
+    int K,
+    int N,
+    int add_to_y,
+    cudaStream_t stream
+);
+
 static cublasHandle_t g_fp8_cublas[8][4] = {};
 static cudaStream_t g_fp8_streams[8][4] = {};
 static void* g_fp8_ws[8][4] = {};
@@ -1868,6 +1879,10 @@ void rad_cuda_fp8_ue8m0_gemm_f16(
     fp8_ue8m0_dequant_f16_k<<<(unsigned)((total_u4 + 255u) / 256u), 256, 0, stream>>>(
         w_e4m3, w_e8m0, w_scratch, K, N
     );
+    if (M >= 128 && (long long)K * (long long)N >= 16777216LL) {
+        rad_cuda_dense_gemm_f16(x_in, w_scratch, y_out, M, K, N, add_to_y, stream);
+        return;
+    }
     cublasHandle_t h = fp8_get_cublas(stream);
     float alpha = 1.0f;
     float beta = add_to_y ? 1.0f : 0.0f;

@@ -304,6 +304,8 @@ struct StdActiveSlot {
     spec_acc_ema: f32,
     spec_rounds: u32,
     spec_wide: bool,
+    in_thinking: bool,
+    think_toks: usize,
 }
 
 struct StdPrefillSlot {
@@ -533,6 +535,16 @@ pub(crate) fn run_standard_worker(
     tp: Option<TpCoordinator>,
 ) {
     let tp_ref = tp.as_ref();
+    let think_topk = std::env::var("RAD_THINK_TOPK")
+        .ok()
+        .and_then(|s| s.parse::<usize>().ok())
+        .unwrap_or_else(|| if engine.cfg.arch_name.contains("qwen4") && engine.cfg.n_expert > 0 { 12 } else { 0 });
+    let think_topk_min = std::env::var("RAD_THINK_TOPK_MIN").ok().and_then(|s| s.parse::<usize>().ok()).unwrap_or(2048);
+    let (think_open_id, think_close_id) = if engine.cfg.arch_name.contains("qwen4") {
+        (Some(248068i32), Some(248069i32))
+    } else {
+        (None, None)
+    };
     let want_seqs = std::env::var("RAD_STD_MAX_SEQS")
         .ok()
         .and_then(|s| s.parse::<usize>().ok())
@@ -662,6 +674,9 @@ pub(crate) fn run_standard_worker(
                 if ui.take_clear_cache() {
                     sys_snaps.clear();
                     last_snap = None;
+                    if let Some(ref mut b) = loaded {
+                        b.engine.clear_gpu_in_place_snap();
+                    }
                     if let Some(ref mf) = mflash {
                         mf.clear();
                         crate::mflash_hook::mflash_sync_telemetry(Some(mf), &metrics, &ui);
@@ -815,6 +830,7 @@ pub(crate) fn run_standard_worker(
                     take_n += 1;
                 }
                 if take_n < 2 { break; }
+                engine.clear_gpu_in_place_snap();
                 if let Some(ls) = last_snap.take() {
                     if ls.target.kv_in_place {
                         crate::mflash_hook::mflash_spill_in_place(mflash.as_ref(), engine, ubtree.as_ref(), mtp.as_ref(), ls, &metrics, &ui);
@@ -867,7 +883,7 @@ pub(crate) fn run_standard_worker(
                             metrics.prefill_us_total.fetch_add((pp_s * 1e6 / take_n as f64) as u64, Ordering::Relaxed);
                             metrics.observe_ttft(pp_s);
                             ui.on_slot_prefill_done(seq, prompt_n, 0, pp_ms, "none");
-                            active.push(StdActiveSlot { seq, job, cur_tok, emitted: 0, prompt_n, cached_n: 0, pp_ms, greedy, ubtree_synced: want_ubt_batch, mtp_synced: false, suffix: None, grammar: None, recent: Vec::new(), started_at: Instant::now(), spec_acc_ema: 0.0, spec_rounds: 0, spec_wide: false });
+                            active.push(StdActiveSlot { seq, job, cur_tok, emitted: 0, prompt_n, cached_n: 0, pp_ms, greedy, ubtree_synced: want_ubt_batch, mtp_synced: false, suffix: None, grammar: None, recent: Vec::new(), started_at: Instant::now(), spec_acc_ema: 0.0, spec_rounds: 0, spec_wide: false, in_thinking: false, think_toks: 0 });
                         }
                         metrics.requests_active.store(active.len() as i64, Ordering::Relaxed);
                         while let Ok(job) = rx.try_recv() { pending.push(job); }
@@ -932,6 +948,7 @@ pub(crate) fn run_standard_worker(
             if job.echo_logprobs {
                 metrics.requests_prefilling.store(1, Ordering::Relaxed);
                 let tp = Instant::now();
+                engine.clear_gpu_in_place_snap();
                 if let Some(ls) = last_snap.take() {
                     if ls.target.kv_in_place {
                         crate::mflash_hook::mflash_spill_in_place(mflash.as_ref(), engine, ubtree.as_ref(), mtp.as_ref(), ls, &metrics, &ui);
@@ -1092,7 +1109,7 @@ pub(crate) fn run_standard_worker(
                 }
             } else if seq == 0
                 && !job.json_grammar
-                && job.max_tokens > 1
+                && job.max_tokens > 8
                 && active.is_empty()
                 && runtime_spec_enabled
                 && ubtree.as_ref().map(|dr| prompt_n + 64 < dr.max_ctx).unwrap_or(false)
@@ -1100,10 +1117,55 @@ pub(crate) fn run_standard_worker(
                 let dr = ubtree.as_mut().unwrap();
                 let mut start_pos = 0usize;
                 let mut _mf_guard: Option<Arc<rad_core::SnapBundle>> = None;
+                let use_gpu_snap = prefix_cache_enabled && engine.gpu_in_place_supported();
+                let gpu_match = if use_gpu_snap {
+                    engine.gpu_in_place_match_len(job.cache_salt, &job.prompt_ids, true)
+                } else {
+                    None
+                };
+                if gpu_match == Some(prompt_n) {
+                    if let Ok((n, t_arg)) = engine.restore_gpu_in_place_snap(true) {
+                        let us = dr.save_prefix_snapshot_in_place(n);
+                        if dr.restore_prefix_snapshot(&us).is_ok() {
+                            cached_n = n;
+                            metrics.prefix_cache_hits_total.fetch_add(1, Ordering::Relaxed);
+                            metrics.prefix_cache_tokens_saved_total.fetch_add(n as u64, Ordering::Relaxed);
+                            let first = if greedy {
+                                t_arg
+                            } else if (job.sampling.repetition_penalty - 1.0).abs() < 1e-4 {
+                                let sd = job.sampling.seed;
+                                job.sampling.seed = sd.wrapping_add(1);
+                                engine
+                                    .sample_last_logits_gpu(
+                                        job.sampling.temperature,
+                                        job.sampling.top_k as i32,
+                                        job.sampling.top_p,
+                                        job.sampling.min_p,
+                                        sd,
+                                    )
+                                    .unwrap_or(t_arg)
+                            } else if let Ok(logits) = engine.copy_logits() {
+                                sample_from_logits(&logits, &[], &mut job.sampling)
+                            } else {
+                                t_arg
+                            };
+                            dr.index_prompt(&job.prompt_ids, first);
+                            ubtree_synced = true;
+                            first
+                        } else {
+                            engine.clear_gpu_in_place_snap();
+                            0
+                        }
+                    } else {
+                        engine.clear_gpu_in_place_snap();
+                        0
+                    }
+                } else {
                 if prefix_cache_enabled {
                     let best_mem = pick_prefix_entry(&sys_snaps, &last_snap, &job.prompt_ids, false, true, job.cache_salt, true)
                         .map(|h| h.target.tokens.len())
-                        .unwrap_or(0);
+                        .unwrap_or(0)
+                        .max(gpu_match.unwrap_or(0));
                     let mf_hit = crate::mflash_hook::mflash_load_longer(mflash.as_ref(), job.cache_salt, &job.prompt_ids, best_mem, false, true, &metrics, &ui);
                     let need_spill = mf_hit.is_some()
                         || pick_prefix_entry(&sys_snaps, &last_snap, &job.prompt_ids, false, true, job.cache_salt, true)
@@ -1130,6 +1192,16 @@ pub(crate) fn run_standard_worker(
                                 }
                             }
                         }
+                    } else if let Some(gn) = gpu_match.filter(|&gn| gn < prompt_n && gn >= best_mem) {
+                        if engine.restore_gpu_in_place_snap(false).is_ok() {
+                            let us = dr.save_prefix_snapshot_in_place(gn);
+                            if dr.restore_prefix_snapshot(&us).is_ok() {
+                                start_pos = gn;
+                                cached_n = gn;
+                                metrics.prefix_cache_hits_total.fetch_add(1, Ordering::Relaxed);
+                                metrics.prefix_cache_tokens_saved_total.fetch_add(gn as u64, Ordering::Relaxed);
+                            }
+                        }
                     } else if let Some(hit) = pick_prefix_entry(&sys_snaps, &last_snap, &job.prompt_ids, false, true, job.cache_salt, true) {
                         if tp_exec(tp_ref, || TpCmd::RestoreSnap { id: tp_snap_key(&hit.target.tokens, hit.target.kv_in_place) }, || engine.restore_prefix_snapshot(&hit.target)).is_ok() {
                             if let Some(ref us) = hit.ubt {
@@ -1144,6 +1216,7 @@ pub(crate) fn run_standard_worker(
                     }
                 }
                 if start_pos == 0 {
+                    engine.clear_gpu_in_place_snap();
                     if let Some(ls) = last_snap.take() {
                         if ls.target.kv_in_place {
                             crate::mflash_hook::mflash_spill_in_place(mflash.as_ref(), engine, Some(dr), mtp.as_ref(), ls, &metrics, &ui);
@@ -1155,19 +1228,22 @@ pub(crate) fn run_standard_worker(
                 let mut stop_cand = engine.cfg.eos_token_ids.clone();
                 stop_cand.extend_from_slice(&[248046, 151645, 128009]);
                 let sys_cp_lim = if mflash.is_some() { 16384 } else { 4096 };
-                let cp_pos = if prefix_cache_enabled {
+                let cp_pos = if prefix_cache_enabled && (!use_gpu_snap || prompt_n < 8192) {
                     find_system_checkpoint(&job.prompt_ids, &stop_cand).filter(|&cp| cp > start_pos && cp <= sys_cp_lim)
                 } else {
                     None
                 };
-                let turn_cp_raw = if prefix_cache_enabled && prompt_n <= 262144 {
+                let turn_cp_raw = if prefix_cache_enabled && !use_gpu_snap && prompt_n <= 262144 {
                     find_turn_checkpoint(&job.prompt_ids, &stop_cand)
                         .or_else(|| if prompt_n >= 128 { Some(prompt_n - 1) } else { None })
                 } else {
                     None
                 };
                 let turn_cp = turn_cp_raw.filter(|&cp| cp > start_pos && Some(cp) != cp_pos);
-                match tp_exec(tp_ref, || TpCmd::PrefillFromPos { tokens: job.prompt_ids.clone(), start_pos, cp_pos, turn_cp }, || engine.prefill_from_pos_with_ubtree(dr, &job.prompt_ids, start_pos, cp_pos, turn_cp)) {
+                rad_core::arch::standard::AUTO_SKIP_LAST_TAIL.store(true, Ordering::Relaxed);
+                let pf_res = tp_exec(tp_ref, || TpCmd::PrefillFromPos { tokens: job.prompt_ids.clone(), start_pos, cp_pos, turn_cp }, || engine.prefill_from_pos_with_ubtree(dr, &job.prompt_ids, start_pos, cp_pos, turn_cp));
+                rad_core::arch::standard::AUTO_SKIP_LAST_TAIL.store(false, Ordering::Relaxed);
+                match pf_res {
                     Ok((t_arg, saved_cp, saved_turn)) => {
                         if let Some((ts, us)) = saved_cp {
                             push_sys_snap(&mut sys_snaps, PrefixEntry { salt: job.cache_salt, target: ts, mtp: None, ubt: Some(us) }, mflash.as_ref(), &metrics, &ui);
@@ -1181,6 +1257,8 @@ pub(crate) fn run_standard_worker(
                             if keep_last {
                                 last_snap = Some(PrefixEntry { salt: job.cache_salt, target: ts, mtp: None, ubt: Some(us) });
                             }
+                        } else if use_gpu_snap && prompt_n >= 128 && prompt_n <= 262144 {
+                            let _ = engine.save_gpu_in_place_snap(job.cache_salt, &job.prompt_ids, t_arg, true);
                         } else if prefix_cache_enabled && turn_cp_raw.is_none() && prompt_n >= 128 && prompt_n <= 262144 {
                             let keep_last = last_snap
                                 .as_ref()
@@ -1225,6 +1303,7 @@ pub(crate) fn run_standard_worker(
                         free_seqs.push(seq);
                         continue;
                     }
+                }
                 }
             } else if seq == 0 && !job.json_grammar && active.is_empty() && runtime_spec_enabled && mtp.is_some() {
                 let md = mtp.as_mut().unwrap();
@@ -1277,6 +1356,7 @@ pub(crate) fn run_standard_worker(
                     }
                 }
                 if start_pos == 0 {
+                    engine.clear_gpu_in_place_snap();
                     if let Some(ls) = last_snap.take() {
                         if ls.target.kv_in_place {
                             crate::mflash_hook::mflash_spill_in_place(mflash.as_ref(), engine, ubtree.as_ref(), Some(md), ls, &metrics, &ui);
@@ -1366,9 +1446,27 @@ pub(crate) fn run_standard_worker(
             } else if seq == 0 && active.is_empty() && prefix_cache_enabled {
                 let mut start_pos = 0usize;
                 let mut _mf_guard: Option<Arc<rad_core::SnapBundle>> = None;
+                let use_gpu_snap = engine.gpu_in_place_supported();
+                let gpu_match = if use_gpu_snap {
+                    engine.gpu_in_place_match_len(job.cache_salt, &job.prompt_ids, false)
+                } else {
+                    None
+                };
+                if gpu_match == Some(prompt_n) {
+                    if let Ok((n, t_arg)) = engine.restore_gpu_in_place_snap(true) {
+                        cached_n = n;
+                        metrics.prefix_cache_hits_total.fetch_add(1, Ordering::Relaxed);
+                        metrics.prefix_cache_tokens_saved_total.fetch_add(n as u64, Ordering::Relaxed);
+                        t_arg
+                    } else {
+                        engine.clear_gpu_in_place_snap();
+                        0
+                    }
+                } else {
                 let best_mem = pick_prefix_entry(&sys_snaps, &last_snap, &job.prompt_ids, false, false, job.cache_salt, true)
                     .map(|h| h.target.tokens.len())
-                    .unwrap_or(0);
+                    .unwrap_or(0)
+                    .max(gpu_match.unwrap_or(0));
                 let mf_hit = crate::mflash_hook::mflash_load_longer(mflash.as_ref(), job.cache_salt, &job.prompt_ids, best_mem, false, false, &metrics, &ui);
                 let need_spill = mf_hit.is_some()
                     || pick_prefix_entry(&sys_snaps, &last_snap, &job.prompt_ids, false, false, job.cache_salt, true)
@@ -1391,6 +1489,13 @@ pub(crate) fn run_standard_worker(
                         metrics.prefix_cache_tokens_saved_total.fetch_add(start_pos as u64, Ordering::Relaxed);
                         _mf_guard = Some(hit);
                     }
+                } else if let Some(gn) = gpu_match.filter(|&gn| gn < prompt_n && gn >= best_mem) {
+                    if engine.restore_gpu_in_place_snap(false).is_ok() {
+                        start_pos = gn;
+                        cached_n = gn;
+                        metrics.prefix_cache_hits_total.fetch_add(1, Ordering::Relaxed);
+                        metrics.prefix_cache_tokens_saved_total.fetch_add(gn as u64, Ordering::Relaxed);
+                    }
                 } else if let Some(hit) = pick_prefix_entry(&sys_snaps, &last_snap, &job.prompt_ids, false, false, job.cache_salt, true) {
                     if tp_exec(tp_ref, || TpCmd::RestoreSnap { id: tp_snap_key(&hit.target.tokens, hit.target.kv_in_place) }, || engine.restore_prefix_snapshot(&hit.target)).is_ok() {
                         start_pos = hit.target.tokens.len();
@@ -1400,6 +1505,7 @@ pub(crate) fn run_standard_worker(
                     }
                 }
                 if start_pos == 0 {
+                    engine.clear_gpu_in_place_snap();
                     if let Some(ls) = last_snap.take() {
                         if ls.target.kv_in_place {
                             crate::mflash_hook::mflash_spill_in_place(mflash.as_ref(), engine, ubtree.as_ref(), mtp.as_ref(), ls, &metrics, &ui);
@@ -1408,18 +1514,42 @@ pub(crate) fn run_standard_worker(
                         }
                     }
                 }
+                if use_gpu_snap && start_pos == 0 && prompt_n >= 128 && prompt_n <= 262144 {
+                    match engine.prefill(&job.prompt_ids) {
+                        Ok(t) => {
+                            let _ = engine.save_gpu_in_place_snap(job.cache_salt, &job.prompt_ids, t, false);
+                            t
+                        }
+                        Err(e) => {
+                            let msg = format!("prefill error: {e}");
+                            metrics.requests_prefilling.store(0, Ordering::Relaxed);
+                            ui.on_slot_error(seq, &msg);
+                            let _ = job.tx.send(GenEvent::Error(msg));
+                            tp_exec_unit(tp_ref, || TpCmd::ResetSeq { seq }, || engine.reset_seq(seq));
+                            free_seqs.push(seq);
+                            continue;
+                        }
+                    }
+                } else {
                 let mut stop_cand = engine.cfg.eos_token_ids.clone();
                 stop_cand.extend_from_slice(&[248046, 151645, 128009]);
                 let sys_cp_lim = if mflash.is_some() { 16384 } else { 4096 };
-                let cp_pos = find_system_checkpoint(&job.prompt_ids, &stop_cand).filter(|&cp| cp > start_pos && cp <= sys_cp_lim);
-                let turn_cp_raw = if prompt_n <= 262144 {
+                let cp_pos = if !use_gpu_snap || prompt_n < 8192 {
+                    find_system_checkpoint(&job.prompt_ids, &stop_cand).filter(|&cp| cp > start_pos && cp <= sys_cp_lim)
+                } else {
+                    None
+                };
+                let turn_cp_raw = if !use_gpu_snap && prompt_n <= 262144 {
                     find_turn_checkpoint(&job.prompt_ids, &stop_cand)
                         .or_else(|| if prompt_n >= 128 { Some(prompt_n - 1) } else { None })
                 } else {
                     None
                 };
                 let turn_cp = turn_cp_raw.filter(|&cp| cp > start_pos && Some(cp) != cp_pos);
-                match tp_exec(tp_ref, || TpCmd::PrefillFromPos { tokens: job.prompt_ids.clone(), start_pos, cp_pos, turn_cp }, || engine.prefill_from_pos_with_mtp(None, &job.prompt_ids, start_pos, None, cp_pos, turn_cp)) {
+                rad_core::arch::standard::AUTO_SKIP_LAST_TAIL.store(true, Ordering::Relaxed);
+                let pf_res = tp_exec(tp_ref, || TpCmd::PrefillFromPos { tokens: job.prompt_ids.clone(), start_pos, cp_pos, turn_cp }, || engine.prefill_from_pos_with_mtp(None, &job.prompt_ids, start_pos, None, cp_pos, turn_cp));
+                rad_core::arch::standard::AUTO_SKIP_LAST_TAIL.store(false, Ordering::Relaxed);
+                match pf_res {
                     Ok((t, d_last_hid, saved_cp, saved_turn)) => {
                         if let Some((ts, ms)) = saved_cp {
                             push_sys_snap(&mut sys_snaps, PrefixEntry { salt: job.cache_salt, target: ts, mtp: ms, ubt: None }, mflash.as_ref(), &metrics, &ui);
@@ -1427,6 +1557,8 @@ pub(crate) fn run_standard_worker(
                         if let Some((ts, _)) = saved_turn {
                             crate::mflash_hook::mflash_store_raw(mflash.as_ref(), job.cache_salt, &ts, None, None, &metrics, &ui);
                             last_snap = Some(PrefixEntry { salt: job.cache_salt, target: ts, mtp: None, ubt: None });
+                        } else if use_gpu_snap && prompt_n >= 128 && prompt_n <= 262144 {
+                            let _ = engine.save_gpu_in_place_snap(job.cache_salt, &job.prompt_ids, t, false);
                         } else if turn_cp_raw.is_none() && prompt_n >= 128 && prompt_n <= 262144 {
                             if let Ok(ts) = tp_exec(tp_ref, || TpCmd::SaveSnap { tokens: job.prompt_ids.clone(), kv_in_place: true }, || engine.save_prefix_snapshot_ext(&job.prompt_ids, d_last_hid.ptr as *const f32, true)) {
                                 last_snap = Some(PrefixEntry { salt: job.cache_salt, target: ts, mtp: None, ubt: None });
@@ -1444,6 +1576,8 @@ pub(crate) fn run_standard_worker(
                         continue;
                     }
                 }
+                }
+                }
             } else {
                 let mut start_pos = 0usize;
                 let mut ubt_restored = false;
@@ -1458,6 +1592,7 @@ pub(crate) fn run_standard_worker(
                         .map(|dr| seq < dr.multi_max_seqs() && prompt_n + 64 < dr.slot_max_ctx(seq))
                         .unwrap_or(false);
                 if seq == 0 {
+                    engine.clear_gpu_in_place_snap();
                     if let Some(ls) = last_snap.take() {
                         if ls.target.kv_in_place {
                             crate::mflash_hook::mflash_spill_in_place(mflash.as_ref(), engine, ubtree.as_ref(), mtp.as_ref(), ls, &metrics, &ui);
@@ -1509,7 +1644,7 @@ pub(crate) fn run_standard_worker(
                     }
                 }
                 let rem = prompt_n.saturating_sub(start_pos);
-                let default_chunk = if engine.max_batch >= 8192 { 8192usize } else if engine.max_batch >= 4096 { 4096usize } else { 2048usize.min(engine.max_batch) };
+                let default_chunk = if engine.max_batch >= 9216 { 9216usize } else if engine.max_batch >= 8192 { 8192usize } else if engine.max_batch >= 4096 { 4096usize } else { 2048usize.min(engine.max_batch) };
                 let chunk_lim = if prefill_chunk_size > 0 {
                     prefill_chunk_size.clamp(64, engine.max_batch.max(64))
                 } else {
@@ -1655,6 +1790,7 @@ pub(crate) fn run_standard_worker(
             } else {
                 None
             };
+            let in_thinking = think_open_id.is_some() && job.prompt_ids.last().copied() == think_open_id && Some(cur_tok) != think_close_id;
             active.push(StdActiveSlot {
                 seq,
                 job,
@@ -1673,6 +1809,8 @@ pub(crate) fn run_standard_worker(
                 spec_acc_ema: 0.0,
                 spec_rounds: 0,
                 spec_wide: false,
+                in_thinking,
+                think_toks: 0,
             });
             metrics.requests_active.store(active.len() as i64, Ordering::Relaxed);
         }
@@ -1680,7 +1818,17 @@ pub(crate) fn run_standard_worker(
         if !prefilling.is_empty() {
             let mut pf = prefilling.remove(0);
             let prompt_n = pf.job.prompt_ids.len();
-            let chunk_lim = if active.is_empty() { engine.max_batch } else if engine.max_batch >= 8192 { 8192usize } else if engine.max_batch >= 4096 { 4096usize } else { 2048usize.min(engine.max_batch) };
+            let rem_pf = prompt_n.saturating_sub(pf.next_pos);
+            let default_pf_chunk = if engine.max_batch >= 9216 && rem_pf > 8192 && rem_pf <= 18432 {
+                (((rem_pf + 1) / 2 + 127) & !127).min(engine.max_batch)
+            } else if engine.max_batch >= 8192 {
+                8192usize
+            } else if engine.max_batch >= 4096 {
+                4096usize
+            } else {
+                2048usize.min(engine.max_batch)
+            };
+            let chunk_lim = if active.is_empty() { engine.max_batch } else { default_pf_chunk };
             let end = (pf.next_pos + chunk_lim).min(prompt_n);
             let is_last = end == prompt_n;
             metrics.requests_prefilling.store(1, Ordering::Relaxed);
@@ -1717,6 +1865,7 @@ pub(crate) fn run_standard_worker(
                     } else {
                         None
                     };
+                    let in_thinking = think_open_id.is_some() && pf.job.prompt_ids.last().copied() == think_open_id && Some(cur_tok) != think_close_id;
                     active.push(StdActiveSlot {
                         seq: pf.seq,
                         job: pf.job,
@@ -1735,6 +1884,8 @@ pub(crate) fn run_standard_worker(
                         spec_acc_ema: 0.0,
                         spec_rounds: 0,
                         spec_wide: false,
+                        in_thinking,
+                        think_toks: 0,
                     });
                 }
                 Ok(None) => {
@@ -1834,8 +1985,9 @@ pub(crate) fn run_standard_worker(
             let dr = ubtree.as_mut().unwrap();
             let slot = &mut active[0];
             let base_nodes = if ubtree_nodes >= 2 { ubtree_nodes } else { dr.default_tree_nodes };
-            let n_nodes = if ubtree_nodes < 2 && !cfg!(target_os = "macos") && dr.block_size >= 16 && base_nodes < 16 && slot.spec_wide {
-                16
+            let wide_n = std::env::var("RAD_WIDE_TREE_N").ok().and_then(|v| v.parse::<usize>().ok()).unwrap_or(if dr.block_size >= 16 { 16 } else { 8 });
+            let n_nodes = if ubtree_nodes < 2 && !cfg!(target_os = "macos") && wide_n > base_nodes && slot.spec_wide {
+                wide_n
             } else {
                 base_nodes
             };
@@ -1857,11 +2009,17 @@ pub(crate) fn run_standard_worker(
                 };
                 let step_res = (|| -> anyhow::Result<(Vec<i32>, Vec<i32>, i32)> {
                     let mut used_suffix = false;
-                    let prop = if let Some(sp) = dr.propose_suffix_adaptive(
+                    let suf_max = std::env::var("RAD_SUFFIX_CAP").ok().and_then(|v| v.parse::<usize>().ok()).unwrap_or(64);
+                    let suf_cap = eff_nodes
+                        .max(suf_max)
+                        .min(avail_ctx)
+                        .min(slot.job.max_tokens.saturating_sub(slot.emitted).max(2))
+                        .saturating_sub(1);
+                    let mut prop = if let Some(sp) = dr.propose_suffix_adaptive(
                         slot.cur_tok,
                         suffix_corpus.as_ref(),
                         &suffix_stats,
-                        eff_nodes.max(48).min(avail_ctx).saturating_sub(1),
+                        suf_cap,
                     ) {
                         used_suffix = true;
                         sp
@@ -1870,8 +2028,31 @@ pub(crate) fn run_standard_worker(
                         dr.try_graft_suffix(&mut dp, suffix_corpus.as_ref(), &suffix_stats, avail_ctx);
                         dp
                     };
+                    let real_len = prop.tokens.len();
+                    if used_suffix && real_len > 16 && real_len <= 64 {
+                        let blen = if real_len > 32 { 64 } else { 32 };
+                        if blen > real_len {
+                            let mut cur_d = prop.depths[real_len - 1];
+                            let mut cur_a = prop.anc[real_len - 1];
+                            for idx in real_len..blen {
+                                cur_d += 1;
+                                cur_a |= 1u64 << (idx as u32);
+                                prop.tokens.push(0);
+                                prop.parents.push((idx - 1) as i32);
+                                prop.depths.push(cur_d);
+                                prop.anc.push(cur_a);
+                            }
+                        }
+                    }
                     let pos0 = engine.pos;
-                    let preds = tp_exec(tp_ref, || TpCmd::VerifyUbtree { tokens: prop.tokens.clone(), parents: prop.parents.clone(), depths: prop.depths.clone(), anc: prop.anc.clone() }, || engine.verify_ubtree_sampled(&prop.tokens, &prop.parents, &prop.depths, &prop.anc, &dr.target_layer_ids, sample_cfg))?;
+                    if think_topk > 0 && slot.in_thinking && slot.think_toks >= think_topk_min && !used_suffix && slot.job.max_tokens >= 1024 {
+                        rad_core::arch::standard::DECODE_MOE_TOPK.store(think_topk, Ordering::Relaxed);
+                    } else {
+                        rad_core::arch::standard::DECODE_MOE_TOPK.store(0, Ordering::Relaxed);
+                    }
+                    let preds_res = tp_exec(tp_ref, || TpCmd::VerifyUbtree { tokens: prop.tokens.clone(), parents: prop.parents.clone(), depths: prop.depths.clone(), anc: prop.anc.clone() }, || engine.verify_ubtree_sampled(&prop.tokens, &prop.parents, &prop.depths, &prop.anc, &dr.target_layer_ids, sample_cfg));
+                    rad_core::arch::standard::DECODE_MOE_TOPK.store(0, Ordering::Relaxed);
+                    let preds = preds_res?;
                     let mut path: Vec<i32> = Vec::with_capacity(dr.block_size.max(prop.tokens.len()));
                     let mut extra: Vec<i32> = Vec::with_capacity(dr.block_size.max(prop.tokens.len()));
                     let mut cur = 0usize;
@@ -1889,7 +2070,7 @@ pub(crate) fn run_standard_worker(
                             last_pred = pred;
                             break;
                         }
-                        if let Some(ch) = (1..prop.tokens.len()).find(|&c| prop.parents[c] == cur as i32 && prop.tokens[c] == pred) {
+                        if let Some(ch) = (1..real_len).find(|&c| prop.parents[c] == cur as i32 && prop.tokens[c] == pred) {
                             path.push(ch as i32);
                             extra.push(prop.tokens[ch]);
                             cur = ch;
@@ -1914,9 +2095,11 @@ pub(crate) fn run_standard_worker(
                         slot.spec_rounds = slot.spec_rounds.saturating_add(1);
                         slot.spec_acc_ema = if slot.spec_rounds == 1 { r_f } else { slot.spec_acc_ema * 0.65 + r_f * 0.35 };
                         if slot.spec_rounds >= 3 {
-                            if !slot.spec_wide && slot.spec_acc_ema >= 4.4 {
+                            let ema_hi = if dr.block_size >= 16 { 4.4f32 } else { 3.8f32 };
+                            let ema_lo = if dr.block_size >= 16 { 3.6f32 } else { 3.1f32 };
+                            if !slot.spec_wide && slot.spec_acc_ema >= ema_hi {
                                 slot.spec_wide = true;
-                            } else if slot.spec_wide && slot.spec_acc_ema < 3.6 {
+                            } else if slot.spec_wide && slot.spec_acc_ema < ema_lo {
                                 slot.spec_wide = false;
                             }
                         }
@@ -1924,6 +2107,14 @@ pub(crate) fn run_standard_worker(
                         metrics.spec_accepted_tokens_total.fetch_add(round_acc, Ordering::Relaxed);
                         let mut cancelled = false;
                         for tok in extra {
+                            if Some(tok) == think_open_id {
+                                slot.in_thinking = true;
+                                slot.think_toks = 0;
+                            } else if Some(tok) == think_close_id {
+                                slot.in_thinking = false;
+                            } else if slot.in_thinking {
+                                slot.think_toks += 1;
+                            }
                             if slot.job.tx.send(GenEvent::Token(tok as u32)).is_err() {
                                 cancelled = true;
                                 break;
@@ -1942,6 +2133,14 @@ pub(crate) fn run_standard_worker(
                             active.clear();
                         } else {
                             ui.on_slot_decode_progress(slot.seq, slot.emitted, engine.seq_pos(slot.seq), dec_ms, 1, round_acc);
+                            if Some(last_pred) == think_open_id {
+                                slot.in_thinking = true;
+                                slot.think_toks = 0;
+                            } else if Some(last_pred) == think_close_id {
+                                slot.in_thinking = false;
+                            } else if slot.in_thinking {
+                                slot.think_toks += 1;
+                            }
                             slot.cur_tok = last_pred;
                         }
                     }
@@ -2043,6 +2242,14 @@ pub(crate) fn run_standard_worker(
                         metrics.spec_accepted_tokens_total.fetch_add(round_acc, Ordering::Relaxed);
                         let mut cancelled = false;
                         for tok in extra {
+                            if Some(tok) == think_open_id {
+                                slot.in_thinking = true;
+                                slot.think_toks = 0;
+                            } else if Some(tok) == think_close_id {
+                                slot.in_thinking = false;
+                            } else if slot.in_thinking {
+                                slot.think_toks += 1;
+                            }
                             if slot.job.tx.send(GenEvent::Token(tok as u32)).is_err() {
                                 cancelled = true;
                                 break;
@@ -2061,6 +2268,14 @@ pub(crate) fn run_standard_worker(
                             active.clear();
                         } else {
                             ui.on_slot_decode_progress(slot.seq, slot.emitted, engine.seq_pos(slot.seq), dec_ms, 1, round_acc);
+                            if Some(last_pred) == think_open_id {
+                                slot.in_thinking = true;
+                                slot.think_toks = 0;
+                            } else if Some(last_pred) == think_close_id {
+                                slot.in_thinking = false;
+                            } else if slot.in_thinking {
+                                slot.think_toks += 1;
+                            }
                             slot.cur_tok = last_pred;
                         }
                     }
@@ -2220,7 +2435,7 @@ pub(crate) fn run_standard_worker(
                 env_k.unwrap_or(match n_u {
                     1 => dr.block_size,
                     2 => 6,
-                    3..=4 => env_k_c4.unwrap_or(4),
+                    3..=4 => env_k_c4.unwrap_or(6),
                     5..=8 => env_k_c8.unwrap_or(4),
                     9..=128 => 6,
                     _ => if cfg!(target_os = "macos") { 3 } else { 4 },
@@ -2317,6 +2532,14 @@ pub(crate) fn run_standard_worker(
                             free_seqs.push(slot.seq);
                         } else {
                             ui.on_slot_decode_progress(slot.seq, slot.emitted, engine.seq_pos(slot.seq), dec_ms, 1, round_acc);
+                            if Some(last_pred) == think_open_id {
+                                slot.in_thinking = true;
+                                slot.think_toks = 0;
+                            } else if Some(last_pred) == think_close_id {
+                                slot.in_thinking = false;
+                            } else if slot.in_thinking {
+                                slot.think_toks += 1;
+                            }
                             slot.cur_tok = last_pred;
                             next_active.push(slot);
                         }

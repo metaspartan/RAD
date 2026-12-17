@@ -71,7 +71,7 @@ impl StandardLlm {
             let pos_ids: Vec<i32> = (start_pos..start_pos + chunk_len).map(|i| i as i32).collect();
             if keep > 0 {
                 if self.begin_prefill_dev_cap(&cap_layer_ids, skip, keep)? {
-                    self.skip_last_layer_tail = if is_last { 0 } else { 2 };
+                    self.skip_last_layer_tail = if is_last { 1 } else { 2 };
                     let run_res = self.forward_chunk_ext(Some(chunk_toks), None, &pos_ids, start_pos, None, None, None);
                     let cap_ptr = self.end_prefill_dev_cap();
                     run_res?;
@@ -84,7 +84,7 @@ impl StandardLlm {
                         .iter()
                         .map(|&lid| (lid, Vec::new()))
                         .collect();
-                    self.skip_last_layer_tail = if is_last { 0 } else { 2 };
+                    self.skip_last_layer_tail = if is_last { 1 } else { 2 };
                     self.forward_chunk_ext(Some(chunk_toks), None, &pos_ids, start_pos, None, Some(&mut cap), None)?;
                     if skip > 0 {
                         dr.set_ctx_len_seq(seq, start_pos + skip);
@@ -102,7 +102,7 @@ impl StandardLlm {
                     dr.inject_context_seq(seq, &concat_feats, start_pos + skip, keep)?;
                 }
             } else {
-                self.skip_last_layer_tail = if is_last { 0 } else { 2 };
+                self.skip_last_layer_tail = if is_last { 1 } else { 2 };
                 self.forward_chunk_ext(Some(chunk_toks), None, &pos_ids, start_pos, None, None, None)?;
                 dr.set_ctx_len_seq(seq, start_pos + chunk_len);
             }
@@ -356,7 +356,7 @@ impl StandardLlm {
         }
         let is_contig = seqs.iter().enumerate().all(|(i, &sq)| sq == i);
         let is_c4_sub = (seqs.len() == 3 && seqs.last().copied().unwrap_or(99) < 4)
-            || (seqs.len() == 2 && seqs.windows(2).all(|w| w[1] == w[0] + 1) && seqs[0] + 2 <= 4);
+            || (seqs.len() == 2 && seqs.last().copied().unwrap_or(99) < 4);
         let is_c8_sub7 = seqs.len() == 7 && seqs.last().copied().unwrap_or(99) < 8;
         let can_graph = !cfg!(target_os = "macos")
             && self.tp_world <= 1
@@ -369,7 +369,7 @@ impl StandardLlm {
         let mut ran_graph = false;
         let mut screened_ok = false;
         if can_graph {
-            let graph_seqs: Vec<usize> = if use_dev_ptrs { vec![n_users] } else { seqs.to_vec() };
+            let graph_seqs: Vec<usize> = if use_dev_ptrs { vec![n_users, usize::from(seqs.first().copied() == Some(0))] } else { seqs.to_vec() };
             let key5 = (graph_seqs.clone(), lengths.clone(), sparse_mask, screen_in_body, bank_tag);
             let have_graph = self.tree_state.as_ref().map(|st| {
                 st.multi_verify_graphs.iter().any(|(gs, gl, gm, gsc, gbk, gids, _)| {

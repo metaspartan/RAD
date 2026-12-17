@@ -13,9 +13,18 @@ struct RadRdmaInfo {
     gid: [u8; 16],
 }
 
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+struct RadRdmaDualInfo {
+    n_rails: u32,
+    pad: u32,
+    rail: [RadRdmaInfo; 2],
+}
+
 extern "C" {
-    fn rad_rdma_init(dev_name: *const c_char, buf_bytes: usize, local_info: *mut RadRdmaInfo) -> *mut c_void;
-    fn rad_rdma_connect(handle: *mut c_void, remote_info: *const RadRdmaInfo) -> i32;
+    fn rad_rdma_init_dual(dev0: *const c_char, dev1: *const c_char, buf_bytes: usize, local_info: *mut RadRdmaDualInfo) -> *mut c_void;
+    fn rad_rdma_connect_dual(handle: *mut c_void, remote_info: *const RadRdmaDualInfo) -> i32;
+    fn rad_rdma_num_rails(handle: *mut c_void) -> i32;
     fn rad_rdma_send_dptr_slot(handle: *mut c_void, slot: i32) -> *mut c_void;
     fn rad_rdma_recv_dptr_slot(handle: *mut c_void, slot: i32) -> *mut c_void;
     fn rad_rdma_send_hptr_slot(handle: *mut c_void, slot: i32) -> *mut c_void;
@@ -83,9 +92,17 @@ impl Tp2Comm {
         s.set_nodelay(true)?;
 
         let mut rdma_handle: *mut c_void = std::ptr::null_mut();
-        let dev = b"rocep1s0f1\0";
-        let mut local_info = RadRdmaInfo::default();
-        let h = unsafe { rad_rdma_init(dev.as_ptr() as *const c_char, 32 * 1024 * 1024, &mut local_info) };
+        let dev0 = b"rocep1s0f1\0";
+        let dev1 = b"roceP2p1s0f1\0";
+        let mut local_info = RadRdmaDualInfo::default();
+        let h = unsafe {
+            rad_rdma_init_dual(
+                dev0.as_ptr() as *const c_char,
+                dev1.as_ptr() as *const c_char,
+                64 * 1024 * 1024,
+                &mut local_info,
+            )
+        };
         let local_ok: u8 = if h.is_null() { 0 } else { 1 };
         let mut peer_ok = [0u8; 1];
         if rank == 0 {
@@ -96,10 +113,10 @@ impl Tp2Comm {
             s.write_all(&[local_ok])?;
         }
         if local_ok == 1 && peer_ok[0] == 1 {
-            let info_sz = std::mem::size_of::<RadRdmaInfo>();
-            let local_bytes = unsafe { std::slice::from_raw_parts(&local_info as *const RadRdmaInfo as *const u8, info_sz) };
-            let mut remote_info = RadRdmaInfo::default();
-            let remote_bytes = unsafe { std::slice::from_raw_parts_mut(&mut remote_info as *mut RadRdmaInfo as *mut u8, info_sz) };
+            let info_sz = std::mem::size_of::<RadRdmaDualInfo>();
+            let local_bytes = unsafe { std::slice::from_raw_parts(&local_info as *const RadRdmaDualInfo as *const u8, info_sz) };
+            let mut remote_info = RadRdmaDualInfo::default();
+            let remote_bytes = unsafe { std::slice::from_raw_parts_mut(&mut remote_info as *mut RadRdmaDualInfo as *mut u8, info_sz) };
             if rank == 0 {
                 s.write_all(local_bytes)?;
                 s.read_exact(remote_bytes)?;
@@ -107,7 +124,7 @@ impl Tp2Comm {
                 s.read_exact(remote_bytes)?;
                 s.write_all(local_bytes)?;
             }
-            let rc = unsafe { rad_rdma_connect(h, &remote_info) };
+            let rc = unsafe { rad_rdma_connect_dual(h, &remote_info) };
             let ready = [if rc == 0 { 1u8 } else { 0u8 }];
             let mut peer_ready = [0u8; 1];
             if rank == 0 {
@@ -119,8 +136,13 @@ impl Tp2Comm {
             }
             if ready[0] == 1 && peer_ready[0] == 1 {
                 rdma_handle = h;
+                let n_rails = unsafe { rad_rdma_num_rails(h) };
                 if rank == 0 {
-                    println!("[rdma] ConnectX-7 RoCE v2 connected (rocep1s0f1)");
+                    if n_rails == 2 {
+                        println!("[rdma] ConnectX-7 RoCE v2 connected (dual-rail 200GbE: rocep1s0f1 + roceP2p1s0f1)");
+                    } else {
+                        println!("[rdma] ConnectX-7 RoCE v2 connected (rocep1s0f1)");
+                    }
                 }
             } else {
                 unsafe { rad_rdma_close(h) };

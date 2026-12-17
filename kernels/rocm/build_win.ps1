@@ -67,13 +67,16 @@ try {
 
     $ArchFlags = @()
     $HasGfx12 = $false
+    $HasWmma = $false
     foreach ($a in ($ArchSpec -split '[,;]' | Where-Object { $_ -ne "" })) {
         $ArchFlags += "--offload-arch=$a"
-        if ($a -like "gfx12*") { $HasGfx12 = $true }
+        if ($a -like "gfx12*") { $HasGfx12 = $true; $HasWmma = $true }
+        if ($a -like "gfx11*") { $HasWmma = $true }
     }
 
     $Flags = @("-O3", "-munsafe-fp-atomics", "-I$WinIncDir") + $ArchFlags
     if ($HasGfx12) { $Flags += "-DRAD_GFX12=1" }
+    if ($HasWmma) { $Flags += "-DRAD_HAS_WMMA=1" }
 
     $Srcs = @(
         "rad_ops.hip",

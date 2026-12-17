@@ -2,14 +2,52 @@ use anyhow::{anyhow, Result};
 use rad_cuda::comm::Tp2Comm;
 use rad_cuda::CudaBuf;
 use std::collections::HashMap;
-use std::fs::File;
+use std::fs::{File, OpenOptions};
 use std::io::Read;
-use std::os::unix::fs::FileExt;
+use std::os::fd::AsRawFd;
+use std::os::unix::fs::{FileExt, OpenOptionsExt};
 use std::path::Path;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{mpsc, Arc, Condvar, Mutex, RwLock};
 use tokenizers::normalizers::{Lowercase, NormalizerWrapper, Replace, Sequence, StripAccents, NFD, NFKC};
 use tokenizers::{Normalizer, NormalizedString, Tokenizer};
 use crate::safetensors::SafetensorsIndex;
 use crate::weights::{load_f32_buf_replicated, Exl3Linear};
+
+extern "C" {
+    fn posix_fadvise(fd: i32, offset: i64, len: i64, advice: i32) -> i32;
+}
+
+const POSIX_FADV_RANDOM: i32 = 1;
+const CACHE_BUCKETS: usize = 256;
+
+#[cfg(target_arch = "aarch64")]
+const O_DIRECT_FLAG: i32 = 0x10000;
+#[cfg(not(target_arch = "aarch64"))]
+const O_DIRECT_FLAG: i32 = 0x4000;
+
+#[repr(C, align(4096))]
+struct AlignedIoBuf([u8; 8192]);
+
+fn read_exact_aligned(file: &File, is_direct: bool, off: u64, dst: &mut [u8], buf: &mut AlignedIoBuf) -> std::io::Result<()> {
+    if !is_direct {
+        return file.read_exact_at(dst, off);
+    }
+    let a_off = off & !4095u64;
+    let lead = (off - a_off) as usize;
+    let end = lead + dst.len();
+    let need = (end + 4095) & !4095;
+    let mut got = 0usize;
+    while got < end {
+        let n = file.read_at(&mut buf.0[got..need], a_off + got as u64)?;
+        if n == 0 {
+            return Err(std::io::Error::new(std::io::ErrorKind::UnexpectedEof, "engram direct eof"));
+        }
+        got += n;
+    }
+    dst.copy_from_slice(&buf.0[lead..end]);
+    Ok(())
+}
 
 const LAYER_MULTS: [[i64; 4]; 2] = [
     [76632096046245, 4839876093313, 35959672319349, 73987337458391],
@@ -26,6 +64,7 @@ pub struct EngramLayerWeights {
 
 struct EngramShardFile {
     file: File,
+    is_direct: bool,
     weight_base: u64,
     scale_base: u64,
     primes: [i64; 24],
@@ -33,11 +72,327 @@ struct EngramShardFile {
     mults: [i64; 4],
 }
 
-pub struct EngramHost {
+#[derive(Clone)]
+struct CacheSlot {
+    tag: u64,
+    w: [u8; 256],
+    s: [u8; 8],
+}
+
+struct TableRowCache {
+    buckets: Vec<RwLock<Vec<CacheSlot>>>,
+    slot_mask: usize,
+    enabled: bool,
+}
+
+impl TableRowCache {
+    fn new(total_slots: usize) -> Self {
+        if total_slots < CACHE_BUCKETS {
+            return Self {
+                buckets: Vec::new(),
+                slot_mask: 0,
+                enabled: false,
+            };
+        }
+        let per_bucket = (total_slots / CACHE_BUCKETS).next_power_of_two();
+        let mut buckets = Vec::with_capacity(CACHE_BUCKETS);
+        for _ in 0..CACHE_BUCKETS {
+            buckets.push(RwLock::new(vec![
+                CacheSlot {
+                    tag: 0,
+                    w: [0u8; 256],
+                    s: [0u8; 8],
+                };
+                per_bucket
+            ]));
+        }
+        Self {
+            buckets,
+            slot_mask: per_bucket - 1,
+            enabled: true,
+        }
+    }
+
+    #[inline]
+    fn locate(&self, row_id: u64) -> (usize, usize) {
+        let h = row_id.wrapping_mul(0x9e37_79b9_7f4a_7c15) ^ (row_id >> 29);
+        let b = (h as usize) & (CACHE_BUCKETS - 1);
+        let s = ((h >> 8) as usize) & self.slot_mask;
+        (b, s)
+    }
+
+    fn get(&self, row_id: u64, w_out: &mut [u8; 256], s_out: &mut [u8; 8]) -> bool {
+        if !self.enabled {
+            return false;
+        }
+        let (b, s) = self.locate(row_id);
+        let guard = self.buckets[b].read().unwrap();
+        let slot = &guard[s];
+        if slot.tag == row_id + 1 {
+            w_out.copy_from_slice(&slot.w);
+            s_out.copy_from_slice(&slot.s);
+            true
+        } else {
+            false
+        }
+    }
+
+    fn insert_batch(&self, items: &[(u64, [u8; 256], [u8; 8])]) {
+        if !self.enabled || items.is_empty() {
+            return;
+        }
+        let mut by_bucket: Vec<Vec<(usize, usize)>> = vec![Vec::new(); CACHE_BUCKETS];
+        for (idx, &(rid, _, _)) in items.iter().enumerate() {
+            let (b, s) = self.locate(rid);
+            by_bucket[b].push((s, idx));
+        }
+        for (b, list) in by_bucket.into_iter().enumerate() {
+            if list.is_empty() {
+                continue;
+            }
+            let mut guard = self.buckets[b].write().unwrap();
+            for (s, idx) in list {
+                let (rid, ref w, ref sc) = items[idx];
+                guard[s].tag = rid + 1;
+                guard[s].w.copy_from_slice(w);
+                guard[s].s.copy_from_slice(sc);
+            }
+        }
+    }
+}
+
+struct IoBatch {
+    file_ptr: usize,
+    is_direct: bool,
+    weight_base: u64,
+    scale_base: u64,
+    rids_ptr: usize,
+    out_ptr: usize,
+    n_items: usize,
+    cursor: AtomicUsize,
+    done: AtomicUsize,
+    failed: AtomicBool,
+}
+
+struct IoPoolState {
+    gen: u64,
+    shutdown: bool,
+    batch: Option<Arc<IoBatch>>,
+}
+
+struct EngramIoPool {
+    state: Arc<(Mutex<IoPoolState>, Condvar)>,
+    done_cv: Arc<(Mutex<bool>, Condvar)>,
+    n_workers: usize,
+    workers: Vec<std::thread::JoinHandle<()>>,
+}
+
+impl EngramIoPool {
+    fn new(n_workers: usize) -> Self {
+        let state = Arc::new((
+            Mutex::new(IoPoolState {
+                gen: 0,
+                shutdown: false,
+                batch: None,
+            }),
+            Condvar::new(),
+        ));
+        let done_cv = Arc::new((Mutex::new(false), Condvar::new()));
+        let mut workers = Vec::with_capacity(n_workers);
+        for _ in 0..n_workers {
+            let st = Arc::clone(&state);
+            let dcv = Arc::clone(&done_cv);
+            workers.push(std::thread::spawn(move || {
+                let mut last_gen = 0u64;
+                let mut abuf = AlignedIoBuf([0u8; 8192]);
+                loop {
+                    let batch = {
+                        let (lock, cv) = &*st;
+                        let mut g = lock.lock().unwrap();
+                        while g.gen == last_gen && !g.shutdown {
+                            g = cv.wait(g).unwrap();
+                        }
+                        if g.shutdown {
+                            return;
+                        }
+                        last_gen = g.gen;
+                        g.batch.clone()
+                    };
+                    if let Some(b) = batch {
+                        let file = unsafe { &*(b.file_ptr as *const File) };
+                        let rids = unsafe { std::slice::from_raw_parts(b.rids_ptr as *const u64, b.n_items) };
+                        let out = unsafe {
+                            std::slice::from_raw_parts_mut(
+                                b.out_ptr as *mut (u64, [u8; 256], [u8; 8]),
+                                b.n_items,
+                            )
+                        };
+                        loop {
+                            let idx = b.cursor.fetch_add(1, Ordering::Relaxed);
+                            if idx >= b.n_items {
+                                break;
+                            }
+                            if b.failed.load(Ordering::Relaxed) {
+                                let prev = b.done.fetch_add(1, Ordering::AcqRel);
+                                if prev + 1 == b.n_items {
+                                    let (dl, dcond) = &*dcv;
+                                    let mut dg = dl.lock().unwrap();
+                                    *dg = true;
+                                    dcond.notify_all();
+                                }
+                                continue;
+                            }
+                            let rid = rids[idx];
+                            let mut wbuf = [0u8; 256];
+                            let mut sbuf = [0u8; 8];
+                            if read_exact_aligned(file, b.is_direct, b.weight_base + rid * 256, &mut wbuf, &mut abuf).is_err()
+                                || read_exact_aligned(file, b.is_direct, b.scale_base + rid * 8, &mut sbuf, &mut abuf).is_err()
+                            {
+                                b.failed.store(true, Ordering::Release);
+                            } else {
+                                out[idx] = (rid, wbuf, sbuf);
+                            }
+                            let prev = b.done.fetch_add(1, Ordering::AcqRel);
+                            if prev + 1 == b.n_items {
+                                let (dl, dcond) = &*dcv;
+                                let mut dg = dl.lock().unwrap();
+                                *dg = true;
+                                dcond.notify_all();
+                            }
+                        }
+                    }
+                }
+            }));
+        }
+        Self {
+            state,
+            done_cv,
+            n_workers,
+            workers,
+        }
+    }
+
+    fn read_batch(
+        &self,
+        shard: &EngramShardFile,
+        rids: &[u64],
+        out: &mut [(u64, [u8; 256], [u8; 8])],
+    ) -> Result<()> {
+        let n = rids.len();
+        if n == 0 {
+            return Ok(());
+        }
+        if n <= 2 || self.n_workers == 0 {
+            let mut abuf = AlignedIoBuf([0u8; 8192]);
+            for (i, &rid) in rids.iter().enumerate() {
+                let mut wbuf = [0u8; 256];
+                let mut sbuf = [0u8; 8];
+                read_exact_aligned(&shard.file, shard.is_direct, shard.weight_base + rid * 256, &mut wbuf, &mut abuf)?;
+                read_exact_aligned(&shard.file, shard.is_direct, shard.scale_base + rid * 8, &mut sbuf, &mut abuf)?;
+                out[i] = (rid, wbuf, sbuf);
+            }
+            return Ok(());
+        }
+        let batch = Arc::new(IoBatch {
+            file_ptr: (&shard.file as *const File) as usize,
+            is_direct: shard.is_direct,
+            weight_base: shard.weight_base,
+            scale_base: shard.scale_base,
+            rids_ptr: rids.as_ptr() as usize,
+            out_ptr: out.as_mut_ptr() as usize,
+            n_items: n,
+            cursor: AtomicUsize::new(0),
+            done: AtomicUsize::new(0),
+            failed: AtomicBool::new(false),
+        });
+        {
+            let (dl, _) = &*self.done_cv;
+            *dl.lock().unwrap() = false;
+        }
+        {
+            let (lock, cv) = &*self.state;
+            let mut g = lock.lock().unwrap();
+            g.batch = Some(Arc::clone(&batch));
+            g.gen = g.gen.wrapping_add(1);
+            cv.notify_all();
+        }
+        {
+            let (dl, dcond) = &*self.done_cv;
+            let mut dg = dl.lock().unwrap();
+            while !*dg {
+                dg = dcond.wait(dg).unwrap();
+            }
+        }
+        {
+            let (lock, _) = &*self.state;
+            lock.lock().unwrap().batch = None;
+        }
+        if batch.failed.load(Ordering::Acquire) {
+            return Err(anyhow!("engram shard pread failed"));
+        }
+        Ok(())
+    }
+}
+
+impl Drop for EngramIoPool {
+    fn drop(&mut self) {
+        {
+            let (lock, cv) = &*self.state;
+            let mut g = lock.lock().unwrap();
+            g.shutdown = true;
+            g.batch = None;
+            cv.notify_all();
+        }
+        for w in self.workers.drain(..) {
+            let _ = w.join();
+        }
+    }
+}
+
+struct EngramInner {
     token_map: Vec<i64>,
     pad_comp: i64,
     shards: Vec<EngramShardFile>,
+    caches: Vec<TableRowCache>,
+    io_pool: Mutex<EngramIoPool>,
     e4m3_lut: [f32; 256],
+}
+
+enum PrefetchReq {
+    Seq {
+        row_ids: [Vec<u64>; 2],
+        tx0: mpsc::SyncSender<Result<Vec<u8>>>,
+        tx1: mpsc::SyncSender<Result<Vec<u8>>>,
+    },
+    Shutdown,
+}
+
+pub struct EngramPrefetch {
+    rx: [Option<mpsc::Receiver<Result<Vec<u8>>>>; 2],
+}
+
+impl EngramPrefetch {
+    pub fn take_table(&mut self, table_idx: usize) -> Result<Vec<u8>> {
+        let rx = self.rx[table_idx]
+            .take()
+            .ok_or_else(|| anyhow!("engram prefetch table {table_idx} already consumed"))?;
+        rx.recv().map_err(|e| anyhow!("engram prefetch channel closed: {e}"))?
+    }
+}
+
+pub struct EngramHost {
+    inner: Arc<EngramInner>,
+    pf_tx: mpsc::Sender<PrefetchReq>,
+    pf_thread: Option<std::thread::JoinHandle<()>>,
+}
+
+impl Drop for EngramHost {
+    fn drop(&mut self) {
+        let _ = self.pf_tx.send(PrefetchReq::Shutdown);
+        if let Some(h) = self.pf_thread.take() {
+            let _ = h.join();
+        }
+    }
 }
 
 fn is_prime(n: i64) -> bool {
@@ -98,6 +453,7 @@ fn build_e4m3_lut() -> [f32; 256] {
     lut
 }
 
+#[inline]
 fn f32_to_f16(val: f32) -> u16 {
     let b = val.to_bits();
     let s = ((b >> 16) & 0x8000) as u16;
@@ -112,8 +468,23 @@ fn f32_to_f16(val: f32) -> u16 {
     }
 }
 
+#[inline]
+fn decode_row_to_f16(wbuf: &[u8; 256], sbuf: &[u8; 8], lut: &[f32; 256], dst: &mut [u16]) {
+    for blk in 0..8 {
+        let e = sbuf[blk] as i32;
+        let scale = if e == 0 { 0.0f32 } else { f32::from_bits((e as u32) << 23) };
+        let base = blk * 32;
+        for j in 0..32 {
+            dst[base + j] = f32_to_f16(lut[wbuf[base + j] as usize] * scale);
+        }
+    }
+}
+
 fn open_engram_shard(path: &Path, layer_id: usize, primes: [i64; 24], mults: [i64; 4]) -> Result<EngramShardFile> {
     let mut f = File::open(path)?;
+    unsafe {
+        posix_fadvise(f.as_raw_fd(), 0, 0, POSIX_FADV_RANDOM);
+    }
     let mut hlen_buf = [0u8; 8];
     f.read_exact(&mut hlen_buf)?;
     let hlen = u64::from_le_bytes(hlen_buf);
@@ -141,8 +512,18 @@ fn open_engram_shard(path: &Path, layer_id: usize, primes: [i64; 24], mults: [i6
         offsets[i] = acc;
         acc += primes[i];
     }
+    let want_direct = std::env::var("RAD_ENGRAM_NO_DIRECT").map(|v| v != "1").unwrap_or(true);
+    let (io_file, is_direct) = if want_direct {
+        match OpenOptions::new().read(true).custom_flags(O_DIRECT_FLAG).open(path) {
+            Ok(df) => (df, true),
+            Err(_) => (f, false),
+        }
+    } else {
+        (f, false)
+    };
     Ok(EngramShardFile {
-        file: f,
+        file: io_file,
+        is_direct,
         weight_base: data_base + w_off,
         scale_base: data_base + s_off,
         primes,
@@ -187,27 +568,40 @@ pub fn build_compressed_token_map(tok: &Tokenizer, vocab_size: usize) -> Result<
     Ok((map, next_id as usize))
 }
 
-impl EngramHost {
-    pub fn open(engram_dir: &Path, tok: &Tokenizer, vocab_size: usize, pad_token_id: usize) -> Result<Self> {
-        let (token_map, comp_vocab) = build_compressed_token_map(tok, vocab_size)?;
-        let pad_comp = token_map.get(pad_token_id).copied().unwrap_or(0);
-        let (p1, p2) = generate_engram_primes();
-        let s1 = open_engram_shard(&engram_dir.join("model-00047-of-00048.safetensors"), 1, p1, LAYER_MULTS[0])?;
-        let s2 = open_engram_shard(&engram_dir.join("model-00048-of-00048.safetensors"), 14, p2, LAYER_MULTS[1])?;
-        println!("[engram] opened tables (compressed_vocab={comp_vocab})");
-        Ok(Self {
-            token_map,
-            pad_comp,
-            shards: vec![s1, s2],
-            e4m3_lut: build_e4m3_lut(),
-        })
+fn load_precomputed_token_map(engram_dir: &Path, vocab_size: usize) -> Option<(Vec<i64>, usize)> {
+    let bin_path = engram_dir.join("engram-token-map.bin");
+    if let Ok(raw) = std::fs::read(&bin_path) {
+        let need = vocab_size * 4;
+        if raw.len() >= need + 8 && &raw[0..8] == b"DSENGR01" {
+            let tail = &raw[raw.len() - need..];
+            let mut map = Vec::with_capacity(vocab_size);
+            let mut mx = 0i64;
+            for ch in tail.chunks_exact(4) {
+                let v = u32::from_le_bytes([ch[0], ch[1], ch[2], ch[3]]) as i64;
+                if v > mx {
+                    mx = v;
+                }
+                map.push(v);
+            }
+            return Some((map, (mx + 1) as usize));
+        }
     }
+    let json_path = engram_dir.join("dsv41_token_map.json");
+    if let Ok(text) = std::fs::read_to_string(&json_path) {
+        if let Ok(ids) = serde_json::from_str::<Vec<i64>>(&text) {
+            if ids.len() == vocab_size {
+                let mx = ids.iter().copied().max().unwrap_or(0);
+                return Some((ids, (mx + 1) as usize));
+            }
+        }
+    }
+    None
+}
 
-    pub fn lookup_batch_f16(&self, table_idx: usize, history: &[i32], start_pos: usize, m: usize) -> Result<Vec<u16>> {
+impl EngramInner {
+    fn compute_row_ids_seq(&self, table_idx: usize, history: &[i32], start_pos: usize, m: usize) -> Vec<u64> {
         let shard = &self.shards[table_idx];
-        let total_cols = m * 24;
-        let mut out = vec![0u16; total_cols * 256];
-        let mut row_ids = vec![0u64; total_cols];
+        let mut row_ids = vec![0u64; m * 24];
         for mr in 0..m {
             let pos = start_pos + mr;
             let mut c = [self.pad_comp; 4];
@@ -230,45 +624,261 @@ impl EngramHost {
                 }
             }
         }
-        let n_threads = 8usize.min(total_cols).max(1);
-        let chunk_cols = (total_cols + n_threads - 1) / n_threads;
-        let lut = &self.e4m3_lut;
-        let err: std::sync::Mutex<Option<anyhow::Error>> = std::sync::Mutex::new(None);
-        std::thread::scope(|s| {
-            for (t_idx, out_chunk) in out.chunks_mut(chunk_cols * 256).enumerate() {
-                let col_start = t_idx * chunk_cols;
-                let n_c = out_chunk.len() / 256;
-                let rids = &row_ids[col_start..col_start + n_c];
-                let err_ref = &err;
-                s.spawn(move || {
-                    let mut wbuf = [0u8; 256];
-                    let mut sbuf = [0u8; 8];
-                    for (local_i, &row_id) in rids.iter().enumerate() {
-                        if let Err(e) = shard.file.read_exact_at(&mut wbuf, shard.weight_base + row_id * 256) {
-                            *err_ref.lock().unwrap() = Some(e.into());
-                            return;
-                        }
-                        if let Err(e) = shard.file.read_exact_at(&mut sbuf, shard.scale_base + row_id * 8) {
-                            *err_ref.lock().unwrap() = Some(e.into());
-                            return;
-                        }
-                        let dst = &mut out_chunk[local_i * 256..(local_i + 1) * 256];
-                        for blk in 0..8 {
-                            let e = sbuf[blk] as i32;
-                            let scale = if e == 0 { 0.0f32 } else { f32::from_bits((e as u32) << 23) };
-                            let base = blk * 32;
-                            for j in 0..32 {
-                                dst[base + j] = f32_to_f16(lut[wbuf[base + j] as usize] * scale);
+        row_ids
+    }
+
+    fn compute_row_ids_ctx(&self, table_idx: usize, ctx4: &[[i32; 4]]) -> Vec<u64> {
+        let shard = &self.shards[table_idx];
+        let m = ctx4.len();
+        let mut row_ids = vec![0u64; m * 24];
+        for (mr, tids) in ctx4.iter().enumerate() {
+            let mut c = [self.pad_comp; 4];
+            for k in 0..4 {
+                let tid = tids[k];
+                if tid >= 0 {
+                    c[k] = self.token_map.get(tid as usize).copied().unwrap_or(self.pad_comp);
+                }
+            }
+            let m0 = c[0].wrapping_mul(shard.mults[0]);
+            let m1 = m0 ^ c[1].wrapping_mul(shard.mults[1]);
+            let m2 = m1 ^ c[2].wrapping_mul(shard.mults[2]);
+            let m3 = m2 ^ c[3].wrapping_mul(shard.mults[3]);
+            let mixes = [m1, m2, m3];
+            for ord in 0..3 {
+                let mix = mixes[ord];
+                for h in 0..8 {
+                    let col = ord * 8 + h;
+                    row_ids[mr * 24 + col] = (shard.offsets[col] + mix.rem_euclid(shard.primes[col])) as u64;
+                }
+            }
+        }
+        row_ids
+    }
+
+    fn lookup_row_ids_bytes(&self, table_idx: usize, row_ids: &[u64]) -> Result<Vec<u8>> {
+        let vals = self.lookup_row_ids_f16(table_idx, row_ids)?;
+        let mut bytes = Vec::with_capacity(vals.len() * 2);
+        let raw = unsafe { std::slice::from_raw_parts(vals.as_ptr() as *const u8, vals.len() * 2) };
+        bytes.extend_from_slice(raw);
+        Ok(bytes)
+    }
+
+    fn lookup_row_ids_f16(&self, table_idx: usize, row_ids: &[u64]) -> Result<Vec<u16>> {
+        let shard = &self.shards[table_idx];
+        let cache = &self.caches[table_idx];
+        let total_cols = row_ids.len();
+        let mut out = vec![0u16; total_cols * 256];
+        if total_cols == 0 {
+            return Ok(out);
+        }
+        let mut miss_rids: Vec<u64> = Vec::new();
+        let mut miss_map: HashMap<u64, usize> = HashMap::new();
+        let mut col_miss_idx: Vec<u32> = vec![u32::MAX; total_cols];
+        if total_cols >= 512 {
+            let n_t = 8usize.min(total_cols / 64).max(1);
+            let ch = (total_cols + n_t - 1) / n_t;
+            let lut = &self.e4m3_lut;
+            let mut per_t_misses: Vec<Vec<(usize, u64)>> = vec![Vec::new(); n_t];
+            std::thread::scope(|s| {
+                let mut out_rem = out.as_mut_slice();
+                let mut pm_iter = per_t_misses.iter_mut();
+                for ti in 0..n_t {
+                    let st = ti * ch;
+                    if st >= total_cols {
+                        break;
+                    }
+                    let cnt = (total_cols - st).min(ch);
+                    let (out_ch, rest) = out_rem.split_at_mut(cnt * 256);
+                    out_rem = rest;
+                    let rslice = &row_ids[st..st + cnt];
+                    let mvec = pm_iter.next().unwrap();
+                    s.spawn(move || {
+                        let mut wb = [0u8; 256];
+                        let mut sb = [0u8; 8];
+                        for (li, &rid) in rslice.iter().enumerate() {
+                            if cache.get(rid, &mut wb, &mut sb) {
+                                decode_row_to_f16(&wb, &sb, lut, &mut out_ch[li * 256..(li + 1) * 256]);
+                            } else {
+                                mvec.push((st + li, rid));
                             }
                         }
+                    });
+                }
+            });
+            for mvec in per_t_misses {
+                for (ci, rid) in mvec {
+                    if let Some(&mi) = miss_map.get(&rid) {
+                        col_miss_idx[ci] = mi as u32;
+                    } else {
+                        let mi = miss_rids.len();
+                        miss_map.insert(rid, mi);
+                        miss_rids.push(rid);
+                        col_miss_idx[ci] = mi as u32;
                     }
-                });
+                }
             }
-        });
-        if let Some(e) = err.into_inner().unwrap() {
-            return Err(e);
+        } else {
+            let mut wbuf = [0u8; 256];
+            let mut sbuf = [0u8; 8];
+            for (ci, &rid) in row_ids.iter().enumerate() {
+                if cache.get(rid, &mut wbuf, &mut sbuf) {
+                    decode_row_to_f16(&wbuf, &sbuf, &self.e4m3_lut, &mut out[ci * 256..(ci + 1) * 256]);
+                } else if let Some(&mi) = miss_map.get(&rid) {
+                    col_miss_idx[ci] = mi as u32;
+                } else {
+                    let mi = miss_rids.len();
+                    miss_map.insert(rid, mi);
+                    miss_rids.push(rid);
+                    col_miss_idx[ci] = mi as u32;
+                }
+            }
+        }
+        if miss_rids.is_empty() {
+            return Ok(out);
+        }
+        let n_miss = miss_rids.len();
+        let mut order: Vec<(u64, usize)> = miss_rids.iter().copied().enumerate().map(|(i, r)| (r, i)).collect();
+        order.sort_unstable_by_key(|&(r, _)| r);
+        let sorted_rids: Vec<u64> = order.iter().map(|&(r, _)| r).collect();
+        let mut fetched: Vec<(u64, [u8; 256], [u8; 8])> = vec![(0u64, [0u8; 256], [0u8; 8]); n_miss];
+        {
+            let pool = self.io_pool.lock().unwrap();
+            pool.read_batch(shard, &sorted_rids, &mut fetched)?;
+        }
+        cache.insert_batch(&fetched);
+        let mut orig_to_sorted = vec![0usize; n_miss];
+        for (s_i, &(_, orig_i)) in order.iter().enumerate() {
+            orig_to_sorted[orig_i] = s_i;
+        }
+        let mut decoded_miss = vec![0u16; n_miss * 256];
+        if n_miss >= 128 {
+            let n_t = 8usize.min(n_miss);
+            let ch = (n_miss + n_t - 1) / n_t;
+            let lut = &self.e4m3_lut;
+            std::thread::scope(|s| {
+                for (ti, dchunk) in decoded_miss.chunks_mut(ch * 256).enumerate() {
+                    let st = ti * ch;
+                    let cnt = dchunk.len() / 256;
+                    let fslice = &fetched[st..st + cnt];
+                    s.spawn(move || {
+                        for (li, &(_, ref wb, ref sb)) in fslice.iter().enumerate() {
+                            decode_row_to_f16(wb, sb, lut, &mut dchunk[li * 256..(li + 1) * 256]);
+                        }
+                    });
+                }
+            });
+        } else {
+            for (si, &(_, ref wb, ref sb)) in fetched.iter().enumerate() {
+                decode_row_to_f16(wb, sb, &self.e4m3_lut, &mut decoded_miss[si * 256..(si + 1) * 256]);
+            }
+        }
+        for ci in 0..total_cols {
+            let mi = col_miss_idx[ci];
+            if mi != u32::MAX {
+                let si = orig_to_sorted[mi as usize];
+                out[ci * 256..(ci + 1) * 256].copy_from_slice(&decoded_miss[si * 256..(si + 1) * 256]);
+            }
         }
         Ok(out)
+    }
+}
+
+impl EngramHost {
+    pub fn open(engram_dir: &Path, tok: Option<&Tokenizer>, vocab_size: usize, pad_token_id: usize) -> Result<Self> {
+        let (token_map, comp_vocab) = match load_precomputed_token_map(engram_dir, vocab_size) {
+            Some(pair) => pair,
+            None => {
+                let t = tok.ok_or_else(|| anyhow!("engram-token-map.bin missing and tokenizer not provided"))?;
+                build_compressed_token_map(t, vocab_size)?
+            }
+        };
+        let pad_comp = token_map.get(pad_token_id).copied().unwrap_or(0);
+        let (p1, p2) = generate_engram_primes();
+        let s1 = open_engram_shard(&engram_dir.join("model-00047-of-00048.safetensors"), 1, p1, LAYER_MULTS[0])?;
+        let s2 = open_engram_shard(&engram_dir.join("model-00048-of-00048.safetensors"), 14, p2, LAYER_MULTS[1])?;
+        let is_direct = s1.is_direct && s2.is_direct;
+        let cache_slots = std::env::var("RAD_ENGRAM_CACHE_SLOTS")
+            .ok()
+            .and_then(|v| v.parse::<usize>().ok())
+            .unwrap_or(1 << 20);
+        let io_threads = std::env::var("RAD_ENGRAM_IO_THREADS")
+            .ok()
+            .and_then(|v| v.parse::<usize>().ok())
+            .unwrap_or(64)
+            .clamp(4, 128);
+        let c0 = TableRowCache::new(cache_slots);
+        let c1 = TableRowCache::new(cache_slots);
+        let inner = Arc::new(EngramInner {
+            token_map,
+            pad_comp,
+            shards: vec![s1, s2],
+            caches: vec![c0, c1],
+            io_pool: Mutex::new(EngramIoPool::new(io_threads)),
+            e4m3_lut: build_e4m3_lut(),
+        });
+        let (pf_tx, pf_rx) = mpsc::channel::<PrefetchReq>();
+        let bg = Arc::clone(&inner);
+        let pf_thread = std::thread::spawn(move || {
+            while let Ok(req) = pf_rx.recv() {
+                match req {
+                    PrefetchReq::Seq { row_ids, tx0, tx1 } => {
+                        let r0 = bg.lookup_row_ids_bytes(0, &row_ids[0]);
+                        let _ = tx0.send(r0);
+                        let r1 = bg.lookup_row_ids_bytes(1, &row_ids[1]);
+                        let _ = tx1.send(r1);
+                    }
+                    PrefetchReq::Shutdown => break,
+                }
+            }
+        });
+        println!("[engram] opened tables (compressed_vocab={comp_vocab}, cache_slots={cache_slots}, io_threads={io_threads}, direct={is_direct})");
+        Ok(Self {
+            inner,
+            pf_tx,
+            pf_thread: Some(pf_thread),
+        })
+    }
+
+    pub fn start_prefetch_seq(&self, history: &[i32], start_pos: usize, m: usize) -> EngramPrefetch {
+        let r0 = self.inner.compute_row_ids_seq(0, history, start_pos, m);
+        let r1 = self.inner.compute_row_ids_seq(1, history, start_pos, m);
+        let (tx0, rx0) = mpsc::sync_channel(1);
+        let (tx1, rx1) = mpsc::sync_channel(1);
+        let _ = self.pf_tx.send(PrefetchReq::Seq {
+            row_ids: [r0, r1],
+            tx0,
+            tx1,
+        });
+        EngramPrefetch {
+            rx: [Some(rx0), Some(rx1)],
+        }
+    }
+
+    pub fn start_prefetch_ctx(&self, ctx4: &[[i32; 4]]) -> EngramPrefetch {
+        let r0 = self.inner.compute_row_ids_ctx(0, ctx4);
+        let r1 = self.inner.compute_row_ids_ctx(1, ctx4);
+        let (tx0, rx0) = mpsc::sync_channel(1);
+        let (tx1, rx1) = mpsc::sync_channel(1);
+        let _ = self.pf_tx.send(PrefetchReq::Seq {
+            row_ids: [r0, r1],
+            tx0,
+            tx1,
+        });
+        EngramPrefetch {
+            rx: [Some(rx0), Some(rx1)],
+        }
+    }
+
+    #[allow(dead_code)]
+    pub fn lookup_batch_ctx_f16(&self, table_idx: usize, ctx4: &[[i32; 4]]) -> Result<Vec<u16>> {
+        let row_ids = self.inner.compute_row_ids_ctx(table_idx, ctx4);
+        self.inner.lookup_row_ids_f16(table_idx, &row_ids)
+    }
+
+    #[allow(dead_code)]
+    pub fn lookup_batch_f16(&self, table_idx: usize, history: &[i32], start_pos: usize, m: usize) -> Result<Vec<u16>> {
+        let row_ids = self.inner.compute_row_ids_seq(table_idx, history, start_pos, m);
+        self.inner.lookup_row_ids_f16(table_idx, &row_ids)
     }
 }
 
@@ -285,7 +895,7 @@ impl EngramLayerWeights {
             table_idx,
             k_weight: load_f32_buf_replicated(idx.as_deref_mut(), &format!("{p}.k_weight"), comm)?,
             q_weight: load_f32_buf_replicated(idx.as_deref_mut(), &format!("{p}.q_weight"), comm)?,
-            wkv: Exl3Linear::load_replicated(idx.as_deref_mut(), &format!("{p}.wkv"), comm)?,
+            wkv: Exl3Linear::load_replicated_fp8_quantized(idx.as_deref_mut(), &format!("{p}.wkv"), comm)?,
         })
     }
 }
@@ -307,5 +917,20 @@ mod tests {
         assert_eq!(lut[0x38], 1.0);
         assert_eq!(lut[0xb8], -1.0);
         assert_eq!(lut[0x40], 2.0);
+    }
+
+    #[test]
+    fn row_cache_hit_and_overwrite() {
+        let c = TableRowCache::new(1024);
+        let mut w = [0u8; 256];
+        let mut s = [0u8; 8];
+        assert!(!c.get(42, &mut w, &mut s));
+        let mut w_in = [7u8; 256];
+        w_in[0] = 99;
+        let s_in = [127u8; 8];
+        c.insert_batch(&[(42, w_in, s_in)]);
+        assert!(c.get(42, &mut w, &mut s));
+        assert_eq!(w[0], 99);
+        assert_eq!(s[0], 127);
     }
 }

@@ -36,8 +36,13 @@ impl Exl3Linear {
     }
 
     #[inline]
+    pub fn is_f16(&self) -> bool {
+        self.bits == 16
+    }
+
+    #[inline]
     pub fn suh_or_null(&self) -> *const core::ffi::c_void {
-        if self.bits < 2 {
+        if self.bits < 2 || self.bits == 16 {
             std::ptr::null()
         } else {
             self.suh.ptr
@@ -267,7 +272,7 @@ impl Exl3Linear {
         let trellis = if bits == 0 && (k & 127) == 0 && (n & 31) == 0 {
             let tiled = tile_fp8_n32k128(trel, k, n);
             buf_from_slice(&tiled)?
-        } else if bits >= 2 && (k & 15) == 0 && (n & 127) == 0 {
+        } else if bits >= 2 && bits != 16 && (k & 15) == 0 && (n & 127) == 0 {
             let tiled = tile_exl3_nbk8(trel, k, n, bits);
             buf_from_slice(&tiled)?
         } else {
@@ -317,6 +322,16 @@ impl Exl3Linear {
             }
             return Self::from_parts(&w, &sc, &dummy, k, n, bits);
         }
+        if idx.is_dense_f16_linear(prefix) {
+            let (wm, wb) = idx.get_tensor(&format!("{prefix}.weight"))?;
+            let (n, k) = (wm.shape[0], wm.shape[1]);
+            let w = convert_bytes_to_f16(&wm.dtype, wb);
+            let dummy = [0u8; 16];
+            if world > 1 {
+                Self::send_raw(comm, &w, &dummy, &dummy, k, n, 16)?;
+            }
+            return Self::from_parts(&w, &dummy, &dummy, k, n, 16);
+        }
         let (k, n, bits) = idx.exl3_shape_and_bits(prefix)?;
         let trel = idx.get_tensor(&format!("{prefix}.trellis"))?.1.to_vec();
         let suh = idx.get_tensor(&format!("{prefix}.suh"))?.1.to_vec();
@@ -325,6 +340,44 @@ impl Exl3Linear {
             Self::send_raw(comm, &trel, &suh, &svh, k, n, bits)?;
         }
         Self::from_parts(&trel, &suh, &svh, k, n, bits)
+    }
+
+    pub fn load_replicated_fp8_quantized(
+        idx: Option<&mut SafetensorsIndex>,
+        prefix: &str,
+        comm: &mut Tp2Comm,
+    ) -> Result<Self> {
+        let world = comm.world_size();
+        if world > 1 && comm.rank != 0 {
+            return Self::recv(comm);
+        }
+        let idx = idx.ok_or_else(|| anyhow!("rank 0 missing safetensors index"))?;
+        if let Some((w, sc, k, n, bits)) = read_fp8_or_fp4(idx, prefix)? {
+            let dummy = [0u8; 16];
+            if world > 1 {
+                Self::send_raw(comm, &w, &sc, &dummy, k, n, bits)?;
+            }
+            return Self::from_parts(&w, &sc, &dummy, k, n, bits);
+        }
+        if idx.is_dense_f16_linear(prefix) {
+            let (wm, wb) = idx.get_tensor(&format!("{prefix}.weight"))?;
+            let (n, k) = (wm.shape[0], wm.shape[1]);
+            let w_f16 = convert_bytes_to_f16(&wm.dtype, wb);
+            if (k & 127) == 0 && (n & 31) == 0 {
+                let (w_fp8, sc_e8m0) = quantize_f16_to_fp8_ue8m0(&w_f16, k, n);
+                let dummy = [0u8; 16];
+                if world > 1 {
+                    Self::send_raw(comm, &w_fp8, &sc_e8m0, &dummy, k, n, 0)?;
+                }
+                return Self::from_parts(&w_fp8, &sc_e8m0, &dummy, k, n, 0);
+            }
+            let dummy = [0u8; 16];
+            if world > 1 {
+                Self::send_raw(comm, &w_f16, &dummy, &dummy, k, n, 16)?;
+            }
+            return Self::from_parts(&w_f16, &dummy, &dummy, k, n, 16);
+        }
+        Self::load_replicated(Some(idx), prefix, comm)
     }
 
     pub fn load_col_shard(
@@ -354,6 +407,16 @@ impl Exl3Linear {
             };
             Self::send_raw(comm, &w1, &s1, &dummy, k, nl, bits)?;
             return Self::from_parts(&w0, &s0, &dummy, k, nl, bits);
+        }
+        if idx.is_dense_f16_linear(prefix) {
+            let (wm, wb) = idx.get_tensor(&format!("{prefix}.weight"))?;
+            let (n, k) = (wm.shape[0], wm.shape[1]);
+            let w_all = convert_bytes_to_f16(&wm.dtype, wb);
+            let nl = n / world;
+            let half = nl * k * 2;
+            let dummy = [0u8; 16];
+            Self::send_raw(comm, &w_all[half..half * 2], &dummy, &dummy, k, nl, 16)?;
+            return Self::from_parts(&w_all[..half], &dummy, &dummy, k, nl, 16);
         }
         let (k, n, bits) = idx.exl3_shape_and_bits(prefix)?;
         let trel_all = idx.get_tensor(&format!("{prefix}.trellis"))?.1.to_vec();
@@ -392,6 +455,24 @@ impl Exl3Linear {
             };
             Self::send_raw(comm, &w1, &s1, &dummy, kl, n, bits)?;
             return Self::from_parts(&w0, &s0, &dummy, kl, n, bits);
+        }
+        if idx.is_dense_f16_linear(prefix) {
+            let (wm, wb) = idx.get_tensor(&format!("{prefix}.weight"))?;
+            let (n, k) = (wm.shape[0], wm.shape[1]);
+            let w_all = convert_bytes_to_f16(&wm.dtype, wb);
+            let kl = k / world;
+            let row_bytes = k * 2;
+            let half_row = kl * 2;
+            let mut w0 = Vec::with_capacity(n * half_row);
+            let mut w1 = Vec::with_capacity(n * half_row);
+            for r in 0..n {
+                let b = r * row_bytes;
+                w0.extend_from_slice(&w_all[b..b + half_row]);
+                w1.extend_from_slice(&w_all[b + half_row..b + row_bytes]);
+            }
+            let dummy = [0u8; 16];
+            Self::send_raw(comm, &w1, &dummy, &dummy, kl, n, 16)?;
+            return Self::from_parts(&w0, &dummy, &dummy, kl, n, 16);
         }
         let (k, n, bits) = idx.exl3_shape_and_bits(prefix)?;
         let trel_all = idx.get_tensor(&format!("{prefix}.trellis"))?.1.to_vec();
@@ -474,7 +555,7 @@ impl Exl3Linear {
     }
 }
 
-fn f16_to_f32(bits: u16) -> f32 {
+pub(crate) fn f16_to_f32(bits: u16) -> f32 {
     let s = ((bits >> 15) as u32) << 31;
     let e = ((bits >> 10) & 0x1f) as u32;
     let m = (bits & 0x3ff) as u32;
@@ -600,6 +681,47 @@ pub fn load_f16_buf_replicated(
     buf_from_slice(&bytes)
 }
 
+pub fn load_f16_bytes_replicated_opt(
+    idx: Option<&mut SafetensorsIndex>,
+    name: &str,
+    comm: &mut Tp2Comm,
+) -> Result<Option<Vec<u8>>> {
+    let world = comm.world_size();
+    if world > 1 && comm.rank != 0 {
+        let bytes = comm.recv_bytes()?;
+        return Ok(if bytes.is_empty() { None } else { Some(bytes) });
+    }
+    let idx = idx.ok_or_else(|| anyhow!("rank 0 missing safetensors index"))?;
+    let bytes = if idx.contains(name) {
+        let (meta, raw) = idx.get_tensor(name)?;
+        convert_bytes_to_f16(&meta.dtype, raw)
+    } else {
+        Vec::new()
+    };
+    if world > 1 {
+        comm.send_bytes(&bytes)?;
+    }
+    Ok(if bytes.is_empty() { None } else { Some(bytes) })
+}
+
+pub fn load_raw_bytes_replicated(
+    idx: Option<&mut SafetensorsIndex>,
+    name: &str,
+    comm: &mut Tp2Comm,
+) -> Result<Vec<u8>> {
+    let world = comm.world_size();
+    if world > 1 && comm.rank != 0 {
+        return Ok(comm.recv_bytes()?);
+    }
+    let idx = idx.ok_or_else(|| anyhow!("rank 0 missing safetensors index"))?;
+    let (_meta, raw) = idx.get_tensor(name)?;
+    let bytes = raw.to_vec();
+    if world > 1 {
+        comm.send_bytes(&bytes)?;
+    }
+    Ok(bytes)
+}
+
 pub fn load_f16_and_i8_row_shard(
     idx: Option<&mut SafetensorsIndex>,
     name: &str,
@@ -670,6 +792,55 @@ pub fn load_f16_buf_row_shard(
     let half = bytes.len() / world;
     comm.send_bytes(&bytes[half..])?;
     buf_from_slice(&bytes[..half])
+}
+
+fn f32_to_bf16(v: f32) -> u16 {
+    let b = v.to_bits();
+    let lsb = (b >> 16) & 1;
+    let rounded = b.wrapping_add(0x7fff + lsb);
+    (rounded >> 16) as u16
+}
+
+fn convert_bytes_to_bf16(dtype: &str, raw: &[u8]) -> Vec<u8> {
+    match dtype {
+        "BF16" => raw.to_vec(),
+        "F32" => {
+            let mut out = Vec::with_capacity(raw.len() / 2);
+            for ch in raw.chunks_exact(4) {
+                let v = f32::from_le_bytes([ch[0], ch[1], ch[2], ch[3]]);
+                out.extend_from_slice(&f32_to_bf16(v).to_le_bytes());
+            }
+            out
+        }
+        "F16" => {
+            let mut out = Vec::with_capacity(raw.len());
+            for ch in raw.chunks_exact(2) {
+                let v = f16_to_f32(u16::from_le_bytes([ch[0], ch[1]]));
+                out.extend_from_slice(&f32_to_bf16(v).to_le_bytes());
+            }
+            out
+        }
+        _ => raw.to_vec(),
+    }
+}
+
+pub fn load_bf16_buf_replicated(
+    idx: Option<&mut SafetensorsIndex>,
+    name: &str,
+    comm: &mut Tp2Comm,
+) -> Result<CudaBuf> {
+    let world = comm.world_size();
+    if world > 1 && comm.rank != 0 {
+        let bytes = comm.recv_bytes()?;
+        return buf_from_slice(&bytes);
+    }
+    let idx = idx.ok_or_else(|| anyhow!("rank 0 missing safetensors index"))?;
+    let (meta, raw) = idx.get_tensor(name)?;
+    let bytes = convert_bytes_to_bf16(&meta.dtype, raw);
+    if world > 1 {
+        comm.send_bytes(&bytes)?;
+    }
+    buf_from_slice(&bytes)
 }
 
 pub fn load_raw_buf_replicated(
@@ -1016,10 +1187,10 @@ impl LayerWeights {
             shared_w1: Exl3Linear::load_col_shard(idx.as_deref_mut(), &format!("{p}.ffn.shared_experts.w1"), comm)?,
             shared_w2: Exl3Linear::load_row_shard(idx.as_deref_mut(), &format!("{p}.ffn.shared_experts.w2"), comm)?,
             shared_w3: Exl3Linear::load_col_shard(idx.as_deref_mut(), &format!("{p}.ffn.shared_experts.w3"), comm)?,
-            hc_attn_fn: load_raw_buf_replicated(idx.as_deref_mut(), &format!("{p}.hc_attn_fn"), comm)?,
+            hc_attn_fn: load_bf16_buf_replicated(idx.as_deref_mut(), &format!("{p}.hc_attn_fn"), comm)?,
             hc_attn_base: load_raw_buf_replicated(idx.as_deref_mut(), &format!("{p}.hc_attn_base"), comm)?,
             hc_attn_scale: load_raw_buf_replicated(idx.as_deref_mut(), &format!("{p}.hc_attn_scale"), comm)?,
-            hc_ffn_fn: load_raw_buf_replicated(idx.as_deref_mut(), &format!("{p}.hc_ffn_fn"), comm)?,
+            hc_ffn_fn: load_bf16_buf_replicated(idx.as_deref_mut(), &format!("{p}.hc_ffn_fn"), comm)?,
             hc_ffn_base: load_raw_buf_replicated(idx.as_deref_mut(), &format!("{p}.hc_ffn_base"), comm)?,
             hc_ffn_scale: load_raw_buf_replicated(idx.as_deref_mut(), &format!("{p}.hc_ffn_scale"), comm)?,
             w1_slab,
@@ -1028,5 +1199,150 @@ impl LayerWeights {
             n_local_experts: n_routed_experts,
             expert_start,
         })
+    }
+}
+
+#[inline]
+fn f32_to_e4m3(x: f32) -> u8 {
+    let sign = if x.is_sign_negative() { 0x80u8 } else { 0u8 };
+    let ax = x.abs().min(448.0f32);
+    if ax < 0.015625f32 {
+        let m = (ax * 512.0f32).round() as u8;
+        if m >= 8 {
+            return sign | 0x08u8;
+        }
+        return sign | m;
+    }
+    let fb = ax.to_bits();
+    let mut exp = ((fb >> 23) & 0xff) as i32 - 120;
+    let frac = fb & 0x7fffff;
+    let mut man = ((frac + (1 << 19)) >> 20) as i32;
+    if man >= 8 {
+        man = 0;
+        exp += 1;
+    }
+    if exp >= 15 && man >= 7 {
+        exp = 15;
+        man = 6;
+    }
+    sign | ((exp.clamp(1, 15) as u8) << 3) | (man as u8)
+}
+
+pub fn quantize_f16_to_fp8_ue8m0(w_f16: &[u8], k: usize, n: usize) -> (Vec<u8>, Vec<u8>) {
+    let nb_r = n / 32;
+    let nb_k = k / 32;
+    let mut w_out = vec![0u8; n * k];
+    let mut sc_out = vec![255u8; nb_r * nb_k];
+    let n_threads = 16usize.min(nb_r).max(1);
+    let rb_per_t = (nb_r + n_threads - 1) / n_threads;
+    std::thread::scope(|s| {
+        let mut w_rem = w_out.as_mut_slice();
+        let mut s_rem = sc_out.as_mut_slice();
+        for t in 0..n_threads {
+            let rb0 = t * rb_per_t;
+            if rb0 >= nb_r {
+                break;
+            }
+            let rb_cnt = (nb_r - rb0).min(rb_per_t);
+            let (w_chunk, w_rest) = w_rem.split_at_mut(rb_cnt * 32 * k);
+            let (s_chunk, s_rest) = s_rem.split_at_mut(rb_cnt * nb_k);
+            w_rem = w_rest;
+            s_rem = s_rest;
+            s.spawn(move || {
+                for lrb in 0..rb_cnt {
+                    let grb = rb0 + lrb;
+                    for kb in 0..nb_k {
+                        let mut amax = 0.0f32;
+                        for r in 0..32 {
+                            let row = grb * 32 + r;
+                            let base = (row * k + kb * 32) * 2;
+                            for c in 0..32 {
+                                let off = base + c * 2;
+                                let v = f16_to_f32(u16::from_le_bytes([w_f16[off], w_f16[off + 1]])).abs();
+                                if v > amax {
+                                    amax = v;
+                                }
+                            }
+                        }
+                        if amax == 0.0 {
+                            s_chunk[lrb * nb_k + kb] = 255u8;
+                            continue;
+                        }
+                        let needed = amax / 448.0f32;
+                        let nb = needed.to_bits();
+                        let mut e = ((nb >> 23) & 0xff) as i32;
+                        if (nb & 0x7fffff) != 0 {
+                            e += 1;
+                        }
+                        let ec = e.clamp(1, 254) as u8;
+                        let scale = f32::from_bits((ec as u32) << 23);
+                        let inv = 1.0f32 / scale;
+                        s_chunk[lrb * nb_k + kb] = ec;
+                        for r in 0..32 {
+                            let row = grb * 32 + r;
+                            let src_base = (row * k + kb * 32) * 2;
+                            let dst_base = (lrb * 32 + r) * k + kb * 32;
+                            for c in 0..32 {
+                                let off = src_base + c * 2;
+                                let v = f16_to_f32(u16::from_le_bytes([w_f16[off], w_f16[off + 1]]));
+                                w_chunk[dst_base + c] = f32_to_e4m3(v * inv);
+                            }
+                        }
+                    }
+                }
+            });
+        }
+    });
+    (w_out, sc_out)
+}
+
+#[cfg(test)]
+mod fp8_quant_tests {
+    use super::*;
+
+    fn decode_e4m3(b: u8) -> f32 {
+        let sign = if (b & 0x80) != 0 { -1.0f32 } else { 1.0f32 };
+        let exp = (b >> 3) & 0x0f;
+        let man = b & 0x07;
+        if exp == 15 && man == 7 {
+            0.0f32
+        } else if exp == 0 {
+            sign * (man as f32 / 8.0f32) * 2.0f32.powi(-6)
+        } else {
+            sign * (1.0f32 + man as f32 / 8.0f32) * 2.0f32.powi(exp as i32 - 7)
+        }
+    }
+
+    #[test]
+    fn fp8_ue8m0_quant_roundtrip_high_cosine() {
+        let k = 128usize;
+        let n = 64usize;
+        let mut raw = Vec::with_capacity(n * k * 2);
+        let mut orig = Vec::with_capacity(n * k);
+        let mut st = 0x1234_5678_9abc_def0u64;
+        for _ in 0..(n * k) {
+            st = st.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            let f = (((st >> 40) as i32) as f32 / 16_777_216.0f32 - 0.5f32) * 0.4f32;
+            let h = f32_to_f16(f);
+            raw.extend_from_slice(&h.to_le_bytes());
+            orig.push(f16_to_f32(h));
+        }
+        let (wq, sq) = quantize_f16_to_fp8_ue8m0(&raw, k, n);
+        let mut dot = 0.0f64;
+        let mut na = 0.0f64;
+        let mut nb = 0.0f64;
+        for r in 0..n {
+            for c in 0..k {
+                let sc_b = sq[(r / 32) * (k / 32) + (c / 32)];
+                let sc = if sc_b == 255 { 0.0f32 } else { f32::from_bits((sc_b as u32) << 23) };
+                let rec = decode_e4m3(wq[r * k + c]) * sc;
+                let refv = orig[r * k + c];
+                dot += (refv as f64) * (rec as f64);
+                na += (refv as f64) * (refv as f64);
+                nb += (rec as f64) * (rec as f64);
+            }
+        }
+        let cos = dot / (na.sqrt() * nb.sqrt());
+        assert!(cos > 0.999, "cos={cos}");
     }
 }

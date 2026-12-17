@@ -4,8 +4,10 @@
 #include <stdint.h>
 
 typedef int32_t wmma_i8_v __attribute__((ext_vector_type(8)));
+typedef int32_t wmma_i4_v __attribute__((ext_vector_type(4)));
 typedef int32_t wmma_i2_v __attribute__((ext_vector_type(2)));
 typedef float wmma_f8_v __attribute__((ext_vector_type(8)));
+typedef _Float16 wmma_h16_v __attribute__((ext_vector_type(16)));
 typedef _Float16 wmma_h8_v __attribute__((ext_vector_type(8)));
 
 #if defined(__gfx1200__) || defined(__gfx1201__)
@@ -179,6 +181,44 @@ __device__ __forceinline__ wmma_i8_v rad_wmma_i32_16x16x16_iu8_t(wmma_i2_v a, wm
 }
 
 #define rad_wmma_i32_16x16x16_iu8(as_, a_, bs_, b_, c_, sat_) rad_wmma_i32_16x16x16_iu8_t<(as_), (bs_)>(a_, b_, c_)
+
+#if RAD_ROCM_IS_GFX11
+__device__ __forceinline__ int rad_gfx11_src_a(int col) {
+    return ((col & 1) << 3) | (col >> 1);
+}
+
+template <bool A_SIGNED, bool B_SIGNED>
+__device__ __forceinline__ wmma_i8_v rad_wmma_i32_16x16x16_iu8_gfx11(wmma_i4_v a4, wmma_i4_v b4, wmma_i8_v c) {
+    return __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32(A_SIGNED, a4, B_SIGNED, b4, c, false);
+}
+
+__device__ __forceinline__ wmma_f8_v rad_wmma_f32_16x16x16_f16_gfx11(wmma_h16_v a16, wmma_h16_v b16, wmma_f8_v c) {
+    return __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(a16, b16, c);
+}
+
+__device__ __forceinline__ wmma_h16_v rad_gfx11_pack_h16_from_half8(wmma_h8_v v, int half) {
+    uint32_t v32[4], vf[8];
+    __builtin_memcpy(v32, &v, 16);
+#pragma unroll
+    for (int i = 0; i < 4; ++i) {
+        uint32_t vo = (uint32_t)__shfl_xor((int)v32[i], 16, 32);
+        vf[i] = half ? vo : v32[i];
+        vf[i + 4] = half ? v32[i] : vo;
+    }
+    wmma_h16_v out;
+    __builtin_memcpy(&out, vf, 32);
+    return out;
+}
+
+__device__ __forceinline__ wmma_h16_v rad_gfx11_load_h16(const _Float16* p) {
+    uint4 v0 = *reinterpret_cast<const uint4*>(p);
+    uint4 v1 = *reinterpret_cast<const uint4*>(p + 8);
+    uint4 arr[2] = {v0, v1};
+    wmma_h16_v out;
+    __builtin_memcpy(&out, arr, 32);
+    return out;
+}
+#endif
 
 #if RAD_ROCM_IS_GFX12
 __device__ __forceinline__ int32_t rad_pack4_fp8(float a, float b, float c, float d) {

@@ -60,18 +60,23 @@ OBJDIR="$(mktemp -d)"
 trap 'rm -rf "$OBJDIR"' EXIT
 ARCH_FLAGS=()
 HAS_GFX12=0
+HAS_WMMA=0
 IFS=',;' read -ra ARCH_LIST <<< "$ARCH_SPEC"
 for a in "${ARCH_LIST[@]}"; do
   if [ -n "$a" ]; then
     ARCH_FLAGS+=("--offload-arch=$a")
     case "$a" in
-      gfx12*) HAS_GFX12=1 ;;
+      gfx12*) HAS_GFX12=1; HAS_WMMA=1 ;;
+      gfx11*) HAS_WMMA=1 ;;
     esac
   fi
 done
 FLAGS=(-O3 -munsafe-fp-atomics "${ARCH_FLAGS[@]}" -fPIC)
 if [ "$HAS_GFX12" -eq 1 ]; then
   FLAGS+=(-DRAD_GFX12=1)
+fi
+if [ "$HAS_WMMA" -eq 1 ]; then
+  FLAGS+=(-DRAD_HAS_WMMA=1)
 fi
 OBJS=()
 PIDS=()

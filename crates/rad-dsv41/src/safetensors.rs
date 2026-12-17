@@ -168,6 +168,16 @@ impl SafetensorsIndex {
         self.get_tensor(&wname).map(|(m, _)| m.dtype == "I8" || m.dtype == "U8").unwrap_or(false)
     }
 
+    pub fn is_dense_f16_linear(&mut self, prefix: &str) -> bool {
+        let wname = format!("{prefix}.weight");
+        if !self.contains(&wname) || self.contains(&format!("{prefix}.scale")) || self.contains(&format!("{prefix}.trellis")) {
+            return false;
+        }
+        self.get_tensor(&wname)
+            .map(|(m, _)| m.shape.len() == 2 && matches!(m.dtype.as_str(), "F16" | "BF16" | "F32"))
+            .unwrap_or(false)
+    }
+
     pub fn exl3_shape_and_bits(&mut self, prefix: &str) -> Result<(usize, usize, usize)> {
         let (meta, _) = self.get_tensor(&format!("{prefix}.trellis"))?;
         if meta.shape.len() != 3 {

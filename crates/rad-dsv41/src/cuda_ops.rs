@@ -6,6 +6,17 @@ extern "C" {
     pub fn rad_cuda_fp4_moe_init_meta();
     pub fn rad_cuda_exl3_cublas_warmup(stream: CudaStream);
 
+    pub fn rad_cuda_dense_gemm_f16(
+        x_in: *const c_void,
+        w_nk: *const c_void,
+        y_out: *mut c_void,
+        m: i32,
+        k: i32,
+        n: i32,
+        add_to_y: i32,
+        stream: CudaStream,
+    );
+
     pub fn rad_cuda_wht128_pre_mul_f16(
         x: *const c_void,
         suh: *const c_void,
@@ -73,6 +84,27 @@ extern "C" {
         stream: CudaStream,
     );
 
+    pub fn rad_cuda_exl3_moe_mma_w2_accum_f16(
+        x_in: *const c_void,
+        trellis_ptrs: *const *const c_void,
+        svh_ptrs: *const *const c_void,
+        expert_ids: *const i32,
+        topk_weights: *const f32,
+        z_scratch_f32: *mut c_void,
+        y_accum: *mut c_void,
+        x_rot_scratch: *mut c_void,
+        top_k: i32,
+        m: i32,
+        k: i32,
+        n: i32,
+        bits: i32,
+        wht_scale: f32,
+        expert_start: i32,
+        n_local_experts: i32,
+        reuse_groups: i32,
+        stream: CudaStream,
+    );
+
     pub fn rad_cuda_exl3_moe_mma_w13_f16(
         x_in: *const c_void,
         w1_trellis_ptrs: *const *const c_void,
@@ -105,6 +137,7 @@ extern "C" {
         trellis_ptrs: *const *const c_void,
         suh_ptrs: *const *const c_void,
         svh_ptrs: *const *const c_void,
+        next_suh: *const c_void,
         z_scratch_f32: *mut c_void,
         y_out: *mut c_void,
         x_rot_scratch: *mut c_void,
@@ -131,6 +164,25 @@ extern "C" {
         wht_scale: f32,
         apply_k_wht: i32,
         add_to_y: i32,
+        stream: CudaStream,
+    );
+
+    pub fn rad_cuda_exl3_cublas_swiglu_f16(
+        x_in: *const c_void,
+        trellis: *const c_void,
+        suh: *const c_void,
+        svh: *const c_void,
+        w_scratch: *mut c_void,
+        gate_in: *const c_void,
+        next_suh: *const c_void,
+        up_scratch: *mut c_void,
+        y_out: *mut c_void,
+        m: i32,
+        k: i32,
+        n: i32,
+        bits: i32,
+        wht_scale: f32,
+        swiglu_limit: f32,
         stream: CudaStream,
     );
 
@@ -585,6 +637,15 @@ extern "C" {
         scale: f32,
         rope_dim: i32,
         rope_theta: f32,
+        rope_shift: i32,
+        stream: CudaStream,
+    );
+
+    pub fn rad_cuda_rms_norm_unit_f16(
+        x: *mut c_void,
+        rows: i32,
+        d: i32,
+        eps: f32,
         stream: CudaStream,
     );
 
@@ -619,6 +680,21 @@ extern "C" {
         n_users: i32,
         blk: i32,
         step_j: i32,
+        vocab_local: i32,
+        rank: i32,
+        stream: CudaStream,
+    );
+
+    pub fn rad_cuda_markov_topk32_i8_f16(
+        logits_row: *const c_void,
+        markov_head_i8: *const c_void,
+        markov_scale: *const c_void,
+        markov_embed: *const c_void,
+        prev_tok: i32,
+        blk_vals: *mut c_void,
+        blk_ids: *mut c_void,
+        out_vals: *mut c_void,
+        out_ids: *mut c_void,
         vocab_local: i32,
         rank: i32,
         stream: CudaStream,
@@ -673,6 +749,7 @@ extern "C" {
         scale: f32,
         rope_dim: i32,
         rope_theta: f32,
+        rope_shift: i32,
         stream: CudaStream,
     );
 
@@ -689,6 +766,24 @@ extern "C" {
         d: i32,
         top_k: i32,
         scaling_factor: f32,
+        stream: CudaStream,
+    );
+
+    pub fn rad_cuda_moe_route_sqrtsoftplus_topp(
+        x: *const c_void,
+        gate_w: *const c_void,
+        gate_bias: *const c_void,
+        raw_scores: *mut c_void,
+        sel_scores: *mut c_void,
+        topk_ids: *mut c_void,
+        topk_weights: *mut c_void,
+        m: i32,
+        n_experts: i32,
+        d: i32,
+        top_k: i32,
+        scaling_factor: f32,
+        expert_top_p: f32,
+        keep_first_full: i32,
         stream: CudaStream,
     );
 
@@ -890,6 +985,28 @@ extern "C" {
         stream: CudaStream,
     );
 
+    pub fn rad_cuda_idx_score_topk512_range_f16(
+        q_idx: *const c_void,
+        k_cache: *const c_void,
+        w_idx: *const c_void,
+        scores_scratch: *mut c_void,
+        topk_out: *mut c_void,
+        cand_blks: *mut c_void,
+        cand_mode: i32,
+        cand_topk: i32,
+        row_begin: i32,
+        row_count: i32,
+        start_pos: i32,
+        d_start_pos: *const i32,
+        max_ctx: i32,
+        comp_ratio: i32,
+        n_comp_grid: i32,
+        score_stride: i32,
+        topk: i32,
+        stream: CudaStream,
+    );
+
+    #[allow(dead_code)]
     pub fn rad_cuda_idx_score_topk512_f16(
         q_idx: *const c_void,
         k_cache: *const c_void,
@@ -904,6 +1021,26 @@ extern "C" {
         n_comp_grid: i32,
         score_stride: i32,
         topk: i32,
+        stream: CudaStream,
+    );
+
+    pub fn rad_cuda_dspark_conf_base_streams(
+        streams: *const c_void,
+        pre_b: *const c_void,
+        cw: *const c_void,
+        out_base: *mut c_void,
+        m: i32,
+        d: i32,
+        stream: CudaStream,
+    );
+
+    #[allow(dead_code)]
+    pub fn rad_cuda_dspark_conf_base_f16(
+        hid: *const c_void,
+        cw: *const c_void,
+        out_base: *mut c_void,
+        m: i32,
+        d: i32,
         stream: CudaStream,
     );
 

@@ -351,7 +351,8 @@ void mqa_flash_mma_dspark_multi_f16_k(
     int sliding_window,
     float scale,
     int rope_dim,
-    float rope_theta
+    float rope_theta,
+    int rope_shift
 ) {
     int h0 = blockIdx.x * (16 * NH_BLK);
     int mr = blockIdx.y;
@@ -564,7 +565,9 @@ void mqa_flash_mma_dspark_multi_f16_k(
 
     int col_w = warp * 64;
     int rope_off = 512 - rope_dim;
-    int pos = q0 + (mr - u * blk);
+    int rp = q0 + rope_shift;
+    if (rp < 0) rp = 0;
+    int pos = rp + (mr - u * blk);
     float r_cs[8], r_sn[8];
     bool in_rope = (rope_dim > 0 && col_w + 64 > rope_off);
     if (in_rope) {
@@ -781,7 +784,7 @@ __global__ void mqa_attn_sink_dspark_multi_f16_k(
     const half* __restrict__ q, const half* __restrict__ k_cache, const half* __restrict__ kv_blk,
     const float* __restrict__ attn_sink, half* __restrict__ out, int n_heads, int blk,
     const int* __restrict__ d_slot_base, const int* __restrict__ d_pos0,
-    int slot_ctx, int raw_ring, int sliding_window, float scale, int rope_dim, float rope_theta
+    int slot_ctx, int raw_ring, int sliding_window, float scale, int rope_dim, float rope_theta, int rope_shift
 ) {
     int h0 = blockIdx.x * HB;
     int mr = blockIdx.y;
@@ -921,7 +924,9 @@ __global__ void mqa_attn_sink_dspark_multi_f16_k(
     bool do_inv_rope = (rope_dim > 0 && t >= rope_off2);
     float r_cs = 1.0f, r_sn = 0.0f;
     if (do_inv_rope) {
-        int pos = q0 + (mr - u * blk);
+        int rp = q0 + rope_shift;
+        if (rp < 0) rp = 0;
+        int pos = rp + (mr - u * blk);
         float ang = mm_yarn_angle(pos, t - rope_off2, rope_dim, rope_theta, 0);
         r_cs = __cosf(ang);
         r_sn = -__sinf(ang);
@@ -984,39 +989,39 @@ void rad_cuda_mqa_attn_sink_causal_multi_f16(
 void rad_cuda_mqa_attn_sink_dspark_multi_f16(
     const half* q, const half* k_cache, const half* kv_blk, const float* attn_sink,
     half* out, int n_users, int blk, int n_heads, const int* d_slot_base, const int* d_pos0,
-    int slot_ctx, int raw_ring, int sliding_window, float scale, int rope_dim, float rope_theta, cudaStream_t stream
+    int slot_ctx, int raw_ring, int sliding_window, float scale, int rope_dim, float rope_theta, int rope_shift, cudaStream_t stream
 ) {
     int total_m = n_users * blk;
     if ((n_heads % 32) == 0 && total_m >= 48) {
         mqa_flash_mma_dspark_multi_f16_k<2><<<dim3(n_heads / 32, total_m), 256, 0, stream>>>(
             q, k_cache, kv_blk, attn_sink, out, n_heads, blk, d_slot_base, d_pos0,
-            slot_ctx, raw_ring, sliding_window, scale, rope_dim, rope_theta
+            slot_ctx, raw_ring, sliding_window, scale, rope_dim, rope_theta, rope_shift
         );
         return;
     }
     if ((n_heads % 16) == 0 && total_m >= 4) {
         mqa_flash_mma_dspark_multi_f16_k<1><<<dim3(n_heads / 16, total_m), 256, 0, stream>>>(
             q, k_cache, kv_blk, attn_sink, out, n_heads, blk, d_slot_base, d_pos0,
-            slot_ctx, raw_ring, sliding_window, scale, rope_dim, rope_theta
+            slot_ctx, raw_ring, sliding_window, scale, rope_dim, rope_theta, rope_shift
         );
         return;
     }
     if ((n_heads % 4) == 0 && (n_heads / 8) * total_m < 48) {
         mqa_attn_sink_dspark_multi_f16_k<4><<<dim3(n_heads / 4, total_m), 256, 0, stream>>>(
             q, k_cache, kv_blk, attn_sink, out, n_heads, blk, d_slot_base, d_pos0,
-            slot_ctx, raw_ring, sliding_window, scale, rope_dim, rope_theta
+            slot_ctx, raw_ring, sliding_window, scale, rope_dim, rope_theta, rope_shift
         );
         return;
     }
     if ((n_heads % 8) == 0) {
         mqa_attn_sink_dspark_multi_f16_k<8><<<dim3(n_heads / 8, total_m), 256, 0, stream>>>(
             q, k_cache, kv_blk, attn_sink, out, n_heads, blk, d_slot_base, d_pos0,
-            slot_ctx, raw_ring, sliding_window, scale, rope_dim, rope_theta
+            slot_ctx, raw_ring, sliding_window, scale, rope_dim, rope_theta, rope_shift
         );
     } else {
         mqa_attn_sink_dspark_multi_f16_k<4><<<dim3(n_heads / 4, total_m), 256, 0, stream>>>(
             q, k_cache, kv_blk, attn_sink, out, n_heads, blk, d_slot_base, d_pos0,
-            slot_ctx, raw_ring, sliding_window, scale, rope_dim, rope_theta
+            slot_ctx, raw_ring, sliding_window, scale, rope_dim, rope_theta, rope_shift
         );
     }
 }

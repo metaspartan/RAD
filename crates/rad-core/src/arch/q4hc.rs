@@ -367,9 +367,9 @@ impl HcState {
         skip_f32_dst: bool,
     ) -> Result<bool> {
         let low_q_ptr = self.mix_buf.ptr;
-        let max_hc_b = if cfg!(target_os = "macos") { 16384 } else { 32 };
+        let hc_b_ok = if cfg!(target_os = "macos") { b >= 1 && b <= 16384 } else { (b >= 1 && b <= 32) || b == 48 || b == 64 };
         let mut dn_fused_done = false;
-        if dn_q && up_q && b >= 1 && b <= max_hc_b && self.hc_mult <= 4 && matches!(sub.down.fmt, LinearFormat::Q4_0 | LinearFormat::Q8_0) && matches!(sub.up.fmt, LinearFormat::Q4_0 | LinearFormat::Q8_0) && sub.down.bias.is_none() && sub.up.bias.is_none() {
+        if dn_q && up_q && hc_b_ok && self.hc_mult <= 4 && matches!(sub.down.fmt, LinearFormat::Q4_0 | LinearFormat::Q8_0) && matches!(sub.up.fmt, LinearFormat::Q4_0 | LinearFormat::Q8_0) && sub.down.bias.is_none() && sub.up.bias.is_none() {
             let inj_g_ptr = if sub.fused_inject { self.inject_g_buf.ptr as *mut f32 } else { std::ptr::null_mut() };
             let hm_arg = if sub.down.fmt == LinearFormat::Q8_0 { -(self.hc_mult as i32) } else { self.hc_mult as i32 };
             dn_fused_done = unsafe {
@@ -399,8 +399,8 @@ impl HcState {
             }
             let inj_g_ptr = if sub.fused_inject { self.inject_g_buf.ptr as *mut f32 } else { std::ptr::null_mut() };
             let use_sep_q = up_q && self.hc_mult <= 4 && sub.up.bias.is_none()
-                && ((b >= 1 && b <= max_hc_b && matches!(sub.up.fmt, LinearFormat::Q4_0 | LinearFormat::Q8_0))
-                    || (b > max_hc_b && self.hc_mult == 4 && matches!(sub.up.fmt, LinearFormat::Q4_0 | LinearFormat::Q8_0) && (self.n_embd & 63) == 0 && (sub.low_rank & 63) == 0));
+                && ((hc_b_ok && matches!(sub.up.fmt, LinearFormat::Q4_0 | LinearFormat::Q8_0))
+                    || (!hc_b_ok && b > 32 && self.hc_mult == 4 && matches!(sub.up.fmt, LinearFormat::Q4_0 | LinearFormat::Q8_0) && (self.n_embd & 63) == 0 && (sub.low_rank & 63) == 0));
             if use_sep_q {
                 up_in_q_ptr = low_q_ptr;
             }
@@ -421,8 +421,8 @@ impl HcState {
         }
         let mut up_col_done = false;
         let can_up_col = up_q && self.hc_mult <= 4 && sub.up.bias.is_none()
-            && ((b >= 1 && b <= max_hc_b && matches!(sub.up.fmt, LinearFormat::Q4_0 | LinearFormat::Q8_0))
-                || (b > max_hc_b && self.hc_mult == 4 && matches!(sub.up.fmt, LinearFormat::Q4_0 | LinearFormat::Q8_0) && (self.n_embd & 63) == 0 && (sub.low_rank & 63) == 0));
+            && ((hc_b_ok && matches!(sub.up.fmt, LinearFormat::Q4_0 | LinearFormat::Q8_0))
+                || (!hc_b_ok && b > 32 && self.hc_mult == 4 && matches!(sub.up.fmt, LinearFormat::Q4_0 | LinearFormat::Q8_0) && (self.n_embd & 63) == 0 && (sub.low_rank & 63) == 0));
         if can_up_col {
             let hm_arg = if sub.up.fmt == LinearFormat::Q8_0 { -(self.hc_mult as i32) } else { self.hc_mult as i32 };
             up_col_done = unsafe {
@@ -1350,8 +1350,25 @@ pub fn run_stacked_moe_routed(
     act_i: i32,
     xq_ready: bool,
 ) -> Result<()> {
+    run_stacked_moe_routed_topk(s, moe, sc, cfg, norm_buf, xq_buf, router_logits, out_buf, b, act_i, xq_ready, None)
+}
+
+pub fn run_stacked_moe_routed_topk(
+    s: HipStream,
+    moe: &StackedMoeFfn,
+    sc: &StackedMoeScratch,
+    cfg: &LlmConfig,
+    norm_buf: &DevBuf,
+    xq_buf: &DevBuf,
+    router_logits: &DevBuf,
+    out_buf: &DevBuf,
+    b: usize,
+    act_i: i32,
+    xq_ready: bool,
+    topk_override: Option<usize>,
+) -> Result<()> {
     let n_embd = cfg.n_embd as i32;
-    let topk = cfg.n_expert_used.min(moe.n_expert).max(1) as i32;
+    let topk = topk_override.unwrap_or(cfg.n_expert_used).min(moe.n_expert).max(1) as i32;
     let router_clobbers_xq = matches!(moe.router.fmt, LinearFormat::Q4_0 | LinearFormat::Q8_0);
     moe.router.matmul(
         s,
@@ -1399,6 +1416,13 @@ pub fn run_stacked_moe_routed(
             ) == 0;
         }
         if !fused_rg {
+            let norm_flag = if !cfg.moe_norm_topk {
+                0
+            } else if topk > cfg.n_expert_used as i32 && cfg.n_expert_used > 1 {
+                cfg.n_expert_used as i32
+            } else {
+                1
+            };
             ops_ext::rad_llm_moe_route_topk(
                 s,
                 router_logits.ptr as *const f32,
@@ -1409,7 +1433,7 @@ pub fn run_stacked_moe_routed(
                 topk,
                 b as i32,
                 cfg.moe_router_mode as i32,
-                if cfg.moe_norm_topk { 1 } else { 0 },
+                norm_flag,
                 cfg.moe_router_scale,
             );
         }

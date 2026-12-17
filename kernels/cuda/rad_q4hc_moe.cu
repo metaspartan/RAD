@@ -137,6 +137,24 @@ extern "C" __global__ void rad_llm_hc_group_rmsnorm_k(
     float* y = norm_buf + off;
     __shared__ float sm[8];
     float ss = 0.0f;
+    if ((n_embd & 3) == 0 && n_embd <= 4096) {
+        int n4 = n_embd >> 2;
+        const float4* x4 = reinterpret_cast<const float4*>(x);
+        const float4* w4 = reinterpret_cast<const float4*>(w);
+        float4* y4 = reinterpret_cast<float4*>(y);
+        float4 vr[4];
+        for (int k = 0, i = tid; i < n4; ++k, i += 256) {
+            float4 v = x4[i];
+            vr[k] = v;
+            ss = fmaf(v.x, v.x, fmaf(v.y, v.y, fmaf(v.z, v.z, fmaf(v.w, v.w, ss))));
+        }
+        float inv = rsqrtf(qm_block_sum256(ss, sm) / (float)n_embd + eps);
+        for (int k = 0, i = tid; i < n4; ++k, i += 256) {
+            float4 v = vr[k], wv = w4[i];
+            y4[i] = make_float4(v.x * inv * wv.x, v.y * inv * wv.y, v.z * inv * wv.z, v.w * inv * wv.w);
+        }
+        return;
+    }
     for (int i = tid; i < n_embd; i += 256) {
         float v = x[i];
         ss = fmaf(v, v, ss);
@@ -379,7 +397,8 @@ extern "C" __global__ void rad_llm_moe_route_topk_fast_k(
     const float* __restrict__ logits,
     int* __restrict__ d_itop,
     float* __restrict__ d_wtop,
-    int n_exp, int topk, int b_cnt, float scale)
+    int n_exp, int topk, int b_cnt, float scale,
+    float pf_tau, int pf_kmin, int norm_k)
 {
     int t = blockIdx.x;
     if (t >= b_cnt) return;
@@ -415,9 +434,23 @@ extern "C" __global__ void rad_llm_moe_route_topk_fast_k(
     if (lane == 0) {
         float m0 = sel_v[0];
         float ssum = 0.0f;
+        int nk = (norm_k > 0 && norm_k < topk) ? norm_k : topk;
         for (int k = 0; k < topk; ++k) {
             sel_v[k] = expf(sel_v[k] - m0);
-            ssum += sel_v[k];
+            if (k < nk) ssum += sel_v[k];
+        }
+        if (pf_tau > 0.0f && ssum > 0.0f) {
+            float thresh = pf_tau * ssum;
+            float ksum = 0.0f;
+            for (int k = 0; k < topk; ++k) {
+                if (k >= pf_kmin && sel_v[k] < thresh) {
+                    sel_i[k] = -1;
+                    sel_v[k] = 0.0f;
+                } else {
+                    ksum += sel_v[k];
+                }
+            }
+            ssum = ksum;
         }
         float inv = (ssum > 0.0f) ? (scale / ssum) : scale;
         size_t ob = (size_t)t * (size_t)topk;
@@ -1375,6 +1408,26 @@ extern "C" __global__ void rad_llm_ple_gate_val_k(
     float* gp = gv_out + off;
     __shared__ float sm[8];
     float acc = 0.0f;
+    if ((n_embd & 3) == 0) {
+        int n4 = n_embd >> 2;
+        const float4* k4 = reinterpret_cast<const float4*>(kp);
+        const float4* q4 = reinterpret_cast<const float4*>(qp);
+        const float4* v4 = reinterpret_cast<const float4*>(vp);
+        float4* g4 = reinterpret_cast<float4*>(gp);
+        for (int i = tid; i < n4; i += 256) {
+            float4 kv = k4[i], qv = q4[i];
+            acc = fmaf(kv.x, qv.x, fmaf(kv.y, qv.y, fmaf(kv.z, qv.z, fmaf(kv.w, qv.w, acc))));
+        }
+        float dot = qm_block_sum256(acc, sm) * rsqrtf((float)n_embd);
+        float mag = sqrtf(fmaxf(fabsf(dot), 1e-6f));
+        float sgn = (dot > 0.0f) ? 1.0f : ((dot < 0.0f) ? -1.0f : 0.0f);
+        float g = 1.0f / (1.0f + __expf(-(sgn * mag)));
+        for (int i = tid; i < n4; i += 256) {
+            float4 vv = v4[i];
+            g4[i] = make_float4(g * vv.x, g * vv.y, g * vv.z, g * vv.w);
+        }
+        return;
+    }
     for (int i = tid; i < n_embd; i += 256) acc = fmaf(kp[i], qp[i], acc);
     float dot = qm_block_sum256(acc, sm) * rsqrtf((float)n_embd);
     float mag = sqrtf(fmaxf(fabsf(dot), 1e-6f));
@@ -1503,7 +1556,21 @@ int rad_llm_hc_inject_scalars(void* s_v, float* streams, const float* delta, con
 int rad_llm_hc_inject(void* s_v, float* streams, const float* norm_buf, const float* delta, const float* inject_w, int n_embd, int hc_mult, int b) { rad_llm_hc_inject_k<<<dim3(b), dim3(256), 0, (cudaStream_t)s_v>>>(streams, norm_buf, delta, inject_w, n_embd, hc_mult, b, inject_w != nullptr ? 1 : 0); return 0; }
 int rad_llm_shared_gate(void* s_v, const float* norm_buf, const float* gate_w, float* proj_out, int n_embd, int b) { rad_llm_shared_gate_k<<<dim3(b), dim3(256), 0, (cudaStream_t)s_v>>>(norm_buf, gate_w, proj_out, n_embd, b); return 0; }
 int rad_llm_moe_route_topk(void* s_v, const float* logits, const float* bias, int* d_itop, float* d_wtop, int n_exp, int topk, int b, int use_sigmoid, int norm_topk, float scale) {
-    if (!use_sigmoid && norm_topk && !bias && n_exp <= 512 && topk <= 16) { rad_llm_moe_route_topk_fast_k<<<dim3(b), dim3(32), 0, (cudaStream_t)s_v>>>(logits, d_itop, d_wtop, n_exp, topk, b, scale); return 0; }
+    if (!use_sigmoid && norm_topk && !bias && n_exp <= 512 && topk <= 16) {
+        static float pf_tau = -1.0f;
+        static int pf_kmin = -1;
+        if (pf_tau < 0.0f) {
+            const char* et = getenv("RAD_PF_MOE_TAU");
+            pf_tau = (et && et[0]) ? strtof(et, nullptr) : 0.0f;
+            const char* ek = getenv("RAD_PF_MOE_KMIN");
+            pf_kmin = (ek && ek[0]) ? atoi(ek) : 4;
+            if (pf_kmin < 1) pf_kmin = 1;
+        }
+        float eff_tau = (b >= 2048 && pf_tau > 0.0f) ? pf_tau : 0.0f;
+        int nk = (norm_topk > 1 && norm_topk < topk) ? norm_topk : topk;
+        rad_llm_moe_route_topk_fast_k<<<dim3(b), dim3(32), 0, (cudaStream_t)s_v>>>(logits, d_itop, d_wtop, n_exp, topk, b, scale, eff_tau, pf_kmin, nk);
+        return 0;
+    }
     rad_llm_moe_route_topk_k<<<dim3(b), dim3(256), 0, (cudaStream_t)s_v>>>(logits, bias, d_itop, d_wtop, n_exp, topk, b, use_sigmoid, norm_topk, scale);
     return 0;
 }
@@ -1964,7 +2031,7 @@ __global__ void rad_llm_shared_gate_res_hc_inject_group_rmsnorm_q8_tok_k(
 }
 
 extern "C" {
-void rad_cu_bf16_allow(const void* p); int rad_cu_bf16_consume(const void* p); int rad_cu_bf16_no_delta(); void rad_cu_moe_slots_allow(const void* dst); const void* rad_cu_moe_slots_consume(const void* dst, int* topk_out);
+void rad_cu_bf16_allow(const void* p); int rad_cu_bf16_consume(const void* p); int rad_cu_bf16_no_delta(); int rad_cu_bf16_suppressed(); void rad_cu_moe_slots_allow(const void* dst); const void* rad_cu_moe_slots_consume(const void* dst, int* topk_out); void rad_llm_moe_overlap_sync(void* s_v);
 int rad_cuda_hc_inject_norm_fast2048(void*, float*, void*, const void*, int, const float*, const float*, void*, int8_t*, float*, int, float);
 int rad_cuda_shared_gate_hc_inject_norm_fast2048(void*, const float*, const float*, const void*, int, const float*, const void*, int, float*, void*, const float*, const float*, void*, int8_t*, float*, int, float);
 int rad_cuda_shared_gate_hc_inject_only_fast(void*, const float*, const float*, const void*, int, const float*, const void*, int, float*, const float*, int, int, int);
@@ -1984,6 +2051,7 @@ __global__ void rad_llm_shared_gate_res_hc_inject_group_rmsnorm_q8_k(const float
 }
 int rad_llm_shared_gate_res_hc_inject(void* s_v, const float* norm_buf, const float* gate_w, const float* sh_out, const float* moe_accum, float* streams, const float* inject_g, int n_embd, int hc_mult, int b) {
     if ((n_embd & 3) != 0 || hc_mult > 4) return 1;
+    rad_llm_moe_overlap_sync(s_v);
     int sh_bf = rad_cu_bf16_consume(sh_out), topk = 0; const void* sl = rad_cu_moe_slots_consume(moe_accum, &topk);
     if (sh_bf || sl != nullptr) return rad_cuda_shared_gate_hc_inject_only_fast(s_v, norm_buf, gate_w, sh_out, sh_bf, moe_accum, sl, topk, streams, inject_g, n_embd, hc_mult, b);
     rad_llm_shared_gate_res_hc_inject_k<<<dim3(b), dim3(256), 0, (cudaStream_t)s_v>>>(norm_buf, gate_w, sh_out, moe_accum, streams, inject_g, n_embd, hc_mult, b); return 0;
@@ -1993,7 +2061,7 @@ int rad_llm_hc_inject_group_rmsnorm_q8(void* s_v, float* streams, const float* d
     if (b >= 32 && hc_mult <= 4 && (n_embd & 31) == 0 && n_embd <= 4096) {
         int8_t* xi8 = nullptr; float* sx = nullptr; int nf16 = 0; cudaStreamCaptureStatus cstat = cudaStreamCaptureStatusNone;
         bool cap = (cudaStreamIsCapturing(s, &cstat) == cudaSuccess && cstat != cudaStreamCaptureStatusNone);
-        if (b >= 64 && write_q8 && q8_out != nullptr && !cap) {
+        if (b >= 64 && write_q8 && q8_out != nullptr && !cap && !rad_cu_bf16_no_delta() && !rad_cu_bf16_suppressed()) {
             rad_cu_alloc_xi8(q8_out, hc_mult * n_embd, b, &xi8, &sx);
             if (hc_mult == 4 && n_embd <= 2048 && (n_embd & 63) == 0) { nf16 = 1; rad_cu_set_hc_norm_f16(norm_buf); } else rad_cu_set_hc_norm_f16(nullptr);
         } else { rad_cu_invalidate_xi8(q8_out); rad_cu_set_hc_norm_f16(nullptr); }
@@ -2008,11 +2076,12 @@ int rad_llm_hc_inject_group_rmsnorm_q8(void* s_v, float* streams, const float* d
 }
 int rad_llm_shared_gate_res_hc_inject_group_rmsnorm_q8(void* s_v, const float* norm_in, const float* gate_w, const float* sh_out, const float* moe_accum, float* streams, const float* inject_g, const float* w_next, float* next_norm_buf, void* q8_out, int n_embd, int hc_mult, int b, float eps, int write_q8) {
     if ((n_embd & 3) != 0 || hc_mult > 4) return 1;
+    rad_llm_moe_overlap_sync(s_v);
     cudaStream_t s = (cudaStream_t)s_v; int sh_bf = rad_cu_bf16_consume(sh_out), topk = 0; const void* sl = rad_cu_moe_slots_consume(moe_accum, &topk);
     if (b >= 32 && (n_embd & 31) == 0 && n_embd <= 4096) {
         int8_t* xi8 = nullptr; float* sx = nullptr; int nf16 = 0; cudaStreamCaptureStatus cstat = cudaStreamCaptureStatusNone;
         bool cap = (cudaStreamIsCapturing(s, &cstat) == cudaSuccess && cstat != cudaStreamCaptureStatusNone);
-        if (b >= 64 && write_q8 && q8_out != nullptr && !cap) {
+        if (b >= 64 && write_q8 && q8_out != nullptr && !cap && !rad_cu_bf16_no_delta() && !rad_cu_bf16_suppressed()) {
             rad_cu_alloc_xi8(q8_out, hc_mult * n_embd, b, &xi8, &sx);
             if (hc_mult == 4 && n_embd <= 2048 && (n_embd & 63) == 0) { nf16 = 1; rad_cu_set_hc_norm_f16(next_norm_buf); } else rad_cu_set_hc_norm_f16(nullptr);
         } else { rad_cu_invalidate_xi8(q8_out); rad_cu_set_hc_norm_f16(nullptr); }

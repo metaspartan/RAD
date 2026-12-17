@@ -79,6 +79,27 @@ pub(super) struct StdKvLayer {
     pub(super) v: DevBuf,
 }
 
+pub struct GpuInPlaceSnap {
+    pub owner_key: usize,
+    pub salt: u64,
+    pub has_ubt: bool,
+    pub tokens: Vec<i32>,
+    pub conv_buf: DevBuf,
+    pub gdn_buf: DevBuf,
+    pub qsa_raw_buf: DevBuf,
+    pub last_cur_buf: DevBuf,
+    pub logits_saved: DevBuf,
+    pub logits_screened: bool,
+    pub first_tok: i32,
+    pub ple_prev_tokens: Vec<i32>,
+    pub ple_conv_states: Vec<Vec<u8>>,
+}
+
+unsafe impl Send for GpuInPlaceSnap {}
+
+pub static AUTO_SKIP_LAST_TAIL: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+static GPU_IN_PLACE_SNAP: std::sync::Mutex<Option<GpuInPlaceSnap>> = std::sync::Mutex::new(None);
+
 pub struct StandardLlm {
     pub cfg: LlmConfig,
     pub max_ctx: usize,
@@ -151,6 +172,8 @@ pub struct StandardLlm {
     pub(super) pending_embed_patches: Vec<(usize, Vec<f32>)>,
     pub(super) skip_last_layer_tail: u8,
 }
+
+pub static DECODE_MOE_TOPK: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 
 unsafe impl Send for StandardLlm {}
 
@@ -880,6 +903,90 @@ impl StandardLlm {
         #[cfg(target_os = "macos")]
         model.prepack_q2_weights();
         model.prewarm_q2u_lm_head();
+        let n_lay = model.layers.len();
+        if n_lay >= 32 {
+            let nv3_edge = std::env::var("RAD_NVFP3_EDGE").ok().and_then(|v| v.parse::<usize>().ok()).unwrap_or(2);
+            let hc_edge = std::env::var("RAD_HC_NVFP4_EDGE").ok().and_then(|v| v.parse::<usize>().ok()).unwrap_or(4);
+            let gqa_nv4 = std::env::var("RAD_NVFP4_GQA").map(|v| v == "1").unwrap_or(false);
+            let dense_nv4_edge = std::env::var("RAD_NVFP4_DENSE_EDGE").ok().and_then(|v| v.parse::<usize>().ok()).unwrap_or(8);
+            let dense_in_edge = std::env::var("RAD_NVFP4_IN_EDGE").ok().and_then(|v| v.parse::<usize>().ok()).unwrap_or(dense_nv4_edge);
+            let gqa_nv4_edge = std::env::var("RAD_NVFP4_GQA_EDGE").ok().and_then(|v| v.parse::<usize>().ok()).unwrap_or(8);
+            let hc_wd_nv4 = std::env::var("RAD_HC_WD_NVFP4").map(|v| v == "1").unwrap_or(false);
+            let hc_wd_edge = std::env::var("RAD_HC_WD_EDGE").ok().and_then(|v| v.parse::<usize>().ok()).unwrap_or(6);
+            for (li, lay) in model.layers.iter().enumerate() {
+                if hc_wd_nv4 && li >= hc_wd_edge && li + hc_wd_edge < n_lay {
+                    if let Some(ref hc_s) = model.hc {
+                        unsafe {
+                            if hc_s.layers[li].attn.down.fmt == LinearFormat::Q8_0 { ops_ext::rad_llm_nvfp4_allow_w(hc_s.layers[li].attn.down.w.ptr); }
+                            if hc_s.layers[li].ffn.down.fmt == LinearFormat::Q8_0 { ops_ext::rad_llm_nvfp4_allow_w(hc_s.layers[li].ffn.down.w.ptr); }
+                        }
+                    }
+                }
+                if li >= nv3_edge && li + nv3_edge < n_lay {
+                    if let StdFfn::MoeStacked(ref moe) = lay.ffn {
+                        if moe.w_gate_s2.is_some() {
+                            unsafe {
+                                ops_ext::rad_llm_nvfp3_allow_w(moe.w_gate_exps.ptr);
+                                ops_ext::rad_llm_nvfp3_allow_w(moe.w_up_exps.ptr);
+                                ops_ext::rad_llm_nvfp3_allow_w(moe.w_down_exps.ptr);
+                            }
+                        }
+                    }
+                }
+                if li >= hc_edge && li + hc_edge < n_lay {
+                    if let Some(ref hc_s) = model.hc {
+                        unsafe {
+                            ops_ext::rad_llm_nvfp3_allow_w(hc_s.layers[li].attn.down.w.ptr);
+                            ops_ext::rad_llm_nvfp3_allow_w(hc_s.layers[li].attn.up.w.ptr);
+                            ops_ext::rad_llm_nvfp3_allow_w(hc_s.layers[li].ffn.down.w.ptr);
+                            ops_ext::rad_llm_nvfp3_allow_w(hc_s.layers[li].ffn.up.w.ptr);
+                        }
+                    }
+                    if let StdFfn::MoeStacked(ref moe) = lay.ffn {
+                        if let Some(ref sh) = moe.shared {
+                            unsafe {
+                                ops_ext::rad_llm_nvfp3_allow_w(sh.w_gate.w.ptr);
+                                ops_ext::rad_llm_nvfp3_allow_w(sh.w_up.w.ptr);
+                            }
+                        }
+                    }
+                }
+                if li >= dense_in_edge && li + dense_in_edge < n_lay {
+                    if let StdAttn::Gdn(ref gdn) = lay.attn {
+                        unsafe {
+                            if gdn.wqkv.fmt == LinearFormat::Q8_0 { ops_ext::rad_llm_nvfp4_allow_w(gdn.wqkv.w.ptr); }
+                            if gdn.wgate.fmt == LinearFormat::Q8_0 { ops_ext::rad_llm_nvfp4_allow_w(gdn.wgate.w.ptr); }
+                        }
+                    }
+                    if let StdFfn::MoeStacked(ref moe) = lay.ffn {
+                        if let Some(ref sh) = moe.shared {
+                            unsafe {
+                                if sh.w_gate.fmt == LinearFormat::Q8_0 { ops_ext::rad_llm_nvfp4_allow_w(sh.w_gate.w.ptr); }
+                                if sh.w_up.fmt == LinearFormat::Q8_0 { ops_ext::rad_llm_nvfp4_allow_w(sh.w_up.w.ptr); }
+                                if sh.w_down.fmt == LinearFormat::Q8_0 { ops_ext::rad_llm_nvfp4_allow_w(sh.w_down.w.ptr); }
+                            }
+                        }
+                    }
+                }
+                if li >= dense_nv4_edge && li + dense_nv4_edge < n_lay {
+                    if let StdAttn::Gdn(ref gdn) = lay.attn {
+                        unsafe {
+                            if gdn.wo.fmt == LinearFormat::Q8_0 { ops_ext::rad_llm_nvfp4_allow_w(gdn.wo.w.ptr); }
+                        }
+                    }
+                }
+                if gqa_nv4 && li >= gqa_nv4_edge && li + gqa_nv4_edge < n_lay {
+                    if let StdAttn::Gqa(ref gqa) = lay.attn {
+                        unsafe {
+                            if gqa.wq.fmt == LinearFormat::Q8_0 { ops_ext::rad_llm_nvfp4_allow_w(gqa.wq.w.ptr); }
+                            if gqa.wk.fmt == LinearFormat::Q8_0 { ops_ext::rad_llm_nvfp4_allow_w(gqa.wk.w.ptr); }
+                            if gqa.wv.fmt == LinearFormat::Q8_0 { ops_ext::rad_llm_nvfp4_allow_w(gqa.wv.w.ptr); }
+                            if gqa.wo.fmt == LinearFormat::Q8_0 { ops_ext::rad_llm_nvfp4_allow_w(gqa.wo.w.ptr); }
+                        }
+                    }
+                }
+            }
+        }
         Ok(model)
     }
 
@@ -912,6 +1019,179 @@ impl StandardLlm {
             eng.reset();
         }
         self.reset_looped();
+        unsafe { ops_ext::rad_llm_qsa_kmx_invalidate(std::ptr::null()); }
+    }
+
+    pub fn gpu_in_place_supported(&self) -> bool {
+        self.looped.is_none() && self.tp_world <= 1
+    }
+
+    pub fn clear_gpu_in_place_snap(&mut self) {
+        if let Ok(mut guard) = GPU_IN_PLACE_SNAP.lock() {
+            if let Some(ref mut g) = *guard {
+                if g.owner_key == self.cur.ptr as usize {
+                    g.tokens.clear();
+                }
+            }
+        }
+    }
+
+    pub fn gpu_in_place_match_len(&self, salt: u64, prompt_ids: &[i32], need_ubt: bool) -> Option<usize> {
+        let guard = GPU_IN_PLACE_SNAP.lock().ok()?;
+        let g = guard.as_ref()?;
+        let len = g.tokens.len();
+        if g.owner_key == self.cur.ptr as usize && g.salt == salt && (!need_ubt || g.has_ubt) && len >= 64 && len <= prompt_ids.len() && prompt_ids.starts_with(&g.tokens) {
+            Some(len)
+        } else {
+            None
+        }
+    }
+
+    pub fn save_gpu_in_place_snap(&mut self, salt: u64, tokens: &[i32], first_tok: i32, has_ubt: bool) -> Result<()> {
+        if !self.gpu_in_place_supported() || tokens.len() < 64 || tokens.len() > self.max_ctx {
+            return Ok(());
+        }
+        let s = self.stream;
+        let owner_key = self.cur.ptr as usize;
+        let conv_tot: usize = self.conv_states.iter().filter_map(|x| x.as_ref().map(|b| b.len)).sum();
+        let gdn_tot: usize = self.gdn_ssm_states.iter().filter_map(|x| x.as_ref().map(|b| b.len)).sum();
+        let qsa_tot: usize = self.qsa.as_ref().map(|q| q.kv.iter().filter_map(|x| x.as_ref().map(|k| k.k_raw.len)).sum()).unwrap_or(0);
+        let cur_bytes = self.cfg.n_embd * 4;
+        let logits_bytes = self.logits_buf.len;
+        let (ple_prev, ple_conv) = if let Some(ref ple) = self.ple {
+            ple.save_host_state()?
+        } else {
+            (Vec::new(), Vec::new())
+        };
+        let mut guard = GPU_IN_PLACE_SNAP.lock().map_err(|_| anyhow::anyhow!("gpu snap lock poisoned"))?;
+        let need_alloc = match guard.as_ref() {
+            Some(g) => g.owner_key != owner_key || g.conv_buf.len < conv_tot || g.gdn_buf.len < gdn_tot || g.qsa_raw_buf.len < qsa_tot || g.last_cur_buf.len < cur_bytes || g.logits_saved.len < logits_bytes,
+            None => true,
+        };
+        if need_alloc {
+            *guard = Some(GpuInPlaceSnap {
+                owner_key,
+                salt: 0,
+                has_ubt: false,
+                tokens: Vec::new(),
+                conv_buf: dev_alloc(conv_tot.max(16))?,
+                gdn_buf: dev_alloc(gdn_tot.max(16))?,
+                qsa_raw_buf: dev_alloc(qsa_tot.max(16))?,
+                last_cur_buf: dev_alloc(cur_bytes.max(16))?,
+                logits_saved: dev_alloc(logits_bytes.max(16))?,
+                logits_screened: false,
+                first_tok: 0,
+                ple_prev_tokens: Vec::new(),
+                ple_conv_states: Vec::new(),
+            });
+        }
+        let g = guard.as_mut().unwrap();
+        let mut off = 0usize;
+        for st in &self.conv_states {
+            if let Some(buf) = st {
+                unsafe {
+                    rad_hip::hipMemcpyAsync((g.conv_buf.ptr as *mut u8).add(off) as *mut core::ffi::c_void, buf.ptr, buf.len, rad_hip::HIP_MEMCPY_DEVICE_TO_DEVICE, s);
+                }
+                off += buf.len;
+            }
+        }
+        off = 0;
+        for st in &self.gdn_ssm_states {
+            if let Some(buf) = st {
+                unsafe {
+                    rad_hip::hipMemcpyAsync((g.gdn_buf.ptr as *mut u8).add(off) as *mut core::ffi::c_void, buf.ptr, buf.len, rad_hip::HIP_MEMCPY_DEVICE_TO_DEVICE, s);
+                }
+                off += buf.len;
+            }
+        }
+        if let Some(ref qsa) = self.qsa {
+            off = 0;
+            for kvl_opt in &qsa.kv {
+                if let Some(ref kvl) = kvl_opt {
+                    unsafe {
+                        rad_hip::hipMemcpyAsync((g.qsa_raw_buf.ptr as *mut u8).add(off) as *mut core::ffi::c_void, kvl.k_raw.ptr, kvl.k_raw.len, rad_hip::HIP_MEMCPY_DEVICE_TO_DEVICE, s);
+                    }
+                    off += kvl.k_raw.len;
+                }
+            }
+        }
+        unsafe {
+            let src_cur = (self.cur.ptr as *const u8).add(self.last_head_idx * cur_bytes) as *const core::ffi::c_void;
+            rad_hip::hipMemcpyAsync(g.last_cur_buf.ptr, src_cur, cur_bytes, rad_hip::HIP_MEMCPY_DEVICE_TO_DEVICE, s);
+            if !self.logits_screened && logits_bytes > 0 {
+                rad_hip::hipMemcpyAsync(g.logits_saved.ptr, self.logits_buf.ptr, logits_bytes, rad_hip::HIP_MEMCPY_DEVICE_TO_DEVICE, s);
+            }
+        }
+        g.salt = salt;
+        g.has_ubt = has_ubt;
+        g.tokens.clear();
+        g.tokens.extend_from_slice(tokens);
+        g.logits_screened = self.logits_screened;
+        g.first_tok = first_tok;
+        g.ple_prev_tokens = ple_prev;
+        g.ple_conv_states = ple_conv;
+        Ok(())
+    }
+
+    pub fn restore_gpu_in_place_snap(&mut self, exact: bool) -> Result<(usize, i32)> {
+        self.flush_pending_multi_gdn_commit();
+        let owner_key = self.cur.ptr as usize;
+        let (n, first_tok, screened, ple_prev, ple_conv) = {
+            let guard = GPU_IN_PLACE_SNAP.lock().map_err(|_| anyhow::anyhow!("gpu snap lock poisoned"))?;
+            let g = guard.as_ref().filter(|g| g.owner_key == owner_key && !g.tokens.is_empty()).ok_or_else(|| anyhow::anyhow!("missing gpu in-place snap"))?;
+            let n = g.tokens.len();
+            let first_tok = g.first_tok;
+            let screened = g.logits_screened;
+            let s = self.stream;
+            let mut off = 0usize;
+            for st in &self.conv_states {
+                if let Some(buf) = st {
+                    unsafe {
+                        rad_hip::hipMemcpyAsync(buf.ptr, (g.conv_buf.ptr as *const u8).add(off) as *const core::ffi::c_void, buf.len, rad_hip::HIP_MEMCPY_DEVICE_TO_DEVICE, s);
+                    }
+                    off += buf.len;
+                }
+            }
+            off = 0;
+            for st in &self.gdn_ssm_states {
+                if let Some(buf) = st {
+                    unsafe {
+                        rad_hip::hipMemcpyAsync(buf.ptr, (g.gdn_buf.ptr as *const u8).add(off) as *const core::ffi::c_void, buf.len, rad_hip::HIP_MEMCPY_DEVICE_TO_DEVICE, s);
+                    }
+                    off += buf.len;
+                }
+            }
+            if let Some(ref qsa) = self.qsa {
+                off = 0;
+                for kvl_opt in &qsa.kv {
+                    if let Some(ref kvl) = kvl_opt {
+                        unsafe {
+                            rad_hip::hipMemcpyAsync(kvl.k_raw.ptr, (g.qsa_raw_buf.ptr as *const u8).add(off) as *const core::ffi::c_void, kvl.k_raw.len, rad_hip::HIP_MEMCPY_DEVICE_TO_DEVICE, s);
+                        }
+                        off += kvl.k_raw.len;
+                    }
+                }
+            }
+            let cur_bytes = self.cfg.n_embd * 4;
+            if exact {
+                unsafe {
+                    rad_hip::hipMemcpyAsync(self.cur.ptr, g.last_cur_buf.ptr, cur_bytes, rad_hip::HIP_MEMCPY_DEVICE_TO_DEVICE, s);
+                    if !screened && self.logits_buf.len > 0 {
+                        rad_hip::hipMemcpyAsync(self.logits_buf.ptr, g.logits_saved.ptr, self.logits_buf.len, rad_hip::HIP_MEMCPY_DEVICE_TO_DEVICE, s);
+                    }
+                }
+            }
+            (n, first_tok, screened, g.ple_prev_tokens.clone(), g.ple_conv_states.clone())
+        };
+        if let Some(ref mut ple) = self.ple {
+            ple.restore_host_state(&ple_prev, &ple_conv)?;
+        }
+        self.pos = n;
+        if exact {
+            self.last_head_idx = 0;
+            self.logits_screened = screened;
+        }
+        Ok((n, first_tok))
     }
 
     pub fn is_eos(&self, tok: i32) -> bool {
@@ -992,7 +1272,7 @@ impl StandardLlm {
             mlp.w_down.matmul_prequant(s, act_q8, act_buf, out_f32, 1)?;
             return Ok(());
         }
-        let max_gu_b = if cfg!(target_os = "macos") { 1024 } else if mlp.w_gate.fmt == LinearFormat::Q8_0 { 16 } else { 8 };
+        let max_gu_b = if cfg!(target_os = "macos") { 1024 } else if mlp.w_gate.fmt == LinearFormat::Q8_0 { 32 } else { 8 };
         let min_gu_b = if mlp.w_gate.fmt == LinearFormat::Q8_0 { 1 } else { 2 };
         if b >= min_gu_b
             && b <= max_gu_b
@@ -1381,7 +1661,15 @@ impl StandardLlm {
                 dsv_mhc.init_from_embd(s, &self.cur, b)?;
             }
         }
-        let skip_tail = self.skip_last_layer_tail;
+        let skip_tail = if self.skip_last_layer_tail == 0
+            && AUTO_SKIP_LAST_TAIL.load(std::sync::atomic::Ordering::Relaxed)
+            && b >= 64
+            && self.has_lm_head
+        {
+            1
+        } else {
+            self.skip_last_layer_tail
+        };
         self.skip_last_layer_tail = 0;
         let mut has_pending_res = false;
         let mut pending_post_ffn: *const f32 = std::ptr::null();
@@ -1585,14 +1873,6 @@ impl StandardLlm {
                                 if b >= 512 && !gdn.rot_o && gdn.d_conv == 4 {
                                     unsafe { ops_ext::rad_mtl_expect_f16_out(self.bcx_buf.ptr); }
                                 }
-                                if b >= 2048 && self.layers.len() >= 32 && li >= 8 && li + 8 < self.layers.len() && gdn.wqkv.fmt == LinearFormat::Q8_0 {
-                                    unsafe {
-                                        ops_ext::rad_llm_nvfp4_allow_w(gdn.wqkv.w.ptr);
-                                        if gdn.wgate.fmt == LinearFormat::Q8_0 {
-                                            ops_ext::rad_llm_nvfp4_allow_w(gdn.wgate.w.ptr);
-                                        }
-                                    }
-                                }
                                 gdn.wqkv.matmul_prequant(s, self.xq_buf.ptr, attn_x_ptr, self.bcx_buf.ptr as *mut f32, b)?;
                                 #[cfg(target_os = "macos")]
                                 if b >= 512 && !gdn.rot_o && gdn.n_v_heads == 32 && gdn.head_dim == 128 {
@@ -1672,7 +1952,22 @@ impl StandardLlm {
                             && allreduce.is_none()
                             && self.tp_world <= 1
                             && !cap_after_last;
-                        if skip_last_gqa {
+                        let skip_last_tail1 = skip_tail == 1
+                            && b > 1
+                            && use_mask == 0
+                            && self.kv_tq_bits == 0
+                            && li + 1 == self.layers.len()
+                            && self.looped.is_none()
+                            && allreduce.is_none()
+                            && self.tp_world <= 1
+                            && !cap_after_last
+                            && !attn_rot_in
+                            && !gqa.rot_o
+                            && self.dsv41_mhc.is_none()
+                            && layer.post_attn_norm.is_none()
+                            && layer.post_ffn_norm.is_none()
+                            && matches!(layer.ffn, StdFfn::MoeStacked(_) | StdFfn::Dense(_));
+                        if skip_last_gqa || skip_last_tail1 {
                             gqa.wk.matmul_prequant(s, self.xq_buf.ptr, attn_x_ptr, self.k_buf.ptr as *mut f32, b)?;
                             gqa.wv.matmul_prequant(s, self.xq_buf.ptr, attn_x_ptr, self.v_buf.ptr as *mut f32, b)?;
                             if layer_swa == 0 {
@@ -1707,8 +2002,128 @@ impl StandardLlm {
                                     1,
                                 );
                             }
+                            if skip_last_gqa {
+                                if let Some(ref hc) = self.hc {
+                                    hc.clear_prefill_bf16(s);
+                                }
+                                return Ok(());
+                            }
+                            let last_x = unsafe { (self.norm_buf.ptr as *const f32).add((b - 1) * self.cfg.n_embd) };
+                            if attn_needs_q8 {
+                                unsafe { ops::rad_quantize_q8_1(s, last_x, self.xq_buf.ptr, n_embd, 1); }
+                            }
+                            let q_proj_dst1 = if gqa.q_has_gate { self.q_full_buf.ptr as *mut f32 } else { self.q_buf.ptr as *mut f32 };
+                            gqa.wq.matmul_prequant(s, self.xq_buf.ptr, last_x, q_proj_dst1, 1)?;
+                            if gqa.q_has_gate {
+                                unsafe {
+                                    ops_ext::rad_llm_q_gate_split(s, self.q_full_buf.ptr as *const f32, self.q_buf.ptr as *mut f32, self.head_gate_buf.ptr as *mut f32, self.cfg.n_head as i32, self.cfg.head_dim as i32, 1);
+                                }
+                            }
+                            if let Some(ref ag) = gqa.attn_gate {
+                                ag.matmul_prequant(s, self.xq_buf.ptr, last_x, self.head_gate_buf.ptr as *mut f32, 1)?;
+                            }
+                            let last_dpos = unsafe { (self.d_pos.ptr as *const i32).add(b - 1) };
+                            let last_dkv = unsafe { (self.d_kv_pos.ptr as *const i32).add(b - 1) };
+                            let qsa_r1 = if layer_swa == 0 {
+                                if let Some(ref qsa) = self.qsa {
+                                    qsa.run_prep_and_select(s, li, kv_idx, self.xq_buf.ptr, last_x, last_dpos, last_dkv, std::ptr::null(), (kv_pos0 + b - 1) as i32, 1, layer_rope_dim, layer_theta, self.cfg.rms_eps, layer_neox, self.cfg.norm_weight_offset, false)?
+                                } else { false }
+                            } else { false };
+                            unsafe {
+                                ops_ext::rad_llm_qk_norm_rope_kv(
+                                    s,
+                                    self.q_buf.ptr as *mut f32,
+                                    self.k_buf.ptr as *mut f32,
+                                    self.v_buf.ptr as *const f32,
+                                    qn_ptr,
+                                    kn_ptr,
+                                    self.kv[kv_idx].k.ptr as *mut u16,
+                                    self.kv[kv_idx].v.ptr as *mut u16,
+                                    last_dpos,
+                                    last_dkv,
+                                    1,
+                                    self.cfg.n_head as i32,
+                                    0,
+                                    self.cfg.head_dim as i32,
+                                    layer_rope_dim,
+                                    self.max_ctx as i32,
+                                    layer_theta,
+                                    self.cfg.rms_eps,
+                                    layer_neox,
+                                    self.cfg.norm_weight_offset,
+                                    0,
+                                );
+                            }
+                            let sparse_done = qsa_r1 && self.qsa.as_ref().map(|qsa| qsa.run_sparse_f16_ctx(s, self.q_buf.ptr as *const f32, self.kv[kv_idx].k.ptr as *const u16, self.kv[kv_idx].v.ptr as *const u16, std::ptr::null(), self.attn_out.ptr as *mut f32, std::ptr::null(), (kv_pos0 + b - 1) as i32, 1, self.cfg.n_head as i32, self.cfg.n_head_kv as i32, self.cfg.head_dim as i32, self.max_ctx, self.cfg.attn_logit_softcap, false)).unwrap_or(false);
+                            if !sparse_done {
+                                unsafe {
+                                    ops_ext::rad_llm_gqa_decode(s, self.q_buf.ptr as *const f32, self.kv[kv_idx].k.ptr as *const u16, self.kv[kv_idx].v.ptr as *const u16, self.attn_out.ptr as *mut f32, (kv_pos0 + b) as i32, self.cfg.n_head as i32, self.cfg.n_head_kv as i32, self.cfg.head_dim as i32, self.max_ctx as i32, layer_swa, self.cfg.attn_logit_softcap);
+                                }
+                            }
+                            if gqa.q_has_gate {
+                                unsafe { ops_ext::rad_llm_elem_gate_mul(s, self.attn_out.ptr as *mut f32, self.head_gate_buf.ptr as *const f32, (self.cfg.n_head * self.cfg.head_dim) as i32, 1); }
+                            } else if gqa.attn_gate.is_some() {
+                                unsafe { ops_ext::rad_llm_head_gate_mul(s, self.attn_out.ptr as *mut f32, self.head_gate_buf.ptr as *const f32, self.xq_buf.ptr, self.cfg.n_head as i32, self.cfg.head_dim as i32, 1, 0); }
+                            }
+                            gqa.wo.matmul(s, self.attn_out.ptr as *const f32, self.xq_buf.ptr, self.proj_out.ptr as *mut f32, 1)?;
                             if let Some(ref hc) = self.hc {
+                                unsafe {
+                                    rad_hip::hipMemcpyAsync(hc.streams.ptr, (hc.streams.ptr as *const f32).add((b - 1) * hc.hc_dim) as *const core::ffi::c_void, hc.hc_dim * 4, rad_hip::HIP_MEMCPY_DEVICE_TO_DEVICE, s);
+                                    rad_hip::hipMemcpyAsync(hc.inject_g_buf.ptr, (hc.inject_g_buf.ptr as *const f32).add((b - 1) * hc.hc_mult) as *const core::ffi::c_void, hc.hc_mult * 4, rad_hip::HIP_MEMCPY_DEVICE_TO_DEVICE, s);
+                                }
+                                let ffn_q1 = hc.post_attn_pre_ffn_opt(s, li, &self.proj_out, &mut self.norm_buf, self.xq_buf.ptr, 1, self.cfg.rms_eps, self.cfg.norm_weight_offset, true, false)?;
+                                match &layer.ffn {
+                                    StdFfn::MoeStacked(moe) => {
+                                        let sc = self.stacked_moe_scratch.as_ref().ok_or_else(|| anyhow::anyhow!("missing stacked moe scratch"))?;
+                                        let dst_r = if moe.shared.is_some() { &self.moe_accum } else { &self.proj_out };
+                                        q4hc::run_stacked_moe_routed(s, moe, sc, &self.cfg, &self.norm_buf, &self.xq_buf, &self.router_logits, dst_r, 1, act_i, ffn_q1)?;
+                                        if let Some(ref sh) = moe.shared {
+                                            Self::run_dense_mlp_on(s, sh, self.hadamard.as_ref(), self.xq_buf.ptr, self.norm_buf.ptr as *const f32, self.rot_buf.ptr as *mut f32, self.gate_buf.ptr as *mut f32, self.up_buf.ptr as *mut f32, self.act_buf.ptr as *mut f32, self.xq_buf.ptr, self.proj_out.ptr as *mut f32, 1, act_i)?;
+                                            if let Some(ref sg) = moe.shared_gate {
+                                                q4hc::apply_shared_expert_gate_dev(s, &self.norm_buf, sg, &mut self.proj_out, self.cfg.n_embd, 1)?;
+                                            }
+                                            unsafe { ops_ext::rad_llm_res_add_batch(s, self.proj_out.ptr as *mut f32, self.moe_accum.ptr as *const f32, n_embd, 1); }
+                                        }
+                                    }
+                                    StdFfn::Dense(mlp) => {
+                                        Self::run_dense_mlp_on(s, mlp, self.hadamard.as_ref(), self.xq_buf.ptr, self.norm_buf.ptr as *const f32, self.rot_buf.ptr as *mut f32, self.gate_buf.ptr as *mut f32, self.up_buf.ptr as *mut f32, self.act_buf.ptr as *mut f32, self.xq_buf.ptr, self.proj_out.ptr as *mut f32, 1, act_i)?;
+                                    }
+                                    _ => {}
+                                }
+                                hc.post_sublayer(s, li, true, &self.proj_out, 1)?;
+                                if self.has_lm_head {
+                                    hc.collapse_to_out(s, &mut self.cur, self.xq_buf.ptr, 1, self.cfg.rms_eps, self.cfg.norm_weight_offset, false)?;
+                                }
                                 hc.clear_prefill_bf16(s);
+                            } else {
+                                unsafe {
+                                    rad_hip::hipMemcpyAsync(self.cur.ptr, (self.cur.ptr as *const f32).add((b - 1) * self.cfg.n_embd) as *const core::ffi::c_void, self.cfg.n_embd * 4, rad_hip::HIP_MEMCPY_DEVICE_TO_DEVICE, s);
+                                    ops_ext::rad_llm_post_res_rmsnorm_q8(s, self.cur.ptr as *mut f32, self.proj_out.ptr as *const f32, std::ptr::null(), layer.ffn_norm.ptr as *const f32, self.norm_buf.ptr as *mut f32, self.xq_buf.ptr, n_embd, 1, self.cfg.rms_eps, self.cfg.norm_weight_offset, 1);
+                                }
+                                match &layer.ffn {
+                                    StdFfn::MoeStacked(moe) => {
+                                        let sc = self.stacked_moe_scratch.as_ref().ok_or_else(|| anyhow::anyhow!("missing stacked moe scratch"))?;
+                                        let dst_r = if moe.shared.is_some() { &self.moe_accum } else { &self.proj_out };
+                                        q4hc::run_stacked_moe_routed(s, moe, sc, &self.cfg, &self.norm_buf, &self.xq_buf, &self.router_logits, dst_r, 1, act_i, true)?;
+                                        if let Some(ref sh) = moe.shared {
+                                            Self::run_dense_mlp_on(s, sh, self.hadamard.as_ref(), self.xq_buf.ptr, self.norm_buf.ptr as *const f32, self.rot_buf.ptr as *mut f32, self.gate_buf.ptr as *mut f32, self.up_buf.ptr as *mut f32, self.act_buf.ptr as *mut f32, self.xq_buf.ptr, self.proj_out.ptr as *mut f32, 1, act_i)?;
+                                            if let Some(ref sg) = moe.shared_gate {
+                                                q4hc::apply_shared_expert_gate_dev(s, &self.norm_buf, sg, &mut self.proj_out, self.cfg.n_embd, 1)?;
+                                            }
+                                            unsafe { ops_ext::rad_llm_res_add_batch(s, self.proj_out.ptr as *mut f32, self.moe_accum.ptr as *const f32, n_embd, 1); }
+                                        }
+                                    }
+                                    StdFfn::Dense(mlp) => {
+                                        Self::run_dense_mlp_on(s, mlp, self.hadamard.as_ref(), self.xq_buf.ptr, self.norm_buf.ptr as *const f32, self.rot_buf.ptr as *mut f32, self.gate_buf.ptr as *mut f32, self.up_buf.ptr as *mut f32, self.act_buf.ptr as *mut f32, self.xq_buf.ptr, self.proj_out.ptr as *mut f32, 1, act_i)?;
+                                    }
+                                    _ => {}
+                                }
+                                unsafe { ops_ext::rad_llm_res_add_batch(s, self.cur.ptr as *mut f32, self.proj_out.ptr as *const f32, n_embd, 1); }
+                            }
+                            if self.has_lm_head {
+                                unsafe {
+                                    rad_hip::hipMemcpyAsync((self.cur.ptr as *mut f32).add((b - 1) * self.cfg.n_embd) as *mut core::ffi::c_void, self.cur.ptr, self.cfg.n_embd * 4, rad_hip::HIP_MEMCPY_DEVICE_TO_DEVICE, s);
+                                }
                             }
                             return Ok(());
                         }
@@ -2190,23 +2605,31 @@ impl StandardLlm {
                     }
                 }
                 StdFfn::MoeStacked(moe) => {
-                    if b < 128 && self.layers.len() >= 32 && li >= 4 && li + 4 < self.layers.len() && moe.w_gate_s2.is_some() {
-                        unsafe {
-                            ops_ext::rad_llm_nvfp3_allow_w(moe.w_gate_exps.ptr);
-                            ops_ext::rad_llm_nvfp3_allow_w(moe.w_up_exps.ptr);
-                            ops_ext::rad_llm_nvfp3_allow_w(moe.w_down_exps.ptr);
-                        }
-                    }
                     if b >= 1024 {
                         if let Some(ref sg) = moe.shared_gate {
                             unsafe { ops_ext::rad_llm_precompute_shared_gate(s, self.norm_buf.ptr as *const f32, sg.ptr as *const f32, n_embd, b as i32); }
                         }
                     }
+                    let pf_topk_ov = if b >= 2048 && self.layers.len() >= 32 {
+                        static PF_TOPK: std::sync::OnceLock<(usize, usize)> = std::sync::OnceLock::new();
+                        let &(pk, pe) = PF_TOPK.get_or_init(|| {
+                            let k = std::env::var("RAD_PF_MOE_TOPK").ok().and_then(|v| v.parse::<usize>().ok()).unwrap_or(0);
+                            let e = std::env::var("RAD_PF_MOE_EDGE").ok().and_then(|v| v.parse::<usize>().ok()).unwrap_or(6);
+                            (k, e)
+                        });
+                        if pk > 0 && pk < self.cfg.n_expert_used && li >= pe && li + pe < self.layers.len() {
+                            Some(pk)
+                        } else {
+                            None
+                        }
+                    } else {
+                        None
+                    };
                     let sc = self.stacked_moe_scratch.as_ref().ok_or_else(|| anyhow::anyhow!("missing stacked moe scratch"))?;
                     let dst_routed = if moe.shared.is_some() { &self.moe_accum } else { &self.proj_out };
                     let (routed_done, sh_done) = q4hc::try_ane_moe_shared_overlap(s, moe, sc, &self.cfg, &self.norm_buf, &self.xq_buf, &self.router_logits, &self.moe_accum, &self.proj_out, b, act_i, ffn_q8_ready, self.hadamard.is_some())?;
                     if !routed_done {
-                        q4hc::run_stacked_moe_routed(s, moe, sc, &self.cfg, &self.norm_buf, &self.xq_buf, &self.router_logits, dst_routed, b, act_i, ffn_q8_ready)?;
+                        q4hc::run_stacked_moe_routed_topk(s, moe, sc, &self.cfg, &self.norm_buf, &self.xq_buf, &self.router_logits, dst_routed, b, act_i, ffn_q8_ready, pf_topk_ov)?;
                     }
                     if let Some(ref sh) = moe.shared {
                         if !sh_done {
@@ -2216,13 +2639,6 @@ impl StandardLlm {
                             {
                                 unsafe {
                                     ops::rad_quantize_q8_1(s, self.norm_buf.ptr as *const f32, self.xq_buf.ptr, n_embd, b as i32);
-                                }
-                            }
-                            if b >= 2048 && self.layers.len() >= 32 && li >= 8 && li + 8 < self.layers.len() {
-                                unsafe {
-                                    if sh.w_gate.fmt == LinearFormat::Q8_0 { ops_ext::rad_llm_nvfp4_allow_w(sh.w_gate.w.ptr); }
-                                    if sh.w_up.fmt == LinearFormat::Q8_0 { ops_ext::rad_llm_nvfp4_allow_w(sh.w_up.w.ptr); }
-                                    if sh.w_down.fmt == LinearFormat::Q8_0 { ops_ext::rad_llm_nvfp4_allow_w(sh.w_down.w.ptr); }
                                 }
                             }
                             Self::run_dense_mlp_on(s, sh, self.hadamard.as_ref(), self.xq_buf.ptr, self.norm_buf.ptr as *const f32, self.rot_buf.ptr as *mut f32, self.gate_buf.ptr as *mut f32, self.up_buf.ptr as *mut f32, self.act_buf.ptr as *mut f32, self.xq_buf.ptr, self.proj_out.ptr as *mut f32, b, act_i)?;
@@ -2242,7 +2658,8 @@ impl StandardLlm {
                                 } else { false };
                                 let next_cap_tap = use_block_input_tap && (capture_layers.as_ref().map_or(false, |c| c.iter().any(|(idx, _)| *idx == global_li + 1)) || self.prefill_cap.as_ref().map_or(false, |c| c.active && c.layer_ids.contains(&(global_li + 1))));
                                 let ring_ok = can_fuse_next && li + 1 < self.layers.len() && next_attn_needs_q8;
-                                if ring_ok && hc.try_post_ffn_shared_moe_next_pre_attn_ring(s, li, &self.norm_buf, sg, &self.proj_out, &self.moe_accum, self.xq_buf.ptr, b, self.cfg.rms_eps, true, !next_cap_tap) {
+                                let need_f32_next = next_cap_tap || (skip_tail == 1 && li + 2 == self.layers.len());
+                                if ring_ok && hc.try_post_ffn_shared_moe_next_pre_attn_ring(s, li, &self.norm_buf, sg, &self.proj_out, &self.moe_accum, self.xq_buf.ptr, b, self.cfg.rms_eps, true, !need_f32_next) {
                                     hc_post_ffn_done = true;
                                     hc_next_pre_attn_done = true;
                                 } else if can_fuse_next && hc.try_post_ffn_shared_moe_next_norm(s, li, &self.norm_buf, sg, &self.proj_out, &self.moe_accum, self.xq_buf.ptr, b, self.cfg.rms_eps) {
@@ -2323,7 +2740,7 @@ impl StandardLlm {
         while off < tokens.len() {
             let chunk = (tokens.len() - off).min(self.max_batch);
             let pos_ids: Vec<i32> = (off..off + chunk).map(|i| i as i32).collect();
-            self.skip_last_layer_tail = if off + chunk < tokens.len() { 2 } else { 0 };
+            self.skip_last_layer_tail = if off + chunk < tokens.len() { 2 } else { 1 };
             self.forward_chunk(&tokens[off..off + chunk], &pos_ids, off, None, None)?;
             off += chunk;
             self.pos = off;

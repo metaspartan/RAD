@@ -41,6 +41,7 @@ pub struct ServerState {
 pub struct ServeJob {
     pub prompt: String,
     pub images: Vec<Vec<u8>>,
+    pub prediction: Option<String>,
     pub max_tokens: usize,
     pub enable_thinking: bool,
     pub sampling: SamplingParams,
@@ -77,6 +78,7 @@ pub struct ChatReq {
     pub presence_penalty: Option<f32>,
     pub frequency_penalty: Option<f32>,
     pub seed: Option<u64>,
+    pub prediction: Option<Value>,
 }
 
 pub(crate) async fn health(State(st): State<Arc<ServerState>>) -> Json<Value> {
@@ -845,9 +847,30 @@ async fn chat_completions_inner(
     let req_id = format!("chatcmpl-rad-{}", REQ_COUNTER.fetch_add(1, Ordering::Relaxed));
     let created = now_unix();
 
+    let prediction = req.prediction.as_ref().and_then(|pv| {
+        if let Some(s) = pv.as_str() {
+            Some(s.to_string())
+        } else if let Some(c) = pv.get("content") {
+            if let Some(s) = c.as_str() {
+                Some(s.to_string())
+            } else if let Some(arr) = c.as_array() {
+                let mut acc = String::new();
+                for part in arr {
+                    if let Some(t) = part.get("text").and_then(|v| v.as_str()) {
+                        acc.push_str(t);
+                    }
+                }
+                if acc.is_empty() { None } else { Some(acc) }
+            } else {
+                None
+            }
+        } else {
+            None
+        }
+    });
     let (tx, mut rx) = mpsc::unbounded_channel();
     st.metrics.requests_queued.fetch_add(1, Ordering::Relaxed);
-    if st.job_tx.send(ServeJob { prompt, images, max_tokens, enable_thinking, sampling, tx }).is_err() {
+    if st.job_tx.send(ServeJob { prompt, images, prediction, max_tokens, enable_thinking, sampling, tx }).is_err() {
         st.metrics.requests_queued.fetch_sub(1, Ordering::Relaxed);
         return (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({"error": "engine closed"}))).into_response();
     }
@@ -1020,7 +1043,12 @@ async fn chat_completions_inner(
             }
         }
     }
-    let (reasoning, content, mut tool_calls) = split_think_and_dsml(&raw);
+    let (reasoning, content, mut tool_calls) = if enable_thinking && !raw.contains("</think>") {
+        let r = raw.trim().to_string();
+        (if r.is_empty() { None } else { Some(r) }, String::new(), Vec::new())
+    } else {
+        split_think_and_dsml(&raw)
+    };
     if !tool_calls.is_empty() {
         let active_blocked = if loop_repeats >= 2 { &blocked_sigs[..] } else { &[] };
         filter_dsv41_tool_calls(&mut tool_calls, active_blocked);

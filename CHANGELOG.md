@@ -2,6 +2,21 @@
 
 All notable changes to RAD are documented in this file.
 
+## [v0.89.0]
+
+### Added & Improved
+- **DeepSeek-V4.1-Flash-1214 (`rad-dsv41`, `rad-cuda`) EXL3 v3 (`mul1` Codebook), External 190 GB Engram Streaming & FP8 `sm_121` Prefill/Decode** (`crates/rad-dsv41/src/{engine,engram,mtp,multi,safetensors,sched,server,weights,main,cuda_ops}.rs`, `crates/rad-cuda/src/{comm,lib}.rs`, `kernels/cuda/{rad_exl3_mma,rad_exl3_prefill,rad_dsv41_dsa,rad_dsv41_fp8,rad_dsv41_mqa_multi,rad_dsv41_ops,rad_dsv41_router,rad_dsv41_vision,rad_rdma}.cu`):
+  - Added full EXL3 v3 (`mul1` codebook, including half-bit `2.5`/`3.5`/`4.5` and `2..6`-bit weights) decode, grouped MoE, and native `sm_121` FP8 Tensor Core (`QMMA.16832`) prefill support (`exl3_pfdense_fp8_k` including 6-bit `wq_b`, `exl3_moe_mma_grouped_m64/m96_fp8_k`, and fused `RAD_FUSE_W2_ACCUM=1` prefill accumulation).
+  - Added external 190 GB Engram shard streaming (`--engram-dir`, `--engram-host-rank`) with 64-thread `O_DIRECT` I/O pool, 1M-slot per-table RAM row cache, 8-thread parallel cache-hit `f16` decode, and chunk-ahead prefetching across TP=2 ranks.
+  - Fixed two root causes of `M >= 128` prefill logit corruption: FP16 `inv_h2` overflow (`448.0f / s_wmax[0] > 65504`) turning sparse SwiGLU zero rows into `NaN` in rowwise FP8 quantization (`rad_exl3_mma.cu`, `rad_exl3_prefill.cu`), and a `w2` double-WHT fallback bug in `exl3_moe_mma_grouped_m64_prerot_k` (`rad_exl3_mma.cu`). Verified bit-for-bit exact `M=1` vs `M=153` and `M=273` parity on TP=2.
+  - Aligned DSpark MTP drafter with DeepSeek-V4.1-1214 (`id == l` taps at layers `37, 38, 39` before attention, no Q unit-RMS norm, `pos_shift = 0`, exact 6-bit EXL3 draft `lm_head`, calibrated Spark TP=2 `chooseK` verify cost curve, and multi-user verify depths `k_ver = [6, 6, 4, 4]`), lifted adaptive OpenAI `prediction` Copy-Drafting to **`175.5 tok/s`**, and upgraded sampled speculative decoding (`T > 0`) to exact keyed Gumbel-Max coupling (`sample_from_dist` + `verify_coupled_gumbel_token`) enabling unbiased n-gram and copy-drafting at `T > 0` (`18/18` `rad-dsv41` unit tests passing including 200k-draw distribution & serial-exact coupling verification).
+  - Verified live on **2× NVIDIA DGX Spark (`TP=2`, dual-rail 200GbE ConnectX-7 RoCEv2, `262K` ctx, `DeepSeek-V4.1-Flash-1214-DERISKED-EXL3-v3-2.9bpw` + external 190 GB Engram + DSpark MTP + Vision)**:
+    - **Needle-in-a-Haystack (`8K / 32K / 128K`, up to `167,284` tokens @ 50% depth)**: **3/3 PASS** (`violet-harbor-7291`), plus clean post-250K (`249,029` tok) coherence (`17 * 23 = 391`) and uncensored technical generation (`58.8 tok/s`).
+    - **Prefill (`2K -> 250K`, cold `O_DIRECT` Engram)**: `1,948` (`4K`), `2,060` (`8K`), `2,110` (`16K`), `2,134` (`32K`), `2,121` (`64K`), `2,064` (`128K`), `1,976 tok/s` (`249K`, `gen = 58.4–65.3 tok/s` out of long context).
+    - **Decode**: Copy-Draft **`175.5 tok/s`**, Structured JSON **`91.9 tok/s`**, Code (`T=0`) **`64.8 tok/s`** (`71.7 tok/s` Rust ring), Prose `C=1..4` (`T=0.7`: `47.2 / 59.0 / 84.2 / 92.4 tok/s`, `T=0`: `45.7 / 93.7–100.5 tok/s`).
+- **Cross-Platform Qwen4-35B-A3B Kernel & Speculative Engine Upgrades** (`crates/rad-core/src/{arch/{q4hc,standard,standard_multi_spec,standard_tree},suffix_spec,ubtree}.rs`, `crates/rad-serve/src/std_worker.rs`, `kernels/cuda/{rad_cuda_moe_mma,rad_cuda_mxfp8,rad_cuda_nvfp4_moe,rad_cuda_opt,rad_ops_cuda,rad_q4hc_moe,rad_qsa,rad_qsa_fp8}.cu`, `kernels/rocm/{build.sh,build_win.ps1,rad_gqa256_fast,rad_llm,rad_q2u_lm,rad_q4_prefill,rad_qsa,rad_wmma_gemm}.hip`, `kernels/rocm/rad_rocm_arch.cuh`):
+  - Added Blackwell `sm_121a` MXFP8/NVFP4 MoE and FP8 QSA attention improvements, AMD RDNA3.5/RDNA4 (`gfx1151`/`gfx1201`) WMMA GEMM, GQA256, Q2U LM head, and Q4 prefill kernel optimizations, and scheduler/tree speculative decoding refinements.
+
 ## [v0.88.0]
 
 ### Added & Improved

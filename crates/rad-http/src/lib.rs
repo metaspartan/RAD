@@ -10,6 +10,7 @@ static REQ_ID_SEQ: AtomicU64 = AtomicU64::new(1);
 
 #[derive(Deserialize, Default)]
 pub struct ChatTemplateKwargs {
+    #[serde(alias = "thinking")]
     pub enable_thinking: Option<bool>,
     pub reasoning_effort: Option<Value>,
 }

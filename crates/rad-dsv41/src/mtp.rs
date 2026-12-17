@@ -1,10 +1,13 @@
 use anyhow::Result;
 use rad_cuda::comm::Tp2Comm;
-use rad_cuda::{CudaBuf, CudaFail};
+use rad_cuda::{CudaBuf, CudaFail, CudaPinnedBuf};
 use crate::config::DeepseekV41Config;
 use crate::engine::{MAX_BATCH, SW_TOTAL_RING};
 use crate::safetensors::SafetensorsIndex;
-use crate::weights::{load_f16_and_i8_row_shard, load_raw_buf_replicated, Exl3Linear, LayerWeights};
+use crate::weights::{
+    f16_to_f32, load_f16_and_i8_row_shard, load_f16_bytes_replicated_opt, load_raw_buf_replicated,
+    load_raw_bytes_replicated, Exl3Linear, LayerWeights,
+};
 
 pub struct MtpKvCache {
     pub k_cache: CudaBuf,
@@ -19,6 +22,9 @@ pub struct DsparkMtp {
     pub markov_head: CudaBuf,
     pub markov_head_i8: CudaBuf,
     pub markov_head_scale: CudaBuf,
+    pub conf_head: Option<CudaBuf>,
+    pub conf_mk_bias: Vec<f32>,
+    pub d_conf_base: CudaPinnedBuf,
     pub layers: Vec<LayerWeights>,
     pub kv_caches: Vec<MtpKvCache>,
     pub d_taps_f16: CudaBuf,
@@ -41,11 +47,59 @@ impl DsparkMtp {
         let main_norm = load_raw_buf_replicated(idx.as_deref_mut(), "mtp.0.main_norm.weight", comm)?;
         let main_proj = Exl3Linear::load_replicated(idx.as_deref_mut(), "mtp.0.main_proj", comm)?;
         let final_norm = load_raw_buf_replicated(idx.as_deref_mut(), &format!("mtp.{}.norm.weight", n_mtp - 1), comm)?;
-        let markov_embed = load_raw_buf_replicated(idx.as_deref_mut(), &format!("mtp.{}.markov_head.embed.weight", n_mtp - 1), comm)?;
+        let (emb_name, head_name) = if let Some(ref i) = idx {
+            let e0 = format!("mtp.{}.markov_head.embed.weight", n_mtp - 1);
+            let h0 = format!("mtp.{}.markov_head.head.weight", n_mtp - 1);
+            if i.contains(&e0) {
+                (e0, h0)
+            } else {
+                (
+                    format!("mtp.{}.markov_head.markov_w1.weight", n_mtp - 1),
+                    format!("mtp.{}.markov_head.markov_w2.weight", n_mtp - 1),
+                )
+            }
+        } else {
+            (String::new(), String::new())
+        };
+        let markov_embed_raw = load_raw_bytes_replicated(idx.as_deref_mut(), &emb_name, comm)?;
+        let mut markov_embed = CudaBuf::new(markov_embed_raw.len()).map_err(CudaFail)?;
+        markov_embed.copy_from(&markov_embed_raw, None).map_err(CudaFail)?;
         let m_rank = tc.dspark_markov_rank.max(1);
+        let d = tc.hidden_size;
+        let conf_name = format!("mtp.{}.confidence_head.proj.weight", n_mtp - 1);
+        let (conf_head, conf_mk_bias) = if let Some(cb) = load_f16_bytes_replicated_opt(idx.as_deref_mut(), &conf_name, comm)? {
+            if cb.len() >= d * 2 {
+                let mut buf = CudaBuf::new(d * 2).map_err(CudaFail)?;
+                buf.copy_from(&cb[..d * 2], None).map_err(CudaFail)?;
+                let mut mk_bias = Vec::new();
+                if cb.len() >= (d + m_rank) * 2 && markov_embed_raw.len() == tc.vocab_size * m_rank * 2 {
+                    let mut tail = vec![0.0f32; m_rank];
+                    for j in 0..m_rank {
+                        let off = (d + j) * 2;
+                        tail[j] = f16_to_f32(u16::from_le_bytes([cb[off], cb[off + 1]]));
+                    }
+                    mk_bias.resize(tc.vocab_size, 0.0f32);
+                    for v in 0..tc.vocab_size {
+                        let base = v * m_rank * 2;
+                        let mut acc = 0.0f32;
+                        for j in 0..m_rank {
+                            let u = u16::from_le_bytes([markov_embed_raw[base + j * 2], markov_embed_raw[base + j * 2 + 1]]);
+                            let w = f32::from_bits((u as u32) << 16);
+                            acc += w * tail[j];
+                        }
+                        mk_bias[v] = acc;
+                    }
+                }
+                (Some(buf), mk_bias)
+            } else {
+                (None, Vec::new())
+            }
+        } else {
+            (None, Vec::new())
+        };
         let (markov_head, markov_head_i8, markov_head_scale) = load_f16_and_i8_row_shard(
             idx.as_deref_mut(),
-            &format!("mtp.{}.markov_head.head.weight", n_mtp - 1),
+            &head_name,
             m_rank,
             comm,
         )?;
@@ -63,7 +117,6 @@ impl DsparkMtp {
                 k_cache: CudaBuf::new(SW_TOTAL_RING * tc.head_dim * 2).map_err(CudaFail)?,
             });
         }
-        let d = tc.hidden_size;
         let vocab_local = tc.vocab_size / comm.world_size();
         Ok(Self {
             main_norm,
@@ -73,6 +126,9 @@ impl DsparkMtp {
             markov_head,
             markov_head_i8,
             markov_head_scale,
+            conf_head,
+            conf_mk_bias,
+            d_conf_base: CudaPinnedBuf::new(64 * 4).map_err(CudaFail)?,
             layers,
             kv_caches,
             d_taps_f16: CudaBuf::new(MAX_BATCH * 3 * d * 2).map_err(CudaFail)?,
@@ -82,6 +138,78 @@ impl DsparkMtp {
             last_ctx_row: 0,
         })
     }
+}
+
+pub fn prediction_draft(pred_ids: &[i32], history: &[i32], anchor: i32, max_k: usize) -> Option<Vec<i32>> {
+    prediction_draft_cfg(pred_ids, history, anchor, max_k, 0)
+}
+
+pub fn prediction_draft_cfg(
+    pred_ids: &[i32],
+    history: &[i32],
+    anchor: i32,
+    max_k: usize,
+    last_acc: usize,
+) -> Option<Vec<i32>> {
+    if pred_ids.len() < 4 || max_k < 4 {
+        return None;
+    }
+    let n = history.len();
+    let mut best_pos: Option<usize> = None;
+    let mut best_len = 0usize;
+    for i in 0..pred_ids.len().saturating_sub(3) {
+        if pred_ids[i] != anchor {
+            continue;
+        }
+        let mut mlen = 1usize;
+        let max_back = 32usize.min(i).min(n);
+        while mlen <= max_back && pred_ids[i - mlen] == history[n - mlen] {
+            mlen += 1;
+        }
+        let min_req = if i == 0 { 1 } else { 2 };
+        if mlen >= min_req && mlen > best_len {
+            best_len = mlen;
+            best_pos = Some(i);
+            if mlen >= 16 {
+                break;
+            }
+        }
+    }
+    let pos = best_pos?;
+    let cap_k = if last_acc >= 32 {
+        max_k.min(64)
+    } else if last_acc >= 16 || best_len >= 8 {
+        max_k.min(32)
+    } else if last_acc >= 8 || best_len >= 4 {
+        max_k.min(24)
+    } else {
+        max_k.min(16)
+    };
+    let avail = (pred_ids.len() - pos).min(cap_k);
+    if avail < 4 {
+        return None;
+    }
+    let take = if avail >= 64 {
+        64
+    } else if avail >= 48 {
+        48
+    } else if avail >= 32 {
+        32
+    } else if avail >= 24 {
+        24
+    } else if avail >= 16 {
+        16
+    } else if avail >= 12 {
+        12
+    } else if avail >= 8 {
+        8
+    } else {
+        avail
+    };
+    let mut out = Vec::with_capacity(take);
+    out.push(anchor);
+    out.extend_from_slice(&pred_ids[(pos + 1)..(pos + take)]);
+    Some(out)
 }
 
 pub fn ngram_draft_cfg(history: &[i32], anchor: i32, max_k: usize, in_edit: bool) -> Option<Vec<i32>> {

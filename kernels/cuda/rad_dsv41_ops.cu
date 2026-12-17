@@ -141,18 +141,33 @@ __global__ void moe_weighted_sum_f16_k(
     }
 }
 
+__device__ __forceinline__ float4 ops_bf16x4_to_f4(uint2 u) {
+    float2 a = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&u.x));
+    float2 b = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&u.y));
+    return make_float4(a.x, a.y, b.x, b.y);
+}
+
+__device__ __forceinline__ uint2 ops_f4_to_bf16x4(float4 v) {
+    __nv_bfloat162 a = __floats2bfloat162_rn(v.x, v.y);
+    __nv_bfloat162 b = __floats2bfloat162_rn(v.z, v.w);
+    uint2 out;
+    out.x = *reinterpret_cast<const uint32_t*>(&a);
+    out.y = *reinterpret_cast<const uint32_t*>(&b);
+    return out;
+}
+
 __global__ void embed_to_mhc_f16_k(
     const __nv_bfloat16* __restrict__ table,
     const int* __restrict__ tok_ids,
-    float* __restrict__ streams,
+    __nv_bfloat16* __restrict__ streams,
     int D
 ) {
     int mr = blockIdx.y;
     int i = blockIdx.x * blockDim.x + threadIdx.x;
     if (i < D) {
         int tid = tok_ids[mr];
-        float v = __bfloat162float(table[(size_t)tid * D + i]);
-        float* sr = streams + (size_t)mr * 4 * D;
+        __nv_bfloat16 v = table[(size_t)tid * D + i];
+        __nv_bfloat16* sr = streams + (size_t)mr * 4 * D;
         sr[0 * D + i] = v;
         sr[1 * D + i] = v;
         sr[2 * D + i] = v;
@@ -223,15 +238,20 @@ __global__ void rms_norm_f32_bf16w_f16_k(
 }
 
 __global__ void mhc_collapse_mean_f16_k(
-    const float* __restrict__ streams,
+    const __nv_bfloat16* __restrict__ streams,
     float* __restrict__ out,
     int D
 ) {
     int mr = blockIdx.y;
     int i = blockIdx.x * blockDim.x + threadIdx.x;
     if (i < D) {
-        const float* sr = streams + (size_t)mr * 4 * D;
-        out[(size_t)mr * D + i] = 0.25f * (sr[0 * D + i] + sr[1 * D + i] + sr[2 * D + i] + sr[3 * D + i]);
+        const __nv_bfloat16* sr = streams + (size_t)mr * 4 * D;
+        out[(size_t)mr * D + i] = 0.25f * (
+            __bfloat162float(sr[0 * D + i]) +
+            __bfloat162float(sr[1 * D + i]) +
+            __bfloat162float(sr[2 * D + i]) +
+            __bfloat162float(sr[3 * D + i])
+        );
     }
 }
 
@@ -325,7 +345,7 @@ __global__ void rope_yarn_f16_k(
 }
 
 __global__ void mhc_sinkhorn_mix_f16_k(
-    float* __restrict__ streams,
+    __nv_bfloat16* __restrict__ streams,
     const half* __restrict__ branch_out,
     const half* __restrict__ peer_branch_out,
     const float* __restrict__ h_coeff,
@@ -382,11 +402,11 @@ __global__ void mhc_sinkhorn_mix_f16_k(
     int i4 = blockIdx.x * blockDim.x + t;
     int d4 = D >> 2;
     if (i4 < d4) {
-        float4* sr4 = reinterpret_cast<float4*>(streams + (size_t)mr * 4 * D);
-        float4 x0 = sr4[0 * d4 + i4];
-        float4 x1 = sr4[1 * d4 + i4];
-        float4 x2 = sr4[2 * d4 + i4];
-        float4 x3 = sr4[3 * d4 + i4];
+        uint2* sr4 = reinterpret_cast<uint2*>(streams + (size_t)mr * 4 * D);
+        float4 x0 = ops_bf16x4_to_f4(sr4[0 * d4 + i4]);
+        float4 x1 = ops_bf16x4_to_f4(sr4[1 * d4 + i4]);
+        float4 x2 = ops_bf16x4_to_f4(sr4[2 * d4 + i4]);
+        float4 x3 = ops_bf16x4_to_f4(sr4[3 * d4 + i4]);
         const half2* bo2 = reinterpret_cast<const half2*>(branch_out + (size_t)mr * D);
         float2 b0 = __half22float2(bo2[i4 * 2]);
         float2 b1 = __half22float2(bo2[i4 * 2 + 1]);
@@ -406,7 +426,7 @@ __global__ void mhc_sinkhorn_mix_f16_k(
             outv.y = m0 * x0.y + m1 * x1.y + m2 * x2.y + m3 * x3.y + sp * b0.y;
             outv.z = m0 * x0.z + m1 * x1.z + m2 * x2.z + m3 * x3.z + sp * b1.x;
             outv.w = m0 * x0.w + m1 * x1.w + m2 * x2.w + m3 * x3.w + sp * b1.y;
-            sr4[r * d4 + i4] = outv;
+            sr4[r * d4 + i4] = ops_f4_to_bf16x4(outv);
         }
     }
 }
@@ -1542,7 +1562,7 @@ void rad_cuda_moe_weighted_sum_f16(
 void rad_cuda_embed_to_mhc_f16(
     const __nv_bfloat16* table,
     const int* tok_ids,
-    float* streams,
+    __nv_bfloat16* streams,
     int M,
     int D,
     cudaStream_t stream
@@ -1564,7 +1584,7 @@ void rad_cuda_rms_norm_f32_bf16w_f16(
 }
 
 void rad_cuda_mhc_collapse_mean_f16(
-    const float* streams,
+    const __nv_bfloat16* streams,
     float* out,
     int M,
     int D,
@@ -1603,7 +1623,7 @@ void rad_cuda_rope_yarn_f16(
 }
 
 void rad_cuda_mhc_sinkhorn_mix_f16(
-    float* streams,
+    __nv_bfloat16* streams,
     const half* branch_out,
     const half* peer_branch_out,
     const float* h_coeff,
@@ -1623,15 +1643,15 @@ __global__ void mtp_add_proj_to_mhc_f32_k(
     const __nv_bfloat16* __restrict__ embed,
     const int* __restrict__ tok_ids,
     const half* __restrict__ proj,
-    float* __restrict__ streams,
+    __nv_bfloat16* __restrict__ streams,
     int D
 ) {
     int mr = blockIdx.y;
     int i = blockIdx.x * blockDim.x + threadIdx.x;
     if (i < D) {
         int tid = tok_ids[mr];
-        float v = __bfloat162float(embed[(size_t)tid * D + i]) + __half2float(proj[i]);
-        float* sr = streams + (size_t)mr * 4 * D;
+        __nv_bfloat16 v = __float2bfloat16(__bfloat162float(embed[(size_t)tid * D + i]) + __half2float(proj[i]));
+        __nv_bfloat16* sr = streams + (size_t)mr * 4 * D;
         sr[0 * D + i] = v;
         sr[1 * D + i] = v;
         sr[2 * D + i] = v;
@@ -1705,7 +1725,7 @@ void rad_cuda_csa2_compress_pair_f16(
 }
 
 __global__ void engram_gate_f32_k(
-    float* __restrict__ streams,
+    __nv_bfloat16* __restrict__ streams,
     const half* __restrict__ kv,
     const float* __restrict__ q_weight,
     const float* __restrict__ k_weight,
@@ -1715,7 +1735,7 @@ __global__ void engram_gate_f32_k(
     int r = blockIdx.x;
     int mr = blockIdx.y;
     int t = threadIdx.x;
-    float* sr = streams + ((size_t)mr * 4 + r) * D;
+    __nv_bfloat16* sr = streams + ((size_t)mr * 4 + r) * D;
     const half* kr = kv + ((size_t)mr * 5 + r) * D;
     const half* vr = kv + ((size_t)mr * 5 + 4) * D;
     const float* qw = q_weight + (size_t)r * D;
@@ -1724,7 +1744,7 @@ __global__ void engram_gate_f32_k(
     float qss = 0.0f;
     float kss = 0.0f;
     for (int i = t; i < D; i += blockDim.x) {
-        float qv = sr[i];
+        float qv = __bfloat162float(sr[i]);
         float kv_v = __half2float(kr[i]);
         qss = fmaf(qv, qv, qss);
         kss = fmaf(kv_v, kv_v, kss);
@@ -1760,7 +1780,7 @@ __global__ void engram_gate_f32_k(
 
     float dot = 0.0f;
     for (int i = t; i < D; i += blockDim.x) {
-        float qn = sr[i] * qinv * qw[i];
+        float qn = __bfloat162float(sr[i]) * qinv * qw[i];
         float kn = __half2float(kr[i]) * kinv * kw[i];
         dot = fmaf(qn, kn, dot);
     }
@@ -1779,12 +1799,12 @@ __global__ void engram_gate_f32_k(
     __syncthreads();
     float gate = sm_q[0];
     for (int i = t; i < D; i += blockDim.x) {
-        sr[i] += gate * __half2float(vr[i]);
+        sr[i] = __float2bfloat16(__bfloat162float(sr[i]) + gate * __half2float(vr[i]));
     }
 }
 
 void rad_cuda_engram_gate_f32(
-    float* streams,
+    __nv_bfloat16* streams,
     const half* kv,
     const float* q_weight,
     const float* k_weight,
@@ -1801,7 +1821,7 @@ void rad_cuda_mtp_add_proj_to_mhc_f32(
     const __nv_bfloat16* embed,
     const int* tok_ids,
     const half* proj,
-    float* streams,
+    __nv_bfloat16* streams,
     int M,
     int D,
     cudaStream_t stream
@@ -1811,7 +1831,7 @@ void rad_cuda_mtp_add_proj_to_mhc_f32(
 }
 
 __global__ void mhc_collapse_mean_to_f16_k(
-    const float* __restrict__ streams,
+    const __nv_bfloat16* __restrict__ streams,
     half* __restrict__ out,
     int D,
     int out_stride,
@@ -1820,15 +1840,20 @@ __global__ void mhc_collapse_mean_to_f16_k(
     int mr = blockIdx.y;
     int i = blockIdx.x * blockDim.x + threadIdx.x;
     if (i < D) {
-        const float* sr = streams + (size_t)mr * 4 * D;
-        float v = (0.25f / 16.0f) * (sr[0 * D + i] + sr[1 * D + i] + sr[2 * D + i] + sr[3 * D + i]);
+        const __nv_bfloat16* sr = streams + (size_t)mr * 4 * D;
+        float v = (0.25f / 16.0f) * (
+            __bfloat162float(sr[0 * D + i]) +
+            __bfloat162float(sr[1 * D + i]) +
+            __bfloat162float(sr[2 * D + i]) +
+            __bfloat162float(sr[3 * D + i])
+        );
         v = fmaxf(fminf(v, 65000.0f), -65000.0f);
         out[(size_t)mr * out_stride + out_col_off + i] = __float2half(v);
     }
 }
 
 void rad_cuda_mhc_collapse_mean_to_f16(
-    const float* streams,
+    const __nv_bfloat16* streams,
     half* out,
     int M,
     int D,
@@ -1838,6 +1863,58 @@ void rad_cuda_mhc_collapse_mean_to_f16(
 ) {
     dim3 grid((D + 255) / 256, M);
     mhc_collapse_mean_to_f16_k<<<grid, 256, 0, stream>>>(streams, out, D, out_stride, out_col_off);
+}
+
+__global__ __launch_bounds__(128)
+void rms_norm_unit_f16_k(
+    half* __restrict__ x,
+    int D,
+    float eps
+) {
+    int row = blockIdx.x;
+    int t = threadIdx.x;
+    int d4 = D >> 2;
+    uint2* xr = reinterpret_cast<uint2*>(x + (size_t)row * D);
+    float ss = 0.0f;
+    for (int i = t; i < d4; i += 128) {
+        uint2 q = xr[i];
+        float2 f0 = __half22float2(*reinterpret_cast<const half2*>(&q.x));
+        float2 f1 = __half22float2(*reinterpret_cast<const half2*>(&q.y));
+        ss = fmaf(f0.x, f0.x, fmaf(f0.y, f0.y, fmaf(f1.x, f1.x, fmaf(f1.y, f1.y, ss))));
+    }
+    int lane = t & 31;
+    int warp = t >> 5;
+    for (int m = 16; m > 0; m >>= 1) ss += __shfl_xor_sync(0xFFFFFFFFu, ss, m);
+    __shared__ float sm[4];
+    if (lane == 0) sm[warp] = ss;
+    __syncthreads();
+    if (warp == 0) {
+        float v = (lane < 4) ? sm[lane] : 0.0f;
+        v += __shfl_xor_sync(0xFFFFFFFFu, v, 2);
+        v += __shfl_xor_sync(0xFFFFFFFFu, v, 1);
+        if (lane == 0) sm[0] = rsqrtf(v / (float)D + eps);
+    }
+    __syncthreads();
+    float inv = sm[0];
+    for (int i = t; i < d4; i += 128) {
+        uint2 q = xr[i];
+        float2 f0 = __half22float2(*reinterpret_cast<const half2*>(&q.x));
+        float2 f1 = __half22float2(*reinterpret_cast<const half2*>(&q.y));
+        half2 h0 = __float22half2_rn(make_float2(f0.x * inv, f0.y * inv));
+        half2 h1 = __float22half2_rn(make_float2(f1.x * inv, f1.y * inv));
+        xr[i] = make_uint2(*reinterpret_cast<const uint32_t*>(&h0), *reinterpret_cast<const uint32_t*>(&h1));
+    }
+}
+
+void rad_cuda_rms_norm_unit_f16(
+    half* x,
+    int rows,
+    int D,
+    float eps,
+    cudaStream_t stream
+) {
+    if (rows <= 0) return;
+    rms_norm_unit_f16_k<<<rows, 128, 0, stream>>>(x, D, eps);
 }
 
 }

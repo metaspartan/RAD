@@ -75,6 +75,10 @@ struct Cli {
     rank: usize,
     #[arg(long)]
     tp_addr: Option<String>,
+    #[arg(long)]
+    expert_top_p: Option<f32>,
+    #[arg(long)]
+    engram_host_rank: Option<usize>,
 }
 
 fn run_bench_exl3(model_dir: &PathBuf, comm: &mut Tp2Comm) -> Result<()> {
@@ -243,6 +247,59 @@ fn worker_loop(eng: &mut Dsv41Engine, comm: &mut Tp2Comm) -> Result<()> {
                 comm.broadcast_i32_vec(&mut toks)?;
                 let _ = eng.step_batch_last_topk(&toks, comm)?;
             }
+            15 => {
+                let mut flat = Vec::new();
+                comm.broadcast_i32_vec(&mut flat)?;
+                let slot_ctx = flat[0] as usize;
+                let m = (flat.len() - 1) / 3;
+                let _ = eng.step_multi_topk(&flat[1..1 + m], &flat[1 + m..1 + 2 * m], &flat[1 + 2 * m..1 + 3 * m], slot_ctx, comm)?;
+            }
+            16 => {
+                let mut dargs = [0u32; 7];
+                comm.broadcast_u32_array(&mut dargs)?;
+                let params = engine::SamplingParams {
+                    temperature: f32::from_bits(dargs[2]),
+                    top_p: f32::from_bits(dargs[3]),
+                    top_k: dargs[4] as usize,
+                    ..Default::default()
+                };
+                let seed = (dargs[5] as u64) | ((dargs[6] as u64) << 32);
+                let _ = eng.draft_dspark_sampled(dargs[0] as i32, dargs[1] as usize, &params, seed, comm)?;
+            }
+            17 => {
+                let mut flat = Vec::new();
+                comm.broadcast_i32_vec(&mut flat)?;
+                let slot_ctx = flat[0] as usize;
+                let n_draft = flat[1] as usize;
+                let n = flat[2] as usize;
+                let anchors = &flat[3..3 + n];
+                let bases = &flat[3 + n..3 + 2 * n];
+                let poss = &flat[3 + 2 * n..3 + 3 * n];
+                let p_off = 3 + 3 * n;
+                let mut user_params = Vec::with_capacity(n);
+                let mut user_seeds = Vec::with_capacity(n);
+                for u in 0..n {
+                    let k = p_off + u * 5;
+                    user_params.push(engine::SamplingParams {
+                        temperature: f32::from_bits(flat[k] as u32),
+                        top_p: f32::from_bits(flat[k + 1] as u32),
+                        top_k: flat[k + 2] as usize,
+                        ..Default::default()
+                    });
+                    let lo = (flat[k + 3] as u32) as u64;
+                    let hi = (flat[k + 4] as u32) as u64;
+                    user_seeds.push(lo | (hi << 32));
+                }
+                let _ = eng.draft_dspark_multi_sampled(anchors, bases, poss, &user_params, &user_seeds, slot_ctx, n_draft, comm)?;
+            }
+            18 => {
+                let mut plan = Vec::new();
+                comm.broadcast_i32_vec(&mut plan)?;
+                eng.start_r1_engram_plan(&plan);
+            }
+            19 => {
+                eng.clear_r1_engram_plan();
+            }
             99 => break,
             _ => {}
         }
@@ -300,7 +357,12 @@ fn run_bench_layer(cli: &Cli, comm: &mut Tp2Comm) -> Result<()> {
     comm.broadcast_u32(&mut pcmd)?;
     eng.profile_step(eng.cfg.bos_token_id, comm)?;
 
-    let test_seq = vec![0i32, 1000, 2000, 3000];
+    let parity_m: usize = std::env::var("RAD_PARITY_M").ok().and_then(|s| s.parse().ok()).unwrap_or(4);
+    let test_seq: Vec<i32> = if parity_m == 4 {
+        vec![0i32, 1000, 2000, 3000]
+    } else {
+        (0..parity_m).map(|i| if i == 0 { 0 } else { 100 + ((i * 37) % 8000) as i32 }).collect()
+    };
     let mut r0 = 0u32;
     comm.broadcast_u32(&mut r0)?;
     eng.pos = 0;
@@ -316,11 +378,20 @@ fn run_bench_layer(cli: &Cli, comm: &mut Tp2Comm) -> Result<()> {
     comm.broadcast_u32(&mut r1)?;
     eng.pos = 0;
     let mut b_in = test_seq.clone();
-    let mut c2 = 2u32;
-    comm.broadcast_u32(&mut c2)?;
-    comm.broadcast_i32_vec(&mut b_in)?;
-    let batch_preds = eng.step_batch(&test_seq, comm)?;
-    println!("PARITY M=1 vs M=4: seq={seq_preds:?} batch={batch_preds:?} match={}", seq_preds == batch_preds);
+    if parity_m <= 64 {
+        let mut c2 = 2u32;
+        comm.broadcast_u32(&mut c2)?;
+        comm.broadcast_i32_vec(&mut b_in)?;
+        let batch_preds = eng.step_batch(&test_seq, comm)?;
+        println!("PARITY M=1 vs M={parity_m}: seq_last={:?} batch_last={:?} match={}", seq_preds.last(), batch_preds.last(), seq_preds == batch_preds);
+    } else {
+        let mut c2 = 6u32;
+        comm.broadcast_u32(&mut c2)?;
+        comm.broadcast_i32_vec(&mut b_in)?;
+        let batch_last = eng.step_batch_last(&test_seq, comm)?;
+        let seq_last = *seq_preds.last().unwrap();
+        println!("PARITY M=1 vs M={parity_m}: seq_last={seq_last} batch_last={batch_last} match={}", seq_last == batch_last);
+    }
 
     let mut quit = 99u32;
     let _ = comm.broadcast_u32(&mut quit);
@@ -631,6 +702,12 @@ fn run_serve(cli: &Cli, mut comm: Tp2Comm) -> Result<()> {
 
 fn main() -> Result<()> {
     let cli = Cli::parse();
+    if let Some(etp) = cli.expert_top_p {
+        std::env::set_var("RAD_DSV41_EXPERT_TOPP", format!("{etp}"));
+    }
+    if let Some(ehr) = cli.engram_host_rank {
+        std::env::set_var("RAD_ENGRAM_HOST_RANK", format!("{ehr}"));
+    }
     rad_cuda::set_device(0).map_err(CudaFail)?;
     let mut comm = match cli.tp_addr {
         Some(ref addr) => Tp2Comm::connect(cli.rank, addr)?,

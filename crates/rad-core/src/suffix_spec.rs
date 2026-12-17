@@ -4,7 +4,7 @@ const HASH_MUL: u64 = 0x9E37_79B9_7F4A_7C15;
 const BUCKET_SLOTS: usize = 8;
 const PROMPT_CONTEXT: usize = 3;
 const NUM_LEN_BUCKETS: usize = 11;
-pub const SUFFIX_MAX_K: usize = 64;
+pub const SUFFIX_MAX_K: usize = 160;
 pub const SUFFIX_DEFAULT_MAX_DEPTH: usize = 64;
 const STATS_HALF_LIFE: u64 = 1024;
 
@@ -162,7 +162,7 @@ impl SuffixCorpus {
             bucket_mask: num_buckets - 1,
             head: 0,
             doc_seq: 0,
-            max_depth: max_depth.clamp(2, 128),
+            max_depth: max_depth.clamp(2, 160),
         }
     }
 

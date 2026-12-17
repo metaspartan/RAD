@@ -1057,6 +1057,7 @@ __global__ void cu_qsa_gqa8_mma_dh256_k(
 
 __global__ void cu_moe_slot_reduce_f16_k(
     const __half* __restrict__ slots_f16,
+    const float* __restrict__ d_wtop,
     float* __restrict__ out_f32,
     int n_embd, int topk, int b_cnt)
 {
@@ -1067,6 +1068,7 @@ __global__ void cu_moe_slot_reduce_f16_k(
     float s0 = 0.0f, s1 = 0.0f, s2 = 0.0f, s3 = 0.0f;
     size_t base_p = (size_t)tok * (size_t)topk;
     for (int k = 0; k < topk; ++k) {
+        if (d_wtop != nullptr && d_wtop[base_p + (size_t)k] == 0.0f) continue;
         uint2 v = reinterpret_cast<const uint2*>(slots_f16 + (base_p + (size_t)k) * (size_t)n_embd)[idx4];
         const __half2* h = reinterpret_cast<const __half2*>(&v);
         float2 f0 = __half22float2(h[0]);
@@ -1074,6 +1076,47 @@ __global__ void cu_moe_slot_reduce_f16_k(
         s0 += f0.x; s1 += f0.y; s2 += f1.x; s3 += f1.y;
     }
     reinterpret_cast<float4*>(out_f32 + (size_t)tok * (size_t)n_embd)[idx4] = make_float4(s0, s1, s2, s3);
+}
+
+__global__ void cu_ple_conv_add_par_f4_k(
+    const float* __restrict__ gv,
+    const float* __restrict__ gv_normed,
+    const float* __restrict__ conv_w,
+    const float* __restrict__ conv_state,
+    float* __restrict__ streams,
+    int hc_dim, int b_cnt)
+{
+    int c4 = blockIdx.x * blockDim.x + threadIdx.x;
+    int n4 = hc_dim >> 2;
+    int t0 = blockIdx.y * 16;
+    if (c4 >= n4 || t0 >= b_cnt) return;
+    int c = c4 << 2;
+    const float4* cw4 = reinterpret_cast<const float4*>(conv_w + (size_t)c * 4u);
+    float4 w0 = cw4[0], w1 = cw4[1], w2 = cw4[2], w3 = cw4[3];
+    const float4* gn4 = reinterpret_cast<const float4*>(gv_normed);
+    const float4* gv4 = reinterpret_cast<const float4*>(gv);
+    const float4* cs4 = reinterpret_cast<const float4*>(conv_state);
+    float4* st4 = reinterpret_cast<float4*>(streams);
+    float4 v0 = (t0 >= 3) ? gn4[(size_t)(t0 - 3) * n4 + c4] : cs4[(size_t)t0 * n4 + c4];
+    float4 v1 = (t0 >= 2) ? gn4[(size_t)(t0 - 2) * n4 + c4] : cs4[(size_t)(t0 + 1) * n4 + c4];
+    float4 v2 = (t0 >= 1) ? gn4[(size_t)(t0 - 1) * n4 + c4] : cs4[(size_t)(t0 + 2) * n4 + c4];
+    int tend = min(t0 + 16, b_cnt);
+    for (int t = t0; t < tend; ++t) {
+        size_t idx = (size_t)t * n4 + c4;
+        float4 v3 = gn4[idx];
+        float a0 = fmaf(v3.x, w0.w, fmaf(v2.x, w0.z, fmaf(v1.x, w0.y, v0.x * w0.x)));
+        float a1 = fmaf(v3.y, w1.w, fmaf(v2.y, w1.z, fmaf(v1.y, w1.y, v0.y * w1.x)));
+        float a2 = fmaf(v3.z, w2.w, fmaf(v2.z, w2.z, fmaf(v1.z, w2.y, v0.z * w2.x)));
+        float a3 = fmaf(v3.w, w3.w, fmaf(v2.w, w3.z, fmaf(v1.w, w3.y, v0.w * w3.x)));
+        float4 g = gv4[idx];
+        float4 s = st4[idx];
+        st4[idx] = make_float4(
+            s.x + g.x + a0 / (1.0f + __expf(-a0)),
+            s.y + g.y + a1 / (1.0f + __expf(-a1)),
+            s.z + g.z + a2 / (1.0f + __expf(-a2)),
+            s.w + g.w + a3 / (1.0f + __expf(-a3)));
+        v0 = v1; v1 = v2; v2 = v3;
+    }
 }
 
 __global__ void cu_ple_conv_add_par_k(
@@ -1517,10 +1560,14 @@ __half* rad_cuda_moe_get_slots_f16(void* s_v, int total_pairs, int n_embd, int t
     return (g_cu_moe_slots_cap >= need) ? g_cu_moe_slots_f16 : nullptr;
 }
 
-void rad_cuda_moe_slot_reduce_f16(void* s_v, const __half* slots_f16, float* out_f32, int n_embd, int topk, int b_cnt) {
+void rad_cuda_moe_slot_reduce_f16_w(void* s_v, const __half* slots_f16, const float* d_wtop, float* out_f32, int n_embd, int topk, int b_cnt) {
     int n4 = n_embd >> 2;
     cu_moe_slot_reduce_f16_k<<<dim3((n4 + 255) / 256, b_cnt), dim3(256), 0, (cudaStream_t)s_v>>>(
-        slots_f16, out_f32, n_embd, topk, b_cnt);
+        slots_f16, d_wtop, out_f32, n_embd, topk, b_cnt);
+}
+
+void rad_cuda_moe_slot_reduce_f16(void* s_v, const __half* slots_f16, float* out_f32, int n_embd, int topk, int b_cnt) {
+    rad_cuda_moe_slot_reduce_f16_w(s_v, slots_f16, nullptr, out_f32, n_embd, topk, b_cnt);
 }
 
 int rad_cuda_moe_gu_act_wmma_q4_0(
@@ -2061,8 +2108,13 @@ int rad_cuda_ple_conv_add_par(
 {
     cudaStream_t s = (cudaStream_t)s_v;
     int hist = (kern - 1) * dil;
-    cu_ple_conv_add_par_k<<<dim3((hc_dim + 255) / 256, (b + 15) / 16), dim3(256), 0, s>>>(
-        gv, gv_normed, conv_w, conv_state, streams, hc_dim, kern, dil, b);
+    if (kern == 4 && dil == 1 && (hc_dim & 3) == 0) {
+        cu_ple_conv_add_par_f4_k<<<dim3(((hc_dim >> 2) + 255) / 256, (b + 15) / 16), dim3(256), 0, s>>>(
+            gv, gv_normed, conv_w, conv_state, streams, hc_dim, b);
+    } else {
+        cu_ple_conv_add_par_k<<<dim3((hc_dim + 255) / 256, (b + 15) / 16), dim3(256), 0, s>>>(
+            gv, gv_normed, conv_w, conv_state, streams, hc_dim, kern, dil, b);
+    }
     cu_ple_conv_state_k<<<dim3((hc_dim + 255) / 256), dim3(256), 0, s>>>(
         gv_normed, conv_state, hc_dim, hist, b);
     return 0;

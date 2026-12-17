@@ -299,6 +299,97 @@ __global__ __launch_bounds__(256, 4) void rad_q2u_screen_wmma_k(
     int col = lane & 15;
     int half = lane >> 4;
 
+#if RAD_ROCM_IS_GFX11
+    int src_a = rad_gfx11_src_a(col);
+    int t_load = (src_a < NT) ? src_a : 0;
+    const int32_t* xq_row = xq128 + (size_t)t_load * (size_t)k_chunks * 32u;
+
+    float acc[8] = {0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
+
+    size_t nb_chunk_base = (size_t)nb * (size_t)k_chunks;
+    const uint4* q_ptr_lo = q2_q + (nb_chunk_base * 8u + (size_t)wid) * 32u + col;
+    const uint4* q_ptr_hi = q_ptr_lo + 16;
+    const __half* d_ptr = q2_d + nb_chunk_base * 128u + (size_t)wid * 16u + col;
+
+    uint4 qv_lo_cur = q_ptr_lo[0];
+    uint4 qv_hi_cur = q_ptr_hi[0];
+    __half dh_cur = d_ptr[0];
+
+    for (int kb = 0; kb < k_chunks; ++kb) {
+        uint4 qv_lo_nxt = (kb + 1 < k_chunks) ? q_ptr_lo[(size_t)(kb + 1) * 256u] : make_uint4(0u, 0u, 0u, 0u);
+        uint4 qv_hi_nxt = (kb + 1 < k_chunks) ? q_ptr_hi[(size_t)(kb + 1) * 256u] : make_uint4(0u, 0u, 0u, 0u);
+        __half dh_nxt = (kb + 1 < k_chunks) ? d_ptr[(size_t)(kb + 1) * 128u] : __float2half(0.0f);
+
+        wmma_i8_v ci = {0, 0, 0, 0, 0, 0, 0, 0};
+        const int32_t* xk = xq_row + (size_t)kb * 32u;
+        uint32_t pl0 = qv_lo_cur.x, pl1 = qv_lo_cur.y, pl2 = qv_lo_cur.z, pl3 = qv_lo_cur.w;
+        uint32_t ph0 = qv_hi_cur.x, ph1 = qv_hi_cur.y, ph2 = qv_hi_cur.z, ph3 = qv_hi_cur.w;
+
+        {
+            wmma_i4_v bf = {(int32_t)(pl0 & 0x03030303u), (int32_t)(pl1 & 0x03030303u), (int32_t)(ph0 & 0x03030303u), (int32_t)(ph1 & 0x03030303u)};
+            wmma_i4_v af = {xk[0], xk[1], xk[2], xk[3]};
+            ci = rad_wmma_i32_16x16x16_iu8_gfx11<true, false>(af, bf, ci);
+        }
+        {
+            wmma_i4_v bf = {(int32_t)((pl0 >> 2) & 0x03030303u), (int32_t)((pl1 >> 2) & 0x03030303u), (int32_t)((ph0 >> 2) & 0x03030303u), (int32_t)((ph1 >> 2) & 0x03030303u)};
+            wmma_i4_v af = {xk[4], xk[5], xk[6], xk[7]};
+            ci = rad_wmma_i32_16x16x16_iu8_gfx11<true, false>(af, bf, ci);
+        }
+        {
+            wmma_i4_v bf = {(int32_t)((pl0 >> 4) & 0x03030303u), (int32_t)((pl1 >> 4) & 0x03030303u), (int32_t)((ph0 >> 4) & 0x03030303u), (int32_t)((ph1 >> 4) & 0x03030303u)};
+            wmma_i4_v af = {xk[8], xk[9], xk[10], xk[11]};
+            ci = rad_wmma_i32_16x16x16_iu8_gfx11<true, false>(af, bf, ci);
+        }
+        {
+            wmma_i4_v bf = {(int32_t)((pl0 >> 6) & 0x03030303u), (int32_t)((pl1 >> 6) & 0x03030303u), (int32_t)((ph0 >> 6) & 0x03030303u), (int32_t)((ph1 >> 6) & 0x03030303u)};
+            wmma_i4_v af = {xk[12], xk[13], xk[14], xk[15]};
+            ci = rad_wmma_i32_16x16x16_iu8_gfx11<true, false>(af, bf, ci);
+        }
+        {
+            wmma_i4_v bf = {(int32_t)(pl2 & 0x03030303u), (int32_t)(pl3 & 0x03030303u), (int32_t)(ph2 & 0x03030303u), (int32_t)(ph3 & 0x03030303u)};
+            wmma_i4_v af = {xk[16], xk[17], xk[18], xk[19]};
+            ci = rad_wmma_i32_16x16x16_iu8_gfx11<true, false>(af, bf, ci);
+        }
+        {
+            wmma_i4_v bf = {(int32_t)((pl2 >> 2) & 0x03030303u), (int32_t)((pl3 >> 2) & 0x03030303u), (int32_t)((ph2 >> 2) & 0x03030303u), (int32_t)((ph3 >> 2) & 0x03030303u)};
+            wmma_i4_v af = {xk[20], xk[21], xk[22], xk[23]};
+            ci = rad_wmma_i32_16x16x16_iu8_gfx11<true, false>(af, bf, ci);
+        }
+        {
+            wmma_i4_v bf = {(int32_t)((pl2 >> 4) & 0x03030303u), (int32_t)((pl3 >> 4) & 0x03030303u), (int32_t)((ph2 >> 4) & 0x03030303u), (int32_t)((ph3 >> 4) & 0x03030303u)};
+            wmma_i4_v af = {xk[24], xk[25], xk[26], xk[27]};
+            ci = rad_wmma_i32_16x16x16_iu8_gfx11<true, false>(af, bf, ci);
+        }
+        {
+            wmma_i4_v bf = {(int32_t)((pl2 >> 6) & 0x03030303u), (int32_t)((pl3 >> 6) & 0x03030303u), (int32_t)((ph2 >> 6) & 0x03030303u), (int32_t)((ph3 >> 6) & 0x03030303u)};
+            wmma_i4_v af = {xk[28], xk[29], xk[30], xk[31]};
+            ci = rad_wmma_i32_16x16x16_iu8_gfx11<true, false>(af, bf, ci);
+        }
+
+        float dw = __half2float(dh_cur);
+        if constexpr (NT <= 8) {
+            if (half == 0) {
+#pragma unroll
+                for (int i = 0; i < NT; ++i) {
+                    size_t sid = (size_t)i * (size_t)k_chunks + (size_t)kb;
+                    acc[i] = fmaf(dw * xd128[sid], (float)ci[i] - x15_128[sid], acc[i]);
+                }
+            }
+        } else {
+#pragma unroll
+            for (int i = 0; i < 8; ++i) {
+                int lt = half * 8 + i;
+                if (lt < NT) {
+                    size_t sid = (size_t)lt * (size_t)k_chunks + (size_t)kb;
+                    acc[i] = fmaf(dw * xd128[sid], (float)ci[i] - x15_128[sid], acc[i]);
+                }
+            }
+        }
+        qv_lo_cur = qv_lo_nxt;
+        qv_hi_cur = qv_hi_nxt;
+        dh_cur = dh_nxt;
+    }
+#else
     int t_load = (col < NT) ? col : 0;
     const int32_t* xq_row = xq128 + (size_t)t_load * (size_t)k_chunks * 32u;
 
@@ -382,6 +473,7 @@ __global__ __launch_bounds__(256, 4) void rad_q2u_screen_wmma_k(
         qv_cur = qv_nxt;
         dh_cur = dh_nxt;
     }
+#endif
 
     __shared__ float sm_sc[NT][129];
     if constexpr (NT <= 8) {
@@ -1132,7 +1224,7 @@ static RocmQ2uCacheEntry* q2u_get_entry(hipStream_t s, const uint8_t* src, int n
     rad_q8_0_to_q2u_k<<<dim3(n), dim3(tpb), 0, s>>>(src, dst, n, nblk);
     uint4* wq = nullptr;
     __half* wd = nullptr;
-#if defined(RAD_GFX12)
+#if defined(RAD_GFX12) || defined(RAD_HAS_WMMA)
     static int use_wmma = -1;
     if (use_wmma < 0) {
         const char* ev = getenv("RAD_Q2U_WMMA");
@@ -1142,7 +1234,7 @@ static RocmQ2uCacheEntry* q2u_get_entry(hipStream_t s, const uint8_t* src, int n
             int dev = 0;
             hipDeviceProp_t prop{};
             if (hipGetDevice(&dev) == hipSuccess && hipGetDeviceProperties(&prop, dev) == hipSuccess) {
-                use_wmma = (prop.warpSize == 32 && prop.major >= 12) ? 1 : 0;
+                use_wmma = (prop.warpSize == 32 && prop.major >= 11) ? 1 : 0;
             } else {
                 use_wmma = 0;
             }
@@ -1413,7 +1505,7 @@ extern "C" int rad_llm_lm_head_screen_sample(
     const q8_1_blk* xqb = reinterpret_cast<const q8_1_blk*>(xq);
     bool need_conf = (d_conf_out != nullptr && top_k != -16);
     bool used_wmma = false;
-#if defined(RAD_GFX12)
+#if defined(RAD_GFX12) || defined(RAD_HAS_WMMA)
     if (b >= 1 && b <= 16 && sub_ids == nullptr && n_eff == n_vocab && (k_dim & 127) == 0 && x_f32 != nullptr && e->q2_wmma_q != nullptr && e->q2_wmma_d != nullptr) {
         int k_chunks = k_dim >> 7;
         int n_nb = (n_eff + 127) >> 7;
