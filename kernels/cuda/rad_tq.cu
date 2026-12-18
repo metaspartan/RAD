@@ -1311,7 +1311,7 @@ int rad_llm_gqa_batch_tq_dpos(
     cudaStream_t s = (cudaStream_t)s_v;
     if (b <= 0 || b > 32 || (dh != 64 && dh != 128 && dh != 256)) return -1;
     int gqa = n_head / n_head_kv;
-    int n_splits = (b <= 8) ? 128 : ((b <= 16) ? 64 : 32);
+    int n_splits = (b == 1) ? 64 : ((b <= 8) ? 32 : 16);
     size_t max_ml = (size_t)1024 * (size_t)n_head;
     size_t need_ml = (size_t)b * (size_t)n_head * (size_t)n_splits;
     size_t alloc_ml = (need_ml > max_ml) ? need_ml : max_ml;
