@@ -346,6 +346,7 @@
               </label>
               <label class="toggle toggle-sm" title="Enable automatic server VAD barge-in"><input id="rtVadToggle" type="checkbox" checked><span class="toggle-track"><span class="toggle-thumb"></span></span><span class="toggle-lbl">Server VAD</span></label>
             </div>
+            <div class="rt-pull-strip hidden" id="rtQuickPullRow"></div>
           </div>
           <div class="rt-orb-wrap">
             <canvas id="rtOrbCanvas"></canvas>
@@ -558,28 +559,58 @@
 
       <div class="sec-block">
         <div class="sec-head">
-          <span class="sec-title">LOCAL MODELS DIRECTORY</span>
+          <span class="sec-title">LOCAL MODELS &amp; STORAGE</span>
           <div class="inline-ctrls">
             <div class="mod-tabs" id="localModTabs">
               <button class="f-btn active" data-mod="all">All</button>
               <button class="f-btn" data-mod="llm">LLM</button>
+              <button class="f-btn" data-mod="voice">Voice &amp; TTS</button>
+              <button class="f-btn" data-mod="music">Music</button>
               <button class="f-btn" data-mod="image">Image</button>
-              <button class="f-btn" data-mod="audio">Audio</button>
               <button class="f-btn" data-mod="video">Video</button>
               <button class="f-btn" data-mod="3d">3D</button>
             </div>
             <input id="localModelFilter" class="inp-search" type="search" placeholder="Filter local models...">
-            <span class="sec-sub" id="modelsDirPath">--</span>
+            <span class="sec-sub hidden" id="modelsDirPath">--</span>
           </div>
+        </div>
+        <div class="ms-card" id="modelsStorageCard">
+          <div class="ms-top">
+            <div class="ms-metrics">
+              <div class="ms-metric"><span>Models on Disk</span><strong id="msModelsUsed">--</strong></div>
+              <div class="ms-metric"><span>Drive Free</span><strong class="c-mint" id="msDiskFree">--</strong></div>
+              <div class="ms-metric"><span>Drive Capacity</span><strong id="msDiskTotal">--</strong></div>
+            </div>
+            <div class="ms-bar-wrap">
+              <div class="ms-bar" title="Mint: RAD local models · Slate: other drive usage · Dark: free space">
+                <div class="ms-bar-models" id="msBarModels" style="width:0%"></div>
+                <div class="ms-bar-other" id="msBarOther" style="width:0%"></div>
+              </div>
+              <div class="ms-bar-legend">
+                <span><i class="ms-dot ms-dot-models"></i>Models</span>
+                <span><i class="ms-dot ms-dot-other"></i>Other used</span>
+                <span><i class="ms-dot ms-dot-free"></i>Free</span>
+                <span class="ms-pct-lbl" id="msDiskPct">--</span>
+              </div>
+            </div>
+          </div>
+          <form class="ms-dir-row" id="modelsDirForm">
+            <label class="ms-dir-lbl">Models Dir
+              <input id="modelsDirInput" class="inp-wide" type="text" placeholder="~/.cache/huggingface/hub">
+            </label>
+            <button type="submit" class="btn-solid" id="btnApplyModelsDir">Apply Dir</button>
+            <button type="button" class="btn-line" id="btnUseHfCache" title="Switch to standard HuggingFace Hub cache directory">Use HF Cache</button>
+          </form>
+          <div class="ms-dir-hint" id="msHfCacheHint">Standard HF cache: --</div>
         </div>
         <div class="table-wrap">
           <table class="tbl">
             <thead>
               <tr>
                 <th>Name</th>
-                <th>Modality</th>
+                <th>Type</th>
                 <th>Format</th>
-                <th class="num">Size</th>
+                <th class="num">Size / Share</th>
                 <th>State</th>
                 <th class="num">Actions</th>
               </tr>
@@ -687,8 +718,19 @@
 
       <div class="sec-block">
         <div class="sec-head">
-          <span class="sec-title">RAD MODEL HUB ALIASES</span>
-          <input id="catalogFilter" class="inp-search" type="search" placeholder="Filter aliases...">
+          <span class="sec-title">RAD MODEL HUB CATALOG · ONE-CLICK DOWNLOAD</span>
+          <div class="inline-ctrls">
+            <div class="mod-tabs" id="catalogModTabs">
+              <button class="f-btn active" data-cmod="all">All</button>
+              <button class="f-btn" data-cmod="llm">LLM</button>
+              <button class="f-btn" data-cmod="voice">Voice &amp; TTS</button>
+              <button class="f-btn" data-cmod="music">Music</button>
+              <button class="f-btn" data-cmod="image">Image</button>
+              <button class="f-btn" data-cmod="video">Video</button>
+              <button class="f-btn" data-cmod="3d">3D</button>
+            </div>
+            <input id="catalogFilter" class="inp-search" type="search" placeholder="Filter catalog...">
+          </div>
         </div>
         <div class="table-wrap">
           <table class="tbl">
@@ -698,7 +740,7 @@
                 <th>Type</th>
                 <th>Repository</th>
                 <th>Notes</th>
-                <th class="num">Pull</th>
+                <th class="num">Download</th>
               </tr>
             </thead>
             <tbody id="catalogTbody"></tbody>

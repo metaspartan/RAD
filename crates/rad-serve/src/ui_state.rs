@@ -473,7 +473,7 @@ pub(crate) struct UiTelemetry {
     active_audio_path: RwLock<Option<String>>,
     active_video_path: RwLock<Option<String>>,
     active_mesh3d_path: RwLock<Option<String>>,
-    pub(crate) models_dir: Option<PathBuf>,
+    models_dir: RwLock<Option<PathBuf>>,
     pub(crate) kv_cache_mode: String,
     arch_meta: RwLock<ModelArchMeta>,
     pub(crate) max_seqs: usize,
@@ -561,7 +561,7 @@ impl UiTelemetry {
             active_audio_path: RwLock::new(audio_model_path),
             active_video_path: RwLock::new(video_model_path),
             active_mesh3d_path: RwLock::new(mesh3d_model_path),
-            models_dir,
+            models_dir: RwLock::new(models_dir),
             kv_cache_mode,
             arch_meta: RwLock::new(arch_meta),
             max_seqs: slot_count,
@@ -1372,7 +1372,7 @@ impl UiTelemetry {
     pub(crate) fn scan_local_loras(&self) -> Vec<LocalLoraEntry> {
         let mut out = Vec::new();
         let mut dirs: Vec<PathBuf> = Vec::new();
-        if let Some(ref d) = self.models_dir {
+        if let Some(d) = self.get_models_dir() {
             dirs.push(d.clone());
             let sub = d.join("loras");
             if sub.is_dir() {
@@ -2287,12 +2287,59 @@ impl UiTelemetry {
         }
     }
 
+    pub(crate) fn get_models_dir(&self) -> Option<PathBuf> {
+        self.models_dir.read().ok().and_then(|g| g.clone())
+    }
+
+    pub(crate) fn set_models_dir(&self, raw_dir: PathBuf) -> Result<PathBuf, String> {
+        std::fs::create_dir_all(&raw_dir)
+            .map_err(|e| format!("failed to create models directory {}: {e}", raw_dir.display()))?;
+        let final_dir = std::fs::canonicalize(&raw_dir).unwrap_or(raw_dir);
+        #[cfg(windows)]
+        let final_dir = {
+            let s = final_dir.to_string_lossy();
+            if let Some(stripped) = s.strip_prefix(r"\\?\") {
+                PathBuf::from(stripped)
+            } else {
+                final_dir
+            }
+        };
+        if let Ok(mut g) = self.models_dir.write() {
+            *g = Some(final_dir.clone());
+        }
+        if let Some(pref) = models_dir_pref_path() {
+            if let Some(parent) = pref.parent() {
+                let _ = std::fs::create_dir_all(parent);
+            }
+            let _ = std::fs::write(&pref, final_dir.to_string_lossy().as_bytes());
+        }
+        self.push_log("info", "models", format!("Models directory switched to {}", final_dir.display()));
+        Ok(final_dir)
+    }
+
+    pub(crate) fn storage_info(&self, local: &[LocalModelEntry]) -> serde_json::Value {
+        let cur_dir = self.get_models_dir().unwrap_or_else(rad_http::default_models_dir);
+        let hf_cache = rad_http::default_hf_cache_dir();
+        let models_total_bytes: u64 = local.iter().map(|m| m.size_bytes).sum();
+        let (disk_total_bytes, disk_free_bytes) = disk_space_for_path(&cur_dir).unwrap_or((0, 0));
+        let disk_used_bytes = disk_total_bytes.saturating_sub(disk_free_bytes);
+        serde_json::json!({
+            "models_dir": cur_dir.to_string_lossy(),
+            "hf_cache_dir": hf_cache.to_string_lossy(),
+            "models_total_bytes": models_total_bytes,
+            "local_count": local.len(),
+            "disk_total_bytes": disk_total_bytes,
+            "disk_free_bytes": disk_free_bytes,
+            "disk_used_bytes": disk_used_bytes,
+        })
+    }
+
     pub(crate) fn scan_local_models(&self) -> Vec<LocalModelEntry> {
         let mut out = Vec::new();
-        let Some(ref dir) = self.models_dir else {
+        let Some(dir) = self.get_models_dir() else {
             return out;
         };
-        let Ok(rd) = std::fs::read_dir(dir) else {
+        let Ok(rd) = std::fs::read_dir(&dir) else {
             return out;
         };
         let active_llm_s = self.active_llm_path();
@@ -2316,6 +2363,15 @@ impl UiTelemetry {
                 .to_string();
             if name.is_empty() || name.starts_with('.') || name.starts_with('_') {
                 continue;
+            }
+            if p.is_dir() && name.starts_with("models--") {
+                if let Some(snap_dir) = resolve_hf_cache_snapshot(&p) {
+                    let friendly = name
+                        .trim_start_matches("models--")
+                        .replace("--", "/");
+                    expanded.push((friendly, snap_dir, None));
+                    continue;
+                }
             }
             let low = name.to_ascii_lowercase();
             if p.is_dir() && (low == "3d" || low == "audio" || low == "video" || low == "image" || low == "tts" || low == "voice" || low == "speech") {
@@ -2569,6 +2625,124 @@ fn dir_weight_size_depth(dir: &Path, depth: u8) -> u64 {
 
 fn dir_weight_size(dir: &Path) -> u64 {
     dir_weight_size_depth(dir, 4)
+}
+
+fn models_dir_pref_path() -> Option<PathBuf> {
+    let home = std::env::var("HOME").or_else(|_| std::env::var("USERPROFILE")).ok()?;
+    let trimmed = home.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    Some(PathBuf::from(trimmed).join(".rad").join("models_dir.txt"))
+}
+
+pub(crate) fn load_persisted_models_dir() -> Option<PathBuf> {
+    let pref = models_dir_pref_path()?;
+    let saved = std::fs::read_to_string(pref).ok()?;
+    let t = saved.trim();
+    if t.is_empty() {
+        return None;
+    }
+    Some(rad_http::expand_tilde_path(t))
+}
+
+fn resolve_hf_cache_snapshot(repo_dir: &Path) -> Option<PathBuf> {
+    let snaps = repo_dir.join("snapshots");
+    if !snaps.is_dir() {
+        return None;
+    }
+    if let Ok(rev) = std::fs::read_to_string(repo_dir.join("refs").join("main")) {
+        let rev_t = rev.trim();
+        if !rev_t.is_empty() {
+            let cand = snaps.join(rev_t);
+            if cand.is_dir() && dir_weight_size(&cand) > 0 {
+                return Some(cand);
+            }
+        }
+    }
+    let rd = std::fs::read_dir(&snaps).ok()?;
+    let mut best: Option<(std::time::SystemTime, PathBuf)> = None;
+    for ent in rd.flatten() {
+        let p = ent.path();
+        if !p.is_dir() {
+            continue;
+        }
+        if dir_weight_size(&p) == 0 {
+            continue;
+        }
+        let mtime = ent
+            .metadata()
+            .and_then(|m| m.modified())
+            .unwrap_or(std::time::SystemTime::UNIX_EPOCH);
+        if best.as_ref().map(|(t, _)| mtime > *t).unwrap_or(true) {
+            best = Some((mtime, p));
+        }
+    }
+    best.map(|(_, p)| p)
+}
+
+pub(crate) fn disk_space_for_path(path: &Path) -> Option<(u64, u64)> {
+    let mut probe = path.to_path_buf();
+    while !probe.exists() {
+        if !probe.pop() {
+            break;
+        }
+    }
+    if !probe.exists() {
+        probe = std::env::current_dir().ok()?;
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::ffi::OsStrExt;
+        extern "system" {
+            fn GetDiskFreeSpaceExW(
+                lp_directory_name: *const u16,
+                lp_free_bytes_available_to_caller: *mut u64,
+                lp_total_number_of_bytes: *mut u64,
+                lp_total_number_of_free_bytes: *mut u64,
+            ) -> i32;
+        }
+        let wide: Vec<u16> = probe
+            .as_os_str()
+            .encode_wide()
+            .chain(std::iter::once(0))
+            .collect();
+        let mut free_avail = 0u64;
+        let mut total = 0u64;
+        let mut total_free = 0u64;
+        let ok = unsafe {
+            GetDiskFreeSpaceExW(wide.as_ptr(), &mut free_avail, &mut total, &mut total_free)
+        };
+        if ok != 0 && total > 0 {
+            return Some((total, free_avail));
+        }
+        None
+    }
+    #[cfg(unix)]
+    {
+        let out = std::process::Command::new("df")
+            .args(["-k", "-P"])
+            .arg(&probe)
+            .output()
+            .ok()?;
+        if !out.status.success() {
+            return None;
+        }
+        let txt = String::from_utf8_lossy(&out.stdout);
+        let line = txt.lines().nth(1)?;
+        let cols: Vec<&str> = line.split_whitespace().collect();
+        if cols.len() >= 4 {
+            let total_kb = cols[1].parse::<u64>().ok()?;
+            let avail_kb = cols[3].parse::<u64>().ok()?;
+            return Some((total_kb.saturating_mul(1024), avail_kb.saturating_mul(1024)));
+        }
+        None
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        let _ = probe;
+        None
+    }
 }
 
 pub(crate) fn audio_role_for_arch(arch: rad_audio::AudioArch, modality: rad_audio::AudioModality) -> &'static str {

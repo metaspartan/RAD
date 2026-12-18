@@ -2,7 +2,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::collections::HashMap;
 use std::fs;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, RwLock};
@@ -48,7 +48,7 @@ struct HfInner {
 }
 
 pub struct HfManager {
-    models_dir: PathBuf,
+    models_dir: RwLock<PathBuf>,
     token_path: Option<PathBuf>,
     inner: RwLock<HfInner>,
 }
@@ -60,11 +60,69 @@ fn now_unix() -> u64 {
         .unwrap_or(0)
 }
 
-fn default_models_dir() -> PathBuf {
+pub fn expand_tilde_path(raw: &str) -> PathBuf {
+    let trimmed = raw.trim();
+    if trimmed == "~" {
+        if let Ok(home) = std::env::var("HOME").or_else(|_| std::env::var("USERPROFILE")) {
+            if !home.trim().is_empty() {
+                return PathBuf::from(home);
+            }
+        }
+    } else if let Some(rest) = trimmed.strip_prefix("~/").or_else(|| trimmed.strip_prefix("~\\")) {
+        if let Ok(home) = std::env::var("HOME").or_else(|_| std::env::var("USERPROFILE")) {
+            if !home.trim().is_empty() {
+                return PathBuf::from(home).join(rest);
+            }
+        }
+    }
+    PathBuf::from(trimmed)
+}
+
+pub fn default_hf_cache_dir() -> PathBuf {
+    if let Ok(hub) = std::env::var("HF_HUB_CACHE") {
+        let t = hub.trim();
+        if !t.is_empty() {
+            return expand_tilde_path(t);
+        }
+    }
+    if let Ok(hf_home) = std::env::var("HF_HOME") {
+        let t = hf_home.trim();
+        if !t.is_empty() {
+            return expand_tilde_path(t).join("hub");
+        }
+    }
+    if let Ok(xdg) = std::env::var("XDG_CACHE_HOME") {
+        let t = xdg.trim();
+        if !t.is_empty() {
+            return expand_tilde_path(t).join("huggingface").join("hub");
+        }
+    }
     if let Ok(home) = std::env::var("HOME").or_else(|_| std::env::var("USERPROFILE")) {
-        return PathBuf::from(home).join("models");
+        let t = home.trim();
+        if !t.is_empty() {
+            return PathBuf::from(t).join(".cache").join("huggingface").join("hub");
+        }
     }
     PathBuf::from("./models")
+}
+
+pub fn default_models_dir() -> PathBuf {
+    if let Ok(env_dir) = std::env::var("RAD_MODELS_DIR") {
+        let t = env_dir.trim();
+        if !t.is_empty() {
+            return expand_tilde_path(t);
+        }
+    }
+    if let Ok(home) = std::env::var("HOME").or_else(|_| std::env::var("USERPROFILE")) {
+        let pref = PathBuf::from(&home).join(".rad").join("models_dir.txt");
+        if let Ok(saved) = fs::read_to_string(&pref) {
+            let t = saved.trim();
+            if !t.is_empty() {
+                return expand_tilde_path(t);
+            }
+        }
+    }
+    default_hf_cache_dir()
 }
 
 fn default_token_path() -> Option<PathBuf> {
@@ -262,7 +320,7 @@ impl HfManager {
             .ok()
             .filter(|t| !t.trim().is_empty());
         Arc::new(Self {
-            models_dir: mdir,
+            models_dir: RwLock::new(mdir),
             token_path,
             inner: RwLock::new(HfInner {
                 token: persisted.or(env_tok),
@@ -272,8 +330,17 @@ impl HfManager {
         })
     }
 
-    pub fn models_dir(&self) -> &Path {
-        &self.models_dir
+    pub fn models_dir(&self) -> PathBuf {
+        self.models_dir
+            .read()
+            .map(|g| g.clone())
+            .unwrap_or_else(|_| default_models_dir())
+    }
+
+    pub fn set_models_dir(&self, dir: PathBuf) {
+        if let Ok(mut g) = self.models_dir.write() {
+            *g = dir;
+        }
     }
 
     fn active_token(&self) -> Option<String> {
@@ -311,8 +378,10 @@ impl HfManager {
         };
         let mut jobs = g.jobs.clone();
         jobs.reverse();
+        let cur_dir = self.models_dir();
         json!({
-            "models_dir": self.models_dir.to_string_lossy(),
+            "models_dir": cur_dir.to_string_lossy(),
+            "hf_cache_dir": default_hf_cache_dir().to_string_lossy(),
             "token_set": g.token.is_some(),
             "token_preview": g.token.as_deref().map(mask_token),
             "active_downloads": g.jobs.iter().filter(|j| j.status == "downloading" || j.status == "queued").count(),
@@ -471,7 +540,7 @@ impl HfManager {
             Some(s) => sanitize_subdir(s)?,
             None => sanitize_subdir(&default_sub)?,
         };
-        let dest_root = self.models_dir.join(&sub);
+        let dest_root = self.models_dir().join(&sub);
         fs::create_dir_all(&dest_root).map_err(|e| format!("failed to create {}: {e}", dest_root.display()))?;
 
         let tree = self.list_repo_files(&repo, Some(&rev))?;

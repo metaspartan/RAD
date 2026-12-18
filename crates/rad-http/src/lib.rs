@@ -7,7 +7,7 @@ pub use fleet::{
     detect_local_link_info, extract_auth_header, proxy_post_json_to_peer, FleetManager, FleetPeer,
     LocalNodeInfo,
 };
-pub use hf::HfManager;
+pub use hf::{default_hf_cache_dir, default_models_dir, expand_tilde_path, HfManager};
 pub use security::{ApiKeyEntry, ApiKeyPublic, SecurityManager};
 pub use updater::UpdateManager;
 

@@ -348,8 +348,12 @@ async fn ui_models(
         .collect();
     let llm = st.get_llm();
     let arch_meta = st.ui.get_arch_meta();
+    let storage = st.ui.storage_info(&local);
+    let cur_dir = st.ui.get_models_dir();
     Json(json!({
-        "models_dir": st.ui.models_dir.as_ref().map(|p| p.to_string_lossy().into_owned()),
+        "models_dir": cur_dir.as_ref().map(|p| p.to_string_lossy().into_owned()),
+        "hf_cache_dir": rad_http::default_hf_cache_dir().to_string_lossy(),
+        "storage": storage,
         "loaded": {
             "llm": if !llm.workers.is_empty() {
                 Some(json!({
@@ -489,6 +493,134 @@ async fn ui_model_alias(
     Json(json!({"ok": true, "model_name": saved})).into_response()
 }
 
+#[derive(Deserialize)]
+struct ModelsDirReq {
+    #[serde(default)]
+    path: String,
+    #[serde(default)]
+    use_hf_cache: bool,
+}
+
+#[derive(Deserialize)]
+struct ModelDeleteReq {
+    path: String,
+}
+
+async fn ui_models_set_dir(
+    State(st): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Query(q): Query<UiAuthQuery>,
+    Json(req): Json<ModelsDirReq>,
+) -> Response {
+    if !check_ui_auth(&headers, q.api_key.as_deref(), &st) {
+        return (StatusCode::UNAUTHORIZED, Json(json!({"error": "unauthorized"}))).into_response();
+    }
+    let next_dir = if req.use_hf_cache {
+        rad_http::default_hf_cache_dir()
+    } else {
+        let t = req.path.trim();
+        if t.is_empty() {
+            return (StatusCode::BAD_REQUEST, Json(json!({"ok": false, "error": "directory path is required"}))).into_response();
+        }
+        rad_http::expand_tilde_path(t)
+    };
+    match st.ui.set_models_dir(next_dir) {
+        Ok(saved) => {
+            st.hf.set_models_dir(saved.clone());
+            let local = st.ui.scan_local_models();
+            let storage = st.ui.storage_info(&local);
+            Json(json!({
+                "ok": true,
+                "models_dir": saved.to_string_lossy(),
+                "hf_cache_dir": rad_http::default_hf_cache_dir().to_string_lossy(),
+                "storage": storage,
+                "local": local,
+                "hf": st.hf.snapshot_json(),
+            }))
+            .into_response()
+        }
+        Err(e) => (StatusCode::BAD_REQUEST, Json(json!({"ok": false, "error": e}))).into_response(),
+    }
+}
+
+async fn ui_models_delete(
+    State(st): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Query(q): Query<UiAuthQuery>,
+    Json(req): Json<ModelDeleteReq>,
+) -> Response {
+    if !check_ui_auth(&headers, q.api_key.as_deref(), &st) {
+        return (StatusCode::UNAUTHORIZED, Json(json!({"error": "unauthorized"}))).into_response();
+    }
+    let target = match validate_local_model_path(&st, &req.path) {
+        Ok(p) => p,
+        Err(e) => return (StatusCode::BAD_REQUEST, Json(json!({"ok": false, "error": e}))).into_response(),
+    };
+    let Some(root_raw) = st.ui.get_models_dir() else {
+        return (StatusCode::BAD_REQUEST, Json(json!({"ok": false, "error": "models directory is not configured"}))).into_response();
+    };
+    let Ok(root_c) = std::fs::canonicalize(&root_raw) else {
+        return (StatusCode::BAD_REQUEST, Json(json!({"ok": false, "error": "models directory unavailable"}))).into_response();
+    };
+    if !target.starts_with(&root_c) || target == root_c {
+        return (StatusCode::BAD_REQUEST, Json(json!({"ok": false, "error": "refusing to delete path outside models directory"}))).into_response();
+    }
+    let mut del_path = target.clone();
+    if let Ok(rel) = target.strip_prefix(&root_c) {
+        if let Some(first_comp) = rel.components().next() {
+            let first_s = first_comp.as_os_str().to_string_lossy();
+            if first_s.starts_with("models--") {
+                del_path = root_c.join(first_comp.as_os_str());
+            }
+        }
+    }
+    for cur in [
+        st.ui.active_model_path("llm"),
+        st.ui.active_model_path("image"),
+        st.ui.active_model_path("audio"),
+        st.ui.active_model_path("video"),
+        st.ui.active_model_path("mesh3d"),
+    ]
+    .into_iter()
+    .flatten()
+    {
+        if let Ok(cur_c) = std::fs::canonicalize(&cur) {
+            if cur_c.starts_with(&del_path) || del_path.starts_with(&cur_c) {
+                return (
+                    StatusCode::CONFLICT,
+                    Json(json!({"ok": false, "error": "cannot delete an active model — unload or switch away first"})),
+                )
+                    .into_response();
+            }
+        }
+    }
+    let del_clone = del_path.clone();
+    let res = tokio::task::spawn_blocking(move || -> Result<(), String> {
+        if del_clone.is_dir() {
+            std::fs::remove_dir_all(&del_clone).map_err(|e| format!("failed to delete directory: {e}"))
+        } else {
+            std::fs::remove_file(&del_clone).map_err(|e| format!("failed to delete file: {e}"))
+        }
+    })
+    .await;
+    match res {
+        Ok(Ok(())) => {
+            st.ui.push_log("warn", "models", format!("Deleted local model {}", del_path.display()));
+            let local = st.ui.scan_local_models();
+            let storage = st.ui.storage_info(&local);
+            Json(json!({
+                "ok": true,
+                "deleted_path": del_path.to_string_lossy(),
+                "storage": storage,
+                "local": local,
+            }))
+            .into_response()
+        }
+        Ok(Err(e)) => (StatusCode::BAD_REQUEST, Json(json!({"ok": false, "error": e}))).into_response(),
+        Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({"ok": false, "error": format!("{e}")}))).into_response(),
+    }
+}
+
 fn validate_local_model_path(st: &AppState, raw: &str) -> Result<PathBuf, String> {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
@@ -500,8 +632,8 @@ fn validate_local_model_path(st: &AppState, raw: &str) -> Result<PathBuf, String
     }
     let canon = std::fs::canonicalize(&candidate).map_err(|e| format!("invalid path: {e}"))?;
     let mut allowed = false;
-    if let Some(ref root) = st.ui.models_dir {
-        if let Ok(root_c) = std::fs::canonicalize(root) {
+    if let Some(root) = st.ui.get_models_dir() {
+        if let Ok(root_c) = std::fs::canonicalize(&root) {
             if canon.starts_with(&root_c) {
                 allowed = true;
             }
@@ -635,7 +767,7 @@ async fn ui_model_switch(
                 let w = ImageWorker::spawn_from_path(
                     model_path,
                     st_bg.prefer_q4,
-                    st_bg.ui.models_dir.clone(),
+                    st_bg.ui.get_models_dir(),
                     st_bg.ui.clone(),
                     false,
                 )?;
@@ -2252,6 +2384,8 @@ pub(crate) fn build_ui_router(state: Arc<AppState>) -> Router {
         .route("/api/ui/snapshot", get(ui_snapshot))
         .route("/api/ui/events", get(ui_events))
         .route("/api/ui/models", get(ui_models))
+        .route("/api/ui/models/dir", post(ui_models_set_dir))
+        .route("/api/ui/models/delete", post(ui_models_delete))
         .route("/api/ui/models/unload", post(ui_model_unload))
         .route("/api/ui/models/unload_all", post(ui_models_unload_all))
         .route("/api/ui/models/load", post(ui_model_load))

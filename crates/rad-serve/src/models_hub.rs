@@ -873,23 +873,7 @@ pub(crate) struct ResolvedModel {
 }
 
 pub(crate) fn models_cache_root() -> PathBuf {
-    if let Ok(dir) = std::env::var("RAD_MODELS_DIR") {
-        let trimmed = dir.trim();
-        if !trimmed.is_empty() {
-            return PathBuf::from(trimmed);
-        }
-    }
-    if let Ok(home) = std::env::var("HOME") {
-        if !home.is_empty() {
-            return PathBuf::from(home).join(".cache").join("rad").join("models");
-        }
-    }
-    if let Ok(profile) = std::env::var("USERPROFILE") {
-        if !profile.is_empty() {
-            return PathBuf::from(profile).join(".cache").join("rad").join("models");
-        }
-    }
-    PathBuf::from("./models")
+    rad_http::default_models_dir()
 }
 
 pub(crate) fn lookup_alias(spec: &str) -> Option<&'static ModelAliasEntry> {

@@ -18,6 +18,7 @@
     logQuery: '',
     localModFilter: 'all',
     localModelQuery: '',
+    catalogModFilter: 'all',
     catalogQuery: '',
     chatHistory: [],
     chatBusy: false,
@@ -1428,24 +1429,178 @@
     $('loadedModelsGrid').innerHTML = loaded.join('') || '<div class="empty">No active pipelines.</div>';
   }
 
+  function renderModelsStorage(data) {
+    const st = (data && data.storage) || {};
+    const local = (data && data.local) || [];
+    const modelsBytes = typeof st.models_total_bytes === 'number'
+      ? st.models_total_bytes
+      : local.reduce((acc, m) => acc + (m.size_bytes || 0), 0);
+    const localCount = typeof st.local_count === 'number' ? st.local_count : local.length;
+    const diskTot = Number(st.disk_total_bytes || 0);
+    const diskFree = Number(st.disk_free_bytes || 0);
+    const diskUsed = Number(st.disk_used_bytes || Math.max(0, diskTot - diskFree));
+    if ($('msModelsUsed')) {
+      $('msModelsUsed').textContent = fmtBytes(modelsBytes) + ' (' + localCount + ' ' + (localCount === 1 ? 'model' : 'models') + ')';
+    }
+    if ($('msDiskFree')) {
+      $('msDiskFree').textContent = diskTot > 0 ? fmtBytes(diskFree) : '--';
+    }
+    if ($('msDiskTotal')) {
+      $('msDiskTotal').textContent = diskTot > 0 ? (fmtBytes(diskUsed) + ' / ' + fmtBytes(diskTot)) : '--';
+    }
+    if (diskTot > 0) {
+      const mPct = Math.min(100, (modelsBytes * 100) / diskTot);
+      const otherBytes = Math.max(0, diskUsed - modelsBytes);
+      const oPct = Math.min(100 - mPct, (otherBytes * 100) / diskTot);
+      const usedPct = Math.min(100, (diskUsed * 100) / diskTot);
+      if ($('msBarModels')) $('msBarModels').style.width = mPct.toFixed(2) + '%';
+      if ($('msBarOther')) $('msBarOther').style.width = oPct.toFixed(2) + '%';
+      if ($('msDiskPct')) $('msDiskPct').textContent = usedPct.toFixed(1) + '% used · ' + (100 - usedPct).toFixed(1) + '% free';
+    } else {
+      if ($('msBarModels')) $('msBarModels').style.width = '0%';
+      if ($('msBarOther')) $('msBarOther').style.width = '0%';
+      if ($('msDiskPct')) $('msDiskPct').textContent = '--';
+    }
+    const curDir = (data && data.models_dir) || st.models_dir || '';
+    const hfCache = (data && data.hf_cache_dir) || st.hf_cache_dir || '';
+    if ($('modelsDirInput') && document.activeElement !== $('modelsDirInput') && curDir) {
+      $('modelsDirInput').value = curDir;
+    }
+    if ($('msHfCacheHint')) {
+      $('msHfCacheHint').textContent = hfCache
+        ? ('Standard HF cache: ' + hfCache + (curDir && curDir === hfCache ? ' (active)' : ''))
+        : 'Standard HF cache: ~/.cache/huggingface/hub';
+    }
+    if ($('hfDestSummary') && curDir) {
+      $('hfDestSummary').textContent = 'Target: ' + curDir;
+    }
+  }
+
+  function findHfJobForRepo(repo, aliasName) {
+    const jobs = (state.hf && state.hf.jobs) || [];
+    const rLow = String(repo || '').toLowerCase();
+    const aLow = String(aliasName || '').toLowerCase();
+    return jobs.find((j) => {
+      if (j.status !== 'downloading' && j.status !== 'queued') return false;
+      const jr = String(j.repo_id || '').toLowerCase();
+      const jd = String(j.dest_dir || '').toLowerCase();
+      return (rLow && jr === rLow) || (aLow && (jd.endsWith('/' + aLow) || jd.endsWith('\\' + aLow)));
+    }) || null;
+  }
+
+  function isCatalogInstalled(c, local) {
+    const list = local || (state.modelsData && state.modelsData.local) || [];
+    const aliasLow = String((c && c.name) || '').toLowerCase();
+    const repoPart = String((c && c.repo) || '').split('/').pop().toLowerCase();
+    return list.some((m) => {
+      const mn = String(m.name || '').toLowerCase();
+      const mp = String(m.path || '').toLowerCase();
+      return (aliasLow && (mn === aliasLow || mn.includes(aliasLow) || mp.includes(aliasLow)))
+        || (repoPart && (mn === repoPart || mn.includes(repoPart) || mp.includes(repoPart)));
+    });
+  }
+
+  async function quickPullModel(repo, subdir, btnEl) {
+    if (!repo) return;
+    const prevTxt = btnEl ? btnEl.textContent : '';
+    if (btnEl) {
+      btnEl.disabled = true;
+      btnEl.textContent = 'Starting...';
+    }
+    try {
+      const res = await apiFetch('/api/ui/hf/download', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          repo_id: repo,
+          files: [],
+          dest_subdir: subdir || null,
+          revision: 'main',
+        }),
+      });
+      const data = await res.json();
+      if (!res.ok || !data.ok) throw new Error(data.error || ('HTTP ' + res.status));
+      if (data.hf) renderHf(data.hf);
+      showToast('Downloading ' + repo + ' into models directory');
+    } catch (err) {
+      showToast('Download failed: ' + err.message, 'err');
+      if (btnEl) {
+        btnEl.disabled = false;
+        btnEl.textContent = prevTxt || 'Pull';
+      }
+    }
+  }
+
+  function renderVoiceQuickPull(data) {
+    const row = $('rtQuickPullRow');
+    if (!row) return;
+    const local = (data && data.local) || (state.modelsData && state.modelsData.local) || [];
+    const catalog = (data && data.catalog) || (state.modelsData && state.modelsData.catalog) || [];
+    const featuredNames = ['haru-4b', 'sophon-realtime-v2-29b', 'voxcpm2', 'qwen3-tts-base'];
+    const items = [];
+    featuredNames.forEach((fn) => {
+      const entry = catalog.find((c) => c.name === fn);
+      if (entry) items.push(entry);
+    });
+    const missingOrPulling = items.filter((c) => {
+      const job = findHfJobForRepo(c.repo, c.name);
+      return !!job || !isCatalogInstalled(c, local);
+    });
+    if (!missingOrPulling.length) {
+      row.classList.add('hidden');
+      row.innerHTML = '';
+      return;
+    }
+    row.classList.remove('hidden');
+    const html = '<span class="rt-pull-lbl">One-Click Pull:</span>' + missingOrPulling.map((c) => {
+      const job = findHfJobForRepo(c.repo, c.name);
+      const roleTag = c.audio_role === 'duplex' ? 'Full-Duplex' : 'TTS';
+      if (job) {
+        const pct = Math.min(100, Math.max(0, Number(job.progress_pct || 0))).toFixed(0);
+        const mbps = (Number(job.speed_bytes_per_sec || 0) / (1024 * 1024)).toFixed(1);
+        return '<span class="rt-pull-chip">'
+          + '<span class="c-ink">' + esc(c.name) + '</span>'
+          + '<span class="c-mint">' + pct + '% · ' + mbps + ' MB/s</span>'
+          + '</span>';
+      }
+      return '<span class="rt-pull-chip">'
+        + '<span>' + esc(c.name) + ' <span class="c-dim">(' + esc(roleTag) + ')</span></span>'
+        + '<button type="button" class="btn-solid rt-pull-btn" data-repo="' + esc(c.repo) + '" data-subdir="' + esc(c.name) + '">Pull</button>'
+        + '</span>';
+    }).join('');
+    if (row.dataset.lastHtml !== html) {
+      row.innerHTML = html;
+      row.dataset.lastHtml = html;
+    }
+  }
+
   function renderLocalModelsTable(local) {
     const q = state.localModelQuery.trim().toLowerCase();
     const mod = state.localModFilter;
-    const list = (local || []).filter((m) => {
+    const allLocal = local || [];
+    const totalBytes = allLocal.reduce((acc, m) => acc + (m.size_bytes || 0), 0);
+    const list = allLocal.filter((m) => {
       if (mod !== 'all') {
         if (mod === 'llm') {
           if (m.modality !== 'llm' && m.modality !== 'drafter') return false;
+        } else if (mod === 'voice') {
+          if (!isVoiceCapableModel(m)) return false;
+        } else if (mod === 'music') {
+          if (m.modality !== 'audio' || isVoiceCapableModel(m)) return false;
         } else if (m.modality !== mod) {
           return false;
         }
       }
-      if (q && !(m.name.toLowerCase().includes(q) || (m.kind || '').toLowerCase().includes(q) || (m.modality || '').toLowerCase().includes(q))) {
+      if (q && !(m.name.toLowerCase().includes(q) || (m.kind || '').toLowerCase().includes(q) || (m.modality || '').toLowerCase().includes(q) || (m.audio_role || '').toLowerCase().includes(q))) {
         return false;
       }
       return true;
     });
     $('localModelsTbody').innerHTML = list.length ? list.map((m) => {
-      const cls = m.modality === 'image' ? 'c-slate' : m.modality === '3d' ? 'c-mint' : (m.modality === 'drafter' || m.modality === 'video') ? 'c-ochre' : 'c-ink';
+      const cls = m.modality === 'image' ? 'c-slate' : m.modality === '3d' ? 'c-mint' : (m.modality === 'drafter' || m.modality === 'video') ? 'c-ochre' : m.audio_role === 'duplex' ? 'c-mint' : 'c-ink';
+      const modLbl = m.modality === 'audio' && m.audio_role
+        ? (m.audio_role === 'duplex' ? 'voice · duplex' : m.audio_role === 'tts' ? 'voice · tts' : m.audio_role)
+        : m.modality;
       const cmd = m.modality === 'image'
         ? 'rad serve --image-model "' + m.path + '" --ui'
         : m.modality === '3d'
@@ -1460,13 +1615,15 @@
       const loadBtn = canHotSwitch
         ? '<button class="btn-line switch-model-btn" data-target="' + esc(swTarget) + '" data-path="' + esc(m.path) + '" data-name="' + esc(m.name) + '">' + (m.active ? 'Reload' : 'Load') + '</button>'
         : '';
+      const delBtn = '<button class="btn-line btn-danger-line delete-model-btn" data-path="' + esc(m.path) + '" data-name="' + esc(m.name) + '" data-size="' + String(m.size_bytes || 0) + '"' + (m.active ? ' disabled title="Unload model before deleting"' : ' title="Delete local model weights from disk"') + '>Delete</button>';
+      const sharePct = totalBytes > 0 ? Math.min(100, ((m.size_bytes || 0) * 100) / totalBytes) : 0;
       return '<tr>'
-        + '<td class="c-ink">' + esc(m.name) + '</td>'
-        + '<td class="' + cls + '">' + esc(m.modality) + '</td>'
+        + '<td class="c-ink" title="' + esc(m.path) + '">' + esc(m.name) + '</td>'
+        + '<td class="' + cls + '">' + esc(modLbl) + '</td>'
         + '<td>' + esc(m.kind) + '</td>'
-        + '<td class="num">' + esc(fmtBytes(m.size_bytes)) + '</td>'
+        + '<td class="num"><span class="ms-size-cell"><span>' + esc(fmtBytes(m.size_bytes)) + ' <span class="c-dim">(' + sharePct.toFixed(0) + '%)</span></span><span class="ms-share-bar"><span class="ms-share-fill" style="width:' + sharePct.toFixed(1) + '%"></span></span></span></td>'
         + '<td class="' + (m.active ? 'c-mint' : 'c-dim') + '">' + (m.active ? 'loaded' : 'on disk') + '</td>'
-        + '<td class="num"><span class="act-btns">' + loadBtn + '<button class="btn-line copy-cmd" data-cmd="' + esc(cmd) + '">Copy</button></span></td>'
+        + '<td class="num"><span class="act-btns">' + loadBtn + '<button class="btn-line copy-cmd" data-cmd="' + esc(cmd) + '">CLI</button>' + delBtn + '</span></td>'
         + '</tr>';
     }).join('') : '<tr><td colspan="6" class="empty">No local models match the current filter.</td></tr>';
   }
@@ -1749,30 +1906,59 @@
     const local = data.local || [];
     const catalog = data.catalog || [];
     $('cntModels').textContent = String(local.length);
-    $('modelsDirPath').textContent = data.models_dir || '--';
+    if ($('modelsDirPath')) $('modelsDirPath').textContent = data.models_dir || '--';
+    renderModelsStorage(data);
     renderLoadedPipelines(data);
     renderLocalModelsTable(local);
     populateModelSelectors(data);
+    renderVoiceQuickPull(data);
     renderCatalogTable(catalog);
   }
 
   function renderCatalogTable(catalog) {
     const q = state.catalogQuery.trim().toLowerCase();
+    const cmod = state.catalogModFilter || 'all';
+    const local = (state.modelsData && state.modelsData.local) || [];
     const list = (catalog || []).filter((c) => {
+      if (cmod !== 'all') {
+        if (cmod === 'voice') {
+          if (c.modality !== 'audio' || (c.audio_role !== 'duplex' && c.audio_role !== 'tts')) return false;
+        } else if (cmod === 'music') {
+          if (c.modality !== 'audio' || c.audio_role === 'duplex' || c.audio_role === 'tts') return false;
+        } else if (c.modality !== cmod) {
+          return false;
+        }
+      }
       if (!q) return true;
       return c.name.toLowerCase().includes(q)
         || c.repo.toLowerCase().includes(q)
-        || c.description.toLowerCase().includes(q);
+        || c.description.toLowerCase().includes(q)
+        || (c.audio_role || '').toLowerCase().includes(q);
     });
-    $('catalogTbody').innerHTML = list.map((c) =>
-      '<tr>'
-      + '<td class="c-ink">' + esc(c.name) + '</td>'
-      + '<td class="' + (c.modality === 'image' ? 'c-slate' : 'c-dim') + '">' + esc(c.modality) + '</td>'
-      + '<td>' + esc(c.repo) + '</td>'
-      + '<td style="white-space:normal;max-width:440px">' + esc(c.description) + '</td>'
-      + '<td class="num"><button class="btn-line copy-cmd" data-cmd="rad pull ' + esc(c.name) + '">Pull</button></td>'
-      + '</tr>'
-    ).join('');
+    $('catalogTbody').innerHTML = list.length ? list.map((c) => {
+      const roleLbl = c.modality === 'audio' && c.audio_role
+        ? (c.audio_role === 'duplex' ? 'voice · duplex' : c.audio_role === 'tts' ? 'voice · tts' : c.audio_role)
+        : c.modality;
+      const typeCls = c.modality === 'image' ? 'c-slate' : c.audio_role === 'duplex' ? 'c-mint' : 'c-dim';
+      const activeJob = findHfJobForRepo(c.repo, c.name);
+      const installed = isCatalogInstalled(c, local);
+      let pullCell = '';
+      if (activeJob) {
+        const pct = Math.min(100, Math.max(0, Number(activeJob.progress_pct || 0))).toFixed(0);
+        pullCell = '<button class="btn-line" disabled>' + pct + '%</button>';
+      } else if (installed) {
+        pullCell = '<span class="pill-installed">Installed</span>';
+      } else {
+        pullCell = '<button class="btn-solid catalog-pull-btn" data-repo="' + esc(c.repo) + '" data-subdir="' + esc(c.name) + '">Pull</button>';
+      }
+      return '<tr>'
+        + '<td class="c-ink">' + esc(c.name) + '</td>'
+        + '<td class="' + typeCls + '">' + esc(roleLbl) + '</td>'
+        + '<td>' + esc(c.repo) + '</td>'
+        + '<td style="white-space:normal;max-width:440px">' + esc(c.description) + '</td>'
+        + '<td class="num"><span class="act-btns">' + pullCell + '<button class="btn-line copy-cmd" data-cmd="rad pull ' + esc(c.name) + '" title="Copy rad pull CLI command">CLI</button></span></td>'
+        + '</tr>';
+    }).join('') : '<tr><td colspan="5" class="empty">No catalog models match the current filter.</td></tr>';
   }
 
   function renderDojoJobs(jobs) {
@@ -2071,8 +2257,12 @@
         }
       }
     }
+    if (state.modelsData) {
+      renderVoiceQuickPull(state.modelsData);
+      renderCatalogTable(state.modelsData.catalog || []);
+    }
     if (prevActive > 0 && activeN === 0) {
-      fetchModels();
+      loadModels();
     }
   }
 
@@ -3423,6 +3613,50 @@
         if (state.modelsData) renderLocalModelsTable(state.modelsData.local);
       });
     }
+    if ($('catalogModTabs')) {
+      $('catalogModTabs').addEventListener('click', (e) => {
+        const btn = e.target.closest('.f-btn');
+        if (!btn) return;
+        state.catalogModFilter = btn.dataset.cmod || 'all';
+        document.querySelectorAll('#catalogModTabs .f-btn').forEach((b) => b.classList.toggle('active', b === btn));
+        if (state.modelsData) renderCatalogTable(state.modelsData.catalog);
+      });
+    }
+    const applyModelsDir = async (payload, btnEl) => {
+      if (btnEl) btnEl.disabled = true;
+      try {
+        const res = await apiFetch('/api/ui/models/dir', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify(payload),
+        });
+        const data = await res.json();
+        if (!res.ok || !data.ok) throw new Error(data.error || ('HTTP ' + res.status));
+        if (data.hf) renderHf(data.hf);
+        showToast('Models directory set to ' + data.models_dir);
+        await loadModels();
+      } catch (err) {
+        showToast('Change models dir failed: ' + err.message, 'err');
+      } finally {
+        if (btnEl) btnEl.disabled = false;
+      }
+    };
+    if ($('modelsDirForm')) {
+      $('modelsDirForm').addEventListener('submit', (ev) => {
+        ev.preventDefault();
+        const p = ($('modelsDirInput').value || '').trim();
+        if (!p) {
+          showToast('Enter a models directory path', 'warn');
+          return;
+        }
+        applyModelsDir({ path: p, use_hf_cache: false }, $('btnApplyModelsDir'));
+      });
+    }
+    if ($('btnUseHfCache')) {
+      $('btnUseHfCache').addEventListener('click', () => {
+        applyModelsDir({ use_hf_cache: true }, $('btnUseHfCache'));
+      });
+    }
     if ($('audioMode')) {
       $('audioMode').addEventListener('change', (e) => {
         const isSpeech = e.target.value === 'speech';
@@ -3653,6 +3887,39 @@
         const path = sbtn.dataset.path;
         const name = sbtn.dataset.name || '';
         switchActiveModel(target, path, { unloadOthers: true, triggerBtn: sbtn, name }).catch(() => {});
+        return;
+      }
+      const pbtn = e.target.closest('.catalog-pull-btn, .rt-pull-btn');
+      if (pbtn) {
+        quickPullModel(pbtn.dataset.repo, pbtn.dataset.subdir, pbtn);
+        return;
+      }
+      const dbtn = e.target.closest('.delete-model-btn');
+      if (dbtn) {
+        const dPath = dbtn.dataset.path;
+        const dName = dbtn.dataset.name || dPath;
+        const dSz = Number(dbtn.dataset.size || 0);
+        if (!window.confirm('Delete "' + dName + '" (' + fmtBytes(dSz) + ') permanently from disk?')) {
+          return;
+        }
+        dbtn.disabled = true;
+        dbtn.textContent = 'Deleting...';
+        apiFetch('/api/ui/models/delete', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ path: dPath }),
+        })
+          .then((r) => r.json().then((d) => ({ ok: r.ok, d })))
+          .then(({ ok, d }) => {
+            if (!ok || !d.ok) throw new Error(d.error || 'Delete failed');
+            showToast('Deleted ' + dName + ' (freed ' + fmtBytes(dSz) + ')', 'warn');
+            return loadModels();
+          })
+          .catch((err) => {
+            showToast('Delete failed: ' + err.message, 'err');
+            dbtn.disabled = false;
+            dbtn.textContent = 'Delete';
+          });
         return;
       }
       const cbtn = e.target.closest('.copy-cmd');

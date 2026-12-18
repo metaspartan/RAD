@@ -1400,9 +1400,10 @@ pub(crate) fn spawn_llm_runtime_from_path(
         .filter(|s| !s.is_empty())
         .map(|s| s.to_string())
         .unwrap_or(clean_stem);
+    let models_dir_cur = ui.get_models_dir();
     let drafter_path = match drafter_override.as_deref().map(|s| s.trim()) {
         Some("none") | Some("off") => None,
-        Some("auto") | None | Some("") => auto_detect_llm_drafter(&resolved, ui.models_dir.as_deref()),
+        Some("auto") | None | Some("") => auto_detect_llm_drafter(&resolved, models_dir_cur.as_deref()),
         Some(custom) => Some(custom.to_string()),
     };
     let mmproj_path = auto_detect_llm_mmproj(&resolved);
@@ -1611,7 +1612,10 @@ fn detect_arch_meta(path: &str) -> ui_state::ModelArchMeta {
 
 fn infer_models_dir(explicit: Option<&str>, model_path: &str, image_model: Option<&str>) -> Option<std::path::PathBuf> {
     if let Some(d) = explicit {
-        return Some(std::path::PathBuf::from(d));
+        return Some(rad_http::expand_tilde_path(d));
+    }
+    if let Some(saved) = ui_state::load_persisted_models_dir() {
+        return Some(saved);
     }
     let mp = Path::new(model_path);
     if mp.exists() {
@@ -1638,7 +1642,7 @@ fn infer_models_dir(explicit: Option<&str>, model_path: &str, image_model: Optio
             return Some(parent.to_path_buf());
         }
     }
-    None
+    Some(rad_http::default_hf_cache_dir())
 }
 
 fn main() -> anyhow::Result<()> {
@@ -2511,7 +2515,7 @@ async fn async_main() -> anyhow::Result<()> {
         "rad-serve",
         "rad",
     );
-    let hf = rad_http::HfManager::new(ui.models_dir.clone());
+    let hf = rad_http::HfManager::new(ui.get_models_dir());
     let init_drafter = opts.ubtree.clone().or_else(|| opts.dflash2.clone()).or_else(|| opts.dspark.clone());
     let init_llm = Arc::new(types::LlmRuntime {
         workers,
