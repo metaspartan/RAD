@@ -2127,7 +2127,8 @@ impl StandardLlm {
             if max_s >= 8 {
                 for skip in 0..7usize {
                     let s7: Vec<usize> = (0..8).filter(|&i| i != skip).collect();
-                    shapes.push((s7, 4));
+                    shapes.push((s7.clone(), 4));
+                    shapes.push((s7, 6));
                 }
             }
         }

@@ -2503,7 +2503,6 @@ extern "C" int rad_llm_bf16_suppress(int) { return 0; }
 extern "C" void rad_llm_nvfp4_allow_w(const void*) {}
 extern "C" void rad_llm_nvfp3_allow_w(const void*) {}
 extern "C" void rad_llm_precompute_shared_gate(void*, const float*, const float*, int, int) {}
-extern "C" int rad_llm_hc_ring_prefill(void*, int, const float*, const float*, const float*, const float*, float*, float*, const float*, const uint8_t*, int, int, int, const uint8_t*, int, float*, void*, int, int, int, float, int) { return 1; }
 extern "C" void rad_llm_qsa_kmx_invalidate(const void*) {}
 struct HipPleCommitMulti16 { float* conv[16]; float* const* d_conv; int off[16]; int acc[16]; };
 

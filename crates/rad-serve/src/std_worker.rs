@@ -529,16 +529,16 @@ fn load_std_engine_bundle(spec: &StdReloadSpec, want_seqs: usize) -> anyhow::Res
             let _ = dr.enable_multi(max_seqs);
         }
     }
-    if max_seqs >= 4 && engine.cfg.n_expert >= 64 {
-        engine.warm_multi_graphs(&[4, 8]);
-        if let Some(ref mut dr) = ubtree {
-            engine.warm_multi_verify_graphs(dr, &[(2, 2), (3, 2), (4, 2), (2, 4), (3, 4), (4, 4), (2, 6), (5, 4), (6, 4), (7, 4), (8, 4)]);
-        }
-    }
     let warm_n = if engine.max_batch >= 4096 && engine.max_ctx > 8200 { 8192usize } else if engine.max_batch >= 4096 && engine.max_ctx > 4100 { 4096usize } else { 128usize };
     if engine.max_batch >= 128 && engine.max_ctx > warm_n + 2 && !cfg!(target_os = "macos") {
         let warm_toks = vec![1i32; warm_n];
         if let Ok(t0) = engine.prefill_seq(0, &warm_toks) { let _ = engine.step_seq(0, t0); engine.reset_seq(0); }
+    }
+    if max_seqs >= 4 && engine.cfg.n_expert >= 64 {
+        engine.warm_multi_graphs(&[4, 8]);
+        if let Some(ref mut dr) = ubtree {
+            engine.warm_multi_verify_graphs(dr, &[(2, 2), (3, 2), (4, 2), (2, 4), (3, 4), (4, 4), (2, 6), (3, 6), (4, 6), (5, 4), (6, 4), (7, 4), (8, 4), (5, 6), (6, 6), (7, 6), (8, 6)]);
+        }
     }
     Ok(LoadedStdEngine { engine, ubtree, mtp, vision, max_seqs, suffix_enabled })
 }
@@ -603,7 +603,7 @@ pub(crate) fn run_standard_worker(
             engine.warm_multi_graphs(&[4, 8]);
         }
         if let Some(ref mut dr) = ubtree {
-            engine.warm_multi_verify_graphs(dr, &[(2, 2), (3, 2), (4, 2), (2, 4), (3, 4), (4, 4), (2, 6), (5, 4), (6, 4), (7, 4), (8, 4)]);
+            engine.warm_multi_verify_graphs(dr, &[(2, 2), (3, 2), (4, 2), (2, 4), (3, 4), (4, 4), (2, 6), (3, 6), (4, 6), (5, 4), (6, 4), (7, 4), (8, 4), (5, 6), (6, 6), (7, 6), (8, 6)]);
         }
     }
     let _ = ready_tx.send(());
@@ -2593,7 +2593,7 @@ pub(crate) fn run_standard_worker(
                     1 => dr.block_size,
                     2 => 6,
                     3..=4 => env_k_c4.unwrap_or(6),
-                    5..=8 => env_k_c8.unwrap_or(4),
+                    5..=8 => env_k_c8.unwrap_or(6),
                     9..=128 => 6,
                     _ => if cfg!(target_os = "macos") { 3 } else { 4 },
                 })
