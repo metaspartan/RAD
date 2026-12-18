@@ -2128,24 +2128,28 @@ impl StandardLlm {
                 }
             }
         }
+        let warm_sample = Some((0.7f32, 20i32, 0.95f32, 0.0f32, 42u64));
         for (seqs, k_len) in shapes {
             let n_u = seqs.len();
             let chains: Vec<Vec<i32>> = vec![vec![1i32; k_len]; n_u];
             let anchors: Vec<i32> = vec![1i32; n_u];
             let cfgs: Vec<Option<(f32, i32, f32, f32, u64)>> = vec![None; n_u];
+            let cfgs_s: Vec<Option<(f32, i32, f32, f32, u64)>> = vec![warm_sample; n_u];
             for &sq in &seqs {
                 self.reset_seq(sq);
                 dr.reset_seq(sq);
             }
             let _ = dr.draft_multi(&seqs, &anchors, self, k_len);
             let _ = dr.draft_multi(&seqs, &anchors, self, k_len);
-            if self.kv_tq_bits == 0 {
-                for bk in 0..2usize {
-                    if let Some(st) = self.tree_state.as_mut() { st.gdn_cur_bank = bk; }
-                    let _ = self.verify_multi_chains(&seqs, &chains, &tids, &cfgs);
-                    if let Some(st) = self.tree_state.as_mut() { st.gdn_cur_bank = bk; }
-                    let _ = self.verify_multi_chains(&seqs, &chains, &tids, &cfgs);
-                }
+            for bk in 0..2usize {
+                if let Some(st) = self.tree_state.as_mut() { st.gdn_cur_bank = bk; }
+                let _ = self.verify_multi_chains(&seqs, &chains, &tids, &cfgs);
+                if let Some(st) = self.tree_state.as_mut() { st.gdn_cur_bank = bk; }
+                let _ = self.verify_multi_chains(&seqs, &chains, &tids, &cfgs);
+                if let Some(st) = self.tree_state.as_mut() { st.gdn_cur_bank = bk; }
+                let _ = self.verify_multi_chains(&seqs, &chains, &tids, &cfgs_s);
+                if let Some(st) = self.tree_state.as_mut() { st.gdn_cur_bank = bk; }
+                let _ = self.verify_multi_chains(&seqs, &chains, &tids, &cfgs_s);
             }
             for &sq in &seqs {
                 self.reset_seq(sq);
@@ -2170,23 +2174,31 @@ impl StandardLlm {
             self.reset_seq(0);
         }
         let max_k_single = dr.block_size.clamp(8, 16);
-        let warm_sample = Some((0.7f32, 20i32, 0.95f32, 0.0f32, 42u64));
-        for k_len in 2..=max_k_single {
-            let toks = vec![1i32; k_len];
-            let parents: Vec<i32> = (0..k_len).map(|i| i as i32 - 1).collect();
-            let depths: Vec<i32> = (0..k_len).map(|i| i as i32).collect();
-            let anc: Vec<u64> = (0..k_len).map(|i| (1u64 << (i + 1)) - 1).collect();
-            for bk in 0..2usize {
-                self.reset_seq(0);
-                if let Some(st) = self.tree_state.as_mut() { st.gdn_cur_bank = bk; }
-                let _ = self.verify_ubtree(&toks, &parents, &depths, &anc, &tids);
-                if let Some(st) = self.tree_state.as_mut() { st.gdn_cur_bank = bk; }
-                let _ = self.verify_ubtree(&toks, &parents, &depths, &anc, &tids);
-                self.reset_seq(0);
-                if let Some(st) = self.tree_state.as_mut() { st.gdn_cur_bank = bk; }
-                let _ = self.verify_ubtree_sampled(&toks, &parents, &depths, &anc, &tids, warm_sample);
-                if let Some(st) = self.tree_state.as_mut() { st.gdn_cur_bank = bk; }
-                let _ = self.verify_ubtree_sampled(&toks, &parents, &depths, &anc, &tids, warm_sample);
+        let warm_positions: Vec<usize> = if self.qsa.is_some() && self.max_ctx > 1100 {
+            vec![0usize, 1040usize]
+        } else {
+            vec![0usize]
+        };
+        for &warm_pos in &warm_positions {
+            for k_len in 2..=max_k_single {
+                let toks = vec![1i32; k_len];
+                let parents: Vec<i32> = (0..k_len).map(|i| i as i32 - 1).collect();
+                let depths: Vec<i32> = (0..k_len).map(|i| i as i32).collect();
+                let anc: Vec<u64> = (0..k_len).map(|i| (1u64 << (i + 1)) - 1).collect();
+                for bk in 0..2usize {
+                    self.reset_seq(0);
+                    self.pos = warm_pos;
+                    if let Some(st) = self.tree_state.as_mut() { st.gdn_cur_bank = bk; }
+                    let _ = self.verify_ubtree(&toks, &parents, &depths, &anc, &tids);
+                    if let Some(st) = self.tree_state.as_mut() { st.gdn_cur_bank = bk; }
+                    let _ = self.verify_ubtree(&toks, &parents, &depths, &anc, &tids);
+                    self.reset_seq(0);
+                    self.pos = warm_pos;
+                    if let Some(st) = self.tree_state.as_mut() { st.gdn_cur_bank = bk; }
+                    let _ = self.verify_ubtree_sampled(&toks, &parents, &depths, &anc, &tids, warm_sample);
+                    if let Some(st) = self.tree_state.as_mut() { st.gdn_cur_bank = bk; }
+                    let _ = self.verify_ubtree_sampled(&toks, &parents, &depths, &anc, &tids, warm_sample);
+                }
             }
         }
         self.reset_seq(0);

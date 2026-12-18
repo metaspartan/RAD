@@ -2143,7 +2143,9 @@ pub(crate) fn run_standard_worker(
                 };
                 let step_res = (|| -> anyhow::Result<(Vec<i32>, Vec<i32>, i32, bool)> {
                     let mut used_suffix = false;
-                    let suf_max = std::env::var("RAD_SUFFIX_CAP").ok().and_then(|v| v.parse::<usize>().ok()).unwrap_or(12);
+                    let is_gdn = engine.has_gdn();
+                    let suf_default = if is_gdn { 8 } else { 12 };
+                    let suf_max = std::env::var("RAD_SUFFIX_CAP").ok().and_then(|v| v.parse::<usize>().ok()).unwrap_or(suf_default);
                     let suf_cap = eff_nodes
                         .max(suf_max)
                         .min(avail_ctx)
@@ -2159,7 +2161,8 @@ pub(crate) fn run_standard_worker(
                         sp
                     } else {
                         let mut dp = dr.draft_tree(slot.cur_tok, &mut engine, eff_nodes)?;
-                        dr.try_graft_suffix(&mut dp, suffix_corpus.as_ref(), &suffix_stats, avail_ctx);
+                        let graft_max = if is_gdn { 8 } else { 16 };
+                        dr.try_graft_suffix(&mut dp, suffix_corpus.as_ref(), &suffix_stats, avail_ctx, graft_max);
                         dp
                     };
                     let real_len = prop.tokens.len();

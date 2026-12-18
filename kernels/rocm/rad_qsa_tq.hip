@@ -1373,7 +1373,7 @@ __global__ void rad_qsa_gqa_tq_qg4_dh256_k(
             process_tq_tile(n_kv, false);
         }
     } else {
-        const uint32_t* usrc = grp_union + (size_t)grp8 * 1024u;
+        const uint32_t* usrc = grp_union + (size_t)grp8 * 4096u;
         int step_blks = 16 / kpool;
         for (int bi = 0; bi < ucnt; bi += step_blks) {
             int nb = min(step_blks, ucnt - bi);
@@ -1478,19 +1478,6 @@ extern "C" int rad_llm_gqa_qsa_tq(
     const int* grp_ucnt = nullptr;
     if (gqa == 8 && top_k_blocks <= 512) {
         if (b > 128 && (pos0_imm + b) > 512) {
-            if (rad_qsa_build_union8(s, top_blocks, n_sel, b, top_k_blocks, &grp_u, &grp_ucnt) == 0) {
-                int n_grps4 = (b + 3) / 4;
-                if (bits == 3) {
-                    rad_qsa_gqa_tq_qg4_dh256_k<3><<<dim3(n_head_kv, n_grps4), dim3(256), 0, s>>>(
-                        q, k_tq, v_tq, d_tree_anc, grp_u, grp_ucnt, out,
-                        d_pos0, pos0_imm, b, n_head, n_head_kv, kpool, softcap, is_tree);
-                } else {
-                    rad_qsa_gqa_tq_qg4_dh256_k<4><<<dim3(n_head_kv, n_grps4), dim3(256), 0, s>>>(
-                        q, k_tq, v_tq, d_tree_anc, grp_u, grp_ucnt, out,
-                        d_pos0, pos0_imm, b, n_head, n_head_kv, kpool, softcap, is_tree);
-                }
-                return 0;
-            }
             if (rad_qsa_build_union2(s, top_blocks, n_sel, b, top_k_blocks, &grp_u, &grp_ucnt) == 0) {
                 int n_grps2 = (b + 1) / 2;
                 if (bits == 3) {

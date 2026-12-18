@@ -977,16 +977,17 @@ impl UBTreeDrafter {
         corpus: Option<&SuffixCorpus>,
         stats: &AdaptiveSuffixStats,
         avail_ctx: usize,
+        max_total: usize,
     ) {
         let cur_n = prop.tokens.len();
-        if cur_n < 4 || cur_n >= 48 || avail_ctx <= cur_n + 2 {
+        if cur_n < 4 || cur_n >= max_total || avail_ctx <= cur_n + 2 {
             return;
         }
         let is_linear = prop.parents.iter().enumerate().all(|(i, &p)| p == i as i32 - 1);
         if !is_linear {
             return;
         }
-        let max_add = 16usize.saturating_sub(cur_n).min(avail_ctx.saturating_sub(cur_n + 1));
+        let max_add = max_total.saturating_sub(cur_n).min(avail_ctx.saturating_sub(cur_n + 1));
         if max_add < 2 {
             return;
         }
