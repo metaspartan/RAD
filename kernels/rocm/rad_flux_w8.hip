@@ -2009,10 +2009,14 @@ __global__ void rocm_hc_up_collapse_w8a8_wmma_k(
                 uint2 w1u = sm.k.w[cur][1 * 32 + wc0][ko];
                 uint2 w2u = sm.k.w[cur][2 * 32 + wc0][ko];
                 uint2 w3u = sm.k.w[cur][3 * 32 + wc0][ko];
-                c0 = rad_wmma_i32_16x16x16_iu8(true, ax, true, wmma_i2_f{(int32_t)w0u.x, (int32_t)w0u.y}, c0, false);
-                c1 = rad_wmma_i32_16x16x16_iu8(true, ax, true, wmma_i2_f{(int32_t)w1u.x, (int32_t)w1u.y}, c1, false);
-                c2 = rad_wmma_i32_16x16x16_iu8(true, ax, true, wmma_i2_f{(int32_t)w2u.x, (int32_t)w2u.y}, c2, false);
-                c3 = rad_wmma_i32_16x16x16_iu8(true, ax, true, wmma_i2_f{(int32_t)w3u.x, (int32_t)w3u.y}, c3, false);
+                wmma_i2_f b0v = {(int32_t)w0u.x, (int32_t)w0u.y};
+                wmma_i2_f b1v = {(int32_t)w1u.x, (int32_t)w1u.y};
+                wmma_i2_f b2v = {(int32_t)w2u.x, (int32_t)w2u.y};
+                wmma_i2_f b3v = {(int32_t)w3u.x, (int32_t)w3u.y};
+                c0 = rad_wmma_i32_16x16x16_iu8(true, ax, true, b0v, c0, false);
+                c1 = rad_wmma_i32_16x16x16_iu8(true, ax, true, b1v, c1, false);
+                c2 = rad_wmma_i32_16x16x16_iu8(true, ax, true, b2v, c2, false);
+                c3 = rad_wmma_i32_16x16x16_iu8(true, ax, true, b3v, c3, false);
             }
             if (st + 1 < steps_per_g) { commit_st(nxt); __syncthreads(); }
         }
