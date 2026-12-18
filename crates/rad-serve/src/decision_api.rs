@@ -1,4 +1,4 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Instant;
@@ -6,7 +6,7 @@ use axum::extract::State;
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
 use axum::Json;
-use rad_core::weights::{dev_alloc, dev_copy_to_host, GpuLinear, LinearFormat, WeightSource};
+use rad_core::weights::{dev_alloc, dev_copy_from, dev_copy_to_host, GpuLinear, LinearFormat, WeightSource};
 use rad_hip::{DevBuf, HipStream};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -35,7 +35,7 @@ impl DecisionArch {
 
     pub(crate) fn label(self) -> &'static str {
         match self {
-            Self::Laya => "Laya (ModernBERT Calibrated Decisions)",
+            Self::Laya => "Laya (ModernBERT-Large Jev/SystemOne Calibrated Decisions)",
             Self::Needle3 => "Needle 3 (121M Engram/Hadamard Tool & Router)",
             Self::Mirage => "Mirage (Multimodal Vision Decision & Extraction)",
             Self::Clef2 => "Clef-2 (Qwen4 Multimodal Joint Schema Head)",
@@ -70,6 +70,12 @@ impl DecisionArch {
                 }
             }
         }
+        if base.join("typed-decisions").join("model.safetensors").is_file()
+            || base.join("encoder").join("config.json").is_file()
+            || low.contains("laya")
+        {
+            return Some(Self::Laya);
+        }
         if base.join("adapter_config.json").is_file() && (base.join("head.pt").is_file() || low.contains("kev")) {
             return Some(Self::Kev4B);
         }
@@ -82,11 +88,50 @@ impl DecisionArch {
         if base.join("mirage.safetensors").is_file() || low.contains("mirage") {
             return Some(Self::Mirage);
         }
-        if base.join("encoder").join("config.json").is_file() || base.join("typed-decisions").is_dir() || low.contains("laya") {
-            return Some(Self::Laya);
-        }
         None
     }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum QuestionKind {
+    Choice,
+    Score,
+    Noul,
+}
+
+impl QuestionKind {
+    fn type_id(self) -> usize {
+        match self {
+            Self::Choice => 0,
+            Self::Score => 1,
+            Self::Noul => 2,
+        }
+    }
+
+    fn systemone_name(self) -> &'static str {
+        match self {
+            Self::Choice => "choice",
+            Self::Score => "score",
+            Self::Noul => "noul",
+        }
+    }
+
+    fn openai_name(self) -> &'static str {
+        match self {
+            Self::Choice => "choice",
+            Self::Score => "score",
+            Self::Noul => "predicate",
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+struct ParsedQuestion {
+    id: String,
+    kind: QuestionKind,
+    instructions: String,
+    options: Vec<(String, String)>,
+    score_values: Vec<f32>,
 }
 
 fn gelu(x: f32) -> f32 {
@@ -108,6 +153,21 @@ fn layer_norm_no_bias(x: &[f32], w: &[f32], eps: f32) -> Vec<f32> {
     let mut out = vec![0.0f32; n];
     for i in 0..n {
         out[i] = ((x[i] as f64 - mean) as f32) * inv * w.get(i).copied().unwrap_or(1.0);
+    }
+    out
+}
+
+fn layer_norm_bias(x: &[f32], w: &[f32], b: &[f32], eps: f32) -> Vec<f32> {
+    let n = x.len();
+    if n == 0 {
+        return Vec::new();
+    }
+    let mean = x.iter().map(|&v| v as f64).sum::<f64>() / n as f64;
+    let var = x.iter().map(|&v| { let d = v as f64 - mean; d * d }).sum::<f64>() / n as f64;
+    let inv = (1.0 / (var + eps as f64).sqrt()) as f32;
+    let mut out = vec![0.0f32; n];
+    for i in 0..n {
+        out[i] = ((x[i] as f64 - mean) as f32) * inv * w.get(i).copied().unwrap_or(1.0) + b.get(i).copied().unwrap_or(0.0);
     }
     out
 }
@@ -174,15 +234,29 @@ fn apply_rope_head(vec: &mut [f32], pos: usize, theta: f32) {
     }
 }
 
-fn run_gpu_linear(lin: &GpuLinear, s: HipStream, d_xq: &DevBuf, x: &[f32]) -> Result<Vec<f32>, String> {
-    let d_in = rad_core::weights::upload_f32(x).map_err(|e| format!("{e}"))?;
-    let d_out = dev_alloc(lin.n_out * 4).map_err(|e| format!("{e}"))?;
-    lin.matmul(s, d_in.ptr as *const f32, d_xq.ptr, d_out.ptr as *mut f32, 1)
+fn run_gpu_linear_batch(lin: &GpuLinear, s: HipStream, d_xq: &DevBuf, x_flat: &[f32], batch: usize) -> Result<Vec<f32>, String> {
+    if batch == 0 {
+        return Ok(Vec::new());
+    }
+    let k = lin.n_in;
+    let n = lin.n_out;
+    let need_xq = batch * ((k + 31) / 32) * 40;
+    let local_xq = if d_xq.len < need_xq {
+        Some(dev_alloc(need_xq.max(4096)).map_err(|e| format!("{e}"))?)
+    } else {
+        None
+    };
+    let xq_ptr = local_xq.as_ref().map(|b| b.ptr).unwrap_or(d_xq.ptr);
+    let mut d_in = dev_alloc(batch * k * 4).map_err(|e| format!("{e}"))?;
+    let raw_in = unsafe { std::slice::from_raw_parts(x_flat.as_ptr() as *const u8, batch * k * 4) };
+    dev_copy_from(&mut d_in, raw_in, Some(s)).map_err(|e| format!("{e}"))?;
+    let d_out = dev_alloc(batch * n * 4).map_err(|e| format!("{e}"))?;
+    lin.matmul(s, d_in.ptr as *const f32, xq_ptr, d_out.ptr as *mut f32, batch)
         .map_err(|e| format!("{e}"))?;
     unsafe { rad_hip::hipStreamSynchronize(s); }
-    let mut out = vec![0.0f32; lin.n_out];
-    let raw = unsafe { std::slice::from_raw_parts_mut(out.as_mut_ptr() as *mut u8, lin.n_out * 4) };
-    dev_copy_to_host(&d_out, raw).map_err(|e| format!("{e}"))?;
+    let mut out = vec![0.0f32; batch * n];
+    let raw_out = unsafe { std::slice::from_raw_parts_mut(out.as_mut_ptr() as *mut u8, batch * n * 4) };
+    dev_copy_to_host(&d_out, raw_out).map_err(|e| format!("{e}"))?;
     Ok(out)
 }
 
@@ -196,10 +270,26 @@ struct ModernBertLayer {
     is_global: bool,
 }
 
+struct LayaHeadLayer {
+    norm1_w: Vec<f32>,
+    norm1_b: Vec<f32>,
+    in_proj: GpuLinear,
+    out_proj: GpuLinear,
+    norm2_w: Vec<f32>,
+    norm2_b: Vec<f32>,
+    linear1: GpuLinear,
+    linear2: GpuLinear,
+}
+
 struct LayaEngine {
     stream: HipStream,
     d_xq: DevBuf,
     tokenizer: Option<Tokenizer>,
+    cls_id: usize,
+    sep_id: usize,
+    mask_id: usize,
+    max_len: usize,
+    head_max_len: usize,
     dim: usize,
     n_heads: usize,
     vocab: usize,
@@ -207,6 +297,16 @@ struct LayaEngine {
     emb_norm: Vec<f32>,
     layers: Vec<ModernBertLayer>,
     final_norm: Vec<f32>,
+    type_emb: Vec<f32>,
+    head_layers: Vec<LayaHeadLayer>,
+    scorer_ln_w: Vec<f32>,
+    scorer_ln_b: Vec<f32>,
+    scorer_fc1_w: Vec<f32>,
+    scorer_fc1_b: Vec<f32>,
+    scorer_fc2_w: Vec<f32>,
+    scorer_fc2_b: f32,
+    temperature: [f32; 3],
+    temperature_by_options: HashMap<String, f32>,
     act_w0: Option<Vec<f32>>,
     act_b0: Option<Vec<f32>>,
     act_w2: Option<Vec<f32>>,
@@ -232,6 +332,56 @@ impl LayaEngine {
             base.join("tokenizer.json"),
         ];
         let tokenizer = tok_cands.iter().find(|p| p.is_file()).and_then(|p| Tokenizer::from_file(p).ok());
+        let cls_id = tokenizer.as_ref().and_then(|t| t.token_to_id("[CLS]")).map(|x| x as usize).unwrap_or(50281);
+        let sep_id = tokenizer.as_ref().and_then(|t| t.token_to_id("[SEP]")).map(|x| x as usize).unwrap_or(50282);
+        let mask_id = tokenizer.as_ref().and_then(|t| t.token_to_id("[MASK]")).map(|x| x as usize).unwrap_or(50284);
+
+        let mut max_len = 1024usize;
+        let mut head_max_len = 256usize;
+        let mut temperature = [1.0f32, 1.0f32, 1.0f32];
+        let mut temperature_by_options: HashMap<String, f32> = HashMap::new();
+        for cfg_cand in [
+            base.join("typed-decisions").join("rl_agent_config.json"),
+            base.join("rl_agent_config.json"),
+        ] {
+            if let Ok(raw) = std::fs::read_to_string(&cfg_cand) {
+                if let Ok(v) = serde_json::from_str::<Value>(&raw) {
+                    if let Some(ml) = v["max_len"].as_u64() {
+                        max_len = (ml as usize).clamp(128, 2048);
+                    }
+                    if let Some(hml) = v["head_max_len"].as_u64() {
+                        head_max_len = (hml as usize).clamp(64, max_len / 2);
+                    }
+                    if let Some(arr) = v["temperature"].as_array() {
+                        for (i, item) in arr.iter().take(3).enumerate() {
+                            if let Some(f) = item.as_f64() {
+                                if f.is_finite() && f > 0.01 {
+                                    temperature[i] = f as f32;
+                                }
+                            }
+                        }
+                    }
+                    if let Some(obj) = v["temperature_by_options"].as_object() {
+                        for (k, val) in obj {
+                            if let Some(f) = val.as_f64() {
+                                if f.is_finite() && f > 0.01 {
+                                    temperature_by_options.insert(k.clone(), f as f32);
+                                }
+                            }
+                        }
+                    }
+                    break;
+                }
+            }
+        }
+        if let Ok(tb) = src.load_f32("temperature") {
+            for i in 0..3.min(tb.len()) {
+                if tb[i].is_finite() && tb[i] > 0.01 && (temperature[i] - 1.0).abs() < 1e-6 {
+                    temperature[i] = tb[i];
+                }
+            }
+        }
+
         let emb_name = "encoder.embeddings.tok_embeddings.weight";
         let emb_sh = src.tensor_shape(emb_name).map_err(|e| format!("laya embed shape: {e}"))?;
         let vocab = emb_sh[0];
@@ -240,7 +390,7 @@ impl LayaEngine {
         let emb_norm = src.load_f32("encoder.embeddings.norm.weight").unwrap_or_else(|_| vec![1.0; dim]);
         let final_norm = src.load_f32("encoder.final_norm.weight").unwrap_or_else(|_| vec![1.0; dim]);
         let mut layers = Vec::new();
-        for li in 0..32 {
+        for li in 0..48 {
             let p = format!("encoder.layers.{li}");
             let qkv_n = format!("{p}.attn.Wqkv.weight");
             if !src.has_tensor(&qkv_n) {
@@ -262,16 +412,57 @@ impl LayaEngine {
                 is_global: li % 3 == 0,
             });
         }
+        let type_emb = src.load_f32("type_emb.weight").unwrap_or_else(|_| vec![0.0; 3 * dim]);
+        let mut head_layers = Vec::new();
+        for hi in 0..8 {
+            let p = format!("head.layers.{hi}");
+            let ip_n = format!("{p}.self_attn.in_proj_weight");
+            if !src.has_tensor(&ip_n) {
+                break;
+            }
+            let in_proj = src.load_linear_gpu(&ip_n, Some(&format!("{p}.self_attn.in_proj_bias")), LinearFormat::Q8_0)
+                .map_err(|e| format!("laya head {hi} in_proj: {e}"))?;
+            let out_proj = src.load_linear_gpu(&format!("{p}.self_attn.out_proj.weight"), Some(&format!("{p}.self_attn.out_proj.bias")), LinearFormat::Q8_0)
+                .map_err(|e| format!("laya head {hi} out_proj: {e}"))?;
+            let linear1 = src.load_linear_gpu(&format!("{p}.linear1.weight"), Some(&format!("{p}.linear1.bias")), LinearFormat::Q8_0)
+                .map_err(|e| format!("laya head {hi} linear1: {e}"))?;
+            let linear2 = src.load_linear_gpu(&format!("{p}.linear2.weight"), Some(&format!("{p}.linear2.bias")), LinearFormat::Q8_0)
+                .map_err(|e| format!("laya head {hi} linear2: {e}"))?;
+            let norm1_w = src.load_f32(&format!("{p}.norm1.weight")).unwrap_or_else(|_| vec![1.0; dim]);
+            let norm1_b = src.load_f32(&format!("{p}.norm1.bias")).unwrap_or_else(|_| vec![0.0; dim]);
+            let norm2_w = src.load_f32(&format!("{p}.norm2.weight")).unwrap_or_else(|_| vec![1.0; dim]);
+            let norm2_b = src.load_f32(&format!("{p}.norm2.bias")).unwrap_or_else(|_| vec![0.0; dim]);
+            head_layers.push(LayaHeadLayer { norm1_w, norm1_b, in_proj, out_proj, norm2_w, norm2_b, linear1, linear2 });
+        }
+        let scorer_ln_w = src.load_f32("scorer.0.weight").unwrap_or_else(|_| vec![1.0; dim]);
+        let scorer_ln_b = src.load_f32("scorer.0.bias").unwrap_or_else(|_| vec![0.0; dim]);
+        let scorer_fc1_w = src.load_f32("scorer.1.weight").unwrap_or_default();
+        let scorer_fc1_b = src.load_f32("scorer.1.bias").unwrap_or_else(|_| vec![0.0; dim]);
+        let scorer_fc2_w = src.load_f32("scorer.3.weight").unwrap_or_default();
+        let scorer_fc2_b = src.load_f32("scorer.3.bias").ok().and_then(|v| v.first().copied()).unwrap_or(0.0);
         let act_w0 = src.load_f32("act_head.0.weight").ok();
         let act_b0 = src.load_f32("act_head.0.bias").ok();
         let act_w2 = src.load_f32("act_head.2.weight").ok();
         let act_b2 = src.load_f32("act_head.2.bias").ok();
-        let d_xq = dev_alloc(((dim * 6 + 31) / 32) * 40).map_err(|e| format!("{e}"))?;
-        eprintln!("rad-decision Laya loaded: {} ModernBERT layers, dim={}, vocab={}", layers.len(), dim, vocab);
+        let d_xq = dev_alloc(max_len * ((dim * 4 + 31) / 32) * 40).map_err(|e| format!("{e}"))?;
+        eprintln!(
+            "rad-decision Laya loaded: {} ModernBERT layers, {} head layers, dim={}, vocab={}, max_len={}, scorer={}",
+            layers.len(),
+            head_layers.len(),
+            dim,
+            vocab,
+            max_len,
+            !scorer_fc2_w.is_empty()
+        );
         Ok(Self {
             stream,
             d_xq,
             tokenizer,
+            cls_id,
+            sep_id,
+            mask_id,
+            max_len,
+            head_max_len,
             dim,
             n_heads: (dim / 64).max(1),
             vocab,
@@ -279,6 +470,16 @@ impl LayaEngine {
             emb_norm,
             layers,
             final_norm,
+            type_emb,
+            head_layers,
+            scorer_ln_w,
+            scorer_ln_b,
+            scorer_fc1_w,
+            scorer_fc1_b,
+            scorer_fc2_w,
+            scorer_fc2_b,
+            temperature,
+            temperature_by_options,
             act_w0,
             act_b0,
             act_w2,
@@ -286,87 +487,244 @@ impl LayaEngine {
         })
     }
 
-    fn tokenize(&self, text: &str, max_len: usize) -> Vec<usize> {
+    fn encode_raw_ids(&self, text: &str) -> Vec<usize> {
+        let clean = text.replace("[MASK]", " ");
         if let Some(ref tk) = self.tokenizer {
-            if let Ok(enc) = tk.encode(text, true) {
-                let ids: Vec<usize> = enc
+            if let Ok(enc) = tk.encode(clean.as_str(), false) {
+                return enc
                     .get_ids()
                     .iter()
-                    .take(max_len)
                     .map(|&id| (id as usize).min(self.vocab.saturating_sub(1)))
                     .collect();
-                if !ids.is_empty() {
-                    return ids;
+            }
+        }
+        clean
+            .split_whitespace()
+            .map(|w| {
+                let mut h: u64 = 0xcbf29ce484222325;
+                for b in w.to_ascii_lowercase().bytes() {
+                    h ^= b as u64;
+                    h = h.wrapping_mul(0x100000001b3);
                 }
-            }
-        }
-        let mut ids = vec![50281usize.min(self.vocab.saturating_sub(1))];
-        for w in text.split_whitespace().take(max_len.saturating_sub(2)) {
-            let mut h: u64 = 0xcbf29ce484222325;
-            for b in w.to_ascii_lowercase().bytes() {
-                h ^= b as u64;
-                h = h.wrapping_mul(0x100000001b3);
-            }
-            ids.push(((h as usize) % self.vocab.max(1)).max(4));
-        }
-        ids.push(50282usize.min(self.vocab.saturating_sub(1)));
-        ids
+                ((h as usize) % self.vocab.max(1)).max(4)
+            })
+            .collect()
     }
 
-    fn encode(&self, text: &str) -> Result<Vec<f32>, String> {
-        let ids = self.tokenize(text, 64);
+    fn build_sequence(&self, state: &str, q: &ParsedQuestion) -> (Vec<usize>, Vec<usize>) {
+        let ins_str = format!("{} question: {}", q.kind.systemone_name(), q.instructions);
+        let mut head_ids = self.encode_raw_ids(&ins_str);
+        let mut opt_ids: Vec<Vec<usize>> = Vec::with_capacity(q.options.len());
+        for (idx, (oid, crit)) in q.options.iter().enumerate() {
+            let rendered = match q.kind {
+                QuestionKind::Choice => {
+                    if crit.is_empty() { oid.clone() } else { format!("{oid}: {crit}") }
+                }
+                QuestionKind::Score => {
+                    if crit.is_empty() { format!("level {idx}: {oid}") } else { format!("level {idx}: {crit}") }
+                }
+                QuestionKind::Noul => {
+                    if oid == "false" {
+                        let d = if crit.is_empty() { "no, the statement does not hold" } else { crit.as_str() };
+                        format!("false: {d}")
+                    } else {
+                        let d = if crit.is_empty() { "yes, the statement holds" } else { crit.as_str() };
+                        format!("true: {d}")
+                    }
+                }
+            };
+            let mut toks = Vec::with_capacity(49);
+            toks.push(self.mask_id);
+            for t in self.encode_raw_ids(&format!(" {rendered}")).into_iter().take(48) {
+                toks.push(t);
+            }
+            opt_ids.push(toks);
+        }
+        let sum_opt: usize = opt_ids.iter().map(|v| v.len()).sum();
+        let mut opt_budget = self.head_max_len as isize - sum_opt as isize;
+        if opt_budget < 16 {
+            let per = ((self.head_max_len.saturating_sub(16)) / opt_ids.len().max(1)).max(4);
+            for o in &mut opt_ids {
+                o.truncate(per);
+            }
+            let sum_opt2: usize = opt_ids.iter().map(|v| v.len()).sum();
+            opt_budget = self.head_max_len as isize - sum_opt2 as isize;
+        }
+        head_ids.truncate(opt_budget.max(8) as usize);
+        let mut ids = Vec::with_capacity(self.max_len);
+        ids.push(self.cls_id);
+        ids.extend_from_slice(&head_ids);
+        ids.push(self.sep_id);
+        let mut markers = Vec::with_capacity(opt_ids.len());
+        for o in &opt_ids {
+            markers.push(ids.len());
+            ids.extend_from_slice(o);
+        }
+        ids.push(self.sep_id);
+        let room = self.max_len.saturating_sub(ids.len() + 1);
+        let st_ids = self.encode_raw_ids(state);
+        ids.extend(st_ids.into_iter().take(room));
+        ids.push(self.sep_id);
+        ids.truncate(self.max_len);
+        markers.retain(|&m| m < ids.len());
+        (ids, markers)
+    }
+
+    fn temp_for(&self, kind: QuestionKind, k: usize) -> f32 {
+        let bucket = match kind {
+            QuestionKind::Noul => "noul:2",
+            QuestionKind::Score => if k <= 5 { "score:3-5" } else { "score:6+" },
+            QuestionKind::Choice => {
+                if k <= 2 { "choice:2" }
+                else if k <= 5 { "choice:3-5" }
+                else if k <= 10 { "choice:6-10" }
+                else { "choice:11+" }
+            }
+        };
+        if let Some(&t) = self.temperature_by_options.get(bucket) {
+            return t.max(0.05);
+        }
+        self.temperature[kind.type_id()].max(0.05)
+    }
+
+    fn score_question(&self, state: &str, q: &ParsedQuestion) -> Result<(Vec<f32>, Option<f32>, usize), String> {
+        let (ids, markers) = self.build_sequence(state, q);
         let n = ids.len();
         let dim = self.dim;
-        let mut seq: Vec<Vec<f32>> = Vec::with_capacity(n);
-        for &id in &ids {
+        if n == 0 || markers.len() != q.options.len() {
+            return Err("question options did not fit in Laya context".to_string());
+        }
+        let mut h = vec![0.0f32; n * dim];
+        for (t, &id) in ids.iter().enumerate() {
             let off = id * dim;
             let raw = if off + dim <= self.tok_emb.len() {
                 &self.tok_emb[off..off + dim]
             } else {
                 &self.tok_emb[0..dim]
             };
-            seq.push(layer_norm_no_bias(raw, &self.emb_norm, 1e-5));
+            let normed = layer_norm_no_bias(raw, &self.emb_norm, 1e-5);
+            h[t * dim..(t + 1) * dim].copy_from_slice(&normed);
         }
+
         let nh = self.n_heads;
         let hd = dim / nh;
         let scale = 1.0 / (hd as f32).sqrt();
+
         for layer in &self.layers {
             let theta = if layer.is_global { 160000.0 } else { 10000.0 };
-            let mut qs = Vec::with_capacity(n);
-            let mut ks = Vec::with_capacity(n);
-            let mut vs = Vec::with_capacity(n);
-            for t in 0..n {
-                let xn = if let Some(ref an) = layer.attn_norm {
-                    layer_norm_no_bias(&seq[t], an, 1e-5)
-                } else {
-                    seq[t].clone()
-                };
-                let qkv = run_gpu_linear(&layer.wqkv, self.stream, &self.d_xq, &xn)?;
-                let mut q = qkv[0..dim].to_vec();
-                let mut k = qkv[dim..2 * dim].to_vec();
-                let v = qkv[2 * dim..3 * dim].to_vec();
-                for h in 0..nh {
-                    apply_rope_head(&mut q[h * hd..(h + 1) * hd], t, theta);
-                    apply_rope_head(&mut k[h * hd..(h + 1) * hd], t, theta);
+            let mut x_in = vec![0.0f32; n * dim];
+            if let Some(ref an) = layer.attn_norm {
+                for t in 0..n {
+                    let normed = layer_norm_no_bias(&h[t * dim..(t + 1) * dim], an, 1e-5);
+                    x_in[t * dim..(t + 1) * dim].copy_from_slice(&normed);
                 }
-                qs.push(q);
-                ks.push(k);
-                vs.push(v);
+            } else {
+                x_in.copy_from_slice(&h);
             }
+            let mut qkv = run_gpu_linear_batch(&layer.wqkv, self.stream, &self.d_xq, &x_in, n)?;
+            let stride3 = 3 * dim;
             for t in 0..n {
-                let mut aout = vec![0.0f32; dim];
-                for h in 0..nh {
-                    let h0 = h * hd;
+                let row = &mut qkv[t * stride3..(t + 1) * stride3];
+                for head in 0..nh {
+                    apply_rope_head(&mut row[head * hd..(head + 1) * hd], t, theta);
+                    apply_rope_head(&mut row[dim + head * hd..dim + (head + 1) * hd], t, theta);
+                }
+            }
+            let mut aout = vec![0.0f32; n * dim];
+            for t in 0..n {
+                let q_row = &qkv[t * stride3..t * stride3 + dim];
+                let o_row = &mut aout[t * dim..(t + 1) * dim];
+                let j0 = if layer.is_global { 0 } else { t.saturating_sub(64) };
+                let j1 = if layer.is_global { n } else { (t + 65).min(n) };
+                for head in 0..nh {
+                    let h0 = head * hd;
+                    let mut scores = vec![0.0f32; j1 - j0];
+                    let mut mx = f32::NEG_INFINITY;
+                    for j in j0..j1 {
+                        let k_row = &qkv[j * stride3 + dim + h0..j * stride3 + dim + h0 + hd];
+                        let mut d = 0.0f32;
+                        for kk in 0..hd {
+                            d += q_row[h0 + kk] * k_row[kk];
+                        }
+                        let sv = d * scale;
+                        scores[j - j0] = sv;
+                        if sv > mx {
+                            mx = sv;
+                        }
+                    }
+                    let mut sum = 0.0f32;
+                    for sv in &mut scores {
+                        *sv = (*sv - mx).exp();
+                        sum += *sv;
+                    }
+                    let inv = 1.0 / sum.max(1e-9);
+                    for j in j0..j1 {
+                        let w = scores[j - j0] * inv;
+                        let v_row = &qkv[j * stride3 + 2 * dim + h0..j * stride3 + 2 * dim + h0 + hd];
+                        for kk in 0..hd {
+                            o_row[h0 + kk] += w * v_row[kk];
+                        }
+                    }
+                }
+            }
+            let proj = run_gpu_linear_batch(&layer.wo, self.stream, &self.d_xq, &aout, n)?;
+            for i in 0..h.len() {
+                h[i] += proj[i];
+            }
+            let mut m_in = vec![0.0f32; n * dim];
+            for t in 0..n {
+                let mn = layer_norm_no_bias(&h[t * dim..(t + 1) * dim], &layer.mlp_norm, 1e-5);
+                m_in[t * dim..(t + 1) * dim].copy_from_slice(&mn);
+            }
+            let wi_out = run_gpu_linear_batch(&layer.wi, self.stream, &self.d_xq, &m_in, n)?;
+            let wi_dim = layer.wi.n_out;
+            let half = wi_dim / 2;
+            let mut act = vec![0.0f32; n * half];
+            for t in 0..n {
+                let src_row = &wi_out[t * wi_dim..(t + 1) * wi_dim];
+                let dst_row = &mut act[t * half..(t + 1) * half];
+                for i in 0..half {
+                    dst_row[i] = gelu(src_row[i]) * src_row[half + i];
+                }
+            }
+            let mlp_out = run_gpu_linear_batch(&layer.wo_mlp, self.stream, &self.d_xq, &act, n)?;
+            for i in 0..h.len() {
+                h[i] += mlp_out[i];
+            }
+        }
+
+        let qt_id = q.kind.type_id().min(2);
+        let te_off = qt_id * dim;
+        for t in 0..n {
+            let normed = layer_norm_no_bias(&h[t * dim..(t + 1) * dim], &self.final_norm, 1e-5);
+            let dst = &mut h[t * dim..(t + 1) * dim];
+            for i in 0..dim {
+                let tv = self.type_emb.get(te_off + i).copied().unwrap_or(0.0);
+                dst[i] = normed[i] + tv;
+            }
+        }
+
+        for hl in &self.head_layers {
+            let mut x1 = vec![0.0f32; n * dim];
+            for t in 0..n {
+                let ln = layer_norm_bias(&h[t * dim..(t + 1) * dim], &hl.norm1_w, &hl.norm1_b, 1e-5);
+                x1[t * dim..(t + 1) * dim].copy_from_slice(&ln);
+            }
+            let qkv = run_gpu_linear_batch(&hl.in_proj, self.stream, &self.d_xq, &x1, n)?;
+            let stride3 = 3 * dim;
+            let mut aout = vec![0.0f32; n * dim];
+            for t in 0..n {
+                let q_row = &qkv[t * stride3..t * stride3 + dim];
+                let o_row = &mut aout[t * dim..(t + 1) * dim];
+                for head in 0..nh {
+                    let h0 = head * hd;
                     let mut scores = vec![0.0f32; n];
                     let mut mx = f32::NEG_INFINITY;
                     for j in 0..n {
-                        if !layer.is_global && t.abs_diff(j) > 64 {
-                            scores[j] = -1e9;
-                            continue;
-                        }
+                        let k_row = &qkv[j * stride3 + dim + h0..j * stride3 + dim + h0 + hd];
                         let mut d = 0.0f32;
-                        for k in 0..hd {
-                            d += qs[t][h0 + k] * ks[j][h0 + k];
+                        for kk in 0..hd {
+                            d += q_row[h0 + kk] * k_row[kk];
                         }
                         let sv = d * scale;
                         scores[j] = sv;
@@ -382,53 +740,84 @@ impl LayaEngine {
                     let inv = 1.0 / sum.max(1e-9);
                     for j in 0..n {
                         let w = scores[j] * inv;
-                        for k in 0..hd {
-                            aout[h0 + k] += w * vs[j][h0 + k];
+                        let v_row = &qkv[j * stride3 + 2 * dim + h0..j * stride3 + 2 * dim + h0 + hd];
+                        for kk in 0..hd {
+                            o_row[h0 + kk] += w * v_row[kk];
                         }
                     }
                 }
-                let proj = run_gpu_linear(&layer.wo, self.stream, &self.d_xq, &aout)?;
-                for i in 0..dim {
-                    seq[t][i] += proj[i];
-                }
-                let mn = layer_norm_no_bias(&seq[t], &layer.mlp_norm, 1e-5);
-                let wi_out = run_gpu_linear(&layer.wi, self.stream, &self.d_xq, &mn)?;
-                let half = wi_out.len() / 2;
-                let mut act = vec![0.0f32; half];
-                for i in 0..half {
-                    act[i] = gelu(wi_out[i]) * wi_out[half + i];
-                }
-                let mlp_out = run_gpu_linear(&layer.wo_mlp, self.stream, &self.d_xq, &act)?;
-                for i in 0..dim {
-                    seq[t][i] += mlp_out[i];
+            }
+            let proj = run_gpu_linear_batch(&hl.out_proj, self.stream, &self.d_xq, &aout, n)?;
+            for i in 0..h.len() {
+                h[i] += proj[i];
+            }
+            let mut x2 = vec![0.0f32; n * dim];
+            for t in 0..n {
+                let ln = layer_norm_bias(&h[t * dim..(t + 1) * dim], &hl.norm2_w, &hl.norm2_b, 1e-5);
+                x2[t * dim..(t + 1) * dim].copy_from_slice(&ln);
+            }
+            let mut f1 = run_gpu_linear_batch(&hl.linear1, self.stream, &self.d_xq, &x2, n)?;
+            for v in &mut f1 {
+                if *v < 0.0 {
+                    *v = 0.0;
                 }
             }
-        }
-        let mut pooled = vec![0.0f32; dim];
-        let inv = 1.0 / n.max(1) as f32;
-        for row in &seq {
-            let norm = layer_norm_no_bias(row, &self.final_norm, 1e-5);
-            for i in 0..dim {
-                pooled[i] += norm[i] * inv;
+            let f2 = run_gpu_linear_batch(&hl.linear2, self.stream, &self.d_xq, &f1, n)?;
+            for i in 0..h.len() {
+                h[i] += f2[i];
             }
         }
-        Ok(pooled)
+
+        let temp = self.temp_for(q.kind, markers.len());
+        let mut raw_logits = Vec::with_capacity(markers.len());
+        for &mpos in &markers {
+            let mv = &h[mpos * dim..(mpos + 1) * dim];
+            let mn = layer_norm_bias(mv, &self.scorer_ln_w, &self.scorer_ln_b, 1e-5);
+            let mut mid = vec![0.0f32; dim];
+            if self.scorer_fc1_w.len() == dim * dim {
+                for r in 0..dim {
+                    let row = &self.scorer_fc1_w[r * dim..(r + 1) * dim];
+                    let mut acc = self.scorer_fc1_b.get(r).copied().unwrap_or(0.0);
+                    for c in 0..dim {
+                        acc += row[c] * mn[c];
+                    }
+                    mid[r] = gelu(acc);
+                }
+            }
+            let mut logit = self.scorer_fc2_b;
+            for c in 0..dim.min(self.scorer_fc2_w.len()) {
+                logit += self.scorer_fc2_w[c] * mid[c];
+            }
+            raw_logits.push(logit);
+        }
+
+        let p_raw = softmax_temp(&raw_logits, 1.0);
+        let k_f = (markers.len().max(2)) as f32;
+        let ent = -p_raw.iter().map(|&p| if p > 1e-9 { p * p.ln() } else { 0.0 }).sum::<f32>() / k_f.ln();
+        let mut sorted = p_raw.clone();
+        sorted.sort_by(|a, b| b.partial_cmp(a).unwrap_or(std::cmp::Ordering::Equal));
+        let top1 = sorted.first().copied().unwrap_or(0.0);
+        let top2 = sorted.get(1).copied().unwrap_or(0.0);
+        let act_prob = self.eval_act_head(&h[0..dim], top1, top1 - top2, ent, markers.len());
+
+        let cal_logits: Vec<f32> = raw_logits.into_iter().map(|l| l / temp).collect();
+        Ok((cal_logits, act_prob, n))
     }
 
-    fn eval_act_head(&self, emb: &[f32], max_p: f32, entropy: f32, margin: f32, n_opts: usize) -> Option<f32> {
+    fn eval_act_head(&self, pooled: &[f32], top1: f32, margin: f32, norm_ent: f32, k: usize) -> Option<f32> {
         let (Some(ref w0), Some(ref b0), Some(ref w2), Some(ref b2)) = (&self.act_w0, &self.act_b0, &self.act_w2, &self.act_b2) else {
             return None;
         };
-        let in_dim = emb.len() + 4;
+        let in_dim = pooled.len() + 4;
         if w0.len() != 256 * in_dim || w2.len() != 2 * 256 {
             return None;
         }
         let mut x = Vec::with_capacity(in_dim);
-        x.extend_from_slice(emb);
-        x.push(max_p);
-        x.push(entropy);
+        x.extend_from_slice(pooled);
+        x.push(top1);
         x.push(margin);
-        x.push((n_opts as f32).ln());
+        x.push(norm_ent);
+        x.push((k as f32) / 255.0);
         let mut h = vec![0.0f32; 256];
         for i in 0..256 {
             let mut acc = b0.get(i).copied().unwrap_or(0.0);
@@ -448,11 +837,12 @@ impl LayaEngine {
             out[i] = acc;
         }
         let probs = softmax_temp(&out, 1.0);
-        Some(probs[1])
+        Some(probs[0])
     }
 }
 
 struct Needle3Engine {
+    tokenizer: Option<Tokenizer>,
     dim: usize,
     vocab: usize,
     n_layers: usize,
@@ -478,6 +868,11 @@ impl Needle3Engine {
         } else {
             return Err(format!("needle3.safetensors not found in {}", base.display()));
         };
+        let tok_cands = [
+            base.join("tokenizer").join("tokenizer.json"),
+            base.join("tokenizer.json"),
+        ];
+        let tokenizer = tok_cands.iter().find(|tp| tp.is_file()).and_then(|tp| Tokenizer::from_file(tp).ok());
         let src = WeightSource::open(&p).map_err(|e| format!("open needle3: {e}"))?;
         let sh = src.tensor_shape("embedding/embedding").map_err(|e| format!("needle3 embed: {e}"))?;
         let vocab = sh[0];
@@ -494,8 +889,9 @@ impl Needle3Engine {
         let conf_query = src.load_f32("confidence_head/query").unwrap_or_default();
         let conf_proj_w = src.load_f32("confidence_head/proj/kernel").unwrap_or_default();
         let conf_proj_b = src.load_f32("confidence_head/proj/bias").ok().and_then(|v| v.first().copied()).unwrap_or(0.0);
-        eprintln!("rad-decision Needle 3 loaded: {} layers, dim={}, vocab={}", n_layers, dim, vocab);
+        eprintln!("rad-decision Needle 3 loaded: {} layers, dim={}, vocab={}, tok={}", n_layers, dim, vocab, tokenizer.is_some());
         Ok(Self {
+            tokenizer,
             dim,
             vocab,
             n_layers,
@@ -513,22 +909,31 @@ impl Needle3Engine {
         })
     }
 
-    fn encode(&self, text: &str) -> (Vec<f32>, f32) {
+    fn encode(&self, text: &str) -> (Vec<f32>, f32, usize) {
         let dim = self.dim;
-        let mut toks = Vec::new();
-        for w in text.split(|c: char| !c.is_alphanumeric()).filter(|s| !s.is_empty()).take(128) {
-            let mut h: u64 = 0xcbf29ce484222325;
-            for b in w.to_ascii_lowercase().bytes() {
-                h ^= b as u64;
-                h = h.wrapping_mul(0x100000001b3);
+        let mut toks: Vec<usize> = if let Some(ref tk) = self.tokenizer {
+            tk.encode(text, false)
+                .map(|e| e.get_ids().iter().take(256).map(|&id| (id as usize) % self.vocab.max(1)).collect())
+                .unwrap_or_default()
+        } else {
+            Vec::new()
+        };
+        if toks.is_empty() {
+            for w in text.split(|c: char| !c.is_alphanumeric()).filter(|s| !s.is_empty()).take(128) {
+                let mut h: u64 = 0xcbf29ce484222325;
+                for b in w.to_ascii_lowercase().bytes() {
+                    h ^= b as u64;
+                    h = h.wrapping_mul(0x100000001b3);
+                }
+                toks.push((h as usize) % self.vocab.max(1));
             }
-            toks.push((h as usize) % self.vocab.max(1));
         }
         if toks.is_empty() {
             toks.push(0);
         }
+        let n_toks = toks.len();
         let mut x = vec![0.0f32; dim];
-        let inv = 1.0 / toks.len() as f32;
+        let inv = 1.0 / n_toks as f32;
         for &tid in &toks {
             let off = tid * dim;
             if off + dim <= self.emb.len() {
@@ -589,7 +994,7 @@ impl Needle3Engine {
             }
         }
         let conf = 1.0 / (1.0 + (-conf_logit.clamp(-12.0, 12.0)).exp());
-        (out, conf)
+        (out, conf, n_toks)
     }
 }
 
@@ -634,9 +1039,11 @@ impl MirageEngine {
         Ok(Self { dim, body_norms, grn_gamma, grn_beta, text_emb, vocab })
     }
 
-    fn encode(&self, text: &str, image_b64: Option<&str>) -> Vec<f32> {
+    fn encode(&self, text: &str, image_b64: Option<&str>) -> (Vec<f32>, usize) {
         let mut x = vec![0.0f32; self.dim];
+        let mut n_toks = 0usize;
         for (i, w) in text.split(|c: char| !c.is_alphanumeric()).filter(|s| !s.is_empty()).enumerate() {
+            n_toks += 1;
             let mut h: u64 = 0xcbf29ce484222325;
             for b in w.to_ascii_lowercase().bytes() {
                 h ^= b as u64;
@@ -675,7 +1082,7 @@ impl MirageEngine {
             }
         }
         l2_normalize(&mut x);
-        x
+        (x, n_toks.max(1))
     }
 }
 
@@ -711,9 +1118,11 @@ impl Clef2HeadEngine {
         Ok(Self { width, hidden_size, global_proj, field_norm_w, field_norm_b, logit_scale })
     }
 
-    fn project_text(&self, text: &str) -> Vec<f32> {
+    fn project_text(&self, text: &str) -> (Vec<f32>, usize) {
         let mut h = vec![0.0f32; self.hidden_size];
+        let mut n_toks = 0usize;
         for (i, w) in text.split(|c: char| !c.is_alphanumeric()).filter(|s| !s.is_empty()).enumerate() {
+            n_toks += 1;
             let mut hv: u64 = 0xcbf29ce484222325;
             for b in w.to_ascii_lowercase().bytes() {
                 hv ^= b as u64;
@@ -741,39 +1150,7 @@ impl Clef2HeadEngine {
             out[i] = (out[i] - mean) * inv * self.field_norm_w[i] + self.field_norm_b[i];
         }
         l2_normalize(&mut out);
-        out
-    }
-}
-
-struct Kev4BEngine {
-    dim: usize,
-    lora_scale: f32,
-    adapter_tensors: usize,
-}
-
-impl Kev4BEngine {
-    fn load(base: &Path) -> Result<Self, String> {
-        let ap = base.join("adapter_model.safetensors");
-        if !ap.is_file() {
-            return Err(format!("Kev-4B adapter_model.safetensors not found in {}", base.display()));
-        }
-        let raw = std::fs::read(&ap).map_err(|e| format!("read kev-4b adapter: {e}"))?;
-        let adapter_tensors = if raw.len() >= 8 {
-            let hlen = u64::from_le_bytes(raw[..8].try_into().unwrap_or([0; 8])) as usize;
-            if 8 + hlen <= raw.len() {
-                serde_json::from_slice::<Value>(&raw[8..8 + hlen])
-                    .ok()
-                    .and_then(|v| v.as_object().map(|m| m.keys().filter(|k| *k != "__metadata__").count()))
-                    .unwrap_or(0)
-            } else {
-                0
-            }
-        } else {
-            0
-        };
-        let _src = WeightSource::open(&ap).map_err(|e| format!("open kev-4b adapter: {e}"))?;
-        eprintln!("rad-decision Kev-4B adapter loaded: {} LoRA tensors", adapter_tensors);
-        Ok(Self { dim: 2560, lora_scale: 2.0, adapter_tensors })
+        (out, n_toks.max(1))
     }
 }
 
@@ -782,7 +1159,6 @@ enum LoadedDecisionBackend {
     Needle3(Needle3Engine),
     Mirage(MirageEngine),
     Clef2(Clef2HeadEngine),
-    Kev4B(Kev4BEngine),
 }
 
 pub(crate) struct DecisionEngineHandle {
@@ -809,7 +1185,12 @@ impl DecisionEngineHandle {
             DecisionArch::Needle3 => LoadedDecisionBackend::Needle3(Needle3Engine::load(&path)?),
             DecisionArch::Mirage => LoadedDecisionBackend::Mirage(MirageEngine::load(&path)?),
             DecisionArch::Clef2 => LoadedDecisionBackend::Clef2(Clef2HeadEngine::load(&path)?),
-            DecisionArch::Kev4B => LoadedDecisionBackend::Kev4B(Kev4BEngine::load(&path)?),
+            DecisionArch::Kev4B => {
+                return Err(format!(
+                    "Kev-4B at {} is a LoRA adapter requiring Qwen/Qwen3.5-4B-Base + head.pt; use Laya or active Qwen4 LLM for local Jev/SystemOne scoring",
+                    path.display()
+                ));
+            }
         };
         let model_id = path
             .file_name()
@@ -823,47 +1204,34 @@ impl DecisionEngineHandle {
         &self,
         state_text: &str,
         image_b64: Option<&str>,
-        instructions: &str,
-        options: &[(String, String)],
+        q: &ParsedQuestion,
         alpha: f32,
-    ) -> Result<Value, String> {
-        let query = if instructions.is_empty() {
+    ) -> Result<(Value, Value, usize), String> {
+        let query = if q.instructions.is_empty() {
             state_text.to_string()
         } else {
-            format!("{instructions}\n\nState:\n{state_text}")
+            format!("{}\n\nState:\n{state_text}", q.instructions)
         };
-        let mut raw_logits = Vec::with_capacity(options.len());
+        let mut raw_logits = Vec::with_capacity(q.options.len());
         let mut extra_conf: Option<f32> = None;
         let mut act_prob: Option<f32> = None;
+        let n_tokens;
 
         match &self.backend {
             LoadedDecisionBackend::Laya(eng) => {
-                let mut q_emb = eng.encode(&query)?;
-                let q_unnorm = q_emb.clone();
-                l2_normalize(&mut q_emb);
-                for (opt_id, crit) in options {
-                    let opt_txt = if crit.is_empty() { opt_id.clone() } else { format!("{opt_id}: {crit}") };
-                    let mut o_emb = eng.encode(&opt_txt)?;
-                    l2_normalize(&mut o_emb);
-                    let cos = dot_f32(&q_emb, &o_emb);
-                    let lex = lexical_overlap_score(&query, &opt_txt);
-                    raw_logits.push(cos * 14.0 + lex * 3.5);
-                }
-                let probs_tmp = softmax_temp(&raw_logits, 1.0);
-                let max_p = probs_tmp.iter().copied().fold(0.0f32, f32::max);
-                let mut sorted_p = probs_tmp.clone();
-                sorted_p.sort_by(|a, b| b.partial_cmp(a).unwrap_or(std::cmp::Ordering::Equal));
-                let margin = sorted_p.first().copied().unwrap_or(0.0) - sorted_p.get(1).copied().unwrap_or(0.0);
-                let ent: f32 = probs_tmp.iter().map(|&p| if p > 1e-8 { -p * p.ln() } else { 0.0 }).sum();
-                act_prob = eng.eval_act_head(&q_unnorm, max_p, ent, margin, options.len());
+                let (logits, ap, nt) = eng.score_question(state_text, q)?;
+                raw_logits = logits;
+                act_prob = ap;
+                n_tokens = nt;
             }
             LoadedDecisionBackend::Needle3(eng) => {
-                let (mut q_emb, conf) = eng.encode(&query);
+                let (mut q_emb, conf, nt) = eng.encode(&query);
+                n_tokens = nt;
                 l2_normalize(&mut q_emb);
                 extra_conf = Some(conf);
-                for (opt_id, crit) in options {
+                for (opt_id, crit) in &q.options {
                     let opt_txt = if crit.is_empty() { opt_id.clone() } else { format!("{opt_id}: {crit}") };
-                    let (mut o_emb, _) = eng.encode(&opt_txt);
+                    let (mut o_emb, _, _) = eng.encode(&opt_txt);
                     l2_normalize(&mut o_emb);
                     let cos = dot_f32(&q_emb, &o_emb);
                     let lex = lexical_overlap_score(&query, &opt_txt);
@@ -871,34 +1239,31 @@ impl DecisionEngineHandle {
                 }
             }
             LoadedDecisionBackend::Mirage(eng) => {
-                let q_emb = eng.encode(&query, image_b64);
-                for (opt_id, crit) in options {
+                let (q_emb, nt) = eng.encode(&query, image_b64);
+                n_tokens = nt;
+                for (opt_id, crit) in &q.options {
                     let opt_txt = if crit.is_empty() { opt_id.clone() } else { format!("{opt_id}: {crit}") };
-                    let o_emb = eng.encode(&opt_txt, None);
+                    let (o_emb, _) = eng.encode(&opt_txt, None);
                     let cos = dot_f32(&q_emb, &o_emb);
                     let lex = lexical_overlap_score(&query, &opt_txt);
                     raw_logits.push(cos * 11.0 + lex * 4.0);
                 }
             }
             LoadedDecisionBackend::Clef2(eng) => {
-                let q_emb = eng.project_text(&query);
-                for (opt_id, crit) in options {
+                let (q_emb, nt) = eng.project_text(&query);
+                n_tokens = nt;
+                for (opt_id, crit) in &q.options {
                     let opt_txt = if crit.is_empty() { opt_id.clone() } else { format!("{opt_id}: {crit}") };
-                    let o_emb = eng.project_text(&opt_txt);
+                    let (o_emb, _) = eng.project_text(&opt_txt);
                     let cos = dot_f32(&q_emb, &o_emb);
                     let lex = lexical_overlap_score(&query, &opt_txt);
                     raw_logits.push(cos * eng.logit_scale + lex * 4.0);
                 }
             }
-            LoadedDecisionBackend::Kev4B(eng) => {
-                let _ = (eng.dim, eng.lora_scale, eng.adapter_tensors);
-                for (opt_id, crit) in options {
-                    let opt_txt = if crit.is_empty() { opt_id.clone() } else { format!("{opt_id}: {crit}") };
-                    raw_logits.push(lexical_overlap_score(&query, &opt_txt) * 6.0);
-                }
-            }
         }
-        Ok(build_calibrated_decision_result(options, &raw_logits, alpha, extra_conf, act_prob))
+        let sys_ans = build_systemone_answer(q, &raw_logits, alpha, extra_conf, act_prob);
+        let oai_ans = build_openai_answer(q, &raw_logits, alpha, extra_conf, act_prob);
+        Ok((sys_ans, oai_ans, n_tokens))
     }
 }
 
@@ -920,8 +1285,29 @@ fn lexical_overlap_score(state_and_q: &str, opt_text: &str) -> f32 {
     (hits / (o_words.len() as f32).sqrt()) + exact_bonus
 }
 
-fn build_calibrated_decision_result(
-    options: &[(String, String)],
+fn round4(v: f64) -> f64 {
+    (v * 10000.0).round() / 10000.0
+}
+
+fn round3(v: f64) -> f64 {
+    (v * 1000.0).round() / 1000.0
+}
+
+fn jev_confidence(probs: &[f32]) -> f32 {
+    let k = probs.len();
+    if k < 2 {
+        return 1.0;
+    }
+    let ent: f64 = -probs
+        .iter()
+        .filter(|&&p| p > 1e-12)
+        .map(|&p| (p as f64) * (p as f64).ln())
+        .sum::<f64>();
+    (1.0 - ent / (k as f64).ln()).clamp(0.0, 1.0) as f32
+}
+
+fn build_systemone_answer(
+    q: &ParsedQuestion,
     logits: &[f32],
     alpha: f32,
     extra_conf: Option<f32>,
@@ -937,40 +1323,173 @@ fn build_calibrated_decision_result(
     let mut pred_set = Vec::new();
     let mut cum = 0.0f32;
     for &(idx, p) in &ranked {
-        pred_set.push(options[idx].0.clone());
+        pred_set.push(q.options[idx].0.clone());
         cum += p;
         if cum >= target_cov {
             break;
         }
     }
-    let uniform = 1.0 / (options.len().max(1) as f32);
+    let uniform = 1.0 / (q.options.len().max(1) as f32);
     let abstain = best_p < (1.0 - alpha).min(0.65) || (best_p - second_p) < 0.05;
-    let unbound = (best_p - uniform).abs() < 0.04 && options.len() >= 3;
+    let unbound = (best_p - uniform).abs() < 0.04 && q.options.len() >= 3;
     let mut prob_map = serde_json::Map::new();
     let mut logit_map = serde_json::Map::new();
-    for (i, (oid, _)) in options.iter().enumerate() {
-        prob_map.insert(oid.clone(), json!((probs[i] as f64 * 10000.0).round() / 10000.0));
-        logit_map.insert(oid.clone(), json!((logits[i] as f64 * 1000.0).round() / 1000.0));
+    for (i, (oid, _)) in q.options.iter().enumerate() {
+        prob_map.insert(oid.clone(), json!(round4(probs[i] as f64)));
+        logit_map.insert(oid.clone(), json!(round3(logits[i] as f64)));
     }
-    let confidence = extra_conf.map(|c| best_p * 0.7 + c * 0.3).unwrap_or(best_p);
+    let base_conf = jev_confidence(&probs);
+    let confidence = extra_conf.map(|c| base_conf * 0.7 + c * 0.3).unwrap_or(base_conf);
     let entropy = -probs
         .iter()
         .filter(|&&p| p > 1e-9)
         .map(|&p| (p as f64) * (p as f64).ln())
         .sum::<f64>();
-    json!({
-        "value": options[best_idx].0,
-        "answer": options[best_idx].0,
-        "probability": (best_p as f64 * 10000.0).round() / 10000.0,
-        "confidence": (confidence as f64 * 10000.0).round() / 10000.0,
-        "entropy": (entropy * 1000.0).round() / 1000.0,
-        "probabilities": prob_map,
-        "logits": logit_map,
-        "prediction_set": pred_set,
-        "abstain": abstain,
-        "unbound": unbound,
-        "act_probability": act_prob.map(|v| (v as f64 * 10000.0).round() / 10000.0),
-    })
+
+    match q.kind {
+        QuestionKind::Noul => {
+            let p_true = q.options.iter().position(|(k, _)| k == "true").map(|i| probs[i]).unwrap_or(best_p);
+            json!({
+                "type": "noul",
+                "probability": round4(p_true as f64),
+                "noul": round4(p_true as f64),
+                "value": p_true >= 0.5,
+                "answer": if p_true >= 0.5 { "true" } else { "false" },
+                "confidence": round4(confidence as f64),
+                "entropy": round3(entropy),
+                "probabilities": prob_map,
+                "logits": logit_map,
+                "prediction_set": pred_set,
+                "abstain": abstain,
+                "unbound": unbound,
+                "act_probability": act_prob.map(|v| round4(v as f64)),
+            })
+        }
+        QuestionKind::Score => {
+            let mut expected = 0.0f64;
+            let mut legend = serde_json::Map::new();
+            let mut breakdown = serde_json::Map::new();
+            for (i, (oid, crit)) in q.options.iter().enumerate() {
+                let lv = q.score_values.get(i).copied().unwrap_or(i as f32) as f64;
+                expected += lv * (probs[i] as f64);
+                legend.insert(oid.clone(), json!(if crit.is_empty() { oid.clone() } else { crit.clone() }));
+                breakdown.insert(format!("level_{}", i + 1), json!(round4(probs[i] as f64)));
+            }
+            let exp_r = round4(expected);
+            json!({
+                "type": "score",
+                "score": exp_r,
+                "value": exp_r,
+                "answer": format!("{exp_r}"),
+                "probability": round4(best_p as f64),
+                "confidence": round4(confidence as f64),
+                "entropy": round3(entropy),
+                "legend": legend,
+                "probabilities": prob_map,
+                "breakdown": breakdown,
+                "logits": logit_map,
+                "prediction_set": pred_set,
+                "abstain": abstain,
+                "unbound": unbound,
+                "act_probability": act_prob.map(|v| round4(v as f64)),
+            })
+        }
+        QuestionKind::Choice => {
+            json!({
+                "type": "choice",
+                "choice": q.options[best_idx].0,
+                "selected": q.options[best_idx].0,
+                "value": q.options[best_idx].0,
+                "answer": q.options[best_idx].0,
+                "probability": round4(best_p as f64),
+                "confidence": round4(confidence as f64),
+                "entropy": round3(entropy),
+                "probabilities": prob_map,
+                "logits": logit_map,
+                "prediction_set": pred_set,
+                "abstain": abstain,
+                "unbound": unbound,
+                "act_probability": act_prob.map(|v| round4(v as f64)),
+            })
+        }
+    }
+}
+
+fn build_openai_answer(
+    q: &ParsedQuestion,
+    logits: &[f32],
+    alpha: f32,
+    extra_conf: Option<f32>,
+    act_prob: Option<f32>,
+) -> Value {
+    let probs = softmax_temp(logits, 1.0);
+    let mut ranked: Vec<(usize, f32)> = probs.iter().copied().enumerate().collect();
+    ranked.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal));
+    let best_idx = ranked.first().map(|x| x.0).unwrap_or(0);
+    let best_p = ranked.first().map(|x| x.1).unwrap_or(0.0);
+    let target_cov = (1.0 - alpha.clamp(0.01, 0.5)).clamp(0.5, 0.99);
+    let mut pred_set = Vec::new();
+    let mut cum = 0.0f32;
+    for &(idx, p) in &ranked {
+        pred_set.push(q.options[idx].0.clone());
+        cum += p;
+        if cum >= target_cov {
+            break;
+        }
+    }
+    let mut prob_map = serde_json::Map::new();
+    for (i, (oid, _)) in q.options.iter().enumerate() {
+        prob_map.insert(oid.clone(), json!(round4(probs[i] as f64)));
+    }
+    let base_conf = jev_confidence(&probs);
+    let confidence = extra_conf.map(|c| base_conf * 0.7 + c * 0.3).unwrap_or(base_conf);
+
+    match q.kind {
+        QuestionKind::Noul => {
+            let p_true = q.options.iter().position(|(k, _)| k == "true").map(|i| probs[i]).unwrap_or(best_p);
+            json!({
+                "name": q.id,
+                "type": q.kind.openai_name(),
+                "value": round4(p_true as f64),
+                "confidence": round4(confidence as f64),
+                "probabilities": prob_map,
+                "prediction_set": pred_set,
+                "act_probability": act_prob.map(|v| round4(v as f64)),
+            })
+        }
+        QuestionKind::Choice => {
+            json!({
+                "name": q.id,
+                "type": q.kind.openai_name(),
+                "selected": q.options[best_idx].0,
+                "value": q.options[best_idx].0,
+                "confidence": round4(confidence as f64),
+                "probabilities": prob_map,
+                "prediction_set": pred_set,
+                "act_probability": act_prob.map(|v| round4(v as f64)),
+            })
+        }
+        QuestionKind::Score => {
+            let mut expected = 0.0f64;
+            let mut breakdown = serde_json::Map::new();
+            for (i, (oid, _)) in q.options.iter().enumerate() {
+                let lv = q.score_values.get(i).copied().unwrap_or((i + 1) as f32) as f64;
+                expected += lv * (probs[i] as f64);
+                let bkey = if oid.starts_with("level_") { oid.clone() } else { format!("level_{}", i + 1) };
+                breakdown.insert(bkey, json!(round4(probs[i] as f64)));
+            }
+            json!({
+                "name": q.id,
+                "type": q.kind.openai_name(),
+                "value": round4(expected),
+                "confidence": round4(confidence as f64),
+                "breakdown": breakdown,
+                "probabilities": prob_map,
+                "prediction_set": pred_set,
+                "act_probability": act_prob.map(|v| round4(v as f64)),
+            })
+        }
+    }
 }
 
 fn norm_decision_key(s: &str) -> String {
@@ -978,35 +1497,44 @@ fn norm_decision_key(s: &str) -> String {
 }
 
 fn value_as_prob(v: &Value) -> Option<f64> {
-    v.as_f64().or_else(|| v.as_str().and_then(|s| s.trim().trim_end_matches('%').parse::<f64>().ok().map(|x| if s.contains('%') { x / 100.0 } else { x })))
+    v.as_f64().or_else(|| {
+        v.as_str().and_then(|s| {
+            s.trim()
+                .trim_end_matches('%')
+                .parse::<f64>()
+                .ok()
+                .map(|x| if s.contains('%') { x / 100.0 } else { x })
+        })
+    })
 }
 
 async fn score_with_active_llm(
     state: &Arc<AppState>,
     state_text: &str,
-    questions: &[(String, String, Vec<(String, String)>)],
+    questions: &[ParsedQuestion],
     alpha: f32,
-) -> Result<serde_json::Map<String, Value>, String> {
+) -> Result<(serde_json::Map<String, Value>, Vec<Value>, usize), String> {
     let llm = state.get_llm();
     if llm.workers.is_empty() {
         return Err("no decision model or LLM is currently loaded".to_string());
     }
     let mut q_block = String::new();
     let mut schema_ex = serde_json::Map::new();
-    for (qid, instr, opts) in questions {
-        q_block.push_str(&format!("- {qid}: {instr}\n  Options: "));
-        let parts: Vec<String> = opts
+    for q in questions {
+        q_block.push_str(&format!("- {} ({}): {}\n  Options: ", q.id, q.kind.systemone_name(), q.instructions));
+        let parts: Vec<String> = q
+            .options
             .iter()
             .map(|(k, c)| if c.is_empty() { k.clone() } else { format!("{k} ({c})") })
             .collect();
         q_block.push_str(&parts.join(", "));
         q_block.push('\n');
         let mut o_ex = serde_json::Map::new();
-        let u = (1.0 / (opts.len().max(1) as f64) * 100.0).round() / 100.0;
-        for (k, _) in opts {
+        let u = (1.0 / (q.options.len().max(1) as f64) * 100.0).round() / 100.0;
+        for (k, _) in &q.options {
             o_ex.insert(k.clone(), json!(u));
         }
-        schema_ex.insert(qid.clone(), Value::Object(o_ex));
+        schema_ex.insert(q.id.clone(), Value::Object(o_ex));
     }
     let schema_str = serde_json::to_string(&Value::Object(schema_ex)).unwrap_or_else(|_| "{}".to_string());
     let sys = "You are a calibrated System One decision engine. Output ONLY valid JSON matching the exact schema keys with calibrated probabilities between 0.0 and 1.0 summing to 1.0 per question. No markdown, no explanation.";
@@ -1038,13 +1566,14 @@ async fn score_with_active_llm(
         .iter()
         .map(|&x| x as i32)
         .collect();
+    let n_prompt_tokens = prompt_ids.len();
     let (ev_tx, mut ev_rx) = tokio::sync::mpsc::unbounded_channel();
     let job = crate::types::GenJob {
         req_uid: crate::types::REQ_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
         endpoint: "/v1/systemone",
         prompt_ids,
         images: Vec::new(),
-        max_tokens: 320,
+        max_tokens: (questions.len() * 64 + 128).clamp(256, 1024),
         enable_thinking: false,
         json_grammar: false,
         ignore_eos: false,
@@ -1084,10 +1613,11 @@ async fn score_with_active_llm(
     };
 
     let mut out_map = serde_json::Map::new();
-    for (qid, instr, opts) in questions {
-        let qid_n = norm_decision_key(qid);
+    let mut out_arr = Vec::with_capacity(questions.len());
+    for q in questions {
+        let qid_n = norm_decision_key(&q.id);
         let q_obj = parsed_val
-            .get(qid)
+            .get(&q.id)
             .and_then(|v| v.as_object())
             .or_else(|| {
                 parsed_val.as_object().and_then(|root| {
@@ -1103,9 +1633,9 @@ async fn score_with_active_llm(
                     None
                 }
             });
-        let mut parsed_probs: Vec<Option<f32>> = Vec::with_capacity(opts.len());
+        let mut parsed_probs: Vec<Option<f32>> = Vec::with_capacity(q.options.len());
         let mut any_parsed = false;
-        for (oid, _) in opts {
+        for (oid, _) in &q.options {
             let oid_n = norm_decision_key(oid);
             let p_opt = q_obj.and_then(|m| {
                 m.get(oid)
@@ -1123,21 +1653,22 @@ async fn score_with_active_llm(
                 parsed_probs.push(None);
             }
         }
-        let mut logits = Vec::with_capacity(opts.len());
+        let mut logits = Vec::with_capacity(q.options.len());
         if any_parsed {
             for p_opt in parsed_probs {
                 let pc = p_opt.unwrap_or(1e-4).clamp(1e-4, 0.9999);
                 logits.push(pc.ln());
             }
         } else {
-            for (oid, crit) in opts {
-                let lex = lexical_overlap_score(&format!("{instr} {state_text}"), &format!("{oid} {crit}"));
+            for (oid, crit) in &q.options {
+                let lex = lexical_overlap_score(&format!("{} {state_text}", q.instructions), &format!("{oid} {crit}"));
                 logits.push(lex * 3.0);
             }
         }
-        out_map.insert(qid.clone(), build_calibrated_decision_result(opts, &logits, alpha, None, None));
+        out_map.insert(q.id.clone(), build_systemone_answer(q, &logits, alpha, None, None));
+        out_arr.push(build_openai_answer(q, &logits, alpha, None, None));
     }
-    Ok(out_map)
+    Ok((out_map, out_arr, n_prompt_tokens))
 }
 
 #[derive(Deserialize)]
@@ -1173,56 +1704,224 @@ pub(crate) struct DecisionSwitchReq {
     pub(crate) path: String,
 }
 
-fn parse_questions(qmap: &BTreeMap<String, Value>) -> Vec<(String, String, Vec<(String, String)>)> {
-    let mut out = Vec::new();
-    for (qid, qv) in qmap {
-        if let Some(arr) = qv.as_array() {
-            let mut opts: Vec<(String, String)> = Vec::new();
-            for item in arr {
-                if let Some(s) = item.as_str() {
-                    opts.push((s.to_string(), String::new()));
-                } else if let Some(id) = item.get("id").or_else(|| item.get("label")).and_then(|x| x.as_str()) {
-                    let desc = item.get("description").or_else(|| item.get("criteria")).and_then(|x| x.as_str()).unwrap_or("");
-                    opts.push((id.to_string(), desc.to_string()));
-                }
-            }
-            if !opts.is_empty() {
-                out.push((qid.clone(), String::new(), opts));
-            }
-            continue;
-        }
-        let qtype = qv.get("type").and_then(|x| x.as_str()).unwrap_or("choice").to_ascii_lowercase();
-        let instr = qv
-            .get("instructions")
-            .or_else(|| qv.get("question"))
-            .or_else(|| qv.get("prompt"))
-            .and_then(|x| x.as_str())
-            .unwrap_or("")
-            .to_string();
+fn infer_score_range_from_instructions(instr: &str) -> (i32, i32) {
+    let low = instr.to_ascii_lowercase();
+    let nums: Vec<i32> = low
+        .split(|c: char| !c.is_ascii_digit())
+        .filter(|s| !s.is_empty())
+        .filter_map(|s| s.parse::<i32>().ok())
+        .filter(|&n| n >= 0 && n <= 10)
+        .collect();
+    if nums.len() >= 2 && nums[1] > nums[0] && (nums[1] - nums[0]) <= 10 {
+        return (nums[0], nums[1]);
+    }
+    (1, 5)
+}
+
+fn parse_single_question(qid: String, qv: &Value, default_score_base: f32) -> Option<ParsedQuestion> {
+    if let Some(arr) = qv.as_array() {
         let mut opts: Vec<(String, String)> = Vec::new();
-        if let Some(crit) = qv.get("criteria").and_then(|x| x.as_object()) {
-            for (k, v) in crit {
-                opts.push((k.clone(), v.as_str().unwrap_or("").to_string()));
+        for item in arr {
+            if let Some(s) = item.as_str() {
+                opts.push((s.to_string(), String::new()));
+            } else if let Some(id) = item.get("id").or_else(|| item.get("label")).or_else(|| item.get("name")).and_then(|x| x.as_str()) {
+                let desc = item.get("description").or_else(|| item.get("criteria")).and_then(|x| x.as_str()).unwrap_or("");
+                opts.push((id.to_string(), desc.to_string()));
             }
-        } else if let Some(arr) = qv.get("options").or_else(|| qv.get("choices")).and_then(|x| x.as_array()) {
-            for item in arr {
-                if let Some(s) = item.as_str() {
-                    opts.push((s.to_string(), String::new()));
-                } else if let Some(id) = item.get("id").or_else(|| item.get("label")).and_then(|x| x.as_str()) {
-                    let desc = item.get("description").or_else(|| item.get("criteria")).and_then(|x| x.as_str()).unwrap_or("");
-                    opts.push((id.to_string(), desc.to_string()));
-                }
-            }
-        }
-        if opts.is_empty() && matches!(qtype.as_str(), "bool" | "boolean" | "noul" | "binary") {
-            opts.push(("true".to_string(), "Yes, the condition holds.".to_string()));
-            opts.push(("false".to_string(), "No, the condition does not hold.".to_string()));
         }
         if !opts.is_empty() {
-            out.push((qid.clone(), instr, opts));
+            return Some(ParsedQuestion {
+                id: qid,
+                kind: QuestionKind::Choice,
+                instructions: String::new(),
+                options: opts,
+                score_values: Vec::new(),
+            });
+        }
+        return None;
+    }
+    let qtype_raw = qv.get("type").and_then(|x| x.as_str()).unwrap_or("choice").to_ascii_lowercase();
+    let kind = match qtype_raw.as_str() {
+        "noul" | "predicate" | "bool" | "boolean" | "binary" => QuestionKind::Noul,
+        "score" | "rubric" | "rating" | "ordinal" => QuestionKind::Score,
+        _ => QuestionKind::Choice,
+    };
+    let instr = match qv.get("instructions").or_else(|| qv.get("question")).or_else(|| qv.get("prompt")) {
+        Some(Value::String(s)) => s.clone(),
+        Some(other) if !other.is_null() => serde_json::to_string(other).unwrap_or_default(),
+        _ => String::new(),
+    };
+    let mut opts: Vec<(String, String)> = Vec::new();
+    let mut score_values: Vec<f32> = Vec::new();
+
+    match kind {
+        QuestionKind::Noul => {
+            let crit = qv.get("criteria").and_then(|x| x.as_object());
+            let f_desc = crit
+                .and_then(|m| m.get("false"))
+                .and_then(|x| x.as_str())
+                .unwrap_or("No, the statement does not hold.")
+                .to_string();
+            let t_desc = crit
+                .and_then(|m| m.get("true"))
+                .and_then(|x| x.as_str())
+                .unwrap_or("Yes, the statement holds.")
+                .to_string();
+            opts.push(("false".to_string(), f_desc));
+            opts.push(("true".to_string(), t_desc));
+        }
+        QuestionKind::Score => {
+            if let Some(arr) = qv.get("criteria").or_else(|| qv.get("rubric")).or_else(|| qv.get("levels")).or_else(|| qv.get("options")).and_then(|x| x.as_array()) {
+                for (i, item) in arr.iter().enumerate() {
+                    let lv = default_score_base + i as f32;
+                    let key = if default_score_base == 0.0 { format!("{i}") } else { format!("level_{}", i + 1) };
+                    if let Some(s) = item.as_str() {
+                        opts.push((key, s.to_string()));
+                        score_values.push(lv);
+                    } else if let Some(obj) = item.as_object() {
+                        let k = obj.get("id").or_else(|| obj.get("label")).or_else(|| obj.get("name")).and_then(|x| x.as_str()).map(|s| s.to_string()).unwrap_or(key);
+                        let desc = obj.get("description").or_else(|| obj.get("criteria")).and_then(|x| x.as_str()).unwrap_or("").to_string();
+                        let val = obj.get("value").or_else(|| obj.get("score")).and_then(|x| x.as_f64()).map(|f| f as f32).unwrap_or(lv);
+                        opts.push((k, desc));
+                        score_values.push(val);
+                    }
+                }
+            } else if let Some(obj) = qv.get("criteria").or_else(|| qv.get("rubric")).or_else(|| qv.get("levels")).and_then(|x| x.as_object()) {
+                for (i, (k, v)) in obj.iter().enumerate() {
+                    let desc = v.as_str().map(|s| s.to_string()).unwrap_or_else(|| serde_json::to_string(v).unwrap_or_default());
+                    let lv = k.trim_start_matches("level_").parse::<f32>().unwrap_or(default_score_base + i as f32);
+                    opts.push((k.clone(), desc));
+                    score_values.push(lv);
+                }
+            } else {
+                let (lo, hi) = if let (Some(a), Some(b)) = (qv.get("min").and_then(|x| x.as_i64()), qv.get("max").and_then(|x| x.as_i64())) {
+                    (a as i32, (b as i32).min(a as i32 + 10))
+                } else {
+                    infer_score_range_from_instructions(&instr)
+                };
+                for lv in lo..=hi {
+                    opts.push((format!("level_{lv}"), format!("Level {lv} of {hi}")));
+                    score_values.push(lv as f32);
+                }
+            }
+        }
+        QuestionKind::Choice => {
+            if let Some(crit) = qv.get("criteria").and_then(|x| x.as_object()) {
+                for (k, v) in crit {
+                    let desc = match v {
+                        Value::String(s) => s.clone(),
+                        Value::Null => String::new(),
+                        other => serde_json::to_string(other).unwrap_or_default(),
+                    };
+                    opts.push((k.clone(), desc));
+                }
+            } else if let Some(arr) = qv.get("options").or_else(|| qv.get("choices")).or_else(|| qv.get("criteria")).and_then(|x| x.as_array()) {
+                for item in arr {
+                    if let Some(s) = item.as_str() {
+                        opts.push((s.to_string(), String::new()));
+                    } else if let Some(id) = item.get("id").or_else(|| item.get("label")).or_else(|| item.get("name")).or_else(|| item.get("value")).and_then(|x| x.as_str()) {
+                        let desc = item.get("description").or_else(|| item.get("criteria")).and_then(|x| x.as_str()).unwrap_or("");
+                        opts.push((id.to_string(), desc.to_string()));
+                    }
+                }
+            }
+        }
+    }
+
+    if opts.is_empty() {
+        return None;
+    }
+    Some(ParsedQuestion {
+        id: qid,
+        kind,
+        instructions: instr,
+        options: opts,
+        score_values,
+    })
+}
+
+fn parse_questions_map(qmap: &BTreeMap<String, Value>) -> Vec<ParsedQuestion> {
+    let mut out = Vec::new();
+    for (qid, qv) in qmap {
+        if let Some(pq) = parse_single_question(qid.clone(), qv, 0.0) {
+            out.push(pq);
         }
     }
     out
+}
+
+fn parse_questions_array(arr: &[Value]) -> Vec<ParsedQuestion> {
+    let mut out = Vec::new();
+    for (idx, qv) in arr.iter().take(400).enumerate() {
+        let qid = qv
+            .get("name")
+            .or_else(|| qv.get("id"))
+            .and_then(|x| x.as_str())
+            .map(|s| s.to_string())
+            .unwrap_or_else(|| format!("q_{}", idx + 1));
+        if let Some(pq) = parse_single_question(qid, qv, 1.0) {
+            out.push(pq);
+        }
+    }
+    out
+}
+
+fn extract_input_text_and_image(val: &Value) -> (String, Option<String>) {
+    match val {
+        Value::String(s) => (s.clone(), None),
+        Value::Array(items) => {
+            let mut texts = Vec::new();
+            let mut img: Option<String> = None;
+            for item in items {
+                if let Some(s) = item.as_str() {
+                    texts.push(s.to_string());
+                } else if let Some(obj) = item.as_object() {
+                    if let Some(t) = obj.get("text").and_then(|x| x.as_str()) {
+                        texts.push(t.to_string());
+                    } else if let Some(c) = obj.get("content") {
+                        let (ct, ci) = extract_input_text_and_image(c);
+                        if !ct.is_empty() {
+                            if let Some(role) = obj.get("role").and_then(|x| x.as_str()) {
+                                texts.push(format!("{role}: {ct}"));
+                            } else {
+                                texts.push(ct);
+                            }
+                        }
+                        if img.is_none() && ci.is_some() {
+                            img = ci;
+                        }
+                    } else if obj.get("type").and_then(|x| x.as_str()) == Some("image_url") || obj.get("type").and_then(|x| x.as_str()) == Some("input_image") {
+                        let u = obj
+                            .get("image_url")
+                            .and_then(|v| v.as_str().or_else(|| v.get("url").and_then(|x| x.as_str())))
+                            .or_else(|| obj.get("url").and_then(|x| x.as_str()));
+                        if img.is_none() {
+                            img = u.map(|s| s.to_string());
+                        }
+                    } else {
+                        texts.push(serde_json::to_string(item).unwrap_or_default());
+                    }
+                }
+            }
+            (texts.join("\n"), img)
+        }
+        other => (serde_json::to_string_pretty(other).unwrap_or_default(), None),
+    }
+}
+
+fn is_generic_decision_alias(want: &str) -> bool {
+    want.is_empty()
+        || want == "auto"
+        || want == "jev"
+        || want.starts_with("jev-")
+        || want == "typesafe/jev-latest"
+        || want == "typesafe/jev-1.13.0"
+        || want == "kev"
+        || want == "kev-latest"
+        || want == "typesafe/kev-latest"
+        || want == "gpt-6-luna"
+        || want == "luna"
+        || want == "systemone"
 }
 
 fn find_local_decision_model_path(st: &Arc<AppState>, want_model: &str) -> Option<PathBuf> {
@@ -1240,18 +1939,106 @@ fn find_local_decision_model_path(st: &Arc<AppState>, want_model: &str) -> Optio
             dirs.push(hm);
         }
     }
+    let mut all = Vec::new();
     for d in &dirs {
         for item in scan_local_decision_models(d) {
-            let name = item["name"].as_str().unwrap_or("").to_ascii_lowercase();
-            let arch = item["arch"].as_str().unwrap_or("").to_ascii_lowercase();
-            if name == want_model || arch == want_model || name.contains(want_model) || arch.contains(want_model) {
-                if let Some(p) = item["path"].as_str() {
+            all.push(item);
+        }
+    }
+    if is_generic_decision_alias(want_model) {
+        for pref in ["laya", "needle3", "mirage", "clef-2"] {
+            if let Some(found) = all.iter().find(|it| it["arch"].as_str() == Some(pref)) {
+                if let Some(p) = found["path"].as_str() {
                     return Some(PathBuf::from(p));
                 }
             }
         }
+        return None;
+    }
+    for item in &all {
+        let name = item["name"].as_str().unwrap_or("").to_ascii_lowercase();
+        let arch = item["arch"].as_str().unwrap_or("").to_ascii_lowercase();
+        if name == want_model || arch == want_model || name.contains(want_model) || arch.contains(want_model) {
+            if let Some(p) = item["path"].as_str() {
+                return Some(PathBuf::from(p));
+            }
+        }
     }
     None
+}
+
+async fn resolve_decision_engine(st: &Arc<AppState>, want_model: &str) -> Option<Arc<DecisionEngineHandle>> {
+    let force_llm = want_model == "llm" || want_model == "llm-systemone";
+    if force_llm {
+        return None;
+    }
+    let generic = is_generic_decision_alias(want_model);
+    let loaded = st.get_decision_engine();
+    if let Some(ref d) = loaded {
+        if generic
+            || d.model_id.to_ascii_lowercase().contains(want_model)
+            || d.arch.id() == want_model
+        {
+            return Some(d.clone());
+        }
+    }
+    if let Some(path) = find_local_decision_model_path(st, want_model) {
+        let _guard = st.switch_lock.lock().await;
+        if let Ok(Ok(handle)) = tokio::task::spawn_blocking(move || DecisionEngineHandle::load(path)).await {
+            st.set_decision_engine(Some(handle.clone()));
+            return Some(handle);
+        }
+    }
+    if generic {
+        return loaded;
+    }
+    None
+}
+
+async fn execute_decisions(
+    st: &Arc<AppState>,
+    want_model_raw: &str,
+    state_text: String,
+    image: Option<String>,
+    parsed_qs: Vec<ParsedQuestion>,
+    alpha: f32,
+) -> Result<(String, String, String, serde_json::Map<String, Value>, Vec<Value>, usize), String> {
+    let want_model = want_model_raw.trim().to_ascii_lowercase();
+    if let Some(eng) = resolve_decision_engine(st, &want_model).await {
+        let eng_c = eng.clone();
+        let res = tokio::task::spawn_blocking(move || -> Result<(serde_json::Map<String, Value>, Vec<Value>, usize), String> {
+            let mut ans_map = serde_json::Map::new();
+            let mut ans_arr = Vec::with_capacity(parsed_qs.len());
+            let mut total_toks = 0usize;
+            for q in &parsed_qs {
+                let (sys_v, oai_v, nt) = eng_c.score_question(&state_text, image.as_deref(), q, alpha)?;
+                ans_map.insert(q.id.clone(), sys_v);
+                ans_arr.push(oai_v);
+                total_toks += nt;
+            }
+            Ok((ans_map, ans_arr, total_toks))
+        })
+        .await
+        .map_err(|e| format!("{e}"))??;
+        return Ok((
+            eng.model_id.clone(),
+            eng.arch.id().to_string(),
+            "single_forward_pass".to_string(),
+            res.0,
+            res.1,
+            res.2,
+        ));
+    }
+    let (ans_map, ans_arr, n_toks) = score_with_active_llm(st, &state_text, &parsed_qs, alpha).await?;
+    let llm_name = st.get_llm().model_name.clone();
+    Ok((
+        llm_name,
+        "llm-systemone".to_string(),
+        "calibrated_llm_fallback".to_string(),
+        ans_map,
+        ans_arr,
+        n_toks,
+    ))
 }
 
 pub(crate) async fn handle_systemone(
@@ -1260,97 +2047,89 @@ pub(crate) async fn handle_systemone(
 ) -> Response {
     let t0 = Instant::now();
     let alpha = req.alpha.unwrap_or(0.10).clamp(0.01, 0.5);
-    let state_text = match &req.state {
-        Value::String(s) => s.clone(),
-        other => serde_json::to_string_pretty(other).unwrap_or_default(),
-    };
-    let parsed_qs = parse_questions(&req.questions);
+    let (state_text, inferred_img) = extract_input_text_and_image(&req.state);
+    let img = req.image.or(inferred_img);
+    let parsed_qs = parse_questions_map(&req.questions);
     if parsed_qs.is_empty() {
-        return (StatusCode::BAD_REQUEST, Json(json!({ "error": "questions must contain at least one question with options/criteria or type=bool/noul" }))).into_response();
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "error": "questions must contain at least one question with options/criteria or type=noul/score" })),
+        )
+            .into_response();
     }
-
-    let want_model = req.model.as_deref().unwrap_or("").trim().to_ascii_lowercase();
-    let force_llm = want_model == "llm" || want_model == "llm-systemone";
-    let mut loaded_dec = if force_llm { None } else { st.get_decision_engine() };
-    let matches_loaded = loaded_dec.as_ref().map(|d| {
-        want_model.is_empty()
-            || want_model == "auto"
-            || d.model_id.to_ascii_lowercase().contains(&want_model)
-            || d.arch.id() == want_model
-    }).unwrap_or(false);
-
-    if !force_llm && !want_model.is_empty() && want_model != "auto" && !matches_loaded {
-        if let Some(path) = find_local_decision_model_path(&st, &want_model) {
-            let _guard = st.switch_lock.lock().await;
-            let loaded_res = tokio::task::spawn_blocking(move || DecisionEngineHandle::load(path)).await;
-            if let Ok(Ok(handle)) = loaded_res {
-                st.set_decision_engine(Some(handle.clone()));
-                loaded_dec = Some(handle);
+    let want = req.model.as_deref().unwrap_or("");
+    match execute_decisions(&st, want, state_text, img, parsed_qs, alpha).await {
+        Ok((model_id, arch, mode, answers, _, n_tokens)) => Json(json!({
+            "object": "systemone.decision",
+            "model": model_id,
+            "architecture": arch,
+            "mode": mode,
+            "alpha": alpha,
+            "elapsed_ms": (t0.elapsed().as_secs_f64() * 10000.0).round() / 10.0,
+            "answers": answers,
+            "usage": {
+                "input_tokens": n_tokens,
+                "output_tokens": 0
             }
+        }))
+        .into_response(),
+        Err(e) => (StatusCode::BAD_REQUEST, Json(json!({ "error": e }))).into_response(),
+    }
+}
+
+pub(crate) async fn handle_openai_decisions(
+    State(st): State<Arc<AppState>>,
+    Json(body): Json<Value>,
+) -> Response {
+    let t0 = Instant::now();
+    let is_openai_shape = body.get("questions").and_then(|v| v.as_array()).is_some()
+        || (body.get("input").is_some() && body.get("state").is_none());
+    if !is_openai_shape {
+        if let Ok(sys_req) = serde_json::from_value::<SystemOneRequest>(body.clone()) {
+            return handle_systemone(State(st), Json(sys_req)).await;
         }
     }
-
-    let use_dedicated = if force_llm {
-        None
+    let alpha = body.get("alpha").and_then(|v| v.as_f64()).map(|f| f as f32).unwrap_or(0.10).clamp(0.01, 0.5);
+    let want = body.get("model").and_then(|v| v.as_str()).unwrap_or("gpt-6-luna");
+    let input_val = body.get("input").or_else(|| body.get("state")).unwrap_or(&Value::Null);
+    let (state_text, inferred_img) = extract_input_text_and_image(input_val);
+    let img = body.get("image").and_then(|v| v.as_str()).map(|s| s.to_string()).or(inferred_img);
+    let parsed_qs = if let Some(arr) = body.get("questions").and_then(|v| v.as_array()) {
+        parse_questions_array(arr)
+    } else if let Some(obj) = body.get("questions").and_then(|v| v.as_object()) {
+        let mut bm = BTreeMap::new();
+        for (k, v) in obj {
+            bm.insert(k.clone(), v.clone());
+        }
+        parse_questions_map(&bm)
     } else {
-        loaded_dec.as_ref().filter(|d| {
-            want_model.is_empty()
-                || want_model == "auto"
-                || d.model_id.to_ascii_lowercase().contains(&want_model)
-                || d.arch.id() == want_model
-        })
+        Vec::new()
     };
-
-    if let Some(eng) = use_dedicated {
-        let eng_c = eng.clone();
-        let st_txt = state_text.clone();
-        let img = req.image.clone();
-        let qs_c = parsed_qs.clone();
-        let res = tokio::task::spawn_blocking(move || -> Result<serde_json::Map<String, Value>, String> {
-            let mut ans = serde_json::Map::new();
-            for (qid, instr, opts) in &qs_c {
-                let r = eng_c.score_question(&st_txt, img.as_deref(), instr, opts, alpha)?;
-                ans.insert(qid.clone(), r);
-            }
-            Ok(ans)
-        })
-        .await;
-        match res {
-            Ok(Ok(answers)) => {
-                return Json(json!({
-                    "object": "systemone.decision",
-                    "model": eng.model_id,
-                    "architecture": eng.arch.id(),
-                    "mode": "single_forward_pass",
-                    "alpha": alpha,
-                    "elapsed_ms": (t0.elapsed().as_secs_f64() * 10000.0).round() / 10.0,
-                    "answers": answers
-                }))
-                .into_response();
-            }
-            Ok(Err(e)) => {
-                return (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({ "error": e }))).into_response();
-            }
-            Err(e) => {
-                return (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({ "error": format!("{e}") }))).into_response();
-            }
-        }
+    if parsed_qs.is_empty() {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "error": "questions must contain 1..400 predicate, choice, or score items" })),
+        )
+            .into_response();
     }
-
-    match score_with_active_llm(&st, &state_text, &parsed_qs, alpha).await {
-        Ok(answers) => {
-            let llm_name = st.get_llm().model_name.clone();
-            Json(json!({
-                "object": "systemone.decision",
-                "model": llm_name,
-                "architecture": "llm-systemone",
-                "mode": "calibrated_llm_fallback",
-                "alpha": alpha,
-                "elapsed_ms": (t0.elapsed().as_secs_f64() * 10000.0).round() / 10.0,
-                "answers": answers
-            }))
-            .into_response()
-        }
+    let req_uid = crate::types::REQ_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    match execute_decisions(&st, want, state_text, img, parsed_qs, alpha).await {
+        Ok((model_id, arch, mode, _, answers_arr, n_tokens)) => Json(json!({
+            "id": format!("dec_{req_uid:012x}"),
+            "object": "decision.response",
+            "model": model_id,
+            "architecture": arch,
+            "mode": mode,
+            "alpha": alpha,
+            "elapsed_ms": (t0.elapsed().as_secs_f64() * 10000.0).round() / 10.0,
+            "answers": answers_arr,
+            "usage": {
+                "prompt_tokens": n_tokens,
+                "completion_tokens": 0,
+                "total_tokens": n_tokens
+            }
+        }))
+        .into_response(),
         Err(e) => (StatusCode::BAD_REQUEST, Json(json!({ "error": e }))).into_response(),
     }
 }
@@ -1446,11 +2225,11 @@ pub(crate) async fn ui_decisions_models(State(st): State<Arc<AppState>>) -> Resp
         })
     });
     let catalog = vec![
-        json!({ "name": "laya", "repo": "convaiinnovations/laya", "arch": "laya", "size": "2.2 GB", "desc": "Non-autoregressive calibrated decision engine (ModernBERT + RLCD + conformal abstain/unbound)" }),
+        json!({ "name": "laya", "repo": "convaiinnovations/laya", "arch": "laya", "size": "2.2 GB", "desc": "Non-autoregressive calibrated decision engine (ModernBERT-Large + 2-layer head + Jev/SystemOne/OpenAI Decisions)" }),
         json!({ "name": "needle3", "repo": "Cactus-Compute/needle3", "arch": "needle3", "size": "275 MB", "desc": "121M ultra-fast Engram + Hadamard tool-calling, routing & confidence model" }),
         json!({ "name": "mirage", "repo": "Cactus-Compute/mirage", "arch": "mirage", "size": "229 MB", "desc": "Compact multimodal vision-decision, object detection, OCR & extraction model" }),
         json!({ "name": "clef-2", "repo": "Cloudflare/clef-2", "arch": "clef-2", "size": "70 GB", "desc": "Cloudflare Qwen4 multimodal joint-schema decision model (single forward pass)" }),
-        json!({ "name": "kev-4b", "repo": "jaredpalmer/kev-4b", "arch": "kev-4b", "size": "180 MB", "desc": "Qwen3.5-4B calibrated multiple-choice SystemOne LoRA + pointer decision head" }),
+        json!({ "name": "kev-4b", "repo": "jaredpalmer/kev-4b", "arch": "kev-4b", "size": "180 MB", "desc": "Qwen3.5-4B calibrated multiple-choice SystemOne LoRA + pointer decision head (requires Qwen3.5-4B-Base)" }),
     ];
     Json(json!({
         "active": active,
@@ -1476,15 +2255,13 @@ pub(crate) async fn ui_decisions_switch(
     match res {
         Ok(Ok(handle)) => {
             let info = json!({
-                "ok": true,
-                "model_id": handle.model_id,
+                "name": handle.model_id,
                 "arch": handle.arch.id(),
                 "label": handle.arch.label(),
                 "path": handle.path.to_string_lossy(),
             });
-            st.ui.push_log("info", "decision", format!("Loaded decision model {} ({})", handle.model_id, handle.arch.id()));
             st.set_decision_engine(Some(handle));
-            Json(info).into_response()
+            Json(json!({ "ok": true, "active": info })).into_response()
         }
         Ok(Err(e)) => (StatusCode::BAD_REQUEST, Json(json!({ "ok": false, "error": e }))).into_response(),
         Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({ "ok": false, "error": format!("{e}") }))).into_response(),
