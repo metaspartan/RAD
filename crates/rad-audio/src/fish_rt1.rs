@@ -16,6 +16,8 @@ pub const FISH_RT1_HOP: usize = 160;
 pub const FISH_RT1_IM_START_ID: i32 = 248045;
 pub const FISH_RT1_EOS_ID: i32 = 248046;
 pub const FISH_RT1_PAD_ID: i32 = 248044;
+pub const FISH_RT1_THINK_START_ID: i32 = 248068;
+pub const FISH_RT1_THINK_END_ID: i32 = 248069;
 pub const FISH_RT1_AUDIO_START_ID: i32 = 248070;
 pub const FISH_RT1_AUDIO_END_ID: i32 = 248071;
 pub const FISH_RT1_AUDIO_PAD_ID: i32 = 248076;
@@ -340,29 +342,35 @@ impl FishAudioEncoder {
             Ok(out)
         };
         let mut seq: Vec<Vec<f32>> = if let (Some(c1), Some(c2), Some(c3), Some(co)) = (&self.conv1, &self.conv2, &self.conv3, &self.conv_out) {
-            let mut mel_ft = vec![0.0f32; FISH_RT1_MEL_BINS * n_frames];
-            for f in 0..n_frames {
-                for m in 0..FISH_RT1_MEL_BINS {
-                    mel_ft[m * n_frames + f] = mel[f * FISH_RT1_MEL_BINS + m];
-                }
-            }
-            let (h1, f1, t1) = c1.forward_s2_p1_gelu(&mel_ft, FISH_RT1_MEL_BINS, n_frames);
-            let (h2, f2, t2) = c2.forward_s2_p1_gelu(&h1, f1, t1);
-            let (h3, f3, t3) = c3.forward_s2_p1_gelu(&h2, f2, t2);
-            let c_out = c3.c_out;
-            let hw3 = f3 * t3;
-            let mut toks = Vec::with_capacity(t3);
-            for t in 0..t3 {
-                let mut flat = vec![0.0f32; co.n_in];
-                for c in 0..c_out {
-                    for f in 0..f3 {
-                        let dst_idx = c * f3 + f;
-                        if dst_idx < flat.len() {
-                            flat[dst_idx] = h3[c * hw3 + f * t3 + t];
-                        }
+            let mut toks = Vec::new();
+            let block_frames = 100usize;
+            let mut off = 0usize;
+            while off < n_frames {
+                let cur_f = (n_frames - off).min(block_frames);
+                let mut mel_ft = vec![0.0f32; FISH_RT1_MEL_BINS * cur_f];
+                for f in 0..cur_f {
+                    for m in 0..FISH_RT1_MEL_BINS {
+                        mel_ft[m * cur_f + f] = mel[(off + f) * FISH_RT1_MEL_BINS + m];
                     }
                 }
-                toks.push(run_lin(co, &flat)?);
+                let (h1, f1, t1) = c1.forward_s2_p1_gelu(&mel_ft, FISH_RT1_MEL_BINS, cur_f);
+                let (h2, f2, t2) = c2.forward_s2_p1_gelu(&h1, f1, t1);
+                let (h3, f3, t3) = c3.forward_s2_p1_gelu(&h2, f2, t2);
+                let c_out = c3.c_out;
+                let hw3 = f3 * t3;
+                for t in 0..t3 {
+                    let mut flat = vec![0.0f32; co.n_in];
+                    for c in 0..c_out {
+                        for f in 0..f3 {
+                            let dst_idx = c * f3 + f;
+                            if dst_idx < flat.len() {
+                                flat[dst_idx] = h3[c * hw3 + f * t3 + t];
+                            }
+                        }
+                    }
+                    toks.push(run_lin(co, &flat)?);
+                }
+                off += cur_f;
             }
             toks
         } else {
@@ -412,18 +420,20 @@ impl FishAudioEncoder {
                 vs.push(v);
             }
             for t in 0..n_tok {
+                let win_start = t.saturating_sub(255);
+                let win_len = t + 1 - win_start;
                 let mut attn_out = vec![0.0f32; d_model];
                 for h in 0..n_heads {
                     let h0 = h * hd;
-                    let mut scores = vec![0.0f32; n_tok];
+                    let mut scores = vec![0.0f32; win_len];
                     let mut mx = f32::NEG_INFINITY;
-                    for j in 0..n_tok {
+                    for (idx, j) in (win_start..=t).enumerate() {
                         let mut dot = 0.0f32;
                         for d in 0..hd {
                             dot += qs[t][h0 + d] * ks[j][h0 + d];
                         }
                         let sv = dot * scale;
-                        scores[j] = sv;
+                        scores[idx] = sv;
                         if sv > mx {
                             mx = sv;
                         }
@@ -434,8 +444,8 @@ impl FishAudioEncoder {
                         denom += *sv;
                     }
                     let inv_d = 1.0 / denom.max(1e-9);
-                    for j in 0..n_tok {
-                        let w = scores[j] * inv_d;
+                    for (idx, j) in (win_start..=t).enumerate() {
+                        let w = scores[idx] * inv_d;
                         for d in 0..hd {
                             attn_out[h0 + d] += w * vs[j][h0 + d];
                         }
@@ -574,7 +584,15 @@ impl FishRealtime1Engine {
             prompt_ids.extend(enc.get_ids().iter().map(|&id| id as i32));
         }
         prompt_ids.push(FISH_RT1_IM_START_ID);
-        if let Ok(enc) = tk.encode("assistant\n<think>\n\n</think>\n", false) {
+        if let Ok(enc) = tk.encode("assistant\n", false) {
+            prompt_ids.extend(enc.get_ids().iter().map(|&id| id as i32));
+        }
+        prompt_ids.push(FISH_RT1_THINK_START_ID);
+        if let Ok(enc) = tk.encode("\n\n", false) {
+            prompt_ids.extend(enc.get_ids().iter().map(|&id| id as i32));
+        }
+        prompt_ids.push(FISH_RT1_THINK_END_ID);
+        if let Ok(enc) = tk.encode("\n", false) {
             prompt_ids.extend(enc.get_ids().iter().map(|&id| id as i32));
         }
         let mut out_ids: Vec<u32> = Vec::new();
