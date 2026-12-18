@@ -101,6 +101,7 @@
       <button class="tab" data-tab="audio">Audio</button>
       <button class="tab" data-tab="video">Video</button>
       <button class="tab" data-tab="3d">3D</button>
+      <button class="tab" data-tab="decisions">Decisions</button>
       <button class="tab" data-tab="models">Models <span class="t-cnt" id="cntModels">0</span></button>
       <button class="tab" data-tab="dojo">WeightDojo</button>
       <button class="tab" data-tab="train">Training</button>
@@ -378,6 +379,56 @@
           <div class="compose">
             <textarea id="rtTextInput" rows="2" placeholder="Or type a message to trigger live streaming voice reply..."></textarea>
             <button class="btn-solid" id="btnRtSendText" type="button">Speak</button>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <section class="panel" id="tab-decisions">
+      <div class="studio-split">
+        <div class="studio-col">
+          <div class="sec-head">
+            <span class="sec-title">SYSTEMONE DECISION ENGINE</span>
+            <div class="pipe-hdr-ctrls">
+              <span class="sec-sub" id="decModelLabel">LLM Fallback</span>
+              <button class="btn-line" id="btnDecRefresh" type="button">Refresh</button>
+            </div>
+          </div>
+          <div class="flux-form">
+            <div class="model-picker-row">
+              <select id="decModelSelect" class="inp-sel model-sel" title="Select dedicated decision model or active LLM fallback"></select>
+              <button class="btn-line" id="btnDecSwitch" type="button">Switch &amp; Load</button>
+            </div>
+            <div class="dec-pull-strip" id="decQuickPullRow"></div>
+            <div class="dec-presets" id="decPresetBar">
+              <button class="btn-line dec-preset-btn" data-preset="invoice" type="button">Invoice Triage</button>
+              <button class="btn-line dec-preset-btn" data-preset="support" type="button">Support Router</button>
+              <button class="btn-line dec-preset-btn" data-preset="safety" type="button">Safety Guardrail</button>
+              <button class="btn-line dec-preset-btn" data-preset="needle" type="button">Needle Tool Route</button>
+              <button class="btn-line dec-preset-btn" data-preset="mirage" type="button">Mirage Visual Check</button>
+            </div>
+            <label class="dec-field-lbl">State / Context (JSON or text)</label>
+            <textarea id="decStateInput" class="inp-area dec-mono-area" rows="4" placeholder='{"vendor": "Acme Cloud", "amount": 4250, "po_matched": true}'></textarea>
+            <label class="dec-field-lbl">Questions Schema (JSON)</label>
+            <textarea id="decQuestionsInput" class="inp-area dec-mono-area" rows="7" placeholder='{"action": {"type": "choice", "instructions": "Choose invoice disposition", "criteria": {"approve": "Valid PO match", "review": "Needs finance review", "reject": "Fraud or mismatch"}}}'></textarea>
+            <div class="flux-row">
+              <label class="lbl-num">Image (Mirage / Clef-2) <input id="decImageInput" type="file" accept="image/*"></label>
+              <label class="lbl-num">Conformal alpha <input id="decAlphaRange" type="range" min="0.01" max="0.35" step="0.01" value="0.10"> <span id="decAlphaVal" class="mono">0.10</span></label>
+              <button class="btn-solid" id="btnRunDecision" type="button">Run Decision</button>
+            </div>
+          </div>
+          <div class="flux-foot">
+            <span id="decTimingLine">Ready · POST /v1/systemone · /v1/decisions · /v1/classify</span>
+            <span id="decArchBadge" class="sec-sub">single forward pass</span>
+          </div>
+        </div>
+        <div class="studio-col">
+          <div class="sec-head">
+            <span class="sec-title">CALIBRATED PROBABILITIES &amp; CONFORMAL SETS</span>
+            <span class="sec-sub">/v1/systemone</span>
+          </div>
+          <div class="dec-output-stage" id="decOutputStage">
+            <div class="empty">Run a decision query with Laya, Needle 3, Mirage, Clef-2, Kev-4B, or active LLM fallback to inspect calibrated probabilities, conformal prediction sets, and abstain/unbound signals.</div>
           </div>
         </div>
       </div>

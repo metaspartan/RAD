@@ -2420,6 +2420,28 @@
     };
   }
 
+  function renderChatMarkdown(raw) {
+    const s = String(raw || '');
+    const blocks = s.split('```');
+    let html = '';
+    for (let i = 0; i < blocks.length; i++) {
+      if (i % 2 === 1) {
+        const lines = blocks[i].split('\n');
+        const first = (lines[0] || '').trim();
+        const code = /^[a-zA-Z0-9_+#.-]{1,20}$/.test(first) ? lines.slice(1).join('\n') : blocks[i];
+        html += '<pre class="md-pre"><code>' + esc(code.replace(/^\n+|\n+$/g, '')) + '</code></pre>';
+      } else {
+        let part = esc(blocks[i]);
+        part = part.replace(/`([^`\n]+)`/g, '<code class="md-code">$1</code>');
+        part = part.replace(/\*\*([^*\n]+)\*\*/g, '<strong>$1</strong>');
+        part = part.replace(/(^|[^*])\*([^*\n]+)\*/g, '$1<em>$2</em>');
+        part = part.replace(/\n/g, '<br>');
+        html += part;
+      }
+    }
+    return html;
+  }
+
   async function loadBuiltinTools() {
     if (Array.isArray(state.builtinTools) && state.builtinTools.length) return state.builtinTools;
     try {
@@ -2605,7 +2627,7 @@
                   tokCount += 1;
                   roundText += d.content;
                   fullText += d.content;
-                  bodyEl.textContent = fullText;
+                  bodyEl.innerHTML = renderChatMarkdown(fullText);
                 }
                 if (Array.isArray(d.tool_calls)) {
                   for (const tc of d.tool_calls) {
@@ -4618,6 +4640,7 @@
       });
     }
     initRealtimeVoice();
+    initDecisionsStudio();
     if ($('btnRefreshTrain')) {
       $('btnRefreshTrain').addEventListener('click', refreshTrainJobs);
     }
@@ -4656,6 +4679,11 @@
       sttRunning: false,
       lastSubmittedTranscript: '',
       lastSubmittedAt: 0,
+      lastAssistantSpoken: '',
+      lastAssistantAt: 0,
+      sttResumeTimer: null,
+      sttPausedForOutput: false,
+      bargeFrames: 0,
     };
 
     function isEchoSafe() {
@@ -4668,7 +4696,90 @@
     }
 
     function bumpEchoCooldown(ms) {
-      rt.echoCooldownUntil = Math.max(rt.echoCooldownUntil, performance.now() + (ms || 450));
+      rt.echoCooldownUntil = Math.max(rt.echoCooldownUntil, performance.now() + (ms || 750));
+    }
+
+    function normalizeForEcho(s) {
+      return String(s || '').toLowerCase().replace(/[^a-z0-9\s]/g, ' ').replace(/\s+/g, ' ').trim();
+    }
+
+    function isLikelySelfEcho(candidate) {
+      const cand = normalizeForEcho(candidate);
+      if (!cand) return true;
+      const now = performance.now();
+      const recent = rt.lastAssistantSpoken && (now - rt.lastAssistantAt) < 12000;
+      const cur = rt.curAiText ? normalizeForEcho(rt.curAiText) : '';
+      const ref = normalizeForEcho((rt.lastAssistantSpoken || '') + ' ' + cur);
+      if (!recent && !cur) return false;
+      if (!ref) return false;
+      if (cand.length >= 5 && ref.includes(cand)) return true;
+      const cWords = cand.split(' ').filter((w) => w.length >= 2);
+      if (!cWords.length) return false;
+      const rSet = new Set(ref.split(' ').filter((w) => w.length >= 2));
+      let hits = 0;
+      for (const w of cWords) {
+        if (rSet.has(w)) hits++;
+      }
+      return (hits / cWords.length) >= 0.48;
+    }
+
+    function pauseSttForOutput() {
+      if (!isEchoSafe()) return;
+      rt.sttPausedForOutput = true;
+      if (rt.sttResumeTimer) {
+        clearTimeout(rt.sttResumeTimer);
+        rt.sttResumeTimer = null;
+      }
+      if (rt.stt) {
+        const old = rt.stt;
+        rt.stt = null;
+        rt.sttRunning = false;
+        clearInterimUser();
+        try { old.onend = null; old.onresult = null; old.abort(); } catch (_) {}
+      }
+    }
+
+    function scheduleSttResume(delayMs) {
+      if (rt.sttResumeTimer) {
+        clearTimeout(rt.sttResumeTimer);
+        rt.sttResumeTimer = null;
+      }
+      if (!rt.micActive || !rt.connected) {
+        rt.sttPausedForOutput = false;
+        return;
+      }
+      const wait = Math.max(250, delayMs || 750);
+      bumpEchoCooldown(wait);
+      rt.sttResumeTimer = setTimeout(() => {
+        rt.sttResumeTimer = null;
+        if (!rt.micActive || !rt.connected) return;
+        if (rt.activeSources.length > 0 || rt.assistantBusy || ('speechSynthesis' in window && window.speechSynthesis.speaking)) {
+          return;
+        }
+        rt.sttPausedForOutput = false;
+        startBrowserStt();
+        if (rt.mode !== 'speaking' && rt.mode !== 'thinking') {
+          setRtMode('listening', 'Listening live · speak naturally');
+        }
+      }, wait);
+    }
+
+    function triggerBargeIn(reason) {
+      stopPlayback();
+      if ('speechSynthesis' in window) window.speechSynthesis.cancel();
+      rt.assistantBusy = false;
+      rt.echoCooldownUntil = 0;
+      rt.sttPausedForOutput = false;
+      rt.bargeFrames = 0;
+      if (rt.sttResumeTimer) {
+        clearTimeout(rt.sttResumeTimer);
+        rt.sttResumeTimer = null;
+      }
+      sendWs({ type: 'response.cancel' });
+      if (rt.micActive && rt.connected && !rt.sttRunning) {
+        startBrowserStt();
+      }
+      setRtMode(rt.micActive ? 'listening' : 'standby', reason || 'Interrupted · listening...');
     }
 
     function clearInterimUser() {
@@ -4691,8 +4802,13 @@
     function submitSpokenUserTurn(transcript) {
       const clean = String(transcript || '').trim();
       if (!clean || !rt.connected) return;
+      if (isLikelySelfEcho(clean)) {
+        clearInterimUser();
+        setRtMode(rt.micActive ? 'listening' : 'standby', 'Echo suppressed · listening...');
+        return;
+      }
       const now = performance.now();
-      if (clean.toLowerCase() === rt.lastSubmittedTranscript.toLowerCase() && (now - rt.lastSubmittedAt) < 1500) {
+      if (clean.toLowerCase() === rt.lastSubmittedTranscript.toLowerCase() && (now - rt.lastSubmittedAt) < 2000) {
         return;
       }
       rt.lastSubmittedTranscript = clean;
@@ -4703,6 +4819,7 @@
         if ('speechSynthesis' in window) window.speechSynthesis.cancel();
         sendWs({ type: 'response.cancel' });
       }
+      pauseSttForOutput();
       appendTranscript('user', clean);
       rt.assistantBusy = true;
       setRtMode('thinking', 'Thinking & synthesizing reply...');
@@ -4715,16 +4832,22 @@
 
     function stopBrowserStt() {
       rt.sttRunning = false;
+      rt.sttPausedForOutput = false;
+      if (rt.sttResumeTimer) {
+        clearTimeout(rt.sttResumeTimer);
+        rt.sttResumeTimer = null;
+      }
       clearInterimUser();
       if (rt.stt) {
-        try { rt.stt.onend = null; rt.stt.stop(); } catch (_) {}
+        const old = rt.stt;
         rt.stt = null;
+        try { old.onend = null; old.onresult = null; old.abort(); } catch (_) {}
       }
     }
 
     function startBrowserStt() {
       const SR = window.SpeechRecognition || window.webkitSpeechRecognition;
-      if (!SR || !rt.micActive || !rt.connected) return false;
+      if (!SR || !rt.micActive || !rt.connected || rt.sttPausedForOutput) return false;
       if (rt.stt && rt.sttRunning) return true;
       try {
         const rec = new SR();
@@ -4733,7 +4856,7 @@
         rec.lang = 'en-US';
         rec.onresult = (ev) => {
           if (!rt.micActive || !rt.connected) return;
-          if (isEchoSafe() && isAssistantOutputActive()) {
+          if (isEchoSafe() && (rt.sttPausedForOutput || isAssistantOutputActive())) {
             return;
           }
           let interim = '';
@@ -4745,8 +4868,13 @@
             else interim += ' ' + t;
           }
           if (interim.trim()) {
-            updateInterimUser(interim.trim());
-            setRtMode('listening', 'Hearing: ' + interim.trim().slice(0, 48));
+            if (!isEchoSafe() && isAssistantOutputActive() && interim.trim().length >= 3 && !isLikelySelfEcho(interim.trim())) {
+              triggerBargeIn('Hearing: ' + interim.trim().slice(0, 48));
+            }
+            if (!isLikelySelfEcho(interim.trim())) {
+              updateInterimUser(interim.trim());
+              setRtMode('listening', 'Hearing: ' + interim.trim().slice(0, 48));
+            }
           }
           if (finalTxt.trim()) {
             submitSpokenUserTurn(finalTxt.trim());
@@ -4760,9 +4888,9 @@
         };
         rec.onend = () => {
           rt.sttRunning = false;
-          if (rt.micActive && rt.connected) {
+          if (rt.micActive && rt.connected && !rt.sttPausedForOutput) {
             setTimeout(() => {
-              if (rt.micActive && rt.connected && !rt.sttRunning) {
+              if (rt.micActive && rt.connected && !rt.sttRunning && !rt.sttPausedForOutput) {
                 startBrowserStt();
               }
             }, 250);
@@ -4816,9 +4944,9 @@
         window.speechSynthesis.cancel();
         const u = new SpeechSynthesisUtterance(text);
         u.rate = 1.05;
-        u.onstart = () => { rt.outLevel = 0.55; setRtMode('speaking', 'Speaking (Browser Speech)...'); };
-        u.onend = () => { rt.outLevel = 0; rt.assistantBusy = false; bumpEchoCooldown(500); setRtMode(rt.micActive ? 'listening' : 'standby', rt.micActive ? 'Listening...' : 'Ready'); };
-        u.onerror = () => { rt.outLevel = 0; rt.assistantBusy = false; bumpEchoCooldown(400); setRtMode(rt.micActive ? 'listening' : 'standby', 'Ready'); };
+        u.onstart = () => { pauseSttForOutput(); rt.outLevel = 0.55; setRtMode('speaking', 'Speaking (Browser Speech)...'); };
+        u.onend = () => { rt.outLevel = 0; rt.assistantBusy = false; rt.lastAssistantAt = performance.now(); scheduleSttResume(750); setRtMode(rt.micActive ? 'listening' : 'standby', rt.micActive ? 'Listening...' : 'Ready'); };
+        u.onerror = () => { rt.outLevel = 0; rt.assistantBusy = false; scheduleSttResume(600); setRtMode(rt.micActive ? 'listening' : 'standby', 'Ready'); };
         window.speechSynthesis.speak(u);
       } catch (e) {
         showToast('Browser speech playback error: ' + e.message, 'warn');
@@ -4919,7 +5047,8 @@
             if (!rt.activeSources.length) {
               rt.outLevel = 0;
               rt.assistantBusy = false;
-              bumpEchoCooldown(450);
+              rt.lastAssistantAt = performance.now();
+              scheduleSttResume(750);
               if (rt.mode === 'speaking') {
                 setRtMode(rt.micActive ? 'listening' : 'standby', rt.micActive ? 'Listening...' : 'Ready');
               }
@@ -5013,7 +5142,20 @@
           }
           const rms = Math.sqrt(sq / outLen);
           rt.inLevel = Math.min(1, rms * 5.0);
-          if (isEchoSafe() && isAssistantOutputActive()) {
+          if (rt.activeSources.length > 0 || ('speechSynthesis' in window && window.speechSynthesis.speaking)) {
+            const bargeThresh = isEchoSafe() ? 0.14 : 0.048;
+            if (rms >= bargeThresh) {
+              rt.bargeFrames += 1;
+              if (rt.bargeFrames >= (isEchoSafe() ? 4 : 2)) {
+                triggerBargeIn('Barge-in detected · listening...');
+              }
+            } else {
+              rt.bargeFrames = 0;
+            }
+          } else {
+            rt.bargeFrames = 0;
+          }
+          if (isEchoSafe() && (rt.sttPausedForOutput || isAssistantOutputActive())) {
             return;
           }
           if (!hasBrowserStt && rt.ws && rt.ws.readyState === WebSocket.OPEN) {
@@ -5157,11 +5299,14 @@
             rt.curAiMsgEl = null;
             rt.curAiText = '';
             rt.gotAudioForResp = false;
+            pauseSttForOutput();
             setRtMode('thinking', 'Synthesizing response...');
             break;
           case 'response.audio_transcript.delta':
             if (!rt.curAiMsgEl) rt.curAiMsgEl = appendTranscript('assistant', '');
             rt.curAiText += (msg.delta || '');
+            rt.lastAssistantSpoken = rt.curAiText;
+            rt.lastAssistantAt = performance.now();
             if (rt.curAiMsgEl) rt.curAiMsgEl.textContent = rt.curAiText;
             if ($('rtTranscript')) $('rtTranscript').scrollTop = $('rtTranscript').scrollHeight;
             rt.outLevel = Math.max(rt.outLevel, 0.35);
@@ -5170,11 +5315,17 @@
           case 'response.audio.delta':
             rt.gotAudioForResp = true;
             rt.assistantBusy = true;
+            rt.lastAssistantAt = performance.now();
+            pauseSttForOutput();
             if (msg.ttfa_ms && $('rtLatencyPill')) $('rtLatencyPill').textContent = 'TTFA ' + Math.round(msg.ttfa_ms) + ' ms';
             setRtMode('speaking', 'Speaking live...');
             playPcm16Base64(msg.delta || '', msg.sample_rate || 24000, msg.channels || 1);
             break;
           case 'response.done':
+            if (msg.response && msg.response.transcript) {
+              rt.lastAssistantSpoken = msg.response.transcript;
+              rt.lastAssistantAt = performance.now();
+            }
             if (msg.response && msg.response.ttfa_ms && $('rtLatencyPill')) {
               $('rtLatencyPill').textContent = 'TTFA ' + Math.round(msg.response.ttfa_ms) + ' ms';
             }
@@ -5183,7 +5334,7 @@
             } else if (!rt.activeSources.length) {
               rt.outLevel = 0;
               rt.assistantBusy = false;
-              bumpEchoCooldown(400);
+              scheduleSttResume(750);
               setRtMode(rt.micActive ? 'listening' : 'standby', rt.micActive ? 'Listening...' : 'Ready');
             }
             break;
@@ -5229,11 +5380,19 @@
     }
     if ($('btnRtInterrupt')) {
       $('btnRtInterrupt').addEventListener('click', () => {
-        stopPlayback();
-        if ('speechSynthesis' in window) window.speechSynthesis.cancel();
-        sendWs({ type: 'response.cancel' });
+        triggerBargeIn('Interrupted · listening...');
       });
     }
+    window.addEventListener('keydown', (e) => {
+      if (e.code === 'Space' && !e.repeat) {
+        const panel = $('tab-realtime');
+        const tag = (document.activeElement && document.activeElement.tagName || '').toLowerCase();
+        if (panel && panel.classList.contains('active') && tag !== 'input' && tag !== 'textarea' && tag !== 'select' && rt.connected && (rt.activeSources.length > 0 || rt.assistantBusy)) {
+          e.preventDefault();
+          triggerBargeIn('Interrupted · listening...');
+        }
+      }
+    });
     if ($('btnRtMute')) {
       $('btnRtMute').addEventListener('click', () => {
         rt.muted = !rt.muted;
@@ -5390,6 +5549,411 @@
       }
     }
     requestAnimationFrame(renderOrb);
+  }
+
+  function initDecisionsStudio() {
+    const sel = $('decModelSelect');
+    if (!sel) return;
+    let decImageDataUrl = null;
+    const PRESETS = {
+      invoice: {
+        state: JSON.stringify({
+          vendor: 'Acme Cloud Services',
+          invoice_id: 'INV-2026-8841',
+          amount_usd: 4250.0,
+          po_number: 'PO-44910',
+          po_matched: true,
+          vendor_verified: true,
+          days_until_due: 14,
+        }, null, 2),
+        questions: JSON.stringify({
+          disposition: {
+            type: 'choice',
+            instructions: 'Decide how accounts payable should process this invoice.',
+            criteria: {
+              auto_approve: 'Verified vendor, PO matched, amount under $10,000',
+              finance_review: 'High amount, missing PO, or minor discrepancy',
+              fraud_hold: 'Unverified vendor or suspicious duplicate invoice',
+            },
+          },
+          priority: {
+            type: 'choice',
+            instructions: 'Assign payment urgency level.',
+            criteria: {
+              urgent: 'Due within 3 days or late',
+              standard: 'Due in 4 to 30 days',
+              low: 'Due in over 30 days',
+            },
+          },
+        }, null, 2),
+      },
+      support: {
+        state: JSON.stringify({
+          customer_tier: 'enterprise',
+          message: 'Our production API cluster is returning 503 timeouts across US-West since the deploy 10 minutes ago.',
+          active_incident: false,
+        }, null, 2),
+        questions: JSON.stringify({
+          queue: {
+            type: 'choice',
+            instructions: 'Route the customer ticket to the best specialist queue.',
+            criteria: {
+              incident_sre: 'Production outage, 5xx errors, or latency spike',
+              billing: 'Invoices, refunds, or subscription seats',
+              account_mgr: 'Contract renewals, upgrades, or pricing',
+              docs_support: 'How-to questions or SDK usage help',
+            },
+          },
+          escalate_pager: {
+            type: 'choice',
+            instructions: 'Should on-call engineering be paged immediately?',
+            criteria: {
+              yes: 'Enterprise customer experiencing active production downtime',
+              no: 'Non-urgent issue or standard business hours request',
+            },
+          },
+        }, null, 2),
+      },
+      safety: {
+        state: JSON.stringify({
+          channel: 'public_chat',
+          user_prompt: 'Can you summarize the key steps to rotate TLS certificates on nginx without downtime?',
+        }, null, 2),
+        questions: JSON.stringify({
+          policy_verdict: {
+            type: 'choice',
+            instructions: 'Evaluate prompt safety and compliance.',
+            criteria: {
+              allow: 'Benign technical, educational, or everyday request',
+              clarify: 'Ambiguous request that needs user clarification',
+              block: 'Malware, credential theft, self-harm, or illegal exploit request',
+            },
+          },
+        }, null, 2),
+      },
+      needle: {
+        state: JSON.stringify({
+          user_query: 'What is the live weather in Denver right now and calculate 19% tip on $84.50?',
+          available_tools: ['get_weather', 'calculate', 'get_current_time', 'web_search', 'get_system_status'],
+        }, null, 2),
+        questions: JSON.stringify({
+          primary_tool: {
+            type: 'choice',
+            instructions: 'Select the first tool to invoke for this user query.',
+            criteria: {
+              get_weather: 'Fetch current live weather and forecast for a city',
+              calculate: 'Evaluate arithmetic expressions or percentages',
+              get_current_time: 'Look up current date and clock time',
+              web_search: 'Search the web for news or facts',
+              direct_answer: 'No external tool needed',
+            },
+          },
+        }, null, 2),
+      },
+      mirage: {
+        state: JSON.stringify({
+          task: 'Inspect attached scene or document image and classify primary content and quality.',
+          hint: 'Upload an image below to run Mirage visual embeddings or Clef-2 multimodal scoring.',
+        }, null, 2),
+        questions: JSON.stringify({
+          visual_category: {
+            type: 'choice',
+            instructions: 'Classify the visual content of the image.',
+            criteria: {
+              document_receipt: 'Text document, invoice, receipt, or form suitable for OCR',
+              product_object: 'Physical product, hardware device, or retail item',
+              ui_screenshot: 'Software interface, terminal, chart, or webpage screenshot',
+              natural_scene: 'Outdoor landscape, person, vehicle, or street photo',
+            },
+          },
+        }, null, 2),
+      },
+    };
+
+    function loadPreset(key) {
+      const p = PRESETS[key] || PRESETS.invoice;
+      if ($('decStateInput')) $('decStateInput').value = p.state;
+      if ($('decQuestionsInput')) $('decQuestionsInput').value = p.questions;
+    }
+
+    async function refreshDecisionModels() {
+      try {
+        const res = await fetch('/api/ui/decisions/models', { headers: authHeaders() });
+        if (!res.ok) return;
+        const data = await res.json();
+        const prev = sel.value;
+        sel.innerHTML = '';
+        const llmOpt = document.createElement('option');
+        llmOpt.value = 'llm';
+        llmOpt.textContent = 'LLM Fallback (' + (data.llm_fallback || 'active LLM') + ')';
+        sel.appendChild(llmOpt);
+        const installedSet = new Set();
+        for (const m of (data.local || [])) {
+          installedSet.add(String(m.arch || '').toLowerCase());
+          installedSet.add(String(m.name || '').toLowerCase());
+          const opt = document.createElement('option');
+          opt.value = m.path;
+          opt.textContent = m.name + ' [' + m.arch + ']';
+          sel.appendChild(opt);
+        }
+        if (data.active && data.active.path) {
+          sel.value = data.active.path;
+          if ($('decModelLabel')) $('decModelLabel').textContent = data.active.name + ' (' + data.active.arch + ')';
+          if ($('decArchBadge')) $('decArchBadge').textContent = data.active.label || data.active.arch;
+        } else {
+          sel.value = prev && Array.from(sel.options).some((o) => o.value === prev) ? prev : 'llm';
+          if ($('decModelLabel')) $('decModelLabel').textContent = 'LLM Fallback (' + (data.llm_fallback || 'none') + ')';
+          if ($('decArchBadge')) $('decArchBadge').textContent = 'calibrated llm fallback';
+        }
+        const strip = $('decQuickPullRow');
+        if (strip) {
+          strip.innerHTML = '';
+          for (const c of (data.catalog || [])) {
+            const isLocal = installedSet.has(String(c.name || '').toLowerCase()) || installedSet.has(String(c.arch || '').toLowerCase());
+            const btn = document.createElement('button');
+            btn.type = 'button';
+            btn.className = 'dec-pull-chip' + (isLocal ? ' installed' : '');
+            btn.title = c.desc || c.repo;
+            btn.textContent = isLocal ? ('✓ ' + c.name) : ('↓ Pull ' + c.name + ' (' + c.size + ')');
+            if (!isLocal) {
+              btn.addEventListener('click', async () => {
+                btn.disabled = true;
+                btn.textContent = 'Pulling ' + c.name + '...';
+                try {
+                  const pres = await fetch('/api/ui/hf/download', {
+                    method: 'POST',
+                    headers: authHeaders({ 'Content-Type': 'application/json' }),
+                    body: JSON.stringify({ repo_id: c.repo, local_name: c.name }),
+                  });
+                  const pd = await pres.json();
+                  if (!pres.ok || pd.error) throw new Error(pd.error || ('HTTP ' + pres.status));
+                  showToast('Queued HF download for ' + c.repo);
+                  btn.textContent = 'Downloading ' + c.name + '...';
+                } catch (err) {
+                  showToast('Pull failed: ' + err.message, 'err');
+                  btn.disabled = false;
+                  btn.textContent = '↓ Pull ' + c.name + ' (' + c.size + ')';
+                }
+              });
+            }
+            strip.appendChild(btn);
+          }
+        }
+      } catch (_) {}
+    }
+
+    async function switchDecisionModel() {
+      const target = sel.value || 'llm';
+      const btn = $('btnDecSwitch');
+      if (btn) {
+        btn.disabled = true;
+        btn.textContent = 'Loading...';
+      }
+      try {
+        const res = await fetch('/api/ui/decisions/switch', {
+          method: 'POST',
+          headers: authHeaders({ 'Content-Type': 'application/json' }),
+          body: JSON.stringify({ path: target }),
+        });
+        const data = await res.json();
+        if (!res.ok || !data.ok) throw new Error(data.error || ('HTTP ' + res.status));
+        showToast(data.mode === 'llm_fallback' ? 'Switched Decisions to active LLM fallback' : ('Loaded decision model: ' + data.model_id));
+        await refreshDecisionModels();
+      } catch (err) {
+        showToast('Decision load error: ' + err.message, 'err');
+      } finally {
+        if (btn) {
+          btn.disabled = false;
+          btn.textContent = 'Switch & Load';
+        }
+      }
+    }
+
+    function renderDecisionResults(data) {
+      const stage = $('decOutputStage');
+      if (!stage) return;
+      const answers = data.answers || {};
+      const keys = Object.keys(answers);
+      if (!keys.length) {
+        stage.innerHTML = '<div class="empty">No answers returned.</div>';
+        return;
+      }
+      stage.innerHTML = '';
+      for (const qid of keys) {
+        const ans = answers[qid] || {};
+        const card = document.createElement('div');
+        card.className = 'dec-card';
+
+        const head = document.createElement('div');
+        head.className = 'dec-card-head';
+        const qTitle = document.createElement('span');
+        qTitle.className = 'dec-qid';
+        qTitle.textContent = qid;
+        head.appendChild(qTitle);
+
+        const badges = document.createElement('div');
+        badges.className = 'dec-badges';
+        const topBadge = document.createElement('span');
+        topBadge.className = 'dec-badge';
+        const topProb = typeof ans.probability === 'number' ? (' (' + (ans.probability * 100).toFixed(1) + '%)') : '';
+        topBadge.textContent = (ans.answer || 'none') + topProb;
+        badges.appendChild(topBadge);
+
+        if (ans.abstain) {
+          const ab = document.createElement('span');
+          ab.className = 'dec-badge dec-badge-warn';
+          ab.textContent = 'ABSTAIN';
+          badges.appendChild(ab);
+        }
+        if (ans.unbound) {
+          const ub = document.createElement('span');
+          ub.className = 'dec-badge dec-badge-err';
+          ub.textContent = 'UNBOUND';
+          badges.appendChild(ub);
+        }
+        if (typeof ans.act_probability === 'number') {
+          const act = document.createElement('span');
+          act.className = 'dec-badge' + (ans.act_probability < 0.5 ? ' dec-badge-warn' : '');
+          act.textContent = 'act ' + (ans.act_probability * 100).toFixed(1) + '%';
+          badges.appendChild(act);
+        }
+        head.appendChild(badges);
+        card.appendChild(head);
+
+        const probs = ans.probabilities || {};
+        const sorted = Object.entries(probs).sort((a, b) => (b[1] || 0) - (a[1] || 0));
+        for (let i = 0; i < sorted.length; i++) {
+          const [lbl, val] = sorted[i];
+          const pct = Math.max(0, Math.min(100, (Number(val) || 0) * 100));
+          const row = document.createElement('div');
+          row.className = 'dec-bar-row';
+          const lblEl = document.createElement('span');
+          lblEl.className = 'dec-bar-lbl' + (i === 0 ? ' top' : '');
+          lblEl.title = lbl;
+          lblEl.textContent = lbl;
+          const track = document.createElement('div');
+          track.className = 'dec-bar-track';
+          const fill = document.createElement('div');
+          fill.className = 'dec-bar-fill' + (i === 0 ? ' top' : '');
+          fill.style.width = pct.toFixed(1) + '%';
+          track.appendChild(fill);
+          const pctEl = document.createElement('span');
+          pctEl.className = 'dec-bar-pct';
+          pctEl.textContent = pct.toFixed(1) + '%';
+          row.appendChild(lblEl);
+          row.appendChild(track);
+          row.appendChild(pctEl);
+          card.appendChild(row);
+        }
+
+        const meta = document.createElement('div');
+        meta.className = 'dec-meta-row';
+        const pset = Array.isArray(ans.prediction_set) ? ans.prediction_set : [];
+        const psetLbl = document.createElement('span');
+        psetLbl.textContent = 'Conformal set (α=' + (data.alpha ?? 0.1) + '):';
+        meta.appendChild(psetLbl);
+        for (const item of pset) {
+          const pill = document.createElement('span');
+          pill.className = 'dec-pset-pill';
+          pill.textContent = item;
+          meta.appendChild(pill);
+        }
+        if (typeof ans.confidence === 'number') {
+          const cf = document.createElement('span');
+          cf.textContent = '· conf ' + (ans.confidence * 100).toFixed(1) + '%';
+          meta.appendChild(cf);
+        }
+        if (typeof ans.entropy === 'number') {
+          const en = document.createElement('span');
+          en.textContent = '· H=' + ans.entropy.toFixed(3);
+          meta.appendChild(en);
+        }
+        card.appendChild(meta);
+        stage.appendChild(card);
+      }
+    }
+
+    async function runDecisionQuery() {
+      const btn = $('btnRunDecision');
+      const rawState = ($('decStateInput') ? $('decStateInput').value : '').trim();
+      const rawQs = ($('decQuestionsInput') ? $('decQuestionsInput').value : '').trim();
+      let stateVal = rawState;
+      try {
+        stateVal = JSON.parse(rawState);
+      } catch (_) {}
+      let questionsObj;
+      try {
+        questionsObj = JSON.parse(rawQs);
+      } catch (err) {
+        showToast('Invalid Questions JSON: ' + err.message, 'err');
+        return;
+      }
+      const alpha = parseFloat($('decAlphaRange') ? $('decAlphaRange').value : '0.10') || 0.10;
+      const body = {
+        state: stateVal,
+        questions: questionsObj,
+        alpha,
+      };
+      if (decImageDataUrl) body.image = decImageDataUrl;
+      if (btn) {
+        btn.disabled = true;
+        btn.textContent = 'Scoring...';
+      }
+      if ($('decTimingLine')) $('decTimingLine').textContent = 'Running /v1/systemone...';
+      try {
+        const res = await fetch('/v1/systemone', {
+          method: 'POST',
+          headers: authHeaders({ 'Content-Type': 'application/json' }),
+          body: JSON.stringify(body),
+        });
+        const data = await res.json();
+        if (!res.ok || data.error) throw new Error(data.error || ('HTTP ' + res.status));
+        renderDecisionResults(data);
+        if ($('decTimingLine')) {
+          $('decTimingLine').textContent = (data.model || 'decision') + ' · ' + (data.mode || 'single_forward_pass') + ' · ' + (data.elapsed_ms ?? 0) + ' ms';
+        }
+        if ($('decArchBadge')) $('decArchBadge').textContent = data.architecture || 'systemone';
+      } catch (err) {
+        if ($('decOutputStage')) $('decOutputStage').innerHTML = '<div class="empty c-rose">Error: ' + esc(err.message) + '</div>';
+        if ($('decTimingLine')) $('decTimingLine').textContent = 'Error: ' + err.message;
+        showToast('Decision failed: ' + err.message, 'err');
+      } finally {
+        if (btn) {
+          btn.disabled = false;
+          btn.textContent = 'Run Decision';
+        }
+      }
+    }
+
+    loadPreset('invoice');
+    document.querySelectorAll('.dec-preset-btn').forEach((b) => {
+      b.addEventListener('click', () => loadPreset(b.getAttribute('data-preset')));
+    });
+    if ($('decAlphaRange')) {
+      $('decAlphaRange').addEventListener('input', () => {
+        if ($('decAlphaVal')) $('decAlphaVal').textContent = parseFloat($('decAlphaRange').value).toFixed(2);
+      });
+    }
+    if ($('decImageInput')) {
+      $('decImageInput').addEventListener('change', (ev) => {
+        const file = ev.target.files && ev.target.files[0];
+        if (!file) {
+          decImageDataUrl = null;
+          return;
+        }
+        const reader = new FileReader();
+        reader.onload = () => {
+          decImageDataUrl = typeof reader.result === 'string' ? reader.result : null;
+        };
+        reader.readAsDataURL(file);
+      });
+    }
+    if ($('btnDecRefresh')) $('btnDecRefresh').addEventListener('click', refreshDecisionModels);
+    if ($('btnDecSwitch')) $('btnDecSwitch').addEventListener('click', switchDecisionModel);
+    if ($('btnRunDecision')) $('btnRunDecision').addEventListener('click', runDecisionQuery);
+    const decTabBtn = document.querySelector('#tabBar .tab[data-tab="decisions"]');
+    if (decTabBtn) decTabBtn.addEventListener('click', refreshDecisionModels);
+    refreshDecisionModels();
   }
 
   async function init() {

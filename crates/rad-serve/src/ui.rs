@@ -110,6 +110,7 @@ async fn ui_bootstrap(State(st): State<Arc<AppState>>) -> impl IntoResponse {
         "video_model": st.get_video_worker().map(|w| w.model_id.clone()),
         "mesh3d_loaded": st.get_mesh3d_worker().is_some(),
         "mesh3d_model": st.get_mesh3d_worker().map(|w| w.model_id.clone()),
+        "decision_model": st.get_decision_engine().map(|d| d.model_id.clone()),
         "vision_enabled": llm.vision_enabled,
         "spec_enabled": llm.spec_enabled,
         "spec_mode": llm.spec_mode,
@@ -2492,6 +2493,8 @@ pub(crate) fn build_ui_router(state: Arc<AppState>) -> Router {
         .route("/api/ui/hf/token", post(ui_hf_token))
         .route("/api/ui/tools", get(ui_tools_list))
         .route("/api/ui/tools/exec", post(ui_tools_exec))
+        .route("/api/ui/decisions/models", get(crate::decision_api::ui_decisions_models))
+        .route("/api/ui/decisions/switch", post(crate::decision_api::ui_decisions_switch))
         .route("/api/ui/update/status", get(ui_update_status))
         .route("/api/ui/update/check", get(ui_update_check).post(ui_update_check))
         .route("/api/ui/update/apply", post(ui_update_apply))
@@ -2499,6 +2502,9 @@ pub(crate) fn build_ui_router(state: Arc<AppState>) -> Router {
         .route("/health", get(health))
         .route("/v1/models", get(models))
         .route("/v1/chat/completions", post(chat_completions))
+        .route("/v1/systemone", post(crate::decision_api::handle_systemone))
+        .route("/v1/decisions", post(crate::decision_api::handle_systemone))
+        .route("/v1/classify", post(crate::decision_api::handle_classify))
         .route("/v1/images/generations", post(openai_images_generations))
         .route("/v1/images/edits", post(openai_images_edits))
         .route("/v1/videos/generations", post(openai_videos_generations))

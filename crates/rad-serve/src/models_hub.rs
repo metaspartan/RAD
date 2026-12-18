@@ -9,6 +9,7 @@ pub(crate) enum ModelModality {
     Video,
     Audio,
     ThreeD,
+    Decision,
 }
 
 impl ModelModality {
@@ -19,6 +20,7 @@ impl ModelModality {
             ModelModality::Video => "video",
             ModelModality::Audio => "audio",
             ModelModality::ThreeD => "3d",
+            ModelModality::Decision => "decision",
         }
     }
 }
@@ -408,6 +410,33 @@ pub(crate) const MODEL_REGISTRY: &[ModelAliasEntry] = &[
         description: "Qwen4-35B-A3B ISTA-DASLab GSQ-RCO IQ2_S (2.75bpw ultra-compact, 11.9 GB GPU + Q8_0 n-gram)",
     },
     ModelAliasEntry {
+        name: "swift-qwen4-35b-a3b",
+        aliases: &["swift-qwen4", "ukisai-swift-qwen4"],
+        modality: ModelModality::Llm,
+        repo: "ukisai/Swift-Qwen4-35B-A3B",
+        files: &[],
+        primary_file: None,
+        companion_repo: Some("RadixArk/Qwen4-35B-A3B-Dflash2"),
+        companion_dir: Some("dflash2"),
+        prefer_q8: false,
+        description: "ukisai Swift-Qwen4-35B-A3B post-trained Qwen4 MoE (full precision safetensors + DFlash 2)",
+    },
+    ModelAliasEntry {
+        name: "swift-qwen4-35b-a3b-gsq-iq2s",
+        aliases: &["swift-qwen4-iq2s", "swift-qwen4-16gb", "swift-qwen4-gsq"],
+        modality: ModelModality::Llm,
+        repo: "ukisai/Swift-Qwen4-35B-A3B-GSQ-RCO-GGUF",
+        files: &[
+            "Swift-Qwen4-35B-A3B-GSQ-RCO-IQ2_S-00001-of-00002.gguf",
+            "ngram/Qwen4-35B-A3B-ngram-Q8_0.gguf",
+        ],
+        primary_file: Some("Swift-Qwen4-35B-A3B-GSQ-RCO-IQ2_S-00001-of-00002.gguf"),
+        companion_repo: Some("RadixArk/Qwen4-35B-A3B-Dflash2"),
+        companion_dir: Some("dflash2"),
+        prefer_q8: false,
+        description: "ukisai Swift-Qwen4-35B-A3B GSQ-RCO IQ2_S (13.4 GB VRAM for 16 GB GPUs + Q8_0 n-gram + DFlash 2)",
+    },
+    ModelAliasEntry {
         name: "qwen4-35b-a3b-oq4e-mtp",
         aliases: &["qwen4-oq4e", "qwen4-mlx", "qwen4-35b-mlx"],
         modality: ModelModality::Llm,
@@ -780,6 +809,78 @@ pub(crate) const MODEL_REGISTRY: &[ModelAliasEntry] = &[
         description: "Adventists Sophon-Realtime-v2-29B full-duplex speech-to-speech model (DuplexJev Thinker + Qwen3-TTS Talker)",
     },
     ModelAliasEntry {
+        name: "realtime1-mini-thinker",
+        aliases: &["fish-realtime1-mini", "fish-rt1", "fishaudio-realtime1-mini-thinker"],
+        modality: ModelModality::Audio,
+        repo: "fishaudio/realtime1-mini-thinker",
+        files: &[],
+        primary_file: None,
+        companion_repo: None,
+        companion_dir: None,
+        prefer_q8: false,
+        description: "Fish Audio Realtime1-Mini-Thinker 35B-A3B full-duplex audio-in reasoning model (16kHz 128-mel + 32L Audio Encoder)",
+    },
+    ModelAliasEntry {
+        name: "laya",
+        aliases: &["convai-laya", "laya-decisions"],
+        modality: ModelModality::Decision,
+        repo: "convaiinnovations/laya",
+        files: &[],
+        primary_file: None,
+        companion_repo: None,
+        companion_dir: None,
+        prefer_q8: false,
+        description: "Convai Laya non-autoregressive calibrated decision engine (ModernBERT + RLCD + conformal abstain/unbound)",
+    },
+    ModelAliasEntry {
+        name: "needle3",
+        aliases: &["needle-3", "cactus-needle3"],
+        modality: ModelModality::Decision,
+        repo: "Cactus-Compute/needle3",
+        files: &[],
+        primary_file: None,
+        companion_repo: None,
+        companion_dir: None,
+        prefer_q8: false,
+        description: "Cactus Compute Needle 3 121M Engram + Hadamard tool-calling, routing & confidence model",
+    },
+    ModelAliasEntry {
+        name: "mirage",
+        aliases: &["cactus-mirage", "mirage-vision"],
+        modality: ModelModality::Decision,
+        repo: "Cactus-Compute/mirage",
+        files: &[],
+        primary_file: None,
+        companion_repo: None,
+        companion_dir: None,
+        prefer_q8: false,
+        description: "Cactus Compute Mirage compact multimodal vision-decision, detection, OCR & extraction model",
+    },
+    ModelAliasEntry {
+        name: "clef-2",
+        aliases: &["clef2", "cloudflare-clef-2"],
+        modality: ModelModality::Decision,
+        repo: "Cloudflare/clef-2",
+        files: &[],
+        primary_file: None,
+        companion_repo: None,
+        companion_dir: None,
+        prefer_q8: false,
+        description: "Cloudflare Clef-2 Qwen4 multimodal joint-schema single-forward-pass decision model",
+    },
+    ModelAliasEntry {
+        name: "kev-4b",
+        aliases: &["kev4b", "jaredpalmer-kev-4b"],
+        modality: ModelModality::Decision,
+        repo: "jaredpalmer/kev-4b",
+        files: &[],
+        primary_file: None,
+        companion_repo: None,
+        companion_dir: None,
+        prefer_q8: false,
+        description: "Kev-4B Qwen3.5-4B calibrated multiple-choice SystemOne LoRA + pointer decision head",
+    },
+    ModelAliasEntry {
         name: "minimax-music3",
         aliases: &["music3", "minimax-music-3", "minimax-music"],
         modality: ModelModality::Audio,
@@ -1070,6 +1171,13 @@ fn detect_dir_modality(dir: &Path, fallback: ModelModality) -> ModelModality {
             return ModelModality::Video;
         }
         return ModelModality::Image;
+    }
+    if dir.join("joint_head.safetensors").is_file()
+        || dir.join("mirage.safetensors").is_file()
+        || dir.join("checkpoints").join("needle3.safetensors").is_file()
+        || dir.join("typed-decisions").is_dir()
+    {
+        return ModelModality::Decision;
     }
     if dir.join("codec.safetensors").is_file()
         || dir.join("audiovae.pth").is_file()

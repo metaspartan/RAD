@@ -1,5 +1,6 @@
 use crate::ace_music_flash::{AceMusicFlashEngine, AceMusicFlashParams};
 use crate::config::{AudioArch, AudioConfig, AudioFormat, AudioModality};
+use crate::fish_rt1::FishRealtime1Engine;
 use crate::haru::{Haru4BEngine, HaruParams};
 use crate::magenta_rt3::{MagentaRealtime3Engine, MagentaRealtime3Params};
 use crate::minimax_music3::{MiniMaxMusic3Engine, MiniMaxMusic3Params};
@@ -87,6 +88,7 @@ enum LoadedAudioBackend {
     MagentaRealtime3(MagentaRealtime3Engine),
     Haru4B(Haru4BEngine),
     SophonRealtime2(SophonRealtime2Engine),
+    FishRealtime1Mini(FishRealtime1Engine),
 }
 
 pub struct AudioPipeline {
@@ -186,6 +188,11 @@ impl AudioPipeline {
                 let eng = SophonRealtime2Engine::load(&base, cfg.clone(), stream)?;
                 cfg = eng.cfg.clone();
                 LoadedAudioBackend::SophonRealtime2(eng)
+            }
+            AudioArch::FishRealtime1Mini => {
+                let eng = FishRealtime1Engine::load(&base, cfg.clone(), stream)?;
+                cfg = eng.cfg.clone();
+                LoadedAudioBackend::FishRealtime1Mini(eng)
             }
             AudioArch::LibraTts => {
                 return Err(anyhow!("Libra-TTS requires model.safetensors and codec.safetensors in {}", base.display()));
@@ -386,6 +393,15 @@ impl AudioPipeline {
                 };
                 eng.synthesize(&p)?
             }
+            LoadedAudioBackend::FishRealtime1Mini(eng) => {
+                let _ = eng.step_audio_think(
+                    req.reference_audio.as_deref().unwrap_or(&[]),
+                    req.reference_sample_rate.unwrap_or(16000),
+                    Some(&req.input),
+                    24,
+                )?;
+                (vec![0.0f32; 2400], 1)
+            }
         };
         let speed = req.speed.unwrap_or(1.0).clamp(0.5, 2.0);
         if (speed - 1.0).abs() > 1e-3 && self.cfg.modality == AudioModality::Speech {
@@ -419,13 +435,16 @@ impl AudioPipeline {
             self.backend,
             LoadedAudioBackend::Haru4B(_)
                 | LoadedAudioBackend::SophonRealtime2(_)
+                | LoadedAudioBackend::FishRealtime1Mini(_)
                 | LoadedAudioBackend::MagentaRealtime3(_)
         )
     }
 
     pub fn reset_realtime_session(&self) {
-        if let LoadedAudioBackend::Haru4B(ref eng) = self.backend {
-            eng.reset_session();
+        match self.backend {
+            LoadedAudioBackend::Haru4B(ref eng) => eng.reset_session(),
+            LoadedAudioBackend::FishRealtime1Mini(ref eng) => eng.reset_session(),
+            _ => {}
         }
     }
 
@@ -440,13 +459,30 @@ impl AudioPipeline {
         let user_f32: Vec<f32> = pcm_i16.iter().map(|&s| (s as f32) / 32768.0).collect();
         let (out_f32, out_sr, text) = match &self.backend {
             LoadedAudioBackend::Haru4B(eng) => {
-                let pcm_24k = if sample_rate != 24000 && sample_rate > 0 && !user_f32.is_empty() {
-                    resample_linear(&user_f32, 1, sample_rate, 24000)
+                if user_f32.is_empty() {
+                    if let Some(txt) = prompt.filter(|s| !s.trim().is_empty()) {
+                        let p = HaruParams {
+                            text: txt,
+                            reference_audio: None,
+                            guidance_scale: eng.cfg.default_guidance,
+                            temperature: 0.7,
+                            max_frames: 36,
+                            seed,
+                        };
+                        let (pcm, _) = eng.synthesize(&p)?;
+                        (pcm, 24000u32, txt.to_string())
+                    } else {
+                        (Vec::new(), 24000u32, String::new())
+                    }
                 } else {
-                    user_f32
-                };
-                let (pcm, delta) = eng.step_duplex_frame(&pcm_24k, prompt, seed)?;
-                (pcm, 24000u32, delta)
+                    let pcm_24k = if sample_rate != 24000 && sample_rate > 0 {
+                        resample_linear(&user_f32, 1, sample_rate, 24000)
+                    } else {
+                        user_f32
+                    };
+                    let (pcm, delta) = eng.step_duplex_frame(&pcm_24k, prompt, seed)?;
+                    (pcm, 24000u32, delta)
+                }
             }
             LoadedAudioBackend::SophonRealtime2(eng) => {
                 if user_f32.is_empty() {
@@ -460,6 +496,10 @@ impl AudioPipeline {
                     let (pcm, reply) = eng.step_duplex_turn(&user_f32, sample_rate, prompt, voice, seed)?;
                     (pcm, eng.cfg.sample_rate, reply)
                 }
+            }
+            LoadedAudioBackend::FishRealtime1Mini(eng) => {
+                let reply = eng.step_audio_think(&user_f32, sample_rate, prompt, 32)?;
+                (Vec::new(), eng.cfg.sample_rate, reply)
             }
             LoadedAudioBackend::MagentaRealtime3(eng) => {
                 let style = prompt.unwrap_or("ambient realtime electronic groove");

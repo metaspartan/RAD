@@ -962,6 +962,7 @@ impl AudioCodec {
             AudioArch::OmniVoice | AudioArch::Chatterbox => (960, 128),
             AudioArch::LibraTts | AudioArch::Qwen3Tts => (1920, 256),
             AudioArch::Kokoro82M => (300, 128),
+            AudioArch::FishRealtime1Mini => (160, 128),
         };
         Ok(Self::ContinuousVae {
             arch,

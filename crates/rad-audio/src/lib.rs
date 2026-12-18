@@ -3,6 +3,7 @@ pub mod ace_music_dit;
 pub mod ace_music_flash;
 pub mod codec;
 pub mod config;
+pub mod fish_rt1;
 pub mod haru;
 pub mod magenta_rt3;
 pub mod minimax_music3;

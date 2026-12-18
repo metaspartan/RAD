@@ -6,23 +6,23 @@
 
 namespace {
 
-__constant__ uint64_t c_iq2xxs_grid[256];
-__constant__ uint64_t c_iq2xs_grid[512];
-__constant__ uint64_t c_iq2s_grid[1024];
-__constant__ uint32_t c_iq3xxs_grid[256];
-__constant__ uint32_t c_iq3s_grid[512];
-__constant__ uint16_t c_iq1s_grid[2048];
-__constant__ uint8_t  c_ksigns[128];
-__constant__ int8_t   c_iq4nl[16];
+__device__ __align__(128) uint64_t g_iq2xxs_grid[256];
+__device__ __align__(128) uint64_t g_iq2xs_grid[512];
+__device__ __align__(128) uint64_t g_iq2s_grid[1024];
+__device__ __align__(128) uint32_t g_iq3xxs_grid[256];
+__device__ __align__(128) uint32_t g_iq3s_grid[512];
+__device__ __align__(128) uint16_t g_iq1s_grid[2048];
+__device__ __align__(128) uint8_t  g_ksigns[128];
+__device__ __align__(128) int8_t   g_iq4nl[16];
 
 static bool g_iq_tables_ready = false;
 
 __device__ __forceinline__ uint16_t iq_u16(const uint8_t* p) {
-    return (uint16_t)p[0] | ((uint16_t)p[1] << 8);
+    return (uint16_t)__ldg(p) | ((uint16_t)__ldg(p + 1) << 8);
 }
 
 __device__ __forceinline__ uint32_t iq_u32(const uint8_t* p) {
-    return (uint32_t)p[0] | ((uint32_t)p[1] << 8) | ((uint32_t)p[2] << 16) | ((uint32_t)p[3] << 24);
+    return (uint32_t)__ldg(p) | ((uint32_t)__ldg(p + 1) << 8) | ((uint32_t)__ldg(p + 2) << 16) | ((uint32_t)__ldg(p + 3) << 24);
 }
 
 __device__ __forceinline__ float iq_f16(const uint8_t* p) {
@@ -93,22 +93,22 @@ __device__ __forceinline__ void iq_decode8(int ty, const uint8_t* blk, int lane,
     int l = lane & 3;
     switch (ty) {
         case 21: {
-            float d = iq_f16(blk);
+            float d = __shfl_sync(0xffffffffu, lane == 0 ? iq_f16(blk) : 0.0f, 0);
             const uint8_t* qs = blk + 2;
             const uint8_t* qh = blk + 66;
             const uint8_t* signs = blk + 74;
             const uint8_t* scales = blk + 106;
             int ib = ib32 >> 1;
             int half = ib32 & 1;
-            uint8_t sc = scales[ib];
+            uint8_t sc = __ldg(scales + ib);
             float db = d * (float)(1 + 2 * (int)(half ? (sc >> 4) : (sc & 0x0fu)));
-            uint32_t qh_b = qh[ib32];
+            uint32_t qh_b = __ldg(qh + ib32);
             int qs_off = ib32 * 8;
-            uint32_t i1 = (uint32_t)qs[qs_off + 2 * l] | ((qh_b << (8 - 2 * l)) & 256u);
-            uint32_t i2 = (uint32_t)qs[qs_off + 2 * l + 1] | ((qh_b << (7 - 2 * l)) & 256u);
-            uint32_t g1 = c_iq3s_grid[i1];
-            uint32_t g2 = c_iq3s_grid[i2];
-            uint8_t sg = signs[ib32 * 4 + l];
+            uint32_t i1 = (uint32_t)__ldg(qs + qs_off + 2 * l) | ((qh_b << (8 - 2 * l)) & 256u);
+            uint32_t i2 = (uint32_t)__ldg(qs + qs_off + 2 * l + 1) | ((qh_b << (7 - 2 * l)) & 256u);
+            uint32_t g1 = __ldg(&g_iq3s_grid[i1]);
+            uint32_t g2 = __ldg(&g_iq3s_grid[i2]);
+            uint8_t sg = __ldg(signs + ib32 * 4 + l);
 #pragma unroll
             for (int j = 0; j < 4; ++j) {
                 float s0 = (sg & (1u << j)) ? -db : db;
@@ -119,16 +119,16 @@ __device__ __forceinline__ void iq_decode8(int ty, const uint8_t* blk, int lane,
             return;
         }
         case 22: {
-            float d = iq_f16(blk);
+            float d = __shfl_sync(0xffffffffu, lane == 0 ? iq_f16(blk) : 0.0f, 0);
             const uint8_t* qs = blk + 2;
             const uint8_t* signs = blk + 34;
             const uint8_t* qh = blk + 66;
             const uint8_t* scales = blk + 74;
-            uint8_t sc = scales[ib32];
+            uint8_t sc = __ldg(scales + ib32);
             float dl = d * (0.5f + (float)(l < 2 ? (sc & 0x0fu) : (sc >> 4))) * 0.25f;
-            uint32_t idx = (uint32_t)qs[ib32 * 4 + l] | (((uint32_t)qh[ib32] << (8 - 2 * l)) & 0x300u);
-            uint64_t g64 = c_iq2s_grid[idx];
-            uint8_t sg = signs[ib32 * 4 + l];
+            uint32_t idx = (uint32_t)__ldg(qs + ib32 * 4 + l) | (((uint32_t)__ldg(qh + ib32) << (8 - 2 * l)) & 0x300u);
+            uint64_t g64 = __ldg(&g_iq2s_grid[idx]);
+            uint8_t sg = __ldg(signs + ib32 * 4 + l);
 #pragma unroll
             for (int j = 0; j < 8; ++j) {
                 float s = (sg & (1u << j)) ? -dl : dl;
@@ -137,14 +137,14 @@ __device__ __forceinline__ void iq_decode8(int ty, const uint8_t* blk, int lane,
             return;
         }
         case 18: {
-            float d = iq_f16(blk);
+            float d = __shfl_sync(0xffffffffu, lane == 0 ? iq_f16(blk) : 0.0f, 0);
             const uint8_t* qs = blk + 2;
             const uint8_t* ss = blk + 66;
             uint32_t aux32 = iq_u32(ss + ib32 * 4);
             float db = d * (0.5f + (float)(aux32 >> 28)) * 0.5f;
-            uint8_t sg = c_ksigns[(aux32 >> (7 * l)) & 127u];
-            uint32_t g1 = c_iq3xxs_grid[qs[ib32 * 8 + 2 * l]];
-            uint32_t g2 = c_iq3xxs_grid[qs[ib32 * 8 + 2 * l + 1]];
+            uint8_t sg = __ldg(&g_ksigns[(aux32 >> (7 * l)) & 127u]);
+            uint32_t g1 = __ldg(&g_iq3xxs_grid[__ldg(qs + ib32 * 8 + 2 * l)]);
+            uint32_t g2 = __ldg(&g_iq3xxs_grid[__ldg(qs + ib32 * 8 + 2 * l + 1)]);
 #pragma unroll
             for (int j = 0; j < 4; ++j) {
                 float s0 = (sg & (1u << j)) ? -db : db;
@@ -155,13 +155,13 @@ __device__ __forceinline__ void iq_decode8(int ty, const uint8_t* blk, int lane,
             return;
         }
         case 16: {
-            float d = iq_f16(blk);
+            float d = __shfl_sync(0xffffffffu, lane == 0 ? iq_f16(blk) : 0.0f, 0);
             int off = 2 + ib32 * 8;
             uint32_t a0 = iq_u32(blk + off);
             uint32_t a1 = iq_u32(blk + off + 4);
             float db = d * (0.5f + (float)(a1 >> 28)) * 0.25f;
-            uint64_t g64 = c_iq2xxs_grid[(a0 >> (8 * l)) & 0xffu];
-            uint8_t sg = c_ksigns[(a1 >> (7 * l)) & 127u];
+            uint64_t g64 = __ldg(&g_iq2xxs_grid[(a0 >> (8 * l)) & 0xffu]);
+            uint8_t sg = __ldg(&g_ksigns[(a1 >> (7 * l)) & 127u]);
 #pragma unroll
             for (int j = 0; j < 8; ++j) {
                 float s = (sg & (1u << j)) ? -db : db;
@@ -170,14 +170,14 @@ __device__ __forceinline__ void iq_decode8(int ty, const uint8_t* blk, int lane,
             return;
         }
         case 17: {
-            float d = iq_f16(blk);
+            float d = __shfl_sync(0xffffffffu, lane == 0 ? iq_f16(blk) : 0.0f, 0);
             const uint8_t* qs = blk + 2;
             const uint8_t* scales = blk + 66;
-            uint8_t sc = scales[ib32];
+            uint8_t sc = __ldg(scales + ib32);
             float dl = d * (0.5f + (float)(l < 2 ? (sc & 0x0fu) : (sc >> 4))) * 0.25f;
             uint16_t q16 = iq_u16(qs + (ib32 * 4 + l) * 2);
-            uint64_t g64 = c_iq2xs_grid[q16 & 511u];
-            uint8_t sg = c_ksigns[q16 >> 9];
+            uint64_t g64 = __ldg(&g_iq2xs_grid[q16 & 511u]);
+            uint8_t sg = __ldg(&g_ksigns[q16 >> 9]);
 #pragma unroll
             for (int j = 0; j < 8; ++j) {
                 float s = (sg & (1u << j)) ? -dl : dl;
@@ -198,10 +198,10 @@ __device__ __forceinline__ void iq_decode8(int ty, const uint8_t* blk, int lane,
             uint16_t sw = iq_u16(sc_b + (ib32 >> 1) * 2);
             int sh = 6 * (ib32 & 1) + ((l >= 2) ? 3 : 0);
             float dl = d * (float)(2 * (int)((sw >> sh) & 7u) + 1);
-            uint32_t hb = qh[ib32 * 2 + (l >> 1)];
-            uint32_t idx = (uint32_t)qs[ib32 * 4 + l] | ((hb << ((l & 1) ? 4 : 8)) & 0x700u);
+            uint32_t hb = __ldg(qh + ib32 * 2 + (l >> 1));
+            uint32_t idx = (uint32_t)__ldg(qs + ib32 * 4 + l) | ((hb << ((l & 1) ? 4 : 8)) & 0x700u);
             float delta = (hb & ((l & 1) ? 0x80u : 0x08u)) ? -0.125f : 0.125f;
-            uint16_t p = c_iq1s_grid[idx];
+            uint16_t p = __ldg(&g_iq1s_grid[idx]);
 #pragma unroll
             for (int j = 0; j < 8; ++j) {
                 float g = (float)((int)((p >> (2 * j)) & 3u) - 1);
@@ -210,14 +210,14 @@ __device__ __forceinline__ void iq_decode8(int ty, const uint8_t* blk, int lane,
             return;
         }
         case 19: {
-            float d = iq_f16(blk);
+            float d = __shfl_sync(0xffffffffu, lane == 0 ? iq_f16(blk) : 0.0f, 0);
             const uint8_t* qs = blk + 2;
             const uint8_t* qh = blk + 34;
             uint16_t qhi = iq_u16(qh + ib32 * 2);
             float dl = d * (float)(2 * (int)((qhi >> 12) & 7u) + 1);
             float delta = (qhi & 0x8000u) ? -0.125f : 0.125f;
-            uint32_t idx = (uint32_t)qs[ib32 * 4 + l] | (((uint32_t)((qhi >> (3 * l)) & 7u)) << 8);
-            uint16_t p = c_iq1s_grid[idx];
+            uint32_t idx = (uint32_t)__ldg(qs + ib32 * 4 + l) | (((uint32_t)((qhi >> (3 * l)) & 7u)) << 8);
+            uint16_t p = __ldg(&g_iq1s_grid[idx]);
 #pragma unroll
             for (int j = 0; j < 8; ++j) {
                 float g = (float)((int)((p >> (2 * j)) & 3u) - 1);
@@ -277,8 +277,8 @@ __device__ __forceinline__ void iq_decode8(int ty, const uint8_t* blk, int lane,
             const uint8_t* q = qs + ib32 * 16 + (l & 1) * 8;
 #pragma unroll
             for (int j = 0; j < 8; ++j) {
-                uint8_t qv = hi ? (q[j] >> 4) : (q[j] & 0x0fu);
-                w[j] = dl * (float)c_iq4nl[qv];
+                uint8_t qv = hi ? (__ldg(q + j) >> 4) : (__ldg(q + j) & 0x0fu);
+                w[j] = dl * (float)__ldg(&g_iq4nl[qv]);
             }
             return;
         }
@@ -382,7 +382,7 @@ __device__ __forceinline__ void iq_decode8_t(const uint8_t* blk, int lane, float
 }
 
 template<int TY>
-__global__ void cu_moe_gu_act_iq_same_k(
+__global__ __launch_bounds__(256, 4) void cu_moe_gu_act_iq_same_k(
     const uint8_t* __restrict__ w_gate_exps,
     const uint8_t* __restrict__ w_up_exps,
     const float* __restrict__ x_f32,
@@ -433,7 +433,7 @@ __global__ void cu_moe_gu_act_iq_same_k(
 }
 
 template<int TY>
-__global__ void cu_moe_dn_iq_t_k(
+__global__ __launch_bounds__(256, 4) void cu_moe_dn_iq_t_k(
     const uint8_t* __restrict__ w_down_exps,
     const __half* __restrict__ act_f16,
     const int* __restrict__ d_itop,
@@ -748,7 +748,7 @@ __global__ void cu_moe_dn_grouped_iq_k(
 }
 
 template<int TY>
-__global__ void cu_moe_gu_act_grouped_iq_same_k(
+__global__ __launch_bounds__(256, 4) void cu_moe_gu_act_grouped_iq_same_k(
     const uint8_t* __restrict__ w_gate_exps,
     const uint8_t* __restrict__ w_up_exps,
     const float* __restrict__ x_f32,
@@ -830,7 +830,7 @@ __global__ void cu_moe_gu_act_grouped_iq_same_k(
 }
 
 template<int TY>
-__global__ void cu_moe_dn_grouped_iq_t_k(
+__global__ __launch_bounds__(256, 4) void cu_moe_dn_grouped_iq_t_k(
     const uint8_t* __restrict__ w_down_exps,
     const __half* __restrict__ act_f16,
     const float* __restrict__ d_wtop,
@@ -933,14 +933,14 @@ int rad_llm_moe_iq_init_tables(
 {
     if (g_iq_tables_ready) return 0;
     if (!iq2xxs || !iq2xs || !iq2s || !iq3xxs || !iq3s || !iq1s || !ksigns || !iq4nl) return 1;
-    if (cudaMemcpyToSymbol(c_iq2xxs_grid, iq2xxs, sizeof(c_iq2xxs_grid)) != cudaSuccess) return 1;
-    if (cudaMemcpyToSymbol(c_iq2xs_grid, iq2xs, sizeof(c_iq2xs_grid)) != cudaSuccess) return 1;
-    if (cudaMemcpyToSymbol(c_iq2s_grid, iq2s, sizeof(c_iq2s_grid)) != cudaSuccess) return 1;
-    if (cudaMemcpyToSymbol(c_iq3xxs_grid, iq3xxs, sizeof(c_iq3xxs_grid)) != cudaSuccess) return 1;
-    if (cudaMemcpyToSymbol(c_iq3s_grid, iq3s, sizeof(c_iq3s_grid)) != cudaSuccess) return 1;
-    if (cudaMemcpyToSymbol(c_iq1s_grid, iq1s, sizeof(c_iq1s_grid)) != cudaSuccess) return 1;
-    if (cudaMemcpyToSymbol(c_ksigns, ksigns, sizeof(c_ksigns)) != cudaSuccess) return 1;
-    if (cudaMemcpyToSymbol(c_iq4nl, iq4nl, sizeof(c_iq4nl)) != cudaSuccess) return 1;
+    if (cudaMemcpyToSymbol(g_iq2xxs_grid, iq2xxs, sizeof(g_iq2xxs_grid)) != cudaSuccess) return 1;
+    if (cudaMemcpyToSymbol(g_iq2xs_grid, iq2xs, sizeof(g_iq2xs_grid)) != cudaSuccess) return 1;
+    if (cudaMemcpyToSymbol(g_iq2s_grid, iq2s, sizeof(g_iq2s_grid)) != cudaSuccess) return 1;
+    if (cudaMemcpyToSymbol(g_iq3xxs_grid, iq3xxs, sizeof(g_iq3xxs_grid)) != cudaSuccess) return 1;
+    if (cudaMemcpyToSymbol(g_iq3s_grid, iq3s, sizeof(g_iq3s_grid)) != cudaSuccess) return 1;
+    if (cudaMemcpyToSymbol(g_iq1s_grid, iq1s, sizeof(g_iq1s_grid)) != cudaSuccess) return 1;
+    if (cudaMemcpyToSymbol(g_ksigns, ksigns, sizeof(g_ksigns)) != cudaSuccess) return 1;
+    if (cudaMemcpyToSymbol(g_iq4nl, iq4nl, sizeof(g_iq4nl)) != cudaSuccess) return 1;
     g_iq_tables_ready = true;
     return 0;
 }

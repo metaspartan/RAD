@@ -35,3 +35,4 @@ rcgen = { version = "0.13", default-features = false, features = ["pem", "ring"]
 hyper = { version = "1", features = ["http1", "server"] }
 hyper-util = { version = "0.1", features = ["tokio", "http1", "server"] }
 tower-service = "0.3"
+tokenizers = { version = "0.21", default-features = false, features = ["fancy-regex"] }

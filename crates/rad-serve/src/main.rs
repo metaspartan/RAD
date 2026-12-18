@@ -2,6 +2,7 @@ mod audio_api;
 mod bench;
 mod builtin_tools;
 mod cluster_run;
+mod decision_api;
 mod tp_serve;
 mod grammar;
 mod handlers;
@@ -888,6 +889,7 @@ pub(crate) fn parse_cli() -> anyhow::Result<CliOpts> {
                     model_explicit = true;
                 }
             }
+            models_hub::ModelModality::Decision => {}
         }
     }
 
@@ -2538,6 +2540,7 @@ async fn async_main() -> anyhow::Result<()> {
         video_worker: std::sync::RwLock::new(video_worker),
         mesh3d_worker: std::sync::RwLock::new(mesh3d_worker),
         audio_worker: std::sync::RwLock::new(audio_worker),
+        decision_engine: std::sync::RwLock::new(None),
         prefer_q4: opts.prefer_q4,
         use_spec: opts.use_spec,
         ubtree_nodes: opts.ubtree_nodes,
@@ -2599,6 +2602,9 @@ async fn async_main() -> anyhow::Result<()> {
         .route("/tokenize", post(tokenize_endpoint)).route("/detokenize", post(detokenize_endpoint))
         .route("/v1/tokenize", post(tokenize_endpoint)).route("/v1/detokenize", post(detokenize_endpoint))
         .route("/v1/chat/completions", post(chat_completions)).route("/v1/completions", post(completions))
+        .route("/v1/systemone", post(decision_api::handle_systemone))
+        .route("/v1/decisions", post(decision_api::handle_systemone))
+        .route("/v1/classify", post(decision_api::handle_classify))
         .route("/v1/responses", post(responses_http).get(responses_ws))
         .route("/v1/messages", post(anthropic_messages)).route("/v1/messages/count_tokens", post(anthropic_count_tokens))
         .route("/v1/images/generations", post(openai_images_generations)).route("/v1/images/edits", post(openai_images_edits))

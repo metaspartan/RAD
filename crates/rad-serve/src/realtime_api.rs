@@ -124,7 +124,7 @@ fn current_capabilities(state: &AppState) -> (String, Value) {
     let audio_w = state.get_audio_worker();
     let native_duplex = audio_w
         .as_ref()
-        .map(|w| matches!(w.arch, AudioArch::Haru4B | AudioArch::SophonRealtime2))
+        .map(|w| matches!(w.arch, AudioArch::Haru4B | AudioArch::SophonRealtime2 | AudioArch::FishRealtime1Mini))
         .unwrap_or(false);
     let has_tts = audio_w
         .as_ref()
@@ -637,7 +637,7 @@ fn spawn_realtime_response(
 
         if !has_user_text && !user_pcm.is_empty() {
             if let Some(aw) = state.get_audio_worker() {
-                if matches!(aw.arch, AudioArch::Haru4B | AudioArch::SophonRealtime2) {
+                if matches!(aw.arch, AudioArch::Haru4B | AudioArch::SophonRealtime2 | AudioArch::FishRealtime1Mini) {
                     let (tx, rx) = oneshot::channel();
                     let ch = aw.cfg.channels.max(1);
                     let eff_voice = resolve_model_voice(&voice, &aw.cfg);
@@ -924,7 +924,7 @@ fn spawn_realtime_response(
 
         let stream_tts_inline = state
             .get_audio_worker()
-            .map(|w| w.cfg.modality == rad_audio::AudioModality::Speech)
+            .map(|w| w.cfg.modality == rad_audio::AudioModality::Speech && w.arch != AudioArch::FishRealtime1Mini)
             .unwrap_or(false);
         if stream_tts_inline && !cancel_flag.load(Ordering::SeqCst) && !full_text.trim().is_empty() {
             let chunks = split_speech_chunks(&full_text);

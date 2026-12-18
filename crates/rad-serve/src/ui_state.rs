@@ -2747,7 +2747,9 @@ pub(crate) fn disk_space_for_path(path: &Path) -> Option<(u64, u64)> {
 
 pub(crate) fn audio_role_for_arch(arch: rad_audio::AudioArch, modality: rad_audio::AudioModality) -> &'static str {
     match arch {
-        rad_audio::AudioArch::Haru4B | rad_audio::AudioArch::SophonRealtime2 => "duplex",
+        rad_audio::AudioArch::Haru4B
+        | rad_audio::AudioArch::SophonRealtime2
+        | rad_audio::AudioArch::FishRealtime1Mini => "duplex",
         rad_audio::AudioArch::MagentaRealtime3
         | rad_audio::AudioArch::MagentaRealtime2
         | rad_audio::AudioArch::StableAudio3
@@ -2771,7 +2773,7 @@ pub(crate) fn classify_audio_role(path: &Path, name_lower: &str) -> &'static str
             return audio_role_for_arch(cfg.arch, cfg.modality);
         }
     }
-    if name_lower.contains("haru") || name_lower.contains("sophon") {
+    if name_lower.contains("haru") || name_lower.contains("sophon") || name_lower.contains("realtime1") {
         "duplex"
     } else if name_lower.contains("voxcpm")
         || name_lower.contains("tts")

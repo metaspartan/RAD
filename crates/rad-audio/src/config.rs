@@ -24,6 +24,7 @@ pub enum AudioArch {
     DiffRhythm2,
     Haru4B,
     SophonRealtime2,
+    FishRealtime1Mini,
 }
 
 impl AudioArch {
@@ -48,6 +49,7 @@ impl AudioArch {
             Self::DiffRhythm2 => "diffrhythm2",
             Self::Haru4B => "haru-4b",
             Self::SophonRealtime2 => "sophon-realtime-v2-29b",
+            Self::FishRealtime1Mini => "realtime1-mini-thinker",
         }
     }
 }
@@ -150,6 +152,7 @@ impl AudioConfig {
             AudioArch::DiffRhythm2 => "diffrhythm2",
             AudioArch::Haru4B => "haru-4b",
             AudioArch::SophonRealtime2 => "sophon-realtime-v2-29b",
+            AudioArch::FishRealtime1Mini => "realtime1-mini-thinker",
         }
     }
 
@@ -908,6 +911,50 @@ impl AudioConfig {
                     default_language: "en".to_string(),
                 }
             }
+            AudioArch::FishRealtime1Mini => {
+                for (k, v) in [("default", 0), ("en", 1), ("zh", 2)] {
+                    voices.insert(k.to_string(), v);
+                }
+                for (k, v) in [("en", 0), ("english", 0), ("zh", 1), ("chinese", 1)] {
+                    languages.insert(k.to_string(), v);
+                }
+                Self {
+                    arch,
+                    modality: AudioModality::Speech,
+                    name: "FishAudio-Realtime1-Mini-Thinker".to_string(),
+                    sample_rate: 24000,
+                    channels: 1,
+                    frame_rate: 13.0,
+                    num_codebooks: 0,
+                    codebook_size: 4096,
+                    hidden_size: 2048,
+                    intermediate_size: 512,
+                    num_layers: 40,
+                    num_heads: 16,
+                    num_kv_heads: 4,
+                    head_dim: 256,
+                    pred_layers: 0,
+                    pred_hidden: 1280,
+                    pred_intermediate: 5120,
+                    pred_heads: 20,
+                    pred_kv_heads: 20,
+                    pred_vocab: 0,
+                    talker_vocab: 252195,
+                    latent_dim: 128,
+                    patch_size: 1,
+                    default_steps: 1,
+                    default_guidance: 1.0,
+                    timestep_shift: 1.0,
+                    max_frames: 2048,
+                    rope_theta: 10_000.0,
+                    rms_eps: 1e-6,
+                    voices,
+                    languages,
+                    styles,
+                    default_voice: "default".to_string(),
+                    default_language: "en".to_string(),
+                }
+            }
         }
     }
 
@@ -947,6 +994,8 @@ impl AudioConfig {
                 AudioArch::Qwen3Tts
             } else if ar == "voxcpm2" || mt == "voxcpm2" || base.join("audiovae.pth").is_file() {
                 AudioArch::VoxCpm2
+            } else if (mt == "fish_omni" || cls.contains("fishomni")) && (v.get("audio_encoder_config").is_some() || path_low.contains("realtime1")) && !base.join("codec.pth").is_file() {
+                AudioArch::FishRealtime1Mini
             } else if mt == "fish_omni" || cls.contains("fishomni") || base.join("codec.pth").is_file() {
                 AudioArch::FishDrama3
             } else if mt == "yue2" || cls.contains("yue2") {
@@ -1038,6 +1087,8 @@ impl AudioConfig {
             AudioArch::Qwen3Tts
         } else if path_low.contains("voxcpm") {
             AudioArch::VoxCpm2
+        } else if path_low.contains("realtime1") || path_low.contains("fish-realtime") {
+            AudioArch::FishRealtime1Mini
         } else if path_low.contains("drama-3") || path_low.contains("fish") {
             AudioArch::FishDrama3
         } else if path_low.contains("kokoro") {
