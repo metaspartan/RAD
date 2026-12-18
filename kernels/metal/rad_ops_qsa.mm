@@ -350,7 +350,7 @@ int rad_llm_gqa_qsa_f16(
         rad_mtl_dispatch(s, "mtl_qsa_group_union8", (uint32_t)n_grps, 1, 1, 256, 1, 1, ubufs, 4, &utp, sizeof(utp));
 
         if (b <= 16) {
-            int n_splits = 32;
+            int n_splits = (b <= 4) ? 16 : 8;
             size_t need_ml = (size_t)b * (size_t)n_head * (size_t)n_splits;
             if (!mqsa_ensure_splitk(need_ml, need_ml * 256u)) return 1;
             MqsaAttnParams ap{pos0_imm, has_dpos, b, n_head, n_head_kv, max_ctx, kpool, top_k_blocks, softcap, is_tree, has_anc, n_splits, 0};
@@ -409,7 +409,7 @@ int rad_llm_gqa_qsa_tq(
         rad_mtl_dispatch(s, "mtl_qsa_group_union8", (uint32_t)n_grps, 1, 1, 256, 1, 1, ubufs, 4, &utp, sizeof(utp));
 
         if (b <= 16) {
-            int n_splits = 32;
+            int n_splits = (b <= 4) ? 16 : 8;
             size_t need_ml = (size_t)b * (size_t)n_head * (size_t)n_splits;
             if (!mqsa_ensure_splitk(need_ml, need_ml * 256u)) return 1;
             MqsaAttnParams ap{pos0_imm, has_dpos, b, n_head, n_head_kv, 0, kpool, top_k_blocks, softcap, is_tree, has_anc, n_splits, bits};

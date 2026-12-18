@@ -581,7 +581,7 @@ extern "C" int rad_llm_gqa_qsa_tq(
     const int* guc = nullptr;
     if (top_k_blocks <= 512 && rad_cuda_qsa_build_union8(s, top_blocks, n_sel, b, top_k_blocks, &gu, &guc) == 0) {
         if (b <= 16) {
-            int n_splits = 32;
+            int n_splits = (b <= 4) ? 16 : 8;
             size_t need_ml = (size_t)b * (size_t)n_head * (size_t)n_splits;
             float *sk_m = nullptr, *sk_l = nullptr, *sk_o = nullptr;
             if (rad_cuda_qsa_get_splitk(s, need_ml, need_ml * 256u, &sk_m, &sk_l, &sk_o) != 0) return 1;

@@ -5713,8 +5713,9 @@
             const btn = document.createElement('button');
             btn.type = 'button';
             btn.className = 'dec-pull-chip' + (isLocal ? ' installed' : '');
-            btn.title = c.desc || c.repo;
-            btn.textContent = isLocal ? ('✓ ' + c.name) : ('↓ Pull ' + c.name + ' (' + c.size + ')');
+            const catTag = c.category === 'embeddings_router' ? ' [embed/route]' : '';
+            btn.title = (c.desc || c.repo) + (Array.isArray(c.endpoints) && c.endpoints.length ? (' — ' + c.endpoints.join(', ')) : '');
+            btn.textContent = isLocal ? ('✓ ' + c.name + catTag) : ('↓ Pull ' + c.name + catTag + ' (' + c.size + ')');
             if (!isLocal) {
               btn.addEventListener('click', async () => {
                 btn.disabled = true;

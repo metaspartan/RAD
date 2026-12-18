@@ -817,7 +817,7 @@ pub fn split_think_and_dsml(raw: &str) -> (Option<String>, String, Vec<Value>) {
                     let close_m = find_dsml_close(val_start, &["parameter", "param"]);
                     let next_m = find_dsml_tag(val_start, &["parameter", "param"]);
                     match (close_m, next_m) {
-                        (Some((pc, pe)), Some((np_pos, _, _))) if np_pos < pc => {
+                        (Some((pc, _pe)), Some((np_pos, _, _))) if np_pos < pc => {
                             (&val_start[..np_pos], &val_start[np_pos..])
                         }
                         (Some((pc, pe)), _) => (&val_start[..pc], &val_start[pe..]),

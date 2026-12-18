@@ -2661,7 +2661,7 @@ int rad_llm_gqa_qsa_f16(
                     g_cqsa_sk_m, g_cqsa_sk_l, g_cqsa_sk_o, out, n_head, n_splits);
                 return 0;
             }
-            int n_splits = 32;
+            int n_splits = (b <= 4) ? 16 : 8;
             size_t need_ml = (size_t)b * (size_t)n_head * (size_t)n_splits;
             if (!cqsa_ensure_splitk(s, need_ml, need_ml * 256u)) return 1;
             rad_cuda_qsa_gqa_f16_union8_dh256_k<true><<<dim3(n_head, n_grps, n_splits), dim3(256), 0, s>>>(
