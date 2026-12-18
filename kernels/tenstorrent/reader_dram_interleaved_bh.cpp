@@ -9,6 +9,8 @@ void kernel_main() {
     uint32_t nt = get_arg_val<uint32_t>(4);
     uint32_t start_m = get_arg_val<uint32_t>(5);
     uint32_t num_m = get_arg_val<uint32_t>(6);
+    uint32_t start_n = get_arg_val<uint32_t>(7);
+    uint32_t num_n = get_arg_val<uint32_t>(8);
 
     constexpr uint32_t cb_in0 = tt::CBIndex::c_0;
     constexpr uint32_t cb_in1 = tt::CBIndex::c_1;
@@ -30,7 +32,8 @@ void kernel_main() {
 
     for (uint32_t m = start_m; m < start_m + num_m; ++m) {
         if (m >= mt) break;
-        for (uint32_t n = 0; n < nt; ++n) {
+        for (uint32_t n = start_n; n < start_n + num_n; ++n) {
+            if (n >= nt) break;
             for (uint32_t k = 0; k < kt; ++k) {
                 cb_reserve_back(cb_in0, 1);
                 cb_reserve_back(cb_in1, 1);

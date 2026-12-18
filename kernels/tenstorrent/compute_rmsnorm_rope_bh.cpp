@@ -1,4 +1,5 @@
 #include <cstdint>
+#include "compute_kernel_api/bcast.h"
 #include "compute_kernel_api/eltwise_binary.h"
 #include "compute_kernel_api/eltwise_unary/rsqrt.h"
 #include "compute_kernel_api/reduce.h"
@@ -12,7 +13,9 @@ void MAIN {
     constexpr uint32_t cb_scaler = tt::CBIndex::c_2;
     constexpr uint32_t cb_eps = tt::CBIndex::c_3;
     constexpr uint32_t cb_sq = tt::CBIndex::c_24;
-    constexpr uint32_t cb_inv = tt::CBIndex::c_25;
+    constexpr uint32_t cb_mean = tt::CBIndex::c_25;
+    constexpr uint32_t cb_inv = tt::CBIndex::c_26;
+    constexpr uint32_t cb_norm = tt::CBIndex::c_27;
     constexpr uint32_t cb_out = tt::CBIndex::c_16;
 
     binary_op_init_common(cb_x, cb_w, cb_out);
@@ -32,9 +35,21 @@ void MAIN {
         tile_regs_release();
 
         cb_wait_front(cb_sq, 1);
-        reduce_init<PoolType::SUM, ReduceDim::REDUCE_ROW>(cb_sq, cb_scaler, cb_inv);
+        reduce_init<PoolType::SUM, ReduceDim::REDUCE_ROW>(cb_sq, cb_scaler, cb_mean);
         tile_regs_acquire();
         reduce_tile<PoolType::SUM, ReduceDim::REDUCE_ROW>(cb_sq, cb_scaler, 0, 0, 0);
+        tile_regs_commit();
+        tile_regs_wait();
+        cb_reserve_back(cb_mean, 1);
+        pack_tile(0, cb_mean);
+        cb_push_back(cb_mean, 1);
+        tile_regs_release();
+        cb_pop_front(cb_sq, 1);
+
+        cb_wait_front(cb_mean, 1);
+        add_tiles_init(cb_mean, cb_eps);
+        tile_regs_acquire();
+        add_tiles(cb_mean, cb_eps, 0, 0, 0);
         rsqrt_tile_init();
         rsqrt_tile(0);
         tile_regs_commit();
@@ -43,23 +58,34 @@ void MAIN {
         pack_tile(0, cb_inv);
         cb_push_back(cb_inv, 1);
         tile_regs_release();
-        cb_pop_front(cb_sq, 1);
+        cb_pop_front(cb_mean, 1);
 
         cb_wait_front(cb_inv, 1);
-        cb_wait_front(cb_w, 1);
-        mul_tiles_init(cb_x, cb_w);
+        mul_bcast_cols_init_short(cb_x, cb_inv);
         tile_regs_acquire();
-        mul_tiles(cb_x, cb_w, 0, 0, 0);
+        mul_tiles_bcast_cols(cb_x, cb_inv, 0, 0, 0);
+        tile_regs_commit();
+        tile_regs_wait();
+        cb_reserve_back(cb_norm, 1);
+        pack_tile(0, cb_norm);
+        cb_push_back(cb_norm, 1);
+        tile_regs_release();
+        cb_pop_front(cb_inv, 1);
+        cb_pop_front(cb_x, 1);
+
+        cb_wait_front(cb_norm, 1);
+        cb_wait_front(cb_w, 1);
+        mul_tiles_init(cb_norm, cb_w);
+        tile_regs_acquire();
+        mul_tiles(cb_norm, cb_w, 0, 0, 0);
         tile_regs_commit();
         tile_regs_wait();
         cb_reserve_back(cb_out, 1);
         pack_tile(0, cb_out);
         cb_push_back(cb_out, 1);
         tile_regs_release();
-
-        cb_pop_front(cb_x, 1);
+        cb_pop_front(cb_norm, 1);
         cb_pop_front(cb_w, 1);
-        cb_pop_front(cb_inv, 1);
     }
 }
 }

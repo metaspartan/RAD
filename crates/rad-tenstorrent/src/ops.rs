@@ -1,5 +1,8 @@
 use crate::device::{BlackholeBoard, BlackholeSpec};
-use crate::tile::{bf16_to_f32, decode_bfp8_tiles, encode_bfp8_tiles, f32_to_bf16};
+use crate::tile::{
+    bf16_to_f32, decode_bfp4_tiles, decode_bfp8_tiles, encode_bfp4_tiles, encode_bfp8_tiles,
+    f32_to_bf16,
+};
 #[cfg(unix)]
 use std::sync::OnceLock;
 
@@ -7,11 +10,12 @@ use std::sync::OnceLock;
 struct NativeTtOps {
     has_metalium: unsafe extern "C" fn() -> i32,
     device_count: unsafe extern "C" fn() -> i32,
-    matmul_bfp8: unsafe extern "C" fn(*const f32, *const u8, *mut f32, i32, i32, i32, i32) -> i32,
-    rmsnorm_rope: unsafe extern "C" fn(*mut f32, *const f32, *const f32, *const f32, i32, i32, i32, f32) -> i32,
-    sdpa: unsafe extern "C" fn(*const f32, *const f32, *const f32, *mut f32, i32, i32, i32, i32) -> i32,
-    exl3_dequant: unsafe extern "C" fn(*const u16, *const f32, *mut f32, i32) -> i32,
-    allreduce_f32: unsafe extern "C" fn(*mut f32, *mut f32, i32) -> i32,
+    matmul_bfp8_dev: unsafe extern "C" fn(i32, *const f32, *const u8, *mut f32, i32, i32, i32, i32) -> i32,
+    matmul_bfp4_dev: Option<unsafe extern "C" fn(i32, *const f32, *const u8, *mut f32, i32, i32, i32, i32) -> i32>,
+    rmsnorm_rope_dev: unsafe extern "C" fn(i32, *mut f32, *const f32, *const f32, *const f32, i32, i32, i32, f32) -> i32,
+    sdpa_dev: unsafe extern "C" fn(i32, *const f32, *const f32, *const f32, *mut f32, i32, i32, i32, i32) -> i32,
+    exl3_dequant_dev: unsafe extern "C" fn(i32, *const u16, *const f32, *mut f32, i32) -> i32,
+    allreduce_f32_dev: unsafe extern "C" fn(i32, i32, *mut f32, *mut f32, i32) -> i32,
 }
 
 #[cfg(unix)]
@@ -57,21 +61,23 @@ fn load_native_ops() -> Option<&'static NativeTtOps> {
                 if let (Some(hm), Some(dc), Some(mm), Some(rn), Some(sd), Some(ex), Some(ar)) = (
                     sym(b"rad_tt_has_metalium\0"),
                     sym(b"rad_tt_device_count\0"),
-                    sym(b"rad_tt_matmul_bfp8\0"),
-                    sym(b"rad_tt_rmsnorm_rope\0"),
-                    sym(b"rad_tt_sdpa\0"),
-                    sym(b"rad_tt_exl3_dequant_fwht16\0"),
-                    sym(b"rad_tt_p300x2_allreduce_f32\0"),
+                    sym(b"rad_tt_matmul_bfp8_dev\0"),
+                    sym(b"rad_tt_rmsnorm_rope_dev\0"),
+                    sym(b"rad_tt_sdpa_dev\0"),
+                    sym(b"rad_tt_exl3_dequant_fwht16_dev\0"),
+                    sym(b"rad_tt_tp2_allreduce_f32_dev\0"),
                 ) {
+                    let mm4 = sym(b"rad_tt_matmul_bfp4_dev\0");
                     return unsafe {
                         Some(NativeTtOps {
                             has_metalium: std::mem::transmute(hm),
                             device_count: std::mem::transmute(dc),
-                            matmul_bfp8: std::mem::transmute(mm),
-                            rmsnorm_rope: std::mem::transmute(rn),
-                            sdpa: std::mem::transmute(sd),
-                            exl3_dequant: std::mem::transmute(ex),
-                            allreduce_f32: std::mem::transmute(ar),
+                            matmul_bfp8_dev: std::mem::transmute(mm),
+                            matmul_bfp4_dev: mm4.map(|p| std::mem::transmute(p)),
+                            rmsnorm_rope_dev: std::mem::transmute(rn),
+                            sdpa_dev: std::mem::transmute(sd),
+                            exl3_dequant_dev: std::mem::transmute(ex),
+                            allreduce_f32_dev: std::mem::transmute(ar),
                         })
                     };
                 }
@@ -83,11 +89,16 @@ fn load_native_ops() -> Option<&'static NativeTtOps> {
 
 pub struct BlackholeEngine {
     pub spec: BlackholeSpec,
+    pub dev_id: i32,
 }
 
 impl BlackholeEngine {
     pub fn new(board: BlackholeBoard) -> Self {
-        Self { spec: board.spec() }
+        Self { spec: board.spec(), dev_id: 0 }
+    }
+
+    pub fn on_device(board: BlackholeBoard, dev_id: i32) -> Self {
+        Self { spec: board.spec(), dev_id }
     }
 
     pub fn native_bridge_available(&self) -> bool {
@@ -105,7 +116,7 @@ impl BlackholeEngine {
         #[cfg(unix)]
         {
             if let Some(ops) = load_native_ops() {
-                return unsafe { (ops.has_metalium)() != 0 && (ops.device_count)() > 0 };
+                return unsafe { (ops.has_metalium)() != 0 && (ops.device_count)() > self.dev_id };
             }
             false
         }
@@ -128,7 +139,8 @@ impl BlackholeEngine {
         if let Some(ops) = load_native_ops() {
             let mut c = vec![0.0f32; m * n];
             let rc = unsafe {
-                (ops.matmul_bfp8)(
+                (ops.matmul_bfp8_dev)(
+                    self.dev_id,
                     a.as_ptr(),
                     b_bfp8_tiles.as_ptr(),
                     c.as_mut_ptr(),
@@ -143,6 +155,57 @@ impl BlackholeEngine {
             }
         }
         let b = decode_bfp8_tiles(b_bfp8_tiles, k, n);
+        let mut c = vec![0.0f32; m * n];
+        for i in 0..m {
+            let a_row = &a[i * k..(i + 1) * k];
+            let c_row = &mut c[i * n..(i + 1) * n];
+            for p in 0..k {
+                let av = bf16_to_f32(f32_to_bf16(a_row[p]));
+                let b_row = &b[p * n..(p + 1) * n];
+                for j in 0..n {
+                    c_row[j] += av * b_row[j];
+                }
+            }
+            if fuse_silu {
+                for v in c_row.iter_mut() {
+                    *v = *v / (1.0 + (-*v).exp());
+                }
+            }
+        }
+        c
+    }
+
+    pub fn matmul_bfp4_tiled(
+        &self,
+        a: &[f32],
+        b_bfp4_tiles: &[u8],
+        m: usize,
+        k: usize,
+        n: usize,
+        fuse_silu: bool,
+    ) -> Vec<f32> {
+        #[cfg(unix)]
+        if let Some(ops) = load_native_ops() {
+            if let Some(fn4) = ops.matmul_bfp4_dev {
+                let mut c = vec![0.0f32; m * n];
+                let rc = unsafe {
+                    fn4(
+                        self.dev_id,
+                        a.as_ptr(),
+                        b_bfp4_tiles.as_ptr(),
+                        c.as_mut_ptr(),
+                        m as i32,
+                        k as i32,
+                        n as i32,
+                        if fuse_silu { 1 } else { 0 },
+                    )
+                };
+                if rc == 0 {
+                    return c;
+                }
+            }
+        }
+        let b = decode_bfp4_tiles(b_bfp4_tiles, k, n);
         let mut c = vec![0.0f32; m * n];
         for i in 0..m {
             let a_row = &a[i * k..(i + 1) * k];
@@ -179,7 +242,8 @@ impl BlackholeEngine {
             let cp = cos_tab.map(|s| s.as_ptr()).unwrap_or(std::ptr::null());
             let sp = sin_tab.map(|s| s.as_ptr()).unwrap_or(std::ptr::null());
             let rc = unsafe {
-                (ops.rmsnorm_rope)(
+                (ops.rmsnorm_rope_dev)(
+                    self.dev_id,
                     x.as_mut_ptr(),
                     weight.as_ptr(),
                     cp,
@@ -243,7 +307,8 @@ impl BlackholeEngine {
         if let Some(ops) = load_native_ops() {
             let mut out = vec![0.0f32; seq_q * head_dim];
             let rc = unsafe {
-                (ops.sdpa)(
+                (ops.sdpa_dev)(
+                    self.dev_id,
                     q.as_ptr(),
                     k.as_ptr(),
                     v.as_ptr(),
@@ -338,7 +403,8 @@ impl BlackholeEngine {
             if let Some(ops) = load_native_ops() {
                 let mut out = vec![0.0f32; n_blocks * 16];
                 let rc = unsafe {
-                    (ops.exl3_dequant)(
+                    (ops.exl3_dequant_dev)(
+                        self.dev_id,
                         trellis_states.as_ptr(),
                         scales.as_ptr(),
                         out.as_mut_ptr(),
@@ -369,21 +435,45 @@ impl BlackholeEngine {
     }
 }
 
-pub struct P300x2DualMesh {
+pub struct DualBlackholeMesh {
     pub chip0: BlackholeEngine,
     pub chip1: BlackholeEngine,
 }
 
-impl P300x2DualMesh {
+pub type P300x2DualMesh = DualBlackholeMesh;
+
+impl DualBlackholeMesh {
     pub fn new() -> Self {
         Self {
-            chip0: BlackholeEngine::new(BlackholeBoard::P300x2),
-            chip1: BlackholeEngine::new(BlackholeBoard::P300x2),
+            chip0: BlackholeEngine::on_device(BlackholeBoard::P300x2, 0),
+            chip1: BlackholeEngine::on_device(BlackholeBoard::P300x2, 1),
         }
     }
 
+    pub fn p150a_pair() -> Self {
+        Self {
+            chip0: BlackholeEngine::on_device(BlackholeBoard::P150a, 0),
+            chip1: BlackholeEngine::on_device(BlackholeBoard::P150a, 1),
+        }
+    }
+
+    pub fn from_devices(board: BlackholeBoard, dev0: i32, dev1: i32) -> Self {
+        Self {
+            chip0: BlackholeEngine::on_device(board, dev0),
+            chip1: BlackholeEngine::on_device(board, dev1),
+        }
+    }
+
+    pub fn combined_gddr6_bytes(&self) -> u64 {
+        self.chip0.spec.gddr6_bytes_per_asic + self.chip1.spec.gddr6_bytes_per_asic
+    }
+
+    pub fn combined_tensix_cores(&self) -> usize {
+        self.chip0.spec.tensix_cores_per_asic + self.chip1.spec.tensix_cores_per_asic
+    }
+
     pub fn shard_weight_columns_bfp8(w_full: &[f32], k: usize, n: usize) -> (Vec<u8>, Vec<u8>) {
-        assert!(n % 2 == 0, "p300x2 TP=2 column sharding requires even N");
+        assert!(n % 2 == 0, "TP=2 column sharding requires even N");
         let n_half = n / 2;
         let mut w0 = vec![0.0f32; k * n_half];
         let mut w1 = vec![0.0f32; k * n_half];
@@ -398,7 +488,7 @@ impl P300x2DualMesh {
     }
 
     pub fn shard_weight_rows_bfp8(w_full: &[f32], k: usize, n: usize) -> (Vec<u8>, Vec<u8>) {
-        assert!(k % 2 == 0, "p300x2 TP=2 row sharding requires even K");
+        assert!(k % 2 == 0, "TP=2 row sharding requires even K");
         let k_half = k / 2;
         let w0 = &w_full[0..k_half * n];
         let w1 = &w_full[k_half * n..k * n];
@@ -408,22 +498,61 @@ impl P300x2DualMesh {
         )
     }
 
-    pub fn ring_allreduce_sum(buf0: &mut [f32], buf1: &mut [f32]) {
+    pub fn shard_weight_columns_bfp4(w_full: &[f32], k: usize, n: usize) -> (Vec<u8>, Vec<u8>) {
+        assert!(n % 2 == 0, "TP=2 column sharding requires even N");
+        let n_half = n / 2;
+        let mut w0 = vec![0.0f32; k * n_half];
+        let mut w1 = vec![0.0f32; k * n_half];
+        for r in 0..k {
+            w0[r * n_half..(r + 1) * n_half].copy_from_slice(&w_full[r * n..r * n + n_half]);
+            w1[r * n_half..(r + 1) * n_half].copy_from_slice(&w_full[r * n + n_half..(r + 1) * n]);
+        }
+        (
+            encode_bfp4_tiles(&w0, k, n_half),
+            encode_bfp4_tiles(&w1, k, n_half),
+        )
+    }
+
+    pub fn ring_allreduce_sum_devs(dev0: i32, dev1: i32, buf0: &mut [f32], buf1: &mut [f32]) {
         assert_eq!(buf0.len(), buf1.len());
         #[cfg(unix)]
         if !buf0.is_empty() {
             if let Some(ops) = load_native_ops() {
-                let rc = unsafe { (ops.allreduce_f32)(buf0.as_mut_ptr(), buf1.as_mut_ptr(), buf0.len() as i32) };
+                let rc = unsafe {
+                    (ops.allreduce_f32_dev)(dev0, dev1, buf0.as_mut_ptr(), buf1.as_mut_ptr(), buf0.len() as i32)
+                };
                 if rc == 0 {
                     return;
                 }
             }
         }
+        let _ = (dev0, dev1);
         for i in 0..buf0.len() {
             let s = buf0[i] + buf1[i];
             buf0[i] = s;
             buf1[i] = s;
         }
+    }
+
+    pub fn ring_allreduce_sum(buf0: &mut [f32], buf1: &mut [f32]) {
+        Self::ring_allreduce_sum_devs(0, 1, buf0, buf1);
+    }
+
+    pub fn tp2_column_parallel_linear(
+        &self,
+        x_full: &[f32],
+        w0_bfp8: &[u8],
+        w1_bfp8: &[u8],
+        m: usize,
+        k: usize,
+        n: usize,
+    ) -> (Vec<f32>, Vec<f32>) {
+        let n_half = n / 2;
+        std::thread::scope(|sc| {
+            let h0 = sc.spawn(|| self.chip0.matmul_bfp8_tiled(x_full, w0_bfp8, m, k, n_half, false));
+            let h1 = sc.spawn(|| self.chip1.matmul_bfp8_tiled(x_full, w1_bfp8, m, k, n_half, false));
+            (h0.join().unwrap(), h1.join().unwrap())
+        })
     }
 
     pub fn tp2_row_parallel_linear(
@@ -442,14 +571,50 @@ impl P300x2DualMesh {
             x0[r * k_half..(r + 1) * k_half].copy_from_slice(&x_full[r * k..r * k + k_half]);
             x1[r * k_half..(r + 1) * k_half].copy_from_slice(&x_full[r * k + k_half..(r + 1) * k]);
         }
-        let mut y0 = self.chip0.matmul_bfp8_tiled(&x0, w0_bfp8, m, k_half, n, false);
-        let mut y1 = self.chip1.matmul_bfp8_tiled(&x1, w1_bfp8, m, k_half, n, false);
-        Self::ring_allreduce_sum(&mut y0, &mut y1);
+        let (mut y0, mut y1) = std::thread::scope(|sc| {
+            let h0 = sc.spawn(|| self.chip0.matmul_bfp8_tiled(&x0, w0_bfp8, m, k_half, n, false));
+            let h1 = sc.spawn(|| self.chip1.matmul_bfp8_tiled(&x1, w1_bfp8, m, k_half, n, false));
+            (h0.join().unwrap(), h1.join().unwrap())
+        });
+        Self::ring_allreduce_sum_devs(self.chip0.dev_id, self.chip1.dev_id, &mut y0, &mut y1);
+        y0
+    }
+
+    pub fn tp2_swiglu_mlp(
+        &self,
+        x: &[f32],
+        w_gate0: &[u8],
+        w_gate1: &[u8],
+        w_up0: &[u8],
+        w_up1: &[u8],
+        w_down0: &[u8],
+        w_down1: &[u8],
+        m: usize,
+        d_model: usize,
+        d_ff: usize,
+    ) -> Vec<f32> {
+        let ff_half = d_ff / 2;
+        let (mut y0, mut y1) = std::thread::scope(|sc| {
+            let h0 = sc.spawn(|| {
+                let g0 = self.chip0.matmul_bfp8_tiled(x, w_gate0, m, d_model, ff_half, false);
+                let u0 = self.chip0.matmul_bfp8_tiled(x, w_up0, m, d_model, ff_half, false);
+                let a0 = self.chip0.swiglu_tiled(&g0, &u0);
+                self.chip0.matmul_bfp8_tiled(&a0, w_down0, m, ff_half, d_model, false)
+            });
+            let h1 = sc.spawn(|| {
+                let g1 = self.chip1.matmul_bfp8_tiled(x, w_gate1, m, d_model, ff_half, false);
+                let u1 = self.chip1.matmul_bfp8_tiled(x, w_up1, m, d_model, ff_half, false);
+                let a1 = self.chip1.swiglu_tiled(&g1, &u1);
+                self.chip1.matmul_bfp8_tiled(&a1, w_down1, m, ff_half, d_model, false)
+            });
+            (h0.join().unwrap(), h1.join().unwrap())
+        });
+        Self::ring_allreduce_sum_devs(self.chip0.dev_id, self.chip1.dev_id, &mut y0, &mut y1);
         y0
     }
 }
 
-impl Default for P300x2DualMesh {
+impl Default for DualBlackholeMesh {
     fn default() -> Self {
         Self::new()
     }

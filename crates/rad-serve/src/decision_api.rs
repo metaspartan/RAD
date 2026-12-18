@@ -142,33 +142,51 @@ fn silu(x: f32) -> f32 {
     x / (1.0 + (-x).exp())
 }
 
-fn layer_norm_no_bias(x: &[f32], w: &[f32], eps: f32) -> Vec<f32> {
+fn layer_norm_no_bias_into(x: &[f32], w: &[f32], eps: f32, out: &mut [f32]) {
     let n = x.len();
     if n == 0 {
-        return Vec::new();
+        return;
     }
-    let mean = x.iter().map(|&v| v as f64).sum::<f64>() / n as f64;
-    let var = x.iter().map(|&v| { let d = v as f64 - mean; d * d }).sum::<f64>() / n as f64;
-    let inv = (1.0 / (var + eps as f64).sqrt()) as f32;
-    let mut out = vec![0.0f32; n];
+    let mut sum = 0.0f64;
+    for &v in x {
+        sum += v as f64;
+    }
+    let mean = sum / n as f64;
+    let mut var = 0.0f64;
+    for &v in x {
+        let d = v as f64 - mean;
+        var += d * d;
+    }
+    let inv = (1.0 / (var / n as f64 + eps as f64).sqrt()) as f32;
     for i in 0..n {
         out[i] = ((x[i] as f64 - mean) as f32) * inv * w.get(i).copied().unwrap_or(1.0);
     }
-    out
 }
 
-fn layer_norm_bias(x: &[f32], w: &[f32], b: &[f32], eps: f32) -> Vec<f32> {
+fn layer_norm_bias_into(x: &[f32], w: &[f32], b: &[f32], eps: f32, out: &mut [f32]) {
     let n = x.len();
     if n == 0 {
-        return Vec::new();
+        return;
     }
-    let mean = x.iter().map(|&v| v as f64).sum::<f64>() / n as f64;
-    let var = x.iter().map(|&v| { let d = v as f64 - mean; d * d }).sum::<f64>() / n as f64;
-    let inv = (1.0 / (var + eps as f64).sqrt()) as f32;
-    let mut out = vec![0.0f32; n];
+    let mut sum = 0.0f64;
+    for &v in x {
+        sum += v as f64;
+    }
+    let mean = sum / n as f64;
+    let mut var = 0.0f64;
+    for &v in x {
+        let d = v as f64 - mean;
+        var += d * d;
+    }
+    let inv = (1.0 / (var / n as f64 + eps as f64).sqrt()) as f32;
     for i in 0..n {
         out[i] = ((x[i] as f64 - mean) as f32) * inv * w.get(i).copied().unwrap_or(1.0) + b.get(i).copied().unwrap_or(0.0);
     }
+}
+
+fn layer_norm_bias(x: &[f32], w: &[f32], b: &[f32], eps: f32) -> Vec<f32> {
+    let mut out = vec![0.0f32; x.len()];
+    layer_norm_bias_into(x, w, b, eps, &mut out);
     out
 }
 
@@ -220,13 +238,31 @@ fn softmax_temp(logits: &[f32], temp: f32) -> Vec<f32> {
     exps
 }
 
-fn apply_rope_head(vec: &mut [f32], pos: usize, theta: f32) {
-    let hd = vec.len();
+fn precompute_rope_tables(max_len: usize, hd: usize, theta: f32) -> (Vec<f32>, Vec<f32>) {
     let half = hd / 2;
+    let mut freqs = vec![0.0f32; half];
     for i in 0..half {
-        let freq = 1.0 / theta.powf((2 * i) as f32 / hd as f32);
-        let ang = (pos as f32) * freq;
-        let (sn, cs) = ang.sin_cos();
+        freqs[i] = 1.0 / theta.powf((2 * i) as f32 / hd as f32);
+    }
+    let mut cos_tbl = vec![0.0f32; max_len * half];
+    let mut sin_tbl = vec![0.0f32; max_len * half];
+    for pos in 0..max_len {
+        let base = pos * half;
+        let pf = pos as f32;
+        for i in 0..half {
+            let (sn, cs) = (pf * freqs[i]).sin_cos();
+            cos_tbl[base + i] = cs;
+            sin_tbl[base + i] = sn;
+        }
+    }
+    (cos_tbl, sin_tbl)
+}
+
+fn apply_rope_head_tbl(vec: &mut [f32], cos_row: &[f32], sin_row: &[f32]) {
+    let half = cos_row.len();
+    for i in 0..half {
+        let cs = cos_row[i];
+        let sn = sin_row[i];
         let a = vec[i];
         let b = vec[i + half];
         vec[i] = a * cs - b * sn;
@@ -234,30 +270,39 @@ fn apply_rope_head(vec: &mut [f32], pos: usize, theta: f32) {
     }
 }
 
-fn run_gpu_linear_batch(lin: &GpuLinear, s: HipStream, d_xq: &DevBuf, x_flat: &[f32], batch: usize) -> Result<Vec<f32>, String> {
-    if batch == 0 {
-        return Ok(Vec::new());
-    }
+struct LayaScratch {
+    d_xq: DevBuf,
+    d_in: DevBuf,
+    d_out: DevBuf,
+}
+
+fn run_gpu_linear_batch(lin: &GpuLinear, s: HipStream, scratch: &mut LayaScratch, x_flat: &[f32], batch: usize, out: &mut Vec<f32>) -> Result<(), String> {
     let k = lin.n_in;
     let n = lin.n_out;
+    out.resize(batch * n, 0.0);
+    if batch == 0 {
+        return Ok(());
+    }
     let need_xq = batch * ((k + 31) / 32) * 40;
-    let local_xq = if d_xq.len < need_xq {
-        Some(dev_alloc(need_xq.max(4096)).map_err(|e| format!("{e}"))?)
-    } else {
-        None
-    };
-    let xq_ptr = local_xq.as_ref().map(|b| b.ptr).unwrap_or(d_xq.ptr);
-    let mut d_in = dev_alloc(batch * k * 4).map_err(|e| format!("{e}"))?;
-    let raw_in = unsafe { std::slice::from_raw_parts(x_flat.as_ptr() as *const u8, batch * k * 4) };
-    dev_copy_from(&mut d_in, raw_in, Some(s)).map_err(|e| format!("{e}"))?;
-    let d_out = dev_alloc(batch * n * 4).map_err(|e| format!("{e}"))?;
-    lin.matmul(s, d_in.ptr as *const f32, xq_ptr, d_out.ptr as *mut f32, batch)
+    if scratch.d_xq.len < need_xq {
+        scratch.d_xq = dev_alloc(need_xq.max(4096)).map_err(|e| format!("{e}"))?;
+    }
+    let in_bytes = batch * k * 4;
+    if scratch.d_in.len < in_bytes {
+        scratch.d_in = dev_alloc(in_bytes.max(4096)).map_err(|e| format!("{e}"))?;
+    }
+    let out_bytes = batch * n * 4;
+    if scratch.d_out.len < out_bytes {
+        scratch.d_out = dev_alloc(out_bytes.max(4096)).map_err(|e| format!("{e}"))?;
+    }
+    let raw_in = unsafe { std::slice::from_raw_parts(x_flat.as_ptr() as *const u8, in_bytes) };
+    dev_copy_from(&mut scratch.d_in, raw_in, Some(s)).map_err(|e| format!("{e}"))?;
+    lin.matmul(s, scratch.d_in.ptr as *const f32, scratch.d_xq.ptr, scratch.d_out.ptr as *mut f32, batch)
         .map_err(|e| format!("{e}"))?;
     unsafe { rad_hip::hipStreamSynchronize(s); }
-    let mut out = vec![0.0f32; batch * n];
-    let raw_out = unsafe { std::slice::from_raw_parts_mut(out.as_mut_ptr() as *mut u8, batch * n * 4) };
-    dev_copy_to_host(&d_out, raw_out).map_err(|e| format!("{e}"))?;
-    Ok(out)
+    let raw_out = unsafe { std::slice::from_raw_parts_mut(out.as_mut_ptr() as *mut u8, out_bytes) };
+    dev_copy_to_host(&scratch.d_out, raw_out).map_err(|e| format!("{e}"))?;
+    Ok(())
 }
 
 struct ModernBertLayer {
@@ -283,7 +328,11 @@ struct LayaHeadLayer {
 
 struct LayaEngine {
     stream: HipStream,
-    d_xq: DevBuf,
+    scratch: std::sync::Mutex<LayaScratch>,
+    rope_local_cos: Vec<f32>,
+    rope_local_sin: Vec<f32>,
+    rope_global_cos: Vec<f32>,
+    rope_global_sin: Vec<f32>,
     tokenizer: Option<Tokenizer>,
     cls_id: usize,
     sep_id: usize,
@@ -460,7 +509,15 @@ impl LayaEngine {
         let act_b0 = src.load_f32("act_head.0.bias").ok();
         let act_w2 = src.load_f32("act_head.2.weight").ok();
         let act_b2 = src.load_f32("act_head.2.bias").ok();
+        let n_heads = (dim / 64).max(1);
+        let hd = dim / n_heads;
+        let (rope_local_cos, rope_local_sin) = precompute_rope_tables(max_len, hd, 10000.0);
+        let (rope_global_cos, rope_global_sin) = precompute_rope_tables(max_len, hd, 160000.0);
+        let max_io = max_len * dim * 6 * 4;
         let d_xq = dev_alloc(max_len * ((dim * 4 + 31) / 32) * 40).map_err(|e| format!("{e}"))?;
+        let d_in = dev_alloc(max_io.max(4096)).map_err(|e| format!("{e}"))?;
+        let d_out = dev_alloc(max_io.max(4096)).map_err(|e| format!("{e}"))?;
+        let scratch = std::sync::Mutex::new(LayaScratch { d_xq, d_in, d_out });
         eprintln!(
             "rad-decision Laya loaded: {} ModernBERT layers, {} head layers, dim={}, vocab={}, max_len={}, scorer={}",
             layers.len(),
@@ -472,7 +529,11 @@ impl LayaEngine {
         );
         Ok(Self {
             stream,
-            d_xq,
+            scratch,
+            rope_local_cos,
+            rope_local_sin,
+            rope_global_cos,
+            rope_global_sin,
             tokenizer,
             cls_id,
             sep_id,
@@ -480,7 +541,7 @@ impl LayaEngine {
             max_len,
             head_max_len,
             dim,
-            n_heads: (dim / 64).max(1),
+            n_heads,
             vocab,
             tok_emb,
             emb_norm,
@@ -618,84 +679,108 @@ impl LayaEngine {
             } else {
                 &self.tok_emb[0..dim]
             };
-            let normed = layer_norm_no_bias(raw, &self.emb_norm, 1e-5);
-            h[t * dim..(t + 1) * dim].copy_from_slice(&normed);
+            layer_norm_no_bias_into(raw, &self.emb_norm, 1e-5, &mut h[t * dim..(t + 1) * dim]);
         }
 
         let nh = self.n_heads;
         let hd = dim / nh;
+        let half_hd = hd / 2;
         let scale = 1.0 / (hd as f32).sqrt();
+        let n_threads = std::thread::available_parallelism().map(|v| v.get()).unwrap_or(4).min(8).min(n.max(1));
+        let mut scratch = self.scratch.lock().map_err(|_| "laya scratch poisoned".to_string())?;
+        let mut x_in = vec![0.0f32; n * dim];
+        let mut qkv = Vec::with_capacity(n * 3 * dim);
+        let mut aout = vec![0.0f32; n * dim];
+        let mut proj = Vec::with_capacity(n * dim);
+        let mut wi_out = Vec::with_capacity(n * dim * 6);
+        let mut act = Vec::with_capacity(n * dim * 3);
+        let mut mlp_out = Vec::with_capacity(n * dim);
 
         for layer in &self.layers {
-            let theta = if layer.is_global { 160000.0 } else { 10000.0 };
-            let mut x_in = vec![0.0f32; n * dim];
             if let Some(ref an) = layer.attn_norm {
                 for t in 0..n {
-                    let normed = layer_norm_no_bias(&h[t * dim..(t + 1) * dim], an, 1e-5);
-                    x_in[t * dim..(t + 1) * dim].copy_from_slice(&normed);
+                    layer_norm_no_bias_into(&h[t * dim..(t + 1) * dim], an, 1e-5, &mut x_in[t * dim..(t + 1) * dim]);
                 }
             } else {
                 x_in.copy_from_slice(&h);
             }
-            let mut qkv = run_gpu_linear_batch(&layer.wqkv, self.stream, &self.d_xq, &x_in, n)?;
+            run_gpu_linear_batch(&layer.wqkv, self.stream, &mut scratch, &x_in, n, &mut qkv)?;
             let stride3 = 3 * dim;
+            let (cos_tbl, sin_tbl) = if layer.is_global {
+                (&self.rope_global_cos, &self.rope_global_sin)
+            } else {
+                (&self.rope_local_cos, &self.rope_local_sin)
+            };
             for t in 0..n {
                 let row = &mut qkv[t * stride3..(t + 1) * stride3];
+                let cos_row = &cos_tbl[t * half_hd..(t + 1) * half_hd];
+                let sin_row = &sin_tbl[t * half_hd..(t + 1) * half_hd];
                 for head in 0..nh {
-                    apply_rope_head(&mut row[head * hd..(head + 1) * hd], t, theta);
-                    apply_rope_head(&mut row[dim + head * hd..dim + (head + 1) * hd], t, theta);
+                    apply_rope_head_tbl(&mut row[head * hd..(head + 1) * hd], cos_row, sin_row);
+                    apply_rope_head_tbl(&mut row[dim + head * hd..dim + (head + 1) * hd], cos_row, sin_row);
                 }
             }
-            let mut aout = vec![0.0f32; n * dim];
-            for t in 0..n {
-                let q_row = &qkv[t * stride3..t * stride3 + dim];
-                let o_row = &mut aout[t * dim..(t + 1) * dim];
-                let j0 = if layer.is_global { 0 } else { t.saturating_sub(64) };
-                let j1 = if layer.is_global { n } else { (t + 65).min(n) };
-                for head in 0..nh {
-                    let h0 = head * hd;
-                    let mut scores = vec![0.0f32; j1 - j0];
-                    let mut mx = f32::NEG_INFINITY;
-                    for j in j0..j1 {
-                        let k_row = &qkv[j * stride3 + dim + h0..j * stride3 + dim + h0 + hd];
-                        let mut d = 0.0f32;
-                        for kk in 0..hd {
-                            d += q_row[h0 + kk] * k_row[kk];
+            aout.fill(0.0);
+            let is_global = layer.is_global;
+            let qkv_ref = &qkv[..];
+            let chunk_t = (n + n_threads - 1) / n_threads;
+            std::thread::scope(|sc| {
+                for (ci, out_chunk) in aout.chunks_mut(chunk_t * dim).enumerate() {
+                    let t_start = ci * chunk_t;
+                    let t_cnt = out_chunk.len() / dim;
+                    sc.spawn(move || {
+                        let mut scores = vec![0.0f32; n];
+                        for lt in 0..t_cnt {
+                            let t = t_start + lt;
+                            let q_row = &qkv_ref[t * stride3..t * stride3 + dim];
+                            let o_row = &mut out_chunk[lt * dim..(lt + 1) * dim];
+                            let j0 = if is_global { 0 } else { t.saturating_sub(64) };
+                            let j1 = if is_global { n } else { (t + 65).min(n) };
+                            let win = j1 - j0;
+                            for head in 0..nh {
+                                let h0 = head * hd;
+                                let mut mx = f32::NEG_INFINITY;
+                                for j in j0..j1 {
+                                    let k_row = &qkv_ref[j * stride3 + dim + h0..j * stride3 + dim + h0 + hd];
+                                    let mut d = 0.0f32;
+                                    for kk in 0..hd {
+                                        d += q_row[h0 + kk] * k_row[kk];
+                                    }
+                                    let sv = d * scale;
+                                    scores[j - j0] = sv;
+                                    if sv > mx {
+                                        mx = sv;
+                                    }
+                                }
+                                let mut sum = 0.0f32;
+                                for sv in &mut scores[..win] {
+                                    *sv = (*sv - mx).exp();
+                                    sum += *sv;
+                                }
+                                let inv = 1.0 / sum.max(1e-9);
+                                for j in j0..j1 {
+                                    let w = scores[j - j0] * inv;
+                                    let v_row = &qkv_ref[j * stride3 + 2 * dim + h0..j * stride3 + 2 * dim + h0 + hd];
+                                    for kk in 0..hd {
+                                        o_row[h0 + kk] += w * v_row[kk];
+                                    }
+                                }
+                            }
                         }
-                        let sv = d * scale;
-                        scores[j - j0] = sv;
-                        if sv > mx {
-                            mx = sv;
-                        }
-                    }
-                    let mut sum = 0.0f32;
-                    for sv in &mut scores {
-                        *sv = (*sv - mx).exp();
-                        sum += *sv;
-                    }
-                    let inv = 1.0 / sum.max(1e-9);
-                    for j in j0..j1 {
-                        let w = scores[j - j0] * inv;
-                        let v_row = &qkv[j * stride3 + 2 * dim + h0..j * stride3 + 2 * dim + h0 + hd];
-                        for kk in 0..hd {
-                            o_row[h0 + kk] += w * v_row[kk];
-                        }
-                    }
+                    });
                 }
-            }
-            let proj = run_gpu_linear_batch(&layer.wo, self.stream, &self.d_xq, &aout, n)?;
+            });
+            run_gpu_linear_batch(&layer.wo, self.stream, &mut scratch, &aout, n, &mut proj)?;
             for i in 0..h.len() {
                 h[i] += proj[i];
             }
-            let mut m_in = vec![0.0f32; n * dim];
             for t in 0..n {
-                let mn = layer_norm_no_bias(&h[t * dim..(t + 1) * dim], &layer.mlp_norm, 1e-5);
-                m_in[t * dim..(t + 1) * dim].copy_from_slice(&mn);
+                layer_norm_no_bias_into(&h[t * dim..(t + 1) * dim], &layer.mlp_norm, 1e-5, &mut x_in[t * dim..(t + 1) * dim]);
             }
-            let wi_out = run_gpu_linear_batch(&layer.wi, self.stream, &self.d_xq, &m_in, n)?;
+            run_gpu_linear_batch(&layer.wi, self.stream, &mut scratch, &x_in, n, &mut wi_out)?;
             let wi_dim = layer.wi.n_out;
             let half = wi_dim / 2;
-            let mut act = vec![0.0f32; n * half];
+            act.resize(n * half, 0.0);
             for t in 0..n {
                 let src_row = &wi_out[t * wi_dim..(t + 1) * wi_dim];
                 let dst_row = &mut act[t * half..(t + 1) * half];
@@ -703,7 +788,7 @@ impl LayaEngine {
                     dst_row[i] = gelu(src_row[i]) * src_row[half + i];
                 }
             }
-            let mlp_out = run_gpu_linear_batch(&layer.wo_mlp, self.stream, &self.d_xq, &act, n)?;
+            run_gpu_linear_batch(&layer.wo_mlp, self.stream, &mut scratch, &act, n, &mut mlp_out)?;
             for i in 0..h.len() {
                 h[i] += mlp_out[i];
             }
@@ -712,77 +797,86 @@ impl LayaEngine {
         let qt_id = q.kind.type_id().min(2);
         let te_off = qt_id * dim;
         for t in 0..n {
-            let normed = layer_norm_no_bias(&h[t * dim..(t + 1) * dim], &self.final_norm, 1e-5);
+            layer_norm_no_bias_into(&h[t * dim..(t + 1) * dim], &self.final_norm, 1e-5, &mut x_in[t * dim..(t + 1) * dim]);
             let dst = &mut h[t * dim..(t + 1) * dim];
+            let src_n = &x_in[t * dim..(t + 1) * dim];
             for i in 0..dim {
                 let tv = self.type_emb.get(te_off + i).copied().unwrap_or(0.0);
-                dst[i] = normed[i] + tv;
+                dst[i] = src_n[i] + tv;
             }
         }
 
         for hl in &self.head_layers {
-            let mut x1 = vec![0.0f32; n * dim];
             for t in 0..n {
-                let ln = layer_norm_bias(&h[t * dim..(t + 1) * dim], &hl.norm1_w, &hl.norm1_b, 1e-5);
-                x1[t * dim..(t + 1) * dim].copy_from_slice(&ln);
+                layer_norm_bias_into(&h[t * dim..(t + 1) * dim], &hl.norm1_w, &hl.norm1_b, 1e-5, &mut x_in[t * dim..(t + 1) * dim]);
             }
-            let qkv = run_gpu_linear_batch(&hl.in_proj, self.stream, &self.d_xq, &x1, n)?;
+            run_gpu_linear_batch(&hl.in_proj, self.stream, &mut scratch, &x_in, n, &mut qkv)?;
             let stride3 = 3 * dim;
-            let mut aout = vec![0.0f32; n * dim];
-            for t in 0..n {
-                let q_row = &qkv[t * stride3..t * stride3 + dim];
-                let o_row = &mut aout[t * dim..(t + 1) * dim];
-                for head in 0..nh {
-                    let h0 = head * hd;
-                    let mut scores = vec![0.0f32; n];
-                    let mut mx = f32::NEG_INFINITY;
-                    for j in 0..n {
-                        let k_row = &qkv[j * stride3 + dim + h0..j * stride3 + dim + h0 + hd];
-                        let mut d = 0.0f32;
-                        for kk in 0..hd {
-                            d += q_row[h0 + kk] * k_row[kk];
+            aout.fill(0.0);
+            let qkv_ref = &qkv[..];
+            let chunk_t = (n + n_threads - 1) / n_threads;
+            std::thread::scope(|sc| {
+                for (ci, out_chunk) in aout.chunks_mut(chunk_t * dim).enumerate() {
+                    let t_start = ci * chunk_t;
+                    let t_cnt = out_chunk.len() / dim;
+                    sc.spawn(move || {
+                        let mut scores = vec![0.0f32; n];
+                        for lt in 0..t_cnt {
+                            let t = t_start + lt;
+                            let q_row = &qkv_ref[t * stride3..t * stride3 + dim];
+                            let o_row = &mut out_chunk[lt * dim..(lt + 1) * dim];
+                            for head in 0..nh {
+                                let h0 = head * hd;
+                                let mut mx = f32::NEG_INFINITY;
+                                for j in 0..n {
+                                    let k_row = &qkv_ref[j * stride3 + dim + h0..j * stride3 + dim + h0 + hd];
+                                    let mut d = 0.0f32;
+                                    for kk in 0..hd {
+                                        d += q_row[h0 + kk] * k_row[kk];
+                                    }
+                                    let sv = d * scale;
+                                    scores[j] = sv;
+                                    if sv > mx {
+                                        mx = sv;
+                                    }
+                                }
+                                let mut sum = 0.0f32;
+                                for sv in &mut scores {
+                                    *sv = (*sv - mx).exp();
+                                    sum += *sv;
+                                }
+                                let inv = 1.0 / sum.max(1e-9);
+                                for j in 0..n {
+                                    let w = scores[j] * inv;
+                                    let v_row = &qkv_ref[j * stride3 + 2 * dim + h0..j * stride3 + 2 * dim + h0 + hd];
+                                    for kk in 0..hd {
+                                        o_row[h0 + kk] += w * v_row[kk];
+                                    }
+                                }
+                            }
                         }
-                        let sv = d * scale;
-                        scores[j] = sv;
-                        if sv > mx {
-                            mx = sv;
-                        }
-                    }
-                    let mut sum = 0.0f32;
-                    for sv in &mut scores {
-                        *sv = (*sv - mx).exp();
-                        sum += *sv;
-                    }
-                    let inv = 1.0 / sum.max(1e-9);
-                    for j in 0..n {
-                        let w = scores[j] * inv;
-                        let v_row = &qkv[j * stride3 + 2 * dim + h0..j * stride3 + 2 * dim + h0 + hd];
-                        for kk in 0..hd {
-                            o_row[h0 + kk] += w * v_row[kk];
-                        }
-                    }
+                    });
                 }
-            }
-            let proj = run_gpu_linear_batch(&hl.out_proj, self.stream, &self.d_xq, &aout, n)?;
+            });
+            run_gpu_linear_batch(&hl.out_proj, self.stream, &mut scratch, &aout, n, &mut proj)?;
             for i in 0..h.len() {
                 h[i] += proj[i];
             }
-            let mut x2 = vec![0.0f32; n * dim];
             for t in 0..n {
-                let ln = layer_norm_bias(&h[t * dim..(t + 1) * dim], &hl.norm2_w, &hl.norm2_b, 1e-5);
-                x2[t * dim..(t + 1) * dim].copy_from_slice(&ln);
+                layer_norm_bias_into(&h[t * dim..(t + 1) * dim], &hl.norm2_w, &hl.norm2_b, 1e-5, &mut x_in[t * dim..(t + 1) * dim]);
             }
-            let mut f1 = run_gpu_linear_batch(&hl.linear1, self.stream, &self.d_xq, &x2, n)?;
-            for v in &mut f1 {
+            run_gpu_linear_batch(&hl.linear1, self.stream, &mut scratch, &x_in, n, &mut wi_out)?;
+            for v in &mut wi_out {
                 if *v < 0.0 {
                     *v = 0.0;
                 }
             }
-            let f2 = run_gpu_linear_batch(&hl.linear2, self.stream, &self.d_xq, &f1, n)?;
+            run_gpu_linear_batch(&hl.linear2, self.stream, &mut scratch, &wi_out, n, &mut mlp_out)?;
             for i in 0..h.len() {
-                h[i] += f2[i];
+                h[i] += mlp_out[i];
             }
         }
+        drop(scratch);
 
         let temp = self.temp_for(q.kind, markers.len());
         let mut raw_logits = Vec::with_capacity(markers.len());

@@ -2535,7 +2535,7 @@ impl UiTelemetry {
     }
 
     pub(crate) fn collect_hardware(&self) -> HardwareSnapshot {
-        let backend = detect_backend_name();
+        let mut backend = detect_backend_name().to_string();
         let os_arch = format!("{}/{}", std::env::consts::OS, std::env::consts::ARCH);
         let cpu_cores = std::thread::available_parallelism()
             .map(|n| n.get())
@@ -2544,12 +2544,19 @@ impl UiTelemetry {
         let cpu_util_pct = self.read_cpu_util();
         let (ram_used_bytes, ram_total_bytes) = read_host_mem();
         let mut gpus = read_gpus();
-        for tt in rad_tenstorrent::discover_devices() {
+        let tt_devs = rad_tenstorrent::discover_devices();
+        let tt_cluster = rad_tenstorrent::summarize_cluster(&tt_devs);
+        for tt in tt_devs {
             let next_id = gpus.len();
+            let card_name = if tt_cluster.tp2_ready {
+                format!("{} ({} Tensix, TP=2)", tt.spec.model_name, tt.spec.total_tensix_cores)
+            } else {
+                format!("{} ({} Tensix)", tt.spec.model_name, tt.spec.total_tensix_cores)
+            };
             gpus.push(GpuHwInfo {
                 id: next_id,
                 card: tt.pci_bdf,
-                name: tt.spec.model_name,
+                name: card_name,
                 vendor: "Tenstorrent".to_string(),
                 vram_used_bytes: tt.dram_used_bytes,
                 vram_total_bytes: tt.dram_total_bytes,
@@ -2561,8 +2568,21 @@ impl UiTelemetry {
                 mclk_mhz: None,
             });
         }
+        if backend == "Native" {
+            if tt_cluster.card_count > 0 {
+                backend = if tt_cluster.tp2_ready {
+                    format!("Tenstorrent TP=2 ({}x {} Tensix)", tt_cluster.card_count, tt_cluster.total_tensix_cores / tt_cluster.card_count.max(1))
+                } else {
+                    "Tenstorrent".to_string()
+                };
+            } else if gpus.iter().any(|g| g.vendor.eq_ignore_ascii_case("NVIDIA")) {
+                backend = "CUDA".to_string();
+            } else if gpus.iter().any(|g| g.vendor.eq_ignore_ascii_case("AMD")) {
+                backend = "ROCm".to_string();
+            }
+        }
         HardwareSnapshot {
-            backend: backend.to_string(),
+            backend,
             os_arch,
             cpu_model,
             cpu_cores,

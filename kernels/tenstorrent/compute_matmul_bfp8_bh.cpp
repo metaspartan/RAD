@@ -10,6 +10,7 @@ void MAIN {
     uint32_t nt = get_compile_time_arg_val(2);
     uint32_t fuse_silu = get_compile_time_arg_val(3);
     uint32_t num_m = get_arg_val<uint32_t>(0);
+    uint32_t num_n = get_arg_val<uint32_t>(1);
 
     constexpr uint32_t cb_in0 = tt::CBIndex::c_0;
     constexpr uint32_t cb_in1 = tt::CBIndex::c_1;
@@ -21,7 +22,7 @@ void MAIN {
     }
 
     for (uint32_t m = 0; m < num_m; ++m) {
-        for (uint32_t n = 0; n < nt; ++n) {
+        for (uint32_t n = 0; n < num_n; ++n) {
             tile_regs_acquire();
             for (uint32_t k = 0; k < kt; ++k) {
                 cb_wait_front(cb_in0, 1);

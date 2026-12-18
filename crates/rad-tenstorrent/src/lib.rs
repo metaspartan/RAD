@@ -3,9 +3,10 @@ pub mod ops;
 pub mod tile;
 
 pub use device::{
-    discover_devices, has_tt_metal_runtime, BlackholeBoard, BlackholeSpec, TenstorrentDeviceInfo,
+    discover_devices, has_tt_metal_runtime, summarize_cluster, BlackholeBoard, BlackholeSpec,
+    TenstorrentClusterSummary, TenstorrentDeviceInfo,
 };
-pub use ops::{BlackholeEngine, P300x2DualMesh};
+pub use ops::{BlackholeEngine, DualBlackholeMesh, P300x2DualMesh};
 pub use tile::{
     bf16_to_f32, decode_bfp4_tiles, decode_bfp8_tiles, encode_bfp4_tiles, encode_bfp8_tiles,
     f32_to_bf16, tilize_f32, untilize_f32, BFP4_TILE_BYTES, BFP8_TILE_BYTES, TILE_DIM, TILE_ELEMS,
@@ -28,6 +29,47 @@ mod tests {
         assert_eq!(p300x2.total_gddr6_bytes, 64 * 1024 * 1024 * 1024);
         assert_eq!(BlackholeBoard::from_card_type("bh-p300x2"), BlackholeBoard::P300x2);
         assert_eq!(BlackholeBoard::from_card_type("p150a"), BlackholeBoard::P150a);
+    }
+
+    #[test]
+    fn dual_p150a_64gb_cluster_summary() {
+        let spec = BlackholeBoard::P150a.spec();
+        let devs = vec![
+            TenstorrentDeviceInfo {
+                index: 0,
+                dev_path: "/dev/tenstorrent/0".to_string(),
+                pci_bdf: "0000:01:00.0".to_string(),
+                board: BlackholeBoard::P150a,
+                dram_used_bytes: 0,
+                dram_total_bytes: spec.total_gddr6_bytes,
+                spec: spec.clone(),
+                aiclk_mhz: Some(1350),
+                asic_temp_c: Some(48.0),
+                power_w: Some(85.0),
+                metalium_available: true,
+            },
+            TenstorrentDeviceInfo {
+                index: 1,
+                dev_path: "/dev/tenstorrent/1".to_string(),
+                pci_bdf: "0000:02:00.0".to_string(),
+                board: BlackholeBoard::P150a,
+                dram_used_bytes: 0,
+                dram_total_bytes: spec.total_gddr6_bytes,
+                spec,
+                aiclk_mhz: Some(1350),
+                asic_temp_c: Some(49.0),
+                power_w: Some(88.0),
+                metalium_available: true,
+            },
+        ];
+        let sum = summarize_cluster(&devs);
+        assert_eq!(sum.card_count, 2);
+        assert_eq!(sum.total_asics, 2);
+        assert_eq!(sum.total_tensix_cores, 240);
+        assert_eq!(sum.total_gddr6_bytes, 64 * 1024 * 1024 * 1024);
+        assert!((sum.combined_bandwidth_gbs - 1024.0).abs() < 1e-6);
+        assert!(sum.tp2_ready);
+        assert!(sum.topology_label.contains("2x Tenstorrent Blackhole p150"));
     }
 
     #[test]
@@ -68,7 +110,7 @@ mod tests {
     }
 
     #[test]
-    fn p150a_bfp8_matmul_and_p300x2_tp2_parity() {
+    fn p150a_bfp8_bfp4_matmul_and_dual_p150a_tp2_parity() {
         let m = 8;
         let k = 64;
         let n = 48;
@@ -87,22 +129,78 @@ mod tests {
         let eng = BlackholeEngine::new(BlackholeBoard::P150a);
         let w_bfp8 = encode_bfp8_tiles(&w, k, n);
         let got = eng.matmul_bfp8_tiled(&a, &w_bfp8, m, k, n, false);
-        let max_err = ref_c
-            .iter()
-            .zip(got.iter())
-            .map(|(x, y)| (x - y).abs())
-            .fold(0.0f32, f32::max);
+        let max_err = ref_c.iter().zip(got.iter()).map(|(x, y)| (x - y).abs()).fold(0.0f32, f32::max);
         assert!(max_err < 0.06, "p150a bfp8 gemm max_err={max_err}");
 
-        let mesh = P300x2DualMesh::new();
-        let (w0, w1) = P300x2DualMesh::shard_weight_rows_bfp8(&w, k, n);
+        let w_bfp4 = encode_bfp4_tiles(&w, k, n);
+        let got4 = eng.matmul_bfp4_tiled(&a, &w_bfp4, m, k, n, false);
+        let max_err4 = ref_c.iter().zip(got4.iter()).map(|(x, y)| (x - y).abs()).fold(0.0f32, f32::max);
+        assert!(max_err4 < 0.45, "p150a bfp4 gemm max_err={max_err4}");
+
+        let mesh = DualBlackholeMesh::p150a_pair();
+        assert_eq!(mesh.combined_gddr6_bytes(), 64 * 1024 * 1024 * 1024);
+        assert_eq!(mesh.combined_tensix_cores(), 240);
+        let (w0, w1) = DualBlackholeMesh::shard_weight_rows_bfp8(&w, k, n);
         let got_tp2 = mesh.tp2_row_parallel_linear(&a, &w0, &w1, m, k, n);
-        let tp2_err = ref_c
-            .iter()
-            .zip(got_tp2.iter())
-            .map(|(x, y)| (x - y).abs())
-            .fold(0.0f32, f32::max);
-        assert!(tp2_err < 0.06, "p300x2 tp2 max_err={tp2_err}");
+        let tp2_err = ref_c.iter().zip(got_tp2.iter()).map(|(x, y)| (x - y).abs()).fold(0.0f32, f32::max);
+        assert!(tp2_err < 0.06, "2x p150a tp2 row-parallel max_err={tp2_err}");
+
+        let (wc0, wc1) = DualBlackholeMesh::shard_weight_columns_bfp8(&w, k, n);
+        let (yc0, yc1) = mesh.tp2_column_parallel_linear(&a, &wc0, &wc1, m, k, n);
+        let n_half = n / 2;
+        let mut col_err = 0.0f32;
+        for r in 0..m {
+            for j in 0..n_half {
+                col_err = col_err.max((ref_c[r * n + j] - yc0[r * n_half + j]).abs());
+                col_err = col_err.max((ref_c[r * n + n_half + j] - yc1[r * n_half + j]).abs());
+            }
+        }
+        assert!(col_err < 0.06, "2x p150a tp2 col-parallel max_err={col_err}");
+    }
+
+    #[test]
+    fn dual_p150a_tp2_swiglu_mlp_end_to_end_parity() {
+        let m = 4;
+        let d_model = 32;
+        let d_ff = 64;
+        let x: Vec<f32> = (0..m * d_model).map(|i| ((i as f32) * 0.13).sin() * 0.4).collect();
+        let w_gate: Vec<f32> = (0..d_model * d_ff).map(|i| ((i as f32) * 0.05).cos() * 0.3).collect();
+        let w_up: Vec<f32> = (0..d_model * d_ff).map(|i| ((i as f32) * 0.09).sin() * 0.3).collect();
+        let w_down: Vec<f32> = (0..d_ff * d_model).map(|i| ((i as f32) * 0.07).cos() * 0.3).collect();
+
+        let mut ref_g = vec![0.0f32; m * d_ff];
+        let mut ref_u = vec![0.0f32; m * d_ff];
+        for i in 0..m {
+            for j in 0..d_ff {
+                let mut sg = 0.0f32;
+                let mut su = 0.0f32;
+                for p in 0..d_model {
+                    sg += x[i * d_model + p] * w_gate[p * d_ff + j];
+                    su += x[i * d_model + p] * w_up[p * d_ff + j];
+                }
+                ref_g[i * d_ff + j] = sg;
+                ref_u[i * d_ff + j] = su;
+            }
+        }
+        let ref_act: Vec<f32> = ref_g.iter().zip(ref_u.iter()).map(|(&g, &u)| (g / (1.0 + (-g).exp())) * u).collect();
+        let mut ref_out = vec![0.0f32; m * d_model];
+        for i in 0..m {
+            for j in 0..d_model {
+                let mut acc = 0.0f32;
+                for p in 0..d_ff {
+                    acc += ref_act[i * d_ff + p] * w_down[p * d_model + j];
+                }
+                ref_out[i * d_model + j] = acc;
+            }
+        }
+
+        let mesh = DualBlackholeMesh::p150a_pair();
+        let (wg0, wg1) = DualBlackholeMesh::shard_weight_columns_bfp8(&w_gate, d_model, d_ff);
+        let (wu0, wu1) = DualBlackholeMesh::shard_weight_columns_bfp8(&w_up, d_model, d_ff);
+        let (wd0, wd1) = DualBlackholeMesh::shard_weight_rows_bfp8(&w_down, d_ff, d_model);
+        let got = mesh.tp2_swiglu_mlp(&x, &wg0, &wg1, &wu0, &wu1, &wd0, &wd1, m, d_model, d_ff);
+        let max_err = ref_out.iter().zip(got.iter()).map(|(a, b)| (a - b).abs()).fold(0.0f32, f32::max);
+        assert!(max_err < 0.05, "2x p150a tp2 swiglu mlp max_err={max_err}");
     }
 
     #[test]

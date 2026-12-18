@@ -233,6 +233,44 @@ pub fn has_tt_metal_runtime() -> bool {
     false
 }
 
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct TenstorrentClusterSummary {
+    pub card_count: usize,
+    pub total_asics: usize,
+    pub total_tensix_cores: usize,
+    pub total_gddr6_bytes: u64,
+    pub combined_bandwidth_gbs: f64,
+    pub tp2_ready: bool,
+    pub topology_label: String,
+}
+
+pub fn summarize_cluster(devices: &[TenstorrentDeviceInfo]) -> TenstorrentClusterSummary {
+    let card_count = devices.len();
+    let total_asics: usize = devices.iter().map(|d| d.spec.asic_count).sum();
+    let total_tensix_cores: usize = devices.iter().map(|d| d.spec.total_tensix_cores).sum();
+    let total_gddr6_bytes: u64 = devices.iter().map(|d| d.dram_total_bytes).sum();
+    let combined_bandwidth_gbs: f64 = devices.iter().map(|d| d.spec.dram_bandwidth_gbs).sum();
+    let tp2_ready = total_asics >= 2;
+    let topology_label = if card_count == 2 && devices.iter().all(|d| matches!(d.board, BlackholeBoard::P150a | BlackholeBoard::P150b | BlackholeBoard::P150c)) {
+        format!("2x Tenstorrent Blackhole p150 (TP=2, {} GB GDDR6, {} Tensix cores)", total_gddr6_bytes / (1024 * 1024 * 1024), total_tensix_cores)
+    } else if card_count == 1 && total_asics == 2 {
+        format!("1x {} (Dual-ASIC TP=2, {} GB GDDR6)", devices[0].spec.model_name, total_gddr6_bytes / (1024 * 1024 * 1024))
+    } else if card_count == 0 {
+        "No Tenstorrent Blackhole cards detected".to_string()
+    } else {
+        format!("{}x Tenstorrent Blackhole ({} ASICs, {} GB GDDR6)", card_count, total_asics, total_gddr6_bytes / (1024 * 1024 * 1024))
+    };
+    TenstorrentClusterSummary {
+        card_count,
+        total_asics,
+        total_tensix_cores,
+        total_gddr6_bytes,
+        combined_bandwidth_gbs,
+        tp2_ready,
+        topology_label,
+    }
+}
+
 pub fn discover_devices() -> Vec<TenstorrentDeviceInfo> {
     let mut out = Vec::new();
     let metalium_ok = has_tt_metal_runtime();
