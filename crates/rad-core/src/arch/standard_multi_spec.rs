@@ -363,7 +363,6 @@ impl StandardLlm {
             && uniform_len
             && (use_dev_ptrs || is_contig || is_c4_sub || is_c8_sub7)
             && b <= 128
-            && self.kv_tq_bits == 0
             && std::env::var("RAD_MULTI_GRAPH").map(|v| v != "0").unwrap_or(true)
             && std::env::var("RAD_STD_NO_GRAPH").map(|v| v != "1").unwrap_or(true);
         let mut ran_graph = false;
@@ -403,7 +402,7 @@ impl StandardLlm {
                     let st = self.tree_state.as_mut().unwrap();
                     if cap_ok && (!screen_in_body || cap_screened) {
                         if let Ok(g) = cap {
-                            if st.multi_verify_graphs.len() >= 96 {
+                            if st.multi_verify_graphs.len() >= 160 {
                                 st.multi_verify_graphs.remove(0);
                             }
                             st.multi_verify_graphs.push((graph_seqs.clone(), lengths.clone(), sparse_mask, screen_in_body, bank_tag, target_layer_ids.to_vec(), g));
@@ -974,7 +973,11 @@ impl StandardLlm {
                         if !qsa_ran && !gqa_batched {
                             unsafe {
                                 if use_tq {
-                                    ops_ext::rad_llm_gqa_batch_tq(s, (self.q_buf.ptr as *const f32).add(off * q_stride), kc as *const u32, vc as *const u32, d_anc_ptr, (self.attn_out.ptr as *mut f32).add(off * q_stride), pos0_u as i32, ku as i32, self.cfg.n_head as i32, self.cfg.n_head_kv as i32, self.cfg.head_dim as i32, layer_swa, self.cfg.attn_logit_softcap, self.kv_tq_bits, 1);
+                                    if use_dpos {
+                                        ops_ext::rad_llm_gqa_batch_tq_dpos(s, (self.q_buf.ptr as *const f32).add(off * q_stride), kc as *const u32, vc as *const u32, d_anc_ptr, (self.attn_out.ptr as *mut f32).add(off * q_stride), d_p0_u, ku as i32, self.cfg.n_head as i32, self.cfg.n_head_kv as i32, self.cfg.head_dim as i32, layer_swa, self.cfg.attn_logit_softcap, self.kv_tq_bits, 1);
+                                    } else {
+                                        ops_ext::rad_llm_gqa_batch_tq(s, (self.q_buf.ptr as *const f32).add(off * q_stride), kc as *const u32, vc as *const u32, d_anc_ptr, (self.attn_out.ptr as *mut f32).add(off * q_stride), pos0_u as i32, ku as i32, self.cfg.n_head as i32, self.cfg.n_head_kv as i32, self.cfg.head_dim as i32, layer_swa, self.cfg.attn_logit_softcap, self.kv_tq_bits, 1);
+                                    }
                                 } else if use_dpos {
                                     ops_ext::rad_llm_gqa_tree_dpos(s, (self.q_buf.ptr as *const f32).add(off * q_stride), kc as *const u16, vc as *const u16, d_anc_ptr, (self.attn_out.ptr as *mut f32).add(off * q_stride), d_p0_u, ku as i32, self.cfg.n_head as i32, self.cfg.n_head_kv as i32, self.cfg.head_dim as i32, slot_cap as i32, layer_swa, self.cfg.attn_logit_softcap);
                                 } else {
@@ -2113,7 +2116,7 @@ impl StandardLlm {
             .filter(|&&(n_u, k_len)| n_u >= 2 && n_u <= max_s && k_len >= 2 && n_u * k_len <= 64)
             .map(|&(n_u, k_len)| ((0..n_u).collect(), k_len))
             .collect();
-        if !dev_ptrs_ok && self.kv_tq_bits == 0 {
+        if !dev_ptrs_ok || self.kv_tq_bits > 0 {
             if max_s >= 4 {
                 shapes.push((vec![1, 2, 3], 2));
                 shapes.push((vec![2, 3], 6));

@@ -780,14 +780,14 @@ static void ensure_tq_splitk(hipStream_t s, size_t need_ml, size_t need_o) {
     if (need_ml > g_tq_sk_cap_ml) {
         if (g_tq_sk_m) (void)hipFree(g_tq_sk_m);
         if (g_tq_sk_l) (void)hipFree(g_tq_sk_l);
-        size_t alloc_ml = need_ml < (1024ULL * 16ULL) ? (1024ULL * 16ULL) : need_ml;
+        size_t alloc_ml = need_ml < 32768ULL ? 32768ULL : need_ml;
         (void)hipMalloc(&g_tq_sk_m, alloc_ml * sizeof(float));
         (void)hipMalloc(&g_tq_sk_l, alloc_ml * sizeof(float));
         g_tq_sk_cap_ml = alloc_ml;
     }
     if (need_o > g_tq_sk_cap_o) {
         if (g_tq_sk_o) (void)hipFree(g_tq_sk_o);
-        size_t alloc_o = need_o < (1024ULL * 16ULL * 256ULL) ? (1024ULL * 16ULL * 256ULL) : need_o;
+        size_t alloc_o = need_o < (32768ULL * 256ULL) ? (32768ULL * 256ULL) : need_o;
         (void)hipMalloc(&g_tq_sk_o, alloc_o * sizeof(float));
         g_tq_sk_cap_o = alloc_o;
     }
@@ -1595,6 +1595,32 @@ static bool ensure_tq_dequant_f16(hipStream_t s, size_t need_elems) {
 }
 
 extern "C" {
+
+int rad_rocm_tq_dequant_kv_f16_buf(
+    hipStream_t s, const uint32_t* k_tq, const uint32_t* v_tq,
+    int k_start, int end_all, int n_head_kv, int dh, int bits,
+    const uint16_t** out_k, const uint16_t** out_v
+) {
+    if (end_all <= 0 || end_all > 131072 || k_start < 0 || k_start >= end_all || (dh != 64 && dh != 128 && dh != 256) || (bits != 3 && bits != 4)) return 1;
+    hipStreamCaptureStatus cap_st = hipStreamCaptureStatusNone;
+    if (hipStreamIsCapturing(s, &cap_st) == hipSuccess && cap_st != hipStreamCaptureStatusNone) return 1;
+    size_t need_elems = (size_t)end_all * (size_t)n_head_kv * (size_t)dh;
+    if (!ensure_tq_dequant_f16(s, need_elems)) return 1;
+    int n_tok = end_all - k_start;
+    dim3 gd((n_tok + 3) / 4, n_head_kv);
+    if (bits == 3) {
+        if (dh == 64) rad_llm_tq_dequant_kv_f16_k<2, 3><<<gd, 128, 0, s>>>(k_tq, v_tq, reinterpret_cast<__half*>(g_tq_dq_k), reinterpret_cast<__half*>(g_tq_dq_v), k_start, end_all, n_head_kv, dh);
+        else if (dh == 128) rad_llm_tq_dequant_kv_f16_k<4, 3><<<gd, 128, 0, s>>>(k_tq, v_tq, reinterpret_cast<__half*>(g_tq_dq_k), reinterpret_cast<__half*>(g_tq_dq_v), k_start, end_all, n_head_kv, dh);
+        else rad_llm_tq_dequant_kv_f16_k<8, 3><<<gd, 128, 0, s>>>(k_tq, v_tq, reinterpret_cast<__half*>(g_tq_dq_k), reinterpret_cast<__half*>(g_tq_dq_v), k_start, end_all, n_head_kv, dh);
+    } else {
+        if (dh == 64) rad_llm_tq_dequant_kv_f16_k<2, 4><<<gd, 128, 0, s>>>(k_tq, v_tq, reinterpret_cast<__half*>(g_tq_dq_k), reinterpret_cast<__half*>(g_tq_dq_v), k_start, end_all, n_head_kv, dh);
+        else if (dh == 128) rad_llm_tq_dequant_kv_f16_k<4, 4><<<gd, 128, 0, s>>>(k_tq, v_tq, reinterpret_cast<__half*>(g_tq_dq_k), reinterpret_cast<__half*>(g_tq_dq_v), k_start, end_all, n_head_kv, dh);
+        else rad_llm_tq_dequant_kv_f16_k<8, 4><<<gd, 128, 0, s>>>(k_tq, v_tq, reinterpret_cast<__half*>(g_tq_dq_k), reinterpret_cast<__half*>(g_tq_dq_v), k_start, end_all, n_head_kv, dh);
+    }
+    *out_k = g_tq_dq_k;
+    *out_v = g_tq_dq_v;
+    return 0;
+}
 
 int rad_llm_gqa_prefill(
     hipStream_t s, const float* q, const uint16_t* kc, const uint16_t* vc,

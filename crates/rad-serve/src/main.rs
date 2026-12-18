@@ -2689,6 +2689,17 @@ async fn async_main() -> anyhow::Result<()> {
         }
     }
     let listener = tokio::net::TcpListener::bind(("0.0.0.0", opts.port)).await?;
+    #[cfg(unix)]
+    {
+        use std::os::fd::AsRawFd;
+        extern "C" {
+            fn setsockopt(fd: i32, level: i32, optname: i32, optval: *const std::ffi::c_void, optlen: u32) -> i32;
+        }
+        let one: i32 = 1;
+        unsafe {
+            setsockopt(listener.as_raw_fd(), 6, 1, &one as *const i32 as *const std::ffi::c_void, 4);
+        }
+    }
     axum::serve(listener, app).await?;
     Ok(())
 }

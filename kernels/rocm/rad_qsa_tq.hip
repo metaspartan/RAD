@@ -14,6 +14,17 @@ extern "C" int rad_qsa_build_union2(
     hipStream_t s, const int* top_blocks, const int* n_sel,
     int b, int top_k_blocks, const uint32_t** out_u, const int** out_ucnt
 );
+extern "C" int rad_rocm_tq_dequant_kv_f16_buf(
+    hipStream_t s, const uint32_t* k_tq, const uint32_t* v_tq,
+    int k_start, int end_all, int n_head_kv, int dh, int bits,
+    const uint16_t** out_k, const uint16_t** out_v
+);
+extern "C" int rad_llm_gqa_qsa_f16(
+    hipStream_t s, const float* q, const uint16_t* kc, const uint16_t* vc,
+    const uint64_t* d_tree_anc, const int* top_blocks, const int* n_sel, float* out,
+    const int* d_pos0, int pos0_imm, int b, int n_head, int n_head_kv, int dh,
+    int max_ctx, int kpool, int top_k_blocks, float softcap, int is_tree
+);
 
 static float* g_qsatq_sk_m = nullptr;
 static float* g_qsatq_sk_l = nullptr;
@@ -1477,6 +1488,18 @@ extern "C" int rad_llm_gqa_qsa_tq(
     const uint32_t* grp_u = nullptr;
     const int* grp_ucnt = nullptr;
     if (gqa == 8 && top_k_blocks <= 512) {
+        if (is_tree == 0 && d_pos0 == nullptr && b > 128 && (pos0_imm + b) > 512 && (pos0_imm + b) <= 131072) {
+            const uint16_t* dq_k = nullptr;
+            const uint16_t* dq_v = nullptr;
+            int end_all = pos0_imm + b;
+            if (rad_rocm_tq_dequant_kv_f16_buf(s, k_tq, v_tq, 0, end_all, n_head_kv, dh, bits, &dq_k, &dq_v) == 0) {
+                if (rad_llm_gqa_qsa_f16(
+                        s, q, dq_k, dq_v, d_tree_anc, top_blocks, n_sel, out,
+                        nullptr, pos0_imm, b, n_head, n_head_kv, dh, end_all, kpool, top_k_blocks, softcap, 0) == 0) {
+                    return 0;
+                }
+            }
+        }
         if (b > 128 && (pos0_imm + b) > 512) {
             if (rad_qsa_build_union2(s, top_blocks, n_sel, b, top_k_blocks, &grp_u, &grp_ucnt) == 0) {
                 int n_grps2 = (b + 1) / 2;
