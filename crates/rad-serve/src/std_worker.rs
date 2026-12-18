@@ -2593,7 +2593,7 @@ pub(crate) fn run_standard_worker(
                     1 => dr.block_size,
                     2 => 6,
                     3..=4 => env_k_c4.unwrap_or(6),
-                    5..=8 => env_k_c8.unwrap_or(6),
+                    5..=8 => env_k_c8.unwrap_or(4),
                     9..=128 => 6,
                     _ => if cfg!(target_os = "macos") { 3 } else { 4 },
                 })

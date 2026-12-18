@@ -1313,7 +1313,7 @@ static int rad_rocm_gemm_w8a8_exec(hipStream_t s, const RocmW8Entry& we, const v
     }
     if (n_grp > 1) {
 #if !RAD_ROCM_IS_GFX11
-        if (B <= 128 && (k & 63) == 0) {
+        if ((B <= 32 || n <= 512) && (k & 63) == 0) {
             rocm_gemm_w8a8_g256_wmma32x64_k<<<dim3((n + 63) / 64, (B + 31) / 32), dim3(256), 0, s>>>(we.w, g_rocm_tmp_xi8, we.sw, g_rocm_tmp_sx, Y, n, k, B);
             return 1;
         }
@@ -1983,7 +1983,7 @@ static uint2* g_rocm_ring_norm_bf16 = nullptr;
 static int8_t* g_rocm_ring_xi8 = nullptr;
 static float* g_rocm_ring_sx = nullptr;
 static float* g_rocm_ring_down = nullptr;
-static constexpr int kRingTile = 512;
+static constexpr int kRingTile = 1024;
 
 void* rad_rocm_get_hc_streams_bf16(const float* streams);
 
@@ -2092,7 +2092,7 @@ int rad_llm_hc_ring_prefill(
             norm_in, gate_w, delta_or_sh, moe_accum, sb16, inject_g, w_norm,
             g_rocm_ring_norm_bf16, g_rocm_ring_xi8, g_rocm_ring_sx,
             off, cur, eps, is_shared_moe);
-        rocm_gemm_w8a8_g256_wmma128_k<false><<<dim3((down_n_out + 127) / 128, (cur + 127) / 128), dim3(256), 0, s>>>(
+        rocm_gemm_w8a8_g256_wmma32x64_k<<<dim3((down_n_out + 63) / 64, (cur + 31) / 32), dim3(256), 0, s>>>(
             wd.w, g_rocm_ring_xi8, wd.sw, g_rocm_ring_sx, g_rocm_ring_down, down_n_out, 8192, cur);
         rocm_hc_ring_silu_inject_i8_k<<<dim3(cur), dim3(256), 0, s>>>(
             g_rocm_ring_down, inject_g, g_rocm_hc_lr_xi8, g_rocm_hc_lr_sx, down_n_out, off, cur);
@@ -2119,7 +2119,7 @@ int rad_rocm_gemm_q4_w8a8(hipStream_t s, const uint8_t* W, const void* Xq, float
         if (n_grp > 1) {
             rocm_q8_1_to_i8_g256_k<<<B, 128, 0, s>>>(reinterpret_cast<const q8_1_blk_w8*>(Xq), g_rocm_cap_xi8, g_rocm_cap_sx, k, B);
 #if !RAD_ROCM_IS_GFX11
-            if ((k & 63) == 0) {
+            if ((B <= 32 || n <= 512) && (k & 63) == 0) {
                 rocm_gemm_w8a8_g256_wmma32x64_k<<<dim3((n + 63) / 64, (B + 31) / 32), dim3(256), 0, s>>>(we.w, g_rocm_cap_xi8, we.sw, g_rocm_cap_sx, Y, n, k, B);
                 return 1;
             }
@@ -2155,7 +2155,7 @@ int rad_rocm_gemm_q8_w8a8(hipStream_t s, const uint8_t* W, const void* Xq, float
         if (n_grp > 1) {
             rocm_q8_1_to_i8_g256_k<<<B, 128, 0, s>>>(reinterpret_cast<const q8_1_blk_w8*>(Xq), g_rocm_cap_xi8, g_rocm_cap_sx, k, B);
 #if !RAD_ROCM_IS_GFX11
-            if ((k & 63) == 0) {
+            if ((B <= 32 || n <= 512) && (k & 63) == 0) {
                 rocm_gemm_w8a8_g256_wmma32x64_k<<<dim3((n + 63) / 64, (B + 31) / 32), dim3(256), 0, s>>>(we.w, g_rocm_cap_xi8, we.sw, g_rocm_cap_sx, Y, n, k, B);
                 return 1;
             }
