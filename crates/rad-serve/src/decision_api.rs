@@ -694,7 +694,7 @@ impl LayaEngine {
         let hd = dim / nh;
         let half_hd = hd / 2;
         let scale = 1.0 / (hd as f32).sqrt();
-        let n_threads = if n >= 256 {
+        let n_threads = if n >= 32 {
             std::thread::available_parallelism().map(|v| v.get()).unwrap_or(4).min(8)
         } else {
             1
