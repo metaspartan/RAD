@@ -2544,14 +2544,11 @@ __global__ void rad_qsa_gqa_fp8_qg2_dh256_k(
 #pragma unroll
     for (int db = 0; db < 4; ++db) o_acc[db] = {0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
 
-    __shared__ __align__(16) union {
-        uint8_t km[16][272];
-        uint32_t vt[256][5];
-    } sm_kv;
-    __shared__ float sm_s[4][16][18];
+    __shared__ __align__(16) uint8_t sm_km[16][272];
+    __shared__ __align__(16) uint32_t sm_vt[256][5];
+    __shared__ __align__(16) float sm_s[4][16][16];
     __shared__ int sm_tpos[16];
     __shared__ uint8_t sm_tmask[16];
-    __shared__ uint32_t sm_vneed;
 
     int d8 = lane * 8;
     uint8_t my_bit = (uint8_t)(1u << (uint32_t)t_local);
@@ -2562,9 +2559,9 @@ __global__ void rad_qsa_gqa_fp8_qg2_dh256_k(
             int tk = wid + sub * 4;
             int ks = (tk < n_kv) ? sm_tpos[tk] : -1;
             if (ks >= 0) {
-                *reinterpret_cast<uint2*>(&sm_kv.km[tk][d8]) = *reinterpret_cast<const uint2*>(kc + (size_t)ks * stride_kv + (size_t)kh * 256u + d8);
+                *reinterpret_cast<uint2*>(&sm_km[tk][d8]) = *reinterpret_cast<const uint2*>(kc + (size_t)ks * stride_kv + (size_t)kh * 256u + d8);
             } else {
-                *reinterpret_cast<uint2*>(&sm_kv.km[tk][d8]) = make_uint2(0u, 0u);
+                *reinterpret_cast<uint2*>(&sm_km[tk][d8]) = make_uint2(0u, 0u);
             }
         }
         __syncthreads();
@@ -2573,12 +2570,31 @@ __global__ void rad_qsa_gqa_fp8_qg2_dh256_k(
 #pragma unroll
         for (int db = 0; db < 4; ++db) {
             int dbase = d_off + db * 16 + half * 8;
-            uint2 kv0 = *reinterpret_cast<const uint2*>(&sm_kv.km[col][dbase]);
+            uint2 kv0 = *reinterpret_cast<const uint2*>(&sm_km[col][dbase]);
             s_v = rad_wmma_f32_16x16x16_fp8(wmma_i2_v{(int32_t)kv0.x, (int32_t)kv0.y}, q_reg[db], s_v);
         }
-#pragma unroll
-        for (int i = 0; i < 8; ++i) sm_s[wid][col][half * 8 + i] = s_v[i];
+        *reinterpret_cast<float4*>(&sm_s[wid][col][half * 8 + 0]) = make_float4(s_v[0], s_v[1], s_v[2], s_v[3]);
+        *reinterpret_cast<float4*>(&sm_s[wid][col][half * 8 + 4]) = make_float4(s_v[4], s_v[5], s_v[6], s_v[7]);
         __syncthreads();
+
+        float4 s0a = *reinterpret_cast<const float4*>(&sm_s[0][col][half * 8 + 0]);
+        float4 s1a = *reinterpret_cast<const float4*>(&sm_s[1][col][half * 8 + 0]);
+        float4 s2a = *reinterpret_cast<const float4*>(&sm_s[2][col][half * 8 + 0]);
+        float4 s3a = *reinterpret_cast<const float4*>(&sm_s[3][col][half * 8 + 0]);
+        float4 s0b = *reinterpret_cast<const float4*>(&sm_s[0][col][half * 8 + 4]);
+        float4 s1b = *reinterpret_cast<const float4*>(&sm_s[1][col][half * 8 + 4]);
+        float4 s2b = *reinterpret_cast<const float4*>(&sm_s[2][col][half * 8 + 4]);
+        float4 s3b = *reinterpret_cast<const float4*>(&sm_s[3][col][half * 8 + 4]);
+        float raw_s[8] = {
+            ((s0a.x + s1a.x) + (s2a.x + s3a.x)) * q_scale,
+            ((s0a.y + s1a.y) + (s2a.y + s3a.y)) * q_scale,
+            ((s0a.z + s1a.z) + (s2a.z + s3a.z)) * q_scale,
+            ((s0a.w + s1a.w) + (s2a.w + s3a.w)) * q_scale,
+            ((s0b.x + s1b.x) + (s2b.x + s3b.x)) * q_scale,
+            ((s0b.y + s1b.y) + (s2b.y + s3b.y)) * q_scale,
+            ((s0b.z + s1b.z) + (s2b.z + s3b.z)) * q_scale,
+            ((s0b.w + s1b.w) + (s2b.w + s3b.w)) * q_scale
+        };
 
         float local_max = -1e30f;
         float sc_arr[8];
@@ -2596,7 +2612,7 @@ __global__ void rad_qsa_gqa_fp8_qg2_dh256_k(
                 }
             }
             if (ok) {
-                float sc = ((sm_s[0][col][tk] + sm_s[1][col][tk]) + (sm_s[2][col][tk] + sm_s[3][col][tk])) * q_scale;
+                float sc = raw_s[i];
                 if (softcap > 0.0f) sc = softcap * tanhf(sc / softcap) * QSA_LOG2E;
                 sc_arr[i] = sc;
                 local_max = fmaxf(local_max, sc);
@@ -2617,16 +2633,14 @@ __global__ void rad_qsa_gqa_fp8_qg2_dh256_k(
         }
 #pragma unroll
         for (int off = 16; off > 0; off >>= 1) tmask |= __shfl_xor(tmask, off, 32);
-        if (wid == 0 && lane == 0) sm_vneed = tmask;
-        __syncthreads();
 
-        uint32_t vneed = sm_vneed;
-        if (vneed == 0u) return;
+        uint32_t vneed = tmask;
+        if (vneed == 0u) { __syncthreads(); return; }
 
         uint32_t wmask = (vneed >> (wid * 4)) & 0xFu;
         if (wmask == 0u) {
 #pragma unroll
-            for (int j = 0; j < 8; ++j) sm_kv.vt[d8 + j][wid] = 0u;
+            for (int j = 0; j < 8; ++j) sm_vt[d8 + j][wid] = 0u;
         } else {
             int tk0 = wid * 4;
             int ks0 = (tk0 + 0 < n_kv && (wmask & 1u)) ? sm_tpos[tk0 + 0] : -1;
@@ -2641,18 +2655,18 @@ __global__ void rad_qsa_gqa_fp8_qg2_dh256_k(
             uint32_t p23l = __byte_perm(v2.x, v3.x, 0x5140u);
             uint32_t p01h = __byte_perm(v0.x, v1.x, 0x7362u);
             uint32_t p23h = __byte_perm(v2.x, v3.x, 0x7362u);
-            sm_kv.vt[d8 + 0][wid] = __byte_perm(p01l, p23l, 0x5410u);
-            sm_kv.vt[d8 + 1][wid] = __byte_perm(p01l, p23l, 0x7632u);
-            sm_kv.vt[d8 + 2][wid] = __byte_perm(p01h, p23h, 0x5410u);
-            sm_kv.vt[d8 + 3][wid] = __byte_perm(p01h, p23h, 0x7632u);
+            sm_vt[d8 + 0][wid] = __byte_perm(p01l, p23l, 0x5410u);
+            sm_vt[d8 + 1][wid] = __byte_perm(p01l, p23l, 0x7632u);
+            sm_vt[d8 + 2][wid] = __byte_perm(p01h, p23h, 0x5410u);
+            sm_vt[d8 + 3][wid] = __byte_perm(p01h, p23h, 0x7632u);
             uint32_t q01l = __byte_perm(v0.y, v1.y, 0x5140u);
             uint32_t q23l = __byte_perm(v2.y, v3.y, 0x5140u);
             uint32_t q01h = __byte_perm(v0.y, v1.y, 0x7362u);
             uint32_t q23h = __byte_perm(v2.y, v3.y, 0x7362u);
-            sm_kv.vt[d8 + 4][wid] = __byte_perm(q01l, q23l, 0x5410u);
-            sm_kv.vt[d8 + 5][wid] = __byte_perm(q01l, q23l, 0x7632u);
-            sm_kv.vt[d8 + 6][wid] = __byte_perm(q01h, q23h, 0x5410u);
-            sm_kv.vt[d8 + 7][wid] = __byte_perm(q01h, q23h, 0x7632u);
+            sm_vt[d8 + 4][wid] = __byte_perm(q01l, q23l, 0x5410u);
+            sm_vt[d8 + 5][wid] = __byte_perm(q01l, q23l, 0x7632u);
+            sm_vt[d8 + 6][wid] = __byte_perm(q01h, q23h, 0x5410u);
+            sm_vt[d8 + 7][wid] = __byte_perm(q01h, q23h, 0x7632u);
         }
         __syncthreads();
 
@@ -2682,8 +2696,8 @@ __global__ void rad_qsa_gqa_fp8_qg2_dh256_k(
 #pragma unroll
         for (int db = 0; db < 4; ++db) {
             int d_row = d_off + db * 16 + col;
-            int32_t vt0 = (int32_t)sm_kv.vt[d_row][half * 2 + 0];
-            int32_t vt1 = (int32_t)sm_kv.vt[d_row][half * 2 + 1];
+            int32_t vt0 = (int32_t)sm_vt[d_row][half * 2 + 0];
+            int32_t vt1 = (int32_t)sm_vt[d_row][half * 2 + 1];
             o_acc[db] = rad_wmma_f32_16x16x16_fp8(wmma_i2_v{vt0, vt1}, p_reg, o_acc[db]);
         }
         __syncthreads();
