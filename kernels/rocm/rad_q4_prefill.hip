@@ -825,6 +825,94 @@ __global__ void rad_rocm_moe_gather_xq_fp8_k(
 }
 
 static const void* g_rocm_moe_act_fp8_tag = nullptr;
+static int* g_rocm_moe_tasks = nullptr;
+static int g_rocm_moe_tasks_cap = 0;
+
+static int* rocm_ensure_moe_tasks(hipStream_t s, int max_tasks) {
+    if (max_tasks > g_rocm_moe_tasks_cap) {
+        hipStreamCaptureStatus cst = hipStreamCaptureStatusNone;
+        if (hipStreamIsCapturing(s, &cst) == hipSuccess && cst != hipStreamCaptureStatusNone) return nullptr;
+        int cap = max_tasks > 2048 ? max_tasks : 2048;
+        if (g_rocm_moe_tasks) { (void)hipFree(g_rocm_moe_tasks); g_rocm_moe_tasks = nullptr; g_rocm_moe_tasks_cap = 0; }
+        if (hipMalloc(&g_rocm_moe_tasks, (size_t)(4 + cap * 3) * sizeof(int)) != hipSuccess) return nullptr;
+        g_rocm_moe_tasks_cap = cap;
+    }
+    return g_rocm_moe_tasks;
+}
+
+__global__ void rad_rocm_moe_build_tasks_k(
+    const int* __restrict__ d_exp_offsets,
+    const int* __restrict__ d_n_act,
+    int* __restrict__ d_tasks,
+    int max_tasks, int chunk_toks)
+{
+    int tid = threadIdx.x;
+    int na = d_n_act[0];
+    __shared__ int sm_cnt;
+    if (tid == 0) sm_cnt = 0;
+    __syncthreads();
+    for (int ai = tid; ai < na; ai += 256) {
+        int p0 = d_exp_offsets[ai];
+        int p1 = d_exp_offsets[ai + 1];
+        int len = p1 - p0;
+        if (len <= 0) continue;
+        int n_full = len / chunk_toks;
+        if (chunk_toks == 64) {
+            int nt = (len + 63) >> 6;
+            int base = atomicAdd(&sm_cnt, nt);
+            for (int k = 0; k < nt; ++k) {
+                int t = base + k;
+                if (t < max_tasks) {
+                    int c0 = p0 + k * 64;
+                    int c1 = (c0 + 64 < p1) ? (c0 + 64) : p1;
+                    d_tasks[4 + t * 3 + 0] = ai;
+                    d_tasks[4 + t * 3 + 1] = c0;
+                    d_tasks[4 + t * 3 + 2] = c1;
+                }
+            }
+        } else {
+            int rem = len - n_full * chunk_toks;
+            int n_big = n_full + (rem > 64 ? 1 : 0);
+            if (n_big > 0) {
+                int base = atomicAdd(&sm_cnt, n_big);
+                for (int k = 0; k < n_big; ++k) {
+                    int t = base + k;
+                    if (t < max_tasks) {
+                        int c0 = p0 + k * chunk_toks;
+                        int c1 = (c0 + chunk_toks < p1) ? (c0 + chunk_toks) : p1;
+                        d_tasks[4 + t * 3 + 0] = ai;
+                        d_tasks[4 + t * 3 + 1] = c0;
+                        d_tasks[4 + t * 3 + 2] = c1;
+                    }
+                }
+            }
+        }
+    }
+    __syncthreads();
+    if (chunk_toks > 64) {
+        for (int ai = tid; ai < na; ai += 256) {
+            int p0 = d_exp_offsets[ai];
+            int p1 = d_exp_offsets[ai + 1];
+            int len = p1 - p0;
+            if (len <= 0) continue;
+            int n_full = len / chunk_toks;
+            int rem = len - n_full * chunk_toks;
+            if (rem > 0 && rem <= 64) {
+                int t = atomicAdd(&sm_cnt, 1);
+                if (t < max_tasks) {
+                    d_tasks[4 + t * 3 + 0] = ai;
+                    d_tasks[4 + t * 3 + 1] = p0 + n_full * chunk_toks;
+                    d_tasks[4 + t * 3 + 2] = p1;
+                }
+            }
+        }
+        __syncthreads();
+    }
+    if (tid == 0) {
+        int tot = sm_cnt;
+        d_tasks[0] = (tot < max_tasks) ? tot : max_tasks;
+    }
+}
 
 __launch_bounds__(256, 3)
 __global__ void rad_rocm_moe_gu_act_grouped_fp8_wmma_k(
@@ -835,18 +923,30 @@ __global__ void rad_rocm_moe_gu_act_grouped_fp8_wmma_k(
     const int* __restrict__ d_exp_offsets,
     const int* __restrict__ d_exp_pairs,
     const int* __restrict__ d_n_act,
+    const int* __restrict__ d_tasks,
     void* __restrict__ act_out,
     int n_ff, int k_dim, int topk, int act_kind, int gz, int out_fp8)
 {
-    int z_id = blockIdx.x % gz;
-    int n_tile = blockIdx.x / gz;
-    int ai = blockIdx.y;
+    int z_id, n_tile, ai, p0, p1;
+    if (d_tasks != nullptr) {
+        n_tile = blockIdx.x;
+        z_id = 0;
+        int tid_task = blockIdx.y;
+        if (tid_task >= d_tasks[0]) return;
+        ai = d_tasks[4 + tid_task * 3 + 0];
+        p0 = d_tasks[4 + tid_task * 3 + 1];
+        p1 = d_tasks[4 + tid_task * 3 + 2];
+    } else {
+        z_id = blockIdx.x % gz;
+        n_tile = blockIdx.x / gz;
+        ai = blockIdx.y;
+        if (ai >= d_n_act[0]) return;
+        p0 = d_exp_offsets[ai];
+        p1 = d_exp_offsets[ai + 1];
+    }
     int row_base = n_tile * 64;
-    if (row_base >= n_ff || ai >= d_n_act[0]) return;
+    if (row_base >= n_ff || p0 >= p1) return;
     int eid = d_act_exps[ai];
-    int p0 = d_exp_offsets[ai];
-    int p1 = d_exp_offsets[ai + 1];
-    if (p0 >= p1) return;
 
     int tid = threadIdx.x;
     int warp = tid >> 5;
@@ -1047,18 +1147,29 @@ __global__ void rad_rocm_moe_dn_grouped_fp8_wmma_k(
     const int* __restrict__ d_exp_offsets,
     const int* __restrict__ d_exp_pairs,
     const int* __restrict__ d_n_act,
+    const int* __restrict__ d_tasks,
     __half* __restrict__ slots_f16,
     int n_embd, int n_ff, int gz)
 {
-    int ai = blockIdx.y;
-    if (ai >= d_n_act[0]) return;
-    int z_id = blockIdx.x % gz;
-    int row_base = (blockIdx.x / gz) * 64;
-    if (row_base >= n_embd) return;
+    int z_id, row_base, ai, p0, p1;
+    if (d_tasks != nullptr) {
+        z_id = 0;
+        row_base = blockIdx.x * 64;
+        int tid_task = blockIdx.y;
+        if (tid_task >= d_tasks[0]) return;
+        ai = d_tasks[4 + tid_task * 3 + 0];
+        p0 = d_tasks[4 + tid_task * 3 + 1];
+        p1 = d_tasks[4 + tid_task * 3 + 2];
+    } else {
+        ai = blockIdx.y;
+        if (ai >= d_n_act[0]) return;
+        z_id = blockIdx.x % gz;
+        row_base = (blockIdx.x / gz) * 64;
+        p0 = d_exp_offsets[ai];
+        p1 = d_exp_offsets[ai + 1];
+    }
+    if (row_base >= n_embd || p0 >= p1) return;
     int eid = d_act_exps[ai];
-    int p0 = d_exp_offsets[ai];
-    int p1 = d_exp_offsets[ai + 1];
-    if (p0 >= p1) return;
 
     int tid = threadIdx.x;
     int warp = tid >> 5;
@@ -1215,16 +1326,37 @@ extern "C" int rad_rocm_moe_gu_act_grouped_wmma(
     if (xq_g != nullptr && rad_rocm_device_is_gfx12() && (nblk & 1) == 0 && act_kind != 3) {
         uint8_t* xq_fp8 = reinterpret_cast<uint8_t*>(xq_g);
         int out_fp8 = ((n_ff & 127) == 0) ? 1 : 0;
+        static int use_wl = -1;
+        static int wl_chunk = 64;
+        if (use_wl < 0) {
+            const char* ev = getenv("RAD_MOE_WORKLIST");
+            use_wl = (ev && ev[0] == '0') ? 0 : 1;
+            const char* ec = getenv("RAD_MOE_TASK_CHUNK");
+            if (ec && atoi(ec) >= 64) wl_chunk = (atoi(ec) + 63) & ~63;
+        }
+        rad_rocm_moe_gather_xq_fp8_k<<<dim3(total_pairs), dim3(64), 0, s>>>(xq_in, d_exp_pairs, xq_fp8, nblk, topk, total_pairs);
+        if (use_wl && total_pairs >= 4096) {
+            int max_t = gy + (total_pairs + wl_chunk - 1) / wl_chunk + 4;
+            int* d_tasks = rocm_ensure_moe_tasks(s, max_t);
+            if (d_tasks != nullptr) {
+                rad_rocm_moe_build_tasks_k<<<dim3(1), dim3(256), 0, s>>>(d_exp_offsets, d_n_act, d_tasks, max_t, wl_chunk);
+                rad_rocm_moe_gu_act_grouped_fp8_wmma_k<<<dim3((n_ff + 63) / 64, max_t, 1), dim3(256), 0, s>>>(
+                    w_gate_exps, w_up_exps, xq_fp8,
+                    d_act_exps, d_exp_offsets, d_exp_pairs, d_n_act, d_tasks,
+                    act_q8, n_ff, k_dim, topk, act_kind, 1, out_fp8);
+                if (out_fp8) g_rocm_moe_act_fp8_tag = act_q8;
+                return 0;
+            }
+        }
         static int force_gz1 = -1;
         if (force_gz1 < 0) {
             const char* ev = getenv("RAD_MOE_GZ1");
             force_gz1 = (ev && ev[0] != '0') ? 1 : 0;
         }
         int gz_fp8 = force_gz1 ? 1 : gz;
-        rad_rocm_moe_gather_xq_fp8_k<<<dim3(total_pairs), dim3(64), 0, s>>>(xq_in, d_exp_pairs, xq_fp8, nblk, topk, total_pairs);
         rad_rocm_moe_gu_act_grouped_fp8_wmma_k<<<dim3(((n_ff + 63) / 64) * gz_fp8, gy, 1), dim3(256), 0, s>>>(
             w_gate_exps, w_up_exps, xq_fp8,
-            d_act_exps, d_exp_offsets, d_exp_pairs, d_n_act,
+            d_act_exps, d_exp_offsets, d_exp_pairs, d_n_act, nullptr,
             act_q8, n_ff, k_dim, topk, act_kind, gz_fp8, out_fp8);
         if (out_fp8) g_rocm_moe_act_fp8_tag = act_q8;
         return 0;
@@ -1255,16 +1387,35 @@ extern "C" int rad_rocm_moe_dn_grouped_wmma(
     int gy = (n_exp < total_pairs) ? n_exp : total_pairs;
     int b_tok = (topk > 0) ? (total_pairs / topk) : total_pairs;
     if (run_fp8) {
-        int gz = (total_pairs >= 49152) ? 4 : ((total_pairs >= 12288) ? 2 : 1);
-        static int force_gz1 = -1;
-        if (force_gz1 < 0) {
-            const char* ev = getenv("RAD_MOE_GZ1");
-            force_gz1 = (ev && ev[0] != '0') ? 1 : 0;
+        static int use_dn_wl = -1;
+        if (use_dn_wl < 0) {
+            const char* ev = getenv("RAD_MOE_DN_WORKLIST");
+            use_dn_wl = (ev && ev[0] != '0') ? 1 : 0;
         }
-        int gz_fp8 = force_gz1 ? 1 : gz;
-        rad_rocm_moe_dn_grouped_fp8_wmma_k<<<dim3(((n_embd + 63) / 64) * gz_fp8, gy, 1), dim3(128), 0, s>>>(
-            w_down_exps, reinterpret_cast<const uint8_t*>(act_q8), d_wtop,
-            d_act_exps, d_exp_offsets, d_exp_pairs, d_n_act, slots, n_embd, n_ff, gz_fp8);
+        if (use_dn_wl && total_pairs >= 4096 && g_rocm_moe_tasks != nullptr) {
+            int max_t = gy + (total_pairs + 63) / 64 + 4;
+            if (max_t <= g_rocm_moe_tasks_cap) {
+                rad_rocm_moe_dn_grouped_fp8_wmma_k<<<dim3((n_embd + 63) / 64, max_t, 1), dim3(128), 0, s>>>(
+                    w_down_exps, reinterpret_cast<const uint8_t*>(act_q8), d_wtop,
+                    d_act_exps, d_exp_offsets, d_exp_pairs, d_n_act, g_rocm_moe_tasks, slots, n_embd, n_ff, 1);
+            } else {
+                int gz = (total_pairs >= 49152) ? 4 : ((total_pairs >= 12288) ? 2 : 1);
+                rad_rocm_moe_dn_grouped_fp8_wmma_k<<<dim3(((n_embd + 63) / 64) * gz, gy, 1), dim3(128), 0, s>>>(
+                    w_down_exps, reinterpret_cast<const uint8_t*>(act_q8), d_wtop,
+                    d_act_exps, d_exp_offsets, d_exp_pairs, d_n_act, nullptr, slots, n_embd, n_ff, gz);
+            }
+        } else {
+            int gz = (total_pairs >= 49152) ? 4 : ((total_pairs >= 12288) ? 2 : 1);
+            static int force_gz1 = -1;
+            if (force_gz1 < 0) {
+                const char* ev = getenv("RAD_MOE_GZ1");
+                force_gz1 = (ev && ev[0] != '0') ? 1 : 0;
+            }
+            int gz_fp8 = force_gz1 ? 1 : gz;
+            rad_rocm_moe_dn_grouped_fp8_wmma_k<<<dim3(((n_embd + 63) / 64) * gz_fp8, gy, 1), dim3(128), 0, s>>>(
+                w_down_exps, reinterpret_cast<const uint8_t*>(act_q8), d_wtop,
+                d_act_exps, d_exp_offsets, d_exp_pairs, d_n_act, nullptr, slots, n_embd, n_ff, gz_fp8);
+        }
     } else if (use_wmma) {
         int gz = (total_pairs >= 49152) ? 4 : ((total_pairs >= 12288) ? 2 : 1);
         rad_rocm_moe_dn_grouped_wmma_k<<<dim3(((n_embd + 63) / 64) * gz, gy, 1), dim3(128), 0, s>>>(
@@ -1421,7 +1572,7 @@ __global__ void rocm_gdn_chunk32_prep_k(
     _Float16* K_out = K_buf + ch_idx * 4096u;
     _Float16* M_out = M_buf + ch_idx * 1024u;
 
-#pragma unroll
+#pragma unroll 1
     for (int k = 0; k < 4; ++k) {
         int idx = k * 128 + tid;
         int r = idx >> 4;
@@ -1506,8 +1657,10 @@ __global__ void rocm_gdn_chunk32_prep_k(
     }
     __syncthreads();
 
+#pragma unroll 1
     for (int d0 = wn * 64; d0 < wn * 64 + 64; d0 += 16) {
         wmma_f8_v wa = {0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
+#pragma unroll 1
         for (int kk = 0; kk < 32; kk += 16) {
 #if RAD_ROCM_IS_GFX11
             wmma_h16_v a = rad_gfx11_load_h16(&sm_Th[m0 + src_a][kk]);
@@ -1551,8 +1704,10 @@ __global__ void rocm_gdn_chunk32_prep_k(
     }
     __syncthreads();
 
+#pragma unroll 1
     for (int d0 = wn * 64; d0 < wn * 64 + 64; d0 += 16) {
         wmma_f8_v ua = {0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
+#pragma unroll 1
         for (int kk = 0; kk < 32; kk += 16) {
 #if RAD_ROCM_IS_GFX11
             wmma_h16_v a = rad_gfx11_load_h16(&sm_Th[m0 + src_a][kk]);
@@ -1674,6 +1829,7 @@ __global__ void rocm_gdn_chunk32_state_wmma_k(
             ws_acc = rad_wmma_f32_16x16x16_f16_gfx11(a, b, ws_acc);
         }
 #else
+#pragma unroll 1
         for (int kk = 0; kk < 128; kk += 16) {
             wmma_h8_v a, b;
             *reinterpret_cast<uint4*>(&a) = *reinterpret_cast<const uint4*>(&sm_Sh[m0 + col][kk + half * 8]);
@@ -1714,12 +1870,14 @@ __global__ void rocm_gdn_chunk32_state_wmma_k(
             o_acc = rad_wmma_f32_16x16x16_f16_gfx11(a, b, o_acc);
         }
 #else
+#pragma unroll 1
         for (int kk = 0; kk < 128; kk += 16) {
             wmma_h8_v a, b;
             *reinterpret_cast<uint4*>(&a) = *reinterpret_cast<const uint4*>(&sm_Sh[m0 + col][kk + half * 8]);
             *reinterpret_cast<uint4*>(&b) = *reinterpret_cast<const uint4*>(&sm_X[n0 + col][kk + half * 8]);
             o_acc = rad_wmma_f32_16x16x16_f16(a, b, o_acc);
         }
+#pragma unroll 1
         for (int kk = 0; kk < 32; kk += 16) {
             wmma_h8_v a, b;
             *reinterpret_cast<uint4*>(&a) = *reinterpret_cast<const uint4*>(&sm_Ut[m0 + col][kk + half * 8]);
@@ -1747,10 +1905,11 @@ __global__ void rocm_gdn_chunk32_state_wmma_k(
         }
         __syncthreads();
 
-#pragma unroll
+#pragma unroll 1
         for (int ds = 0; ds < 4; ++ds) {
             int d0 = d_off + ds * 16;
             wmma_f8_v su = {0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
+#pragma unroll 1
             for (int kk = 0; kk < 32; kk += 16) {
 #if RAD_ROCM_IS_GFX11
                 wmma_h16_v a = rad_gfx11_load_h16(&sm_Ut[m0 + src_a][kk]);
