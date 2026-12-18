@@ -408,7 +408,12 @@ impl FishRealtime1Engine {
         let dim = cfg.hidden_size;
 
         let embed_name = src
-            .first_existing(&["model.embed_tokens.weight", "text_model.model.embed_tokens.weight", "language_model.model.embed_tokens.weight"])
+            .first_existing(&[
+                "model.language_model.embed_tokens.weight",
+                "model.embed_tokens.weight",
+                "text_model.model.embed_tokens.weight",
+                "language_model.model.embed_tokens.weight",
+            ])
             .map(|s| s.to_string());
         let (embed_rows, embed_vocab) = if let Some(ref en) = embed_name {
             let sh = src.tensor_shape(en).unwrap_or_else(|_| vec![0, dim]);
@@ -421,6 +426,7 @@ impl FishRealtime1Engine {
         let mut text_layers = Vec::new();
         for li in 0..40 {
             let p_cands = [
+                format!("model.language_model.layers.{li}"),
                 format!("model.layers.{li}"),
                 format!("text_model.model.layers.{li}"),
                 format!("language_model.model.layers.{li}"),
@@ -468,7 +474,12 @@ impl FishRealtime1Engine {
             text_layers.push(FishTextLayer { norm1, norm2, in_proj, out_proj, shared_gate, shared_up, shared_down });
         }
         let text_norm = src
-            .load_f32_dev_first(&["model.norm.weight", "text_model.model.norm.weight", "language_model.model.norm.weight"])
+            .load_f32_dev_first(&[
+                "model.language_model.norm.weight",
+                "model.norm.weight",
+                "text_model.model.norm.weight",
+                "language_model.model.norm.weight",
+            ])
             .unwrap_or_else(|_| rad_core::weights::upload_f32(&vec![1.0f32; dim]).unwrap());
         let lm_head = src
             .first_existing(&["lm_head.weight", "text_model.lm_head.weight", "language_model.lm_head.weight"])
@@ -613,16 +624,22 @@ impl FishRealtime1Engine {
                 let mut best_id = FISH_RT1_EOS_ID as usize;
                 let mut best_v = f32::NEG_INFINITY;
                 let limit = head.n_out.min(248099);
-                for (i, &v) in logits[..limit].iter().enumerate() {
+                for (i, &raw_v) in logits[..limit].iter().enumerate() {
                     if i == FISH_RT1_AUDIO_PAD_ID as usize {
                         continue;
+                    }
+                    let mut v = raw_v;
+                    let rep_cnt = out_ids.iter().filter(|&&prev| prev as usize == i).count();
+                    if rep_cnt > 0 {
+                        let pen = 1.25f32.powi(rep_cnt.min(6) as i32);
+                        v = if v > 0.0 { v / pen } else { v * pen };
                     }
                     if v > best_v {
                         best_v = v;
                         best_id = i;
                     }
                 }
-                if best_id == FISH_RT1_EOS_ID as usize || best_id == 248044 {
+                if best_id == FISH_RT1_EOS_ID as usize || best_id == 248044 || best_id == 248045 {
                     break;
                 }
                 out_ids.push(best_id as u32);

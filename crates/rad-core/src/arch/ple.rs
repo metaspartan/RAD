@@ -461,8 +461,9 @@ impl PleState {
         let row_bytes = ((head_dim as u64).div_ceil(blk_elems) * blk_bytes) as usize;
         let table_bytes = (table_rows as u64).saturating_mul(row_bytes as u64);
         let sys_ram = crate::weights::ssd_stream::detect_system_ram_bytes();
-        let use_ssd_ple = crate::weights::ssd_stream::ssd_stream_enabled()
-            || table_bytes > (sys_ram * 40 / 100);
+        let use_ssd_ple = !crate::weights::ssd_stream::ssd_stream_disabled()
+            && (crate::weights::ssd_stream::ssd_stream_enabled()
+                || table_bytes > (sys_ram * 85 / 100));
         let table = if use_ssd_ple {
             eprintln!(
                 "rad: PLE n-gram table streaming directly from SSD ({:.2} GB on disk, {:.1} GB RAM, bounded LRU row cache)",
@@ -481,7 +482,15 @@ impl PleState {
             let f = File::open(shard_path)?;
             let mmap = unsafe { Mmap::map(&f)? };
             let t_mm = PleTable::Gguf { mmap, table_off, table_rows, table_ggml_type, row_bytes };
-            t_mm.prefault();
+            if table_bytes <= (sys_ram * 40 / 100) {
+                t_mm.prefault();
+            } else {
+                eprintln!(
+                    "rad: PLE n-gram table demand-paged via OS mmap ({:.2} GB on disk, {:.1} GB RAM)",
+                    table_bytes as f64 / (1024.0 * 1024.0 * 1024.0),
+                    sys_ram as f64 / (1024.0 * 1024.0 * 1024.0),
+                );
+            }
             t_mm
         };
 

@@ -428,7 +428,7 @@ pub(crate) const MODEL_REGISTRY: &[ModelAliasEntry] = &[
         repo: "ukisai/Swift-Qwen4-35B-A3B-GSQ-RCO-GGUF",
         files: &[
             "Swift-Qwen4-35B-A3B-GSQ-RCO-IQ2_S-00001-of-00002.gguf",
-            "ngram/Qwen4-35B-A3B-ngram-Q8_0.gguf",
+            "ngram/Qwen4-35B-A3B-ngram-Q8_0.gguf_file",
         ],
         primary_file: Some("Swift-Qwen4-35B-A3B-GSQ-RCO-IQ2_S-00001-of-00002.gguf"),
         companion_repo: Some("RadixArk/Qwen4-35B-A3B-Dflash2"),

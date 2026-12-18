@@ -189,13 +189,16 @@ __device__ __forceinline__ void iq_decode8(int ty, const uint8_t* blk, int lane,
             const uint8_t* qs = blk;
             const uint8_t* qh = blk + 32;
             const uint8_t* sc_b = blk + 48;
-            uint16_t sc0 = iq_u16(sc_b + 0);
-            uint16_t sc1 = iq_u16(sc_b + 2);
-            uint16_t sc2 = iq_u16(sc_b + 4);
-            uint16_t sc3 = iq_u16(sc_b + 6);
+            uint32_t s_lo = __shfl_sync(0xffffffffu, lane == 0 ? iq_u32(sc_b + 0) : 0u, 0);
+            uint32_t s_hi = __shfl_sync(0xffffffffu, lane == 0 ? iq_u32(sc_b + 4) : 0u, 0);
+            uint16_t sc0 = (uint16_t)(s_lo & 0xffffu);
+            uint16_t sc1 = (uint16_t)(s_lo >> 16);
+            uint16_t sc2 = (uint16_t)(s_hi & 0xffffu);
+            uint16_t sc3 = (uint16_t)(s_hi >> 16);
             uint16_t scale_u16 = (uint16_t)((sc0 >> 12) | ((sc1 >> 8) & 0x00f0u) | ((sc2 >> 4) & 0x0f00u) | (sc3 & 0xf000u));
             float d = iq_f16_u16(scale_u16);
-            uint16_t sw = iq_u16(sc_b + (ib32 >> 1) * 2);
+            uint32_t sw_pair = (ib32 < 4) ? s_lo : s_hi;
+            uint16_t sw = (uint16_t)((ib32 & 2) ? (sw_pair >> 16) : (sw_pair & 0xffffu));
             int sh = 6 * (ib32 & 1) + ((l >= 2) ? 3 : 0);
             float dl = d * (float)(2 * (int)((sw >> sh) & 7u) + 1);
             uint32_t hb = __ldg(qh + ib32 * 2 + (l >> 1));
@@ -779,43 +782,47 @@ __global__ __launch_bounds__(256, 4) void cu_moe_gu_act_grouped_iq_same_k(
     const uint8_t* gp = w_gate_exps + ((size_t)eid * (size_t)n_ff + (size_t)row) * rb;
     const uint8_t* up = w_up_exps + ((size_t)eid * (size_t)n_ff + (size_t)row) * rb;
 
-    extern __shared__ float sm_x4[];
-    for (int p = p0; p < p1; p += 4) {
-        int cnt = (p1 - p < 4) ? (p1 - p) : 4;
-        int pairs[4];
+    extern __shared__ __half sm_xh[];
+    for (int p = p0; p < p1; p += 8) {
+        int cnt = (p1 - p < 8) ? (p1 - p) : 8;
+        int pairs[8];
         for (int m = 0; m < cnt; ++m) {
             pairs[m] = d_exp_pairs[p + m];
             int t = pairs[m] / topk;
             const float4* xr4 = reinterpret_cast<const float4*>(x_f32 + (size_t)t * (size_t)k_dim);
-            float4* xd4 = reinterpret_cast<float4*>(sm_x4 + (size_t)m * (size_t)k_dim);
+            __half2* xd2 = reinterpret_cast<__half2*>(sm_xh + (size_t)m * (size_t)k_dim);
             for (int i = tid; i < (k_dim >> 2); i += blockDim.x) {
-                xd4[i] = xr4[i];
+                float4 xv = xr4[i];
+                xd2[i * 2] = __floats2half2_rn(xv.x, xv.y);
+                xd2[i * 2 + 1] = __floats2half2_rn(xv.z, xv.w);
             }
         }
         __syncthreads();
         if (row < n_ff) {
-            float g_acc[4] = {0.0f, 0.0f, 0.0f, 0.0f};
-            float u_acc[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+            float g_acc[8] = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
+            float u_acc[8] = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
             for (int sb = 0; sb < n_sb; ++sb) {
                 int xoff = (sb << 8) + (lane << 3);
                 float wg[8], wu[8];
                 iq_decode8_t<TY>(gp + (size_t)sb * (size_t)bb, lane, wg);
                 iq_decode8_t<TY>(up + (size_t)sb * (size_t)bb, lane, wu);
 #pragma unroll
-                for (int m = 0; m < 4; ++m) {
+                for (int m = 0; m < 8; ++m) {
                     if (m < cnt) {
-                        const float4* xf4 = reinterpret_cast<const float4*>(sm_x4 + (size_t)m * (size_t)k_dim + xoff);
-                        float4 x0 = xf4[0];
-                        float4 x1 = xf4[1];
-                        g_acc[m] += wg[0] * x0.x + wg[1] * x0.y + wg[2] * x0.z + wg[3] * x0.w
-                                  + wg[4] * x1.x + wg[5] * x1.y + wg[6] * x1.z + wg[7] * x1.w;
-                        u_acc[m] += wu[0] * x0.x + wu[1] * x0.y + wu[2] * x0.z + wu[3] * x0.w
-                                  + wu[4] * x1.x + wu[5] * x1.y + wu[6] * x1.z + wu[7] * x1.w;
+                        const __half2* xh2 = reinterpret_cast<const __half2*>(sm_xh + (size_t)m * (size_t)k_dim + xoff);
+                        float2 f0 = __half22float2(xh2[0]);
+                        float2 f1 = __half22float2(xh2[1]);
+                        float2 f2 = __half22float2(xh2[2]);
+                        float2 f3 = __half22float2(xh2[3]);
+                        g_acc[m] += wg[0] * f0.x + wg[1] * f0.y + wg[2] * f1.x + wg[3] * f1.y
+                                  + wg[4] * f2.x + wg[5] * f2.y + wg[6] * f3.x + wg[7] * f3.y;
+                        u_acc[m] += wu[0] * f0.x + wu[1] * f0.y + wu[2] * f1.x + wu[3] * f1.y
+                                  + wu[4] * f2.x + wu[5] * f2.y + wu[6] * f3.x + wu[7] * f3.y;
                     }
                 }
             }
 #pragma unroll
-            for (int m = 0; m < 4; ++m) {
+            for (int m = 0; m < 8; ++m) {
                 if (m < cnt) {
                     float gv = iq_warp_sum(g_acc[m]);
                     float uv = iq_warp_sum(u_acc[m]);
@@ -861,52 +868,49 @@ __global__ __launch_bounds__(256, 4) void cu_moe_dn_grouped_iq_t_k(
     size_t d_rb = (size_t)n_sb * (size_t)bb;
     const uint8_t* dp = w_down_exps + ((size_t)eid * (size_t)n_embd + (size_t)row) * d_rb;
 
-    extern __shared__ __half sm_ah4[];
-    for (int p = p0; p < p1; p += 4) {
-        int cnt = (p1 - p < 4) ? (p1 - p) : 4;
-        int pairs[4];
-        float wts[4];
+    extern __shared__ __half sm_ah16[];
+    int tile_m = (n_ff <= 1536) ? 16 : 4;
+    for (int p = p0; p < p1; p += tile_m) {
+        int cnt = (p1 - p < tile_m) ? (p1 - p) : tile_m;
+        int pairs[16];
+        float wts[16];
         for (int m = 0; m < cnt; ++m) {
             pairs[m] = d_exp_pairs[p + m];
             wts[m] = d_wtop[pairs[m]];
             const uint32_t* ar2 = reinterpret_cast<const uint32_t*>(act_f16 + (size_t)pairs[m] * (size_t)n_ff);
-            uint32_t* ad2 = reinterpret_cast<uint32_t*>(sm_ah4 + (size_t)m * (size_t)n_ff);
+            uint32_t* ad2 = reinterpret_cast<uint32_t*>(sm_ah16 + (size_t)m * (size_t)n_ff);
             for (int i = tid; i < (n_ff >> 1); i += blockDim.x) {
                 ad2[i] = ar2[i];
             }
         }
         __syncthreads();
         if (row < n_embd) {
-            float acc[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+            float acc[16];
+#pragma unroll
+            for (int m = 0; m < 16; ++m) acc[m] = 0.0f;
             for (int sb = 0; sb < n_sb; ++sb) {
                 int aoff = (sb << 8) + (lane << 3);
                 float wd[8];
                 iq_decode8_t<TY>(dp + (size_t)sb * (size_t)bb, lane, wd);
-#pragma unroll
-                for (int m = 0; m < 4; ++m) {
-                    if (m < cnt) {
-                        const __half2* ah2 = reinterpret_cast<const __half2*>(sm_ah4 + (size_t)m * (size_t)n_ff + aoff);
-                        float2 f0 = __half22float2(ah2[0]);
-                        float2 f1 = __half22float2(ah2[1]);
-                        float2 f2 = __half22float2(ah2[2]);
-                        float2 f3 = __half22float2(ah2[3]);
-                        acc[m] += wd[0] * f0.x + wd[1] * f0.y + wd[2] * f1.x + wd[3] * f1.y
-                                + wd[4] * f2.x + wd[5] * f2.y + wd[6] * f3.x + wd[7] * f3.y;
-                    }
+                for (int m = 0; m < cnt; ++m) {
+                    const __half2* ah2 = reinterpret_cast<const __half2*>(sm_ah16 + (size_t)m * (size_t)n_ff + aoff);
+                    float2 f0 = __half22float2(ah2[0]);
+                    float2 f1 = __half22float2(ah2[1]);
+                    float2 f2 = __half22float2(ah2[2]);
+                    float2 f3 = __half22float2(ah2[3]);
+                    acc[m] += wd[0] * f0.x + wd[1] * f0.y + wd[2] * f1.x + wd[3] * f1.y
+                            + wd[4] * f2.x + wd[5] * f2.y + wd[6] * f3.x + wd[7] * f3.y;
                 }
             }
-#pragma unroll
-            for (int m = 0; m < 4; ++m) {
-                if (m < cnt) {
-                    float v = iq_warp_sum(acc[m]);
-                    if (lane == 0) {
-                        float y = v * wts[m];
-                        if (slots_f16 != nullptr) {
-                            slots_f16[(size_t)pairs[m] * (size_t)n_embd + (size_t)row] = __float2half(y);
-                        } else {
-                            int t = pairs[m] / topk;
-                            atomicAdd(out_f32 + (size_t)t * (size_t)n_embd + (size_t)row, y);
-                        }
+            for (int m = 0; m < cnt; ++m) {
+                float v = iq_warp_sum(acc[m]);
+                if (lane == 0) {
+                    float y = v * wts[m];
+                    if (slots_f16 != nullptr) {
+                        slots_f16[(size_t)pairs[m] * (size_t)n_embd + (size_t)row] = __float2half(y);
+                    } else {
+                        int t = pairs[m] / topk;
+                        atomicAdd(out_f32 + (size_t)t * (size_t)n_embd + (size_t)row, y);
                     }
                 }
             }
@@ -1056,13 +1060,14 @@ int rad_llm_moe_dn_grouped_iq(
     float* out_f32, int n_embd, int n_ff, int topk, int n_exp, int total_pairs, int dn_ty)
 {
     if (!g_iq_tables_ready || (n_ff & 255) != 0 || iq_block_bytes(dn_ty) == 0) return 1;
-    size_t smem_h = (size_t)n_ff * 4u * sizeof(__half);
+    int tile_m = (n_ff <= 1536) ? 16 : 4;
+    size_t smem_h = (size_t)n_ff * (size_t)tile_m * sizeof(__half);
     size_t smem_f = (size_t)n_ff * 4u * sizeof(float);
     if (smem_h > 49152) return 1;
     cudaStream_t s = (cudaStream_t)s_v;
     int gy = (n_exp < total_pairs) ? n_exp : total_pairs;
     int b_tok = (topk > 0) ? (total_pairs / topk) : total_pairs;
-    __half* slots_ptr = (b_tok > 16) ? rad_cuda_moe_get_slots_f16(s_v, total_pairs, n_embd, topk) : nullptr;
+    __half* slots_ptr = rad_cuda_moe_get_slots_f16(s_v, total_pairs, n_embd, topk);
     if (slots_ptr == nullptr) {
         cudaMemsetAsync(out_f32, 0, (size_t)b_tok * (size_t)n_embd * sizeof(float), s);
     }

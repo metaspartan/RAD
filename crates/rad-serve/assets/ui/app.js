@@ -5795,8 +5795,9 @@
         badges.className = 'dec-badges';
         const topBadge = document.createElement('span');
         topBadge.className = 'dec-badge';
-        const topProb = typeof ans.probability === 'number' ? (' (' + (ans.probability * 100).toFixed(1) + '%)') : '';
-        topBadge.textContent = (ans.answer || 'none') + topProb;
+        const pNum = typeof ans.probability === 'number' ? ans.probability : ans.confidence;
+        const topProb = typeof pNum === 'number' ? (' (' + (pNum * 100).toFixed(1) + '%)') : '';
+        topBadge.textContent = (ans.value || ans.answer || 'none') + topProb;
         badges.appendChild(topBadge);
 
         if (ans.abstain) {

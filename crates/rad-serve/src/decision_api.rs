@@ -956,9 +956,17 @@ fn build_calibrated_decision_result(
         logit_map.insert(oid.clone(), json!((logits[i] as f64 * 1000.0).round() / 1000.0));
     }
     let confidence = extra_conf.map(|c| best_p * 0.7 + c * 0.3).unwrap_or(best_p);
+    let entropy = -probs
+        .iter()
+        .filter(|&&p| p > 1e-9)
+        .map(|&p| (p as f64) * (p as f64).ln())
+        .sum::<f64>();
     json!({
         "value": options[best_idx].0,
+        "answer": options[best_idx].0,
+        "probability": (best_p as f64 * 10000.0).round() / 10000.0,
         "confidence": (confidence as f64 * 10000.0).round() / 10000.0,
+        "entropy": (entropy * 1000.0).round() / 1000.0,
         "probabilities": prob_map,
         "logits": logit_map,
         "prediction_set": pred_set,
