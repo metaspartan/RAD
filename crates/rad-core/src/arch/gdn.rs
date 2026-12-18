@@ -9,9 +9,18 @@ pub struct HadamardCtx {
     pub block_size: usize,
     pub signs_by_width: HashMap<usize, DevBuf>,
     pub gdn_v_grouped: bool,
+    pub signs_after: bool,
 }
 
 impl HadamardCtx {
+    pub fn fwd_mode(&self) -> i32 {
+        if self.signs_after { 2 } else { 0 }
+    }
+
+    pub fn inv_mode(&self) -> i32 {
+        if self.signs_after { 0 } else { 1 }
+    }
+
     pub fn signs_ptr(&self, width: usize) -> *const f32 {
         self.signs_by_width
             .get(&width)
@@ -40,7 +49,7 @@ impl HadamardCtx {
                 dim as i32,
                 b as i32,
                 self.block_size as i32,
-                if inverse { 1 } else { 0 },
+                if inverse { self.inv_mode() } else { self.fwd_mode() },
                 perm_hd as i32,
                 perm_nk as i32,
                 perm_rep as i32,
@@ -110,10 +119,15 @@ pub fn load_hadamard(
                     off += wu;
                 }
             }
+            let signs_after = g
+                .kv_str("prism.hadamard.sign_mode")
+                .map(|s| s.trim() == "explicit-post")
+                .unwrap_or(false);
             Some(HadamardCtx {
                 block_size: bs,
                 signs_by_width,
                 gdn_v_grouped: cfg.gdn_v_grouped,
+                signs_after,
             })
         } else {
             None

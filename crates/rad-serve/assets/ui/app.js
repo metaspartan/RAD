@@ -1493,6 +1493,7 @@
       { mod: 'llm', loadedKey: 'llm', selId: 'llmModelSelect', btnId: 'btnLlmSwitch', label: 'LLM' },
       { mod: 'image', loadedKey: 'image', selId: 'imgModelSelect', btnId: 'btnImgSwitch', label: 'image' },
       { mod: 'audio', loadedKey: 'audio', selId: 'audioModelSelect', btnId: 'btnAudioSwitch', label: 'audio' },
+      { mod: 'audio', loadedKey: 'audio', selId: 'rtModelSelect', btnId: 'btnRtSwitch', label: 'audio' },
       { mod: 'video', loadedKey: 'video', selId: 'videoModelSelect', btnId: 'btnVideoSwitch', label: 'video' },
       { mod: '3d', loadedKey: 'mesh3d', selId: 'mesh3dModelSelect', btnId: 'btn3dSwitch', label: '3D' },
     ];
@@ -2258,12 +2259,27 @@
       $('fluxStudioMeta').textContent = 'generating...';
       $('fluxTimingLine').textContent = 'Running image generation pipeline...';
       const seedRaw = $('fluxSeed').value.trim();
+      const stepsRaw = $('fluxSteps').value.trim();
+      const cfgRaw = $('fluxGuidance') ? $('fluxGuidance').value.trim() : '';
+      let sizeVal = $('fluxSize').value;
+      if (sizeVal === 'custom' && $('fluxCustomW') && $('fluxCustomH')) {
+        const cw = Math.max(256, Math.min(4096, parseInt($('fluxCustomW').value, 10) || 1536));
+        const ch = Math.max(256, Math.min(4096, parseInt($('fluxCustomH').value, 10) || 1024));
+        sizeVal = cw + 'x' + ch;
+      }
       const body = {
         prompt,
-        size: $('fluxSize').value,
-        steps: parseInt($('fluxSteps').value, 10) || 16,
+        size: sizeVal,
         response_format: 'url',
       };
+      if (stepsRaw !== '') {
+        const sv = parseInt(stepsRaw, 10);
+        if (sv > 0) body.steps = sv;
+      }
+      if (cfgRaw !== '') {
+        const gv = parseFloat(cfgRaw);
+        if (!Number.isNaN(gv) && gv >= 0) body.guidance_scale = gv;
+      }
       if (seedRaw !== '') body.seed = parseInt(seedRaw, 10);
       const res = await apiFetch('/v1/images/generations', {
         method: 'POST',
@@ -3805,6 +3821,7 @@
     const switchSpecs = [
       { btnId: 'btnImgSwitch', selId: 'imgModelSelect', autoId: 'imgAutoUnload', target: 'image', statusId: 'fluxTimingLine' },
       { btnId: 'btnAudioSwitch', selId: 'audioModelSelect', autoId: 'audioAutoUnload', target: 'audio', statusId: 'audioTimingLine' },
+      { btnId: 'btnRtSwitch', selId: 'rtModelSelect', autoId: 'audioAutoUnload', target: 'audio', statusId: 'rtOrbSub' },
       { btnId: 'btnVideoSwitch', selId: 'videoModelSelect', autoId: 'videoAutoUnload', target: 'video', statusId: 'videoTimingLine' },
       { btnId: 'btn3dSwitch', selId: 'mesh3dModelSelect', autoId: 'mesh3dAutoUnload', target: 'mesh3d', statusId: 'mesh3dTimingLine' },
     ];
@@ -4061,9 +4078,472 @@
         }
       });
     }
+    if ($('fluxSize') && $('fluxCustomSizeWrap')) {
+      $('fluxSize').addEventListener('change', () => {
+        $('fluxCustomSizeWrap').classList.toggle('hidden', $('fluxSize').value !== 'custom');
+      });
+    }
+    initRealtimeVoice();
     if ($('btnRefreshTrain')) {
       $('btnRefreshTrain').addEventListener('click', refreshTrainJobs);
     }
+  }
+
+  function initRealtimeVoice() {
+    const canvas = $('rtOrbCanvas');
+    if (!canvas) return;
+    const rt = {
+      ws: null,
+      connected: false,
+      micActive: false,
+      pttDown: false,
+      muted: false,
+      mode: 'standby',
+      inLevel: 0,
+      outLevel: 0,
+      smoothIn: 0,
+      smoothOut: 0,
+      phase: 0,
+      waveHist: new Float32Array(96),
+      audioCtx: null,
+      micStream: null,
+      micProc: null,
+      playNextTime: 0,
+      activeSources: [],
+      curAiMsgEl: null,
+      curAiText: '',
+      ttsAvailable: false,
+      nativeDuplex: false,
+    };
+
+    function setRtMode(mode, sub) {
+      rt.mode = mode;
+      const pill = $('rtStatePill');
+      if (pill) {
+        pill.className = 'rt-state-pill rt-' + mode;
+        pill.textContent = mode.charAt(0).toUpperCase() + mode.slice(1);
+      }
+      if (sub && $('rtOrbSub')) $('rtOrbSub').textContent = sub;
+    }
+
+    function appendTranscript(role, text) {
+      const box = $('rtTranscript');
+      if (!box) return null;
+      const empty = box.querySelector('.empty');
+      if (empty) empty.remove();
+      const wrap = document.createElement('div');
+      wrap.className = 'rt-msg ' + (role === 'user' ? 'rt-msg-user' : 'rt-msg-ai');
+      const r = document.createElement('div');
+      r.className = 'rt-msg-role';
+      r.textContent = role === 'user' ? 'You' : 'RAD Voice';
+      const body = document.createElement('div');
+      body.className = 'rt-msg-body';
+      body.textContent = text;
+      wrap.appendChild(r);
+      wrap.appendChild(body);
+      box.appendChild(wrap);
+      box.scrollTop = box.scrollHeight;
+      return body;
+    }
+
+    function stopPlayback() {
+      for (const s of rt.activeSources) {
+        try { s.stop(); } catch (_) {}
+      }
+      rt.activeSources = [];
+      if (rt.audioCtx) rt.playNextTime = rt.audioCtx.currentTime;
+      rt.outLevel = 0;
+    }
+
+    function playPcm16Base64(b64, sr) {
+      if (rt.muted) return;
+      try {
+        if (!rt.audioCtx) {
+          const Ctx = window.AudioContext || window.webkitAudioContext;
+          rt.audioCtx = new Ctx({ sampleRate: sr || 24000 });
+        }
+        if (rt.audioCtx.state === 'suspended') rt.audioCtx.resume();
+        const bin = atob(b64);
+        const len = bin.length >> 1;
+        if (!len) return;
+        const f32 = new Float32Array(len);
+        let sq = 0;
+        for (let i = 0; i < len; i++) {
+          const lo = bin.charCodeAt(i * 2);
+          const hi = bin.charCodeAt(i * 2 + 1);
+          let v = (hi << 8) | lo;
+          if (v >= 0x8000) v -= 0x10000;
+          const f = v / 32768;
+          f32[i] = f;
+          sq += f * f;
+        }
+        rt.outLevel = Math.min(1, Math.sqrt(sq / len) * 4.2);
+        const buf = rt.audioCtx.createBuffer(1, len, sr || 24000);
+        buf.copyToChannel(f32, 0);
+        const src = rt.audioCtx.createBufferSource();
+        src.buffer = buf;
+        src.connect(rt.audioCtx.destination);
+        const now = rt.audioCtx.currentTime;
+        const startAt = Math.max(now + 0.015, rt.playNextTime);
+        src.start(startAt);
+        rt.playNextTime = startAt + buf.duration;
+        rt.activeSources.push(src);
+        src.onended = () => {
+          rt.activeSources = rt.activeSources.filter(x => x !== src);
+          if (!rt.activeSources.length && rt.mode === 'speaking') {
+            rt.outLevel = 0;
+            setRtMode(rt.micActive ? 'listening' : 'standby', rt.micActive ? 'Listening...' : 'Ready');
+          }
+        };
+      } catch (_) {}
+    }
+
+    function sendWs(obj) {
+      if (rt.ws && rt.ws.readyState === WebSocket.OPEN) {
+        rt.ws.send(JSON.stringify(obj));
+      }
+    }
+
+    function sendSessionUpdate() {
+      sendWs({
+        type: 'session.update',
+        session: {
+          voice: $('rtVoiceSelect') ? $('rtVoiceSelect').value : 'serena',
+          instructions: $('rtInstructions') ? $('rtInstructions').value : '',
+          sample_rate: 24000,
+          turn_detection: $('rtVadToggle') && $('rtVadToggle').checked ? { type: 'server_vad', threshold: 0.018 } : null,
+        },
+      });
+    }
+
+    async function stopMic() {
+      rt.micActive = false;
+      rt.inLevel = 0;
+      if (rt.micProc) {
+        try { rt.micProc.disconnect(); } catch (_) {}
+        rt.micProc = null;
+      }
+      if (rt.micStream) {
+        rt.micStream.getTracks().forEach(t => t.stop());
+        rt.micStream = null;
+      }
+      if ($('btnRtMic')) {
+        $('btnRtMic').textContent = 'Start Mic';
+        $('btnRtMic').classList.remove('live');
+      }
+      if (rt.connected && rt.mode === 'listening') setRtMode('standby', 'Connected · mic muted');
+    }
+
+    async function startMic() {
+      if (!rt.connected) return;
+      try {
+        if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) {
+          showToast('Microphone requires localhost or HTTPS in browser', 'warn');
+          return;
+        }
+        const Ctx = window.AudioContext || window.webkitAudioContext;
+        if (!rt.audioCtx) rt.audioCtx = new Ctx({ sampleRate: 24000 });
+        if (rt.audioCtx.state === 'suspended') await rt.audioCtx.resume();
+        const stream = await navigator.mediaDevices.getUserMedia({ audio: { echoCancellation: true, noiseSuppression: true, autoGainControl: true } });
+        rt.micStream = stream;
+        const src = rt.audioCtx.createMediaStreamSource(stream);
+        const proc = rt.audioCtx.createScriptProcessor(2048, 1, 1);
+        proc.onaudioprocess = (ev) => {
+          if (!rt.micActive && !rt.pttDown) return;
+          const ch = ev.inputBuffer.getChannelData(0);
+          const pcm = new Int16Array(ch.length);
+          let sq = 0;
+          for (let i = 0; i < ch.length; i++) {
+            const s = Math.max(-1, Math.min(1, ch[i]));
+            pcm[i] = s < 0 ? s * 32768 : s * 32767;
+            sq += s * s;
+          }
+          const rms = Math.sqrt(sq / ch.length);
+          rt.inLevel = Math.min(1, rms * 5.0);
+          if (rt.ws && rt.ws.readyState === WebSocket.OPEN) {
+            rt.ws.send(pcm.buffer);
+          }
+        };
+        src.connect(proc);
+        proc.connect(rt.audioCtx.destination);
+        rt.micProc = proc;
+        rt.micActive = true;
+        if ($('btnRtMic')) {
+          $('btnRtMic').textContent = 'Stop Mic';
+          $('btnRtMic').classList.add('live');
+        }
+        setRtMode('listening', 'Full-duplex mic active · speak anytime');
+      } catch (e) {
+        showToast('Mic access failed: ' + e.message, 'err');
+      }
+    }
+
+    function disconnectWs() {
+      stopMic();
+      stopPlayback();
+      if (rt.ws) {
+        try { rt.ws.close(); } catch (_) {}
+        rt.ws = null;
+      }
+      rt.connected = false;
+      if ($('btnRtConnect')) $('btnRtConnect').textContent = 'Connect';
+      if ($('btnRtMic')) $('btnRtMic').disabled = true;
+      if ($('btnRtPtt')) $('btnRtPtt').disabled = true;
+      if ($('btnRtInterrupt')) $('btnRtInterrupt').disabled = true;
+      if ($('rtSessionInfo')) $('rtSessionInfo').textContent = 'Disconnected';
+      setRtMode('standby', 'Connect to start full-duplex speech over /v1/realtime');
+    }
+
+    function connectWs() {
+      if (rt.connected) {
+        disconnectWs();
+        return;
+      }
+      const proto = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
+      const url = proto + '//' + window.location.host + withKey('/api/ui/realtime');
+      const ws = new WebSocket(url);
+      rt.ws = ws;
+      setRtMode('thinking', 'Connecting to /api/ui/realtime...');
+      ws.onopen = () => {
+        rt.connected = true;
+        if ($('btnRtConnect')) $('btnRtConnect').textContent = 'Disconnect';
+        if ($('btnRtMic')) $('btnRtMic').disabled = false;
+        if ($('btnRtPtt')) $('btnRtPtt').disabled = false;
+        if ($('btnRtInterrupt')) $('btnRtInterrupt').disabled = false;
+        if ($('rtSessionInfo')) $('rtSessionInfo').textContent = 'Connected · PCM16 24kHz';
+        setRtMode('standby', 'Connected · start mic or type a prompt');
+        sendSessionUpdate();
+      };
+      ws.onmessage = (ev) => {
+        let msg;
+        try { msg = JSON.parse(ev.data); } catch (_) { return; }
+        switch (msg.type) {
+          case 'session.created': {
+            const caps = (msg.session && msg.session.rad_capabilities) || {};
+            rt.nativeDuplex = !!caps.native_duplex;
+            rt.ttsAvailable = !!caps.tts_available;
+            const modelName = (msg.session && msg.session.model) || 'RAD Realtime';
+            if ($('rtEngineBadge')) $('rtEngineBadge').textContent = modelName + (rt.nativeDuplex ? ' · native duplex' : (rt.ttsAvailable ? ' · LLM+TTS' : ' · LLM voice'));
+            if ($('rtOrbTitle')) $('rtOrbTitle').textContent = modelName;
+            break;
+          }
+          case 'rad.input_level':
+            rt.inLevel = Math.max(rt.inLevel * 0.7, Math.min(1, (msg.rms || 0) * 5.0));
+            break;
+          case 'input_audio_buffer.speech_started':
+            stopPlayback();
+            setRtMode('listening', 'Speech detected · barge-in armed');
+            break;
+          case 'input_audio_buffer.speech_stopped':
+            setRtMode('thinking', 'Processing voice turn...');
+            break;
+          case 'response.created':
+            rt.curAiMsgEl = null;
+            rt.curAiText = '';
+            setRtMode('thinking', 'Synthesizing response...');
+            break;
+          case 'response.audio_transcript.delta':
+            if (!rt.curAiMsgEl) rt.curAiMsgEl = appendTranscript('assistant', '');
+            rt.curAiText += (msg.delta || '');
+            if (rt.curAiMsgEl) rt.curAiMsgEl.textContent = rt.curAiText;
+            if ($('rtTranscript')) $('rtTranscript').scrollTop = $('rtTranscript').scrollHeight;
+            rt.outLevel = Math.max(rt.outLevel, 0.35);
+            if (rt.mode !== 'speaking') setRtMode('speaking', 'Streaming voice reply...');
+            break;
+          case 'response.audio.delta':
+            if (msg.ttfa_ms && $('rtLatencyPill')) $('rtLatencyPill').textContent = 'TTFA ' + Math.round(msg.ttfa_ms) + ' ms';
+            setRtMode('speaking', 'Speaking live...');
+            playPcm16Base64(msg.delta || '', msg.sample_rate || 24000);
+            break;
+          case 'response.done':
+            if (msg.response && msg.response.ttfa_ms && $('rtLatencyPill')) {
+              $('rtLatencyPill').textContent = 'TTFA ' + Math.round(msg.response.ttfa_ms) + ' ms';
+            }
+            if (!rt.ttsAvailable && !rt.muted && rt.curAiText && 'speechSynthesis' in window) {
+              try {
+                window.speechSynthesis.cancel();
+                const u = new SpeechSynthesisUtterance(rt.curAiText);
+                u.onstart = () => { rt.outLevel = 0.55; setRtMode('speaking', 'Speaking...'); };
+                u.onend = () => { rt.outLevel = 0; setRtMode(rt.micActive ? 'listening' : 'standby', 'Ready'); };
+                window.speechSynthesis.speak(u);
+              } catch (_) {}
+            } else if (!rt.activeSources.length) {
+              rt.outLevel = 0;
+              setRtMode(rt.micActive ? 'listening' : 'standby', rt.micActive ? 'Listening...' : 'Ready');
+            }
+            break;
+          case 'response.cancelled':
+            stopPlayback();
+            if ('speechSynthesis' in window) window.speechSynthesis.cancel();
+            setRtMode(rt.micActive ? 'listening' : 'standby', 'Interrupted');
+            break;
+          case 'error':
+            showToast((msg.error && msg.error.message) || 'Realtime error', 'err');
+            setRtMode('standby', 'Error');
+            break;
+        }
+      };
+      ws.onclose = () => {
+        if (rt.connected) disconnectWs();
+      };
+    }
+
+    if ($('btnRtConnect')) $('btnRtConnect').addEventListener('click', connectWs);
+    if ($('btnRtMic')) $('btnRtMic').addEventListener('click', () => { if (rt.micActive) stopMic(); else startMic(); });
+    if ($('btnRtPtt')) {
+      const pttStart = async () => {
+        if (!rt.connected) return;
+        rt.pttDown = true;
+        if (!rt.micActive) await startMic();
+        setRtMode('listening', 'Hold to talk active...');
+      };
+      const pttEnd = () => {
+        if (!rt.pttDown) return;
+        rt.pttDown = false;
+        sendWs({ type: 'input_audio_buffer.commit' });
+        stopMic();
+        setRtMode('thinking', 'Sending audio turn...');
+      };
+      $('btnRtPtt').addEventListener('mousedown', pttStart);
+      $('btnRtPtt').addEventListener('mouseup', pttEnd);
+      $('btnRtPtt').addEventListener('mouseleave', pttEnd);
+      $('btnRtPtt').addEventListener('touchstart', (e) => { e.preventDefault(); pttStart(); });
+      $('btnRtPtt').addEventListener('touchend', (e) => { e.preventDefault(); pttEnd(); });
+    }
+    if ($('btnRtInterrupt')) {
+      $('btnRtInterrupt').addEventListener('click', () => {
+        stopPlayback();
+        if ('speechSynthesis' in window) window.speechSynthesis.cancel();
+        sendWs({ type: 'response.cancel' });
+      });
+    }
+    if ($('btnRtMute')) {
+      $('btnRtMute').addEventListener('click', () => {
+        rt.muted = !rt.muted;
+        if (rt.muted) {
+          stopPlayback();
+          if ('speechSynthesis' in window) window.speechSynthesis.cancel();
+        }
+        $('btnRtMute').textContent = rt.muted ? 'Speaker Muted' : 'Speaker On';
+      });
+    }
+    if ($('btnRtClear')) {
+      $('btnRtClear').addEventListener('click', () => {
+        if ($('rtTranscript')) $('rtTranscript').innerHTML = '<div class="empty">Transcript cleared. Ready for next voice turn.</div>';
+        sendWs({ type: 'input_audio_buffer.clear' });
+      });
+    }
+    if ($('rtVoiceSelect')) $('rtVoiceSelect').addEventListener('change', sendSessionUpdate);
+    if ($('rtVadToggle')) $('rtVadToggle').addEventListener('change', sendSessionUpdate);
+    if ($('rtInstructions')) $('rtInstructions').addEventListener('change', sendSessionUpdate);
+
+    const triggerTextTurn = () => {
+      const inp = $('rtTextInput');
+      if (!inp) return;
+      const txt = inp.value.trim();
+      if (!txt) return;
+      if (!rt.connected) {
+        connectWs();
+        setTimeout(() => {
+          if (rt.connected) {
+            appendTranscript('user', txt);
+            sendWs({ type: 'conversation.item.create', item: { type: 'message', role: 'user', text: txt } });
+            sendWs({ type: 'response.create' });
+            inp.value = '';
+          }
+        }, 450);
+        return;
+      }
+      appendTranscript('user', txt);
+      sendWs({ type: 'conversation.item.create', item: { type: 'message', role: 'user', text: txt } });
+      sendWs({ type: 'response.create' });
+      inp.value = '';
+    };
+    if ($('btnRtSendText')) $('btnRtSendText').addEventListener('click', triggerTextTurn);
+    if ($('rtTextInput')) {
+      $('rtTextInput').addEventListener('keydown', (e) => {
+        if (e.key === 'Enter' && !e.shiftKey) {
+          e.preventDefault();
+          triggerTextTurn();
+        }
+      });
+    }
+
+    function renderOrb() {
+      requestAnimationFrame(renderOrb);
+      const panel = $('tab-realtime');
+      if (!panel || !panel.classList.contains('active')) return;
+      const dpr = Math.min(window.devicePixelRatio || 1, 2);
+      const w = canvas.clientWidth || 520;
+      const h = canvas.clientHeight || 360;
+      if (canvas.width !== Math.round(w * dpr) || canvas.height !== Math.round(h * dpr)) {
+        canvas.width = Math.round(w * dpr);
+        canvas.height = Math.round(h * dpr);
+      }
+      const ctx = canvas.getContext('2d');
+      ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+      ctx.clearRect(0, 0, w, h);
+
+      rt.smoothIn += (rt.inLevel - rt.smoothIn) * 0.16;
+      rt.smoothOut += (rt.outLevel - rt.smoothOut) * 0.14;
+      rt.inLevel *= 0.94;
+      if (!rt.activeSources.length && rt.mode !== 'speaking') rt.outLevel *= 0.92;
+      const energy = Math.max(rt.smoothIn, rt.smoothOut);
+      rt.phase += 0.025 + energy * 0.09 + (rt.mode === 'thinking' ? 0.05 : 0);
+
+      for (let i = 0; i < rt.waveHist.length - 1; i++) rt.waveHist[i] = rt.waveHist[i + 1];
+      rt.waveHist[rt.waveHist.length - 1] = energy * Math.sin(rt.phase * 2.7);
+
+      const cx = w * 0.5;
+      const cy = h * 0.44;
+      const baseR = Math.min(w, h) * 0.21;
+      const colPrimary = rt.mode === 'speaking' ? '139, 233, 253' : rt.mode === 'thinking' ? '229, 192, 123' : '46, 230, 166';
+      const colAccent = rt.mode === 'speaking' ? '167, 139, 250' : '46, 230, 166';
+
+      const aura = ctx.createRadialGradient(cx, cy, baseR * 0.2, cx, cy, baseR * (2.1 + energy * 0.7));
+      aura.addColorStop(0, 'rgba(' + colPrimary + ',' + (0.28 + energy * 0.26).toFixed(3) + ')');
+      aura.addColorStop(0.55, 'rgba(' + colAccent + ',' + (0.09 + energy * 0.12).toFixed(3) + ')');
+      aura.addColorStop(1, 'rgba(14, 18, 24, 0)');
+      ctx.fillStyle = aura;
+      ctx.beginPath();
+      ctx.arc(cx, cy, baseR * (2.1 + energy * 0.7), 0, Math.PI * 2);
+      ctx.fill();
+
+      for (let ring = 0; ring < 4; ring++) {
+        ctx.beginPath();
+        const pts = 96;
+        const ringR = baseR * (0.78 + ring * 0.16 + energy * 0.22);
+        for (let i = 0; i <= pts; i++) {
+          const a = (i / pts) * Math.PI * 2;
+          const h1 = Math.sin(a * (3 + ring) + rt.phase * (1.2 + ring * 0.35));
+          const h2 = Math.cos(a * (5 + ring * 2) - rt.phase * 1.7);
+          const disp = (h1 * 0.6 + h2 * 0.4) * (4 + energy * 24 + (rt.mode === 'thinking' ? 7 : 0));
+          const r = ringR + disp;
+          const x = cx + Math.cos(a) * r;
+          const y = cy + Math.sin(a) * r;
+          if (i === 0) ctx.moveTo(x, y);
+          else ctx.lineTo(x, y);
+        }
+        ctx.closePath();
+        ctx.strokeStyle = 'rgba(' + (ring % 2 === 0 ? colPrimary : colAccent) + ',' + (0.65 - ring * 0.13).toFixed(2) + ')';
+        ctx.lineWidth = ring === 0 ? 2.2 : 1.3;
+        ctx.stroke();
+      }
+
+      const barCnt = 44;
+      const barSpan = Math.min(w - 80, 420);
+      const barX0 = (w - barSpan) * 0.5;
+      const barY = h - 72;
+      const step = barSpan / barCnt;
+      for (let i = 0; i < barCnt; i++) {
+        const idx = Math.floor((i / barCnt) * rt.waveHist.length);
+        const sym = 1 - Math.abs((i - barCnt / 2) / (barCnt / 2));
+        const amp = Math.max(3, (Math.abs(rt.waveHist[idx]) * 46 + energy * 24 + Math.sin(rt.phase + i * 0.35) * 3) * (0.35 + 0.65 * sym));
+        ctx.fillStyle = 'rgba(' + colPrimary + ',' + (0.32 + 0.55 * sym).toFixed(2) + ')';
+        ctx.fillRect(barX0 + i * step, barY - amp * 0.5, Math.max(2, step - 3), amp);
+      }
+    }
+    requestAnimationFrame(renderOrb);
   }
 
   async function init() {

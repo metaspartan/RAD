@@ -119,8 +119,11 @@ impl WeightSource {
         }
         let st = ShardedSafetensors::open_filtered(path, key_substr)?;
         let cfg_path = st.dir.join("config.json");
+        let params_path = st.dir.join("params.json");
         let config = if cfg_path.is_file() {
             serde_json::from_str(&std::fs::read_to_string(&cfg_path)?).unwrap_or(serde_json::Value::Null)
+        } else if params_path.is_file() {
+            serde_json::from_str(&std::fs::read_to_string(&params_path)?).unwrap_or(serde_json::Value::Null)
         } else {
             serde_json::Value::Null
         };
@@ -166,6 +169,13 @@ impl WeightSource {
         match self {
             Self::Gguf(_, p, _) => p.parent().unwrap_or(Path::new(".")),
             Self::Safetensors { st, .. } => &st.dir,
+        }
+    }
+
+    pub fn file_name_hint(&self) -> Option<&str> {
+        match self {
+            Self::Gguf(_, p, _) => p.file_name().and_then(|s| s.to_str()),
+            Self::Safetensors { st, .. } => st.dir.file_name().and_then(|s| s.to_str()),
         }
     }
 
@@ -263,7 +273,10 @@ impl WeightSource {
                     }
                 } else if t.dtype == "U8" && shape.len() >= 2 {
                     let prefix = name.strip_suffix(".weight").unwrap_or(name);
-                    if st.has_tensor(&format!("{prefix}.weight_scale")) || st.has_tensor(&format!("{prefix}.scales")) {
+                    if st.has_tensor(&format!("{prefix}.weight_scale"))
+                        || st.has_tensor(&format!("{prefix}.scales"))
+                        || st.has_tensor(&format!("{prefix}.qscale_weight"))
+                    {
                         let last = shape.len() - 1;
                         shape[last] *= 2;
                     }
@@ -323,11 +336,16 @@ impl WeightSource {
                     let (s2_t, s2_b) = st.tensor_bytes(&format!("{prefix}.weight_scale_2"))?;
                     let s2 = dequant::decode_st_to_f32(&s2_t.dtype, s2_b).first().copied().unwrap_or(1.0);
                     dequant::dequant_nvfp4_st_to_f32(bytes, s1_b, s2, t.shape[0], t.shape[1] * 2)
-                } else if (t.dtype == "I8" || t.dtype == "F8_E4M3") && t.shape.len() == 2 && (st.has_tensor(&format!("{prefix}.weight_scale")) || st.has_tensor(&format!("{prefix}.scale_weight"))) {
+                } else if t.dtype == "U8" && t.shape.len() == 2 && st.has_tensor(&format!("{prefix}.qscale_weight")) {
+                    let (_, sc_b) = st.tensor_bytes(&format!("{prefix}.qscale_weight"))?;
+                    dequant::dequant_mxfp4_st_to_f32(bytes, sc_b, t.shape[0], t.shape[1] * 2)
+                } else if (t.dtype == "I8" || t.dtype == "F8_E4M3") && t.shape.len() == 2 && (st.has_tensor(&format!("{prefix}.weight_scale")) || st.has_tensor(&format!("{prefix}.scale_weight")) || st.has_tensor(&format!("{prefix}.qscale_weight"))) {
                     let sk = if st.has_tensor(&format!("{prefix}.weight_scale")) {
                         format!("{prefix}.weight_scale")
-                    } else {
+                    } else if st.has_tensor(&format!("{prefix}.scale_weight")) {
                         format!("{prefix}.scale_weight")
+                    } else {
+                        format!("{prefix}.qscale_weight")
                     };
                     let (sc_t, sc_b) = st.tensor_bytes(&sk)?;
                     let n_out = t.shape[0];
@@ -699,7 +717,9 @@ impl WeightSource {
                 }
                 let (t, bytes) = st.tensor_bytes(weight_name)?;
                 let prefix = weight_name.strip_suffix(".weight").unwrap_or(weight_name);
-                let has_comfy_scale = st.has_tensor(&format!("{prefix}.weight_scale")) || st.has_tensor(&format!("{prefix}.scale_weight"));
+                let has_comfy_scale = st.has_tensor(&format!("{prefix}.weight_scale"))
+                    || st.has_tensor(&format!("{prefix}.scale_weight"))
+                    || st.has_tensor(&format!("{prefix}.qscale_weight"));
                 if merge_lora_f32 || ((t.dtype == "I8" || t.dtype == "F8_E4M3") && t.shape.len() == 2 && has_comfy_scale && !st.has_tensor(&format!("{prefix}.weight_scale_2"))) {
                     let sh = self.tensor_shape(weight_name)?;
                     let n_out = sh[0];
@@ -772,6 +792,18 @@ impl WeightSource {
                     let n_out = t.shape[0];
                     let n_in = t.shape[1] * 2;
                     let vals = dequant::dequant_nvfp4_st_to_f32(bytes, s1_b, s2, n_out, n_in);
+                    let q8 = dequant::quantize_f32_rows_to_q(&vals, false);
+                    if target_fmt == LinearFormat::Q4_0 {
+                        return Ok(GpuLinear { w: convert_q8_host_to_gpu_q4(&q8, n_out, n_in)?, bias, fmt: LinearFormat::Q4_0, n_out, n_in, lora: runtime_lora });
+                    }
+                    return Ok(GpuLinear { w: upload_bytes(&q8)?, bias, fmt: LinearFormat::Q8_0, n_out, n_in, lora: runtime_lora });
+                }
+                let qscale_key = format!("{prefix}.qscale_weight");
+                if t.dtype == "U8" && st.has_tensor(&qscale_key) {
+                    let (_, sc_b) = st.tensor_bytes(&qscale_key)?;
+                    let n_out = t.shape[0];
+                    let n_in = t.shape[1] * 2;
+                    let vals = dequant::dequant_mxfp4_st_to_f32(bytes, sc_b, n_out, n_in);
                     let q8 = dequant::quantize_f32_rows_to_q(&vals, false);
                     if target_fmt == LinearFormat::Q4_0 {
                         return Ok(GpuLinear { w: convert_q8_host_to_gpu_q4(&q8, n_out, n_in)?, bias, fmt: LinearFormat::Q4_0, n_out, n_in, lora: runtime_lora });

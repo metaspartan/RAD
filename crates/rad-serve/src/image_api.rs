@@ -77,7 +77,7 @@ fn find_preferred_dit_in_dir(dir: &Path, prefer_q4: bool) -> Option<PathBuf> {
                 && p.extension().and_then(|s| s.to_str()).map(|s| s.eq_ignore_ascii_case("gguf")).unwrap_or(false)
                 && {
                     let n = p.file_name().and_then(|s| s.to_str()).unwrap_or("").to_ascii_lowercase();
-                    ["flux2", "flux-2", "flux-3", "flux3", "z-image", "z_image", "qwen-image", "qwen_image", "krea", "minimax", "moss", "sensenova"]
+                    ["flux2", "flux-2", "flux-3", "flux3", "z-image", "z_image", "qwen-image", "qwen_image", "krea", "minimax", "moss", "sensenova", "ideogram"]
                         .iter()
                         .any(|h| n.contains(h))
                 }
@@ -104,7 +104,7 @@ fn build_image_catalog(
     for dir in dirs {
         let dname = dir.file_name().and_then(|s| s.to_str()).unwrap_or("").to_string();
         let low = dname.to_ascii_lowercase();
-        let looks_image = ["flux", "z-image", "z_image", "qwen-image", "qwen_image", "krea", "moss-image", "sensenova"]
+        let looks_image = ["flux", "z-image", "z_image", "qwen-image", "qwen_image", "krea", "moss-image", "sensenova", "ideogram"]
             .iter()
             .any(|h| low.contains(h));
         if !looks_image {
@@ -171,8 +171,19 @@ impl ImageWorker {
         ui: Arc<UiTelemetry>,
         start_standby: bool,
     ) -> anyhow::Result<Arc<Self>> {
+        let low = model_path.to_string_lossy().to_ascii_lowercase();
+        let eff_q4 = if low.contains("z-image")
+            || low.contains("z_image")
+            || low.contains("qwen-image")
+            || low.contains("qwen_image")
+            || low.contains("ideogram")
+        {
+            false
+        } else {
+            prefer_q4
+        };
         let target_arg = if model_path.is_dir() {
-            find_preferred_dit_in_dir(&model_path, prefer_q4).unwrap_or(model_path)
+            find_preferred_dit_in_dir(&model_path, eff_q4).unwrap_or(model_path)
         } else {
             model_path
         };
@@ -180,7 +191,7 @@ impl ImageWorker {
             .to_str()
             .ok_or_else(|| anyhow::anyhow!("invalid image model path"))?;
         let (dit_p, vae_p, te_p, tok_p) = resolve_flux3_paths(target_str, None, None, None)?;
-        Self::spawn(dit_p, vae_p, te_p, tok_p, prefer_q4, None, start_standby, models_dir, ui)
+        Self::spawn(dit_p, vae_p, te_p, tok_p, eff_q4, None, start_standby, models_dir, ui)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -446,8 +457,8 @@ pub(crate) fn resolve_flux3_paths(
         mp.to_path_buf()
     } else if mp.join("transformer").is_dir() {
         mp.join("transformer")
-    } else if let Some(p) = find_by_hint(mp, &["flux2", "flux-2", "flux-3", "flux3", "z-image", "z_image", "qwen-image", "qwen_image", "krea", "minimax", "moss", "sensenova", "mot"], "gguf")
-        .or_else(|| find_by_hint(mp, &["flux2", "flux-2", "flux-3", "flux3", "z-image", "z_image", "qwen-image", "qwen_image", "krea", "minimax", "moss", "sensenova", "mot"], "safetensors"))
+    } else if let Some(p) = find_by_hint(mp, &["flux2", "flux-2", "flux-3", "flux3", "z-image", "z_image", "qwen-image", "qwen_image", "krea", "minimax", "moss", "sensenova", "mot", "ideogram"], "gguf")
+        .or_else(|| find_by_hint(mp, &["flux2", "flux-2", "flux-3", "flux3", "z-image", "z_image", "qwen-image", "qwen_image", "krea", "minimax", "moss", "sensenova", "mot", "ideogram"], "safetensors"))
     {
         p
     } else {
@@ -707,8 +718,8 @@ async fn openai_images_generations_inner(
     let fmt = ImageFormat::from_str_opt(req.output_format.as_deref());
     let resp_fmt = req.response_format.as_deref().unwrap_or("b64_json");
     let count = req.n.unwrap_or(1).clamp(1, 8);
-    let steps = req.steps.or(req.num_inference_steps).or(Some(ui_cfg.flux_default_steps));
-    let eff_steps = steps.unwrap_or(16);
+    let steps = req.steps.or(req.num_inference_steps);
+    let eff_steps = steps.unwrap_or(ui_cfg.flux_default_steps);
 
     let mut refs = Vec::new();
     if let Some(ref single) = req.image {
@@ -880,7 +891,7 @@ pub(crate) async fn fal_flux3_generate(
             negative_prompt: req.negative_prompt.clone(),
             width,
             height,
-            steps: req.num_inference_steps.or(Some(ui_cfg.flux_default_steps)),
+            steps: req.num_inference_steps,
             guidance_scale: req.guidance_scale,
             seed: req.seed.map(|s| s.wrapping_add(idx as u64)),
             format: fmt,
@@ -1108,8 +1119,8 @@ pub(crate) async fn comfy_object_info(State(st): State<Arc<AppState>>) -> Respon
             "input": {
                 "required": {
                     "prompt": ["STRING", {"multiline": true}],
-                    "width": ["INT", {"default": 1024, "min": 64, "max": 2048, "step": 16}],
-                    "height": ["INT", {"default": 1024, "min": 64, "max": 2048, "step": 16}],
+                    "width": ["INT", {"default": 1024, "min": 64, "max": 4096, "step": 16}],
+                    "height": ["INT", {"default": 1024, "min": 64, "max": 4096, "step": 16}],
                     "steps": ["INT", {"default": 16, "min": 1, "max": 100}],
                     "seed": ["INT", {"default": 0, "min": 0, "max": 18446744073709551615u64}],
                 }

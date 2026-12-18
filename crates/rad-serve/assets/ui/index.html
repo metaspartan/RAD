@@ -97,6 +97,7 @@
       <button class="tab active" data-tab="requests">Requests <span class="t-cnt" id="cntReqs">0</span></button>
       <button class="tab" data-tab="slots">Slots <span class="t-cnt" id="cntSlots">0/1</span></button>
       <button class="tab" data-tab="studio">Studio</button>
+      <button class="tab" data-tab="realtime">Voice</button>
       <button class="tab" data-tab="audio">Audio</button>
       <button class="tab" data-tab="video">Video</button>
       <button class="tab" data-tab="3d">3D</button>
@@ -273,16 +274,31 @@
               <button class="btn-line" id="btnImgSwitch" type="button">Switch &amp; Load</button>
               <label class="toggle toggle-sm" title="Unload LLM and other pipelines before loading to free GPU VRAM"><input id="imgAutoUnload" type="checkbox" checked><span class="toggle-track"><span class="toggle-thumb"></span></span><span class="toggle-lbl">Auto-unload</span></label>
             </div>
-            <textarea id="fluxPrompt" rows="2" placeholder="Describe an image for FLUX.3 Klein, Z-Image, Qwen-Image..."></textarea>
+            <textarea id="fluxPrompt" rows="2" placeholder="Describe an image for FLUX.3 Klein, FLUX.2 Dev, Ideogram 4.6, Z-Image, Qwen-Image..."></textarea>
             <div class="flux-opts">
               <select id="fluxSize" class="inp-sel">
-                <option value="1024x1024" selected>1024 x 1024</option>
-                <option value="1024x768">1024 x 768</option>
-                <option value="768x1024">768 x 1024</option>
-                <option value="1024x576">1024 x 576</option>
-                <option value="512x512">512 x 512</option>
+                <option value="1024x1024" selected>1024 x 1024 (1:1)</option>
+                <option value="1280x720">1280 x 720 (HD 16:9)</option>
+                <option value="1536x1024">1536 x 1024 (3:2)</option>
+                <option value="1536x1536">1536 x 1536 (1.5K)</option>
+                <option value="1920x1080">1920 x 1080 (FHD)</option>
+                <option value="2048x1152">2048 x 1152 (2K 16:9)</option>
+                <option value="2048x2048">2048 x 2048 (2K 1:1)</option>
+                <option value="2560x1440">2560 x 1440 (QHD)</option>
+                <option value="3840x2160">3840 x 2160 (4K UHD)</option>
+                <option value="4096x4096">4096 x 4096 (4K 1:1)</option>
+                <option value="1024x768">1024 x 768 (4:3)</option>
+                <option value="768x1024">768 x 1024 (3:4)</option>
+                <option value="512x512">512 x 512 (Fast)</option>
+                <option value="custom">Custom W x H...</option>
               </select>
-              <label class="lbl-num">Steps <input id="fluxSteps" class="inp-num" type="number" min="1" max="50" value="16"></label>
+              <span class="flux-custom-size hidden" id="fluxCustomSizeWrap">
+                <input id="fluxCustomW" class="inp-num" type="number" min="256" max="4096" step="16" value="1536" title="Width (px)">
+                <span class="sec-sub">x</span>
+                <input id="fluxCustomH" class="inp-num" type="number" min="256" max="4096" step="16" value="1024" title="Height (px)">
+              </span>
+              <label class="lbl-num">Steps <input id="fluxSteps" class="inp-num" type="number" min="1" max="64" placeholder="auto"></label>
+              <label class="lbl-num">CFG <input id="fluxGuidance" class="inp-num" type="number" min="0" max="20" step="0.1" placeholder="auto"></label>
               <label class="lbl-num">Seed <input id="fluxSeed" class="inp-num" type="number" placeholder="auto"></label>
               <button class="btn-solid" id="btnGenFlux">Generate</button>
             </div>
@@ -294,6 +310,63 @@
           <div class="flux-foot">
             <span id="fluxTimingLine">Idle</span>
             <a id="fluxDownload" class="btn-line hidden" download="rad_flux3.png">Download PNG</a>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <section class="panel" id="tab-realtime">
+      <div class="rt-grid">
+        <div class="rt-stage">
+          <div class="sec-head">
+            <span class="sec-title">REALTIME FULL-DUPLEX VOICE</span>
+            <div class="pipe-hdr-ctrls">
+              <span class="rt-state-pill rt-standby" id="rtStatePill">Standby</span>
+              <span class="sec-sub" id="rtLatencyPill">TTFA -- ms</span>
+              <span class="sec-sub" id="rtEngineBadge">/v1/realtime</span>
+              <button class="btn-solid" id="btnRtConnect" type="button">Connect</button>
+            </div>
+          </div>
+          <div class="model-picker-row">
+            <select id="rtModelSelect" class="inp-sel model-sel" title="Select Haru-4B, Sophon-Realtime-v2, Magenta-RT3, or TTS model"></select>
+            <button class="btn-line" id="btnRtSwitch" type="button">Switch &amp; Load</button>
+            <select id="rtVoiceSelect" class="inp-sel inp-sel-sm" title="Output voice">
+              <option value="serena" selected>Serena</option>
+              <option value="vivian">Vivian</option>
+              <option value="ryan">Ryan</option>
+              <option value="aiden">Aiden</option>
+              <option value="haru">Haru</option>
+              <option value="sophon">Sophon</option>
+            </select>
+            <label class="toggle toggle-sm" title="Enable automatic server VAD barge-in"><input id="rtVadToggle" type="checkbox" checked><span class="toggle-track"><span class="toggle-thumb"></span></span><span class="toggle-lbl">Server VAD</span></label>
+          </div>
+          <div class="rt-orb-wrap">
+            <canvas id="rtOrbCanvas"></canvas>
+            <div class="rt-orb-overlay">
+              <div class="rt-orb-title" id="rtOrbTitle">RAD Realtime Voice</div>
+              <div class="rt-orb-sub" id="rtOrbSub">Connect to start full-duplex speech over /v1/realtime</div>
+            </div>
+          </div>
+          <div class="rt-dock">
+            <button class="btn-solid rt-mic-btn" id="btnRtMic" type="button" disabled>Start Mic</button>
+            <button class="btn-line" id="btnRtPtt" type="button" disabled>Hold to Talk</button>
+            <button class="btn-line" id="btnRtInterrupt" type="button" disabled>Interrupt</button>
+            <button class="btn-line" id="btnRtMute" type="button">Speaker On</button>
+            <button class="btn-line" id="btnRtClear" type="button">Clear</button>
+          </div>
+        </div>
+        <div class="rt-side">
+          <div class="sec-head">
+            <span class="sec-title">LIVE TRANSCRIPT</span>
+            <span class="sec-sub" id="rtSessionInfo">Disconnected</span>
+          </div>
+          <input id="rtInstructions" class="inp-wide" type="text" value="You are RAD Realtime Voice, a fast, helpful, natural conversational assistant." placeholder="System persona / voice instructions...">
+          <div class="rt-transcript" id="rtTranscript">
+            <div class="empty">Connect to /v1/realtime to speak live with Haru-4B, Sophon-Realtime-v2, Magenta-RealTime-3, or your loaded LLM + TTS pipeline.</div>
+          </div>
+          <div class="compose">
+            <textarea id="rtTextInput" rows="2" placeholder="Or type a message to trigger live streaming voice reply..."></textarea>
+            <button class="btn-solid" id="btnRtSendText" type="button">Speak</button>
           </div>
         </div>
       </div>

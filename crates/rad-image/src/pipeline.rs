@@ -9,6 +9,7 @@ use std::path::{Path, PathBuf};
 use std::time::Instant;
 use crate::config::{Flux3Config, FluxArch};
 use crate::dit::Flux3DiT;
+use crate::ideogram46::Ideogram46DiT;
 use crate::krea2::Krea2DiT;
 use crate::minimax_h3_img::{MiniMaxH3ImageDiT, MiniMaxH3ImageVae};
 use crate::moss::MossImageDiT;
@@ -102,6 +103,7 @@ pub enum DiTModel {
     MiniMaxH3Image(MiniMaxH3ImageDiT),
     MossImage(MossImageDiT),
     SenseNovaMot(SenseNovaMotDiT),
+    Ideogram46(Ideogram46DiT),
 }
 
 impl DiTModel {
@@ -114,6 +116,7 @@ impl DiTModel {
             Self::MiniMaxH3Image(m) => &m.cfg,
             Self::MossImage(m) => &m.cfg,
             Self::SenseNovaMot(m) => &m.cfg,
+            Self::Ideogram46(m) => &m.cfg,
         }
     }
 
@@ -126,6 +129,7 @@ impl DiTModel {
             Self::MiniMaxH3Image(m) => m.stream(),
             Self::MossImage(m) => m.stream(),
             Self::SenseNovaMot(m) => m.stream(),
+            Self::Ideogram46(m) => m.stream(),
         }
     }
 
@@ -138,6 +142,7 @@ impl DiTModel {
             Self::MiniMaxH3Image(m) => m.reset_txt_cache(),
             Self::MossImage(m) => m.reset_txt_cache(),
             Self::SenseNovaMot(m) => m.reset_txt_cache(),
+            Self::Ideogram46(m) => m.reset_txt_cache(),
         }
     }
 }
@@ -261,6 +266,7 @@ impl Flux3Pipeline {
             FluxArch::MiniMaxH3Image => DiTModel::MiniMaxH3Image(MiniMaxH3ImageDiT::load(dit_path, prefer_q4, lora_spec)?),
             FluxArch::MossImage => DiTModel::MossImage(MossImageDiT::load(dit_path, prefer_q4, lora_spec)?),
             FluxArch::SenseNovaMot => DiTModel::SenseNovaMot(SenseNovaMotDiT::load(dit_path, prefer_q4, lora_spec)?),
+            FluxArch::Ideogram46 => DiTModel::Ideogram46(Ideogram46DiT::load(dit_path, prefer_q4, lora_spec)?),
             FluxArch::Flux2 | FluxArch::Flux3 => DiTModel::Flux(Flux3DiT::load_with_lora(dit_path, prefer_q4, lora_spec)?),
         };
         let vae = match arch {
@@ -442,7 +448,7 @@ impl Flux3Pipeline {
         let t_te = Instant::now();
         let (cap_embeds, cap_ori_len) = self.encode_prompt(&req.prompt)?;
         let d_cap = upload_f32(&cap_embeds)?;
-        let use_cfg = guidance > 0.0 + 1e-4;
+        let use_cfg = guidance > 1.0 + 1e-4;
         let neg_pack = if use_cfg {
             let neg_p = req.negative_prompt.as_deref().unwrap_or("");
             let (ne, nl) = self.encode_prompt(neg_p)?;
@@ -531,8 +537,8 @@ impl Flux3Pipeline {
                         d_u,
                     )?;
                     unsafe {
-                        ops_ext::rad_flux_euler_step(stream, d_latents.ptr as *mut f32, d_pred.ptr as *const f32, -dt * (1.0 + guidance), lat_elems as i32);
-                        ops_ext::rad_flux_euler_step(stream, d_latents.ptr as *mut f32, d_u.ptr as *const f32, dt * guidance, lat_elems as i32);
+                        ops_ext::rad_flux_euler_step(stream, d_latents.ptr as *mut f32, d_u.ptr as *const f32, -dt * (1.0 - guidance), lat_elems as i32);
+                        ops_ext::rad_flux_euler_step(stream, d_latents.ptr as *mut f32, d_pred.ptr as *const f32, -dt * guidance, lat_elems as i32);
                     }
                 }
             } else {
@@ -1076,8 +1082,95 @@ impl Flux3Pipeline {
         Ok(())
     }
 
+    fn generate_ideogram46(&mut self, req: &ImageGenRequest) -> Result<ImageGenResult> {
+        let t_all = Instant::now();
+        let cfg = self.dit.cfg().clone();
+        let width = ((req.width.max(64) + 15) / 16) * 16;
+        let height = ((req.height.max(64) + 15) / 16) * 16;
+        let lat_w = width / 16;
+        let lat_h = height / 16;
+        let img_len = lat_h * lat_w;
+        let in_ch = cfg.in_channels;
+        let steps = req.steps.unwrap_or(cfg.default_steps).max(1);
+        let seed = req.seed.unwrap_or_else(|| {
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos() as u64
+        });
+        let t_te = Instant::now();
+        let (txt_embeds, txt_len) = self.encode_prompt(&req.prompt)?;
+        let d_txt = upload_f32(&txt_embeds)?;
+        let text_ms = t_te.elapsed().as_secs_f64() * 1000.0;
+
+        let mut ref_tokens_all: Vec<f32> = Vec::new();
+        let mut ref_ids_all: Vec<[f32; 4]> = Vec::new();
+        if let VaeModel::Flux(ref fvae) = self.vae {
+            for (idx, img_bytes) in req.reference_images.iter().enumerate() {
+                let dyn_img = image::load_from_memory(img_bytes)?;
+                let rw = ((dyn_img.width() as usize).clamp(64, 4096) / 16) * 16;
+                let rh = ((dyn_img.height() as usize).clamp(64, 4096) / 16) * 16;
+                let rgb = dyn_img
+                    .resize_exact(rw as u32, rh as u32, image::imageops::FilterType::Lanczos3)
+                    .to_rgb8();
+                let (d_c, clh, clw) = fvae.encode_rgb_to_tokens(rgb.as_raw(), rw, rh)?;
+                let mut host_c = vec![0.0f32; clh * clw * in_ch];
+                let raw = unsafe { std::slice::from_raw_parts_mut(host_c.as_mut_ptr() as *mut u8, host_c.len() * 4) };
+                dev_copy_to_host(&d_c, raw)?;
+                ref_tokens_all.extend_from_slice(&host_c);
+                ref_ids_all.extend_from_slice(&make_flux2_cond_ids(clh, clw, 10.0 * (1 + idx) as f32));
+            }
+        }
+        let ref_len = ref_ids_all.len();
+        let d_ref_opt = if ref_len > 0 { Some(upload_f32(&ref_tokens_all)?) } else { None };
+        let txt_ids = make_text_ids(txt_len);
+        let img_ids = make_image_ids(lat_h, lat_w, cfg.image_rope_scale, 0.0);
+        let mut joint_ids = Vec::with_capacity(txt_len + ref_len + img_len);
+        joint_ids.extend_from_slice(&txt_ids);
+        joint_ids.extend_from_slice(&ref_ids_all);
+        joint_ids.extend_from_slice(&img_ids);
+        let (jc, js) = build_4d_rope_tables(&joint_ids, cfg.axes_dims_rope, cfg.rope_theta);
+        let d_jc = upload_f32(&jc)?;
+        let d_js = upload_f32(&js)?;
+
+        let lat_elems = img_len * in_ch;
+        let noise = load_noise_f32(FluxArch::Ideogram46, lat_h, lat_w, in_ch, seed)?;
+        self.ensure_latents(lat_elems)?;
+        let stream = self.dit.stream();
+        let noise_bytes = unsafe { std::slice::from_raw_parts(noise.as_ptr() as *const u8, lat_elems * 4) };
+        dev_copy_from(self.d_latents.as_mut().unwrap(), noise_bytes, Some(stream))?;
+
+        let sched = FlowMatchEulerScheduler::new_ideogram46(img_len, steps);
+        let t_den = Instant::now();
+        let d_latents = self.d_latents.as_mut().unwrap();
+        let d_pred = self.d_pred.as_mut().unwrap();
+        let DiTModel::Ideogram46(ref mut idit) = self.dit else { unreachable!() };
+        for i in 0..steps {
+            let (sigma, _, dt) = sched.step_info(i);
+            let ref_arg = d_ref_opt.as_ref().map(|b| (b, ref_len));
+            idit.forward(d_latents, img_len, &d_txt, txt_len, ref_arg, sigma, &d_jc, &d_js, d_pred)?;
+            unsafe {
+                ops_ext::rad_flux_euler_step(stream, d_latents.ptr as *mut f32, d_pred.ptr as *const f32, dt, lat_elems as i32);
+            }
+        }
+        unsafe { rad_hip::hipStreamSynchronize(stream) };
+        let denoise_ms = t_den.elapsed().as_secs_f64() * 1000.0;
+        let t_vae = Instant::now();
+        let (mut rgb, out_w, out_h) = self.vae.decode_to_rgb(d_latents, lat_h, lat_w)?;
+        if let (Some(ref mask_bytes), Some(ref base_bytes)) = (&req.mask_image, req.reference_images.first()) {
+            apply_mask_composite_rgb(&mut rgb, out_w, out_h, base_bytes, mask_bytes)?;
+        }
+        let encoded = encode_rgb(&rgb, out_w, out_h, req.format)?;
+        let vae_ms = t_vae.elapsed().as_secs_f64() * 1000.0;
+        let total_ms = t_all.elapsed().as_secs_f64() * 1000.0;
+        Ok(ImageGenResult { encoded, width: out_w, height: out_h, seed, format: req.format, text_ms, denoise_ms, vae_ms, total_ms })
+    }
+
     pub fn generate(&mut self, req: &ImageGenRequest) -> Result<ImageGenResult> {
         match self.dit {
+            DiTModel::Ideogram46(_) => {
+                return self.generate_ideogram46(req);
+            }
             DiTModel::ZImage(_) => {
                 self.ensure_no_unsupported_refs(req)?;
                 return self.generate_zimage(req);

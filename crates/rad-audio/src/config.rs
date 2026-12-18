@@ -17,10 +17,13 @@ pub enum AudioArch {
     MiniMaxMusic3,
     StableAudio3,
     MagentaRealtime2,
+    MagentaRealtime3,
     AceStep15,
     AceMusicFlash,
     HeartMuLa,
     DiffRhythm2,
+    Haru4B,
+    SophonRealtime2,
 }
 
 impl AudioArch {
@@ -38,10 +41,13 @@ impl AudioArch {
             Self::MiniMaxMusic3 => "minimax-music3",
             Self::StableAudio3 => "stable-audio-3-medium",
             Self::MagentaRealtime2 => "magenta-realtime-2",
+            Self::MagentaRealtime3 => "magenta-realtime-3",
             Self::AceStep15 => "ace-step-1.5",
             Self::AceMusicFlash => "ace-music-v1-flash",
             Self::HeartMuLa => "heartmula-3b",
             Self::DiffRhythm2 => "diffrhythm2",
+            Self::Haru4B => "haru-4b",
+            Self::SophonRealtime2 => "sophon-realtime-v2-29b",
         }
     }
 }
@@ -137,10 +143,13 @@ impl AudioConfig {
             AudioArch::MiniMaxMusic3 => "minimax-music3",
             AudioArch::StableAudio3 => "stable-audio-3",
             AudioArch::MagentaRealtime2 => "magenta-realtime-2",
+            AudioArch::MagentaRealtime3 => "magenta-realtime-3",
             AudioArch::AceStep15 => "ace-step-1.5",
             AudioArch::AceMusicFlash => "ace-music-v1-flash",
             AudioArch::HeartMuLa => "heartmula",
             AudioArch::DiffRhythm2 => "diffrhythm2",
+            AudioArch::Haru4B => "haru-4b",
+            AudioArch::SophonRealtime2 => "sophon-realtime-v2-29b",
         }
     }
 
@@ -776,6 +785,129 @@ impl AudioConfig {
                 default_voice: "vocal".to_string(),
                 default_language: "en".to_string(),
             },
+            AudioArch::MagentaRealtime3 => Self {
+                arch,
+                modality: AudioModality::Music,
+                name: "Magenta-RealTime-3".to_string(),
+                sample_rate: 48000,
+                channels: 2,
+                frame_rate: 25.0,
+                num_codebooks: 16,
+                codebook_size: 1024,
+                hidden_size: 3072,
+                intermediate_size: 8192,
+                num_layers: 24,
+                num_heads: 24,
+                num_kv_heads: 8,
+                head_dim: 128,
+                pred_layers: 6,
+                pred_hidden: 1024,
+                pred_intermediate: 4096,
+                pred_heads: 8,
+                pred_kv_heads: 8,
+                pred_vocab: 1024,
+                talker_vocab: 12294,
+                latent_dim: 64,
+                patch_size: 50,
+                default_steps: 1,
+                default_guidance: 1.5,
+                timestep_shift: 1.0,
+                max_frames: 1500,
+                rope_theta: 10_000.0,
+                rms_eps: 1e-6,
+                voices,
+                languages,
+                styles,
+                default_voice: "ambient".to_string(),
+                default_language: "en".to_string(),
+            },
+            AudioArch::Haru4B => {
+                voices.insert("haru".to_string(), 0);
+                voices.insert("natural".to_string(), 1);
+                languages.insert("en".to_string(), 0);
+                languages.insert("ja".to_string(), 1);
+                Self {
+                    arch,
+                    modality: AudioModality::Speech,
+                    name: "Haru-4B".to_string(),
+                    sample_rate: 24000,
+                    channels: 1,
+                    frame_rate: 7.5,
+                    num_codebooks: 0,
+                    codebook_size: 0,
+                    hidden_size: 2560,
+                    intermediate_size: 9216,
+                    num_layers: 32,
+                    num_heads: 16,
+                    num_kv_heads: 4,
+                    head_dim: 256,
+                    pred_layers: 4,
+                    pred_hidden: 2560,
+                    pred_intermediate: 9216,
+                    pred_heads: 16,
+                    pred_kv_heads: 4,
+                    pred_vocab: 0,
+                    talker_vocab: 248320,
+                    latent_dim: 64,
+                    patch_size: 1,
+                    default_steps: 1,
+                    default_guidance: 1.5,
+                    timestep_shift: 1.0,
+                    max_frames: 900,
+                    rope_theta: 10_000_000.0,
+                    rms_eps: 1e-6,
+                    voices,
+                    languages,
+                    styles,
+                    default_voice: "haru".to_string(),
+                    default_language: "en".to_string(),
+                }
+            }
+            AudioArch::SophonRealtime2 => {
+                for (k, v) in [
+                    ("sophon", 3066), ("serena", 3066), ("vivian", 3065), ("ryan", 3061), ("aiden", 2861),
+                ] {
+                    voices.insert(k.to_string(), v);
+                }
+                languages.insert("en".to_string(), 2050);
+                languages.insert("zh".to_string(), 2055);
+                Self {
+                    arch,
+                    modality: AudioModality::Speech,
+                    name: "Sophon-Realtime-v2-29B".to_string(),
+                    sample_rate: 24000,
+                    channels: 1,
+                    frame_rate: 12.5,
+                    num_codebooks: 16,
+                    codebook_size: 2048,
+                    hidden_size: 5120,
+                    intermediate_size: 17408,
+                    num_layers: 64,
+                    num_heads: 40,
+                    num_kv_heads: 8,
+                    head_dim: 128,
+                    pred_layers: 28,
+                    pred_hidden: 2048,
+                    pred_intermediate: 6144,
+                    pred_heads: 16,
+                    pred_kv_heads: 8,
+                    pred_vocab: 2048,
+                    talker_vocab: 3072,
+                    latent_dim: 256,
+                    patch_size: 1,
+                    default_steps: 1,
+                    default_guidance: 1.0,
+                    timestep_shift: 1.0,
+                    max_frames: 2048,
+                    rope_theta: 1_000_000.0,
+                    rms_eps: 1e-6,
+                    voices,
+                    languages,
+                    styles,
+                    default_voice: "sophon".to_string(),
+                    default_language: "en".to_string(),
+                }
+            }
         }
     }
 
@@ -805,6 +937,10 @@ impl AudioConfig {
             let mname = v["model"].as_str().unwrap_or("").to_ascii_lowercase();
             if mname.contains("ace-music") || (base.join("lm").is_dir() && base.join("dit").is_dir() && base.join("decoder").is_dir()) {
                 AudioArch::AceMusicFlash
+            } else if mt == "haru" || cls.contains("haru") {
+                AudioArch::Haru4B
+            } else if mt == "sophon_realtime" || cls.contains("sophonrealtime") || (base.join("thinker").is_dir() && base.join("talker").is_dir()) {
+                AudioArch::SophonRealtime2
             } else if mt == "libra-tts" || mt == "libra_tts" {
                 AudioArch::LibraTts
             } else if mt == "qwen3_tts" || cls.contains("qwen3tts") {
@@ -846,6 +982,17 @@ impl AudioConfig {
     fn detect_from_path_hint(path_low: &str, base: &Path) -> AudioArch {
         if base.join("t3_23lang.safetensors").is_file() || path_low.contains("chatterbox") {
             AudioArch::Chatterbox
+        } else if base.join("checkpoints").join("mrt3_base.safetensors").is_file()
+            || base.join("checkpoints").join("mrt3_small.safetensors").is_file()
+            || path_low.contains("magenta-realtime-3")
+            || path_low.contains("magenta_realtime_3")
+            || path_low.contains("mrt3")
+        {
+            AudioArch::MagentaRealtime3
+        } else if base.join("thinker").is_dir() && base.join("talker").is_dir() || path_low.contains("sophon") {
+            AudioArch::SophonRealtime2
+        } else if path_low.contains("haru") {
+            AudioArch::Haru4B
         } else if base.join("checkpoints").join("mrt2_base.safetensors").is_file()
             || base.join("checkpoints").join("mrt2_small.safetensors").is_file()
             || path_low.contains("magenta")

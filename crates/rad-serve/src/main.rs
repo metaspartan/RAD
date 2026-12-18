@@ -10,6 +10,7 @@ mod metrics;
 mod mflash_hook;
 mod models_hub;
 mod prompt;
+mod realtime_api;
 mod scheduler;
 mod std_worker;
 mod train_eval_cmd;
@@ -1318,6 +1319,17 @@ fn load_llm_tokenizer_for_path(resolved: &Path) -> anyhow::Result<Arc<Tokenizer>
             }
         }
     }
+    let tekken_cands = [
+        base.join("tekken.json"),
+        base.parent().map(|p| p.join("tekken.json")).unwrap_or_else(|| std::path::PathBuf::from("tekken.json")),
+    ];
+    for tc in tekken_cands {
+        if tc.is_file() {
+            if let Ok(t) = rad_image::load_tokenizer_from_tekken(&tc) {
+                return Ok(Arc::new(t));
+            }
+        }
+    }
     if resolved.is_file() && resolved.extension().and_then(|s| s.to_str()).map(|s| s.eq_ignore_ascii_case("gguf")).unwrap_or(false) {
         return Ok(Arc::new(rad_image::load_tokenizer_from_gguf(resolved)?));
     }
@@ -2539,6 +2551,7 @@ async fn async_main() -> anyhow::Result<()> {
         .route("/v1/audio/speech", post(audio_api::openai_audio_speech))
         .route("/v1/audio/generations", post(audio_api::openai_audio_generations)).route("/v1/audio/music", post(audio_api::openai_audio_generations))
         .route("/v1/audio/voices", get(audio_api::audio_voices_endpoint))
+        .route("/v1/realtime", get(realtime_api::openai_realtime_ws))
         .route("/fal-ai/minimax-h3", post(video_cluster::openai_videos_generations))
         .route("/fal-ai/voxcpm2", post(audio_api::openai_audio_generations))
         .route("/fal-ai/libra-tts", post(audio_api::openai_audio_generations))
@@ -2547,16 +2560,21 @@ async fn async_main() -> anyhow::Result<()> {
         .route("/fal-ai/minimax-music3", post(audio_api::openai_audio_generations))
         .route("/fal-ai/ace-music-flash", post(audio_api::openai_audio_generations))
         .route("/fal-ai/ace-music-v1-flash", post(audio_api::openai_audio_generations))
+        .route("/fal-ai/magenta-realtime-3", post(audio_api::openai_audio_generations))
+        .route("/fal-ai/haru-4b", post(audio_api::openai_audio_generations))
+        .route("/fal-ai/sophon-realtime-v2", post(audio_api::openai_audio_generations))
         .route("/v1/cluster", get(video_cluster::cluster_status_endpoint))
         .route("/fal-ai/flux-3-klein", post(fal_flux3_generate))
         .route("/fal-ai/flux-2-dev", post(fal_flux3_generate))
         .route("/fal-ai/flux-2-klein", post(fal_flux3_generate))
+        .route("/fal-ai/ideogram-4.6-dev", post(fal_flux3_generate))
         .route("/fal-ai/z-image-turbo", post(fal_flux3_generate))
         .route("/fal-ai/qwen-image-2.1", post(fal_flux3_generate))
         .route("/fal-ai/qwen-image-2.1-turbo", post(fal_flux3_generate))
         .route("/v1/fal/flux-3-klein", post(fal_flux3_generate))
         .route("/v1/fal/flux-2-dev", post(fal_flux3_generate))
         .route("/v1/fal/flux-2-klein", post(fal_flux3_generate))
+        .route("/v1/fal/ideogram-4.6-dev", post(fal_flux3_generate))
         .route("/v1/fal/z-image-turbo", post(fal_flux3_generate))
         .route("/v1/fal/qwen-image-2.1", post(fal_flux3_generate))
         .route("/v1/fal/qwen-image-2.1-turbo", post(fal_flux3_generate))

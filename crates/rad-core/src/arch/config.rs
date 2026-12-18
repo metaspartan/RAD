@@ -27,6 +27,7 @@ pub enum ArchKind {
     Cohere,
     Lfm,
     Bonsai,
+    NemoChonk,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -35,6 +36,7 @@ pub enum ActKind {
     GeGlu = 1,
     Situ = 2,
     SwiGluClamped = 3,
+    SquaredReluClamped = 4,
 }
 
 #[derive(Debug, Clone)]
@@ -167,6 +169,7 @@ impl LlmConfig {
             "gemma" | "gemma2" | "gemma3" | "gemma3_text" | "gemma3n" | "gemma4" | "gemma4_text" | "gemma4_moe" => ArchKind::Gemma,
             "llama4" | "llama4_text" => ArchKind::Llama4,
             "mixtral" => ArchKind::Mixtral,
+            "nemochonk" | "nemochonk_nano" | "mistral_nemochonk" => ArchKind::NemoChonk,
             "mistral" | "mistral3" | "ministral" | "pixtral" => ArchKind::Mistral,
             "deepseek41" | "deepseek_v4_1" | "deepseek_v41" => ArchKind::DeepSeek41,
             "deepseek2" | "deepseek3" | "deepseek_v3" | "deepseek_v4" | "deepseek4" => ArchKind::DeepSeek,
@@ -511,22 +514,48 @@ impl LlmConfig {
 
     fn from_hf(src: &WeightSource, st: &crate::safetensors::ShardedSafetensors, root_cfg: &serde_json::Value) -> Result<Self> {
         let tc = root_cfg.get("text_config").unwrap_or(root_cfg);
+        let is_mistral_params = tc.get("n_layers").is_some() && tc.get("dim").is_some();
+        let is_nemochonk = is_mistral_params
+            && (tc.get("hybrid_layer_pattern").is_some()
+                || tc.get("gdp").is_some()
+                || tc.get("dsa").is_some()
+                || tc.get("ffn_type").and_then(|v| v.as_str()) == Some("squared_relu"));
         let mt = tc
             .get("model_type")
             .or_else(|| root_cfg.get("model_type"))
             .and_then(|v| v.as_str())
-            .unwrap_or("qwen3");
+            .unwrap_or(if is_nemochonk { "nemochonk" } else if is_mistral_params { "mistral" } else { "qwen3" });
         let arch = Self::map_arch(mt);
-        let n_layer = tc["num_hidden_layers"]
-            .as_u64()
+        let n_layer = tc
+            .get("num_hidden_layers")
+            .or_else(|| tc.get("n_layers"))
+            .and_then(|v| v.as_u64())
             .ok_or_else(|| anyhow!("missing num_hidden_layers in config.json"))? as usize;
-        let n_embd = tc["hidden_size"]
-            .as_u64()
+        let n_embd = tc
+            .get("hidden_size")
+            .or_else(|| tc.get("dim"))
+            .and_then(|v| v.as_u64())
             .ok_or_else(|| anyhow!("missing hidden_size in config.json"))? as usize;
-        let n_ff = tc["intermediate_size"].as_u64().unwrap_or(n_embd as u64 * 3) as usize;
-        let n_head = tc["num_attention_heads"].as_u64().unwrap_or(16) as usize;
-        let n_head_kv = tc["num_key_value_heads"].as_u64().unwrap_or(n_head as u64) as usize;
-        let head_dim = tc["head_dim"].as_u64().map(|v| v as usize).unwrap_or(n_embd / n_head.max(1));
+        let n_ff = tc
+            .get("intermediate_size")
+            .or_else(|| tc.get("hidden_dim"))
+            .and_then(|v| v.as_u64())
+            .unwrap_or(n_embd as u64 * 3) as usize;
+        let n_head = tc
+            .get("num_attention_heads")
+            .or_else(|| tc.get("n_heads"))
+            .and_then(|v| v.as_u64())
+            .unwrap_or(16) as usize;
+        let n_head_kv = tc
+            .get("num_key_value_heads")
+            .or_else(|| tc.get("n_kv_heads"))
+            .and_then(|v| v.as_u64())
+            .unwrap_or(n_head as u64) as usize;
+        let head_dim = tc
+            .get("head_dim")
+            .and_then(|v| v.as_u64())
+            .map(|v| v as usize)
+            .unwrap_or(n_embd / n_head.max(1));
         let partial = tc
             .get("partial_rotary_factor")
             .or_else(|| tc.get("rope_parameters").and_then(|r| r.get("partial_rotary_factor")))
@@ -601,9 +630,15 @@ impl LlmConfig {
             0.0
         };
         let embd_scale = if arch == ArchKind::Gemma { (n_embd as f32).sqrt() } else { 1.0 };
-        let act_kind = match tc.get("hidden_act").and_then(|v| v.as_str()).unwrap_or("silu") {
+        let act_kind = match tc
+            .get("hidden_act")
+            .or_else(|| tc.get("ffn_type"))
+            .and_then(|v| v.as_str())
+            .unwrap_or("silu")
+        {
             "gelu" | "gelu_pytorch_tanh" | "gelu_new" => ActKind::GeGlu,
             "situ" => ActKind::Situ,
+            "squared_relu" => ActKind::SquaredReluClamped,
             _ => ActKind::SwiGlu,
         };
         let swa_window = tc.get("sliding_window").and_then(|v| v.as_u64()).unwrap_or(0) as usize;
@@ -633,7 +668,9 @@ impl LlmConfig {
                 layer_is_swa.fill(true);
             }
         }
-        if let Some(nrl) = tc.get("no_rope_layers").and_then(|v| v.as_array()) {
+        if tc.get("nope").and_then(|v| v.as_str()) == Some("nope") {
+            layer_no_rope.fill(true);
+        } else if let Some(nrl) = tc.get("no_rope_layers").and_then(|v| v.as_array()) {
             for (li, entry) in nrl.iter().enumerate().take(n_layer) {
                 if let Some(v) = entry.as_i64() {
                     layer_no_rope[li] = v == 0;
@@ -649,24 +686,32 @@ impl LlmConfig {
         }
         let attn_logit_softcap = tc.get("attn_logit_softcapping").and_then(|v| v.as_f64()).unwrap_or(0.0) as f32;
         let final_logit_softcap = tc.get("final_logit_softcapping").and_then(|v| v.as_f64()).unwrap_or(0.0) as f32;
+        let moe_obj = tc.get("moe");
         let n_expert = tc
             .get("num_experts")
             .or_else(|| tc.get("num_local_experts"))
             .or_else(|| tc.get("n_routed_experts"))
+            .or_else(|| moe_obj.and_then(|m| m.get("num_experts")))
             .and_then(|v| v.as_u64())
             .unwrap_or(0) as usize;
         let n_expert_used = tc
             .get("num_experts_per_tok")
             .or_else(|| tc.get("top_k"))
+            .or_else(|| moe_obj.and_then(|m| m.get("num_experts_per_tok")))
             .and_then(|v| v.as_u64())
             .unwrap_or(0) as usize;
         let n_ff_exp = tc
             .get("moe_intermediate_size")
             .or_else(|| tc.get("intermediate_size_mlp"))
+            .or_else(|| moe_obj.and_then(|m| m.get("expert_hidden_dim")))
             .and_then(|v| v.as_u64())
             .map(|v| v as usize)
             .unwrap_or(n_ff);
-        let n_shared_expert = tc.get("n_shared_experts").and_then(|v| v.as_u64()).unwrap_or(0) as usize;
+        let n_shared_expert = tc
+            .get("n_shared_experts")
+            .or_else(|| moe_obj.and_then(|m| m.get("num_shared_experts")))
+            .and_then(|v| v.as_u64())
+            .unwrap_or(0) as usize;
         let n_ff_shared = tc
             .get("shared_expert_intermediate_size")
             .or_else(|| tc.get("shared_intermediate_size"))
@@ -684,7 +729,10 @@ impl LlmConfig {
             .or_else(|| tc.get("decoder_sparse_step"))
             .and_then(|v| v.as_u64())
             .unwrap_or(1) as usize;
-        let layer_is_moe = if let Some(arr) = tc.get("moe_layer_freq").and_then(|v| v.as_array()) {
+        let hybrid_pat = tc.get("hybrid_layer_pattern").and_then(|v| v.as_str());
+        let layer_is_moe = if let Some(pat) = hybrid_pat {
+            pat.chars().take(n_layer).map(|c| c == 'E').collect()
+        } else if let Some(arr) = tc.get("moe_layer_freq").and_then(|v| v.as_array()) {
             arr.iter().take(n_layer).map(|v| v.as_i64().unwrap_or(0) != 0).collect()
         } else if n_expert > 0 && n_expert_used > 0 {
             let step = moe_layer_step.max(1);
@@ -701,9 +749,15 @@ impl LlmConfig {
             .get("scoring_func")
             .and_then(|v| v.as_str())
             .map(|s| s == "sigmoid")
+            .or_else(|| {
+                moe_obj
+                    .and_then(|m| m.get("renorm_strategy"))
+                    .and_then(|v| v.as_str())
+                    .map(|s| s.to_ascii_lowercase().contains("sigmoid"))
+            })
             .unwrap_or(matches!(
                 arch,
-                ArchKind::DeepSeek | ArchKind::DeepSeek41 | ArchKind::Llama4 | ArchKind::Glm4 | ArchKind::GlmDsa | ArchKind::Glm5Next | ArchKind::MiniMax | ArchKind::Ernie5
+                ArchKind::DeepSeek | ArchKind::DeepSeek41 | ArchKind::Llama4 | ArchKind::Glm4 | ArchKind::GlmDsa | ArchKind::Glm5Next | ArchKind::MiniMax | ArchKind::Ernie5 | ArchKind::NemoChonk
             ));
         let moe_router_mode = if arch == ArchKind::DeepSeek41 {
             2u8
@@ -712,7 +766,11 @@ impl LlmConfig {
         } else {
             0u8
         };
-        let moe_router_scale = tc.get("routed_scaling_factor").and_then(|v| v.as_f64()).unwrap_or(1.0) as f32;
+        let moe_router_scale = tc
+            .get("routed_scaling_factor")
+            .or_else(|| moe_obj.and_then(|m| m.get("routed_scale")))
+            .and_then(|v| v.as_f64())
+            .unwrap_or(1.0) as f32;
         let q_lora_rank = tc.get("q_lora_rank").and_then(|v| v.as_u64()).unwrap_or(0) as usize;
         let kv_lora_rank = tc.get("kv_lora_rank").and_then(|v| v.as_u64()).unwrap_or(0) as usize;
         let o_groups = tc.get("o_groups").and_then(|v| v.as_u64()).unwrap_or(0) as usize;
@@ -738,6 +796,7 @@ impl LlmConfig {
             .get("hc_mult")
             .or_else(|| tc.get("mhc_streams"))
             .or_else(|| tc.get("hc_count"))
+            .or_else(|| tc.get("residual").and_then(|r| r.get("wide_residual")).and_then(|w| w.get("num_residuals")))
             .and_then(|v| v.as_u64())
             .unwrap_or(1) as usize;
         let hc_low_rank = tc
@@ -770,16 +829,44 @@ impl LlmConfig {
             .or_else(|| tc.get("ple_conv_kernel_size"))
             .and_then(|v| v.as_u64())
             .unwrap_or(0) as usize;
-        let kda_head_dim = tc.get("kda_head_dim").or_else(|| tc.get("linear_key_head_dim")).and_then(|v| v.as_u64()).unwrap_or(0) as usize;
-        let ssm_d_conv = tc.get("conv_kernel").or_else(|| tc.get("linear_conv_kernel_dim")).and_then(|v| v.as_u64()).unwrap_or(0) as usize;
-        let ssm_state_size = tc.get("linear_key_head_dim").or_else(|| tc.get("linear_value_head_dim")).and_then(|v| v.as_u64()).unwrap_or(0) as usize;
-        let ssm_n_group = tc.get("linear_num_key_heads").and_then(|v| v.as_u64()).unwrap_or(0) as usize;
-        let ssm_dt_rank = tc.get("linear_num_value_heads").and_then(|v| v.as_u64()).unwrap_or(0) as usize;
+        let gdp_obj = tc.get("gdp");
+        let kda_head_dim = tc
+            .get("kda_head_dim")
+            .or_else(|| tc.get("linear_key_head_dim"))
+            .or_else(|| gdp_obj.and_then(|g| g.get("qk_head_dim")))
+            .and_then(|v| v.as_u64())
+            .unwrap_or(0) as usize;
+        let ssm_d_conv = tc
+            .get("conv_kernel")
+            .or_else(|| tc.get("linear_conv_kernel_dim"))
+            .or_else(|| gdp_obj.and_then(|g| g.get("conv_kernel_size")))
+            .and_then(|v| v.as_u64())
+            .unwrap_or(0) as usize;
+        let ssm_state_size = tc
+            .get("linear_key_head_dim")
+            .or_else(|| tc.get("linear_value_head_dim"))
+            .or_else(|| gdp_obj.and_then(|g| g.get("v_head_dim")))
+            .and_then(|v| v.as_u64())
+            .unwrap_or(0) as usize;
+        let ssm_n_group = tc
+            .get("linear_num_key_heads")
+            .or_else(|| gdp_obj.and_then(|g| g.get("n_qk_heads")))
+            .and_then(|v| v.as_u64())
+            .unwrap_or(0) as usize;
+        let ssm_dt_rank = tc
+            .get("linear_num_value_heads")
+            .or_else(|| gdp_obj.and_then(|g| g.get("n_v_heads")))
+            .and_then(|v| v.as_u64())
+            .unwrap_or(0) as usize;
         let ssm_inner_size = ssm_state_size * ssm_dt_rank;
         let hadamard_block_size = 0usize;
         let gdn_v_grouped = false;
         let mut layer_is_linear = vec![false; n_layer];
-        if let Some(lt) = tc.get("layer_types").and_then(|v| v.as_array()) {
+        if let Some(pat) = hybrid_pat {
+            for (li, ch) in pat.chars().enumerate().take(n_layer) {
+                layer_is_linear[li] = ch == 'M';
+            }
+        } else if let Some(lt) = tc.get("layer_types").and_then(|v| v.as_array()) {
             for (li, entry) in lt.iter().enumerate().take(n_layer) {
                 if let Some(s) = entry.as_str() {
                     layer_is_linear[li] = s.contains("linear") || s.contains("kda") || s.contains("conv");
@@ -791,22 +878,26 @@ impl LlmConfig {
                 layer_is_linear[li] = full_int > 0 && ((li + 1) % full_int) != 0;
             }
         }
+        let dsa_obj = tc.get("dsa");
         let indexer_n_head = tc
             .get("index_n_heads")
             .or_else(|| tc.get("indexer_n_heads"))
             .or_else(|| tc.get("indexer_n_head"))
+            .or_else(|| dsa_obj.and_then(|d| d.get("n_heads")))
             .and_then(|v| v.as_u64())
             .unwrap_or(0) as usize;
         let indexer_head_size = tc
             .get("index_head_dim")
             .or_else(|| tc.get("indexer_head_dim"))
             .or_else(|| tc.get("indexer_head_size"))
+            .or_else(|| dsa_obj.and_then(|d| d.get("head_dim")))
             .and_then(|v| v.as_u64())
             .unwrap_or(0) as usize;
         let indexer_top_k = tc
             .get("index_topk")
             .or_else(|| tc.get("indexer_budget"))
             .or_else(|| tc.get("indexer_top_k"))
+            .or_else(|| dsa_obj.and_then(|d| d.get("topk")))
             .and_then(|v| v.as_u64())
             .unwrap_or(0) as usize;
         let indexer_kpool = tc
@@ -817,6 +908,7 @@ impl LlmConfig {
         let swiglu_clamp = tc
             .get("swiglu_clamp")
             .or_else(|| tc.get("swiglu_limit"))
+            .or_else(|| tc.get("squared_relu_tanh_clamp_scale"))
             .and_then(|v| v.as_f64())
             .unwrap_or(0.0) as f32;
         let swiglu_alpha = tc.get("swiglu_alpha").and_then(|v| v.as_f64()).unwrap_or(1.0) as f32;

@@ -81,6 +81,20 @@ impl FlowMatchEulerScheduler {
         Self { shift: exp_mu, sigmas }
     }
 
+    pub fn new_ideogram46(img_seq_len: usize, num_steps: usize) -> Self {
+        let n = num_steps.max(1);
+        let res_ratio = ((img_seq_len as f32) / 4096.0).max(0.25);
+        let shift = (1.25f32 + 0.25f32 * res_ratio.ln()).exp();
+        let mut sigmas = Vec::with_capacity(n + 1);
+        for i in 0..n {
+            let u = 1.0f32 - (i as f32) / (n as f32);
+            let shifted = (shift * u) / (1.0f32 + (shift - 1.0f32) * u);
+            sigmas.push(shifted);
+        }
+        sigmas.push(0.0f32);
+        Self { shift, sigmas }
+    }
+
     pub fn step_info(&self, i: usize) -> (f32, f32, f32) {
         let t = self.sigmas[i];
         let t_next = self.sigmas[i + 1];

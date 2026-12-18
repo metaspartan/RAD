@@ -654,7 +654,7 @@ impl StandardLlm {
         unsafe {
             if self.inv_embd {
                 if let Some(ref h) = self.hadamard {
-                    ops_ext::rad_llm_fwht(s, self.cur.ptr as *const f32, h.signs_ptr(self.cfg.n_embd), self.cur.ptr as *mut f32, n_embd, b as i32, h.block_size as i32, 1, 0, 0, 0);
+                    ops_ext::rad_llm_fwht(s, self.cur.ptr as *const f32, h.signs_ptr(self.cfg.n_embd), self.cur.ptr as *mut f32, n_embd, b as i32, h.block_size as i32, h.inv_mode(), 0, 0, 0);
                 }
             }
         }
@@ -723,7 +723,7 @@ impl StandardLlm {
                 #[cfg(target_os = "macos")]
                 if b <= 32 && attn_rot_in && (n_embd & 1023) == 0 && n_embd <= 8192 {
                     if let Some(ref h) = self.hadamard {
-                        if h.block_size == 1024 {
+                        if h.block_size == 1024 && !h.signs_after {
                             let wn = if matches!(layer.attn, StdAttn::Gdn(_)) { 1 } else { 0 };
                             unsafe { ops_ext::rad_llm_post_res_rmsnorm_fwht(s, self.cur.ptr as *mut f32, delta_ptr, post_ptr, layer.attn_norm.ptr as *const f32, h.signs_ptr(self.cfg.n_embd), self.norm_buf.ptr as *mut f32, self.rot_buf.ptr as *mut f32, n_embd, b as i32, self.cfg.rms_eps, self.cfg.norm_weight_offset, wn); }
                             attn_rot_done = true;
@@ -745,7 +745,7 @@ impl StandardLlm {
                     self.rot_buf.ptr as *const f32
                 } else if attn_rot_in {
                     if let Some(ref h) = self.hadamard {
-                        unsafe { ops_ext::rad_llm_fwht(s, self.norm_buf.ptr as *const f32, h.signs_ptr(self.cfg.n_embd), self.rot_buf.ptr as *mut f32, n_embd, b as i32, h.block_size as i32, 0, 0, 0, 0); }
+                        unsafe { ops_ext::rad_llm_fwht(s, self.norm_buf.ptr as *const f32, h.signs_ptr(self.cfg.n_embd), self.rot_buf.ptr as *mut f32, n_embd, b as i32, h.block_size as i32, h.fwd_mode(), 0, 0, 0); }
                         self.rot_buf.ptr as *const f32
                     } else {
                         self.norm_buf.ptr as *const f32
@@ -782,7 +782,7 @@ impl StandardLlm {
                         }
                         if sc.rot_o {
                             if let Some(ref h) = self.hadamard {
-                                unsafe { ops_ext::rad_llm_fwht(s, self.attn_out.ptr as *const f32, h.signs_ptr(sc.out_proj.n_in), self.rot_buf.ptr as *mut f32, sc.out_proj.n_in as i32, b as i32, h.block_size as i32, 0, 0, 0, 0); }
+                                unsafe { ops_ext::rad_llm_fwht(s, self.attn_out.ptr as *const f32, h.signs_ptr(sc.out_proj.n_in), self.rot_buf.ptr as *mut f32, sc.out_proj.n_in as i32, b as i32, h.block_size as i32, h.fwd_mode(), 0, 0, 0); }
                                 sc.out_proj.matmul(s, self.rot_buf.ptr as *const f32, self.xq_buf.ptr, self.proj_out.ptr as *mut f32, b)?;
                             } else {
                                 sc.out_proj.matmul(s, self.attn_out.ptr as *const f32, self.xq_buf.ptr, self.proj_out.ptr as *mut f32, b)?;
@@ -908,7 +908,7 @@ impl StandardLlm {
                         } else if gdn.rot_o {
                             if let Some(ref h) = self.hadamard {
                                 let rep = if h.gdn_v_grouped { gdn.n_v_heads / gdn.n_k_heads.max(1) } else { 1 };
-                                unsafe { ops_ext::rad_llm_fwht(s, self.attn_out.ptr as *const f32, h.signs_ptr(gdn.wo.n_in), self.rot_buf.ptr as *mut f32, gdn.wo.n_in as i32, b as i32, h.block_size as i32, 0, gdn.head_dim as i32, gdn.n_k_heads as i32, rep as i32); }
+                                unsafe { ops_ext::rad_llm_fwht(s, self.attn_out.ptr as *const f32, h.signs_ptr(gdn.wo.n_in), self.rot_buf.ptr as *mut f32, gdn.wo.n_in as i32, b as i32, h.block_size as i32, h.fwd_mode(), gdn.head_dim as i32, gdn.n_k_heads as i32, rep as i32); }
                                 self.rot_buf.ptr as *const f32
                             } else {
                                 self.attn_out.ptr as *const f32
@@ -1307,7 +1307,7 @@ impl StandardLlm {
                             #[cfg(target_os = "macos")]
                             if gqa.rot_o && (gqa.wo.n_in & 1023) == 0 && gqa.wo.n_in == q_stride {
                                 if let Some(ref h) = self.hadamard {
-                                    if h.block_size == 1024 {
+                                    if h.block_size == 1024 && !h.signs_after {
                                         unsafe { ops_ext::rad_llm_elem_gate_mul_fwht(s, self.attn_out.ptr as *const f32, self.head_gate_buf.ptr as *const f32, h.signs_ptr(gqa.wo.n_in), self.rot_buf.ptr as *mut f32, gqa.wo.n_in as i32, b as i32); }
                                         gqa_rot_fused = true;
                                     }
@@ -1323,7 +1323,7 @@ impl StandardLlm {
                             gqa.wo.matmul(s, self.rot_buf.ptr as *const f32, self.xq_buf.ptr, self.proj_out.ptr as *mut f32, b)?;
                         } else if gqa.rot_o {
                             if let Some(ref h) = self.hadamard {
-                                unsafe { ops_ext::rad_llm_fwht(s, self.attn_out.ptr as *const f32, h.signs_ptr(gqa.wo.n_in), self.rot_buf.ptr as *mut f32, gqa.wo.n_in as i32, b as i32, h.block_size as i32, 0, 0, 0, 0); }
+                                unsafe { ops_ext::rad_llm_fwht(s, self.attn_out.ptr as *const f32, h.signs_ptr(gqa.wo.n_in), self.rot_buf.ptr as *mut f32, gqa.wo.n_in as i32, b as i32, h.block_size as i32, h.fwd_mode(), 0, 0, 0); }
                                 gqa.wo.matmul(s, self.rot_buf.ptr as *const f32, self.xq_buf.ptr, self.proj_out.ptr as *mut f32, b)?;
                             } else {
                                 gqa.wo.matmul(s, self.attn_out.ptr as *const f32, self.xq_buf.ptr, self.proj_out.ptr as *mut f32, b)?;
@@ -1707,7 +1707,7 @@ impl StandardLlm {
                 #[cfg(target_os = "macos")]
                 if b <= 32 && ffn_rot_in && (n_embd & 1023) == 0 && n_embd <= 8192 {
                     if let Some(ref h) = self.hadamard {
-                        if h.block_size == 1024 {
+                        if h.block_size == 1024 && !h.signs_after {
                             unsafe { ops_ext::rad_llm_post_res_rmsnorm_fwht(s, self.cur.ptr as *mut f32, self.proj_out.ptr as *const f32, pan_ptr, layer.ffn_norm.ptr as *const f32, h.signs_ptr(self.cfg.n_embd), self.norm_buf.ptr as *mut f32, self.rot_buf.ptr as *mut f32, n_embd, b as i32, self.cfg.rms_eps, self.cfg.norm_weight_offset, 0); }
                             ffn_rot_done = true;
                         }
@@ -1730,7 +1730,7 @@ impl StandardLlm {
                         self.rot_buf.ptr as *const f32
                     } else if mlp.rot_in {
                         if let Some(ref h) = self.hadamard {
-                            unsafe { ops_ext::rad_llm_fwht(s, self.norm_buf.ptr as *const f32, h.signs_ptr(self.cfg.n_embd), self.rot_buf.ptr as *mut f32, n_embd, b as i32, h.block_size as i32, 0, 0, 0, 0); }
+                            unsafe { ops_ext::rad_llm_fwht(s, self.norm_buf.ptr as *const f32, h.signs_ptr(self.cfg.n_embd), self.rot_buf.ptr as *mut f32, n_embd, b as i32, h.block_size as i32, h.fwd_mode(), 0, 0, 0); }
                             self.rot_buf.ptr as *const f32
                         } else {
                             self.norm_buf.ptr as *const f32
@@ -1855,7 +1855,7 @@ impl StandardLlm {
         };
         let head_x_ptr = if self.rot_lm_head {
             if let Some(ref h) = self.hadamard {
-                unsafe { ops_ext::rad_llm_fwht(s, base_head_ptr, h.signs_ptr(self.cfg.n_embd), self.rot_buf.ptr as *mut f32, n_embd, b as i32, h.block_size as i32, 0, 0, 0, 0); }
+                unsafe { ops_ext::rad_llm_fwht(s, base_head_ptr, h.signs_ptr(self.cfg.n_embd), self.rot_buf.ptr as *mut f32, n_embd, b as i32, h.block_size as i32, h.fwd_mode(), 0, 0, 0); }
                 self.rot_buf.ptr as *const f32
             } else {
                 base_head_ptr

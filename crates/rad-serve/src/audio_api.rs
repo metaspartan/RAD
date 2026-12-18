@@ -19,9 +19,20 @@ pub(crate) struct AudioJob {
     pub(crate) tx: oneshot::Sender<Result<AudioResult, String>>,
 }
 
+pub(crate) struct RealtimeAudioJob {
+    pub(crate) pcm_i16: Vec<i16>,
+    pub(crate) sample_rate: u32,
+    pub(crate) prompt: Option<String>,
+    pub(crate) voice: Option<String>,
+    pub(crate) reset: bool,
+    pub(crate) seed: u64,
+    pub(crate) tx: oneshot::Sender<Result<(Vec<i16>, u32, String), String>>,
+}
+
 #[derive(Clone)]
 pub(crate) struct AudioWorkerHandle {
     pub(crate) tx: mpsc::UnboundedSender<AudioJob>,
+    pub(crate) rt_tx: mpsc::UnboundedSender<RealtimeAudioJob>,
     pub(crate) model_id: String,
     pub(crate) arch: AudioArch,
     pub(crate) cfg: AudioConfig,
@@ -85,6 +96,7 @@ pub(crate) fn spawn_audio_worker_from_path(
     let model_id = arch.id().to_string();
     let sample_rate = cfg.sample_rate;
     let (tx, mut rx) = mpsc::unbounded_channel::<AudioJob>();
+    let (rt_tx, mut rt_rx) = mpsc::unbounded_channel::<RealtimeAudioJob>();
     let (init_tx, init_rx) = std::sync::mpsc::channel::<anyhow::Result<()>>();
     let worker_model_id = model_id.clone();
     std::thread::spawn(move || {
@@ -118,6 +130,54 @@ pub(crate) fn spawn_audio_worker_from_path(
         };
         let mut last_active = Instant::now();
         loop {
+            let rt_job = match rt_rx.try_recv() {
+                Ok(j) => Some(j),
+                Err(tokio::sync::mpsc::error::TryRecvError::Empty) => None,
+                Err(tokio::sync::mpsc::error::TryRecvError::Disconnected) => None,
+            };
+            if let Some(rjob) = rt_job {
+                if pipe.is_none() {
+                    ui.set_audio_loading(true);
+                    let was_other = ui.is_llm_resident() || ui.is_image_resident();
+                    if !ui.acquire_vram_owner(3, 180_000) {
+                        ui.set_audio_loading(false);
+                        let _ = rjob.tx.send(Err("timed out waiting for GPU VRAM".to_string()));
+                        continue;
+                    }
+                    if was_other {
+                        std::thread::sleep(Duration::from_millis(150));
+                    }
+                    match AudioPipeline::load(&model_path) {
+                        Ok(p) => {
+                            ui.set_audio_model_id(worker_model_id.clone(), p.cfg.sample_rate);
+                            ui.set_audio_resident(true);
+                            pipe = Some(p);
+                        }
+                        Err(e) => {
+                            ui.set_audio_loading(false);
+                            ui.release_vram_owner(3);
+                            let _ = rjob.tx.send(Err(format!("{e:#}")));
+                            continue;
+                        }
+                    }
+                }
+                let p_ref = pipe.as_ref().unwrap();
+                if rjob.reset {
+                    p_ref.reset_realtime_session();
+                }
+                let res = p_ref
+                    .step_realtime_pcm(
+                        &rjob.pcm_i16,
+                        rjob.sample_rate,
+                        rjob.prompt.as_deref(),
+                        rjob.voice.as_deref(),
+                        rjob.seed,
+                    )
+                    .map_err(|e| format!("{e:#}"));
+                last_active = Instant::now();
+                let _ = rjob.tx.send(res);
+                continue;
+            }
             let job = match rx.try_recv() {
                 Ok(j) => Some(j),
                 Err(tokio::sync::mpsc::error::TryRecvError::Disconnected) => break,
@@ -226,6 +286,7 @@ pub(crate) fn spawn_audio_worker_from_path(
     init_rx.recv().map_err(|_| anyhow::anyhow!("audio worker init channel dropped"))??;
     Ok(AudioWorkerHandle {
         tx,
+        rt_tx,
         model_id,
         arch,
         cfg,

@@ -635,7 +635,10 @@ kernel void mtl_rad_llm_act_mul_f32(
     float4 g = gate[gid];
     float4 u = up[gid];
     float4 act;
-    if (p.act_kind == 3) {
+    if (p.act_kind == 4) {
+        float4 r = max(g, float4(0.0f));
+        act = 16.0f * tanh((r * r) * 0.0625f);
+    } else if (p.act_kind == 3) {
         float4 gc = min(g, float4(10.0f));
         float4 uc = clamp(u, float4(-10.0f), float4(10.0f));
         act = (gc / (1.0f + exp(-gc))) * uc;
@@ -669,7 +672,10 @@ kernel void mtl_rad_llm_act_mul_q8(
     float g = gate[idx];
     float u = up[idx];
     float act;
-    if (p.act_kind == 3) {
+    if (p.act_kind == 4) {
+        float r = max(g, 0.0f);
+        act = 16.0f * tanh((r * r) * 0.0625f);
+    } else if (p.act_kind == 3) {
         float gc = min(g, 10.0f);
         float uc = clamp(u, -10.0f, 10.0f);
         act = (gc / (1.0f + exp(-gc))) * uc;

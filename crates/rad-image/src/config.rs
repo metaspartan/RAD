@@ -13,14 +13,17 @@ pub enum FluxArch {
     MiniMaxH3Image,
     MossImage,
     SenseNovaMot,
+    Ideogram46,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum PromptTemplate {
     Qwen3,
+    Qwen3NoThink,
     Mistral,
     QwenImage21,
     Krea2,
+    Ideogram46,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -97,6 +100,59 @@ impl Flux3Config {
 
     pub fn from_source(src: &WeightSource) -> Result<Self> {
         let mut cfg = Self::default();
+        let is_ideogram46 = match src {
+            WeightSource::Safetensors { config, .. } if config.is_object() => {
+                config["_class_name"].as_str().map(|s| s.contains("Ideogram46")).unwrap_or(false)
+                    || config["llm_features_dim"].as_u64().is_some()
+            }
+            _ => false,
+        } || src.has_tensor("ref_x_embedder.weight")
+            || src.has_tensor("llm_embedder.weight")
+            || src.has_tensor("context_embedder.linear.weight") && src.has_tensor("ref_embedder.weight");
+        if is_ideogram46 {
+            cfg.arch = FluxArch::Ideogram46;
+            cfg.prompt_template = PromptTemplate::Ideogram46;
+            cfg.unpadded_text = true;
+            cfg.flow_map = false;
+            cfg.has_guidance_embed = false;
+            cfg.in_channels = 128;
+            cfg.cond_in_channels = 512;
+            cfg.num_layers = 34;
+            cfg.num_single_layers = 0;
+            cfg.num_attention_heads = 18;
+            cfg.attention_head_dim = 256;
+            cfg.joint_attention_dim = 53248;
+            cfg.timestep_channels = 256;
+            cfg.adaln_dim = 512;
+            cfg.mlp_ratio = 12288.0 / 4608.0;
+            cfg.axes_dims_rope = [64, 64, 64, 64];
+            cfg.rope_theta = 10000.0;
+            cfg.eps = 1e-6;
+            cfg.shift = 1.0;
+            cfg.default_steps = 12;
+            cfg.default_guidance = 1.0;
+            cfg.image_rope_scale = 1.0;
+            cfg.pad_multiple = 1;
+            cfg.text_out_layers = vec![2, 5, 8, 11, 14, 17, 20, 23, 26, 29, 32, 34, 36];
+            if let WeightSource::Safetensors { config, .. } = src {
+                if config.is_object() {
+                    if let Some(v) = config["num_layers"].as_u64() { cfg.num_layers = v as usize; }
+                    if let Some(v) = config["num_attention_heads"].as_u64() { cfg.num_attention_heads = v as usize; }
+                    if let Some(v) = config["attention_head_dim"].as_u64() { cfg.attention_head_dim = v as usize; }
+                    if let Some(v) = config["in_channels"].as_u64() { cfg.in_channels = v as usize; }
+                    if let Some(v) = config["ref_in_channels"].as_u64() { cfg.cond_in_channels = v as usize; }
+                    if let Some(v) = config["llm_features_dim"].as_u64() { cfg.joint_attention_dim = v as usize; }
+                    if let Some(v) = config["adaln_dim"].as_u64() { cfg.adaln_dim = v as usize; }
+                    if let Some(v) = config["intermediate_size"].as_u64() {
+                        let hd = (cfg.num_attention_heads * cfg.attention_head_dim).max(1);
+                        cfg.mlp_ratio = (v as f32) / (hd as f32);
+                    }
+                    if let Some(v) = config["rope_theta"].as_f64() { cfg.rope_theta = v as f32; }
+                    if let Some(v) = config["eps"].as_f64() { cfg.eps = v as f32; }
+                }
+            }
+            return Ok(cfg);
+        }
         let is_sensenova = src.has_tensor("language_model.model.layers.0.self_attn.q_proj_mot_gen.weight")
             || src.has_tensor("model.layers.0.self_attn.q_proj_mot_gen.weight")
             || src.has_tensor("fm_modules.fm_head.conv1.weight");
@@ -524,7 +580,12 @@ impl Flux3Config {
                 }
             }
             if cfg.sample_sigmas.is_none() {
-                let path_str = base_dir.to_string_lossy().to_ascii_lowercase();
+                let path_str = format!(
+                    "{} {}",
+                    base_dir.to_string_lossy(),
+                    src.file_name_hint().unwrap_or("")
+                )
+                .to_ascii_lowercase();
                 if path_str.contains("turbo") {
                     cfg.sample_sigmas = Some(vec![
                         1.0, 0.978453, 0.95418, 0.926626, 0.89508, 0.845148, 0.704534, 0.414568,
@@ -598,10 +659,19 @@ impl Flux3Config {
                 cfg.default_steps = 28;
                 cfg.default_guidance = 4.0;
             } else {
-                cfg.prompt_template = PromptTemplate::Qwen3;
+                cfg.prompt_template = PromptTemplate::Qwen3NoThink;
                 cfg.text_out_layers = vec![9, 18, 27];
-                cfg.default_steps = if cfg.has_guidance_embed { 28 } else { 4 };
-                cfg.default_guidance = if cfg.has_guidance_embed { 4.0 } else { 1.0 };
+                let hint_low = src.base_dir().to_string_lossy().to_ascii_lowercase();
+                if cfg.has_guidance_embed {
+                    cfg.default_steps = 28;
+                    cfg.default_guidance = 4.0;
+                } else if hint_low.contains("base") {
+                    cfg.default_steps = 50;
+                    cfg.default_guidance = 4.0;
+                } else {
+                    cfg.default_steps = 4;
+                    cfg.default_guidance = 1.0;
+                }
             }
             if let WeightSource::Safetensors { config, .. } = src {
                 if config.is_object() {

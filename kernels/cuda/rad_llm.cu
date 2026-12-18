@@ -782,7 +782,13 @@ extern "C" __global__ void rad_llm_act_mul_f32_k(
     float4 g = gate[idx];
     float4 u = up[idx];
     float4 o;
-    if (act_kind == 3) {
+    if (act_kind == 4) {
+        float rx = fmaxf(g.x, 0.0f), ry = fmaxf(g.y, 0.0f), rz = fmaxf(g.z, 0.0f), rw = fmaxf(g.w, 0.0f);
+        o.x = 16.0f * tanhf((rx * rx) * 0.0625f);
+        o.y = 16.0f * tanhf((ry * ry) * 0.0625f);
+        o.z = 16.0f * tanhf((rz * rz) * 0.0625f);
+        o.w = 16.0f * tanhf((rw * rw) * 0.0625f);
+    } else if (act_kind == 3) {
         float gx = fminf(g.x, 10.0f), gy = fminf(g.y, 10.0f), gz = fminf(g.z, 10.0f), gw = fminf(g.w, 10.0f);
         o.x = (gx / (1.0f + expf(-gx))) * fminf(fmaxf(u.x, -10.0f), 10.0f);
         o.y = (gy / (1.0f + expf(-gy))) * fminf(fmaxf(u.y, -10.0f), 10.0f);
@@ -818,7 +824,10 @@ extern "C" __global__ void rad_llm_act_mul_q8_k(
     float g = gate[idx];
     float u = up[idx];
     float act;
-    if (act_kind == 3) {
+    if (act_kind == 4) {
+        float r = fmaxf(g, 0.0f);
+        act = 16.0f * tanhf((r * r) * 0.0625f);
+    } else if (act_kind == 3) {
         float gc = fminf(g, 10.0f);
         float uc = fminf(fmaxf(u, -10.0f), 10.0f);
         act = (gc / (1.0f + expf(-gc))) * uc;
@@ -1676,7 +1685,7 @@ extern "C" __global__ void rad_llm_fwht_k(
     if (block_size == 1024) {
         int base_i = tid * 4;
         float4 v;
-        if (perm_rep > 1 && inverse == 0) {
+        if (perm_rep > 1 && inverse != 1) {
             int col = col0 + base_i;
             int head_g = col / perm_hd;
             int d = col - head_g * perm_hd;
@@ -1736,7 +1745,7 @@ extern "C" __global__ void rad_llm_fwht_k(
     for (int i = tid; i < block_size; i += 256) {
         int col = col0 + i;
         int src_col = col;
-        if (perm_rep > 1 && inverse == 0) {
+        if (perm_rep > 1 && inverse != 1) {
             int head_g = col / perm_hd;
             int d = col - head_g * perm_hd;
             int hk = head_g / perm_rep;

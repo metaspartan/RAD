@@ -1,6 +1,9 @@
 use crate::ace_music_flash::{AceMusicFlashEngine, AceMusicFlashParams};
 use crate::config::{AudioArch, AudioConfig, AudioFormat, AudioModality};
+use crate::haru::{Haru4BEngine, HaruParams};
+use crate::magenta_rt3::{MagentaRealtime3Engine, MagentaRealtime3Params};
 use crate::minimax_music3::{MiniMaxMusic3Engine, MiniMaxMusic3Params};
+use crate::sophon_rt::{SophonParams, SophonRealtime2Engine};
 use crate::stable_audio3::{StableAudio3Engine, StableAudio3Params};
 use crate::tts::{LibraTtsEngine, Qwen3TtsEngine, TtsParams};
 use crate::voxcpm2::{VoxCpm2Engine, VoxCpm2Params};
@@ -81,6 +84,9 @@ enum LoadedAudioBackend {
     StableAudio3(StableAudio3Engine),
     AceMusicFlash(AceMusicFlashEngine),
     YuE2(YuE2Engine),
+    MagentaRealtime3(MagentaRealtime3Engine),
+    Haru4B(Haru4BEngine),
+    SophonRealtime2(SophonRealtime2Engine),
 }
 
 pub struct AudioPipeline {
@@ -166,6 +172,21 @@ impl AudioPipeline {
                 cfg = eng.cfg.clone();
                 LoadedAudioBackend::StableAudio3(eng)
             }
+            AudioArch::MagentaRealtime3 => {
+                let eng = MagentaRealtime3Engine::load(&base, cfg.clone(), stream)?;
+                cfg = eng.cfg.clone();
+                LoadedAudioBackend::MagentaRealtime3(eng)
+            }
+            AudioArch::Haru4B => {
+                let eng = Haru4BEngine::load(&base, cfg.clone(), stream)?;
+                cfg = eng.cfg.clone();
+                LoadedAudioBackend::Haru4B(eng)
+            }
+            AudioArch::SophonRealtime2 => {
+                let eng = SophonRealtime2Engine::load(&base, cfg.clone(), stream)?;
+                cfg = eng.cfg.clone();
+                LoadedAudioBackend::SophonRealtime2(eng)
+            }
             AudioArch::LibraTts => {
                 return Err(anyhow!("Libra-TTS requires model.safetensors and codec.safetensors in {}", base.display()));
             }
@@ -186,7 +207,7 @@ impl AudioPipeline {
             }
             other => {
                 return Err(anyhow!(
-                    "audio architecture {:?} does not have a native inference backend implemented in RAD (supported native engines: libra-tts, qwen3-tts, voxcpm2, minimax-music3, stable-audio-3, ace-music-v1-flash, yue2-3b)",
+                    "audio architecture {:?} does not have a native inference backend implemented in RAD (supported native engines: libra-tts, qwen3-tts, voxcpm2, minimax-music3, stable-audio-3, ace-music-v1-flash, yue2-3b, magenta-realtime-3, haru-4b, sophon-realtime-v2-29b)",
                     other
                 ));
             }
@@ -321,6 +342,44 @@ impl AudioPipeline {
                 };
                 eng.generate(&p)?
             }
+            LoadedAudioBackend::MagentaRealtime3(eng) => {
+                let p = MagentaRealtime3Params {
+                    prompt: &req.input,
+                    duration_seconds: req.duration_seconds.unwrap_or(10.0),
+                    guidance_scale: req.guidance_scale.unwrap_or(self.cfg.default_guidance),
+                    temperature: req.temperature.unwrap_or(0.9),
+                    top_k: req.top_k.unwrap_or(40),
+                    seed,
+                    reference_audio: req.reference_audio.as_deref(),
+                };
+                eng.generate(&p)?
+            }
+            LoadedAudioBackend::Haru4B(eng) => {
+                let p = HaruParams {
+                    text: &req.input,
+                    reference_audio: req.reference_audio.as_deref(),
+                    guidance_scale: req.guidance_scale.unwrap_or(self.cfg.default_guidance),
+                    temperature: req.temperature.unwrap_or(0.8),
+                    max_frames: self.cfg.max_frames,
+                    seed,
+                };
+                eng.synthesize(&p)?
+            }
+            LoadedAudioBackend::SophonRealtime2(eng) => {
+                let p = SophonParams {
+                    text: &req.input,
+                    voice: req.voice.as_deref(),
+                    language: req.language.as_deref(),
+                    reference_audio: req.reference_audio.as_deref(),
+                    reference_sample_rate: req.reference_sample_rate,
+                    speed: req.speed.unwrap_or(1.0),
+                    temperature: req.temperature.unwrap_or(0.85),
+                    top_k: req.top_k.unwrap_or(50),
+                    max_frames: self.cfg.max_frames,
+                    seed,
+                };
+                eng.synthesize(&p)?
+            }
         };
         let speed = req.speed.unwrap_or(1.0).clamp(0.5, 2.0);
         if (speed - 1.0).abs() > 1e-3 && self.cfg.modality == AudioModality::Speech {
@@ -347,6 +406,77 @@ impl AudioPipeline {
             format: req.format,
             arch: self.cfg.arch,
         })
+    }
+
+    pub fn supports_native_realtime(&self) -> bool {
+        matches!(
+            self.backend,
+            LoadedAudioBackend::Haru4B(_)
+                | LoadedAudioBackend::SophonRealtime2(_)
+                | LoadedAudioBackend::MagentaRealtime3(_)
+        )
+    }
+
+    pub fn reset_realtime_session(&self) {
+        if let LoadedAudioBackend::Haru4B(ref eng) = self.backend {
+            eng.reset_session();
+        }
+    }
+
+    pub fn step_realtime_pcm(
+        &self,
+        pcm_i16: &[i16],
+        sample_rate: u32,
+        prompt: Option<&str>,
+        voice: Option<&str>,
+        seed: u64,
+    ) -> Result<(Vec<i16>, u32, String)> {
+        let user_f32: Vec<f32> = pcm_i16.iter().map(|&s| (s as f32) / 32768.0).collect();
+        let (out_f32, out_sr, text) = match &self.backend {
+            LoadedAudioBackend::Haru4B(eng) => {
+                let pcm_24k = if sample_rate != 24000 && sample_rate > 0 && !user_f32.is_empty() {
+                    resample_linear(&user_f32, 1, sample_rate, 24000)
+                } else {
+                    user_f32
+                };
+                let (pcm, delta) = eng.step_duplex_frame(&pcm_24k, prompt, seed)?;
+                (pcm, 24000u32, delta)
+            }
+            LoadedAudioBackend::SophonRealtime2(eng) => {
+                let (pcm, reply) = eng.step_duplex_turn(&user_f32, sample_rate, prompt, voice, seed)?;
+                (pcm, eng.cfg.sample_rate, reply)
+            }
+            LoadedAudioBackend::MagentaRealtime3(eng) => {
+                let style = prompt.unwrap_or("ambient realtime electronic groove");
+                let ref_a = if user_f32.is_empty() { None } else { Some(user_f32.as_slice()) };
+                let pcm = eng.step_realtime_chunk(style, ref_a, seed)?;
+                (pcm, eng.cfg.sample_rate, style.to_string())
+            }
+            _ => {
+                let txt = prompt.unwrap_or("").trim();
+                if txt.is_empty() {
+                    return Ok((Vec::new(), self.cfg.sample_rate, String::new()));
+                }
+                let req = AudioRequest {
+                    input: txt.to_string(),
+                    voice: voice.map(|v| v.to_string()),
+                    format: AudioFormat::Pcm16,
+                    seed: Some(seed),
+                    ..Default::default()
+                };
+                let res = self.generate(&req)?;
+                let mut i16_out = Vec::with_capacity(res.encoded.len() / 2);
+                for ch in res.encoded.chunks_exact(2) {
+                    i16_out.push(i16::from_le_bytes([ch[0], ch[1]]));
+                }
+                return Ok((i16_out, res.sample_rate, txt.to_string()));
+            }
+        };
+        let out_i16: Vec<i16> = out_f32
+            .iter()
+            .map(|&v| (v.clamp(-1.0, 1.0) * 32767.0).round() as i16)
+            .collect();
+        Ok((out_i16, out_sr, text))
     }
 }
 
@@ -400,6 +530,7 @@ mod tests {
             AudioArch::Kokoro82M, AudioArch::OmniVoice, AudioArch::Chatterbox, AudioArch::VibeVoice,
             AudioArch::YuE2, AudioArch::MiniMaxMusic3, AudioArch::StableAudio3, AudioArch::MagentaRealtime2,
             AudioArch::AceStep15, AudioArch::AceMusicFlash, AudioArch::HeartMuLa, AudioArch::DiffRhythm2,
+            AudioArch::MagentaRealtime3, AudioArch::Haru4B, AudioArch::SophonRealtime2,
         ];
         for a in all {
             let c = AudioConfig::for_arch(a);

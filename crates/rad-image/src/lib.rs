@@ -1,5 +1,6 @@
 pub mod config;
 pub mod dit;
+pub mod ideogram46;
 pub mod krea2;
 pub mod minimax_h3_img;
 pub mod moss;
@@ -14,6 +15,7 @@ pub mod zimage;
 
 pub use config::{Flux3Config, FluxArch, PromptTemplate, VaeConfig};
 pub use dit::Flux3DiT;
+pub use ideogram46::Ideogram46DiT;
 pub use krea2::Krea2DiT;
 pub use minimax_h3_img::{MiniMaxH3ImageDiT, MiniMaxH3ImageVae};
 pub use moss::MossImageDiT;
@@ -21,6 +23,6 @@ pub use pipeline::{decode_b64_or_path, encode_rgb, Flux3Pipeline, ImageFormat, I
 pub use qwen21::Qwen21DiT;
 pub use qwen21_vae::Qwen21Vae;
 pub use sensenova_mot::SenseNovaMotDiT;
-pub use text_enc::{load_tokenizer_from_gguf, load_tokenizer_from_tiktoken, Flux3TextEncoder};
+pub use text_enc::{load_tokenizer_from_gguf, load_tokenizer_from_tekken, load_tokenizer_from_tiktoken, Flux3TextEncoder};
 pub use vae::Flux2Vae;
 pub use zimage::ZImageDiT;

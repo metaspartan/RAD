@@ -96,6 +96,7 @@ pub struct Flux3DiT {
     txt_ctx_cache_key: Option<(usize, usize)>,
     buf_txt_blk_cache: DevBuf,
     txt_blk_cache_key: Option<(usize, usize)>,
+    txt_cache_cap: usize,
     step_graph: Option<((usize, usize, usize, usize, usize, usize, usize, usize, usize, usize, usize, bool), rad_hip::CapturedGraph)>,
     step_graph_warmed: Option<(usize, usize, usize, usize, usize, usize, usize, usize, usize, usize, usize, bool)>,
     step_graph_failed: bool,
@@ -502,6 +503,7 @@ impl Flux3DiT {
             txt_ctx_cache_key: None,
             buf_txt_blk_cache: dev_alloc(512 * dim * 4)?,
             txt_blk_cache_key: None,
+            txt_cache_cap: 512,
             step_graph: None,
             step_graph_warmed: None,
             step_graph_failed: false,
@@ -1024,6 +1026,14 @@ impl Flux3DiT {
                     anyhow::bail!("hipMemcpyAsync txt_ctx_cache failed rc={rc}");
                 }
             } else {
+                if txt_len > self.txt_cache_cap {
+                    let cap = txt_len.next_power_of_two().max(512);
+                    self.buf_txt_ctx_cache = dev_alloc(cap * dim * 4)?;
+                    self.buf_txt_blk_cache = dev_alloc(cap * dim * 4)?;
+                    self.txt_cache_cap = cap;
+                    self.txt_ctx_cache_key = None;
+                    self.txt_blk_cache_key = None;
+                }
                 self.ctx_emb.matmul(s, d_txt_in.ptr as *const f32, self.buf_xq.ptr, txt_ptr, txt_len)?;
                 let rc = unsafe {
                     rad_hip::hipMemcpyAsync(

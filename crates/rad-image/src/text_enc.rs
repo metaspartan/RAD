@@ -51,7 +51,7 @@ pub fn load_tokenizer_from_gguf(gguf_path: &Path) -> Result<Tokenizer> {
     };
     let pre_regex = match pre_name {
         "qwen2" | "qwen3" | "qwen4" | "qwen35" | "qwen3_5" => Some(QWEN_PRE_REGEX),
-        "llama-bpe" | "llama3" | "falcon3" | "dbrx" | "smaug-bpe" | "command-r" => Some(LLAMA3_PRE_REGEX),
+        "llama-bpe" | "llama3" | "falcon3" | "dbrx" | "smaug-bpe" | "command-r" | "tekken" | "mistral" | "mistral-v7" => Some(LLAMA3_PRE_REGEX),
         "deepseek-llm" | "deepseek-coder" | "deepseek-v3" | "deepseek-r1-qwen" => Some(DEEPSEEK_PRE_REGEX),
         _ => None,
     };
@@ -230,6 +230,109 @@ pub fn load_tokenizer_from_tiktoken(tiktoken_path: &Path) -> Result<Tokenizer> {
     Ok(tok)
 }
 
+pub fn load_tokenizer_from_tekken(tekken_path: &Path) -> Result<Tokenizer> {
+    let raw = std::fs::read_to_string(tekken_path)
+        .map_err(|e| anyhow::anyhow!("read tekken {}: {e}", tekken_path.display()))?;
+    let val: serde_json::Value = serde_json::from_str(&raw)
+        .map_err(|e| anyhow::anyhow!("parse tekken {}: {e}", tekken_path.display()))?;
+    let cfg = val.get("config").unwrap_or(&val);
+    let num_special = cfg
+        .get("default_num_special_tokens")
+        .and_then(|v| v.as_u64())
+        .unwrap_or(1000) as u32;
+    let max_vocab = cfg
+        .get("default_vocab_size")
+        .and_then(|v| v.as_u64())
+        .unwrap_or(131072) as u32;
+    let pattern = cfg
+        .get("pattern")
+        .and_then(|v| v.as_str())
+        .unwrap_or(LLAMA3_PRE_REGEX);
+    let tbl = byte_level_table();
+    let to_bl = |bs: &[u8]| -> String {
+        let mut s = String::with_capacity(bs.len() * 2);
+        for &b in bs {
+            s.push(tbl[b as usize]);
+        }
+        s
+    };
+    let mut entries: Vec<(Vec<u8>, u32)> = Vec::new();
+    let mut bytes_to_rank: std::collections::HashMap<Vec<u8>, u32> = std::collections::HashMap::new();
+    if let Some(arr) = val.get("vocab").and_then(|v| v.as_array()) {
+        let limit = max_vocab.saturating_sub(num_special) as usize;
+        for item in arr.iter().take(limit) {
+            let Some(rk) = item.get("rank").and_then(|v| v.as_u64()).map(|v| v as u32) else { continue };
+            let Some(b64) = item.get("token_bytes").and_then(|v| v.as_str()) else { continue };
+            let bytes = decode_b64(b64);
+            bytes_to_rank.insert(bytes.clone(), rk);
+            entries.push((bytes, rk));
+        }
+    }
+    entries.sort_by_key(|(_, rk)| *rk);
+    let mut vocab = Vocab::with_capacity(entries.len() + num_special as usize);
+    let mut merges: Vec<(String, String)> = Vec::with_capacity(entries.len());
+    let mut special: Vec<tokenizers::AddedToken> = Vec::new();
+    if let Some(sp_arr) = val.get("special_tokens").and_then(|v| v.as_array()) {
+        for item in sp_arr {
+            if let (Some(rk), Some(ts)) = (
+                item.get("rank").and_then(|v| v.as_u64()).map(|v| v as u32),
+                item.get("token_str").and_then(|v| v.as_str()),
+            ) {
+                if rk < num_special {
+                    vocab.insert(ts.to_string(), rk);
+                    special.push(tokenizers::AddedToken::from(ts.to_string(), true));
+                }
+            }
+        }
+    }
+    for (bytes, rk) in &entries {
+        let id = rk + num_special;
+        vocab.insert(to_bl(bytes), id);
+        if bytes.len() > 1 {
+            let mut best_split: Option<(usize, u32)> = None;
+            for sp in 1..bytes.len() {
+                if let (Some(&r1), Some(&r2)) = (bytes_to_rank.get(&bytes[..sp]), bytes_to_rank.get(&bytes[sp..])) {
+                    let score = r1.max(r2);
+                    if score < *rk && best_split.map(|(_, bs)| score < bs).unwrap_or(true) {
+                        best_split = Some((sp, score));
+                    }
+                }
+            }
+            if let Some((sp, _)) = best_split {
+                merges.push((to_bl(&bytes[..sp]), to_bl(&bytes[sp..])));
+            }
+        }
+    }
+    let bpe = BPE::builder()
+        .vocab_and_merges(vocab, merges)
+        .ignore_merges(true)
+        .build()
+        .map_err(|e| anyhow::anyhow!("tekken bpe build failed: {e}"))?;
+    let mut tok = Tokenizer::new(bpe);
+    let split = Split::new(
+        SplitPattern::Regex(pattern.to_string()),
+        SplitDelimiterBehavior::Isolated,
+        false,
+    )
+    .or_else(|_| {
+        Split::new(
+            SplitPattern::Regex(LLAMA3_PRE_REGEX.to_string()),
+            SplitDelimiterBehavior::Isolated,
+            false,
+        )
+    })
+    .map_err(|e| anyhow::anyhow!("tekken regex failed: {e}"))?;
+    tok.with_pre_tokenizer(Some(PreTokenizerWrapper::Sequence(Sequence::new(vec![
+        PreTokenizerWrapper::Split(split),
+        PreTokenizerWrapper::ByteLevel(ByteLevel::new(false, false, false)),
+    ]))));
+    tok.with_decoder(Some(ByteLevelDecoder::new(false, false, false)));
+    if !special.is_empty() {
+        tok.add_special_tokens(&special);
+    }
+    Ok(tok)
+}
+
 pub struct Flux3TextEncoder {
     llm: StandardLlm,
     tokenizer: Tokenizer,
@@ -251,10 +354,11 @@ impl Flux3TextEncoder {
         out_layers: Vec<usize>,
         prompt_template: PromptTemplate,
         unpadded: bool,
-        prefer_q4: bool,
+        _prefer_q4: bool,
     ) -> Result<Self> {
         let max_layer = out_layers.iter().copied().max().unwrap_or(32);
-        let llm = StandardLlm::load_encoder(model_path, 512, max_layer, prefer_q4)?;
+        let te_ctx = if prompt_template == PromptTemplate::Ideogram46 { 2048 } else { 1024 };
+        let llm = StandardLlm::load_encoder(model_path, te_ctx, max_layer, false)?;
         let tokenizer = if tokenizer_path.is_file()
             && tokenizer_path.extension().and_then(|s| s.to_str()) != Some("gguf")
         {
@@ -270,7 +374,11 @@ impl Flux3TextEncoder {
                 .or_else(|| tokenizer.token_to_id("</s>"))
                 .map(|x| x as i32)
                 .unwrap_or(11),
-            PromptTemplate::Qwen3 | PromptTemplate::QwenImage21 | PromptTemplate::Krea2 => tokenizer
+            PromptTemplate::Qwen3
+            | PromptTemplate::Qwen3NoThink
+            | PromptTemplate::QwenImage21
+            | PromptTemplate::Krea2
+            | PromptTemplate::Ideogram46 => tokenizer
                 .token_to_id("<|endoftext|>")
                 .map(|x| x as i32)
                 .unwrap_or(llm.cfg.pad_token_id),
@@ -280,7 +388,11 @@ impl Flux3TextEncoder {
                 .token_to_id("<s>")
                 .map(|x| x as i32)
                 .or(Some(1)),
-            PromptTemplate::Qwen3 | PromptTemplate::QwenImage21 | PromptTemplate::Krea2 => None,
+            PromptTemplate::Qwen3
+            | PromptTemplate::Qwen3NoThink
+            | PromptTemplate::QwenImage21
+            | PromptTemplate::Krea2
+            | PromptTemplate::Ideogram46 => None,
         };
         let drop_idx = if prompt_template == PromptTemplate::QwenImage21 {
             let sys_str = format!("<|im_start|>system\n{QWEN21_SYS_PROMPT}<|im_end|>\n");
@@ -313,8 +425,11 @@ impl Flux3TextEncoder {
             return Ok(out);
         }
         let formatted = match self.prompt_template {
-            PromptTemplate::Qwen3 | PromptTemplate::Krea2 => format!(
+            PromptTemplate::Qwen3 | PromptTemplate::Krea2 | PromptTemplate::Ideogram46 => format!(
                 "<|im_start|>user\n{prompt}<|im_end|>\n<|im_start|>assistant\n"
+            ),
+            PromptTemplate::Qwen3NoThink => format!(
+                "<|im_start|>user\n{prompt}<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\n"
             ),
             PromptTemplate::Mistral => format!(
                 "[SYSTEM_PROMPT]{FLUX2_MISTRAL_SYSTEM_PROMPT}[/SYSTEM_PROMPT][INST]{prompt}[/INST]"
@@ -337,7 +452,7 @@ impl Flux3TextEncoder {
             }
         }
         ids.extend(enc.get_ids().iter().map(|&x| x as i32));
-        let max_len = 512usize;
+        let max_len = if self.prompt_template == PromptTemplate::Ideogram46 { 2048usize } else { 1024usize };
         if ids.len() > max_len {
             ids.truncate(max_len);
         }
@@ -352,10 +467,9 @@ impl Flux3TextEncoder {
                 .min(max_len);
             ids.resize(padded_len, self.pad_token_id);
             let mut mask = vec![0i32; padded_len];
-            let mut pos = vec![1i32; padded_len];
-            for i in 0..real_len {
-                mask[i] = 1;
-                pos[i] = i as i32;
+            let pos: Vec<i32> = (0..padded_len).map(|i| i as i32).collect();
+            for item in mask.iter_mut().take(real_len) {
+                *item = 1;
             }
             (padded_len, mask, pos)
         };
@@ -379,6 +493,10 @@ impl Flux3TextEncoder {
 
 pub fn load_tokenizer_any(tokenizer_path: &Path, fallback_model: &Path) -> Result<Tokenizer> {
     if tokenizer_path.is_file()
+        && tokenizer_path.file_name().and_then(|s| s.to_str()).map(|s| s.eq_ignore_ascii_case("tekken.json")).unwrap_or(false)
+    {
+        load_tokenizer_from_tekken(tokenizer_path)
+    } else if tokenizer_path.is_file()
         && tokenizer_path.extension().and_then(|s| s.to_str()) != Some("gguf")
     {
         Tokenizer::from_file(tokenizer_path)

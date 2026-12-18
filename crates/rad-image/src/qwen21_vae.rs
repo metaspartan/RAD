@@ -342,7 +342,104 @@ impl Qwen21Vae {
                 chw[ch * hw0 + sp] = src_row[ch] * self.latents_std[ch] + self.latents_mean[ch];
             }
         }
-        let d_z = upload_f32(&chw)?;
+        let tile_lat = 64usize;
+        if lat_h <= tile_lat && lat_w <= tile_lat {
+            let (host, w, h) = self.decode_chw_tile(&chw, lat_h, lat_w)?;
+            return Ok((chw_to_rgb(&host, w, h), w, h));
+        }
+        let ov = 8usize;
+        let stride = tile_lat - ov;
+        let scale = 1usize << self.dec_ups.iter().filter(|u| u.upsample.is_some()).count();
+        let out_h = lat_h * scale;
+        let out_w = lat_w * scale;
+        let out_hw = out_h * out_w;
+        let mut acc = vec![0.0f32; 3 * out_hw];
+        let mut wsum = vec![0.0f32; out_hw];
+        let mut ys = Vec::new();
+        let mut y = 0usize;
+        loop {
+            let y0 = if y + tile_lat >= lat_h { lat_h.saturating_sub(tile_lat) } else { y };
+            if ys.last().copied() != Some(y0) {
+                ys.push(y0);
+            }
+            if y0 + tile_lat >= lat_h { break; }
+            y += stride;
+        }
+        let mut xs = Vec::new();
+        let mut x = 0usize;
+        loop {
+            let x0 = if x + tile_lat >= lat_w { lat_w.saturating_sub(tile_lat) } else { x };
+            if xs.last().copied() != Some(x0) {
+                xs.push(x0);
+            }
+            if x0 + tile_lat >= lat_w { break; }
+            x += stride;
+        }
+        let ov_px = (ov * scale).max(1) as f32;
+        for &y0 in &ys {
+            let th = (lat_h - y0).min(tile_lat);
+            for &x0 in &xs {
+                let tw = (lat_w - x0).min(tile_lat);
+                let mut sub = vec![0.0f32; c_z * th * tw];
+                for ch in 0..c_z {
+                    let sbase = ch * hw0;
+                    let dbase = ch * th * tw;
+                    for dy in 0..th {
+                        let src_off = sbase + (y0 + dy) * lat_w + x0;
+                        let dst_off = dbase + dy * tw;
+                        sub[dst_off..dst_off + tw].copy_from_slice(&chw[src_off..src_off + tw]);
+                    }
+                }
+                let (tile_chw, pw, ph) = self.decode_chw_tile(&sub, th, tw)?;
+                let py0 = y0 * scale;
+                let px0 = x0 * scale;
+                let tile_hw = ph * pw;
+                let has_top = y0 > 0;
+                let has_bot = y0 + th < lat_h;
+                let has_left = x0 > 0;
+                let has_right = x0 + tw < lat_w;
+                for dy in 0..ph {
+                    let mut wy = 1.0f32;
+                    if has_top && (dy as f32) < ov_px {
+                        wy = wy.min((dy as f32 + 0.5) / ov_px);
+                    }
+                    if has_bot && ((ph - 1 - dy) as f32) < ov_px {
+                        wy = wy.min(((ph - 1 - dy) as f32 + 0.5) / ov_px);
+                    }
+                    let gy = py0 + dy;
+                    for dx in 0..pw {
+                        let mut wx = 1.0f32;
+                        if has_left && (dx as f32) < ov_px {
+                            wx = wx.min((dx as f32 + 0.5) / ov_px);
+                        }
+                        if has_right && ((pw - 1 - dx) as f32) < ov_px {
+                            wx = wx.min(((pw - 1 - dx) as f32 + 0.5) / ov_px);
+                        }
+                        let wgt = (wy * wx).max(1e-4);
+                        let gx = px0 + dx;
+                        let gidx = gy * out_w + gx;
+                        let tidx = dy * pw + dx;
+                        wsum[gidx] += wgt;
+                        acc[gidx] += tile_chw[tidx] * wgt;
+                        acc[out_hw + gidx] += tile_chw[tile_hw + tidx] * wgt;
+                        acc[2 * out_hw + gidx] += tile_chw[2 * tile_hw + tidx] * wgt;
+                    }
+                }
+            }
+        }
+        for i in 0..out_hw {
+            let inv = 1.0 / wsum[i].max(1e-6);
+            acc[i] *= inv;
+            acc[out_hw + i] *= inv;
+            acc[2 * out_hw + i] *= inv;
+        }
+        Ok((chw_to_rgb(&acc, out_w, out_h), out_w, out_h))
+    }
+
+    fn decode_chw_tile(&self, chw: &[f32], lat_h: usize, lat_w: usize) -> Result<(Vec<f32>, usize, usize)> {
+        let c_z = self.z_dim;
+        let hw0 = lat_h * lat_w;
+        let d_z = upload_f32(chw)?;
         let s = self.stream;
         let mut sc = self.scratch.lock().map_err(|_| anyhow::anyhow!("qwen21 vae scratch lock poisoned"))?;
         let mut h = lat_h;
@@ -421,16 +518,20 @@ impl Qwen21Vae {
         let mut host = vec![0.0f32; out_c * hw];
         let out_raw = unsafe { std::slice::from_raw_parts_mut(host.as_mut_ptr() as *mut u8, host.len() * 4) };
         dev_copy_to_host(sc.c.as_ref().unwrap(), out_raw)?;
-
-        let mut rgb = vec![0u8; hw * 3];
-        let r_p = &host[0..hw];
-        let g_p = &host[hw..2 * hw];
-        let b_p = &host[2 * hw..3 * hw];
-        for (dst, ((&r, &g), &b)) in rgb.chunks_exact_mut(3).zip(r_p.iter().zip(g_p.iter()).zip(b_p.iter())) {
-            dst[0] = ((r.clamp(-1.0, 1.0) * 0.5 + 0.5) * 255.0 + 0.5) as u8;
-            dst[1] = ((g.clamp(-1.0, 1.0) * 0.5 + 0.5) * 255.0 + 0.5) as u8;
-            dst[2] = ((b.clamp(-1.0, 1.0) * 0.5 + 0.5) * 255.0 + 0.5) as u8;
-        }
-        Ok((rgb, w, h))
+        Ok((host, w, h))
     }
+}
+
+fn chw_to_rgb(host: &[f32], w: usize, h: usize) -> Vec<u8> {
+    let hw = w * h;
+    let mut rgb = vec![0u8; hw * 3];
+    let r_p = &host[0..hw];
+    let g_p = &host[hw..2 * hw];
+    let b_p = &host[2 * hw..3 * hw];
+    for (dst, ((&r, &g), &b)) in rgb.chunks_exact_mut(3).zip(r_p.iter().zip(g_p.iter()).zip(b_p.iter())) {
+        dst[0] = ((r.clamp(-1.0, 1.0) * 0.5 + 0.5) * 255.0 + 0.5) as u8;
+        dst[1] = ((g.clamp(-1.0, 1.0) * 0.5 + 0.5) * 255.0 + 0.5) as u8;
+        dst[2] = ((b.clamp(-1.0, 1.0) * 0.5 + 0.5) * 255.0 + 0.5) as u8;
+    }
+    rgb
 }

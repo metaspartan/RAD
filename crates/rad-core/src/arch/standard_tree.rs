@@ -721,7 +721,7 @@ impl StandardLlm {
                         n_embd_i,
                         b as i32,
                         h.block_size as i32,
-                        1,
+                        h.inv_mode(),
                         0,
                         0,
                         0,
@@ -782,7 +782,7 @@ impl StandardLlm {
             #[cfg(target_os = "macos")]
             if b <= 32 && attn_rot_in && attn_fuse_q8 == 0 && (n_embd & 1023) == 0 && n_embd <= 8192 {
                 if let Some(ref h) = self.hadamard {
-                    if h.block_size == 1024 {
+                    if h.block_size == 1024 && !h.signs_after {
                         let wn = if matches!(layer.attn, StdAttn::Gdn(_)) { 1 } else { 0 };
                         unsafe {
                             ops_ext::rad_llm_post_res_rmsnorm_fwht(
@@ -852,7 +852,7 @@ impl StandardLlm {
                             n_embd_i,
                             b as i32,
                             h.block_size as i32,
-                            0,
+                            h.fwd_mode(),
                             0,
                             0,
                             0,
@@ -921,7 +921,7 @@ impl StandardLlm {
                                     sc.out_proj.n_in as i32,
                                     b as i32,
                                     h.block_size as i32,
-                                    0,
+                                    h.fwd_mode(),
                                     0,
                                     0,
                                     0,
@@ -1016,7 +1016,7 @@ impl StandardLlm {
                                     gdn.wo.n_in as i32,
                                     b as i32,
                                     h.block_size as i32,
-                                    0,
+                                    h.fwd_mode(),
                                     gdn.head_dim as i32,
                                     gdn.n_k_heads as i32,
                                     rep as i32,
@@ -1224,7 +1224,7 @@ impl StandardLlm {
                             #[cfg(target_os = "macos")]
                             if gqa.rot_o && (gqa.wo.n_in & 1023) == 0 && gqa.wo.n_in == self.cfg.n_head * self.cfg.head_dim {
                                 if let Some(ref h) = self.hadamard {
-                                    if h.block_size == 1024 {
+                                    if h.block_size == 1024 && !h.signs_after {
                                         ops_ext::rad_llm_elem_gate_mul_fwht(
                                             s,
                                             self.attn_out.ptr as *const f32,
@@ -1271,7 +1271,7 @@ impl StandardLlm {
                                     gqa.wo.n_in as i32,
                                     b as i32,
                                     h.block_size as i32,
-                                    0,
+                                    h.fwd_mode(),
                                     0,
                                     0,
                                     0,
@@ -1300,7 +1300,7 @@ impl StandardLlm {
             #[cfg(target_os = "macos")]
             if b <= 32 && ffn_rot_in && ffn_fuse_q8 == 0 && (n_embd & 1023) == 0 && n_embd <= 8192 {
                 if let Some(ref h) = self.hadamard {
-                    if h.block_size == 1024 {
+                    if h.block_size == 1024 && !h.signs_after {
                         unsafe {
                             ops_ext::rad_llm_post_res_rmsnorm_fwht(
                                 s,
@@ -1362,7 +1362,7 @@ impl StandardLlm {
                                     n_embd_i,
                                     b as i32,
                                     h.block_size as i32,
-                                    0,
+                                    h.fwd_mode(),
                                     0,
                                     0,
                                     0,
@@ -1528,7 +1528,7 @@ impl StandardLlm {
                         n_embd_i,
                         b as i32,
                         h.block_size as i32,
-                        0,
+                        h.fwd_mode(),
                         0,
                         0,
                         0,

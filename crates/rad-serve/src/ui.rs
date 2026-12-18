@@ -2291,6 +2291,8 @@ pub(crate) fn build_ui_router(state: Arc<AppState>) -> Router {
         .route("/v1/3d/view/:id", get(view_3d_mesh))
         .route("/v1/audio/speech", post(openai_audio_speech))
         .route("/v1/audio/generations", post(openai_audio_generations))
+        .route("/v1/realtime", get(crate::realtime_api::openai_realtime_ws))
+        .route("/api/ui/realtime", get(crate::realtime_api::openai_realtime_ws))
         .route("/view", get(comfy_view))
         .layer(axum::extract::DefaultBodyLimit::max(64 * 1024 * 1024))
         .layer(middleware::from_fn_with_state(mw_state, ui_no_auth_mw))

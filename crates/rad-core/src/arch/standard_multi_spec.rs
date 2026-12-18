@@ -531,7 +531,7 @@ impl StandardLlm {
         unsafe {
             if self.inv_embd {
                 if let Some(ref h) = self.hadamard {
-                    ops_ext::rad_llm_fwht(s, self.cur.ptr as *const f32, h.signs_ptr(n_embd), self.cur.ptr as *mut f32, n_embd_i, b as i32, h.block_size as i32, 1, 0, 0, 0);
+                    ops_ext::rad_llm_fwht(s, self.cur.ptr as *const f32, h.signs_ptr(n_embd), self.cur.ptr as *mut f32, n_embd_i, b as i32, h.block_size as i32, h.inv_mode(), 0, 0, 0);
                 }
             }
         }
@@ -620,7 +620,7 @@ impl StandardLlm {
             }
             let attn_x_ptr = if attn_rot_in {
                 if let Some(ref h) = self.hadamard {
-                    unsafe { ops_ext::rad_llm_fwht(s, self.norm_buf.ptr as *const f32, h.signs_ptr(n_embd), self.rot_buf.ptr as *mut f32, n_embd_i, b as i32, h.block_size as i32, 0, 0, 0, 0); }
+                    unsafe { ops_ext::rad_llm_fwht(s, self.norm_buf.ptr as *const f32, h.signs_ptr(n_embd), self.rot_buf.ptr as *mut f32, n_embd_i, b as i32, h.block_size as i32, h.fwd_mode(), 0, 0, 0); }
                     self.rot_buf.ptr as *const f32
                 } else {
                     self.norm_buf.ptr as *const f32
@@ -779,7 +779,7 @@ impl StandardLlm {
                     let wo_in = if gdn.rot_o {
                         if let Some(ref h) = self.hadamard {
                             let rep = if h.gdn_v_grouped { gdn.n_v_heads / gdn.n_k_heads.max(1) } else { 1 };
-                            unsafe { ops_ext::rad_llm_fwht(s, self.attn_out.ptr as *const f32, h.signs_ptr(gdn.wo.n_in), self.rot_buf.ptr as *mut f32, gdn.wo.n_in as i32, b as i32, h.block_size as i32, 0, gdn.head_dim as i32, gdn.n_k_heads as i32, rep as i32); }
+                            unsafe { ops_ext::rad_llm_fwht(s, self.attn_out.ptr as *const f32, h.signs_ptr(gdn.wo.n_in), self.rot_buf.ptr as *mut f32, gdn.wo.n_in as i32, b as i32, h.block_size as i32, h.fwd_mode(), gdn.head_dim as i32, gdn.n_k_heads as i32, rep as i32); }
                             self.rot_buf.ptr as *const f32
                         } else {
                             self.attn_out.ptr as *const f32
@@ -990,7 +990,7 @@ impl StandardLlm {
                     }
                     let wo_in = if gqa.rot_o {
                         if let Some(ref h) = self.hadamard {
-                            unsafe { ops_ext::rad_llm_fwht(s, self.attn_out.ptr as *const f32, h.signs_ptr(gqa.wo.n_in), self.rot_buf.ptr as *mut f32, gqa.wo.n_in as i32, b as i32, h.block_size as i32, 0, 0, 0, 0); }
+                            unsafe { ops_ext::rad_llm_fwht(s, self.attn_out.ptr as *const f32, h.signs_ptr(gqa.wo.n_in), self.rot_buf.ptr as *mut f32, gqa.wo.n_in as i32, b as i32, h.block_size as i32, h.fwd_mode(), 0, 0, 0); }
                             self.rot_buf.ptr as *const f32
                         } else {
                             self.attn_out.ptr as *const f32
@@ -1018,7 +1018,7 @@ impl StandardLlm {
                 StdFfn::Dense(mlp) => {
                     let ffn_x_ptr = if mlp.rot_in {
                         if let Some(ref h) = self.hadamard {
-                            unsafe { ops_ext::rad_llm_fwht(s, self.norm_buf.ptr as *const f32, h.signs_ptr(n_embd), self.rot_buf.ptr as *mut f32, n_embd_i, b as i32, h.block_size as i32, 0, 0, 0, 0); }
+                            unsafe { ops_ext::rad_llm_fwht(s, self.norm_buf.ptr as *const f32, h.signs_ptr(n_embd), self.rot_buf.ptr as *mut f32, n_embd_i, b as i32, h.block_size as i32, h.fwd_mode(), 0, 0, 0); }
                             self.rot_buf.ptr as *const f32
                         } else {
                             self.norm_buf.ptr as *const f32
@@ -1109,7 +1109,7 @@ impl StandardLlm {
         };
         let head_x_ptr = if self.rot_lm_head {
             if let Some(ref h) = self.hadamard {
-                unsafe { ops_ext::rad_llm_fwht(s, base_head_ptr, h.signs_ptr(n_embd), self.rot_buf.ptr as *mut f32, n_embd_i, b as i32, h.block_size as i32, 0, 0, 0, 0); }
+                unsafe { ops_ext::rad_llm_fwht(s, base_head_ptr, h.signs_ptr(n_embd), self.rot_buf.ptr as *mut f32, n_embd_i, b as i32, h.block_size as i32, h.fwd_mode(), 0, 0, 0); }
                 self.rot_buf.ptr as *const f32
             } else {
                 base_head_ptr
@@ -1481,7 +1481,7 @@ impl StandardLlm {
         unsafe {
             if self.inv_embd {
                 if let Some(ref h) = self.hadamard {
-                    ops_ext::rad_llm_fwht(s, self.cur.ptr as *const f32, h.signs_ptr(n_embd), self.cur.ptr as *mut f32, n_embd_i, b as i32, h.block_size as i32, 1, 0, 0, 0);
+                    ops_ext::rad_llm_fwht(s, self.cur.ptr as *const f32, h.signs_ptr(n_embd), self.cur.ptr as *mut f32, n_embd_i, b as i32, h.block_size as i32, h.inv_mode(), 0, 0, 0);
                 }
             }
         }
@@ -1561,7 +1561,7 @@ impl StandardLlm {
             }
             let attn_x_ptr = if attn_rot_in {
                 if let Some(ref h) = self.hadamard {
-                    unsafe { ops_ext::rad_llm_fwht(s, self.norm_buf.ptr as *const f32, h.signs_ptr(n_embd), self.rot_buf.ptr as *mut f32, n_embd_i, b as i32, h.block_size as i32, 0, 0, 0, 0); }
+                    unsafe { ops_ext::rad_llm_fwht(s, self.norm_buf.ptr as *const f32, h.signs_ptr(n_embd), self.rot_buf.ptr as *mut f32, n_embd_i, b as i32, h.block_size as i32, h.fwd_mode(), 0, 0, 0); }
                     self.rot_buf.ptr as *const f32
                 } else {
                     self.norm_buf.ptr as *const f32
@@ -1667,7 +1667,7 @@ impl StandardLlm {
                     let wo_in = if gdn.rot_o {
                         if let Some(ref h) = self.hadamard {
                             let rep = if h.gdn_v_grouped { gdn.n_v_heads / gdn.n_k_heads.max(1) } else { 1 };
-                            unsafe { ops_ext::rad_llm_fwht(s, self.attn_out.ptr as *const f32, h.signs_ptr(gdn.wo.n_in), self.rot_buf.ptr as *mut f32, gdn.wo.n_in as i32, b as i32, h.block_size as i32, 0, gdn.head_dim as i32, gdn.n_k_heads as i32, rep as i32); }
+                            unsafe { ops_ext::rad_llm_fwht(s, self.attn_out.ptr as *const f32, h.signs_ptr(gdn.wo.n_in), self.rot_buf.ptr as *mut f32, gdn.wo.n_in as i32, b as i32, h.block_size as i32, h.fwd_mode(), gdn.head_dim as i32, gdn.n_k_heads as i32, rep as i32); }
                             self.rot_buf.ptr as *const f32
                         } else {
                             self.attn_out.ptr as *const f32
@@ -1850,7 +1850,7 @@ impl StandardLlm {
                     }
                     let wo_in = if gqa.rot_o {
                         if let Some(ref h) = self.hadamard {
-                            unsafe { ops_ext::rad_llm_fwht(s, self.attn_out.ptr as *const f32, h.signs_ptr(gqa.wo.n_in), self.rot_buf.ptr as *mut f32, gqa.wo.n_in as i32, b as i32, h.block_size as i32, 0, 0, 0, 0); }
+                            unsafe { ops_ext::rad_llm_fwht(s, self.attn_out.ptr as *const f32, h.signs_ptr(gqa.wo.n_in), self.rot_buf.ptr as *mut f32, gqa.wo.n_in as i32, b as i32, h.block_size as i32, h.fwd_mode(), 0, 0, 0); }
                             self.rot_buf.ptr as *const f32
                         } else {
                             self.attn_out.ptr as *const f32
@@ -1884,7 +1884,7 @@ impl StandardLlm {
                 StdFfn::Dense(mlp) => {
                     let ffn_x_ptr = if mlp.rot_in {
                         if let Some(ref h) = self.hadamard {
-                            unsafe { ops_ext::rad_llm_fwht(s, self.norm_buf.ptr as *const f32, h.signs_ptr(n_embd), self.rot_buf.ptr as *mut f32, n_embd_i, b as i32, h.block_size as i32, 0, 0, 0, 0); }
+                            unsafe { ops_ext::rad_llm_fwht(s, self.norm_buf.ptr as *const f32, h.signs_ptr(n_embd), self.rot_buf.ptr as *mut f32, n_embd_i, b as i32, h.block_size as i32, h.fwd_mode(), 0, 0, 0); }
                             self.rot_buf.ptr as *const f32
                         } else {
                             self.norm_buf.ptr as *const f32
@@ -2002,7 +2002,7 @@ impl StandardLlm {
         };
         let head_x_ptr = if self.rot_lm_head {
             if let Some(ref h) = self.hadamard {
-                unsafe { ops_ext::rad_llm_fwht(s, base_head_ptr, h.signs_ptr(n_embd), self.rot_buf.ptr as *mut f32, n_embd_i, n_users as i32, h.block_size as i32, 0, 0, 0, 0); }
+                unsafe { ops_ext::rad_llm_fwht(s, base_head_ptr, h.signs_ptr(n_embd), self.rot_buf.ptr as *mut f32, n_embd_i, n_users as i32, h.block_size as i32, h.fwd_mode(), 0, 0, 0); }
                 self.rot_buf.ptr as *const f32
             } else {
                 base_head_ptr

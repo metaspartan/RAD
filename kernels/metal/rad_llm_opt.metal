@@ -346,7 +346,7 @@ kernel void mtl_rad_llm_fwht(
     if (bs == 1024) {
         int base_i = int(tid) * 4;
         float4 v;
-        if (rep > 1 && p.inverse == 0) {
+        if (rep > 1 && p.inverse != 1) {
             int col = col0 + base_i;
             int head_g = col / stride_hd;
             int d = col - head_g * stride_hd;
@@ -400,7 +400,7 @@ kernel void mtl_rad_llm_fwht(
     for (int i = int(tid); i < bs; i += 256) {
         int col = col0 + i;
         int src_col = col;
-        if (rep > 1 && p.inverse == 0) {
+        if (rep > 1 && p.inverse != 1) {
             int head_g = col / stride_hd;
             int d = col - head_g * stride_hd;
             int hk = head_g / rep;

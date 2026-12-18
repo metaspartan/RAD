@@ -1,7 +1,7 @@
 use anyhow::Result;
 use rad_hip::{DevBuf, HipStream};
 use std::path::Path;
-use crate::arch::config::LlmConfig;
+use crate::arch::config::{ActKind, LlmConfig};
 use crate::arch::dsv41::{self, Dsv41Attn, Dsv41EngramState, Dsv41MhcState};
 use crate::arch::gdn::{self, GdnAttn, HadamardCtx};
 use crate::arch::mla::{self, MlaAttn};
@@ -223,8 +223,10 @@ pub(super) fn load_moe_ffn(
         let p = format!("{lp}{li}");
         let moe_p = if src.has_tensor(&format!("{p}.block_sparse_moe.gate.weight")) {
             format!("{p}.block_sparse_moe")
-        } else if src.has_tensor(&format!("{p}.feed_forward.router.weight")) {
+        } else if src.has_tensor(&format!("{p}.feed_forward.router.weight")) || src.has_tensor(&format!("{p}.feed_forward.gate.weight")) {
             format!("{p}.feed_forward")
+        } else if src.has_tensor(&format!("{p}.ffn.gate.weight")) || src.has_tensor(&format!("{p}.ffn.router.weight")) {
+            format!("{p}.ffn")
         } else {
             format!("{p}.mlp")
         };
@@ -240,6 +242,7 @@ pub(super) fn load_moe_ffn(
             .first_existing(&[
                 &format!("{moe_p}.gate.e_score_correction_bias"),
                 &format!("{moe_p}.router.e_score_correction_bias"),
+                &format!("{p}.router_biases"),
             ])
             .and_then(|n| src.load_f32(n).ok());
         let mut experts = Vec::with_capacity(cfg.n_expert);
@@ -250,11 +253,24 @@ pub(super) fn load_moe_ffn(
                 &[],
                 lin_fmt,
             )?;
-            let w_up = src.load_linear_first_of(
-                &[&format!("{ep}.up_proj.weight"), &format!("{ep}.w3.weight")],
-                &[],
-                lin_fmt,
-            )?;
+            let w_up = if cfg.act_kind == ActKind::SquaredReluClamped
+                && src.first_existing(&[&format!("{ep}.up_proj.weight"), &format!("{ep}.w3.weight")]).is_none()
+            {
+                GpuLinear {
+                    w: dev_alloc(16)?,
+                    bias: None,
+                    fmt: LinearFormat::F32,
+                    n_out: w_gate.n_out,
+                    n_in: w_gate.n_in,
+                    lora: Vec::new(),
+                }
+            } else {
+                src.load_linear_first_of(
+                    &[&format!("{ep}.up_proj.weight"), &format!("{ep}.w3.weight")],
+                    &[],
+                    lin_fmt,
+                )?
+            };
             let w_down = src.load_linear_first_of(
                 &[&format!("{ep}.down_proj.weight"), &format!("{ep}.w2.weight")],
                 &[],
@@ -266,14 +282,32 @@ pub(super) fn load_moe_ffn(
             Some(format!("{moe_p}.shared_expert"))
         } else if src.has_tensor(&format!("{moe_p}.shared_experts.gate_proj.weight")) || src.has_tensor(&format!("{moe_p}.shared_experts.w1.weight")) {
             Some(format!("{moe_p}.shared_experts"))
+        } else if src.has_tensor(&format!("{p}.shared_experts.w1.weight")) {
+            Some(format!("{p}.shared_experts"))
         } else {
             None
         };
         let shared = if let Some(sp) = sh_p {
+            let w_gate = src.load_linear_first_of(&[&format!("{sp}.gate_proj.weight"), &format!("{sp}.w1.weight")], &[], lin_fmt)?;
+            let w_up = if cfg.act_kind == ActKind::SquaredReluClamped
+                && src.first_existing(&[&format!("{sp}.up_proj.weight"), &format!("{sp}.w3.weight")]).is_none()
+            {
+                GpuLinear {
+                    w: dev_alloc(16)?,
+                    bias: None,
+                    fmt: LinearFormat::F32,
+                    n_out: w_gate.n_out,
+                    n_in: w_gate.n_in,
+                    lora: Vec::new(),
+                }
+            } else {
+                src.load_linear_first_of(&[&format!("{sp}.up_proj.weight"), &format!("{sp}.w3.weight")], &[], lin_fmt)?
+            };
+            let w_down = src.load_linear_first_of(&[&format!("{sp}.down_proj.weight"), &format!("{sp}.w2.weight")], &[], lin_fmt)?;
             Some(DenseMlp {
-                w_gate: src.load_linear_first_of(&[&format!("{sp}.gate_proj.weight"), &format!("{sp}.w1.weight")], &[], lin_fmt)?,
-                w_up: src.load_linear_first_of(&[&format!("{sp}.up_proj.weight"), &format!("{sp}.w3.weight")], &[], lin_fmt)?,
-                w_down: src.load_linear_first_of(&[&format!("{sp}.down_proj.weight"), &format!("{sp}.w2.weight")], &[], lin_fmt)?,
+                w_gate,
+                w_up,
+                w_down,
                 rot_in: false,
                 rot_down: false,
             })
@@ -380,6 +414,7 @@ impl StandardLlm {
                 &emb_pref,
                 "model.embed_tokens.weight",
                 "embed_tokens.weight",
+                "tok_embeddings.weight",
             ])
             .ok_or_else(|| anyhow::anyhow!("missing token embedding weight"))?;
         let mut free_vram_emb: usize = 0;
@@ -571,7 +606,7 @@ impl StandardLlm {
                 let p = format!("{lp}{i}");
                 let is_hc_layer = src.has_tensor(&format!("{p}.attn_hyper_connection.hc_norm.weight"));
                 let has_pre_ff = src.has_tensor(&format!("{p}.pre_feedforward_layernorm.weight"));
-                let has_op_norm = src.has_tensor(&format!("{p}.operator_norm.weight"));
+                let has_op_norm = src.has_tensor(&format!("{p}.operator_norm.weight")) || src.has_tensor(&format!("{p}.attention_norm.weight"));
                 let (post_attn_norm, ffn_norm) = if is_hc_layer {
                     (None, crate::weights::upload_f32(&vec![1.0f32; cfg.n_embd])?)
                 } else if has_op_norm {
@@ -605,26 +640,65 @@ impl StandardLlm {
                 } else if is_moe
                     && (src.has_tensor(&format!("{p}.mlp.gate.weight"))
                         || src.has_tensor(&format!("{p}.block_sparse_moe.gate.weight"))
-                        || src.has_tensor(&format!("{p}.feed_forward.router.weight")))
+                        || src.has_tensor(&format!("{p}.feed_forward.router.weight"))
+                        || src.has_tensor(&format!("{p}.feed_forward.gate.weight"))
+                        || src.has_tensor(&format!("{p}.ffn.gate.weight"))
+                        || src.has_tensor(&format!("{p}.ffn.router.weight")))
                 {
                     StdFfn::Moe(load_moe_ffn(&src, &cfg, i, false, lin_fmt)?)
                 } else {
+                    let w_gate = src.load_linear_first_of(
+                        &[
+                            &format!("{p}.mlp.gate_proj.weight"),
+                            &format!("{p}.feed_forward.w1.weight"),
+                            &format!("{p}.ffn.ffn.w1.weight"),
+                            &format!("{p}.ffn.w1.weight"),
+                        ],
+                        &[],
+                        lin_fmt,
+                    )?;
+                    let w_up = if cfg.act_kind == ActKind::SquaredReluClamped
+                        && src
+                            .first_existing(&[
+                                &format!("{p}.mlp.up_proj.weight"),
+                                &format!("{p}.feed_forward.w3.weight"),
+                                &format!("{p}.ffn.ffn.w3.weight"),
+                            ])
+                            .is_none()
+                    {
+                        GpuLinear {
+                            w: dev_alloc(16)?,
+                            bias: None,
+                            fmt: LinearFormat::F32,
+                            n_out: w_gate.n_out,
+                            n_in: w_gate.n_in,
+                            lora: Vec::new(),
+                        }
+                    } else {
+                        src.load_linear_first_of(
+                            &[
+                                &format!("{p}.mlp.up_proj.weight"),
+                                &format!("{p}.feed_forward.w3.weight"),
+                                &format!("{p}.ffn.ffn.w3.weight"),
+                            ],
+                            &[],
+                            lin_fmt,
+                        )?
+                    };
+                    let w_down = src.load_linear_first_of(
+                        &[
+                            &format!("{p}.mlp.down_proj.weight"),
+                            &format!("{p}.feed_forward.w2.weight"),
+                            &format!("{p}.ffn.ffn.w2.weight"),
+                            &format!("{p}.ffn.w2.weight"),
+                        ],
+                        &[],
+                        lin_fmt,
+                    )?;
                     StdFfn::Dense(DenseMlp {
-                        w_gate: src.load_linear_first_of(
-                            &[&format!("{p}.mlp.gate_proj.weight"), &format!("{p}.feed_forward.w1.weight")],
-                            &[],
-                            lin_fmt,
-                        )?,
-                        w_up: src.load_linear_first_of(
-                            &[&format!("{p}.mlp.up_proj.weight"), &format!("{p}.feed_forward.w3.weight")],
-                            &[],
-                            lin_fmt,
-                        )?,
-                        w_down: src.load_linear_first_of(
-                            &[&format!("{p}.mlp.down_proj.weight"), &format!("{p}.feed_forward.w2.weight")],
-                            &[],
-                            lin_fmt,
-                        )?,
+                        w_gate,
+                        w_up,
+                        w_down,
                         rot_in: false,
                         rot_down: false,
                     })
@@ -651,13 +725,29 @@ impl StandardLlm {
                     } else {
                         None
                     };
-                    let wq = src.load_linear_gpu(&format!("{p}.self_attn.q_proj.weight"), Some(&format!("{p}.self_attn.q_proj.bias")), gqa_fmt)?;
+                    let wq = src.load_linear_first_of(
+                        &[&format!("{p}.self_attn.q_proj.weight"), &format!("{p}.attention.wq.weight")],
+                        &[&format!("{p}.self_attn.q_proj.bias")],
+                        gqa_fmt,
+                    )?;
                     let q_has_gate = wq.n_out == cfg.n_head * cfg.head_dim * 2;
                     StdAttn::Gqa(GqaAttn {
                         wq,
-                        wk: src.load_linear_gpu(&format!("{p}.self_attn.k_proj.weight"), Some(&format!("{p}.self_attn.k_proj.bias")), gqa_fmt)?,
-                        wv: src.load_linear_gpu(&format!("{p}.self_attn.v_proj.weight"), Some(&format!("{p}.self_attn.v_proj.bias")), gqa_fmt)?,
-                        wo: src.load_linear_gpu(&format!("{p}.self_attn.o_proj.weight"), Some(&format!("{p}.self_attn.o_proj.bias")), gqa_fmt)?,
+                        wk: src.load_linear_first_of(
+                            &[&format!("{p}.self_attn.k_proj.weight"), &format!("{p}.attention.wk.weight")],
+                            &[&format!("{p}.self_attn.k_proj.bias")],
+                            gqa_fmt,
+                        )?,
+                        wv: src.load_linear_first_of(
+                            &[&format!("{p}.self_attn.v_proj.weight"), &format!("{p}.attention.wv.weight")],
+                            &[&format!("{p}.self_attn.v_proj.bias")],
+                            gqa_fmt,
+                        )?,
+                        wo: src.load_linear_first_of(
+                            &[&format!("{p}.self_attn.o_proj.weight"), &format!("{p}.attention.wo.weight")],
+                            &[&format!("{p}.self_attn.o_proj.bias")],
+                            gqa_fmt,
+                        )?,
                         attn_gate,
                         q_has_gate,
                         rot_in: false,
@@ -671,6 +761,7 @@ impl StandardLlm {
                         src.load_f32_dev_first(&[
                             &format!("{p}.input_layernorm.weight"),
                             &format!("{p}.operator_norm.weight"),
+                            &format!("{p}.attention_norm.weight"),
                         ])?
                     },
                     attn,
@@ -1247,6 +1338,7 @@ impl StandardLlm {
             }
         }
         if b == 1
+            && act_i != 4
             && !mlp.rot_down
             && mlp.w_gate.fmt == LinearFormat::Q4_0
             && mlp.w_up.fmt == LinearFormat::Q4_0
@@ -1276,6 +1368,7 @@ impl StandardLlm {
         let min_gu_b = if mlp.w_gate.fmt == LinearFormat::Q8_0 { 1 } else { 2 };
         if b >= min_gu_b
             && b <= max_gu_b
+            && act_i != 4
             && !mlp.rot_down
             && matches!(mlp.w_gate.fmt, LinearFormat::Q4_0 | LinearFormat::Q8_0)
             && mlp.w_gate.fmt == mlp.w_up.fmt
@@ -1296,6 +1389,7 @@ impl StandardLlm {
             }
         }
         if b == 1
+            && act_i != 4
             && mlp.w_gate.fmt == LinearFormat::Q2_0
             && mlp.w_up.fmt == LinearFormat::Q2_0
             && mlp.w_gate.bias.is_none()
@@ -1326,7 +1420,7 @@ impl StandardLlm {
                             mlp.w_down.n_in as i32,
                             1,
                             h.block_size as i32,
-                            0,
+                            h.fwd_mode(),
                             0,
                             0,
                             0,
@@ -1343,25 +1437,27 @@ impl StandardLlm {
             return Ok(());
         }
         let mut gu_pair_done = false;
-        if !cfg!(target_os = "macos") && b >= 17 && b <= 64 && mlp.w_gate.fmt == LinearFormat::Q8_0 && mlp.w_up.fmt == LinearFormat::Q8_0 && mlp.w_gate.bias.is_none() && mlp.w_up.bias.is_none() && (mlp.w_gate.n_out & 63) == 0 && (mlp.w_gate.n_in & 63) == 0 {
+        if act_i != 4 && !cfg!(target_os = "macos") && b >= 17 && b <= 64 && mlp.w_gate.fmt == LinearFormat::Q8_0 && mlp.w_up.fmt == LinearFormat::Q8_0 && mlp.w_gate.bias.is_none() && mlp.w_up.bias.is_none() && (mlp.w_gate.n_out & 63) == 0 && (mlp.w_gate.n_in & 63) == 0 {
             gu_pair_done = unsafe { ops_ext::rad_llm_pair_q4_b14(s, mlp.w_gate.w.ptr as *const u8, mlp.w_up.w.ptr as *const u8, x_q8, gate_buf, up_buf, n_ff, n_ff, -(mlp.w_gate.n_in as i32), b as i32) == 0 };
         }
         if !gu_pair_done {
             #[cfg(target_os = "macos")]
-            if b >= 512 && !mlp.rot_down && act_i != 2 && (n_ff & 255) == 0 && n_ff <= 4096 {
+            if b >= 512 && !mlp.rot_down && act_i != 2 && act_i != 4 && (n_ff & 255) == 0 && n_ff <= 4096 {
                 unsafe { ops_ext::rad_mtl_expect_f16_out(gate_buf as *const core::ffi::c_void); }
             }
             mlp.w_gate.matmul_prequant(s, x_q8, x_f32, gate_buf, b)?;
-            #[cfg(target_os = "macos")]
-            if b >= 512 && !mlp.rot_down && act_i != 2 && (n_ff & 255) == 0 && n_ff <= 4096 {
-                unsafe { ops_ext::rad_mtl_expect_f16_out(up_buf as *const core::ffi::c_void); }
+            if act_i != 4 {
+                #[cfg(target_os = "macos")]
+                if b >= 512 && !mlp.rot_down && act_i != 2 && (n_ff & 255) == 0 && n_ff <= 4096 {
+                    unsafe { ops_ext::rad_mtl_expect_f16_out(up_buf as *const core::ffi::c_void); }
+                }
+                mlp.w_up.matmul_prequant(s, x_q8, x_f32, up_buf, b)?;
             }
-            mlp.w_up.matmul_prequant(s, x_q8, x_f32, up_buf, b)?;
         }
         #[cfg(target_os = "macos")]
         if mlp.rot_down && (n_ff & 1023) == 0 {
             if let Some(h) = hadamard {
-                if h.block_size == 1024 {
+                if h.block_size == 1024 && !h.signs_after {
                     unsafe { ops_ext::rad_llm_act_mul_fwht(s, gate_buf, up_buf, h.signs_ptr(mlp.w_down.n_in), rot_buf, n_ff, b as i32, act_i); }
                     mlp.w_down.matmul(s, rot_buf, xq_scratch, out_f32, b)?;
                     return Ok(());
@@ -1400,7 +1496,7 @@ impl StandardLlm {
                         mlp.w_down.n_in as i32,
                         b as i32,
                         h.block_size as i32,
-                        0,
+                        h.fwd_mode(),
                         0,
                         0,
                         0,
@@ -1565,7 +1661,7 @@ impl StandardLlm {
                 }
                 if self.inv_embd {
                     if let Some(ref h) = self.hadamard {
-                        ops_ext::rad_llm_fwht(s, self.cur.ptr as *const f32, h.signs_ptr(self.cfg.n_embd), self.cur.ptr as *mut f32, n_embd, b as i32, h.block_size as i32, 1, 0, 0, 0);
+                        ops_ext::rad_llm_fwht(s, self.cur.ptr as *const f32, h.signs_ptr(self.cfg.n_embd), self.cur.ptr as *mut f32, n_embd, b as i32, h.block_size as i32, h.inv_mode(), 0, 0, 0);
                     }
                 }
             }
@@ -1735,7 +1831,7 @@ impl StandardLlm {
                 #[cfg(target_os = "macos")]
                 if b <= 32 && attn_rot_in && attn_fuse_q8 == 0 && (n_embd & 1023) == 0 && n_embd <= 8192 {
                     if let Some(ref h) = self.hadamard {
-                        if h.block_size == 1024 {
+                        if h.block_size == 1024 && !h.signs_after {
                             let wn = if matches!(layer.attn, StdAttn::Gdn(_)) { 1 } else { 0 };
                             unsafe { ops_ext::rad_llm_post_res_rmsnorm_fwht(s, self.cur.ptr as *mut f32, delta_ptr, post_ptr, layer.attn_norm.ptr as *const f32, h.signs_ptr(self.cfg.n_embd), self.norm_buf.ptr as *mut f32, self.rot_buf.ptr as *mut f32, n_embd, b as i32, self.cfg.rms_eps, self.cfg.norm_weight_offset, wn); }
                             attn_rot_done = true;
@@ -1767,7 +1863,7 @@ impl StandardLlm {
                     self.rot_buf.ptr as *const f32
                 } else if attn_rot_in {
                     if let Some(ref h) = self.hadamard {
-                        unsafe { ops_ext::rad_llm_fwht(s, self.norm_buf.ptr as *const f32, h.signs_ptr(self.cfg.n_embd), self.rot_buf.ptr as *mut f32, n_embd, b as i32, h.block_size as i32, 0, 0, 0, 0); }
+                        unsafe { ops_ext::rad_llm_fwht(s, self.norm_buf.ptr as *const f32, h.signs_ptr(self.cfg.n_embd), self.rot_buf.ptr as *mut f32, n_embd, b as i32, h.block_size as i32, h.fwd_mode(), 0, 0, 0); }
                         self.rot_buf.ptr as *const f32
                     } else {
                         self.norm_buf.ptr as *const f32
@@ -1827,7 +1923,7 @@ impl StandardLlm {
                                         sc.out_proj.n_in as i32,
                                         b as i32,
                                         h.block_size as i32,
-                                        0,
+                                        h.fwd_mode(),
                                         0,
                                         0,
                                         0,
@@ -1912,7 +2008,7 @@ impl StandardLlm {
                         #[cfg(target_os = "macos")]
                         if gdn.rot_o && gdn.head_dim == 128 && (gdn.n_v_heads & 7) == 0 {
                             if let Some(ref h) = self.hadamard {
-                                if h.block_size == 1024 {
+                                if h.block_size == 1024 && !h.signs_after {
                                     let rep = if h.gdn_v_grouped { gdn.n_v_heads / gdn.n_k_heads.max(1) } else { 1 };
                                     unsafe { ops_ext::rad_llm_gdn_recur_norm_gate_fwht(s, self.gdn_qkv_conv_buf.ptr as *const f32, self.gdn_z_buf.ptr as *const f32, self.gdn_alpha_buf.ptr as *const f32, self.gdn_beta_buf.ptr as *const f32, gdn.ssm_a.ptr as *const f32, gdn.ssm_dt.ptr as *const f32, gdn.ssm_norm.ptr as *const f32, s_st, self.attn_out.ptr as *mut f32, h.signs_ptr(gdn.wo.n_in), self.rot_buf.ptr as *mut f32, gdn.n_k_heads as i32, gdn.n_v_heads as i32, gdn.head_dim as i32, b as i32, rep as i32, self.cfg.rms_eps); }
                                     gdn_rot_fused = true;
@@ -1929,7 +2025,7 @@ impl StandardLlm {
                         } else if gdn.rot_o {
                             if let Some(ref h) = self.hadamard {
                                 let rep = if h.gdn_v_grouped { gdn.n_v_heads / gdn.n_k_heads.max(1) } else { 1 };
-                                unsafe { ops_ext::rad_llm_fwht(s, self.attn_out.ptr as *const f32, h.signs_ptr(gdn.wo.n_in), self.rot_buf.ptr as *mut f32, gdn.wo.n_in as i32, b as i32, h.block_size as i32, 0, gdn.head_dim as i32, gdn.n_k_heads as i32, rep as i32); }
+                                unsafe { ops_ext::rad_llm_fwht(s, self.attn_out.ptr as *const f32, h.signs_ptr(gdn.wo.n_in), self.rot_buf.ptr as *mut f32, gdn.wo.n_in as i32, b as i32, h.block_size as i32, h.fwd_mode(), gdn.head_dim as i32, gdn.n_k_heads as i32, rep as i32); }
                                 self.rot_buf.ptr as *const f32
                             } else {
                                 self.attn_out.ptr as *const f32
@@ -2247,7 +2343,7 @@ impl StandardLlm {
                                 #[cfg(target_os = "macos")]
                                 if gqa.rot_o && (gqa.wo.n_in & 1023) == 0 && gqa.wo.n_in == self.cfg.n_head * self.cfg.head_dim {
                                     if let Some(ref h) = self.hadamard {
-                                        if h.block_size == 1024 {
+                                        if h.block_size == 1024 && !h.signs_after {
                                             ops_ext::rad_llm_elem_gate_mul_fwht(s, self.attn_out.ptr as *const f32, self.head_gate_buf.ptr as *const f32, h.signs_ptr(gqa.wo.n_in), self.rot_buf.ptr as *mut f32, gqa.wo.n_in as i32, b as i32);
                                             gqa_rot_fused = true;
                                         }
@@ -2280,7 +2376,7 @@ impl StandardLlm {
                                         gqa.wo.n_in as i32,
                                         b as i32,
                                         h.block_size as i32,
-                                        0,
+                                        h.fwd_mode(),
                                         0,
                                         0,
                                         0,
@@ -2361,7 +2457,7 @@ impl StandardLlm {
                 #[cfg(target_os = "macos")]
                 if b <= 32 && ffn_rot_in && ffn_fuse_q8 == 0 && (n_embd & 1023) == 0 && n_embd <= 8192 {
                     if let Some(ref h) = self.hadamard {
-                        if h.block_size == 1024 {
+                        if h.block_size == 1024 && !h.signs_after {
                             unsafe { ops_ext::rad_llm_post_res_rmsnorm_fwht(s, self.cur.ptr as *mut f32, self.proj_out.ptr as *const f32, pan_ptr, layer.ffn_norm.ptr as *const f32, h.signs_ptr(self.cfg.n_embd), self.norm_buf.ptr as *mut f32, self.rot_buf.ptr as *mut f32, n_embd, b as i32, self.cfg.rms_eps, self.cfg.norm_weight_offset, 0); }
                             ffn_rot_done = true;
                         }
@@ -2494,7 +2590,7 @@ impl StandardLlm {
                             self.rot_buf.ptr as *const f32
                         } else if mlp.rot_in {
                             if let Some(ref h) = self.hadamard {
-                                unsafe { ops_ext::rad_llm_fwht(s, self.norm_buf.ptr as *const f32, h.signs_ptr(self.cfg.n_embd), self.rot_buf.ptr as *mut f32, n_embd, b as i32, h.block_size as i32, 0, 0, 0, 0); }
+                                unsafe { ops_ext::rad_llm_fwht(s, self.norm_buf.ptr as *const f32, h.signs_ptr(self.cfg.n_embd), self.rot_buf.ptr as *mut f32, n_embd, b as i32, h.block_size as i32, h.fwd_mode(), 0, 0, 0); }
                                 self.rot_buf.ptr as *const f32
                             } else {
                                 self.norm_buf.ptr as *const f32

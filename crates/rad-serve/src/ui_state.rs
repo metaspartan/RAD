@@ -2391,14 +2391,19 @@ impl UiTelemetry {
                     || lower.contains("heartmula")
                     || lower.contains("diffrhythm")
                     || lower.contains("magenta")
+                    || lower.contains("mrt3")
+                    || lower.contains("haru")
+                    || lower.contains("sophon")
                     || lower.contains("drama")
                     || lower.contains("vibevoice")
                     || p.join("audiovae.pth").is_file()
+                    || (p.join("thinker").is_dir() && p.join("talker").is_dir())
                 {
                     "audio"
                 } else if lower.contains("flux")
                     || lower.contains("z-image")
                     || lower.contains("qwen-image")
+                    || lower.contains("ideogram")
                     || lower.contains("krea")
                     || lower.contains("moss-image")
                     || lower.contains("sensenova")
@@ -2430,9 +2435,9 @@ impl UiTelemetry {
                     "3d"
                 } else if lower.contains("minimax-h3") || lower.contains("wan2") || lower.contains("ltx") {
                     "video"
-                } else if lower.contains("audio") || lower.contains("music") || lower.contains("tts") {
+                } else if lower.contains("audio") || lower.contains("music") || lower.contains("tts") || lower.contains("haru") || lower.contains("sophon") || lower.contains("magenta") {
                     "audio"
-                } else if lower.contains("flux") || lower.contains("z-image") || lower.contains("qwen-image") {
+                } else if lower.contains("flux") || lower.contains("z-image") || lower.contains("qwen-image") || lower.contains("ideogram") {
                     "image"
                 } else if lower.contains("dflash") || lower.contains("dspark") {
                     "drafter"

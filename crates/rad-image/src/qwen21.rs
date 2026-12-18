@@ -292,8 +292,9 @@ impl Qwen21DiT {
 
         let x_ptr = self.buf_states.ptr as *mut f32;
         let norm_ptr = self.buf_norm.ptr as *mut f32;
+        let txt_in_dim = self.cfg.joint_attention_dim;
         unsafe {
-            ops_ext::rad_llm_rmsnorm(s, d_txt_in.ptr as *const f32, self.txt_norm.ptr as *const f32, norm_ptr, dim as i32, txt_len as i32, eps, 1.0);
+            ops_ext::rad_llm_rmsnorm(s, d_txt_in.ptr as *const f32, self.txt_norm.ptr as *const f32, norm_ptr, txt_in_dim as i32, txt_len as i32, eps, 1.0);
         }
         self.txt_in1.matmul(s, norm_ptr, self.buf_xq.ptr, x_ptr, txt_len)?;
         unsafe {

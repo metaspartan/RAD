@@ -256,6 +256,32 @@ pub(crate) fn format_prompt_for_arch_with_tools_effort(
             }
             (out, images, Vec::new())
         }
+        ArchKind::NemoChonk => {
+            let mut out = String::from("<s>");
+            for m in messages {
+                let text = crate::prompt::msg_text_and_images(&m.content, &mut images);
+                match m.role.as_str() {
+                    "system" => {
+                        out.push_str("[SYSTEM_PROMPT]");
+                        out.push_str(&text);
+                        out.push_str("[/SYSTEM_PROMPT]");
+                    }
+                    "user" => {
+                        out.push_str("[INST]");
+                        out.push_str(&text);
+                        out.push_str("[/INST]");
+                    }
+                    "assistant" => {
+                        out.push_str(&text);
+                        out.push_str("</s>");
+                    }
+                    _ => {
+                        out.push_str(&text);
+                    }
+                }
+            }
+            (out, images, Vec::new())
+        }
         ArchKind::Llama | ArchKind::Llama4 | ArchKind::Mistral | ArchKind::Mixtral | ArchKind::DeepSeek | ArchKind::Glm4 | ArchKind::GptOss | ArchKind::Cohere => {
             let mut out = String::from("<|begin_of_text|>");
             for m in messages {

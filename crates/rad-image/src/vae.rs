@@ -275,7 +275,7 @@ pub struct Flux2Vae {
 impl Flux2Vae {
     pub fn load(path: &Path) -> Result<Self> {
         let src = WeightSource::open(path)?;
-        let cfg = VaeConfig::from_dir(src.base_dir());
+        let mut cfg = VaeConfig::from_dir(src.base_dir());
         let bn_mean = if src.has_tensor("bn.running_mean") {
             Some(src.load_f32_dev("bn.running_mean")?)
         } else {
@@ -297,6 +297,9 @@ impl Flux2Vae {
             None
         };
         let dec_conv_in = Conv2dW::load(&src, "decoder.conv_in")?;
+        if dec_conv_in.cin > 0 && dec_conv_in.cin != cfg.latent_channels {
+            cfg.latent_channels = dec_conv_in.cin;
+        }
         let dec_mid_res0 = Resnet2D::load(&src, "decoder.mid_block.resnets.0")?;
         let dec_mid_attn = MidAttn::load(&src, "decoder.mid_block.attentions.0")?;
         let dec_mid_res1 = Resnet2D::load(&src, "decoder.mid_block.resnets.1")?;
