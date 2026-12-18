@@ -1609,6 +1609,8 @@ int rad_rocm_vae_conv2d_w8a8(hipStream_t s, const float* x, const float* weight,
     return rad_rocm_vae_conv2d_w8a8_ex(s, x, weight, bias, y, cin, cout, hin, win, hout, wout, kh, kw, stride, pad, 0);
 }
 
+}
+
 #if !RAD_ROCM_IS_GFX11
 static __device__ __forceinline__ void w8_store_q8_1_warp(q8_1_blk_w8* dst, float v, int lane) {
     float amax = fabsf(v);
@@ -1808,13 +1810,15 @@ __global__ void rocm_hc_up_collapse_w8a8_wmma_k(
 }
 #endif
 
+extern "C" {
+
 static int8_t* g_rocm_hc_lr_xi8 = nullptr;
 static size_t g_rocm_hc_lr_xi8_cap = 0;
 static float* g_rocm_hc_lr_sx = nullptr;
 static size_t g_rocm_hc_lr_sx_cap = 0;
 
-extern "C" int rad_rocm_get_hc_norm_bf16(const float* p);
-extern "C" void rad_rocm_set_hc_norm_bf16(const float* p);
+int rad_rocm_get_hc_norm_bf16(const float* p);
+void rad_rocm_set_hc_norm_bf16(const float* p);
 
 int rad_rocm_hc_up_collapse_w8a8(
     hipStream_t s, const uint8_t* w_up, int is_q8, const void* xq,
