@@ -1915,7 +1915,7 @@ __global__ void rad_qsa_group_union2_k(
         uint32_t blk = (uint32_t)top_blocks[(size_t)(t0 + g) * (size_t)top_k_blocks + (size_t)k];
         uint32_t key_hi = blk << 8;
         uint32_t bit = 1u << (uint32_t)g;
-        uint32_t slot = (blk * 2654435761u) & 2047u;
+        uint32_t slot = blk & 2047u;
         for (int step = 0; step < 2048; ++step) {
             uint32_t cur = sm_ht[slot];
             if ((cur & 0xFFFFFF00u) == key_hi) {
@@ -2182,8 +2182,8 @@ __global__ void rad_qsa_gqa_f16_qg2_dh256_k(
     int kpool, float softcap, int is_tree
 ) {
     int gqa = n_head / n_head_kv;
-    int kh = blockIdx.x;
-    int grp = blockIdx.y;
+    int grp = blockIdx.x;
+    int kh = blockIdx.y;
     int t_blk = grp * 2;
     if (kh >= n_head_kv || t_blk >= b_cnt) return;
 
@@ -2484,8 +2484,8 @@ __global__ void rad_qsa_gqa_fp8_qg2_dh256_k(
     int kpool, float softcap, int is_tree
 ) {
     int gqa = n_head / n_head_kv;
-    int kh = blockIdx.x;
-    int grp = blockIdx.y;
+    int grp = blockIdx.x;
+    int kh = blockIdx.y;
     int t_blk = grp * 2;
     if (kh >= n_head_kv || t_blk >= b_cnt) return;
 
@@ -3047,14 +3047,14 @@ extern "C" int rad_llm_gqa_qsa_fp8(
     if (dh != 256 || n_head_kv <= 0 || (n_head % n_head_kv) != 0) return 1;
     int gqa = n_head / n_head_kv;
     if (gqa != 8 || top_k_blocks > 512 || b <= 128 || kpool < 1 || (16 % kpool) != 0) return 1;
-    static int force_qg2 = -1;
-    if (force_qg2 < 0) {
-        const char* ev = getenv("RAD_QSA_FP8_QG2");
-        force_qg2 = (ev && ev[0] != '0') ? 1 : 0;
+    static int use_qg4 = -1;
+    if (use_qg4 < 0) {
+        const char* ev = getenv("RAD_QSA_FP8_QG4");
+        use_qg4 = (ev && ev[0] != '0') ? 1 : 0;
     }
     const uint32_t* grp_u = nullptr;
     const int* grp_ucnt = nullptr;
-    if (!force_qg2 && b >= 256 && rad_qsa_build_union4(s, top_blocks, n_sel, b, top_k_blocks, &grp_u, &grp_ucnt) == 0) {
+    if (use_qg4 && b >= 256 && rad_qsa_build_union4(s, top_blocks, n_sel, b, top_k_blocks, &grp_u, &grp_ucnt) == 0) {
         int n_grps4 = (b + 3) / 4;
         rad_qsa_gqa_fp8_qg4_dh256_k<<<dim3(n_head_kv, n_grps4), dim3(256), 0, s>>>(
             q, kc, vc, d_tree_anc, grp_u, grp_ucnt, out,
@@ -3063,7 +3063,7 @@ extern "C" int rad_llm_gqa_qsa_fp8(
     }
     if (rad_qsa_build_union2(s, top_blocks, n_sel, b, top_k_blocks, &grp_u, &grp_ucnt) != 0) return 1;
     int n_grps2 = (b + 1) / 2;
-    rad_qsa_gqa_fp8_qg2_dh256_k<<<dim3(n_head_kv, n_grps2), dim3(128), 0, s>>>(
+    rad_qsa_gqa_fp8_qg2_dh256_k<<<dim3(n_grps2, n_head_kv), dim3(128), 0, s>>>(
         q, kc, vc, d_tree_anc, grp_u, grp_ucnt, out,
         d_pos0, pos0_imm, b, n_head, n_head_kv, max_ctx, kpool, softcap, is_tree);
     return 0;
@@ -3095,7 +3095,7 @@ extern "C" int rad_llm_gqa_qsa_f16(
         const int* grp_ucnt = nullptr;
         if (rad_qsa_build_union2(s, top_blocks, n_sel, b, top_k_blocks, &grp_u, &grp_ucnt) == 0) {
             int n_grps2 = (b + 1) / 2;
-            rad_qsa_gqa_f16_qg2_dh256_k<<<dim3(n_head_kv, n_grps2), dim3(128), 0, s>>>(
+            rad_qsa_gqa_f16_qg2_dh256_k<<<dim3(n_grps2, n_head_kv), dim3(128), 0, s>>>(
                 q, reinterpret_cast<const __half*>(kc), reinterpret_cast<const __half*>(vc),
                 d_tree_anc, grp_u, grp_ucnt, out,
                 d_pos0, pos0_imm, b, n_head, n_head_kv, max_ctx, kpool, softcap, is_tree);
