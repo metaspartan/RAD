@@ -869,7 +869,8 @@ impl StandardLlm {
                                 layer_neox, self.cfg.norm_weight_offset, if use_tq { 0 } else { 1 },
                             ) == 0
                         };
-                        if qsa_ptrs_ok && sparse_mask == 0 {
+                        let qsa_same_ctx = seqs.iter().all(|&sq| self.slot_max_ctx(sq) == self.max_ctx);
+                        if qsa_ptrs_ok && qsa_same_ctx && sparse_mask == 0 {
                             let (kr_arg, kp_arg) = if use_dev_ptrs {
                                 unsafe {
                                     (
@@ -955,7 +956,7 @@ impl StandardLlm {
                             let want_sparse_u = u < 64 && (sparse_mask & (1u64 << u)) != 0;
                             if let Some((kr, kp)) = self.slot_qsa_ptrs(seqs[u], kv_idx) {
                                 let sel_ok = qsa.run_multi_slot_select_slice(
-                                    s, li, kr, kp, off, ku,
+                                    s, li, kr, kp, slot_cap, off, ku,
                                     self.d_pos.ptr as *const i32, self.d_kv_pos.ptr as *const i32,
                                     d_p0_u, pos0_u as i32, layer_rope_dim, layer_theta, self.cfg.rms_eps, layer_neox, self.cfg.norm_weight_offset, want_sparse_u,
                                 );
@@ -1766,7 +1767,8 @@ impl StandardLlm {
                                 break;
                             }
                         }
-                        if ok_q {
+                        let qsa_same_ctx = seqs.iter().all(|&sq| self.slot_max_ctx(sq) == self.max_ctx);
+                        if ok_q && qsa_same_ctx {
                             qsa_pf_batched = self.qsa.as_ref().unwrap().run_multi_prep_k_dev(
                                 s, li, kr_ptrs.as_ptr(), kp_ptrs.as_ptr(), &offs_i, &lens_i,
                                 self.d_pos.ptr as *const i32, self.d_kv_pos.ptr as *const i32,
@@ -1831,7 +1833,7 @@ impl StandardLlm {
                         }
                         if qsa_layer_ok && !qsa_pf_batched {
                             if let Some((kr, kp)) = self.slot_qsa_ptrs(seqs[u], kv_idx) {
-                                let _ = self.qsa.as_ref().unwrap().run_multi_slot_select_slice(s, li, kr, kp, off, ku, self.d_pos.ptr as *const i32, self.d_kv_pos.ptr as *const i32, std::ptr::null(), 0, layer_rope_dim, layer_theta, self.cfg.rms_eps, layer_neox, self.cfg.norm_weight_offset, false);
+                                let _ = self.qsa.as_ref().unwrap().run_multi_slot_select_slice(s, li, kr, kp, slot_cap as usize, off, ku, self.d_pos.ptr as *const i32, self.d_kv_pos.ptr as *const i32, std::ptr::null(), 0, layer_rope_dim, layer_theta, self.cfg.rms_eps, layer_neox, self.cfg.norm_weight_offset, false);
                             }
                         }
                         unsafe {

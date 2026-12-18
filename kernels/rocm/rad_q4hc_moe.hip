@@ -1401,8 +1401,11 @@ int rad_llm_hc_mean_collapse(hipStream_t s, const float* src, const float* gate,
 }
 
 extern "C" void rad_rocm_invalidate_xi8(const void* xq);
+extern "C" void rad_rocm_set_hc_norm_bf16(const float* p);
+extern "C" int rad_rocm_w8_is_disabled();
 
 int rad_llm_hc_group_rmsnorm_q8(hipStream_t s, const float* streams, const float* w_norm, float* norm_buf, void* q8_out, int n_embd, int hc_mult, int b, float eps, int write_q8) {
+    rad_rocm_set_hc_norm_bf16(nullptr);
     int do_q8 = (write_q8 != 0 && q8_out != nullptr && (n_embd & 31) == 0) ? 1 : 0;
     if (do_q8) rad_rocm_invalidate_xi8(q8_out);
     rad_llm_hc_group_rmsnorm_q8_k<<<dim3(hc_mult, b), dim3(256), 0, s>>>(
@@ -1506,7 +1509,7 @@ int rad_llm_moe_gu_act_grouped_q4_0(hipStream_t s, const uint8_t* w_gate_exps, c
         return rad_rocm_moe_gu_act_grouped_wmma(s, w_gate_exps, w_up_exps, xq, d_act_exps, d_exp_offsets, d_exp_pairs, d_n_act, act_q8, n_ff, k_dim, topk, n_exp, total_pairs, act_kind);
     }
     int gy = (n_exp < total_pairs) ? n_exp : total_pairs;
-    if (b_tok <= 16) {
+    if (b_tok < 128) {
         rad_llm_moe_gu_act_grouped_smallb_q4_0_k<<<dim3((n_ff + 31) / 32, gy), dim3(512), 0, s>>>(
             w_gate_exps, w_up_exps, reinterpret_cast<const q8_1_blk_qm*>(xq),
             d_act_exps, d_exp_offsets, d_exp_pairs, d_n_act,
@@ -1807,7 +1810,7 @@ __global__ void rad_llm_hc4_inject_rmsnorm_q8_k(
     const float* __restrict__ sh_or_delta, const float* __restrict__ moe_accum,
     float* __restrict__ streams, uint2* __restrict__ streams_bf16, const float* __restrict__ inject_g,
     const float* __restrict__ w_norm, float* __restrict__ norm_buf, q8_1_blk_qm* __restrict__ q8_out,
-    int n_embd, int b_cnt, float eps, int write_q8, int with_sh)
+    int n_embd, int b_cnt, float eps, int write_q8, int with_sh, int norm_bf16)
 {
     int t = blockIdx.x;
     if (t >= b_cnt) return;
@@ -1884,13 +1887,15 @@ __global__ void rad_llm_hc4_inject_rmsnorm_q8_k(
         const uint2* xb = streams_bf16 ? (streams_bf16 + st_base4 + (size_t)m * (size_t)n4) : nullptr;
         const float4* w4 = reinterpret_cast<const float4*>(w_norm + (size_t)m * n_embd);
         float4* y4 = reinterpret_cast<float4*>(norm_buf + st_base + (size_t)m * n_embd);
+        uint2* yb = reinterpret_cast<uint2*>(norm_buf) + st_base4 + (size_t)m * (size_t)n4;
         size_t qbase = ((size_t)t * 4u + m) * nblk;
         float iv = inv[m];
         for (int k = 0, i = tid; i < n4; ++k, i += 256) {
             float4 v = keep_reg ? vr[m][k] : (xb ? qm_load4_bf16(xb, i) : x4[i]);
             float4 wv = w4[i];
             float4 o = make_float4(v.x * iv * wv.x, v.y * iv * wv.y, v.z * iv * wv.z, v.w * iv * wv.w);
-            y4[i] = o;
+            if (norm_bf16) qm_store4_bf16(yb, i, o);
+            else y4[i] = o;
             if (write_q8 && q8_out) qm_store_q8_1_quad(q8_out + qbase + (i >> 3), o, lane);
         }
     }
@@ -2052,22 +2057,30 @@ int rad_llm_shared_gate_res_hc_inject(hipStream_t s, const float* norm_buf, cons
 }
 
 int rad_llm_hc_inject_group_rmsnorm_q8(hipStream_t s, float* streams, const float* delta, const float* inject_g, const float* w_norm, float* norm_buf, void* q8_out, int n_embd, int hc_mult, int b, float eps, int write_q8) {
+    if (write_q8 && q8_out) rad_rocm_invalidate_xi8(q8_out);
     if (b >= 32 && hc_mult == 4 && (n_embd & 31) == 0 && n_embd <= 4096) {
         uint2* sb16 = reinterpret_cast<uint2*>(rad_rocm_get_hc_streams_bf16(streams));
-        rad_llm_hc4_inject_rmsnorm_q8_k<<<dim3(b), dim3(256), 0, s>>>(nullptr, nullptr, delta, nullptr, streams, sb16, inject_g, w_norm, norm_buf, reinterpret_cast<q8_1_blk_qm*>(q8_out), n_embd, b, eps, write_q8, 0);
+        int nbf16 = (sb16 != nullptr && b >= 64 && (n_embd & 63) == 0 && rad_rocm_w8_is_disabled() == 0) ? 1 : 0;
+        rad_rocm_set_hc_norm_bf16(nbf16 ? norm_buf : nullptr);
+        rad_llm_hc4_inject_rmsnorm_q8_k<<<dim3(b), dim3(256), 0, s>>>(nullptr, nullptr, delta, nullptr, streams, sb16, inject_g, w_norm, norm_buf, reinterpret_cast<q8_1_blk_qm*>(q8_out), n_embd, b, eps, write_q8, 0, nbf16);
         return 0;
     }
+    rad_rocm_set_hc_norm_bf16(nullptr);
     rad_llm_hc_inject_group_rmsnorm_q8_k<<<dim3(hc_mult, b), dim3(256), 0, s>>>(streams, delta, inject_g, w_norm, norm_buf, reinterpret_cast<q8_1_blk_qm*>(q8_out), n_embd, hc_mult, b, eps, write_q8);
     return 0;
 }
 
 int rad_llm_shared_gate_res_hc_inject_group_rmsnorm_q8(hipStream_t s, const float* norm_in, const float* gate_w, const float* sh_out, const float* moe_accum, float* streams, const float* inject_g, const float* w_next, float* next_norm_buf, void* q8_out, int n_embd, int hc_mult, int b, float eps, int write_q8) {
     if ((n_embd & 3) != 0 || hc_mult > 4) return 1;
+    if (write_q8 && q8_out) rad_rocm_invalidate_xi8(q8_out);
     if (b >= 32 && hc_mult == 4 && (n_embd & 31) == 0 && n_embd <= 4096) {
         uint2* sb16 = reinterpret_cast<uint2*>(rad_rocm_get_hc_streams_bf16(streams));
-        rad_llm_hc4_inject_rmsnorm_q8_k<<<dim3(b), dim3(256), 0, s>>>(norm_in, gate_w, sh_out, moe_accum, streams, sb16, inject_g, w_next, next_norm_buf, reinterpret_cast<q8_1_blk_qm*>(q8_out), n_embd, b, eps, write_q8, 1);
+        int nbf16 = (sb16 != nullptr && b >= 64 && (n_embd & 63) == 0 && rad_rocm_w8_is_disabled() == 0) ? 1 : 0;
+        rad_rocm_set_hc_norm_bf16(nbf16 ? next_norm_buf : nullptr);
+        rad_llm_hc4_inject_rmsnorm_q8_k<<<dim3(b), dim3(256), 0, s>>>(norm_in, gate_w, sh_out, moe_accum, streams, sb16, inject_g, w_next, next_norm_buf, reinterpret_cast<q8_1_blk_qm*>(q8_out), n_embd, b, eps, write_q8, 1, nbf16);
         return 0;
     }
+    rad_rocm_set_hc_norm_bf16(nullptr);
     rad_llm_shared_gate_res_hc_inject_group_rmsnorm_q8_k<<<dim3(hc_mult, b), dim3(256), 0, s>>>(norm_in, gate_w, sh_out, moe_accum, streams, inject_g, w_next, next_norm_buf, reinterpret_cast<q8_1_blk_qm*>(q8_out), n_embd, hc_mult, b, eps, write_q8);
     return 0;
 }

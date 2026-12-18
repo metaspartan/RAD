@@ -2004,6 +2004,16 @@ __global__ void hip_hc_bf16_to_f32_k(const uint2* __restrict__ src, float* __res
     reinterpret_cast<float4*>(dst)[i] = v;
 }
 
+static const float* g_rocm_hc_norm_bf16_src = nullptr;
+
+extern "C" void rad_rocm_set_hc_norm_bf16(const float* p) {
+    g_rocm_hc_norm_bf16_src = p;
+}
+
+extern "C" int rad_rocm_get_hc_norm_bf16(const float* p) {
+    return (p != nullptr && p == g_rocm_hc_norm_bf16_src) ? 1 : 0;
+}
+
 extern "C" void* rad_rocm_get_hc_streams_bf16(const float* p) {
     return (p != nullptr && p == g_rocm_hc_bf16_src) ? (void*)g_rocm_hc_bf16_buf : nullptr;
 }
@@ -2016,6 +2026,7 @@ int rad_llm_hc_streams_bf16(void* s_v, float* streams, int n_elems, int enable) 
             hip_hc_bf16_to_f32_k<<<(unsigned)((n4 + 255u) / 256u), 256, 0, s>>>(reinterpret_cast<const uint2*>(g_rocm_hc_bf16_buf), streams, n4);
         }
         g_rocm_hc_bf16_src = nullptr;
+        g_rocm_hc_norm_bf16_src = nullptr;
         return 0;
     }
     if (!streams || n_elems <= 0 || (n_elems & 3) != 0) return 1;

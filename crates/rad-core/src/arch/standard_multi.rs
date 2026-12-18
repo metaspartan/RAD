@@ -83,7 +83,7 @@ impl StandardLlm {
             (Vec::new(), Vec::new())
         };
         let qsa_kv = if let Some(ref qsa) = self.qsa {
-            qsa.alloc_kv_slot()?
+            qsa.alloc_kv_slot_ctx(slot_ctx)?
         } else {
             Vec::new()
         };
@@ -113,7 +113,7 @@ impl StandardLlm {
             tot += ple.slot_bytes();
         }
         if let Some(ref qsa) = self.qsa {
-            tot += qsa.slot_bytes();
+            tot += qsa.slot_bytes_ctx(slot_ctx);
         }
         tot.max(1)
     }
@@ -143,7 +143,7 @@ impl StandardLlm {
         let mut total_b: usize = 0;
         if unsafe { rad_hip::hipMemGetInfo(&mut free_b, &mut total_b) } == rad_hip::HIP_SUCCESS && free_b > 0 {
             let mut avail_b = free_b;
-            let mut reserve_b: usize = 768 * 1024 * 1024;
+            let mut reserve_b: usize = 512 * 1024 * 1024;
             if total_b >= 60 * 1024 * 1024 * 1024 {
                 if let Ok(mi) = std::fs::read_to_string("/proc/meminfo") {
                     for line in mi.lines() {
@@ -159,7 +159,7 @@ impl StandardLlm {
             }
             let logits_per = self.cfg.vocab_size * 4;
             let budget = avail_b.saturating_sub(reserve_b);
-            if !force_full && !use_tiered && cap > 1 && (cap - 1).saturating_mul(full_per_slot + logits_per) > budget {
+            if !force_full && cap > 1 && (use_tiered || (cap - 1).saturating_mul(full_per_slot + logits_per) > budget) {
                 use_tiered = true;
                 let tiers: &[(usize, usize)] = &[(36_864, 8_192), (16_384, 8_192), (8_192, 4_096), (4_096, 2_048)];
                 long_ctx = 4_096usize.min(self.max_ctx);
@@ -1023,7 +1023,7 @@ impl StandardLlm {
                                 for (u, &sq) in seqs.iter().enumerate() {
                                     if let Some((kr, kp)) = self.slot_qsa_ptrs(sq, kv_idx) {
                                         if qsa.run_multi_slot_select(
-                                            s, li, kr, kp, u,
+                                            s, li, kr, kp, self.slot_max_ctx(sq), u,
                                             self.d_pos.ptr as *const i32, self.d_kv_pos.ptr as *const i32,
                                             layer_rope_dim, layer_theta, self.cfg.rms_eps, layer_neox, self.cfg.norm_weight_offset,
                                         ) && unsafe {
@@ -1070,7 +1070,8 @@ impl StandardLlm {
                                         break;
                                     }
                                 }
-                                let batched_qsa = all_ptrs && qsa.run_multi_prep_k_dev(
+                                let all_same_ctx = seqs.iter().all(|&sq| self.slot_max_ctx(sq) == self.max_ctx);
+                                let batched_qsa = all_ptrs && all_same_ctx && qsa.run_multi_prep_k_dev(
                                     s, li, kr_ptrs.as_ptr(), kp_ptrs.as_ptr(), &offs_i, &lens_i,
                                     self.d_pos.ptr as *const i32, self.d_kv_pos.ptr as *const i32,
                                     b as i32, layer_rope_dim, layer_theta, self.cfg.rms_eps, layer_neox, self.cfg.norm_weight_offset,
@@ -1079,7 +1080,7 @@ impl StandardLlm {
                                     for (u, &sq) in seqs.iter().enumerate() {
                                         if let Some((kr, kp)) = self.slot_qsa_ptrs(sq, kv_idx) {
                                             let _ = qsa.run_multi_slot_prep_only(
-                                                s, li, kr, kp, u,
+                                                s, li, kr, kp, self.slot_max_ctx(sq), u,
                                                 self.d_pos.ptr as *const i32, self.d_kv_pos.ptr as *const i32,
                                                 layer_rope_dim, layer_theta, self.cfg.rms_eps, layer_neox, self.cfg.norm_weight_offset,
                                             );
@@ -1162,7 +1163,7 @@ impl StandardLlm {
                                 for (u, &sq) in seqs.iter().enumerate() {
                                     if let Some((kr, kp)) = self.slot_qsa_ptrs(sq, kv_idx) {
                                         if qsa.run_multi_slot_select(
-                                            s, li, kr, kp, u,
+                                            s, li, kr, kp, self.slot_max_ctx(sq), u,
                                             self.d_pos.ptr as *const i32, self.d_kv_pos.ptr as *const i32,
                                             layer_rope_dim, layer_theta, self.cfg.rms_eps, layer_neox, self.cfg.norm_weight_offset,
                                         ) && unsafe {
@@ -1209,7 +1210,8 @@ impl StandardLlm {
                                         break;
                                     }
                                 }
-                                let batched_qsa = all_ptrs && qsa.run_multi_prep_k_dev(
+                                let all_same_ctx = seqs.iter().all(|&sq| self.slot_max_ctx(sq) == self.max_ctx);
+                                let batched_qsa = all_ptrs && all_same_ctx && qsa.run_multi_prep_k_dev(
                                     s, li, kr_ptrs.as_ptr(), kp_ptrs.as_ptr(), &offs_i, &lens_i,
                                     self.d_pos.ptr as *const i32, self.d_kv_pos.ptr as *const i32,
                                     b as i32, layer_rope_dim, layer_theta, self.cfg.rms_eps, layer_neox, self.cfg.norm_weight_offset,
@@ -1218,7 +1220,7 @@ impl StandardLlm {
                                     for (u, &sq) in seqs.iter().enumerate() {
                                         if let Some((kr, kp)) = self.slot_qsa_ptrs(sq, kv_idx) {
                                             let _ = qsa.run_multi_slot_prep_only(
-                                                s, li, kr, kp, u,
+                                                s, li, kr, kp, self.slot_max_ctx(sq), u,
                                                 self.d_pos.ptr as *const i32, self.d_kv_pos.ptr as *const i32,
                                                 layer_rope_dim, layer_theta, self.cfg.rms_eps, layer_neox, self.cfg.norm_weight_offset,
                                             );
@@ -1414,7 +1416,7 @@ impl StandardLlm {
                                 for (u, &sq) in seqs.iter().enumerate() {
                                     if let Some((kr, kp)) = self.slot_qsa_ptrs(sq, kv_idx) {
                                         if qsa.run_multi_slot_select(
-                                            s, li, kr, kp, u,
+                                            s, li, kr, kp, self.slot_max_ctx(sq), u,
                                             self.d_pos.ptr as *const i32, self.d_kv_pos.ptr as *const i32,
                                             layer_rope_dim, layer_theta, self.cfg.rms_eps, layer_neox, self.cfg.norm_weight_offset,
                                         ) && unsafe {
@@ -1461,7 +1463,8 @@ impl StandardLlm {
                                         break;
                                     }
                                 }
-                                let batched_qsa = all_ptrs && qsa.run_multi_prep_k_dev(
+                                let all_same_ctx = seqs.iter().all(|&sq| self.slot_max_ctx(sq) == self.max_ctx);
+                                let batched_qsa = all_ptrs && all_same_ctx && qsa.run_multi_prep_k_dev(
                                     s, li, kr_ptrs.as_ptr(), kp_ptrs.as_ptr(), &offs_i, &lens_i,
                                     self.d_pos.ptr as *const i32, self.d_kv_pos.ptr as *const i32,
                                     b as i32, layer_rope_dim, layer_theta, self.cfg.rms_eps, layer_neox, self.cfg.norm_weight_offset,
@@ -1470,7 +1473,7 @@ impl StandardLlm {
                                     for (u, &sq) in seqs.iter().enumerate() {
                                         if let Some((kr, kp)) = self.slot_qsa_ptrs(sq, kv_idx) {
                                             let _ = qsa.run_multi_slot_prep_only(
-                                                s, li, kr, kp, u,
+                                                s, li, kr, kp, self.slot_max_ctx(sq), u,
                                                 self.d_pos.ptr as *const i32, self.d_kv_pos.ptr as *const i32,
                                                 layer_rope_dim, layer_theta, self.cfg.rms_eps, layer_neox, self.cfg.norm_weight_offset,
                                             );
@@ -1553,7 +1556,7 @@ impl StandardLlm {
                                 for (u, &sq) in seqs.iter().enumerate() {
                                     if let Some((kr, kp)) = self.slot_qsa_ptrs(sq, kv_idx) {
                                         if qsa.run_multi_slot_select(
-                                            s, li, kr, kp, u,
+                                            s, li, kr, kp, self.slot_max_ctx(sq), u,
                                             self.d_pos.ptr as *const i32, self.d_kv_pos.ptr as *const i32,
                                             layer_rope_dim, layer_theta, self.cfg.rms_eps, layer_neox, self.cfg.norm_weight_offset,
                                         ) && unsafe {
@@ -1600,7 +1603,8 @@ impl StandardLlm {
                                         break;
                                     }
                                 }
-                                let batched_qsa = all_ptrs && qsa.run_multi_prep_k_dev(
+                                let all_same_ctx = seqs.iter().all(|&sq| self.slot_max_ctx(sq) == self.max_ctx);
+                                let batched_qsa = all_ptrs && all_same_ctx && qsa.run_multi_prep_k_dev(
                                     s, li, kr_ptrs.as_ptr(), kp_ptrs.as_ptr(), &offs_i, &lens_i,
                                     self.d_pos.ptr as *const i32, self.d_kv_pos.ptr as *const i32,
                                     b as i32, layer_rope_dim, layer_theta, self.cfg.rms_eps, layer_neox, self.cfg.norm_weight_offset,
@@ -1609,7 +1613,7 @@ impl StandardLlm {
                                     for (u, &sq) in seqs.iter().enumerate() {
                                         if let Some((kr, kp)) = self.slot_qsa_ptrs(sq, kv_idx) {
                                             let _ = qsa.run_multi_slot_prep_only(
-                                                s, li, kr, kp, u,
+                                                s, li, kr, kp, self.slot_max_ctx(sq), u,
                                                 self.d_pos.ptr as *const i32, self.d_kv_pos.ptr as *const i32,
                                                 layer_rope_dim, layer_theta, self.cfg.rms_eps, layer_neox, self.cfg.norm_weight_offset,
                                             );

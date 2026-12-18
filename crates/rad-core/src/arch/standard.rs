@@ -329,6 +329,10 @@ impl StandardLlm {
         Self::load_with_layers(path, max_ctx, prefer_q4, None, true, None)
     }
 
+    pub fn has_gdn(&self) -> bool {
+        self.layers.iter().any(|l| matches!(l.attn, StdAttn::Gdn(_)))
+    }
+
     pub fn load_with_lora(path: &Path, max_ctx: usize, prefer_q4: bool, gguf_lora: Option<&Path>) -> Result<Self> {
         Self::load_with_layers(path, max_ctx, prefer_q4, None, true, gguf_lora)
     }
@@ -383,7 +387,7 @@ impl StandardLlm {
             } else if total_b >= 60 * 1024 * 1024 * 1024 {
                 default_batch = 4096;
             } else if total_b >= 28 * 1024 * 1024 * 1024 {
-                default_batch = 2048;
+                default_batch = 4096;
             } else if total_b >= 20 * 1024 * 1024 * 1024 {
                 default_batch = 1024;
             } else if free_b < 2 * 1024 * 1024 * 1024 {

@@ -430,6 +430,8 @@ impl UBTreeDrafter {
         if unsafe { rad_hip::hipMemGetInfo(&mut free_b, &mut total_b) } == rad_hip::HIP_SUCCESS {
             if total_b <= (18usize << 30) || free_b < 3 * 1024 * 1024 * 1024 {
                 kv_budget = free_b.saturating_sub(576 * 1024 * 1024);
+            } else if total_b <= (40usize << 30) || free_b < 8 * 1024 * 1024 * 1024 {
+                kv_budget = 672 * 1024 * 1024;
             }
         }
         let min_cap = if kv_budget < 128 * 1024 * 1024 { 2048 } else { 8192 };
@@ -984,7 +986,7 @@ impl UBTreeDrafter {
         if !is_linear {
             return;
         }
-        let max_add = 16usize.min(avail_ctx.saturating_sub(cur_n + 1)).min(63 - cur_n);
+        let max_add = 16usize.saturating_sub(cur_n).min(avail_ctx.saturating_sub(cur_n + 1));
         if max_add < 2 {
             return;
         }
@@ -1714,7 +1716,7 @@ impl UBTreeDrafter {
                     let bb_raw = unsafe { std::slice::from_raw_parts_mut(&mut best_b_i as *mut i32 as *mut u8, 4) };
                     dev_copy_to_host(&df2.d_best_b, bb_raw)?;
                     let n_prop = (best_b_i as usize).clamp(2, b);
-                    let n = 1 + self.gamma_ds.apply_flat(n_prop - 1, b);
+                    let n = (1 + self.gamma_ds.apply_flat(n_prop - 1, b)).min(tree_nodes.max(2));
                     let mut tokens = vec![0i32; n];
                     dev_copy_to_host(&df2.d_draft_toks, unsafe { std::slice::from_raw_parts_mut(tokens.as_mut_ptr() as *mut u8, n * 4) })?;
                     let parents: Vec<i32> = (0..n).map(|i| i as i32 - 1).collect();
@@ -1811,7 +1813,7 @@ impl UBTreeDrafter {
                 let bb_raw = unsafe { std::slice::from_raw_parts_mut(&mut best_b_i as *mut i32 as *mut u8, 4) };
                 dev_copy_to_host(&df2.d_best_b, bb_raw)?;
                 let n_prop = (best_b_i as usize).clamp(2, b);
-                let n = 1 + self.gamma_ds.apply_flat(n_prop - 1, b);
+                let n = (1 + self.gamma_ds.apply_flat(n_prop - 1, b)).min(tree_nodes.max(2));
                 let mut tokens = vec![0i32; n];
                 dev_copy_to_host(&df2.d_draft_toks, unsafe { std::slice::from_raw_parts_mut(tokens.as_mut_ptr() as *mut u8, n * 4) })?;
                 let parents: Vec<i32> = (0..n).map(|i| i as i32 - 1).collect();

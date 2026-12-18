@@ -16,6 +16,7 @@ pub struct QsaLayerWeights {
 pub struct QsaKvLayer {
     pub k_raw: DevBuf,
     pub k_pool: DevBuf,
+    pub max_ctx: usize,
 }
 
 pub struct QsaState {
@@ -164,6 +165,7 @@ impl QsaState {
                     kv[kv_idx] = Some(QsaKvLayer {
                         k_raw: dev_alloc(raw_b)?,
                         k_pool: dev_alloc(pool_b)?,
+                        max_ctx,
                     });
                 }
             }
@@ -219,6 +221,7 @@ impl QsaState {
         let kvl = QsaKvLayer {
             k_raw: dev_alloc(Self::raw_ring_bytes(idx_dim))?,
             k_pool: dev_alloc(Self::pool_bytes(pool_cap, idx_dim))?,
+            max_ctx,
         };
         Ok(Some(Self {
             n_idx_h,
@@ -238,14 +241,21 @@ impl QsaState {
     }
 
     pub fn alloc_kv_slot(&self) -> Result<Vec<Option<QsaKvLayer>>> {
+        self.alloc_kv_slot_ctx(self.max_ctx)
+    }
+
+    pub fn alloc_kv_slot_ctx(&self, slot_ctx: usize) -> Result<Vec<Option<QsaKvLayer>>> {
+        let eff_ctx = slot_ctx.min(self.max_ctx).max(self.kpool);
+        let pcap = Self::pool_capacity(eff_ctx, self.kpool);
         let raw_b = Self::raw_ring_bytes(self.idx_dim);
-        let pool_b = Self::pool_bytes(self.pool_cap, self.idx_dim);
+        let pool_b = Self::pool_bytes(pcap, self.idx_dim);
         let mut out = Vec::with_capacity(self.kv.len());
         for opt in &self.kv {
             if opt.is_some() {
                 out.push(Some(QsaKvLayer {
                     k_raw: dev_alloc(raw_b)?,
                     k_pool: dev_alloc(pool_b)?,
+                    max_ctx: eff_ctx,
                 }));
             } else {
                 out.push(None);
@@ -255,7 +265,13 @@ impl QsaState {
     }
 
     pub fn slot_bytes(&self) -> usize {
-        let per = Self::raw_ring_bytes(self.idx_dim) + Self::pool_bytes(self.pool_cap, self.idx_dim);
+        self.slot_bytes_ctx(self.max_ctx)
+    }
+
+    pub fn slot_bytes_ctx(&self, slot_ctx: usize) -> usize {
+        let eff_ctx = slot_ctx.min(self.max_ctx).max(self.kpool);
+        let pcap = Self::pool_capacity(eff_ctx, self.kpool);
+        let per = Self::raw_ring_bytes(self.idx_dim) + Self::pool_bytes(pcap, self.idx_dim);
         let n_active = self.kv.iter().filter(|o| o.is_some()).count();
         n_active * per
     }
@@ -296,7 +312,7 @@ impl QsaState {
                 self.idx_dim as i32,
                 self.kpool as i32,
                 rope_dim,
-                self.max_ctx as i32,
+                kvl.max_ctx as i32,
                 rope_theta,
                 eps,
                 neox,
@@ -376,7 +392,7 @@ impl QsaState {
                 self.idx_dim as i32,
                 self.kpool as i32,
                 rope_dim,
-                self.max_ctx as i32,
+                kvl.max_ctx as i32,
                 rope_theta,
                 eps,
                 neox,
@@ -398,7 +414,7 @@ impl QsaState {
                 self.idx_dim as i32,
                 self.kpool as i32,
                 self.top_k_blocks as i32,
-                self.max_ctx as i32,
+                kvl.max_ctx as i32,
                 if is_tree { 1 } else { 0 },
                 self.top_blocks.ptr as *mut i32,
                 self.n_sel.ptr as *mut i32,
@@ -500,6 +516,7 @@ impl QsaState {
         li: usize,
         k_raw: *mut u16,
         k_pool: *mut u16,
+        slot_max_ctx: usize,
         slot_j: usize,
         d_pos: *const i32,
         d_kv_pos: *const i32,
@@ -529,7 +546,7 @@ impl QsaState {
                 self.idx_dim as i32,
                 self.kpool as i32,
                 rope_dim,
-                self.max_ctx as i32,
+                slot_max_ctx as i32,
                 rope_theta,
                 eps,
                 neox,
@@ -545,6 +562,7 @@ impl QsaState {
         li: usize,
         k_raw: *mut u16,
         k_pool: *mut u16,
+        slot_max_ctx: usize,
         slot_j: usize,
         d_pos: *const i32,
         d_kv_pos: *const i32,
@@ -554,7 +572,7 @@ impl QsaState {
         neox: i32,
         norm_offset: f32,
     ) -> bool {
-        if !self.run_multi_slot_prep_only(s, li, k_raw, k_pool, slot_j, d_pos, d_kv_pos, rope_dim, rope_theta, eps, neox, norm_offset) {
+        if !self.run_multi_slot_prep_only(s, li, k_raw, k_pool, slot_max_ctx, slot_j, d_pos, d_kv_pos, rope_dim, rope_theta, eps, neox, norm_offset) {
             return false;
         }
         let rc2 = unsafe {
@@ -569,7 +587,7 @@ impl QsaState {
                 self.idx_dim as i32,
                 self.kpool as i32,
                 self.top_k_blocks as i32,
-                self.max_ctx as i32,
+                slot_max_ctx as i32,
                 0,
                 self.top_blocks.ptr as *mut i32,
                 self.n_sel.ptr as *mut i32,
@@ -584,6 +602,7 @@ impl QsaState {
         li: usize,
         k_raw: *mut u16,
         k_pool: *mut u16,
+        slot_max_ctx: usize,
         off: usize,
         len: usize,
         d_pos: *const i32,
@@ -617,7 +636,7 @@ impl QsaState {
                 self.idx_dim as i32,
                 self.kpool as i32,
                 rope_dim,
-                self.max_ctx as i32,
+                slot_max_ctx as i32,
                 rope_theta,
                 eps,
                 neox,
@@ -642,7 +661,7 @@ impl QsaState {
                 self.idx_dim as i32,
                 self.kpool as i32,
                 self.top_k_blocks as i32,
-                self.max_ctx as i32,
+                slot_max_ctx as i32,
                 1,
                 self.top_blocks.ptr as *mut i32,
                 self.n_sel.ptr as *mut i32,

@@ -2115,9 +2115,10 @@ pub(crate) fn run_standard_worker(
             let dr = ubtree.as_mut().unwrap();
             let slot = &mut active[0];
             let base_nodes = if ubtree_nodes >= 2 { ubtree_nodes } else { dr.default_tree_nodes };
+            let allow_wide = !engine.has_gdn();
             let wide_n = std::env::var("RAD_WIDE_TREE_N").ok().and_then(|v| v.parse::<usize>().ok()).unwrap_or(if dr.block_size >= 16 { 12 } else { 8 });
             let narrow_n = std::env::var("RAD_NARROW_TREE_N").ok().and_then(|v| v.parse::<usize>().ok()).unwrap_or(4);
-            let n_nodes = if ubtree_nodes < 2 && !cfg!(target_os = "macos") && wide_n > base_nodes && slot.spec_wide {
+            let n_nodes = if ubtree_nodes < 2 && allow_wide && !cfg!(target_os = "macos") && wide_n > base_nodes && slot.spec_wide {
                 wide_n
             } else if ubtree_nodes < 2 && narrow_n < base_nodes && slot.spec_narrow {
                 narrow_n
