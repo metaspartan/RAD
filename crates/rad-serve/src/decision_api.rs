@@ -316,6 +316,22 @@ struct LayaEngine {
 unsafe impl Send for LayaEngine {}
 unsafe impl Sync for LayaEngine {}
 
+impl Drop for LayaEngine {
+    fn drop(&mut self) {
+        extern "C" {
+            fn hipStreamDestroy(s: HipStream) -> i32;
+        }
+        unsafe {
+            if !self.stream.is_null() {
+                let _ = rad_hip::hipStreamSynchronize(self.stream);
+                let _ = hipStreamDestroy(self.stream);
+                self.stream = std::ptr::null_mut();
+            }
+        }
+        rad_core::clear_gpu_caches();
+    }
+}
+
 impl LayaEngine {
     fn load(base: &Path, stream: HipStream) -> Result<Self, String> {
         let model_file = if base.join("typed-decisions").join("model.safetensors").is_file() {
@@ -1984,6 +2000,7 @@ async fn resolve_decision_engine(st: &Arc<AppState>, want_model: &str) -> Option
     }
     if let Some(path) = find_local_decision_model_path(st, want_model) {
         let _guard = st.switch_lock.lock().await;
+        st.set_decision_engine(None);
         if let Ok(Ok(handle)) = tokio::task::spawn_blocking(move || DecisionEngineHandle::load(path)).await {
             st.set_decision_engine(Some(handle.clone()));
             return Some(handle);
@@ -2250,6 +2267,7 @@ pub(crate) async fn ui_decisions_switch(
         st.set_decision_engine(None);
         return Json(json!({ "ok": true, "mode": "llm_fallback" })).into_response();
     }
+    st.set_decision_engine(None);
     let path = PathBuf::from(&p_trim);
     let res = tokio::task::spawn_blocking(move || DecisionEngineHandle::load(path)).await;
     match res {
