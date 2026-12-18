@@ -5851,7 +5851,7 @@
         meta.className = 'dec-meta-row';
         const pset = Array.isArray(ans.prediction_set) ? ans.prediction_set : [];
         const psetLbl = document.createElement('span');
-        psetLbl.textContent = 'Conformal set (α=' + (data.alpha ?? 0.1) + '):';
+        psetLbl.textContent = 'Conformal set (α=' + Number(data.alpha ?? 0.1).toFixed(2) + '):';
         meta.appendChild(psetLbl);
         for (const item of pset) {
           const pill = document.createElement('span');

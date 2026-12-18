@@ -2454,6 +2454,7 @@ impl UiTelemetry {
                     || lower.contains("mrt3")
                     || lower.contains("haru")
                     || lower.contains("sophon")
+                    || lower.contains("realtime1")
                     || lower.contains("drama")
                     || lower.contains("vibevoice")
                     || lower.contains("libra")
@@ -2497,7 +2498,7 @@ impl UiTelemetry {
                     "3d"
                 } else if lower.contains("minimax-h3") || lower.contains("wan2") || lower.contains("ltx") {
                     "video"
-                } else if lower.contains("audio") || lower.contains("music") || lower.contains("tts") || lower.contains("haru") || lower.contains("sophon") || lower.contains("magenta") {
+                } else if lower.contains("audio") || lower.contains("music") || lower.contains("tts") || lower.contains("haru") || lower.contains("sophon") || lower.contains("realtime1") || lower.contains("magenta") {
                     "audio"
                 } else if lower.contains("flux") || lower.contains("z-image") || lower.contains("qwen-image") || lower.contains("ideogram") {
                     "image"
