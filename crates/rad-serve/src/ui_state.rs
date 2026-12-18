@@ -2986,6 +2986,47 @@ fn read_gpus() -> Vec<GpuHwInfo> {
             }
         }
     }
+    #[cfg(target_os = "windows")]
+    {
+        if let Ok(out) = std::process::Command::new("nvidia-smi")
+            .args([
+                "--query-gpu=name,memory.used,memory.total,utilization.gpu,temperature.gpu,power.draw,clocks.current.graphics,clocks.current.memory",
+                "--format=csv,noheader,nounits",
+            ])
+            .output()
+        {
+            if out.status.success() {
+                let txt = String::from_utf8_lossy(&out.stdout);
+                for (idx, line) in txt.lines().enumerate() {
+                    let parts: Vec<&str> = line.split(',').map(|s| s.trim()).collect();
+                    if parts.len() >= 4 {
+                        let name = parts[0].to_string();
+                        let used_mb = parts[1].parse::<f64>().unwrap_or(0.0);
+                        let total_mb = parts[2].parse::<f64>().unwrap_or(0.0);
+                        let util = parts[3].parse::<f32>().unwrap_or(0.0);
+                        let temp = parts.get(4).and_then(|s| s.parse::<f32>().ok());
+                        let power = parts.get(5).and_then(|s| s.parse::<f32>().ok());
+                        let sclk = parts.get(6).and_then(|s| s.parse::<u32>().ok());
+                        let mclk = parts.get(7).and_then(|s| s.parse::<u32>().ok());
+                        gpus.push(GpuHwInfo {
+                            id: idx,
+                            card: format!("gpu{idx}"),
+                            name,
+                            vendor: "NVIDIA".to_string(),
+                            vram_used_bytes: (used_mb * 1024.0 * 1024.0) as u64,
+                            vram_total_bytes: (total_mb * 1024.0 * 1024.0) as u64,
+                            gpu_util_pct: util,
+                            temp_c: temp,
+                            junction_temp_c: None,
+                            power_w: power,
+                            sclk_mhz: sclk,
+                            mclk_mhz: mclk,
+                        });
+                    }
+                }
+            }
+        }
+    }
     if gpus.is_empty() {
         if let Ok((free_b, total_b)) = rad_hip::mem_info(0) {
             #[cfg(target_os = "macos")]

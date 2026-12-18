@@ -271,9 +271,15 @@ impl AudioPipeline {
                         a.to_vec()
                     }
                 });
+                let voice_style = req
+                    .voice
+                    .as_deref()
+                    .and_then(|v| self.cfg.styles.get(&v.to_ascii_lowercase()))
+                    .map(|s| s.as_str());
+                let eff_inst = req.instructions.as_deref().or(voice_style);
                 let p = VoxCpm2Params {
                     text: &req.input,
-                    instructions: req.instructions.as_deref(),
+                    instructions: eff_inst,
                     reference_audio_16k: ref_16k.as_deref(),
                     reference_text: req.reference_text.as_deref(),
                     steps: req.steps.unwrap_or(self.cfg.default_steps),
@@ -443,8 +449,17 @@ impl AudioPipeline {
                 (pcm, 24000u32, delta)
             }
             LoadedAudioBackend::SophonRealtime2(eng) => {
-                let (pcm, reply) = eng.step_duplex_turn(&user_f32, sample_rate, prompt, voice, seed)?;
-                (pcm, eng.cfg.sample_rate, reply)
+                if user_f32.is_empty() {
+                    if let Some(txt) = prompt.filter(|s| !s.trim().is_empty()) {
+                        let pcm = eng.synthesize_text(txt, voice, None, seed)?;
+                        (pcm, eng.cfg.sample_rate, txt.to_string())
+                    } else {
+                        (Vec::new(), eng.cfg.sample_rate, String::new())
+                    }
+                } else {
+                    let (pcm, reply) = eng.step_duplex_turn(&user_f32, sample_rate, prompt, voice, seed)?;
+                    (pcm, eng.cfg.sample_rate, reply)
+                }
             }
             LoadedAudioBackend::MagentaRealtime3(eng) => {
                 let style = prompt.unwrap_or("ambient realtime electronic groove");

@@ -380,20 +380,23 @@ async fn ui_models(
             "audio": st.get_audio_worker().map(|w| {
                 let mut voices: Vec<String> = w.cfg.voices.keys().cloned().collect();
                 voices.sort();
-                if voices.is_empty() {
-                    if matches!(w.arch, rad_audio::AudioArch::Haru4B) {
-                        voices = vec!["haru".to_string()];
-                    } else if matches!(w.arch, rad_audio::AudioArch::SophonRealtime2) {
-                        voices = vec!["sophon".to_string()];
-                    }
-                }
+                let mut languages: Vec<String> = w.cfg.languages.keys().cloned().collect();
+                languages.sort();
                 let role = crate::ui_state::audio_role_for_arch(w.arch, w.cfg.modality);
+                let default_voice = if !w.cfg.default_voice.is_empty() && voices.iter().any(|v| v == &w.cfg.default_voice) {
+                    w.cfg.default_voice.clone()
+                } else {
+                    voices.first().cloned().unwrap_or_default()
+                };
                 json!({
                     "name": w.model_id,
                     "path": st.ui.active_model_path("audio"),
                     "sample_rate": w.cfg.sample_rate,
                     "audio_role": role,
                     "voices": voices,
+                    "default_voice": default_voice,
+                    "languages": languages,
+                    "supports_voice_clone": matches!(w.arch, rad_audio::AudioArch::Haru4B | rad_audio::AudioArch::VoxCpm2 | rad_audio::AudioArch::Qwen3Tts),
                     "resident": st.ui.is_audio_resident(),
                     "loading": st.ui.is_audio_loading(),
                 })

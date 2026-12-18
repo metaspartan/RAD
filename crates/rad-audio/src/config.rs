@@ -973,8 +973,42 @@ impl AudioConfig {
         };
 
         let mut cfg = Self::for_arch(arch);
+        if arch == AudioArch::VoxCpm2 {
+            for (k, desc) in [
+                ("natural", "Warm, natural, clear conversational voice with relaxed pacing"),
+                ("studio", "Crisp broadcast studio narrator voice, clear articulation"),
+                ("calm", "Calm, soft-spoken, reassuring tone with gentle cadence"),
+                ("energetic", "Bright, upbeat, lively expressive voice"),
+                ("deep", "Deep, resonant, authoritative baritone voice"),
+            ] {
+                cfg.styles.insert(k.to_string(), desc.to_string());
+                cfg.voices.insert(k.to_string(), 0);
+            }
+            if cfg.default_voice.is_empty() {
+                cfg.default_voice = "natural".to_string();
+            }
+        }
+        if arch == AudioArch::SophonRealtime2 {
+            let talker_cfg_path = base.join("talker").join("config.json");
+            if talker_cfg_path.is_file() {
+                if let Ok(raw) = std::fs::read_to_string(&talker_cfg_path) {
+                    if let Ok(tv) = serde_json::from_str::<serde_json::Value>(&raw) {
+                        cfg.apply_json_overrides(&tv);
+                    }
+                }
+            }
+        }
         if let Some(ref v) = json_val {
             cfg.apply_json_overrides(v);
+        }
+        if arch == AudioArch::SophonRealtime2 && !cfg.voices.is_empty() {
+            if !cfg.voices.contains_key(&cfg.default_voice.to_ascii_lowercase()) {
+                if cfg.voices.contains_key("chelsie_en") {
+                    cfg.default_voice = "chelsie_en".to_string();
+                } else if let Some(first_k) = cfg.voices.keys().min() {
+                    cfg.default_voice = first_k.clone();
+                }
+            }
         }
         Ok(cfg)
     }
@@ -1125,6 +1159,18 @@ impl AudioConfig {
                 if let Some(s) = val.as_str() {
                     self.styles.insert(k.to_ascii_lowercase(), s.to_string());
                 }
+            }
+        }
+        if let Some(dv) = v.get("default_voice").and_then(|x| x.as_str()) {
+            let clean = dv.trim().to_ascii_lowercase();
+            if !clean.is_empty() {
+                self.default_voice = clean;
+            }
+        }
+        if let Some(dl) = v.get("default_language").and_then(|x| x.as_str()) {
+            let clean = dl.trim().to_ascii_lowercase();
+            if !clean.is_empty() {
+                self.default_language = clean;
             }
         }
         if let Some(x) = v["hidden_size"].as_u64().or_else(|| v["dim"].as_u64()) {

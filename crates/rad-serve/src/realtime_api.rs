@@ -88,6 +88,37 @@ pub(crate) async fn openai_realtime_ws(
     ws.on_upgrade(move |socket| handle_realtime_socket(state, socket))
 }
 
+fn resolve_model_voice(requested: &str, cfg: &rad_audio::AudioConfig) -> Option<String> {
+    let req = requested.trim().to_ascii_lowercase();
+    if cfg.voices.is_empty() {
+        return if req.is_empty() || req == "default" { None } else { Some(req) };
+    }
+    if !req.is_empty() && req != "default" && cfg.voices.contains_key(&req) {
+        return Some(req);
+    }
+    let prefer_male = matches!(req.as_str(), "echo" | "ash" | "onyx" | "verse");
+    let prefer_warm = matches!(req.as_str(), "coral" | "ballad" | "sage");
+    let candidates: &[&str] = if prefer_male {
+        &["brand_en", "ryan", "aiden", "deep", "eric", "dylan", "omar", "studio"]
+    } else if prefer_warm {
+        &["chelsie_en", "vivian", "calm", "natural", "serena", "sofia"]
+    } else {
+        &["chelsie_en", "chelsie", "serena", "natural", "nina", "brand_en"]
+    };
+    for cand in candidates {
+        if cfg.voices.contains_key(*cand) {
+            return Some((*cand).to_string());
+        }
+    }
+    let def_l = cfg.default_voice.to_ascii_lowercase();
+    if !def_l.is_empty() && cfg.voices.contains_key(&def_l) {
+        return Some(def_l);
+    }
+    let mut keys: Vec<&String> = cfg.voices.keys().collect();
+    keys.sort();
+    keys.first().map(|k| (*k).clone())
+}
+
 fn current_capabilities(state: &AppState) -> (String, Value) {
     let llm_rt = state.get_llm();
     let audio_w = state.get_audio_worker();
@@ -110,19 +141,32 @@ fn current_capabilities(state: &AppState) -> (String, Value) {
             ks
         })
         .unwrap_or_default();
-    if voices.is_empty() {
-        if let Some(ref w) = audio_w {
-            if matches!(w.arch, AudioArch::Haru4B) {
-                voices = vec!["haru".to_string()];
-            } else if matches!(w.arch, AudioArch::SophonRealtime2) {
-                voices = vec!["sophon".to_string()];
-            }
-        }
+    let mut languages: Vec<String> = audio_w
+        .as_ref()
+        .map(|w| {
+            let mut ks: Vec<String> = w.cfg.languages.keys().cloned().collect();
+            ks.sort();
+            ks
+        })
+        .unwrap_or_default();
+    let default_voice = audio_w
+        .as_ref()
+        .and_then(|w| resolve_model_voice("", &w.cfg))
+        .unwrap_or_else(|| "default".to_string());
+    let supports_voice_clone = audio_w
+        .as_ref()
+        .map(|w| matches!(w.arch, AudioArch::Haru4B | AudioArch::VoxCpm2 | AudioArch::Qwen3Tts))
+        .unwrap_or(false);
+    if voices.is_empty() && supports_voice_clone {
+        voices.push("default".to_string());
     }
-    let active_model = if native_duplex {
+    languages.dedup();
+    let active_model = if native_duplex && llm_rt.workers.is_empty() {
         audio_w.as_ref().map(|w| w.model_id.clone()).unwrap_or_else(|| llm_rt.model_name.clone())
-    } else {
+    } else if !llm_rt.workers.is_empty() {
         llm_rt.model_name.clone()
+    } else {
+        audio_w.as_ref().map(|w| w.model_id.clone()).unwrap_or_else(|| "rad-realtime".to_string())
     };
     let caps = json!({
         "native_duplex": native_duplex,
@@ -131,6 +175,9 @@ fn current_capabilities(state: &AppState) -> (String, Value) {
         "audio_resident": state.ui.is_audio_resident(),
         "tts_available": has_tts,
         "voices": voices,
+        "default_voice": default_voice,
+        "languages": languages,
+        "supports_voice_clone": supports_voice_clone,
         "llm_model": if llm_rt.workers.is_empty() { None::<String> } else { Some(llm_rt.model_name.clone()) },
     });
     (active_model, caps)
@@ -150,30 +197,46 @@ async fn handle_realtime_socket(state: Arc<AppState>, socket: WebSocket) {
     });
 
     let session_id = next_id("sess");
-    let mut voice = "default".to_string();
-    let mut instructions = "You are RAD Realtime Voice, a concise, helpful, natural conversational AI assistant. Keep spoken replies crisp, vivid, and conversational.".to_string();
+    let (active_model, caps) = current_capabilities(&state);
+    let mut voice = caps
+        .get("default_voice")
+        .and_then(|v| v.as_str())
+        .unwrap_or("default")
+        .to_string();
+    let mut instructions = "You are RAD Realtime Voice, a concise, helpful, natural conversational AI assistant. Keep spoken replies crisp, natural, and direct without markdown formatting.".to_string();
     let mut vad_enabled = true;
     let mut input_sr: u32 = 24000;
+    let mut temperature: f32 = 0.7;
+    let mut max_response_tokens: usize = 192;
+    let mut modalities: Vec<String> = vec!["text".to_string(), "audio".to_string()];
     let mut pcm_buf: Vec<i16> = Vec::new();
     let history = Arc::new(tokio::sync::Mutex::new(Vec::<(String, String)>::new()));
     let mut vad = VadTracker::new();
     let cancel_flag = Arc::new(AtomicBool::new(false));
     let mut turn_seed: u64 = 1001;
 
-    let (active_model, caps) = current_capabilities(&state);
-
     let _ = out_tx.send(json!({
         "type": "session.created",
         "event_id": next_id("evt"),
         "session": {
             "id": session_id,
+            "object": "realtime.session",
             "model": active_model,
+            "modalities": modalities,
             "voice": voice,
             "instructions": instructions,
             "input_audio_format": "pcm16",
             "output_audio_format": "pcm16",
+            "input_audio_transcription": { "model": "rad-realtime-stt" },
             "sample_rate": input_sr,
-            "turn_detection": { "type": "server_vad", "threshold": vad.threshold },
+            "temperature": temperature,
+            "max_response_output_tokens": max_response_tokens,
+            "turn_detection": {
+                "type": "server_vad",
+                "threshold": vad.threshold,
+                "prefix_padding_ms": 300,
+                "silence_duration_ms": 500
+            },
             "rad_capabilities": caps
         }
     }));
@@ -209,6 +272,8 @@ async fn handle_realtime_socket(state: Arc<AppState>, socket: WebSocket) {
                                 instructions.clone(),
                                 history.clone(),
                                 turn_seed,
+                                temperature,
+                                max_response_tokens,
                             );
                         }
                     }
@@ -225,13 +290,30 @@ async fn handle_realtime_socket(state: Arc<AppState>, socket: WebSocket) {
             "session.update" => {
                 if let Some(sess) = v.get("session") {
                     if let Some(vc) = sess.get("voice").and_then(|x| x.as_str()) {
-                        voice = vc.to_string();
+                        if !vc.trim().is_empty() {
+                            voice = vc.trim().to_string();
+                        }
                     }
                     if let Some(ins) = sess.get("instructions").and_then(|x| x.as_str()) {
                         instructions = ins.to_string();
                     }
                     if let Some(sr) = sess.get("sample_rate").and_then(|x| x.as_u64()) {
                         input_sr = (sr as u32).clamp(8000, 48000);
+                    }
+                    if let Some(t) = sess.get("temperature").and_then(|x| x.as_f64()) {
+                        temperature = (t as f32).clamp(0.0, 2.0);
+                    }
+                    if let Some(mt) = sess.get("max_response_output_tokens").and_then(|x| x.as_u64()) {
+                        max_response_tokens = (mt as usize).clamp(16, 2048);
+                    }
+                    if let Some(mods) = sess.get("modalities").and_then(|x| x.as_array()) {
+                        let parsed: Vec<String> = mods
+                            .iter()
+                            .filter_map(|m| m.as_str().map(|s| s.to_string()))
+                            .collect();
+                        if !parsed.is_empty() {
+                            modalities = parsed;
+                        }
                     }
                     if let Some(td) = sess.get("turn_detection") {
                         if td.is_null() {
@@ -240,6 +322,9 @@ async fn handle_realtime_socket(state: Arc<AppState>, socket: WebSocket) {
                             vad_enabled = true;
                             if let Some(th) = td.get("threshold").and_then(|x| x.as_f64()) {
                                 vad.threshold = (th as f32).clamp(0.002, 0.5);
+                            }
+                            if let Some(sil_ms) = td.get("silence_duration_ms").and_then(|x| x.as_u64()) {
+                                vad.silence_limit = ((sil_ms / 60).max(3).min(40)) as usize;
                             }
                         }
                     }
@@ -250,11 +335,27 @@ async fn handle_realtime_socket(state: Arc<AppState>, socket: WebSocket) {
                     "event_id": next_id("evt"),
                     "session": {
                         "id": session_id,
+                        "object": "realtime.session",
                         "model": active_model,
+                        "modalities": modalities,
                         "voice": voice,
                         "instructions": instructions,
+                        "input_audio_format": "pcm16",
+                        "output_audio_format": "pcm16",
+                        "input_audio_transcription": { "model": "rad-realtime-stt" },
                         "sample_rate": input_sr,
-                        "turn_detection": if vad_enabled { json!({ "type": "server_vad", "threshold": vad.threshold }) } else { Value::Null },
+                        "temperature": temperature,
+                        "max_response_output_tokens": max_response_tokens,
+                        "turn_detection": if vad_enabled {
+                            json!({
+                                "type": "server_vad",
+                                "threshold": vad.threshold,
+                                "prefix_padding_ms": 300,
+                                "silence_duration_ms": (vad.silence_limit as u64) * 60
+                            })
+                        } else {
+                            Value::Null
+                        },
                         "rad_capabilities": caps
                     }
                 }));
@@ -289,6 +390,8 @@ async fn handle_realtime_socket(state: Arc<AppState>, socket: WebSocket) {
                                         instructions.clone(),
                                         history.clone(),
                                         turn_seed,
+                                        temperature,
+                                        max_response_tokens,
                                     );
                                 }
                             }
@@ -323,25 +426,51 @@ async fn handle_realtime_socket(state: Arc<AppState>, socket: WebSocket) {
                         instructions.clone(),
                         history.clone(),
                         turn_seed,
+                        temperature,
+                        max_response_tokens,
                     );
                 }
             }
             "conversation.item.create" => {
                 if let Some(txt) = extract_item_text(&v) {
-                    if !txt.trim().is_empty() {
+                    let trimmed = txt.trim().to_string();
+                    if !trimmed.is_empty() {
+                        let role = v
+                            .get("item")
+                            .and_then(|i| i.get("role"))
+                            .and_then(|r| r.as_str())
+                            .unwrap_or("user")
+                            .to_string();
                         {
                             let mut h = history.lock().await;
-                            h.push(("user".to_string(), txt.clone()));
+                            h.push((role.clone(), trimmed.clone()));
                             if h.len() > 24 {
                                 let drain = h.len() - 24;
                                 h.drain(0..drain);
                             }
                         }
+                        let item_id = next_id("item");
                         let _ = out_tx.send(json!({
                             "type": "conversation.item.created",
                             "event_id": next_id("evt"),
-                            "item": { "id": next_id("item"), "role": "user", "text": txt }
+                            "item": {
+                                "id": item_id,
+                                "object": "realtime.item",
+                                "type": "message",
+                                "status": "completed",
+                                "role": role,
+                                "content": [{ "type": "input_text", "text": trimmed }]
+                            }
                         }));
+                        if role == "user" {
+                            let _ = out_tx.send(json!({
+                                "type": "conversation.item.input_audio_transcription.completed",
+                                "event_id": next_id("evt"),
+                                "item_id": item_id,
+                                "content_index": 0,
+                                "transcript": trimmed
+                            }));
+                        }
                     }
                 }
             }
@@ -369,6 +498,8 @@ async fn handle_realtime_socket(state: Arc<AppState>, socket: WebSocket) {
                     instructions.clone(),
                     history.clone(),
                     turn_seed,
+                    temperature,
+                    max_response_tokens,
                 );
             }
             "response.cancel" => {
@@ -414,82 +545,108 @@ fn spawn_realtime_response(
     instructions: String,
     history: Arc<tokio::sync::Mutex<Vec<(String, String)>>>,
     seed: u64,
+    temperature: f32,
+    max_tokens: usize,
 ) {
     cancel_flag.store(false, Ordering::SeqCst);
     tokio::spawn(async move {
         let resp_id = next_id("resp");
         let item_id = next_id("item");
         let t0 = Instant::now();
-        let _ = out_tx.send(json!({
-            "type": "response.created",
-            "event_id": next_id("evt"),
-            "response": { "id": resp_id, "status": "in_progress" }
-        }));
+        let has_user_text = user_text.as_deref().map(|s| !s.trim().is_empty()).unwrap_or(false);
+        let llm = state.get_llm();
+        let has_llm = !llm.workers.is_empty();
 
-        if let Some(aw) = state.get_audio_worker() {
-            if matches!(aw.arch, AudioArch::Haru4B | AudioArch::SophonRealtime2) {
-                let (tx, rx) = oneshot::channel();
-                let ch = aw.cfg.channels.max(1);
-                let job = RealtimeAudioJob {
-                    pcm_i16: user_pcm.clone(),
-                    sample_rate,
-                    prompt: user_text.clone(),
-                    voice: if voice == "default" { None } else { Some(voice.clone()) },
-                    reset: false,
-                    seed,
-                    tx,
-                };
-                if aw.rt_tx.send(job).is_ok() {
-                    match rx.await {
-                        Ok(Ok((pcm_out, out_sr, transcript))) => {
-                            if !cancel_flag.load(Ordering::SeqCst) {
+        if !has_user_text && !user_pcm.is_empty() {
+            if let Some(aw) = state.get_audio_worker() {
+                if matches!(aw.arch, AudioArch::Haru4B | AudioArch::SophonRealtime2) {
+                    let (tx, rx) = oneshot::channel();
+                    let ch = aw.cfg.channels.max(1);
+                    let eff_voice = resolve_model_voice(&voice, &aw.cfg);
+                    let job = RealtimeAudioJob {
+                        pcm_i16: user_pcm.clone(),
+                        sample_rate,
+                        prompt: None,
+                        voice: eff_voice,
+                        reset: false,
+                        seed,
+                        tx,
+                    };
+                    if aw.rt_tx.send(job).is_ok() {
+                        if let Ok(Ok((pcm_out, out_sr, transcript))) = rx.await {
+                            if !cancel_flag.load(Ordering::SeqCst) && (!pcm_out.is_empty() || !transcript.is_empty()) {
+                                let _ = out_tx.send(json!({
+                                    "type": "response.created",
+                                    "event_id": next_id("evt"),
+                                    "response": { "id": resp_id, "object": "realtime.response", "status": "in_progress" }
+                                }));
                                 let ttfa_ms = t0.elapsed().as_secs_f64() * 1000.0;
                                 if !transcript.is_empty() {
                                     let _ = out_tx.send(json!({
                                         "type": "response.audio_transcript.delta",
+                                        "event_id": next_id("evt"),
                                         "response_id": resp_id,
                                         "item_id": item_id,
+                                        "output_index": 0,
+                                        "content_index": 0,
                                         "delta": transcript
                                     }));
                                 }
-                                emit_pcm_chunks(&out_tx, &cancel_flag, &resp_id, &item_id, &pcm_out, out_sr, ch as usize, ttfa_ms);
+                                if !pcm_out.is_empty() {
+                                    emit_pcm_chunks(&out_tx, &cancel_flag, &resp_id, &item_id, &pcm_out, out_sr, ch as usize, ttfa_ms);
+                                }
                                 let _ = out_tx.send(json!({
                                     "type": "response.done",
                                     "event_id": next_id("evt"),
-                                    "response": { "id": resp_id, "status": "completed", "ttfa_ms": ttfa_ms, "transcript": transcript }
+                                    "response": { "id": resp_id, "object": "realtime.response", "status": "completed", "ttfa_ms": ttfa_ms, "transcript": transcript }
                                 }));
                                 return;
                             }
                         }
-                        Ok(Err(e)) => {
-                            let _ = out_tx.send(json!({ "type": "rad.tts_error", "message": e }));
-                        }
-                        Err(_) => {
-                            let _ = out_tx.send(json!({ "type": "rad.tts_error", "message": "realtime voice worker closed" }));
-                        }
                     }
                 }
             }
+            let _ = out_tx.send(json!({
+                "type": "rad.stt_notice",
+                "event_id": next_id("evt"),
+                "message": "Audio turn received without speech transcript. Enable browser speech recognition or send text via conversation.item.create."
+            }));
+            return;
         }
 
-        let prompt_str = user_text
-            .filter(|s| !s.trim().is_empty())
-            .unwrap_or_else(|| {
-                if !user_pcm.is_empty() {
-                    let dur_s = (user_pcm.len() as f32) / (sample_rate.max(8000) as f32);
-                    format!("The user spoke for {:.1}s over live microphone. Acknowledge briefly and invite them to continue or ask how you can help.", dur_s)
-                } else {
-                    "Hello! Introduce yourself briefly as RAD Realtime Voice.".to_string()
-                }
-            });
+        let Some(prompt_str) = user_text.filter(|s| !s.trim().is_empty()) else {
+            return;
+        };
 
-        let llm = state.get_llm();
-        if llm.workers.is_empty() {
+        let _ = out_tx.send(json!({
+            "type": "response.created",
+            "event_id": next_id("evt"),
+            "response": { "id": resp_id, "object": "realtime.response", "status": "in_progress" }
+        }));
+        let _ = out_tx.send(json!({
+            "type": "response.output_item.added",
+            "event_id": next_id("evt"),
+            "response_id": resp_id,
+            "output_index": 0,
+            "item": { "id": item_id, "object": "realtime.item", "type": "message", "status": "in_progress", "role": "assistant", "content": [] }
+        }));
+        let _ = out_tx.send(json!({
+            "type": "response.content_part.added",
+            "event_id": next_id("evt"),
+            "response_id": resp_id,
+            "item_id": item_id,
+            "output_index": 0,
+            "content_index": 0,
+            "part": { "type": "audio", "transcript": "" }
+        }));
+
+        if !has_llm {
             let _ = out_tx.send(json!({
                 "type": "error",
-                "error": { "message": "No LLM or native realtime voice model is currently loaded on this node." }
+                "event_id": next_id("evt"),
+                "error": { "type": "invalid_request_error", "message": "No LLM is currently loaded on this node. Keep an LLM resident alongside your voice model." }
             }));
-            let _ = out_tx.send(json!({ "type": "response.done", "response": { "id": resp_id, "status": "failed" } }));
+            let _ = out_tx.send(json!({ "type": "response.done", "event_id": next_id("evt"), "response": { "id": resp_id, "status": "failed" } }));
             return;
         }
 
@@ -517,14 +674,14 @@ fn spawn_realtime_response(
             endpoint: "/v1/realtime",
             prompt_ids,
             images: Vec::new(),
-            max_tokens: 192,
+            max_tokens: max_tokens.clamp(16, 2048),
             enable_thinking: false,
             json_grammar: false,
             ignore_eos: false,
             cache_salt: 0,
             echo_logprobs: false,
             sampling: SamplingParams {
-                temperature: 0.7,
+                temperature: temperature.clamp(0.0, 2.0),
                 top_p: 0.9,
                 top_k: 40,
                 min_p: 0.0,
@@ -541,11 +698,10 @@ fn spawn_realtime_response(
         let mut token_ids: Vec<u32> = Vec::new();
         let mut prev_decoded_len = 0usize;
 
-        let stream_tts_inline = state.ui.is_audio_resident()
-            && state
-                .get_audio_worker()
-                .map(|w| w.cfg.modality == rad_audio::AudioModality::Speech)
-                .unwrap_or(false);
+        let stream_tts_inline = state
+            .get_audio_worker()
+            .map(|w| w.cfg.modality == rad_audio::AudioModality::Speech)
+            .unwrap_or(false);
 
         while let Some(ev) = ev_rx.recv().await {
             if cancel_flag.load(Ordering::SeqCst) {
@@ -603,12 +759,54 @@ fn spawn_realtime_response(
             }
         }
         let elapsed_ms = ttfa_ms.unwrap_or_else(|| t0.elapsed().as_secs_f64() * 1000.0);
+        let status_str = if cancel_flag.load(Ordering::SeqCst) { "cancelled" } else { "completed" };
+        let _ = out_tx.send(json!({
+            "type": "response.audio_transcript.done",
+            "event_id": next_id("evt"),
+            "response_id": resp_id,
+            "item_id": item_id,
+            "output_index": 0,
+            "content_index": 0,
+            "transcript": full_text
+        }));
+        let _ = out_tx.send(json!({
+            "type": "response.audio.done",
+            "event_id": next_id("evt"),
+            "response_id": resp_id,
+            "item_id": item_id,
+            "output_index": 0,
+            "content_index": 0
+        }));
+        let _ = out_tx.send(json!({
+            "type": "response.content_part.done",
+            "event_id": next_id("evt"),
+            "response_id": resp_id,
+            "item_id": item_id,
+            "output_index": 0,
+            "content_index": 0,
+            "part": { "type": "audio", "transcript": full_text }
+        }));
+        let _ = out_tx.send(json!({
+            "type": "response.output_item.done",
+            "event_id": next_id("evt"),
+            "response_id": resp_id,
+            "output_index": 0,
+            "item": {
+                "id": item_id,
+                "object": "realtime.item",
+                "type": "message",
+                "status": status_str,
+                "role": "assistant",
+                "content": [{ "type": "audio", "transcript": full_text }]
+            }
+        }));
         let _ = out_tx.send(json!({
             "type": "response.done",
             "event_id": next_id("evt"),
             "response": {
                 "id": resp_id,
-                "status": if cancel_flag.load(Ordering::SeqCst) { "cancelled" } else { "completed" },
+                "object": "realtime.response",
+                "status": status_str,
                 "ttfa_ms": elapsed_ms,
                 "transcript": full_text
             }
@@ -637,12 +835,13 @@ async fn maybe_synth_tts_sentence(
         return;
     }
     let ch = aw.cfg.channels.max(1);
+    let eff_voice = resolve_model_voice(voice, &aw.cfg);
     let (tx, rx) = oneshot::channel();
     let job = RealtimeAudioJob {
         pcm_i16: Vec::new(),
         sample_rate: 24000,
         prompt: Some(clean.to_string()),
-        voice: if voice.is_empty() || voice == "default" { None } else { Some(voice.to_string()) },
+        voice: eff_voice,
         reset: false,
         seed,
         tx,

@@ -341,10 +341,11 @@
             <div class="rt-pipeline-strip">
               <span class="rt-pipe-chip" id="rtLlmChip">LLM: --</span>
               <span class="rt-pipe-chip" id="rtTtsChip">Voice: --</span>
-              <label class="lbl-num hidden" id="rtVoiceWrap">Speaker
-                <select id="rtVoiceSelect" class="inp-sel inp-sel-sm" title="Output speaker voice"></select>
+              <label class="lbl-num hidden" id="rtVoiceWrap">Voice
+                <select id="rtVoiceSelect" class="inp-sel inp-sel-sm" title="Select model-native speaker voice"></select>
               </label>
-              <label class="toggle toggle-sm" title="Enable automatic server VAD barge-in"><input id="rtVadToggle" type="checkbox" checked><span class="toggle-track"><span class="toggle-thumb"></span></span><span class="toggle-lbl">Server VAD</span></label>
+              <label class="toggle toggle-sm" title="Mute mic capture while assistant speaks to prevent speaker echo feedback loops (uncheck when wearing headphones)"><input id="rtEchoSafeToggle" type="checkbox" checked><span class="toggle-track"><span class="toggle-thumb"></span></span><span class="toggle-lbl">Echo-Safe</span></label>
+              <label class="toggle toggle-sm" title="Enable automatic server VAD turn detection"><input id="rtVadToggle" type="checkbox" checked><span class="toggle-track"><span class="toggle-thumb"></span></span><span class="toggle-lbl">Server VAD</span></label>
             </div>
             <div class="rt-pull-strip hidden" id="rtQuickPullRow"></div>
           </div>

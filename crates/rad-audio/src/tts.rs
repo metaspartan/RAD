@@ -862,6 +862,35 @@ pub struct Qwen3TtsEngine {
     codec: LibraCodecDecoder,
 }
 
+fn load_qwen3_tts_tokenizer(base: &Path) -> Result<Tokenizer> {
+    for cand in [
+        base.join("tokenizer.json"),
+        base.join("speech_tokenizer").join("tokenizer.json"),
+    ] {
+        if cand.is_file() {
+            return Tokenizer::from_file(&cand)
+                .map_err(|e| anyhow!("load qwen3-tts tokenizer {}: {e}", cand.display()));
+        }
+    }
+    let vocab_p = base.join("vocab.json");
+    let merges_p = base.join("merges.txt");
+    if vocab_p.is_file() && merges_p.is_file() {
+        let vocab_s = vocab_p.to_string_lossy().into_owned();
+        let merges_s = merges_p.to_string_lossy().into_owned();
+        let bpe = tokenizers::models::bpe::BPE::from_file(&vocab_s, &merges_s)
+            .build()
+            .map_err(|e| anyhow!("load qwen3-tts BPE vocab/merges in {}: {e}", base.display()))?;
+        let mut tok = Tokenizer::new(bpe);
+        tok.with_pre_tokenizer(Some(tokenizers::pre_tokenizers::byte_level::ByteLevel::default()));
+        tok.with_decoder(Some(tokenizers::decoders::byte_level::ByteLevel::default()));
+        return Ok(tok);
+    }
+    Err(anyhow!(
+        "qwen3-tts tokenizer not found in {} (expected tokenizer.json or vocab.json+merges.txt)",
+        base.display()
+    ))
+}
+
 impl Qwen3TtsEngine {
     pub fn load(dir: &Path, mut cfg: AudioConfig, stream: HipStream) -> Result<Self> {
         let base = if dir.is_file() { dir.parent().unwrap_or(dir) } else { dir };
@@ -871,13 +900,7 @@ impl Qwen3TtsEngine {
         } else {
             base.join("codec.safetensors")
         };
-        let tok_path = if base.join("tokenizer.json").is_file() {
-            base.join("tokenizer.json")
-        } else {
-            base.join("speech_tokenizer").join("tokenizer.json")
-        };
-        let tokenizer = Tokenizer::from_file(&tok_path)
-            .map_err(|e| anyhow!("load qwen3-tts tokenizer {}: {e}", tok_path.display()))?;
+        let tokenizer = load_qwen3_tts_tokenizer(base)?;
         let src = WeightSource::open(&model_path)?;
 
         let codec_emb = src.load_f32("talker.model.codec_embedding.weight")?;
@@ -1174,10 +1197,30 @@ impl Qwen3TtsEngine {
         let mut rng = SplitMix::new(params.seed);
         let d_t = self.cfg.hidden_size;
         let d_p = self.cfg.pred_hidden;
-        let lang_key = params.language.unwrap_or(&self.cfg.default_language).to_ascii_lowercase();
-        let lang_id = self.cfg.languages.get(&lang_key).copied().unwrap_or(2050);
+        let lang_raw = params.language.unwrap_or(&self.cfg.default_language).to_ascii_lowercase();
+        let lang_key = match lang_raw.as_str() {
+            "en" => "english",
+            "zh" => "chinese",
+            "ja" => "japanese",
+            "ko" => "korean",
+            "fr" => "french",
+            "de" => "german",
+            "es" => "spanish",
+            "it" => "italian",
+            "pt" => "portuguese",
+            "ru" => "russian",
+            other => other,
+        };
+        let lang_id = self.cfg.languages.get(lang_key).copied().unwrap_or(2050);
         let voice_key = params.voice.unwrap_or(&self.cfg.default_voice).to_ascii_lowercase();
-        let spk_id = self.cfg.voices.get(&voice_key).copied().unwrap_or(3065);
+        let spk_id = self
+            .cfg
+            .voices
+            .get(&voice_key)
+            .or_else(|| self.cfg.voices.get(&self.cfg.default_voice.to_ascii_lowercase()))
+            .or_else(|| self.cfg.voices.values().next())
+            .copied()
+            .unwrap_or(3065);
 
         let text_enc = self.tokenizer.encode(params.text, false).map_err(|e| anyhow!("{e}"))?;
         let text_ids: Vec<i32> = text_enc.get_ids().iter().map(|&x| x as i32).collect();

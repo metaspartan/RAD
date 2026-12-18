@@ -163,19 +163,46 @@ impl SophonRealtime2Engine {
         if talker_cfg.voices.is_empty() {
             talker_cfg.voices = cfg.voices.clone();
         }
+        if talker_cfg.languages.is_empty() {
+            talker_cfg.languages = cfg.languages.clone();
+        }
         let talker = Qwen3TtsEngine::load(&talker_dir, talker_cfg, stream)?;
         cfg.sample_rate = talker.cfg.sample_rate;
         cfg.channels = talker.cfg.channels;
         cfg.frame_rate = talker.cfg.frame_rate;
-        let audio_tower = AudioTowerEncoder::try_load(&thinker_dir, cfg.hidden_size);
-        let thinker_tok = [
-            thinker_dir.join("tokenizer.json"),
-            base.join("tokenizer.json"),
-        ]
-        .iter()
-        .find(|p| p.is_file())
-        .and_then(|p| Tokenizer::from_file(p).ok());
-        let thinker_lm = if thinker_dir.is_dir() {
+        if cfg.voices.is_empty() {
+            cfg.voices = talker.cfg.voices.clone();
+        }
+        if cfg.languages.is_empty() {
+            cfg.languages = talker.cfg.languages.clone();
+        }
+        let load_thinker = std::env::var("RAD_SOPHON_LOAD_THINKER")
+            .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
+            .unwrap_or(false);
+        let audio_tower = if load_thinker {
+            AudioTowerEncoder::try_load(&thinker_dir, cfg.hidden_size)
+        } else {
+            AudioTowerEncoder {
+                conv1_w: Vec::new(),
+                conv1_b: Vec::new(),
+                conv_out: None,
+                proj_w1: None,
+                proj_w2: None,
+                out_dim: cfg.hidden_size,
+            }
+        };
+        let thinker_tok = if load_thinker {
+            [
+                thinker_dir.join("tokenizer.json"),
+                base.join("tokenizer.json"),
+            ]
+            .iter()
+            .find(|p| p.is_file())
+            .and_then(|p| Tokenizer::from_file(p).ok())
+        } else {
+            None
+        };
+        let thinker_lm = if load_thinker && thinker_dir.is_dir() {
             StandardLlm::load(&thinker_dir, 4096, true).ok().map(Mutex::new)
         } else {
             None
@@ -188,6 +215,54 @@ impl SophonRealtime2Engine {
             thinker_tok,
             talker,
         })
+    }
+
+    pub fn has_thinker(&self) -> bool {
+        self.thinker_lm.is_some()
+    }
+
+    pub fn synthesize_text(
+        &self,
+        text: &str,
+        voice: Option<&str>,
+        language: Option<&str>,
+        seed: u64,
+    ) -> Result<Vec<f32>> {
+        let clean = text.trim();
+        if clean.is_empty() {
+            return Ok(Vec::new());
+        }
+        let default_v = if !self.cfg.default_voice.is_empty() {
+            self.cfg.default_voice.as_str()
+        } else {
+            "chelsie_en"
+        };
+        let eff_voice = voice.filter(|v| !v.is_empty() && *v != "default").unwrap_or(default_v);
+        let inferred_lang = language.or_else(|| {
+            if eff_voice.ends_with("_zh") {
+                Some("chinese")
+            } else if eff_voice.ends_with("_en") {
+                Some("english")
+            } else {
+                Some(self.cfg.default_language.as_str())
+            }
+        });
+        let tts_params = TtsParams {
+            text: clean,
+            voice: Some(eff_voice),
+            language: inferred_lang,
+            instructions: None,
+            reference_audio: None,
+            reference_text: None,
+            speed: 1.0,
+            temperature: 0.75,
+            top_k: 50,
+            repetition_penalty: 1.05,
+            max_frames: self.cfg.max_frames,
+            seed,
+        };
+        let (pcm, _frames) = self.talker.synthesize(&tts_params)?;
+        Ok(pcm)
     }
 
     pub fn step_duplex_turn(
@@ -230,13 +305,13 @@ impl SophonRealtime2Engine {
                 explicit.to_string()
             }
         } else if !user_pcm.is_empty() {
-            let pcm_16k = if sample_rate != 16000 && sample_rate > 0 {
-                resample_linear(user_pcm, 1, sample_rate, 16000)
-            } else {
-                user_pcm.to_vec()
-            };
-            let audio_emb = self.audio_tower.encode_to_hidden(self.stream, &pcm_16k)?;
             if let (Some(ref lm_mx), Some(ref tok)) = (&self.thinker_lm, &self.thinker_tok) {
+                let pcm_16k = if sample_rate != 16000 && sample_rate > 0 {
+                    resample_linear(user_pcm, 1, sample_rate, 16000)
+                } else {
+                    user_pcm.to_vec()
+                };
+                let audio_emb = self.audio_tower.encode_to_hidden(self.stream, &pcm_16k)?;
                 let mut lm = lm_mx.lock().map_err(|_| anyhow!("sophon thinker lock poisoned"))?;
                 lm.reset();
                 let mut next = lm.prefill_with_embeds(&[SOPHON_AUDIO_TOKEN_ID], &[(0, &audio_emb)])?;
@@ -248,41 +323,22 @@ impl SophonRealtime2Engine {
                     gen.push(next as u32);
                     next = lm.step(next)?;
                 }
-                let out = tok.decode(&gen, true).unwrap_or_default();
-                if out.trim().is_empty() {
-                    "Listening and ready.".to_string()
-                } else {
-                    out
-                }
+                tok.decode(&gen, true).unwrap_or_default()
             } else {
-                "Listening and ready.".to_string()
+                return Ok((Vec::new(), String::new()));
             }
         } else {
             return Ok((Vec::new(), String::new()));
         };
-
-        let tts_params = TtsParams {
-            text: &reply_text,
-            voice: voice.or(Some("serena")),
-            language: Some("en"),
-            instructions: None,
-            reference_audio: None,
-            reference_text: None,
-            speed: 1.0,
-            temperature: 0.85,
-            top_k: 50,
-            repetition_penalty: 1.05,
-            max_frames: self.cfg.max_frames,
-            seed,
-        };
-        let (pcm, _frames) = self.talker.synthesize(&tts_params)?;
+        if reply_text.trim().is_empty() {
+            return Ok((Vec::new(), String::new()));
+        }
+        let pcm = self.synthesize_text(&reply_text, voice, None, seed)?;
         Ok((pcm, reply_text))
     }
 
     pub fn synthesize(&self, params: &SophonParams<'_>) -> Result<(Vec<f32>, usize)> {
-        let sr = params.reference_sample_rate.unwrap_or(self.cfg.sample_rate);
-        let ref_a = params.reference_audio.unwrap_or(&[]);
-        let (pcm, _) = self.step_duplex_turn(ref_a, sr, Some(params.text), params.voice, params.seed)?;
+        let pcm = self.synthesize_text(params.text, params.voice, params.language, params.seed)?;
         let frames = (pcm.len() / 1920).max(1);
         Ok((pcm, frames))
     }

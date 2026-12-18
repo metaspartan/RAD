@@ -1651,7 +1651,7 @@
     }
   }
 
-  function updateVoiceSpeakerSelect(voices, currentVal) {
+  function updateVoiceSpeakerSelect(voices, currentVal, defaultVoice) {
     const wrap = $('rtVoiceWrap');
     const sel = $('rtVoiceSelect');
     if (!wrap || !sel) return;
@@ -1664,11 +1664,13 @@
     }
     wrap.classList.remove('hidden');
     sel.innerHTML = list.map((v) => {
-      const lbl = v.charAt(0).toUpperCase() + v.slice(1);
+      const lbl = v.replace(/_/g, ' ').replace(/\b\w/g, (ch) => ch.toUpperCase());
       return '<option value="' + esc(v) + '">' + esc(lbl) + '</option>';
     }).join('');
     if (currentVal && list.includes(currentVal)) {
       sel.value = currentVal;
+    } else if (defaultVoice && list.includes(defaultVoice)) {
+      sel.value = defaultVoice;
     } else {
       sel.value = list[0];
     }
@@ -1680,11 +1682,11 @@
     const isDuplex = !!(audioObj && audioObj.audio_role === 'duplex');
     const isSpeech = !!(audioObj && (audioObj.audio_role === 'tts' || audioObj.audio_role === 'duplex'));
     if (llmChip) {
-      if (isDuplex) {
-        llmChip.textContent = 'Mode: Native Full-Duplex';
-        llmChip.classList.add('active');
-      } else if (llmName) {
+      if (llmName) {
         llmChip.textContent = 'LLM: ' + llmName;
+        llmChip.classList.add('active');
+      } else if (isDuplex) {
+        llmChip.textContent = 'Mode: Standalone Duplex';
         llmChip.classList.add('active');
       } else {
         llmChip.textContent = 'LLM: Not loaded';
@@ -1693,17 +1695,18 @@
     }
     if (ttsChip) {
       if (isDuplex) {
-        ttsChip.textContent = 'Engine: ' + audioObj.name + (audioObj.resident ? ' [loaded]' : ' [standby]');
+        ttsChip.textContent = 'Voice Engine: ' + audioObj.name + (audioObj.resident ? ' [loaded]' : ' [standby]');
         ttsChip.classList.add('active');
       } else if (isSpeech) {
-        ttsChip.textContent = 'TTS: ' + audioObj.name + (audioObj.resident ? ' [loaded]' : ' [standby]');
+        ttsChip.textContent = 'Voice Engine: ' + audioObj.name + (audioObj.resident ? ' [loaded]' : ' [standby]');
         ttsChip.classList.add('active');
       } else {
-        ttsChip.textContent = 'TTS: Browser Speech (load VoxCPM2/TTS for neural voice)';
+        ttsChip.textContent = 'Voice Engine: Browser Speech (load Sophon / VoxCPM2 for neural voice)';
         ttsChip.classList.remove('active');
       }
     }
-    updateVoiceSpeakerSelect(isSpeech && audioObj ? audioObj.voices : [], $('rtVoiceSelect') ? $('rtVoiceSelect').value : '');
+    const prevSel = $('rtVoiceSelect') ? $('rtVoiceSelect').value : '';
+    updateVoiceSpeakerSelect(isSpeech && audioObj ? audioObj.voices : [], prevSel, isSpeech && audioObj ? audioObj.default_voice : '');
   }
 
   function populateModelSelectors(data) {
@@ -4490,10 +4493,137 @@
       activeSources: [],
       curAiMsgEl: null,
       curAiText: '',
+      interimUserEl: null,
       gotAudioForResp: false,
       ttsAvailable: false,
       nativeDuplex: false,
+      assistantBusy: false,
+      echoCooldownUntil: 0,
+      stt: null,
+      sttRunning: false,
+      lastSubmittedTranscript: '',
+      lastSubmittedAt: 0,
     };
+
+    function isEchoSafe() {
+      return !$('rtEchoSafeToggle') || $('rtEchoSafeToggle').checked;
+    }
+
+    function isAssistantOutputActive() {
+      const synthSpeaking = ('speechSynthesis' in window) && window.speechSynthesis.speaking;
+      return rt.assistantBusy || rt.activeSources.length > 0 || synthSpeaking || performance.now() < rt.echoCooldownUntil;
+    }
+
+    function bumpEchoCooldown(ms) {
+      rt.echoCooldownUntil = Math.max(rt.echoCooldownUntil, performance.now() + (ms || 450));
+    }
+
+    function clearInterimUser() {
+      if (rt.interimUserEl && rt.interimUserEl.parentElement) {
+        rt.interimUserEl.parentElement.remove();
+      }
+      rt.interimUserEl = null;
+    }
+
+    function updateInterimUser(text) {
+      if (!text) return;
+      if (!rt.interimUserEl) {
+        rt.interimUserEl = appendTranscript('user', text + ' ...');
+      } else {
+        rt.interimUserEl.textContent = text + ' ...';
+        if ($('rtTranscript')) $('rtTranscript').scrollTop = $('rtTranscript').scrollHeight;
+      }
+    }
+
+    function submitSpokenUserTurn(transcript) {
+      const clean = String(transcript || '').trim();
+      if (!clean || !rt.connected) return;
+      const now = performance.now();
+      if (clean.toLowerCase() === rt.lastSubmittedTranscript.toLowerCase() && (now - rt.lastSubmittedAt) < 1500) {
+        return;
+      }
+      rt.lastSubmittedTranscript = clean;
+      rt.lastSubmittedAt = now;
+      clearInterimUser();
+      if (rt.activeSources.length > 0 || ('speechSynthesis' in window && window.speechSynthesis.speaking)) {
+        stopPlayback();
+        if ('speechSynthesis' in window) window.speechSynthesis.cancel();
+        sendWs({ type: 'response.cancel' });
+      }
+      appendTranscript('user', clean);
+      rt.assistantBusy = true;
+      setRtMode('thinking', 'Thinking & synthesizing reply...');
+      sendWs({
+        type: 'conversation.item.create',
+        item: { type: 'message', role: 'user', content: [{ type: 'input_text', text: clean }] },
+      });
+      sendWs({ type: 'response.create' });
+    }
+
+    function stopBrowserStt() {
+      rt.sttRunning = false;
+      clearInterimUser();
+      if (rt.stt) {
+        try { rt.stt.onend = null; rt.stt.stop(); } catch (_) {}
+        rt.stt = null;
+      }
+    }
+
+    function startBrowserStt() {
+      const SR = window.SpeechRecognition || window.webkitSpeechRecognition;
+      if (!SR || !rt.micActive || !rt.connected) return false;
+      if (rt.stt && rt.sttRunning) return true;
+      try {
+        const rec = new SR();
+        rec.continuous = true;
+        rec.interimResults = true;
+        rec.lang = 'en-US';
+        rec.onresult = (ev) => {
+          if (!rt.micActive || !rt.connected) return;
+          if (isEchoSafe() && isAssistantOutputActive()) {
+            return;
+          }
+          let interim = '';
+          let finalTxt = '';
+          for (let i = ev.resultIndex; i < ev.results.length; i++) {
+            const res = ev.results[i];
+            const t = (res[0] && res[0].transcript) || '';
+            if (res.isFinal) finalTxt += ' ' + t;
+            else interim += ' ' + t;
+          }
+          if (interim.trim()) {
+            updateInterimUser(interim.trim());
+            setRtMode('listening', 'Hearing: ' + interim.trim().slice(0, 48));
+          }
+          if (finalTxt.trim()) {
+            submitSpokenUserTurn(finalTxt.trim());
+          }
+        };
+        rec.onerror = (e) => {
+          if (e && (e.error === 'not-allowed' || e.error === 'service-not-allowed')) {
+            rt.sttRunning = false;
+            showToast('Speech recognition blocked by browser: ' + e.error, 'warn');
+          }
+        };
+        rec.onend = () => {
+          rt.sttRunning = false;
+          if (rt.micActive && rt.connected) {
+            setTimeout(() => {
+              if (rt.micActive && rt.connected && !rt.sttRunning) {
+                startBrowserStt();
+              }
+            }, 250);
+          }
+        };
+        rt.stt = rec;
+        rt.sttRunning = true;
+        rec.start();
+        return true;
+      } catch (_) {
+        rt.sttRunning = false;
+        return false;
+      }
+    }
 
     function getHttpsUrl() {
       const tlsPort = (state.snap && state.snap.ui_tls_port) || (state.bootstrap && state.bootstrap.ui_tls_port) || ((Number(window.location.port) || 3342) + 1);
@@ -4534,8 +4664,8 @@
         const u = new SpeechSynthesisUtterance(text);
         u.rate = 1.05;
         u.onstart = () => { rt.outLevel = 0.55; setRtMode('speaking', 'Speaking (Browser Speech)...'); };
-        u.onend = () => { rt.outLevel = 0; setRtMode(rt.micActive ? 'listening' : 'standby', rt.micActive ? 'Listening...' : 'Ready'); };
-        u.onerror = () => { rt.outLevel = 0; setRtMode(rt.micActive ? 'listening' : 'standby', 'Ready'); };
+        u.onend = () => { rt.outLevel = 0; rt.assistantBusy = false; bumpEchoCooldown(500); setRtMode(rt.micActive ? 'listening' : 'standby', rt.micActive ? 'Listening...' : 'Ready'); };
+        u.onerror = () => { rt.outLevel = 0; rt.assistantBusy = false; bumpEchoCooldown(400); setRtMode(rt.micActive ? 'listening' : 'standby', 'Ready'); };
         window.speechSynthesis.speak(u);
       } catch (e) {
         showToast('Browser speech playback error: ' + e.message, 'warn');
@@ -4633,9 +4763,13 @@
           rt.activeSources.push(src);
           src.onended = () => {
             rt.activeSources = rt.activeSources.filter(x => x !== src);
-            if (!rt.activeSources.length && rt.mode === 'speaking') {
+            if (!rt.activeSources.length) {
               rt.outLevel = 0;
-              setRtMode(rt.micActive ? 'listening' : 'standby', rt.micActive ? 'Listening...' : 'Ready');
+              rt.assistantBusy = false;
+              bumpEchoCooldown(450);
+              if (rt.mode === 'speaking') {
+                setRtMode(rt.micActive ? 'listening' : 'standby', rt.micActive ? 'Listening...' : 'Ready');
+              }
             }
           };
         };
@@ -4673,6 +4807,7 @@
     async function stopMic() {
       rt.micActive = false;
       rt.inLevel = 0;
+      stopBrowserStt();
       if (rt.micProc) {
         try { rt.micProc.disconnect(); } catch (_) {}
         rt.micProc = null;
@@ -4699,12 +4834,13 @@
         const ctx = ensureAudioCtx();
         if (!ctx) return;
         if (ctx.state === 'suspended') await ctx.resume();
-        const stream = await navigator.mediaDevices.getUserMedia({ audio: { echoCancellation: true, noiseSuppression: true, autoGainControl: true } });
+        const stream = await navigator.mediaDevices.getUserMedia({ audio: { echoCancellation: true, noiseSuppression: true, autoGainControl: true, channelCount: 1 } });
         rt.micStream = stream;
         const src = ctx.createMediaStreamSource(stream);
         const proc = ctx.createScriptProcessor(2048, 1, 1);
         const inRate = ctx.sampleRate || 48000;
         const outRate = 24000;
+        const hasBrowserStt = !!(window.SpeechRecognition || window.webkitSpeechRecognition);
         proc.onaudioprocess = (ev) => {
           if (!rt.micActive && !rt.pttDown) return;
           const ch = ev.inputBuffer.getChannelData(0);
@@ -4723,7 +4859,10 @@
           }
           const rms = Math.sqrt(sq / outLen);
           rt.inLevel = Math.min(1, rms * 5.0);
-          if (rt.ws && rt.ws.readyState === WebSocket.OPEN) {
+          if (isEchoSafe() && isAssistantOutputActive()) {
+            return;
+          }
+          if (!hasBrowserStt && rt.ws && rt.ws.readyState === WebSocket.OPEN) {
             rt.ws.send(pcm.buffer);
           }
         };
@@ -4734,11 +4873,12 @@
         silentGain.connect(ctx.destination);
         rt.micProc = proc;
         rt.micActive = true;
+        const sttStarted = startBrowserStt();
         if ($('btnRtMic')) {
           $('btnRtMic').textContent = 'Stop Mic';
           $('btnRtMic').classList.add('live');
         }
-        setRtMode('listening', 'Full-duplex mic active · speak anytime');
+        setRtMode('listening', sttStarted ? 'Listening live · speak naturally' : 'Mic active · hold to talk or type');
       } catch (e) {
         showToast('Mic access failed: ' + e.message, 'err');
       }
@@ -4771,24 +4911,32 @@
         audio_role: caps.audio_role || '',
         resident: !!caps.audio_resident,
         voices: caps.voices || [],
+        default_voice: caps.default_voice || '',
       } : null;
       updateVoicePipelineChips(llmName, audioObj);
       if ($('rtOrbTitle')) {
-        if (rt.nativeDuplex && audioName) {
-          $('rtOrbTitle').textContent = audioName;
-        } else if (rt.ttsAvailable && audioName) {
-          $('rtOrbTitle').textContent = (llmName || 'LLM') + ' + ' + audioName;
+        if (rt.ttsAvailable && audioName) {
+          $('rtOrbTitle').textContent = (llmName ? (llmName + ' + ') : '') + audioName;
         } else {
           $('rtOrbTitle').textContent = (llmName || 'RAD Voice') + ' · Browser Speech';
         }
       }
     }
 
-    function connectWs() {
+    async function connectWs() {
       ensureAudioCtx();
       if (rt.connected) {
         disconnectWs();
         return;
+      }
+      if ($('rtModelSelect') && $('rtModelSelect').value) {
+        try {
+          setRtMode('thinking', 'Loading selected voice model...');
+          await ensureSelectedModelLoaded('audio', 'rtModelSelect', 'rtAutoUnload', $('rtSessionInfo'));
+        } catch (err) {
+          setRtMode('standby', 'Voice model load failed: ' + err.message);
+          return;
+        }
       }
       const proto = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
       const url = proto + '//' + window.location.host + withKey('/api/ui/realtime');
@@ -4801,7 +4949,7 @@
         if ($('btnRtMic')) $('btnRtMic').disabled = false;
         if ($('btnRtPtt')) $('btnRtPtt').disabled = false;
         if ($('btnRtInterrupt')) $('btnRtInterrupt').disabled = false;
-        if ($('rtSessionInfo')) $('rtSessionInfo').textContent = 'Connected · PCM16 24kHz';
+        if ($('rtSessionInfo')) $('rtSessionInfo').textContent = 'Connected · OpenAI Realtime PCM16';
         setRtMode('standby', 'Connected · start mic or type a prompt');
         sendSessionUpdate();
       };
@@ -4814,19 +4962,26 @@
             applySessionCaps(msg.session);
             break;
           case 'rad.tts_error':
-            showToast('Neural TTS error (using browser speech): ' + (msg.message || 'unknown'), 'warn');
+            showToast('Neural voice error: ' + (msg.message || 'unknown'), 'warn');
+            break;
+          case 'rad.stt_notice':
+            rt.assistantBusy = false;
+            setRtMode(rt.micActive ? 'listening' : 'standby', msg.message || 'Listening...');
             break;
           case 'rad.input_level':
             rt.inLevel = Math.max(rt.inLevel * 0.7, Math.min(1, (msg.rms || 0) * 5.0));
             break;
           case 'input_audio_buffer.speech_started':
-            stopPlayback();
-            setRtMode('listening', 'Speech detected · barge-in armed');
+            if (!isEchoSafe()) {
+              stopPlayback();
+              setRtMode('listening', 'Speech detected · barge-in armed');
+            }
             break;
           case 'input_audio_buffer.speech_stopped':
             setRtMode('thinking', 'Processing voice turn...');
             break;
           case 'response.created':
+            rt.assistantBusy = true;
             rt.curAiMsgEl = null;
             rt.curAiText = '';
             rt.gotAudioForResp = false;
@@ -4842,6 +4997,7 @@
             break;
           case 'response.audio.delta':
             rt.gotAudioForResp = true;
+            rt.assistantBusy = true;
             if (msg.ttfa_ms && $('rtLatencyPill')) $('rtLatencyPill').textContent = 'TTFA ' + Math.round(msg.ttfa_ms) + ' ms';
             setRtMode('speaking', 'Speaking live...');
             playPcm16Base64(msg.delta || '', msg.sample_rate || 24000, msg.channels || 1);
@@ -4854,15 +5010,19 @@
               speakBrowserFallback(rt.curAiText);
             } else if (!rt.activeSources.length) {
               rt.outLevel = 0;
+              rt.assistantBusy = false;
+              bumpEchoCooldown(400);
               setRtMode(rt.micActive ? 'listening' : 'standby', rt.micActive ? 'Listening...' : 'Ready');
             }
             break;
           case 'response.cancelled':
             stopPlayback();
+            rt.assistantBusy = false;
             if ('speechSynthesis' in window) window.speechSynthesis.cancel();
             setRtMode(rt.micActive ? 'listening' : 'standby', 'Interrupted');
             break;
           case 'error':
+            rt.assistantBusy = false;
             showToast((msg.error && msg.error.message) || 'Realtime error', 'err');
             setRtMode('standby', 'Error');
             break;
@@ -4918,22 +5078,40 @@
         sendWs({ type: 'input_audio_buffer.clear' });
       });
     }
+    if ($('rtModelSelect')) {
+      $('rtModelSelect').addEventListener('change', async () => {
+        const val = $('rtModelSelect').value;
+        if (!val) return;
+        const opt = $('rtModelSelect').options[$('rtModelSelect').selectedIndex];
+        const name = (opt && opt.dataset && opt.dataset.name) || '';
+        const unloadOthers = $('rtAutoUnload') ? !!$('rtAutoUnload').checked : false;
+        try {
+          setRtMode('thinking', 'Switching voice model to ' + (name || val) + '...');
+          await switchActiveModel('audio', val, { unloadOthers, triggerBtn: $('btnRtSwitch'), statusEl: $('rtSessionInfo'), name });
+          if (rt.connected) sendSessionUpdate();
+          setRtMode(rt.micActive ? 'listening' : 'standby', 'Loaded ' + (name || 'voice model') + ' · ready');
+        } catch (err) {
+          setRtMode('standby', 'Switch failed: ' + err.message);
+        }
+      });
+    }
     if ($('rtVoiceSelect')) $('rtVoiceSelect').addEventListener('change', sendSessionUpdate);
     if ($('rtVadToggle')) $('rtVadToggle').addEventListener('change', sendSessionUpdate);
     if ($('rtInstructions')) $('rtInstructions').addEventListener('change', sendSessionUpdate);
 
-    const triggerTextTurn = () => {
+    const triggerTextTurn = async () => {
       ensureAudioCtx();
       const inp = $('rtTextInput');
       if (!inp) return;
       const txt = inp.value.trim();
       if (!txt) return;
       if (!rt.connected) {
-        connectWs();
+        await connectWs();
         setTimeout(() => {
           if (rt.connected) {
             appendTranscript('user', txt);
-            sendWs({ type: 'conversation.item.create', item: { type: 'message', role: 'user', text: txt } });
+            rt.assistantBusy = true;
+            sendWs({ type: 'conversation.item.create', item: { type: 'message', role: 'user', content: [{ type: 'input_text', text: txt }] } });
             sendWs({ type: 'response.create' });
             inp.value = '';
           }
@@ -4941,7 +5119,8 @@
         return;
       }
       appendTranscript('user', txt);
-      sendWs({ type: 'conversation.item.create', item: { type: 'message', role: 'user', text: txt } });
+      rt.assistantBusy = true;
+      sendWs({ type: 'conversation.item.create', item: { type: 'message', role: 'user', content: [{ type: 'input_text', text: txt }] } });
       sendWs({ type: 'response.create' });
       inp.value = '';
     };

@@ -159,7 +159,6 @@ pub(crate) fn spawn_audio_worker_from_path(
                 if pipe.is_none() {
                     ui.set_audio_loading(true);
                     let can_coexist_now = cfg.modality == rad_audio::AudioModality::Speech
-                        && !matches!(arch, AudioArch::SophonRealtime2)
                         && free_vram_bytes().map(|f| f >= 5 * 1024 * 1024 * 1024).unwrap_or(false);
                     let was_other = !can_coexist_now && (ui.is_llm_resident() || ui.is_image_resident());
                     if !can_coexist_now && !ui.acquire_vram_owner(3, 180_000) {
