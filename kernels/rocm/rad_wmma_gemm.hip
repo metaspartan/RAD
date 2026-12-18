@@ -1725,6 +1725,113 @@ extern "C" __global__ void reduce_moe_slots_k(const __half* __restrict__ slots,
 }
 
 
+template <int BM, int BN>
+__launch_bounds__(128, 4)
+__global__ void gemm_f32_wmma_tiled_k(const float* __restrict__ W,
+                                      const float* __restrict__ X,
+                                      float* __restrict__ Y,
+                                      int n, int k, int B) {
+    int tid = threadIdx.x;
+    int warp = tid >> 5;
+    int lane = tid & 31;
+    int col = lane & 15;
+    int half = lane >> 4;
+    int wm = warp >> 1;
+    int wn = warp & 1;
+    int row0 = blockIdx.x * BM;
+    int t0 = blockIdx.y * BN;
+    if (row0 >= n || t0 >= B) return;
+
+    __shared__ __align__(16) _Float16 sm_w[BM][40];
+    __shared__ __align__(16) _Float16 sm_x[BN][40];
+
+    int k4 = tid & 7;
+    int r_step = tid >> 3;
+    int k4_total = k >> 2;
+    const float4* W4 = reinterpret_cast<const float4*>(W);
+    const float4* X4 = reinterpret_cast<const float4*>(X);
+
+    constexpr int WM = BM / 32;
+    constexpr int WN = BN / 32;
+    int m_base = wm * (BM / 2);
+    int n_base = wn * (BN / 2);
+    wmma_f8_v acc[WM][WN];
+#pragma unroll
+    for (int im = 0; im < WM; ++im) {
+#pragma unroll
+        for (int in = 0; in < WN; ++in) {
+            acc[im][in] = {0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
+        }
+    }
+
+    for (int kk4 = 0; kk4 < k4_total; kk4 += 8) {
+#pragma unroll
+        for (int s = 0; s < BM / 16; ++s) {
+            int r = s * 16 + r_step;
+            int rg = min(row0 + r, n - 1);
+            float4 v = W4[(size_t)rg * k4_total + kk4 + k4];
+            __half2 h0 = __float22half2_rn(make_float2(v.x, v.y));
+            __half2 h1 = __float22half2_rn(make_float2(v.z, v.w));
+            *reinterpret_cast<uint2*>(&sm_w[r][k4 * 4]) = make_uint2(*reinterpret_cast<uint32_t*>(&h0), *reinterpret_cast<uint32_t*>(&h1));
+        }
+#pragma unroll
+        for (int s = 0; s < BN / 16; ++s) {
+            int t = s * 16 + r_step;
+            int tg = min(t0 + t, B - 1);
+            float4 v = X4[(size_t)tg * k4_total + kk4 + k4];
+            __half2 h0 = __float22half2_rn(make_float2(v.x, v.y));
+            __half2 h1 = __float22half2_rn(make_float2(v.z, v.w));
+            *reinterpret_cast<uint2*>(&sm_x[t][k4 * 4]) = make_uint2(*reinterpret_cast<uint32_t*>(&h0), *reinterpret_cast<uint32_t*>(&h1));
+        }
+        __syncthreads();
+
+#pragma unroll
+        for (int ks = 0; ks < 2; ++ks) {
+            int koff = ks * 16 + half * 8;
+            wmma_h8_v av[WM];
+            wmma_h8_v bv[WN];
+#pragma unroll
+            for (int im = 0; im < WM; ++im) {
+                av[im] = *reinterpret_cast<const wmma_h8_v*>(&sm_w[m_base + im * 16 + col][koff]);
+            }
+#pragma unroll
+            for (int in = 0; in < WN; ++in) {
+                bv[in] = *reinterpret_cast<const wmma_h8_v*>(&sm_x[n_base + in * 16 + col][koff]);
+            }
+#pragma unroll
+            for (int im = 0; im < WM; ++im) {
+#pragma unroll
+                for (int in = 0; in < WN; ++in) {
+                    acc[im][in] = rad_wmma_f32_16x16x16_f16(av[im], bv[in], acc[im][in]);
+                }
+            }
+        }
+        __syncthreads();
+    }
+
+    bool aligned4 = ((n & 3) == 0);
+#pragma unroll
+    for (int in = 0; in < WN; ++in) {
+        int gt = t0 + n_base + in * 16 + col;
+        if (gt < B) {
+            float* yt = Y + (size_t)gt * n;
+#pragma unroll
+            for (int im = 0; im < WM; ++im) {
+                int r0 = row0 + m_base + im * 16 + half * 8;
+                if (aligned4 && r0 + 8 <= n) {
+                    *reinterpret_cast<float4*>(yt + r0) = make_float4(acc[im][in][0], acc[im][in][1], acc[im][in][2], acc[im][in][3]);
+                    *reinterpret_cast<float4*>(yt + r0 + 4) = make_float4(acc[im][in][4], acc[im][in][5], acc[im][in][6], acc[im][in][7]);
+                } else {
+#pragma unroll
+                    for (int i = 0; i < 8; ++i) {
+                        if (r0 + i < n) yt[r0 + i] = acc[im][in][i];
+                    }
+                }
+            }
+        }
+    }
+}
+
 extern "C" __global__ void gemm_f32_wmma_k(const float* __restrict__ W,
                                            const float* __restrict__ X,
                                            float* __restrict__ Y,
@@ -2063,6 +2170,14 @@ extern "C" int rad_moe_dn_q4_0_wmma(hipStream_t s, const uint8_t* W, const void*
 
 
 extern "C" int rad_gemm_f32_wmma(hipStream_t s, const float* W, const float* X, float* Y, int n, int k, int B) {
+    if (B >= 32 && (k & 31) == 0 && ((((uintptr_t)W | (uintptr_t)X) & 15u) == 0u)) {
+        if (n > 32 && B >= 128) {
+            gemm_f32_wmma_tiled_k<64, 64><<<dim3((n + 63) / 64, (B + 63) / 64), dim3(128), 0, s>>>(W, X, Y, n, k, B);
+        } else {
+            gemm_f32_wmma_tiled_k<32, 32><<<dim3((n + 31) / 32, (B + 31) / 32), dim3(128), 0, s>>>(W, X, Y, n, k, B);
+        }
+        return 0;
+    }
     gemm_f32_wmma_k<<<dim3((n + 15) / 16, (B + 15) / 16), dim3(128), 0, s>>>(W, X, Y, n, k, B);
     return 0;
 }

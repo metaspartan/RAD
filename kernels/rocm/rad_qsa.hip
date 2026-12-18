@@ -2384,7 +2384,7 @@ __global__ void rad_qsa_gqa_f16_qg2_dh256_k(
     }
 }
 
-__launch_bounds__(128, 3)
+__launch_bounds__(128, 4)
 __global__ void rad_qsa_gqa_fp8_qg2_dh256_k(
     const float* __restrict__ q,
     const uint8_t* __restrict__ kc,
@@ -2459,19 +2459,20 @@ __global__ void rad_qsa_gqa_fp8_qg2_dh256_k(
     for (int db = 0; db < 4; ++db) o_acc[db] = {0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
 
     __shared__ __align__(16) union {
-        uint8_t km[32][272];
-        uint8_t vt[256][40];
+        uint8_t km[16][272];
+        uint32_t vt[256][5];
     } sm_kv;
-    __shared__ float sm_s[4][16][34];
-    __shared__ int sm_tpos[32];
-    __shared__ uint8_t sm_tmask[32];
+    __shared__ float sm_s[4][16][18];
+    __shared__ int sm_tpos[16];
+    __shared__ uint8_t sm_tmask[16];
     __shared__ uint32_t sm_vneed;
 
     int d8 = lane * 8;
     uint8_t my_bit = (uint8_t)(1u << (uint32_t)t_local);
 
     auto process_tile = [&](int n_kv, bool check_mask) {
-        for (int sub = 0; sub < 8; ++sub) {
+#pragma unroll
+        for (int sub = 0; sub < 4; ++sub) {
             int tk = wid + sub * 4;
             int ks = (tk < n_kv) ? sm_tpos[tk] : -1;
             if (ks >= 0) {
@@ -2482,78 +2483,41 @@ __global__ void rad_qsa_gqa_fp8_qg2_dh256_k(
         }
         __syncthreads();
 
-        wmma_f8_v s0_v = {0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
-        wmma_f8_v s1_v = {0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
+        wmma_f8_v s_v = {0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
 #pragma unroll
         for (int db = 0; db < 4; ++db) {
             int dbase = d_off + db * 16 + half * 8;
             uint2 kv0 = *reinterpret_cast<const uint2*>(&sm_kv.km[col][dbase]);
-            s0_v = rad_wmma_f32_16x16x16_fp8(wmma_i2_v{(int32_t)kv0.x, (int32_t)kv0.y}, q_reg[db], s0_v);
-            if (n_kv > 16) {
-                uint2 kv1 = *reinterpret_cast<const uint2*>(&sm_kv.km[16 + col][dbase]);
-                s1_v = rad_wmma_f32_16x16x16_fp8(wmma_i2_v{(int32_t)kv1.x, (int32_t)kv1.y}, q_reg[db], s1_v);
-            }
+            s_v = rad_wmma_f32_16x16x16_fp8(wmma_i2_v{(int32_t)kv0.x, (int32_t)kv0.y}, q_reg[db], s_v);
         }
 #pragma unroll
-        for (int i = 0; i < 8; ++i) {
-            sm_s[wid][col][half * 8 + i] = s0_v[i];
-            if (n_kv > 16) sm_s[wid][col][16 + half * 8 + i] = s1_v[i];
-        }
+        for (int i = 0; i < 8; ++i) sm_s[wid][col][half * 8 + i] = s_v[i];
         __syncthreads();
 
         float local_max = -1e30f;
-        float sc0[8];
-        float sc1[8];
+        float sc_arr[8];
 #pragma unroll
         for (int i = 0; i < 8; ++i) {
-            int tk0 = half * 8 + i;
-            int ks0 = (tk0 < n_kv) ? sm_tpos[tk0] : -1;
-            bool ok0 = vq && (ks0 >= 0);
-            if (ok0 && check_mask && ((sm_tmask[tk0] & my_bit) == 0u)) ok0 = false;
-            if (ok0) {
+            int tk = half * 8 + i;
+            int ks = (tk < n_kv) ? sm_tpos[tk] : -1;
+            bool ok = vq && (ks >= 0);
+            if (ok && check_mask && ((sm_tmask[tk] & my_bit) == 0u)) ok = false;
+            if (ok) {
                 if (is_tree) {
-                    if (ks0 >= pos0 && (((anc >> (uint32_t)(ks0 - pos0)) & 1ULL) == 0ULL)) ok0 = false;
+                    if (ks >= pos0 && (((anc >> (uint32_t)(ks - pos0)) & 1ULL) == 0ULL)) ok = false;
                 } else {
-                    if (ks0 > q_pos) ok0 = false;
+                    if (ks > q_pos) ok = false;
                 }
             }
-            if (ok0) {
-                float sc = ((sm_s[0][col][tk0] + sm_s[1][col][tk0]) + (sm_s[2][col][tk0] + sm_s[3][col][tk0])) * q_scale;
+            if (ok) {
+                float sc = ((sm_s[0][col][tk] + sm_s[1][col][tk]) + (sm_s[2][col][tk] + sm_s[3][col][tk])) * q_scale;
                 if (softcap > 0.0f) sc = softcap * tanhf(sc / softcap) * QSA_LOG2E;
-                sc0[i] = sc;
+                sc_arr[i] = sc;
                 local_max = fmaxf(local_max, sc);
             } else {
-                sc0[i] = -1e30f;
+                sc_arr[i] = -1e30f;
             }
         }
-        if (n_kv > 16) {
-#pragma unroll
-            for (int i = 0; i < 8; ++i) {
-                int tk1 = 16 + half * 8 + i;
-                int ks1 = (tk1 < n_kv) ? sm_tpos[tk1] : -1;
-                bool ok1 = vq && (ks1 >= 0);
-                if (ok1 && check_mask && ((sm_tmask[tk1] & my_bit) == 0u)) ok1 = false;
-                if (ok1) {
-                    if (is_tree) {
-                        if (ks1 >= pos0 && (((anc >> (uint32_t)(ks1 - pos0)) & 1ULL) == 0ULL)) ok1 = false;
-                    } else {
-                        if (ks1 > q_pos) ok1 = false;
-                    }
-                }
-                if (ok1) {
-                    float sc = ((sm_s[0][col][tk1] + sm_s[1][col][tk1]) + (sm_s[2][col][tk1] + sm_s[3][col][tk1])) * q_scale;
-                    if (softcap > 0.0f) sc = softcap * tanhf(sc / softcap) * QSA_LOG2E;
-                    sc1[i] = sc;
-                    local_max = fmaxf(local_max, sc);
-                } else {
-                    sc1[i] = -1e30f;
-                }
-            }
-        } else {
-#pragma unroll
-            for (int i = 0; i < 8; ++i) sc1[i] = -1e30f;
-        }
-
         float tile_max = fmaxf(local_max, __shfl_xor(local_max, 16, 32));
         float m_new = fmaxf(m_q, tile_max);
         uint32_t tmask = 0u;
@@ -2562,8 +2526,7 @@ __global__ void rad_qsa_gqa_fp8_qg2_dh256_k(
             float thr = m_new - 24.0f;
 #pragma unroll
             for (int i = 0; i < 8; ++i) {
-                if (sc0[i] >= thr) tmask |= (1u << (half * 8 + i));
-                if (sc1[i] >= thr) tmask |= (1u << (16 + half * 8 + i));
+                if (sc_arr[i] >= thr) tmask |= (1u << (half * 8 + i));
             }
         }
 #pragma unroll
@@ -2574,56 +2537,54 @@ __global__ void rad_qsa_gqa_fp8_qg2_dh256_k(
         uint32_t vneed = sm_vneed;
         if (vneed == 0u) return;
 
-        for (int sub = 0; sub < 8; ++sub) {
-            int tk = wid + sub * 4;
-            int ks = (tk < n_kv) ? sm_tpos[tk] : -1;
-            if (ks >= 0 && ((vneed >> tk) & 1u)) {
-                uint2 vv = *reinterpret_cast<const uint2*>(vc + (size_t)ks * stride_kv + (size_t)kh * 256u + d8);
-                const uint8_t* vp = reinterpret_cast<const uint8_t*>(&vv);
+        uint32_t wmask = (vneed >> (wid * 4)) & 0xFu;
+        if (wmask == 0u) {
 #pragma unroll
-                for (int j = 0; j < 8; ++j) sm_kv.vt[d8 + j][tk] = vp[j];
-            } else {
-#pragma unroll
-                for (int j = 0; j < 8; ++j) sm_kv.vt[d8 + j][tk] = 0u;
-            }
+            for (int j = 0; j < 8; ++j) sm_kv.vt[d8 + j][wid] = 0u;
+        } else {
+            int tk0 = wid * 4;
+            int ks0 = (tk0 + 0 < n_kv && (wmask & 1u)) ? sm_tpos[tk0 + 0] : -1;
+            int ks1 = (tk0 + 1 < n_kv && (wmask & 2u)) ? sm_tpos[tk0 + 1] : -1;
+            int ks2 = (tk0 + 2 < n_kv && (wmask & 4u)) ? sm_tpos[tk0 + 2] : -1;
+            int ks3 = (tk0 + 3 < n_kv && (wmask & 8u)) ? sm_tpos[tk0 + 3] : -1;
+            uint2 v0 = (ks0 >= 0) ? *reinterpret_cast<const uint2*>(vc + (size_t)ks0 * stride_kv + (size_t)kh * 256u + d8) : make_uint2(0u, 0u);
+            uint2 v1 = (ks1 >= 0) ? *reinterpret_cast<const uint2*>(vc + (size_t)ks1 * stride_kv + (size_t)kh * 256u + d8) : make_uint2(0u, 0u);
+            uint2 v2 = (ks2 >= 0) ? *reinterpret_cast<const uint2*>(vc + (size_t)ks2 * stride_kv + (size_t)kh * 256u + d8) : make_uint2(0u, 0u);
+            uint2 v3 = (ks3 >= 0) ? *reinterpret_cast<const uint2*>(vc + (size_t)ks3 * stride_kv + (size_t)kh * 256u + d8) : make_uint2(0u, 0u);
+            uint32_t p01l = __byte_perm(v0.x, v1.x, 0x5140u);
+            uint32_t p23l = __byte_perm(v2.x, v3.x, 0x5140u);
+            uint32_t p01h = __byte_perm(v0.x, v1.x, 0x7362u);
+            uint32_t p23h = __byte_perm(v2.x, v3.x, 0x7362u);
+            sm_kv.vt[d8 + 0][wid] = __byte_perm(p01l, p23l, 0x5410u);
+            sm_kv.vt[d8 + 1][wid] = __byte_perm(p01l, p23l, 0x7632u);
+            sm_kv.vt[d8 + 2][wid] = __byte_perm(p01h, p23h, 0x5410u);
+            sm_kv.vt[d8 + 3][wid] = __byte_perm(p01h, p23h, 0x7632u);
+            uint32_t q01l = __byte_perm(v0.y, v1.y, 0x5140u);
+            uint32_t q23l = __byte_perm(v2.y, v3.y, 0x5140u);
+            uint32_t q01h = __byte_perm(v0.y, v1.y, 0x7362u);
+            uint32_t q23h = __byte_perm(v2.y, v3.y, 0x7362u);
+            sm_kv.vt[d8 + 4][wid] = __byte_perm(q01l, q23l, 0x5410u);
+            sm_kv.vt[d8 + 5][wid] = __byte_perm(q01l, q23l, 0x7632u);
+            sm_kv.vt[d8 + 6][wid] = __byte_perm(q01h, q23h, 0x5410u);
+            sm_kv.vt[d8 + 7][wid] = __byte_perm(q01h, q23h, 0x7632u);
         }
         __syncthreads();
 
         bool need_rescale = (lane_need && m_q > -1e29f && m_new > m_q);
         float alpha = (!lane_need) ? 1.0f : ((m_q > -1e29f) ? (need_rescale ? exp2f(m_q - m_new) : 1.0f) : 0.0f);
-        float local_sum = 0.0f;
-        wmma_i2_v p0_reg = {0, 0};
-        if ((vneed & 0xFFFFu) != 0u) {
-            float p0 = (lane_need && ((vneed >> (half * 8 + 0)) & 1u) && sc0[0] > -1e20f) ? exp2f(sc0[0] - m_new) : 0.0f;
-            float p1 = (lane_need && ((vneed >> (half * 8 + 1)) & 1u) && sc0[1] > -1e20f) ? exp2f(sc0[1] - m_new) : 0.0f;
-            float p2 = (lane_need && ((vneed >> (half * 8 + 2)) & 1u) && sc0[2] > -1e20f) ? exp2f(sc0[2] - m_new) : 0.0f;
-            float p3 = (lane_need && ((vneed >> (half * 8 + 3)) & 1u) && sc0[3] > -1e20f) ? exp2f(sc0[3] - m_new) : 0.0f;
-            float p4 = (lane_need && ((vneed >> (half * 8 + 4)) & 1u) && sc0[4] > -1e20f) ? exp2f(sc0[4] - m_new) : 0.0f;
-            float p5 = (lane_need && ((vneed >> (half * 8 + 5)) & 1u) && sc0[5] > -1e20f) ? exp2f(sc0[5] - m_new) : 0.0f;
-            float p6 = (lane_need && ((vneed >> (half * 8 + 6)) & 1u) && sc0[6] > -1e20f) ? exp2f(sc0[6] - m_new) : 0.0f;
-            float p7 = (lane_need && ((vneed >> (half * 8 + 7)) & 1u) && sc0[7] > -1e20f) ? exp2f(sc0[7] - m_new) : 0.0f;
-            local_sum += ((p0 + p1) + (p2 + p3)) + ((p4 + p5) + (p6 + p7));
-            p0_reg = {
-                rad_pack4_fp8(p0 * 256.0f, p1 * 256.0f, p2 * 256.0f, p3 * 256.0f),
-                rad_pack4_fp8(p4 * 256.0f, p5 * 256.0f, p6 * 256.0f, p7 * 256.0f)
-            };
-        }
-        wmma_i2_v p1_reg = {0, 0};
-        if ((vneed >> 16) != 0u) {
-            float p0 = (lane_need && ((vneed >> (16 + half * 8 + 0)) & 1u) && sc1[0] > -1e20f) ? exp2f(sc1[0] - m_new) : 0.0f;
-            float p1 = (lane_need && ((vneed >> (16 + half * 8 + 1)) & 1u) && sc1[1] > -1e20f) ? exp2f(sc1[1] - m_new) : 0.0f;
-            float p2 = (lane_need && ((vneed >> (16 + half * 8 + 2)) & 1u) && sc1[2] > -1e20f) ? exp2f(sc1[2] - m_new) : 0.0f;
-            float p3 = (lane_need && ((vneed >> (16 + half * 8 + 3)) & 1u) && sc1[3] > -1e20f) ? exp2f(sc1[3] - m_new) : 0.0f;
-            float p4 = (lane_need && ((vneed >> (16 + half * 8 + 4)) & 1u) && sc1[4] > -1e20f) ? exp2f(sc1[4] - m_new) : 0.0f;
-            float p5 = (lane_need && ((vneed >> (16 + half * 8 + 5)) & 1u) && sc1[5] > -1e20f) ? exp2f(sc1[5] - m_new) : 0.0f;
-            float p6 = (lane_need && ((vneed >> (16 + half * 8 + 6)) & 1u) && sc1[6] > -1e20f) ? exp2f(sc1[6] - m_new) : 0.0f;
-            float p7 = (lane_need && ((vneed >> (16 + half * 8 + 7)) & 1u) && sc1[7] > -1e20f) ? exp2f(sc1[7] - m_new) : 0.0f;
-            local_sum += ((p0 + p1) + (p2 + p3)) + ((p4 + p5) + (p6 + p7));
-            p1_reg = {
-                rad_pack4_fp8(p0 * 256.0f, p1 * 256.0f, p2 * 256.0f, p3 * 256.0f),
-                rad_pack4_fp8(p4 * 256.0f, p5 * 256.0f, p6 * 256.0f, p7 * 256.0f)
-            };
-        }
+        float p0 = (lane_need && ((vneed >> (half * 8 + 0)) & 1u) && sc_arr[0] > -1e20f) ? exp2f(sc_arr[0] - m_new) : 0.0f;
+        float p1 = (lane_need && ((vneed >> (half * 8 + 1)) & 1u) && sc_arr[1] > -1e20f) ? exp2f(sc_arr[1] - m_new) : 0.0f;
+        float p2 = (lane_need && ((vneed >> (half * 8 + 2)) & 1u) && sc_arr[2] > -1e20f) ? exp2f(sc_arr[2] - m_new) : 0.0f;
+        float p3 = (lane_need && ((vneed >> (half * 8 + 3)) & 1u) && sc_arr[3] > -1e20f) ? exp2f(sc_arr[3] - m_new) : 0.0f;
+        float p4 = (lane_need && ((vneed >> (half * 8 + 4)) & 1u) && sc_arr[4] > -1e20f) ? exp2f(sc_arr[4] - m_new) : 0.0f;
+        float p5 = (lane_need && ((vneed >> (half * 8 + 5)) & 1u) && sc_arr[5] > -1e20f) ? exp2f(sc_arr[5] - m_new) : 0.0f;
+        float p6 = (lane_need && ((vneed >> (half * 8 + 6)) & 1u) && sc_arr[6] > -1e20f) ? exp2f(sc_arr[6] - m_new) : 0.0f;
+        float p7 = (lane_need && ((vneed >> (half * 8 + 7)) & 1u) && sc_arr[7] > -1e20f) ? exp2f(sc_arr[7] - m_new) : 0.0f;
+        float local_sum = ((p0 + p1) + (p2 + p3)) + ((p4 + p5) + (p6 + p7));
+        wmma_i2_v p_reg = {
+            rad_pack4_fp8(p0 * 256.0f, p1 * 256.0f, p2 * 256.0f, p3 * 256.0f),
+            rad_pack4_fp8(p4 * 256.0f, p5 * 256.0f, p6 * 256.0f, p7 * 256.0f)
+        };
         if (lane_need) {
             l_q = l_q * alpha + local_sum + __shfl_xor(local_sum, 16, 32);
             m_q = m_new;
@@ -2632,40 +2593,31 @@ __global__ void rad_qsa_gqa_fp8_qg2_dh256_k(
                 for (int db = 0; db < 4; ++db) o_acc[db] *= alpha;
             }
         }
-        if ((vneed & 0xFFFFu) != 0u) {
 #pragma unroll
-            for (int db = 0; db < 4; ++db) {
-                int d_row = d_off + db * 16 + col;
-                uint2 vt0 = *reinterpret_cast<const uint2*>(&sm_kv.vt[d_row][half * 8]);
-                o_acc[db] = rad_wmma_f32_16x16x16_fp8(wmma_i2_v{(int32_t)vt0.x, (int32_t)vt0.y}, p0_reg, o_acc[db]);
-            }
-        }
-        if ((vneed >> 16) != 0u) {
-#pragma unroll
-            for (int db = 0; db < 4; ++db) {
-                int d_row = d_off + db * 16 + col;
-                uint2 vt1 = *reinterpret_cast<const uint2*>(&sm_kv.vt[d_row][16 + half * 8]);
-                o_acc[db] = rad_wmma_f32_16x16x16_fp8(wmma_i2_v{(int32_t)vt1.x, (int32_t)vt1.y}, p1_reg, o_acc[db]);
-            }
+        for (int db = 0; db < 4; ++db) {
+            int d_row = d_off + db * 16 + col;
+            int32_t vt0 = (int32_t)sm_kv.vt[d_row][half * 2 + 0];
+            int32_t vt1 = (int32_t)sm_kv.vt[d_row][half * 2 + 1];
+            o_acc[db] = rad_wmma_f32_16x16x16_fp8(wmma_i2_v{vt0, vt1}, p_reg, o_acc[db]);
         }
         __syncthreads();
     };
 
     int ucnt = grp_union_cnt[grp];
     if (ucnt < 0) {
-        for (int k_base = 0; k_base < max_end_tok; k_base += 32) {
-            int n_kv = min(32, max_end_tok - k_base);
-            if (tid < 32) sm_tpos[tid] = (tid < n_kv) ? (k_base + tid) : -1;
+        for (int k_base = 0; k_base < max_end_tok; k_base += 16) {
+            int n_kv = min(16, max_end_tok - k_base);
+            if (tid < 16) sm_tpos[tid] = (tid < n_kv) ? (k_base + tid) : -1;
             __syncthreads();
             process_tile(n_kv, false);
         }
     } else {
         const uint32_t* usrc = grp_union + (size_t)grp * 1024u;
-        int step_blks = 32 / kpool;
+        int step_blks = 16 / kpool;
         for (int bi = 0; bi < ucnt; bi += step_blks) {
             int nb = min(step_blks, ucnt - bi);
             int n_kv = nb * kpool;
-            if (tid < 32) {
+            if (tid < 16) {
                 int bl = tid / kpool;
                 int sub = tid % kpool;
                 if (bl < nb) {
@@ -2681,9 +2633,9 @@ __global__ void rad_qsa_gqa_fp8_qg2_dh256_k(
             process_tile(n_kv, true);
         }
         int tail_beg = is_tree ? ((pos0 / kpool) * kpool) : (((pos0 + t_blk + 1) / kpool) * kpool);
-        for (int k_base = tail_beg; k_base < max_end_tok; k_base += 32) {
-            int n_kv = min(32, max_end_tok - k_base);
-            if (tid < 32) {
+        for (int k_base = tail_beg; k_base < max_end_tok; k_base += 16) {
+            int n_kv = min(16, max_end_tok - k_base);
+            if (tid < 16) {
                 int ks = (tid < n_kv) ? (k_base + tid) : -1;
                 sm_tpos[tid] = ks;
                 if (is_tree) {
@@ -2727,7 +2679,7 @@ extern "C" int rad_llm_gqa_qsa_fp8(
     if (!rad_rocm_device_is_gfx12()) return 1;
     if (dh != 256 || n_head_kv <= 0 || (n_head % n_head_kv) != 0) return 1;
     int gqa = n_head / n_head_kv;
-    if (gqa != 8 || top_k_blocks > 512 || b <= 128 || kpool < 1 || (32 % kpool) != 0) return 1;
+    if (gqa != 8 || top_k_blocks > 512 || b <= 128 || kpool < 1 || (16 % kpool) != 0) return 1;
     const uint32_t* grp_u = nullptr;
     const int* grp_ucnt = nullptr;
     if (rad_qsa_build_union2(s, top_blocks, n_sel, b, top_k_blocks, &grp_u, &grp_ucnt) != 0) return 1;
