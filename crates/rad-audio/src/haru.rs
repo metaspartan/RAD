@@ -1411,6 +1411,7 @@ impl Haru4BEngine {
 
         let sil = &self.codec.silence_norm;
         let mut llm = self.llm.lock().map_err(|_| anyhow!("haru llm lock poisoned"))?;
+        let min_toks = (word_cnt * 3 / 4).max(3);
         let mut trailing_pads = 0usize;
         for f in 1..target_frames {
             let emb = self.build_step_embed(prev_tok, Some(&prev_lat), Some(sil))?;
@@ -1425,7 +1426,10 @@ impl Haru4BEngine {
                 trailing_pads += 1;
             }
             latents.push(prev_lat.clone());
-            if !generated_toks.is_empty() && f >= 10 && (pred_tok == HARU_EOP_TOKEN_ID || trailing_pads >= 8) {
+            if generated_toks.len() >= min_toks && f >= 12 && (pred_tok == HARU_EOP_TOKEN_ID || trailing_pads >= 10) {
+                break;
+            }
+            if !generated_toks.is_empty() && f >= 16 && trailing_pads >= 12 {
                 break;
             }
         }

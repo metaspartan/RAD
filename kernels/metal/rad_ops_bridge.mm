@@ -2232,8 +2232,8 @@ void rad_bridge_cache_clear() {
         g_bf16_to_f16_cache.clear();
         for (auto& kv : g_q8_to_tp_cache) if (kv.second) to_free.push_back(kv.second);
         g_q8_to_tp_cache.clear();
-        rad_mtl_clear_q8_direct_i8();
     }
+    rad_mtl_clear_q8_direct_i8();
     for (void* p : to_free) hipFree(p);
 }
 }
