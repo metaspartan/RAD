@@ -128,7 +128,9 @@ fn discover_ngram_companion(first_path: &Path) -> Option<std::path::PathBuf> {
                     continue;
                 }
                 let fname = p.file_name().and_then(|s| s.to_str()).unwrap_or("").to_ascii_lowercase();
-                if fname.ends_with(".gguf") && (fname.contains("ngram") || fname.contains("ple")) {
+                if (fname.ends_with(".gguf") || fname.ends_with(".gguf_file"))
+                    && (fname.contains("ngram") || fname.contains("engram") || fname.contains("ple"))
+                {
                     cands.push(p);
                 }
             }
@@ -205,11 +207,20 @@ impl GgufFile {
             Some(Value::I32(v)) => (*v).max(1) as usize,
             _ => initial_shards.len(),
         };
-        let shards = if split_count > 1 {
+        let mut shards = if split_count > 1 {
             discover_split_shards(first_path, split_count)
         } else {
             vec![first_path.clone()]
         };
+        if shards.len() == 1 {
+            let needs_companion = kv.keys().any(|k| k.contains(".ple.") || k.contains(".engram."))
+                && !tensors.keys().any(|k| k.contains("ngram") || k.contains("engram_table"));
+            if needs_companion {
+                if let Some(ng) = discover_ngram_companion(first_path) {
+                    shards.push(ng);
+                }
+            }
+        }
         let mut mmaps = Vec::with_capacity(shards.len());
         mmaps.push(first_mmap);
         for (idx, sp) in shards.iter().enumerate().skip(1) {

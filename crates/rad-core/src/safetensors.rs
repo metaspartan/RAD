@@ -161,6 +161,30 @@ impl ShardedSafetensors {
             entries.sort();
             shard_paths = entries;
         }
+        if !shard_paths.is_empty() && key_substr.map(|sub| sub.contains("ngram") || sub.contains("engram")).unwrap_or(true) {
+            if let Ok(rd) = std::fs::read_dir(path) {
+                let mut extras: Vec<PathBuf> = rd
+                    .filter_map(|e| e.ok().map(|e| e.path()))
+                    .filter(|p| {
+                        p.is_file()
+                            && p.extension().and_then(|s| s.to_str()) == Some("safetensors")
+                            && p.file_name()
+                                .and_then(|s| s.to_str())
+                                .map(|n| {
+                                    let l = n.to_ascii_lowercase();
+                                    l.contains("ngram") || l.contains("engram")
+                                })
+                                .unwrap_or(false)
+                    })
+                    .collect();
+                extras.sort();
+                for ex in extras {
+                    if !shard_paths.contains(&ex) {
+                        shard_paths.push(ex);
+                    }
+                }
+            }
+        }
         if shard_paths.is_empty() {
             return Err(anyhow!("no .safetensors files found in {}", path.display()));
         }
