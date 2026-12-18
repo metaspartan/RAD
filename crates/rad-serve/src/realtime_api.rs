@@ -555,8 +555,15 @@ fn spawn_realtime_response(
                 GenEvent::Token(tid) => {
                     token_ids.push(tid);
                     if let Ok(decoded) = llm.tokenizer.decode(&token_ids, true) {
-                        if decoded.len() > prev_decoded_len {
-                            let delta = decoded[prev_decoded_len..].to_string();
+                        if decoded.ends_with('\u{FFFD}') {
+                            continue;
+                        }
+                        let mut start = prev_decoded_len.min(decoded.len());
+                        while start > 0 && !decoded.is_char_boundary(start) {
+                            start -= 1;
+                        }
+                        if decoded.len() > start {
+                            let delta = decoded[start..].to_string();
                             prev_decoded_len = decoded.len();
                             if ttfa_ms.is_none() {
                                 ttfa_ms = Some(t0.elapsed().as_secs_f64() * 1000.0);
