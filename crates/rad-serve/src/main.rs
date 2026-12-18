@@ -1,5 +1,6 @@
 mod audio_api;
 mod bench;
+mod builtin_tools;
 mod cluster_run;
 mod tp_serve;
 mod grammar;
@@ -2555,6 +2556,7 @@ async fn async_main() -> anyhow::Result<()> {
         prefill_chunk_size: opts.prefill_chunk_size,
         kv_block_size: opts.kv_block_size,
         port: opts.port,
+        switch_lock: tokio::sync::Mutex::new(()),
     });
     if opts.ui_enabled {
         let ui_state = state.clone();

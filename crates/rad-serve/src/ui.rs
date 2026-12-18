@@ -686,6 +686,7 @@ async fn ui_model_switch(
     if !check_ui_auth(&headers, q.api_key.as_deref(), &st) {
         return (StatusCode::UNAUTHORIZED, Json(json!({"error": "unauthorized"}))).into_response();
     }
+    let _switch_guard = st.switch_lock.lock().await;
     let target_norm = match req.target.to_ascii_lowercase().as_str() {
         "llm" => "llm",
         "image" => "image",
@@ -781,9 +782,15 @@ async fn ui_model_switch(
                 Ok((id, path_str))
             }
             "audio" => {
-                if st_bg.get_audio_worker().is_some() {
+                if let Some(old_w) = st_bg.get_audio_worker() {
+                    let old_exited = old_w.exited.clone();
                     st_bg.set_audio_worker(None);
-                    std::thread::sleep(Duration::from_millis(180));
+                    drop(old_w);
+                    let wait_t0 = Instant::now();
+                    while !old_exited.load(Ordering::SeqCst) && wait_t0.elapsed() < Duration::from_secs(15) {
+                        std::thread::sleep(Duration::from_millis(25));
+                    }
+                    std::thread::sleep(Duration::from_millis(80));
                 }
                 let _ = st_bg.ui.take_audio_unload();
                 let _ = st_bg.ui.take_audio_load();
@@ -2359,6 +2366,53 @@ async fn ui_hf_token(
     }
 }
 
+#[derive(Deserialize)]
+struct ToolExecReq {
+    name: String,
+    #[serde(default)]
+    arguments: serde_json::Value,
+}
+
+async fn ui_tools_list(
+    State(st): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Query(q): Query<UiAuthQuery>,
+) -> Response {
+    if !check_ui_auth(&headers, q.api_key.as_deref(), &st) {
+        return (StatusCode::UNAUTHORIZED, Json(json!({"error": "unauthorized"}))).into_response();
+    }
+    Json(json!({
+        "tools": crate::builtin_tools::builtin_tool_definitions()
+    }))
+    .into_response()
+}
+
+async fn ui_tools_exec(
+    State(st): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Query(q): Query<UiAuthQuery>,
+    Json(req): Json<ToolExecReq>,
+) -> Response {
+    if !check_ui_auth(&headers, q.api_key.as_deref(), &st) {
+        return (StatusCode::UNAUTHORIZED, Json(json!({"error": "unauthorized"}))).into_response();
+    }
+    let t0 = Instant::now();
+    let result = crate::builtin_tools::execute_builtin_tool(
+        st.clone(),
+        req.name.clone(),
+        req.arguments,
+    )
+    .await;
+    let elapsed_ms = t0.elapsed().as_secs_f64() * 1000.0;
+    Json(json!({
+        "ok": true,
+        "name": req.name,
+        "result": result,
+        "elapsed_ms": elapsed_ms
+    }))
+    .into_response()
+}
+
 async fn ui_no_auth_mw(
     State(st): State<Arc<AppState>>,
     mut req: axum::extract::Request,
@@ -2436,6 +2490,8 @@ pub(crate) fn build_ui_router(state: Arc<AppState>) -> Router {
         .route("/api/ui/hf/download", post(ui_hf_download))
         .route("/api/ui/hf/cancel", post(ui_hf_cancel))
         .route("/api/ui/hf/token", post(ui_hf_token))
+        .route("/api/ui/tools", get(ui_tools_list))
+        .route("/api/ui/tools/exec", post(ui_tools_exec))
         .route("/api/ui/update/status", get(ui_update_status))
         .route("/api/ui/update/check", get(ui_update_check).post(ui_update_check))
         .route("/api/ui/update/apply", post(ui_update_apply))

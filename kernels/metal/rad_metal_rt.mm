@@ -50,15 +50,16 @@ struct RadMtlGraph {
 };
 
 struct RadMtlStream {
-    id<MTLCommandBuffer> cmd;
-    id<MTLCommandBuffer> last_committed;
-    id<MTLComputeCommandEncoder> enc;
-    id<MTLBlitCommandEncoder> blit_enc;
-    id<MTLComputePipelineState> last_pso;
-    id<MTLBuffer> last_ind_buf;
-    bool capturing;
-    RadMtlGraph* cap_graph;
-    uint32_t op_count;
+    std::recursive_mutex mtx;
+    id<MTLCommandBuffer> cmd = nil;
+    id<MTLCommandBuffer> last_committed = nil;
+    id<MTLComputeCommandEncoder> enc = nil;
+    id<MTLBlitCommandEncoder> blit_enc = nil;
+    id<MTLComputePipelineState> last_pso = nil;
+    id<MTLBuffer> last_ind_buf = nil;
+    bool capturing = false;
+    RadMtlGraph* cap_graph = nullptr;
+    uint32_t op_count = 0;
 };
 
 static id<MTLDevice> g_dev = nil;
@@ -67,6 +68,7 @@ static id<MTLLibrary> g_lib = nil;
 static id<MTLLibrary> g_nax_lib = nil;
 static id<MTLBuffer> g_dummy_buf = nil;
 static id<MTLBuffer> g_stage_buf = nil;
+static std::mutex g_stage_mtx;
 static size_t g_stage_off = 0;
 static constexpr size_t kStageBufSize = 2u * 1024u * 1024u;
 static int g_apple_family = 0;
@@ -74,8 +76,8 @@ static int g_gpu_cores = 0;
 static int g_has_metal4 = 0;
 static int g_metal4_minor = -1;
 static int g_has_nax = 0;
-static uint64_t g_dispatch_gen = 1;
-static RadMtlStream g_default_stream = {nil, nil, nil, nil, nil, nil, false, nullptr, 0};
+static std::atomic<uint64_t> g_dispatch_gen{1};
+static RadMtlStream g_default_stream;
 static std::mutex g_streams_mtx;
 static std::vector<RadMtlStream*> g_streams;
 static std::mutex g_alloc_mtx;
@@ -109,6 +111,7 @@ static void dump_profile() {
     fflush(stderr);
 }
 
+static std::mutex g_scratch_mtx;
 static void* g_arg_scratch = nullptr;
 static size_t g_arg_scratch_sz = 0;
 
@@ -265,8 +268,15 @@ int rad_mtl_is_compact_nax(void) { rad_mtl_init(); return (g_has_nax && g_gpu_co
 int rad_mtl_stream_idle(hipStream_t stream) {
     rad_mtl_init();
     RadMtlStream* st = get_stream(stream);
-    return (!st->capturing && st->cmd == nil && st->last_committed == nil &&
-            g_default_stream.cmd == nil && g_default_stream.last_committed == nil) ? 1 : 0;
+    bool st_idle = false;
+    {
+        std::lock_guard<std::recursive_mutex> slk(st->mtx);
+        st_idle = (!st->capturing && st->cmd == nil && st->last_committed == nil);
+    }
+    if (!st_idle) return 0;
+    if (st == &g_default_stream) return 1;
+    std::lock_guard<std::recursive_mutex> dlk(g_default_stream.mtx);
+    return (g_default_stream.cmd == nil && g_default_stream.last_committed == nil) ? 1 : 0;
 }
 
 void rad_mtl_init(void) {
@@ -502,17 +512,22 @@ void rad_mtl_sync(hipStream_t stream) {
     }
     RadMtlStream* st = get_stream(stream);
     @autoreleasepool {
-        end_all_enc(st);
-        st->op_count = 0;
-        if (st->cmd) {
-            id<MTLCommandBuffer> cb = st->cmd;
-            st->cmd = nil;
-            st->last_committed = nil;
-            [cb commit];
-            [cb waitUntilCompleted];
-        } else if (st->last_committed) {
-            id<MTLCommandBuffer> cb = st->last_committed;
-            st->last_committed = nil;
+        id<MTLCommandBuffer> cb = nil;
+        {
+            std::lock_guard<std::recursive_mutex> slk(st->mtx);
+            end_all_enc(st);
+            st->op_count = 0;
+            if (st->cmd) {
+                cb = st->cmd;
+                st->cmd = nil;
+                st->last_committed = nil;
+                [cb commit];
+            } else if (st->last_committed) {
+                cb = st->last_committed;
+                st->last_committed = nil;
+            }
+        }
+        if (cb) {
             [cb waitUntilCompleted];
         }
     }
@@ -520,8 +535,10 @@ void rad_mtl_sync(hipStream_t stream) {
 
 void rad_mtl_flush_async(hipStream_t stream) {
     RadMtlStream* st = get_stream(stream);
-    if (!st || st->capturing) return;
+    if (!st) return;
     @autoreleasepool {
+        std::lock_guard<std::recursive_mutex> slk(st->mtx);
+        if (st->capturing) return;
         end_all_enc(st);
         st->op_count = 0;
         if (st->cmd) {
@@ -535,25 +552,21 @@ void rad_mtl_flush_async(hipStream_t stream) {
 
 static void sync_all_if_needed(hipStream_t stream) {
     RadMtlStream* st = get_stream(stream);
-    if (st->cmd || st->last_committed) {
-        rad_mtl_sync(stream);
-    }
-    if (st != &g_default_stream && (g_default_stream.cmd || g_default_stream.last_committed)) {
+    rad_mtl_sync(stream);
+    if (st != &g_default_stream) {
         rad_mtl_sync(nullptr);
     }
 }
 
 static void sync_all_streams() {
-    if (g_default_stream.cmd || g_default_stream.last_committed) {
-        rad_mtl_sync(nullptr);
-    }
+    rad_mtl_sync(nullptr);
     std::vector<RadMtlStream*> live;
     {
         std::lock_guard<std::mutex> lk(g_streams_mtx);
         live = g_streams;
     }
     for (RadMtlStream* s : live) {
-        if (s && (s->cmd || s->last_committed)) {
+        if (s) {
             rad_mtl_sync(reinterpret_cast<hipStream_t>(s));
         }
     }
@@ -582,19 +595,9 @@ void rad_mtl_dispatch_res(
     int res_write
 ) {
     if (gx == 0 || gy == 0 || gz == 0 || tx == 0 || ty == 0 || tz == 0) return;
-    ++g_dispatch_gen;
+    g_dispatch_gen.fetch_add(1, std::memory_order_relaxed);
     rad_mtl_init();
     RadMtlStream* st = get_stream(stream);
-    if (g_profile == 1) {
-        @autoreleasepool {
-            end_all_enc(st);
-            if (st->cmd) {
-                [st->cmd commit];
-                [st->cmd waitUntilCompleted];
-                st->cmd = nil;
-            }
-        }
-    }
     __unsafe_unretained id<MTLComputePipelineState> pso = nil;
     get_pso_fast(kernel_name, pso);
     __unsafe_unretained id<MTLBuffer> rbufs[24];
@@ -610,6 +613,17 @@ void rad_mtl_dispatch_res(
         NSUInteger ro = 0;
         resolve_ptr_fast(res_ptrs[i], rb, ro);
         if (rb) rlist[nr++] = rb;
+    }
+    std::lock_guard<std::recursive_mutex> slk(st->mtx);
+    if (g_profile == 1) {
+        @autoreleasepool {
+            end_all_enc(st);
+            if (st->cmd) {
+                [st->cmd commit];
+                [st->cmd waitUntilCompleted];
+                st->cmd = nil;
+            }
+        }
     }
     if (st->blit_enc || !st->enc) {
         @autoreleasepool { ensure_compute_enc(st); }
@@ -678,17 +692,18 @@ void rad_mtl_dispatch_tgmem(
     size_t tg_mem_bytes
 ) {
     if (gx == 0 || gy == 0 || gz == 0 || tx == 0 || ty == 0 || tz == 0) return;
-    ++g_dispatch_gen;
+    g_dispatch_gen.fetch_add(1, std::memory_order_relaxed);
     rad_mtl_init();
     RadMtlStream* st = get_stream(stream);
+    __unsafe_unretained id<MTLComputePipelineState> pso = nil;
+    get_pso_fast(kernel_name, pso);
+    __unsafe_unretained id<MTLBuffer> rbufs[24];
+    NSUInteger roffs[24];
+    for (int i = 0; i < n_bufs; ++i) {
+        resolve_ptr_fast(bufs[i], rbufs[i], roffs[i]);
+    }
+    std::lock_guard<std::recursive_mutex> slk(st->mtx);
     if (!st->capturing && g_profile != 1) {
-        __unsafe_unretained id<MTLComputePipelineState> pso = nil;
-        get_pso_fast(kernel_name, pso);
-        __unsafe_unretained id<MTLBuffer> rbufs[24];
-        NSUInteger roffs[24];
-        for (int i = 0; i < n_bufs; ++i) {
-            resolve_ptr_fast(bufs[i], rbufs[i], roffs[i]);
-        }
         if (st->blit_enc || !st->enc) {
             @autoreleasepool { ensure_compute_enc(st); }
         }
@@ -760,7 +775,7 @@ void rad_mtl_dispatch_indirect(
     size_t params_size
 ) {
     if (tx == 0 || ty == 0 || tz == 0 || !indirect_buf) return;
-    ++g_dispatch_gen;
+    g_dispatch_gen.fetch_add(1, std::memory_order_relaxed);
     rad_mtl_init();
     MtlOp op;
     op.kind = 0;
@@ -781,6 +796,7 @@ void rad_mtl_dispatch_indirect(
     resolve_ptr(indirect_buf, op.ind_buf, base_off);
     op.ind_off = base_off + (NSUInteger)indirect_offset;
     RadMtlStream* st = get_stream(stream);
+    std::lock_guard<std::recursive_mutex> slk(st->mtx);
     if (st->capturing && st->cap_graph) {
         st->cap_graph->ops.push_back(op);
         return;
@@ -815,12 +831,17 @@ void rad_mtl_dispatch_cache(
 ) {
     rad_mtl_init();
     RadMtlStream* st = get_stream(stream);
-    if (!st->capturing) {
+    bool is_capturing = false;
+    {
+        std::lock_guard<std::recursive_mutex> slk(st->mtx);
+        is_capturing = st->capturing;
+    }
+    if (!is_capturing) {
         rad_mtl_dispatch_tgmem(stream, kernel_name, gx, gy, gz, tx, ty, tz, bufs, n_bufs, params, params_size, 0);
         return;
     }
     @autoreleasepool {
-        RadMtlStream tmp = {nil, nil, nil, nil, nil, nil, false, nullptr, 0};
+        RadMtlStream tmp;
         rad_mtl_dispatch_tgmem(reinterpret_cast<hipStream_t>(&tmp), kernel_name, gx, gy, gz, tx, ty, tz, bufs, n_bufs, params, params_size, 0);
         end_all_enc(&tmp);
         if (tmp.cmd) {
@@ -832,7 +853,7 @@ void rad_mtl_dispatch_cache(
 
 void rad_mtl_blit_copy(hipStream_t stream, void* dst, const void* src, size_t bytes) {
     if (bytes == 0) return;
-    ++g_dispatch_gen;
+    g_dispatch_gen.fetch_add(1, std::memory_order_relaxed);
     rad_mtl_init();
     MtlOp op;
     op.kind = 1;
@@ -845,6 +866,7 @@ void rad_mtl_blit_copy(hipStream_t stream, void* dst, const void* src, size_t by
     resolve_ptr(dst, op.blit_dst, op.blit_dst_off);
     op.blit_bytes = bytes;
     RadMtlStream* st = get_stream(stream);
+    std::lock_guard<std::recursive_mutex> slk(st->mtx);
     if (st->capturing && st->cap_graph) {
         st->cap_graph->ops.push_back(op);
         return;
@@ -856,7 +878,7 @@ void rad_mtl_blit_copy(hipStream_t stream, void* dst, const void* src, size_t by
 
 void rad_mtl_blit_zero(hipStream_t stream, void* dst, size_t bytes) {
     if (bytes == 0) return;
-    ++g_dispatch_gen;
+    g_dispatch_gen.fetch_add(1, std::memory_order_relaxed);
     rad_mtl_init();
     MtlOp op;
     op.kind = 2;
@@ -868,6 +890,7 @@ void rad_mtl_blit_zero(hipStream_t stream, void* dst, size_t bytes) {
     resolve_ptr(dst, op.blit_dst, op.blit_dst_off);
     op.blit_bytes = bytes;
     RadMtlStream* st = get_stream(stream);
+    std::lock_guard<std::recursive_mutex> slk(st->mtx);
     if (st->capturing && st->cap_graph) {
         st->cap_graph->ops.push_back(op);
         return;
@@ -885,14 +908,15 @@ int rad_mtl_mps_f16_gemm(hipStream_t stream, const void* w_f16, const void* x_f1
     if (no_mps || b < 64 || n < 64 || k < 64 || (k & 7) != 0 || (n & 3) != 0 || (uint64_t)n * (uint64_t)k * (uint64_t)b < 6000000000ULL) return 0;
     rad_mtl_init();
     RadMtlStream* st = get_stream(stream);
-    if (st->capturing) return 0;
     id<MTLBuffer> bufW = nil, bufX = nil, bufY = nil;
     NSUInteger offW = 0, offX = 0, offY = 0;
     resolve_ptr(w_f16, bufW, offW);
     resolve_ptr(x_f16, bufX, offX);
     resolve_ptr(y_f32, bufY, offY);
     if (!bufW || !bufX || !bufY || (offW & 15) != 0 || (offX & 15) != 0 || (offY & 15) != 0) return 0;
-    ++g_dispatch_gen;
+    std::lock_guard<std::recursive_mutex> slk(st->mtx);
+    if (st->capturing) return 0;
+    g_dispatch_gen.fetch_add(1, std::memory_order_relaxed);
     @autoreleasepool {
         uint64_t key = ((uint64_t)(uint32_t)b << 42) | ((uint64_t)(uint32_t)n << 21) | (uint64_t)(uint32_t)k;
         MPSMatrixMultiplication* mm = nil;
@@ -994,16 +1018,21 @@ int hipMemcpyAsync(void* dst, const void* src, size_t size, int kind, hipStream_
     }
     rad_mtl_init();
     RadMtlStream* st = get_stream(stream);
-    if (kind == 1 && !st->capturing && (st->cmd || st->last_committed) && size <= 65536) {
-        size_t aligned = (size + 15u) & ~(size_t)15u;
-        if (g_stage_off + aligned > kStageBufSize) g_stage_off = 0;
-        {
-            id<MTLBuffer> dst_buf = nil;
-            NSUInteger dst_off = 0;
-            if (try_resolve_ptr(dst, dst_buf, dst_off)) {
-                size_t so = g_stage_off;
-                g_stage_off += aligned;
-                memcpy(static_cast<uint8_t*>(g_stage_buf.contents) + so, src, size);
+    if (kind == 1 && size <= 65536) {
+        id<MTLBuffer> dst_buf = nil;
+        NSUInteger dst_off = 0;
+        if (try_resolve_ptr(dst, dst_buf, dst_off)) {
+            std::lock_guard<std::recursive_mutex> slk(st->mtx);
+            if (!st->capturing && (st->cmd || st->last_committed)) {
+                size_t aligned = (size + 15u) & ~(size_t)15u;
+                size_t so = 0;
+                {
+                    std::lock_guard<std::mutex> glk(g_stage_mtx);
+                    if (g_stage_off + aligned > kStageBufSize) g_stage_off = 0;
+                    so = g_stage_off;
+                    g_stage_off += aligned;
+                    memcpy(static_cast<uint8_t*>(g_stage_buf.contents) + so, src, size);
+                }
                 MtlOp op;
                 op.kind = 1;
                 op.name = "blit_htod";
@@ -1023,28 +1052,31 @@ int hipMemcpyAsync(void* dst, const void* src, size_t size, int kind, hipStream_
             }
         }
     }
-    if (kind == 2 && !st->capturing && (st->cmd || st->last_committed)) {
+    if (kind == 2) {
         id<MTLBuffer> dst_buf = nil;
         NSUInteger dst_off = 0;
         id<MTLBuffer> src_buf = nil;
         NSUInteger src_off = 0;
         if (try_resolve_ptr(dst, dst_buf, dst_off) && try_resolve_ptr(src, src_buf, src_off)) {
-            MtlOp op;
-            op.kind = 1;
-            op.name = "blit_dtoh";
-            op.pso = nil;
-            op.n_bufs = 0;
-            op.params_size = 0;
-            op.tg_mem_bytes = 0;
-            op.blit_src = src_buf;
-            op.blit_src_off = src_off;
-            op.blit_dst = dst_buf;
-            op.blit_dst_off = dst_off;
-            op.blit_bytes = size;
-            @autoreleasepool {
-                encode_op(st, op);
+            std::lock_guard<std::recursive_mutex> slk(st->mtx);
+            if (!st->capturing && (st->cmd || st->last_committed)) {
+                MtlOp op;
+                op.kind = 1;
+                op.name = "blit_dtoh";
+                op.pso = nil;
+                op.n_bufs = 0;
+                op.params_size = 0;
+                op.tg_mem_bytes = 0;
+                op.blit_src = src_buf;
+                op.blit_src_off = src_off;
+                op.blit_dst = dst_buf;
+                op.blit_dst_off = dst_off;
+                op.blit_bytes = size;
+                @autoreleasepool {
+                    encode_op(st, op);
+                }
+                return 0;
             }
-            return 0;
         }
     }
     sync_all_if_needed(stream);
@@ -1054,7 +1086,7 @@ int hipMemcpyAsync(void* dst, const void* src, size_t size, int kind, hipStream_
 
 int hipStreamCreate(hipStream_t* s) {
     rad_mtl_init();
-    RadMtlStream* st = new RadMtlStream{nil, nil, nil, nil, nil, nil, false, nullptr, 0};
+    RadMtlStream* st = new RadMtlStream();
     {
         std::lock_guard<std::mutex> lk(g_streams_mtx);
         g_streams.push_back(st);
@@ -1108,6 +1140,7 @@ int hipStreamBeginCapture(hipStream_t s, int mode) {
     rad_mtl_init();
     RadMtlStream* st = get_stream(s);
     rad_mtl_sync(s);
+    std::lock_guard<std::recursive_mutex> slk(st->mtx);
     st->capturing = true;
     st->cap_graph = new RadMtlGraph();
     return 0;
@@ -1115,6 +1148,7 @@ int hipStreamBeginCapture(hipStream_t s, int mode) {
 
 int hipStreamEndCapture(hipStream_t s, void** g) {
     RadMtlStream* st = get_stream(s);
+    std::lock_guard<std::recursive_mutex> slk(st->mtx);
     st->capturing = false;
     *g = reinterpret_cast<void*>(st->cap_graph);
     st->cap_graph = nullptr;
@@ -1142,6 +1176,7 @@ int hipGraphLaunch(void* exec, hipStream_t s) {
     if (!exec) return 0;
     RadMtlGraph* g = reinterpret_cast<RadMtlGraph*>(exec);
     RadMtlStream* st = get_stream(s);
+    std::lock_guard<std::recursive_mutex> slk(st->mtx);
     @autoreleasepool {
         size_t n = g->ops.size();
         for (size_t i = 0; i < n; ++i) {
@@ -1193,6 +1228,7 @@ int hipGetLastError(void) {
 }
 
 void* rad_mtl_scratch_arg(size_t bytes) {
+    std::lock_guard<std::mutex> lk(g_scratch_mtx);
     if (g_arg_scratch_sz < bytes) {
         if (g_arg_scratch) hipFree(g_arg_scratch);
         hipMalloc(&g_arg_scratch, bytes);
@@ -1202,7 +1238,7 @@ void* rad_mtl_scratch_arg(size_t bytes) {
 }
 
 uint64_t rad_mtl_get_gen(void) {
-    return g_dispatch_gen;
+    return g_dispatch_gen.load(std::memory_order_relaxed);
 }
 
 }

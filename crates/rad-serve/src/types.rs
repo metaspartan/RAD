@@ -369,6 +369,7 @@ pub(crate) struct AppState {
     pub(crate) prefill_chunk_size: usize,
     pub(crate) kv_block_size: usize,
     pub(crate) port: u16,
+    pub(crate) switch_lock: tokio::sync::Mutex<()>,
 }
 
 impl AppState {

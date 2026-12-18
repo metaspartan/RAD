@@ -1,4 +1,5 @@
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use axum::extract::State;
@@ -36,6 +37,7 @@ pub(crate) struct AudioWorkerHandle {
     pub(crate) model_id: String,
     pub(crate) arch: AudioArch,
     pub(crate) cfg: AudioConfig,
+    pub(crate) exited: Arc<AtomicBool>,
 }
 
 fn decode_ref_audio(input: &str, target_sr: u32) -> Option<Vec<f32>> {
@@ -113,6 +115,8 @@ pub(crate) fn spawn_audio_worker_from_path(
     let (tx, mut rx) = mpsc::unbounded_channel::<AudioJob>();
     let (rt_tx, mut rt_rx) = mpsc::unbounded_channel::<RealtimeAudioJob>();
     let (init_tx, init_rx) = std::sync::mpsc::channel::<anyhow::Result<()>>();
+    let exited = Arc::new(AtomicBool::new(false));
+    let exited_worker = exited.clone();
     let worker_model_id = model_id.clone();
     std::thread::spawn(move || {
         let mut pipe: Option<AudioPipeline> = if start_standby {
@@ -143,6 +147,7 @@ pub(crate) fn spawn_audio_worker_from_path(
                         ui.release_vram_owner(3);
                     }
                     let _ = init_tx.send(Err(e));
+                    exited_worker.store(true, Ordering::SeqCst);
                     return;
                 }
             }
@@ -310,6 +315,7 @@ pub(crate) fn spawn_audio_worker_from_path(
             ui.set_audio_resident(false);
             ui.release_vram_owner(3);
         }
+        exited_worker.store(true, Ordering::SeqCst);
     });
     init_rx.recv().map_err(|_| anyhow::anyhow!("audio worker init channel dropped"))??;
     Ok(AudioWorkerHandle {
@@ -318,6 +324,7 @@ pub(crate) fn spawn_audio_worker_from_path(
         model_id,
         arch,
         cfg,
+        exited,
     })
 }
 

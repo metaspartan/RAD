@@ -10,8 +10,8 @@ use rad_audio::AudioArch;
 use serde_json::{json, Value};
 use tokio::sync::{mpsc, oneshot};
 use crate::audio_api::RealtimeAudioJob;
-use crate::grammar::SamplingParams;
-use crate::types::{AppState, GenEvent, GenJob, REQ_SEQ};
+use crate::grammar::{self, SamplingParams};
+use crate::types::{AppState, ChatMessage, GenEvent, GenJob, REQ_SEQ};
 
 static RT_SESSION_SEQ: AtomicU64 = AtomicU64::new(1);
 
@@ -205,15 +205,18 @@ async fn handle_realtime_socket(state: Arc<AppState>, socket: WebSocket) {
         .to_string();
     let mut instructions = "You are RAD Realtime Voice, a concise, helpful, natural conversational AI assistant. Keep spoken replies crisp, natural, and direct without markdown formatting.".to_string();
     let mut vad_enabled = true;
+    let mut tools_enabled = true;
+    let mut custom_tools: Option<Vec<Value>> = None;
     let mut input_sr: u32 = 24000;
     let mut temperature: f32 = 0.7;
-    let mut max_response_tokens: usize = 192;
+    let mut max_response_tokens: usize = 256;
     let mut modalities: Vec<String> = vec!["text".to_string(), "audio".to_string()];
     let mut pcm_buf: Vec<i16> = Vec::new();
     let history = Arc::new(tokio::sync::Mutex::new(Vec::<(String, String)>::new()));
     let mut vad = VadTracker::new();
     let cancel_flag = Arc::new(AtomicBool::new(false));
     let mut turn_seed: u64 = 1001;
+    let init_tools = active_session_tools(tools_enabled, &custom_tools);
 
     let _ = out_tx.send(json!({
         "type": "session.created",
@@ -225,6 +228,9 @@ async fn handle_realtime_socket(state: Arc<AppState>, socket: WebSocket) {
             "modalities": modalities,
             "voice": voice,
             "instructions": instructions,
+            "tools": init_tools,
+            "tool_choice": if tools_enabled { "auto" } else { "none" },
+            "tools_enabled": tools_enabled,
             "input_audio_format": "pcm16",
             "output_audio_format": "pcm16",
             "input_audio_transcription": { "model": "rad-realtime-stt" },
@@ -270,6 +276,7 @@ async fn handle_realtime_socket(state: Arc<AppState>, socket: WebSocket) {
                                 None,
                                 voice.clone(),
                                 instructions.clone(),
+                                active_session_tools(tools_enabled, &custom_tools),
                                 history.clone(),
                                 turn_seed,
                                 temperature,
@@ -315,6 +322,23 @@ async fn handle_realtime_socket(state: Arc<AppState>, socket: WebSocket) {
                             modalities = parsed;
                         }
                     }
+                    if let Some(te) = sess.get("tools_enabled").and_then(|x| x.as_bool()) {
+                        tools_enabled = te;
+                    }
+                    if let Some(tc) = sess.get("tool_choice").and_then(|x| x.as_str()) {
+                        if tc.eq_ignore_ascii_case("none") {
+                            tools_enabled = false;
+                        } else if tc.eq_ignore_ascii_case("auto") {
+                            tools_enabled = true;
+                        }
+                    }
+                    if let Some(tarr) = sess.get("tools").and_then(|x| x.as_array()) {
+                        if tarr.is_empty() {
+                            custom_tools = None;
+                        } else {
+                            custom_tools = Some(tarr.clone());
+                        }
+                    }
                     if let Some(td) = sess.get("turn_detection") {
                         if td.is_null() {
                             vad_enabled = false;
@@ -330,6 +354,7 @@ async fn handle_realtime_socket(state: Arc<AppState>, socket: WebSocket) {
                     }
                 }
                 let (active_model, caps) = current_capabilities(&state);
+                let upd_tools = active_session_tools(tools_enabled, &custom_tools);
                 let _ = out_tx.send(json!({
                     "type": "session.updated",
                     "event_id": next_id("evt"),
@@ -340,6 +365,9 @@ async fn handle_realtime_socket(state: Arc<AppState>, socket: WebSocket) {
                         "modalities": modalities,
                         "voice": voice,
                         "instructions": instructions,
+                        "tools": upd_tools,
+                        "tool_choice": if tools_enabled { "auto" } else { "none" },
+                        "tools_enabled": tools_enabled,
                         "input_audio_format": "pcm16",
                         "output_audio_format": "pcm16",
                         "input_audio_transcription": { "model": "rad-realtime-stt" },
@@ -388,6 +416,7 @@ async fn handle_realtime_socket(state: Arc<AppState>, socket: WebSocket) {
                                         None,
                                         voice.clone(),
                                         instructions.clone(),
+                                        active_session_tools(tools_enabled, &custom_tools),
                                         history.clone(),
                                         turn_seed,
                                         temperature,
@@ -424,6 +453,7 @@ async fn handle_realtime_socket(state: Arc<AppState>, socket: WebSocket) {
                         None,
                         voice.clone(),
                         instructions.clone(),
+                        active_session_tools(tools_enabled, &custom_tools),
                         history.clone(),
                         turn_seed,
                         temperature,
@@ -496,6 +526,7 @@ async fn handle_realtime_socket(state: Arc<AppState>, socket: WebSocket) {
                     explicit_txt,
                     voice.clone(),
                     instructions.clone(),
+                    active_session_tools(tools_enabled, &custom_tools),
                     history.clone(),
                     turn_seed,
                     temperature,
@@ -533,6 +564,52 @@ fn extract_item_text(v: &Value) -> Option<String> {
     None
 }
 
+fn active_session_tools(tools_enabled: bool, custom_tools: &Option<Vec<Value>>) -> Vec<Value> {
+    if !tools_enabled {
+        return Vec::new();
+    }
+    if let Some(ref custom) = custom_tools {
+        if !custom.is_empty() {
+            return custom.clone();
+        }
+    }
+    crate::builtin_tools::realtime_tool_definitions()
+}
+
+fn clean_for_speech(text: &str) -> String {
+    let mut out = text
+        .replace("**", "")
+        .replace("__", "")
+        .replace('`', "")
+        .replace("### ", "")
+        .replace("## ", "")
+        .replace("# ", "");
+    while out.contains("\n\n\n") {
+        out = out.replace("\n\n\n", "\n\n");
+    }
+    out.trim().to_string()
+}
+
+fn split_speech_chunks(text: &str) -> Vec<String> {
+    let clean = text.trim();
+    if clean.len() <= 140 {
+        return if clean.is_empty() { Vec::new() } else { vec![clean.to_string()] };
+    }
+    let mut chunks = Vec::new();
+    let mut cur = String::new();
+    for ch in clean.chars() {
+        cur.push(ch);
+        if matches!(ch, '.' | '!' | '?' | '\n') && cur.trim().len() >= 36 {
+            chunks.push(cur.trim().to_string());
+            cur.clear();
+        }
+    }
+    if !cur.trim().is_empty() {
+        chunks.push(cur.trim().to_string());
+    }
+    chunks
+}
+
 #[allow(clippy::too_many_arguments)]
 fn spawn_realtime_response(
     state: Arc<AppState>,
@@ -543,6 +620,7 @@ fn spawn_realtime_response(
     user_text: Option<String>,
     voice: String,
     instructions: String,
+    session_tools: Vec<Value>,
     history: Arc<tokio::sync::Mutex<Vec<(String, String)>>>,
     seed: u64,
     temperature: f32,
@@ -651,104 +729,222 @@ fn spawn_realtime_response(
         }
 
         let hist_snap = { history.lock().await.clone() };
-        let mut prompt = format!("<|im_start|>system\n{instructions}<|im_end|>\n");
+        let sys_prompt = if !session_tools.is_empty() {
+            format!(
+                "{instructions} You have access to live tools (current time, live weather, calculator, system status, web search). Call a tool whenever the user asks for real-time data, math, weather, current time, or RAD server status. After receiving tool results, answer concisely in plain natural spoken sentences with no markdown."
+            )
+        } else {
+            instructions.clone()
+        };
+        let mut msgs: Vec<ChatMessage> = Vec::new();
+        msgs.push(ChatMessage {
+            role: "system".to_string(),
+            content: json!(sys_prompt),
+            tool_calls: None,
+            tool_call_id: None,
+            name: None,
+            reasoning_content: None,
+        });
         for (role, text) in hist_snap.iter().rev().take(6).rev() {
-            prompt.push_str(&format!("<|im_start|>{role}\n{text}<|im_end|>\n"));
+            msgs.push(ChatMessage {
+                role: role.clone(),
+                content: json!(text),
+                tool_calls: None,
+                tool_call_id: None,
+                name: None,
+                reasoning_content: None,
+            });
         }
         if hist_snap.last().map(|(_, t)| t != &prompt_str).unwrap_or(true) {
-            prompt.push_str(&format!("<|im_start|>user\n{prompt_str}<|im_end|>\n"));
+            msgs.push(ChatMessage {
+                role: "user".to_string(),
+                content: json!(prompt_str),
+                tool_calls: None,
+                tool_call_id: None,
+                name: None,
+                reasoning_content: None,
+            });
         }
-        prompt.push_str("<|im_start|>assistant\n<think>\n</think>\n");
 
-        let prompt_ids: Vec<i32> = match llm.tokenizer.encode(prompt.as_str(), false) {
-            Ok(enc) => enc.get_ids().iter().map(|&x| x as i32).collect(),
-            Err(e) => {
-                let _ = out_tx.send(json!({ "type": "error", "error": { "message": format!("tokenize failed: {e}") } }));
-                return;
-            }
+        let tools_slice = if session_tools.is_empty() {
+            None
+        } else {
+            Some(session_tools.as_slice())
         };
-
-        let (ev_tx, mut ev_rx) = mpsc::unbounded_channel::<GenEvent>();
-        let job = GenJob {
-            req_uid: REQ_SEQ.fetch_add(1, Ordering::Relaxed),
-            endpoint: "/v1/realtime",
-            prompt_ids,
-            images: Vec::new(),
-            max_tokens: max_tokens.clamp(16, 2048),
-            enable_thinking: false,
-            json_grammar: false,
-            ignore_eos: false,
-            cache_salt: 0,
-            echo_logprobs: false,
-            sampling: SamplingParams {
-                temperature: temperature.clamp(0.0, 2.0),
-                top_p: 0.9,
-                top_k: 40,
-                min_p: 0.0,
-                repetition_penalty: 1.05,
-                seed,
-            },
-            tx: ev_tx,
-        };
-        let _ = llm.workers[0].job_tx.send(job);
-
         let mut full_text = String::new();
-        let mut pending_sentence = String::new();
         let mut ttfa_ms: Option<f64> = None;
-        let mut token_ids: Vec<u32> = Vec::new();
-        let mut prev_decoded_len = 0usize;
+
+        for round in 0..3usize {
+            if cancel_flag.load(Ordering::SeqCst) {
+                break;
+            }
+            let (prompt, _, allowed_tools) = crate::std_worker::format_prompt_for_arch_with_tools(
+                llm.arch_kind,
+                &msgs,
+                tools_slice,
+                false,
+            );
+            let prompt_ids: Vec<i32> = match llm.tokenizer.encode(prompt.as_str(), false) {
+                Ok(enc) => enc.get_ids().iter().map(|&x| x as i32).collect(),
+                Err(e) => {
+                    let _ = out_tx.send(json!({ "type": "error", "error": { "message": format!("tokenize failed: {e}") } }));
+                    return;
+                }
+            };
+            let (ev_tx, mut ev_rx) = mpsc::unbounded_channel::<GenEvent>();
+            let job = GenJob {
+                req_uid: REQ_SEQ.fetch_add(1, Ordering::Relaxed),
+                endpoint: "/v1/realtime",
+                prompt_ids,
+                images: Vec::new(),
+                max_tokens: max_tokens.clamp(16, 2048),
+                enable_thinking: false,
+                json_grammar: false,
+                ignore_eos: false,
+                cache_salt: 0,
+                echo_logprobs: false,
+                sampling: SamplingParams {
+                    temperature: temperature.clamp(0.0, 2.0),
+                    top_p: 0.9,
+                    top_k: 40,
+                    min_p: 0.0,
+                    repetition_penalty: 1.05,
+                    seed: seed.wrapping_add(round as u64),
+                },
+                tx: ev_tx,
+            };
+            if llm.workers[0].job_tx.send(job).is_err() {
+                let _ = out_tx.send(json!({ "type": "error", "error": { "message": "LLM worker unavailable" } }));
+                break;
+            }
+            let mut out_ids: Vec<u32> = Vec::new();
+            while let Some(ev) = ev_rx.recv().await {
+                if cancel_flag.load(Ordering::SeqCst) {
+                    break;
+                }
+                match ev {
+                    GenEvent::Token(tid) => out_ids.push(tid),
+                    GenEvent::Done { .. } | GenEvent::Error(_) => break,
+                    _ => {}
+                }
+            }
+            if cancel_flag.load(Ordering::SeqCst) {
+                break;
+            }
+            let parsed = grammar::parse_tokens_for_arch(
+                llm.arch_kind,
+                &out_ids,
+                &llm.tokenizer,
+                false,
+                &allowed_tools,
+                "",
+            );
+            if !parsed.tool_calls.is_empty() && round < 2 {
+                let tc_jsons: Vec<Value> = parsed.tool_calls.iter().map(|tc| tc.to_chat_json()).collect();
+                msgs.push(ChatMessage {
+                    role: "assistant".to_string(),
+                    content: if parsed.content.trim().is_empty() {
+                        Value::Null
+                    } else {
+                        json!(parsed.content)
+                    },
+                    tool_calls: Some(tc_jsons),
+                    tool_call_id: None,
+                    name: None,
+                    reasoning_content: None,
+                });
+                for tc in &parsed.tool_calls {
+                    if cancel_flag.load(Ordering::SeqCst) {
+                        break;
+                    }
+                    let call_id = if tc.id.is_empty() { next_id("call") } else { tc.id.clone() };
+                    let args_val = serde_json::from_str::<Value>(&tc.arguments).unwrap_or_else(|_| json!({}));
+                    let _ = out_tx.send(json!({
+                        "type": "response.function_call_arguments.done",
+                        "event_id": next_id("evt"),
+                        "response_id": resp_id,
+                        "item_id": next_id("item"),
+                        "call_id": call_id,
+                        "name": tc.name,
+                        "arguments": tc.arguments
+                    }));
+                    let _ = out_tx.send(json!({
+                        "type": "rad.tool_call",
+                        "event_id": next_id("evt"),
+                        "response_id": resp_id,
+                        "call_id": call_id,
+                        "name": tc.name,
+                        "arguments": args_val,
+                        "status": "running"
+                    }));
+                    let tool_res = crate::builtin_tools::execute_builtin_tool(
+                        state.clone(),
+                        tc.name.clone(),
+                        args_val.clone(),
+                    )
+                    .await;
+                    let _ = out_tx.send(json!({
+                        "type": "rad.tool_call",
+                        "event_id": next_id("evt"),
+                        "response_id": resp_id,
+                        "call_id": call_id,
+                        "name": tc.name,
+                        "arguments": args_val,
+                        "result": tool_res,
+                        "status": "completed"
+                    }));
+                    msgs.push(ChatMessage {
+                        role: "tool".to_string(),
+                        content: json!(tool_res.to_string()),
+                        tool_calls: None,
+                        tool_call_id: Some(call_id),
+                        name: Some(tc.name.clone()),
+                        reasoning_content: None,
+                    });
+                }
+                continue;
+            }
+            full_text = clean_for_speech(&parsed.content);
+            if ttfa_ms.is_none() {
+                ttfa_ms = Some(t0.elapsed().as_secs_f64() * 1000.0);
+            }
+            if !full_text.is_empty() {
+                let _ = out_tx.send(json!({
+                    "type": "response.audio_transcript.delta",
+                    "event_id": next_id("evt"),
+                    "response_id": resp_id,
+                    "item_id": item_id,
+                    "output_index": 0,
+                    "content_index": 0,
+                    "delta": full_text
+                }));
+            }
+            break;
+        }
 
         let stream_tts_inline = state
             .get_audio_worker()
             .map(|w| w.cfg.modality == rad_audio::AudioModality::Speech)
             .unwrap_or(false);
-
-        while let Some(ev) = ev_rx.recv().await {
-            if cancel_flag.load(Ordering::SeqCst) {
-                break;
-            }
-            match ev {
-                GenEvent::Token(tid) => {
-                    token_ids.push(tid);
-                    if let Ok(decoded) = llm.tokenizer.decode(&token_ids, true) {
-                        if decoded.ends_with('\u{FFFD}') {
-                            continue;
-                        }
-                        let mut start = prev_decoded_len.min(decoded.len());
-                        while start > 0 && !decoded.is_char_boundary(start) {
-                            start -= 1;
-                        }
-                        if decoded.len() > start {
-                            let delta = decoded[start..].to_string();
-                            prev_decoded_len = decoded.len();
-                            if ttfa_ms.is_none() {
-                                ttfa_ms = Some(t0.elapsed().as_secs_f64() * 1000.0);
-                            }
-                            full_text.push_str(&delta);
-                            pending_sentence.push_str(&delta);
-                            let _ = out_tx.send(json!({
-                                "type": "response.audio_transcript.delta",
-                                "response_id": resp_id,
-                                "item_id": item_id,
-                                "delta": delta
-                            }));
-                            let trimmed = pending_sentence.trim();
-                            if stream_tts_inline
-                                && trimmed.len() >= 24
-                                && (trimmed.ends_with('.') || trimmed.ends_with('!') || trimmed.ends_with('?') || trimmed.ends_with('\n'))
-                            {
-                                let speak = std::mem::take(&mut pending_sentence);
-                                maybe_synth_tts_sentence(&state, &out_tx, &cancel_flag, &resp_id, &item_id, &speak, &voice, seed, t0).await;
-                            }
-                        }
-                    }
+        if stream_tts_inline && !cancel_flag.load(Ordering::SeqCst) && !full_text.trim().is_empty() {
+            let chunks = split_speech_chunks(&full_text);
+            for (ci, ch_txt) in chunks.iter().enumerate() {
+                if cancel_flag.load(Ordering::SeqCst) {
+                    break;
                 }
-                GenEvent::Done { .. } | GenEvent::Error(_) => break,
-                _ => {}
+                maybe_synth_tts_sentence(
+                    &state,
+                    &out_tx,
+                    &cancel_flag,
+                    &resp_id,
+                    &item_id,
+                    ch_txt,
+                    &voice,
+                    seed.wrapping_add(ci as u64 + 1),
+                    t0,
+                )
+                .await;
             }
-        }
-        if !cancel_flag.load(Ordering::SeqCst) && !pending_sentence.trim().is_empty() {
-            maybe_synth_tts_sentence(&state, &out_tx, &cancel_flag, &resp_id, &item_id, &pending_sentence, &voice, seed.wrapping_add(1), t0).await;
         }
         if !full_text.trim().is_empty() {
             let mut h = history.lock().await;

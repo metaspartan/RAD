@@ -1821,15 +1821,18 @@
   async function switchActiveModel(target, path, opts) {
     const o = opts || {};
     if (!path) throw new Error('Select a local model first');
+    if (state.switchingTarget) throw new Error('Model switch already in progress (' + state.switchingTarget + ')');
     const unloadOthers = o.unloadOthers !== false;
     const statusEl = o.statusEl || null;
     const btn = o.triggerBtn || null;
+    const selEl = o.selectEl || null;
     const prevBtnTxt = btn ? btn.textContent : '';
     state.switchingTarget = target;
     if (btn) {
       btn.disabled = true;
       btn.textContent = 'Switching...';
     }
+    if (selEl) selEl.disabled = true;
     const shortName = o.name || path.split(/[\\/]/).filter(Boolean).pop() || target;
     if (statusEl) {
       statusEl.classList.remove('hidden');
@@ -1874,6 +1877,7 @@
         btn.disabled = false;
         btn.textContent = prevBtnTxt || 'Switch & Load';
       }
+      if (selEl) selEl.disabled = false;
     }
   }
 
@@ -2416,6 +2420,80 @@
     };
   }
 
+  async function loadBuiltinTools() {
+    if (Array.isArray(state.builtinTools) && state.builtinTools.length) return state.builtinTools;
+    try {
+      const res = await apiFetch('/api/ui/tools');
+      if (res.ok) {
+        const d = await res.json();
+        if (Array.isArray(d.tools)) {
+          state.builtinTools = d.tools;
+          return state.builtinTools;
+        }
+      }
+    } catch (_) {}
+    return [];
+  }
+
+  function summarizeToolResult(name, result) {
+    if (!result || typeof result !== 'object') return String(result || '');
+    if (result.error) return 'error: ' + result.error;
+    if (name === 'get_current_time') {
+      return [result.time_12h || result.time_24h, result.date, result.tz_abbr || result.timezone].filter(Boolean).join(' · ');
+    }
+    if (name === 'get_weather') {
+      if (result.summary) return result.summary;
+      const parts = [result.location, result.temp_f ? (result.temp_f + '°F (' + result.temp_c + '°C)') : '', result.condition, result.humidity_pct ? ('humidity ' + result.humidity_pct + '%') : ''];
+      return parts.filter(Boolean).join(' · ');
+    }
+    if (name === 'calculate') {
+      return (result.expression ? (result.expression + ' = ') : '') + (result.formatted !== undefined ? result.formatted : result.result);
+    }
+    if (name === 'get_system_status') {
+      const g = Array.isArray(result.gpus) && result.gpus[0];
+      const gTxt = g ? (g.name + ' ' + g.vram_used_gb + '/' + g.vram_total_gb + 'GB') : result.backend;
+      return [gTxt, 'fleet ' + (result.fleet_online || 1) + '/' + (result.fleet_total || 1), (result.loaded_models || []).join(', ')].filter(Boolean).join(' · ');
+    }
+    if (name === 'web_search') {
+      if (result.summary) return result.summary.slice(0, 180);
+      const first = Array.isArray(result.results) && result.results[0];
+      return first ? (first.snippet || first.title || '').slice(0, 180) : 'no results';
+    }
+    const raw = JSON.stringify(result);
+    return raw.length > 180 ? (raw.slice(0, 177) + '...') : raw;
+  }
+
+  function createToolPillEl(name, argsObj, status, resultObj) {
+    const pill = document.createElement('div');
+    pill.className = 'tool-pill' + (status === 'running' ? ' running' : '');
+    const head = document.createElement('div');
+    head.className = 'tool-pill-head';
+    const badge = document.createElement('span');
+    badge.className = 'tool-pill-badge';
+    badge.textContent = status === 'running' ? 'TOOL RUNNING' : 'TOOL';
+    const nm = document.createElement('span');
+    nm.className = 'tool-pill-name';
+    nm.textContent = name || 'tool';
+    const ar = document.createElement('span');
+    ar.className = 'tool-pill-args';
+    let argStr = '';
+    if (argsObj && typeof argsObj === 'object' && Object.keys(argsObj).length) {
+      argStr = '(' + Object.entries(argsObj).map(([k, v]) => k + '=' + JSON.stringify(v)).join(', ') + ')';
+    } else if (typeof argsObj === 'string' && argsObj.trim() && argsObj.trim() !== '{}') {
+      argStr = argsObj.trim();
+    }
+    ar.textContent = argStr;
+    head.appendChild(badge);
+    head.appendChild(nm);
+    if (argStr) head.appendChild(ar);
+    const resEl = document.createElement('div');
+    resEl.className = 'tool-pill-res';
+    resEl.textContent = status === 'running' ? 'executing...' : summarizeToolResult(name, resultObj);
+    pill.appendChild(head);
+    pill.appendChild(resEl);
+    return pill;
+  }
+
   async function sendChat() {
     if (state.chatBusy) return;
     const inp = $('chatInput');
@@ -2439,12 +2517,15 @@
 
     const aDiv = document.createElement('div');
     aDiv.className = 'msg msg-assistant';
+    const toolsWrap = document.createElement('div');
+    toolsWrap.className = 'msg-tools';
     const thinkEl = document.createElement('div');
     thinkEl.className = 'msg-think hidden';
     const bodyEl = document.createElement('div');
     const metaEl = document.createElement('div');
     metaEl.className = 'msg-meta';
     metaEl.textContent = 'prefilling...';
+    aDiv.appendChild(toolsWrap);
     aDiv.appendChild(thinkEl);
     aDiv.appendChild(bodyEl);
     aDiv.appendChild(metaEl);
@@ -2456,77 +2537,148 @@
     let tokCount = 0;
     let fullText = '';
     let fullThink = '';
+    let lastUsage = null;
 
     try {
       await ensureSelectedModelLoaded('llm', 'llmModelSelect', 'llmAutoUnload', $('llmSwitchStatus'));
       const model = (state.snap && state.snap.model && state.snap.model.name) || 'rad';
-      const sysTxt = ($('chatSysPrompt') && $('chatSysPrompt').value.trim()) || '';
-      const msgsPayload = sysTxt ? [{ role: 'system', content: sysTxt }].concat(state.chatHistory) : state.chatHistory;
-      const res = await apiFetch('/v1/chat/completions', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        signal: state.chatAbort ? state.chatAbort.signal : undefined,
-        body: JSON.stringify({
+      const useTools = $('chatTools') ? !!$('chatTools').checked : false;
+      const toolsDefs = useTools ? await loadBuiltinTools() : [];
+      const rawSys = ($('chatSysPrompt') && $('chatSysPrompt').value.trim()) || '';
+      const sysTxt = useTools && toolsDefs.length
+        ? (rawSys ? (rawSys + ' You have access to live tools (time, weather, calculator, system status, web search). Use them when helpful.') : 'You are RAD Assistant with live built-in tools (current time, live weather, calculator, RAD system/fleet status, web search). Use these tools whenever the user asks for live information, calculations, or node status.')
+        : rawSys;
+      const turnMessages = sysTxt ? [{ role: 'system', content: sysTxt }].concat(state.chatHistory) : state.chatHistory.slice();
+
+      for (let round = 0; round < 4; round++) {
+        const reqBody = {
           model,
-          messages: msgsPayload,
+          messages: turnMessages,
           stream: true,
           stream_options: { include_usage: true },
           temperature: parseFloat($('chatTemp').value) || 0.0,
           max_tokens: parseInt($('chatMaxTok').value, 10) || 512,
           chat_template_kwargs: { enable_thinking: $('chatThink').checked },
-        }),
-      });
-      if (!res.ok) {
-        throw new Error((await res.text()) || ('HTTP ' + res.status));
-      }
-      const reader = res.body.getReader();
-      const dec = new TextDecoder();
-      let buf = '';
-      let usage = null;
-      while (true) {
-        const { done, value } = await reader.read();
-        if (done) break;
-        buf += dec.decode(value, { stream: true });
-        const lines = buf.split('\n');
-        buf = lines.pop() || '';
-        for (const raw of lines) {
-          const line = raw.trim();
-          if (!line.startsWith('data:')) continue;
-          const payload = line.slice(5).trim();
-          if (payload === '[DONE]') continue;
-          try {
-            const obj = JSON.parse(payload);
-            if (obj.usage) usage = obj.usage;
-            const d = obj.choices && obj.choices[0] && obj.choices[0].delta;
-            if (d) {
-              if (d.reasoning_content) {
-                if (!firstTokAt) firstTokAt = performance.now();
-                tokCount += 1;
-                fullThink += d.reasoning_content;
-                thinkEl.classList.remove('hidden');
-                thinkEl.textContent = fullThink;
-              }
-              if (d.content) {
-                if (!firstTokAt) firstTokAt = performance.now();
-                tokCount += 1;
-                fullText += d.content;
-                bodyEl.textContent = fullText;
-              }
-              const s = Math.max(0.01, (performance.now() - (firstTokAt || t0)) / 1000);
-              const liveTps = state.snap && state.snap.summary && state.snap.summary.phase === 'generating'
-                ? (state.snap.summary.live_decode_tps || state.snap.summary.live_avg_decode_tps || 0)
-                : 0;
-              metaEl.textContent = liveTps > 0
-                ? (tokCount + ' chunks · ' + liveTps.toFixed(1) + ' tok/s')
-                : (tokCount + ' chunks · ' + (tokCount / s).toFixed(1) + ' ch/s');
-              feed.scrollTop = feed.scrollHeight;
-            }
-          } catch (_) {}
+        };
+        if (useTools && toolsDefs.length) {
+          reqBody.tools = toolsDefs;
         }
+        const res = await apiFetch('/v1/chat/completions', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          signal: state.chatAbort ? state.chatAbort.signal : undefined,
+          body: JSON.stringify(reqBody),
+        });
+        if (!res.ok) {
+          throw new Error((await res.text()) || ('HTTP ' + res.status));
+        }
+        const reader = res.body.getReader();
+        const dec = new TextDecoder();
+        let buf = '';
+        let roundText = '';
+        const tcMap = {};
+        while (true) {
+          const { done, value } = await reader.read();
+          if (done) break;
+          buf += dec.decode(value, { stream: true });
+          const lines = buf.split('\n');
+          buf = lines.pop() || '';
+          for (const raw of lines) {
+            const line = raw.trim();
+            if (!line.startsWith('data:')) continue;
+            const payload = line.slice(5).trim();
+            if (payload === '[DONE]') continue;
+            try {
+              const obj = JSON.parse(payload);
+              if (obj.usage) lastUsage = obj.usage;
+              const d = obj.choices && obj.choices[0] && obj.choices[0].delta;
+              if (d) {
+                if (d.reasoning_content) {
+                  if (!firstTokAt) firstTokAt = performance.now();
+                  tokCount += 1;
+                  fullThink += d.reasoning_content;
+                  thinkEl.classList.remove('hidden');
+                  thinkEl.textContent = fullThink;
+                }
+                if (d.content) {
+                  if (!firstTokAt) firstTokAt = performance.now();
+                  tokCount += 1;
+                  roundText += d.content;
+                  fullText += d.content;
+                  bodyEl.textContent = fullText;
+                }
+                if (Array.isArray(d.tool_calls)) {
+                  for (const tc of d.tool_calls) {
+                    const idx = typeof tc.index === 'number' ? tc.index : 0;
+                    if (!tcMap[idx]) {
+                      tcMap[idx] = { id: tc.id || ('call_' + round + '_' + idx), type: 'function', function: { name: '', arguments: '' } };
+                    }
+                    if (tc.id) tcMap[idx].id = tc.id;
+                    if (tc.function) {
+                      if (tc.function.name) tcMap[idx].function.name += tc.function.name;
+                      if (tc.function.arguments) tcMap[idx].function.arguments += tc.function.arguments;
+                    }
+                  }
+                }
+                const s = Math.max(0.01, (performance.now() - (firstTokAt || t0)) / 1000);
+                const liveTps = state.snap && state.snap.summary && state.snap.summary.phase === 'generating'
+                  ? (state.snap.summary.live_decode_tps || state.snap.summary.live_avg_decode_tps || 0)
+                  : 0;
+                metaEl.textContent = liveTps > 0
+                  ? (tokCount + ' chunks · ' + liveTps.toFixed(1) + ' tok/s')
+                  : (tokCount + ' chunks · ' + (tokCount / s).toFixed(1) + ' ch/s');
+                feed.scrollTop = feed.scrollHeight;
+              }
+            } catch (_) {}
+          }
+        }
+        const toolCalls = Object.keys(tcMap).sort((a, b) => Number(a) - Number(b)).map((k) => tcMap[k]).filter((tc) => tc.function && tc.function.name);
+        if (toolCalls.length > 0 && round < 3) {
+          turnMessages.push({
+            role: 'assistant',
+            content: roundText || null,
+            tool_calls: toolCalls,
+          });
+          for (const tc of toolCalls) {
+            const tName = tc.function.name;
+            let tArgs = {};
+            try { tArgs = JSON.parse(tc.function.arguments || '{}'); } catch (_) { tArgs = {}; }
+            const pill = createToolPillEl(tName, tArgs, 'running', null);
+            toolsWrap.appendChild(pill);
+            metaEl.textContent = 'running tool ' + tName + '...';
+            feed.scrollTop = feed.scrollHeight;
+            let toolRes = { error: 'tool execution failed' };
+            try {
+              const tres = await apiFetch('/api/ui/tools/exec', {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                signal: state.chatAbort ? state.chatAbort.signal : undefined,
+                body: JSON.stringify({ name: tName, arguments: tArgs }),
+              });
+              const td = await tres.json();
+              toolRes = td && td.result !== undefined ? td.result : td;
+            } catch (err) {
+              toolRes = { error: err.message };
+            }
+            const donePill = createToolPillEl(tName, tArgs, 'completed', toolRes);
+            pill.replaceWith(donePill);
+            turnMessages.push({
+              role: 'tool',
+              tool_call_id: tc.id,
+              name: tName,
+              content: JSON.stringify(toolRes),
+            });
+          }
+          metaEl.textContent = 'generating answer...';
+          feed.scrollTop = feed.scrollHeight;
+          continue;
+        }
+        break;
       }
+
       const totalMs = performance.now() - t0;
       const ttft = firstTokAt ? firstTokAt - t0 : totalMs;
-      const outTok = (usage && usage.completion_tokens) || tokCount;
+      const outTok = (lastUsage && lastUsage.completion_tokens) || tokCount;
       const genS = Math.max(0.005, (performance.now() - (firstTokAt || t0)) / 1000);
       metaEl.textContent = outTok + ' tok · ' + (outTok / genS).toFixed(1) + ' tok/s · ttft ' + Math.round(ttft) + 'ms';
       state.chatHistory.push({ role: 'assistant', content: fullText });
@@ -4220,6 +4372,7 @@
           unloadOthers,
           statusEl: $(sp.statusId),
           triggerBtn: btn,
+          selectEl: sel,
           name,
         }).then(() => {
           if (sp.refreshRt && window._radRtRefreshSession) window._radRtRefreshSession();
@@ -4795,6 +4948,7 @@
         session: {
           voice: $('rtVoiceSelect') ? ($('rtVoiceSelect').value || 'default') : 'default',
           instructions: $('rtInstructions') ? $('rtInstructions').value : '',
+          tools_enabled: $('rtToolsToggle') ? !!$('rtToolsToggle').checked : true,
           sample_rate: 24000,
           turn_detection: $('rtVadToggle') && $('rtVadToggle').checked ? { type: 'server_vad', threshold: 0.018 } : null,
         },
@@ -4964,6 +5118,24 @@
           case 'rad.tts_error':
             showToast('Neural voice error: ' + (msg.message || 'unknown'), 'warn');
             break;
+          case 'rad.tool_call': {
+            const box = $('rtTranscript');
+            if (box) {
+              const empty = box.querySelector('.empty');
+              if (empty) empty.remove();
+              const cid = msg.call_id || ('call_' + Date.now());
+              const pill = createToolPillEl(msg.name || 'tool', msg.arguments || {}, msg.status || 'completed', msg.result || null);
+              pill.dataset.callId = cid;
+              const existing = box.querySelector('.tool-pill[data-call-id="' + CSS.escape(cid) + '"]');
+              if (existing) existing.replaceWith(pill);
+              else box.appendChild(pill);
+              box.scrollTop = box.scrollHeight;
+            }
+            if (msg.status === 'running') {
+              setRtMode('thinking', 'Running tool: ' + (msg.name || 'tool') + '...');
+            }
+            break;
+          }
           case 'rad.stt_notice':
             rt.assistantBusy = false;
             setRtMode(rt.micActive ? 'listening' : 'standby', msg.message || 'Listening...');
@@ -5085,9 +5257,13 @@
         const opt = $('rtModelSelect').options[$('rtModelSelect').selectedIndex];
         const name = (opt && opt.dataset && opt.dataset.name) || '';
         const unloadOthers = $('rtAutoUnload') ? !!$('rtAutoUnload').checked : false;
+        if (rt.connected) {
+          stopPlayback();
+          sendWs({ type: 'response.cancel' });
+        }
         try {
           setRtMode('thinking', 'Switching voice model to ' + (name || val) + '...');
-          await switchActiveModel('audio', val, { unloadOthers, triggerBtn: $('btnRtSwitch'), statusEl: $('rtSessionInfo'), name });
+          await switchActiveModel('audio', val, { unloadOthers, triggerBtn: $('btnRtSwitch'), selectEl: $('rtModelSelect'), statusEl: $('rtSessionInfo'), name });
           if (rt.connected) sendSessionUpdate();
           setRtMode(rt.micActive ? 'listening' : 'standby', 'Loaded ' + (name || 'voice model') + ' · ready');
         } catch (err) {
@@ -5097,6 +5273,7 @@
     }
     if ($('rtVoiceSelect')) $('rtVoiceSelect').addEventListener('change', sendSessionUpdate);
     if ($('rtVadToggle')) $('rtVadToggle').addEventListener('change', sendSessionUpdate);
+    if ($('rtToolsToggle')) $('rtToolsToggle').addEventListener('change', sendSessionUpdate);
     if ($('rtInstructions')) $('rtInstructions').addEventListener('change', sendSessionUpdate);
 
     const triggerTextTurn = async () => {

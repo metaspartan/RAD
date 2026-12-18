@@ -2203,6 +2203,55 @@ textarea:focus, input:focus, select:focus {
   background: rgba(46, 230, 166, 0.10);
   border: 1px solid rgba(46, 230, 166, 0.35);
 }
+.tool-pill {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  padding: 7px 10px;
+  margin-bottom: 6px;
+  border-radius: 5px;
+  background: rgba(46, 230, 166, 0.06);
+  border: 1px solid rgba(46, 230, 166, 0.28);
+  font-family: var(--mono);
+  font-size: 11px;
+  color: var(--ink-2);
+}
+.tool-pill.running {
+  background: rgba(229, 192, 123, 0.07);
+  border-color: rgba(229, 192, 123, 0.35);
+}
+.tool-pill-head {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+.tool-pill-badge {
+  font-size: 9.5px;
+  letter-spacing: 0.07em;
+  padding: 1px 5px;
+  border-radius: 3px;
+  color: var(--mint);
+  background: rgba(46, 230, 166, 0.14);
+}
+.tool-pill.running .tool-pill-badge {
+  color: var(--ochre);
+  background: rgba(229, 192, 123, 0.16);
+}
+.tool-pill-name {
+  color: var(--ink);
+  font-weight: 600;
+}
+.tool-pill-args {
+  color: var(--ink-3);
+  word-break: break-word;
+}
+.tool-pill-res {
+  color: var(--ink-2);
+  font-size: 10.5px;
+  white-space: pre-wrap;
+  word-break: break-word;
+}
 
 @media (max-width: 1120px) {
   .hero { grid-template-columns: 1fr; gap: 22px; }
