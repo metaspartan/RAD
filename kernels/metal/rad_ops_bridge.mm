@@ -2168,57 +2168,72 @@ int rad_attn_uni_ex(hipStream_t s, const float* q, const float* r, const float* 
 static std::mutex g_bridge_evict_mtx;
 void rad_bridge_evict_ptr(const void* ptr) {
     if (!ptr) return;
-    std::lock_guard<std::mutex> lk(g_bridge_evict_mtx);
-    auto it_q4 = g_q4_to_i8_cache.find(ptr);
-    if (it_q4 != g_q4_to_i8_cache.end()) {
-        Q4I8Entry e = it_q4->second;
-        g_q4_to_i8_cache.erase(it_q4);
-        if (g_q4_to_i8_bytes >= e.bytes) g_q4_to_i8_bytes -= e.bytes; else g_q4_to_i8_bytes = 0;
-        if (e.wi8) hipFree(e.wi8);
-        if (e.sw) hipFree(e.sw);
-    }
-    auto it_f32 = g_f32_to_f16_cache.find(ptr);
-    if (it_f32 != g_f32_to_f16_cache.end()) {
-        void* p = it_f32->second;
-        g_f32_to_f16_cache.erase(it_f32);
-        if (p) hipFree(p);
-    }
-    auto it_bf16 = g_bf16_to_f16_cache.find(ptr);
-    if (it_bf16 != g_bf16_to_f16_cache.end()) {
-        void* p = it_bf16->second;
-        g_bf16_to_f16_cache.erase(it_bf16);
-        if (p) hipFree(p);
-    }
-    auto it_q8 = g_q8_to_tp_cache.find(ptr);
-    if (it_q8 != g_q8_to_tp_cache.end()) {
-        void* p = it_q8->second;
-        g_q8_to_tp_cache.erase(it_q8);
-        if (p) hipFree(p);
-    }
-    g_tp_q4.erase(ptr);
-    g_tp_nvfp4.erase(ptr);
-    for (int i = 0; i < 16; ++i) {
-        if (g_xf16_slots[i].xq == ptr || g_xf16_slots[i].src_f32 == ptr) {
-            g_xf16_slots[i].xq = nullptr;
-            g_xf16_slots[i].src_f32 = nullptr;
-            g_xf16_slots[i].i8_valid = 0;
+    std::vector<void*> to_free;
+    {
+        std::lock_guard<std::mutex> lk(g_bridge_evict_mtx);
+        auto it_q4 = g_q4_to_i8_cache.find(ptr);
+        if (it_q4 != g_q4_to_i8_cache.end()) {
+            Q4I8Entry e = it_q4->second;
+            g_q4_to_i8_cache.erase(it_q4);
+            if (g_q4_to_i8_bytes >= e.bytes) g_q4_to_i8_bytes -= e.bytes; else g_q4_to_i8_bytes = 0;
+            if (e.wi8) to_free.push_back(e.wi8);
+            if (e.sw) to_free.push_back(e.sw);
         }
+        auto it_f32 = g_f32_to_f16_cache.find(ptr);
+        if (it_f32 != g_f32_to_f16_cache.end()) {
+            void* p = it_f32->second;
+            g_f32_to_f16_cache.erase(it_f32);
+            if (p) to_free.push_back(p);
+        }
+        auto it_bf16 = g_bf16_to_f16_cache.find(ptr);
+        if (it_bf16 != g_bf16_to_f16_cache.end()) {
+            void* p = it_bf16->second;
+            g_bf16_to_f16_cache.erase(it_bf16);
+            if (p) to_free.push_back(p);
+        }
+        auto it_q8 = g_q8_to_tp_cache.find(ptr);
+        if (it_q8 != g_q8_to_tp_cache.end()) {
+            void* p = it_q8->second;
+            g_q8_to_tp_cache.erase(it_q8);
+            if (p) to_free.push_back(p);
+        }
+        g_tp_q4.erase(ptr);
+        g_tp_nvfp4.erase(ptr);
+        for (int i = 0; i < 16; ++i) {
+            if (g_xf16_slots[i].xq == ptr || g_xf16_slots[i].src_f32 == ptr) {
+                g_xf16_slots[i].xq = nullptr;
+                g_xf16_slots[i].src_f32 = nullptr;
+                g_xf16_slots[i].i8_valid = 0;
+            }
+        }
+        if (g_flux_f16_tag == ptr) g_flux_f16_tag = nullptr;
+        if (g_router_part_tag == ptr) g_router_part_tag = nullptr;
+        if (g_attn_q_h16_tag == ptr) g_attn_q_h16_tag = nullptr;
+        if (g_moe_act_f16_tag == ptr) g_moe_act_f16_tag = nullptr;
     }
-    if (g_flux_f16_tag == ptr) g_flux_f16_tag = nullptr;
-    if (g_router_part_tag == ptr) g_router_part_tag = nullptr;
-    if (g_attn_q_h16_tag == ptr) g_attn_q_h16_tag = nullptr;
-    if (g_moe_act_f16_tag == ptr) g_moe_act_f16_tag = nullptr;
+    for (void* p : to_free) hipFree(p);
 }
 void rad_bridge_cache_clear() {
     hipStreamSynchronize(nullptr);
-    for (auto& kv : g_q4_to_i8_cache) { if (kv.second.wi8) hipFree(kv.second.wi8); if (kv.second.sw) hipFree(kv.second.sw); }
-    g_q4_to_i8_cache.clear(); g_q4_to_i8_bytes = 0; g_tp_q4.clear(); g_tp_nvfp4.clear();
-    for (auto& kv : g_f32_to_f16_cache) if (kv.second) hipFree(kv.second);
-    g_f32_to_f16_cache.clear();
-    for (auto& kv : g_bf16_to_f16_cache) if (kv.second) hipFree(kv.second);
-    g_bf16_to_f16_cache.clear();
-    for (auto& kv : g_q8_to_tp_cache) if (kv.second) hipFree(kv.second);
-    g_q8_to_tp_cache.clear();
-    rad_mtl_clear_q8_direct_i8();
+    std::vector<void*> to_free;
+    {
+        std::lock_guard<std::mutex> lk(g_bridge_evict_mtx);
+        for (auto& kv : g_q4_to_i8_cache) {
+            if (kv.second.wi8) to_free.push_back(kv.second.wi8);
+            if (kv.second.sw) to_free.push_back(kv.second.sw);
+        }
+        g_q4_to_i8_cache.clear();
+        g_q4_to_i8_bytes = 0;
+        g_tp_q4.clear();
+        g_tp_nvfp4.clear();
+        for (auto& kv : g_f32_to_f16_cache) if (kv.second) to_free.push_back(kv.second);
+        g_f32_to_f16_cache.clear();
+        for (auto& kv : g_bf16_to_f16_cache) if (kv.second) to_free.push_back(kv.second);
+        g_bf16_to_f16_cache.clear();
+        for (auto& kv : g_q8_to_tp_cache) if (kv.second) to_free.push_back(kv.second);
+        g_q8_to_tp_cache.clear();
+        rad_mtl_clear_q8_direct_i8();
+    }
+    for (void* p : to_free) hipFree(p);
 }
 }

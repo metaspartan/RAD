@@ -1265,7 +1265,7 @@ impl Haru4BEngine {
         Ok(x)
     }
 
-    fn init_prompt_and_first_hidden(&self, system_prompt: &str, reference_audio: Option<&[f32]>) -> Result<Vec<f32>> {
+    fn init_prompt_and_first_hidden(&self, system_prompt: &str, reference_audio: Option<&[f32]>) -> Result<(Vec<f32>, i32)> {
         let card = format!("<|im_start|>system\n{system_prompt}<|im_end|>\n");
         let card_ids: Vec<i32> = self
             .tokenizer
@@ -1295,16 +1295,32 @@ impl Haru4BEngine {
         let emb_pad = self.build_step_embed(HARU_PAD_TOKEN_ID, Some(&room_tone), Some(sil))?;
         let _ = llm.step_hidden_in(&emb_pad)?;
         let emb_eop = self.build_step_embed(HARU_EOP_TOKEN_ID, Some(&room_tone), Some(sil))?;
-        llm.step_hidden_in(&emb_eop)
+        let (h0, raw_tok0) = llm.step_hidden_in_with_tok(&emb_eop)?;
+        let tok0 = if raw_tok0 == HARU_PAD_TOKEN_ID || raw_tok0 == HARU_EOP_TOKEN_ID || raw_tok0 == 248044 {
+            if let Ok(mut logits) = llm.copy_logits() {
+                for &ban in &[HARU_PAD_TOKEN_ID, HARU_EOP_TOKEN_ID, 248044] {
+                    if let Some(slot) = logits.get_mut(ban as usize) {
+                        *slot = f32::NEG_INFINITY;
+                    }
+                }
+                logits
+                    .iter()
+                    .enumerate()
+                    .max_by(|a, b| a.1.partial_cmp(b.1).unwrap_or(std::cmp::Ordering::Equal))
+                    .map(|(i, _)| i as i32)
+                    .unwrap_or(raw_tok0)
+            } else {
+                raw_tok0
+            }
+        } else {
+            raw_tok0
+        };
+        Ok((h0, tok0))
     }
 
     pub fn step_duplex_frame(&self, user_pcm_24k: &[f32], text_hint: Option<&str>, seed: u64) -> Result<(Vec<f32>, String)> {
         let user_lats = self.codec.encode_pcm_norm(self.stream, user_pcm_24k);
-        let tok_ids: Vec<i32> = text_hint
-            .and_then(|t| self.tokenizer.as_ref().and_then(|tk| tk.encode(t, false).ok()))
-            .map(|enc| enc.get_ids().iter().map(|&id| id as i32).collect())
-            .unwrap_or_default();
-        let n_out_frames = user_lats.len().max(tok_ids.len() * 2 + 4).clamp(8, 28);
+        let n_out_frames = user_lats.len().max(18).clamp(12, 36);
         let mut st = self.duplex.lock().map_err(|_| anyhow!("haru duplex lock poisoned"))?;
         let mut latents = Vec::with_capacity(n_out_frames);
         let mut generated_toks: Vec<u32> = Vec::new();
@@ -1312,98 +1328,114 @@ impl Haru4BEngine {
 
         if !st.initialized {
             drop(st);
-            let h0 = self.init_prompt_and_first_hidden("You are Haru, a warm, natural, concise English voice assistant.", None)?;
+            let prompt = if let Some(hint) = text_hint.filter(|s| !s.trim().is_empty()) {
+                format!(
+                    "You are the person described below, talking with the other person by voice.\n[Your persona]\nYou are Haru, a warm, natural, concise English voice assistant.\n[Your name]\nHaru\n[Your gender]\nFemale\n[Situation]\nSay the following naturally in English: {hint}"
+                )
+            } else {
+                "You are the person described below, talking with the other person by voice.\n[Your persona]\nYou are Haru, a warm, natural, concise English voice assistant.\n[Your name]\nHaru\n[Your gender]\nFemale\n[Situation]\nHave a natural, helpful voice conversation in English.".to_string()
+            };
+            let (h0, tok0) = self.init_prompt_and_first_hidden(&prompt, None)?;
             st = self.duplex.lock().map_err(|_| anyhow!("haru duplex lock poisoned"))?;
             let mut rng0 = SplitMix::new(seed);
             let lat0 = self.head.sample(self.stream, &h0, guidance, &mut rng0)?;
             st.initialized = true;
             st.prev_model_latent = lat0.clone();
-            st.prev_text_tok = tok_ids.first().copied().unwrap_or(HARU_PAD_TOKEN_ID);
+            st.prev_text_tok = tok0;
             st.step_idx = 1;
+            if tok0 >= 0 && tok0 != HARU_PAD_TOKEN_ID && tok0 != HARU_EOP_TOKEN_ID {
+                generated_toks.push(tok0 as u32);
+            }
             latents.push(lat0);
         }
 
         let start_f = latents.len();
+        let mut trailing_pads = 0usize;
         for f in start_f..n_out_frames {
             let u_lat = user_lats.get(f).unwrap_or(&self.codec.silence_norm);
-            let tid = if !tok_ids.is_empty() {
-                if f % 2 == 0 {
-                    tok_ids.get(f / 2).copied().unwrap_or(HARU_PAD_TOKEN_ID)
-                } else {
-                    HARU_PAD_TOKEN_ID
-                }
-            } else {
-                st.prev_text_tok
-            };
-            let emb = self.build_step_embed(tid, Some(&st.prev_model_latent), Some(u_lat))?;
+            let emb = self.build_step_embed(st.prev_text_tok, Some(&st.prev_model_latent), Some(u_lat))?;
             let (h, pred_tok) = {
                 let mut llm = self.llm.lock().map_err(|_| anyhow!("haru llm lock poisoned"))?;
-                if tok_ids.is_empty() {
-                    llm.step_hidden_in_with_tok(&emb)?
-                } else {
-                    (llm.step_hidden_in(&emb)?, tid)
-                }
+                llm.step_hidden_in_with_tok(&emb)?
             };
             let mut rng = SplitMix::new(seed.wrapping_add(st.step_idx as u64));
             let next_lat = self.head.sample(self.stream, &h, guidance, &mut rng)?;
             st.prev_model_latent = next_lat.clone();
             st.prev_text_tok = pred_tok;
             st.step_idx += 1;
-            if tok_ids.is_empty() && pred_tok >= 0 && pred_tok != HARU_PAD_TOKEN_ID && pred_tok != HARU_EOP_TOKEN_ID {
+            if pred_tok >= 0 && pred_tok != HARU_PAD_TOKEN_ID && pred_tok != HARU_EOP_TOKEN_ID && pred_tok != 248044 {
                 generated_toks.push(pred_tok as u32);
+                trailing_pads = 0;
+            } else {
+                trailing_pads += 1;
             }
             latents.push(next_lat);
+            if !generated_toks.is_empty() && f >= 12 && (pred_tok == HARU_EOP_TOKEN_ID || trailing_pads >= 8) {
+                break;
+            }
         }
         drop(st);
         let pcm = self.codec.decode_frames(self.stream, &latents)?;
-        let out_text = if let Some(hint) = text_hint.filter(|s| !s.trim().is_empty()) {
-            hint.to_string()
-        } else if let Some(ref tk) = self.tokenizer {
-            tk.decode(&generated_toks, true).unwrap_or_default()
+        let out_text = if let Some(ref tk) = self.tokenizer {
+            let dec = tk.decode(&generated_toks, true).unwrap_or_default();
+            if !dec.trim().is_empty() {
+                dec
+            } else {
+                text_hint.unwrap_or("").to_string()
+            }
         } else {
-            String::new()
+            text_hint.unwrap_or("").to_string()
         };
         Ok((pcm, out_text))
     }
 
     pub fn synthesize(&self, params: &HaruParams<'_>) -> Result<(Vec<f32>, usize)> {
         self.reset_session();
-        let tok_ids: Vec<i32> = if let Some(ref tk) = self.tokenizer {
-            tk.encode(params.text, false)
-                .map(|e| e.get_ids().iter().map(|&x| x as i32).collect())
-                .unwrap_or_default()
-        } else {
-            Vec::new()
-        };
         let word_cnt = params.text.split_whitespace().count().max(1);
-        let natural_frames = (tok_ids.len() * 2 + 4).max(word_cnt * 3 + 4);
-        let target_frames = natural_frames.clamp(10, params.max_frames.clamp(10, 48));
+        let natural_frames = word_cnt * 4 + 10;
+        let target_frames = natural_frames.clamp(16, params.max_frames.clamp(16, 64));
         let guidance = if params.guidance_scale > 0.0 { params.guidance_scale } else { self.cfg.default_guidance };
-        let h0 = self.init_prompt_and_first_hidden(
-            "You are Haru, a warm, natural, clear English voice assistant.",
-            params.reference_audio,
-        )?;
+        let sys_card = format!(
+            "You are the person described below, talking with the other person by voice.\n[Your persona]\nYou are Haru, a warm, articulate English-speaking AI voice assistant. You speak in clear, natural English.\n[Your name]\nHaru\n[Your gender]\nFemale\n[Situation]\nSay the following response out loud clearly and naturally in English: \"{}\"",
+            params.text.trim()
+        );
+        let (h0, mut prev_tok) = self.init_prompt_and_first_hidden(&sys_card, params.reference_audio)?;
         let mut latents = Vec::with_capacity(target_frames);
+        let mut generated_toks: Vec<u32> = Vec::new();
+        if prev_tok >= 0 && prev_tok != HARU_PAD_TOKEN_ID && prev_tok != HARU_EOP_TOKEN_ID && prev_tok != 248044 {
+            generated_toks.push(prev_tok as u32);
+        }
         let mut rng0 = SplitMix::new(params.seed);
         let mut prev_lat = self.head.sample(self.stream, &h0, guidance, &mut rng0)?;
         latents.push(prev_lat.clone());
 
         let sil = &self.codec.silence_norm;
         let mut llm = self.llm.lock().map_err(|_| anyhow!("haru llm lock poisoned"))?;
+        let mut trailing_pads = 0usize;
         for f in 1..target_frames {
-            let tid = if (f - 1) % 2 == 0 {
-                tok_ids.get((f - 1) / 2).copied().unwrap_or(HARU_PAD_TOKEN_ID)
-            } else {
-                HARU_PAD_TOKEN_ID
-            };
-            let emb = self.build_step_embed(tid, Some(&prev_lat), Some(sil))?;
-            let h = llm.step_hidden_in(&emb)?;
+            let emb = self.build_step_embed(prev_tok, Some(&prev_lat), Some(sil))?;
+            let (h, pred_tok) = llm.step_hidden_in_with_tok(&emb)?;
             let mut rng = SplitMix::new(params.seed.wrapping_add(f as u64));
             prev_lat = self.head.sample(self.stream, &h, guidance, &mut rng)?;
+            prev_tok = pred_tok;
+            if pred_tok >= 0 && pred_tok != HARU_PAD_TOKEN_ID && pred_tok != HARU_EOP_TOKEN_ID && pred_tok != 248044 {
+                generated_toks.push(pred_tok as u32);
+                trailing_pads = 0;
+            } else {
+                trailing_pads += 1;
+            }
             latents.push(prev_lat.clone());
+            if !generated_toks.is_empty() && f >= 10 && (pred_tok == HARU_EOP_TOKEN_ID || trailing_pads >= 8) {
+                break;
+            }
         }
         drop(llm);
+        if let Some(ref tk) = self.tokenizer {
+            let spoken = tk.decode(&generated_toks, true).unwrap_or_default();
+            eprintln!("haru-4b synth ({} frames): {:?}", latents.len(), spoken.trim());
+        }
+        let n_gen = latents.len();
         let pcm = self.codec.decode_frames(self.stream, &latents)?;
-        Ok((pcm, target_frames))
+        Ok((pcm, n_gen))
     }
 }
