@@ -1112,6 +1112,9 @@ impl AudioConfig {
             if let Some(x) = t.get("intermediate_size").and_then(|n| n.as_u64()) { self.intermediate_size = x as usize; }
             if let Some(x) = t.get("vocab_size").and_then(|n| n.as_u64()) { self.talker_vocab = x as usize; }
             if let Some(spks) = t.get("spk_id").and_then(|n| n.as_object()) {
+                if !spks.is_empty() {
+                    self.voices.clear();
+                }
                 for (k, val) in spks {
                     if let Some(id) = val.as_i64() {
                         self.voices.insert(k.to_ascii_lowercase(), id as i32);

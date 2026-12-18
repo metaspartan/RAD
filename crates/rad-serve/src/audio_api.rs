@@ -109,7 +109,6 @@ pub(crate) fn spawn_audio_worker_from_path(
     let sample_rate = cfg.sample_rate;
     let allow_coexist = coexist_llm
         && cfg.modality == rad_audio::AudioModality::Speech
-        && !matches!(arch, AudioArch::SophonRealtime2)
         && free_vram_bytes().map(|f| f >= 5 * 1024 * 1024 * 1024).unwrap_or(false);
     let (tx, mut rx) = mpsc::unbounded_channel::<AudioJob>();
     let (rt_tx, mut rt_rx) = mpsc::unbounded_channel::<RealtimeAudioJob>();
